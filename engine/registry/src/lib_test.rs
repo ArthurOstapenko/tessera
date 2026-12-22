@@ -1,7 +1,13 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const fn entry<M>(keys: &'static [&'static str], mode: M, value: u32) -> Entry<M, u32> {
-    Entry { keys, mode, value }
+    Entry {
+        keys,
+        mode,
+        value,
+        at: "",
+    }
 }
 
 #[test]
@@ -16,7 +22,7 @@ fn selection_and_faults() {
     assert_eq!(twice.to_string(), "`b` is registered 2 times");
     let missing = by_name(&NAMED, "e").unwrap_err();
     assert!(missing.to_string().ends_with("Known: a, b, b, c, d"));
-    assert_eq!(entry_faults(&NAMED), ["`b` is registered twice"]);
+    assert_eq!(row_faults(&rows(&NAMED)), ["`b` is registered twice"]);
 
     static FOUND: [Entry<Detect, u32>; 2] = [entry(&["x"], Detect, 1), entry(&["y"], Detect, 2)];
     let pick = |least| detect::<_, Fault>(&FOUND, |v| Ok(*v >= least));
@@ -30,26 +36,19 @@ fn selection_and_faults() {
         entry(&["tied"], Ordered(2), 3),
     ];
     assert_eq!(ordered(&RANKED, |v| Some(*v)), Ok(2));
-    assert_eq!(entry_faults(&RANKED), ["`late` and `tied` share rank 2"]);
+    assert_eq!(
+        row_faults(&rows(&RANKED)),
+        ["`late` and `tied` share rank 2"]
+    );
 }
 
-adopt! {
-    static TIED: Ordered<(u8, &'static str)>, key |v| v.1, rank |v| v.0;
+registry! { static COUNTS: ByName<AtomicU64>; }
+macro_rules! count {
+    ($key:literal) => { $crate::register!(pub SEEN in [$crate::lib_test::COUNTS]: ByName<AtomicU64>, $key => AtomicU64::new(0)); };
 }
-
-scatter! {
-    #[scatter(TIED)]
-    static FIRST: (u8, &str) = (1, "a");
-}
-
-scatter! {
-    #[scatter(TIED)]
-    static SECOND: (u8, &str) = (1, "a");
-}
-
+count!("a:b");
 #[test]
-fn adopted_faults() {
-    let tied = REGISTRIES.iter().find(|r| r.name == "TIED").unwrap();
-    let faults = ["`a` is registered twice", "`a` and `a` share rank 1"];
-    assert_eq!((tied.faults)(), faults);
+fn named_entry() {
+    SEEN.fetch_add(2, Relaxed);
+    assert_eq!(by_name(&COUNTS, "a:b").unwrap().load(Relaxed), 2);
 }

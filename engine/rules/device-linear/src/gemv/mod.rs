@@ -4,15 +4,15 @@ mod relu2;
 #[cfg(test)]
 mod relu2_test;
 
-use crate::epi::{gemv_launch, gemv_load_for};
+pub use crate::epi::{gemv_launch, gemv_load_for};
 use crate::{Backend, WARPS, cuda_rule, needs, rocm_rule, trip};
 use tessera_graph::{Act, Op, Order, Stage};
-use tessera_linear::gemv_epilogue;
 use tessera_linear::io::{THREADS, mx8_code, weight_x_accepts, x_accepts};
+use tessera_linear::{gemv_epilogue, peel_row_prefix_weight};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
     narrow_max_n = 64, knob 1..=u32::MAX as u64;
     narrow_min_k = 1024, knob 256..=131072;
@@ -20,10 +20,11 @@ tessera_kernel_registry::knob_table! {
     min_blocks, knob 1..=16, unset;
     min_blocks = 4, chip "sm_120";
     evict, knob 0..=1, unset;
+    narrow_max_n = 4096, chip "sm_120";
     narrow_max_n = u32::MAX as usize, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_gemv_mxfp8" as Mxfp8Tune;
     min_blocks, knob 1..=16, unset;
     warps = WARPS, knob 1..=16;
@@ -35,19 +36,19 @@ tessera_kernel_registry::knob_table! {
     unroll, knob 1..=8, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_gemv_int4_g32" as Int4Tune;
     min_blocks, knob 1..=16, unset;
     warps = WARPS, knob 1..=16;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_gemv_f32" as F32Tune;
     warps, knob 1..=32, dynamic;
     min_blocks, knob 1..=16, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_gemv_bf16" as RocmBf16Tune;
     narrow_max_n = 128, knob 1..=1024;
     narrow4_max_n = 512, knob 1..=2048;
@@ -141,6 +142,7 @@ macro_rules! warp_entries {
 }
 
 const MXFP8_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_mxfp8");
+const MXFP8P_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_mxfp8p");
 const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_int4");
 const INT4_K256_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_int4_k256");
 
@@ -192,17 +194,30 @@ fn spec(k: &FastGemv) -> Spec {
             n,
             trip(4, 4, 2, if x_bf16 { 24 } else { 32 }),
         ),
-        (false, Mxfp8) => (
-            warped_entry("tessera_gemv_mxfp8", &MXFP8_ENTRIES, warps, x_bf16, y_bf16),
-            "fast_gemv_mxfp8",
-            1024 * 4 + warps * 268 * 4,
-            n.div_ceil(warps),
-            Ops {
-                shared: 3.0,
-                e4m3: 32.0,
-                ..trip(40, 48, 3, 48)
-            },
-        ),
+        (false, Mxfp8) => {
+            let planar = k.form.name() == "mxfp8p";
+            let (base, tab) = if planar {
+                ("tessera_gemv_mxfp8p", &MXFP8P_ENTRIES)
+            } else {
+                ("tessera_gemv_mxfp8", &MXFP8_ENTRIES)
+            };
+            let smem = if planar {
+                0
+            } else {
+                1024 * 4 + warps * 268 * 4
+            };
+            (
+                warped_entry(base, tab, warps, x_bf16, y_bf16),
+                "fast_gemv_mxfp8",
+                smem,
+                n.div_ceil(warps),
+                Ops {
+                    shared: if planar { 0.0 } else { 3.0 },
+                    e4m3: 32.0,
+                    ..trip(40, 48, 3, 48)
+                },
+            )
+        }
         (false, Int4) => {
             const NM: [&str; 3] = [
                 "fast_gemv_rocmfp4",
@@ -405,6 +420,7 @@ fn gemv_source(k: &FastGemv) -> Source {
         ("Y_BF16", k.y_bf16.then_some(1)),
         ("RMS_EPS_BITS", k.rms_eps.map(f32::to_bits)),
         ("GEMV_EARLY", k.early.then_some(1)),
+        ("GEMV_PLANAR", (k.form.name() == "mxfp8p").then_some(1)),
     ] {
         if let Some(v) = val {
             defs.push((name, v as usize));
@@ -477,9 +493,9 @@ pub(crate) fn peel_rms(tree: &Tree, raw_x: T, k: usize) -> Option<(T, f32)> {
         .then_some((x_in, *eps))
 }
 
-type GemvPick = (GemvKind, T, bool, Option<f32>);
+type GemvPick = (GemvKind, T, T, bool, Option<f32>);
 
-/// CUDA kind, peeled input, bf16 flag, and RMS eps.
+/// CUDA kind with peeled input and leaf weight.
 fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick, String>> {
     let node = tree.node(mat);
     let (raw_x, w) = (node.args[0], node.args[1]);
@@ -487,30 +503,19 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
     let narrow_max_n = bf16_tune.narrow_max_n();
     let narrow_min_k = bf16_tune.narrow_min_k();
     let rms_max_n = narrow_max_n.min(64);
-    let can_rms = match tree.node(w).form.name() {
-        "f32" => k.is_multiple_of(4) && n <= rms_max_n && k >= 256,
-        "bf16" => k.is_multiple_of(8) && n <= rms_max_n && k >= narrow_min_k,
-        _ => false,
-    };
-    let (x, rms_eps) = if can_rms {
-        peel_rms(tree, raw_x, k).map_or((raw_x, None), |(xi, eps)| (xi, Some(eps)))
-    } else {
-        (raw_x, None)
-    };
     if !matches!(node.form.name(), "f32" | "bf16") {
         return Some(Err(format!(
             "output form {} (requires f32 or bf16)",
             node.form.name()
         )));
     }
-    if !tree.leaf(w) {
-        return Some(Err("weight is not a direct leaf".into()));
-    }
-    let x_name = tree.node(x).form.name();
-    let Some(x_bf16) = tessera_device::form_bf16(tree.node(x).form) else {
-        return Some(Err(format!("input form {x_name} (requires f32 or bf16)")));
+    let Some(w_leaf) = peel_row_prefix_weight(tree, w, n, k) else {
+        return Some(Err(
+            "weight is not a direct leaf or safe row-prefix slice".into()
+        ));
     };
-    let kind = match tree.node(w).form.name() {
+    // Kind from leaf form first. RMS only when narrow.
+    let kind = match tree.node(w_leaf).form.name() {
         "bf16" if k.is_multiple_of(8) && n <= narrow_max_n && k >= narrow_min_k => {
             GemvKind::Bf16Narrow
         }
@@ -518,8 +523,8 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
-        "mxfp8" | "mxint8" if k.is_multiple_of(128) => GemvKind::Mxfp8,
-        f @ ("mxfp8" | "mxint8") => {
+        "mxfp8" | "mxfp8p" | "mxint8" if k.is_multiple_of(128) => GemvKind::Mxfp8,
+        f @ ("mxfp8" | "mxfp8p" | "mxint8") => {
             return Some(Err(format!("k={k} is not a multiple of 128 for {f}")));
         }
         f @ ("int4_g32" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2") => {
@@ -540,7 +545,22 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
             )));
         }
     };
-    Some(Ok((kind, x, x_bf16, rms_eps)))
+    let can_rms = matches!(kind, GemvKind::F32Narrow | GemvKind::Bf16Narrow)
+        && match tree.node(w_leaf).form.name() {
+            "f32" => k.is_multiple_of(4) && n <= rms_max_n && k >= 256,
+            "bf16" => k.is_multiple_of(8) && n <= rms_max_n && k >= narrow_min_k,
+            _ => false,
+        };
+    let (x, rms_eps) = if can_rms {
+        peel_rms(tree, raw_x, k).map_or((raw_x, None), |(xi, eps)| (xi, Some(eps)))
+    } else {
+        (raw_x, None)
+    };
+    let x_name = tree.node(x).form.name();
+    let Some(x_bf16) = tessera_device::form_bf16(tree.node(x).form) else {
+        return Some(Err(format!("input form {x_name} (requires f32 or bf16)")));
+    };
+    Some(Ok((kind, x, w_leaf, x_bf16, rms_eps)))
 }
 
 fn rocm_bf16_kind(tune: &RocmBf16Tune<'_>, n: usize, k: usize) -> GemvKind {
@@ -630,11 +650,11 @@ fn check_gemv(
         return None;
     }
     let picked = if rocm {
-        rocm_kind(tree, mat, n, k, mode).map(|r| r.map(|(k, b)| (k, x, b, None)))
+        rocm_kind(tree, mat, n, k, mode).map(|r| r.map(|(k, b)| (k, x, w, b, None)))
     } else {
         cuda_kind(tree, mat, n, k)
     };
-    let (kind, x, x_bf16, rms_eps) = match picked? {
+    let (kind, x, w_leaf, x_bf16, rms_eps) = match picked? {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -703,10 +723,10 @@ fn check_gemv(
         x_bf16,
         y_bf16,
         rocm,
-        early: tree.weighed(w),
-        form: tree.node(w).form,
+        early: tree.weighed(w_leaf),
+        form: tree.node(w_leaf).form,
     };
-    let reads = [x, w].into_iter().chain(other);
+    let reads = [x, w_leaf].into_iter().chain(other);
     let mut drafts = vec![Draft::new(kernel, reads.clone(), n).choice(0)];
     let bf16_narrow = !rocm
         && kind == GemvKind::Bf16

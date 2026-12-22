@@ -1,10 +1,21 @@
 //! Verifies `sm_121` CUDA lowering for Nano and Flash step graphs.
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, MoeShard, Parts, coalesce_moe_sums, shard_mode};
+use tessera_graph::{DType, Parts};
+use tessera_graph_passes::{MoeShard, coalesce_moe_sums, shard_mode};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Cluster, Compute, Device, Pins, Platform, Recipe, Settings, ZoneKind, lower};
-use tessera_models::mistral5::{Config, Moe, stepper};
+use tessera_lower::{
+    Cluster, Compute, Device, Pins, Platform, Recipe, Settings, Source, ZoneKind, lower,
+};
+use tessera_models::mistral5::{Config, Moe, mtp_tap_layer, stepper};
+use tessera_parity::{sliced_k_head, sliced_k_rules};
+
+fn entry_count(plan: &tessera_lower::Plan, want: &str) -> usize {
+    plan.steps
+        .iter()
+        .filter(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want))
+        .count()
+}
 
 fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize, ranks: usize) {
     let g = stepper::<Moe>(cfg);
@@ -30,6 +41,11 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
         assert!(count("fast_gqa256_attend") >= want_dsa, "rows={rows}");
         assert_eq!(count("cuda_route"), want_moe, "rows={rows}");
     }
+    let pf1 = lower(&g, 0, &[(Seqs, 1), (Rows, 256), (Context, 4096)], &dev).unwrap();
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_scan"), want_gdp);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_prep"), want_gdp);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_v16"), want_gdp);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy"), 0);
     let sh = shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, MoeShard::Tp)
         .unwrap()
         .graph
@@ -39,13 +55,15 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
         .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
         .ranked((0..ranks as u32).collect())
         .as_rank(0);
+    let pf_tp = lower(&sh, 0, &[(Seqs, 1), (Rows, 256), (Context, 4096)], &rdev).unwrap();
+    assert_eq!(entry_count(&pf_tp, "cuda_delta_hh_wy_v8"), want_gdp);
     let sz = [(Seqs, 1), (Rows, 1), (Context, 4096)];
     let sums = |gr| {
         lower(gr, 0, &sz, &rdev)
             .unwrap()
             .steps
             .iter()
-            .filter(|s| s.kernel.wire().is_some())
+            .filter(|s| s.kernel.wire().is_some() && s.kernel.name() != "all_gather")
             .count()
     };
     // Mixers + 4 dense + 2 per MoE (latent + merged up_proj/shared).
@@ -58,4 +76,13 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
 fn cuda_fast_paths() {
     check_cuda_plan(&Config::nano(1, 4096), 32, 8, 28, 2);
     check_cuda_plan(&Config::flash(1, 4096), 40, 12, 36, 4);
+}
+
+#[test]
+fn sliced_k_shard() {
+    let mut base = Config::mistral5_small();
+    base.stack.ffn = 512;
+    base.stack.taps = vec![mtp_tap_layer(&base)];
+    sliced_k_head(&stepper::<Moe>(&base), base.stack.hidden as usize);
+    sliced_k_rules();
 }

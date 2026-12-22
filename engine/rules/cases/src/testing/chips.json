@@ -1,0 +1,17 @@
+{
+  "gb10": {"backend": "cuda", "arch": "sm_121", "kib": 96, "units": 48, "bandwidth": 273e9, "integrated": true, "memory_gib": 128},
+  "gfx1151": {"backend": "rocm", "arch": "gfx1151", "kib": 64},
+  "gfx1201": {"backend": "rocm", "arch": "gfx1201", "kib": 64},
+  "sm_120": {"backend": "cuda", "arch": "sm_120", "kib": 48},
+  "sm_120_96k": {"backend": "cuda", "arch": "sm_120", "kib": 96},
+  "sm_121_96k": {"backend": "cuda", "arch": "sm_121", "kib": 96},
+  "sm_61": {"backend": "cuda", "arch": "sm_61", "kib": 48},
+  "sm_61_96k": {"backend": "cuda", "arch": "sm_61", "kib": 96},
+  "sm_70": {"backend": "cuda", "arch": "sm_70", "kib": 48},
+  "sm_70_96k": {"backend": "cuda", "arch": "sm_70", "kib": 96},
+  "sm_75": {"backend": "cuda", "arch": "sm_75", "kib": 48},
+  "sm_75_96k": {"backend": "cuda", "arch": "sm_75", "kib": 96},
+  "sm_80_96k": {"backend": "cuda", "arch": "sm_80", "kib": 96},
+  "sm_89_96k": {"backend": "cuda", "arch": "sm_89", "kib": 96},
+  "sm_90_96k": {"backend": "cuda", "arch": "sm_90", "kib": 96}
+}

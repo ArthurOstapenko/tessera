@@ -7,10 +7,9 @@ publish.workspace = true
 description = "Draft model runners for DFlash, MTP and DFly speculative decoders"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-engine-comm = { workspace = true }
-tessera-engine-forward = { workspace = true }
 tessera-engine-hooks = { workspace = true }
-tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kv = { workspace = true }

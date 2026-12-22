@@ -14,12 +14,29 @@ mod format_test;
 mod pool;
 #[cfg(test)]
 mod pool_test;
+mod shard;
 pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
-use format::{check_shards, hash_all_tables, ple_disk_bytes, use_direct_io};
+use format::{check_shards, hash_all_tables, ple_disk_bytes, table_cache_bytes, use_direct_io};
 use pool::{BgWorker, MultiSpan, ReadPool, Span, StoreState, open_shard_files, read_multi};
+pub use shard::{owned_slice, pack_f32_bytes, ple_is_owned, scatter_head_shards};
 use tessera_kv::file_at::{RangeCache, check_extent, open_direct_map};
 pub use tessera_mem::ple::{PleRowFormat, TrellisScales};
 use tessera_mem::trellis::{self, Codebook};
+
+/// Checks that inverse row map is injective and in bounds.
+pub(super) fn valid_inv(rows_len: usize, filled: Option<usize>, inv: Option<&[u32]>) -> bool {
+    let Some(inv) = inv else {
+        return true;
+    };
+    if inv.len() != rows_len {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(inv.len());
+    inv.iter().all(|&dst| {
+        let dst = dst as usize;
+        filled.is_none_or(|n| dst < n) && seen.insert(dst)
+    })
+}
 
 /// Configuration for one on-disk n-gram embedding table.
 #[derive(Clone, Debug)]
@@ -181,6 +198,18 @@ impl PleConfig {
             .iter()
             .map(|t| t.row_dim.unwrap_or(self.row_dim) * t.heads())
             .sum()
+    }
+
+    /// Resident host cache bytes allocated by opening this config.
+    pub fn host_bytes(&self) -> u64 {
+        self.tables
+            .iter()
+            .map(|t| {
+                let dim = t.row_dim.unwrap_or(self.row_dim);
+                let cap = t.cache_rows.unwrap_or(self.cache_rows).max(1).next_power_of_two();
+                table_cache_bytes(cap, t.format.cache_bytes(dim))
+            })
+            .fold(0u64, u64::saturating_add)
     }
 
     fn misfit(&self) -> Option<String> {
@@ -730,6 +759,12 @@ impl PleInner {
         inv: Option<&[u32]>,
         shard: Option<(usize, usize)>,
     ) -> io::Result<Vec<f32>> {
+        if !valid_inv(rows.len(), Some(filled), inv) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid PLE inverse permutation",
+            ));
+        }
         let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
         let (base, out_rows) = own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
         let mut out = vec![0.0f32; out_rows * width];

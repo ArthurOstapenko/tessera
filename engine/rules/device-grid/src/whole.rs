@@ -1,6 +1,5 @@
 //! A recipe's resident step: one grid per launch, sums inside.
 
-use crate::sums::pool;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -15,14 +14,11 @@ use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelStats, cached_context, cached_source};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::{Collective, KernelRef, Source};
-use tessera_profile::marks;
-use tessera_run::{Grid, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout, Marks};
+use tessera_p2p_ce::sums::{pool, regions};
+use tessera_run::{Grid, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout, Marks, marks};
 
 /// Ranks may still load when the first launch starts.
 const TIMEOUT: Duration = Duration::from_secs(120);
-
-/// The regions a link must hold for `ranks`.
-pub use crate::sums::{RELAY, regions};
 
 /// Identity of an open resident grid.
 #[derive(PartialEq, Eq)]

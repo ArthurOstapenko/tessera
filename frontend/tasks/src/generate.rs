@@ -23,6 +23,16 @@ use tessera_tokenize::hf::Hf;
 
 mod live;
 
+tessera_engine::metric_registry!(TOOLS = "tools");
+tessera_engine::metric!(
+    pub(crate) STRICT_BYPASSED in TOOLS = Counter "tessera:strict_tools_bypassed_total",
+    "Strict tool-call requests bypassed without grammar."
+);
+tessera_engine::metric!(
+    pub(crate) STRICT_ENFORCED in TOOLS = Counter "tessera:strict_tools_enforced_total",
+    "Strict tool-call requests enforced with grammar."
+);
+
 /// Work for the engine thread's batch, run between steps.
 pub type Command = Box<dyn FnOnce(&mut tessera_engine::Batch<'_>) + Send>;
 
@@ -148,6 +158,10 @@ impl Tokens for Generate {
 }
 
 impl Chat for Generate {
+    fn has_template(&self) -> bool {
+        self.template.is_some()
+    }
+
     fn render_options(
         &self,
         messages: &[Message],
@@ -229,6 +243,10 @@ impl Diarize for Queued {
 impl Generator for Queued {
     fn supports_guides(&self) -> bool {
         matches!(self.generate.steer, Steer::Guided(_))
+    }
+
+    fn supports_guided_formats(&self) -> bool {
+        matches!(self.generate.steer, Steer::Guided(Some(_)))
     }
 
     fn vision_model(&self) -> Option<&'static str> {
@@ -361,7 +379,14 @@ impl Generate {
             }
             _ => params,
         };
-        if let Some(guide) = scopes::tool_guide(response, &self.tokenizer, forced)? {
+        let (tool_guide, enforced) = scopes::tool_guide(
+            response,
+            &self.tokenizer,
+            forced,
+            made_guides.map(Arc::as_ref),
+            self.marks_data(),
+        )?;
+        if let Some(guide) = tool_guide {
             guides.push(guide);
         }
         let mut think = scopes::think_limit(response, &self.tokenizer, params)?;
@@ -389,6 +414,13 @@ impl Generate {
             }
             [prompt, reply.to_vec()].concat()
         };
+        if reply.is_empty() && params.tools.iter().any(|t| t.strict && !t.name.is_empty()) {
+            if enforced {
+                STRICT_ENFORCED.add(1);
+            } else {
+                STRICT_BYPASSED.add(1);
+            }
+        }
         Ok(Request {
             tokens,
             max_tokens: params.max_tokens - made,
@@ -689,6 +721,11 @@ impl Answer {
                 };
                 self.done(finish)
             }
+            Event::Error { message, retryable } => {
+                self.ended = true;
+                let _ = (self.sink)(Step::Error { message, retryable });
+                false
+            }
         }
     }
 
@@ -833,6 +870,7 @@ impl Score for Queued {
         for event in taken {
             match event {
                 Event::Scores(scores) => return Ok(scores),
+                Event::Error { message, .. } => return Err(message.into()),
                 Event::Done(_) => break,
                 _ => {}
             }

@@ -21,7 +21,7 @@ use std::time::Instant;
 use tessera_bundle::family::yolo26::{LoadedYolo26, Yolo26Variant, load_rect_batched};
 use tessera_engine::form::F32_FORM;
 use tessera_engine::progress::Progress;
-use tessera_engine::yolo26::{Config, spatial_ids};
+use tessera_engine::yolo26::{Config, MAX_PIXELS, STRIDES, spatial_ids};
 use tessera_engine::{DimName, Model, Profile, Recipe, Settings, Tensor};
 
 thread_local! {
@@ -32,9 +32,6 @@ thread_local! {
 pub type LoweringExplain = (String, Vec<(String, usize)>);
 
 type StaticOut = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
-
-/// Default micro-batch ceiling for GPU HTTP serving.
-const DEFAULT_GPU_MAX_BATCH: usize = 4;
 
 /// Extra load options for YOLO26 detection, pose, and open-vocab models.
 #[derive(Clone, Debug, Default)]
@@ -145,7 +142,7 @@ impl YoloRunner {
         let mut model = Model::open_loaded(graph, &eff, settings, &weights, progress)
             .map_err(|e| e.to_string())?;
         let device = model.device();
-        let ids: Vec<Tensor> = spatial_ids(config.img_h, config.img_w)
+        let ids: Vec<Tensor> = spatial_ids(config.img_h, config.img_w)?
             .tables
             .into_iter()
             .map(|(sh, data)| Tensor::u32(sh, data))
@@ -164,7 +161,7 @@ impl YoloRunner {
             }
             Vec::new()
         };
-        let input = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
+        let input = Tensor::f32(vec![1, px, 3], zeros(1, px)?);
         Ok(Self {
             model,
             config,
@@ -410,7 +407,7 @@ impl YoloRunner {
         self.input = img;
         let out = out_res?.into_iter().next().ok_or("missing batch output")?;
         let t_post = Instant::now();
-        let detections = decode_variant(mode, &out, &meta, req, &self.labels, filter.as_deref());
+        let detections = decode_variant(mode, &out, &meta, req, &self.labels, filter.as_deref())?;
         let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
         Ok(DetectResult {
             width,
@@ -441,10 +438,10 @@ fn warm_batch_plans(
         let refs: Vec<&Tensor> = ids.iter().chain([img]).chain(&extra).collect();
         model.plan_for_refs(&refs).map_err(|e| e.to_string())
     };
-    let big = Tensor::f32(vec![max_batch, px, 3], vec![0.0f32; max_batch * px * 3]);
+    let big = Tensor::f32(vec![max_batch, px, 3], zeros(max_batch, px)?);
     plan_one(&big)?;
     if max_batch > 1 {
-        let one = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
+        let one = Tensor::f32(vec![1, px, 3], zeros(1, px)?);
         plan_one(&one)?;
     }
     Ok(big.into_f32().unwrap_or_default())
@@ -457,7 +454,7 @@ fn decode_variant(
     req: &DetectRequest,
     default_labels: &[String],
     filter: Option<&[usize]>,
-) -> Vec<Detection> {
+) -> Result<Vec<Detection>, String> {
     let (nc, labels, filter, agnostic, extra) = match mode.variant {
         Yolo26Variant::Detect => (mode.nc, default_labels, filter, false, None),
         Yolo26Variant::Pose { kpts, kpt_dim } => {
@@ -515,38 +512,56 @@ struct DetectMode {
     variant: Yolo26Variant<()>,
 }
 
-/// Maximum allowed dynamic detection resolution in pixels.
-pub(crate) const MAX_IMGSZ: u64 = 2048;
+/// The coarsest feature stride, which divides every side.
+const STRIDE: u64 = STRIDES[STRIDES.len() - 1];
 
-/// `n` if it is a multiple of 32 in 32..=`MAX_IMGSZ`.
+/// The largest side with pixel ids below the `u32::MAX` pad.
+pub(crate) const MAX_IMGSZ: u64 = {
+    let side = MAX_PIXELS.isqrt();
+    side - side % STRIDE
+};
+
+/// `n` if it is a multiple of `STRIDE` in `STRIDE..=MAX_IMGSZ`.
 pub fn check_imgsz(n: u64) -> Result<u64, Refused> {
-    if n == 0 || !n.is_multiple_of(32) || n > MAX_IMGSZ {
-        let why = format!("imgsz {n} must be a multiple of 32 in 32..={MAX_IMGSZ}");
+    if n == 0 || !n.is_multiple_of(STRIDE) || n > MAX_IMGSZ {
+        let why = format!("imgsz {n} must be a multiple of {STRIDE} in {STRIDE}..={MAX_IMGSZ}");
         return Err(Refused(why, "imgsz"));
     }
     Ok(n)
 }
-/// Maximum number of non-default resolution runners cached concurrently.
-const MAX_DYNAMIC_RUNNERS: usize = 2;
-/// Maximum pooled pixel buffers per resolution.
-const MAX_POOL_PER_SIZE: usize = 8;
 
 pub(crate) type PixelPool = Arc<Mutex<HashMap<u64, Vec<Vec<f32>>>>>;
 
-pub(crate) fn take_pixels(pool: &PixelPool, sz: u64) -> Vec<f32> {
+/// Zeroed RGB pixels for `batch` images of `px` pixels each.
+fn zeros(batch: usize, px: usize) -> Result<Vec<f32>, String> {
+    let too_big = || format!("{batch}x{px} RGB pixels do not fit host memory");
+    let len = batch.checked_mul(px).and_then(|n| n.checked_mul(3));
+    let len = len.ok_or_else(too_big)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| too_big())?;
+    buf.resize(len, 0.0);
+    Ok(buf)
+}
+
+pub(crate) fn take_pixels(pool: &PixelPool, sz: u64) -> Result<Vec<f32>, String> {
     if let Ok(mut map) = pool.lock()
         && let Some(list) = map.get_mut(&sz)
         && let Some(buf) = list.pop()
     {
-        return buf;
+        return Ok(buf);
     }
-    vec![0.0f32; (sz * sz * 3) as usize]
+    let side = usize::try_from(sz).map_err(|_| format!("side {sz} exceeds usize"))?;
+    let px = side
+        .checked_mul(side)
+        .ok_or(format!("side {sz} squared exceeds usize"))?;
+    zeros(1, px)
 }
 
-pub(crate) fn return_pixels(pool: &PixelPool, sz: u64, buf: Vec<f32>) {
+/// Keeps `buf` while fewer than `batch` wait at `sz`.
+pub(crate) fn return_pixels(pool: &PixelPool, sz: u64, buf: Vec<f32>, batch: usize) {
     if let Ok(mut map) = pool.lock() {
         let list = map.entry(sz).or_default();
-        if list.len() < MAX_POOL_PER_SIZE {
+        if list.len() < batch {
             list.push(buf);
         }
     }
@@ -579,7 +594,7 @@ impl Detector {
     ) -> Result<Self, String> {
         check_imgsz(image_size as u64).map_err(|why| format!("--image-size: {why}"))?;
         let max_batch = if settings.gpu().is_some() {
-            DEFAULT_GPU_MAX_BATCH
+            tessera_engine::yolo_batch(&recipe.shape)
         } else {
             1
         };
@@ -612,7 +627,7 @@ impl Detector {
         };
         let open = crate::worker::scoped(open);
         let (info, mode) = spawn_ready("tessera-detect", open, move |(ctx, first)| {
-            let (mut first, mut sized) = (first, Lru::new(MAX_DYNAMIC_RUNNERS));
+            let (mut first, mut sized) = (first, Lru::new());
             worker_loop(rx, (&mut first, &mut sized), &worker_pool, &ctx);
         })
         .map_err(|e| e.to_string())?;
@@ -695,7 +710,7 @@ fn worker_loop(rx: mpsc::Receiver<Job>, runners: Runners<'_>, pool: &PixelPool, 
         };
         for (job, reply) in batch.into_iter().zip(replies) {
             if !job.pixels.is_empty() {
-                return_pixels(pool, sz, job.pixels);
+                return_pixels(pool, sz, job.pixels, max_b);
             }
             let _ = job.reply.send(reply);
         }
@@ -715,13 +730,45 @@ fn ensure_runner<'a>(
         return Ok(first);
     }
     if sized.get(&sz).is_none() {
-        if let Some(old) = sized.make_room() {
-            evict_pixels(pool, old);
-        }
-        let r = ctx.open(sz, &Progress::default()).map_err(Error::from)?;
-        sized.insert(sz, r);
+        let runner = open_sized(sized, pool, ctx, sz)?;
+        sized.insert(sz, runner);
     }
     Ok(sized.get(&sz).expect("cached runner"))
+}
+
+/// Free bytes where runners live: GPU, else host.
+fn free_bytes(settings: &Settings) -> u64 {
+    match tessera_engine::sizer::free(settings) {
+        Some(free) => free,
+        None => tessera_engine::sizer::host()[1],
+    }
+}
+
+/// Opens a runner for `sz`, dropping old runners if short.
+fn open_sized(
+    sized: &mut Lru<u64, YoloRunner>,
+    pool: &PixelPool,
+    ctx: &WorkerCtx,
+    sz: u64,
+) -> Result<YoloRunner, Error> {
+    let (runner, used) = loop {
+        let before = free_bytes(&ctx.settings);
+        match ctx.open(sz, &Progress::default()) {
+            Ok(runner) => break (runner, before.saturating_sub(free_bytes(&ctx.settings))),
+            Err(e) => match sized.pop_oldest() {
+                Some(old) => evict_pixels(pool, old),
+                None => return Err(e.into()),
+            },
+        }
+    };
+    // Keep room to open one more runner of this size.
+    while free_bytes(&ctx.settings) < used {
+        let Some(old) = sized.pop_oldest() else {
+            break;
+        };
+        evict_pixels(pool, old);
+    }
+    Ok(runner)
 }
 
 impl Detect for Detector {
@@ -753,7 +800,7 @@ impl Detect for Detector {
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
 
         let t_pre = Instant::now();
-        let mut pixels = take_pixels(&self.pool, sz);
+        let mut pixels = take_pixels(&self.pool, sz)?;
         let meta = HTTP_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             letterbox_rgb_into(
@@ -792,7 +839,7 @@ impl Detect for Detector {
             req,
             &self.info.classes,
             filter.as_deref(),
-        );
+        )?;
         let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
 
         Ok(DetectResult {

@@ -39,6 +39,11 @@ pub trait Tokens: Send + Sync {
 
 /// Messages to one prompt, in the model's chat layout.
 pub trait Chat: Send + Sync {
+    /// Whether a chat template is loaded.
+    fn has_template(&self) -> bool {
+        true
+    }
+
     fn render_options(
         &self,
         messages: &[Message],
@@ -78,8 +83,16 @@ pub(crate) fn image_slots(messages: &[Message]) -> Vec<usize> {
     (0..count).collect()
 }
 
+/// One tool definition passed to generation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub parameters: Option<serde_json::Value>,
+    pub strict: bool,
+}
+
 /// Settings for one answer, beyond the prompt.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Params {
     pub max_tokens: usize,
     pub min_tokens: usize,
@@ -109,10 +122,40 @@ pub struct Params {
     pub prompt_logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.
     pub tool_choice: ToolChoice,
+    /// Tool specifications available for this answer.
+    pub tools: Vec<ToolSpec>,
+    /// Whether multiple tool calls are allowed in one turn.
+    pub parallel_tool_calls: bool,
     /// Most tokens inside think blocks, if limited.
     pub thinking_budget: Option<u32>,
     /// Shared flag set when the caller cancels this answer.
     pub cancel: Option<tessera_engine::Cancel>,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            max_tokens: 0,
+            min_tokens: 0,
+            stop: Vec::new(),
+            format: None,
+            raw: false,
+            sampling: Sampling::default(),
+            penalties: Penalties::default(),
+            thinking: Thinking::default(),
+            sequence: Sequence::default(),
+            loop_guard: tessera_loopguard::Ask::default(),
+            starts_thinking: false,
+            starts_content: false,
+            logprobs: None,
+            prompt_logprobs: None,
+            tool_choice: ToolChoice::default(),
+            tools: Vec::new(),
+            parallel_tool_calls: true,
+            thinking_budget: None,
+            cancel: None,
+        }
+    }
 }
 
 /// Tool-calling policy for one chat answer.
@@ -144,6 +187,18 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// A server-side memory budget or allocation failure during inference.
+#[derive(Debug)]
+pub struct OverBudget(pub String);
+
+impl std::fmt::Display for OverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverBudget {}
 
 /// Why an answer ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +247,8 @@ pub enum Step {
         /// Prompt tokens that kept rows covered.
         cached: usize,
     },
+    /// This request failed without stopping the server.
+    Error { message: String, retryable: bool },
 }
 
 /// Takes each step. Returns false when it wants no more.
@@ -226,6 +283,11 @@ pub trait Generator: Send + Sync {
 
     fn supports_guides(&self) -> bool {
         true
+    }
+
+    /// Whether guided structured output formats are enabled.
+    fn supports_guided_formats(&self) -> bool {
+        self.supports_guides()
     }
 
     /// Opens a live sequence. `None`: the generator has none.
@@ -395,7 +457,11 @@ pub fn finish_vec(
 ) -> Result<Vec<f32>, Error> {
     if let Some(d) = dimensions {
         if d == 0 || d > v.len() {
-            return Err(format!("dimensions {d} out of range 1..={}", v.len()).into());
+            return Err(Refused(
+                format!("dimensions {d} out of range 1..={}", v.len()),
+                "dimensions",
+            )
+            .into());
         }
         v.truncate(d);
     }
@@ -412,8 +478,21 @@ pub fn finish_vec(
     Ok(v)
 }
 
+/// Static metadata for an embedding model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbedInfo {
+    pub dimensions: usize,
+    pub max_tokens: usize,
+    pub vision: bool,
+}
+
 /// Texts or multimodal items to vectors. Calls can block.
 pub trait Embed: Send + Sync {
+    /// Static metadata advertised on `/v1/models`, when known.
+    fn info(&self) -> Option<EmbedInfo> {
+        None
+    }
+
     fn embed(&self, texts: &[String]) -> Result<Embedded, Error>;
 
     fn embed_inputs(
@@ -426,10 +505,18 @@ pub trait Embed: Send + Sync {
             match item {
                 EmbedInput::Text(s) => texts.push(s.clone()),
                 EmbedInput::Tokens(_) => {
-                    return Err("this embedder does not accept token ids".into());
+                    return Err(Refused(
+                        "this embedder does not accept token ids".into(),
+                        "input",
+                    )
+                    .into());
                 }
                 EmbedInput::Messages { .. } => {
-                    return Err("this embedder does not accept multimodal messages".into());
+                    return Err(Refused(
+                        "this embedder does not accept multimodal messages".into(),
+                        "messages",
+                    )
+                    .into());
                 }
             }
         }
@@ -454,26 +541,35 @@ pub struct Image {
 }
 
 impl Image {
+    /// The picture as an 8-bit RGBA PNG.
+    pub fn png(&self) -> Result<Vec<u8>, Error> {
+        tessera_engine::codec::encode_png(self.width, self.height, &self.rgba)
+    }
+
     /// Each pixel as a `k` by `k` block.
-    pub fn scaled(&self, k: usize) -> Image {
-        let width = self.width * k;
-        let mut rgba = Vec::with_capacity(self.rgba.len() * k * k);
+    pub fn scaled(&self, k: usize) -> Result<Image, Error> {
+        let too_big = || format!("{k}x enlarged picture does not fit host memory");
+        let width = self.width.checked_mul(k).ok_or_else(too_big)?;
+        let len = (self.rgba.len().checked_mul(k)).and_then(|n| n.checked_mul(k));
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len.ok_or_else(too_big)?)
+            .map_err(|_| too_big())?;
         for y in 0..self.height * k {
             for x in 0..width {
                 let at = ((y / k) * self.width + x / k) * 4;
                 rgba.extend_from_slice(&self.rgba[at..at + 4]);
             }
         }
-        Image {
+        Ok(Image {
             width,
             height: self.height * k,
             rgba,
-        }
+        })
     }
 }
 
 /// The image sizes a painter makes, in pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Sizes {
     /// Width and height are multiples of this.
     pub step: usize,
@@ -552,83 +648,31 @@ pub trait Tune: Send + Sync {
     ) -> Result<serde_json::Value, String>;
 }
 
-/// Source of default sampling parameters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SamplingSource {
-    #[default]
-    Auto,
-    Model,
-    Greedy,
-}
-
-impl SamplingSource {
-    /// Load default sampling values for a checkpoint.
-    pub fn read(
-        self,
-        model: &std::path::Path,
-        config: &tessera_bundle::Overrides,
-        warn: impl FnOnce(&str),
-    ) -> Result<SamplingDefaults, String> {
-        const FILE: &str = "generation_config.json";
-        if self == Self::Greedy {
-            return Ok(SamplingDefaults::default());
-        }
-        let path = if model.is_file() {
-            model.with_file_name(FILE)
-        } else {
-            model.join(FILE)
-        };
-        let read = || {
-            let Some(file) = config.object(FILE, &path).map_err(|e| e.to_string())? else {
-                return match self {
-                    Self::Model => Err(format!("missing: write it or set [config.\"{FILE}\"]")),
-                    _ => Ok(SamplingDefaults::default()),
-                };
-            };
-            let auto = self == Self::Auto;
-            let sample = match (auto, file.get("do_sample")) {
-                (true, Some(v)) if !v.is_null() => {
-                    Some(v.as_bool().ok_or("do_sample must be a boolean")?)
-                }
-                _ => None,
-            };
-            let mut values: SamplingDefaults =
-                serde_json::from_value(file).map_err(|e| e.to_string())?;
-            values
-                .resolve(None, None, None, None, None, None)
-                .map_err(|(why, _)| why)?;
-            if sample == Some(false) {
-                values.temperature = Some(0.0);
-                values.think_temperature = None;
-            } else if !auto || sample == Some(true) || values != SamplingDefaults::default() {
-                values.temperature.get_or_insert(1.0);
-            }
-            Ok(values)
-        };
-        match read() {
-            Err(e) if self == Self::Auto => {
-                warn(&format!(
-                    "{}: {e}; using greedy sampling defaults",
-                    path.display()
-                ));
-                Ok(SamplingDefaults::default())
-            }
-            result => result.map_err(|e| format!("{}: {e}", path.display())),
-        }
-    }
-}
-
 /// The model's own values for unset request knobs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct SamplingDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub think_temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f32>,
 }
 
 impl SamplingDefaults {
+    /// Whether no sampling defaults are set.
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.think_temperature.is_none()
+            && self.top_p.is_none()
+            && self.top_k.is_none()
+            && self.min_p.is_none()
+    }
+
     /// Resolves request sampling knobs against model defaults.
     pub fn resolve(
         &self,
@@ -690,6 +734,8 @@ pub trait Recall: Send + Sync {
 /// A loaded model: each trait it serves.
 pub struct Model {
     pub info: Info,
+    /// Unix timestamp in seconds when the model loaded.
+    pub created: u64,
     pub tokens: Arc<dyn Tokens>,
     pub chat: Option<Arc<dyn Chat>>,
     /// The served `--default-reasoning-effort`.
@@ -698,6 +744,10 @@ pub struct Model {
     pub default_thinking_budget: Option<u32>,
     /// Model defaults for omitted request fields.
     pub default_sampling: SamplingDefaults,
+    /// Concurrent sequence slots, when known.
+    pub slots: Option<usize>,
+    /// KV cache capacity in tokens, when known.
+    pub kv_cache_tokens: Option<usize>,
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,
@@ -716,18 +766,26 @@ pub struct Model {
     pub tune: Option<Arc<dyn Tune>>,
     /// Disk-backed episodic recall, under `--recall-store`.
     pub recall: Option<Arc<dyn Recall>>,
+    /// Recipe shape knobs for host-side work like audio decode.
+    pub knobs: tessera_engine::Knobs,
 }
 
 impl Model {
     /// Starts a model with no task handlers.
     pub fn new(info: Info, tokens: Arc<dyn Tokens>) -> Self {
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         Self {
             info,
+            created,
             tokens,
             chat: None,
             default_effort: None,
             default_thinking_budget: None,
             default_sampling: SamplingDefaults::default(),
+            slots: None,
+            kv_cache_tokens: None,
             generator: None,
             embed: None,
             image: None,
@@ -742,190 +800,66 @@ impl Model {
             asks: None,
             tune: None,
             recall: None,
+            knobs: tessera_engine::Knobs::default(),
         }
+    }
+
+    /// Whether this model serves live voice conversations.
+    pub fn is_live(&self) -> bool {
+        self.generator.is_some() && self.stream_asr.is_some()
+    }
+
+    /// LLM companion model id for a live model.
+    pub fn llm_companion(&self) -> Option<String> {
+        if !self.is_live() {
+            return None;
+        }
+        match self.info.name.strip_suffix("-live") {
+            Some(base) if !base.is_empty() => Some(base.to_string()),
+            _ => Some(format!("{}-llm", self.info.name)),
+        }
+    }
+
+    /// STT companion model id for a live model.
+    pub fn stt_companion(&self) -> Option<&'static str> {
+        if !self.is_live() {
+            return None;
+        }
+        let id = match self.stream_asr.as_deref()?.info().model {
+            "nemotron_asr_stream" => "nemotron-3.5-asr-0.6b",
+            other => other,
+        };
+        (!id.is_empty() && id != self.info.name).then_some(id)
+    }
+
+    /// TTS companion model id for a live model.
+    pub fn tts_companion(&self) -> Option<&'static str> {
+        if !self.is_live() {
+            return None;
+        }
+        let id = self.speech.as_deref()?.info().model;
+        (!id.is_empty() && id != self.info.name).then_some(id)
+    }
+
+    /// Whether `id` names this model or its LLM companion.
+    pub fn accepts_llm(&self, id: &str) -> bool {
+        id == self.info.name || self.llm_companion().as_deref() == Some(id)
+    }
+
+    /// Whether `id` names this model or its STT companion.
+    pub fn accepts_stt(&self, id: &str) -> bool {
+        id == self.info.name || self.stt_companion() == Some(id)
+    }
+
+    /// Whether `id` names this model or its TTS companion.
+    pub fn accepts_tts(&self, id: &str) -> bool {
+        id == self.info.name || self.tts_companion() == Some(id)
+    }
+
+    /// Whether `id` names this model or any companion.
+    pub fn has_model(&self, id: &str) -> bool {
+        self.accepts_llm(id) || self.stt_companion() == Some(id) || self.tts_companion() == Some(id)
     }
 }
 
-pub mod watch {
-    //! A feed of a server's work, for a live view.
-
-    use super::{Finish, Step};
-    use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    use std::sync::{Arc, OnceLock};
-    use std::time::Instant;
-
-    /// How an answer ended.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum End {
-        Stop,
-        Length,
-        /// The client left, a stop, or a failed start.
-        Early,
-    }
-
-    /// One answer a server makes.
-    pub struct Run {
-        /// The response id, such as `chatcmpl-..`.
-        pub name: String,
-        pub route: &'static str,
-        pub model: String,
-        pub prompt: usize,
-        pub started: Instant,
-        first: OnceLock<Instant>,
-        tokens: AtomicUsize,
-        cached: AtomicUsize,
-        end: OnceLock<(Instant, End)>,
-        stop: AtomicBool,
-    }
-
-    impl Run {
-        pub fn new(name: &str, route: &'static str, model: &str, prompt: usize) -> Self {
-            Self {
-                name: name.into(),
-                route,
-                model: model.into(),
-                prompt,
-                started: Instant::now(),
-                first: OnceLock::new(),
-                tokens: AtomicUsize::new(0),
-                cached: AtomicUsize::new(0),
-                end: OnceLock::new(),
-                stop: AtomicBool::new(false),
-            }
-        }
-
-        /// When the first token or text came.
-        pub fn first(&self) -> Option<Instant> {
-            self.first.get().copied()
-        }
-
-        pub fn tokens(&self) -> usize {
-            self.tokens.load(Relaxed)
-        }
-
-        /// Prompt tokens the cache covered.
-        pub fn cached(&self) -> usize {
-            self.cached.load(Relaxed)
-        }
-
-        pub fn end(&self) -> Option<(Instant, End)> {
-            self.end.get().copied()
-        }
-
-        /// Asks the answer to end.
-        pub fn stop(&self) {
-            self.stop.store(true, Relaxed);
-        }
-    }
-
-    /// Takes what a server does, from many threads.
-    pub trait Watch: Send + Sync {
-        fn bound(&self, addr: SocketAddr, connections: usize);
-        fn ready(&self, model: &str, seconds: f64);
-        fn began(&self, run: Arc<Run>);
-        /// A run ended.
-        fn ended(&self);
-    }
-
-    static WATCH: OnceLock<Arc<dyn Watch>> = OnceLock::new();
-
-    /// Sets the process's watcher. The first call wins.
-    pub fn set(watch: Arc<dyn Watch>) {
-        let _ = WATCH.set(watch);
-    }
-
-    /// The server listens on `addr`.
-    pub fn bound(addr: SocketAddr, connections: usize) {
-        if let Some(watch) = WATCH.get() {
-            watch.bound(addr, connections);
-        }
-    }
-
-    /// The model `model` is ready.
-    pub fn ready(model: &str, seconds: f64) {
-        if let Some(watch) = WATCH.get() {
-            watch.ready(model, seconds);
-        }
-    }
-
-    /// Wraps an answer's step callback for the watcher.
-    pub fn watched<F: FnMut(Step) -> bool>(
-        name: &str,
-        route: &'static str,
-        model: &str,
-        prompt: usize,
-        mut each: F,
-    ) -> impl FnMut(Step) -> bool + use<F> {
-        let run = WATCH.get().map(|watch| {
-            let run = Arc::new(Run::new(name, route, model, prompt));
-            watch.began(run.clone());
-            Running(run)
-        });
-        move |step| {
-            let kept = run.as_ref().is_none_or(|r| r.step(&step));
-            let sent = each(step);
-            if !sent && let Some(run) = &run {
-                run.left();
-            }
-            sent && kept
-        }
-    }
-
-    /// One answer's hold on its run.
-    pub(crate) struct Running(pub(crate) Arc<Run>);
-
-    impl Running {
-        /// Records `step`. `false` after `Run::stop`.
-        pub(crate) fn step(&self, step: &Step) -> bool {
-            let run = &self.0;
-            match step {
-                Step::Token { .. } => {
-                    run.tokens.fetch_add(1, Relaxed);
-                    let _ = run.first.set(Instant::now());
-                }
-                Step::Text { token, .. } => {
-                    run.tokens.fetch_max(*token, Relaxed);
-                    let _ = run.first.set(Instant::now());
-                }
-                Step::Done {
-                    finish,
-                    tokens,
-                    cached,
-                    ..
-                } => {
-                    run.tokens.store(*tokens, Relaxed);
-                    run.cached.store(*cached, Relaxed);
-                    let end = match finish {
-                        _ if run.stop.load(Relaxed) => End::Early,
-                        Finish::Stop => End::Stop,
-                        Finish::Length => End::Length,
-                    };
-                    self.end(end);
-                }
-                _ => {}
-            }
-            !run.stop.load(Relaxed)
-        }
-
-        /// The client left.
-        pub(crate) fn left(&self) {
-            self.end(End::Early);
-        }
-
-        /// Sets the end once, then tells the watcher.
-        fn end(&self, end: End) {
-            if self.0.end.set((Instant::now(), end)).is_ok()
-                && let Some(watch) = WATCH.get()
-            {
-                watch.ended();
-            }
-        }
-    }
-
-    impl Drop for Running {
-        fn drop(&mut self) {
-            self.left();
-        }
-    }
-}
+pub mod watch;

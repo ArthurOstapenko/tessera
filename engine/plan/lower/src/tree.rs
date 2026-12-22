@@ -12,10 +12,11 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
-pub(crate) use own::sliding_ring_window;
-pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
+pub(crate) use own::{kept_flags, sliding_ring_window};
+pub use own::{sliding_ring, sliding_ring_slack};
 pub use pin::yoco_tail;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
     Composite, DType, DimName, Graph, NodeId, Op, Parts, Placement, Region, Role, Select, Shape,
@@ -86,6 +87,7 @@ pub(crate) fn lookup(sizes: &[(DimName, u64)], name: DimName) -> Option<u64> {
 pub struct Tree<'a> {
     pub g: &'a Graph,
     nodes: Vec<Node>,
+    input_scales: Arc<BTreeMap<String, f32>>,
     /// Per node: product of `node.shape`.
     elements: Vec<usize>,
     /// Per node: how many arguments and outputs name it.
@@ -123,10 +125,19 @@ pub struct Tree<'a> {
     pub index_rows: Option<(usize, usize)>,
     /// Operand precision for matrix-unit kernels.
     pub compute: Compute,
+    /// Quantized matmul activation preferences (`dense` and `moe`).
+    pub act_dtypes: tessera_kernel_registry::form::ActDtypes,
     /// Spot precision per graph node, when any spot sets one.
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
     pub knobs: Knobs,
+    /// Shared memory limit per thread group on the platform.
+    pub group_bytes: usize,
+    pub(crate) is_cuda: bool,
+    pub(crate) favored: Option<String>,
+    pub(crate) barred: Vec<String>,
+    pub(crate) scoped: Vec<crate::recipe::Scoped>,
+    pub(crate) labels: Vec<String>,
     /// The platform's architecture name, such as `sm_100`.
     pub chip: String,
     /// Threads per SIMD group on the platform.
@@ -336,7 +347,11 @@ impl<'a> Tree<'a> {
             roots.extend(pin::early_keeps(g, &full));
         } else if wants.0 != u32::MAX {
             // Keep every append a full launch would make.
-            roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
+            roots.extend((0..g.nodes.len()).filter(|&i| {
+                full[i]
+                    && (g.nodes[i].op.keeps()
+                        || matches!(g.nodes[i].op, Op::Qsa(q) if q.block_cache.is_some()))
+            }));
         }
         let needed = match wants.0 == u32::MAX {
             true => full.clone(),
@@ -345,7 +360,7 @@ impl<'a> Tree<'a> {
         let base_pins = pins;
         let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
         let mut spotted: HashMap<&str, Pins> = HashMap::new();
-        let (roles, role_clash) =
+        let (roles, role_clash, post_f32) =
             pin::output_roles(g, entry, base_pins, labels.as_deref(), &mut spotted);
         let in_moe = moe_nodes(g);
         let exact = pin::exact_f32(g);
@@ -361,6 +376,7 @@ impl<'a> Tree<'a> {
         let kept_forms = pin::kept_forms(g, base_pins, labels.as_deref(), &mut spotted, &mla_int4);
         let mut tree = Tree {
             g,
+            input_scales: pins.input_scales.clone(),
             nodes: Vec::with_capacity(g.nodes.len()),
             elements: Vec::with_capacity(g.nodes.len()),
             readers: Vec::new(),
@@ -376,6 +392,7 @@ impl<'a> Tree<'a> {
             sizes: sizes.to_vec(),
             kept,
             kept_form: pins.kept,
+            act_dtypes: pins.act_dtypes,
             kept_forms,
             kept_rows: None,
             kept_alloc_rows: None,
@@ -383,6 +400,12 @@ impl<'a> Tree<'a> {
             compute: Compute::default(),
             computes: Vec::new(),
             knobs: Knobs::default(),
+            group_bytes: usize::MAX,
+            is_cuda: false,
+            favored: None,
+            barred: Vec::new(),
+            scoped: Vec::new(),
+            labels: Vec::new(),
             chip: String::new(),
             lanes: crate::module::LANES,
             tile_lanes: tessera_codegen::TILE_LANES,
@@ -448,15 +471,11 @@ impl<'a> Tree<'a> {
                 {
                     F32_FORM
                 }
-                Op::View(View::Concat) if n.ty.placement == Placement::Partial => {
-                    let f = tree.node(args[0]).form;
-                    let same = |&a| tree.node(a).form.name() == f.name();
-                    if args.iter().all(same) { f } else { F32_FORM }
+                op if let Some(f) =
+                    pin::gather_view_form(&tree, op, n.ty.placement, &args, roles[i]) =>
+                {
+                    f
                 }
-                Op::View(View::Slice { .. }) if roles[i].is_none() => match tree.node(args[0]) {
-                    s if s.term == Term::Stage(Stage::AllReduce) => s.form,
-                    _ => pin::pinned_form(pins, &n.op, None, None, in_moe[i]),
-                },
                 op => pin::pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
             // Kernels read whole blocks, so a row holds whole ones.
@@ -526,7 +545,7 @@ impl<'a> Tree<'a> {
                         roles[i],
                         role_clash[i],
                         masked_topk[i],
-                        exact[i],
+                        exact[i] || post_f32[i],
                         in_moe[i],
                     ),
                     &mut sliced,
@@ -656,14 +675,29 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Number of TP ranks in this lowering (`>= 1`).
+    pub fn ranks(&self) -> usize {
+        self.parts.ranks()
+    }
+
+    /// Whether every rank owns an equal share.
+    pub fn even_parts(&self) -> bool {
+        self.parts.0.windows(2).all(|w| w[0] == w[1])
+    }
+
     /// This rank's part of a split weight.
     pub fn share(&self, t: T) -> Option<Share> {
         self.shares[t.0 as usize]
     }
 
     /// `(ranks, rank, count)` for an overlapping expert window.
-    pub fn overlap_info(&self, whole: usize, extra: u32) -> Option<(usize, usize, usize)> {
+    pub fn overlap_info(&self, whole: usize, extra: u32, tp: u32) -> Option<(usize, usize, usize)> {
         let rank = self.rank as usize;
+        if tp > 1 {
+            let (ep, _, ep_rank) = self.parts.group(tp, rank)?;
+            let (_, count) = Parts::even(ep).overlap_part(whole, extra, ep_rank)?;
+            return Some((ep, ep_rank, count));
+        }
         let (_, count) = self.parts.overlap_part(whole, extra, rank)?;
         Some((self.parts.ranks(), rank, count))
     }
@@ -778,6 +812,14 @@ impl<'a> Tree<'a> {
             }
         }
     }
+    /// Checkpoint calibration of a direct matrix input.
+    pub fn input_scale(&self, t: T) -> Option<f32> {
+        let Term::Leaf(Home::Weight(w)) = self.node(t).term else {
+            return None;
+        };
+        let p = tessera_graph::PathSeg::dotted(&self.g.weights[w as usize].path);
+        self.input_scales.get(&p).copied()
+    }
     /// Bytes of every weight the tree reads.
     pub fn weight_bytes(&self, pins: &Pins) -> usize {
         (0..self.len() as u32)
@@ -799,7 +841,10 @@ impl<'a> Tree<'a> {
     }
     /// Whether `t` mutates kept rows or fixed state.
     pub fn appends(&self, t: T) -> bool {
-        matches!(&self.node(t).term, Term::Op(op) if op.keeps())
+        matches!(
+            &self.node(t).term,
+            Term::Op(op) if op.keeps() || matches!(op, Op::Qsa(q) if q.block_cache.is_some())
+        )
     }
     pub(crate) fn output(&self, t: T) -> bool {
         self.is_output[t.0 as usize]
@@ -817,6 +862,13 @@ impl<'a> Tree<'a> {
     pub fn inner(&self, t: T, term: &Term) -> Option<&[T]> {
         let node = self.node(t);
         (node.term == *term && !self.root(t)).then_some(&node.args[..])
+    }
+    /// Strips unshared reshape views above `t`.
+    pub fn strip_reshapes(&self, mut t: T) -> T {
+        while !self.root(t) && matches!(self.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
+            t = self.node(t).args[0];
+        }
+        t
     }
     /// Whether a region rule claims `t` as an output.
     pub(crate) fn end(&self, t: T) -> bool {
@@ -881,6 +933,16 @@ impl<'a> Tree<'a> {
     /// Roots inside a cover at `t`. `None` if one leaks.
     pub(crate) fn absorbs(&self, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
         pin::absorbs(self, t, reads, writes)
+    }
+
+    /// Roots inside a cover with `(used, total)` shares.
+    pub(crate) fn absorbs_shares(
+        &self,
+        t: T,
+        reads: &[T],
+        writes: &[T],
+    ) -> Option<Vec<(T, usize, usize)>> {
+        pin::absorbs_shares(self, t, reads, writes)
     }
 
     /// Tree nodes a cover computes, with extra writes.

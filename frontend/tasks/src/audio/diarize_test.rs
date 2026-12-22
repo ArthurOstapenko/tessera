@@ -86,6 +86,7 @@ fn diarize_forms() {
             end: 0.4,
             speaker: None,
         }]),
+        segments: Vec::new(),
     };
     let pv = parsed(format_plain(&plain_tr, "verbose_json"));
     assert_eq!(pv["words"][0]["word"], "hello");

@@ -122,10 +122,12 @@ fn lanes_metal_fuses_after() {
     let mut draws = Noise(89);
     let tanh_finish: Finish = |_x, product| product.act(Act::Tanh);
     let add_finish: Finish = |x, product| x.add(&product);
-    let cases: [(u64, u64, Finish); 3] = [
+    let mul_finish: Finish = |x, product| x.mul(&product);
+    let cases: [(u64, u64, Finish); 4] = [
         (64, 128, tanh_finish),
         (256, 256, add_finish),
         (256, 520, tanh_finish),
+        (768, 768, mul_finish),
     ];
     for (k, n, fin) in cases {
         let g = finished(k, n, fin);
@@ -185,13 +187,71 @@ fn metal_picks_lanes_metal() {
         }
     }
     assert!(missed.is_empty(), "missed: {missed:?}");
-    for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-        let other = favoring_on(mock_platform(backend, arch, arch));
-        for (k, n) in [(64, 2304), (2304, 1024)] {
-            let plan = lower(&linear(k, n), 0, &[(Rows, 1)], &other).unwrap();
-            assert_eq!(lanes_threads(&plan), None, "{backend} 1x{k}->{n}");
+    let mut ultra_p = m5_max();
+    ultra_p.units = 80;
+    ultra_p.bandwidth = 1228e9;
+    let ultra = Device::guess(&host())
+        .on(ultra_p.clone())
+        .pinned(Pins::all(BF16_FORM))
+        .with_compute(Compute::Bf16);
+    for (k, n) in [
+        (3072, 24),
+        (3072, 72),
+        (3072, 256),
+        (3072, 512),
+        (3072, 768),
+        (3072, 1024),
+        (3072, 1536),
+        (3072, 3072),
+        (3072, 6144),
+        (3072, 262144),
+    ] {
+        let p = lower(&linear(k, n), 0, &[(Rows, 1)], &ultra).unwrap();
+        assert_eq!(names(&p), ["lanes_metal_bf16"], "m5 ultra 1x{k}->{n}");
+    }
+    let pm = lower(&dense(3072, 768, 9), 0, &[(Rows, 1)], &ultra).unwrap();
+    assert_eq!(names(&pm), ["lanes_metal_bf16"], "m5 ultra mul 1x3072->768");
+
+    ultra_p.arch = "applegpu_g17d".into();
+    ultra_p.name = "Apple M5 Ultra".into();
+    ultra_p.limits.msl_bfloat = true;
+    let ultra_bf16 = Device::guess(&host())
+        .on(ultra_p)
+        .pinned(Pins::all(BF16_FORM))
+        .with_compute(Compute::Bf16);
+    let mut fell = Vec::new();
+    for rows in [1u64, 4] {
+        for (k, n) in [
+            (3072, 24),
+            (3072, 72),
+            (3072, 256),
+            (3072, 512),
+            (3072, 768),
+            (3072, 1024),
+            (3072, 1536),
+            (3072, 3072),
+            (3072, 9216),
+            (3072, 262144),
+        ] {
+            let p = lower(&linear(k, n), 0, &[(Rows, rows)], &ultra_bf16).unwrap();
+            let got = names(&p);
+            let e = p.steps[0].kernel.source().entry().to_string();
+            if got != ["lanes_metal_bf16"] || !e.starts_with("lm_") {
+                fell.push((rows, k, n, got, e));
+            }
         }
     }
+    assert!(fell.is_empty(), "m5 ultra native fell back: {fell:?}");
+    for (n, want) in [(768, "lm_sn1"), (1024, "lm_m1_2c"), (1536, "lm_m1_2c")] {
+        let p = lower(&linear(3072, n), 0, &[(Rows, 1)], &ultra_bf16).unwrap();
+        assert_eq!(p.steps[0].kernel.source().entry(), want, "1x3072->{n}");
+    }
+    let pm = lower(&dense(3072, 768, 9), 0, &[(Rows, 1)], &ultra_bf16).unwrap();
+    assert_eq!(names(&pm), ["lanes_metal_bf16"], "m5 ultra bf16 mul");
+    assert!(
+        pm.steps[0].kernel.source().entry().starts_with("lm_"),
+        "m5 ultra bf16 mul fell back"
+    );
 }
 
 #[test]
@@ -296,10 +356,12 @@ fn knobs_tuned_parity() {
     type Case = (usize, u64, u64, &'static [&'static str], usize, bool);
     let cases: &[Case] = &[
         // Tuned single-row WideN with wide_simds=8 and non-multiple N tail.
-        (1, 256, 771, &["wide_simds=8"], 256, false),
+        (1, 256, 771, &["wide_simds=8", "m1_cols=4"], 256, false),
+        (1, 256, 771, &["wide_simds=4", "m1_cols=2"], 128, false),
         // wide_single=1 and native m=3 with odd N tail.
         (1, 256, 771, &["wide_single=1", "wide_simds=4"], 128, false),
         (3, 256, 771, &["mrow_simds=4"], 128, true),
+        (4, 256, 771, &["mrow_simds=4"], 128, true),
         (5, 256, 771, &["mrow_simds=4"], 128, true),
         (6, 256, 771, &["mrow_simds=4"], 128, true),
         // Newly eligible m=18 with mrow_simds=8 and odd N tail.

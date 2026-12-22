@@ -76,7 +76,7 @@ fn parses_and_runs() {
     let t = parse(c).unwrap();
     assert!(t.audio == Path::new("clip.wav") && t.resolve_speakers() == (Some(2), Some(2)));
     assert!(t.flags == ["--manifest", "k3"] && parse("--help").unwrap_err().is_help());
-    let bad = " |a.wav b.wav|a.wav --diarize --no-diarize|a.wav --format srt|a.wav --no-diarize --format rttm|a.wav --no-diarize --format diarized_json|a.wav --num-speakers 0|a.wav --min-speakers 3 --max-speakers 2|a.wav --num-speakers 2 --min-speakers 1";
+    let bad = " |a.wav b.wav|a.wav --diarize --no-diarize|a.wav --jsonl --format json|a.wav --format srt|a.wav --no-diarize --format rttm|a.wav --no-diarize --format diarized_json|a.wav --num-speakers 0|a.wav --min-speakers 3 --max-speakers 2|a.wav --num-speakers 2 --min-speakers 1";
     for case in bad.split('|') {
         assert!(parse(case.trim()).is_err(), "{case}");
     }
@@ -86,7 +86,7 @@ fn parses_and_runs() {
     let surf = &crate::surface::json()["commands"]["task"]["commands"]["transcribe"];
     let flags = surf["flags"].as_array().unwrap();
     let has = |k, v| flags.iter().any(|f| f["flag"] == k && f["takes"] == v);
-    assert!(surf["words"] == true && has("--no-diarize", false) && has("--manifest", true));
+    assert!(surf["words"] == true && has("--no-diarize", false) && has("--jsonl", false) && has("--manifest", true));
     assert!(format_clock(-1.0) == "00:00.00" && format_clock(59.996) == "01:00.00");
     let pid = std::process::id();
     let tmp = tessera_frontend_settings::read().temp.unwrap();
@@ -107,7 +107,10 @@ fn parses_and_runs() {
     let s = run(&m, &wav, "--num-speakers 2").unwrap();
     assert_eq!(s.text, "[00:00.00 - 01:05.40] SPEAKER_00: hi\n");
     let q = stub.0.lock().unwrap().clone().unwrap();
-    assert!(q.min_speakers == Some(2) && q.max_speakers == Some(2) && !q.timestamps);
+    assert!(q.min_speakers == Some(2) && q.max_speakers == Some(2) && q.timestamps);
+    let jl = run(&m, &wav, "--jsonl").unwrap();
+    assert_eq!(jl.records.len(), 1);
+    assert!(jl.records[0]["speaker"] == "SPEAKER_00" && jl.records[0]["words"].is_array());
     for spec in "json:speakers diarized_json:task verbose_json:model".split(' ') {
         let (f, k) = spec.split_once(':').unwrap();
         let r = &run(&m, &wav, &format!("--format {f}")).unwrap().records[0];
@@ -122,6 +125,8 @@ fn parses_and_runs() {
     assert_eq!(run(&m, &wav, "--no-diarize").unwrap().text, "plain\n");
     m.diarize = None;
     assert_eq!(run(&m, &wav, "").unwrap().text, "plain\n");
+    let pjl = run(&m, &wav, "--jsonl").unwrap();
+    assert_eq!(pjl.records[0]["text"], "plain");
     let j = run(&m, &wav, "--format json").unwrap();
     assert_eq!(j.records[0]["text"], "plain");
     let e = |x| run(&m, &wav, x).unwrap_err().to_string();

@@ -36,3 +36,16 @@ impl PromptLookup {
         })
     }
 }
+
+impl SuffixState {
+    /// Finds a continuation after the accepted pending rows.
+    pub fn after(&mut self, history: &[u32], tail: &[u32], limit: usize) -> Option<Vec<u32>> {
+        self.sync(history);
+        let max_out = limit.min(self.cfg.max_k);
+        if max_out == 0 {
+            return None;
+        }
+        let (_, best_pos) = self.find_pos(history, tail, self.cfg.min_len)?;
+        Some(Self::take_cont(history, tail, best_pos, max_out))
+    }
+}

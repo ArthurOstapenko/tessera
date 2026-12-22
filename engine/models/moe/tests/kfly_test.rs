@@ -2,7 +2,7 @@
 
 use tessera_graph::{Graph, verify};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_models_core::{Stack, Steps};
+use tessera_models_core::shared::{Stack, Steps};
 use tessera_models_moe::hy4::{Config, KflyMeldConfig, KflyMeldMode, PlainLatent, stepper};
 use tessera_testkit::{Noise, max_abs_diff, weights};
 

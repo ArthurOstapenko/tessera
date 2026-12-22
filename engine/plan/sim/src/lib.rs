@@ -5,16 +5,19 @@
     reason = "the workspace dead code check removes unused is_empty"
 )]
 
-mod cost;
-mod known;
-mod nvidia;
-mod pool;
-mod zone;
+tessera_automod::dir!("src", private);
 
 use serde::{Deserialize, Serialize};
 
 pub use cost::{Cost, FIXED, Sample, Timings};
 pub use known::{generic, known, m3_pro};
+
+/// Measured L2 cache bytes for a known hardware model.
+pub fn known_cache(backend: &str, name: &str) -> Option<usize> {
+    let chip = known(&format!("{backend} {name}"))?;
+    let c = chip.constants().iter().find(|(n, _)| *n == "cache")?.1;
+    (c.value > 0.0).then_some(c.value as usize)
+}
 pub use pool::{Fit, Pool};
 pub use zone::{Cluster, Link, Zone, ZoneKind};
 
@@ -116,6 +119,3 @@ pub trait Chip: std::fmt::Debug + Send + Sync {
     /// Every constant the model reads, by name.
     fn constants(&self) -> Vec<(&'static str, Const)>;
 }
-
-#[cfg(test)]
-mod sim_test;

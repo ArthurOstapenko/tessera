@@ -12,15 +12,17 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
     let (bufs, args) = unsafe { ((*ctx).bufs, (*ctx).args) };
     // SAFETY: `cpu_trellis_a8` always passes 13 args.
     let a = unsafe { std::slice::from_raw_parts(args, 13) };
-    let (phase, m, n, k, tile, k4, turned) = (
+    let (phase, m, n, k, tile, k4, turned_mode) = (
         a[6].bits,
         a[7].bits as usize,
         a[8].bits as usize,
         a[9].bits as usize,
         (a[10].bits as usize).max(1),
         a[11].bits as usize,
-        a[12].bits != 0,
+        a[12].bits,
     );
+    let turned = turned_mode != 0;
+    let in_wht = turned_mode == 1;
     if m == 0 || n == 0 || k == 0 {
         return;
     }
@@ -75,6 +77,7 @@ pub(crate) unsafe extern "C" fn cpu_trellis_a8(ctx: *const Ctx, lo: usize, hi: u
                     row0,
                     rows: row1 - row0,
                     turned,
+                    in_wht,
                 };
                 // SAFETY: `pb` bounds checked for disjoint row ranges.
                 unsafe {

@@ -1,12 +1,14 @@
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
+use crate::task::SamplingSource;
 use crate::task::{Load, ready_line};
 use serde_json::json;
 use std::sync::{Arc, OnceLock, mpsc};
+use tessera_bundle::Overrides;
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_routes::Fault;
 use tessera_routes::mocks::{MockTokens, models_call, served};
-use tessera_tasks::api::{Info, SamplingSource};
+use tessera_tasks::api::{Info, SamplingDefaults};
 #[test]
 fn health_boot_phases() {
     let (open, slot) = (Arc::new(Open::default()), Arc::new(OnceLock::new()));
@@ -105,30 +107,46 @@ fn loading_flags() {
     assert!(o.flag("--read-threads", "0".into()).is_none());
     assert!(o.flag("--loop-guard", "min=16".into()).is_some());
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
+    let def = crate::start::http_limits(&o);
+    assert_eq!(def.body_limit("/v1/chat/completions"), 32 << 20);
+    assert_eq!(def.body_limit("/v1/diarize"), 256 << 20);
+    assert_eq!(def.body_limit("/v1/audio/transcriptions"), 256 << 20);
+    for (raw, want) in [("256M", 256 << 20), ("1G", 1 << 30), ("1024", 1024)] {
+        assert!(o.flag("--max-body", raw.into()).is_some() && o.max_body == Some(want));
+    }
+    assert!(o.flag("--max-body", "0".into()).is_none());
+    assert!(o.flag("--max-body", "bogus".into()).is_none());
+    let custom = crate::start::http_limits(&o);
+    assert_eq!(custom.body_limit("/v1/chat/completions"), 1024);
+    assert_eq!(custom.body_limit("/v1/diarize"), 1024);
     let h = crate::start::help();
     assert!(h.contains("/v1/chat/completions") && h.contains("/v1/audio/transcriptions"));
+    assert!(h.contains("/v1/diarize") && !crate::task::names().contains(&"diarize"));
+    assert!(o.flag("--task", "diarize".into()).is_some() && o.task == "transcribe");
+    let dir = tessera_testkit::Scratch::new("diar-detect");
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"nemotron3_diarization"}"#).unwrap();
+    o.model = dir.to_path_buf();
+    assert!(crate::task::transcribe::is_diarizer(&o).unwrap());
 }
 
 #[test]
 fn health_progress_during_prepare() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::sync::Barrier;
 
     let dir = tessera_testkit::Scratch::new("early-health");
     let port_file = dir.join("port");
 
-    let started = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
+    let (ready, started) = mpsc::channel();
+    let (release, held) = mpsc::channel();
     let probe = Options {
         host: "127.0.0.1".into(),
         port: 0,
         port_file: Some(port_file.clone()),
         ..Options::default()
     };
-    let (s2, r2) = (started.clone(), release.clone());
     let handle = std::thread::spawn(move || {
-        crate::start::run_preparing(probe, move |open| {
+        crate::start::run_preparing(probe, move |_, open| {
             let open = open.expect("standalone run passes Open");
             let step = Progress::new(open).step(
                 "model-loader demo: the recipe's weights",
@@ -136,14 +154,17 @@ fn health_progress_during_prepare() {
                 Some(1000),
             );
             step.advance(420);
-            s2.wait();
-            r2.wait();
+            ready.send(()).unwrap();
+            held.recv().unwrap();
             step.finish();
             Err("stop after prepare test".into())
         })
     });
 
-    started.wait();
+    // The sender drops when the server fails before `prepare`.
+    if started.recv().is_err() {
+        panic!("no prepare: {:?}", handle.join());
+    }
     let port: u16 = std::fs::read_to_string(&port_file)
         .expect("port file written before prepare finishes")
         .trim()
@@ -154,7 +175,7 @@ fn health_progress_during_prepare() {
         .unwrap();
     let mut raw = String::new();
     conn.read_to_string(&mut raw).unwrap();
-    release.wait();
+    release.send(()).unwrap();
 
     let err = handle.join().unwrap().unwrap_err();
     assert_eq!(err, "stop after prepare test");
@@ -168,4 +189,75 @@ fn health_progress_during_prepare() {
     assert_eq!(steps[0]["unit"], "bytes");
     assert_eq!(steps[0]["done"], 420);
     assert_eq!(steps[0]["total"], 1000);
+}
+
+#[test]
+fn sampling_sources() {
+    use SamplingSource::{Auto, Greedy, Model};
+    let dir = tessera_testkit::Scratch::new("sampling-source");
+    let weights = dir.join("weights.gguf");
+    std::fs::write(&weights, []).unwrap();
+    let d = |v| serde_json::from_value::<SamplingDefaults>(v).unwrap();
+    let none = SamplingDefaults::default();
+    let filters = d(json!({"temperature": 1.0, "top_p": 0.8}));
+    let want = d(json!({"temperature": 0.6, "think_temperature": 0.9, "top_p": 0.8, "top_k": -1}));
+    let greedy = d(json!({"temperature": 0.0, "top_p": 0.8, "top_k": -1}));
+    let (plain, mut recipe) = (Overrides::default(), Overrides::default());
+    recipe.set("generation_config.json", "top_p", json!(0.8));
+    let sampled =
+        r#"{"do_sample":true,"temperature":0.6,"top_p":1,"think_temperature":0.9,"top_k":-1}"#;
+    let fixed = r#"{"do_sample":false,"temperature":0.6,"think_temperature":0.9,"top_k":-1}"#;
+    let eos = r#"{"eos_token_id":[1,2],"presence_penalty":1.0}"#;
+    let hot = d(json!({"temperature": 1.0}));
+    for (text, cfg, mode, out) in [
+        (None, &plain, Auto, Some(none)),
+        (None, &plain, Model, None),
+        (None, &recipe, Model, Some(filters)),
+        (Some(sampled), &recipe, Auto, Some(want)),
+        (Some(sampled), &plain, Greedy, Some(none)),
+        (Some(fixed), &recipe, Model, Some(want)),
+        (Some(fixed), &recipe, Auto, Some(greedy)),
+        (Some(eos), &plain, Auto, Some(none)),
+        (Some(r#"{"do_sample":true}"#), &plain, Auto, Some(hot)),
+        (Some(r#"{"top_p":0.8}"#), &plain, Auto, Some(filters)),
+        (Some(r#"{"top_p":0.8}"#), &plain, Model, Some(filters)),
+    ] {
+        match text {
+            Some(text) => std::fs::write(dir.join("generation_config.json"), text).unwrap(),
+            None => drop(std::fs::remove_file(dir.join("generation_config.json"))),
+        }
+        let got = mode.read(&weights, cfg, |msg| panic!("warned: {msg}"));
+        match out {
+            Some(out) => assert_eq!(got, Ok(out)),
+            None => assert!(got.unwrap_err().contains("generation_config.json")),
+        }
+    }
+    let mut bad = Overrides::default();
+    bad.set("generation_config.json", "top_k", json!(20));
+    for text in ["{", "[]", "null", r#"{"top_p":1.5}"#] {
+        std::fs::write(dir.join("generation_config.json"), text).unwrap();
+        let mut warned = false;
+        assert_eq!(Auto.read(&dir, &bad, |_| warned = true), Ok(none));
+        assert!(warned && Model.read(&dir, &bad, |_| unreachable!()).is_err());
+    }
+}
+
+#[test]
+fn embed_shape_bounds() {
+    use crate::task::embed::embed_shape;
+    use tessera_bundle::family::encoder::{Shape, default_shape};
+    let mut o = Options::default();
+    assert!(!o.max_model_len_explicit && o.flag("--max-model-len", "8192".into()).is_some());
+    assert!(o.max_model_len_explicit && o.max_model_len == 8192);
+    let dir = tessera_testkit::Scratch::new("embed-default-shape");
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_vl"}"#).unwrap();
+    let vl = default_shape(&dir, &Overrides::default()).unwrap();
+    let eg = Shape { max_tokens: 1024, seqs: 16, rows: 4096 };
+    for (b, l, r, want) in [
+        (vl, Some(8192), None, (8192, 8192)), (vl, None, Some(4096), (4096, 4096)),
+        (vl, Some(4096), Some(8192), (4096, 8192)), (eg, Some(512), None, (512, 4096)),
+    ] {
+        let s = embed_shape(b, l, r);
+        assert_eq!((s.max_tokens, s.rows), want);
+    }
 }

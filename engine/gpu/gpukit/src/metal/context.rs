@@ -232,6 +232,7 @@ impl Drop for CaptureGuard {
 
 struct Inner {
     id: u64,
+    drain_failures: Arc<AtomicU64>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     arch: String,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -239,6 +240,12 @@ struct Inner {
     allocs: Mutex<Allocs>,
     msl_bfloat: OnceLock<bool>,
     tensor_ops: OnceLock<bool>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        super::forget_drain_failures(self.id);
+    }
 }
 
 // SAFETY: Metal objects are thread-safe, and the buffers are locked.
@@ -265,6 +272,7 @@ fn finish_pending(pending: MetalPending, ops: &mut MetalOps<'_>) -> Result<f64, 
         }
         Err(e) => {
             super::fail_ticket(owner, target);
+            super::note_drain_failure(owner);
             Err(e)
         }
     }
@@ -278,6 +286,12 @@ fn compile_error(err: Retained<NSError>) -> Error {
     Error::Compile(err.localizedDescription().to_string())
 }
 
+pub(super) fn alloc_error(requested: usize, max_buffer: usize) -> Error {
+    Error::Metal(format!(
+        "buffer allocation failed: requested {requested} bytes, maxBufferLength {max_buffer} bytes"
+    ))
+}
+
 impl Context {
     /// Opens the default device.
     pub fn new() -> Result<Self, Error> {
@@ -286,8 +300,12 @@ impl Context {
             .newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS)
             .or_else(|| device.newCommandQueue())
             .ok_or(Error::Gpu("failed to create Metal command queue"))?;
+        let id = NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let drain_failures = Arc::new(AtomicU64::new(0));
+        super::register_drain_failures(id, Arc::downgrade(&drain_failures));
         Ok(Self(Arc::new(Inner {
-            id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            drain_failures,
             arch: super::gpu_arch(&device),
             device,
             queue,
@@ -321,6 +339,7 @@ impl Context {
     /// Apple GPUs run 32 lanes together. The rest is asked.
     pub fn limits(&self) -> Limits {
         let device = &self.0.device;
+        let max_buf = device.maxBufferLength() as u64;
         Limits {
             lanes: 32,
             group_bytes: device.maxThreadgroupMemoryLength(),
@@ -330,6 +349,7 @@ impl Context {
             pdl: false,
             msl_bfloat: self.supports_msl_bfloat(),
             tensor_ops: self.supports_tensor_ops(),
+            max_buffer_bytes: (max_buf > 0).then_some(max_buf),
         }
     }
 
@@ -426,11 +446,13 @@ impl Context {
     /// Allocates a zeroed shared Metal buffer.
     fn make_buffer(&self, size: usize) -> Result<Buf, Error> {
         let shared = MTLResourceOptions::StorageModeShared;
+        let req = size.max(4);
+        let max_buf = self.0.device.maxBufferLength();
         let buffer = self
             .0
             .device
-            .newBufferWithLength_options(size.max(4), shared)
-            .ok_or(Error::Gpu("buffer allocation"))?;
+            .newBufferWithLength_options(req, shared)
+            .ok_or_else(|| alloc_error(req, max_buf))?;
         let all = buffer.length();
         unsafe { std::ptr::write_bytes(buffer.contents().as_ptr().cast::<u8>(), 0, all) };
         Ok(buffer)
@@ -899,6 +921,10 @@ impl Device for Context {
                 Ok(None)
             }
         }
+    }
+
+    fn drain_failures(&self) -> u64 {
+        self.0.drain_failures.load(Ordering::Relaxed)
     }
 
     fn note_queued(&self) -> u64 {

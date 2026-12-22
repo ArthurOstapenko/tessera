@@ -14,7 +14,6 @@ use tessera_graph::Mask;
 
 #[doc(hidden)]
 pub use tessera_registry::register;
-pub use tessera_registry::{adopt, scatter};
 
 /// The sizes one attention works over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,14 +347,14 @@ impl PartialEq for Rule {
     }
 }
 
-adopt! {
-    pub static RULES: All<Rule>, key |r| r.name;
+tessera_registry::registry! {
+    pub static RULES: All<Rule>;
 }
 
 /// Lists declined composite bodies. Its closure names rules here.
 pub type Declines = for<'a> fn(&Tree<'a>, &dyn Fn(&str) -> bool) -> Vec<String>;
 
-adopt! {
+tessera_registry::registry! {
     /// Each linked scan for declined composite bodies.
     pub static DECLINES: All<Declines>;
 }
@@ -364,24 +363,21 @@ fn none_declined(_: &Tree, _: &dyn Fn(&str) -> bool) -> Vec<String> {
     Vec::new()
 }
 
-scatter! {
-    // A link section must hold one entry.
-    #[scatter(DECLINES)]
-    static NO_SCAN: Declines = none_declined;
-}
+// A link section must hold one entry on Linux.
+register!([DECLINES]: All<Declines>, "none" => none_declined);
 
 /// Registers a rule. Selection then asks it at every node.
 #[macro_export]
 macro_rules! rule {
     ($name:literal, $propose:path) => {
         const _: () = {
-            $crate::rule::scatter! {
-                #[scatter($crate::rule::RULES)]
-                static RULE: $crate::rule::Rule = $crate::rule::Rule {
+            $crate::rule::register! {
+                [$crate::rule::RULES]: All<$crate::rule::Rule>,
+                $name => $crate::rule::Rule {
                     name: $name,
                     propose: &($propose as $crate::rule::ProposeFn),
                     module: module_path!(),
-                };
+                }
             }
         };
     };
@@ -403,13 +399,13 @@ macro_rules! rule {
                 why_not: $why,
                 lacks: $lacks,
             };
-            $crate::rule::scatter! {
-                #[scatter($crate::rule::RULES)]
-                static RULE: $crate::rule::Rule = $crate::rule::Rule {
+            $crate::rule::register! {
+                [$crate::rule::RULES]: All<$crate::rule::Rule>,
+                $name => $crate::rule::Rule {
                     name: $name,
                     propose: &FAST,
                     module: module_path!(),
-                };
+                }
             }
         };
     };
@@ -475,7 +471,8 @@ pub fn rules() -> Vec<&'static Rule> {
 
 /// The registered rules and `made`, in name order.
 pub(crate) fn rules_with(made: &[&'static Rule]) -> Vec<&'static Rule> {
-    let mut all: Vec<&'static Rule> = RULES.iter().chain(made.iter().copied()).collect();
+    let mut all: Vec<&'static Rule> = RULES.iter().map(|r| &r.value).collect();
+    all.extend_from_slice(made);
     all.sort_by_key(|r| r.name);
     all
 }

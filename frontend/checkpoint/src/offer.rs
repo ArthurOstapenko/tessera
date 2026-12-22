@@ -2,7 +2,7 @@
 
 use crate::Error;
 use std::sync::{Arc, LazyLock};
-use tessera_engine::storage::{Bf16, F16, F32, Form};
+use tessera_engine::storage::{Bf16, Block128F16, F16, F32, Form};
 use tessera_engine::{E4M3, Filed};
 
 /// How a slice's elements lie in the file.
@@ -18,6 +18,7 @@ impl Stored {
     pub const F32: Self = Self::Form(&F32);
     pub const BF16: Self = Self::Form(&Bf16);
     pub const F16: Self = Self::Form(&F16);
+    pub const B128_F16: Self = Self::Form(&Block128F16);
 
     /// The name manifests write.
     pub fn name(&self) -> &'static str {
@@ -76,8 +77,17 @@ impl Slice {
 /// A checkpoint: slices listed up front, bytes read on demand.
 pub trait Offer: Send + Sync {
     fn slices(&self) -> Vec<Slice>;
+    /// Calibrated NVFP4 activation scale for this weight.
+    fn input_scale(&self, _name: &str) -> Option<f32> {
+        None
+    }
     /// Per-expert widths of a mixed trellis tensor.
     fn mixed_widths(&self, _name: &str) -> Option<Vec<u32>> {
+        None
+    }
+    /// Required `[out, in]` share alignment.
+    /// Zero is invalid.
+    fn share_align(&self, _name: &str) -> Option<[usize; 2]> {
         None
     }
     /// True if `name` decodes quantized bytes to float.
@@ -159,8 +169,14 @@ macro_rules! forward_offer {
     (@one max_readers, $($t:tt)*) => {
         $crate::forward_offer!(@bare max_readers -> usize, $($t)*);
     };
+    (@one input_scale, $($t:tt)*) => {
+        $crate::forward_offer!(@fn input_scale() -> Option<f32>, $($t)*);
+    };
     (@one mixed_widths, $($t:tt)*) => {
         $crate::forward_offer!(@fn mixed_widths() -> Option<Vec<u32>>, $($t)*);
+    };
+    (@one share_align, $($t:tt)*) => {
+        $crate::forward_offer!(@fn share_align() -> Option<[usize; 2]>, $($t)*);
     };
     (@one is_decoded_float, $($t:tt)*) => {
         $crate::forward_offer!(@fn is_decoded_float() -> bool, $($t)*);
@@ -350,7 +366,9 @@ impl Offer for OfferOverlay {
         out
     }
     fwd_pick! {
+        input_scale() -> Option<f32>;
         mixed_widths() -> Option<Vec<u32>>;
+        share_align() -> Option<[usize; 2]>;
         is_decoded_float() -> bool;
         floats() -> Result<Vec<f32>, Error>;
         float_rows(rows: (usize, usize)) -> Result<Vec<f32>, Error>;

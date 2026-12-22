@@ -9,7 +9,7 @@ use tessera_lower::{
     ByBackend, Device, Draft, Kernel, Launch, Limits, Needs, Platform, Rule, Settings, Source,
     Step, T, Tree, lower,
 };
-use tessera_models_core::preset;
+use tessera_models_core::shared::preset;
 // Links the presets this test names.
 use tessera_models_dense as _;
 use tessera_models_encoders as _;
@@ -236,7 +236,7 @@ fn wide_run(name: &str) -> Vec<&'static str> {
                 }
             }
             for step in &plan.steps {
-                if step.kernel.needs().lanes == 64 {
+                if step.kernel.needs().lanes == tessera_lower::Lanes::Exactly(64) {
                     ran.insert(step.kernel.name());
                 }
             }
@@ -261,5 +261,5 @@ wide_host! {
     wide_granite: "granite" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lane_softmax", "lanes", "listed_attend", "tiled_64x64"];
     wide_inkling2: "inkling2" => ["l2_clip_scatter", "lane_add_norm", "lane_add_rms", "lane_add_rms_save", "lane_norm", "lane_rms", "lane_softmax", "lanes", "listed_attend", "pair_lane_rms", "rms_scatter", "tiled_64x64"];
     wide_deepseek: "deepseek" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "mla_kv_scatter", "stacked_lanes", "tiled_64x64"];
-    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "norm_rope", "rms_scatter", "tiled_64x64"];
+    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "norm_rope", "post_norm_add", "post_norm_add_norm", "rms_scatter", "tiled_64x64"];
 }

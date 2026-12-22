@@ -50,7 +50,7 @@ tessera_lower::knob_table! {
 pub(crate) mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_kernel_registry::kernel_base! {
+    tessera_lower::kernel_base! {
         kernel "dflash_markov";
         abstract {}
         concrete { dm_threads: DM_THREADS = 128; }
@@ -307,6 +307,7 @@ fn dm_launches(k: &DSparkMarkov, step: &Step) -> Vec<Launch> {
             step.out(),
             Arg::count(d0),
             Arg::count(d1),
+            Arg::count(k.whole),
             Arg::count(usize::from(k.flags)),
         ]),
         Kind::Pack => {

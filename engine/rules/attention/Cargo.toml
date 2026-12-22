@@ -7,11 +7,10 @@ publish.workspace = true
 description = "Attention kernels for the CPU and the GPU, registered as lowering rules"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-codegen = { workspace = true }
-tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-cuda-delta = { workspace = true }

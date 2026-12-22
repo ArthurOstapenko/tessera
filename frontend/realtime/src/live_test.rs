@@ -1,0 +1,198 @@
+use crate::live::{Input, LiveWire, close, create};
+use crate::peer::Peer;
+use crate::playout::{FRAME, Playout, RATE};
+use crate::realtime_test::{Answers, Mock, done_step, model, prompt};
+use crate::wire::Wire;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+use str0m::change::SdpAnswer;
+use str0m::media::{Direction, MediaKind};
+use tessera_chat::{Message, RenderOptions, ResponseParser};
+use tessera_http::{Body, Request, Response, base64};
+use tessera_tasks::Error;
+use tessera_tasks::api::{Chat, Model};
+
+const PATH: &str = "/v1/live/sessions";
+
+/// Renders like [`Mock`], and reads function calls.
+struct Caller(ResponseParser);
+
+impl Chat for Caller {
+    fn render_options(&self, m: &[Message], o: &RenderOptions) -> Result<String, Error> {
+        Mock(false).render_options(m, o)
+    }
+    fn response(&self) -> Option<&ResponseParser> {
+        Some(&self.0)
+    }
+}
+
+fn post(path: &str, body: &Value) -> Request {
+    Request {
+        method: "POST".into(),
+        path: path.into(),
+        body: body.to_string().into_bytes(),
+        ..Request::default()
+    }
+}
+
+fn body(response: Response) -> Value {
+    let Body::Full { bytes, .. } = response.body else {
+        panic!("expected a full body");
+    };
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Calls the server from a peer acting as the browser.
+fn dial(model: &Model, session: Value) -> (Value, Arc<LiveWire>, Receiver<Input>) {
+    let mut peer = Peer::open("a=candidate:1 1 udp 1 127.0.0.1 9 typ host").unwrap();
+    let mut api = peer.rtc.sdp_api();
+    let audio = api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    api.add_channel("oai-events".into());
+    let (offer, pending) = api.apply().unwrap();
+    let sdp = offer.to_sdp_string();
+    let ask = json!({"session":session,"transport":{"type":"webrtc","sdp":sdp}});
+    let response = create(model, &post(PATH, &ask));
+    assert_eq!(response.status, 201);
+    let made = body(response);
+    let answer = made["transport"]["sdp"].as_str().unwrap();
+    let answer = SdpAnswer::from_sdp_string(answer).unwrap();
+    peer.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+    peer.audio = Some(audio);
+    let (inbox, heard) = channel();
+    let mic = Arc::new(LiveWire::new(String::new(), 0, inbox.clone()));
+    let wire = mic.clone();
+    std::thread::spawn(move || peer.run(&wire, &inbox));
+    (made["session"].clone(), mic, heard)
+}
+
+fn next(heard: &Receiver<Input>) -> Input {
+    heard.recv_timeout(Duration::from_secs(20)).unwrap()
+}
+
+/// Fails after 20 s of audio without the event.
+fn wait(heard: &Receiver<Input>, kind: &str) -> Value {
+    for _ in 0..1000 {
+        if let Input::Event(text) = next(heard) {
+            let event: Value = serde_json::from_str(&text).unwrap();
+            if event["type"] == kind {
+                return event;
+            }
+        }
+    }
+    panic!("no {kind}");
+}
+
+/// Waits until the speaker is loud, or is quiet.
+fn listen(heard: &Receiver<Input>, loud: bool) {
+    for _ in 0..1000 {
+        if let Input::Pcm(pcm) = next(heard)
+            && pcm.iter().any(|s| s.abs() > 0.01) == loud
+        {
+            return;
+        }
+    }
+    panic!("speaker never turned loud: {loud}");
+}
+
+#[test]
+fn live_call() {
+    let stub = Arc::new(Mock(false));
+    let mut m = model(stub.clone());
+    assert_eq!(create(&m, &post(PATH, &json!({}))).status, 404);
+    let (tx, replies) = channel();
+    let cfg = r#"{"response_template":{"fields":{"tool_calls":{"open":"<call>","close":"</call>","content":"json"}}}}"#;
+    let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
+    m.chat = Some(Arc::new(Caller(parser)));
+    m.generator = Some(Arc::new(Answers(tx, false)));
+    m.speech = Some(Arc::new(crate::voice_test::Engine::default()));
+    m.stream_asr = Some(stub);
+    let sdp = json!({"type":"webrtc","sdp":"v=0"});
+    let other = json!({"session":{"model":"other"},"transport":sdp});
+    assert_eq!(create(&m, &post(PATH, &other)).status, 404);
+    for (session, transport, param) in [
+        (json!({}), &json!({"type":"sip"}), "transport.type"),
+        (json!({}), &sdp, "transport.sdp"),
+        (json!({"input":[{}]}), &sdp, "session.input"),
+        (json!({"delegation":{}}), &sdp, "session.delegation"),
+    ] {
+        let ask = json!({"session":session,"transport":transport});
+        let refused = create(&m, &post(PATH, &ask));
+        assert_eq!(refused.status, 400);
+        assert_eq!(body(refused)["error"]["param"], param);
+    }
+
+    let said = |role: &str, text: &str| json!({"type":"message","role":role,"content":[{"type":"input_text","text":text}]});
+    let config = json!({
+        "model": "m",
+        "instructions": "A",
+        "delegation": {"type":"client"},
+        "audio": {"output":{"voice":"cedar"}},
+        "input": [said("developer", "B"), said("user", "C")],
+    });
+    let (session, mic, heard) = dial(&m, config);
+    assert_eq!(session["audio"]["output"]["voice"], "default");
+    assert_eq!(wait(&heard, "session.started")["session"], session);
+
+    // The client's text is spoken without the model.
+    mic.emit(json!({"type":"session.commentary.append","content":"Hello there."}));
+    let ack = wait(&heard, "session.commentary.appended");
+    assert_eq!(ack["client_event_id"], "event_1");
+    let spoken = wait(&heard, "session.output_transcript.delta");
+    assert_eq!(spoken["delta"], " Hello there.");
+    listen(&heard, true);
+    listen(&heard, false);
+
+    // The model hands a spoken request to the client.
+    let tone = |i: usize| (((i as f32 * 0.13).sin() * 12000.0) as i16).to_le_bytes();
+    let tone: Vec<u8> = (0..RATE as usize / 2).flat_map(tone).collect();
+    let talk = json!({"type":"response.output_audio.delta","item_id":"i","delta":base64(&tone)});
+    mic.send(talk).unwrap();
+    let words = wait(&heard, "session.input_transcript.delta");
+    assert!(words["end_ms"].as_u64() > words["start_ms"].as_u64());
+    let (ids, mut sink) = replies.recv_timeout(Duration::from_secs(20)).unwrap();
+    let seen = prompt(ids);
+    assert!(seen.starts_with("A\n\nBCHello there.auto:w1 "), "{seen}");
+    sink(done_step(
+        r#"On it.<call>{"name":"delegate","arguments":{}}</call>"#,
+    ));
+    let handed = wait(&heard, "session.delegation.created");
+    assert_eq!(handed["delegation"]["target"], "client");
+    let spoken = wait(&heard, "session.output_transcript.delta");
+    assert_eq!(spoken["delta"], " On it.");
+
+    mic.emit(json!({"type":"session.input_audio.mute"}));
+    let muted = wait(&heard, "session.input_audio.muted");
+    assert_eq!(muted["client_event_id"], "event_2");
+    mic.emit(json!({"type":"nope"}));
+    let refused = wait(&heard, "error");
+    assert_eq!(refused["error"]["client_event_id"], "event_3");
+
+    let hangup = format!("{PATH}/{}/close", session["id"].as_str().unwrap());
+    assert_eq!(close(&post(&hangup, &json!({}))).status, 200);
+    let closed = wait(&heard, "session.closed");
+    assert_eq!(closed["reason"], "close_requested");
+    assert_eq!(close(&post(&hangup, &json!({}))).status, 404);
+}
+
+#[test]
+fn cut_reports_played() {
+    let mut out = Playout::default();
+    let mut pcm = [0; FRAME];
+    out.reply("r1");
+    out.text("r1", "one");
+    assert!(out.frame(&mut pcm).is_empty());
+    out.audio("r1", "i1", vec![7; RATE as usize / 10]);
+    out.text("r1", "two");
+    let captions = out.frame(&mut pcm);
+    assert_eq!((captions[0].text.as_str(), captions[0].ms), ("one", 100));
+    assert_eq!(pcm, [7; FRAME]);
+    out.reply("r2");
+    out.audio("r2", "i2", vec![9; FRAME]);
+    let cut: Vec<_> = out.cut().into_iter().map(|r| (r.item, r.end)).collect();
+    assert_eq!(cut, [("i1".into(), 20), ("i2".into(), 0)]);
+    out.audio("r2", "i2", vec![9; FRAME]);
+    out.frame(&mut pcm);
+    assert_eq!(pcm, [0; FRAME]);
+}

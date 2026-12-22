@@ -263,8 +263,8 @@ TESSERA_FN void cws_k32(const u32 (*swd)[16], const u16* sws, const u32 (*sx)[16
         u32 sb0 = sxs[idx.m_base + (q << 4u) + idx.g], sb1 = sxs[idx.m_base + (q << 4u) + 8u + idx.g];
 #pragma unroll
         for (u32 ni = 0u; ni < 4u; ni++) {
-            prefill_mma_mx8<BB>(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0);
-            prefill_mma_mx8<BB>(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1);
+            mma::mma_mx8(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0, 0u, BB);
+            mma::mma_mx8(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1, 0u, BB);
         }
     }
 }

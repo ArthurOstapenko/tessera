@@ -8,16 +8,17 @@ description = "Persistent-grid collectives and the resident whole-step decoder"
 
 [features]
 default = []
-cuda = ["tessera-device/cuda", "tessera-gpukit/cuda"]
-rocm = ["tessera-device/rocm", "tessera-gpukit/rocm"]
+cuda = ["tessera-device/cuda", "tessera-gpukit/cuda", "tessera-p2p-ce/cuda"]
+rocm = ["tessera-device/rocm", "tessera-gpukit/rocm", "tessera-p2p-ce/rocm"]
 intel = ["tessera-gpukit/intel"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-device = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 tessera-mem = { workspace = true }
-tessera-profile = { workspace = true }
+tessera-p2p-ce = { workspace = true }
+tessera-registry = { workspace = true }
 tessera-run = { workspace = true }

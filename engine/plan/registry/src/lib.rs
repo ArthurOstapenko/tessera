@@ -1,15 +1,8 @@
 //! Registered kernel knobs, bases and backend files.
 
 pub mod form;
-#[cfg(test)]
-mod form_test;
-#[cfg(test)]
-mod knobs_test;
+tessera_automod::dir!("src", skip = ["form", "module"]);
 pub mod module;
-pub mod recipe;
-pub mod table;
-#[cfg(test)]
-mod table_test;
 
 pub use table::{Entry, Target};
 #[doc(hidden)]
@@ -19,6 +12,43 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
 use table::{acts, tabled, value};
 use tessera_graph::same_text;
+
+/// Knob names that trade numerical precision or determinism for speed.
+const LOSSY_KNOBS: &[&str] = &[
+    "a8",
+    "a8_scale",
+    "atomic_mix",
+    "down_acc",
+    "fast_exp2",
+    "fast_math",
+    "fast_tanh",
+    "fp8_mma",
+    "fp8_q",
+    "fp8_score",
+    "gqa_mx8",
+    "mla_mx8",
+    "mx8",
+    "mx8_dual_ob",
+    "mx8_f16",
+    "mx8_tc",
+    "mx8_tc_min_rpe",
+    "mxint8_bf16_x",
+    "qt_mx8",
+    "tc_mx8",
+    "w8a16_rows",
+];
+
+/// Whether `name` trades precision or determinism for speed.
+pub fn is_lossy_knob(name: &str) -> bool {
+    LOSSY_KNOBS.contains(&name)
+}
+
+impl Knobs {
+    /// Whether `name` trades precision or determinism for speed.
+    pub fn is_lossy_knob(name: &str) -> bool {
+        is_lossy_knob(name)
+    }
+}
 
 /// One shape number a kernel reads, with its legal range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +130,7 @@ pub fn find_knob(kernel: &str, name: &str) -> Option<Knob> {
 
 /// Each empty range, bad default or entry, and duplicate name.
 pub fn knob_faults() -> Vec<String> {
-    let mut out = tessera_registry::entry_faults(&KNOBS);
+    let mut out = tessera_registry::row_faults(&tessera_registry::rows(&KNOBS));
     for k in KNOBS.iter() {
         if k.least > k.most {
             out.push(format!("{}:{} has an empty range", k.kernel, k.name));

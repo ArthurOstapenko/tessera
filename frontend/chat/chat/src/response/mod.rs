@@ -1,18 +1,7 @@
 //! Generic response parser driven by `tokenizer_config.json`.
 
-mod call;
-mod closer;
+tessera_automod::dir!("src/response", private, skip = ["formats"]);
 mod formats;
-mod json;
-mod pattern;
-#[cfg(test)]
-mod pattern_test;
-mod reply;
-#[cfg(test)]
-mod reply_test;
-mod schema;
-mod spec;
-mod tool_stream;
 
 use crate::template::{FunctionCall, Message, Template, ToolCall, spaced};
 use closer::Closers;
@@ -22,7 +11,7 @@ use spec::{BlockSpec, Body, ConfigFile, Opener};
 use std::error::Error;
 use std::sync::Arc;
 
-pub use formats::{FORMATS, Format, Markers, escape_attr, pick};
+pub use formats::{FORMATS, Format, Markers, ToolBody, ToolGrammar, escape_attr, pick};
 pub use json::repair_tool_args;
 pub use reply::ResponseStream;
 
@@ -30,6 +19,7 @@ pub use reply::ResponseStream;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResponseEvent {
     Content(String),
+    Commentary(String),
     Reasoning(String),
     ToolCall(ToolCall),
     ToolCallStart {
@@ -45,6 +35,7 @@ pub enum ResponseEvent {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedResponse {
     pub content: String,
+    pub commentary: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
 }
@@ -61,6 +52,7 @@ impl ParsedResponse {
 /// Compiled `response_template` from `tokenizer_config.json`.
 #[derive(Clone)]
 pub struct ResponseParser {
+    atem: bool,
     thinking: Option<BlockSpec>,
     content: Option<BlockSpec>,
     tool_calls: Option<BlockSpec>,
@@ -101,6 +93,11 @@ impl ResponseParser {
     /// Whether this parser defines a tool-call block.
     pub fn supports_tools(&self) -> bool {
         self.tool_calls.is_some()
+    }
+
+    /// Whether this parser defines a thinking block.
+    pub fn supports_thinking(&self) -> bool {
+        self.thinking.is_some()
     }
 
     /// Prompt end that skips thinking, and a thinking budget.
@@ -182,6 +179,16 @@ impl ResponseParser {
         )
     }
 
+    pub(super) fn content_calls(&self) -> bool {
+        matches!(
+            (&self.content, &self.tool_calls),
+            (
+                Some(BlockSpec { open: Opener::Literal(opens), .. }),
+                Some(BlockSpec { in_text: Some(ends), .. }),
+            ) if opens.len() == 1 && ends.iter().any(|e| opens[0].ends_with(e.as_str()))
+        )
+    }
+
     /// Parses a complete raw reply at once.
     pub fn parse(&self, text: &str, parse_tools: bool, in_thinking: bool) -> ParsedResponse {
         self.parse_finished(text, parse_tools, in_thinking, false)
@@ -210,7 +217,7 @@ impl ResponseParser {
         let mut stream = self.stream_with(parse_tools, in_thinking, in_content);
         let mut events = Vec::new();
         stream.push(text, &mut events);
-        stream.finish(&mut events);
+        stream.finish_with(stopped, &mut events);
         if stopped && stream.unclosed_initial_thinking() {
             return self.parse_in(text, parse_tools, false, in_content, false);
         }
@@ -224,6 +231,7 @@ pub(super) fn collect_events(events: Vec<ResponseEvent>) -> ParsedResponse {
     for event in events {
         match event {
             ResponseEvent::Content(s) => out.content.push_str(&s),
+            ResponseEvent::Commentary(s) => out.commentary.push_str(&s),
             ResponseEvent::Reasoning(s) => out.reasoning.push_str(&s),
             ResponseEvent::ToolCall(tc) => out.tool_calls.push(tc),
             ResponseEvent::ToolCallStart { id, kind, name } => {

@@ -97,9 +97,11 @@ static inline float4 norm_col(
 // Writes one normed vec4 column, plus `save` when set.
 static inline void norm_store(
     ulong weight, ulong out, ulong save, uint row_base4, uint j, float inv, float4 v,
-    bool w_al, bool w_bf16, bool out_al, bool save_al, bool io_bf16) {
+    bool w_al, bool w_bf16, bool out_al, bool save_al, bool io_bf16, bool plus_one) {
     float4 wv = load_io4(weight, j, w_al, w_bf16);
-    store_io4(out, row_base4 + j, (v * inv) * wv, out_al, io_bf16);
+    float4 r = v * inv;
+    float4 y = plus_one ? (r + r * wv) : (r * wv);
+    store_io4(out, row_base4 + j, y, out_al, io_bf16);
     if (save != 0ull) store_io4(save, row_base4 + j, v, save_al, io_bf16);
 }
 
@@ -115,13 +117,14 @@ static inline void norm_store(
 static inline void sum_norm_body(
     __global const ulong* areas, ulong seq, uint me, uint nr,
     ulong src, ulong resid, ulong weight, ulong out, ulong save,
-    uint rows, uint width, uint eps_bits, uint w_bf16,
+    uint rows, uint width, uint eps_bits, uint norm_flags,
     bool io_bf16, const uint wire, __local float* red) {
     uint nt = lane_nt();
     uint tid = lane_tid();
     bool src_al = io_aligned(src, io_bf16);
     bool res_al = resid != 0ull && io_aligned(resid, io_bf16);
-    bool w_b = w_bf16 != 0u;
+    bool w_b = (norm_flags & 1u) != 0u;
+    bool plus_one = (norm_flags & 2u) != 0u;
     bool w_al = io_aligned(weight, w_b);
     bool out_al = io_aligned(out, io_bf16);
     bool save_al = save != 0ull && io_aligned(save, io_bf16);
@@ -145,11 +148,14 @@ static inline void sum_norm_body(
             float sq = norm_sq4(c0) + norm_sq4(c1) + norm_sq4(c2);
             inv = rsqrt(norm_wg_sum(sq, red, nt) / (float)width + eps);
             if ((j0 << 2u) < width)
-                norm_store(weight, out, save, rb, j0, inv, c0, w_al, w_b, out_al, save_al, io_bf16);
+                norm_store(weight, out, save, rb, j0, inv, c0, w_al, w_b, out_al, save_al, io_bf16,
+                           plus_one);
             if ((j1 << 2u) < width)
-                norm_store(weight, out, save, rb, j1, inv, c1, w_al, w_b, out_al, save_al, io_bf16);
+                norm_store(weight, out, save, rb, j1, inv, c1, w_al, w_b, out_al, save_al, io_bf16,
+                           plus_one);
             if ((j2 << 2u) < width)
-                norm_store(weight, out, save, rb, j2, inv, c2, w_al, w_b, out_al, save_al, io_bf16);
+                norm_store(weight, out, save, rb, j2, inv, c2, w_al, w_b, out_al, save_al, io_bf16,
+                           plus_one);
         } else {
             float sq = 0.0f;
             for (uint j = tid; j < w4; j += nt)
@@ -160,7 +166,7 @@ static inline void sum_norm_body(
                 norm_store(weight, out, save, rb, j, inv,
                            norm_col(areas, seq, me, nr, src, resid, rb, j, src_al, res_al, io_bf16,
                                     wire),
-                           w_al, w_b, out_al, save_al, io_bf16);
+                           w_al, w_b, out_al, save_al, io_bf16, plus_one);
         }
     }
 }
@@ -232,10 +238,10 @@ static inline void hc_post_body(
 // False means a peer fault or a spin timeout.
 static inline bool fused_push(
     __global const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
-    ulong src, uint n, bool io_bf16, const uint wire,
+    ulong src, uint n, bool io_bf16, const uint wire, bool lean, bool fast_sync,
     ulong max_spins, __global uint* fault, __local int* stop, __local int* sh_last) {
-    if (!spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true,
-                    max_spins, fault, stop, sh_last)) {
+    if (!lean && !spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true, lean, false,
+                             max_spins, fault, stop, sh_last)) {
         return false;
     }
     uint vec4s, lo4, hi4;
@@ -246,11 +252,10 @@ static inline bool fused_push(
         write_slice(areas[peer], seq, me, nr, src, n, lo4, hi4, src_al, io_bf16, wire);
     }
     one_shot_gate(true);
-    if (is_leader_thread()) {
-        for (uint k = 1u; k < nr; k++) {
-            uint peer = (me + k) % nr;
-            store_rel_sys(tail_of(areas[peer], seq, me, nr), seq);
-        }
+    publish_tails(areas, seq, me, nr, false, lean, fast_sync);
+    if (lean) {
+        return spin_peers(areas, mine, seq, me, nr, seq, false, lean, fast_sync,
+                          max_spins, fault, stop, sh_last);
     }
     for (uint k = 1u; k < nr; k++) {
         uint peer = (me + nr - k) % nr;
@@ -261,15 +266,11 @@ static inline bool fused_push(
 
 // Publish the ring generation and acknowledge the peers.
 static inline void fused_finish(
-    __global const ulong* areas, __global ulong* seq_ptr, ulong seq, uint me, uint nr) {
-    one_shot_gate(true);
-    if (is_leader_thread()) {
-        store_rel_sys(seq_ptr, seq + (ulong)1);
-        for (uint k = 1u; k < nr; k++) {
-            uint peer = (me + k) % nr;
-            store_rel_sys(ack_of(areas[peer], nr, me), seq);
-        }
-    }
+    __global const ulong* areas, __global ulong* seq_ptr, ulong seq, uint me, uint nr,
+    bool lean, bool fast_sync) {
+    if (lean) barrier(CLK_GLOBAL_MEM_FENCE);
+    else one_shot_gate(true);
+    publish_acks(areas, seq_ptr, seq, me, nr, true, fast_sync);
 }
 
 #define P2P_FUSED_NORM_ENTRY(NAME, WIRE)                                                    \
@@ -287,12 +288,14 @@ static inline void fused_finish(
         ulong seq = 0ul;                                                                    \
         P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq);                                      \
         bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                       \
+        bool lean = (sched & SCHED_LEAN_SUM) != 0u;                                         \
+        bool fast_sync = (sched & SCHED_FAST_SYNC) != 0u;                                   \
         uint n = rows * width;                                                              \
-        if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE), max_spins,  \
-                        fault, stop, sh_last)) return;                                      \
+        if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE), lean,       \
+                        fast_sync, max_spins, fault, stop, sh_last)) return;                \
         sum_norm_body(areas, seq, me, nr, src, resid, weight, out, save, rows, width,       \
                       eps_bits, w_bf16, io_bf16, (WIRE), red);                              \
-        fused_finish(areas, seq_ptr, seq, me, nr);                                          \
+        fused_finish(areas, seq_ptr, seq, me, nr, lean, fast_sync);                         \
     }
 
 #define P2P_FUSED_HC_POST_ENTRY(NAME, WIRE)                                                 \
@@ -309,12 +312,14 @@ static inline void fused_finish(
         ulong seq = 0ul;                                                                    \
         P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq);                                      \
         bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                       \
+        bool lean = (sched & SCHED_LEAN_SUM) != 0u;                                         \
+        bool fast_sync = (sched & SCHED_FAST_SYNC) != 0u;                                   \
         uint n = rows * hidden;                                                             \
-        if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE), max_spins,  \
-                        fault, stop, sh_last)) return;                                      \
+        if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE), lean,       \
+                        fast_sync, max_spins, fault, stop, sh_last)) return;                \
         hc_post_body(areas, seq, me, nr, src, hyper, inj, out, rows, hc, hidden, flags,     \
                      io_bf16, (WIRE));                                                      \
-        fused_finish(areas, seq_ptr, seq, me, nr);                                          \
+        fused_finish(areas, seq_ptr, seq, me, nr, lean, fast_sync);                         \
     }
 
 P2P_FUSED_NORM_ENTRY(tessera_p2p_sum_norm, WIRE_F32)

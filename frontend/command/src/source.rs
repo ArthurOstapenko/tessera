@@ -1,12 +1,12 @@
 //! Where the model comes from, and the options it gives.
 
+use crate::machine::{fabric_flag, flag_value, peers_count, v2_ask};
 use include_dir::{Dir, include_dir};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
 use tessera_image::ideogram::pipeline::MagicMode;
-use tessera_recipe::kindling::Machine;
 use tessera_recipe::v2::{self, Ask, Bundle, OverlayDoc};
 use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
 use tessera_serve::start::Options;
@@ -86,7 +86,6 @@ pub(crate) const TASK_DEFAULTS: &[(&str, &str)] = &[
     ("chat", "kindling:gemma-4-e4b"),
     ("embed", "kindling:embeddinggemma-2"),
     ("image", "kindling:qwen-image-2.1"),
-    ("tag", "kindling:spacy"),
     ("transcribe", "kindling:qwen3-asr-1.7b"),
 ];
 
@@ -180,59 +179,6 @@ pub(crate) fn release() -> Option<&'static str> {
     Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != UNSTAMPED)
 }
 
-/// Builds a v2 machine description from probed hardware specs.
-pub(crate) fn v2_machine(
-    specs: &crate::size::Specs,
-    nodes: Option<u32>,
-    fabric: Option<String>,
-    bundle: Option<&Bundle>,
-) -> v2::Machine {
-    let want_backend = bundle.and_then(|b| b.spec_backend.as_deref());
-    let switched = want_backend.is_some_and(|b| b != specs.backend);
-    let backend = want_backend.unwrap_or(&specs.backend).to_string();
-    let shares = match switched {
-        true => matches!(backend.as_str(), "metal" | "host"),
-        false => specs.integrated,
-    };
-    let device_arch = match switched {
-        true => String::new(),
-        false => kindling_arch(&backend, &specs.arch).to_string(),
-    };
-    let device = match switched {
-        true => String::new(),
-        false => specs.name.clone(),
-    };
-    let nodes = nodes
-        .or_else(|| bundle.and_then(|b| b.spec_count).map(|n| n as u32))
-        .unwrap_or(1)
-        .max(1);
-    let (dev_mem, room) = match (switched, shares) {
-        (true, true) => (specs.host[0], synthetic_room(&backend, specs.host[0])),
-        _ => (specs.memory, crate::size::room(specs)),
-    };
-    v2::Machine {
-        backend,
-        device_arch,
-        device,
-        nodes,
-        fabric,
-        shares_host_memory: shares,
-        device_memory_bytes: dev_mem,
-        host_memory_bytes: specs.host[0],
-        room_bytes: room,
-        host_room_bytes: specs.host[1],
-        tesserax: release().map(String::from),
-    }
-}
-
-/// Synthetic working-set room for an overridden unified-memory backend.
-pub(crate) fn synthetic_room(backend: &str, host_bytes: u64) -> u64 {
-    match backend {
-        "metal" => (host_bytes / 4) * 3,
-        _ => host_bytes,
-    }
-}
-
 /// Architecture matched against `kindlingai/recipes` entries.
 pub(crate) fn kindling_arch<'a>(backend: &str, arch: &'a str) -> &'a str {
     if backend == "host" || arch == "cpu" {
@@ -240,30 +186,6 @@ pub(crate) fn kindling_arch<'a>(backend: &str, arch: &'a str) -> &'a str {
     } else {
         arch
     }
-}
-
-/// Memory bytes for picking a `kindling:` recipe.
-pub(crate) fn kindling_bytes(spec: &str, specs: &crate::size::Specs) -> u64 {
-    let host = tessera_recipe::kindling::Spec::parse(spec)
-        .ok()
-        .and_then(|s| s.backend)
-        .is_some_and(|b| b == "host");
-    match host {
-        true => specs.host[1],
-        false => crate::size::room(specs),
-    }
-}
-
-/// The kindlingai/recipes v1 recipe `spec` names for this machine.
-fn kindling_v1(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
-    let specs = crate::size::specs(&tessera_frontend_settings::read());
-    let machine = Machine {
-        backend: &specs.backend,
-        arch: kindling_arch(&specs.backend, &specs.arch),
-        version: release(),
-        bytes: kindling_bytes(spec, &specs),
-    };
-    Ok(tessera_recipe::kindling::open_v1(spec, &machine, cache)?)
 }
 
 /// Bytes in decimal GB.
@@ -336,22 +258,43 @@ pub(crate) fn router_origin(value: &str) -> Result<Origin, Stop> {
     }
     let origin = recipe_origin(value.to_string());
     let path = Path::new(value);
-    let is_recipe = path.join("recipe.toml").is_file()
-        || (path.is_file()
+    let ext = |want| {
+        path.is_file()
             && path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("toml")));
+                .is_some_and(|e| e.eq_ignore_ascii_case(want))
+    };
+    let is_recipe = path.join("recipe.toml").is_file()
+        || (path.is_dir() && v2::is_model_file(&path.join("model.json")))
+        || ext("toml")
+        || (ext("json") && v2::is_model_file(path));
     if matches!(origin, Origin::Recipe(_)) && !value.starts_with("git+") && !is_recipe {
         return Ok(Origin::Model(value.to_string()));
     }
     Ok(origin)
 }
 
+/// Top-level peer-to-peer CLI flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct P2pFlags {
+    pub no_p2p: bool,
+    pub p2p_seed: bool,
+}
+
 /// Splits out the model flags, up to `--`.
 pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
+    let (origin, _, rest) = split_flags(given)?;
+    Ok((origin, rest))
+}
+
+/// Splits out model and peer-to-peer flags, up to `--`.
+pub(crate) fn split_flags(
+    given: &[String],
+) -> Result<(Option<Origin>, P2pFlags, Vec<String>), Stop> {
     let (mut recipe, mut model, mut profile) = (None, None, None);
     let mut select = V2Select::default();
+    let mut p2p = P2pFlags::default();
     let mut rest = Vec::new();
     let mut args = given.iter();
     while let Some(arg) = args.next() {
@@ -360,12 +303,20 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
             rest.extend(args.by_ref().cloned());
             break;
         }
-        let pre_slots = arg == "--slots" && rest.is_empty();
+        if arg == "--no-p2p" {
+            p2p.no_p2p = true;
+            continue;
+        }
+        if arg == "--p2p-seed" {
+            p2p.p2p_seed = true;
+            continue;
+        }
+        let pre_ask = matches!(arg.as_str(), "--slots" | "--kv-dtype") && rest.is_empty();
         let top = matches!(
             arg.as_str(),
             "--recipe" | "--model" | "--profile" | "--recipe-overlay" | "--variant" | "--component"
         );
-        if !top && !pre_slots {
+        if !top && !pre_ask {
             rest.push(arg.clone());
             continue;
         }
@@ -406,6 +357,11 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
                     return Err(Stop::Usage);
                 }
             }
+            "--kv-dtype" => {
+                if value.is_empty() || select.ask.kv_dtype.replace(value).is_some() {
+                    return Err(Stop::Usage);
+                }
+            }
             _ => {
                 let found = match hub_spec(&value) {
                     Some(spec) => Origin::Hub(spec?),
@@ -422,7 +378,8 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
         (Some(r), true) => Some(r),
         (None, false) => {
             return Err(Stop::Failed(
-                "--recipe-overlay, --variant, --component, and --slots require --recipe".into(),
+                "--recipe-overlay, --variant, --component, --slots, and --kv-dtype require --recipe"
+                    .into(),
             ));
         }
         (None, true) => None,
@@ -440,7 +397,7 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
         (Some(o), None) | (None, Some(o)) => Some(o),
         (None, None) => None,
     };
-    Ok((origin, rest))
+    Ok((origin, p2p, rest))
 }
 
 /// Parses one `--component <name>=<rung>` flag value.
@@ -481,44 +438,6 @@ pub(crate) fn unwrap_origin(mut origin: &Origin) -> (&Origin, Option<&str>, V2Se
 pub(crate) fn unwrap_profile(origin: &Origin) -> (&Origin, Option<&str>) {
     let (inner, profile, _) = unwrap_origin(origin);
     (inner, profile)
-}
-
-/// Reads a single `--flag <value>` pair from `flags`.
-fn flag_value(flags: &[String], name: &str) -> Option<String> {
-    let idx = flags.iter().position(|f| f == name)?;
-    flags.get(idx + 1).cloned()
-}
-
-/// Reads cluster interconnect fabric from serve flags, if given.
-pub(crate) fn fabric_flag(flags: &[String]) -> Option<String> {
-    if let Some(shape) = flag_value(flags, "--mentat-shape") {
-        return Some(shape);
-    }
-    if flags.iter().any(|f| f == "--ring") {
-        return Some("ring".into());
-    }
-    if flags.iter().any(|f| f == "--verbs") {
-        return Some("mesh".into());
-    }
-    None
-}
-
-/// Counts ranks given by `--peers`, `--ranks`, or mentat env.
-pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
-    if let Some(idx) = flags.iter().position(|f| f == "--peers")
-        && let Some(val) = flags.get(idx + 1)
-    {
-        let n = val.split(',').filter(|s| !s.trim().is_empty()).count();
-        return (n > 0).then_some(n as u32);
-    }
-    if let Some(idx) = flags.iter().position(|f| f == "--ranks")
-        && let Some(val) = flags.get(idx + 1)
-    {
-        return val.parse::<u32>().ok().filter(|&n| n > 0);
-    }
-    let env = tessera_frontend_settings::mentat();
-    let active = env.addr.is_some() || flags.iter().any(|f| f == "--mentat");
-    active.then(|| env.ranks.filter(|&n| n > 0)).flatten()
 }
 
 /// Opened v1 or v2 recipe state.
@@ -567,6 +486,11 @@ fn reject_v2_flags(select: &V2Select, label: &str) -> Result<(), Stop> {
             "{label} is a v1 recipe and does not support --recipe-overlay, --variant, or --component"
         )));
     }
+    if select.ask.slots.is_some() || select.ask.kv_dtype.is_some() {
+        return Err(Stop::Failed(format!(
+            "{label} is a v1 recipe: pass --slots and --kv-dtype after the verb"
+        )));
+    }
     Ok(())
 }
 
@@ -592,26 +516,21 @@ fn finish_v2(
     })))
 }
 
-fn open_side(side: Option<&Origin>, cache: Option<&Path>) -> Result<Option<OpenedRecipe>, Stop> {
+pub(crate) fn open_side(
+    side: Option<&Origin>,
+    cache: Option<&Path>,
+) -> Result<Option<OpenedRecipe>, Stop> {
     let Some(side) = side else {
         return Ok(None);
     };
     let (inner, profile, select) = unwrap_origin(side);
     match inner {
         Origin::Kindling(spec) => {
-            if let Some(bundle) = tessera_recipe::kindling::load_v2(spec, cache)? {
-                return Ok(Some(finish_v2(bundle, profile, select, cache)?));
-            }
-            reject_v2_flags(&select, &format!("kindling:{spec}"))?;
-            Ok(Some(OpenedRecipe::V1 {
-                recipe: Box::new(kindling_v1(spec, cache)?),
-                profile: profile.map(String::from),
-            }))
+            let bundle = tessera_recipe::kindling::load_v2(spec, cache)?;
+            Ok(Some(finish_v2(bundle, profile, select, cache)?))
         }
         Origin::Recipe(src) => {
-            if !src.starts_with("git+")
-                && let Some(bundle) = v2::open_local(Path::new(src))?
-            {
+            if let Some(bundle) = v2::open_source(src, cache)? {
                 return Ok(Some(finish_v2(bundle, profile, select, cache)?));
             }
             reject_v2_flags(&select, src)?;
@@ -643,7 +562,9 @@ pub struct Source {
     origin: Origin,
     pub recipe: Option<Recipe>,
     pub profile: Option<String>,
-    v2: Option<V2State>,
+    pub(crate) v2: Option<V2State>,
+    v2_machine: Option<v2::Machine>,
+    v2_cache: Mutex<Option<(v2::Machine, Ask, Recipe)>>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
     manifest: Option<String>,
@@ -678,29 +599,19 @@ impl Source {
                 };
                 (Some(resolved), profile, None)
             }
-            Some(OpenedRecipe::V2(state)) => {
-                let specs = crate::size::specs(&tessera_frontend_settings::read());
-                let m = v2_machine(&specs, None, None, Some(&state.bundle));
-                let out = v2::resolve(&state.bundle, &state.extra, &m, &state.ask)?;
-                (out.recipe, None, Some(*state))
-            }
+            Some(OpenedRecipe::V2(state)) => (None, None, Some(*state)),
             None => (None, None, None),
         };
-        let manifest = manifest.or_else(|| {
-            recipe
-                .as_ref()
-                .and_then(|r| r.serve.get("manifest"))
-                .and_then(|v| v.as_str())
-        });
-        let manifest = manifest.map(str::to_owned);
         Ok(Source {
             origin,
             recipe,
             profile,
             v2: v2_state,
+            v2_machine: None,
+            v2_cache: Mutex::new(None),
             cache,
             token,
-            manifest,
+            manifest: manifest.map(String::from),
             dump_sites,
             progress,
             files,
@@ -712,32 +623,43 @@ impl Source {
         let Some(state) = &self.v2 else {
             return Ok(None);
         };
-        let specs = crate::size::specs(&tessera_frontend_settings::read());
-        let machine = v2_machine(
-            &specs,
-            peers_count(rest),
-            fabric_flag(rest),
-            Some(&state.bundle),
-        );
-        let rest_slots = flag_value(rest, "--slots").and_then(|s| s.parse::<u32>().ok());
-        let rest_kv = flag_value(rest, "--kv-dtype");
-        let manual_ctx = rest
-            .iter()
-            .any(|f| f == "--max-model-len" || f == "--kv-cache-tokens");
-        let mut ask = state.ask.clone();
-        if let Some(s) = rest_slots {
-            ask.slots = Some(s);
+        let machine = match &self.v2_machine {
+            Some(m) => m.clone(),
+            None => {
+                let settings = tessera_frontend_settings::read();
+                let specs = crate::size::specs(&settings);
+                crate::machine::v2_machine(
+                    &specs,
+                    peers_count(rest),
+                    fabric_flag(rest),
+                    Some(&state.bundle),
+                    settings.memory,
+                )?
+            }
+        };
+        self.resolve_v2_on(rest, machine)
+    }
+
+    pub(crate) fn resolve_v2_on(
+        &self,
+        rest: &[String],
+        machine: v2::Machine,
+    ) -> Result<Option<Recipe>, Stop> {
+        let Some(state) = &self.v2 else {
+            return Ok(None);
+        };
+        let ask = v2_ask(&state.ask, rest)?;
+        if let Some((cm, ca, recipe)) = self.v2_cache.lock().expect("v2 cache").as_ref()
+            && *cm == machine
+            && *ca == ask
+        {
+            return Ok(Some(recipe.clone()));
         }
-        if let Some(k) = rest_kv.clone() {
-            ask.kv_dtype = Some(k);
-        }
-        let mut out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
-        if out.recipe.is_none() && manual_ctx && (rest_slots.is_some() || rest_kv.is_some()) {
-            out = v2::resolve(&state.bundle, &state.extra, &machine, &state.ask)?;
-            ask = state.ask.clone();
-        }
+        let out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
         let id = state.bundle.model_id().unwrap_or(&state.bundle.source);
-        Ok(Some(v2::require_recipe(&out, id, &ask)?))
+        let recipe = v2::require_recipe(&out, id, &ask)?;
+        *self.v2_cache.lock().expect("v2 cache") = Some((machine, ask, recipe.clone()));
+        Ok(Some(recipe))
     }
 
     /// Opens `origin`, else the first catalog recipe of `of`.
@@ -774,10 +696,13 @@ impl Source {
             .position(|f| f == "--also")
             .unwrap_or(flags.len());
         let head = &flags[..end];
+        let peers = peers_count(head);
+        if let Some(state) = &self.v2 {
+            crate::machine::check_spec_count(&state.bundle, peers)?;
+        }
         let mut options = Options::default();
         options.progress = self.progress.clone();
-        let v2_recipe = self.resolve_v2(head)?;
-        if let Some(r) = v2_recipe.as_ref().or(self.recipe.as_ref()) {
+        if let Some(r) = self.resolve_v2(head)?.as_ref().or(self.recipe.as_ref()) {
             for (flag, value) in r.flags() {
                 apply(&mut options, &flag, value)?;
             }
@@ -803,17 +728,59 @@ impl Source {
         Ok(options)
     }
 
+    /// Whether `serve_options` runs header-only preflight before weight fetch.
+    pub(crate) fn early_preflight(&self, head: &[String]) -> Result<bool, Stop> {
+        let inner = unwrap_profile(&self.origin).0;
+        if !matches!(inner, Origin::Recipe(_))
+            && !(matches!(inner, Origin::Kindling(_)) && self.v2.is_some())
+        {
+            return Ok(false);
+        }
+        let v2_r = self.resolve_v2(head)?;
+        Ok(v2_r.as_ref().or(self.recipe.as_ref()).is_some_and(|r| {
+            r.weights.hf.is_some() || r.weights.magnet.is_some() || !r.profile.is_empty()
+        }))
+    }
+
+    /// Syncs multi-node v2 memory bounds, then builds serve options.
+    pub(crate) fn serve_options_ranked(
+        mut self,
+        flags: &[String],
+        mut ranks: tessera_serve::ranks::Ranks,
+        probe_name: Option<String>,
+    ) -> Result<Options, Stop> {
+        let end = flags
+            .iter()
+            .position(|f| f == "--also")
+            .unwrap_or(flags.len());
+        let head = &flags[..end];
+        if let Some(state) = &self.v2
+            && !ranks.alone()
+        {
+            let model = probe_name
+                .or_else(|| state.bundle.model_id().map(String::from))
+                .unwrap_or_else(|| state.bundle.source.clone());
+            let agreed = crate::machine::sync_v2_machine(
+                &mut ranks,
+                &model,
+                head,
+                &state.bundle,
+                &self.progress,
+            )?;
+            self.v2_machine = Some(agreed);
+        }
+        let mut options = self.serve_options(flags)?;
+        options.ranks.adopt_prepared(ranks);
+        Ok(options)
+    }
+
     /// Sizes recipes before their fetch, and live models together.
     pub(crate) fn serve_options(mut self, flags: &[String]) -> Result<Options, Stop> {
         let end = flags
             .iter()
             .position(|f| f == "--also")
             .unwrap_or(flags.len());
-        let early = matches!(unwrap_profile(&self.origin).0, Origin::Recipe(_))
-            && self
-                .recipe
-                .as_ref()
-                .is_some_and(|r| r.weights.hf.is_some() || !r.profile.is_empty());
+        let early = self.early_preflight(&flags[..end])?;
         if early {
             self.files = Files::Headers;
             crate::size::preflight(self.one(&flags[..end])?)?;
@@ -833,7 +800,8 @@ impl Source {
             return self.one(rest);
         };
         let mut options = self.one(&rest[..at])?;
-        let (origin, flags) = split(&rest[at + 1..])?;
+        let (origin, p2p, flags) = split_flags(&rest[at + 1..])?;
+        tessera_frontend_settings::apply_p2p(p2p.no_p2p, p2p.p2p_seed);
         let more = Source::open_as(origin, self.progress.clone(), (self.files, None))?;
         let mut more = more.options(&flags)?;
         let further = std::mem::take(&mut more.also);
@@ -847,6 +815,7 @@ impl Source {
         &self,
         recipe: Option<&Recipe>,
         opts: Option<&Options>,
+        rest: &[String],
     ) -> Result<PathBuf, Stop> {
         let origin = match &self.origin {
             Origin::Paired(_, model) => model.as_ref(),
@@ -860,16 +829,14 @@ impl Source {
         match origin {
             Origin::Model(dir) if opts.is_some() || recipe.is_some() => Ok(PathBuf::from(dir)),
             Origin::Hub(spec) => {
-                let manifest = opts
-                    .and_then(Options::manifest)
-                    .or(self.manifest.as_deref());
+                let manifest = self.hub_manifest(recipe, rest);
                 let dir = cache.ok_or(tessera_recipe::Error::NoCache)?;
                 Ok(tessera_recipe::fetch_selected(
                     spec,
                     dir,
                     token,
                     &self.progress,
-                    (self.files, manifest),
+                    (self.files, manifest.as_deref()),
                     adapters,
                 )?)
             }
@@ -880,6 +847,18 @@ impl Source {
                 &self.progress,
             )?),
         }
+    }
+
+    /// Manifest for a paired Hub fetch from flags or recipe.
+    pub(crate) fn hub_manifest(&self, recipe: Option<&Recipe>, rest: &[String]) -> Option<String> {
+        flag_value(rest, "--manifest")
+            .or_else(|| self.manifest.clone())
+            .or_else(|| {
+                recipe
+                    .and_then(|r| r.serve.get("manifest"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
     }
 
     /// Serve options for this model alone.
@@ -955,7 +934,7 @@ impl Source {
             let value = given.next().ok_or(Stop::Usage)?;
             apply(&mut options, &flag, Some(value))?;
         }
-        options.model = self.weights(resolved.as_ref(), Some(&options))?;
+        options.model = self.weights(resolved.as_ref(), Some(&options), rest)?;
         Ok(options)
     }
 }

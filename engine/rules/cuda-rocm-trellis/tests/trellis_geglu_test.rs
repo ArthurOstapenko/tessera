@@ -11,17 +11,7 @@ use tessera_rule_cases::testing::trellis::{
     fill_f32, first_out, live_cuda, low, pack_form, pinned,
 };
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use tessera_trace::{Linear, Model, Vector, Weights, declare};
-
-#[derive(Weights)]
-struct TurnedW {
-    #[shape(Hidden)]
-    suh: Vector,
-    #[shape(Hidden, Ffn)]
-    w: Linear,
-    #[shape(Ffn)]
-    svh: Vector,
-}
+use tessera_trace::{Model, Rotated};
 
 /// Builds `svh * WHT(WHT(suh * (gelu_tanh(gate) * up)) @ w)`.
 fn geglu_graph(m_max: u64, k: u64, n: u64) -> Graph {
@@ -30,7 +20,7 @@ fn geglu_graph(m_max: u64, k: u64, n: u64) -> Graph {
         Dim::fixed(Hidden, k),
         Dim::fixed(Ffn, n),
     ]);
-    let w: TurnedW = declare(&m);
+    let w = Rotated::declare_turned(&m, Hidden, Ffn);
     let ty = TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32);
     let [gate, up] = m.entry(
         EntryKind::Forward,
@@ -58,21 +48,25 @@ fn trellis_geglu_parity() {
     };
     let mut rng = Noise(0x6E61);
     let fname = "trellis_k4_pmul1x_f16";
-    let cases: &[(&str, usize, usize, usize, &[&str])] = &[
-        ("f16_k512", 73, 512, 512, &[]),
-        ("mx8_k512", 130, 512, 512, &["trellis_turned:mx8_f16=1"]),
-        ("a8_tok_k512", 73, 512, 512, &["trellis_turned:a8=1"]),
-        ("a8_tok_k2048", 130, 2048, 512, &["trellis_turned:a8=1"]),
-        ("a8_tok_2pass", 73, 3072, 512, &["trellis_turned:a8=1"]),
+    let cases: &[(&str, [usize; 3], bool, &[&str])] = &[
+        ("f16_k512", [73, 512, 512], false, &[]),
+        (
+            "mx8_k512",
+            [130, 512, 512],
+            false,
+            &["trellis_turned:mx8_f16=1"],
+        ),
+        ("a8_tok_k512", [73, 512, 512], true, &[]),
+        ("a8_tok_k2048", [130, 2048, 512], true, &[]),
+        ("a8_tok_2pass", [73, 3072, 512], true, &[]),
         (
             "a8_blk_k512",
-            130,
-            512,
-            512,
-            &["trellis_turned:a8=1", "trellis_turned:a8_scale=1"],
+            [130, 512, 512],
+            true,
+            &["trellis_turned:a8_scale=1"],
         ),
     ];
-    for &(label, m, k, n, extra) in cases {
+    for &(label, [m, k, n], a8, extra) in cases {
         let g = geglu_graph(m as u64, k as u64, n as u64);
         let bytes = pack_form([1, k, n], fname, None, INPUT_SIDE, &mut rng);
         let suh = fill_f32(vec![k], 1.0, &mut rng);
@@ -83,6 +77,9 @@ fn trellis_geglu_parity() {
 
         let run_case = |enable: usize| {
             let mut dev = pinned(&live, Compute::Bf16, fname);
+            if a8 {
+                dev.pins.act_dtypes.dense = tessera_lower::form::ActDtype::Int8;
+            }
             dev.knobs
                 .parse(&format!("trellis_geglu:enable={enable}"))
                 .unwrap();

@@ -1,9 +1,10 @@
 //! Periodic KV compaction and runtime bounded-frame state.
 
+use crate::bounded_bias::SlotBiasStore;
 use crate::bounded_io::{
-    KvMeta, RopeTables, apply_rope, batch_download_layers, decode_row, encode_row, fill_merged_k,
-    for_each_parallel, kv_slot, phys_row, read_table, rotate_k_raw, shift_k_mapped, shift_v_mapped,
-    stage_merge_download, stage_merge_upload, stream_bulk_layers, try_shift_layers,
+    RopeTables, apply_rope, batch_download_layers, decode_row, encode_row, fill_merged_k,
+    for_each_parallel, kv_slot, phys_row, read_table, run_mapped_shifts, shift_win_bulk,
+    stage_merge_download, stage_merge_upload, stream_bulk_layers, try_shift_layers, validate_slots,
 };
 use crate::bounded_kv::{
     BoundedKvConfig, BoundedKvMode, BoundedKvPlan, FRAME_CONTEXT, GlobalKvLayer,
@@ -14,10 +15,9 @@ use std::sync::LazyLock;
 use std::time::Instant;
 use tessera_engine_hooks::Error;
 use tessera_graph::{DType, DimName, Graph, Role};
-use tessera_host::ops::{dot_f32 as simd_dot_f32, mix_f32};
 use tessera_interp::Tensor;
 use tessera_lower::KeptInfo;
-use tessera_run::{KvBulkOp, Run};
+use tessera_run::{KvBulkOp, Run, dot_f32 as simd_dot_f32, mix_f32};
 
 /// Exact integer `ln(w)` lookup table for `w in 1..256`.
 static LN_INT_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
@@ -218,9 +218,11 @@ pub(crate) fn merge_head_loaded(pool: &mut HeadPool, spill_pos0: usize, cfg: &Bo
                         }
                     }
                 }
-                let (vi_off, vj_off) = (i * vd, j * vd);
-                let (v_lo, v_hi) = pool.vals.split_at_mut(vj_off);
-                mix_f32(&mut v_lo[vi_off..vi_off + vd], &v_hi[..vd], wi, wj);
+                if vd > 0 {
+                    let (vi_off, vj_off) = (i * vd, j * vd);
+                    let (v_lo, v_hi) = pool.vals.split_at_mut(vj_off);
+                    mix_f32(&mut v_lo[vi_off..vi_off + vd], &v_hi[..vd], wi, wj);
+                }
                 pool.pos_true[i] = wi * pool.pos_true[i] + wj * pool.pos_true[j];
                 pool.weight[i] = w_sum;
             }
@@ -249,13 +251,17 @@ pub(crate) fn merge_head_loaded(pool: &mut HeadPool, spill_pos0: usize, cfg: &Bo
         sc.sunit.clear();
         sc.sdirty.clear();
         sc.sk.reserve(sc.order.len() * kd);
-        sc.sv.reserve(sc.order.len() * vd);
+        if vd > 0 {
+            sc.sv.reserve(sc.order.len() * vd);
+        }
         sc.sunit.reserve(sc.order.len() * kd);
         for &idx in &sc.order {
             sc.sk
                 .extend_from_slice(&pool.keys[idx * kd..(idx + 1) * kd]);
-            sc.sv
-                .extend_from_slice(&pool.vals[idx * vd..(idx + 1) * vd]);
+            if vd > 0 {
+                sc.sv
+                    .extend_from_slice(&pool.vals[idx * vd..(idx + 1) * vd]);
+            }
             sc.sw.push(pool.weight[idx]);
             sc.sp.push(pool.pos_true[idx]);
             sc.snorms.push(sc.norms[idx]);
@@ -296,7 +302,9 @@ fn load_head(
     );
     let (k_hb, v_hb) = (kd * kf.bytes(), vd * vf.bytes());
     hp.keys.resize((m + h) * kd, 0.0);
-    hp.vals.resize((m + h) * vd, 0.0);
+    if vd > 0 {
+        hp.vals.resize((m + h) * vd, 0.0);
+    }
     let row_off = |pos: usize, bulk_i: usize, info: &KeptInfo, rb: usize, hb: usize| {
         let r = match mapped {
             Some((tbl, seq)) => phys_row(seq, pos, info, tbl),
@@ -308,17 +316,19 @@ fn load_head(
         hp.norms_ready = false;
         for i in 0..m {
             let ko = row_off(s + i, i, ki, k_rb, k_hb);
-            let vo = row_off(s + i, i, vi, v_rb, v_hb);
             let dst_k = &mut hp.keys[i * kd..(i + 1) * kd];
             decode_row(&k_buf[ko..ko + k_hb], kf, dst_k);
             if let Some(rt) = rope {
                 apply_rope(dst_k, &rt.spec, rt.inv_slice(s + i));
             }
-            decode_row(
-                &v_buf[vo..vo + v_hb],
-                vf,
-                &mut hp.vals[i * vd..(i + 1) * vd],
-            );
+            if vd > 0 {
+                let vo = row_off(s + i, i, vi, v_rb, v_hb);
+                decode_row(
+                    &v_buf[vo..vo + v_hb],
+                    vf,
+                    &mut hp.vals[i * vd..(i + 1) * vd],
+                );
+            }
             hp.weight[i] = 1.0;
             hp.pos_true[i] = (s + i) as f32;
         }
@@ -326,17 +336,19 @@ fn load_head(
     let spill_base = if need_init { m } else { 0 };
     for r in 0..h {
         let ko = row_off(s + m + r, spill_base + r, ki, k_rb, k_hb);
-        let vo = row_off(s + m + r, spill_base + r, vi, v_rb, v_hb);
         let dst_k = &mut hp.keys[(m + r) * kd..(m + r + 1) * kd];
         decode_row(&k_buf[ko..ko + k_hb], kf, dst_k);
         if let Some(rt) = rope {
             apply_rope(dst_k, &rt.spec, rt.inv_slice(s + m + r));
         }
-        decode_row(
-            &v_buf[vo..vo + v_hb],
-            vf,
-            &mut hp.vals[(m + r) * vd..(m + r + 1) * vd],
-        );
+        if vd > 0 {
+            let vo = row_off(s + m + r, spill_base + r, vi, v_rb, v_hb);
+            decode_row(
+                &v_buf[vo..vo + v_hb],
+                vf,
+                &mut hp.vals[(m + r) * vd..(m + r + 1) * vd],
+            );
+        }
     }
 }
 
@@ -355,85 +367,21 @@ fn pack_merged_bulk(
         vi.width as usize * vf.bytes(),
     );
     let mut k_row = vec![0.0f32; ki.width as usize];
-    let mut v_row = vec![0.0f32; vi.width as usize];
+    let mut v_row = if v_out.is_empty() {
+        Vec::new()
+    } else {
+        vec![0.0f32; vi.width as usize]
+    };
     for i in 0..m {
         fill_merged_k(heads, i, kd, rope, &mut k_row);
         encode_row(&k_row, kf, &mut k_out[i * k_rb..(i + 1) * k_rb]);
-        for (hi, hp) in heads.iter().enumerate() {
-            v_row[hi * vd..(hi + 1) * vd].copy_from_slice(&hp.vals[i * vd..(i + 1) * vd]);
+        if !v_out.is_empty() {
+            for (hi, hp) in heads.iter().enumerate() {
+                v_row[hi * vd..(hi + 1) * vd].copy_from_slice(&hp.vals[i * vd..(i + 1) * vd]);
+            }
+            encode_row(&v_row, vf, &mut v_out[i * v_rb..(i + 1) * v_rb]);
         }
-        encode_row(&v_row, vf, &mut v_out[i * v_rb..(i + 1) * v_rb]);
     }
-}
-
-/// Copies and `-H`-rotates window K+V into bulk output slices.
-fn shift_win_bulk(
-    (k_in, v_in): (&[u8], &[u8]),
-    (k_out, v_out): (&mut [u8], &mut [u8]),
-    (ki, kf, vi, vf): (&KeptInfo, DType, &KeptInfo, DType),
-    cfg: &BoundedKvConfig,
-    layer: &GlobalKvLayer,
-    rope: Option<&RopeTables>,
-    need_init: bool,
-) {
-    let (m, w, h) = (cfg.merged, cfg.window, cfg.slack);
-    let (k_rb, v_rb) = (
-        ki.width as usize * kf.bytes(),
-        vi.width as usize * vf.bytes(),
-    );
-    let win_base = if need_init { m + h } else { h };
-    k_out.copy_from_slice(&k_in[win_base * k_rb..(win_base + w) * k_rb]);
-    if let Some(rt) = rope {
-        rotate_k_raw(
-            k_out,
-            ki.width as usize,
-            kf,
-            layer,
-            &rt.spec,
-            &rt.shift_neg_h,
-        );
-    }
-    v_out.copy_from_slice(&v_in[win_base * v_rb..(win_base + w) * v_rb]);
-}
-
-enum MappedShiftJob<'a> {
-    K(usize, &'a mut [u8]),
-    V(usize, &'a mut [u8]),
-}
-
-fn run_mapped_shifts(
-    bufs: &mut [&mut [u8]],
-    meta: &[KvMeta],
-    plan: &BoundedKvPlan,
-    tables: &[Option<RopeTables>],
-    at: (Option<&[u32]>, usize),
-    pools: Option<&[Vec<HeadPool>]>,
-    max_threads: usize,
-) {
-    let (layers, cfg) = (&plan.layers, &plan.config);
-    let mut jobs = Vec::with_capacity(meta.len() * 2);
-    for (li, [k_buf, v_buf]) in bufs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        jobs.push(MappedShiftJob::K(li, k_buf));
-        jobs.push(MappedShiftJob::V(li, v_buf));
-    }
-    for_each_parallel(&mut jobs, max_threads, |job| match job {
-        MappedShiftJob::K(li, k_buf) => {
-            let (km, ps) = (&meta[*li], pools.map(|p| p[*li].as_slice()));
-            shift_k_mapped(
-                k_buf,
-                (&km.1, km.2),
-                at,
-                cfg,
-                &layers[*li],
-                tables[*li].as_ref(),
-                ps,
-            );
-        }
-        MappedShiftJob::V(li, v_buf) => {
-            let (km, ps) = (&meta[*li], pools.map(|p| p[*li].as_slice()));
-            shift_v_mapped(v_buf, (&km.4, km.5), at, cfg, &layers[*li], ps);
-        }
-    });
 }
 
 enum BulkPackJob<'a> {
@@ -458,8 +406,13 @@ impl SlotState {
             plan.layers
                 .iter()
                 .map(|l| {
+                    let vd = if l.k_kept == l.v_kept {
+                        0
+                    } else {
+                        l.v_head_dim
+                    };
                     (0..l.kv_heads)
-                        .map(|_| HeadPool::new(plan.config.merged, l.k_head_dim, l.v_head_dim))
+                        .map(|_| HeadPool::new(plan.config.merged, l.k_head_dim, vd))
                         .collect()
                 })
                 .collect()
@@ -519,7 +472,7 @@ pub struct BoundedState {
     pub plan: BoundedKvPlan,
     tables: Vec<Option<RopeTables>>,
     pub slots: Vec<SlotState>,
-    slot_bias: Vec<f32>,
+    pub(crate) bias: SlotBiasStore,
     pub active_frame_pos: Vec<u32>,
     stage: BulkStage,
     pool_dir: Option<PathBuf>,
@@ -533,12 +486,17 @@ impl BoundedState {
             .map(|l| l.rope.map(|spec| RopeTables::new(spec, &plan.config)))
             .collect();
         let slots = (0..num_slots).map(|_| SlotState::new(&plan)).collect();
-        let bias_len = num_slots * plan.config.c_max() * plan.total_bias_heads;
+        let bias = SlotBiasStore::new(
+            plan.config.uses_slot_bias(),
+            num_slots,
+            plan.config.c_max(),
+            plan.total_bias_heads,
+        );
         Self {
             plan,
             tables,
             slots,
-            slot_bias: vec![0.0; bias_len],
+            bias,
             active_frame_pos: Vec::new(),
             stage: BulkStage::default(),
             pool_dir: None,
@@ -593,12 +551,7 @@ impl BoundedState {
     }
 
     fn zero_bias(&mut self, slot: usize) {
-        let heads = self.plan.total_bias_heads;
-        if heads == 0 {
-            return;
-        }
-        let stride = self.plan.config.c_max() * heads;
-        self.slot_bias[slot * stride..(slot + 1) * stride].fill(0.0);
+        self.bias.zero_slot(slot);
     }
 
     /// Packs `Role::FramePositions` or `Role::SlotBias` launch input.
@@ -622,14 +575,20 @@ impl BoundedState {
                 };
                 Ok(Tensor::u32(vec![filled], data))
             }
-            Role::SlotBias => Ok(Tensor::f32(
-                vec![
-                    num_slots,
-                    self.plan.config.c_max(),
-                    self.plan.total_bias_heads,
-                ],
-                self.slot_bias.clone(),
-            )),
+            Role::SlotBias => {
+                if !self.has_slot_bias(num_slots) {
+                    return Err(Error::Rows);
+                }
+                Ok(Tensor::from_bytes(
+                    vec![
+                        num_slots,
+                        self.plan.config.c_max(),
+                        self.plan.total_bias_heads,
+                    ],
+                    DType::F32,
+                    self.bias.as_bytes(),
+                ))
+            }
             _ => Err(Error::Rows),
         }
     }
@@ -653,10 +612,13 @@ impl BoundedState {
     pub fn global_bytes(&self, runner: &dyn Run) -> u64 {
         let plan = runner.plan();
         let held = runner.held();
+        let mut seen = std::collections::HashSet::new();
         let mut sum = 0u64;
         for layer in &self.plan.layers {
             for id in [layer.k_kept, layer.v_kept] {
-                if let Some(&(_, slot)) = plan.kept.iter().find(|&&(k, _)| k == id) {
+                if seen.insert(id)
+                    && let Some(&(_, slot)) = plan.kept.iter().find(|&&(k, _)| k == id)
+                {
                     sum += held.span(slot) as u64;
                 }
             }
@@ -698,6 +660,9 @@ impl BoundedState {
         slot: usize,
         max_threads: usize,
     ) -> Result<(), Error> {
+        if slot >= self.slots.len() {
+            return Err(Error::Rows);
+        }
         let table = read_table(runner)?;
         let tbl_ref = table.as_deref();
         let cfg = self.plan.config;
@@ -705,35 +670,53 @@ impl BoundedState {
 
         // Drain any pending async GPU write before timing CPU compaction.
         let mut meta = Vec::with_capacity(self.plan.layers.len());
-        let mut all_mapped = true;
         for layer in &self.plan.layers {
             let (ks, ki, kf) = kv_slot(runner, layer.k_kept)?;
-            let (vs, vi, vf) = kv_slot(runner, layer.v_kept)?;
-            if all_mapped
-                && (runner.held_mut().mapped_slot(ks).is_none()
-                    || runner.held_mut().mapped_slot(vs).is_none())
+            let (vs, vi, vf) = if layer.v_kept == layer.k_kept {
+                (ks, ki, kf)
+            } else {
+                kv_slot(runner, layer.v_kept)?
+            };
+            meta.push((ks, ki, kf, vs, vi, vf));
+        }
+        validate_slots(
+            runner.held(),
+            &self.plan.layers,
+            &meta,
+            (tbl_ref, slot),
+            (s, c_max),
+        )?;
+        let mut all_mapped = true;
+        for &(ks, _, _, vs, _, _) in &meta {
+            if runner.held_mut().mapped_slot(ks).is_none()
+                || (vs != ks && runner.held_mut().mapped_slot(vs).is_none())
             {
                 all_mapped = false;
+                break;
             }
-            meta.push((ks, ki, kf, vs, vi, vf));
         }
 
         let t0 = Instant::now();
-        let mapped_reqs = |runner: &dyn Run| -> Vec<(u32, usize, usize)> {
+        let mapped_reqs = |runner: &dyn Run| {
             let held = runner.held();
-            meta.iter()
-                .flat_map(|&(ks, _, _, vs, _, _)| {
-                    [
-                        (ks.buffer, ks.start(), held.span(ks)),
-                        (vs.buffer, vs.start(), held.span(vs)),
-                    ]
-                })
-                .collect()
+            let mut reqs = Vec::with_capacity(meta.len() * 2);
+            let mut idx = Vec::with_capacity(meta.len());
+            for &(ks, _, _, vs, _, _) in &meta {
+                let ki = reqs.len();
+                reqs.push((ks.buffer, ks.start(), held.span(ks)));
+                let vi = (vs != ks).then(|| {
+                    let j = reqs.len();
+                    reqs.push((vs.buffer, vs.start(), held.span(vs)));
+                    j
+                });
+                idx.push((ki, vi));
+            }
+            (reqs, idx)
         };
         match cfg.mode {
             BoundedKvMode::Streaming => {
                 if all_mapped && !meta.is_empty() {
-                    let reqs = mapped_reqs(runner);
+                    let (reqs, _) = mapped_reqs(runner);
                     let mut bufs = runner.held_mut().mapped_mut(&reqs);
                     run_mapped_shifts(
                         &mut bufs,
@@ -777,7 +760,7 @@ impl BoundedState {
                 }
 
                 if all_mapped && !meta.is_empty() {
-                    let reqs = mapped_reqs(runner);
+                    let (reqs, buf_idx) = mapped_reqs(runner);
                     let mut bufs = runner.held_mut().mapped_mut(&reqs);
                     {
                         let bufs_ref: &[&mut [u8]] = &bufs;
@@ -792,9 +775,10 @@ impl BoundedState {
                             max_threads,
                             |&mut (li, hi, ref mut hp)| {
                                 let km = &meta[li];
+                                let (ki, vi) = buf_idx[li];
                                 load_head(
                                     hp,
-                                    (bufs_ref[2 * li], bufs_ref[2 * li + 1]),
+                                    (bufs_ref[ki], vi.map_or(&[], |j| bufs_ref[j])),
                                     (&km.1, km.2, &km.4, km.5),
                                     Some((tbl_ref, slot)),
                                     (hi, need_init),
@@ -838,14 +822,17 @@ impl BoundedState {
                     if want_gpu && !gpu_win {
                         let spill = if need_init { m + h } else { h };
                         for (li, km) in meta.iter().enumerate() {
-                            let (krb, vrb) = (
-                                km.1.width as usize * km.2.bytes(),
-                                km.4.width as usize * km.5.bytes(),
-                            );
+                            let krb = km.1.width as usize * km.2.bytes();
                             self.stage.k_in[li].resize((spill + w) * krb, 0);
-                            self.stage.v_in[li].resize((spill + w) * vrb, 0);
                             self.stage.k_out[li].resize((m + w) * krb, 0);
-                            self.stage.v_out[li].resize((m + w) * vrb, 0);
+                            if km.0 == km.3 {
+                                self.stage.v_in[li].clear();
+                                self.stage.v_out[li].clear();
+                            } else {
+                                let vrb = km.4.width as usize * km.5.bytes();
+                                self.stage.v_in[li].resize((spill + w) * vrb, 0);
+                                self.stage.v_out[li].resize((m + w) * vrb, 0);
+                            }
                         }
                         batch_download_layers(
                             runner,
@@ -892,12 +879,14 @@ impl BoundedState {
                         .zip(&meta)
                         .enumerate()
                     {
-                        let (k_rb, v_rb) = (
-                            km.1.width as usize * km.2.bytes(),
-                            km.4.width as usize * km.5.bytes(),
-                        );
+                        let k_rb = km.1.width as usize * km.2.bytes();
                         let (kg, kw) = ko.split_at_mut(m * k_rb);
-                        let (vg, vw) = vo.split_at_mut(m * v_rb);
+                        let (vg, vw) = if km.0 == km.3 {
+                            (&mut [][..], &mut [][..])
+                        } else {
+                            let v_rb = km.4.width as usize * km.5.bytes();
+                            vo.split_at_mut(m * v_rb)
+                        };
                         pack_jobs.push(BulkPackJob::Merged(li, kg, vg));
                         if !gpu_win {
                             pack_jobs.push(BulkPackJob::Window(li, kw, vw));
@@ -941,17 +930,21 @@ impl BoundedState {
 
                 self.zero_bias(slot);
                 let scale = cfg.bias_scale;
-                if scale != 0.0 {
+                if scale > 0.0 && !self.bias.is_empty() {
                     let heads = self.plan.total_bias_heads;
+                    let mut changed = false;
                     for (li, layer) in self.plan.layers.iter().enumerate() {
                         for hi in 0..layer.kv_heads {
                             for i in 0..m {
                                 let bias = fast_weight_ln(self.slots[slot].pools[li][hi].weight[i])
                                     * scale;
                                 let idx = (slot * c_max + s + i) * heads + layer.bias_offset + hi;
-                                self.slot_bias[idx] = bias;
+                                changed |= self.bias.write_elem(idx, bias);
                             }
                         }
+                    }
+                    if changed {
+                        self.bias.mark_dirty(slot);
                     }
                 }
                 if let Some(path) = self.pool_path(slot) {

@@ -11,7 +11,7 @@ use syn::{
 };
 
 /// Keys that take `= expr`.
-const VALUES: [&str; 26] = [
+const VALUES: [&str; 27] = [
     "name",
     "threads",
     "sizes",
@@ -38,6 +38,7 @@ const VALUES: [&str; 26] = [
     "stream_io",
     "row_plan",
     "slice_rows",
+    "side_route",
 ];
 
 /// Keys that stand alone.
@@ -287,6 +288,9 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
     let in_place = flag("in_place", quote!(in_place));
     let no_spare = flag("no_spare", quote!(no_spare));
     let pdl = flag("pdl", quote!(pdl));
+    let side_route = line
+        .expr("side_route")
+        .map(|e| quote!(fn side_route(&self) -> bool { #e }));
     let work = line
         .expr("work")
         .map(|e| quote!(fn work(&self, len: usize) -> f64 { let _ = len; (#e) as f64 }));
@@ -388,6 +392,7 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
             #crossing
             #no_spare
             #pdl
+            #side_route
             #row_plan
             #slice_rows
         }

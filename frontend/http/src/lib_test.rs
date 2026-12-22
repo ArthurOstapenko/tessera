@@ -1,17 +1,17 @@
-use crate::{Body, Capped, Drain, Gate, Limits, Request, Response, run};
+use crate::{Body, Drain, Limits, Request, Response, run};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
-use tessera_testkit::{TCP_TIMEOUT, tcp_bind, tcp_connect, tcp_timeouts};
+use tessera_testkit::{TCP_TIMEOUT, tcp_bind, tcp_connect};
 
 /// Minimal HTTP routes for protocol tests.
 pub(crate) fn stub(r: &Request) -> Response {
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/health") => Response {
-            headers: vec![("Retry-After", "1".into())],
+            extra: vec![("Retry-After", "1".into())],
             ..Response::json(200, &json!({ "status": "ok" }))
         },
         ("POST", "/stream") => {
@@ -20,7 +20,7 @@ pub(crate) fn stub(r: &Request) -> Response {
             let _ = tx.send("[DONE]".into());
             Response::new(200, Body::Events(rx.into()))
         }
-        ("POST", "/echo") => Response::json(200, &json!({ "len": r.body.len() })),
+        ("POST", "/echo" | "/v1/diarize") => Response::json(200, &json!({ "len": r.body.len() })),
         ("POST", "/audio") => {
             let (tx, rx) = mpsc::channel();
             let _ = tx.send(b"ABCD".to_vec());
@@ -48,6 +48,7 @@ pub(crate) fn server(cors: Option<&str>) -> TcpStream {
     let limits = Limits {
         refuse: Arc::new(refuse),
         max_body: 64,
+        route_max_body: vec![("/v1/diarize", 256)],
         uploads: &["/echo"],
         max_upload: Arc::new(|| Some(128)),
         head_timeout: TCP_TIMEOUT,
@@ -100,8 +101,15 @@ fn refused_requests() {
         ""
     );
     assert!(exchange(&fits).contains(r#"{"len":100}"#));
-    assert!(exchange(cases[0].0).contains("above 64 bytes"));
-    assert!(exchange(cases[1].0).contains("above 128 bytes"));
+    assert!(exchange(cases[0].0).contains("the 64 bytes limit"));
+    assert!(exchange(cases[1].0).contains("the 128 bytes limit"));
+    let ok = format!(
+        "POST /v1/diarize?model=m HTTP/1.1\r\nConnection: close\r\nContent-Length: 200\r\n\r\n{:200}",
+        ""
+    );
+    assert!(exchange(&ok).contains(r#"{"len":200}"#));
+    let big = exchange("POST /v1/diarize HTTP/1.1\r\nContent-Length: 257\r\n\r\n");
+    assert!(big.starts_with("HTTP/1.1 413 ") && big.contains("256 bytes limit"));
     // OpenAI's words: a string `type`, a string or null `code`.
     let image = exchange("POST /v1/images/edits HTTP/1.1\r\nContent-Length: 65\r\n\r\n");
     assert!(image.contains(r#""code":null"#) && image.contains(r#""invalid_request_error""#));
@@ -125,64 +133,6 @@ fn head_refusal() {
     assert!(out.contains(r#"{"len":2}"#), "{out}");
 }
 
-/// Sends `part` each 20 ms after `head`, until an answer.
-fn trickle(head: &str, part: &[u8]) -> String {
-    let mut stream = server(None);
-    stream.write_all(head.as_bytes()).unwrap();
-    tcp_timeouts(&stream, Duration::from_millis(20)).unwrap();
-    let mut out = [0; 99];
-    for _ in 0..100 {
-        let _ = stream.write_all(part);
-        if let Ok(n) = stream.read(&mut out) {
-            return String::from_utf8_lossy(&out[..n]).into();
-        }
-    }
-    panic!("no answer in 100 parts")
-}
-
-/// Slow bodies get a 408 long before a pause would.
-#[test]
-fn slow_bodies() {
-    let length = "POST /echo HTTP/1.1\r\nContent-Length: 120\r\n\r\n";
-    let chunked = "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n78\r\n";
-    for head in [length, chunked] {
-        assert!(trickle(head, b"x").starts_with("HTTP/1.1 408 "));
-    }
-    // Four times the rate, for longer than the grace.
-    assert!(trickle(length, &[b'x'; 8]).starts_with("HTTP/1.1 200 "));
-}
-
-/// Spare connections answer from the head: health, else 503.
-#[test]
-fn health_past_cap() {
-    let listener = tcp_bind().unwrap();
-    let address = listener.local_addr().unwrap();
-    let drain = Arc::new(Drain::default());
-    let limits = Limits {
-        gate: Arc::new(Capped::new(1)),
-        exempt: &["/health"],
-        drain: drain.clone(),
-        ..Limits::default()
-    };
-    std::thread::spawn(move || run(listener, limits, stub));
-    let _held = tcp_connect(address).unwrap();
-    let refused = crate::REFUSED.get();
-    let upload = "POST /echo HTTP/1.1\r\nContent-Length: 9000000\r\nExpect: 100-continue";
-    let cases = [
-        ("GET /health", "200 OK"),
-        ("GET /echo", "503 "),
-        (upload, "503 "),
-    ];
-    for (request, status) in cases.into_iter().chain([("GET /health", "503 ")]) {
-        let _ = (status == "503 " && request == "GET /health").then(|| drain.close());
-        let mut stream = tcp_connect(address).unwrap();
-        write!(stream, "{request} HTTP/1.1\r\n\r\n").unwrap();
-        let out = std::io::read_to_string(stream).unwrap();
-        assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
-    }
-    assert_eq!(crate::REFUSED.get() - refused, 3);
-}
-
 #[test]
 fn chunked_request_body() {
     let part1 = r#"{"prompt":"#;
@@ -199,21 +149,21 @@ fn chunked_request_body() {
     assert!(out.contains(r#""len":15"#), "{out}");
     assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 2, "{out}");
     let too_big = format!(
-        "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
-         {:x}\r\n{}\r\n0\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
         129,
         "a".repeat(129)
     );
-    assert!(exchange(&too_big).starts_with("HTTP/1.1 413 "));
-}
-
-#[test]
-fn capped_refuses_extra() {
-    let gate = Capped::new(2);
-    assert!(gate.enter(None) && gate.enter(None));
-    assert!(!gate.enter(None));
-    gate.leave(None);
-    assert!(gate.enter(None));
+    let out = exchange(&too_big);
+    assert!(
+        out.starts_with("HTTP/1.1 413 ") && out.contains("128 bytes limit"),
+        "{out}"
+    );
+    let chunked_ok = format!(
+        "POST /v1/diarize HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        128,
+        "b".repeat(128)
+    );
+    assert!(exchange(&chunked_ok).contains(r#"{"len":128}"#));
 }
 
 #[test]

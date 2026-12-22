@@ -1,6 +1,5 @@
 //! Replays a plan on any GPU over the device traits.
 
-use crate::cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph};
 use crate::lanes::{LaneEvents, LaneSync};
 use crate::paged::{KvMem, Pager};
 use std::cell::{Cell, RefCell};
@@ -9,42 +8,39 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tessera_codegen::Dialect;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
-use tessera_lower::{Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
+use tessera_lower::{Dialect, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
-use tessera_profile::Marks;
-use tessera_profile::marks;
-use tessera_run::grid::{self, Grid};
-use tessera_run::kernels::{self, Kernels};
-use tessera_run::overrides::{self, Overrides};
-use tessera_run::rank::{Capture, Sum};
-use tessera_run::run::{Base, Reload, Run};
 use tessera_run::{
-    Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, SampleRow, SavedKv, TapStageOp,
+    Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
     TapStageOut, VerifyRow,
+    cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph},
+    grid::{self, Grid},
+    kernels::{self, Kernels},
+    marks,
+    overrides::{self, Overrides},
+    rank::{Capture, Sum},
+    run::{Base, Reload, Run},
 };
 use tessera_steps::hazard::Waves;
 
 mod build;
-#[cfg(test)]
-mod build_test;
-mod fuse_ar;
+pub(crate) mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
-mod io_stage;
+pub(crate) mod io_stage;
 mod kv_shift;
 mod l2;
+mod pager;
 mod replan;
 #[cfg(test)]
-mod replay_test;
+pub(crate) mod replay_test;
 mod sample;
-mod split_ar;
-mod tally;
+pub(crate) mod split_ar;
 mod timing;
 
 pub(crate) use l2::replay_chunks_for;
@@ -72,7 +68,7 @@ pub(crate) struct Runner<D: Device> {
     missed: Vec<Reload>,
     compiled: Kernels<D::Kernel>,
     /// Inactive plans' compiled tables, bounded by LRU and step budget.
-    plans: Lru<u64, Prepared<D::Kernel>>,
+    pub(crate) plans: Lru<u64, Prepared<D::Kernel>>,
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
@@ -98,6 +94,8 @@ pub(crate) struct Runner<D: Device> {
     gated: Cell<usize>,
     /// Runs resident steps, once given.
     grid: RefCell<Option<Box<dyn Grid>>>,
+    /// Last resident `(plan_id, swaps, profiling)` opened on `grid`.
+    grid_plan: Option<(u64, u64, bool)>,
     /// Which steps a persistent grid runs.
     resident: Vec<bool>,
     /// Which planned steps carry `TS_MARK()` on this backend.
@@ -173,12 +171,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let ctx = cached_context::<D>()?;
         ctx.bind_numa();
         let files = |dir: &PathBuf| Overrides::new(dir.clone(), D::BACKEND);
-        let mut base = Base::new(settings.memory, &ctx.platform());
+        let mut base = Base::for_settings(settings, &ctx.platform());
         base.held.zero_lazily(ctx.unified());
         (base.streams, base.stages) = (settings.weight_streaming, settings.weight_staging);
-        if settings.memory == Memory::Device {
-            base.extend_budget(tessera_gpukit::attic::available(settings));
-        }
+        let avail =
+            (settings.memory == Memory::Device).then(|| tessera_gpukit::attic::available(settings));
+        base.set_device_reserve(settings, avail.unwrap_or(0));
         let integrated = ctx.platform().integrated;
         let (max_graphs, max_graph_steps) = graph_budget(ctx.platform().memory, integrated);
         let mut runner = Self {
@@ -209,6 +207,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             waits: Vec::new(),
             gated: Cell::new(0),
             grid: RefCell::new(None),
+            grid_plan: None,
             resident: Vec::new(),
             planned_marked: Vec::new(),
             step_marked: Vec::new(),
@@ -327,19 +326,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         grid.launch(&plan.steps[step].kernel, &items, &kept, &values)
     }
 
-    /// Opens the grid for each resident step of `plan`.
-    fn ready(&mut self, plan: &Plan) -> Result<(), Error> {
-        let Some(grid) = self.grid.get_mut().as_mut() else {
-            return Ok(());
-        };
-        for (i, step) in plan.steps.iter().enumerate() {
-            if self.resident[i] {
-                grid.open(&step.kernel, grid::step_layout(plan, step))?;
-            }
-        }
-        Ok(())
-    }
-
     /// Holds the device queue for the next launches, if able.
     fn close(&self) -> Result<(), Error> {
         let held = self.ctx.gate()?;
@@ -362,6 +348,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.fence.sync(self.ctx)?;
         }
         self.fence.clear();
+        self.note_pager_sync(true);
         Ok(())
     }
 
@@ -405,45 +392,25 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             && self.base.plan.id != 0
     }
 
-    /// Promotes hot experts after a completed full-plan step.
-    fn maintain_pager(&mut self, wait: bool, end: usize) -> Result<(), Error> {
-        if wait
-            && end == self.base.plan.steps.len()
-            && let Some(pager) = &mut self.pager
-        {
-            let swapped = match pager.maintain(self.ctx, self.base.plan.id) {
-                Ok(s) => s,
-                Err(e) => return self.settle_run(true, Err(e)).map(|_| ()),
-            };
-            // Recorded graphs hold the old choice to copy.
-            if swapped {
-                self.drop_graphs();
-            }
-        }
-        Ok(())
-    }
-
     /// Launches every step, as a recorded graph when eligible.
     pub(crate) fn run(
         &mut self,
         steps: Range<usize>,
         timed: bool,
-        wait: bool,
+        (wait, maintain): (bool, bool),
         cross: bool,
         mut sums: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(Option<f64>, Option<usize>), Error> {
         self.check_ready()?;
+        self.pager_ready()?;
         self.reread_with(sums.as_deref_mut())?;
         self.ensure_mx4_kn(sums.as_deref_mut())?;
-        let (end, profiled) = (steps.end, self.base.profile.is_some());
-        if let Some(pager) = &mut self.pager {
-            let ends = end >= self.base.plan.forward().end;
-            pager.enter(self.ctx, steps.start, ends)?;
-        }
         if steps.is_empty() {
-            self.maintain_pager(wait, end)?;
+            self.maintain_pager(maintain, &steps, sums)?;
             return Ok((None, None));
         }
+        let profiled = self.base.profile.is_some();
+        self.enter_pager(steps.start, sums.as_deref_mut())?;
         let rows =
             self.base.plan.batch_rows.unwrap_or_else(|| {
                 self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
@@ -454,25 +421,27 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.flush_stamps()?;
                 let res = self
                     .ctx
-                    .with_l2_persist(l2, || self.profiled(steps, sums))
+                    .with_l2_persist(l2, || self.profiled(steps.clone(), sums.as_deref_mut()))
                     .map(|()| None);
                 self.settle_run(true, res)?;
+                self.note_pager_sync(true);
                 self.io_stage.borrow_mut().note_synced();
-                self.maintain_pager(wait, end)?;
+                self.maintain_pager(maintain, &steps, sums)?;
                 return Ok((None, None));
             }
             let drain = wait || self.has_extra_lanes(&steps);
             let plain = |r: &Self| {
                 r.ctx.with_l2_persist(l2, || {
-                    r.launch_all(steps, None, false)
+                    r.launch_all(steps.clone(), None, false)
                         .map_err(Capture::into_error)
                 })
             };
             let secs = self.settle_run(drain, self.waited(drain, timed, plain))?;
             if drain {
+                self.note_pager_sync(true);
                 self.io_stage.borrow_mut().note_synced();
             }
-            self.maintain_pager(wait, end)?;
+            self.maintain_pager(maintain, &steps, sums)?;
             return Ok((secs, None));
         }
         if profiled {
@@ -502,6 +471,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .get_mut(&key)
             .is_some_and(|s| s.ptrs == self.ptrs && s.ranges.contains_key(&range));
         if !hit {
+            self.note_cold_event();
             self.io_stage.borrow_mut().drain()?;
             let cap_start = profiled.then(Instant::now);
             if let Some(grid) = sums.as_deref_mut() {
@@ -532,7 +502,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 );
             }
         }
-        if cross && let Some(grid) = sums {
+        if cross && let Some(grid) = sums.as_deref_mut() {
             grid.sum(0, 0, 0, DType::F32)?;
         }
         let chunks = replay_chunks_for(&self.knobs, &self.chip, rows);
@@ -542,13 +512,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .with_l2_persist(l2, || Ok(r.ctx.replay_chunks(graph, chunks)?))
         };
         let secs = self.settle_run(wait, self.waited(wait, timed, replay))?;
+        self.note_pager_sync(wait);
         if wait {
             self.io_stage.borrow_mut().note_synced();
         }
         if profiled && let Some(stamps) = &mut self.stamps {
             stamps.record(self.base.plan.id, steps.start, steps.end);
         }
-        self.maintain_pager(wait, end)?;
+        self.maintain_pager(maintain, &steps, sums)?;
         Ok((secs, None))
     }
 
@@ -671,6 +642,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn base_mut(&mut self) -> &mut Base {
         &mut self.base
     }
+    fn attic_bytes(&self) -> u64 {
+        let f = |b: &Buffer| device_buf::<D>(b).attic_bytes();
+        self.base.held.buffers().map(f).sum()
+    }
+
+    fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {
+        self.validate_plan_impl(plan)
+    }
 
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         self.replan_with(plan, None)
@@ -682,7 +661,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
         let ctx = self.ctx;
-        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| build::ready(ctx, j)));
+        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| kernels::ready(ctx, j)));
     }
 
     fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {
@@ -710,15 +689,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
-        self.write_staged(slot, src)
+        self.write_staged(slot, src, None)
     }
 
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {
-        self.read_staged(slot)
+        self.read_staged(slot, None)
     }
 
     fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
-        self.read_many_staged(slots)
+        self.read_many_staged(slots, None)
     }
 
     fn step_attrs(&self, step: usize) -> Option<KernelAttrs> {
@@ -744,6 +723,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn persist(&mut self, grid: Box<dyn Grid>) -> Result<(), Error> {
         self.check_ready()?;
         *self.grid.get_mut() = Some(grid);
+        self.grid_plan = None;
         self.sync_grid();
         let plan = self.base.plan.clone();
         self.ready(&plan)
@@ -780,37 +760,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         src_addr: u64,
         bytes: usize,
     ) -> Result<(), Error> {
-        self.check_ready()?;
-        let span = self.base.held.span(dst);
-        assert!(
-            dst_byte_off.checked_add(bytes).is_some_and(|e| e <= span),
-            "copy_from past slot"
-        );
-        let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
-        self.invalidate_mx4_kn(Some((at, bytes)))?;
-        self.base.held.mark_slot_written(dst, dst_byte_off, bytes);
-        self.ctx.copy_d2d(at, src_addr, bytes)?;
-        if bytes > 0 && at != src_addr {
-            self.fence.mark(self.ctx, self.ctx.note_queued());
-        }
-        Ok(())
+        self.copy_from_impl(dst, dst_byte_off, src_addr, bytes, None)
     }
 
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
         self.check_ready()?;
+        self.ensure_pager_ready()?;
         self.reread_with(None)?;
         self.ensure_mx4_kn(None)?;
-        self.ctx.finish()?;
+        if let Err(e) = self.drain_ctx() {
+            return self.settle_run(true, Err(e)).map(|_| 0.0);
+        }
         let start = Instant::now();
         let launches = self.base.launches(step)?;
-        let clocked = self.waited(true, true, |r| {
+        let res = self.waited(true, true, |r| {
             for _ in 0..times {
                 for launch in &launches {
                     r.launch(step, launch)?;
                 }
             }
             Ok(())
-        })?;
+        });
+        let clocked = self.settle_run(true, res)?;
+        self.note_pager_sync(true);
         let seconds = clocked.unwrap_or_else(|| start.elapsed().as_secs_f64());
         Ok(seconds / times as f64)
     }
@@ -823,8 +795,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.ctx.platform()
     }
 
-    fn precision(&self) -> tessera_codegen::Precision {
-        tessera_codegen::Precision::of(D::BACKEND)
+    fn precision(&self) -> tessera_lower::Precision {
+        tessera_lower::Precision::of(D::BACKEND)
     }
 
     fn can_sample_rows(&self) -> bool {
@@ -864,7 +836,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
-        self.upload_weight_impl(weight, slot, bytes)
+        self.upload_weight_impl(weight, slot, bytes, None)
     }
 
     fn upload_held_weight(
@@ -875,7 +847,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         slot_bytes: usize,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes)
+        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes, None)
     }
 
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
@@ -921,11 +893,34 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
         crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps);
     }
+    fn download_state(
+        &mut self,
+        slot: u32,
+        snap: Option<u32>,
+        dst: &mut [u8],
+    ) -> Result<bool, Error> {
+        self.check_ready()?;
+        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
+        crate::kv::download_dev_state(
+            self.ctx,
+            &self.base.plan,
+            slot,
+            snap,
+            dst,
+            &self.snaps,
+            ptr,
+        )
+    }
+    fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
+        self.check_ready()?;
+        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
+        crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, ptr)
+    }
     fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
         self.run_tap_stage(op)
     }
     fn kv_bulk(&mut self, op: KvBulkOp<'_, '_>) -> Result<bool, Error> {
-        self.run_kv_bulk(op)
+        self.run_kv_bulk(op, None)
     }
     fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         self.stash_frame(spans)
@@ -935,6 +930,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
     fn clear_stash(&mut self) {
         self.stash.clear();
+        self.sync_ledger();
     }
     fn drop_scratch(&mut self) -> Result<(), Error> {
         self.free_scratch()
@@ -955,10 +951,20 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         Ok(trim)
     }
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run(steps, false, true, false, None).map(|_| ())
+        self.run(steps, false, (true, true), false, None)
+            .map(|_| ())
+    }
+    fn settle_forward(
+        &mut self,
+        maintain: bool,
+        restore_ring: bool,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        self.settle_forward_impl(maintain, restore_ring, sum)
     }
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run(steps, false, false, false, None).map(|_| ())
+        self.run(steps, false, (false, false), false, None)
+            .map(|_| ())
     }
     fn supports_overlap(&self) -> bool {
         self.ctx.has_lanes()
@@ -973,6 +979,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         Ok(self.ctx.wait_lane(lane, slot)?)
     }
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
-        self.run(steps, true, true, false, None).map(|(s, _)| s)
+        self.run(steps, true, (true, true), false, None)
+            .map(|(s, _)| s)
     }
 }

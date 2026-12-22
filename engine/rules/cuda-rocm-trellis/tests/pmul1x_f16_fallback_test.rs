@@ -422,7 +422,10 @@ fn mul1_f16_cuda() {
             );
         }
         let got = fixed(&g_big, 2048);
-        let (_, _, text) = got.iter().find(|(_, e, _)| *e == "dtr_pre_m1f_16").unwrap();
+        let (_, _, text) = got
+            .iter()
+            .find(|(_, e, _)| e.starts_with("dtr_pre_m1f_16"))
+            .unwrap();
         let k2_def = format!("#define PRE_ONLY_K2 {k2}");
         assert!(
             text.contains(FORCE_FP16) && text.contains(&k2_def),
@@ -475,6 +478,7 @@ fn mul1_f16_cuda() {
         (12, Codebook::Mul1F16, &[4, 9, 12, 16, 37]),
         (8, Codebook::Mcg, &[1, 4, 12]),
         (8, Codebook::Pmcgx, &[1, 4, 12]),
+        (4, Codebook::Q7x, &[1, 4, 37, 130]),
     ];
     for &(tk2, tbook, ms) in turned_cases {
         let (load, _, weight) =
@@ -494,10 +498,36 @@ fn mul1_f16_cuda() {
             let x = Tensor::f32(vec![m, 512], (0..m * 512).map(|_| rng.draw()).collect());
             let (got, want) = (run_t(&target, &x), run_t(&native, &x));
             let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let (rel, cos) = (max_abs_diff(&got, &want) / top, cosine_f32(&got, &want));
+            let (max_rel, min_cos) = if tbook == Codebook::Q7x && m > 16 {
+                (0.05, 0.998)
+            } else {
+                (4e-3, 0.99999)
+            };
             assert!(
-                max_abs_diff(&got, &want) / top < 4e-3 && cosine_f32(&got, &want) > 0.99999,
-                "k2={tk2} turned {tbook:?} m={m}"
+                rel < max_rel && cos > min_cos,
+                "k2={tk2} turned {tbook:?} m={m}: rel={rel} cos={cos}"
             );
+        }
+    }
+    // Dense q7x numerical parity across mma_tile and dtr_kloop.
+    for (k4, side) in [(3u32, 1u32), (4, INPUT_SIDE), (5, 1)] {
+        let (load, w_f32, weight) =
+            make_dense_weight([512, 256], k4, Codebook::Q7x, side, || rng.word() as u8);
+        let dev = Device::guess(&target)
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().pin("w", load));
+        for m in [1usize, 4, 12, 37, 130] {
+            let pfx = if m <= 16 { "dtr_q7x_" } else { "dtr_pre_gen" };
+            let es = entries(&low(&g, m as u64, &dev), |r| r == "trellis_mma");
+            assert!(
+                es.iter().any(|e| e.starts_with(pfx)),
+                "{} m={m}",
+                load.name()
+            );
+            let xs: Vec<f32> = (0..m * 512).map(|_| rng.draw() * 0.5).collect();
+            let cfg = (Compute::Bf16, true, 1.5, 0.998);
+            run_dense_check(&target, &g, (load, &weight, &w_f32), xs, [m, 512, 256], cfg);
         }
     }
 }
@@ -574,9 +604,9 @@ fn dense_f16_mx8_knob() {
         assert_eq!(pre.unwrap().kernel.needs().group_bytes, bytes, "{f} {d:?}");
     };
     let (k3, k4) = ("trellis_k3_mul1", "trellis_k4_mul1");
-    check_smem(&cuda, k3, [512, 512, 512], "dtr_pre_gen8_k6_b1", 33_792);
-    check_smem(&sm121, k3, [2048, 512, 6144], "dtr_pre_gen12_k6_b1", 42_496);
-    check_smem(&sm121, k4, [2048, 512, 6144], "dtr_pre_gen12_k8_b1", 42_496);
+    check_smem(&cuda, k3, [512, 512, 512], "dtr_pre_gen8_k6_b1", 20_736);
+    check_smem(&sm121, k3, [2048, 512, 6144], "dtr_pre_gen12_k6_b1", 26_128);
+    check_smem(&sm121, k4, [2048, 512, 6144], "dtr_pre_gen12_k8_b1", 26_128);
     check_smem(&sm121, k3, [64, 4608, 6144], "dtr_pre_gen8_k6_b1s", 20_736);
     check_smem(&sm121, k4, [64, 4608, 6144], "dtr_pre_gen8_k8_b1s", 20_736);
     let d16 = [2048, 4608, 6144];
@@ -667,7 +697,7 @@ fn dense_f16_mx8_knob() {
         let plan = low(&nt8, 512, &dev);
         assert!(plan.steps.iter().any(|s| {
             matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want_e)
-                && s.kernel.needs().group_bytes == 33_792
+                && s.kernel.needs().group_bytes == 20_736
         }));
         run_live(
             plan,
@@ -676,5 +706,52 @@ fn dense_f16_mx8_knob() {
             load.name(),
             &ref_matmul(&x_data, &w_f32, [512, 512, OUT]),
         );
+    }
+}
+
+#[test]
+fn k6_buffer_parity() {
+    use tessera_rule_cases::testing::trellis::{assert_entries, live_fp16_cuda, pack_form};
+
+    let Some((settings, gpu)) = live_fp16_cuda() else {
+        return;
+    };
+    let mut rng = Noise(0x4D31_F160);
+    let g = linear(&[Dim::bounded(Rows, 16)], 1024, 256);
+    let name = "trellis_k6_mul1_f16";
+    let form = named(name).unwrap();
+    let bytes = pack_form([1, 1024, 256], name, None, INPUT_SIDE, &mut rng);
+    let weight = Weight::Packed(form, bytes);
+    let pins = Pins::default().pin("w", form);
+    for m in [1, 4, 8, 12] {
+        let x = rng.tensor(vec![m, 1024]);
+        let (tile, entry) = if m <= 8 {
+            (8, "dtr_m1f1")
+        } else {
+            (16, "dtr_m1f2")
+        };
+        let run = |db, want: &str| {
+            // Four K blocks per split reuse both buffers.
+            let knobs = [
+                ("trellis_mma:splits", 2),
+                ("trellis_mma:tile_rows", tile),
+                ("trellis_mma:m1f_db", db),
+            ];
+            let dev = bf16_dev(&gpu, pins.clone(), &knobs);
+            let plan = low(&g, m as u64, &dev);
+            assert_entries(want, &plan, &[want]);
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load_weight(0, &weight).unwrap();
+            first_out(&mut *runner, std::slice::from_ref(&x))
+        };
+        let base = run(0, entry);
+        let db = run(1, &format!("{entry}_db"));
+        assert_eq!(base.len(), m * 256);
+        assert_eq!(db.len(), base.len());
+        assert!(base.iter().all(|v| v.is_finite()));
+        assert!(base.iter().any(|&v| v != 0.0));
+        for (i, (a, b)) in base.iter().zip(db).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "m={m} output {i}");
+        }
     }
 }

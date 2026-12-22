@@ -391,7 +391,11 @@ pub(crate) fn save_dev_state<D: Device>(
                 if let Some(HostSnap::Unified(old)) = snaps.host.remove(&(slot, snap)) {
                     retire_dev_bufs(ctx, vec![old]);
                 }
-                let buf = DeviceBuffer::alloc(ctx, total)?;
+                let buf = match DeviceBuffer::alloc(ctx, total) {
+                    Ok(buf) => buf,
+                    Err(e) if crate::tap_stage::is_alloc_oom(&e) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                };
                 snaps.host.insert((slot, snap), HostSnap::Unified(buf));
             }
             let Some(HostSnap::Unified(buf)) = snaps.host.get(&(slot, snap)) else {
@@ -534,4 +538,59 @@ pub(crate) fn has_dev_snap<D: Device>(
         return snap != u32::MAX;
     }
     snaps.held(src, snap, total).is_some()
+}
+
+pub(crate) fn download_dev_state<D: Device>(
+    ctx: &D,
+    plan: &tessera_lower::Plan,
+    slot: u32,
+    snap: Option<u32>,
+    dst: &mut [u8],
+    snaps: &StateSnaps<D>,
+    buf_of: impl Fn(tessera_lower::Slot) -> u64,
+) -> Result<bool, Error> {
+    let (slices, total) = tessera_run::run::recurrent_slices(plan, slot);
+    if total == 0 || dst.len() != total {
+        return Ok(false);
+    }
+    if let Some(id) = snap {
+        let Some(held) = snaps.held(slot, id, total) else {
+            return Ok(false);
+        };
+        match held {
+            SnapHeld::Device(buf) | SnapHeld::Host(HostSnap::Unified(buf)) => {
+                ctx.download(buf.device_ptr(), dst)?;
+            }
+            SnapHeld::Host(HostSnap::Bytes(buf)) => dst.copy_from_slice(buf),
+        }
+        return Ok(true);
+    }
+    host_snap_io(&slices, total, buf_of, |live, r| {
+        ctx.download(live, &mut dst[r])
+    })?;
+    Ok(true)
+}
+
+pub(crate) fn upload_dev_state<D: Device>(
+    ctx: &D,
+    plan: &tessera_lower::Plan,
+    slot: u32,
+    src: &[u8],
+    snaps: &StateSnaps<D>,
+    buf_of: impl Fn(tessera_lower::Slot) -> u64,
+) -> Result<bool, Error> {
+    let (slices, total) = tessera_run::run::recurrent_slices(plan, slot);
+    if total == 0 || src.len() != total {
+        return Ok(false);
+    }
+    match snaps.stage.as_ref().filter(|b| b.size() >= total) {
+        Some(stage) => {
+            stage.write_bytes(src)?;
+            copy_dev_snap(ctx, &slices, stage.device_ptr(), false, buf_of)?;
+        }
+        None => host_snap_io(&slices, src.len(), buf_of, |live, r| {
+            ctx.upload(live, &src[r])
+        })?,
+    }
+    Ok(true)
 }

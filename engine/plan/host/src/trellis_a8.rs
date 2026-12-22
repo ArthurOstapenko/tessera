@@ -57,13 +57,15 @@ pub(crate) fn wht128_scalar(v: &mut [f32; BLOCK]) {
 }
 
 /// Scalar prep of one 128-wide block to int8 plus scale.
-fn prep_scalar(src: &[f32], suh: Option<&[f32]>, dst_q: &mut [i8; BLOCK]) -> f32 {
+fn prep_scalar(src: &[f32], suh: Option<&[f32]>, in_wht: bool, dst_q: &mut [i8; BLOCK]) -> f32 {
     let mut v = [0.0f32; BLOCK];
     if let Some(s) = suh {
         for i in 0..BLOCK {
             v[i] = src[i] * s[i];
         }
-        wht128_scalar(&mut v);
+        if in_wht {
+            wht128_scalar(&mut v);
+        }
     } else {
         v.copy_from_slice(&src[..BLOCK]);
     }
@@ -156,23 +158,24 @@ pub struct PrepArgs {
     pub row0: usize,
     pub rows: usize,
     pub turned: bool,
+    pub in_wht: bool,
 }
 
 #[inline]
-fn prep_block(src: &[f32], suh: Option<&[f32]>, dst_q: &mut [i8; BLOCK]) -> f32 {
+fn prep_block(src: &[f32], suh: Option<&[f32]>, in_wht: bool, dst_q: &mut [i8; BLOCK]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: aarch64 always supports NEON.
-        return unsafe { crate::trellis_neon::prep_block_neon(src, suh, dst_q) };
+        return unsafe { crate::trellis_neon::prep_block_neon(src, suh, in_wht, dst_q) };
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if let Some(scale) = crate::trellis_x86::prep_block_x86(src, suh, dst_q) {
+        if let Some(scale) = crate::trellis_x86::prep_block_x86(src, suh, in_wht, dst_q) {
             return scale;
         }
     }
     #[allow(unreachable_code)]
-    prep_scalar(src, suh, dst_q)
+    prep_scalar(src, suh, in_wht, dst_q)
 }
 
 /// Resolves the `b`-th 128-wide `suh` slice, widening if unaligned.
@@ -218,7 +221,7 @@ unsafe fn prep_one_block(
     };
     let su = su_slice(a.turned, su_aligned, suh, a.su_skip, b, su_tmp);
     let mut q = [0i8; BLOCK];
-    let scale = prep_block(src, su, &mut q);
+    let scale = prep_block(src, su, a.in_wht, &mut q);
     let sc_off = (b * a.m + gr) * 4;
     // SAFETY: caller ensures disjoint row slices inside `sc_ptr`.
     unsafe {
@@ -700,6 +703,7 @@ pub(crate) fn exec_run(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
             row0: 0,
             rows: m,
             turned: turned != 0,
+            in_wht: turned == 1,
         };
         // SAFETY: `p_ptr` bounds checked above for all slices.
         unsafe {

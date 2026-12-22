@@ -1,8 +1,7 @@
 //! Add a low-rank projection directly to its base result.
 
 use super::{Tune, adapter};
-use tessera_cuda_linear::{match_matmul, plain_bf16};
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
+use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, match_matmul, needs};
 use tessera_graph::{Order, Stage};
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::writable;
@@ -123,8 +122,8 @@ fn branch(tree: &Tree, at: T, term: T, base: T) -> Option<Vec<Draft>> {
         n: s.n,
         k: s.k,
         x: s.x_bf16,
-        base: plain_bf16(tree.node(base).form)?,
-        output: plain_bf16(writable(tree.node(at).form))?,
+        base: form_bf16(tree.node(base).form)?,
+        output: form_bf16(writable(tree.node(at).form))?,
     };
     Some(vec![Draft::new(kernel, [s.x_t, s.w_t, base], s.m * s.n)])
 }

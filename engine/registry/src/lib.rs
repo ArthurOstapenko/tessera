@@ -2,6 +2,9 @@
 
 #[cfg(test)]
 mod lib_test;
+pub mod progress;
+#[cfg(test)]
+mod progress_test;
 
 pub use scattered_collect::ScatteredSlice;
 pub use scattered_collect::declarative::{gather, scatter};
@@ -37,23 +40,14 @@ impl Mode for Ordered {
     }
 }
 
-/// A mode with no rank.
-pub trait Unranked: Mode {}
-
-impl Unranked for ByName {}
-impl Unranked for Detect {}
-impl Unranked for All {}
-
-/// Compiles only for a mode with no rank.
-#[doc(hidden)]
-pub const fn unranked<M: Unranked>() {}
-
 /// A registered value. It dereferences to the value.
 pub struct Entry<M, T> {
     /// The key, then its aliases.
     pub keys: &'static [&'static str],
     pub mode: M,
     pub value: T,
+    /// The registering file and line.
+    pub at: &'static str,
 }
 
 impl<M, T> Deref for Entry<M, T> {
@@ -149,12 +143,29 @@ pub fn keys<M, T>(entries: &[Entry<M, T>]) -> Vec<&'static str> {
     all
 }
 
-/// Each repeated key and each shared rank in `entries`.
-pub fn entry_faults<M: Mode, T>(entries: &[Entry<M, T>]) -> Vec<String> {
-    let ranked = entries
-        .iter()
-        .filter_map(|e| Some((e.mode.rank()?, e.keys[0])));
-    let mut out = key_faults(keys(entries));
+/// An entry without its value.
+pub struct Row {
+    pub keys: &'static [&'static str],
+    pub rank: Option<i32>,
+    pub at: &'static str,
+}
+
+/// Each entry, sorted by rank, then key.
+pub fn rows<M: Mode, T>(entries: &[Entry<M, T>]) -> Vec<Row> {
+    let row = |e: &Entry<M, T>| Row {
+        keys: e.keys,
+        rank: e.mode.rank(),
+        at: e.at,
+    };
+    let mut out: Vec<_> = entries.iter().map(row).collect();
+    out.sort_by_key(|r| (r.rank, r.keys));
+    out
+}
+
+/// Each repeated key and each shared rank in `rows`.
+pub fn row_faults(rows: &[Row]) -> Vec<String> {
+    let ranked = rows.iter().filter_map(|r| Some((r.rank?, r.keys[0])));
+    let mut out = key_faults(rows.iter().flat_map(|r| r.keys).collect());
     out.extend(rank_faults(ranked));
     out
 }
@@ -193,39 +204,6 @@ fn repeats<K: Ord>(sorted: &[K]) -> impl Iterator<Item = &K> {
     pairs.map(|w| &w[0]).collect::<BTreeSet<_>>().into_iter()
 }
 
-/// The keys `key` gives `values`, sorted.
-#[doc(hidden)]
-pub fn adopted_keys<T, K: Display>(
-    values: &'static [T],
-    key: Option<fn(&'static T) -> K>,
-) -> Vec<String> {
-    let mut all: Vec<_> = key.map_or_else(Vec::new, |key| {
-        values.iter().map(|v| key(v).to_string()).collect()
-    });
-    all.sort_unstable();
-    all
-}
-
-/// Repeated keys, and shared ranks named by key or rank.
-#[doc(hidden)]
-pub fn adopted_faults<T, K: Display, R: Ord + Debug>(
-    values: &'static [T],
-    key: Option<fn(&'static T) -> K>,
-    rank: Option<fn(&'static T) -> R>,
-) -> Vec<String> {
-    let name = |v, r: &R| key.map_or_else(|| format!("{r:?}"), |k| k(v).to_string());
-    let mut out = key_faults(adopted_keys(values, key));
-    if let Some(rank) = rank {
-        let ranked = values.iter().map(|v| {
-            let r = rank(v);
-            let named = name(v, &r);
-            (r, named)
-        });
-        out.extend(rank_faults(ranked));
-    }
-    out
-}
-
 /// A declared registry.
 pub struct Registry {
     /// The name of its static.
@@ -233,8 +211,7 @@ pub struct Registry {
     pub module: &'static str,
     /// The name of its `Mode`.
     pub mode: &'static str,
-    pub keys: fn() -> Vec<String>,
-    pub faults: fn() -> Vec<String>,
+    pub rows: fn() -> Vec<Row>,
 }
 
 gather! {
@@ -251,7 +228,7 @@ pub fn faults() -> Vec<String> {
         .map(|name| format!("registry {name} is declared twice"))
         .collect();
     for r in REGISTRIES.iter() {
-        let each = (r.faults)().into_iter();
+        let each = row_faults(&(r.rows)()).into_iter();
         out.extend(each.map(|f| format!("{}::{}: {f}", r.module, r.name)));
     }
     out
@@ -273,8 +250,7 @@ macro_rules! registry {
                     name: stringify!($name),
                     module: module_path!(),
                     mode: stringify!($mode),
-                    keys: || $crate::keys(&$name).into_iter().map(String::from).collect(),
-                    faults: || $crate::entry_faults(&$name),
+                    rows: || $crate::rows(&$name),
                 };
             }
         };
@@ -293,61 +269,34 @@ macro_rules! register {
                     keys: &[$($key),+],
                     mode: $crate::$mode $(($rank))?,
                     value: $value,
+                    at: concat!(file!(), ":", line!()),
                 };
             }
         };
         $crate::register!(@symbols [$($key),+] $($name)+);
     };
-    (@symbols $keys:tt $part:ident :: $($rest:tt)+) => {
+    (@symbols $keys:tt $part:tt :: $($rest:tt)+) => {
         $crate::register!(@symbols $keys $($rest)+);
     };
     (@symbols [$($key:expr),+] $name:ident) => {
         $($crate::symbol!(concat!(stringify!($name), "$", $key));)+
     };
-}
-
-/// Declares a registry of plain values, with keys and ranks.
-#[macro_export]
-macro_rules! adopt {
-    (@some $ty:ty,) => {
-        None::<fn(&'static $ty) -> &'static str>
-    };
-    (@some $ty:ty, $f:expr) => {
-        Some::<fn(&'static $ty) -> _>($f)
-    };
-    (@mode $mode:ident) => {
-        const _: () = $crate::unranked::<$crate::$mode>();
-    };
-    (@mode $mode:ident $rank:expr) => {
-        const _: fn($crate::$mode) -> $crate::Ordered = |mode| mode;
-    };
     (
         $(#[$meta:meta])*
-        $vis:vis static $name:ident: $mode:ident<$ty:ty> $(, key $key:expr)? $(, rank $rank:expr)?;
+        $vis:vis $entry:ident in [$($name:tt)+]: $mode:ident $(($rank:expr))? <$ty:ty>,
+        $($key:expr),+ => $value:expr
     ) => {
-        $crate::gather! {
+        $crate::scatter! {
             $(#[$meta])*
-            #[gather]
-            $vis static $name: $crate::ScatteredSlice<$ty>;
+            #[scatter($($name)+)]
+            $vis static $entry: $crate::Entry<$crate::$mode, $ty> = $crate::Entry {
+                keys: &[$($key),+],
+                mode: $crate::$mode $(($rank))?,
+                value: $value,
+                at: concat!(file!(), ":", line!()),
+            };
         }
-        $crate::adopt!(@mode $mode $($rank)?);
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::REGISTRIES)]
-                static REGISTRY: $crate::Registry = $crate::Registry {
-                    name: stringify!($name),
-                    module: module_path!(),
-                    mode: stringify!($mode),
-                    keys: || $crate::adopted_keys(&$name, $crate::adopt!(@some $ty, $($key)?)),
-                    faults: || $crate::adopted_faults(
-                        &$name,
-                        $crate::adopt!(@some $ty, $($key)?),
-                        $crate::adopt!(@some $ty, $($rank)?),
-                    ),
-                };
-            }
-        };
-        $crate::symbol!(stringify!($name));
+        $crate::register!(@symbols [$($key),+] $($name)+);
     };
 }
 

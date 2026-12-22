@@ -43,9 +43,9 @@ kv_cases! {
 fn disk_msg_codec() {
     // Disk codec rejects trailing bytes and Head::Edited prefixes.
     let keys = tessera_kv::page_keys([7, 9], &[1, 2, 3, 4], 4);
-    let mut frame = tessera_kv::DiskMsg::Prefix(keys.clone()).encode();
+    let mut frame = tessera_kv::KvMsg::Prefix(keys.clone()).encode();
     assert!(
-        matches!(tessera_kv::decode_msg(&frame), Some(tessera_kv::DiskMsg::Prefix(k)) if k == keys)
+        matches!(tessera_kv::decode_msg(&frame), Some(tessera_kv::KvMsg::Prefix(k)) if k == keys)
     );
     frame.push(0);
     assert!(tessera_kv::decode_msg(&frame).is_none());

@@ -1,9 +1,9 @@
 //! The fused depth attention residual site and kernel.
 
-use crate::mean::{peel_mix_concat, strip_reshapes};
+use crate::mean::peel_mix_concat;
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
-use tessera_lower::module::{LANES, Target};
+use tessera_lower::module::{LANES, Ported, Target};
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Kernel, Knobs, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
@@ -76,45 +76,42 @@ fn pick_tune(port: &'static Port, knobs: &Knobs, target: &Target, width: usize) 
 /// Fused depth attention residual in one backend's file.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.port.names[self.pick()],
-    sizes = [self.spec.outer.most(), self.spec.queries, self.spec.prev, self.spec.width],
-    work = self.spec.work(),
+    name = self.0.port.names[self.pick()],
+    sizes = [self.0.spec.outer.most(), self.0.spec.queries, self.0.spec.prev, self.0.spec.width],
+    work = self.0.spec.work(),
     guess = GUESS * 0.5,
     order = Order::PerConfig,
-    accepts = self.spec.accepts(input, form),
+    accepts = self.0.spec.accepts(input, form),
     emits = form.name() == F32_FORM.name(),
-    needs = self.port.module.needs(self.group_bytes(), self.tune.warps() * LANES),
-    source = self.port.source(self.tune, self.port.entries[self.pick()]),
+    needs = self.0.port.module.needs(self.group_bytes(), self.0.tune.warps() * LANES),
+    source = self.0.port.source(self.0.tune, self.0.port.entries[self.pick()]),
     launches = attn_res_launches,
     load = attn_res_load,
-    load_key = load_key((self.spec.load_key(), self.port.names, self.tune)),
+    load_key = load_key((self.0.spec.load_key(), self.0.port.names, self.0.tune)),
     pdl,
 )]
-struct AttnRes {
-    spec: AttnResSpec,
-    port: &'static Port,
-    tune: Tune,
-}
+struct AttnRes(Ported<AttnResSpec, Port, Tune>);
 
 impl AttnRes {
     fn pick(&self) -> usize {
-        usize::from(self.spec.queries == 3)
+        usize::from(self.0.spec.queries == 3)
     }
 
     /// Aligned `red`, `rms_red`, and port query bytes.
     fn group_bytes(&self) -> usize {
-        let (queries, warps) = (self.spec.queries, self.tune.warps());
-        let raw = 4 * (warps * LANES * queries + warps) + self.port.query_bytes * queries;
+        let (queries, warps) = (self.0.spec.queries, self.0.tune.warps());
+        let raw = 4 * (warps * LANES * queries + warps) + self.0.port.query_bytes * queries;
         raw.next_multiple_of(16)
     }
 }
 
 fn attn_res_launches(k: &AttnRes, step: &Step) -> Vec<Launch> {
-    k.spec.launches(step, k.tune.warps() * LANES)
+    k.0.spec.launches(step, k.0.tune.warps() * LANES)
 }
 
 fn attn_res_load(k: &AttnRes, _: usize) -> Option<Load> {
-    k.spec.load(k.tune.warps() * LANES, k.group_bytes() as f64)
+    k.0.spec
+        .load(k.0.tune.warps() * LANES, k.group_bytes() as f64)
 }
 
 /// Drafts the fused kernel with `port`'s file.
@@ -122,7 +119,9 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     let site = match_attn_res(tree, at, MAX_PREV, WIDE)?;
     let target = crate::plan_target(tree, site.outer.most());
     let tune = pick_tune(port, &tree.knobs, &target, site.width);
-    Some(Ok(site.drafts(|spec| AttnRes { spec, port, tune })))
+    Some(Ok(
+        site.drafts(|spec| AttnRes(Ported::new(spec, port, tune)))
+    ))
 }
 
 /// Backend-agnostic parameters for a fused depth-attention residual kernel.
@@ -275,13 +274,13 @@ fn peel_score_transpose(
         {
             return None;
         }
-        return Some(strip_reshapes(tree, src));
+        return Some(tree.strip_reshapes(src));
     }
     if queries == 1
         && tree.node(at).shape.last() == Some(&depth)
         && tree.elements(at) == outer_len * depth
     {
-        return Some(strip_reshapes(tree, at));
+        return Some(tree.strip_reshapes(at));
     }
     None
 }
@@ -297,7 +296,7 @@ fn match_scores(
     inner: usize,
     queries: usize,
 ) -> Option<(T, f32, bool)> {
-    let mut cur = strip_reshapes(tree, w_id);
+    let mut cur = tree.strip_reshapes(w_id);
     if queries == 1
         && !tree.root(cur)
         && let Term::Op(Op::View(View::Slice { axis, start, .. })) = &tree.node(cur).term
@@ -305,7 +304,7 @@ fn match_scores(
         if tree.eval(start) != Some(0) || tree.node(cur).shape[*axis as usize] != 1 {
             return None;
         }
-        cur = strip_reshapes(tree, tree.node(cur).args[0]);
+        cur = tree.strip_reshapes(tree.node(cur).args[0]);
     }
     if tree.root(cur) || tree.node(cur).term != Term::Stage(Stage::Softmax) {
         return None;
@@ -326,8 +325,8 @@ fn match_scores(
     {
         return None;
     }
-    let s_prev = strip_reshapes(tree, c0);
-    let s_last = strip_reshapes(tree, c1);
+    let s_prev = tree.strip_reshapes(c0);
+    let s_last = tree.strip_reshapes(c1);
     if tree.root(s_prev)
         || tree.root(s_last)
         || tree.node(s_prev).term != Term::Op(Op::Matmul)
@@ -342,8 +341,8 @@ fn match_scores(
     }
     let query = tree.node(s_prev).args[1];
     if tree.node(s_last).args[1] != query
-        || strip_reshapes(tree, tree.node(s_prev).args[0]) != joined
-        || strip_reshapes(tree, tree.node(s_last).args[0]) != last
+        || tree.strip_reshapes(tree.node(s_prev).args[0]) != joined
+        || tree.strip_reshapes(tree.node(s_last).args[0]) != last
         || tree.elements(query) != queries * inner
     {
         return None;
@@ -421,7 +420,7 @@ fn match_attn_res(tree: &Tree, at: T, max_prev: usize, wide: usize) -> Option<At
             _ => Extent::Fixed(x.shape[..axis - 1].iter().product()),
         };
         let rows_len: usize = x.shape[..axis - 1].iter().product();
-        let src = strip_reshapes(tree, tree.node(node.args[0]).args[0]);
+        let src = tree.strip_reshapes(tree.node(node.args[0]).args[0]);
         if queries == 3
             && tree.elements(src) == rows_len * count * inner
             && let Some((a_id, b_id, count_a, count_b)) =

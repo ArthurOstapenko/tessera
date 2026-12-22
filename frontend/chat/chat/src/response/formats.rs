@@ -12,7 +12,6 @@ use crate::template::{FunctionCall, Template, ToolCall};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::error::Error;
 
@@ -29,30 +28,19 @@ pub struct Format {
     pub json: &'static str,
 }
 
-tessera_frontend_registry::adopt! {
+tessera_frontend_registry::registry! {
     /// Every registered built-in reply format.
-    pub static FORMATS: Ordered<Format>, key |f| f.name, rank rank;
+    pub static FORMATS: Ordered<Format>;
 }
 
-/// Where `pick` tries `format`, if its JSON reads.
-fn rank(format: &Format) -> Option<(Reverse<usize>, &'static str)> {
-    let needs: Needs = serde_json::from_str(format.json).ok()?;
-    Some((Reverse(needs.requires.len()), format.name))
-}
-
-/// Registers a built-in reply format: name, then JSON text.
+/// Registers a built-in reply format: name, rank, then JSON text.
 #[macro_export]
 macro_rules! reply_format {
-    ($name:literal, $json:expr) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::FORMATS)]
-                static FORMAT: $crate::Format = $crate::Format {
-                    name: $name,
-                    json: $json,
-                };
-            }
-        };
+    ($name:literal, $rank:expr, $json:expr) => {
+        $crate::register! {
+            [$crate::FORMATS]: Ordered($rank)<$crate::Format>,
+            $name => $crate::Format { name: $name, json: $json }
+        }
     };
 }
 
@@ -69,26 +57,27 @@ pub fn escape_attr(value: &str) -> String {
     out
 }
 
-/// The first format `chat` writes. Longer `requires` lists go first.
-pub fn pick(
-    chat: &Template,
-) -> Result<Option<(&'static str, ResponseParser)>, Box<dyn Error + Send + Sync>> {
-    let mut formats = Vec::new();
-    for format in FORMATS.iter() {
-        let needs: Needs = serde_json::from_str(format.json)?;
-        formats.push((needs.requires, format.name, format.json));
-    }
-    formats.sort_by_key(|(requires, name, _)| (Reverse(requires.len()), *name));
-    for (requires, name, json) in formats {
-        let parser = ResponseParser::compile(serde_json::from_str(json)?)?;
-        let opener = parser
-            .tool_calls
-            .as_ref()
-            .and_then(|t| t.open.triggers().first().copied());
-        let Some(opener) = opener else { continue };
-        if chat.mentions(opener.trim()) && requires.iter().all(|s| chat.mentions(s)) {
-            return Ok(Some((name, parser)));
-        }
+type Picked = Option<(&'static str, ResponseParser)>;
+
+/// The first format `chat` writes, from the lowest rank up.
+pub fn pick(chat: &Template) -> Result<Picked, Box<dyn Error + Send + Sync>> {
+    let found = tessera_frontend_registry::ordered(&FORMATS, |f| fits(chat, f).transpose());
+    found.ok().transpose()
+}
+
+/// The parser for `format`, if `chat` writes its markers.
+fn fits(chat: &Template, format: &Format) -> Result<Picked, Box<dyn Error + Send + Sync>> {
+    let needs: Needs = serde_json::from_str(format.json)?;
+    let parser = ResponseParser::compile(serde_json::from_str(format.json)?)?;
+    let opener = parser
+        .tool_calls
+        .as_ref()
+        .and_then(|t| t.open.triggers().first().copied());
+    let Some(opener) = opener else {
+        return Ok(None);
+    };
+    if chat.mentions(opener.trim()) && needs.requires.iter().all(|s| chat.mentions(s)) {
+        return Ok(Some((format.name, parser)));
     }
     Ok(None)
 }
@@ -101,6 +90,37 @@ pub struct Markers<T> {
     pub think_close: T,
     pub call_open: T,
     pub call_close: T,
+}
+
+/// Tool-call dialect metadata for a response parser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolGrammar {
+    pub outer: Option<[String; 2]>,
+    pub open: Vec<String>,
+    pub close: Vec<String>,
+    pub call_prefix: Option<String>,
+    pub body: ToolBody,
+}
+
+/// Body syntax of a parsed tool-call block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolBody {
+    JsonObject,
+    JsonWrapped {
+        name_key: String,
+        args_key: String,
+    },
+    JsonCustom {
+        unquoted_keys: bool,
+        string_delims: Vec<[String; 2]>,
+    },
+    Tags {
+        pattern: String,
+        xtml_attrs: bool,
+        json_tag: Option<[String; 2]>,
+    },
+    Atem,
+    Text,
 }
 
 fn open(b: &Option<BlockSpec>) -> Vec<&str> {
@@ -124,12 +144,72 @@ fn close(b: &Option<BlockSpec>) -> Vec<&str> {
 impl ResponseParser {
     /// Each marker's texts. Pattern openers give their fixed start.
     pub fn markers(&self) -> Markers<Vec<&str>> {
+        if self.atem {
+            // Recipient markers require the leading space.
+            return Markers {
+                call_open: vec!["<atem:function_calls>"],
+                call_close: vec!["</atem:function_calls>"],
+                ..Default::default()
+            };
+        }
         Markers {
             think_open: open(&self.thinking),
             think_close: close(&self.thinking),
             call_open: open(&self.tool_calls),
             call_close: close(&self.tool_calls),
         }
+    }
+
+    /// Tool-call dialect metadata, or `None` without tool support.
+    pub fn tool_grammar(&self) -> Option<ToolGrammar> {
+        let block = self.tool_calls.as_ref()?;
+        if self.atem {
+            return Some(ToolGrammar {
+                outer: None,
+                open: vec!["<atem:function_calls>".into()],
+                close: vec!["</atem:function_calls>".into()],
+                call_prefix: None,
+                body: ToolBody::Atem,
+            });
+        }
+        let body = match &block.body {
+            Body::Json(args) if args.unquoted_keys || !args.string_delims.is_empty() => {
+                ToolBody::JsonCustom {
+                    unquoted_keys: args.unquoted_keys,
+                    string_delims: args.string_delims.clone(),
+                }
+            }
+            Body::Json(_) => match json_wrapper_keys(block.transform.as_ref()) {
+                Some((name_key, args_key)) => ToolBody::JsonWrapped {
+                    name_key: name_key.into(),
+                    args_key: args_key.into(),
+                },
+                None => ToolBody::JsonObject,
+            },
+            Body::Tags {
+                regex,
+                xtml_attrs,
+                json_tag,
+                ..
+            } => ToolBody::Tags {
+                pattern: regex.as_str().into(),
+                xtml_attrs: *xtml_attrs,
+                json_tag: json_tag.clone(),
+            },
+            Body::Text => ToolBody::Text,
+        };
+        Some(ToolGrammar {
+            outer: block.outer.clone(),
+            open: block.open.triggers().into_iter().map(Into::into).collect(),
+            close: block
+                .close
+                .consuming()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            call_prefix: block.call_prefix.clone(),
+            body,
+        })
     }
 
     /// Copies `thinking_off`, its budget and `in_text` from a matching built-in.
@@ -171,6 +251,9 @@ impl ResponseParser {
         in_thinking: bool,
         in_content: bool,
     ) -> Option<String> {
+        if self.atem {
+            return super::reply::atem::prefix(name?);
+        }
         let block = self.tool_calls.as_ref()?;
         let base = self.base_call_prefix(block, name)?;
         if block.outer.is_some()
@@ -271,7 +354,7 @@ impl ResponseParser {
         stream.bad_call = Some(CallCheck::default());
         let mut events = Vec::new();
         stream.push(text, &mut events);
-        stream.finish(&mut events);
+        stream.finish_with(stopped, &mut events);
         if stopped && stream.unclosed_initial_thinking() {
             return self.parse_forced(forced_prefix, text, false, in_content, false);
         }

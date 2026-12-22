@@ -1,35 +1,20 @@
 //! Runs lowered plans on a live GPU.
 
-mod cache;
-#[cfg(test)]
-mod cache_test;
-mod device;
-mod frame;
-mod kv;
-#[cfg(test)]
-mod kv_test;
-mod lanes;
-#[cfg(test)]
-mod lanes_test;
-mod mx4_kn;
-mod paged;
-#[cfg(test)]
-mod paged_test;
-mod rank;
-#[cfg(test)]
-mod router_lane_test;
-mod tap_stage;
-#[cfg(test)]
-mod tap_stage_test;
+tessera_automod::dir!("src", private, skip = ["testing"]);
 pub mod testing;
 
 pub use tap_stage::is_alloc_oom;
+pub(crate) type Grid<'a> = Option<&'a mut (dyn tessera_run::Sum + 'static)>;
+pub(crate) fn pause_grid(sum: &mut Grid<'_>) -> Result<(), tessera_run::Error> {
+    sum.as_deref_mut().map_or(Ok(()), tessera_run::Sum::pause)
+}
+
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::dispatch;
 use tessera_lower::Plan;
-use tessera_lower::rule::scatter;
+use tessera_run::RankRun;
 use tessera_run::open::{GPU, Opened, Opener};
-use tessera_run::{RankRun, Run};
+pub use tessera_run::{Run, open};
 
 fn plain(plan: Plan, settings: &Settings) -> Opened<Box<dyn Run>> {
     dispatch(settings.gpu(), device::Open(plan, settings))
@@ -41,7 +26,7 @@ fn ranked(plan: Plan, settings: &Settings) -> Opened<Box<dyn RankRun>> {
         .map_err(|rank::OpenRank(plan, _)| Box::new(plan))
 }
 
-scatter! {
-    #[scatter(tessera_run::open::OPENERS)]
-    static GPUS: Opener = Opener { order: GPU, gpu: true, reads: true, plain, ranked: Some(ranked) };
-}
+tessera_registry::register!(
+    [tessera_run::open::OPENERS]: Ordered(GPU)<Opener>,
+    "gpu" => Opener { gpu: true, reads: true, plain, ranked: Some(ranked) }
+);

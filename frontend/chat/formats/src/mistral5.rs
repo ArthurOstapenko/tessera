@@ -8,6 +8,9 @@ use std::io::BufReader;
 use std::path::Path;
 use tessera_chat::{Marks, Message, MessagePart, RenderOptions, Renderer, Signs, ToolCall, spaced};
 
+tessera_chat::renderer!("mistral5", &Mistral5);
+tessera_chat::reply_format!("mistral5", 60, include_str!("../mistral5.json"));
+
 const BOS: &str = "<s>";
 const EOS: &str = "</s>";
 const SYS_OPEN: &str = "[SYSTEM_PROMPT]";

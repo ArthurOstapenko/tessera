@@ -6,24 +6,65 @@ use super::{
 };
 use tessera_device::resident::Error;
 use tessera_engine_comm::ArxLink;
+use tessera_registry::progress::Step;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
-use tessera_run::{AddNorm, SplitSum};
+use tessera_run::{AddNorm, SplitSum, Sum};
 
 const TWO_NORM_MAX_WIDTH: usize = 8192;
 const ONE_PIECE_SLICE: usize = 256 << 10;
 const TWO_NORM_PIECES: usize = 16;
 
-fn compile_wired<D: Device>(ctx: &D, text: &str, base: &str) -> Result<[D::Kernel; 3], Error> {
-    let k = |w: &str| ctx.compile(text, &format!("tessera_arx_{base}_{w}"));
+/// Total ARX kernels compiled by `Arx::on`.
+pub(super) const fn kernel_count(split_phase: bool) -> u64 {
+    if split_phase { 71 } else { 53 }
+}
+
+pub(super) fn compile_tail<D: Device>(
+    ctx: &D,
+    text: &str,
+    step: &Step,
+) -> Result<[D::Kernel; 5], Error> {
+    Ok([
+        compile_one(ctx, text, "tessera_arx_allgather", step)?,
+        compile_one(ctx, text, "tessera_arx_allgather_bf16io", step)?,
+        compile_one(ctx, text, "tessera_arx_allgather_uneven", step)?,
+        compile_one(ctx, text, "tessera_arx_allgather_uneven_bf16io", step)?,
+        compile_one(ctx, text, "tessera_arx_move_fwd", step)?,
+    ])
+}
+
+pub(super) fn compile_one<D: Device>(
+    ctx: &D,
+    text: &str,
+    entry: &str,
+    step: &Step,
+) -> Result<D::Kernel, Error> {
+    let kernel = ctx.compile(text, entry)?;
+    step.advance(1);
+    Ok(kernel)
+}
+
+pub(super) fn compile_wired<D: Device>(
+    ctx: &D,
+    text: &str,
+    base: &str,
+    step: &Step,
+) -> Result<[D::Kernel; 3], Error> {
+    let k = |w: &str| compile_one(ctx, text, &format!("tessera_arx_{base}_{w}"), step);
     Ok([k("bf16")?, k("f32")?, k("fp8")?])
 }
 
-fn compile_pair<D: Device>(ctx: &D, text: &str, base: &str) -> Result<[[D::Kernel; 3]; 2], Error> {
+fn compile_pair<D: Device>(
+    ctx: &D,
+    text: &str,
+    base: &str,
+    step: &Step,
+) -> Result<[[D::Kernel; 3]; 2], Error> {
     Ok([
-        compile_wired(ctx, text, base)?,
-        compile_wired(ctx, text, &format!("{base}_bf16io"))?,
+        compile_wired(ctx, text, base, step)?,
+        compile_wired(ctx, text, &format!("{base}_bf16io"), step)?,
     ])
 }
 
@@ -37,11 +78,11 @@ pub(super) struct NormKernels<D: Device> {
 }
 
 impl<D: Device> NormKernels<D> {
-    pub(super) fn compile(ctx: &D, text: &str) -> Result<Self, Error> {
+    pub(super) fn compile(ctx: &D, text: &str, step: &Step) -> Result<Self, Error> {
         Ok(Self {
-            one: compile_pair(ctx, text, "one_norm")?,
-            two: compile_pair(ctx, text, "two_norm")?,
-            rs: compile_pair(ctx, text, "rs_norm")?,
+            one: compile_pair(ctx, text, "one_norm", step)?,
+            two: compile_pair(ctx, text, "two_norm", step)?,
+            rs: compile_pair(ctx, text, "rs_norm", step)?,
             scratch: None,
             retired: Vec::new(),
         })
@@ -55,6 +96,7 @@ pub(crate) fn norm_flags(a: &AddNorm) -> u32 {
         | (u32::from(a.save_bf16) << 3)
         | (1 << 4)
         | (u32::from(a.ar_round_bf16) << 5)
+        | (u32::from(a.plus_one) << 6)
 }
 
 /// True when `rows x width` fits two-shot add-norm.
@@ -87,8 +129,10 @@ pub(crate) fn can_rs_norm(rows: usize, width: usize, wire: DType, ranks: usize) 
     };
     if rows == 0
         || width == 0
+        || ranks == 0
         || width > TWO_NORM_MAX_WIDTH
         || !width.is_multiple_of(16)
+        || !matches!(wire, DType::F32 | DType::Bf16 | DType::Fp8)
         || total > send_fit(wire, ranks)
     {
         return false;
@@ -111,18 +155,14 @@ pub(super) struct SplitKernels<D: Device> {
 }
 
 impl<D: Device> SplitKernels<D> {
-    pub(super) fn compile(ctx: &D, text: &str) -> Result<Self, Error> {
-        let wired = |base: &str| -> Result<[D::Kernel; 3], Error> {
-            let k = |w: &str| ctx.compile(text, &format!("tessera_arx_{base}_{w}"));
-            Ok([k("bf16")?, k("f32")?, k("fp8")?])
-        };
+    pub(super) fn compile(ctx: &D, text: &str, step: &Step) -> Result<Self, Error> {
         Ok(Self {
-            one_send: wired("one_send")?,
-            one_send_bf16: wired("one_send_bf16io")?,
-            one_wait: wired("one_wait")?,
-            one_wait_bf16: wired("one_wait_bf16io")?,
-            one_wait_norm: wired("one_wait_norm")?,
-            one_wait_norm_bf16: wired("one_wait_norm_bf16io")?,
+            one_send: compile_wired(ctx, text, "one_send", step)?,
+            one_send_bf16: compile_wired(ctx, text, "one_send_bf16io", step)?,
+            one_wait: compile_wired(ctx, text, "one_wait", step)?,
+            one_wait_bf16: compile_wired(ctx, text, "one_wait_bf16io", step)?,
+            one_wait_norm: compile_wired(ctx, text, "one_wait_norm", step)?,
+            one_wait_norm_bf16: compile_wired(ctx, text, "one_wait_norm_bf16io", step)?,
         })
     }
 }
@@ -199,8 +239,7 @@ where
             .ok_or_else(|| Error::Plan("arx split sum byte size overflow".into()))?;
         let n = u32::try_from(op.len).map_err(|_| Error::Plan("arx split sum too long".into()))?;
         let wbytes = wire_bytes(op.wire, op.len);
-        let single =
-            !self.direct_stage && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let single = !self.direct_stage && use_single_lane(wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -273,9 +312,8 @@ where
                 None => return Ok(false),
             },
         };
-        let single = !use_two
-            && !self.direct_stage
-            && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let single =
+            !use_two && !self.direct_stage && use_single_lane(wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -346,17 +384,18 @@ where
         Ok(())
     }
 
-    pub(super) fn launch_rs_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
-        let ranks = self.mem.ranks as usize;
-        let Some(len) = a.rows.checked_mul(a.width) else {
-            return Ok(false);
-        };
-        let fits = !self.broken
+    pub(super) fn supports_rs_norm(&self, rows: usize, width: usize, wire: DType) -> bool {
+        !self.broken
             && self.mem.mesh
-            && (a.from & 15) == 0
-            && u32::try_from(len).is_ok()
-            && can_rs_norm(a.rows, a.width, a.wire, ranks);
-        if !fits {
+            && self.carries(wire)
+            && rows
+                .checked_mul(width)
+                .is_some_and(|len| u32::try_from(len).is_ok())
+            && can_rs_norm(rows, width, wire, self.mem.ranks as usize)
+    }
+
+    pub(super) fn launch_rs_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
+        if (a.from & 15) != 0 || !self.supports_rs_norm(a.rows, a.width, a.wire) {
             return Ok(false);
         }
         let kernel = &self.norm.rs[usize::from(a.io_bf16)][slot(a.wire)];
@@ -371,7 +410,7 @@ where
             .u32(a.eps.to_bits())
             .u32(norm_flags(&a));
         self.finish_args_with(&mut args, self.mem.lanes);
-        let elems = (len * ranks) as u32;
+        let elems = (a.rows * a.width * self.mem.ranks as usize) as u32;
         let grid = self.grid(elems.div_ceil(pipe_step(a.wire)), self.max_grid_cap);
         self.ctx.programmatic(self.pdl);
         self.ctx

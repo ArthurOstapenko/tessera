@@ -7,7 +7,7 @@ use crate::tree::T;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use tessera_engine_settings::Backend;
-use tessera_platform::LowerPlatform;
+use tessera_platform::platform::LowerPlatform;
 use tessera_sim::ZoneKind;
 
 /// Why one candidate fast-path rule did not cover a site.
@@ -609,7 +609,7 @@ pub(crate) fn finish_report(
         unused_favor,
         weight_widens,
         findings,
-        declined: scans.flat_map(|scan| scan(cover.tree, &runs)).collect(),
+        declined: scans.flat_map(|scan| (scan.value)(cover.tree, &runs)).collect(),
         offered: scan.offered,
         variants: scan.variants,
         knobs,

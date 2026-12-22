@@ -192,8 +192,8 @@ impl File {
         let mut all: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(header).map_err(format)?;
         let meta = match all.remove("__metadata__") {
+            Some(serde_json::Value::Null) | None => BTreeMap::new(),
             Some(m) => serde_json::from_value(m).map_err(format)?,
-            None => BTreeMap::new(),
         };
         let data = 8 + len;
         let mut entries = BTreeMap::new();
@@ -678,5 +678,5 @@ fn open_shards(
     })
 }
 
-crate::loader!(crate::SPECIFIC, open_file);
-crate::loader!(crate::FALLBACK, open_shards);
+crate::loader!("safetensors", 0, open_file);
+crate::loader!("shards", 10, open_shards);

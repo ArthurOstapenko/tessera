@@ -8,11 +8,13 @@ use tessera_codec_inkling2 as _;
 use tessera_codec_nemotron_parse as _;
 use tessera_codec_nemotron_transcribe as _;
 use tessera_codec_qwen3_asr as _;
+pub use tessera_codec_qwen35 as qwen35_codec;
 use tessera_rules as _;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
+use tessera_engine_forward::owned::{Ranked, stage_ranked};
 use tessera_engine_forward::probe::FIRST;
 pub(crate) use tessera_engine_forward::probe::launch_of;
 use tessera_engine_forward::retune::Loaded;
@@ -23,30 +25,15 @@ use tessera_lower::{Cache, Device};
 use tessera_run::{CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, Run, open};
 pub use tessera_run_device::is_alloc_oom;
 
-mod bounded;
-mod owned;
-mod pick;
-#[cfg(test)]
-mod pick_test;
-mod ple;
-mod ranks;
-#[cfg(test)]
-mod ranks_test;
-mod retune;
-#[cfg(test)]
-mod retune_test;
-mod schedule;
-mod target;
-#[cfg(test)]
-mod target_test;
+tessera_automod::dir!("src", private, skip = ["testing"]);
 pub mod testing;
-mod tree;
 
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
 pub use owned::parse_spec_defaults;
 pub use ranks::ParkedProfile;
+pub use reserve::{DraftAllowance, check_draft_peak, open_target_with_reserve};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
@@ -61,7 +48,7 @@ pub use tessera_engine_forward::{
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
     Cancel, Error, Event, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit,
-    ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
+    ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan, over_budget_msg, row_bucket,
 };
 pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
@@ -74,14 +61,14 @@ pub use tessera_speculate::{
 
 // The front end reaches the engine crates only through these.
 pub use tessera_codec as codec;
-pub use tessera_codec_qwen35 as qwen35_codec;
-pub use tessera_device_grid::{arx, p2p, sums, whole};
+pub use tessera_device_grid::{arx, p2p, whole};
 pub use tessera_engine_comm as comm;
 #[doc(hidden)]
 pub use tessera_engine_settings as settings;
 pub use tessera_engine_settings::{
     Ask, Asks, Attic, Backend, Memory, ModelLoader, Reads, metrics, note, progress,
 };
+pub use tessera_p2p_ce::sums;
 
 /// Declares a registry: `metric_registry!(NAME = "name")`.
 #[macro_export]
@@ -100,9 +87,11 @@ macro_rules! metric {
 }
 pub use tessera_graph as graph;
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, MoeShard, Op, Outer, Parts, PathSeg,
-    Placement, Role, Shape, layers, same_text, shard_mode,
+    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, Op, Outer, Parts, PathSeg, Placement,
+    Role, Shape, layers, same_text,
 };
+pub use tessera_graph_passes as graph_passes;
+pub use tessera_graph_passes::{MoeShard, shard_mode};
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
@@ -112,8 +101,9 @@ pub use tessera_lower::{
     Recipe, Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form,
     kept_row_widths, knobs, labels, rules,
 };
-pub use tessera_mem::mxfp8_tile;
-pub use tessera_mem::{block, ec_mxfp8, fitq, form as storage, mxfp8, rocmfpx, trellis};
+pub use tessera_mem::{
+    block, ec_mxfp8, fitq, form as storage, mxfp8, mxfp8_tile, mxint8_soa, rocmfpx, trellis,
+};
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
@@ -206,7 +196,7 @@ pub struct Engine {
     ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
-    disk: Option<tessera_kv::DiskKv>,
+    kv_store: Option<tessera_kv::KvStore>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
     recurrent: bool,
@@ -214,6 +204,8 @@ pub struct Engine {
     zigzag_ratio: usize,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
+    /// Caller-requested prefill chunk override, if any.
+    prefill_chunk: Option<usize>,
     /// Max tokens past a boundary before sliding rings wrap.
     ring_slack: usize,
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
@@ -221,7 +213,7 @@ pub struct Engine {
     /// Pending verify awaiting commit, if any.
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
-    head_pref: HashMap<(usize, usize, Wants, Wants, u64), bool>,
+    head_pref: HashMap<(usize, usize, usize, Wants, Wants, u64), bool>,
     /// Last plan carrying kept buffers before headless unembed.
     pub(crate) kept_plan: Option<Plan>,
     /// Takes each finished profile in place of printing it.
@@ -239,22 +231,6 @@ pub struct Engine {
 
 /// Launches between unified-memory pressure checks.
 const PRESSURE_CHECK_STEPS: u32 = 64;
-
-/// Packs `k` edits: ids, adds, reps. Pads are neutral.
-fn pack(edits: &[Edit], k: usize, out: &mut Vec<u32>) {
-    let sorted = guide::merged(edits.to_vec());
-    let pad = Edit {
-        id: u32::MAX,
-        add: 0.0,
-        rep: 1.0,
-    };
-    let all = sorted.iter().chain(std::iter::repeat(&pad)).take(k);
-    let at = out.len();
-    out.extend(all.clone().map(|e| e.id));
-    out.extend(all.clone().map(|e| e.add.to_bits()));
-    out.extend(all.map(|e| e.rep.to_bits()));
-    debug_assert_eq!(out.len(), at + 3 * k);
-}
 
 /// Each slot's last row in `rows`, in order.
 pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
@@ -281,9 +257,31 @@ pub fn flatten_overrides() {
     tessera_run::set_flattener(flatten_override);
 }
 
-mod kv_pool;
-#[cfg(test)]
-mod schedule_test;
+tessera_lower::knob_table! {
+    kernel "audio" as AudioKnobs;
+    zero_crossings = 16, knob 1..=(u32::MAX as u64);
+    search_ms = 5000, knob 0..=(u32::MAX as u64);
+}
+
+/// Zero crossings each side of the audio resampler's sinc.
+pub fn audio_crossings(knobs: &Knobs) -> usize {
+    AudioKnobs::of(knobs).zero_crossings()
+}
+
+/// Milliseconds before a chunk end searched for a quiet cut.
+pub fn audio_search_ms(knobs: &Knobs) -> usize {
+    AudioKnobs::of(knobs).search_ms()
+}
+
+tessera_lower::knob_table! {
+    kernel "yolo26" as Yolo26Knobs;
+    gpu_max_batch = 4, knob 1..=(u32::MAX as u64);
+}
+
+/// Images one YOLO26 GPU launch takes, from `yolo26:gpu_max_batch`.
+pub fn yolo_batch(knobs: &Knobs) -> usize {
+    Yolo26Knobs::of(knobs).gpu_max_batch()
+}
 
 impl Engine {
     /// Opens a runner for `graph` with room for `context` rows.
@@ -316,7 +314,7 @@ impl Engine {
         if bounded_plan.is_some() {
             bounded::check_recipe(recipe)?;
         }
-        let found = tree::entries(&graph)?;
+        let found = tessera_engine_hooks::entries::step_entries(&graph)?;
         let (full, sparse, tree, compact) = (found.full, found.sparse, found.tree, found.compact);
         let Some(full) = full else {
             tessera_graph::trim(&graph, 0)?;
@@ -331,7 +329,7 @@ impl Engine {
         let uncoalesced = if let Some(place) = place {
             let split_g = place.split(&graph, (&recipe.pins, &recipe.sums, &device.knobs))?;
             device = place.device(device);
-            graph = tessera_graph::coalesce_moe_sums(&split_g, place.parts.ranks());
+            graph = tessera_graph_passes::coalesce_moe_sums(&split_g, place.parts.ranks());
             Some(split_g)
         } else {
             None
@@ -354,22 +352,12 @@ impl Engine {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
         };
-        let (mut sizes, _) = launch_of(&FIRST, &[0], slots, context, ((1, 0), usize::MAX));
+        let (mut sizes, _) = launch_of(&FIRST, &[0], slots, context, ranks::Buckets::PLAIN);
         bounded::add_frame_dim(&graph, &mut sizes);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
         let loaded = Loaded::from_plan(&plan);
-        let lanes = plan.table.zip(recipe.kept.page());
-        let (pool, idx_pool) = (plan.pool_pages, plan.index_pool_pages);
-        let split_idx = plan.index_table.is_some() && idx_pool > 0;
-        let lanes = lanes.map(|(table, page)| {
-            let pages = if pool > 0 { pool } else { table.len };
-            if split_idx {
-                lanes::Lanes::new_split(page, table.len, slots, pages, idx_pool)
-            } else {
-                lanes::Lanes::new(page, table.len, slots, pages)
-            }
-        });
+        let lanes = lanes::plan_lanes(&plan, recipe.kept.page(), slots);
         let mut runner = run(plan)?;
         plans.set_unified(runner.platform().integrated);
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
@@ -387,35 +375,23 @@ impl Engine {
         let zigzag_ratio = ranks::zigzag_pool_ratio(&graph);
         let stateful = recurrent || ring_chunk > 0;
         let own_src = uncoalesced.as_ref().unwrap_or(&graph);
-        let (own_rows, split_rows) = device.knobs.rank_thresholds();
-        let split = place.and_then(|_| ranks::build_split(own_src, full, split_rows));
-        let defer = !runner.device().contains("sizing");
-        let (owned, used_attn, pending, host_need) = match place {
-            Some(_) => owned::stage_owned(
-                (&graph, own_src, &split),
+        let Ranked {
+            split,
+            owned,
+            split_owned,
+            owned_sync,
+            used_attn,
+        } = match place {
+            Some(_) => stage_ranked(
+                (&graph, own_src),
                 full,
-                (slots, context, own_rows),
+                (slots, context),
                 &device,
                 runner.as_mut(),
-                defer,
+                schedule::buckets,
             )?,
-            None => (None, false, None, 0),
+            None => Ranked::default(),
         };
-        let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
-        let split_owned = split
-            .as_ref()
-            .zip(owned.as_ref())
-            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn, max_unshard));
-        let owned_sync = place.and_then(|_| {
-            owned::fallback_pair(
-                own_src,
-                &split,
-                (own_rows, max_unshard),
-                used_attn,
-                pending,
-                host_need,
-            )
-        });
         let engine = Self {
             device_masks: words.is_some() && pick::masks_logits(&graph, full),
             graph,
@@ -457,13 +433,14 @@ impl Engine {
             ple: None,
             ple_guard: None,
             slot_visual: vec![None; slots],
-            disk: None,
+            kv_store: None,
             pending_copies: Vec::new(),
             pending_state_ops: Some(Vec::new()),
             stateful,
             recurrent,
             zigzag_ratio,
             ring_chunk,
+            prefill_chunk: None,
             ring_slack,
             yoco_tail,
             verified: None,
@@ -479,6 +456,11 @@ impl Engine {
         };
         engine.check_bounded_layout()?;
         Ok(engine)
+    }
+
+    /// Records the caller's prefill chunk override for context warming.
+    pub fn set_prefill_chunk(&mut self, chunk: Option<usize>) {
+        self.prefill_chunk = chunk;
     }
 
     /// Whether slots carry state that a kept prefix cannot restore.
@@ -517,9 +499,26 @@ impl Engine {
         Ok(self.runner.load_weight(at, w)?)
     }
 
+    /// Marks weights loaded so sizing clears the load copy.
+    pub fn mark_weights_loaded(&mut self) {
+        self.runner.mark_weights_loaded();
+    }
+
     /// The backend and hardware under the runner.
     pub fn device(&self) -> String {
         self.runner.device()
+    }
+
+    /// Bytes reserved from the runner budget for a co-resident drafter.
+    #[cfg(test)]
+    pub(crate) fn memory_reserve(&self) -> u64 {
+        self.runner.base().reserve
+    }
+
+    /// Remaining memory budget in bytes, if bounded.
+    #[cfg(test)]
+    pub(crate) fn memory_budget(&self) -> Option<u64> {
+        self.runner.base().avail_budget()
     }
 
     /// The resolved activation storage form name.
@@ -530,6 +529,42 @@ impl Engine {
     /// The resolved KV cache storage form name.
     pub fn kept(&self) -> &'static str {
         self.device.pins.kept.name()
+    }
+
+    /// Whether `full` logits are exact F32.
+    pub(crate) fn f32_logits(&self) -> bool {
+        let p = &self.device.pins;
+        let f32 = |f: &'static dyn form::Load| f.name() == form::F32_FORM.name();
+        f32(p.site_form(Site::Logits).unwrap_or(p.outputs))
+            && p.spots
+                .iter()
+                .all(|s| s.sites.get(&Site::Logits).is_none_or(|&f| f32(f)))
+            && self.graph.entries[self.full]
+                .outputs
+                .iter()
+                .filter(|o| o.role == Role::Logits)
+                .all(|o| self.graph.node(o.node).ty.dtype == DType::F32)
+    }
+
+    /// Whether `full` emits non-F32 logits.
+    pub(crate) fn narrow_logits(&self) -> bool {
+        self.vocab.is_some() && !self.f32_logits()
+    }
+
+    /// Whether `sparse_entry` matches `full` F32 head precision.
+    pub(crate) fn f32_sparse(&self, sparse_entry: usize) -> bool {
+        let p = &self.device.pins;
+        let f32 = |f: &'static dyn form::Load| f.name() == form::F32_FORM.name();
+        self.f32_logits()
+            && f32(p.site_form(Site::Matmul).unwrap_or(p.activations))
+            && p.spots.iter().all(|s| {
+                s.activations.is_none_or(f32) && s.sites.get(&Site::Matmul).is_none_or(|&f| f32(f))
+            })
+            && self.graph.entries[sparse_entry]
+                .outputs
+                .iter()
+                .filter(|o| o.role == Role::Logits)
+                .all(|o| self.graph.node(o.node).ty.dtype == DType::F32)
     }
 
     /// How often the plan in place launches each kernel.
@@ -619,6 +654,66 @@ impl Engine {
         (sizes, counts)
     }
 
+    /// Fast-path diagnostic report for a `rows`-row decode launch.
+    pub fn lowering_report(&mut self, rows: usize) -> Result<tessera_lower::Report, Error> {
+        self.explained(Launch::Decode(rows))
+    }
+
+    /// The report for one prompt's prefill step of `rows`.
+    pub fn prefill_report(&mut self, rows: usize) -> Result<tessera_lower::Report, Error> {
+        self.explained(Launch::Prefill(rows))
+    }
+
+    fn explained(&mut self, launch: Launch) -> Result<tessera_lower::Report, Error> {
+        let view = tessera_engine_forward::probe::Lowering {
+            graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
+            full: self.full,
+            taps: self.taps.is_some(),
+            slots: self.slots,
+            context: self.context,
+            device: &self.device,
+        };
+        Ok(view.explain(&mut self.plans, launch)?.report)
+    }
+
+    /// Validates a single-rank prompt launch against the runner budget.
+    pub(crate) fn check_prompt_budget(
+        &mut self,
+        prompt_len: usize,
+        rows: usize,
+        full: bool,
+    ) -> Result<(), Error> {
+        if self.runner.base().budget().is_none()
+            || self.rank().is_some()
+            || self.bounded_plan().is_some()
+            || prompt_len == 0
+            || rows == 0
+        {
+            return Ok(());
+        }
+        let rows = rows.min(prompt_len);
+        let start = prompt_len - rows;
+        let sample: Vec<Row> = (0..rows)
+            .map(|i| Row {
+                slot: 0,
+                token: 0,
+                position: (start + i) as u32,
+            })
+            .collect();
+        let picks = if full {
+            vec![(rows - 1) as u32]
+        } else {
+            vec![]
+        };
+        let wants = if full {
+            self.wants_full()
+        } else {
+            self.fill_wants()
+        };
+        let (_, plan, runner) = self.planned(&sample, &picks, wants)?;
+        runner.validate_plan(plan).map_err(Error::Run)
+    }
+
     /// The graph, plan and runner for `rows`, `picks` and `wants`.
     pub(crate) fn planned(
         &mut self,
@@ -660,7 +755,7 @@ impl Engine {
             .min(self.edit_cap.unwrap_or(1));
         let mut packed = Vec::with_capacity(edits.len() * 3 * k);
         for e in edits {
-            pack(e, k, &mut packed);
+            guide::pack(e, k, &mut packed);
         }
         Ok(Head::Edited(bits, packed, k))
     }
@@ -724,10 +819,12 @@ impl Engine {
         picks: &[u32],
         head: Head,
         wants: Wants,
-        peek: bool,
+        (peek, discard_outputs): (bool, bool),
         slices: usize,
         on_taps: Option<(usize, tessera_engine_hooks::TapCb<'_>)>,
     ) -> Result<tessera_run::SliceOut, Error> {
+        debug_assert!(!discard_outputs || on_taps.is_none());
+        let discard = discard_outputs && on_taps.is_none();
         self.require_synced()?;
         let checked = self.check_launch(rows, picks, &head);
         self.agree_prep(checked)?;
@@ -735,7 +832,7 @@ impl Engine {
         self.grow_solo_pool(rows)?;
         // A stateful verify leaves its state for `commit`.
         let peek = self.stateful && peek;
-        let built = self.build_sliced_feeds(rows, picks, head, wants, peek);
+        let built = self.build_sliced_feeds(rows, picks, head, wants, (peek, discard));
         let (mut s, filled) = self.agree_prep(built)?;
         self.verified = s.verified.take();
         let graph = match s.graph {
@@ -754,16 +851,20 @@ impl Engine {
             ple.warm_rows_inv(rows, ple_own, inv);
         }
         Self::maybe_trim_pressure(&mut self.pressure_steps, &mut self.plans, &mut *self.runner)?;
-        let (start, v) = (Instant::now(), &[Context, Segments]);
+        let (start, v, hits0) = (Instant::now(), &[Context, Segments], self.plans.hits);
         let p = self
             .plans
             .wanting_shared(graph, s.entry, wants, &s.sizes, v, &self.device);
         let (plan, bound) = self.agree_prep(p.map_err(Error::from))?;
+        if self.plans.hits == hits0 {
+            self.runner.note_cold_event();
+        }
         let (lowered, outputs, tables) = (
             Instant::now(),
             plan.outputs.iter().map(|o| o.slot).collect::<Vec<_>>(),
             (plan.table, plan.index_table),
         );
+        let prev_plan_id = self.runner.plan().id;
         let prep = (|| -> Result<_, Error> {
             self.runner.replan_shared(plan)?;
             let planned = Instant::now();
@@ -777,12 +878,26 @@ impl Engine {
             }
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let ple_dt =
-                self.feed_with_ple(&s.ple_feeds, rows, filled, ple_own, inv, &mut s.feeds)?;
+            let ple_dt = self.feed_with_ple(
+                &s.ple_feeds,
+                &s.bias_feeds,
+                prev_plan_id,
+                rows,
+                filled,
+                ple_own,
+                inv,
+                &mut s.feeds,
+            )?;
             Ok((planned, ple_dt, Instant::now()))
         })();
-        let (planned, ple_dt, fed) = self.agree_prep(prep)?;
-        self.start_ple_hint(s.entry, &s.ple_feeds, wants, peek);
+        let (planned, ple_dt, fed) = match self.agree_prep(prep) {
+            Ok(v) => v,
+            Err(e) => {
+                self.invalidate_bias_upload();
+                return Err(e);
+            }
+        };
+        self.start_ple_hint(s.entry, &s.ple_feeds, wants, (peek, discard));
         let ran = match on_taps {
             Some((idx, cb)) => {
                 tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)
@@ -791,7 +906,13 @@ impl Engine {
             None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)
                 .map_err(Error::from),
         };
-        let out = self.agree_prep(ran)?;
+        let out = match self.agree_prep(ran) {
+            Ok(v) => v,
+            Err(e) => {
+                self.invalidate_bias_upload();
+                return Err(e);
+            }
+        };
         let ran = Instant::now();
         for (name, dt) in [
             ("engine: plan", planned - start),

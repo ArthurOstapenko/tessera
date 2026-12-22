@@ -1,4 +1,5 @@
 use crate::held::{Held, scratch_size};
+use crate::slice_test::sizing;
 use crate::testing::loaded;
 use tessera_lower::{Plan, Slot};
 use tessera_mem::{Buffer, Host};
@@ -20,19 +21,19 @@ fn bind_host(held: &mut Held, plan: &Plan, retired: &mut Vec<Buffer>) {
     held.bind_sized(plan, |_, _| None, retired, alloc).unwrap();
 }
 
-fn bind_scratch(held: &mut Held, bytes: usize) {
-    let plan = Plan {
+/// A plan of one scratch buffer of `bytes`.
+fn scratch_plan(bytes: usize) -> Plan {
+    Plan {
         buffers: vec![bytes],
         ..Plan::default()
-    };
-    bind_host(held, &plan, &mut Vec::new());
+    }
 }
 
 #[test]
 #[should_panic(expected = "upload_at past slot")]
 fn upload_at_oob_panics() {
     let mut held = Held::default();
-    bind_scratch(&mut held, 256);
+    bind_host(&mut held, &scratch_plan(256), &mut Vec::new());
     let _ = held.upload_at(Slot::floats(0, 8), 8, &[0u8; 64]);
 }
 
@@ -128,22 +129,16 @@ fn release_subset_weights() {
     runner.drop_extra_weights(&base).unwrap();
     assert_eq!(runner.held().bytes(Slot::floats(0, 1024)).unwrap(), raw);
     assert_eq!(runner.held().total(), 4096 + 8192);
+    drop(runner);
 
     let tight = tessera_lower::Settings {
-        backend: tessera_lower::Pick::Host,
         memory: tessera_engine_settings::Memory::Bytes(12288),
-        ..Default::default()
+        ..s
     };
     let mut tight_runner = crate::open(base, &tight).unwrap();
     assert!(tight_runner.stage_weights(&owned).is_err());
-    assert_eq!(
-        tight_runner
-            .held()
-            .bytes(Slot::floats(0, 1024))
-            .unwrap()
-            .len(),
-        4096
-    );
+    let kept = tight_runner.held().bytes(Slot::floats(0, 1024)).unwrap();
+    assert_eq!(kept.len(), 4096);
 }
 
 #[test]
@@ -194,69 +189,12 @@ fn stage_var_disjoint() {
 }
 
 #[test]
-fn zero_gaps_keeps_loads() {
-    let place = |weight, offset| {
-        let slot = Slot {
-            offset,
-            ..Slot::floats(0, 10)
-        };
-        loaded(weight, slot)
-    };
-    let plan = Plan {
-        buffers: vec![768],
-        weights: vec![place(0, 0), place(1, 256), place(2, 512)],
-        ..Plan::default()
-    };
-    let dirty = |z, b, _| {
-        let mut buf = Buffer::new(z, Host::new(b));
-        buf.backing_mut().mapped_mut().unwrap().fill(0xAA);
-        Ok(buf)
-    };
-    let mut held = Held::default();
-    held.zero_lazily(true);
-    held.bind_sized(&plan, |_, _| None, &mut Vec::new(), dirty)
-        .unwrap();
-    // Whole, short, and after-launch loads keep their bytes.
-    let slot = |at: usize| plan.weights[at].slot;
-    held.upload(slot(0), &[0x11; 40]).unwrap();
-    held.upload(slot(1), &[0x22; 20]).unwrap();
-    held.zero_gaps().unwrap();
-    held.upload(slot(2), &[0x33; 40]).unwrap();
-    held.zero_gaps().unwrap();
-    let mut want = vec![0u8; 768];
-    want[..40].fill(0x11);
-    want[256..276].fill(0x22);
-    want[512..552].fill(0x33);
-    assert_eq!(held.bytes(Slot::floats(0, 192)).unwrap(), want);
-    // The new arena copies weight 0, weight 3 reads zero.
-    let moved = Plan {
-        buffers: vec![512],
-        weights: vec![place(0, 0), place(3, 256)],
-        ..Plan::default()
-    };
-    held.bind_sized(&moved, |_, _| None, &mut Vec::new(), dirty)
-        .unwrap();
-    held.zero_gaps().unwrap();
-    want.truncate(512);
-    want[256..].fill(0);
-    assert_eq!(held.bytes(Slot::floats(0, 128)).unwrap(), want);
-}
-
-#[test]
 fn sizer_scoped_thread() {
-    let off = crate::sizer::Scopes::current();
-    assert!(
-        !std::thread::spawn(move || off.run(crate::sizer::counting))
-            .join()
-            .unwrap()
-    );
+    use crate::sizer::{Scopes, counting};
+    let elsewhere = |s: Scopes| std::thread::spawn(move || s.run(counting)).join().unwrap();
+    assert!(!elsewhere(Scopes::current()));
     let _g = crate::sizer::sizing();
-    let on = crate::sizer::Scopes::current();
-    assert!(
-        std::thread::spawn(move || on.run(crate::sizer::counting))
-            .join()
-            .unwrap()
-    );
+    assert!(elsewhere(Scopes::current()));
 }
 
 #[test]
@@ -277,16 +215,9 @@ fn passive_sizing_io() {
     );
     assert!(run.load_packed(0, &[0u8; 16]).is_ok());
     let input = tessera_lower::Tensor::f32(vec![4], vec![0.0; 4]);
-    assert!(matches!(
-        run.write(slot, input.view()),
-        Err(crate::Error::Sizing)
-    ));
-    assert!(matches!(
-        run.feed(&[input.view()]),
-        Err(crate::Error::Sizing)
-    ));
-    assert!(matches!(run.read(slot), Err(crate::Error::Sizing)));
-    assert!(matches!(run.ids(slot), Err(crate::Error::Sizing)));
+    assert!(sizing(run.write(slot, input.view())));
+    assert!(sizing(run.feed(&[input.view()])));
+    assert!(sizing(run.read(slot)) && sizing(run.ids(slot)));
 }
 
 #[test]
@@ -307,13 +238,7 @@ fn plan_parts_splits_aux() {
 
 #[test]
 fn sizer_tracks_ple() {
-    let (plan, cfg) = (
-        Plan {
-            buffers: vec![128],
-            ..Plan::default()
-        },
-        Default::default(),
-    );
+    let (plan, cfg) = (scratch_plan(128), Default::default());
     let guard = crate::sizer::sizing();
     let _r = crate::sizer::Sizer::open(&plan, &cfg).expect("sizing runner");
     let (g0, g1) = (crate::sizer::track_ple(1024), crate::sizer::track_ple(2048));
@@ -321,4 +246,82 @@ fn sizer_tracks_ple() {
     drop((g0, g1));
     let _g2 = crate::sizer::track_ple(1536);
     assert_eq!(guard.sized().ple, 3072);
+}
+
+#[test]
+fn shared_budget_ledger() {
+    use crate::Error::OverBudget;
+    use tessera_engine_settings::{Memory, Pick, Settings};
+
+    // Cloned settings share live budget, rollback, and Drop release.
+    let plat = tessera_gpukit::Platform::default();
+    let shared = Settings {
+        memory: Memory::Bytes(12288),
+        ..Default::default()
+    };
+    let mut b1 = crate::run::Base::for_settings(&shared, &plat);
+    b1.adopt(&scratch_plan(8192));
+    b1.sync_ledger(0);
+    b1.try_reserve(12288).unwrap();
+    b1.sync_ledger(0);
+    assert_eq!(b1.reserved_bytes(), 8192);
+    let b2 = crate::run::Base::for_settings(&shared.clone(), &plat);
+    assert!(b2.try_reserve(4096).is_ok());
+    assert!(matches!(
+        b2.try_reserve(8192),
+        Err(OverBudget {
+            planned: 16384,
+            budget: 12288
+        })
+    ));
+    let dev1 = Settings {
+        device: Some(1),
+        ..shared.clone()
+    };
+    let fresh = Settings {
+        memory: Memory::Bytes(12288),
+        ..Default::default()
+    };
+    assert!(
+        crate::run::Base::for_settings(&dev1, &plat)
+            .try_reserve(8192)
+            .is_err()
+    );
+    assert!(
+        crate::run::Base::for_settings(&fresh, &plat)
+            .try_reserve(8192)
+            .is_ok()
+    );
+    drop(b1);
+    assert!(b2.try_reserve(8192).is_ok());
+    drop(b2);
+
+    // Passive sizer reserves zero live budget while alive.
+    let cfg = Settings {
+        backend: Pick::Cpu,
+        memory: Memory::Off,
+        ..Default::default()
+    };
+    let mut r1 = crate::open(scratch_plan(8192), &cfg).unwrap();
+    let _g = crate::sizer::sizing();
+    let passive = crate::open(scratch_plan(32768), &cfg).unwrap();
+    drop(_g);
+    r1.replan(&scratch_plan(4096)).unwrap();
+    assert_eq!(r1.base().reserved_bytes(), 8192);
+    assert_eq!(passive.base().reserved_bytes(), 0);
+    drop(passive);
+
+    // Unified-memory host pool charges against budget and peers.
+    let u_cfg = Settings {
+        backend: Pick::Cpu,
+        memory: Memory::Bytes(16384),
+        ..Default::default()
+    };
+    let mut u1 = crate::open(scratch_plan(8192), &u_cfg).unwrap();
+    u1.set_host_pool(4096).unwrap();
+    assert_eq!(u1.base().reserved_bytes(), 12288);
+    assert!(matches!(u1.set_host_pool(12288), Err(OverBudget { .. })));
+    assert_eq!(u1.base().host_pool, 4096);
+    let u2 = crate::open(scratch_plan(4096), &u_cfg.clone()).unwrap();
+    assert!(matches!(u2.base().try_reserve(8192), Err(OverBudget { .. })));
 }

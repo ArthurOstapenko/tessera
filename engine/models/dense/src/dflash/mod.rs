@@ -117,12 +117,17 @@ struct Ports {
     anchor_ids: Option<Tensor>,
 }
 
+fn noncausal_swa(c: &Config) -> bool {
+    !c.causal && c.has_sliding_window()
+}
+
 fn entry_ports(
     m: &Model,
     block: u64,
     host_embed: bool,
     with_ctx: bool,
     want_anchor: bool,
+    attend_tree: bool,
 ) -> Ports {
     let blk: DimExpr = Picks * block;
     let kv: DimExpr = if with_ctx {
@@ -130,11 +135,16 @@ fn entry_ports(
     } else {
         blk.clone()
     };
+    let attend_port = if attend_tree {
+        port(Role::Allowed, vec![blk.clone(), 3u64.into()], DType::U32)
+    } else {
+        port(Role::Positions, vec![blk.clone()], DType::U32)
+    };
     let mut ports = vec![
         port(Role::Tokens, vec![blk.clone()], DType::U32),
         port(Role::Positions, vec![blk.clone()], DType::U32),
         port(Role::Slots, vec![blk.clone()], DType::U32),
-        port(Role::Positions, vec![blk.clone()], DType::U32),
+        attend_port,
     ];
     if with_ctx {
         ports.push(port(
@@ -175,48 +185,63 @@ fn entry_ports(
 fn attention<N: HeadNorm, D: Dense>(
     m: &Model,
     c: &Config,
-    l: &Layer<N, Swiglu<D>, D>,
+    (layer, l): (usize, &Layer<N, Swiglu<D>, D>),
     ctx: Option<&Tensor>,
     h: &Tensor,
     p: &Ports,
     [keys, values]: &Cache,
 ) -> Tensor {
     let blk: DimExpr = Picks * c.block_size;
-    let (kv_rows, kv_in, k_rope_pos) = match ctx {
-        Some(ctx) => (Rows + Picks * c.block_size, join_rows(ctx, h), &p.kv_pos),
-        None => (blk.clone(), h.clone(), &p.block_pos),
+    let (kv_rows, kv_in, by) = match ctx {
+        Some(ctx) => (
+            Rows + Picks * c.block_size,
+            join_rows(ctx, h),
+            [&p.kv_slots, &p.kv_pos],
+        ),
+        None => (blk.clone(), h.clone(), [&p.block_slots, &p.block_pos]),
     };
-    let q =
-        l.q.apply(h)
-            .reshape(vec![blk.clone(), Heads.into(), HeadDim.into()]);
-    let q = l
-        .q_norm
-        .apply(q, c.eps)
-        .rope(&p.block_pos, c.rope_theta, Pairs::Halves);
-    let k =
-        l.k.apply(&kv_in)
-            .reshape(vec![kv_rows.clone(), KvHeads.into(), HeadDim.into()]);
-    let k = l
-        .k_norm
-        .apply(k, c.eps)
-        .rope(k_rope_pos, c.rope_theta, Pairs::Halves);
-    let v =
-        l.v.apply(&kv_in)
-            .reshape(vec![kv_rows, KvHeads.into(), HeadDim.into()]);
-    let by = [&p.kv_slots, &p.kv_pos];
+    let no_rope = c.layer_no_rope(layer);
+    let pq = l.q.apply(h);
+    let pk = l.k.apply(&kv_in);
+    let pv = l.v.apply(&kv_in);
+    let q = pq.reshape(vec![blk.clone(), Heads.into(), HeadDim.into()]);
+    let q = l.q_norm.apply(q, c.eps);
+    let q = if no_rope {
+        q
+    } else {
+        q.rope(&p.block_pos, c.rope_theta, Pairs::Halves)
+    };
+    let k = pk.reshape(vec![kv_rows.clone(), KvHeads.into(), HeadDim.into()]);
+    let k = l.k_norm.apply(k, c.eps);
+    let k = if no_rope {
+        k
+    } else {
+        k.rope(by[1], c.rope_theta, Pairs::Halves)
+    };
+    let v = pv.reshape(vec![kv_rows, KvHeads.into(), HeadDim.into()]);
     let (k, v) = (k.append(keys, by), v.append(values, by));
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
-    let mask = match c.sliding_window {
-        Some(w) => Mask::Back(w - 1),
-        None => Mask::Causal,
+    let mask = c
+        .layer_window(layer)
+        .map_or(Mask::Causal, |w| Mask::Back(w - 1));
+    let attn = if noncausal_swa(c) {
+        m.attend_tree_rows(
+            mask,
+            scale,
+            [&q, &k, &v],
+            [&p.block_slots, &p.block_pos],
+            [None, None],
+            &p.attend_pos,
+        )
+    } else {
+        m.attend_rows(
+            mask,
+            scale,
+            [&q, &k, &v],
+            [&p.block_slots, &p.attend_pos],
+            None,
+        )
     };
-    let attn = m.attend_rows(
-        mask,
-        scale,
-        [&q, &k, &v],
-        [&p.block_slots, &p.attend_pos],
-        None,
-    );
     l.o.apply(&attn.reshape(vec![blk, Heads * HeadDim]))
 }
 
@@ -633,11 +658,11 @@ impl BridgeWeights {
                 .reshape(vec![pn.clone(), 1u64.into(), w.into()])
                 .expand(1, k)
         };
+        let (pg, val) = (e.matmul(&self.pred_gate), e.matmul(&self.prev));
         let gate = tail_k(q, r)
-            .add(&e.matmul(&self.pred_gate))
+            .add(&pg)
             .add_vector(&self.gate_bias)
             .act(Act::Sigmoid);
-        let val = e.matmul(&self.prev);
         let delta = gate
             .mul(&val)
             .matmul(self.writes.last().expect("at least one layer"));
@@ -765,7 +790,8 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     let kfly_ad = c
         .kfly_tap_ffn
         .map(|_| KflyTapAdapter::declare(&m, c.target_layers.len()));
-    let p0 = entry_ports(&m, c.block_size, host_embed, true, want_anchor);
+    let attend_tree = noncausal_swa(c);
+    let p0 = entry_ports(&m, c.block_size, host_embed, true, want_anchor, attend_tree);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let kept: Vec<Cache> = layers
         .iter()
@@ -787,12 +813,12 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
                     (Some(cv), Some(cs)) => {
                         let (hc, k_attn) = cs[i][0].prepare(&h, c.block_size, c.stack.hidden, cv);
                         let [a] = m.composite(Composite::Attention, || {
-                            [attention(&m, c, l, ctx, &hc, p, &kept[i])]
+                            [attention(&m, c, (i, l), ctx, &hc, p, &kept[i])]
                         });
                         cs[i][0].finish(&a, &k_attn, c.block_size, c.stack.hidden, cv)
                     }
                     _ => m.composite(Composite::Attention, || {
-                        [attention(&m, c, l, ctx, &h, p, &kept[i])]
+                        [attention(&m, c, (i, l), ctx, &h, p, &kept[i])]
                     })[0]
                         .clone(),
                 };
@@ -889,11 +915,15 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
         fc.apply(&ctx_in).rms_norm(&hidden_norm, c.eps)
     };
     let ctx = project_ctx(taps0);
-    let g0 = run_pass(&p0, Some(&ctx));
-    if !c.causal {
-        return g0;
-    }
-    let p1 = entry_ports(&m, c.block_size, host_embed, false, want_anchor);
+    let _ = run_pass(&p0, Some(&ctx));
+    let p1 = entry_ports(
+        &m,
+        c.block_size,
+        host_embed,
+        false,
+        want_anchor,
+        attend_tree,
+    );
     let _ = run_pass(&p1, None);
     let ctx_ports = [
         port(Role::Taps, vec![Rows.into(), Embedding.into()], DType::F32),
@@ -910,16 +940,16 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     let by = [&ctx_slots, &ctx_pos];
     for (i, l) in layers.iter().enumerate() {
         let [keys, values] = &kept[i];
-        let k =
-            l.k.apply(&pre_ctx)
-                .reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
-        let k = l
-            .k_norm
-            .apply(k, c.eps)
-            .rope(&ctx_pos, c.rope_theta, Pairs::Halves);
-        let v =
-            l.v.apply(&pre_ctx)
-                .reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
+        let pk = l.k.apply(&pre_ctx);
+        let pv = l.v.apply(&pre_ctx);
+        let k = pk.reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
+        let k = l.k_norm.apply(k, c.eps);
+        let k = if c.layer_no_rope(i) {
+            k
+        } else {
+            k.rope(&ctx_pos, c.rope_theta, Pairs::Halves)
+        };
+        let v = pv.reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
         let _ = (k.append(keys, by), v.append(values, by));
     }
     m.finish([])

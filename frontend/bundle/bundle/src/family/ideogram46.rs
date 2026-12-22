@@ -35,7 +35,7 @@ tessera_bundle_core::arch!(
 
 const TAP_TARGETS: [&str; 2] = ["llm_cond_norm.weight", "llm_cond_proj.weight"];
 
-tessera_overlay::key_mapper!(attention_targets);
+tessera_overlay::key_mapper!("ideogram46", attention_targets);
 
 /// Attention weights in the other layout: split or fused.
 fn attention_targets(stem: &str) -> Option<Vec<(String, SliceOp)>> {
@@ -860,12 +860,7 @@ fn build_stage(
     let pins = repack::pins(&graph, offer.as_ref(), layers, &[&rules], |path, _| {
         picker.at(path)
     })?;
-    let stream = repack::Streamed {
-        graph: graph.clone(),
-        offer,
-        rules,
-        pins: pins.clone(),
-    };
+    let stream = repack::Streamed::new(graph.clone(), offer, rules, pins.clone());
     Ok(Stage {
         graph,
         weights: Weights::Streamed(Box::new(stream)),

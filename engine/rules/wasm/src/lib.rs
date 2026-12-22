@@ -1,11 +1,6 @@
 //! Rules a wasm module proposes, given sizes as JSON.
 
-mod abi;
-mod guest;
-#[cfg(test)]
-mod lib_test;
-mod site;
-mod text;
+tessera_automod::dir!("src", private);
 
 use abi::{ABI, Answer, Entry, Kind, Manifest, Site};
 use guest::{BUILD_FUEL, FUEL, Guest};
@@ -45,13 +40,7 @@ struct Record<'a> {
 }
 
 /// Borrowed `propose` payload with pre-compacted config JSON.
-#[derive(serde::Serialize)]
-struct AskRef<'a> {
-    rule: &'a str,
-    site: &'a Site,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    config: Option<&'a serde_json::value::RawValue>,
-}
+type AskRef<'a> = tessera_guest::site::Ask<&'a str, &'a Site, &'a serde_json::value::RawValue>;
 
 struct ConfigCache {
     raw: String,
@@ -371,13 +360,7 @@ pub struct Module {
 }
 
 /// The inputs to `graph` and `tables`.
-#[derive(serde::Serialize)]
-struct Build<'a> {
-    config: &'a serde_json::value::RawValue,
-    seqs: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    context: Option<u64>,
-}
+type Build<'a> = tessera_guest::Build<&'a serde_json::value::RawValue>;
 
 impl Module {
     /// The module in `bytes`. Its rules are never freed.

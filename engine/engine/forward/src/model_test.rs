@@ -59,6 +59,6 @@ fn variants_keep_weights() {
             Cache::default(),
         );
         let bad = model.run(std::slice::from_ref(&x));
-        assert!(matches!(bad, Err(Error::VariantWeights(1))), "{bad:?}");
+        assert!(matches!(bad, Err(Error::Run(tessera_run::Error::VariantWeights(1)))), "{bad:?}");
     }
 }

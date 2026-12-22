@@ -2,24 +2,29 @@
 
 use crate::Error;
 use tessera_engine_comm::Transport;
-use tessera_graph::{
-    DEFAULT_MIN_GATHER_ELEMS, DType, DimName, Graph, MoeShard, Parts, Whole, shard_with,
-};
+use tessera_graph::{DType, DimName, Graph, Parts};
+use tessera_graph_passes::{DEFAULT_MIN_GATHER_ELEMS, MoeShard, Whole, shard_with};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
     Cluster, Compute, Device, Knobs, Pins, Recipe, Settings, Site, Tag, Wires, ZoneKind, lower,
 };
 use tessera_run::{Rank, Run, Sum, sum_wire};
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "shard" as ShardKnobs;
     min_gather_elems = DEFAULT_MIN_GATHER_ELEMS, knob 0..=usize::MAX as u64;
     own_unshard_elems = 0, knob 0..=usize::MAX as u64;
+    own_shared = 0, knob 0..=1;
 }
 
 /// Max elements unsharded in owned graphs (`0` disables).
 pub fn own_unshard_elems(knobs: &Knobs) -> usize {
     ShardKnobs::of(knobs).own_unshard_elems()
+}
+
+/// Whether owned graphs run split up/down matmul pairs whole.
+pub fn own_shared(knobs: &Knobs) -> bool {
+    ShardKnobs::of(knobs).own_shared() != 0
 }
 
 /// Accuracy-sensitive sites kept in f32 under native narrow activations.

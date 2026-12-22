@@ -304,7 +304,7 @@ fn softmax_shape(k: &LaneSoftmax) -> Shape {
 fn softmax_needs(k: &LaneSoftmax) -> Needs {
     if k.block {
         Needs {
-            lanes: k.lanes,
+            lanes: k.lanes.into(),
             group_bytes: 8 * WARPS as usize,
             group_threads: block_threads(k.lanes),
             ..Needs::default()
@@ -408,7 +408,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let x_form = plain(tree.node(site.x).form);
     let out_form = writable(tree.node(at).form);
-    let rows = site.len / site.width;
+    let rows = site.len.checked_div(site.width)?;
     let width = site.width;
     if !chained(tree.lanes) {
         return None;

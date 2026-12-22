@@ -3,7 +3,7 @@ use crate::dflash::{
     shared_rules,
 };
 use tessera_bundle_core::names;
-use tessera_bundle_core::testing::{St, pin_form, slice as slf};
+use tessera_bundle_core::testing::{ScaledOffer as SO, St, pin_form, slice as slf};
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
 use tessera_engine::F16;
 use tessera_engine::block::{INT2_G32, INT4_G32};
@@ -30,11 +30,9 @@ impl Offer for Mock {
         Ok(format!("{name}:{axis}:{}:{}", range.0, range.1).into_bytes())
     }
 }
-
 fn sl(name: impl Into<String>, shape: &[usize]) -> Slice {
     slf(name, shape, Stored::BF16)
 }
-
 fn target(vocab: u64, hidden: u64) -> TargetSpec {
     TargetSpec {
         vocab,
@@ -43,7 +41,6 @@ fn target(vocab: u64, hidden: u64) -> TargetSpec {
         tied: false,
     }
 }
-
 fn draft_slices(layers: usize) -> Vec<Slice> {
     let mut out = vec![
         sl("fc.weight", &[64, 128]),
@@ -67,7 +64,6 @@ fn draft_slices(layers: usize) -> Vec<Slice> {
     }
     out
 }
-
 fn read_cfg(json: &str, target: &TargetSpec) -> Config {
     let offer = Offered::parse("config.json", json).unwrap();
     let mut keys = Keys::new(std::slice::from_ref(&offer));
@@ -75,7 +71,6 @@ fn read_cfg(json: &str, target: &TargetSpec) -> Config {
     keys.finish().unwrap();
     cfg
 }
-
 fn bridge_slices() -> Vec<Slice> {
     let mut d = draft_slices(2);
     let extra: &[(&str, &[usize])] = &[
@@ -93,7 +88,6 @@ fn bridge_slices() -> Vec<Slice> {
     }
     d
 }
-
 #[test]
 fn config_and_names() {
     assert_eq!(default_layers(36, 5), vec![1, 9, 17, 25, 33]);
@@ -115,7 +109,6 @@ fn config_and_names() {
     assert_eq!(claims.len(), graph.weights.len());
     assert_eq!(claims[0].name, "model.embed_tokens.weight");
     assert_eq!(claims.last().unwrap().name, "lm_head.weight");
-
     let json2 = r#"{"block_size":8,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-5,"rope_parameters":{"rope_theta":1e6},"is_causal":false,"use_sliding_window":true,"sliding_window":2048,"dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,"mask_token_id":99,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}"#;
     let cfg2 = read_cfg(json2, &target);
     assert!(!cfg2.causal && cfg2.sliding_window == Some(2048));
@@ -137,7 +130,6 @@ fn config_and_names() {
     let (a2, b2) = (Mock(d2), Mock(tgt.clone()));
     let claims2 = names::resolve(&g2, &Overlay::new(&a2, &b2).slices(), &[&extra]).unwrap();
     assert_eq!(claims2.len(), g2.weights.len());
-
     let json3 = r#"{"block_size":16,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"draft_block_causal":true,"mask_token_id":99,"target_layer_ids":[1,5],"selected_prefix_code_bridge":{"code_size":32,"rank":16,"eps":1e-6},"selected_prefix_last_write_refine":{"head_topk":4}}}"#;
     let cfg3 = read_cfg(json3, &target);
     assert!(cfg3.causal && cfg3.bridge.is_some());
@@ -156,7 +148,6 @@ fn config_and_names() {
         ov3.packed_axis("lm_head.weight", 0, (64, 64)).unwrap(),
         b"lm_head.weight:0:64:64"
     );
-
     let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"layer_types":["sliding_attention","sliding_attention"],"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
     let cfg4 = read_cfg(json4, &target);
     assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8 && cfg4.causal);
@@ -179,6 +170,7 @@ fn config_and_names() {
     let claims4 = names::resolve(&g4, &ov4.slices(), &[&rules4]).unwrap();
     assert_eq!(claims4.len(), g4.weights.len());
     assert_eq!(claims4[0].name, "tok_embeddings.weight");
+    assert_eq!(shared_rules(&[sl("model.word_embeddings.weight", &[256, 64])]), vec![("embed".into(), "model.word_embeddings".into())]);
     let dp4 = |h| draft_pins(&g4, &ov4, 2, &[&rules4], DraftQuant::MxFp8, h);
     let (pins4, q4_p) = (dp4(None).unwrap(), dp4(Some("q4_0")).unwrap());
     assert!(dp4(Some("int4_g32")).is_err() && pin_form(&g4, &q4_p, "head") == Some("q4_0"));
@@ -193,7 +185,6 @@ fn config_and_names() {
     let _ = Config::read(&mut keys, &target, 1, 64);
     assert!(keys.finish().is_err());
 }
-
 fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {
     let mut draft = vec![
         sl("fc.weight", &[512, 1024]),
@@ -228,7 +219,6 @@ fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {
     ];
     (draft, tgt)
 }
-
 fn check_mxfp8_quant() {
     let json = r#"{"block_size":8,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"block_size":8,"conv_group_size":64,"conv_kernel_size":2,"mask_token_id":0,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}"#;
     let cfg = read_cfg(json, &target(64, 512));
@@ -258,7 +248,8 @@ fn check_mxfp8_quant() {
     ] {
         let got = h(&ov, q, None).unwrap();
         let pf = |n| pin_form(&g, &got, n);
-        assert_eq!((pf("fc"), pf("layers.0.q")), (Some(fc), Some(l0)));
+        let got5 = [pf("fc"), pf("candidate_selector.hidden_projection"), pf("layers.0.q"), pf("layers.0.attention_conv.kernel_projection"), pf("candidate_selector.predecessor_codebook")];
+        assert_eq!(got5, [Some(fc), Some(fc), Some(l0), Some(l0), Some("bf16")]);
     }
     use DraftQuant::{Bf16, MxFp8};
     let (d2, mut t2) = mxfp8_slices();
@@ -283,12 +274,10 @@ fn check_mxfp8_quant() {
         assert!(got.is_none_or(|p| pin_form(&g, &p, "layers.0.q") == Some(l0)));
     }
 }
-
 #[test]
 fn mxfp8_quant() {
     check_mxfp8_quant();
 }
-
 fn rotated_slices() -> Vec<Slice> {
     let k3 = Stored::Form(form_for(3, Codebook::Pmcgx).unwrap());
     let k2 = Stored::Form(form_for(2, Codebook::Pmcgx).unwrap());
@@ -338,7 +327,6 @@ fn rotated_slices() -> Vec<Slice> {
     }
     out
 }
-
 fn check_rotated_pins(cfg: &Config) {
     let draft = rotated_slices();
     let tgt = vec![
@@ -366,7 +354,6 @@ fn check_rotated_pins(cfg: &Config) {
         assert_eq!(f(dot), Some(want), "weight {dot}");
     }
 }
-
 #[test]
 fn rotated_pins() {
     let target = target(256, 512);
@@ -432,7 +419,6 @@ fn melded_offer_and_rules() {
         st.f32(name, shape, &vals);
     }
     st.write(&path);
-
     let f_direct = open_melded(&path).unwrap().expect("direct");
     let f_dir = open_melded(&dir).unwrap().expect("dir");
     let target = target(256, 64);
@@ -446,7 +432,6 @@ fn melded_offer_and_rules() {
     assert_eq!(&f2[0..36], &fc_full[18..54]);
     assert!(melded.raw_span("fc.weight").unwrap().is_none());
     assert_eq!(melded.raw_span("norm.weight").unwrap().unwrap().shape, [64]);
-
     let tgt = Mock(vec![
         sl("model.llm.embed.weight", &[256, 64]),
         sl("model.llm.embed_norm.weight", &[64]),
@@ -458,7 +443,6 @@ fn melded_offer_and_rules() {
     let ovs = ov.slices();
     let no_v = |s: &Slice| s.name == "model.llm.norm.weight" || s.name.contains("visual");
     assert!(!ovs.iter().any(no_v));
-
     let offered = Offered::value("melded", json);
     let mut keys = Keys::new(std::slice::from_ref(&offered));
     let cfg = Config::read(&mut keys, &target, 1, 64);
@@ -605,13 +589,38 @@ fn check_host_embed() {
     // Atomic rename keeps pinned inode reading own_v.
     std::fs::write(&tmp, vec![0xFFu8; 512]).unwrap();
     std::fs::rename(&tmp, &mp).unwrap();
-    assert_eq!(
-        own_s.fill_tokens(&[1], 1).unwrap().floats().unwrap(),
-        &own_v[8..16]
-    );
+    assert_eq!(own_s.fill_tokens(&[1], 1).unwrap().floats().unwrap(), &own_v[8..16]);
+    let mut bv = St::default();
+    bv.meta(serde_json::json!({"format": "exlr8-v4"}))
+        .raw("model.word_embeddings.weight", "BF16", &[4, 8], &bf)
+        .zeros("lm_head.weight", "F32", &[4, 8])
+        .write(&dir.join("dense/exlr8-vocab.safetensors"));
+    let b_off = offer(&dir, None).unwrap();
+    let bo = Overlay::new(&d_off, b_off.as_ref());
+    let br = shared_rules(&bo.slices());
+    let mut sb = PleStore::open(he(&cfg, &ov, &[], &bo, &br).unwrap().unwrap()).unwrap();
+    assert_eq!(sb.fill_tokens(&[2], 1).unwrap().floats().unwrap(), &vals[16..24]);
+    let bj = r#"{"block_size":16,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"mask_token_id":99,"target_layer_ids":[1,5]}}"#;
+    let (ma, mb) = (Mock(draft_slices(2)), Mock(vec![sl("model.word_embeddings.weight", &[256, 64]), sl("lm_head.weight", &[256, 64])]));
+    let (g, sls) = (stepper::<Norm>(&read_cfg(bj, &target(256, 64))), Overlay::new(&ma, &mb).slices());
+    let c = names::resolve(&g, &sls, &[&shared_rules(&sls)]).unwrap();
+    assert_eq!((c.len(), c[0].name.as_str()), (g.weights.len(), "model.word_embeddings.weight"));
 }
 
 #[test]
 fn host_embed_resolution() {
     check_host_embed();
+}
+#[test]
+fn overlay_scales() {
+    let (e, em, lm) = ("early_read_weights", "embed", "lm_head");
+    let v = format!("{e}.0");
+    let ps = [("q", 0.25), (&v, 0.9)];
+    let p = SO::named(vec![sl(e, &[2, 4, 8]), sl("q", &[8, 8])], &ps);
+    let fs = [(em, 0.5), (lm, 0.8), (&v, 0.9)];
+    let f = SO::named(vec![sl(em, &[8, 4]), sl(lm, &[8, 4])], &fs);
+    let o = Overlay::with_d2t(&p, &f, Some(&[0, 2, 4, 6]));
+    let g = |n: &str| o.input_scale(n);
+    assert_eq!([g(&v), g("q"), g("missing")], [None, Some(0.25), None]);
+    assert_eq!([g(em), g(lm)], [Some(0.5), None]);
 }

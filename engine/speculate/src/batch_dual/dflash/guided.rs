@@ -333,6 +333,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             Sampler::of(&seq.request)
                 .with_gumbel(self.core.gumbel_coupled)
                 .with_draft_temp_cap(self.core.draft_temp_cap())
+                .with_residual(self.core.residual_verify)
         })
     }
 
@@ -443,6 +444,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             }
             item.seq.drafts.clear();
             item.d.last_lp = None;
+            item.d.pending_tree = None;
             return Ok(None);
         };
         Ok(Some(DFlashJob {
@@ -487,6 +489,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         let item = &mut self.active[idx];
         item.seq.drafts.clear();
         item.d.last_lp = None;
+        item.d.pending_tree = None;
         Ok(())
     }
 
@@ -649,6 +652,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         );
         let bounded = self.core.target.bounded_c_max().is_some();
         let peek = self.exact_reuse() || ((self.core.target.stateful() || bounded) && any_spec);
+        let cold0 = self.core.target.runner().cold_events();
         let t0 = Instant::now();
         let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
         agree_taps(self.core.target, &mut run.raw_taps, self.cfg.tap_width)?;
@@ -720,6 +724,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             self.core.target.commit_rows(&keep)?;
         }
         let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let verify_cold = self.core.target.runner().cold_events() != cold0;
         if any_spec && crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
         }
@@ -727,6 +732,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             rows: batch.rows.len(),
             started: t0,
             verify_ms,
+            verify_cold,
             jobs,
             taps: &mut run.raw_taps,
             host: cached_host,

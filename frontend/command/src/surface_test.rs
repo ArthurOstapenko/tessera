@@ -34,21 +34,25 @@ fn cli_json_current() {
 
 #[test]
 fn compact_surface() {
-    let surface = json();
-    let flags = surface["commands"]["compact-memory"]["flags"]
-        .as_array()
-        .unwrap();
-    assert_eq!(flags.len(), 5);
+    assert_eq!(tessera_engine::registries::faults(), Vec::<String>::new());
+    let s = json();
+    let fl = s["commands"]["compact-memory"]["flags"].as_array().unwrap();
+    assert_eq!(fl.len(), 5);
     assert!(
-        flags
-            .iter()
+        fl.iter()
             .any(|f| f["flag"] == "--headroom-mib" && f["takes"] == true)
     );
     for e in crate::task::entries() {
-        assert!(
-            e.group != crate::task::TASK || crate::source::task_default(e.name).is_some(),
-            "task `{}` missing default model",
-            e.name
-        );
+        let ok = e.group != crate::task::TASK
+            || e.name == "tag"
+            || crate::source::task_default(e.name).is_some();
+        assert!(ok, "task `{}` missing default model", e.name);
+    }
+    let (top, env) = (s["flags"].as_array().unwrap(), s["env"].as_array().unwrap());
+    for fl in ["--no-p2p", "--p2p-seed"] {
+        assert!(top.iter().any(|f| f["flag"] == fl && f["takes"] == false));
+    }
+    for var in ["TESSERA_NO_P2P", "TESSERA_P2P", "TESSERA_P2P_SEED"] {
+        assert!(env.iter().any(|e| e == var));
     }
 }

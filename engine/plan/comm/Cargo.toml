@@ -7,8 +7,11 @@ publish.workspace = true
 description = "Moves bytes between ranks over sockets, shared memory or RDMA"
 
 [dependencies]
+tessera-automod = { workspace = true }
 thiserror = "2"
 tessera-dl = { workspace = true }
+tessera-kv = { workspace = true }
+tessera-mem = { workspace = true }
 
 [dev-dependencies]
 tessera-testkit = { workspace = true }

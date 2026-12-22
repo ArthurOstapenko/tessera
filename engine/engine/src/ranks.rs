@@ -4,19 +4,18 @@ use crate::kept::Kept;
 use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt};
 use tessera_engine_comm::{Backed, HostPool, Transport};
 use tessera_engine_hooks as hooks;
-use tessera_graph::{Bf16, DType, DimName, Graph, Op, PathSeg, Size, Stage};
-use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
+use tessera_graph::{Bf16, Graph};
+use tessera_kv::{KvConfig, KvMsg, KvStore, StoreStats, decode_msg};
 use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
 use tessera_engine_forward::variants;
 
-use crate::kv_pool::{decode_visual, encode_visual};
+use hooks::rank_wire::{decode_visual, encode_visual, exchange_or_abort};
 pub use variants::ParkedProfile;
 pub(crate) use variants::{
-    ProfileCarry, ProfileMode, Variant, bucket_ranks, build_owned, build_split, graph_row_cap,
-    has_owned_causal, order_free, pick_graph, pool_aligned, row_bucket_capped, zigzag_order,
-    zigzag_pool_ratio,
+    Buckets, ProfileCarry, ProfileMode, Variant, bucket_ranks, graph_row_cap, has_owned_causal,
+    order_free, pick_graph, pool_aligned, zigzag_order, zigzag_pool_ratio,
 };
 use variants::{decode_profile_mode, encode_periodic_on, merge_ranks, single_rank};
 
@@ -72,7 +71,7 @@ impl Engine {
         crate::trim_heap();
         self.check_control()?;
         if let Some(control) = self.control.as_mut() {
-            let fp = guard_fingerprint(&self.graph);
+            let fp = hooks::rank_wire::guard_fingerprint(&self.graph);
             let parts = control.exchange(&fp).map_err(tessera_run::Error::from)?;
             if parts.iter().any(|p| p.as_slice() != fp) {
                 return Err(tessera_run::Error::fatal(
@@ -105,7 +104,7 @@ impl Engine {
                 Heard::Tune(ask) => return Ok(Some(ask)),
             };
             if let Some(d) = decode_msg(&told) {
-                let _ = self.disk_exec(d, false)?;
+                let _ = self.kv_exec(d, false)?;
                 continue;
             }
             if told.is_empty() {
@@ -247,7 +246,10 @@ impl Engine {
                     *x = f32::from(Bf16::from(*x));
                 }
             }
-            if self.round(&encode_visual(slot, visual.as_ref())).is_err() {
+            if self
+                .round(&encode_visual(SET_VISUAL, slot, visual.as_ref()))
+                .is_err()
+            {
                 return;
             }
         }
@@ -315,8 +317,8 @@ impl Engine {
         let Some(control) = &mut self.control else {
             return Ok(Vec::new());
         };
-        let mut parts = crate::owned::exchange_or_abort(&mut **control, mine)
-            .inspect_err(|_| self.control_broken = true)?;
+        let mut parts =
+            exchange_or_abort(&mut **control, mine).inspect_err(|_| self.control_broken = true)?;
         if control.rank() == 0 {
             self.gather(parts[1..].iter().map(|p| Profile::from_bytes(p)));
         }
@@ -329,22 +331,23 @@ impl Engine {
             return;
         };
         let profiles = std::iter::once(Some(own)).chain(others).collect();
-        let now = Ranks { launches, profiles };
+        self.carry_or_hand(Some(Ranks { launches, profiles }));
+    }
+
+    /// Merges `now` into the carry, then holds or hands on.
+    fn carry_or_hand(&mut self, now: Option<Ranks>) {
         let carry = if self.asks.is_some() {
             &mut self.carry.dynamic
         } else {
             &mut self.carry.periodic
         };
-        let ranks = merge_ranks(carry.take(), Some(now)).expect("some");
-        if self.carry.carrying {
-            *carry = Some(ranks);
-            return;
+        if let Some(ranks) = merge_ranks(carry.take(), now) {
+            if self.carry.carrying {
+                *carry = Some(ranks);
+            } else {
+                self.hand_ranks(ranks);
+            }
         }
-        match &mut self.profiled {
-            Some(sink) => sink(ranks.clone()),
-            None => eprintln!("profile of {} launches:\n{ranks}", ranks.launches),
-        }
-        self.ranks = Some(ranks);
     }
 
     /// Profiles while `asks` hold, and hands each profile to `sink`.
@@ -435,18 +438,7 @@ impl Engine {
         if self.control.is_none() {
             if !on {
                 let now = self.held.take().map(|(l, p)| single_rank(l, p));
-                let carry = if self.asks.is_some() {
-                    &mut self.carry.dynamic
-                } else {
-                    &mut self.carry.periodic
-                };
-                if let Some(ranks) = merge_ranks(carry.take(), now) {
-                    if self.carry.carrying {
-                        *carry = Some(ranks);
-                    } else {
-                        self.hand_ranks(ranks);
-                    }
-                }
+                self.carry_or_hand(now);
             }
             return Ok(());
         }
@@ -739,54 +731,83 @@ impl Engine {
     pub fn set_kv_store(&mut self, cfg: &KvConfig) -> Result<(), Error> {
         if cfg.disabled || cfg.tiers.is_empty() {
             self.runner.stash_host_kv(None);
-            self.disk = None;
+            self.kv_store = None;
             return Ok(());
         }
-        if self.stateful {
+        if self.stateful && self.ring_chunk > 0 {
             return Err(Error::Stateful);
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
         self.ensure_kept_plan()?;
-        if let Some(host_pages) = self.pool_pages(cfg)
+        if !self.stateful
+            && let Some(host_pages) = self.pool_pages(cfg)
             && self.open_host_pool(host_pages, page)?
         {
             let lanes = self.lanes.as_mut().expect("lanes");
             lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
-            self.disk = None;
+            self.kv_store = None;
             return Ok(());
         }
         self.runner.stash_host_kv(None);
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
-        let d = DiskKv::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?;
+        let d = if self.stateful {
+            let smeta = self.runner.kept_state_meta(page).ok_or(Error::Stateful)?;
+            if smeta.is_empty() {
+                return Err(Error::Stateful);
+            }
+            KvStore::open_stateful(cfg, r, n, page, &meta, &smeta).ok_or(Error::RowPlace)?
+        } else {
+            KvStore::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?
+        };
         let mut d = d.map_err(Error::Store)?;
         let mut recipe = self.device.recipe();
         recipe.sums = self.sums.clone();
         use tessera_engine_hooks::recipe_key::recipe_words;
         d.reseed(recipe_words(&recipe, &self.graph).as_deref());
-        self.disk = Some(d);
+        self.kv_store = Some(d);
         Ok(())
     }
 
-    /// Disk KV cache stats, if a store is attached.
+    /// KV store stats, if a store is attached.
     pub fn kv_store_stats(&self) -> Option<StoreStats> {
-        self.disk.as_ref().map(DiskKv::stats)
+        self.kv_store.as_ref().map(KvStore::stats)
     }
 
-    /// Runs a disk cache op locally, broadcasting when `lead`.
-    pub(crate) fn disk_exec(&mut self, msg: DiskMsg, lead: bool) -> Result<usize, Error> {
+    /// Runs a KV store op locally, broadcasting when `lead`.
+    pub(crate) fn kv_exec(&mut self, msg: KvMsg, lead: bool) -> Result<usize, Error> {
         self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        if msg.is_empty() || self.disk.is_none() {
+        if msg.is_empty() || self.kv_store.is_none() {
             return Ok(0);
         }
-        if matches!(msg, DiskMsg::Save(_) | DiskMsg::Load(_)) {
+        if !matches!(msg, KvMsg::Prefix(_)) {
             self.ensure_kept_plan()?;
         }
         if lead && self.is_lead() {
             let _ = self.told(&msg.encode())?;
         }
-        let (disk, run) = (self.disk.as_mut().expect("disk"), &mut self.runner);
-        let (mine, sync) = disk.exec(&msg, Error::Store, |up, p, g, b| {
+        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
+        match &msg {
+            KvMsg::SaveState(key, slot, snap) => {
+                if store.has_state(*key) {
+                    return Ok(0);
+                }
+                let mut buf = vec![0u8; store.state_bytes()];
+                let snap_opt = (*snap != u32::MAX).then_some(*snap);
+                if run.download_state(*slot, snap_opt, &mut buf)? {
+                    let _ = store.save_state(*key, &buf).map_err(Error::Store)?;
+                }
+                return Ok(0);
+            }
+            KvMsg::LoadState(key, slot) => {
+                let mut buf = vec![0u8; store.state_bytes()];
+                let loaded = store.load_state(*key, &mut buf).map_err(Error::Store)?;
+                let ok = loaded && run.upload_state(*slot, &buf)?;
+                return self.sync_min(usize::from(ok));
+            }
+            _ => {}
+        }
+        let (mine, sync) = store.exec(&msg, Error::Store, |up, p, g, b| {
             let ok = if up {
                 run.upload_kept_pages(p, g, b)?
             } else {
@@ -800,7 +821,7 @@ impl Engine {
         self.sync_min(mine as usize)
     }
 
-    /// Restores extra prefix pages from the KV store past `skip`.
+    /// Restores extra prefix pages (and recurrent state) past `skip`.
     pub(crate) fn restore_kv(
         &mut self,
         kept: Option<&mut Kept>,
@@ -809,11 +830,11 @@ impl Engine {
         skip: usize,
         lead: bool,
     ) -> Result<usize, Error> {
-        let Some(d) = self.disk.as_ref() else {
+        let Some(d) = self.kv_store.as_ref() else {
             return Ok(skip);
         };
         let (page, (vram, keys)) = (d.page, d.missing_keys(tokens, skip));
-        let hit = self.disk_exec(DiskMsg::Prefix(keys.clone()), lead)?;
+        let hit = self.kv_exec(KvMsg::Prefix(keys.clone()), lead)?;
         let Some(kept) = kept.filter(|_| hit > 0) else {
             return Ok(skip);
         };
@@ -823,10 +844,25 @@ impl Engine {
         let Some(pages) = kept.pages(slot).map(<[u32]>::to_vec) else {
             return Ok(skip);
         };
-        let pairs = DiskKv::load_pairs_slice(&pages, keys, vram, hit);
-        let loaded = self.disk_exec(DiskMsg::Load(pairs), lead)?;
+        let pairs = KvStore::load_pairs_slice(&pages, keys, vram, hit);
+        let loaded = self.kv_exec(KvMsg::Load(pairs), lead)?;
         if let Some(lanes) = &mut self.lanes {
             lanes.set(slot, &pages);
+        }
+        if loaded == 0 {
+            return Ok(skip);
+        }
+        if self.stateful {
+            let Some(bkey) = self
+                .kv_store
+                .as_ref()
+                .and_then(|d| d.boundary_key(tokens, vram + loaded))
+            else {
+                return Ok(skip);
+            };
+            if self.kv_exec(KvMsg::LoadState(bkey, slot), lead)? == 0 {
+                return Ok(skip);
+            }
         }
         Ok((vram + loaded) * page)
     }
@@ -882,12 +918,12 @@ impl Engine {
         vram: usize,
         count: usize,
     ) -> Result<usize, Error> {
-        if self.disk.is_none() {
+        if self.kv_store.is_none() {
             return Ok(0);
         }
         self.ensure_kept_plan()?;
-        let (disk, run) = (self.disk.as_mut().expect("disk"), &mut self.runner);
-        disk.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
+        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
+        store.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
             run.upload_kept_pages(p, g, b)?
                 .then_some(())
                 .ok_or(Error::RowPlace)
@@ -912,49 +948,4 @@ enum Heard {
     Launch(Vec<u8>),
     /// The ask of a recipe change.
     Tune(Vec<u8>),
-}
-
-/// Fingerprints router-guard table digest, weights, and BOS shifts.
-fn guard_fingerprint(g: &Graph) -> [u8; 8] {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    let tag = DimName::named("Ds41GuardHash");
-    for d in &g.dims {
-        if d.name == tag
-            && let Size::Fixed(v) = d.size
-        {
-            mix(&[2]);
-            mix(&v.to_le_bytes());
-        }
-    }
-    let mut has_guard = false;
-    for w in &g.weights {
-        if matches!(w.path.last(), Some(PathSeg::Field(f)) if f == "router_guard") {
-            has_guard = true;
-            mix(PathSeg::dotted(&w.path).as_bytes());
-            mix(&[0xff]);
-        }
-    }
-    if has_guard {
-        mix(&[1]);
-        for n in &g.nodes {
-            if let Op::Row(r) = &n.op
-                && let [Stage::Shift(s)] = r.0.as_slice()
-                && let Some(&a) = n.args.first()
-                && g.node(a).op == Op::Cast(DType::F32)
-                && g.node(a)
-                    .args
-                    .first()
-                    .is_some_and(|&src| !g.node(src).ty.dtype.is_float())
-            {
-                mix(&s.to_bits().to_le_bytes());
-            }
-        }
-    }
-    h.to_le_bytes()
 }

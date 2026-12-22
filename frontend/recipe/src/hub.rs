@@ -234,18 +234,21 @@ pub(crate) fn get_range(
 pub enum Files {
     #[default]
     Whole,
-    /// Large safetensors files hold only headers, then zeros.
+    /// Safetensors files hold headers and small tensors only.
     Headers,
 }
 
-/// Safetensors files at least this large keep only their header.
+/// Bin and pack files this large become sparse placeholders.
 const LARGE: u64 = 16 << 20;
 
 /// Whether `files` skips bulk bytes for `name`.
 pub(crate) fn header_only(files: Files, name: &str, size: u64) -> bool {
-    files == Files::Headers
-        && (name.ends_with(".safetensors") || name.ends_with(".bin") || name.ends_with(".pack"))
-        && size >= LARGE
+    if files != Files::Headers {
+        return false;
+    }
+    // A safetensors header locates its small tensors at every size.
+    name.ends_with(".safetensors")
+        || ((name.ends_with(".bin") || name.ends_with(".pack")) && size >= LARGE)
 }
 
 /// Sparse zero-filled placeholder of `size` bytes at `path`.
@@ -513,31 +516,38 @@ pub(crate) fn snapshot(
     (width, manifest, file): (Option<u32>, Option<&str>, Option<&str>),
     (files, draft, adapters): (Files, bool, bool),
 ) -> Result<PathBuf, Error> {
-    let refuse = || Error::Source(spec.into(), "hf weights are owner/name@<commit>");
-    let (repo, commit) = spec.split_once('@').ok_or_else(refuse)?;
-    if !pinned(commit) {
-        return Err(refuse());
-    }
-    if let Some(name) = manifest
-        && (name.is_empty() || name.contains('/') || !safe_path(name))
-    {
-        return Err(Error::Source(spec.into(), "unsafe manifest name"));
-    }
-    if let Some(target) = file
-        && (target.is_empty() || !safe_path(target))
-    {
-        return Err(Error::Source(spec.into(), "unsafe weight file path"));
-    }
-    let loader = tessera_frontend_settings::read().model_loader;
-    if let Some(loader) = loader {
-        return crate::loader::snapshot(
-            &loader,
-            (repo, commit),
-            (width, manifest, file),
-            (files, draft, adapters),
-            progress,
-        );
-    }
+    let settings = tessera_frontend_settings::read();
+    crate::magnet::snapshot_remote(
+        spec,
+        Some(spec),
+        None,
+        None,
+        Some(cache),
+        token,
+        progress,
+        width,
+        manifest,
+        file,
+        [draft, adapters],
+        files,
+        &settings,
+    )
+}
+
+/// Direct Hugging Face Hub download into `cache`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn snapshot_hub_direct(
+    spec: &str,
+    (repo, commit): (&str, &str),
+    cache: &Path,
+    token: Option<&str>,
+    progress: &Progress,
+    width: Option<u32>,
+    manifest: Option<&str>,
+    file: Option<&str>,
+    [draft, adapters]: [bool; 2],
+    files: Files,
+) -> Result<PathBuf, Error> {
     let marker = match (file, manifest, width) {
         (Some(target), _, _) => file_marker(target),
         (None, Some(name), _) => format!(".complete.{name}"),
@@ -559,7 +569,10 @@ pub(crate) fn snapshot(
     // Apart, so header files never pass as whole.
     let dir = match files {
         Files::Whole => dir,
-        Files::Headers => cache.join("hf-headers").join(repo).join(commit),
+        Files::Headers => cache
+            .join(tessera_exlr8::HEADERS_DIR)
+            .join(repo)
+            .join(commit),
     };
     let base = if adapters { &marker } else { &light };
     let done = dir.join(if skips { partial(base) } else { base.clone() });

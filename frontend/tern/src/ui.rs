@@ -137,8 +137,8 @@ fn body(
     shared: &Arc<Shared>,
     open: &mut Surfaces,
 ) -> Result<(), Error> {
-    // Pages and live tune blocks redraw clocks each second.
-    let tick = open.page.is_some() || shared.lock().has_live_tune();
+    // Pages and live blocks redraw clocks each second.
+    let tick = open.page.is_some() || shared.lock().has_live_tick();
     let wait = tick.then_some(Duration::from_secs(1));
     if let Some(input) = session.next(wait)? {
         shared.lock().input(input, shared.now());

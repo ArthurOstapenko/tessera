@@ -126,6 +126,7 @@ impl crate::Drafter {
             | (u64::from(self.has_conf) << 1)
             | (u64::from(self.has_markov) << 2)
             | (u64::from(self.has_logits) << 3)
+            | (u64::from(self.attend_tree) << 4)
             | (self.selector_k.map_or(0, |k| k as u64 + 1) << 8);
         (
             &self.core,
@@ -233,7 +234,7 @@ pub(crate) fn pack_tap_jobs_at(
 
 /// Records or clears TTT jobs for the launched output mask.
 pub(crate) fn ttt_note_launch(
-    ttt: &mut tessera_models::dflash_ttt::TttState,
+    ttt: &mut tessera_speculate_core::dflash_ttt::TttState,
     graph: &Graph,
     wants: tessera_lower::Wants,
     jobs: &[(u32, u32)],
@@ -252,7 +253,7 @@ pub(crate) fn ttt_note_launch(
 
 /// Reads top-K outputs and reranks via `ttt`.
 pub(crate) fn ttt_read_batch(
-    ttt: &mut tessera_models::dflash_ttt::TttState,
+    ttt: &mut tessera_speculate_core::dflash_ttt::TttState,
     runner: &mut dyn Run,
     outputs: &[Slot],
     (n, count): (usize, usize),
@@ -308,69 +309,6 @@ pub(crate) fn ttt_read_batch(
         conf.as_deref(),
         count,
     )))
-}
-
-/// Raw logits `(vocab, logits, conf, backbone)` for solo slot 0.
-pub type DraftLogits = (usize, Vec<f32>, Option<Vec<f32>>, Option<Vec<u32>>);
-
-impl crate::Drafter {
-    /// Whether this drafter exposes raw per-position logits.
-    pub fn has_logits(&self) -> bool {
-        self.has_logits
-    }
-
-    /// Whether this drafter uses a Markov greedy backbone head.
-    pub fn has_markov(&self) -> bool {
-        self.has_markov
-    }
-
-    /// Optional draft-to-target token map for focused vocabularies.
-    pub fn d2t_table(&self) -> Option<&[u32]> {
-        self.d2t.table()
-    }
-
-    /// Output roles required for solo speculative tree construction.
-    pub fn draft_wants_tree(&self) -> tessera_lower::Wants {
-        self.draft_wants_for(true, false)
-    }
-
-    /// Reads raw logits, confidence, and backbone for solo slot 0.
-    pub fn read_draft_logits(&mut self, outputs: &[Slot]) -> Result<Option<DraftLogits>, Error> {
-        let Some(l_slot) = self.slot_by_role(outputs, Role::Logits) else {
-            return Ok(None);
-        };
-        let n = self.draft_k;
-        let logits = self
-            .core
-            .runner
-            .read(l_slot)?
-            .floats()
-            .map_err(RunError::from)?
-            .to_vec();
-        if n == 0 || logits.is_empty() || !logits.len().is_multiple_of(n) {
-            return Err(Error::Rows);
-        }
-        let vocab = logits.len() / n;
-        let conf = if self.has_conf
-            && let Some(s) = self.slot_by_role(outputs, Role::Taps)
-        {
-            let r = self.core.runner.read(s)?;
-            let v = r.floats().map_err(RunError::from)?;
-            (v.len() >= n).then(|| v[..n].to_vec())
-        } else {
-            None
-        };
-        let backbone = if self.has_markov
-            && let Some(t_slot) = self.slot_by_role(outputs, Role::Tokens)
-        {
-            let mut ids = self.core.runner.ids(t_slot)?;
-            self.d2t.remap(&mut ids)?;
-            (ids.len() >= n).then(|| ids[..n].to_vec())
-        } else {
-            None
-        };
-        Ok(Some((vocab, logits, conf, backbone)))
-    }
 }
 
 /// Owned inputs for one DFlash tap batch launch.
@@ -765,9 +703,14 @@ impl DraftCore {
         sizes: &[(DimName, u64)],
         wants: Wants,
     ) -> Result<SharedPlan, Error> {
-        Ok(self
-            .plans
-            .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?)
+        let hits0 = self.plans.hits;
+        let out =
+            self.plans
+                .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
+        if self.plans.hits == hits0 {
+            self.runner.note_cold_event();
+        }
+        Ok(out)
     }
 
     fn load_entry(
@@ -892,6 +835,11 @@ impl DraftCore {
 }
 
 impl crate::Drafter {
+    /// Monotonic count of cold plan, compile, alloc, and capture events.
+    pub fn cold_events(&self) -> u64 {
+        self.core.runner.cold_events()
+    }
+
     /// Agrees solo target cap, unmanaged layout, and post-open settings.
     pub fn agree_solo_cfg(
         &mut self,

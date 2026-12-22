@@ -1,0 +1,20 @@
+{
+  "graphs": {
+    "kept_64x32768_24h8_d128_causal_r32": {"ragged": {"seqs": 64, "context": 32768, "max_rows": 32, "heads": 24, "kv_heads": 8, "head_dim": 128, "mask": "Causal", "kept": true}},
+    "kept_64x65536_24h8_d128_causal_r64": {"ragged": {"seqs": 64, "context": 65536, "max_rows": 64, "heads": 24, "kv_heads": 8, "head_dim": 128, "mask": "Causal", "kept": true}},
+    "kept_64x8192_24h8_d128_causal_r64": {"ragged": {"seqs": 64, "context": 8192, "max_rows": 64, "heads": 24, "kv_heads": 8, "head_dim": 128, "mask": "Causal", "kept": true}},
+    "kept_64x8192_24h8_d256_causal_r64": {"ragged": {"seqs": 64, "context": 8192, "max_rows": 64, "heads": 24, "kv_heads": 8, "head_dim": 256, "mask": "Causal", "kept": true}}
+  },
+  "plans": [
+    {"name": "slots_kept_d128_c32768_r32_s32_fp8_bf16_gb10", "graphs": ["kept_64x32768_24h8_d128_causal_r32"], "chips": ["gb10"], "sizes": {"Context": 32768, "Rows": 32, "Segments": 32}, "pins": {"kept": "fp8"}, "compute": "bf16", "want": [{"size": {"of": {"rule": "cuda_decode_verify_tc"}, "at": 4, "is": 3}}], "note": "Tensor-core verify keeps its own split count."},
+    {"name": "slots_kept_d128_c32768_r64_s64_gb10", "graphs": ["kept_64x65536_24h8_d128_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 32768, "Rows": 64, "Segments": 64}, "want": [{"size": {"of": {"rule": "cuda_decode_sunk"}, "at": 4, "is": 32}}], "note": "32 splits of 1024 keys reach 32768 keys."},
+    {"name": "slots_kept_d128_c4096_r8_s8_gb10", "graphs": ["kept_64x8192_24h8_d128_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 4096, "Rows": 8, "Segments": 8}, "want": [{"entry": [{"rule": "cuda_decode_sunk"}, "rocm_dec_sunk_v2_128_f32"]}], "note": "Single-row slots keep one path past 4096 keys."},
+    {"name": "slots_kept_d128_c65536_r64_s64_gb10", "graphs": ["kept_64x65536_24h8_d128_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 65536, "Rows": 64, "Segments": 64}, "want": [{"lacks": {"rule": "cuda_decode_sunk"}}, {"has": {"rule": "flash_sunk_cuda"}}]},
+    {"name": "slots_kept_d128_c8192_r64_s32_gb10", "graphs": ["kept_64x8192_24h8_d128_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 8192, "Rows": 64, "Segments": 32}, "want": [{"has": {"rule": "flash_sunk_cuda"}}]},
+    {"name": "slots_kept_d128_c8192_r64_s32_slot_rows_2_gb10", "graphs": ["kept_64x8192_24h8_d128_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 8192, "Rows": 64, "Segments": 32}, "knobs": ["cuda_decode_sunk:slot_rows=2"], "want": [{"has": {"rule": "cuda_decode_sunk"}}]},
+    {"name": "slots_kept_d128_c8192_r64_s64_fp8_gb10", "graphs": ["kept_64x8192_24h8_d128_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 8192, "Rows": 64, "Segments": 64}, "pins": {"kept": "fp8"}, "want": [{"has": {"rule": "flash_sunk_cuda"}}], "note": "Tensor-core verify shapes keep flash."},
+    {"name": "slots_kept_d128_c8192_r64_s64_gb10", "graphs": ["kept_64x8192_24h8_d128_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 8192, "Rows": 64, "Segments": 64}, "want": [{"size": {"of": {"rule": "cuda_decode_sunk"}, "at": 4, "is": 8}}]},
+    {"name": "slots_kept_d128_c8192_r64_s64_paged_gb10", "graphs": ["kept_64x8192_24h8_d128_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 8192, "Rows": 64, "Segments": 64}, "layout": "paged", "want": [{"has": {"rule": "flash_sunk_cuda"}}], "note": "Paged pools keep flash."},
+    {"name": "slots_kept_d256_c8192_r64_s64_gb10", "graphs": ["kept_64x8192_24h8_d256_causal_r64"], "chips": ["gb10"], "sizes": {"Context": 8192, "Rows": 64, "Segments": 64}, "want": [{"lacks": {"rule": "cuda_decode_sunk"}}, {"has": {"prefix": "listed"}}], "note": "Exact D=256 keeps listed attention."}
+  ]
+}

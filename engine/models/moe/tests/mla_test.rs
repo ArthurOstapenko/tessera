@@ -1,6 +1,6 @@
 use tessera_graph::{Op, Pairs, Role, Stage};
 use tessera_interp::{Store, Tensor, run, run_kept};
-use tessera_models_core::Stack;
+use tessera_models_core::shared::Stack;
 use tessera_models_moe::mla::{Config, Index, Moe, program, stepper};
 use tessera_testkit::{Noise, weights};
 
@@ -242,7 +242,8 @@ fn dfly_shards() {
 
 #[test]
 fn glm53_tp3_ragged() {
-    use tessera_graph::{MoeShard, Parts, PathSeg, Placement, shard_mode, verify};
+    use tessera_graph::{Parts, PathSeg, Placement, verify};
+    use tessera_graph_passes::{MoeShard, shard_mode};
     use tessera_models_moe::mla::RotatedMoe;
     let cfg = Config {
         stack: Stack::sized([154_880, 6_144, 2, 64, 256, 2_048], 1, 64),
@@ -296,7 +297,8 @@ fn glm53_tp3_ragged() {
 
 #[test]
 fn rotated_moe_gauge_taps() {
-    use tessera_graph::{MoeShard, Parts, PathSeg, shard_mode, verify};
+    use tessera_graph::{Parts, PathSeg, verify};
+    use tessera_graph_passes::{MoeShard, shard_mode};
     use tessera_models_moe::mla::RotatedMoe;
     let mut cfg = Config {
         stack: Stack::sized([32, 128, 2, 2, 16, 128], 1, 8),

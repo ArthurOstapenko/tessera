@@ -450,12 +450,31 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
     bool o_bf16 = mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16;
     bool s_bf16 = mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16;
     bool ar_bf16 = LOCAL_BF16 || (norm_flags & NORM_AR_BF16) != 0u;
+    bool plus_one = (norm_flags & NORM_PLUS_ONE) != 0u;
     u64 r_eb = r_bf16 ? 2ull : 4ull;
     u64 o_eb = o_bf16 ? 2ull : 4ull;
     u64 s_eb = s_bf16 ? 2ull : 4ull;
+    constexpr u32 STEP = 256u * 16u;
+    if (weight_p == 0ull) {
+        for (u32 row = blockIdx.x; row < rows; row += gridDim.x) {
+            const u8* resid = resid_p != 0ull
+                                  ? reinterpret_cast<const u8*>(resid_p) + u64(row) * width * r_eb
+                                  : nullptr;
+            u8* out = reinterpret_cast<u8*>(out_p) + u64(row) * width * o_eb;
+            bool r_al = resid != nullptr && (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
+            bool o_al = (reinterpret_cast<u64>(out) & 15ull) == 0ull;
+            u32 row_base = row * width;
+            for (u32 col = threadIdx.x << 4; col < width; col += STEP) {
+                float4 s[4];
+                add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, ar_bf16,
+                                            row_base, col, n, me, nr, s);
+                store_any16(out, col >> 4, o_bf16, o_al, s[0], s[1], s[2], s[3]);
+            }
+        }
+        return;
+    }
     bool w_al = (reinterpret_cast<u64>(weight) & 15ull) == 0ull;
     float eps = prim::from_bits(eps_bits);
-    constexpr u32 STEP = 256u * 16u;
     __shared__ float sm_red[8];
     for (u32 row = blockIdx.x; row < rows; row += gridDim.x) {
         const u8* resid = resid_p != 0ull
@@ -490,7 +509,8 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
             for (u32 iter = 0u; iter < 2u; iter++) {
                 u32 col = (iter * 256u + threadIdx.x) << 4;
                 if (col < width) {
-                    write_norm_16(cache[iter], weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
+                    write_norm_16(cache[iter], weight, w_bf16, w_al, inv, plus_one, out, o_bf16,
+                                  o_al, col);
                 }
             }
         } else {
@@ -511,7 +531,7 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
                     add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, ar_bf16,
                                                 row_base, col, n, me, nr, s);
                 }
-                write_norm_16(s, weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
+                write_norm_16(s, weight, w_bf16, w_al, inv, plus_one, out, o_bf16, o_al, col);
             }
         }
     }
@@ -520,8 +540,9 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
 // Residual add, optional save, and RMS norm over cached registers.
 template <typename Load16>
 TESSERA_FN void norm_row_cached(Load16&& load16, u64 resid_p, const u8* weight, u64 out_p,
-                                u64 save_p, u32 row, u32 width, float eps, bool w_bf16, bool w_al,
-                                bool r_bf16, bool o_bf16, bool s_bf16, float* sm_red) {
+                                u64 save_p, u32 row, u32 width, float eps, bool plus_one,
+                                bool w_bf16, bool w_al, bool r_bf16, bool o_bf16, bool s_bf16,
+                                float* sm_red) {
     u64 r_eb = r_bf16 ? 2ull : 4ull;
     u64 o_eb = o_bf16 ? 2ull : 4ull;
     u64 s_eb = s_bf16 ? 2ull : 4ull;
@@ -544,30 +565,33 @@ TESSERA_FN void norm_row_cached(Load16&& load16, u64 resid_p, const u8* weight, 
             if (resid != nullptr) {
                 float4 r0, r1, r2, r3;
                 load_any16(resid, col >> 4, r_bf16, r_al, r0, r1, r2, r3);
-                cache[iter][0] = prim::add4(a0, r0);
-                cache[iter][1] = prim::add4(a1, r1);
-                cache[iter][2] = prim::add4(a2, r2);
-                cache[iter][3] = prim::add4(a3, r3);
-            } else {
-                cache[iter][0] = a0;
-                cache[iter][1] = a1;
-                cache[iter][2] = a2;
-                cache[iter][3] = a3;
+                a0 = prim::add4(a0, r0);
+                a1 = prim::add4(a1, r1);
+                a2 = prim::add4(a2, r2);
+                a3 = prim::add4(a3, r3);
             }
+            if (weight == nullptr) {
+                store_any16(out, col >> 4, o_bf16, o_al, a0, a1, a2, a3);
+                continue;
+            }
+            cache[iter][0] = a0;
+            cache[iter][1] = a1;
+            cache[iter][2] = a2;
+            cache[iter][3] = a3;
             if (save != nullptr) {
-                store_any16(save, col >> 4, s_bf16, s_al, cache[iter][0], cache[iter][1],
-                            cache[iter][2], cache[iter][3]);
+                store_any16(save, col >> 4, s_bf16, s_al, a0, a1, a2, a3);
             }
-            sq += dot4_sq(cache[iter][0]) + dot4_sq(cache[iter][1]) +
-                  dot4_sq(cache[iter][2]) + dot4_sq(cache[iter][3]);
+            sq += dot4_sq(a0) + dot4_sq(a1) + dot4_sq(a2) + dot4_sq(a3);
         }
     }
+    if (weight == nullptr) return;
     float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
 #pragma unroll
     for (u32 iter = 0u; iter < 2u; iter++) {
         u32 col = (iter * 256u + threadIdx.x) << 4;
         if (col < width) {
-            write_norm_16(cache[iter], weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
+            write_norm_16(cache[iter], weight, w_bf16, w_al, inv, plus_one, out, o_bf16, o_al,
+                          col);
         }
     }
 }
@@ -576,14 +600,14 @@ TESSERA_FN void norm_row_cached(Load16&& load16, u64 resid_p, const u8* weight, 
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void norm_row_two(const u8* rp, bool is_me, bool ar_bf16, u64 resid_p,
                              const u8* weight, u64 out_p, u64 save_p, u32 row, u32 lr, u32 width,
-                             float eps, bool w_bf16, bool w_al, bool r_bf16, bool o_bf16,
-                             bool s_bf16, float* sm_red) {
+                             float eps, bool plus_one, bool w_bf16, bool w_al, bool r_bf16,
+                             bool o_bf16, bool s_bf16, float* sm_red) {
     u32 s_row = lr * width;
     auto load = [&](u32 col, float4& a0, float4& a1, float4& a2, float4& a3) {
         unpack_wire_16<W, LOCAL_BF16>(rp, s_row + col, is_me, ar_bf16, a0, a1, a2, a3);
     };
-    norm_row_cached(load, resid_p, weight, out_p, save_p, row, width, eps, w_bf16, w_al, r_bf16,
-                    o_bf16, s_bf16, sm_red);
+    norm_row_cached(load, resid_p, weight, out_p, save_p, row, width, eps, plus_one, w_bf16,
+                    w_al, r_bf16, o_bf16, s_bf16, sm_red);
 }
 
 // Sums 16 reduce-scatter elements across ranks with optional BF16 rounding.
@@ -655,6 +679,7 @@ TESSERA_FN void rs_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
     bool o_bf16 = mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16;
     bool s_bf16 = mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16;
     bool ar_bf16 = LOCAL_BF16 || (norm_flags & NORM_AR_BF16) != 0u;
+    bool plus_one = (norm_flags & NORM_PLUS_ONE) != 0u;
     bool w_al = (reinterpret_cast<u64>(weight) & 15ull) == 0ull;
     float eps = prim::from_bits(eps_bits);
     u64 slice_chunks = u64(len >> 10);
@@ -690,8 +715,8 @@ TESSERA_FN void rs_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
                 rs_sum_16<W, LOCAL_BF16>(own_rs, own_ptr, recv, par, row_off + col, me, nr,
                                          direct_self, ar_bf16, a0, a1, a2, a3);
             };
-            norm_row_cached(load, resid_p, weight, out_p, save_p, row, width, eps, w_bf16, w_al,
-                            r_bf16, o_bf16, s_bf16, sm_red);
+            norm_row_cached(load, resid_p, weight, out_p, save_p, row, width, eps, plus_one,
+                            w_bf16, w_al, r_bf16, o_bf16, s_bf16, sm_red);
         }
     }
     finish_seq(blocks, state, seq);
@@ -711,6 +736,7 @@ TESSERA_FN void finish_gather_add_norm(ctl* c, const u64* flag, u64* state, u32*
     bool o_bf16 = mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16;
     bool s_bf16 = mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16;
     bool ar_bf16 = LOCAL_BF16 || (norm_flags & NORM_AR_BF16) != 0u;
+    bool plus_one = (norm_flags & NORM_PLUS_ONE) != 0u;
     bool w_al = (reinterpret_cast<u64>(weight) & 15ull) == 0ull;
     float eps = prim::from_bits(eps_bits);
     u32 n_pieces = single_piece ? 1u : PIECES;
@@ -737,8 +763,8 @@ TESSERA_FN void finish_gather_add_norm(ctl* c, const u64* flag, u64* state, u32*
             for (u32 i = blockIdx.x - 1u; i < piece_rows; i += gridDim.x - 1u) {
                 u32 lr = pi * piece_rows + i;
                 norm_row_two<W, LOCAL_BF16>(send1, true, ar_bf16, resid_p, weight, out_p, save_p,
-                                            me * chunk_rows + lr, lr, width, eps, w_bf16, w_al,
-                                            r_bf16, o_bf16, s_bf16, sm_red);
+                                            me * chunk_rows + lr, lr, width, eps, plus_one,
+                                            w_bf16, w_al, r_bf16, o_bf16, s_bf16, sm_red);
             }
         }
         if (!wait_flags(c, flag, state, flag_of(seq1, p), me, nr, lanes, timeout)) return;
@@ -749,8 +775,8 @@ TESSERA_FN void finish_gather_add_norm(ctl* c, const u64* flag, u64* state, u32*
             bool is_me = (r == me);
             const u8* rp = is_me ? send1 : recv + recv_off(par1, r, nr);
             norm_row_two<W, LOCAL_BF16>(rp, is_me, ar_bf16, resid_p, weight, out_p, save_p,
-                                        r * chunk_rows + lr, lr, width, eps, w_bf16, w_al, r_bf16,
-                                        o_bf16, s_bf16, sm_red);
+                                        r * chunk_rows + lr, lr, width, eps, plus_one, w_bf16,
+                                        w_al, r_bf16, o_bf16, s_bf16, sm_red);
         }
     }
     finish_seq(blocks, state, seq1);

@@ -1,7 +1,7 @@
 //! Fused picked EXLR8 mix matmul over expert buckets.
 
+use tessera_device::io::x_accepts;
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
@@ -59,7 +59,7 @@ struct Site {
 fn site_at(tree: &Tree, at: T, bm: usize) -> Option<Site> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let book = parse_mix_form(site.form.name())?;
-    if !site.turned {
+    if !site.turned || site.post > 7 {
         return None;
     }
     let other = if site.has_extra() {

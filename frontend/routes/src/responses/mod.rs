@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock, mpsc};
 use stream::Meta;
 use tessera_chat::{FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
-use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice};
+use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice, ToolSpec};
 
 /// Error returned by a response store backend.
 pub type StoreError = Box<dyn Error + Send + Sync>;
@@ -186,33 +186,68 @@ impl Bagged for Create {
     }
 }
 
-/// Validates and extracts text parts from a content array.
-fn extract_parts(parts: &[Value], param: &'static str) -> Result<Vec<MessagePart>, Refusal> {
+enum ImageMode<'a> {
+    Reject,
+    Validate,
+    Decode(&'a mut Vec<Vec<u8>>),
+}
+
+/// Validates and extracts content parts and optional images.
+fn extract_parts(
+    parts: &[Value],
+    param: &'static str,
+    mut images: ImageMode<'_>,
+) -> Result<Vec<MessagePart>, Refusal> {
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
         let Some(obj) = part.as_object() else {
             return Err(bad("content part must be an object", param));
         };
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        let text = match kind {
-            "input_text" | "output_text" | "text" | "reasoning_text" | "summary_text" => obj
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("content part missing `text`", param))?,
-            "refusal" => obj
-                .get("refusal")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("refusal part missing `refusal`", param))?,
+        match kind {
+            "input_text" | "output_text" | "text" | "reasoning_text" | "summary_text" => {
+                let text = obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad("content part missing `text`", param))?;
+                out.push(MessagePart::Text {
+                    text: text.to_string(),
+                });
+            }
+            "refusal" => {
+                let text = obj
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad("refusal part missing `refusal`", param))?;
+                out.push(MessagePart::Text {
+                    text: text.to_string(),
+                });
+            }
+            "input_image" if !matches!(images, ImageMode::Reject) => {
+                let url = obj
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad("input_image part missing `image_url`", param))?;
+                if let Some(detail) = obj.get("detail")
+                    && !detail.is_null()
+                    && !detail.is_string()
+                {
+                    return Err(bad("input_image `detail` must be a string", param));
+                }
+                if let ImageMode::Decode(buf) = &mut images {
+                    let bytes = tessera_tasks::vision::decode_uri(url)
+                        .map_err(|e| bad(e.to_string(), param))?;
+                    buf.push(bytes);
+                }
+                out.push(MessagePart::ImageUrl {});
+            }
             _ => {
                 return Err(bad(
                     format!("unsupported content part type `{kind}`"),
                     param,
                 ));
             }
-        };
-        out.push(MessagePart::Text {
-            text: text.to_string(),
-        });
+        }
     }
     Ok(out)
 }
@@ -220,7 +255,7 @@ fn extract_parts(parts: &[Value], param: &'static str) -> Result<Vec<MessagePart
 /// Validates and joins plain text from content parts.
 fn part_text(parts: &[Value], param: &'static str) -> Result<String, Refusal> {
     let mut out = String::new();
-    for part in extract_parts(parts, param)? {
+    for part in extract_parts(parts, param, ImageMode::Reject)? {
         if let MessagePart::Text { text } = part {
             out.push_str(&text);
         }
@@ -246,7 +281,7 @@ fn norm_message(mut obj: Map<String, Value>) -> Result<Value, Refusal> {
     let content = match obj.get("content") {
         Some(Value::String(s)) => json!([{"type": part_kind, "text": s}]),
         Some(Value::Array(parts)) => {
-            let _ = part_text(parts, "input")?;
+            let _ = extract_parts(parts, "input", ImageMode::Validate)?;
             Value::Array(parts.clone())
         }
         _ => return Err(bad("message content must be string or array", "input")),
@@ -296,7 +331,7 @@ fn norm_item(item: Value) -> Result<Value, Refusal> {
             match obj.get("output") {
                 Some(Value::String(_)) => {}
                 Some(Value::Array(parts)) => {
-                    let _ = part_text(parts, "input")?;
+                    let _ = extract_parts(parts, "input", ImageMode::Validate)?;
                 }
                 _ => return Err(bad("function_call_output missing `output`", "input")),
             }
@@ -414,17 +449,25 @@ impl Pending {
 }
 
 /// Extracts string or content-part items from `val`.
-fn value_content(val: Option<&Value>) -> Result<PartContent, Refusal> {
+fn value_content(val: Option<&Value>, images: &mut Vec<Vec<u8>>) -> Result<PartContent, Refusal> {
     match val {
         Some(Value::String(s)) => Ok(PartContent::Text(s.clone())),
-        Some(Value::Array(parts)) => Ok(PartContent::Parts(extract_parts(parts, "input")?)),
+        Some(Value::Array(parts)) => Ok(PartContent::Parts(extract_parts(
+            parts,
+            "input",
+            ImageMode::Decode(images),
+        )?)),
         _ => Ok(PartContent::Text(String::new())),
     }
 }
 
 /// Converts instructions and OpenAI items into template messages.
-fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Message>, Refusal> {
+fn to_messages(
+    instructions: Option<&str>,
+    items: &[Value],
+) -> Result<(Vec<Message>, Vec<Vec<u8>>), Refusal> {
     let mut out = Vec::new();
+    let mut images = Vec::new();
     if let Some(sys) = instructions
         && !sys.is_empty()
     {
@@ -454,7 +497,7 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             }
             "message" => {
                 let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-                let body = value_content(obj.get("content"))?;
+                let body = value_content(obj.get("content"), &mut images)?;
                 if role == "assistant" {
                     if !pending.calls.is_empty() {
                         pending.flush(&mut out);
@@ -484,7 +527,7 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             "function_call_output" => {
                 pending.flush(&mut out);
                 let call_id = str_field(obj, "call_id");
-                let base = match value_content(obj.get("output"))? {
+                let base = match value_content(obj.get("output"), &mut images)? {
                     PartContent::Text(s) => Message::text("tool", s),
                     PartContent::Parts(p) => Message::parts("tool", p),
                 };
@@ -497,7 +540,7 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
         }
     }
     pending.flush(&mut out);
-    Ok(out)
+    Ok((out, images))
 }
 
 #[derive(Default)]
@@ -505,6 +548,7 @@ struct ParsedTools {
     template: Vec<Value>,
     echoed: Vec<Value>,
     names: Vec<String>,
+    specs: Vec<ToolSpec>,
 }
 
 /// Hosted built-in Responses tools skipped by local servers.
@@ -551,13 +595,18 @@ fn push_function_tool(tool: ToolDef, out: &mut ParsedTools) -> Result<(), Refusa
         func.insert("description".into(), Value::String(desc.clone()));
         wire_tool.insert("description".into(), Value::String(desc));
     }
-    if let Some(params) = tool.parameters {
+    if let Some(params) = &tool.parameters {
         func.insert("parameters".into(), params.clone());
-        wire_tool.insert("parameters".into(), params);
+        wire_tool.insert("parameters".into(), params.clone());
     }
     if let Some(strict) = tool.strict {
         wire_tool.insert("strict".into(), Value::Bool(strict));
     }
+    out.specs.push(ToolSpec {
+        name: name.clone(),
+        parameters: tool.parameters,
+        strict: tool.strict.unwrap_or(false),
+    });
     out.template
         .push(json!({"type": "function", "function": Value::Object(func)}));
     out.echoed.push(Value::Object(wire_tool));
@@ -682,10 +731,10 @@ struct Started {
 fn start(
     model: &Model,
     store: Arc<dyn ResponseStore>,
-    body: &[u8],
+    request: &Request,
     (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
-    let req: Create = wire::parse(model, body)?;
+    let (req, echoed): (Create, _) = wire::parse_llm(model, request)?;
     if req.background == Some(true) {
         return Err(bad("`background` mode is not supported", "background"));
     }
@@ -754,7 +803,7 @@ fn start(
     let guided = format.is_some();
     crate::unframe_guided(guided, &mut parser, &mut think, &mut effort);
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());
-    let mut msgs = to_messages(req.instructions.as_deref(), &input_items)?;
+    let (mut msgs, images) = to_messages(req.instructions.as_deref(), &input_items)?;
     if let Some(recall) = &model.recall {
         recall.augment_messages(&mut msgs);
     }
@@ -764,9 +813,10 @@ fn start(
         reasoning_effort: effort,
         tools: active_tools,
     };
-    let mut rendered = chat
-        .render_options(&msgs, &options)
+    let (mut rendered, order) = chat
+        .render_multimodal(&msgs, &options)
         .map_err(|e| bad(e.to_string(), "input"))?;
+    let images = crate::reorder_images(images, &order).map_err(|e| bad(e, "input"))?;
     let off = think == Some(false) && tool_choice == ToolChoice::Auto;
     let off = (off, !active_tools.is_empty() && !guided);
     let thinking_budget =
@@ -777,11 +827,14 @@ fn start(
         .tokens
         .encode_chat(&rendered)
         .map_err(|e| bad(e.to_string(), "input"))?;
+    let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
+        .map_err(|e| bad(e.to_string(), "input"))?;
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "input"));
     }
     let limit = req.max_output_tokens;
     let max_tokens = budget(model, prompt.len(), limit, "max_output_tokens")?;
+    let parallel_tools = req.parallel_tool_calls.unwrap_or(true);
     let params = Params {
         max_tokens,
         format,
@@ -790,6 +843,8 @@ fn start(
         starts_thinking: thinking,
         starts_content: content,
         tool_choice: guide_choice,
+        tools: if allow_tools { tools.specs } else { Vec::new() },
+        parallel_tool_calls: parallel_tools,
         thinking_budget,
         cancel: Some(cancel.clone()),
         ..Params::default()
@@ -801,7 +856,7 @@ fn start(
     let (each, meter) =
         crate::watch_steps(&id, "/v1/responses", &model.info.name, input_tokens, each);
     generator
-        .generate(prompt, params, Box::new(each))
+        .generate_visual(prompt, visual, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => bad(why.0.clone(), why.1),
             None => refuse(503, e.to_string(), None),
@@ -810,11 +865,11 @@ fn start(
     let meta = Meta {
         id,
         created_at: wire::now(),
-        model: model.info.name.clone(),
+        model: echoed,
         instructions: req.instructions,
         previous_response_id: req.previous_response_id,
         max_output_tokens: req.max_output_tokens,
-        parallel_tool_calls: req.parallel_tool_calls.unwrap_or(true),
+        parallel_tool_calls: parallel_tools,
         reasoning: json!({"effort": effort, "summary": summary}),
         store_flag: req.store.unwrap_or(true),
         temperature: sampling.temperature,
@@ -834,7 +889,7 @@ fn start(
         tools_on: !active_tools.is_empty(),
         thinking,
         content,
-        parallel_tools: req.parallel_tool_calls.unwrap_or(true),
+        parallel_tools,
         tool_choice,
         allowed_tools: tools.names,
         forced_prefix,
@@ -883,7 +938,7 @@ fn route_stored(store: &dyn ResponseStore, method: &str, path: &str) -> Option<R
 pub(crate) fn create(slot: &Slot, store: Arc<dyn ResponseStore>, request: &Request) -> Response {
     let cancel = request.peer.cancel();
     let started = with_model(slot, |m| {
-        start(m, store, &request.body, (ask(m, request)?, cancel))
+        start(m, store, request, (ask(m, request)?, cancel))
     });
     match started {
         Ok(s) => s.respond(&request.peer),

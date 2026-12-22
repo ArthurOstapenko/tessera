@@ -1,18 +1,14 @@
 //! Seconds spent per kernel or phase, summed over launches.
 
-pub mod check;
-pub mod marks;
-#[cfg(test)]
-mod marks_test;
-#[cfg(test)]
-mod profile_test;
+tessera_automod::dir!("src", skip = ["tally", "watch"]);
+mod tally;
+mod watch;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use tessera_engine_comm::{Reader, Writer};
 use tessera_gpukit::device::KernelAttrs;
-use tessera_lower::Step;
 use tessera_lower::kernels::{GatherRows, ReduceScatter};
+use tessera_lower::{Reader, Step, Writer};
 
 /// Rows past this many print as one "other" row.
 const SHOWN: usize = 40;
@@ -64,7 +60,7 @@ pub fn format_bytes(bytes: u32) -> String {
 }
 
 /// One-line summary of compiled kernel attributes.
-pub fn format_attrs(a: KernelAttrs) -> String {
+pub(crate) fn format_attrs(a: KernelAttrs) -> String {
     let spill = if a.local_bytes > 0 { " SPILL" } else { "" };
     format!(
         "regs={} smem={} lmem={} ctas/sm={}{spill}",

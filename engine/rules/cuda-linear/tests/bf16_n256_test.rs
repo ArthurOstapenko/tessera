@@ -10,7 +10,7 @@ use tessera_graph::{DType, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
-use tessera_rule_cases::testing::{cuda::*, names};
+use tessera_rule_cases::testing::{cuda::*, names, picked::act_in};
 use tessera_testkit::Noise;
 
 const N256: &str = "cuda_mm_bf16_n256";
@@ -35,13 +35,6 @@ fn pins_bf(act: &'static dyn Stored, out: &'static dyn Stored) -> Pins {
         .outputs(out)
 }
 
-fn bf_dev(plat: Platform, pins: Pins, compute: Compute) -> Device {
-    Device::guess(&Settings::default())
-        .on(plat)
-        .pinned(pins)
-        .with_compute(compute)
-}
-
 /// Lowers `n=256, k=8192` with `epi` at 2048 rows.
 fn low_2048(epi: Epi, dt: DType, dev: &Device) -> Plan {
     lower(&bf_graph(256, 8192, epi, dt), 0, &[(Rows, 2048)], dev).expect("lower 2048")
@@ -49,9 +42,7 @@ fn low_2048(epi: Epi, dt: DType, dev: &Device) -> Plan {
 
 fn check_selection() {
     let sk_cases = [
-        (2048u64, 256u64, 8192u64, 3usize),
-        (1536, 256, 8192, 4),
-        (512, 256, 8192, 12),
+        2048u64, 256, 8192, 3, 1536, 256, 8192, 4, 512, 256, 8192, 12,
     ];
     let configs = [
         (F32_FORM, DType::F32, Compute::Bf16, true),
@@ -59,13 +50,14 @@ fn check_selection() {
         (BF16_FORM, DType::Bf16, Compute::Exact, false),
     ];
     for (act, dt, compute, allow_epi) in configs {
-        let dev = bf_dev(gb10(), pins_bf(act, act), compute);
+        let dev = dev_on(gb10(), pins_bf(act, act), compute);
         let epis: &[Epi] = if allow_epi {
             &[Epi::Plain, Epi::Sigmoid, Epi::Add]
         } else {
             &[Epi::Plain]
         };
-        for &(m, n, k, want_ks) in &sk_cases {
+        for c in sk_cases.chunks(4) {
+            let (m, n, k, want_ks) = (c[0], c[1], c[2], c[3] as usize);
             for &epi in epis {
                 let g = bf_graph(n, k, epi, dt);
                 let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("lower sk");
@@ -103,7 +95,7 @@ fn check_selection() {
 
 fn check_guards() {
     let bf = || pins_bf(BF16_FORM, BF16_FORM);
-    let sm90 = bf_dev(
+    let sm90 = dev_on(
         cuda_plat("sm_90", "NVIDIA H100", 227 * 1024),
         bf(),
         Compute::Bf16,
@@ -116,7 +108,7 @@ fn check_guards() {
         row.fp16_tile = None;
     }
     for unsupported in [small_smem, no_fp16] {
-        let dev_bad = bf_dev(unsupported, bf(), Compute::Bf16).favoring(N256);
+        let dev_bad = dev_on(unsupported, bf(), Compute::Bf16).favoring(N256);
         assert!(avoids(&low_2048(Epi::Plain, DType::Bf16, &dev_bad), N256));
     }
     // Compute::Exact rejects F32 activation (device-wide and scoped).
@@ -125,7 +117,7 @@ fn check_guards() {
     let scoped = Device::guess(&Settings::default())
         .on(gb10())
         .with(&exact_layer0(f32_pins.clone()));
-    for dev in [bf_dev(gb10(), f32_pins, Compute::Exact), scoped] {
+    for dev in [dev_on(gb10(), f32_pins, Compute::Exact), scoped] {
         let p = lower(&g_f32, 0, &[(Rows, 2048)], &dev.favoring(N256)).expect("exact lowers");
         assert!(avoids(&p, N256));
     }
@@ -135,7 +127,7 @@ fn check_guards() {
         (mid.clone(), Epi::Add, DType::Bf16),
         (mid.site(Site::Matmul, F32_FORM), Epi::SigMul, DType::F32),
     ] {
-        let dev = bf_dev(gb10(), pins, Compute::Bf16).favoring(N256);
+        let dev = dev_on(gb10(), pins, Compute::Bf16).favoring(N256);
         let p = low_2048(epi, dt, &dev);
         assert!(p.steps.len() > 2, "{epi:?} must not fuse bf16 mid");
     }
@@ -145,15 +137,11 @@ type ParitySpec = (usize, usize, usize, Epi, bool, &'static [&'static str]);
 
 fn run_parity_case(settings: &Settings, spec: ParitySpec) {
     let (m, n, k, epi, x_bf16, want_entries) = spec;
-    let dt = if x_bf16 { DType::Bf16 } else { DType::F32 };
-    let compute = if x_bf16 {
-        Compute::Exact
-    } else {
-        Compute::Bf16
-    };
-    let x_form = if x_bf16 { BF16_FORM } else { F32_FORM };
+    let (x_form, dt) = act_form(x_bf16);
+    let compute = [Compute::Bf16, Compute::Exact][usize::from(x_bf16)];
+    let pins = pins_bf(x_form, F32_FORM);
     let dev = Device::guess(settings)
-        .pinned(pins_bf(x_form, F32_FORM))
+        .pinned(pins)
         .with_compute(compute)
         .favoring(N256);
     let g = bf_graph(n as u64, k as u64, epi, dt);
@@ -183,7 +171,7 @@ fn bf16_n256_lowering() {
     check_guards();
     let mut rtx3090 = cuda_plat("sm_86", "NVIDIA GeForce RTX 3090", 99 * 1024);
     (rtx3090.units, rtx3090.bandwidth) = (82, 936e9);
-    let dev = bf_dev(rtx3090, pins_bf(F32_FORM, F32_FORM), Compute::Bf16);
+    let dev = dev_on(rtx3090, pins_bf(F32_FORM, F32_FORM), Compute::Bf16);
     let plan = low_2048(Epi::Plain, DType::F32, &dev);
     assert_eq!(step_entry(&plan.steps[0]), "cuda_bf16_n256_sk");
     assert_eq!(
@@ -233,13 +221,37 @@ fn bf16_knobs() {
     };
     assert!(!has(64, 256, &[]) && has(64, 256, &["min_rows=64"]));
     assert!(has(260, 128, &["min_n=128"]) && !has(260, 256, &["max_n_tile=192"]));
-    let d_bf = bf_dev(gb10(), pins_bf(BF16_FORM, BF16_FORM), Compute::Bf16);
+    let d_bf = dev_on(gb10(), pins_bf(BF16_FORM, BF16_FORM), Compute::Bf16);
     let g_8k = bf_graph(256, 6144, Epi::Plain, DType::Bf16);
     let p_8k = lower(&g_8k, 0, &[(Rows, 8192)], &d_bf).unwrap();
     assert_eq!(step_entry(&p_8k.steps[0]), "tessera_mm_bf128");
     let d_ov = with_knobs(d_bf, N256, &["bf16_max_rows=8192"]);
     let p_ov = lower(&g_8k, 0, &[(Rows, 8192)], &d_ov).unwrap();
     assert_eq!(names(&p_ov), vec![N256]);
+    let mx8 = tessera_lower::form::named("mxint8").expect("mxint8 form");
+    let d_mx8 = dev_on(
+        gb10(),
+        Pins::default()
+            .pin("w", mx8)
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM),
+        Compute::Bf16,
+    )
+    .favoring(N256);
+    let p_mx8 = lower(
+        &bf_graph(256, 2048, Epi::Plain, DType::Bf16),
+        0,
+        &[(Rows, 2048)],
+        &d_mx8,
+    )
+    .expect("lower mxint8 2-stage");
+    let step = p_mx8
+        .steps
+        .iter()
+        .find(|s| s.kernel.name().starts_with(N256))
+        .expect("bf16_n256 step");
+    assert_eq!(step.kernel.needs().dynamic_shared, 43_008);
+    assert!(step.kernel.needs().dynamic_shared <= 49_152);
 }
 
 #[test]
@@ -250,17 +262,13 @@ fn bf16_n256_cuda_parity() {
     let supports_n256 =
         platform.fp16_tile().is_some() && platform.limits.dynamic_group_bytes >= 73_728;
     if !supports_n256 {
+        let pins = pins_bf(F32_FORM, F32_FORM);
         let dev = Device::guess(&settings)
-            .pinned(pins_bf(F32_FORM, F32_FORM))
-            .with_compute(Compute::Bf16)
-            .favoring(N256);
-        let plan = lower(
-            &bf_graph(256, 96, Epi::Plain, DType::F32),
-            0,
-            &[(Rows, 260)],
-            &dev,
-        )
-        .expect("fallback lowers on unsupported CUDA GPU");
+            .pinned(pins)
+            .with_compute(Compute::Bf16);
+        let g = bf_graph(256, 96, Epi::Plain, DType::F32);
+        let plan = lower(&g, 0, &[(Rows, 260)], &dev.favoring(N256))
+            .expect("fallback lowers on unsupported CUDA GPU");
         assert!(
             plan.steps
                 .iter()
@@ -293,4 +301,33 @@ fn bf16_n256_cuda_parity() {
             run_parity_case(&settings, (260, n, k, epi, x_bf16, want));
         }
     }
+    let mx8 = tessera_lower::form::named("mxint8").expect("mxint8 form");
+    let dev_mx8 = Device::guess(&settings)
+        .pinned(
+            Pins::default()
+                .pin("w", mx8)
+                .activations(BF16_FORM)
+                .outputs(F32_FORM),
+        )
+        .with_compute(Compute::Exact)
+        .favoring(N256);
+    let g_mx8 = bf_graph(256, 512, Epi::Plain, DType::Bf16);
+    let plan_mx8 = lower(&g_mx8, 0, &[(Rows, 260)], &dev_mx8).expect("lower mxint8 parity");
+    assert_eq!(plan_mx8.steps[0].kernel.needs().dynamic_shared, 43_008);
+    let mut rng = Noise(9101);
+    let w_mx8 = rand_tensor(&mut rng, vec![256, 512], 0.25, mx8);
+    let x_raw: Vec<f32> = (0..260 * 512).map(|_| rng.draw() * 0.5).collect();
+    let x_ref = Tensor::f32(vec![260, 512], BF16_FORM.roundtrip(&x_raw));
+    let want = ref_out(
+        &bf_graph(256, 512, Epi::Plain, DType::F32),
+        std::slice::from_ref(&w_mx8),
+        &[x_ref],
+    );
+    let got = gpu_out(
+        plan_mx8,
+        &settings,
+        &[&w_mx8],
+        &[act_in(vec![260, 512], &x_raw, true)],
+    );
+    assert_close(&want, &got, 0.9999, 1e-2, "mxint8 2-stage");
 }

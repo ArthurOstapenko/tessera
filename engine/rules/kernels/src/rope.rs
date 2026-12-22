@@ -10,8 +10,10 @@ use tessera_lower::{
     load_key, sites,
 };
 
+mod phase;
 mod slice;
 
+use phase::{rope_angle, rope_angle_inline};
 use slice::{SliceRope, fused_slice};
 
 tessera_lower::knob_table! {
@@ -67,32 +69,6 @@ fn rope<const ADJACENT: bool>(
     let x1 = x[at + b as u64];
     x[at + a as u64] = x0 * c - x1 * sn;
     x[at + b as u64] = x0 * sn + x1 * c;
-}
-
-/// Cody-Waite phase of `pos * turn` mod 2pi, `pos` under 2^24.
-#[kernel]
-fn rope_phase(pos: u32, turn: f32) -> f32 {
-    let pf = pos as f32;
-    let ph = f32::from_bits(pf.to_bits() & 0xffff_f000);
-    let th = f32::from_bits(turn.to_bits() & 0xffff_f000);
-    let p_hi = pf * turn;
-    let p_lo = (((ph * th - p_hi) + ph * (turn - th)) + (pf - ph) * th) + (pf - ph) * (turn - th);
-    let k = ((p_hi * 0.159_154_94_f32 + 0.5f32) as u32) as f32;
-    let kh = f32::from_bits(k.to_bits() & 0xffff_f000);
-    let r = (p_hi - kh * 6.283_203_125_f32) - (k - kh) * 6.283_203_125_f32 + p_lo;
-    (r + kh * 1.781_433_8e-5_f32) + (k - kh) * 1.781_433_8e-5_f32 + k * 3.482_206_5e-9_f32
-}
-
-/// `pair`'s angle at `pos`: mod 2pi, else the f32 product.
-#[kernel]
-fn rope_angle(pos: u32, pair: u32, width: u32, theta: f32, reduce: bool) -> f32 {
-    let turn = 1.0f32 / pow(theta, (2 * pair) as f32 / width as f32);
-    let product = pos as f32 * turn;
-    if reduce {
-        rope_phase(pos, turn)
-    } else {
-        product
-    }
 }
 
 /// One thread per position and pair: its cosine and sine.
@@ -254,6 +230,7 @@ fn norm_rope<const ADJACENT: bool>(
     heads: u32,
     width: u32,
     eps: f32,
+    scale: f32,
     src_stride: u32,
     col_off: u32,
     #[build] lanes: u32,
@@ -316,6 +293,8 @@ fn norm_rope<const ADJACENT: bool>(
                     y0 = y0 * w[a as u64];
                     y1 = y1 * w[b as u64];
                 }
+                y0 = y0 * scale;
+                y1 = y1 * scale;
                 let c = freqs[f_at + (2 * p) as u64];
                 let sn = freqs[f_at + (2 * p + 1) as u64];
                 out[at + a as u64] = y0 * c - y1 * sn;
@@ -332,6 +311,8 @@ fn norm_rope<const ADJACENT: bool>(
                 y0 = y0 * w[a as u64];
                 y1 = y1 * w[b as u64];
             }
+            y0 = y0 * scale;
+            y1 = y1 * scale;
             let c = freqs[f_at + (2 * p) as u64];
             let sn = freqs[f_at + (2 * p + 1) as u64];
             out[at + a as u64] = y0 * c - y1 * sn;
@@ -362,6 +343,7 @@ pub(crate) struct NormRope {
     pub heads: usize,
     pub width: usize,
     pub eps: f32,
+    pub scale: f32,
     pub adjacent: bool,
     pub weighted: bool,
     /// Source row stride and column offset, in elements.
@@ -422,12 +404,14 @@ fn fused_launch(
     wide: bool,
     [positions, heads, width, lanes, src_stride, col_off]: [usize; 6],
     eps: f32,
+    scale: f32,
 ) -> Vec<Launch> {
     let scalar = |name: &str| match name {
         "positions" => positions.arg(),
         "heads" => heads.arg(),
         "width" => width.arg(),
         "eps" => eps.arg(),
+        "scale" => scale.arg(),
         "src_stride" => src_stride.arg(),
         "col_off" => col_off.arg(),
         other => panic!("norm_rope has no field `{other}`"),
@@ -439,7 +423,7 @@ fn fused_launch(
 fn norm_rope_launch(k: &NormRope, step: &Step) -> Vec<Launch> {
     let (h, w) = (k.heads, k.width);
     let sizes = [k.positions, h, w, k.lanes, k.src_stride, k.col_off];
-    fused_launch(&norm_rope_body(k), step, false, sizes, k.eps)
+    fused_launch(&norm_rope_body(k), step, false, sizes, k.eps, k.scale)
 }
 
 fn norm_rope_source(k: &NormRope) -> Source {
@@ -458,7 +442,7 @@ fn norm_rope_source(k: &NormRope) -> Source {
         forms.push(k.w_form.name());
     }
     forms.push(k.out_form.name());
-    let entry = plan_entry(&format!("{base}{tag}"), &forms);
+    let entry = plan_entry(&format!("{base}{tag}_v2"), &forms);
     Source::named(body, entry)
 }
 
@@ -508,6 +492,7 @@ fn norm_rope4(
     positions: u32,
     heads: u32,
     eps: f32,
+    scale: f32,
     #[build] lanes: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
@@ -536,6 +521,10 @@ fn norm_rope4(
         y2 *= g.z;
         y3 *= g.w;
     }
+    y0 *= scale;
+    y1 *= scale;
+    y2 *= scale;
+    y3 *= scale;
     let p0 = shfl_xor(y0, 16);
     let p1 = shfl_xor(y1, 16);
     let p2 = shfl_xor(y2, 16);
@@ -574,6 +563,7 @@ pub(crate) struct NormRope4 {
     pub positions: usize,
     pub heads: usize,
     pub eps: f32,
+    pub scale: f32,
     pub weighted: bool,
     pub x_form: &'static dyn Stored,
     pub w_form: &'static dyn Stored,
@@ -589,7 +579,7 @@ fn norm_rope4_body(k: &NormRope4) -> tessera_codegen::ir::Body {
 
 fn norm_rope4_launch(k: &NormRope4, step: &Step) -> Vec<Launch> {
     let sizes = [k.positions, k.heads, 128, LANES, k.heads * 128, 0];
-    fused_launch(&norm_rope4_body(k), step, true, sizes, k.eps)
+    fused_launch(&norm_rope4_body(k), step, true, sizes, k.eps, k.scale)
 }
 
 fn norm_rope4_source(k: &NormRope4) -> Source {
@@ -599,7 +589,7 @@ fn norm_rope4_source(k: &NormRope4) -> Source {
     if k.weighted {
         forms.push(k.w_form.name());
     }
-    let entry = plan_entry(base, &forms);
+    let entry = plan_entry(&format!("{base}_v2"), &forms);
     Source::named(body, entry)
 }
 
@@ -621,6 +611,19 @@ fn norm_rope4_load(k: &NormRope4, _: usize) -> Option<Load> {
         flight: k.x_form.bytes(4) as f64 + 32.0,
         ..Load::default()
     })
+}
+
+/// Unshared RMS norm feeding `x`, with optional finite scale.
+fn fused_norm_scaled(tree: &Tree, x: T, width: usize) -> Option<(T, Option<T>, f32, f32)> {
+    if tree.root(x) {
+        return None;
+    }
+    let (inner, scale) = match tree.node(x).term {
+        Term::Stage(Stage::Scale(s)) if s.is_finite() => (tree.node(x).args[0], s),
+        _ => (x, 1.0),
+    };
+    let (src, weight, eps) = fused_norm(tree, inner, width)?;
+    Some((src, weight, eps, scale))
 }
 
 /// Unshared RMS norm feeding `x`, if its row width matches.
@@ -660,7 +663,7 @@ fn push_fused(
     len: usize,
     drafts: &mut Vec<Draft>,
 ) {
-    if let Some((normed, weight, eps)) = fused_norm(tree, x, rope.width) {
+    if let Some((normed, weight, eps, scale)) = fused_norm_scaled(tree, x, rope.width) {
         let w_form = weight.map_or(F32_FORM, |w| plain(tree.node(w).form));
         let out_form = writable(tree.node(at).form);
         let normed_form = plain(tree.node(normed).form);
@@ -687,6 +690,7 @@ fn push_fused(
                 positions: rope.positions,
                 heads: rope.heads,
                 eps,
+                scale,
                 weighted: weight.is_some(),
                 x_form,
                 w_form,
@@ -699,6 +703,7 @@ fn push_fused(
                 heads: rope.heads,
                 width: rope.width,
                 eps,
+                scale,
                 adjacent: rope.adjacent,
                 weighted: weight.is_some(),
                 src_stride,

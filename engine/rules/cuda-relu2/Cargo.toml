@@ -4,26 +4,28 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "CUDA MoE kernels: fused ReLU^2 trellis and grouped MXFP4"
+description = "CUDA MoE kernels: fused ReLU^2 trellis and picked MXFP4"
 
 [dependencies]
+tessera-automod = { workspace = true }
+tessera-cuda-int8 = { workspace = true }
 tessera-cuda-linear = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
 tessera-cuda-trellis-a8 = { workspace = true }
 tessera-cuda-trellis-moe = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-cuda-ds41 = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-gpukit = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-hca = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-rules = { workspace = true }

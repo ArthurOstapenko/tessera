@@ -44,7 +44,7 @@ pub fn sums_ranks(op: &Op) -> bool {
     let sums = |s: &Stage| {
         matches!(
             s,
-            Stage::AllReduce | Stage::ReduceScatter | Stage::GatherRows
+            Stage::AllReduce | Stage::AllGather | Stage::ReduceScatter | Stage::GatherRows
         )
     };
     matches!(op, Op::Row(r) if r.0.iter().any(sums))

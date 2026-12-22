@@ -14,10 +14,10 @@ use tessera_engine_hooks::sample::{
 };
 use tessera_engine_hooks::{
     Error, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prompt_tail_split,
-    split_len,
+    split_len, yoco_tail_split,
 };
-use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
+use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_core::spec_len::LoadDepth;
 
@@ -60,6 +60,7 @@ pub struct RoundEnd<'r, J> {
     pub rows: usize,
     pub started: Instant,
     pub verify_ms: f64,
+    pub verify_cold: bool,
     pub jobs: Vec<J>,
     pub taps: &'r mut TapsBuf,
     pub host: Host,
@@ -187,12 +188,18 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         host: &mut Host,
     ) -> Res<Option<Self::Job>>;
     /// Prepares optional overlapped side-lane work before verify.
-    fn prep_overlap(_r: &mut Round<'a, Self>, _rows: &[Row]) -> Res<bool> {
+    fn prep_overlap(_r: &mut Round<'a, Self>, _spans: &[(usize, usize)]) -> Res<bool> {
         Ok(false)
     }
     /// Queues overlapped side-lane work once target taps complete.
-    fn on_taps(_draft: &mut Self, _addr: u64) -> Res<()> {
+    fn on_taps(_draft: &mut Self, _addr: u64, _elem_bytes: usize) -> Res<()> {
         Ok(())
+    }
+    /// Captures overlap launch status after target verify completes.
+    fn after_verify_step(_draft: &mut Self) {}
+    /// Monotonic count of cold events on the drafter runner.
+    fn draft_cold(_r: &Round<'a, Self>) -> u64 {
+        0
     }
     /// Cuts suffix drafts. True on any cut.
     fn trim(_r: &mut Round<'a, Self>) -> bool {
@@ -290,56 +297,6 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     }
 }
 
-/// Largest `row_bucket` at or below `x`, or `0` below `256`.
-fn prev_row_bucket(x: usize) -> usize {
-    if x < 256 {
-        return 0;
-    }
-    if x <= tessera_engine_settings::FAST_MAX_ROWS {
-        return (x / 256) * 256;
-    }
-    let p = x.next_power_of_two();
-    if x == p {
-        return p;
-    }
-    let mid = p - (p >> 2);
-    if x >= mid { mid } else { p >> 1 }
-}
-
-/// Splits a YOCO prompt before its tail when buckets shrink.
-pub(super) fn yoco_tail_split(
-    n: usize,
-    start: usize,
-    pos: usize,
-    (chunk, yoco, exact): (usize, usize, usize),
-) -> usize {
-    const LAUNCH_MARGIN: usize = 1536;
-    let cut = n.saturating_sub(yoco);
-    let rem = n.saturating_sub(pos);
-    let len = rem.min(chunk);
-    if yoco > 0 && cut > pos && pos + len > cut {
-        let early = cut - pos;
-        let b = tessera_engine_hooks::row_bucket;
-        let mut best = (2 * b(len), 0usize);
-        let c_exact = b(early) + 2 * b(yoco) + LAUNCH_MARGIN;
-        if c_exact < best.0 {
-            best = (c_exact, yoco);
-        }
-        let ef = prev_row_bucket(early);
-        if ef > 0 && ef < early && rem - ef <= chunk {
-            let tail = rem - ef;
-            let c_floor = b(ef) + 2 * b(tail) + LAUNCH_MARGIN;
-            if c_floor <= best.0 && c_floor < 2 * b(len) {
-                best = (c_floor, tail);
-            }
-        }
-        if best.1 > 0 {
-            return best.1;
-        }
-    }
-    prompt_tail_split(n, start, exact)
-}
-
 impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Pairs a multi-slot tapped target with `drafter`.
     pub fn new(target: &'a mut dyn Hooks, drafter: D::Drafter) -> Result<Self, Error> {
@@ -406,11 +363,26 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         let chunk = self.core.prefill_cap(!self.active.is_empty());
         let split_cfg = (chunk, yoco_pad, tail);
         let target = &*self.core.target;
+        let kv_page = (target.stateful() && target.has_kv_store())
+            .then(|| target.lanes().map(|l| l.page))
+            .flatten()
+            .unwrap_or(0);
+        let split_for = |n: usize, start_pos: usize, pos: usize| {
+            let base = yoco_tail_split(n, start_pos, pos, split_cfg);
+            if kv_page > 0 && n > kv_page {
+                let last_page = (n.saturating_sub(1) / kv_page) * kv_page;
+                let aligned = n - last_page;
+                if pos < last_page && (base == 0 || aligned < base) {
+                    return aligned;
+                }
+            }
+            base
+        };
         let (rows, packed) = pack_prefill_capped(
             &mut self.prefilling,
             chunk,
             |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
-            |s| yoco_tail_split(s.request.tokens.len(), s.start_pos, s.pos, split_cfg),
+            |s| split_for(s.request.tokens.len(), s.start_pos, s.pos),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
         );
@@ -583,11 +555,12 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 Err(e) => return Err(e),
             }
         };
-        let armed = self.core.target.runner().supports_overlap() && D::prep_overlap(self, &rows)?;
+        let armed = self.core.target.runner().supports_overlap() && D::prep_overlap(self, &spans)?;
+        let cold0 = (self.core.target.runner().cold_events(), D::draft_cold(self));
         let started = Instant::now();
         let step = if armed {
             let draft = &mut self.draft;
-            let mut cb = |addr| D::on_taps(draft, addr);
+            let mut cb = |addr, elem| D::on_taps(draft, addr, elem);
             self.core
                 .target
                 .verify_rows_on_taps(&rows, &picks, Some(&mut cb))
@@ -595,6 +568,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             self.core.target.step_verify_rows(&rows, &picks)
         };
         let (mut out, mut raw_taps) = sync_adopt(self.core.target, step)?;
+        D::after_verify_step(&mut self.draft);
         agree_taps(self.core.target, &mut raw_taps, self.cfg.tap_width)?;
         let (ranked, s_count) = (self.core.target.rank().is_some(), self.active.len());
         let rule = KeepRule::block(ranked, self.exact_reuse());
@@ -634,6 +608,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         let committed = self.core.target.commit_rows(&keep);
         tessera_speculate_core::follow::sync_adopt(self.core.target, committed)?;
         let verify_ms = started.elapsed().as_secs_f64() * 1e3;
+        let verify_cold = (self.core.target.runner().cold_events(), D::draft_cold(self)) != cold0;
         if spans.iter().any(|&(_, k)| k > 0) && crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
         }
@@ -648,6 +623,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             rows: rows.len(),
             started,
             verify_ms,
+            verify_cold,
             jobs,
             taps: &mut raw_taps,
             host,

@@ -27,6 +27,7 @@ mod ws_mm;
 
 pub use attn_o::{QkvRope, match_qkv_rope, xpre_o_drafts};
 pub use qkv_norm_rope::MropeHead;
+pub use tessera_cuda_rocm_attention::ATTN_XPRE;
 
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_linear::{Epi, MatmulBase};

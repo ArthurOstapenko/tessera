@@ -252,6 +252,21 @@ impl Offer for Overlay<'_> {
             None => self.source(name).packed_axes(name, axis0, inner),
         }
     }
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        if self.stacked.contains_key(name) {
+            return None;
+        }
+        match self.d2t(name) {
+            Some(h) => h.share_align(self.fallback),
+            None => self.source(name).share_align(name),
+        }
+    }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.stacked.contains_key(name) || self.d2t(name).is_some() {
+            return None;
+        }
+        self.source(name).input_scale(name)
+    }
     fn raw_span(
         &self,
         name: &str,
@@ -860,7 +875,9 @@ pub fn load(
     let draft_dir = baked.as_ref();
     let mut target_offer = offer_for(target_dir, manifest, overrides)?;
     let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
-    let draft_over = overrides.under("draft");
+    let mut draft_over = overrides.under("draft");
+    let plain = (df2p.is_none() && melded.is_none()).then(|| offer(draft_dir, None)).transpose()?;
+    crate::dflash_ple::strip_stale_markov(&mut draft_over, plain.as_deref());
     let mut config = match (&df2p, &melded) {
         (Some(pack), _) => pack.config(target_dir, &spec, has_en, [slots, context])?,
         (None, Some(file)) => melded_config(file, &spec, has_en, [slots, context])?,
@@ -873,6 +890,7 @@ pub fn load(
             cfg
         }
     };
+    crate::dflash_ple::apply_quant_override(&draft_over, &mut config.quant)?;
     let spec_defaults = tessera_engine::parse_spec_defaults(&config.knobs)?;
     let mut target_overrides = overrides.clone();
     let target_vocab = match &config.target_vocab {
@@ -885,15 +903,12 @@ pub fn load(
         }
         None => None,
     };
-    let draft_ctx = draft_context(context, config.sliding_window);
+    let draft_ctx = draft_context(context, config.all_sliding_window());
     config.stack.max_context = draft_ctx;
     let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match (df2p, melded) {
         (Some(pack), _) => (false, Box::new(pack)),
         (None, Some(file)) => (false, Box::new(MeldedOffer::new(file)?)),
-        (None, None) => (
-            tessera_exlr8::is_release(draft_dir),
-            offer(draft_dir, None)?,
-        ),
+        (None, None) => (tessera_exlr8::is_release(draft_dir), plain.unwrap()),
     };
     let draft_slices = draft_offer.slices();
     if let Some(s) = draft_slices.iter().find(|s| {

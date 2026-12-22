@@ -1,14 +1,15 @@
 //! Metal bf16 matrix-unit matmul with adaptive tiles and fused post-ops.
 
 use crate::catrms_small::{small_load, small_needs, small_source};
+use crate::post::Post;
 use tessera_graph::{Act, Op, Order, Stage, View};
-use tessera_kernel_registry::names;
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kernels::MapStage;
+use tessera_lower::names;
 use tessera_lower::{
     Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, sites,
+    Term, Tree, plan_target, sites,
 };
 
 /// Tile rows, columns and depth.
@@ -29,23 +30,35 @@ const GATE2_SMEM: usize = 2 * (BLOCK_32X64.0 + 2 * BLOCK_32X64.1) * STRIDE;
 const CAT_RMS_SMEM: usize = 2 * (BLOCK_32X64.0 + BLOCK_32X64.1) * STRIDE + 64 * 4;
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: usize = 8;
-const MIN_ROWS: usize = 32;
-const SMALL_M_MIN: usize = 7;
-const WIDE_N_M_MIN: usize = 4;
-const WIDE_N_MIN: usize = 8192;
-const SMALL_M_TILE_MAX: usize = 16;
-const SMALL_M_MIN_N: usize = 1024;
-const SMALL_M_MIN_K: usize = 256;
 const SMALL_GATE_MAX_M: usize = 8;
 const SMALL_GATE_SUB: usize = 4;
 const SMALL_GATE_COLS: usize = THREADS / SMALL_GATE_SUB;
 const SMALL_GATE_K_TILE: usize = 128;
-const CAT_RMS_MIN_ROWS: usize = 512;
-const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_N: usize = 8;
 const THIN_SPLIT_MAX_M: usize = 256;
 pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("tiled_metal.metal");
+
+tessera_lower::knob_table! {
+    kernel "tiled_metal";
+    min_rows = 32, knob 1..=4096;
+    small_m_min = 7, knob 1..=4096;
+    small_m_min_n = 1024, knob 1..=1_048_576;
+    small_m_min_k = 256, knob 1..=1_048_576;
+    wide_n_m_min = 4, knob 1..=4096;
+    wide_n_m_min = 7, chip "applegpu_g17d";
+    wide_n_min = 8192, knob 1..=1_048_576;
+    small_tile_max_rows = 16, knob 1..=4096;
+    t64x32_min_rows = 512, knob 1..=1_048_576;
+    t64x64_min_tiles = 64, knob 1..=1_048_576;
+    cat_rms_min_rows = 512, knob 1..=1_048_576;
+    thin_min_rows = 16, knob 1..=1_048_576;
+}
+const SOURCE: &str = concat!(
+    include_str!("dense.metal"),
+    "\n",
+    include_str!("mma.metal"),
+    include_str!("tiled_metal.metal")
+);
 const GATE2_SMALL_SOURCE: &str = include_str!("gate2_small.metal");
 
 /// Tile shape variant for `TiledMetal`.
@@ -59,15 +72,15 @@ enum TileKind {
 }
 
 impl TileKind {
-    fn pick(m: usize, n: usize) -> Self {
-        if m < SMALL_M_TILE_MAX {
+    fn pick(m: usize, n: usize, tune: Tune<'_>) -> Self {
+        let tiles_64 = m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1);
+        if m < tune.small_tile_max_rows() {
             Self::T8x64
         } else if n <= BLOCK_32X32.1 {
             Self::T32x32
-        } else if m >= 512 && n > BLOCK_32X64.1 && n <= 128 {
+        } else if m >= tune.t64x32_min_rows() && n > BLOCK_32X64.1 && n <= 128 {
             Self::T64x32
-        } else if m >= BLOCK_64X64.0 && m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1) >= 64
-        {
+        } else if m >= BLOCK_64X64.0 && tiles_64 >= tune.t64x64_min_tiles() {
             Self::T64x64
         } else {
             Self::T32x64
@@ -85,43 +98,14 @@ impl TileKind {
     }
 }
 
-/// Elementwise post-op fused into `TiledMetal`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub(crate) enum PostOp {
-    None = 0,
-    Tanh = 1,
-    Sigmoid = 2,
-    SigmoidMul = 3,
-    TanhMul = 4,
+/// Tiled post-ops: tanh or sigmoid, alone or times `other`.
+pub(crate) fn tiled_post(product: &Product) -> Option<Post> {
+    Post::from_product(product, false).filter(|p| p.code <= Post::TANH_MUL)
 }
 
-impl PostOp {
-    pub(crate) fn from_product(product: &Product) -> Option<Self> {
-        match (
-            product.other_forms.as_slice(),
-            product.after.stages.as_slice(),
-        ) {
-            ([], []) => Some(Self::None),
-            ([], [MapStage::Act(Act::Tanh)]) => Some(Self::Tanh),
-            ([], [MapStage::Act(Act::Sigmoid)]) => Some(Self::Sigmoid),
-            ([other], [MapStage::Act(Act::Sigmoid), MapStage::Mul])
-                if other.name() == "f32" && product.after.sum == 0 =>
-            {
-                Some(Self::SigmoidMul)
-            }
-            ([other], [MapStage::Act(Act::Tanh), MapStage::Mul])
-                if other.name() == "f32" && product.after.sum == 0 =>
-            {
-                Some(Self::TanhMul)
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn has_other(self) -> bool {
-        matches!(self, Self::SigmoidMul | Self::TanhMul)
-    }
+/// Tiled post-ops including ReLU^2 and clamped ReLU^2.
+fn dense_post(product: &Product) -> Option<Post> {
+    Post::from_product(product, false).filter(|p| p.code <= Post::TANH_MUL || p.code >= Post::RELU2)
 }
 
 /// `x[m, k]` times bf16 `w[n, k]^T`, optional post-op.
@@ -142,7 +126,7 @@ impl PostOp {
 )]
 struct TiledMetal {
     product: Product,
-    post: PostOp,
+    post: Post,
     tile: TileKind,
     emu: bool,
 }
@@ -164,14 +148,14 @@ impl TiledMetal {
 }
 
 fn source(t: &TiledMetal) -> Source {
-    let pair = match t.tile {
-        TileKind::T8x64 => names!(["tiled_bf16_8x64"] "" "_gate"),
-        TileKind::T64x64 => names!(["tiled_metal_bf16_64x64"] "" "_gate"),
-        TileKind::T32x64 => names!(["tiled_metal_bf16"] "" "_gate"),
-        TileKind::T64x32 => names!(["tiled_metal_bf16_64x32"] "" "_gate"),
-        TileKind::T32x32 => names!(["tiled_metal_bf16_32x32"] "" "_gate"),
+    let entry = match t.tile {
+        TileKind::T8x64 => "tiled_bf16_8x64",
+        TileKind::T64x64 => "tiled_metal_bf16_64x64",
+        TileKind::T32x64 => "tiled_metal_bf16",
+        TileKind::T64x32 => "tiled_metal_bf16_64x32",
+        TileKind::T32x32 => "tiled_metal_bf16_32x32",
     };
-    Source::metal(SOURCE, pair[usize::from(t.post.has_other())])
+    Source::metal(SOURCE, entry)
 }
 
 fn needs(group_bytes: usize, tile: bool) -> Needs {
@@ -242,8 +226,7 @@ fn grid1d(across: usize) -> Shape {
 fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = t.product;
     let (gm, gn) = groups(t);
-    t.product
-        .launch(step, &[m, n, k, t.post as usize], grid1d(gm * gn))
+    t.post.launch(step, &[m, n, k], grid1d(gm * gn))
 }
 
 pub(crate) fn cat_accepts(input: usize, form: &dyn Stored) -> bool {
@@ -279,7 +262,7 @@ struct TiledMetalCat {
     n: usize,
     k: usize,
     ka: usize,
-    post: PostOp,
+    post: Post,
     wide: bool,
     emu: bool,
 }
@@ -308,7 +291,7 @@ fn cat_launches(t: &TiledMetalCat, step: &Step) -> Vec<Launch> {
     let (bm, bn, _) = t.block();
     vec![Launch::plain(
         step,
-        &[t.m, t.n, t.k, t.ka, t.post as usize],
+        &[t.m, t.n, t.k, t.ka, t.post.code as usize],
         grid1d(t.m.div_ceil(bm) * t.n.div_ceil(bn)),
     )]
 }
@@ -345,7 +328,7 @@ struct TiledMetalCatRms {
     n: usize,
     k: usize,
     ka: usize,
-    post: PostOp,
+    post: Post,
     eps: f32,
     a_off: usize,
     a_stride: usize,
@@ -370,7 +353,7 @@ fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
     };
     let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
     args.extend([t.m, t.n, t.k, t.ka].map(Arg::count));
-    args.extend([Arg::count(t.post as usize), Arg::value(&t.eps)]);
+    args.extend([Arg::count(t.post.code as usize), Arg::value(&t.eps)]);
     args.extend([t.a_off, t.a_stride, t.b_off, t.b_stride].map(Arg::count));
     vec![Launch { args, shape }]
 }
@@ -678,11 +661,11 @@ fn push_cat_drafts(
     tree: &Tree,
     product: &Product,
     reads: &[Read],
-    post: PostOp,
+    post: Post,
     tile: TileKind,
     drafts: &mut Vec<Draft>,
 ) {
-    if post.has_other() || product.n <= BLOCK_32X32.1 {
+    if post.has_other() || post.code == Post::CLAMPED_RELU2 || product.n <= BLOCK_32X32.1 {
         return;
     }
     let Read::Node(x_node) = reads[0] else {
@@ -699,10 +682,11 @@ fn push_cat_drafts(
         ka,
         post,
         wide: tile == TileKind::T64x64,
-        emu: !crate::mm_metal::native_bf16(&tree.chip),
+        emu: !tessera_lower::metal_native_bf16(&tree.chip),
     };
     drafts.push(Draft::new(cat, vec![Read::Node(a), Read::Node(b), reads[1]], outputs).choice(1));
-    if product.n > BLOCK_32X64.1 || product.m < CAT_RMS_MIN_ROWS {
+    let tune = Tune::at(&tree.knobs, plan_target(tree, product.m));
+    if product.n > BLOCK_32X64.1 || product.m < tune.cat_rms_min_rows() {
         return;
     }
     let Some((xa, eps_a)) = peel_rms(tree, a) else {
@@ -724,7 +708,7 @@ pub(crate) fn cat_rms_drafts(
     product: &Product,
     [xa, xb]: [T; 2],
     w: Read,
-    (ka, post, eps, threads): (usize, PostOp, f32, Option<usize>),
+    (ka, post, eps, threads): (usize, Post, f32, Option<usize>),
     choice: usize,
 ) -> Vec<Draft> {
     let (m, kb, outputs) = (product.m, product.k - ka, product.outputs());
@@ -739,7 +723,7 @@ pub(crate) fn cat_rms_drafts(
         a_stride,
         b_off,
         b_stride,
-        emu: !crate::mm_metal::native_bf16(&tree.chip),
+        emu: !tessera_lower::metal_native_bf16(&tree.chip),
         threads,
     };
     let reads = [Read::Node(xa), Read::Node(xb), w];
@@ -797,7 +781,7 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> O
         || gain.after.sum != 0
         || gain_reads.len() != 3
         || gain_reads[0] != reads[0]
-        || PostOp::from_product(&gain) != Some(PostOp::TanhMul)
+        || tiled_post(&gain).map(|p| p.code) != Some(Post::TANH_MUL)
     {
         return None;
     }
@@ -811,7 +795,7 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> O
         m_off: 0,
         m_stride: product.n,
         small,
-        emu: !crate::mm_metal::native_bf16(&tree.chip),
+        emu: !tessera_lower::metal_native_bf16(&tree.chip),
     };
     let mut drafts = vec![Draft::new(plain_kernel, fused_reads, product.outputs()).choice(0)];
     let peel = |r: Read, top: bool| {
@@ -841,13 +825,17 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> O
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
-    let plain = product.picked.is_none() && product.near.is_none();
-    if !plain || product.x_form.name() != "f32" || product.out_form.name() != "f32" {
+    if product.picked.is_some()
+        || product.x_form.name() != "f32"
+        || product.out_form.name() != "f32"
+    {
         return None;
     }
+    let tune = Tune::at(&tree.knobs, plan_target(tree, product.m));
+    let min_rows = tune.min_rows();
     let w_form = product.form.name();
     let thin_ok = (w_form == F32_FORM.name() || w_form == BF16_FORM.name())
-        && product.m >= THIN_MIN_ROWS
+        && product.m >= tune.thin_min_rows()
         && product.n >= 1
         && product.n <= THIN_MAX_N
         && product.k.is_multiple_of(4)
@@ -875,23 +863,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return Some(drafts);
     }
-    let small_m = product.m < MIN_ROWS
-        && product.k >= SMALL_M_MIN_K
-        && ((product.m >= SMALL_M_MIN && product.n >= SMALL_M_MIN_N)
-            || (product.m >= WIDE_N_M_MIN && product.n >= WIDE_N_MIN));
+    let small_m = product.m < min_rows
+        && product.k >= tune.small_m_min_k()
+        && ((product.m >= tune.small_m_min() && product.n >= tune.small_m_min_n())
+            || (product.m >= tune.wide_n_m_min() && product.n >= tune.wide_n_min()));
     let fits = w_form == BF16_FORM.name()
-        && (product.m >= MIN_ROWS || small_m)
+        && (product.m >= min_rows || small_m)
         && product.k.is_multiple_of(8);
     if !fits {
         return None;
     }
-    if product.m >= MIN_ROWS
+    if product.m >= min_rows
         && let Some(drafts) = match_gate2(tree, &product, &reads, false)
     {
         return Some(drafts);
     }
-    let post = PostOp::from_product(&product)?;
-    let tile = TileKind::pick(product.m, product.n);
+    let post = dense_post(&product)?;
+    let tile = TileKind::pick(product.m, product.n, tune);
     let outputs = product.outputs();
     let mut drafts = vec![
         Draft::new(
@@ -899,14 +887,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 product: product.clone(),
                 post,
                 tile,
-                emu: !crate::mm_metal::native_bf16(&tree.chip),
+                emu: !tessera_lower::metal_native_bf16(&tree.chip),
             },
             reads.clone(),
             outputs,
         )
         .choice(0),
     ];
-    if product.m >= MIN_ROWS {
+    if product.m >= min_rows {
         push_cat_drafts(tree, &product, &reads, post, tile, &mut drafts);
     }
     Some(drafts)

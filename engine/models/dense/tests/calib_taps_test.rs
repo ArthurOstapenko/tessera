@@ -2,7 +2,7 @@
 
 use tessera_graph::{CalibTap, Composite, Graph, Op, Role, cut, cut_region};
 use tessera_interp::{Tensor, run};
-use tessera_models_core::Stack;
+use tessera_models_core::shared::Stack;
 use tessera_models_dense::{qwen4_exp, qwen35};
 use tessera_models_moe::mla;
 use tessera_testkit::{Noise, weights};

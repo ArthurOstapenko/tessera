@@ -404,6 +404,18 @@ impl Offer for DsparkOffer {
         self.backend(name).mixed_widths(name)
     }
 
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        (!self.is_virt(name))
+            .then(|| self.backend(name).share_align(name))
+            .flatten()
+    }
+
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        (!self.is_virt(name))
+            .then(|| self.backend(name).input_scale(name))
+            .flatten()
+    }
+
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         (!self.is_virt(name))
             .then(|| self.backend(name).filed(name))
@@ -505,12 +517,12 @@ pub fn load(
         &dcfg.target_layers,
     )
     .map_err(|e| tessera_bundle_core::names::context(e, "target", None))?;
-    let weights = Weights::Streamed(Box::new(repack::Streamed {
-        graph: graph.clone(),
-        offer: Box::new(dspark_offer),
-        rules: all_rules,
-        pins: pins.clone(),
-    }));
+    let weights = Weights::Streamed(Box::new(repack::Streamed::new(
+        graph.clone(),
+        Box::new(dspark_offer),
+        all_rules,
+        pins.clone(),
+    )));
     Ok(DFlash {
         target,
         graph,

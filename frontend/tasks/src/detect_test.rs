@@ -66,12 +66,15 @@ fn letterbox_pads() {
     // PixelPool bounds buffers per size and clears evicted sizes.
     let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
     (0..6).for_each(|_| {
-        let b = take_pixels(&pool, 32);
-        return_pixels(&pool, 32, b);
+        let b = take_pixels(&pool, 32).unwrap();
+        return_pixels(&pool, 32, b, 8);
     });
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(1));
-    let bufs: Vec<_> = (0..10).map(|_| take_pixels(&pool, 32)).collect();
-    bufs.into_iter().for_each(|b| return_pixels(&pool, 32, b));
+    assert!(take_pixels(&pool, u64::MAX).is_err());
+    assert!(tessera_engine::yolo26::spatial_ids(1 << 33, 1 << 33).is_err());
+    let bufs: Vec<_> = (0..10).map(|_| take_pixels(&pool, 32).unwrap()).collect();
+    bufs.into_iter()
+        .for_each(|b| return_pixels(&pool, 32, b, 8));
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(8));
     evict_pixels(&pool, 32);
     assert!(!pool.lock().unwrap().contains_key(&32));
@@ -97,6 +100,22 @@ fn end2end_topk() {
     (scores[a * 80 + 5], scores[a * 80]) = (0.92, 0.70);
 
     let dec = |f, ag, ek| decode_full(&boxes, &scores, 80, &meta, 0.25, 10, &labels, f, ag, ek);
+    assert!(
+        decode_full(
+            &boxes,
+            &scores[1..],
+            80,
+            &meta,
+            0.25,
+            10,
+            &labels,
+            None,
+            false,
+            None
+        )
+        .is_err()
+    );
+    let dec = |f, ag, ek| dec(f, ag, ek).unwrap();
     let dets = dec(None, false, None);
     assert_eq!(
         (dets.len(), &*dets[0].label, dets[0].class_id),
@@ -113,7 +132,7 @@ fn end2end_topk() {
     assert_eq!(rc(&["person, bus"]), Ok(Some(vec![0, 5])));
     assert!(rc(&["not_a_class"]).is_err() && rc(&["99, 100"]).is_err());
 
-    let (mut cache, mut encoded) = (EmbedCache::new(3), Vec::<String>::new());
+    let (mut cache, mut encoded) = (EmbedCache::new(|| 0), Vec::<String>::new());
     let mut enc = |refs: &[&str]| {
         encoded.extend(refs.iter().map(|s| (*s).to_string()));
         Ok(refs.iter().map(|s| vec![s.as_bytes()[0] as f32]).collect())

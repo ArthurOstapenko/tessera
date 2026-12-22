@@ -216,7 +216,7 @@ fn pf_select_rules() {
     // 64 experts on sm_120: bit 0 decode, bit 1 prefill.
     let g64 = moe_graph(spec_dims(64, 8, 512, 512, 512), None);
     let (k15, k4) = ("trellis_k1p5_pmul1x_f16", "trellis_k4_pmul1x");
-    for (f, rows, want) in [(k15, 15, 1), (k15, 16, 2), (k4, 16, 0), (k4, 64, 2)] {
+    for (f, rows, want) in [(k15, 15, 1), (k15, 16, 2), (k4, 16, 2), (k4, 64, 2)] {
         let p = pfor(&plat, &g64, f, rows, true, Compute::Bf16);
         let hit = ["picked_trellis_decode", MOE_PF].map(|r| has_rule(&p, r));
         assert_eq!(hit, [want & 1 != 0, want & 2 != 0], "{f} rows={rows}");
@@ -322,7 +322,8 @@ fn pf_cuda_parity() {
         trellis_k1p5_pmul1x_f16+trellis_k2p5_pmcgx trellis_k4p5_pmul1x_f16 \
         trellis_k2p5_pmcgx trellis_k3_pmul1x_f16 trellis_k3_pmul1x \
         trellis_k4_pmul1x trellis_mix_pmul1x trellis_k2p5_pmul1x \
-        trellis_k2_mul1_f16 trellis_k4_mul1_f16 trellis_k5_mul1_f16 trellis_k6_mul1_f16";
+        trellis_k2_mul1_f16 trellis_k4_mul1_f16 trellis_k5_mul1_f16 trellis_k6_mul1_f16 \
+        trellis_k0p75_q7x trellis_k1_q7x trellis_k1p25_q7x";
     for (idx, fname) in formats.split_whitespace().enumerate() {
         let (got, want) = run(spec, fname, &[], 0xA11C_0001 + idx as u64);
         assert_parity(fname, &got, &want, 0.998);
@@ -371,6 +372,16 @@ fn pf_cuda_parity() {
         ("fuse1", k1p5, "bm=32 fuse_prep=1"),
         ("fuse2", k1p5, "bm=32 fuse_prep=2"),
         ("fuse2_k2", k2, "bm=32 fuse_prep=2"),
+        (
+            "q7x_bm16_f1",
+            "trellis_k1_q7x",
+            "bm=16 fuse_prep=1 down_swizzle=4",
+        ),
+        (
+            "q7x_bm32_f1",
+            "trellis_k1_q7x",
+            "bm=32 fuse_prep=1 down_swizzle=4",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -715,6 +726,28 @@ fn pf_fuse_and_swizzle() {
             "{got:?}"
         );
     }
+    // Kimi q7x on sm_121: SMEM wtiles bm<=32, direct bm=64.
+    let kimi_q7x = moe_graph(spec_dims(896, 16, 3584, 1536, 3584), None);
+    for (rows, bm_def) in [(512u64, "#define PF_BM 16"), (1024, "#define PF_BM 32")] {
+        let p = pk(&gb10, &kimi_q7x, "trellis_k1_q7x", rows, &[]);
+        assert_entries(
+            "kimi_q7x",
+            &p,
+            &["pf_prep2", "pf_fc1_k1_q7x", "pf_dn1_k1_q7x"],
+        );
+        assert!(has_def(&p, "pf_fc1_k1_q7x", bm_def), "rows={rows}");
+        assert!(
+            has_def(&p, "pf_fc1_k1_q7x", "#define PF_Q7X_SMEM 1")
+                && has_def(&p, "pf_fc1_k1_q7x", "#define PF_FC1_BLK 3")
+                && has_def(&p, "pf_dn1_k1_q7x", "#define PF_Q7X_SMEM 1")
+                && sw_is(&p, "pf_dn1_k1_q7x", 4),
+            "rows={rows}"
+        );
+    }
+    let p_64 = pk(&gb10, &kimi_q7x, "trellis_k1_q7x", 2048, &[]);
+    assert!(!has_def(&p_64, "pf_fc1_k1_q7x", "#define PF_Q7X_SMEM 1"));
+    let p_f1 = pk(&gb10, &kimi_q7x, "trellis_k1_q7x", 512, &["fuse_q7x=1"]);
+    assert_entries("kimi_q7x_f1", &p_f1, &["pf_fc1f1_k1_q7x", "pf_dn1_k1_q7x"]);
 }
 /// A user `pre_min_rows` or `pre_min_rows_per_expert` always wins.
 #[test]
@@ -782,7 +815,15 @@ fn pf_batched_bm() {
     let mut off = dev.clone();
     let ks = ["picked_trellis_decode:batch_sk_lo=0", "picked_trellis_decode:batch_sk_hi=0"];
     set_knobs(&mut off, ks);
-    assert!(sk(&dev, 1, 1) > 1 && sk(&dev, 16, 16) == 1 && sk(&off, 16, 16) == sk(&dev, 1, 16));
+    let mut single = dev.clone();
+    set_knobs(&mut single, ["picked_trellis_decode:sk_cap_rows=0"]);
+    assert!(
+        sk(&dev, 1, 1) > 1
+            && sk(&dev, 1, 16) == 1
+            && sk(&dev, 16, 16) == 1
+            && sk(&single, 1, 16) == sk(&off, 16, 16)
+            && sk(&off, 1, 16) > 1
+    );
 }
 #[test]
 fn pf_wg2_select() {
@@ -873,6 +914,7 @@ fn pf_cuda_wg2_parity() {
         (k3, "ordered=0 down_acc=2"),
         (mix, "ordered=0 fused_cast=1 down_acc=1"),
         (mix, "ordered=0 down_acc=2"),
+        ("trellis_k1_q7x", fc),
     ];
     for (idx, (fname, k)) in cases.into_iter().enumerate() {
         let ks: Vec<_> = ["bm=128"].into_iter().chain(k.split_whitespace()).collect();
@@ -881,4 +923,51 @@ fn pf_cuda_wg2_parity() {
         let (got, want) = run_on(&ctx, spec, fname, &ks, rt, None, seed, dev, MOE_PF);
         assert_parity(&format!("wg2_{idx}_{fname}"), &got, &want, 0.995);
     }
+}
+
+#[test]
+fn pf_compact_scales() {
+    use tessera_rule_cases::testing::{check_compact_parity, compact_scale_pins};
+    let (spec, g) = (MoeSpec::default(), moe_graph(MoeSpec::default(), None));
+    let dev = Device::default()
+        .on(gb10())
+        .with_compute(Compute::Bf16)
+        .pinned(compact_scale_pins("trellis_k1_q7x", true));
+    let dec = low(&g, 1, &dev);
+    assert!(
+        dec.steps.iter().any(|s| s.rule == "picked_trellis_decode")
+            && dec.steps.iter().all(|s| s.kernel.name() != "widen")
+    );
+    for (k, w) in [
+        (
+            "fuse_prep=0",
+            &["pf_prep2", "pf_fc1_k1_q7x", "pf_dn1_k1_q7x"][..],
+        ),
+        ("fuse_prep=1", &["pf_fc1f1_k1_q7x", "pf_dn1_k1_q7x"][..]),
+        (
+            "bm=128",
+            &["pf_prep2", "pf_fc1_k1_q7x", "pf_dn2_k1_q7x"][..],
+        ),
+    ] {
+        let mut d = dev.clone();
+        set_knobs(&mut d, [k]);
+        let pl = low(&g, 128, &d);
+        assert_entries(k, &pl, w);
+        assert!(pl.steps.iter().all(|s| s.kernel.name() != "widen"));
+    }
+    let Some(ctx) = live_fp16_cuda() else { return };
+    let mut cases: Vec<(usize, &str, &[&str])> = vec![
+        (1, "picked_trellis_decode", &[]),
+        (128, MOE_PF, &["fuse_prep=0", "ordered=1"]),
+        (
+            128,
+            MOE_PF,
+            &["fuse_prep=0", "ordered=1", "q7x_smem_max_bm=64"],
+        ),
+        (128, MOE_PF, &["fuse_prep=1", "ordered=1"]),
+    ];
+    if ctx.1.row.as_ref().and_then(|r| r.mxfp8_tile).is_some() {
+        cases.push((128, MOE_PF, &["bm=128", "ordered=1"]));
+    }
+    check_compact_parity(&ctx, spec, "trellis_k1_q7x", &cases);
 }

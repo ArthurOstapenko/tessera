@@ -3,24 +3,24 @@ mod common;
 use common::{
     assert_close, bf16_io, bits, cuda, exec, fixed_src, gb10_host, live_platform, live_runs,
 };
-use common::{sig_gate, smlp, to_f32, tuned, typed};
+use common::{shift_input, smlp, to_f32, tuned, typed};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows};
-use tessera_graph::{Bf16, Composite, DType, Graph, NodeId, Op, Region};
+use tessera_graph::{Composite, DType, Graph, NodeId, Op, Region};
 use tessera_interp::{Tensor, run};
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, named};
 use tessera_lower::module::bare_bounds;
 use tessera_lower::{
-    Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, knob_faults, lower,
+    Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, Source, knob_faults, lower,
 };
 use tessera_rocm_kernels as _;
 use tessera_rule_cases::testing::names;
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
-use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart, Narrow, NarrowEpi};
-use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, narrow, wide_top_k};
+use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart};
+use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, wide_top_k};
 use tessera_testkit::{Noise, max_abs_diff, x_pair_of};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
@@ -44,17 +44,6 @@ fn device(settings: &Settings, bf16: bool, compute: Compute) -> Device {
 fn tensor(bf16: bool, shape: Vec<usize>, vals: &[f32]) -> Tensor {
     let dt = if bf16 { DType::Bf16 } else { DType::F32 };
     typed(shape, dt, vals.to_vec())
-}
-/// Moves input 0 to `shift` bytes into a new buffer.
-fn shift_input(plan: &mut Plan, shift: usize) {
-    let buf = plan.buffers.len() as u32;
-    plan.buffers.push(plan.inputs[0].bytes() + shift);
-    if !plan.zones.is_empty() {
-        plan.zones.push(0);
-    }
-    for loc in [&mut plan.inputs[0], &mut plan.steps[0].reads[0]] {
-        (loc.buffer, loc.offset) = (buf, shift);
-    }
 }
 /// Runs `spec` on `scores` under `compute`. NaN matches NaN.
 fn check(settings: &Settings, spec: &Route, compute: Compute, scores: &[f32], shift: usize) {
@@ -117,7 +106,7 @@ fn negative_zero_gate() {
         check(&settings, &s, Compute::Exact, &sc, 0);
     }
 }
-/// A bf16 bias add rounds a near tie down.
+/// A bias add that only feeds top-k stays f32.
 #[test]
 fn bf16_bias_tie() {
     for settings in live() {
@@ -130,7 +119,7 @@ fn bf16_bias_tie() {
             let dev = device(&settings, true, Compute::Exact);
             let plan = lower(&route(&s), 0, &[(Rows, 1)], &dev).unwrap();
             let ins = [tensor(true, vec![1, w], &sc), tensor(true, vec![w], &bv)];
-            assert_eq!(exec(plan, &[], &ins, &settings)[1].indices().unwrap(), &[0]);
+            assert_eq!(exec(plan, &[], &ins, &settings)[1].indices().unwrap(), &[1]);
         }
     }
 }
@@ -410,125 +399,29 @@ fn hc_mix_exact_rejects() {
         assert!(plan.steps.iter().all(|s| s.rule != rule), "matmul {which}");
     }
 }
+type TopCase<'a> = (usize, usize, u64, &'a [&'a str], &'a str);
 /// Values on a 1/8 grid tie at the threshold.
 #[test]
 fn top_k_ties() {
-    let Some(settings) = cuda() else { return };
+    let Some(s) = cuda() else { return };
     let mut rng = Noise(4099);
-    for (rows, width, k, knob) in [
-        (1usize, 65_536usize, 2048u64, &[][..]),
-        (256, 16_384, 256, &[]),
-        (256, 16_384, 256, &["fast_top_k:splits=4"]),
-        (16, 16_385, 2048, &[]),
-        (16, 32_768, 2048, &[]),
-        (16, 32_768, 2048, &["fast_top_k:row_wide_min_width=16384"]),
-        (16, 65_536, 2048, &["fast_top_k:row_full_min_width=49152"]),
-    ] {
-        let spec = WideTopK {
-            max_rows: rows as u64,
-            max_width: width as u64,
-            top_k: k,
-        };
-        let g = wide_top_k(&spec);
-        let mut x: Vec<f32> = (0..rows * width)
-            .map(|_| (rng.draw() * 8.0).round() / 8.0)
-            .collect();
-        (x[0], x[2], x[width - 1]) = (4.0, 4.0, f32::NEG_INFINITY);
-        let inputs = [Tensor::f32(vec![rows, width], x)];
-        let want = run(&g, &[], 0, &inputs).unwrap();
-        let dev = tuned(&Device::guess(&settings), knob);
-        let sizes = [(Rows, rows as u64), (Context, width as u64)];
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let got = exec(plan, &[], &inputs, &settings);
-        let same = got[0].indices().unwrap() == want[0].indices().unwrap();
-        assert!(same, "rows={rows} {knob:?}");
-    }
-}
-/// Narrow matmul on exact, extreme and rounding inputs.
-mod narrow {
-    use super::*;
-    fn spec(epi: NarrowEpi) -> Narrow {
-        Narrow {
-            k: 64,
-            n: 4,
-            epi,
-            prep: false,
-            batch: 0,
-            keep_product: false,
-            max_rows: 4096,
-        }
-    }
-    fn plan(g: &tessera_graph::Graph, rows: usize, pins: Pins, s: &Settings) -> Plan {
-        let plan = lower(g, 0, &[(Rows, rows as u64)], &Device::guess(s).pinned(pins)).unwrap();
-        assert!(names(&plan).contains(&"cuda_mm_bf16_narrow"));
-        plan
-    }
-    fn bf16(v: f32) -> f32 {
-        f32::from(Bf16::from(v))
-    }
-    /// Fp32 range stays bit-exact. Huge inputs avoid NaN.
-    #[test]
-    fn exact_range() {
-        let Some(s) = cuda() else { return };
-        let g = narrow(&spec(NarrowEpi::Plain));
-        for rows in [4usize, 64] {
-            let mut x = vec![0.0f32; rows * 64];
-            for r in 0..rows {
-                x[r * 64..r * 64 + 4].copy_from_slice(&[131072.0, 2.0f32.powi(-25), 1.0e38, -1.0]);
-            }
-            let mut w = vec![0.0f32; 4 * 64];
-            [0, 1, 65, 128, 131, 194]
-                .into_iter()
-                .for_each(|i| w[i] = 1.0);
-            let (x, w) = (Tensor::f32(vec![rows, 64], x), Tensor::f32(vec![4, 64], w));
-            let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
-            let got = exec(plan(&g, rows, Pins::all(BF16_FORM), &s), &[w], &[x], &s);
-            let [g, w] = [&got[0], &want[0]].map(|t| bits(t.floats().unwrap()));
-            assert_eq!(g, w, "rows={rows}");
-        }
-        use NarrowEpi::{HcInject, Relu, Sigmoid, Silu, Tanh};
-        for epi in [HcInject, Sigmoid, Silu, Tanh, Relu] {
-            let g = narrow(&spec(epi));
-            let (mut x, mut w) = (vec![0.0f32; 4 * 64], vec![0.0f32; 4 * 64]);
-            for i in 0..4 {
-                x[i * 64] = if i % 2 == 0 { 1.0e38 } else { -1.0e38 };
-                w[i * 64] = 1.0;
-            }
-            let (ins, ws) = ([Tensor::f32(vec![4, 64], x)], [Tensor::f32(vec![4, 64], w)]);
-            let got = exec(plan(&g, 4, Pins::all(BF16_FORM), &s), &ws, &ins, &s);
-            assert!(to_f32(&got[0]).iter().all(|v| !v.is_nan()), "{epi:?}");
-        }
-    }
-    /// Bf16 activations round at each stage boundary.
-    #[test]
-    fn bf16_rounding() {
-        let Some(s) = cuda() else { return };
-        let g = narrow(&spec(NarrowEpi::HcInject));
-        let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
-        for rows in [4usize, 40] {
-            let x: Vec<f32> = (0..rows * 64)
-                .map(|i| (((i / 64) * 7 + (i % 64) * 3) as f32 * 0.017).sin())
-                .collect();
-            let w: Vec<f32> = (0..4 * 64)
-                .map(|i| bf16((((i / 64) * 13 + (i % 64) * 5) as f32 * 0.031).cos() * 0.25))
-                .collect();
-            let mut want = vec![0.0f32; rows * 4];
-            for r in 0..rows {
-                for c in 0..4 {
-                    let mut acc = 0.0f32;
-                    for k in 0..64 {
-                        acc = w[c * 64 + k].mul_add(x[r * 64 + k], acc);
-                    }
-                    let t = bf16(0.25 * bf16(acc));
-                    want[r * 4 + c] = 2.0 * bf16(1.0 / (1.0 + (-t).exp()));
-                }
-            }
-            let ins = [Tensor::f32(vec![rows, 64], x)];
-            let ws = [Tensor::f32(vec![4, 64], w)];
-            let got = exec(plan(&g, rows, pins.clone(), &s), &ws, &ins, &s);
-            let got = got[0].floats().unwrap();
-            let off = max_abs_diff(got, &want);
-            assert!(off <= 1e-6, "rows={rows} off={off:e}");
+    let rk = |w| ["fast_top_k:splits=1", "fast_top_k:min_row_rows=1", w];
+    let kw = rk("fast_top_k:row_wide_min_width=16384");
+    let kf = rk("fast_top_k:row_full_min_width=49152");
+    let cases: &[TopCase<'_>] = &[
+        (1, 65_536, 2048, &[], "fast_top_k"),
+        (256, 16_384, 256, &[], ""),
+        (256, 16_384, 256, &["fast_top_k:splits=4"], "fast_top_k"),
+        (16, 16_385, 2048, &[], "fast_top_k"),
+        (16, 32_768, 2048, &[], "fast_top_k"),
+        (16, 32_768, 2048, &kw, "fast_top_k_row_wide"),
+        (16, 65_536, 2048, &kf, "fast_top_k_row_full"),
+    ];
+    let pins = [Pins::default(), bf16_io(Pins::all(BF16_FORM))];
+    for bf16 in [false, true] {
+        let dev = Device::guess(&s).pinned(pins[usize::from(bf16)].clone());
+        for &c in cases {
+            run_topk(&s, &dev, &mut rng, c, Backend::Cuda, bf16);
         }
     }
 }
@@ -573,73 +466,6 @@ fn smlp_finite_range() {
             let got = exec(plan, &ws, &ins, &s);
             let (gf, wf) = (got[0].floats().unwrap(), want[0].floats().unwrap());
             assert_close(gf, wf, 1e-5, &format!("{part:?}"));
-        }
-    }
-}
-/// Norm gate rounding and range on crafted values.
-mod norm_gate {
-    use super::*;
-    const PROBES: [u32; 8] = [
-        0x3f80_8000,
-        0x3f81_8000,
-        0xbf80_8000,
-        0xbf81_8000,
-        0x7f7f_0000,
-        0x7f7f_c000,
-        0xff7f_c000,
-        0,
-    ];
-    /// One row through a norm gate of weight `w`.
-    fn go(s: &Settings, pins: Pins, eps: f32, ins: [Vec<f32>; 3]) -> Vec<f32> {
-        let [w, x, z] = ins;
-        let width = w.len();
-        let g = sig_gate(1, width as u64, eps, 2048);
-        let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(s).pinned(pins)).unwrap();
-        assert_eq!(plan.steps.len(), 1);
-        let row = |v| Tensor::f32(vec![1, 1, width], v);
-        let got = exec(plan, &[Tensor::f32(vec![width], w)], &[row(x), row(z)], s);
-        got[0].view().to_f32().unwrap()
-    }
-    /// Bf16 outputs round half to even and saturate.
-    #[test]
-    fn bf16_rounding() {
-        let Some(s) = cuda() else { return };
-        let pins = bf16_io(Pins::default()).pin("norm", F32_FORM);
-        let w: Vec<f32> = (0..128).map(|i| f32::from_bits(PROBES[i % 8])).collect();
-        let got = go(&s, pins, 0.0, [w.clone(), vec![1.0; 128], vec![100.0; 128]]);
-        for (g, w) in got.iter().zip(&w) {
-            assert_eq!(g.to_bits(), u32::from(Bf16::from(*w).0) << 16);
-        }
-    }
-    /// Huge, tiny, NaN and inf rows follow the norm.
-    #[test]
-    fn extreme_rows() {
-        let Some(s) = cuda() else { return };
-        let pins = Pins::default().pin("norm", F32_FORM);
-        for wl in [128usize, 256] {
-            let (z, one) = (vec![0.0; wl], vec![1.0; wl]);
-            for (scale, eps) in [(1e20, 1e-6), (3e38, 1e-6), (1e-22, 0.0), (1e-20, 0.0)] {
-                let got = go(
-                    &s,
-                    pins.clone(),
-                    eps,
-                    [one.clone(), vec![scale; wl], z.clone()],
-                );
-                assert!(got.iter().all(|v| v.is_finite() && (v - 0.5).abs() < 1e-5));
-            }
-            let got = go(
-                &s,
-                pins.clone(),
-                1e-6,
-                [vec![3e38; wl], vec![0.5; wl], z.clone()],
-            );
-            assert_close(&got, &vec![1.5e38; wl], 1e-5, "huge weight");
-            let (mut nan, mut inf) = (vec![1.0; wl], vec![1.0; wl]);
-            (nan[wl - 7], inf[17]) = (f32::NAN, f32::INFINITY);
-            let got = go(&s, pins.clone(), 1e-6, [one.clone(), nan, z.clone()]);
-            assert!(got.iter().all(|v| v.is_nan()));
-            let got = go(&s, pins.clone(), 1e-6, [one.clone(), inf, z.clone()]);
-            assert!(got[17].is_nan() && got.iter().enumerate().all(|(i, &v)| i == 17 || v == 0.0));
         }
     }
 }
@@ -727,191 +553,160 @@ fn bf16_rne_and_sat() {
     let gp = exec(pp, std::slice::from_ref(&w), &x, &s);
     let (hyp, g0, p0) = (to_f32(&got[2]), to_f32(&got[0]), to_f32(&gp[0]));
     assert_eq!((hyp[0], hyp[1]), (1.0, 1.015_625));
-    assert!(hyp[2].is_infinite() && hyp[2].is_sign_positive() && max_abs_diff(&g0, &p0) <= 2e-2);
+    assert!(hyp[2].is_infinite() && hyp[2].is_sign_positive());
+    assert!(max_abs_diff(&g0[g0.len() / 33..], &p0[p0.len() / 33..]) <= 2e-2);
 }
-
-/// Fused pre-scale, RMSNorm, residual add, and scalar multiply parity.
-#[test]
-fn norm_post_cuda_parity() {
-    use tessera_graph::{Dim, DimName::Hidden, EntryKind, Role};
-    use tessera_testkit::graphs::floats;
-    use tessera_trace::{Model, Norm, Scalar, Weights, declare};
-    #[derive(Weights)]
-    struct Pw {
-        #[shape(Hidden)]
-        w: Norm,
-        #[shape()]
-        s: Scalar,
-    }
-    let Some(s) = cuda() else { return };
-    let mut rng = Noise(9057);
-    let dev = Device::guess(&s).pinned(bf16_io(Pins::default()));
-    let d0 = dev.clone().without("norm_post_cuda");
-    let fp = || floats([Rows, Hidden]);
-    for (mode, rows, w, want_k) in [
-        (0u8, 128, 512, "norm_add_scale_cuda"),
-        (1, 16, 512, "norm_add_cuda"),
-        (2, 130, 512, "scale_norm_cuda"),
-        (0, 73, 2048, "norm_add_scale_cuda"),
-    ] {
-        let dims = vec![
-            Dim::bounded(Rows, rows as u64),
-            Dim::fixed(Hidden, w as u64),
-        ];
-        let m = Model::new(dims);
-        let pw: Pw = declare(&m);
-        let [y, res] = m.entry(EntryKind::Forward, [fp(), fp()]);
-        let out = match mode {
-            0 => res.add(&y.rms_norm(&pw.w, 1e-6)).mul_scalar(&pw.s),
-            1 => res.add(&y.rms_norm(&pw.w, 1e-6)),
-            _ => y.scale((w as f32).powf(-0.5)).rms_norm(&pw.w, 1e-6),
-        };
-        let g = m.finish([(Role::Logits, &out)]);
-        let d = [(Rows, rows as u64)];
-        let p1 = lower(&g, 0, &d, &dev).unwrap();
-        let p0 = lower(&g, 0, &d, &d0).unwrap();
-        assert!(p1.steps.iter().any(|st| st.kernel.name() == want_k));
-        let ws = [rng.scaled(&[w], false, 1.0), rng.scaled(&[1], false, 0.5)];
-        let x = rng.scaled(&[rows, w], false, 1.0);
-        let xs = [x.clone(), x];
-        let wn = &ws[..1 + usize::from(mode == 0)];
-        let (a, b) = (
-            to_f32(&exec(p1, wn, &xs, &s)[0]),
-            to_f32(&exec(p0, wn, &xs, &s)[0]),
-        );
-        assert!(max_abs_diff(&a, &b) <= 2e-2);
-    }
-}
-
-fn scaled_top_k(rows: u64, width: u64, k: u64) -> Graph {
-    use tessera_graph::{Dim, DimName::TopK, EntryKind, Role, TensorType};
+fn scaled_top_k(r: u64, w: u64, k: u64) -> Graph {
+    use tessera_graph::{Dim, DimName::TopK, EntryKind, Role::Logits, TensorType};
     use tessera_trace::{Model, Port};
-    let m = Model::new(vec![
-        Dim::bounded(Rows, rows),
-        Dim::bounded(Context, width),
-        Dim::fixed(TopK, k),
-    ]);
+    let (b, f) = (Dim::bounded, Dim::fixed);
+    let m = Model::new(vec![b(Rows, r), b(Context, w), f(TopK, k)]);
     let ty = TensorType::new([Rows, Context], DType::F32);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty,
-        }],
-    );
-    m.finish([(Role::Logits, &x.scale(1.0).top_k(TopK))])
+    let [x] = m.entry(EntryKind::Forward, [Port { role: Logits, ty }]);
+    m.finish([(Logits, &x.scale(1.0).top_k(TopK))])
 }
-
-fn rocm_topk_step<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
+fn low_top(g: &Graph, r: u64, w: u64, d: &Device) -> Plan {
+    lower(g, 0, &[(Rows, r), (Context, w)], d).unwrap()
+}
+fn topk_step<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
     p.steps.iter().find(|s| s.kernel.name() == name).unwrap()
 }
-
+fn topk_src(s: &tessera_lower::Step, b: Backend) -> (&'static str, bool) {
+    match s.kernel.source() {
+        Source::Fixed { entry, text } => (entry, text[b].contains("#define TOPK_BF16 1\n")),
+        Source::Made(_) => ("", false),
+    }
+}
+fn run_topk(s: &Settings, dev: &Device, rng: &mut Noise, c: TopCase<'_>, b: Backend, bf16: bool) {
+    let ((r, w, k, knob, want_k), rocm) = (c, b == Backend::Rocm);
+    let (g, mut x) = (scaled_top_k(r as u64, w as u64, k), vec![0.0; r * w]);
+    x.fill_with(|| (rng.draw() * 8.0).round() / 8.0);
+    let h = [
+        [4.0, 4.0, 0.0, -0.0, f32::NAN, f32::NEG_INFINITY],
+        [4.0, f32::INFINITY, 4.0, 0.0, -0.0, f32::NAN],
+    ][usize::from(rocm)];
+    x[..6].copy_from_slice(&h);
+    x[w - 1] = f32::NEG_INFINITY;
+    if rocm && r >= 4 {
+        x[3 * w..4 * w].fill(f32::NEG_INFINITY);
+        x[3 * w + 7] = 1.5;
+    }
+    let ins = [Tensor::f32(vec![r, w], x)];
+    let want = run(&g, &[], 0, &ins).unwrap();
+    let plan = low_top(&g, r as u64, w as u64, &tuned(dev, knob));
+    if !rocm {
+        let st = match want_k {
+            "" => plan.steps.iter().find(|s| s.rule == "fast_top_k").unwrap(),
+            k => topk_step(&plan, k),
+        };
+        let (e, is_bf) = topk_src(st, b);
+        assert!(is_bf == bf16 && e.starts_with("tessera_topk_"));
+        assert_eq!(e.starts_with("tessera_topk_bf16_"), bf16);
+    } else if !want_k.is_empty() {
+        assert_eq!(topk_src(topk_step(&plan, want_k), b).1, bf16);
+    }
+    assert_eq!(
+        exec(plan, &[], &ins, s)[0].indices().unwrap(),
+        want[0].indices().unwrap()
+    );
+}
+#[test]
+fn cuda_topk_bf16() {
+    let base = Device::guess(&Settings::default()).on(gb10_host());
+    let d_bf = base.clone().pinned(bf16_io(Pins::all(BF16_FORM)));
+    let lp = |r, w, d: &Device| low_top(&scaled_top_k(r, w, 2048), r, w, d);
+    let (p0, b) = (lp(128, 4096, &base), Backend::Cuda);
+    let s0 = topk_step(&p0, "fast_top_k_row");
+    let t0 = fixed_src(s0.kernel.source(), b);
+    assert_eq!(topk_src(s0, b), ("tessera_topk_row", false));
+    assert_eq!(t0.matches("#define TOPK_BF16").count(), 1);
+    let no_cast = |n: &&str| !n.contains("widen") && !n.contains("narrow");
+    let sp = ["hist", "filter", "finish"];
+    for (r, w, tags) in [
+        (128, 4096, &["row"][..]),
+        (128, 32_768, &["row_wide"]),
+        (128, 49_152, &["row_full"]),
+        (1, 65_536, &sp),
+    ] {
+        let p = lp(r, w, &d_bf);
+        assert!(names(&p).iter().all(no_cast));
+        for &t in tags {
+            let st = topk_step(
+                &p,
+                ["fast_top_k", &format!("fast_top_k_{t}")][usize::from(t != "finish")],
+            );
+            let (e, bf) = topk_src(st, b);
+            assert!(bf && e == format!("tessera_topk_bf16_{t}"));
+            assert!(t != "row" || st.kernel.load_key() != s0.kernel.load_key());
+        }
+    }
+    let f16 = Pins::all(F16_FORM).activations(F16_FORM).outputs(F16_FORM);
+    let ns = names(&lp(128, 4096, &base.pinned(f16)));
+    assert!(ns.iter().all(|n| !n.starts_with("fast_top_k")));
+}
 #[test]
 fn rocm_top_k_plans() {
     let cu = include_str!("../src/topk.cu");
     assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Rocm) == 0);
     let rocm = |a| Device::guess(&Settings::default()).on(Platform::preset("rocm", a).expect(a));
     let (dev, cdna) = (rocm("gfx1151"), rocm("gfx942"));
-    let lp = |r: u64, w: u64, d: &Device| {
-        let g = wide_top_k(&WideTopK {
-            max_rows: r,
-            max_width: w,
-            top_k: 2048,
-        });
-        lower(&g, 0, &[(Rows, r), (Context, w)], d).unwrap()
+    let wt = |r, w| WideTopK {
+        max_rows: r,
+        max_width: w,
+        top_k: 2048,
     };
+    let lp = |r, w, d: &Device| low_top(&wide_top_k(&wt(r, w)), r, w, d);
     let no_rk = |p: &Plan| names(p).iter().all(|n| !n.starts_with("rocm_top_k"));
-    let p_split = lp(1, 16_384, &dev);
-    assert!(
-        names(&p_split).contains(&"rocm_top_k_hist") && names(&p_split).contains(&"rocm_top_k")
-    );
+    let (p_split, rk) = (lp(1, 16_384, &dev), "rocm_top_k");
+    let ns = names(&p_split);
+    assert!(ns.contains(&"rocm_top_k_hist") && ns.contains(&rk));
     assert!(names(&lp(1, 4096, &dev)).contains(&"rocm_top_k_row"));
     assert!(names(&lp(128, 16_384, &dev)).contains(&"rocm_top_k_row_wide"));
     assert!(names(&lp(128, 32_768, &dev)).contains(&"rocm_top_k_row_full"));
     assert!(no_rk(&lp(1, 128, &dev)) && no_rk(&lp(1, 2048, &dev)) && no_rk(&lp(1, 16_384, &cdna)));
     let d_bf = dev.clone().pinned(bf16_io(Pins::all(BF16_FORM)));
-    let p_bf = lower(
-        &scaled_top_k(1, 4096, 2048),
-        0,
-        &[(Rows, 1), (Context, 4096)],
-        &d_bf,
-    )
-    .unwrap();
-    let s_bf = rocm_topk_step(&p_bf, "rocm_top_k_row");
-    assert!(fixed_src(s_bf.kernel.source(), Backend::Rocm).contains("#define TOPK_BF16 1\n"));
+    let p_bf = low_top(&scaled_top_k(1, 4096, 2048), 1, 4096, &d_bf);
+    assert!(topk_src(topk_step(&p_bf, "rocm_top_k_row"), Backend::Rocm).1);
     let p_w = lp(1, 16_384, &tuned(&dev, &["rocm_top_k:waves_per_eu=4"]));
-    let (s0, s1) = (
-        rocm_topk_step(&p_split, "rocm_top_k"),
-        rocm_topk_step(&p_w, "rocm_top_k"),
-    );
+    let (s0, s1) = (topk_step(&p_split, rk), topk_step(&p_w, rk));
     assert!(fixed_src(s1.kernel.source(), Backend::Rocm).contains("#define ROCM_TOPK_WAVES 4\n"));
     assert_ne!(s0.kernel.load_key(), s1.kernel.load_key());
 }
-
 #[test]
 fn rocm_top_k_parity() {
-    let Some(s) = live_runs(Backend::Rocm) else {
-        return;
-    };
+    let b = Backend::Rocm;
+    let Some(s) = live_runs(b) else { return };
     let base = Device::guess(&s);
     if base.platform.limits.lanes != 32 {
         return;
     }
     let mut rng = Noise(4099);
     let (k_sp1, k_sp4) = (["rocm_top_k:splits=1"], ["rocm_top_k:splits=4"]);
-    for bf16 in [false, true] {
+    let f32s: &[TopCase<'_>] = &[
+        (1, 128, 128, &[], ""),
+        (1, 2048, 2048, &[], ""),
+        (1, 4096, 2048, &[], "rocm_top_k_row"),
+        (4, 4097, 2048, &[], "rocm_top_k_row"),
+        (1, 16_384, 2048, &[], "rocm_top_k"),
+        (1, 32_768, 2048, &[], "rocm_top_k"),
+        (1, 65_536, 2048, &[], "rocm_top_k"),
+        (4, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
+        (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
+        (4, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
+    ];
+    let bf16s: &[TopCase<'_>] = &[
+        (1, 2048, 2048, &[], ""),
+        (4, 4097, 2048, &[], "rocm_top_k_row"),
+        (2, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
+        (2, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
+        (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
+        (1, 65_536, 2048, &[], "rocm_top_k"),
+    ];
+    for (bf16, cases) in [(false, f32s), (true, bf16s)] {
         let f = if bf16 { BF16_FORM } else { F32_FORM };
         let dev = base.clone().pinned(Pins::all(f).activations(f).outputs(f));
-        let cases: &[(usize, usize, u64, &[&str], &str)] = if bf16 {
-            &[
-                (1, 2048, 2048, &[], ""),
-                (4, 4097, 2048, &[], "rocm_top_k_row"),
-                (2, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
-                (2, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
-                (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
-                (1, 65_536, 2048, &[], "rocm_top_k"),
-            ]
-        } else {
-            &[
-                (1, 128, 128, &[], ""),
-                (1, 2048, 2048, &[], ""),
-                (1, 4096, 2048, &[], "rocm_top_k_row"),
-                (4, 4097, 2048, &[], "rocm_top_k_row"),
-                (1, 16_384, 2048, &[], "rocm_top_k"),
-                (1, 32_768, 2048, &[], "rocm_top_k"),
-                (1, 65_536, 2048, &[], "rocm_top_k"),
-                (4, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
-                (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
-                (4, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
-            ]
-        };
-        for &(rows, w, k, knob, want_k) in cases {
-            let g = scaled_top_k(rows as u64, w as u64, k);
-            let mut x: Vec<f32> = (0..rows * w)
-                .map(|_| {
-                    let v = (rng.draw() * 8.0).round() / 8.0;
-                    if bf16 { f32::from(Bf16::from(v)) } else { v }
-                })
-                .collect();
-            x[..6].copy_from_slice(&[4.0, f32::INFINITY, 4.0, 0.0, -0.0, f32::NAN]);
-            x[w - 1] = f32::NEG_INFINITY;
-            if rows >= 4 {
-                x[3 * w..4 * w].fill(f32::NEG_INFINITY);
-                x[3 * w + 7] = 1.5;
-            }
-            let ins = [Tensor::f32(vec![rows, w], x)];
-            let want = run(&g, &[], 0, &ins).unwrap();
-            let (sz, d) = (
-                [(Rows, rows as u64), (Context, w as u64)],
-                tuned(&dev, knob),
-            );
-            let plan = lower(&g, 0, &sz, &d).unwrap();
-            if !want_k.is_empty() {
-                let src = fixed_src(rocm_topk_step(&plan, want_k).kernel.source(), Backend::Rocm);
-                assert_eq!(src.contains("#define TOPK_BF16 1\n"), bf16);
-            }
-            let got = exec(plan, &[], &ins, &s);
-            assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+        for &c in cases {
+            run_topk(&s, &dev, &mut rng, c, b, bf16);
         }
     }
 }

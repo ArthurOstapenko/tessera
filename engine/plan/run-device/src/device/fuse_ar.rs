@@ -1,14 +1,15 @@
 //! Peephole fusion of adjacent `AllReduce` and residual-add RMS norm steps.
 
 use super::Runner;
-use super::split_ar::SplitPlan;
+use super::split_ar::{SplitPlan, is_plain_add, match_cross_add};
 use crate::lanes::LaneSync;
 use std::collections::HashMap;
 use std::ops::Range;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::{KernelArgs, Launch};
-use tessera_lower::kernels::{AllReduce, GatherRows, Map, MapStage, ReduceScatter};
-use tessera_lower::{Arg, Extent, Kernel, Plan, Slot, Step};
+use tessera_lower::kernels::{AllReduce, GatherRows, ReduceScatter};
+use tessera_lower::{Arg, Extent, Plan, Slot, Step};
+use tessera_mem::DType;
 use tessera_run::rank::{Sum, wire};
 use tessera_run::{AddNorm, Error, HcPostSum};
 
@@ -72,12 +73,24 @@ impl DirectPlan {
     }
 }
 
+/// Non-F32 `ReduceScatter` changes self-read mode when outputs alias `src`.
+fn rs_src_safe(step: &Step, out: Option<Slot>, save: Option<Slot>) -> bool {
+    if step.kernel.name() != ReduceScatter::NAME || wire(step) == DType::F32 {
+        return true;
+    }
+    let src = step.reads[0];
+    !slot_overlaps(step.write, src)
+        && out.is_none_or(|o| !slot_overlaps(o, src))
+        && save.is_none_or(|s| !slot_overlaps(s, src))
+}
+
 /// Scratch bytes needed to redirect aliased `ReduceScatter` norm outputs.
-pub(super) fn rs_scratch_bytes(plan: &Plan, steps: Range<usize>) -> usize {
+pub(super) fn rs_scratch_bytes(plan: &Plan, steps: Range<usize>, grid: &dyn Sum) -> usize {
     let mut need = 0usize;
     let end = steps.end.min(plan.steps.len());
     for i in steps.start..end {
-        if !rs_aligned(plan, &plan.steps[i]) {
+        let rs = &plan.steps[i];
+        if !rs_aligned(plan, rs) {
             continue;
         }
         for skip in [2usize, 3] {
@@ -85,11 +98,38 @@ pub(super) fn rs_scratch_bytes(plan: &Plan, steps: Range<usize>) -> usize {
             if gr_i >= end {
                 continue;
             }
-            let (norm, gr) = (&plan.steps[norm_i], &plan.steps[gr_i]);
-            if matches!(norm.kernel.name(), "block_norm" | "lane_norm")
-                && gr.kernel.name() == GatherRows::NAME
-                && gr.reads.len() == 1
-                && slot_same(gr.reads[0], norm.write)
+            let ar_val = if skip == 2 {
+                (rs.write, false)
+            } else {
+                let Some(nar) = check_narrow_step(plan, rs, i + 1) else {
+                    continue;
+                };
+                if plan.steps[i + 1].lane != rs.lane {
+                    continue;
+                }
+                (nar, true)
+            };
+            let (add_i, norm, gr) = (norm_i - 1, &plan.steps[norm_i], &plan.steps[gr_i]);
+            if plan.steps[add_i].lane != rs.lane
+                || norm.lane != rs.lane
+                || gr.lane != rs.lane
+                || gr.kernel.name() != GatherRows::NAME
+                || gr.reads.len() != 1
+                || !slot_same(gr.reads[0], norm.write)
+                || !slot_dead_after(plan, gr_i, norm.write)
+            {
+                continue;
+            }
+            let launches = norm.launches();
+            if launches.len() != 1 {
+                continue;
+            }
+            let vals: Vec<u32> = launches[0].args.iter().filter_map(Arg::u32).collect();
+            let none = check_map_norm_with(plan, rs, ar_val, add_i, norm_i, &vals, None, |_| 0);
+            let some = check_map_norm_with(plan, rs, ar_val, add_i, norm_i, &vals, Some(1), |_| 0);
+            if none.is_none()
+                && let Some(a) = some
+                && grid.supports_rs_add_norm(a.rows, a.width, a.wire)
             {
                 need = need.max(norm.write.bytes());
             }
@@ -152,6 +192,21 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         if let Some((gr_at, tmp)) = redirect {
             direct.set_ar_from(gr_at, tmp);
         }
+        return Ok(Some((skip, next_rel)));
+    }
+    if let Some((skip, next_rel, mut args)) =
+        match_cross_add(runner, order, sync, direct, at, false)
+    {
+        if let Some(p) = direct.ar_from(at) {
+            args.from = p;
+        }
+        if grid.sum_add_norm(args)? {
+            return Ok(Some((skip, next_rel)));
+        }
+    }
+    if let Some((skip, next_rel, args)) = match_cross_add(runner, order, sync, direct, at, true)
+        && grid.reduce_scatter_add_norm(args)?
+    {
         return Ok(Some((skip, next_rel)));
     }
     let addr = |s: Slot| runner.slot_ptr(s);
@@ -422,7 +477,7 @@ pub(super) fn match_add_norm_pair<D: Device + Launch<Kernel = <D as Device>::Ker
 // `split_lane0` requires the consumer on the split-phase wait lane.
 
 /// Gates shared by consumers folded into an all-reduce.
-fn fusable_next<D: Device>(
+pub(super) fn fusable_next<D: Device>(
     runner: &Runner<D>,
     step: &Step,
     next: &Step,
@@ -566,7 +621,7 @@ fn match_rs_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     Ok(None)
 }
 
-fn rs_aligned(plan: &Plan, step: &Step) -> bool {
+pub(super) fn rs_aligned(plan: &Plan, step: &Step) -> bool {
     if step.kernel.name() != ReduceScatter::NAME || step.reads.len() != 1 {
         return false;
     }
@@ -581,19 +636,7 @@ fn rs_aligned(plan: &Plan, step: &Step) -> bool {
         && step.reads[0].len == sizes[1]
 }
 
-fn is_plain_add(step: &Step) -> bool {
-    if step.kernel.name() != "map" || step.reads.len() != 2 || !step.also.is_empty() {
-        return false;
-    }
-    let forms = vec![step.reads[0].form, step.reads[1].form];
-    let out = step.write.form;
-    [false, true].into_iter().any(|wide| {
-        let probe = Map(vec![MapStage::Add], vec![None], forms.clone(), out, wide);
-        step.kernel.source_key() == probe.source_key()
-    })
-}
-
-pub(super) fn check_narrow_step(plan: &Plan, step: &Step, nar_i: usize) -> Option<Slot> {
+pub(crate) fn check_narrow_step(plan: &Plan, step: &Step, nar_i: usize) -> Option<Slot> {
     let nar = &plan.steps[nar_i];
     (nar.kernel.name() == "narrow"
         && nar.reads.len() == 1
@@ -623,7 +666,10 @@ pub(super) fn check_map_norm_with(
         || add_s.write.len != ar_out.len
         || add_s.write.form.name() != "f32"
         || !slot_dead_after(plan, add_i, ar_out)
-        || !matches!(norm_s.kernel.name(), "block_norm" | "lane_norm")
+        || !matches!(
+            norm_s.kernel.name(),
+            "block_norm" | "lane_norm" | "block_norm1" | "lane_norm1"
+        )
         || norm_s.reads.len() != 2
         || !norm_s.also.is_empty()
         || !slot_same(norm_s.reads[0], add_s.write)
@@ -650,6 +696,7 @@ pub(super) fn check_map_norm_with(
                 || (out_override.is_none() && slot_overlaps(s, out))
                 || (slot_overlaps(s, resid) && !slot_same(s, resid))
         })
+        || !rs_src_safe(step, out_override.is_none().then_some(out), save)
     {
         return None;
     }
@@ -673,6 +720,7 @@ pub(super) fn check_map_norm_with(
         out_bf16,
         save_bf16: false,
         ar_round_bf16,
+        plus_one: matches!(norm_s.kernel.name(), "block_norm1" | "lane_norm1"),
     })
 }
 
@@ -716,10 +764,13 @@ fn check_add_norm_with(
     vals: &[u32],
     ptr: impl Fn(Slot) -> u64,
 ) -> Option<AddNorm> {
-    let (save_sum, need_resid) = match next.kernel.name() {
-        "block_add_norm_save" | "lane_add_norm_save" => (true, true),
-        "block_add_norm" | "lane_add_norm" => (false, true),
-        "block_norm" | "lane_norm" => (false, false),
+    let (save_sum, need_resid, plus_one) = match next.kernel.name() {
+        "block_add_norm_save" | "lane_add_norm_save" => (true, true, false),
+        "block_add_norm1_save" | "lane_add_norm1_save" => (true, true, true),
+        "block_add_norm" | "lane_add_norm" => (false, true, false),
+        "block_add_norm1" | "lane_add_norm1" => (false, true, true),
+        "block_norm" | "lane_norm" => (false, false, false),
+        "block_norm1" | "lane_norm1" => (false, false, true),
         _ => return None,
     };
     let want_reads = 2 + usize::from(need_resid);
@@ -756,6 +807,7 @@ fn check_add_norm_with(
     if resid.is_some_and(|r| slot_overlaps(out, r))
         || slot_overlaps(out, weight)
         || save.is_some_and(|s| slot_overlaps(s, weight) || slot_overlaps(s, out))
+        || !rs_src_safe(step, Some(out), save)
         || !slot_dead_after(plan, next_i, ar_out)
         || vals.len() != 3
     {
@@ -787,6 +839,7 @@ fn check_add_norm_with(
         out_bf16,
         save_bf16,
         ar_round_bf16,
+        plus_one,
     })
 }
 

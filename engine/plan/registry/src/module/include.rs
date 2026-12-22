@@ -3,7 +3,10 @@
 use super::E4M3_TABLE;
 
 /// Texts an include line names in angle brackets.
-const SHARED: &[(&str, &str)] = &[("tessera/1/e4m3", E4M3_TABLE)];
+const SHARED: &[(&str, &str)] = &[
+    ("tessera/1/e4m3", E4M3_TABLE),
+    ("tessera/1/num", include_str!("num.metal")),
+];
 
 /// The operand of an include line, with its brackets.
 fn operand(line: &str) -> Option<&str> {

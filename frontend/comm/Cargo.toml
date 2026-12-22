@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Joins ranks over TCP or a shared file for the engine"
 
 [dependencies]
+tessera-automod = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tessera-engine = { workspace = true }
@@ -14,6 +15,7 @@ tessera-engine = { workspace = true }
 [dev-dependencies]
 tessera-frontend-settings = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }

@@ -471,13 +471,14 @@ impl Overlay {
         base: &File,
         vocab: &File,
         vocab_path: &Path,
+        headers: bool,
     ) -> Result<(), Error> {
         let pairs = self.sorted_pairs(shard);
         if pairs.is_empty() {
             return Ok(());
         }
         let files = (&*self.file, base, vocab, vocab_path);
-        match shard::compose_vocab(shard, &pairs, files, |k| self.ensure_finite(k))? {
+        match shard::compose_vocab(shard, &pairs, files, headers, |k| self.ensure_finite(k))? {
             Some(file) => self.composed.insert(shard.into(), file),
             None => self.composed.remove(shard),
         };
@@ -844,6 +845,14 @@ pub fn vocab_file(dir: &Path) -> Option<(&'static str, PathBuf)> {
         }
     }
     None
+}
+
+/// Hub folder for snapshots that hold only tensor headers.
+pub const HEADERS_DIR: &str = "hf-headers";
+
+/// Whether `dir` is a header-only hub snapshot.
+pub fn is_headers(dir: &Path) -> bool {
+    dir.components().any(|c| c.as_os_str() == HEADERS_DIR)
 }
 
 /// Verifies `path` exists and matches lowercase hex `expected` SHA-256.

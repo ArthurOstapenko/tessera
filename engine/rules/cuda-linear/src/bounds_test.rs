@@ -69,18 +69,16 @@ fn knobs_and_bounds() {
         crate::mxfp8_decode::SRC,
         crate::mxfp8_k32::SRC,
         crate::mxfp8_prefill::SRC,
-        crate::shared_relu2::SHARED_RELU2,
+        crate::mxint8_soa::SRC,
         crate::mxfp8_narrow::SRC,
     ];
     assert!(srcs.into_iter().all(|s| bare_bounds(s, Backend::Cuda) == 0));
     let mut kn = tessera_lower::Knobs::default();
     let bad = [
         ("cuda_mxfp8_decode:evict", 3),
-        ("cuda_picked_mxfp4:evict", 3),
-        ("cuda_picked_mxfp4:bf16_narrow_n", 1025),
+        ("cuda_mxint8_soa:evict", 3),
         ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
         ("cuda_mm_bf16_n256:red_min_blocks", 7),
-        ("trellis_shared_relu2:evict", 2),
         ("mxfp8_narrow:min_narrow_k", 128),
         ("mxfp8_k32:str_min", 10),
         ("mxfp8_k32:m16_min", 9),
@@ -112,78 +110,16 @@ fn mxfp8_decode_rejects_wrap() {
     assert!(dec::check_bounds(1, dec::MAX_N + 1, 2048).is_none());
     assert!(dec::check_bounds(1, 2048, dec::MAX_K + 1).is_none());
     assert!(dec::check_bounds(4, 2048, 8192).is_some());
-}
-
-#[test]
-fn picked_mxfp4_rejects_wrap() {
-    use crate::picked_mxfp4 as pm;
-    assert!(pm::check_bounds(0, 64, 32, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 0, 32, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 0, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 48, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 0, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 0, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 64, 0, 0, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 64, 0, 3, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 64, 1, 1, 0).is_none());
-    assert!(pm::check_bounds(pm::MAX_ROWS + 1, 64, 32, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, pm::MAX_N + 1, 32, 4, pm::MAX_N + 1, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, pm::MAX_K + 1, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 64, 0, 1, 1usize << 32).is_none());
-    assert!(pm::check_bounds(8, 4096, 8192, 256, 4096, 0, 8, 0).is_some());
-    assert!(pm::check_bounds(512, 8192, 4096, 32, 8192, 0, 1, 64).is_some());
-    assert_eq!(pm::max_tiles(16, 4), Some(9));
-    assert_eq!(pm::max_tiles(16, 256), Some(16));
-    assert!(pm::meta_len(512, 32).is_some());
-    assert!(pm::meta_len(512, 2048).is_some());
-}
-
-#[test]
-fn fp8_g128_lowers() {
-    use tessera_graph::DimName::*;
-    use tessera_graph::{DType, Dim, Port};
-    use tessera_lower::form::named;
-    use tessera_lower::{Device, Limits, Pins, Platform, explain};
-    use tessera_trace::{EntryKind, Linear, Model, Role, Weights, declare};
-    #[derive(Weights)]
-    struct W {
-        #[shape(Hidden, Ffn)]
-        w: Linear,
-    }
-    let form = named("fp8_g128").expect("fp8_g128 form");
-    let m = Model::new(vec![
-        Dim::bounded(Rows, 16),
-        Dim::fixed(Hidden, 256),
-        Dim::fixed(Ffn, 64),
-    ]);
-    let w: W = declare(&m);
-    let p = Port {
-        role: Role::Tokens,
-        ty: tessera_graph::TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x] = m.entry(EntryKind::Forward, [p]);
-    let y = x.matmul(&w.w);
-    let g = m.finish([(Role::Logits, &y)]);
-    let plat = Platform {
-        backend: "cuda".into(),
-        arch: "sm_121".into(),
-        ..Platform::assumed(Limits::assumed())
-    };
-    let dev = Device::default().on(plat).pinned(Pins::all(form));
-    for (rows, want_threads) in [(1u64, 128usize), (2, 128), (3, 192), (12, 192), (16, 192)] {
-        let r = explain(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        assert!(!r.has_fallbacks(), "cuda rows={rows}: {}", r.format(10));
-        let plan = tessera_lower::lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "cuda_fp8_g128")
-            .unwrap();
-        let Some(tessera_lower::Shape::Grid { threads, .. }) = step.kernel.shape() else {
-            panic!("expected grid shape for rows={rows}");
-        };
-        assert_eq!(threads, want_threads, "rows={rows}");
-    }
+    assert!(dec::check_bounds(4, 7168, 576).is_some());
+    assert!(dec::check_bounds(4, 7168, 608).is_some());
+    assert!(dec::check_bounds(4, 7168, 896).is_some());
+    assert!(dec::check_bounds(1, 256, 320).is_none());
+    assert!(dec::check_bounds(1, 7168, 540).is_none());
+    assert!(crate::mxint8_soa::check_bounds(0, 2048, 320).is_none());
+    assert!(crate::mxint8_soa::check_bounds(5, 2048, 320).is_none());
+    assert!(crate::mxint8_soa::check_bounds(3, 4096, 32).is_none());
+    assert!(crate::mxint8_soa::check_bounds(3, 4096, 320).is_some());
+    assert!(crate::mxint8_soa::check_bounds(3, 2560, 4096).is_some());
 }
 
 #[test]

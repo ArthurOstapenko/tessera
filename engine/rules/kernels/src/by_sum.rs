@@ -99,7 +99,7 @@ fn sum_lanes<const WIDE: u32, const DIVIDE: bool>(
     emits = form.name() == self.out_form.name(),
     source = by_sum_source,
     load = Some(per_row(self.rows, self.width, body.trip(), 0.0)),
-    load_key = tessera_lower::load_key((self.rows, self.width, self.divide)),
+    load_key = tessera_lower::load_key((self.rows, self.width, self.divide, self.in_form.name(), self.out_form.name())),
 )]
 pub(crate) struct BySum {
     pub rows: usize,
@@ -137,7 +137,7 @@ fn by_sum_source(k: &BySum) -> Source {
     emits = form.name() == self.out_form.name(),
     source = lane_sum_source,
     load = Some(per_lane_row(self.rows, self.width, self.lanes, body.trip(), 0.0)),
-    load_key = tessera_lower::load_key((self.rows, self.width, self.divide, self.ahead)),
+    load_key = tessera_lower::load_key((self.rows, self.width, self.divide, self.ahead, self.in_form.name(), self.out_form.name())),
     unproven,
 )]
 pub(crate) struct LaneSum {
@@ -173,7 +173,7 @@ fn summed(tree: &Tree, at: T, site: &sites::Stage) -> Option<BySum> {
     };
     let (in_form, out_form) = io_pair(tree.node(site.x).form, tree.node(at).form);
     Some(BySum {
-        rows: site.len / site.width,
+        rows: site.len.checked_div(site.width)?,
         width: site.width,
         divide,
         in_form,

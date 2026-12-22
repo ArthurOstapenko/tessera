@@ -1,22 +1,25 @@
 //! The JSON form of one lowering case.
 
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use tessera_graph::DimName;
-use tessera_lower::form::{Load, kept_writable, named};
+use tessera_lower::form::{F32_FORM, Load, kept_writable, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept, rules};
 use tessera_run_device::testing::host;
 use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
-    AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, DflashConv, Gate, GateBlend,
+    AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, Dense, DflashConv, Gate, GateBlend,
     GateDown, GdnAb, HcMix, HcPost, Hyper, Lightning, Listed, Matmul, MlaKv, Multi, Narrow, Near,
-    NormGate, PartialQ, PickedRows, PickedTrellis, PostGateNorm, QsaAttend, QsaIndex, RmsMix,
-    Route, Routed, SharedMlp, SplitMla, SsmScan, Swiglu, TrellisPick, TurnedLinear, WideTopK,
-    absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule, dflash_conv, gate_blend,
-    gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning, listed, matmul, mla_kv, multi, narrow,
-    near, norm_gate, partial_q, picked_rows, picked_trellis_spec, post_gate_norm, qsa_attend,
-    qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp, split_mla, ssm_scan, swiglu,
-    trellis_pick, turned_linear, wide_top_k,
+    NormGate, PartialQ, PickedRows, PickedTrellis, PostGateNorm, QsaAttend, QsaIndex, Ragged,
+    RmsMix, Route, Routed, SharedMlp, SplitMla, SsmScan, Stacked, Swiglu, TrellisPick,
+    TurnedLinear, WideTopK, absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule,
+    dense_spec, dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning,
+    listed, matmul, mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows,
+    picked_trellis_spec, post_gate_norm, qsa_attend, qsa_index, ragged, resid_gate, rms_mix, route,
+    routed_spec, shared_mlp, split_mla, ssm_scan, stacked, swiglu, trellis_pick, turned_linear,
+    wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -29,7 +32,9 @@ pub struct Case {
     pub sizes: BTreeMap<String, u64>,
     pub platform: Target,
     pub pins: PinSet,
+    #[serde(default = "exact")]
     pub compute: Compute,
+    #[serde(default)]
     pub knobs: Vec<String>,
     /// Rule to choose where it fits. Its wins never count.
     #[serde(default)]
@@ -41,11 +46,14 @@ pub struct Case {
     #[serde(default)]
     pub live: bool,
     /// Where kept rows lie, a `kept` layout name.
+    #[serde(default = "dense")]
     pub layout: String,
     /// Calls in order over shared kept rows. None runs once.
+    #[serde(default)]
     pub calls: Vec<Call>,
     pub gain: Gain,
     /// Noise offset and gain by weight path or `input:<port>`.
+    #[serde(default)]
     pub spread: Vec<(String, f32, f32)>,
     pub want: Want,
     /// Parity bound. Required when the want picks a step.
@@ -55,6 +63,18 @@ pub struct Case {
     /// The file the case came from.
     #[serde(skip)]
     pub file: String,
+}
+
+fn exact() -> Compute {
+    Compute::Exact
+}
+
+fn f32_form() -> String {
+    F32_FORM.name().into()
+}
+
+fn dense() -> String {
+    "dense".into()
 }
 
 /// The scale of input noise and of weight noise.
@@ -124,6 +144,7 @@ pub enum Graph {
     AbsorbedQ(AbsorbedQ),
     PartialQ(PartialQ),
     QsaAttend(QsaAttend),
+    Ragged(Ragged),
     ConvRows(ConvRows),
     ConvWhole(ConvWhole),
     DflashConv(DflashConv),
@@ -132,15 +153,47 @@ pub enum Graph {
     TurnedLinear(TurnedLinear),
     TrellisPick(TrellisPick),
     PickedTrellis(PickedTrellis),
+    Dense(Dense),
+    Stacked(Stacked),
 }
 
 /// The device the pick check lowers for.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(try_from = "Value")]
 pub enum Target {
     /// The host this test runs on.
     Host,
     Mock(Box<Mock>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Inline {
+    Mock(Box<Mock>),
+}
+
+/// Platforms that cases share, by name.
+static PLATFORMS: LazyLock<BTreeMap<String, Mock>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("platforms.json")).expect("platforms.json parses")
+});
+
+/// Reads `"host"`, a name in `platforms.json`, or `{"mock": ..}`.
+impl TryFrom<Value> for Target {
+    type Error = String;
+
+    fn try_from(value: Value) -> Result<Self, String> {
+        let Value::String(name) = value else {
+            let Inline::Mock(mock) = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            return Ok(Target::Mock(mock));
+        };
+        if name == "host" {
+            return Ok(Target::Host);
+        }
+        match PLATFORMS.get(&name) {
+            Some(mock) => Ok(Target::Mock(Box::new(mock.clone()))),
+            None => Err(format!("no platform named {name} in platforms.json")),
+        }
+    }
 }
 
 /// A GPU platform the pick check imitates.
@@ -181,14 +234,18 @@ pub struct Mock {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinSet {
+    #[serde(default = "f32_form")]
     pub weights: String,
     /// A null keeps the device default.
-    #[serde(deserialize_with = "Option::deserialize")]
+    #[serde(default)]
     pub activations: Option<String>,
+    #[serde(default = "f32_form")]
     pub outputs: String,
     /// The form of kept rows.
+    #[serde(default = "f32_form")]
     pub kept: String,
     /// Weight path patterns and their forms. The last match wins.
+    #[serde(default)]
     pub named: Vec<(String, String)>,
 }
 
@@ -253,6 +310,7 @@ impl Graph {
             Graph::AbsorbedQ(spec) => absorbed_q(spec),
             Graph::PartialQ(spec) => partial_q(spec),
             Graph::QsaAttend(spec) => qsa_attend(spec),
+            Graph::Ragged(spec) => ragged(spec),
             Graph::ConvRows(spec) => conv_rows(spec),
             Graph::ConvWhole(spec) => conv_whole(spec),
             Graph::DflashConv(spec) => dflash_conv(spec),
@@ -261,6 +319,8 @@ impl Graph {
             Graph::TurnedLinear(spec) => turned_linear(spec),
             Graph::TrellisPick(spec) => trellis_pick(spec),
             Graph::PickedTrellis(spec) => picked_trellis_spec(spec),
+            Graph::Dense(spec) => dense_spec(spec),
+            Graph::Stacked(spec) => stacked(spec),
         }
     }
 
@@ -346,6 +406,7 @@ impl Graph {
             Graph::AbsorbedQ(spec) => sizeless!(spec, sized, max_rows),
             Graph::PartialQ(spec) => sizeless!(spec, sized, seqs, context),
             Graph::QsaAttend(spec) => sizeless!(spec, sized, seqs, context; max_rows),
+            Graph::Ragged(spec) => sizeless!(spec, sized, seqs, context, max_rows),
             Graph::ConvRows(spec) => sizeless!(spec, sized, max_rows),
             Graph::ConvWhole(spec) => sizeless!(spec, sized, seqs, context),
             Graph::DflashConv(spec) => sizeless!(spec, sized, max_picks; max_rows),
@@ -354,6 +415,8 @@ impl Graph {
             Graph::TurnedLinear(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::TrellisPick(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::PickedTrellis(spec) => sizeless!(spec, sized, k, n),
+            Graph::Dense(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::Stacked(spec) => sizeless!(spec, sized, block_rows, width, max_rows),
         }
     }
 }

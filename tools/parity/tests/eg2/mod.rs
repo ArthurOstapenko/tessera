@@ -1,10 +1,6 @@
 //! EmbeddingGemma 2.
 
-mod batched_test;
-mod config_test;
-mod golden_test;
-mod rotation_test;
-mod rows_test;
+tessera_automod::dir!("tests/eg2", private);
 
 use tessera_lower::form::F32_FORM;
 use tessera_models::Rotated;
@@ -70,4 +66,4 @@ const SPEC: Spec = Spec {
     golden: Some(GOLDEN),
 };
 
-suite!(SPEC);
+suite!("eg2", SPEC);

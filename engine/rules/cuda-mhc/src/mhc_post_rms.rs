@@ -1,9 +1,7 @@
 //! Fused 4-stream mHC post-mix + RMSNorm + 24-col BF16 projection CUDA rule.
 
 use crate::mhc::{MhcPort, MhcPortTune, PostMixMatch, match_post_mix, peel_scaled_slice};
-use crate::{
-    bf16_mask, flag_bf16, flag_bytes, form_bf16, plan_target, strip_reshapes, with_cuda_define,
-};
+use crate::{bf16_mask, flag_bf16, flag_bytes, form_bf16, plan_target, with_cuda_define};
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
@@ -13,8 +11,17 @@ use tessera_lower::{
 };
 
 const THREADS: usize = 128;
+const THREADS_BK128: usize = 256;
 const SMEM: usize = (32 * 16 + 32 * 4 + 4 * 32 * 32 + 4 * 24 * 32) * 4;
 const PRE_SMEM: usize = SMEM + 32 * 4 * 4;
+const PRE_SMEM_16: usize = (16 * 16 + 16 * 4 + 16 * 4 + 4 * 16 * 32 + 4 * 24 * 32) * 4;
+const PRE_SMEM_16_BK128: usize = (16 * 16 + 16 * 4 + 16 * 4 + 8 * 16 * 32 + 8 * 24 * 32) * 4;
+const BK128_SRC: &str = include_str!("mhc_pre_bk128.cu");
+const BK128_LOCAL: &[(&str, &str)] = &[("mhc_common.cuh", include_str!("mhc_common.cuh"))];
+
+tessera_device::device_module!(
+    mhc_pre_bk128_mod = Cuda("mhc_pre_bk128.cu", BK128_SRC, BK128_LOCAL)
+);
 
 tessera_lower::knob_table! {
     kernel "mhc_post_rms" as PostRmsTune;
@@ -33,6 +40,8 @@ tessera_lower::knob_table! {
     min_rows = 129, knob 1..=4096;
     min_blocks = 1, knob 1..=3;
     stream = 1, knob 0..=1;
+    max_ctas = 0, knob 0..=256;
+    rows16 = 0, knob 0..=2;
 }
 
 /// Picks split-K factor so row tiles saturate device SMs cleanly.
@@ -51,8 +60,44 @@ struct PreCfg {
     stride: usize,
     hc_eps: f32,
     norm_eps: f32,
+    max_ctas: usize,
+    rows16: bool,
+    bk128: bool,
     /// Bitmask: 0=pre_scaled, 1=pre_gain.
     bf16: u8,
+}
+
+fn post_rms_threads(pre: Option<PreCfg>) -> usize {
+    if pre.is_some_and(|p| p.bk128) {
+        THREADS_BK128
+    } else {
+        THREADS
+    }
+}
+
+fn post_rms_smem(pre: Option<PreCfg>) -> usize {
+    match pre {
+        Some(p) if p.bk128 => PRE_SMEM_16_BK128,
+        Some(p) if p.rows16 => PRE_SMEM_16,
+        Some(_) => PRE_SMEM,
+        None => SMEM,
+    }
+}
+
+fn post_rms_grid_x(rows: usize, pre: Option<PreCfg>) -> (usize, usize) {
+    let row_tile = if pre.is_some_and(|p| p.rows16) {
+        16
+    } else {
+        32
+    };
+    let n_tiles = rows.div_ceil(row_tile).max(1);
+    let max_ctas = pre.map_or(0, |p| p.max_ctas);
+    let grid_x = if max_ctas > 0 {
+        n_tiles.min(max_ctas)
+    } else {
+        n_tiles
+    };
+    (n_tiles, grid_x)
 }
 
 /// Fused 4-stream post-mix and RMSNorm 24-col BF16 projection kernel.
@@ -68,7 +113,7 @@ struct PreCfg {
     emits_at = post_rms_emits_at,
     needs = Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, if self.pre.is_some() { PRE_SMEM } else { SMEM }, THREADS)
+        ..needs(Backend::Cuda, post_rms_smem(self.pre), post_rms_threads(self.pre))
     },
     source = post_rms_source(self),
     launches = post_rms_launches,
@@ -90,7 +135,7 @@ struct PreCfg {
             self.min_blocks,
             self.stream,
             self.split_k,
-            self.pre.is_some(),
+            self.pre.map(|p| (p.max_ctas, p.rows16, p.bk128)),
         ),
     )),
     pdl,
@@ -118,18 +163,26 @@ struct MhcPostRms {
 }
 
 fn post_rms_source(k: &MhcPostRms) -> Source {
-    let entry = if k.pre.is_some() {
-        "tessera_mhc_prms_pre"
-    } else if k.split_k > 1 {
-        "tessera_mhc_prms_sk"
+    let mut src = if k.pre.is_some_and(|p| p.bk128) {
+        Source::cuda(mhc_pre_bk128_mod(), "tessera_mhc_prms_pre")
     } else {
-        "tessera_mhc_post_rms"
+        let entry = if k.pre.is_some() {
+            "tessera_mhc_prms_pre"
+        } else if k.split_k > 1 {
+            "tessera_mhc_prms_sk"
+        } else {
+            "tessera_mhc_post_rms"
+        };
+        let mut s = k.port.source(k.tune, entry);
+        s = with_cuda_define(s, "MHC_POST_RMS", 1);
+        if let Some(p) = k.pre {
+            s = with_cuda_define(s, "MHC_POST_PRE", 1);
+            if p.rows16 {
+                s = with_cuda_define(s, "MHC_PRE_R16", 1);
+            }
+        }
+        s
     };
-    let mut src = k.port.source(k.tune, entry);
-    src = with_cuda_define(src, "MHC_POST_RMS", 1);
-    if k.pre.is_some() {
-        src = with_cuda_define(src, "MHC_POST_PRE", 1);
-    }
     if !k.w_bf16 {
         src = with_cuda_define(src, "MHC_W_F32", 1);
     }
@@ -285,15 +338,19 @@ fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
     if let Some(p) = k.pre {
         args.extend([v(&p.hc_eps), v(&p.norm_eps), c(p.stride)]);
     }
+    let (_, grid_x) = post_rms_grid_x(k.rows, k.pre);
     args.push(c(mask));
     vec![Launch {
         args,
-        shape: Shape::grid((k.rows.div_ceil(32).max(1), k.split_k), THREADS),
+        shape: Shape::grid((grid_x, k.split_k), post_rms_threads(k.pre)),
     }]
 }
 
 fn post_rms_load(k: &MhcPostRms, _: usize) -> Option<Load> {
     let (r, dim, depth, ks) = (k.rows, k.dim, k.dim * 4, k.split_k);
+    let (n_tiles, grid_x) = post_rms_grid_x(r, k.pre);
+    let threads = post_rms_threads(k.pre);
+    let loops = n_tiles.div_ceil(grid_x);
     let mut trip = Ops::default();
     (
         trip.loads,
@@ -307,15 +364,20 @@ fn post_rms_load(k: &MhcPostRms, _: usize) -> Option<Load> {
     let pre_wr = k.pre.map_or(0, |_| 2 * r * dim);
     let rd = (2 * r * depth + 2 * r * dim + wb * 24 * depth + pre_rd) as f64;
     let wr = (2 * r * depth + pre_wr) as f64 + flag_bytes(k.bf16, 6, r * 24);
+    let bk = if k.pre.is_some_and(|p| p.bk128) {
+        128
+    } else {
+        64
+    };
     Some(Load {
-        threads: r.div_ceil(32).max(1) * ks * THREADS,
-        group: THREADS,
-        trips: (depth / 64).div_ceil(ks).max(1) as f64,
+        threads: grid_x * ks * threads,
+        group: threads,
+        trips: ((depth / bk).div_ceil(ks).max(1) * loops) as f64,
         trip,
         reads: vec![rd],
         written: wr,
         flight: 24.0,
-        group_bytes: if k.pre.is_some() { PRE_SMEM } else { SMEM } as f64,
+        group_bytes: post_rms_smem(k.pre) as f64,
     })
 }
 
@@ -435,7 +497,7 @@ fn match_post_rms_site(tree: &Tree, at: T, want_post: Option<T>) -> Option<PostR
     let Term::Stage(Stage::Rms { eps: rms_eps }) = tree.node(rms_id).term else {
         return None;
     };
-    let post_id = strip_reshapes(tree, tree.node(rms_id).args[0]);
+    let post_id = tree.strip_reshapes(tree.node(rms_id).args[0]);
     if want_post.is_some_and(|w| w != post_id)
         || !tree.root(post_id)
         || tree.elements(post_id) != rows * depth
@@ -638,11 +700,16 @@ pub(crate) fn propose_post_rms_pre(
         }
     }
     let (proj_id, s) = found?;
+    let r16_mode = tune_k.rows16();
+    let bk128 = r16_mode >= 2 && dim.is_multiple_of(128);
     let pre = PreCfg {
         row_off: pre_off,
         stride,
         hc_eps,
         norm_eps,
+        max_ctas: tune_k.max_ctas(),
+        rows16: r16_mode != 0,
+        bk128,
         bf16: pre_bf16,
     };
     let kernel = build_kernel(

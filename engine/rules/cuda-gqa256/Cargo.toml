@@ -4,19 +4,26 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "CUDA listed GQA-256 attention kernels, registered as lowering rules"
+description = "CUDA GQA-256, D=512 GQA attention and shared-expert ReLU^2 trellis kernels"
 
 [dependencies]
 tessera-cuda-attention = { workspace = true }
+tessera-cuda-rocm-trellis = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-attention = { workspace = true }
+tessera-cuda-linear = { workspace = true }
+tessera-gpukit = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
 tessera-kv = { workspace = true }
+tessera-linear = { workspace = true }
+tessera-mem = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

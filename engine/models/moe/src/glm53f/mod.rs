@@ -369,29 +369,29 @@ impl KdaAttn {
         lead: &[DimExpr],
         step: kda::Step,
     ) -> Tensor {
-        let pair = [KDA_HEADS.into(), KDA_DIM.into()];
         let heads = (lead, [KDA_HEADS, KDA_DIM]);
         let width = c.kda.head_dim as f32;
         let proj = [&self.q_proj, &self.k_proj, &self.v_proj];
         let taps = [&self.conv_q, &self.conv_k, &self.conv_v];
+        let g_a = h.matmul(&self.g_a);
         let [q, k, v] = kda::qkv(h, proj, taps, heads, width, step);
 
-        let fg = h
-            .matmul(&self.f_a)
-            .matmul(&self.f_b)
-            .add_vector(&self.dt_bias)
-            .reshape(cat(lead, pair));
-        let a_exp = self
-            .a_log
-            .stored()
-            .act(Act::Exp)
-            .reshape(vec![KDA_HEADS.into(), DimExpr::Const(1)])
-            .expand(1, KDA_DIM);
-        let decay = fg
-            .mul(&a_exp)
-            .act(Act::Sigmoid)
-            .scale(c.kda.gate_lower_bound);
-        let rate = h.matmul(&self.b_proj).act(Act::Sigmoid);
+        // Trace z before gates so bf16_multi leaves kda_ab intact.
+        let z = g_a.matmul(&self.g_b);
+        let [decay, rate] = kda::gates(
+            m,
+            h,
+            (
+                &self.f_a,
+                &self.f_b,
+                &self.dt_bias,
+                &self.a_log,
+                &self.b_proj,
+            ),
+            lead,
+            c.kda.gate_lower_bound,
+            [KDA_HEADS, KDA_DIM],
+        );
 
         let by = NormGate {
             norm: &self.o_norm,
@@ -399,7 +399,6 @@ impl KdaAttn {
             act: Act::Sigmoid,
             gate_first: true,
         };
-        let z = h.matmul(&self.g_a).matmul(&self.g_b);
         let gates = [&decay, &rate];
         kda::mix(
             m,
@@ -463,22 +462,20 @@ impl GlmIndexer {
         &self,
         m: &Model,
         c: &Config,
-        [h, qr, positions]: [&Tensor; 3],
+        [idx_q, idx_w, idx_k, idx_g]: [Tensor; 4],
+        positions: &Tensor,
         lead: &[DimExpr],
         step: Option<IdxStep<'_>>,
     ) -> Tensor {
         let ix = c.index;
-        let q = qr
-            .matmul(&self.wq_b)
-            .reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()]));
+        let q = idx_q.reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()]));
         let hw_scale = 1.0 / ((ix.heads * ix.dim) as f32).sqrt();
-        let hw = h.matmul(&self.weights_proj).scale(hw_scale);
-        let kv = h
-            .matmul(&self.wk)
+        let hw = idx_w.scale(hw_scale);
+        let kv = idx_k
             .center()
             .rms_norm(&self.k_norm, IDX_NORM_EPS)
             .add_vector(&self.k_bias);
-        let kg = h.matmul(&self.compress_gate);
+        let kg = idx_g;
         let cfg = GroupIndex {
             ratio: ix.ratio as u32,
             rope: 0,
@@ -563,18 +560,32 @@ impl DsaAttn {
         lead: &[DimExpr],
         step: Option<DsaStep<'_>>,
     ) -> Tensor {
-        let qr = h.matmul(&self.q_a).rms_norm(&self.q_norm, c.eps);
-        let latent = h.matmul(&self.kv_a).rms_norm(&self.kv_norm, c.eps);
+        let [idx_w, qa, kv, idx_k, idx_g] = [
+            &self.indexer.weights_proj,
+            &self.q_a,
+            &self.kv_a,
+            &self.indexer.wk,
+            &self.indexer.compress_gate,
+        ]
+        .map(|w| h.matmul(w));
+        let qr = qa.rms_norm(&self.q_norm, c.eps);
+        let (q_raw, idx_q) = (qr.matmul(&self.q_b), qr.matmul(&self.indexer.wq_b));
+        let latent = kv.rms_norm(&self.kv_norm, c.eps);
         let idx_step = step.as_ref().map(|st| IdxStep {
             slots: st.slots,
             raw: st.raw,
             grp: st.grp,
             tree: st.tree.map(|(rp, _, pa)| (rp, pa)),
         });
-        let picked = self.indexer.pick(m, c, [h, &qr, positions], lead, idx_step);
-        let q_nope = qr
-            .matmul(&self.q_b)
-            .reshape(cat(lead, [Heads.into(), NOPE.into()]));
+        let picked = self.indexer.pick(
+            m,
+            c,
+            [idx_q, idx_w, idx_k, idx_g],
+            positions,
+            lead,
+            idx_step,
+        );
+        let q_nope = q_raw.reshape(cat(lead, [Heads.into(), NOPE.into()]));
         let scale = 1.0 / (c.nope as f32).sqrt();
         let out = match step {
             None => {

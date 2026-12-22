@@ -145,13 +145,13 @@ impl SnapTrack {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn next_landmark(&self) -> u32 {
-        let bs = self.snaps.iter().filter(|&&(_, id)| id >= FIRST_BUCKET);
-        if bs.clone().count() >= 4
-            && let Some(&(_, id)) = bs
-                .filter(|&&(_, id)| self.pinned != Some(id))
-                .min_by_key(|&&(p, id)| (p, id))
-        {
+        self.next_landmark_at(None)
+    }
+
+    pub(crate) fn next_landmark_at(&self, incoming: Option<usize>) -> u32 {
+        if let Some(id) = self.evict_landmark(incoming) {
             return id;
         }
         let next = self
@@ -160,11 +160,11 @@ impl SnapTrack {
             .filter_map(|&(_, id)| (id >= FIRST_BUCKET).then_some(id + 1))
             .max()
             .unwrap_or(FIRST_BUCKET);
-        if self.pinned == Some(next) {
-            next + 1
-        } else {
-            next
-        }
+        next + u32::from(self.pinned == Some(next))
+    }
+
+    pub(crate) fn pinned(&self) -> Option<u32> {
+        self.pinned
     }
 
     /// The older free host ID for a long prompt end.
@@ -202,7 +202,7 @@ impl SnapTrack {
                     .iter()
                     .any(|&(p, id)| id >= FIRST_BUCKET && Self::landmark_bucket(p) == bucket)
             {
-                self.next_landmark()
+                self.next_landmark_at(Some(end))
             } else {
                 self.chunk_id()
             }
@@ -222,6 +222,12 @@ impl SnapTrack {
 }
 
 pub(crate) use crate::slot_snaps::{ExactSlot, match_exact};
+
+/// Pool and lane-count state changed by `Kept::grow`.
+pub struct KeptGrowSnapshot {
+    pool: Pool,
+    laned: Option<Vec<usize>>,
+}
 
 /// Dense: each slot is one page of `context` rows.
 pub struct Kept {
@@ -259,6 +265,20 @@ pub struct Kept {
 }
 
 impl Kept {
+    /// Captures the state changed by a paged grow operation.
+    pub fn grow_snapshot(&self) -> KeptGrowSnapshot {
+        KeptGrowSnapshot {
+            pool: self.pool.clone(),
+            laned: self.laned.clone(),
+        }
+    }
+
+    /// Restores a snapshot captured by `grow_snapshot`.
+    pub fn restore_grow(&mut self, snapshot: KeptGrowSnapshot) {
+        self.pool = snapshot.pool;
+        self.laned = snapshot.laned;
+    }
+
     pub fn new(slots: usize, context: usize) -> Self {
         Self {
             pool: Pool::new(slots, context, Box::new(Oldest::default())),

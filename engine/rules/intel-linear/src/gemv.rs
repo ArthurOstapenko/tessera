@@ -6,7 +6,8 @@ use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accept
 use tessera_linear::{MmDims, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Backend, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term,
+    Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");
@@ -26,7 +27,7 @@ fn mxfp8_v2_enabled() -> bool {
     std::env::var_os(MXFP8_V2_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "intel_gemv";
     // Rows 1..=16 ride GEMV, rows >= 17 ride XMX.
     max_m = 16, knob 1..=64;
@@ -308,7 +309,7 @@ struct IntelGemv {
 
 fn gemv_needs(k: &IntelGemv) -> Needs {
     Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: k.sched.smem(k.kind, k.split, k.chunk, k.reg, k.maxm, k.v2),
         group_threads: k.sched.threads(k.kind, k.split, k.chunk),
         compiler: true,
@@ -576,9 +577,13 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
     } else {
         Sched::WideM
     };
-    // Defer MXFP8 to XMX only when `intel_mm` accepts.
+    // Defer MXFP8 and shallow-K wide-N BF16 to XMX.
     let mm_min = tune.mxfp8_mm_min_m();
-    if kind == GemvForm::Mxfp8 && mm_min > 0 && m >= mm_min && crate::mm::mm_site_accepts(tree, mat)
+    if (kind == GemvForm::Mxfp8
+        && mm_min > 0
+        && m >= mm_min
+        && crate::mm::mm_site_accepts(tree, mat))
+        || (kind == GemvForm::Bf16 && crate::mm::mm_small_k(tree, mat))
     {
         return None;
     }

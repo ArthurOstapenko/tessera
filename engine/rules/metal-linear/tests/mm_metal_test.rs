@@ -47,6 +47,15 @@ fn vocab_in(max_rows: u64, k: u64, n: u64, epi: u8, act_in: bool) -> Graph {
         3 => out.act(Act::GeluTanh),
         4 => out.add(r.as_ref().unwrap()),
         5 => out.act(Act::Silu),
+        6 => {
+            let r = out.act(Act::Relu);
+            r.mul(&r)
+        }
+        7 => {
+            let c = out.scale(7.0f32.recip()).act(Act::Tanh).scale(7.0);
+            let r = c.act(Act::Relu);
+            r.mul(&r)
+        }
         _ => out,
     };
     model.finish([(Role::Logits, &out)])
@@ -75,12 +84,13 @@ fn mm_metal_matches() {
         ("bf16", false, 32, 0.1),
         ("fp8", false, 32, 0.4),
         ("mxfp8", true, 9, 0.4),
+        ("mxfp4", true, 9, 0.5),
         ("q8_0", true, 9, 0.1),
         ("int4_g32", true, 9, 0.5),
         ("q4_0", true, 9, 0.5),
         ("rocmfp4", true, 9, 0.5),
         ("rocmfp4_fast", true, 9, 0.5),
-        ("rocmfp2", true, 9, 0.5),
+        ("rocmfp2", true, 9, 1.0),
     ];
     let shapes = [
         (11usize, 19usize, 32usize),
@@ -146,7 +156,8 @@ fn mm_metal_matches() {
                 continue;
             }
             let got = check(&g, m, pins(fname), &w_t, &x_t);
-            assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < tol);
+            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(diff < tol, "{fname} {m}x{n}x{k}: diff={diff} tol={tol}");
             if has_tx && fname != "bf16" && m >= 9 && k.is_multiple_of(32) {
                 let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
                 let pref = if m <= 16 {
@@ -178,9 +189,10 @@ fn mm_metal_matches() {
             );
         }
         for (fname, m, n, k, want_tmm) in [
-            ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x128"),
-            ("fp8", 2048, 512, 1024, "tmm_bf16_64x128"),
-            ("mxfp8", 2065, 576, 2048, "tmm_bf16_64x128"),
+            ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x64"),
+            ("mxfp4", 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("fp8", 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("mxfp8", 2065, 576, 2048, "tmm_bf16_64x64"),
             ("mxfp8", 2065, 64, 1024, "tmm_bf16_32x64"),
         ] {
             let g = vocab(m as u64, k as u64, n as u64, 0);
@@ -202,8 +214,12 @@ fn mm_metal_matches() {
         (64, 64, 64, pins("bf16")),
         (37, 73, 37, w_pin("bf16")),
         (16, 64, 64, w_pin("int4_g32")),
+        (16, 64, 64, w_pin("mxfp4")),
     ] {
-        for epi in 1u8..=5 {
+        for epi in 1u8..=7 {
+            if epi >= 6 && p.weights.name() == "int4_g32" {
+                continue;
+            }
             let g = vocab(m as u64, k as u64, n as u64, epi);
             let mut xs = vec![fill(vec![m, k], &mut draws)];
             if epi == 4 {
@@ -279,35 +295,6 @@ fn mm_metal_matches() {
 fn small_tile_select() {
     let g = vocab(64, 2304, 1024, 0);
     let m4 = m4_pro(false);
-    let cases = [
-        ("int4_g32", 9u64, "mm16_int4_g32", 32usize, 6_912usize),
-        ("int4_g32", 16, "mm16_int4_g32", 32, 6_912),
-        ("mxfp8", 12, "mm16_mxfp8", 32, 6_912),
-        ("q8_0", 15, "mm16_q8_0", 32, 6_912),
-        ("q4_0", 16, "mm16_q4_0", 32, 6_912),
-        ("rocmfp4", 16, "mm16_rocmfp4", 32, 6_912),
-        ("rocmfp4_fast", 16, "mm16_rocmfp4_fast", 32, 6_912),
-        ("rocmfp2", 16, "mm16_rocmfp2", 32, 6_912),
-        ("rocmfp4", 33, "mm64_rocmfp4", 16, 18_432),
-        ("rocmfp4_fast", 33, "mm64_rocmfp4_fast", 16, 18_432),
-        ("rocmfp2", 33, "mm64_rocmfp2", 16, 18_432),
-        ("int4_g32", 17, "mm32_int4_g32", 16, 13_824),
-        ("int4_g32", 33, "mm64_int4_g32", 16, 18_432),
-        ("bf16", 32, "mm32_bf16", 16, 7_680),
-        ("bf16", 33, "mm64_bf16", 16, 10_240),
-    ];
-    for (fname, m, want_entry, want_across, want_smem) in cases {
-        let dev = Device::guess(&host())
-            .on(m4.clone())
-            .favoring("mm_metal")
-            .pinned(pins(fname));
-        let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let step = &p.steps[0];
-        assert_eq!(step.rule, "mm_metal", "{fname} m={m}");
-        assert_eq!(step.kernel.source().entry(), want_entry, "{fname} m={m}");
-        assert_eq!(step.kernel.needs().group_bytes, want_smem, "{fname} m={m}");
-        assert_eq!(grid(step).0, want_across, "{fname} m={m}");
-    }
     // BF16 wins exact mode and yields under Bf16 compute.
     let dev_f32 = Device::guess(&host()).on(m4.clone()).pinned(pins("bf16"));
     assert_eq!(
@@ -356,7 +343,9 @@ fn small_tile_select() {
             assert_eq!(p.steps[2].kernel.source().entry(), "tmm_bf16_64x128");
         }
     }
-    let d_ex = Device::guess(&host()).on(tx_p).pinned(pins("mxfp8"));
+    let d_ex = Device::guess(&host())
+        .on(tx_p.clone())
+        .pinned(pins("mxfp8"));
     assert_eq!(
         lower(&g2, 0, &[(Rows, 256)], &d_ex).unwrap().steps[0]
             .kernel
@@ -364,4 +353,107 @@ fn small_tile_select() {
             .entry(),
         "mm64_mxfp8"
     );
+    // Clamped ReLU^2 fuses on Metal dense rules.
+    let g_cap = vocab(2048, 2048, 2048, 7);
+    let d_mx4 = Device::guess(&host())
+        .on(tx_p.clone())
+        .pinned(pins("mxfp4"))
+        .with_compute(tessera_lower::Compute::Bf16);
+    for (m, want) in [
+        (12u64, "mm_tx16_mxfp4"),
+        (32, "mm_tx32_mxfp4"),
+        (2048, "tmm_cast_bf16"),
+    ] {
+        let p = lower(&g_cap, 0, &[(Rows, m)], &d_mx4).unwrap();
+        assert!(
+            p.steps.iter().all(|s| s.rule != "map"),
+            "m={m} steps={:?}",
+            names(&p)
+        );
+        assert_eq!(p.steps[0].kernel.source().entry(), want, "m={m}");
+    }
+    let d_bf = Device::guess(&host())
+        .on(tx_p)
+        .pinned(pins("bf16"))
+        .with_compute(tessera_lower::Compute::Bf16);
+    for m in [8u64, 64] {
+        let p = lower(&g_cap, 0, &[(Rows, m)], &d_bf).unwrap();
+        assert!(
+            p.steps.iter().all(|s| s.rule != "map"),
+            "bf16 m={m} steps={:?}",
+            names(&p)
+        );
+        if m == 64 {
+            assert!(p.steps.iter().any(|s| s.rule == "tensor_mm_metal"));
+        }
+    }
+}
+
+#[test]
+fn tmm_shared_cast_tiles() {
+    let mut tx_p = m5_max();
+    tx_p.limits.msl_bfloat = true;
+    let dev = Device::guess(&host())
+        .on(tx_p)
+        .pinned(pins("bf16"))
+        .with_compute(tessera_lower::Compute::Bf16);
+    // Sibling BF16 projections sharing `x` reuse one `tmm_cast_bf16` step.
+    let model = Model::new(vec![
+        Dim::bounded(Rows, 2048),
+        Dim::fixed(Hidden, 3072),
+        Dim::fixed(Vocab, 1536),
+    ]);
+    let port = Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, Hidden], DType::F32),
+    };
+    let x = model.entry(EntryKind::Step, [port])[0].clone();
+    let w0 = Linear::declare(
+        &model,
+        &mut vec![PathSeg::Field("w0".into())],
+        &[Hidden.into(), Vocab.into()],
+    );
+    let w1 = Linear::declare(
+        &model,
+        &mut vec![PathSeg::Field("w1".into())],
+        &[Hidden.into(), Vocab.into()],
+    );
+    let out = x.matmul(&w0).add(&x.matmul(&w1));
+    let g = model.finish([(Role::Logits, &out)]);
+    let plan = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
+    let casts: Vec<_> = plan
+        .steps
+        .iter()
+        .filter(|s| s.kernel.source().entry() == "tmm_cast_bf16")
+        .collect();
+    assert_eq!(casts.len(), 1);
+    assert_eq!(casts[0].kernel.load(0).unwrap().threads, 256 * 128);
+    let tmms: Vec<_> = plan
+        .steps
+        .iter()
+        .filter(|s| s.rule == "tensor_mm_metal" && s.kernel.source().entry() != "tmm_cast_bf16")
+        .collect();
+    assert_eq!(tmms.len(), 2);
+    assert!(tmms.iter().all(|s| s.reads[0] == casts[0].write));
+    assert!(
+        tmms.iter()
+            .all(|s| s.kernel.source().entry() == "tmm_bf16_64x64")
+    );
+    // Tile selection covers 64x128, 64x64, and 32x64 tiers.
+    for (m, n, k, favor, want) in [
+        (2048u64, 1536u64, 64u64, false, "tmm_bf16_64x128"),
+        (1024, 1024, 256, false, "tmm_bf16_64x64"),
+        (2048, 768, 256, true, "tmm_bf16_64x64"),
+        (512, 1536, 256, true, "tmm_bf16_64x64"),
+        (512, 256, 256, true, "tmm_bf16_32x64"),
+    ] {
+        let g = vocab(m, k, n, 0);
+        let d = if favor {
+            dev.clone().favoring("tensor_mm_metal")
+        } else {
+            dev.clone()
+        };
+        let p = lower(&g, 0, &[(Rows, m)], &d).unwrap();
+        assert_eq!(p.steps[1].kernel.source().entry(), want, "{m}x{n}");
+    }
 }

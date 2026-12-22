@@ -1,4 +1,4 @@
-//! Scoped `rows=` and `chip=` knob tests for `tessera-kernels`.
+//! Scoped knobs and view tile knobs for `tessera-kernels`.
 
 use tessera_kernels as _;
 
@@ -6,13 +6,22 @@ use tessera_graph::DimName::{HeadDim, Heads, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimName, Graph, Shape as GraphShape, TensorType};
 use tessera_lower::{Device, Plan, Shape, lower};
 use tessera_rule_cases::testing::{cuda_gpu, rule_step};
+use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{self, floats};
 use tessera_trace::{EntryKind, Model, Port, Role};
+
+mod common;
 
 const SIZES: [(DimName, u64); 2] = [(Seqs, 2), (Rows, 3)];
 
 fn dims() -> Vec<Dim> {
     vec![Dim::bounded(Seqs, 4), Dim::bounded(Rows, 8)]
+}
+
+/// `dims()` plus `inner`, one input over all three, then `f`.
+fn unary(inner: Dim, f: impl FnOnce(&tessera_trace::Tensor) -> tessera_trace::Tensor) -> Graph {
+    let name = inner.name;
+    common::unary([dims(), vec![inner]].concat(), [Seqs, Rows, name], f)
 }
 
 fn gpu_dev(rule: Option<&str>, spec: Option<&str>) -> Device {
@@ -153,15 +162,7 @@ fn stage_knobs_scoped() {
         });
     }
     // Lane-sum ahead scoped by plan Rows=3.
-    let sum_g = {
-        let m = Model::new(vec![
-            Dim::bounded(Seqs, 4),
-            Dim::bounded(Rows, 8),
-            Dim::fixed(Hidden, 64),
-        ]);
-        let [x] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, Hidden])]);
-        m.finish([(Role::Logits, &x.center())])
-    };
+    let sum_g = unary(Dim::fixed(Hidden, 64), |x| x.center());
     let plan = lower(&sum_g, 0, &SIZES, &gpu_dev(Some("lane_sum"), None)).unwrap();
     let step = rule_step(&plan, "lane_sum", None);
     let key = |p: &Plan| rule_step(p, "lane_sum", None).kernel.load_key().unwrap();
@@ -186,15 +187,7 @@ fn plan_rows_scoped() {
         "plan_gather_x2".to_string(),
         |p| step_entry(p, "gather"),
     );
-    let clip_g = {
-        let m = Model::new(vec![
-            Dim::bounded(Seqs, 4),
-            Dim::bounded(Rows, 8),
-            Dim::fixed(HeadDim, 8),
-        ]);
-        let [x] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, HeadDim])]);
-        m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))])
-    };
+    let clip_g = unary(Dim::fixed(HeadDim, 8), |x| x.l2_clip(1.0, 1e-3));
     check_scope(
         &clip_g,
         Some("lane_l2_clip"),
@@ -203,15 +196,7 @@ fn plan_rows_scoped() {
         "lane_l2_clip",
         |p| p.steps[0].rule,
     );
-    let view_g = {
-        let m = Model::new(vec![
-            Dim::bounded(Seqs, 4),
-            Dim::bounded(Rows, 8),
-            Dim::fixed(Hidden, 320),
-        ]);
-        let [x] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, Hidden])]);
-        m.finish([(Role::Logits, &x.slice(2, 1, 128))])
-    };
+    let view_g = unary(Dim::fixed(Hidden, 320), |x| x.slice(2, 1, 128));
     check_scope(
         &view_g,
         None,
@@ -220,4 +205,28 @@ fn plan_rows_scoped() {
         "plan_strided_t8".to_string(),
         |p| step_entry(p, "view"),
     );
+}
+
+#[test]
+fn tile_launch_coverage() {
+    let dims = vec![Dim::fixed(Rows, 3), Dim::fixed(Hidden, 262)];
+    let g = common::unary(dims, [Rows, Hidden], |x| x.slice(1, 1u64, 259u64));
+    for (tile, min, entry, threads) in [
+        (64, 32, "plan_strided_t2", 480),
+        (128, 128, "plan_strided_t4", 288),
+        (256, 32, "plan_strided_t8", 192),
+        (96, 32, "plan_strided_t3", 288),
+        (64, 512, "plan_strided", 777),
+    ] {
+        let mut dev = Device::guess(&host()).favoring("view");
+        for (key, value) in [("contiguous_tile", tile), ("dispatch_min_inner", min)] {
+            dev.knobs.parse(&format!("view:{key}={value}")).unwrap();
+        }
+        let p = lower(&g, 0, &[], &dev).unwrap();
+        let step = rule_step(&p, "view", None);
+        assert_eq!(step.kernel.source().entry(), entry);
+        assert!(matches!(step.kernel.launches(step)[0].shape, Shape::Line(n) if n == threads));
+        let ins = common::inputs(&g, &[], &mut tessera_testkit::Noise(7));
+        common::parity(&g, &[], &ins, 0.0, entry, |_| p.clone());
+    }
 }

@@ -1,26 +1,29 @@
 use super::draft::{SpecRun, retune_step, serve_tuned, settle};
 use super::intake::{Arrival, Feed, Waker};
 use super::tune::{Asked, ReloadMode, Tuner};
-use std::sync::{Arc, mpsc};
-use tessera_engine::{Engine, Error, Norm, Recipe, Request, Settings, Sink, SpecStats};
+use std::sync::{Arc, mpsc, mpsc::Sender};
+use tessera_engine::{Engine, Error, Event, Norm, Recipe, Request, Settings, Sink, SpecStats};
 use tessera_engine::{PathSeg, Pins, form, testing::host_settings, turns::Turns};
 use tessera_engine::{metrics::WAITING, progress::Progress, progress::Unit};
 use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
-use tessera_tasks::{Job, api::Info, api::Tune};
+use tessera_tasks::{Job, api::Tune};
 #[test]
 fn draft_waiting_metrics() {
-    struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize);
+    struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize, Option<Error>);
     impl SpecRun for Spy {
-        fn generate(&mut self, _: Request, _: &mut Sink) -> Result<SpecStats, Error> {
+        fn generate(&mut self, _: Request, sink: &mut Sink) -> Result<SpecStats, Error> {
             self.0.push(WAITING.get());
+            if let Some(err) = self.3.take() {
+                return Err(err);
+            }
             if let Some(tx) = self.1.take() {
-                tx.send(Job::new(Request::default(), Box::new(|_| true)))
-                    .unwrap();
+                let _ = tx.send(Job::new(Request::default(), Box::new(|_| true)));
                 self.0.push(WAITING.get());
             }
             if self.2 > 0 && self.0.len() >= self.2 {
                 return Err(Error::Guided);
             }
+            let _ = sink(Event::Token(7));
             Ok(SpecStats::default())
         }
         fn settle(&mut self) -> Result<(), Error> {
@@ -30,32 +33,49 @@ fn draft_waiting_metrics() {
             Ok(())
         }
     }
-    let job = || Job::new(Request::default(), Box::new(|_| true));
+    let mk = |c: Sender<_>| Job::new(Default::default(), Box::new(move |e| c.send(e).is_ok()));
     let feed = |rx| Feed::new(rx, Box::new(Arrival::default()));
-    let peer = job();
-    let ((tx, rx), mut spy) = (mpsc::channel(), Spy(Vec::new(), None, 0));
-    tx.send(job()).unwrap();
-    spy.1 = Some(tx);
-    serve_tuned(&Settings::default(), &mut feed(rx), None, "test", &mut spy).unwrap();
+    let ((ev, got), (tx, rx)) = (mpsc::channel(), mpsc::channel());
+    let (peer, d) = (mk(ev.clone()), Settings::default());
+    tx.send(mk(ev.clone())).unwrap();
+    let mut spy = Spy(vec![], Some(tx), 0, None);
+    serve_tuned(&d, &mut feed(rx), None, ("test", true), &mut spy).unwrap();
     assert_eq!((spy.0, WAITING.get()), (vec![1, 2, 1], 1));
-    let ((tx, rx), mut spy) = (mpsc::channel(), Spy(Vec::new(), None, 2));
-    (0..3).for_each(|_| tx.send(job()).unwrap());
-    drop(tx);
-    assert!(serve_tuned(&Settings::default(), &mut feed(rx), None, "test", &mut spy).is_err());
-    assert_eq!((spy.0, WAITING.get()), (vec![3, 2], 1));
+    let (mut s, (tx, rx), r) = (host_settings(), mpsc::channel(), Default::default());
+    s.memory = tessera_engine::Memory::Bytes(1);
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
+    let mut spy = Spy(vec![], None, 3, Engine::open(g, 16, &r, &s).err());
+    (0..4).for_each(|_| tx.send(mk(ev.clone())).unwrap());
+    drop((tx, ev));
+    assert!(serve_tuned(&s, &mut feed(rx), None, ("t", true), &mut spy).is_err());
+    assert_eq!((spy.0, WAITING.get()), (vec![4, 3, 2], 1));
     drop(peer);
-    assert_eq!(WAITING.get(), 0);
+    let got: Vec<_> = got.iter().collect();
+    let e = &got[1];
+    assert!(matches!(e, Event::Error { message: m, retryable: false } if m.contains("available")));
+    assert!(got[2] == Event::Token(7) && WAITING.get() == 0);
 }
 #[test]
 fn mtp_recipe_paged() {
-    let (s, mut o) = (
-        tessera_engine::testing::host_settings(),
-        crate::start::Options::default(),
-    );
+    let (s, mut o) = (host_settings(), crate::start::Options::default());
     let d = |o: &_| super::mtp::draft_recipe((o, &s), Default::default(), &None, true);
     assert!(d(&o).kept.page().is_none());
     o.kv_stores.push("ram:,size=1M".into());
     assert!(d(&o).kept.page().is_some());
+    let mut c = tessera_engine::qwen35::small();
+    (c.stack.max_seqs, c.stack.max_context) = (1, 16);
+    c.stack.taps = vec![tessera_engine::qwen35::mtp_tap_layer(&c)];
+    let tg = tessera_engine::qwen35::stepper(&c);
+    let mg = tessera_engine::qwen35::mtp_stepper(&tessera_engine::qwen35::mtp_config(&c));
+    let mut e = Engine::open(tg, 16, &Recipe::default(), &s).unwrap();
+    let mut dr = tessera_engine::MtpDrafter::open(mg, 16, &Recipe::default(), &s).unwrap();
+    let mut mo = crate::start::Options::default();
+    mo.given.insert("--prefix-marks", vec!["0".into()]);
+    assert!(super::mtp::check_mtp_marks(&mo, &mut e, &mut dr).is_ok());
+    mo.given.insert("--prefix-marks", vec!["64".into()]);
+    assert!(super::mtp::check_mtp_marks(&mo, &mut e, &mut dr).is_err());
+    mo.given.insert("--reuse-prefix", vec![]);
+    assert!(super::mtp::check_mtp_marks(&mo, &mut e, &mut dr).is_ok());
 }
 #[test]
 fn retune_target_paths() {
@@ -253,12 +273,11 @@ fn spec_kv_startup() {
     assert!(e0.contains("ranks differ, kinds [0, 2]") && e1.contains("ranks differ, kinds [0, 2]"));
     // Asymmetric MTP drafter failure fails both ranks cleanly.
     let ssd = |tag: &str| {
-        let d = tessera_testkit::scratch(&format!("{}-{tag}", std::process::id()));
+        let d = tessera_testkit::Scratch::new(tag);
         (vec![format!("ssd:{},size=1M", d.display())], d)
     };
     let [lead, other] = crate::ranks_test::pair();
-    let ((k0, d0), (k1, d1)) = (ssd("mtpf0"), ssd("mtpf1"));
-    std::fs::create_dir_all(&d1).unwrap();
+    let ((k0, _d0), (k1, d1)) = (ssd("mtpf0"), ssd("mtpf1"));
     std::fs::write(d1.join("mtp"), b"x").unwrap();
     let (r1, s1, p1) = (paged.clone(), s.clone(), p.clone());
     let f = std::thread::spawn(move || {
@@ -276,7 +295,7 @@ fn spec_kv_startup() {
     );
     // SSD attaches, slot skew fails, and parse errors agree.
     let [lead, other] = crate::ranks_test::pair();
-    let ((k0, d2), (k1, d3)) = (ssd("mtpok0"), ssd("mtpok1"));
+    let ((k0, _d2), (k1, _d3)) = (ssd("mtpok0"), ssd("mtpok1"));
     let (r1, s1, p1) = (paged.clone(), s.clone(), p.clone());
     let f = std::thread::spawn(move || {
         let (mut e, mut d) = open_spec_pair(&other, &r1, &r1);
@@ -304,17 +323,8 @@ fn spec_kv_startup() {
     let (ok1, s1, k1_skip, b1) = f.join().unwrap();
     let (s1, b1) = (s1.unwrap_err(), b1.unwrap_err());
     assert!(ok0 && ok1 && k0_skip.is_none() && k1_skip.is_none() && e.kv_store_stats().is_some());
-    assert!(
-        s0 == s1 && s0.contains("ranks differ, active [0, 1]"),
-        "{s0} | {s1}"
-    );
-    assert!(
-        b0.contains("rank 1:") && b1.contains("rank 1:"),
-        "{b0} | {b1}"
-    );
-    for dir in [d0, d1, d2, d3] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    assert!(s0 == s1 && s0.contains("ranks differ, active [0, 1]"));
+    assert!(b0.contains("rank 1:") && b1.contains("rank 1:"));
 }
 #[test]
 fn draft_head_recipe() {
@@ -352,10 +362,6 @@ fn draft_head_rejects() {
     let t = Arc::new(Turns::new(tessera_routes::mocks::RULES));
     let sl = Default::default();
     let st = Progress::default().step("l", Unit::Items, None);
-    let info = Info {
-        name: "m".into(),
-        context: 16,
-    };
-    let l = super::Load::new(&o, info, &sl, st, None, &t);
+    let l = super::Load::new(&o, crate::loading_test::INFO, &sl, st, None, &t);
     assert!(super::mtp::open(&l, host_settings()).is_err_and(|e| e.contains("headless")));
 }

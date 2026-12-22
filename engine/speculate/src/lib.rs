@@ -1,18 +1,11 @@
 //! Speculative decoders that draft tokens for a target to verify.
 
-mod batch_dfly;
-mod batch_dual;
-mod batch_spec;
-mod dfly_draft;
-mod dual;
-mod mtp_draft;
-mod spec_loop;
-mod speculate;
+tessera_automod::dir!("src", private);
 
 pub use batch_dfly::BatchDfly;
 pub use batch_dual::BatchDFlash;
 pub use batch_spec::BatchMtp;
-pub use batch_spec::tuned::is_live_spec;
+pub use batch_spec::tuned::{is_live_spec, served_knob};
 pub use dfly_draft::{DflySpeculate, dfly_ring_slack};
 pub use dual::{DualSelector, DualSpeculate};
 pub use mtp_draft::MtpSpeculate;
@@ -23,6 +16,7 @@ pub use tessera_speculate_core::suffix::PromptLookup;
 use tessera_speculate_core::{draft_vocab, guided_wire, spec_len, suffix};
 use tessera_speculate_draft::solo;
 pub use tessera_speculate_draft::{DflyDrafter, DraftProbe, Drafter, MtpDrafter};
+pub use tessera_speculate_tree::{MAX_TREE_NODES, parents_from_meta};
 
 #[doc(hidden)]
 pub use batch_dual::round::SlotDraft;

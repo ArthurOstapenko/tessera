@@ -1,13 +1,11 @@
 //! A forward graph with its weights, launched as a whole.
 
-use crate::input::{Bytes, FIXED, Input, RESIDENT_IDS, Resident};
 use crate::retune::Loaded;
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use tessera_engine_hooks::{Error, resolve_activations, stored_device};
-use tessera_engine_settings::Reads;
 use tessera_engine_settings::progress::{Progress, Unit};
+use tessera_engine_settings::{Memory, Reads};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Knobs, Plan, Recipe, Settings, Slot, Weight};
@@ -15,6 +13,9 @@ use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
 use tessera_run::{Run, open, trim_heap};
 
 mod batch;
+mod input;
+pub use input::{Handoff, Input, Resident};
+use input::{Bytes, FIXED};
 
 /// Bounded dimensions and their values for one launch.
 type Bound = Vec<(DimName, u32)>;
@@ -58,7 +59,7 @@ impl Planned {
         let (plan, bound) = plans.upto_shared(g, entry, sizes, buckets, device)?;
         // A variant reads the weights the first plan loaded.
         if at > 0 && !self.loaded.covers(&plan) {
-            return Err(Error::VariantWeights(at));
+            return Err(tessera_run::Error::VariantWeights(at).into());
         }
         Ok((plan, bound))
     }
@@ -78,101 +79,6 @@ struct Layout {
     sizes: Vec<(DimName, u64)>,
     planned: Vec<(DimName, u64)>,
     bucketed: bool,
-}
-
-/// Two packed matrices and leading zero rows.
-struct Tail<'a> {
-    pad: usize,
-    first: usize,
-    rest: Box<Handoff<'a>>,
-    id: u64,
-}
-
-/// Leading rows of one output that [`Model::launch`] left in place.
-pub struct Handoff<'a> {
-    model: &'a Model,
-    tail: Option<Tail<'a>>,
-    at: usize,
-    pub(crate) shape: Vec<usize>,
-}
-
-impl<'a> Handoff<'a> {
-    /// Joins two F32 matrices, padding on the left.
-    pub fn stack(mut self, rest: Self, pad: usize) -> Result<Self, Error> {
-        if self.tail.is_some()
-            || rest.tail.is_some()
-            || self.shape.len() != 2
-            || rest.shape.len() != 2
-            || self.shape[1] != rest.shape[1]
-            || !std::ptr::eq(self.model, rest.model)
-        {
-            return Err(Error::Rows);
-        }
-        let (first, most) = (self.shape[0], isize::MAX as usize / 4);
-        let rows = (first.checked_add(rest.shape[0]))
-            .and_then(|v| v.checked_add(pad))
-            .filter(|r| r.checked_mul(self.shape[1]).is_some_and(|n| n <= most))
-            .ok_or(Error::Rows)?;
-        self.shape[0] = rows;
-        self.tail = Some(Tail {
-            pad,
-            first,
-            rest: Box::new(rest),
-            id: RESIDENT_IDS.fetch_add(1, Ordering::Relaxed),
-        });
-        Ok(self)
-    }
-
-    /// The output's slot, address and device, if on a device.
-    fn device(&self) -> Option<(Slot, u64, String)> {
-        let (Executor::Planned(p), Some(Left::Planned(layout))) =
-            (&self.model.executor, &self.model.left)
-        else {
-            return None;
-        };
-        if layout.bucketed {
-            let at = &self.model.graph.entries[layout.entry].outputs[self.at];
-            let axes = &self.model.graph.nodes[at.node.0 as usize].ty.shape;
-            let stored = extents(&self.model.graph, axes, &layout.planned);
-            let real = extents(&self.model.graph, axes, &layout.sizes);
-            let buckets = &self.model.buckets;
-            // A padded inner or derived axis moves the rows.
-            if stored[1..] != self.shape[1..] || padded(axes, &stored, &real, buckets).is_err() {
-                return None;
-            }
-        }
-        let slot = layout.plan.outputs[self.at].slot;
-        Some((slot, p.runner.address(slot)?, p.runner.device()))
-    }
-
-    /// The rows on the host.
-    pub fn to_host(&self) -> Result<Tensor, Error> {
-        let m = self.model;
-        if let Some(tail) = &self.tail {
-            let a = m.handoff(self.at, tail.first)?.to_host()?;
-            let b = tail.rest.to_host()?;
-            let mut rows = Vec::new();
-            rows.try_reserve_exact(self.shape[0] * self.shape[1])
-                .map_err(|_| Error::Rows)?;
-            rows.resize(tail.pad * self.shape[1], 0.);
-            rows.extend_from_slice(a.floats().map_err(|_| Error::Rows)?);
-            rows.extend_from_slice(b.floats().map_err(|_| Error::Rows)?);
-            return Ok(Tensor::f32(self.shape.clone(), rows));
-        }
-        let full = match (&m.executor, &m.left) {
-            (Executor::Planned(p), Some(Left::Planned(layout))) => {
-                cut(p, &m.graph, layout, &m.buckets, self.at, &self.shape)?
-            }
-            (_, Some(Left::Host(_, outs))) => {
-                let t = &outs[self.at];
-                let row = t.len() / t.shape[0].max(1) * t.dtype().bytes();
-                let bytes = &t.bytes()[..self.shape[0] * row];
-                Tensor::from_bytes(self.shape.clone(), t.dtype(), bytes)
-            }
-            _ => unreachable!("a handoff needs a launch"),
-        };
-        Ok(full)
-    }
 }
 
 /// Outputs of the last [`Model::launch`], in place.
@@ -320,20 +226,56 @@ fn floats(g: &Graph, at: usize, w: &Weight) -> Tensor {
     }
 }
 
+/// Maximum size of every bounded dimension in `g`.
+fn max_bounds(g: &Graph) -> Vec<(DimName, u64)> {
+    g.dims
+        .iter()
+        .filter_map(|d| match d.size {
+            Size::Bounded(max) => Some((d.name, max)),
+            Size::Fixed(_) => None,
+        })
+        .collect()
+}
+
+/// Minimum launch size of every bounded dimension in `g`.
+fn min_bounds(g: &Graph) -> Vec<(DimName, u64)> {
+    g.dims
+        .iter()
+        .filter_map(|d| match d.size {
+            Size::Bounded(max) => Some((d.name, if ported(g, 0, d.name) { 1 } else { max })),
+            Size::Fixed(_) => None,
+        })
+        .collect()
+}
+
 impl Model {
     /// A runner for `graph`, else the interpreter.
     pub fn open(graph: Graph, recipe: &Recipe, settings: &Settings) -> Result<Self, Error> {
+        Self::open_with(graph, recipe, settings, true)
+    }
+
+    /// As `open`, without warming maximum bounds (for sparse-growth graphs).
+    pub(crate) fn open_lazy(
+        graph: Graph,
+        recipe: &Recipe,
+        settings: &Settings,
+    ) -> Result<Self, Error> {
+        Self::open_with(graph, recipe, settings, false)
+    }
+
+    fn open_with(
+        graph: Graph,
+        recipe: &Recipe,
+        settings: &Settings,
+        warm: bool,
+    ) -> Result<Self, Error> {
         let device = Device::guess(settings).with(recipe);
-        let probe: Vec<(DimName, u64)> = (graph.dims.iter())
-            .filter_map(|d| match d.size {
-                Size::Bounded(max) => Some((d.name, max)),
-                Size::Fixed(_) => None,
-            })
+        let bounded: Vec<DimName> = (graph.dims.iter())
+            .filter(|d| matches!(d.size, Size::Bounded(_)))
+            .map(|d| d.name)
             .collect();
-        let bounded: Vec<DimName> = probe.iter().map(|&(name, _)| name).collect();
-        let least: Vec<(DimName, u64)> = (probe.iter())
-            .map(|&(d, max)| (d, if ported(&graph, 0, d) { 1 } else { max }))
-            .collect();
+        let least = min_bounds(&graph);
+        let probe = max_bounds(&graph);
         let mut plans = Cache::default();
         let planned = match resolve_activations(&device, &graph, 0, &probe) {
             Ok(dev) => plans.lower(&graph, 0, &least, &dev).map_err(Error::from),
@@ -347,6 +289,7 @@ impl Model {
                 let plan = planned?;
                 let mut loaded = Loaded::from_plan(&plan);
                 let mut runner = open(plan, settings)?;
+                runner.profiling(settings.profile.is_some());
                 let device = stored_device(runner.as_mut(), recipe, settings, None, false)?;
                 let device = resolve_activations(&device, &graph, 0, &probe)?;
                 if recipe.pins.needs_resolve() {
@@ -354,10 +297,15 @@ impl Model {
                     let plan = plans.lower(&graph, 0, &least, &device)?;
                     loaded = Loaded::from_plan(&plan);
                     runner.replan(&plan)?;
-                    if tessera_run::check::active() && probe != least {
-                        let full = plans.lower(&graph, 0, &probe, &device)?;
-                        runner.replan(&full)?;
-                    }
+                }
+                if warm
+                    && probe != least
+                    && (tessera_run::sizer::counting()
+                        || tessera_run::check::active()
+                        || matches!(settings.memory, Memory::Bytes(_)))
+                {
+                    let (full, _) = plans.upto_shared(&graph, 0, &probe, &[], &device)?;
+                    runner.replan_shared(full)?;
                 }
                 Executor::Planned(Box::new(Planned {
                     runner,
@@ -415,14 +363,37 @@ impl Model {
         weights: &[Weight],
         progress: &Progress,
     ) -> Result<Self, Error> {
+        Self::open_loaded_with(graph, recipe, settings, weights, progress, true)
+    }
+
+    /// Opens `graph` lazily and loads `weights`, skipping max-bound warming.
+    pub fn open_loaded_lazy(
+        graph: Graph,
+        recipe: &Recipe,
+        settings: &Settings,
+        weights: &[Weight],
+        progress: &Progress,
+    ) -> Result<Self, Error> {
+        Self::open_loaded_with(graph, recipe, settings, weights, progress, false)
+    }
+
+    fn open_loaded_with(
+        graph: Graph,
+        recipe: &Recipe,
+        settings: &Settings,
+        weights: &[Weight],
+        progress: &Progress,
+        warm: bool,
+    ) -> Result<Self, Error> {
         let compiling = progress.step("compile", Unit::Items, None);
-        let mut model = Self::open(graph, recipe, settings)?;
+        let mut model = Self::open_with(graph, recipe, settings, warm)?;
         compiling.finish();
         let step = progress.step("weights", Unit::Items, Some(weights.len() as u64));
         for (at, w) in weights.iter().enumerate() {
             model.load_one(at as u32, w)?;
             step.add(1);
         }
+        model.mark_weights_loaded();
         step.finish();
         trim_heap();
         Ok(model)
@@ -433,8 +404,16 @@ impl Model {
         for (at, w) in weights.iter().enumerate() {
             self.load_one(at as u32, w)?;
         }
+        self.mark_weights_loaded();
         trim_heap();
         Ok(())
+    }
+
+    /// Marks weights loaded so sizing clears the load copy.
+    pub fn mark_weights_loaded(&mut self) {
+        if let Executor::Planned(p) = &mut self.executor {
+            p.runner.mark_weights_loaded();
+        }
     }
 
     /// Takes the weight at `at`, so weights can stream in.
@@ -479,6 +458,25 @@ impl Model {
     /// Whether the underlying runner supports side-lane overlap.
     pub fn supports_overlap(&self) -> bool {
         matches!(&self.executor, Executor::Planned(p) if p.runner.supports_overlap())
+    }
+
+    /// Lowers and replans the graph at maximum bounded dimensions.
+    pub fn warm_bounds(&mut self) -> Result<(), Error> {
+        if self.pending.is_some() {
+            let _ = self.finish_overlap()?;
+        }
+        let Executor::Planned(p) = &mut self.executor else {
+            return Ok(());
+        };
+        let probe = max_bounds(&self.graph);
+        if probe.is_empty() || probe == min_bounds(&self.graph) {
+            return Ok(());
+        }
+        let (plan, _) = p
+            .plans
+            .upto_shared(&self.graph, 0, &probe, &self.buckets, &p.device)?;
+        p.runner.replan_shared(plan)?;
+        Ok(())
     }
 
     /// Plans a launch on `inputs` without running it.
@@ -739,12 +737,7 @@ impl Model {
 
     /// Returns lowering diagnostics at maximum bounded graph sizes.
     pub fn explain_max(&mut self) -> Result<Option<(tessera_lower::Report, Arc<Plan>)>, Error> {
-        let probe: Vec<(DimName, u64)> = (self.graph.dims.iter())
-            .filter_map(|d| match d.size {
-                Size::Bounded(max) => Some((d.name, max)),
-                Size::Fixed(_) => None,
-            })
-            .collect();
+        let probe = max_bounds(&self.graph);
         self.explain_launch(&probe)
     }
 

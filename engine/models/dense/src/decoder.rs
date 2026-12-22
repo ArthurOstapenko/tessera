@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::rope_scale::{
+use tessera_models_core::shared::rope_scale::{
     Base, Params, ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, scale, table_dims,
 };
 use tessera_models_core::shared::Swiglu;

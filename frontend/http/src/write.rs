@@ -89,7 +89,7 @@ pub(crate) fn answer(
     if let Some(origin) = limits.cors.as_deref() {
         write_cors(&mut extra, origin);
     }
-    for (name, value) in &response.headers {
+    for (name, value) in &response.extra {
         extra += &format!("{name}: {value}\r\n");
     }
     let events = match response.body {

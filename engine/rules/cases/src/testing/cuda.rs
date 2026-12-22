@@ -9,8 +9,8 @@ use tessera_lower::form::{BF16_FORM, Load, Pins};
 use tessera_lower::{Compute, Device, Limits, Plan, Settings, Source, Step, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 pub fn cuda_host(
     arch: &str,
@@ -47,6 +47,48 @@ pub fn cuda_sized(arch: &str, name: &str, units: usize, bw: f64, mx8: Option<boo
     p
 }
 
+/// Builds a CUDA test platform with optional dynamic smem.
+pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platform {
+    let mut p = Platform {
+        backend: "cuda".into(),
+        arch: arch.into(),
+        units,
+        bandwidth: bw,
+        ..Platform::host(Limits {
+            group_bytes: 48 * 1024,
+            dynamic_group_bytes: dyn_bytes,
+            ..Limits::assumed()
+        })
+    };
+    if arch.starts_with("sm_12") {
+        p.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    }
+    p
+}
+
+pub fn cuda_asked(arch: &str, name: &str, group_bytes: usize, bw: f64, intg: bool) -> Platform {
+    let limits = Limits {
+        lanes: 32,
+        group_bytes,
+        ..Limits::assumed()
+    };
+    Platform::new(Asked {
+        backend: "cuda",
+        arch: arch.into(),
+        name: name.into(),
+        driver: String::new(),
+        limits,
+        units: 48,
+        bandwidth: bw,
+        integrated: intg,
+        memory: 128 << 30,
+    })
+}
+
+pub fn rule_steps<'a>(plan: &'a Plan, rule: &str) -> Vec<&'a Step> {
+    plan.steps.iter().filter(|s| s.rule == rule).collect()
+}
+
 pub fn step_entry(step: &Step) -> &'static str {
     match step.kernel.source() {
         Source::Fixed { entry, .. } => entry,
@@ -66,6 +108,51 @@ pub fn cuda_settings() -> Option<Settings> {
     (picked() == Some(Backend::Cuda))
         .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
         .flatten()
+}
+
+/// `cuda_settings`, asserting a run when CUDA is picked.
+pub fn cuda_settings_strict() -> Option<Settings> {
+    let set = cuda_settings();
+    assert!(set.is_some() || picked() != Some(Backend::Cuda), "cuda");
+    set
+}
+
+/// A GB10 host on `arch` with BF16 and MXFP8 tiles.
+pub fn cuda_gb10(arch: &str) -> Platform {
+    cuda_host(arch, "NVIDIA GB10", 99 * 1024, true, Some(true))
+}
+
+/// `dev` with each `kernel:kv` knob of `kvs`.
+pub fn with_knobs(mut dev: Device, kernel: &str, kvs: &[&str]) -> Device {
+    for kv in kvs {
+        dev.knobs.parse(&format!("{kernel}:{kv}")).unwrap();
+    }
+    dev
+}
+
+/// Runs `plan` with `weights` and returns the first output.
+pub fn gpu_out(plan: Plan, set: &Settings, weights: &[&Tensor], ins: &[Tensor]) -> Vec<f32> {
+    let mut rt = open(plan, set).expect("open");
+    for (i, w) in weights.iter().enumerate() {
+        rt.load(i as u32, w.view()).expect("load weight");
+    }
+    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+    rt.run(&views)
+        .expect("run")
+        .remove(0)
+        .view()
+        .to_f32()
+        .expect("to_f32")
+}
+
+/// Asserts finite `got` near `want` by cosine and max diff.
+pub fn assert_close(want: &[f32], got: &[f32], cos_min: f32, tol: f32, label: &str) {
+    assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite");
+    let (cos, diff) = (cosine_f32(want, got), max_abs_diff(want, got));
+    assert!(
+        cos >= cos_min && diff <= tol,
+        "{label}: cos={cos:.6} diff={diff:e}"
+    );
 }
 
 pub fn cuda_runner() -> Option<(Settings, Platform)> {

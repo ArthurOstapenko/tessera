@@ -1,55 +1,67 @@
-#[cfg(all(
-    target_os = "linux",
-    target_env = "gnu",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-#[test]
-fn evicts_cache() {
-    use crate::disk::Disk;
+/// Whether the page at `off` is in the file cache.
+#[cfg(target_os = "macos")]
+fn probe_cached(file: &std::fs::File, off: i64) -> Result<bool, std::io::ErrorKind> {
+    use std::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn mincore(addr: *const c_void, len: usize, vec: *mut u8) -> c_int;
+    }
+    let (map, mut flag) = (crate::Map::new(file).unwrap(), 0u8);
+    // SAFETY: `off` starts a page inside `map`.
+    let rc = unsafe { mincore(map.base.add(off as usize).cast(), 1, &mut flag) };
+    assert_eq!(rc, 0);
+    Ok(flag & 1 != 0)
+}
+
+/// Whether the page at `off` is in the file cache.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn probe_cached(file: &std::fs::File, off: i64) -> Result<bool, std::io::ErrorKind> {
     use std::{ffi::c_int, io::ErrorKind, os::fd::AsRawFd};
-    use tessera_engine::Reads;
     const RWF_NOWAIT: c_int = 0x8;
     #[repr(C)]
     struct IoVec(*mut u8, usize);
     unsafe extern "C" {
         fn preadv2(fd: c_int, iov: *const IoVec, cnt: c_int, off: i64, flags: c_int) -> isize;
     }
-    fn probe_cached(file: &std::fs::File, off: i64) -> Result<bool, ErrorKind> {
-        let mut buf = [0u8; 4096];
-        let iov = IoVec(buf.as_mut_ptr(), buf.len());
-        // SAFETY: `file` and `buf` stay live.
-        let rc = unsafe { preadv2(file.as_raw_fd(), &iov, 1, off, RWF_NOWAIT) };
-        if rc > 0 {
-            return Ok(true);
-        }
-        match std::io::Error::last_os_error().kind() {
-            ErrorKind::WouldBlock => Ok(false),
-            kind => Err(kind),
-        }
+    let mut buf = [0u8; 4096];
+    let iov = IoVec(buf.as_mut_ptr(), buf.len());
+    // SAFETY: `file` and `buf` stay live.
+    let rc = unsafe { preadv2(file.as_raw_fd(), &iov, 1, off, RWF_NOWAIT) };
+    if rc > 0 {
+        return Ok(true);
     }
+    match std::io::Error::last_os_error().kind() {
+        ErrorKind::WouldBlock => Ok(false),
+        kind => Err(kind),
+    }
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[test]
+fn evicts_cache() {
+    use crate::disk::Disk;
+    use std::io::ErrorKind;
+    use tessera_engine::Reads;
     let payload = vec![0x3cu8; 256 << 10];
-    let path = tessera_testkit::stage("evict_cache.bin", &payload);
-    let raw = std::fs::File::open(&path).unwrap();
-    raw.sync_all().unwrap();
-    match probe_cached(&raw, 0) {
-        Ok(true) => {}
-        Err(ErrorKind::Unsupported) => {
-            std::fs::remove_file(path).unwrap();
-            return;
-        }
-        other => panic!("unexpected pre-eviction probe: {other:?}"),
-    }
-    for reads in [Reads::Cached, Reads::Mmap] {
+    for reads in [Reads::Cached, Reads::Direct, Reads::Mmap] {
+        let path = tessera_testkit::stage(&format!("evict_{reads:?}.bin"), &payload);
         let raw = std::fs::File::open(&path).unwrap();
+        raw.sync_all().unwrap();
+        match probe_cached(&raw, 0) {
+            Ok(true) => {}
+            Err(ErrorKind::Unsupported) => return std::fs::remove_file(path).unwrap(),
+            other => panic!("unexpected pre-eviction probe: {other:?}"),
+        }
+        // A direct read does not evict pages.
+        crate::evict_cache(&raw);
         let disk = Disk::new(&path, raw);
         let mut got = vec![0u8; payload.len()];
         disk.read(0, &mut got, reads).unwrap();
         assert_eq!(got, payload);
         let probe = std::fs::File::open(&path).unwrap();
-        assert_eq!(probe_cached(&probe, 0), Ok(false));
-        assert_eq!(probe_cached(&probe, 128 << 10), Ok(false));
+        assert_eq!(probe_cached(&probe, 0), Ok(false), "{reads:?}");
+        assert_eq!(probe_cached(&probe, 128 << 10), Ok(false), "{reads:?}");
+        std::fs::remove_file(path).unwrap();
     }
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

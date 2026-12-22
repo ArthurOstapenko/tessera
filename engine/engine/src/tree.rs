@@ -1,12 +1,14 @@
 //! Tree-mask speculative verification and snapshot KV compaction.
 
-use crate::{Engine, Error, Row, launch_of, ranks, row_bucket};
+use crate::{Engine, Error, Row, launch_of, row_bucket};
 use std::time::Instant;
+use tessera_engine_hooks::entries::conf_k;
 use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
 use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
-use tessera_graph::{EntryKind, Graph, Role};
+use tessera_graph::Role;
 use tessera_interp::Tensor;
 use tessera_lower::{PEEK, Slot, Wants};
+use tessera_speculate::{MAX_TREE_NODES, parents_from_meta};
 
 /// Prepared unembed plan and slot bindings awaiting input upload.
 pub(crate) struct UnembedPlan {
@@ -16,95 +18,53 @@ pub(crate) struct UnembedPlan {
     pub(crate) in_slot: Slot,
     pub(crate) out_slot: Slot,
     pub(crate) logits_slot: Option<Slot>,
+    pub(crate) top_k: Option<usize>,
 }
 
-/// Discovered step entries: full, sparse, tree-verify, and KV compact.
-#[derive(Default)]
-pub(crate) struct StepEntries {
-    pub(crate) full: Option<usize>,
-    pub(crate) sparse: Option<usize>,
-    pub(crate) tree: Option<usize>,
-    pub(crate) compact: Option<usize>,
+/// Repeats the last `width` words of `src` to `filled` rows.
+fn pad_rows(src: &[u32], width: usize, filled: usize) -> Vec<u32> {
+    let mut out = src.to_vec();
+    let tail = &src[src.len().saturating_sub(width)..];
+    while out.len() < filled * width {
+        out.extend_from_slice(if tail.is_empty() { &[0] } else { tail });
+    }
+    out
 }
 
-fn tree_fillable(role: Role) -> bool {
-    (visual::fillable(role) && role != Role::Candidates)
-        || matches!(
-            role,
-            Role::RopePositions | Role::TreeMeta | Role::TreeParents
-        )
-}
-
-fn compact_fillable(role: Role) -> bool {
-    matches!(role, Role::Slots | Role::CompactSrc | Role::CompactDst)
-}
-
-/// Finds plain, candidate-scored, tree-verify, and compact step entries.
-pub(crate) fn entries(g: &Graph) -> Result<StepEntries, Error> {
-    let mut out = StepEntries::default();
-    for (at, e) in g.entries.iter().enumerate() {
-        if e.kind != EntryKind::Step {
-            continue;
+/// Validates per-slot rooted tree masks, bases, and parent rows.
+fn validate_tree_parents(rows: &[Row], tree_meta: &[u32]) -> Result<Vec<u32>, Error> {
+    let mut masks = Vec::with_capacity(rows.len());
+    let mut parents = Vec::with_capacity(rows.len());
+    for i in 0..rows.len() {
+        let base = tree_meta[i * 3];
+        if base.checked_add(i as u32) != Some(rows[i].position)
+            || (0..i).any(|j| rows[j].slot == rows[i].slot && tree_meta[j * 3] != base)
+        {
+            return Err(Error::Rows);
         }
-        let has = |role| e.inputs.iter().any(|p| p.role == role);
-        let (slot, ok): (&mut Option<usize>, fn(Role) -> bool) = if has(Role::CompactSrc) {
-            (&mut out.compact, compact_fillable)
-        } else if has(Role::TreeMeta) {
-            (&mut out.tree, tree_fillable)
-        } else if has(Role::Candidates) {
-            (&mut out.sparse, visual::fillable)
+        let mask = (u64::from(tree_meta[i * 3 + 2]) << 32) | u64::from(tree_meta[i * 3 + 1]);
+        let valid = if i >= 63 {
+            u64::MAX
         } else {
-            (&mut out.full, visual::fillable)
+            (1u64 << (i + 1)) - 1
         };
-        if slot.is_some() {
-            continue;
+        if (mask & !valid) != 0 || (mask & (1u64 << i)) == 0 {
+            return Err(Error::Rows);
         }
-        if let Some(p) = e.inputs.iter().find(|p| !ok(p.role)) {
-            return Err(Error::Port {
-                entry: at,
-                role: p.role,
-            });
-        }
-        *slot = Some(at);
-    }
-    Ok(out)
-}
-
-fn pad_u32(src: &[u32], filled: usize) -> Vec<u32> {
-    let last = *src.last().unwrap_or(&0);
-    let mut out = Vec::with_capacity(filled);
-    out.extend_from_slice(src);
-    out.resize(filled, last);
-    out
-}
-
-fn pad_meta(src: &[u32], rows: usize, filled: usize) -> Vec<u32> {
-    let tail = &src[(rows - 1) * 3..rows * 3];
-    let mut out = Vec::with_capacity(filled * 3);
-    out.extend_from_slice(src);
-    for _ in rows..filled {
-        out.extend_from_slice(tail);
-    }
-    out
-}
-
-/// Ancestor bitmask width in `TreeMeta` (`lo | (hi << 32)`).
-const TREE_MASK_BITS: usize = u64::BITS as usize;
-
-fn parents_from_meta(meta: &[u32], rows: usize) -> Vec<u32> {
-    let mut out = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let lo = u64::from(meta[r * 3 + 1]);
-        let hi = u64::from(meta[r * 3 + 2]);
-        let anc = lo | (hi << 32);
-        let strict = if r == 0 { 0 } else { anc & ((1u64 << r) - 1) };
-        out.push(if strict == 0 {
+        let strict = mask & !(1u64 << i);
+        let parent = if strict == 0 {
             u32::MAX
         } else {
-            63 - strict.leading_zeros()
-        });
+            let p = 63 - strict.leading_zeros();
+            if rows[p as usize].slot != rows[i].slot || strict != masks[p as usize] {
+                return Err(Error::Rows);
+            }
+            p
+        };
+        masks.push(mask);
+        parents.push(parent);
     }
-    out
+    Ok(parents)
 }
 
 impl Engine {
@@ -131,26 +91,68 @@ impl Engine {
             }
             let filled = row_bucket(rows);
             let mut sizes = vec![(DimName::Rows, filled as u64)];
-            if let Some(cap) = self.draft_vocab_cap {
-                let v = vocab_limit.unwrap_or(cap).clamp(1, cap);
+            let active_vocab = self
+                .draft_vocab_cap
+                .map(|cap| vocab_limit.unwrap_or(cap).clamp(1, cap));
+            if let Some(v) = active_vocab {
                 sizes.push((DimName::named("DraftVocab"), v as u64));
             }
+            let top_k = want_lp
+                .then(|| conf_k(&self.graph, entry))
+                .flatten()
+                .filter(|&k| active_vocab.is_none_or(|v| v >= k));
             let want_logits = want_lp
+                && top_k.is_none()
                 && self.graph.entries[entry]
                     .outputs
                     .iter()
                     .any(|o| o.role == Role::Logits);
-            let roles = &[Role::Tokens, Role::Logits][..1 + usize::from(want_logits)];
+            let roles: &[Role] = if top_k.is_some() {
+                &[Role::Candidates, Role::Picks]
+            } else if want_logits {
+                &[Role::Tokens, Role::Logits]
+            } else {
+                &[Role::Tokens]
+            };
             let wants = Wants::roles(&self.graph, entry, roles);
             let (plan, bound) =
                 self.plans
                     .wanting_shared(&self.graph, entry, wants, &sizes, &[], &self.device)?;
-            let (in_slot, out_slot) = (plan.inputs[0], plan.outputs[0].slot);
-            let logits_slot = want_logits.then(|| plan.outputs[1].slot);
-            Ok((plan, bound, width, filled, in_slot, out_slot, logits_slot))
+            let kept: Vec<Role> = self.graph.entries[entry]
+                .outputs
+                .iter()
+                .map(|o| o.role)
+                .filter(|r| roles.contains(r))
+                .collect();
+            let slot_of = |role: Role| {
+                kept.iter()
+                    .position(|&r| r == role)
+                    .map(|i| plan.outputs[i].slot)
+            };
+            let in_slot = plan.inputs[0];
+            let (out_slot, logits_slot) = if top_k.is_some() {
+                (
+                    slot_of(Role::Candidates).ok_or(Error::Taps)?,
+                    Some(slot_of(Role::Picks).ok_or(Error::Taps)?),
+                )
+            } else {
+                (
+                    slot_of(Role::Tokens).ok_or(Error::Taps)?,
+                    want_logits.then(|| slot_of(Role::Logits)).flatten(),
+                )
+            };
+            let up = UnembedPlan {
+                replan: Ok(()),
+                width,
+                filled,
+                in_slot,
+                out_slot,
+                logits_slot,
+                top_k,
+            };
+            Ok((plan, bound, up))
         })();
-        let (plan, bound, width, filled, in_slot, out_slot, logits_slot) =
-            self.agree_prep(prep_plan)?;
+        let (plan, bound, mut up) = self.agree_prep(prep_plan)?;
         let cur = self.runner.plan();
         let had_commit = !cur.commit().is_empty();
         let same = self.kept_plan.as_ref().is_some_and(|k| {
@@ -159,7 +161,8 @@ impl Engine {
         if !cur.kept.is_empty() && !same {
             self.kept_plan = Some(cur.clone());
         }
-        let replan = (|| -> Result<(), Error> {
+        self.invalidate_bias_upload();
+        up.replan = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             if had_commit && let Some(v) = &mut self.verified {
                 v.stale = true;
@@ -167,14 +170,7 @@ impl Engine {
             self.runner.bind_all(&bound);
             Ok(())
         })();
-        Ok(UnembedPlan {
-            replan,
-            width,
-            filled,
-            in_slot,
-            out_slot,
-            logits_slot,
-        })
+        Ok(up)
     }
 
     /// Whether this engine supports tree-mask verification and KV compaction.
@@ -299,26 +295,7 @@ impl Engine {
                     self.read_floats(log_slot.ok_or(Error::Scores)?, rows.len() * vocab)?;
                 VerifyOut::Logits(logits, vocab)
             } else {
-                let mut ids = match tok_slot {
-                    Some(s) => self.runner.ids(s)?,
-                    None => Vec::new(),
-                };
-                if tok_slot.is_some() && ids.len() < rows.len() {
-                    return Err(Error::Rows);
-                }
-                ids.truncate(rows.len());
-                let slot = log_slot.ok_or(Error::Scores)?;
-                if rows.len().checked_mul(vocab).is_none_or(|n| slot.len < n) {
-                    return Err(Error::Scores);
-                }
-                if any_top {
-                    let top = |r: usize| picks[r] == Pick::Top;
-                    crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
-                }
-                let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
-                let span = Pick::span(picks, drawn.is_some());
-                let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
-                VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn)
+                self.read_mixed((tok_slot, log_slot), rows.len(), picks, vocab)?
             };
             Ok((verify_out, taps_buf))
         })();
@@ -339,18 +316,14 @@ impl Engine {
         self.require_synced()?;
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
-        if rows.len() > TREE_MASK_BITS {
+        let max_nodes = if self.stateful { 32 } else { MAX_TREE_NODES };
+        if rows.len() > max_nodes {
             return Err(Error::Rows);
         }
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let (align, cap) = self.row_bucket_ctx();
-        let (mut sizes, [filled, wanted]) = launch_of(
-            rows,
-            &all,
-            self.slots,
-            self.context,
-            (align, cap.min(TREE_MASK_BITS)),
-        );
+        let mut b = self.row_bucket_ctx();
+        b.cap = b.cap.min(MAX_TREE_NODES);
+        let (mut sizes, [filled, wanted]) = launch_of(rows, &all, self.slots, self.context, b);
         let peek = self.stateful;
         let ins = &self.graph.entries[entry].inputs;
         let slots_port = ins.iter().position(|p| p.role == Role::Slots);
@@ -360,7 +333,11 @@ impl Engine {
         if peek {
             sizes.push((PEEK, 1));
         }
-        let parents = parents_from_meta(tree_meta, rows.len());
+        let parents = if self.stateful {
+            self.agree_prep(validate_tree_parents(rows, tree_meta))?
+        } else {
+            parents_from_meta(tree_meta, rows.len())
+        };
         let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
             let data: Vec<u32> = (0..filled).map(|i| of(&row_at(i))).collect();
@@ -374,11 +351,9 @@ impl Engine {
                     Role::Tokens => column(|r| r.token),
                     Role::Positions => column(|r| r.position),
                     Role::Slots => column(|r| r.slot),
-                    Role::RopePositions => Tensor::u32(vec![filled], pad_u32(rope_pos, filled)),
-                    Role::TreeMeta => {
-                        Tensor::u32(vec![filled, 3], pad_meta(tree_meta, rows.len(), filled))
-                    }
-                    Role::TreeParents => Tensor::u32(vec![filled], pad_u32(&parents, filled)),
+                    Role::RopePositions => Tensor::u32(vec![filled], pad_rows(rope_pos, 1, filled)),
+                    Role::TreeMeta => Tensor::u32(vec![filled, 3], pad_rows(tree_meta, 3, filled)),
+                    Role::TreeParents => Tensor::u32(vec![filled], pad_rows(&parents, 1, filled)),
                     Role::Picks => {
                         let tail = (rows.len() - 1) as u32;
                         let picked = all.iter().copied().chain(std::iter::repeat(tail));
@@ -425,7 +400,7 @@ impl Engine {
             self.runner.replan_shared(plan)?;
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let _ = self.feed_with_ple(&ple_feeds, rows, filled, None, None, &mut feeds)?;
+            let _ = self.feed_with_ple(&ple_feeds, &[], 0, rows, filled, None, None, &mut feeds)?;
             Ok(())
         })();
         self.agree_prep(prep)?;
@@ -473,8 +448,7 @@ impl Engine {
                 return Err(Error::RowPlace);
             }
         }
-        let (align, cap) = self.row_bucket_ctx();
-        let filled = ranks::row_bucket_capped(slots.len(), align, cap).max(slots.len());
+        let filled = self.row_bucket_ctx().rows(slots.len()).max(slots.len());
         let pad = |src: &[u32], fill| {
             let mut out = Vec::with_capacity(filled);
             out.extend_from_slice(src);
@@ -505,6 +479,7 @@ impl Engine {
             v.stale = true;
         }
         let tables = (plan.table, plan.index_table);
+        self.invalidate_bias_upload();
         let prep = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             self.upload_tables(tables)?;

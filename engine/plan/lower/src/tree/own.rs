@@ -9,7 +9,7 @@ use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
-    DimExpr, DimName, EpPart, Graph, Mask, NodeId, Op, Outer, Parts, Placement, Select, Stage, View,
+    DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Select, Stage, View,
 };
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
@@ -87,8 +87,8 @@ pub(crate) fn split_extents(
     };
     let r = rank as usize;
     let fits = |&(f, c): &(usize, usize)| u32::try_from(f).is_ok() && u32::try_from(c).is_ok();
-    let outer = |extents: &mut [Extent], tp| {
-        take(extents, 0, |w| parts.group_outer(w, tp, r).filter(fits)).ok_or_else(|| bad(0))
+    let outer = |e: &mut [Extent], tp, x| {
+        take(e, 0, |w| parts.group_ep_part(w, tp, x, r).filter(fits)).ok_or_else(|| bad(0))
     };
     let got = match n.ty.placement {
         Placement::Split { axis, groups } => {
@@ -110,21 +110,22 @@ pub(crate) fn split_extents(
             let a = axis as usize;
             let (_, tp_rank, _) = parts.group(tp, r).ok_or_else(|| bad(a))?;
             let even = Parts::even(tp as usize);
-            let got = take(extents, a, |w| even.split_part(w, groups, tp_rank));
-            let got = got.ok_or_else(|| bad(a))?;
-            let outer_axis = match side == Outer::Split {
-                true => Some(outer(extents, tp)?),
-                false => None,
-            };
+            let got =
+                take(extents, a, |w| even.split_part(w, groups, tp_rank)).ok_or_else(|| bad(a))?;
+            let outer_axis = side
+                .table_extra()
+                .map(|x| outer(extents, tp, x))
+                .transpose()?;
             Share {
                 outer_axis,
                 ..share(axis, got, extents)
             }
         }
-        Placement::GroupEp {
-            tp,
-            kind: EpPart::Split,
-        } => share(0, outer(extents, tp)?, extents),
+        Placement::GroupEp { tp, kind } if kind.is_table() => share(
+            0,
+            outer(extents, tp, kind.table_extra().unwrap_or(0))?,
+            extents,
+        ),
         _ => return Ok(None),
     };
     Ok(Some(got))
@@ -287,30 +288,6 @@ fn split_last(tree: &mut Tree<'_>, t: T, groups: u32) -> T {
     }
 }
 
-/// Sparse KV and dense index kept row widths.
-pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
-    let (sparse, rings) = kept_flags(g, RING_CHUNK);
-    let dim_max = |expr: &DimExpr| {
-        expr.value(&g.dims, &|name| {
-            g.dims.iter().find(|d| d.name == name).map(|d| d.size.max())
-        })
-        .unwrap_or(0) as usize
-    };
-    let (mut kv_w, mut idx_w) = (0usize, 0usize);
-    for ((k, is_sparse), ring) in g.kept.iter().zip(sparse).zip(rings) {
-        if ring.is_some() || k.shape.0.len() < 2 || !matches!(k.shape.0[1], DimExpr::Dim(_)) {
-            continue;
-        }
-        let width: usize = k.shape.0[2..].iter().map(dim_max).product();
-        if is_sparse {
-            kv_w = kv_w.saturating_add(width);
-        } else {
-            idx_w = idx_w.saturating_add(width);
-        }
-    }
-    (kv_w, idx_w)
-}
-
 /// Sparse-kept flags and each sliding ring's capacity and window.
 pub(crate) fn kept_flags(g: &Graph, cap: usize) -> (Vec<bool>, Vec<Option<(usize, usize)>>) {
     let n_kept = g.kept.len();
@@ -429,23 +406,23 @@ impl<'a> Tree<'a> {
         screen: &'static dyn Load,
         from: NodeId,
     ) -> Result<T, Unsupported> {
-        if share.is_some() {
-            return Err(Unsupported::Turned {
-                node: from.0 as usize,
-            });
+        let r = tessera_mem::screen::RECORD;
+        let ok = share.is_none_or(|s| {
+            let ns = [s.first, s.count, s.whole];
+            shape.len() == 2
+                && s.axis == 0
+                && s.outer_axis.is_none()
+                && ns.iter().all(|&n| (n * s.inner).is_multiple_of(r))
+        });
+        if !ok {
+            return Err(Unsupported::Turned { node: from.0 as _ });
         }
-        let leaf = |part: u8, f: &'static dyn Load| {
-            let dims = (shape.to_vec(), extents.to_vec());
-            Node::new(
-                Term::Leaf(Home::Part(weight, part)),
-                Vec::new(),
-                dims,
-                f,
-                from,
-            )
+        let mut add = |p, f| {
+            let d = (shape.to_vec(), extents.to_vec());
+            let t = Term::Leaf(Home::Part(weight, p));
+            self.add(Node::new(t, Vec::new(), d, f, from), share)
         };
-        let rows = self.add(leaf(0, BF16_FORM), None);
-        let records = self.add(leaf(1, screen), None);
+        let (rows, records) = (add(0, BF16_FORM), add(1, screen));
         self.screens.push((rows, records));
         Ok(rows)
     }

@@ -4,7 +4,7 @@ use super::reduce::RocmTrellisPrepGeglu;
 use super::rocm_mma::Tune as RocmTune;
 use super::{
     DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dense_pick_cuda,
-    dtr_needs, dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
+    dense_pick_pre, dtr_needs, dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
 };
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
@@ -48,14 +48,19 @@ fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
     if p.stream_out {
         defs.push(("DTR_PREP_STREAM", 1));
     }
-    prep_fuse_source_with(
-        if p.mx8 {
-            "dtr_prep_fused"
+    let entry = if let Some(unroll) = p.rms_unroll {
+        defs.extend([("DTR_RMS_UNROLL", unroll), ("DTR_RMS_COUNT", p.count)]);
+        if p.count == 1 {
+            "dtr_prep_rms_f16"
         } else {
-            "dtr_prep_fused_f16"
-        },
-        defs,
-    )
+            "dtr_prep_rms2_f16"
+        }
+    } else if p.mx8 {
+        "dtr_prep_fused"
+    } else {
+        "dtr_prep_fused_f16"
+    };
+    prep_fuse_source_with(entry, defs)
 }
 
 fn pre_len(m: usize, k: usize) -> usize {
@@ -104,7 +109,7 @@ fn prep_fused_name(p: &TrellisPrepFused) -> &'static str {
     load = prep_fused_load,
     load_key = tessera_lower::load_key((
         self.m, self.k, self.count, self.flags, self.min_blocks, self.mx8, self.x_bf16,
-        self.stream_out, self.rocm,
+        self.stream_out, self.rocm, self.rms_unroll,
     )),
     shared,
     unproven,
@@ -119,6 +124,7 @@ struct TrellisPrepFused {
     mx8: bool,
     x_bf16: bool,
     stream_out: bool,
+    rms_unroll: Option<usize>,
     rocm: bool,
 }
 
@@ -333,8 +339,8 @@ fn build_fused_prep(
         return tessera_cuda_trellis_a8::fused_prep_draft(spec, reads);
     }
     let mx8 = !cfg.rocm.is_some() && cfg.mx8;
-    let stream_mb =
-        DtrTune::at(&tree.knobs, plan_target(tree, m), "trellis_turned").prep_stream_mb();
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), "trellis_turned");
+    let stream_mb = tune.prep_stream_mb();
     let out_bytes = count * m * k * if mx8 { 1 } else { 2 };
     let stream_bytes = out_bytes.saturating_add(if norm.is_some() {
         m * k * elem(x_bf16)
@@ -342,13 +348,24 @@ fn build_fused_prep(
         0
     });
     let stream_out = !cfg.rocm.is_some() && stream_mb > 0 && stream_bytes >= (stream_mb << 20);
+    let rms = !cfg.rocm.is_some()
+        && !mx8
+        && norm.is_some_and(|n| !n.center)
+        && matches!(suhs.len(), 1 | 2)
+        && extra == 0
+        && tune.prep_rms() != 0;
     let kernel = TrellisPrepFused {
         m,
         k,
         count,
         eps,
         flags,
-        min_blocks: cfg.prep_blk,
+        min_blocks: rms
+            .then(|| tune.prep_rms_min_blocks())
+            .flatten()
+            .map(|v| v as u32)
+            .or(cfg.prep_blk),
+        rms_unroll: rms.then(|| tune.prep_rms_unroll()),
         mx8,
         x_bf16,
         stream_out,
@@ -484,6 +501,7 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
         k: d.k,
         min_blocks: cfg.prep_blk,
         turned: d.turned(),
+        pre_rotated: d.pre_rotated,
         mx8: !cfg.rocm.is_some() && cfg.mx8,
         x_bf16: d.x_bf16,
         rocm: cfg.rocm,
@@ -523,6 +541,11 @@ pub(crate) fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     dense_pick(tree, at).filter(|d| !is_k2_form(d.k2, d.book) || (d.book == 3 && d.k2 <= 8))
 }
 
+/// As `rocm_dense_pick`, also accepting pre-rotated inputs.
+pub(crate) fn rocm_dense_pick_pre(tree: &Tree, at: T) -> Option<Dense> {
+    dense_pick_pre(tree, at).filter(|d| !is_k2_form(d.k2, d.book) || (d.book == 3 && d.k2 <= 8))
+}
+
 pub fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> Result<usize, String> {
     match crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), rule).prefill_tile() {
         Some(32) => Ok(32),
@@ -534,13 +557,15 @@ pub fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> Result<usize
     }
 }
 
-fn resolve_blk(tune: DtrTune<'_>, tile: usize, d: &Dense, rocm: bool) -> Option<u32> {
+pub(super) fn resolve_blk(tune: DtrTune<'_>, tile: usize, d: &Dense, rocm: bool) -> Option<u32> {
     if rocm {
         return None;
     }
     match (tile, d.bits, d.book, d.turned()) {
-        (128, 4, 0, true) => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
-        (64, 4, 0, true) => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
+        (128, 4, 0, true) | (128, 6, 5, true) => {
+            tune.t16_min_blocks().or_else(|| tune.min_blocks())
+        }
+        (64, 4, 0, true) | (64, 6, 5, true) => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
         _ => tune.min_blocks(),
     }
     .map(|v| v as u32)
@@ -620,6 +645,7 @@ fn append_trellis_drafts(
         swizzle: tune.prefill_swizzle(),
         a8: cfg.a8,
         out_stream_mb: tune.out_stream_mb(),
+        w_keep_l2: tune.w_keep_l2(),
         form: d.form,
     };
     let tail_reads = |head: &[Read]| {
@@ -900,12 +926,15 @@ pub(crate) fn plan_trellis_pre(
     epi: Epi,
     cfg: PrepCfg,
 ) -> Result<Vec<Draft>, String> {
-    if cfg.a8 == 0
+    if !d.pre_rotated
+        && cfg.a8 == 0
         && let Some(fused) = try_fuse_chain(tree, at, d, epi, cfg)
     {
         return fused;
     }
-    let (prep_d, slot) = if let Some([my_suh, _]) = d.turn
+    let (prep_d, slot) = if d.pre_rotated {
+        (plain_prep_draft(d, cfg), 0)
+    } else if let Some([my_suh, _]) = d.turn
         && let Some((pd, suhs)) = shared_prep_plan(
             tree,
             at,

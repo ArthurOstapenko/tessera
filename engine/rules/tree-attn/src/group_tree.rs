@@ -1,10 +1,11 @@
 //! Portable tree-verify compressed group DSA indexer rules.
 
-use tessera_attention::group_index::{pool_load, pool_source_of, score_load};
-use tessera_attention::group_plan::{GroupPool, tree_drafts, zone_shape};
-use tessera_codegen::kept;
-use tessera_codegen::prelude::*;
+use tessera_attention::group_plan::{
+    GroupPool, pool_load, pool_source_of, score_load, tree_drafts, zone_shape,
+};
 use tessera_lower::form::{F32_FORM, Load as Stored};
+use tessera_lower::kept;
+use tessera_lower::prelude::*;
 use tessera_lower::{
     Arg, Draft, Keeping, Kernel, KernelRef, Launch, Load, Shape, Source, Step, T, Tree, ZoneKind,
     sites,

@@ -474,18 +474,27 @@ impl StepTiming {
         if !any_draft || flushed > block || rows > 0xFF {
             return (VERIFY_TAG | rows as u32, verify_ms);
         }
-        let draft_us = (draft_ms * 1000.0).round();
-        if rows <= 0xFF
-            && draft_us.is_finite()
-            && draft_us >= 1.0
-            && draft_us <= MAX_PACKED_DRAFT_US as f64
-        {
-            return (
-                VERIFY_TAG | DRAFT_TAG | ((draft_us as u32) << 8) | (rows as u32),
-                verify_ms,
-            );
+        let us = (draft_ms * 1000.0).round();
+        if (1.0..=MAX_PACKED_DRAFT_US as f64).contains(&us) {
+            return (VERIFY_TAG | DRAFT_TAG | ((us as u32) << 8) | rows as u32, verify_ms);
         }
         (rows as u32, verify_ms + draft_ms)
+    }
+
+    /// Packs a draft-only single-slot timing sample for rank broadcast.
+    pub fn pack_draft(draft_ms: f64) -> Option<(u32, f64)> {
+        (draft_ms.is_finite() && draft_ms > 0.0).then_some((DRAFT_TAG, draft_ms))
+    }
+
+    /// Whether `tag` is a draft-only single-slot timing sample.
+    pub fn is_draft_tag(tag: u32) -> bool {
+        tag == DRAFT_TAG
+    }
+
+    /// Returns `Some(rows)` when `tag` encodes a verify-only step.
+    pub fn unpack_verify_only(tag: u32) -> Option<usize> {
+        let SplitTag::Verify(rows) = split_tag(tag) else { return None };
+        Some(rows as usize)
     }
 
     /// Applies one broadcast timing sample, returning `(changed, batch_step)`.
@@ -805,6 +814,15 @@ impl DFlashTiming {
             t.observe_draft(ms);
             self.learned.set(t);
         }
+    }
+
+    /// Records a `steps`-token MTP drafter duration on the active policy.
+    pub fn observe_draft_steps(&self, spec: &mut SpecLen, steps: usize, ms: f64) {
+        if steps == 0 || !spec.is_adaptive() {
+            return;
+        }
+        let norm = spec.norm_draft_ms(steps, ms);
+        self.observe_draft(spec, norm);
     }
 
     /// Records a target verify duration on the active policy.

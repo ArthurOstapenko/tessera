@@ -1,81 +1,27 @@
 //! Thin `Engine` adapter over `tessera_engine_forward::BoundedState`.
 
 use crate::ranks::BOUNDED_OPS;
-use crate::{Engine, Error, Head, Place, Row, ends};
+use crate::{Engine, Error, Head, Row, ends};
 use tessera_engine_comm::{Reader, Writer};
+pub(crate) use tessera_engine_forward::bounded_kv::{
+    check_float_kept, check_recipe, localize, placement, rewrite,
+};
 use tessera_engine_forward::{
-    BoundedKvConfig, BoundedKvPlan, BoundedStats, apply_bounded_kv, chunk_picks, global_kept_bytes,
+    BiasUpload, BoundedKvConfig, BoundedKvPlan, BoundedStats, chunk_picks, global_kept_bytes,
 };
 pub(crate) use tessera_engine_forward::{BoundedState, add_frame_dim};
-use tessera_graph::{ErrorKind, Graph, Op, Placement, Role, TypeError, VerifyError};
+use tessera_graph::{DType, Graph, Role};
 use tessera_interp::Tensor;
-use tessera_lower::{Recipe, Settings, Wants};
+use tessera_lower::{Recipe, Settings, Slot, Wants};
 use tessera_run::open;
 
 /// Reset word. Others rewind to that row count.
 const RESET: u32 = u32::MAX;
 
-/// Rewrites `graph` for `cfg`. None without global attention.
-pub(crate) fn rewrite(
-    graph: &mut Graph,
-    cfg: Option<&BoundedKvConfig>,
-) -> Result<Option<BoundedKvPlan>, Error> {
-    let Some(cfg) = cfg else {
-        return Ok(None);
-    };
-    let plan = apply_bounded_kv(graph, cfg)?;
-    Ok(plan.active().then_some(plan))
-}
+type BiasSlots = (u64, u64, Vec<(usize, Slot)>);
 
-/// Narrows layers to this rank's key heads.
-pub(crate) fn localize(plan: &mut BoundedKvPlan, graph: &Graph, place: Option<&Place>) {
-    let Some(place) = place else {
-        return;
-    };
-    for l in &mut plan.layers {
-        let Some(k) = graph.nodes.iter().find(|n| n.op == Op::Append(l.k_kept)) else {
-            continue;
-        };
-        if let Placement::Split { groups, .. } = k.ty.placement
-            && let Some((first, count)) =
-                place
-                    .parts
-                    .split_part(l.kv_heads, groups, place.rank as usize)
-        {
-            l.bias_offset += first;
-            l.kv_heads = count;
-        }
-    }
-}
-
-/// A placement error with `message`.
-fn placement(message: String) -> Error {
-    let error = TypeError {
-        kind: ErrorKind::Placement,
-        message,
-    };
-    Error::Graph(VerifyError { node: None, error })
-}
-
-/// Fails when `form` is not a float dtype.
-fn check_float_kept(form: &str) -> Result<(), Error> {
-    if tessera_graph::DType::float_named(form).is_some() {
-        return Ok(());
-    }
-    Err(placement(format!(
-        "bounded kv requires float kept cache (f32, bf16, fp8), not {form}"
-    )))
-}
-
-/// Fails when `recipe` pins a non-float kept cache form.
-pub(crate) fn check_recipe(recipe: &Recipe) -> Result<(), Error> {
-    check_float_kept(recipe.pins.kept.name())?;
-    for spot in &recipe.pins.spots {
-        if let Some(form) = spot.kept {
-            check_float_kept(form.name())?;
-        }
-    }
-    Ok(())
+fn plain_f32(slot: Slot) -> bool {
+    slot.form.block() == 1 && slot.form.dtype() == DType::F32 && slot.form.bytes(1) == 4
 }
 
 impl Engine {
@@ -290,8 +236,26 @@ impl Engine {
 
     /// One launch: the likeliest token after each slot's last row.
     pub fn last(&mut self, rows: &[Row]) -> Result<Vec<u32>, Error> {
+        let vocab = self.mask_vocab().ok_or(Error::Mask)?;
         self.bounded_picks(rows, &ends(rows), 0, |e, c, l, _| {
-            e.launch(c, l, Head::Full(None))
+            let mut ids = e.launch(c, l, Head::Full(None))?;
+            if crate::pick::token_width(&e.graph, e.full) == Some(vocab) {
+                for id in &mut ids {
+                    if (*id as usize) >= vocab {
+                        *id = 0;
+                    }
+                }
+                return Ok(ids);
+            }
+            let bad: Vec<usize> = ids
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &id)| ((id as usize) >= vocab).then_some(k))
+                .collect();
+            if !bad.is_empty() {
+                e.recover_unmasked((c, l), &bad, &mut ids, vocab, (None, None))?;
+            }
+            Ok(ids)
         })
     }
 
@@ -348,6 +312,122 @@ impl Engine {
             Ok(vec![(); l.len()])
         })?;
         Ok((out, vocab))
+    }
+
+    pub(crate) fn require_slot_bias(&self) -> Result<(), Error> {
+        let ok = self
+            .bounded
+            .as_ref()
+            .is_some_and(|b| b.has_slot_bias(self.slots));
+        ok.then_some(()).ok_or(Error::Rows)
+    }
+
+    pub(crate) fn invalidate_bias_upload(&mut self) {
+        if let Some(b) = &mut self.bounded {
+            b.invalidate_bias_upload();
+        }
+    }
+
+    fn resolve_bias_slots(&self, bias_feeds: &[usize]) -> Result<BiasSlots, Error> {
+        let b = self.bounded.as_ref().ok_or(Error::Rows)?;
+        let want_len = b.slot_bias_len();
+        let plan = self.runner.plan();
+        let held = self.runner.held();
+        let bound = held.bound_indices();
+        let mut slots = Vec::with_capacity(bias_feeds.len());
+        for &idx in bias_feeds {
+            let slot = *plan
+                .inputs
+                .get(idx)
+                .ok_or(tessera_run::Error::InputShape(idx))?;
+            if want_len == 0 || slot.len != want_len || slot.form.dtype() != DType::F32 {
+                return Err(tessera_run::Error::InputShape(idx).into());
+            }
+            let buf = *bound
+                .get(slot.buffer as usize)
+                .ok_or(tessera_run::Error::InputShape(idx))?;
+            slots.push((buf, slot));
+        }
+        Ok((plan.id, held.generation(), slots))
+    }
+
+    pub(crate) fn check_bias_slots(&self, bias_feeds: &[usize]) -> Result<(), Error> {
+        self.resolve_bias_slots(bias_feeds).map(drop)
+    }
+
+    /// Synchronizes `Role::SlotBias` device bytes, skipping unchanged launches.
+    pub(crate) fn sync_slot_bias(
+        &mut self,
+        prev_plan_id: u64,
+        bias_feeds: &[usize],
+    ) -> Result<(), Error> {
+        self.runner.check_ready()?;
+        let (plan_id, held_gen, slots) = self.resolve_bias_slots(bias_feeds)?;
+        let (epoch, stride_bytes, same_target, up_to_date, all_plain) = {
+            let b = self.bounded.as_ref().ok_or(Error::Rows)?;
+            let same_target = plan_id != 0
+                && prev_plan_id == plan_id
+                && b.bias_upload().is_some_and(|u| {
+                    u.plan_id == plan_id && u.held_gen == held_gen && u.slots == slots
+                });
+            let epoch = b.bias_epoch();
+            let up_to_date = same_target && b.bias_upload().is_some_and(|u| u.epoch == epoch);
+            let all_plain = slots.iter().all(|&(_, s)| plain_f32(s));
+            (
+                epoch,
+                b.slot_bias_stride_bytes(),
+                same_target,
+                up_to_date,
+                all_plain,
+            )
+        };
+        if up_to_date {
+            return Ok(());
+        }
+        self.invalidate_bias_upload();
+        if same_target && all_plain {
+            let b = self.bounded.as_ref().ok_or(Error::Rows)?;
+            let bytes = b.slot_bias_bytes();
+            let dirty = b.dirty_bias();
+            for (s, &is_dirty) in dirty.iter().enumerate() {
+                if !is_dirty {
+                    continue;
+                }
+                let off = s * stride_bytes;
+                let slice = &bytes[off..off + stride_bytes];
+                for &(_, slot) in &slots {
+                    self.runner.held_mut().upload_at(slot, off, slice)?;
+                }
+            }
+        } else {
+            let num_slots = self.slots;
+            let b = self.bounded.as_ref().ok_or(Error::Rows)?;
+            let bytes = b.slot_bias_bytes();
+            let mut packed = None;
+            for &(_, slot) in &slots {
+                if plain_f32(slot) {
+                    self.runner.held_mut().upload_at(slot, 0, bytes)?;
+                } else {
+                    let tensor = match &packed {
+                        Some(t) => t,
+                        None => packed.insert(b.feed_port(Role::SlotBias, num_slots, 1, None)?),
+                    };
+                    self.runner.write(slot, tensor.view())?;
+                }
+            }
+        }
+        if let Some(b) = &mut self.bounded {
+            b.clear_dirty_bias();
+            if plan_id != 0 {
+                b.set_bias_upload(Some(BiasUpload {
+                    plan_id,
+                    held_gen,
+                    slots,
+                    epoch,
+                }));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn bounded_feed(

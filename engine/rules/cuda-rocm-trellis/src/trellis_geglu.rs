@@ -19,7 +19,7 @@ tessera_device::device_module!(
     geglu_source_with = Cuda("trellis_geglu.kernel", GEGLU_CU, &[("a8.cuh", A8_CUH)])
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "trellis_geglu" as GegluTune;
     enable = 1, knob 0..=1;
     single_max_nblk = 16, knob 0..=16;
@@ -231,15 +231,6 @@ fn prep_launches(p: &TrellisPrepGeglu, step: &Step) -> Vec<Launch> {
     launches
 }
 
-fn resolve_blk(tune: DtrTune<'_>, tile: usize, d: &Dense) -> Option<u32> {
-    match (tile, d.bits, d.book, d.turned()) {
-        (128, 4, 0, true) => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
-        (64, 4, 0, true) => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
-        _ => tune.min_blocks(),
-    }
-    .map(|v| v as u32)
-}
-
 fn eval_trellis_geglu(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let (d, epi): (Dense, Epi) = match_trellis_site(tree, at, dense_pick_cuda)?;
     if epi.mode != 0
@@ -328,7 +319,7 @@ fn eval_trellis_geglu(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         k: d.k,
         ks: 1,
         tile,
-        min_blocks: resolve_blk(tune, tile, &d),
+        min_blocks: super::prep_fuse::resolve_blk(tune, tile, &d, false),
         bits: d.k2,
         book: d.book,
         turned: d.turned(),
@@ -341,6 +332,7 @@ fn eval_trellis_geglu(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         swizzle: tune.prefill_swizzle(),
         a8,
         out_stream_mb: tune.out_stream_mb(),
+        w_keep_l2: tune.w_keep_l2(),
         form: d.form,
     };
     let mma_reads: Vec<Read> = [Read::Draft(0), Read::Node(d.w)]

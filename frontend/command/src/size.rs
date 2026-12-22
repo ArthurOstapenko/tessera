@@ -58,11 +58,14 @@ impl Run<Option<Origin>> for Size {
             },
             "host": {"total": total, "available": available},
         });
+        if let Some(limit) = specs.max_buffer {
+            out["device"]["max_buffer"] = limit.into();
+        }
         if self.boot {
             out["boot"] = self::boot(options, &settings)?;
         } else {
             let attic = sizer::attic(&settings);
-            let (sizes, copy, need, avail) = plan(options, &specs, attic)?;
+            let (sizes, copy, need, avail) = plan(options, &specs, attic, settings.memory)?;
             out["weights"] = sizes.weights.into();
             out["kv"] = sizes.kept.into();
             out["scratch"] = sizes.scratch.into();
@@ -74,7 +77,9 @@ impl Run<Option<Origin>> for Size {
             if attic > 0 {
                 out["attic"] = attic.into();
             }
-            out["fits"] = (need <= avail).into();
+            out["fits"] = check_fit(need, avail, sizes.largest, specs.max_buffer)
+                .is_ok()
+                .into();
             out["headroom"] = (avail as i64 - need as i64).into();
         }
         if !sink.show(Shown::Size(&out)) {
@@ -97,6 +102,8 @@ pub struct Specs {
     pub integrated: bool,
     pub memory: u64,
     pub free: Option<u64>,
+    /// Largest single allocation the device allows, if capped.
+    pub max_buffer: Option<u64>,
     /// Host total and available bytes.
     pub host: [u64; 2],
 }
@@ -112,6 +119,7 @@ pub fn specs(settings: &Settings) -> Specs {
         integrated: platform.integrated,
         memory: platform.memory,
         free: sizer::free(settings),
+        max_buffer: platform.limits.max_buffer_bytes,
         host: sizer::host(),
     }
 }
@@ -155,7 +163,27 @@ fn sizing_settings(options: &tessera_serve::start::Options) -> Settings {
 
 pub(crate) fn preflight(options: tessera_serve::start::Options) -> Result<(), Stop> {
     let settings = sizing_settings(&options);
-    let (_, _, need, available) = plan(options, &specs(&settings), sizer::attic(&settings))?;
+    let specs = specs(&settings);
+    let (sizes, _, need, available) =
+        plan(options, &specs, sizer::attic(&settings), settings.memory)?;
+    check_fit(need, available, sizes.largest, specs.max_buffer)
+}
+
+pub(crate) fn check_fit(
+    need: u64,
+    available: u64,
+    largest: u64,
+    max_buffer: Option<u64>,
+) -> Result<(), Stop> {
+    if let Some(limit) = max_buffer
+        && largest > limit
+    {
+        return Err(Stop::Failed(format!(
+            "largest buffer needs {:.2} GB but device max buffer is {:.2} GB",
+            crate::source::gb(largest),
+            crate::source::gb(limit),
+        )));
+    }
     check_room(need, available)
 }
 
@@ -175,14 +203,18 @@ fn plan(
     options: tessera_serve::start::Options,
     specs: &Specs,
     attic: u64,
+    memory: tessera_engine::Memory,
 ) -> Result<(sizer::Sizes, u64, u64, u64), Stop> {
     let guard = sizer::sizing();
     crate::task::load(options)?;
     let sizes = guard.sized();
     let copy = if specs.integrated { sizes.largest } else { 0 };
-    let ple = if specs.integrated { sizes.ple } else { 0 };
-    let avail = room(specs).saturating_add(sizes.kept.min(attic));
-    let need = sizes.weights + sizes.kept + sizes.scratch + copy + ple;
+    let base_room = match memory {
+        tessera_engine::Memory::Bytes(budget) => room(specs).min(budget),
+        tessera_engine::Memory::Device | tessera_engine::Memory::Off => room(specs),
+    };
+    let avail = base_room.saturating_add(sizes.kept.min(attic));
+    let need = sizes.need(specs.integrated);
     Ok((sizes, copy, need, avail))
 }
 
@@ -298,8 +330,7 @@ fn first_step(model: &Model) -> Value {
             height: 64,
             rgba: vec![114u8; 64 * 64 * 4],
         };
-        let png = tessera_tasks::png::encode(&img);
-        let req = png.map(tessera_tasks::api::DetectRequest::new);
+        let req = img.png().map(tessera_tasks::api::DetectRequest::new);
         req.and_then(|req| detect.detect(&req)).map(|_| "detect")
     } else if let Some(decide) = &model.decide {
         let field = tessera_tasks::api::Field {

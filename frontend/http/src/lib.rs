@@ -9,20 +9,24 @@ pub mod form;
 mod form_test;
 #[cfg(test)]
 mod lib_test;
+mod limits;
+#[cfg(test)]
+mod limits_test;
 mod peer;
 #[cfg(test)]
 mod peer_test;
-mod refuse;
 mod wait;
+#[cfg(test)]
+mod wait_test;
 mod write;
 #[cfg(test)]
 mod write_test;
 
 pub use base64::{base64_decode_any, decode as base64_decode, encode as base64};
+use limits::refusal;
+pub use limits::{Capped, Gate, HeadCheck, Limits, MAX_BODY, openai_error, parse_size};
 pub use peer::Peer;
 use peer::ROUTING;
-pub use refuse::openai_error;
-use refuse::{refusal, refused};
 use wait::{Wait, fill, read_into};
 use write::{answer, head, preflight, write_upgrade};
 
@@ -151,13 +155,31 @@ impl Request {
 
     /// Decoded value of query parameter `name`, if present.
     pub fn query_param(&self, name: &str) -> Option<String> {
-        for pair in self.query.split('&').filter(|p| !p.is_empty()) {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if decode_pct(k) == name {
-                return Some(decode_pct(&v.replace('+', " ")));
-            }
+        self.query_params(name).into_iter().next()
+    }
+
+    /// All decoded values of query parameter `name`, in order.
+    pub fn query_params(&self, name: &str) -> Vec<String> {
+        self.query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                (decode_pct(k) == name).then(|| decode_pct(&v.replace('+', " ")))
+            })
+            .collect()
+    }
+
+    /// Unique decoded query parameter `name`, or an error on conflict.
+    pub fn unique_query_param(&self, name: &str) -> Result<Option<String>, String> {
+        let mut vals = self.query_params(name).into_iter();
+        let Some(first) = vals.next() else {
+            return Ok(None);
+        };
+        if vals.any(|v| v != first) {
+            return Err(format!("conflicting `{name}` query parameters"));
         }
-        None
+        Ok(Some(first))
     }
 }
 
@@ -213,16 +235,15 @@ pub struct Response {
     pub status: u16,
     pub body: Body,
     /// Headers past those the server writes, such as `Retry-After`.
-    pub headers: Vec<(&'static str, String)>,
+    pub extra: Vec<(&'static str, String)>,
 }
 
 impl Response {
     pub fn new(status: u16, body: Body) -> Response {
-        let headers = Vec::new();
         Response {
             status,
             body,
-            headers,
+            extra: Vec::new(),
         }
     }
 
@@ -234,46 +255,6 @@ impl Response {
             bytes,
         };
         Response::new(status, body)
-    }
-}
-
-/// Chooses the connections to serve. Threads share one gate.
-pub trait Gate: Send + Sync {
-    /// Whether to serve `peer`. A yes counts it open.
-    fn enter(&self, peer: Option<SocketAddr>) -> bool;
-    /// A served connection from `peer` ended.
-    fn leave(&self, peer: Option<SocketAddr>);
-}
-
-/// Sees a request head. An answer refuses the request.
-pub type HeadCheck = dyn Fn(&Request) -> Option<Response> + Send + Sync;
-
-/// Serves at most `max` connections at once.
-pub struct Capped {
-    max: usize,
-    open: AtomicUsize,
-}
-
-impl Capped {
-    pub fn new(max: usize) -> Self {
-        Self {
-            max,
-            open: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl Gate for Capped {
-    fn enter(&self, _peer: Option<SocketAddr>) -> bool {
-        let entered = self.open.fetch_add(1, Ordering::Relaxed) < self.max;
-        if !entered {
-            self.open.fetch_sub(1, Ordering::Relaxed);
-        }
-        entered
-    }
-
-    fn leave(&self, _peer: Option<SocketAddr>) {
-        self.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -392,89 +373,6 @@ impl Drop for Busy {
     }
 }
 
-/// The body cap of paths other than uploads.
-pub const MAX_BODY: usize = 32 << 20;
-
-pub struct Limits {
-    /// Chooses the connections to serve.
-    pub gate: Arc<dyn Gate>,
-    /// Connections past `gate` that may ask for `exempt` paths.
-    pub spare: Arc<dyn Gate>,
-    /// `GET` paths answered past `gate`, such as health checks.
-    pub exempt: &'static [&'static str],
-    /// Stops requests for a shutdown.
-    pub drain: Arc<Drain>,
-    /// Refuses a request from its head, before any body byte.
-    pub refuse: Arc<HeadCheck>,
-    pub max_body: usize,
-    /// Paths whose bodies may reach `max_upload` bytes instead.
-    pub uploads: &'static [&'static str],
-    /// The cap of `uploads`, read at each head. `None`: `max_body`.
-    pub max_upload: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
-    pub max_head: usize,
-    /// Time to read one request head, or to wait idle.
-    pub head_timeout: Duration,
-    /// Time to read a request head past `gate`.
-    pub spare_timeout: Duration,
-    /// Longest pause in a request body.
-    pub body_timeout: Duration,
-    /// Time for any body, plus 1 s per `body_rate` bytes.
-    pub body_grace: Duration,
-    /// Least mean body rate, in bytes per second. 0: off.
-    pub body_rate: usize,
-    pub write_timeout: Duration,
-    /// Time between `: keep-alive` lines in a quiet stream.
-    pub keep_alive: Duration,
-    /// Optional `Access-Control-Allow-Origin` header value.
-    pub cors: Option<String>,
-    /// Path prefixes whose refusals take OpenAI's error words.
-    pub openai: &'static [&'static str],
-}
-
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits {
-            gate: Arc::new(Capped::new(64)),
-            // Health checkers probe one at a time each.
-            spare: Arc::new(Capped::new(8)),
-            exempt: &[],
-            drain: Arc::default(),
-            refuse: Arc::new(|_: &Request| None),
-            max_body: MAX_BODY,
-            uploads: &[],
-            max_upload: Arc::new(|| None),
-            max_head: 64 << 10,
-            head_timeout: Duration::from_secs(60),
-            // Health probes send their head at once.
-            spare_timeout: Duration::from_secs(5),
-            body_timeout: Duration::from_secs(60),
-            // A minute, as `head_timeout`, for small bodies on slow links.
-            body_grace: Duration::from_secs(60),
-            // 0.5 Mbit/s: slow uplinks pass, 64 slots cost 4 MiB/s.
-            body_rate: 64 << 10,
-            write_timeout: Duration::from_secs(60),
-            keep_alive: Duration::from_secs(5),
-            cors: None,
-            openai: &[],
-        }
-    }
-}
-
-impl Limits {
-    /// The most body bytes a request to `path` may send.
-    fn body_cap(&self, path: &str) -> usize {
-        match self.uploads.contains(&path) {
-            true => (self.max_upload)().unwrap_or(self.max_body),
-            false => self.max_body,
-        }
-    }
-
-    /// The CORS origin, if `request` is a preflight to answer.
-    fn preflight_origin(&self, request: &Request) -> Option<&str> {
-        self.cors.as_deref().filter(|_| request.method == "OPTIONS")
-    }
-}
-
 /// A read that ends the connection.
 enum Fail {
     /// Answer with this status, then close.
@@ -491,10 +389,7 @@ enum Fail {
 fn failed(fail: Fail, limits: &Limits, target: &str) -> Option<Response> {
     match fail {
         Fail::Status(status) => Some(refusal(status, limits, target)),
-        Fail::Large(cap, _) => {
-            let message = format!("the request body is above {cap} bytes");
-            Some(refused(413, message, limits, target))
-        }
+        Fail::Large(cap, _) => Some(limits::too_large(limits, target, cap)),
         Fail::Refused(response, _) => Some(response),
         Fail::Gone => None,
     }
@@ -514,6 +409,7 @@ fn reason(status: u16) -> &'static str {
         100 => "Continue",
         101 => "Switching Protocols",
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -831,10 +727,10 @@ fn read_head(
         if chunked && length.is_some() {
             return Err(Fail::Status(400));
         }
-        let length = length.unwrap_or(0);
         let target = parsed.path.unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let cap = limits.body_cap(path);
+        let length = length.unwrap_or(0);
+        let cap = limits.body_limit(path);
         if length > cap {
             let left = length.saturating_sub(buffer.len() - used);
             return Err(Fail::Large(cap, left));

@@ -7,7 +7,12 @@ publish.workspace = true
 description = "OpenAI Realtime WebSocket sessions for streaming transcription and speech"
 
 [dependencies]
+tessera-automod = { workspace = true }
+opus-pure = "0.2"
+# str0m's own providers all build C code.
+rind-str0m = "0.26"
 serde_json = "1"
+str0m = { version = "0.26", default-features = false }
 tessera-bundle = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }

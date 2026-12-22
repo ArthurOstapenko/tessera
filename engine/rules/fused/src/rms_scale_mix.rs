@@ -9,7 +9,7 @@ use tessera_lower::{
 
 const WIDE: u32 = 4;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rms_scale_mix";
     scale_warps, knob 1..=32, dynamic;
     mix_warps = 2, knob 1..=16;
@@ -206,7 +206,7 @@ fn scales_accepts(k: &RmsMixScales, input: usize, form: &dyn Stored) -> bool {
 
 fn scales_needs(k: &RmsMixScales) -> Needs {
     Needs {
-        lanes: k.lanes,
+        lanes: k.lanes.into(),
         group_bytes: if k.warps > 1 { 4 * k.warps as usize } else { 0 },
         group_threads: k.warps as usize * k.lanes,
         ..Needs::default()

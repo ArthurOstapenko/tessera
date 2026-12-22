@@ -1,11 +1,13 @@
 //! Model graph trimming and rule-fusion lowering checks.
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, Dim, Mask, Op, Parts, Role, TensorType, shard_mode};
+use tessera_graph::{DType, Dim, Mask, Op, Parts, Role, TensorType};
+use tessera_graph_passes::shard_mode;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, INT4_FORM, NVFP4_FORM, named};
-use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Recipe, Settings, lower};
-use tessera_models_core::Stack;
-use tessera_models_core::shared::Swiglu;
+use tessera_lower::{
+    Backend, Cluster, Device, Limits, Pins, Plan, Platform, Recipe, Settings, lower,
+};
+use tessera_models_core::shared::{Stack, Swiglu};
 use tessera_models_dense::decoder::{Config, Moe, stepper};
 use tessera_models_dense::qwen4_exp::{self, Ple, RotatedMoe};
 use tessera_models_dense::qwen35::Recurrent;
@@ -146,10 +148,14 @@ fn mla_indexer_fused() {
         let fused = lower(&g, 0, &sizes, &device).unwrap();
         let names: Vec<&str> = fused.steps.iter().map(|s| s.kernel.name()).collect();
         assert!(
-            names.contains(&"indexer_warp") && !names.contains(&"kept_gather"),
+            (names.contains(&"indexer_warp") || names.contains(&"indexer_metal"))
+                && !names.contains(&"kept_gather"),
             "{names:?}"
         );
-        let bare = device.without("indexer_warp").without("indexer");
+        let bare = device
+            .without("indexer_warp")
+            .without("indexer_metal")
+            .without("indexer");
         let unfused = lower(&g, 0, &sizes, &bare).unwrap();
         assert!(fused.steps.len() < unfused.steps.len() && fused.scratch() < unfused.scratch());
     }
@@ -161,7 +167,11 @@ fn mla_indexer_fused() {
         &Device::guess(&Settings::default()),
     )
     .unwrap();
-    assert!(plan.steps.iter().any(|s| s.kernel.name() == "indexer_warp"));
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| matches!(s.kernel.name(), "indexer_warp" | "indexer_metal"))
+    );
     let indexing = (0..cfg.stack.layers).filter(|&l| cfg.indexes(l)).count();
     let ropes: usize = g
         .nodes
@@ -693,8 +703,13 @@ fn mla_int4_runs() {
         )
         .unwrap();
         assert_eq!(count(&plan, "mla_kv_scatter"), 2);
-        if settings.gpu().is_some() {
-            assert_eq!(count(&plan, "mla_metal"), 2);
+        if let Some(b) = settings.gpu() {
+            let mla = match b {
+                Backend::Metal => "mla_metal",
+                Backend::Cuda => "fast_mla_attend",
+                Backend::Rocm | Backend::Intel => panic!("no MLA kernel for {b:?}"),
+            };
+            assert_eq!(count(&plan, mla), 2, "{b:?}");
         }
         let mut runner = tessera_run::open(plan, &settings).unwrap();
         for (i, t) in w.iter().enumerate() {

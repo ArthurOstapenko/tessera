@@ -3,8 +3,8 @@
 mod moe;
 pub use moe::{FfnBlock, Moe, RotatedMoe, Routed};
 
-use tessera_models_core::rope_scale::{Base, Params, Scaled, scale};
 use tessera_models_core::shared::Indexer;
+use tessera_models_core::shared::rope_scale::{Base, Params, Scaled, scale};
 use tessera_models_core::shared::{HyperWeights, ROPE, Stack, Steps, cat, hc_post, part, rows};
 use tessera_models_moe::kimi_k31::{Index, pick_index_keys_tree};
 use tessera_trace::DimName::*;

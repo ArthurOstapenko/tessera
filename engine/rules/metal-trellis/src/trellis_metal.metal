@@ -20,7 +20,6 @@ constant float TM_INV_SQRT128 = 0.08838834764831844f;
 constant uint TM_XS_STRIDE = 132u;
 constant uint TM_WS_STRIDE = 20u;
 constant uint TM_PF_WS_STRIDE = 18u;
-constant uint TM_MAX_GROUP_EXPERTS = 1024u;
 
 enum TmBook : uint {
     TM_BOOK_MCG = 0u,
@@ -68,26 +67,6 @@ static inline void tm_wht128(thread float v[4], uint lane, float scale) {
     for (uint i = 0u; i < 4u; i++) v[i] *= scale;
 }
 
-// Precomputed E4M3 half weights for mul1 byte sums.
-constant ushort TM_MUL1_LUT[1024] = {
-    0xC300u,0xC300u,0xC300u,0xC300u,0xC300u,0xC300u,0xC300u,0xC300u,0xC300u,0xC300u,0xC300u,0xC300u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC280u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,
-    0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC200u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC180u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,
-    0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC100u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,
-    0xC080u,0xC080u,0xC080u,0xC080u,0xC080u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xC000u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF80u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,
-    0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBF00u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE80u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBE00u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD80u,0xBD00u,0xBD00u,0xBD00u,
-    0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBD00u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC80u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBC00u,0xBB80u,0xBB80u,0xBB80u,0xBB80u,0xBB80u,0xBB80u,0xBB80u,0xBB80u,0xBB80u,0xBB00u,0xBB00u,0xBB00u,0xBB00u,0xBB00u,0xBB00u,0xBB00u,
-    0xBB00u,0xBB00u,0xBA80u,0xBA80u,0xBA80u,0xBA80u,0xBA80u,0xBA80u,0xBA80u,0xBA80u,0xBA80u,0xBA00u,0xBA00u,0xBA00u,0xBA00u,0xBA00u,0xBA00u,0xBA00u,0xBA00u,0xBA00u,0xBA00u,0xB980u,0xB980u,0xB980u,0xB980u,0xB980u,0xB980u,0xB980u,0xB980u,0xB980u,0xB900u,0xB900u,0xB900u,0xB900u,0xB900u,0xB900u,0xB900u,0xB900u,0xB900u,0xB880u,0xB880u,0xB880u,0xB880u,0xB880u,0xB880u,0xB880u,0xB880u,0xB880u,0xB800u,0xB800u,0xB800u,0xB800u,0xB800u,0xB800u,0xB800u,0xB780u,0xB780u,0xB780u,0xB780u,0xB780u,0xB700u,0xB700u,0xB700u,0xB700u,
-    0xB680u,0xB680u,0xB680u,0xB680u,0xB680u,0xB600u,0xB600u,0xB600u,0xB600u,0xB600u,0xB580u,0xB580u,0xB580u,0xB580u,0xB500u,0xB500u,0xB500u,0xB500u,0xB500u,0xB480u,0xB480u,0xB480u,0xB480u,0xB400u,0xB400u,0xB400u,0xB400u,0xB380u,0xB380u,0xB300u,0xB300u,0xB300u,0xB280u,0xB280u,0xB200u,0xB200u,0xB180u,0xB180u,0xB180u,0xB100u,0xB100u,0xB080u,0xB080u,0xB000u,0xB000u,0xAF80u,0xAF00u,0xAE80u,0xAE00u,0xAD80u,0xAD80u,0xAD00u,0xAC80u,0xAC00u,0xAB00u,0xAA80u,0xA980u,0xA880u,0xA780u,0xA580u,0xA400u,0xA000u,0x9800u,0x1E00u,
-    0x2200u,0x2480u,0x2680u,0x2800u,0x2900u,0x2A00u,0x2A80u,0x2B80u,0x2C00u,0x2C80u,0x2D00u,0x2D80u,0x2E00u,0x2E80u,0x2F00u,0x2F00u,0x2F80u,0x3000u,0x3080u,0x3080u,0x3080u,0x3100u,0x3100u,0x3180u,0x3180u,0x3200u,0x3200u,0x3200u,0x3280u,0x3280u,0x3300u,0x3300u,0x3380u,0x3380u,0x3380u,0x3400u,0x3400u,0x3400u,0x3480u,0x3480u,0x3480u,0x3480u,0x3480u,0x3500u,0x3500u,0x3500u,0x3500u,0x3580u,0x3580u,0x3580u,0x3580u,0x3580u,0x3600u,0x3600u,0x3600u,0x3600u,0x3600u,0x3680u,0x3680u,0x3680u,0x3680u,0x3700u,0x3700u,0x3700u,
-    0x3700u,0x3700u,0x3780u,0x3780u,0x3780u,0x3780u,0x3800u,0x3800u,0x3800u,0x3800u,0x3800u,0x3800u,0x3800u,0x3880u,0x3880u,0x3880u,0x3880u,0x3880u,0x3880u,0x3880u,0x3880u,0x3880u,0x3900u,0x3900u,0x3900u,0x3900u,0x3900u,0x3900u,0x3900u,0x3900u,0x3900u,0x3900u,0x3980u,0x3980u,0x3980u,0x3980u,0x3980u,0x3980u,0x3980u,0x3980u,0x3980u,0x3A00u,0x3A00u,0x3A00u,0x3A00u,0x3A00u,0x3A00u,0x3A00u,0x3A00u,0x3A00u,0x3A80u,0x3A80u,0x3A80u,0x3A80u,0x3A80u,0x3A80u,0x3A80u,0x3A80u,0x3A80u,0x3B00u,0x3B00u,0x3B00u,0x3B00u,0x3B00u,
-    0x3B00u,0x3B00u,0x3B00u,0x3B00u,0x3B00u,0x3B80u,0x3B80u,0x3B80u,0x3B80u,0x3B80u,0x3B80u,0x3B80u,0x3B80u,0x3B80u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C00u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3C80u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,0x3D00u,
-    0x3D00u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3D80u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E00u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3E80u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,
-    0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F00u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x3F80u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4000u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,
-    0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4080u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,0x4100u,
-    0x4100u,0x4100u,0x4100u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4180u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,
-    0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4200u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4280u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,0x4300u,
-};
-
 // Decodes four mul1 E4M3 weights via half FMA.
 static inline half4 tm_mul1_lut4(uint4 s) {
     half4 h = as_type<half4>(ushort4(s) | ushort4(0x6400u));
@@ -103,9 +82,11 @@ static inline constexpr bool tm_uses_lut(uint book) {
     return book == TM_BOOK_MUL1 || book == TM_BOOK_PMUL1X;
 }
 
+// Fills the mul1 table: 256 threads, four sums each.
 static inline void tm_load_mul1_lut(threadgroup ushort *lut, uint tid) {
-    #pragma unroll
-    for (uint i = tid; i < 1024u; i += 256u) lut[i] = TM_MUL1_LUT[i];
+    if (tid >= 256u) return;
+    ushort4 v = as_type<ushort4>(tm_mul1_lut4(uint4(tid) + uint4(0u, 256u, 512u, 768u)));
+    lut[tid] = v.x; lut[tid + 256u] = v.y; lut[tid + 512u] = v.z; lut[tid + 768u] = v.w;
 }
 
 template <uint BOOK>
@@ -258,11 +239,19 @@ static inline void tm_decode_words(
         wb = tm_decode_quad<BOOK>(
             extract_bits(w1, 12u, 16u), extract_bits(w1, 8u, 16u),
             extract_bits(w1, 4u, 16u), w1 & 0xFFFFu, lut);
+    } else if constexpr (K2 == 12u) {
+        // Odd lanes stay in (w0, w1), even lanes need w2.
+        uint hi = (sh == 6u) ? ((w0 << 6u) | (w1 >> 26u)) : ((w0 << 22u) | (w1 >> 10u));
+        uint lo = (sh == 6u) ? (w1 << 6u) : ((w1 << 22u) | (w2 >> 10u));
+        wa = tm_decode_quad<BOOK>(tm_extract<16u, 0u>(hi, lo), tm_extract<16u, 6u>(hi, lo),
+            tm_extract<16u, 12u>(hi, lo), tm_extract<16u, 18u>(hi, lo), lut);
+        wb = tm_decode_quad<BOOK>(tm_extract<16u, 24u>(hi, lo), tm_extract<16u, 30u>(hi, lo),
+            tm_extract<16u, 36u>(hi, lo), tm_extract<16u, 42u>(hi, lo), lut);
     } else {
         constexpr uint K = K2 >> 1u;
-        uint hi = (sh == 0u) ? w0 : ((w0 << sh) | (w1 >> rsh));
+        uint hi = (K2 != 12u && sh == 0u) ? w0 : ((w0 << sh) | (w1 >> rsh));
         uint lo;
-        if constexpr (K > 4u) lo = (sh == 0u) ? w1 : ((w1 << sh) | (w2 >> rsh));
+        if constexpr (K > 4u) lo = (K2 != 12u && sh == 0u) ? w1 : ((w1 << sh) | (w2 >> rsh));
         else lo = w1 << sh;
         wa = tm_decode_quad<BOOK>(
             tm_extract<16u, 0u>(hi, lo), tm_extract<16u, K>(hi, lo),
@@ -325,7 +314,8 @@ static inline void tm_decode_tile_direct(
     } else {
         device const uint *t32 = (device const uint *)tp;
         uint sh = (K2 == 8u) ? 20u : wm.sh;
-        uint w2 = (K2 > 8u) ? t32[wm.i2] : 0u;
+        uint w2 = 0u;
+        if constexpr (K2 > 8u) w2 = (K2 == 12u && sh == 6u) ? 0u : t32[wm.i2];
         tm_decode_words<K2, BOOK>(t32[wm.i0], t32[wm.i1], sh, 32u - sh, 26u - sh, wa, wb, lut, w2);
     }
 }
@@ -338,8 +328,10 @@ struct TmWalk {
     device const uchar *at;
 };
 
+// Blocks of matrix `mat` for split `p` and output `ob`.
 template <uint K2>
-static inline TmWalk tm_walk(device const uchar *w, uint n, uint k, uint ks, uint ob, uint p) {
+static inline TmWalk tm_walk_at(
+    device const uchar *w, device const uchar *mat, uint n, uint k, uint ks, uint ob, uint p) {
     uint total = k >> 7u;
     uint base_b = total / ks;
     uint rem_b = total % ks;
@@ -347,12 +339,19 @@ static inline TmWalk tm_walk(device const uchar *w, uint n, uint k, uint ks, uin
     uint first = p * base_b + min(p, rem_b);
     uint side = *(device const uint *)(w + 8u);
     bool input_side = (side & TM_SIDE_MASK) == TM_INPUT_SIDE;
-    device const uchar *base =
-        (side & TM_PAGED) ? (w + *(device const ulong *)(w + TM_TABLE)) : (w + TM_HEAD);
     ulong local = input_side ? (ulong(first) * (n >> 1u) + ulong(ob) * 64u)
                              : (ulong(ob) * (k >> 1u) + ulong(first) * 64u);
     ulong stride = (input_side ? ulong(n >> 1u) : 64ull) * ulong(16u * K2);
-    return {blocks, first, stride, base + local * (16u * K2)};
+    return {blocks, first, stride, mat + local * (16u * K2)};
+}
+
+// Finds the dense matrix after the header or page table.
+template <uint K2>
+static inline TmWalk tm_walk(device const uchar *w, uint n, uint k, uint ks, uint ob, uint p) {
+    uint side = *(device const uint *)(w + 8u);
+    device const uchar *base =
+        (side & TM_PAGED) ? (w + *(device const ulong *)(w + TM_TABLE)) : (w + TM_HEAD);
+    return tm_walk_at<K2>(w, base, n, k, ks, ob, p);
 }
 
 // Scales four inputs by `sc`, then rotates by Hadamard.
@@ -431,15 +430,15 @@ static inline void tm_dec1_run(
         for (uint b = 0u; b < nb; b++) {
             half2 h0 = half2(0.0h), h1 = half2(0.0h);
             device const uint *tiles = (device const uint *)gb;
-            uint ra[8], rb[8], rc[8];
+            uint ra[8], rb[8], rc[K2 > 8u ? 8u : 1u];
             #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
-                tm_fetch_tile<K2>(tiles, (u * 8u + simd) * tw, lane, wm, ra[u], rb[u], rc[u]);
+                tm_fetch_tile<K2>(tiles, (u * 8u + simd) * tw, lane, wm, ra[u], rb[u], rc[K2 > 8u ? u : 0u]);
             }
             #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
                 half4 wa, wb;
-                tm_decode_fetched<K2, BOOK>(ra[u], rb[u], rc[u], wm, sh, rsh, rsh3, wa, wb, lut);
+                tm_decode_fetched<K2, BOOK>(ra[u], rb[u], rc[K2 > 8u ? u : 0u], wm, sh, rsh, rsh3, wa, wb, lut);
                 half4 xv = *(threadgroup const half4 *)(&xs[b][u * 16u + (rr << 2u)]);
                 h0 = fma(xv.xy, wa.xy, fma(xv.zw, wa.zw, h0));
                 h1 = fma(xv.xy, wb.xy, fma(xv.zw, wb.zw, h1));
@@ -532,6 +531,17 @@ kernel void tm_turn_in_pf(
     out[(ulong(row) * k + col) >> 2u] = half4(xv);
 }
 
+static inline uint tm_swiz_off(uint lane) {
+    return (lane & ~3u) | ((lane & 1u) << 1u) | ((lane >> 1u) & 1u);
+}
+
+static inline half4 tm_swiz_half4(float4 xv, uint lane) {
+    half2 a0 = half2(half(xv.x), half(xv.y)), a1 = half2(half(xv.z), half(xv.w));
+    half2 b0 = as_type<half2>(simd_shuffle_xor(as_type<uint>(a0), ushort(2u)));
+    half2 b1 = as_type<half2>(simd_shuffle_xor(as_type<uint>(a1), ushort(2u)));
+    return (lane & 2u) ? half4(b1, a1) : half4(a0, b0);
+}
+
 // Pre-swizzled half4 input transform for M <= 8 decode.
 kernel void tm_turn_in_swiz(
     device const float *x [[buffer(0)]], device const float *suh [[buffer(1)]],
@@ -543,21 +553,13 @@ kernel void tm_turn_in_swiz(
     uint col = (blk << 7u) + (lane << 2u);
     float4 xv = tm_load_x4(x, ulong(row) * k + col, (turned & 4u) != 0u);
     if (turned & 1u) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
-    half2 a0 = half2(half(xv.x), half(xv.y));
-    half2 a1 = half2(half(xv.z), half(xv.w));
-    half2 b0 = as_type<half2>(simd_shuffle_xor(as_type<uint>(a0), ushort(2u)));
-    half2 b1 = as_type<half2>(simd_shuffle_xor(as_type<uint>(a1), ushort(2u)));
-    uint wu = lane >> 2u;
-    uint whi = (lane >> 1u) & 1u;
-    uint rr = ((lane & 1u) << 1u) | whi;
-    half4 packed = whi ? half4(b1, a1) : half4(a0, b0);
-    out[ulong(blk * m + row) * 32u + (wu << 2u) + rr] = packed;
+    out[ulong(blk * m + row) * 32u + tm_swiz_off(lane)] = tm_swiz_half4(xv, lane);
 }
 
 // Accumulates one tile into half2 decode accumulators.
-template <uint M>
+template <uint M, typename Ptr>
 static inline void tm_dec_fma(
-    device const half4 *xb, uint u, half4 wa, half4 wb,
+    Ptr xb, uint u, half4 wa, half4 wb,
     thread half2 h0[M], thread half2 h1[M]) {
     #pragma unroll
     for (uint r = 0u; r < M; r++) {
@@ -567,15 +569,65 @@ static inline void tm_dec_fma(
     }
 }
 
-// Barrier-free low-register decode for M in 1..=8.
-template <uint K2, uint BOOK, uint M>
+template <uint K2, uint BOOK, uint M, typename Ptr>
+static inline void tm_dec_block(
+    device const uchar *gb, Ptr xb, uint simd, uint lane, TmWordMap wm,
+    uint rsh, uint lswap, uint pswap, threadgroup ushort *mul1_lut,
+    thread float acc0[M], thread float acc1[M]) {
+    constexpr uint tb = 16u * K2;
+    half2 h0[M], h1[M];
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) { h0[r] = half2(0.0h); h1[r] = half2(0.0h); }
+    if constexpr (tm_is_pair(BOOK) && (K2 == 4u || K2 == 6u) && M <= 2u) {
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) {
+            uint hi, lo; half4 wa, wb;
+            tm_load_pmcgx_hilo<K2>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
+            tm_decode_pmcgx_hilo<K2, BOOK>(hi, lo, wa, wb);
+            tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
+        }
+    } else if constexpr (tm_is_pair(BOOK) && K2 == 4u && M == 3u) {
+        #pragma unroll(4)
+        for (uint u = 0u; u < 8u; u++) {
+            uint hi, lo; half4 wa, wb;
+            tm_load_pmcgx_hilo<4u>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
+            tm_decode_pmcgx_hilo<4u, BOOK>(hi, lo, wa, wb);
+            tm_dec_fma<3u>(xb, u, wa, wb, h0, h1);
+        }
+    } else if constexpr (K2 == 8u) {
+        device const uint *tiles = (device const uint *)gb;
+        constexpr uint CHUNK = (M <= 4u) ? 8u : 4u;
+        for (uint u0 = 0u; u0 < 8u; u0 += CHUNK) {
+            uint rw[CHUNK];
+            #pragma unroll
+            for (uint j = 0u; j < CHUNK; j++) rw[j] = tiles[((u0 + j) * 8u + simd) * 32u + lane];
+            #pragma unroll
+            for (uint j = 0u; j < CHUNK; j++) {
+                half4 wa, wb; tm_decode_tile<8u, BOOK>(rw[j], wm, wa, wb, mul1_lut);
+                tm_dec_fma<M>(xb, u0 + j, wa, wb, h0, h1);
+            }
+        }
+    } else {
+        #pragma unroll(4)
+        for (uint u = 0u; u < 8u; u++) {
+            half4 wa, wb;
+            tm_decode_tile_direct<K2, BOOK>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, wa, wb,
+                (BOOK == TM_BOOK_MUL1) ? mul1_lut : nullptr);
+            tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) { acc0[r] += float(h0[r].x) + float(h0[r].y); acc1[r] += float(h1[r].x) + float(h1[r].y); }
+}
+
+// Low-register decode for M in 1..=8.
+template <uint K2, uint BOOK, uint M, bool INLINE_IN = false>
 static inline void tm_decM_swiz_body(
     device const half4 *xh4, device const uchar *w, device const float *svh,
     device const float *bias, device float *out,
     uint n, uint k, uint ks, uint turned, uint tg_x, uint tid,
-    threadgroup float os[M < 4u ? M : 4u][128],
-    threadgroup ushort *mul1_lut = nullptr) {
-    constexpr uint tb = 16u * K2;
+    threadgroup float os[INLINE_IN ? 4u : (M < 4u ? M : 4u)][128],
+    threadgroup ushort *mul1_lut = nullptr, device const float *suh = nullptr) {
     uint nblk = n >> 7u, ob = tg_x % nblk, p = tg_x / nblk;
     if (ob >= nblk || p >= ks) return;
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
@@ -585,69 +637,36 @@ static inline void tm_decM_swiz_body(
     TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint rsh = 32u - wm.sh, lswap = lane ^ 1u, pswap = ((lane + 31u) & 31u) ^ 1u;
     if constexpr (BOOK == TM_BOOK_MUL1 && M == 8u) {
-        if (mul1_lut) {
-            #pragma unroll
-            for (uint j = 0u; j < 4u; j++) mul1_lut[tid * 4u + j] = TM_MUL1_LUT[tid * 4u + j];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        if (mul1_lut) { tm_load_mul1_lut(mul1_lut, tid); threadgroup_barrier(mem_flags::mem_threadgroup); }
     }
-
     float acc0[M], acc1[M];
     #pragma unroll
     for (uint r = 0u; r < M; r++) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
-
-    for (uint b = 0u; b < walk.blocks; b++) {
-        half2 h0[M], h1[M];
-        #pragma unroll
-        for (uint r = 0u; r < M; r++) { h0[r] = half2(0.0h); h1[r] = half2(0.0h); }
-        device const half4 *xb = xh4 + ulong((walk.first + b) * M) * 32u + rr;
-        if constexpr (tm_is_pair(BOOK) && (K2 == 4u || K2 == 6u) && M <= 2u) {
-            #pragma unroll
-            for (uint u = 0u; u < 8u; u++) {
-                uint hi, lo;
-                tm_load_pmcgx_hilo<K2>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
-                half4 wa, wb;
-                tm_decode_pmcgx_hilo<K2, BOOK>(hi, lo, wa, wb);
-                tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
+    if constexpr (INLINE_IN) {
+        threadgroup half4 *xs = (threadgroup half4 *)&os[0][0];
+        constexpr uint CB = (M == 1u) ? 8u : ((M == 2u) ? 4u : ((M <= 4u) ? 2u : 1u));
+        bool turn_in = (turned & 1u) != 0u, x_bf16 = (turned & 256u) != 0u;
+        uint sw_off = tm_swiz_off(lane);
+        for (uint c0 = 0u; c0 < walk.blocks; c0 += CB) {
+            uint nb = min(CB, walk.blocks - c0);
+            if (c0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd < nb * M) {
+                uint db = simd / M, r = simd - db * M, col = ((walk.first + c0 + db) << 7u) + (lane << 2u);
+                float4 xv = tm_load_x4((device const float *)xh4, ulong(r) * k + col, x_bf16);
+                if (turn_in) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
+                xs[simd * 32u + sw_off] = tm_swiz_half4(xv, lane);
             }
-        } else if constexpr (tm_is_pair(BOOK) && K2 == 4u && M == 3u) {
-            #pragma unroll(4)
-            for (uint u = 0u; u < 8u; u++) {
-                uint hi, lo;
-                tm_load_pmcgx_hilo<4u>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
-                half4 wa, wb;
-                tm_decode_pmcgx_hilo<4u, BOOK>(hi, lo, wa, wb);
-                tm_dec_fma<3u>(xb, u, wa, wb, h0, h1);
-            }
-        } else if constexpr (K2 == 8u) {
-            device const uint *tiles = (device const uint *)gb;
-            constexpr uint CHUNK = (M <= 4u) ? 8u : 4u;
-            for (uint u0 = 0u; u0 < 8u; u0 += CHUNK) {
-                uint rw[CHUNK];
-                #pragma unroll
-                for (uint j = 0u; j < CHUNK; j++) rw[j] = tiles[((u0 + j) * 8u + simd) * 32u + lane];
-                #pragma unroll
-                for (uint j = 0u; j < CHUNK; j++) {
-                    half4 wa, wb;
-                    tm_decode_tile<8u, BOOK>(rw[j], wm, wa, wb, mul1_lut);
-                    tm_dec_fma<M>(xb, u0 + j, wa, wb, h0, h1);
-                }
-            }
-        } else {
-            for (uint u = 0u; u < 8u; u++) {
-                half4 wa, wb;
-                tm_decode_tile_direct<K2, BOOK>(
-                    gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, wa, wb,
-                    (BOOK == TM_BOOK_MUL1 && M == 8u) ? mul1_lut : nullptr);
-                tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint db = 0u; db < nb; db++) {
+                tm_dec_block<K2, BOOK, M>(gb, xs + db * M * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
+                gb += walk.stride;
             }
         }
-        #pragma unroll
-        for (uint r = 0u; r < M; r++) {
-            acc0[r] += float(h0[r].x) + float(h0[r].y);
-            acc1[r] += float(h1[r].x) + float(h1[r].y);
+    } else {
+        for (uint b = 0u; b < walk.blocks; b++) {
+            tm_dec_block<K2, BOOK, M>(gb, xh4 + ulong((walk.first + b) * M) * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
+            gb += walk.stride;
         }
-        gb += walk.stride;
     }
 
     #pragma unroll
@@ -693,6 +712,7 @@ static inline void tm_decM_swiz_body(
             }
         }
     } else {
+        if constexpr (INLINE_IN) threadgroup_barrier(mem_flags::mem_threadgroup);
         constexpr uint OS_R = (M < 4u) ? M : 4u;
         uint base = (ob << 7u) + (lane << 2u);
         float4 sc = (scale_out && simd < OS_R) ? *(device const float4 *)(svh + base) : float4(1.0f);
@@ -919,11 +939,11 @@ static inline void tm_pf_store(
 
 #define TM_DEC_DEF(NAME, K, BOOK, M) \
     kernel void NAME(TM_ARGS) { \
-        (void)m; (void)suh; (void)bits; (void)book; \
-        threadgroup float os[(M) < 4u ? (M) : 4u][128]; \
+        (void)m; (void)bits; (void)book; \
+        threadgroup float os[4][128]; \
         threadgroup ushort lut[((BOOK) == TM_BOOK_MUL1 && (M) == 8u) ? 1024u : 1u]; \
-        tm_decM_swiz_body<K, BOOK, M>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, os, \
-            ((BOOK) == TM_BOOK_MUL1 && (M) == 8u) ? lut : nullptr); \
+        tm_decM_swiz_body<K, BOOK, M, true>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, os, \
+            ((BOOK) == TM_BOOK_MUL1 && (M) == 8u) ? lut : nullptr, suh); \
     }
 
 #define TM_PF_SH(TM, HI) \
@@ -949,6 +969,7 @@ static inline void tm_pf_store(
 TM_DENSE_BOOK(mcg, TM_BOOK_MCG) TM_DENSE_BOOK(mul1, TM_BOOK_MUL1)
 TM_DENSE_BOOK(pmcgx, TM_BOOK_PMCGX) TM_DENSE_BOOK(pmul1xf16, TM_BOOK_PMUL1X_F16)
 TM_DENSE_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
+TM_DENSE_SET(m1f, k6, 12u, TM_BOOK_MUL1_F16)
 
 #define TM_DISPATCH_K2(BOOK, VAL, CALL, ...) \
     if ((VAL) == 4u) { CALL(4u, BOOK, __VA_ARGS__); } \
@@ -964,6 +985,11 @@ TM_DENSE_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
             else { CALL(12u, BOOK, __VA_ARGS__); } \
         } \
     }
+
+// Calls `X(tag, book)` for each book of the rotated kernels.
+#define TM_EACH_BOOK(X) \
+    X(mcg, TM_BOOK_MCG) X(mul1, TM_BOOK_MUL1) X(pmcgx, TM_BOOK_PMCGX) \
+    X(pmul1x, TM_BOOK_PMUL1X) X(pmul1xf16, TM_BOOK_PMUL1X_F16)
 
 #define TM_BOOK_SWITCH(CALL, ...) \
     if (book == TM_BOOK_PMCGX) { CALL(TM_BOOK_PMCGX, __VA_ARGS__) } \

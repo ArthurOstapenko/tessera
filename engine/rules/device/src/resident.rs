@@ -15,7 +15,8 @@ use std::ffi::c_int;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tessera_engine_comm::{Error as CommError, Link as Comm};
+use tessera_engine_comm::Error as CommError;
+pub use tessera_engine_comm::Link;
 use tessera_gpukit::Error as GpuError;
 use tessera_gpukit::backend::{OnGpu, dispatch};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelStats};
@@ -361,7 +362,7 @@ pub struct Resident<D: Device, L> {
 impl<D, L> Resident<D, L>
 where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
-    L: Comm + 'static,
+    L: Link + 'static,
 {
     /// Compiles `text`, lays out `plan` and starts the proxy.
     pub fn open(ctx: &D, text: &str, entry: &str, link: L, plan: &Plan) -> Result<Self, Error> {
@@ -393,12 +394,13 @@ where
         let pools = plan.proxy_pools(rank);
         let groups = plan.pools.iter().map(|p| p.group.clone()).collect();
         let mut wired = Wired::new(link, &pools, &plan.bytes(), groups)?;
+        let control = DeviceBuffer::alloc(ctx, 16)?;
         let (page, device_page) = ctx.pin(PAGE)?;
         unsafe { std::ptr::write_bytes(page as *mut u8, 0, PAGE) };
         let mut made = Resident {
             ctx: ctx.clone(),
             kernel,
-            control: DeviceBuffer::alloc(ctx, 16)?,
+            control,
             places: Places {
                 launch: 0,
                 status: 0,

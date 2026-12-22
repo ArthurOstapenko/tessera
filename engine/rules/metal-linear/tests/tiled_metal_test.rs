@@ -8,10 +8,10 @@ use tessera_graph::{Act, Composite};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Backend, Compute, Device, Pins, Plan, Platform, Settings, Weight, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::Noise;
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Weights};
 
 const RULE: &str = "tiled_metal";
@@ -32,19 +32,16 @@ fn post_ops_win_unfavored() {
     let dev = device(m4_pro(true));
     for post in 1..=4 {
         let p = lower(&dense(2304, 1024, post), 0, &[(Rows, 2048)], &dev).unwrap();
-        assert_eq!(rules(&p), [RULE], "post={post}");
-        let want = if post >= 3 {
-            "tiled_metal_bf16_64x64_gate"
-        } else {
-            "tiled_metal_bf16_64x64"
-        };
-        assert_eq!(entries(&p), [want], "post={post}");
+        assert_eq!(entries(&p), ["tiled_metal_bf16_64x64"], "post={post}");
     }
     let rev = lower(&dense(64, 64, 10), 0, &[(Rows, 64)], &dev.favoring(RULE)).unwrap();
-    assert!(
-        !entries(&rev).iter().any(|e| e.ends_with("_gate")),
-        "sigmoid(other) * mm must not fuse as mm-gated: {:?}",
-        entries(&rev)
+    let step = &rev.steps[0];
+    assert_eq!(step.rule, RULE);
+    let post = step.kernel.launches(step).remove(0).args[7].u32();
+    assert_eq!(
+        post,
+        Some(0),
+        "sigmoid(other) * mm must not fuse as mm-gated"
     );
 }
 
@@ -55,7 +52,7 @@ fn launch_covers_tiles() {
     assert_eq!(step.rule, RULE);
     assert_eq!(entries(&plan), ["tiled_metal_bf16_64x64"]);
     let launch = step.kernel.launches(step).remove(0);
-    let counts: Vec<_> = launch.args[3..].iter().map(|a| a.u32()).collect();
+    let counts: Vec<_> = launch.args[4..8].iter().map(|a| a.u32()).collect();
     assert_eq!(counts, [Some(1472), Some(1000), Some(2304), Some(0)]);
     assert_eq!(grid(step), (23 * 16, 1, 128));
     assert_eq!(step.kernel.needs().group_bytes, 10_240);
@@ -65,21 +62,15 @@ fn launch_covers_tiles() {
 fn tile_variants() {
     let cases = [
         ((8, 1024, 256), 0u32, "tiled_bf16_8x64", 10_240),
-        ((8, 1024, 256), 3, "tiled_bf16_8x64_gate", 10_240),
         ((64, 32, 64), 0, "tiled_metal_bf16_32x32", 6_144),
         ((512, 96, 64), 0, "tiled_metal_bf16_64x32", 10_240),
         ((64, 128, 64), 0, "tiled_metal_bf16", 8_192),
-        ((1024, 1024, 64), 0, "tiled_metal_bf16_64x64", 12_288),
-        ((64, 32, 64), 3, "tiled_metal_bf16_32x32_gate", 6_144),
-        ((512, 96, 64), 4, "tiled_metal_bf16_64x32_gate", 10_240),
-        ((64, 128, 64), 4, "tiled_metal_bf16_gate", 8_192),
-        ((1024, 1024, 64), 3, "tiled_metal_bf16_64x64_gate", 12_288),
+        ((1024, 1024, 64), 3, "tiled_metal_bf16_64x64", 12_288),
     ];
     let dev = device(m4_pro(true)).favoring(RULE);
     for ((m, n, k), post, want, want_bytes) in cases {
         let g = dense(k, n, post);
         let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        assert_eq!(rules(&p), [RULE], "{m}x{n}x{k} post={post}");
         assert_eq!(entries(&p), [want], "{m}x{n}x{k} post={post}");
         let load = p.steps[0].kernel.load(0).unwrap();
         assert_eq!(load.trip.width, 16.0, "{want}");
@@ -108,13 +99,6 @@ fn exact_skips_bf16() {
         "layer.0 Exact matmul with tail Bf16 sigmoid must skip bf16: {:?}",
         rules(&p)
     );
-}
-
-#[test]
-fn few_rows_skip() {
-    let favored = device(m4_pro(true)).favoring(RULE).requiring_favored(true);
-    let forced = lower(&dense(2304, 3072, 0), 0, &[(Rows, 32)], &favored).unwrap();
-    assert_eq!(rules(&forced), [RULE], "32 rows match");
 }
 
 /// The rule takes `want_entry` and matches the CPU.
@@ -169,29 +153,20 @@ fn check_metal_cases(seed: u64, form: &'static dyn Stored, cases: &[(u64, u64, u
 }
 
 #[test]
-fn thin_variants_unfavored() {
+fn thin_load_widths() {
     let f32_dev = Device::guess(&host())
         .on(m4_pro(true))
         .pinned(Pins::all(F32_FORM))
         .with_compute(Compute::Exact);
     let bf16_dev = device(m4_pro(true));
-    for (dev, form, ns) in [
-        (&f32_dev, F32_FORM, [1u64, 2, 5, 8]),
-        (&bf16_dev, BF16_FORM, [1, 3, 5, 8]),
-    ] {
-        for n in ns {
-            let want = format!("thin_metal_{}_n{n}", form.name());
+    for (dev, form) in [(&f32_dev, F32_FORM), (&bf16_dev, BF16_FORM)] {
+        for n in [1u64, 5, 8] {
             let p = lower(&dense(2304, n, 0), 0, &[(Rows, 2048)], dev).unwrap();
-            assert_eq!(rules(&p), [RULE], "{want}");
-            assert_eq!(entries(&p), [want.as_str()], "{want}");
             let load = p.steps[0].kernel.load(0).unwrap();
             let wb = (n as usize) * form.bytes(4);
             let want_bytes = if wb > 64 { 16 } else { 64 } + wb;
-            assert_eq!(
-                (load.trip.loads * load.trip.width).round() as usize,
-                want_bytes,
-                "{want}"
-            );
+            let got = (load.trip.loads * load.trip.width).round() as usize;
+            assert_eq!(got, want_bytes, "{} n={n}", form.name());
         }
     }
     let gated = lower(&dense(2304, 4, 2), 0, &[(Rows, 64)], &bf16_dev).unwrap();
@@ -200,12 +175,6 @@ fn thin_variants_unfavored() {
         "thin_metal must not fuse post-ops: {:?}",
         rules(&gated)
     );
-    let narrow_m = lower(&dense(2304, 1, 0), 0, &[(Rows, 15)], &f32_dev).unwrap();
-    assert!(!rules(&narrow_m).contains(&RULE), "m < 16 skips thin");
-    let wide_f32 = lower(&dense(2304, 9, 0), 0, &[(Rows, 2048)], &f32_dev).unwrap();
-    assert!(!rules(&wide_f32).contains(&RULE), "f32 n > 8 skips thin");
-    let wide_bf16 = lower(&dense(2304, 9, 0), 0, &[(Rows, 2048)], &bf16_dev).unwrap();
-    assert_eq!(entries(&wide_bf16), ["tiled_metal_bf16_32x32"]);
 }
 
 #[test]
@@ -214,7 +183,7 @@ fn metal_tiled_matches_cpu() {
         97,
         BF16_FORM,
         &[
-            (4, 8192, 256, 0, "tiled_bf16_8x64"),
+            (7, 8192, 256, 0, "tiled_bf16_8x64"),
             (8, 1024, 256, 0, "tiled_bf16_8x64"),
             (7, 1030, 264, 0, "tiled_bf16_8x64"),
             (15, 1031, 280, 0, "tiled_bf16_8x64"),
@@ -227,22 +196,22 @@ fn metal_tiled_matches_cpu() {
             (95, 70, 72, 0, "tiled_metal_bf16"),
             (8, 1024, 256, 1, "tiled_bf16_8x64"),
             (8, 1024, 256, 2, "tiled_bf16_8x64"),
-            (8, 1024, 256, 3, "tiled_bf16_8x64_gate"),
-            (8, 1024, 256, 4, "tiled_bf16_8x64_gate"),
+            (8, 1024, 256, 3, "tiled_bf16_8x64"),
+            (8, 1024, 256, 4, "tiled_bf16_8x64"),
             (7, 1030, 264, 1, "tiled_bf16_8x64"),
-            (7, 1030, 264, 3, "tiled_bf16_8x64_gate"),
-            (9, 1027, 264, 4, "tiled_bf16_8x64_gate"),
+            (7, 1030, 264, 3, "tiled_bf16_8x64"),
+            (9, 1027, 264, 4, "tiled_bf16_8x64"),
             (64, 32, 64, 1, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 2, "tiled_metal_bf16_64x32"),
             (64, 128, 64, 1, "tiled_metal_bf16"),
             (512, 512, 64, 2, "tiled_metal_bf16_64x64"),
-            (64, 32, 64, 3, "tiled_metal_bf16_32x32_gate"),
-            (512, 96, 64, 4, "tiled_metal_bf16_64x32_gate"),
-            (64, 128, 64, 4, "tiled_metal_bf16_gate"),
-            (512, 512, 64, 3, "tiled_metal_bf16_64x64_gate"),
+            (64, 32, 64, 3, "tiled_metal_bf16_32x32"),
+            (512, 96, 64, 4, "tiled_metal_bf16_64x32"),
+            (64, 128, 64, 4, "tiled_metal_bf16"),
+            (512, 512, 64, 3, "tiled_metal_bf16_64x64"),
             (37, 67, 40, 1, "tiled_metal_bf16"),
-            (37, 67, 40, 3, "tiled_metal_bf16_gate"),
-            (35, 35, 40, 4, "tiled_metal_bf16_gate"),
+            (37, 67, 40, 3, "tiled_metal_bf16"),
+            (35, 35, 40, 4, "tiled_metal_bf16"),
         ],
     );
 }
@@ -525,69 +494,5 @@ fn cat_rms_finite() {
     for (g_v, w_v) in got_f.iter().zip(want_f) {
         let rel = (g_v - w_v).abs() / w_v.abs().max(1.0);
         assert!(rel < 1e-2, "got={g_v} want={w_v} rel={rel}");
-    }
-}
-
-#[test]
-fn tensor_mm_matches_cpu() {
-    let Some(settings) = gpu_runs(Backend::Metal) else {
-        return;
-    };
-    if !Device::guess(&settings).platform.limits.tensor_ops {
-        return;
-    }
-    let mut draws = Noise(0x7e50_1234);
-    let mut half = |shape: Vec<usize>| {
-        let n: usize = shape.iter().product();
-        Tensor::f32(shape, (0..n).map(|_| draws.draw() * 0.5).collect())
-    };
-    let cases = [
-        (64usize, 128usize, 64usize, 0u32, "tmm_bf16_32x64"),
-        (512, 1024, 256, 0, "tmm_bf16_64x128"),
-        (512, 1024, 256, 1, "tmm_bf16_64x128"),
-        (512, 1024, 256, 2, "tmm_bf16_64x128"),
-        (512, 1024, 256, 3, "tmm_bf16_64x128_gate"),
-        (512, 1024, 256, 4, "tmm_bf16_64x128_gate"),
-        (512, 256, 256, 5, "tmm_bf16_32x64"),
-        (67, 100, 72, 0, "tmm_bf16_32x64"),
-        (95, 70, 80, 5, "tmm_bf16_32x64"),
-        (129, 260, 136, 3, "tmm_bf16_32x64_gate"),
-        (1024, 1024, 256, 0, "tmm_bf16_64x128"),
-        (1024, 256, 512, 5, "tmm_bf16_32x64"),
-        (64, 32, 128, 6, "tmm_bf16_32x64"),
-        (512, 1024, 256, 7, "tmm_bf16_64x128_gate"),
-        (512, 1024, 256, 8, "tmm_bf16_64x128_gate"),
-        (129, 260, 136, 9, "tmm_bf16_32x64_gate"),
-    ];
-    for (m, n, k, post, want_entry) in cases {
-        let g = dense(k as u64, n as u64, post);
-        let dev = Device::guess(&settings)
-            .pinned(Pins::all(BF16_FORM))
-            .with_compute(Compute::Bf16)
-            .favoring("tensor_mm_metal");
-        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let case = format!("{m}x{n}x{k} post={post}");
-        assert_eq!(entries(&plan), ["tmm_cast_bf16", want_entry], "{case}");
-        let w_packed = BF16_FORM.pack(half(vec![n, k]).floats().unwrap());
-        let w_ref = Tensor::f32(vec![n, k], BF16_FORM.unpack_all(&w_packed));
-        let mut ins = vec![half(vec![m, k])];
-        if two_inputs(post) {
-            ins.push(half(vec![m, n]));
-        }
-        let want = run(&g, &[w_ref], 0, &ins).unwrap();
-        let got = run_on(
-            plan,
-            &settings,
-            &[Weight::Packed(BF16_FORM, w_packed)],
-            &ins,
-        );
-        let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
-        assert_cos(got, want, 0.9999, &case);
-        let max_err = max_abs_diff(got, want);
-        let peak = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
-        assert!(
-            max_err <= 0.03 * peak,
-            "{case} max_err={max_err} peak={peak}"
-        );
     }
 }

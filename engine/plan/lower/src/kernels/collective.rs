@@ -29,11 +29,13 @@ impl AllReduce {
 #[derive(Clone, Debug, Kernel)]
 #[launch(crate = crate, name = "all_gather", sizes = self.size_list(), work = self.len,
     crossing = Crossing { ring: Ring::Full, len: self.len },
-    source = Map::plain(Vec::new()).source(), launches = Vec::new(),
+    wire = self.wire, source = Map::plain(Vec::new()).source(), launches = Vec::new(),
     accepts = io_ok(self.bf16, form), emits = io_ok(self.bf16, form))]
 pub struct AllGather {
     pub len: usize,
     pub rows: usize,
+    /// Each rank's slice crosses at this wire dtype.
+    pub wire: DType,
     pub bf16: bool,
     /// Per-rank column widths when uneven, empty when uniform.
     pub widths: Vec<usize>,
@@ -73,7 +75,7 @@ impl ReduceScatter {
 #[launch(crate = crate, name = "gather_rows", sizes = [self.start], work = self.len,
     crossing = Crossing { ring: Ring::Half, len: self.len },
     wire = self.wire, source = Map::plain(Vec::new()).source(), launches = Vec::new(),
-    accepts = io_ok(self.bf16, form), emits = io_ok(self.bf16, form))]
+    accepts = io_ok(self.bf16, form), emits = io_ok(self.bf16, form), shared)]
 pub struct GatherRows {
     pub len: usize,
     pub start: usize,

@@ -13,7 +13,7 @@ pub(crate) fn probe_draft_peak(
 ) -> u64 {
     use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
     let pending = runner.held().pending_var_bytes();
-    let beside = runner.base().beside + runner.base().stage;
+    let beside = runner.base().beside + runner.base().stage + runner.base().host_pool;
     let peak = runner.base().planned().saturating_add(pending).max(
         runner
             .held()
@@ -34,10 +34,10 @@ pub(crate) fn probe_draft_peak(
             device
                 .knobs
                 .at("batch", "rows", &target)
-                .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
+                .unwrap_or(tessera_lower::FAST_MAX_ROWS)
         })
         .max()
-        .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS);
+        .unwrap_or(tessera_lower::FAST_MAX_ROWS);
     let prefill = max_prefill
         .map_or(knob_rows, |floor| floor.max(knob_rows))
         .min(context)

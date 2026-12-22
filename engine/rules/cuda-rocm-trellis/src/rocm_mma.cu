@@ -1,22 +1,30 @@
 // RDNA 3/3.5/4 HIP trellis WMMA kernels (small-M split-K and prefill).
 
 #include <tessera/1/core>
-#include <tessera/1/trellis>
 #include <tessera/1/epilogue>
-#include "dot.cuh"
-
-using namespace tessera;
+#include <tessera/1/trellis>
 
 #if defined(TESSERA_HIP)
+using namespace tessera;
 #ifndef DTR_EPI
 #define DTR_EPI 0
 #endif
 #ifndef DTR_SINGLE_X
 #define DTR_SINGLE_X 0
 #endif
+#if defined(DTR_PRE_ROT) && DTR_PRE_ROT
+#define ROCM_SYM_CAT(A, B) A##B
+#define ROCM_SYM_EXP(A, B) ROCM_SYM_CAT(A, B)
+#define ROCM_SYM(NAME) ROCM_SYM_EXP(NAME, _pr)
+#define ROCM_IN_WHT 0
+#else
+#define ROCM_SYM(NAME) NAME
+#define ROCM_IN_WHT 1
+#endif
 
 namespace {
 
+using trellis::dot_frag_f16;
 using trellis::v8f;
 using trellis::wmma_frag;
 inline constexpr bool SINGLE_X = DTR_SINGLE_X != 0;
@@ -350,7 +358,9 @@ TESSERA_FN void stage_dtr_x(dtr_smem<NT, W, R>& sm, const trellis::x_t* x, const
                 if (rot) {
 #pragma unroll
                     for (u32 i = 0u; i < 4u; i++) v[i] *= sv[i];
+#if ROCM_IN_WHT
                     trellis::wht128(v, trellis::INV_SQRT128);
+#endif
                 }
             }
             if constexpr (X_DOT<R>) store_x_dot(v, lane, sm.k.x + (x_slot * R + r) * 256u);
@@ -461,8 +471,8 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const trellis::x_t* x, cons
             for (u32 r = 0u; r < R; r++) {
                 if (R > 1u && c.r0 + r >= m) break;
                 const auto* xp = reinterpret_cast<const trellis::f16x2*>(xs + r * 256u);
-                dot_frag_f16(fa, xp, dot[r][0], dot[r][1]);
-                dot_frag_f16(fa, xp + 2u, dot[r][0], dot[r][1]);
+                trellis::dot_frag_f16(fa, xp, dot[r][0], dot[r][1]);
+                trellis::dot_frag_f16(fa, xp + 2u, dot[r][0], dot[r][1]);
             }
         };
         u32 w[8] = {};
@@ -672,7 +682,7 @@ TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, cons
 #endif
 
 #define ROCM_DTR_ROWS(NAME, K2, B, T, S, NT, R)                                               \
-    extern "C" __global__ ROCM_DTR_BOUNDS void NAME(                                          \
+    extern "C" __global__ ROCM_DTR_BOUNDS void ROCM_SYM(NAME)(                                \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* y, u32 m, u32 n, u32 k, u32 ks, u32, u32, u32, float* part, u32* cnt,   \
         const trellis::o_t* other, const u8* bias_p, u32 mode) {                              \
@@ -753,7 +763,7 @@ ROCM_SET_AT(ROCM_DTR_SET, ROCM_NAME(rocm_dtr_pmul_k, ROCM_PAIR_K2, _), ROCM_PAIR
 #undef ROCM_DTR_ROWS
 
 #define ROCM_DTR_GEN(NAME, NT)                                                                \
-    extern "C" __global__ ROCM_DTR_BOUNDS void NAME(                                          \
+    extern "C" __global__ ROCM_DTR_BOUNDS void ROCM_SYM(NAME)(                                \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* y, u32 m, u32 n, u32 k, u32 ks, u32 k2, u32 book, u32 turned,           \
         float* part, u32* cnt, const trellis::o_t* other, const u8* bias_p, u32 mode) {       \
@@ -856,7 +866,7 @@ TESSERA_FN void rocm_dtr_prep_body(const trellis::x_t* x, const trellis::o_t* up
             if (turned != 0u) {
 #pragma unroll
                 for (u32 i = 0u; i < 4u; i++) v[i] *= sv[i];
-                trellis::wht128(v, trellis::INV_SQRT128);
+                if constexpr (GEGLU || ROCM_IN_WHT != 0) trellis::wht128(v, trellis::INV_SQRT128);
             }
         }
 #pragma unroll
@@ -869,7 +879,7 @@ TESSERA_FN void rocm_dtr_prep_body(const trellis::x_t* x, const trellis::o_t* up
     for (u32 v = 0u; v < 4u; v++) dst[v * 256u + tid] = src[v * 256u + tid];
 }
 
-extern "C" __global__ ROCM_DTR_PREP_BOUNDS void rocm_dtr_prep(
+extern "C" __global__ ROCM_DTR_PREP_BOUNDS void ROCM_SYM(rocm_dtr_prep)(
     const trellis::x_t* x, const float* suh, u16* out, u32 m, u32 k, u32 turned) {
     rocm_dtr_prep_body<false>(x, nullptr, suh, out, m, k, turned);
 }

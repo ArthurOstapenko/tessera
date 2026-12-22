@@ -6,7 +6,7 @@
 
 using namespace tessera;
 
-#define QSA_DENSE_THREADS 256
+#define QSA_DENSE_THREADS (8 * TESSERA_LANES)
 #define QSA_DENSE_MIN_BLOCKS 1
 #ifndef QSA_DENSE_MX8
 #define QSA_DENSE_MX8 1
@@ -22,11 +22,11 @@ using namespace tessera;
 #define QSA_DENSE_NAME(BASE) BASE
 #endif
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+#if TESSERA_HAS_FP16_MMA()
 namespace {
 
 constexpr u32 QD_DIM = 256u, QD_QBLK = 128u, QD_BK = 32u, QD_MX8_BK = 64u;
-constexpr u32 QD_THREADS = 256u, QD_WARPS = 8u, QD_KS = QD_DIM >> 4u;
+constexpr u32 QD_WARPS = 8u, QD_THREADS = QD_WARPS * TESSERA_LANES, QD_KS = QD_DIM >> 4u;
 constexpr u32 QD_Q_SK = 12u, QD_Q_RK = QD_KS - QD_Q_SK;
 constexpr u32 QD_NT = QD_DIM >> 3u, QD_ROW_V4 = QD_DIM >> 3u;
 constexpr float QD_LOG2E = 1.4426950408889634f;
@@ -48,7 +48,7 @@ struct alignas(16) qd_meta_smem {
 
 struct alignas(16) qd_smem {
     u16 kv[QD_BK][QD_DIM];
-    alignas(16) u32 q_s[QD_WARPS][QD_Q_SK][32u][4u];
+    alignas(16) u32 q_s[QD_WARPS][QD_Q_SK][TESSERA_LANES][4u];
     qd_meta_smem m;
 };
 static_assert(sizeof(qd_smem) == 67744u, "qd_smem size must match QSA_DENSE_SMEM");
@@ -69,7 +69,7 @@ TESSERA_FN float qd_exp2(float x) {
 }
 
 TESSERA_FN u32 qd_pack2(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_BF16()
     return mma::f32x2_to_bf16x2(lo, hi);
 #else
     return prim::to_fp16x2(lo, hi);
@@ -79,7 +79,7 @@ TESSERA_FN u32 qd_pack2(float lo, float hi) {
 TESSERA_FN u32 qd_load_q_bf16x2(const void* base, u64 off) {
 #if defined(X_BF16)
     u32 raw = *reinterpret_cast<const u32*>(static_cast<const u16*>(base) + off);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_BF16()
     return raw;
 #else
     return mma::bf16x2_to_f16x2(raw);
@@ -105,7 +105,7 @@ TESSERA_FN void qd_ldmatrix(u32 (&frag)[4], const void* ptr) {
 }
 
 TESSERA_FN void qd_async_copy16(void* smem_dst, const void* gmem_src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_ASYNC_COPY()
     u32 dst_addr = static_cast<u32>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
 #else
@@ -117,7 +117,7 @@ TESSERA_FN void qd_async_copy16(void* smem_dst, const void* gmem_src) {
 }
 
 TESSERA_FN void qd_async_fence_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_ASYNC_COPY()
     asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
 #endif
 }
@@ -134,7 +134,7 @@ TESSERA_FN float qd_row4_sum(float v) {
 
 TESSERA_FN u32 qd_e4m3x2_to_mma2(u16 pair) {
     u32 h = mma::e4m3x2_to_f16x2(pair);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_BF16()
     return mma::f32x2_to_bf16x2(mma::f16_to_f32(h & 0xffffu), mma::f16_to_f32(h >> 16u));
 #else
     return h;
@@ -164,7 +164,7 @@ TESSERA_FN uint4 qd_load8_kv(const void* buf, u64 off) {
             qd_e4m3x2_to_mma2(u16(raw.y)), qd_e4m3x2_to_mma2(u16(raw.y >> 16u)));
     } else if constexpr (KV_FMT == 1u) {
         uint4 v = __ldg(reinterpret_cast<const uint4*>(static_cast<const u16*>(buf) + off));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_BF16()
         return v;
 #else
         return make_uint4(
@@ -407,7 +407,7 @@ template <typename Smem, bool INTERLEAVED, typename LoadQ, typename RunPass>
 TESSERA_FN void qd_run_cta(const qd_args& a, LoadQ load_q, RunPass run_pass) {
     extern __shared__ u8 sm_raw[];
     Smem& sm = *reinterpret_cast<Smem*>(sm_raw);
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+    u32 tid = threadIdx.x, warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES, g = lane >> 2u, t = lane & 3u;
     u32 g_ratio, g_groups, t_blk, tok0, kvh;
     if (!qd_init_cta(a, sm.m, tid, g_ratio, g_groups, t_blk, tok0, kvh)) return;
     bool valid0, valid1;
@@ -507,7 +507,7 @@ TESSERA_FN void qsa_dense_body(const qd_args& a) {
         });
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if TESSERA_HAS_MXFP8_MMA()
 
 TESSERA_FN float4 qd_load_q4(const void* q, u64 off) {
 #if defined(X_BF16)
@@ -662,7 +662,7 @@ TESSERA_FN void qsa_dense_mx8_body(const qd_args& a) {
 
 }  // namespace
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && QSA_DENSE_MX8
+#if TESSERA_HAS_MXFP8_MMA() && QSA_DENSE_MX8
 #define QSA_DENSE_CALL(KV_FMT, A) \
     if constexpr ((KV_FMT) == 0u) qsa_dense_mx8_body(A); else qsa_dense_body<KV_FMT>(A);
 #else

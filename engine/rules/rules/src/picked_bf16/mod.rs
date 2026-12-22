@@ -14,10 +14,14 @@ const SRC: &str = include_str!("decode.cu");
 
 tessera_device::device_module!(
     picked_bf16_source,
-    picked_bf16_source_with = Cuda("picked_bf16_dec.kernel", SRC, &[])
+    picked_bf16_source_with = Cuda(
+        "picked_bf16_dec.kernel",
+        SRC,
+        &[tessera_cuda_relu2::picked_group::HEADER]
+    )
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_picked_bf16" as PickedBf16Tune;
     max_rows = 48, knob 0..=1024;
     warps, knob 1..=8, unset;

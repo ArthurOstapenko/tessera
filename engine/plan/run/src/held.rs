@@ -1,7 +1,6 @@
 //! Buffers a runner keeps across plans.
 
 use crate::Error;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, View, ViewMut};
@@ -174,6 +173,11 @@ impl Held {
         self.all.iter().map(|b| b.bytes() as u64).sum()
     }
 
+    /// Every live buffer.
+    pub fn buffers(&self) -> impl Iterator<Item = &Buffer> {
+        self.all.iter()
+    }
+
     /// Buffers bound for the active plan, in plan order.
     pub fn bound(&self) -> impl Iterator<Item = &Buffer> + '_ {
         self.bound.iter().map(|&at| &self.all[at])
@@ -328,6 +332,28 @@ impl Held {
         )
     }
 
+    /// Recurrent kept metadata when every kept slot is copyable.
+    pub fn kept_state_meta(
+        plan: &Plan,
+        page: usize,
+    ) -> Option<Vec<(u32, u32, usize, &'static str)>> {
+        plan.table?;
+        let mut out = Vec::new();
+        for (&(id, s), i) in plan.kept.iter().zip(&plan.kept_info) {
+            if i.context > 1 && i.page_rows as usize == page {
+                continue;
+            }
+            if i.context != 1 {
+                return None;
+            }
+            let bytes = s.form.bytes(i.width as usize);
+            if bytes > 0 {
+                out.push((id, i.width, bytes, s.form.name()));
+            }
+        }
+        Some(out)
+    }
+
     fn page_spans(
         &self,
         plan: &Plan,
@@ -405,70 +431,6 @@ impl Held {
         self.all[at].view_mut(slot.start(), slot.form.dtype(), vec![slot.len])
     }
 
-    /// Remaps subset weight arenas to already-loaded offsets in place.
-    pub fn reuse_weights<'a>(
-        &self,
-        plan: &'a Plan,
-        sized: impl Fn(u32, Option<u8>) -> Option<usize>,
-    ) -> Cow<'a, Plan> {
-        let mut by_buf: HashMap<u32, Vec<&Loaded>> = HashMap::new();
-        for l in &plan.weights {
-            by_buf.entry(l.slot.buffer).or_default().push(l);
-        }
-        let mut remap: HashMap<(u32, usize), (u32, usize)> = HashMap::new();
-        let mut sizes: HashMap<u32, usize> = HashMap::new();
-        for (&b, entries) in &by_buf {
-            let zone = plan.zone(b);
-            let first = (entries[0].weight, entries[0].part);
-            let Some(places) = self.weights.get(&first) else {
-                continue;
-            };
-            let hit = places
-                .iter()
-                .filter_map(|p| {
-                    let buf = &self.all[p.buffer];
-                    if buf.zone != zone {
-                        return None;
-                    }
-                    let mut moved = Vec::with_capacity(entries.len());
-                    let mut shifted = false;
-                    for l in entries {
-                        let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
-                        let q = self
-                            .weights
-                            .get(&(l.weight, l.part))?
-                            .iter()
-                            .find(|q| q.buffer == p.buffer && q.bytes == bytes)?;
-                        shifted |= q.offset != l.slot.offset;
-                        moved.push((l.slot.offset, q.offset));
-                    }
-                    let changed = shifted || buf.bytes() != plan.buffers[b as usize];
-                    Some((changed, buf.bytes(), moved))
-                })
-                .min_by_key(|&(changed, bytes, _)| (changed, bytes));
-            if let Some((true, buf_bytes, moved)) = hit {
-                sizes.insert(b, buf_bytes);
-                for (old_off, new_off) in moved {
-                    remap.insert((b, old_off), (b, new_off));
-                }
-            }
-        }
-        if sizes.is_empty() && remap.is_empty() {
-            return Cow::Borrowed(plan);
-        }
-        let mut out = plan.clone();
-        for (&b, &bytes) in &sizes {
-            out.buffers[b as usize] = bytes;
-        }
-        for l in &mut out.weights {
-            if let Some(&(_, off)) = remap.get(&(l.slot.buffer, l.slot.offset)) {
-                l.slot.offset = off;
-            }
-        }
-        remap_reads(&mut out, &remap);
-        Cow::Owned(out)
-    }
-
     /// Uploads `bytes` to every matching held place of `(weight, part)`.
     pub fn upload_held(
         &mut self,
@@ -536,9 +498,21 @@ impl Held {
         for &(index, slot) in &plan.kept {
             kept[slot.buffer as usize].push((index, slot.start()));
         }
+        let mut dropped_scr = false;
+        for &(index, _) in &plan.kept {
+            if index & tessera_lower::QSA_SCREEN_TAG == 0 {
+                let scr = tessera_lower::qsa_screen_kept(index);
+                if !plan.kept.iter().any(|&(id, _)| id == scr) && self.kept.remove(&scr).is_some() {
+                    dropped_scr = true;
+                }
+            }
+        }
+        if dropped_scr {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let mut bound = Vec::with_capacity(count);
         let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
-        let mut replaced = false;
+        let mut replaced = dropped_scr;
         for (b, &bytes) in plan.buffers.iter().enumerate() {
             let zone = plan.zone(b as u32);
             let control = is_control(plan, b);
@@ -920,4 +894,28 @@ pub(crate) fn kept_spans(items: &mut [(u32, usize)], total: usize) -> Vec<(u32, 
             (index, offset, end - offset)
         })
         .collect()
+}
+
+/// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
+pub const STATE_SNAPS: usize = 4;
+
+/// Bytes of one slot's recurrent state, staged for host snapshots.
+pub fn stage_bytes(plan: &Plan) -> usize {
+    recurrent_slices(plan, 0).1
+}
+
+/// Byte slices of `slot`'s recurrent kept buffers and total bytes.
+pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
+    let (mut slices, mut total) = (Vec::new(), 0usize);
+    for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
+        if info.context == 1 && slot < info.slots {
+            let off = s.form.offset(slot as usize * info.width as usize);
+            let len = s.form.bytes(info.width as usize);
+            if len > 0 {
+                slices.push((s, off, len));
+                total += len;
+            }
+        }
+    }
+    (slices, total)
 }

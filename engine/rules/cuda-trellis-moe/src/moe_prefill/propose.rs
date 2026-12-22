@@ -25,12 +25,23 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     }
     let tgt = crate::plan_target(tree, m.rows);
     let tune = PrefillMoeTune::at(&tree.knobs, tgt);
-    let fp8_cost = sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let act = tree.act_dtypes.moe;
+    let fp8_cost =
+        sm_arch(&tree.chip).is_some_and(|v| v >= 120) && act != tessera_lower::form::ActDtype::Fp16;
     let allow_f16 = tune.mx8_f16() != 0
         && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5)
             || (m.gk2, m.gbook) == (m.uk2, m.ubook));
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
+    let q7x_act = if mx8 && codes.iter().all(|&(_, b)| is_q7x(b)) {
+        match act {
+            tessera_lower::form::ActDtype::Fp4 => 1u8,
+            tessera_lower::form::ActDtype::Int8 => 2u8,
+            _ => 0u8,
+        }
+    } else {
+        0u8
+    };
     let set_in = |kernel, k| tree.knobs.lookup_at(kernel, k, &tgt).is_some();
     let is_set = |k| set_in("picked_trellis_moe_prefill", k);
     let rpe = if mx8 {
@@ -47,7 +58,10 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }
-    let mut prep_flags = bit(m.x_bf16, PF_X_BF16);
+    let sm = |t: T, shift: u32| scale_mode(tree.node(t).form.name()) << shift;
+    let mut prep_flags = bit(m.x_bf16, PF_X_BF16)
+        | sm(m.gate_reads[3], PF_GSU_SHIFT)
+        | sm(m.up_reads[3], PF_USU_SHIFT);
     let mut prep_reads = vec![
         Read::Node(m.x_in),
         Read::Draft(0),
@@ -68,7 +82,10 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         7 => PF_GATE_CLAMP,
         _ => 0,
     } | bit(m.gate.o_bf16, PF_UP_Y_BF16)
-        | bit(m.down.x_bf16, PF_INNER_BF16);
+        | bit(m.down.x_bf16, PF_INNER_BF16)
+        | sm(m.gate_reads[4], PF_GSV_SHIFT)
+        | sm(m.up_reads[4], PF_USV_SHIFT)
+        | sm(m.down_reads[3], PF_DSU_SHIFT);
     // Ordered mode sums picks in route order when L2 fits.
     let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
     let has_fast =
@@ -85,9 +102,12 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     };
     let f16_hi = tune.fuse_f16_max_rpe();
     let bm_lim = f16_hi.map_or(base_lim, |v| base_lim.min(v));
+    // q7x two-way fc1 spills, so it stays on fc1f1.
+    let q7x_ok = !is_q7x(m.gbook);
     let hi = ex.saturating_mul(tune.fuse_max_rpe());
     let mx8_f2 = mx8
         && f2_ok
+        && q7x_ok
         && x_bytes <= (tune.f2_x_max_mb() << 20)
         && m.total_rows >= ex.saturating_mul(tune.f2_min_rpe())
         && m.total_rows <= hi;
@@ -97,12 +117,17 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     {
         return Some(Err(format!("bm={v} (requires 16, 32, 64 or {PF_WG2_BM})")));
     }
+    let bm16_lim = if !bm16_u && mx8_f2 {
+        tune.bm16_max_rpe().min(3)
+    } else {
+        tune.bm16_max_rpe()
+    };
     let bm_base = pick_pf_bm(
         [m.total_rows, ex, bm_lim],
         [mx8, is_batched(tree), bm16_u, bm32_u, mx8_f2],
         tune.bm(),
         [
-            tune.bm16_max_rpe(),
+            bm16_lim,
             tune.bm32_max_rpe(),
             tune.batch_bm16_max_rpe(),
             tune.batch_bm32_max_rpe(),
@@ -127,6 +152,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         first: m.down.first,
         bm,
         mx8,
+        q7x_act,
         down_opts: 0,
         flags,
         min_blocks,
@@ -139,7 +165,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let order = tune.ordered().map_or(auto_ord, |v| v != 0);
     let mut down_flags = bit(m.down.y_bf16, PF_DOWN_Y_BF16)
         | bit(tree.node(m.w_t).form.name() == "bf16", PF_W_BF16)
-        | bit(order, PF_ORDER | bit(out_bf16, PF_OUT_BF16));
+        | bit(order, PF_ORDER | bit(out_bf16, PF_OUT_BF16))
+        | sm(m.down_reads[4], PF_DSV_SHIFT);
     let mut down_step_reads = vec![
         Read::Draft(2),
         Read::Draft(0),
@@ -202,16 +229,18 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     }
     let pre_bytes = 2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8) * 4;
     let wide_fuse = mx8 && m.total_rows <= ex.saturating_mul(tune.fuse_wide_max_rpe());
-    // q7x two-way fc1 spills, so it stays on fc1f1.
-    let q7x_ok = !is_q7x(m.gbook);
     let can_dual_c = q7x_ok && bm <= 32 && m.gate.n >= 256 && (m.gk2 <= 4 || (mx8 && m.gk2 <= 9));
     let x_ok = x_bytes <= (tune.fuse_x_max_mb() << 20);
     let fuse_ok =
         (m.gate.n <= 512 || wide_fuse) && x_ok && pre_bytes >= (tune.fuse_pre_min_mb() << 20);
     let max_fuse = 1 + u8::from(can_dual_c);
-    let auto_ways = if bm == 16 && mx8 { 1 } else { max_fuse };
+    let auto_ways = if (bm == 16 || m.gate.n > 512) && mx8 {
+        1
+    } else {
+        max_fuse
+    };
     let rpe_ok = if mx8 {
-        m.total_rows <= hi
+        m.total_rows <= hi && (q7x_ok || tune.fuse_q7x() != 0)
     } else {
         f16_hi.is_none_or(|v| m.total_rows <= ex.saturating_mul(v))
     };
@@ -230,9 +259,21 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         u8::from(can_fuse) * set.map_or(auto_f, |v| v as u8)
     };
     let fused = fuse_prep != 0;
+    let q7x_smem = mx8
+        && !wg2
+        && !fused
+        && bm <= tune.q7x_smem_max_bm()
+        && codes.iter().all(|&(_, b)| is_q7x(b));
+    let q7x_fc1_blk = (q7x_smem && bm <= 32)
+        .then(|| tune.q7x_fc1_blocks().map(|v| v as u32))
+        .flatten();
     let f3 =
         (!mx8 && bm <= 32 && !fused && m.gk2 == 3 && m.uk2 == 3 && m.gbook == m.ubook).then_some(3);
-    let fc1_min_blocks = tune.fc1_min_blocks().map(|v| v as u32).or(f3);
+    let fc1_min_blocks = tune
+        .fc1_min_blocks()
+        .map(|v| v as u32)
+        .or(q7x_fc1_blk)
+        .or(f3);
     let mut fc1_reads = vec![
         if fused {
             Read::Node(m.x_in)
@@ -267,7 +308,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         Draft::new(
             PfFc1 {
                 b: PfBase {
-                    down_opts: u8::from(tune.fast_math() != 0) << 2,
+                    down_opts: (u8::from(tune.fast_math() != 0) << 2) | (u8::from(q7x_smem) << 3),
                     ..base(fc1_flags, fc1_min_blocks, evict)
                 },
                 forms: (m.gate.form, m.up.form),
@@ -290,7 +331,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             PfDown {
                 b: PfBase {
                     down_opts: u8::from(tune.down_pipe_w() != 0)
-                        | (u8::from(tune.down_btab_l1() != 0) << 1),
+                        | (u8::from(tune.down_btab_l1() != 0) << 1)
+                        | (u8::from(q7x_smem) << 3),
                     ..base(down_flags, down_min_blocks, evict)
                 },
                 down_form: m.down.form,

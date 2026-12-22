@@ -28,20 +28,32 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         weights,
         activations,
         act_mode,
+        act_dtypes,
         kept: kept_form,
         kept_mode,
         outputs,
         sites,
         named,
         spots,
+        input_scales,
         mixed,
+        share_align,
     } = pins;
     let Wires {
         all: sum_all,
         named: sum_named,
         spots: sum_spots,
     } = sums;
-    let mut out = vec![1];
+    let mut out = if input_scales.is_empty() {
+        vec![1]
+    } else {
+        let mut v = vec![2, input_scales.len() as u32];
+        for (path, scale) in input_scales.iter() {
+            push_str(&mut v, path);
+            v.push(scale.to_bits());
+        }
+        v
+    };
     push_compute(&mut out, *compute);
     push_str(&mut out, kept.name());
     push_str(&mut out, weights.name());
@@ -50,6 +62,9 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         ActMode::Default | ActMode::Pinned => 0,
         ActMode::Native => 1,
     });
+    if !act_dtypes.is_auto() {
+        push_str(&mut out, &act_dtypes.format_spec());
+    }
     push_str(&mut out, kept_form.name());
     out.push(match kept_mode {
         ActMode::Default | ActMode::Pinned => 0,
@@ -129,6 +144,20 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         out.extend([lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]);
     }
     push_opt(&mut out, config.as_deref(), push_str);
+    if !share_align.is_empty() {
+        out.push(3);
+        out.push(share_align.len() as u32);
+        for (path, [out_a, in_a]) in share_align.iter() {
+            push_str(&mut out, path);
+            let (out_a, in_a) = (*out_a as u64, *in_a as u64);
+            out.extend([
+                out_a as u32,
+                (out_a >> 32) as u32,
+                in_a as u32,
+                (in_a >> 32) as u32,
+            ]);
+        }
+    }
     Some(out)
 }
 

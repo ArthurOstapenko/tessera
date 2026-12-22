@@ -4,7 +4,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tessera_http::base64;
 use tessera_tasks::api::{Image, Model};
-use tessera_tasks::png;
 
 /// The mock model, with or without the detector.
 fn mock_model(with_detect: bool) -> Model {
@@ -17,12 +16,12 @@ fn mock_model(with_detect: bool) -> Model {
 #[test]
 fn detect_http() {
     let m = mock_model(true);
-    let png = png::encode(&Image {
+    let image = Image {
         width: 4,
         height: 4,
         rgba: vec![128u8; 4 * 4 * 4],
-    })
-    .unwrap();
+    };
+    let png = image.png().unwrap();
 
     // Raw bytes + query params.
     let raw = handle_detect(&m, Some("image/png"), "conf=0.4&image_size=640", &png).unwrap();
@@ -70,7 +69,7 @@ fn detect_http() {
     assert_eq!(
         (
             st(&m, "conf=2.0"),
-            st(&m, "imgsz=4096"),
+            st(&m, "imgsz=4100"),
             st(&mock_model(false), "")
         ),
         (400, 400, 404)

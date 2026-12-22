@@ -67,6 +67,10 @@ pub trait Device: Clone + Send + Sync + 'static {
     fn alloc_kept(&self, size: usize) -> Result<u64, Error> {
         self.alloc(size)
     }
+    /// Carveout bytes backing `ptr`, or zero.
+    fn attic_bytes(&self, _ptr: u64) -> u64 {
+        0
+    }
     /// Skipped when the context is already gone.
     fn free(&self, ptr: u64);
     /// Device bytes free now, where the backend can tell.
@@ -124,6 +128,11 @@ pub trait Device: Clone + Send + Sync + 'static {
 
     /// Highest ticket guaranteed complete after `finish()`.
     fn finished_ticket(&self) -> u64 {
+        0
+    }
+
+    /// Count of failed stream drains observed on this context.
+    fn drain_failures(&self) -> u64 {
         0
     }
 
@@ -594,6 +603,8 @@ pub struct DeviceBuffer<D: Device> {
     host: Option<NonNull<u8>>,
     /// Runner fence synchronized before host-mapped access.
     fence: Option<Arc<QueueFence>>,
+    /// Carveout bytes backing this allocation.
+    attic: u64,
 }
 
 // The host address is plain memory the buffer owns.
@@ -609,17 +620,20 @@ impl<D: Device> DeviceBuffer<D> {
             size,
             host: None,
             fence: None,
+            attic: 0,
         })
     }
 
     /// Allocates one device buffer for kept KV rows.
     pub fn kept(ctx: &D, size: usize) -> Result<Self, Error> {
+        let ptr = ctx.alloc_kept(size)?;
         Ok(Self {
-            ptr: ctx.alloc_kept(size)?,
+            ptr,
             ctx: ctx.clone(),
             size,
             host: None,
             fence: None,
+            attic: ctx.attic_bytes(ptr).min(size as u64),
         })
     }
 
@@ -632,7 +646,13 @@ impl<D: Device> DeviceBuffer<D> {
             size,
             host: NonNull::new(host as *mut u8),
             fence: None,
+            attic: 0,
         })
+    }
+
+    /// Carveout bytes backing this buffer.
+    pub fn attic_bytes(&self) -> u64 {
+        self.attic
     }
 
     /// Attaches a runner queue fence to this buffer.
@@ -694,6 +714,14 @@ impl<D: Device> DeviceBuffer<D> {
         );
     }
 
+    fn checked_end(&self, at: usize, len: usize) -> usize {
+        let end = at
+            .checked_add(len)
+            .expect("device buffer copy offset overflow");
+        self.assert_fits(end);
+        end
+    }
+
     /// Host to device. Synchronous.
     pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), Error> {
         self.assert_fits(bytes.len());
@@ -752,7 +780,7 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
     }
 
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
-        self.assert_fits(at + bytes.len());
+        let end = self.checked_end(at, bytes.len());
         if let Some(host) = self.host
             && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
         {
@@ -760,19 +788,22 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
                 .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
             let dst = unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), self.size) };
-            dst[at..at + bytes.len()].copy_from_slice(bytes);
+            dst[at..end].copy_from_slice(bytes);
             return Ok(());
         }
         self.check_sync()
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
-        let ptr = self.ptr + at as u64;
+        let ptr = self
+            .ptr
+            .checked_add(at as u64)
+            .expect("device buffer address overflow");
         self.ctx
             .upload(ptr, bytes)
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))
     }
 
     fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
-        self.assert_fits(at + out.len());
+        let end = self.checked_end(at, out.len());
         if let Some(host) = self.host
             && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
         {
@@ -780,12 +811,15 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
                 .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
             let src = unsafe { std::slice::from_raw_parts(host.as_ptr(), self.size) };
-            out.copy_from_slice(&src[at..at + out.len()]);
+            out.copy_from_slice(&src[at..end]);
             return Ok(());
         }
         self.check_sync()
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
-        let ptr = self.ptr + at as u64;
+        let ptr = self
+            .ptr
+            .checked_add(at as u64)
+            .expect("device buffer address overflow");
         self.ctx
             .download(ptr, out)
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))

@@ -5,8 +5,8 @@ use crate::tree::{Node as TreeNode, T, Term, Tree, own};
 use crate::{Error, Pins, Site, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_graph::{
-    Graph, Lower, Node, NodeId, Op, Output, Parts, Pin, Placement, Role, Row, Select, Stage, Takes,
-    View,
+    Act, Graph, Lower, Node, NodeId, Op, Output, Parts, Pin, Placement, Role, Row, Select, Stage,
+    Takes, View,
 };
 use tessera_steps::Extent;
 
@@ -67,10 +67,38 @@ pub(super) fn emits_stage(s: &Stage, ranks: usize) -> bool {
 
 /// Output storage form for `role` under `p`.
 fn role_form(role: Role, p: &Pins) -> &'static dyn Load {
-    match role {
-        Role::Logits => p.site_form(Site::Logits).unwrap_or(p.outputs),
-        _ => p.outputs,
+    if role == Role::Logits {
+        p.site_form(Site::Logits).unwrap_or(p.outputs)
+    } else {
+        p.outputs
     }
+}
+
+/// Logit scaling and softcap row stages.
+fn logit_post(r: &Row) -> bool {
+    !r.0.is_empty()
+        && r.0
+            .iter()
+            .all(|s| matches!(s, Stage::Scale(_) | Stage::Act(Act::Tanh)))
+}
+
+/// `logit_post` chain on `Matmul` feeding `TopK`.
+fn head_post(g: &Graph, id: usize) -> bool {
+    let topk = g.nodes.iter().any(|n| {
+        matches!(n.op, Op::Select(Select::TopK { .. }))
+            && n.args.first().is_some_and(|a| a.0 as usize == id)
+    });
+    if !topk {
+        return false;
+    }
+    let (mut cur, mut any) = (id, false);
+    while let Op::Row(r) = &g.nodes[cur].op
+        && logit_post(r)
+    {
+        any = true;
+        cur = g.nodes[cur].args[0].0 as usize;
+    }
+    any && g.nodes[cur].op == Op::Matmul
 }
 
 /// Scoped pins for graph node `id`, cached by label.
@@ -80,12 +108,11 @@ pub(super) fn pins_for<'s, 'l>(
     labels: Option<&'l [String]>,
     spotted: &'s mut HashMap<&'l str, Pins>,
 ) -> &'s Pins {
-    match labels {
-        Some(l) => spotted
+    labels.map_or(base, |l| {
+        spotted
             .entry(l[id].as_str())
-            .or_insert_with(|| base.at(&l[id])),
-        None => base,
-    }
+            .or_insert_with(|| base.at(&l[id]))
+    })
 }
 
 /// Output role per graph node, propagated back through reshapes.
@@ -95,13 +122,14 @@ pub(super) fn output_roles<'l>(
     base: &Pins,
     labels: Option<&'l [String]>,
     spotted: &mut HashMap<&'l str, Pins>,
-) -> (Vec<Option<Role>>, Vec<bool>) {
-    let (mut roles, mut clash) = (vec![None; g.nodes.len()], vec![false; g.nodes.len()]);
+) -> (Vec<Option<Role>>, Vec<bool>, Vec<bool>) {
+    let n = g.nodes.len();
+    let (mut roles, mut clash, mut post_f32) = (vec![None; n], vec![false; n], vec![false; n]);
     for o in &g.entries[entry].outputs {
         if matches!(o.role, Role::Calib(_)) {
             continue;
         }
-        let mut id = o.node.0 as usize;
+        let (mut id, mut in_post) = (o.node.0 as usize, false);
         loop {
             let p = pins_for(id, base, labels, spotted);
             if roles[id].is_some_and(|r| role_form(r, p).name() != role_form(o.role, p).name()) {
@@ -111,9 +139,17 @@ pub(super) fn output_roles<'l>(
             let pass = match &g.nodes[id].op {
                 Op::View(View::Reshape(_)) => true,
                 Op::Row(r) if r.0.as_slice() == [Stage::AllGather] => {
-                    let arg = g.nodes[id].args[0].0 as usize;
-                    let arg_p = pins_for(arg, base, labels, spotted);
-                    matches!(role_form(o.role, arg_p).name(), "f32" | "bf16")
+                    let ap = pins_for(g.nodes[id].args[0].0 as usize, base, labels, spotted);
+                    matches!(role_form(o.role, ap).name(), "f32" | "bf16")
+                }
+                Op::Row(r)
+                    if o.role == Role::Logits
+                        && role_form(o.role, p).name() == "f32"
+                        && logit_post(r)
+                        && (in_post || head_post(g, id)) =>
+                {
+                    (in_post, post_f32[id]) = (true, true);
+                    true
                 }
                 _ => false,
             };
@@ -123,7 +159,7 @@ pub(super) fn output_roles<'l>(
             id = g.nodes[id].args[0].0 as usize;
         }
     }
-    (roles, clash)
+    (roles, clash, post_f32)
 }
 
 /// Copy-only row stage that preserves exact element values.
@@ -614,7 +650,7 @@ pub(super) fn lower_row(
         let stage_form = match n.ty.dtype.is_float() {
             true if exact
                 || keep_f32
-                || (matches!(stage, Stage::AllGather)
+                || (crossing(stage)
                     && stage_role.is_none()
                     && tree.node(cur).form.name() != "bf16") =>
             {
@@ -744,6 +780,21 @@ fn is_moe_mix(tree: &Tree, mut t: T) -> bool {
 
 /// Roots inside a cover at `t`. `None` if one leaks.
 pub(super) fn absorbs(tree: &Tree, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
+    Some(
+        absorbs_shares(tree, t, reads, writes)?
+            .into_iter()
+            .filter_map(|(r, u, n)| (u == n).then_some(r))
+            .collect(),
+    )
+}
+
+/// Roots inside a cover with `(used, total)` shares.
+pub(super) fn absorbs_shares(
+    tree: &Tree,
+    t: T,
+    reads: &[T],
+    writes: &[T],
+) -> Option<Vec<(T, usize, usize)>> {
     let args = &tree.node(t).args;
     if writes.is_empty() && args.iter().all(|a| tree.leaf(*a) || reads.contains(a)) {
         return Some(Vec::new());
@@ -762,18 +813,27 @@ pub(super) fn absorbs(tree: &Tree, t: T, reads: &[T], writes: &[T]) -> Option<Ve
             if us.iter().any(early) || (tree.joins(n) && us.iter().any(ch)) {
                 return None;
             }
-            absorbed.push(n);
+            absorbed.push((n, 1, 1));
             continue;
         }
         let ok = |m: &&T| !kept.contains(m) && inside.contains(m);
-        let view = matches!(
-            tree.node(n).term,
-            Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+        let is_gr = matches!(tree.node(n).term, Term::Stage(Stage::GatherRows));
+        let view = is_gr
+            || matches!(
+                tree.node(n).term,
+                Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+            );
+        let (used, total) = (
+            us.iter().filter(ok).count(),
+            tree.readers[n.0 as usize] as usize,
         );
-        if us.iter().filter(ok).count() == tree.readers[n.0 as usize] as usize {
-            absorbed.extend(tree.root(n).then_some(n));
+        if used == total {
+            absorbed.extend(tree.root(n).then_some((n, 1, 1)));
         } else if !tree.output(n) && view {
             kept.push(n);
+            if is_gr && tree.root(n) && used > 0 {
+                absorbed.push((n, used, total));
+            }
         } else {
             return None;
         }
@@ -797,4 +857,46 @@ pub(super) fn build_users(nodes: &[super::Node], counts: &[u32]) -> (Vec<u32>, V
         }
     }
     (off, dst)
+}
+
+/// Resolves view forms across coalesced `AllGather` boundaries.
+pub(super) fn gather_view_form(
+    tree: &Tree<'_>,
+    op: &Op,
+    pl: Placement,
+    args: &[T],
+    role: Option<Role>,
+) -> Option<&'static dyn Load> {
+    let n0 = tree.node(*args.first()?);
+    match op {
+        Op::View(View::Concat) if matches!(pl, Placement::Partial | Placement::Split { .. }) => {
+            let same = |&a| tree.node(a).form.name() == n0.form.name();
+            Some(if args.iter().all(same) {
+                n0.form
+            } else {
+                F32_FORM
+            })
+        }
+        Op::View(View::Permute(_)) if matches!(pl, Placement::Split { .. }) => Some(n0.form),
+        Op::View(View::Slice { start, .. }) if role.is_none() => match n0.term {
+            Term::Stage(Stage::AllReduce) => Some(n0.form),
+            Term::Stage(Stage::AllGather) => {
+                let p = tree.node(n0.args[0]);
+                let c = matches!(p.term, Term::Op(Op::View(View::Permute(_))))
+                    .then(|| tree.node(p.args[0]))
+                    .filter(|c| c.term == Term::Op(Op::View(View::Concat)) && c.args.len() == 2)?;
+                tree.eval(start)
+                    .map(|o| tree.node(c.args[usize::from(o != 0)]).form)
+            }
+            _ => None,
+        },
+        Op::View(View::Permute(_))
+            if role.is_none()
+                && matches!(n0.term, Term::Op(Op::View(View::Slice { .. })))
+                && tree.node(n0.args[0]).term == Term::Stage(Stage::AllGather) =>
+        {
+            Some(n0.form)
+        }
+        _ => None,
+    }
 }

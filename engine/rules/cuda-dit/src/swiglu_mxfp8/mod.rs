@@ -198,7 +198,7 @@ fn propose(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
             g_bf16: site.g_bf16,
             u_bf16: site.u_bf16,
             evict: knobs.evict,
-            min_blocks: knobs.prep_blk,
+            min_blocks: knobs.prep_blk.min_blocks,
         },
         [Read::Node(site.gate), Read::Node(site.up)],
         pf::pre_len(b.m, b.k),

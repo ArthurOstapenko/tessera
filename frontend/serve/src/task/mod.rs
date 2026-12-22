@@ -11,7 +11,7 @@ use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Speech, StreamAs
 
 mod bounded;
 pub(crate) mod clef;
-pub(crate) mod diarize;
+pub(crate) mod detect;
 pub(crate) mod draft;
 pub(crate) mod embed;
 pub(crate) mod generate;
@@ -34,10 +34,78 @@ pub(crate) mod intake;
 mod intake_test;
 #[cfg(test)]
 mod priority_test;
+#[cfg(test)]
+mod reserve_test;
 
 tessera_frontend_registry::registry! {
     /// Every serve task entry, by task and pick.
     pub static SERVE_ENTRIES: ByName<Entry>;
+}
+
+/// Source of default sampling parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SamplingSource {
+    #[default]
+    Auto,
+    Model,
+    Greedy,
+}
+
+impl SamplingSource {
+    /// Load default sampling values for a checkpoint.
+    pub fn read(
+        self,
+        model: &std::path::Path,
+        config: &tessera_bundle::Overrides,
+        warn: impl FnOnce(&str),
+    ) -> Result<SamplingDefaults, String> {
+        const FILE: &str = "generation_config.json";
+        if self == Self::Greedy {
+            return Ok(SamplingDefaults::default());
+        }
+        let path = if model.is_file() {
+            model.with_file_name(FILE)
+        } else {
+            model.join(FILE)
+        };
+        let read = || {
+            let Some(file) = config.object(FILE, &path).map_err(|e| e.to_string())? else {
+                return match self {
+                    Self::Model => Err(format!("missing: write it or set [config.\"{FILE}\"]")),
+                    _ => Ok(SamplingDefaults::default()),
+                };
+            };
+            let auto = self == Self::Auto;
+            let sample = match (auto, file.get("do_sample")) {
+                (true, Some(v)) if !v.is_null() => {
+                    Some(v.as_bool().ok_or("do_sample must be a boolean")?)
+                }
+                _ => None,
+            };
+            let mut values: SamplingDefaults =
+                serde_json::from_value(file).map_err(|e| e.to_string())?;
+            values
+                .resolve(None, None, None, None, None, None)
+                .map_err(|(why, _)| why)?;
+            if sample == Some(false) {
+                values.temperature = Some(0.0);
+                values.think_temperature = None;
+            } else if !auto || sample == Some(true) || values != SamplingDefaults::default() {
+                values.temperature.get_or_insert(1.0);
+            }
+            Ok(values)
+        };
+        match read() {
+            Err(e) if self == Self::Auto => {
+                warn(&format!(
+                    "{}: {e}; using greedy sampling defaults",
+                    path.display()
+                ));
+                Ok(SamplingDefaults::default())
+            }
+            result => result.map_err(|e| format!("{}: {e}", path.display())),
+        }
+    }
 }
 
 /// Registers a serve task entry by its task and pick.
@@ -272,10 +340,13 @@ impl<'a> Load<'a> {
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
             default_sampling: self.sampling,
+            slots: Some(self.options.slots),
+            kv_cache_tokens: self.options.kv_cache_tokens,
             speech: beside.speech,
             stream_asr: beside.asr,
             strict: self.options.strict,
             asks: self.asks.clone(),
+            knobs: self.options.knobs(),
             ..Model::new(self.info.clone(), tokens)
         };
         with(&mut model);
@@ -324,6 +395,16 @@ pub fn names() -> Vec<&'static str> {
     unique(sorted().into_iter().map(|e| e.task), |t| t)
 }
 
+/// Resolves a `--task` name, aliasing `diarize` to `transcribe`.
+pub fn resolve(name: &str) -> Option<&'static str> {
+    let name = if name == "diarize" {
+        "transcribe"
+    } else {
+        name
+    };
+    names().into_iter().find(|t| *t == name)
+}
+
 /// The flag `name` that some entry owns.
 pub fn owned(name: &str) -> Option<&'static Flag> {
     sorted()
@@ -353,15 +434,14 @@ pub(crate) fn usage() -> String {
 
 /// Registered `/v1/` routes for `task`.
 fn endpoints_of(task: &str) -> Vec<&'static str> {
-    let workload = match task {
-        "generate" => "llm",
-        other => other,
+    let matches = |w: Option<&str>| match task {
+        "generate" => w == Some("llm"),
+        "transcribe" => matches!(w, Some("transcribe" | "diarize")),
+        other => w == Some(other),
     };
     let mut paths: Vec<&'static str> = tessera_routes::ROUTES
         .iter()
-        .filter(|r| {
-            r.workload == Some(workload) && r.path.starts_with("/v1/") && !r.path.ends_with('/')
-        })
+        .filter(|r| matches(r.workload) && r.path.starts_with("/v1/") && !r.path.ends_with('/'))
         .map(|r| r.path)
         .collect();
     paths.sort_unstable();
@@ -490,7 +570,43 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 
 pub(crate) use generate::lowering;
 #[cfg(test)]
-pub(crate) use generate::{spec_warm_rows, warm_prefill_rows, warm_rows};
+pub(crate) use generate::{spec_warm_rows, warm_prefill_rows};
+
+/// Distinct decode row buckets to warm at boot.
+#[cfg(test)]
+pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
+    warm_rows_with(slots, extra_rows, tessera_engine::row_bucket)
+}
+
+pub(super) fn warm_rows_with(
+    slots: usize,
+    extra: Option<usize>,
+    f: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    let mut rows = vec![1];
+    let mut push = |b| {
+        if !rows.contains(&b) {
+            rows.push(b);
+        }
+    };
+    let mut n = 2usize;
+    while n < slots {
+        push(f(n));
+        n = n.saturating_mul(2);
+    }
+    if slots > 1 {
+        push(f(slots));
+    }
+    if let Some(cap) = extra.filter(|&r| r > 1).map(&f) {
+        let mut r = 2usize;
+        while r <= cap {
+            let b = f(r);
+            push(b);
+            r = b.saturating_add(1);
+        }
+    }
+    rows
+}
 
 /// Lowering choices and diagnostics for forward-only tasks.
 pub(super) fn forward_lower(load: &Load) -> tessera_images::flow::Lower {
@@ -566,4 +682,177 @@ pub(super) fn repack_target(
     );
     tessera_bundle::prepare_bundle(bundle, cfg.overlays, wd, hd, &parts, r.moe())
         .map_err(|e| e.to_string())
+}
+
+/// Appends active serve memory limits to GPU budget errors.
+pub(crate) fn enrich_memory_error(options: &Options, err: String) -> String {
+    if !err.starts_with("not enough GPU memory") {
+        return err;
+    }
+    let kv_dtype = options.kv_dtype.as_deref().unwrap_or("default");
+    let kv_tokens = options.kv_cache_tokens.unwrap_or(options.max_model_len);
+    let mut out = format!(
+        "{err}\nactive limits: max_model_len={}, kv_cache_tokens={kv_tokens}, \
+         kv_dtype={kv_dtype}, slots={} (default budget is ~90% of free VRAM)",
+        options.max_model_len, options.slots
+    );
+    if let Some(kv) = options.kv_cache_tokens
+        && kv < options.max_model_len
+    {
+        out.push_str(&format!(
+            "\nnote: --kv-cache-tokens ({kv}) is below --max-model-len ({}), \
+             so KV cache stays at {}; lower both to reduce KV memory",
+            options.max_model_len, options.max_model_len
+        ));
+    }
+    out
+}
+
+/// Result of attempting a draft-only swap before full pair reload.
+pub(super) enum DraftSwap<D> {
+    Kept(D, Box<tessera_engine::Recipe>, Option<String>),
+    Rebudget(Option<String>),
+}
+
+/// Reopened target/drafter pair and its installed reserve allowance.
+pub(super) struct RebuiltPair<E, D, K> {
+    pub(super) engine: E,
+    pub(super) drafter: D,
+    pub(super) extra: K,
+    pub(super) recipe: tessera_engine::Recipe,
+    pub(super) draft_recipe: tessera_engine::Recipe,
+    pub(super) reserved: tessera_engine::DraftAllowance,
+    pub(super) err: Option<String>,
+}
+
+/// Reopens a replacement drafter, checking budget before warming it.
+pub(super) fn reopen_draft_checked<D>(
+    (current, next): (&tessera_engine::Recipe, tessera_engine::Recipe),
+    (settings, max_rows, allowance): (&Settings, Option<usize>, tessera_engine::DraftAllowance),
+    mut open: impl FnMut(&tessera_engine::Recipe) -> Result<D, String>,
+    (attic, peak): (impl Fn(&D) -> u64, impl Fn(&D, Option<usize>) -> u64),
+    mut warm: impl FnMut(&mut D) -> Result<(), String>,
+) -> Result<(D, tessera_engine::Recipe, Option<String>), String> {
+    tune::reopen(current, next, |r| {
+        let mut d = open(r)?;
+        tessera_engine::check_draft_peak(settings, max_rows, allowance, attic(&d), |p| {
+            peak(&d, p)
+        })?;
+        warm(&mut d)?;
+        Ok(d)
+    })
+}
+
+/// Swaps a DFlash drafter, rejecting before drop if credited.
+pub(super) fn swap_dflash_draft<D>(
+    drafter: D,
+    (current, next): (&tessera_engine::Recipe, tessera_engine::Recipe),
+    (settings, max_rows, allowance): (&Settings, Option<usize>, tessera_engine::DraftAllowance),
+    open: impl FnMut(&tessera_engine::Recipe) -> Result<D, String>,
+    measure: (impl Fn(&D) -> u64, impl Fn(&D, Option<usize>) -> u64),
+    warm: impl FnMut(&mut D) -> Result<(), String>,
+) -> Result<(D, tessera_engine::Recipe, bool, Option<String>), String> {
+    if settings.memory == tessera_engine::Memory::Device && allowance.charge < allowance.peak {
+        let msg = "drafter reload requires full restart when target relies on draft attic credit";
+        return Ok((drafter, current.clone(), false, Some(msg.into())));
+    }
+    drop(drafter);
+    let (d, now, err) = reopen_draft_checked(
+        (current, next),
+        (settings, max_rows, allowance),
+        open,
+        measure,
+        warm,
+    )?;
+    Ok((d, now, true, err))
+}
+
+/// Tries a draft-only swap, signaling rebudget if backing is lost.
+pub(super) fn try_draft_swap<D>(
+    (current, next): (&tessera_engine::Recipe, &tessera_engine::Recipe),
+    (settings, max_rows, allowance): (&Settings, Option<usize>, tessera_engine::DraftAllowance),
+    mut open: impl FnMut(&tessera_engine::Recipe) -> Result<D, String>,
+    (attic, peak): (impl Fn(&D) -> u64, impl Fn(&D, Option<usize>) -> u64),
+    mut finish: impl FnMut(&mut D) -> Result<(), String>,
+) -> Result<DraftSwap<D>, String> {
+    enum TryErr {
+        Reserve,
+        Other(String),
+    }
+    let mut attempt = |r: &tessera_engine::Recipe| -> Result<D, TryErr> {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut d = open(r).map_err(TryErr::Other)?;
+            tessera_engine::check_draft_peak(settings, max_rows, allowance, attic(&d), |p| {
+                peak(&d, p)
+            })
+            .map_err(|_| TryErr::Reserve)?;
+            finish(&mut d).map_err(TryErr::Other)?;
+            Ok(d)
+        }));
+        match res {
+            Ok(inner) => inner,
+            Err(p) => Err(TryErr::Other(
+                p.downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic".into()),
+            )),
+        }
+    };
+    match attempt(next) {
+        Ok(d) => Ok(DraftSwap::Kept(d, Box::new(next.clone()), None)),
+        Err(TryErr::Reserve) => Ok(DraftSwap::Rebudget(None)),
+        Err(TryErr::Other(why)) => match attempt(current) {
+            Ok(d) => Ok(DraftSwap::Kept(d, Box::new(current.clone()), Some(why))),
+            Err(TryErr::Reserve) => Ok(DraftSwap::Rebudget(Some(why))),
+            Err(TryErr::Other(rb)) => Err(rb),
+        },
+    }
+}
+
+/// Reopens a target/drafter pair, falling back on error.
+pub(super) fn rebudget_pair<E, D, K>(
+    (current, next): (&tessera_engine::Recipe, tessera_engine::Recipe),
+    (draft_cur, explicit, custom): (
+        &tessera_engine::Recipe,
+        Option<&tessera_engine::Recipe>,
+        bool,
+    ),
+    rollback_err: Option<String>,
+    mut open_pair: impl FnMut(
+        &tessera_engine::Recipe,
+        &tessera_engine::Recipe,
+    ) -> Result<(E, D, K, tessera_engine::DraftAllowance), String>,
+) -> Result<RebuiltPair<E, D, K>, String> {
+    let mut fallback = rollback_err.is_some();
+    let mut open = |r: &tessera_engine::Recipe| {
+        let dr = if std::mem::replace(&mut fallback, true) {
+            draft_cur.clone()
+        } else if let Some(dr) = explicit {
+            dr.clone()
+        } else if !custom {
+            let mut inherited = draft_cur.clone();
+            inherited.shape = crate::lower::without_spec(&r.shape);
+            inherited
+        } else {
+            draft_cur.clone()
+        };
+        let (e, d, k, reserved) = open_pair(r, &dr)?;
+        Ok((e, d, dr, k, reserved))
+    };
+    let ((engine, drafter, draft_recipe, extra, reserved), recipe, err) =
+        if let Some(orig) = rollback_err {
+            (open(current)?, current.clone(), Some(orig))
+        } else {
+            tune::reopen(current, next, open)?
+        };
+    Ok(RebuiltPair {
+        engine,
+        drafter,
+        extra,
+        recipe,
+        draft_recipe,
+        reserved,
+        err,
+    })
 }

@@ -3,14 +3,14 @@
 use crate::indexer_metal::kept_params;
 use crate::qsa_keys_metal::keys_draft;
 use tessera_attention::qsa::score_site;
-use tessera_codegen::kept::Layout;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "qsa_metal";
     wide_rows = 4, knob 1..=64;
 }

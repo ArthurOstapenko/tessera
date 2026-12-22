@@ -42,7 +42,7 @@ pub(crate) fn as_f32(t: &Tensor) -> Vec<f32> {
 /// Knobs that turn on the opt-in rules, as `kernel:knob`.
 pub(crate) const FUSED: &str = "cuda_adaln:enable cuda_dual_swiglu_mxfp8:enable cuda_flash_d512:enable \
     cuda_group_norm:enable cuda_mm_mxfp8_128_multi:fused_readers \
-    cuda_nvfp4_dual:enable cuda_nvfp4_mm:enable \
+    cuda_nvfp4_dual:enable cuda_nvfp4_tiled:enable \
     cuda_qkv_norm_mrope:enable cuda_swiglu_mxfp8:enable fast_mm_mxfp8_mx8:tile_rereads \
     near_narrow_cuda:enable";
 
@@ -62,7 +62,11 @@ pub(crate) fn test_dev(gpu: Option<&Settings>, form: &'static dyn Load) -> Devic
     );
     let bars = "adaln group_norm group_norm_merge group_norm_silu group_norm_stats";
     let dev = bars.split_whitespace().fold(dev, Device::without);
-    opted(dev.pinned(pins).with_compute(Compute::Bf16), 1)
+    let mut dev = dev.pinned(pins).with_compute(Compute::Bf16);
+    // The shared SwiGLU prep would win over the fused one.
+    let shared = "cuda_mm_mxfp8_prefill:swiglu_prep=0";
+    dev.knobs.parse(shared).unwrap();
+    opted(dev, 1)
 }
 
 pub(crate) fn kp(shape: Vec<DimExpr>, dt: DType) -> Port {

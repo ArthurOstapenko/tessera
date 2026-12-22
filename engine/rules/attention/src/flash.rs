@@ -7,14 +7,14 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Mask, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Attn, Draft, Kernel, Launch, Load, Needs, Read, Source, Step, T, Tree, module::LANES,
-    sites,
+    Arg, Attn, Draft, Kernel, Lanes, Launch, Load, Needs, Read, Source, Step, T, Tree,
+    module::LANES, sites,
 };
 
 pub mod sunk;
 use sunk::{fold_tiles, fold_tiles_inline, restore, restore_inline};
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash";
     bk, knob 16..=32, unset;
     held, knob 0..=1, unset;
@@ -912,7 +912,7 @@ pub(crate) fn stream_floats(w: usize, bk: u32, held: bool) -> usize {
 pub(crate) fn flash_needs(a: &Attn, bk: u32, held: bool) -> Needs {
     let floats = stream_floats(chunk(a.width), bk, held) + BQ as usize;
     Needs {
-        lanes: LANES,
+        lanes: Lanes::OneOf(&[LANES]),
         group_bytes: 4 * floats,
         group_threads: THREADS as usize,
         tile: true,
@@ -922,6 +922,9 @@ pub(crate) fn flash_needs(a: &Attn, bk: u32, held: bool) -> Needs {
 
 /// Checks head width against tiled flash limits.
 pub(crate) fn check_width(w: usize) -> Result<(), String> {
+    if w == 0 {
+        return Err("head width must be nonzero".into());
+    }
     if !w.is_multiple_of(WIDE as usize) {
         return Err(format!("head width {w} is not a multiple of {WIDE}"));
     }

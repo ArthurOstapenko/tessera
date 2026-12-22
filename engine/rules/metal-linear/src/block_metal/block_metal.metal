@@ -13,6 +13,8 @@ enum BmKind : uint {
     BM_ROCMFP4 = 4u,
     BM_ROCMFP4_FAST = 5u,
     BM_ROCMFP2 = 6u,
+    BM_MXFP4 = 7u,
+    BM_MXINT8 = 8u,
 };
 
 // Packed uint2 E4M3 to half4 decode.
@@ -33,37 +35,65 @@ static inline void bm_e4m3_lut(threadgroup half lut[256], uint tid) {
     }
 }
 
+// Four int4 nibbles of `v`, low first, as halves.
+static inline half4 bm_int4_x4(ushort v) {
+    ushort2 lo = ushort2(v & 0xFu, (v >> 4u) & 0xFu) | ushort2(0x6400u);
+    ushort2 hi = ushort2((v >> 8u) & 0xFu, v >> 12u) | ushort2(0x6400u);
+    return half4(as_type<half2>(lo), as_type<half2>(hi)) - half4(1032.0h);
+}
+
+// The low nibble of each byte of `q`, as halves.
+static inline half4 bm_q4_x4(ushort2 q) {
+    ushort2 lo = ushort2(q.x & 0xFu, (q.x >> 8u) & 0xFu) | ushort2(0x6400u);
+    ushort2 hi = ushort2(q.y & 0xFu, (q.y >> 8u) & 0xFu) | ushort2(0x6400u);
+    return half4(as_type<half2>(lo), as_type<half2>(hi)) - half4(1032.0h);
+}
+
+// Decodes eight MX8 codes as two half4s.
 template <uint KIND>
-static inline void bm_decode8(
+static inline void bm_mx_h4(
     device const uchar *b, uint lane_sub, threadgroup const half *lut,
-    thread float &scale, thread half4 &wa, thread half4 &wb) {
+    thread half4 &wa, thread half4 &wb) {
+    uint sub = lane_sub * 8u;
     if constexpr (KIND == BM_MXFP8) {
-        scale = as_type<float>(uint(b[0]) << 23u);
-        uint sub = lane_sub * 8u;
         uchar4 c0 = uchar4(*(device const packed_uchar4 *)(b + 1u + sub));
         uchar4 c1 = uchar4(*(device const packed_uchar4 *)(b + 5u + sub));
         wa = lut ? half4(lut[c0.x], lut[c0.y], lut[c0.z], lut[c0.w]) : bm_e4m3_4(c0);
         wb = lut ? half4(lut[c1.x], lut[c1.y], lut[c1.z], lut[c1.w]) : bm_e4m3_4(c1);
-    } else if constexpr (KIND == BM_Q8_0) {
-        scale = float(*(device const half *)b);
-        uint sub = lane_sub * 8u;
-        char4 c0 = char4(*(device const packed_char4 *)(b + 2u + sub));
-        char4 c1 = char4(*(device const packed_char4 *)(b + 6u + sub));
+    } else {
+        constexpr uint HEAD = KIND == BM_Q8_0 ? 2u : 1u;
+        char4 c0 = char4(*(device const packed_char4 *)(b + HEAD + sub));
+        char4 c1 = char4(*(device const packed_char4 *)(b + HEAD + 4u + sub));
         wa = half4(c0);
         wb = half4(c1);
+    }
+}
+
+// Block scale: a half for Q8_0, else an exponent.
+template <uint KIND>
+static inline float bm_mx_scale(device const uchar *b) {
+    if constexpr (KIND == BM_Q8_0) return float(*(device const half *)b);
+    else return as_type<float>(uint(b[0]) << 23u);
+}
+
+template <uint KIND>
+static inline void bm_decode8(
+    device const uchar *b, uint lane_sub, threadgroup const half *lut,
+    thread float &scale, thread half4 &wa, thread half4 &wb) {
+    if constexpr (KIND == BM_MXFP8 || KIND == BM_MXINT8 || KIND == BM_Q8_0) {
+        scale = bm_mx_scale<KIND>(b);
+        bm_mx_h4<KIND>(b, lane_sub, lut, wa, wb);
     } else if constexpr (KIND == BM_INT4_G32) {
         scale = float(*(device const half *)b);
         ushort2 raw2 = *(device const packed_ushort2 *)(b + 2u + lane_sub * 4u);
-        ushort2 lo0 = ushort2(raw2.x & 0xFu, (raw2.x >> 4u) & 0xFu) | ushort2(0x6400u);
-        ushort2 hi0 = ushort2((raw2.x >> 8u) & 0xFu, raw2.x >> 12u) | ushort2(0x6400u);
-        ushort2 lo1 = ushort2(raw2.y & 0xFu, (raw2.y >> 4u) & 0xFu) | ushort2(0x6400u);
-        ushort2 hi1 = ushort2((raw2.y >> 8u) & 0xFu, raw2.y >> 12u) | ushort2(0x6400u);
-        wa = half4(as_type<half2>(lo0), as_type<half2>(hi0)) - half4(1032.0h);
-        wb = half4(as_type<half2>(lo1), as_type<half2>(hi1)) - half4(1032.0h);
+        wa = bm_int4_x4(raw2.x);
+        wb = bm_int4_x4(raw2.y);
     } else if constexpr (KIND == BM_ROCMFP4 || KIND == BM_ROCMFP4_FAST) {
         rf4_decode8<half4, KIND == BM_ROCMFP4>(b, lane_sub, scale, wa, wb);
     } else if constexpr (KIND == BM_ROCMFP2) {
         rf2_decode8<half4>(b, lane_sub, scale, wa, wb);
+    } else if constexpr (KIND == BM_MXFP4) {
+        mx4_decode8<half4>(b, lane_sub, scale, wa, wb);
     } else {
         // Low nibbles hold elements 0..15, high hold 16..31.
         scale = float(*(device const half *)b);
@@ -73,12 +103,8 @@ static inline void bm_decode8(
         ushort2 r1 = *(device const packed_ushort2 *)(b + 6u + boff);
         ushort2 q0 = hi ? (r0 >> 4u) : r0;
         ushort2 q1 = hi ? (r1 >> 4u) : r1;
-        ushort2 lo0 = ushort2(q0.x & 0xFu, (q0.x >> 8u) & 0xFu) | ushort2(0x6400u);
-        ushort2 hi0 = ushort2(q0.y & 0xFu, (q0.y >> 8u) & 0xFu) | ushort2(0x6400u);
-        ushort2 lo1 = ushort2(q1.x & 0xFu, (q1.x >> 8u) & 0xFu) | ushort2(0x6400u);
-        ushort2 hi1 = ushort2(q1.y & 0xFu, (q1.y >> 8u) & 0xFu) | ushort2(0x6400u);
-        wa = half4(as_type<half2>(lo0), as_type<half2>(hi0)) - half4(1032.0h);
-        wb = half4(as_type<half2>(lo1), as_type<half2>(hi1)) - half4(1032.0h);
+        wa = bm_q4_x4(q0);
+        wb = bm_q4_x4(q1);
     }
 }
 
@@ -90,28 +116,17 @@ static inline void bm_q4_unpack8(
     thread half4 &lo_b,
     thread half4 &hi_a,
     thread half4 &hi_b) {
-    ushort2 l0 = ushort2(r0.x & 0xFu, (r0.x >> 8u) & 0xFu) | ushort2(0x6400u);
-    ushort2 l1 = ushort2(r0.y & 0xFu, (r0.y >> 8u) & 0xFu) | ushort2(0x6400u);
-    ushort2 l2 = ushort2(r1.x & 0xFu, (r1.x >> 8u) & 0xFu) | ushort2(0x6400u);
-    ushort2 l3 = ushort2(r1.y & 0xFu, (r1.y >> 8u) & 0xFu) | ushort2(0x6400u);
-    lo_a = half4(as_type<half2>(l0), as_type<half2>(l1)) - half4(1032.0h);
-    lo_b = half4(as_type<half2>(l2), as_type<half2>(l3)) - half4(1032.0h);
-
-    ushort2 s0 = r0 >> 4u;
-    ushort2 s1 = r1 >> 4u;
-    ushort2 h0 = ushort2(s0.x & 0xFu, (s0.x >> 8u) & 0xFu) | ushort2(0x6400u);
-    ushort2 h1 = ushort2(s0.y & 0xFu, (s0.y >> 8u) & 0xFu) | ushort2(0x6400u);
-    ushort2 h2 = ushort2(s1.x & 0xFu, (s1.x >> 8u) & 0xFu) | ushort2(0x6400u);
-    ushort2 h3 = ushort2(s1.y & 0xFu, (s1.y >> 8u) & 0xFu) | ushort2(0x6400u);
-    hi_a = half4(as_type<half2>(h0), as_type<half2>(h1)) - half4(1032.0h);
-    hi_b = half4(as_type<half2>(h2), as_type<half2>(h3)) - half4(1032.0h);
+    lo_a = bm_q4_x4(r0);
+    lo_b = bm_q4_x4(r1);
+    hi_a = bm_q4_x4(r0 >> 4u);
+    hi_b = bm_q4_x4(r1 >> 4u);
 }
 
 template <uint KIND>
 static inline constexpr uint bm_block_bytes() {
-    if constexpr (KIND == BM_MXFP8) return 33u;
+    if constexpr (KIND == BM_MXFP8 || KIND == BM_MXINT8) return 33u;
     else if constexpr (KIND == BM_Q8_0) return 34u;
-    else if constexpr (KIND == BM_ROCMFP4_FAST) return 17u;
+    else if constexpr (KIND == BM_ROCMFP4_FAST || KIND == BM_MXFP4) return 17u;
     else if constexpr (KIND == BM_ROCMFP2) return 10u;
     else return 18u;
 }
@@ -135,15 +150,6 @@ static inline void bm_q4_half(
     fhb = float4(hb);
 }
 
-static inline void bm_int4_unpack4(ushort2 raw2, thread float4 &fa, thread float4 &fb) {
-    ushort2 lo0 = ushort2(raw2.x & 0xFu, (raw2.x >> 4u) & 0xFu) | ushort2(0x6400u);
-    ushort2 hi0 = ushort2((raw2.x >> 8u) & 0xFu, raw2.x >> 12u) | ushort2(0x6400u);
-    ushort2 lo1 = ushort2(raw2.y & 0xFu, (raw2.y >> 4u) & 0xFu) | ushort2(0x6400u);
-    ushort2 hi1 = ushort2((raw2.y >> 8u) & 0xFu, raw2.y >> 12u) | ushort2(0x6400u);
-    fa = float4(half4(as_type<half2>(lo0), as_type<half2>(hi0)) - half4(1032.0h));
-    fb = float4(half4(as_type<half2>(lo1), as_type<half2>(hi1)) - half4(1032.0h));
-}
-
 static inline void bm_int4_half(
     device const uchar *bp,
     uint boff_in,
@@ -155,8 +161,10 @@ static inline void bm_int4_half(
     sc = float(*(device const half *)bp);
     ushort2 r0 = *(device const packed_ushort2 *)(bp + boff_in);
     ushort2 r1 = *(device const packed_ushort2 *)(bp + boff_in + 4u);
-    bm_int4_unpack4(r0, f0, f1);
-    bm_int4_unpack4(r1, f2, f3);
+    f0 = float4(bm_int4_x4(r0.x));
+    f1 = float4(bm_int4_x4(r0.y));
+    f2 = float4(bm_int4_x4(r1.x));
+    f3 = float4(bm_int4_x4(r1.y));
 }
 
 template <uint KIND>
@@ -175,35 +183,145 @@ static inline void bm_decode_half(
     }
 }
 
+// Computes split-K block bounds for one tile.
+template <bool SPLIT_K>
+static inline void bm_split_bounds(
+    uint nblk, uint ks, uint sy, thread uint &blk_start, thread uint &blk_end) {
+    if constexpr (SPLIT_K) {
+        uint chunk = (nblk + ks - 1u) / ks;
+        blk_start = sy * chunk;
+        blk_end = min(nblk, blk_start + chunk);
+    } else {
+        blk_start = 0u;
+        blk_end = nblk;
+    }
+}
+
+// Reduces warp accumulators and writes tile output.
+template <uint MT, uint NC, bool SPLIT_K>
+static inline void bm_store_acc(
+    thread float (&acc)[NC][MT], device float *out,
+    uint m, uint n, uint r0, uint col0, uint lane, uint sy) {
+    device float *dst = SPLIT_K ? (out + ulong(sy) * ulong(m) * ulong(n)) : out;
+    #pragma unroll
+    for (uint r = 0u; r < MT; r++) {
+        float sums[NC];
+        #pragma unroll
+        for (uint c = 0u; c < NC; c++) sums[c] = simd_sum(acc[c][r]);
+        if (lane == 0u && r0 + r < m) {
+            ulong ob = ulong(r0 + r) * ulong(n) + ulong(col0);
+            #pragma unroll
+            for (uint c = 0u; c < NC; c++) {
+                if (c == 0u || col0 + c < n) dst[ob + c] = sums[c];
+            }
+        }
+    }
+}
+
+// MX8 decode: half LUT, hold-x for small MT.
+template <uint KIND, uint MT, uint NC, bool SPLIT_K, bool USE_LUT>
+static inline void bm_mx_body(
+    device const float *x, device const uchar *w, device float *out,
+    uint m, uint n, uint k, uint ks, uint2 tg, uint tid, threadgroup half *lut) {
+    if constexpr (KIND == BM_MXFP8 && USE_LUT) {
+        bm_e4m3_lut(lut, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint sg = tid >> 5u, lane = tid & 31u, col0 = (tg.x * 4u + sg) * NC;
+    uint r0 = SPLIT_K ? 0u : (tg.y * MT);
+    if (col0 >= n || r0 >= m) return;
+
+    uint nblk = k >> 5u, blk_start, blk_end;
+    bm_split_bounds<SPLIT_K>(nblk, ks, tg.y, blk_start, blk_end);
+    constexpr ulong BB = bm_block_bytes<KIND>();
+    ulong row_bytes = ulong(nblk) * BB;
+    uint lane_sub = lane & 3u;
+    device const uchar *p0 = w + ulong(col0) * row_bytes;
+    device const float *x0 = x + ulong(r0) * ulong(k) + ulong(lane_sub * 8u);
+
+    float acc[NC][MT];
+    #pragma unroll
+    for (uint c = 0u; c < NC; c++) {
+        #pragma unroll
+        for (uint r = 0u; r < MT; r++) acc[c][r] = 0.0f;
+    }
+
+    for (uint blk = blk_start + (lane >> 2u); blk < blk_end; blk += 8u) {
+        ulong boff = ulong(blk) * BB;
+        ulong xoff = ulong(blk) << 5u;
+        if constexpr (MT <= 2u) {
+            float4 xa[MT], xb[MT];
+            #pragma unroll
+            for (uint r = 0u; r < MT; r++) {
+                device const float *xr = x0 + ulong(r) * ulong(k) + xoff;
+                xa[r] = *(device const float4 *)(xr);
+                xb[r] = *(device const float4 *)(xr + 4u);
+            }
+            #pragma unroll
+            for (uint c = 0u; c < NC; c++) {
+                if (c == 0u || col0 + c < n) {
+                    device const uchar *bp = p0 + ulong(c) * row_bytes + boff;
+                    float sc = bm_mx_scale<KIND>(bp);
+                    half4 wa, wb;
+                    bm_mx_h4<KIND>(bp, lane_sub, USE_LUT ? lut : nullptr, wa, wb);
+                    float4 fa = float4(wa), fb = float4(wb);
+                    #pragma unroll
+                    for (uint r = 0u; r < MT; r++) {
+                        float d = dot(xa[r], fa) + dot(xb[r], fb);
+                        acc[c][r] = fma(sc, d, acc[c][r]);
+                    }
+                }
+            }
+        } else {
+            float sc[NC];
+            half4 wa[NC], wb[NC];
+            #pragma unroll
+            for (uint c = 0u; c < NC; c++) {
+                device const uchar *bp = w + ulong(min(col0 + c, n - 1u)) * row_bytes + boff;
+                sc[c] = bm_mx_scale<KIND>(bp);
+                bm_mx_h4<KIND>(bp, lane_sub, USE_LUT ? lut : nullptr, wa[c], wb[c]);
+            }
+            device const float *xr = x0 + xoff;
+            #pragma unroll
+            for (uint r = 0u; r < MT; r++) {
+                if (SPLIT_K || r0 + r < m) {
+                    float4 xa = *(device const float4 *)(xr);
+                    float4 xb = *(device const float4 *)(xr + 4u);
+                    #pragma unroll
+                    for (uint c = 0u; c < NC; c++) {
+                        float d = dot(xa, float4(wa[c])) + dot(xb, float4(wb[c]));
+                        acc[c][r] = fma(sc[c], d, acc[c][r]);
+                    }
+                }
+                xr += k;
+            }
+        }
+    }
+
+    bm_store_acc<MT, NC, SPLIT_K>(acc, out, m, n, r0, col0, lane, tg.y);
+}
+
 // NC output columns per warp, MT rows per tile.
 template <uint KIND, uint MT, uint NC, bool SPLIT_K = false>
 static inline void bm_dec_body(
     device const float *x, device const uchar *w, device float *out,
     uint m, uint n, uint k, uint ks, uint2 tg, uint tid, threadgroup half *lut) {
-    if constexpr (KIND == BM_MXFP8) {
-        bm_e4m3_lut(lut, tid);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
     constexpr uint BB = bm_block_bytes<KIND>();
     constexpr bool HALF_BLK = (KIND == BM_Q4_0) || (KIND == BM_INT4_G32);
     constexpr uint BLK_STRIDE = HALF_BLK ? 16u : 8u;
+    constexpr uint NV = HALF_BLK ? 4u : 2u;
     uint sg = tid >> 5u, lane = tid & 31u, col0 = (tg.x * 4u + sg) * NC;
     uint r0 = SPLIT_K ? 0u : (tg.y * MT);
     if (col0 >= n || r0 >= m) return;
 
-    uint nblk = k >> 5u;
+    uint nblk = k >> 5u, blk_start, blk_end;
+    bm_split_bounds<SPLIT_K>(nblk, ks, tg.y, blk_start, blk_end);
     ulong row_bytes = ulong(nblk) * ulong(BB);
     uint b0 = HALF_BLK ? (lane >> 1u) : (lane >> 2u);
     uint lane_sub = HALF_BLK ? (lane & 1u) : (lane & 3u);
     uint elem_sub = (KIND == BM_INT4_G32) ? (lane_sub * 16u) : (lane_sub * 8u);
     uint boff_in = 2u + lane_sub * 8u;
     device const uchar *p0 = w + ulong(col0) * row_bytes;
-    uint blk_start = 0u, blk_end = nblk;
-    if constexpr (SPLIT_K) {
-        uint chunk = (nblk + ks - 1u) / ks;
-        blk_start = tg.y * chunk;
-        blk_end = min(nblk, blk_start + chunk);
-    }
 
     ulong xrow[MT];
     #pragma unroll
@@ -220,112 +338,55 @@ static inline void bm_dec_body(
         ulong boff = ulong(blk) * ulong(BB);
         uint xoff = (blk << 5u) + elem_sub;
 
+        uint xoffs[NV];
+        xoffs[0] = xoff;
+        xoffs[1] = xoff + 4u;
         if constexpr (HALF_BLK) {
             uint xoff_hi = xoff + ((KIND == BM_Q4_0) ? 16u : 8u);
-            if constexpr (MT <= 2u) {
-                float4 xla[MT], xlb[MT], xha[MT], xhb[MT];
-                #pragma unroll
-                for (uint r = 0u; r < MT; r++) {
-                    device const float *xl = x + xrow[r] + ulong(xoff);
-                    device const float *xh = x + xrow[r] + ulong(xoff_hi);
-                    xla[r] = *(device const float4 *)(xl);
-                    xlb[r] = *(device const float4 *)(xl + 4u);
-                    xha[r] = *(device const float4 *)(xh);
-                    xhb[r] = *(device const float4 *)(xh + 4u);
-                }
-                #pragma unroll
-                for (uint c = 0u; c < NC; c++) {
-                    if (c == 0u || col0 + c < n) {
-                        float sc;
-                        float4 fla, flb, fha, fhb;
-                        bm_decode_half<KIND>(p0 + ulong(c) * row_bytes + boff, boff_in, sc, fla, flb, fha, fhb);
-                        #pragma unroll
-                        for (uint r = 0u; r < MT; r++) {
-                            float d = dot(xla[r], fla) + dot(xlb[r], flb) + dot(xha[r], fha) + dot(xhb[r], fhb);
-                            acc[c][r] = fma(sc, d, acc[c][r]);
-                        }
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (uint c = 0u; c < NC; c++) {
-                    if (c == 0u || col0 + c < n) {
-                        float sc;
-                        float4 fla, flb, fha, fhb;
-                        bm_decode_half<KIND>(p0 + ulong(c) * row_bytes + boff, boff_in, sc, fla, flb, fha, fhb);
-                        #pragma unroll
-                        for (uint r = 0u; r < MT; r++) {
-                            device const float *xl = x + xrow[r] + ulong(xoff);
-                            device const float *xh = x + xrow[r] + ulong(xoff_hi);
-                            float d = dot(*(device const float4 *)(xl), fla)
-                                + dot(*(device const float4 *)(xl + 4u), flb)
-                                + dot(*(device const float4 *)(xh), fha)
-                                + dot(*(device const float4 *)(xh + 4u), fhb);
-                            acc[c][r] = fma(sc, d, acc[c][r]);
-                        }
-                    }
-                }
-            }
-        } else if constexpr (MT <= 2u) {
-            float4 xa[MT], xb[MT];
+            xoffs[2] = xoff_hi;
+            xoffs[3] = xoff_hi + 4u;
+        }
+        // Two rows or fewer hold x in registers.
+        constexpr bool HOLD_X = MT <= 2u;
+        float4 xs[HOLD_X ? MT : 1u][NV];
+        if constexpr (HOLD_X) {
             #pragma unroll
             for (uint r = 0u; r < MT; r++) {
-                device const float *xr = x + xrow[r] + ulong(xoff);
-                xa[r] = *(device const float4 *)(xr);
-                xb[r] = *(device const float4 *)(xr + 4u);
+                #pragma unroll
+                for (uint v = 0u; v < NV; v++) xs[r][v] = *(device const float4 *)(x + xrow[r] + ulong(xoffs[v]));
             }
-            #pragma unroll
-            for (uint c = 0u; c < NC; c++) {
-                if (c == 0u || col0 + c < n) {
-                    float sc;
+        }
+        #pragma unroll
+        for (uint c = 0u; c < NC; c++) {
+            if (c == 0u || col0 + c < n) {
+                float sc;
+                float4 f[NV];
+                device const uchar *bp = p0 + ulong(c) * row_bytes + boff;
+                if constexpr (HALF_BLK) {
+                    bm_decode_half<KIND>(bp, boff_in, sc, f[0], f[1], f[2], f[3]);
+                } else {
                     half4 wa, wb;
-                    bm_decode8<KIND>(p0 + ulong(c) * row_bytes + boff, lane_sub, lut, sc, wa, wb);
-                    float4 fa = float4(wa);
-                    float4 fb = float4(wb);
-                    #pragma unroll
-                    for (uint r = 0u; r < MT; r++) {
-                        acc[c][r] = fma(sc, dot(xa[r], fa) + dot(xb[r], fb), acc[c][r]);
-                    }
+                    bm_decode8<KIND>(bp, lane_sub, lut, sc, wa, wb);
+                    f[0] = float4(wa);
+                    f[1] = float4(wb);
                 }
-            }
-        } else {
-            // Stream x from L1 cache to keep registers unspilled.
-            #pragma unroll
-            for (uint c = 0u; c < NC; c++) {
-                if (c == 0u || col0 + c < n) {
-                    float sc;
-                    half4 wa, wb;
-                    bm_decode8<KIND>(p0 + ulong(c) * row_bytes + boff, lane_sub, lut, sc, wa, wb);
-                    float4 fa = float4(wa);
-                    float4 fb = float4(wb);
+                #pragma unroll
+                for (uint r = 0u; r < MT; r++) {
+                    float d = 0.0f;
                     #pragma unroll
-                    for (uint r = 0u; r < MT; r++) {
-                        device const float *xr = x + xrow[r] + ulong(xoff);
-                        float4 xa = *(device const float4 *)(xr);
-                        float4 xb = *(device const float4 *)(xr + 4u);
-                        acc[c][r] = fma(sc, dot(xa, fa) + dot(xb, fb), acc[c][r]);
+                    for (uint v = 0u; v < NV; v++) {
+                        float4 xv;
+                        if constexpr (HOLD_X) xv = xs[r][v];
+                        else xv = *(device const float4 *)(x + xrow[r] + ulong(xoffs[v]));
+                        d = v == 0u ? dot(xv, f[0]) : d + dot(xv, f[v]);
                     }
+                    acc[c][r] = fma(sc, d, acc[c][r]);
                 }
             }
         }
     }
 
-    device float *dst = SPLIT_K ? (out + ulong(tg.y) * ulong(m) * ulong(n)) : out;
-    #pragma unroll
-    for (uint r = 0u; r < MT; r++) {
-        float sums[NC];
-        #pragma unroll
-        for (uint c = 0u; c < NC; c++) {
-            sums[c] = simd_sum(acc[c][r]);
-        }
-        if (lane == 0u && r0 + r < m) {
-            ulong ob = ulong(r0 + r) * ulong(n) + ulong(col0);
-            #pragma unroll
-            for (uint c = 0u; c < NC; c++) {
-                if (c == 0u || col0 + c < n) dst[ob + c] = sums[c];
-            }
-        }
-    }
+    bm_store_acc<MT, NC, SPLIT_K>(acc, out, m, n, r0, col0, lane, tg.y);
 }
 
 // Runs four 8x8 FP32 MMA steps across 32 inputs.
@@ -615,6 +676,8 @@ kernel void bm_reduce(
     device float *out [[buffer(1)]],
     constant uint &total [[buffer(2)]],
     constant uint &splits [[buffer(3)]],
+    constant uint &post [[buffer(4)]],
+    constant float &cap [[buffer(5)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     uint idx = (tg_x * BM_THREADS + tid) * 4u;
@@ -623,6 +686,11 @@ kernel void bm_reduce(
         for (uint s = 1u; s < splits; s++) {
             sum += float4(*(device const packed_float4 *)(partials + ulong(s) * ulong(total) + ulong(idx)));
         }
+        if (post != 0u) {
+            sum = float4(
+                mx4_post(sum.x, post, cap), mx4_post(sum.y, post, cap),
+                mx4_post(sum.z, post, cap), mx4_post(sum.w, post, cap));
+        }
         *(device packed_float4 *)(out + idx) = packed_float4(sum);
     } else {
         for (uint j = 0u; j < 4u && idx + j < total; j++) {
@@ -630,7 +698,7 @@ kernel void bm_reduce(
             for (uint s = 1u; s < splits; s++) {
                 sum += partials[ulong(s) * ulong(total) + ulong(idx + j)];
             }
-            out[idx + j] = sum;
+            out[idx + j] = mx4_post(sum, post, cap);
         }
     }
 }
@@ -646,9 +714,13 @@ kernel void bm_reduce(
 #define BM_DEF(NAME, KIND, MT, NC) \
 kernel void NAME(BM_ARGS) { bm_dec_body<KIND, MT, NC, false>(x, w, out, m, n, k, 1u, tg, tid, nullptr); }
 #define BM_DEF_MX(NAME, KIND, MT, NC) \
-kernel void NAME(BM_ARGS) { threadgroup half lut[256]; bm_dec_body<KIND, MT, NC, false>(x, w, out, m, n, k, 1u, tg, tid, lut); }
-#define BM_DEF_MX_SK(NAME, KIND, MT) \
-kernel void NAME(BM_ARGS_SK) { threadgroup half lut[256]; bm_dec_body<KIND, MT, 4u, true>(x, w, out, m, n, k, ks, tg, tid, lut); }
+kernel void NAME(BM_ARGS) { bm_mx_body<KIND, MT, NC, false, false>(x, w, out, m, n, k, 1u, tg, tid, nullptr); }
+#define BM_DEF_MX_SK(NAME, KIND, MT, NC) \
+kernel void NAME(BM_ARGS_SK) { bm_mx_body<KIND, MT, NC, true, false>(x, w, out, m, n, k, ks, tg, tid, nullptr); }
+#define BM_DEF_MX_LUT(NAME, KIND, MT, NC) \
+kernel void NAME(BM_ARGS) { threadgroup half lut[256]; bm_mx_body<KIND, MT, NC, false, true>(x, w, out, m, n, k, 1u, tg, tid, lut); }
+#define BM_DEF_MX_LUT_SK(NAME, KIND, MT, NC) \
+kernel void NAME(BM_ARGS_SK) { threadgroup half lut[256]; bm_mx_body<KIND, MT, NC, true, true>(x, w, out, m, n, k, ks, tg, tid, lut); }
 #define BM_DEF_MMA(NAME, KIND, MT) \
 kernel void NAME(BM_ARGS_SK) { \
     (void)m; threadgroup float xs[8][36], ws[64][36]; \
@@ -661,9 +733,27 @@ kernel void NAME(BM_ARGS_SK) { \
     HI(PRE##_m5, KIND, 5u)      HI(PRE##_m6, KIND, 6u) \
     HI(PRE##_m7, KIND, 7u)      HI(PRE##_m8, KIND, 8u)
 
-BM_FORM(bm_mxfp8, BM_MXFP8, 4u, BM_DEF_MX, BM_DEF_MX_SK)
-BM_DEF_MX_SK(bm_mxfp8_m1_sk, BM_MXFP8, 1u) BM_DEF_MX_SK(bm_mxfp8_m2_sk, BM_MXFP8, 2u)
-BM_DEF_MX_SK(bm_mxfp8_m3_sk, BM_MXFP8, 3u) BM_DEF_MX_SK(bm_mxfp8_m4_sk, BM_MXFP8, 4u)
+#define BM_MX_SET(PRE, KIND, LO, SK) \
+    LO(PRE##_m1, KIND, 1u, 4u)    LO(PRE##_m2, KIND, 2u, 4u) \
+    LO(PRE##_m3, KIND, 3u, 4u)    LO(PRE##_m4, KIND, 4u, 4u) \
+    LO(PRE##_m1_c1, KIND, 1u, 1u) LO(PRE##_m2_c1, KIND, 2u, 1u) \
+    LO(PRE##_m3_c1, KIND, 3u, 1u) LO(PRE##_m4_c1, KIND, 4u, 1u) \
+    LO(PRE##_m1_c2, KIND, 1u, 2u) LO(PRE##_m2_c2, KIND, 2u, 2u) \
+    LO(PRE##_m3_c2, KIND, 3u, 2u) LO(PRE##_m4_c2, KIND, 4u, 2u) \
+    SK(PRE##_m1_sk, KIND, 1u, 4u)    SK(PRE##_m2_sk, KIND, 2u, 4u) \
+    SK(PRE##_m3_sk, KIND, 3u, 4u)    SK(PRE##_m4_sk, KIND, 4u, 4u) \
+    SK(PRE##_m1_c1_sk, KIND, 1u, 1u) SK(PRE##_m2_c1_sk, KIND, 2u, 1u) \
+    SK(PRE##_m3_c1_sk, KIND, 3u, 1u) SK(PRE##_m4_c1_sk, KIND, 4u, 1u) \
+    SK(PRE##_m1_c2_sk, KIND, 1u, 2u) SK(PRE##_m2_c2_sk, KIND, 2u, 2u) \
+    SK(PRE##_m3_c2_sk, KIND, 3u, 2u) SK(PRE##_m4_c2_sk, KIND, 4u, 2u) \
+    SK(PRE##_m5, KIND, 5u, 2u)    SK(PRE##_m6, KIND, 6u, 2u) \
+    SK(PRE##_m7, KIND, 7u, 2u)    SK(PRE##_m8, KIND, 8u, 2u) \
+    SK(PRE##_m5_c4, KIND, 5u, 4u) SK(PRE##_m6_c4, KIND, 6u, 4u) \
+    SK(PRE##_m7_c4, KIND, 7u, 4u) SK(PRE##_m8_c4, KIND, 8u, 4u)
+
+BM_MX_SET(bm_mxfp8, BM_MXFP8, BM_DEF_MX_LUT, BM_DEF_MX_LUT_SK)
+BM_MX_SET(bm_mxint8, BM_MXINT8, BM_DEF_MX, BM_DEF_MX_SK)
+BM_MX_SET(bm_q8_0_mx, BM_Q8_0, BM_DEF_MX, BM_DEF_MX_SK)
 BM_FORM(bm_q8_0, BM_Q8_0, 4u, BM_DEF, BM_DEF_MMA)
 BM_DEF(bm_int4_g32_m1_c2, BM_INT4_G32, 1u, 2u)
 BM_FORM(bm_int4_g32, BM_INT4_G32, 8u, BM_DEF, BM_DEF_MMA)
@@ -672,6 +762,7 @@ BM_FORM(bm_q4_0, BM_Q4_0, 8u, BM_DEF, BM_DEF_MMA)
 BM_FORM(bm_rocmfp4, BM_ROCMFP4, 4u, BM_DEF, BM_DEF_MMA)
 BM_FORM(bm_rocmfp4_fast, BM_ROCMFP4_FAST, 4u, BM_DEF, BM_DEF_MMA)
 BM_FORM(bm_rocmfp2, BM_ROCMFP2, 4u, BM_DEF, BM_DEF_MMA)
+BM_FORM(bm_mxfp4, BM_MXFP4, 4u, BM_DEF, BM_DEF_MMA)
 
 #define BM_DEF_G128(NAME, MT) \
 kernel void NAME(BM_ARGS) { threadgroup half lut[256]; bm_g128_dec_body<MT>(x, w, out, m, n, k, tg, tid, lut); }

@@ -1,8 +1,7 @@
 //! Opens the ranks' connections and hands them to the engine.
 
 pub mod mentat;
-mod probe;
-mod roce;
+tessera_automod::dir!("src", private, skip = ["mentat"]);
 
 pub use probe::{LinkInfo, PeerCap, choose_sums, exchange_caps, resolve_link};
 pub use roce::{port, ports};
@@ -151,6 +150,7 @@ pub fn arx_sums(
     fabric: &Fabric,
     settings: &Settings,
     knobs: &Knobs,
+    progress: &tessera_engine::progress::Progress,
 ) -> Result<Box<dyn Sum>, Box<dyn std::error::Error>> {
     let (rank, ranks) = (met.rank(), met.ranks());
     let pinning = tessera_engine::pinning(settings);
@@ -160,7 +160,7 @@ pub fn arx_sums(
         fabric.lanes(),
         roce::describe(fabric)
     );
-    Ok(arx::open(settings.gpu(), link, knobs)?)
+    Ok(arx::open(settings.gpu(), link, knobs, progress)?)
 }
 
 /// A recipe's resident grid, its sums over `fabric`.
@@ -169,13 +169,7 @@ pub fn resident(
     fabric: &Fabric,
     settings: &Settings,
 ) -> Result<Box<dyn Grid>, Box<dyn std::error::Error>> {
-    let link = link(
-        met,
-        fabric,
-        settings,
-        (whole::regions, whole::RELAY),
-        "steps",
-    )?;
+    let link = link(met, fabric, settings, (sums::regions, sums::RELAY), "steps")?;
     Ok(whole::open(settings.gpu(), link, 1)?)
 }
 
@@ -472,10 +466,3 @@ fn open(path: &Path, rank: u32, len: usize, room: u64) -> Result<File, Error> {
     let what = format!("rank 0 did not lay out {}", path.display());
     Err(Error::Fit(what))
 }
-
-#[cfg(test)]
-mod lib_test;
-#[cfg(test)]
-mod probe_test;
-#[cfg(test)]
-mod roce_test;

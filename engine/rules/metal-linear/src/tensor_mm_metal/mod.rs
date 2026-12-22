@@ -1,31 +1,37 @@
 //! Metal 4 tensor-op (`matmul2d`) dense BF16 prefill matmul.
 
+use crate::post::Post;
 use crate::tiled_metal::matmul_node;
-use tessera_graph::{Act, Order};
-use tessera_kernel_registry::names;
+use tessera_graph::Order;
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::kernels::MapStage;
 use tessera_lower::{
     Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
     Tree,
 };
 
 const BLOCK_64X128: (usize, usize, usize) = (64, 128, 64);
+const BLOCK_64X64: (usize, usize, usize) = (64, 64, 64);
 const BLOCK_32X64: (usize, usize, usize) = (32, 64, 64);
 const THREADS: usize = 128;
-const CAST_THREADS: usize = 256;
-const CAST_ITERS: usize = 16;
+const CAST_THREADS: usize = 128;
+const CAST_MIN_ITERS: usize = 4;
+const CAST_MAX_GROUPS: usize = 256;
 const BAND: usize = 8;
 const MIN_ROWS: usize = 64;
 const MIN_N: usize = 16;
 const MIN_K: usize = 64;
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("tensor_mm_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("../dense.metal"),
+    "\n",
+    include_str!("tensor_mm_metal.metal")
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tile {
     T32x64,
+    T64x64,
     T64x128,
 }
 
@@ -33,9 +39,14 @@ impl Tile {
     fn pick(m: usize, n: usize) -> Self {
         if m >= BLOCK_64X128.0
             && n >= BLOCK_64X128.1
-            && m.div_ceil(BLOCK_64X128.0) * n.div_ceil(BLOCK_64X128.1) >= 64
+            && m.div_ceil(BLOCK_64X128.0) * n.div_ceil(BLOCK_64X128.1) >= 384
         {
             Self::T64x128
+        } else if m >= BLOCK_64X64.0
+            && n >= BLOCK_64X64.1
+            && m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1) >= 64
+        {
+            Self::T64x64
         } else {
             Self::T32x64
         }
@@ -44,81 +55,9 @@ impl Tile {
     fn block(self) -> (usize, usize, usize) {
         match self {
             Self::T32x64 => BLOCK_32X64,
+            Self::T64x64 => BLOCK_64X64,
             Self::T64x128 => BLOCK_64X128,
         }
-    }
-}
-
-/// Elementwise post-op fused into `TensorMmMetal`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Post {
-    None,
-    Tanh,
-    Sigmoid,
-    SigmoidMul,
-    TanhMul,
-    ScaleSilu(u32),
-    ScaleSigmoidScale(u32, u32),
-    SiluMul,
-    Add,
-    Mul,
-}
-
-impl Post {
-    fn from_product(product: &Product) -> Option<Self> {
-        let f32_o =
-            product.other_forms.len() == 1 && product.other_forms[0].name() == F32_FORM.name();
-        let sum0 = product.after.sum == 0;
-        use MapStage as S;
-        match (
-            product.other_forms.as_slice(),
-            product.after.stages.as_slice(),
-        ) {
-            ([], []) => Some(Self::None),
-            ([], [S::Act(Act::Tanh)]) => Some(Self::Tanh),
-            ([], [S::Act(Act::Sigmoid)]) => Some(Self::Sigmoid),
-            ([], [S::Scale(s), S::Act(Act::Silu)]) => Some(Self::ScaleSilu(s.to_bits())),
-            ([], [S::Act(Act::Silu)]) => Some(Self::ScaleSilu(1.0f32.to_bits())),
-            ([], [S::Scale(a), S::Act(Act::Sigmoid), S::Scale(b)]) => {
-                Some(Self::ScaleSigmoidScale(a.to_bits(), b.to_bits()))
-            }
-            (_, [S::Act(Act::Sigmoid), S::Mul]) if f32_o && sum0 => Some(Self::SigmoidMul),
-            (_, [S::Act(Act::Tanh), S::Mul]) if f32_o && sum0 => Some(Self::TanhMul),
-            (_, [S::Act(Act::Silu), S::Mul]) if f32_o && sum0 => Some(Self::SiluMul),
-            (_, [S::Add]) if f32_o => Some(Self::Add),
-            (_, [S::Mul]) if f32_o => Some(Self::Mul),
-            _ => None,
-        }
-    }
-
-    fn code(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::Tanh => 1,
-            Self::Sigmoid => 2,
-            Self::SigmoidMul => 3,
-            Self::TanhMul => 4,
-            Self::ScaleSilu(_) => 5,
-            Self::ScaleSigmoidScale(_, _) => 6,
-            Self::SiluMul => 7,
-            Self::Add => 8,
-            Self::Mul => 9,
-        }
-    }
-
-    fn scales(self) -> (f32, f32) {
-        match self {
-            Self::ScaleSilu(a) => (f32::from_bits(a), 1.0),
-            Self::ScaleSigmoidScale(a, b) => (f32::from_bits(a), f32::from_bits(b)),
-            _ => (1.0, 1.0),
-        }
-    }
-
-    fn has_other(self) -> bool {
-        matches!(
-            self,
-            Self::SigmoidMul | Self::TanhMul | Self::SiluMul | Self::Add | Self::Mul
-        )
     }
 }
 
@@ -154,12 +93,13 @@ struct TensorMmMetal {
     work = self.m * self.k,
     guess = GUESS,
     accepts = form.name() == "f32",
-    emits = crate::f32_only,
+    emits = tessera_linear::f32_only,
     needs = Needs { msl_bfloat: true, tensor_ops: true, ..Needs::metal(CAST_THREADS, 0) },
     order = Order::PerConfig,
     source = Source::metal(SOURCE, "tmm_cast_bf16"),
     launches = cast_launches,
     load = cast_load,
+    shared,
 )]
 struct TmmCastBf16 {
     m: usize,
@@ -167,16 +107,20 @@ struct TmmCastBf16 {
 }
 
 fn cast_groups(c: &TmmCastBf16) -> usize {
-    (c.m * c.k).div_ceil(4).div_ceil(CAST_THREADS * CAST_ITERS)
+    (c.m * c.k)
+        .div_ceil(4)
+        .div_ceil(CAST_THREADS * CAST_MIN_ITERS)
+        .clamp(1, CAST_MAX_GROUPS)
 }
 
 fn cast_load(c: &TmmCastBf16, _: usize) -> Option<Load> {
     let total = c.m * c.k;
     let groups = cast_groups(c);
+    let trips = total.div_ceil(4).div_ceil(groups * CAST_THREADS) as f64;
     let mut load = Load {
         threads: groups * CAST_THREADS,
         group: CAST_THREADS,
-        trips: CAST_ITERS as f64,
+        trips,
         reads: vec![(4 * total) as f64],
         written: (2 * total) as f64,
         flight: 512.0,
@@ -208,9 +152,16 @@ fn strides_fit(tile: Tile, m: usize, n: usize, k: usize) -> bool {
 }
 
 /// Plain Metal 4 BF16 matmul reading raw BF16 draft bytes.
-pub(crate) fn draft_raw(m: usize, n: usize, k: usize, x: Read, w: Read) -> Option<Draft> {
+pub(crate) fn draft_raw(
+    m: usize,
+    n: usize,
+    k: usize,
+    x: Read,
+    w: Read,
+    post: Post,
+) -> Option<Draft> {
     let tile = Tile::pick(m, n);
-    if !strides_fit(tile, m, n, k) {
+    if !strides_fit(tile, m, n, k) || post.has_other() {
         return None;
     }
     let product = Product {
@@ -227,7 +178,7 @@ pub(crate) fn draft_raw(m: usize, n: usize, k: usize, x: Read, w: Read) -> Optio
     };
     let kernel = TensorMmMetal {
         product,
-        post: Post::None,
+        post,
         tile,
         raw_bf16: true,
     };
@@ -235,11 +186,12 @@ pub(crate) fn draft_raw(m: usize, n: usize, k: usize, x: Read, w: Read) -> Optio
 }
 
 fn source(k: &TensorMmMetal) -> Source {
-    let pair = match k.tile {
-        Tile::T64x128 => names!(["tmm_bf16_64x128"] "" "_gate"),
-        Tile::T32x64 => names!(["tmm_bf16_32x64"] "" "_gate"),
+    let entry = match k.tile {
+        Tile::T64x128 => "tmm_bf16_64x128",
+        Tile::T64x64 => "tmm_bf16_64x64",
+        Tile::T32x64 => "tmm_bf16_32x64",
     };
-    Source::metal(SOURCE, pair[usize::from(k.post.has_other())])
+    Source::metal(SOURCE, entry)
 }
 
 fn needs() -> Needs {
@@ -282,23 +234,13 @@ fn load(t: &TensorMmMetal, _: usize) -> Option<Load> {
 fn launches(t: &TensorMmMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = t.product;
     let (bm, bn, _) = t.tile.block();
-    let (s0, s1) = t.post.scales();
     let shape = Shape::grid((m.div_ceil(bm) * n.div_ceil(bn), 1), THREADS);
-    let mut args = vec![step.read(0), step.read(1)];
-    if t.post.has_other() {
-        args.push(step.read(2));
-    }
-    args.push(step.out());
-    args.extend([m, n, k].map(Arg::count));
-    let code = t.post.code();
-    args.extend([Arg::value(&code), Arg::value(&s0), Arg::value(&s1)]);
-    vec![Launch { args, shape }]
+    t.post.launch(step, &[m, n, k], shape)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
-    let plain = product.picked.is_none() && product.near.is_none();
-    if !plain
+    if product.picked.is_some()
         || product.x_form.name() != F32_FORM.name()
         || product.out_form.name() != F32_FORM.name()
         || product.form.name() != BF16_FORM.name()
@@ -310,7 +252,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(mm) != Compute::Bf16 || !strides_fit(tile, product.m, product.n, product.k) {
         return None;
     }
-    let post = Post::from_product(&product)?;
+    let post = Post::from_product(&product, true)?;
     let (m, k, outputs) = (product.m, product.k, product.outputs());
     let mut tmm_reads = reads;
     let x_node = tmm_reads[0];

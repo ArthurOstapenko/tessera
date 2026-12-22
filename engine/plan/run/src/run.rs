@@ -6,15 +6,18 @@ use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
 use crate::{Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::{fmt, ops::Range, path::PathBuf};
-use tessera_codegen::Precision;
-use tessera_engine_settings::{Memory, Reads, progress::Progress};
+use std::{ops::Range, path::PathBuf};
+use tessera_engine_settings::{Lease, Reads, progress::Progress};
 use tessera_gpukit::Platform;
+mod budget;
+pub use budget::reserve_charge;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
+use tessera_lower::Precision;
 use tessera_lower::{Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight};
 use tessera_mem::{DType, Tensor, View, copy};
 use tessera_profile::Profile;
+pub use tessera_profile::overrides::{Outcome, Reload};
 /// State every runner keeps: a plan, its buffers and sizes.
 #[derive(Default)]
 pub struct Base {
@@ -26,12 +29,26 @@ pub struct Base {
     launches: OnceLock<Vec<OnceLock<Vec<Launch>>>>,
     /// The most bytes a plan may use. `None` checks nothing.
     pub budget: Option<u64>,
+    /// Whether the budget came from device memory.
+    pub device_memory: bool,
     /// Bytes the runner holds beside the plan's buffers.
     pub beside: u64,
-    /// Bytes reserved for other co-resident runners during sizing.
+    /// Bytes reserved for other co-resident runners at peak.
     pub reserve: u64,
+    /// Bytes actually subtracted from the budget for `reserve`.
+    pub reserve_charged: u64,
+    /// Bytes of `reserve` already resident in host RAM.
+    pub reserve_held: u64,
+    /// Bytes of `reserve` backed by a carveout lease.
+    pub reserve_attic: u64,
+    /// Peer carveout bytes already absent from `budget` when opened.
+    pub attic_open: u64,
+    /// Bytes of other live sizing runners beside this one.
+    pub live: u64,
     /// Bytes of the device stage for state snapshots.
     pub stage: u64,
+    /// Resident host-pool bytes counted on unified memory.
+    pub host_pool: u64,
     /// Whether weights past the budget may page from the host.
     pub streams: bool,
     /// Cold experts copy to VRAM ahead of their reader.
@@ -49,54 +66,13 @@ pub struct Base {
     pub state_snaps: Vec<[Vec<u8>; STATE_SNAPS]>,
     /// Sparse host-backed landmark snapshots keyed by `(slot, snap_id)`.
     pub host_snaps: HashMap<(u32, u32), Vec<u8>>,
+    /// Count of cold lower, alloc, compile, and capture events.
+    pub cold_events: u64,
+    /// Shared live reservation slot, absent on passive sizers.
+    lease: Option<Lease>,
 }
-/// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
-pub const STATE_SNAPS: usize = 4;
-/// Bytes of one slot's recurrent state, staged for host snapshots.
-pub fn stage_bytes(plan: &Plan) -> usize {
-    recurrent_slices(plan, 0).1
-}
-/// Byte slices of `slot`'s recurrent kept buffers and total bytes.
-pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
-    let (mut slices, mut total) = (Vec::new(), 0usize);
-    for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
-        if info.context == 1 && slot < info.slots {
-            let off = s.form.offset(slot as usize * info.width as usize);
-            let len = s.form.bytes(info.width as usize);
-            if len > 0 {
-                slices.push((s, off, len));
-                total += len;
-            }
-        }
-    }
-    (slices, total)
-}
+pub use crate::held::{STATE_SNAPS, recurrent_slices, stage_bytes};
 impl Base {
-    /// Empty, with the plan budget `memory` gives on `platform`.
-    pub fn new(memory: Memory, platform: &Platform) -> Self {
-        // Discrete GPUs keep a tenth spare.
-        let budget = match memory {
-            Memory::Off => None,
-            Memory::Bytes(bytes) => Some(bytes),
-            Memory::Device if platform.memory == 0 => None,
-            Memory::Device if platform.integrated => Some(platform.memory),
-            Memory::Device => Some(platform.memory - platform.memory / 10),
-        };
-        Self {
-            budget,
-            ..Self::default()
-        }
-    }
-    /// Extends a device-derived budget with external carveout bytes.
-    pub fn extend_budget(&mut self, extra: u64) {
-        if let Some(budget) = &mut self.budget {
-            *budget = budget.saturating_add(extra);
-        }
-    }
-    /// Memory budget in bytes, if bounded.
-    pub fn budget(&self) -> Option<u64> {
-        self.budget
-    }
     /// Budget bytes in use: the plan and the expert cache.
     pub fn planned(&self) -> u64 {
         let buffers: u64 = self.plan.buffers.iter().map(|b| *b as u64).sum();
@@ -140,23 +116,33 @@ impl Base {
     }
     /// Validates staging `plan` against budget before mutating buffers.
     pub fn validate_stage(&self, plan: &Plan) -> Result<(), Error> {
-        let split = self.held.split_var_weights(plan, true);
-        let base = self.held.split_var_weights(&self.plan, true);
-        let extra = self.beside + self.stage;
+        self.check_stage(plan, 0, false)
+    }
+    /// Atomically checks and reserves staging `plan` with `extra` bytes.
+    pub fn reserve_stage(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
+        self.check_stage(plan, extra, true)
+    }
+    fn check_stage(&self, plan: &Plan, extra: u64, reserve: bool) -> Result<(), Error> {
+        let (split, base) = (
+            self.held.split_var_weights(plan, true),
+            self.held.split_var_weights(&self.plan, true),
+        );
+        let beside = self.beside + self.stage + extra;
         let held = self.held.total() + self.held.pending_var_bytes() + self.held.stage_delta(plan);
-        let planned = held.max(crate::sizer::reused_plan_bytes(&base, &split)) + extra;
-        let raw = split.buffers.iter().map(|b| *b as u64).sum::<u64>() + extra;
-        self.check_budget(&split, planned.max(raw))
+        let planned = held.max(crate::sizer::reused_plan_bytes(&base, &split)) + beside;
+        let peak = planned.max(split.buffers.iter().map(|b| *b as u64).sum::<u64>() + beside);
+        match reserve {
+            true if split.zoned() => Err(Error::Zones),
+            true => self.try_reserve(peak),
+            false => self.check_budget(&split, peak),
+        }
     }
     /// Checks `plan`'s zone and `planned` bytes against `self.budget`.
     pub fn check_budget(&self, plan: &Plan, planned: u64) -> Result<(), Error> {
         if plan.zoned() {
             return Err(Error::Zones);
         }
-        match self.budget {
-            Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
-            _ => Ok(()),
-        }
+        self.over_budget(planned).map_or(Ok(()), Err)
     }
     /// Checks `plan`'s zone and memory budget with `extra` bytes.
     pub fn validate(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
@@ -174,18 +160,16 @@ impl Base {
     }
     /// Syncs active plan buffer sizes for matching variable weight slots.
     pub fn sync_var_plan(&mut self, weight: u32, slot_bytes: usize, need: usize) {
-        let bufs: Vec<usize> = self
-            .plan
-            .weights
-            .iter()
-            .filter(|l| {
-                l.weight == weight
-                    && l.part.is_none()
-                    && l.bytes() == slot_bytes
-                    && crate::held::is_var_weight(l.slot.form.name())
-            })
-            .map(|l| l.slot.buffer as usize)
-            .collect();
+        let mut bufs = Vec::new();
+        for l in &self.plan.weights {
+            if l.weight == weight
+                && l.part.is_none()
+                && l.bytes() == slot_bytes
+                && crate::held::is_var_weight(l.slot.form.name())
+            {
+                bufs.push(l.slot.buffer as usize);
+            }
+        }
         if bufs
             .iter()
             .any(|&b| self.plan.buffers.get(b).is_some_and(|&c| c != need))
@@ -289,36 +273,19 @@ pub fn line(count: usize) -> (usize, usize) {
     let threads = count.clamp(1, 256);
     (count.div_ceil(threads), threads)
 }
-/// The effect of a kernel file's last change.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Outcome {
-    /// Its kernel runs in place of the planned one.
-    Loaded,
-    /// The planned kernel runs again.
-    Planned,
-    /// It did not compile. The kernel before it still runs.
-    Failed(String),
-}
-/// A kernel file whose change altered what runs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reload {
-    pub path: PathBuf,
-    pub outcome: Outcome,
-}
-impl fmt::Display for Reload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let path = self.path.display();
-        match &self.outcome {
-            Outcome::Loaded => write!(f, "{path}: loaded"),
-            Outcome::Planned => write!(f, "{path}: planned kernel"),
-            Outcome::Failed(why) => write!(f, "{path}: {why}"),
-        }
-    }
-}
 /// A plan with its buffers allocated and kernels compiled.
 pub trait Run {
     fn base(&self) -> &Base;
     fn base_mut(&mut self) -> &mut Base;
+    /// Bytes of held buffers backed by a carveout lease.
+    fn attic_bytes(&self) -> u64 {
+        0
+    }
+    /// Checks whether `plan` fits this runner's memory budget.
+    fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {
+        let base = self.base();
+        base.validate(plan, base.beside + base.stage)
+    }
     fn plan(&self) -> &Plan {
         &self.base().plan
     }
@@ -331,6 +298,10 @@ pub trait Run {
     /// Paged kept-slot metadata for `page` on this runner's plan.
     fn kept_page_meta(&self, page: usize) -> Option<Vec<(u32, u32, usize, &'static str)>> {
         Held::kept_page_meta(self.plan(), page)
+    }
+    /// Recurrent kept-slot metadata when all kept slots are copyable.
+    fn kept_state_meta(&self, page: usize) -> Option<Vec<(u32, u32, usize, &'static str)>> {
+        Held::kept_state_meta(self.plan(), page)
     }
     /// Downloads `p` physical KV pages packed into `dst`.
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
@@ -525,6 +496,46 @@ pub trait Run {
         let snaps = &mut self.base_mut().host_snaps;
         snaps.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
+    /// Copies `slot`'s recurrent state (`snap` or live GPU) into `dst`.
+    fn download_state(
+        &mut self,
+        slot: u32,
+        snap: Option<u32>,
+        dst: &mut [u8],
+    ) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (slices, total) = recurrent_slices(self.plan(), slot);
+        if total == 0 || dst.len() != total {
+            return Ok(false);
+        }
+        if let Some(id) = snap {
+            let Some(buf) = self.base().snap(slot, id).filter(|b| b.len() == total) else {
+                return Ok(false);
+            };
+            dst.copy_from_slice(buf);
+            return Ok(true);
+        }
+        let mut at = 0;
+        for (s, off, len) in slices {
+            self.held().download(s, off, &mut dst[at..at + len])?;
+            at += len;
+        }
+        Ok(true)
+    }
+    /// Uploads recurrent state `src` into `slot`'s kept buffers.
+    fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (slices, total) = recurrent_slices(self.plan(), slot);
+        if total == 0 || src.len() != total {
+            return Ok(false);
+        }
+        let mut at = 0;
+        for (s, off, len) in slices {
+            self.held_mut().upload_at(s, off, &src[at..at + len])?;
+            at += len;
+        }
+        Ok(true)
+    }
     /// Copies transient `(buffer, offset, bytes)` spans into a stash.
     fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         Ok(None)
@@ -549,6 +560,21 @@ pub trait Run {
     /// Trims caches across ranks when unified memory is tight.
     fn check_memory_pressure(&mut self, _p: usize, _s: usize) -> Result<CacheTrim, Error> {
         Ok(CacheTrim::None)
+    }
+    /// Charges host-pool bytes against the budget on unified memory.
+    fn set_host_pool(&mut self, bytes: u64) -> Result<(), Error> {
+        let p = self.platform();
+        let charge = if p.integrated || p.backend == "host" {
+            bytes
+        } else {
+            0
+        };
+        let attic = self.attic_bytes();
+        self.base_mut().set_host_pool_net(charge, attic)
+    }
+    /// Marks weights loaded so sizing clears the load copy.
+    fn mark_weights_loaded(&mut self) {
+        self.held_mut().mark_weights_loaded();
     }
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
@@ -589,6 +615,15 @@ pub trait Run {
     /// Queues these steps in order without waiting when supported.
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.submit(steps)
+    }
+    /// Finishes a forward pass after an external step.
+    fn settle_forward(
+        &mut self,
+        _maintain: bool,
+        _restore_ring: bool,
+        _sum: Option<&mut (dyn crate::rank::Sum + 'static)>,
+    ) -> Result<(), Error> {
+        Ok(())
     }
     /// Whether this runner supports side-lane overlap events.
     fn supports_overlap(&self) -> bool {
@@ -674,6 +709,15 @@ pub trait Run {
         if let Some(p) = base.profile.as_mut() {
             p.step(&base.plan.steps[i], seconds);
         }
+    }
+    /// Monotonic count of cold lower, alloc, compile, and capture events.
+    fn cold_events(&self) -> u64 {
+        self.base().cold_events
+    }
+    /// Records one cold lower, alloc, compile, or capture event.
+    fn note_cold_event(&mut self) {
+        let c = &mut self.base_mut().cold_events;
+        *c = c.wrapping_add(1);
     }
     /// Runs one step `times` over. Returns seconds per run.
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error>;
@@ -780,7 +824,8 @@ pub trait Run {
             for l in &loaded {
                 let slot = l.slot;
                 let same = slot.form.name() == form.name();
-                if !same && !crate::weights::can_pack_slot(slot) {
+                let planar = crate::weights::is_mxfp4p_upload(*form, slot);
+                if !same && !planar && !crate::weights::can_pack_slot(slot) {
                     let (form, into) = (form.name(), slot.form.name());
                     return Err(Error::WeightInto { weight, form, into });
                 }
@@ -797,6 +842,10 @@ pub trait Run {
                 let slot = l.slot;
                 if slot.form.name() == form.name() {
                     self.upload_weight(weight, slot, slice_bytes)?;
+                    continue;
+                }
+                if crate::weights::is_mxfp4p_upload(*form, slot) {
+                    crate::weights::upload_mxfp4p(self, weight, slot, slice_bytes)?;
                     continue;
                 }
                 if crate::held::is_var_weight(slot.form.name()) {

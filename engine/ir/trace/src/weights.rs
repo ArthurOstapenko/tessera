@@ -163,6 +163,94 @@ impl Weights for Embed {
     }
 }
 
+/// Field `name` under `path`, declared with `shape`.
+pub fn part<T: Weights>(m: &Model, path: &mut Vec<PathSeg>, name: &str, shape: &[DimExpr]) -> T {
+    path.push(PathSeg::Field(name.into()));
+    let value = T::declare(m, path, shape);
+    path.pop();
+    value
+}
+
+/// A matrix between two rotations.
+pub struct Rotated {
+    pub w: Linear,
+    pub suh: Vector,
+    pub svh: Vector,
+}
+
+impl Rotated {
+    /// Declares root `suh`, `w`, and `svh` in that weight order.
+    pub fn declare_turned(m: &Model, inp: impl Into<DimExpr>, out: impl Into<DimExpr>) -> Self {
+        let (inp, out) = (inp.into(), out.into());
+        let mut path = Vec::new();
+        Self {
+            suh: part(m, &mut path, "suh", std::slice::from_ref(&inp)),
+            w: part(m, &mut path, "w", &[inp, out.clone()]),
+            svh: part(m, &mut path, "svh", &[out]),
+        }
+    }
+}
+
+impl Weights for Rotated {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
+        Self {
+            w: part(m, path, "w", shape),
+            suh: part(m, path, "suh", &shape[..1]),
+            svh: part(m, path, "svh", &shape[1..]),
+        }
+    }
+}
+
+/// Hyper-connection projection parameterized by `[in_dim, out_dim, scale_dim]`.
+pub struct HyperWeights {
+    pub fn_w: Linear,
+    pub base: Vector,
+    pub scale: Vector,
+}
+
+impl Weights for HyperWeights {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
+        Self {
+            fn_w: part(m, path, "fn_w", &[shape[0].clone(), shape[1].clone()]),
+            base: part(m, path, "base", &[shape[1].clone()]),
+            scale: part(m, path, "scale", &[shape[2].clone()]),
+        }
+    }
+}
+
+/// Gate, up, and down projections for a gated MLP.
+pub struct Gated<T = Linear> {
+    pub gate: T,
+    pub up: T,
+    pub down: T,
+}
+
+impl<T: Weights> Gated<T> {
+    /// Declares `gate` and `up` with `wide`, and `down` with `narrow`.
+    pub fn declare_parts(
+        m: &Model,
+        path: &mut Vec<PathSeg>,
+        wide: &[DimExpr],
+        narrow: &[DimExpr],
+    ) -> Self {
+        Self {
+            gate: part(m, path, "gate", wide),
+            up: part(m, path, "up", wide),
+            down: part(m, path, "down", narrow),
+        }
+    }
+}
+
+impl<T: Weights> Weights for Gated<T> {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
+        let [inp, inner]: [DimExpr; 2] = match shape {
+            [] => [DimName::Hidden.into(), DimName::Ffn.into()],
+            [inp, inner] => [inp.clone(), inner.clone()],
+            _ => panic!("{path:?}: Gated expects empty shape or [in, inner]"),
+        };
+        Self::declare_parts(m, path, &[inp.clone(), inner.clone()], &[inner, inp])
+    }
+}
 /// The first `#[shape]` entry is a fixed count, like `Layers`.
 impl<T: Weights> Weights for Vec<T> {
     fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {

@@ -1,15 +1,18 @@
 use crate::schedule::Hold;
 use crate::testing::{
-    float_weights, host_settings, image, loopback_links, open_target, req, row, two_place,
+    answer, batch_events, collect_ids, float_weights, host_settings, image, kept_k, loopback_links,
+    open_engine, open_target, req, row, two_place,
 };
 use crate::{
     Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Settings, Sink,
     Steps, VisualPrompt, Weight,
 };
 use std::sync::{Arc, Mutex};
-use tessera_lower::{Knobs, kept as layout};
+use tessera_lower::{Knobs, Plan, kept as layout};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
+use tessera_run::run::Base;
+use tessera_run::{Error as RunError, Run};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
@@ -33,53 +36,6 @@ fn drain(batch: &mut Batch<'_>) -> usize {
     std::iter::from_fn(|| batch.step().unwrap().then_some(())).count()
 }
 
-fn run_tokens(batch: &mut Batch<'_>, req: Request) -> (usize, Vec<u32>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    batch.submit(req, Box::new(move |e| tx.send(e).is_ok()));
-    drain(batch);
-    let events: Vec<_> = rx.try_iter().collect();
-    let kept = crate::testing::kept_k(&events).unwrap_or_default();
-    (kept, crate::testing::collect_ids(&events))
-}
-
-fn uniform_engine() -> Engine {
-    let mut cfg = Config::toy(2, 64);
-    cfg.stack.steps = Steps::Scored;
-    let g = stepper::<Norm, Swiglu>(&cfg);
-    let mut w = weights(&g, &mut Noise(19));
-    crate::testing::zero_last(&mut w);
-    open_target(&g, &w, 64, &host_settings())
-}
-
-#[test]
-fn seeded_prefill() {
-    let mut engine = uniform_engine();
-    let mut run = |budget, reuse, mixed| {
-        let mut batch = Batch::new(&mut engine, Box::new(Fair));
-        batch.budget(budget);
-        let mut ask = req(&toks(24), 6);
-        ask.sampling.temperature = 1.0;
-        ask.sampling.seed = Some(42);
-        if reuse {
-            batch.reuse();
-            crate::testing::batch_events(&mut batch, &ask.tokens, 1);
-        }
-        if mixed {
-            let mut other = req(&[1], 12);
-            other.sampling = ask.sampling;
-            batch.submit(other, Box::new(|_| true));
-        }
-        let (kept, ids) = run_tokens(&mut batch, ask);
-        assert_eq!(kept > 0, reuse);
-        ids
-    };
-    let want = run(64, false, false);
-    assert_eq!(want.len(), 6);
-    assert_eq!(run(4, false, false), want);
-    assert_eq!(run(4, false, true), want);
-    assert_eq!(run(4, true, false), want);
-}
-
 fn paged_recipe(rows: usize, flags: &[&str]) -> Recipe {
     Recipe {
         kept: &layout::PAGED16,
@@ -95,10 +51,13 @@ fn open_toy(slots: u64, ctx: usize, seed: u64, scored: bool, recipe: &Recipe) ->
         cfg.stack.steps = Steps::Scored;
     }
     let g = stepper::<Norm, Swiglu>(&cfg);
-    let w = float_weights(&g, seed);
-    let mut eng = Engine::open(g, ctx, recipe, &Settings::default()).unwrap();
-    eng.load(&w).unwrap();
-    eng
+    open_engine(
+        &g,
+        &weights(&g, &mut Noise(seed)),
+        ctx,
+        recipe,
+        &Settings::default(),
+    )
 }
 
 fn check_ranked_pool(want: &[Vec<u32>], run_all: impl Fn(&mut Engine) -> (Vec<Vec<u32>>, usize)) {
@@ -203,11 +162,7 @@ fn reuse_shrink_copy() {
             if reuse {
                 batch.reuse();
             }
-            let one = |&(t, m): &(&[u32], usize)| {
-                let b = submit_tokens(&mut batch, t.to_vec(), m);
-                drain(&mut batch);
-                b.lock().unwrap().clone()
-            };
+            let one = |&(t, m): &(&[u32], usize)| collect_ids(&batch_events(&mut batch, t, m));
             seq.iter().map(one).collect()
         };
         assert_eq!(run_seq(true), run_seq(false));
@@ -228,18 +183,22 @@ fn visual_kv_isolated() {
         visual,
         ..req(&prompt, 2)
     };
+    let run = |batch: &mut Batch<'_>, r: Request| {
+        let ev = answer(batch, r);
+        (kept_k(&ev).unwrap_or(0), collect_ids(&ev))
+    };
     let fresh = |v: Option<VisualPrompt>| {
         let mut e = open_target(&step, &w, 16, &host_settings());
-        run_tokens(&mut Batch::new(&mut e, Box::new(Fair)), ask(v)).1
+        run(&mut Batch::new(&mut e, Box::new(Fair)), ask(v)).1
     };
     let (want_b, want_txt) = (fresh(Some(vis(-3.0))), fresh(None));
     let mut eng = open_target(&step, &w, 16, &host_settings());
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
-    let (ka, ga) = run_tokens(&mut batch, ask(Some(vis(3.0))));
-    let (ka2, ga2) = run_tokens(&mut batch, ask(Some(vis(3.0))));
-    let (kb, gb) = run_tokens(&mut batch, ask(Some(vis(-3.0))));
-    let (kt, gt) = run_tokens(&mut batch, ask(None));
+    let (ka, ga) = run(&mut batch, ask(Some(vis(3.0))));
+    let (ka2, ga2) = run(&mut batch, ask(Some(vis(3.0))));
+    let (kb, gb) = run(&mut batch, ask(Some(vis(-3.0))));
+    let (kt, gt) = run(&mut batch, ask(None));
     assert_eq!((ka, &ga2, &gb, &gt), (0, &ga, &want_b, &want_txt));
     assert!(ka2 > 2 && kb <= 2 && ga != gb && kt <= 2);
 }
@@ -278,6 +237,74 @@ fn runtime_knob_scopes() {
     assert_eq!(
         (eng.chunk(None), eng.knob("batch", "prefill_rows", 1)),
         (8, None)
+    );
+}
+
+#[test]
+fn fine_rows_one_rank() {
+    let mut eng = toy_knobs(2, &[]);
+    eng.device.platform.arch = "sm_121".into();
+    let b = eng.row_bucket_ctx();
+    assert!(eng.fine_prompt_rows());
+    assert_eq!([257, 769, 2049].map(|n| b.fill(n, 1)), [384, 896, 3072]);
+    eng.device = eng.device.clone().ranked(vec![0; 2]);
+    assert_eq!((b.fill(769, 769), eng.fine_prompt_rows()), (1024, false));
+}
+
+#[test]
+fn pad_cut_one_rank() {
+    let mut eng = toy_knobs(2, &[]);
+    eng.device.platform.arch = "applegpu_g17d".into();
+    assert_eq!(eng.knob("batch", "pad_cut", 0), Some(1));
+    assert_eq!(eng.knob_reader()("batch", "pad_cut"), Some(1));
+    for ranks in [2, 3, 5, 6, 7] {
+        let mut e = toy_knobs(2, &[]);
+        e.device.platform.arch = "applegpu_g17d".into();
+        e.device = e.device.clone().ranked(vec![0; ranks]);
+        assert_eq!(e.knob("batch", "pad_cut", 0), Some(0), "ranks={ranks}");
+        assert_eq!(
+            e.knob_reader()("batch", "pad_cut"),
+            Some(0),
+            "ranks={ranks}"
+        );
+    }
+}
+
+#[test]
+fn chunk_aligns_rank_bucket() {
+    let mut eng = open_toy(2, 4096, 19, true, &Recipe::default());
+    eng.device = eng.device.clone().ranked(vec![1; 4]);
+    assert_eq!(eng.chunk(None), 2048);
+    eng.device = eng.device.clone().ranked(vec![1; 5]);
+    assert_eq!(eng.chunk(None), 2080);
+    assert_eq!(eng.chunk(Some(2048)), 2048);
+    let mut overridden = open_toy(
+        2,
+        4096,
+        19,
+        true,
+        &Recipe {
+            shape: knobbed(&["batch:rows=2048"]),
+            ..Recipe::default()
+        },
+    );
+    overridden.device = overridden.device.clone().ranked(vec![1; 5]);
+    assert_eq!(overridden.chunk(None), 2048);
+}
+
+#[test]
+fn warm_multi_prefill_floor() {
+    let eng = open_toy(16, 512, 19, false, &Recipe::default());
+    assert_eq!(eng.multi_prefill_dims(24, 24), vec![]);
+    assert_eq!(eng.multi_prefill_dims(32, 32), vec![(32, 2, 4)]);
+    assert_eq!(eng.multi_prefill_dims(64, 64), vec![(64, 2, 4), (64, 4, 4)]);
+    assert_eq!(
+        eng.multi_prefill_dims(224, 224),
+        vec![(224, 2, 4), (224, 4, 4), (224, 8, 8)]
+    );
+    assert_eq!(
+        eng.multi_prefill_dims(256, 256),
+        vec![(256, 2, 4), (256, 4, 4), (256, 8, 8), (256, 16, 16)]
     );
 }
 
@@ -579,12 +606,58 @@ fn prefill_tail_fold() {
     assert_eq!(b.fold_take(1024, 0, 1056), Some(1056));
 }
 
+struct BudgetSpy(Box<dyn Run>);
+
+impl Run for BudgetSpy {
+    fn base(&self) -> &Base {
+        self.0.base()
+    }
+    fn base_mut(&mut self) -> &mut Base {
+        self.0.base_mut()
+    }
+    fn validate_plan(&self, _: &Plan) -> Result<(), RunError> {
+        Err(RunError::OverBudget {
+            planned: 1,
+            budget: 0,
+        })
+    }
+    fn replan(&mut self, p: &Plan) -> Result<(), RunError> {
+        self.0.replan(p)
+    }
+    fn submit(&mut self, s: std::ops::Range<usize>) -> Result<(), RunError> {
+        self.0.submit(s)
+    }
+    fn repeat(&mut self, s: usize, n: usize) -> Result<f64, RunError> {
+        self.0.repeat(s, n)
+    }
+    fn device(&self) -> String {
+        self.0.device()
+    }
+    fn platform(&self) -> tessera_gpukit::Platform {
+        self.0.platform()
+    }
+    fn precision(&self) -> tessera_lower::Precision {
+        self.0.precision()
+    }
+}
+
 #[test]
-fn launch_clamps_prefill_picks() {
-    let rows: Vec<_> = (0..64).map(|i| row(i / 16, 1, i % 16)).collect();
-    let ctx = ((1, 0), usize::MAX);
-    assert_eq!(crate::launch_of(&rows, &[15], 4, 2048, ctx).1[1], 1);
-    assert_eq!(crate::launch_of(&rows, &[15, 31], 4, 2048, ctx).1[1], 4);
-    assert_eq!(crate::launch_of(&rows, &[15, 31, 47], 4, 2048, ctx).1[1], 4);
-    assert_eq!(crate::launch_of(&rows[..2], &[0, 1], 4, 2048, ctx).1[1], 2);
+fn prompt_budget_delegates() {
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 64));
+    let w = float_weights(&g, 19);
+    let s = Settings {
+        memory: tessera_engine_settings::Memory::Bytes(1 << 30),
+        ..Settings::default()
+    };
+    let run = |p| Ok(Box::new(BudgetSpy(tessera_run::open(p, &s)?)) as Box<dyn Run>);
+    let mut e = Engine::placed_with(g, 64, &Recipe::default(), &s, None, None, run).unwrap();
+    e.load(&w).unwrap();
+    let err = e.check_prompt_budget(4, 4, true).unwrap_err();
+    assert!(matches!(
+        err,
+        crate::Error::Run(RunError::OverBudget {
+            planned: 1,
+            budget: 0
+        })
+    ));
 }

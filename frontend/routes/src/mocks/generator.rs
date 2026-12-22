@@ -9,6 +9,8 @@ pub struct MockGenerator {
     pub asked: Mutex<Option<Params>>,
     /// The prompt of the last answer.
     pub prompt: Mutex<Vec<u32>>,
+    /// The decoded images of the last visual answer.
+    pub images: Mutex<Vec<Vec<u8>>>,
     /// Custom output chunks, with the last sent in `Done`.
     pub pieces: Vec<String>,
     /// Optional vision tower name for `/v1/models` card tests.
@@ -39,11 +41,12 @@ impl Generator for MockGenerator {
     fn prepare_visual(
         &self,
         prompt: Vec<u32>,
-        _images: &[Vec<u8>],
+        images: &[Vec<u8>],
     ) -> Result<(Vec<u32>, tessera_engine::VisualPrompt), Error> {
         if self.vision_model.is_none() {
             return Err("this model has no vision tower".into());
         }
+        *self.images.lock().unwrap() = images.to_vec();
         Ok((prompt, tessera_engine::VisualPrompt::default()))
     }
     fn generate_visual(

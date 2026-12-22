@@ -2,16 +2,17 @@
 
 use tessera_kernels as _;
 
-use tessera_graph::DimName::{Hidden, Rows, Seqs};
-use tessera_graph::{DType, Dim, Graph, TensorType};
-use tessera_interp::{Tensor, run};
+use tessera_graph::DimName::{Heads, Hidden, Rows, Seqs};
+use tessera_graph::{Dim, Graph};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Site, lower};
-use tessera_rule_cases::testing::{cuda_gpu, gap};
-use tessera_run_device::testing::runs;
+use tessera_rule_cases::testing::cuda_gpu;
 use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill};
-use tessera_trace::{Act, EntryKind, Model, Norm, Port, Role, Weights, declare};
+use tessera_trace::{Act, EntryKind, Model, Norm, Role, Vector, Weights, declare};
+
+mod common;
 
 #[derive(Weights)]
 struct NormWeight {
@@ -26,26 +27,19 @@ fn gpu_device() -> Device {
 
 /// Residual add and RMS norm graph with optional live residual.
 fn res_norm_graph(width: u64, weighted: bool, add3: bool, save_sum: bool) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
+    let m = Model::new(vec![Dim::bounded(Rows, 2048), Dim::fixed(Hidden, width)]);
     let nw: NormWeight = declare(&m);
-    let [x, a, b] = m.entry(
-        EntryKind::Forward,
-        [
-            floats([Rows, Hidden]),
-            floats([Rows, Hidden]),
-            floats([Rows, Hidden]),
-        ],
-    );
+    let p = || floats([Rows, Hidden]);
+    let [x, a, b] = m.entry(EntryKind::Forward, [p(), p(), p()]);
     let h = if add3 { x.add(&a.add(&b)) } else { x.add(&a) };
     let normed = if weighted {
         h.rms_norm(&nw.w, 1e-5)
     } else {
         h.rms(1e-5)
     };
-    if save_sum {
-        m.finish([(Role::Logits, &normed), (Role::Logits, &h)])
-    } else {
-        m.finish([(Role::Logits, &normed)])
+    match save_sum {
+        true => m.finish([(Role::Logits, &normed), (Role::Logits, &h)]),
+        false => m.finish([(Role::Logits, &normed)]),
     }
 }
 
@@ -59,23 +53,12 @@ fn assert_parity(
 ) {
     let sizes = [(Rows, rows)];
     let mut noise = Noise(42);
-    let weights: Vec<Tensor> = g
-        .weights
-        .iter()
-        .map(|w| fill(g, &w.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let inputs: Vec<Tensor> = g.entries[0]
-        .inputs
-        .iter()
-        .map(|p| fill(g, &p.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let want = run(g, &weights, 0, &inputs).unwrap();
+    let fill_w = |w: &tessera_graph::Weight| fill(g, &w.ty, &sizes, &mut noise).unwrap();
+    let weights: Vec<Tensor> = g.weights.iter().map(fill_w).collect();
+    let inputs = common::inputs(g, &sizes, &mut noise);
     let plan = lower(g, 0, &sizes, device).unwrap();
     check_plan(&plan);
-    for settings in runs() {
-        let diff = gap(plan.clone(), &settings, &weights, &inputs, &want);
-        assert!(diff < tol, "off by {diff:e} (tol {tol:e})");
-    }
+    common::parity(g, &weights, &inputs, tol, "", |_| plan.clone());
 }
 
 /// Parity of one `kernel` step with `also` extra outputs.
@@ -176,14 +159,7 @@ fn cached_lane_norm_parity() {
         one_step(&g, rows, want, 0);
     }
     // Fused add_rms_norm still beats map + cached block_norm at 2048 rows.
-    let m = Model::new(vec![Dim::bounded(Rows, 2048), Dim::fixed(Hidden, 6144)]);
-    let nw: NormWeight = declare(&m);
-    let [x, a] = m.entry(
-        EntryKind::Forward,
-        [floats([Rows, Hidden]), floats([Rows, Hidden])],
-    );
-    let h = x.add(&a);
-    let g = m.finish([(Role::Logits, &h.rms_norm(&nw.w, 1e-5)), (Role::Logits, &h)]);
+    let g = res_norm_graph(6144, true, false, true);
     let plan = lower(&g, 0, &[(Rows, 2048)], &gpu_device()).unwrap();
     assert_eq!(plan.steps.len(), 1);
     assert_eq!(plan.steps[0].kernel.name(), "block_add_norm_save");
@@ -192,65 +168,58 @@ fn cached_lane_norm_parity() {
 #[test]
 fn plus_one_rms_parity() {
     #[derive(Weights)]
-    struct PlusOneWeight {
+    struct FlatW {
         #[shape(Hidden)]
-        w: tessera_trace::Vector,
+        w: Vector,
     }
-    // Fused (1 + w) RMS norm.
-    for (width, rows, want) in [(128, 8, "lane_norm1"), (1536, 4, "block_norm1")] {
-        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
-        let nw: PlusOneWeight = declare(&m);
-        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
-        let r = x.rms(1e-5);
-        let g = m.finish([(Role::Logits, &r.add(&r.mul_vector(&nw.w)))]);
-        one_step(&g, rows, want, 0);
-    }
-    // Fused residual add and (1 + w) RMS norm.
-    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 1536)]);
-    let nw: PlusOneWeight = declare(&m);
-    let [x, a] = m.entry(
-        EntryKind::Forward,
-        [floats([Rows, Hidden]), floats([Rows, Hidden])],
-    );
-    let h = x.add(&a);
-    let r = h.rms(1e-5);
-    let g = m.finish([
-        (Role::Logits, &r.add(&r.mul_vector(&nw.w))),
-        (Role::Logits, &h),
-    ]);
-    one_step(&g, 4, "block_add_norm1_save", 1);
-    // Grouped reshaped (1 + w) RMS norm, standalone and fused add.
-    use tessera_graph::DimName::Heads;
     #[derive(Weights)]
-    struct GroupedWeight {
+    struct GroupW {
         #[shape(Heads * Hidden)]
-        w: tessera_trace::Vector,
+        w: Vector,
     }
-    let grp_port = || floats([Rows, Heads, Hidden]);
-    let m = Model::new(vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(Heads, 4),
-        Dim::fixed(Hidden, 128),
-    ]);
-    let gw: GroupedWeight = declare(&m);
-    let [x] = m.entry(EntryKind::Forward, [grp_port()]);
-    let r = x.rms(1e-5).reshape(vec![Rows.into(), Heads * Hidden]);
-    let g = m.finish([(Role::Logits, &r.add(&r.mul_vector(&gw.w)))]);
-    one_step(&g, 4, "lane_norm1", 0);
-    let m = Model::new(vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(Heads, 4),
-        Dim::fixed(Hidden, 1536),
-    ]);
-    let gw: GroupedWeight = declare(&m);
-    let [x, a] = m.entry(EntryKind::Forward, [grp_port(), grp_port()]);
-    let h = x.add(&a);
-    let r = h.rms(1e-5).reshape(vec![Rows.into(), Heads * Hidden]);
-    let g = m.finish([
-        (Role::Logits, &r.add(&r.mul_vector(&gw.w))),
-        (Role::Logits, &h),
-    ]);
-    one_step(&g, 2, "block_add_norm1_save", 1);
+    let run = |grouped: bool, width: u64, add: bool, rows: u64, want: &str| {
+        let mut dims = vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)];
+        if grouped {
+            dims.insert(1, Dim::fixed(Heads, 4));
+        }
+        let m = Model::new(dims);
+        let w = if grouped {
+            declare::<GroupW>(&m).w
+        } else {
+            declare::<FlatW>(&m).w
+        };
+        let p = || {
+            if grouped {
+                floats([Rows, Heads, Hidden])
+            } else {
+                floats([Rows, Hidden])
+            }
+        };
+        let (h, save) = if add {
+            let [x, a] = m.entry(EntryKind::Forward, [p(), p()]);
+            (x.add(&a), true)
+        } else {
+            let [x] = m.entry(EntryKind::Forward, [p()]);
+            (x, false)
+        };
+        let r = if grouped {
+            h.rms(1e-5).reshape(vec![Rows.into(), Heads * Hidden])
+        } else {
+            h.rms(1e-5)
+        };
+        let out = r.add(&r.mul_vector(&w));
+        let g = if save {
+            m.finish([(Role::Logits, &out), (Role::Logits, &h)])
+        } else {
+            m.finish([(Role::Logits, &out)])
+        };
+        one_step(&g, rows, want, usize::from(save));
+    };
+    run(false, 128, false, 8, "lane_norm1");
+    run(false, 1536, false, 4, "block_norm1");
+    run(false, 1536, true, 4, "block_add_norm1_save");
+    run(true, 128, false, 4, "lane_norm1");
+    run(true, 1536, true, 2, "block_add_norm1_save");
 }
 
 /// The plan is one `pair_rms_concat` step.
@@ -264,11 +233,10 @@ fn pair_rms_parity() {
     let device = gpu_device();
     for (rows, width) in [(1u64, 2304u64), (8, 2304), (4, 128)] {
         let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
-        let port = || Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        };
-        let [a, b] = m.entry(EntryKind::Forward, [port(), port()]);
+        let [a, b] = m.entry(
+            EntryKind::Forward,
+            [floats([Rows, Hidden]), floats([Rows, Hidden])],
+        );
         let g = m.finish([(Role::Logits, &a.rms(1e-6).concat(&b.rms(1e-5)))]);
         assert_parity(&g, rows, &device, 1e-5, one_pair);
     }
@@ -277,11 +245,8 @@ fn pair_rms_parity() {
         Dim::fixed(Seqs, 24),
         Dim::fixed(Hidden, 2304),
     ]);
-    let port = || Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Seqs, Hidden], DType::F32),
-    };
-    let [a, b] = m.entry(EntryKind::Forward, [port(), port()]);
+    let p = || floats([Rows, Seqs, Hidden]);
+    let [a, b] = m.entry(EntryKind::Forward, [p(), p()]);
     let sa = a.slice(1, 3u64, 1u64).reshape([Rows, Hidden]);
     let sb = b.slice(1, 17u64, 1u64).reshape([Rows, Hidden]);
     let g = m.finish([(Role::Logits, &sa.rms(1e-6).concat(&sb.rms(1e-6)))]);

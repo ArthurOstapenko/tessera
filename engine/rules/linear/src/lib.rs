@@ -1,36 +1,30 @@
 //! Generated matmul kernels, registered as lowering rules.
 
-mod balance;
-mod dense;
-mod dwconv;
-pub mod io;
-mod lanes;
-mod picked;
-mod product;
-#[cfg(test)]
-mod product_test;
-mod site;
-mod stacked;
-mod thin;
-mod tiled;
-pub mod trellis_form;
-mod turned;
+tessera_automod::dir!("src", private);
 
-pub use dense::{Dense, launch_args};
+pub use balance::split_row_extents;
 pub use dwconv::{DwSpec, dwconv_spec, find_dwconv};
+pub use group::Projections;
 pub use product::{Product, Variant};
 pub use site::{
-    BatchedSite, Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_f16, check_mm_base_with,
-    epi_mid_bf16, gemv_epilogue, is_io, match_batched, match_cuda_site, match_epi_site,
-    match_f16_site, match_mm_site, match_trellis_site,
+    BatchedSite, Epi, MatmulBase, MixSite, MmDims, check_mm_base, check_mm_base_f16,
+    check_mm_base_with, epi_mid_bf16, gemv_epilogue, is_io, match_batched, match_cuda_site,
+    match_epi_site, match_f16_site, match_mix, match_mm_site, match_trellis_site,
+    peel_row_prefix_weight,
 };
 pub use stacked::blocks;
+pub use tessera_device::{Dense, io, launch_args, trellis_form};
 pub use tiled::{BF16, PARTS, SCHEDULES, Schedule, Tiled};
 pub use turned::Turned;
 
 use tessera_graph::DimName;
 use tessera_lower::Tree;
 use tessera_lower::module::Target;
+
+/// Emits only f32 values.
+pub fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
+    form.name() == "f32"
+}
 
 /// Knob target resolved against plan `Rows`, falling back to `fallback`.
 pub fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
@@ -93,7 +87,9 @@ pub fn find_mxfp8_siblings_with(
         return None;
     }
     let skip_fused = |t: T| !(allow_bf16_readers && y_bf16) && has_fused_reader(tree, t);
-    if !io::mx8_weight(first.form)
+    let planar = first.form.name() == "mxfp8p";
+    if (!planar && !io::mx8_weight(first.form))
+        || (planar && !first.k.is_multiple_of(256))
         || first.x_mx8
         || first.n < min_n
         || !first.n.is_multiple_of(16)

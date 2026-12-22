@@ -40,7 +40,7 @@ pub(crate) fn chat_server(status: u16, reply: Value) -> (String, Seen) {
             let auth = req.header("authorization").map(str::to_string);
             let _ = tx.send((auth, serde_json::from_slice(&req.body).unwrap()));
             let mut answer = tessera_http::Response::json(status, &reply);
-            answer.headers.push(("Retry-After", "7".into()));
+            answer.extra.push(("Retry-After", "7".into()));
             answer
         })
     });
@@ -89,5 +89,5 @@ fn hosted_presets_openrouter() {
         (busy.status, err.to_string()),
         (503, "OpenRouter returned 429".into())
     );
-    assert_eq!(busy.headers, [("Retry-After", "7".to_string())]);
+    assert_eq!(busy.extra, [("Retry-After", "7".to_string())]);
 }

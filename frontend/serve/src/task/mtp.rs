@@ -9,9 +9,9 @@ use super::generate::{
     VISION_PATH, agree_verdict, check_lowering, config_with_vision, kv_ready_with, ready_ranks,
     resolve_kv, warm_spec_cap,
 };
-use super::tune::{ReloadMode, Served, Tuner, reopen};
-use super::{Flag, Load, phase};
-use crate::lower::{ReloadPlan, only_live_spec, reload_plan, without_spec};
+use super::tune::{ReloadMode, Served, Tuner};
+use super::{DraftSwap, Flag, Load, phase, rebudget_pair, try_draft_swap};
+use crate::lower::{ReloadPlan, only_live_spec, reload_plan};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::sync::Arc;
@@ -22,11 +22,19 @@ use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::Progress;
 use tessera_engine::{
-    BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
-    DualSpeculate, Engine, Graph, Knobs, ModeTokens, MtpDrafter, MtpSpeculate, Pins, Place,
-    PleConfig, Probe, Recipe, Settings, SpecLen,
+    BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftAllowance, Drafter,
+    DualSelector, DualSpeculate, Engine, Graph, Knobs, ModeTokens, MtpDrafter, MtpSpeculate, Pins,
+    Place, PleConfig, Probe, Recipe, Settings, SpecLen,
 };
 use tessera_tasks::Generate;
+
+/// Overrides the on-load draft weight quantization policy.
+pub(super) const DRAFT_QUANT: Flag = Flag {
+    name: "--draft-quant",
+    value: "<mxfp8|mxfp8_all|int4|int4_all|bf16>",
+    check: |v| tessera_engine::dflash::DraftQuant::parse(v).is_some(),
+    repeat: false,
+};
 
 super::serve_entry!("generate" given ["--mtp"] {
     flags: &[
@@ -55,14 +63,14 @@ struct BuiltIn {
     open: fn(&Load, Settings, Option<usize>) -> Result<(), String>,
 }
 
-crate::adopt! {
+tessera_frontend_registry::registry! {
     /// Every built-in drafter linked into this server.
-    static BUILT_IN: Detect<BuiltIn>, key |b| b.name;
+    static BUILT_IN: Detect<BuiltIn>;
 }
 
-crate::scatter! {
-    #[scatter(BUILT_IN)]
-    static HY4_DFLY: BuiltIn = BuiltIn {
+tessera_frontend_registry::register! {
+    [BUILT_IN]: Detect<BuiltIn>,
+    "DFly" => BuiltIn {
         name: "DFly",
         auto_ok: false,
         found: |o| {
@@ -70,12 +78,12 @@ crate::scatter! {
                 .map_err(|e| e.to_string())
         },
         open: |load, settings, depth| open_hy4_dfly(load, settings, depth.unwrap_or(1)),
-    };
+    }
 }
 
-crate::scatter! {
-    #[scatter(BUILT_IN)]
-    static DS41_DSPARK: BuiltIn = BuiltIn {
+tessera_frontend_registry::register! {
+    [BUILT_IN]: Detect<BuiltIn>,
+    "DSpark" => BuiltIn {
         name: "DSpark",
         auto_ok: true,
         found: |o| {
@@ -83,7 +91,7 @@ crate::scatter! {
                 .map_err(|e| e.to_string())
         },
         open: |load, settings, cap| super::draft::open_dflash(load, settings, &load.options.model, cap),
-    };
+    }
 }
 
 /// Collects backtick and tool-call marker tokens for adaptive mode tracking.
@@ -116,7 +124,7 @@ fn built_in(o: &Options) -> Result<Option<&'static BuiltIn>, String> {
     let mut held: Vec<&'static BuiltIn> = Vec::new();
     for b in BUILT_IN.iter() {
         if (b.found)(o)? {
-            held.push(b);
+            held.push(&b.value);
         }
     }
     match held.as_slice() {
@@ -272,10 +280,13 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         Ok(d)
     })?;
     let (o, s) = (load.options, &settings);
-    let res = (o.slots * (pair.draft_k + 1), drafter.held_bytes(), |p| {
-        drafter.peak_bytes(p)
-    });
-    let (mut engine, target, recipe) = open_target(
+    let res = (
+        o.slots * (pair.draft_k + 1),
+        drafter.held_bytes(),
+        drafter.attic_bytes(),
+        |p| drafter.peak_bytes(p),
+    );
+    let (mut engine, target, recipe, _) = open_target(
         load,
         target_links,
         pair.target,
@@ -337,12 +348,39 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     Ok(())
 }
 
+/// Prefix mark host budget in bytes, or zero when unset.
+pub(super) fn prefix_marks(o: &Options) -> usize {
+    o.given
+        .get("--prefix-marks")
+        .and_then(|v| v.last())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1 << 20)
+}
+
+/// Checks that `--prefix-marks` has reuse and dense one-rank state.
+pub(super) fn check_mtp_marks(
+    o: &Options,
+    engine: &mut Engine,
+    drafter: &mut MtpDrafter,
+) -> Result<(), String> {
+    let reuse = o.given.contains_key("--reuse-prefix");
+    if prefix_marks(o) > 0 && !(reuse && engine.marks_fit() && drafter.marks_fit()) {
+        return Err("--prefix-marks needs --reuse-prefix and dense one-rank state".into());
+    }
+    Ok(())
+}
+
 fn batch_options<'a>(load: &Load, mut batch: BatchMtp<'a>) -> BatchMtp<'a> {
     if let Some(rows) = load.options.max_batch_rows {
         batch = batch.with_prefill_chunk(rows);
     }
     if load.on("--reuse-prefix") {
         batch.reuse();
+    }
+    let marks = prefix_marks(load.options);
+    if marks > 0 {
+        batch.mark_prefixes(marks);
     }
     batch
 }
@@ -355,6 +393,7 @@ struct Kept<'a> {
     draft_recipe: Recipe,
     draft_custom: bool,
     mtp_kv: Option<KvConfig>,
+    reserved: DraftAllowance,
     layer: &'a Layer,
 }
 
@@ -399,7 +438,10 @@ fn serve_mtp(
     (depth, max_mtp): (usize, usize),
     mut kept: Option<Kept<'_>>,
 ) -> Result<(), String> {
-    let (o, batched) = (load.options, load.options.slots > 1);
+    let (o, batched) = (
+        load.options,
+        load.options.slots > 1 || prefix_marks(load.options) > 0,
+    );
     let cap = if batched {
         load.count("--spec-len", depth).min(depth)
     } else {
@@ -411,7 +453,13 @@ fn serve_mtp(
         CostModel::mtp()
     };
     // Batched rounds pick depth from round times instead.
-    let sl = fine_conf(spec_len(load, cap, cost, true, !batched && mtp_auto(load)));
+    let sl = fine_conf(spec_len(
+        load,
+        cap,
+        cost,
+        true,
+        o.slots == 1 && mtp_auto(load),
+    ));
     if o.ranks.follows() {
         load.ready();
         let followed = match batched {
@@ -430,7 +478,13 @@ fn serve_mtp(
             }
             false => {
                 let mut s = mtp_solo(o, &mut engine, &mut drafter, depth, &sl)?;
-                serve_tuned(settings, &mut jobs, tuner.as_deref(), "mtp", &mut s)?
+                serve_tuned(
+                    settings,
+                    &mut jobs,
+                    tuner.as_deref(),
+                    ("mtp", o.ranks.alone()),
+                    &mut s,
+                )?
             }
         };
         let (Some(asked), Some(tuner), Some(kept)) = (asked, &tuner, &mut kept) else {
@@ -448,67 +502,92 @@ fn serve_mtp(
             only_live_spec(&kept.recipe, &asked.recipe),
             asked.draft.is_some(),
         );
+        let (mut opt_drafter, mut rollback_err) = (Some(drafter), None);
         if !asked.force
             && matches!(plan, ReloadPlan::DraftOnly | ReloadPlan::DraftThenLive)
-            && let Some(next_draft) = asked.draft
+            && let Some(next_draft) = &asked.draft
         {
-            drop(drafter);
-            let open_d = |r: &Recipe| {
-                let mut d = open_mtp_at(o, None, kept.layer, r, settings)?;
-                if let Some(cfg) = &kept.mtp_kv {
-                    attach_mtp_kv(&engine, &mut d, cfg)?;
+            drop(opt_drafter.take());
+            let swap = try_draft_swap(
+                (&kept.draft_recipe, next_draft),
+                (settings, o.max_batch_rows, kept.reserved),
+                |r| {
+                    let d = open_mtp_at(o, None, kept.layer, r, settings)?;
+                    if prefix_marks(o) > 0 && !d.marks_fit() {
+                        return Err("--prefix-marks needs dense one-rank state".into());
+                    }
+                    Ok(d)
+                },
+                (MtpDrafter::attic_bytes, |d: &MtpDrafter, pre| {
+                    d.peak_bytes(depth, pre)
+                }),
+                |d| {
+                    if let Some(cfg) = &kept.mtp_kv {
+                        attach_mtp_kv(&engine, d, cfg)?;
+                    }
+                    warm_mtp(o, d, max_mtp)
+                },
+            )?;
+            match swap {
+                DraftSwap::Kept(d, d_now, err) => {
+                    (drafter, kept.draft_recipe) = (d, *d_now);
+                    if err.is_none() {
+                        kept.draft_custom = !reset;
+                    }
+                    tuner.mark_draft(kept.draft_custom);
+                    let applied_target = err.is_none() && plan == ReloadPlan::DraftThenLive;
+                    if applied_target {
+                        engine.set_knobs(&asked.recipe.shape);
+                        kept.recipe = asked.recipe;
+                    }
+                    let target_arg = applied_target.then_some((&engine, &kept.recipe));
+                    let draft_arg =
+                        Some((Probe::for_draft(drafter.probe_parts()), &kept.draft_recipe));
+                    tuner.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
+                    continue;
                 }
-                warm_mtp(o, &mut d, max_mtp)?;
-                Ok(d)
-            };
-            let (d, d_now, err) = reopen(&kept.draft_recipe, next_draft, open_d)?;
-            (drafter, kept.draft_recipe) = (d, d_now);
-            if err.is_none() {
-                kept.draft_custom = !reset;
+                DraftSwap::Rebudget(orig_err) => rollback_err = orig_err,
             }
-            tuner.mark_draft(kept.draft_custom);
-            let applied_target = err.is_none() && plan == ReloadPlan::DraftThenLive;
-            if applied_target {
-                engine.set_knobs(&asked.recipe.shape);
-                kept.recipe = asked.recipe;
-            }
-            let target_arg = applied_target.then_some((&engine, &kept.recipe));
-            let draft_arg = Some((Probe::for_draft(drafter.probe_parts()), &kept.draft_recipe));
-            tuner.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
-            continue;
         }
         let parked_profile: Option<tessera_engine::ParkedProfile> =
             engine.park_profile().map_err(|e| e.to_string())?;
         let mut saved = engine.take_host_kv();
-        drop((engine, drafter));
+        drop((engine, opt_drafter));
         let explicit_draft = asked.draft.as_ref();
-        let mut fallback = false;
-        let open = |r: &Recipe| {
-            let fb = fallback;
-            fallback = true;
-            let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
-            let mut engine = open_engine(o, None, parts, r, settings, None)?;
-            let dr = if fb {
-                kept.draft_recipe.clone()
-            } else if let Some(dr) = explicit_draft {
-                dr.clone()
-            } else if !kept.draft_custom {
-                let mut inherited = kept.draft_recipe.clone();
-                inherited.shape = without_spec(&r.shape);
-                inherited
-            } else {
-                kept.draft_recipe.clone()
-            };
-            let mut drafter = open_mtp_at(o, None, kept.layer, &dr, settings)?;
-            let mtp_kv = engine.with_host_kv(&mut saved, |e| {
-                ready_mtp_kv(o, settings, e, &mut drafter, &Progress::default())
-            })?;
-            warm_mtp(o, &mut drafter, max_mtp)?;
-            Ok((engine, drafter, dr, mtp_kv))
-        };
-        let (now, dr, mtp_kv, err);
-        ((engine, drafter, dr, mtp_kv), now, err) = reopen(&kept.recipe, asked.recipe, open)?;
-        (kept.recipe, kept.draft_recipe, kept.mtp_kv) = (now, dr, mtp_kv);
+        let rebuilt = rebudget_pair(
+            (&kept.recipe, asked.recipe),
+            (&kept.draft_recipe, explicit_draft, kept.draft_custom),
+            rollback_err,
+            |r, dr| {
+                let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
+                let mut drafter = open_mtp_at(o, None, kept.layer, dr, settings)?;
+                let (mut engine, reserved) = tessera_engine::open_target_with_reserve(
+                    settings,
+                    o.max_batch_rows,
+                    |pre| drafter.peak_bytes(depth, pre),
+                    drafter.held_bytes(),
+                    drafter.attic_bytes(),
+                    |tset| open_engine(o, None, parts, r, tset, None),
+                )?;
+                let mtp_kv = engine.with_host_kv(&mut saved, |e| {
+                    ready_mtp_kv(o, settings, e, &mut drafter, &Progress::default())
+                })?;
+                check_mtp_marks(o, &mut engine, &mut drafter)?;
+                warm_mtp(o, &mut drafter, max_mtp)?;
+                Ok((engine, drafter, mtp_kv, reserved))
+            },
+        )?;
+        let (now, dr, mtp_kv, reserved, err);
+        (engine, drafter, mtp_kv, now, dr, reserved, err) = (
+            rebuilt.engine,
+            rebuilt.drafter,
+            rebuilt.extra,
+            rebuilt.recipe,
+            rebuilt.draft_recipe,
+            rebuilt.reserved,
+            rebuilt.err,
+        );
+        (kept.recipe, kept.draft_recipe, kept.mtp_kv, kept.reserved) = (now, dr, mtp_kv, reserved);
         if err.is_none() && explicit_draft.is_some() {
             kept.draft_custom = !reset;
         }
@@ -592,7 +671,15 @@ fn attach_mtp_kv(engine: &Engine, drafter: &mut MtpDrafter, cfg: &KvConfig) -> R
                 *bytes = (*bytes / 16).max(256 << 20);
             }
             Ram { bytes } => *bytes = (*bytes / 16).max(64 << 20),
-            Remote { .. } => {}
+            Remote { bytes, group, .. } => {
+                *bytes = (*bytes / 16).max(64 << 20);
+                if let Some(g) = group {
+                    g.name.push_str("-mtp");
+                    if let Some(cap) = &mut g.cap {
+                        *cap = (*cap / 16).max(*bytes);
+                    }
+                }
+            }
         }
     }
     drafter
@@ -626,7 +713,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         return (b.open)(load, settings, cap);
     }
     super::reject_draft_head(o, "native MTP drafter is headless")?;
-    let b = begin(load, &settings, (false, false))?;
+    let b = begin(load, &settings, (false, true))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
@@ -638,10 +725,13 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (mut drafter, draft_recipe) = open_mtp(o, draft_links, &layer, &settings)?;
     let s = &settings;
     let (v, held) = (o.slots.saturating_mul(depth + 1), drafter.held_bytes());
-    let res = (v, held, |pre| drafter.peak_bytes(depth, pre));
-    let (mut engine, mut target, recipe) =
+    let res = (v, held, drafter.attic_bytes(), |pre| {
+        drafter.peak_bytes(depth, pre)
+    });
+    let (mut engine, mut target, recipe, reserved) =
         open_target(load, target_links, target, s, &Knobs::default(), res, None)?;
     let mtp_kv = ready_mtp_kv(o, &settings, &mut engine, &mut drafter, &o.progress)?;
+    check_mtp_marks(o, &mut engine, &mut drafter)?;
     let secs = b.start.elapsed().as_secs_f64();
     let (dev, lyr, slots) = (engine.device(), layer.layer, o.slots);
     note!(
@@ -653,7 +743,10 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let max_decode = warm_spec_cap(o, &engine, depth, own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_mtp)?;
-    let (batched, tuned) = (slots > 1, load.on("--tune") && !o.ranks.follows());
+    let (batched, tuned) = (
+        slots > 1 || prefix_marks(o) > 0,
+        load.on("--tune") && !o.ranks.follows(),
+    );
     let graph = tuned.then(|| target.graph.clone());
     let draft_init = tuned.then(|| (Probe::for_draft(drafter.probe_parts()), &draft_recipe));
     let draft_custom = o.draft_lower.is_some() || !o.draft_shapes.is_empty();
@@ -665,6 +758,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         draft_recipe: draft_recipe.clone(),
         draft_custom,
         mtp_kv,
+        reserved,
         layer: &layer,
     });
     let generate = front(load, b.mode, &engine, target, &settings)?;
@@ -675,6 +769,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let served = (served.with_recall(recall), live);
     if let Some(t) = served.0.tuner() {
         t.mark_draft(draft_custom);
+        t.set_draft_k(load.count("--spec-len", depth).min(depth));
     }
     serve_mtp(load, s, (engine, drafter), served, (depth, max_mtp), kept)
 }
@@ -711,6 +806,9 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);
+    if let Some(q) = load.given("--draft-quant") {
+        config.set("draft/config.json", "draft_quant", q.into());
+    }
     let (mut drafter, dflash_block, mut taps, spec_defaults) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read dflash", |_| {
@@ -743,19 +841,20 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         (o.slots == 1).then_some(o.max_model_len),
     );
     let held = drafter.held_bytes().saturating_add(mtp.held_bytes());
+    let attic = drafter.attic_bytes().saturating_add(mtp.attic_bytes());
     let peak = |pre| {
         let cap = solo.or(pre);
         drafter
             .peak_bytes(cap.map(|c| c.max(v)))
             .saturating_add(mtp.peak_bytes(max_k, cap))
     };
-    let (mut engine, target, recipe) = open_target(
+    let (mut engine, target, recipe, _) = open_target(
         load,
         target_links,
         combined,
         &settings,
         &spec_defaults,
-        (v, held, peak),
+        (v, held, attic, peak),
         None,
     )?;
     let _ = ready_mtp_kv(o, &settings, &mut engine, &mut mtp, &o.progress)?;

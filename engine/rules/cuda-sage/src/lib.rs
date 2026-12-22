@@ -22,7 +22,7 @@ fn prep_smem(fp8: bool) -> usize {
 }
 const LOCAL: &[(&str, &str)] = &[
     ("sage.cuh", include_str!("sage.cuh")),
-    tessera_device::ATTN_XPRE,
+    tessera_cuda_dit::ATTN_XPRE,
 ];
 
 tessera_device::device_module!(

@@ -12,10 +12,10 @@ use super::{
     Pick, cast_kernel, dtr_needs, elem, group_draft, is_q7x, max_tiles, meta_len, mx8_codes,
     pre_len, pre_needs, sm_arch, wide_k2_def,
 };
-use crate::{U32_MOST, cuda_rule, f32_only};
+use crate::{U32_MOST, cuda_rule, f32_only, scale_accepts, scale_elem_bytes, scale_mode};
+use tessera_device::io::{BLOCK, THREADS, x_accepts};
+use tessera_device::trellis_form::{global_experts, is_batched, pick_pf_bm};
 use tessera_graph::Order;
-use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{global_experts, is_batched, pick_pf_bm};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 const MOE_PREFILL: &str = include_str!("moe_prefill.cu");
@@ -23,6 +23,11 @@ const PF_BM_DEFAULT: usize = 64;
 const PF_X_BF16: u32 = 1 << 0;
 const PF_HAS_SIGNS_IN: u32 = 1 << 1;
 const PF_SIGNS_IN_BF16: u32 = 1 << 2;
+const PF_GSU_SHIFT: u32 = 4;
+const PF_USU_SHIFT: u32 = 6;
+const PF_GSV_SHIFT: u32 = 6;
+const PF_USV_SHIFT: u32 = 8;
+const PF_DSU_SHIFT: u32 = 10;
 const PF_HAS_SIGNS_OUT: u32 = 1 << 0;
 const PF_SIGNS_OUT_BF16: u32 = 1 << 1;
 const PF_W_BF16: u32 = 1 << 3;
@@ -30,6 +35,7 @@ const PF_ORDER: u32 = 1 << 6;
 const PF_OUT_BF16: u32 = 1 << 7;
 const PF_FCAST: u32 = 1 << 8;
 const PF_BF16_DIRECT: u32 = 1 << 10;
+const PF_DSV_SHIFT: u32 = 11;
 const PF_ZERO_PHASE: u32 = 1 << 24;
 tessera_device::device_module!(
     moe_prefill_source,
@@ -46,7 +52,7 @@ tessera_device::device_module!(
         ]
     )
 );
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "picked_trellis_moe_prefill" as PrefillMoeTune;
     dual_ob, knob 0..=1, unset;
     prep_min_blocks, knob 1..=16, unset;
@@ -77,7 +83,7 @@ tessera_kernel_registry::knob_table! {
     f2_ffn_min = 256, knob 0..=U32_MOST;
     f2_ffn_max = 512, knob 0..=U32_MOST;
     f2_x_max_mb = 16, knob 0..=U32_MOST;
-    f2_min_rpe = 8, knob 0..=U32_MOST;
+    f2_min_rpe = 4, knob 0..=U32_MOST;
     bm_cap_rpe = 32, knob 0..=U32_MOST;
     bm_cap_f2_rpe = 48, knob 0..=U32_MOST;
     fuse_x_max_mb = 16, knob 0..=U32_MOST;
@@ -92,24 +98,32 @@ tessera_kernel_registry::knob_table! {
     down_btab_l1 = 0, knob 0..=1;
     down_acc = 0, knob 0..=2;
     fast_math = 1, knob 0..=1;
-    min_rows_per_expert = 8, chip "sm_120";
+    fuse_q7x = 1, knob 0..=1;
+    q7x_smem_max_bm = 0, knob 0..=64;
+    q7x_fc1_blocks, knob 1..=4, unset;
+    min_rows_per_expert_f16 = 2, chip "sm_70";
+    bm = 32, chip "sm_70";
+    min_rows_per_expert = 1, chip "sm_120";
     min_rows_per_expert_f16 = 2, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
     fuse_f16_max_rpe = 24, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
-    swizzle_wide_mb = 12, chip "sm_121";
+    swizzle_wide_mb = 10, chip "sm_121";
     fused_cast = 1, chip "sm_121";
-    single_ob_max_k = 512, chip "sm_121";
-    single_ob_max_mb = 10, chip "sm_121";
+    single_ob_max_k = 1536, chip "sm_121";
+    single_ob_max_mb = 12, chip "sm_121";
     single_ob_l2_mb = 24, chip "sm_121";
-    bm16_max_rpe = 3, chip "sm_121";
-    bm32_max_rpe = 6, chip "sm_121";
+    bm16_max_rpe = 11, chip "sm_121";
+    bm32_max_rpe = 28, chip "sm_121";
     fuse_max_rpe = 32, chip "sm_121";
-    fuse_wide_max_rpe = 6, chip "sm_121";
+    fuse_wide_max_rpe = 24, chip "sm_121";
     down_pipe_w = 1, chip "sm_121";
     down_btab_l1 = 1, chip "sm_121";
+    fuse_q7x = 0, chip "sm_121";
+    q7x_smem_max_bm = 32, chip "sm_121";
+    q7x_fc1_blocks = 3, chip "sm_121";
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -119,16 +133,17 @@ struct PfBase {
     first: usize,
     bm: usize,
     mx8: bool,
+    q7x_act: u8,
     down_opts: u8,
     flags: u32,
     min_blocks: Option<u32>,
     evict: Option<u8>,
 }
 impl PfBase {
-    fn key(self) -> ([usize; 4], u8, u32, Option<u32>, Option<u8>) {
+    fn key(self) -> ([usize; 4], u16, u32, Option<u32>, Option<u8>) {
         (
             [self.rows, self.count, self.first, self.bm],
-            u8::from(self.mx8) | (self.down_opts << 1),
+            u16::from(self.mx8) | (u16::from(self.down_opts) << 1) | (u16::from(self.q7x_act) << 8),
             self.flags,
             self.min_blocks,
             self.evict,
@@ -191,7 +206,8 @@ fn prep2_accepts(p: &PfPrep2, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => x_accepts(p.b.has(PF_X_BF16), form),
         1 => form.name() == "u32",
-        2 | 3 => form.name() == "f32",
+        2 => scale_accepts(p.b.flags, PF_GSU_SHIFT, form),
+        3 => scale_accepts(p.b.flags, PF_USU_SHIFT, form),
         4 if p.b.has(PF_HAS_SIGNS_IN) => x_accepts(p.b.has(PF_SIGNS_IN_BF16), form),
         _ => false,
     }
@@ -220,8 +236,8 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
     let mut reads = vec![
         (elem(p.b.has(PF_X_BF16)) * (p.b.rows / p.repeat) * p.hidden) as f64,
         (4 * meta_len(p.b.rows, p.b.count, p.b.bm)) as f64,
-        (4 * p.b.count * p.hidden) as f64,
-        (4 * p.b.count * p.hidden) as f64,
+        scale_elem_bytes(p.b.flags, PF_GSU_SHIFT) * (p.b.count * p.hidden) as f64,
+        scale_elem_bytes(p.b.flags, PF_USU_SHIFT) * (p.b.count * p.hidden) as f64,
     ];
     if p.b.has(PF_HAS_SIGNS_IN) {
         reads.push((elem(p.b.has(PF_SIGNS_IN_BF16)) * p.hidden) as f64);
@@ -253,6 +269,12 @@ fn pf_source(
         }
     };
     add(!b.mx8, "PF_FORCE_FP16", 1);
+    add(b.q7x_act != 0, "PF_Q7X_ACT", b.q7x_act as usize);
+    add(
+        (b.down_opts & 8) != 0 && b.mx8 && kind >= 2 && !b.wg2(),
+        "PF_Q7X_SMEM",
+        1,
+    );
     add(b.bm != PF_BM_DEFAULT, "PF_BM", b.bm);
     add(b.wg2() && kind >= 2, "PF_THREADS", PF_WG2_THREADS);
     add(extra != 0 && kind == 2, "PF_FUSE_PREP", 1);
@@ -291,7 +313,13 @@ fn pf_source(
     moe_prefill_source_with(p.entry, defs)
 }
 fn fc1_entry(k: &PfFc1) -> Pick {
-    pf_pick(k.fuse_prep as usize, &k.codes, k.b.mx8, k.b.bm)
+    pf_pick(
+        k.fuse_prep as usize,
+        &k.codes,
+        k.b.mx8,
+        k.b.bm,
+        (k.b.down_opts & 8) != 0,
+    )
 }
 fn fc1_key(k: &PfFc1) -> u64 {
     tessera_lower::load_key((
@@ -348,11 +376,15 @@ fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
     let f = form.name();
     match input {
         0 if k.fuse_prep != 0 => x_accepts((k.prep_flags & PF_X_BF16) != 0, form),
+        0 => f == "f32",
         1 => f == "u32",
         2 => f == k.forms.0.name(),
+        3 => scale_accepts(k.b.flags, PF_GSV_SHIFT, form),
         4 => f == k.forms.1.name(),
-        0 | 3 | 5 | 6 => f == "f32",
-        7 | 8 if k.fuse_prep != 0 => f == "f32",
+        5 => scale_accepts(k.b.flags, PF_USV_SHIFT, form),
+        6 => scale_accepts(k.b.flags, PF_DSU_SHIFT, form),
+        7 if k.fuse_prep != 0 => scale_accepts(k.prep_flags, PF_GSU_SHIFT, form),
+        8 if k.fuse_prep != 0 => scale_accepts(k.prep_flags, PF_USU_SHIFT, form),
         9 if k.fuse_prep != 0 && (k.prep_flags & PF_HAS_SIGNS_IN) != 0 => {
             x_accepts((k.prep_flags & PF_SIGNS_IN_BF16) != 0, form)
         }
@@ -404,14 +436,16 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
         x_read as f64,
         (4 * meta_len(k.b.rows, k.b.count, k.b.bm)) as f64,
         k.forms.0.bytes(tiles * k.ffn * k.hidden) as f64,
-        (4 * tiles * k.ffn) as f64,
+        scale_elem_bytes(k.b.flags, PF_GSV_SHIFT) * (tiles * k.ffn) as f64,
         k.forms.1.bytes(tiles * k.ffn * k.hidden) as f64,
-        (4 * tiles * k.ffn) as f64,
-        (4 * tiles * k.ffn) as f64,
+        scale_elem_bytes(k.b.flags, PF_USV_SHIFT) * (tiles * k.ffn) as f64,
+        scale_elem_bytes(k.b.flags, PF_DSU_SHIFT) * (tiles * k.ffn) as f64,
     ];
     if fused {
-        let su = (4 * k.b.count * k.hidden) as f64;
-        reads.extend([su, su]);
+        reads.extend([
+            scale_elem_bytes(k.prep_flags, PF_GSU_SHIFT) * (k.b.count * k.hidden) as f64,
+            scale_elem_bytes(k.prep_flags, PF_USU_SHIFT) * (k.b.count * k.hidden) as f64,
+        ]);
         if (k.prep_flags & PF_HAS_SIGNS_IN) != 0 {
             reads.push((elem((k.prep_flags & PF_SIGNS_IN_BF16) != 0) * k.hidden) as f64);
         }
@@ -438,7 +472,13 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     )
 }
 fn down_entry(k: &PfDown) -> Pick {
-    pf_pick(3 + usize::from(k.dual_ob), &[k.code], k.b.mx8, k.b.bm)
+    pf_pick(
+        3 + usize::from(k.dual_ob),
+        &[k.code],
+        k.b.mx8,
+        k.b.bm,
+        (k.b.down_opts & 8) != 0,
+    )
 }
 fn down_key(k: &PfDown) -> u64 {
     tessera_lower::load_key((
@@ -495,9 +535,10 @@ struct PfDown {
 fn down_accepts(k: &PfDown, input: usize, form: &dyn Stored) -> bool {
     let f = form.name();
     match input {
-        0 | 3 => f == "f32",
+        0 => f == "f32",
         1 => f == "u32",
         2 => f == k.down_form.name(),
+        3 => scale_accepts(k.b.flags, PF_DSV_SHIFT, form),
         4 => x_accepts(k.b.has(PF_W_BF16), form),
         5 if k.b.has(PF_HAS_SIGNS_OUT) => x_accepts(k.b.has(PF_SIGNS_OUT_BF16), form),
         _ => false,
@@ -572,7 +613,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
         (if k.b.mx8 { 1 } else { 2 } * packed_rows * k.ffn) as f64,
         (4 * meta_len(k.b.rows, k.b.count, k.b.bm)) as f64,
         k.down_form.bytes(tiles * k.out_dim * k.ffn) as f64,
-        (4 * tiles * k.out_dim) as f64,
+        scale_elem_bytes(k.b.flags, PF_DSV_SHIFT) * (tiles * k.out_dim) as f64,
         (bpe(PF_W_BF16) * local_rows) as f64,
     ];
     if k.b.has(PF_HAS_SIGNS_OUT) {

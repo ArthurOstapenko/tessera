@@ -10,20 +10,22 @@ use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
-    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, prompt_tail_split, split_len,
+    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Marks, Pick, Reason, Request, Row,
+    Sink, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len, pad_cut,
+    prompt_tail_split, split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
-use tessera_models::dflash_ttt::TttState;
+use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
-use tessera_speculate_core::spec_len::LoadDepth;
+use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
 use tessera_speculate_draft::MtpDrafter;
 
 pub(crate) mod admit;
 mod depth;
 pub(crate) mod guided;
+mod marks;
 
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
@@ -42,6 +44,7 @@ pub(crate) mod wire;
 use guided::MtpRound;
 use preempt::{PausedActive, PausedPrefill};
 pub(crate) use tessera_engine_hooks::notify_kept;
+pub(crate) use verified::commit_of;
 pub use verified::{KeepRule, Verified};
 
 /// Boundary checkpoints and peak rows of a kept tail.
@@ -66,6 +69,8 @@ pub struct BatchCore<'a> {
     pub pool: [usize; 2],
     pub(crate) suffix: SuffixCfg,
     pub(crate) gumbel_coupled: bool,
+    /// Verify redraws from residual weights, not plain draws.
+    pub(crate) residual_verify: bool,
     pub(crate) draft_temp_cap_milli: usize,
     pub(crate) draft_off: bool,
     pub hash: u32,
@@ -110,6 +115,7 @@ impl<'a> BatchCore<'a> {
             pool: [200, 200],
             suffix: SuffixCfg::default(),
             gumbel_coupled: false,
+            residual_verify: true,
             draft_temp_cap_milli: 0,
             draft_off: false,
             hash: FNV_SEED,
@@ -334,6 +340,7 @@ pub struct MtpPre {
     pub(crate) sampler: Option<Sampler>,
     pub(crate) emitted: usize,
     pub(crate) cancelled: bool,
+    pub(crate) marks: Vec<usize>,
 }
 
 pub(crate) type PrefillSeq = Prefill<MtpPre>;
@@ -366,8 +373,11 @@ pub struct Mtp<'a> {
     pub(crate) coalesce_cuts: tessera_engine_hooks::CoalesceCuts,
     /// Highest row written per slot for exact-tail retirement.
     pub(crate) peak: Vec<usize>,
+    pub(crate) marks: Option<Marks>,
+    pub(crate) evicted: Vec<(u32, Vec<u32>)>,
     pub(crate) batch_depth: usize,
     pub(crate) load: Option<LoadDepth>,
+    pub(crate) single_timing: StepTiming,
 }
 
 /// Multi-slot continuous-batching MTP and optional DFlash decoder.
@@ -411,6 +421,7 @@ impl<'a> Mtp<'a> {
             load: dual
                 .is_none()
                 .then(|| LoadDepth::new(LoadDepth::DEFAULT_PROBE)),
+            single_timing: *cfg.spec_len.timing(),
             dual,
             depth,
             paused_active: VecDeque::new(),
@@ -419,6 +430,8 @@ impl<'a> Mtp<'a> {
             snaps: SlotSnaps::new(slots),
             coalesce_cuts: tessera_engine_hooks::CoalesceCuts::new(slots, |_, _| None),
             peak: vec![0; slots],
+            marks: None,
+            evicted: Vec::new(),
         };
         Ok((core, cfg, draft))
     }
@@ -559,6 +572,13 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
     fn abort(r: &mut BatchMtp<'a>) {
         r.abort_batch();
     }
+    fn sync_spec(r: &mut BatchMtp<'a>, spec: SpecLen) {
+        r.draft.single_timing = *spec.timing();
+        for item in &mut r.active {
+            item.spec.sync_timing(&r.draft.single_timing);
+        }
+        r.cfg.apply_spec_len(spec);
+    }
     fn take_timing(r: &mut BatchMtp<'a>) -> Option<(u32, f64)> {
         r.take_round_ms()
     }
@@ -642,9 +662,12 @@ impl BatchMtp<'_> {
         );
         let fast = Mtp::fast(&seq);
         let chunk = self.core.prefill_cap(!self.active.is_empty());
+        let pad_cut_on = self.core.target.knob("batch", "pad_cut").unwrap_or(0) > 0;
         let len = prefill_len(n, pos0, chunk, fast);
         let len = split_len(n, pos0, len, split);
         let len = coalesce_len(&self.draft.coalesce_cuts[seq.slot as usize], pos0, len);
+        let len = mark_len(&seq.d.marks, pos0, len);
+        let len = if pad_cut_on { pad_cut(len) } else { len };
         let dual_widths = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         span(
@@ -742,7 +765,8 @@ impl BatchMtp<'_> {
         if seq.d.guided.is_some() {
             return self.finish_guided_prefill(seq, &rows, pos0, n);
         }
-        let (slot, mut sampler) = (seq.slot, Sampler::of(&seq.request));
+        let sampler = Sampler::of(&seq.request).with_residual(self.core.residual_verify);
+        let (slot, mut sampler) = (seq.slot, sampler);
         let picked = self
             .core
             .target
@@ -900,6 +924,7 @@ impl BatchMtp<'_> {
             sync_adopt(self.core.target, c)?;
         }
         let verify_ms = mark.0.elapsed().as_secs_f64() * 1e3;
+        let verify_cold = self.core.target.runner().cold_events() != mark.2;
         if has_spec && crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
         }
@@ -935,15 +960,23 @@ impl BatchMtp<'_> {
             let pr = self.promote_solo(job, &m_all);
             sync_adopt(self.core.target, pr)?;
         } else if !jobs.is_empty() {
+            let d_cold0 = (
+                self.draft.drafter.cold_events(),
+                self.core.target.runner().cold_events(),
+            );
             let ds = self.draft_surviving(&jobs, &mut raw_taps, rows, survivors, &depths, hold);
             let (dms, exec_d, kept) = sync_adopt(self.core.target, ds)?;
-            draft_ms = Some(dms);
+            let d_cold = (
+                self.draft.drafter.cold_events(),
+                self.core.target.runner().cold_events(),
+            ) != d_cold0;
+            draft_ms = (!d_cold).then_some(dms);
             drafted_depths = exec_d;
             kept_any = kept;
         }
         self.time_split_round(
             mark,
-            (verify_ms, rows, streams, peek),
+            (verify_ms, rows, streams, peek, verify_cold),
             &drafted_depths,
             kept_any,
             draft_ms,

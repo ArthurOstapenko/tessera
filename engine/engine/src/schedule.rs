@@ -6,8 +6,8 @@ use crate::lanes::Lanes;
 use crate::ranks::ParkedProfile;
 use crate::sample::{Sampler, Target, Weights, accept, take};
 use crate::{
-    Allowed, Engine, Error, Event, Hooks, Launch, Reason, Request, Row, Sink, TokenLogprob,
-    VisualPrompt, ends, launch_of,
+    Allowed, Engine, Error, Event, Hooks, Reason, Request, Row, Sink, TokenLogprob, VisualPrompt,
+    ends, launch_of,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -15,23 +15,23 @@ use tessera_engine_forward::Live;
 use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
-use tessera_lower::{PEEK, Report, Wants};
+use tessera_lower::{PEEK, Wants};
 
+mod budget;
 mod live;
 mod lookup;
 mod marks;
-#[cfg(test)]
-mod marks_test;
 mod runtime;
 mod warm;
 
 pub use live::LiveId;
-pub use runtime::Hold;
-use tessera_engine_forward::probe::{Lowering, sample_at};
+pub(crate) use runtime::buckets;
+pub use runtime::{Fair, Hold};
+use tessera_engine_forward::probe::sample_at;
 pub(crate) use tessera_engine_forward::recipe::ring_chunk;
 
 use tessera_engine_settings::metrics::{
-    LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT, REQUESTS,
+    LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT,
 };
 use warm::{HeadCheck, WarmEntry};
 
@@ -71,6 +71,31 @@ pub struct Seq {
 }
 
 impl Seq {
+    /// An answer in `slot` with `skip` prompt tokens fed.
+    fn new(slot: u32, request: Request, sink: Sink, skip: usize, snaps: SnapTrack) -> Self {
+        let n = request.tokens.len();
+        Seq {
+            slot,
+            pending: request.tokens[skip..].iter().copied().collect(),
+            history: request.tokens[..skip].to_vec(),
+            prompt_len: n,
+            refeed: n,
+            waited: 0,
+            snaps,
+            sampler: Sampler::of(&request),
+            request,
+            sink,
+            fed: skip,
+            start_pos: skip,
+            made: 0,
+            next: Allowed::Any,
+            edits: Vec::new(),
+            marks: Vec::new(),
+            prompt_lp_sent: 0,
+            live: None,
+        }
+    }
+
     /// The row feeding pending token `i`.
     pub fn row(&self, i: usize) -> Option<Row> {
         Some(Row {
@@ -153,6 +178,12 @@ impl Seq {
     }
 }
 
+/// Result of launching one batch step.
+enum StepOut {
+    Filled(bool),
+    Picked(Picked),
+}
+
 /// One launch's result for each pick.
 enum Picked {
     Ids(Vec<u32>),
@@ -193,31 +224,6 @@ pub trait Policy {
     fn fed(&mut self, _seqs: &[Seq], _owners: &[usize]) {}
 }
 
-/// Decodes first, then prompts contiguously within the budget.
-pub struct Fair;
-
-impl Policy for Fair {
-    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
-        let mut rows: Vec<Row> = seqs
-            .iter()
-            .filter(|s| !s.prefilling())
-            .filter_map(|s| s.row(0))
-            .collect();
-        for s in seqs.iter().filter(|s| s.prefilling()) {
-            let room = budget.saturating_sub(rows.len());
-            if room == 0 {
-                break;
-            }
-            for i in 0..room.min(s.pending()) {
-                if let Some(row) = s.row(i) {
-                    rows.push(row);
-                }
-            }
-        }
-        rows
-    }
-}
-
 /// Prefix length before the first visual span.
 pub(crate) fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
     match visual {
@@ -227,9 +233,9 @@ pub(crate) fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
 }
 
 impl Engine {
-    /// Device bytes the runner holds now.
+    /// Device and unified host-pool bytes the runner holds now.
     pub fn bytes(&self) -> u64 {
-        self.runner.held().total()
+        self.runner.held().total() + self.runner.base().host_pool
     }
 
     /// Bytes the device reports. Zero when it reports none.
@@ -292,28 +298,6 @@ impl Engine {
             true => Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]),
             false => Wants::role(&self.graph, self.full, Role::Tokens),
         }
-    }
-
-    /// Fast-path diagnostic report for a `rows`-row decode launch.
-    pub fn lowering_report(&mut self, rows: usize) -> Result<Report, Error> {
-        self.explained(Launch::Decode(rows))
-    }
-
-    /// The report for one prompt's prefill step of `rows`.
-    pub fn prefill_report(&mut self, rows: usize) -> Result<Report, Error> {
-        self.explained(Launch::Prefill(rows))
-    }
-
-    fn explained(&mut self, launch: Launch) -> Result<Report, Error> {
-        let view = Lowering {
-            graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
-            full: self.full,
-            taps: self.taps.is_some(),
-            slots: self.slots,
-            context: self.context,
-            device: &self.device,
-        };
-        Ok(view.explain(&mut self.plans, launch)?.report)
     }
 
     /// Where kernel compiles report while plans build.
@@ -548,7 +532,7 @@ impl<'a> Batch<'a> {
     fn place_coalesced(&mut self) -> Result<Option<(usize, ExactAdopt, usize)>, Error> {
         let (exact, st) = (self.exact_reuse(), self.engine.stateful());
         let on = !self.waiting.is_empty()
-            && self.engine.rank().is_none()
+            && self.engine.rank().is_none_or(|r| r == 0)
             && self.engine.bounded_plan().is_none()
             && (exact || (!st && self.reuse_exact));
         for pregrow in [true, false] {
@@ -585,12 +569,9 @@ impl<'a> Batch<'a> {
             {
                 return Err(Error::RowPlace);
             }
-            let skip = if self.engine.stateful() {
-                skip
-            } else {
-                self.engine
-                    .restore_kv(self.kept.as_mut(), ad.slot, text, skip, true)?
-            };
+            let skip = self
+                .engine
+                .restore_kv(self.kept.as_mut(), ad.slot, text, skip, true)?;
             if skip > 0 {
                 self.engine.seed_ple(ad.slot, &tokens[..skip]);
             }
@@ -653,33 +634,33 @@ impl<'a> Batch<'a> {
             let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
             let text_end = visual_cut(request.visual.as_ref(), limit);
             let skip = self.adopt(&ad, &request.tokens[..limit], text_end)?;
+            if let Some(msg) =
+                self.check_admit_budget(request.tokens.len(), request.tokens.len() - skip)?
+            {
+                let mut sink = sink;
+                sink(Event::Error {
+                    message: msg,
+                    retryable: !self.active.is_empty(),
+                });
+                let snaps = SnapTrack::adopted(ad.snaps, ad.restored).into_snaps();
+                self.release_slot(
+                    ad.slot,
+                    request.tokens[..skip].to_vec(),
+                    snaps,
+                    (skip, request.visual.as_ref()),
+                );
+                self.maybe_shrink_kv_pool()?;
+                continue;
+            }
             let marks = self.plan_marks(&request.tokens, skip, &request);
             PROMPT.add(request.tokens.len() as u64);
             if skip > 0 {
                 PROMPT_CACHED.add(skip as u64);
             }
             QUEUE_WAIT.observe(enqueued.elapsed().as_micros() as u64);
-            let sampler = Sampler::of(&request);
-            let mut seq = Seq {
-                slot: ad.slot,
-                pending: request.tokens[skip..].iter().copied().collect(),
-                history: request.tokens[..skip].to_vec(),
-                prompt_len: request.tokens.len(),
-                refeed: request.tokens.len(),
-                waited: 0,
-                snaps: SnapTrack::adopted(ad.snaps, ad.restored),
-                request,
-                sink,
-                fed: skip,
-                start_pos: skip,
-                made: 0,
-                next: Allowed::Any,
-                edits: Vec::new(),
-                sampler,
-                marks,
-                prompt_lp_sent: 0,
-                live: None,
-            };
+            let snaps = SnapTrack::adopted(ad.snaps, ad.restored);
+            let mut seq = Seq::new(ad.slot, request, sink, skip, snaps);
+            seq.marks = marks;
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
             if skip > 0 {
@@ -834,6 +815,104 @@ impl<'a> Batch<'a> {
         ran
     }
 
+    /// Advances dropped sampling picks when `spec:exact_sampled` is off.
+    fn tick_dropped(&mut self, owners: &[(usize, bool)]) {
+        let mut exact = None;
+        for &(at, keep) in owners {
+            if !keep
+                && !self.active[at].request.sampling.greedy()
+                && !*exact.get_or_insert_with(|| self.engine.exact_sampled())
+            {
+                self.active[at].sampler.unit();
+            }
+        }
+    }
+
+    /// Runs the device launch for `rows` without mutating sequence positions.
+    fn launch_rows(
+        &mut self,
+        rows: &[Row],
+        ends: &[u32],
+        owners: &[(usize, bool)],
+        budget: usize,
+    ) -> Result<StepOut, Error> {
+        // Every pick is dropped, so skip the head.
+        if owners.iter().all(|&(_, keep)| !keep) {
+            if self.engine.has_ple() && owners.len() == 1 {
+                self.hint_ple(owners[0].0, rows.len(), budget);
+            }
+            let early = self.can_yoco_early(rows, owners);
+            match early {
+                true => self.engine.fill_early(rows)?,
+                false => self.engine.fill(rows)?,
+            }
+            self.tick_dropped(owners);
+            return Ok(StepOut::Filled(early));
+        }
+        let is_s = |s: &Seq| !s.request.sampling.greedy();
+        let kept = |p: &dyn Fn(&Seq) -> bool| owners.iter().any(|&(a, k)| k && p(&self.active[a]));
+        let sampling = kept(&is_s);
+        let edited = kept(&|s| !s.edits.is_empty());
+        // Edits the device head cannot hold go to the host.
+        let host_ed = edited && kept(&|s| !self.engine.edits_for_device(&s.edits));
+        let need_lp = kept(&|s| s.request.logprobs.is_some());
+        let any_s = self.active.iter().any(is_s);
+        let need_logits = sampling || need_lp || host_ed || (any_s && self.engine.narrow_logits());
+        let drop_s = owners.iter().any(|&(a, k)| !k && is_s(&self.active[a]));
+        let exact = need_logits && drop_s && self.engine.exact_sampled();
+        let device = !need_lp && self.engine.can_sample_rows();
+        let picked = match (need_logits, edited, self.allowed(owners)) {
+            (true, false, allowed)
+                if device && (allowed.is_none() || self.engine.device_masks()) =>
+            {
+                let mut params = Vec::with_capacity(owners.len());
+                for &(at, keep) in owners {
+                    let s = &mut self.active[at].sampler;
+                    params.push(match keep || !exact {
+                        true => s.device_row(),
+                        false => s.ahead_row_temp(0, s.active_temp()),
+                    });
+                }
+                let masks = allowed.as_deref();
+                Picked::Ids(self.engine.last_sampled(rows, &params, masks)?)
+            }
+            (true, _, allowed) => {
+                let (mut logits, vocab) = self.engine.last_logits(rows)?;
+                let (mut weights, mut units, mut lps) = (Vec::new(), Vec::new(), Vec::new());
+                for (k, &(at, keep)) in owners.iter().enumerate() {
+                    let seq = &mut self.active[at];
+                    let row = &mut logits[k * vocab..(k + 1) * vocab];
+                    let (s, mask) = (&mut seq.sampler, allowed.as_ref().map(|a| &a[k]));
+                    let w = s.weights(row, mask, if keep { &seq.edits } else { &[] });
+                    let u = match keep || !exact {
+                        true => s.unit(),
+                        false => s.unit_at(0),
+                    };
+                    let lp = seq.request.logprobs.filter(|_| keep);
+                    lps.push(lp.map(|n| TokenLogprob::drawn(&w, u, row, n)));
+                    weights.push(w);
+                    units.push(u);
+                }
+                Picked::Drawn(weights, units, lps)
+            }
+            (false, true, allowed) => {
+                let allowed = allowed.unwrap_or_else(|| vec![Allowed::Any; ends.len()]);
+                let ed = |&(a, k): &(usize, bool)| if k { &self.active[a].edits[..] } else { &[] };
+                let edits: Vec<&[Edit]> = owners.iter().map(ed).collect();
+                Picked::Ids(self.engine.last_edited(rows, &allowed, &edits)?)
+            }
+            (false, false, Some(allowed)) => {
+                Picked::Ids(self.engine.guided(rows, &allowed, !any_s)?)
+            }
+            (false, false, None) if any_s => Picked::Ids(self.engine.last_checked(rows)?),
+            (false, false, None) => Picked::Ids(self.engine.last(rows)?),
+        };
+        if !need_logits {
+            self.tick_dropped(owners);
+        }
+        Ok(StepOut::Picked(picked))
+    }
+
     fn turn(&mut self) -> Result<bool, Error> {
         self.drop_cancelled()?;
         self.policy.turn(&self.active, self.engine.context);
@@ -858,91 +937,29 @@ impl<'a> Batch<'a> {
             match self.page(&rows) {
                 Ok(()) => break rows,
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt() => continue,
-                Err(e) => return Err(e),
+                Err(e) => return self.fail_over_budget(&rows, e),
             }
         };
         let ends = ends(&rows);
         let owners = self.owners(&rows, &ends);
-        let sampling = owners
-            .iter()
-            .any(|&(at, keep)| keep && !self.active[at].request.sampling.greedy());
-        let edited = owners
-            .iter()
-            .any(|&(at, keep)| keep && !self.active[at].edits.is_empty());
-        // Edits the device head cannot hold go to the host.
-        let fits = owners
-            .iter()
-            .all(|&(at, keep)| !keep || self.engine.edits_fit(self.active[at].edits.len()));
-        // Every pick is dropped, so skip the head.
-        if owners.iter().all(|&(_, keep)| !keep) {
-            if self.engine.has_ple() && owners.len() == 1 {
-                self.hint_ple(owners[0].0, rows.len(), budget);
-            }
-            let early = self.can_yoco_early(&rows, &owners);
-            if early {
-                self.engine.fill_early(&rows)?;
-            } else {
-                self.engine.fill(&rows)?;
-            }
-            self.launched(&owners, rows.len());
-            for &(at, _) in &owners {
-                let seq = &mut self.active[at];
-                let n = rows.iter().filter(|r| r.slot == seq.slot).count();
-                seq.advance(n, Target::Ids(&[]), None);
-            }
-            for &(at, _) in &owners {
-                self.save_points(at, !early)?;
-            }
-            return Ok(true);
-        }
-        let need_lp = owners
-            .iter()
-            .any(|&(at, keep)| keep && self.active[at].request.logprobs.is_some());
-        let draw = sampling || need_lp || (edited && !fits);
-        let device = !need_lp && self.engine.can_sample_rows();
-        let mut picked = match (draw, edited, self.allowed(&owners)) {
-            (true, false, allowed)
-                if device && (allowed.is_none() || self.engine.device_masks()) =>
-            {
-                let mut params = Vec::with_capacity(owners.len());
+        let launched = match self.launch_rows(&rows, &ends, &owners, budget) {
+            Ok(out) => out,
+            Err(e) => return self.fail_over_budget(&rows, e),
+        };
+        let mut picked = match launched {
+            StepOut::Filled(early) => {
+                self.launched(&owners, rows.len());
                 for &(at, _) in &owners {
-                    let s = &self.active[at].sampler;
-                    params.push(s.ahead_row_temp(0, s.active_temp()));
+                    let seq = &mut self.active[at];
+                    let n = rows.iter().filter(|r| r.slot == seq.slot).count();
+                    seq.advance(n, Target::Ids(&[]), None);
                 }
-                let masks = allowed.as_deref();
-                Picked::Ids(self.engine.last_sampled(&rows, &params, masks)?)
-            }
-            (true, _, allowed) => {
-                let (mut logits, vocab) = self.engine.last_logits(&rows)?;
-                let mut weights = Vec::with_capacity(ends.len());
-                let mut units = Vec::with_capacity(ends.len());
-                let mut lps = Vec::with_capacity(ends.len());
-                for (k, &(at, keep)) in owners.iter().enumerate() {
-                    let seq = &self.active[at];
-                    let row = &mut logits[k * vocab..(k + 1) * vocab];
-                    let edits: &[Edit] = if keep { &seq.edits } else { &[] };
-                    let mask = allowed.as_ref().map(|a| &a[k]);
-                    let w = seq.sampler.weights(row, mask, edits);
-                    let u = seq.sampler.unit_at(0);
-                    let lp = (seq.request.logprobs)
-                        .filter(|_| keep)
-                        .map(|top_n| TokenLogprob::drawn(&w, u, row, top_n));
-                    weights.push(w);
-                    units.push(u);
-                    lps.push(lp);
+                for &(at, _) in &owners {
+                    self.save_points(at, !early)?;
                 }
-                Picked::Drawn(weights, units, lps)
+                return Ok(true);
             }
-            (false, true, allowed) => {
-                let allowed = allowed.unwrap_or_else(|| vec![Allowed::Any; ends.len()]);
-                let mut edits: Vec<&[Edit]> = Vec::with_capacity(ends.len());
-                for &(at, keep) in &owners {
-                    edits.push(if keep { &self.active[at].edits } else { &[] });
-                }
-                Picked::Ids(self.engine.last_edited(&rows, &allowed, &edits)?)
-            }
-            (false, false, Some(allowed)) => Picked::Ids(self.engine.last_guided(&rows, &allowed)?),
-            (false, false, None) => Picked::Ids(self.engine.last(&rows)?),
+            StepOut::Picked(p) => p,
         };
         self.launched(&owners, rows.len());
         // Advance every slot before optional checkpoint saves.
@@ -954,10 +971,6 @@ impl<'a> Batch<'a> {
                 continue;
             };
             let at_prefill = seq.fed + n <= seq.prompt_len;
-            // Only a completed prefix takes a draw.
-            if owners[k].1 && !seq.request.sampling.greedy() {
-                seq.sampler.unit();
-            }
             let lp = picked.take_lp(k);
             if let Some(reason) = seq.advance(n, picked.target(k), lp) {
                 (seq.sink)(Event::Done(reason));

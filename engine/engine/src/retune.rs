@@ -89,6 +89,8 @@ impl Engine {
             || self.owned_sync.is_some()
             || (!ranked && !self.runner.base().extra_weights.is_empty());
         let pins_changed = self.device.pins.mixed != settled.pins.mixed
+            || self.device.pins.input_scales != settled.pins.input_scales
+            || self.device.pins.share_align != settled.pins.share_align
             || self.graph.weights.iter().any(|w| {
                 self.device.pins.form(&w.path).name() != settled.pins.form(&w.path).name()
             });
@@ -102,7 +104,7 @@ impl Engine {
             .as_ref()
             .unwrap_or_else(|| self.runner.plan());
         let local_ready = !(staged
-            || self.disk.is_some()
+            || self.kv_store.is_some()
             || pins_changed
             || kept_changed
             || has_resident(active)

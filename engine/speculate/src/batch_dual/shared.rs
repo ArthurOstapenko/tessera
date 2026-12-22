@@ -2,8 +2,8 @@ use super::interleave::{Cooldown, Interleave};
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
 use crate::dual::DualSelector;
 use crate::spec_len::{CostModel, SpecLen};
-use tessera_engine_comm::Writer;
 use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf};
+use tessera_lower::Writer;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
 pub(crate) use tessera_speculate_core::adaptive::{alloc_batch_drafts, init_adaptive, taps_slice};
 use tessera_speculate_core::follow::{pool_shape, sync_bytes_eq};
@@ -166,42 +166,57 @@ fn dual_with_growth_taps<P: KeptPeer>(
             }
             continue;
         }
-        let code = match &res {
-            Ok(()) => 3usize,
-            Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => 2,
-            Err(Error::Kept(tessera_kv::Error::TierFull)) => 1,
-            Err(_) => 0,
-        };
-        match core.target.sync_min(code)? {
-            3 => return Ok(()),
-            1 => return Err(Error::Kept(tessera_kv::Error::TierFull)),
-            0 => {
-                return Err(match res {
-                    Err(e)
-                        if !matches!(
-                            e,
-                            Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull)
-                        ) =>
-                    {
-                        e
-                    }
-                    _ => Error::RowPlace,
-                });
-            }
-            _ => {
-                let mine = match &res {
-                    Err(Error::Kept(tessera_kv::Error::NoRoom(e))) => (*e).min(u32::MAX as usize),
-                    _ => 0,
-                };
-                let extra = u32::MAX as usize - core.target.sync_min(u32::MAX as usize - mine)?;
+        let (status, need, err) = match res {
+            Ok(()) => (4usize, 0u32, None),
+            Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
                 let cur = core.kept.as_ref().map_or(0, Kept::pool_pages);
-                let target = core.grown(cur).max(cur + extra);
+                match cur
+                    .checked_add(extra.max(1))
+                    .and_then(|n| u32::try_from(n).ok())
+                {
+                    Some(n) => (3, n, None),
+                    None => (2, 0, None),
+                }
+            }
+            Err(Error::Kept(tessera_kv::Error::TierFull)) => (1, 0, None),
+            Err(e) => (0, 0, Some(e)),
+        };
+        match core.target.sync_min(status)? {
+            4 => return Ok(()),
+            0 => return Err(err.unwrap_or(Error::RowPlace)),
+            1 => return Err(Error::Kept(tessera_kv::Error::TierFull)),
+            2 => return Err(Error::Kept(tessera_kv::Error::NoRoom(1))),
+            _ => {
+                let inv = core.target.sync_min((u32::MAX - need) as usize)? as u32;
+                let min_pages = (u32::MAX - inv) as usize;
                 tessera_speculate_core::follow::preserve_taps(core.target, &mut live_taps)?;
-                if !dual_grow_kv_pool(core, peer, target, true)? {
-                    return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                if !dual_grow_kv_pool(core, peer, min_pages, true)? {
+                    return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));
                 }
             }
         }
+    }
+}
+
+type KeptCopySnapshot = (
+    Option<tessera_engine_hooks::KeptGrowSnapshot>,
+    Option<tessera_engine_hooks::LanesSnapshot>,
+    Option<tessera_engine_hooks::LanesSnapshot>,
+);
+
+fn restore_kept_snapshot(
+    core: &mut BatchCore<'_>,
+    peer: &mut impl KeptPeer,
+    (kept, target, peer_lanes): KeptCopySnapshot,
+) {
+    if let (Some(snapshot), Some(kept)) = (kept, core.kept.as_mut()) {
+        kept.restore_grow(snapshot);
+    }
+    if let (Some(snapshot), Some(lanes)) = (target, core.target.lanes_mut()) {
+        lanes.restore(snapshot);
+    }
+    if let (Some(snapshot), Some(lanes)) = (peer_lanes, peer.peer_lanes_mut()) {
+        lanes.restore(snapshot);
     }
 }
 
@@ -215,23 +230,45 @@ fn sync_kept_copies(
         Option<&mut Lanes>,
     ) -> Result<Vec<tessera_kv::PageCopy>, Error>,
 ) -> Result<(), Error> {
-    dual_with_growth_taps(core, peer, live_taps, |core, peer| {
-        let (Some(kept), Some(page)) = (&mut core.kept, core.target.lanes().map(|l| l.page)) else {
-            return Ok(());
-        };
-        let copies = grow(
-            kept,
-            core.target.lanes_mut().expect("target lanes"),
-            peer.peer_lanes_mut(),
-        )?;
-        if !copies.is_empty() {
-            core.target.copy_kept_pages(page, &copies, None)?;
-            if peer.peer_lanes().is_some() {
-                peer.peer_copy_pages(page, &copies)?;
+    let mut rollback = None;
+    let res = dual_with_growth_taps(core, peer, live_taps, |core, peer| {
+        rollback = Some((
+            core.kept.as_ref().map(Kept::grow_snapshot),
+            core.target.lanes().map(Lanes::snapshot),
+            peer.peer_lanes().map(Lanes::snapshot),
+        ));
+        let res: Result<(), Error> = (|| {
+            let (Some(kept), Some(page)) =
+                (&mut core.kept, core.target.lanes().map(|l| l.page))
+            else {
+                return Ok(());
+            };
+            let copies = grow(
+                kept,
+                core.target.lanes_mut().expect("target lanes"),
+                peer.peer_lanes_mut(),
+            )?;
+            if !copies.is_empty() {
+                core.target.copy_kept_pages(page, &copies, None)?;
+                if peer.peer_lanes().is_some() {
+                    peer.peer_copy_pages(page, &copies)?;
+                }
             }
+            Ok(())
+        })();
+        if res.is_err()
+            && let Some(snapshot) = rollback.take()
+        {
+            restore_kept_snapshot(core, peer, snapshot);
         }
-        Ok(())
-    })
+        res
+    });
+    if res.is_err()
+        && let Some(snapshot) = rollback
+    {
+        restore_kept_snapshot(core, peer, snapshot);
+    }
+    res
 }
 
 pub(crate) fn dual_ensure_pages(

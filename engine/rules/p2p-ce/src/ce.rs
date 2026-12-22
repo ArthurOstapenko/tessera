@@ -1,0 +1,592 @@
+//! Copy-Engine DMA collectives with pluggable wire codecs.
+
+use crate::wire::WireCodec;
+use tessera_device::resident::{Error, backend};
+use tessera_device::{Options, flatten};
+use tessera_gpukit::backend::Backend as Gpu;
+use tessera_gpukit::device::{Device, DeviceBuffer};
+use tessera_gpukit::launch::{KernelArgs, Launch};
+use tessera_mem::DType;
+
+const SOURCE: &str = include_str!("p2p_ce.kernel");
+
+/// Maximum ranks in one `p2p_ce` group.
+pub const MAX_RANKS: usize = 8;
+
+/// Ack-page byte offsets for `p2p_ce` state.
+const WAR_ACK_OFF: u64 = 1024;
+const RS_FLAG_OFF: u64 = 1152;
+const AG_FLAG_OFF: u64 = 1280;
+const CE_SEQ_OFF: u64 = 1408;
+
+/// Default minimum payload bytes for `p2p_ce`.
+pub const DEFAULT_MIN_BYTES: usize = 256 << 10;
+
+/// Returns raw `p2p_ce` kernel source for tests.
+#[cfg(test)]
+pub(crate) fn source() -> &'static str {
+    SOURCE
+}
+
+/// Configuration for opening `P2pCe` over an IPC area.
+#[derive(Clone, Copy, Debug)]
+pub struct CeConfig {
+    pub table: [u64; MAX_RANKS],
+    pub areas: u64,
+    pub p2p_seq: u64,
+    pub base_seq: u64,
+    pub max_bytes: usize,
+    pub slot_bytes: usize,
+    pub ack_off: u64,
+    pub rank: u32,
+    pub ranks: u32,
+    pub grid: u32,
+    pub min_bytes: usize,
+    pub prefer_i8: bool,
+    pub ring_mode: bool,
+}
+
+/// Resolves `(codec, slice_elems)` if `p2p_ce` can serve `total`.
+pub fn eligible(
+    ranks: u32,
+    total: usize,
+    elem_bytes: usize,
+    wire: DType,
+    prefer_i8: bool,
+    min_bytes: usize,
+) -> Option<(WireCodec, usize)> {
+    let nr = ranks as usize;
+    if !(2..=MAX_RANKS).contains(&nr) || total == 0 || !total.is_multiple_of(nr) {
+        return None;
+    }
+    if total * elem_bytes < min_bytes {
+        return None;
+    }
+    let codec = WireCodec::from_dtype(wire, prefer_i8)?;
+    let slice = total / nr;
+    if !slice.is_multiple_of(codec.align()) {
+        return None;
+    }
+    Some((codec, slice))
+}
+
+/// Compiled kernels and IPC addresses for `p2p_ce`.
+pub struct P2pCe<D: Device> {
+    begin: D::Kernel,
+    sync: D::Kernel,
+    ack: D::Kernel,
+    drain: D::Kernel,
+    signal_one: D::Kernel,
+    wait_one: D::Kernel,
+    pack_one: [D::Kernel; 5],
+    reduce: [D::Kernel; 5],
+    unpack: [D::Kernel; 5],
+    rs_hop: [D::Kernel; 5],
+    unpack_one: [D::Kernel; 5],
+    send_buf: DeviceBuffer<D>,
+    cfg: CeConfig,
+}
+
+impl<D> P2pCe<D>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+{
+    /// Compiles `p2p_ce` kernels and initializes sequence state.
+    pub fn open(ctx: &D, mut cfg: CeConfig) -> Result<Option<Self>, Error> {
+        if D::BACKEND != Gpu::Cuda || cfg.ranks < 2 {
+            return Ok(None);
+        }
+        cfg.grid = cfg.grid.clamp(1, 128);
+        cfg.ring_mode = cfg.ring_mode && cfg.ranks >= 3;
+        let options = Options::plain(backend::<D>()?);
+        let flat = flatten("p2p_ce.kernel", SOURCE, &|_| None, &options)?.text;
+        let compile = |entry: &str| ctx.compile(&flat, entry);
+        let compile_all = |kind: &str| -> Result<[<D as Device>::Kernel; 5], Error> {
+            let mut out = Vec::with_capacity(5);
+            for codec in WireCodec::ALL {
+                out.push(compile(&format!(
+                    "tessera_p2p_ce_{kind}_{}",
+                    codec.suffix()
+                ))?);
+            }
+            Ok(out.try_into().ok().expect("five wire codecs"))
+        };
+        let send_buf = DeviceBuffer::alloc(ctx, cfg.max_bytes)?;
+        let my_area = cfg.table[cfg.rank as usize];
+        let war_init = [cfg.base_seq; MAX_RANKS];
+        let war_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(war_init.as_ptr().cast(), size_of_val(&war_init)) };
+        ctx.upload(my_area + cfg.ack_off + WAR_ACK_OFF, war_bytes)?;
+        ctx.upload(
+            my_area + cfg.ack_off + CE_SEQ_OFF,
+            &cfg.base_seq.to_ne_bytes(),
+        )?;
+        ctx.finish()?;
+        Ok(Some(Self {
+            begin: compile("tessera_p2p_ce_begin")?,
+            sync: compile("tessera_p2p_ce_sync")?,
+            ack: compile("tessera_p2p_ce_ack")?,
+            drain: compile("tessera_p2p_ce_drain")?,
+            signal_one: compile("tessera_p2p_ce_sig")?,
+            wait_one: compile("tessera_p2p_ce_wait")?,
+            pack_one: compile_all("pack_one")?,
+            reduce: compile_all("reduce")?,
+            unpack: compile_all("unpack")?,
+            rs_hop: compile_all("rs_hop")?,
+            unpack_one: compile_all("unpack_one")?,
+            send_buf,
+            cfg,
+        }))
+    }
+
+    fn my_area(&self) -> u64 {
+        self.cfg.table[self.cfg.rank as usize]
+    }
+
+    fn next_area(&self) -> u64 {
+        self.cfg.table[((self.cfg.rank + 1) % self.cfg.ranks) as usize]
+    }
+
+    fn ce_seq_ptr(&self) -> u64 {
+        self.my_area() + self.cfg.ack_off + CE_SEQ_OFF
+    }
+
+    fn slot_ptr(&self, area: u64, slot: u32) -> u64 {
+        area + (slot as u64) * self.cfg.slot_bytes as u64
+    }
+
+    fn begin_op(&self, ctx: &D, fault: u64, timeout: u64) -> Result<(), Error> {
+        let mut a = KernelArgs::new();
+        a.device_ptr(self.cfg.areas)
+            .device_ptr(self.cfg.p2p_seq)
+            .device_ptr(self.ce_seq_ptr())
+            .u32(self.cfg.ranks)
+            .u32(self.cfg.rank)
+            .u64(self.cfg.ack_off)
+            .device_ptr(fault)
+            .u64(timeout);
+        Ok(ctx.launch(&self.begin, (1, 1, 1), (1, 1, 1), 0, &mut a)?)
+    }
+
+    fn sync_all(&self, ctx: &D, flag_off: u64, fault: u64, timeout: u64) -> Result<(), Error> {
+        let mut a = KernelArgs::new();
+        a.device_ptr(self.cfg.areas)
+            .device_ptr(self.ce_seq_ptr())
+            .u64(flag_off)
+            .u32(self.cfg.ranks)
+            .u32(self.cfg.rank)
+            .u64(self.cfg.ack_off)
+            .device_ptr(fault)
+            .u64(timeout);
+        Ok(ctx.launch(&self.sync, (1, 1, 1), (1, 1, 1), 0, &mut a)?)
+    }
+
+    fn post_ack(&self, ctx: &D) -> Result<(), Error> {
+        let mut a = KernelArgs::new();
+        a.device_ptr(self.cfg.areas)
+            .device_ptr(self.ce_seq_ptr())
+            .u32(self.cfg.ranks)
+            .u32(self.cfg.rank)
+            .u64(self.cfg.ack_off);
+        Ok(ctx.launch(&self.ack, (1, 1, 1), (1, 1, 1), 0, &mut a)?)
+    }
+
+    /// Waits for peers' WAR acks before SM-store `P2p` reuses `area`.
+    pub fn drain_war(&self, ctx: &D, fault: u64, timeout: u64) -> Result<(), Error> {
+        let mut a = KernelArgs::new();
+        a.device_ptr(self.cfg.areas)
+            .device_ptr(self.ce_seq_ptr())
+            .u32(self.cfg.ranks)
+            .u32(self.cfg.rank)
+            .u64(self.cfg.ack_off)
+            .device_ptr(fault)
+            .u64(timeout);
+        Ok(ctx.launch(&self.drain, (1, 1, 1), (1, 1, 1), 0, &mut a)?)
+    }
+
+    fn signal_hop(&self, ctx: &D, flag_off: u64, step: u32) -> Result<(), Error> {
+        let mut a = KernelArgs::new();
+        a.device_ptr(self.next_area() + self.cfg.ack_off + flag_off + u64::from(step) * 8)
+            .device_ptr(self.ce_seq_ptr());
+        Ok(ctx.launch(&self.signal_one, (1, 1, 1), (1, 1, 1), 0, &mut a)?)
+    }
+
+    fn wait_hop(
+        &self,
+        ctx: &D,
+        flag_off: u64,
+        step: u32,
+        fault: u64,
+        timeout: u64,
+    ) -> Result<(), Error> {
+        let mut a = KernelArgs::new();
+        a.device_ptr(self.my_area() + self.cfg.ack_off + flag_off + u64::from(step) * 8)
+            .device_ptr(self.ce_seq_ptr())
+            .device_ptr(fault)
+            .u64(timeout);
+        Ok(ctx.launch(&self.wait_one, (1, 1, 1), (1, 1, 1), 0, &mut a)?)
+    }
+
+    fn check_slice(
+        &self,
+        from: u64,
+        to: u64,
+        (start, part, total): (usize, usize, usize),
+        wire: DType,
+        bf16: bool,
+    ) -> Option<(WireCodec, usize)> {
+        let mask = if bf16 { 7u64 } else { 15u64 };
+        if ((from | to) & mask) != 0
+            || part == 0
+            || start != self.cfg.rank as usize * part
+            || part * self.cfg.ranks as usize != total
+        {
+            return None;
+        }
+        eligible(
+            self.cfg.ranks,
+            total,
+            if bf16 { 2 } else { 4 },
+            wire,
+            self.cfg.prefer_i8,
+            self.cfg.min_bytes,
+        )
+    }
+
+    fn launch_grid(
+        &self,
+        ctx: &D,
+        kernel: &<D as Device>::Kernel,
+        args: &mut KernelArgs,
+    ) -> Result<(), Error> {
+        Ok(ctx.launch(kernel, (self.cfg.grid, 1, 1), (256, 1, 1), 0, args)?)
+    }
+
+    fn launch_pack(
+        &self,
+        ctx: &D,
+        codec: WireCodec,
+        src: u64,
+        elem_off: u32,
+        m: u32,
+        bf16: bool,
+    ) -> Result<(), Error> {
+        let mut a = KernelArgs::new();
+        a.u64(src)
+            .u64(self.send_buf.device_ptr())
+            .u32(elem_off)
+            .u32(m)
+            .u32(u32::from(bf16));
+        self.launch_grid(ctx, &self.pack_one[codec.slot()], &mut a)
+    }
+
+    fn run_rs_ring(
+        &self,
+        ctx: &D,
+        codec: WireCodec,
+        (from, to): (u64, u64),
+        (slice, off, m): (usize, usize, usize),
+        (dst_in_slice, bf16, keep_send): (bool, bool, bool),
+        (fault, timeout): (u64, u64),
+    ) -> Result<(), Error> {
+        let (nr, me) = (self.cfg.ranks, self.cfg.rank);
+        let send_ptr = self.send_buf.device_ptr();
+        let wbytes = codec.ring_bytes(m);
+        let s0 = (me + nr - 1) % nr;
+        self.launch_pack(
+            ctx,
+            codec,
+            from,
+            (s0 as usize * slice + off) as u32,
+            m as u32,
+            bf16,
+        )?;
+        ctx.copy_d2d(self.slot_ptr(self.next_area(), 0), send_ptr, wbytes)?;
+        self.signal_hop(ctx, RS_FLAG_OFF, 0)?;
+        for s in 1..nr {
+            let idx = (me + nr - 1 - s) % nr;
+            let last = s + 1 == nr;
+            let elem_off = (idx as usize * slice + off) as u32;
+            let dst_off = if dst_in_slice { off as u32 } else { elem_off };
+            self.wait_hop(ctx, RS_FLAG_OFF, s - 1, fault, timeout)?;
+            let mut r = KernelArgs::new();
+            r.u64(from)
+                .u64(self.slot_ptr(self.my_area(), s - 1))
+                .u64(send_ptr)
+                .u64(to)
+                .u32(elem_off)
+                .u32(dst_off)
+                .u32(m as u32)
+                .u32(u32::from(bf16))
+                .u32(u32::from(last))
+                .u32(u32::from(!last || keep_send));
+            self.launch_grid(ctx, &self.rs_hop[codec.slot()], &mut r)?;
+            if !last {
+                ctx.copy_d2d(self.slot_ptr(self.next_area(), s), send_ptr, wbytes)?;
+                self.signal_hop(ctx, RS_FLAG_OFF, s)?;
+            }
+        }
+        self.post_ack(ctx)
+    }
+
+    fn run_ag_ring(
+        &self,
+        ctx: &D,
+        codec: WireCodec,
+        to: u64,
+        (slice, off, m): (usize, usize, usize),
+        bf16: bool,
+        (fault, timeout): (u64, u64),
+    ) -> Result<(), Error> {
+        let (nr, me) = (self.cfg.ranks, self.cfg.rank);
+        let wbytes = codec.ring_bytes(m);
+        ctx.copy_d2d(
+            self.slot_ptr(self.next_area(), nr),
+            self.send_buf.device_ptr(),
+            wbytes,
+        )?;
+        self.signal_hop(ctx, AG_FLAG_OFF, 0)?;
+        for s in 1..nr {
+            let idx = (me + nr - s) % nr;
+            let dst_off = (idx as usize * slice + off) as u32;
+            self.wait_hop(ctx, AG_FLAG_OFF, s - 1, fault, timeout)?;
+            let src_slot = self.slot_ptr(self.my_area(), nr + s - 1);
+            if s + 1 < nr {
+                ctx.copy_d2d(self.slot_ptr(self.next_area(), nr + s), src_slot, wbytes)?;
+                self.signal_hop(ctx, AG_FLAG_OFF, s)?;
+            }
+            let mut u = KernelArgs::new();
+            u.u64(src_slot)
+                .u64(to)
+                .u32(dst_off)
+                .u32(m as u32)
+                .u32(u32::from(bf16));
+            self.launch_grid(ctx, &self.unpack_one[codec.slot()], &mut u)?;
+        }
+        self.post_ack(ctx)
+    }
+
+    fn send_peers(
+        &self,
+        ctx: &D,
+        par: u32,
+        wbytes: usize,
+        mut before: impl FnMut(u32) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (nr, me) = (self.cfg.ranks, self.cfg.rank);
+        let send_ptr = self.send_buf.device_ptr();
+        for s in 1..nr {
+            let peer = (me + s) % nr;
+            before(peer)?;
+            let dst = self.slot_ptr(self.cfg.table[peer as usize], par * nr + me);
+            ctx.copy_d2d(dst, send_ptr, wbytes)?;
+        }
+        Ok(())
+    }
+
+    fn run_rs_direct(
+        &self,
+        ctx: &D,
+        (codec, par): (WireCodec, u32),
+        (from, to): (u64, u64),
+        (slice, off, m): (usize, usize, usize),
+        (dst_in_slice, bf16, keep_send): (bool, bool, bool),
+        (fault, timeout): (u64, u64),
+    ) -> Result<(), Error> {
+        let (nr, me) = (self.cfg.ranks, self.cfg.rank);
+        let send_ptr = self.send_buf.device_ptr();
+        self.send_peers(ctx, par, codec.ring_bytes(m), |peer| {
+            let elem_off = (peer as usize * slice + off) as u32;
+            self.launch_pack(ctx, codec, from, elem_off, m as u32, bf16)
+        })?;
+        self.sync_all(ctx, RS_FLAG_OFF, fault, timeout)?;
+        let recv_base = self.slot_ptr(self.my_area(), par * nr);
+        let elem_off = (me as usize * slice + off) as u32;
+        let dst_off = if dst_in_slice { off as u32 } else { elem_off };
+        let mut r = KernelArgs::new();
+        r.u64(from)
+            .u64(recv_base)
+            .u64(self.cfg.slot_bytes as u64)
+            .u64(send_ptr)
+            .u64(to)
+            .u32(elem_off)
+            .u32(dst_off)
+            .u32(m as u32)
+            .u32(me)
+            .u32(nr)
+            .u32(u32::from(bf16))
+            .u32(u32::from(keep_send));
+        self.launch_grid(ctx, &self.reduce[codec.slot()], &mut r)?;
+        self.post_ack(ctx)
+    }
+
+    fn run_ag_direct(
+        &self,
+        ctx: &D,
+        (codec, par): (WireCodec, u32),
+        to: u64,
+        (slice, off, m): (usize, usize, usize),
+        bf16: bool,
+        (fault, timeout): (u64, u64),
+    ) -> Result<(), Error> {
+        let (nr, me) = (self.cfg.ranks, self.cfg.rank);
+        self.send_peers(ctx, par, codec.ring_bytes(m), |_| Ok(()))?;
+        self.sync_all(ctx, AG_FLAG_OFF, fault, timeout)?;
+        let mut u = KernelArgs::new();
+        u.u64(self.slot_ptr(self.my_area(), par * nr))
+            .u64(self.cfg.slot_bytes as u64)
+            .u64(to)
+            .u32(slice as u32)
+            .u32(off as u32)
+            .u32(m as u32)
+            .u32(me)
+            .u32(nr)
+            .u32(u32::from(bf16));
+        self.launch_grid(ctx, &self.unpack[codec.slot()], &mut u)?;
+        self.post_ack(ctx)
+    }
+
+    fn for_chunks(
+        &self,
+        codec: WireCodec,
+        slice: usize,
+        mut step: impl FnMut(usize, usize) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        let max_m = codec.max_ring_elems(self.cfg.max_bytes);
+        let mut off = 0;
+        while off < slice {
+            let m = (slice - off).min(max_m);
+            step(off, m)?;
+            off += m;
+        }
+        Ok(true)
+    }
+
+    /// Runs `p2p_ce` all-reduce when eligible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_all_reduce(
+        &self,
+        ctx: &D,
+        from: u64,
+        to: u64,
+        total: usize,
+        wire: DType,
+        bf16: bool,
+        fault: u64,
+        timeout: u64,
+    ) -> Result<bool, Error> {
+        let mask = if bf16 { 7u64 } else { 15u64 };
+        if ((from | to) & mask) != 0 {
+            return Ok(false);
+        }
+        let Some((codec, slice)) = eligible(
+            self.cfg.ranks,
+            total,
+            if bf16 { 2 } else { 4 },
+            wire,
+            self.cfg.prefer_i8,
+            self.cfg.min_bytes,
+        ) else {
+            return Ok(false);
+        };
+        self.for_chunks(codec, slice, |off, m| {
+            self.begin_op(ctx, fault, timeout)?;
+            if self.cfg.ring_mode {
+                self.run_rs_ring(
+                    ctx,
+                    codec,
+                    (from, to),
+                    (slice, off, m),
+                    (false, bf16, true),
+                    (fault, timeout),
+                )?;
+                self.begin_op(ctx, fault, timeout)?;
+                self.run_ag_ring(ctx, codec, to, (slice, off, m), bf16, (fault, timeout))
+            } else {
+                self.run_rs_direct(
+                    ctx,
+                    (codec, 0),
+                    (from, to),
+                    (slice, off, m),
+                    (false, bf16, true),
+                    (fault, timeout),
+                )?;
+                self.begin_op(ctx, fault, timeout)?;
+                self.run_ag_direct(ctx, (codec, 1), to, (slice, off, m), bf16, (fault, timeout))
+            }
+        })
+    }
+
+    /// Runs `p2p_ce` reduce-scatter on even slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_reduce_scatter(
+        &self,
+        ctx: &D,
+        from: u64,
+        to: u64,
+        slice_args: (usize, usize, usize),
+        wire: DType,
+        bf16: bool,
+        fault: u64,
+        timeout: u64,
+    ) -> Result<bool, Error> {
+        let Some((codec, slice)) = self.check_slice(from, to, slice_args, wire, bf16) else {
+            return Ok(false);
+        };
+        self.for_chunks(codec, slice, |off, m| {
+            self.begin_op(ctx, fault, timeout)?;
+            if self.cfg.ring_mode {
+                self.run_rs_ring(
+                    ctx,
+                    codec,
+                    (from, to),
+                    (slice, off, m),
+                    (true, bf16, false),
+                    (fault, timeout),
+                )
+            } else {
+                self.run_rs_direct(
+                    ctx,
+                    (codec, 0),
+                    (from, to),
+                    (slice, off, m),
+                    (true, bf16, false),
+                    (fault, timeout),
+                )
+            }
+        })
+    }
+
+    /// Runs `p2p_ce` gather-rows on even slices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gather_rows(
+        &self,
+        ctx: &D,
+        from: u64,
+        to: u64,
+        slice_args: (usize, usize, usize),
+        wire: DType,
+        bf16: bool,
+        fault: u64,
+        timeout: u64,
+    ) -> Result<bool, Error> {
+        let Some((codec, slice)) = self.check_slice(from, to, slice_args, wire, bf16) else {
+            return Ok(false);
+        };
+        let elem_bytes = if bf16 { 2 } else { 4 };
+        self.for_chunks(codec, slice, |off, m| {
+            self.begin_op(ctx, fault, timeout)?;
+            self.launch_pack(ctx, codec, from, off as u32, m as u32, bf16)?;
+            let my_dst = (self.cfg.rank as usize * slice + off) * elem_bytes;
+            let my_src = off * elem_bytes;
+            if to + my_dst as u64 != from + my_src as u64 {
+                ctx.copy_d2d(to + my_dst as u64, from + my_src as u64, m * elem_bytes)?;
+            }
+            if self.cfg.ring_mode {
+                self.run_ag_ring(ctx, codec, to, (slice, off, m), bf16, (fault, timeout))
+            } else {
+                self.run_ag_direct(ctx, (codec, 0), to, (slice, off, m), bf16, (fault, timeout))
+            }
+        })
+    }
+}

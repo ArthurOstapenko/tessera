@@ -7,14 +7,7 @@ use tessera_lower::{Dtype, Knobs, Pins, Recipe, Settings, kept_row_widths};
 use tessera_run::sizer;
 
 /// Staging knobs for a target alongside a drafter.
-pub fn draft_knobs(
-    ranked: bool,
-    budgeted: bool,
-    max_batch_rows: Option<usize>,
-    verify_rows: usize,
-    held_bytes: u64,
-    peak: impl FnOnce(Option<usize>) -> u64,
-) -> Knobs {
+pub fn draft_knobs(max_batch_rows: Option<usize>, verify_rows: usize) -> Knobs {
     let mut defaults = Knobs::default();
     let pre = max_batch_rows.is_none().then_some(FAST_MAX_ROWS);
     if let Some(rows) = pre {
@@ -22,16 +15,6 @@ pub fn draft_knobs(
     }
     if verify_rows > 0 {
         let _ = defaults.set("batch:verify_rows", verify_rows as u64);
-    }
-    if ranked && budgeted {
-        let reserve = peak(pre.or(max_batch_rows)).div_ceil(1 << 20);
-        let held = held_bytes / (1 << 20);
-        if reserve > 0 {
-            let _ = defaults.set("batch:reserve_mib", reserve);
-            if held > 0 {
-                let _ = defaults.set("batch:held_mib", held.min(reserve));
-            }
-        }
     }
     defaults
 }
@@ -76,7 +59,14 @@ pub fn draft_recipe(
     } else if base.pins.weights.name() == "f32" && base.pins.named.is_empty() {
         pins.override_floats(base.pins)
     } else {
-        base.pins
+        let mut out = base.pins;
+        if out.input_scales.is_empty() {
+            out.input_scales = pins.input_scales;
+        }
+        if out.share_align.is_empty() {
+            out.share_align = pins.share_align;
+        }
+        out
     };
     base.pins = match kv_dtype {
         Some("fp8" | "int4" | "nvfp4") if src.kept.name() == "bf16" => src,
@@ -117,6 +107,12 @@ pub fn lower_recipe(
             if pat.contains("overlay") {
                 recipe.pins = recipe.pins.pin(&pat, form);
             }
+        }
+        if recipe.pins.input_scales.is_empty() {
+            recipe.pins.input_scales = base.input_scales;
+        }
+        if recipe.pins.share_align.is_empty() {
+            recipe.pins.share_align = base.share_align;
         }
     }
     if let Some(form) = lower_kept {
@@ -211,4 +207,59 @@ pub fn ring_chunk(graph: &Graph, knobs: &Knobs) -> usize {
         .iter()
         .find(|d| d.name == tessera_graph::DimName::Rows)
         .map_or(cap, |d| (d.size.max() as usize).min(cap))
+}
+
+/// Context checkpoints to warm for `rows`, up to `max` keys.
+pub fn warm_contexts(
+    rows: usize,
+    prefill: bool,
+    context: usize,
+    max: usize,
+    (wide, period_b): (bool, bool),
+) -> Vec<usize> {
+    let mut out = vec![context];
+    let expand = if prefill {
+        (rows >= 1024 || wide) && context <= rows
+    } else {
+        context <= 2048
+    };
+    if expand {
+        let cur = context.max(tessera_engine_hooks::context_bucket(context, max) as usize);
+        let full = if prefill {
+            rows >= 4096 || wide
+        } else {
+            rows == 1 || period_b
+        };
+        if full {
+            let mut deep = 4096usize;
+            while deep <= max {
+                if deep > cur && !out.contains(&deep) {
+                    out.push(deep);
+                }
+                let Some(next) = deep.checked_mul(2) else {
+                    break;
+                };
+                deep = next;
+            }
+            if max > cur.max(2048) && !out.contains(&max) {
+                out.push(max);
+            }
+        } else if prefill {
+            for deep in [4096, 8192, 16384, 32768, 65536, 131072, 262144] {
+                if deep <= max && deep > cur && !out.contains(&deep) {
+                    out.push(deep);
+                }
+            }
+            if max <= 262_144 && max > cur.max(2048) && !out.contains(&max) {
+                out.push(max);
+            }
+        } else {
+            for deep in [8192, 32768, 65536] {
+                if deep <= max && deep > cur && !out.contains(&deep) {
+                    out.push(deep);
+                }
+            }
+        }
+    }
+    out
 }

@@ -184,6 +184,19 @@ pub(crate) fn decode_chat_parts(parts: Vec<ChatPart>) -> Result<DecodedParts, cr
     Ok((None, Some(out_parts), images))
 }
 
+/// Encodes `images` into `prompt` when present.
+pub(crate) fn prepare_visual(
+    generator: &dyn tessera_tasks::api::Generator,
+    prompt: Vec<u32>,
+    images: &[Vec<u8>],
+) -> Result<(Vec<u32>, Option<tessera_engine::VisualPrompt>), tessera_tasks::Error> {
+    if images.is_empty() {
+        return Ok((prompt, None));
+    }
+    let (expanded, vis) = generator.prepare_visual(prompt, images)?;
+    Ok((expanded, Some(vis)))
+}
+
 impl ChatPart {
     pub(crate) fn extra_paths(&self, base: &str, out: &mut Vec<String>) {
         let push = |prefix: &str,
@@ -200,5 +213,33 @@ impl ChatPart {
                 push(&format!("{base}.image_url"), &image_url.extra, out);
             }
         }
+    }
+}
+
+/// Whether every slot holds its model. A stopped painter refuses.
+fn loaded<'a>(slots: impl Iterator<Item = &'a Slot>) -> Result<bool, Response> {
+    let mut ready = true;
+    for slot in slots {
+        let Some(model) = slot.get() else {
+            ready = false;
+            continue;
+        };
+        if model.image.as_ref().is_some_and(|p| !p.available()) {
+            let message = format!("image worker for {} stopped", model.info.name);
+            return Err(crate::refuse(503, message, None).into());
+        }
+    }
+    Ok(ready)
+}
+
+/// The health of `slots`, a stopped painter included.
+pub(crate) fn checked<'a>(
+    slots: impl Iterator<Item = &'a Slot>,
+    fault: Option<&str>,
+    open: Option<&tessera_engine::progress::Open>,
+) -> Response {
+    match loaded(slots) {
+        Err(stopped) if fault.is_none() => stopped,
+        ready => crate::health(ready.unwrap_or(false), fault, open),
     }
 }

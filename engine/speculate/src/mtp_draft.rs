@@ -3,7 +3,7 @@
 use crate::SpecStats;
 use crate::draft_vocab::DraftVocabState;
 use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
-use crate::spec_len::{CostModel, SpecLen};
+use crate::spec_len::{CostModel, DFlashTiming, SpecLen};
 use crate::spec_loop::spec_entry;
 use crate::suffix::{MtpPolicy, SuffixCfg, SuffixState};
 use std::time::Instant;
@@ -47,6 +47,7 @@ impl<'a> MtpSpeculate<'a> {
                 spec,
                 suffix: SuffixCfg::default(),
                 draft_off: false,
+                residual: true,
             },
             prefill_chunk: None,
         })
@@ -63,6 +64,7 @@ impl<'a> MtpSpeculate<'a> {
         self.policy.spec = self.policy.spec.tuned(&knob);
         self.policy.suffix = SuffixCfg::from_knob(&knob);
         self.policy.draft_off = knob("spec", "draft_mode").unwrap_or(0) == 1;
+        self.policy.residual = knob("spec", "exact_sampled").unwrap_or(0) == 0;
         self
     }
 }
@@ -71,14 +73,23 @@ spec_entry!(
     MtpSpeculate<'a>,
     MtpPolicy,
     policy,
-    |s, target, req, pol, emit| run_mtp_req(target, s.drafter, s.depth, req, pol, emit)
+    |s, target, req, pol, emit| run_mtp_req(
+        target,
+        s.drafter,
+        s.depth,
+        &mut s.policy.spec,
+        req,
+        pol,
+        emit
+    )
 );
 
 fn run_mtp_req(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     depth: usize,
-    req: SpecReq,
+    policy_spec: &mut SpecLen,
+    mut req: SpecReq,
     policy: MtpPolicy,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
@@ -88,6 +99,7 @@ fn run_mtp_req(
     let (lim, bad) = (solo_max_ctx(target), solo_target_unmanaged(target));
     let max_ctx = drafter.map_solo_cap(target, lim, bad, depth)?;
     check_solo_pair(target, drafter.hidden(), Some(depth), None, false)?;
+    let timing = DFlashTiming::new(target.rank(), req.guided, policy_spec);
     let mut solo = MtpSolo {
         hidden: drafter.hidden(),
         max_ctx,
@@ -96,9 +108,14 @@ fn run_mtp_req(
         spec: Some(policy.spec),
         scfg,
         draft_off: policy.draft_off,
+        timing,
+        target_cold: target.runner().cold_events(),
         pool: None,
     };
-    run_solo(target, &mut solo, req, emit)
+    req.residual = policy.residual;
+    let stats = run_solo(target, &mut solo, req, emit)?;
+    solo.timing.finish(policy_spec);
+    Ok(stats)
 }
 
 struct MtpSolo<'a> {
@@ -109,6 +126,8 @@ struct MtpSolo<'a> {
     spec: Option<SpecLen>,
     scfg: SuffixCfg,
     draft_off: bool,
+    timing: DFlashTiming,
+    target_cold: u64,
     pool: Option<SoloPool>,
 }
 
@@ -122,6 +141,110 @@ impl MtpSolo<'_> {
             need,
         )
     }
+
+    fn draft_step(
+        &mut self,
+        target: &mut dyn Hooks,
+        st: &mut MtpState,
+        (start, anchor, remaining): (usize, u32, usize),
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let depth = self.depth;
+        let MtpState {
+            pstart,
+            ptoks,
+            ptaps,
+            spec,
+            last_lp,
+            vocab,
+            hist,
+            suffix,
+            ..
+        } = st;
+        let flush = |d: &mut MtpDrafter, t: &mut dyn Hooks| {
+            d.run_taps(t, (0, *pstart), ptoks, ptaps.as_in(), Wants::NONE, true)
+        };
+        if self.draft_off {
+            *last_lp = None;
+            let room = remaining
+                .saturating_sub(1)
+                .min(self.max_ctx.saturating_sub(start + 1));
+            let slim = room.min(target.exact_tail_slack());
+            if remaining > 0
+                && let Some(drafts) = suffix.peek_direct(hist, slim)
+            {
+                suffix.set_direct(drafts.len());
+                warm_solo_ple(target, 0, start, anchor, &drafts);
+                return Ok(Some(drafts));
+            }
+            return Ok(None);
+        }
+        if remaining == 0 {
+            let end = *pstart as usize + ptoks.len();
+            if !ptoks.is_empty() && end <= self.max_ctx && self.ensure_draft(target, end)? {
+                flush(&mut *self.drafter, target)?;
+            }
+            *last_lp = None;
+            return Ok(None);
+        }
+        let room = remaining
+            .saturating_sub(1)
+            .min(self.max_ctx.saturating_sub(start + 1));
+        let mut avail = depth.min(spec.max_k()).min(room);
+        if avail == 0 {
+            return Ok(None);
+        }
+        let slim = room.min(target.exact_tail_slack());
+        if let Some(drafts) = suffix.peek_direct(hist, slim) {
+            let end = *pstart as usize + ptoks.len();
+            if !ptoks.is_empty() && end <= self.max_ctx && self.ensure_draft(target, end)? {
+                flush(&mut *self.drafter, target)?;
+            }
+            suffix.set_direct(drafts.len());
+            *last_lp = None;
+            warm_solo_ple(target, 0, start, anchor, &drafts);
+            return Ok(Some(drafts));
+        }
+        let need = (*pstart as usize + ptoks.len()).max(start + avail);
+        if !self.ensure_draft(target, need)? {
+            let room = remaining
+                .saturating_sub(1)
+                .min(self.max_ctx.saturating_sub(start + 1));
+            avail = depth.min(spec.max_k()).min(room);
+            let retry = (*pstart as usize + ptoks.len()).max(start + avail);
+            if avail == 0 || !self.ensure_draft(target, retry)? {
+                return Ok(None);
+            }
+        }
+        let d_cold0 = (self.drafter.cold_events(), target.runner().cold_events());
+        let t0 = Instant::now();
+        let (mut drafts, lp) = draft_mtp(
+            target,
+            &mut *self.drafter,
+            spec,
+            0,
+            *pstart,
+            ptoks,
+            ptaps,
+            None,
+            start,
+            avail,
+            vocab.limit(),
+        )?;
+        let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let d_cold = (self.drafter.cold_events(), target.runner().cold_events()) != d_cold0;
+        if crate::is_lead(target) {
+            SpecStats::record_draft_ms(draft_ms);
+        }
+        let mtp_n = drafts.len();
+        if !d_cold {
+            self.timing.observe_draft_steps(spec, mtp_n, draft_ms);
+        }
+        if suffix.extend(hist, &mut drafts, slim) {
+            warm_solo_ple(target, 0, start, anchor, &drafts);
+        }
+        *last_lp = lp;
+        Ok(Some(drafts))
+    }
 }
 
 struct MtpState {
@@ -133,6 +256,7 @@ struct MtpState {
     vocab: DraftVocabState,
     hist: Vec<u32>,
     suffix: SuffixState,
+    rounds: usize,
 }
 
 impl SoloDraft for MtpSolo<'_> {
@@ -200,6 +324,7 @@ impl SoloDraft for MtpSolo<'_> {
             let pend: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
             split_tail_prefill(target, &mut *self.drafter, 0, pos, pend, at.taps, hidden)?
         };
+        self.target_cold = target.runner().cold_events();
         Ok(MtpState {
             pstart,
             ptoks,
@@ -209,6 +334,7 @@ impl SoloDraft for MtpSolo<'_> {
             vocab,
             hist,
             suffix,
+            rounds: 0,
         })
     }
 
@@ -216,114 +342,38 @@ impl SoloDraft for MtpSolo<'_> {
         &mut self,
         target: &mut dyn Hooks,
         st: &mut MtpState,
-        (start, anchor, remaining): (usize, u32, usize),
+        meta: (usize, u32, usize),
         _: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
-        let depth = self.depth;
-        let MtpState {
-            pstart,
-            ptoks,
-            ptaps,
-            spec,
-            last_lp,
-            vocab,
-            hist,
-            suffix,
-        } = st;
-        let flush = |d: &mut MtpDrafter, t: &mut dyn Hooks| {
-            d.run_taps(t, (0, *pstart), ptoks, ptaps.as_in(), Wants::NONE, true)
-        };
-        if self.draft_off {
-            *last_lp = None;
-            let room = remaining
-                .saturating_sub(1)
-                .min(self.max_ctx.saturating_sub(start + 1));
-            let slim = room.min(target.exact_tail_slack());
-            if remaining > 0
-                && let Some(drafts) = suffix.peek_direct(hist, slim)
-            {
-                suffix.set_direct(drafts.len());
-                warm_solo_ple(target, 0, start, anchor, &drafts);
-                return Ok(Some(drafts));
-            }
-            return Ok(None);
-        }
-        if remaining == 0 {
-            let end = *pstart as usize + ptoks.len();
-            if !ptoks.is_empty() && end <= self.max_ctx && self.ensure_draft(target, end)? {
-                flush(&mut *self.drafter, target)?;
-            }
-            *last_lp = None;
-            return Ok(None);
-        }
-        let room = remaining
-            .saturating_sub(1)
-            .min(self.max_ctx.saturating_sub(start + 1));
-        let mut avail = depth.min(spec.max_k()).min(room);
-        if avail == 0 {
-            return Ok(None);
-        }
-        let slim = room.min(target.exact_tail_slack());
-        if let Some(drafts) = suffix.peek_direct(hist, slim) {
-            let end = *pstart as usize + ptoks.len();
-            if !ptoks.is_empty() && end <= self.max_ctx && self.ensure_draft(target, end)? {
-                flush(&mut *self.drafter, target)?;
-            }
-            suffix.set_direct(drafts.len());
-            *last_lp = None;
-            warm_solo_ple(target, 0, start, anchor, &drafts);
-            return Ok(Some(drafts));
-        }
-        let need = (*pstart as usize + ptoks.len()).max(start + avail);
-        if !self.ensure_draft(target, need)? {
-            let room = remaining
-                .saturating_sub(1)
-                .min(self.max_ctx.saturating_sub(start + 1));
-            avail = depth.min(spec.max_k()).min(room);
-            let retry = (*pstart as usize + ptoks.len()).max(start + avail);
-            if avail == 0 || !self.ensure_draft(target, retry)? {
-                return Ok(None);
-            }
-        }
-        let t0 = Instant::now();
-        let (mut drafts, lp) = draft_mtp(
-            target,
-            &mut *self.drafter,
-            spec,
-            0,
-            *pstart,
-            ptoks,
-            ptaps,
-            None,
-            start,
-            avail,
-            vocab.limit(),
-        )?;
-        if crate::is_lead(target) {
-            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
-        }
-        if suffix.extend(hist, &mut drafts, slim) {
-            warm_solo_ple(target, 0, start, anchor, &drafts);
-        }
-        *last_lp = lp;
-        Ok(Some(drafts))
+        let out = self.draft_step(target, st, meta)?;
+        self.target_cold = target.runner().cold_events();
+        Ok(out)
     }
 
     fn advance(
         &mut self,
-        _: &mut dyn Hooks,
+        target: &mut dyn Hooks,
         st: &mut MtpState,
-        (start, (spec_n, spec_acc), commit, _): (usize, (usize, usize), usize, f64),
+        (start, (spec_n, spec_acc), commit, verify_ms): (usize, (usize, usize), usize, f64),
         (posterior, mut taps): (&[u32], TapsBuf),
         stats: &mut SpecStats,
         _: Option<(&[f32], usize)>,
     ) -> Result<(), Error> {
+        let t_cold = target.runner().cold_events();
+        let verify_cold = t_cold != self.target_cold;
+        self.target_cold = t_cold;
+        st.rounds += 1;
         if spec_n > 0 {
             let (mk, ma) = st.suffix.observe(spec_n, spec_acc);
             let lp = (mk > 0).then_some(st.last_lp.as_deref()).flatten();
             st.spec.observe(mk, ma, lp);
             stats.mtp_steps += usize::from(mk > 0);
         }
+        if !verify_cold {
+            self.timing
+                .observe_verify(&mut st.spec, 1 + spec_n, verify_ms);
+        }
+        self.timing.sync_rank(target, &mut st.spec, st.rounds)?;
         st.hist.extend_from_slice(&posterior[..commit]);
         st.vocab.observe(&posterior[..commit]);
         if self.draft_off {

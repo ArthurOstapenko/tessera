@@ -2,39 +2,36 @@
 
 use tessera_kernels as _;
 
+use std::slice::from_ref;
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{DType, Dim, Graph, TensorType};
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
-use tessera_lower::{Device, Pins, Plan, lower};
-use tessera_rule_cases::testing::{gap, names};
-use tessera_run_device::testing::{host, runs};
-use tessera_testkit::graphs::floats;
+use tessera_lower::{Device, Pins, lower};
+use tessera_rule_cases::testing::names;
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Port, Role};
 
+mod common;
+use common::{parity, unary};
+
+/// Rows of `width`, maybe through silu, then softmax.
 fn softmax_graph(width: usize, silu: bool) -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(Hidden, width as u64),
-    ]);
-    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
-    let y = if silu {
-        x.act(Act::Silu).softmax()
-    } else {
-        x.softmax()
-    };
-    m.finish([(Role::Logits, &y)])
+    let dims = vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width as u64)];
+    unary(dims, [Rows, Hidden], |x| match silu {
+        true => x.act(Act::Silu).softmax(),
+        false => x.softmax(),
+    })
 }
 
-/// `plan` matches the interpreter on each run.
-fn parity(g: &Graph, plan: &Plan, inp: &Tensor, tol: f32, label: &str) {
-    let inp = std::slice::from_ref(inp);
-    let want = run(g, &[], 0, inp).unwrap();
-    for settings in runs() {
-        let diff = gap(plan.clone(), &settings, &[], inp, &want);
-        assert!(diff < tol, "{label} diff={diff:e}");
-    }
+/// Rows of `width` floats, 64 at most, then `f`.
+fn rows64(width: u64, f: impl FnOnce(&tessera_trace::Tensor) -> tessera_trace::Tensor) -> Graph {
+    unary(
+        vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)],
+        [Rows, Hidden],
+        f,
+    )
 }
 
 #[test]
@@ -60,7 +57,8 @@ fn lane_softmax_parity() {
             got.contains(&want_kernel),
             "rows={rows} width={width}: {got:?}"
         );
-        parity(&g, &plan, &inp, 1e-5, &format!("rows={rows} width={width}"));
+        let label = format!("rows={rows} width={width}");
+        parity(&g, &[], from_ref(&inp), 1e-5, &label, |_| plan.clone());
     }
 
     // Narrow forms run directly without widen or narrow steps.
@@ -79,20 +77,14 @@ fn lane_softmax_parity() {
                 .favoring("lane_softmax")
                 .pinned(Pins::all(act).activations(act).outputs(out_form));
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert!(
-                plan.steps.iter().any(|s| s.rule == "lane_softmax"),
-                "expected lane_softmax for {}->{} width={width}",
-                act.name(),
-                out_form.name()
-            );
-            assert!(
-                !plan.steps.iter().any(|s| s.kernel.name() == "widen"),
-                "unexpected widen for {}->{} width={width}",
-                act.name(),
-                out_form.name()
-            );
             let label = format!("form {}->{} width={width}", act.name(), out_form.name());
-            parity(&g, &plan, &inp, tol, &label);
+            let lane = plan.steps.iter().any(|s| s.rule == "lane_softmax");
+            assert!(lane, "expected lane_softmax for {label}");
+            assert!(
+                !names(&plan).contains(&"widen"),
+                "unexpected widen for {label}"
+            );
+            parity(&g, &[], from_ref(&inp), tol, &label, |_| plan.clone());
         }
     }
 }
@@ -110,7 +102,8 @@ fn lane_softmax_neg_inf() {
         let inp = Tensor::f32(vec![2, width], data);
         let dev = Device::guess(&host()).favoring("lane_softmax");
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        parity(&g, &plan, &inp, 1e-6, &format!("neg_inf width={width}"));
+        let label = format!("neg_inf width={width}");
+        parity(&g, &[], from_ref(&inp), 1e-6, &label, |_| plan.clone());
     }
 }
 
@@ -118,16 +111,9 @@ fn lane_softmax_neg_inf() {
 fn load_keys_distinct() {
     use tessera_graph::DimName::{HeadDim, Heads};
     use tessera_graph::Pairs;
-    use tessera_lower::{Limits, Platform};
+    use tessera_lower::Platform;
 
-    let cuda = Device::default().on(Platform {
-        name: "NVIDIA GB10".into(),
-        backend: "cuda".into(),
-        units: 48,
-        bandwidth: 273e9,
-        limits: Limits::assumed(),
-        ..Platform::default()
-    });
+    let cuda = Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
     let key_of = |g: &Graph, rows: u64, dev: &Device, want: &str| {
         let plan = lower(g, 0, &[(Rows, rows)], dev).unwrap();
         let step = plan.steps.iter().find(|s| s.kernel.name() == want);
@@ -151,20 +137,26 @@ fn load_keys_distinct() {
         TensorType::new(d, DType::F32)
     }
 
+    // BySum and LaneSum key on their forms.
+    let center = rows64(128, |x| x.act(Act::Silu).center());
+    let bf16 = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    for (rule, want) in [("by_sum", "center"), ("lane_sum", "lane_center")] {
+        let dev = cuda.clone().favoring(rule);
+        let narrow = dev.clone().pinned(bf16.clone());
+        assert_ne!(
+            key_of(&center, 4, &dev, want),
+            key_of(&center, 4, &narrow, want)
+        );
+    }
+
     // L2Clip
-    let clip_g = {
-        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 8)]);
-        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
-        m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))])
-    };
+    let clip_g = rows64(8, |x| x.l2_clip(1.0, 1e-3));
     check_pair(&clip_g, &cuda.clone().favoring("l2_clip"), "l2_clip");
 
     // LayerNorm
-    let ln_g = {
-        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 128)]);
-        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
-        m.finish([(Role::Logits, &x.center().rms(1e-5))])
-    };
+    let ln_g = rows64(128, |x| x.center().rms(1e-5));
     check_pair(
         &ln_g,
         &cuda.clone().favoring("layer_norm"),
@@ -215,6 +207,6 @@ fn load_keys_distinct() {
             .reshape(vec![Rows.into(), 2.into(), 64.into()]);
         m.finish([(Role::Logits, &q.rope(&pos, 10_000.0, Pairs::Halves))])
     };
-    let no_slice = cuda.clone().without("strided_x4").without("strided");
+    let no_slice = cuda.clone().without("strided");
     check_pair(&sr_g, &no_slice, "slice_rope_x4");
 }

@@ -40,21 +40,6 @@ pub struct MtpJob<'a> {
     pub tap_row_off: usize,
 }
 
-/// Top-k confidence width when the MTP graph exposes it.
-fn mtp_conf_k(graph: &Graph) -> Option<usize> {
-    let entry = graph.entries.first()?;
-    let cands = entry.outputs.iter().find(|o| o.role == Role::Candidates)?;
-    let _picks = entry.outputs.iter().find(|o| o.role == Role::Picks)?;
-    let k = graph
-        .node(cands.node)
-        .ty
-        .shape
-        .0
-        .get(1)?
-        .value(&graph.dims, &|_| None)? as usize;
-    (k > 0).then_some(k)
-}
-
 /// Runs an MTP one-layer drafter with kept KV caches.
 pub struct MtpDrafter {
     pub(crate) core: DraftCore,
@@ -179,7 +164,7 @@ impl MtpDrafter {
             })
             .ok_or(Error::Taps)?;
         let has_ple = graph.entries[0].inputs.iter().any(|p| p.role == Role::Ple);
-        let conf_k = mtp_conf_k(&graph);
+        let conf_k = tessera_engine_hooks::entries::conf_k(&graph, 0);
         let wants = if has_head {
             Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps])
         } else {
@@ -250,6 +235,11 @@ impl MtpDrafter {
     /// Number of cached plan hits in the MTP drafter.
     pub fn plan_hits(&self) -> usize {
         self.core.plans.hits
+    }
+
+    /// Monotonic count of cold plan, compile, alloc, and capture events.
+    pub fn cold_events(&self) -> u64 {
+        self.core.runner.cold_events()
     }
 
     /// Whether the active plan runs a step on `lane`.
@@ -420,7 +410,7 @@ impl MtpDrafter {
             }
             max_end = max_end.max(end);
         }
-        let filled = mtp_row_bucket(m).min(ctx);
+        let filled = mtp_row_bucket(m).min(ctx).max(m);
         let mut tok_buf = Vec::with_capacity(filled);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
@@ -560,7 +550,7 @@ impl MtpDrafter {
             }
             max_end = max_end.max(pos as usize + 1);
         }
-        let filled = mtp_row_bucket(m).min(ctx);
+        let filled = mtp_row_bucket(m).min(ctx).max(m);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
         let mut scale_buf = Vec::with_capacity(filled);

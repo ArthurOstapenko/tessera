@@ -3,7 +3,7 @@
 use super::{ResponseStore, Started, StoredResponse, next_id};
 use crate::answer::{
     STOPPED, check_call_name, check_calls, collect_steps, format_args, insert_spec, missing_call,
-    next_call_id, next_step,
+    next_call_id, next_step, step_refusal,
 };
 use crate::http::{Peer, Response};
 use crate::wire::{Refusal, refuse};
@@ -169,6 +169,9 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
     if !parsed.reasoning.is_empty() {
         out.push(done_item(true, &parsed.reasoning));
     }
+    if !parsed.commentary.is_empty() {
+        out.push(done_item(false, &parsed.commentary));
+    }
     if !parsed.content.is_empty() || (chosen.is_empty() && out.is_empty()) {
         out.push(done_item(false, &parsed.content));
     }
@@ -182,11 +185,11 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
 pub(super) fn whole(started: Started, peer: &Peer) -> Response {
     let s = &started;
     let flags = (s.tools_on, s.thinking, s.content);
-    let Some((text, finish, usage, _)) =
-        collect_steps(&s.steps, peer, s.parser.as_ref(), flags, &s.forced_prefix)
-    else {
-        return refuse(500, STOPPED, None).into();
-    };
+    let (text, finish, usage, _) =
+        match collect_steps(&s.steps, peer, s.parser.as_ref(), flags, &s.forced_prefix) {
+            Ok(got) => got,
+            Err(err) => return step_refusal(err).into(),
+        };
     let output = match output_items(s, &text, finish) {
         Ok(o) => o,
         Err(e) => return e.into(),
@@ -438,7 +441,7 @@ impl Emitter {
         let forced = self.tool_choice != ToolChoice::Auto;
         match ev {
             ResponseEvent::Reasoning(s) => Ok(self.push_part(out, true, &s)),
-            ResponseEvent::Content(s) => {
+            ResponseEvent::Content(s) | ResponseEvent::Commentary(s) => {
                 if forced && self.calls == 0 {
                     self.pending_text.push(s);
                     return Ok(true);
@@ -531,17 +534,21 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
     if !started.forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        fed.feed(s, Some(0), &started.forced_prefix, false);
+        fed.feed(s, Some(0), &started.forced_prefix, None);
     }
     let mut spec = None;
     while let Some(step) = recv_step(&started.steps, || started.cancel.is_set()) {
+        if let Step::Error { message, .. } = step {
+            emit_fail(&started, &mut emit, out, None, &message);
+            return;
+        }
         if let Step::Spec(s) = step {
             spec = Some(s);
             continue;
         }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
-            fed.feed(s, tok, &piece, end.is_some());
+            fed.feed(s, tok, &piece, end.map(|e| e.0));
         } else if !piece.is_empty() {
             fed.events.push(ResponseEvent::Content(piece));
         }

@@ -2,16 +2,16 @@
 
 use crate::Error;
 pub use crate::held::SCRATCH_ROUNDING;
-use crate::run::{Base, Run};
+use crate::run::{Base, Run, reserve_charge};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::{Add, Range};
 use std::sync::{Arc, Mutex};
-use tessera_codegen::Precision;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::platform::{host_available, host_headroom as platform_headroom, host_memory};
 use tessera_gpukit::{Limits, Platform};
+use tessera_lower::Precision;
 use tessera_lower::{Plan, Slot, Tensor, Weight};
 use tessera_mem::View;
 
@@ -20,12 +20,14 @@ use tessera_mem::View;
 pub struct Sizes {
     pub weights: u64,
     pub kept: u64,
-    /// Scratch, in power-of-two allocations.
+    /// Scratch, rounded with the runtime's stepped allocator.
     pub scratch: u64,
     /// The largest weight, which a load may copy.
     pub largest: u64,
     /// Host PLE cache and resident scale tables.
     pub ple: u64,
+    /// Peak unified-memory footprint while weights are loading.
+    pub load_peak: u64,
 }
 
 impl Add for Sizes {
@@ -38,21 +40,39 @@ impl Add for Sizes {
             scratch: self.scratch + o.scratch,
             largest: self.largest.max(o.largest),
             ple: self.ple + o.ple,
+            load_peak: 0,
         }
     }
 }
 
 impl Sizes {
-    fn total(self) -> u64 {
-        self.weights + self.kept + self.scratch + self.largest + self.ple
+    fn run_total(self) -> u64 {
+        self.weights + self.kept + self.scratch + self.ple
     }
+
+    /// Peak bytes required on a unified (`integrated`) or discrete device.
+    pub fn need(self, integrated: bool) -> u64 {
+        if integrated {
+            self.run_total().max(self.load_peak)
+        } else {
+            self.weights + self.kept + self.scratch
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Live {
+    sizes: Sizes,
+    /// Largest weight copy live while this runner loads, else 0.
+    load_copy: u64,
 }
 
 /// Live runner byte counts and their peak sum.
 #[derive(Default)]
 struct Tracked {
-    live: Vec<Option<Sizes>>,
+    live: Vec<Option<Live>>,
     peak: Sizes,
+    peak_load: u64,
 }
 
 impl Tracked {
@@ -62,23 +82,46 @@ impl Tracked {
         }
     }
 
-    fn record(&mut self, at: usize, sizes: Sizes) {
+    fn snapshot(&mut self, extra_copy: u64) {
+        let mut now = Sizes::default();
+        let mut active_copy = extra_copy;
+        for entry in self.live.iter().flatten() {
+            now = now + entry.sizes;
+            active_copy = active_copy.max(entry.load_copy);
+        }
+        let run_now = now.run_total();
+        self.peak_load = self.peak_load.max(run_now.saturating_add(active_copy));
+        let largest = self.peak.largest.max(now.largest);
+        if run_now >= self.peak.run_total() {
+            self.peak = now;
+        }
+        self.peak.largest = largest;
+    }
+
+    fn record(&mut self, at: usize, sizes: Sizes, load_copy: u64, extra_copy: u64) {
         if let Some(entry) = self.live.get_mut(at) {
             let merged = match *entry {
                 Some(prev) => Sizes {
-                    weights: sizes.weights.max(prev.weights),
-                    kept: sizes.kept.max(prev.kept),
+                    weights: sizes.weights.max(prev.sizes.weights),
+                    kept: sizes.kept.max(prev.sizes.kept),
                     scratch: sizes.scratch,
-                    largest: sizes.largest.max(prev.largest),
-                    ple: prev.ple.max(sizes.ple),
+                    largest: sizes.largest.max(prev.sizes.largest),
+                    ple: prev.sizes.ple.max(sizes.ple),
+                    load_peak: 0,
                 },
                 None => sizes,
             };
-            *entry = Some(merged);
-            let now = (self.live.iter().flatten().copied()).fold(Sizes::default(), Add::add);
-            if now.total() >= self.peak.total() {
-                self.peak = now;
-            }
+            *entry = Some(Live {
+                sizes: merged,
+                load_copy,
+            });
+            self.snapshot(extra_copy);
+        }
+    }
+
+    fn mark_loaded(&mut self, at: usize) {
+        if let Some(Some(entry)) = self.live.get_mut(at) {
+            entry.load_copy = 0;
         }
     }
 }
@@ -180,7 +223,11 @@ pub struct SizerGuard {
 impl SizerGuard {
     /// Peak bytes of runners live together under this guard.
     pub fn sized(&self) -> Sizes {
-        self.tracked.lock().expect("sizes").peak
+        let guard = self.tracked.lock().expect("sizes");
+        Sizes {
+            load_peak: guard.peak_load,
+            ..guard.peak
+        }
     }
 }
 
@@ -224,7 +271,7 @@ pub fn track_ple(bytes: u64) -> Option<PleGuard> {
     let at = t.live.len();
     t.live.push(None);
     s.ple = bytes;
-    t.record(at, s);
+    t.record(at, s, 0, 0);
     drop(t);
     Some(PleGuard(tracked, at))
 }
@@ -426,19 +473,38 @@ pub fn host_id() -> u64 {
 /// Projected unified-RAM peak if staging `net_extra` fits, else `None`.
 pub fn stage_fits(
     runner: &dyn Run,
+    extra: (u64, u64),
+    full: [u64; 5],
+    reserves: (u64, u64),
+) -> Option<u64> {
+    let platform = runner.platform();
+    let unified = platform.integrated || platform.backend == "host";
+    let live =
+        (unified && !runner.device().contains("sizing") && host_memory() > 0).then(host_headroom);
+    stage_fits_at(runner, extra, full, (reserves, live))
+}
+
+/// Like `stage_fits`, with injected host headroom when live checking.
+pub(crate) fn stage_fits_at(
+    runner: &dyn Run,
     (net_extra, largest): (u64, u64),
     full: [u64; 5],
-    (knob_reserve, held_reserve): (u64, u64),
+    ((knob_reserve, held_reserve), live_avail): ((u64, u64), Option<u64>),
 ) -> Option<u64> {
     let pending = runner.held().pending_var_bytes();
     if net_extra == 0 && pending == 0 {
         return Some(0);
     }
-    let Some(budget) = runner.base().budget() else {
+    let base = runner.base();
+    let Some(budget) = base.budget() else {
         return Some(0);
     };
     let platform = runner.platform();
-    let beside = runner.base().beside.saturating_add(runner.base().stage);
+    let beside = runner
+        .base()
+        .beside
+        .saturating_add(runner.base().stage)
+        .saturating_add(runner.base().host_pool);
     let [bw, bk, bt, bn, bc, bp] = plan_parts(runner.plan());
     let rounded_base = [bw, pending, bk, bt, bn, bc, bp, beside]
         .into_iter()
@@ -469,7 +535,29 @@ pub fn stage_fits(
     let need_extra = [net_extra, gk, gt, gn, gc, gp]
         .into_iter()
         .fold(0u64, u64::saturating_add);
-    let reserve = runner.base().reserve.max(knob_reserve);
+    let peak = base.reserve.max(knob_reserve);
+    let held = base.reserve_held.max(held_reserve).min(peak);
+    let leased = if base.device_memory {
+        base.reserve_attic.min(peak)
+    } else {
+        0
+    };
+    let memory = if base.device_memory {
+        Memory::Device
+    } else {
+        Memory::Off
+    };
+    let charged = reserve_charge(memory, peak, leased);
+    let (peers, peer_attic) = base.other_pair();
+    let attic_delta = peer_attic.saturating_sub(base.attic_open);
+    let total = if base.device_memory {
+        charged
+            .max(peers)
+            .max(base.live)
+            .saturating_add(attic_delta)
+    } else {
+        charged.max(peers).saturating_add(attic_delta)
+    };
     let mem = platform.memory;
     if platform.integrated || platform.backend == "host" {
         // Unified RAM also holds OS, load copies, and drafters.
@@ -479,17 +567,18 @@ pub fn stage_fits(
         } else {
             budget
         };
-        let mut cap = base_cap.saturating_sub(reserve);
-        let live_check = !runner.device().contains("sizing") && host_memory() > 0;
-        let unheld_reserve = reserve.saturating_sub(held_reserve);
-        if live_check {
-            let avail = host_headroom();
-            let held = runner.held().total();
-            let live_spare = spare.min(avail.saturating_add(held) / 10);
+        let mut cap = base_cap.saturating_sub(total);
+        let unheld = peak.saturating_sub(held);
+        if let Some(avail) = live_avail {
+            let held_now = runner
+                .held()
+                .total()
+                .saturating_add(runner.base().host_pool);
+            let live_spare = spare.min(avail.saturating_add(held_now) / 10);
             let live = avail
-                .saturating_add(held)
+                .saturating_add(held_now)
                 .saturating_sub(live_spare)
-                .saturating_sub(unheld_reserve);
+                .saturating_sub(unheld);
             cap = cap.min(live);
         }
         let load_pk = base_bytes.saturating_add(net_extra).saturating_add(largest);
@@ -499,13 +588,13 @@ pub fn stage_fits(
         } else {
             load_pk.max(run_pk)
         };
-        return (projected <= cap).then_some(if live_check {
-            projected.saturating_add(unheld_reserve)
+        return (projected <= cap).then_some(if live_avail.is_some() {
+            projected.saturating_add(unheld)
         } else {
             0
         });
     }
-    (base_bytes.saturating_add(need_extra) <= budget.saturating_sub(reserve)).then_some(0)
+    (base_bytes.saturating_add(need_extra) <= budget.saturating_sub(total)).then_some(0)
 }
 
 /// The platform a runner for `settings` would report.
@@ -530,6 +619,9 @@ pub fn attic(settings: &Settings) -> u64 {
 /// Callback invoked when a dry-run runner stages alternate-plan weights.
 type StageHook = Box<dyn FnMut(&Plan, &Plan) + Send>;
 
+/// Callback invoked when a dry-run runner finishes loading weights.
+type LoadedHook = Box<dyn FnMut() + Send>;
+
 /// Dry-run runner that adopts plans through `on_plan` without executing.
 struct Passive<F> {
     base: Base,
@@ -538,6 +630,7 @@ struct Passive<F> {
     staged: bool,
     on_plan: F,
     on_stage: Option<StageHook>,
+    on_loaded: Option<LoadedHook>,
 }
 
 impl<F: FnMut(&Plan) + Send> Passive<F> {
@@ -568,6 +661,7 @@ where
         staged: false,
         on_plan,
         on_stage: None,
+        on_loaded: None,
     };
     runner.adopt(plan);
     Box::new(runner)
@@ -577,16 +671,23 @@ where
 struct Counter {
     tracked: Arc<Mutex<Tracked>>,
     at: usize,
-    scratch: HashMap<u32, Vec<u64>>,
+    scratch: HashMap<(u32, bool), Vec<u64>>,
     /// Held weight bytes across base and staged alternate plans.
     held_weights: u64,
     /// Largest single weight slot across base and staged plans.
     held_largest: u64,
+    /// Whether this runner has not yet finished loading its weights.
+    loading: bool,
     /// GPU runners hold a state stage.
     staged: bool,
 }
 
 impl Counter {
+    fn mark_loaded(&mut self) {
+        self.loading = false;
+        self.tracked.lock().expect("sizes").mark_loaded(self.at);
+    }
+
     fn stage(&mut self, base: &Plan, plan: &Plan) {
         let largest = plan
             .weights
@@ -599,10 +700,14 @@ impl Counter {
         if delta > 0 {
             self.held_weights = self.held_weights.saturating_add(delta);
         }
-        self.count(base);
+        self.count_with(base, if delta > 0 { largest } else { 0 });
     }
 
     fn count(&mut self, plan: &Plan) {
+        self.count_with(plan, 0);
+    }
+
+    fn count_with(&mut self, plan: &Plan, extra_copy: u64) {
         let plan = crate::held::Held::default().split_var_weights(plan, true);
         let plan = plan.as_ref();
         let mut owned = vec![0u8; plan.buffers.len()];
@@ -619,20 +724,19 @@ impl Counter {
             owned[s.buffer as usize] = 2;
         }
         let mut sizes = Sizes::default();
-        let mut seen: HashMap<u32, usize> = HashMap::new();
+        let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
         for (b, (&bytes, kind)) in plan.buffers.iter().zip(owned).enumerate() {
-            let bytes = bytes as u64;
             match kind {
-                1 => sizes.weights += bytes,
-                2 => sizes.kept += bytes,
+                1 => sizes.weights += bytes as u64,
+                2 => sizes.kept += bytes as u64,
                 _ => {
-                    let zone = plan.zone(b as u32);
-                    let slot = seen.entry(zone).or_insert(0);
-                    let held = self.scratch.entry(zone).or_default();
+                    let key = (plan.zone(b as u32), crate::held::is_control(plan, b));
+                    let slot = seen.entry(key).or_insert(0);
+                    let held = self.scratch.entry(key).or_default();
                     if held.len() <= *slot {
                         held.push(0);
                     }
-                    let want = bytes.max(4).next_power_of_two();
+                    let want = crate::held::scratch_size(bytes) as u64;
                     held[*slot] = held[*slot].max(want);
                     *slot += 1;
                 }
@@ -658,7 +762,11 @@ impl Counter {
             .unwrap_or(0);
         self.held_largest = self.held_largest.max(largest);
         sizes.largest = self.held_largest;
-        self.tracked.lock().expect("sizes").record(self.at, sizes);
+        let load_copy = if self.loading { sizes.largest } else { 0 };
+        self.tracked
+            .lock()
+            .expect("sizes")
+            .record(self.at, sizes, load_copy, extra_copy);
     }
 }
 
@@ -716,23 +824,27 @@ impl Sizer {
                 .live
                 .iter()
                 .flatten()
-                .map(|s| s.weights + s.kept + s.scratch)
+                .map(|e| e.sizes.weights + e.sizes.kept + e.sizes.scratch)
                 .sum();
             guard.live.push(None);
             (guard.live.len() - 1, other)
         };
         let plat = platform(settings);
         let mut base = Base::new(settings.memory, &plat);
-        if settings.memory == Memory::Device {
-            base.extend_budget(attic(settings));
-            base.reserve = other_live;
-        }
+        let avail = if settings.memory == Memory::Device {
+            attic(settings)
+        } else {
+            0
+        };
+        base.set_device_reserve(settings, avail);
+        base.live = other_live;
         let counter = Arc::new(Mutex::new(Counter {
             tracked,
             at,
             scratch: HashMap::new(),
             held_weights: 0,
             held_largest: 0,
+            loading: true,
             staged: settings.gpu().is_some(),
         }));
         let on_stage = {
@@ -740,6 +852,12 @@ impl Sizer {
             Box::new(move |base: &Plan, staged: &Plan| {
                 counter.lock().expect("counter").stage(base, staged);
             }) as Box<dyn FnMut(&Plan, &Plan) + Send>
+        };
+        let on_loaded = {
+            let counter = counter.clone();
+            Box::new(move || {
+                counter.lock().expect("counter").mark_loaded();
+            }) as Box<dyn FnMut() + Send>
         };
         let mut runner = Passive {
             base,
@@ -750,6 +868,7 @@ impl Sizer {
                 counter.lock().expect("counter").count(p);
             },
             on_stage: Some(on_stage),
+            on_loaded: Some(on_loaded),
         };
         runner.adopt(plan);
         Some(Box::new(runner))
@@ -785,6 +904,13 @@ impl<F: FnMut(&Plan) + Send> Run for Passive<F> {
         }
         self.base.record_extra_weights(plan);
         Ok(())
+    }
+
+    fn mark_weights_loaded(&mut self) {
+        self.base.held.mark_weights_loaded();
+        if let Some(on_loaded) = &mut self.on_loaded {
+            on_loaded();
+        }
     }
 
     stubs! {

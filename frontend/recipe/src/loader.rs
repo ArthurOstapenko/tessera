@@ -2,6 +2,7 @@
 
 use crate::dense;
 use crate::hub::{Files, header_only, select_files};
+use crate::magnet::find_entry_by_magnet;
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,11 @@ const WAIT: u64 = 60;
 const TTL: u64 = 300;
 
 /// Interval between lease renewals.
-const RENEW: Duration = Duration::from_secs(60);
+const RENEW: Duration = if cfg!(test) {
+    Duration::from_millis(15)
+} else {
+    Duration::from_secs(60)
+};
 
 /// How long the saved state may lag a ready answer.
 const LAG: Duration = Duration::from_secs(5);
@@ -229,6 +234,8 @@ pub(crate) struct Origin {
     pub kind: String,
     #[serde(default)]
     pub repo: String,
+    #[serde(default)]
+    pub magnet: String,
 }
 
 /// A request body.
@@ -277,8 +284,11 @@ pub(crate) fn find_entry(
     (repo, revision): (&str, &str),
     named: Option<&str>,
 ) -> Result<(String, Option<String>), Error> {
-    let hub =
-        |e: &Entry| e.source.kind == "huggingface" && e.source.repo.eq_ignore_ascii_case(repo);
+    let hub = |e: &Entry| {
+        (e.source.kind.is_empty() || e.source.kind == "huggingface")
+            && !e.source.repo.is_empty()
+            && e.source.repo.eq_ignore_ascii_case(repo)
+    };
     let mut hits: Vec<&Entry> = entries.iter().filter(|e| hub(e)).collect();
     if hits.is_empty() {
         // MODEL_LOADER_MODEL names it, as gr8 does.
@@ -287,15 +297,16 @@ pub(crate) fn find_entry(
             .filter(|e| Some(e.name.as_str()) == named)
             .collect();
     }
+    let rev_opt = |e: &Entry| (!e.revision.is_empty()).then(|| e.revision.clone());
     if let Some(hit) = hits.iter().find(|e| e.revision == revision) {
-        return Ok((hit.name.clone(), Some(hit.revision.clone())));
+        return Ok((hit.name.clone(), rev_opt(hit)));
     }
     let names: BTreeSet<&str> = hits.iter().map(|e| e.name.as_str()).collect();
     let revisions: Vec<&str> = hits.iter().map(|e| e.revision.as_str()).collect();
     let fail = |why: String| Err(Error::Http(format!("model-loader catalog, {repo}"), why));
     match (names.len(), revisions.len()) {
         (0, _) => fail("no entry: add one to its catalog.yaml".into()),
-        (1, 1) if pinned(revision) => Ok((hits[0].name.clone(), Some(hits[0].revision.clone()))),
+        (1, 1) if pinned(revision) => Ok((hits[0].name.clone(), rev_opt(hits[0]))),
         _ => fail(format!(
             "no entry at {revision}, it has {}: pin the recipe to the catalog's \
              revision, or set the catalog entry's revision to {revision}",
@@ -673,7 +684,9 @@ impl Job<'_> {
 
     /// Puts the request and waits until it is held.
     fn ask(&mut self, what: &str) -> Result<Status, Error> {
-        let mut st = self.client.put(&self.name, &self.body())?;
+        let body = self.body();
+        let mut st = self.client.put(&self.name, &body)?;
+        let mut renewed = Instant::now();
         self.placed = true;
         let label = format!("model-loader {}: {what}", self.model);
         let step = self.progress.step(label, Unit::Bytes, Some(st.bytes_total));
@@ -690,6 +703,13 @@ impl Job<'_> {
                 );
             }
             let seen = (st.error.clone(), st.bytes_done);
+            if renewed.elapsed() >= RENEW {
+                st = self.client.put(&self.name, &body)?;
+                renewed = Instant::now();
+                if st.state == "ready" || st.state == "invalid" {
+                    break;
+                }
+            }
             st = self.client.wait(&self.name, WAIT)?;
             // A new error or new bytes restarts the count.
             let same = !st.error.is_empty() && (st.error.clone(), st.bytes_done) == seen;
@@ -709,6 +729,24 @@ impl Job<'_> {
     }
 }
 
+/// How a model-loader snapshot locates its catalog entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Target<'a> {
+    /// Hugging Face `repo` and `revision`, with optional peer-to-peer `magnet` fallback.
+    Hub {
+        repo: &'a str,
+        revision: &'a str,
+        magnet: Option<&'a str>,
+        magnet_revision: Option<&'a str>,
+        p2p: bool,
+    },
+    /// Peer-to-peer-only `magnet` URI with optional catalog `revision`.
+    Magnet {
+        magnet: &'a str,
+        revision: Option<&'a str>,
+    },
+}
+
 /// The recipe files of `repo` at `revision`, held by `loader`.
 pub(crate) fn snapshot(
     loader: &ModelLoader,
@@ -717,12 +755,68 @@ pub(crate) fn snapshot(
     (files, draft, adapters): (Files, bool, bool),
     progress: &Progress,
 ) -> Result<PathBuf, Error> {
+    snapshot_target(
+        loader,
+        Target::Hub {
+            repo,
+            revision,
+            magnet: None,
+            magnet_revision: None,
+            p2p: false,
+        },
+        width,
+        manifest,
+        file,
+        (files, draft, adapters),
+        progress,
+    )
+}
+
+/// The recipe files of `target`, held by `loader`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn snapshot_target(
+    loader: &ModelLoader,
+    target: Target<'_>,
+    width: Option<u32>,
+    manifest: Option<&str>,
+    file: Option<&str>,
+    (files, draft, adapters): (Files, bool, bool),
+    progress: &Progress,
+) -> Result<PathBuf, Error> {
     let client = Client::new(loader)?;
-    let (model, ask_rev) = find_entry(
-        &client.catalog()?,
-        (repo, revision),
-        loader.model.as_deref(),
-    )?;
+    let catalog = client.catalog()?;
+    let (model, ask_rev, label, expected_commit) = match target {
+        Target::Hub {
+            repo,
+            revision,
+            magnet,
+            magnet_revision,
+            p2p,
+        } => match find_entry(&catalog, (repo, revision), loader.model.as_deref()) {
+            Ok((model, ask_rev)) => (
+                model,
+                ask_rev,
+                repo.to_string(),
+                pinned(revision).then_some(revision),
+            ),
+            Err(hub_err) => match magnet.filter(|_| p2p) {
+                Some(uri) => {
+                    let rev = magnet_revision.or((!revision.is_empty()).then_some(revision));
+                    let (model, ask_rev) =
+                        find_entry_by_magnet(&catalog, uri, rev, loader.model.as_deref())
+                            .map_err(|_| hub_err)?;
+                    (model, ask_rev, repo.to_string(), None)
+                }
+                None => return Err(hub_err),
+            },
+        },
+        Target::Magnet { magnet, revision } => {
+            let (model, ask_rev) =
+                find_entry_by_magnet(&catalog, magnet, revision, loader.model.as_deref())?;
+            let label = model.clone();
+            (model, ask_rev, label, None)
+        }
+    };
     let mut job = Job {
         client,
         progress,
@@ -745,11 +839,11 @@ pub(crate) fn snapshot(
     let listing = store
         .listing()
         .ok_or_else(|| Error::Http(where_(), none.into()))?;
-    if pinned(revision) && !listing.commit.is_empty() && listing.commit != revision {
-        let why = format!(
-            "it is commit {}, the recipe pins {revision}",
-            listing.commit
-        );
+    if let Some(pin) = expected_commit
+        && !listing.commit.is_empty()
+        && listing.commit != pin
+    {
+        let why = format!("it is commit {}, the recipe pins {pin}", listing.commit);
         return Err(Error::Http(where_(), why));
     }
     let names: Vec<String> = listing.files.iter().map(|f| f.path.clone()).collect();
@@ -760,15 +854,15 @@ pub(crate) fn snapshot(
         .collect();
     let dir = store.dir();
     let (read, want) = select_files(
-        repo,
+        &label,
         &names,
         &dir,
         (width, manifest, file, [draft, adapters]),
         |_| Ok(()),
-        |name| read_manifest(&mut job, (repo, name), (&names, &sizes), &dir),
+        |name| read_manifest(&mut job, (&label, name), (&names, &sizes), &dir),
     )?;
     if !want.iter().all(|name| safe_path(name)) {
-        return Err(Error::Source(repo.into(), "unsafe file path in repository"));
+        return Err(Error::Source(label, "unsafe file path in repository"));
     }
     let widths = read.dense();
     let mut shards = Vec::new();

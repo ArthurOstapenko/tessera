@@ -7,7 +7,7 @@ use tessera_bundle::{DecoderVision, LoadedVision};
 pub(crate) use tessera_engine::codec::MakeInputs;
 use tessera_engine::codec::{Params, RawSpan, Tower, VisionCodec};
 use tessera_engine::progress::Progress;
-use tessera_engine::{Dtype, Graph, Model, Pins, Recipe, Settings, Tensor, VisualPrompt};
+use tessera_engine::{Compute, Dtype, Graph, Model, Pins, Recipe, Settings, Tensor, VisualPrompt};
 use tessera_engine::{VisualSpan, Weight};
 
 pub(crate) type ModelReply = mpsc::Sender<Result<Vec<f32>, String>>;
@@ -49,8 +49,10 @@ where
     // Sizing counts the tower: load in the caller's scopes.
     let open = crate::worker::scoped(move || {
         let (graph, weights, pins, meta) = load()?;
-        let mut model = open_stage((graph, weights, pins), &settings, true)?;
-        if let Some(make) = largest {
+        let mut model = open_stage((graph, weights, pins), &settings, true, largest.is_none())?;
+        if let Some(make) = largest
+            && warms_bounds(&settings)
+        {
             model.plan_for(&make()).map_err(|e| e.to_string())?;
         }
         Ok::<_, String>((model, meta))
@@ -73,11 +75,19 @@ pub(crate) fn run_floats(model: &mut Model, inputs: &[Tensor]) -> Result<Vec<f32
     Ok(all)
 }
 
+/// Whether opening warms worst-case bounds up front.
+pub(crate) fn warms_bounds(settings: &Settings) -> bool {
+    tessera_engine::sizer::counting()
+        || tessera_engine::check::active()
+        || matches!(settings.memory, tessera_engine::Memory::Bytes(_))
+}
+
 /// Opens a tower stage, with `f32` operands when asked.
 pub(crate) fn open_stage(
     (graph, weights, pins): (Graph, Vec<Weight>, Pins),
     settings: &Settings,
     f32_operands: bool,
+    warm: bool,
 ) -> Result<Model, String> {
     let mut recipe = Recipe {
         pins,
@@ -87,8 +97,17 @@ pub(crate) fn open_stage(
         recipe.dtype.push(Dtype::new(":operand", "f32")?);
         recipe.settle();
     }
+    // GPU matmuls may round f32 operands to bf16.
+    if f32_operands && settings.gpu().is_some() {
+        recipe.compute = Compute::Bf16;
+    }
     let progress = Progress::default();
-    Model::open_loaded(graph, &recipe, settings, &weights, &progress).map_err(|e| e.to_string())
+    let open = if warm {
+        Model::open_loaded
+    } else {
+        Model::open_loaded_lazy
+    };
+    open(graph, &recipe, settings, &weights, &progress).map_err(|e| e.to_string())
 }
 
 /// Running multimodal vision tower for chat prompts.
@@ -207,6 +226,12 @@ impl Tower for VisionTower {
         &self.params
     }
 }
+
+// Keeps the impl live when no codec is registered.
+const _: () = {
+    let _ = <VisionTower as Tower>::run;
+    let _ = <VisionTower as Tower>::params;
+};
 
 /// Expands single placeholder tokens into full visual spans.
 pub(crate) fn expand_prompt(

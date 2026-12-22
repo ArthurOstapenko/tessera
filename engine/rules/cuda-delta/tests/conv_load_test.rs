@@ -1,4 +1,5 @@
 //! Knob and Spark selection checks for the CUDA ragged conv.
+mod hardware;
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
@@ -334,7 +335,7 @@ fn conv_knobs_bf16_parity() {
         Some(&Arg::count(1))
     );
 
-    let Some(settings) = gpu_runs(Backend::Cuda) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
         return;
     };
     let s0 = [
@@ -428,7 +429,7 @@ fn conv_knobs_bf16_parity() {
 
 #[test]
 fn conv_bf16_intermediate_cancel() {
-    let Some(settings) = gpu_runs(Backend::Cuda) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
         return;
     };
     let dev = Device::guess(&settings).pinned(Pins::default().activations(BF16_FORM));

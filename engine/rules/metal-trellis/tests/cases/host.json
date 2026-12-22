@@ -5,12 +5,7 @@
     "sizes": {"Rows": 3},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmcgx"]]},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "spread": [],
     "want": {"kernel": "lanes_bf16"},
     "tol": {"abs": 0.001, "peak": 0.002}
   },
@@ -20,12 +15,7 @@
     "sizes": {"Rows": 3},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k4"]]},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "spread": [],
     "want": {"kernel": "lanes_bf16"},
     "tol": {"abs": 0.001, "peak": 0.002}
   },
@@ -35,12 +25,7 @@
     "sizes": {"Rows": 3},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_mix_pmcgx"]]},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "spread": [],
     "want": {"kernel": "picked_bf16"},
     "tol": {"abs": 0.001, "peak": 0.002}
   }

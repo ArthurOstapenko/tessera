@@ -5,6 +5,10 @@ using namespace tessera;
 namespace p2p {
 
 #define P2P_CPP 1
+#ifndef P2P_MIN_BLOCKS
+#define P2P_MIN_BLOCKS 1
+#endif
+#define P2P_BOUNDS __launch_bounds__(P2P_THREADS, P2P_MIN_BLOCKS)
 #define P2P_FN TESSERA_FN
 #define P2P_NOINLINE __device__ __noinline__
 #define P2P_GLOBAL
@@ -17,10 +21,12 @@ using uchar = u8;
 
 enum Wire : u32 { WIRE_F32 = 0u, WIRE_BF16 = 1u, WIRE_FP16 = 2u, WIRE_FP8 = 3u };
 
-using prim::Fp8Blk;
 using prim::add4;
+#ifndef P2P_FP4_WIRE
+using prim::Fp8Blk;
 using prim::pack_fp8_blk;
 using prim::unpack_fp8_blk;
+#endif
 
 TESSERA_FN float4 f4_zero() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
 TESSERA_FN uint4 u4_of(u32 a, u32 b, u32 c, u32 d) { return make_uint4(a, b, c, d); }
@@ -138,6 +144,7 @@ TESSERA_FN void store_io1(u64 ptr, u32 idx, float v, bool io_bf16) {
     else reinterpret_cast<float*>(ptr)[idx] = v;
 }
 
+#ifndef P2P_FP4_WIRE
 TESSERA_FN void unpack_fp8_ptr(Fp8Blk blk, float4* v0, float4* v1, float4* v2, float4* v3) {
     unpack_fp8_blk(blk, *v0, *v1, *v2, *v3);
 }
@@ -145,6 +152,7 @@ TESSERA_FN void unpack_fp8_ptr(Fp8Blk blk, float4* v0, float4* v1, float4* v2, f
 TESSERA_FN void round_fp8_ptr(float4* v0, float4* v1, float4* v2, float4* v3) {
     unpack_fp8_blk(pack_fp8_blk(*v0, *v1, *v2, *v3), *v0, *v1, *v2, *v3);
 }
+#endif
 
 TESSERA_FN uint2 pack_bf16x4(float4 v) { return make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w)); }
 TESSERA_FN float4 unpack_bf16x4(uint2 p) {

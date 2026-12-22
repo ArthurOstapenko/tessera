@@ -6,8 +6,9 @@ use crate::bounded_io_test::{rope, small_cfg};
 use crate::bounded_kv::{
     BoundedKvConfig, BoundedKvMode, BoundedKvPlan, FRAME_CONTEXT, RopeSpec, apply_bounded_kv,
 };
-use tessera_graph::{DType, E4M3, Op, Pairs, Role};
+use tessera_graph::{DType, E4M3, Op, Pairs, Role, verify};
 use tessera_models::decoder;
+use tessera_models::ernie55;
 use tessera_models::gemma4;
 use tessera_models::qwen4_exp::{self, DenseMlp, Index, RotatedMoe};
 use tessera_models::qwen35::Mixing::{Full, Linear};
@@ -19,7 +20,7 @@ use tessera_testkit::max_abs_diff;
 fn rope_roundtrip_families() {
     let mk = |width, turned, theta, mrope| RopeSpec {
         mrope,
-        ..rope(width, turned, theta, Pairs::Halves)
+        ..rope((0, width, turned), theta, Pairs::Halves)
     };
     let specs = [
         ("full", 128, mk(128, 64, 5e5, None)),
@@ -125,6 +126,15 @@ fn rewrite_three_families() {
         (q35r.offset, q35r.width, q35r.turned, q35r.theta),
         (0, 64, 32, 1e7)
     );
+
+    // Region-stripped ERNIE 5.5 still accepts HCA->MLA in both modes.
+    let mut eg = ernie55::stepper::<ernie55::RotatedMoe>(&ernie55::Config::ernie55_small());
+    eg.regions.clear();
+    verify(&eg).unwrap();
+    for mode in [BoundedKvMode::Streaming, BoundedKvMode::Merge] {
+        let ep = apply_bounded_kv(&mut eg.clone(), &small_cfg(mode)).unwrap();
+        assert_eq!(ep.layers.len(), 1);
+    }
 }
 
 #[test]

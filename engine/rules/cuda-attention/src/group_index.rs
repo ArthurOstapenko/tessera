@@ -22,7 +22,7 @@ const THREADS: usize = 128;
 pub(crate) const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
 pub(crate) const QT_MX8_SMEM: usize = 2 * 32 * 128 + 128;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_group_index";
     score_batch, knob 1..=2048, dynamic;
     tile_groups, knob 32..=8192, dynamic;
@@ -287,6 +287,9 @@ pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Opt
     let (context, kept) = kept_stride(tree.kept, raw_ctx)?;
     let rows = site.rows.most();
     let ratio = site.cfg.ratio as usize;
+    if ratio == 0 || !site.dim.is_multiple_of(ratio) {
+        return None;
+    }
     let max_groups = (site.context / ratio).max(1);
     let mut bf16_flags = 0u8;
     for (i, t) in site.reads.into_iter().enumerate() {

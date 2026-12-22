@@ -2,14 +2,13 @@
 
 use crate::add_frame_dim;
 use crate::recipe::ring_chunk;
-use crate::variants::{
-    Variant, Variants, bucket_ranks, graph_row_cap, pick_graph, row_bucket_capped,
-};
+use crate::variants::{Buckets, Variant, Variants, buckets, graph_row_cap, pick_graph};
 use serde::Deserialize;
-use tessera_engine_hooks::{Error, Row, context_bucket, resolve_engine};
+use tessera_engine_hooks::{DraftProbe, Error, Row, context_bucket, resolve_engine};
 use tessera_graph::DimName::{self, Context, EditWords, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
-use tessera_lower::{Cache, Device, Plan, Recipe, Report, Wants};
+use tessera_lower::{Cache, Device, Plan, Recipe, Report, Slot, Step, Wants};
+use tessera_run::Held;
 
 /// Single-row probe launch used when lowering a plan.
 pub const FIRST: [Row; 1] = [Row {
@@ -24,20 +23,23 @@ pub fn launch_of(
     picks: &[u32],
     slots: usize,
     max_context: usize,
-    (align, cap): ((usize, usize), usize),
+    buckets: Buckets,
 ) -> (Vec<(DimName, u64)>, [usize; 2]) {
     let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
     let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
     seen.sort_unstable();
     seen.dedup();
-    let filled = row_bucket_capped(rows.len(), align, cap);
-    // Collapse prefill tail picks {2, 3} into 4.
-    let raw_picks = if picks.len() < rows.len() && (2..=3).contains(&picks.len()) {
-        4
+    let filled = buckets.fill(rows.len(), picks.len());
+    let in_slots = slots > 0 && picks.len() <= slots;
+    // Collapse multi-slot prefill tail picks to power-of-two buckets.
+    let raw_picks = if in_slots && picks.len() < rows.len() && picks.len() >= 2 {
+        picks.len().next_power_of_two().max(4)
     } else {
         picks.len()
     };
-    let wanted = row_bucket_capped(raw_picks, align, cap).min(filled);
+    let bucket = buckets.rows(raw_picks).min(filled);
+    // Keep padded picks within `slots` when inputs fit.
+    let wanted = if in_slots { bucket.min(slots) } else { bucket };
     let sizes = vec![
         (Seqs, slots as u64),
         (Rows, filled as u64),
@@ -48,17 +50,6 @@ pub fn launch_of(
         (EditWords, 0),
     ];
     (sizes, [filled, wanted])
-}
-
-/// Drafter graph, wants, dimensions and device for offline probes.
-pub struct DraftProbe<'a> {
-    pub graph: &'a Graph,
-    pub wants: Wants,
-    pub slots: usize,
-    pub context: usize,
-    pub block: usize,
-    pub cost: &'a Device,
-    pub name: String,
 }
 
 /// The launch a report lowers.
@@ -117,6 +108,26 @@ pub fn sample_at(
     (sample, picks)
 }
 
+/// Rows and picks for `rows` split across `segs` slots.
+pub fn sample_segmented(rows: usize, segs: usize, max_context: usize) -> (Vec<Row>, Vec<u32>) {
+    let last = max_context.saturating_sub(1);
+    let mut sample = Vec::with_capacity(rows);
+    let mut seg_ends = Vec::with_capacity(segs);
+    for s in 0..segs {
+        let start = s * rows / segs;
+        let stop = (s + 1) * rows / segs;
+        for j in start..stop {
+            sample.push(Row {
+                slot: s as u32,
+                token: 0,
+                position: (j - start).min(last) as u32,
+            });
+        }
+        seg_ends.push((stop - 1) as u32);
+    }
+    (sample, seg_ends)
+}
+
 /// The engine fields that lowering reads.
 pub struct Lowering<'a> {
     pub graphs: Variants<'a>,
@@ -142,7 +153,7 @@ impl Lowering<'_> {
             self.context,
             ring_chunk(base, &self.device.knobs),
         );
-        let bctx = (bucket_ranks(self.device), cap);
+        let bctx = buckets(self.device, cap);
         let (mut sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, bctx);
         add_frame_dim(base, &mut sizes);
         let wants = match self.taps {
@@ -258,8 +269,7 @@ impl Probe {
         if let Some((wants, block)) = self.draft {
             return self.explain_draft(recipe, launch, wants, block);
         }
-        let (mut sizes, _) =
-            launch_of(&FIRST, &[0], self.slots, self.context, ((1, 0), usize::MAX));
+        let (mut sizes, _) = launch_of(&FIRST, &[0], self.slots, self.context, Buckets::PLAIN);
         add_frame_dim(&self.graph, &mut sizes);
         let device = self.cost.clone().with(recipe);
         let device = resolve_engine(&device, &self.graph, self.full, &sizes)?;
@@ -342,4 +352,27 @@ impl Probe {
         };
         variant.as_ref().map_or(&self.graph, |(g, _)| g)
     }
+}
+
+/// True when every buffer touched by `steps` is queue-safe.
+pub fn can_queue_commit(steps: &[Step], held: &Held) -> bool {
+    !steps.iter().any(|s| {
+        s.kernel.crosses()
+            || s.reads
+                .iter()
+                .chain(std::iter::once(&s.write))
+                .chain(s.also.iter())
+                .chain(s.table.iter())
+                .chain(s.index_table.iter())
+                .any(|&slot| !held.get(slot).backing().queue_safe())
+    })
+}
+
+/// Checks tap slot size and device f32 fit.
+pub fn tap_fits(slot: Slot, rows: usize, width: usize) -> Result<(usize, bool), Error> {
+    let need = rows.checked_mul(width).ok_or(Error::Rows)?;
+    let bytes = need.checked_mul(4).ok_or(Error::Rows)?;
+    (slot.len >= need)
+        .then_some((need, slot.form.name() == "f32" && slot.bytes() >= bytes))
+        .ok_or(Error::Rows)
 }

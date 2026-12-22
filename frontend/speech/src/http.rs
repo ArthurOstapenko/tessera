@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
+use tessera_engine::Knobs;
 use tessera_engine::metrics::{RunningGuard, enter_request};
 use tessera_http::base64_decode_any;
 use tessera_http::{Body, Request, Response, decode_pct};
@@ -114,19 +115,45 @@ fn parse_body(bytes: &[u8]) -> Result<Map<String, Value>, Response> {
     serde_json::from_slice::<Map<String, Value>>(bytes).map_err(|e| fail(400, e.to_string(), None))
 }
 
-fn check_model(model: &Model, body: &Map<String, Value>) -> Result<(), Response> {
+fn check_model_name(model: &Model, asked: &str) -> Result<(), Response> {
+    if !model.accepts_tts(asked) {
+        return Err(fail(
+            404,
+            format!("The model `{asked}` does not exist."),
+            Some("model"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_query_model(model: &Model, req: &Request) -> Result<Option<String>, Response> {
+    if !model.is_live() {
+        return Ok(None);
+    }
+    let asked = req
+        .unique_query_param("model")
+        .map_err(|e| bad(e, "model"))?
+        .filter(|s| !s.is_empty());
+    if let Some(ref name) = asked {
+        check_model_name(model, name)?;
+    }
+    Ok(asked)
+}
+
+fn check_model(
+    model: &Model,
+    body: &Map<String, Value>,
+    query_model: Option<&str>,
+) -> Result<(), Response> {
     if let Some(v) = body.get("model")
         && !v.is_null()
     {
         let asked = v
             .as_str()
             .ok_or_else(|| bad("`model` must be a string", "model"))?;
-        if asked != model.info.name {
-            return Err(fail(
-                404,
-                format!("The model `{asked}` does not exist."),
-                Some("model"),
-            ));
+        check_model_name(model, asked)?;
+        if query_model.is_some_and(|q| q != asked) {
+            return Err(bad("conflicting `model` parameters", "model"));
         }
     }
     Ok(())
@@ -215,6 +242,7 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
 
 fn encode_ref(
     speech: &dyn Speech,
+    knobs: &Knobs,
     audio_b64: &str,
     param: &'static str,
 ) -> Result<(Vec<i32>, Option<Vec<f32>>), Response> {
@@ -234,7 +262,8 @@ fn encode_ref(
     let wav_bytes = base64_decode_any(trimmed)
         .map_err(|e| bad(format!("invalid base64 in `{param}`: {e}"), param))?;
     let info = speech.info();
-    let pcm = wav::decode_wav_rate(&wav_bytes, info.sample_rate).map_err(|e| bad(e, param))?;
+    let pcm =
+        wav::decode_wav_rate(&wav_bytes, info.sample_rate, knobs).map_err(|e| bad(e, param))?;
     let codes = speech
         .encode_audio(&pcm)
         .map_err(|e| fail(500, e.to_string(), None))?;
@@ -327,6 +356,7 @@ type ParsedRefs = (Vec<ReferenceItem>, Option<Vec<f32>>, Drama3History);
 fn parse_refs(
     body: &Map<String, Value>,
     speech: &dyn Speech,
+    knobs: &Knobs,
     voices_dir: &Path,
 ) -> Result<ParsedRefs, Response> {
     let info = speech.info();
@@ -388,7 +418,7 @@ fn parse_refs(
                 .get("audio")
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("reference missing base64 WAV `audio`", "references"))?;
-            let (codes, spk) = encode_ref(speech, audio, "references")?;
+            let (codes, spk) = encode_ref(speech, knobs, audio, "references")?;
             if speaker_embed.is_none() {
                 speaker_embed = spk;
             }
@@ -465,7 +495,7 @@ fn parse_refs(
             let codes = if let Some(cval) = obj.get("codes") {
                 parse_codes(cval, codebooks, "previous_takes")?
             } else if let Some(ab64) = obj.get("audio").and_then(Value::as_str) {
-                encode_ref(speech, ab64, "previous_takes")?.0
+                encode_ref(speech, knobs, ab64, "previous_takes")?.0
             } else {
                 return Err(bad(
                     "previous take needs `codes` or base64 WAV `audio`",
@@ -478,9 +508,14 @@ fn parse_refs(
     Ok((refs, speaker_embed, history))
 }
 
-fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prepared, Response> {
+fn prepare_speech(
+    model: &Model,
+    bytes: &[u8],
+    voices_dir: &Path,
+    query_model: Option<&str>,
+) -> Result<Prepared, Response> {
     let body = parse_body(bytes)?;
-    check_model(model, &body)?;
+    check_model(model, &body, query_model)?;
     let speech = require_speech(model, "/v1/audio/speech")?.clone();
     let info = speech.info();
 
@@ -585,7 +620,8 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
         ),
     };
 
-    let (refs, speaker_embed, history) = parse_refs(&body, speech.as_ref(), voices_dir)?;
+    let (refs, speaker_embed, history) =
+        parse_refs(&body, speech.as_ref(), &model.knobs, voices_dir)?;
     if q3 {
         let params = SpeechParams {
             max_frames,
@@ -822,17 +858,30 @@ fn run_streamed(p: Prepared) -> Response {
     }
 }
 
-fn handle_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Response {
-    match prepare_speech(model, bytes, voices_dir) {
+fn handle_speech(
+    model: &Model,
+    bytes: &[u8],
+    voices_dir: &Path,
+    query_model: Option<&str>,
+) -> Response {
+    match prepare_speech(model, bytes, voices_dir, query_model) {
         Ok(p) if p.stream => run_streamed(p),
         Ok(p) => run_buffered(p),
         Err(resp) => resp,
     }
 }
 
-fn voices_create(model: &Model, bytes: &[u8], voices_dir: &Path) -> Response {
+fn voices_create(
+    model: &Model,
+    bytes: &[u8],
+    voices_dir: &Path,
+    query_model: Option<&str>,
+) -> Response {
     let built = (|| -> Result<Value, Response> {
         let body = parse_body(bytes)?;
+        if model.is_live() {
+            check_model(model, &body, query_model)?;
+        }
         let speech = require_speech(model, "/v1/audio/voices")?;
         if body.contains_key("audio_path") || body.contains_key("url") {
             return Err(bad(
@@ -858,7 +907,7 @@ fn voices_create(model: &Model, bytes: &[u8], voices_dir: &Path) -> Response {
             .get("audio")
             .and_then(Value::as_str)
             .ok_or_else(|| bad("`audio` must be base64-encoded WAV data", "audio"))?;
-        let (codes, speaker_embed) = encode_ref(speech.as_ref(), audio, "audio")?;
+        let (codes, speaker_embed) = encode_ref(speech.as_ref(), &model.knobs, audio, "audio")?;
         let frames = codes.len() / info.codebooks.max(1);
         let rec = VoiceRecord {
             name: name.to_string(),
@@ -922,9 +971,17 @@ fn voices_delete(model: &Model, raw_name: &str, voices_dir: &Path) -> Response {
 
 /// Dispatches `/v1/audio/speech` and `/v1/audio/voices` with `voices_dir`.
 pub(crate) fn route_with(model: &Model, req: &Request, voices_dir: &Path) -> Response {
+    let query_model = match check_query_model(model, req) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
     match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/v1/audio/speech") => handle_speech(model, &req.body, voices_dir),
-        ("POST", "/v1/audio/voices") => voices_create(model, &req.body, voices_dir),
+        ("POST", "/v1/audio/speech") => {
+            handle_speech(model, &req.body, voices_dir, query_model.as_deref())
+        }
+        ("POST", "/v1/audio/voices") => {
+            voices_create(model, &req.body, voices_dir, query_model.as_deref())
+        }
         ("GET", "/v1/audio/voices") => voices_list(model, voices_dir),
         ("DELETE", p) if p.starts_with("/v1/audio/voices/") => {
             voices_delete(model, &p["/v1/audio/voices/".len()..], voices_dir)

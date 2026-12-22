@@ -1,4 +1,4 @@
-//! Live CUDA parity tests for multi-row shared-KV GQA-128 attention.
+//! Live CUDA parity for multi-row GQA-128 attention and norm RoPE.
 
 use tessera_attention as _;
 use tessera_cuda_attention as _;
@@ -8,9 +8,12 @@ use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
+use tessera_lower::form::{
+    BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, NVFP4_FORM, NVFP4_G16_FORM,
+};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry};
+use tessera_rule_cases::testing::{close, run_step, test_platform};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
@@ -292,5 +295,180 @@ fn gqa_isolation_disjoint_back() {
             let label = format!("disjoint Back kv={} splits={splits}", kv_form.name());
             check_run(runner.as_mut(), &q_inputs, &want, &label);
         }
+    }
+}
+
+#[test]
+fn gqa_nvfp4() {
+    let Some(live) = cuda_live() else {
+        return;
+    };
+    let g = gqa_graph(1, 256, 16, 32, 2, Mask::Causal);
+    let mut rng = Noise(127);
+    for (rows, splits, io) in [(1, 1, F32_FORM), (1, 4, BF16_FORM), (16, 4, BF16_FORM)] {
+        let bf = io.name() == "bf16";
+        let live_g = tessera_rule_cases::testing::cuda::opt_bf16_x(g.clone(), bf);
+        let pins = Pins::default().outputs(io).kept(NVFP4_FORM);
+        let sizes = [(Context, 256), (Rows, rows as u64)];
+        let mut runner = opened(
+            &live,
+            &live_g,
+            &sizes,
+            pins,
+            (splits, "tessera_gqa_attend_nvfp4"),
+        );
+        let mut store = Store::default();
+        for step in 0..9 {
+            let pos: Vec<u32> = (0..rows).map(|r| (step * rows + r) as u32).collect();
+            let ids = [vec![0; rows], pos.clone(), pos];
+            let mut inputs = feeds([rows, 32, 2], (io, NVFP4_G16_FORM), ids, &mut rng);
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            if bf {
+                let q = BF16_FORM.pack(inputs[0].floats().unwrap());
+                inputs[0] = Tensor::from_bytes(vec![rows, 32, 128], DType::Bf16, &q);
+            }
+            check_run(runner.as_mut(), &inputs, &want, "NVFP4");
+        }
+    }
+}
+
+#[derive(tessera_trace::Weights)]
+struct RopeNormW {
+    #[shape(HeadDim)]
+    w: tessera_trace::Norm,
+}
+
+#[test]
+fn norm_rope_cuda_parity() {
+    use tessera_graph::Pairs;
+    let plat = test_platform("cuda", "sm_120", 96 << 10);
+    let sm120 = |f| Device::default().on(plat.clone()).pinned(Pins::all(f));
+    let ports = || {
+        [
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
+            },
+            Port {
+                role: Role::Positions,
+                ty: TensorType::new([Rows], DType::U32),
+            },
+        ]
+    };
+    let run_case = |positions,
+                    heads,
+                    width,
+                    turned: Option<u32>,
+                    weighted: bool,
+                    bf16,
+                    inplace,
+                    scale: Option<f32>| {
+        let m = Model::new(vec![
+            Dim::bounded(Rows, positions as u64),
+            Dim::fixed(Heads, heads as u64),
+            Dim::fixed(HeadDim, width as u64),
+        ]);
+        let nw = weighted.then(|| tessera_trace::declare::<RopeNormW>(&m));
+        let ins = m.entry_many(EntryKind::Step, &ports());
+        let src = if inplace {
+            ins[0].add(&ins[0])
+        } else {
+            ins[0].clone()
+        };
+        let normed = match &nw {
+            Some(w) => src.rms_norm(&w.w, 1e-6),
+            None => src.rms(1e-6),
+        };
+        let normed = scale.map_or(normed.clone(), |s| normed.scale(s));
+        let out = match turned {
+            Some(t) => normed.rope_part(&ins[1], 1e6, Pairs::Halves, t),
+            None => normed.rope(&ins[1], 1e6, Pairs::Halves),
+        };
+        let graph = m.finish([(Role::Logits, &out)]);
+        let form = if bf16 { BF16_FORM } else { F32_FORM };
+        let sz = [(Rows, positions as u64)];
+        let want = match (weighted, inplace) {
+            (true, true) => "norm_rope_cuda",
+            (true, false) => "norm_rope_cuda_out",
+            (false, true) => "rms_rope_cuda",
+            (false, false) => "rms_rope_cuda_out",
+        };
+        let low = lower(&graph, 0, &sz, &sm120(form)).unwrap();
+        assert!(
+            low.steps
+                .iter()
+                .any(|s| s.kernel.name() == want && &*s.kernel.entry() == "norm_rope_cuda_v2"),
+            "{want}"
+        );
+        if picked() != Some(Backend::Cuda) {
+            return;
+        }
+        let settings = cuda_runs().into_iter().next().expect("a CUDA run");
+        let mut pins = Pins::default().activations(form).outputs(form);
+        pins.weights = form;
+        let probe = lower(&graph, 0, &sz, &Device::guess(&settings)).unwrap();
+        let plat = open(probe, &settings).unwrap().platform();
+        let dev = Device::guess(&settings).on(plat).pinned(pins);
+        let plan = lower(&graph, 0, &sz, &dev).unwrap();
+        assert!(plan.steps.iter().any(|s| s.kernel.name() == want));
+        let xv: Vec<f32> = (0..positions * heads * width)
+            .map(|i| ((i * 37 + 13) % 97) as f32 * 0.03 - 1.4)
+            .collect();
+        let pv: Vec<u32> = (0..positions).map(|i| (i * 7 + 3) as u32).collect();
+        let wv: Vec<f32> = (0..width)
+            .map(|i| 0.5 + ((i * 19 + 5) % 41) as f32 * 0.02)
+            .collect();
+        let feed = [
+            Tensor::f32(vec![positions, heads, width], xv),
+            Tensor::u32(vec![positions], pv),
+        ];
+        let wt: Vec<Tensor> = weighted
+            .then(|| Tensor::f32(vec![width], wv))
+            .into_iter()
+            .collect();
+        let mut store = Store::default();
+        let expected = run_kept(&graph, &wt, &mut store, 0, &feed)
+            .unwrap()
+            .remove(0)
+            .floats()
+            .unwrap()
+            .to_vec();
+        let mut runner = open(plan, &settings).unwrap();
+        if let Some(t) = wt.first() {
+            runner.load(0, t.view()).unwrap();
+        }
+        let got = run_step(runner.as_mut(), &feed).floats().unwrap().to_vec();
+        close(
+            &got,
+            &expected,
+            (if bf16 { 2e-2 } else { 2e-5 }) * scale.map_or(1.0, |s| s.abs().max(1.0)),
+            0.9999,
+            &format!("w={width} wt={weighted} bf={bf16} ip={inplace}"),
+        );
+    };
+    run_case(64, 4, 256, None, true, true, true, None);
+    run_case(16, 4, 512, None, true, true, false, None);
+    run_case(8, 2, 128, Some(32), false, false, true, None);
+    run_case(8, 4, 256, None, false, false, false, Some(3.87));
+    run_case(8, 4, 256, None, false, false, true, Some(3.87));
+    run_case(8, 4, 512, None, true, true, false, Some(3.87));
+    run_case(8, 2, 128, Some(32), true, false, true, Some(3.87));
+    for share_scale in [false, true] {
+        let m = Model::new(vec![
+            Dim::bounded(Rows, 8),
+            Dim::fixed(Heads, 4),
+            Dim::fixed(HeadDim, 256),
+        ]);
+        let ins = m.entry(EntryKind::Step, ports());
+        let rms = ins[0].rms(1e-6);
+        let s = share_scale.then(|| rms.scale(3.87));
+        let (out, shared) = match s {
+            Some(s) => (s.rope(&ins[1], 1e6, Pairs::Halves), s.clone()),
+            None => (rms.scale(3.87).rope(&ins[1], 1e6, Pairs::Halves), rms),
+        };
+        let g = m.finish([(Role::Logits, &out), (Role::Logits, &shared)]);
+        let err = lower(&g, 0, &[(Rows, 8)], &sm120(F32_FORM)).unwrap_err();
+        assert!(matches!(&err, tessera_lower::Error::Unsupported(_)));
+        assert!(err.to_string().contains("Rope"));
     }
 }

@@ -1,4 +1,4 @@
-use crate::repack::{self, MatrixDims, repack_weights};
+use crate::repack::{self, MatrixDims, repack_bundle, repack_weights};
 use crate::{Bundle, Stream, Weights};
 use std::sync::Barrier;
 use tessera_engine::decoder::{Config, stepper};
@@ -201,7 +201,7 @@ fn repacks_head_and_body() {
     let f = |s: &str| PathSeg::Field(s.into());
     let (head, ep, p1) = ([f("head")], MoeShard::Ep, Parts::even(1));
     let toy = || toy_sized(32, 512, 4, 512);
-    for want in ["int4_g32", "bf16", "f16", "ec_mxfp8"] {
+    for want in ["int4_g32", "bf16", "f16", "ec_mxfp8", "mxfp8p"] {
         let out = repack_weights(toy(), Some("mxfp8"), Some(want), &p1, ep).unwrap();
         let pins = out.pins.as_ref().unwrap();
         assert_eq!(pins.form(&head).name(), want);
@@ -223,6 +223,10 @@ fn repacks_head_and_body() {
     }
     let body = repack_weights(toy(), Some("mxfp8"), None, &p1, ep).unwrap();
     assert_eq!(body.pins.as_ref().unwrap().form(&head).name(), "mxfp8");
+    let planar = repack_weights(toy_sized(32, 512, 4, 640), Some("mxfp8p"), None, &p1, ep).unwrap();
+    let q = [f("layers"), PathSeg::Index(0), f("q")];
+    let dn = [f("layers"), PathSeg::Index(0), f("mlp"), f("down")];
+    assert_eq!(forms(&planar, [&q, &dn]), ["mxfp8p", "mxfp8"]);
     let q = [f("layers"), PathSeg::Index(0), f("q")];
     let o = [f("layers"), PathSeg::Index(0), f("o")];
     let dn = [f("layers"), PathSeg::Index(0), f("mlp"), f("down")];
@@ -328,14 +332,89 @@ fn repacks_moe_modes() {
     let mut cfg = KCfg::kimi_k31_small();
     cfg.stack = Stack::sized([64, 512, 2, 4, 128, 512], 1, 16);
     (cfg.routed_hidden, cfg.experts, cfg.layers) = (512, 4, vec![Mixing::Kda; 2]);
-    let b = bundle_of(
-        kstep::<Moe>(&cfg),
-        Weights::Streamed(Box::new(NoStream(Vec::new()))),
-    );
-    let ec = repack_weights(b, Some("ec_mxfp8"), None, &Parts::even(1), MoeShard::Ep).unwrap();
+    let (p1, ep) = (Parts::even(1), MoeShard::Ep);
+    let mk = || {
+        bundle_of(
+            kstep::<Moe>(&cfg),
+            Weights::Streamed(Box::new(NoStream(vec![]))),
+        )
+    };
     let res = [f("layers"), PathSeg::Index(1), f("attn_res")];
     let o = [f("layers"), PathSeg::Index(1), f("kda"), f("o")];
-    assert_eq!(forms(&ec, [&res, &o]), ["bf16", "ec_mxfp8"]);
+    // Dual weight-dtype repacks mxfp4p experts and mxfp8p dense.
+    let (mx4, mx8) = (named("mxfp4").unwrap(), named("mxfp8").unwrap());
+    let mut cfg2 = KCfg::kimi_k31_small();
+    cfg2.stack = Stack::sized([64, 1024, 2, 4, 192, 576], 1, 16);
+    (cfg2.routed_hidden, cfg2.experts, cfg2.layers) = (1024, 4, vec![Mixing::Kda; 2]);
+    let mut b2 = bundle_of(
+        kstep::<Moe>(&cfg2),
+        Weights::Streamed(Box::new(NoStream(Vec::new()))),
+    );
+    let mut p2 = Pins::all(mx8);
+    p2.named
+        .extend(["gate", "up", "down"].map(|s| (format!("layers.1.moe.{s}"), mx4)));
+    b2.pins = Some(p2);
+    let dual = repack_weights(
+        b2,
+        Some("mxfp4p,mxfp8p"),
+        Some("native"),
+        &Parts::even(1),
+        MoeShard::Tp,
+    )
+    .unwrap();
+    assert_eq!(
+        forms(&dual, [&gate, &down, &o]),
+        ["mxfp4p", "mxfp4p", "mxfp8p"]
+    );
+    // Dual repack keeps native bf16 and upgrades stacked wo_a.
+    let mut dcfg = tessera_engine::ds41::Config::ds41_small();
+    dcfg.stack = Stack::sized([64, 512, 2, 8, 64, 512], 1, 16);
+    (dcfg.shared_ffn, dcfg.q_latent, dcfg.o_groups, dcfg.o_rank) = (512, 256, 2, 128);
+    (dcfg.compress_ratios, dcfg.kv_sources, dcfg.index_sources) = (vec![0, 1], vec![1], vec![1]);
+    dcfg.index.candidate_source = None;
+    let dg = tessera_engine::ds41::stepper::<tessera_engine::ds41::Moe>(&dcfg);
+    let mut db = bundle_of(dg, Weights::Streamed(Box::new(NoStream(Vec::new()))));
+    let mut dp = Pins::all(mx8);
+    let w_bf16 = [f("layers"), PathSeg::Index(1), f("attn"), f("wq_a")];
+    let w_wo_a = [f("layers"), PathSeg::Index(1), f("attn"), f("wo_a")];
+    let w_wo_b = [f("layers"), PathSeg::Index(1), f("attn"), f("wo_b")];
+    dp.named.push((PathSeg::dotted(&w_bf16), BF16_FORM));
+    db.pins = Some(dp);
+    let dout = repack_weights(
+        db,
+        Some("mxfp4p,mxfp8p"),
+        Some("native"),
+        &Parts::even(1),
+        MoeShard::Tp,
+    )
+    .unwrap();
+    assert_eq!(
+        forms(&dout, [&w_bf16, &w_wo_a, &w_wo_b]),
+        ["bf16", "mxfp8p", "mxfp8p"]
+    );
+    let rtr = [f("layers"), PathSeg::Index(1), f("moe"), f("router")];
+    let ec = repack_weights(mk(), Some("ec_mxfp8"), None, &p1, ep).unwrap();
+    assert_eq!(forms(&ec, [&res, &o, &rtr]), ["bf16", "ec_mxfp8", "bf16"]);
+    for (rf, want) in [
+        (None, "bf16"),
+        (Some("mxint8"), "mxint8"),
+        (Some("mxfp8"), "mxfp8"),
+        (Some("mxint8_soa"), "mxint8_soa"),
+        (Some("q8_0"), "q8_0"),
+    ] {
+        let out = repack_bundle(mk(), (Some("mxint8_soa"), None, rf), &p1, ep).unwrap();
+        assert_eq!(forms(&out, [&res, &o, &rtr]), ["bf16", "mxint8_soa", want]);
+    }
+    let (mx, soa, d) = (
+        named("mxint8").unwrap(),
+        named("mxint8_soa").unwrap(),
+        [16, 320],
+    );
+    let data: Vec<f32> = (0..5120).map(|i| (i as f32 - 2500.0) / 512.0).collect();
+    let (raw, t) = (mx.pack(&data), Tensor::f32(d.into(), data));
+    let a = pack_bytes(Weight::Floats(t), (None, d), None, soa);
+    let b = pack_bytes(Weight::Packed(mx, raw.clone()), (None, d), None, soa);
+    assert_eq!((&a, soa.unpack_all(&b)), (&b, mx.unpack_all(&raw)));
 }
 
 #[test]

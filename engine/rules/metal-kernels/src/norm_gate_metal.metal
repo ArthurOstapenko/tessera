@@ -3,24 +3,11 @@
 
 using namespace metal;
 
+#include <tessera/1/num>
+
 #ifndef MNG_LANES
 #define MNG_LANES 32u
 #endif
-
-static inline float mng_load_1(device const uchar *w, uint idx, bool bf16) {
-    if (bf16) {
-        return as_type<float>(uint(((device const ushort *)w)[idx]) << 16u);
-    }
-    return ((device const float *)w)[idx];
-}
-
-static inline float4 mng_load_w4(device const uchar *w, uint col, bool bf16) {
-    if (bf16) {
-        ushort4 u = *(device const ushort4 *)((device const ushort *)w + col);
-        return as_type<float4>(uint4(u) << 16u);
-    }
-    return *(device const float4 *)((device const float *)w + col);
-}
 
 static inline float4 mng_gate4(float4 z, bool silu) {
     float4 sig = 1.0f / (1.0f + exp(-z));
@@ -111,7 +98,7 @@ static inline void mng_body(
         uint col = lane << 2u;
         float4 xv = *(device const float4 *)(x + base + col);
         float4 zv = *(device const float4 *)(z + base + col);
-        float4 wv = mng_load_w4(w, col, w_bf16);
+        float4 wv = load4(w, col, w_bf16);
         float mean_sq = simd_sum(dot(xv, xv)) * inv_w + eps;
         float inv;
         if (isfinite(mean_sq) && mean_sq > 1e-30f) {
@@ -161,7 +148,7 @@ static inline void mng_body(
         float4 xv = *(device const float4 *)(x + base + col);
         if (pre != 0.0f) xv /= pre;
         float4 zv = *(device const float4 *)(z + base + col);
-        float4 wv = mng_load_w4(w, col, w_bf16);
+        float4 wv = load4(w, col, w_bf16);
         *(device float4 *)(out + base + col) = ((xv * inv) * wv) * mng_gate4(zv, silu);
     }
 }
@@ -172,7 +159,7 @@ static inline float4 mng_post_elem(
     bool silu, bool has_d, bool d_bf16) {
     float4 sv = *(device const float4 *)(scan + idx);
     if (has_d) {
-        float dv = mng_load_1(d_vec, (g_off + col) / head_dim, d_bf16);
+        float dv = load1(d_vec, (g_off + col) / head_dim, d_bf16);
         sv = fma(*(device const float4 *)(x + idx), dv, sv);
     }
     return sv * mng_gate4(*(device const float4 *)(gate + idx), silu);
@@ -199,7 +186,7 @@ static inline void mng_post_reg(
     #pragma unroll
     for (uint i = 0u; i < ITERS; i++) {
         uint col = i * (MNG_LANES * 4u) + (lane << 2u);
-        float4 wv = mng_load_w4(w, g_off + col, w_bf16);
+        float4 wv = load4(w, g_off + col, w_bf16);
         *(device float4 *)(out + base + col) = (v[i] * inv) * wv;
     }
 }
@@ -279,7 +266,7 @@ static inline void mng_post_body(
         float4 prod = mng_post_elem(
             scan, x, d_vec, gate, base + col, g_off, col, head_dim, silu, has_d, d_bf16);
         if (pre != 0.0f) prod /= pre;
-        float4 wv = mng_load_w4(w, g_off + col, w_bf16);
+        float4 wv = load4(w, g_off + col, w_bf16);
         *(device float4 *)(out + base + col) = (prod * inv) * wv;
     }
 }

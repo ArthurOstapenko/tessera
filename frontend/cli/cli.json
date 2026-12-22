@@ -26,6 +26,14 @@
       "takes": true
     },
     {
+      "flag": "--no-p2p",
+      "takes": false
+    },
+    {
+      "flag": "--p2p-seed",
+      "takes": false
+    },
+    {
       "flag": "--yes",
       "takes": false
     },
@@ -60,6 +68,10 @@
         },
         {
           "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--max-body",
           "takes": true
         },
         {
@@ -172,6 +184,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -296,6 +312,10 @@
         },
         {
           "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--draft-quant",
           "takes": true
         },
         {
@@ -560,6 +580,10 @@
         },
         {
           "flag": "--sum-wire",
+          "takes": true
+        },
+        {
+          "flag": "--tclass",
           "takes": true
         },
         {
@@ -649,6 +673,10 @@
           "takes": true
         },
         {
+          "flag": "--max-body",
+          "takes": true
+        },
+        {
           "flag": "--api-key",
           "takes": true
         },
@@ -758,6 +786,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -882,6 +914,10 @@
         },
         {
           "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--draft-quant",
           "takes": true
         },
         {
@@ -1146,6 +1182,10 @@
         },
         {
           "flag": "--sum-wire",
+          "takes": true
+        },
+        {
+          "flag": "--tclass",
           "takes": true
         },
         {
@@ -1284,6 +1324,16 @@
       "words": false,
       "commands": {}
     },
+    "registries": {
+      "flags": [
+        {
+          "flag": "--json",
+          "takes": false
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "size": {
       "flags": [
         {
@@ -1308,6 +1358,10 @@
         },
         {
           "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--max-body",
           "takes": true
         },
         {
@@ -1420,6 +1474,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -1544,6 +1602,10 @@
         },
         {
           "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--draft-quant",
           "takes": true
         },
         {
@@ -1808,6 +1870,10 @@
         },
         {
           "flag": "--sum-wire",
+          "takes": true
+        },
+        {
+          "flag": "--tclass",
           "takes": true
         },
         {
@@ -1979,6 +2045,10 @@
           "takes": true
         },
         {
+          "flag": "--max-body",
+          "takes": true
+        },
+        {
           "flag": "--api-key-file",
           "takes": true
         },
@@ -2084,6 +2154,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -2208,6 +2282,10 @@
         },
         {
           "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--draft-quant",
           "takes": true
         },
         {
@@ -2471,6 +2549,10 @@
           "takes": true
         },
         {
+          "flag": "--tclass",
+          "takes": true
+        },
+        {
           "flag": "--moe",
           "takes": true
         },
@@ -2594,6 +2676,10 @@
               "takes": true
             },
             {
+              "flag": "--draft-quant",
+              "takes": true
+            },
+            {
               "flag": "--spec-adaptive",
               "takes": false
             },
@@ -2685,6 +2771,10 @@
             },
             {
               "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--draft-quant",
               "takes": true
             },
             {
@@ -2975,6 +3065,10 @@
               "takes": false
             },
             {
+              "flag": "--jsonl",
+              "takes": false
+            },
+            {
               "flag": "--language",
               "takes": true
             },
@@ -3016,6 +3110,10 @@
             },
             {
               "flag": "--max-connections",
+              "takes": true
+            },
+            {
+              "flag": "--max-body",
               "takes": true
             },
             {
@@ -3128,6 +3226,10 @@
             },
             {
               "flag": "--kv-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--act-dtype",
               "takes": true
             },
             {
@@ -3252,6 +3354,10 @@
             },
             {
               "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--draft-quant",
               "takes": true
             },
             {
@@ -3519,6 +3625,10 @@
               "takes": true
             },
             {
+              "flag": "--tclass",
+              "takes": true
+            },
+            {
               "flag": "--moe",
               "takes": true
             },
@@ -3600,7 +3710,10 @@
     "TESSERA_MENTAT_SHAPE",
     "TESSERA_MENTAT_TIMEOUT",
     "TESSERA_NAMES",
+    "TESSERA_NO_P2P",
     "TESSERA_NVRTC",
+    "TESSERA_P2P",
+    "TESSERA_P2P_SEED",
     "TESSERA_PROFILE",
     "TESSERA_READS",
     "TESSERA_READ_THREADS",
@@ -3721,6 +3834,18 @@
     },
     {
       "method": "POST",
+      "path": "/v1/live/sessions",
+      "workload": "live",
+      "generation": false
+    },
+    {
+      "method": null,
+      "path": "/v1/live/sessions/",
+      "workload": "live",
+      "generation": false
+    },
+    {
+      "method": "POST",
       "path": "/v1/messages",
       "workload": "llm",
       "generation": true
@@ -3771,6 +3896,7 @@
   ],
   "recipe": {
     "remote_allow": [
+      "act_dtype",
       "allow_weight_streaming",
       "alpha",
       "attic",
@@ -3783,6 +3909,7 @@
       "device_euler",
       "diarizer_manifest",
       "draft_head_dtype",
+      "draft_quant",
       "draft_shape",
       "dtype",
       "explain_lowering",

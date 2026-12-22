@@ -1,17 +1,6 @@
 //! Metal argmax, attention residual, batched matmul, convolution and rope kernels.
 
-mod argmax;
-mod attn_res;
-mod batched;
-mod dflash_bridge_metal;
-mod flash_metal;
-mod hc_mix_metal;
-mod hc_post_metal;
-mod neighbours;
-mod norm_gate_metal;
-mod rope;
-mod route;
-mod ssm_metal;
+tessera_automod::dir!("src", private);
 
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::included_text as kernel_text;
@@ -36,16 +25,17 @@ macro_rules! metal_module {
         file = $file:literal,
         rule = $rule:literal,
         check = $check:ident,
-        define = $name:ident : $define:ident = $value:expr $(,)?
+        define = $name:ident : $define:ident = $value:expr $(, knob $range:expr)? $(, entries { $($entries:tt)* })? $(,)?
     ) => {
         mod base {
             use tessera_lower::{Draft, T, Tree};
 
-            tessera_kernel_registry::kernel_base! {
+            tessera_lower::kernel_base! {
                 kernel $kernel;
                 abstract {}
                 concrete {
-                    $name: $define = $value;
+                    $name: $define = $value $(, knob $range)?;
+                    $($($entries)*)?
                 }
             }
 

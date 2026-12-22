@@ -796,6 +796,10 @@ impl Speech for Scheduler {
         Some(self.tokens.clone())
     }
 
+    fn has_voice(&self, name: &str) -> bool {
+        matches!(crate::voices::load_voice(&self.voices, name), Ok(Some(_)))
+    }
+
     fn open_clauses(
         &self,
         voice: Option<&str>,

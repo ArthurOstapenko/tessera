@@ -1,19 +1,68 @@
 //! Device headers for recipe kernels, and the import scanner.
 
-pub mod abi;
-pub mod epilogue;
+tessera_automod::dir!("src", skip = ["flatten"]);
+/// The matmul epilogue mode word that `epilogue.h` reads.
+pub mod epilogue {
+    pub use crate::layout::{
+        EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_BIAS_SILU, EPI_CODE_MASK,
+        EPI_COL_SCALE, EPI_GELU, EPI_GELU_TANH, EPI_MUL, EPI_RELU2, EPI_ROT_OUT, EPI_ROW_SCALE_ADD,
+        EPI_SIGMOID, EPI_SIGMOID_MUL, EPI_SILU, EPI_SILU_MUL, EPI_SLOT_SHIFT, EPI_TANH,
+        EPI_TANH_MUL,
+    };
+
+    /// The epilogue code in the low bits of `mode`.
+    pub fn code(mode: u32) -> u32 {
+        mode & EPI_CODE_MASK
+    }
+
+    /// Whether the operand holds one value per output.
+    pub fn per_out(mode: u32) -> bool {
+        matches!(
+            code(mode),
+            EPI_ADD
+                | EPI_SILU_MUL
+                | EPI_MUL
+                | EPI_BIAS_ADD
+                | EPI_SIGMOID_MUL
+                | EPI_TANH_MUL
+                | EPI_ROW_SCALE_ADD
+        )
+    }
+
+    /// Whether the operand holds one value per column.
+    pub fn per_col(mode: u32) -> bool {
+        matches!(
+            code(mode),
+            EPI_BIAS | EPI_GELU_TANH | EPI_GELU | EPI_BIAS_SILU
+        )
+    }
+
+    pub fn has_other(mode: u32) -> bool {
+        per_out(mode) || per_col(mode)
+    }
+
+    pub fn has_bias2(mode: u32) -> bool {
+        matches!(code(mode), EPI_BIAS_ADD | EPI_ROW_SCALE_ADD)
+    }
+
+    pub fn per_row_bias2(mode: u32) -> bool {
+        code(mode) == EPI_ROW_SCALE_ADD
+    }
+
+    pub fn bias_bf16(mode: u32) -> bool {
+        (mode & EPI_BIAS_BF16) != 0
+    }
+
+    pub fn rot_out(mode: u32) -> bool {
+        (mode & EPI_ROT_OUT) != 0
+    }
+
+    /// Whether ROCm reads a per-column operand as bf16.
+    pub fn rocm_o_bf16(mode: u32) -> bool {
+        per_col(mode) && bias_bf16(mode)
+    }
+}
 mod flatten;
-#[cfg(test)]
-mod flatten_test;
-#[cfg(test)]
-mod forms_test;
-pub mod layout;
-#[cfg(test)]
-mod layout_test;
-pub mod proxy;
-#[cfg(test)]
-mod proxy_test;
-pub mod resident;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,6 +72,9 @@ use tessera_lower::module::{MODULES, Module};
 pub use flatten::{Error, Problem};
 pub use flatten::{Flat, Options, flatten};
 pub use tessera_gpukit::backend::Backend;
+pub use tessera_gpukit::launch;
+pub use trellis_form::io;
+pub use trellis_form::{Dense, MatmulSite, launch_args, match_matmul, match_matmul_with};
 
 pub(crate) use layout::EDITION;
 
@@ -32,8 +84,6 @@ pub const CUDA_LACKS: &[tessera_lower::Backend] = Backend::Cuda.others();
 /// Non-ROCm backends skipped by ROCm-only rules.
 pub const ROCM_LACKS: &[tessera_lower::Backend] = Backend::Rocm.others();
 
-/// Shared attention loads and outputs, QK norm and MRoPE inputs.
-pub const ATTN_XPRE: (&str, &str) = ("attn_xpre.cuh", include_str!("attn_xpre.cuh"));
 #[doc(hidden)]
 pub use tessera_lower as __lower;
 
@@ -76,10 +126,7 @@ macro_rules! rocm_rule {
     };
 }
 
-/// Accepts only f32 outputs.
-pub fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
-    form.name() == "f32"
-}
+pub use tessera_lower::f32_only;
 
 /// The kernel define that selects signed-byte weight codes.
 pub fn mx8_code(form: &dyn tessera_lower::form::Load) -> Option<(&'static str, usize)> {
@@ -100,6 +147,11 @@ pub fn sm_arch(chip: &str) -> Option<u32> {
     let s = chip.strip_prefix("sm_")?;
     let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
     digits.parse().ok()
+}
+
+/// Returns `bit` when `cond` is true, or zero.
+pub fn flag(cond: bool, bit: u32) -> u32 {
+    if cond { bit } else { 0 }
 }
 
 /// Whether `flags` sets `bit`, the BF16 flag of one tensor.
@@ -227,6 +279,24 @@ macro_rules! device_module {
             })
         }
     };
+    ($(#[$meta:meta])* $vis:vis $src:ident = $backend:ident($name:literal, $text:expr $(, $local:expr)?; lanes = $lanes:expr)) => {
+        $(#[$meta])*
+        $vis fn $src(lanes: usize) -> &'static str {
+            $crate::device_module!(text = $backend($name, $text $(, $local)?));
+            $crate::with_lanes(text(), $lanes, lanes)
+        }
+    };
+    ($vis:vis $src:ident, $with_vis:vis $with:ident = Cuda($name:literal, $text:expr $(, $local:expr)?; lanes = $lanes:expr)) => {
+        $crate::device_module!($vis $src = Cuda($name, $text $(, $local)?; lanes = $lanes));
+
+        $with_vis fn $with<'a>(
+            lanes: usize,
+            entry: &'static str,
+            defs: impl IntoIterator<Item = (&'a str, usize)>,
+        ) -> $crate::__lower::Source {
+            $crate::cuda_source_with($src(lanes), entry, defs)
+        }
+    };
     ($vis:vis $src:ident, $with_vis:vis $with:ident = Cuda($($args:tt)*)) => {
         $crate::device_module!($vis $src = Cuda($($args)*));
 
@@ -299,13 +369,22 @@ pub fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> tess
         CUDA_LACKS
     };
     tessera_lower::Needs {
-        lanes: 32,
+        lanes: tessera_lower::Lanes::OneOf(&[32]),
         group_bytes,
         group_threads,
         compiler: true,
         lacks,
         ..tessera_lower::Needs::default()
     }
+}
+
+/// Gives `text` the device's lane count.
+pub fn with_lanes(text: &'static str, list: tessera_lower::Lanes, lanes: usize) -> &'static str {
+    assert!(
+        list.fits(lanes),
+        "kernel supports {list} lanes, not {lanes}"
+    );
+    cuda_prefixed(text, [(tessera_lower::module::LANES_DEFINE, lanes)])
 }
 
 /// Prefixes CUDA text with `#define` overrides when non-empty.
@@ -454,8 +533,14 @@ fn trellis(imports: &[Import], backend: Backend) -> bool {
     has(imports, Import::Trellis) && backend != Backend::Metal
 }
 
+/// Whether a kernel can use the matrix unit.
+fn matrix(i: &[Import], backend: Backend) -> bool {
+    (has(i, Import::Mma) || has(i, Import::Trellis) || has(i, Import::Matmul))
+        && backend != Backend::Metal
+}
+
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 19] = [
+pub(crate) static HEADERS: [Header; 21] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -465,6 +550,13 @@ pub(crate) static HEADERS: [Header; 19] = [
         abi: Vec::new,
     },
     header!("core.h", None, |_, _| true, layout::core),
+    Header {
+        name: "tessera/1/chip.h",
+        text: layout::chip,
+        cap: None,
+        needed: matrix,
+        abi: Vec::new,
+    },
     header!("backend.h", None, device),
     header!("status.h", None, device),
     header!(
@@ -509,15 +601,13 @@ pub(crate) static HEADERS: [Header; 19] = [
         |i, b| { (has(i, Import::Epilogue) || has(i, Import::Matmul)) && b != Backend::Metal },
         layout::epilogue
     ),
-    header!("mma.h", Some("TESSERA_CAP_MMA"), |i, b| {
-        (has(i, Import::Mma) || has(i, Import::Trellis) || has(i, Import::Matmul))
-            && b != Backend::Metal
-    }),
+    header!("mma.h", Some("TESSERA_CAP_MMA"), matrix),
     header!("matmul.h", Some("TESSERA_CAP_MATMUL"), |i, b| {
         has(i, Import::Matmul) && b != Backend::Metal
     }),
     header!("trellis.h", Some("TESSERA_CAP_TRELLIS"), trellis),
     header!("trellis_elem.h", None, trellis),
+    header!("trellis/a8_ops.h", None, trellis),
     header!("trellis/q7x.h", None, trellis),
     header!("trellis/fitq.h", None, trellis),
     header!("whole.h", Some("TESSERA_CAP_WHOLE"), |i, b| {

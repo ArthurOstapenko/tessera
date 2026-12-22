@@ -1,5 +1,5 @@
-use crate::sample::{Sampling, check_top, exp_f32};
-use crate::{Request, ThinkLimit, ThinkPhase, TokenSeq};
+use crate::sample::{Sampler, Sampling, Weights as W, argmax as am, check_top, exp_f32};
+use crate::{Allowed, Allowed::*, Edit, Request, ThinkLimit, ThinkPhase, TokenSeq};
 use tessera_engine_comm::{Reader, Writer};
 const LIMIT: ThinkLimit = ThinkLimit {
     open: TokenSeq::one(1),
@@ -101,4 +101,49 @@ fn device_top_falls_back() {
     let mut ids = [1, 1, 3];
     check_top(&mut ids, |_| true, 3, |r| Ok::<_, ()>(logits[r].to_vec())).unwrap();
     assert_eq!(ids, [2, 1, 0]);
+}
+/// Scanned top k matches open weights with penalties.
+#[test]
+fn top_above_weights() {
+    let all = Allowed::Except(Vec::new());
+    let mut v: Vec<f32> = (0..248_320)
+        .map(|i| (i * 7919 % 512) as f32 / 16.0)
+        .collect();
+    (v[0], v[1], v[9], v[248_319]) = (-0.0, 0.0, f32::NAN, f32::INFINITY);
+    let (id, add, rep) = (2, -0.7, 1.2);
+    let (ed, mut cfg) = ([Edit { id, add, rep }], Sampling::default());
+    (cfg.temperature, cfg.top_p, cfg.top_k, cfg.min_p) = (0.8, 0.95, 40, 0.01);
+    let (sam, mut b) = (Sampler::new(cfg), v.clone());
+    let w = sam.weights(&mut b, None, &ed);
+    assert_eq!(w, sam.weights(&mut v, Some(&all), &ed));
+}
+/// Short `Allowed::Bits` and OOV/non-finite `Allowed::One` fall back.
+#[test]
+fn short_bits_and_one() {
+    let (mut cfg, over) = (Sampling::default(), [1 << 5, 0, u32::MAX, u32::MAX]);
+    let (mut pk, mut nf) = (vec![0.0f32; 64], vec![0.0f32; 16]);
+    let c = |p: &[f32], b: &[u32]| am(p, Some(&Bits(b.to_vec())));
+    assert!(c(&pk, &[0]) == 32 && c(&pk, &[1 << 5]) == 5 && c(&pk, &[]) == 0);
+    (pk[5], pk[41], nf[5], nf[9], cfg.seed) = (1.0, 10.0, -2.5, 4.0, Some(7));
+    assert!(c(&pk, &[0, 0]) == 41 && c(&pk, &[1 << 5]) == 41 && c(&pk, &[0]) == 41);
+    let (ed, w) = (|id, add, rep| Edit { id, add, rep }, W::one);
+    let (bt, ov) = (ed(2, 100.0, 1.0), ed(5, 0.0, 2e38));
+    let bd = ed(5, -f32::INFINITY, 1.0);
+    for s in [0.0f32, 0.8].map(|temperature| Sampler::new(Sampling { temperature, ..cfg })) {
+        let f = |b: &[f32], a: &Allowed, e: &[Edit]| s.weights(&mut b.to_vec(), Some(a), e);
+        for n in [31usize, 33, 60, 64, 65] {
+            let v: Vec<f32> = (0..n).map(|i| i as f32 * 0.1).collect();
+            for b in [&[][..], &[0], &[1 << 5], &[0, 0], &over] {
+                let a = Bits(b.to_vec());
+                let p = Bits(a.bits(n.div_ceil(32)));
+                assert!(am(&v, Some(&a)) == am(&v, Some(&p)) && f(&v, &a, &[]) == f(&v, &p, &[]));
+            }
+        }
+        for (n, o) in [(63usize, 63u32), (31, 31), (31, 999_999)] {
+            let b: Vec<f32> = (0..n).map(|i| i as f32 * 0.1).collect();
+            assert!(f(&b, &One(o), &[]) == w(n as u32 - 1) && f(&b, &One(o), &[bt]) == w(2));
+        }
+        assert!(f(&nf, &One(5), &[ov]) == w(9) && f(&nf, &One(5), &[bd]) == w(9));
+        assert_eq!(f(&nf, &One(5), &[ov, bt]), w(2));
+    }
 }

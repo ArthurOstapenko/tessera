@@ -6,19 +6,21 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_kernels::{BLOCK, spin, spin_inline};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Rotated;
-use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Shape, Source, T, Tree};
+use tessera_lower::sites::{PreRotated, Rotated};
+use tessera_lower::{Draft, Kernel, Lanes, Load, Needs, Ops, Shape, Source, T, Tree};
+
+type TripKey = (usize, usize, bool, &'static str);
 
 thread_local! {
     /// Cached loop-trip ops per turned kernel variant.
-    static TURNED_TRIPS: RefCell<HashMap<(usize, usize, &'static str), Ops>> =
+    static TURNED_TRIPS: RefCell<HashMap<TripKey, Ops>> =
         RefCell::new(HashMap::new());
 }
 
 /// Its row limit: each thread keeps one sum per row.
 const ROWS: usize = 8;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "turned";
     max_rows = ROWS, knob 1..=16;
 }
@@ -45,6 +47,7 @@ fn turned(
     #[build] lanes: u32,
     #[build] m: usize,
     #[build] rows_cap: usize,
+    #[build] pre_rotated: bool,
     #[build] form: &'static dyn Stored,
 ) {
     let simd = lid() / lanes;
@@ -62,11 +65,18 @@ fn turned(
             let to = row * SPAN + simd * BLOCK + four;
             let v = x.load4((row * k + at) as u64);
             let s = suh.load4(at as u64);
-            let t = spin(v.x * s.x, v.y * s.y, v.z * s.z, v.w * s.w);
-            xs[to] = t.a;
-            xs[to + 1] = t.b;
-            xs[to + 2] = t.c;
-            xs[to + 3] = t.d;
+            if pre_rotated {
+                xs[to] = v.x * s.x;
+                xs[to + 1] = v.y * s.y;
+                xs[to + 2] = v.z * s.z;
+                xs[to + 3] = v.w * s.w;
+            } else {
+                let t = spin(v.x * s.x, v.y * s.y, v.z * s.z, v.w * s.w);
+                xs[to] = t.a;
+                xs[to + 1] = t.b;
+                xs[to + 2] = t.c;
+                xs[to + 3] = t.d;
+            }
         }
         barrier();
         for i in (0..SPAN).by(4) {
@@ -101,7 +111,7 @@ fn turned(
 /// `x[m, k]` through a rotated `w[n, k]`, in one launch.
 #[derive(Clone, Debug, Kernel)]
 #[launch(
-    turned(LANES as u32, self.m, self.rows_cap, self.form),
+    turned(LANES as u32, self.m, self.rows_cap, self.pre_rotated, self.form),
     name = self.form.suffixed("turned"),
     threads = Shape::Grid { across: self.n / BLOCK as usize, down: 1, threads: BLOCK as usize },
     sizes = [self.m, self.n, self.k],
@@ -111,7 +121,7 @@ fn turned(
     order = Order::PerConfig,
     source = turned_source,
     load = turned_load,
-    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.rows_cap, self.form.name())),
+    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.rows_cap, self.pre_rotated, self.form.name())),
     unproven,
 )]
 pub struct Turned {
@@ -119,6 +129,7 @@ pub struct Turned {
     pub n: usize,
     pub k: usize,
     pub rows_cap: usize,
+    pub pre_rotated: bool,
     pub form: &'static dyn Stored,
 }
 
@@ -128,9 +139,10 @@ fn turned_source(t: &Turned) -> Source {
     } else {
         format!("_r{}", t.rows_cap)
     };
+    let pr = if t.pre_rotated { "_pr" } else { "" };
     Source::named(
-        turned_ir(LANES as u32, t.m, t.rows_cap, t.form),
-        format!("plan_turned_{}_m{}{tag}", t.form.name(), t.m),
+        turned_ir(LANES as u32, t.m, t.rows_cap, t.pre_rotated, t.form),
+        format!("plan_turned_{}_m{}{tag}{pr}", t.form.name(), t.m),
     )
 }
 
@@ -140,7 +152,7 @@ fn accepts(t: &Turned, input: usize, form: &dyn Stored) -> bool {
 
 fn turned_needs(rows_cap: usize) -> Needs {
     Needs {
-        lanes: LANES,
+        lanes: Lanes::OneOf(&[LANES]),
         group_bytes: 4 * rows_cap * SPAN as usize,
         group_threads: BLOCK as usize,
         ..Needs::default()
@@ -154,6 +166,7 @@ fn turned_load(t: &Turned, _: usize) -> Option<Load> {
         n,
         k,
         rows_cap,
+        pre_rotated,
         form,
     } = *t;
     let groups = (n / BLOCK as usize) as f64;
@@ -164,8 +177,8 @@ fn turned_load(t: &Turned, _: usize) -> Option<Load> {
         trip: TURNED_TRIPS.with(|cache| {
             *cache
                 .borrow_mut()
-                .entry((m, rows_cap, form.name()))
-                .or_insert_with(|| turned_ir(LANES as u32, m, rows_cap, form).trip())
+                .entry((m, rows_cap, pre_rotated, form.name()))
+                .or_insert_with(|| turned_ir(LANES as u32, m, rows_cap, pre_rotated, form).trip())
         }),
         reads: vec![
             4.0 * (m * k) as f64 * groups,
@@ -181,15 +194,23 @@ fn turned_load(t: &Turned, _: usize) -> Option<Load> {
 
 /// A rotated matmul at `at`.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let r = tree.site::<Rotated>(at).filter(|r| r.block == BLOCK)?;
-    let (x, w, suh, svh) = (r.x, r.w, r.suh, r.svh);
+    let (x, w, suh, svh, pre_rotated) =
+        if let Some(r) = tree.site::<Rotated>(at).filter(|r| r.block == BLOCK) {
+            (r.x, r.w, r.suh, r.svh, false)
+        } else {
+            let r = tree.site::<PreRotated>(at).filter(|r| r.block == BLOCK)?;
+            (r.x, r.w, r.suh, r.svh, true)
+        };
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
+    if !tree.elements(x).is_multiple_of(k) {
+        return None;
+    }
     let m = tree.elements(x) / k;
     let max_rows = Tune::at(&tree.knobs, crate::plan_target(tree, m)).max_rows();
     let block = BLOCK as usize;
-    let fits = n % block == 0 && k % SPAN as usize == 0 && m <= max_rows;
+    let fits = m > 0 && n % block == 0 && k % SPAN as usize == 0 && m <= max_rows;
     if !fits || tree.elements(suh) != k || tree.elements(svh) != n {
         return None;
     }
@@ -200,6 +221,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         n,
         k,
         rows_cap,
+        pre_rotated,
         form,
     };
     Some(vec![Draft::new(kernel, [x, w, suh, svh], m * n)])

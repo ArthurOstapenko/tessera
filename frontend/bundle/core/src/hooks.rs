@@ -8,7 +8,7 @@ use tessera_checkpoint::Offer;
 pub type OfferHook =
     fn(&Path, Box<dyn Offer>) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>>;
 
-tessera_frontend_registry::adopt! {
+tessera_frontend_registry::registry! {
     /// Every offer hook linked into this binary.
     pub static OFFER_HOOKS: All<OfferHook>;
 }
@@ -19,7 +19,7 @@ pub(crate) fn hooked(
     mut offer: Box<dyn Offer>,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
     for hook in OFFER_HOOKS.iter() {
-        offer = hook(dir, offer)?;
+        offer = (hook.value)(dir, offer)?;
     }
     Ok(offer)
 }

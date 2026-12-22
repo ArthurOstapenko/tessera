@@ -88,10 +88,12 @@ fn checks_spills_with_ptxas() {
     let clean = check_source("good_k.cu", Some("good_k"), good, &[], &strict).unwrap();
     assert!(clean.ok(), "{:?}", clean.kernels);
     assert_eq!(clean.kernels[0].stats.unwrap().spill_bytes(), Some(0));
-    let spill = "extern \"C\" __global__ void spill_k(float* y, int idx) {\n\
-        volatile float buf[64];\n\
-        for (int i = 0; i < 64; i++) buf[i] = (float)(i + idx);\n\
-        y[0] = buf[idx & 63];\n\
+    // The call keeps the array on the stack.
+    let spill = "__device__ __noinline__ float pick(const float* p, int i) { return p[i]; }\n\
+        extern \"C\" __global__ void spill_k(float* y, int idx) {\n\
+        float buf[64];\n\
+        for (int i = 0; i < 64; i++) buf[i] = y[i];\n\
+        y[0] = pick(buf, idx);\n\
     }\n";
     let rep = check_source("spill_k.cu", Some("spill_k"), spill, &[], &strict).unwrap();
     assert!(!rep.ok() && rep.spilling() == 1);

@@ -26,15 +26,19 @@ fn token_port<const N: usize>(dims: [tessera_graph::DimName; N]) -> Port {
     }
 }
 
-fn build_step_graph(heads: u64, dim: u64, max_ctx: u64, causal: bool) -> Graph {
-    let model = Model::new(vec![
+fn idx_model(heads: u64, dim: u64, max_ctx: u64) -> Model {
+    Model::new(vec![
         Dim::fixed(Hidden, 1),
         Dim::fixed(HeadDim, dim),
         Dim::fixed(Heads, heads),
         Dim::bounded(Context, max_ctx),
         Dim::bounded(Rows, 64),
         Dim::bounded(Seqs, 4),
-    ]);
+    ])
+}
+
+fn build_step_graph(heads: u64, dim: u64, max_ctx: u64, causal: bool) -> Graph {
+    let model = idx_model(heads, dim, max_ctx);
     let u32_row = TensorType::new([Rows], DType::U32);
     let [q, k, w, slots, positions] = model.entry(
         EntryKind::Step,
@@ -95,6 +99,12 @@ fn indexer_metal_ragged_matches() {
         f32,
     );
     let cases: &[RaggedCase] = &[
+        (4, 128, true, F32_FORM, F32_FORM, 1e-3),
+        (4, 128, true, BF16_FORM, BF16_FORM, 0.5),
+        (4, 128, true, F32_FORM, FP8_FORM, 1.5),
+        (8, 128, true, F32_FORM, F32_FORM, 1e-3),
+        (8, 128, true, BF16_FORM, BF16_FORM, 0.5),
+        (8, 128, true, F32_FORM, FP8_FORM, 1.5),
         (32, 128, true, F32_FORM, F32_FORM, 1e-3),
         (32, 128, true, F32_FORM, BF16_FORM, 0.3),
         (32, 128, true, BF16_FORM, BF16_FORM, 0.5),
@@ -153,7 +163,9 @@ fn indexer_metal_whole_matches() {
     };
     let mut draws = Noise(137);
     for (heads, dim, mask) in [
-        (32u64, 128u64, Some(Mask::Causal)),
+        (4u64, 128u64, Some(Mask::Causal)),
+        (8, 128, Some(Mask::Back(5))),
+        (32, 128, Some(Mask::Causal)),
         (48, 128, Some(Mask::Back(5))),
         (16, 64, None),
     ] {
@@ -236,6 +248,33 @@ fn indexer_across_on(g: &Graph, rows: u64, ctx: u64, arch: &str, specs: &[&str])
 fn indexer_across(rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
     let g = build_step_graph(32, 128, 4096, true);
     indexer_across_on(&g, rows, ctx, arch, specs)
+}
+
+#[test]
+fn small_heads_dispatch() {
+    let m5_ultra = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    let dev = Device::guess(&host())
+        .on(m5_ultra)
+        .pinned(Pins::default().kept(BF16_FORM));
+    for heads in [4u64, 8] {
+        let g = build_step_graph(heads, 128, 131_072, true);
+        for (rows, ctx, want_entry) in [
+            (1u64, 2048u64, "idx_128_bf16"),
+            (512, 131_072, "idx_qt_128_bf16"),
+        ] {
+            let sizes = [(Seqs, 4), (Rows, rows), (Context, ctx)];
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let step = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "indexer_metal")
+                .expect("indexer_metal chosen without favoring");
+            assert_eq!(step.kernel.source().entry(), want_entry);
+            assert!(!has(&plan, "kept_gather"));
+            let fb = lower(&g, 0, &sizes, &dev.clone().without("indexer_metal")).unwrap();
+            assert!(has(&fb, "indexer_warp") && !has(&fb, "kept_gather"));
+        }
+    }
 }
 
 #[test]
@@ -417,6 +456,129 @@ fn group_index_parity() {
                     ws.len()
                 );
             }
+        }
+    }
+}
+
+fn build_tree_idx_graph(heads: u64, dim: u64, max_ctx: u64) -> Graph {
+    let model = idx_model(heads, dim, max_ctx);
+    let row_u32 = TensorType::new([Rows], DType::U32);
+    let meta_ty = TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32);
+    let [q, k, w, slots, positions, meta] = model.entry(
+        EntryKind::Step,
+        [
+            token_port([Rows, Heads, HeadDim]),
+            token_port([Rows, HeadDim]),
+            token_port([Rows, Hidden, Heads]),
+            Port {
+                role: Role::Slots,
+                ty: row_u32.clone(),
+            },
+            Port {
+                role: Role::Positions,
+                ty: row_u32,
+            },
+            Port {
+                role: Role::TreeMeta,
+                ty: meta_ty,
+            },
+        ],
+    );
+    let cache = model.kept(TensorType::new([Seqs, Context, HeadDim], DType::F32));
+    let keys = k.append(&cache, [&slots, &positions]).gather(&slots);
+    let out = q
+        .matmul_rows(&keys)
+        .act(Act::Relu)
+        .permute(&[0, 2, 1])
+        .matmul_rows(&w)
+        .reshape([Rows, Context])
+        .tree_causal(&meta);
+    model.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn tree_indexer_metal_matches() {
+    let m5 = Device::guess(&host()).on(apple("applegpu_g17d", "M5", 80, 1228e9));
+    for (h, d, r) in [(4u64, 128u64, 16u64), (8, 128, 8), (32, 128, 4), (4, 16, 4)] {
+        let g = build_tree_idx_graph(h, d, 256);
+        let p = lower(&g, 0, &[(Seqs, 4), (Rows, r), (Context, 64)], &m5).unwrap();
+        assert!(has(&p, "tree_indexer_metal"), "h={h} d={d} r={r}");
+    }
+    let Some(settings) = metal() else { return };
+    let mut draws = Noise(523);
+    type Case = (
+        u64,
+        u64,
+        &'static dyn Stored,
+        &'static dyn Stored,
+        &'static dyn Layout,
+        f32,
+    );
+    let cases: &[Case] = &[
+        (4, 128, F32_FORM, F32_FORM, kept::DENSE, 1e-3),
+        (4, 128, BF16_FORM, BF16_FORM, &kept::PAGED16, 0.5),
+        (4, 128, F32_FORM, FP8_FORM, &kept::PAGED16, 1.5),
+        (8, 128, BF16_FORM, BF16_FORM, kept::DENSE, 0.5),
+        (32, 128, F32_FORM, F32_FORM, kept::DENSE, 1e-3),
+        (4, 16, F32_FORM, F32_FORM, kept::DENSE, 1e-3),
+    ];
+    for &(heads, dim, act_form, kv_form, layout, tol) in cases {
+        let g = build_tree_idx_graph(heads, dim, 256);
+        let mut pins = Pins::default();
+        if act_form.name() != "f32" {
+            pins = pins.activations(act_form);
+        }
+        if kv_form.name() != "f32" {
+            pins = pins.kept(kv_form);
+        }
+        let (mut store, mut runner) = (Store::default(), None);
+        // Prefix fill then branching tree step with rejected slot.
+        let steps: [(Vec<u32>, Vec<u32>, Vec<u32>); 2] = [
+            (
+                vec![0; 12].into_iter().chain(vec![1; 6]).collect(),
+                (0..12).chain(0..6).collect(),
+                (0..12u32)
+                    .flat_map(|i| [i + 1, 0, 0])
+                    .chain((0..6u32).flat_map(|i| [i + 1, 0, 0]))
+                    .collect(),
+            ),
+            (
+                vec![0, 0, 0, 0, 1, 1, 0, 0],
+                vec![12, 13, 14, 15, 6, 7, 16, 17],
+                vec![
+                    12, 1, 0, 12, 3, 0, 12, 5, 0, 12, 11, 0, 6, 1, 0, 6, 3, 0, 0, 0, 0, 12, 39, 0,
+                ],
+            ),
+        ];
+        for (slots, pos, meta) in steps {
+            let n = slots.len();
+            let furthest = *pos.iter().max().unwrap() as u64 + 1;
+            let inputs = [
+                draws.tensor(vec![n, heads as usize, dim as usize]),
+                draws.tensor(vec![n, dim as usize]),
+                draws.tensor(vec![n, 1, heads as usize]),
+                Tensor::u32(vec![n], slots),
+                Tensor::u32(vec![n], pos),
+                Tensor::u32(vec![n, 3], meta),
+            ];
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            let mut dev = Device::guess(&settings).pinned(pins.clone());
+            dev.kept = layout;
+            let plan = lower(
+                &g,
+                0,
+                &[(Seqs, 4), (Rows, n as u64), (Context, furthest)],
+                &dev,
+            )
+            .unwrap();
+            assert!(has(&plan, "tree_indexer_metal"));
+            let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
+            let tag = format!(
+                "tree h={heads} d={dim} {} {}",
+                kv_form.name(),
+                layout.name()
+            );
+            assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
         }
     }
 }

@@ -100,7 +100,9 @@ fn fp8_e8m0_par_parity() {
     let mut cfg = PleConfig::direct(path.clone(), 0, fmt, rows, dim, 4096);
     cfg.tables[0].shards[0] =
         PleShard::new(path, 0, rows as u64).with_scale_offset((rows * dim) as u64);
+    let est = cfg.host_bytes();
     let mut st = PleStore::open(cfg).unwrap();
+    assert_eq!(est, st.host_bytes());
     let toks: Vec<u32> = (0..rows as u32).rev().collect();
     let (cold, warm) = (
         st.fill_tokens(&toks, rows).unwrap(),

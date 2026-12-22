@@ -81,6 +81,8 @@ fn check_runs(split: bool, runs: &[Run]) {
 
 const G32: &[&str] = &[
     "mxfp8",
+    "mxint8",
+    "mxfp4",
     "q8_0",
     "int4_g32",
     "q4_0",
@@ -102,7 +104,7 @@ fn block_metal_matches() {
                 G32,
                 &[(32, 7), (96, 17), (512, 96), (64, 2112), (128, 3200)],
                 ROWS,
-                &[],
+                &["q8_min_rows=1"],
             ),
             (
                 313,
@@ -124,7 +126,34 @@ fn split_k_matches() {
         true,
         &[
             (131, G32, &[(2080, 577), (2304, 576)], &[5, 6, 7, 8], &[]),
-            (137, &["mxfp8"], &[(2080, 128), (2048, 67)], &[1, 4], &[]),
+            (
+                137,
+                &["mxfp8", "mxint8"],
+                &[(2080, 128), (2048, 67)],
+                &[1, 4],
+                &[],
+            ),
+            (
+                139,
+                &["mxfp8", "mxint8"],
+                &[(2080, 241)],
+                &[1, 4, 8],
+                &["mx_cols=4"],
+            ),
+            (
+                141,
+                &["mxfp8", "mxint8"],
+                &[(2080, 128)],
+                &[1, 2, 4],
+                &["mx_cols=2"],
+            ),
+            (
+                149,
+                &["q8_0"],
+                &[(2080, 241), (2304, 1030)],
+                &[1, 2, 3, 4],
+                &["q8_mx=1", "q8_min_rows=1"],
+            ),
             (353, FP8, &[(2176, 577), (2560, 576)], &[5, 6, 7, 8], &[]),
             (389, FP8, &[(512, 577)], &[5, 8], &["splits=3"]),
             (273, INT4, &[(2080, 577)], &[5], &["splits=4"]),
@@ -253,12 +282,105 @@ fn fp8_g128_schedule() {
     let dev = |specs: &[&str]| metal_dev("apple9", specs).pinned(Pins::all(form));
     assert!(lower(&linear(16, 64, 128), 0, &[(Rows, 4)], &dev(&[])).is_err());
     let split4 = dev(&["block_metal:splits=4"]);
-    let clamp = lower(&linear(16, 128, 576), 0, &[(Rows, 8)], &split4).unwrap();
-    assert_eq!(names(&clamp), ["block_metal_fp8_g128"]);
+    // A forced split holds past the one block.
+    let forced = lower(&linear(16, 128, 576), 0, &[(Rows, 8)], &split4).unwrap();
+    assert_eq!(
+        names(&forced),
+        ["block_metal_fp8_g128", "block_metal_reduce"]
+    );
+    assert_eq!(grid(&forced.steps[0]).1, 4);
     let auto = lower(&linear(16, 2048, 576), 0, &[(Rows, 8)], &dev(&[])).unwrap();
     assert_eq!(names(&auto), ["block_metal_fp8_g128", "block_metal_reduce"]);
     assert!(matches!(
         auto.steps[0].kernel.launches(&auto.steps[0])[0].shape,
         Shape::Grid { down: 2, .. }
     ));
+}
+
+#[test]
+fn mx8_chip_schedule() {
+    let form = named("mxfp8").unwrap();
+    let launch_as = |form, m, n, k, arch, specs: &[&str]| {
+        let dev = metal_dev(arch, specs).pinned(Pins::all(form));
+        let plan = lower(&linear(16, k, n), 0, &[(Rows, m)], &dev).unwrap();
+        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+            panic!("fixed source");
+        };
+        let (across, down, _) = grid(&plan.steps[0]);
+        (entry, across, down)
+    };
+    let launch = |m, n, k, arch, specs: &[&str]| launch_as(form, m, n, k, arch, specs);
+    let q8 = named("q8_0").unwrap();
+    assert_eq!(
+        launch_as(q8, 4, 12288, 7168, "apple9", &[]),
+        ("bm_q8_0_m4", 768, 1)
+    );
+    assert_eq!(
+        launch_as(q8, 4, 12288, 7168, "applegpu_g17d", &[]),
+        ("bm_q8_0_mx_m4_c2_sk", 1536, 4)
+    );
+    // Non-g17d preserves legacy NC=4 and lo_max_ntiles=16 defaults.
+    assert_eq!(
+        launch(1, 3072, 12288, "apple9", &[]),
+        ("bm_mxfp8_m1", 192, 1)
+    );
+    assert_eq!(
+        launch(1, 256, 2048, "apple9", &[]),
+        ("bm_mxfp8_m1_sk", 16, 8)
+    );
+    assert_eq!(launch(1, 512, 2048, "apple9", &[]), ("bm_mxfp8_m1", 32, 1));
+    assert_eq!(
+        launch(8, 3072, 12288, "apple9", &[]),
+        ("bm_mxfp8_m8_c4", 192, 1)
+    );
+    // applegpu_g17d enables auto NC and wider split-K thresholds.
+    assert_eq!(
+        launch(1, 3072, 12288, "applegpu_g17d", &[]),
+        ("bm_mxfp8_m1_c1", 768, 1)
+    );
+    assert_eq!(
+        launch(8, 3072, 12288, "applegpu_g17d", &[]),
+        ("bm_mxfp8_m8", 384, 3)
+    );
+    // Unsupported mx_cols values are rejected.
+    for (m, spec) in [(1, "block_metal:mx_cols=3"), (8, "block_metal:mx_cols=1")] {
+        let dev = metal_dev("applegpu_g17d", &[spec]).pinned(Pins::all(form));
+        let plan = lower(&linear(16, 2048, 256), 0, &[(Rows, m)], &dev);
+        assert!(!matches!(plan, Ok(p) if names(&p)[0] == "block_metal_mxfp8"));
+    }
+}
+
+#[test]
+fn mx8_batch_invariance() {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
+    let mut draws = Noise(409);
+    let (k, n) = (2048u64, 577u64);
+    let g = linear(16, k, n);
+    let w = draws.tensor(vec![n as usize, k as usize]);
+    let x8 = draws.tensor(vec![8, k as usize]);
+    let x1 = Tensor::f32(
+        vec![1, k as usize],
+        x8.floats().unwrap()[..k as usize].to_vec(),
+    );
+    for name in ["mxfp8", "mxint8"] {
+        let form = named(name).unwrap();
+        let weights = [rounded(form, &w)];
+        let dev = Device::guess(&settings)
+            .favoring("block_metal")
+            .pinned(Pins::all(form));
+        let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        let r1 = run_floats(p1, &settings, &weights, std::slice::from_ref(&x1));
+        for m in [4usize, 8] {
+            let xm = Tensor::f32(
+                vec![m, k as usize],
+                x8.floats().unwrap()[..m * k as usize].to_vec(),
+            );
+            let pm = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+            let rm = run_floats(pm, &settings, &weights, &[xm]);
+            let off = max_abs_diff(r1.floats().unwrap(), &rm.floats().unwrap()[..n as usize]);
+            assert!(off < 1e-4, "{name} m={m} row0 diff={off:e}");
+        }
+    }
 }

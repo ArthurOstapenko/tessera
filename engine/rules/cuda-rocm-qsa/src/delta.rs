@@ -5,8 +5,8 @@ use tessera_device::{ROCM_LACKS, cuda_prefixed, f32_only, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
-    Arg, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, plan_target, sites,
+    Arg, Draft, GUESS, Keeping, Kernel, KernelRef, Lanes, Launch, Needs, Read, Shape, Source, Step,
+    T, Term, Tree, plan_target, sites,
 };
 
 const KERNEL: &str = include_str!("delta.cu");
@@ -26,7 +26,7 @@ tessera_device::device_module!(
     pub(crate) rocm_delta_source = Rocm("rocm_delta.kernel", KERNEL, DELTA_LOCAL)
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_delta_rows";
     dec_max_rows = 16, knob 0..=16;
     wy_min_rows = WY_MIN_ROWS, knob 17..=65536;
@@ -88,7 +88,7 @@ fn wy_accepts(_: &RocmDeltaWy, input: usize, form: &dyn Stored) -> bool {
 
 fn wy_needs(v_tile: usize) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: if v_tile == 64 { WY64_SMEM } else { WY128_SMEM },
         group_threads: WY_THREADS,
         tile: true,
@@ -250,7 +250,7 @@ fn ng_accepts(k: &RocmDeltaNg, input: usize, form: &dyn Stored) -> bool {
 
 fn ng_needs(group_bytes: usize, tile: bool) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes,
         group_threads: NG_THREADS,
         tile,

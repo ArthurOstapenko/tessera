@@ -1,7 +1,7 @@
 tessera is brought to you by the following contributors:
 
 - Matt Mastracci (@mmastrac, X: @mmastrac)
-- Adapt AI Systems (@adapt-ai-systems, X: @CK2084)
+- Adapt AI Systems (@adapt-ai-systems, X: @ck2084)
 - coffee-the-dev (@coffee-the-dev, X: @coffeedev)
 - Bertholomus AI (@bertholomus, X: @bertholomusai)
 - Jun Yamog (@jkyamog, X: @jkyamog)
@@ -15,4 +15,6 @@ tessera is brought to you by the following contributors:
 - maxious (@maxious, X: @maxious)
 - itsnimbus (@itsnimbus)
 - sethforprivacy (@sethforprivacy)
-- bot-lab-21 (@bot-lab-21)
+- bot-lab-21 (@bot-lab-21, X: @alltheintelligence)
+- y0r-agent (@y0r-agent, X: @y0r_com)
+- AgentSparko (@AgentSparko)

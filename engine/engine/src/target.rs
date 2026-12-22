@@ -4,13 +4,14 @@ use crate::kept::Kept;
 use crate::lanes::Lanes;
 use crate::sample::Sampler;
 use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row, launch_of};
-use tessera_engine_comm::Transport;
+pub(crate) use tessera_engine_forward::probe::{can_queue_commit, tap_fits};
+use tessera_engine_hooks::rank_wire::{FAST_OFF, FAST_ON, NEED_BOTH, byte_votes, decide_plan};
 pub(crate) use tessera_engine_hooks::unembed_meta;
 use tessera_engine_hooks::{Pick, TapsBuf, TapsSlice, VerifyOut, copy_pad_rows, top1_lp};
 use tessera_graph::{DimName, Role};
 use tessera_interp::Tensor;
-use tessera_lower::{COMMIT, Slot, Step, Wants};
-use tessera_run::{Error as RunError, Held, Profile, Run};
+use tessera_lower::{COMMIT, Slot, Wants};
+use tessera_run::{Error as RunError, Profile, Run};
 
 /// State recorded from a stateful verify awaiting commit.
 pub(crate) struct Verified {
@@ -20,75 +21,6 @@ pub(crate) struct Verified {
     pub(crate) stale: bool,
     pub(crate) slots_port: Option<usize>,
     pub(crate) slots: Vec<u32>,
-}
-
-/// Plan availability and preference bits exchanged across ranks.
-const CAN_OFF: u8 = 1;
-const CAN_ON: u8 = 2;
-const PREF_ON: u8 = 4;
-
-/// Fast-path consensus votes when cached preference avoids double lowering.
-const FAST_OFF: u8 = 1;
-const FAST_ON: u8 = 2;
-const NEED_BOTH: u8 = 3;
-
-/// Coordinates `(headless, with_head)` plan selection across ranks before launch.
-pub(crate) fn decide_plan(
-    control: Option<&mut (dyn Transport + '_)>,
-    off: Result<usize, Error>,
-    on: Result<usize, Error>,
-) -> Result<bool, Error> {
-    let (vote, err) = match (off, on) {
-        (Ok(h), Ok(w)) => (CAN_OFF | CAN_ON | if h > w { PREF_ON } else { 0 }, None),
-        (Ok(_), Err(e @ Error::Lower(_))) => (CAN_OFF, Some(e)),
-        (Err(e @ Error::Lower(_)), Ok(_)) => (CAN_ON, Some(e)),
-        (Err(Error::Lower(_)), Err(e)) | (Err(e), _) | (_, Err(e)) => (0, Some(e)),
-    };
-    let votes = match control {
-        Some(c) => byte_votes(c, vote)?,
-        None => vec![vote],
-    };
-    let all = |bit| !votes.is_empty() && votes.iter().all(|v| v & bit != 0);
-    match (all(CAN_OFF), all(CAN_ON)) {
-        (true, true) => Ok(votes.iter().any(|v| v & PREF_ON != 0)),
-        (false, true) => Ok(true),
-        (true, false) => Ok(false),
-        (false, false) => Err(err.unwrap_or_else(|| RunError::OutputsDisagree.into())),
-    }
-}
-
-/// Each rank's one-byte vote, empty when any rank sent more.
-fn byte_votes(c: &mut (dyn Transport + '_), vote: u8) -> Result<Vec<u8>, Error> {
-    let parts = c.exchange(&[vote]).map_err(RunError::from)?;
-    let one = |p: &Vec<u8>| (p.len() == 1).then(|| p[0]);
-    Ok(parts
-        .iter()
-        .map(one)
-        .collect::<Option<_>>()
-        .unwrap_or_default())
-}
-
-/// True when every buffer touched by `steps` is queue-safe.
-pub(crate) fn can_queue_commit(steps: &[Step], held: &Held) -> bool {
-    !steps.iter().any(|s| {
-        s.kernel.crosses()
-            || s.reads
-                .iter()
-                .chain(std::iter::once(&s.write))
-                .chain(s.also.iter())
-                .chain(s.table.iter())
-                .chain(s.index_table.iter())
-                .any(|&slot| !held.get(slot).backing().queue_safe())
-    })
-}
-
-/// Checks tap slot size and device f32 fit.
-pub(crate) fn tap_fits(slot: Slot, rows: usize, width: usize) -> Result<(usize, bool), Error> {
-    let need = rows.checked_mul(width).ok_or(Error::Rows)?;
-    let bytes = need.checked_mul(4).ok_or(Error::Rows)?;
-    (slot.len >= need)
-        .then_some((need, slot.form.name() == "f32" && slot.bytes() >= bytes))
-        .ok_or(Error::Rows)
 }
 
 impl Engine {
@@ -184,11 +116,12 @@ impl Engine {
         picks: &[u32],
         headless: Wants,
         with_head: Wants,
-    ) -> (usize, usize, Wants, Wants, u64) {
-        let (ranks, cap) = self.row_bucket_ctx();
+    ) -> (usize, usize, usize, Wants, Wants, u64) {
+        let b = self.row_bucket_ctx();
         (
-            crate::ranks::row_bucket_capped(rows.len(), ranks, cap),
-            crate::ranks::row_bucket_capped(picks.len(), ranks, cap),
+            b.prompt(rows.len()),
+            b.fill(rows.len(), picks.len()),
+            b.rows(picks.len()),
             headless,
             with_head,
             self.device.generation(),
@@ -293,9 +226,26 @@ impl Engine {
         filled: usize,
         out_slot: Slot,
         logits_slot: Option<Slot>,
+        top_k: Option<usize>,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
         let out = (|| -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
             self.runner.submit(self.runner.plan().forward())?;
+            if let Some(k) = top_k {
+                let cands = self.runner.ids(out_slot)?;
+                let raw = self.runner.read(logits_slot.ok_or(Error::Taps)?)?;
+                let vals = raw.floats().map_err(RunError::from)?;
+                if cands.len() < rows * k || vals.len() < rows * k {
+                    return Err(Error::Rows);
+                }
+                let mut ids = Vec::with_capacity(rows);
+                let mut lps = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let row = &vals[r * k..(r + 1) * k];
+                    ids.push(cands[r * k]);
+                    lps.push(top1_lp(row.first().copied(), row.iter().copied()));
+                }
+                return Ok((ids, Some(lps)));
+            }
             let mut ids = self.runner.ids(out_slot)?;
             if ids.len() < rows {
                 return Err(Error::Rows);
@@ -352,8 +302,23 @@ impl Engine {
         wants: Wants,
         peek: bool,
     ) -> Result<Vec<Slot>, Error> {
-        match self.run_sliced(rows, picks, head, wants, peek, 1, None)? {
+        match self.run_sliced(rows, picks, head, wants, (peek, false), 1, None)? {
             tessera_run::SliceOut::Done(out) => Ok(out),
+            tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
+        }
+    }
+
+    /// Runs `rows` locally while discarding every output.
+    pub(crate) fn run_local_discard(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        head: Head,
+        wants: Wants,
+        peek: bool,
+    ) -> Result<(), Error> {
+        match self.run_sliced(rows, picks, head, wants, (peek, true), 1, None)? {
+            tessera_run::SliceOut::Done(_) => Ok(()),
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         }
     }
@@ -418,6 +383,25 @@ impl Hooks for Engine {
     fn snap_room(&self, n: usize) -> bool {
         Engine::snap_room(self, n)
     }
+    fn marks_fit(&mut self) -> bool {
+        Engine::marks_fit(self)
+    }
+    fn marks_grain(&self) -> usize {
+        Engine::marks_grain(self)
+    }
+    fn mark_size(&mut self, upto: usize) -> Option<usize> {
+        Engine::mark_size(self, upto)
+    }
+    fn copy_mark(
+        &mut self,
+        slot: u32,
+        upto: usize,
+        bytes: &mut [u8],
+        save: bool,
+    ) -> Result<bool, Error> {
+        self.require_synced()?;
+        Engine::copy_mark(self, slot, upto, bytes, save)
+    }
     fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
         match self.require_synced() {
             Ok(()) => self.seed_ple_at(slot, prefix, false),
@@ -481,7 +465,7 @@ impl Hooks for Engine {
             Ok(())
         });
         self.agree_prep(prep)?;
-        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot)
+        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k)
     }
     fn pick_hidden_rows(
         &mut self,
@@ -502,7 +486,7 @@ impl Hooks for Engine {
             Ok(())
         });
         self.agree_prep(prep)?;
-        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot)
+        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k)
     }
     fn moe_shape(&self) -> Option<(usize, usize)> {
         Engine::moe_shape(self)
@@ -549,6 +533,7 @@ impl Hooks for Engine {
     }
     fn copy_from(&mut self, dst: Slot, offset: usize, src: u64, bytes: usize) -> Result<(), Error> {
         self.require_synced()?;
+        self.invalidate_bias_upload();
         Ok(self.runner.copy_from(dst, offset, src, bytes)?)
     }
     fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error> {
@@ -662,13 +647,57 @@ impl Hooks for Engine {
         if history.is_empty() {
             return;
         }
-        let (Some(d), Some(kept)) = (&self.disk, kept) else {
+        let (Some(d), Some(kept)) = (&self.kv_store, kept) else {
             return;
         };
         if let Some(pages) = kept.pages(slot) {
             let pairs = d.spill_pairs(pages, history);
-            let _ = self.disk_exec(tessera_kv::DiskMsg::Save(pairs), lead);
+            let _ = self.kv_exec(tessera_kv::KvMsg::Save(pairs), lead);
         }
+    }
+    fn spill_stateful_kv(
+        &mut self,
+        kept: Option<&Kept>,
+        slot: u32,
+        history: &[u32],
+        snaps: &[(usize, u32)],
+        lead: bool,
+    ) {
+        let (Some(d), Some(kept)) = (&self.kv_store, kept) else {
+            return;
+        };
+        let page = d.page;
+        if page == 0 || history.len() < page {
+            return;
+        }
+        let mut aligned: Vec<(usize, u32)> = Vec::new();
+        for &(pos, id) in snaps {
+            if pos > 0 && pos % page == 0 && pos <= history.len() {
+                aligned.push((pos, id));
+            }
+        }
+        aligned.sort_unstable_by_key(|&(pos, _)| pos);
+        aligned.dedup_by_key(|x| x.0);
+        let Some(&(max_pos, _)) = aligned.last() else {
+            return;
+        };
+        let Some(pages) = kept.pages(slot) else {
+            return;
+        };
+        let pairs = d.spill_pairs(pages, &history[..max_pos]);
+        let mut to_save = Vec::new();
+        for &(pos, id) in &aligned {
+            if let Some(key) = d.boundary_key(history, pos / page) {
+                to_save.push((key, id));
+            }
+        }
+        let _ = self.kv_exec(tessera_kv::KvMsg::Save(pairs), lead);
+        for (key, id) in to_save {
+            let _ = self.kv_exec(tessera_kv::KvMsg::SaveState(key, slot, id), lead);
+        }
+    }
+    fn has_kv_store(&self) -> bool {
+        self.kv_store.is_some()
     }
     fn has_ple(&self) -> bool {
         Engine::has_ple(self)
@@ -684,7 +713,7 @@ impl Hooks for Engine {
         Engine::sync_min(self, value)
     }
     fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
-        self.disk
+        self.kv_store
             .as_ref()
             .map(|d| d.prefix_local(tokens, skip, false))
     }
@@ -698,19 +727,32 @@ impl Hooks for Engine {
         self.require_synced()?;
         Engine::load_kv_pages(self, pages, tokens, vram, count)
     }
+    fn load_kv_state(&mut self, slot: u32, tokens: &[u32], pages: usize) -> Result<bool, Error> {
+        self.require_synced()?;
+        let Some(store) = self.kv_store.as_mut() else {
+            return Ok(false);
+        };
+        let Some(bkey) = store.boundary_key(tokens, pages) else {
+            return Ok(false);
+        };
+        self.ensure_kept_plan()?;
+        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
+        let mut buf = vec![0u8; store.state_bytes()];
+        let loaded = store.load_state(bkey, &mut buf).map_err(Error::Store)?;
+        Ok(loaded && run.upload_state(slot, &buf)?)
+    }
 
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.require_synced()?;
         self.check_rows(rows)?;
         let (headless, with_head) = (self.fill_wants(), self.wants_full());
         let last = [rows.len() as u32 - 1];
-        if self.prefer_head(rows, &last, headless, with_head, true)? {
-            return self
-                .launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)
-                .map(|_| ());
-        }
+        let (picks, wants) = match self.prefer_head(rows, &last, headless, with_head, true)? {
+            true => (&last[..], with_head),
+            false => (&[][..], headless),
+        };
         self.bounded_local_begin(rows, false)?;
-        self.run_local(rows, &[], Head::Full(None), headless, false)?;
+        self.run_local_discard(rows, picks, Head::Full(None), wants, false)?;
         self.bounded_local_end(rows, false);
         self.report();
         Ok(())
@@ -753,7 +795,7 @@ impl Hooks for Engine {
         }
         let s = if use_slice { slices } else { 1 };
         self.bounded_local_begin(rows, false)?;
-        match self.run_sliced(rows, &[], Head::Full(None), wants, false, s, None)? {
+        match self.run_sliced(rows, &[], Head::Full(None), wants, (false, false), s, None)? {
             tessera_run::SliceOut::Done(outputs) => {
                 self.bounded_local_end(rows, false);
                 let buf = self.taps_buf(outputs[0], rows.len(), width)?;

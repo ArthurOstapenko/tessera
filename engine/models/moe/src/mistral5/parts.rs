@@ -138,9 +138,9 @@ pub trait MistralExperts: Weights {
 /// Unrotated 2-projection routed experts in latent space.
 #[derive(Weights)]
 pub struct PlainExperts {
-    #[shape(Experts, ROUTED_HIDDEN, Ffn)]
+    #[shape(Experts, ROUTED_HIDDEN, S0)]
     pub up: Linears,
-    #[shape(Experts, Ffn, ROUTED_HIDDEN)]
+    #[shape(Experts, S0, ROUTED_HIDDEN)]
     pub down: Linears,
 }
 
@@ -160,15 +160,15 @@ pub struct CodedExperts {
     pub signs_in: Vector,
     #[shape(ROUTED_HIDDEN)]
     pub signs_out: Vector,
-    #[shape(Experts, ROUTED_HIDDEN, Ffn)]
+    #[shape(Experts, ROUTED_HIDDEN, S0)]
     pub up: Linears,
     #[shape(Experts, ROUTED_HIDDEN)]
     pub up_su: Embed,
-    #[shape(Experts, Ffn)]
+    #[shape(Experts, S0)]
     pub up_sv: Embed,
-    #[shape(Experts, Ffn, ROUTED_HIDDEN)]
+    #[shape(Experts, S0, ROUTED_HIDDEN)]
     pub down: Linears,
-    #[shape(Experts, Ffn)]
+    #[shape(Experts, S0)]
     pub down_su: Embed,
     #[shape(Experts, ROUTED_HIDDEN)]
     pub down_sv: Embed,
@@ -199,22 +199,7 @@ impl MistralExperts for CodedExperts {
 }
 
 /// Latent-space routed MoE paired with a shared expert.
-#[derive(Weights)]
-pub struct LatentMoe<E: MistralExperts> {
-    #[shape(Hidden, Experts)]
-    pub router: Linear,
-    #[shape(Experts)]
-    pub router_bias: Vector,
-    #[shape(Hidden, ROUTED_HIDDEN)]
-    pub down_proj: Linear,
-    #[flatten]
-    pub experts: E,
-    #[shape(ROUTED_HIDDEN)]
-    pub routed_norm: Norm,
-    #[shape(ROUTED_HIDDEN, Hidden)]
-    pub up_proj: Linear,
-    pub shared: SharedMlp,
-}
+pub type LatentMoe<E> = crate::kimi_k31::MoeOf<E, SharedMlp>;
 
 impl<E: MistralExperts> LatentMoe<E> {
     pub(super) fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, route_in: &Tensor) -> Tensor {
@@ -243,6 +228,7 @@ pub struct MoeOf<E: MistralExperts> {
     #[shape(Hidden)]
     pub shortcut_norm: Norm,
     #[flatten]
+    #[shape(S0)]
     pub core: LatentMoe<E>,
 }
 
@@ -302,6 +288,22 @@ pub struct Gdp {
     pub wo: Linear,
 }
 
+/// Ragged or tree-verify step inputs for one GDP block.
+pub(super) struct GdpStep<'a> {
+    pub conv: &'a [Kept; 3],
+    pub state: &'a Kept,
+    pub ids: [&'a Tensor; 2],
+    pub parents: Option<&'a Tensor>,
+}
+
+/// Ragged or tree-verify step inputs for one sparse MQA block.
+pub(super) struct MqaStep<'a> {
+    pub slots: &'a Tensor,
+    pub kv: &'a [Kept; 2],
+    pub index: Option<&'a Kept>,
+    pub tree_meta: Option<&'a Tensor>,
+}
+
 impl Gdp {
     pub(super) fn apply(
         &self,
@@ -309,22 +311,34 @@ impl Gdp {
         c: &Config,
         h: &Tensor,
         lead: &[DimExpr],
-        step: Option<(&[Kept; 3], &Kept, [&Tensor; 2])>,
+        step: Option<GdpStep<'_>>,
     ) -> Tensor {
         let conv = |raw: Tensor, taps: &Taps, idx: usize| {
-            match step {
-                Some((cs, _, ids)) => raw.conv_rows(taps, 1, &cs[idx], ids),
+            match &step {
+                Some(GdpStep {
+                    conv: cs,
+                    ids: [sl, pos],
+                    parents: Some(pa),
+                    ..
+                }) => raw.conv_tree_rows(taps, 1, &cs[idx], [sl, pos, pa]),
+                Some(GdpStep { conv: cs, ids, .. }) => raw.conv_rows(taps, 1, &cs[idx], *ids),
                 None => raw.conv(taps),
             }
             .act(Act::Silu)
         };
-        let q = conv(h.matmul(&self.wq), &self.q_conv1d, 0)
-            .reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()]));
+        let [wq_raw, wk_raw, wv_raw, wo_gate_raw] =
+            [&self.wq, &self.wk, &self.wv, &self.wo_gate].map(|w| h.matmul(w));
+        let q =
+            conv(wq_raw, &self.q_conv1d, 0).reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()]));
         let (k_raw, v_raw) = (
-            conv(h.matmul(&self.wk), &self.k_conv1d, 1),
-            conv(h.matmul(&self.wv), &self.v_conv1d, 2),
+            conv(wk_raw, &self.k_conv1d, 1),
+            conv(wv_raw, &self.v_conv1d, 2),
         );
+        // Consume gate before beta/decay so gdp_decay_beta stays intact.
+        let gate_in = wo_gate_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]));
         let r = c.gdp.householder;
+        let b_raw = h.matmul(&self.w_beta).act(Act::Sigmoid);
+        let decay_raw = h.matmul(&self.w_decay);
         let (k, v, rate) = if r > 1 {
             let k = k_raw.reshape(cat(
                 lead,
@@ -334,40 +348,44 @@ impl Gdp {
                 lead,
                 [GDP_HEADS.into(), HOUSEHOLDER.into(), GDP_DV.into()],
             ));
-            let b = h
-                .matmul(&self.w_beta)
-                .act(Act::Sigmoid)
-                .reshape(cat(lead, [GDP_HEADS.into(), HOUSEHOLDER.into()]));
+            let b = b_raw.reshape(cat(lead, [GDP_HEADS.into(), HOUSEHOLDER.into()]));
             (k, v, b)
         } else {
             let k = k_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()]));
             let v = v_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]));
-            let b = h.matmul(&self.w_beta).act(Act::Sigmoid);
+            let b = b_raw;
             (k, v, b)
         };
         let dk = c.gdp.qk_dim as f32;
         let q = q.rms(L2_EPS / dk);
         let k = k.rms(L2_EPS / dk).scale(dk.sqrt().recip());
         let a_neg = Vector::of(self.a_log.stored().act(Act::Exp).scale(-1.0));
-        let soft = h
-            .matmul(&self.w_decay)
-            .add_vector(&self.dt_bias)
-            .act(Act::Softplus);
+        let soft = decay_raw.add_vector(&self.dt_bias).act(Act::Softplus);
         let decay = soft.mul_vector(&a_neg);
         let decay = match c.gdp.decay_lower {
             Some(lb) => decay.shift(-lb).act(Act::Relu).shift(lb),
             None => decay,
         };
         let out = match step {
-            Some((_, state, ids)) => {
+            Some(GdpStep {
+                state,
+                ids: [sl, pos],
+                parents: Some(pa),
+                ..
+            }) => m.delta_tree_hh(
+                dk.recip(),
+                r,
+                state,
+                [&q, &k, &v],
+                [&decay, &rate],
+                [sl, pos, pa],
+            ),
+            Some(GdpStep { state, ids, .. }) => {
                 m.delta_householder_rows(dk.recip(), r, state, [&q, &k, &v], [&decay, &rate], ids)
             }
             None => m.delta_householder(dk.recip(), r, [&q, &k, &v], [&decay, &rate]),
         };
-        let gate = h
-            .matmul(&self.wo_gate)
-            .reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]))
-            .act(Act::Silu);
+        let gate = gate_in.act(Act::Silu);
         out.mul(&gate)
             .rms(c.eps)
             .reshape(cat(lead, [GDP_HEADS * GDP_DV]))
@@ -399,15 +417,16 @@ impl MistralIndexer {
     pub(super) fn pick(
         &self,
         c: &Config,
-        h: &Tensor,
+        [h, positions]: [&Tensor; 2],
+        [idx_k, idx_w]: [Tensor; 2],
         lead: &[DimExpr],
-        positions: &Tensor,
         step: Option<(&Tensor, &Kept)>,
+        tree_meta: Option<&Tensor>,
     ) -> Tensor {
+        let scale = ((c.index.dim * c.index.raw_heads) as f32).sqrt().recip();
+        let mut w_raw = idx_w.scale(scale);
         let q_in = layer_norm(h, &self.q_input_norm, &self.q_input_bias, c.index.eps);
         let mut q_flat = q_in.matmul(&self.wq);
-        let scale = ((c.index.dim * c.index.raw_heads) as f32).sqrt().recip();
-        let mut w_raw = h.matmul(&self.weights).scale(scale);
         let feat = lead.len() as u32;
         if c.index.heads > c.index.raw_heads {
             let pad = c.index.heads - c.index.raw_heads;
@@ -422,12 +441,20 @@ impl MistralIndexer {
             w_raw = w_raw.concat(&w_pad);
         }
         let q = q_flat.reshape(cat(lead, [INDEX_HEADS.into(), INDEX_DIM.into()]));
-        let mut k = layer_norm(&h.matmul(&self.wk), &self.k_norm, &self.k_bias, c.index.eps);
+        let mut k = layer_norm(&idx_k, &self.k_norm, &self.k_bias, c.index.eps);
         if let Some((slots, kept)) = step {
             k = k.append(kept, [slots, positions]).gather(slots);
         }
         let by_head = w_raw.reshape(cat(lead, [1u64.into(), INDEX_HEADS.into()]));
-        crate::kimi_k31::score_index_keys(&q, &k, &by_head, lead, positions, step.is_some())
+        crate::kimi_k31::score_index_keys_tree(
+            &q,
+            &k,
+            &by_head,
+            lead,
+            positions,
+            step.is_some(),
+            tree_meta,
+        )
     }
 }
 
@@ -452,18 +479,46 @@ impl SparseMqa {
         ix: Option<&MistralIndexer>,
         [h, positions]: [&Tensor; 2],
         lead: &[DimExpr],
-        step: Option<(&Tensor, &[Kept; 2], Option<&Kept>)>,
+        step: Option<MqaStep<'_>>,
     ) -> Tensor {
-        let picks = ix.map(|idx| {
-            let ix_step = step.map(|(sl, _, ik)| (sl, ik.expect("indexer cache")));
-            idx.pick(c, h, lead, positions, ix_step)
+        let [pq, pk, pv] = [&self.wq, &self.wk, &self.wv].map(|w| h.matmul(w));
+        let idx_proj = ix.map(|idx| [h.matmul(&idx.wk), h.matmul(&idx.weights)]);
+        let picks = ix.zip(idx_proj).map(|(idx, proj)| {
+            let (ix_step, meta) = match &step {
+                Some(s) => (
+                    Some((s.slots, s.index.expect("indexer cache"))),
+                    s.tree_meta,
+                ),
+                None => (None, None),
+            };
+            idx.pick(c, [h, positions], proj, lead, ix_step, meta)
         });
         let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
         let heads = Attend::new(&self.wo, lead.to_vec(), shape);
-        let [q, k, v] = heads.heads([&self.wq, &self.wk, &self.wv], h, |t, _| t);
+        let [q, k, v] = heads.heads_from([pq, pk, pv], |t, _| t);
         let scale = (c.stack.head_dim as f32).sqrt().recip();
         let out = match step {
-            Some((slots, [keys, vals], _)) => {
+            Some(MqaStep {
+                slots,
+                kv: [keys, vals],
+                tree_meta: Some(meta),
+                ..
+            }) => {
+                let by = [slots, positions];
+                m.attend_tree_rows(
+                    Mask::Causal,
+                    scale,
+                    [&q, &k.append(keys, by), &v.append(vals, by)],
+                    by,
+                    [picks.as_ref(), None],
+                    meta,
+                )
+            }
+            Some(MqaStep {
+                slots,
+                kv: [keys, vals],
+                ..
+            }) => {
                 let by = [slots, positions];
                 m.attend_rows(
                     Mask::Causal,
@@ -567,7 +622,12 @@ pub(super) fn declare_block<R: Routed>(
         super::FfnKind::Moe => FfnBlock::Moe {
             conn: part(m, path, "ffn_conn", &[]),
             norm: part(m, path, "ffn_norm", &[Hidden.into()]),
-            moe: Box::new(part(m, path, "moe", &[])),
+            moe: Box::new(part(
+                m,
+                path,
+                "moe",
+                &[spec.routed_ffn.map_or_else(|| Ffn.into(), DimExpr::from)],
+            )),
         },
     };
     Block {

@@ -1,0 +1,12 @@
+{
+  "graphs": {
+    "picked_2x8192_16h2_d256_causal_r64": {"ragged": {"seqs": 2, "context": 8192, "max_rows": 64, "heads": 16, "kv_heads": 2, "head_dim": 256, "mask": "Causal", "kept": true, "picks": 2048}}
+  },
+  "plans": [
+    {"name": "picked_picked_d256_c1024_r8_max_rows_4_sm_120", "graphs": ["picked_2x8192_16h2_d256_causal_r64"], "chips": ["sm_120"], "sizes": {"Context": 1024, "Rows": 8}, "knobs": ["cuda_decode_sunk:max_rows=4"], "want": [{"lacks": {"rule": "cuda_decode_sunk"}}]},
+    {"name": "picked_picked_d256_c1024_r8_sm_120", "graphs": ["picked_2x8192_16h2_d256_causal_r64"], "chips": ["sm_120"], "sizes": {"Context": 1024, "Rows": 8}, "want": [{"has": {"rule": "cuda_decode_sunk"}}]},
+    {"name": "picked_picked_d256_c4096_r1_4_f32_sm_120", "graphs": ["picked_2x8192_16h2_d256_causal_r64"], "chips": ["sm_120"], "sizes": {"Context": 4096, "Rows": [1, 4]}, "pins": {"kept": "f32"}, "want": [{"has": {"rule": "cuda_decode_sunk"}}, {"lacks": {"rule": "listed_attend"}}]},
+    {"name": "picked_picked_d256_c4096_r1_bf16_sm_120", "graphs": ["picked_2x8192_16h2_d256_causal_r64"], "chips": ["sm_120"], "sizes": {"Context": 4096, "Rows": 1}, "pins": {"kept": "bf16"}, "want": [{"has": {"rule": "cuda_decode_sunk"}}, {"lacks": {"rule": "listed_attend"}}]},
+    {"name": "picked_picked_d256_c4096_r1_fp8_sm_120", "graphs": ["picked_2x8192_16h2_d256_causal_r64"], "chips": ["sm_120"], "sizes": {"Context": 4096, "Rows": 1}, "pins": {"kept": "fp8"}, "want": [{"has": {"rule": "cuda_decode_sunk"}}, {"lacks": {"rule": "listed_attend"}}]}
+  ]
+}

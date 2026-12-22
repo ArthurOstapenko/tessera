@@ -4,7 +4,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, Graph, Parts, PathSeg, Placement, Role, shard_mode};
+use tessera_graph::{DType, Graph, Parts, PathSeg, Placement, Role};
+use tessera_graph_passes::shard_mode;
 use tessera_interp::{Store, Tensor, run, run_kept, run_ranks};
 use tessera_lower::{Cluster, Device, Limits, lower};
 use tessera_models_core::keys::{Keys, Offered};
@@ -479,7 +480,11 @@ fn mixed_pins() -> tessera_lower::Pins {
 fn mixed_experts_fast() {
     let small = Config::small();
     let wide = Config {
-        stack: tessera_models_core::Stack::sized([64, 128, small.stack.layers, 4, 4, 128], 2, 16),
+        stack: tessera_models_core::shared::Stack::sized(
+            [64, 128, small.stack.layers, 4, 4, 128],
+            2,
+            16,
+        ),
         ..small
     };
     let g = stepper::<Coded>(&wide);

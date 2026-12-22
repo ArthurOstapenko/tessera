@@ -1,6 +1,11 @@
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::thread;
+use tessera_kv::remote::{self, ibv, verbs};
 use tessera_kv::{
-    DiskKv, DiskMsg, Keep, KvConfig, PageStore, RamStore, StoreKind, TieredStore, page_keys,
+    GroupSpec, Keep, KvConfig, KvMsg, KvStore, PageStore, RamStore, StoreKind, TierSpec,
+    TieredStore, Transport, page_keys,
 };
 
 #[test]
@@ -371,7 +376,7 @@ fn disk_reseed_isolation() {
     ))
     .unwrap();
     let meta = [(0u32, 0u32, 16usize, "f32")];
-    let mut kv = DiskKv::open_config(&cfg, 0, 1, 4, &meta).unwrap().unwrap();
+    let mut kv = KvStore::open_config(&cfg, 0, 1, 4, &meta).unwrap().unwrap();
     let base = kv.seed;
     let tokens = [1u32, 2, 3, 4];
 
@@ -402,15 +407,11 @@ fn disk_reseed_isolation() {
     assert!(kv.missing_keys(&tokens, 0).1.is_empty());
     assert!(kv.spill_pairs(&[0], &tokens).is_empty());
     let (n, sync) = kv
-        .exec(
-            &DiskMsg::Prefix(vec![spill[0].1]),
-            |e| e,
-            |_, _, _, _| Ok(()),
-        )
+        .exec(&KvMsg::Prefix(vec![spill[0].1]), |e| e, |_, _, _, _| Ok(()))
         .unwrap();
     assert_eq!((n, sync), (0, true));
     let (n, sync) = kv
-        .exec(&DiskMsg::Save(spill.clone()), |e| e, |_, _, _, _| Ok(()))
+        .exec(&KvMsg::Save(spill.clone()), |e| e, |_, _, _, _| Ok(()))
         .unwrap();
     assert_eq!((n, sync), (0, false));
     assert_eq!(kv.load_pairs(&spill, |e| e, |_, _, _| Ok(())).unwrap(), 0);
@@ -419,4 +420,291 @@ fn disk_reseed_isolation() {
     assert_eq!(kv.seed, s1);
     assert_eq!(kv.prefix_local(&tokens, 0, false), (0, 1));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const MAGIC_VER: u32 = 0x5653_3647 ^ 1;
+
+fn read_hdr(s: &mut TcpStream) -> Option<(u32, u64, u64, u64)> {
+    let mut b = [0u8; 32];
+    s.read_exact(&mut b).ok()?;
+    assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), MAGIC_VER);
+    Some((
+        u32::from_le_bytes(b[4..8].try_into().unwrap()),
+        u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        u64::from_le_bytes(b[16..24].try_into().unwrap()),
+        u64::from_le_bytes(b[24..32].try_into().unwrap()),
+    ))
+}
+
+fn write_hdr(s: &mut TcpStream, op: u32, a: u64, b: u64, c: u64) {
+    let mut out = [0u8; 32];
+    out[0..4].copy_from_slice(&MAGIC_VER.to_le_bytes());
+    out[4..8].copy_from_slice(&op.to_le_bytes());
+    out[8..16].copy_from_slice(&a.to_le_bytes());
+    out[16..24].copy_from_slice(&b.to_le_bytes());
+    out[24..32].copy_from_slice(&c.to_le_bytes());
+    s.write_all(&out).unwrap();
+}
+
+fn spawn_mock(seg_bytes: usize, max_bytes: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            thread::spawn(move || serve_conn(conn, seg_bytes, max_bytes));
+        }
+    });
+    addr
+}
+
+fn serve_conn(mut s: TcpStream, seg_bytes: usize, max_bytes: usize) {
+    let mut mem: Vec<u8> = Vec::new();
+    let mut span = 0usize;
+    while let Some((op, a, b, c)) = read_hdr(&mut s) {
+        match op {
+            7 => {
+                let body = br#"{"bytes":1024}"#;
+                write_hdr(&mut s, 0, body.len() as u64, 0, 0);
+                s.write_all(body).unwrap();
+            }
+            1 => {
+                let mut name = vec![0u8; c as usize];
+                s.read_exact(&mut name).unwrap();
+                let total = (a * b) as usize;
+                if total > max_bytes {
+                    let msg = b"no room";
+                    write_hdr(&mut s, 4, 0, 0, msg.len() as u64);
+                    s.write_all(msg).unwrap();
+                    continue;
+                }
+                mem = vec![0u8; total];
+                span = total;
+                write_hdr(&mut s, 0, 1, total as u64, 0);
+                s.write_all(&[7u8; 16]).unwrap();
+            }
+            8 => {
+                let mut body = vec![0u8; a as usize];
+                s.read_exact(&mut body).unwrap();
+                let block = u64::from_le_bytes(body[0..8].try_into().unwrap()) as usize;
+                let floor = u64::from_le_bytes(body[8..16].try_into().unwrap()) as usize;
+                let bps = (seg_bytes / block).max(1);
+                span = bps * block;
+                let segs = floor.div_ceil(span).max(1);
+                mem = vec![0u8; segs * span];
+                write_hdr(&mut s, 0, 2, segs as u64, bps as u64);
+                s.write_all(&[9u8; 16]).unwrap();
+            }
+            3 => {
+                let mut skip = vec![0u8; 16 + a as usize * 8];
+                s.read_exact(&mut skip).unwrap();
+                let msg = b"no rdma";
+                write_hdr(&mut s, 7, 0, 0, msg.len() as u64);
+                s.write_all(msg).unwrap();
+            }
+            5 => {
+                let (off, len) = (a as usize, b as usize);
+                assert!(off / span == (off + len - 1) / span);
+                s.read_exact(&mut mem[off..off + len]).unwrap();
+                write_hdr(&mut s, 0, 0, 0, 0);
+            }
+            4 => {
+                let (off, len) = (a as usize, b as usize);
+                assert!(off / span == (off + len - 1) / span);
+                write_hdr(&mut s, 0, len as u64, 0, 0);
+                s.write_all(&mem[off..off + len]).unwrap();
+            }
+            6 => {
+                let mut raw = vec![0u8; a as usize * 16];
+                s.read_exact(&mut raw).unwrap();
+                let mut out = Vec::new();
+                for ch in raw.as_chunks::<16>().0 {
+                    let off = u64::from_le_bytes(ch[0..8].try_into().unwrap()) as usize;
+                    let len = u64::from_le_bytes(ch[8..16].try_into().unwrap()) as usize;
+                    assert!(off / span == (off + len - 1) / span);
+                    out.extend_from_slice(&mem[off..off + len]);
+                }
+                write_hdr(&mut s, 0, out.len() as u64, 0, 0);
+                s.write_all(&out).unwrap();
+            }
+            _ => break,
+        }
+    }
+}
+
+#[test]
+fn remote_tiered_group() {
+    let addr = spawn_mock(128, 4096);
+    assert!(
+        remote::stats_json(&addr.to_string())
+            .unwrap()
+            .contains("1024")
+    );
+
+    // Reject oversized lease loudly.
+    let too_big = KvConfig::parse(&format!("remote:{addr},size=1M")).unwrap();
+    assert!(TieredStore::open(&too_big, 0, 1).is_err());
+
+    // Cascade RAM eviction into Remote and verify batched DiskKv.
+    let keys = page_keys([3, 7], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 4);
+    let cfg = KvConfig {
+        tiers: vec![
+            TierSpec {
+                name: "ram".into(),
+                store: StoreKind::Ram { bytes: 16 },
+                keep: Some(Keep::All),
+                spare_ram: None,
+            },
+            TierSpec {
+                name: "remote".into(),
+                store: StoreKind::Remote {
+                    address: addr.to_string(),
+                    bytes: 32,
+                    group: None,
+                },
+                keep: Some(Keep::All),
+                spare_ram: None,
+            },
+        ],
+        ..KvConfig::default()
+    };
+    let mut tiered = TieredStore::open(&cfg, 0, 1).unwrap();
+    assert!(tiered.save(keys[0], &[11u8; 16]).unwrap());
+    assert!(tiered.save(keys[1], &[22u8; 16]).unwrap());
+    assert!(tiered.save(keys[2], &[33u8; 16]).unwrap());
+    let mut got = [0u8; 16];
+    assert!(tiered.load(keys[0], &mut got).unwrap());
+    assert_eq!(got, [11u8; 16]);
+
+    // Batched DiskKv over GOPEN multi-segment lease.
+    let gcfg = KvConfig {
+        tiers: vec![TierSpec {
+            name: "remote".into(),
+            store: StoreKind::Remote {
+                address: addr.to_string(),
+                bytes: 256,
+                group: Some(GroupSpec {
+                    name: "g1".into(),
+                    cap: Some(512),
+                    weight: Some(1000),
+                }),
+            },
+            keep: Some(Keep::All),
+            spare_ram: None,
+        }],
+        ..KvConfig::default()
+    };
+    let meta = [(0u32, 0u32, 48usize, "u8")];
+    let mut kv = KvStore::open_config(&gcfg, 0, 2, 4, &meta)
+        .unwrap()
+        .unwrap();
+    let toks = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let pairs = kv.spill_pairs(&[0, 1, 2, 3], &toks);
+    kv.save_pairs(
+        &pairs,
+        |e| e,
+        |phys, _, buf| {
+            for (i, &p) in phys.iter().enumerate() {
+                buf[i * 48..(i + 1) * 48].fill((p + 10) as u8);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(kv.prefix_local(&toks, 0, false), (0, 4));
+    let mut loaded = Vec::new();
+    let n = kv
+        .load_pairs(
+            &pairs,
+            |e| e,
+            |_, _, buf| {
+                loaded.extend_from_slice(buf);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(n, 4);
+    assert_eq!(&loaded[0..48], &[10u8; 48]);
+    assert_eq!(&loaded[144..192], &[13u8; 48]);
+    assert_eq!(
+        remote::RemoteStore::open(&addr.to_string(), 64, None, 0, 1, Some(16))
+            .unwrap()
+            .transport(),
+        Transport::Tcp
+    );
+
+    // Stateful KvStore requires both KV pages and recurrent state.
+    let scfg = KvConfig::parse(&format!("remote:{addr},size=1K,keep=all")).unwrap_or(KvConfig {
+        tiers: vec![TierSpec {
+            name: "remote".into(),
+            store: StoreKind::Remote {
+                address: addr.to_string(),
+                bytes: 1024,
+                group: None,
+            },
+            keep: Some(Keep::All),
+            spare_ram: None,
+        }],
+        ..KvConfig::default()
+    });
+    let smeta = [(1u32, 32u32, 110usize, "f16")];
+    let mut skv = KvStore::open_stateful(&scfg, 0, 1, 4, &meta, &smeta)
+        .unwrap()
+        .unwrap();
+    let spairs = skv.spill_pairs(&[0, 1, 2, 3], &toks);
+    skv.save_pairs(
+        &spairs,
+        |e| e,
+        |_, _, buf| {
+            buf.fill(0x33);
+            Ok(())
+        },
+    )
+    .unwrap();
+    // Without recurrent state, stateful prefix returns 0.
+    assert_eq!(skv.prefix_local(&toks, 0, false), (0, 0));
+    let bkey = skv.boundary_key(&toks, 2).unwrap();
+    let state_in: Vec<u8> = (0..110u8).collect();
+    assert!(skv.save_state(bkey, &state_in).unwrap());
+    assert_eq!(skv.prefix_local(&toks, 0, false), (0, 2));
+    let mut state_out = vec![0u8; 110];
+    assert!(skv.load_state(bkey, &mut state_out).unwrap());
+    assert_eq!(state_out, state_in);
+    let enc = KvMsg::SaveState(bkey, 1, 7).encode();
+    assert!(matches!(tessera_kv::decode_msg(&enc), Some(KvMsg::SaveState(k, 1, 7)) if k == bkey));
+    let enc2 = KvMsg::LoadState(bkey, 2).encode();
+    assert!(matches!(tessera_kv::decode_msg(&enc2), Some(KvMsg::LoadState(k, 2)) if k == bkey));
+}
+
+#[test]
+fn verbs_gid_abi() {
+    assert_eq!(
+        verbs::gid_ipv4("0000:0000:0000:0000:0000:ffff:0a64:05ec\n"),
+        Some(Ipv4Addr::new(10, 100, 5, 236))
+    );
+    assert_eq!(
+        verbs::gid_ipv4("fe80:0000:0000:0000:0000:0000:0000:0001"),
+        None
+    );
+    assert_eq!(std::mem::size_of::<ibv::Sge>(), 16);
+    assert_eq!(std::mem::size_of::<ibv::SendWr>(), 128);
+    assert_eq!(std::mem::size_of::<ibv::Wc>(), 48);
+
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("tessera-kv-roce-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let p = root.join("rocep1s0f1/ports/1");
+    std::fs::create_dir_all(p.join("gids")).unwrap();
+    std::fs::create_dir_all(p.join("gid_attrs/types")).unwrap();
+    std::fs::write(p.join("state"), "4: ACTIVE\n").unwrap();
+    std::fs::write(
+        p.join("gids/0"),
+        "0000:0000:0000:0000:0000:ffff:0a64:05ec\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("gid_attrs/types/0"), "RoCE v2\n").unwrap();
+    assert_eq!(
+        verbs::roce_addrs(root.to_str().unwrap()),
+        vec![(Ipv4Addr::new(10, 100, 5, 236), "rocep1s0f1".into(), 0)]
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }

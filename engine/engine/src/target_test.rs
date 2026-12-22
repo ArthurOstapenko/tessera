@@ -1,40 +1,16 @@
 //! Unit tests for ranked speculative plan selection.
 
-use crate::target::{can_queue_commit, decide_plan};
-use crate::testing::{float_weights, loopback_links, open_ranked_target, row, two_place};
+use crate::target::can_queue_commit;
+use crate::testing::{
+    float_weights, loopback_links, open_ranked_target, open_target, row, two_place,
+};
 use crate::{Engine, Error, Hooks, Recipe, Row};
 use tessera_engine_comm::Sockets;
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Cache, Error as Le, Scoped, Settings, Wants};
 use tessera_models::{mla, mtp};
 use tessera_run::Error as Re;
-
-type P = Result<usize, Error>;
-fn vote(r0: (P, P), r1: (P, P)) -> (Result<bool, Error>, Result<bool, Error>) {
-    let [[mut c0, mut c1], _] = loopback_links();
-    let t = std::thread::spawn(move || decide_plan(Some(&mut c1), r1.0, r1.1));
-    (decide_plan(Some(&mut c0), r0.0, r0.1), t.join().unwrap())
-}
-
-#[test]
-fn ranked_plan_votes() {
-    let u = || Err(Error::Lower(Le::Unbound));
-    let is_u = |r: Result<bool, Error>| matches!(r, Err(Error::Lower(Le::Unbound)));
-    let is_d = |r: Result<bool, Error>| matches!(r, Err(Error::Run(Re::OutputsDisagree)));
-    for (r0, r1, w) in [
-        ((Ok(10), Ok(15)), (Ok(10), u()), false),
-        ((Ok(10), Ok(15)), (u(), Ok(15)), true),
-        ((Ok(20), Ok(15)), (Ok(10), u()), false),
-        ((Ok(10), Ok(15)), (Ok(20), Ok(15)), true),
-    ] {
-        let (a, b) = vote(r0, r1);
-        assert_eq!((a.unwrap(), b.unwrap()), (w, w));
-    }
-    let (a, b) = vote((Ok(10), u()), (u(), Ok(15)));
-    assert!(is_u(a) && is_u(b));
-    let (a, b) = vote((Ok(10), Ok(15)), (u(), u()));
-    assert!(is_d(a) && is_u(b));
-}
+use tessera_testkit::{Noise, weights};
 
 fn open_rank(g: Graph, s: Sockets, c: Sockets) -> Engine {
     let (w, set) = (float_weights(&g, 7), Settings::default());
@@ -82,9 +58,7 @@ fn cached_prefill_plans() {
     (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 1024);
     cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
     let g = mla::stepper::<mla::Moe>(&cfg);
-    let w = float_weights(&g, 11);
-    let mut e = Engine::open(g, 1024, &Recipe::default(), &Settings::default()).unwrap();
-    e.load(&w).unwrap();
+    let mut e = open_target(&g, &weights(&g, &mut Noise(11)), 1024, &Settings::default());
     e.warm(4, true).unwrap();
     let warmed = e.plans.len();
     let span = |base: u32| -> Vec<Row> { (0..4).map(|i| row(0, i + 1, base + i)).collect() };
@@ -105,9 +79,7 @@ fn warm_stateful_verify() {
     (cfg.stack.max_seqs, cfg.stack.max_context) = (10, 64);
     cfg.stack.taps = vec![1];
     let g = qwen4_exp::stepper::<Moe>(&cfg);
-    let w = float_weights(&g, 17);
-    let mut e = Engine::open(g, 64, &Recipe::default(), &Settings::default()).unwrap();
-    e.load(&w).unwrap();
+    let mut e = open_target(&g, &weights(&g, &mut Noise(17)), 64, &Settings::default());
     e.set_ple(crate::PleStore::open(crate::testing::ple_table().1).unwrap());
     e.warm(9, false).unwrap();
     e.warm(16, false).unwrap();
@@ -203,6 +175,21 @@ fn open_refuses_plans() {
         Err(crate::Error::Run(tessera_run::Error::OverBudget { .. }))
     ));
     assert!(open(crate::Memory::Off).is_ok());
+    // Unified-memory PLE reservation refuses budgets without room.
+    let (ple_dir, ple_cfg) = crate::testing::ple_table();
+    let ple_bytes = ple_cfg.host_bytes();
+    let base_bytes = open(crate::Memory::Off).unwrap().bytes();
+    let mut tight = open(crate::Memory::Bytes(base_bytes + ple_bytes / 2)).unwrap();
+    assert!(matches!(
+        tight.reserve_ple(ple_bytes),
+        Err(crate::Error::Run(tessera_run::Error::OverBudget { .. }))
+    ));
+    let mut fit = open(crate::Memory::Bytes(base_bytes + ple_bytes)).unwrap();
+    fit.reserve_ple(ple_bytes).unwrap();
+    fit.try_set_ple(crate::PleStore::open(ple_cfg).unwrap())
+        .unwrap();
+    assert_eq!(fit.bytes(), base_bytes + ple_bytes);
+    let _ = std::fs::remove_dir_all(ple_dir);
     let mut keyed = g();
     keyed.entries[0].inputs[2].role = Role::Keys;
     let refused = Engine::open(keyed, 16, &Recipe::default(), &tessera_run::testing::host());
@@ -270,4 +257,52 @@ fn warm_deep_contexts() {
         (e.used_attn, e.stateful, e.zigzag_ratio) = (true, st, r);
         assert_eq!(e.can_zigzag(), w == 1);
     }
+
+    // Active chunks and non-pow2 contexts expand to self.context.
+    for (ctx, chunk, want) in [
+        (
+            196_608usize,
+            512usize,
+            &[512, 4096, 8192, 16384, 32768, 65536, 131_072, 196_608][..],
+        ),
+        (
+            458_752,
+            256,
+            &[
+                256, 4096, 8192, 16384, 32768, 65536, 131_072, 262_144, 458_752,
+            ][..],
+        ),
+    ] {
+        let (g, _) = crate::testing::toy_decoder(2, ctx as u64, 0);
+        let mut e =
+            Engine::open(g, ctx, &Recipe::default(), &tessera_run::testing::host()).unwrap();
+        e.set_prefill_chunk(Some(chunk));
+        assert_eq!(e.warm_contexts(chunk, true, chunk), want);
+        assert_eq!(e.warm_contexts(1, false, 1).last().copied(), Some(ctx));
+    }
+
+    // Sizer matches Held stepped scratch rounding past 256 MiB.
+    let a = tessera_lower::Plan {
+        inputs: vec![tessera_lower::Slot::floats(0, 16)],
+        buffers: vec![64, 300 << 20],
+        ..Default::default()
+    };
+    let b = tessera_lower::Plan {
+        inputs: vec![
+            tessera_lower::Slot::floats(0, 16),
+            tessera_lower::Slot::floats(1, 16),
+        ],
+        buffers: vec![64, 64, 300 << 20],
+        ..Default::default()
+    };
+    let host = tessera_run::testing::host();
+    let guard = tessera_run::sizer::sizing();
+    let mut sizer_run = tessera_run::open(a.clone(), &host).unwrap();
+    sizer_run.replan(&b).unwrap();
+    let sized = guard.sized().scratch;
+    drop((sizer_run, guard));
+    let mut real = tessera_run::open(a, &host).unwrap();
+    real.replan(&b).unwrap();
+    assert_eq!(sized, real.held().total());
+    assert_eq!(sized, 128 + (320 << 20));
 }

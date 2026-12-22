@@ -6,6 +6,37 @@ use std::borrow::Cow;
 use tessera_lower::form::Load;
 use tessera_lower::{Loaded, Share, Slot};
 
+/// Whether `slot` accepts a 1-expert-at-a-time `mxfp4 -> mxfp4p` upload.
+pub(crate) fn is_mxfp4p_upload(src: &dyn Load, slot: Slot) -> bool {
+    let (axes, dims) = slot.axes();
+    src.name() == "mxfp4" && slot.form.name() == "mxfp4p" && dims == 3 && axes[2].is_multiple_of(32)
+}
+
+/// Repacks and uploads 3D `mxfp4` weights as `mxfp4p`.
+pub(crate) fn upload_mxfp4p<R: Run + ?Sized>(
+    r: &mut R,
+    weight: u32,
+    slot: Slot,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let (axes, _) = slot.axes();
+    let (experts, rows, cols) = (axes[0], axes[1], axes[2]);
+    let eb = tessera_mem::mxfp4p::expert_bytes(rows, cols);
+    if bytes.len() != experts * eb {
+        return Err(Error::WeightSize {
+            weight,
+            form: "mxfp4p",
+        });
+    }
+    let mut scratch = vec![0u8; eb];
+    for e in 0..experts {
+        let off = e * eb;
+        tessera_mem::mxfp4p::repack_expert(&bytes[off..off + eb], &mut scratch, rows, cols);
+        r.held_mut().upload_at(slot, off, &scratch)?;
+    }
+    Ok(())
+}
+
 /// Whether `slot`'s form can pack from another form.
 pub(crate) fn can_pack_slot(slot: Slot) -> bool {
     if slot.form.packs() {
@@ -65,12 +96,19 @@ pub(crate) fn load_extra_packed<R: Run + ?Sized>(
         for l in extra {
             let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
             let into = l.slot.form;
-            let data = &split[at];
-            if into.bytes(l.slot.len) != data.len() {
+            let data = match l.share {
+                Some(share) if !fits_slot(into, l.slot, &split[at]) => Cow::Owned(
+                    share
+                        .slice(into, &split[at], l.slot.len)
+                        .ok_or_else(|| what("an uneven cut"))?,
+                ),
+                _ => Cow::Borrowed(&*split[at]),
+            };
+            if !fits_slot(into, l.slot, &data) {
                 let form = into.name();
                 return Err(Error::WeightSize { weight, form });
             }
-            r.held_mut().upload_held(weight, l.part, l.bytes(), data)?;
+            r.held_mut().upload_held(weight, l.part, l.bytes(), &data)?;
         }
         return Ok(());
     }
@@ -131,12 +169,12 @@ pub(crate) fn parts<R: Run + ?Sized>(
         let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
         let into = l.slot.form;
         let data = match l.share {
-            Some(share) => Cow::Owned(
+            Some(share) if !fits_slot(into, l.slot, &split[at]) => Cow::Owned(
                 share
                     .slice(into, &split[at], l.slot.len)
                     .ok_or_else(|| what("an uneven cut"))?,
             ),
-            None => Cow::Borrowed(&*split[at]),
+            _ => Cow::Borrowed(&*split[at]),
         };
         if !fits_slot(into, l.slot, &data) {
             let form = into.name();

@@ -3,8 +3,10 @@
 #define H16_MAX_FLOATS ((8u << 20) - 16u)
 #define FP8_MAX_FLOATS (14u << 20)
 #define MAX_BYTES ((ulong)MAX_FLOATS * (ulong)4)
+#ifndef P2P_FP4_WIRE
 #define FP8_CHUNK_BYTES ((ulong)1152)
 #define FP8_SCALE_OFF ((ulong)1024)
+#endif
 #define FP8_TAIL_OFF ((ulong)(FP8_MAX_FLOATS / 1024u) * FP8_CHUNK_BYTES)
 #define SLOT_BYTES (MAX_BYTES + (ulong)4096)
 #define RING 4u
@@ -70,6 +72,7 @@ P2P_FN P2P_GLOBAL ulong* ack_of(ulong area, uint nr, uint peer) {
 #define P2P_STORE_F32(p, v) (*(p) = (v))
 #endif
 
+#ifndef P2P_FP4_WIRE
 P2P_FN Fp8Blk load_fp8_blk(ulong slot_ptr, uint b) {
     ulong p = slot_ptr + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
     uint i = b & 63u;
@@ -85,6 +88,7 @@ P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
     store_u4_at(p, i, blk.q);
     store_u16_at(p + FP8_SCALE_OFF, i, blk.s);
 }
+#endif
 
 #ifdef P2P_INTEL
 static inline void store_fp8_pair(ulong remote, uint p, Fp8Blk b0, Fp8Blk b1) {
@@ -98,6 +102,7 @@ static inline void store_fp8_pair(ulong remote, uint p, Fp8Blk b0, Fp8Blk b1) {
 static inline Fp8Blk load_fp8_local(ulong slot_ptr, uint b) { return load_fp8_blk(slot_ptr, b); }
 static inline void store_fp8_local(ulong slot_ptr, uint b, Fp8Blk blk) { store_fp8_blk(slot_ptr, b, blk); }
 #else
+#ifndef P2P_FP4_WIRE
 TESSERA_FN Fp8Blk load_fp8_local(u64 slot_ptr, u32 b) {
     u64 p = slot_ptr + (u64(b >> 6) * FP8_CHUNK_BYTES);
     u32 i = b & 63u;
@@ -112,6 +117,7 @@ TESSERA_FN void store_fp8_local(u64 slot_ptr, u32 b, Fp8Blk blk) {
     reinterpret_cast<uint4*>(p)[i] = blk.q;
     reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[i] = blk.s;
 }
+#endif
 #endif
 
 P2P_FN void store_fp8_out(Fp8Blk blk, ulong dst, uint b, bool aligned_dst, bool io_bf16) {

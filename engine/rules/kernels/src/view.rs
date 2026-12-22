@@ -144,16 +144,10 @@ fn strided_threads(k: &Strided) -> usize {
 }
 
 fn strided_source(k: &Strided) -> Source {
-    let suffix = if k.wide {
-        "_x4"
-    } else if k.tile != 0 {
-        match k.tile {
-            64 => "_t2",
-            256 => "_t8",
-            _ => "_t4",
-        }
-    } else {
-        ""
+    let suffix = match (k.wide, k.tile) {
+        (true, _) => "_x4".to_string(),
+        (false, 0) => String::new(),
+        (false, tile) => format!("_t{}", tile / 32),
     };
     let entry = plan_entry(
         &format!("strided{suffix}"),
@@ -235,10 +229,12 @@ fn nested(
         && inner_step == 1
         && (tune.dispatch_min_inner()..=u32::MAX as usize - 256).contains(&inner)
     {
-        match tune.contiguous_tile() {
-            t @ (64 | 256) => t,
-            _ => 128,
-        }
+        let tile = tune.contiguous_tile();
+        assert!(
+            tile.is_multiple_of(32),
+            "view:contiguous_tile={tile} needs a multiple of 32"
+        );
+        tile
     } else {
         0
     };

@@ -1,31 +1,9 @@
 //! Tern views for the `tesserax` command.
 
-mod blocks;
-mod board;
-mod compose;
-#[cfg(test)]
-mod compose_test;
-mod page;
-#[cfg(test)]
-mod page_test;
-mod shown;
-#[cfg(test)]
-mod shown_test;
-mod state;
-#[cfg(test)]
-mod state_test;
-mod status;
-#[cfg(test)]
-mod status_test;
-mod steps;
-#[cfg(test)]
-mod steps_test;
-mod tune;
+tessera_automod::dir!("src", private, skip = ["tune_state"]);
 pub mod tune_state;
-#[cfg(test)]
-mod tune_test;
-mod ui;
 
+pub use transcribe::TranscribeEvent;
 pub use ui::{Ended, connect, leave};
 
 use shown::view;
@@ -150,6 +128,20 @@ pub fn tune_event(event: &serde_json::Value) -> bool {
             return false;
         }
         s.tune(event, now);
+        true
+    })
+}
+
+/// Sends one transcription event to the connected Tern block.
+pub fn transcribe_event(event: TranscribeEvent) -> bool {
+    let Some(shared) = SHARED.get() else {
+        return false;
+    };
+    shared.change(|s, now| {
+        if s.closed || s.dead {
+            return false;
+        }
+        s.transcribe(event, now);
         true
     })
 }

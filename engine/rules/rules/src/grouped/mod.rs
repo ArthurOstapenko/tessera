@@ -136,7 +136,7 @@ const fn gemm_smem(tile_m: usize, w_mxfp8: bool, mx8_tc: bool) -> usize {
     }
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "picked_bf16";
     min_rows = MIN_ROWS, knob 1..=1024;
     min_rows_per_expert = 0, knob 0..=1024;
@@ -555,6 +555,10 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
         return None;
     }
     let x_f32 = x_form.name() == "f32";
+    // The tiles stage f32 x as bf16.
+    if x_f32 && tree.compute_at(mat) != Compute::Bf16 {
+        return None;
+    }
     let &[count, n, k] = tree.node(w).shape.as_slice() else {
         return None;
     };

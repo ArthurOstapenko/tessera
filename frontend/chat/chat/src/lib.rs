@@ -1,19 +1,9 @@
 //! Chat templates, and parsers for the replies a model writes.
 
-mod config;
-#[cfg(test)]
-mod config_test;
+tessera_automod::dir!("src", private, skip = ["dialect", "native", "response"]);
 mod dialect;
-mod marks;
-#[cfg(test)]
-mod marks_test;
 mod native;
-mod parts;
-#[cfg(test)]
-mod parts_test;
-mod pyfloat;
 mod response;
-mod template;
 
 pub use config::ChatSettings;
 pub use dialect::{DIALECTS, Dialect};
@@ -21,11 +11,13 @@ pub use marks::{EDGE_MARK, Marks, PLAIN_MARK};
 pub use native::{RENDERERS, Renderer, Signs};
 pub use parts::ContentFormat;
 pub use response::{FORMATS, Format, escape_attr, pick as pick_format};
-pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
+pub use response::{
+    Markers, ResponseEvent, ResponseParser, ResponseStream, ToolBody, ToolGrammar, repair_tool_args,
+};
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 pub use template::{compact, sort_json, spaced};
 #[doc(hidden)]
-pub use tessera_frontend_registry::scatter;
+pub use tessera_frontend_registry::register;
 
 use std::error::Error;
 use std::path::Path;

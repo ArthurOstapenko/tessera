@@ -12,9 +12,6 @@ use tessera_engine::hf::MODEL_TYPE;
 use tessera_engine::{Graph, Pins, PleConfig, Steps};
 use tessera_tokenize::hf::Hf;
 
-use tessera_frontend_registry::adopt;
-pub use tessera_frontend_registry::scatter;
-
 #[doc(hidden)]
 pub use tessera_frontend_registry::register;
 
@@ -136,8 +133,8 @@ impl Arch {
     }
 }
 
-adopt! {
-    pub static ARCHES: Detect<Arch>, key |a| a.name;
+tessera_frontend_registry::registry! {
+    pub static ARCHES: Detect<Arch>;
 }
 
 /// Loads a one-file model: path, sizes, rules, steps, overrides, taps.
@@ -150,7 +147,7 @@ pub struct FileOpener {
     pub load: OpenFile,
 }
 
-adopt! {
+tessera_frontend_registry::registry! {
     pub static FILE_OPENERS: Detect<FileOpener>;
 }
 
@@ -175,17 +172,15 @@ pub(crate) fn open_file(
 #[macro_export]
 macro_rules! arch {
     ($name:literal, [$($spot:expr),* $(,)?] $(, $field:ident: $value:expr)* $(,)?) => {
-        const _: () = {
-            $crate::arch::scatter! {
-                #[scatter($crate::arch::ARCHES)]
-                static ARCH: $crate::arch::Arch = $crate::arch::Arch {
-                    name: $name,
-                    spot: &[$($spot),*],
-                    $($field: Some($value),)*
-                    ..$crate::arch::Arch::NONE
-                };
+        $crate::arch::register! {
+            [$crate::arch::ARCHES]: Detect<$crate::arch::Arch>,
+            $name => $crate::arch::Arch {
+                name: $name,
+                spot: &[$($spot),*],
+                $($field: Some($value),)*
+                ..$crate::arch::Arch::NONE
             }
-        };
+        }
     };
 }
 /// The registered names, sorted, for error text.
@@ -267,7 +262,7 @@ pub(crate) fn open_hidden(
 
 /// The architecture registered as `name`.
 pub fn find(name: &str) -> Option<&'static Arch> {
-    ARCHES.iter().find(|a| a.name == name)
+    ARCHES.iter().find(|a| a.name == name).map(|a| &a.value)
 }
 
 /// The one architecture `json` describes.
@@ -276,7 +271,7 @@ pub fn spot(json: &str) -> Result<&'static Arch> {
     let mut hits = Vec::new();
     for arch in ARCHES.iter() {
         if arch.spots(&v, json) {
-            hits.push(arch);
+            hits.push(&arch.value);
         }
     }
     match hits.as_slice() {
@@ -313,8 +308,46 @@ pub fn read(dir: &Path, overrides: &Overrides) -> Result<(String, &'static Arch)
 /// Streamed checkpoint release backed by an `Offer` and weight rules.
 pub struct Streamed {
     pub graph: Graph,
+    pub(crate) offer: Box<dyn Offer>,
+    pub(crate) rules: Vec<Rule>,
+}
+
+/// Streamed checkpoint release with its graph, pins, offer, and rules.
+pub struct Pinned {
+    pub graph: Graph,
+    pub pins: Pins,
     offer: Box<dyn Offer>,
     rules: Vec<Rule>,
+}
+
+impl Pinned {
+    pub fn new(graph: Graph, pins: Pins, offer: Box<dyn Offer>, rules: Vec<Rule>) -> Self {
+        Self {
+            graph,
+            pins,
+            offer,
+            rules,
+        }
+    }
+
+    /// Each weight in graph order, one read at a time.
+    pub fn each(&self, mut take: impl FnMut(u32, Weight) -> Result<()>) -> Result<()> {
+        self.stream(&|_| None, &mut take)
+    }
+}
+
+impl Stream for Pinned {
+    fn stream(
+        &self,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
+        take: &mut dyn FnMut(u32, Weight) -> Result<()>,
+    ) -> Result<()> {
+        numbered(&self.graph, &*self.offer, &[&self.rules], shares, take)
+    }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        crate::names::decoded_float(&self.graph, &*self.offer, &[&self.rules])
+    }
 }
 
 impl Stream for Streamed {

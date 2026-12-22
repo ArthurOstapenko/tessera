@@ -70,6 +70,8 @@ fn ranks_match() {
     assert!(bad.flag("--rank", "1").is_some() && bad.follows());
     assert!(bad.flag("--sums", "auto").is_some());
     assert!(bad.flag("--moe", "ep+24").is_some() && bad.flag("--moe", "ep+0").is_none());
+    assert!(bad.flag("--moe", "tp2+64").is_some() && bad.flag("--moe", "tp2+0").is_none());
+    assert!(bad.flag("--moe", "tp0+64").is_none());
     // Place::settle matches narrow activations and keeps explicit wire pins.
     let mut bf16_place = Place::mesh(2, Vec::new(), false).with_link(2e-6, 2.5e10, Tag::Measured);
     assert_eq!(bf16_place.cluster.links[0].tag, Tag::Measured);
@@ -134,6 +136,7 @@ fn mentat_flags() {
     use crate::start::Options;
     use tessera_frontend_settings::MentatEnv;
     let mut o = Options::default();
+    assert!(o.ranks.flag("--tclass", "256").is_none() && o.ranks.flag("--tclass", "106").is_some());
     assert!(o.flag("--mentat", "localhost:6379".into()).is_some());
     assert!(o.ranks.alone() && o.ranks.count() == 1);
     assert!(o.flag("--ranks", "0".into()).is_none() && o.flag("--peer-port", "0".into()).is_none());
@@ -143,32 +146,37 @@ fn mentat_flags() {
     );
     assert!(o.ranks.validate_mentat().is_err());
     for (k, v) in [
-        ("--group", "g"),
-        ("--ranks", "4"),
-        ("--head", "10.0.0.1"),
-        ("--peer-port", "29501"),
-        ("--join-timeout", "0"),
+        ("--group", "g"), ("--ranks", "4"), ("--head", "10.0.0.1"),
+        ("--peer-port", "29501"), ("--join-timeout", "0"),
     ] {
         assert!(o.flag(k, v.into()).is_some(), "{k}");
     }
     assert!(!o.ranks.alone() && o.ranks.count() == 4 && o.ranks.validate_mentat().is_ok());
     assert!(o.flag("--rank", "0".into()).is_some() && o.ranks.validate_mentat().is_err());
     let mut env_r = Ranks::default();
-    let bad = MentatEnv {
-        shape: Some("bad".into()),
-        ..Default::default()
-    };
+    let bad = MentatEnv { shape: Some("bad".into()), ..Default::default() };
     assert!(env_r.apply_mentat(&bad).is_err());
     let good = MentatEnv {
-        addr: Some("127.0.0.1".into()),
-        group: Some("eg".into()),
-        head: Some("10.0.0.1".into()),
-        ranks: Some(2),
-        shape: Some("mesh".into()),
-        port: Some(29502),
-        timeout: Some(30),
+        addr: Some("127.0.0.1".into()), group: Some("eg".into()), head: Some("10.0.0.1".into()),
+        ranks: Some(2), shape: Some("mesh".into()), port: Some(29502), timeout: Some(30),
     };
     assert!(env_r.apply_mentat(&good).is_ok() && !env_r.alone() && env_r.count() == 2);
+    use std::sync::{Arc, Mutex};
+    use tessera_engine::progress::{Event, Progress, Report, State};
+    struct Spy(Mutex<Vec<State>>);
+    impl Report for Spy {
+        fn report(&self, e: &Event) {
+            assert_eq!(&*e.name, "join ranks");
+            self.0.lock().unwrap().push(e.state);
+        }
+    }
+    let hit = |n| {
+        let (s, mut r) = (Arc::new(Spy(Default::default())), Ranks::default());
+        assert!(r.flag("--mentat", "bad://addr").is_some() && r.flag("--ranks", n).is_some());
+        assert!(r.start_mentat("d", &host_settings(), &Progress::new(s.clone())).is_err());
+        s.0.lock().unwrap().clone()
+    };
+    assert!(hit("2") == [State::Start, State::Stopped] && hit("1").is_empty());
 }
 #[test]
 fn control_kept_with_arx() {
@@ -206,4 +214,64 @@ fn control_kept_with_arx() {
             });
         }
     });
+}
+#[test]
+fn syncs_memory_checks_config() {
+    use crate::ranks::{MemoryBounds, check_config};
+    use crate::start::Options;
+    let s = host_settings();
+    let mb = |d: u64, h: u64, r: u64, hr: u64| MemoryBounds {
+        device_memory_bytes: d << 30, host_memory_bytes: h << 30,
+        room_bytes: r << 30, host_room_bytes: hr << 30,
+    };
+    let (b0, b1, want) = (mb(128, 128, 118, 116), mb(128, 96, 102, 118), mb(128, 96, 102, 116));
+    let base = || Options {
+        slots: 8, max_model_len: 131072, kv_cache_tokens: Some(2097152),
+        kv_dtype: Some("nvfp4".into()), ..Options::default()
+    };
+    let run_sync = |mut r0: Ranks, mut r1: Ranks| {
+        let s1 = host_settings();
+        let t = std::thread::spawn(move || {
+            let a = r1.sync_memory("demo", &s1, &Default::default(), b1).unwrap();
+            let mut l = r1.join(&s1, &Default::default(), &Default::default()).unwrap();
+            check_config(&mut l, &base()).unwrap();
+            a
+        });
+        let a0 = r0.sync_memory("demo", &s, &Default::default(), b0).unwrap();
+        let mut l0 = r0.join(&s, &Default::default(), &Default::default()).unwrap();
+        check_config(&mut l0, &base()).unwrap();
+        assert!(a0 == want && t.join().unwrap() == want);
+    };
+    let [r0, r1] = pair();
+    run_sync(r0, r1);
+    // Production path: bind and drop listeners across sync_memory and join.
+    let [p0, p1] = [(); 2].map(|()| tcp_bind().unwrap());
+    let addrs = format!("{},{}", p0.local_addr().unwrap(), p1.local_addr().unwrap());
+    drop((p0, p1));
+    let mk = |rank| {
+        let mut r = Ranks::default();
+        assert!(r.flag("--rank", rank).is_some() && r.flag("--peers", &addrs).is_some());
+        r
+    };
+    let (u0, u1) = (mk("0"), mk("1"));
+    assert_eq!(u0.fabric_kind(), None);
+    run_sync(u0, u1);
+    // Any manual flag mismatch fails fast, naming the differing field.
+    let run_pair = |o0: Options, o1: Options| {
+        let [p0, p1] = pair();
+        let (s, s1) = (host_settings(), host_settings());
+        let h = std::thread::spawn(move || check_config(&mut p1.join(&s1, &Default::default(), &Default::default()).unwrap(), &o1));
+        (check_config(&mut p0.join(&s, &Default::default(), &Default::default()).unwrap(), &o0), h.join().unwrap())
+    };
+    assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
+    type Mut = fn(&mut Options);
+    for (field, mutate) in [
+        ("slots", (|o| o.slots = 16) as Mut), ("max_model_len", |o| o.max_model_len = 65536),
+        ("kv_cache_tokens", |o| o.kv_cache_tokens = Some(4046848)), ("kv_dtype", |o| o.kv_dtype = Some("bf16".into())),
+    ] {
+        let mut o1 = base();
+        mutate(&mut o1);
+        let (e0, e1) = run_pair(base(), o1);
+        assert!(e0.unwrap_err().contains(field) && e1.unwrap_err().contains(field), "{field}");
+    }
 }

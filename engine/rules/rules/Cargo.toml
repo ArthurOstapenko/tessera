@@ -7,11 +7,10 @@ publish.workspace = true
 description = "Links every lowering rule crate"
 
 [dependencies]
-tessera-composites = { workspace = true }
+tessera-automod = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }
@@ -54,6 +53,7 @@ tessera-tree-kda = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }

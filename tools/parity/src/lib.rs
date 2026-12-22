@@ -3,29 +3,40 @@
 // Linking these registers their lowering rules.
 use tessera_rules as _;
 
-mod bounded;
-mod col_scale;
-mod composite;
+tessera_automod::dir!(
+    "src",
+    private,
+    skip = ["detect", "ds41_vision", "plain", "yolo26"]
+);
 pub mod detect;
 pub mod ds41_vision;
-mod golden;
-mod gpu;
-mod live;
 pub mod plain;
-mod resident;
-mod shard;
-mod step;
 pub mod yolo26;
 
-pub use bounded::{bounded_compact_batch, bounded_reuse_prefix, frame};
+pub use bounded::{
+    bounded_bias_gate, bounded_check_mla_plan, bounded_check_presets, bounded_check_rewrite_guards,
+    bounded_compact_batch, bounded_compact_nope, bounded_reuse_prefix, frame,
+};
 pub use col_scale::check_col_scale;
-pub use composite::{fused, fused_mxfp8, steppers_fuse, swapped};
+pub use composite::{fused, fused_mxfp8, fused_rank, kda_gates_lower, steppers_fuse, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
+pub use hoist::{
+    assert_bit_exact, check_bf16_mxfp8, check_dflash_entry1, check_dflash_lower, check_dflash_tp2,
+    check_dfly_lower, check_entry1_parity, check_kda_multi, check_mistral5_lower,
+    check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
+};
 pub use live::live_sequences;
 pub use resident::{check_l2_strip, check_l2_strip_live, launches, rank_plan, taken};
-pub use shard::{pair, shards, step_ranks, step_ranks_moe};
+pub use sampling::{
+    batch_all_nan_parity, batch_bounded_inf_parity, batch_edit_overflow_parity,
+    batch_empty_mask_parity, batch_exact_parity, batch_form_owner_parity, batch_fp8_nan_parity,
+    batch_hold_fast, batch_hold_sparse_tie, batch_mixed_fast, batch_no_logits_guard,
+    batch_off_parity, batch_raw_inf_parity, batch_scaled_inf_parity, batch_short_bits_parity,
+    batch_stop_oov_parity, batch_stripped_mask_parity,
+};
+pub use shard::{pair, shards, sliced_k_head, sliced_k_rules, step_ranks, step_ranks_moe};
 pub use step::steps;
 
 use tessera_bundle::names::{repo, resolve};
@@ -119,12 +130,9 @@ macro_rules! decoder {
     };
 }
 
-#[doc(hidden)]
-pub use tessera_lower::rule::scatter;
-
-tessera_lower::rule::adopt! {
+tessera_registry::registry! {
     /// Every spec a `suite!` links into this binary.
-    pub static SPECS: All<&'static Spec>, key |s| s.name;
+    pub static SPECS: All<&'static Spec>;
 }
 
 /// A trace of a config outside the releases.
@@ -138,6 +146,8 @@ tessera_registry::registry! {
     pub static SOURCES: ByName<Source>;
 }
 
+#[doc(hidden)]
+pub use tessera_graph::same_text;
 #[doc(hidden)]
 pub use tessera_registry::register;
 
@@ -173,22 +183,24 @@ pub fn wants_met() {
         let twin = sources[..at].iter().any(|(known, _)| known == name);
         assert!(!twin, "two sources share the name `{name}`");
     }
-    for want in tessera_composites::wants() {
-        let lost = tessera_composites::undeclared(want, &graphs, &sources);
+    for want in tessera_composites::Want::all() {
+        let lost = want.undeclared(&graphs, &sources);
         assert_eq!(lost, None, "rule `{}`", want.rule);
     }
 }
 
-/// The tests every model runs: `suite!(SPEC)`.
+/// The tests every model runs: `suite!("name", SPEC)`.
 #[macro_export]
 macro_rules! suite {
-    ($spec:expr) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::SPECS)]
-                static LISTED: &$crate::Spec = &$spec;
-            }
-        };
+    ($name:literal, $spec:expr) => {
+        $crate::register! {
+            [$crate::SPECS]: All<&'static $crate::Spec>,
+            $name => &$spec
+        }
+        const _: () = assert!(
+            $crate::same_text($spec.name, $name),
+            concat!("suite \"", $name, "\" is not the spec name"),
+        );
 
         #[test]
         fn traces() {
@@ -247,10 +259,10 @@ pub fn traces(spec: &Spec) {
     for &(kind, n) in spec.regions {
         assert_eq!(marked(kind), n, "{} {kind:?} regions", spec.name);
     }
-    for want in tessera_composites::wants() {
+    for want in tessera_composites::Want::all() {
         let named = g.regions.iter().filter_map(|r| r.named.as_ref());
         if named.clone().any(|n| n.name == want.name) {
-            let lost = tessera_composites::unmet(want, &[&g]);
+            let lost = want.unmet(&[&g]);
             assert_eq!(lost, None, "{} composites", spec.name);
         }
     }

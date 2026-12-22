@@ -1,23 +1,22 @@
 //! Step timing, deferred graph/buffer retirement, and staged reloads.
 
 use super::{Runner, device_buf, fire_shape};
-use crate::cache::Lru;
 use crate::tap_stage::is_alloc_oom;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::time::Instant;
-use tessera_codegen::Dialect;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
+use tessera_lower::Dialect;
 use tessera_lower::Step;
-use tessera_profile::Marks;
-use tessera_profile::marks;
-use tessera_run::Error;
+use tessera_run::cache::{self, Lru};
 use tessera_run::kernels;
+use tessera_run::marks;
 use tessera_run::overrides::{self, Pending, Ready};
 use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Reload, Run};
+use tessera_run::{CacheTrim, Error, Marks};
 
 /// Compile flags of a launch override, if any.
 fn launch_flags(over: Option<&overrides::LaunchOverride>) -> Vec<&str> {
@@ -90,6 +89,11 @@ impl<D: Device> Runner<D> {
         std::mem::forget(std::mem::take(&mut self.snaps));
         std::mem::forget(std::mem::take(&mut self.tap_stage));
         std::mem::forget(self.grid.get_mut().take());
+        std::mem::forget(std::mem::replace(
+            self.io_stage.get_mut(),
+            super::io_stage::IoStage::new(self.ctx),
+        ));
+        std::mem::forget(self.kv_shift.take());
     }
 }
 
@@ -114,7 +118,9 @@ impl<D: Device> Drop for Runner<D> {
             || self.snaps.has_device_bufs()
             || self.tap_stage.alloc_bytes() > 0
             || self.kv.host.is_some()
-            || self.grid.get_mut().is_some();
+            || self.grid.get_mut().is_some()
+            || self.io_stage.get_mut().has_pin()
+            || self.kv_shift.as_ref().is_some_and(Option::is_some);
         if !live {
             return;
         }
@@ -288,7 +294,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         match done {
             Ok(done) => Ok((done, self.ctx.stamps()?)),
             Err(e) => {
-                _ = self.ctx.stamps();
+                let _ = self.ctx.stamps();
                 Err(e)
             }
         }
@@ -378,7 +384,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(());
         };
         let profile = self.base.profile.as_mut();
-        Ok(stamps.flush(self.ctx, &self.base.plan, &self.attrs, profile)?)
+        let res = stamps.flush(self.ctx, &self.base.plan, &self.attrs, profile);
+        if res.is_err() {
+            self.invalidate_pager();
+        }
+        Ok(res?)
     }
 
     pub(super) fn note_cold(&mut self, phase: &str, since: Instant, detail: impl fmt::Display) {
@@ -446,6 +456,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 } else {
                     self.fence.clear();
                 }
+                if let Some(p) = &mut self.pager {
+                    p.invalidate(self.ctx.drain_failures());
+                }
                 Err(e)
             }
         }
@@ -465,7 +478,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.evicted.is_empty() && self.retired.is_empty() {
             return Ok(());
         }
-        self.finish_ctx()?;
+        self.drain_ctx()?;
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();
         self.retired.clear();
@@ -491,7 +504,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Host headroom above the pressure floor for cache-budget scaling.
     pub(crate) fn unified_excess(&self) -> Option<u64> {
-        crate::cache::host_excess(
+        cache::host_excess(
             tessera_gpukit::platform::host_memory(),
             tessera_gpukit::platform::host_headroom_opt(),
             self.ctx.platform().integrated,
@@ -501,7 +514,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Scales plan (and, when integrated, graph) budgets from `excess` bytes.
     pub(crate) fn apply_unified_excess(&mut self, excess: u64) -> Option<usize> {
         if self.ctx.platform().integrated {
-            let (graphs, graph_steps, plan_steps) = crate::cache::unified_budget(excess);
+            let (graphs, graph_steps, plan_steps) = cache::unified_budget(excess);
             self.plans.set_budget(usize::MAX, plan_steps);
             self.graphs.set_budget(graphs, graph_steps);
             return Some(plan_steps);
@@ -509,24 +522,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if excess > 0 && self.unified_excess().is_none() {
             return None;
         }
-        let plan_steps = crate::cache::discrete_plan_budget(excess);
+        let plan_steps = cache::discrete_plan_budget(excess);
         self.plans.set_budget(usize::MAX, plan_steps);
         Some(plan_steps)
     }
 
     /// Cache trim level needed under unified-memory pressure.
-    pub(crate) fn cache_pressure(
-        &self,
-        plans_len: usize,
-        plans_steps: usize,
-    ) -> tessera_run::CacheTrim {
-        use tessera_run::{
-            CacheTrim, PRESSURE_KEEP_GRAPHS, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS,
-        };
+    pub(crate) fn cache_pressure(&self, plans_len: usize, plans_steps: usize) -> CacheTrim {
+        use tessera_run::{PRESSURE_KEEP_GRAPHS, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS};
         if !self.ctx.platform().integrated {
             return CacheTrim::None;
         }
-        let level = crate::cache::unified_pressure_level(
+        let level = CacheTrim::unified(
             tessera_gpukit::platform::host_memory(),
             tessera_gpukit::platform::host_headroom_opt(),
         );
@@ -621,11 +628,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     grid.pause()?;
                 }
                 self.clear_graphs()?;
-                if let Some(grid) = sum {
+                if let Some(grid) = sum.as_deref_mut() {
                     grid.reclaim_scratch()?;
                 }
                 self.clear_plans();
-                self.trim_mx4_kn()?;
+                self.trim_mx4_kn(&mut sum)?;
+                self.sync_ledger();
                 self.apply_unified_excess(0);
                 tessera_gpukit::heap::trim_heap();
                 Ok(())
@@ -672,7 +680,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.evicted.is_empty() || !self.retired.is_empty() {
             return self.finish_evicted();
         }
-        self.finish_ctx()
+        self.drain_ctx()
     }
 
     /// Pauses `sum`, evicts stale graphs, syncs, then drops retired state.
@@ -731,7 +739,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         profiled: bool,
     ) -> Result<D::Graph, Capture> {
         if cross && let Some(grid) = sums.as_deref_mut() {
-            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone());
+            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone(), grid);
             if need > 0 {
                 grid.prep_rs_scratch(need).map_err(Capture::Err)?;
             }
@@ -755,7 +763,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     if let Some(grid) = sums.as_deref_mut() {
                         grid.reclaim_scratch().map_err(Capture::Err)?;
                     }
-                    self.trim_mx4_kn().map_err(Capture::Err)?;
+                    self.trim_mx4_kn(&mut sums).map_err(Capture::Err)?;
                     self.clear_plans();
                     tessera_gpukit::heap::trim_heap();
                     freed = true;
@@ -857,9 +865,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.flush_stamps()?;
             // Recorded launches and eager kernels must finish before unload.
             if self.graphs.is_empty() && self.evicted.is_empty() {
-                if let Err(e) = self.ctx.finish() {
+                if let Err(e) = self.drain_ctx() {
                     self.dirty = true;
-                    return Err(e.into());
+                    return Err(e);
                 }
             } else {
                 self.clear_graphs()?;
@@ -910,13 +918,27 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !was_profiling && let Some(grid) = self.grid.get_mut().as_mut() {
             grid.profiling(false);
         }
+        if ran.is_err() {
+            self.invalidate_pager();
+        }
         ran?;
         Ok(Some(marks::merge(taken.into_iter().map(|(_, m)| m))))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_resident_grid(
+        &mut self,
+        step: usize,
+        grid: Option<Box<dyn tessera_run::grid::Grid>>,
+    ) {
+        self.resident[step] = grid.is_some();
+        *self.grid.get_mut() = grid;
     }
 
     /// Times `TS_MARK()` gaps for `step` on CUDA devices.
     pub(super) fn marks_impl(&mut self, step: usize) -> Result<Option<Marks>, Error> {
         self.check_ready()?;
+        self.ensure_pager_ready()?;
         self.base.held.zero_gaps()?;
         if Dialect::of(D::BACKEND) != Dialect::Cuda {
             return Ok(None);
@@ -936,7 +958,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut ran = false;
         for (launch, a) in launches.iter().zip(&mut args) {
             let (shape, sh) = overrides::apply_launch(launch.shape, shared, over.as_ref());
-            let one = marks::step_marks(
+            let one = match marks::step_marks(
                 ctx,
                 &mut self.marked,
                 &mut self.ledger,
@@ -945,7 +967,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     ctx.programmatic(false);
                     fire_shape(ctx, k, shape, sh, a)
                 },
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.invalidate_pager();
+                    return Err(e);
+                }
+            };
             let Some(one) = one else {
                 return Ok(None);
             };

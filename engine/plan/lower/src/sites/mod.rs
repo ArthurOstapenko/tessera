@@ -1,20 +1,17 @@
 //! Patterns rules recognize at tree nodes, one type each.
 
-mod attend;
-mod chain;
-mod coded;
-mod gather;
-mod matmul;
-mod near;
-mod stage;
-mod top;
+tessera_automod::dir!("src/sites", private);
 
-pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm, peel_row_slice};
+pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm, TiledIndexer, peel_row_slice};
 pub use chain::Chain;
 pub use coded::{Coded, group_launch, group_load};
+pub use conv::match_conv_site;
+pub use gate_norm::PostGateNorm;
 pub use gather::Gather;
-pub use matmul::{After, Finished, Matmul, Picked, Rotated, Unscaled};
+pub use hc_post::{gain_shape_ok, match_post_norm, peel_reshape};
+pub use matmul::{After, Finished, Matmul, Picked, PreRotated, Rotated, Unscaled};
 pub use near::Near;
+pub use resid_gate::{match_pair, match_resid_gate};
 pub use stage::Stage;
 pub use top::Top;
 

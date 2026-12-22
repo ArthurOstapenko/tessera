@@ -60,7 +60,7 @@ impl BatchMtp<'_> {
         let fresh = (self.prefilling.iter()).all(|s| {
             let plain = matches!(s.d.phase, PrefillPhase::Fresh | PrefillPhase::SoloDual)
                 && s.d.guided.is_none();
-            plain && cuts[s.slot as usize].is_empty()
+            plain && cuts[s.slot as usize].is_empty() && s.d.marks.is_empty()
         });
         self.core.pack && alone && fits && fresh && self.prefilling.len() > 1
     }
@@ -169,7 +169,8 @@ impl BatchMtp<'_> {
         let mut jobs = Vec::new();
         for (seq, off, i) in finals {
             let n = seq.request.tokens.len();
-            let (slot, mut sampler) = (seq.slot, Sampler::of(&seq.request));
+            let sampler = Sampler::of(&seq.request).with_residual(self.core.residual_verify);
+            let (slot, mut sampler) = (seq.slot, sampler);
             let (anchor, lp) = match &mut logits {
                 Some((l, v)) => {
                     let row = &mut l[i * *v..(i + 1) * *v];

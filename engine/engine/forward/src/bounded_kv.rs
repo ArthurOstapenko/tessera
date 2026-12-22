@@ -1,11 +1,15 @@
 //! Model-agnostic bounded-KV graph rewrite and RoPE metadata.
 
+use crate::bounded_rope::{find_rope, has_unbounded_rope_use, has_unsupported_pos, hca_flags};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use tessera_engine_hooks::{Error, Place};
 use tessera_graph::{
-    DType, Dim, DimExpr, DimName, EntryKind, ErrorKind, Graph, Mask, Node, NodeId, Op, Pairs, Port,
-    Role, Shape, Stage, TensorType, TypeError, VerifyError, View, infer, verify,
+    Composite, DType, Dim, DimExpr, DimName, EntryKind, ErrorKind, Graph, Mask, Node, NodeId, Op,
+    Pairs, Placement, Port, Region, Role, Shape, Stage, TensorType, TypeError, VerifyError, View,
+    body_hash, infer, verify,
 };
+use tessera_lower::Recipe;
 
 /// Bounded-frame context dimension name for global KV caches.
 pub(crate) const FRAME_CONTEXT: DimName = DimName::named("FrameContext");
@@ -79,6 +83,11 @@ impl BoundedKvConfig {
 
     pub fn c_keep(&self) -> usize {
         self.fixed() + self.merged + self.window
+    }
+
+    /// Whether attention consumes non-zero per-slot merge bias.
+    pub fn uses_slot_bias(&self) -> bool {
+        self.mode == BoundedKvMode::Merge && self.bias_scale > 0.0
     }
 
     /// Checks 64-row page alignment and parameter bounds.
@@ -227,7 +236,7 @@ impl BoundedKvPlan {
     }
 }
 
-fn cfg_err(message: String) -> VerifyError {
+pub(crate) fn cfg_err(message: String) -> VerifyError {
     VerifyError {
         node: None,
         error: TypeError {
@@ -237,7 +246,7 @@ fn cfg_err(message: String) -> VerifyError {
     }
 }
 
-fn fixed_dim(g: &Graph, e: &DimExpr) -> Result<usize, VerifyError> {
+pub(crate) fn fixed_dim(g: &Graph, e: &DimExpr) -> Result<usize, VerifyError> {
     e.value(&g.dims, &|_| None)
         .map(|v| v as usize)
         .ok_or_else(|| cfg_err(format!("expected fixed dimension, got {e}")))
@@ -257,80 +266,6 @@ fn node_owners(g: &Graph) -> Vec<Option<u32>> {
         out.push(own);
     }
     out
-}
-
-#[derive(Clone, Copy)]
-struct FoundRope {
-    node: NodeId,
-    spec: RopeSpec,
-}
-
-/// Walks back from `start` to locate rotary stage and offset.
-fn find_rope(g: &Graph, start: NodeId) -> Option<FoundRope> {
-    let mut visited = HashSet::new();
-    walk_rope(g, start, 0, &mut visited)
-}
-
-fn walk_rope(
-    g: &Graph,
-    id: NodeId,
-    offset: usize,
-    visited: &mut HashSet<(NodeId, usize)>,
-) -> Option<FoundRope> {
-    if !visited.insert((id, offset)) {
-        return None;
-    }
-    let node = g.node(id);
-    match &node.op {
-        Op::Row(row) => {
-            for stage in &row.0 {
-                let (theta, pairs, turned, mrope) = match *stage {
-                    Stage::Rope {
-                        theta,
-                        pairs,
-                        turned,
-                    } => (theta, pairs, turned, None),
-                    Stage::Mrope {
-                        theta,
-                        sections,
-                        interleaved,
-                        pairs,
-                    } => (theta, pairs, None, Some((sections, interleaved))),
-                    _ => continue,
-                };
-                let width = fixed_dim(g, node.ty.shape.0.last()?).ok()?;
-                let half = width / 2;
-                let spec = RopeSpec {
-                    offset,
-                    width,
-                    turned: turned.map_or(half, |t| (t as usize).min(half)),
-                    theta,
-                    pairs,
-                    mrope,
-                };
-                return Some(FoundRope { node: id, spec });
-            }
-            node.args
-                .first()
-                .and_then(|&a| walk_rope(g, a, offset, visited))
-        }
-        Op::View(View::Concat) => {
-            let left = node.args[0];
-            if let Some(hit) = walk_rope(g, left, offset, visited) {
-                return Some(hit);
-            }
-            let left_w = fixed_dim(g, g.node(left).ty.shape.0.last()?).ok()?;
-            walk_rope(g, node.args[1], offset + left_w, visited)
-        }
-        Op::View(
-            View::Reshape(_) | View::Permute(_) | View::Slice { .. } | View::Expand { .. },
-        )
-        | Op::Cast(_) => node
-            .args
-            .first()
-            .and_then(|&a| walk_rope(g, a, offset, visited)),
-        _ => None,
-    }
 }
 
 /// Step entry and kept pair for a global attention reader.
@@ -368,6 +303,17 @@ fn kept_refs(op: &mut Op) -> Vec<&mut u32> {
     }
 }
 
+/// Whether a region's `Named` metadata still matches its body.
+fn named_intact(g: &Graph, r: &Region) -> bool {
+    let Some(named) = &r.named else {
+        return r.kind != Composite::Named;
+    };
+    r.kind == Composite::Named
+        && r.inputs.len() == named.inputs.len()
+        && r.outputs.len() == named.outputs.len()
+        && body_hash(g, r) == named.body
+}
+
 /// Drops dead `Op::Qsa` nodes and their unreferenced kept caches.
 fn prune_qsa(g: &mut Graph, dropped_qsa: &HashSet<NodeId>) {
     let mut dead_kept: HashSet<u32> = HashSet::new();
@@ -378,25 +324,31 @@ fn prune_qsa(g: &mut Graph, dropped_qsa: &HashSet<NodeId>) {
         {
             dead_kept.insert(bk);
         }
-        if let Some(&k_arg) = qn.args.get(1)
-            && let Op::Append(ik) = g.node(k_arg).op
-        {
-            dead_kept.insert(ik);
+        for &arg in &qn.args {
+            if let Op::Append(ik) = g.node(arg).op {
+                dead_kept.insert(ik);
+            }
         }
     }
-    // Keep any kept slot still read by non-dropped nodes.
-    for (i, n) in g.nodes.iter().enumerate() {
-        let id = NodeId(i as u32);
-        if dropped_qsa.contains(&id) {
+    // Keep any kept slot still used by non-dropped nodes.
+    for (i, n) in g.nodes.iter_mut().enumerate() {
+        if dropped_qsa.contains(&NodeId(i as u32)) || matches!(n.op, Op::Append(_) | Op::Compact(_))
+        {
             continue;
         }
-        if let Op::Append(k) = n.op
-            && dead_kept.contains(&k)
+        for k in kept_refs(&mut n.op) {
+            dead_kept.remove(k);
+        }
+    }
+    for (i, n) in g.nodes.iter().enumerate() {
+        let id = NodeId(i as u32);
+        if dropped_qsa.contains(&id)
+            || matches!(n.op, Op::Append(k) | Op::Compact(k) if dead_kept.contains(&k))
         {
             continue;
         }
         for &a in &n.args {
-            if let Op::Append(k) = g.node(a).op {
+            if let Op::Append(k) | Op::Compact(k) = g.node(a).op {
                 dead_kept.remove(&k);
             }
         }
@@ -468,23 +420,56 @@ fn prune_qsa(g: &mut Graph, dropped_qsa: &HashSet<NodeId>) {
     let old_regions = std::mem::take(&mut g.regions);
     g.nodes = new_nodes;
     g.kept = new_kept;
+    let mut by_span: HashMap<(NodeId, NodeId), (usize, u32)> = HashMap::new();
     for mut r in old_regions {
+        let old_span = r.end.0.saturating_sub(r.start.0);
+        let (old_inputs, old_outputs) = (r.inputs.len(), r.outputs.len());
         let mut lo = u32::MAX;
         let mut hi = 0u32;
+        let mut all_kept = true;
         for u in r.start.0..r.end.0 {
             if let Some(mapped) = old_to_new[u as usize] {
                 lo = lo.min(mapped.0);
                 hi = hi.max(mapped.0 + 1);
+            } else {
+                all_kept = false;
             }
         }
-        if lo < hi {
-            r.start = NodeId(lo);
-            r.end = NodeId(hi);
-            for o in &mut r.outputs {
-                *o = old_to_new[o.0 as usize].expect("live region output");
+        if lo >= hi {
+            continue;
+        }
+        r.start = NodeId(lo);
+        r.end = NodeId(hi);
+        r.outputs = r
+            .outputs
+            .into_iter()
+            .filter_map(|o| old_to_new[o.0 as usize])
+            .filter(|&o| r.start <= o && o < r.end)
+            .collect();
+        if r.outputs.is_empty() {
+            continue;
+        }
+        r.inputs = g.reads(r.start, r.end);
+        let named_ok = if r.named.is_some() {
+            all_kept && r.inputs.len() == old_inputs && r.outputs.len() == old_outputs
+        } else {
+            true
+        };
+        if !named_ok || !named_intact(g, &r) {
+            continue;
+        }
+        match by_span.entry((r.start, r.end)) {
+            Entry::Vacant(v) => {
+                v.insert((g.regions.len(), old_span));
+                g.regions.push(r);
             }
-            r.inputs = g.reads(r.start, r.end);
-            g.regions.push(r);
+            Entry::Occupied(mut o) => {
+                let (idx, prev_span) = *o.get();
+                if old_span < prev_span {
+                    g.regions[idx] = r;
+                    o.insert((idx, old_span));
+                }
+            }
         }
     }
 }
@@ -500,7 +485,7 @@ fn bias_ty(heads: usize) -> TensorType {
 }
 
 /// Rewrites `graph` in place for bounded global KV caching.
-pub fn apply_bounded_kv(
+pub(crate) fn apply_bounded_kv(
     graph: &mut Graph,
     cfg: &BoundedKvConfig,
 ) -> Result<BoundedKvPlan, VerifyError> {
@@ -530,44 +515,89 @@ pub fn apply_bounded_kv(
         owners = node_owners(graph);
     }
 
-    let mut post_readers = Vec::new();
-    let mut pair_to_layer: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut layers: Vec<GlobalKvLayer> = Vec::new();
-    let mut global_appends: HashSet<NodeId> = HashSet::new();
-    let mut total_bias_heads = 0usize;
-    let mut entries_with_global: Vec<u32> = Vec::new();
-    let mut rope_nodes: HashSet<NodeId> = HashSet::new();
-    let mut uses_mrope = false;
+    let hca = hca_flags(graph);
+    let (mut post_readers, mut layers, mut entries_with_global) =
+        (Vec::new(), Vec::<GlobalKvLayer>::new(), Vec::new());
+    let (mut pair_to_layer, mut entry_writers) = (HashMap::<_, usize>::new(), HashMap::new());
+    let (mut seen_kept, mut global_appends, mut global_k_appends) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut rope_nodes, mut mrope_nodes) = (HashSet::new(), HashSet::new());
+    let (mut total_bias_heads, mut uses_mrope) = (0usize, false);
 
     for (i, n) in graph.nodes.iter().enumerate() {
         let Some((entry, k_kept, v_kept)) = global_reader(graph, n, owners[i]) else {
             continue;
         };
         let (k_append, v_append) = (n.args[1], n.args[2]);
+        if k_kept == v_kept && k_append != v_append {
+            return Err(cfg_err(format!(
+                "bounded kv: aliased kept {k_kept} uses distinct appends"
+            )));
+        }
         if !entries_with_global.contains(&entry) {
             entries_with_global.push(entry);
         }
         global_appends.insert(k_append);
         global_appends.insert(v_append);
-        let k_rope = find_rope(graph, graph.node(k_append).args[0]);
-        for hit in [find_rope(graph, n.args[0]), k_rope].into_iter().flatten() {
+        global_k_appends.insert(k_append);
+        let k_in = graph.node(k_append).args[0];
+        let (k_rope, q_rope) = (find_rope(graph, k_in)?, find_rope(graph, n.args[0])?);
+        if has_unsupported_pos(graph, k_in, k_rope.map(|h| h.node), false, &hca)
+            || has_unsupported_pos(graph, n.args[0], q_rope.map(|h| h.node), true, &hca)
+        {
+            return Err(cfg_err(
+                "bounded kv: unsupported position-dependent attention input".into(),
+            ));
+        }
+        for hit in [q_rope, k_rope].into_iter().flatten() {
             if hit.spec.mrope.is_some() {
                 uses_mrope = true;
+                mrope_nodes.insert(hit.node);
             } else {
                 rope_nodes.insert(hit.node);
             }
         }
         let owner_idx = match pair_to_layer.get(&(k_kept, v_kept)).copied() {
             Some(idx) => {
+                let bad_writer = match entry_writers.entry((idx, entry)) {
+                    Entry::Occupied(e) => *e.get() != (k_append, v_append),
+                    Entry::Vacant(e) => {
+                        e.insert((k_append, v_append));
+                        false
+                    }
+                };
+                if bad_writer || k_rope.map(|h| h.spec) != layers[idx].rope {
+                    return Err(cfg_err(format!(
+                        "bounded kv: incompatible writers to kept {k_kept}/{v_kept}"
+                    )));
+                }
                 layers[idx].readers += 1;
                 idx
             }
             None => {
+                if seen_kept.contains(&k_kept) || seen_kept.contains(&v_kept) {
+                    return Err(cfg_err(format!(
+                        "bounded kv: kept {k_kept}/{v_kept} shared across distinct pairs"
+                    )));
+                }
+                seen_kept.insert(k_kept);
+                seen_kept.insert(v_kept);
                 let k_ty = &graph.kept[k_kept as usize];
                 let v_ty = &graph.kept[v_kept as usize];
                 let kv_heads = fixed_dim(graph, &k_ty.shape.0[2])?;
                 let k_head_dim = fixed_dim(graph, &k_ty.shape.0[3])?;
                 let v_head_dim = fixed_dim(graph, &v_ty.shape.0[3])?;
+                if let Some(hit) = k_rope
+                    && hit
+                        .spec
+                        .offset
+                        .checked_add(hit.spec.width)
+                        .is_none_or(|end| end > k_head_dim)
+                {
+                    return Err(cfg_err(format!(
+                        "bounded kv: rope slice exceeds key head dim {k_head_dim}"
+                    )));
+                }
                 let idx = layers.len();
                 layers.push(GlobalKvLayer {
                     k_kept,
@@ -579,6 +609,7 @@ pub fn apply_bounded_kv(
                     rope: k_rope.map(|h| h.spec),
                     readers: 1,
                 });
+                entry_writers.insert((idx, entry), (k_append, v_append));
                 pair_to_layer.insert((k_kept, v_kept), idx);
                 total_bias_heads += kv_heads;
                 idx
@@ -588,6 +619,38 @@ pub fn apply_bounded_kv(
     }
     if layers.is_empty() {
         return Ok(BoundedKvPlan::empty(*cfg));
+    }
+    let post_reader_ids: HashSet<NodeId> = post_readers.iter().map(|&(id, _, _)| id).collect();
+    for (i, n) in graph.nodes.iter().enumerate() {
+        let id = NodeId(i as u32);
+        match n.op {
+            Op::Append(k) if seen_kept.contains(&k) && !global_appends.contains(&id) => {
+                return Err(cfg_err(format!(
+                    "bounded kv: non-global append to bounded kept {k}"
+                )));
+            }
+            Op::Compact(k) if seen_kept.contains(&k) => {
+                return Err(cfg_err(format!("bounded kv: compact on bounded kept {k}")));
+            }
+            _ => {}
+        }
+        if !post_reader_ids.contains(&id) && n.args.iter().any(|a| global_appends.contains(a)) {
+            return Err(cfg_err(
+                "bounded kv: non-global consumer reads bounded kept".into(),
+            ));
+        }
+    }
+    if has_unbounded_rope_use(
+        graph,
+        &rope_nodes,
+        &mrope_nodes,
+        &global_k_appends,
+        &post_reader_ids,
+        &entries_with_global,
+    ) {
+        return Err(cfg_err(
+            "bounded kv: rotary node shared with non-bounded consumer".into(),
+        ));
     }
 
     // Step 3: Declare FrameContext and rebind owned global kept tensors.
@@ -601,7 +664,8 @@ pub fn apply_bounded_kv(
         graph.kept[layer.v_kept as usize].shape.0[1] = DimExpr::Dim(FRAME_CONTEXT);
     }
 
-    // Step 4: Prepend FramePositions, SlotBias, and bias slice nodes.
+    // Step 4: Prepend FramePositions and optional SlotBias slice nodes.
+    let use_bias = cfg.uses_slot_bias();
     let mut prefix: Vec<Node> = Vec::new();
     let mut frame_pos_by_entry: HashMap<u32, NodeId> = HashMap::new();
     let mut bias_slices_by_entry: HashMap<u32, Vec<NodeId>> = HashMap::new();
@@ -626,28 +690,30 @@ pub fn apply_bounded_kv(
         };
         let fp_ty = TensorType::new([DimName::Rows], DType::U32);
         frame_pos_by_entry.insert(entry, input(Role::FramePositions, fp_ty));
-        let sb_id = input(Role::SlotBias, bias_ty(total_bias_heads));
+        if use_bias {
+            let sb_id = input(Role::SlotBias, bias_ty(total_bias_heads));
 
-        let mut slices = Vec::with_capacity(layers.len());
-        if layers.len() == 1 {
-            slices.push(sb_id);
-        } else {
-            for layer in &layers {
-                let slice_id = NodeId(prefix.len() as u32);
-                prefix.push(Node {
-                    op: Op::View(View::Slice {
-                        axis: 2,
-                        start: DimExpr::Const(layer.bias_offset as u64),
-                        len: DimExpr::Const(layer.kv_heads as u64),
-                    }),
-                    args: vec![sb_id],
-                    ty: bias_ty(layer.kv_heads),
-                    numerics: None,
-                });
-                slices.push(slice_id);
+            let mut slices = Vec::with_capacity(layers.len());
+            if layers.len() == 1 {
+                slices.push(sb_id);
+            } else {
+                for layer in &layers {
+                    let slice_id = NodeId(prefix.len() as u32);
+                    prefix.push(Node {
+                        op: Op::View(View::Slice {
+                            axis: 2,
+                            start: DimExpr::Const(layer.bias_offset as u64),
+                            len: DimExpr::Const(layer.kv_heads as u64),
+                        }),
+                        args: vec![sb_id],
+                        ty: bias_ty(layer.kv_heads),
+                        numerics: None,
+                    });
+                    slices.push(slice_id);
+                }
             }
+            bias_slices_by_entry.insert(entry, slices);
         }
-        bias_slices_by_entry.insert(entry, slices);
     }
 
     let shift = prefix.len() as u32;
@@ -677,17 +743,19 @@ pub fn apply_bounded_kv(
         }
     }
 
-    // Step 5: Wire FramePositions and SlotBias into global layers only.
+    // Step 5: Wire FramePositions and optional SlotBias into global layers.
     for &(att_old, entry, owner_idx) in &post_readers {
         let att_id = map_old(att_old);
         let fp_id = frame_pos_by_entry[&entry];
-        let sb_slice = bias_slices_by_entry[&entry][owner_idx];
         let node = &mut graph.nodes[att_id.0 as usize];
         node.args[4] = fp_id;
-        if let Op::Attend(a) = &mut node.op {
-            a.slot_bias = true;
+        if use_bias {
+            let sb_slice = bias_slices_by_entry[&entry][owner_idx];
+            if let Op::Attend(a) = &mut node.op {
+                a.slot_bias = true;
+            }
+            node.args.push(sb_slice);
         }
-        node.args.push(sb_slice);
     }
 
     for &app_old in &global_appends {
@@ -711,11 +779,13 @@ pub fn apply_bounded_kv(
         }
     }
 
-    // Refresh region external reads and re-infer all node types.
-    for k in 0..graph.regions.len() {
-        let (start, end) = (graph.regions[k].start, graph.regions[k].end);
-        graph.regions[k].inputs = graph.reads(start, end);
-    }
+    // Refresh region external reads and drop stale named regions.
+    let mut regions = std::mem::take(&mut graph.regions);
+    regions.retain_mut(|r| {
+        r.inputs = graph.reads(r.start, r.end);
+        named_intact(graph, r)
+    });
+    graph.regions = regions;
     for i in 0..graph.nodes.len() {
         let args: Vec<TensorType> = graph.nodes[i]
             .args
@@ -765,4 +835,67 @@ pub(crate) fn global_kept_indices(graph: &Graph) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Rewrites `graph` for `cfg`. None without global attention.
+pub fn rewrite(
+    graph: &mut Graph,
+    cfg: Option<&BoundedKvConfig>,
+) -> Result<Option<BoundedKvPlan>, Error> {
+    let Some(cfg) = cfg else {
+        return Ok(None);
+    };
+    let plan = apply_bounded_kv(graph, cfg)?;
+    Ok(plan.active().then_some(plan))
+}
+
+/// Narrows layers to this rank's key heads.
+pub fn localize(plan: &mut BoundedKvPlan, graph: &Graph, place: Option<&Place>) {
+    let Some(place) = place else {
+        return;
+    };
+    for l in &mut plan.layers {
+        let Some(k) = graph.nodes.iter().find(|n| n.op == Op::Append(l.k_kept)) else {
+            continue;
+        };
+        if let Placement::Split { groups, .. } = k.ty.placement
+            && let Some((first, count)) =
+                place
+                    .parts
+                    .split_part(l.kv_heads, groups, place.rank as usize)
+        {
+            l.bias_offset += first;
+            l.kv_heads = count;
+        }
+    }
+}
+
+/// A placement error with `message`.
+pub fn placement(message: String) -> Error {
+    let error = TypeError {
+        kind: ErrorKind::Placement,
+        message,
+    };
+    Error::Graph(VerifyError { node: None, error })
+}
+
+/// Fails when `form` is not a float dtype.
+pub fn check_float_kept(form: &str) -> Result<(), Error> {
+    if tessera_graph::DType::float_named(form).is_some() {
+        return Ok(());
+    }
+    Err(placement(format!(
+        "bounded kv requires float kept cache (f32, bf16, fp8), not {form}"
+    )))
+}
+
+/// Fails when `recipe` pins a non-float kept cache form.
+pub fn check_recipe(recipe: &Recipe) -> Result<(), Error> {
+    check_float_kept(recipe.pins.kept.name())?;
+    for spot in &recipe.pins.spots {
+        if let Some(form) = spot.kept {
+            check_float_kept(form.name())?;
+        }
+    }
+    Ok(())
 }

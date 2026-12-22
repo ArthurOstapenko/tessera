@@ -211,6 +211,8 @@ check_tests! {
     dflash_suffix_stitch => run_suffix_checks;
     mla_kfly_tree_parity => run_tree_checks;
     glm53f_tree_verify => run_glm53f_tree;
+    mistral5_tree_verify => run_mistral5_tree;
+    bailing_tree_verify => run_bailing_tree;
     mla_tree_shards => mla_tree_shards;
     mla_tree_parity => mla_tree_parity;
     stateful_tree_verify => stateful_tree_verify;

@@ -1,194 +1,315 @@
+use crate::machine::{free_bytes, peers_count, v2_ask, v2_machine};
 use crate::source::{
-    Origin, Source, Stop, kindling_arch, kindling_bytes, needs_adapter, peers_count, router_origin,
-    split,
+    OpenedRecipe::V2, Origin, P2pFlags, Source, Stop, kindling_arch, needs_adapter, open_side,
+    router_origin, split, split_flags,
 };
-use tessera_engine::progress::Progress;
+use tessera_engine::{Memory::*, progress::Progress};
 
 const GLM53: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/recipes/glm53-moe"
 );
 
-fn words(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| (*s).to_string()).collect()
+fn ws(s: &str) -> Vec<String> {
+    s.split_whitespace().map(String::from).collect()
 }
 
-fn origin(value: &str) -> Option<Origin> {
-    split(&words(&["--model", value])).ok()?.0
+fn origin(v: &str) -> Option<Origin> {
+    split(&ws(&format!("--model {v}"))).ok()?.0
 }
 
 #[test]
 fn parses_hub_models() {
     let hub = |v| match origin(v) {
-        Some(Origin::Hub(spec)) => Some(spec),
+        Some(Origin::Hub(s)) => Some(s),
         _ => None,
     };
-    assert_eq!(hub("hf:Qwen/Qwen3-0.6B").unwrap(), "Qwen/Qwen3-0.6B");
-    assert_eq!(hub("hf:a/b@main").unwrap(), "a/b@main");
+    assert_eq!(
+        hub("hf:Qwen/Qwen3-0.6B").as_deref(),
+        Some("Qwen/Qwen3-0.6B")
+    );
+    assert_eq!(hub("hf:a/b@main").as_deref(), Some("a/b@main"));
     assert!(matches!(origin("models/qwen"), Some(Origin::Model(_))));
     for bad in ["hf:", "hf:a", "hf:a/", "hf:a/b/c", "hf:a/b@"] {
         assert!(origin(bad).is_none(), "{bad}");
     }
+    use crate::size::{check_fit, check_room};
+    let f = 6 << 30;
+    assert!(check_room(f, f).is_ok() && check_fit(f, f, 4 << 30, Some(5 << 30)).is_ok());
+    let e1 = check_room(15_910_108_672, f).unwrap_err().to_string();
+    let e2 = check_fit(f, f, f, Some(5 << 30)).unwrap_err().to_string();
+    assert!(e1.contains("15.91 GB") && check_fit(f, f, f, None).is_ok());
+    assert!(e2.contains("max buffer"));
 }
 
-#[test]
-fn recipe_room() {
-    use crate::size::check_room;
-    let free = 6 << 30;
-    assert!(check_room(free, free).is_ok());
-    let error = check_room(15_910_108_672, free).unwrap_err();
-    assert!(error.to_string().contains("15.91 GB"));
-}
-
-/// A recipe's module rules ride in the serve options.
-#[test]
-fn options_carry_rules() {
-    let mut source = Source::open(Some(Origin::Recipe(GLM53.into())), Progress::default()).unwrap();
-    source.cache = Some(tessera_testkit::scratch("recipes"));
-    let options = source.options(&[]).unwrap();
-    let lower = options.lower.unwrap();
-    let names: Vec<&str> = lower.rules.iter().map(|r| r.name).collect();
-    assert_eq!(names, ["glm53_moe"]);
-    assert_eq!(lower.favor.as_deref(), Some("glm53_moe"));
-    assert!(options.module.is_some());
-    let bad = source.options(&words(&["--steps", "off"])).err();
-    assert!(matches!(bad, Some(Stop::Failed(m)) if m.contains("--steps")));
-}
-
-/// The built-in recipe reads, with its weights and a manifest.
-#[test]
-fn default_recipe_reads() {
-    let source = Source::open_or_kind(None, None, Progress::default()).unwrap();
-    let recipe = source.recipe.unwrap();
-    assert!(recipe.weights.hf.is_some());
-    assert!(recipe.flags().iter().any(|(flag, _)| flag == "--manifest"));
-}
-
-/// `--recipe` and `--model` pair without fetching recipe weights.
 #[test]
 fn pairs_model_override() {
-    let forward = words(&["--recipe", "gemma-4-e4b", "--model", "local/weights"]);
-    let reverse = words(&["--model", "local/weights", "--recipe", "gemma-4-e4b"]);
-    for given in [forward, reverse] {
-        let (origin, rest) = split(&given).expect("paired flags split");
-        assert!(rest.is_empty() && matches!(origin, Some(Origin::Paired(_, _))));
-        let mut source = Source::open(origin, Progress::default()).expect("source opens");
-        source.cache = None;
-        let options = source.options(&[]).expect("options build without cache");
-        assert_eq!(options.model, std::path::Path::new("local/weights"));
-        assert_eq!(options.name.as_deref(), Some("gemma-4-e4b"));
-        assert_eq!(options.kv_dtype, None);
+    let p = Progress::default;
+    let mut s = Source::open(Some(Origin::Recipe(GLM53.into())), p()).unwrap();
+    s.cache = Some(tessera_testkit::scratch("recipes"));
+    let opts = s.options(&[]).unwrap();
+    let l = opts.lower.unwrap();
+    let names: Vec<&str> = l.rules.iter().map(|r| r.name).collect();
+    assert!(names == ["glm53_moe"] && l.favor.as_deref() == Some("glm53_moe"));
+    assert!(opts.module.is_some());
+    let bad = s.options(&ws("--steps off")).err();
+    assert!(matches!(bad, Some(Stop::Failed(m)) if m.contains("--steps")));
+    let def = Source::open_or_kind(None, None, p())
+        .unwrap()
+        .recipe
+        .unwrap();
+    assert!(def.weights.hf.is_some() && def.flags().iter().any(|(f, _)| f == "--manifest"));
+    let lw = std::path::Path::new("local/weights");
+    let cmds = [
+        "--recipe gemma-4-e4b --model local/weights",
+        "--model local/weights --recipe gemma-4-e4b",
+    ];
+    for cmd in cmds {
+        let (orig, rest) = split(&ws(cmd)).unwrap();
+        assert!(rest.is_empty() && matches!(orig, Some(Origin::Paired(_, _))));
+        let mut s = Source::open(orig, p()).unwrap();
+        s.cache = None;
+        let o = s.options(&[]).unwrap();
+        assert!(o.model == lw && o.name.as_deref() == Some("gemma-4-e4b") && o.kv_dtype.is_none());
     }
-    let (origin, _) = split(&words(&["--recipe", GLM53, "--model", "local/weights"])).unwrap();
-    let mut source = Source::open(origin, Progress::default()).unwrap();
-    source.cache = Some(tessera_testkit::scratch("recipes"));
-    let options = source.options(&[]).unwrap();
-    assert_eq!(options.model, std::path::Path::new("local/weights"));
-    assert_eq!(options.lower.unwrap().favor.as_deref(), Some("glm53_moe"));
-    assert!(options.module.is_some());
-    let repeated = words(&["--recipe", "gemma-4-e4b", "--recipe", "qwen3-0.6b"]);
-    assert!(split(&repeated).is_err());
-    assert!(split(&words(&["--model", "a", "--model", "b"])).is_err());
+    let orig = split(&ws(&format!("--recipe {GLM53} --model local/weights")))
+        .unwrap()
+        .0;
+    let mut s = Source::open(orig, p()).unwrap();
+    s.cache = Some(tessera_testkit::scratch("recipes"));
+    let o = s.options(&[]).unwrap();
+    assert!(o.model == lw && o.module.is_some());
+    assert_eq!(o.lower.unwrap().favor.as_deref(), Some("glm53_moe"));
+    assert!(split(&ws("--recipe gemma-4-e4b --recipe qwen3-0.6b")).is_err());
+    assert!(split(&ws("--model a --model b")).is_err());
 }
 
 #[test]
 fn parses_router_origin() {
-    let given = words(&["--recipe", "kindling:inkling-2-mini:metal"]);
-    assert!(
-        matches!(split(&given), Ok((Some(Origin::Kindling(ref s)), _)) if s == "inkling-2-mini:metal")
-    );
+    let ro = router_origin;
+    let spk = split(&ws("--recipe kindling:inkling-2-mini:metal"));
+    assert!(matches!(spk, Ok((Some(Origin::Kindling(ref s)), _)) if s == "inkling-2-mini:metal"));
     assert!(matches!(
-        router_origin("qwen3-0.6b"),
+        ro("qwen3-0.6b"),
         Ok(Origin::Builtin("qwen3-0.6b"))
     ));
-    assert!(matches!(router_origin("catalog:qwen3"), Ok(Origin::Catalog(ref f)) if f == "qwen3"));
-    assert!(
-        matches!(router_origin("kindling:m:metal"), Ok(Origin::Kindling(ref s)) if s == "m:metal")
-    );
-    assert!(
-        matches!(router_origin("hf:Qwen/Qwen3-0.6B"), Ok(Origin::Hub(ref s)) if s == "Qwen/Qwen3-0.6B")
-    );
-    assert!(router_origin("hf:bad").is_err());
-    assert!(matches!(
-        router_origin("git+https://x/r#0123456789abcdef0123456789abcdef01234567"),
-        Ok(Origin::Recipe(_))
-    ));
-    assert!(matches!(router_origin(GLM53), Ok(Origin::Recipe(_))));
-    assert!(matches!(router_origin("models/qwen"), Ok(Origin::Model(_))));
-    assert_eq!(peers_count(&words(&["--peers", "a:1,b:2"])), Some(2));
-    assert_eq!(peers_count(&words(&["--ranks", "4"])), Some(4));
-    assert_eq!(peers_count(&words(&["--ranks", "0"])), None);
+    assert!(matches!(ro("catalog:qwen3"), Ok(Origin::Catalog(ref f)) if f == "qwen3"));
+    assert!(matches!(ro("kindling:m:metal"), Ok(Origin::Kindling(ref s)) if s == "m:metal"));
+    assert!(matches!(ro("hf:Qwen/Qwen3-0.6B"), Ok(Origin::Hub(ref s)) if s == "Qwen/Qwen3-0.6B"));
+    assert!(ro("hf:bad").is_err() && matches!(ro(GLM53), Ok(Origin::Recipe(_))));
+    let g = "git+https://x/r#0123456789abcdef0123456789abcdef01234567";
+    assert!(matches!(ro(g), Ok(Origin::Recipe(_))));
+    assert!(matches!(ro("models/qwen"), Ok(Origin::Model(_))));
+    assert_eq!(peers_count(&ws("--peers a:1,b:2")), Some(2));
+    assert_eq!(peers_count(&ws("--ranks 4")), Some(4));
+    assert_eq!(peers_count(&ws("--ranks 0")), None);
     assert_eq!(kindling_arch("host", "cpu"), std::env::consts::ARCH);
     assert_eq!(kindling_arch("cuda", "sm_75"), "sm_75");
-    let mut specs = crate::size::Specs::default();
-    (specs.free, specs.host) = (Some(20 << 30), [128 << 30, 100 << 30]);
-    assert_eq!(kindling_bytes("m:host", &specs), 100 << 30);
-    assert_eq!(kindling_bytes("m:cuda", &specs), 20 << 30);
+    let mut sp = crate::size::Specs::default();
+    (sp.free, sp.host) = (Some(20 << 30), [128 << 30, 100 << 30]);
+    (sp.backend, sp.memory) = ("cuda".into(), 24 << 30);
+    let m = |mem| v2_machine(&sp, None, None, None, mem).unwrap();
+    let got = [Bytes(14 << 30), Bytes(32 << 30), Device, Off]
+        .map(|x| (m(x).device_memory_bytes >> 30, m(x).room_bytes >> 30));
+    assert_eq!(got, [(24, 14), (24, 20), (24, 20), (24, 20)]);
 }
 
 #[test]
 fn magic_weight_flags() {
-    let args = words(&["--recipe", "ideogram-4.6-dev", "--model", "local"]);
-    let source = Source::open(split(&args).unwrap().0, Progress::default()).unwrap();
-    let local = |args: &[&str]| needs_adapter(&source.options(&words(args)).unwrap());
-    assert!(local(&[]) && !local(&["--magic-prompt", "off"]));
-    assert!(!local(&["--magic-prompt-url", "http://localhost/v1"]));
-    let cap = words(&["--image-upload-mib", "8"]);
-    let also = [words(&["--also"]), args, cap].concat();
+    let args = "--recipe ideogram-4.6-dev --model local";
+    let source = Source::open(split(&ws(args)).unwrap().0, Progress::default()).unwrap();
+    let local = |args| needs_adapter(&source.options(&ws(args)).unwrap());
+    assert!(local("") && !local("--magic-prompt off"));
+    assert!(!local("--magic-prompt-url http://localhost/v1"));
+    let also = ws(&format!("--also {args} --image-upload-mib 8"));
     let probe = source.serve_probe(&also).unwrap();
     assert_eq!(probe.also[0].given("--image-upload-mib"), Some("8"));
 }
 
 #[test]
 fn v2_flags_override() {
-    let (origin, rest) = split(&words(&[
-        "--recipe",
-        "kindling:qwen4",
-        "--recipe-overlay",
-        "a.json",
-        "--variant",
-        "k4",
-        "--component",
-        "ple=nf4_row",
-        "--slots",
-        "4",
-        "serve",
-        "--max-model-len",
-        "131072",
-    ]))
-    .unwrap();
-    assert!(matches!(origin, Some(Origin::Selected(_, _))));
-    assert_eq!(rest, ["serve", "--max-model-len", "131072"]);
-    assert!(split(&words(&["--variant", "k4", "serve"])).is_err());
-    assert!(split(&words(&["--recipe", "m", "--component", "bad", "serve"])).is_err());
-
-    let tiny = tessera_testkit::scratch("src-v2-tiny");
-    std::fs::create_dir_all(&tiny).unwrap();
-    let doc = serde_json::json!({
-        "schema": "2.0.0", "kind": "model",
-        "model": {"id": "tiny", "native_max_model_len": 1048576, "min_context": 131072, "target_context": 262144, "max_slots": 16},
-        "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}},
-        "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]
-    });
-    std::fs::write(tiny.join("model.json"), doc.to_string()).unwrap();
-    let (orig, _) = split(&words(&[
-        "--recipe",
-        &tiny.display().to_string(),
-        "--model",
-        "local/w",
-    ]))
-    .unwrap();
-    let src = Source::open(orig, Progress::default()).unwrap();
-    let opts = src
-        .options(&words(&[
-            "--max-model-len",
-            "131072",
-            "--kv-cache-tokens",
-            "262144",
-        ]))
-        .unwrap();
-    assert_eq!(
-        (opts.max_model_len, opts.kv_cache_tokens),
-        (131072, Some(262144))
+    let sp = |s: &str| split(&ws(s));
+    let cmd = "--recipe kindling:qwen4 --recipe-overlay a.json --variant k4 --component ple=nf4_row --slots 4 --kv-dtype fp8 serve --max-model-len 131072";
+    let (o, r) = sp(cmd).unwrap();
+    assert!(
+        matches!(o, Some(Origin::Selected(_, _))) && r == ["serve", "--max-model-len", "131072"]
     );
+    for bad in "--variant k4 serve|--recipe m --component bad serve|--kv-dtype fp8 serve".split('|')
+    {
+        assert!(sp(bad).is_err(), "{bad}");
+    }
+    let v1p = sp("--recipe gemma-4-e4b --slots 4 serve").unwrap().0;
+    assert!(open_side(v1p.as_ref(), None).is_err());
+    let mk = |n| {
+        let d = tessera_testkit::scratch(n);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    let (tiny, cache, nv2, two) = (mk("v2-t"), mk("v2-g"), mk("v2-n"), mk("v2-2"));
+    let doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "tiny", "native_max_model_len": 1048576, "min_context": 131072, "target_context": 262144, "max_slots": 16}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
+    std::fs::write(tiny.join("model.json"), doc.to_string()).unwrap();
+    std::fs::write(nv2.join("model.json"), r#"{"weights":true}"#).unwrap();
+    let (td, nd) = (tiny.display().to_string(), nv2.display().to_string());
+    let orig = sp(&format!("--recipe {td} --model local/w")).unwrap().0;
+    let src = Source::open(orig, Progress::default()).unwrap();
+    let f2 = ws("--max-model-len 131072 --kv-cache-tokens 262144");
+    let opts = src.options(&f2).unwrap();
+    assert!(opts.max_model_len == 131072 && opts.kv_cache_tokens == Some(262144));
+    assert!(matches!(router_origin(&td), Ok(Origin::Recipe(_))));
+    assert!(matches!(router_origin(&nd), Ok(Origin::Model(_))));
+    let a = v2_ask(&Default::default(), &ws("--max-model-len 8192")).unwrap();
+    let fl = ws("--kv-cache-tokens 16384 --slots 2 --kv-dtype fp8");
+    let ac = v2_ask(&Default::default(), &fl).unwrap();
+    assert!(a.allow_below_floor.is_none() && a.min_context == Some(8192));
+    assert_eq!(
+        (ac.min_context, ac.slots, ac.kv_dtype.as_deref()),
+        (Some(8192), Some(2), Some("fp8"))
+    );
+    for bad in ["--max-model-len 0", "--kv-cache-tokens 0", "--slots 0"] {
+        assert!(v2_ask(&Default::default(), &ws(bad)).is_err(), "{bad}");
+    }
+    let specs = crate::size::specs(&tessera_frontend_settings::read());
+    let room = crate::size::room(&specs);
+    let res = (2u64 << 30).min(((room / 20).min(512 << 20)).max(room * 3 / 100));
+    let u = room.saturating_sub(res);
+    let bpt = (u / 32768).max(1);
+    let (bsz, ssz) = (u.saturating_sub(4096 * bpt), u.saturating_sub(16384 * bpt));
+    let two_doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "two", "native_max_model_len": 131072, "min_context": 131072, "target_context": 131072, "max_slots": 4}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": bpt}}, "variants": [{"name": "big", "default": true, "serve": {"manifest": "big-m"}, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": bsz}}, {"name": "small", "serve": {"manifest": "small-m"}, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": ssz}}]});
+    std::fs::write(two.join("model.json"), two_doc.to_string()).unwrap();
+    let po = sp(&format!("--recipe {} --model hf:acme/m", two.display()))
+        .unwrap()
+        .0;
+    let mut hub = Source::open(po, Progress::default()).unwrap();
+    hub.cache = None;
+    let err = hub.options(&[]).err().unwrap().to_string();
+    assert!(err.contains("does not fit"), "{err}");
+    let fl8 = ws("--max-model-len 8192 --slots 1 --kv-dtype fp8");
+    let hm = |r| hub.hub_manifest(Some(&r), &fl8);
+    let r1 = hub.resolve_v2(&fl8).unwrap().unwrap();
+    assert_eq!(hm(r1).as_deref(), Some("small-m"));
+    let f4 = ws("--max-model-len 8192 --slots 4 --kv-dtype fp8");
+    assert!(hub.resolve_v2(&f4).is_err());
+    let mut mb = v2_machine(&specs, None, None, None, Device).unwrap();
+    (mb.room_bytes, mb.device_memory_bytes) = (bsz + 16384 * bpt + res, bsz + 16384 * bpt + res);
+    let rb = hub.resolve_v2_on(&fl8, mb.clone()).unwrap().unwrap();
+    mb.room_bytes = ssz + 8192 * bpt + res;
+    let rs = hub.resolve_v2_on(&fl8, mb).unwrap().unwrap();
+    assert_eq!(
+        (hm(rb).as_deref(), hm(rs).as_deref()),
+        (Some("big-m"), Some("small-m"))
+    );
+    let mut ms = crate::size::Specs::default();
+    (ms.backend, ms.integrated, ms.memory) = ("metal".into(), true, 24 << 30);
+    (ms.free, ms.host) = (Some(20 << 30), [32 << 30, 12 << 30]);
+    assert!(free_bytes(&ms) == Some(20 << 30) && crate::size::room(&ms) == 20 << 30);
+    ms.backend = "cuda".into();
+    assert_eq!(free_bytes(&ms), Some(12 << 30));
+    let git = |a: &str| {
+        let mut c = std::process::Command::new("git");
+        let o = c.arg("-C").arg(&tiny).args(ws(a)).output().unwrap();
+        assert!(o.status.success(), "{a}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let cmds = "init -q|config user.email t@t|config user.name t|add model.json|commit -q -m i";
+    for c in cmds.split('|') {
+        git(c);
+    }
+    let url = format!("git+file://{}#{}", tiny.display(), git("rev-parse HEAD"));
+    let got = open_side(Some(&Origin::Recipe(url)), Some(&cache)).unwrap();
+    assert!(matches!(got, Some(V2(s)) if s.bundle.remote));
+    let mut s2 = Source::open(Some(Origin::Recipe(td)), Progress::default()).unwrap();
+    assert!(s2.early_preflight(&[]).unwrap());
+    // Reject :Nx rank conflicts and missing peers on serve.
+    s2.v2.as_mut().unwrap().bundle.spec_count = Some(2);
+    let b2 = &s2.v2.as_ref().unwrap().bundle;
+    let ce = v2_machine(&specs, Some(4), None, Some(b2), Device).unwrap_err();
+    assert!(ce.to_string().contains("conflicts with 4 ranks"), "{ce}");
+    let pe = s2.serve_probe(&[]).err().unwrap();
+    assert!(pe.to_string().contains("requires --peers"), "{pe}");
+}
+
+#[test]
+fn splits_p2p_flags() {
+    let (o, p, r) = split_flags(&ws("--no-p2p --recipe gemma-4-e4b fetch")).unwrap();
+    assert!(matches!(o, Some(Origin::Builtin("gemma-4-e4b"))) && p.no_p2p && !p.p2p_seed);
+    assert_eq!(r, ["fetch"]);
+    let (_, p, r) = split_flags(&ws("--p2p-seed serve --no-p2p")).unwrap();
+    assert!(p.no_p2p && p.p2p_seed && r == ["serve"]);
+    let (_, p, r) = split_flags(&ws("serve -- --no-p2p --p2p-seed")).unwrap();
+    assert!(p == P2pFlags::default() && r == ["serve", "--", "--no-p2p", "--p2p-seed"]);
+}
+
+#[test]
+fn syncs_v2_memory() {
+    use crate::machine::sync_v2_machine_with;
+    let dir = tessera_testkit::scratch("v2-multinode-sync");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "ds-sync-test", "native_max_model_len": 262144, "min_context": 131072, "target_context": 262144, "max_slots": 16}, "kv": {"ladder": ["nvfp4"], "bytes_per_token": {"nvfp4": 4096}}, "variants": [{"name": "k4", "default": true, "min_kv": "nvfp4", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 160u64 << 30}}]});
+    let ov = serde_json::json!({"schema": "2.0.0", "kind": "overlays", "model": "ds-sync-test", "overlays": {"cuda": {"scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 80u64 << 30}}]}}});
+    std::fs::write(dir.join("model.json"), doc.to_string()).unwrap();
+    std::fs::write(dir.join("overlays.json"), ov.to_string()).unwrap();
+    let mk_specs = |g: u64| crate::size::Specs {
+        name: "GB10".into(), backend: "cuda".into(), arch: "sm_121".into(), driver: String::new(),
+        integrated: true, memory: 128 << 30, free: Some(g << 30), max_buffer: None,
+        host: [128 << 30, g << 30],
+    };
+    let (s0, s1) = (mk_specs(112), mk_specs(94));
+    let src = Source::open(Some(Origin::Recipe(dir.display().to_string())), Progress::default()).unwrap();
+    let bundle = &src.v2.as_ref().unwrap().bundle;
+    let flag = |r: &tessera_recipe::Recipe, k: &str| {
+        r.flags().into_iter().find(|(f, _)| f == k).and_then(|(_, v)| v)
+    };
+    // Without sync, rank 0 and rank 1 diverge on slots.
+    let r0 = src.resolve_v2_on(&[], v2_machine(&s0, Some(2), None, Some(bundle), Device).unwrap()).unwrap().unwrap();
+    let r1 = src.resolve_v2_on(&[], v2_machine(&s1, Some(2), None, Some(bundle), Device).unwrap()).unwrap().unwrap();
+    assert_eq!((flag(&r0, "--slots").as_deref(), flag(&r1, "--slots").as_deref()), (Some("16"), Some("8")));
+    assert_ne!(flag(&r0, "--kv-cache-tokens"), flag(&r1, "--kv-cache-tokens"));
+    // With cluster sync, both ranks converge to identical settings.
+    let (l0, l1) = (tessera_testkit::tcp_bind().unwrap(), tessera_testkit::tcp_bind().unwrap());
+    let peers = format!("{},{}", l0.local_addr().unwrap(), l1.local_addr().unwrap());
+    let flags = ws(&format!("--peers {peers}"));
+    let mk_rank = |rank: u32, l| {
+        let mut o = tessera_serve::start::Options::default();
+        o.flag("--rank", rank.to_string()).unwrap();
+        o.flag("--peers", peers.clone()).unwrap();
+        o.ranks.listen(l);
+        o.ranks
+    };
+    let (mut rk0, mut rk1) = (mk_rank(0, l0), mk_rank(1, l1));
+    let (mut set0, set1) = (tessera_engine::Settings::default(), tessera_engine::Settings::default());
+    let sync = |rk0: &mut _, rk1: &mut _, set0: &_| {
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| sync_v2_machine_with(rk1, "ds-sync-test", &flags, bundle, &s1, &set1, &Progress::default()).unwrap());
+            let a0 = sync_v2_machine_with(rk0, "ds-sync-test", &flags, bundle, &s0, set0, &Progress::default()).unwrap();
+            (a0, h.join().unwrap())
+        })
+    };
+    set0.memory = Bytes(108 << 30);
+    let (a0, a1) = sync(&mut rk0, &mut rk1, &set0);
+    assert!(a0 == a1 && a0.room_bytes == 94 << 30 && a0.host_room_bytes == 94 << 30);
+    // Rank 0 TESSERA_MEMORY cap becomes the cluster minimum.
+    set0.memory = Bytes(90 << 30);
+    let (c0, c1) = sync(&mut rk0, &mut rk1, &set0);
+    assert!(c0 == c1 && c0.room_bytes == 90 << 30);
+    let (y0, y1) = (src.resolve_v2_on(&flags, a0).unwrap().unwrap(), src.resolve_v2_on(&flags, a1).unwrap().unwrap());
+    assert_eq!(flag(&y0, "--slots").as_deref(), Some("8"));
+    for k in ["--slots", "--kv-cache-tokens", "--max-model-len", "--kv-dtype"] {
+        assert_eq!(flag(&y0, k), flag(&y1, k), "{k}");
+    }
+    // serve_probe preserves base.serve HTTP flags identically for multi-node.
+    let pdir = tessera_testkit::scratch("v2-probe-http");
+    let _ = std::fs::remove_dir_all(&pdir);
+    std::fs::create_dir_all(&pdir).unwrap();
+    let pdoc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "probe-http", "native_max_model_len": 4096, "min_context": 4096, "target_context": 4096, "max_slots": 4}, "base": {"serve": {"max_connections": 512, "served_model_name": "pretty-name", "api_key": "secret", "port": 9123}}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
+    let sc = serde_json::json!({"scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 1000000}}]});
+    let pov = serde_json::json!({"schema": "2.0.0", "kind": "overlays", "model": "probe-http", "overlays": {"host": sc, "cuda": sc, "metal": sc, "rocm": sc, "intel": sc}});
+    std::fs::write(pdir.join("model.json"), pdoc.to_string()).unwrap();
+    std::fs::write(pdir.join("overlays.json"), pov.to_string()).unwrap();
+    let psrc = Source::open(Some(Origin::Recipe(pdir.display().to_string())), Progress::default()).unwrap();
+    let (solo, multi) = (psrc.serve_probe(&[]).unwrap(), psrc.serve_probe(&ws("--rank 0 --peers 127.0.0.1:1,127.0.0.1:2")).unwrap());
+    let http = |o: &tessera_serve::start::Options| (o.max_connections, o.name.clone(), o.api_key.clone(), o.port);
+    assert_eq!(http(&solo), (512, Some("pretty-name".into()), Some("secret".into()), 9123));
+    assert_eq!(http(&multi), http(&solo));
 }

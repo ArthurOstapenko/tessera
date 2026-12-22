@@ -1,6 +1,6 @@
 //! Single-CTA vectorized fused RMSNorm and residual gate for CUDA decode.
 
-use tessera_composites::resid_gate::match_resid_gate;
+use tessera_lower::sites::match_resid_gate;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
@@ -35,7 +35,7 @@ tessera_device::device_module!(
     rgn_small_source_with = Cuda("resid_gate_small.kernel", SRC, RGN_LOCAL)
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_resid_gate_small" as ResidGateSmallTune;
     max_rows = MAX_ROWS, knob 1..=64;
     fast_math = 1, knob 0..=1;

@@ -1,24 +1,24 @@
 //! Few-row Metal matmul on F32 simdgroup matrices, depth split.
 
-use crate::lanes_metal::Post;
+use crate::post::Post;
 use tessera_graph::Order;
-use tessera_kernel_registry::names;
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::names;
 use tessera_lower::{
     Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, plan_target,
 };
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fewrow_metal";
     min_rows = MIN_ROWS, knob 8..=32;
-    cols = COLS, knob 16..=32;
-    splits = SPLITS, knob 4..=8;
+    cols_log2 = COLS_LOG2, knob 4..=5;
+    splits_log2 = SPLITS_LOG2, knob 2..=3;
 }
 
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
-    include_str!("post.metal"),
+    include_str!("dense.metal"),
     "\n",
     include_str!("fewrow_metal.metal")
 );
@@ -26,8 +26,9 @@ const SOURCE: &str = concat!(
 const MIN_ROWS: usize = 8;
 const DEPTH: usize = 32;
 const MAX_ROWS: usize = DEPTH;
-const COLS: usize = 16;
-const SPLITS: usize = 8;
+/// Log2 of the group's output columns and depth splits.
+const COLS_LOG2: usize = 4;
+const SPLITS_LOG2: usize = 3;
 const LANES: usize = 32;
 
 macro_rules! tile_entries {
@@ -122,17 +123,14 @@ fn fewrow_launches(f: &FewRowMetal, step: &Step) -> Vec<Launch> {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
     let tune = Tune::at(&tree.knobs, plan_target(tree, product.m));
-    let (cols, splits) = (tune.cols(), tune.splits());
+    let (cols, splits) = (1 << tune.cols_log2(), 1 << tune.splits_log2());
     let post = Post::from_product(&product, true)?;
     let forms = product.picked.is_none()
-        && product.near.is_none()
         && product.form.name() == BF16_FORM.name()
         && product.x_form.name() == F32_FORM.name()
         && product.out_form.name() == F32_FORM.name();
     let fits = (tune.min_rows()..=MAX_ROWS).contains(&product.m)
         && product.k.is_multiple_of(DEPTH)
-        && matches!(cols, 16 | 32)
-        && matches!(splits, 4 | 8)
         && u32::try_from(product.n).is_ok()
         && u32::try_from(product.k).is_ok();
     if !(forms && fits) {

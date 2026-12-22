@@ -1,7 +1,8 @@
 //! GQA-shared split-K decode attention with sinks and bias.
 
 use crate::{GateSpec, peel_gate_arm, unwrap_gated};
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, needs, rocm_rule};
+use crate::{LANES, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, rocm_rule};
 use tessera_graph::{DimName, Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{Dense, Layout};
@@ -12,9 +13,9 @@ use tessera_lower::{
 
 const KERNEL: &str = include_str!("decode.cu");
 const WARPS: usize = 4;
-const THREADS: usize = WARPS * 32;
+const THREADS: usize = WARPS * LANES;
 const REL_DIM: usize = 16;
-const GRP_THREADS: usize = 128;
+const GRP_THREADS: usize = WARPS * LANES;
 const GRP_BQ: usize = 64;
 const GRP_BR: usize = 8;
 const LONG_VERIFY_SEEN: usize = 512;
@@ -83,7 +84,7 @@ fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
     dec_table!("rocm_dec_grp_v2", "", m.width, m.kv_form.name())
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
     splits, knob 1..=64, dynamic;
     split_wave = 0, knob 0..=1024;
@@ -116,7 +117,7 @@ fn rocm_waves_cap(chip: &str) -> usize {
     }
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_decode_sunk" as RocmTune;
     splits, knob 1..=64, dynamic;
     max_rows = 16, knob 1..=65;
@@ -129,9 +130,9 @@ tessera_kernel_registry::knob_table! {
 
 tessera_device::device_module!(
     pub cuda_decode_source,
-    cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL)
+    cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS)
 );
-tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS));
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
     if verify {
@@ -213,6 +214,7 @@ pub(crate) struct RaggedMeta {
     pub picks: usize,
     pub is_index: bool,
     pub rdna4: bool,
+    pub lanes: usize,
 }
 
 impl RaggedMeta {
@@ -446,6 +448,7 @@ pub(crate) fn parse_ragged_all(
         picks,
         is_index,
         rdna4: tree.chip.starts_with("gfx12"),
+        lanes: tree.lanes,
     };
     Some(Ok((
         meta,
@@ -530,7 +533,7 @@ impl DecodeSpec {
                 (self.path == Path::VerifyTc && self.tc_kv_l1).then_some(("DEC_TC_KV_L1", 1)),
                 (!self.fast_exp2).then_some(("DEC_FAST_EXP2", 0)),
             ];
-            cuda_decode_source_with(self.entry, defs.into_iter().flatten())
+            cuda_decode_source_with(self.m.lanes, self.entry, defs.into_iter().flatten())
         } else {
             let defs = [
                 self.bound.map(|v| ("DEC_ROCM_WAVES", v)),
@@ -541,7 +544,7 @@ impl DecodeSpec {
                     .then_some(("ROCM_SLOT_BIAS", 1)),
             ];
             Source::rocm(
-                cuda_prefixed(rocm_decode_source(), defs.into_iter().flatten()),
+                cuda_prefixed(rocm_decode_source(self.m.lanes), defs.into_iter().flatten()),
                 self.entry,
             )
         }
@@ -549,9 +552,9 @@ impl DecodeSpec {
 
     fn merge_source(&self) -> Source {
         if self.cuda {
-            Source::cuda(cuda_decode_source(), "rocm_dec_merge")
+            Source::cuda(cuda_decode_source(self.m.lanes), "rocm_dec_merge")
         } else {
-            Source::rocm(rocm_decode_source(), "rocm_dec_merge")
+            Source::rocm(rocm_decode_source(self.m.lanes), "rocm_dec_merge")
         }
     }
 

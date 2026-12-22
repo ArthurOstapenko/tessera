@@ -1,14 +1,15 @@
 //! Native Metal GQA split-K decode and FlashAttention-2 prefill.
 
-use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "attn_metal";
     splits, knob 1..=64, unset;
     split_goal, knob 1..=256, dynamic;
@@ -24,14 +25,6 @@ const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("attn_metal.metal");
 /// Low default guess so Metal prefers native attention kernels.
 const GUESS: f64 = 1.0e-12;
-
-/// Apple9+ executes `simdgroup_bfloat8x8` in hardware, while Apple7/8 emulates it.
-pub(crate) fn native_bf16(arch: &str) -> bool {
-    !(arch.starts_with("apple7")
-        || arch.starts_with("apple8")
-        || arch.starts_with("applegpu_g13")
-        || arch.starts_with("applegpu_g14"))
-}
 
 fn pf_bq(width: usize) -> usize {
     if width <= 128 { BQ64 } else { BQ }
@@ -224,7 +217,7 @@ fn attn_accepts(k: &MetalAttn, input: usize, form: &dyn Stored) -> bool {
 
 fn attn_needs(s: &Spec) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: if s.prefill {
             pf_smem(s.width)
         } else {
@@ -383,7 +376,7 @@ fn combine_needs() -> Needs {
     Needs {
         lacks: LACKS,
         compiler: true,
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_threads: THREADS,
         ..Needs::default()
     }
@@ -486,7 +479,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && kept.name() == "dense"
         && width == 128
         && matches!(kv_form.name(), "f32" | "bf16")
-        && native_bf16(&tree.chip)
+        && tessera_lower::metal_native_bf16(&tree.chip)
     {
         return None;
     }

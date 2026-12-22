@@ -17,28 +17,9 @@ static inline float4 tl_tanh4(float4 v) {
     return tanh(clamp(v, float4(-10.0f), float4(10.0f)));
 }
 
-static inline float tl_post(float v, uint post) {
-    if (post == 1u) return tl_tanh(v);
-    if (post == 2u) return 1.0f / (1.0f + exp(-v));
-    return v;
-}
-
-static inline float4 tl_post4(float4 v, uint post) {
-    if (post == 1u) return tl_tanh4(v);
-    if (post == 2u) return 1.0f / (1.0f + exp(-v));
-    return v;
-}
-
-// Band-swizzled tile origin so groups share a weight block.
+// Wide outputs keep all row tiles in one band.
 static inline uint2 tl_tile_origin(uint group, uint m, uint n, uint bm, uint bn) {
-    uint tiles_m = (m + bm - 1u) / bm;
-    uint band = (n >= 2u * m) ? tiles_m : min(TL_BAND, tiles_m);
-    uint per_band = band * ((n + bn - 1u) / bn);
-    uint first = (group / per_band) * band;
-    uint height = min(band, tiles_m - first);
-    uint row0 = (first + (group % per_band) % height) * bm;
-    uint col0 = ((group % per_band) / height) * bn;
-    return uint2(row0, col0);
+    return ml_tile_origin(group, m, n, bm, bn, (n >= 2u * m) ? m : TL_BAND);
 }
 
 // Stages one full BMx32 F32 activation tile as BF16.
@@ -170,25 +151,8 @@ static inline void tl_mma_kblock(
     uint wm0,
     uint wn0,
     thread simdgroup_float8x8 (&acc)[WM_TILES][WN_TILES]) {
-    #pragma unroll
-    for (uint k8 = 0u; k8 < TL_BK; k8 += 8u) {
-        simdgroup_bfloat8x8 ta[WM_TILES], tb[WN_TILES];
-        #pragma unroll
-        for (uint i = 0u; i < WM_TILES; i++) {
-            simdgroup_load(ta[i], &a_s[wm0 + i * 8u][k8], TL_STRIDE);
-        }
-        #pragma unroll
-        for (uint j = 0u; j < WN_TILES; j++) {
-            simdgroup_load(tb[j], &b_s[wn0 + j * 8u][k8], TL_STRIDE, ulong2(0ul), true);
-        }
-        #pragma unroll
-        for (uint i = 0u; i < WM_TILES; i++) {
-            #pragma unroll
-            for (uint j = 0u; j < WN_TILES; j++) {
-                simdgroup_multiply_accumulate(acc[i][j], ta[i], tb[j], acc[i][j]);
-            }
-        }
-    }
+    ml_mma_kblock<simdgroup_bfloat8x8, WM_TILES, WN_TILES, TL_BK, TL_STRIDE, TL_STRIDE, true>(
+        &a_s[wm0][0], &b_s[wn0][0], acc);
 }
 
 // Stages one BK=32 tile pair and accumulates into `acc`.
@@ -220,7 +184,7 @@ static inline void tl_step_kblock(
 }
 
 // Stores tile accumulators with optional fused post-op.
-template <uint BM, uint BN, bool HAS_OTHER>
+template <uint BM, uint BN>
 static inline void tl_epilogue(
     thread simdgroup_float8x8 (&acc)[BM / 16u][BN / 16u],
     threadgroup bfloat b_s[BN][TL_STRIDE],
@@ -229,12 +193,14 @@ static inline void tl_epilogue(
     TlFrame f,
     uint m,
     uint n,
-    uint post) {
+    uint post,
+    float s0,
+    float s1) {
     constexpr uint WM_TILES = BM / 16u;
     constexpr uint WN_TILES = BN / 16u;
     constexpr uint SG_N = WN_TILES * 8u;
     constexpr uint SC_ELEMS = 8u * SG_N;
-    if (!HAS_OTHER && post == 0u && f.row0 + BM <= m && f.col0 + BN <= n) {
+    if (post == 0u && f.row0 + BM <= m && f.col0 + BN <= n) {
         #pragma unroll
         for (uint i = 0u; i < WM_TILES; i++) {
             uint r0 = f.row0 + f.wm0 + i * 8u;
@@ -267,13 +233,9 @@ static inline void tl_epilogue(
             for (uint rr = 0u; rr < 8u; rr += ROW_STEP) {
                 ulong off = ulong(r0 + rr + lr) * n + c;
                 float4 v = *(threadgroup const float4 *)(sc + (rr + lr) * SG_N + lc);
-                if constexpr (HAS_OTHER) {
-                    float4 o = *(device const float4 *)(other + off);
-                    v = (post == 4u) ? (o * tl_tanh4(v)) : (o / (1.0f + exp(-v)));
-                } else {
-                    v = tl_post4(v, post);
-                }
-                *(device float4 *)(out + off) = v;
+                float4 o = float4(0.0f);
+                if (ml_has_other(post)) o = *(device const float4 *)(other + off);
+                *(device float4 *)(out + off) = ml_post(v, post, s0, s1, o);
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -294,13 +256,8 @@ static inline void tl_epilogue(
             if (r < m && c < n) {
                 ulong off = ulong(r) * n + c;
                 float v = sc[e];
-                if constexpr (HAS_OTHER) {
-                    float o = other[off];
-                    v = (post == 4u) ? (o * tl_tanh(v)) : (o / (1.0f + exp(-v)));
-                } else {
-                    v = tl_post(v, post);
-                }
-                out[off] = v;
+                float o = ml_has_other(post) ? other[off] : 0.0f;
+                out[off] = ml_post(v, post, s0, s1, o);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -308,7 +265,7 @@ static inline void tl_epilogue(
 }
 
 // Matrix-unit bf16 matmul with optional fused post-op.
-template <uint BM, uint BN, bool HAS_OTHER>
+template <uint BM, uint BN>
 static inline void tiled_metal_body(
     device const float *x,
     device const bfloat *w,
@@ -318,6 +275,8 @@ static inline void tiled_metal_body(
     uint n,
     uint k,
     uint post,
+    float s0,
+    float s1,
     uint group,
     uint tid,
     threadgroup bfloat a_s[BM][TL_STRIDE],
@@ -334,55 +293,31 @@ static inline void tiled_metal_body(
             a_s, b_s, x, w, f, m, n, k, k, k0, k0, tid, acc);
     }
 
-    tl_epilogue<BM, BN, HAS_OTHER>(acc, b_s, other, out, f, m, n, post);
+    tl_epilogue<BM, BN>(acc, b_s, other, out, f, m, n, post, s0, s1);
 }
 
-#define TILED_METAL_PLAIN(NAME, BM, BN)                                                      \
-    kernel void NAME(                                                                        \
-        device const float *x [[buffer(0)]],                                                 \
-        device const bfloat *w [[buffer(1)]],                                                \
-        device float *out [[buffer(2)]],                                                     \
-        constant uint &m [[buffer(3)]],                                                      \
-        constant uint &n [[buffer(4)]],                                                      \
-        constant uint &k [[buffer(5)]],                                                      \
-        constant uint &post [[buffer(6)]],                                                   \
-        uint3 tg [[threadgroup_position_in_grid]],                                           \
-        uint tid [[thread_index_in_threadgroup]]) {                                          \
+#define TL_ARGS                                                                              \
+    device const float *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],               \
+    device const float *other [[buffer(2)]], device float *out [[buffer(3)]],                \
+    constant uint &m [[buffer(4)]], constant uint &n [[buffer(5)]],                          \
+    constant uint &k [[buffer(6)]], constant uint &post [[buffer(7)]],                       \
+    constant float &s0 [[buffer(8)]], constant float &s1 [[buffer(9)]],                      \
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+
+#define TILED_METAL(NAME, BM, BN)                                                            \
+    kernel void NAME(TL_ARGS) {                                                              \
         alignas(16) threadgroup bfloat a_s[BM][TL_STRIDE];                                   \
         alignas(16) threadgroup bfloat b_s[BN][TL_STRIDE];                                   \
-        tiled_metal_body<BM, BN, false>(                                                     \
-            x, w, nullptr, out, m, n, k, post, tg.x, tid, a_s, b_s);                         \
+        tiled_metal_body<BM, BN>(                                                            \
+            x, w, other, out, m, n, k, post, s0, s1, tg.x, tid, a_s, b_s);                   \
     }
 
-#define TILED_METAL_GATE(NAME, BM, BN)                                                       \
-    kernel void NAME(                                                                        \
-        device const float *x [[buffer(0)]],                                                 \
-        device const bfloat *w [[buffer(1)]],                                                \
-        device const float *other [[buffer(2)]],                                             \
-        device float *out [[buffer(3)]],                                                     \
-        constant uint &m [[buffer(4)]],                                                      \
-        constant uint &n [[buffer(5)]],                                                      \
-        constant uint &k [[buffer(6)]],                                                      \
-        constant uint &post [[buffer(7)]],                                                   \
-        uint3 tg [[threadgroup_position_in_grid]],                                           \
-        uint tid [[thread_index_in_threadgroup]]) {                                          \
-        alignas(16) threadgroup bfloat a_s[BM][TL_STRIDE];                                   \
-        alignas(16) threadgroup bfloat b_s[BN][TL_STRIDE];                                   \
-        tiled_metal_body<BM, BN, true>(                                                      \
-            x, w, other, out, m, n, k, post, tg.x, tid, a_s, b_s);                           \
-    }
-
-TILED_METAL_PLAIN(tiled_metal_bf16, 32u, 64u)
-TILED_METAL_PLAIN(tiled_metal_bf16_32x32, 32u, 32u)
-TILED_METAL_PLAIN(tiled_metal_bf16_64x32, 64u, 32u)
-TILED_METAL_PLAIN(tiled_metal_bf16_64x64, 64u, 64u)
-TILED_METAL_GATE(tiled_metal_bf16_gate, 32u, 64u)
-TILED_METAL_GATE(tiled_metal_bf16_32x32_gate, 32u, 32u)
-TILED_METAL_GATE(tiled_metal_bf16_64x32_gate, 64u, 32u)
-TILED_METAL_GATE(tiled_metal_bf16_64x64_gate, 64u, 64u)
+TILED_METAL(tiled_metal_bf16, 32u, 64u)
+TILED_METAL(tiled_metal_bf16_32x32, 32u, 32u)
+TILED_METAL(tiled_metal_bf16_64x32, 64u, 32u)
+TILED_METAL(tiled_metal_bf16_64x64, 64u, 64u)
 
 // Small-M bf16 matmul (8x64x64) with optional fused post-op.
-template <bool HAS_OTHER>
 static inline void tiled_metal_8x64_body(
     device const float *x,
     device const bfloat *w,
@@ -392,6 +327,8 @@ static inline void tiled_metal_8x64_body(
     uint n,
     uint k,
     uint post,
+    float s0,
+    float s1,
     uint group,
     uint tid,
     threadgroup bfloat a_s[8u][TL_STRIDE64],
@@ -453,7 +390,7 @@ static inline void tiled_metal_8x64_body(
         }
     }
 
-    if (!HAS_OTHER && post == 0u && row0 + 8u <= m && col0 + 64u <= n) {
+    if (post == 0u && row0 + 8u <= m && col0 + 64u <= n) {
         simdgroup_store(acc0, out + ulong(row0) * n + col0 + wn0, ulong(n));
         simdgroup_store(acc1, out + ulong(row0) * n + col0 + wn0 + 8u, ulong(n));
         return;
@@ -470,13 +407,9 @@ static inline void tiled_metal_8x64_body(
             uint lc = (lane & 3u) << 2u;
             ulong off = ulong(row0 + lr) * n + col0 + wn0 + lc;
             float4 v = *(threadgroup const float4 *)(sc + lr * 16u + lc);
-            if constexpr (HAS_OTHER) {
-                float4 o = *(device const float4 *)(other + off);
-                v = (post == 4u) ? (o * tl_tanh4(v)) : (o / (1.0f + exp(-v)));
-            } else {
-                v = tl_post4(v, post);
-            }
-            *(device float4 *)(out + off) = v;
+            float4 o = float4(0.0f);
+            if (ml_has_other(post)) o = *(device const float4 *)(other + off);
+            *(device float4 *)(out + off) = ml_post(v, post, s0, s1, o);
         }
         return;
     }
@@ -486,46 +419,16 @@ static inline void tiled_metal_8x64_body(
         if (r < m && c < n) {
             ulong off = ulong(r) * n + c;
             float v = sc[e];
-            if constexpr (HAS_OTHER) {
-                float o = other[off];
-                v = (post == 4u) ? (o * tl_tanh(v)) : (o / (1.0f + exp(-v)));
-            } else {
-                v = tl_post(v, post);
-            }
-            out[off] = v;
+            float o = ml_has_other(post) ? other[off] : 0.0f;
+            out[off] = ml_post(v, post, s0, s1, o);
         }
     }
 }
 
-kernel void tiled_bf16_8x64(
-    device const float *x [[buffer(0)]],
-    device const bfloat *w [[buffer(1)]],
-    device float *out [[buffer(2)]],
-    constant uint &m [[buffer(3)]],
-    constant uint &n [[buffer(4)]],
-    constant uint &k [[buffer(5)]],
-    constant uint &post [[buffer(6)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+kernel void tiled_bf16_8x64(TL_ARGS) {
     alignas(16) threadgroup bfloat a_s[8u][TL_STRIDE64];
     alignas(16) threadgroup bfloat b_s[64u][TL_STRIDE64];
-    tiled_metal_8x64_body<false>(x, w, nullptr, out, m, n, k, post, tg.x, tid, a_s, b_s);
-}
-
-kernel void tiled_bf16_8x64_gate(
-    device const float *x [[buffer(0)]],
-    device const bfloat *w [[buffer(1)]],
-    device const float *other [[buffer(2)]],
-    device float *out [[buffer(3)]],
-    constant uint &m [[buffer(4)]],
-    constant uint &n [[buffer(5)]],
-    constant uint &k [[buffer(6)]],
-    constant uint &post [[buffer(7)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    alignas(16) threadgroup bfloat a_s[8u][TL_STRIDE64];
-    alignas(16) threadgroup bfloat b_s[64u][TL_STRIDE64];
-    tiled_metal_8x64_body<true>(x, w, other, out, m, n, k, post, tg.x, tid, a_s, b_s);
+    tiled_metal_8x64_body(x, w, other, out, m, n, k, post, s0, s1, tg.x, tid, a_s, b_s);
 }
 
 // Fused K-concat matmul for aligned split `ka`.
@@ -561,7 +464,7 @@ static inline void tiled_metal_cat_body(
             a_s, b_s, xs, w, f, m, n, ks, k, ko, k0, tid, acc);
     }
 
-    tl_epilogue<BM, BN, false>(acc, b_s, nullptr, out, f, m, n, post);
+    tl_epilogue<BM, BN>(acc, b_s, nullptr, out, f, m, n, post, 1.0f, 1.0f);
 }
 
 #define TILED_METAL_CAT(NAME, BM)                                                                \
@@ -651,7 +554,8 @@ static inline void tl_cat_rms_inv(
 }
 
 // Normalizes one RMS-normed half before staging into bf16 MMA.
-static inline void tl_cat_rms_half(
+template <bool FULL>
+static inline void tl_cat_rms_steps(
     device const float *xs,
     device const bfloat *w,
     TlFrame f,
@@ -672,36 +576,22 @@ static inline void tl_cat_rms_half(
     uint ac0 = (tid & 7u) << 2u;
     float s0 = inv_rms[ar0];
     float s1 = inv_rms[ar0 + 16u];
-    if (f.full) {
-        device const float *xp0 = xs + ulong(f.row0 + ar0) * x_stride + x_off + ac0;
-        device const float *xp1 = xs + ulong(f.row0 + ar0 + 16u) * x_stride + x_off + ac0;
-        for (uint ko = 0u; ko < ks; ko += TL_BK) {
-            if (need_first_barrier || ko > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint k0 = k_base + ko;
-            *(threadgroup bfloat4 *)(&a_s[ar0][ac0]) = bfloat4(*(device const float4 *)(xp0 + ko) * s0);
-            *(threadgroup bfloat4 *)(&a_s[ar0 + 16u][ac0]) = bfloat4(*(device const float4 *)(xp1 + ko) * s1);
-            tl_stage_b_full<64u>(b_s, w, f.col0, k0, k, tid);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            tl_mma_kblock<2u, 4u, 32u, 64u>(a_s, b_s, f.wm0, f.wn0, acc);
-        }
-    } else {
-        for (uint ko = 0u; ko < ks; ko += TL_BK) {
-            if (need_first_barrier || ko > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint k0 = k_base + ko;
-            bfloat4 a0 = bfloat4(0.0bf);
-            bfloat4 a1 = bfloat4(0.0bf);
-            if (ko + ac0 < ks && f.row0 + ar0 < m) {
-                a0 = bfloat4(*(device const float4 *)(xs + ulong(f.row0 + ar0) * x_stride + x_off + ko + ac0) * s0);
-            }
-            if (ko + ac0 < ks && f.row0 + ar0 + 16u < m) {
-                a1 = bfloat4(*(device const float4 *)(xs + ulong(f.row0 + ar0 + 16u) * x_stride + x_off + ko + ac0) * s1);
-            }
-            *(threadgroup bfloat4 *)(&a_s[ar0][ac0]) = a0;
-            *(threadgroup bfloat4 *)(&a_s[ar0 + 16u][ac0]) = a1;
-            tl_stage_b_edge<64u>(b_s, w, f.col0, k0, n, k, tid);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            tl_mma_kblock<2u, 4u, 32u, 64u>(a_s, b_s, f.wm0, f.wn0, acc);
-        }
+    device const float *xp0 = xs + ulong(f.row0 + ar0) * x_stride + x_off + ac0;
+    device const float *xp1 = xs + ulong(f.row0 + ar0 + 16u) * x_stride + x_off + ac0;
+    for (uint ko = 0u; ko < ks; ko += TL_BK) {
+        if (need_first_barrier || ko > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k0 = k_base + ko;
+        bool in_k = FULL || ko + ac0 < ks;
+        bfloat4 a0 = bfloat4(0.0bf);
+        bfloat4 a1 = bfloat4(0.0bf);
+        if (in_k && (FULL || f.row0 + ar0 < m)) a0 = bfloat4(*(device const float4 *)(xp0 + ko) * s0);
+        if (in_k && (FULL || f.row0 + ar0 + 16u < m)) a1 = bfloat4(*(device const float4 *)(xp1 + ko) * s1);
+        *(threadgroup bfloat4 *)(&a_s[ar0][ac0]) = a0;
+        *(threadgroup bfloat4 *)(&a_s[ar0 + 16u][ac0]) = a1;
+        if constexpr (FULL) tl_stage_b_full<64u>(b_s, w, f.col0, k0, k, tid);
+        else tl_stage_b_edge<64u>(b_s, w, f.col0, k0, n, k, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tl_mma_kblock<2u, 4u, 32u, 64u>(a_s, b_s, f.wm0, f.wn0, acc);
     }
 }
 
@@ -738,9 +628,14 @@ kernel void tiled_metal_cat_rms(
     simdgroup_float8x8 acc[2][4];
     tl_zero_acc<2u, 4u>(acc);
 
-    tl_cat_rms_half(xa, w, f, m, n, k, 0u, ka, a_off, a_stride, tid, false, &inv_rms[0], a_s, b_s, acc);
-    tl_cat_rms_half(xb, w, f, m, n, k, ka, kb, b_off, b_stride, tid, true, &inv_rms[32u], a_s, b_s, acc);
-    tl_epilogue<BM, BN, false>(acc, b_s, nullptr, out, f, m, n, post);
+    if (f.full) {
+        tl_cat_rms_steps<true>(xa, w, f, m, n, k, 0u, ka, a_off, a_stride, tid, false, &inv_rms[0], a_s, b_s, acc);
+        tl_cat_rms_steps<true>(xb, w, f, m, n, k, ka, kb, b_off, b_stride, tid, true, &inv_rms[32u], a_s, b_s, acc);
+    } else {
+        tl_cat_rms_steps<false>(xa, w, f, m, n, k, 0u, ka, a_off, a_stride, tid, false, &inv_rms[0], a_s, b_s, acc);
+        tl_cat_rms_steps<false>(xb, w, f, m, n, k, ka, kb, b_off, b_stride, tid, true, &inv_rms[32u], a_s, b_s, acc);
+    }
+    tl_epilogue<BM, BN>(acc, b_s, nullptr, out, f, m, n, post, 1.0f, 1.0f);
 }
 
 // Fused dual-projection residual gate with strided `h` and `msg`.

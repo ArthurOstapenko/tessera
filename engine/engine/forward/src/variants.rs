@@ -7,16 +7,16 @@ use tessera_lower::{Device, Wants};
 use tessera_run::Ranks;
 
 /// Builds the two-microbatch overlap graph and its row threshold.
-pub fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
+pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
     crate::split_batch(graph, entry).ok().map(|g| (g, min))
 }
 
 /// Builds the row-owned graph and its minimum row threshold.
-pub fn build_owned(
+pub(crate) fn build_owned(
     graph: &Graph,
     min: usize,
     attn: bool,
-    max_unshard: usize,
+    (max_unshard, pairs): (usize, bool),
 ) -> Option<(Graph, usize)> {
     let has_sum = graph.nodes.iter().any(|n| {
         matches!(
@@ -28,9 +28,9 @@ pub fn build_owned(
         return None;
     }
     let out = if attn {
-        tessera_graph::own_rows_attn_with(graph, max_unshard)
+        tessera_graph_passes::own_rows_attn_with(graph, max_unshard, pairs)
     } else {
-        tessera_graph::own_rows(graph)
+        tessera_graph_passes::own_rows(graph)
     };
     out.ok().map(|g| (g, min))
 }
@@ -54,13 +54,33 @@ fn lcm(a: usize, b: usize) -> usize {
 
 /// Rounds launch rows up to rank-aligned buckets above 64.
 pub fn row_bucket_for(n: usize, ranks: usize) -> usize {
-    if ranks <= 1
-        || ranks.is_power_of_two()
-        || ranks > 24
-        || (ranks >> ranks.trailing_zeros()) != 3
-        || n <= 64
-    {
+    if ranks <= 1 || ranks.is_power_of_two() || ranks > 24 || n <= 64 {
         return row_bucket(n);
+    }
+    if (ranks >> ranks.trailing_zeros()) != 3 {
+        let mut s0 = lcm(2, ranks);
+        while s0 * 2 <= 64 {
+            s0 *= 2;
+        }
+        let lim0 = 4 * s0;
+        if n <= lim0 {
+            return n.div_ceil(s0) * s0;
+        }
+        let (s1, lim1) = (2 * s0, 8 * s0);
+        if n <= lim1 {
+            return n.div_ceil(s1) * s1;
+        }
+        let s2 = 4 * s0;
+        let lim2 = tessera_engine_settings::FAST_MAX_ROWS.div_ceil(s2) * s2;
+        if n <= lim2 {
+            return n.div_ceil(s2) * s2;
+        }
+        let s3 = 8 * s0;
+        return n
+            .div_ceil(s3)
+            .checked_next_power_of_two()
+            .and_then(|p| p.checked_mul(s3))
+            .unwrap_or(n);
     }
     let s32 = lcm(32, ranks);
     let lim32 = 256usize.div_ceil(s32) * s32;
@@ -88,7 +108,7 @@ pub fn row_bucket_for(n: usize, ranks: usize) -> usize {
 pub fn bucket_ranks(device: &Device) -> (usize, usize) {
     let r = device.ranks();
     let min_own = device.knobs.rank_thresholds().0;
-    if r <= 1 || r.is_power_of_two() || r > 24 || (r >> r.trailing_zeros()) != 3 || min_own == 0 {
+    if r <= 1 || r.is_power_of_two() || r > 24 || min_own == 0 {
         return (1, 0);
     }
     let w = device.division().0;
@@ -118,6 +138,61 @@ pub fn row_bucket_capped(n: usize, (ranks, floor): (usize, usize), cap: usize) -
         b
     } else {
         row_bucket(n)
+    }
+}
+
+/// Launch row buckets: rank alignment, row cap, one-rank steps.
+#[derive(Clone, Copy, Debug)]
+pub struct Buckets {
+    pub ranks: (usize, usize),
+    pub cap: usize,
+    /// 128-row steps for 257-2048 prompt rows.
+    pub fine: bool,
+}
+
+impl Buckets {
+    /// Legacy buckets without a row cap.
+    pub const PLAIN: Self = Self {
+        ranks: (1, 0),
+        cap: usize::MAX,
+        fine: false,
+    };
+
+    /// Padded launch rows for `n` rows.
+    pub fn rows(&self, n: usize) -> usize {
+        row_bucket_capped(n, self.ranks, self.cap)
+    }
+
+    /// Padded launch rows for `n` prompt rows.
+    pub fn prompt(&self, n: usize) -> usize {
+        let b = self.rows(n);
+        if self.fine && (257..=tessera_engine_settings::FAST_MAX_ROWS).contains(&n) {
+            b.min(n.div_ceil(128) * 128)
+        } else {
+            b
+        }
+    }
+
+    /// Padded rows when `picks` of `n` rows return logits.
+    pub fn fill(&self, n: usize, picks: usize) -> usize {
+        if picks < n {
+            self.prompt(n)
+        } else {
+            self.rows(n)
+        }
+    }
+}
+
+/// Launch row buckets for `device` up to `cap` rows.
+pub fn buckets(device: &Device, cap: usize) -> Buckets {
+    let chip = device.platform.arch.as_str();
+    let t = tessera_lower::module::Target { rows: 0, chip };
+    let def = usize::from(chip == "sm_121");
+    let fine = device.ranks() <= 1 && device.knobs.at("batch", "fine_rows", &t).unwrap_or(def) == 1;
+    Buckets {
+        ranks: bucket_ranks(device),
+        cap,
+        fine,
     }
 }
 

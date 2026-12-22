@@ -1,6 +1,7 @@
 //! On-demand GPU transpose cache for MXFP4 weights.
 
 use crate::device::{Runner, device_buf};
+use crate::{Grid, pause_grid};
 use std::collections::{HashMap, HashSet};
 use tessera_gpukit::Error as GpuError;
 use tessera_gpukit::backend::Backend;
@@ -8,7 +9,6 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_lower::{Plan, Slot};
 use tessera_run::Error;
-use tessera_run::rank::Sum;
 use tessera_steps::mx4_kn::{
     Mx4KnReq, REPACK_ENTRY, REPACK_SRC, REPACK_THREADS, plan_reqs, req_of, spans_overlap,
 };
@@ -111,11 +111,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let src = device_buf::<D>(self.base.held.get(slot)).device_ptr() + slot.start() as u64;
         self.mx4_kn.ptr(src, slot)
     }
-    pub(crate) fn ensure_mx4_kn(
-        &mut self,
-        mut sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<(), Error> {
-        if self.base.budget.is_some() && !self.mx4_kn.reqs.is_empty() {
+    pub(crate) fn ensure_mx4_kn(&mut self, mut sum: Grid<'_>) -> Result<(), Error> {
+        if !self.mx4_kn.reqs.is_empty() {
             let keys = self.active_kn();
             let delta = keys
                 .iter()
@@ -123,20 +120,24 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .map(|k| k.1 as u64)
                 .sum();
             if delta > 0 {
-                if let Some(g) = sum.as_deref_mut() {
-                    g.pause()?;
+                if self.base.budget.is_some() {
+                    // Pause before trim frees idle tap/stash under budget.
+                    pause_grid(&mut sum)?;
+                    sum = None;
+                    self.trim_mx4_kn(&mut sum)?;
                 }
-                self.trim_mx4_kn()?;
                 self.check_var_budget(delta)?;
             }
         }
         let h = &self.base.held;
-        self.mx4_kn.ensure(
+        let res = self.mx4_kn.ensure(
             self.ctx,
             |s| device_buf::<D>(h.get(s)).device_ptr() + s.start() as u64,
             |s| h.get(s).bytes().saturating_sub(s.start()),
-            || sum.as_deref_mut().map_or(Ok(()), |g| g.pause()),
-        )?;
+            || pause_grid(&mut sum),
+        );
+        self.sync_ledger();
+        res?;
         Ok(())
     }
     fn active_kn(&self) -> HashSet<Key> {
@@ -154,21 +155,34 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let active = self.active_kn();
         self.mx4_kn.entries.keys().any(|key| !active.contains(key))
     }
-    pub(crate) fn trim_mx4_kn(&mut self) -> Result<(), Error> {
+    pub(crate) fn trim_mx4_kn(&mut self, sum: &mut Grid<'_>) -> Result<(), Error> {
         if self.mx4_kn.entries.is_empty() {
             return Ok(());
         }
         let active = self.active_kn();
-        self.remove_kn(|key| !active.contains(key))
+        self.remove_kn(|key| !active.contains(key), sum)
     }
-    pub(crate) fn invalidate_mx4_kn(&mut self, span: Option<(u64, usize)>) -> Result<(), Error> {
-        self.remove_kn(|&(s, b, ..)| span.is_none_or(|(base, len)| spans_overlap(s, b, base, len)))
+    pub(crate) fn invalidate_mx4_kn(
+        &mut self,
+        span: Option<(u64, usize)>,
+        sum: &mut Grid<'_>,
+    ) -> Result<(), Error> {
+        self.remove_kn(
+            |&(s, b, ..)| span.is_none_or(|(base, len)| spans_overlap(s, b, base, len)),
+            sum,
+        )
     }
-    fn remove_kn(&mut self, remove: impl Fn(&Key) -> bool) -> Result<(), Error> {
+    fn remove_kn(
+        &mut self,
+        remove: impl Fn(&Key) -> bool,
+        sum: &mut Grid<'_>,
+    ) -> Result<(), Error> {
         if self.mx4_kn.entries.keys().any(&remove) {
+            pause_grid(sum)?;
             self.clear_graphs()?;
             self.finish_ctx()?;
             self.mx4_kn.entries.retain(|k, _| !remove(k));
+            self.sync_ledger();
         }
         Ok(())
     }

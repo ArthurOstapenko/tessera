@@ -7,9 +7,9 @@ publish.workspace = true
 description = "CPU kernels for matmuls: short bodies over a dot primitive"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 

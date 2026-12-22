@@ -548,7 +548,7 @@ pub(crate) fn row_shape(rows: usize, block: bool, warps: u32, lanes: usize) -> S
 pub(crate) fn row_needs(block: bool, warps: u32, lanes: usize) -> Needs {
     if block {
         Needs {
-            lanes,
+            lanes: lanes.into(),
             group_bytes: 4 * warps.max(MAX_WARPS) as usize,
             group_threads: block_threads(warps, lanes) as usize,
             ..Needs::default()

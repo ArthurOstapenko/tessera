@@ -3,18 +3,18 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tessera_engine_settings::Reads;
 use tessera_graph::{Graph, PathSeg};
+use tessera_mem::Reads;
 use tessera_mem::Tensor;
 
-use tessera_codegen::form::{
+use tessera_steps::form::{
     BF16_FORM, F32_FORM, INT4_512_FORM, INT4_FORM, INT4_G32_FORM, Load, NVFP4_FORM, NVFP4_G16_FORM,
     named,
 };
 
 /// A weight in a file's layout.
-pub enum Weight {
-    Floats(Tensor),
+pub enum Weight<T = Tensor> {
+    Floats(T),
     /// One form's bytes, in `Form::pack` layout.
     Packed(&'static dyn Load, Vec<u8>),
     /// One form's bytes, read from their file when loaded.
@@ -28,9 +28,9 @@ pub trait Filed: Send + Sync {
     fn read(&self, into: &mut [u8], reads: Reads) -> std::io::Result<()>;
 }
 
-impl Weight {
+impl<T> Weight<T> {
     /// This weight with a filed one's bytes read in.
-    pub fn held(&self, reads: Reads) -> std::io::Result<Option<Weight>> {
+    pub fn held(&self, reads: Reads) -> std::io::Result<Option<Weight<T>>> {
         let Weight::Filed(form, file) = self else {
             return Ok(None);
         };
@@ -62,6 +62,109 @@ pub enum ActMode {
     Native,
 }
 
+/// Quantized matmul activation preference for trellis kernels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ActDtype {
+    #[default]
+    Auto,
+    Fp16,
+    Fp8,
+    Int8,
+    Fp4,
+}
+
+impl ActDtype {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Ok(Self::Auto),
+            "fp16" | "f16" | "bf16" => Ok(Self::Fp16),
+            "fp8" | "mxfp8" | "mx8" => Ok(Self::Fp8),
+            "int8" | "s8" | "a8" | "q8" => Ok(Self::Int8),
+            "fp4" | "mxfp4" | "mx4" => Ok(Self::Fp4),
+            other => Err(format!(
+                "unknown activation dtype `{other}` (use auto, fp16, fp8, int8, fp4)"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fp16 => "fp16",
+            Self::Fp8 => "fp8",
+            Self::Int8 => "int8",
+            Self::Fp4 => "fp4",
+        }
+    }
+}
+
+/// Global and per-scope (`moe` / `dense`) activation dtype preferences.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct ActDtypes {
+    pub dense: ActDtype,
+    pub moe: ActDtype,
+}
+
+impl ActDtypes {
+    pub fn is_auto(self) -> bool {
+        self.dense == ActDtype::Auto && self.moe == ActDtype::Auto
+    }
+
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut out = Self::default();
+        for part in spec.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                return Err("empty entry in --act-dtype".into());
+            }
+            if let Some((scope, val)) = item.split_once('=') {
+                let d = ActDtype::parse(val)?;
+                match scope.trim().to_ascii_lowercase().as_str() {
+                    "moe" => out.moe = d,
+                    "dense" => out.dense = d,
+                    other => {
+                        return Err(format!(
+                            "unknown --act-dtype scope `{other}` (use moe or dense)"
+                        ));
+                    }
+                }
+            } else {
+                let d = ActDtype::parse(item)?;
+                out.dense = d;
+                out.moe = d;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn overlay(self, over: Self) -> Self {
+        Self {
+            dense: if over.dense != ActDtype::Auto {
+                over.dense
+            } else {
+                self.dense
+            },
+            moe: if over.moe != ActDtype::Auto {
+                over.moe
+            } else {
+                self.moe
+            },
+        }
+    }
+
+    pub fn format_spec(self) -> String {
+        if self.dense == self.moe {
+            self.dense.name().into()
+        } else if self.dense == ActDtype::Auto {
+            format!("moe={}", self.moe.name())
+        } else if self.moe == ActDtype::Auto {
+            format!("dense={}", self.dense.name())
+        } else {
+            format!("dense={},moe={}", self.dense.name(), self.moe.name())
+        }
+    }
+}
+
 /// The form of weights, activations, kept rows and outputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pins {
@@ -71,6 +174,8 @@ pub struct Pins {
     pub activations: &'static dyn Load,
     /// How default float activations resolve on a device.
     pub act_mode: ActMode,
+    /// Quantized matmul activation preferences (`dense` and `moe`).
+    pub act_dtypes: ActDtypes,
     /// The form of kept rows (KV cache).
     pub kept: &'static dyn Load,
     /// How default kept rows resolve on a device.
@@ -83,8 +188,12 @@ pub struct Pins {
     pub named: Vec<(String, &'static dyn Load)>,
     /// Forms for some regions. The last match wins.
     pub spots: Vec<Spot>,
+    /// Checkpoint input scale for each calibrated matrix, by graph path.
+    pub input_scales: Arc<BTreeMap<String, f32>>,
     /// Per-expert widths for mixed trellis weights.
     pub mixed: BTreeMap<String, Vec<u32>>,
+    /// Per-weight `[out, in]` share alignment requirements, by graph path.
+    pub share_align: Arc<BTreeMap<String, [usize; 2]>>,
 }
 
 /// Forms for the nodes whose region label fits `at`.
@@ -109,13 +218,16 @@ impl Pins {
             weights,
             activations: F32_FORM,
             act_mode: ActMode::Default,
+            act_dtypes: ActDtypes::default(),
             kept: F32_FORM,
             kept_mode: ActMode::Default,
             outputs: F32_FORM,
             sites: BTreeMap::new(),
             named: Vec::new(),
             spots: Vec::new(),
+            input_scales: Arc::default(),
             mixed: BTreeMap::new(),
+            share_align: Arc::default(),
         }
     }
 
@@ -149,8 +261,28 @@ impl Pins {
     /// Whether a weight of `g` shares a part as bytes.
     pub fn shares(&self, g: &Graph) -> impl Fn(u32, &[usize], usize, usize) -> bool {
         move |w, shape, axis, count| {
-            let form = self.form(&g.weights[w as usize].path);
-            form.screen().is_none() && form.shares(shape, axis, count)
+            let path = &g.weights[w as usize].path;
+            let form = self.form(path);
+            let ok = if form.screen().is_some() {
+                shape.len() == 2 && axis == 0 && form.shares(shape, axis, count)
+            } else {
+                form.shares(shape, axis, count)
+            };
+            if !ok {
+                return false;
+            }
+            if self.share_align.is_empty() {
+                return true;
+            }
+            let Some(&[out_a, in_a]) = self.share_align.get(&PathSeg::dotted(path)) else {
+                return true;
+            };
+            let step = match (shape.len(), axis) {
+                (2, 0) | (3, 1) => out_a,
+                (2, 1) | (3, 2) => in_a,
+                _ => 1,
+            };
+            step == 1 || (step > 1 && count.is_multiple_of(step))
         }
     }
 
@@ -224,7 +356,14 @@ impl Pins {
         for (site, form) in over.sites {
             self = self.site(site, form);
         }
+        self.act_dtypes = self.act_dtypes.overlay(over.act_dtypes);
         self.spots.extend(over.spots);
+        self
+    }
+
+    /// Sets quantized matmul activation preferences (`dense` and `moe`).
+    pub fn with_act_dtypes(mut self, act_dtypes: ActDtypes) -> Self {
+        self.act_dtypes = self.act_dtypes.overlay(act_dtypes);
         self
     }
 
@@ -266,7 +405,9 @@ impl Pins {
             sites: self.sites.clone(),
             named: self.named.clone(),
             spots: Vec::new(),
+            input_scales: self.input_scales.clone(),
             mixed: self.mixed.clone(),
+            share_align: self.share_align.clone(),
             ..*self
         };
         for s in self.spots.iter().filter(|s| in_scope(&s.at, label)) {
@@ -355,6 +496,8 @@ struct PinNames {
     sites: BTreeMap<Site, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     named: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    act_dtypes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spots: Vec<SpotNames>,
 }
@@ -391,6 +534,7 @@ impl Serialize for Pins {
             outputs: self.outputs.name().into(),
             sites: site_map(&self.sites),
             named: self.named.iter().map(named).collect(),
+            act_dtypes: (!self.act_dtypes.is_auto()).then(|| self.act_dtypes.format_spec()),
             spots: self
                 .spots
                 .iter()
@@ -445,6 +589,9 @@ impl<'de> Deserialize<'de> for Pins {
             } else {
                 pins.kept(kept(kv)?)
             };
+        }
+        if let Some(spec) = text.act_dtypes.as_deref() {
+            pins = pins.with_act_dtypes(ActDtypes::parse(spec).map_err(err)?);
         }
         for (site, name) in text.sites {
             pins = pins.site(site, store(&name)?);

@@ -1,5 +1,6 @@
 //! End-to-end MLA+DSA and KFly lattice tree-verify speculative parity tests.
 
+use super::helpers::open_tp_dflash_block;
 use super::ranks;
 use crate::testing::{open_drafter, open_tp_dflash, spec_events, target_spec};
 use tessera_engine::comm::Sockets;
@@ -9,7 +10,7 @@ use tessera_engine_hooks::{Hooks, Pick, TapsBuf, VerifyOut};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_lower::{Pins, Settings, form::F32_FORM, kept};
-use tessera_models::{dflash, glm53f, mla};
+use tessera_models::{bailing, dflash, glm53f, mistral5, mla};
 use tessera_run_device::testing::runs;
 use tessera_speculate::{Drafter, Speculate};
 use tessera_testkit::{Noise, weights};
@@ -43,6 +44,15 @@ fn run_sp(
     (b, g, cap): (usize, bool, usize),
     r: Request,
 ) -> (Vec<u32>, Vec<f32>, usize) {
+    run_sp_mode(p, (ctx, kept, s), (b, g, cap, true), r)
+}
+
+fn run_sp_mode(
+    p: Pair<'_>,
+    (ctx, kept, s): (usize, &'static dyn kept::Layout, &Settings),
+    (b, g, cap, causal): (usize, bool, usize, bool),
+    r: Request,
+) -> (Vec<u32>, Vec<f32>, usize) {
     let rec = Recipe {
         pins: Pins::all(F32_FORM),
         kept,
@@ -52,7 +62,9 @@ fn run_sp(
         open_engine(p.0, p.1, ctx, &rec, s),
         open_drafter(p.2, p.3, ctx, 4, 0, s),
     );
-    d.set_causal(true);
+    if causal {
+        d.set_causal(true);
+    }
     assert!(t.has_tree_verify() && d.has_lattice());
     let mut sp = Speculate::new(&mut t, &mut d)
         .unwrap()
@@ -344,12 +356,12 @@ fn assert_decode_parity(eng: &mut Engine, reference: &mut Engine, start: u32, to
     }
 }
 
-fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt: &[u32]) {
-    let mut cfg = glm53f::Config::glm53f_small();
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 32);
-    (cfg.stack.taps, cfg.tree_verify) = (vec![1, 2], true);
-    let g = glm53f::stepper::<glm53f::Plain>(&cfg);
-    let (w, ctx) = (weights(&g, &mut Noise(37)), 32usize);
+fn stateful_layout(
+    (g, w, ctx, tw): (&Graph, &[Tensor], usize, usize),
+    settings: &Settings,
+    layout: &'static dyn kept::Layout,
+    prompt: &[u32],
+) {
     let recipe = Recipe {
         kept: layout,
         pins: Pins::all(F32_FORM),
@@ -362,20 +374,19 @@ fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt:
         accept: &[0, 1, 4, 6],
     };
     let base = prompt.len() as u32;
-    let mut eng = open_engine(&g, &w, ctx, &recipe, settings);
+    let mut eng = open_engine(g, w, ctx, &recipe, settings);
     assert!(Hooks::has_tree_verify(&eng));
     eng.fill(&rows_at(prompt, 0)).unwrap();
     let (out, taps) = round1.step(&mut eng, base, Pick::Host, true);
     let VerifyOut::Logits(tl, vocab) = out else {
         panic!("expected host logits");
     };
-    let tw = cfg.stack.hidden as usize * cfg.stack.taps.len();
     let tt = taps.unwrap().into_host(eng.runner(), tw).unwrap();
     let branches: [&[usize]; 3] = [round1.accept, &[0, 1, 3], &[0, 2, 5]];
     let mut ref_a = None;
     for (bi, &path) in branches.iter().enumerate() {
         let bt: Vec<u32> = path.iter().map(|&i| round1.tokens[i]).collect();
-        let (re, rl, rt) = linear_ref((&g, &w, ctx), (&recipe, settings), (prompt, &bt), tw);
+        let (re, rl, rt) = linear_ref((g, w, ctx), (&recipe, settings), (prompt, &bt), tw);
         for (d, &node) in path.iter().enumerate() {
             let le = max_diff(&tl[node * vocab..(node + 1) * vocab], &rl[d]);
             let te = max_diff(&tt[node * tw..(node + 1) * tw], &rt[d]);
@@ -385,7 +396,7 @@ fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt:
             ref_a = Some(re);
         }
     }
-    let mut top = open_engine(&g, &w, ctx, &recipe, settings);
+    let mut top = open_engine(g, w, ctx, &recipe, settings);
     top.fill(&rows_at(prompt, 0)).unwrap();
     let VerifyOut::Ids(tids) = round1.step(&mut top, base, Pick::Top, false).0 else {
         panic!("expected greedy ids");
@@ -417,11 +428,20 @@ fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt:
     assert_decode_parity(&mut eng, &mut ref_a, b2 + 3, &[6, 11]);
 }
 
+fn glm53f_layout(settings: &Settings, layout: &'static dyn kept::Layout, prompt: &[u32]) {
+    let mut cfg = glm53f::Config::glm53f_small();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 32);
+    (cfg.stack.taps, cfg.tree_verify) = (vec![1, 2], true);
+    let g = glm53f::stepper::<glm53f::Plain>(&cfg);
+    let w = weights(&g, &mut Noise(37));
+    let tw = cfg.stack.hidden as usize * cfg.stack.taps.len();
+    stateful_layout((&g, &w, 32, tw), settings, layout, prompt);
+}
+
 fn glm53f_shards() {
     use tessera_engine::split_batch;
-    use tessera_graph::{
-        EntryKind, MoeShard, Parts, Role, own_rows, own_rows_attn, shard_mode, trim, verify,
-    };
+    use tessera_graph::{EntryKind, Parts, Role, trim, verify};
+    use tessera_graph_passes::{MoeShard, own_rows, own_rows_attn, shard_mode};
     let (parts, all) = (Parts::even(2), |_: u32, _: &[usize], _: usize, _: usize| {
         true
     });
@@ -463,6 +483,146 @@ pub fn run_glm53f_tree() {
         glm53f_layout(&settings, kept::DENSE, &sparse);
         glm53f_layout(&settings, &kept::PAGED16, &sparse);
     }
+}
+
+fn check_stateful_dflash(
+    pair: Pair<'_>,
+    (ctx, tap_w, causal): (usize, usize, bool),
+    prompts: &[&[u32]],
+    n_tok: (usize, usize),
+) {
+    let pr = prompts[0];
+    let sreq = |n| {
+        let mut r = req(pr, n);
+        r.sampling = Sampling {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 8,
+            min_p: 0.02,
+            seed: Some(42),
+            ..Sampling::default()
+        };
+        r.logprobs = Some(2);
+        r
+    };
+    let ok = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 5e-4)
+    };
+    for s in runs() {
+        for layout in [kept::DENSE as &dyn kept::Layout, &kept::PAGED16] {
+            for p in prompts {
+                stateful_layout((pair.0, pair.1, ctx, tap_w), &s, layout, p);
+            }
+            let env = (ctx, layout, &s);
+            let (gl, _, _) = run_sp_mode(pair, env, (0, false, 0, causal), req(pr, n_tok.0));
+            let win = tessera_engine::SpecStats::metrics_window();
+            let (gt, _, gd) = run_sp_mode(pair, env, (12, false, 0, causal), req(pr, n_tok.0));
+            let m = win.finish();
+            assert!(
+                gd > 0
+                    && gt == gl
+                    && m["tessera:spec_tree_nodes_total"] > 0
+                    && m["tessera:spec_draft_us_total"] > 0
+                    && m["tessera:spec_verify_us_total"] > 0
+            );
+            let (cl, clp, _) = run_sp_mode(pair, env, (0, true, 500, causal), sreq(n_tok.1));
+            let (ct, ctp, cd) = run_sp_mode(pair, env, (12, true, 500, causal), sreq(n_tok.1));
+            assert!(cd > 0 && ct == cl && ok(&ctp, &clp));
+        }
+    }
+}
+
+/// Verifies Mistral-5 GDP tree-verify, compaction, and Tree-DFlash2 parity.
+pub fn run_mistral5_tree() {
+    let ctx = 48usize;
+    let mut cfg = mistral5::Config::mistral5_small();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, ctx as u64);
+    (cfg.stack.taps, cfg.tree_verify) = (vec![1, 4], true);
+    let tg = mistral5::stepper::<mistral5::Moe>(&cfg);
+    let tw = weights(&tg, &mut Noise(53));
+    let tap_w = cfg.stack.hidden as usize * cfg.stack.taps.len();
+    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, 2, false);
+    let mut dc = dflash::Config::toy(&spec, 4, 0, 1, ctx as u64);
+    dc.selector = Some(dflash::SelectorConfig {
+        rank: 8,
+        top_k: 4,
+        svd_rank: None,
+    });
+    let dg = dflash::stepper::<Norm>(&dc);
+    let dw = weights(&dg, &mut Noise(59));
+    let dense = [3u32, 9, 4, 11, 2, 7];
+    let sparse = [3u32, 9, 4, 11, 2, 7, 1, 8, 5, 12];
+    check_stateful_dflash(
+        (&tg, &tw, &dg, &dw),
+        (ctx, tap_w, false),
+        &[&dense, &sparse],
+        (12, 10),
+    );
+}
+
+/// Verifies Bailing KDA+MLA tree-verify parity, compaction, and TP=2 DFlash2.
+pub fn run_bailing_tree() {
+    let ctx = 48usize;
+    let mut cfg = bailing::Config::small();
+    (cfg.base.stack.max_seqs, cfg.base.stack.max_context) = (1, ctx as u64);
+    (cfg.base.stack.taps, cfg.base.tree_verify) = (vec![1, 2], true);
+    let tg = bailing::stepper::<bailing::Moe>(&cfg);
+    let tw = weights(&tg, &mut Noise(59));
+    let tap_w = cfg.base.stack.hidden as usize * cfg.base.stack.taps.len();
+    let spec = target_spec(cfg.base.stack.vocab, cfg.base.stack.hidden, 2, false);
+    let mk_d = |block, causal| {
+        let mut dc = dflash::Config::toy(&spec, block, 0, 1, ctx as u64);
+        dc.causal = causal;
+        dc.conv = Some(dflash::ConvConfig {
+            taps: 2,
+            group_size: 4,
+        });
+        dc.selector = Some(dflash::SelectorConfig {
+            rank: 8,
+            top_k: 4,
+            svd_rank: None,
+        });
+        let dg = dflash::stepper::<Norm>(&dc);
+        let dw = weights(&dg, &mut Noise(67));
+        (dg, dw)
+    };
+    let pr = [3u32, 9, 4, 11, 2, 7];
+    let (dg, dw) = mk_d(4, true);
+    check_stateful_dflash((&tg, &tw, &dg, &dw), (ctx, tap_w, true), &[&pr], (10, 8));
+    // TP=2 non-causal block-8 DFlash2 parity.
+    let (dg8, _) = mk_d(8, false);
+    let s = host_settings();
+    let open = |_, sum: Sockets, ctl| {
+        open_tp_dflash_block(
+            (&tg, 59),
+            (&dg8, 67),
+            ctx,
+            8,
+            false,
+            &s,
+            (Box::new(sum), ctl),
+        )
+    };
+    let follow =
+        |(te, dr): &mut (Engine, Drafter)| Speculate::new(te, dr).unwrap().follow().unwrap();
+    let run_tp = |budget: usize| {
+        let lead = |(te, dr): &mut (Engine, Drafter)| {
+            let win = tessera_engine::SpecStats::metrics_window();
+            let mut sp = Speculate::new(te, dr)
+                .unwrap()
+                .with_knobs(knob(budget, false, 0));
+            let out = spec_events(|e| sp.generate(req(&pr, 8), e));
+            if budget > 0 {
+                assert!(win.finish()["tessera:spec_tree_nodes_total"] > 0);
+            }
+            te.dismiss().unwrap();
+            out
+        };
+        ranks(open, lead, follow).0
+    };
+    let base = collect_ids(&run_tp(0).0);
+    let (evs, st) = run_tp(12);
+    assert!(st.drafted > 0 && collect_ids(&evs) == base);
 }
 
 fn run_linear(
@@ -566,9 +726,8 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
 
 pub fn mla_tree_shards() {
     use tessera_engine::split_batch;
-    use tessera_graph::{
-        EntryKind, MoeShard, Parts, Role, own_rows, own_rows_attn, shard_mode, trim, verify,
-    };
+    use tessera_graph::{EntryKind, Parts, Role, trim, verify};
+    use tessera_graph_passes::{MoeShard, own_rows, own_rows_attn, shard_mode};
     let (parts, all) = (Parts::even(2), |_: u32, _: &[usize], _: usize, _: usize| {
         true
     });

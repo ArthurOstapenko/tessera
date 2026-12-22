@@ -100,7 +100,7 @@ fn grid(
     settings: &Settings,
 ) -> Result<Box<dyn tessera_engine::Grid>, Box<dyn Error>> {
     let (rank, ranks) = (args.rank, args.ranks as u32);
-    let regions = whole::regions(ranks);
+    let regions = tessera_p2p_ce::sums::regions(ranks);
     let gpu = settings.gpu();
     match (&args.shm, &args.fabric) {
         (Some(path), _) => {

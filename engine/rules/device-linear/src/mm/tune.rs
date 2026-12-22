@@ -1,12 +1,12 @@
 use super::MmKind;
 use crate::epi::SplitK;
 use tessera_linear::io::pick_divisor;
-use tessera_lower::Knobs;
 use tessera_lower::module::Target;
+use tessera_lower::{Compute, Knobs};
 
 macro_rules! sk_knobs {
     ($kernel:literal as $name:ident $(, $extra:ident)*) => {
-        tessera_kernel_registry::knob_table! {
+        tessera_lower::knob_table! {
             kernel $kernel as $name;
             splits, knob 1..=16, unset;
             min_blocks, knob 1..=16, unset;
@@ -17,12 +17,19 @@ macro_rules! sk_knobs {
 }
 pub(super) use sk_knobs;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_mm_bf16" as Bf16Tune;
     split_groups = 144, knob 0..=2048;
     bf16_split_groups, knob 0..=2048, unset;
     bf16_split_groups = 24, chip "sm_121";
+    bf16_split_groups = 36, rows 17..=32, chip "sm_121";
+    split_max_rows = 16, knob 1..=64;
+    split_max_rows = 48, chip "sm_121";
+    odd_max_n = u32::MAX as usize, knob 0..=(u32::MAX as u64);
+    odd_max_n = 2064, rows 17..=32, chip "sm_121";
+    odd_max_n = 256, rows 33..=64, chip "sm_121";
     target_groups = 320, knob 1..=2048;
+    target_groups = 96, chip "sm_121";
     min_blocks, knob 1..=16, unset;
     ks2_min_blocks, knob 1..=16, unset;
     bf64_min_blocks, knob 1..=3, unset;
@@ -34,15 +41,17 @@ tessera_kernel_registry::knob_table! {
     bf128x128_min_n = 384, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_mm_bf16_sk" as Bf16SkTune;
-    splits, knob 1..=16, unset;
+    splits, knob 1..=32, unset;
+    bf64_narrow_splits = 8, knob 1..=32;
+    bf64_narrow_splits = 16, chip "sm_121";
     min_blocks, knob 1..=16, unset;
     bf64_min_blocks, knob 1..=3, unset;
     reduce_min_blocks, knob 1..=16, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_mm_mxfp8" as Mxfp8Tune;
     wide_rows = 8, knob 1..=8;
     tall_rows = 32, knob 1..=32;
@@ -64,7 +73,7 @@ sk_knobs!(
     tall_min_blocks
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_mm_int4" as Int4Tune;
     wide_rows = 8, knob 1..=8;
     tall_rows = 16, knob 1..=64;
@@ -74,7 +83,7 @@ tessera_kernel_registry::knob_table! {
     evict, knob 0..=1, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_mm_int4_sk" as Int4SkTune;
     splits, knob 1..=16, unset;
     min_blocks, knob 1..=8, unset;
@@ -83,7 +92,7 @@ tessera_kernel_registry::knob_table! {
     reduce_min_blocks, knob 1..=16, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_mm_f32" as F32Tune;
     min_blocks, knob 1..=16, unset;
 }
@@ -148,6 +157,13 @@ impl MmKind {
             Int4TallSplit => Int4SkTune::at(knobs, target).tall_min_blocks(),
         }
         .map(|v| v as u32)
+    }
+
+    /// The bf16 tiles round f32 `x` in one pass.
+    pub(super) fn takes_x(self, x16: bool, compute: Compute) -> bool {
+        use MmKind::*;
+        let rounds = matches!(self, Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big);
+        x16 || !rounds || compute == Compute::Bf16
     }
 
     pub(super) fn evict(self, knobs: &Knobs, target: Target) -> Option<u32> {

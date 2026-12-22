@@ -1,6 +1,6 @@
 //! Native Mistral 5 headless MTP drafter step graphs.
 
-use super::parts::{LatentMoe, MistralExperts, MistralIndexer, SparseMqa};
+use super::parts::{LatentMoe, MistralExperts, MistralIndexer, MqaStep, SparseMqa};
 use super::{BlockSpec, Config, FfnKind, INDEX_DIM, MixerKind, Routed};
 use tessera_models_core::shared::{Steps, base_step_ports, part, port, rows};
 use tessera_trace::DimName::*;
@@ -21,6 +21,7 @@ pub fn mtp_config(target: &Config) -> Config {
         has_indexer: true,
         mixer_sub: 0,
         ffn_sub: Some(0),
+        routed_ffn: None,
     }];
     c
 }
@@ -63,7 +64,7 @@ impl<E: MistralExperts> MtpBody<E> {
         let has_indexer = c.blocks.first().is_none_or(|b| b.has_indexer);
         let indexer = has_indexer.then(|| part(m, &mut root, "indexer", &[]));
         let ffn_norm = part(m, &mut root, "ffn_norm", &[Hidden.into()]);
-        let moe = part(m, &mut root, "moe", &[]);
+        let moe = part(m, &mut root, "moe", &[Ffn.into()]);
         let norm = part(m, &mut root, "norm", &[Hidden.into()]);
         Self {
             enorm,
@@ -126,7 +127,12 @@ fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let x_attn = x.rms_norm(&w.attn_norm, c.eps);
             let x_short = w.shortcut_norm.as_ref().map(|n| x.rms_norm(n, c.eps));
             let [y_attn] = m.composite(Composite::Attention, || {
-                let st = (&slots, &kv, idx_kept.as_ref());
+                let st = MqaStep {
+                    slots: &slots,
+                    kv: &kv,
+                    index: idx_kept.as_ref(),
+                    tree_meta: None,
+                };
                 [w.mqa.apply(
                     &m,
                     c,

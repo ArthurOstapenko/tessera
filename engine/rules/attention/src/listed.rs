@@ -3,6 +3,7 @@
 mod passes;
 mod split;
 
+pub use crate::flash::sunk;
 use split::{load_tiered4, load_tiered4_inline};
 
 use tessera_codegen::kept::{self, Dense, Layout};
@@ -19,7 +20,7 @@ const WIDE: u32 = 4;
 /// SIMD groups sharing one query row and head.
 const WARPS: u32 = 8;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "listed_fused";
     warps = WARPS as usize, knob 1..=32;
     reg_slots = MAX_SLOTS, knob 4..=MAX_SLOTS as u64;
@@ -506,7 +507,7 @@ fn attend_source(k: &ListedAttend) -> Source {
 fn attend_needs(k: &ListedAttend) -> Needs {
     let warps = k.1 as usize;
     Needs {
-        lanes: k.3,
+        lanes: k.3.into(),
         group_bytes: 4 * (warps * (k.0.width + 2)),
         group_threads: warps * k.3,
         lacks: split::lacks(k.2),

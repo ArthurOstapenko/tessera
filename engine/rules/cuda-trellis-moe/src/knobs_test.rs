@@ -22,7 +22,7 @@ fn chip_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[impl AsRef<str>])
 fn scoped_moe_knobs() {
     let g = linear(&[Dim::bounded(Rows, 64)], 128, 128);
     for (chip, rpe, sw, fsk, fsk_wide, dec) in [
-        ("sm_120", 8, 0, 0, 4, (32, 2, 2)),
+        ("sm_120", 1, 0, 0, 4, (32, 2, 2)),
         ("sm_121", 2, 1, 8, 6, (32, 2, 2)),
         ("sm_90", 0, 0, 0, 0, (8, 0, 4)),
     ] {
@@ -38,7 +38,13 @@ fn scoped_moe_knobs() {
         assert_eq!(dec_rows, dec, "{chip}");
         if chip == "sm_121" {
             let rpe = (pf.bm16_max_rpe(), pf.bm32_max_rpe(), pf.fuse_wide_max_rpe());
-            assert_eq!(rpe, (3, 6, 6));
+            assert_eq!(rpe, (11, 28, 24));
+            let dn = (
+                pf.single_ob_max_k(),
+                pf.single_ob_max_mb(),
+                pf.swizzle_wide_mb(),
+            );
+            assert_eq!(dn, (1536, 12, 10));
         }
     }
     for (ovr, want) in [
@@ -95,7 +101,7 @@ fn book_entries() {
     };
     let chk_pf = |book: u32, k2: u32, mx8: bool, tag: &str, want_k: Option<usize>| {
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
-            let p = pf_pick(slot, &[(k2, book); 3], mx8, 64);
+            let p = pf_pick(slot, &[(k2, book); 3], mx8, 64, false);
             let want = format!("{pfx}_{tag}");
             chk_prune(p, &want, (push_pf_prune, "PF"), [book, k2], want_k);
         }
@@ -120,7 +126,7 @@ fn book_entries() {
         chk_pf(5, k2, true, &format!("{tag}_mul1f"), wk);
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
             let want = format!("{pfx}_{pk2}");
-            assert_eq!(pf_pick(slot, &[(k2, 5); 3], false, 64).entry, want);
+            assert_eq!(pf_pick(slot, &[(k2, 5); 3], false, 64, false).entry, want);
         }
     }
     for (codes, want) in [

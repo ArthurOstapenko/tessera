@@ -6,14 +6,13 @@ use crate::run::{Base, Run, line};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
-use tessera_codegen::Precision;
-use tessera_codegen::ir::{Body, Param, Ty};
-use tessera_engine_settings::Memory;
+use tessera_engine_settings::Settings;
 use tessera_gpukit::{Limits, Platform};
-use tessera_host::exec::{self, ArgVal, Grid};
-use tessera_host::lockstep::THREADS;
 use tessera_jit::batch::run_groups;
-use tessera_jit::{Buf, Ctx, Entry};
+use tessera_jit::exec::{self, ArgVal, Grid};
+use tessera_jit::{Buf, Ctx, Entry, THREADS};
+use tessera_lower::Precision;
+use tessera_lower::ir::{Body, Param, Ty};
 use tessera_lower::{Arg, Extent, Launch, Plan, Shape, Source};
 use tessera_mem::{Buffer, Host};
 
@@ -100,13 +99,15 @@ pub(crate) fn decode_launch(
 impl Runner {
     pub fn new(
         plan: Plan,
-        lanes: usize,
+        settings: &Settings,
         precision: Precision,
-        memory: Memory,
         compiles: bool,
     ) -> Result<Self, Error> {
+        let lanes = settings.host_lanes;
+        let mut base = Base::for_settings(settings, &Platform::host(Limits::host(lanes)));
+        base.set_device_reserve(settings, 0);
         let mut runner = Self {
-            base: Base::new(memory, &Platform::host(Limits::host(lanes))),
+            base,
             bodies: Vec::new(),
             compiled: Vec::new(),
             known: HashMap::new(),
@@ -176,59 +177,21 @@ impl Runner {
             .held
             .total()
             .saturating_add(self.stash.len() as u64);
-        let planned = held.saturating_add(delta);
-        match self.base.budget {
-            Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
-            _ => Ok(()),
-        }
+        self.base.try_reserve(held.saturating_add(delta))
     }
 
-    /// Checks spans against plan and held sizes. Returns their bytes.
-    fn check_spans(&self, spans: &[(u32, usize, usize)]) -> Result<usize, Error> {
-        let total = crate::slice::validate_spans(&self.base.plan.buffers, spans)?;
-        let caps: Vec<usize> = self.base.held.bound().map(|b| b.bytes()).collect();
-        crate::slice::validate_spans(&caps, spans)?;
-        Ok(total)
-    }
-}
-
-fn host_buf(zone: u32, bytes: usize, _: Holds) -> Result<Buffer, Error> {
-    Ok(Buffer::new(zone, Host::new(bytes)))
-}
-
-/// Host buffers inside the budget left after `base`'s held bytes.
-fn budgeted(base: &Base) -> impl FnMut(u32, usize, Holds) -> Result<Buffer, Error> + use<> {
-    let budget = base.budget();
-    let mut used = base
-        .held
-        .total()
-        .saturating_add(base.beside)
-        .saturating_add(base.stage);
-    move |zone, bytes, h| {
-        let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
-        let buf = host_buf(zone, bytes, h)?;
-        used = next;
-        Ok(buf)
-    }
-}
-
-impl Run for Runner {
-    fn base(&self) -> &Base {
-        &self.base
+    fn sync_ledger(&self) {
+        self.base.sync_ledger(self.stash.len() as u64);
     }
 
-    fn base_mut(&mut self) -> &mut Base {
-        &mut self.base
-    }
-
-    fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
+    fn replan_inner(&mut self, plan: &Plan) -> Result<(), Error> {
         let split = self.base.held.split_var_weights(plan, false);
         let plan = self.base.held.reuse_weights(split.as_ref(), |_, _| None);
         let plan = plan.as_ref();
         let plan_bytes = self.base.held.plan_bytes(plan, |_, _| None);
         if self
             .base
-            .budget
+            .avail_budget()
             .is_some_and(|l| plan_bytes + self.stash.len() as u64 > l)
         {
             self.clear_stash();
@@ -239,7 +202,7 @@ impl Run for Runner {
             && (plan.id == 0 || plan.id != self.base.plan.id)
             && self
                 .base
-                .budget
+                .avail_budget()
                 .is_some_and(|l| plan_bytes > l && plan_bytes - drop_saves <= l)
         {
             let mut retired = Vec::new();
@@ -253,11 +216,14 @@ impl Run for Runner {
         if !fresh {
             return Ok(());
         }
+        let need = self.base.held.plan_bytes(plan, |_, _| None);
+        self.base
+            .try_reserve(need.saturating_add(self.stash.len() as u64))?;
         self.base.held.bind(plan, host_buf)?;
         if !self.stash.is_empty()
             && self
                 .base
-                .budget()
+                .avail_budget()
                 .is_some_and(|l| self.base.held.total() + self.stash.len() as u64 > l)
         {
             self.clear_stash();
@@ -283,6 +249,51 @@ impl Run for Runner {
         Ok(())
     }
 
+    /// Checks spans against plan and held sizes. Returns their bytes.
+    fn check_spans(&self, spans: &[(u32, usize, usize)]) -> Result<usize, Error> {
+        let total = crate::slice::validate_spans(&self.base.plan.buffers, spans)?;
+        let caps: Vec<usize> = self.base.held.bound().map(|b| b.bytes()).collect();
+        crate::slice::validate_spans(&caps, spans)?;
+        Ok(total)
+    }
+}
+
+fn host_buf(zone: u32, bytes: usize, _: Holds) -> Result<Buffer, Error> {
+    Ok(Buffer::new(zone, Host::new(bytes)))
+}
+
+/// Host buffers inside the budget left after `base`'s held bytes.
+fn budgeted(base: &Base) -> impl FnMut(u32, usize, Holds) -> Result<Buffer, Error> + use<> {
+    let budget = base.budget();
+    let mut used = base
+        .held
+        .total()
+        .saturating_add(base.beside)
+        .saturating_add(base.stage)
+        .saturating_add(base.peer_charge());
+    move |zone, bytes, h| {
+        let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
+        let buf = host_buf(zone, bytes, h)?;
+        used = next;
+        Ok(buf)
+    }
+}
+
+impl Run for Runner {
+    fn base(&self) -> &Base {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut Base {
+        &mut self.base
+    }
+
+    fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
+        let res = self.replan_inner(plan);
+        self.sync_ledger();
+        res
+    }
+
     fn upload_weight(
         &mut self,
         weight: u32,
@@ -295,6 +306,7 @@ impl Run for Runner {
             let need = bytes.len().max(4);
             if self.base.held.upload_var_in_place(weight, slot, bytes)? {
                 self.base.set_plan_buf(slot.buffer, need);
+                self.sync_ledger();
                 return Ok(());
             }
             let cur = self.base.held.get(slot).bytes();
@@ -306,11 +318,16 @@ impl Run for Runner {
             self.check_growth(delta)?;
             let zone = self.base.plan.zone(slot.buffer);
             let buf = Buffer::new(zone, Host::new(need));
-            self.base
+            let res = self
+                .base
                 .held
-                .replace_var_weight(weight, slot, buf, bytes)?;
-            self.base.set_plan_buf(slot.buffer, need);
-            return Ok(());
+                .replace_var_weight(weight, slot, buf, bytes)
+                .map(|_| ());
+            if res.is_ok() {
+                self.base.set_plan_buf(slot.buffer, need);
+            }
+            self.sync_ledger();
+            return res;
         }
         self.base.held.upload(slot, bytes)
     }
@@ -328,19 +345,24 @@ impl Run for Runner {
             let need = bytes.len().max(4);
             let delta = self.base.held.var_delta(weight, slot_bytes, need);
             self.check_growth(delta)?;
-            self.base
+            let res = self
+                .base
                 .held
                 .replace_var_places(weight, slot_bytes, bytes, |zone, len| {
                     Ok(Buffer::new(zone, Host::new(len)))
-                })?;
-            self.base.sync_var_plan(weight, slot_bytes, need);
-            return Ok(());
+                })
+                .map(|_| ());
+            if res.is_ok() {
+                self.base.sync_var_plan(weight, slot_bytes, need);
+            }
+            self.sync_ledger();
+            return res;
         }
         self.base.held.upload_held(weight, part, slot_bytes, bytes)
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.base.validate_stage(plan)?;
+        self.base.reserve_stage(plan, self.stash.len() as u64)?;
         if !self.base.held.weights_loaded() {
             let mut dropped = Vec::new();
             self.base.held.release_subset_weights(plan, &mut dropped);
@@ -441,8 +463,8 @@ impl Run for Runner {
         let used = plan_bytes.max(self.base.held.total());
         if self
             .base
-            .budget
-            .is_some_and(|l| used.saturating_add(total as u64) > l)
+            .try_reserve(used.saturating_add(total as u64))
+            .is_err()
         {
             self.clear_stash();
             return Ok(None);
@@ -457,6 +479,7 @@ impl Run for Runner {
         let tok = crate::slice::next_stash_token();
         self.stash = next;
         self.stash_token = Some(tok);
+        self.sync_ledger();
         Ok(Some(tok))
     }
 
@@ -482,6 +505,7 @@ impl Run for Runner {
     fn clear_stash(&mut self) {
         self.stash_token = None;
         self.stash = Vec::new();
+        self.base.sync_ledger(0);
     }
 }
 

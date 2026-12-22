@@ -1,14 +1,17 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
 use super::moe_decode::{
-    DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_FIXED_MIX, DEC_GATE_CLAMP,
-    DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX,
-    DEC_OUT_BF16, DEC_PLAIN_RELU2, DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP,
-    DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
-    DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes,
+    DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_DSU_SHIFT, DEC_DSV_SHIFT,
+    DEC_FIXED_MIX, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_GSU_SHIFT, DEC_GSV_SHIFT,
+    DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
+    DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16,
+    DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
+    DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes, fused_gu_pick,
 };
-use super::{BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis};
-use tessera_linear::trellis_form::global_experts;
+use super::{
+    BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode,
+};
+use tessera_device::trellis_form::{exp_active_tiles, global_experts};
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
 
@@ -26,11 +29,17 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     let plain = dc.mix.is_none();
     let bit = |on: bool, f: u32| if on { f } else { 0 };
     let compact_one = tune.compact_one() != 0;
+    let sm = |t: T, shift: u32| scale_mode(tree.node(t).form.name()) << shift;
     let mut fc1_flags = bit(plain, DEC_PLAIN_RELU2)
         | bit(dc.grouped, DEC_GROUPED)
         | bit(c.x_bf16, DEC_X_BF16)
         | bit(c.down.x_bf16, DEC_INNER_BF16)
-        | bit(compact_one, DEC_COMPACT_ONE);
+        | bit(compact_one, DEC_COMPACT_ONE)
+        | sm(c.gate_reads[3], DEC_GSU_SHIFT)
+        | sm(c.gate_reads[4], DEC_GSV_SHIFT)
+        | sm(c.up_reads[3], DEC_USU_SHIFT)
+        | sm(c.up_reads[4], DEC_USV_SHIFT)
+        | sm(c.down_reads[3], DEC_DSU_SHIFT);
     if let Some((_, sg_bf16)) = c.signs_in {
         fc1_flags |= DEC_HAS_SIGNS_IN
             | bit(sg_bf16, DEC_SIGNS_IN_BF16)
@@ -58,7 +67,8 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             (plain && c.down.y_bf16) || (fixed_mix && out_bf16),
             DEC_OUT_BF16,
         )
-        | bit(matches!(dc.mix, Some((true, _))), DEC_W_BF16);
+        | bit(matches!(dc.mix, Some((true, _))), DEC_W_BF16)
+        | sm(c.down_reads[4], DEC_DSV_SHIFT);
     let out_len = if plain {
         c.total_rows * c.out_dim
     } else {
@@ -133,6 +143,24 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         let mut fc1_reads = base_fc1_reads.clone();
         fc1_reads[1] = ids_read;
         let (g, u, d) = (c.gate, c.up, c.down);
+        let local_rows = c
+            .total_rows
+            .saturating_mul(d.count)
+            .div_ceil(global_experts(tree, c.down_reads[1], d.count).max(1));
+        let exp_gu_ctas = chunks * exp_active_tiles(local_rows, d.count, DEC_BM);
+        let fused_gu = !plain
+            && sk == 1
+            && fused_gu_pick(
+                c.gk2,
+                c.gbook,
+                c.uk2,
+                c.ubook,
+                knobs.q7x_smem,
+                knobs.fused_gu_all,
+            )
+            .is_some()
+            && tune.fused_gu_min_rows().is_some_and(|v| c.rows >= v)
+            && exp_gu_ctas >= tune.fused_gu_min_ctas();
         let fc1 = DecFc1 {
             rows: c.rows,
             total_rows: c.total_rows,
@@ -143,7 +171,14 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             first: d.first,
             scale_firsts: [g.su_first, g.sv_first, u.su_first, u.sv_first, d.su_first],
             max_slots: dc.max_slots,
+            local_slots: dc
+                .max_slots
+                .saturating_mul(d.count)
+                .div_ceil(global_experts(tree, c.down_reads[1], d.count).max(1))
+                .min(dc.max_slots)
+                .max(1),
             split_k: sk,
+            fused_gu,
             gk2: c.gk2,
             gbook: c.gbook,
             uk2: c.uk2,
@@ -155,12 +190,13 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             up_form: c.up.form,
             knobs,
         };
-        drafts.push(
-            Draft::new(fc1, fc1_reads, btab_len)
+        let mut fc1_draft = Draft::new(fc1, fc1_reads, btab_len);
+        if !fused_gu {
+            fc1_draft = fc1_draft
                 .scratch(mats * sk * c.total_rows * c.gate.n)
-                .counters(dc.max_slots * chunks)
-                .choice(way),
-        );
+                .counters(dc.max_slots * chunks);
+        }
+        drafts.push(fc1_draft.choice(way));
         local += 1;
 
         let down_idx = local;
@@ -249,7 +285,9 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
 
     let (grouped, max_slots) = decode_slots(&tune, rows, total_rows, down.count);
-    let knob_sk = super::moe_decode::eff_split_k(tree, tgt, &tune, (up.n / BLOCK) * max_slots);
+    let base_ctas = (up.n / BLOCK) * max_slots;
+    let dims = [up.n, total_rows, down.count, ex, 1];
+    let (knob_sk, _) = super::moe_decode::decode_knob_sk(tree, tgt, &tune, dims, base_ctas);
     let split_k = pick_plain_split_k(&tune, [up.k, up.n, max_slots], knob_sk);
     let w_t = down_reads[4];
     let coded = CodedChain {

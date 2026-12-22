@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub type Fault = Box<dyn std::error::Error + Send + Sync>;
 
 /// The most ids a sparse pick reads.
-pub const FEW: usize = tessera_models::FEW as usize;
+pub const FEW: usize = tessera_trace::FEW as usize;
 
 /// The tokens one pick may choose from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -348,6 +348,22 @@ pub fn merged(mut all: Vec<Edit>) -> Vec<Edit> {
         }
     }
     out
+}
+
+/// Packs `k` edits: ids, adds, reps. Pads are neutral.
+pub fn pack(edits: &[Edit], k: usize, out: &mut Vec<u32>) {
+    let sorted = merged(edits.to_vec());
+    let pad = Edit {
+        id: u32::MAX,
+        add: 0.0,
+        rep: 1.0,
+    };
+    let all = sorted.iter().chain(std::iter::repeat(&pad)).take(k);
+    let at = out.len();
+    out.extend(all.clone().map(|e| e.id));
+    out.extend(all.clone().map(|e| e.add.to_bits()));
+    out.extend(all.map(|e| e.rep.to_bits()));
+    debug_assert_eq!(out.len(), at + 3 * k);
 }
 
 /// Fixed tokens first, then any.

@@ -14,6 +14,7 @@ use tessera_lower::{Home, Value, assign, lower, peak, rules, schedule, select};
 use tessera_run::testing::{all_reduce, host, loaded, op as base_op, step as base_step, value};
 use tessera_run::{Held, open};
 use tessera_sim::Chip;
+use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill, max_abs_diff, scratch};
 use tessera_trace::{EntryKind, Model, Port, Role, Vector, Weights, declare};
 
@@ -32,12 +33,6 @@ struct Gains {
     a: Vector,
     #[shape(Hidden)]
     b: Vector,
-}
-
-fn floats<const N: usize>(shape: [DimName; N]) -> Port {
-    let ty = TensorType::new(shape, DType::F32);
-    let role = Role::Logits;
-    Port { role, ty }
 }
 
 fn ids<const N: usize>(shape: [DimName; N]) -> Port {
@@ -94,6 +89,25 @@ fn names(plan: &Plan) -> Vec<&'static str> {
     plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 
+/// Weights and entry-0 inputs of `g`, drawn from `Noise(seed)`.
+fn filled(g: &Graph, sizes: &[(DimName, u64)], seed: u64) -> (Vec<Tensor>, Vec<Tensor>) {
+    let mut noise = Noise(seed);
+    let mut draw = |ty| fill(g, ty, sizes, &mut noise).unwrap();
+    let weights = g.weights.iter().map(|w| draw(&w.ty)).collect();
+    let inputs = g.entries[0].inputs.iter().map(|p| draw(&p.ty)).collect();
+    (weights, inputs)
+}
+
+/// Output 0 of `plan` on the host, with `weights` loaded.
+fn ran(plan: Plan, weights: &[Tensor], inputs: &[Tensor]) -> Tensor {
+    let mut runner = open(plan, &host()).unwrap();
+    for (at, w) in weights.iter().enumerate() {
+        runner.load(at as u32, w.view()).unwrap();
+    }
+    let feeds: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    runner.run(&feeds).unwrap().remove(0)
+}
+
 fn gate() -> Map {
     Map::plain(vec![MapStage::Act(Act::Silu), MapStage::Mul])
 }
@@ -101,33 +115,36 @@ fn gate() -> Map {
 #[test]
 fn maps_match_cpu() {
     let g = ladder();
-    let mut noise = Noise(5);
-    let weights: Vec<Tensor> = (g.weights.iter())
-        .map(|w| fill(&g, &w.ty, &SIZES, &mut noise).unwrap())
-        .collect();
-    let ports = &g.entries[0].inputs;
-    let inputs: Vec<Tensor> = ports
-        .iter()
-        .map(|p| fill(&g, &p.ty, &SIZES, &mut noise).unwrap())
-        .collect();
-    let settings = &host();
-    for form in [F32_FORM, BF16_FORM, named("f16").unwrap()] {
+    let (weights, inputs) = filled(&g, &SIZES, 5);
+    // Narrow weights, then narrow activations, run without casts.
+    let cases = [
+        (F32_FORM, F32_FORM, 1e-5),
+        (BF16_FORM, F32_FORM, 1e-5),
+        (named("f16").unwrap(), F32_FORM, 1e-5),
+        (F32_FORM, BF16_FORM, 5e-2),
+        (F32_FORM, FP8_FORM, 0.5),
+    ];
+    for (stored, acts, tol) in cases {
         // The reference sees the weights in the plan's stored form.
         let kept: Vec<Tensor> = (weights.iter())
-            .map(|t| Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap())))
+            .map(|t| Tensor::f32(t.shape.clone(), stored.roundtrip(t.floats().unwrap())))
             .collect();
         let want = run(&g, &kept, 0, &inputs).unwrap();
-        let device = Device::guess(settings).pinned(Pins::all(form));
-        let plan = lower(&g, 0, &SIZES, &device).unwrap();
+        let pins = Pins::all(stored).activations(acts).outputs(acts);
+        let plan = lower(&g, 0, &SIZES, &Device::guess(&host()).pinned(pins)).unwrap();
         assert!(names(&plan).contains(&"map"));
-        let mut runner = open(plan, settings).unwrap();
-        for (at, w) in kept.iter().enumerate() {
-            runner.load(at as u32, w.view()).unwrap();
-        }
-        let feeds: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&feeds).unwrap().remove(0);
+        assert_eq!((count(&plan, "widen"), count(&plan, "narrow")), (0, 0));
+        assert_eq!(plan.outputs[0].slot.form, acts);
+        assert_eq!(plan.outputs[0].slot.bytes(), acts.bytes(2 * 3 * 16));
+        let got = ran(plan, &kept, &inputs);
         let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 1e-5, "as {}: off by {off:e}", form.name());
+        let on = host().backend;
+        assert!(
+            off < tol,
+            "{}/{} on {on:?}: off by {off:e}",
+            stored.name(),
+            acts.name()
+        );
     }
 }
 
@@ -148,6 +165,18 @@ fn buffers_are_shared() {
     );
     let unsized_rows = lower(&g, 0, &[(Seqs, 2)], &Device::guess(&host()));
     assert!(matches!(unsized_rows, Err(Error::Size(_))));
+}
+
+#[test]
+fn sources_differ() {
+    let hash = |stages: Vec<MapStage>| Map::plain(stages).source().hash();
+    assert_eq!(hash(vec![MapStage::Add]), hash(vec![MapStage::Add]));
+    assert_ne!(hash(vec![MapStage::Add]), hash(vec![MapStage::Mul]));
+    let widen = Widen {
+        len: 4,
+        form: BF16_FORM,
+    };
+    assert_ne!(hash(Vec::new()), widen.source().hash());
 }
 
 #[test]
@@ -262,55 +291,6 @@ fn mapped(len: usize) -> Step {
         rule: "map",
         ..base_step(KernelRef::new(gate()), Vec::new(), write)
     }
-}
-
-#[test]
-fn near_samples_estimate() {
-    let seconds = |d: &Device, len: usize| d.seconds(&*mapped(len).kernel, len);
-    let mut device = Device::guess(&host());
-    let guess = seconds(&device, 256);
-    device.fit([(&mapped(64), 1e-3), (&mapped(1024), 4e-3)]);
-    assert_eq!(device.samples(), 2);
-    assert!((seconds(&device, 64) - 1e-3).abs() < 1e-9, "an exact match");
-    assert!((seconds(&device, 1024) - 4e-3).abs() < 1e-9);
-    // Between samples, each is scaled by work and they blend.
-    let between = seconds(&device, 256);
-    assert!(1e-3 < between && between < 4e-3 && between != guess);
-    assert!(
-        (seconds(&device, 2048) - 8e-3).abs() < 1e-4,
-        "scaled by work"
-    );
-    assert!(device.known(&mapped(64)) && !device.known(&mapped(256)));
-    // A launch timed again replaces its sample.
-    device.fit([
-        (&mapped(64), 2e-3),
-        (&mapped(64), 9e-3),
-        (&mapped(64), 3e-3),
-    ]);
-    assert_eq!(device.samples(), 2);
-    assert!((seconds(&device, 64) - 2e-3).abs() < 1e-9, "a low quartile");
-    assert!(seconds(&device.clone().without("map"), 64).is_infinite());
-    // Cold launches scale by the nearest cold over warm.
-    let cold = |d: &Device, len: usize| d.seconds_in(0, &*mapped(len).kernel, len, true);
-    assert_eq!(cold(&device, 64), seconds(&device, 64), "no cold samples");
-    device.fit_cold([(&mapped(1024), 8e-3)]);
-    let warm = seconds(&device, 2048);
-    assert!(
-        (cold(&device, 2048) - 2.0 * warm).abs() < 1e-9,
-        "twice as slow"
-    );
-}
-
-#[test]
-fn sources_differ() {
-    let hash = |stages: Vec<MapStage>| Map::plain(stages).source().hash();
-    assert_eq!(hash(vec![MapStage::Add]), hash(vec![MapStage::Add]));
-    assert_ne!(hash(vec![MapStage::Add]), hash(vec![MapStage::Mul]));
-    let widen = Widen {
-        len: 4,
-        form: BF16_FORM,
-    };
-    assert_ne!(hash(Vec::new()), widen.source().hash());
 }
 
 /// Round constants for a made-up chip.
@@ -448,8 +428,6 @@ fn pins_narrow_activations() {
         .kept(FP8_FORM)
         .outputs(F32_FORM)
         .site(Site::Norm, F32_FORM);
-    let text = serde_json::to_string(&full).unwrap();
-    assert_eq!(serde_json::from_str::<Pins>(&text).unwrap(), full);
     let recipe = Recipe {
         pins: full.clone(),
         compute: Compute::Bf16,
@@ -457,40 +435,6 @@ fn pins_narrow_activations() {
     };
     let rtext = serde_json::to_string(&recipe).unwrap();
     assert_eq!(serde_json::from_str::<Recipe>(&rtext).unwrap(), recipe);
-
-    // Narrow activations shrink buffers and run natively without casts.
-    let g = ladder();
-    let mut draws = Noise(19);
-    let draw = |shape: Vec<usize>, d: &mut Noise| {
-        let n = shape.iter().product();
-        Tensor::f32(shape, (0..n).map(|_| d.draw()).collect())
-    };
-    let weights = [draw(vec![16], &mut draws), draw(vec![16], &mut draws)];
-    let inputs = [
-        draw(vec![2, 3, 16], &mut draws),
-        draw(vec![2, 3, 16], &mut draws),
-    ];
-    let want = run(&g, &weights, 0, &inputs).unwrap();
-    let settings = host();
-    for (form, tol) in [(BF16_FORM, 5e-2f32), (FP8_FORM, 0.5f32)] {
-        let pins = Pins::default().activations(form).outputs(form);
-        let plan = lower(&g, 0, &SIZES, &Device::guess(&settings).pinned(pins)).unwrap();
-        assert_eq!(count(&plan, "widen"), 0);
-        assert_eq!(count(&plan, "narrow"), 0);
-        assert_eq!(plan.outputs[0].slot.form, form);
-        assert_eq!(plan.outputs[0].slot.bytes(), form.bytes(2 * 3 * 16));
-        let mut runner = open(plan, &settings).unwrap();
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let got = runner
-            .run(&[inputs[0].view(), inputs[1].view()])
-            .unwrap()
-            .remove(0);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        let on = settings.backend;
-        assert!(off < tol, "{} on {on:?}: off by {off:e}", form.name());
-    }
 
     // Narrow kept rows shrink kept buffers and scatter natively.
     let g = appended();
@@ -583,30 +527,6 @@ fn unlinked_rules_fail() {
     assert!(what.to_string().contains("use rules as _;"), "{what}");
 }
 
-/// A weight under four bytes keeps its values on replan.
-#[test]
-fn small_weights_stay() {
-    let dims = vec![
-        Dim::bounded(Seqs, 4),
-        Dim::bounded(Rows, 8),
-        Dim::fixed(Hidden, 1),
-    ];
-    let m = Model::new(dims);
-    let w: Gains = declare(&m);
-    let [x] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, Hidden])]);
-    let g = m.finish([(Role::Logits, &x.mul_vector(&w.a).mul_vector(&w.b))]);
-    let device = Device::guess(&host()).pinned(Pins::all(BF16_FORM));
-    let plan = |rows| lower(&g, 0, &[(Seqs, 1), (Rows, rows)], &device).unwrap();
-    let mut runner = open(plan(2), &host()).unwrap();
-    runner
-        .load(0, Tensor::f32(vec![1], vec![0.5]).view())
-        .unwrap();
-    runner.replan(&plan(3)).unwrap();
-    let slot = runner.plan().weights[0].slot;
-    assert_eq!(slot.bytes(), 2);
-    assert_eq!(runner.read(slot).unwrap().view().to_f32().unwrap(), [0.5]);
-}
-
 #[derive(Weights)]
 struct Three {
     #[shape(Hidden)]
@@ -629,34 +549,22 @@ fn mixed_weights_pack() {
     let [x] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, Hidden])]);
     let out = x.mul_vector(&w.a).mul_vector(&w.b).mul_vector(&w.c);
     let g = m.finish([(Role::Logits, &out)]);
-    let mut noise = Noise(9);
     let sizes = [(Seqs, 1), (Rows, 2)];
-    let weights: Vec<Tensor> = g
-        .weights
-        .iter()
-        .map(|w| fill(&g, &w.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let input = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
+    let (weights, inputs) = filled(&g, &sizes, 9);
     let forms = [F32_FORM, BF16_FORM, q4];
     let kept: Vec<Tensor> = weights
         .iter()
         .zip(forms)
         .map(|(t, f)| Tensor::f32(t.shape.clone(), f.roundtrip(t.floats().unwrap())))
         .collect();
-    let want = run(&g, &kept, 0, std::slice::from_ref(&input)).unwrap();
+    let want = run(&g, &kept, 0, &inputs).unwrap();
     let pins = Pins::all(F32_FORM).pin("b", BF16_FORM).pin("c", q4);
-    let settings = host();
-    let plan = lower(&g, 0, &sizes, &Device::guess(&settings).pinned(pins)).unwrap();
-    assert_eq!(plan.weights.len(), 3);
+    let plan = lower(&g, 0, &sizes, &Device::guess(&host()).pinned(pins)).unwrap();
     let buf = plan.weights[0].slot.buffer;
     assert!(plan.weights.iter().all(|l| l.slot.buffer == buf));
     let offsets: Vec<usize> = plan.weights.iter().map(|l| l.slot.offset).collect();
     assert_eq!(offsets, [0, 256, 512]);
-    let mut runner = open(plan, &settings).unwrap();
-    for (at, t) in weights.iter().enumerate() {
-        runner.load(at as u32, t.view()).unwrap();
-    }
-    let got = runner.run(&[input.view()]).unwrap().remove(0);
+    let got = ran(plan, &weights, &inputs);
     let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
     assert!(off < 1e-4, "off by {off:e}");
 }
@@ -761,16 +669,11 @@ fn arenas_pack_zones() {
         .iter()
         .filter(|l| plan.zone(l.slot.buffer) == 0)
         .collect();
-    assert_eq!(w0.len(), 3);
-    assert_eq!((w0[0].weight, w0[1].weight, w0[2].weight), (0, 1, 2));
-    assert_eq!(
-        (w0[0].slot.offset, w0[1].slot.offset, w0[2].slot.offset),
-        (0, 256, 512)
-    );
+    let placed: Vec<_> = w0.iter().map(|l| (l.weight, l.slot.offset)).collect();
+    assert_eq!(placed, [(0, 0), (1, 256), (2, 512)]);
     assert!(w0.iter().all(|l| l.slot.buffer == w0[0].slot.buffer));
-    assert_eq!(plan.kept.len(), 2);
-    assert_eq!((plan.kept[0].0, plan.kept[1].0), (0, 1));
-    assert_eq!((plan.kept[0].1.offset, plan.kept[1].1.offset), (0, 1024));
+    let kept: Vec<_> = plan.kept.iter().map(|(i, s)| (*i, s.offset)).collect();
+    assert_eq!(kept, [(0, 0), (1, 1024)]);
     assert_eq!(plan.kept[0].1.buffer, plan.kept[1].1.buffer);
     for step in &plan.steps {
         assert_eq!(step.write.offset % 256, 0);
@@ -893,4 +796,133 @@ fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value
         form,
         ..value(len, home)
     }
+}
+
+#[test]
+fn reuse_split_weights() {
+    let wt = |(w, b, o)| {
+        let mut s = Slot::floats(b, 128);
+        s.offset = o;
+        loaded(w, s)
+    };
+    let mk = |buffers, ws: &[_]| Plan {
+        buffers,
+        zones: vec![0, 0],
+        weights: ws.iter().copied().map(wt).collect(),
+        ..Plan::default()
+    };
+    let ws = [(0, 0, 0), (1, 0, 512), (2, 1, 0), (3, 1, 512)];
+    let a = mk(vec![1024, 1024], &ws);
+    let b = mk(vec![1024, 512], &[(0, 0, 0), (2, 0, 512), (3, 1, 0)]);
+    let (mut h, mut r) = (Held::default(), Vec::new());
+    let alloc = |z, b, _| Ok(Buffer::new(z, tessera_mem::Host::new(b)));
+    h.bind_sized(&a, |_, _| None, &mut r, alloc).unwrap();
+    let reused = h.reuse_weights(&b, |_, _| None);
+    h.bind_sized(&reused, |_, _| None, &mut r, alloc).unwrap();
+    assert!(h.total() == 2048 && r.is_empty());
+}
+
+#[test]
+fn router_side_lane_guards() {
+    use tessera_lower::{ByBackend, Launch, Op, Selected, Val, assign_side};
+
+    #[derive(Clone, Copy, Debug)]
+    struct SideStub {
+        name: &'static str,
+        side_route: bool,
+    }
+    impl Kernel for SideStub {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn source(&self) -> Source {
+            Source::Fixed {
+                entry: self.name,
+                text: ByBackend::default(),
+            }
+        }
+        fn launches(&self, _: &Step) -> Vec<Launch> {
+            Vec::new()
+        }
+        fn side_route(&self) -> bool {
+            self.side_route
+        }
+    }
+
+    let op = |name, side_route, r: &[u32], w, also: &[u32]| Op {
+        also: also.iter().map(|&i| Val(i)).collect(),
+        ..base_op(
+            KernelRef::new(SideStub { name, side_route }),
+            r.iter().map(|&i| Val(i)).collect(),
+            Val(w),
+        )
+    };
+    let sel = |n, ops, out: &[u32]| Selected {
+        values: [
+            vec![value(16, Home::Input(0))],
+            vec![value(16, Home::Temp); n],
+        ]
+        .concat(),
+        ops,
+        inputs: vec![Val(0)],
+        outputs: out.iter().map(|&o| (Val(o), vec![16])).collect(),
+        ..Selected::default()
+    };
+    let lanes = |s: &Selected, order: &[usize]| -> Vec<u8> {
+        assign_side(s, order, true)
+            .steps
+            .iter()
+            .map(|st| st.lane)
+            .collect()
+    };
+
+    // Non-side "cuda_moe_route" stays on lane 0.
+    let plain = sel(
+        9,
+        vec![
+            op("norm", false, &[0], 1, &[2]),
+            op("router", false, &[2], 3, &[]),
+            op("cuda_moe_route", false, &[3], 4, &[5]),
+            op("shared", false, &[1], 6, &[]),
+            op("align", false, &[5], 7, &[]),
+            op("moe", false, &[1, 7, 4], 8, &[]),
+            op("add", false, &[6, 8], 9, &[]),
+        ],
+        &[9],
+    );
+    assert_eq!(lanes(&plain, &[0, 1, 2, 3, 4, 5, 6]), [0; 7]);
+
+    // COMM_LANE producer keeps route on lane 0.
+    let comm = sel(
+        5,
+        vec![
+            base_op(all_reduce(16), vec![Val(0)], Val(1)),
+            op("sh1", false, &[0], 2, &[]),
+            op("route", true, &[1], 3, &[]),
+            op("sh2", false, &[0], 4, &[]),
+            op("join", false, &[3], 5, &[]),
+        ],
+        &[2, 4, 5],
+    );
+    assert_eq!(lanes(&comm, &[0, 1, 2, 3, 4]), [1, 0, 0, 0, 0]);
+
+    // Two pairs: sequential, with lane-0 work, and interleaved.
+    let two = sel(
+        7,
+        [
+            ("r1", false, 0, 1),
+            ("rt1", true, 1, 2),
+            ("r2", false, 0, 3),
+            ("rt2", true, 3, 4),
+            ("j1", false, 2, 5),
+            ("j2", false, 4, 6),
+            ("sh", false, 0, 7),
+        ]
+        .map(|(n, sr, r, w)| op(n, sr, &[r], w, &[]))
+        .to_vec(),
+        &[5, 6],
+    );
+    assert_eq!(lanes(&two, &[0, 1, 2, 3, 4, 5]), [3, 3, 0, 0, 0, 0]);
+    assert_eq!(lanes(&two, &[0, 1, 2, 3, 6, 4, 5]), [3, 3, 3, 3, 0, 0, 0]);
+    assert_eq!(lanes(&two, &[0, 2, 1, 3, 4, 5]), [3, 0, 3, 0, 0, 0]);
 }

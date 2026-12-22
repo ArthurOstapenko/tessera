@@ -2,7 +2,7 @@
 
 use crate::{
     BLOCK, Dense, PrepCfg, RocmSource, TrellisMma, match_trellis_site, plan_target,
-    plan_trellis_pre, rocm_dense_pick, trellis_mma_epi_draft,
+    plan_trellis_pre, rocm_dense_pick_pre, trellis_mma_epi_draft,
 };
 use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_lower::{Draft, T, Tree};
@@ -12,13 +12,9 @@ const ROCM_TRELLIS: &str = include_str!("rocm_mma.cu");
 /// The pmul1x-f16 book, which ROCm also decodes at odd widths.
 const ROCM_PAIR_BOOK: u32 = 3;
 
-/// Packed f16 dot helpers that trellis and MoE kernels share.
-pub const DOT_CUH: (&str, &str) = ("dot.cuh", include_str!("dot.cuh"));
-const TRELLIS_LOCAL: &[(&str, &str)] = &[DOT_CUH];
+tessera_device::device_module!(pub rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS));
 
-tessera_device::device_module!(pub rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS, TRELLIS_LOCAL));
-
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "rocm_trellis_mma";
     target_small = 80, knob 1..=1024;
     target_large = 96, knob 1..=1024;
@@ -87,8 +83,8 @@ fn dtr_ks_for(tune: Tune<'_>, m: usize, n: usize, k: usize) -> usize {
 }
 
 fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_trellis_site(tree, at, rocm_dense_pick) else {
-        return Dense::find_with(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
+    let Some((d, epi)) = match_trellis_site(tree, at, rocm_dense_pick_pre) else {
+        return Dense::find_with_pre(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
     if m < 33
@@ -130,12 +126,14 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ks,
         tile: if m <= 16 { 16 } else { 32 },
         min_blocks: None,
+        m1f_db: false,
         bits: d.k2,
         book: d.book,
         turned,
         x_bf16: d.x_bf16,
         epi: epi.mode,
         o_bf16: epi.o_bf16,
+        pre_rotated: d.pre_rotated,
         y_bf16: if epi.mode == 0 { d.y_bf16 } else { epi.y_bf16 },
         rocm,
         form: d.form,

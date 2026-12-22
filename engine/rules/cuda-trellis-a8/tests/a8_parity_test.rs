@@ -6,7 +6,8 @@ use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_interp::Tensor;
 use tessera_kernels as _;
-use tessera_lower::{Compute, form::Weight, form::named};
+use tessera_lower::Compute;
+use tessera_lower::form::{ActDtype, Weight, named};
 use tessera_mem::trellis::{Codebook, INPUT_SIDE, MUL1_SCALE, form_for_half, parse_form_half};
 use tessera_rule_cases::testing::trellis::{
     fill_f32, first_out, live_cuda, low, pack_form, pinned,
@@ -86,8 +87,8 @@ fn a8_turned_parity() {
         let w = form.unpack_all(&bytes);
         let [suh, svh, x] = [vec![k], vec![128], vec![m, k]].map(|s| fill_f32(s, 1.0, &mut rng));
         let mut dev = pinned(&live, Compute::Bf16, &fname);
+        dev.pins.act_dtypes.dense = ActDtype::Int8;
         for kv in [
-            "a8=1",
             &format!("prefill_tile={tile}"),
             &format!("a8_scale={block}"),
         ] {
@@ -103,7 +104,8 @@ fn a8_turned_parity() {
         let want = reference(&f(&x), [&f(&suh), &w, &f(&svh)], k, [k, 128][block]);
         let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
         let (off, cos) = (max_abs_diff(&got, &want) / top, cosine_f32(&got, &want));
-        let lim = if k == K { 1e-4 } else { 1e-3 };
+        // One int8 code step on a tie is 6e-4.
+        let lim = 1e-3;
         assert!(
             off < lim && cos > 0.99999,
             "{fname} k={k} b={block}: {off} {cos}"

@@ -4,10 +4,7 @@
 extern crate self as tessera_trace;
 
 pub mod hf;
-mod model;
-mod ports;
-mod tensor;
-mod weights;
+tessera_automod::dir!("src", private, skip = ["hf"]);
 
 pub use model::{Kept, Model};
 pub use ports::{
@@ -21,7 +18,7 @@ pub use tessera_graph::{
     SparseIndex, TensorType,
 };
 pub use tessera_trace_derive::Weights;
-pub use weights::{Embed, Linear, Linears, Norm, Scalar, Taps, Vector, Weights, declare, each};
-
-#[cfg(test)]
-mod trace_test;
+pub use weights::{
+    Embed, Gated, HyperWeights, Linear, Linears, Norm, Rotated, Scalar, Taps, Vector, Weights,
+    declare, each, part,
+};

@@ -7,10 +7,15 @@ pub mod indexer;
 pub mod int8;
 mod kit;
 pub mod metal;
+pub mod mx4;
 mod parity;
+pub mod picked;
+pub mod plans;
+pub mod prerotated;
 pub mod rocm;
 pub mod scope;
 pub mod slot_bias;
+pub mod stacked;
 pub mod trellis;
 pub mod trellis_graphs;
 
@@ -20,7 +25,7 @@ pub use kit::{
     fixed_src, gpu_runs, grid, has_step, head_rows, logits, m4_pro, m5_max, mock_platform, retyped,
     rounded, rows_times, rule_step, run_floats, run_on, run_step, test_platform, to_f32, tuned,
 };
-pub use parity::{cuda_gpu, gap, names};
+pub use parity::{check_compact_parity, compact_scale_pins, cuda_gpu, gap, names};
 
 use case::Case;
 
@@ -42,6 +47,18 @@ macro_rules! cases_test {
         fn $name() {
             let dir = $crate::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
             $crate::testing::check_dir(&dir, &[$($rule),+]);
+        }
+    };
+}
+
+/// Tests the plan tables in `tests/plans`.
+#[macro_export]
+macro_rules! plans_test {
+    ($name:ident) => {
+        #[test]
+        fn $name() {
+            let dir = $crate::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
+            $crate::testing::plans::check(&dir.with_file_name("plans"));
         }
     };
 }

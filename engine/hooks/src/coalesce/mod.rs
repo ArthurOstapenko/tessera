@@ -11,7 +11,7 @@ use std::ops::{Index, IndexMut};
 const MIN_PREFIX: usize = 1024;
 const MOST_CUTS: usize = 2;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "coalesce" as CoalesceKnobs;
     // Shared prompt tokens a follower needs to join a leader.
     min_prefix = MIN_PREFIX, knob 1..=usize::MAX as u64;
@@ -496,10 +496,45 @@ impl SnapTrack {
         total.saturating_sub(buckets.len())
     }
 
+    pub(crate) fn evict_landmark(&self, incoming: Option<usize>) -> Option<u32> {
+        let mut bs: Vec<(usize, u32)> = self
+            .snaps
+            .iter()
+            .copied()
+            .filter(|&(_, id)| id >= FIRST_BUCKET)
+            .collect();
+        if bs.len() < 4 {
+            return None;
+        }
+        bs.sort_unstable_by_key(|&(p, id)| (p, id));
+        let len = bs.len();
+        let last_gap = incoming
+            .filter(|&pos| pos > bs[len - 1].0)
+            .map(|pos| pos - bs[len - 2].0);
+        let best = (1..len)
+            .filter(|&i| i + 1 < len || last_gap.is_some())
+            .filter(|&i| self.pinned() != Some(bs[i].1))
+            .min_by_key(|&i| {
+                let gap = if i + 1 < len {
+                    bs[i + 1].0 - bs[i - 1].0
+                } else {
+                    last_gap.expect("checked")
+                };
+                (gap, bs[i].0, bs[i].1)
+            });
+        if let Some(i) = best {
+            return Some(bs[i].1);
+        }
+        bs.iter()
+            .filter(|&&(_, id)| self.pinned() != Some(id))
+            .min_by_key(|&&(p, id)| (p, id))
+            .map(|&(_, id)| id)
+    }
+
     /// Picks a checkpoint ID, forcing a host landmark when `forced`.
     pub fn pick_or_force(&mut self, end: usize, prompt_len: usize, forced: bool) -> u32 {
         if forced {
-            self.next_landmark()
+            self.next_landmark_at(Some(end))
         } else {
             self.pick_id(end, prompt_len)
         }

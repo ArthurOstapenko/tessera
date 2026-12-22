@@ -15,7 +15,7 @@ use tessera_lower::{Compute, Draft, Kernel, Load, Needs, Read, Shape, T, Tree, l
 pub(crate) const SRC: &str = include_str!("bf16_n256.cu");
 const SMEM_BYTES: usize = 73_728;
 const SMEM_2STAGE_BF16: usize = 49_152;
-const SMEM_2STAGE_MX8: usize = 53_248;
+const SMEM_2STAGE_MX8: usize = 43_008;
 pub(crate) const MIN_ROWS: usize = 256;
 pub(crate) const MIN_N: usize = 144;
 pub(crate) const MAX_N_TILE: usize = 256;
@@ -44,6 +44,7 @@ tessera_kernel_registry::knob_table! {
     target_groups = TARGET_GROUPS, knob 1..=1024;
     red_min_blocks, knob 1..=6, unset;
     stages = 3, knob 2..=3;
+    stages = 2, chip "sm_70";
     stages = 2, chip "sm_121";
 }
 

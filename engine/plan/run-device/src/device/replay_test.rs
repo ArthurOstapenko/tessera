@@ -1,20 +1,19 @@
 use super::io_stage::{IoStage, MIN_STAGE_BYTES};
 use super::l2::l2_persist_bytes_for;
 use super::{Runner, replay_chunks_for};
-use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use tessera_engine_settings::Settings;
+use crate::tiny_test::{TinyDevice, kept_info, lock_ctx, make_plan, step_of};
+use std::sync::{Arc, MutexGuard};
+use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::Backend;
-use tessera_gpukit::device::{Caches, Device};
-use tessera_gpukit::launch::{KernelArgs, Launch as GpuLaunch};
-use tessera_gpukit::{Error as GpuError, Platform};
+use tessera_gpukit::device::Device;
 use tessera_lower::{
-    Arg, ByBackend, KeptInfo, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source,
-    Step,
+    Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source, Step,
 };
-use tessera_run::{Backed, Error as RunError, HostPool, Run};
+use tessera_mem::DType;
+use tessera_run::{
+    AddNorm, Backed, CacheTrim, DirectStage, Error as RunError, HostPool, Run, SplitSum, Sum,
+};
+use tessera_steps::mx4_kn::req_of;
 
 #[test]
 fn replay_knobs_scoped() {
@@ -31,226 +30,35 @@ fn replay_knobs_scoped() {
     assert_eq!(replay_chunks_for(&k, "apple8", 1), (8, 512));
 }
 
-#[derive(Default)]
-struct LaneState {
-    lane: AtomicU8,
-    launches: AtomicUsize,
-    fail_on: AtomicUsize,
-    fail_finish: AtomicBool,
-    fail_alloc: AtomicBool,
-    finishes: AtomicUsize,
-    unified: AtomicBool,
-    local_queue: AtomicBool,
-    queued: AtomicU64,
-    finished: AtomicU64,
-    log: Mutex<Vec<(&'static str, u8)>>,
-    pins: Mutex<HashMap<u64, usize>>,
-    pin_calls: AtomicUsize,
-    unpin_calls: AtomicUsize,
-    peak_pins: AtomicUsize,
-    in_flight: Mutex<Vec<(u64, usize)>>,
-    observed: Mutex<Vec<Vec<u8>>>,
-    l2_persist: Mutex<Vec<(u64, usize, usize)>>,
+/// The locked mock in queue mode.
+pub(crate) fn lanes_ctx() -> (MutexGuard<'static, ()>, &'static TinyDevice) {
+    let (guard, ctx) = lock_ctx();
+    ctx.state().lanes = true;
+    (guard, ctx)
 }
 
-#[derive(Clone, Default)]
-struct LaneMock(Arc<LaneState>);
-
-impl LaneMock {
-    fn note(&self, what: &'static str) {
-        self.0.log.lock().unwrap().push((what, self.active_lane()));
-    }
-
-    fn reset(&self, fail_on: usize, fail_finish: bool) {
-        self.0.lane.store(0, Ordering::SeqCst);
-        self.0.launches.store(0, Ordering::SeqCst);
-        self.0.fail_on.store(fail_on, Ordering::SeqCst);
-        self.0.fail_finish.store(fail_finish, Ordering::SeqCst);
-        self.0.finishes.store(0, Ordering::SeqCst);
-        self.0.log.lock().unwrap().clear();
-        self.0.in_flight.lock().unwrap().clear();
-        self.0.observed.lock().unwrap().clear();
-        self.0.l2_persist.lock().unwrap().clear();
-    }
+/// Clears launches and logs, then arms launch and finish faults.
+fn arm(ctx: &TinyDevice, fail_launch: usize, fail_finish: usize) {
+    let mut s = ctx.state();
+    (s.lane, s.fail_launch, s.fail_finish) = (0, fail_launch, fail_finish);
+    s.launched.clear();
+    s.events.clear();
+    s.in_flight.clear();
+    s.observed.clear();
+    s.l2.clear();
 }
 
-impl Device for LaneMock {
-    type Kernel = ();
-    type Graph = ();
-    const BACKEND: Backend = Backend::Cuda;
-
-    fn open() -> Result<Self, GpuError> {
-        Ok(Self::default())
-    }
-    fn error(_: String) -> GpuError {
-        GpuError::Gpu("mock")
-    }
-    fn caches() -> &'static Caches<Self> {
-        static C: OnceLock<Caches<LaneMock>> = OnceLock::new();
-        C.get_or_init(Caches::new)
-    }
-    fn name(&self) -> String {
-        "lane-mock".into()
-    }
-    fn platform(&self) -> Platform {
-        Platform::default()
-    }
-    fn unified(&self) -> bool {
-        self.0.unified.load(Ordering::SeqCst)
-    }
-    fn alloc(&self, _: usize) -> Result<u64, GpuError> {
-        if self.0.fail_alloc.swap(false, Ordering::SeqCst) {
-            return Err(GpuError::Gpu("out of memory"));
-        }
-        Ok(4096)
-    }
-    fn free(&self, _: u64) {}
-    fn pin(&self, size: usize) -> Result<(u64, u64), GpuError> {
-        let len = size.max(1);
-        let ptr = unsafe { alloc_zeroed(Layout::from_size_align(len, 16).unwrap()) } as u64;
-        if ptr == 0 {
-            return Err(GpuError::Gpu("pin alloc failed"));
-        }
-        let mut pins = self.0.pins.lock().unwrap();
-        pins.insert(ptr, len);
-        self.0.pin_calls.fetch_add(1, Ordering::SeqCst);
-        self.0.peak_pins.fetch_max(pins.len(), Ordering::SeqCst);
-        Ok((ptr, ptr))
-    }
-    fn unpin(&self, host: u64) {
-        if let Some(len) = self.0.pins.lock().unwrap().remove(&host) {
-            self.0.unpin_calls.fetch_add(1, Ordering::SeqCst);
-            unsafe { dealloc(host as *mut u8, Layout::from_size_align(len, 16).unwrap()) };
-        }
-    }
-    fn upload(&self, _: u64, _: &[u8]) -> Result<(), GpuError> {
-        Ok(())
-    }
-    fn download(&self, _: u64, _: &mut [u8]) -> Result<(), GpuError> {
-        Ok(())
-    }
-    fn queue_upload(&self, _: u64, pinned: &[u8]) -> Result<(), GpuError> {
-        self.note("q_up");
-        self.0
-            .in_flight
-            .lock()
-            .unwrap()
-            .push((pinned.as_ptr() as u64, pinned.len()));
-        Ok(())
-    }
-    fn queue_download(&self, ptr: u64, pinned: &mut [u8]) -> Result<(), GpuError> {
-        self.note("q_down");
-        let tag = (ptr & 0xff) as u8;
-        pinned.fill(tag);
-        Ok(())
-    }
-    fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), GpuError> {
-        if size > 0 && dst != src {
-            self.0.in_flight.lock().unwrap().push((dst, size));
-        }
-        Ok(())
-    }
-    fn zero(&self, ptr: u64, size: usize) -> Result<(), GpuError> {
-        if self
-            .0
-            .pins
-            .lock()
-            .unwrap()
-            .get(&ptr)
-            .is_some_and(|&c| size <= c)
-        {
-            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size) };
-        }
-        Ok(())
-    }
-    fn compile(&self, _: &str, _: &str) -> Result<(), GpuError> {
-        Ok(())
-    }
-    fn note_queued(&self) -> u64 {
-        self.0
-            .queued
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                Some(v.saturating_add(1))
-            })
-            .map_or(u64::MAX, |v| v.saturating_add(1))
-    }
-    fn finished_ticket(&self) -> u64 {
-        self.0.finished.load(Ordering::Acquire)
-    }
-    fn thread_local_queue(&self) -> bool {
-        self.0.local_queue.load(Ordering::SeqCst)
-    }
-    fn finish(&self) -> Result<Option<f64>, GpuError> {
-        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
-        self.0.finishes.fetch_add(1, Ordering::SeqCst);
-        self.note("finish");
-        if self.0.fail_finish.load(Ordering::SeqCst) {
-            return Err(GpuError::Gpu("finish failed"));
-        }
-        let jobs = std::mem::take(&mut *self.0.in_flight.lock().unwrap());
-        let pins = self.0.pins.lock().unwrap();
-        let mut obs = self.0.observed.lock().unwrap();
-        for (ptr, len) in jobs {
-            assert!(
-                pins.iter()
-                    .any(|(&b, &c)| ptr >= b && ptr + len as u64 <= b + c as u64),
-                "dead {ptr:#x}"
-            );
-            obs.push(unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec());
-        }
-        self.0.finished.fetch_max(target, Ordering::Release);
-        Ok(None)
-    }
-    fn has_lanes(&self) -> bool {
-        true
-    }
-    fn set_lane(&self, lane: u8) {
-        self.0.lane.store(lane, Ordering::SeqCst);
-        self.0.log.lock().unwrap().push(("lane", lane));
-    }
-    fn active_lane(&self) -> u8 {
-        self.0.lane.load(Ordering::SeqCst)
-    }
-    fn with_l2_persist<T, E: From<GpuError>>(
-        &self,
-        l2: (u64, usize, usize),
-        f: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.0.l2_persist.lock().unwrap().push(l2);
-        f()
-    }
+fn finishes(ctx: &TinyDevice) -> usize {
+    let s = ctx.state();
+    s.events.iter().filter(|e| e.starts_with("finish_")).count()
 }
 
-impl GpuLaunch for LaneMock {
-    type Kernel = ();
-    fn launch(
-        &self,
-        _: &(),
-        _: (u32, u32, u32),
-        _: (u32, u32, u32),
-        _: u32,
-        args: &mut KernelArgs,
-    ) -> Result<(), GpuError> {
-        let n = self.0.launches.fetch_add(1, Ordering::SeqCst) + 1;
-        self.note("launch");
-        if n == self.0.fail_on.load(Ordering::SeqCst) {
-            return Err(GpuError::Gpu("injected launch failure"));
-        }
-        let pins = self.0.pins.lock().unwrap();
-        let mut inflight = self.0.in_flight.lock().unwrap();
-        for arg in args.bound() {
-            if let tessera_gpukit::launch::Bound::Pointer(p) = arg
-                && pins.get(&p).is_some_and(|&c| c >= 4)
-            {
-                inflight.push((p, 4));
-            }
-        }
-        Ok(())
-    }
+fn launches(ctx: &TinyDevice) -> usize {
+    ctx.state().launched.len()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OneLaunch(&'static str);
+pub(super) struct OneLaunch(pub(super) &'static str);
 
 impl Kernel for OneLaunch {
     fn name(&self) -> &'static str {
@@ -269,7 +77,7 @@ impl Kernel for OneLaunch {
             .chain(step.table.iter())
             .chain(std::iter::once(&step.write))
             .map(|&s| {
-                if self.0 == "kn" {
+                if self.0 == "kn" && req_of(s).is_some() {
                     Arg::Mx4Kn(s)
                 } else {
                     Arg::at(s, 0)
@@ -286,58 +94,50 @@ impl Kernel for OneLaunch {
 fn mk_step(lane: u8, reads: Vec<Slot>, write: Slot, table: Option<Slot>) -> Step {
     Step {
         table,
-        ..step_k(lane, KernelRef::new(OneLaunch("step")), reads, write)
-    }
-}
-
-fn step_k(lane: u8, kernel: KernelRef, reads: Vec<Slot>, write: Slot) -> Step {
-    Step {
-        lane,
-        ..Step::new(kernel, "test", reads, write)
+        ..step_of(lane, KernelRef::new(OneLaunch("step")), reads, write)
     }
 }
 
 fn lane_plan() -> Plan {
-    Plan {
-        id: Plan::fresh(),
-        buffers: vec![64; 3],
-        zones: vec![0; 3],
-        steps: (0u8..3)
-            .map(|l| mk_step(l, Vec::new(), Slot::floats(u32::from(l), 4), None))
-            .collect(),
-        ..Plan::default()
+    let steps = (0u8..3).map(|l| mk_step(l, Vec::new(), Slot::floats(u32::from(l), 4), None));
+    make_plan(vec![64; 3], steps.collect())
+}
+
+/// Weight 0, loaded whole into `slot`.
+pub(crate) fn weight0(slot: Slot) -> Loaded {
+    Loaded {
+        weight: 0,
+        slot,
+        share: None,
+        part: None,
+        bytes: None,
     }
 }
 
-static MOCK_LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
 fn multilane_failure_drains() {
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_guard, ctx) = lanes_ctx();
     let p = lane_plan();
-    let mut r = Runner::<LaneMock>::new(p.clone(), &Settings::default()).unwrap();
+    let mut r = Runner::<TinyDevice>::new(p.clone(), &Settings::default()).unwrap();
     // Late failure on lane 2 drains, then recovers.
-    r.ctx.reset(3, false);
-    assert!(r.queue(0..3).is_err() && r.ctx.active_lane() == 0);
-    assert_eq!(r.ctx.0.finishes.load(Ordering::SeqCst), 1);
-    let log = r.ctx.0.log.lock().unwrap().clone();
-    assert!(log.last() == Some(&("finish", 0)) && log.contains(&("launch", 1)));
+    arm(ctx, 3, 0);
+    assert!(r.queue(0..3).is_err() && ctx.active_lane() == 0);
+    assert_eq!(finishes(ctx), 1);
+    let ev = ctx.state().events.clone();
+    assert!(ev.last() == Some(&"finish_ok".into()) && ev.contains(&"launch:1".into()));
     assert!(r.check_ready().is_ok());
 
-    r.ctx.reset(0, false);
+    arm(ctx, 0, 0);
     r.queue(0..3).unwrap();
-    assert_eq!(r.ctx.0.launches.load(Ordering::SeqCst), 3);
+    assert_eq!(launches(ctx), 3);
 
     // Failed drain after late failure poisons runner and blocks uploads.
-    r.ctx.reset(3, true);
-    assert!(r.submit(0..3).is_err() && r.ctx.0.finishes.load(Ordering::SeqCst) == 1);
+    arm(ctx, 3, usize::MAX);
+    assert!(r.submit(0..3).is_err() && finishes(ctx) == 1);
     assert!(matches!(r.check_ready(), Err(RunError::Inconsistent)));
     assert!(matches!(r.queue(0..3), Err(RunError::Inconsistent)));
-    assert!(
-        r.held_mut()
-            .upload_at(p.steps[0].write, 0, &[1; 4])
-            .is_err()
-    );
+    let slot = p.steps[0].write;
+    assert!(r.held_mut().upload_at(slot, 0, &[1; 4]).is_err());
 
     // Same-plan replan cannot clear poison while finish still fails.
     assert!(r.replan(&p).is_err());
@@ -345,54 +145,39 @@ fn multilane_failure_drains() {
     assert!(matches!(r.queue(0..3), Err(RunError::Inconsistent)));
 
     // Once full-context finish succeeds, same-plan replan clears poison.
-    r.ctx.reset(0, false);
+    arm(ctx, 0, 0);
     r.replan(&p).unwrap();
-    assert_eq!(r.ctx.0.finishes.load(Ordering::SeqCst), 1);
+    assert_eq!(finishes(ctx), 1);
     assert!(r.check_ready().is_ok());
     r.queue(0..3).unwrap();
-    assert_eq!(r.ctx.0.launches.load(Ordering::SeqCst), 3);
+    assert_eq!(launches(ctx), 3);
 }
 
 #[test]
 fn unified_queue_fence() {
     use tessera_gpukit::device::DeviceBuffer;
     use tessera_mem::Backing;
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let ctx = tessera_gpukit::device::cached_context::<LaneMock>().unwrap();
-    ctx.0.unified.store(true, Ordering::SeqCst);
-    let (ctl, tbl, wt, out) = (
-        Slot::floats(0, 4),
-        Slot::floats(1, 4),
-        Slot::floats(2, 4),
-        Slot::floats(3, 4),
-    );
-    let w = Loaded {
-        weight: 0,
-        slot: wt,
-        share: None,
-        part: None,
-        bytes: None,
-    };
+    let (_guard, ctx) = lanes_ctx();
+    ctx.state().unified = true;
+    let [ctl, tbl, wt, out] = [0, 1, 2, 3].map(|b| Slot::floats(b, 4));
     let plan = Plan {
-        id: Plan::fresh(),
-        buffers: vec![16; 4],
-        zones: vec![0; 4],
         inputs: vec![ctl],
         table: Some(tbl),
-        weights: vec![w],
-        steps: vec![mk_step(0, vec![ctl, wt], out, Some(tbl))],
-        ..Plan::default()
+        weights: vec![weight0(wt)],
+        ..make_plan(vec![16; 4], vec![mk_step(0, vec![ctl, wt], out, Some(tbl))])
     };
-    let mut t = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
-    let mut d = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
-    ctx.reset(0, false);
+    let mut t = Runner::<TinyDevice>::new(plan.clone(), &Settings::default()).unwrap();
+    let mut d = Runner::<TinyDevice>::new(plan.clone(), &Settings::default()).unwrap();
+    let src = ctx.alloc(4).unwrap();
+    ctx.upload(src, &[8; 4]).unwrap();
+    arm(ctx, 0, 0);
     assert!(!DeviceBuffer::pinned(ctx, 16).unwrap().queue_safe());
     for s in [ctl, tbl, wt] {
         let b = t.held().get(s).backing();
         assert!(b.mapped().is_some() && b.queue_safe());
     }
-    let fin = || ctx.0.finishes.load(Ordering::SeqCst);
-    let take = || std::mem::take(&mut *ctx.0.observed.lock().unwrap());
+    let fin = || finishes(ctx);
+    let take = || std::mem::take(&mut ctx.state().observed);
 
     // Host upload and mapped slice drain before mutating queued inputs.
     t.held_mut().upload_at(ctl, 0, &[1, 2, 3, 4]).unwrap();
@@ -419,21 +204,21 @@ fn unified_queue_fence() {
     assert_eq!(fin(), 3);
 
     // copy_from arms fence so reads drain first.
-    t.copy_from(ctl, 0, 12345, 4).unwrap();
+    t.copy_from(ctl, 0, src, 4).unwrap();
     assert_eq!(fin(), 3);
     let _ = (t.held().bytes(ctl).unwrap(), take());
     assert_eq!(fin(), 4);
 
     // Failed drain rejects overwrite and preserves pre-mutation bytes.
     t.queue(0..1).unwrap();
-    ctx.0.fail_finish.store(true, Ordering::SeqCst);
+    ctx.state().fail_finish = usize::MAX;
     assert!(t.held_mut().upload_at(ctl, 0, &[99; 4]).is_err());
     assert!(t.held_mut().mapped_slot(ctl).is_none());
-    ctx.0.fail_finish.store(false, Ordering::SeqCst);
+    ctx.state().fail_finish = 0;
     t.held_mut().upload_at(ctl, 0, &[55; 4]).unwrap();
     assert_eq!(take()[0], vec![8; 4]);
     // Thread-local queue blocks foreign-thread runner and buffer access.
-    ctx.0.local_queue.store(true, Ordering::SeqCst);
+    ctx.state().local_queue = true;
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let (f, c) = (Arc::clone(&t.fence), ctx.clone());
@@ -453,21 +238,18 @@ fn unified_queue_fence() {
     done_tx.send(()).unwrap();
     owner.join().unwrap();
     t.submit(0..1).unwrap();
-    ctx.0.local_queue.store(false, Ordering::SeqCst);
-    ctx.0.unified.store(false, Ordering::SeqCst);
 }
 
 #[test]
 fn l2_persist_knobs() {
     let mib = 1024 * 1024;
     let empty = Knobs::default();
-    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 16), 4 * mib);
-    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 17), 0);
     assert_eq!(l2_persist_bytes_for(&empty, "sm_120", 1), 0);
 
-    let mut off = Knobs::default();
-    off.parse("cuda_l2_persist:mib=0").unwrap();
-    assert_eq!(l2_persist_bytes_for(&off, "sm_121", 1), 0);
+    let mut on = Knobs::default();
+    on.parse("cuda_l2_persist:mib=4").unwrap();
+    assert_eq!(l2_persist_bytes_for(&on, "sm_121", 16), 4 * mib);
+    assert_eq!(l2_persist_bytes_for(&on, "sm_121", 17), 0);
 
     let mut custom = Knobs::default();
     custom.parse("cuda_l2_persist:mib=8").unwrap();
@@ -475,174 +257,147 @@ fn l2_persist_knobs() {
     assert_eq!(l2_persist_bytes_for(&custom, "sm_120", 4), 8 * mib);
     assert_eq!(l2_persist_bytes_for(&custom, "sm_120", 5), 0);
 
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_guard, ctx) = lanes_ctx();
     let mut decode = lane_plan();
     decode.batch_rows = Some(1);
     let mut prefill = lane_plan();
     prefill.batch_rows = Some(32);
 
-    let mut r = Runner::<LaneMock>::new(decode, &Settings::default()).unwrap();
+    let mut r = Runner::<TinyDevice>::new(decode, &Settings::default()).unwrap();
     r.knobs(&empty, "sm_121");
-    r.ctx.reset(0, false);
+    arm(ctx, 0, 0);
     r.submit(0..1).unwrap();
-    assert_eq!(
-        *r.ctx.0.l2_persist.lock().unwrap(),
-        vec![(4096, 64, 4 * mib)]
-    );
+    assert_eq!(ctx.state().l2, vec![(0, 0, 0)]);
+
+    r.knobs(&on, "sm_121");
+    arm(ctx, 0, 0);
+    r.submit(0..1).unwrap();
+    let [(ptr, window, persist)] = ctx.state().l2[..] else {
+        panic!("one L2 window");
+    };
+    assert!(ctx.state().mem.contains_key(&ptr) && (window, persist) == (64, 4 * mib));
+
+    // Smaller scratch need keeps full buffer window.
+    let mut small = lane_plan();
+    small.batch_rows = Some(1);
+    small.buffers = vec![32; 3];
+    r.replan(&small).unwrap();
+    arm(ctx, 0, 0);
+    r.submit(0..1).unwrap();
+    assert_eq!(ctx.state().l2, vec![(ptr, 64, 4 * mib)]);
 
     r.replan(&prefill).unwrap();
-    r.ctx.reset(0, false);
+    arm(ctx, 0, 0);
     r.submit(0..1).unwrap();
-    assert_eq!(*r.ctx.0.l2_persist.lock().unwrap(), vec![(0, 0, 0)]);
+    assert_eq!(ctx.state().l2, vec![(0, 0, 0)]);
 }
 
 #[test]
 fn host_kv_reused() {
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let ctx = tessera_gpukit::device::cached_context::<LaneMock>().unwrap();
-    ctx.0.unified.store(false, Ordering::SeqCst);
-    ctx.0.pin_calls.store(0, Ordering::SeqCst);
-    ctx.0.unpin_calls.store(0, Ordering::SeqCst);
-    ctx.0.peak_pins.store(0, Ordering::SeqCst);
-    let plan_with = |buf: u32| {
-        let slot = Slot::floats(buf, 128);
-        let mut buffers = vec![512; buf as usize + 1];
-        buffers[buf as usize] = 512;
-        let info = KeptInfo {
-            slots: 1,
-            context: 32,
-            width: 4,
-            page_rows: 16,
-            interleaved: false,
-            sparse: false,
-            replicated: false,
-        };
-        Plan {
-            id: Plan::fresh(),
-            buffers,
-            zones: vec![0; buf as usize + 1],
-            kept: vec![(0, slot)],
-            kept_info: vec![info],
-            ..Plan::default()
-        }
+    let (_guard, ctx) = lanes_ctx();
+    let pins = || {
+        let s = ctx.state();
+        (s.pins, s.unpins)
+    };
+    let plan_with = |buf: u32| Plan {
+        kept: vec![(0, Slot::floats(buf, 128))],
+        kept_info: vec![kept_info(1, 32, 4, 16)],
+        ..make_plan(vec![512; buf as usize + 1], Vec::new())
     };
     let p1 = plan_with(0);
     let s1 = p1.kept[0].1;
-    let mut r1 = Runner::<LaneMock>::new(p1, &Settings::default()).unwrap();
+    let mut r1 = Runner::<TinyDevice>::new(p1, &Settings::default()).unwrap();
     assert_eq!(r1.open_host_kv(2, 16, Backed::Own).unwrap(), HostPool::Own);
     let ptr1 = r1.kv.host_ptr(s1);
     assert_ne!(ptr1, 0);
-    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pins(), (1, 0));
 
     // Reload with unchanged KV geometry reuses the pinned pool.
     let saved = r1.take_host_kv().expect("host kv pool");
     drop(r1);
-    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pins(), (1, 0));
 
     let p2 = plan_with(1);
     let s2 = p2.kept[0].1;
-    let mut r2 = Runner::<LaneMock>::new(p2, &Settings::default()).unwrap();
+    let mut r2 = Runner::<TinyDevice>::new(p2, &Settings::default()).unwrap();
     r2.stash_host_kv(Some(saved));
     assert_eq!(r2.open_host_kv(2, 16, Backed::Own).unwrap(), HostPool::Own);
     assert_eq!(r2.kv.host_ptr(s2), ptr1);
-    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pins(), (1, 0));
 
     // Changing pages unpins the old pool before pinning.
     let saved = r2.take_host_kv().expect("host kv pool");
     drop(r2);
-    let mut r3 = Runner::<LaneMock>::new(plan_with(0), &Settings::default()).unwrap();
+    let mut r3 = Runner::<TinyDevice>::new(plan_with(0), &Settings::default()).unwrap();
     r3.stash_host_kv(Some(saved));
     assert_eq!(r3.open_host_kv(4, 16, Backed::Own).unwrap(), HostPool::Own);
-    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(ctx.0.peak_pins.load(Ordering::SeqCst), 1);
+    assert_eq!((pins(), ctx.state().peak_pins), ((2, 1), 1));
     drop(r3);
-    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(pins(), (2, 2));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct NormLaunch(u32, u32, u32);
+pub(super) struct NormLaunch(pub &'static str, pub u32, pub u32, pub u32);
 
 impl Kernel for NormLaunch {
     fn name(&self) -> &'static str {
-        "block_norm"
+        self.0
     }
     fn source(&self) -> Source {
-        Source::Fixed {
-            entry: "block_norm",
-            text: ByBackend::only(Backend::Cuda, "mock"),
-        }
+        OneLaunch(self.0).source()
     }
     fn launches(&self, step: &Step) -> Vec<Launch> {
-        let mut args: Vec<Arg> = step
-            .reads
-            .iter()
-            .chain(std::iter::once(&step.write))
-            .map(|&s| Arg::at(s, 0))
-            .collect();
-        args.push(Arg::value(&self.0));
-        args.push(Arg::value(&self.1));
-        args.push(Arg::value(&self.2));
-        vec![Launch {
-            args,
-            shape: Shape::Line(1),
-        }]
+        let mut l = OneLaunch(self.0).launches(step);
+        for v in [self.1, self.2, self.3] {
+            l[0].args.push(Arg::value(&v));
+        }
+        l
     }
 }
 
 struct SplitMockSum {
-    ctx: LaneMock,
+    ctx: &'static TinyDevice,
     allow_split: bool,
     allow_norm: bool,
-    direct: Option<tessera_run::DirectStage>,
+    direct: Option<DirectStage>,
     events: Vec<(&'static str, u8, u64)>,
 }
+impl SplitMockSum {
+    fn push(&mut self, k: &'static str, from: u64) {
+        self.events.push((k, self.ctx.active_lane(), from));
+    }
+}
 
-impl tessera_run::Sum for SplitMockSum {
-    fn sum(&mut self, from: u64, _: u64, _: usize, _: tessera_mem::DType) -> Result<(), RunError> {
-        self.events.push(("sum", self.ctx.active_lane(), from));
+impl Sum for SplitMockSum {
+    fn sum(&mut self, from: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
+        self.push("sum", from);
         Ok(())
     }
-    fn sum_bf16(
-        &mut self,
-        from: u64,
-        _: u64,
-        _: usize,
-        _: tessera_mem::DType,
-    ) -> Result<bool, RunError> {
-        self.events.push(("sum_bf16", self.ctx.active_lane(), from));
+    fn sum_bf16(&mut self, from: u64, _: u64, _: usize, _: DType) -> Result<bool, RunError> {
+        self.push("sum_bf16", from);
         Ok(true)
     }
-    fn direct_stage(
-        &self,
-        bytes: usize,
-        wire: tessera_mem::DType,
-        bf16: bool,
-    ) -> Option<tessera_run::DirectStage> {
+    fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {
         let d = self.direct?;
-        (bf16 && wire == tessera_mem::DType::Bf16 && bytes <= d.max_bytes).then_some(d)
+        (bf16 && wire == DType::Bf16 && bytes <= d.max_bytes).then_some(d)
     }
-    fn supports_split_sum(&self, _: usize, _: tessera_mem::DType, _: bool) -> bool {
+    fn supports_split_sum(&self, _: usize, _: DType, _: bool) -> bool {
         self.allow_split
     }
-    fn sum_send(&mut self, op: tessera_run::SplitSum) -> Result<bool, RunError> {
-        self.events
-            .push(("sum_send", self.ctx.active_lane(), op.from));
+    fn sum_send(&mut self, op: SplitSum) -> Result<bool, RunError> {
+        self.push("sum_send", op.from);
         Ok(true)
     }
-    fn sum_wait(&mut self, op: tessera_run::SplitSum) -> Result<bool, RunError> {
-        self.events
-            .push(("sum_wait", self.ctx.active_lane(), op.from));
+    fn sum_wait(&mut self, op: SplitSum) -> Result<bool, RunError> {
+        self.push("sum_wait", op.from);
         Ok(true)
     }
-    fn sum_wait_add_norm(&mut self, a: tessera_run::AddNorm) -> Result<bool, RunError> {
+    fn sum_wait_add_norm(&mut self, a: AddNorm) -> Result<bool, RunError> {
         if !self.allow_norm {
             return Ok(false);
         }
-        self.events
-            .push(("sum_wait_norm", self.ctx.active_lane(), a.from));
+        let kind = ["sum_wait_norm", "sum_wait_norm1"][usize::from(a.plus_one)];
+        self.push(kind, a.from);
         Ok(true)
     }
 }
@@ -651,83 +406,55 @@ impl tessera_run::Sum for SplitMockSum {
 fn split_phase_overlap() {
     use tessera_lower::form::BF16_FORM;
     use tessera_lower::kernels::AllReduce;
-    use tessera_mem::DType;
     use tessera_steps::hazard::COMM_LANE;
 
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_guard, ctx) = lanes_ctx();
     let bf = |buf, len| Slot {
         form: BF16_FORM,
         ..Slot::floats(buf, len)
     };
     let n = 4 * 3584;
-    let [
-        h,
-        routed,
-        ar_out,
-        w,
-        sh_mid,
-        sh_out,
-        norm_out,
-        final_in,
-        final_out,
-    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|b| bf(b, if b == 3 { 3584 } else { n }));
-    let ar_k = || {
-        KernelRef::new(AllReduce {
-            len: n,
-            wire: DType::Bf16,
-            bf16: true,
-        })
-    };
+    let q = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| bf(i, if i == 3 { 3584 } else { n }));
+    let (len, wire, bf16) = (n, DType::Bf16, true);
+    let ar_k = || KernelRef::new(AllReduce { len, wire, bf16 });
+    let norm = |name| KernelRef::new(NormLaunch(name, 4, 3584, 1e-5f32.to_bits()));
+    let ol = |s| KernelRef::new(OneLaunch(s));
     // MoE diamond: routed, AR, shared, norm, up+add, final AR.
-    let plan = Plan {
-        id: Plan::fresh(),
-        buffers: vec![n * 2; 9],
-        zones: vec![0; 9],
-        steps: vec![
-            step_k(0, KernelRef::new(OneLaunch("routed")), vec![h], routed),
-            step_k(COMM_LANE, ar_k(), vec![routed], ar_out),
-            step_k(0, KernelRef::new(OneLaunch("sh_gate")), vec![h], sh_mid),
-            step_k(
-                0,
-                KernelRef::new(OneLaunch("sh_down")),
-                vec![sh_mid],
-                sh_out,
-            ),
-            step_k(
-                0,
-                KernelRef::new(NormLaunch(4, 3584, 1e-5f32.to_bits())),
-                vec![ar_out, w],
-                norm_out,
-            ),
-            step_k(
-                0,
-                KernelRef::new(OneLaunch("up_add")),
-                vec![norm_out, sh_out],
-                final_in,
-            ),
-            step_k(0, ar_k(), vec![final_in], final_out),
-        ],
-        ..Plan::default()
+    let steps = |name| {
+        vec![
+            step_of(0, ol("routed"), vec![q[0]], q[1]),
+            step_of(COMM_LANE, ar_k(), vec![q[1]], q[2]),
+            step_of(0, ol("sh_gate"), vec![q[0]], q[4]),
+            step_of(0, ol("sh_down"), vec![q[4]], q[5]),
+            step_of(0, norm(name), vec![q[2], q[3]], q[6]),
+            step_of(0, ol("up_add"), vec![q[6], q[5]], q[7]),
+            step_of(0, ar_k(), vec![q[7]], q[8]),
+        ]
     };
-    let r = Runner::<LaneMock>::new(plan.clone(), &Settings::default()).unwrap();
     let ds = tessera_run::DirectStage {
         base: 0x9000_0000,
         stride: 256 << 10,
         slots: 3,
         max_bytes: 256 << 10,
     };
-    // Split + fused routed_norm + direct_stage: zero lane-1 launches, norm skipped.
-    let mut sum = SplitMockSum {
-        ctx: r.ctx.clone(),
-        allow_split: true,
-        allow_norm: true,
-        direct: Some(ds),
-        events: Vec::new(),
+    let run_split = |name, allow_split, direct| {
+        let plan = make_plan(vec![n * 2; 9], steps(name));
+        let r = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+        let mut sum = SplitMockSum {
+            ctx,
+            allow_split,
+            allow_norm: true,
+            direct,
+            events: Vec::new(),
+        };
+        arm(ctx, 0, 0);
+        r.launch_all(0..7, Some(&mut sum), false)
+            .map_err(tessera_run::rank::Capture::into_error)
+            .unwrap();
+        sum
     };
-    r.ctx.reset(0, false);
-    r.launch_all(0..7, Some(&mut sum), false)
-        .map_err(tessera_run::rank::Capture::into_error)
-        .unwrap();
+    // Split + fused routed_norm + direct_stage: zero lane-1 launches, norm skipped.
+    let sum = run_split("block_norm", true, Some(ds));
     assert_eq!(
         sum.events,
         vec![
@@ -736,34 +463,28 @@ fn split_phase_overlap() {
             ("sum_bf16", 0, ds.base + 2 * ds.stride),
         ]
     );
-    let log = r.ctx.0.log.lock().unwrap().clone();
-    assert!(log.iter().all(|&(_, l)| l == 0));
-    assert_eq!(log.iter().filter(|&&(t, _)| t == "launch").count(), 4);
+    let ev = ctx.state().events.clone();
+    let mut ok = ev.iter().filter(|e| e.starts_with("la"));
+    assert!(ok.all(|e| e.ends_with(":0")));
+    assert_eq!(ev.iter().filter(|e| e.starts_with("launch:")).count(), 4);
 
     // Split disabled: falls back to monolithic COMM_LANE AR.
-    let r3 = Runner::<LaneMock>::new(plan, &Settings::default()).unwrap();
-    let mut sum3 = SplitMockSum {
-        ctx: r3.ctx.clone(),
-        allow_split: false,
-        allow_norm: true,
-        direct: None,
-        events: Vec::new(),
-    };
-    r3.ctx.reset(0, false);
-    r3.launch_all(0..7, Some(&mut sum3), false)
-        .map_err(tessera_run::rank::Capture::into_error)
-        .unwrap();
+    let sum3 = run_split("block_norm", false, None);
     let kinds3: Vec<_> = sum3.events.iter().map(|&(k, l, _)| (k, l)).collect();
     assert_eq!(kinds3, vec![("sum_bf16", COMM_LANE), ("sum_bf16", 0)]);
+    // Norm kernel name picks unit-offset semantics.
+    let sum1 = run_split("block_norm1", true, Some(ds));
+    assert_eq!(sum1.events.len(), 3);
+    assert_eq!(sum1.events[1], ("sum_wait_norm1", 0, ds.base));
 
     // Cross-lane AR after a split window waits on join.
     let s = |b| bf(b, n);
     let ordered = [
-        step_k(0, KernelRef::new(OneLaunch("p")), vec![s(0)], s(1)),
-        step_k(COMM_LANE, ar_k(), vec![s(1)], s(2)),
-        step_k(0, KernelRef::new(OneLaunch("sh")), vec![s(0)], s(3)),
-        step_k(0, KernelRef::new(OneLaunch("j")), vec![s(2), s(3)], s(4)),
-        step_k(COMM_LANE, ar_k(), vec![s(4)], s(5)),
+        step_of(0, KernelRef::new(OneLaunch("p")), vec![s(0)], s(1)),
+        step_of(COMM_LANE, ar_k(), vec![s(1)], s(2)),
+        step_of(0, KernelRef::new(OneLaunch("sh")), vec![s(0)], s(3)),
+        step_of(0, KernelRef::new(OneLaunch("j")), vec![s(2), s(3)], s(4)),
+        step_of(COMM_LANE, ar_k(), vec![s(4)], s(5)),
     ];
     let refs: Vec<&Step> = ordered.iter().collect();
     let lanes = [0, 0, 0, 0, COMM_LANE];
@@ -776,37 +497,36 @@ fn split_phase_overlap() {
 
 #[test]
 fn stage_upload_download() {
-    let ctx: &'static LaneMock = Box::leak(Box::new(LaneMock::default()));
+    let ctx: &'static TinyDevice = Box::leak(Box::new(TinyDevice::open().unwrap()));
+    ctx.state().lanes = true;
+    let dst = ctx.alloc(MIN_STAGE_BYTES).unwrap();
     let mut stage = IoStage::new(ctx);
     let data = vec![42u8; MIN_STAGE_BYTES];
-    assert!(!stage.upload(4096, &[1u8; 64]).unwrap());
-    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 0);
+    assert!(!stage.upload(dst, &[1u8; 64]).unwrap());
+    assert_eq!(ctx.state().pins, 0);
 
-    assert!(stage.upload(4096, &data).unwrap());
+    assert!(stage.upload(dst, &data).unwrap());
     assert!(stage.has_pending());
-    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.state().pins, 1);
     stage.drain().unwrap();
     assert!(!stage.has_pending());
-    assert_eq!(
-        ctx.0.observed.lock().unwrap().as_slice(),
-        std::slice::from_ref(&data)
-    );
+    assert_eq!(ctx.state().observed, std::slice::from_ref(&data));
 
     // Steady-state reuse does not re-pin. Drop drains before unpin.
-    assert!(stage.upload(4096, &data).unwrap());
-    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+    assert!(stage.upload(dst, &data).unwrap());
+    assert_eq!(ctx.state().pins, 1);
     drop(stage);
-    assert_eq!(ctx.0.unpin_calls.load(Ordering::SeqCst), 1);
-    assert!(ctx.0.pins.lock().unwrap().is_empty());
+    assert_eq!(ctx.state().unpins, 1);
+    assert!(ctx.state().pinned.is_empty());
 
     // Unified device bypasses staging completely.
-    ctx.0.unified.store(true, Ordering::SeqCst);
+    ctx.state().unified = true;
     let mut uni = IoStage::new(ctx);
-    assert!(!uni.upload(4096, &data).unwrap());
-    assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+    assert!(!uni.upload(dst, &data).unwrap());
+    assert_eq!(ctx.state().pins, 1);
 }
 
-fn kn_plan() -> (Plan, Slot) {
+pub(crate) fn kn_plan() -> (Plan, Slot) {
     let form = tessera_lower::form::named("mxfp4").unwrap();
     let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], 4 * 768 * 1024);
     let w = Slot {
@@ -817,8 +537,8 @@ fn kn_plan() -> (Plan, Slot) {
         dims,
         shape,
     };
-    let mut s = mk_step(0, vec![w, w], Slot::floats(2, 768), None);
-    s.kernel = KernelRef::new(OneLaunch("kn"));
+    let k = KernelRef::new(OneLaunch("kn"));
+    let s = step_of(0, k, vec![w, w], Slot::floats(2, 768));
     let plan = Plan {
         steps: vec![s],
         buffers: vec![64, w.start() + w.bytes(), 768 * 4],
@@ -830,29 +550,22 @@ fn kn_plan() -> (Plan, Slot) {
 
 #[test]
 fn mx4_kn_cache() {
-    let ctx = LaneMock::default();
+    let (_guard, ctx) = lanes_ctx();
     let (plan, w) = kn_plan();
-    let mut c = crate::mx4_kn::Mx4KnCache::<LaneMock>::default();
+    let mut c = crate::mx4_kn::Mx4KnCache::<TinyDevice>::default();
     c.bind_plan(&plan);
-    assert!(c.ensure(&ctx, |_| 0x2000, |_| 64, || Ok(())).is_err());
-    assert!(
-        c.ensure(&ctx, |_| 0x2000, |_| w.bytes(), || Ok(()))
-            .unwrap()
-    );
-    assert!(
-        !c.ensure(&ctx, |_| 0x2000, |_| w.bytes(), || Ok(()))
-            .unwrap()
-    );
-    assert_eq!(ctx.0.launches.load(Ordering::SeqCst), 1);
+    assert!(c.ensure(ctx, |_| 0x2000, |_| 64, || Ok(())).is_err());
+    assert!(c.ensure(ctx, |_| 0x2000, |_| w.bytes(), || Ok(())).unwrap());
+    assert!(!c.ensure(ctx, |_| 0x2000, |_| w.bytes(), || Ok(())).unwrap());
+    assert_eq!(launches(ctx), 1);
     assert_ne!(c.ptr(0x2000, w), 0);
     assert_eq!(c.bytes(), w.bytes() as u64);
-    assert!(c.ensure(&ctx, |_| 0x2000, |_| 64, || Ok(())).is_err());
+    assert!(c.ensure(ctx, |_| 0x2000, |_| 64, || Ok(())).is_err());
     assert_eq!(c.take_overlapping(0x2040, 64).len(), 1);
     assert_eq!(c.ptr(0x2000, w), 0);
     assert_eq!(c.bytes(), 0);
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut r = Runner::<LaneMock>::new(plan, &Settings::default()).unwrap();
-    r.ctx.reset(0, false);
+    let mut r = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+    arm(ctx, 0, 0);
     r.base.budget = Some(r.base.held.total());
     assert!(matches!(
         r.ensure_mx4_kn(None),
@@ -861,47 +574,57 @@ fn mx4_kn_cache() {
     assert_eq!(r.mx4_kn.bytes(), 0);
     r.base.budget = None;
     r.ensure_mx4_kn(None).unwrap();
-    r.trim_mx4_kn().unwrap();
+    r.trim_mx4_kn(&mut None).unwrap();
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
     r.mx4_kn.bind_plan(&Plan::default());
-    r.trim_caches_with(None, tessera_run::CacheTrim::Partial)
-        .unwrap();
+    r.trim_caches_with(None, CacheTrim::Partial).unwrap();
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
-    r.ctx.reset(0, true);
-    assert!(r.trim_mx4_kn().is_err());
+    arm(ctx, 0, usize::MAX);
+    assert!(r.trim_mx4_kn(&mut None).is_err());
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
-    r.ctx.reset(0, false);
-    r.trim_caches_with(None, tessera_run::CacheTrim::Full)
-        .unwrap();
+    arm(ctx, 0, 0);
+    r.trim_caches_with(None, CacheTrim::Full).unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
 
-fn kn_runner() -> Runner<LaneMock> {
-    let mut r = Runner::<LaneMock>::new(kn_plan().0, &Settings::default()).unwrap();
-    r.ctx.reset(0, false);
+fn kn_runner() -> Runner<TinyDevice> {
+    let mut r = Runner::<TinyDevice>::new(kn_plan().0, &Settings::default()).unwrap();
+    arm(r.ctx, 0, 0);
     r.ensure_mx4_kn(None).unwrap();
     assert!(r.mx4_kn.bytes() > 0);
     r
 }
 
 #[test]
-fn mx4_kn_cache_retry() {
-    check_bind_budget(true);
+fn mx4_kn_bind_budget() {
+    // Alloc retry, then a rounded weight, under a tight budget.
+    for fail_alloc in [true, false] {
+        let _guard = lanes_ctx();
+        let mut r = kn_runner();
+        tap_seed(&mut r);
+        // A two-byte weight needs a four-byte minimum physical allocation.
+        let mut slot = Slot::floats(0, 1);
+        slot.form = tessera_lower::form::BF16_FORM;
+        let mut next = Plan::default();
+        (next.buffers, next.zones, next.weights) = (vec![2], vec![0], vec![weight0(slot)]);
+        let estimated = r.base.held.plan_bytes(&next, |_, _| None);
+        let (mx4, drop_saves) = (r.mx4_kn.bytes(), r.base.held.scratch_reclaimable(&next));
+        r.base.budget = Some(estimated + r.base.stage + r.tap_stage.alloc_bytes() + mx4);
+        r.ctx.state().fail_alloc = fail_alloc;
+        r.replan(&next).unwrap();
+        assert!(!r.ctx.state().fail_alloc);
+        assert_eq!(r.base.held.total(), estimated - if fail_alloc { drop_saves } else { 0 });
+        // Retry reclaims MX4 and unused scratch after failed alloc.
+        assert_eq!(r.mx4_kn.bytes(), if fail_alloc { 0 } else { mx4 });
+        assert_eq!(r.tap_stage.alloc_bytes(), 4096);
+    }
 }
 
-#[test]
-fn mx4_kn_cache_rounding() {
-    check_bind_budget(false);
-}
-
-fn check_bind_budget(fail_alloc: bool) {
+fn tap_seed(r: &mut Runner<TinyDevice>) {
     use tessera_run::{TapStageOp, TapStageOut};
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut r = kn_runner();
-    let TapStageOut::Addr { epoch, .. } = r
-        .tap_stage(TapStageOp::Alloc { slot: 0, bytes: 8 })
-        .unwrap()
-    else {
+    let alloc_op = TapStageOp::Alloc { slot: 0, bytes: 8 };
+    let alloc = r.tap_stage(alloc_op).unwrap();
+    let TapStageOut::Addr { epoch, .. } = alloc else {
         panic!("tap not allocated");
     };
     r.tap_stage(TapStageOp::Write {
@@ -911,62 +634,263 @@ fn check_bind_budget(fail_alloc: bool) {
         src: &[7],
     })
     .unwrap();
-    // A two-byte weight needs a four-byte minimum physical allocation.
-    let slot = Slot {
-        form: tessera_lower::form::BF16_FORM,
-        ..Slot::floats(0, 1)
-    };
-    let next = Plan {
-        buffers: vec![2],
-        zones: vec![0],
-        weights: vec![Loaded {
-            weight: 0,
-            slot,
-            share: None,
-            part: None,
-            bytes: None,
-        }],
-        ..Default::default()
-    };
-    let estimated = r.base.held.plan_bytes(&next, |_, _| None);
-    let budget = estimated + r.base.stage + r.tap_stage.alloc_bytes() + r.mx4_kn.bytes();
-    r.base.budget = Some(budget);
-    r.ctx.0.fail_alloc.store(fail_alloc, Ordering::SeqCst);
-    r.replan(&next).unwrap();
-    assert!(!r.ctx.0.fail_alloc.load(Ordering::SeqCst));
-    assert_eq!(r.base.held.total(), estimated + 2);
-    assert_eq!(r.mx4_kn.bytes(), 0);
-    assert_eq!(r.tap_stage.alloc_bytes(), 4096);
 }
-
 #[test]
 fn mx4_kn_cache_dirty() {
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lanes_ctx();
     let mut r = kn_runner();
-    let next = Plan {
-        buffers: vec![8192],
-        zones: vec![0],
-        ..Default::default()
-    };
+    let mut next = Plan::default();
+    (next.buffers, next.zones) = (vec![8192], vec![0]);
     let bytes = r.mx4_kn.bytes();
-    r.ctx.reset(0, true);
+    arm(r.ctx, 0, usize::MAX);
     assert!(r.replan(&next).is_err());
     assert!(r.dirty);
     assert_eq!(r.base.held.bound_indices().len(), 1);
     assert!(r.has_idle_kn());
     assert!(r.trim_caches().is_err());
     assert_eq!(r.mx4_kn.bytes(), bytes);
-    r.ctx.reset(0, false);
+    arm(r.ctx, 0, 0);
     r.trim_caches().unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
 
+/// Plan with one pageable weight and extra scratch.
+fn page_plan(id: u64, stride: usize, extra: usize) -> Plan {
+    expert_plan(id, 8, stride, extra)
+}
+
+/// Plan with `experts` pageable experts and extra scratch.
+fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {
+    let len = 2 * experts as usize * stride;
+    let weight = Slot {
+        buffer: 0,
+        offset: 0,
+        len,
+        form: tessera_lower::form::named("trellis_k4").unwrap(),
+        dims: 3,
+        shape: [experts, 128, (stride / 64) as u32, 0],
+    };
+    let out = Slot::floats(if extra > 0 { 2 } else { 1 }, 16);
+    let b = weight.bytes();
+    let buffers = if extra > 0 {
+        vec![b, extra, 64]
+    } else {
+        vec![b, 64]
+    };
+    let step = step_of(0, KernelRef::new(OneLaunch("step")), vec![weight], out);
+    let mut plan = make_plan(buffers, vec![step]);
+    plan.id = id;
+    plan.weights.push(weight0(weight));
+    plan
+}
+fn stream_settings(memory: u64, staging: bool) -> Settings {
+    let mut s = Settings::default();
+    (s.memory, s.weight_streaming, s.weight_staging) = (Memory::Bytes(memory), true, staging);
+    s
+}
 #[test]
-fn mx4_kn_cache_cold() {
-    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut r = kn_runner();
-    let next = lane_plan();
-    r.base.budget = Some(r.base.held.total() + r.base.stage);
-    r.replan(&next).unwrap();
-    assert_eq!(r.mx4_kn.bytes(), 0);
+fn validate_plan_paged() {
+    let (_guard, _ctx) = lock_ctx();
+    let plan = page_plan(Plan::fresh(), 1024, 0);
+    let r = Runner::<TinyDevice>::new(plan.clone(), &stream_settings(4096, false)).unwrap();
+    assert!(r.pager.is_some());
+    let (vram, held) = (r.pager.as_ref().unwrap().vram_bytes(), r.base.held.total());
+    let (mut raw, scratch) = (plan.clone(), page_plan(Plan::fresh(), 1024, 2000));
+    raw.id = Plan::fresh();
+    assert!(r.validate_plan(&raw).is_ok() && r.validate_plan(&scratch).is_ok());
+    let big = page_plan(Plan::fresh(), 8192, 8192);
+    let raw_sum: u64 = big.buffers.iter().map(|&b| b as u64).sum();
+    let err = r.validate_plan(&big).unwrap_err();
+    let RunError::OverBudget { planned, budget } = err else {
+        panic!("expected over budget, got {err:?}");
+    };
+    assert_eq!(budget, 4096);
+    assert!(planned < raw_sum, "{planned} >= {raw_sum}");
+    let p = r.pager.as_ref().unwrap();
+    assert_eq!((p.vram_bytes(), r.base.held.total()), (vram, held));
+    assert_eq!(p.cached_size(raw.id), None);
+    assert_eq!(p.cached_size(scratch.id), None);
+    assert_eq!(p.cached_size(big.id), None);
+    let mut s = stream_settings(4096, false);
+    s.memory_reserve = 512;
+    let rr = Runner::<TinyDevice>::new(plan, &s).unwrap();
+    let (b, rp) = (&rr.base, rr.pager.as_ref().unwrap());
+    assert!(b.avail_budget() == Some(3584) && b.reserve == 512 && b.reserve_charged == 512);
+    assert!(rp.vram_bytes() < p.vram_bytes() && b.held.total() + rp.vram_bytes() <= 3584);
+}
+fn small_runner(memory: u64) -> Runner<TinyDevice> {
+    let plan = make_plan(vec![64], Vec::new());
+    Runner::<TinyDevice>::new(plan, &stream_settings(memory, false)).unwrap()
+}
+fn check_one(res: Result<(), RunError>, fits: bool) {
+    match res {
+        Ok(()) => assert!(fits),
+        Err(RunError::OverBudget { .. }) => assert!(!fits),
+        Err(e) => panic!("unexpected {e:?}"),
+    }
+}
+fn check_parity(r: &mut Runner<TinyDevice>, plan: &Plan, fits: bool) {
+    check_one(r.validate_plan(plan), fits);
+    check_one(r.replan(plan), fits);
+}
+fn fixed_runner(budget: u64) -> Runner<TinyDevice> {
+    let settings = stream_settings(16400, true);
+    let mut r = Runner::new(expert_plan(Plan::fresh(), 16, 1024, 0), &settings).unwrap();
+    let fixed = r.pager.as_ref().unwrap().fixed_vram_bytes();
+    assert!(fixed > 64, "expected a non-empty staging ring");
+    let p = r.pager.as_mut().unwrap();
+    p.fit_need(r.ctx, 0, fixed + 512).unwrap();
+    assert_eq!(p.vram_bytes(), fixed);
+    r.base.budget = Some(budget);
+    r
+}
+#[test]
+fn validate_plan_parity() {
+    let (_guard, _ctx) = lock_ctx();
+    let mut r = small_runner(8192);
+    assert!(r.stash_spans(&[(0, 0, 1)]).unwrap().is_some());
+    let paged = page_plan(Plan::fresh(), 1024, 3584);
+    check_parity(&mut r, &paged, false);
+    r.clear_stash();
+    check_parity(&mut r, &paged, true);
+    drop(r);
+    let mut slot = Slot::floats(1, 1);
+    slot.buffer = 1;
+    slot.form = tessera_lower::form::BF16_FORM;
+    let mut tap = Plan::default();
+    (tap.buffers, tap.zones, tap.weights) = (vec![64, 2], vec![0, 0], vec![weight0(slot)]);
+    for (memory, fits) in [(4164, true), (4163, false)] {
+        let mut r = small_runner(memory);
+        tap_seed(&mut r);
+        check_parity(&mut r, &tap, fits);
+        if fits {
+            assert_eq!(r.base.held.total() + r.tap_stage.alloc_bytes(), 4164);
+        }
+    }
+    let next = expert_plan(Plan::fresh(), 16, 1024, 0);
+    let probe = fixed_runner(0);
+    let p = probe.pager.as_ref().unwrap();
+    let rewritten = p.rewrite_layout(&next);
+    let split = probe.base.held.split_var_weights(&rewritten, false);
+    let sized = |w, part| p.slot_bytes(w, part);
+    let reused = probe.base.held.reuse_weights(split.as_ref(), sized);
+    let expanded = probe.base.held.plan_bytes(reused.as_ref(), sized);
+    let pre = expanded - probe.base.held.scratch_reclaimable(reused.as_ref());
+    let stage = (tessera_run::run::stage_bytes(reused.as_ref()) as u64).max(probe.base.stage);
+    let fixed = pre + p.fixed_vram_bytes() + stage;
+    drop(probe);
+    for (budget, fits) in [(fixed, true), (fixed - 1, false)] {
+        let mut r = fixed_runner(budget);
+        let snap = |r: &Runner<TinyDevice>| {
+            let p = r.pager.as_ref().unwrap();
+            (r.base.held.total(), p.vram_bytes(), p.cached_size(next.id))
+        };
+        let before = snap(&r);
+        check_one(r.validate_plan(&next), fits);
+        assert_eq!(snap(&r), before);
+        check_one(r.replan(&next), fits);
+        if fits {
+            assert_eq!(snap(&r).1, before.1);
+            assert_eq!(r.base.held.total() + before.1, fixed);
+        }
+    }
+}
+
+#[test]
+fn cached_swap_skips_ready() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tessera_gpukit::Error as GpuError;
+    use tessera_lower::Resident;
+    use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ResKernel;
+    impl Kernel for ResKernel {
+        fn name(&self) -> &'static str {
+            "res"
+        }
+        fn source(&self) -> Source {
+            Source::Fixed {
+                entry: "res",
+                text: ByBackend::only(Backend::Cuda, "mock"),
+            }
+        }
+        fn launches(&self, _: &Step) -> Vec<Launch> {
+            vec![Launch {
+                args: Vec::new(),
+                shape: Shape::Line(1),
+            }]
+        }
+        fn resident(&self) -> Option<Resident> {
+            Some(Resident {
+                threads: 32,
+                shared: 0,
+                scratch: 0,
+                lanes: Vec::new(),
+            })
+        }
+    }
+    struct CountGrid {
+        opens: Arc<AtomicUsize>,
+        fail_at: Arc<AtomicUsize>,
+    }
+    impl Grid for CountGrid {
+        fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
+            let n = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_at.load(Ordering::SeqCst) == n {
+                return Err(RunError::Gpu(GpuError::Gpu("injected open fail")));
+            }
+            Ok(())
+        }
+        fn launch(
+            &mut self,
+            _: &KernelRef,
+            _: &[Item],
+            _: &[KeptDesc],
+            _: &[u32],
+        ) -> Result<(), RunError> {
+            Ok(())
+        }
+    }
+    let (_guard, _ctx) = lanes_ctx();
+    let mut e0 = lane_plan();
+    e0.steps[0].kernel = KernelRef::new(ResKernel);
+    let mut e2 = lane_plan();
+    e2.steps[0].kernel = KernelRef::new(ResKernel);
+    e2.steps[1].kernel = KernelRef::new(ResKernel);
+    let e1 = lane_plan();
+    let (e0, e1, e2) = (Arc::new(e0), Arc::new(e1), Arc::new(e2));
+    let (opens, fail_at) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut r = Runner::<TinyDevice>::new((*e0).clone(), &Settings::default()).unwrap();
+    r.persist(Box::new(CountGrid {
+        opens: Arc::clone(&opens),
+        fail_at: Arc::clone(&fail_at),
+    }))
+    .unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    for _ in 0..4 {
+        r.replan_shared(Arc::clone(&e1)).unwrap();
+        r.replan_shared(Arc::clone(&e0)).unwrap();
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    // Populate cache with 2-step e2, then return to e0.
+    r.replan_shared(Arc::clone(&e2)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+    r.replan_shared(Arc::clone(&e0)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 4);
+    // Inject failure on 2nd open during cached swap to e2.
+    fail_at.store(6, Ordering::SeqCst);
+    assert!(r.replan_shared(Arc::clone(&e2)).is_err());
+    assert_eq!(opens.load(Ordering::SeqCst), 6);
+    // Immediate retry of e2 must reopen both steps.
+    fail_at.store(0, Ordering::SeqCst);
+    r.replan_shared(Arc::clone(&e2)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 8);
+    // Mid-open failure on e2 invalidates grid_plan for e0 too.
+    r.replan_shared(Arc::clone(&e0)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 9);
+    fail_at.store(11, Ordering::SeqCst);
+    assert!(r.replan_shared(Arc::clone(&e2)).is_err());
+    fail_at.store(0, Ordering::SeqCst);
+    r.replan_shared(Arc::clone(&e0)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 12);
 }

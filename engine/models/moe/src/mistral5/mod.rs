@@ -7,7 +7,7 @@ mod parts;
 
 pub use mtp::{mtp_config, mtp_stepper, mtp_stepper_host_embed, mtp_tap_layer};
 pub use parts::{Block, FfnBlock, Mixer, Moe, RotatedMoe, Routed, WideReadout};
-use parts::{declare_block, gdp_cache, wide_init};
+use parts::{GdpStep, MqaStep, declare_block, gdp_cache, wide_init};
 use tessera_models_core::shared::{Stack, Steps, TapSink, part, port, rows};
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -29,6 +29,8 @@ pub(super) const IDX_RAW: DimName = DimName::named("IdxRaw");
 pub(super) const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 pub(super) const INDEX_DIM: DimName = DimName::named("IndexDim");
 pub(super) const INDEX_KEEP: DimName = DimName::named("IndexKeep");
+/// Active vocabulary prefix for headless MTP unembed.
+const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
 
 /// Nano 95B hybrid sublayer pattern.
 const NANO_PATTERN: &str =
@@ -66,6 +68,7 @@ pub struct BlockSpec {
     pub ffn: FfnKind,
     pub has_indexer: bool,
     pub mixer_sub: usize,
+    pub routed_ffn: Option<u64>,
     pub ffn_sub: Option<usize>,
 }
 
@@ -101,6 +104,7 @@ pub fn parse_pattern(pattern: &str, sharing: Option<&str>) -> Result<Vec<BlockSp
                     has_indexer,
                     mixer_sub: idx,
                     ffn_sub: None,
+                    routed_ffn: None,
                 });
             }
             '-' | 'E' => {
@@ -163,6 +167,7 @@ pub struct Config {
     pub index: IndexConfig,
     pub blocks: Vec<BlockSpec>,
     pub eps: f32,
+    pub tree_verify: bool,
 }
 
 impl Config {
@@ -204,6 +209,7 @@ impl Config {
             },
             blocks,
             eps: 1e-5,
+            tree_verify: false,
         }
     }
 
@@ -328,9 +334,23 @@ enum BlockCache {
     Mqa { kv: [Kept; 2], index: Option<Kept> },
 }
 
-tessera_models_core::pass!('a, Config, Vec<BlockCache>);
+struct Pass<'a> {
+    m: &'a Model,
+    c: &'a Config,
+    positions: &'a Tensor,
+    step: Option<(&'a Tensor, &'a [BlockCache])>,
+    tree: Option<(&'a Tensor, &'a Tensor, &'a Tensor)>,
+}
 
 impl Pass<'_> {
+    fn lead(&self, rest: impl IntoIterator<Item = DimExpr>) -> Vec<DimExpr> {
+        let lead = match self.step {
+            Some(_) => vec![Rows.into()],
+            None => rows([]),
+        };
+        lead.into_iter().chain(rest).collect()
+    }
+
     fn run_block<R: Routed>(&self, l: usize, blk: &Block<R>, streams: &Tensor) -> Tensor {
         let (m, c) = (self.m, self.c);
         let lead = self.lead([]);
@@ -348,14 +368,31 @@ impl Pass<'_> {
             let [y_attn] = m.composite(Composite::Attention, || match &blk.mixer {
                 Mixer::Gdp(gdp) => {
                     let st = self.step.as_ref().map(|(sl, cs)| match &cs[l] {
-                        BlockCache::Gdp { conv, state } => (conv, state, [*sl, self.positions]),
+                        BlockCache::Gdp { conv, state } => {
+                            let (pos, parents) = match self.tree {
+                                Some((rp, _, pa)) => (rp, Some(pa)),
+                                None => (self.positions, None),
+                            };
+                            GdpStep {
+                                conv,
+                                state,
+                                ids: [*sl, pos],
+                                parents,
+                            }
+                        }
                         BlockCache::Mqa { .. } => panic!("expected GDP cache at block {l}"),
                     });
                     [gdp.apply(m, c, &x_attn, &lead, st)]
                 }
                 Mixer::Mqa { attn, indexer } => {
+                    let tree_meta = self.tree.map(|(_, meta, _)| meta);
                     let st = self.step.as_ref().map(|(sl, cs)| match &cs[l] {
-                        BlockCache::Mqa { kv, index } => (*sl, kv, index.as_ref()),
+                        BlockCache::Mqa { kv, index } => MqaStep {
+                            slots: sl,
+                            kv,
+                            index: index.as_ref(),
+                            tree_meta,
+                        },
                         BlockCache::Gdp { .. } => panic!("expected MQA cache at block {l}"),
                     });
                     [attn.apply(
@@ -442,6 +479,7 @@ pub fn forward<R: Routed>(
         c,
         positions,
         step: None,
+        tree: None,
     };
     pass.logits_taps(w, tokens, None, &[]).0
 }
@@ -471,14 +509,20 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         name: Rows,
         size: Size::Bounded(c.stack.max_context),
     });
+    if !c.stack.taps.is_empty() {
+        dims.push(Dim {
+            name: DRAFT_VOCAB,
+            size: Size::Bounded(c.stack.vocab),
+        });
+    }
     let m = Model::new(dims);
     let w: Mistral5<R> = Mistral5::declare_with(&m, c, !host_embed);
+    let masked = c.stack.steps == Steps::Masked;
     let ple_port = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
-    let ([tok, pos, slots], ple, allowed) =
-        step_ports_with(&m, c.stack.steps == Steps::Masked, ple_port);
+    let ([tok, pos, slots], ple, allowed) = step_ports_with(&m, masked, ple_port);
     let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
-    let caches = c
+    let caches: Vec<BlockCache> = c
         .blocks
         .iter()
         .map(|spec| match spec.mixer {
@@ -496,20 +540,51 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         m: &m,
         c,
         positions: &pos,
-        step: Some((&slots, caches)),
+        step: Some((&slots, &caches)),
+        tree: None,
     };
     let (logits, taps) = pass.logits_taps(&w, &tok, ple.as_ref(), &c.stack.taps);
-    let g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
-    if c.stack.taps.is_empty() {
+    let mut g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
+    if !c.stack.taps.is_empty() {
+        let [h_in] = m.entry(
+            EntryKind::Forward,
+            [port(Role::Taps, [Rows, Hidden], DType::F32)],
+        );
+        let head_sub = w.head.stored().slice(0, 0u64, DRAFT_VOCAB);
+        let head_logits = h_in.matmul_rows(&head_sub);
+        let head_ids = head_logits.top_k(1u64).reshape([Rows]);
+        let top_k = 16u64.min(c.stack.vocab);
+        let head_top = head_logits.top_k(top_k);
+        let head_vals = head_logits.take(&head_top);
+        g = m.finish([
+            (Role::Tokens, &head_ids),
+            (Role::Logits, &head_logits),
+            (Role::Candidates, &head_top),
+            (Role::Picks, &head_vals),
+        ]);
+    }
+    if !c.tree_verify {
         return g;
     }
-    let [h_in] = m.entry(
-        EntryKind::Forward,
-        [port(Role::Taps, [Rows, Hidden], DType::F32)],
-    );
-    let head_logits = h_in.matmul(&w.head);
-    let head_ids = head_logits.top_k(1u64).reshape([Rows]);
-    m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
+    let ([ttok, tkv, tslot, trope, tmeta, tpar], tple, tallowed) =
+        crate::tree_verify_entry(&m, host_embed, masked);
+    let tpass = Pass {
+        m: &m,
+        c,
+        positions: &tkv,
+        step: Some((&tslot, &caches)),
+        tree: Some((&trope, &tmeta, &tpar)),
+    };
+    let (tlogits, ttaps) = tpass.logits_taps(&w, &ttok, tple.as_ref(), &c.stack.taps);
+    let _ = pick(&m, &tlogits, tallowed.as_ref(), ttaps.as_ref());
+    let mut kept = Vec::new();
+    for cache in &caches {
+        if let BlockCache::Mqa { kv, index } = cache {
+            kept.extend([&kv[0], &kv[1]]);
+            kept.extend(index.as_ref());
+        }
+    }
+    crate::compact_kv_entry(&m, kept)
 }
 
 tessera_models_core::traced!("mistral5", Config::mistral5_small, Config::nano, [Moe]);

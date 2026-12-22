@@ -1,10 +1,13 @@
 //! End-to-end bounded KV engine, compaction, and batch tests.
 
+pub use crate::bounded_guards::{bounded_check_presets, bounded_check_rewrite_guards};
 use tessera_engine::testing::{host_settings, row};
 use tessera_engine::{
-    Allowed, Batch, BoundedKvConfig, BoundedKvMode, Engine, Event, Fair, Recipe, Request, Row,
-    Sampling, Weight,
+    Allowed, Batch, BoundedKvConfig, BoundedKvMode, Compute, Engine, Event, Fair, Graph, Launch,
+    Op, Pins, Recipe, Request, Role, Row, Sampling, Weight, form::BF16_FORM,
 };
+use tessera_graph::Pairs;
+use tessera_lower::{Device, Platform, Settings};
 use tessera_run_device::testing::runs;
 use tessera_testkit::max_abs_diff;
 
@@ -65,6 +68,10 @@ pub fn frame(mode: BoundedKvMode) -> BoundedKvConfig {
 /// Warmup matches full KV and compaction works in `Batch`.
 pub fn bounded_compact_batch(m: Setup) {
     let (cfg_m, cfg_s) = (frame(BoundedKvMode::Merge), frame(BoundedKvMode::Streaming));
+    let cfg_z = BoundedKvConfig {
+        bias_scale: 0.0,
+        ..cfg_m
+    };
     let c_max = cfg_m.c_max();
     let rows: Vec<Row> = (0..600)
         .map(|i| row(0, ((i * 7 + 3) % 60 + 1) as u32, i as u32))
@@ -73,14 +80,15 @@ pub fn bounded_compact_batch(m: Setup) {
     for s in runs() {
         let host = s.gpu().is_none();
         let want = open_w(&m, &s, None).last_logits(&rows[..c_max]).unwrap().0;
-        for cfg in [cfg_s, cfg_m] {
+        for cfg in [cfg_s, cfg_z, cfg_m] {
             let mut b = open_w(&m, &s, Some(cfg));
             let got = b.last_logits(&rows[..c_max]).unwrap().0;
             let rel = max_abs_diff(&got, &want) / want.iter().fold(1.0f32, |m, x| m.max(x.abs()));
             assert!(
                 rel < 1e-5 && (host || rel == 0.0) && b.bounded_stats(0).unwrap().compactions == 0,
-                "host={host}, mode={:?}, relative error={rel:e}",
-                cfg.mode
+                "host={host}, mode={:?}, bias={}, relative error={rel:e}",
+                cfg.mode,
+                cfg.bias_scale
             );
             b.reset_slot(0);
             let (logits, vocab) = b.last_logits(&rows).unwrap();
@@ -162,5 +170,127 @@ pub fn bounded_reuse_prefix(m: Setup) {
         assert_eq!(both[0].0, hit.0);
         assert_eq!(both[1].0, cold(&prompt(3)).0);
         assert!(b.totals().unwrap().hits >= 3);
+    }
+}
+
+/// Compacts a NoPE aliased MLA model past `C_max`.
+pub fn bounded_compact_nope(m: Setup) {
+    let rows: Vec<Row> = (0..400)
+        .map(|i| row(0, ((i * 7 + 3) % 60 + 1) as u32, i as u32))
+        .collect();
+    let full = open_w(&m, &host_settings(), None).global_kv_bytes();
+    for mode in [BoundedKvMode::Streaming, BoundedKvMode::Merge] {
+        let mut e = open_w(&m, &host_settings(), Some(frame(mode)));
+        let bp = e.bounded_plan().unwrap();
+        assert!(
+            bp.layers
+                .iter()
+                .all(|l| l.k_kept == l.v_kept && l.rope.is_none())
+        );
+        let (logits, vocab) = e.last_logits(&rows).unwrap();
+        let st = e.bounded_stats(0).unwrap();
+        assert!(logits.len() == vocab && logits.iter().all(|v| v.is_finite()));
+        assert!(st.t_true == 400 && st.compactions >= 2 && st.global_kv_bytes * 8 == full);
+    }
+}
+
+/// Checks `Role::SlotBias` gating and fast `sm_121` attention selection.
+pub fn bounded_bias_gate(graphs: [(&str, Graph); 3]) {
+    let mk = |mode, bias_scale| BoundedKvConfig {
+        bias_scale,
+        ..frame(mode)
+    };
+    assert!(!mk(BoundedKvMode::Streaming, 1.0).uses_slot_bias());
+    assert!(!mk(BoundedKvMode::Streaming, 0.0).uses_slot_bias());
+    assert!(!mk(BoundedKvMode::Merge, 0.0).uses_slot_bias());
+    assert!(!mk(BoundedKvMode::Merge, -0.0).uses_slot_bias());
+    assert!(!mk(BoundedKvMode::Merge, f32::NAN).uses_slot_bias());
+    assert!(!mk(BoundedKvMode::Merge, -1.0).uses_slot_bias());
+    assert!(mk(BoundedKvMode::Merge, 1.0).uses_slot_bias());
+    assert!(mk(BoundedKvMode::Merge, 0.5).uses_slot_bias());
+
+    let plat = Platform::preset("cuda", "sm_121").unwrap();
+    let bf16 = Recipe {
+        pins: Pins::all(BF16_FORM),
+        compute: Compute::Bf16,
+        ..Recipe::default()
+    };
+    let sm121 = Device::guess(&Settings::default()).on(plat);
+    let cfgs = [
+        mk(BoundedKvMode::Streaming, 1.0),
+        mk(BoundedKvMode::Merge, 0.0),
+        mk(BoundedKvMode::Merge, 1.0),
+    ];
+    let rules = |eng: &Engine, launch: Launch| -> Vec<&'static str> {
+        let mut probe = eng.probe();
+        probe.cost = sm121.clone();
+        probe
+            .explain(&bf16, launch)
+            .unwrap()
+            .plan
+            .steps
+            .iter()
+            .map(|s| s.rule)
+            .collect()
+    };
+    let host = host_settings();
+    let base_rec = Recipe::default();
+    for (name, base) in graphs {
+        for cfg in cfgs {
+            let eng = Engine::open_bounded(base.clone(), 2560, &base_rec, &host, cfg).unwrap();
+            let g = eng.probe().graph().clone();
+            let want = cfg.uses_slot_bias();
+            let has = |r| g.entries[0].inputs.iter().any(|p| p.role == r);
+            let biased = g
+                .nodes
+                .iter()
+                .filter(|n| matches!(&n.op, Op::Attend(a) if a.slot_bias))
+                .count();
+            assert!(
+                eng.bounded_plan().is_some() && has(Role::FramePositions),
+                "{name}"
+            );
+            assert_eq!(has(Role::SlotBias), want, "{name}");
+            assert_eq!(biased > 0, want, "{name}");
+            assert!(
+                g.dims.iter().any(|d| d.name.as_str() == "FrameContext"),
+                "{name}"
+            );
+
+            let dec = rules(&eng, Launch::Decode(1));
+            let fast = !want;
+            match name {
+                "gqa128" => {
+                    assert_eq!(dec.contains(&"fast_gqa_attend"), fast, "{dec:?}");
+                    assert!(!fast || !dec.contains(&"cuda_decode_sunk"), "{dec:?}");
+                }
+                "gemma4" => {
+                    assert_eq!(dec.contains(&"fast_gqa512_decode"), fast, "{dec:?}");
+                    let pre = rules(&eng, Launch::Prefill(64));
+                    assert_eq!(pre.contains(&"fast_flash512_cuda"), fast, "{pre:?}");
+                }
+                "mla" => assert_eq!(dec.contains(&"fast_mla_attend"), fast, "{dec:?}"),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Checks aliased MLA kept ownership and rotary geometry.
+pub fn bounded_check_mla_plan(g: &Graph, want: (usize, usize, usize, Pairs)) {
+    let eng = Engine::open_bounded(
+        g.clone(),
+        2048,
+        &Recipe::default(),
+        &host_settings(),
+        frame(BoundedKvMode::Merge),
+    )
+    .unwrap();
+    let bp = eng.bounded_plan().unwrap();
+    assert!(!bp.layers.is_empty());
+    for l in &bp.layers {
+        assert_eq!(l.k_kept, l.v_kept);
+        let r = l.rope.expect("mla rope spec");
+        assert_eq!((r.offset, r.width, r.turned, r.pairs), want);
     }
 }

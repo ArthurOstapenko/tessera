@@ -1,13 +1,16 @@
 //! Native packed varlen FlashAttention-2 rules for CUDA and ROCm.
 
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
-use tessera_graph::{DimName, Order};
+use crate::{LANES, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
+use tessera_graph::{DimName, Mask, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites;
-use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
+use tessera_lower::{
+    Arg, Attn, Compute, Draft, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
+};
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_packed_cuda" as CudaTune;
     min_blocks, knob 1..=5, unset;
     full_tiles = 0, knob 0..=1;
@@ -17,7 +20,7 @@ tessera_kernel_registry::knob_table! {
     wide_rows = WIDE_ROWS, knob 1..=4294967295;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_packed_rocm" as RocmTune;
     waves_per_eu, knob 1..=16, unset;
 }
@@ -26,7 +29,7 @@ const PACKED_KERNEL: &str = include_str!("packed_gpu.cu");
 const FA2_BQ: usize = 64;
 const FA2_BK: usize = 64;
 const FA2_THREADS: usize = 128;
-/// The widest head tile of the CUDA, then ROCm entries.
+/// The widest head tile: packed CUDA, then other entries.
 const FA2_MAX_DIM: [usize; 2] = [256, 128];
 /// Rows where width 256 switches to the 8-warp tile.
 const WIDE_ROWS: usize = 3072;
@@ -41,25 +44,29 @@ fn packed_hpad(width: usize) -> usize {
     }
 }
 
-fn packed_entry(width: usize, wide: bool) -> &'static str {
-    match packed_hpad(width) {
-        16 => "fa2_packed_d16",
-        64 => "fa2_packed_d64",
-        80 => "fa2_packed_d80",
-        128 => "fa2_packed_d128",
-        _ if wide => "fa2_packed_d256_w8",
-        _ => "fa2_packed_d256",
+fn packed_entry(k: &PackedAttend) -> &'static str {
+    match (k.dense, packed_hpad(k.attn.width)) {
+        (false, 16) => "fa2_packed_d16",
+        (false, 64) => "fa2_packed_d64",
+        (false, 80) => "fa2_packed_d80",
+        (false, 128) => "fa2_packed_d128",
+        (false, _) if k.wide => "fa2_packed_d256_w8",
+        (false, _) => "fa2_packed_d256",
+        (true, 16) => "fa2_dense_d16",
+        (true, 64) => "fa2_dense_d64",
+        (true, 80) => "fa2_dense_d80",
+        (true, _) => "fa2_dense_d128",
     }
 }
 
 tessera_device::device_module!(
     pub packed_cuda_source,
-    packed_cuda_source_with = Cuda("packed.kernel", PACKED_KERNEL, crate::LOCAL)
+    packed_cuda_source_with = Cuda("packed.kernel", PACKED_KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS)
 );
-tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS));
 
 fn packed_source(k: &PackedAttend) -> Source {
-    let entry = packed_entry(k.attn.width, k.wide);
+    let entry = packed_entry(k);
     let bound_key = ["FA2_PACKED_MIN_BLOCKS", "FA2_PACKED_WAVES"][usize::from(k.rocm)];
     let defs = [
         k.min_blocks.map(|v| (bound_key, v)),
@@ -71,9 +78,9 @@ fn packed_source(k: &PackedAttend) -> Source {
     ];
     let defs = defs.into_iter().flatten();
     if k.rocm {
-        Source::rocm(cuda_prefixed(packed_rocm_source(), defs), entry)
+        Source::rocm(cuda_prefixed(packed_rocm_source(k.lanes), defs), entry)
     } else {
-        packed_cuda_source_with(entry, defs)
+        packed_cuda_source_with(k.lanes, entry, defs)
     }
 }
 
@@ -119,7 +126,7 @@ fn packed_smem(k: &PackedAttend) -> usize {
     let hpad = packed_hpad(width);
     let bq = packed_bq(rocm, width, wide);
     let bk = packed_bk(rocm, width);
-    let warps = packed_threads(rocm, width, wide) / 32;
+    let warps = packed_threads(rocm, width, wide) / LANES;
     let bounds = (bq * 2 + warps * 2) * 4;
     if rocm {
         let bufs = if hpad >= 64 { 2 } else { 1 };
@@ -140,7 +147,7 @@ fn packed_kv_smem(k: &PackedAttend) -> usize {
     };
     let q_smem = if hpad >= 256 {
         let q_steps = if wide { k.wide_q } else { 7 };
-        packed_threads(false, width, wide) / 32 * q_steps * 32 * 4 * 4
+        packed_threads(false, width, wide) / LANES * q_steps * LANES * 4 * 4
     } else {
         0
     };
@@ -152,7 +159,7 @@ fn packed_kv_smem(k: &PackedAttend) -> usize {
 #[launch(
     name = if self.rocm { "flash_packed_rocm" } else if self.xpre { "flash_packed_cuda_xpre" } else { "flash_packed_cuda" },
     sizes = self.attn.sizes(),
-    work = self.attn.heads * self.attn.queries * self.attn.seen() * self.attn.width,
+    work = self.attn.seqs * self.attn.heads * self.attn.queries * self.attn.seen() * self.attn.width,
     accepts = packed_accepts,
     emits = packed_emits,
     needs = packed_needs(self),
@@ -163,9 +170,11 @@ fn packed_kv_smem(k: &PackedAttend) -> usize {
     unproven,
 )]
 struct PackedAttend {
+    lanes: usize,
     attn: Attn,
     scale: f32,
     rocm: bool,
+    dense: bool,
     min_blocks: Option<usize>,
     wide: bool,
     wide_q: usize,
@@ -177,8 +186,15 @@ struct PackedAttend {
     offs: [usize; 3],
 }
 
+impl PackedAttend {
+    /// Query rows of all sequences.
+    fn rows(&self) -> usize {
+        self.attn.queries * if self.dense { self.attn.seqs } else { 1 }
+    }
+}
+
 fn packed_accepts(k: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
-    if input == 3 {
+    if !k.dense && input == 3 {
         form.name() == "u32"
     } else {
         crate::io_form(k.x_bf16, form)
@@ -214,7 +230,7 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
     let a = &k.attn;
     let bq = packed_bq(k.rocm, a.width, k.wide);
     let threads = packed_threads(k.rocm, a.width, k.wide);
-    let blocks = a.queries.div_ceil(bq);
+    let blocks = k.rows().div_ceil(bq);
     let groups = blocks * a.heads;
     let seen = a.seen().max(1);
     let x_w = if k.x_bf16 { 2 } else { 4 };
@@ -251,17 +267,23 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
 
 fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
     let a = &k.attn;
+    let total_rows = k.rows();
     let bq = packed_bq(k.rocm, a.width, k.wide);
     let shape = Shape::Grid {
         across: a.heads,
-        down: a.queries.div_ceil(bq),
+        down: total_rows.div_ceil(bq),
         threads: packed_threads(k.rocm, a.width, k.wide),
     };
-    let mut args: Vec<Arg> = (0..4).map(|i| step.read(i)).collect();
+    let mut args: Vec<Arg> = if k.dense {
+        (0..3).map(|i| step.read(i)).collect()
+    } else {
+        (0..4).map(|i| step.read(i)).collect()
+    };
+    args.extend([step.out(), Arg::value(&k.scale), Arg::count(total_rows)]);
+    if k.dense {
+        args.push(Arg::count(a.queries));
+    }
     args.extend([
-        step.out(),
-        Arg::value(&k.scale),
-        Arg::count(a.queries),
         Arg::count(a.heads),
         Arg::count(a.kv_heads),
         Arg::count(a.width),
@@ -281,31 +303,48 @@ fn check_packed(
     xpre: Option<[usize; 3]>,
 ) -> Option<Result<Vec<Draft>, String>> {
     let site: sites::Attend = tree.site(at)?;
-    let bounds = site.packed?;
     let a = site.sizes;
+    let dense = match site.packed {
+        Some(_) => false,
+        None => {
+            if site.rows.is_some()
+                || !matches!(a.mask, Mask::Causal | Mask::Bidirectional)
+                || a.keys != Extent::Fixed(a.queries)
+                || a.seqs == 0
+            {
+                return None;
+            }
+            true
+        }
+    };
+    let total_rows = if dense { a.seqs * a.queries } else { a.queries };
     let q_name = site.q_form.name();
     let x_bf16 = match (q_name, a.k_form.name(), a.v_form.name()) {
         ("f32", "f32", "f32") => false,
         ("bf16", "bf16", "bf16") => true,
         _ => return Some(Err("packed fa2 requires matching f32 or bf16 qkv".into())),
     };
+    if !x_bf16 && tree.compute_at(at) != Compute::Bf16 {
+        return Some(Err("packed fa2 rounds f32 qkv to f16 under exact compute".into()));
+    }
     let y_bf16 = match a.out_form.name() {
         "f32" => false,
         "bf16" => true,
         _ => return Some(Err("packed fa2 requires f32 or bf16 out".into())),
     };
-    let max_dim = FA2_MAX_DIM[usize::from(rocm)];
+    // Dense entries stop at width 128.
+    let max_dim = FA2_MAX_DIM[usize::from(rocm || dense)];
     if a.width == 0 || a.width > max_dim || !a.width.is_multiple_of(8) {
         return Some(Err(format!(
             "head width {} (requires 8..={max_dim}, multiple of 8)",
             a.width
         )));
     }
-    if a.queries == 0 || a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
+    if total_rows == 0 || a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
         return Some(Err("packed fa2 requires positive rows and valid gqa".into()));
     }
     let target = Target {
-        rows: tree.size(DimName::Rows).unwrap_or(a.queries as u64),
+        rows: tree.size(DimName::Rows).unwrap_or(total_rows as u64),
         chip: &tree.chip,
     };
     let tune = CudaTune::at(&tree.knobs, target);
@@ -324,7 +363,7 @@ fn check_packed(
     };
     let qw = a.heads * a.width;
     let kvw = a.kv_heads * a.width;
-    let peel = |t, w| sites::peel_row_slice(tree, t, a.queries, w, 8).unwrap_or((t, w, 0));
+    let peel = |t, w| sites::peel_row_slice(tree, t, total_rows, w, 8).unwrap_or((t, w, 0));
     let (q, qs, qo) = peel(site.q, qw);
     let (k, ks, ko) = peel(site.k, kvw);
     let (v, vs, vo) = peel(site.v, kvw);
@@ -332,9 +371,11 @@ fn check_packed(
     let packed = full_tiles && xpre.is_some();
     let wide_q = if packed { tune.q_smem() } else { 6 };
     let kernel = PackedAttend {
+        lanes: tree.lanes,
         attn: a,
         scale: site.scale,
         rocm,
+        dense,
         min_blocks,
         wide,
         wide_q,
@@ -345,8 +386,9 @@ fn check_packed(
         strides: [qs, ks, vs],
         offs: [qo, ko, vo],
     };
-    let len = xpre.map_or(site.out(), |[.., len]| len);
-    Some(Ok(vec![Draft::new(kernel, [q, k, v, bounds], len)]))
+    let len = xpre.map_or(total_rows * a.heads * a.width, |[.., len]| len);
+    let reads = [Some(q), Some(k), Some(v), site.packed];
+    Some(Ok(vec![Draft::new(kernel, reads.into_iter().flatten(), len)]))
 }
 
 fn check_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {

@@ -1,5 +1,7 @@
 //! Loads each model on a thread and serves HTTP.
 
+pub(crate) use crate::auth::check_auth;
+use crate::task::SamplingSource;
 use crate::task::{self, Load};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -19,13 +21,14 @@ use tessera_engine::{Memory, Recipe};
 use tessera_frontend_comm::mentat::ClusterSession;
 use tessera_loopguard::Spec as LoopGuard;
 use tessera_routes::{Fault, Models, Slot};
-use tessera_tasks::api::{Info, SamplingSource};
+use tessera_tasks::api::Info;
 
 pub(crate) const SERVER_FLAGS: &[&str] = &[
     "[--host <addr>]",
     "[--port <n>]",
     "[--port-file <path>]",
     "[--max-connections <n>]",
+    "[--max-body <size>]",
     "[--api-key <key>]",
     "[--api-key-file <path>]",
     "[--cors-origin <origin>]",
@@ -60,6 +63,7 @@ pub(crate) const ENGINE_FLAGS: &[&str] = &[
 
 pub(crate) const GENERATE_FLAGS: &[&str] = &[
     "[--kv-dtype <f32|bf16|fp8|int4|nvfp4>]",
+    "[--act-dtype <auto|fp16|fp8|int8|fp4|moe=...,dense=...>]",
     "[--kv-cache-tokens <tokens>]",
     "[--kv-store <spec>]...",
     "[--kv-keep <system|sessions|all>]",
@@ -98,12 +102,16 @@ pub struct Options {
     pub port_file: Option<PathBuf>,
     /// Tokens one answer holds, prompt included.
     pub max_model_len: usize,
+    /// Whether `--max-model-len` was set explicitly.
+    pub max_model_len_explicit: bool,
     /// Answers in flight at once.
     pub slots: usize,
     /// Optional row cap per batched step.
     pub max_batch_rows: Option<usize>,
     /// Optional KV cache form: f32, bf16, fp8, int4 or nvfp4.
     pub kv_dtype: Option<String>,
+    /// Optional quantized matmul activation dtype (global or moe=/dense=).
+    pub act_dtype: Option<tessera_engine::form::ActDtypes>,
     /// Optional lm_head weight form override (for example int4_g32, mxfp8, q8_0).
     pub head_dtype: Option<String>,
     /// Dtype overrides by spot, after the recipe's.
@@ -158,6 +166,8 @@ pub struct Options {
     /// Compiled kernel image cache directory, or `off`.
     pub kernel_cache: Option<String>,
     pub max_connections: usize,
+    /// Optional HTTP request body byte cap for all routes.
+    pub max_body: Option<usize>,
     /// Optional API key required on non-health routes.
     pub api_key: Option<String>,
     /// `api_key` came from `--api-key-file`.
@@ -200,9 +210,11 @@ impl Default for Options {
             port: 8080,
             port_file: None,
             max_model_len: 4096,
+            max_model_len_explicit: false,
             slots: 4,
             max_batch_rows: None,
             kv_dtype: None,
+            act_dtype: None,
             head_dtype: None,
             dtypes: Vec::new(),
             shapes: Default::default(),
@@ -231,6 +243,7 @@ impl Default for Options {
             attic: false,
             kernel_cache: None,
             max_connections: 64,
+            max_body: None,
             api_key: None,
             key_from_file: false,
             cors_origin: None,
@@ -333,19 +346,31 @@ impl Options {
         true
     }
 
+    pub(crate) fn apply_act(&self, mut r: tessera_engine::Recipe) -> tessera_engine::Recipe {
+        if let Some(act) = self.act_dtype {
+            r.pins = r.pins.with_act_dtypes(act);
+        }
+        r
+    }
+
     /// Takes `flag value`. `None` if either is bad.
     pub fn flag(&mut self, flag: &str, value: String) -> Option<()> {
         match flag {
             "--host" => self.host = value,
             "--port" => self.port = value.parse().ok()?,
             "--port-file" => self.port_file = Some(value.into()),
-            "--max-model-len" => self.max_model_len = value.parse().ok()?,
+            "--max-model-len" => {
+                (self.max_model_len, self.max_model_len_explicit) = (value.parse().ok()?, true);
+            }
             "--slots" => self.slots = value.parse().ok()?,
             "--max-batch-rows" => {
                 self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--kv-dtype" => {
                 self.kv_dtype = Some(form_name(&value, tessera_engine::form::kept_writable)?)
+            }
+            "--act-dtype" => {
+                self.act_dtype = Some(tessera_engine::form::ActDtypes::parse(&value).ok()?)
             }
             "--head-dtype" => self.head_dtype = Some(form_name(&value, head_form)?),
             "--draft-head-dtype" => {
@@ -397,6 +422,7 @@ impl Options {
             }
             "--loop-guard" => LoopGuard::add(&mut self.loop_guards, value)?,
             "--max-connections" => self.max_connections = value.parse().ok()?,
+            "--max-body" => self.max_body = Some(tessera_http::parse_size(&value)?),
             "--api-key" if !self.key_from_file => {
                 self.api_key = Some((!value.is_empty()).then_some(value)?)
             }
@@ -431,7 +457,7 @@ impl Options {
             }
             "--priority" => self.priority = value.parse().ok()?,
             "--swap-quantum" => self.quantum = value.parse().ok().filter(|q| *q >= 0.0)?,
-            "--task" => self.task = task::names().into_iter().find(|t| *t == value)?,
+            "--task" => self.task = task::resolve(&value)?,
             _ => match task::owned(flag) {
                 Some(owned) if !owned.value.is_empty() && (owned.check)(&value) => {
                     if owned.repeat {
@@ -499,13 +525,11 @@ pub(crate) fn worker_name(index: usize, count: usize, ranks: &crate::ranks::Rank
 
 /// Extracts text from a panic payload.
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".into()
-    }
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
 }
 
 /// Records `err` on `fault` and sends it to `failures`.
@@ -635,6 +659,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
         port: options.port,
         port_file: options.port_file.take(),
         max_connections: options.max_connections,
+        max_body: options.max_body,
         cors_origin: options.cors_origin.clone(),
         api_key: options.api_key.take(),
         ranks: std::mem::take(&mut options.ranks),
@@ -665,9 +690,9 @@ pub fn run(mut options: Options) -> Result<(), String> {
 /// Binds `/health` before running `prepare` to report fetch progress.
 pub fn run_preparing<F>(probe: Options, prepare: F) -> Result<(), String>
 where
-    F: FnOnce(Option<Arc<Open>>) -> Result<Options, String> + Send + 'static,
+    F: FnOnce(crate::ranks::Ranks, Option<Arc<Open>>) -> Result<Options, String> + Send + 'static,
 {
-    run_preparing_inner(probe, move |_, _, open| prepare(open))
+    run_preparing_inner(probe, move |ranks, _, open| prepare(ranks, open))
 }
 
 fn run_preparing_inner<F>(mut probe: Options, prepare: F) -> Result<(), String>
@@ -719,14 +744,9 @@ where
     let ready = ready_models.clone();
     let key = probe.api_key.take();
     let limits = tessera_http::Limits {
-        gate: Arc::new(tessera_http::Capped::new(probe.max_connections)),
-        exempt: &tessera_routes::HEALTH,
         refuse: Arc::new(move |request: &_| check_auth(key.as_deref()?, request)),
-        uploads: tessera_image::http::UPLOADS,
         max_upload: Arc::new(move || upload.filter(|_| task::klein::edits(ready.get()))),
-        cors: probe.cors_origin.clone(),
-        openai: &[tessera_routes::IMAGES],
-        ..Default::default()
+        ..http_limits(&probe)
     };
     let progress = probe.progress.clone();
     let max_connections = probe.max_connections;
@@ -834,10 +854,11 @@ where
         }
     };
     if options.ranks.follows() {
-        drain.close();
         let turns = Turns::new(options.seating());
         let followed = load(options, Slot::default(), &turns);
+        drain.close();
         drop(session);
+        let _ = serving.join();
         return followed.and(tessera_engine::close_gpu(&settings));
     }
     let (models, failed) = match spawn_all(options, SamplingSource::Auto) {
@@ -882,16 +903,26 @@ where
 fn write_port(path: &Path, port: u16) -> std::io::Result<()> {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
-    std::fs::write(&part, format!("{port}\n"))?;
-    std::fs::rename(&part, path)
+    std::fs::write(&part, format!("{port}\n")).and_then(|()| std::fs::rename(&part, path))
 }
 
-/// Constant-time equality over two byte slices.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+/// Builds HTTP connection and body limits from `probe`.
+pub(crate) fn http_limits(probe: &Options) -> tessera_http::Limits {
+    let mut limits = tessera_http::Limits {
+        gate: Arc::new(tessera_http::Capped::new(probe.max_connections)),
+        exempt: &tessera_routes::HEALTH,
+        cors: probe.cors_origin.clone(),
+        openai: &[tessera_routes::IMAGES],
+        ..Default::default()
+    };
+    match probe.max_body {
+        Some(bytes) => limits.max_body = bytes,
+        None => {
+            limits.route_max_body = tessera_routes::body_limits();
+            limits.uploads = tessera_image::http::UPLOADS;
+        }
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    limits
 }
 
 type Form = &'static dyn tessera_engine::form::Load;
@@ -903,55 +934,12 @@ fn head_form(form: Form) -> bool {
 
 /// A form name `ok` takes, or `native`.
 fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
-    if value == "native" {
-        return Some(value.into());
+    match value {
+        "native" => Some("native".into()),
+        _ => tessera_engine::form::named(value)
+            .filter(|&f| ok(f))
+            .map(|f| f.name().into()),
     }
-    let form = tessera_engine::form::named(value).filter(|&f| ok(f))?;
-    Some(form.name().into())
-}
-
-/// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.
-pub(crate) fn check_auth(
-    expected: &str,
-    request: &tessera_http::Request,
-) -> Option<tessera_http::Response> {
-    if request.method == "GET" && tessera_routes::HEALTH.contains(&request.path.as_str()) {
-        return None;
-    }
-    let bearer = request.header("authorization").and_then(|v| {
-        v.strip_prefix("Bearer ")
-            .or_else(|| v.strip_prefix("bearer "))
-    });
-    let ws_key = request
-        .headers
-        .iter()
-        .filter(|(k, _)| k == "sec-websocket-protocol")
-        .flat_map(|(_, v)| v.split(','))
-        .find_map(|p| p.trim().strip_prefix("openai-insecure-api-key."));
-    let provided = bearer.or_else(|| request.header("x-api-key")).or(ws_key);
-    if provided.is_some_and(|got| ct_eq(got.as_bytes(), expected.as_bytes())) {
-        return None;
-    }
-    if request.path.starts_with(tessera_routes::IMAGES) {
-        let (message, code) = ("invalid api key", Some("invalid_api_key"));
-        return Some(tessera_http::openai_error(401, message, None, code));
-    }
-    let body = if request.path == "/v1/messages" {
-        serde_json::json!({
-            "type": "error",
-            "error": {"type": "authentication_error", "message": "invalid api key"},
-        })
-    } else {
-        serde_json::json!({
-            "error": {
-                "message": "invalid api key",
-                "type": "AuthenticationError",
-                "param": null,
-                "code": 401,
-            }
-        })
-    };
-    Some(tessera_http::Response::json(401, &body))
 }
 
 /// Loads the model into `slot`.
@@ -989,5 +977,7 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
         })?;
     }
     let picked = task::pick(&options).and_then(|e| task::hooks(&options, e).map(|_| e));
-    picked.and_then(|entry| (entry.open)(&load, settings))
+    picked
+        .and_then(|entry| (entry.open)(&load, settings))
+        .map_err(|err| task::enrich_memory_error(&options, err))
 }

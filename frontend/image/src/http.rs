@@ -104,7 +104,7 @@ pub fn failure(e: &Error) -> Response {
         let mut refused = openai_error(r.status, message, None, Some(r.code));
         // Whole seconds, rounded up, however long.
         let seconds = r.retry.map(|w| (w.as_secs_f64().ceil() as u64).to_string());
-        refused.headers.extend(seconds.map(|s| ("Retry-After", s)));
+        refused.extra.extend(seconds.map(|s| ("Retry-After", s)));
         return refused;
     }
     if let Some(m) = e.downcast_ref::<Moderated>() {

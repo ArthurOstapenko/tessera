@@ -2,12 +2,12 @@
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{
-    EntryKind, Graph, MoeShard, Op, Parts, PathSeg, Placement, Role, Row, Stage, TensorType,
-    shard_mode, verify,
+    EntryKind, Graph, Op, Parts, PathSeg, Placement, Role, Row, Stage, TensorType, verify,
 };
+use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Limits, Platform, Settings, lower};
-use tessera_models_core::Stack;
+use tessera_models_core::shared::Stack;
 use tessera_models_dense::qwen4_exp::{
     Config, DenseMlp, Moe, RotatedMoe, mtp_config, mtp_stepper, mtp_stepper_host_embed,
     mtp_tap_layer, stepper,

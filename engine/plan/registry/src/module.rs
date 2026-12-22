@@ -6,24 +6,24 @@ mod include_test;
 #[cfg(test)]
 mod path_test;
 pub use crate::table::{self, Entry, Target};
-pub use tessera_codegen::guards::bare_bounds;
 pub use tessera_steps::Source;
+pub use tessera_steps::guards::bare_bounds;
 
 use crate::Knobs;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
-use tessera_codegen::guards;
-use tessera_engine_settings::Backend;
 #[doc(hidden)]
 pub use tessera_graph::same_text;
-use tessera_steps::{Needs, define_prefix, prefixed};
+use tessera_mem::Backend;
+use tessera_steps::guards;
+use tessera_steps::{Lanes, Needs, define_prefix, prefixed};
 
 /// Lanes in one group of a kernel file's threads.
 pub const LANES: usize = 32;
 
-/// The define that carries `LANES` into a text.
-const LANES_DEFINE: &str = "TESSERA_LANES";
+/// The define that carries a lane count into a text.
+pub const LANES_DEFINE: &str = "TESSERA_LANES";
 
 /// A base value that reaches kernel text as a `#define`.
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +82,32 @@ pub const fn need<const N: usize>(mut defines: [Define; N], names: &[&str]) -> [
 /// Each define's value, or `None` where the text omits it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tune<const N: usize>(pub [Option<usize>; N]);
+
+/// A kernel spec with its port and tune.
+#[derive(Debug)]
+pub struct Ported<S, P: 'static, T> {
+    pub spec: S,
+    pub port: &'static P,
+    pub tune: T,
+}
+
+impl<S: Clone, P: 'static, T: Clone> Clone for Ported<S, P, T> {
+    fn clone(&self) -> Self {
+        Self {
+            spec: self.spec.clone(),
+            port: self.port,
+            tune: self.tune.clone(),
+        }
+    }
+}
+
+impl<S: Copy, P: 'static, T: Copy> Copy for Ported<S, P, T> {}
+
+impl<S, P: 'static, T> Ported<S, P, T> {
+    pub fn new(spec: S, port: &'static P, tune: T) -> Self {
+        Self { spec, port, tune }
+    }
+}
 
 /// The backend-neutral definition of one kernel module.
 #[derive(Clone, Copy, Debug)]
@@ -354,7 +380,7 @@ impl Module {
     /// Needs of a compiled kernel in this file.
     pub fn needs(&self, group_bytes: usize, group_threads: usize) -> Needs {
         Needs {
-            lanes: LANES,
+            lanes: Lanes::OneOf(&[LANES]),
             group_bytes,
             group_threads,
             compiler: true,
@@ -510,7 +536,9 @@ pub fn faults() -> Vec<String> {
     if !out.is_empty() {
         return out;
     }
-    out.extend(tessera_registry::entry_faults(&BASES));
+    out.extend(tessera_registry::row_faults(&tessera_registry::rows(
+        &BASES,
+    )));
     let mut bases = Vec::new();
     for b in BASES.iter() {
         let key = b.key();

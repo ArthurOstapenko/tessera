@@ -9,7 +9,7 @@ use tessera_lower::kernels::finish;
 use tessera_lower::sites::Near;
 use tessera_lower::{Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "tiled";
     band = BAND as usize, knob 1..=64;
     block_m, knob 32..=128, unset;
@@ -872,7 +872,7 @@ fn tiled_needs(schedule: &Schedule, parts: u32, lanes: usize) -> Needs {
         _ => 4 * (parts * bm + bn) * (bk / 2 + pad),
     };
     Needs {
-        lanes,
+        lanes: lanes.into(),
         group_bytes,
         group_threads: schedule.threads(lanes),
         tile: true,

@@ -15,11 +15,14 @@ pub(crate) const SRC: &str = include_str!("mxfp8_k32.cu");
 
 const STR_WARPS: usize = 4;
 const STR_THREADS: usize = STR_WARPS * 32;
+const SHORT_THREADS: usize = 64;
 const M16_THREADS: usize = 64;
 const TC_THREADS: usize = 128;
 const MM_TC_THREADS: usize = 256;
 const MAX_HC: usize = 8;
 const TC_MIN_M: usize = 17;
+/// Max rows using BF16 activations in HyperConn mix.
+const A16_MAX_M: usize = 32;
 
 pub(crate) const MAX_M: usize = (u32::MAX as usize) - 128;
 pub(crate) const MAX_N: usize = (u32::MAX as usize) - 128;
@@ -68,6 +71,7 @@ tessera_kernel_registry::knob_table! {
     mm_tc_min_ctas = 32, chip "sm_121";
     mm_128_min_ctas = 0, knob 0..=512;
     mm_128_min_ctas = 48, chip "sm_121";
+    a16_max_m = A16_MAX_M, knob 0..=32;
 }
 
 fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
@@ -75,6 +79,14 @@ fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
         rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
         chip: &tree.chip,
     }
+}
+
+fn mx_native(tree: &Tree, form: &dyn Stored) -> bool {
+    form.name() == "mxfp8" && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
+}
+
+fn has_bf16_mma(tree: &Tree) -> bool {
+    tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
 }
 
 tessera_lower::kernel_module! {
@@ -87,6 +99,8 @@ tessera_lower::kernel_module! {
 enum ExecMode {
     M1,
     M4,
+    ShortM1,
+    ShortM4,
     M8,
     M16,
     Tc,
@@ -94,20 +108,26 @@ enum ExecMode {
     Hc4M32Tc,
     Hc4M64Tc,
     Hc4Tc,
+    /// `Hc4Tc` with BF16 activations: the weights widen exactly.
+    Hc4Bf16,
     Hc4128Tc,
     Mm128Tc,
 }
 
 impl ExecMode {
     fn pick(
-        m: usize,
-        out_cols: usize,
+        [m, out_cols, k]: [usize; 3],
         hc: usize,
         allow_tc: bool,
+        allow_a16: bool,
         hc_mix: bool,
         d: DispatchTune,
     ) -> Self {
-        if m == 1 {
+        if !hc_mix && k <= 512 && m == 1 {
+            Self::ShortM1
+        } else if !hc_mix && k <= 512 && m <= 4 {
+            Self::ShortM4
+        } else if m == 1 {
             Self::M1
         } else if m <= 4 {
             Self::M4
@@ -118,6 +138,8 @@ impl ExecMode {
                 || out_cols.div_ceil(16) < d.mm_m16_min_ctas())
         {
             Self::M8
+        } else if allow_a16 && hc_mix && hc == 4 && m <= d.a16_max_m() {
+            Self::Hc4Bf16
         } else if allow_tc && hc_mix && hc == 4 && m >= d.m128_min_rows() {
             Self::Hc4128Tc
         } else if allow_tc && hc_mix && hc == 4 && m <= d.hc4_n16_max_m() {
@@ -156,10 +178,11 @@ impl ExecMode {
 
     fn threads(self, hc_mix: bool) -> usize {
         match self {
-            Self::Hc4Tc | Self::Hc4128Tc | Self::Mm128Tc => MM_TC_THREADS,
+            Self::Hc4Tc | Self::Hc4Bf16 | Self::Hc4128Tc | Self::Mm128Tc => MM_TC_THREADS,
             Self::Tc if !hc_mix => MM_TC_THREADS,
             Self::Tc | Self::Hc4M16Tc | Self::Hc4M32Tc | Self::Hc4M64Tc => TC_THREADS,
             Self::M16 => M16_THREADS,
+            Self::ShortM1 | Self::ShortM4 => SHORT_THREADS,
             Self::M1 | Self::M4 | Self::M8 => STR_THREADS,
         }
     }
@@ -168,14 +191,16 @@ impl ExecMode {
         match (self, hc_mix) {
             (Self::M1, false) => 4_864,
             (Self::M1, true) | (Self::M4 | Self::M8, _) => 2_176,
-            (Self::M16, true) => 11_232,
-            (Self::M16, false) => 8_032,
+            (Self::ShortM1 | Self::ShortM4, _) => 4_320,
+            (Self::M16, true) => [6_048, 11_232][usize::from(bw)],
+            (Self::M16, false) => [6_048, 8_032][usize::from(bw)],
             (Self::Hc4M16Tc, _) => [14_720, 13_984][usize::from(bw)],
             (Self::Hc4M32Tc, _) => [17_024, 18_208][usize::from(bw)],
             (Self::Hc4M64Tc, _) => [21_632, 26_656][usize::from(bw)],
+            (Self::Hc4Bf16, _) => 38_208,
             (Self::Hc4Tc, _) | (Self::Tc, false) => [38_144, 37_632][usize::from(bw)],
             (Self::Hc4128Tc | Self::Mm128Tc, _) => [47_360, 46_336][usize::from(bw)],
-            (Self::Tc, true) => 44_928,
+            (Self::Tc, true) => [24_192, 44_928][usize::from(bw)],
         }
     }
 
@@ -189,10 +214,13 @@ impl ExecMode {
             (Self::Hc4M32Tc, _) => "mk_hc4_m32_tc",
             (Self::Hc4M64Tc, _) => "mk_hc4_m64_tc",
             (Self::Hc4Tc, _) => "mk_hc4_tc",
+            (Self::Hc4Bf16, _) => "mk_hc4_bf16_tc",
             (Self::Hc4128Tc, _) => "mk_hc4_128_tc",
             (Self::Tc, true) => "mk_hc_tc",
             (Self::M1, false) => "mk_mm_m1",
             (Self::M4, false) => "mk_mm_m4",
+            (Self::ShortM1, _) => "mk_mm_s1",
+            (Self::ShortM4, _) => "mk_mm_s4",
             (Self::M8, false) => "mk_mm_m8",
             (Self::M16, false) => "mk_mm_m16",
             (Self::Tc, false) => "mk_mm_tc",
@@ -205,11 +233,14 @@ impl ExecMode {
             Self::M1 if !hc_mix => Shape::grid((out_cols.div_ceil(STR_WARPS * 2), m), STR_THREADS),
             Self::M1 => Shape::grid((out_cols.div_ceil(STR_WARPS), m), STR_THREADS),
             Self::M4 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(4)), STR_THREADS),
+            Self::ShortM1 => Shape::grid((out_cols.div_ceil(8), m), SHORT_THREADS),
+            Self::ShortM4 => Shape::grid((out_cols.div_ceil(8), m.div_ceil(4)), SHORT_THREADS),
             Self::M8 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(8)), STR_THREADS),
             Self::M16 => Shape::grid((out_cols.div_ceil(16), m.div_ceil(16)), M16_THREADS),
             Self::Hc4M16Tc => Shape::grid((out_cols.div_ceil(16), m.div_ceil(16)), TC_THREADS),
             Self::Hc4M32Tc => Shape::grid((out_cols.div_ceil(16), m.div_ceil(32)), TC_THREADS),
             Self::Hc4M64Tc => Shape::grid((out_cols.div_ceil(16), m.div_ceil(64)), TC_THREADS),
+            Self::Hc4Bf16 => Shape::grid((out_cols.div_ceil(32), m.div_ceil(32)), MM_TC_THREADS),
             Self::Hc4Tc => Shape::grid((out_cols.div_ceil(32), m.div_ceil(64)), MM_TC_THREADS),
             Self::Hc4128Tc => Shape::grid((out_cols.div_ceil(32), m.div_ceil(128)), MM_TC_THREADS),
             Self::Mm128Tc => Shape::grid((out_cols.div_ceil(128), m.div_ceil(128)), MM_TC_THREADS),
@@ -269,6 +300,7 @@ pub(crate) fn check_grid(grid: Shape) -> Option<()> {
     order = Order::PerConfig,
     needs = Needs {
         fp16_tile: true,
+        bf16_tile: self.mode == ExecMode::Hc4Bf16,
         ..needs(Backend::Cuda, self.mode.smem(true, self.blackwell), self.mode.threads(true))
     },
     accepts = match input { 0 => plain_bf16(form) == Some((self.flags & FLAG_X_BF16) != 0), 1 => form.name() == self.form.name(), 2 => plain_bf16(form) == Some((self.flags & FLAG_HN_BF16) != 0), _ => false },
@@ -313,7 +345,7 @@ fn shared_load(
     mode: ExecMode,
     grid: Shape,
     (m, k, hc): (usize, usize, usize),
-    (hc_mix, blackwell): (bool, bool),
+    (hc_mix, blackwell, x_bf16): (bool, bool, bool),
     reads: Vec<f64>,
     written: f64,
 ) -> Option<Load> {
@@ -325,14 +357,14 @@ fn shared_load(
     else {
         return None;
     };
-    let tc_ops = |flops: usize, w: usize| {
+    let tc_ops = |flops: usize, w: usize, force_bf16: bool| {
         let mut o = Ops {
             loads: 1.0,
             width: 16.0,
             fresh: 1.0,
             ..Ops::default()
         };
-        if blackwell {
+        if blackwell && !force_bf16 {
             o.fp8_flops = (flops / threads) as f64;
         } else {
             (o.bf16_flops, o.e4m3) = ((flops / threads) as f64, (w / threads) as f64);
@@ -341,10 +373,17 @@ fn shared_load(
     };
     let (trips, trip) = match mode {
         ExecMode::Hc4128Tc | ExecMode::Mm128Tc => {
-            let mut o = tc_ops(2 * 128 * 128 * 64, 128 * 64);
+            let mut o = tc_ops(2 * 128 * 128 * 64, 128 * 64, false);
             let fl = if blackwell { 72.0 } else { 328.0 };
             (o.float, o.int, o.loads, o.shared, o.held) = (fl, 48.0, 7.0, 13.0, 128.0);
             ((k / 32) as f64 * 0.5, o)
+        }
+        ExecMode::Hc4Bf16 => {
+            let passes = if x_bf16 { 1 } else { 2 };
+            (
+                (k / 32) as f64 * 0.5,
+                tc_ops(2 * 32 * 128 * 64 * passes, 128 * 64, true),
+            )
         }
         ExecMode::Hc4M16Tc | ExecMode::Hc4M32Tc | ExecMode::Hc4M64Tc => {
             let (bm, held) = match mode {
@@ -352,38 +391,40 @@ fn shared_load(
                 ExecMode::Hc4M32Tc => (32, 96.0),
                 _ => (64, 126.0),
             };
-            let mut o = tc_ops(2 * bm * 64 * 64, 64 * 64);
+            let mut o = tc_ops(2 * bm * 64 * 64, 64 * 64, false);
             let fl = (if blackwell { 36.0 } else { 164.0 }) * (bm as f64 / 64.0);
             (o.float, o.int, o.loads, o.shared, o.held) = (fl, 24.0, 4.0, 7.0, held);
             ((k / 32) as f64 * 0.5, o)
         }
         ExecMode::Hc4Tc | ExecMode::Tc if !hc_mix || mode == ExecMode::Hc4Tc => {
-            let mut o = tc_ops(2 * 64 * 128 * 64, 128 * 64);
+            let mut o = tc_ops(2 * 64 * 128 * 64, 128 * 64, false);
             let fl = if blackwell { 36.0 } else { 164.0 };
             (o.float, o.int, o.loads, o.shared, o.held) = (fl, 24.0, 4.0, 7.0, 126.0);
             ((k / 32) as f64 * 0.5, o)
         }
-        ExecMode::Tc => (
-            (hc * k.div_ceil(128)) as f64,
-            tc_ops(2 * 64 * 64 * 128, 64 * 128),
-        ),
+        ExecMode::Tc => {
+            let k_chunk = if blackwell { 128 } else { 64 };
+            let n_chunks = k.div_ceil(k_chunk);
+            let kt = k as f64 / (n_chunks * k_chunk) as f64;
+            let mut o = tc_ops(2 * 64 * 64 * k_chunk, 64 * k_chunk, false);
+            o.fp8_flops *= kt;
+            o.bf16_flops *= kt;
+            o.e4m3 *= kt;
+            ((hc * n_chunks) as f64, o)
+        }
         ExecMode::M16 => {
-            let mut o = Ops {
-                bf16_flops: (2 * 16 * 16 * 128 / threads) as f64,
-                e4m3: (16 * 128 / threads) as f64,
-                float: 32.0,
-                int: 24.0,
-                loads: 4.0,
-                width: 16.0,
-                fresh: 1.0,
-                shared: 6.0,
-                held: 72.0,
-                ..Ops::default()
-            };
+            let k_chunk = if blackwell { 128 } else { 64 };
+            let n_chunks = k.div_ceil(k_chunk);
+            let kt = k as f64 / (n_chunks * k_chunk) as f64;
+            let mut o = tc_ops(2 * 16 * 16 * k_chunk, 16 * k_chunk, false);
+            o.fp8_flops *= kt;
+            o.bf16_flops *= kt;
+            o.e4m3 *= kt;
+            (o.float, o.int, o.loads, o.shared, o.held) = (32.0, 24.0, 4.0, 6.0, 72.0);
             if hc_mix {
                 o.float += 8.0;
             }
-            ((hc * k.div_ceil(128)) as f64, o)
+            ((hc * n_chunks) as f64, o)
         }
         _ => {
             let mut o = Ops {
@@ -421,7 +462,7 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
         k.mode,
         k.mode.grid(k.m, k.h, true),
         (k.m, k.k, k.hc),
-        (true, k.blackwell),
+        (true, k.blackwell, (k.flags & FLAG_X_BF16) != 0),
         vec![w_bytes, x_bytes, hn_bytes],
         y_bytes,
     )
@@ -482,7 +523,7 @@ fn mm_load(k: &MmMx8K32, _: usize) -> Option<Load> {
         k.mode,
         k.mode.grid(k.m, k.n, false),
         (k.m, k.k, 1),
-        (false, k.blackwell),
+        (false, k.blackwell, (k.flags & FLAG_X_BF16) != 0),
         vec![w_bytes, x_bytes],
         y_bytes,
     )
@@ -540,9 +581,10 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
         | flag(mul_bf16 || r_bf16, FLAG_R_MUL)
         | flag(tree.weighed(up_t), FLAG_EARLY);
     let allow_tc = compute == Some(Compute::Bf16);
+    let allow_a16 = allow_tc && has_bf16_mma(tree);
     let target = plan_target(tree, m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
-    let mode = ExecMode::pick(m, h, hc, allow_tc, true, dispatch);
+    let mode = ExecMode::pick([m, h, k], hc, allow_tc, allow_a16, true, dispatch);
     check_grid(mode.grid(m, h, true))?;
     let kernel = HcUpMixMx8 {
         m,
@@ -551,7 +593,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
         k,
         flags,
         mode,
-        blackwell: tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120),
+        blackwell: mx_native(tree, up_node.form),
         form: up_node.form,
         tune: port.tune(&tree.knobs, &target),
     };
@@ -568,9 +610,10 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         | flag(site.y_bf16, FLAG_Y_BF16)
         | flag(tree.weighed(site.w_t), FLAG_EARLY);
     let allow_tc = tree.compute_at(at) == Compute::Bf16;
+    let allow_a16 = allow_tc && has_bf16_mma(tree);
     let target = plan_target(tree, site.m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
-    let mode = ExecMode::pick(site.m, site.n, 1, allow_tc, false, dispatch);
+    let mode = ExecMode::pick([site.m, site.n, site.k], 1, allow_tc, allow_a16, false, dispatch);
     check_grid(mode.grid(site.m, site.n, false))?;
     let kernel = MmMx8K32 {
         m: site.m,
@@ -578,7 +621,7 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: site.k,
         flags,
         mode,
-        blackwell: tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120),
+        blackwell: mx_native(tree, site.form),
         form: site.form,
         tune: PORT.tune(&tree.knobs, &target),
     };

@@ -10,8 +10,8 @@ use tessera_engine_hooks::sample::{
     DEFAULT_PROMPT_LP_MIB, PromptLpPlan, Sampler, Sampling, Target, accept, prompt_lp_chunk,
 };
 use tessera_engine_hooks::{
-    Error, Event, GumbelKey, Head, Hooks, Reason, Request, TapsBuf, TokenLogprob, prefill_len,
-    split_len,
+    Error, Event, GumbelKey, Head, Hooks, Reason, Request, TapsBuf, TokenLogprob, pad_cut,
+    prefill_len, split_len,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
 use tessera_speculate_core::guided_wire::{
@@ -41,6 +41,8 @@ pub struct SpecReq {
     pub draft_temp_cap: Option<f32>,
     pub tree: Option<TreeConfig>,
     pub guided: bool,
+    /// Verify redraws from residual weights, from the policy.
+    pub residual: bool,
 }
 
 /// Validates a request and broadcasts its header once to followers.
@@ -163,6 +165,11 @@ pub trait SoloDraft {
     /// Draft state for one request.
     type State;
 
+    /// Whether prefill chunk `[pos, pos + len)` needs target taps extracted.
+    fn needs_chunk_taps(&self, _pos: usize, _len: usize, _prompt_len: usize) -> bool {
+        true
+    }
+
     /// Takes one prefill chunk and its taps.
     fn on_chunk(
         &mut self,
@@ -232,8 +239,8 @@ pub trait SoloDraft {
     /// Toggles caller-managed dynamic pool mode on the drafter.
     fn set_managed_pool(&mut self, _managed: bool) {}
 
-    /// Takes the tap address when verify taps are ready.
-    fn on_taps(&mut self, _addr: u64) -> Result<(), Error> {
+    /// Takes `(tap_addr, elem_bytes)` when verify taps are ready.
+    fn on_taps(&mut self, _addr: u64, _elem_bytes: usize) -> Result<(), Error> {
         Ok(())
     }
 
@@ -282,7 +289,8 @@ fn run_solo_inner<D: SoloDraft>(
         hash: FNV_SEED,
         sampler: Sampler::of(&request)
             .with_gumbel(spec_req.gumbel)
-            .with_draft_temp_cap(spec_req.draft_temp_cap),
+            .with_draft_temp_cap(spec_req.draft_temp_cap)
+            .with_residual(spec_req.residual),
     };
     let sampling = !request.fast_greedy();
     let mut prompt = std::mem::take(&mut request.tokens);
@@ -328,9 +336,7 @@ fn run_solo_inner<D: SoloDraft>(
             break 'run Some(Reason::Context);
         }
         let n = prompt.len();
-        let raw_step = spec_req
-            .chunk
-            .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS);
+        let raw_step = spec_req.chunk.unwrap_or(tessera_lower::FAST_MAX_ROWS);
         let step = match request.prompt_logprobs {
             Some(_) => {
                 let vocab = target.vocab().ok_or(Error::Scores)?;
@@ -358,8 +364,10 @@ fn run_solo_inner<D: SoloDraft>(
                     break 'run Some(Reason::Length);
                 }
                 let picks = plan.picks();
+                let chunk_taps =
+                    need_taps && (plan.is_last || drafter.needs_chunk_taps(pos, len, n));
                 let (mut logits, vocab, taps) =
-                    target.logits_local(&rows, &picks, need_taps, false)?;
+                    target.logits_local(&rows, &picks, chunk_taps, false)?;
                 if lead && plan.scored() > 0 && !st.stopped {
                     let targets = &prompt[pos + 1..pos + 1 + plan.score_n];
                     let slice = &logits[..plan.scored() * vocab];
@@ -376,7 +384,7 @@ fn run_solo_inner<D: SoloDraft>(
                     }
                 }
                 if !plan.is_last {
-                    if need_taps {
+                    if chunk_taps {
                         let res = drafter.on_chunk(target, pos, &prompt, len, taps.expect("taps"));
                         agree_target_prep(target, res)?;
                     }
@@ -423,11 +431,14 @@ fn run_solo_inner<D: SoloDraft>(
                 break (id, lp, taps);
             }
         } else {
-            let greedy = guided.is_none() && !sampling;
+            // Exact sampling keeps the last prompt row in plain's launch.
+            let greedy = (guided.is_none() && !sampling) || !spec_req.residual;
+            let pad_cut_on = target.knob("batch", "pad_cut").unwrap_or(0) > 0;
             loop {
                 let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
                 let take = prefill_len(n, pos, step, greedy).min(bcap);
                 let len = split_len(n, pos, take, split);
+                let len = if pad_cut_on { pad_cut(len) } else { len };
                 if pos + len == n {
                     break;
                 }
@@ -435,7 +446,7 @@ fn run_solo_inner<D: SoloDraft>(
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
                 let tail = target.yoco_tail();
                 let mut early = false;
-                if need_taps {
+                if need_taps && drafter.needs_chunk_taps(pos, len, n) {
                     let taps = target.step_taps_only(&rows)?;
                     let res = drafter.on_chunk(target, pos, &prompt, len, taps);
                     agree_target_prep(target, res)?;
@@ -468,8 +479,9 @@ fn run_solo_inner<D: SoloDraft>(
             if let Some(g) = &guided {
                 pick_guided_anchor(target, &last_rows, &request, g, &mut st.sampler, need_taps)?
             } else if sampling {
+                let last = [last_rows.len() as u32 - 1];
                 let (mut logits, _, taps) =
-                    target.logits_local(&last_rows, &[0], need_taps, false)?;
+                    target.logits_local(&last_rows, &last, need_taps, false)?;
                 let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
                 let (id, lp) = st.sampler.draw_lp_held(
                     &mut logits,
@@ -553,7 +565,7 @@ fn run_solo_inner<D: SoloDraft>(
             .unwrap_or(tessera_lower::RING_CHUNK);
         let q_cap = spec_req
             .chunk
-            .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
+            .unwrap_or(tessera_lower::FAST_MAX_ROWS)
             .min(ring_cap)
             .min(pool.max_ctx)
             .saturating_sub(1)
@@ -742,7 +754,7 @@ fn run_solo_inner<D: SoloDraft>(
                 && target.runner().supports_overlap()
                 && (sampling || has_spec || guided.is_none())
                 && drafter.prep_overlap(target, &state, start, verify.len())?;
-            let mut cb = |addr| drafter.on_taps(addr);
+            let mut cb = |addr, elem| drafter.on_taps(addr, elem);
             let tcb = armed.then_some(&mut cb as tessera_engine_hooks::TapCb<'_>);
             let verify_t0 = Instant::now();
             let (v, pr, nt) = (&verify, &pick_rows, need_taps);

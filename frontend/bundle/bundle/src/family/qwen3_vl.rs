@@ -280,7 +280,10 @@ fn encoder(
     manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Encoder> {
-    let max_rows = max_tokens.max(16_384);
+    let max_rows = match overrides.embed_shape() {
+        Some(s) => s.rows.max(s.max_tokens) as u64,
+        None => max_tokens.max(16_384),
+    };
     let cfg = overrides.config(dir, |k| Config::read(k, seqs, max_rows, MAX_MERGED))?;
     let (min_pixels, max_pixels) = pixel_bounds(dir, (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS));
     let text_graph = text_program::<Linear>(&cfg.text);
@@ -398,12 +401,7 @@ pub(crate) fn text_taps(
         let is_embed = matches!(path, [PathSeg::Field(f)] if f == "embed");
         (!is_embed).then_some(target)
     })?;
-    let stream = repack::Streamed {
-        graph: graph.clone(),
-        offer,
-        rules,
-        pins: pins.clone(),
-    };
+    let stream = repack::Streamed::new(graph.clone(), offer, rules, pins.clone());
     Ok(TextTaps {
         graph,
         weights: Weights::Streamed(Box::new(stream)),

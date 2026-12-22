@@ -1,4 +1,4 @@
-use super::context::{compute_arch, sm_arch, with_pack_args};
+use super::context::{L2PersistState, L2Window, compute_arch, sm_arch, with_pack_args};
 use super::driver::{Fences, Granule, HostNuma, HostVmm, retry_stranded};
 use super::{compile_ptx_with, nvrtc_version};
 use crate::cache::portable_key;
@@ -90,6 +90,17 @@ fn l2_persist_abi() {
     assert_eq!(offset_of!(AccessPolicyWindow, miss_prop), 24);
     assert_eq!(size_of::<StreamAttrValue>(), 64);
     assert_eq!(align_of::<StreamAttrValue>(), 8);
+    let (mut st, m) = (L2PersistState::default(), 4 << 20);
+    let (a, b) = (L2Window::new(4096, m * 4, m), L2Window::new(8192, m * 4, m));
+    let mut go = |w, want| {
+        assert_eq!(st.transition(w), want);
+        st.commit(w);
+        assert!(st.unchanged(w));
+    };
+    go(a, (true, false));
+    go(b, (false, false));
+    go(a, (false, false));
+    go(L2Window::default(), (true, true));
 }
 
 struct FakeVmm {
@@ -353,4 +364,13 @@ fn host_numa_lifecycle() {
     fresh.retire_host(0x1234);
     assert_eq!(fresh.retired_count(), 1);
     assert_eq!(fresh.take_retired_hosts(), vec![0x1234]);
+}
+
+#[test]
+fn opt_in_counts_static() {
+    use crate::api::needs_opt_in;
+    assert!(!needs_opt_in(0, 49_152));
+    assert!(needs_opt_in(0, 49_153));
+    assert!(needs_opt_in(27_056, 24_640));
+    assert!(!needs_opt_in(27_056, 22_096));
 }

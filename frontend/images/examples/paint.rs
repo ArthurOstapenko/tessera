@@ -3,7 +3,6 @@
 use std::time::Instant;
 use tessera_images::paint::{Options, Painter};
 use tessera_tasks::api::Image;
-use tessera_tasks::png;
 
 /// Each sprite pixel becomes this many.
 const SCALE: usize = 8;
@@ -61,7 +60,7 @@ fn main() -> Result<(), tessera_tasks::Error> {
     let images: Vec<Image> = sprites
         .iter()
         .map(|t| painter.image(t).scaled(SCALE))
-        .collect();
-    std::fs::write(out, png::encode(&strip(&images))?)?;
+        .collect::<Result<_, _>>()?;
+    std::fs::write(out, strip(&images).png()?)?;
     Ok(())
 }

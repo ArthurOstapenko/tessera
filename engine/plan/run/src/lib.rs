@@ -1,30 +1,13 @@
 //! Runs lowered plans on the host or a GPU.
 
-pub mod batch;
-pub mod check;
+tessera_automod::dir!(
+    "src",
+    skip = ["cpu", "cpu_batch", "held_var", "loopback", "weights"]
+);
 mod cpu;
 mod cpu_batch;
-pub mod grid;
-pub mod held;
-#[cfg(test)]
-mod held_test;
 mod held_var;
-pub mod kernels;
 mod loopback;
-pub mod open;
-pub mod overrides;
-#[cfg(test)]
-mod overrides_test;
-pub mod rank;
-pub mod run;
-pub mod sample;
-pub mod sizer;
-pub mod slice;
-#[cfg(test)]
-mod slice_test;
-pub mod tap_stage;
-pub mod testing;
-mod watch;
 mod weights;
 
 pub use batch::{PlanSpec, wanting_batch};
@@ -35,6 +18,8 @@ pub use overrides::{set_flattener, text as kernel_text};
 pub use rank::{
     AddNorm, GatherOp, HcPostSum, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
 };
+pub use tessera_jit::ops::{dot_f32, mix_f32};
+pub use tessera_profile::{cache, kernels, marks, overrides};
 
 /// Epilogue-direct staging slots inside the RDMA send region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,29 +44,12 @@ pub const PRESSURE_KEEP_PLANS: usize = 96;
 pub const PRESSURE_KEEP_GRAPHS: usize = 128;
 pub const PRESSURE_KEEP_STEPS: usize = 131_072;
 
-/// Cache eviction scope agreed across ranks under pressure.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CacheTrim {
-    #[default]
-    None = 0,
-    Partial = 1,
-    Full = 2,
-}
-
-impl CacheTrim {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::None,
-            1 => Self::Partial,
-            _ => Self::Full,
-        }
-    }
-}
+pub use tessera_profile::cache::CacheTrim;
 
 pub use run::{Base, Outcome, Reload, Run};
 pub use slice::{SliceOut, SlicedPlan};
 pub use tap_stage::{DEFAULT_STAGE_ROWS, TapStageOp, TapStageOut, TapsBuf, TapsIn};
-pub use tessera_engine_comm::{Backed, HostPool};
+pub use tessera_engine_comm::{Backed, HostPool, SharedPool, Transport};
 
 /// Opaque pinned host KV pool kept across reloads.
 pub struct SavedKv(Box<dyn std::any::Any + Send>);
@@ -97,10 +65,10 @@ impl SavedKv {
     }
 }
 pub use sample::{DeviceSampler, Drawn, NO_DRAFT, SampleRow, VerifyRow};
-pub use tessera_codegen::Precision;
 pub use tessera_gpukit::Error as GpuError;
 pub use tessera_gpukit::Platform;
 pub use tessera_gpukit::device::KernelAttrs;
+pub use tessera_lower::Precision;
 pub use tessera_profile::{Marks, Profile, Ranks, Spent};
 /// On-device KV shift and delta-RoPE descriptor.
 pub type KvShiftOp<'a> = (
@@ -191,16 +159,12 @@ pub enum Error {
         form: &'static str,
         why: &'static str,
     },
-    #[error(
-        "the plan needs {planned} bytes, over the {budget} available. \
-         TESSERA_MEMORY sets the budget in bytes, or `off`"
-    )]
+    #[error("{}", fmt_over_budget(*.planned, *.budget, false))]
     OverBudget { planned: u64, budget: u64 },
-    #[error(
-        "the plan needs {planned} bytes, over the {budget} available. \
-         --allow-weight-streaming pages expert weights from host memory"
-    )]
+    #[error("{}", fmt_over_budget(*.planned, *.budget, true))]
     Streaming { planned: u64, budget: u64 },
+    #[error("plan variant {0} places weights unlike the loaded plan")]
+    VariantWeights(usize),
     #[error("a sizing runner runs nothing")]
     Sizing,
     #[error("runner state is inconsistent after an earlier failure")]
@@ -211,6 +175,37 @@ pub enum Error {
     InputCount,
     #[error("input {0} does not match the plan")]
     InputShape(usize),
+}
+
+fn fmt_mem(bytes: u64) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    const MIB: f64 = (1u64 << 20) as f64;
+    if bytes >= (1u64 << 30) {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes >= (1u64 << 20) {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn fmt_over_budget(planned: u64, budget: u64, streaming: bool) -> String {
+    let over = planned.saturating_sub(budget);
+    let (need, over_s, cap) = (fmt_mem(planned), fmt_mem(over), fmt_mem(budget));
+    if streaming {
+        format!(
+            "not enough GPU memory to keep all weights resident: this plan needs {need} \
+             ({over_s} over the {cap} available).\n\
+             Pass --allow-weight-streaming to page expert weights from host memory, \
+             or lower --max-model-len / --kv-cache-tokens."
+        )
+    } else {
+        format!(
+            "not enough GPU memory: this plan needs {need} ({over_s} over the {cap} available).\n\
+             Lower --max-model-len / --kv-cache-tokens, use --kv-dtype int4, \
+             or raise the cap with TESSERA_MEMORY=<size> (or `off`)."
+        )
+    }
 }
 
 impl Error {
@@ -225,9 +220,9 @@ impl Error {
 }
 
 use std::sync::Arc;
-use tessera_codegen::ir::Param;
 use tessera_engine_comm::{Error as CommError, Pinned, Pinning};
 use tessera_engine_settings::{Backend, Settings};
+use tessera_lower::ir::Param;
 use tessera_lower::{Arg, Plan};
 
 /// This build's GPU, when it can run kernels here.
@@ -389,6 +384,12 @@ pub fn open(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error> {
 
 pub use tessera_gpukit::heap::{TrimGuard, configure_heap, trim_heap};
 pub use tessera_gpukit::pressure::{CompactOptions, HostStats, compact_memory};
+
+impl From<overrides::FileError> for Error {
+    fn from(overrides::FileError(path, e): overrides::FileError) -> Self {
+        Self::KernelFile(path, e)
+    }
+}
 
 impl Error {
     /// Wraps a non-recoverable rebind or retire failure.

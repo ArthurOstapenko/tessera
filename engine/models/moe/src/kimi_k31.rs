@@ -23,8 +23,6 @@ const INDEX_DIM: DimName = DimName::named("IndexDim");
 const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 const WINDOW: DimName = DimName::named("Window");
 const KDA_HIST: DimName = DimName::named("KdaHist");
-/// The `f_a` projection with both KDA gates.
-const KDA_AB: &str = "kda_ab";
 const L2_EPS: f32 = 1e-6;
 
 /// Token mixer kind per layer.
@@ -279,7 +277,7 @@ pub fn eval_situ(m: &Model, mlp: &Swiglu, h: &Tensor, beta: f32, linear_beta: f3
 
 /// Latent MoE with down/up projections, routed norm, shared experts.
 #[derive(Weights)]
-pub struct MoeOf<E: ExpertSet> {
+pub struct MoeOf<E: Weights, S: Weights = Swiglu> {
     #[shape(Hidden, Experts)]
     pub router: Linear,
     #[shape(Experts)]
@@ -287,14 +285,14 @@ pub struct MoeOf<E: ExpertSet> {
     #[shape(Hidden, ROUTED_HIDDEN)]
     pub down_proj: Linear,
     #[flatten]
-    #[shape(ROUTED_HIDDEN)]
+    #[shape(S0)]
     pub experts: E,
     #[shape(ROUTED_HIDDEN)]
     pub routed_norm: Norm,
     #[shape(ROUTED_HIDDEN, Hidden)]
     pub up_proj: Linear,
     #[shape(Hidden, SHARED_FFN)]
-    pub shared: Swiglu,
+    pub shared: S,
 }
 
 pub type Moe = MoeOf<PlainExperts>;
@@ -308,9 +306,9 @@ pub trait Routed: Weights {
 impl<E: ExpertSet> Routed for MoeOf<E> {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
         let scores = h.matmul(&self.router).act(Act::Sigmoid);
+        let latent = h.matmul(&self.down_proj);
         let ids = scores.add_vector(&self.router_bias).top_k(TopK);
         let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-        let latent = h.matmul(&self.down_proj);
         let join = |g, u| situ_join(g, u, c.situ_beta, c.situ_linear_beta);
         let routed = self
             .experts
@@ -393,7 +391,7 @@ impl<R: Routed> KimiK31<R> {
                 let shape = [Hidden.into(), DENSE_FFN.into()];
                 FfnBlock::Dense(Box::new(part(m, &mut path, "dense", &shape)))
             } else {
-                FfnBlock::Moe(Box::new(part(m, &mut path, "moe", &[])))
+                FfnBlock::Moe(Box::new(part(m, &mut path, "moe", &[ROUTED_HIDDEN.into()])))
             };
             layers.push(Layer {
                 attn_res,
@@ -459,24 +457,15 @@ impl Pass<'_> {
 
     /// The decay and rate gates of one KDA layer.
     fn kda_gates(&self, w: &Kda, h: &Tensor) -> [Tensor; 2] {
-        let (m, c) = (self.m, self.c);
-        let (f_b, dt_bias, a_log) = (w.f_b.stored(), w.dt_bias.stored(), w.a_log.stored());
-        let ports = [
-            ("x", h),
-            ("f_a", w.f_a.stored()),
-            ("f_b", f_b),
-            ("dt_bias", dt_bias),
-            ("a_log", a_log),
-            ("b", w.b.stored()),
-        ];
-        m.named(KDA_AB, &ports, ["decay", "rate"], || {
-            let low = h.matmul(&w.f_a);
-            let parts = (&w.f_b, &w.dt_bias, [f_b, dt_bias, a_log]);
-            let scaled = kda::decay(m, &low, parts, c.gate_lower_bound, [Heads, HeadDim]);
-            let decay = scaled.reshape(self.lead([Heads.into(), HeadDim.into()]));
-            let rate = h.matmul(&w.b).act(Act::Sigmoid);
-            ([decay, rate], vec![])
-        })
+        let lead = self.lead([]);
+        kda::gates(
+            self.m,
+            h,
+            (&w.f_a, &w.f_b, &w.dt_bias, &w.a_log, &w.b),
+            &lead,
+            self.c.gate_lower_bound,
+            [Heads, HeadDim],
+        )
     }
 
     fn kda(&self, l: usize, w: &Kda, h: &Tensor) -> Tensor {
@@ -496,9 +485,13 @@ impl Pass<'_> {
         let raw_q = h.matmul(&w.q);
         let raw_k = h.matmul(&w.k);
         let raw_v = h.matmul(&w.v);
+        let raw_g = h.matmul(&w.g);
         let q = filter(raw_q, &w.conv_q, 0);
         let k = filter(raw_k, &w.conv_k, 1);
         let v = filter(raw_v, &w.conv_v, 2);
+        let shape = self.lead([Heads.into(), HeadDim.into()]);
+        // Consume raw_g before gates so bf16_multi leaves kda_ab intact.
+        let g_in = raw_g.reshape(shape.clone());
         let width = c.stack.head_dim as f32;
         let q = q.rms(L2_EPS / width);
         let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
@@ -515,8 +508,7 @@ impl Pass<'_> {
             act: Act::Sigmoid,
             gate_first: true,
         };
-        let shape = self.lead([Heads.into(), HeadDim.into()]);
-        norm_gate(m, &by, &out, &h.matmul(&w.g), shape)
+        norm_gate(m, &by, &out, &g_in, shape)
             .reshape(self.lead([Heads * HeadDim]))
             .matmul(&w.o)
     }
@@ -525,13 +517,11 @@ impl Pass<'_> {
         &self,
         l: usize,
         w: &Indexer,
-        qr: &Tensor,
+        q_proj: Tensor,
         k_proj: Tensor,
         weights: Tensor,
     ) -> Tensor {
-        let q = qr
-            .matmul(&w.wq)
-            .reshape(self.lead([INDEX_HEADS.into(), INDEX_DIM.into()]));
+        let q = q_proj.reshape(self.lead([INDEX_HEADS.into(), INDEX_DIM.into()]));
         let k = k_proj
             .center()
             .rms_norm(&w.k_norm, self.c.eps)
@@ -564,20 +554,22 @@ impl Pass<'_> {
         let heads = Attend::new(&w.o, self.lead([]), shape);
         let raw_g = h.matmul(&w.g);
         let qa = h.matmul(&w.q_a);
-        let idx_k = ix.map(|ix| h.matmul(&ix.wk));
         let kv = h.matmul(&w.kv_a);
+        let idx_k = ix.map(|ix| h.matmul(&ix.wk));
         let idx_w = ix.map(|ix| h.matmul(&ix.weights));
         let qr = qa.rms_norm(&w.q_norm, c.eps);
-        let keys = ix.map(|ix| {
+        let q_raw = qr.matmul(&w.q_b);
+        let idx_q = ix.map(|ix| qr.matmul(&ix.wq));
+        let keys = ix.zip(idx_q).map(|(ix, idx_q)| {
             self.pick_keys(
                 l,
                 ix,
-                &qr,
+                idx_q,
                 idx_k.expect("index k"),
                 idx_w.expect("index weights"),
             )
         });
-        let q = heads.split(qr.matmul(&w.q_b), Heads, NOPE + ROPE);
+        let q = heads.split(q_raw, Heads, NOPE + ROPE);
         let head = feature + 1;
         let nope = q.slice(head, 0u64, NOPE);
         let q_pe = q.slice(head, NOPE, ROPE);
@@ -783,7 +775,7 @@ pub(crate) fn score_index_keys(
     score_index_keys_tree(q, k, by_head, lead, positions, is_step, None)
 }
 
-fn score_index_keys_tree(
+pub(crate) fn score_index_keys_tree(
     q: &Tensor,
     k: &Tensor,
     by_head: &Tensor,

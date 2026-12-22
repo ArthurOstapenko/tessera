@@ -16,7 +16,7 @@ use std::sync::{Arc, Once};
 use tessera_codegen::kept::Layout;
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_graph::{DimName, Graph, Parts};
-use tessera_platform::{Limits, LowerPlatform};
+use tessera_platform::{limits::Limits, platform::LowerPlatform};
 use tessera_sim::{Chip, Cluster, Cost, FIXED, Fit, Sample, Timings, ZoneKind, generic, known};
 
 /// Bumped whenever a stored device changes meaning.
@@ -529,7 +529,7 @@ impl Device {
 
     /// Whether `rule` is a linked built-in rule.
     pub(crate) fn is_builtin_rule(&self, rule: &Rule) -> bool {
-        self.made.is_empty() || crate::rule::RULES.iter().any(|r| std::ptr::eq(r, rule))
+        self.made.is_empty() || crate::rule::RULES.iter().any(|r| std::ptr::eq(&r.value, rule))
     }
 
     /// The spot precision for nodes labelled `label`.

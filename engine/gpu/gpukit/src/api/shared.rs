@@ -330,6 +330,10 @@ impl<A: Api> Device for Context<A> {
         self.0.finished.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    fn drain_failures(&self) -> u64 {
+        Context::drain_failures(self)
+    }
+
     fn stamp(&self) -> Result<bool, Error> {
         Context::stamp(self).map(|_| true)
     }
@@ -494,6 +498,10 @@ impl<A: Api> Device for Context<A> {
         })
     }
 
+    fn attic_bytes(&self, ptr: u64) -> u64 {
+        self.0.api.attic_bytes(&self.0.own, ptr)
+    }
+
     fn free_memory(&self) -> Option<u64> {
         // Integrated devices count reclaimable host pages as used.
         if A::describe(self).integrated {
@@ -530,7 +538,7 @@ impl<A: Api> Device for Context<A> {
                 a.on_write(&self.0.own, ptr, bytes.len());
                 a.upload_async(ptr, bytes, std::ptr::null_mut())?;
             }
-            a.synchronize()
+            a.synchronize().inspect_err(|_| self.note_drain_failure())
         })
     }
 
@@ -542,7 +550,7 @@ impl<A: Api> Device for Context<A> {
             for (ptr, bytes) in spans {
                 a.download_async(*ptr, bytes, std::ptr::null_mut())?;
             }
-            a.synchronize()
+            a.synchronize().inspect_err(|_| self.note_drain_failure())
         })
     }
 
@@ -600,6 +608,44 @@ impl Drop for L2Guard {
 }
 
 impl<A: Api> Context<A> {
+    pub(crate) fn note_drain_failure(&self) {
+        use std::sync::atomic::Ordering;
+        self.0.drain_failures.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Count of failed stream drains observed on this context.
+    pub fn drain_failures(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        self.0.drain_failures.load(Ordering::Acquire)
+    }
+
+    /// Waits for the default stream and active lane streams.
+    pub fn synchronize(&self) -> Result<(), Error> {
+        use std::sync::atomic::Ordering;
+        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
+        self.locked(|a| {
+            let res = (|| {
+                a.synchronize()?;
+                let extra = self.lane_handles();
+                for &s in &extra {
+                    a.wait(s as super::Handle)?;
+                }
+                if A::capturing().with(std::cell::Cell::get).is_null()
+                    && a.has_retired_pins(&self.0.own)
+                {
+                    a.drain_pins(&self.0.own, &extra);
+                }
+                Ok(())
+            })();
+            if res.is_err() {
+                self.note_drain_failure();
+            }
+            res
+        })?;
+        self.0.finished.fetch_max(target, Ordering::Release);
+        Ok(())
+    }
+
     pub(super) fn lock_l2(&self) -> Option<L2Guard> {
         if !self.0.api.l2_persist_supported(&self.0.own) {
             return None;
@@ -714,7 +760,8 @@ impl<A: Api> crate::launch::Apart for Apart<A> {
     fn wait(&self) -> Result<(), Error> {
         use std::sync::atomic::Ordering;
         self.ctx.locked(|a| {
-            a.wait(self.stream.raw)?;
+            a.wait(self.stream.raw)
+                .inspect_err(|_| self.ctx.note_drain_failure())?;
             self.waited.store(true, Ordering::Release);
             if let Some(id) = self.untracked_id {
                 a.on_apart_done(&self.ctx.0.own, id);

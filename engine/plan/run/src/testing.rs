@@ -5,9 +5,9 @@ use crate::{Error, Run};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use tessera_codegen::Precision;
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_engine_settings::Settings;
+use tessera_lower::Precision;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{Home, KernelRef, Loaded, Op, Plan, Slot, Step, Val, Value};
@@ -84,8 +84,7 @@ pub fn pair() -> (Pair, Pair, Arc<AtomicUsize>) {
 
 /// A host runner that runs every tree in lockstep.
 pub fn lockstep(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error> {
-    let (lanes, memory) = (settings.host_lanes, settings.memory);
-    let runner = crate::cpu::Runner::new(plan, lanes, Precision::EXACT, memory, false)?;
+    let runner = crate::cpu::Runner::new(plan, settings, Precision::EXACT, false)?;
     Ok(Box::new(runner))
 }
 

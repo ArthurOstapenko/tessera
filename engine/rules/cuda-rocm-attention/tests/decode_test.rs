@@ -12,12 +12,14 @@ use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::Mask;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
-use tessera_lower::{Arg::KeptHost, Compute, Device, Pins, Plan, Settings, Step, kept, lower};
+use tessera_lower::{
+    Arg::KeptHost, Cluster, Compute, Device, Pins, Plan, Settings, Step, kept, lower,
+};
 use tessera_run::{open, overrides};
 
 #[test]
 fn decode_entries() {
-    let (cu, rc) = (cuda_decode_source(), rocm_decode_source());
+    let (cu, rc) = (cuda_decode_source(32), rocm_decode_source(32));
     for kind in ["sunk", "verify"] {
         for dim in [64, 128, 256] {
             for fmt in ["f32", "bf16", "fp8"] {
@@ -185,8 +187,8 @@ fn paged_host_kv_bindings() {
     use overrides::{Overrides, Pending, text as ov_text};
     let toks = ["k_host", "v_host", ">> 30u", "0x3fffffffu"];
     let (dec, sunk) = (
-        [cuda_decode_source(), rocm_decode_source()],
-        [cuda_sunk_source(), rocm_sunk_source()],
+        [cuda_decode_source(32), rocm_decode_source(32)],
+        [cuda_sunk_source(32), rocm_sunk_source(32)],
     );
     for s in dec.iter().chain(&sunk) {
         assert!(toks.iter().all(|t| s.contains(t)));
@@ -234,4 +236,18 @@ fn paged_host_kv_bindings() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn other_lanes_decline() {
+    let g = common::kept_graph_seqs(2, Mask::Causal, 1024, 16, 128, false);
+    let mut wide = common::test_platform("rocm", "gfx942", 64 << 10);
+    wide.limits.lanes = 64;
+    let gpu = Device::guess(&Settings::default()).on(wide);
+    // CPU zones try every rule.
+    let cpu = gpu.clone().zoned(Cluster::cpu("cpu"));
+    for device in [gpu, cpu] {
+        let plan = lower(&g, 0, &[(Context, 512), (Rows, 8)], &device).unwrap();
+        assert!(find(&plan, "rocm_dec_grp_v2_128_f32").is_none());
+    }
 }

@@ -27,8 +27,18 @@ const SKIP: [&str; 4] = ["tests", "benches", "examples", "target"];
 /// The file name of the crates.io page text.
 pub(crate) const README: &str = "README.md";
 
+fn reject_destination_symlink(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(
+            format!("refusing to write through symlink {}", path.display()).into(),
+        );
+    }
+    Ok(())
+}
+
 /// Writes `bytes` to `path` only when missing or changed.
 pub(crate) fn sync_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    reject_destination_symlink(path)?;
     if fs::read(path).is_ok_and(|have| have == bytes) {
         return Ok(());
     }
@@ -41,6 +51,7 @@ pub(crate) fn sync_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Copies `from` to `to` only when missing or changed.
 pub(crate) fn sync_copy(from: &Path, to: &Path) -> Result<()> {
+    reject_destination_symlink(to)?;
     let bytes = fs::read(from)?;
     if fs::read(to).is_ok_and(|have| have == bytes) {
         return Ok(());
@@ -721,7 +732,30 @@ impl RewriteCtx<'_> {
             include: &include,
             test_feature,
         };
-        rewrite_all(&text, &moves).map_err(|e| format!("{}: {e}", path.display()))
+        let rew = rewrite_all(&text, &moves).map_err(|e| format!("{}: {e}", path.display()))?;
+        if text.contains("tessera_automod::dir!")
+            && let Some(parent) = path.parent()
+            && let Ok(entries) = fs::read_dir(parent)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || name.starts_with('_') || p == path {
+                    continue;
+                }
+                if p.is_file()
+                    && name.ends_with(".rs")
+                    && !matches!(name, "lib.rs" | "main.rs" | "mod.rs")
+                {
+                    extra_rs.borrow_mut().push(clean(&p));
+                } else if p.is_dir() && p.join("mod.rs").is_file() {
+                    extra_rs.borrow_mut().push(clean(&p.join("mod.rs")));
+                }
+            }
+        }
+        Ok(rew)
     }
 
     /// A new `include!` path for a file outside the crate.

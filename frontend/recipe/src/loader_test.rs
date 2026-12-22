@@ -1,5 +1,8 @@
 use crate::Files;
-use crate::loader::{File, Held, find_entry, release_requests, request_name, snapshot, verified};
+use crate::loader::{
+    File, Held, Target, find_entry, release_requests, request_name, snapshot, snapshot_target,
+    verified,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -385,4 +388,133 @@ fn held_runs_verify() {
     let all = held(Some(vec![(0, 10)]), Vec::new());
     assert!(!verified(&file, Some(&all), &[(0, 1)]));
     assert!(!verified(&file, None, &[(0, 1)]));
+}
+
+/// Reads one HTTP request's `(method, target)` and drains its body.
+fn read_req(s: &mut impl Read) -> (String, String) {
+    let mut r = BufReader::new(s);
+    let (mut line, mut h, mut len) = (String::new(), String::new(), 0usize);
+    r.read_line(&mut line).unwrap();
+    while r.read_line(&mut h).unwrap() > 0 && !h.trim().is_empty() {
+        if let Some((k, v)) = h.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            len = v.trim().parse().unwrap();
+        }
+        h.clear();
+    }
+    r.read_exact(&mut vec![0; len]).unwrap();
+    let mut parts = line.split(' ');
+    (
+        parts.next().unwrap_or_default().into(),
+        parts.next().unwrap_or_default().into(),
+    )
+}
+
+#[test]
+fn p2p_snapshot_fallback() {
+    let v2 = "12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (mag_cat, mag_rec) = (
+        format!("magnet:?xt=urn:btmh:{v2}&dn=p2p-m"),
+        format!("magnet:?xt=urn:btmh:{}", v2.to_ascii_uppercase()),
+    );
+    let dir = tessera_testkit::scratch(&format!("{}-loader-p2p", std::process::id()));
+    let files = [
+        ("config.json", b"{}".to_vec()),
+        ("model.safetensors", safetensors("0", &["w"])),
+    ];
+    store(&dir, &files);
+    // Clear manifest commit to mirror peer-to-peer catalog entries.
+    let man_path = dir.join("manifests/m/main.json");
+    let raw = std::fs::read_to_string(&man_path).unwrap();
+    std::fs::write(&man_path, raw.replace(COMMIT, "")).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let cat = json!({"models": [{"name": "m", "revision": "main", "source": {"type": "p2p", "magnet": mag_cat}}]}).to_string();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let (_, target) = read_req(&mut s);
+            let out = if target == "/catalog" {
+                cat.clone()
+            } else {
+                r#"{"state":"ready","revision":"main"}"#.into()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{out}",
+                out.len()
+            );
+            s.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let loader = ModelLoader {
+        addr,
+        store: dir.clone(),
+        token: Some("t".into()),
+        #[cfg(windows)]
+        owner: None,
+        model: None,
+    };
+    let (p, want) = (Progress::default(), dir.join("models/m/main"));
+    let run = |t| snapshot_target(&loader, t, None, None, None, WHOLE, &p);
+    let hub = |p2p| Target::Hub {
+        repo: "org/x",
+        revision: COMMIT,
+        magnet: Some(&mag_rec),
+        magnet_revision: None,
+        p2p,
+    };
+    assert_eq!(
+        run(Target::Magnet {
+            magnet: &mag_rec,
+            revision: Some("main")
+        })
+        .unwrap(),
+        want
+    );
+    assert_eq!(run(hub(true)).unwrap(), want);
+    assert!(run(hub(false)).is_err());
+}
+
+#[test]
+fn ask_renews_lease() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tessera_testkit::scratch(&format!("{}-loader-renew", std::process::id()));
+    store(&dir, &[("config.json", b"{}".to_vec())]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let puts = Arc::new(AtomicUsize::new(0));
+    let seen = puts.clone();
+    std::thread::spawn(move || {
+        let mut waits = 0usize;
+        for mut s in listener.incoming().flatten() {
+            let (method, target) = read_req(&mut s);
+            let out = if target == "/catalog" {
+                json!({"models": [{"name": "m", "revision": "main", "source": {"type": "huggingface", "repo": "Org/M"}}]})
+            } else if method == "PUT" {
+                assert!(target.ends_with("?ttl=300s"));
+                seen.fetch_add(1, Ordering::SeqCst);
+                json!({"state": "downloading", "revision": "main", "bytes_done": 1, "bytes_total": 4})
+            } else {
+                waits += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let st = if waits >= 3 { "ready" } else { "downloading" };
+                json!({"state": st, "revision": "main", "bytes_done": waits, "bytes_total": 4})
+            }
+            .to_string();
+            let reply = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{out}", out.len());
+            s.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let loader = ModelLoader {
+        addr,
+        store: dir,
+        token: Some("t".into()),
+        #[cfg(windows)]
+        owner: None,
+        model: None,
+    };
+    fetch(&loader, None, None);
+    assert!(puts.load(Ordering::SeqCst) >= 4);
 }

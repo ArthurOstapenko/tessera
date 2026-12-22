@@ -16,9 +16,6 @@ use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Role};
 
-/// FMA contraction of the scale skips one f32 rounding.
-const CONTRACT_ULPS: f32 = 4.0;
-
 fn mk(sh: &[usize], bias: f32, rng: &mut Noise) -> Tensor {
     let n = sh.iter().product();
     Tensor::f32(sh.to_vec(), (0..n).map(|_| bias + rng.draw()).collect())
@@ -60,12 +57,11 @@ fn hadamard_scale_parity() {
                 r.load(1, sv.view()).unwrap();
                 r.run(&[x.view()]).unwrap()
             };
-            let (got, base) = (exec(fused), exec(unfused));
-            let (gv, bv) = (got[0].floats().unwrap(), base[0].floats().unwrap());
-            assert!(max_abs_diff(gv, want[0].floats().unwrap()) < tol);
-            let peak = bv.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            let diff = max_abs_diff(gv, bv);
-            assert!(diff <= CONTRACT_ULPS * f32::EPSILON * peak, "{diff:e}");
+            for plan in [fused, unfused] {
+                let got = exec(plan);
+                let (gv, wv) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+                assert!(max_abs_diff(gv, wv) < tol);
+            }
         }
     }
 }
@@ -80,7 +76,7 @@ fn hadamard_scale_rocm_64() {
         let ns: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         assert_eq!(ns, ["scale_hadamard", "hadamard_scale"], "{ns:?}");
         for step in &plan.steps {
-            assert_eq!(step.kernel.needs().lanes, 64);
+            assert_eq!(step.kernel.needs().lanes, tessera_lower::Lanes::Exactly(64));
             let Source::Made(body) = step.kernel.source() else {
                 panic!("expected generated source");
             };

@@ -1,29 +1,9 @@
 //! Draft model runners for speculative decoders.
 
-mod beam;
-mod dfly_draft;
+tessera_automod::dir!("src", private, skip = ["dual_state", "solo", "solo_pool"]);
 pub mod dual_state;
-mod launch;
-mod mtp_draft;
-#[cfg(test)]
-mod mtp_draft_test;
-mod mtp_headless;
-#[cfg(test)]
-mod mtp_headless_test;
-mod overlap;
-#[cfg(test)]
-mod overlap_test;
-mod peak;
 pub mod solo;
 pub mod solo_pool;
-#[cfg(test)]
-mod solo_pool_test;
-mod speculate;
-#[cfg(test)]
-mod speculate_test;
-mod warm;
-#[cfg(test)]
-mod warm_test;
 
 pub use dfly_draft::DflyDrafter;
 pub use mtp_draft::{MtpDrafter, MtpJob, MtpSpan, draft_mtp, draft_mtp_batch};
@@ -33,7 +13,7 @@ pub use mtp_headless::{
 };
 pub use solo_pool::SoloPool;
 pub use speculate::{Drafter, TapJob};
-pub use tessera_engine_forward::probe::DraftProbe;
+pub use tessera_engine_hooks::DraftProbe;
 use tessera_speculate_core::spec_len;
 
 pub fn initial_dflash_base(
@@ -111,10 +91,7 @@ pub fn run_dflash_chunks<T>(
                 let tap_jobs: Vec<TapJob<'_>> =
                     jobs[i..end].iter().map(|j| taps.tap_job(j)).collect();
                 let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
-                let wants = drafter.draft_wants_for(
-                    keys.iter().any(Option::is_some),
-                    keys.iter().any(Option::is_none),
-                );
+                let wants = drafter.draft_wants_for_keys(&keys);
                 (drafter.pack_taps_batch(&tap_jobs, wants), keys)
             };
             let packed = {

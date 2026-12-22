@@ -5,7 +5,7 @@ use crate::{
     verify_greedy, verify_gumbel, verify_residual,
 };
 use tessera_engine_hooks::gumbel::GumbelKey;
-use tessera_engine_hooks::sample::{Sampler, Sampling, Weights};
+use tessera_engine_hooks::sample::{Sampler, Sampling, Weights, splitmix64};
 
 /// Deterministic SplitMix64 generator for reproducible Monte Carlo audits.
 pub(crate) struct SplitMix(u64);
@@ -17,11 +17,7 @@ impl SplitMix {
 
     /// Next 64-bit pseudorandom word.
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        splitmix64(&mut self.0)
     }
 
     /// Uniform float in `[0, 1)`.

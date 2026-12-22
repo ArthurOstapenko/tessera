@@ -9,136 +9,19 @@ use cover::{Cover, EDGE, reads};
 use emit::Emit;
 pub use report::{Rejection, Report};
 use report::{finish_report, refusals, scan_cover};
+pub use tessera_steps::{Home, Op, Selected, Val, Value};
+pub use tessera_steps::{QSA_SCREEN_TAG, qsa_screen_kept};
 pub use trace::report_to;
 
-use crate::KernelRef;
 use crate::cost::Device;
 use crate::error::Uncovered;
-use crate::form::{self, Load};
+use crate::form;
 use crate::rule::{Read, Rule, linked};
 use crate::tree::{T, Term, Tree, Wants};
 use crate::{Error, Unsupported};
-use crate::{KeptInfo, Share, pack_shape};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use tessera_graph::{DimName, Graph, NodeId};
-
-/// A value some op writes, or the plan is given.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Val(pub u32);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Home {
-    Weight(u32),
-    /// Part of a weight: codes, `suh` or `svh`.
-    Part(u32, u8),
-    Input(u32),
-    /// Kept rows. `room` elements hold the longest context.
-    Kept {
-        index: u32,
-        room: usize,
-        info: KeptInfo,
-    },
-    /// Written by an op. Its buffer may be reused.
-    Temp,
-    /// Sub-slice of another value, `skip` elements in.
-    Slice(Val, usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Value {
-    /// Its element count.
-    pub len: usize,
-    pub home: Home,
-    /// The zone it lies in.
-    pub zone: u32,
-    pub form: &'static dyn Load,
-    /// A split weight's part on this rank.
-    pub share: Option<Share>,
-    pub dims: u8,
-    pub shape: [u32; 4],
-    /// Exact byte span when tighter than `form.bytes(len)`.
-    pub bytes: Option<usize>,
-}
-
-impl Value {
-    /// This value at `offset` in `buffer`.
-    pub(crate) fn slot(&self, buffer: u32, offset: usize) -> crate::Slot {
-        let (len, form, dims, shape) = (self.len, self.form, self.dims, self.shape);
-        crate::Slot {
-            buffer,
-            offset,
-            len,
-            form,
-            dims,
-            shape,
-        }
-    }
-}
-
-/// One launch, before it has buffers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Op {
-    pub kernel: KernelRef,
-    /// The proposing rule.
-    pub rule: &'static str,
-    pub site: Option<String>,
-    pub reads: Vec<Val>,
-    pub write: Val,
-    /// Extra values this launch also writes.
-    pub also: Vec<Val>,
-    /// Zeroed `u32` counter elements this launch uses.
-    pub counters: usize,
-    pub covers: Vec<NodeId>,
-    pub zone: u32,
-}
-
-/// The kernels chosen for one entry, in traced order.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Selected {
-    pub values: Vec<Value>,
-    pub ops: Vec<Op>,
-    pub inputs: Vec<Val>,
-    pub outputs: Vec<(Val, Vec<usize>)>,
-    /// Outputs eligible for eager scheduling before trailing layers.
-    pub early_outputs: Vec<Val>,
-    /// Page table entries, when kept rows are paged.
-    pub table: usize,
-    /// Physical pages in the kept pool, when paged.
-    pub pool_pages: usize,
-    /// Secondary page table entries for dense index keys.
-    pub index_table: usize,
-    /// Physical pages in the dense index pool.
-    pub index_pool_pages: usize,
-    /// Peak zeroed `u32` counter elements across ops.
-    pub counters: usize,
-    /// Dynamic paged KV allocates one buffer per tensor.
-    pub dynamic_kept: bool,
-    /// Multi-step-entry graphs allocate one buffer per kept tensor.
-    pub split_kept: bool,
-    /// Rules that competed with another at some site.
-    pub contested: BTreeSet<&'static str>,
-    /// Rules with a fitting way at any node.
-    pub offered: BTreeSet<&'static str>,
-    /// Each rule's runnable ways, as the kernels they launch.
-    pub ways: BTreeMap<&'static str, BTreeSet<Vec<&'static str>>>,
-    /// Ranks that run together, and which this is.
-    pub ranks: u32,
-    pub rank: u32,
-    /// Extra strip ordering edges `(before_op, after_op)`.
-    pub strip_edges: Vec<(usize, usize)>,
-    /// Ops strictly inside a strip region.
-    pub strip_interior: Vec<bool>,
-}
-
-impl Selected {
-    /// Underlying value of `v`, unwrapping any `Home::Slice`.
-    pub(crate) fn base_val(&self, v: Val) -> Val {
-        match self.values[v.0 as usize].home {
-            Home::Slice(of, _) => of,
-            _ => v,
-        }
-    }
-}
+use crate::pack_shape;
+use std::collections::{BTreeSet, HashMap};
+use tessera_graph::{DimName, Graph};
 
 /// Names node `t`, its root, and its refused rules.
 fn uncovered(tree: &Tree, t: T, root: T, refused: Vec<Rejection>) -> Unsupported {
@@ -193,6 +76,11 @@ pub(crate) fn select_with(
     .with_compute(device.compute);
     tree.config = device.config.clone();
     tree.chip = device.platform.arch.clone();
+    tree.is_cuda = device.platform.backend == "cuda";
+    tree.group_bytes = device.platform.limits.group_bytes;
+    tree.favored = device.favored().map(str::to_owned);
+    tree.barred = device.barred().to_vec();
+    tree.scoped = device.scoped.clone();
     tree.knobs = match explain {
         true => device
             .knobs
@@ -203,7 +91,7 @@ pub(crate) fn select_with(
     tree.lanes = device.platform.limits.lanes;
     let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // Devices without matrix tiles fall back to split lanes.
-    let is_host = device.platform.backend == tessera_platform::LowerPlatform::HOST;
+    let is_host = device.platform.backend == tessera_platform::platform::LowerPlatform::HOST;
     tree.tile_lanes = match (device.platform.tile().is_some(), is_host, backend) {
         (false, _, _) => 0,
         (true, true, _) => tree.lanes,
@@ -214,10 +102,13 @@ pub(crate) fn select_with(
     tree.kept_alloc_rows = device.kept_alloc_rows;
     tree.index_rows = device.index_rows;
     let labels = (device.scoped() || !g.regions.is_empty()).then(|| crate::recipe::labels(g));
-    if device.scoped()
-        && let Some(labels) = &labels
-    {
-        tree.computes = labels.iter().map(|l| device.compute_at(l)).collect();
+    if let Some(labels) = &labels {
+        if device.scoped() {
+            tree.computes = labels.iter().map(|l| device.compute_at(l)).collect();
+        }
+        if !device.scoped.is_empty() {
+            tree.labels = labels.clone();
+        }
     }
     let whole: Vec<&Rule> = rules
         .iter()

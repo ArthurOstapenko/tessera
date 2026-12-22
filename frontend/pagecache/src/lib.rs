@@ -121,19 +121,60 @@ fn fadvise_dontneed(file: &fs::File, at: u64, len: u64) {
     }
 }
 
-/// Non-Linux targets leave the OS file cache alone.
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+/// Drops macOS cached pages from `at` for `len` bytes.
+#[cfg(target_os = "macos")]
+fn fadvise_dontneed(file: &fs::File, at: u64, len: u64) {
+    use std::os::fd::AsRawFd;
+    const MS_INVALIDATE: std::ffi::c_int = 0x2;
+    const MS_SYNC: std::ffi::c_int = 0x10;
+    unsafe extern "C" {
+        fn msync(
+            addr: *mut std::ffi::c_void,
+            len: usize,
+            flags: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    let Ok(size) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    let from = at & !(page_size() as u64 - 1);
+    let to = match len {
+        0 => size,
+        _ => at.saturating_add(len).min(size),
+    };
+    let Some(span) = to.checked_sub(from).filter(|n| *n > 0) else {
+        return;
+    };
+    let (Ok(span), Ok(off)) = (usize::try_from(span), i64::try_from(from)) else {
+        return;
+    };
+    // SAFETY: a fresh read-only mapping, unmapped before return.
+    unsafe {
+        let fd = file.as_raw_fd();
+        let p = mmap(std::ptr::null_mut(), span, PROT_READ, MAP_SHARED, fd, off);
+        if p as isize != -1 {
+            let _ = msync(p, span, MS_SYNC | MS_INVALIDATE);
+            munmap(p, span);
+        }
+    }
+}
+
+/// Other targets leave the OS file cache alone.
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
 )))]
 fn fadvise_dontneed(_file: &fs::File, _at: u64, _len: u64) {}
 
-/// Drops Linux page cache for `file` after buffered reads.
+/// Drops the page cache for `file` after buffered reads.
 pub fn evict_cache(file: &fs::File) {
     fadvise_dontneed(file, 0, 0);
 }
 
-/// Drops Linux page cache for one span.
+/// Drops the page cache for one span.
 pub fn evict_range(file: &fs::File, at: u64, len: usize) {
     if len == 0 {
         return;

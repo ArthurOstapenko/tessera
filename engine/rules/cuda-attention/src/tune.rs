@@ -3,7 +3,7 @@ use tessera_lower::plan_target;
 
 macro_rules! mla_knob_table {
     ($kernel:literal as $ty:ident; $($rest:tt)*) => {
-        tessera_kernel_registry::knob_table! {
+        tessera_lower::knob_table! {
             kernel $kernel as $ty;
             splits, knob 1..=32, unset;
             split_goal, knob 1..=2048, unset;
@@ -27,7 +27,9 @@ mla_knob_table! {
     "fast_mla_attend" as MlaTune;
     fp8_db_max_rows = 32, knob 0..=usize::MAX as u64;
     i4_v512_min_rows = 16, knob 1..=128;
-    i4_wide_min_heads = 32, knob 32..=128;
+    i4_wide_min_heads = 32, knob 17..=128;
+    split_wave = 512, chip "sm_120";
+    split_min_keys = 128, chip "sm_120";
     split_wave = 96, chip "sm_121";
     split_cap = 24, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
@@ -35,6 +37,7 @@ mla_knob_table! {
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
     kv_l1 = 1, chip "sm_121";
+    i4_wide_min_heads = 17, chip "sm_121";
 }
 
 mla_knob_table! {
@@ -42,15 +45,19 @@ mla_knob_table! {
     multirow_min_rows = 128, knob 1..=4096;
     multirow_min_keys = 0, knob 0..=1_048_576;
     multirow_fp8_row_keys = 0, knob 0..=262_144;
+    multirow_i4_min_rows = 0, knob 0..=4096;
+    multirow_i4_min_keys = 0, knob 0..=1_048_576;
     multirow_min_keys = 4096, rows 512..=2048, chip "sm_121";
     multirow_fp8_row_keys = 2560, chip "sm_121";
+    multirow_i4_min_rows = 64, chip "sm_121";
+    multirow_i4_min_keys = 256, chip "sm_121";
     split_wave = 48, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_gqa_attend" as GqaTune;
     splits, knob 1..=128, unset;
     split_goal, knob 1..=2048, unset;
@@ -67,7 +74,7 @@ tessera_kernel_registry::knob_table! {
     kv_l1 = 1, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_indexer" as IndexerTune;
     qt_small_rows = 8, knob 1..=4096;
     qt_long_keys = 32_768, knob 1024..=1_048_576;
@@ -78,6 +85,8 @@ tessera_kernel_registry::knob_table! {
     qt_wave_min_x = 4, knob 1..=64;
     min_blocks, knob 1..=16, unset;
     qt_min_rows = 2, knob 1..=65_536;
+    qt_small_heads = 0, knob 0..=1;
+    qt_small_min_rows = 8, knob 1..=65_536;
     qt_bf16_min_rows, knob 1..=65_536, unset;
     qt_min_blocks, knob 1..=16, unset;
     tile_keys, knob 16..=4096, unset;
@@ -87,6 +96,8 @@ tessera_kernel_registry::knob_table! {
     qt_tile_keys, knob 32..=4096, dynamic;
     fp8_q = 1, knob 0..=1;
     store_cs = 0, knob 0..=1;
+    qt_wave = 376, chip "sm_120";
+    store_cs = 1, rows 4..=65536, chip "sm_120";
     qt_bf16_min_rows = 1, chip "sm_121";
     qt_wave = 96, chip "sm_121";
     qt_wave = 48, rows 9..=32, chip "sm_121";
@@ -168,6 +179,20 @@ impl<'a> AttendTune<'a> {
         }
     }
 
+    pub(super) fn multirow_i4_min_rows(self) -> usize {
+        match self {
+            Self::Mla64(t) => t.multirow_i4_min_rows(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn multirow_i4_min_keys(self) -> usize {
+        match self {
+            Self::Mla64(t) => t.multirow_i4_min_keys(),
+            _ => usize::MAX,
+        }
+    }
+
     pub(super) fn multirow_min_rows(self) -> usize {
         match self {
             Self::Mla64(t) => t.multirow_min_rows(),
@@ -191,8 +216,21 @@ pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
     IndexerTune::at(&tree.knobs, plan_target(tree, rows))
 }
 
-pub(super) fn indexer_qt_tile(rows: usize, out_keys: usize, tune: IndexerTune<'_>) -> usize {
-    let blocks_y = rows.div_ceil(8).max(1);
+pub(super) fn idx_qt_rows(heads: usize) -> usize {
+    match heads {
+        4 => 32,
+        8 => 16,
+        _ => 8,
+    }
+}
+
+pub(super) fn indexer_qt_tile(
+    rows: usize,
+    out_keys: usize,
+    heads: usize,
+    tune: IndexerTune<'_>,
+) -> usize {
+    let blocks_y = rows.div_ceil(idx_qt_rows(heads)).max(1);
     let ceil64 = |n: usize| out_keys.div_ceil(n).div_ceil(64).max(1) * 64;
     if rows <= tune.qt_small_rows() {
         let Some(wave) = tune.qt_wave() else {
@@ -283,43 +321,52 @@ pub fn wave_splits(groups: usize, seen: usize, wave: usize, cap: usize, min_keys
     1
 }
 
+macro_rules! mla_kv_match {
+    ($kv:expr, $w:expr, $fp8:expr, $pfx:literal, $i4_v512:expr) => {
+        match ($kv, $w == MLA_LATENT, $fp8) {
+            ("fp8", true, true) => Some(concat!($pfx, "fp8_v512")),
+            ("fp8", true, false) => Some(concat!($pfx, "512_fp8")),
+            ("bf16", true, _) => Some(concat!($pfx, "512_bf16")),
+            ("f32", true, _) => Some(concat!($pfx, "512_f32")),
+            ("int4", true, true) if $i4_v512 => Some(concat!($pfx, "int4_v512")),
+            ("int4", true, _) => Some(concat!($pfx, "512_int4")),
+            ("fp8", false, _) => Some(concat!($pfx, "fp8")),
+            ("bf16", false, _) => Some(concat!($pfx, "bf16")),
+            ("f32", false, _) => Some(concat!($pfx, "f32")),
+            ("int4", false, _) => Some(concat!($pfx, "int4")),
+            _ => None,
+        }
+    };
+}
+
+macro_rules! mla_nope_match {
+    ($kv:expr, $w:expr, $fp8:expr, $pfx:literal, $i4_v512:expr) => {
+        match ($kv, $w == MLA_LATENT, $fp8) {
+            ("fp8", true, true) => Some(concat!($pfx, "nope_fp8_v512")),
+            ("fp8", true, false) => Some(concat!($pfx, "nope_fp8")),
+            ("bf16", true, _) => Some(concat!($pfx, "nope_bf16")),
+            ("f32", true, _) => Some(concat!($pfx, "nope_f32")),
+            ("int4_512", true, true) if $i4_v512 => Some(concat!($pfx, "nope_int4_v512")),
+            ("int4_512", true, _) => Some(concat!($pfx, "nope_int4")),
+            _ => None,
+        }
+    };
+}
+
 impl AttendKind {
     pub(super) fn kv_entry(self, kv: &str, w: usize, fp8: bool) -> Option<&'static str> {
-        match (self, kv, w, fp8) {
-            (Self::Mla, "fp8", MLA_LATENT, true) => Some("tessera_mla_attend_fp8_v512"),
-            (Self::Mla, "fp8", MLA_LATENT, _) => Some("tessera_mla_attend_512_fp8"),
-            (Self::Mla, "bf16", MLA_LATENT, _) => Some("tessera_mla_attend_512_bf16"),
-            (Self::Mla, "f32", MLA_LATENT, _) => Some("tessera_mla_attend_512_f32"),
-            (Self::Mla, "int4", MLA_LATENT, _) => Some("tessera_mla_attend_512_int4"),
-            (Self::Mla, "fp8", _, _) => Some("tessera_mla_attend_fp8"),
-            (Self::Mla, "bf16", _, _) => Some("tessera_mla_attend_bf16"),
-            (Self::Mla, "f32", _, _) => Some("tessera_mla_attend_f32"),
-            (Self::Mla, "int4", _, _) => Some("tessera_mla_attend_int4"),
-            (Self::MlaNoPe, "fp8", MLA_LATENT, true) => Some("tessera_mla_attend_nope_fp8_v512"),
-            (Self::MlaNoPe, "fp8", MLA_LATENT, _) => Some("tessera_mla_attend_nope_fp8"),
-            (Self::MlaNoPe, "bf16", MLA_LATENT, _) => Some("tessera_mla_attend_nope_bf16"),
-            (Self::MlaNoPe, "f32", MLA_LATENT, _) => Some("tessera_mla_attend_nope_f32"),
-            (Self::MlaNoPe, "int4_512", MLA_LATENT, _) => Some("tessera_mla_attend_nope_int4"),
-            (Self::Mla64, "fp8", MLA_LATENT, true) => Some("tessera_mla_attend_64_fp8_v512"),
-            (Self::Mla64, "fp8", MLA_LATENT, _) => Some("tessera_mla_attend_64_512_fp8"),
-            (Self::Mla64, "bf16", MLA_LATENT, _) => Some("tessera_mla_attend_64_512_bf16"),
-            (Self::Mla64, "f32", MLA_LATENT, _) => Some("tessera_mla_attend_64_512_f32"),
-            (Self::Mla64, "int4", MLA_LATENT, _) => Some("tessera_mla_attend_64_512_int4"),
-            (Self::Mla64, "fp8", _, _) => Some("tessera_mla_attend_64_fp8"),
-            (Self::Mla64, "bf16", _, _) => Some("tessera_mla_attend_64_bf16"),
-            (Self::Mla64, "f32", _, _) => Some("tessera_mla_attend_64_f32"),
-            (Self::Mla64, "int4", _, _) => Some("tessera_mla_attend_64_int4"),
-            (Self::Mla64NoPe, "fp8", MLA_LATENT, true) => {
-                Some("tessera_mla_attend_64_nope_fp8_v512")
-            }
-            (Self::Mla64NoPe, "fp8", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_fp8"),
-            (Self::Mla64NoPe, "bf16", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_bf16"),
-            (Self::Mla64NoPe, "f32", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_f32"),
-            (Self::Mla64NoPe, "int4_512", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_int4"),
-            (Self::Gqa, "fp8", _, _) => Some("tessera_gqa_attend_fp8"),
-            (Self::Gqa, "bf16", _, _) => Some("tessera_gqa_attend_bf16"),
-            (Self::Gqa, "f32", _, _) => Some("tessera_gqa_attend_f32"),
-            _ => None,
+        match self {
+            Self::Mla => mla_kv_match!(kv, w, fp8, "tessera_mla_attend_", false),
+            Self::Mla64 => mla_kv_match!(kv, w, fp8, "tessera_mla_attend_64_", true),
+            Self::MlaNoPe => mla_nope_match!(kv, w, fp8, "tessera_mla_attend_", false),
+            Self::Mla64NoPe => mla_nope_match!(kv, w, fp8, "tessera_mla_attend_64_", true),
+            Self::Gqa => match kv {
+                "fp8" => Some("tessera_gqa_attend_fp8"),
+                "bf16" => Some("tessera_gqa_attend_bf16"),
+                "nvfp4_g16" => Some("tessera_gqa_attend_nvfp4"),
+                "f32" => Some("tessera_gqa_attend_f32"),
+                _ => None,
+            },
         }
     }
 }

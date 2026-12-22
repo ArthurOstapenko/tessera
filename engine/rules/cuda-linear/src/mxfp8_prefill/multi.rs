@@ -1,16 +1,20 @@
 //! Multi-output Blackwell MXFP8 prefill matmul sharing one quantized input.
 
 use super::{
-    MAX_N, check_bounds, mm128_source, mxfp8_prefill_source_with, pick_split_k, pre_len,
-    prefill_base_load, prefill_knobs, prep_draft_for, smem_128, y_bytes,
+    FlatGather, MAX_N, PrepBlock, SMEM_128_FLAT, check_bounds, flat_gather_info, flat_prep_len,
+    flat_row_words, make_prep_draft, mm128_source, mxfp8_prefill_source_with, pick_split_k,
+    pre_len, prefill_base_load, prefill_knobs, smem_128, y_bytes,
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
-use tessera_graph::Order;
+use tessera_graph::{DType, Op, Order, Select};
+use tessera_kernel_registry::names;
 use tessera_linear::find_mxfp8_siblings_with;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::kernels::GatherRows;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    load_key,
 };
 
 // Off by default: group siblings whose BF16 outputs feed fusions.
@@ -19,23 +23,26 @@ tessera_kernel_registry::knob_table! {
     fused_readers = 0, knob 0..=1;
 }
 
+pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
+
 /// Sibling MXFP8 prefill projections on one 128x128 grid.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.ks > 1 { "cuda_mm_mxfp8_128_multi_sk" } else { "cuda_mm_mxfp8_128_multi" },
     sizes = [self.m, self.total_n(), self.k],
     work = (self.m as f64) * (self.total_n() as f64) * (self.k as f64),
-    accepts = if input == 0 { form.name() == "f32" } else { form.name() == self.form.name() },
+    accepts = if input == 0 { form.name() == if self.flat == 1 { "u32" } else { "f32" } } else { form.name() == self.form.name() },
     emits = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
     emits_at = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
-    needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, smem_128(self.k), 256) },
+    needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, if self.flat != 0 { SMEM_128_FLAT } else { smem_128(self.k) }, 256) },
     order = Order::PerConfig,
-    source = mm128_source(self.entry(), self.k, self.form, [false, self.y_bf16, false], self.min_blocks, None),
+    source = mm128_source(self.entry(), self.k, self.form, [false, self.y_bf16, false, self.flat == 2, false], self.min_blocks, None),
     launches = multi_launches,
     shape = self.grid_shape(),
     load = multi_load,
     load_key = load_key((
-        self.count, self.m, self.ns, self.k, self.ks, self.y_bf16, self.form.name(), self.min_blocks,
+        self.count, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat, self.form.name(),
+        self.min_blocks,
     )),
     unproven,
 )]
@@ -46,6 +53,7 @@ struct CudaMxfp8Multi {
     k: usize,
     ks: usize,
     y_bf16: bool,
+    flat: u8,
     form: &'static dyn Stored,
     min_blocks: Option<u32>,
 }
@@ -61,13 +69,17 @@ impl CudaMxfp8Multi {
             .sum()
     }
     fn entry(self) -> &'static str {
-        match (self.count, self.ks > 1) {
-            (2, false) => "cuda_mxfp8_128_m2",
-            (3, false) => "cuda_mxfp8_128_m3",
-            (2, true) => "cuda_mxfp8_128_m2_sk",
-            (3, true) => "cuda_mxfp8_128_m3_sk",
-            _ => unreachable!("multi supports 2 or 3 outputs"),
-        }
+        let entries = if self.form.name() == "mxfp8p" {
+            names!(["cuda_mxfp8p_128_"] "m2" "m3" "m2_flat" "m3_flat" "m2_sk" "m3_sk")
+        } else {
+            names!(["cuda_mxfp8_128_"] "m2" "m3" "m2_flat" "m3_flat" "m2_sk" "m3_sk")
+        };
+        let offset = if self.ks > 1 {
+            4
+        } else {
+            2 * usize::from(self.flat != 0)
+        };
+        entries[offset + usize::from(self.count - 2)]
     }
     fn grid_shape(self) -> Shape {
         Shape::grid((self.total_nb() * self.ks, self.m.div_ceil(128)), 256)
@@ -98,7 +110,12 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
     let (c, total_n, m_tiles) = (k.count as usize, k.total_n(), k.m.div_ceil(128));
     let y_elem = y_bytes(k.ks, k.y_bf16);
     let mut reads = Vec::with_capacity(1 + c);
-    reads.push((4 * pre_len(k.m, k.k)) as f64);
+    let x_words = match k.flat {
+        2 => flat_row_words(k.m, k.k),
+        1 => flat_prep_len(k.m, k.k),
+        _ => pre_len(k.m, k.k),
+    };
+    reads.push((4 * x_words) as f64);
     reads.extend(k.ns[..c].iter().map(|&n| k.form.bytes(n * k.k) as f64));
     if k.ks == 1 && m_tiles > 1 {
         for &n in &k.ns[..c] {
@@ -115,7 +132,11 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
         10_240.0 / (256.0 * 16.0),
     );
     let mut load = prefill_base_load(k.total_nb() * k.ks * m_tiles, 256, reads, stats);
-    load.group_bytes = smem_128(k.k) as f64;
+    load.group_bytes = if k.flat != 0 {
+        SMEM_128_FLAT
+    } else {
+        smem_128(k.k)
+    } as f64;
     load.trip.fp8_flops = (2 * 128 * 128 * 64 / 256) as f64;
     Some(load)
 }
@@ -215,10 +236,45 @@ pub(crate) fn check_multi_bounds(m: usize, ns: &[usize], k: usize, ks: usize) ->
     Some(())
 }
 
+fn has_moe_mx4(tree: &Tree, x: T) -> bool {
+    tree.readers_of(x).into_iter().any(|u| {
+        let n = tree.node(u);
+        if n.term != Term::Op(Op::Matmul) || n.args.first() != Some(&x) {
+            return false;
+        }
+        n.args.get(1).is_some_and(|&pick| {
+            let pn = tree.node(pick);
+            pn.term == Term::Op(Op::Select(Select::Gather))
+                && pn
+                    .args
+                    .first()
+                    .is_some_and(|&w| matches!(tree.node(w).form.name(), "mxfp4" | "mxfp4p"))
+        })
+    })
+}
+
 fn attach_outputs(draft: Draft, m: usize, group: &[(T, T, usize)]) -> Draft {
     group[1..]
         .iter()
         .fold(draft, |d, &(t, _, n)| d.also(t, m * n))
+}
+
+/// Shared `[local_flat_row_prep, gather_rows]` drafts replacing `x_all`.
+pub fn flat_gather_drafts(
+    fg: FlatGather,
+    k: usize,
+    x_bf16: bool,
+    evict: Option<u32>,
+    block: PrepBlock,
+) -> [Draft; 2] {
+    let prep = make_prep_draft(fg.x_own, fg.local_m, k, x_bf16, evict, block, 2);
+    let gather = GatherRows {
+        len: fg.total_words,
+        start: fg.start_words,
+        wire: DType::F32,
+        bf16: false,
+    };
+    [prep, Draft::new(gather, [Read::Draft(0)], fg.total_words)]
 }
 
 fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -227,8 +283,13 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let fused = MultiTune::of(&tree.knobs).fused_readers() == 1;
     let (first, group, y_bf16) = find_mxfp8_siblings_with(tree, at, 16, 32, fused)?;
-    let tune = prefill_knobs(tree, first.m);
-    if first.form.name() != "mxfp8" || first.m < tune.min_rows_128 {
+    let (m, k, x, bf) = (first.m, first.k, first.x, first.x_bf16);
+    let tune = prefill_knobs(tree, m);
+    let planar = first.form.name() == "mxfp8p" && k.is_multiple_of(256);
+    if tune.tile_128s == Some(2)
+        || !(planar || first.form.name() == "mxfp8")
+        || m < tune.min_rows_128
+    {
         return None;
     }
     let (mut ns, count) = ([0usize; 3], group.len());
@@ -239,58 +300,61 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let total_n: usize = ns[..count].iter().sum();
     let total_nb: usize = ns[..count].iter().map(|&n| n.div_ceil(128)).sum();
-    let base = first.m.div_ceil(128) * total_nb;
-    let ks = pick_split_k(
-        base,
-        tune.min_groups_128,
-        tune.target_sk_groups,
-        first.k / 128,
-        4,
-        8,
-        first.m,
-        total_n,
-    );
-    check_multi_bounds(first.m, &ns[..count], first.k, ks)?;
-    let prep = prep_draft_for(
-        first.x,
-        first.m,
-        first.k,
-        first.x_bf16,
-        tune.evict,
-        tune.prep_blk,
-    );
+    let base = m.div_ceil(128) * total_nb;
+    let flat_g = (tune.flat_prep >= 2)
+        .then(|| flat_gather_info(tree, x, m, k, bf))
+        .flatten();
+    let (mg, target) = (tune.min_groups_128, tune.target_sk_groups);
+    let ks = if flat_g.is_some() {
+        1
+    } else {
+        pick_split_k(base, mg, target, k / 128, 4, 8, m, total_n)
+    };
+    check_multi_bounds(m, &ns[..count], k, ks)?;
+    let flat: u8 = if flat_g.is_some() {
+        2
+    } else if tune.flat_prep >= 1 && ks == 1 && k.is_multiple_of(256) && has_moe_mx4(tree, x) {
+        1
+    } else {
+        0
+    };
+    if flat == 2 {
+        reads[0] = Read::Draft(1);
+    }
     let mm = CudaMxfp8Multi {
         count: count as u8,
-        m: first.m,
+        m,
         ns,
-        k: first.k,
+        k,
         ks,
         y_bf16: ks == 1 && y_bf16,
+        flat,
         form: first.form,
         min_blocks: tune.mm_blk,
     };
-    if ks > 1 {
-        let red = CudaMxfp8MultiReduce {
-            count: count as u8,
-            m: first.m,
-            ns,
-            ks,
-            y_bf16,
-            min_blocks: tune.red_blk,
-        };
-        return Some(vec![
-            prep,
-            Draft::new(mm, reads, ks * first.m * total_n),
-            attach_outputs(
-                Draft::new(red, [Read::Draft(1)], first.m * ns[0]),
-                first.m,
-                &group,
-            ),
-        ]);
+    let attach = |d| attach_outputs(d, m, &group);
+    let len = m * ns[0];
+    if let Some(fg) = flat_g {
+        let [prep, gather] = flat_gather_drafts(fg, k, bf, tune.evict, tune.prep_blk);
+        return Some(vec![prep, gather, attach(Draft::new(mm, reads, len))]);
     }
+    let prep = make_prep_draft(x, m, k, bf, tune.evict, tune.prep_blk, flat);
+    if ks == 1 {
+        return Some(vec![prep, attach(Draft::new(mm, reads, len))]);
+    }
+    let red = CudaMxfp8MultiReduce {
+        count: count as u8,
+        m,
+        ns,
+        ks,
+        y_bf16,
+        min_blocks: tune.red_blk,
+    };
+    let part = Draft::new(mm, reads, ks * m * total_n);
     Some(vec![
         prep,
-        attach_outputs(Draft::new(mm, reads, first.m * ns[0]), first.m, &group),
+        part,
+        attach(Draft::new(red, [Read::Draft(1)], len)),
     ])
 }
 

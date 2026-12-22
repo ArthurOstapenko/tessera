@@ -1,11 +1,8 @@
 //! CUDA projections sharing activations with low-rank adapters.
 
 mod expand;
-use tessera_cuda_linear::{
-    match_matmul_with,
-    mxfp8_prefill::{check_bounds, prefill_base_load},
-};
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
+use tessera_cuda_linear::mxfp8_prefill::{check_bounds, prefill_base_load};
+use tessera_device::{Backend, cuda_rule, io_defs, match_matmul_with, needs};
 use tessera_graph::{Op, Order, PathSeg};
 use tessera_linear::io::{rs_def, tile_weight, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;

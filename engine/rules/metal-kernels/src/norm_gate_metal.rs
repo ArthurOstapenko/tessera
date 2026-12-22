@@ -11,7 +11,7 @@ use tessera_lower::{
 const LANES: usize = 32;
 const SMALL_ROWS: usize = 256;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "norm_post_metal" as PostTune;
     enable = 1, knob 0..=1;
     small_rows = 256, knob 0..=1024;
@@ -64,7 +64,7 @@ type Gated = tessera_composites::Named<3, 1, 1, 0, 2>;
     load_key = load_key((self.spec.load_key_bits(self.simds), self.tune)),
 )]
 struct MetalGateNorm {
-    spec: tessera_composites::gate_norm::PostGateNorm,
+    spec: tessera_lower::sites::PostGateNorm,
     simds: usize,
     tune: base::Tune,
 }
@@ -148,7 +148,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
 }
 
 fn propose_post(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let spec: tessera_composites::gate_norm::PostGateNorm = tree.site(at)?;
+    let spec: tessera_lower::sites::PostGateNorm = tree.site(at)?;
     let simds = if spec.groups_total() <= SMALL_ROWS {
         1
     } else {

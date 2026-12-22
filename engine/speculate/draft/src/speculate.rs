@@ -1,6 +1,7 @@
 //! DFlash drafter: cached runner, plans and draft reads.
 
 use crate::DraftProbe;
+use crate::gumbel::attach_shortlist_gumbel;
 use crate::launch::{D2tMap, PackedTap, ttt_note_launch, ttt_read_batch};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,10 +14,12 @@ use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-use tessera_models::dflash_beam::{BeamCfg, BeamState, attach_beam_outputs, has_cached_entry};
-use tessera_models::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
 pub(crate) use tessera_run::SharedSum;
 use tessera_run::{Run, SharedTransport, Sum, TapStageOp, open};
+use tessera_speculate_core::dflash_beam::{
+    BeamCfg, BeamState, attach_beam_outputs, has_cached_entry,
+};
+use tessera_speculate_core::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
 use tessera_speculate_core::ple::{PleState, agree_ple_mode};
 
@@ -39,7 +42,7 @@ pub struct DraftCore {
     pub profile: Option<u64>,
     pub launches: u64,
     pub label: &'static str,
-    pub disk: Option<tessera_kv::DiskKv>,
+    pub disk: Option<tessera_kv::KvStore>,
     pub(crate) pressure_steps: u32,
     pub managed_pool: bool,
     pub(crate) solo_ctx: Option<usize>,
@@ -185,6 +188,10 @@ macro_rules! draft_methods {
             pub fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
                 Ok(self.core.runner.load_weight(at, w)?)
             }
+            /// Marks weights loaded so sizing clears the load copy.
+            pub fn mark_weights_loaded(&mut self) {
+                self.core.runner.mark_weights_loaded();
+            }
             pub fn context(&self) -> usize {
                 self.core.context
             }
@@ -192,7 +199,14 @@ macro_rules! draft_methods {
                 self.core.slots
             }
             pub fn held_bytes(&self) -> u64 {
-                self.core.runner.held().total()
+                self.core
+                    .runner
+                    .held()
+                    .total()
+                    .saturating_add(self.core.runner.base().host_pool)
+            }
+            pub fn attic_bytes(&self) -> u64 {
+                self.core.runner.attic_bytes()
             }
             /// Toggles external solo pool growth management on this drafter.
             pub fn set_managed_pool(&mut self, managed: bool) {
@@ -251,10 +265,13 @@ pub struct Drafter {
     tap_width: usize,
     pub(crate) mask_token: u32,
     pub(crate) causal: bool,
+    pub(crate) attend_tree: bool,
     pub(crate) selector_k: Option<usize>,
     pub(crate) has_conf: bool,
     pub(crate) has_markov: bool,
     pub(crate) has_logits: bool,
+    pub(crate) gumbel_port: bool,
+    pub(crate) has_shortlist_gumbel: bool,
     pub(crate) last_entry: usize,
     pub(crate) last_wants: Wants,
     pub(crate) ple: PleState,
@@ -406,6 +423,8 @@ impl Drafter {
         let beam_cfg = BeamCfg::from_knob(|k, n| recipe.shape.get(k, n));
         let beam_out =
             attach_beam_outputs(&mut graph, beam_cfg, has_cached, place.map(|p| &p.parts));
+        let gumbel_port = recipe.shape.get("dspark_shortlist", "enabled") != Some(0)
+            && attach_shortlist_gumbel(&mut graph, draft_k);
         let graph = match place {
             Some(place) => {
                 let sharded = tessera_models::dflash_shard::shard(
@@ -424,15 +443,22 @@ impl Drafter {
             .find(|d| d.name == Embedding)
             .map(|d| d.size.max() as usize)
             .ok_or(Error::Taps)?;
-        let sliding_window = graph.nodes.iter().find_map(|n| {
-            let tessera_graph::Op::Attend(a) = &n.op else {
-                return None;
-            };
-            let tessera_graph::Mask::Back(w) = a.mask else {
-                return None;
-            };
-            Some(w as usize + 1)
-        });
+        let mut sliding_window: Option<usize> = None;
+        let mut has_full_attn = false;
+        for n in &graph.nodes {
+            if let tessera_graph::Op::Attend(a) = &n.op {
+                match a.mask {
+                    tessera_graph::Mask::Back(w) => {
+                        let win = w as usize + 1;
+                        sliding_window = Some(sliding_window.map_or(win, |cur| cur.max(win)));
+                    }
+                    _ => has_full_attn = true,
+                }
+            }
+        }
+        if has_full_attn {
+            sliding_window = None;
+        }
         let has_markov = has_conf
             || graph.weights.iter().any(|w| {
                 w.path
@@ -470,9 +496,22 @@ impl Drafter {
             run,
         )?;
         let ple = PleState::new(&core.graph, &core.device)?;
+        let has_shortlist_gumbel = gumbel_port
+            && core
+                .runner
+                .plan()
+                .steps
+                .iter()
+                .any(|s| s.kernel.name() == "cuda_dspark_shortlist_walk");
         let ttt = TttState::new(ttt_cfg, ttt_out, has_markov, core.slots);
         let beam = BeamState::new(beam_cfg, beam_out, has_cached);
         let d2t = D2tMap::new(&core.graph);
+        let attend_tree = core
+            .graph
+            .entries
+            .first()
+            .and_then(|e| e.inputs.get(3))
+            .is_some_and(|p| p.role == Role::Allowed);
         Ok(Self {
             core,
             block,
@@ -480,10 +519,13 @@ impl Drafter {
             tap_width,
             mask_token,
             causal: false,
+            attend_tree,
             selector_k,
             has_conf,
             has_markov,
             has_logits,
+            gumbel_port,
+            has_shortlist_gumbel,
             last_entry: 0,
             last_wants: wants,
             ple,
@@ -501,6 +543,31 @@ impl Drafter {
         })
     }
 
+    /// Encodes upper key bound `<= max_key` as tree meta.
+    pub(crate) fn block_end_meta(max_key: u32) -> [u32; 3] {
+        let end = max_key.saturating_add(1);
+        if end >= 64 {
+            [end - 64, u32::MAX, u32::MAX]
+        } else {
+            let mask = (1u64 << end) - 1;
+            [0, mask as u32, (mask >> 32) as u32]
+        }
+    }
+
+    /// Builds port-3 attention bounds for `attend_rows` or `attend_tree_rows`.
+    pub(crate) fn attend_bound_tensor(&self, bounds: Vec<u32>) -> Tensor {
+        if self.attend_tree {
+            let rows = bounds.len();
+            let mut meta = Vec::with_capacity(rows * 3);
+            for max_key in bounds {
+                meta.extend_from_slice(&Self::block_end_meta(max_key));
+            }
+            Tensor::u32(vec![rows, 3], meta)
+        } else {
+            Tensor::u32(vec![bounds.len()], bounds)
+        }
+    }
+
     /// Sets whether draft block queries attend causally within the block.
     pub fn set_causal(&mut self, causal: bool) {
         self.causal = causal;
@@ -512,8 +579,15 @@ impl Drafter {
     }
 
     /// Validates and attaches a host PLE store for `Role::Ple` graphs.
-    pub fn set_ple(&mut self, store: PleStore) -> Result<(), Error> {
-        self.ple.attach(store, self.comm.is_some())
+    pub fn set_ple(&mut self, mut store: PleStore) -> Result<(), Error> {
+        let prev = self.core.runner.base().host_pool;
+        let host = store.host_bytes();
+        self.core.runner.set_host_pool(host)?;
+        if let Err(e) = self.ple.attach(store, self.comm.is_some()) {
+            let _ = self.core.runner.set_host_pool(prev);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Whether this drafter's graph takes a `Role::Ple` input.
@@ -632,45 +706,6 @@ impl Drafter {
     /// Resident fast-weight bytes and micro-update count for `slot`.
     pub fn ttt_stats(&self, slot: u32) -> (usize, u64) {
         self.ttt.stats(slot)
-    }
-
-    pub fn draft_wants(&self) -> Wants {
-        self.draft_wants_for(false, false)
-    }
-
-    pub fn draft_wants_for(&self, any_gumbel: bool, any_greedy: bool) -> Wants {
-        let g = &self.core.graph;
-        let base = if self.selector_k.is_some() {
-            Wants::roles(g, 0, &[Role::Candidates, Role::Taps])
-        } else if any_gumbel && self.has_logits {
-            let mut roles = Vec::with_capacity(3);
-            if any_greedy || self.has_markov {
-                roles.push(Role::Tokens);
-            }
-            if self.has_conf {
-                roles.push(Role::Taps);
-            }
-            roles.push(Role::Logits);
-            Wants::roles(g, 0, &roles)
-        } else if let Some(bits) = self.ttt.wants_bits() {
-            Wants(bits, false)
-        } else if self.has_conf {
-            Wants::roles(g, 0, &[Role::Tokens, Role::Taps])
-        } else {
-            Wants::role(g, 0, Role::Tokens)
-        };
-        match self.beam.out {
-            Some(bo) => Wants(base.0 & !bo.extra_bits(), base.1),
-            None => base,
-        }
-    }
-
-    pub fn draft_wants_beam(&self, want_beam: bool) -> Wants {
-        let base = self.draft_wants_for(!want_beam, want_beam);
-        match (want_beam, self.beam.out) {
-            (true, Some(bo)) => Wants(base.0 | bo.extra_bits(), base.1),
-            _ => base,
-        }
     }
 
     pub(crate) fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
@@ -887,28 +922,15 @@ impl Drafter {
                 attend_pos.push(if self.causal { pu } else { end_p });
             }
         }
-        let ple = self
-            .ple
-            .fill(self.comm.as_mut(), &block_tokens, total_blk)?;
-        self.drain_overlap()?;
         let (tap_tensor, d2d) = crate::launch::pack_tap_jobs(jobs, filled, self.tap_width)?;
-        let anchors = self.d2t.anchors(jobs.iter().map(|j| j.anchor))?;
-        let mut feeds = Vec::with_capacity(9);
-        feeds.extend([
-            Some(Tensor::u32(vec![total_blk], block_tokens)),
-            Some(Tensor::u32(vec![total_blk], block_pos)),
-            Some(Tensor::u32(vec![total_blk], block_slots)),
-            Some(Tensor::u32(vec![total_blk], attend_pos)),
-            tap_tensor,
-            Some(Tensor::u32(vec![kv_len], kv_pos)),
-            Some(Tensor::u32(vec![kv_len], kv_slots)),
-        ]);
-        if let Some(p) = ple {
-            feeds.push(Some(p));
-        }
-        if let Some(a) = anchors {
-            feeds.push(Some(a));
-        }
+        let keys: Vec<Option<GumbelKey>> = jobs.iter().map(|j| j.gumbel).collect();
+        let feeds = self.build_block_feeds(
+            (block_tokens, block_pos, block_slots, attend_pos),
+            jobs.iter().map(|j| j.anchor),
+            Some((tap_tensor, kv_pos, kv_slots)),
+            (0, wants),
+            &keys,
+        )?;
         let sizes = [
             (Seqs, self.core.slots as u64),
             (Rows, filled as u64),

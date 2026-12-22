@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "engine/automod",
     "engine/codecs/*",
     "engine/engine",
     "engine/engine/forward",
@@ -30,6 +31,7 @@ members = [
     "tools/calibrate",
     "tools/hessians",
     "tools/inspect",
+    "tools/ling32_moonshots",
     "tools/load",
     "tools/parity",
     "tools/publish",
@@ -48,6 +50,7 @@ repository = "https://github.com/kindlingai/tessera"
 
 # Every crate here, so members name each other without paths.
 [workspace.dependencies]
+tessera-automod = { path = "engine/automod" }
 tessera-calibrate = { path = "tools/calibrate" }
 tessera-chat = { path = "frontend/chat/chat" }
 tessera-chat-formats = { path = "frontend/chat/formats" }
@@ -88,6 +91,7 @@ tessera-image = { path = "frontend/image" }
 tessera-images = { path = "frontend/images" }
 tessera-loopguard = { path = "frontend/loopguard" }
 tessera-graph = { path = "engine/ir/graph" }
+tessera-graph-passes = { path = "engine/ir/graph-passes" }
 tessera-guest = { path = "engine/rules/guest" }
 tessera-interp = { path = "engine/ir/interp" }
 tessera-host = { path = "engine/plan/host" }
@@ -134,6 +138,7 @@ tessera-metal-linear = { path = "engine/rules/metal-linear" }
 tessera-metal-trellis = { path = "engine/rules/metal-trellis" }
 tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }
 tessera-overlay = { path = "frontend/overlay" }
+tessera-p2p-ce = { path = "engine/rules/p2p-ce" }
 tessera-rocm-kernels = { path = "engine/rules/rocm-kernels" }
 tessera-rocm-linear = { path = "engine/rules/rocm-linear" }
 tessera-attention = { path = "engine/rules/attention" }
@@ -210,8 +215,16 @@ opt-level = 3
 [profile.dev.package.tessera-graph]
 opt-level = 3
 
+# Every sharded engine open splits its graph here.
+[profile.dev.package.tessera-graph-passes]
+opt-level = 3
+
 # Host JIT compilation and helpers run inside every CPU test.
 [profile.dev.package.tessera-jit]
+opt-level = 3
+
+# Every engine open and new batch shape lowers here.
+[profile.dev.package.tessera-lower]
 opt-level = 3
 
 [profile.dev.package.cranelift-codegen]

@@ -106,6 +106,25 @@ pub fn sync_adopt<T, E: Into<Error>>(
     }
 }
 
+/// Copies device taps without taking caller ownership.
+fn copy_device_taps(
+    taps: &TapsBuf,
+    runner: &dyn tessera_run::Run,
+    width: usize,
+) -> Result<Option<Vec<f32>>, Error> {
+    match taps {
+        TapsBuf::Device { slot, addr, rows } => TapsBuf::Device {
+            slot: *slot,
+            addr: *addr,
+            rows: *rows,
+        }
+        .into_host(runner, width)
+        .map(Some)
+        .map_err(Error::from),
+        TapsBuf::Host(_) => Ok(None),
+    }
+}
+
 /// Copies live device taps to host before a pool replan.
 pub fn preserve_taps(
     target: &mut dyn Hooks,
@@ -114,15 +133,7 @@ pub fn preserve_taps(
     let Some((taps, width)) = live.as_mut() else {
         return Ok(());
     };
-    let saved: Result<Option<Vec<f32>>, Error> = match &**taps {
-        TapsBuf::Device { .. } => {
-            let raw = std::mem::replace(*taps, TapsBuf::Host(Vec::new()));
-            raw.into_host(target.runner(), *width)
-                .map(Some)
-                .map_err(Error::from)
-        }
-        TapsBuf::Host(_) => Ok(None),
-    };
+    let saved = copy_device_taps(taps, target.runner(), *width);
     if let Some(host) = sync_adopt(target, saved)? {
         **taps = TapsBuf::Host(host);
     }
@@ -282,15 +293,7 @@ pub fn agree_taps_runner(
     match target.agree_sums_prep(local) {
         Ok(()) => Ok(()),
         Err(tessera_run::Error::OverBudget { .. }) => {
-            let saved = match &*taps {
-                TapsBuf::Device { .. } => {
-                    let raw = std::mem::replace(taps, TapsBuf::Host(Vec::new()));
-                    raw.into_host(target.runner(), width)
-                        .map(Some)
-                        .map_err(Error::from)
-                }
-                TapsBuf::Host(_) => Ok(None),
-            };
+            let saved = copy_device_taps(taps, target.runner(), width);
             if let Some(host) = agree_target_prep(target, saved)? {
                 *taps = TapsBuf::Host(host);
             }
@@ -925,7 +928,7 @@ pub fn visual_delta(req: &Request) -> i32 {
 
 /// Observes one solo verify round and broadcasts rank-0 delta.
 pub fn ttt_observe_solo(
-    ttt: &mut tessera_models::dflash_ttt::TttState,
+    ttt: &mut crate::dflash_ttt::TttState,
     t: &mut dyn Hooks,
     slot: u32,
     anchor: Option<u32>,

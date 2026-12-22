@@ -1,7 +1,7 @@
 //! CUDA sigmoid/tanh, gated epilogue, and 128x128 BF16 matmul tests.
 mod common;
 use common::{
-    cases, cuda_plat, cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same,
+    cases, cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same, tuned,
 };
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
@@ -10,10 +10,11 @@ use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
-use tessera_lower::{Device, Pins, Platform, Settings, Site, Weight, lower};
+use tessera_lower::{Compute, Device, Pins, Platform, Settings, Site, Weight, lower};
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_testkit::graphs::{linear, with_bf16_x, with_epi, with_stage};
-use tessera_testkit::{Noise, cosine_f32, x_pair};
+use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 fn gated_graph(k: u64, n: u64, act: Option<Act>, gated: bool) -> Graph {
     let base = linear(&[Dim::bounded(Rows, 4096)], k, n);
     let Some(act) = act else { return base };
@@ -26,10 +27,11 @@ fn gated_graph(k: u64, n: u64, act: Option<Act>, gated: bool) -> Graph {
 }
 #[test]
 fn cuda_epi_selection() {
+    let bf16_device = || Device::default().with_compute(Compute::Bf16);
     let mut cuda = cuda_plat("sm_120", 188, 1792e9, 99 * 1024);
     (cuda.name, cuda.row.as_mut().unwrap().mxfp8_tile) = ("RTX PRO 6000".into(), None);
     let pins = Pins::default().pin("w", BF16_FORM);
-    let dev = Device::default().on(cuda.clone()).pinned(pins.clone());
+    let dev = bf16_device().on(cuda.clone()).pinned(pins.clone());
     let (sig, tan) = (Act::Sigmoid, Act::Tanh);
     let check_epi = |k, n, m, act, gated| {
         let w = match m {
@@ -51,9 +53,9 @@ fn cuda_epi_selection() {
     }
     let mut sm86 = cuda.clone();
     (sm86.arch, sm86.units, sm86.bandwidth) = ("sm_86".into(), 82, 936e9);
-    let d86 = Device::default().on(sm86).pinned(pins.clone());
+    let d86 = bf16_device().on(sm86).pinned(pins.clone());
     (cuda.limits.group_bytes, cuda.limits.dynamic_group_bytes) = (32 * 1024, 0);
-    let sdev = Device::default().on(cuda).pinned(pins);
+    let sdev = bf16_device().on(cuda).pinned(pins);
     let big = "tessera_mm_bf128x128";
     let (wide, tall) = ("tessera_mm_bf128", "tessera_mm_bf64");
     let check_ent = |k, n, m, act, g, xb, d, want| {
@@ -76,19 +78,21 @@ fn cuda_epi_selection() {
         check_ent(k, n, 2048, None, false, false, &d86, wide);
     }
     let gb10 = cuda_plat("sm_121", 48, 273e9, 99 * 1024);
-    let d121 = Device::default()
+    let d121 = bf16_device()
         .on(gb10.clone())
         .pinned(Pins::default().pin("w", BF16_FORM));
-    check_ent(6144, 128, 4096, None, false, true, &d121, wide);
-    check_ent(6144, 256, 4096, None, false, true, &d121, wide);
-    check_ent(6144, 512, 4096, None, false, true, &d121, big);
+    let (sk, bf) = ("tessera_mm_bf16_sk", "tessera_mm_bf16");
+    for (k, n, m, d, w) in cases![(6144, 128, 4096, &d121, wide); (6144, 256, 4096, &d121, wide); (6144, 512, 4096, &d121, big); (7168, 224, 24, &d121, sk); (7168, 224, 48, &d121, sk); (7168, 224, 48, &dev, "tessera_mm_bf64_sk"); (7168, 512, 32, &d121, sk); (7168, 768, 16, &d121, bf); (7168, 224, 24, &dev, bf); (7168, 4304, 24, &d121, "tessera_mm_bf64_sk"); (7168, 4304, 48, &d121, "tessera_mm_bf64_sk"); (7168, 1040, 24, &d121, "tessera_mm_bf16_ks2")]
+    {
+        check_ent(k, n, m, None, false, true, d, w);
+    }
     // Tall CNN 1x1 conv (6400x256x1024) stays on fast_mm_bf16 on GB10.
     let g_cnn = linear(&[Dim::bounded(Rows, 6400)], 1024, 256);
     let p_cnn = lower(&g_cnn, 0, &[(Rows, 6400)], &d121).unwrap();
     assert_eq!(p_cnn.steps[0].kernel.name(), "fast_mm_bf16");
     // Native F16 activation IO selects fast_mm_f16 with X_F16/Y_F16.
     let f16_form = named("f16").unwrap();
-    let d_f16 = Device::default().on(gb10).pinned(
+    let d_f16 = bf16_device().on(gb10).pinned(
         Pins::default()
             .pin("w", f16_form)
             .activations(f16_form)
@@ -188,7 +192,7 @@ fn dense_parity(
     form: &'static dyn Stored,
     w: (Tensor, Weight),
     shape: (u64, u64, u64, u8, bool, bool),
-    want_entry: Option<&str>,
+    want_entry: Option<(&str, bool, &[&str])>,
     rng: &mut Noise,
 ) {
     let (k, n, m, mode, x_bf16, y_bf16) = shape;
@@ -204,15 +208,25 @@ fn dense_parity(
     if y_bf16 {
         pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
     }
-    let dev = Device::default().on(platform.clone()).pinned(pins);
+    let knobs = want_entry.map_or(&[][..], |(_, _, ks)| ks);
+    let mut dev = Device::default().on(platform.clone()).pinned(pins);
+    if !x_bf16 && matches!(form.name(), "bf16" | "f16") {
+        dev = dev.with_compute(Compute::Bf16);
+    }
+    if form.name() == "int4_g32" || form.name().starts_with("rocmfp") {
+        dev = dev.favoring("fast_mm").requiring_favored(true);
+    }
+    let dev = tuned(dev, knobs);
     let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
     let tag = format!("{} {m}x{n}x{k} m={mode} x={x_bf16} y={y_bf16}", form.name());
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     let ok = |&nm: &&str| nm != "map" && !nm.contains("widen") && !nm.contains("narrow");
     assert!(names.iter().all(ok), "{tag}: {names:?}");
-    if let Some(want) = want_entry {
-        assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].kernel.source().entry(), want);
+    if let Some((want, split, _)) = want_entry {
+        assert_eq!(plan.steps.len(), 1 + split as usize, "{tag}: {names:?}");
+        assert_eq!(plan.steps[0].kernel.source().entry(), want, "{tag}");
+        let red = !split || plan.steps[1].kernel.source().entry() == "tessera_mm_reduce";
+        assert!(red, "{tag}");
     }
     let (mu, nu) = (m as usize, n as usize);
     let (mut ins, mut ws) = (vec![x_pair(mu, k as usize, x_bf16, rng)], vec![w]);
@@ -229,7 +243,7 @@ fn dense_parity(
         ins.push(same(vec![mu, nu], 0.5, rng));
     }
     let (cos, _) = parity(set, plan, &base_g, &ws, &ins, y_bf16);
-    assert!(cos >= 0.99999, "{tag}: cos={cos}");
+    assert!(cos.is_finite() && cos >= 0.99999, "{tag}: cos={cos}");
 }
 #[test]
 fn cuda_dense_parity() {
@@ -237,23 +251,109 @@ fn cuda_dense_parity() {
         return;
     };
     let mut rng = Noise(0xC0DA_4304);
-    for (fname, k, n, m, mode, x_bf16, y_bf16) in cases![
-        ("bf16", 4304u64, 1152u64, 16u64, 2u8 | 16, false, false);
-        ("bf16", 1536, 1024, 16, 8 | 16, true, true); ("bf16", 4304, 1152, 64, 0, false, false);
-        ("bf16", 1152, 4304, 40, 6 | 16, true, false); ("bf16", 1152, 4304, 64, 7, false, true);
-        ("bf16", 512, 4304, 192, 6 | 16, false, false);
-        ("bf16", 1024, 2048, 256, 8 | 16, true, true); ("int4_g32", 1024, 512, 16, 0, false, false);
-        ("int4_g32", 2048, 1024, 64, 1, true, true); ("int4_g32", 1024, 1024, 40, 3, false, false);
-        ("int4_g32", 1024, 2048, 128, 8 | 16, true, false); ("f16", 1024, 1024, 1, 8, false, false);
-        ("f16", 1024, 1024, 64, 2, false, false); ("f16", 1024, 1024, 1024, 0, false, false)
+    let has_bf16 = plat.row.as_ref().is_some_and(|r| r.bf16_tile.is_some());
+    let (g8, g8s) = ("tessera_mm_int4_g32_r8", "tessera_mm_int4_g32_r8_sk");
+    let (r16, r16s) = match has_bf16 {
+        true => ("tessera_mm_int4_g32_r16", "tessera_mm_int4_g32_r16_sk"),
+        false => (g8, g8s),
+    };
+    let (r64, r64s) = ("tessera_mm_int4_r64", "tessera_mm_int4_r64_sk");
+    let (s1, s4): (&[&str], &[&str]) =
+        (&["fast_mm_int4_sk:splits=1"], &["fast_mm_int4_sk:splits=4"]);
+    let (l8, l16, e0) = ("tessera_mm_int4_r8", "tessera_mm_int4_r16", &[][..]);
+    let (b128, b64) = ("tessera_mm_bf128", "tessera_mm_bf64");
+    for (fname, k, n, m, mode, x_bf16, y_bf16, want) in cases![
+        ("bf16", 4304u64, 1152u64, 16u64, 2u8 | 16, false, false, None); ("bf16", 1536, 1024, 16, 8 | 16, true, true, None);
+        ("bf16", 4304, 1152, 64, 0, false, false, None); ("bf16", 7168, 224, 24, 0, true, true, None); ("bf16", 7168, 224, 32, 0, false, false, None); ("bf16", 1152, 4304, 40, 6 | 16, true, false, None);
+        ("bf16", 1152, 4304, 64, 7, false, true, None); ("bf16", 512, 4304, 192, 6 | 16, false, false, Some((b128, false, e0)));
+        ("bf16", 1024, 2048, 256, 8 | 16, true, true, Some((b128, false, e0))); ("int4_g32", 768, 2048, 3, 0, true, true, Some((g8, false, e0)));
+        ("int4_g32", 1280, 2048, 4, 2 | 16, false, false, Some((g8, false, e0))); ("int4_g32", 1536, 2048, 8, 8 | 16, true, false, Some((g8, false, e0)));
+        ("int4_g32", 3072, 2048, 3, 0, true, true, Some((g8, false, e0))); ("int4_g32", 3072, 2048, 8, 1, false, false, Some((g8, false, e0)));
+        ("int4_g32", 3072, 512, 3, 0, true, false, Some((g8s, true, s4))); ("int4_g32", 3072, 512, 8, 2 | 16, false, true, Some((g8s, true, s4)));
+        ("int4_g32", 768, 2048, 12, 0, true, true, Some((r16, false, e0))); ("int4_g32", 1024, 2048, 16, 0, false, false, Some((g8, false, e0)));
+        ("int4_g32", 3072, 2048, 12, 8 | 16, true, true, Some((r16, false, e0))); ("int4_g32", 3072, 512, 12, 0, true, true, Some((r16s, true, s4)));
+        ("int4_g32", 3072, 512, 16, 1, false, false, Some((g8s, true, s4))); ("int4_g32", 2048, 1024, 64, 1, true, true, Some((r64s, true, e0)));
+        ("int4_g32", 1024, 1024, 40, 3, false, false, Some((r64s, true, e0))); ("int4_g32", 1024, 2048, 128, 8 | 16, true, false, Some((r64, false, s1)));
+        ("rocmfp4", 1024, 2048, 4, 0, true, true, Some((l8, false, e0))); ("rocmfp4", 1024, 2048, 12, 0, false, false, Some((l16, false, e0)));
+        ("rocmfp4_fast", 1024, 2048, 4, 0, true, false, Some((l8, false, e0))); ("rocmfp2", 1024, 2048, 4, 0, true, false, Some((l8, false, e0)));
+        ("f16", 1024, 1024, 1, 8, false, false, Some((b64, false, e0))); ("f16", 1024, 1024, 64, 2, false, false, Some((b64, false, e0)));
+        ("f16", 1024, 1024, 1024, 0, false, false, Some(("tessera_mm_bf128x128", false, e0)))
     ] {
         let form = named(fname).unwrap();
         let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
-        let want = (fname == "bf16" && m >= 192).then_some("tessera_mm_bf128");
-        let want = want.or((fname == "f16" && m < 1024).then_some("tessera_mm_bf64"));
-        let want = want.or((fname == "f16").then_some("tessera_mm_bf128x128"));
         let sh = (k, n, m, mode, x_bf16, y_bf16);
         dense_parity(&set, &plat, form, w, sh, want, &mut rng);
+    }
+    // Randomized F32-X int4_g32 r16/r16_sk parity under Compute::Bf16.
+    let i4 = named("int4_g32").unwrap();
+    let d0 = Device::default().on(plat.clone()).pinned(Pins::all(i4));
+    let d0 = d0.favoring("fast_mm").requiring_favored(true);
+    let d_bf16 = d0.clone().with_compute(tessera_lower::Compute::Bf16);
+    for (k, n, m, mode, ks, want) in cases![
+        (768u64, 2048u64, 12u64, 0u8, 1u32, r16); (3072, 2048, 16, 8 | 16, 1, r16);
+        (3072, 512, 16, 1, 4, r16s); (1280, 2048, 16, 0, 1, r16)
+    ] {
+        let base_g = with_epi(linear(&[Dim::bounded(Rows, 64)], k, n), mode);
+        let mut pins = Pins::all(i4);
+        if (mode & 16) != 0 {
+            pins = pins.pin("bias", BF16_FORM);
+        }
+        let dev = tuned(
+            d_bf16.clone().pinned(pins),
+            &[&format!("fast_mm_int4_sk:splits={ks}")],
+        );
+        let pl = lower(&base_g, 0, &[(Rows, m)], &dev).unwrap();
+        assert_eq!(pl.steps.len(), 1 + (ks > 1) as usize);
+        assert_eq!(pl.steps[0].kernel.source().entry(), want);
+        let (mu, nu) = (m as usize, n as usize);
+        let mut ws = vec![floats_weight(i4, vec![nu, k as usize], 0.5, &mut rng)];
+        let mut ins = vec![x_pair(mu, k as usize, false, &mut rng)];
+        if (mode & 16) != 0 {
+            let bias = BF16_FORM.roundtrip(&draw(nu, 0.25, &mut rng));
+            ws.push((
+                Tensor::f32(vec![nu], bias.clone()),
+                Weight::Packed(BF16_FORM, BF16_FORM.pack(&bias)),
+            ));
+        }
+        if matches!(mode & 15, 1 | 8) {
+            ins.push(same(vec![mu, nu], 0.5, &mut rng));
+        }
+        let (cos, _) = parity(&set, pl, &base_g, &ws, &ins, false);
+        assert!(
+            cos.is_finite() && cos >= 0.9999,
+            "{want} f32x {m}x{n}x{k}: cos={cos}"
+        );
+    }
+    // Nonzero finite-range checks across r8, r16, and split-K.
+    let xb0 = 2.0f32.powi(123);
+    let sc0 = 2.0f32.powi(-14);
+    for (m, k, xb, use_bf16, x_val, sc_val, ks, want) in cases![
+        (3usize, 1024usize, true, false, xb0, sc0, 1u32, g8); (12, 1024, true, false, xb0, sc0, 1, r16);
+        (12, 3072, true, false, xb0, -1.5 * sc0, 4, r16s); (12, 1024, true, false, xb0, 0.0f32, 1, r16);
+        (12, 1024, false, false, 65536.0f32, 1.0f32, 1, g8); (12, 1024, false, false, 2.0f32.powi(-26), 1.0, 1, g8);
+        (3, 1024, false, false, 1e37f32, 0.0f32, 1, g8);
+        (16, 1024, false, true, 65536.0f32, 1.0f32, 1, r16); (16, 3072, false, true, xb0, -1.5 * sc0, 4, r16s);
+        (12, 1024, false, true, 2.0f32.powi(-26), 1.0, 1, r16)
+    ] {
+        let n = if ks > 1 { 512usize } else { 2048usize };
+        let base = linear(&[Dim::bounded(Rows, 64)], k as u64, n as u64);
+        let g = if xb { with_bf16_x(base) } else { base };
+        let base_dev = if use_bf16 { d_bf16.clone() } else { d0.clone() };
+        let dev = tuned(base_dev, &[&format!("fast_mm_int4_sk:splits={ks}")]);
+        let pl = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        assert_eq!(pl.steps.len(), 1 + (ks > 1) as usize);
+        assert_eq!(pl.steps[0].kernel.source().entry(), want);
+        let mut blk = [0xFFu8; 18];
+        blk[..2].copy_from_slice(&F16::from(sc_val).0.to_le_bytes());
+        let (_, xg) = x_pair_of(vec![m, k], vec![x_val; m * k], xb);
+        let wt = Weight::Packed(i4, blk.repeat(n * (k / 32)));
+        let got = device_run(&set, pl, &[&wt], &[&xg]);
+        let exp = k as f64 * 7.0 * x_val as f64 * sc_val as f64;
+        for &v in got[0].floats().unwrap() {
+            let ok = (exp == 0.0 && v == 0.0)
+                || (exp != 0.0 && ((v as f64) - exp).abs() < 1e-2 * exp.abs());
+            assert!(v.is_finite() && ok, "{want} got={v} exp={exp}");
+        }
     }
 }
 #[test]

@@ -23,7 +23,7 @@ const SPLIT_ROWS: usize = 16;
 /// Columns one SIMD group sums when the rows split.
 const COLS: usize = 4;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "lanes";
     max_rows = ROWS, knob 1..=64;
     split, knob 0..=1, unset;
@@ -297,14 +297,16 @@ fn lanes_load(k: &Lanes, _: usize) -> Option<Load> {
     let bytes = form.bytes(WIDE as usize) * loads;
     let chunks = k.product.chunks(k.rows);
     let mut trip = k.product.trip(k.variant(), || k.tree());
-    if form.name() == "mxfp8" {
-        // Each mxfp8 load4 issues 5 strided byte loads.
+    if crate::io::mx8_weight(form) {
+        // Each mx8 load4 issues 5 strided byte loads.
         let w_loads = if k.rows.split { k.rows.cols } else { 1 } as f64;
         let total = trip.loads + 4.0 * w_loads;
         trip.fresh = trip.fresh * (trip.loads - w_loads).max(0.0) / total;
         trip.width = (trip.width * trip.loads + 0.875 * w_loads) / total;
         trip.loads = total;
-        trip.decode += 28.0 * w_loads;
+        if form.name() == "mxfp8" {
+            trip.decode += 28.0 * w_loads;
+        }
     }
     Some(Load {
         threads: k.groups() * k.lanes,

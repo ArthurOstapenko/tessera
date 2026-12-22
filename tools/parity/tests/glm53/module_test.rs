@@ -6,7 +6,8 @@ use tessera_engine::Engine;
 use tessera_engine::wasm::Module;
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs};
-use tessera_graph::{Composite, F16, MoeShard, Parts};
+use tessera_graph::{Composite, F16, Parts};
+use tessera_graph_passes::MoeShard;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Rule, Weight, lower};
@@ -180,13 +181,14 @@ fn module_takes_shards() {
         (256, 2usize, MoeShard::Ep),
         (512, 2, MoeShard::Tp),
         (512, 4, MoeShard::Grid(2)),
+        (512, 4, MoeShard::GridBal(2, 4)),
     ] {
         let mut c = small();
         c.stack.heads = ranks as u64;
         c.stack.ffn = ffn;
         let step = stepper::<RotatedMoe>(&c);
         let sharded =
-            tessera_graph::shard_mode(&step, &Parts::even(ranks), &|_, _, _, _| true, moe)
+            tessera_graph_passes::shard_mode(&step, &Parts::even(ranks), &|_, _, _, _| true, moe)
                 .unwrap()
                 .graph
                 .wired(tessera_graph::DType::F32);
@@ -210,10 +212,14 @@ fn module_takes_shards() {
                     MoeShard::Tp => [0, 32],
                     MoeShard::Ep => [16 * rank, 16],
                     MoeShard::Grid(tp) => [16 * (rank / tp), 16],
-                    MoeShard::EpBal(extra) => {
-                        let (first, count) = Parts::even(ranks)
-                            .overlap_part(32, extra, rank as usize)
-                            .unwrap();
+                    MoeShard::EpBal(extra) | MoeShard::GridBal(_, extra) => {
+                        let (first, count) = match moe {
+                            MoeShard::GridBal(tp, _) => {
+                                Parts::even(ranks).group_overlap(32, tp, extra, rank as usize)
+                            }
+                            _ => Parts::even(ranks).overlap_part(32, extra, rank as usize),
+                        }
+                        .unwrap();
                         [first as u32, count as u32]
                     }
                 };
@@ -221,11 +227,7 @@ fn module_takes_shards() {
                 taken += 1;
             }
             assert_eq!(taken, routed);
-            let sums = plan
-                .steps
-                .iter()
-                .filter(|s| s.kernel.name() == "all_reduce");
-            assert!(sums.count() >= routed);
+            assert!(plan.steps.iter().filter(|s| s.kernel.name() == "all_reduce").count() >= routed);
         }
     }
 }
@@ -321,7 +323,7 @@ fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
     let floats: Vec<Tensor> = stored.iter().map(|(t, _)| t.clone()).collect();
     let hidden = c.stack.hidden as usize;
     let sharded = split.then(|| {
-        tessera_graph::shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, moe)
+        tessera_graph_passes::shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, moe)
             .unwrap()
             .graph
             .wired(tessera_graph::DType::F32)
@@ -340,32 +342,58 @@ fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
         let want = run(&g, &floats, 0, std::slice::from_ref(&x)).unwrap();
         let want = want[0].floats().unwrap();
         for settings in runs().iter().filter(|s| s.gpu() == Some(Backend::Cuda)) {
-            let mut dev = Device::guess(settings).adding(rule()).pinned(pins.clone());
-            let mut plans = Vec::new();
-            if let Some(ref sg) = sharded {
-                dev = dev
-                    .favoring(NAME)
-                    .zoned(Cluster::mesh(ranks, tessera_lower::ZoneKind::Gpu))
-                    .ranked((0..ranks as u32).collect());
-                for r in 0..ranks as u32 {
-                    plans.push(
-                        lower(sg, 0, &[(Rows, rows as u64)], &dev.clone().as_rank(r)).unwrap(),
-                    );
-                }
-                assert!(plans.iter().all(|p| p.steps.iter().any(|s| s.rule == NAME)));
-            } else {
-                let p = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                assert_eq!(
-                    p.steps.iter().map(|s| s.rule).collect::<Vec<_>>(),
-                    [NAME; 4]
-                );
-                plans.push(p);
+            // The recipe favors its rule, so the test does too.
+            let base = Device::guess(settings)
+                .adding(rule())
+                .pinned(pins.clone())
+                .favoring(NAME);
+            // The kernel rounds to MXFP8 where the platform has it.
+            let lossy = base.platform.mxfp8_tile().is_some();
+            let mut paths = vec![(None, if lossy { MX8 } else { EXACT })];
+            // `route_cutoff_matches_interp` checks the exact unsharded path.
+            if lossy && split {
+                paths.push((Some("glm53_moe:use_mx8=0"), EXACT));
             }
-            let tag = format!("{book} moe={moe:?} rows={rows}");
-            check_parity(&plans, settings, &stored, &x, want, &tag);
+            for (knob, bounds) in paths {
+                let mut dev = base.clone();
+                if let Some(knob) = knob {
+                    dev.knobs.parse(knob).unwrap();
+                }
+                let mut plans = Vec::new();
+                if let Some(ref sg) = sharded {
+                    dev = dev
+                        .zoned(Cluster::mesh(ranks, tessera_lower::ZoneKind::Gpu))
+                        .ranked((0..ranks as u32).collect());
+                    for r in 0..ranks as u32 {
+                        plans.push(
+                            lower(sg, 0, &[(Rows, rows as u64)], &dev.clone().as_rank(r)).unwrap(),
+                        );
+                    }
+                    assert!(plans.iter().all(|p| p.steps.iter().any(|s| s.rule == NAME)));
+                } else {
+                    let p = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                    assert_eq!(
+                        p.steps.iter().map(|s| s.rule).collect::<Vec<_>>(),
+                        [NAME; KERNELS.len()]
+                    );
+                    plans.push(p);
+                }
+                let tag = format!("{book} moe={moe:?} rows={rows} knob={knob:?}");
+                check_parity(&plans, settings, &stored, &x, want, &tag, bounds);
+            }
         }
     }
 }
+
+/// One E4M3 value rounds within this share of itself.
+const E4M3_STEP: f32 = 1.0 / 16.0;
+
+/// The most error and the least cosine.
+type Bounds = (f32, f32);
+
+const EXACT: Bounds = (1e-3, 0.9999);
+/// Gate input, up input and activation each round once.
+const MX8: Bounds = (3.0 * E4M3_STEP, 1.0 - E4M3_STEP * E4M3_STEP / 2.0);
 
 /// Run `plans` on `settings` and compare with interpreter `want`.
 fn check_parity(
@@ -375,6 +403,7 @@ fn check_parity(
     x: &Tensor,
     want: &[f32],
     tag: &str,
+    (most, least): Bounds,
 ) {
     let mut r = Loopback::open(plans, settings).unwrap();
     for (i, (f, p)) in stored.iter().enumerate() {
@@ -388,7 +417,7 @@ fn check_parity(
     let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let (off, cos) = (max_abs_diff(got, want) / scale, cosine_f32(got, want));
     eprintln!("{tag}: off {off:e} cos {cos}");
-    assert!(off < 1e-3 && cos > 0.9999, "{tag}: off {off:e} cos {cos}");
+    assert!(off < most && cos > least, "{tag}: off {off:e} cos {cos}");
 }
 
 /// Router cutoffs and 288-thread finish bounds match interpreter.
@@ -486,7 +515,7 @@ fn check_route_cutoffs() {
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
             assert_eq!(plan.steps[0].kernel.name(), want_route);
             let tag = format!("cutoff rows={rows} knobs={knob_specs:?}");
-            check_parity(&[plan], settings, &stored, &x, want, &tag);
+            check_parity(&[plan], settings, &stored, &x, want, &tag, EXACT);
         }
     }
 }

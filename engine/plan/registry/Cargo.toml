@@ -7,14 +7,15 @@ publish.workspace = true
 description = "Registered kernel knobs, bases and backend files"
 
 [dependencies]
+tessera-automod = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 tessera-registry = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-platform = { workspace = true }
-tessera-codegen = { workspace = true }
-tessera-engine-settings = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-steps = { workspace = true }
+tessera-kernel-macro = { workspace = true }
 
 [dev-dependencies]
 serde_json = "1"
+tessera-codegen = { workspace = true }

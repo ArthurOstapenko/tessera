@@ -17,13 +17,13 @@ use tessera_tasks::task::{Run, Sink, Task, Usage};
 #[task(kind = "image", example = "draw two pictures of a red bicycle")]
 pub struct Image {
     /// The subject of the pictures.
-    #[arg(positional, min = 1, max = 500, example = "a red bicycle")]
+    #[arg(positional, min = 1, example = "a red bicycle")]
     pub prompt: String,
     /// More prompts, a line each: blank skips, `{` starts JSON.
     #[arg(flag = "--prompt-file", value = "<path>", cli_only)]
     pub prompt_file: Option<PathBuf>,
     /// How many pictures to make.
-    #[arg(value = "<k>", min = 1, max = 8, example = 2)]
+    #[arg(value = "<k>", min = 1, example = 2)]
     pub n: Option<usize>,
     /// The seed that repeats pictures. -1 picks a fresh one.
     #[arg(value = "<s>", cli_only)]

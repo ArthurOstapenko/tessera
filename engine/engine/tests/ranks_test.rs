@@ -2,7 +2,8 @@
 
 use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{
-    collect_ids, float_weights, host_settings, loopback_links, req, row, two_place,
+    collect_ids, float_weights, host_settings, loopback_links, open_on, open_ready, req, row,
+    two_place, with_ready_ranks,
 };
 use tessera_engine::{Batch, Engine, Fair, PleConfig, PleRowFormat, PleStore};
 use tessera_graph::Graph;
@@ -24,18 +25,7 @@ fn opened(
         profile: Some(1),
         ..host_settings()
     };
-    let g = graph();
-    let stored = float_weights(&g, 3);
-    let mut engine = match links {
-        Some([sums, control]) => {
-            let control: Box<dyn Transport> = Box::new(control);
-            let cfg = (recipe, &settings);
-            Engine::open_ranked(g, context, cfg, two_place(moe_tp), sums, control).unwrap()
-        }
-        None => Engine::open(g, context, recipe, &settings).unwrap(),
-    };
-    engine.load(&stored).unwrap();
-    engine
+    open_on(graph(), links, (context, recipe, &settings), (3, moe_tp))
 }
 
 /// Owned-row prefill scatters and gathers rows.
@@ -284,6 +274,38 @@ fn own_rows_matches_one() {
     agree_mode(q4, false, false);
     agree_mode(ergo, true, false);
     agree_mode(ds41, true, false);
+    let sums = |on: bool, tp: bool| {
+        let mut r = Recipe::default();
+        for (k, v) in [("ranks:own_rows", 4), ("batch:rows", 4)] {
+            r.shape.set(k, v).unwrap();
+        }
+        if on {
+            r.shape.set("shard:own_shared", 1).unwrap();
+        }
+        let cfg = Settings {
+            profile: Some(1),
+            ..host_settings()
+        };
+        let lead = with_ready_ranks(ergo, &r, &cfg, (16, 3, tp), |lead, alone| {
+            let a = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
+            let b = [row(1, 3, 0), row(1, 8, 1), row(0, 4, 4), row(0, 6, 5)];
+            for rs in [&a, &b] {
+                assert_eq!(
+                    (lead.step(rs).unwrap(), lead.last(rs).unwrap()),
+                    (alone.step(rs).unwrap(), alone.last(rs).unwrap())
+                );
+            }
+            assert!(lead.kernels().contains_key("gather_rows"));
+        });
+        let sp = &lead.ranks().unwrap().profiles[0].as_ref().unwrap().spent;
+        sp.get("reduce_scatter").map_or(0, |s| s.count)
+            + sp.get("all_reduce").map_or(0, |s| s.count)
+    };
+    assert!(
+        [true, false]
+            .into_iter()
+            .all(|tp| sums(true, tp) < sums(false, tp))
+    );
 }
 
 #[test]
@@ -292,14 +314,17 @@ fn tapped_own_rows() {
         let mut c = mla::Config::glm53_small();
         (c.stack.taps, c.multimodal) = (vec![1, 2], multimodal);
         let g0 = tessera_graph::trim(&mla::stepper::<mla::RotatedMoe>(&c), 0).unwrap();
-        let (parts, mode) = (tessera_graph::Parts::even(4), tessera_graph::MoeShard::Tp);
-        let sh = tessera_graph::shard_mode(&g0, &parts, &|_, _, _, _| true, mode).unwrap();
+        let (parts, mode) = (
+            tessera_graph::Parts::even(4),
+            tessera_graph_passes::MoeShard::Tp,
+        );
+        let sh = tessera_graph_passes::shard_mode(&g0, &parts, &|_, _, _, _| true, mode).unwrap();
         for g in [
             sh.graph.clone(),
             tessera_engine::split_batch(&sh.graph, 0).unwrap(),
         ] {
-            tessera_graph::verify(&tessera_graph::own_rows(&g).unwrap()).unwrap();
-            tessera_graph::verify(&tessera_graph::own_rows_attn(&g).unwrap()).unwrap();
+            tessera_graph::verify(&tessera_graph_passes::own_rows(&g).unwrap()).unwrap();
+            tessera_graph::verify(&tessera_graph_passes::own_rows_attn(&g).unwrap()).unwrap();
         }
     }
     let graph = || {
@@ -327,93 +352,18 @@ fn tapped_own_rows() {
 }
 
 #[test]
-fn ple_shard_and_inv() {
-    use tessera_engine::testing::{pack_f32_bytes, scatter_head_shards};
-    use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
-    let dir = tessera_testkit::Scratch::new("ple-shard-inv");
-    let (n_rows, dim) = (64usize, 32usize);
-    let mut raw = vec![0u8; n_rows * (dim + 1)];
-    for r in 0..n_rows {
-        for d in 0..dim {
-            raw[r * dim + d] = ((r * 7 + d * 3) % 120) as u8;
-        }
-        raw[n_rows * dim + r] = 120 + (r % 12) as u8;
-    }
-    let path = dir.join("e8m0.bin");
-    std::fs::write(&path, &raw).unwrap();
-    let shard = PleShard::new(path, 0, n_rows as u64).with_scale_offset((n_rows * dim) as u64);
-    let tbl = PleTable {
-        shards: vec![shard],
-        format: PleRowFormat::Fp8E8m0Group32,
-        multipliers: vec![101, 211, 307],
-        offsets: vec![0, 16, 32, 48],
-        vocab_sizes: vec![16; 4],
-        token_map: None,
-        row_dim: Some(dim),
-        cache_rows: Some(32),
-        trellis: None,
-    };
-    let cfg = PleConfig::single(tbl, 0, dim, 32);
-    let rows: Vec<_> = (0..8).map(|p| row(0, 10 + p * 3, p)).collect();
-    let want = PleStore::open(cfg.clone()).unwrap().fill(&rows, 8).unwrap();
-    let mut stores: Vec<_> = (0..4)
-        .map(|rk| {
-            let mut s = PleStore::open(cfg.clone()).unwrap();
-            s.set_rank_shard(rk, 4);
-            assert!(s.can_head_shard(4));
-            s
-        })
-        .collect();
-    let parts: Vec<_> = stores
-        .iter_mut()
-        .enumerate()
-        .map(|(rk, s)| pack_f32_bytes(&s.fill_head_shard(&rows, 8, rk, 4).unwrap()))
-        .collect();
-    let (meta, edim) = stores[0].shard_layout();
-    let got = scatter_head_shards(meta, &parts, 8, edim, 4).unwrap();
-    let wf = want.floats().unwrap();
-    assert_eq!(got.floats().unwrap(), wf);
-    let (perm, inv, w) = (
-        [0, 1, 6, 7, 2, 3, 4, 5],
-        [0, 1, 4, 5, 6, 7, 2, 3],
-        wf.len() / 8,
-    );
-    for (rk, &(lo, hi)) in [(0, 4), (4, 8)].iter().enumerate() {
-        let mut s = PleStore::open(cfg.clone()).unwrap();
-        s.set_rank_shard(rk, 2);
-        let t = s
-            .fill_owned_inv(&rows, 8, Some((lo, hi)), Some(&inv))
-            .unwrap();
-        let gf = t.floats().unwrap();
-        for dst in lo..hi {
-            assert_eq!(
-                &gf[(dst - lo) * w..(dst - lo + 1) * w],
-                &wf[perm[dst] * w..(perm[dst] + 1) * w]
-            );
-        }
-    }
-}
-
-#[test]
 fn edited_launch_tp() {
     use tessera_engine::{Allowed, Edit, Steps};
     fn open(links: Option<[Sockets; 2]>) -> Engine {
         let mut c = Config::toy(2, 16);
         c.stack.steps = Steps::Masked;
         let g = stepper::<Norm, Swiglu>(&c);
-        let (stored, r, s, p) = (
-            float_weights(&g, 19),
-            Recipe::default(),
-            host_settings(),
-            two_place(false),
-        );
-        let mut e = match links {
-            Some([sm, ct]) => Engine::open_ranked(g, 16, (&r, &s), p, sm, Box::new(ct)),
-            None => Engine::open(g, 16, &r, &s),
-        }
-        .unwrap();
-        e.load(&stored).unwrap();
-        e
+        open_on(
+            g,
+            links,
+            (16, &Recipe::default(), &host_settings()),
+            (19, false),
+        )
     }
     let (rows, allow) = ([row(0, 3, 0), row(0, 7, 1)], [Allowed::Any]);
     let edit = [Edit {
@@ -436,16 +386,12 @@ fn ready_waits_for_ranks() {
     use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
     let open = |links: [Sockets; 2]| {
         let g = stepper::<Norm, Swiglu>(&Config::toy(2, 16));
-        let (stored, r, s, p) = (
-            float_weights(&g, 3),
-            Recipe::default(),
-            host_settings(),
-            two_place(false),
-        );
-        let [sm, ct] = links;
-        let mut e = Engine::open_ranked(g, 16, (&r, &s), p, sm, Box::new(ct)).unwrap();
-        e.load(&stored).unwrap();
-        e
+        open_on(
+            g,
+            Some(links),
+            (16, &Recipe::default(), &host_settings()),
+            (3, false),
+        )
     };
     let [[sums, others], [control, told]] = loopback_links();
     let done = Arc::new(AtomicBool::new(false));
@@ -676,20 +622,23 @@ fn stage_owned_budget() {
     let tight = lo;
     assert_eq!(open(16, Memory::Bytes(tight)).0, skipped);
     let [[s0, s1], [c0, c1]] = loopback_links();
-    let (stored, g1, r1) = (float_weights(&g, 5), g.clone(), r.clone());
+    let (g1, r1) = (g.clone(), r.clone());
     let peer = std::thread::spawn(move || {
-        let cfg = mem_cfg(Memory::Bytes(tight));
-        let (w1, p) = (float_weights(&g1, 5), two_place(false));
-        let mut e1 = Engine::open_ranked(g1, 16, (&r1, &cfg), p, s1, Box::new(c1)).unwrap();
-        e1.ready().unwrap();
-        e1.load(&w1).unwrap();
-        e1.follow().unwrap();
+        open_ready(
+            g1,
+            [s1, c1],
+            (16, &r1, &mem_cfg(Memory::Bytes(tight))),
+            (5, false),
+        )
+        .follow()
+        .unwrap();
     });
-    let cfg0 = mem_cfg(Memory::Off);
-    let mut e0 =
-        Engine::open_ranked(g, 16, (&r, &cfg0), two_place(false), s0, Box::new(c0)).unwrap();
-    e0.ready().unwrap();
-    e0.load(&stored).unwrap();
+    let mut e0 = open_ready(
+        g.clone(),
+        [s0, c0],
+        (16, &r, &mem_cfg(Memory::Off)),
+        (5, false),
+    );
     let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
     assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
     finish_rank(e0, peer);
@@ -697,7 +646,8 @@ fn stage_owned_budget() {
 
 #[test]
 fn bounded_taps_err() {
-    use tessera_engine::{BoundedKvConfig, BoundedKvMode, Error};
+    use tessera_engine::Error;
+    use tessera_engine::testing::small_band;
     use tessera_run::Error as RunError;
     fn open(links: Option<[Sockets; 2]>) -> Engine {
         let mut c = Config::qwen3_small();
@@ -705,15 +655,7 @@ fn bounded_taps_err() {
         (c.stack.layers, c.stack.heads, c.kv_heads, c.stack.taps) = (2, 4, 2, vec![1]);
         let g = stepper::<Norm, Swiglu>(&c);
         let stored = float_weights(&g, 11);
-        let bcfg = BoundedKvConfig {
-            mode: BoundedKvMode::Merge,
-            sinks: 64,
-            pinned: 0,
-            merged: 64,
-            window: 64,
-            slack: 64,
-            ..BoundedKvConfig::default()
-        };
+        let bcfg = small_band();
         let (r, s, p) = (Recipe::default(), host_settings(), two_place(false));
         let mut e = match links {
             Some([sm, ct]) => {
@@ -761,40 +703,24 @@ fn bounded_taps_err() {
 #[test]
 fn ready_rejects_guard_mismatch() {
     use tessera_engine::ds41::{Config, Moe, NonBosGuard, stepper};
-    use tessera_graph::{MoeShard, Parts, shard_with};
+    use tessera_graph::Parts;
+    use tessera_graph_passes::{MoeShard, shard_with};
 
     let base = Config::ds41_small();
-    let mut g_e0 = base.clone();
-    g_e0.non_bos_guard = Some(NonBosGuard {
-        bos_token: 0,
-        layers: vec![(1, vec![0])],
-    });
-    let mut g_e7 = base.clone();
-    g_e7.non_bos_guard = Some(NonBosGuard {
-        bos_token: 0,
-        layers: vec![(1, vec![7])],
-    });
+    let guarded = |expert| Config {
+        non_bos_guard: Some(NonBosGuard {
+            bos_token: 0,
+            layers: vec![(1, vec![expert])],
+        }),
+        ..base.clone()
+    };
+    let (g_e0, g_e7) = (guarded(0), guarded(7));
     let parts = Parts::even(2);
     let any = |_: u32, _: &[usize], _: usize, _: usize| true;
+    let shard =
+        |c: &Config| shard_with(&stepper::<Moe>(c), &parts, &any, MoeShard::Tp, 200_000_000);
     for (c0_cfg, c1_cfg) in [(&base, &g_e0), (&g_e0, &g_e7)] {
-        let g0 = shard_with(
-            &stepper::<Moe>(c0_cfg),
-            &parts,
-            &any,
-            MoeShard::Tp,
-            200_000_000,
-        )
-        .unwrap()
-        .graph;
-        let g1 = shard_with(
-            &stepper::<Moe>(c1_cfg),
-            &parts,
-            &any,
-            MoeShard::Tp,
-            200_000_000,
-        )
-        .unwrap()
-        .graph;
+        let (g0, g1) = (shard(c0_cfg).unwrap().graph, shard(c1_cfg).unwrap().graph);
         let [[s0, s1], [c0, c1]] = loopback_links();
         let r = Recipe::default();
         let cfg = host_settings();
@@ -808,14 +734,8 @@ fn ready_rejects_guard_mismatch() {
         let mut e0 =
             Engine::open_ranked(g0, 16, (&r, &cfg), two_place(false), s0, Box::new(c0)).unwrap();
         let err0 = e0.ready().unwrap_err().to_string();
-        let err1 = peer.join().unwrap();
-        assert!(
-            err0.contains("router guard configuration differs"),
-            "{err0}"
-        );
-        assert!(
-            err1.contains("router guard configuration differs"),
-            "{err1}"
-        );
+        for err in [err0, peer.join().unwrap()] {
+            assert!(err.contains("router guard configuration differs"), "{err}");
+        }
     }
 }

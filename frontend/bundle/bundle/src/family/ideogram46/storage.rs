@@ -380,9 +380,9 @@ pub(super) fn modules(graphs: [&Graph; 3]) -> Result<Modules> {
     Ok(Modules::new(names).merge_only(cond))
 }
 
-tessera_bundle_core::arch::scatter! {
-    #[scatter(tessera_bundle_core::hooks::OFFER_HOOKS)]
-    static ROW_SCALED: tessera_bundle_core::hooks::OfferHook = row_scaled;
+tessera_bundle_core::arch::register! {
+    [tessera_bundle_core::hooks::OFFER_HOOKS]: All<tessera_bundle_core::hooks::OfferHook>,
+    "ideogram46" => row_scaled
 }
 
 /// The Ideogram FP8 marker or transformer class, past explicit schemes.

@@ -115,7 +115,10 @@ impl Batch<'_> {
             .map(|i| s.ahead_row_temp(i, temp))
             .collect();
         let masks = req.guide.as_ref().map(|_| allowed.as_slice());
-        let ids = self.engine.sample_picks(&rows, &picks, &params, masks)?;
+        let ids = match self.engine.sample_picks(&rows, &picks, &params, masks) {
+            Ok(ids) => ids,
+            Err(e) => return self.fail_over_budget(&rows, e),
+        };
         self.lookup.stats[0] += 1;
         self.lookup.stats[1] += plan.spec_count() as u64;
         self.launched(&[(0, true)], rows.len());

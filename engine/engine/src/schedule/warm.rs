@@ -1,8 +1,11 @@
 //! Builds the kernels of every warm plan at once.
 
-use crate::{Engine, Error};
+use crate::{Engine, Error, launch_of};
 use std::ops::Range;
 use std::sync::Arc;
+use tessera_engine_forward::probe::{sample_at, sample_segmented};
+use tessera_engine_forward::recipe;
+use tessera_engine_hooks::EXACT_TAIL_SPLIT;
 use tessera_graph::DimName::{self, Context, Segments};
 use tessera_lower::{Plan, Wants};
 use tessera_run::{PlanSpec, wanting_batch};
@@ -19,13 +22,18 @@ pub(super) struct WarmEntry {
 pub(super) struct HeadCheck {
     pub wants_idx: usize,
     pub headless_idx: usize,
-    pub key: (usize, usize, Wants, Wants, u64),
+    pub key: (usize, usize, usize, Wants, Wants, u64),
 }
 
 /// Maximum plans lowered per parallel prebuild chunk.
 const PREBUILD_BATCH: usize = 32;
 
 impl Engine {
+    /// Whether prompt rows use 128-row fine buckets above 256.
+    pub fn fine_prompt_rows(&self) -> bool {
+        self.row_bucket_ctx().fine
+    }
+
     /// Max decode verify rows per slot warmed for sub-slot batches.
     pub(super) fn warm_per_slot(&self) -> usize {
         let knob = self.knob_reader();
@@ -39,38 +47,13 @@ impl Engine {
 
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
-        const DEEP: &[usize] = &[
-            4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
-        ];
-        let mut out = vec![context];
         let period = usize::from(self.recurrent) * self.zigzag_ratio;
-        let yoco_b = self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail);
-        let tail_b = rows == tessera_engine_hooks::EXACT_TAIL_SPLIT;
+        let wide = (prefill && rows == self.chunk(self.prefill_chunk))
+            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail))
+            || rows == EXACT_TAIL_SPLIT;
         let period_b = !prefill && period > 1 && rows == period;
-        let expand = if prefill {
-            (rows >= 1024 || yoco_b || tail_b) && context <= rows
-        } else {
-            context <= 2048
-        };
-        if expand {
-            let list: &[usize] = match (
-                prefill,
-                rows >= 4096 || yoco_b || tail_b,
-                rows == 1 || period_b,
-            ) {
-                (true, true, _) | (false, _, true) => DEEP,
-                (true, false, _) => &DEEP[..7],
-                (false, _, false) => &[8192, 32768, 65536],
-            };
-            let cur =
-                context.max(tessera_engine_hooks::context_bucket(context, self.context) as usize);
-            for &deep in list {
-                if deep <= self.context && deep > cur && !out.contains(&deep) {
-                    out.push(deep);
-                }
-            }
-        }
-        out
+        let max = self.context;
+        recipe::warm_contexts(rows, prefill, context, max, (wide, period_b))
     }
 
     /// Builds the kernels of every `(rows, prefill, context)` at once.
@@ -126,6 +109,9 @@ impl Engine {
                 }
                 let start = entries.len();
                 self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
+                if prefill && rows > 1 {
+                    self.warm_multi_prefill(rows, ctx, self.wants_full(), &mut entries);
+                }
                 buckets.push(start..entries.len());
             }
         }
@@ -141,6 +127,32 @@ impl Engine {
         self.warm_at(rows, prefill, at)
     }
 
+    /// Validates one minimal plan at `rows`, without context expansion.
+    pub fn warm_minimal(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
+        let _trim = tessera_run::TrimGuard;
+        let context = if prefill { rows } else { 1 };
+        let res = (|| {
+            let b = self.row_bucket_ctx();
+            let (sample, picks) = sample_at(rows, prefill, self.slots, self.context, context);
+            let (sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, b);
+            let entries = [WarmEntry {
+                sizes,
+                filled,
+                wants: self.wants_full(),
+                peek: false,
+            }];
+            let plan = self
+                .lower_warm_entries(&entries)
+                .into_iter()
+                .next()
+                .expect("one minimal warm entry")?;
+            self.runner.replan_shared(plan)?;
+            Ok(())
+        })();
+        crate::trim_heap();
+        res
+    }
+
     /// Lowers and compiles plans for `rows` rows at `context`.
     pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
@@ -148,6 +160,9 @@ impl Engine {
             let (mut entries, mut checks) = (Vec::new(), Vec::new());
             for ctx in self.warm_contexts(rows, prefill, context) {
                 self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
+                if prefill && rows > 1 {
+                    self.warm_multi_prefill(rows, ctx, self.wants_full(), &mut entries);
+                }
             }
             let results = self.lower_warm_entries(&entries);
             let mut by_headless = vec![None; entries.len()];
@@ -173,6 +188,54 @@ impl Engine {
         })();
         crate::trim_heap();
         res
+    }
+
+    /// Collects multi-slot batched prefill entries for `(Segments, Picks)`.
+    fn warm_multi_prefill(
+        &self,
+        rows: usize,
+        context: usize,
+        wants: Wants,
+        entries: &mut Vec<WarmEntry>,
+    ) {
+        let fold = self.fold_cap();
+        let floor = EXACT_TAIL_SPLIT / 4;
+        if self.slots <= 1 || rows < floor * 2 || rows > fold || context > fold {
+            return;
+        }
+        let b = self.row_bucket_ctx();
+        let max_segs = self.slots.min(rows / floor);
+        let mut segs = 2usize;
+        while segs <= max_segs {
+            let (sample, seg_ends) = sample_segmented(rows, segs, self.context);
+            let (sizes, [filled, _]) = launch_of(&sample, &seg_ends, self.slots, self.context, b);
+            entries.push(WarmEntry {
+                sizes,
+                filled,
+                wants,
+                peek: false,
+            });
+            segs = segs.saturating_mul(2);
+        }
+    }
+
+    /// Collects `(filled, segs, picks)` warmed for multi-slot prefill.
+    #[cfg(test)]
+    pub(crate) fn multi_prefill_dims(&self, rows: usize, context: usize) -> Vec<(usize, u64, u64)> {
+        let mut entries = Vec::new();
+        self.warm_multi_prefill(rows, context, self.wants_full(), &mut entries);
+        entries
+            .into_iter()
+            .map(|e| {
+                let dim = |d| {
+                    e.sizes
+                        .iter()
+                        .find(|&&(k, _)| k == d)
+                        .map_or(0, |&(_, v)| v)
+                };
+                (e.filled, dim(Segments), dim(DimName::Picks))
+            })
+            .collect()
     }
 
     fn lower_warm_entries(

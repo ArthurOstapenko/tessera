@@ -6,7 +6,6 @@ use serde_json::json;
 use std::time::Instant;
 use tessera_http::{Body, Request, Response};
 use tessera_tasks::api::{GenerateVideo, Model, Refused, VideoRequest, fresh};
-use tessera_tasks::png;
 
 tessera_engine::metric!(
     VIDEO_SECONDS = "tessera:video_request_seconds",
@@ -122,11 +121,10 @@ pub(crate) fn answer(name: &str, make: Option<&dyn GenerateVideo>, req: &Request
     let info = json!({"fps": video.fps, "frames": video.frames.len(), "sample_rate": video.rate});
     let mut files = vec![("clip.json".to_string(), info.to_string().into_bytes())];
     for (i, frame) in video.frames.iter().enumerate() {
-        let png = match png::encode(frame) {
-            Ok(png) => png,
+        match frame.png() {
+            Ok(png) => files.push((format!("frame_{i:05}.png"), png)),
             Err(e) => return fail(500, e.to_string(), None),
-        };
-        files.push((format!("frame_{i:05}.png"), png));
+        }
     }
     files.push(("audio.wav".into(), wav(&video.audio, video.rate)));
     let bytes = tar(&files);

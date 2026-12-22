@@ -183,30 +183,36 @@ impl<H: HeadCount> GatedMla<H> {
         let feat = lead.len() as u32;
         let head_ax = feat + 1;
         let h = h_in.rms_norm(&self.input_norm, c.eps);
-        let idx_k = match &idx {
-            IdxInput::Standard(ix, _) => Some(h.matmul(&ix.wk)),
-            _ => None,
+        let idx_h = match &idx {
+            IdxInput::Standard(ix, _) => Some([h.matmul(&ix.weights), h.matmul(&ix.wk)]),
+            IdxInput::Compressed(ix, _) => Some(ix.project_h(&h)),
+            IdxInput::None | IdxInput::Given(_) => None,
         };
-        let qr = h.matmul(&self.q_a).rms_norm(&self.q_norm, c.eps);
+        let qa = h.matmul(&self.q_a);
+        let kv = h.matmul(&self.kv_a);
+        let gate_raw = h.matmul(&self.linear_gate);
+        let qr = qa.rms_norm(&self.q_norm, c.eps);
         taps.note(CalibTap::QResid, &qr);
+        let q_raw = qr.matmul(&self.q_b);
+        let idx_q = match &idx {
+            IdxInput::Standard(ix, _) => Some(qr.matmul(&ix.wq)),
+            IdxInput::Compressed(ix, _) => Some(ix.project_q(&qr)),
+            IdxInput::None | IdxInput::Given(_) => None,
+        };
         let (picked, share_picked) = match idx {
             IdxInput::None => (None, None),
             IdxInput::Compressed(ix, caches) => {
                 let st = step.and_then(|(_, s)| caches.map(|c| (s, c)));
-                let p = ix.pick(m, c, [&h, &qr, positions], mrope, lead, st);
+                let [hw_raw, tk_raw] = idx_h.expect("compressed index h");
+                let q_proj = idx_q.expect("compressed index q");
+                let p = ix.pick((m, c), [q_proj, hw_raw, tk_raw], positions, mrope, lead, st);
                 (Some(p), None)
             }
             IdxInput::Standard(ix, cache) => {
                 let st = step.and_then(|(_, s)| cache.map(|k| (s, k)));
-                let p = pick_standard(
-                    ix,
-                    c,
-                    [&qr, &h, positions],
-                    idx_k.expect("index k"),
-                    mrope,
-                    lead,
-                    st,
-                );
+                let [w_proj, k_proj] = idx_h.expect("standard index h");
+                let q_proj = idx_q.expect("standard index q");
+                let p = pick_standard(ix, c, positions, [q_proj, k_proj, w_proj], mrope, lead, st);
                 (Some(p.clone()), Some(p))
             }
             IdxInput::Given(k) => (Some(k), None),
@@ -215,12 +221,9 @@ impl<H: HeadCount> GatedMla<H> {
             Some(mr) => t.mrope_pairs(mr, theta, c.mrope_section, true, Pairs::Adjacent),
             None => t.rope(positions, theta, Pairs::Adjacent),
         };
-        let q = qr
-            .matmul(&self.q_b)
-            .reshape(cat(lead, [nh.into(), NOPE + ROPE]));
+        let q = q_raw.reshape(cat(lead, [nh.into(), NOPE + ROPE]));
         let q_nope = q.slice(head_ax, 0u64, NOPE);
         let q_rope = turn(q.slice(head_ax, NOPE, ROPE));
-        let kv = h.matmul(&self.kv_a);
         let latent = kv.slice(feat, 0u64, LATENT).rms_norm(&self.kv_norm, c.eps);
         taps.note(CalibTap::KvLatent, &latent);
         let shared = turn(kv.slice(feat, LATENT, ROPE));
@@ -275,7 +278,7 @@ impl<H: HeadCount> GatedMla<H> {
                     .permute(&swap)
             }
         };
-        let gate = h.matmul(&self.linear_gate).act(Act::Sigmoid);
+        let gate = gate_raw.act(Act::Sigmoid);
         let o_in = out.reshape(cat(lead, [nh * HeadDim])).mul(&gate);
         taps.note(CalibTap::OIn, &o_in);
         let proj = o_in.matmul(&self.o);

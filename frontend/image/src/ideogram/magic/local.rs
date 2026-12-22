@@ -102,10 +102,13 @@ impl Opener {
         .map_err(|e| e.to_string())?;
         let bundle = loaded.bundle;
         let pins = bundle.pins.unwrap_or_default();
+        // A seeded caption ignores batch mates and prompt chunks.
+        let mut exact = Knobs::default();
+        exact.set("spec:exact_sampled", 1)?;
         let mut recipe = Recipe {
             pins: pins.native_activations().site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
-            shape: self.shape.clone(),
+            shape: exact.then(&self.shape),
             kept: Engine::paged_layout(),
             config: bundle.config.clone(),
             ..Recipe::default()

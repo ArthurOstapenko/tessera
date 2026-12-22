@@ -1,10 +1,10 @@
 //! Int8 activation (A8) path for rotated pmul1x-f16 trellis matmuls.
 
+use tessera_device::Dense;
+use tessera_device::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_device::{f32_only, io_defs, sm_arch};
 use tessera_graph::{DimName, Order};
-use tessera_linear::Dense;
-use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{ActDtype, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};
 pub use tessera_mem::trellis::int8::{quantize, weight_code};
@@ -35,9 +35,8 @@ tessera_device::device_module!(
 
 macro_rules! a8_knobs {
     ($($kernel:literal as $name:ident;)*) => {$(
-        tessera_kernel_registry::knob_table! {
+        tessera_lower::knob_table! {
             kernel $kernel as $name;
-            a8 = 0, knob 0..=1;
             a8_scale = 0, knob 0..=1;
             a8_fuse = 1, knob 0..=1;
             a8_fuse = 0, rows 513..=u64::MAX, chip "sm_121";
@@ -77,17 +76,17 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
         rows,
         chip: &tree.chip,
     };
-    let on = if d.turned() {
-        let t = TurnedA8::at(&tree.knobs, target);
-        [t.a8(), t.a8_scale()]
+    let scale = if d.turned() {
+        TurnedA8::at(&tree.knobs, target).a8_scale()
     } else {
-        let t = MmaA8::at(&tree.knobs, target);
-        [t.a8(), t.a8_scale()]
+        MmaA8::at(&tree.knobs, target).a8_scale()
     };
+    let act = tree.act_dtypes.dense;
+    let on = [usize::from(act == ActDtype::Int8), scale];
     // MXFP8 tiles need sm_120 or later.
-    let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let mx8_tile = mx8 && act != ActDtype::Int8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     let ok = [
-        d.turned() && !mx8_tile,
+        d.turned() && !d.pre_rotated && !mx8_tile,
         tree.compute_at(mm) == Compute::Bf16,
     ];
     mode(on, &tree.chip, [d.k2, d.book], ok, d.k)

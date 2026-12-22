@@ -1,6 +1,7 @@
 //! Completions and chat completions, whole or streamed.
 
-use crate::echo::{EchoPrompt, format_logprobs, parse_logprobs, parse_prompt_lp};
+use crate::echo::{EchoPrompt, StepErr, format_logprobs, parse_logprobs, parse_prompt_lp};
+pub(crate) use crate::echo::{insert_spec, next_step, step_refusal};
 use crate::http::{Body, Peer, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
 use crate::{CancelGuard, Fed, Model, Slot, Usage, recv_step, take_meta, with_model};
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
-use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice};
+use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, ToolSpec};
 
 /// Validates a body's raw sampling knobs. `model` fills unset ones.
 macro_rules! sampling {
@@ -46,6 +47,7 @@ struct Parsing {
     content: bool,
     tool_choice: ToolChoice,
     guide_choice: ToolChoice,
+    tool_specs: Vec<ToolSpec>,
     allowed_tools: Vec<String>,
     forced_prefix: String,
     thinking_budget: Option<u32>,
@@ -174,7 +176,7 @@ pub(crate) fn sender(
             hold.release();
             return false;
         }
-        if matches!(step, Step::Done { .. }) {
+        if matches!(step, Step::Done { .. } | Step::Error { .. }) {
             hold.release();
         }
         let sent = sink.send(step).is_ok();
@@ -189,11 +191,11 @@ pub(crate) fn sender(
 /// Starts the answer to `prompt` on the model's generator.
 fn start(
     model: &Model,
-    kind: Kind,
+    (kind, echoed): (Kind, String),
     (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
     common: Common,
     echo: Option<EchoPrompt>,
-    parsing: Parsing,
+    mut parsing: Parsing,
     (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
     let generator = model
@@ -207,14 +209,8 @@ fn start(
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
-    let (prompt, visual) = if images.is_empty() {
-        (prompt, None)
-    } else {
-        let (expanded, vis) = generator
-            .prepare_visual(prompt, &images)
-            .map_err(|e| bad(e.to_string(), "messages"))?;
-        (expanded, Some(vis))
-    };
+    let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
+        .map_err(|e| bad(e.to_string(), "messages"))?;
     let logprobs = parse_logprobs(kind, common.logprobs.as_ref(), common.top_logprobs)?;
     let echo = echo.map(|mut e| {
         if e.text.is_some() {
@@ -248,6 +244,8 @@ fn start(
         logprobs,
         prompt_logprobs,
         tool_choice: parsing.guide_choice.clone(),
+        tools: std::mem::take(&mut parsing.tool_specs),
+        parallel_tool_calls: parsing.parallel_tools,
         thinking_budget: parsing.thinking_budget,
         cancel: Some(cancel.clone()),
     };
@@ -266,7 +264,7 @@ fn start(
     Ok(Started {
         kind,
         id,
-        model: model.info.name.clone(),
+        model: echoed,
         prompt_tokens,
         stream: common.stream,
         usage: common.stream_options.is_some_and(|o| o.include_usage),
@@ -279,11 +277,14 @@ fn start(
     })
 }
 
-fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
-    let c: Completion = wire::parse(model, body)?;
+fn complete(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
+    let (c, echoed): (Completion, _) = wire::parse_llm(model, request)?;
     let echo_on = c.echo.unwrap_or(false);
     let prompt_top = parse_prompt_lp(c.prompt_logprobs.as_ref())?;
-    let mut parsing = Parsing::default();
+    let mut parsing = Parsing {
+        parallel_tools: true,
+        ..Parsing::default()
+    };
     let (prompt, prompt_text) = match c.prompt {
         Prompt::Ids(ids) => {
             let text = echo_on.then(|| model.tokens.decode(&ids));
@@ -315,7 +316,7 @@ fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<St
     });
     start(
         model,
-        Kind::Text,
+        (Kind::Text, echoed),
         (prompt, vec![]),
         c.common,
         echo,
@@ -324,8 +325,8 @@ fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<St
     )
 }
 
-fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
-    let mut c: Chat = wire::parse(model, body)?;
+fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
+    let (mut c, echoed): (Chat, _) = wire::parse_llm(model, request)?;
     let given_tools = c.messages.tools.as_deref().unwrap_or(&[]);
     let allowed_tools: Vec<String> = given_tools
         .iter()
@@ -334,6 +335,18 @@ fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Starte
     let (allow_tools, tool_choice) = match &c.tool_choice {
         Some(choice) => choice.resolve(given_tools)?,
         None => (true, ToolChoice::Auto),
+    };
+    let tool_specs = if allow_tools {
+        given_tools
+            .iter()
+            .map(|t| ToolSpec {
+                name: t.function.name.clone(),
+                parameters: t.function.parameters.clone(),
+                strict: t.function.strict.unwrap_or(false),
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
     if tool_choice != ToolChoice::Auto && c.common.response_format.is_some() {
         return Err(bad(
@@ -370,13 +383,14 @@ fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Starte
         content,
         tool_choice,
         guide_choice,
+        tool_specs,
         allowed_tools,
         forced_prefix,
         thinking_budget,
     };
     start(
         model,
-        Kind::Chat,
+        (Kind::Chat, echoed),
         (prompt, images),
         c.common,
         None,
@@ -458,6 +472,9 @@ impl Started {
             _ => Value::String(parsed.content),
         };
         msg.insert("content".into(), content);
+        if !parsed.commentary.is_empty() {
+            msg.insert("commentary".into(), Value::String(parsed.commentary));
+        }
         if !parsed.reasoning.is_empty() {
             msg.insert("reasoning_content".into(), Value::String(parsed.reasoning));
         }
@@ -501,23 +518,24 @@ impl Started {
     /// Waits for the end and answers in one body.
     fn whole(self, peer: &Peer) -> Response {
         if let Some(echo) = &self.echo {
-            let Some((choice, usage)) =
-                echo.collect_whole(&self.steps, peer, self.logprobs, finish)
-            else {
-                return refuse(500, STOPPED, None).into();
+            return match echo.collect_whole(&self.steps, peer, self.logprobs, finish) {
+                Ok((choice, usage)) => {
+                    Response::json(200, &self.body(json!([choice]), Some(&usage)))
+                }
+                Err(err) => step_refusal(err).into(),
             };
-            return Response::json(200, &self.body(json!([choice]), Some(&usage)));
         }
         let p = &self.parsing;
         let flags = (p.tools, p.thinking, p.content);
-        let Some((text, finish, usage, logprobs)) = collect_steps(
+        let (text, finish, usage, logprobs) = match collect_steps(
             &self.steps,
             peer,
             p.parser.as_ref(),
             flags,
             &p.forced_prefix,
-        ) else {
-            return refuse(500, STOPPED, None).into();
+        ) {
+            Ok(got) => got,
+            Err(err) => return step_refusal(err).into(),
         };
         let choice = match self.choice(&text, Some(finish), &logprobs) {
             Ok(choice) => choice,
@@ -556,6 +574,9 @@ impl Started {
                 continue;
             };
             let (text, end) = match step {
+                Step::Error { message, retryable } => {
+                    return self.done(out, Some(step_refusal(Some((message, retryable))).body()));
+                }
                 Step::Token { text, .. } | Step::Text { text, .. } if text.is_empty() => continue,
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
@@ -635,7 +656,7 @@ impl Started {
         let mut suppress_call = false;
         let mut seen = 0usize;
         if !p.forced_prefix.is_empty() {
-            fed.feed(&mut stream, Some(0), &p.forced_prefix, false);
+            fed.feed(&mut stream, Some(0), &p.forced_prefix, None);
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
         let mut spec = None;
@@ -643,8 +664,11 @@ impl Started {
             let Some(step) = take_meta(step, &mut step_lp, &mut spec) else {
                 continue;
             };
+            if let Step::Error { message, retryable } = step {
+                return self.done(out, Some(step_refusal(Some((message, retryable))).body()));
+            }
             let (tok, text, end) = next_step(step, &mut seen);
-            fed.feed(&mut stream, tok, &text, end.is_some());
+            fed.feed(&mut stream, tok, &text, end.map(|e| e.0));
             for event in fed.events.drain(..) {
                 let delta = match event {
                     ResponseEvent::Content(s) => {
@@ -654,6 +678,7 @@ impl Started {
                         }
                         json!({"content": s})
                     }
+                    ResponseEvent::Commentary(s) => json!({"commentary": s}),
                     ResponseEvent::Reasoning(s) => json!({"reasoning_content": s}),
                     ResponseEvent::ToolCall(tc) => {
                         if !self.parsing.parallel_tools && calls > 0 {
@@ -885,9 +910,7 @@ pub(crate) fn ask(model: &Model, request: &Request) -> Result<Option<Ask>, Refus
 
 pub(crate) fn completions(slot: &Slot, request: &Request) -> Response {
     let cancel = request.peer.cancel();
-    match with_model(slot, |m| {
-        complete(m, &request.body, (ask(m, request)?, cancel))
-    }) {
+    match with_model(slot, |m| complete(m, request, (ask(m, request)?, cancel))) {
         Ok(started) => started.respond(&request.peer),
         Err(refused) => refused.into(),
     }
@@ -895,7 +918,7 @@ pub(crate) fn completions(slot: &Slot, request: &Request) -> Response {
 
 pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
     let cancel = request.peer.cancel();
-    match with_model(slot, |m| chat(m, &request.body, (ask(m, request)?, cancel))) {
+    match with_model(slot, |m| chat(m, request, (ask(m, request)?, cancel))) {
         Ok(started) => started.respond(&request.peer),
         Err(refused) => refused.into(),
     }
@@ -908,7 +931,7 @@ pub(crate) fn collect_steps(
     parser: Option<&ResponseParser>,
     (tools, thinking, content): (bool, bool, bool),
     forced_prefix: &str,
-) -> Option<(String, Finish, Usage, Vec<StepLogprob>)> {
+) -> Result<(String, Finish, Usage, Vec<StepLogprob>), StepErr> {
     let mut text = forced_prefix.to_string();
     let mut stream = parser.map(|p| p.stream_with(tools, thinking, content));
     let mut fed = Fed::default();
@@ -918,17 +941,20 @@ pub(crate) fn collect_steps(
     if !forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        fed.feed(s, Some(0), forced_prefix, false);
+        fed.feed(s, Some(0), forced_prefix, None);
         fed.events.clear();
     }
     while let Some(step) = recv_step(steps, || peer.disconnected()) {
         let Some(step) = take_meta(step, &mut logprobs, &mut spec) else {
             continue;
         };
+        if let Step::Error { message, retryable } = step {
+            return Err(Some((message, retryable)));
+        }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
             fed.events.clear();
-            fed.feed(s, tok, &piece, end.is_some());
+            fed.feed(s, tok, &piece, end.map(|e| e.0));
         }
         text += &piece;
         if let Some((finish, tokens, cached)) = end {
@@ -940,52 +966,8 @@ pub(crate) fn collect_steps(
                 fed.reasoning = 0;
             }
             let usage = (tokens, fed.reasoning.min(tokens), cached, spec);
-            return Some((text, finish, usage, logprobs));
+            return Ok((text, finish, usage, logprobs));
         }
     }
-    None
-}
-
-/// Maps one generator step into token index, text, and end.
-pub(crate) fn next_step(
-    step: Step,
-    seen: &mut usize,
-) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
-    match step {
-        Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => (None, String::new(), None),
-        Step::Token { text, .. } => {
-            *seen += 1;
-            (Some(*seen), text, None)
-        }
-        Step::Text { token, text } => {
-            *seen = (*seen).max(token);
-            (Some(token), text, None)
-        }
-        Step::Done {
-            text,
-            finish,
-            tokens,
-            cached,
-        } => {
-            let tok = (!text.is_empty()).then(|| {
-                if *seen < tokens {
-                    *seen += 1;
-                }
-                *seen
-            });
-            (tok, text, Some((finish, tokens, cached)))
-        }
-    }
-}
-
-/// Inserts `speculative` totals into an API `usage` JSON object.
-pub(crate) fn insert_spec(usage: &mut Value, spec: Option<&tessera_engine::SpecStats>) {
-    if let Some(s) = spec {
-        usage["speculative"] = json!({
-            "steps": s.steps,
-            "drafted": s.drafted,
-            "accepted": s.accepted,
-            "accepted_hist": s.accepted_hist,
-        });
-    }
+    Err(None)
 }

@@ -10,7 +10,7 @@ use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 use attend::{
     attend, cache_comp, dual_attend, hca, heads_fit, pool_kv, sparse_index, ssm, ssm_rows,
 };
-pub(crate) use rows::keeps_zero;
+pub use rows::keeps_zero;
 use rows::{max_axis, mean, mix, row, shift};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,15 +72,23 @@ fn undeclared(name: DimName) -> TypeError {
     ErrorKind::Reference.err(format!("undeclared dimension {name:?}"))
 }
 
-pub(crate) fn poly(dims: &[Dim], e: &DimExpr) -> Result<Poly, TypeError> {
-    e.poly(dims).map_err(undeclared)
+pub fn poly(dims: &[Dim], e: &DimExpr) -> Result<Poly, TypeError> {
+    let p = e.poly(dims).map_err(undeclared)?;
+    need(!p.overflow(), ErrorKind::Shape, || {
+        "shape polynomial overflow".into()
+    })?;
+    Ok(p)
 }
 
 pub(crate) fn elements(dims: &[Dim], s: &Shape) -> Result<Poly, TypeError> {
-    s.elements(dims).map_err(undeclared)
+    let p = s.elements(dims).map_err(undeclared)?;
+    need(!p.overflow(), ErrorKind::Shape, || {
+        "shape polynomial overflow".into()
+    })?;
+    Ok(p)
 }
 
-pub(crate) fn same(dims: &[Dim], a: &DimExpr, b: &DimExpr) -> Result<bool, TypeError> {
+pub fn same(dims: &[Dim], a: &DimExpr, b: &DimExpr) -> Result<bool, TypeError> {
     Ok(poly(dims, a)? == poly(dims, b)?)
 }
 
@@ -162,11 +170,9 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             need(d.householder >= 1, ErrorKind::Value, || {
                 format!("delta householder is {}", d.householder)
             })?;
-            need(
-                !d.tree || (d.state.is_some() && d.householder == 1),
-                ErrorKind::Value,
-                || "tree delta requires kept state and householder 1".into(),
-            )?;
+            need(!d.tree || d.state.is_some(), ErrorKind::Value, || {
+                "tree delta requires kept state".into()
+            })?;
             let kept = match d.state {
                 Some(i) => Some(g.kept.get(i as usize).ok_or_else(missing)?),
                 None => None,
@@ -210,10 +216,10 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
                     && !matches!(
                         args[0].placement,
                         Placement::GroupEp {
-                            kind: EpPart::Split | EpPart::Partial,
+                            kind: EpPart::Split | EpPart::Overlap { .. } | EpPart::Partial,
                             ..
                         } | Placement::Group {
-                            outer: Outer::Split,
+                            outer: Outer::Split | Outer::Overlap { .. },
                             ..
                         } | Placement::Overlap { .. }
                     ),
@@ -313,7 +319,7 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
                 outer,
                 groups,
             },
-        ) if axis == n && outer != Outer::Split => Group {
+        ) if axis == n && !outer.is_table() => Group {
             axis: out_last,
             tp,
             outer,
@@ -353,8 +359,8 @@ fn matmul(dims: &[Dim], x: &TensorType, w: &TensorType) -> Result<TensorType, Ty
             && k == n + 1
             && tp == t2
             && g1 == g2
-            && o1 != Outer::Split
-            && o2 != Outer::Split =>
+            && !o1.is_table()
+            && !o2.is_table() =>
         {
             if o1 == Outer::Routed && o2 == Outer::Routed {
                 GroupEp {

@@ -1,5 +1,6 @@
 //! Native ROCm listed GQA and grouped QSA prefill attention rules.
 
+use crate::LANES;
 use crate::{
     ROCM_FLASH_CUH, RaggedMeta, decode_target, parse_ragged_with, qsa_dense_ok, qsa_unique_ids,
     sunk_args,
@@ -14,18 +15,18 @@ const KERNEL: &str = include_str!("listed.cu");
 const LOCAL: &[(&str, &str)] = &[("rocm_flash.cuh", ROCM_FLASH_CUH)];
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
-const THREADS: usize = WARPS * 32;
+const THREADS: usize = WARPS * LANES;
 const LISTED_BK: usize = 64;
 const GRP_BK: usize = 16;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "listed_gqa_rocm" as ListedTune;
     min_rows = 16, knob 1..=65;
     grp_max_ratio = 8, knob 0..=64;
     waves_per_eu, knob 1..=16, unset;
 }
 
-tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", KERNEL, LOCAL));
+tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", KERNEL, LOCAL; lanes = crate::LANE_COUNTS));
 
 fn listed_entry(width: usize, kv_form: &str, grouped: bool) -> Option<&'static str> {
     if grouped {
@@ -55,7 +56,7 @@ fn listed_smem(width: usize, grouped: bool) -> usize {
     needs = listed_needs(self.m.width, self.grouped),
     order = Order::PerConfig,
     source = Source::rocm(
-        cuda_prefixed(rocm_listed_source(), self.waves.map(|v| ("ROCM_LISTED_WAVES", v))),
+        cuda_prefixed(rocm_listed_source(self.m.lanes), self.waves.map(|v| ("ROCM_LISTED_WAVES", v))),
         self.entry,
     ),
     launches = listed_launches,
@@ -82,7 +83,7 @@ struct ListedRocm {
 
 fn listed_needs(width: usize, grouped: bool) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: crate::LANE_COUNTS,
         group_bytes: listed_smem(width, grouped),
         group_threads: THREADS,
         tile: true,

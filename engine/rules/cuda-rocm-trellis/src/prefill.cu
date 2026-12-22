@@ -3,57 +3,9 @@
 #include <tessera/1/matmul>
 #include "prefill_wide.cuh"
 #include "a8.cuh"
+#include "pmcgx_pre.cuh"
 using namespace tessera;
 #if defined(TESSERA_CUDA)
-#define DTR_THREADS 256
-#ifndef DTR_PRE_SWIZZLE
-#define DTR_PRE_SWIZZLE 16u
-#endif
-#ifndef DTR_OUT_STREAM_MB
-#define DTR_OUT_STREAM_MB 8u
-#endif
-#ifndef DTR_T4_BLK
-#define DTR_T4_BLK 2
-#endif
-#ifndef DTR_RED_BLK
-#define DTR_RED_BLK 4
-#endif
-#ifndef DTR_PREP_BLK
-#if defined(PTR_PREFILL) && DTR_MX8
-#define DTR_PREP_BLK 6
-#else
-#define DTR_PREP_BLK 4
-#endif
-#endif
-#ifdef DTR_T8_BLK
-#define DTR_T8_K2_BLK DTR_T8_BLK
-#else
-#define DTR_T8_BLK 2
-#define DTR_T8_K2_BLK (DTR_MX8 ? 3 : 2)
-#endif
-#ifndef DTR_T12_BLK
-#define DTR_T12_BLK 2
-#endif
-#ifndef DTR_T16_BLK
-#define DTR_T16_BLK ((!DTR_MX8 && __CUDA_ARCH__ < 800) ? 1 : 2)
-#endif
-#ifndef DTR_GEN4_BLK
-#define DTR_GEN4_BLK 2
-#endif
-#ifndef DTR_GEN8_BLK
-#define DTR_GEN8_BLK 2
-#define DTR_GEN8_DEFAULT 1
-#endif
-#ifndef DTR_GEN12_BLK
-#define DTR_GEN12_BLK 2
-#endif
-#ifndef DTR_GEN16_BLK
-#if __CUDA_ARCH__ == 750 && PRE_ONLY_K2 == 9 && PRE_ONLY_BOOK == 3
-#define DTR_GEN16_BLK 1
-#else
-#define DTR_GEN16_BLK 2
-#endif
-#endif
 #if DTR_MX8
 #define PTR_T16_BLK DTR_T16_BLK
 #else
@@ -64,34 +16,20 @@ using namespace tessera;
 #else
 #define PTR_GEN16_BLK 1
 #endif
-template <u32 K2, u32 BOOK, u32 NT, bool HALF, bool CHECK>
-static __device__ __forceinline__ void dtr_mma_loop(
-    const u32* wtiles, const u32* xb, u32 j, u32 active_ti, const trellis::word_map& wm,
-    float acc[NT][4]) {
-    constexpr u32 TW = trellis::tile_words_b<K2, BOOK>, U_MAX = HALF ? 4u : 8u, XTS = HALF ? 256u : 512u;
-#pragma unroll
-    for (u32 u = 0u; u < U_MAX; u++) {
-        u32 fa[4];
-        trellis::decode_tile_b<K2, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) if (!CHECK || ti < active_ti) {
-            uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * XTS + u * 64u);
-            u32 fb[2] = {b2.x, b2.y}; trellis::mma_m16n8k16(acc[ti], fa, fb);
-        }
-    }
-}
 template <u32 K2, u32 BOOK, u32 NT, bool HALF = false, bool PIPE_W = false>
 static __device__ __forceinline__ void dtr_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
     const trellis::word_map& wm, float acc[NT][4]) {
 #if DTR_MX8
-    if constexpr (NT >= 2u) {
-        if (active_ti < NT) { trellis::blk_mma_mx8_b<K2, BOOK, NT, true, PIPE_W>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
-    }
+    if constexpr (NT >= 2u) if (active_ti < NT) { trellis::blk_mma_mx8_b<K2, BOOK, NT, true, PIPE_W>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
     trellis::blk_mma_mx8_b<K2, BOOK, NT, false, PIPE_W>(wtiles, btab, j, lane, wm, acc);
     (void)active_ti;
 #else
     const u32* xb = btab + (lane << 1u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if constexpr (NT >= 2u) trellis::sm70_blk_mma_batched<K2, BOOK, NT, HALF ? 4u : 8u, true>(wtiles, xb, HALF ? 256u : 512u, j, active_ti, wm, acc);
+    else { (void)active_ti; trellis::blk_mma_b<K2, BOOK, NT>(wtiles, xb, 512u, j, wm, acc); }
+#else
     if constexpr (NT >= 2u) if (active_ti < NT) { dtr_mma_loop<K2, BOOK, NT, HALF, true>(wtiles, xb, j, active_ti, wm, acc); return; }
     (void)active_ti;
     if constexpr (HALF && K2 > 8u && BOOK == trellis::BOOK_MUL1_F16 && (NT == 8u || NT == 16u)) {
@@ -99,15 +37,11 @@ static __device__ __forceinline__ void dtr_run_mma(
     } else if constexpr (HALF) dtr_mma_loop<K2, BOOK, NT, true, false>(wtiles, xb, j, NT, wm, acc);
     else trellis::blk_mma_b<K2, BOOK, NT>(wtiles, xb, 512u, j, wm, acc);
 #endif
+#endif
 }
 #if !defined(PTR_PREFILL)
 // Rotates and quantizes dense inputs once per 64x128 block.
-#if defined(DTR_FORCE_FP16)
-extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep_f16(
-#else
-extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep(
-#endif
-    const trellis::x_t* x, const float* suh, float* out, u32 m, u32 k, u32 turned) {
+DTR_PREP_HEAD(const trellis::x_t* x, const float* suh, float* out, u32 m, u32 k, u32 turned) {
     u32 c0 = blockIdx.x, rt = blockIdx.y, r0 = rt << 6u;
     if (r0 >= m) return;
     u32 nr = min(64u, m - r0), active_ti = (nr + 7u) >> 3u;
@@ -125,7 +59,7 @@ extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep
             trellis::load_x4(x + u64(r0 + r) * k + col, v);
             if (turned != 0u) {
                 v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-                trellis::wht128(v, trellis::INV_SQRT128);
+                if constexpr (DTR_PREP_WHT) trellis::wht128(v, trellis::INV_SQRT128);
             }
         }
         trellis::store_frag<DTR_MX8>(btab + ti * DTR_TILE, j, lane, r < nr, v);
@@ -178,9 +112,43 @@ static __device__ __forceinline__ void dtr_kloop(
 #else
     u32 (*wtiles)[WW],
 #endif
-    u32 btab[BS][BW], float acc[NT][4], LoadX load_x, PreMma&& pre) {
+    u32 btab[BS][BW], float acc[NT][4], LoadX load_x, PreMma&& pre, bool keep_l2 = false) {
+    (void)keep_l2;
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+    if constexpr (BOOK == trellis::BOOK_Q7X) {
+#if defined(PTR_PREFILL)
+        auto lx = [&](u32* dst, u32 blk) { load_x(dst, blk); };
+#else
+        auto lx = [&](u32* dst, u32 blk) { load_x(dst, blk, 0u); };
+#endif
+        trellis::kloop_q7x_pre<K2, NT, BS, (DTR_MX8 != 0), BW>(gb, sG, blk_per, active_ti, j, lane, wm, btab, acc, lx, pre);
+#if !defined(PTR_PREFILL) && DTR_MX8
+    } else if constexpr (BOOK == trellis::BOOK_MUL1 && BS == 2u && (K2 == 4u || K2 == 6u || K2 == 8u)) {
+        if constexpr (K2 == 4u) {
+            auto lx = [&](u32* dst, u32 blk) { load_x(dst, blk, 0u); };
+            trellis::kloop_k2_mul1_mx8<NT>(gb, sG, blk_per, active_ti, j, lane, keep_l2, btab, acc, lx, pre);
+        } else {
+            constexpr u32 TB = 16u * K2, STEP = 256u * K2, HALF = 128u * K2;
+            const u8* wg = gb + j * TB + (lane << 2u); u64 pol = trellis::w_cache_pol(keep_l2);
+            load_x(btab[0], 0u, 0u); matmul::cp_commit();
+            u32 raw0[4], raw1[4]; bool w_ok = (K2 == 8u) || (lane < 24u);
+#pragma unroll
+            for (u32 p = 0u; p < 4u; p++) {
+                raw0[p] = w_ok ? trellis::ld_w_u32(wg + p * STEP, pol) : 0u;
+                raw1[p] = w_ok ? trellis::ld_w_u32(wg + p * STEP + HALF, pol) : 0u;
+            }
+            for (u32 c0 = 0u; c0 < blk_per; c0++) {
+                u32 bst = c0 & 1u; bool has_nxt = (c0 + 1u < blk_per);
+                matmul::cp_wait0(); prim::block_sync();
+                if (has_nxt) { load_x(btab[bst ^ 1u], c0 + 1u, 0u); matmul::cp_commit(); wg += sG; }
+                pre(c0, acc);
+                if constexpr (K2 == 6u) trellis::run_mma_k3_mul1_mx8<NT, true>(wg, has_nxt, pol, btab[bst], lane, wm, active_ti, raw0, raw1, acc);
+                else trellis::run_mma_k4_mul1_mx8<NT, true>(wg, has_nxt, pol, btab[bst], lane, wm, active_ti, raw0, raw1, acc);
+            }
+        }
+#endif
+    } else {
 #if defined(PTR_PREFILL)
     if constexpr (BS == 1u) {
         for (u32 c0 = 0u; c0 < blk_per; c0++) {
@@ -241,6 +209,7 @@ static __device__ __forceinline__ void dtr_kloop(
             if (has_nxt) prim::block_sync();
         }
     }
+    }
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) { constexpr float s = trellis::book_scale<BOOK>();
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) { acc[ti][0] *= s; acc[ti][1] *= s; acc[ti][2] *= s; acc[ti][3] *= s; } }
@@ -271,9 +240,21 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
         u64 a8_slot = u64((m + 63u) >> 6u) * (u64(blk_total) * 2048u + (DTR_A8 == 1 ? 64u : 64u * blk_total));
         a8::dense<K2, NT, DTR_A8 == 1>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm, acc, xpre_f + u64(xslot) * a8_slot, m, blk_total, r0, ib0);
     }
-    else dtr_kloop<K2, BOOK, NT, S::BS, S::WW, S::HALF, S::BW>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm.k.wtiles, sm.k.btab, acc, [&](u32* dst, u32 c0, u32 half) {
-        dtr_load_x<NT, S::HALF>(dst, xpre, ib0 + c0, half, blk_total, rblk, active_ti, tid);
-    }, trellis::no_rescale<NT>);
+    else {
+        constexpr bool FOLD_RBLK = (NT >= 8u && NT % 8u == 0u);
+        u64 x_off = FOLD_RBLK ? (u64(rblk) * (NT / 8u) * blk_total + ib0) : u64(ib0);
+        const u32* xpre_k = xpre + x_off * DTR_STRIDE;
+#if defined(DTR_W_KEEP_L2) && DTR_W_KEEP_L2 == 2
+        bool keep_l2 = true;
+#elif defined(DTR_W_KEEP_L2) && DTR_W_KEEP_L2 == 1
+        bool keep_l2 = (mb > 1u);
+#else
+        bool keep_l2 = false;
+#endif
+        dtr_kloop<K2, BOOK, NT, S::BS, S::WW, S::HALF, S::BW>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm.k.wtiles, sm.k.btab, acc, [&](u32* dst, u32 c0, u32 half) {
+            dtr_load_x<NT, S::HALF>(dst, xpre_k, c0, half, blk_total, FOLD_RBLK ? 0u : rblk, active_ti, tid);
+        }, trellis::no_rescale<NT>, keep_l2);
+    }
     u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
     if constexpr (SPLIT) {
         u32 nblk_s = n >> 7u, ob_s = blockIdx.x % nblk_s, p_s = blockIdx.x / nblk_s, r0_s = blockIdx.y * (8u * NT);
@@ -399,8 +380,9 @@ DTR_PRE_DEF(dtr_pre_k4_t16s, 16u, true, false, DTR_T16_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #endif
 #if !defined(PRE_ONLY_DTR_K4)
-#if defined(PRE_ONLY_BOOK) && PRE_ONLY_BOOK == 6 && defined(PRE_ONLY_K2)
-#define DTR_PK2_W (128u * PRE_ONLY_K2)
+#if defined(PRE_ONLY_BOOK) && defined(PRE_ONLY_K2) \
+    && (PRE_ONLY_BOOK == 6 || (DTR_MX8 && PRE_ONLY_BOOK == 1 && (PRE_ONLY_K2 == 4 || PRE_ONLY_K2 == 6 || PRE_ONLY_K2 == 8)))
+#define DTR_PK2_W 0u
 #elif defined(PRE_ONLY_K2) && PRE_ONLY_K2 > 8
 #define DTR_PK2_W 3072u
 #elif defined(PRE_ONLY_K2_GEN) && defined(PRE_ONLY_K2) && (PRE_ONLY_K2 == 3 || PRE_ONLY_K2 == 4)
@@ -432,14 +414,28 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #elif PRE_ONLY_NT == 8
 #if defined(DTR_GEN8_DEFAULT) && !DTR_MX8 && DTR_PK2_W > 2048u && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define DTR_PK2_BLK 3
+#elif defined(DTR_GEN8_DEFAULT) && DTR_PMCGX_PRE
+#define DTR_PK2_BLK 4
+#elif defined(DTR_GEN8_DEFAULT) && DTR_MX8 && PRE_ONLY_BOOK == 1 && (PRE_ONLY_K2 == 4 || PRE_ONLY_K2 == 6 || PRE_ONLY_K2 == 8)
+#define DTR_PK2_BLK 3
 #else
 #define DTR_PK2_BLK DTR_GEN8_BLK
 #endif
 #else
+#if defined(DTR_GEN4_DEFAULT) && DTR_MX8 && PRE_ONLY_BOOK == 1 && (PRE_ONLY_K2 == 4 || PRE_ONLY_K2 == 6 || PRE_ONLY_K2 == 8)
+#define DTR_PK2_BLK 3
+#else
 #define DTR_PK2_BLK DTR_GEN4_BLK
+#endif
 #endif
 #if defined(PRE_ONLY_ROT)
 #define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_body<K2, BOOK, NT, true, false, true>(DTR_PRE_A, mode, ks, sm)
+#elif DTR_PMCGX_PRE
+#if defined(PRE_ONLY_TURNED)
+#define DTR_PK2_BODY(K2, BOOK, NT) pmcgx_pre::run<NT, DTR_PRE_SWIZZLE, DTR_OUT_STREAM_MB>(DTR_PRE_A, PRE_ONLY_TURNED != 0, mode, ks, sm)
+#else
+#define DTR_PK2_BODY(K2, BOOK, NT) pmcgx_pre::run<NT, DTR_PRE_SWIZZLE, DTR_OUT_STREAM_MB>(DTR_PRE_A, turned != 0u, mode, ks, sm)
+#endif
 #elif defined(PRE_ONLY_TURNED)
 #define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_body<K2, BOOK, NT, !DTR_PK2_SPLIT && (PRE_ONLY_TURNED != 0), DTR_PK2_SPLIT>(DTR_PRE_A, mode, ks, sm)
 #else
@@ -739,6 +735,8 @@ static __device__ __forceinline__ void ptr_pre_body(
 #if DTR_MX8
     if constexpr (K2_L2 && K2 == 4u && BOOK == trellis::BOOK_MUL1) {
         trellis::kloop_k2_mul1_mx8<NT>(gb, sG, blk_total, active_ti, j, lane, pt.keep_l2, sm.k23.btab, acc, load_x, pre);
+    } else if constexpr (K2_L2 && BOOK == trellis::BOOK_Q7X) {
+        trellis::kloop_q7x_mx8<K2, NT>(gb, sG, blk_total, active_ti, j, lane, pt.keep_l2, sm.k23.btab, acc, load_x, pre);
     } else
 #endif
     {
@@ -862,7 +860,7 @@ static __device__ void ptr_pre_pmcgx_go(PTR_PRE_P, u32 post, float cap, const pt
 #define PTR_PRE_ARGS const float* xpre, const u8* w, const u32* meta, const float* sv, const trellis::o_t* extra, const float* aux, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap, const float* su_in, const float* su_div
 #define PTR_PRE_FAST(NAME, K, BOOK, NT, BLK) extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     (void)bits; (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
-    constexpr bool L2 = DTR_MX8 && (K) == 4u && (BOOK) == trellis::BOOK_MUL1 && ((NT) == 8u ? (BLK) < 4 : (BLK) < 3); \
+    constexpr bool L2 = DTR_MX8 && (((K) == 4u && (BOOK) == trellis::BOOK_MUL1 && ((NT) == 8u ? (BLK) < 4 : (BLK) < 3)) || (BOOK) == trellis::BOOK_Q7X); \
     __shared__ ptr_pre_smem<NT, L2> sm; ptr_tile pt; \
     if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, K, BOOK, post, sm.e.rids, pt, su_in, su_div)) return; \
     ptr_pre_body<K, BOOK, NT, true, L2>(PTR_PRE_A, post, cap, pt, sm); }

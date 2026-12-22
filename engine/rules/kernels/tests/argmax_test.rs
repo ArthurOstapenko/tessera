@@ -4,16 +4,20 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
+use std::slice::from_ref;
 use tessera_graph::DimName::{Context, Rows, Seqs, TopK};
 use tessera_graph::{Dim, Graph, Placement};
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::{Device, Dialect, Limits, Platform, Source, lower};
-use tessera_rule_cases::testing::{gap, has_step, rule_step};
+use tessera_rule_cases::testing::{has_step, rule_step};
 use tessera_run::open;
-use tessera_run_device::testing::{host, runs};
+use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{self, floats};
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{EntryKind, Model, Role};
+
+mod common;
+use common::{guessed, inputs, parity};
 
 fn top_k_graph(rows: u64, width: u64, k: u64, split: bool) -> Graph {
     let m = Model::new(vec![
@@ -33,84 +37,61 @@ fn check_parity(rows: usize, width: usize, k: usize, data: Vec<f32>, want_kernel
     let g = top_k_graph(rows as u64, width as u64, k as u64, false);
     let sizes = [(Rows, rows as u64), (Context, width as u64)];
     let input = Tensor::f32(vec![rows, width], data);
-    let want = run(&g, &[], 0, std::slice::from_ref(&input)).unwrap();
-    for settings in runs() {
-        let device = Device::guess(&settings);
-        let plan = lower(&g, 0, &sizes, &device).unwrap();
+    let label = format!("rows={rows} width={width} k={k}");
+    parity(&g, &[], from_ref(&input), 0.0, &label, |settings| {
+        let plan = guessed(&g, &sizes, settings);
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), want_kernel);
-        let diff = gap(plan, &settings, &[], std::slice::from_ref(&input), &want);
-        let backend = settings.backend;
-        assert_eq!(diff, 0.0, "rows={rows} width={width} k={k} {backend:?}");
-    }
+        plan
+    });
 }
 
 /// Builds 10 edge-case rows of `width` floats.
 fn edge_rows(width: usize, k: usize) -> Vec<f32> {
     let mut noise = Noise(42);
+    let min_sub = f32::from_bits(1);
     let mut out = Vec::with_capacity(10 * width);
-    // Row 0: random noise.
     out.extend((0..width).map(|_| noise.draw()));
-    // Row 1: all negative infinity.
     out.extend(std::iter::repeat_n(f32::NEG_INFINITY, width));
-    // Row 2: sparse finite values and NaNs.
-    for i in 0..width {
-        let v = if i % (width / 10).max(1) == 3 {
-            (i as f32) * 0.25 - 5.0
-        } else if i % 7 == 0 {
-            f32::NAN
-        } else {
-            f32::NEG_INFINITY
-        };
-        out.push(v);
-    }
-    // Row 3: heavy ties across the threshold.
-    for i in 0..width {
-        let v = if i < k / 2 {
+    // Sparse finite values and NaNs.
+    let step = (width / 10).max(1);
+    out.extend((0..width).map(|i| match i {
+        i if i % step == 3 => (i as f32) * 0.25 - 5.0,
+        i if i % 7 == 0 => f32::NAN,
+        _ => f32::NEG_INFINITY,
+    }));
+    // Heavy ties across the threshold.
+    out.extend((0..width).map(|i| {
+        if i < k / 2 {
             5.0
         } else if i < k * 2 {
             1.0
         } else {
             -1.0
-        };
-        out.push(v);
-    }
-    // Row 4: signed zeros, infinities and NaNs.
-    for i in 0..width {
-        let v = match i % 8 {
-            0 => -0.0,
-            1 => 0.0,
-            2 => f32::NAN,
-            3 => f32::NEG_INFINITY,
-            4 if i < 24 => f32::INFINITY,
-            _ => -0.0,
-        };
-        out.push(v);
-    }
-    // Row 5: negatives and subnormals.
-    let min_sub = f32::from_bits(1);
-    for i in 0..width {
-        let v = match i % 7 {
-            0 => -f32::MAX,
-            1 => -1e20,
-            2 => -min_sub,
-            3 => -0.0,
-            4 => min_sub,
-            5 => -((i + 1) as f32),
-            _ => -1.0 / (i + 1) as f32,
-        };
-        out.push(v);
-    }
-    // Row 6: all equal.
+        }
+    }));
+    // Signed zeros, infinities, and NaNs.
+    out.extend((0..width).map(|i| match i % 8 {
+        1 => 0.0,
+        2 => f32::NAN,
+        3 => f32::NEG_INFINITY,
+        4 if i < 24 => f32::INFINITY,
+        _ => -0.0,
+    }));
+    // Negatives and subnormals.
+    out.extend((0..width).map(|i| match i % 7 {
+        0 => -f32::MAX,
+        1 => -1e20,
+        2 => -min_sub,
+        3 => -0.0,
+        4 => min_sub,
+        5 => -((i + 1) as f32),
+        _ => -1.0 / (i + 1) as f32,
+    }));
     out.extend(std::iter::repeat_n(3.5f32, width));
-    // Row 7: strictly ascending.
     out.extend((0..width).map(|i| i as f32));
-    // Row 8: strictly descending.
     out.extend((0..width).map(|i| (width - i) as f32));
-    // Row 9: exact top-k split triggering early exit.
-    for i in 0..width {
-        out.push(if i < k { 100.0 + i as f32 } else { -10.0 });
-    }
+    out.extend((0..width).map(|i| if i < k { 100.0 + i as f32 } else { -10.0 }));
     out
 }
 
@@ -118,18 +99,17 @@ fn edge_rows(width: usize, k: usize) -> Vec<f32> {
 fn radix_parity() {
     // Edge cases on odd width with k = 64.
     check_parity(10, 1025, 64, edge_rows(1025, 64), "radix_top_k");
-    // Width <= k cases.
+    // Width <= k, multi-row batch, and GLM-5.3 scale cases.
     let mut noise = Noise(9);
-    let small: Vec<f32> = (0..4 * 128).map(|_| noise.draw()).collect();
-    check_parity(4, 128, 256, small, "radix_top_k");
-    let eq: Vec<f32> = (0..2 * 2048).map(|_| noise.draw()).collect();
-    check_parity(2, 2048, 2048, eq, "radix_top_k");
-    // Multi-row batch.
-    let batch: Vec<f32> = (0..64 * 1024).map(|_| noise.draw()).collect();
-    check_parity(64, 1024, 64, batch, "radix_top_k");
-    // GLM-5.3 scale: k = 2048 at 5000 and 131072.
-    let mid: Vec<f32> = (0..4 * 5000).map(|_| noise.draw()).collect();
-    check_parity(4, 5000, 2048, mid, "radix_top_k");
+    for (r, w, k) in [
+        (4, 128, 256),
+        (2, 2048, 2048),
+        (64, 1024, 64),
+        (4, 5000, 2048),
+    ] {
+        let vals: Vec<f32> = (0..r * w).map(|_| noise.draw()).collect();
+        check_parity(r, w, k, vals, "radix_top_k");
+    }
     let mut big = Vec::with_capacity(2 * 131_072);
     big.extend((0..131_072).map(|_| noise.draw()));
     for i in 0..131_072 {
@@ -201,17 +181,8 @@ fn radix_plan_and_split() {
     let input = Tensor::f32(vec![2, 256], data);
     let mut runner = open(plan, &s).unwrap();
     let got = runner.run(&[input.view()]).unwrap().remove(0);
-    let out: Vec<u32> = got
-        .bytes()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
-        .collect();
-    assert_eq!(out[0], 128 + 79);
-    assert_eq!(out[63], 128 + 16);
-    assert_eq!(out[64], 128 + 19);
-    assert_eq!(out[64 + 20], 256);
+    let out = |i| u32::from_le_bytes(got.bytes().as_chunks::<4>().0[i]);
+    assert_eq!([out(0), out(63), out(64), out(84)], [207, 144, 147, 256]);
 }
 
 #[test]
@@ -219,19 +190,12 @@ fn radix_indexed_attention() {
     let dims = vec![Dim::bounded(Seqs, 2), Dim::bounded(Context, 256)];
     let g = graphs::indexed(&dims, [2, 16, 64]);
     let sizes = [(Seqs, 1), (Context, 160)];
-    let mut noise = Noise(17);
-    let inputs: Vec<Tensor> = g.entries[0]
-        .inputs
-        .iter()
-        .map(|p| fill(&g, &p.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let want = run(&g, &[], 0, &inputs).unwrap();
-    for settings in runs() {
-        let plan = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
+    let ins = inputs(&g, &sizes, &mut Noise(17));
+    parity(&g, &[], &ins, 1e-4, "indexed", |settings| {
+        let plan = guessed(&g, &sizes, settings);
         assert!(plan.steps.iter().any(|s| s.kernel.name() == "radix_top_k"));
-        let diff = gap(plan, &settings, &[], &inputs, &want);
-        assert!(diff < 1e-4, "off by {diff:e}");
-    }
+        plan
+    });
 }
 
 #[test]
@@ -268,7 +232,6 @@ fn take_narrow_parity() {
             .collect();
         let ids = Tensor::u32(vec![rows, picks], ids_vec);
         let inputs = [x, ids];
-        let want = run(&g, &[], 0, &inputs).unwrap();
         let dev = Device::guess(&host()).pinned(Pins::all(act).activations(act).outputs(out_form));
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
         assert!(!has_step(&plan, "widen") && !has_step(&plan, "narrow"));
@@ -278,15 +241,8 @@ fn take_narrow_parity() {
         };
         let src = rule_step(&plan, "take", Some("take")).kernel.source();
         assert_eq!(src.entry(), want_entry);
-        for settings in runs() {
-            let diff = gap(plan.clone(), &settings, &[], &inputs, &want);
-            assert!(
-                diff < tol,
-                "picks={picks} {}->{} diff={diff:e}",
-                act.name(),
-                out_form.name()
-            );
-        }
+        let label = format!("picks={picks} {}->{}", act.name(), out_form.name());
+        parity(&g, &[], &inputs, tol, &label, |_| plan.clone());
     }
 }
 
@@ -297,9 +253,9 @@ fn peaks_chunk_parity() {
         let g = top_k_graph(rows as u64, width as u64, k as u64, false);
         let sizes = [(Rows, rows as u64), (Context, width as u64)];
         let input = Tensor::f32(vec![rows, width], edge_rows(width, k));
-        let want = run(&g, &[], 0, std::slice::from_ref(&input)).unwrap();
-        for settings in runs() {
-            let plan = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
+        let label = format!("width={width} k={k}");
+        parity(&g, &[], from_ref(&input), 0.0, &label, |settings| {
+            let plan = guessed(&g, &sizes, settings);
             assert_eq!(plan.steps[0].kernel.name(), "peaks_chunk");
             let Source::Made(body) = plan.steps[0].kernel.source() else {
                 panic!("peaks_chunk has no made source");
@@ -307,9 +263,8 @@ fn peaks_chunk_parity() {
             let _ = body.text().render(Dialect::Cuda);
             let _ = body.text().render(Dialect::Metal);
             body.wgsl().expect("peaks_chunk wgsl renders");
-            let diff = gap(plan, &settings, &[], std::slice::from_ref(&input), &want);
-            assert_eq!(diff, 0.0, "width={width} k={k} {:?}", settings.backend);
-        }
+            plan
+        });
     }
 }
 
@@ -337,4 +292,13 @@ fn wide_grid_peaks() {
         let pa = lower(&g, 0, &[(Rows, rows), (Context, width)], &gb10).unwrap();
         assert_eq!(pa.steps[0].kernel.sizes()[2], want_p);
     }
+}
+
+#[test]
+#[should_panic(expected = "argmax:chunk_threads=96 must be a power of two")]
+fn odd_threads_fail() {
+    let mut dev = Device::guess(&host());
+    dev.knobs.parse("argmax:chunk_threads=96").unwrap();
+    let g = top_k_graph(4, 4096, 4, false);
+    let _ = lower(&g, 0, &[(Rows, 4), (Context, 4096)], &dev);
 }

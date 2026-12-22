@@ -1,4 +1,5 @@
 //! Knob, bounds, and live CUDA parity tests for `fast_delta`.
+mod hardware;
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
@@ -157,10 +158,8 @@ fn bf_dev(arch: &str, smem: usize) -> Device {
 #[test]
 fn fast_delta_wy_knob() {
     let src = include_str!("../src/fast_delta.cu");
-    assert_eq!(
-        tessera_kernel_registry::module::bare_bounds(src, Backend::Cuda),
-        0
-    );
+    assert_eq!(tessera_lower::module::bare_bounds(src, Backend::Cuda), 0);
+    assert!(src.contains("L2::evict_last") && src.contains("FAST_DELTA_REC_STATE"));
     assert!(tessera_lower::knob_faults().is_empty());
 
     let g = delta_graph(2, [4, 2, 128, 128], 1, DType::F32, false);
@@ -200,11 +199,16 @@ fn fast_delta_wy_knob() {
         assert_ne!(st.kernel.load_key(), d0.kernel.load_key());
     }
     let gs = ragged_delta(2, [8, 4, 128, 128], 128);
-    common::assert_bad_knobs(&dev, &["fast_delta_rows:scalar_wy=2"]);
-    let (on, pon) = (
-        with_knob(&dev, "scalar_wy=1"),
-        low(&gs, 64, &with_knob(&dev, "scalar_wy=1")),
+    common::assert_bad_knobs(
+        &dev,
+        &[
+            "fast_delta_rows:scalar_wy=2",
+            "fast_delta_rows:prep_stream=2",
+            "fast_delta_rows:rec_state_stream=2",
+            "fast_delta_rows:rec_u_stream=2",
+        ],
     );
+    let pon = low(&gs, 64, &dev);
     let pa = &step_of(&pon, "fast_delta_prep")
         .kernel
         .launches(step_of(&pon, "fast_delta_prep"))[0]
@@ -213,16 +217,39 @@ fn fast_delta_wy_knob() {
         (&pa[pa.len() - 3], &pa[pa.len() - 2]),
         (&Arg::count(1), &Arg::count(0))
     );
+    let d90 = bf_dev("sm_90", 96);
     assert!(
         common::has_step(&pon, "fast_delta_rec")
-            && !common::has_step(&low(&gs, 64, &dev), "fast_delta_prep")
-            && !common::has_step(&low(&gs, 4, &on), "fast_delta_rows")
+            && !common::has_step(&low(&gs, 64, &d90), "fast_delta_prep")
+            && !common::has_step(&low(&gs, 4, &dev), "fast_delta_rows")
+            && !common::has_step(
+                &low(&gs, 64, &with_knob(&dev, "scalar_wy=0")),
+                "fast_delta_prep"
+            )
     );
     let d120 = bf_dev("sm_120", 96);
     let off = with_knob(&d120, "scalar_wy=0");
     assert!(
         common::has_step(&low(&gs, 64, &d120), "fast_delta_prep")
             && !common::has_step(&low(&gs, 64, &off), "fast_delta_prep")
+    );
+    let gs1k = ragged_delta(2, [8, 4, 128, 128], 1024);
+    let p_st = step_of(&low(&gs1k, 1024, &dev), "fast_delta_prep").clone();
+    let p_120 = low(&gs, 64, &d120);
+    let p_off = low(
+        &g,
+        64,
+        &with_knob(&dev, "rec_state_stream=0;rec_u_stream=0"),
+    );
+    assert!(
+        src_of(step_of(&p0, "fast_delta_prep")).starts_with("#define FAST_DELTA_PREP_STREAM 1\n")
+            && !src_of(step_of(&p_120, "fast_delta_prep"))
+                .starts_with("#define FAST_DELTA_PREP_STREAM")
+            && src_of(&p_st).starts_with("#define FAST_DELTA_PREP_STREAM 1\n")
+            && src_of(step_of(&p0, "fast_delta_rec")).contains("#define FAST_DELTA_REC_STATE 1\n")
+            && src_of(step_of(&p0, "fast_delta_rec")).contains("#define FAST_DELTA_U_STREAM 1\n")
+            && !src_of(step_of(&p_120, "fast_delta_rec")).contains("#define FAST_DELTA_REC_STATE")
+            && !src_of(step_of(&p_off, "fast_delta_rec")).contains("#define FAST_DELTA_U_STREAM")
     );
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));
     assert!(!common::has_step(&low(&g, 4, &sm75), "fast_delta_rows"));
@@ -257,7 +284,7 @@ fn fast_delta_wy_knob() {
     let lim = (1e-4, 0.999999);
     let cuda = runs()
         .into_iter()
-        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda));
+        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda) && hardware::visible(s));
     for s in cuda {
         let mut cdev = Device::guess(&s).with_compute(Compute::Bf16);
         cdev.knobs
@@ -455,7 +482,7 @@ fn fast_delta_wy_parity() {
     let low = |g: &Graph, n: usize, d: &Device| lower(g, 0, &[(Rows, n as u64)], d).unwrap();
     for s in runs()
         .into_iter()
-        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda))
+        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda) && hardware::visible(s))
     {
         // Runs `p` once and checks it against the interpreter.
         let par = |p: Plan, g: &Graph, x: &[Tensor], r: &[Tensor], lbl: &str| {
@@ -541,10 +568,11 @@ fn fast_delta_multislot_selection() {
         for rows in [1u64, 4, 8, 12, 16, 32, 64] {
             let p = lower(&g, 0, &[(Rows, rows)], &dev).expect("lower");
             let ks: Vec<_> = p.steps.iter().map(|x| x.kernel.name()).collect();
-            let ok = ks
-                .iter()
-                .any(|n| n.starts_with("fast_delta_") || *n == "cuda_delta_dec_fast")
-                && !ks.contains(&"delta_rows");
+            let ok = ks.iter().any(|n| {
+                n.starts_with("fast_delta_")
+                    || *n == "cuda_delta_dec_fast"
+                    || n.starts_with("cuda_delta_tree_wy")
+            }) && !ks.contains(&"delta_rows");
             assert!(ok, "s={s} h={h} {dt:?} rows={rows}: got {ks:?}");
         }
     }

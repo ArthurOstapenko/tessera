@@ -7,15 +7,16 @@ publish.workspace = true
 description = "CUDA fused DFlash bridge, refine, and selector kernels"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-composites = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run = { workspace = true }

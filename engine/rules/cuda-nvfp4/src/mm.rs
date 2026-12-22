@@ -29,7 +29,7 @@ tessera_device::device_module!(
 
 // Off by default: a recipe turns it on with `enable=1`.
 tessera_lower::knob_table! {
-    kernel "cuda_nvfp4_mm" as MmTune;
+    kernel "cuda_nvfp4_tiled" as MmTune;
     stages = 3, knob 2..=3;
     group = 8, knob 1..=64;
     enable = 0, knob 0..=1;
@@ -74,7 +74,7 @@ pub(crate) const fn smem(cfg: MmCfg) -> usize {
 /// NVFP4 weights against quantized activation rows.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_nvfp4_mm",
+    name = "cuda_nvfp4_tiled",
     sizes = [self.m, self.n, self.k],
     work = (self.m as f64) * (self.n as f64) * (self.k as f64),
     accepts = mm_accepts,
@@ -102,7 +102,7 @@ pub(crate) struct CudaNvfp4Mm {
 
 fn mm_kernel_source(k: &CudaNvfp4Mm) -> Source {
     mm_text_with(
-        "cuda_nvfp4_mm",
+        "cuda_nvfp4_tiled",
         io_defs(k.cfg.defs(), false, k.y_bf16, false),
     )
 }
@@ -204,4 +204,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     plain_site(tree, at).map(|s| s.quantized(tree))
 }
 
-tessera_device::cuda_rule!("cuda_nvfp4_mm", propose);
+tessera_device::cuda_rule!("cuda_nvfp4_tiled", propose);

@@ -1,12 +1,15 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
-use crate::trellis_metal::{GUESS, TrellisTune, fixed, group_draft, grouped_accepts, grouped_load};
-use crate::trellis_picked_sk::MetalTurnIn;
+use crate::dense::{MetalTurnIn, TrellisTune};
+use crate::trellis_metal::{
+    GUESS, ScaleForm, fixed, group_draft, grouped_accepts, grouped_load, lut_smem,
+    picked_scale_args,
+};
 use tessera_graph::Order;
-use tessera_kernel_registry::names;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::names;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
 
@@ -22,12 +25,72 @@ const SOURCE: &str = concat!(
 pub(crate) const ROWS: usize = 64;
 /// Group memory for dense tensor-op prefill (weights/output union only).
 pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
-/// Group memory: shared weights/output union plus row ids.
-const SMEM: usize = DENSE_SMEM + ROWS * 4;
 
 pub(crate) const TX_THREADS: usize = THREADS;
-/// Tensor-op entries for books 0 to 4.
-const TX_ENTRIES: [&str; 5] = book_row!("picktx");
+/// Tensor-op picked entries by tile height and book.
+const TX_ENTRIES: [[&str; 5]; 3] = [
+    book_row!("picktx16"),
+    book_row!("picktx32"),
+    book_row!("picktx"),
+];
+
+macro_rules! fixed_tx_row {
+    ($book:literal, $k:literal) => {
+        [
+            concat!("tm_picktx16_", $book, "_", $k, "_t"),
+            concat!("tm_picktx32_", $book, "_", $k, "_t"),
+            concat!("tm_picktx_", $book, "_", $k, "_t"),
+        ]
+    };
+}
+
+fn tx_fixed_entry(bm: usize, book: u32, bits: u32) -> Option<&'static str> {
+    if book == 1 && bm != ROWS {
+        return None;
+    }
+    const SET: &[(u32, u32, [&str; 3])] = &[
+        (1, 4, fixed_tx_row!("mul1", "k2")),
+        (1, 6, fixed_tx_row!("mul1", "k3")),
+        (1, 8, fixed_tx_row!("mul1", "k4")),
+        (3, 4, fixed_tx_row!("pmul1xf16", "k2")),
+        (3, 6, fixed_tx_row!("pmul1xf16", "k3")),
+        (3, 8, fixed_tx_row!("pmul1xf16", "k4")),
+    ];
+    let tier = match bm {
+        16 => 0,
+        32 => 1,
+        64 => 2,
+        _ => return None,
+    };
+    SET.iter()
+        .find(|&&(b, k, _)| b == book && k == bits)
+        .map(|s| s.2[tier])
+}
+
+fn tx_entry(bm: usize, book: u32, bits: u32) -> &'static str {
+    if let Some(entry) = tx_fixed_entry(bm, book, bits) {
+        return entry;
+    }
+    let tier = match bm {
+        16 => 0,
+        32 => 1,
+        64 => 2,
+        _ => panic!("unsupported tx bm {bm}"),
+    };
+    TX_ENTRIES[tier][book as usize]
+}
+
+/// Picked tile height (`16`, `32`, or `64`) from per-expert occupancy.
+pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize) -> usize {
+    let per = |n: usize| count.saturating_mul(n);
+    if rows > per(bm64) {
+        ROWS
+    } else if rows > per(bm32) {
+        32
+    } else {
+        16
+    }
+}
 
 /// Dense tensor-op tile rows, or 0 when off.
 pub(crate) fn dense_tx_bm(m: usize, n: usize, tune: TrellisTune<'_>, a8: u32) -> usize {
@@ -52,7 +115,30 @@ pub(crate) fn a8_text() -> &'static str {
     TEXT.get_or_init(|| [SOURCE, tessera_metal_trellis_a8::A8_METAL].join("\n"))
 }
 
-pub(crate) fn dense_source(book: u32, bm: usize, a8: u32) -> Source {
+macro_rules! fixed_dense_row {
+    ($book:literal, $k:literal) => {
+        [
+            concat!("tm_densetx16_", $book, "_", $k),
+            concat!("tm_densetx32_", $book, "_", $k),
+            concat!("tm_densetx_", $book, "_", $k),
+        ]
+    };
+}
+
+fn dense_fixed_entry(book: u32, bits: u32, row: usize) -> Option<&'static str> {
+    const SET: &[(u32, u32, [&str; 3])] = &[
+        (5, 12, fixed_dense_row!("mul1f16", "k6")),
+        (2, 8, fixed_dense_row!("pmcgx", "k4")),
+        (3, 4, fixed_dense_row!("pmul1xf16", "k2")),
+        (3, 6, fixed_dense_row!("pmul1xf16", "k3")),
+        (3, 8, fixed_dense_row!("pmul1xf16", "k4")),
+    ];
+    SET.iter()
+        .find(|&&(b, k, _)| b == book && k == bits)
+        .map(|s| s.2[row])
+}
+
+pub(crate) fn dense_source(book: u32, bits: u32, bm: usize, a8: u32) -> Source {
     const SET: [[&str; 6]; 3] = [
         names!(["tm_densetx16_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
         names!(["tm_densetx32_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
@@ -66,7 +152,13 @@ pub(crate) fn dense_source(book: u32, bm: usize, a8: u32) -> Source {
         32 => 1,
         _ => 2,
     };
-    source(SET[row][(book as usize).min(5)])
+    if let Some(entry) = dense_fixed_entry(book, bits, row) {
+        return source(entry);
+    }
+    let Some(&entry) = SET[row].get(book as usize) else {
+        panic!("no dense tensor-op entry for trellis book {book}");
+    };
+    source(entry)
 }
 
 fn source(entry: &'static str) -> Source {
@@ -80,13 +172,14 @@ fn source(entry: &'static str) -> Source {
     sizes = [self.rows, self.k, self.count, self.repeat, self.bm],
     work = self.rows * self.k,
     guess = GUESS,
-    accepts = form.name() == "f32",
-    emits = crate::f32_only,
+    accepts = turn_accepts,
+    emits = tessera_linear::f32_only,
     needs = Needs::metal(THREADS, 0),
     order = Order::PerConfig,
     source = fixed("tm_pick_turn_x"),
     launches = turn_launches,
     load = turn_load,
+    shared,
 )]
 struct PickTurn {
     rows: usize,
@@ -95,6 +188,15 @@ struct PickTurn {
     repeat: usize,
     bm: usize,
     su_first: usize,
+    su: ScaleForm,
+}
+
+fn turn_accepts(t: &PickTurn, input: usize, form: &dyn Stored) -> bool {
+    if input == 2 {
+        t.su.matches(form)
+    } else {
+        form.name() == "f32"
+    }
 }
 
 fn turn_load(t: &PickTurn, _: usize) -> Option<Load> {
@@ -106,7 +208,7 @@ fn turn_load(t: &PickTurn, _: usize) -> Option<Load> {
         reads: vec![
             (4 * (t.rows / t.repeat) * t.k) as f64,
             (4 * (1 + 3 * tiles + t.rows)) as f64,
-            (4 * t.count * t.k) as f64,
+            t.su.bytes(t.count * t.k),
         ],
         written: (2 * tiles * t.bm * t.k) as f64,
         flight: 512.0,
@@ -125,6 +227,8 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     for c in [t.rows, t.k, t.count, t.repeat, t.bm] {
         args.push(Arg::count(c));
     }
+    let su = t.su.code();
+    args.push(Arg::value(&su));
     let shape = Shape::grid((t.k / BLOCK, tiles), THREADS);
     vec![Launch { args, shape }]
 }
@@ -166,7 +270,7 @@ pub(crate) fn tx_rows(turn_in: MetalTurnIn, reads: Vec<Read>, a8: u32) -> Draft 
 }
 
 /// Hoisted rotation draft for grouped prefill tiles of height `bm`.
-pub(crate) fn pick_turn_draft(site: Coded, reads: &[Read], bm: usize) -> Draft {
+pub(crate) fn pick_turn_draft(site: Coded, su: ScaleForm, reads: &[Read], bm: usize) -> Draft {
     let tiles = max_tiles(site.rows, site.count, bm);
     let turn = PickTurn {
         rows: site.rows,
@@ -175,6 +279,7 @@ pub(crate) fn pick_turn_draft(site: Coded, reads: &[Read], bm: usize) -> Draft {
         repeat: site.repeat,
         bm,
         su_first: site.su_first,
+        su,
     };
     // Rotated rows: two halves to each f32 element.
     Draft::new(
@@ -194,15 +299,16 @@ pub(crate) fn pick_turn_draft(site: Coded, reads: &[Read], bm: usize) -> Draft {
         self.site.n,
         self.site.k,
         self.site.count,
-        self.site.post as usize + 1
+        self.site.post as usize + 1,
+        self.bm
     ],
     work = self.site.rows * self.site.n * self.site.k,
     guess = GUESS,
     accepts = tx_accepts,
-    emits = crate::f32_only,
-    needs = tx_needs(),
+    emits = tessera_linear::f32_only,
+    needs = tx_needs(self.bm, self.book),
     order = Order::PerConfig,
-    source = source(TX_ENTRIES[self.book as usize]),
+    source = source(tx_entry(self.bm, self.book, self.bits)),
     launches = tx_launches,
     load = tx_load,
 )]
@@ -210,24 +316,27 @@ struct PickedTrellisTx {
     site: Coded,
     bits: u32,
     book: u32,
+    bm: usize,
+    scales: [ScaleForm; 2],
     /// The read holding the rotated rows.
     turned_at: usize,
 }
 
 fn tx_accepts(p: &PickedTrellisTx, input: usize, form: &dyn Stored) -> bool {
-    grouped_accepts(&p.site, Some(p.turned_at), input, form)
+    grouped_accepts(&p.site, p.scales, Some(p.turned_at), input, form)
 }
 
-fn tx_needs() -> Needs {
+fn tx_needs(bm: usize, book: u32) -> Needs {
+    let lut = lut_smem(book);
     Needs {
         tensor_ops: true,
-        ..Needs::metal(THREADS, SMEM)
+        ..Needs::metal(THREADS, DENSE_SMEM + bm * 4 + lut)
     }
 }
 
 fn tx_load(p: &PickedTrellisTx, _: usize) -> Option<Load> {
-    let mut load = grouped_load(&p.site, ROWS, true);
-    load.trip.tensor_flops = mma_flops(&p.site, ROWS, ROWS, &load);
+    let mut load = grouped_load(&p.site, p.scales, p.bm, true);
+    load.trip.tensor_flops = mma_flops(&p.site, p.bm, 16, &load);
     Some(load)
 }
 
@@ -242,8 +351,8 @@ pub(crate) fn mma_flops(s: &Coded, bm: usize, step: usize, load: &Load) -> f64 {
 }
 
 fn tx_launches(p: &PickedTrellisTx, step: &Step) -> Vec<Launch> {
-    let tiles = max_tiles(p.site.rows, p.site.count, ROWS);
-    let mut args = p.site.args(step, p.bits, p.book);
+    let tiles = max_tiles(p.site.rows, p.site.count, p.bm);
+    let mut args = picked_scale_args(&p.site, p.scales, step, p.bits, p.book);
     args.push(Arg::value(&p.site.cap));
     args.push(step.read(p.turned_at));
     let shape = Shape::grid((p.site.n / BLOCK, tiles), THREADS);
@@ -251,12 +360,18 @@ fn tx_launches(p: &PickedTrellisTx, step: &Step) -> Vec<Launch> {
 }
 
 /// The tensor-op way: grouping, one rotation, then the multiply.
-pub(crate) fn tensor_way(site: Coded, reads: &[Read], (bits, book): (u32, u32)) -> Vec<Draft> {
+pub(crate) fn tensor_way(
+    site: Coded,
+    scales: [ScaleForm; 2],
+    reads: &[Read],
+    (bits, book): (u32, u32),
+    bm: usize,
+) -> Vec<Draft> {
     // Tensor offsets within a tile are 32-bit signed.
-    if i32::try_from(ROWS * site.k).is_err() {
+    if i32::try_from(bm * site.k).is_err() {
         return Vec::new();
     }
-    let group = group_draft(site.rows, site.count, site.first, ROWS, reads[2]);
+    let group = group_draft(site.rows, site.count, site.first, bm, reads[2]);
     let mut tx_reads = reads.to_vec();
     tx_reads[2] = Read::Draft(0);
     tx_reads.push(Read::Draft(1));
@@ -264,11 +379,13 @@ pub(crate) fn tensor_way(site: Coded, reads: &[Read], (bits, book): (u32, u32)) 
         site,
         bits,
         book,
+        bm,
+        scales,
         turned_at: tx_reads.len() - 1,
     };
     vec![
         group.choice(1),
-        pick_turn_draft(site, reads, ROWS).choice(1),
+        pick_turn_draft(site, scales[0], reads, bm).choice(1),
         Draft::new(tx, tx_reads, site.rows * site.n).choice(1),
     ]
 }

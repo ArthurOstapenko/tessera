@@ -141,7 +141,7 @@ impl Chat for Mock {
             .collect())
     }
 }
-struct Answers(std::sync::mpsc::Sender<(Vec<u32>, Sink)>, bool);
+pub(crate) struct Answers(pub std::sync::mpsc::Sender<(Vec<u32>, Sink)>, pub bool);
 impl Generator for Answers {
     fn generate(&self, prompt: Vec<u32>, _: Params, sink: Sink) -> Result<(), Error> {
         self.0
@@ -179,7 +179,7 @@ fn start_ws(stub: Arc<Mock>, supplied: Option<Model>) -> TcpStream {
     assert!(head.starts_with(b"HTTP/1.1 101 "));
     s
 }
-fn model(stub: Arc<Mock>) -> Model {
+pub(crate) fn model(stub: Arc<Mock>) -> Model {
     let info = Info {
         name: "m".into(),
         context: 1024,
@@ -196,7 +196,7 @@ fn tok(id: u32, text: &str) -> Step {
         text: text.into(),
     }
 }
-fn done_step(text: &str) -> Step {
+pub(crate) fn done_step(text: &str) -> Step {
     Step::Done {
         text: text.into(),
         finish: Finish::Stop,
@@ -351,8 +351,8 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     let (tx2, r2) = std::sync::mpsc::channel();
     let mut lm = crate::realtime_test::model(stub.clone());
     lm.chat = Some(Arc::new(crate::prefill_test::Bytes));
-    lm.generator = Some(Arc::new(Answers(tx2, true)));
-    let mut ls = start_ws(stub, Some(lm));
+    lm.generator = Some(Arc::new(Answers(tx2.clone(), true)));
+    let mut ls = start_ws(stub.clone(), Some(lm));
     assert_eq!(read_json(&mut ls)["type"], "session.created");
     let spec = r#"{"type":"session.update","session":{"input_audio_format":"pcm16_16k","turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":0,"create_response":true}}}"#;
     assert_eq!(ask(&mut ls, spec)["type"], "session.updated");
@@ -367,6 +367,14 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     let end = until(&mut ls, &["response.done"]);
     assert!(end.iter().all(|e| e["type"] != "error"));
     assert_eq!(end.last().unwrap()["response"]["status"], "completed");
+    let mut cm = crate::realtime_test::model(stub.clone());
+    cm.info.name = "q-live".into();
+    cm.stream_asr = Some(stub);
+    cm.generator = Some(Arc::new(Answers(tx2, false)));
+    let (cm, q) = (Arc::new(cm), "intent=transcription&model=mock_asr");
+    let (mut s, h) = handshake(q, move |r| route(&cm, r));
+    let m = read_json(&mut s)["session"]["input_audio_transcription"]["model"].clone();
+    assert!(h.starts_with(b"HTTP/1.1 101 ") && m == "mock_asr");
 }
 
 fn until(s: &mut TcpStream, stop: &[&str]) -> Vec<Value> {
@@ -410,7 +418,7 @@ fn find<'a>(evs: &'a [Value], ty: &str) -> &'a Value {
         .find(|e| e["type"] == ty)
         .unwrap_or_else(|| panic!("{ty} missing"))
 }
-fn prompt(ids: Vec<u32>) -> String {
+pub(crate) fn prompt(ids: Vec<u32>) -> String {
     ids.into_iter().map(|c| c as u8 as char).collect()
 }
 

@@ -28,10 +28,17 @@ fn distinct_row_entries() {
         n: 128,
         k: 512,
         rows_cap: 4,
+        pre_rotated: false,
         form,
     };
     let three = Turned { m: 3, ..one };
+    let pre = Turned {
+        pre_rotated: true,
+        ..one
+    };
     assert_ne!(entry(&one), entry(&three));
+    assert_ne!(entry(&one), entry(&pre));
+    assert!(entry(&pre).ends_with("_pr"));
 }
 
 #[test]

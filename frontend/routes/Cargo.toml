@@ -12,6 +12,7 @@ default = []
 testing = []
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-registry = { workspace = true }
 tessera-chat = { workspace = true }
@@ -25,3 +26,6 @@ tessera-realtime = { workspace = true }
 tessera-speech = { workspace = true }
 tessera-video = { workspace = true }
 tessera-tasks = { workspace = true }
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

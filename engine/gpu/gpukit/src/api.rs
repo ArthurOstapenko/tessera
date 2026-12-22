@@ -127,7 +127,7 @@ pub struct ContextConfig {
 /// One backend's driver calls.
 pub trait Api: Sync + Sized + 'static {
     /// Device state beyond the shared parts.
-    type Own;
+    type Own: Send + Sync;
 
     const BACKEND: Backend;
 
@@ -215,6 +215,10 @@ pub trait Api: Sync + Sized + 'static {
     fn alloc(&self, size: usize) -> Result<u64, Error>;
     fn alloc_kept(&self, _own: &Self::Own, _device: c_int, size: usize) -> Result<u64, Error> {
         self.alloc(size)
+    }
+    /// Carveout bytes backing the allocation at `ptr`, or zero.
+    fn attic_bytes(&self, _own: &Self::Own, _ptr: u64) -> u64 {
+        0
     }
     fn on_alloc(&self, _own: &Self::Own, _ptr: u64, _size: usize) {}
     fn on_pin(&self, _own: &Self::Own, _host: u64, _dev: u64, _size: usize) {}
@@ -387,6 +391,8 @@ struct Inner<A: Api> {
     queued: AtomicU64,
     /// Highest queued ticket known complete after `synchronize()`.
     finished: AtomicU64,
+    /// Failed stream drains observed on this context.
+    drain_failures: AtomicU64,
 }
 
 // The driver is thread-safe. Calls set the device first.
@@ -444,6 +450,7 @@ impl<A: Api> Context<A> {
             gate: Mutex::new(None),
             queued: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            drain_failures: AtomicU64::new(0),
         }))
     }
 
@@ -503,24 +510,6 @@ impl<A: Api> Context<A> {
         if A::capturing().with(Cell::get).is_null() && api.has_retired_pins(&self.0.own) {
             api.drain_pins(&self.0.own, &self.lane_handles());
         }
-    }
-
-    /// Waits for the default stream and active lane streams.
-    pub fn synchronize(&self) -> Result<(), Error> {
-        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
-        self.locked(|a| {
-            a.synchronize()?;
-            let extra = self.lane_handles();
-            for &s in &extra {
-                a.wait(s as Handle)?;
-            }
-            if A::capturing().with(Cell::get).is_null() && a.has_retired_pins(&self.0.own) {
-                a.drain_pins(&self.0.own, &extra);
-            }
-            Ok(())
-        })?;
-        self.0.finished.fetch_max(target, Ordering::Release);
-        Ok(())
     }
 
     fn stream_of(&self, api: &A, lane: u8) -> Result<Handle, Error> {
@@ -813,7 +802,12 @@ impl<A: Api> Context<A> {
         if shared <= kernel.shared.load(Ordering::Relaxed) {
             return Ok(());
         }
-        api.allow_shared(kernel.raw, shared, kernel._module.wide.is_some())?;
+        let opt_in = api
+            .stats(kernel.raw)
+            .is_none_or(|s| needs_opt_in(s.shared_bytes, shared));
+        if opt_in {
+            api.allow_shared(kernel.raw, shared, kernel._module.wide.is_some())?;
+        }
         kernel.shared.store(shared, Ordering::Relaxed);
         Ok(())
     }
@@ -938,13 +932,18 @@ impl<A: Api> Module<A> {
             _module: Arc::clone(self),
             raw,
             name: Arc::from(name),
-            shared: Arc::new(AtomicU32::new(DEFAULT_SHARED)),
+            shared: Arc::new(AtomicU32::new(0)),
         })
     }
 }
 
 /// Dynamic shared memory available before opt-in.
 const DEFAULT_SHARED: u32 = 48 * 1024;
+
+/// Whether static plus dynamic shared memory needs the opt-in call.
+pub(crate) fn needs_opt_in(static_bytes: u32, dynamic_bytes: u32) -> bool {
+    static_bytes.saturating_add(dynamic_bytes) > DEFAULT_SHARED
+}
 
 // Thread-safe for the same reason as `Inner`.
 unsafe impl<A: Api> Send for Module<A> {}

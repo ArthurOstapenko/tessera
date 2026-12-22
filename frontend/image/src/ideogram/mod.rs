@@ -115,7 +115,7 @@ const FUSED: [&str; 11] = [
     "cuda_group_norm:enable",
     "cuda_mm_mxfp8_128_multi:fused_readers",
     "cuda_nvfp4_dual:enable",
-    "cuda_nvfp4_mm:enable",
+    "cuda_nvfp4_tiled:enable",
     "cuda_qkv_norm_mrope:enable",
     "cuda_swiglu_mxfp8:enable",
     "fast_mm_mxfp8_mx8:tile_rereads",
@@ -124,6 +124,12 @@ const FUSED: [&str; 11] = [
 
 /// Knobs every Ideogram engine sets to 0, as PyTorch computes.
 const AS_REFERENCE: [&str; 1] = ["rope:reduce"];
+
+/// Shared kernels that the fused ones replace.
+const REPLACED: [&str; 1] = ["cuda_mm_mxfp8_prefill:swiglu_prep"];
+
+/// Split-K groups of the AdaLN matmuls behind the measured PSNR.
+const ADALN_GROUPS: (&str, u64) = ("fast_mm_bf16:target_groups", 320);
 
 /// Fused norms that lower MXFP8 PSNR against the PyTorch reference.
 const BARRED: [&str; 5] = [
@@ -145,9 +151,10 @@ pub(crate) fn fused_knobs(user: &Knobs) -> Result<Knobs, String> {
     for spot in FUSED {
         on.set(spot, 1)?;
     }
-    for spot in AS_REFERENCE {
+    for spot in AS_REFERENCE.into_iter().chain(REPLACED) {
         on.set(spot, 0)?;
     }
+    on.set(ADALN_GROUPS.0, ADALN_GROUPS.1)?;
     Ok(on.then(user))
 }
 

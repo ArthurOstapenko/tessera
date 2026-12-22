@@ -265,7 +265,7 @@ TESSERA_FN void nv4m_run(const u8* __restrict__ xq, const u8* __restrict__ w, co
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(NV4M_THREADS, NV4M_MINB) void cuda_nvfp4_mm(
+extern "C" __global__ __launch_bounds__(NV4M_THREADS, NV4M_MINB) void cuda_nvfp4_tiled(
     const float* __restrict__ xq, const u8* __restrict__ w, mma::y_t* __restrict__ y, u32 m, u32 n, u32 k) {
 #if NV4_LIVE
     nv4m_run<NV4M_STAGES, false>(reinterpret_cast<const u8*>(xq), w, w, y, m, n, k);

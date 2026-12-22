@@ -20,7 +20,10 @@ const ATTN_LOCAL: &[(&str, &str)] = &[
     ("attend_mx8_64.cuh", ATTN_MX8_64_CUH),
 ];
 const THREADS: usize = 256;
+const MERGE_THREADS: usize = 128;
+const THREADS_W16: usize = 512;
 const SMEM_MX8_64: usize = 71 * 1024;
+const SMEM_MX8_64_W16: usize = 92 * 1024;
 const WIDTH: usize = 512;
 const STRIDE: usize = WIDTH + 4;
 
@@ -33,11 +36,13 @@ tessera_lower::knob_table! {
     split_cap = 48, chip "sm_121";
     split_wave, knob 1..=512, unset;
     split_wave = 192, chip "sm_121";
+    hg64_split_wave, knob 1..=512, unset;
     split_min_keys = 64, knob 16..=256;
     split_min_keys = 40, chip "sm_121";
     tc_min_rows = 4, knob 1..=256;
     mx8 = 1, knob 0..=1;
-    hg64 = 0, knob 0..=1;
+    hg64 = 0, knob 0..=2;
+    fuse_rope = 0, knob 0..=1;
 }
 
 fn da_source(entry: &'static str) -> Source {
@@ -48,13 +53,16 @@ fn da_source(entry: &'static str) -> Source {
     }
 }
 
-fn da_entry(mode: u8) -> &'static str {
-    match mode {
-        0 => "tessera_ds41_da_dec512",
-        1 => "tessera_ds41_da_tc512",
-        3 => "tessera_ds41_da_mx8n",
-        4 => "tessera_ds41_da_mx8f",
-        5 => "tessera_ds41_da_mx8n64",
+fn da_entry(mode: u8, out_mx8: bool) -> &'static str {
+    match (mode, out_mx8) {
+        (0, _) => "tessera_ds41_da_dec512",
+        (1, _) => "tessera_ds41_da_tc512",
+        (3, _) => "tessera_ds41_da_mx8n",
+        (4, _) => "tessera_ds41_da_mx8f",
+        (5, false) => "tessera_ds41_da_mx8n64",
+        (5, true) => "tessera_ds41_da_mx8n64_mx8",
+        (6, false) => "tessera_ds41_da_mx8n64_w16",
+        (6, true) => "tessera_ds41_da_mx8n64_w16_mx8",
         _ => "tessera_ds41_da_gen",
     }
 }
@@ -68,10 +76,10 @@ fn da_entry(mode: u8) -> &'static str {
     emits = da_emits,
     needs = da_needs(self),
     order = Order::PerConfig,
-    source = da_source(da_entry(self.mode)),
+    source = da_source(da_entry(self.mode, self.out_mx8)),
     launches = da_launches,
     load = da_load,
-    load_key = load_key(((self.seqs, self.total_rows, self.heads, self.splits, self.mode, self.window, self.ratio, self.id_stride, self.topk, self.dim, self.cd), (self.swa_mode, self.swa_stride, self.comp_ctx, self.ragged, self.packed_ids, self.has_dep, self.swa_sparse, self.comp_sparse), (self.swa_kept.name(), self.comp_kept.name(), self.q_bf16, self.swa_fmt, self.comp_fmt, self.out_bf16))),
+    load_key = load_key(((self.seqs, self.total_rows, self.heads, self.splits, self.mode, self.window, self.ratio, self.id_stride, self.topk, self.dim, self.cd), (self.swa_mode, self.swa_stride, self.comp_ctx, self.ragged, self.packed_ids, self.has_dep, self.swa_sparse, self.comp_sparse), (self.swa_kept.name(), self.comp_kept.name(), self.q_bf16, self.swa_fmt, self.comp_fmt, self.out_bf16, self.out_mx8, self.rope_flags))),
     unproven,
 )]
 struct Ds41DaStep {
@@ -102,40 +110,48 @@ struct Ds41DaStep {
     swa_fmt: u8,
     comp_fmt: u8,
     out_bf16: bool,
+    out_mx8: bool,
+    rope_flags: u8,
+    rope_cos_off: usize,
 }
 
 fn da_needs(k: &Ds41DaStep) -> Needs {
-    let (smem, dyn_smem) = match k.mode {
-        0 => (17 * 1024, 0),
-        1 => (26 * 1024, 0),
-        3 => (45 * 1024, 0),
-        4 => (43 * 1024, 0),
-        5 => (0, SMEM_MX8_64),
-        _ => (64, 0),
+    let (smem, dyn_smem, thr) = match k.mode {
+        0 => (17 * 1024, 0, THREADS),
+        1 => (26 * 1024, 0, THREADS),
+        3 => (45 * 1024, 0, THREADS),
+        4 => (43 * 1024, 0, THREADS),
+        5 => (0, SMEM_MX8_64, THREADS),
+        6 => (0, SMEM_MX8_64_W16, THREADS_W16),
+        _ => (64, 0, THREADS),
     };
     Needs {
         fp16_tile: k.mode == 1,
-        mxfp8_tile: matches!(k.mode, 3..=5),
+        mxfp8_tile: matches!(k.mode, 3..=6),
         dynamic_shared: dyn_smem,
-        ..needs(Backend::Cuda, smem, THREADS)
+        ..needs(Backend::Cuda, smem, thr)
     }
 }
 
 fn da_accepts(k: &Ds41DaStep, input: usize, form: &dyn Stored) -> bool {
+    let dep_i = 5 + 2 * usize::from(k.ragged);
+    let cos_i = dep_i + usize::from(k.has_dep);
     match input {
         0 => io_match(k.q_bf16, form),
         1 => fmt_code(form.name()) == Some(k.swa_fmt),
         2 => fmt_code(form.name()) == Some(k.comp_fmt),
         3 => form.name() == "u32",
         4 => form.name() == "f32",
-        5 | 6 => k.ragged && form.name() == "u32",
-        7 => k.has_dep && plain_io(form),
+        5 | 6 if k.ragged => form.name() == "u32",
+        i if k.has_dep && i == dep_i => plain_io(form),
+        i if k.rope_flags != 0 && i == cos_i => io_match((k.rope_flags & 4) != 0, form),
+        i if k.rope_flags != 0 && i == cos_i + 1 => io_match((k.rope_flags & 8) != 0, form),
         _ => false,
     }
 }
 
 fn da_emits(k: &Ds41DaStep, form: &dyn Stored) -> bool {
-    if k.splits > 1 {
+    if k.out_mx8 || k.splits > 1 {
         form.name() == "f32"
     } else {
         io_match(k.out_bf16, form)
@@ -175,10 +191,10 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
     let blocks = match k.mode {
         0 => rows * k.splits,
         1 | 3 | 4 => rows * (k.heads / 16) * k.splits,
-        5 => rows * (k.heads / 64) * k.splits,
+        5 | 6 => rows * (k.heads / 64) * k.splits,
         _ => rows * k.heads,
     };
-    let args = vec![
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
@@ -217,9 +233,24 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
             usize::from(k.out_bf16)
         }),
     ];
+    if matches!(k.mode, 5 | 6) {
+        let cos_i = 5 + 2 * usize::from(k.ragged) + usize::from(k.has_dep);
+        let (cos_arg, sin_arg) = if k.rope_flags != 0 {
+            (step.read(cos_i), step.read(cos_i + 1))
+        } else {
+            (step.read(0), step.read(0))
+        };
+        args.extend([
+            cos_arg,
+            sin_arg,
+            Arg::count(k.rope_flags as usize),
+            Arg::count(k.rope_cos_off),
+        ]);
+    }
+    let thr = if k.mode == 6 { THREADS_W16 } else { THREADS };
     vec![Launch {
         args,
-        shape: Shape::grid((blocks.max(1), 1), THREADS),
+        shape: Shape::grid((blocks.max(1), 1), thr),
     }]
 }
 
@@ -244,7 +275,7 @@ fn da_load(k: &Ds41DaStep, _: usize) -> Option<Load> {
         trips: keys,
         trip: Ops::default(),
         reads: vec![bytes],
-        written: rows * k.heads as f64 * k.dim as f64 * 2.0,
+        written: rows * k.heads as f64 * if k.out_mx8 { 528.0 } else { k.dim as f64 * 2.0 },
         ..Default::default()
     })
 }
@@ -256,7 +287,7 @@ fn da_load(k: &Ds41DaStep, _: usize) -> Option<Load> {
     work = self.lists.most() * self.splits * WIDTH,
     accepts = m_accepts,
     emits = m_emits,
-    needs = needs(Backend::Cuda, 0, THREADS),
+    needs = needs(Backend::Cuda, 512, MERGE_THREADS),
     order = Order::PerConfig,
     source = da_source("tessera_ds41_da_merge"),
     launches = m_launches,
@@ -289,15 +320,15 @@ fn m_launches(k: &Ds41DaMerge, step: &Step) -> Vec<Launch> {
         Arg::count(k.splits),
         Arg::count(usize::from(k.out_bf16)),
     ];
-    let grid = Shape::grid((k.lists.most().max(1), 1), THREADS);
+    let grid = Shape::grid((k.lists.most().max(1), 1), MERGE_THREADS);
     vec![Launch { args, shape: grid }]
 }
 
 fn m_load(k: &Ds41DaMerge, _: usize) -> Option<Load> {
     let bytes = (k.lists.most() * k.splits * STRIDE * 4) as f64;
     Some(Load {
-        threads: k.lists.most().max(1) * THREADS,
-        group: THREADS,
+        threads: k.lists.most().max(1) * MERGE_THREADS,
+        group: MERGE_THREADS,
         trips: k.splits as f64,
         trip: Ops::default(),
         reads: vec![bytes],
@@ -306,7 +337,97 @@ fn m_load(k: &Ds41DaMerge, _: usize) -> Option<Load> {
     })
 }
 
+struct DaRopePlan {
+    q_read: Option<(T, bool)>,
+    cos: T,
+    sin: T,
+    rows: Extent,
+    heads: usize,
+    flags: u8,
+    cos_off: usize,
+    out_bf16: bool,
+}
+
 fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    build_da(tree, at, None, false)
+}
+
+fn match_da_rope(tree: &Tree, at: T) -> Option<(T, DaRopePlan)> {
+    let om = crate::rope_tail::match_rope_tail(tree, at)?;
+    if !om.inv || om.nope != 448 || om.half != 32 || !om.base_unshared {
+        return None;
+    }
+    let da_node = tree.node(om.x_t);
+    if !matches!(da_node.term, Term::Op(Op::DualAttend(_))) {
+        return None;
+    }
+    let tune = Ds41DaTune::at(&tree.knobs, plan_target(tree, om.rows.most().max(1)));
+    if tune.fuse_rope() == 0 {
+        return None;
+    }
+    let q_t = da_node.args[0];
+    let is_out = |t: T| tree.outputs.iter().any(|&(o, _)| o == t);
+    let q_m = (!is_out(q_t) && tree.readers_of(q_t).len() == 1)
+        .then(|| crate::rope_tail::match_rope_tail(tree, q_t))
+        .flatten()
+        .filter(|qm| {
+            !qm.inv
+                && qm.nope == 448
+                && qm.half == 32
+                && qm.cos == om.cos
+                && qm.sin == om.sin
+                && qm.cos_off == om.cos_off
+                && qm.c_bf16 == om.c_bf16
+                && qm.s_bf16 == om.s_bf16
+                && qm.rows == om.rows
+                && qm.heads == om.heads
+        });
+    let flags =
+        2u8 | u8::from(q_m.is_some()) | (u8::from(om.c_bf16) << 2) | (u8::from(om.s_bf16) << 3);
+    Some((
+        om.x_t,
+        DaRopePlan {
+            q_read: q_m.map(|qm| (qm.x_t, qm.x_bf16)),
+            cos: om.cos,
+            sin: om.sin,
+            rows: om.rows,
+            heads: om.heads,
+            flags,
+            cos_off: om.cos_off,
+            out_bf16: om.out_bf16,
+        },
+    ))
+}
+
+fn check_da_rope(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let (da_t, plan) = match_da_rope(tree, at)?;
+    build_da(tree, da_t, Some(plan), false)
+}
+
+/// Lowers unshared DualAttend directly to planar MXFP8.
+pub(crate) fn da_mx8_draft(tree: &Tree, at: T, rows: usize, total_k: usize) -> Option<Draft> {
+    if tree.outputs.iter().any(|&(o, _)| o == at) || tree.readers_of(at).len() != 1 {
+        return None;
+    }
+    let (da_t, rope) = match match_da_rope(tree, at) {
+        Some((t, p)) => (t, Some(p)),
+        None => (at, None),
+    };
+    let drafts = build_da(tree, da_t, rope, true)?.ok()?;
+    let draft = drafts.into_iter().next()?;
+    let sz = draft.kernel.sizes();
+    if sz[1] != rows || sz[2].checked_mul(sz[3]) != Some(total_k) || sz[3] != WIDTH || sz[4] != 1 {
+        return None;
+    }
+    Some(draft)
+}
+
+fn build_da(
+    tree: &Tree,
+    at: T,
+    rope: Option<DaRopePlan>,
+    out_mx8: bool,
+) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     let Term::Op(Op::DualAttend(cfg)) = &node.term else {
         return None;
@@ -318,14 +439,24 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         node.args[3],
         node.args[4],
     ];
-    if !plain_io(tree.node(q).form) {
-        return Some(Err("ds41 dual_attend q form unsupported".into()));
-    }
-    let q_bf16 = tree.node(q).form.name() == "bf16";
-    if !plain_io(node.form) {
-        return Some(Err("ds41 dual_attend out form unsupported".into()));
-    }
-    let out_bf16 = node.form.name() == "bf16";
+    let (q_read_t, q_bf16) = match rope.as_ref().and_then(|r| r.q_read) {
+        Some((qt, bf)) => (qt, bf),
+        None => {
+            if !plain_io(tree.node(q).form) {
+                return Some(Err("ds41 dual_attend q form unsupported".into()));
+            }
+            (q, tree.node(q).form.name() == "bf16")
+        }
+    };
+    let out_bf16 = match &rope {
+        Some(r) => r.out_bf16,
+        None => {
+            if !plain_io(node.form) {
+                return Some(Err("ds41 dual_attend out form unsupported".into()));
+            }
+            node.form.name() == "bf16"
+        }
+    };
     let id_stride = *tree.node(ids).shape.last()?;
     let topk = if cfg.topk > 0 {
         (cfg.topk as usize).min(id_stride)
@@ -448,7 +579,9 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let mode: u8 = if dim == WIDTH {
         if heads.is_multiple_of(16) && rows >= tune.tc_min_rows() {
             if sm120 && tune.mx8() != 0 && swa_fmt == 4 && comp_fmt == 4 {
-                if tune.hg64() != 0 && heads.is_multiple_of(64) {
+                if tune.hg64() >= 2 && heads.is_multiple_of(64) {
+                    6
+                } else if tune.hg64() != 0 && heads.is_multiple_of(64) {
                     5
                 } else {
                     3
@@ -467,24 +600,33 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let groups = match mode {
         0 => rows,
         1 | 3 | 4 => rows * (heads / 16),
-        5 => rows * (heads / 64),
+        5 | 6 => rows * (heads / 64),
         _ => rows * heads,
+    };
+    let wave = if matches!(mode, 5 | 6) {
+        tune.hg64_split_wave()
+            .or_else(|| tune.split_wave())
+            .unwrap_or(192)
+    } else {
+        tune.split_wave().unwrap_or(192)
     };
     let splits = if mode == 2 {
         1
     } else if let Some(s) = tune.splits() {
         s.max(1)
     } else {
-        wave_splits(
-            groups,
-            seen,
-            tune.split_wave().unwrap_or(192),
-            tune.split_cap(),
-            tune.split_min_keys(),
-        )
+        wave_splits(groups, seen, wave, tune.split_cap(), tune.split_min_keys())
     };
+    if let Some(r) = &rope
+        && (!matches!(mode, 5 | 6) || splits != 1 || r.rows != total_rows || r.heads != heads)
+    {
+        return None;
+    }
+    if out_mx8 && (!matches!(mode, 5 | 6) || splits != 1) {
+        return None;
+    }
     let mut reads = vec![
-        Read::Node(q),
+        Read::Node(q_read_t),
         Read::Node(swa),
         comp_read,
         Read::Node(ids),
@@ -497,6 +639,14 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(d) = dep {
         reads.push(d);
     }
+    let (rope_flags, rope_cos_off) = match &rope {
+        Some(r) => {
+            reads.push(Read::Node(r.cos));
+            reads.push(Read::Node(r.sin));
+            (r.flags, r.cos_off)
+        }
+        None => (0, 0),
+    };
     let packed_ids = is_sparse_index(tree, ids);
     let step = Ds41DaStep {
         mode,
@@ -526,10 +676,14 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         swa_fmt,
         comp_fmt,
         out_bf16,
+        out_mx8,
+        rope_flags,
+        rope_cos_off,
     };
     let lists = total_rows.most() * heads;
     if splits == 1 {
-        return Some(Ok(vec![Draft::new(step, reads, lists * dim)]));
+        let len = if out_mx8 { lists * 132 } else { lists * dim };
+        return Some(Ok(vec![Draft::new(step, reads, len)]));
     }
     let merge = Ds41DaMerge {
         lists: total_rows.times(heads),
@@ -563,3 +717,4 @@ fn is_sparse_index(tree: &Tree, mut t: T) -> bool {
 }
 
 cuda_rule!("fast_ds41_dual_attend", check = check_dual_attend);
+cuda_rule!("fast_ds41_dual_attend_rope", check = check_da_rope);

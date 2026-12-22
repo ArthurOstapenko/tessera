@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use tessera_bundle_core::Overrides;
 use tessera_bundle_core::names::resolve;
 use tessera_bundle_core::repack::{self, Repack};
-use tessera_bundle_core::testing::{FloatOffer, St, slice as slf};
+use tessera_bundle_core::testing::{FloatOffer, ScaledOffer as SO, St, slice as slf};
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ds41::dspark::{Config, stepper, stepper_host_embed};
 use tessera_engine::ds41::{
@@ -241,10 +241,10 @@ fn speculate_ds41_e2e() {
     dr.load(&dw).unwrap();
     assert!(dr.has_conf() && dr.has_ctx_pre() && dr.draft_k() == blk);
 
+    // `allow_zero` skips by wall-clock time. Solo must draft.
     let sl = SpecLen::adaptive(blk, CostModel::dual_dflash())
         .with_fine_levels()
-        .with_conf_prior()
-        .with_allow_zero();
+        .with_conf_prior();
     let mut ev: Vec<Event> = Vec::new();
     let stats = Speculate::new(&mut te, &mut dr)
         .unwrap()
@@ -258,6 +258,19 @@ fn speculate_ds41_e2e() {
     assert!(stats.steps > 0);
     let mut batch = BatchDFlash::new(&mut te, &mut dr)
         .unwrap()
-        .with_spec_len(sl);
+        .with_spec_len(sl.with_allow_zero());
     assert_eq!(run_batch(&mut batch, &[p0, p1], 8), vec![w0, w1]);
+}
+#[test]
+fn offer_forwards_scales() {
+    let s = "__ds41_dspark.plain_cos";
+    let e = "embed.weight";
+    let ds = [("x", 0.25), (s, 0.9)];
+    let d = SO::named(vec![slf("x", [4], Stored::BF16)], &ds);
+    let t = SO::named(vec![slf(e, [4, 4], Stored::BF16)], &[(e, 0.75)]);
+    let c = Config::small(&TargetCfg::ds41_small());
+    let o = DsparkOffer::new(Box::new(d), Some(Box::new(t)), &c);
+    let g = |n: &str| o.input_scale(n);
+    assert_eq!([g("x"), g(e)], [Some(0.25), Some(0.75)]);
+    assert_eq!([g(s), g("missing")], [None, None]);
 }

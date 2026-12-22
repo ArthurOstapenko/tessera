@@ -98,7 +98,7 @@ fn sheds_then_refuses() {
     card.other = 50;
     let busy = failure(&settle(&mut card, room, steps, limits).unwrap_err());
     assert_eq!(busy.status, 429);
-    assert_eq!(busy.headers, [("Retry-After", "3".to_string())]);
+    assert_eq!(busy.extra, [("Retry-After", "3".to_string())]);
     (card.want, card.other) = ([70, 30], 0);
     let never = settle(&mut card, room, steps, limits).unwrap_err();
     assert_eq!(failure(&never).status, 400);

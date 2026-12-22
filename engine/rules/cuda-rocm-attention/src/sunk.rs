@@ -3,7 +3,8 @@
 use crate::decode::{
     RaggedMeta, decode_row_cap, decode_target, parse_ragged_all, rocm_bk, sunk_args,
 };
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
+use crate::{LANES, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -15,14 +16,14 @@ const CUDA_KERNEL: &str = include_str!("sunk_cuda.cu");
 const ROCM_KERNEL: &str = include_str!("sunk_rocm.cu");
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
-const THREADS: usize = WARPS * 32;
+const THREADS: usize = WARPS * LANES;
 const LISTED_MIN_ROWS: usize = 16;
 
 fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
     if width < 256 || fp8_mma { 64 } else { 16 }
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_sunk_cuda" as FlashTune;
     // Spread slots of a shared query block over extra blocks.
     spread = 1, knob 0..=1;
@@ -30,7 +31,7 @@ tessera_kernel_registry::knob_table! {
     min_blocks, knob 1..=2, unset;
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "flash_sunk_rocm" as RocmFlashTune;
     bk_256 = 32, knob 16..=32;
     waves_per_eu, knob 1..=2, unset;
@@ -38,9 +39,9 @@ tessera_kernel_registry::knob_table! {
 
 tessera_device::device_module!(
     pub cuda_sunk_source,
-    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL, crate::LOCAL)
+    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS)
 );
-tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS));
 
 fn fp8_min_blocks_cap(chip: &str) -> usize {
     if matches!(crate::sm_number(chip), Some(89) | Some(120..)) {
@@ -71,6 +72,9 @@ fn sunk_entry(
         (64, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_64_bf16", x_bf16, y_bf16),
         (128, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_bf16", x_bf16, y_bf16),
         (256, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_bf16", x_bf16, y_bf16),
+        (128, "nvfp4_g16", _, _) => {
+            xy_entry!(suffix "cuda_flash_sunk_v2_128_nvfp4", x_bf16, y_bf16)
+        }
         (128, "fp8", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_fp8", x_bf16, y_bf16),
         (256, "fp8", true, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_fp8", x_bf16, y_bf16),
         (256, "fp8", false, false) => Some("cuda_flash_sunk_v2_256_fp8_bf16"),
@@ -117,25 +121,30 @@ impl SunkSpec {
     fn smem(&self) -> usize {
         let meta = (BQ * 4) * 4;
         if self.cuda {
+            let has_rel = self.m.rel_win > 0;
             let bf16_bk = cuda_bk(self.m.width, false);
             let q_bf16 = if self.m.width >= 256 {
-                WARPS * 12 * 32 * 16
+                WARPS * 12 * LANES * 16
             } else {
                 0
             };
-            let bf16_total =
-                2 * bf16_bk * self.m.width * 2 + q_bf16 + (BQ + bf16_bk) * 16 * 2 + bf16_bk * 13;
+            let rel_bf16 = if has_rel { (BQ + bf16_bk) * 16 * 2 } else { 0 };
+            let bf16_total = 2 * bf16_bk * self.m.width * 2 + q_bf16 + rel_bf16 + bf16_bk * 13;
             let fp8_bk = cuda_bk(self.m.width, true);
             let fp8_q_sk = if self.m.width >= 256 {
                 1
             } else {
                 self.m.width / 32
             };
+            let rel_fp8 = if has_rel {
+                WARPS * LANES * 16 + (BQ + fp8_bk) * 16 * 2
+            } else {
+                0
+            };
             let fp8_total = 2 * fp8_bk * self.m.width
-                + WARPS * fp8_q_sk * 32 * 16
-                + WARPS * 32 * 16
+                + WARPS * fp8_q_sk * LANES * 16
                 + BQ * 4
-                + (BQ + fp8_bk) * 16 * 2
+                + rel_fp8
                 + fp8_bk * 13;
             let body = if self.m.width >= 256 {
                 if self.fp8_mma { fp8_total } else { bf16_total }
@@ -173,8 +182,11 @@ impl SunkSpec {
             } else {
                 "CS_MIN_BLOCKS"
             };
-            let defs = self.min_blocks.map(|mb| (name, mb));
-            cuda_sunk_source_with(self.entry, defs)
+            let defs = [
+                self.min_blocks.map(|mb| (name, mb)),
+                (self.m.rel_win == 0).then_some(("CS_NO_REL", 1)),
+            ];
+            cuda_sunk_source_with(self.m.lanes, self.entry, defs.into_iter().flatten())
         } else {
             let bias_def = self
                 .m
@@ -188,7 +200,7 @@ impl SunkSpec {
                 bk_def,
             ];
             Source::rocm(
-                cuda_prefixed(rocm_sunk_source(), defs.into_iter().flatten()),
+                cuda_prefixed(rocm_sunk_source(self.m.lanes), defs.into_iter().flatten()),
                 self.entry,
             )
         }

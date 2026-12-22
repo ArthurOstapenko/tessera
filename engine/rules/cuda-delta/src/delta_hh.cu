@@ -8,9 +8,17 @@ using namespace tessera;
 
 #if !defined(CDH_THREADS)
 #define CDH_THREADS 128
+#endif
+#if !defined(CDH_DEC_GROUPS)
 #define CDH_DEC_GROUPS 3
 #define CDH_C128_GROUPS 3
 #define CDH_C64_GROUPS 6
+#endif
+#if !defined(CDH_N16_THREADS)
+#define CDH_N16_THREADS 64
+#endif
+#if !defined(CDH_N16_GROUPS)
+#define CDH_N16_GROUPS 6
 #endif
 
 #if defined(TESSERA_HIP)
@@ -34,12 +42,15 @@ TESSERA_FN u32 cdh_warp_min(u32 v) {
     return v;
 #endif
 }
+template <u32 J_WARP = 4u>
 TESSERA_FN float cdh_sum(float x) {
 #if defined(TESSERA_HIP)
+    if constexpr (J_WARP <= 2u) x += prim::wave_xor_f32(x, 2u);
     x += prim::wave_xor_f32(x, 4u);
     x += prim::wave_xor_f32(x, 8u);
     return x + prim::wave_xor_f32(x, 16u);
 #else
+    if constexpr (J_WARP <= 2u) x += __shfl_xor_sync(0xFFFFFFFFu, x, 2);
     x += __shfl_xor_sync(0xFFFFFFFFu, x, 4);
     x += __shfl_xor_sync(0xFFFFFFFFu, x, 8);
     return x + __shfl_xor_sync(0xFFFFFFFFu, x, 16);
@@ -51,11 +62,22 @@ template <u32 N> struct alignas(4 * N) CdhVec {
         if (!bf) return *reinterpret_cast<const CdhVec*>(src + at);
         CdhVec res;
         const u16* h = reinterpret_cast<const u16*>(src) + at;
+#if defined(TESSERA_CUDA)
+        if constexpr (N == 4u) {
+            uint2 pair = *reinterpret_cast<const uint2*>(h);
+            res.v[0] = __uint_as_float(pair.x << 16u);
+            res.v[1] = __uint_as_float(pair.x & 0xFFFF0000u);
+            res.v[2] = __uint_as_float(pair.y << 16u);
+            res.v[3] = __uint_as_float(pair.y & 0xFFFF0000u);
+        } else
+#endif
+        {
 #pragma unroll
-        for (u32 i = 0u; i < N; i += 2u) {
-            u32 pair = *reinterpret_cast<const u32*>(h + i);
-            res.v[i] = __uint_as_float(pair << 16u);
-            res.v[i + 1u] = __uint_as_float(pair & 0xFFFF0000u);
+            for (u32 i = 0u; i < N; i += 2u) {
+                u32 pair = *reinterpret_cast<const u32*>(h + i);
+                res.v[i] = __uint_as_float(pair << 16u);
+                res.v[i + 1u] = __uint_as_float(pair & 0xFFFF0000u);
+            }
         }
         return res;
     }
@@ -91,15 +113,23 @@ template <u32 I_PER, typename V> TESSERA_FN void cdh_store(const V st[I_PER], fl
 }
 
 // One Householder delta step over I_PER rows.
-template <u32 I_PER, u32 N, bool HAS_BF16>
+template <u32 I_PER, u32 N, bool HAS_BF16, u32 J_WARP = 4u>
 TESSERA_FN CdhVec<N> cdh_step(
     CdhVec<N> st[I_PER], const float* kr, const float* qr, u64 k_off, u64 q_off,
     bool bf_k, bool bf_q, CdhVec<N> vin, float fade, float beta, float scale,
     bool apply_fade, bool read_q) {
     CdhVec<N> a0 = {}, a1 = {}, chg, o0 = {}, o1 = {};
+    // Narrow tiles cache both k groups in registers.
+    [[maybe_unused]] CdhVec<4u> k_pre0 = {}, k_pre1 = {};
+    if constexpr (I_PER == 8u) {
+        k_pre0 = CdhVec<4u>::load(kr, k_off, HAS_BF16 && bf_k);
+        k_pre1 = CdhVec<4u>::load(kr, k_off + 4u, HAS_BF16 && bf_k);
+    }
 #pragma unroll
     for (u32 g = 0u; g < I_PER; g += 4u) {
-        CdhVec<4u> k4 = CdhVec<4u>::load(kr, k_off + g, HAS_BF16 && bf_k);
+        CdhVec<4u> k4;
+        if constexpr (I_PER == 8u) k4 = g == 0u ? k_pre0 : k_pre1;
+        else k4 = CdhVec<4u>::load(kr, k_off + g, HAS_BF16 && bf_k);
 #pragma unroll
         for (u32 j = 0u; j < 4u; j++) {
             float kv = k4.v[j];
@@ -113,10 +143,12 @@ TESSERA_FN CdhVec<N> cdh_step(
         }
     }
 #pragma unroll
-    for (u32 n = 0u; n < N; n++) chg.v[n] = (vin.v[n] - cdh_sum(a0.v[n] + a1.v[n])) * beta;
+    for (u32 n = 0u; n < N; n++) chg.v[n] = (vin.v[n] - cdh_sum<J_WARP>(a0.v[n] + a1.v[n])) * beta;
 #pragma unroll
     for (u32 g = 0u; g < I_PER; g += 4u) {
-        CdhVec<4u> k4 = CdhVec<4u>::load(kr, k_off + g, HAS_BF16 && bf_k);
+        CdhVec<4u> k4;
+        if constexpr (I_PER == 8u) k4 = g == 0u ? k_pre0 : k_pre1;
+        else k4 = CdhVec<4u>::load(kr, k_off + g, HAS_BF16 && bf_k);
         CdhVec<4u> q4 = read_q ? CdhVec<4u>::load(qr, q_off + g, HAS_BF16 && bf_q) : CdhVec<4u>{};
 #pragma unroll
         for (u32 j = 0u; j < 4u; j++) {
@@ -134,29 +166,53 @@ TESSERA_FN CdhVec<N> cdh_step(
     }
     if (read_q) {
 #pragma unroll
-        for (u32 n = 0u; n < N; n++) o0.v[n] = cdh_sum(o0.v[n] + o1.v[n]) * scale;
+        for (u32 n = 0u; n < N; n++) o0.v[n] = cdh_sum<J_WARP>(o0.v[n] + o1.v[n]) * scale;
     }
     return o0;
 }
 
-template <u32 CHUNK>
+template <u32 CHUNK, u32 THREADS>
 TESSERA_FN u32 cdh_first_row(
     CdhSmem<CHUNK>& sm, const u32* slots, u32 seq, u32 rows, u32 tid) {
     u32 hit = rows;
-    for (u32 idx = tid; idx < rows; idx += CDH_THREADS) {
-        if (slots[idx] == seq) { hit = idx; break; }
+    for (u64 idx = tid; idx < rows; idx += THREADS) {
+        if (slots[idx] == seq) { hit = u32(idx); break; }
     }
     u32 best = cdh_warp_min(hit);
+    if constexpr (THREADS == 32u) return best;
     if ((tid & 31u) == 0u) sm.first_sg[tid >> 5u] = best;
     __syncthreads();
-    return cdh_min(cdh_min(sm.first_sg[0], sm.first_sg[1]),
-                   cdh_min(sm.first_sg[2], sm.first_sg[3]));
+    if constexpr (THREADS / 32u == 2u) {
+        return cdh_min(sm.first_sg[0], sm.first_sg[1]);
+    } else {
+        return cdh_min(cdh_min(sm.first_sg[0], sm.first_sg[1]),
+                       cdh_min(sm.first_sg[2], sm.first_sg[3]));
+    }
 }
 
 template <u32 CHUNK, bool SINGLE_PASS, bool HAS_BF16>
 TESSERA_FN u32 cdh_collect(
     CdhSmem<CHUNK>& sm, const u32* slots, const u32* positions, const float* decay,
     u32 seq, u32 head, u32 heads, u32 rows, u32& cursor, u32 tid, bool bf_dec) {
+#if defined(TESSERA_CUDA)
+    if constexpr (SINGLE_PASS) {
+        // Compact up to 16 matches in row order.
+        if (tid < 32u) {
+            bool hit = tid < rows && slots[tid] == seq;
+            u32 mask = __ballot_sync(0xFFFFFFFFu, hit);
+            if (hit) {
+                u32 i = __popc(mask & ((1u << tid) - 1u));
+                sm.r[i] = tid;
+                sm.pos[i] = positions[tid];
+                sm.fade[i] = expf(cdh_ld1(decay, u64(tid) * heads + head, HAS_BF16 && bf_dec));
+            }
+            if (tid == 0u) sm.cnt = __popc(mask);
+        }
+        __syncthreads();
+        cursor = rows;
+        return sm.cnt;
+    }
+#endif
     if (tid == 0u) {
         u32 n = 0u, idx = cursor;
         while (idx < rows && n < CHUNK) {
@@ -176,12 +232,12 @@ TESSERA_FN u32 cdh_collect(
     return n;
 }
 
-template <u32 DK, u32 VEC, bool HAS_BF16>
+template <u32 DK, u32 VEC, bool HAS_BF16, u32 J_WARP = 4u>
 TESSERA_FN CdhVec<VEC> cdh_token_hh(
-    CdhVec<VEC> st[DK / 8u], const float* q, const float* k, const float* v, const float* rate,
+    CdhVec<VEC> st[DK / (32u / J_WARP)], const float* q, const float* k, const float* v, const float* rate,
     u64 k_base, u64 q_off, u64 h_base, u32 width, u32 i_base, u32 j_col, u32 hh,
     float fade, float scale, u32 io) {
-    constexpr u32 I_PER = DK / 8u;
+    constexpr u32 I_PARTS = 32u / J_WARP, I_PER = DK / I_PARTS;
     bool bf_q = (io & 1u) != 0u, bf_k = (io & 2u) != 0u;
     bool bf_v = HAS_BF16 && ((io & 4u) != 0u), bf_b = HAS_BF16 && ((io & 16u) != 0u);
     CdhVec<VEC> out = {};
@@ -189,7 +245,7 @@ TESSERA_FN CdhVec<VEC> cdh_token_hh(
         u64 k_off = (k_base + u64(step)) * u64(DK) + u64(i_base);
         CdhVec<VEC> vin = CdhVec<VEC>::load(v, (h_base + u64(step)) * u64(width) + u64(j_col), bf_v);
         float beta = cdh_ld1(rate, h_base + u64(step), bf_b);
-        out = cdh_step<I_PER, VEC, HAS_BF16>(
+        out = cdh_step<I_PER, VEC, HAS_BF16, J_WARP>(
             st, k, q, k_off, q_off, bf_k, bf_q, vin, fade, beta, scale,
             step == 0u, step + 1u == hh);
     }
@@ -197,27 +253,29 @@ TESSERA_FN CdhVec<VEC> cdh_token_hh(
 }
 
 // Register-resident multi-Householder delta recurrence body.
-template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS, bool ONE, bool HAS_BF16>
+template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS, bool ONE, bool HAS_BF16, u32 THREADS = CDH_THREADS, u32 J_WARP = 4u>
 TESSERA_FN void cdh_run(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
-    constexpr u32 I_PER = DK / 8u, TILE_W = VEC * 16u;
+    constexpr u32 WARPS = THREADS / 32u;
+    constexpr u32 I_PARTS = 32u / J_WARP, I_PER = DK / I_PARTS, TILE_W = VEC * J_WARP * WARPS;
     u32 commit = store & 1u, io = HAS_BF16 ? ((store >> 1u) & 63u) : 0u, hh = store >> 8u;
     bool bf_dec = (io & 8u) != 0u, bf_out = HAS_BF16 && ((io & 32u) != 0u);
     __shared__ CdhSmem<CHUNK> sm;
-    u32 col_tiles = (width + TILE_W - 1u) / TILE_W;
+    u32 col_tiles = 1u + (width - 1u) / TILE_W;
     u32 col_tile = blockIdx.x % col_tiles, pair = blockIdx.x / col_tiles;
     u32 seq = pair / heads, head = pair % heads;
     if (seq >= seqs || rows == 0u) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, cursor = 0u;
     if constexpr (!SINGLE_PASS) {
-        cursor = cdh_first_row(sm, slots, seq, rows, tid);
+        cursor = cdh_first_row<CHUNK, THREADS>(sm, slots, seq, rows, tid);
         if (cursor >= rows) return;
     }
     u32 kv_head = head / (heads / kv_heads);
-    u32 i_slice = lane >> 2u, i_base = i_slice * I_PER;
-    u32 j_col = col_tile * TILE_W + warp * (VEC * 4u) + (lane & 3u) * VEC;
+    u32 i_slice = lane / J_WARP, i_base = i_slice * I_PER;
+    u32 j_sub = lane & (J_WARP - 1u);
+    u32 j_col = col_tile * TILE_W + warp * (VEC * J_WARP) + j_sub * VEC;
     bool in_bounds = j_col < width;
     u64 st_off = (u64(pair) * u64(DK) + u64(i_base)) * u64(width) + u64(j_col);
     CdhVec<VEC> st[I_PER], last = {};
@@ -227,7 +285,7 @@ TESSERA_FN void cdh_run(
         else cdh_load<I_PER>(st, state + st_off, width);
         float fade = expf(cdh_ld1(decay, u64(head), HAS_BF16 && bf_dec));
         u64 q_off = u64(kv_head) * u64(DK) + u64(i_base);
-        last = cdh_token_hh<DK, VEC, HAS_BF16>(
+        last = cdh_token_hh<DK, VEC, HAS_BF16, J_WARP>(
             st, q, k, v, rate, u64(kv_head) * u64(hh), q_off, u64(head) * u64(hh),
             width, i_base, j_col, hh, fade, scale, io);
         if (i_slice == 0u) last.store(out, u64(head) * u64(width) + u64(j_col), bf_out);
@@ -247,23 +305,26 @@ TESSERA_FN void cdh_run(
                     else cdh_load<I_PER>(st, state + st_off, width);
                 }
             }
-            __syncthreads();
+#if defined(TESSERA_CUDA)
+            if constexpr (!SINGLE_PASS)
+#endif
+                __syncthreads();
             if (in_bounds) {
                 for (u32 c = 0u; c < n; c++) {
                     u32 pos = sm.pos[c], row = sm.r[c];
                     if (pos == 0u && has_prev && prev_pos != 0u) cdh_zero<I_PER>(st);
                     if (!has_prev || pos != prev_pos) {
-                        u64 q_off = u64(row * kv_heads + kv_head) * u64(DK) + u64(i_base);
-                        u64 k_base = u64(row * kv_heads + kv_head) * u64(hh);
-                        u64 h_base = u64(row * heads + head) * u64(hh);
-                        last = cdh_token_hh<DK, VEC, HAS_BF16>(
+                        u64 q_off = (u64(row) * kv_heads + kv_head) * u64(DK) + u64(i_base);
+                        u64 k_base = (u64(row) * kv_heads + kv_head) * u64(hh);
+                        u64 h_base = (u64(row) * heads + head) * u64(hh);
+                        last = cdh_token_hh<DK, VEC, HAS_BF16, J_WARP>(
                             st, q, k, v, rate, k_base, q_off, h_base,
                             width, i_base, j_col, hh, sm.fade[c], scale, io);
                         prev_pos = pos;
                         has_prev = true;
                     }
                     if (i_slice == 0u) {
-                        u64 o_off = u64(row * heads + head) * u64(width) + u64(j_col);
+                        u64 o_off = (u64(row) * heads + head) * u64(width) + u64(j_col);
                         last.store(out, o_off, bf_out);
                     }
                 }
@@ -298,11 +359,47 @@ TESSERA_FN void cdh_run(
 
 #if defined(TESSERA_CUDA)
 
-DH_PAIR(cuda_delta_hh_one128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, true)
-DH_PAIR(cuda_delta_hh_dec128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, false)
-DH_PAIR(cuda_delta_hh_wide128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, false, false)
-DH_PAIR(cuda_delta_hh_128, __launch_bounds__(CDH_THREADS, CDH_C128_GROUPS), 128u, 8u, 2u, false, false)
-DH_PAIR(cuda_delta_hh_64, __launch_bounds__(CDH_THREADS, CDH_C64_GROUPS), 64u, 8u, 2u, false, false)
+// Reserve registers for state and temporaries under tight occupancy pins.
+#define CDH_LIMIT(threads, groups, regs) ((groups) < 65536 / (threads) / (regs) ? (groups) : 65536 / (threads) / (regs))
+#define CDH_N16_RESIDENT CDH_LIMIT(CDH_N16_THREADS, CDH_N16_GROUPS, 128)
+#define CDH_C128_RESIDENT CDH_LIMIT(CDH_THREADS, CDH_C128_GROUPS, 128)
+#define CDH_C64_RESIDENT CDH_LIMIT(CDH_THREADS, CDH_C64_GROUPS, 72)
+
+#define DH_KERNEL_N16(SYM, DK, CH, VL, DEC, ONE, BF)                                              \
+    extern "C" __global__ __launch_bounds__(CDH_N16_THREADS, CDH_N16_RESIDENT) void SYM(            \
+        const float* q, const float* k, const float* v, const float* g, const float* b,           \
+        const u32* sl, const u32* pos, const float* st, float* y, float* keep,                    \
+        float sc, u32 nseq, u32 nh, u32 nkv, u32 dv, u32 nr, u32 flags) {                         \
+        DH_ENTER();                                                                               \
+        cdh_run<DK, CH, VL, DEC, ONE, BF, CDH_N16_THREADS, 2u>(q, k, v, g, b, sl, pos, st, y, keep, sc,       \
+                                                   nseq, nh, nkv, dv, nr, flags);                 \
+    }
+
+#define DH_PAIR_N16(BASE, DK, CH, VL, DEC, ONE)                                                   \
+    DH_KERNEL_N16(BASE, DK, CH, VL, DEC, ONE, false)                                              \
+    DH_KERNEL_N16(BASE##_bf16, DK, CH, VL, DEC, ONE, true)
+
+#if CDH_THREADS == 32
+#define DH_CTA(BASE, ...) DH_PAIR(BASE##_t32, __VA_ARGS__)
+#elif CDH_THREADS == 64
+#define DH_CTA(BASE, ...) DH_PAIR(BASE##_t64, __VA_ARGS__)
+#else
+#define DH_CTA DH_PAIR
+#endif
+#if CDH_N16_THREADS == 32
+#define DH_NARROW(BASE, ...) DH_PAIR_N16(BASE##_t32, __VA_ARGS__)
+#else
+#define DH_NARROW DH_PAIR_N16
+#endif
+
+DH_CTA(cuda_delta_hh_one128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, true)
+DH_CTA(cuda_delta_hh_dec128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, false)
+DH_CTA(cuda_delta_hh_wide128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, false, false)
+DH_CTA(cuda_delta_hh_128, __launch_bounds__(CDH_THREADS, CDH_C128_RESIDENT), 128u, 8u, 2u, false, false)
+DH_CTA(cuda_delta_hh_64, __launch_bounds__(CDH_THREADS, CDH_C64_RESIDENT), 64u, 8u, 2u, false, false)
+DH_NARROW(cuda_delta_hh_one128_n16, 128u, 16u, 4u, true, true)
+DH_NARROW(cuda_delta_hh_dec128_n16, 128u, 16u, 4u, true, false)
+DH_NARROW(cuda_delta_hh_wide128_n16, 128u, 16u, 4u, false, false)
 
 #elif defined(TESSERA_HIP)
 

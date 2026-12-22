@@ -2,19 +2,19 @@
 
 use super::{Batch, Picked, Policy, Seq};
 use crate::kept::{Kept, SnapTrack};
-use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
+use crate::ranks::{Buckets, bucket_ranks, graph_row_cap};
 use crate::sample::Target as SampleTarget;
 use crate::{Engine, Error, Event, Reason, Row, TokenLogprob};
 use tessera_engine_hooks::sample::{PromptLpPlan, prompt_lp_chunk};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, prompt_tail_split, snap_need,
-    state_ops_fit,
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, pad_cut, state_ops_fit,
+    yoco_tail_split,
 };
 use tessera_lower::module::Target;
+use tessera_lower::{Device, Knobs};
 use tessera_run::run::stage_bytes;
-use tessera_run::sizer;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "batch" as BatchKnobs;
     // Each step's row budget. Decodes always run, as with `Fair`.
     rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=usize::MAX as u64;
@@ -26,6 +26,10 @@ tessera_kernel_registry::knob_table! {
     tail_fold = 25, knob 0..=100;
     // Bucket padding rows allowed per folded row.
     tail_fold_pad = 4, knob 0..=usize::MAX as u64;
+    // One rank pads 257-2048 prompt rows to 128-row steps.
+    fine_rows = 0, knob 0..=1;
+    // Cut prompt chunks just above a bucket step.
+    pad_cut = 0, knob 0..=1;
     // Maximum speculative verification rows across active slots.
     verify_rows = 0, knob 0..=usize::MAX as u64;
     // Minimum prefill row count probed for weight staging.
@@ -38,9 +42,11 @@ tessera_kernel_registry::knob_table! {
     order = 1, knob 0..=1;
     // Host MiB cap for F32 logits in one prompt-logprobs chunk.
     prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
+    fine_rows = 1, chip "sm_121";
+    pad_cut = 1, chip "applegpu_g17d";
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "kv" as KvKnobs;
     // Pool growth, then idle pool size, as percents.
     grow_percent = 200, knob 101..=1_000;
@@ -67,7 +73,7 @@ impl Batch<'_> {
 const BAND_SNAP: u32 = 3;
 
 impl Engine {
-    fn target(&self, decoding: usize) -> Target<'_> {
+    pub(super) fn target(&self, decoding: usize) -> Target<'_> {
         Target {
             rows: decoding as u64,
             chip: &self.device.platform.arch,
@@ -77,16 +83,29 @@ impl Engine {
     /// As `chunk`, while `decoding` answers decode.
     pub(crate) fn chunk_at(&self, asked: Option<usize>, decoding: usize) -> usize {
         let target = self.target(decoding);
-        let mut rows = asked.unwrap_or_else(|| BatchKnobs::at(&self.device.knobs, target).rows());
+        let mut rows = asked.unwrap_or_else(|| {
+            let knob = BatchKnobs::at(&self.device.knobs, target).rows();
+            if self.device.knobs.at("batch", "rows", &target).is_none() {
+                self.row_bucket_ctx().prompt(knob)
+            } else {
+                knob
+            }
+        });
         if self.ring_chunk > 0 {
             rows = rows.min(self.ring_chunk);
         }
         rows.min(self.context).max(1)
     }
 
-    /// The recipe's runtime `kernel:name` while `decoding` answers decode.
+    /// The runtime `kernel:name` while `decoding` answers decode.
     pub fn knob(&self, kernel: &str, name: &str, decoding: usize) -> Option<usize> {
-        self.device.knobs.at(kernel, name, &self.target(decoding))
+        let (target, ranks) = (self.target(decoding), self.device.ranks());
+        served_knob(&self.device.knobs, kernel, name, &target, ranks)
+    }
+
+    /// Whether `spec:exact_sampled` is on: only kept picks draw.
+    pub(crate) fn exact_sampled(&self) -> bool {
+        self.knob("spec", "exact_sampled", 0).is_some_and(|v| v > 0)
     }
 
     /// A `batch` knob read by the count of decoding answers.
@@ -111,35 +130,45 @@ impl Engine {
         KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
     }
 
-    /// Rank alignment and row cap for `row_bucket_capped`.
-    pub(crate) fn row_bucket_ctx(&self) -> ((usize, usize), usize) {
-        (
-            bucket_ranks(&self.device),
-            graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
-        )
+    /// Launch row buckets for this engine's graph.
+    pub(crate) fn row_bucket_ctx(&self) -> Buckets {
+        let cap = graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk);
+        buckets(&self.device, cap)
     }
 
     /// Padded row count this engine launches for `rows`.
     pub fn launch_bucket(&self, rows: usize) -> usize {
-        let (ranks, cap) = self.row_bucket_ctx();
-        row_bucket_capped(rows, ranks, cap)
+        self.row_bucket_ctx().rows(rows)
     }
 
     /// Upper bound on rows a folded prefill step launches.
     pub(super) fn fold_cap(&self) -> usize {
-        let (ranks, cap) = self.row_bucket_ctx();
-        let fast = row_bucket_capped(tessera_engine_settings::FAST_MAX_ROWS, ranks, cap);
-        self.context.min(fast).min(cap)
+        let b = self.row_bucket_ctx();
+        let fast = b.prompt(tessera_engine_settings::FAST_MAX_ROWS);
+        self.context.min(fast).min(b.cap)
     }
 
-    /// As `knob` with no answers decoding, apart from the engine.
+    /// As `knob` without decoding answers, checking `spec` chip entries.
     pub fn knob_reader(&self) -> impl Fn(&str, &str) -> Option<usize> + Send + use<> {
         let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
+        let ranks = self.device.ranks();
         move |kernel, name| {
-            let rows = 0;
-            knobs.at(kernel, name, &Target { rows, chip: &chip })
+            let target = Target {
+                rows: 0,
+                chip: &chip,
+            };
+            served_knob(&knobs, kernel, name, &target, ranks)
         }
     }
+}
+
+/// Reads a served knob, gating `batch:pad_cut` to one rank.
+fn served_knob(k: &Knobs, kernel: &str, name: &str, t: &Target, ranks: usize) -> Option<usize> {
+    if kernel == "batch" && name == "pad_cut" {
+        let on = ranks <= 1 && BatchKnobs::at(k, *t).pad_cut() > 0;
+        return Some(usize::from(on));
+    }
+    tessera_speculate::served_knob(k, kernel, name, t)
 }
 
 /// Answers among `seqs` that feed one decode row next step.
@@ -149,13 +178,6 @@ fn decoding(seqs: &[Seq]) -> usize {
 }
 
 impl Batch<'_> {
-    /// Publishes current active and waiting request gauges.
-    pub(super) fn publish_load(&mut self) {
-        let w = self.waiting.len() + self.paused.len();
-        self.load
-            .set((self.active.len() + self.reading.len(), w), 0);
-    }
-
     /// Retires queued, paused, or active answers whose caller disconnected.
     pub(super) fn drop_cancelled(&mut self) -> Result<(), Error> {
         self.waiting.retain(|(req, _)| !req.is_cancelled());
@@ -275,20 +297,46 @@ impl Batch<'_> {
         }
     }
 
-    /// Target position before `prompt_len` for exact prefix reuse.
+    /// Target position before prompt end for reuse or YOCO.
     fn exact_target(&self, seq: &Seq, fed: usize) -> Option<usize> {
-        let split = prompt_tail_split(seq.prompt_len, seq.start_pos, EXACT_TAIL_SPLIT);
         let bounded = self.engine.bounded_plan().is_some();
-        if !self.exact_reuse() || bounded || split == 0 || seq.prompt_len < 2 {
+        if bounded || seq.prompt_len < 2 {
             return None;
         }
-        let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
+        let yoco = if self.decoding() == 0 {
+            self.engine.yoco_tail()
+        } else {
+            0
+        };
+        let exact = usize::from(self.exact_reuse()) * EXACT_TAIL_SPLIT;
+        if exact == 0 && yoco == 0 {
+            return None;
+        }
+        let chunk = self.rows().1.saturating_sub(self.decoding()).max(1);
+        let split = yoco_tail_split(seq.prompt_len, seq.start_pos, fed, (chunk, yoco, exact));
+        if split == 0 {
+            return None;
+        }
+        let off = if split > exact || seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
             split
         } else {
             1
         };
         let target = seq.prompt_len.saturating_sub(off);
-        (fed < target).then_some(target)
+        let page_cut = if self.engine.stateful()
+            && self.engine.kv_store.is_some()
+            && let Some(p) = self.engine.lanes.as_ref().map(|l| l.page)
+            && p > 0
+        {
+            let aligned = (seq.prompt_len.saturating_sub(1) / p) * p;
+            (fed < aligned).then_some(aligned)
+        } else {
+            None
+        };
+        match ((fed < target).then_some(target), page_cut) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Rows `seq` feeds from `fed` until its next cut.
@@ -317,14 +365,25 @@ impl Batch<'_> {
 
     /// Folded row count absorbing `need` past `budget`, when worthwhile.
     pub(crate) fn fold_take(&self, budget: usize, used: usize, need: usize) -> Option<usize> {
+        self.fold_scored(budget, used, need, false)
+    }
+
+    /// As `fold_take`, sizing every row as picked when `scored`.
+    pub(crate) fn fold_scored(
+        &self,
+        budget: usize,
+        used: usize,
+        need: usize,
+        scored: bool,
+    ) -> Option<usize> {
         let (next, max_rows) = (used.saturating_add(need), self.engine.fold_cap());
         let target = self.engine.target(self.decoding());
         let k = BatchKnobs::at(&self.engine.device.knobs, target);
         let cap = budget.saturating_add(budget.saturating_mul(k.tail_fold()) / 100);
-        let (ranks, rcap) = self.engine.row_bucket_ctx();
-        let bucket = (next > budget && next <= cap.min(max_rows))
-            .then(|| row_bucket_capped(next, ranks, rcap))?;
-        let pad = bucket.saturating_sub(row_bucket_capped(budget, ranks, rcap));
+        let b = self.engine.row_bucket_ctx();
+        let size = |n| if scored { b.rows(n) } else { b.prompt(n) };
+        let bucket = (next > budget && next <= cap.min(max_rows)).then(|| size(next))?;
+        let pad = bucket.saturating_sub(size(budget));
         let r = k.tail_fold_pad();
         let fits = r == 0 || (next - budget).saturating_mul(r) >= pad;
         (bucket <= max_rows && fits).then_some(next)
@@ -332,19 +391,35 @@ impl Batch<'_> {
 
     /// Raises a pure-prefill `budget` to absorb a tail chunk.
     pub(super) fn fold_budget(&self, budget: usize) -> usize {
+        let mut count = self.active.iter().filter(|s| s.prefilling());
+        let single = count.next().is_some() && count.next().is_none();
+        let target = self.engine.target(self.decoding());
+        let k = &self.engine.device.knobs;
+        let ranks = self.engine.device.ranks();
+        let cut = single && served_knob(k, "batch", "pad_cut", &target, ranks) == Some(1);
         let (mut used, mut pre) = (0usize, self.active.iter().filter(|s| s.prefilling()));
+        let mut last = None;
         while self.decoding() == 0
             && let Some(seq) = pre.next()
         {
             if used.saturating_add(seq.pending()) <= budget {
                 used += seq.pending();
+                last = Some(seq);
             } else if pre.next().is_none() {
-                return self
+                let rows = self
                     .fold_take(budget, used, self.cut_limit_at(seq, seq.fed))
                     .unwrap_or(budget);
+                return if cut { pad_cut(rows) } else { rows };
             } else {
                 break;
             }
+        }
+        if cut
+            && self.decoding() == 0
+            && used > 0
+            && let Some(seq) = last
+        {
+            return pad_cut(used.min(self.cut_limit_at(seq, seq.fed)));
         }
         budget
     }
@@ -352,7 +427,8 @@ impl Batch<'_> {
     /// Trims rows before exact-tail splits and coalesce cuts.
     pub(super) fn split_exact_tail(&self, rows: &mut Vec<Row>) {
         let exact = self.exact_reuse();
-        if !exact && !self.reuse_exact {
+        let yoco = self.engine.yoco_tail() > 0 && self.decoding() == 0;
+        if !exact && !self.reuse_exact && !yoco {
             return;
         }
         for seq in &self.active {
@@ -463,8 +539,16 @@ impl Batch<'_> {
             }
             history.truncate(fixed);
         }
-        if !self.engine.stateful() {
-            let spill_end = text_end.min(history.len());
+        let spill_end = text_end.min(history.len());
+        if self.engine.stateful() {
+            self.engine.spill_stateful_kv(
+                self.kept.as_ref(),
+                slot,
+                &history[..spill_end],
+                &snaps,
+                true,
+            );
+        } else {
             self.engine
                 .spill_kv(self.kept.as_ref(), slot, &history[..spill_end], true);
         }
@@ -487,7 +571,12 @@ impl Batch<'_> {
         }
         let e = &mut *self.engine;
         match self.kept.as_mut() {
-            Some(k) => k.release(e, slot, |e, n| e.snap_room(n), Engine::clear_state_snaps),
+            Some(k) => k.release(
+                e,
+                slot,
+                |e, n| e.host_snap_fits(n),
+                Engine::clear_state_snaps,
+            ),
             None => e.clear_state_snaps(slot, &[]),
         }
     }
@@ -498,65 +587,10 @@ impl Engine {
         self.control.as_ref().is_some_and(|c| c.rank() == 0)
     }
 
-    fn queue_op(&mut self, q: bool, op: StateOp) {
+    pub(super) fn queue_op(&mut self, q: bool, op: StateOp) {
         if let (true, true, Some(ops)) = (q, self.is_lead(), &mut self.pending_state_ops) {
             ops.push(op);
         }
-    }
-
-    pub(crate) fn state_copy(&mut self, s: u32, id: u32, sv: bool, q: bool) -> Result<bool, Error> {
-        if !sv {
-            return self.state_load(s, s, id, q);
-        }
-        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        if id == u32::MAX || s as usize >= self.slots {
-            return Ok(false);
-        }
-        self.ensure_kept_plan()?;
-        let need = snap_need(id, self.slots);
-        if need > 0 && !self.snap_room(need) {
-            return Ok(false);
-        }
-        let ok = self.runner.copy_state(s, id, true)?;
-        self.queue_op(ok && q, StateOp::Save(s, id));
-        Ok(ok)
-    }
-
-    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
-    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        self.state_copy(slot, snap, save, true)
-    }
-
-    /// Whether `n` more host state snapshots fit above the floor.
-    pub fn snap_room(&self, n: usize) -> bool {
-        let snap = stage_bytes(self.kept_source()) as u64;
-        // Ranks judge memory apart and could diverge: no floor there.
-        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
-        if snap == 0 || ranked || self.device.ranks() > 1 {
-            return true;
-        }
-        // Host-wide available memory, device buffers too on unified memory.
-        let [total, free] = sizer::host();
-        let quarter = || (8 << 30).min(total / 4) as usize >> 20;
-        let floor = KvKnobs::at(&self.device.knobs, self.target(0)).snap_floor_mib(quarter);
-        let need = (floor as u64).saturating_mul(1 << 20);
-        total == 0 || free >= need.saturating_add((n as u64).saturating_mul(snap))
-    }
-
-    pub(crate) fn state_load(&mut self, d: u32, s: u32, id: u32, q: bool) -> Result<bool, Error> {
-        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        if id == u32::MAX || d as usize >= self.slots || s as usize >= self.slots {
-            return Ok(false);
-        }
-        self.ensure_kept_plan()?;
-        let ok = self.runner.restore_state(d, s, id)?;
-        self.queue_op(ok && q, StateOp::Restore(d, s, id));
-        Ok(ok)
-    }
-
-    /// Restores `src`'s `snap` recurrent kept state into `dst`.
-    pub fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
-        self.state_load(dst, src, snap, true)
     }
 
     pub(crate) fn clear_state_at(&mut self, slot: u32, keep: &[u32], queue: bool) {
@@ -636,6 +670,31 @@ impl Engine {
             ok.then_some(()).ok_or(Error::RowPlace)?;
         }
         Ok(())
+    }
+}
+
+/// Decodes first, then prompts contiguously within the budget.
+pub struct Fair;
+
+impl Policy for Fair {
+    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
+        let mut rows: Vec<Row> = seqs
+            .iter()
+            .filter(|s| !s.prefilling())
+            .filter_map(|s| s.row(0))
+            .collect();
+        for s in seqs.iter().filter(|s| s.prefilling()) {
+            let room = budget.saturating_sub(rows.len());
+            if room == 0 {
+                break;
+            }
+            for i in 0..room.min(s.pending()) {
+                if let Some(row) = s.row(i) {
+                    rows.push(row);
+                }
+            }
+        }
+        rows
     }
 }
 
@@ -788,9 +847,11 @@ impl Batch<'_> {
                     continue 'reads;
                 }
                 let need = seq.pending();
-                let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
+                let scored = seq.request.reads.len() > scores.len();
+                let n = self
+                    .fold_scored(budget, 0, need, scored)
+                    .unwrap_or(need.min(budget));
                 let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
-                self.page(&rows)?;
                 let (mut picks, mut ids) = (Vec::new(), Vec::new());
                 for r in &seq.request.reads[scores.len()..] {
                     let at = r.row as usize - seq.fed;
@@ -800,9 +861,20 @@ impl Batch<'_> {
                     picks.push(at as u32);
                     ids.push(r.ids.clone());
                 }
-                match picks.is_empty() {
-                    true => self.engine.fill(&rows)?,
-                    false => scores.extend(self.engine.scores(&rows, &picks, &ids)?),
+                let step = self.page(&rows).and_then(|()| match picks.is_empty() {
+                    true => self.engine.fill(&rows).map(|()| Vec::new()),
+                    false => self.engine.scores(&rows, &picks, &ids),
+                });
+                match step {
+                    Ok(got) => scores.extend(got),
+                    Err(e) => {
+                        if let Some(ev) = Event::over_budget(&e, true) {
+                            (seq.sink)(ev);
+                            self.retire_failed(seq)?;
+                            continue 'reads;
+                        }
+                        return Err(e);
+                    }
                 }
                 seq.history.extend(seq.pending.drain(..n));
                 seq.fed += n;
@@ -831,7 +903,7 @@ impl Batch<'_> {
         match self.page(&rows) {
             Ok(()) => {}
             Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt() => return Ok(true),
-            Err(e) => return Err(e),
+            Err(e) => return self.fail_over_budget(&rows, e),
         }
         let n = rows.len();
         let s = &self.active[at];
@@ -845,13 +917,18 @@ impl Batch<'_> {
         }
         let picks = plan.picks();
         if picks.is_empty() {
-            self.engine.fill(&rows)?;
+            if let Err(e) = self.engine.fill(&rows) {
+                return self.fail_over_budget(&rows, e);
+            }
             self.launched(&[(at, false)], n);
             self.active[at].advance(n, SampleTarget::Ids(&[]), None);
             self.save_points(at, true)?;
             return Ok(true);
         }
-        let (mut logits, vocab) = self.engine.logits_for(&rows, &picks)?;
+        let (mut logits, vocab) = match self.engine.logits_for(&rows, &picks) {
+            Ok(out) => out,
+            Err(e) => return self.fail_over_budget(&rows, e),
+        };
         self.launched(&[(at, plan.is_last)], n);
         let mut emit_ok = true;
         let scored_n = plan.scored();
@@ -906,5 +983,17 @@ impl Batch<'_> {
             self.save_points(at, true)?;
         }
         Ok(true)
+    }
+}
+
+/// Launch row buckets for `device` up to `cap` rows.
+pub(crate) fn buckets(device: &Device, cap: usize) -> Buckets {
+    let chip = &device.platform.arch;
+    let k = BatchKnobs::at(&device.knobs, Target { rows: 0, chip });
+    let fine = device.ranks() <= 1 && k.fine_rows() == 1;
+    Buckets {
+        ranks: bucket_ranks(device),
+        cap,
+        fine,
     }
 }

@@ -1,0 +1,121 @@
+use crate::sizer;
+use crate::testing::{host, loaded};
+use std::marker::PhantomData;
+use tessera_engine_settings::Memory::Device;
+use tessera_engine_settings::{Backend, Pick, Settings};
+use tessera_lower::{KeptInfo, Plan, Slot};
+
+/// A plan of `buffers` with no steps.
+fn bare(buffers: Vec<usize>) -> Plan {
+    let zones = vec![0; buffers.len()];
+    Plan {
+        id: Plan::fresh(),
+        zones,
+        buffers,
+        ..Plan::default()
+    }
+}
+
+#[test]
+fn sizer_stage_fits_reserve() {
+    let mut pl = tessera_gpukit::Platform::preset("cuda", "sm_121").unwrap();
+    let a = 1u64 << 30;
+    (pl.memory, pl.integrated) = (1u64 << 60, true);
+    let mut r = crate::sizer::passive(&Plan::default(), pl.clone(), "test", |_| {});
+    let bm = r.base_mut();
+    (bm.budget, bm.device_memory) = (crate::run::Base::new(Device, &pl).budget, true);
+    bm.record_reserve(a, a / 2, 0, a);
+    let sf = |x, av| crate::sizer::stage_fits_at(r.as_ref(), (x, 0), [0; 5], ((a, 0), av));
+    assert!(sf(a / 4, Some(a)) == Some(a / 4 + a / 2) && sf(a * 3 / 5, Some(a)).is_none());
+    assert!(sf(1, Some(0)).is_none() && sf(a, None) == Some(0));
+}
+
+#[test]
+fn sizer_guard_order() {
+    trait NotSend {
+        const IS_SEND: bool = false;
+    }
+    struct Check<T: ?Sized>(PhantomData<T>);
+    impl<T: ?Sized> NotSend for Check<T> {}
+    impl<T: Send + ?Sized> Check<T> {
+        const IS_SEND: bool = true;
+    }
+    const { assert!(!Check::<sizer::SizerGuard>::IS_SEND && Check::<sizer::Scope>::IS_SEND) };
+    // Out-of-order drop: dropping outer never clobbers or resurrects.
+    let (outer, inner) = (sizer::sizing(), sizer::sizing());
+    assert!(crate::open(bare(vec![2048]), &host()).is_ok());
+    assert!(inner.sized().scratch >= 2048 && outer.sized().scratch == 0);
+    drop(outer);
+    assert!(sizer::counting() && crate::open(bare(vec![4096]), &host()).is_ok());
+    assert!(inner.sized().scratch >= 4096);
+    drop(inner);
+    assert!(!sizer::counting());
+}
+
+/// Dry-run sizing counts the state stage on GPUs only.
+#[test]
+fn sizer_stage_gpu_only() {
+    let kept = |s: &Settings| {
+        let mut plan = bare(vec![256, 512]);
+        plan.kept = vec![(0, Slot::floats(1, 128))];
+        plan.kept_info = vec![KeptInfo {
+            slots: 2,
+            context: 1,
+            width: 64,
+            page_rows: 0,
+            interleaved: false,
+            sparse: false,
+            replicated: false,
+        }];
+        let g = sizer::sizing();
+        assert!(crate::open(plan, s).is_ok());
+        g.sized().kept
+    };
+    let mut gpu = host();
+    gpu.backend = Pick::Gpu(Backend::Cuda);
+    assert_eq!(kept(&gpu), kept(&host()) + 256);
+}
+
+#[test]
+fn sizer_load_run_peaks() {
+    let weighted = |w: usize, s: usize| {
+        let mut p = bare(vec![w, s]);
+        p.weights = vec![loaded(0, Slot::floats(0, w / 4))];
+        p
+    };
+    let (w, init_s, warm_s, ple) = (4096, 512, 8192, 2048);
+    // Run-dominated: post-load warm scratch exceeds init scratch + load_copy.
+    let g = sizer::sizing();
+    let mut r = crate::open(weighted(w, init_s), &host()).unwrap();
+    let _ple = sizer::track_ple(ple as u64);
+    r.mark_weights_loaded();
+    r.replan(&weighted(w, warm_s)).unwrap();
+    let s = g.sized();
+    assert_eq!(s.need(true), (w + warm_s + ple) as u64);
+    assert_eq!(s.need(false), (w + warm_s) as u64);
+    assert_eq!(s.largest, w as u64);
+    drop((_ple, r, g));
+
+    // Load-dominated: largest weight copy exceeds warm scratch growth.
+    let g = sizer::sizing();
+    let mut r = crate::open(weighted(w, init_s), &host()).unwrap();
+    let _ple = sizer::track_ple(ple as u64);
+    r.mark_weights_loaded();
+    r.replan(&weighted(w, init_s * 2)).unwrap();
+    let s = g.sized();
+    assert_eq!(s.need(true), (w + init_s + w + ple) as u64);
+    assert_eq!(s.need(false), (w + init_s * 2) as u64);
+    drop((_ple, r, g));
+
+    // Co-resident second runner loading alongside an already-warmed first runner.
+    let g = sizer::sizing();
+    let mut r1 = crate::open(weighted(w, init_s), &host()).unwrap();
+    r1.mark_weights_loaded();
+    r1.replan(&weighted(w, warm_s)).unwrap();
+    let mut r2 = crate::open(weighted(2048, init_s), &host()).unwrap();
+    r2.mark_weights_loaded();
+    let s = g.sized();
+    assert_eq!(s.need(true), (w + warm_s + 2048 + init_s + 2048) as u64);
+    assert_eq!(s.need(false), (w + warm_s + 2048 + init_s) as u64);
+    drop((r2, r1, g));
+}

@@ -7,8 +7,8 @@ use crate::kernels::{AllGather, AllReduce, GatherRows, Narrow, ReduceScatter, Sc
 use crate::rule::{Draft, Read, Rule, ways};
 use crate::select::Home;
 use crate::tree::{T, Term, Tree};
+use crate::{Arg, Slot, Step};
 use crate::{Shape, Source};
-use crate::{Slot, Step};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use tessera_graph::{Op, PathSeg, Stage};
@@ -338,9 +338,16 @@ impl<'a> Cover<'a> {
                     let cols = n.shape.last().copied().unwrap_or(1).max(1);
                     let rows = len / cols;
                     let widths = self.tree.gather_widths(src, t, cols);
+                    let wire = match n.form.name() {
+                        "f32" => self.tree.wire(t).unwrap_or(tessera_graph::DType::F32),
+                        "bf16" => self.tree.wire(t).unwrap_or(tessera_graph::DType::Bf16),
+                        "f16" => tessera_graph::DType::Bf16,
+                        _ => tessera_graph::DType::F32,
+                    };
                     let gather = AllGather {
                         len,
                         rows,
+                        wire,
                         bf16,
                         widths,
                     };
@@ -611,15 +618,17 @@ impl<'a> Cover<'a> {
         cost += below;
         // Roots a cover absorbs no longer cost their own.
         writes_into(drafts, write_buf);
-        let absorbed = self.tree.absorbs(t, read_buf, write_buf);
-        let absorbed = absorbed.ok_or(Why::Absorbs)?;
-        if !rule.propose.regions() && absorbed.iter().any(|r| self.tree.end(*r)) {
+        let absorbed = self
+            .tree
+            .absorbs_shares(t, read_buf, write_buf)
+            .ok_or(Why::Absorbs)?;
+        if !rule.propose.regions() && absorbed.iter().any(|&(r, u, n)| u == n && self.tree.end(r)) {
             return Err(Why::EndAbsorbed);
         }
         // The zone must also cover each root the drafts absorb.
         let mut own = 0.0;
-        for r in absorbed {
-            own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))?;
+        for (r, u, n) in absorbed {
+            own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))? * (u as f64 / n as f64);
         }
         // Restore credit a read took for a recomputed non-root.
         cost += self.recomputed(t, zone, read_buf, write_buf);
@@ -896,6 +905,9 @@ pub(crate) fn grid_mismatch(d: &Draft, kind: ZoneKind) -> Option<String> {
         if let Some(reason) = shape_mismatch(launch.shape) {
             return Some(reason);
         }
+        if let Some(n) = launch.args.iter().find_map(Arg::too_wide) {
+            return Some(format!("count {n} does not fit the u32 argument"));
+        }
     }
     None
 }
@@ -930,6 +942,10 @@ fn stand_in(d: &Draft) -> Step {
 
 /// Whether a kernel is a tree, asked once per name.
 fn made(d: &Draft) -> bool {
+    // Hand-written text may not support this lane count.
+    if d.kernel.needs().compiler {
+        return false;
+    }
     // Building a body costs more than the cover.
     static MADE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
     let name = d.kernel.name();

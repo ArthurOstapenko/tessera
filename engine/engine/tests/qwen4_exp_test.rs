@@ -1,106 +1,16 @@
-//! End-to-end parity between qwen4_exp forward and ragged stepper.
+//! Engine parity, reuse, commit and fill on Qwen4 and Inkling2.
 
 use tessera_engine::qwen4_exp::{
     Config, DenseMlp, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed,
 };
 use tessera_engine::testing::{
-    answer, argmax_rows, batch_events, collect_ids, float_weights, host_settings, image, kept_k,
-    open_target, ple_table, req, row,
+    answer, batch_events, check_chunked, collect_ids, host_settings, image, kept_k, open_engine,
+    open_target, ple_table, push_rows, req, row,
 };
-use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Request, Row, Tensor};
+use tessera_engine::{Batch, Event, Fair, PleConfig, PleStore, Request, Tensor};
+use tessera_rules as _;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff, weights};
-
-fn push_rows(out: &mut Vec<Row>, slot: u32, seq: &[u32], range: std::ops::Range<usize>) {
-    for (t, &token) in seq[range.clone()].iter().enumerate() {
-        out.push(row(slot, token, (range.start + t) as u32));
-    }
-}
-
-fn check_chunked(engine: &mut Engine, [seq0, seq1]: [&[u32]; 2], logits: &[f32], vocab: usize) {
-    let ctx = seq0.len();
-    let want = argmax_rows(logits, vocab);
-    let mut chunk1 = Vec::new();
-    push_rows(&mut chunk1, 0, seq0, 0..5);
-    push_rows(&mut chunk1, 1, seq1, 0..3);
-    let want1 = [&want[..5], &want[ctx..ctx + 3]].concat();
-    assert_eq!(engine.step(&chunk1).unwrap(), want1, "chunk1");
-    let mut chunk2 = Vec::new();
-    push_rows(&mut chunk2, 0, seq0, 5..9);
-    push_rows(&mut chunk2, 1, seq1, 3..ctx);
-    let want2 = [&want[5..9], &want[ctx + 3..]].concat();
-    assert_eq!(engine.step(&chunk2).unwrap(), want2, "chunk2");
-    for (t, &token) in seq0.iter().enumerate().skip(9) {
-        let got = engine.step(&[row(0, token, t as u32)]).unwrap();
-        assert_eq!(got[0], want[t], "slot 0 decode pos {t}");
-    }
-    let mut reset_rows = Vec::new();
-    push_rows(&mut reset_rows, 0, seq0, 0..ctx);
-    let got_reset = engine.last(&reset_rows).unwrap();
-    assert_eq!(got_reset[0], want[ctx - 1], "slot 0 reset parity");
-}
-
-fn check_moe_parity(c: &Config, ple_cfg: PleConfig) -> Vec<f32> {
-    let fwd = program::<Moe>(c);
-    let step = stepper::<Moe>(c);
-    let w = weights(&fwd, &mut Noise(7));
-    let seq0 = [1u32, 3, 5, 2, 7, 4, 9, 6, 15, 2, 8];
-    let seq1 = [4u32, 0, 11, 13, 2, 1, 6, 3, 5, 7, 10];
-    let ctx = seq0.len();
-    let ple_width = ple_cfg.embed_dim();
-    let mut ref_ple = PleStore::open(ple_cfg.clone()).unwrap();
-    let mut all_rows = Vec::new();
-    for (s, seq) in [seq0, seq1].iter().enumerate() {
-        push_rows(&mut all_rows, s as u32, seq, 0..ctx);
-    }
-    let ple_flat = ref_ple.fill(&all_rows, all_rows.len()).unwrap();
-    let ple_fwd = Tensor::f32(vec![2, ctx, ple_width], ple_flat.floats().unwrap().to_vec());
-    let toks = [seq0, seq1].concat();
-    let pos: Vec<u32> = (0..2).flat_map(|_| 0..ctx as u32).collect();
-    let fwd_out = tessera_interp::run(
-        &fwd,
-        &w,
-        0,
-        &[
-            Tensor::u32(vec![2, ctx], toks),
-            Tensor::u32(vec![2, ctx], pos),
-            ple_fwd,
-        ],
-    )
-    .unwrap();
-    let ref_logits = fwd_out[0].floats().unwrap().to_vec();
-    let mut engine = open_target(&step, &w, 16, &host_settings());
-    engine.set_ple(PleStore::open(ple_cfg).unwrap());
-    check_chunked(
-        &mut engine,
-        [&seq0, &seq1],
-        &ref_logits,
-        c.stack.vocab as usize,
-    );
-    ref_logits
-}
-
-#[test]
-fn step_matches_forward() {
-    let c = Config::tiny();
-    let (ple_path, ple_cfg) = ple_table();
-    let norm_logits = check_moe_parity(&c, ple_cfg.clone());
-    let mut unnorm = c.clone();
-    unnorm.norm_topk_prob = false;
-    let raw_logits = check_moe_parity(&unnorm, ple_cfg.clone());
-    assert_ne!(norm_logits, raw_logits, "norm_topk_prob=false must differ");
-    let (ple_path2, mut ple_cfg2) = ple_table();
-    ple_cfg2.tables[0].multipliers = vec![400_009, 500_009, 600_011];
-    let multi_ple = PleConfig {
-        tables: vec![ple_cfg.tables[0].clone(), ple_cfg2.tables[0].clone()],
-        ..ple_cfg
-    };
-    let mut multi = unnorm;
-    multi.ple.as_mut().unwrap().layers = vec![0, 1];
-    check_moe_parity(&multi, multi_ple);
-    let _ = std::fs::remove_file(ple_path);
-    let _ = std::fs::remove_file(ple_path2);
-}
 
 /// Stateful sconv+SWA models reuse exact tails and prompt snapshots.
 #[test]
@@ -109,7 +19,7 @@ fn exact_tail_reuses() {
     use tessera_models::inkling2::{self, Plain};
     let c = inkling2::Config::small();
     let g = inkling2::stepper::<Plain>(&c);
-    let w = float_weights(&g, 41);
+    let w = weights(&g, &mut Noise(41));
     let settings = host_settings();
     let layouts: [&'static dyn layout::Layout; 2] = [layout::DENSE, &layout::PAGED16];
     for kept in layouts {
@@ -117,11 +27,7 @@ fn exact_tail_reuses() {
             kept,
             ..tessera_engine::Recipe::default()
         };
-        let open = || {
-            let mut e = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
-            e.load(&w).unwrap();
-            e
-        };
+        let open = || open_engine(&g, &w, 16, &recipe, &settings);
         let fresh = |t: Vec<u32>| {
             collect_ids(&batch_events(
                 &mut Batch::new(&mut open(), Box::new(Fair)),
@@ -331,12 +237,11 @@ fn visual_cut_clears() {
     let mut c = inkling2::Config::small();
     c.stack.max_context = 48;
     let g = inkling2::stepper::<Plain>(&c);
-    let w = float_weights(&g, 53);
+    let w = weights(&g, &mut Noise(53));
     let settings = host_settings();
     let vis_prompt = || image(4, [1, 2], vec![0.1; 2 * c.stack.hidden as usize]);
     // Out-of-range snapshot IDs are rejected without allocation.
-    let mut probe = Engine::open(g.clone(), 48, &Recipe::default(), &settings).unwrap();
-    probe.load(&w).unwrap();
+    let mut probe = open_target(&g, &w, 48, &settings);
     assert!(!probe.copy_state(0, 4, false).unwrap());
     assert!(!probe.copy_state(0, u32::MAX, true).unwrap());
     assert!(!probe.copy_state(0, u32::MAX, false).unwrap());
@@ -345,11 +250,7 @@ fn visual_cut_clears() {
     recipe.share_kept(1);
     let page = recipe.kept.page().expect("paged layout");
     recipe.share_kept(page * 2);
-    let open = || {
-        let mut e = Engine::open(g.clone(), 48, &recipe, &settings).unwrap();
-        e.load(&w).unwrap();
-        e
-    };
+    let open = || open_engine(&g, &w, 48, &recipe, &settings);
     let mut e1 = open();
     let mut b1 = Batch::new(&mut e1, Box::new(Fair));
     b1.reuse();

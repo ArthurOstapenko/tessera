@@ -6,9 +6,13 @@ description = "Plain hardware description: platforms, limits and the per-archite
 license = "MIT"
 
 [dependencies]
+tessera-automod = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 include_dir = "0.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tessera-platform-facts = { git = "https://github.com/kindlingai/tessera-platform-facts", rev = "cbe60a9394ff515e9411d31989c321363b1d85b9" }

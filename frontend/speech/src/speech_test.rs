@@ -87,9 +87,11 @@ fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
 }
 
 fn call(model: &Model, dir: &Path, m: &str, p: &str, body: &str) -> (u16, Vec<u8>) {
+    let (path, query) = p.split_once('?').unwrap_or((p, ""));
     let req = Request {
         method: m.into(),
-        path: p.into(),
+        path: path.into(),
+        query: query.into(),
         body: body.as_bytes().to_vec(),
         ..Request::default()
     };
@@ -230,10 +232,10 @@ fn speech_routes() {
     assert!(h.candidates().len() == 3 && h.candidates()[0][1].text == "c2");
     let pcm = [16384i16, 0, -16384, 8192].map(i16::to_le_bytes).concat();
     let wav = encode_wav(&pcm, 44_100).unwrap();
-    let dec = decode_wav_rate(&wav, 44_100).unwrap();
+    let dec = decode_wav_rate(&wav, 44_100, &Default::default()).unwrap();
     assert!(dec.len() == 4 && (dec[0] - 0.5).abs() < 1e-3);
     let long = encode_wav(&vec![0u8; 61 * 8_000 * 2], 8_000).unwrap();
-    let err = decode_wav_rate(&long, 44_100).unwrap_err();
+    let err = decode_wav_rate(&long, 44_100, &Default::default()).unwrap_err();
     assert!(err.contains("exceeds maximum"));
     let dir = tessera_testkit::scratch("speech-routes");
     assert!(validate_name("default").is_err() && validate_name("../x").is_err());
@@ -271,6 +273,12 @@ fn speech_routes() {
     let fm = mock_model(Some(Arc::new(MockSpeech(Some((503, "busy"))))));
     let r = go(&fm, "POST", p_sp, r#"{"input":"hi","stream":true}"#);
     assert_eq!(r.0, 503);
+    // Standalone non-live speech ignores voices/query model fields.
+    let sv = format!(r#"{{"model":"other","name":"sv","text":"Hi.","audio":"{b64}"}}"#);
+    assert_eq!(go(&m, "POST", &format!("{p_sp}?model=other"), r#"{"input":"Hi!"}"#).0, 200);
+    assert_eq!(go(&m, "POST", p_vc, &sv).0, 200);
+    assert_eq!(go(&m, "GET", &format!("{p_vc}?model=other"), "").0, 200);
+    assert_eq!(go(&m, "DELETE", &format!("{p_vc}/sv?model=other"), "").0, 200);
 }
 
 #[derive(Default)]
@@ -578,7 +586,7 @@ impl Q3Audio for FakeQ3Audio {
 fn qwen3_tts_flow() {
     let raw_pcm = [8192i16, -8192, 4096, 0].map(i16::to_le_bytes).concat();
     let wav24 = encode_wav(&raw_pcm, 24_000).unwrap();
-    let dec24 = decode_wav_rate(&wav24, 24_000).unwrap();
+    let dec24 = decode_wav_rate(&wav24, 24_000, &Default::default()).unwrap();
     assert!(dec24.len() == 4 && (dec24[0] - 0.25).abs() < 1e-3);
     let (seen, dropped, calls): (Arc<Mutex<_>>, Arc<Mutex<_>>, Arc<Mutex<_>>) = Default::default();
     let gate: Q3Gate = Arc::default();

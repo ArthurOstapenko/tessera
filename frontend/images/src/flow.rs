@@ -5,6 +5,7 @@ use std::path::Path;
 use tessera_bundle::family::flux2::transformer;
 use tessera_bundle::family::flux3;
 use tessera_bundle::{LoraSpec, Overrides, Weights};
+use tessera_engine::flux_host::{positions, positions_3, sinusoids};
 use tessera_engine::flux2::{AXES, LATENT, TIME};
 use tessera_engine::flux3::rope;
 use tessera_engine::progress::{Progress, Unit};
@@ -34,34 +35,6 @@ pub struct Flow {
     text: usize,
 }
 
-/// The timestep's sinusoids, cosines first, matching diffusers.
-pub(crate) fn sinusoids(t: f32) -> Vec<f32> {
-    let half = TIME as usize / 2;
-    let at = |i: usize| t * 1000.0 * (-(10_000f32).ln() * i as f32 / half as f32).exp();
-    let cos = (0..half).map(|i| at(i).cos());
-    cos.chain((0..half).map(|i| at(i).sin())).collect()
-}
-
-/// Each axis's positions: text by index, then `[h, w]` grid.
-pub(crate) fn positions(text: usize, [h, w]: [usize; 2]) -> [Vec<u32>; AXES] {
-    let mut ids: [Vec<u32>; AXES] = Default::default();
-    for l in 0..text {
-        [0, 0, 0, l]
-            .iter()
-            .zip(&mut ids)
-            .for_each(|(&v, a)| a.push(v as u32));
-    }
-    for y in 0..h {
-        for x in 0..w {
-            [0, y, x, 0]
-                .iter()
-                .zip(&mut ids)
-                .for_each(|(&v, a)| a.push(v as u32));
-        }
-    }
-    ids
-}
-
 impl Flow {
     /// The diffusers model in `dir`, sized for one launch.
     pub fn open(
@@ -76,7 +49,11 @@ impl Flow {
         let s = [seqs as u64, text as u64, rows as u64];
         let t = transformer(dir, s, config, loras, lower.diffusers_manifest(dir, true))?;
         reading.finish();
-        let built = (t.graph, t.weights, t.pins);
+        let built = (
+            t.graph,
+            t.weights,
+            t.pins.activations(tessera_engine::form::BF16_FORM),
+        );
         let model = load_with(built, "transformer", lower, settings, progress)?;
         Ok(Self { model, text })
     }
@@ -103,10 +80,12 @@ impl Flow {
         }
         Ok(self.model.run(&inputs)?[0].floats()?.to_vec())
     }
-}
 
-/// Scales the image row positions.
-const IMAGE_SCALE: f32 = 0.5;
+    /// Seconds per kernel and phase since the last take.
+    pub fn take_profile(&mut self) -> Option<tessera_engine::Profile> {
+        self.model.take_profile()
+    }
+}
 
 /// FLUX.3's transformer as a velocity field over latent rows.
 pub(crate) struct Flow3 {
@@ -115,15 +94,6 @@ pub(crate) struct Flow3 {
     theta: f32,
     /// Width of a text row.
     width: usize,
-}
-
-/// Each row's `(t, h, w, l)` positions.
-pub(crate) fn positions_3(text: usize, [h, w]: [usize; 2]) -> Vec<[f32; AXES]> {
-    let text = (0..text).map(|l| [0.0, 0.0, 0.0, l as f32]);
-    let grid = (0..h).flat_map(move |y| {
-        (0..w).map(move |x| [0.0, y as f32 * IMAGE_SCALE, x as f32 * IMAGE_SCALE, 0.0])
-    });
-    text.chain(grid).collect()
 }
 
 impl Flow3 {

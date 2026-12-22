@@ -3,12 +3,12 @@ mod common;
 use tessera_cuda_rocm_attention::{packed_cuda_source, packed_rocm_source};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows};
-use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, Shape, TensorType};
+use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, Port, Role, Shape, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_kernel_registry::module::bare_bounds;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Pins, Plan, Settings, lower};
+use tessera_lower::module::bare_bounds;
+use tessera_lower::{Compute, Device, Pins, Plan, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -111,7 +111,7 @@ fn to_bf16(t: &Tensor) -> Tensor {
 
 #[test]
 fn packed_gpu_selection() {
-    for src in [packed_cuda_source(), packed_rocm_source()] {
+    for src in [packed_cuda_source(32), packed_rocm_source(32)] {
         for e in ["d16", "d64", "d80", "d128"] {
             assert!(src.contains(&format!("fa2_packed_{e}")), "missing {e}");
         }
@@ -127,13 +127,17 @@ fn packed_gpu_selection() {
         ("cuda", "sm_120", "flash_packed_cuda"),
         ("rocm", "gfx1151", "flash_packed_rocm"),
     ] {
-        let dev = Device::default().on(mock_gpu(be, arch));
+        let dev = Device::default()
+            .on(mock_gpu(be, arch))
+            .with_compute(Compute::Bf16);
         for &(h, hk, d, c) in &cases {
             check_single(&packed_graph(h, hk, d, c), 128, &dev, want);
         }
     }
-    assert!(packed_cuda_source().contains("fa2_packed_d256"));
-    let cu_dev = Device::default().on(mock_gpu("cuda", "sm_120"));
+    assert!(packed_cuda_source(32).contains("fa2_packed_d256"));
+    let cu_dev = Device::default()
+        .on(mock_gpu("cuda", "sm_120"))
+        .with_compute(Compute::Bf16);
     let d256 = packed_graph(18, 18, 256, false);
     check_single(&d256, 128, &cu_dev, "flash_packed_cuda");
     check_single(
@@ -146,7 +150,9 @@ fn packed_gpu_selection() {
         ("cuda", "sm_120", "flash_packed_cuda", Backend::Cuda),
         ("rocm", "gfx1151", "flash_packed_rocm", Backend::Rocm),
     ] {
-        let dev = Device::default().on(mock_gpu(be, arch));
+        let dev = Device::default()
+            .on(mock_gpu(be, arch))
+            .with_compute(Compute::Bf16);
         for (dt, pins) in [(DType::F32, Pins::default()), (DType::Bf16, bf16_pins())] {
             let g = fused_qkv_graph(16, 72, false, dt);
             let plan = check_single(&g, 128, &dev.clone().pinned(pins), want);
@@ -167,8 +173,55 @@ fn packed_gpu_parity() {
         Backend::Cuda => "flash_packed_cuda",
         _ => "flash_packed_rocm",
     };
-    let dev = Device::guess(&settings).on(probe_platform(&settings));
+    let dev = Device::guess(&settings)
+        .on(probe_platform(&settings))
+        .with_compute(Compute::Bf16);
     let mut rng = Noise(12345);
+    let bf_dev = dev.clone().pinned(bf16_pins());
+    for &(seqs, q_len, h, d, causal) in &[
+        (1usize, 128usize, 4usize, 128usize, false),
+        (2, 128, 4, 128, false),
+        (2, 150, 8, 128, false),
+        (2, 128, 4, 128, true),
+    ] {
+        let dims = vec![
+            Dim::bounded(Seqs, 4),
+            Dim::bounded(Rows, 2048),
+            Dim::fixed(Heads, h as u64),
+            Dim::fixed(HeadDim, d as u64),
+        ];
+        let mask = if causal {
+            Mask::Causal
+        } else {
+            Mask::Bidirectional
+        };
+        let make = |dt| {
+            let m = Model::new(dims.clone());
+            let p = || Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Seqs, Rows, Heads, HeadDim], dt),
+            };
+            let [q, k, v] = m.entry(EntryKind::Forward, [p(), p(), p()]);
+            let out = m.attend(mask, (d as f32).powf(-0.5), [&q, &k, &v], None);
+            m.finish([(Role::Logits, &out)])
+        };
+        let (g_ref, g) = (make(DType::F32), make(DType::Bf16));
+        let plan = lower(&g, 0, &[(Seqs, seqs as u64), (Rows, q_len as u64)], &bf_dev).unwrap();
+        assert_eq!(
+            (plan.steps.len(), plan.steps[0].kernel.name()),
+            (1, want_name)
+        );
+        let sh = [seqs, q_len, h, d];
+        let ins: Vec<Tensor> = (0..3).map(|_| rng.scaled(&sh, false, 0.5)).collect();
+        let want = run(&g_ref, &[], 0, &ins).unwrap();
+        let bf_in: Vec<Tensor> = ins.iter().map(to_bf16).collect();
+        let got = common::run_step(&mut *open(plan, &settings).unwrap(), &bf_in);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(
+            cos >= 0.9995,
+            "dense s={seqs} q={q_len} c={causal} cos={cos}"
+        );
+    }
     let cases: &[([usize; 3], &[usize], bool)] = &[
         ([16, 8, 128], &[64, 19, 130, 5], true),
         ([32, 8, 128], &[37, 91], true),
@@ -219,12 +272,16 @@ fn packed_gpu_parity() {
         } else {
             vec![&dev]
         };
+        let has_bf16 = be != Backend::Cuda || dev.platform.bf16_tile().is_some();
         for (dt, pins, min_cos, at) in devs.into_iter().flat_map(|dv| {
             [
                 (DType::F32, Pins::default(), 0.99999, dv),
                 (DType::Bf16, bf16_pins(), 0.9999, dv),
             ]
         }) {
+            if dt == DType::Bf16 && !has_bf16 {
+                continue;
+            }
             let g = fused_qkv_graph(h as u64, d as u64, c, dt);
             let plan = check_single(&g, m as u64, &at.clone().pinned(pins), want_name);
             let x = if dt == DType::Bf16 {
@@ -256,6 +313,7 @@ fn packed_matches_cpu() {
                     continue;
                 }
                 let dev = Device::guess(&settings)
+                    .with_compute(Compute::Bf16)
                     .favoring(rule)
                     .requiring_favored(true);
                 let Ok(plan) = lower(&g, 0, &[(Rows, rows as u64)], &dev) else {
@@ -275,11 +333,16 @@ fn packed_matches_cpu() {
 
 #[test]
 fn packed_launch_bounds_knobs() {
-    assert_eq!(bare_bounds(packed_cuda_source(), Backend::Cuda), 0);
-    assert_eq!(bare_bounds(packed_rocm_source(), Backend::Rocm), 0);
+    assert_eq!(bare_bounds(packed_cuda_source(32), Backend::Cuda), 0);
+    assert_eq!(bare_bounds(packed_rocm_source(32), Backend::Rocm), 0);
     let (g16, g128) = (packed_graph(4, 2, 16, true), packed_graph(16, 8, 128, true));
     let tuned = |be, arch, spec: &[&str]| {
-        common::with_knobs(&Device::default().on(mock_gpu(be, arch)), spec)
+        common::with_knobs(
+            &Device::default()
+                .on(mock_gpu(be, arch))
+                .with_compute(Compute::Bf16),
+            spec,
+        )
     };
     let (cu_base, ro_base) = (tuned("cuda", "sm_120", &[]), tuned("rocm", "gfx1151", &[]));
     common::assert_bad_knobs(
@@ -319,7 +382,9 @@ fn packed_bounds_parity() {
     let Some(settings) = common::live(Backend::Cuda) else {
         return;
     };
-    let dev_base = Device::guess(&settings).on(probe_platform(&settings));
+    let dev_base = Device::guess(&settings)
+        .on(probe_platform(&settings))
+        .with_compute(Compute::Bf16);
     let mut rng = Noise(98765);
     type BoundsCase<'a> = ([usize; 3], &'a [usize], bool, [usize; 2]);
     let cases: &[BoundsCase<'_>] = &[

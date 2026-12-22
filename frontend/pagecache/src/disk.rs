@@ -26,6 +26,7 @@ const DIRECT: Option<i32> = Some(0o200000);
 const DIRECT: Option<i32> = Some(0o40000);
 #[cfg(all(
     unix,
+    not(target_os = "macos"),
     not(all(
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -147,12 +148,33 @@ pub fn trim_read_buffers() {
     }
 }
 
+/// Opens `path` for reads that skip the OS cache.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_direct(path: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut open = fs::OpenOptions::new();
+    open.read(true).custom_flags(DIRECT?).open(path).ok()
+}
+
+/// Opens `path` for reads that skip the OS cache.
+#[cfg(target_os = "macos")]
+fn open_direct(path: &Path) -> Option<fs::File> {
+    use std::os::fd::AsRawFd;
+    const F_NOCACHE: std::ffi::c_int = 48;
+    unsafe extern "C" {
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    let file = fs::File::open(path).ok()?;
+    let on: std::ffi::c_int = 1;
+    // SAFETY: `file` owns the descriptor during this call.
+    let set = unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, on) };
+    (set != -1).then_some(file)
+}
+
 /// Opens `path` past cache if it matches `cached`.
 #[cfg(unix)]
 fn uncached(path: &Path, cached: &fs::File) -> Option<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut open = fs::OpenOptions::new();
-    let file = open.read(true).custom_flags(DIRECT?).open(path).ok()?;
+    let file = open_direct(path)?;
     let (a, b) = (
         file_id(&cached.metadata().ok()?),
         file_id(&file.metadata().ok()?),

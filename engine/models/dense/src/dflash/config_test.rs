@@ -1,6 +1,8 @@
-use super::{BridgeConfig, Config, MarkovConfig, TargetSpec, stepper, stepper_host_embed};
+use super::{
+    BridgeConfig, Config, MarkovConfig, TargetSpec, default_layers, stepper, stepper_host_embed,
+};
 use tessera_graph::{Op, Parts, Placement, Role, Stage};
-use tessera_models_core::dflash_shard;
+use tessera_models_core::shared::dflash_shard;
 use tessera_models_core::keys::{Keys, Offered};
 use tessera_trace::{Norm, PathSeg};
 
@@ -25,6 +27,8 @@ fn parse(json: &str, target: &TargetSpec) -> Result<Config, String> {
 
 #[test]
 fn speculators_dspark() {
+    assert!(default_layers(u64::MAX, u64::MAX).is_empty() && default_layers(4, 5).is_empty());
+    assert_eq!(default_layers(36, 5), vec![1, 9, 17, 25, 33]);
     let kimi = kimi_target();
     let cfg = parse(KIMI_DSPARK, &kimi).unwrap();
     assert_eq!(cfg.target_layers, vec![75, 79, 83, 87, 91]);
@@ -124,11 +128,38 @@ fn speculators_dspark() {
                 "\"is_causal\":true,\"use_sliding_window\":true",
             ),
         KIMI_DSPARK.replace("\"sliding_window\":2048", "\"sliding_window\":1"),
-        KIMI_DSPARK.replacen("\"sliding_attention\"", "\"full_attention\"", 1),
         KIMI_DSPARK.replace("\"target_hidden_size\":null", "\"target_hidden_size\":4096"),
+        KIMI_DSPARK.replacen("\"sliding_attention\"", "\"linear_attention\"", 1),
+        KIMI_DSPARK.replace(
+            "\"block_size\":7,",
+            "\"block_size\":7,\"no_rope_layers\":[5],",
+        ),
+        KIMI_DSPARK.replace(
+            "\"block_size\":7,",
+            "\"block_size\":7,\"tap_mode\":\"bad\",",
+        ),
     ] {
         assert!(parse(&bad, &kimi).is_err(), "{bad}");
     }
+    let mixed = parse(
+        &KIMI_DSPARK
+            .replacen("\"sliding_attention\"", "\"full_attention\"", 1)
+            .replace(
+                "\"block_size\":7,",
+                "\"block_size\":7,\"no_rope_layers\":[0],",
+            ),
+        &kimi,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            mixed.layer_window(0),
+            mixed.layer_window(1),
+            mixed.all_sliding_window()
+        ),
+        (None, Some(2048), None)
+    );
+    assert!(mixed.has_sliding_window() && mixed.layer_no_rope(0) && !mixed.layer_no_rope(1));
 
     assert_eq!(cfg.active_shortlist(), Some(256));
 
@@ -149,7 +180,6 @@ fn speculators_dspark() {
             "layers.0.mlp.gate",
             "layers.0.mlp.down",
             "head",
-            "markov_head.markov_w2",
         ] {
             let w = sh
                 .weights
@@ -158,7 +188,13 @@ fn speculators_dspark() {
                 .unwrap();
             assert_ne!(w.ty.placement, Placement::Replicated, "{dot}");
         }
-        // Greedy decode keeps one top-k gather and one reduce.
+        let w2 = sh
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
+            .unwrap();
+        assert_eq!(w2.ty.placement, Placement::Replicated);
+        // Greedy decode keeps one top-k gather and zero reduces.
         let head_w = sh
             .weights
             .iter()
@@ -190,7 +226,7 @@ fn speculators_dspark() {
                 .filter(|&(i, n)| live[i] && matches!(&n.op, Op::Row(r) if r.0.contains(&st)))
                 .count()
         };
-        assert_eq!((after(Stage::AllGather), after(Stage::AllReduce)), (1, 1));
+        assert_eq!((after(Stage::AllGather), after(Stage::AllReduce)), (1, 0));
     }
 }
 
@@ -258,4 +294,10 @@ fn kfly_reads_config() {
     for (a, b) in [("32,", "0,"), ("32,", "129,"), ("false,", "true,")] {
         assert!(parse(&dv.replace(a, b), &fspec).is_err());
     }
+    let dq = dv.replacen("{", r#"{"draft_quant":"int4_all","#, 1);
+    assert_eq!(
+        parse(&dq, &fspec).unwrap().quant,
+        super::DraftQuant::Int4All
+    );
+    assert_eq!(super::DraftQuant::parse("bogus"), None);
 }

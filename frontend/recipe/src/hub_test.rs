@@ -481,16 +481,17 @@ fn serve_range(data: Vec<u8>, size: u64, fault: RangeFault) -> (String, JoinHand
 
 fn check_sparse_ranges() {
     let size: u64 = 16 << 20;
+    let index = "experts/exlr8-layer-003.index.safetensors";
     let cases = [
-        (Files::Headers, "dense/exlr8-dense-000.safetensors", true),
-        (Files::Headers, "ple/exlr8-ple-L001.bin", true),
-        (Files::Headers, "ple/exlr8-ple-L001.json", false),
-        (Files::Headers, "drafter/dflash.q4_0.pack", true),
-        (Files::Whole, "dense/exlr8-dense-000.safetensors", false),
-        (Files::Whole, "drafter/dflash.q4_0.pack", false),
+        (Files::Headers, index, size - 1, true),
+        (Files::Headers, "ple/exlr8-ple-L001.bin", size, true),
+        (Files::Headers, "ple/exlr8-ple-L001.json", size, false),
+        (Files::Headers, "drafter/dflash.q4_0.pack", size, true),
+        (Files::Whole, "dense/exlr8-dense-000.safetensors", size, false),
+        (Files::Whole, "drafter/dflash.q4_0.pack", size, false),
     ];
-    for (files, name, want) in cases {
-        assert_eq!(header_only(files, name, size), want, "{name}");
+    for (files, name, bytes, want) in cases {
+        assert_eq!(header_only(files, name, bytes), want, "{name}");
     }
     let scale_bytes: Vec<u8> = [1.5f32, 2.5, 3.5, 4.5]
         .iter()

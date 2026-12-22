@@ -2,12 +2,14 @@
 
 use super::{
     DIARIZE_INPUT_US, DIARIZE_SECONDS, TranscribeError, Transcription, decode_pcm, file_ext,
-    secs_to_us, transcribe_audio,
+    secs_to_us, transcribe_pcm,
 };
 use crate::api::{Diarization, DiarizeRequest, Model, WordTimestamp};
 use serde::Serialize;
 use std::time::Instant;
+use tessera_engine::Knobs;
 use tessera_engine::metrics::enter_request;
+use tessera_engine::progress::{Progress, Unit};
 use tessera_http::form::{multipart_parts, trim_field};
 
 /// Parsed audio transcription or diarization request fields.
@@ -28,8 +30,8 @@ pub struct AudioForm {
 
 impl AudioForm {
     /// The file as 16 kHz mono PCM, and its duration.
-    pub(super) fn pcm(&self) -> Result<(Vec<f32>, f64), TranscribeError> {
-        let decoded = decode_pcm(&self.file, self.ext.as_deref());
+    pub(super) fn pcm(&self, knobs: &Knobs) -> Result<(Vec<f32>, f64), TranscribeError> {
+        let decoded = decode_pcm(&self.file, self.ext.as_deref(), knobs);
         decoded.map_err(|e| TranscribeError::bad(e.to_string(), "file"))
     }
 }
@@ -43,6 +45,30 @@ pub enum DiarizeMode {
     Require,
     /// Skip diarization even when the model supports it.
     Off,
+}
+
+/// One timed transcript segment with optional speaker and words.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AudioSegment {
+    pub start: f64,
+    pub end: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<WordTimestamp>>,
+}
+
+/// Live progress and streaming callbacks for offline audio runs.
+#[derive(Default)]
+pub struct AudioHooks<'a> {
+    pub progress: Progress,
+    pub on_decode: Option<&'a mut dyn FnMut(f64)>,
+    pub on_text: Option<&'a mut dyn FnMut(&str)>,
+    pub on_segment: Option<&'a mut dyn FnMut(&AudioSegment)>,
 }
 
 /// Output from [`run_audio`], either diarized or plain text.
@@ -69,6 +95,14 @@ impl AudioBody {
 
     fn text(bytes: Vec<u8>) -> Self {
         let content_type = "text/plain; charset=utf-8";
+        Self {
+            content_type,
+            bytes,
+        }
+    }
+
+    fn jsonl(bytes: Vec<u8>) -> Self {
+        let content_type = "application/x-ndjson";
         Self {
             content_type,
             bytes,
@@ -116,7 +150,7 @@ fn bad_temp() -> TranscribeError {
 
 fn check_format(fmt: &str) -> Result<(), TranscribeError> {
     match fmt {
-        "json" | "verbose_json" | "diarized_json" | "text" | "rttm" => Ok(()),
+        "json" | "jsonl" | "verbose_json" | "diarized_json" | "text" | "rttm" => Ok(()),
         other => Err(unsupported(other)),
     }
 }
@@ -184,18 +218,131 @@ pub(crate) fn parse_form(content_type: &str, body: &[u8]) -> Result<AudioForm, T
     Ok(form)
 }
 
-/// Decodes audio and runs the model's speaker diarizer.
-pub(crate) fn diarize_audio(
+/// Formats seconds as `MM:SS.ss` with centisecond rounding carry.
+pub fn format_clock(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "00:00.00".into();
+    }
+    let cs = (secs * 100.0).round() as u64;
+    let mins = cs / 6000;
+    let rem = cs % 6000;
+    format!("{mins:02}:{:02}.{:02}", rem / 100, rem % 100)
+}
+
+/// Groups timed words into sentence or pause segments.
+pub fn group_words(words: &[WordTimestamp], language: Option<&str>) -> Vec<AudioSegment> {
+    let mut out = Vec::new();
+    let mut cur: Vec<WordTimestamp> = Vec::new();
+    let flush = |cur: &mut Vec<WordTimestamp>, out: &mut Vec<AudioSegment>| {
+        if cur.is_empty() {
+            return;
+        }
+        let start = cur[0].start;
+        let end = cur.last().map_or(start, |w| w.end);
+        let text = cur
+            .iter()
+            .map(|w| w.word.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push(AudioSegment {
+            start,
+            end,
+            speaker: None,
+            text: Some(text),
+            language: language.map(str::to_string),
+            words: Some(std::mem::take(cur)),
+        });
+    };
+    for word in words {
+        if let Some(prev) = cur.last() {
+            let gap = word.start - prev.end;
+            let span = word.end - cur[0].start;
+            let ends_sentence = prev.word.ends_with(['.', '?', '!']);
+            if gap >= 1.0 || ends_sentence || span > 15.0 {
+                flush(&mut cur, &mut out);
+            }
+        }
+        cur.push(word.clone());
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// Converts any audio outcome into timed JSONL-ready segments.
+pub fn outcome_segments(outcome: &AudioOutcome) -> Vec<AudioSegment> {
+    match outcome {
+        AudioOutcome::Diarized(out) => {
+            if out.segments.is_empty() {
+                if let Some(text) = out.text.as_ref().filter(|t| !t.is_empty()) {
+                    return vec![AudioSegment {
+                        start: 0.0,
+                        end: out.duration,
+                        speaker: None,
+                        text: Some(text.clone()),
+                        language: out.language.clone(),
+                        words: None,
+                    }];
+                }
+                return Vec::new();
+            }
+            let mut segs = Vec::with_capacity(out.segments.len());
+            for seg in &out.segments {
+                segs.push(AudioSegment {
+                    start: seg.start,
+                    end: seg.end,
+                    speaker: Some(seg.speaker.clone()),
+                    text: seg.text.clone(),
+                    language: out.language.clone(),
+                    words: seg.words.clone(),
+                });
+            }
+            segs
+        }
+        AudioOutcome::Plain(out) => {
+            if !out.segments.is_empty() {
+                return out.segments.clone();
+            }
+            if let Some(words) = &out.words {
+                return group_words(words, out.language.as_deref());
+            }
+            if !out.text.is_empty() {
+                return vec![AudioSegment {
+                    start: 0.0,
+                    end: out.duration,
+                    speaker: None,
+                    text: Some(out.text.clone()),
+                    language: out.language.clone(),
+                    words: None,
+                }];
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// Runs the model's speaker diarizer on decoded PCM.
+fn diarize_pcm(
     model: &Model,
     form: &AudioForm,
+    pcm_16k: Vec<f32>,
+    duration: f64,
     format: &str,
+    hooks: &mut AudioHooks<'_>,
 ) -> Result<Diarization, TranscribeError> {
     let diarizer = model
         .diarize
         .as_ref()
         .ok_or_else(|| TranscribeError::err(404, "the model does not diarize audio"))?;
+    let label = form.filename.as_deref().unwrap_or("audio");
+    let verb = if model.generator.is_some() || model.stream_asr.is_some() {
+        "transcribe & diarize"
+    } else {
+        "diarize"
+    };
+    let step = hooks
+        .progress
+        .step(format!("{verb} {label}"), Unit::Items, None);
     let started = Instant::now();
-    let (pcm_16k, duration) = form.pcm()?;
     let req = DiarizeRequest {
         pcm_16k,
         duration,
@@ -208,11 +355,41 @@ pub(crate) fn diarize_audio(
         timestamps: form.timestamps,
     };
     let _running = enter_request(0, model.generator.is_none());
-    let out = diarizer.diarize(&req).map_err(TranscribeError::model)?;
+    let res = diarizer.diarize(&req).map_err(TranscribeError::model);
     drop(_running);
+    let out = res?;
+    step.finish();
     DIARIZE_INPUT_US.add(secs_to_us(duration));
     DIARIZE_SECONDS.observe(started.elapsed().as_micros() as u64);
+    if let Some(cb) = hooks.on_segment.as_deref_mut() {
+        for seg in &outcome_segments(&AudioOutcome::Diarized(out.clone())) {
+            cb(seg);
+        }
+    }
     Ok(out)
+}
+
+/// Decodes audio and runs the model's speaker diarizer.
+pub(crate) fn diarize_audio(
+    model: &Model,
+    form: &AudioForm,
+    format: &str,
+) -> Result<Diarization, TranscribeError> {
+    if model.diarize.is_none() {
+        return Err(TranscribeError::err(
+            404,
+            "the model does not diarize audio",
+        ));
+    }
+    let (pcm_16k, duration) = form.pcm(&model.knobs)?;
+    diarize_pcm(
+        model,
+        form,
+        pcm_16k,
+        duration,
+        format,
+        &mut AudioHooks::default(),
+    )
 }
 
 /// Decodes, diarizes, and formats an audio request.
@@ -226,12 +403,13 @@ pub(crate) fn run_diarize(
     format_diarize(&out, format, &model.info.name, form.filename.as_deref())
 }
 
-/// Runs diarized or plain transcription based on `mode`.
+/// Runs diarized or plain transcription with live hooks.
 pub fn run_audio(
     model: &Model,
     form: &AudioForm,
     mode: DiarizeMode,
     format: &str,
+    hooks: &mut AudioHooks<'_>,
 ) -> Result<AudioOutcome, TranscribeError> {
     check_format(format)?;
     validate_form(form)?;
@@ -240,10 +418,13 @@ pub fn run_audio(
         DiarizeMode::Off => false,
         DiarizeMode::Auto => model.diarize.is_some(),
     };
-    if use_diarize {
-        return diarize_audio(model, form, format).map(AudioOutcome::Diarized);
+    if use_diarize && model.diarize.is_none() {
+        return Err(TranscribeError::err(
+            404,
+            "the model does not diarize audio",
+        ));
     }
-    if matches!(format, "diarized_json" | "rttm") {
+    if !use_diarize && matches!(format, "diarized_json" | "rttm") {
         let msg = match mode {
             DiarizeMode::Off => format!("format {format} requires diarization"),
             DiarizeMode::Auto => format!("format {format} requires a diarizing model"),
@@ -251,7 +432,19 @@ pub fn run_audio(
         };
         return Err(TranscribeError::bad(msg, "response_format"));
     }
-    transcribe_audio(model, form).map(AudioOutcome::Plain)
+    let label = form.filename.as_deref().unwrap_or("audio");
+    let dec = hooks
+        .progress
+        .step(format!("decode {label}"), Unit::Items, None);
+    let (pcm, duration) = form.pcm(&model.knobs)?;
+    dec.finish();
+    if let Some(cb) = hooks.on_decode.as_deref_mut() {
+        cb(duration);
+    }
+    if use_diarize {
+        return diarize_pcm(model, form, pcm, duration, format, hooks).map(AudioOutcome::Diarized);
+    }
+    transcribe_pcm(model, form, &pcm, duration, hooks).map(AudioOutcome::Plain)
 }
 
 #[derive(Serialize)]
@@ -377,11 +570,40 @@ fn format_openai(out: &Diarization) -> Result<AudioBody, TranscribeError> {
     AudioBody::encode(&body)
 }
 
+fn format_jsonl(segments: &[AudioSegment]) -> Result<AudioBody, TranscribeError> {
+    let mut bytes = Vec::new();
+    for seg in segments {
+        serde_json::to_writer(&mut bytes, seg)
+            .map_err(|e| TranscribeError::err(500, format!("encode jsonl: {e}")))?;
+        bytes.push(b'\n');
+    }
+    Ok(AudioBody::jsonl(bytes))
+}
+
 /// Formats a plain transcription result into a response body.
 pub fn format_plain(out: &Transcription, format: &str) -> Result<AudioBody, TranscribeError> {
     let lang = out.language.as_deref().unwrap_or_default();
     match format {
         "text" => Ok(AudioBody::text(out.text.as_bytes().to_vec())),
+        "jsonl" => {
+            let segs = if !out.segments.is_empty() {
+                out.segments.clone()
+            } else if let Some(words) = &out.words {
+                group_words(words, out.language.as_deref())
+            } else if !out.text.is_empty() {
+                vec![AudioSegment {
+                    start: 0.0,
+                    end: out.duration,
+                    speaker: None,
+                    text: Some(out.text.clone()),
+                    language: out.language.clone(),
+                    words: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            format_jsonl(&segs)
+        }
         "verbose_json" => {
             let mut v = serde_json::json!({
                 "task": "transcribe",
@@ -412,6 +634,7 @@ pub fn format_diarize(
 ) -> Result<AudioBody, TranscribeError> {
     match format {
         "json" => AudioBody::encode(out),
+        "jsonl" => format_jsonl(&outcome_segments(&AudioOutcome::Diarized(out.clone()))),
         "verbose_json" => AudioBody::encode(&Verbose {
             task: "diarize",
             model,

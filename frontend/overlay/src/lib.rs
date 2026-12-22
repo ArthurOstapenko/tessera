@@ -1,27 +1,13 @@
 //! Generic weight overlays: LoRA, spectral edits, deltas and replacements.
 
+tessera_automod::dir!("src", private, skip = ["adapters", "keys", "merge"]);
 pub mod adapters;
-mod alpha;
-mod delta;
-#[cfg(test)]
-mod delta_test;
-mod graph;
-#[cfg(test)]
-mod graph_test;
 mod keys;
 pub mod merge;
-mod names;
-mod offer;
-#[cfg(test)]
-mod overlay_test;
-mod parse;
-#[cfg(test)]
-mod parse_test;
-mod spec;
 
 pub use delta::{Adapter, Axis, Delta, Half};
 pub use graph::{GraphOverlay, apply_overlays};
-pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, scatter};
+pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, register};
 pub use names::Modules;
 pub use offer::{LoraOffer, OverlayOffer};
 pub use spec::{Apply, Block, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
@@ -319,6 +305,13 @@ pub struct Plan {
     pub pins: Pins,
 }
 
+/// Drops a stale calibrated input scale for `path`.
+fn drop_scale(pins: &mut Pins, path: &str) {
+    if pins.input_scales.contains_key(path) {
+        Arc::make_mut(&mut pins.input_scales).remove(path);
+    }
+}
+
 /// Drops earlier graph overlays targeting `weight` before a replacement.
 fn clear_graph_weight(
     weight: u32,
@@ -415,6 +408,7 @@ fn plan_stage(
                     if spec.apply == Apply::Graph {
                         return Err(format!("replace `{w_path}` cannot use apply=graph").into());
                     }
+                    drop_scale(&mut pins, &w_path);
                     clear_graph_weight(at as u32, &mut graph_ops, &mut extra);
                     float_terms.remove(&at);
                     if is_float {
@@ -442,10 +436,14 @@ fn plan_stage(
                     Apply::Auto => !is_float,
                 };
                 if !use_graph {
+                    drop_scale(&mut pins, &w_path);
                     float_terms.entry(at).or_default().push(term);
                 } else if let Some((g_op, [w1, w2])) = graph_term(at as u32, &term) {
                     if !matmul_ok[at] {
                         return Err(format!("graph overlay `{w_path}` is not a matmul").into());
+                    }
+                    if matches!(g_op, GraphOverlay::Spectral { right: true, .. }) {
+                        drop_scale(&mut pins, &w_path);
                     }
                     graph_ops.push(g_op);
                     extra.extend([w1, w2]);

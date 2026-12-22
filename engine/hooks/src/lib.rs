@@ -8,40 +8,28 @@ use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
-pub mod coalesce;
-pub mod guide;
-#[cfg(test)]
-mod guide_test;
-pub mod gumbel;
-pub mod kept;
-#[cfg(test)]
-mod kept_test;
-pub mod lanes;
+tessera_automod::dir!(
+    "src",
+    skip = ["place", "slot_snaps", "taps", "wire_test", "yoco"]
+);
 mod place;
-pub mod ple;
-#[cfg(test)]
-mod ple_test;
-pub mod recipe_key;
-pub mod sample;
-#[cfg(test)]
-mod sample_test;
 mod slot_snaps;
-#[cfg(test)]
-mod slot_snaps_test;
 mod taps;
-#[cfg(test)]
-mod taps_test;
-pub mod visual;
+mod yoco;
 
 pub use coalesce::{
     CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, take_cut, trim_slot_rows,
 };
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use gumbel::GumbelKey;
-pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
-pub use lanes::Lanes;
+pub use kept::{
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, KeptGrowSnapshot, SnapTrack,
+};
+pub use lanes::{Lanes, LanesSnapshot};
+pub use marks::{Marks, mark_len};
 pub use place::{
-    Place, open_rank, own_unshard_elems, resolve_activations, resolve_engine, stored_device,
+    Place, open_rank, own_shared, own_unshard_elems, resolve_activations, resolve_engine,
+    stored_device,
 };
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
@@ -54,6 +42,7 @@ pub use taps::{
     split_taps,
 };
 pub use visual::{VisualPrompt, VisualSpan, match_key};
+pub use yoco::yoco_tail_split;
 
 /// Shared flag set when the caller cancels an answer.
 #[derive(Clone, Debug, Default)]
@@ -360,6 +349,30 @@ pub enum Event {
     /// Each read's logits, in the request's order.
     Scores(Vec<Vec<f32>>),
     Done(Reason),
+    /// This request failed without stopping the server.
+    Error {
+        message: String,
+        retryable: bool,
+    },
+}
+
+impl Event {
+    /// Error event when `err` is a memory budget failure.
+    pub fn over_budget(err: &Error, retryable: bool) -> Option<Self> {
+        over_budget_msg(err).map(|message| Self::Error { message, retryable })
+    }
+}
+
+/// Formatted message when `err` is a memory budget error.
+pub fn over_budget_msg(err: &Error) -> Option<String> {
+    match err {
+        Error::Run(tessera_run::Error::OverBudget {
+            planned: 0,
+            budget: 0,
+        }) => Some("request exceeded a peer rank's memory budget".into()),
+        Error::Run(e @ tessera_run::Error::OverBudget { .. }) => Some(e.to_string()),
+        _ => None,
+    }
 }
 
 /// Takes each event. `false` ends the answer early.
@@ -404,12 +417,20 @@ pub enum Error {
     Stateful,
     #[error("guides need a single-rank speculative loop")]
     Guided,
-    #[error("plan variant {0} places weights unlike the loaded plan")]
-    VariantWeights(usize),
     #[error("a rank message does not decode")]
     Wire,
     #[error("live sequence: {0}")]
     Live(&'static str),
+}
+
+impl Error {
+    /// Whether this error is a memory budget or OOM.
+    pub fn is_oom(&self) -> bool {
+        matches!(
+            self,
+            Self::Run(r) if r.is_oom() || matches!(r, tessera_run::Error::Streaming { .. })
+        )
+    }
 }
 
 /// A token at a position, in a slot's sequence.
@@ -455,6 +476,24 @@ pub fn row_bucket(n: usize) -> usize {
     }
 }
 
+/// Cuts a prompt chunk just above a bucket step.
+pub fn pad_cut(n: usize) -> usize {
+    if n <= tessera_engine_settings::FAST_MAX_ROWS {
+        return n;
+    }
+    let upper = row_bucket(n);
+    let lower = if upper.is_power_of_two() {
+        upper - (upper >> 2)
+    } else {
+        upper / 3 * 2
+    };
+    if (n - lower) * 2 <= upper - lower {
+        lower
+    } else {
+        n
+    }
+}
+
 /// Coarse row buckets for 1-layer MTP launches.
 pub fn mtp_row_bucket(m: usize) -> usize {
     if m <= 4 {
@@ -471,7 +510,7 @@ pub fn mtp_buckets(cap: usize) -> Vec<usize> {
 }
 
 /// Callback fired with the device tap address once taps finish.
-pub type TapCb<'a> = &'a mut dyn FnMut(u64) -> Result<(), Error>;
+pub type TapCb<'a> = &'a mut dyn FnMut(u64, usize) -> Result<(), Error>;
 
 /// The engine calls that speculative decoders make.
 pub trait Hooks {
@@ -514,6 +553,28 @@ pub trait Hooks {
     /// Whether host memory has room for `n` more state snapshots.
     fn snap_room(&self, _n: usize) -> bool {
         true
+    }
+    /// Whether one rank holds every slot's state in dense rows.
+    fn marks_fit(&mut self) -> bool {
+        false
+    }
+    /// Configured prompt-token spacing between prefix marks.
+    fn marks_grain(&self) -> usize {
+        1024
+    }
+    /// Bytes of one slot's kept state before `upto`, if copyable.
+    fn mark_size(&mut self, _upto: usize) -> Option<usize> {
+        None
+    }
+    /// Saves (`save`) or restores `slot`'s kept state before `upto`.
+    fn copy_mark(
+        &mut self,
+        _slot: u32,
+        _upto: usize,
+        _bytes: &mut [u8],
+        _save: bool,
+    ) -> Result<bool, Error> {
+        Ok(false)
     }
     /// Seeds `slot`'s PLE token history after prefix adoption.
     fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
@@ -658,6 +719,20 @@ pub trait Hooks {
     ) -> Result<usize, Error>;
     /// Writes a finished slot's pages to the KV store.
     fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool);
+    /// Writes a stateful slot's KV pages and recurrent state snapshots.
+    fn spill_stateful_kv(
+        &mut self,
+        _kept: Option<&Kept>,
+        _slot: u32,
+        _history: &[u32],
+        _snaps: &[(usize, u32)],
+        _lead: bool,
+    ) {
+    }
+    /// Whether this target carries an attached KV store.
+    fn has_kv_store(&self) -> bool {
+        false
+    }
     /// Synchronizes the minimum of `value` across all ranks.
     fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
         Ok(value)
@@ -675,6 +750,10 @@ pub trait Hooks {
         _count: usize,
     ) -> Result<usize, Error> {
         Ok(0)
+    }
+    /// Loads recurrent state for `pages` of `tokens` into `slot`.
+    fn load_kv_state(&mut self, _slot: u32, _tokens: &[u32], _pages: usize) -> Result<bool, Error> {
+        Ok(false)
     }
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
@@ -905,7 +984,16 @@ pub fn top1_lp(best: Option<f32>, vals: impl Iterator<Item = f32>) -> f32 {
     if sum > 0.0 { -sum.ln() } else { f32::NAN }
 }
 
-#[cfg(test)]
-mod bucket_test;
+/// Drafter graph, wants, dimensions and device for offline probes.
+pub struct DraftProbe<'a> {
+    pub graph: &'a tessera_graph::Graph,
+    pub wants: tessera_lower::Wants,
+    pub slots: usize,
+    pub context: usize,
+    pub block: usize,
+    pub cost: &'a tessera_lower::Device,
+    pub name: String,
+}
+
 #[cfg(all(test, target_pointer_width = "64"))]
 mod wire_test;

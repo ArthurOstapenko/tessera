@@ -3,7 +3,7 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use tessera_engine::testing::{
-    collect_ids as ids, gen_events as events, open_engine, open_target, req, row,
+    answer, collect_ids as ids, gen_events as events, open_engine, open_target, req, row,
     step_feeds as feeds,
 };
 use tessera_engine::{
@@ -11,17 +11,17 @@ use tessera_engine::{
     Filed, Guide, Knobs, Launch, Model, Pick, Read, Reads, Reason, Request, Row, Shape, Site,
     Steps, Weight,
 };
-use tessera_graph::{Graph, Role};
+use tessera_graph::{Dim, DimName as D, Graph, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
-use tessera_lower::{Pins, Recipe, Settings, kept, rules};
+use tessera_lower::{Device, Pins, Platform, Recipe, Settings, Step, kept, lower, rules};
 use tessera_models::decoder::{Config, stepper};
-use tessera_models::mla;
 use tessera_models::shared::Swiglu;
+use tessera_models::{bailing, mla};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::DimName::Picks;
-use tessera_trace::Norm;
+use tessera_trace::{EntryKind, Model as Tm, Norm, Port};
 
 /// The interpreter's likeliest id per row of one launch.
 fn step(g: &Graph, weights: &[Tensor], store: &mut Store, rows: &[Row]) -> Vec<u32> {
@@ -813,15 +813,170 @@ fn cancel_prefill() {
     assert!(batch.step().unwrap() && batch.busy());
     cs.iter().for_each(tessera_engine::Cancel::set);
     assert!(!batch.step().unwrap() && !batch.busy());
-    let out = Arc::new(Mutex::new(Vec::new()));
-    let got = out.clone();
-    batch.submit(
-        req(&prompt[..8], 2),
-        Box::new(move |e| {
-            got.lock().unwrap().push(e);
-            true
-        }),
+    assert_eq!(ids(&answer(&mut batch, req(&prompt[..8], 2))).len(), 2);
+}
+
+#[test]
+fn over_budget_recovers() {
+    let peer = tessera_engine::Error::Run(tessera_run::Error::OverBudget {
+        planned: 0,
+        budget: 0,
+    });
+    let peer_msg = tessera_engine::over_budget_msg(&peer).unwrap();
+    assert!(peer_msg.contains("peer") && !peer_msg.contains("0 bytes"));
+    let open = |s: &Settings| open_sized(19, [2, 64], Steps::Plain, Recipe::default(), s).2;
+    let measure = |prompt: &[u32], chunk: Option<usize>| {
+        let mut eng = open(&Settings::default());
+        let mut b = Batch::new(&mut eng, Box::new(Fair));
+        if let Some(c) = chunk {
+            b.budget(c);
+        }
+        b.submit(req(prompt, 1), Box::new(|_| true));
+        while b.step().unwrap() {}
+        eng.bytes()
+    };
+    let short = [1u32, 2, 3];
+    let mut long = short.to_vec();
+    long.extend((4..=48).map(|i| (i % 15 + 1) as u32));
+    let (small_b, big_b) = (measure(&short, None), measure(&long, Some(8)));
+    assert!(big_b > small_b, "{big_b} <= {small_b}");
+    let cfg = Settings {
+        memory: tessera_engine::Memory::Bytes(small_b),
+        ..Settings::default()
+    };
+    let mut eng = open(&cfg);
+    let mut batch = Batch::new(&mut eng, Box::new(Fair));
+    batch.reuse();
+    batch.budget(8);
+    let collect = |b: &mut Batch<'_>, prompt: &[u32]| answer(b, req(prompt, 2));
+    // Seed cached prefix, reject multi-chunk over-budget prompt, confirm prefix kept.
+    let first = collect(&mut batch, &short);
+    assert_eq!(ids(&first).len(), 2);
+    let errs = collect(&mut batch, &long);
+    assert!(
+        matches!(
+            errs.as_slice(),
+            [Event::Error {
+                message: m,
+                retryable: false,
+            }] if m.contains(&small_b.to_string())
+        ),
+        "{errs:?}"
     );
-    while batch.step().unwrap() {}
-    assert_eq!(ids(&out.lock().unwrap()).len(), 2);
+    let second = collect(&mut batch, &short);
+    assert_eq!(ids(&second), ids(&first));
+    assert!(
+        second
+            .iter()
+            .any(|e| matches!(e, Event::Kept(k) if *k >= 2))
+    );
+    // Runtime contention fails the heavier request while survivor matches greedy.
+    let mid: Vec<u32> = (1..=16).map(|i| i % 15 + 1).collect();
+    let mid_b = measure(&mid, None);
+    let mut eng2 = open(&Settings {
+        memory: tessera_engine::Memory::Bytes(mid_b),
+        ..Settings::default()
+    });
+    let mut b2 = Batch::new(&mut eng2, Box::new(Fair));
+    let ((ts, rs), (tm, rm)) = (channel(), channel());
+    b2.submit(req(&short, 2), Box::new(move |e| ts.send(e).is_ok()));
+    b2.submit(req(&mid, 2), Box::new(move |e| tm.send(e).is_ok()));
+    while b2.step().unwrap() {}
+    assert_eq!(ids(&rs.try_iter().collect::<Vec<_>>()), ids(&first));
+    let m_evs: Vec<Event> = rm.try_iter().collect();
+    assert!(
+        matches!(
+            m_evs.as_slice(),
+            [Event::Error {
+                retryable: true,
+                ..
+            }]
+        ),
+        "{m_evs:?}"
+    );
+}
+
+#[test]
+fn lazy_open_bounds() {
+    use tessera_engine::progress::Progress;
+    use tessera_graph::{Dim, DimName::*, EntryKind, Port, TensorType};
+    use tessera_trace::{Linear, PathSeg, Weights};
+    let m = tessera_trace::Model::new(vec![Dim::bounded(Rows, 4096), Dim::fixed(Hidden, 256)]);
+    let w = Linear::declare(
+        &m,
+        &mut vec![PathSeg::Field("w".into())],
+        &[Hidden.into(), Hidden.into()],
+    );
+    let ty = TensorType::new(
+        tessera_graph::Shape(vec![Rows.into(), Hidden.into()]),
+        DType::F32,
+    );
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Tokens,
+            ty,
+        }],
+    );
+    let y = x.matmul(&w).act(tessera_trace::Act::Gelu);
+    let g = m.finish([(Role::Logits, &y)]);
+    let ws = vec![Weight::Floats(Tensor::zeros(vec![256, 256], DType::F32))];
+    let (s, r, p) = (Settings::default(), Recipe::default(), Progress::default());
+    let eager = {
+        let guard = tessera_engine::sizer::sizing();
+        let _m = Model::open_loaded(g.clone(), &r, &s, &ws, &p).unwrap();
+        guard.sized().scratch
+    };
+    let guard = tessera_engine::sizer::sizing();
+    let mut lazy = Model::open_loaded_lazy(g, &r, &s, &ws, &p).unwrap();
+    let before = guard.sized().scratch;
+    lazy.plan_for(&[Tensor::zeros(vec![64, 256], DType::F32)])
+        .unwrap();
+    let planned = guard.sized().scratch;
+    assert!(
+        before < planned && planned < eager,
+        "{before} {planned} {eager}"
+    );
+}
+
+#[test]
+fn noaux_side_lane() {
+    let dev = Device::guess(&Settings::default()).on(Platform::preset("cuda", "sm_121").unwrap());
+    let g = bailing::stepper::<bailing::Moe>(&bailing::Config::small());
+    let plan = lower(&g, 0, &[(D::Rows, 1), (D::Seqs, 1), (D::Context, 16)], &dev).unwrap();
+    let st = &plan.steps;
+    let is_rt = |s: &Step| s.kernel.name() == "cuda_noaux_group_route";
+    let (rt, w) = st.iter().enumerate().find(|(_, s)| is_rt(s)).unwrap();
+    let pr = (0..rt).rfind(|&i| st[i].write == w.reads[0]).unwrap();
+    let mut outs = vec![(w.write.buffer, w.write.offset)];
+    outs.extend(w.also.iter().map(|s| (s.buffer, s.offset)));
+    let hit = |s: &Step| s.reads.iter().any(|r| outs.contains(&(r.buffer, r.offset)));
+    let join = rt + 1 + st[rt + 1..].iter().position(hit).unwrap();
+    assert!(w.kernel.side_route() && (st[pr].lane, w.lane) == (3, 3));
+    assert!(st[rt + 1..join].iter().any(|s| s.lane == 0));
+    let (r, h, e, k) = (D::Rows, D::Hidden, D::Experts, D::TopK);
+    let (g0, g1, g2) = (D::named("G"), D::named("GS"), D::named("KG"));
+    let fx = [(h, 64), (e, 8), (k, 2), (g0, 4), (g1, 2), (g2, 2)].map(|(d, n)| Dim::fixed(d, n));
+    let m = Tm::new([&[Dim::bounded(r, 128)][..], &fx].concat());
+    let pt = |s| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(s, DType::F32),
+    };
+    let ps = [[r, h], [e, h], [e, h], [h, k], [h, k]].map(pt);
+    let [x, w1, w2, wa, wb] = m.entry(EntryKind::Step, ps);
+    let route = |sc: tessera_trace::Tensor| {
+        let grp = sc.reshape(vec![r.into(), g0.into(), g1.into()]);
+        let scg = grp.take(&grp.top_k(2u64)).mean(2).scale(2.0);
+        let kept = scg.take(&scg.top_k(g2)).scale(-1.0);
+        let gap = scg.add(&kept.take(&kept.top_k(1u64)).expand(1, g0));
+        let dr = gap.scale(1.267_650_6e30).max(-1.0).min(0.0).scale(1e30);
+        let r2 = dr.reshape(vec![r.into(), g0.into(), 1u64.into()]);
+        let r2 = r2.expand(2, g1).reshape(vec![r.into(), e.into()]);
+        sc.take(&sc.add(&r2).top_k(k)).unit_sum().scale(2.5)
+    };
+    let [oa, ob] = [(w1, wa), (w2, wb)].map(|(wr, wo)| route(x.matmul_rows(&wr)).matmul_rows(&wo));
+    let g2 = m.finish([(Role::Logits, &oa), (Role::Logits, &ob)]);
+    let st2 = &lower(&g2, 0, &[(r, 1)], &dev).unwrap().steps;
+    let rts = st2.iter().filter(|s| is_rt(s) && s.kernel.side_route());
+    assert!(rts.count() == 2 && st2.iter().map(|s| s.lane).eq([3, 3, 0, 0, 0, 0]));
 }

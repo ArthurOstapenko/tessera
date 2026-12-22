@@ -4,25 +4,14 @@
 #include <metal_stdlib>
 using namespace metal;
 
-static inline float rp_bf16_to_f32(ushort u) {
-    return as_type<float>(uint(u) << 16u);
-}
-
-static inline ushort rp_f32_to_bf16(float f) {
-    uint u = as_type<uint>(f);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return ushort((u >> 16u) | 0x0040u);
-    }
-    uint bias = 0x7FFFu + ((u >> 16u) & 1u);
-    return ushort((u + bias) >> 16u);
-}
+#include <tessera/1/num>
 
 static inline float rp_load1(const device uchar* p, uint fmt, ulong idx) {
     if (fmt == 0u) {
         return reinterpret_cast<const device float*>(p)[idx];
     }
     if (fmt == 1u) {
-        return rp_bf16_to_f32(reinterpret_cast<const device ushort*>(p)[idx]);
+        return from_bf16(reinterpret_cast<const device ushort*>(p)[idx]);
     }
     return float(reinterpret_cast<const device half*>(p)[idx]);
 }
@@ -31,7 +20,7 @@ static inline void rp_store1(device uchar* p, uint fmt, ulong idx, float v) {
     if (fmt == 0u) {
         reinterpret_cast<device float*>(p)[idx] = v;
     } else if (fmt == 1u) {
-        reinterpret_cast<device ushort*>(p)[idx] = rp_f32_to_bf16(v);
+        reinterpret_cast<device ushort*>(p)[idx] = to_bf16(v);
     } else {
         reinterpret_cast<device half*>(p)[idx] = half(v);
     }
@@ -46,10 +35,10 @@ static inline float4 rp_load4_t(const device uchar* p, ulong idx) {
         ushort4 q = ushort4(*reinterpret_cast<const device packed_ushort4*>(
             reinterpret_cast<const device ushort*>(p) + idx));
         return float4(
-            rp_bf16_to_f32(q.x),
-            rp_bf16_to_f32(q.y),
-            rp_bf16_to_f32(q.z),
-            rp_bf16_to_f32(q.w));
+            from_bf16(q.x),
+            from_bf16(q.y),
+            from_bf16(q.z),
+            from_bf16(q.w));
     } else {
         half4 h = half4(*reinterpret_cast<const device packed_half4*>(
             reinterpret_cast<const device half*>(p) + idx));
@@ -64,10 +53,10 @@ static inline void rp_store4_t(device uchar* p, ulong idx, float4 v) {
             reinterpret_cast<device float*>(p) + idx) = packed_float4(v);
     } else if constexpr (FMT == 1u) {
         ushort4 q = ushort4(
-            rp_f32_to_bf16(v.x),
-            rp_f32_to_bf16(v.y),
-            rp_f32_to_bf16(v.z),
-            rp_f32_to_bf16(v.w));
+            to_bf16(v.x),
+            to_bf16(v.y),
+            to_bf16(v.z),
+            to_bf16(v.w));
         *reinterpret_cast<device packed_ushort4*>(
             reinterpret_cast<device ushort*>(p) + idx) = packed_ushort4(q);
     } else {
@@ -145,10 +134,10 @@ static inline void rp_rotate_pair(
         device ushort* xu = reinterpret_cast<device ushort*>(x) + base;
         uint a = ADJACENT ? (2u * pair) : pair;
         uint b = ADJACENT ? (a + 1u) : (pairs + pair);
-        float x0 = rp_bf16_to_f32(xu[a]);
-        float x1 = rp_bf16_to_f32(xu[b]);
-        xu[a] = rp_f32_to_bf16(x0 * c - x1 * sn);
-        xu[b] = rp_f32_to_bf16(x0 * sn + x1 * c);
+        float x0 = from_bf16(xu[a]);
+        float x1 = from_bf16(xu[b]);
+        xu[a] = to_bf16(x0 * c - x1 * sn);
+        xu[b] = to_bf16(x0 * sn + x1 * c);
     } else {
         device half* xh = reinterpret_cast<device half*>(x) + base;
         uint a = ADJACENT ? (2u * pair) : pair;

@@ -10,16 +10,16 @@ use tessera_lower::module::Target;
 const METAL_FIRST_CHUNK: usize = 64;
 const METAL_NEXT_CHUNK: usize = 512;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "metal_replay" as ReplayKnobs;
     first_chunk = METAL_FIRST_CHUNK, knob 8..=256;
     next_chunk = METAL_NEXT_CHUNK, knob 32..=2048;
 }
 
-const GB10_L2_PERSIST_MIB: usize = 4;
+const GB10_L2_PERSIST_MIB: usize = 0;
 const L2_PERSIST_MAX_ROWS: usize = 16;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_l2_persist" as L2PersistKnobs;
     mib, knob 0..=64, unset;
     max_rows = L2_PERSIST_MAX_ROWS, knob 0..=256;
@@ -58,11 +58,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return (0, 0, 0);
         }
         match self.base.held.scratch_tail(&self.base.plan) {
-            Some((buf, need)) if need > 0 => (
-                device_buf::<D>(buf).device_ptr(),
-                need.min(buf.bytes()),
-                persist,
-            ),
+            Some((buf, need)) if need > 0 => {
+                (device_buf::<D>(buf).device_ptr(), buf.bytes(), persist)
+            }
             _ => (0, 0, 0),
         }
     }

@@ -94,8 +94,8 @@ fn graph(k: usize, n: usize, ffn: Option<usize>, mode: u8) -> Graph {
 
 /// `dev` with the opt-in NVFP4 and AdaLN rules on.
 fn opted(mut dev: Device, stages: u32) -> Device {
-    let on = ["cuda_adaln", "cuda_nvfp4_dual", "cuda_nvfp4_mm"].map(|k| format!("{k}:enable=1"));
-    let st = format!("cuda_nvfp4_mm:stages={stages}");
+    let on = ["cuda_adaln", "cuda_nvfp4_dual", "cuda_nvfp4_tiled"].map(|k| format!("{k}:enable=1"));
+    let st = format!("cuda_nvfp4_tiled:stages={stages}");
     for kv in on.iter().chain((stages != 3).then_some(&st)) {
         dev.knobs.parse(kv).unwrap();
     }
@@ -110,7 +110,7 @@ fn nvfp4_mm_cuda() {
         "cuda_adaln_nvfp4_prep_pre",
         "cuda_nvfp4_dual",
         "cuda_nvfp4_fix",
-        "cuda_nvfp4_mm",
+        "cuda_nvfp4_tiled",
     ];
     for (arch, on) in [("sm_121", true), ("sm_89", false)] {
         let d = Device::default().on(Platform::preset("cuda", arch).unwrap());
@@ -187,7 +187,7 @@ fn nvfp4_mm_cuda() {
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         let prep = ["cuda_nvfp4_quant", "cuda_adaln_nvfp4_prep"][usize::from(mode == 2)];
         assert!(
-            names[0].starts_with(prep) && names.last() == Some(&"cuda_nvfp4_mm"),
+            names[0].starts_with(prep) && names.last() == Some(&"cuda_nvfp4_tiled"),
             "{names:?}"
         );
         let used = plan.inputs.len();

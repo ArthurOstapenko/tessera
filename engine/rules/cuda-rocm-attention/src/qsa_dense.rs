@@ -1,7 +1,7 @@
 //! Dense causal D=256 FlashAttention for QSA `ctx <= picks`.
 
 use crate::decode::{kept_mode, kv_kept_layout};
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
+use tessera_device::{Backend, cuda_rule, io_defs};
 use tessera_graph::{DimName, Mask, Op, Order};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{self, Layout};
@@ -14,13 +14,13 @@ use tessera_lower::{
 const QSA_DENSE_WIDTH: usize = 256;
 const QSA_DENSE_QBLK: usize = 128;
 const QSA_DENSE_BK: usize = 32;
-const QSA_DENSE_THREADS: usize = 256;
+const QSA_DENSE_THREADS: usize = 8 * crate::LANES;
 const QSA_DENSE_SMEM: usize = 67_744;
 const QSA_DENSE_MX8_SMEM: usize = 34_976;
 
-tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu")));
+tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu"); lanes = crate::LANE_COUNTS));
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_qsa_dense_attend";
     min_rows = 16, knob 1..=256;
     min_slot_rows = 2, knob 0..=64;
@@ -85,6 +85,7 @@ fn pick_g_pack(g: usize, rows: usize, override_pack: Option<usize>) -> usize {
     )),
 )]
 struct FastQsaDense {
+    lanes: usize,
     rows: Extent,
     queries: usize,
     keys: Extent,
@@ -147,14 +148,14 @@ fn qsa_dense_needs(k: &FastQsaDense) -> Needs {
     Needs {
         dynamic_shared: k.dyn_smem,
         fp16_tile: true,
-        ..needs(Backend::Cuda, 0, QSA_DENSE_THREADS)
+        ..crate::needs(Backend::Cuda, 0, QSA_DENSE_THREADS)
     }
 }
 
 fn qsa_dense_source(k: &FastQsaDense) -> Source {
     let mut defs = io_defs(None, k.x_bf16, k.y_bf16, false);
     defs.push(("QSA_DENSE_MX8", usize::from(k.mx8)));
-    let text = tessera_device::cuda_prefixed(cuda_qsa_dense_source(), defs);
+    let text = tessera_device::cuda_prefixed(cuda_qsa_dense_source(k.lanes), defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
         entry: k.entry,
@@ -434,6 +435,7 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         QSA_DENSE_SMEM
     };
     let kernel = FastQsaDense {
+        lanes: tree.lanes,
         rows: rows_ext,
         queries,
         keys: keys_ext,

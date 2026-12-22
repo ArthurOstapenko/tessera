@@ -39,12 +39,10 @@ macro_rules! xy_entry {
     };
 }
 
-mod conv;
-mod decode;
-mod listed;
-mod packed;
-mod qsa_dense;
-mod sunk;
+use tessera_device::Backend;
+use tessera_lower::{Lanes, Needs};
+
+tessera_automod::dir!("src", private);
 
 pub(crate) use decode::{RaggedMeta, decode_target, parse_ragged_with, sunk_args};
 pub use decode::{cuda_decode_source, rocm_decode_source};
@@ -55,8 +53,23 @@ pub(crate) use sunk::{qsa_dense_ok, qsa_unique_ids};
 
 pub(crate) const ROCM_FLASH_CUH: &str = include_str!("rocm_flash.cuh");
 
+/// Lanes these kernels are written for.
+const LANES: usize = 32;
+const LANE_COUNTS: Lanes = Lanes::OneOf(&[LANES]);
+
+/// Needs of a compiled kernel in this crate.
+fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> Needs {
+    Needs {
+        lanes: LANE_COUNTS,
+        ..tessera_device::needs(backend, group_bytes, group_threads)
+    }
+}
+
+/// Shared attention loads and outputs, QK norm and MRoPE inputs.
+pub const ATTN_XPRE: (&str, &str) = ("attn_xpre.cuh", include_str!("attn_xpre.cuh"));
+
 const LOCAL: &[(&str, &str)] = &[
-    tessera_device::ATTN_XPRE,
+    ATTN_XPRE,
     ("rocm_flash.cuh", ROCM_FLASH_CUH),
     ("decode.cuh", include_str!("decode.cuh")),
     ("decode_grp.cuh", include_str!("decode_grp.cuh")),

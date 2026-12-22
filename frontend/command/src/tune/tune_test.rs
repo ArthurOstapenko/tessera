@@ -17,9 +17,7 @@ use tessera_script::Guest;
 use tessera_tasks::task::{Collect, Sink, Task};
 fn parse(rest: &[String]) -> Result<Args, Stop> {
     let f = |fl: &str| Some(fl != "--also" && !tessera_serve::start::Options::default().switch(fl));
-    Tune::parse(rest, &f)
-        .map_err(|e| Stop::Failed(e.0))?
-        .into_args()
+    Tune::parse(rest, &f).map_err(|e| Stop::Failed(e.0))?.into_args()
 }
 #[derive(Default)]
 struct Mock {
@@ -46,28 +44,18 @@ fn met(ask: &Value, tps: f64, first: f64, ids: [u64; 2], spent: Value) -> Value 
 const KNOBS: [&str; 4] = [
     r#"[{"kernel":"k","name":"w","least":1,"most":6,"default":2},{"kernel":"k2","name":"b","least":1,"most":2,"default":1},{"kernel":"metal","name":"x","least":1,"most":2,"default":1}]"#,
     r#"[{"kernel":"cuda_picked_bf16","name":"max_rows","least":0,"most":16,"default":8},{"kernel":"cuda_picked_bf16","name":"min_blocks","least":1,"most":4,"default":2}]"#,
-    r#"[{"kernel":"k1","name":"w","least":1,"most":1024,"default":1},{"kernel":"k_cold","name":"w","least":1,"most":1024,"default":1},{"kernel":"k4","name":"w","least":1,"most":4,"default":1},{"kernel":"kp","name":"w","least":1,"most":4,"default":1},{"kernel":"arx_sum","name":"single_lane_bytes","least":0,"most":134217728,"default":null},{"kernel":"batch","name":"prefill_rows","least":1,"most":65536,"default":null},{"kernel":"cuda_l2_persist","name":"mib","least":0,"most":64,"default":null},{"kernel":"arx_sum","name":"max_grid","least":1,"most":256,"default":null}]"#,
-    r#"[{"kernel":"k_attn","name":"w","least":1,"most":5,"default":1},{"kernel":"k_moe","name":"w","least":1,"most":5,"default":1},{"kernel":"k_proj","name":"w","least":1,"most":5,"default":1},{"kernel":"k_q","name":"fp8_q","least":0,"most":1,"default":0},{"kernel":"k_c","name":"m","least":0,"most":1,"default":0,"lossy":true}]"#,
+    r#"[{"kernel":"k1","name":"w","least":1,"most":1024,"default":1},{"kernel":"k_cold","name":"w","least":1,"most":1024,"default":1},{"kernel":"k4","name":"w","least":1,"most":4,"default":1},{"kernel":"kp","name":"w","least":1,"most":4,"default":1},{"kernel":"arx_sum","name":"single_lane_bytes","least":0,"most":134217728,"default":null},{"kernel":"batch","name":"prefill_rows","least":1,"most":65536,"default":null},{"kernel":"cuda_l2_persist","name":"mib","least":0,"most":64,"default":null},{"kernel":"l2_strip","name":"budget_mib","least":0,"most":256,"default":null},{"kernel":"lanes","name":"router","least":0,"most":1,"default":null},{"kernel":"lanes","name":"max_rows","least":1,"most":32,"default":8},{"kernel":"coalesce","name":"min_prefix","least":256,"most":4096,"default":1024},{"kernel":"metal_replay","name":"first_chunk","least":8,"most":256,"default":64},{"kernel":"arx_sum","name":"max_grid","least":1,"most":256,"default":null}]"#,
+    r#"[{"kernel":"k_attn","name":"w","least":1,"most":5,"default":1},{"kernel":"k_moe","name":"w","least":1,"most":5,"default":1},{"kernel":"k_proj","name":"w","least":1,"most":5,"default":1},{"kernel":"k_q","name":"fp8_q","least":0,"most":1,"default":0},{"kernel":"k_proj","name":"a4","least":0,"most":1,"default":0},{"kernel":"k_attn","name":"fast_exp2","least":0,"most":1,"default":0},{"kernel":"k_moe","name":"gqa_mx8","least":0,"most":1,"default":0},{"kernel":"k_c","name":"m","least":0,"most":1,"default":0,"lossy":true}]"#,
 ];
 impl Mock {
     fn of(mode: u8) -> Rc<Self> {
-        Rc::new(Self {
-            mode,
-            ..Self::default()
-        })
+        Rc::new(Self { mode, ..Self::default() })
     }
     fn val(&self, ask: &Value, pfx: &str, def: u64) -> u64 {
         let (b, p2) = (self.shape.borrow(), format!("{pfx},"));
         let sl = ask["recipe"]["shape"].as_array().unwrap_or(&b);
-        let hit = |x: &Value| {
-            x[0].as_str()
-                .is_some_and(|s| s == pfx || s.starts_with(&p2))
-        };
-        sl.iter()
-            .rev()
-            .find(|x| hit(x))
-            .and_then(|x| x[1].as_u64())
-            .unwrap_or(def)
+        let hit = |x: &Value| x[0].as_str().is_some_and(|s| s == pfx || s.starts_with(&p2));
+        sl.iter().rev().find(|x| hit(x)).and_then(|x| x[1].as_u64()).unwrap_or(def)
     }
     fn lv(&self, p: &str, d: u64) -> u64 {
         self.val(&Value::Null, p, d)
@@ -78,33 +66,29 @@ impl Mock {
     }
 }
 
-const ENG: [(&str, u64); 4] = [
+const ENG: [(&str, u64); 6] = [
     ("arx_sum:single_lane_bytes", 65536),
     ("batch:prefill_rows", 2048),
     ("cuda_l2_persist:mib", 32),
+    ("l2_strip:budget_mib", 48),
+    ("lanes:router", 1),
     ("arx_sum:max_grid", 64),
 ];
 impl Backend for Mock {
     fn schema(&self) -> Result<Value, String> {
         let (m, k) = (self.mode, self.knobs());
-        if m == 8 {
-            return Ok(
-                json!({"model":"toy","device":"mock-gpu","slots":4,"prefill_rows":256,"ranked":false,"knobs":k}),
-            );
-        }
-        Ok(
-            json!({"model":"toy","device":"mock-gpu","backend":"cuda","chip":"sm_120a","vram_bytes":34359738368u64,"tesserax_version":"0.4.9","slots":4,"prefill_rows":256,"ranked":matches!(m,3|6),"knobs":k,"explain_spots":matches!(m,2|7),"can_reload":m!=7,"explain_phase":m>=10,"apply_force":m>=10}),
-        )
+        let s = if m == 8 {
+            json!({"model":"toy","device":"mock-gpu","slots":4,"prefill_rows":256,"ranked":false,"knobs":k})
+        } else {
+            json!({"model":"toy","device":"mock-gpu","backend":"cuda","chip":"sm_120a","vram_bytes":34359738368u64,"tesserax_version":"0.4.9","slots":4,"prefill_rows":256,"ranked":matches!(m,3|6),"knobs":k,"explain_spots":matches!(m,2|7),"can_reload":m!=7,"explain_phase":m>=10,"apply_force":m>=10})
+        };
+        Ok(s)
     }
     fn recipe(&self) -> Result<Value, String> {
-        Ok(
-            json!({"recipe":{"shape":*self.shape.borrow(),"favor":*self.favor.borrow()},"applying":false,"closed":false,"loads":*self.applies.borrow(),"seconds":0.01,"error":null}),
-        )
+        Ok(json!({"recipe":{"shape":*self.shape.borrow(),"favor":*self.favor.borrow()},"applying":false,"closed":false,"loads":*self.applies.borrow(),"seconds":0.01,"error":null}))
     }
     fn explain(&self, ask: &Value) -> Result<Value, String> {
-        self.spots
-            .borrow_mut()
-            .push(ask.get("spots").and_then(Value::as_bool));
+        self.spots.borrow_mut().push(ask.get("spots").and_then(Value::as_bool));
         self.phases.borrow_mut().push(ask["phase"].clone());
         let ch = |k: &str, n: &str, v: u64| json!({"kernel":k,"name":n,"rule":k,"value":v,"from":"default","chosen":true});
         if matches!(self.mode, 3 | 6) {
@@ -405,6 +389,8 @@ fn smart_search_gates() {
     let n1 = &[("noise_samples", json!(1))];
     let t = run_m(3, &["engine"], &[], n1).0;
     assert!(ENG.iter().all(|&(k, v)| has_sh(&t, k, v)));
+    let no = |k| !has(&t, "trials", "knob", k);
+    assert!(no("metal_replay:first_chunk") && no("lanes:max_rows") && no("coalesce:min_prefix"));
     let reg = &["128x32x1", "128x32x4", "256x1x1:prefill"];
     let bt = run_m(3, &["shape", "engine"], reg, n1).0;
     let btr = arr(&bt, "trials");
@@ -430,8 +416,10 @@ fn bundle_and_quarantine() {
     assert!(has_sh(&tb, "k_attn:w", 3) && has_sh(&tb, "k_moe:w", 4) && has_sh(&tb, "k_proj:w", 2));
     assert!(has(&tb, "trials", "status", "bundle") && apps <= 7);
     let q = arr(&tb, "quarantined");
-    assert!(q.contains(&json!("k_q:fp8_q")) && q.contains(&json!("k_c:m")));
-    assert!(!has(&tb, "trials", "knob", "k_q:fp8_q"));
+    assert!(q.contains(&json!("k_c:m")));
+    for k in ["k_q:fp8_q", "k_proj:a4", "k_attn:fast_exp2", "k_moe:gqa_mx8"] {
+        assert!(q.contains(&json!(k)) && !has(&tb, "trials", "knob", k));
+    }
     let al = &[("passes", json!(1)), ("allow_lossy", json!(true))];
     let opt = run_m(4, &["shape"], &[], al).0;
     assert!(has(&opt, "pending", "knob", "k_q:fp8_q") && has(&opt, "pending", "status", "quality"));
@@ -546,10 +534,7 @@ let mm = false, budTo = false, lostPost = false, lateM = false, prFail = false, 
     let src = format!("{src}export function run(c) {{ {body} }}");
     let v = run_src(Mock::of(3), a, &src).unwrap().0;
     assert!(
-        v["out"] == json!([[true], [false], [false], [false]])
-            && v["full"] == true
-            && v["fatal"] == true
-            && v["more"] == true
+        v["out"] == json!([[true], [false], [false], [false]]) && v["full"] == true && v["fatal"] == true && v["more"] == true
     );
     assert!(v["v"] == json!(["regressed", "inconclusive", "regressed", "regressed"]));
     assert!(v["shape"] == json!([]) && v["saved"].is_null() && !out.exists());
@@ -659,22 +644,16 @@ fn mcp_tune_routes() {
         args[key] = value;
         assert!(call("tune_quality_gate", args).is_null(), "{key}");
     }
-    let reset = json!({"recipe": {}, "draft_reset": true});
-    for (name, args) in [
-        ("tune_measure", m(reset, "decode")),
-        ("tune_measure", m(json!(null), "x")),
-        ("tune_explain", json!({"ask": "x"})),
-    ] {
-        assert!(call(name, args).is_null(), "{name}");
+    for (n, a) in [("tune_measure", m(json!({"recipe": {}, "draft_reset": true}), "decode")), ("tune_measure", m(json!(null), "x")), ("tune_explain", json!({"ask": "x"}))] {
+        assert!(call(n, a).is_null(), "{n}");
     }
-    let params = json!({"name": "tune_schema", "arguments": {"handle": "x"}});
-    let unknown = ask(
-        &mut servers,
-        json!({"id": 2, "method": "tools/call", "params": params}),
-    );
-    assert_eq!(unknown["result"]["isError"], true);
-    let bogus = json!({"id": 3, "method": "tools/call", "params": {"name": "tune_bogus"}});
-    assert_eq!(ask(&mut servers, bogus)["error"]["code"], -32602);
-    let b = RemoteBackend::new(&url).with_api_key(Some("k1".into()));
-    assert_eq!(b.schema().unwrap()["auth"], "Bearer k1");
+    assert_eq!(ask(&mut servers, json!({"id": 2, "method": "tools/call", "params": {"name": "tune_schema", "arguments": {"handle": "x"}}}) )["result"]["isError"], true);
+    assert_eq!(ask(&mut servers, json!({"id": 3, "method": "tools/call", "params": {"name": "tune_bogus"}}))["error"]["code"], -32602);
+    assert_eq!(RemoteBackend::new(&url).with_api_key(Some("k1".into())).schema().unwrap()["auth"], "Bearer k1");
+}
+#[test]
+fn blind_spots() {
+    let body = r#"const s={ranked:true,slots:8,prefill_rows:512,draft:{block:7},knobs:[{kernel:"picked_trellis_moe_prefill",name:"min_rows_per_expert",least:1,most:16,default:2},{kernel:"metal",name:"x",least:0,most:4,default:1},{kernel:"lanes",name:"router",least:0,most:1,default:null},{kernel:"arx_sum",name:"two_shot_bytes",least:0,most:67108864,default:null},{kernel:"grid_sum",name:"min_bytes",least:0,most:67108864,default:8192},{kernel:"spec",name:"conf_stop",least:0,most:100,default:50,live:true},{kernel:"spec",name:"tree_budget",least:0,most:64,default:0,live:false},{kernel:"batch",name:"reserve_mib",least:0,most:4096,default:0},{kernel:"tree_attn",name:"mla_mx8",least:0,most:1,default:1}]};const regs=regimesOf({prompt_tokens:128,tokens:32,streams:1,target:"decode",regimes:[1,4,8].map((n)=>({prompt_tokens:128,tokens:32,streams:n,target:"decode"})).concat([{prompt_tokens:512,tokens:1,streams:1,target:"prefill"}])},s);const capRegs=regimesOf({regimes_auto:true,prompt_tokens:32,tokens:32,streams:1,target:"decode"},{slots:8,prefill_rows:32,draft:{block:7,draft_k:7}});const sc={prefill_rows:512,draft:{block:7,draft_k:2}};const lr=lowerRows({prompt_tokens:128,tokens:32,streams:1,guards:[]},regs.all,s);const cl=lowerRows({prompt_tokens:128,tokens:32,streams:1,guards:[]},[{prompt_tokens:128,tokens:32,streams:1,target:"decode"}],sc);const ex={decode:[{target:{rows:64},values:[{kernel:"picked_trellis_moe_prefill",name:"min_rows_per_expert",rule:"picked_trellis_moe_prefill",value:2,chosen:false},{kernel:"metal",name:"x",rule:"metal",value:1,chosen:false}]}]};const ctx={schema:s,best:{shape:[]},drafted:true,sums:null,config:{args:{}},metrics:{spent:{tessera_arx_reduce:{seconds:0.01,count:1},lane_sum:{seconds:0.002,count:1},cuda_dh_screen:{seconds:0.005,count:1}}}};const ed=engineKnobs(ctx,[]).map((k)=>k.key),es=engineKnobs(ctx,["spec:tree_budget"]).map((k)=>k.key);return{ok:same(lr.rows,[1,4,8,32,64])&&same(regs.all.map((r)=>r.rows),[[1,8],[9,32],[33,64],[65,512]])&&same(capRegs.all.map((r)=>r.rows),[[1,8],[9,32],[33,64],[9,32]])&&verifyRowsOf(1,sc)===3&&spotKey("k:n",{scope_rows:true,target:"decode",streams:1},sc)==="k:n,rows=3..3"&&same(cl.rows,[1,3])&&same(activeKnobs(s,ex,[],"decode",8).map((k)=>k.key),["picked_trellis_moe_prefill:min_rows_per_expert"])&&ed.includes("lanes:router")&&ed.includes("arx_sum:two_shot_bytes")&&ed.includes("spec:conf_stop")&&!ed.includes("spec:tree_budget")&&!ed.includes("batch:reserve_mib")&&same(es,["spec:tree_budget"])&&commActive(ctx,"arx_sum")&&!commActive(ctx,"grid_sum")&&familyMatches("cuda_dh_screen","dualhead")&&familyMatches("cuda_dh_screen","cuda_screened_head")&&engineKnobSpec(s.knobs[3],null).most===16777216&&regimeAsk({prompt_tokens:128,tokens:32,streams:8,target:"decode"},ctx,null).prompts.length===8&&isLossyKnob({name:"mla_mx8"})};"#;
+    let src = format!("{}\nexport function run(c) {{ {body} }}", BUILTIN.replace("export function run(", "function tuneRun("));
+    assert_eq!(run_src(Mock::of(0), Args::default(), &src).unwrap().0["ok"], json!(true));
 }

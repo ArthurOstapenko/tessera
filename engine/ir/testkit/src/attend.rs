@@ -1,5 +1,7 @@
 //! Attention graphs for rule cases.
 
+mod ragged;
+
 /// Attention over picked key ids: ragged steps or forwards.
 mod listed {
     use serde::Deserialize;
@@ -922,6 +924,7 @@ mod group_step {
 pub use group_step::{GroupStep, group_step};
 pub use listed::{Listed, Queries, listed, slot_bias_step};
 pub use qsa::{QsaIndex, qsa_index};
+pub use ragged::{OutGate, Ragged, Relative, Sinks, ragged};
 pub use scores::{
     AbsorbedQ, Attend, Lightning, MlaKv, PartialQ, QsaAttend, absorbed_q, attend, lightning,
     mla_kv, mla_kv_nope, partial_q, qsa_attend,

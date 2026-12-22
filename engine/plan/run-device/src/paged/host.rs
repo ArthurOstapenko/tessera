@@ -2,15 +2,16 @@
 
 use crate::paged::bound;
 use std::collections::HashMap;
-use tessera_engine_comm::SharedPool;
 use tessera_gpukit::device::{COPY_LANE, Device};
 use tessera_kv::Move;
 use tessera_lower::{Plan, Slot};
 use tessera_run::Error;
 use tessera_run::held::Held;
 use tessera_run::run::Base;
-use tessera_run::{Backed, HostPool, SavedKv};
-use tessera_steps::paging::aligned;
+use tessera_run::{Backed, HostPool, SavedKv, SharedPool};
+
+/// Must match `tessera_steps::paging::aligned`.
+const HOST_ALIGN: usize = 256;
 
 /// Pinned device-mapped host KV pool for `TIER_HOST` reads.
 pub(crate) struct HostKv<D: Device> {
@@ -22,6 +23,7 @@ pub(crate) struct HostKv<D: Device> {
     page_rows: usize,
     by_index: HashMap<u32, (usize, usize)>,
     by_slot: HashMap<(u32, usize), u64>,
+    bound_id: u64,
     /// Whether copies queued on the copy lane may still run.
     busy: bool,
     /// The pool the box's ranks share, if any.
@@ -44,7 +46,7 @@ impl<D: Device> Drop for HostKv<D> {
 type HostSpans = HashMap<u32, (usize, usize)>;
 
 /// Computes host offsets, total size, and whether entries are replicated.
-fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans, usize, bool)> {
+pub(super) fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans, usize, bool)> {
     if pages == 0 || page_rows == 0 {
         return None;
     }
@@ -55,10 +57,17 @@ fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans
         if !paged(info) || (has_sparse && !info.sparse) {
             continue;
         }
-        let pbytes = slot.form.bytes(page_rows * info.width as usize);
+        let elems = page_rows.checked_mul(info.width as usize)?;
+        let pbytes = slot.form.bytes(elems);
         if pbytes > 0 {
+            let page_bytes = pages.checked_mul(pbytes)?;
+            let rounded = page_bytes
+                .checked_add(HOST_ALIGN - 1)
+                .and_then(|n| n.checked_div(HOST_ALIGN))
+                .and_then(|n| n.checked_mul(HOST_ALIGN))?;
+            let next = total.checked_add(rounded)?;
             by_index.insert(index, (total, pbytes));
-            total += aligned(pages * pbytes);
+            total = next;
             shareable &= info.replicated;
         }
     }
@@ -104,6 +113,7 @@ impl<D: Device> HostKv<D> {
                 prev.pages = pages;
                 prev.page_rows = page_rows;
                 prev.by_index = by_index;
+                prev.bound_id = 0;
                 prev.bind(plan);
                 return Some(prev);
             }
@@ -128,23 +138,55 @@ impl<D: Device> HostKv<D> {
             page_rows,
             by_index,
             by_slot: HashMap::new(),
+            bound_id: 0,
             busy: false,
             shared,
             rejected,
         };
+        if out.shared.is_none() {
+            for (&index, &(off, pbytes)) in &out.by_index {
+                if index & tessera_lower::QSA_SCREEN_TAG != 0 {
+                    // SAFETY: `out.host` spans `out.bytes` covering `off..off + pages * pbytes`.
+                    unsafe {
+                        let len = out.pages.checked_mul(pbytes)?;
+                        std::ptr::write_bytes((out.host as *mut u8).add(off), 0, len)
+                    };
+                }
+            }
+        }
         out.bind(plan);
         Some(out)
     }
 
     /// Updates slot-to-device-pointer bindings for `plan`.
     pub(crate) fn bind(&mut self, plan: &Plan) {
+        if plan.kept.is_empty() || (plan.id != 0 && self.bound_id == plan.id) {
+            return;
+        }
         self.by_slot.clear();
+        let writable = self.shared.as_ref().is_none_or(|p| p.writes());
         for &(index, slot) in &plan.kept {
             if let Some(&(off, _)) = self.by_index.get(&index) {
                 self.by_slot
                     .insert((slot.buffer, slot.offset), self.dev + off as u64);
             }
+            if writable && index & tessera_lower::QSA_SCREEN_TAG == 0 {
+                let scr = tessera_lower::qsa_screen_kept(index);
+                if !plan.kept.iter().any(|&(id, _)| id == scr)
+                    && let Some(&(off, pbytes)) = self.by_index.get(&scr)
+                {
+                    // SAFETY: `self.host` spans `self.bytes` covering `off..off + pages * pbytes`.
+                    unsafe {
+                        let len = self
+                            .pages
+                            .checked_mul(pbytes)
+                            .expect("host layout checked");
+                        std::ptr::write_bytes((self.host as *mut u8).add(off), 0, len)
+                    };
+                }
+            }
         }
+        self.bound_id = plan.id;
     }
 
     /// Pinned device-mapped pointer for `slot`, or zero.
@@ -343,3 +385,6 @@ impl<D: Device> KvMem<D> {
             .map_or(HostPool::None, |h| HostPool::of(h.shared.as_ref()))
     }
 }
+
+#[cfg(test)]
+mod host_test;

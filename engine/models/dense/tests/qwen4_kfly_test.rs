@@ -7,7 +7,7 @@ use tessera_graph::{Act, Bf16, DType, Dim, DimExpr, PathSeg, TensorType, verify}
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, lower};
-use tessera_models_core::Stack;
+use tessera_models_core::shared::Stack;
 use tessera_models_dense::dflash::{self, TargetSpec};
 use tessera_models_dense::qwen4_exp::{Config, KflyMeldConfig, KflyMeldMode, Moe, stepper};
 use tessera_rules as _;

@@ -1,6 +1,6 @@
 {
   "matches": [
-    "rocm gfx12*"
+    "rocm gfx120*"
   ],
   "tile": [
     16,

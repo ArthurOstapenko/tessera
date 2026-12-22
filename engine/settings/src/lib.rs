@@ -1,20 +1,28 @@
 //! Knobs the front end sets once and the engine reads.
 
-mod backend;
+pub mod ledger;
 #[cfg(test)]
 mod lib_test;
 pub mod metrics;
 #[cfg(test)]
 mod metrics_test;
-pub mod progress;
-#[cfg(test)]
-mod progress_test;
 
-pub use backend::{Backend, ByBackend};
+pub use ledger::{Lease, Ledger};
+pub use tessera_registry::progress;
+
+/// Formats one note for a reporter: `note!(progress, "a {b}")`.
+#[macro_export]
+macro_rules! note {
+    ($to:expr, $($fmt:tt)+) => {
+        $to.note(&::std::format!($($fmt)+))
+    };
+}
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+pub use tessera_mem::{Backend, ByBackend, Reads};
 
 /// Default prefill step rows, and the end of fine buckets.
 pub const FAST_MAX_ROWS: usize = 2048;
@@ -49,18 +57,6 @@ pub enum Memory {
     Bytes(u64),
     /// No check.
     Off,
-}
-
-/// How weight files are read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Reads {
-    /// Through the file cache.
-    #[default]
-    Cached,
-    /// Past the file cache, where the file system can.
-    Direct,
-    /// Memory-mapped, prefaulted and evicted per window.
-    Mmap,
 }
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
@@ -235,6 +231,14 @@ pub struct Settings {
     pub verbs: Option<String>,
     /// The plan size the runners refuse past.
     pub memory: Memory,
+    /// Live-byte ledger shared across runners under these settings.
+    pub ledger: Ledger,
+    /// Bytes held back from the memory budget for a drafter.
+    pub memory_reserve: u64,
+    /// Portion of `memory_reserve` already resident in host RAM.
+    pub memory_held: u64,
+    /// Portion of `memory_reserve` backed by the drafter's carveout lease.
+    pub memory_reserve_attic: u64,
     /// Weights may page from the host or load by stage.
     pub weight_streaming: bool,
     /// Paged weights copy to VRAM ahead of their reader.
@@ -277,6 +281,10 @@ pub struct Settings {
     pub vision_path: Option<PathBuf>,
     /// The local model-loader that fetches hub weights, if any.
     pub model_loader: Option<ModelLoader>,
+    /// Whether peer-to-peer weight downloads are enabled.
+    pub p2p: bool,
+    /// Whether verified peer-to-peer files may be seeded.
+    pub p2p_seed: bool,
 }
 
 /// A model-loader local API and the store it fills.
@@ -307,6 +315,10 @@ impl Default for Settings {
             emulate: None,
             verbs: None,
             memory: Memory::Device,
+            ledger: Ledger::default(),
+            memory_reserve: 0,
+            memory_held: 0,
+            memory_reserve_attic: 0,
             weight_streaming: false,
             weight_staging: false,
             reads: Reads::Cached,
@@ -329,6 +341,8 @@ impl Default for Settings {
             legacy_knobs: Vec::new(),
             vision_path: None,
             model_loader: None,
+            p2p: true,
+            p2p_seed: false,
         }
     }
 }

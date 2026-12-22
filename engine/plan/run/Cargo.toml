@@ -14,8 +14,7 @@ rocm = ["tessera-gpukit/rocm"]
 intel = ["tessera-gpukit/intel"]
 
 [dependencies]
-tessera-codegen = { workspace = true }
-tessera-host = { workspace = true }
+tessera-automod = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-gpukit = { workspace = true }
@@ -26,12 +25,7 @@ tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-profile = { workspace = true }
 tessera-registry = { workspace = true }
-serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-toml = "0.8"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 tessera-lower = { workspace = true, features = ["testing"] }

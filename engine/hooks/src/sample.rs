@@ -1,6 +1,5 @@
 //! Token choice: sampling from logits, draft acceptance and answer limits.
 
-use crate::guide::Rules;
 use crate::guide::{Edit, edit};
 use crate::gumbel::{GumbelKey, draw_cands};
 use crate::{Allowed, Event, Reason, Request, TokenLogprob};
@@ -125,6 +124,8 @@ pub struct Sampler {
     pub gumbel: Option<(u64, u64)>,
     /// Optional cap on speculative drafter proposal temperature (`T_draft = min(T_target, cap)`).
     pub draft_temp_cap: Option<f32>,
+    /// Verify redraws from residual weights, unless exact is asked.
+    pub residual: bool,
     /// The thinking limit, and where the answer stands.
     pub think: Option<(ThinkLimit, Thought)>,
     /// Think block phase tracker for phase-aware temperature.
@@ -140,6 +141,7 @@ impl Sampler {
             state: cfg.seed.unwrap_or_else(fresh_seed),
             gumbel: None,
             draft_temp_cap: None,
+            residual: true,
             think: None,
             think_phase: None,
             stop: Vec::new(),
@@ -264,7 +266,9 @@ impl Sampler {
         edits: &[Edit],
     ) -> Weights {
         edit(logits, edits);
-        if let Some(Allowed::One(id)) = allowed {
+        if let Some(Allowed::One(id)) = allowed
+            && logits.get(*id as usize).is_some_and(|v| v.is_finite())
+        {
             return Weights::one(*id);
         }
         if temp <= 0.0 {
@@ -292,7 +296,11 @@ impl Sampler {
                 cands.push((id, v))
             }
         };
-        if open {
+        let k = self.cfg.top_k;
+        if open && k > 0 && k < logits.len() {
+            // Open rows keep the top k while scanning.
+            cands = top_above(logits, floor, k);
+        } else if open {
             each_above(logits, floor, keep);
         } else {
             each_allowed(logits, allowed, &mut keep);
@@ -344,83 +352,6 @@ impl Sampler {
         (id, top_n.map(|n| TokenLogprob::scored(logits, id, n)))
     }
 
-    /// Verifies `drafts`, returning accepted count, bonus token, and optional logprobs.
-    pub fn verify_lps(
-        &mut self,
-        drafts: &[u32],
-        logits: &mut [f32],
-        vocab: usize,
-        rules: &[Rules],
-        fixed: usize,
-        top_n: Option<usize>,
-    ) -> (usize, u32, Vec<Option<TokenLogprob>>) {
-        let (acc, bonus) = self.verify(drafts, logits, vocab, rules, fixed);
-        let lps = top_n.map_or_else(Vec::new, |n| {
-            let mut toks: Vec<u32> = drafts[fixed..acc].to_vec();
-            toks.push(bonus);
-            TokenLogprob::score_rows(&toks, &logits[fixed * vocab..], vocab, n)
-        });
-        (acc, bonus, lps)
-    }
-
-    /// Verifies `drafts` against sampled target `logits`.
-    pub fn verify(
-        &mut self,
-        drafts: &[u32],
-        logits: &mut [f32],
-        vocab: usize,
-        rules: &[Rules],
-        fixed: usize,
-    ) -> (usize, u32) {
-        let (n, mut ahead, mut phase) = (drafts.len(), self.think, self.think_phase);
-        let build = |ah: &mut Option<(ThinkLimit, Thought)>,
-                     ph: &mut Option<(ThinkPhase, PhaseState)>,
-                     i: usize,
-                     row: &mut [f32]| {
-            if i < fixed {
-                return Weights::one(drafts[i]);
-            }
-            let (al, ed) = rules
-                .get(i)
-                .map_or((None, &[][..]), |(a, e)| (Some(a), &e[..]));
-            let nar = ah.and_then(|(l, t)| l.narrow(t, al, None, &self.stop));
-            let temp = self.cfg.temp_for(ph.is_some_and(|(_, s)| s.inside));
-            let w = self.weights_with_temp(temp, row, nar.as_ref().or(al), ed);
-            if let (Some((l, t)), Some(&d)) = (ah, drafts.get(i)) {
-                *t = l.after(*t, d);
-            }
-            if let (Some((p, state)), Some(&d)) = (ph, drafts.get(i)) {
-                *state = p.after(*state, d);
-            }
-            w
-        };
-        if let Some((seed, pos)) = self.gumbel {
-            let mut drawn = 0u64;
-            for i in 0..=n {
-                let id = if i < fixed {
-                    drafts[i]
-                } else {
-                    drawn += 1;
-                    let row = &mut logits[i * vocab..(i + 1) * vocab];
-                    build(&mut ahead, &mut phase, i, row)
-                        .draw_gumbel(seed, pos.wrapping_add(drawn - 1))
-                };
-                if i == n || id != drafts[i] {
-                    self.gumbel = Some((seed, pos.wrapping_add(drawn)));
-                    return (i, id);
-                }
-            }
-        }
-        let rows: Vec<Weights> = (0..=n)
-            .map(|i| {
-                let row = &mut logits[i * vocab..(i + 1) * vocab];
-                build(&mut ahead, &mut phase, i, row)
-            })
-            .collect();
-        let units: Vec<f32> = (0..=n).map(|_| self.unit()).collect();
-        accept(drafts, Target::Drawn(&rows, &units))
-    }
-
     /// One row's device sampling settings. Takes one draw.
     pub fn device_row(&mut self) -> SampleRow {
         let row = self.ahead_row_temp(0, self.active_temp());
@@ -437,12 +368,8 @@ impl Sampler {
 
     /// The uniform `ahead` draws after the next, without drawing.
     pub fn unit_at(&self, ahead: usize) -> f32 {
-        let mut z = self
-            .state
-            .wrapping_add(GOLDEN.wrapping_mul(ahead as u64 + 1));
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
+        let mut state = self.state.wrapping_add(GOLDEN.wrapping_mul(ahead as u64));
+        let z = splitmix64(&mut state);
         ((z >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
     }
 
@@ -474,6 +401,15 @@ pub fn host_draws(logits: &mut [f32], vocab: usize, params: &[SampleRow]) -> Vec
 
 /// The step of the uniform stream's state.
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Steps a SplitMix64 `state` and returns the next word.
+pub fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(GOLDEN);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 
 /// The fixed-point weight at `unit` of `total`, rounded down.
 fn goal(unit: f32, total: u64) -> u64 {
@@ -732,7 +668,7 @@ fn each_allowed(logits: &[f32], allowed: Option<&Allowed>, mut f: impl FnMut(u32
             }
         }
         Some(Allowed::Bits(bits)) => {
-            for (w, &word) in bits.iter().enumerate() {
+            for (w, &word) in bits.iter().take(logits.len().div_ceil(32)).enumerate() {
                 let mut left = word;
                 while left != 0 {
                     let b = left.trailing_zeros() as usize;
@@ -743,6 +679,12 @@ fn each_allowed(logits: &[f32], allowed: Option<&Allowed>, mut f: impl FnMut(u32
                         f(idx as u32, v);
                     }
                     left &= left - 1;
+                }
+            }
+            let tail = bits.len().saturating_mul(32);
+            for (i, &v) in logits.get(tail..).into_iter().flatten().enumerate() {
+                if v.is_finite() {
+                    f((tail + i) as u32, v);
                 }
             }
         }
@@ -780,6 +722,44 @@ fn each_above(logits: &[f32], floor: f32, mut f: impl FnMut(u32, f32)) {
             }
         }
     }
+}
+
+/// Top `k` finite logits from `floor`, in id order.
+pub fn top_above(logits: &[f32], floor: f32, k: usize) -> Vec<(u32, f32)> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let (mut cands, mut bar) = (Vec::new(), floor);
+    let full = k.saturating_mul(4).max(256);
+    let (chunks, tail) = logits.as_chunks::<LANES>();
+    for (c, chunk) in chunks.iter().enumerate() {
+        if !chunk.iter().fold(false, |any, &v| any | (v >= bar)) {
+            continue;
+        }
+        for (i, &v) in chunk.iter().enumerate() {
+            if v.is_finite() && v >= bar {
+                cands.push(((c * LANES + i) as u32, v));
+            }
+        }
+        if cands.len() >= full {
+            cands.select_nth_unstable_by(k - 1, by_logit);
+            cands.truncate(k);
+            // Later ties rank lower, so bar may rise.
+            bar = cands[k - 1].1;
+        }
+    }
+    let base = chunks.len() * LANES;
+    for (i, &v) in tail.iter().enumerate() {
+        if v.is_finite() && v >= bar {
+            cands.push(((base + i) as u32, v));
+        }
+    }
+    if cands.len() > k {
+        cands.select_nth_unstable_by(k - 1, by_logit);
+        cands.truncate(k);
+    }
+    cands.sort_unstable_by_key(|c| c.0);
+    cands
 }
 
 /// Host argmax where a `top` row's device pick may differ.

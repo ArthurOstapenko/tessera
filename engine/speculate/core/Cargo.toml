@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Draft length, guided verify and draft policy state shared by speculative decoders"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-engine-hooks = { workspace = true }
 tessera-engine-settings = { workspace = true }
@@ -14,6 +15,5 @@ tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 serde = { version = "1", features = ["derive"] }

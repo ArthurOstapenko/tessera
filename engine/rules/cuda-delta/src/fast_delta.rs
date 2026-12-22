@@ -12,13 +12,20 @@ const KERNEL_DELTA: &str = include_str!("fast_delta.cu");
 const LOCAL: &[(&str, &str)] = &[("fast_delta_prep.cuh", include_str!("fast_delta_prep.cuh"))];
 const CHUNK_WORDS: usize = 8836;
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
     scalar_wy = 0, knob 0..=1;
     scalar_wy = 1, chip "sm_86";
     scalar_wy = 1, chip "sm_89";
     scalar_wy = 1, chip "sm_120";
+    scalar_wy = 1, chip "sm_121";
+    prep_stream = 0, knob 0..=1;
+    prep_stream = 1, chip "sm_121";
+    rec_state_stream = 0, knob 0..=1;
+    rec_state_stream = 1, chip "sm_121";
+    rec_u_stream = 0, knob 0..=1;
+    rec_u_stream = 1, chip "sm_121";
     wy_min_blocks, knob 1..=4, unset;
     rec_min_blocks, knob 1..=4, unset;
     rec_v_tile = 32, knob 16..=32;
@@ -155,8 +162,16 @@ fn delta_needs(smem: usize, threads: usize) -> Needs {
     }
 }
 
-fn wy_source(entry: &'static str, wy_min_blocks: Option<usize>) -> Source {
-    delta_source(entry, wy_min_blocks.map(|v| ("FAST_DELTA_WY_BLK", v)))
+fn wy_source(
+    entry: &'static str,
+    wy_min_blocks: Option<usize>,
+    prep_stream: bool,
+) -> Source {
+    let defs = wy_min_blocks
+        .map(|v| ("FAST_DELTA_WY_BLK", v))
+        .into_iter()
+        .chain(prep_stream.then_some(("FAST_DELTA_PREP_STREAM", 1)));
+    delta_source(entry, defs)
 }
 
 fn delta_accepts(k: &FastDeltaRows, input: usize, form: &dyn Stored) -> bool {
@@ -292,10 +307,10 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
     accepts = prep_accepts,
     emits = prep_emits,
     needs = delta_needs(32768, 128),
-    source = wy_source("tessera_fast_delta_prep", self.wy_min_blocks),
+    source = wy_source("tessera_fast_delta_prep", self.wy_min_blocks, self.prep_stream),
     launches = prep_launches,
     load = prep_load,
-    load_key = rec_load_key(0, &self.site, self.keeping, self.bf16_mask, self.wy_min_blocks),
+    load_key = rec_load_key(0, &self.site, self.keeping, self.bf16_mask, (self.wy_min_blocks, self.prep_stream)),
     pdl,
 )]
 struct FastDeltaPrep {
@@ -303,6 +318,7 @@ struct FastDeltaPrep {
     keeping: Keeping,
     bf16_mask: u32,
     wy_min_blocks: Option<usize>,
+    prep_stream: bool,
 }
 
 fn prep_accepts(k: &FastDeltaPrep, input: usize, form: &dyn Stored) -> bool {
@@ -345,10 +361,17 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn rec_defs(v_tile: usize, bound: Option<(&'static str, usize)>) -> Vec<(&'static str, usize)> {
+fn rec_defs(
+    v_tile: usize,
+    bound: Option<(&'static str, usize)>,
+    state_stream: bool,
+    u_stream: bool,
+) -> Vec<(&'static str, usize)> {
     bound
         .into_iter()
         .chain((v_tile == 16).then_some(("FAST_DELTA_REC_V", 16)))
+        .chain(state_stream.then_some(("FAST_DELTA_REC_STATE", 1)))
+        .chain(u_stream.then_some(("FAST_DELTA_U_STREAM", 1)))
         .collect()
 }
 
@@ -361,11 +384,11 @@ fn rec_defs(v_tile: usize, bound: Option<(&'static str, usize)>) -> Vec<(&'stati
     order = Order::PerConfig,
     accepts = rec_accepts,
     emits = rec_emits,
-    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, if self.v_tile == 16 { 24256 } else { 32128 }, 128) },
-    source = delta_source("tessera_fast_delta_rec", rec_defs(self.v_tile, self.bound)),
+    needs = delta_needs(if self.v_tile == 16 { 21120 } else { 29312 }, 128),
+    source = delta_source("tessera_fast_delta_rec", rec_defs(self.v_tile, self.bound, self.state_stream, self.u_stream)),
     launches = rec_launches,
     load = rec_load,
-    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, (self.v_tile, self.bound)),
+    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, (self.v_tile, self.bound, self.state_stream, self.u_stream)),
     pdl,
 )]
 struct FastDeltaRec {
@@ -374,6 +397,8 @@ struct FastDeltaRec {
     bf16_mask: u32,
     v_tile: usize,
     bound: Option<(&'static str, usize)>,
+    state_stream: bool,
+    u_stream: bool,
 }
 
 fn rec_accepts(k: &FastDeltaRec, input: usize, form: &dyn Stored) -> bool {
@@ -455,6 +480,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             keeping,
             bf16_mask,
             wy_min_blocks,
+            prep_stream: tune.prep_stream() != 0,
         };
         let d0 = Draft::new(prep, reads.clone(), scratch);
         reads.extend([Read::Draft(0), Read::Kept(idx)]);
@@ -465,6 +491,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             bf16_mask,
             v_tile,
             bound: rec_bound,
+            state_stream: tune.rec_state_stream() != 0,
+            u_stream: tune.rec_u_stream() != 0,
         };
         return Some(vec![d0, Draft::new(rec, reads, site.out())]);
     }

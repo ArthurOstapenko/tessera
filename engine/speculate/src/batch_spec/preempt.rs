@@ -8,11 +8,17 @@ use crate::spec_loop::span;
 use crate::suffix::SuffixState;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Error, ExactAdopt, Request, Row, Sink, TapsBuf, TapsSlice, VisualPrompt, match_key,
-    release_snaps,
+    Error, ExactAdopt, Kept, KeptGrowSnapshot, Lanes, LanesSnapshot, Request, Row, Sink, TapsBuf,
+    TapsSlice, VisualPrompt, match_key, release_snaps,
 };
 use tessera_lower::Wants;
 use tessera_speculate_core::guided::GuidedSeq;
+
+type RestoreSnapshot = (
+    Option<KeptGrowSnapshot>,
+    Option<LanesSnapshot>,
+    Option<LanesSnapshot>,
+);
 
 /// Decoding state preserved while a preempted `ActiveSeq` re-prefills its history.
 pub(crate) struct ResumeState {
@@ -88,6 +94,7 @@ impl PrefillSeq {
             sampler: None,
             emitted: 0,
             cancelled: false,
+            marks: Vec::new(),
         };
         Self {
             slot,
@@ -102,6 +109,15 @@ impl PrefillSeq {
 }
 
 impl BatchCore<'_> {
+    fn restore_kept(&mut self, kept: Option<KeptGrowSnapshot>, target: Option<LanesSnapshot>) {
+        if let (Some(s), Some(k)) = (kept, self.kept.as_mut()) {
+            k.restore_grow(s);
+        }
+        if let (Some(s), Some(l)) = (target, self.target.lanes_mut()) {
+            l.restore(s);
+        }
+    }
+
     /// Expands the target paged KV pool when `front_len` needs headroom.
     pub(crate) fn grow_target_kv(&mut self, front_len: usize) -> Result<(), Error> {
         let Some(need) = self
@@ -115,14 +131,14 @@ impl BatchCore<'_> {
         Ok(())
     }
 
-    /// Restores extra prefix pages from the KV store past `skip`.
+    /// Restores extra prefix pages (and recurrent state) past `skip`.
     pub fn restore_store(
         &mut self,
         slot: u32,
         tokens: &[u32],
         skip: usize,
     ) -> Result<usize, Error> {
-        if self.target.stateful() || self.kept.is_none() {
+        if self.kept.is_none() || !self.target.has_kv_store() {
             return Ok(skip);
         }
         if self.target.rank().is_none() {
@@ -150,6 +166,8 @@ impl BatchCore<'_> {
         if self.target.sync_min(fit)? == 0 {
             return Ok(skip);
         }
+        let grow_snapshot = self.kept.as_ref().map(Kept::grow_snapshot);
+        let target_snapshot = self.target.lanes().map(Lanes::snapshot);
         let grow = {
             let kept = self.kept.as_mut().expect("kept");
             match kept.grow(slot, need) {
@@ -160,8 +178,10 @@ impl BatchCore<'_> {
                 Err(e) => Err(e),
             }
         };
-        if self.target.sync_min(usize::from(grow.is_ok()))? == 0 {
-            return Err(grow.err().unwrap_or(Error::RowPlace));
+        let vote = self.target.sync_min(usize::from(grow.is_ok()));
+        if !vote.as_ref().is_ok_and(|&v| v > 0) {
+            self.restore_kept(grow_snapshot, None);
+            return Err(vote.err().or_else(|| grow.err()).unwrap_or(Error::RowPlace));
         }
         let (pages, copies) = grow.expect("grow ok");
         let copied = if copies.is_empty() {
@@ -169,8 +189,10 @@ impl BatchCore<'_> {
         } else {
             self.target.copy_kept_pages(page, &copies, None)
         };
-        if self.target.sync_min(usize::from(copied.is_ok()))? == 0 {
-            return Err(copied.err().unwrap_or(Error::RowPlace));
+        let copied_vote = self.target.sync_min(usize::from(copied.is_ok()));
+        if !copied_vote.as_ref().is_ok_and(|&v| v > 0) {
+            self.restore_kept(grow_snapshot, target_snapshot);
+            return Err(copied_vote.err().or_else(|| copied.err()).unwrap_or(Error::RowPlace));
         }
         let loaded = self.target.load_kv_pages(&pages, tokens, vram, hit);
         let vote = loaded.as_ref().map_or(0, |n| n + 1);
@@ -178,14 +200,22 @@ impl BatchCore<'_> {
         if agreed == 0 {
             return Err(loaded.err().unwrap_or(Error::RowPlace));
         }
+        let loaded_pages = agreed.saturating_sub(1);
         if let Some(lanes) = self.target.lanes_mut() {
             lanes.set(slot, &pages);
         }
-        Ok(if agreed > 1 {
-            (vram + agreed - 1) * page
-        } else {
-            skip
-        })
+        if loaded_pages == 0 {
+            return Ok(skip);
+        }
+        if self.target.stateful() {
+            let ok = self
+                .target
+                .load_kv_state(slot, tokens, vram + loaded_pages)?;
+            if self.target.sync_min(usize::from(ok))? == 0 {
+                return Ok(skip);
+            }
+        }
+        Ok((vram + loaded_pages) * page)
     }
 
     /// Retains visual keys when admission uses them.
@@ -200,8 +230,13 @@ impl BatchCore<'_> {
             history.truncate(usize::from(exact.is_none() || cut >= history.len()) * cut);
         }
         let visual = self.target.take_slot_visual_local(slot);
-        if exact.is_none() && !self.target.stateful() {
-            let spill = &history[..cut.min(history.len())];
+        let spill = &history[..cut.min(history.len())];
+        if self.target.stateful() {
+            if let Some((snaps, _, _)) = &exact {
+                self.target
+                    .spill_stateful_kv(self.kept.as_ref(), slot, spill, snaps, false);
+            }
+        } else if exact.is_none() {
             self.target.spill_kv(self.kept.as_ref(), slot, spill, false);
         }
         let vis = visual.as_ref().filter(|_| self.visual_reuse);
@@ -370,7 +405,8 @@ impl BatchMtp<'_> {
         seq.pos = end;
         let (exact, wait) = (self.exact(), !self.core.waiting.is_empty());
         let cuts = &mut self.draft.coalesce_cuts[slot as usize];
-        (self.draft.snaps).save_cut(exact, self.core.target, slot, (end, n), cuts, wait)
+        (self.draft.snaps).save_cut(exact, self.core.target, slot, (end, n), cuts, wait)?;
+        self.save_mark(seq)
     }
 
     /// Retires an unseated prefill slot after a non-retryable error.
@@ -509,6 +545,13 @@ impl BatchMtp<'_> {
         Ok(())
     }
 
+    fn restore_snapshot(&mut self, (kept, target, drafter): RestoreSnapshot) {
+        self.core.restore_kept(kept, target);
+        if let (Some(s), Some(l)) = (drafter, self.draft.drafter.lanes_mut()) {
+            l.restore(s);
+        }
+    }
+
     /// Runs COW copies and SSD loads after all ranks grow.
     fn load_restored_mtp(
         &mut self,
@@ -517,6 +560,7 @@ impl BatchMtp<'_> {
         (page, vram, hit, skip): (usize, usize, usize, usize),
         pages: &[u32],
         copies: &[tessera_kv::PageCopy],
+        snapshot: RestoreSnapshot,
     ) -> Result<usize, Error> {
         let limit = tokens.len().saturating_sub(1);
         let copy_res = if copies.is_empty() {
@@ -533,8 +577,10 @@ impl BatchMtp<'_> {
                     }
                 })
         };
-        if self.core.target.sync_min(usize::from(copy_res.is_ok()))? == 0 {
-            return Err(copy_res.err().unwrap_or(Error::RowPlace));
+        let copy_vote = self.core.target.sync_min(usize::from(copy_res.is_ok()));
+        if !copy_vote.as_ref().is_ok_and(|&v| v > 0) {
+            self.restore_snapshot(snapshot);
+            return Err(copy_vote.err().or(copy_res.err()).unwrap_or(Error::RowPlace));
         }
         let load_res: Result<usize, Error> = (|| {
             let t_loaded = self
@@ -610,6 +656,11 @@ impl BatchMtp<'_> {
         if self.core.target.sync_min(local_fit)? == 0 {
             return Ok(skip);
         }
+        let snapshot = (
+            self.core.kept.as_ref().map(Kept::grow_snapshot),
+            self.core.target.lanes().map(Lanes::snapshot),
+            self.draft.drafter.lanes().map(Lanes::snapshot),
+        );
         let grow_res = {
             let kept = self.core.kept.as_mut().expect("kept");
             match kept.grow(slot, need) {
@@ -620,11 +671,20 @@ impl BatchMtp<'_> {
                 Err(e) => Err(e),
             }
         };
-        if self.core.target.sync_min(usize::from(grow_res.is_ok()))? == 0 {
-            return Err(grow_res.err().unwrap_or(Error::RowPlace));
+        let vote = self.core.target.sync_min(usize::from(grow_res.is_ok()));
+        if !vote.as_ref().is_ok_and(|&v| v > 0) {
+            self.restore_snapshot(snapshot);
+            return Err(vote.err().or(grow_res.err()).unwrap_or(Error::RowPlace));
         }
         let (pages, copies) = grow_res.expect("grow ok");
-        self.load_restored_mtp(slot, tokens, (page, vram, hit, skip), &pages, &copies)
+        self.load_restored_mtp(
+            slot,
+            tokens,
+            (page, vram, hit, skip),
+            &pages,
+            &copies,
+            snapshot,
+        )
     }
 
     pub(crate) fn pause_prefill_seq(&mut self, seq: PrefillSeq) {

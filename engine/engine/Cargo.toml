@@ -13,6 +13,7 @@ rocm = ["tessera-run/rocm", "tessera-device/rocm", "tessera-device-grid/rocm"]
 intel = ["tessera-run/intel", "tessera-device-grid/intel"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-codec = { workspace = true }
 tessera-codec-ds41 = { workspace = true }
@@ -30,16 +31,17 @@ tessera-engine-forward = { workspace = true }
 tessera-engine-hooks = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-turns = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-wasm = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-models = { workspace = true }
+tessera-p2p-ce = { workspace = true }
 tessera-run = { workspace = true }
 tessera-speculate = { workspace = true }
 tessera-trace = { workspace = true }

@@ -1,7 +1,7 @@
 //! Fused CUDA AdaLN pre-norm modulation and post-norm gated residual rules.
 
-use tessera_cuda_linear::{mxfp8_prefill as pf, plain_bf16 as is_bf16};
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_cuda_linear::mxfp8_prefill as pf;
+use tessera_device::{Backend, cuda_rule, form_bf16 as is_bf16, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::io::{cuda_needs, mxfp8_weight, tile_weight, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
