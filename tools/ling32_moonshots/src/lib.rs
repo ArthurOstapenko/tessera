@@ -5,4 +5,5 @@ pub mod math;
 pub mod pca_audit;
 pub mod pca_head;
 pub mod split_trunk;
+pub mod supergraph;
 mod trunk_state;

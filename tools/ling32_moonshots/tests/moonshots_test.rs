@@ -13,6 +13,10 @@ use tessera_ling32_moonshots::pca_head::{HeadBudget, PcaHead};
 use tessera_ling32_moonshots::split_trunk::{
     audit_split_eps, audit_split_sched, audit_split_trunk, check_malformed_state, check_zero_state,
 };
+use tessera_ling32_moonshots::supergraph::{
+    EosReduced, STOP_CANCEL_KEY, STOP_INVALID_ID_KEY, WhileCtrl, allreduce_max, audit_eos_ar,
+    audit_multirank_while, pack_eos_key, pack_eos_key_device, unpack_eos_key,
+};
 
 #[test]
 fn pca_head_exact() {
@@ -489,4 +493,84 @@ fn split_trunk_invariant() {
         mixed.max_kda_state_diff,
         mixed.max_logit_diff
     );
+}
+
+#[test]
+fn supergraph_eos_multirank_while() {
+    let (ar_err, stop_err) = audit_eos_ar(0x5eed_0607, 1000, 64);
+    assert_eq!(ar_err, 0);
+    assert_eq!(stop_err, 0);
+
+    // Signed zero tie-break: (-0.0, id=3) must beat (+0.0, id=10).
+    let k_neg0 = pack_eos_key(-0.0f32, 3, false);
+    let k_pos0 = pack_eos_key(0.0f32, 10, false);
+    assert!(k_neg0 > k_pos0);
+    assert_eq!(
+        unpack_eos_key(allreduce_max([k_neg0, k_pos0, k_pos0, k_pos0])),
+        EosReduced::Token { logit: 0.0, id: 3 }
+    );
+
+    // Stop sentinel structurally discards payload.
+    let k_stop = pack_eos_key(100.0, 99, true);
+    assert_eq!(k_stop, STOP_CANCEL_KEY);
+    assert_eq!(unpack_eos_key(k_stop), EosReduced::Stop);
+
+    // Device ABI rejects `id >= 2^31` collectively across ranks.
+    for bad_id in [0x8000_0000u32, 0x8000_0002u32] {
+        let k_bad = pack_eos_key_device(1.0, bad_id, false);
+        assert_eq!(k_bad, STOP_INVALID_ID_KEY);
+        assert!(k_bad > STOP_CANCEL_KEY);
+        let reduced = allreduce_max([
+            pack_eos_key_device(5.0, 10, false),
+            pack_eos_key_device(4.0, 20, true),
+            k_bad,
+            pack_eos_key_device(3.0, 30, false),
+        ]);
+        assert_eq!(unpack_eos_key(reduced), EosReduced::InvalidId);
+        let mut ctrls = [WhileCtrl::new(8, 8, 2); 4];
+        for c in &mut ctrls {
+            let out = c.step_collective(reduced, &[10, 11]);
+            assert!(out.invalid_id_error);
+            assert_eq!(out.keep_going, 0);
+            assert!(out.emitted_tokens.is_empty());
+        }
+    }
+
+    // Invalid `eos_id >= 2^31` aborts cleanly.
+    let mut bad_eos = WhileCtrl::new(8, 8, 0x8000_0002);
+    let out_bad_eos = bad_eos.step_collective(pack_eos_key(1.0, 5, false), &[10]);
+    assert!(out_bad_eos.invalid_id_error);
+    assert_eq!(out_bad_eos.keep_going, 0);
+
+    // Prefix EOS detection, capacity clipping, and counter saturation.
+    let mut ctrl = WhileCtrl::new(8, 5, 2);
+    let key = pack_eos_key(3.5, 42, false);
+    let o1 = ctrl.step_collective(key, &[10, 2, 99]);
+    assert_eq!(o1.emitted_tokens, vec![10, 2]);
+    assert_eq!(o1.keep_going, 0);
+    assert!(ctrl.stop_flag);
+
+    let mut cap_ctrl = WhileCtrl::new(8, 3, 2);
+    let o2 = cap_ctrl.step_collective(key, &[10, 11, 12, 13]);
+    assert_eq!(o2.emitted_tokens, vec![10, 11, 12]);
+    assert_eq!(o2.keep_going, 0);
+    assert_eq!(cap_ctrl.emitted, 3);
+
+    // Counter saturation at u32::MAX must not panic or wrap.
+    let mut sat = WhileCtrl::new(u32::MAX, u32::MAX, 2);
+    sat.iter = u32::MAX;
+    sat.emitted = u32::MAX - 1;
+    let o3 = sat.step_collective(key, &[10, 11]);
+    assert_eq!(o3.emitted_tokens, vec![10]);
+    assert_eq!(sat.emitted, u32::MAX);
+    assert_eq!(sat.iter, u32::MAX);
+    assert_eq!(o3.keep_going, 0);
+
+    // 1,000 replicated-input 4-rank WHILE bursts: 0 predicate/token mismatches.
+    let wh = audit_multirank_while(0x5eed_0808, 1000);
+    assert_eq!(wh.predicate_mismatches, 0);
+    assert_eq!(wh.token_mismatches, 0);
+    assert!(wh.cancel_stops > 0);
+    assert!(wh.prefix_eos_stops > 0);
+    assert!(wh.capacity_clips > 0);
 }

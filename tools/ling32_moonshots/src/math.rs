@@ -41,6 +41,11 @@ impl Rng {
         let u2 = self.uniform();
         ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
     }
+
+    /// Uniform index in `0..bound`.
+    pub fn index(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
 }
 
 /// Outward-rounded upper bound on `a + b` in IEEE-754 `f64`.

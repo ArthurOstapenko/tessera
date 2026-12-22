@@ -4,6 +4,7 @@ use tessera_ling32_moonshots::gumbel_verify::audit_gumbel_verify;
 use tessera_ling32_moonshots::pca_audit::audit_pca_head;
 use tessera_ling32_moonshots::pca_head::HeadBudget;
 use tessera_ling32_moonshots::split_trunk::audit_split_trunk;
+use tessera_ling32_moonshots::supergraph::{audit_eos_ar, audit_multirank_while};
 
 fn main() {
     let b = HeadBudget::ling32_tp4();
@@ -79,5 +80,18 @@ fn main() {
         st_probe.max_conv_hist_diff,
         st_probe.max_mla_kv_diff,
         st_probe.max_logit_diff
+    );
+
+    let (ar_err, stop_err) = audit_eos_ar(0x7806_0007, 1000, 128);
+    let wh = audit_multirank_while(0x7807_0008, 1000);
+    println!(
+        "[3b] 8B EOS-Bit-31 AR (1000 trials): argmax_err={ar_err}, stop_err={stop_err} | Replicated 4-Rank WHILE Sim ({} bursts, {} steps): pred_mismatch={}, tok_err={}, cancels={}, prefix_eos={}, cap_clips={}",
+        wh.bursts,
+        wh.total_steps,
+        wh.predicate_mismatches,
+        wh.token_mismatches,
+        wh.cancel_stops,
+        wh.prefix_eos_stops,
+        wh.capacity_clips
     );
 }
