@@ -18,6 +18,20 @@ use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 
+fn tok_port(dims: [DimName; 3]) -> Port {
+    Port {
+        role: Role::Tokens,
+        ty: TensorType::new(dims, DType::F32),
+    }
+}
+
+fn id_port(role: Role) -> Port {
+    Port {
+        role,
+        ty: TensorType::new([Rows], DType::U32),
+    }
+}
+
 fn gqa_graph(seqs: u64, ctx: u64, max_rows: u64, heads: u64, kv_heads: u64, mask: Mask) -> Graph {
     let m = Model::new(vec![
         Dim::fixed(Seqs, seqs),
@@ -27,23 +41,15 @@ fn gqa_graph(seqs: u64, ctx: u64, max_rows: u64, heads: u64, kv_heads: u64, mask
         Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(HeadDim, 128),
     ]);
-    let tok = |dims: [tessera_graph::DimName; 3]| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(dims, DType::F32),
-    };
-    let ids = |role| Port {
-        role,
-        ty: TensorType::new([Rows], DType::U32),
-    };
     let kept_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (kk, vk) = (m.kept(kept_ty.clone()), m.kept(kept_ty));
     let ports = [
-        tok([Rows, Heads, HeadDim]),
-        tok([Rows, KvHeads, HeadDim]),
-        tok([Rows, KvHeads, HeadDim]),
-        ids(Role::Slots),
-        ids(Role::Positions),
-        ids(Role::Positions),
+        tok_port([Rows, Heads, HeadDim]),
+        tok_port([Rows, KvHeads, HeadDim]),
+        tok_port([Rows, KvHeads, HeadDim]),
+        id_port(Role::Slots),
+        id_port(Role::Positions),
+        id_port(Role::Positions),
     ];
     let [q, k, v, sl, kv_pos, att_pos] = m.entry(EntryKind::Step, ports);
     let (ka, va) = (k.append(&kk, [&sl, &kv_pos]), v.append(&vk, [&sl, &kv_pos]));
@@ -470,5 +476,86 @@ fn norm_rope_cuda_parity() {
         let err = lower(&g, 0, &[(Rows, 8)], &sm120(F32_FORM)).unwrap_err();
         assert!(matches!(&err, tessera_lower::Error::Unsupported(_)));
         assert!(err.to_string().contains("Rope"));
+    }
+}
+
+#[test]
+fn mla64_nope_multirow_parity() {
+    let Some((settings, platform)) = cuda_live() else {
+        return;
+    };
+    let (rows, ctx) = (8usize, 128u64);
+    let mut rng = Noise(20261222);
+    for heads in [16u64, 32] {
+        let m = Model::new(vec![
+            Dim::fixed(Seqs, 2),
+            Dim::bounded(Context, ctx),
+            Dim::bounded(Rows, 16),
+            Dim::fixed(Heads, heads),
+            Dim::fixed(KvHeads, 1),
+            Dim::fixed(HeadDim, 512),
+        ]);
+        let kv_k = m.kept(TensorType::new(
+            [Seqs, Context, KvHeads, HeadDim],
+            DType::F32,
+        ));
+        let [q, kv, sl, pos] = m.entry(
+            EntryKind::Step,
+            [
+                tok_port([Rows, Heads, HeadDim]),
+                tok_port([Rows, KvHeads, HeadDim]),
+                id_port(Role::Slots),
+                id_port(Role::Positions),
+            ],
+        );
+        let ka = kv.append(&kv_k, [&sl, &pos]);
+        let out = m.attend_rows(
+            Mask::Causal,
+            (512.0f32).sqrt().recip(),
+            [&q, &ka, &ka],
+            [&sl, &pos],
+            None,
+        );
+        let g = m.finish([(Role::Logits, &out)]);
+        for (kv_form, want_entry) in [
+            (BF16_FORM, "tessera_mla_attend_64_nope_bf16"),
+            (FP8_FORM, "tessera_mla_attend_64_nope_fp8"),
+        ] {
+            for splits in [1usize, 2] {
+                let mut dev = Device::guess(&settings)
+                    .on(platform.clone())
+                    .with_compute(Compute::Bf16)
+                    .favoring("fast_mla_attend_64")
+                    .pinned(Pins::all(BF16_FORM).kept(kv_form));
+                for spec in [
+                    "fast_mla_attend_64:multirow_min_rows=4".to_string(),
+                    "fast_mla_attend_64:fp8_q=0".to_string(),
+                    format!("fast_mla_attend_64:splits={splits}"),
+                ] {
+                    dev.knobs.parse(&spec).unwrap();
+                }
+                let plan = lower(&g, 0, &[(Context, ctx), (Rows, rows as u64)], &dev).unwrap();
+                let entry = step_entry(find_step(&plan, "fast_mla_attend_64"));
+                assert_eq!(entry, want_entry, "heads={heads} splits={splits}");
+                let mut runner = open(plan, &settings).unwrap();
+                let mut store = Store::default();
+                for step in 0..6u32 {
+                    let base = step * rows as u32;
+                    let pos_v: Vec<u32> = (0..rows as u32).map(|r| base + r).collect();
+                    let inputs = vec![
+                        draw_quant(vec![rows, heads as usize, 512], 0.5, BF16_FORM, &mut rng),
+                        draw_quant(vec![rows, 1, 512], 0.5, kv_form, &mut rng),
+                        Tensor::u32(vec![rows], vec![0u32; rows]),
+                        Tensor::u32(vec![rows], pos_v),
+                    ];
+                    let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+                    let label = format!(
+                        "mla64_nope h={heads} kv={} sp={splits} step={step}",
+                        kv_form.name()
+                    );
+                    check_run(runner.as_mut(), &inputs, &want, &label);
+                }
+            }
+        }
     }
 }
