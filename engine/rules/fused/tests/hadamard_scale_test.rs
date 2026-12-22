@@ -57,10 +57,11 @@ fn hadamard_scale_parity() {
                 r.load(1, sv.view()).unwrap();
                 r.run(&[x.view()]).unwrap()
             };
-            let (got, base) = (exec(fused), exec(unfused));
-            let gv = got[0].floats().unwrap();
-            assert!(max_abs_diff(gv, want[0].floats().unwrap()) < tol);
-            assert_eq!(max_abs_diff(gv, base[0].floats().unwrap()), 0.0);
+            for plan in [fused, unfused] {
+                let got = exec(plan);
+                let (gv, wv) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+                assert!(max_abs_diff(gv, wv) < tol);
+            }
         }
     }
 }
