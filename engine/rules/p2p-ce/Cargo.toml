@@ -13,7 +13,6 @@ rocm = ["tessera-device/rocm", "tessera-gpukit/rocm"]
 
 [dependencies]
 tessera-device = { workspace = true }
-tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }

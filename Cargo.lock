@@ -4174,7 +4174,6 @@ name = "tessera-p2p-ce"
 version = "0.1.0"
 dependencies = [
  "tessera-device",
- "tessera-engine-comm",
  "tessera-gpukit",
  "tessera-lower",
  "tessera-mem",
