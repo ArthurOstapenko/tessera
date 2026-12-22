@@ -71,7 +71,7 @@ fn plain_moe() {
     assert!(f6.iter().zip(fr).all(|(a, b)| (a - b).abs() < 1e-4));
 }
 
-fn release_ep_rows(rows: u64) {
+fn release_ep_rows(all_rows: &[u64]) {
     let c = Config::kimi_k31(1, 4096);
     let p6 = Parts::even(6);
     let step = stepper::<Moe>(&c);
@@ -82,24 +82,22 @@ fn release_ep_rows(rows: u64) {
         .fold(Pins::all(mx), |p, k| p.pin(k, BF16_FORM));
     let rel = shard_mode(&step, &p6, &pins.shares(&step), MoeShard::Ep).unwrap();
     let rel = rel.graph.wired(DType::Fp8);
-    if rows == 1 {
-        verify(&rel).unwrap();
-        let split = |groups| Placement::Split { axis: 1, groups };
-        assert_eq!(
-            (used_all_reduce(&rel), up_placements(&rel)),
-            (278, vec![split(112); 92])
-        );
-        let exp = Some(vec![576, 608, 608, 576, 608, 608]);
-        assert_eq!(p6.split_counts(3584, 112), exp);
-        own_rows(&trim(&rel, 0).unwrap()).unwrap();
-    }
+    verify(&rel).unwrap();
+    let split = |groups| Placement::Split { axis: 1, groups };
+    assert_eq!(
+        (used_all_reduce(&rel), up_placements(&rel)),
+        (278, vec![split(112); 92])
+    );
+    let exp = Some(vec![576, 608, 608, 576, 608, 608]);
+    assert_eq!(p6.split_counts(3584, 112), exp);
+    own_rows(&trim(&rel, 0).unwrap()).unwrap();
     let d6 = cuda_sm120()
         .pinned(pins)
         .zoned(Cluster::mesh(6, ZoneKind::Gpu))
         .ranked((0..6).collect());
-    let ds = [(Seqs, 1), (Rows, rows), (Context, 32)];
     // Ranks 0 and 5 cover both split widths.
-    for r in [0, 5] {
+    for (&rows, r) in all_rows.iter().flat_map(|rows| [(rows, 0), (rows, 5)]) {
+        let ds = [(Seqs, 1), (Rows, rows), (Context, 32)];
         let p = lower(&rel, 0, &ds, &d6.clone().as_rank(r)).unwrap();
         let n = |k| p.steps.iter().filter(|s| s.kernel.name() == k).count();
         let a = usize::from(rows <= 8);
@@ -122,9 +120,7 @@ fn release_ep_rows(rows: u64) {
 
 #[test]
 fn release_ep() {
-    for rows in [1, 8, 32] {
-        release_ep_rows(rows);
-    }
+    release_ep_rows(&[1, 8, 32]);
 }
 
 /// Wide `attn_res` picks 16x2/16x4 defines and clears sm_100 n3 bounds.
