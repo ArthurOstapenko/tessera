@@ -315,6 +315,44 @@ TESSERA_FN void mxd_wide_run(const mma::x_t* __restrict__ x, const u8* __restric
 #pragma unroll
     for (u32 r = 0u; r < M; r++) { float s = lu_warp_sum(acc[r]); if (lane == 0u) mma::store_y(out, u64(r) * u64(n) + u64(row), mxd_epi(s, mode, other, r, row, n)); }
 }
+// Cold FP64 fallback on narrow FP32 overflow.
+static __device__ __noinline__ float mxd_row_dot_f64(const mma::x_t* __restrict__ x, const u8* __restrict__ w, u32 r, u32 row, u32 k) {
+    u32 groups = k >> 5u;
+    const mma::x_t* xr = x + u64(r) * u64(k);
+#if defined(MXD_PLANAR)
+    const u8* cp = w + 128u + u64(row) * u64(k);
+    const u8* sp = w + 128u + __ldg(reinterpret_cast<const unsigned long long*>(w)) + u64(row) * u64(groups);
+#else
+    const u8* wr = w + u64(row) * (u64(groups) * 33ull);
+#endif
+    double sum = 0.0;
+#pragma unroll 1
+    for (u32 g = 0u; g < groups; g++) {
+#if defined(MXD_PLANAR)
+        double sc = double(lu_e8m0(__ldg(sp + g)));
+        const u8* qp = cp + (u64(g) << 5u);
+#else
+        const u8* bp = wr + u64(g) * 33ull;
+        double sc = double(lu_e8m0(__ldg(bp)));
+        const u8* qp = bp + 1u;
+#endif
+        u64 col0 = u64(g) << 5u;
+#pragma unroll 1
+        for (u32 j = 0u; j < 32u; j += 2u) {
+            u32 w2 = u32(__ldg(qp + j)) | (u32(__ldg(qp + j + 1u)) << 8u);
+            float2 fv = mma::w8x2_to_f32x2(w2);
+#if defined(X_BF16)
+            float x0 = __uint_as_float(u32(__ldg(xr + col0 + j)) << 16u);
+            float x1 = __uint_as_float(u32(__ldg(xr + col0 + j + 1u)) << 16u);
+#else
+            float x0 = __ldg(xr + col0 + j);
+            float x1 = __ldg(xr + col0 + j + 1u);
+#endif
+            sum += double(fv.x) * sc * double(x0) + double(fv.y) * sc * double(x1);
+        }
+    }
+    return float(sum);
+}
 // 1-row/CTA, W_WARPS K-split MXFP8 narrow decode (zero global atomics).
 template <u32 M, u32 W_WARPS>
 TESSERA_FN void mxd_nar_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) {
@@ -337,6 +375,7 @@ TESSERA_FN void mxd_nar_run(const mma::x_t* __restrict__ x, const u8* __restrict
     u32 r = threadIdx.x; float s = 0.0f;
 #pragma unroll
     for (u32 wi = 0u; wi < W_WARPS; wi++) s += part[r][wi];
+    if (!isfinite(s)) s = mxd_row_dot_f64(x, w, r, row, k);
     mma::store_y(out, u64(r) * u64(n) + u64(row), mxd_epi(s, mode, other, r, row, n));
 }
 template <u32 M, u32 C>

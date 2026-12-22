@@ -476,15 +476,23 @@ fn decode_knobs() {
     assert_eq!(step_entry(&p.steps[0]), "cuda_mxfp8_dec_wide_m4");
     let sm121 = mxfp8_dev(&cuda_gb10("sm_121"), true, "mxfp8");
     for (m, n, k, want) in [
+        (2, 256, 8192, "cuda_mxfp8_dec_nar4_m2"),
         (3, 4096, 2048, "cuda_mxfp8_dec_wide_m3"),
         (3, 4096, 5120, "cuda_mxfp8_dec_nar4_m3"),
-        (3, 4096, 6144, "cuda_mxfp8_dec_nar8_m3"),
+        (3, 4096, 6144, "cuda_mxfp8_dec_nar4_m3"),
         (4, 4096, 5120, "cuda_mxfp8_dec_nar4_m4"),
-        (4, 4096, 6144, "cuda_mxfp8_dec_nar8_m4"),
+        (4, 4096, 6144, "cuda_mxfp8_dec_nar4_m4"),
     ] {
         let p = run_plan(&sm121, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
-        assert!(hdr(&p).contains("#define MXD_EVICT 1"));
+        assert!(hdr(&p).contains("#define MXD_EVICT 2"));
+    }
+    let sm121_n8 = with_knobs(sm121.clone(), "cuda_mxfp8_decode", &["narrow8_max_n=4096"]);
+    for k in [4096u64, 6144] {
+        assert_eq!(
+            step_entry(&run_plan(&sm121_n8, 4, 4096, k, true, Epi::Plain).steps[0]),
+            "cuda_mxfp8_dec_nar8_m4"
+        );
     }
     let mxi8 = mxfp8_dev(&cuda_gb10("sm_121"), true, "mxint8");
     let p_sg = run_plan(&mxi8, 3, 2560, 4096, true, Epi::SiluMul);
@@ -538,6 +546,23 @@ fn mxfp8_decode_scale_finite() {
             let got = cuda_run_case((&s, bf16), c_tail, &w_t, &xr, None, (wf, &[]));
             assert_eq!(got[0], a, "{wf} bf16={bf16}");
         }
+    }
+    // Cancelling chunks across nar4 stay finite via FP64 fallback.
+    let (n4, k4) = (256usize, 6144usize);
+    let (mut wr4, mut xr4) = (vec![0.0; n4 * k4], vec![0.0; 4 * k4]);
+    wr4[..k4].fill(1.0);
+    (xr4[0], xr4[512], xr4[2048]) = (a, -a, a);
+    let w_t4 = Tensor::f32(vec![n4, k4], mx8.roundtrip(&wr4));
+    for bf16 in [false, true] {
+        let got = cuda_run_case(
+            (&s, bf16),
+            (4, n4, k4, 1u8),
+            &w_t4,
+            &xr4,
+            None,
+            ("mxfp8", &[]),
+        );
+        assert_eq!(got[0], a, "nar4_m4 cancel bf16={bf16}");
     }
 }
 

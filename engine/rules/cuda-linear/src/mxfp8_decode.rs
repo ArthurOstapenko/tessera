@@ -38,7 +38,7 @@ tessera_kernel_registry::knob_table! {
     kernel "cuda_mxfp8_decode" as DecodeTune;
     max_rows, knob 0..=4, dynamic;
     evict, knob 0..=2, unset;
-    evict = 1, chip "sm_121";
+    evict = 2, chip "sm_121";
     wide_warps = WIDE_WARPS, knob 1..=8;
     nar4_warps, knob 1..=8, dynamic;
     nar8_warps = 8, knob 1..=8;
@@ -47,9 +47,8 @@ tessera_kernel_registry::knob_table! {
     narrow_min_k = 2048, knob 256..=16384;
     narrow_min_k = 2560, rows 2..=4, chip "sm_121";
     narrow8_max_n = 512, knob 0..=u32::MAX as u64;
-    narrow8_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
+    narrow8_max_n = 0, rows 2..=4, chip "sm_121";
     narrow8_min_k = 4096, knob 256..=16384;
-    narrow8_min_k = 6144, rows 3..=4, chip "sm_121";
     wide_m1_min_blocks, knob 1..=12, unset;
     wide_mn_min_blocks, knob 1..=7, unset;
     nar4_min_blocks, knob 1..=8, unset;
