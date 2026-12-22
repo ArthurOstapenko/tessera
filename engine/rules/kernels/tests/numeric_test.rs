@@ -47,7 +47,7 @@ fn unit_sum_edges() {
             stress_rows(rows, width as usize),
         );
         let want = run(&g, &[], 0, std::slice::from_ref(&inp)).unwrap();
-        let dev = Device::guess(&host()).favoring("unit_sum");
+        let dev = Device::guess(&host()).favoring("by_sum");
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(names(&plan), ["unit_sum"], "unit_sum must be picked");
         let diff = gap(plan, &host(), &[], std::slice::from_ref(&inp), &want);

@@ -15,12 +15,12 @@ tessera_lower::knob_table! {
 fn vector_width(tree: &Tree, rows: usize, width: usize) -> u32 {
     let target = crate::plan_target(tree, rows);
     match Tune::at(&tree.knobs, target).vector() {
-        n @ (2 | 4) if width.is_multiple_of(n) => n as u32,
+        n if width.is_multiple_of(n) => n as u32,
         _ => 1,
     }
 }
 
-/// Gather elements, pairs or quads from a table.
+/// Gather runs of `vector` elements from a table.
 #[kernel]
 fn gather(
     #[form(form)] table: Buf<Dyn>,
@@ -69,7 +69,7 @@ fn gather(
     }
 }
 
-/// Gather elements, pairs or quads from a kept table.
+/// Gather runs of `vector` elements from a kept table.
 #[kernel]
 fn kept_gather(
     #[form(form)] table: Buf<Dyn>,
@@ -145,15 +145,18 @@ pub struct Gather {
     pub out_form: &'static dyn Stored,
 }
 
+/// The entry suffix for `vector` elements a thread.
+fn suffix(vector: u32) -> String {
+    match vector {
+        1 => String::new(),
+        n => format!("_x{n}"),
+    }
+}
+
 fn gather_source(k: &Gather) -> Source {
-    let base = match k.vector {
-        4 => "gather_x4",
-        2 => "gather_x2",
-        _ => "gather",
-    };
     Source::named(
         gather_ir(k.form, k.out_form, k.vector),
-        io_name(base, k.form, k.out_form),
+        io_name(&format!("gather{}", suffix(k.vector)), k.form, k.out_form),
     )
 }
 
@@ -183,11 +186,7 @@ pub struct KeptGather {
 
 fn kept_source(k: &KeptGather) -> Source {
     let body = kept::attach(kept_gather_ir(k.form, k.out_form, k.vector), k.kept);
-    let suffix = match k.vector {
-        4 => "_x4",
-        2 => "_x2",
-        _ => "",
-    };
+    let suffix = suffix(k.vector);
     let kept = k.kept.name();
     let entry = match (k.form.name(), k.out_form.name()) {
         ("f32", "f32") => format!("plan_kept_gather{suffix}_{kept}"),

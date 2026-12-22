@@ -323,3 +323,12 @@ fn wide_grid_peaks() {
         assert_eq!(pa.steps[0].kernel.sizes()[2], want_p);
     }
 }
+
+#[test]
+#[should_panic(expected = "argmax:chunk_threads=96 must be a power of two")]
+fn odd_threads_fail() {
+    let mut dev = Device::guess(&host());
+    dev.knobs.parse("argmax:chunk_threads=96").unwrap();
+    let g = top_k_graph(4, 4096, 4, false);
+    let _ = lower(&g, 0, &[(Rows, 4), (Context, 4096)], &dev);
+}

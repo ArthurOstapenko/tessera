@@ -137,6 +137,20 @@ fn load_keys_distinct() {
         TensorType::new(d, DType::F32)
     }
 
+    // BySum and LaneSum key on their forms.
+    let center = rows64(128, |x| x.act(Act::Silu).center());
+    let bf16 = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    for (rule, want) in [("by_sum", "center"), ("lane_sum", "lane_center")] {
+        let dev = cuda.clone().favoring(rule);
+        let narrow = dev.clone().pinned(bf16.clone());
+        assert_ne!(
+            key_of(&center, 4, &dev, want),
+            key_of(&center, 4, &narrow, want)
+        );
+    }
+
     // L2Clip
     let clip_g = rows64(8, |x| x.l2_clip(1.0, 1e-3));
     check_pair(&clip_g, &cuda.clone().favoring("l2_clip"), "l2_clip");
@@ -193,6 +207,6 @@ fn load_keys_distinct() {
             .reshape(vec![Rows.into(), 2.into(), 64.into()]);
         m.finish([(Role::Logits, &q.rope(&pos, 10_000.0, Pairs::Halves))])
     };
-    let no_slice = cuda.clone().without("strided_x4").without("strided");
+    let no_slice = cuda.clone().without("strided");
     check_pair(&sr_g, &no_slice, "slice_rope_x4");
 }

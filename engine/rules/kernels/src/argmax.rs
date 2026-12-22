@@ -43,7 +43,7 @@ struct ArgmaxCfg {
 }
 
 impl ArgmaxCfg {
-    fn at(knobs: &Knobs, target: Target<'_>) -> Option<Self> {
+    fn at(knobs: &Knobs, target: Target<'_>) -> Self {
         let tune = ArgmaxTune::at(knobs, target);
         let cfg = Self {
             parts: tune.parts(),
@@ -57,11 +57,16 @@ impl ArgmaxCfg {
             radix_threads: tune.radix_threads() as u32,
             cache_keys: tune.cache_keys().map(|v| v != 0),
         };
-        let pow2 = cfg.argmax_threads.is_power_of_two()
-            && cfg.chunk_threads.is_power_of_two()
-            && cfg.radix_threads.is_power_of_two()
-            && HIST_BINS.is_multiple_of(cfg.radix_threads);
-        pow2.then_some(cfg)
+        let threads = [
+            ("argmax_threads", cfg.argmax_threads),
+            ("chunk_threads", cfg.chunk_threads),
+            ("radix_threads", cfg.radix_threads),
+        ];
+        for (name, n) in threads {
+            let fits = n.is_power_of_two() && HIST_BINS.is_multiple_of(n);
+            assert!(fits, "argmax:{name}={n} must be a power of two");
+        }
+        cfg
     }
 }
 
@@ -530,7 +535,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first,
         whole,
     } = tree.site(at)?;
-    let cfg = ArgmaxCfg::at(&tree.knobs, crate::plan_target(tree, rows))?;
+    let cfg = ArgmaxCfg::at(&tree.knobs, crate::plan_target(tree, rows));
     let parts = cfg.parts.min(width);
     let first_peaks = |parts: usize| {
         if width >= parts * 16 && rows <= (1 << 25) / parts.div_ceil(4) {

@@ -155,6 +155,7 @@ fn gather_vector_width() {
         (12, 1, "", 1),
         (12, 2, "_x2", 2),
         (12, 4, "_x4", 4),
+        (12, 3, "_x3", 3),
         (7, 2, "", 1),
         (10, 2, "_x2", 2),
         (10, 4, "", 1),
@@ -169,5 +170,17 @@ fn gather_vector_width() {
         assert!(
             matches!(step.kernel.launches(step)[0].shape, tessera_lower::Shape::Line(n) if n == expected)
         );
+        let (ws, ids) = (
+            [Noise(3).tensor(vec![13, width as usize])],
+            Tensor::u32(vec![3], vec![12, 0, 5]),
+        );
+        let want = run(&g, &ws, 0, from_ref(&ids)).unwrap();
+        for s in runs() {
+            assert_eq!(
+                gap(plan.clone(), &s, &ws, from_ref(&ids), &want),
+                0.0,
+                "{vector}"
+            );
+        }
     }
 }

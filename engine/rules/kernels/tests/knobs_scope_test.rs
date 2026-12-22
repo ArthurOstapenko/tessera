@@ -206,7 +206,7 @@ fn tile_launch_coverage() {
         (64, 32, "plan_strided_t2", 480),
         (128, 128, "plan_strided_t4", 288),
         (256, 32, "plan_strided_t8", 192),
-        (96, 32, "plan_strided_t4", 288),
+        (96, 32, "plan_strided_t3", 288),
         (64, 512, "plan_strided", 777),
     ] {
         let mut dev = Device::guess(&host()).favoring("view");
@@ -217,5 +217,7 @@ fn tile_launch_coverage() {
         let step = rule_step(&p, "view", None);
         assert_eq!(step.kernel.source().entry(), entry);
         assert!(matches!(step.kernel.launches(step)[0].shape, Shape::Line(n) if n == threads));
+        let ins = common::inputs(&g, &[], &mut tessera_testkit::Noise(7));
+        common::parity(&g, &[], &ins, 0.0, entry, |_| p.clone());
     }
 }
