@@ -1,7 +1,7 @@
 use crate::machine::{free_bytes, peers_count, v2_ask, v2_machine};
 use crate::source::{
-    OpenedRecipe::V2, Origin, P2pFlags, Source, Stop, kindling_arch, needs_adapter, open_side,
-    router_origin, split, split_flags,
+    OpenedRecipe::V2, Origin, P2pFlags, Source, Stop, kindling_arch, open_side, router_origin,
+    split, split_flags,
 };
 use tessera_engine::{Memory::*, progress::Progress};
 
@@ -119,18 +119,6 @@ fn parses_router_origin() {
     let got = [Bytes(14 << 30), Bytes(19_500 << 20), Bytes(32 << 30), Device, Off]
         .map(|x| (m(x).device_memory_bytes >> 30, m(x).room_bytes >> 30, m(x).reserve_bytes));
     assert_eq!(got, [14, 19, 19, 19, 19].map(|room| (24, room, Some(0))));
-}
-
-#[test]
-fn magic_weight_flags() {
-    let args = "--recipe ideogram-4.6-dev --model local";
-    let source = Source::open(split(&ws(args)).unwrap().0, Progress::default()).unwrap();
-    let local = |args| needs_adapter(&source.options(&ws(args)).unwrap());
-    assert!(local("") && !local("--magic-prompt off"));
-    assert!(!local("--magic-prompt-url http://localhost/v1"));
-    let also = ws(&format!("--also {args} --image-upload-mib 8"));
-    let probe = source.serve_probe(&also).unwrap();
-    assert_eq!(probe.also[0].given("--image-upload-mib"), Some("8"));
 }
 
 #[test]

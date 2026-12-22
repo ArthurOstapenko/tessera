@@ -260,15 +260,9 @@ fn swap_factors() {
     };
     let adapter = |name: &str, rows, cols| {
         let path = dir.join(format!("{name}.safetensors"));
-        let mut a = vec![0.; cols];
-        a[0] = 1.;
-        let mut b = vec![0.; rows];
-        b[0] = 1.;
-        let [down, up] = ["A", "B"].map(|ab| format!("{name}.lora_{ab}.weight"));
-        St::default()
-            .f32(&down, &[1, cols], &a)
-            .f32(&up, &[rows, 1], &b)
-            .write(&path);
+        let unit = |n: usize| (0..n).map(|i| f32::from(i == 0)).collect::<Vec<_>>();
+        let (a, b) = (unit(cols), unit(rows));
+        St::default().lora(name, 1, &a, &b).write(&path);
         OverlaySpec::new(path, 1.)
     };
     let mut specs = [
@@ -282,15 +276,11 @@ fn swap_factors() {
         backend: Pick::Cpu,
         ..Default::default()
     };
-    let mut m = Model::open(
-        graph,
-        &Recipe {
-            pins: layout,
-            ..Default::default()
-        },
-        &settings,
-    )
-    .unwrap();
+    let recipe = Recipe {
+        pins: layout,
+        ..Default::default()
+    };
+    let mut m = Model::open(graph, &recipe, &settings).unwrap();
     let root = dir.join("packed");
     let archive = |key, limit| Archive::new(&root, limit, &dir, key, &g, &pins).unwrap();
     let save = |a: &Archive| {

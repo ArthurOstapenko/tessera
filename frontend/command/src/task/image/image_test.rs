@@ -83,3 +83,17 @@ fn output_paths() {
         PathBuf::from("image-9-2.webp")
     );
 }
+
+#[test]
+fn magic_weight_flags() {
+    use crate::source::{Source, needs_adapter, split};
+    let ws = |s: &str| args(&s.split_whitespace().collect::<Vec<_>>());
+    let model = "--recipe ideogram-4.6-dev --model local";
+    let source = Source::open(split(&ws(model)).unwrap().0, Default::default()).unwrap();
+    let local = |flags| needs_adapter(&source.options(&ws(flags)).unwrap());
+    assert!(local("") && !local("--magic-prompt off"));
+    assert!(!local("--magic-prompt-url http://localhost/v1"));
+    let also = ws(&format!("--also {model} --image-upload-mib 8"));
+    let probe = source.serve_probe(&also).unwrap();
+    assert_eq!(probe.also[0].given("--image-upload-mib"), Some("8"));
+}

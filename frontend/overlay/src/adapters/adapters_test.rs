@@ -1,13 +1,10 @@
 use super::*;
+use tessera_bundle_core::testing::St;
 use tessera_testkit::Scratch;
 
 /// A one-module LoRA whose factors hold `value`.
 fn lora(path: &Path, value: f32) {
-    let items: [(&str, &[usize], &[f32]); 2] = [
-        ("x.lora_A.weight", &[1, 1], &[value]),
-        ("x.lora_B.weight", &[1, 1], &[1.]),
-    ];
-    crate::overlay_test::save_f32(path, Default::default(), &items);
+    St::default().lora("x", 1, &[value], &[1.]).write(path);
 }
 
 fn pick(name: &str, scale: f32) -> Choice {
@@ -36,8 +33,8 @@ fn catalog_versions() {
     }
     assert!(choose(&[pick("line", -1e30)]).is_ok());
     assert!(choose(&[pick("line", 0.)]).unwrap().specs.is_empty());
-    let delta: [(&str, &[usize], &[f32]); 1] = [("x.diff", &[1], &[1.])];
-    crate::overlay_test::save_f32(&dir.join("delta.safetensors"), Default::default(), &delta);
+    let delta = dir.join("delta.safetensors");
+    St::default().f32("x.diff", &[1], &[1.]).write(&delta);
     let err = choose(&[pick("delta", 1.)]).unwrap_err().to_string();
     assert!(err.contains("dynamic cannot run it"), "{err}");
     let auto = catalog.select(&[pick("delta", 1.)], Policy::Auto).unwrap();
@@ -95,14 +92,7 @@ fn trainer_folders() {
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir.join("run/ema"), dir.join("run/checkpoint-9")).unwrap();
-    for bad in [
-        "run/other",
-        "run/../run/ema",
-        "run/ema/ema",
-        "/run",
-        "run",
-        "run/checkpoint-9",
-    ] {
+    for bad in "run/other run/../run/ema run/ema/ema /run run run/checkpoint-9".split(' ') {
         assert!(choose(bad).is_err(), "{bad}");
     }
     let err = OverlaySpec::new(dir.join("run"), 1.).resolve().unwrap_err();

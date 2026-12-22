@@ -1,8 +1,6 @@
-use crate::overlay_test::save_f32;
+use crate::overlay_test::{Item, save_f32};
 use crate::{Modules, OverlayFile, OverlaySpec};
 use tessera_testkit::Scratch;
-
-type Item<'a> = (&'a str, &'a [usize], &'a [f32]);
 
 /// Opens `items` as one file, renamed by `at` when given.
 fn open(items: &[Item], spec: &OverlaySpec, at: Option<&Modules>) -> Result<OverlayFile, String> {
@@ -12,28 +10,17 @@ fn open(items: &[Item], spec: &OverlaySpec, at: Option<&Modules>) -> Result<Over
 
 /// Opens a file of one rank-1 Kohya pair per stem.
 fn kohya(stems: &[&str], spec: &OverlaySpec, at: Option<&Modules>) -> Result<OverlayFile, String> {
-    let mut names = Vec::new();
-    for s in stems {
-        names.extend([
-            format!("{s}.lora_down.weight"),
-            format!("{s}.lora_up.weight"),
-        ]);
-    }
-    let one: (&[usize], &[f32]) = (&[1, 1], &[1.]);
-    let items: Vec<Item> = names.iter().map(|n| (n.as_str(), one.0, one.1)).collect();
+    let pairs = stems.iter().flat_map(|s| ["down", "up"].map(|x| format!("{s}.lora_{x}.weight")));
+    let names: Vec<String> = pairs.collect();
+    let items: Vec<Item> = names.iter().map(|n| (&**n, &[1, 1][..], &[1.][..])).collect();
     open(&items, spec, at)
 }
 
 /// Kohya, `model.` and `conditional_transformer.` keys name one module.
 #[test]
 fn names_modules() {
-    let names = [
-        "layers.0.attention.qkv",
-        "layers.0.attention.to_out.0",
-        "a.b_c",
-        "a_b.c",
-    ];
-    let modules = Modules::new(names.map(String::from));
+    let names = "layers.0.attention.qkv layers.0.attention.to_out.0 a.b_c a_b.c";
+    let modules = Modules::new(names.split(' ').map(String::from));
     let find = |s: &str| modules.find(s).map_err(|e| e.to_string());
     let qkv = "layers.0.attention.qkv";
     assert_eq!(find("lora_unet_layers_0_attention_qkv").unwrap(), qkv);

@@ -207,6 +207,13 @@ impl St {
         self.raw(name, dtype, shape, &raw)
     }
 
+    /// A LoRA pair of `rank` for module `stem`.
+    pub fn lora(&mut self, stem: &str, rank: usize, a: &[f32], b: &[f32]) -> &mut Self {
+        let (down, up) = ([rank, a.len() / rank], [b.len() / rank, rank]);
+        self.f32(&format!("{stem}.lora_A.weight"), &down, a);
+        self.f32(&format!("{stem}.lora_B.weight"), &up, b)
+    }
+
     pub fn write(&self, path: &Path) {
         let text = serde_json::to_vec(&self.header).unwrap();
         let mut bytes = (text.len() as u64).to_le_bytes().to_vec();

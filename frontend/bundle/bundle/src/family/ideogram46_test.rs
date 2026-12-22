@@ -30,15 +30,12 @@ fn fixture(kind: &str, split: bool, config: &str) -> Scratch {
     let mut st = St::default();
     let write = |st: &mut St, name: &str, shape: &[usize]| {
         let n = shape.iter().product::<usize>();
-        match kind {
-            "fp8" => {
-                st.raw(name, "F8_E4M3", shape, &vec![56; n]);
-                let r = shape[0];
-                st.f32(&format!("{name}_scale"), &[r], &vec![1.0 + 3.0 / 512.0; r]);
-            }
-            _ => {
-                st.zeros(name, "BF16", shape);
-            }
+        if kind == "fp8" {
+            st.raw(name, "F8_E4M3", shape, &vec![56; n]);
+            let r = shape[0];
+            st.f32(&format!("{name}_scale"), &[r], &vec![1.0 + 3.0 / 512.0; r]);
+        } else {
+            st.zeros(name, "BF16", shape);
         }
     };
     let c = parse_keys(config, |k| Config::read(k, 2, 1)).unwrap();
@@ -53,8 +50,7 @@ fn fixture(kind: &str, split: bool, config: &str) -> Scratch {
         rules
     };
     let rules = expand("ideogram46", 3);
-    let prep = adaln_program(&c, 1);
-    for g in [cond_program(&c, 1, 1), prep, step_program(&c)] {
+    for g in [cond_program(&c, 1, 1), adaln_program(&c, 1), step_program(&c)] {
         for s in rule_slices(&g, &rules, Stored::BF16, |n| n.ends_with(".bias")) {
             let name = &s.name;
             if split && name == QKV {
@@ -100,18 +96,16 @@ fn plans_lora() {
         b[if split { 256 } else { 0 }] = 2.;
         let pair = |b: &[f32]| {
             let mut st = St::default();
-            st.f32(&format!("{stem}.lora_A.weight"), &[1, 256], &[1.; 256]);
-            st.f32(&format!("{stem}.lora_B.weight"), &[b.len(), 1], b);
+            st.lora(&stem, 1, &[1.; 256], b);
             st
         };
         pair(&b)
-            .zeros(&format!("{time}.lora_A.weight"), "BF16", &[1, 512])
-            .zeros(&format!("{time}.lora_B.weight"), "BF16", &[1024, 1])
+            .lora(time, 1, &[0.; 512], &[0.; 1024])
             .write(&path);
-        let open = |dt, layout, scale| {
-            let adapters = [OverlaySpec::new(&path, scale)];
-            WeightPlan::open(&dir, [1, 1, 2, 1], [dt, "bf16"], layout, &ov, &adapters)
+        let load = |dt, layout, adapters: &[OverlaySpec]| {
+            WeightPlan::open(&dir, [1, 1, 2, 1], [dt, "bf16"], layout, &ov, adapters)
         };
+        let open = |dt, layout, scale| load(dt, layout, &[OverlaySpec::new(&path, scale)]);
         assert!(open("fp8", Layout::Portable, 0.).is_err());
         assert!(open("fp8_tile", Layout::Tiled, 1.).is_err());
         let native = stage_bytes(&dir, "fp8_tile", "bf16").unwrap();
@@ -129,11 +123,9 @@ fn plans_lora() {
                 let spec = OverlaySpec::new(&path, 0.5);
                 assert!(plan.dynamic(std::slice::from_ref(&spec)).is_err());
                 let cond = dir.join("cond.safetensors");
-                let stem = "model.llm_cond_proj.lora_";
+                let stem = "model.llm_cond_proj";
                 let mut st = St::default();
-                st.zeros(&format!("{stem}A.weight"), "BF16", &[1, 3328]);
-                st.zeros(&format!("{stem}B.weight"), "BF16", &[256, 1]);
-                st.write(&cond);
+                st.lora(stem, 1, &[0.; 3328], &[0.; 256]).write(&cond);
                 let both = [spec.clone(), OverlaySpec::new(&cond, 1.)];
                 assert_eq!(plan.conditioned(&both).unwrap().unwrap(), "llm_cond_proj");
                 let refused = plan.branches(&both).err().unwrap().to_string();
@@ -152,10 +144,8 @@ fn plans_lora() {
                 let dynamic = plan.dynamic(&nan).unwrap().prepare().unwrap_err();
                 let bf16 = plan.dynamic(&nan).unwrap().bf16().prepare().unwrap_err();
                 assert_eq!(bf16.to_string(), dynamic.to_string());
-                let layout = Layout::Tiled;
-                let merged =
-                    WeightPlan::open(&dir, [1, 1, 2, 1], ["auto", "bf16"], layout, &ov, &nan);
-                assert_eq!(merged.err().unwrap().to_string(), dynamic.to_string());
+                let merged = load("auto", Layout::Tiled, &nan).err().unwrap();
+                assert_eq!(merged.to_string(), dynamic.to_string());
             }
             let pin = pin_form(&step.graph, &step.pins, "layers.0.qkv");
             assert_eq!(pin, Some(name));

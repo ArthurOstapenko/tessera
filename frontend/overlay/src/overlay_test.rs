@@ -21,11 +21,10 @@ fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-pub(crate) fn save_f32(
-    path: &Path,
-    meta: BTreeMap<String, String>,
-    items: &[(&str, &[usize], &[f32])],
-) {
+/// A tensor's name, shape and values.
+pub(crate) type Item<'a> = (&'a str, &'a [usize], &'a [f32]);
+
+pub(crate) fn save_f32(path: &Path, meta: BTreeMap<String, String>, items: &[Item]) {
     let mut st = St::default();
     if !meta.is_empty() {
         st.meta(json!(meta));
@@ -208,9 +207,7 @@ fn merges_flux2_loras() {
         ("visual.blocks.0.qkv", 6),
         ("visual.merger.fc1", 2),
     ] {
-        let [a, b] = ["A", "B"].map(|x| format!("{stem}.lora_{x}.weight"));
-        st.f32(&a, &[1, 2], &[1.0; 2]);
-        st.f32(&b, &[rows, 1], &vec![1.0; rows]);
+        st.lora(stem, 1, &[1.0; 2], &vec![1.0; rows]);
     }
     st.write(&stray);
     let err = LoraOffer::open(base_file(), &[LoraSpec::new(stray, 1.0)]).err();
@@ -357,9 +354,9 @@ fn alpha_metadata() {
     let root = tessera_testkit::Scratch::new("overlay-alpha");
     let lora = |path: &Path, key: &str, value: &str| {
         let stem = "transformer.layers.0.adaln_modulation";
-        let [a, b] = ["A", "B"].map(|x| format!("{stem}.lora_{x}.weight"));
-        let (meta, ones) = (BTreeMap::from([(key.into(), value.into())]), &[1.; 8]);
-        save_f32(path, meta, &[(&a, &[8, 1], ones), (&b, &[1, 8], ones)]);
+        let mut st = St::default();
+        st.meta(json!({ key: value }));
+        st.lora(stem, 8, &[1.; 8], &[1.; 8]).write(path);
         lora_scale(&OverlaySpec::new(path, 1.))
     };
     let (flat, peft) = (root.join("flat.safetensors"), "lora_adapter_metadata");

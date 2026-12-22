@@ -1,9 +1,7 @@
-use crate::overlay_test::save_f32;
+use crate::overlay_test::{Item, save_f32};
 use crate::{OverlayOffer, OverlaySpec};
 use tessera_checkpoint::{File, Offer};
 use tessera_testkit::Scratch;
-
-type Item<'a> = (&'a str, &'a [usize], &'a [f32]);
 
 /// Values whose merges stay exact in f32.
 const M: [f32; 24] = [
