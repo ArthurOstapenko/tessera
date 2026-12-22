@@ -1,69 +1,9 @@
+use crate::testing::fixtures::{
+    GGUF_IDS as IDS, READ_MODES, big_f32, check_readers, gguf_nested as nested,
+    gguf_sample as sample, gguf_scalars as scalars,
+};
+use crate::testing::{bf16_bytes, floats};
 use crate::{Error, Gguf, GgufTensor, GgufType, Meta, Offer, Stored, write_gguf};
-
-const IDS: [u32; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12];
-
-fn scalars() -> [Meta; 11] {
-    [
-        Meta::U8(255),
-        Meta::I8(-2),
-        Meta::U16(9),
-        Meta::I16(-10),
-        Meta::U32(11),
-        Meta::I32(-12),
-        Meta::F32(1.5),
-        Meta::Bool(true),
-        Meta::U64(13),
-        Meta::I64(-14),
-        Meta::F64(2.5),
-    ]
-}
-
-fn nested() -> Meta {
-    let inner = [vec![Meta::U16(7), Meta::U16(9)], vec![Meta::U16(11)]];
-    Meta::Array(inner.map(Meta::Array).to_vec())
-}
-
-fn sample(alignment: u64) -> Vec<u8> {
-    let mut meta: Vec<(String, Meta)> = IDS
-        .iter()
-        .zip(scalars())
-        .map(|(ty, v)| (format!("t{ty}"), v))
-        .collect();
-    let hello = Meta::Str("hello".into());
-    let ints = Meta::Array(vec![Meta::I32(1), Meta::I32(2)]);
-    let align = match alignment {
-        32 => Meta::U32(32),
-        n => Meta::U64(n),
-    };
-    meta.extend([
-        ("t8".into(), hello.clone()),
-        ("strings".into(), Meta::Array(vec![hello])),
-        ("integers".into(), ints),
-        ("positive".into(), Meta::I64(3)),
-        ("general.alignment".into(), align),
-        ("empty".into(), Meta::Array(vec![])),
-        ("nested".into(), nested()),
-    ]);
-    let floats = [1.25f32, -2.5].iter().flat_map(|f| f.to_le_bytes());
-    let tensor = |name: &str, ty, count, bytes: Vec<u8>| GgufTensor {
-        name: name.into(),
-        ty,
-        dims: vec![count],
-        bytes,
-    };
-    let bf16 = crate::testing::bf16_bytes(&[1.5, -2.25]);
-    let tensors = [
-        tensor("f", GgufType::F32, 2, floats.collect()),
-        tensor("h", GgufType::F16, 2, vec![0, 0x3c, 0, 0xc0]),
-        tensor("b", GgufType::BF16, 2, bf16),
-        tensor("q8", GgufType::Q8_0, 32, vec![23; 34]),
-        tensor("q4", GgufType::Q4_0, 32, vec![45; 18]),
-        tensor("rfp4", GgufType::Q4_0RocmFp4, 32, vec![12; 18]),
-        tensor("rfp4f", GgufType::Q4_0RocmFp4Fast, 32, vec![34; 17]),
-        tensor("rfp2", GgufType::Q2_0RocmFpX, 32, vec![56; 10]),
-    ];
-    write_gguf(&meta, &tensors)
-}
 
 fn open(bytes: &[u8]) -> Result<Gguf, Error> {
     let path = tessera_testkit::stage("checkpoint.gguf", bytes);
@@ -194,4 +134,53 @@ fn rejects_damage() {
     let mut dirty = good.clone();
     dirty[good.len() - 19] = 1;
     rejected(&dirty);
+}
+
+#[test]
+fn reads_and_max_readers() {
+    use tessera_engine::Reads;
+    let f = [1.25f32, -2.5, 3.0, -4.5, 5.25, -6.75];
+    let (fb, bb, bc) = (floats(&f), bf16_bytes(&f), bf16_bytes(&[0.0; 6]));
+    let big = big_f32();
+    let t = |n: &str, ty, d: &[u64], bytes| GgufTensor {
+        name: n.into(),
+        ty,
+        dims: d.into(),
+        bytes,
+    };
+    let m = [("general.alignment".into(), Meta::U32(32))];
+    let raw = write_gguf(
+        &m,
+        &[
+            t("f", GgufType::F32, &[2, 3], fb.clone()),
+            t("b", GgufType::BF16, &[2, 3], bb.clone()),
+            t("b2", GgufType::BF16, &[2, 3], bb.clone()),
+            t("b3", GgufType::BF16, &[2, 3], bc),
+            t("big", GgufType::F32, &[big.len() as u64], floats(&big)),
+        ],
+    );
+    let p = tessera_testkit::stage("gguf_reads.gguf", &raw);
+    let want = check_readers(&p);
+    for &r in READ_MODES {
+        let g = Gguf::open_with(&p, r).unwrap();
+        assert!((g.reads(), g.max_readers(), Offer::max_readers(&g)) == (r, want, want));
+        assert!(g.bytes("f").unwrap().2 == fb && g.floats("f").unwrap() == f);
+        assert!(Offer::float_rows(&g, "f", (1, 2)).unwrap() == f[2..6]);
+        assert!(Offer::packed(&g, "b").unwrap() == bb);
+        assert!(Offer::packed_rows(&g, "b", (1, 2)).unwrap() == bb[4..12]);
+        assert!(g.same_bytes("b", "b2").unwrap() && !g.same_bytes("b", "b3").unwrap());
+        assert!(g.floats("big").unwrap() == big);
+        let o = crate::open_with(&p, None, r).unwrap();
+        assert!(o.max_readers() == want && o.floats("f").unwrap() == f);
+        assert!(o.packed("b").unwrap() == bb && o.floats("big").unwrap() == big);
+    }
+    let w = |v| write_gguf(&m, &[t("f", GgufType::F32, &[4], floats(&[v; 4]))]);
+    let orig = tessera_testkit::stage("g_d1.gguf", &w(1.0));
+    let repl = tessera_testkit::stage("g_d2.gguf", &w(2.0));
+    let g = Gguf::open_with(&orig, Reads::Direct).unwrap();
+    std::fs::rename(&repl, &orig).unwrap();
+    assert!(g.floats("f").unwrap() == [1.0; 4]);
+    let fresh = Gguf::open_with(&orig, Reads::Direct).unwrap();
+    assert!(fresh.floats("f").unwrap() == [2.0; 4]);
+    let _ = [p, orig].map(std::fs::remove_file);
 }

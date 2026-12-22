@@ -5,11 +5,13 @@ use crate::offer::{Offer, Slice, Stored};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use tessera_engine::Reads;
 use tessera_engine::block;
 use tessera_engine::kv::file_at::FileExt;
 use tessera_engine::rocmfpx;
 use tessera_engine::storage::{self, Form};
+use tessera_pagecache::Disk;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Meta {
@@ -297,8 +299,8 @@ struct Entry {
 }
 
 pub struct Gguf {
-    path: PathBuf,
-    file: File,
+    disk: Disk,
+    reads: Reads,
     data: u64,
     metadata: BTreeMap<String, Meta>,
     entries: BTreeMap<String, Entry>,
@@ -306,6 +308,11 @@ pub struct Gguf {
 
 impl Gguf {
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_with(path, tessera_frontend_settings::current_reads())
+    }
+
+    /// Opens `path` using `reads` for disk reads.
+    pub fn open_with(path: &Path, reads: Reads) -> Result<Self, Error> {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
         let mut reader = Reader {
@@ -351,10 +358,9 @@ impl Gguf {
             .ok_or_else(|| format("truncated GGUF data"))?;
         let file = reader.file.into_inner();
         check_layout(&file, (end, data, available, alignment), &entries)?;
-        tessera_pagecache::evict_cache(&file);
         Ok(Self {
-            path: path.to_path_buf(),
-            file,
+            disk: Disk::new(path, file),
+            reads,
             data,
             metadata,
             entries,
@@ -442,10 +448,9 @@ impl Gguf {
     pub fn bytes(&self, name: &str) -> Result<(GgufType, usize, Vec<u8>), Error> {
         let entry = self.entry(name)?;
         let mut bytes = vec![0; entry.bytes];
-        self.file
-            .read_exact_at(&mut bytes, self.data + entry.offset)
+        self.disk
+            .read(self.data + entry.offset, &mut bytes, self.reads)
             .map_err(format)?;
-        tessera_pagecache::evict_cache(&self.file);
         Ok((entry.ty, entry.elements, bytes))
     }
 
@@ -465,11 +470,11 @@ impl Gguf {
         while off < ea.bytes {
             let n = CHUNK.min(ea.bytes - off);
             let at = self.data + off as u64;
-            self.file
-                .read_exact_at(&mut ba[..n], at + ea.offset)
+            self.disk
+                .read_one(at + ea.offset, &mut ba[..n], self.reads)
                 .map_err(format)?;
-            self.file
-                .read_exact_at(&mut bb[..n], at + eb.offset)
+            self.disk
+                .read_one(at + eb.offset, &mut bb[..n], self.reads)
                 .map_err(format)?;
             if ba[..n] != bb[..n] {
                 same = false;
@@ -477,7 +482,6 @@ impl Gguf {
             }
             off += n;
         }
-        tessera_pagecache::evict_cache(&self.file);
         Ok(same)
     }
 
@@ -511,8 +515,7 @@ impl Gguf {
         let stride = entry.bytes / rows;
         let mut bytes = vec![0; count * stride];
         let at = self.data + entry.offset + (first * stride) as u64;
-        self.file.read_exact_at(&mut bytes, at).map_err(format)?;
-        tessera_pagecache::evict_cache(&self.file);
+        self.disk.read(at, &mut bytes, self.reads).map_err(format)?;
         Ok((entry.ty, bytes))
     }
 
@@ -547,19 +550,28 @@ impl Gguf {
             // SAFETY: every 4-byte pattern is a valid f32.
             let raw =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), elems * 4) };
-            self.file.read_exact_at(raw, at).map_err(format)?;
-            tessera_pagecache::evict_cache(&self.file);
+            self.disk.read(at, raw, self.reads).map_err(format)?;
             return Ok(out);
         }
         let mut bytes = vec![0; count * stride];
-        self.file.read_exact_at(&mut bytes, at).map_err(format)?;
-        tessera_pagecache::evict_cache(&self.file);
+        self.disk.read(at, &mut bytes, self.reads).map_err(format)?;
         let kind = match entry.ty {
             GgufType::F32 => Stored::F32,
             GgufType::BF16 => Stored::BF16,
             _ => Stored::F16,
         };
         Ok(crate::offer::widen_floats(kind, &bytes))
+    }
+
+    /// Maximum parallel reader threads for this file.
+    pub fn max_readers(&self) -> usize {
+        self.disk.max_readers()
+    }
+
+    /// The disk read mode used for this file.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> Reads {
+        self.reads
     }
 }
 
@@ -611,17 +623,17 @@ impl Offer for Gguf {
     }
 
     fn origin(&self) -> Option<String> {
-        Some(self.path.display().to_string())
+        Some(self.disk.path().display().to_string())
+    }
+
+    fn max_readers(&self) -> usize {
+        Gguf::max_readers(self)
     }
 }
 
-fn open_gguf(
-    path: &Path,
-    _: Option<&str>,
-    _: tessera_engine::Reads,
-) -> Option<Result<Box<dyn Offer>, Error>> {
+fn open_gguf(path: &Path, _: Option<&str>, reads: Reads) -> Option<Result<Box<dyn Offer>, Error>> {
     path.is_file()
-        .then(|| Ok(Box::new(Gguf::open(path)?) as Box<dyn Offer>))
+        .then(|| Ok(Box::new(Gguf::open_with(path, reads)?) as Box<dyn Offer>))
 }
 
 crate::loader!("gguf", 11, open_gguf);

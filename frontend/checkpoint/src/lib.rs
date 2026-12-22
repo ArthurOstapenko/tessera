@@ -48,7 +48,7 @@ pub fn open(path: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>, Error
     open_with(path, manifest, tessera_frontend_settings::current_reads())
 }
 
-/// As `open`, using `reads` for local safetensors reads.
+/// As `open`, using `reads` for local disk reads.
 pub fn open_with(
     path: &Path,
     manifest: Option<&str>,

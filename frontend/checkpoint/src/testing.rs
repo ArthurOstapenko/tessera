@@ -1,5 +1,8 @@
 //! Safetensors fixtures that checkpoint format tests share.
 
+#[cfg(test)]
+pub(crate) mod fixtures;
+
 use std::path::Path;
 use tessera_engine::Bf16;
 

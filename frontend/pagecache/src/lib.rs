@@ -168,7 +168,7 @@ fn fadvise_dontneed(file: &fs::File, at: u64, len: u64) {
 fn fadvise_dontneed(_file: &fs::File, _at: u64, _len: u64) {}
 
 /// Drops the page cache for `file` after buffered reads.
-pub fn evict_cache(file: &fs::File) {
+pub(crate) fn evict_cache(file: &fs::File) {
     fadvise_dontneed(file, 0, 0);
 }
 

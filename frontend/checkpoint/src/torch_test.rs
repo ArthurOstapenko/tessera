@@ -1,74 +1,19 @@
 use crate::pickle::parse;
-use crate::testing::floats;
+use crate::testing::fixtures::{
+    READ_MODES, big_f32, check_readers, torch_pickle as pickle_many, torch_zip,
+};
+use crate::testing::{bf16_bytes, floats};
 use crate::{Error, File, Offer, Torch};
 use std::path::PathBuf;
 
-fn text(s: &str) -> Vec<u8> {
-    let mut out = vec![b'X'];
-    out.extend((s.len() as u32).to_le_bytes());
-    out.extend(s.as_bytes());
-    out
-}
-
 /// `{"w": tensor}` over a `storage` of `count` elements from `offset`.
 fn pickle_as(storage: &str, count: u32, offset: u32, shape: &[u32], stride: &[u32]) -> Vec<u8> {
-    let int = |p: &mut Vec<u8>, v: u32| {
-        p.push(b'J');
-        p.extend(v.to_le_bytes());
-    };
-    let tup = |p: &mut Vec<u8>, vals: &[u32]| {
-        p.push(b'(');
-        vals.iter().for_each(|&v| int(p, v));
-        p.push(b't');
-    };
-    let mut p = b"\x80\x02}".to_vec();
-    p.extend(text("w"));
-    p.extend(b"ctorch._utils\n_rebuild_tensor_v2\n((");
-    p.extend(text("storage"));
-    p.extend(format!("ctorch\n{storage}\n").as_bytes());
-    p.extend(text("0"));
-    p.extend(text("cpu"));
-    int(&mut p, count);
-    p.extend(b"tQ");
-    int(&mut p, offset);
-    tup(&mut p, shape);
-    tup(&mut p, stride);
-    p.extend(b"\x89ccollections\nOrderedDict\n)RtRs.");
-    p
+    pickle_many(&[("w", storage, count, offset, shape, stride)])
 }
 
 /// A stored zip of `files`, as `torch.save` lays one out.
 fn archive(name: &str, files: &[(&str, Vec<u8>)]) -> PathBuf {
-    let (mut out, mut dir) = (Vec::new(), Vec::new());
-    for (file, body) in files {
-        let at = out.len() as u32;
-        let name = format!("archive/{file}");
-        let fixed = |sig: u32, len: usize| {
-            let mut h = sig.to_le_bytes().to_vec();
-            h.extend([0u8; 14]);
-            h.extend((body.len() as u32).to_le_bytes().repeat(2));
-            h.extend((name.len() as u16).to_le_bytes());
-            h.resize(len, 0);
-            h
-        };
-        out.extend(fixed(0x0403_4b50, 30));
-        out.extend(name.as_bytes());
-        out.extend(body);
-        let mut central = fixed(0x0201_4b50, 46);
-        central.copy_within(4..28, 6);
-        central[42..46].copy_from_slice(&at.to_le_bytes());
-        dir.extend(central);
-        dir.extend(name.as_bytes());
-    }
-    let mut end = 0x0605_4b50u32.to_le_bytes().to_vec();
-    end.extend([0u8; 4]);
-    end.extend((files.len() as u16).to_le_bytes().repeat(2));
-    end.extend((dir.len() as u32).to_le_bytes());
-    end.extend((out.len() as u32).to_le_bytes());
-    end.extend([0u8; 2]);
-    out.extend(dir);
-    out.extend(end);
-    tessera_testkit::stage(&format!("{name}.pt"), &out)
+    tessera_testkit::stage(&format!("{name}.pt"), &torch_zip(files))
 }
 
 #[test]
@@ -224,4 +169,52 @@ fn reads_torchscript_constants() {
         std::fs::write(&path, &b).unwrap();
         assert!(matches!(Torch::open(&path), Err(Error::Format(_))));
     }
+}
+
+#[test]
+fn reads_and_max_readers() {
+    use tessera_engine::{Bf16, Reads};
+    let f: Vec<f32> = (0..16).map(|i| i as f32 * 0.5 - 3.0).collect();
+    let (bfb, stb) = (bf16_bytes(&f), bf16_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+    let bfw: Vec<f32> = f.iter().map(|&v| f32::from(Bf16::from(v))).collect();
+    let sto = bf16_bytes(&[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    let big = big_f32();
+    let n = big.len() as u32;
+    let pkl = pickle_many(&[
+        ("f32", "FloatStorage", 16, 0, &[4, 4], &[4, 1]),
+        ("bf16", "BFloat16Storage", 16, 0, &[4, 4], &[4, 1]),
+        ("s", "BFloat16Storage", 6, 0, &[3, 2], &[1, 3]),
+        ("big", "FloatStorage", n, 0, &[n], &[1]),
+    ]);
+    let files = [
+        ("data.pkl", pkl),
+        ("data/0", floats(&f)),
+        ("data/1", bfb.clone()),
+        ("data/2", stb),
+        ("data/3", floats(&big)),
+    ];
+    let p = archive("t_reads", &files);
+    let want = check_readers(&p);
+    for &r in READ_MODES {
+        let t = Torch::open_with(&p, r).unwrap();
+        assert!((t.reads(), t.max_readers(), Offer::max_readers(&t)) == (r, want, want));
+        assert!(t.floats("f32").unwrap() == f && t.float_rows("f32", (1, 2)).unwrap() == f[4..12]);
+        assert!(t.packed("bf16").unwrap() == bfb && t.floats("bf16").unwrap() == bfw);
+        assert!(t.packed_rows("bf16", (1, 2)).unwrap() == bfb[8..24]);
+        assert!(
+            t.packed("s").unwrap() == sto && t.floats("s").unwrap() == [1., 4., 2., 5., 3., 6.]
+        );
+        assert!(t.floats("big").unwrap() == big);
+        let o = crate::open_with(&p, None, r).unwrap();
+        assert!(o.max_readers() == want && o.floats("f32").unwrap() == f);
+        assert!(o.packed("bf16").unwrap() == bfb && o.floats("big").unwrap() == big);
+    }
+    let p1 = pickle_as("FloatStorage", 4, 0, &[4], &[1]);
+    let mk = |k, v| archive(k, &[("data.pkl", p1.clone()), ("data/0", floats(&[v; 4]))]);
+    let (orig, repl) = (mk("t_d1", 1.0), mk("t_d2", 2.0));
+    let t = Torch::open_with(&orig, Reads::Direct).unwrap();
+    std::fs::rename(&repl, &orig).unwrap();
+    let fresh = Torch::open_with(&orig, Reads::Direct).unwrap();
+    assert!(t.floats("w").unwrap() == [1.0; 4] && fresh.floats("w").unwrap() == [2.0; 4]);
+    let _ = [p, orig].map(std::fs::remove_file);
 }

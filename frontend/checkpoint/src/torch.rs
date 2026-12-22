@@ -6,14 +6,15 @@ use crate::pickle::{self, DType, MAX_PICKLE, Value, View};
 use crate::zip::{self, Entry};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use tessera_engine::F16;
+use std::path::Path;
 use tessera_engine::storage::Form;
+use tessera_engine::{F16, Reads};
+use tessera_pagecache::Disk;
 
 /// A `torch.save` file. Nested dict keys join with `.`.
 pub struct Torch {
-    path: PathBuf,
-    file: fs::File,
+    disk: Disk,
+    reads: Reads,
     size: u64,
     views: BTreeMap<String, (View, Entry)>,
     scalars: BTreeMap<String, f64>,
@@ -221,10 +222,15 @@ fn widen_contiguous(dtype: DType, bytes: &[u8]) -> Vec<f32> {
     }
 }
 
-/// Reads little-endian f32 values directly from `file`.
+/// Reads little-endian f32 values directly from `disk`.
 #[cfg(target_endian = "little")]
-fn read_f32_direct(file: &fs::File, at: u64, count: usize, size: u64) -> Result<Vec<f32>, Error> {
-    use tessera_engine::kv::file_at::FileExt;
+fn read_f32_direct(
+    disk: &Disk,
+    reads: Reads,
+    at: u64,
+    count: usize,
+    size: u64,
+) -> Result<Vec<f32>, Error> {
     let len = (count as u64)
         .checked_mul(4)
         .ok_or_else(|| bad("byte length overflow"))?;
@@ -234,7 +240,7 @@ fn read_f32_direct(file: &fs::File, at: u64, count: usize, size: u64) -> Result<
     let mut out = vec![0.0f32; count];
     // SAFETY: `out` is initialized memory valid for byte writes.
     let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * 4) };
-    file.read_exact_at(bytes, at)?;
+    disk.read(at, bytes, reads)?;
     Ok(out)
 }
 
@@ -259,6 +265,11 @@ fn visit_strided(view: &View, first: u64, count: usize, mut take: impl FnMut(usi
 
 impl Torch {
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_with(path, tessera_frontend_settings::current_reads())
+    }
+
+    /// Opens `path` using `reads` for disk reads.
+    pub fn open_with(path: &Path, reads: Reads) -> Result<Self, Error> {
         let file = fs::File::open(path)?;
         let size = file.metadata()?.len();
         let entries = zip::entries(&file)?;
@@ -311,10 +322,10 @@ impl Torch {
             }
             views.insert(name, (view, entry));
         }
-        tessera_pagecache::evict_cache(&file);
+        let disk = Disk::new(path, file);
         Ok(Self {
-            path: path.to_path_buf(),
-            file,
+            disk,
+            reads,
             size,
             views,
             scalars: extracted.scalars,
@@ -323,10 +334,25 @@ impl Torch {
         })
     }
 
+    /// Maximum parallel reader threads for this file.
+    pub fn max_readers(&self) -> usize {
+        self.disk.max_readers()
+    }
+
+    /// The disk read mode used for this file.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> Reads {
+        self.reads
+    }
+
     fn read_bytes(&self, at: u64, len: u64) -> Result<Vec<u8>, Error> {
-        let bytes = zip::read_at(&self.file, at, len, self.size)?;
-        tessera_pagecache::evict_cache(&self.file);
-        Ok(bytes)
+        if at.checked_add(len).is_none_or(|end| end > self.size) {
+            return Err(bad("a range runs past the end"));
+        }
+        let n = usize::try_from(len).map_err(|_| bad("byte length overflow"))?;
+        let mut out = vec![0u8; n];
+        self.disk.read(at, &mut out, self.reads)?;
+        Ok(out)
     }
 
     fn row_span(view: &View, first: usize, count: usize) -> Result<Option<usize>, Error> {
@@ -415,9 +441,7 @@ impl Torch {
         if is_contiguous(view) && view.storage.dtype == DType::F32 {
             let end = view.end().ok_or_else(|| bad("a view overflows"))?;
             let at = entry.start + view.offset.min(end) * 4;
-            let out = read_f32_direct(&self.file, at, count, self.size)?;
-            tessera_pagecache::evict_cache(&self.file);
-            return Ok(out);
+            return read_f32_direct(&self.disk, self.reads, at, count, self.size);
         }
         let bytes = self.read_raw(view, entry)?;
         Ok(widen_contiguous(view.storage.dtype, &bytes))
@@ -446,9 +470,7 @@ impl Offer for Torch {
             };
             let _ = view.end().ok_or_else(|| bad("a view overflows"))?;
             let off = entry.start + (view.offset + (first * row_elems) as u64) * 4;
-            let out = read_f32_direct(&self.file, off, count * row_elems, self.size)?;
-            tessera_pagecache::evict_cache(&self.file);
-            return Ok(out);
+            return read_f32_direct(&self.disk, self.reads, off, count * row_elems, self.size);
         }
         let bytes = self.read_row_bytes(view, entry, (first, count))?;
         Ok(widen_contiguous(view.storage.dtype, &bytes))
@@ -475,7 +497,11 @@ impl Offer for Torch {
     }
 
     fn origin(&self) -> Option<String> {
-        Some(self.path.display().to_string())
+        Some(self.disk.path().display().to_string())
+    }
+
+    fn max_readers(&self) -> usize {
+        Torch::max_readers(self)
     }
 }
 
@@ -512,14 +538,10 @@ fn archive_root(entries: &BTreeMap<String, Entry>) -> Result<String, Error> {
     Ok((*root).into())
 }
 
-fn open_torch(
-    path: &Path,
-    _: Option<&str>,
-    _: tessera_engine::Reads,
-) -> Option<Result<Box<dyn Offer>, Error>> {
+fn open_torch(path: &Path, _: Option<&str>, reads: Reads) -> Option<Result<Box<dyn Offer>, Error>> {
     let ext = path.extension().and_then(|e| e.to_str());
     let is_pt = path.is_file() && matches!(ext, Some("pt" | "pth" | "bin" | "ts"));
-    is_pt.then(|| Ok(Box::new(Torch::open(path)?) as Box<dyn Offer>))
+    is_pt.then(|| Ok(Box::new(Torch::open_with(path, reads)?) as Box<dyn Offer>))
 }
 
 crate::loader!("torch", 1, open_torch);
