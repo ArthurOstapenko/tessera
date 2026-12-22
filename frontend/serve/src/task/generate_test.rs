@@ -1,21 +1,30 @@
 use super::draft::{
     auto_batch_adaptive as ab, auto_dflash_adaptive as ad, auto_sparse_adaptive as asp,
 };
+use super::draft_test::{paged, spec_opts};
 use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering, warm_bucket};
 use super::tune::reopen;
 use super::{Pick, pick};
 use crate::ranks::Ranks;
-use crate::ranks_test::pair;
+use crate::ranks_test::{Spy, both, finish, pair};
 use crate::start::{Options, flags};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tessera_engine::form::{BF16_FORM, F32_FORM};
-use tessera_engine::progress::{Event, Open, Progress, Report, State};
+use tessera_engine::progress::{Event, Open, Progress, State};
 use tessera_engine::testing::{float_weights, host_settings, set_budget};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
 use tessera_engine::{Error, Memory, Norm, Settings, Site, mla};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
+
+/// A recipe with `pins`.
+fn pinned(pins: Pins) -> Recipe {
+    Recipe {
+        pins,
+        ..Recipe::default()
+    }
+}
 
 /// Owned flags parse, and the most given flags pick.
 #[test]
@@ -52,13 +61,7 @@ fn flags_pick_entries() {
     let _ = ["--head-dtype", "--draft-head-dtype"].map(|f| o.flag(f, "native".into()).unwrap());
     assert!(o.head_dtype.as_deref() == Some("native") && o.config.draft_head() == Some("native"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);
-    let pinned = |pins| {
-        Some(Recipe {
-            pins,
-            ..Recipe::default()
-        })
-    };
-    o.lower = pinned(Pins::all(F32_FORM).kept(BF16_FORM));
+    o.lower = Some(pinned(Pins::all(F32_FORM).kept(BF16_FORM)));
     let m = lowering(&o, Some(base.clone()));
     assert_eq!((m.pins.weights.name(), m.pins.named.len()), ("bf16", 1));
     assert_eq!(m.pins.kept.name(), "fp8");
@@ -68,7 +71,8 @@ fn flags_pick_entries() {
     (o.lower, o.lower_kept) = (Some(Recipe::default()), Some(F32_FORM));
     let p = lowering(&o, Some(Pins::all(BF16_FORM).kept(BF16_FORM)));
     assert_eq!(p.pins.kept.name(), "f32");
-    (o.lower_kept, o.lower) = (None, pinned(Pins::all(F32_FORM).activations(F32_FORM)));
+    o.lower_kept = None;
+    o.lower = Some(pinned(Pins::all(F32_FORM).activations(F32_FORM)));
     let f = lowering(&o, Some(base));
     assert!(!f.pins.is_native() && f.pins.activations.name() == "f32");
     assert!(o.flag("--task", "paint".into()).is_none());
@@ -144,9 +148,8 @@ fn dtypes_fold() {
     let mut kv = Options::default();
     assert!(lowering(&kv, None).pins.is_native_kept());
     let set = |o: &mut Options, k, v: &str| o.flag(k, v.into()).is_some();
-    assert!(
-        set(&mut opts, "--dtype", "@activation=f32") && !lowering(&opts, None).pins.is_native()
-    );
+    assert!(set(&mut opts, "--dtype", "@activation=f32"));
+    assert!(!lowering(&opts, None).pins.is_native());
     assert!(set(&mut opts, "--dtype", "@activation=native"));
     assert!(set(&mut opts, "--dtype", "@kept=native"));
     let nat = lowering(&opts, None);
@@ -178,18 +181,9 @@ fn dtypes_fold() {
     dl_pins.pins.weights = tessera_engine::form::named("fp8").unwrap();
     opts.flag("--kv-dtype", "int4".into()).unwrap();
     assert_eq!(dk(&opts, Pins::default(), dl_pins), "fp8");
-    let dl_f32 = Recipe {
-        pins: Pins::all(F32_FORM).kept(BF16_FORM),
-        ..Recipe::default()
-    };
+    let dl_f32 = pinned(Pins::all(F32_FORM).kept(BF16_FORM));
     opts.flag("--kv-dtype", "f32".into()).unwrap();
     assert_eq!(dk(&opts, Pins::all(BF16_FORM), dl_f32), "f32");
-}
-fn with_backend(backend: DevicePick) -> Settings {
-    Settings {
-        backend,
-        ..Settings::default()
-    }
 }
 #[test]
 fn deep_warm_fails_offline() {
@@ -202,30 +196,20 @@ fn deep_warm_fails_offline() {
     )
     .unwrap();
     // Ordinary serving skips deep warm and emits phase progress.
-    let (open, starts) = (Arc::new(Open::default()), Arc::new(Mutex::new(Vec::new())));
-    let warm = Arc::new(Mutex::new((0u64, 0u64)));
-    struct Spy(Arc<Mutex<Vec<String>>>, Arc<Mutex<(u64, u64)>>);
-    impl Report for Spy {
-        fn report(&self, e: &Event) {
-            if e.state == State::Start {
-                self.0.lock().unwrap().push(e.name.to_string());
-            } else if e.state == State::Done && &*e.name == "warm plans" {
-                *self.1.lock().unwrap() = (e.done, e.total.unwrap_or(0));
-            }
-        }
-    }
-    let spy = Arc::new(Spy(starts.clone(), warm.clone()));
+    let (open, spy) = (Arc::new(Open::default()), Arc::new(Spy::default()));
     let opts = Options {
         slots: 1,
         max_batch_rows: Some(4),
-        progress: Progress::new(open.clone()).also(spy),
+        progress: Progress::new(open.clone()).also(spy.clone()),
         ..Options::default()
     };
     let host = host_settings();
     let mut serving = Engine::open(g.clone(), 1024, &recipe, &host).unwrap();
     check_lowering(&opts, &mut serving, None).unwrap();
     assert!(open.steps().is_empty());
-    let got: Vec<String> = starts.lock().unwrap().clone();
+    let seen = spy.take();
+    let starts = seen.iter().filter(|e| e.state == State::Start);
+    let got: Vec<&str> = starts.map(|e| &*e.name).collect();
     assert_eq!(
         got,
         [
@@ -235,18 +219,22 @@ fn deep_warm_fails_offline() {
             "warm decode 1"
         ]
     );
-    assert_eq!(*warm.lock().unwrap(), (2, 2));
+    let ends = |e: &&Event| e.state == State::Done && &*e.name == "warm plans";
+    let warm = seen.iter().rfind(ends).unwrap();
+    assert_eq!((warm.done, warm.total), (2, Some(2)));
     // Shallow warm passes while deep warm fails offline checks.
     let _session = tessera_engine::check::start("sm_121").unwrap();
-    let cuda = with_backend(DevicePick::Gpu(Backend::Cuda));
+    let cuda = Settings {
+        backend: DevicePick::Gpu(Backend::Cuda),
+        ..Settings::default()
+    };
     let mut offline = Engine::open(g, 1024, &recipe, &cuda).unwrap();
     offline.warm(4, true).unwrap();
     offline.warm(1, false).unwrap();
     let err = check_lowering(&opts, &mut offline, None).unwrap_err();
-    assert!(
-        err.contains("phase=prefill") && err.contains("rows=4") && err.contains("context=1024"),
-        "{err}"
-    );
+    for part in ["phase=prefill", "rows=4", "context=1024"] {
+        assert!(err.contains(part), "{err}");
+    }
 }
 /// Reopens as `Source::reload` does, over a faux model.
 fn reloaded(o: &Options, now: &Recipe) -> (Opened, Recipe, Option<String>) {
@@ -265,39 +253,17 @@ fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
 }
 #[test]
 fn kv_rolls_back() {
-    let [lead, other] = pair();
-    let paged = Recipe {
-        kept: Engine::paged_layout(),
-        ..Recipe::default()
-    };
-    let current = paged.clone();
-    let ssd = |rank: u32| {
-        let dir = format!("{}-kvrb{rank}", std::process::id());
-        vec![format!(
-            "ssd:{},size=1M",
-            tessera_testkit::scratch(&dir).display()
-        )]
-    };
-    let (mine, theirs) = (ranked(lead, ssd(0)), ranked(other, ssd(1)));
-    let follower = std::thread::spawn(move || {
-        let ((mut eng, kv_on), now, failed) = reloaded(&theirs, &current);
-        eng.follow().unwrap();
+    let paged = paged();
+    // KV stores need paged rows, so every rank rolls back.
+    let ran = both(pair(), |rank, ranks| {
+        let dir = tessera_testkit::scratch(&format!("{}-kvrb{rank}", std::process::id()));
+        let o = spec_opts(ranks, 4, vec![format!("ssd:{},size=1M", dir.display())]);
+        let ((mut eng, kv_on), now, failed) = reloaded(&o, &paged);
+        finish(&mut eng, rank);
         (kv_on, now.kept.page().is_some(), failed.unwrap_or_default())
     });
-    // KV stores need paged rows, so every rank rolls back.
-    let ((mut eng, kv_on), now, failed) = reloaded(&mine, &paged);
-    let failed = failed.unwrap_or_default();
-    assert!(kv_on && now.kept.page().is_some() && failed.contains("kv store"));
-    eng.dismiss().unwrap();
-    let (kv_on, paged, failed) = follower.join().unwrap();
-    assert!(kv_on && paged && failed.contains("kv store"), "{failed}");
-}
-/// Options for `ranks`, with `kv_stores`.
-fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {
-    Options {
-        ranks,
-        kv_stores,
-        ..Options::default()
+    for (kv_on, paged, failed) in ran {
+        assert!(kv_on && paged && failed.contains("kv store"), "{failed}");
     }
 }
 #[test]
@@ -321,7 +287,7 @@ fn warm_oom_policy() {
     p.warm_minimal(16, true).unwrap();
     dp.warm_at(1, false, 1).unwrap();
     assert!(min_d1 < min_p2 && min_p2 < p.bytes() && min_d1 < dp.bytes());
-    let mut o = ranked(Ranks::default(), Vec::new());
+    let mut o = spec_opts(Ranks::default(), 4, Vec::new());
     o.max_batch_rows = Some(1);
     set_budget(&mut p, 1);
     let e = check_lowering(&o, &mut p, None).unwrap_err();
@@ -331,15 +297,13 @@ fn warm_oom_policy() {
     let e = check_lowering(&o, &mut open(Memory::Bytes(min_d1)), None).unwrap_err();
     assert!(e.contains("startup") && e.contains("phase=prefill, rows=2"));
     check_lowering(&o, &mut open(Memory::Bytes(min_p2)), None).unwrap();
-    let ([lead, other], g1) = (pair(), g.clone());
-    let run = move |ranks, g| {
-        let (s, mut o) = (host_settings(), ranked(ranks, Vec::new()));
+    let errs = both(pair(), |_, ranks| {
+        let (s, mut o) = (host_settings(), spec_opts(ranks, 4, Vec::new()));
         let mut rf = Recipe::default();
         (rf.favor, o.max_batch_rows, o.require_fast_path) = (Some("nope".into()), Some(1), true);
         let l = o.ranks.rejoin(&s, &rf).unwrap();
-        check_lowering(&o, &mut o.ranks.open(l, g, 4096, (&rf, &s)).unwrap(), None)
-    };
-    let t = std::thread::spawn(move || run(other, g1));
-    let (r0, r1) = (run(lead, g).unwrap_err(), t.join().unwrap().unwrap_err());
-    assert!(r0.contains("rank 0:") && r1.contains("rank 0:"));
+        let mut e = o.ranks.open(l, g.clone(), 4096, (&rf, &s)).unwrap();
+        check_lowering(&o, &mut e, None).unwrap_err()
+    });
+    assert!(errs.iter().all(|e| e.contains("rank 0:")));
 }

@@ -1,10 +1,12 @@
 use crate::ranks::{Links, Ranks};
 use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use tessera_engine::decoder::stepper;
 use tessera_engine::form::BF16_FORM;
+use tessera_engine::progress::{Event, Progress, Report, State};
 use tessera_engine::shared::Swiglu;
 use tessera_engine::testing::{float_weights, host_settings, row};
-use tessera_engine::{Asks, DType, Engine, Norm, Pins, Place, Recipe, Settings, Tag};
+use tessera_engine::{Asks, DType, Engine, Graph, Norm, Pins, Place, Recipe, Settings, Tag};
 use tessera_models::decoder;
 use tessera_testkit::{tcp_bind, tcp_pair};
 /// A faux-weight engine as one of `ranks`.
@@ -13,14 +15,25 @@ fn engine(ranks: &Ranks, asks: Option<Asks>) -> Engine {
         asks,
         ..host_settings()
     };
-    let links = ranks
-        .join(&settings, &Default::default(), &Default::default())
-        .unwrap();
-    opened(ranks, links, &settings).unwrap()
+    opened(ranks, joined(ranks, &settings), &settings).unwrap()
+}
+fn toy() -> Graph {
+    stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small())
+}
+/// Joins the peers of `ranks` with default knobs.
+fn joined(ranks: &Ranks, settings: &Settings) -> Option<Links> {
+    let joined = ranks.join(settings, &Default::default(), &Default::default());
+    joined.unwrap()
+}
+/// Rejoins the peers, then opens the faux engine.
+fn reopened(ranks: &Ranks) -> Result<Engine, String> {
+    let settings = host_settings();
+    let links = ranks.rejoin(&settings, &Default::default()).unwrap();
+    opened(ranks, links, &settings)
 }
 /// Opens and loads the faux engine, then syncs ranks.
 fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<Engine, String> {
-    let g = stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small());
+    let g = toy();
     let stored = float_weights(&g, 3);
     let at = (&Recipe::default(), settings);
     let mut engine = ranks.open(links, g, 16, at)?;
@@ -28,19 +41,58 @@ fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<En
     engine.ready().map_err(|e| e.to_string())?;
     Ok(engine)
 }
+/// Two loopback listeners and their `--peers` value.
+fn bound() -> ([TcpListener; 2], String) {
+    let listeners = [(); 2].map(|()| tcp_bind().unwrap());
+    let addr = |l: &TcpListener| l.local_addr().unwrap().to_string();
+    let peers = listeners.each_ref().map(addr).join(",");
+    (listeners, peers)
+}
+/// Rank `rank` of `peers`, without a listener.
+fn ranked(rank: &str, peers: &str) -> Ranks {
+    let mut ranks = Ranks::default();
+    ranks.flag("--rank", rank).unwrap();
+    ranks.flag("--peers", peers).unwrap();
+    ranks
+}
 /// Rank 0 and rank 1 of two, on loopback listeners.
 pub(crate) fn pair() -> [Ranks; 2] {
-    let [mine, theirs] = [(); 2].map(|()| tcp_bind().unwrap());
-    let addr = |l: &TcpListener| l.local_addr().unwrap().to_string();
-    let peers = format!("{},{}", addr(&mine), addr(&theirs));
-    let at = |rank: u32, listener| {
-        let mut ranks = Ranks::default();
-        ranks.flag("--rank", &rank.to_string()).unwrap();
-        ranks.flag("--peers", &peers).unwrap();
+    let ([mine, theirs], peers) = bound();
+    let at = |rank, listener| {
+        let mut ranks = ranked(rank, &peers);
         ranks.listen(listener);
         ranks
     };
-    [at(0, mine), at(1, theirs)]
+    [at("0", mine), at("1", theirs)]
+}
+/// Runs `work` as both ranks at once, a thread each.
+pub(crate) fn both<T: Send>(ranks: [Ranks; 2], work: impl Fn(usize, Ranks) -> T + Sync) -> [T; 2] {
+    let work = &work;
+    std::thread::scope(|s| {
+        let threads = ranks.map(|r| s.spawn(move || work(r.rank() as usize, r)));
+        threads.map(|t| t.join().unwrap())
+    })
+}
+/// Rank 0 dismisses its peers. Other ranks follow until then.
+pub(crate) fn finish(engine: &mut Engine, rank: usize) {
+    let ended = match rank {
+        0 => engine.dismiss(),
+        _ => engine.follow(),
+    };
+    ended.unwrap();
+}
+/// Records progress events.
+#[derive(Default)]
+pub(crate) struct Spy(Mutex<Vec<Event>>);
+impl Spy {
+    pub(crate) fn take(&self) -> Vec<Event> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+impl Report for Spy {
+    fn report(&self, e: &Event) {
+        self.0.lock().unwrap().push(e.clone());
+    }
 }
 #[test]
 fn ranks_match() {
@@ -86,18 +138,13 @@ fn ranks_match() {
 #[test]
 fn sizes_ranks_offline() {
     let guard = tessera_engine::sizer::sizing();
-    let mut ranks = Ranks::default();
-    ranks.flag("--rank", "1").unwrap();
-    ranks.flag("--peers", "127.0.0.1:1,127.0.0.2:1").unwrap();
+    let mut ranks = ranked("1", "127.0.0.1:1,127.0.0.2:1");
     ranks.flag("--sums", "arx").unwrap();
     assert!(!ranks.follows());
     let settings = host_settings();
-    let links = ranks
-        .join(&settings, &Default::default(), &Default::default())
-        .unwrap();
-    let g = stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small());
+    let links = joined(&ranks, &settings);
     let at = (&Recipe::default(), &settings);
-    let _engine = ranks.open(links, g, 16, at).unwrap();
+    let _engine = ranks.open(links, toy(), 16, at).unwrap();
     assert!(guard.sized().weights > 0);
     // Unequal --parts sizes differently per elected rank after copy_topology.
     let size_part = |rank| {
@@ -107,17 +154,8 @@ fn sizes_ranks_offline() {
         sizing.flag("--parts", "1,3").unwrap();
         sizing.copy_topology(&prep);
         let g = tessera_engine::sizer::sizing();
-        let l = sizing
-            .join(&settings, &Default::default(), &Default::default())
-            .unwrap();
-        let _e = sizing
-            .open(
-                l,
-                stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small()),
-                16,
-                at,
-            )
-            .unwrap();
+        let l = joined(&sizing, &settings);
+        let _e = sizing.open(l, toy(), 16, at).unwrap();
         g.sized().weights
     };
     assert!(size_part("1") > size_part("0") && size_part("0") > 0);
@@ -125,29 +163,25 @@ fn sizes_ranks_offline() {
 #[test]
 fn ranks_reload_together() {
     let [lead, other] = pair();
-    let settings = host_settings();
-    let rejoin = |ranks: &Ranks| ranks.rejoin(&settings, &Default::default()).unwrap();
-    let theirs = settings.clone();
     let follower = std::thread::spawn(move || {
-        let rejoin = |ranks: &Ranks| ranks.rejoin(&theirs, &Default::default()).unwrap();
-        let mut eng = opened(&other, rejoin(&other), &theirs).unwrap();
+        let mut eng = reopened(&other).unwrap();
         let ask = eng.heed().unwrap();
         eng.agree(Ok(())).unwrap().unwrap();
         drop(eng);
         // This rank fails its reload: its links drop unopened.
-        drop(rejoin(&other));
-        let mut eng = opened(&other, rejoin(&other), &theirs).unwrap();
+        drop(other.rejoin(&host_settings(), &Default::default()).unwrap());
+        let mut eng = reopened(&other).unwrap();
         eng.follow().unwrap();
         ask
     });
-    let mut eng = opened(&lead, rejoin(&lead), &settings).unwrap();
+    let mut eng = reopened(&lead).unwrap();
     eng.tune_ranks(b"{}").unwrap();
     assert_eq!(eng.agree(Ok(())).unwrap(), Ok(()));
     drop(eng);
     // One rank's failure fails the others, so all roll back.
-    assert!(opened(&lead, rejoin(&lead), &settings).is_err());
-    let mut eng = opened(&lead, rejoin(&lead), &settings).unwrap();
-    let mut alone = opened(&Ranks::default(), None, &settings).unwrap();
+    assert!(reopened(&lead).is_err());
+    let mut eng = reopened(&lead).unwrap();
+    let mut alone = engine(&Ranks::default(), None);
     let rows = [row(0, 5, 0)];
     assert_eq!(eng.step(&rows).unwrap(), alone.step(&rows).unwrap());
     eng.dismiss().unwrap();
@@ -161,11 +195,9 @@ fn mentat_flags() {
     assert!(o.ranks.flag("--tclass", "256").is_none() && o.ranks.flag("--tclass", "106").is_some());
     assert!(o.flag("--mentat", "localhost:6379".into()).is_some());
     assert!(o.ranks.alone() && o.ranks.count() == 1);
-    assert!(o.flag("--ranks", "0".into()).is_none() && o.flag("--peer-port", "0".into()).is_none());
-    assert!(
-        o.flag("--mentat-shape", "star".into()).is_none()
-            && o.flag("--mentat-shape", "ring".into()).is_some()
-    );
+    let set = |o: &mut Options, k, v: &str| o.flag(k, v.into()).is_some();
+    assert!(!set(&mut o, "--ranks", "0") && !set(&mut o, "--peer-port", "0"));
+    assert!(!set(&mut o, "--mentat-shape", "star") && set(&mut o, "--mentat-shape", "ring"));
     assert!(o.ranks.validate_mentat().is_err());
     for (k, v) in [
         ("--group", "g"),
@@ -194,23 +226,14 @@ fn mentat_flags() {
         timeout: Some(30),
     };
     assert!(env_r.apply_mentat(&good).is_ok() && !env_r.alone() && env_r.count() == 2);
-    use std::sync::{Arc, Mutex};
-    use tessera_engine::progress::{Event, Progress, Report, State};
-    struct Spy(Mutex<Vec<State>>);
-    impl Report for Spy {
-        fn report(&self, e: &Event) {
-            assert_eq!(&*e.name, "join ranks");
-            self.0.lock().unwrap().push(e.state);
-        }
-    }
     let hit = |n| {
-        let (s, mut r) = (Arc::new(Spy(Default::default())), Ranks::default());
+        let (s, mut r) = (Arc::new(Spy::default()), Ranks::default());
         assert!(r.flag("--mentat", "bad://addr").is_some() && r.flag("--ranks", n).is_some());
-        assert!(
-            r.start_mentat("d", &host_settings(), &Progress::new(s.clone()))
-                .is_err()
-        );
-        s.0.lock().unwrap().clone()
+        let started = r.start_mentat("d", &host_settings(), &Progress::new(s.clone()));
+        assert!(started.is_err());
+        let events = s.take();
+        assert!(events.iter().all(|e| &*e.name == "join ranks"));
+        events.iter().map(|e| e.state).collect::<Vec<_>>()
     };
     assert!(hit("2") == [State::Start, State::Stopped] && hit("1").is_empty());
 }
@@ -232,21 +255,15 @@ fn control_kept_with_arx() {
     std::thread::scope(|sc| {
         for (r, (fl, sl)) in f.into_iter().zip(s).enumerate() {
             sc.spawn(move || {
-                let ctl = ControlTransport::new(
-                    Blocking::new(fl, CONTROL_CAPACITY, w),
-                    Blocking::new(sl, CONTROL_CAPACITY * 2, w),
-                    CONTROL_MAX_INLINE,
-                )
-                .unwrap();
+                let fast = Blocking::new(fl, CONTROL_CAPACITY, w);
+                let slow = Blocking::new(sl, CONTROL_CAPACITY * 2, w);
+                let ctl = ControlTransport::new(fast, slow, CONTROL_MAX_INLINE).unwrap();
                 let sh: Rc<RefCell<Box<dyn Transport>>> = Rc::new(RefCell::new(Box::new(ctl)));
                 let [mut a, mut b] = [SharedControl(sh.clone()), SharedControl(sh)];
                 assert_eq!(a.exchange(&[r as u8]).unwrap(), vec![vec![0], vec![1]]);
-                let big = if r == 0 {
-                    vec![9u8; CONTROL_MAX_INLINE + 64]
-                } else {
-                    vec![]
-                };
-                assert_eq!(b.exchange(&big).unwrap()[0].len(), CONTROL_MAX_INLINE + 64);
+                let size = CONTROL_MAX_INLINE + 64;
+                let big = vec![9u8; [size, 0][r]];
+                assert_eq!(b.exchange(&big).unwrap()[0].len(), size);
             });
         }
     });
@@ -274,60 +291,25 @@ fn syncs_memory_checks_config() {
         kv_dtype: Some("nvfp4".into()),
         ..Options::default()
     };
-    let run_sync = |mut r0: Ranks, mut r1: Ranks| {
-        let s1 = host_settings();
-        let t = std::thread::spawn(move || {
-            let a = r1
-                .sync_memory("demo", &s1, &Default::default(), b1)
-                .unwrap();
-            let mut l = r1
-                .join(&s1, &Default::default(), &Default::default())
-                .unwrap();
-            check_config(&mut l, &base()).unwrap();
-            a
+    let run_sync = |ranks: [Ranks; 2]| {
+        let agreed = both(ranks, |i, mut r| {
+            let got = r.sync_memory("demo", &s, &Default::default(), [b0, b1][i]);
+            check_config(&mut joined(&r, &s), &base()).unwrap();
+            got.unwrap()
         });
-        let a0 = r0.sync_memory("demo", &s, &Default::default(), b0).unwrap();
-        let mut l0 = r0
-            .join(&s, &Default::default(), &Default::default())
-            .unwrap();
-        check_config(&mut l0, &base()).unwrap();
-        assert!(a0 == want && t.join().unwrap() == want);
+        assert_eq!(agreed, [want, want]);
     };
-    let [r0, r1] = pair();
-    run_sync(r0, r1);
+    run_sync(pair());
     // Production path: bind and drop listeners across sync_memory and join.
-    let [p0, p1] = [(); 2].map(|()| tcp_bind().unwrap());
-    let addrs = format!("{},{}", p0.local_addr().unwrap(), p1.local_addr().unwrap());
-    drop((p0, p1));
-    let mk = |rank| {
-        let mut r = Ranks::default();
-        assert!(r.flag("--rank", rank).is_some() && r.flag("--peers", &addrs).is_some());
-        r
-    };
-    let (u0, u1) = (mk("0"), mk("1"));
-    assert_eq!(u0.fabric_kind(), None);
-    run_sync(u0, u1);
+    let peers = bound().1;
+    let unbound = ["0", "1"].map(|rank| ranked(rank, &peers));
+    assert_eq!(unbound[0].fabric_kind(), None);
+    run_sync(unbound);
     // Any manual flag mismatch fails fast, naming the differing field.
     let run_pair = |o0: Options, o1: Options| {
-        let [p0, p1] = pair();
-        let (s, s1) = (host_settings(), host_settings());
-        let h = std::thread::spawn(move || {
-            check_config(
-                &mut p1
-                    .join(&s1, &Default::default(), &Default::default())
-                    .unwrap(),
-                &o1,
-            )
-        });
-        (
-            check_config(
-                &mut p0
-                    .join(&s, &Default::default(), &Default::default())
-                    .unwrap(),
-                &o0,
-            ),
-            h.join().unwrap(),
-        )
+        let own = [o0, o1];
+        let [e0, e1] = both(pair(), |i, r| check_config(&mut joined(&r, &s), &own[i]));
+        (e0, e1)
     };
     assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
     // PeerLink folds clamps, rejects mismatches, and fails on drop.
@@ -387,9 +369,8 @@ fn syncs_memory_checks_config() {
         let mut o1 = base();
         mutate(&mut o1);
         let (e0, e1) = run_pair(base(), o1);
-        assert!(
-            e0.unwrap_err().contains(field) && e1.unwrap_err().contains(field),
-            "{field}"
-        );
+        for err in [e0, e1] {
+            assert!(err.unwrap_err().contains(field), "{field}");
+        }
     }
 }

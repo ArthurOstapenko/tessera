@@ -22,10 +22,8 @@ fn health_boot_phases() {
     let steps = body["progress"].as_array().unwrap();
     let names: Vec<_> = steps.iter().map(|s| s["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["load m", "warm plans", "warm decode 1"]);
-    assert_eq!(
-        (&steps[1]["done"], &steps[1]["total"]),
-        (&json!(1), &json!(2))
-    );
+    let counts = ["done", "total"].map(|k| &steps[1][k]);
+    assert_eq!(counts, [&json!(1), &json!(2)]);
     bucket.finish();
     warm.finish();
     let options = Options {
@@ -77,19 +75,15 @@ fn worker_panic_reports() {
     // Clean `Ok(())` leaves `fault` empty. Returned `Err` propagates directly.
     assert_eq!(run_case("serve-engine", || Ok(())), (None, None));
     let miss = Some("missing weights".to_string());
-    assert_eq!(
-        run_case("serve-engine", || Err("missing weights".into())),
-        (miss.clone(), miss)
-    );
+    let failed = run_case("serve-engine", || Err("missing weights".into()));
+    assert_eq!(failed, (miss.clone(), miss));
 }
 #[test]
 fn loading_flags() {
+    use SamplingSource::{Auto, Greedy, Model};
     let mut o = Options::default();
-    assert_eq!(o.sampling_source, SamplingSource::Auto);
-    for (flag, mode) in [
-        ("model", SamplingSource::Model),
-        ("greedy", SamplingSource::Greedy),
-    ] {
+    assert_eq!(o.sampling_source, Auto);
+    for (flag, mode) in [("model", Model), ("greedy", Greedy)] {
         assert!(o.flag("--sampling-defaults", flag.into()).is_some());
         assert_eq!(o.sampling_source, mode);
     }
@@ -124,11 +118,8 @@ fn loading_flags() {
     assert!(h.contains("/v1/diarize") && !crate::task::names().contains(&"diarize"));
     assert!(o.flag("--task", "diarize".into()).is_some() && o.task == "transcribe");
     let dir = tessera_testkit::Scratch::new("diar-detect");
-    std::fs::write(
-        dir.join("config.json"),
-        r#"{"model_type":"nemotron3_diarization"}"#,
-    )
-    .unwrap();
+    let config = r#"{"model_type":"nemotron3_diarization"}"#;
+    std::fs::write(dir.join("config.json"), config).unwrap();
     o.model = dir.to_path_buf();
     assert!(crate::task::transcribe::is_diarizer(&o).unwrap());
 }
@@ -149,14 +140,11 @@ fn health_progress_during_prepare() {
         port_file: Some(port_file.clone()),
         ..Options::default()
     };
+    let name = "model-loader demo: the recipe's weights";
     let handle = std::thread::spawn(move || {
         crate::start::run_preparing(probe, move |_, open| {
             let open = open.expect("standalone run passes Open");
-            let step = Progress::new(open).step(
-                "model-loader demo: the recipe's weights",
-                Unit::Bytes,
-                Some(1000),
-            );
+            let step = Progress::new(open).step(name, Unit::Bytes, Some(1000));
             step.advance(420);
             ready.send(()).unwrap();
             held.recv().unwrap();
@@ -189,10 +177,8 @@ fn health_progress_during_prepare() {
         serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).expect("valid json");
     let steps = body["progress"].as_array().unwrap();
     assert_eq!(steps.len(), 1);
-    assert_eq!(steps[0]["name"], "model-loader demo: the recipe's weights");
-    assert_eq!(steps[0]["unit"], "bytes");
-    assert_eq!(steps[0]["done"], 420);
-    assert_eq!(steps[0]["total"], 1000);
+    let shown = ["name", "unit", "done", "total"].map(|k| steps[0][k].clone());
+    assert_eq!(json!(shown), json!([name, "bytes", 420, 1000]));
 }
 
 #[test]

@@ -28,16 +28,14 @@ fn open_disk_eng(links: Option<[Sockets; 2]>, recipe: &Recipe) -> Engine {
 #[test]
 fn disk_kv_restores() {
     let mut opts = Options::default();
-    assert!(opts.flag("--kv-store", "ram:,size=4G".into()).is_some());
-    assert!(
-        opts.flag("--kv-store", "ssd:/tmp/kv,size=8G,persist=on".into())
-            .is_some()
-    );
-    assert!(opts.flag("--kv-keep", "sessions".into()).is_some());
-    assert!(opts.flag("--kv-system-after", "2".into()).is_some());
-    assert!(opts.flag("--kv-store", "ssd:/tmp/kv".into()).is_none());
-    assert!(opts.flag("--kv-keep", "bogus".into()).is_none());
-    assert!(opts.flag("--kv-cache-dir", "/tmp/kv".into()).is_none());
+    let mut set = |flag, value: &str| opts.flag(flag, value.into()).is_some();
+    assert!(set("--kv-store", "ram:,size=4G"));
+    assert!(set("--kv-store", "ssd:/tmp/kv,size=8G,persist=on"));
+    assert!(set("--kv-keep", "sessions"));
+    assert!(set("--kv-system-after", "2"));
+    assert!(!set("--kv-store", "ssd:/tmp/kv"));
+    assert!(!set("--kv-keep", "bogus"));
+    assert!(!set("--kv-cache-dir", "/tmp/kv"));
     let (d, d_tp) = (Scratch::new("dk"), Scratch::new("dktp"));
     let recipe = Recipe {
         kept: Engine::paged_layout(),
@@ -64,51 +62,47 @@ fn disk_kv_restores() {
         }],
         ..KvConfig::default()
     };
+    let open = |links, recipe: &Recipe, cfg: &KvConfig| {
+        let mut eng = open_disk_eng(links, recipe);
+        eng.set_kv_store(cfg).unwrap();
+        eng
+    };
+    let restored = |evs: &[Event]| {
+        assert_eq!(evs.first(), Some(&Event::Kept(64)));
+        assert_eq!(collect_ids(evs), want);
+    };
     {
-        let mut eng = open_disk_eng(None, &recipe);
-        eng.set_kv_store(&ssd_cfg(&d)).unwrap();
+        let mut eng = open(None, &recipe, &ssd_cfg(&d));
         let _ = run_one(&mut eng, p1.clone());
         assert_eq!(eng.kv_store_stats().unwrap().saves, 1);
     }
-    let mut eng = open_disk_eng(None, &recipe);
-    eng.set_kv_store(&ssd_cfg(&d)).unwrap();
-    let evs = run_one(&mut eng, p2.clone());
-    assert_eq!(evs.first(), Some(&Event::Kept(64)));
-    assert_eq!(collect_ids(&evs), want);
+    let mut eng = open(None, &recipe, &ssd_cfg(&d));
+    restored(&run_one(&mut eng, p2.clone()));
     let st = eng.kv_store_stats().unwrap();
     assert_eq!((st.hits, st.saves), (1, 0));
     // Host-RAM tier restores after VRAM eviction without touching disk.
     let mut ram_recipe = recipe.clone();
     ram_recipe.share_kept(128);
-    let mut ram_eng = open_disk_eng(None, &ram_recipe);
-    ram_eng
-        .set_kv_store(&KvConfig::default_ram(1 << 20))
-        .unwrap();
+    let mut ram_eng = open(None, &ram_recipe, &KvConfig::default_ram(1 << 20));
     let _ = run_one(&mut ram_eng, p1.clone());
     assert_eq!(ram_eng.kv_store_stats().unwrap().saves, 1);
     let filler: Vec<u32> = (0..70).map(|i| (i * 7 + 3) % 32).collect();
     let _ = run_one(&mut ram_eng, filler);
-    let ram_evs = run_one(&mut ram_eng, p2.clone());
-    assert_eq!(ram_evs.first(), Some(&Event::Kept(64)));
-    assert_eq!(collect_ids(&ram_evs), want);
+    restored(&run_one(&mut ram_eng, p2.clone()));
     assert_eq!(ram_eng.kv_store_stats().unwrap().hits, 1);
     let run_tp = |tokens: Vec<u32>| -> Vec<Event> {
         let [[sums, others], [control, told]] = loopback_links();
         let (r1, fd) = (recipe.clone(), d_tp.to_path_buf());
         let f = std::thread::spawn(move || {
-            let mut e = open_disk_eng(Some([others, told]), &r1);
-            e.set_kv_store(&ssd_cfg(&fd)).unwrap();
+            let mut e = open(Some([others, told]), &r1, &ssd_cfg(&fd));
             e.follow().unwrap();
         });
-        let mut lead = open_disk_eng(Some([sums, control]), &recipe);
-        lead.set_kv_store(&ssd_cfg(&d_tp)).unwrap();
+        let mut lead = open(Some([sums, control]), &recipe, &ssd_cfg(&d_tp));
         let evs = run_one(&mut lead, tokens);
         lead.dismiss().unwrap();
         f.join().unwrap();
         evs
     };
     let _ = run_tp(p1);
-    let evs = run_tp(p2);
-    assert_eq!(evs.first(), Some(&Event::Kept(64)));
-    assert_eq!(collect_ids(&evs), want);
+    restored(&run_tp(p2));
 }

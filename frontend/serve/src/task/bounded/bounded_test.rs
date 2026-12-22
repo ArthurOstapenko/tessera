@@ -17,10 +17,8 @@ fn bounded_serving_budget() {
     o.task = "generate";
     o.kv_cache_tokens = Some(8192);
     assert!(config(&o).is_err());
-    assert_eq!(
-        parse("streaming:64,0,512,64").unwrap().unwrap().c_max(),
-        640
-    );
+    let sized = parse("streaming:64,0,512,64").unwrap().unwrap();
+    assert_eq!(sized.c_max(), 640);
     for bad in [
         "merge:64,0,512,64",
         "code:1",
@@ -44,24 +42,15 @@ fn dense_frame_override() {
     use tessera_engine::progress::Progress;
     let dir = tessera_testkit::Scratch::new("bounded_qsa");
     let cfg = parse("code").unwrap().unwrap();
-    std::fs::write(
-        dir.join("config.json"),
-        r#"{"text_config":{"indexer_budget":2048,"indexer_compress_ratio":4}}"#,
-    )
-    .unwrap();
-    let mut ov = Overrides::default();
-    dense_frame_override(&dir, Some(cfg), &mut ov, &Progress::default());
+    let budget = |text: &str, key: &'static str| -> u64 {
+        std::fs::write(dir.join("config.json"), text).unwrap();
+        let mut ov = Overrides::default();
+        dense_frame_override(&dir, Some(cfg), &mut ov, &Progress::default());
+        ov.config(&dir, |k| k.need::<u64>(&[key])).unwrap()
+    };
+    let nested = r#"{"text_config":{"indexer_budget":2048,"indexer_compress_ratio":4}}"#;
     let want = (cfg.c_max() as u64).div_ceil(4) * 4;
-    let got: u64 = ov
-        .config(&dir, |k| k.need::<u64>(&["text_config.indexer_budget"]))
-        .unwrap();
-    assert_eq!(got, want);
-    std::fs::write(dir.join("config.json"), r#"{"indexer_budget":32768}"#).unwrap();
-    let mut ov2 = Overrides::default();
-    dense_frame_override(&dir, Some(cfg), &mut ov2, &Progress::default());
-    assert_eq!(
-        ov2.config(&dir, |k| k.need::<u64>(&["indexer_budget"]))
-            .unwrap(),
-        32768
-    );
+    assert_eq!(budget(nested, "text_config.indexer_budget"), want);
+    let flat = r#"{"indexer_budget":32768}"#;
+    assert_eq!(budget(flat, "indexer_budget"), 32768);
 }

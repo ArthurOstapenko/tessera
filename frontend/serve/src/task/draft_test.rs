@@ -161,10 +161,8 @@ fn ranked_guided_steps() {
 }
 fn open_spec_pair(r: &crate::ranks::Ranks, rec: &Recipe) -> (Engine, tessera_engine::MtpDrafter) {
     use tessera_engine::{MtpDrafter, Place, qwen35, testing::float_weights as fw};
-    let (s, tg) = (
-        host_settings(),
-        stepper::<Norm, Swiglu>(&Config::toy(2, 128)),
-    );
+    let s = host_settings();
+    let tg = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
     let mut mc = qwen35::small();
     (mc.stack.max_seqs, mc.stack.max_context) = (2, 128);
     let mg = qwen35::mtp_stepper(&qwen35::mtp_config(&mc));
@@ -181,7 +179,19 @@ fn open_spec_pair(r: &crate::ranks::Ranks, rec: &Recipe) -> (Engine, tessera_eng
     e.ready().unwrap();
     (e, d)
 }
-fn spec_opts(r: crate::ranks::Ranks, slots: usize, kv: Vec<String>) -> crate::start::Options {
+/// A recipe with paged kept rows.
+pub(super) fn paged() -> Recipe {
+    Recipe {
+        kept: Engine::paged_layout(),
+        ..Recipe::default()
+    }
+}
+/// Options for `r`, with KV stores `kv`.
+pub(super) fn spec_opts(
+    r: crate::ranks::Ranks,
+    slots: usize,
+    kv: Vec<String>,
+) -> crate::start::Options {
     crate::start::Options {
         ranks: r,
         slots,
@@ -192,91 +202,69 @@ fn spec_opts(r: crate::ranks::Ranks, slots: usize, kv: Vec<String>) -> crate::st
 #[test]
 fn spec_kv_startup() {
     use super::generate::{kv_ready as kvr, kv_ready_with as kvw};
-    use super::mtp::{ready_mtp_kv as mkv, ready_mtp_peer as mpr};
-    use tessera_engine::{kv::KvConfig, progress::Progress};
-    let mut paged = Recipe {
-        kept: Engine::paged_layout(),
-        ..Recipe::default()
-    };
+    use super::mtp::{ready_mtp_kv, ready_mtp_peer as mpr};
+    use crate::ranks_test::{both, finish, pair};
+    use tessera_engine::{MtpDrafter, kv::KvConfig};
+    let mut paged = paged();
     paged.kept_rows = Some(32);
     let (s, p) = (host_settings(), Progress::default());
     let ram = Some(KvConfig::default_ram(1 << 20));
+    let own_ram = |rank| ram.clone().filter(|_| rank == 0);
+    let says = |errs: &[String; 2], want| errs.iter().all(|e| e.contains(want));
     // Default RAM mismatch across ranks attaches none without hanging.
-    let ([lead, other], r1, p1) = (crate::ranks_test::pair(), paged.clone(), p.clone());
-    let f = std::thread::spawn(move || {
-        let ((mut e, mut d), o) = (open_spec_pair(&other, &r1), spec_opts(other, 2, vec![]));
-        let cfg = kvw((&o, &p1), Ok(None), &mut e).unwrap();
-        let out = (
-            mpr(&o, &mut e, &mut d, cfg, &p1).unwrap(),
-            e.host_tier_info().is_some(),
-        );
-        e.follow().unwrap();
-        out
+    let ran = both(pair(), |rank, r| {
+        let ((mut e, mut d), o) = (open_spec_pair(&r, &paged), spec_opts(r, 2, vec![]));
+        let cfg = kvw((&o, &p), Ok(own_ram(rank)), &mut e).unwrap();
+        let mtp = mpr(&o, &mut e, &mut d, cfg, &p).unwrap();
+        let hosted = e.host_tier_info().is_some();
+        finish(&mut e, rank);
+        (mtp, hosted)
     });
-    let ((mut e, mut d), o) = (open_spec_pair(&lead, &paged), spec_opts(lead, 2, vec![]));
-    let cfg = kvw((&o, &p), Ok(ram.clone()), &mut e).unwrap();
-    assert!(mpr(&o, &mut e, &mut d, cfg, &p).unwrap().is_none() && e.host_tier_info().is_none());
-    e.dismiss().unwrap();
-    assert_eq!(f.join().unwrap(), (None, false));
+    assert_eq!(ran, [(None, false), (None, false)]);
     // Target-only DFlash path matches default mismatch and explicit error.
-    let ([lead, other], r1) = (crate::ranks_test::pair(), paged.clone());
-    let (s1, p1) = (s.clone(), p.clone());
-    let f = std::thread::spawn(move || {
-        let ((mut e, _), mut o) = (open_spec_pair(&other, &r1), spec_opts(other, 2, vec![]));
-        assert!(kvw((&o, &p1), Ok(None), &mut e).unwrap().is_none());
-        o.kv_stores = vec!["ram:,size=1M".into()];
-        kvr(&o, &s1, &mut e, &p1).unwrap_err()
+    let errs = both(pair(), |rank, r| {
+        let ((mut e, _), mut o) = (open_spec_pair(&r, &paged), spec_opts(r, 2, vec![]));
+        let cfg = kvw((&o, &p), Ok(own_ram(rank)), &mut e).unwrap();
+        assert!(cfg.is_none());
+        if rank == 1 {
+            o.kv_stores.push("ram:,size=1M".into());
+        }
+        kvr(&o, &s, &mut e, &p).unwrap_err()
     });
-    let ((mut e, _), o0) = (open_spec_pair(&lead, &paged), spec_opts(lead, 2, vec![]));
-    assert!(kvw((&o0, &p), Ok(ram), &mut e).unwrap().is_none());
-    let (e0, e1) = (kvr(&o0, &s, &mut e, &p).unwrap_err(), f.join().unwrap());
-    assert!(e0.contains("ranks differ, kinds [0, 2]") && e1.contains("ranks differ, kinds [0, 2]"));
+    assert!(says(&errs, "ranks differ, kinds [0, 2]"));
     // Asymmetric MTP drafter failure fails both ranks cleanly.
-    let ssd = |t| {
-        let d = tessera_testkit::Scratch::new(t);
-        (vec![format!("ssd:{},size=1M", d.display())], d)
+    let ssd = |tag: &str| {
+        let dirs = [0, 1].map(|r| tessera_testkit::Scratch::new(&format!("{tag}{r}")));
+        let spec = |d: &tessera_testkit::Scratch| vec![format!("ssd:{},size=1M", d.display())];
+        (dirs.each_ref().map(spec), dirs)
     };
-    let ([lead, other], (k0, _d0), (k1, d1)) =
-        (crate::ranks_test::pair(), ssd("mtpf0"), ssd("mtpf1"));
-    std::fs::write(d1.join("mtp"), b"x").unwrap();
-    let (r1, s1, p1) = (paged.clone(), s.clone(), p.clone());
-    let f = std::thread::spawn(move || {
-        let ((mut e, mut d), o) = (open_spec_pair(&other, &r1), spec_opts(other, 2, k1));
-        mkv(&o, &s1, &mut e, &mut d, &p1).unwrap_err()
+    let mkv = |o: &_, e: &mut Engine, d: &mut MtpDrafter| ready_mtp_kv(o, &s, e, d, &p);
+    let (kvs, dirs) = ssd("mtpf");
+    std::fs::write(dirs[1].join("mtp"), b"x").unwrap();
+    let errs = both(pair(), |rank, r| {
+        let kv = kvs[rank].clone();
+        let ((mut e, mut d), o) = (open_spec_pair(&r, &paged), spec_opts(r, 2, kv));
+        mkv(&o, &mut e, &mut d).unwrap_err()
     });
-    let ((mut e, mut d), o) = (open_spec_pair(&lead, &paged), spec_opts(lead, 2, k0));
-    let (m0, m1) = (
-        mkv(&o, &s, &mut e, &mut d, &p).unwrap_err(),
-        f.join().unwrap(),
-    );
-    assert!(m0.contains("rank 1: mtp kv store:") && m1.contains("rank 1: mtp kv store:"));
+    assert!(says(&errs, "rank 1: mtp kv store:"));
     // SSD attaches, slot skew fails, and parse errors agree.
-    let ([lead, other], (k0, _d2), (k1, _d3)) =
-        (crate::ranks_test::pair(), ssd("mtpok0"), ssd("mtpok1"));
-    let (r1, s1, p1) = (paged.clone(), s.clone(), p.clone());
-    let f = std::thread::spawn(move || {
-        let ((mut e, mut d), mut o) = (open_spec_pair(&other, &r1), spec_opts(other, 2, k1));
-        let ok = mkv(&o, &s1, &mut e, &mut d, &p1).unwrap().is_some();
-        let skew = mkv(&o, &s1, &mut e, &mut d, &p1).unwrap_err();
+    let (kvs, _dirs) = ssd("mtpok");
+    let [(s0, b0), (s1, b1)] = both(pair(), |rank, r| {
+        let kv = kvs[rank].clone();
+        let ((mut e, mut d), mut o) = (open_spec_pair(&r, &paged), spec_opts(r, 2, kv));
+        assert!(mkv(&o, &mut e, &mut d).unwrap().is_some());
+        o.slots = [1, 2][rank];
+        let skew = mkv(&o, &mut e, &mut d).unwrap_err();
         o.slots = 1;
-        let skip = mkv(&o, &s1, &mut e, &mut d, &p1).unwrap();
-        o.kv_stores = vec!["bogus".into()];
-        let bad = mkv(&o, &s1, &mut e, &mut d, &p1).unwrap_err();
-        e.follow().unwrap();
-        (ok, skew, skip, bad)
+        assert!(mkv(&o, &mut e, &mut d).unwrap().is_none());
+        o.kv_stores = [vec![], vec!["bogus".into()]][rank].clone();
+        let bad = mkv(&o, &mut e, &mut d).unwrap_err();
+        finish(&mut e, rank);
+        assert!(rank != 0 || e.kv_store_stats().is_some());
+        (skew, bad)
     });
-    let ((mut e, mut d), mut o) = (open_spec_pair(&lead, &paged), spec_opts(lead, 2, k0));
-    let ok0 = mkv(&o, &s, &mut e, &mut d, &p).unwrap().is_some();
-    o.slots = 1;
-    let s0 = mkv(&o, &s, &mut e, &mut d, &p).unwrap_err();
-    let k0_skip = mkv(&o, &s, &mut e, &mut d, &p).unwrap();
-    o.kv_stores.clear();
-    let b0 = mkv(&o, &s, &mut e, &mut d, &p).unwrap_err();
-    e.dismiss().unwrap();
-    let (ok1, s1, k1_skip, b1) = f.join().unwrap();
-    assert!(ok0 && ok1 && k0_skip.is_none() && k1_skip.is_none() && e.kv_store_stats().is_some());
     assert!(s0 == s1 && s0.contains("ranks differ, active [0, 1]"));
-    assert!(b0.contains("rank 1:") && b1.contains("rank 1:"));
+    assert!(says(&[b0, b1], "rank 1:"));
 }
 #[test]
 fn draft_head_recipe() {
@@ -312,10 +300,8 @@ fn draft_head_rejects() {
     assert!(o.given.insert("--mtp", vec![]).is_none() && gate(&o).is_ok());
     assert!(o.given.remove("--draft").is_some() && gate(&o).is_ok());
     let t = Arc::new(Turns::new(tessera_routes::mocks::RULES));
-    let (sl, st) = (
-        Default::default(),
-        Progress::default().step("l", Unit::Items, None),
-    );
+    let sl = Default::default();
+    let st = Progress::default().step("l", Unit::Items, None);
     let l = super::Load::new(&o, crate::loading_test::INFO, &sl, st, None, &t);
     assert!(super::mtp::open(&l, host_settings()).is_err_and(|e| e.contains("headless")));
 }
@@ -343,9 +329,8 @@ fn draft_recipe_inheritance() {
     dl.shape.set("p2p_sum:threads", 64).unwrap();
     (dl.favor, o.require_favored) = (Some("x".into()), false);
     o.draft_lower = Some(dl.clone());
-    assert!(chk(&o, &|r| r.sums == lo.sums
-        && def(r)
-        && !r.require_favored));
+    assert!(chk(&o, &|r| r.sums == lo.sums && def(r)));
+    assert!(chk(&o, &|r| !r.require_favored));
     o.require_favored = true;
     assert!(chk(&o, &|r| r.require_favored
         && r.favor.as_deref() == Some("x")));

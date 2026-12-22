@@ -15,6 +15,12 @@ fn owned(list: &[&str]) -> Vec<String> {
     list.iter().map(|n| n.to_string()).collect()
 }
 
+/// `names` except those in `left_out`.
+fn without<'a>(names: &'a [String], left_out: &[&str]) -> Vec<&'a str> {
+    let all = names.iter().map(String::as_str);
+    all.filter(|n| !left_out.contains(n)).collect()
+}
+
 #[test]
 fn diffusers_folders() {
     let keep = [
@@ -35,29 +41,17 @@ fn diffusers_folders() {
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);
     assert_eq!(wanted(&names, Some(&folders)), keep);
 
+    let k3 = "transformer/manifests/exlr8-manifest-k3.safetensors";
     let manifests = owned(&[
         "model_index.json",
-        "transformer/manifests/exlr8-manifest-k3.safetensors",
+        k3,
         "transformer/manifests/exlr8-manifest-k4.safetensors",
         "transformer/manifests/exlr8-manifest-k4.json",
         "vae/diffusion_pytorch_model.safetensors",
     ]);
-    let picked = choose(
-        &manifests,
-        None,
-        Some("k4"),
-        &Manifest::default(),
-        (Some(&folders), false),
-    );
-    assert_eq!(
-        picked,
-        [
-            "model_index.json",
-            "transformer/manifests/exlr8-manifest-k4.safetensors",
-            "transformer/manifests/exlr8-manifest-k4.json",
-            "vae/diffusion_pytorch_model.safetensors",
-        ]
-    );
+    let (none, at) = (Manifest::default(), (Some(&folders[..]), false));
+    let picked = choose(&manifests, None, Some("k4"), &none, at);
+    assert_eq!(picked, without(&manifests, &[k3]));
 }
 
 #[test]
@@ -183,23 +177,12 @@ fn exlr8_manifest_widths() {
         "experts/exlr8-layer-079.k4.safetensors",
     ]);
     let got = exlr8_files(&names, 3, Some("mixed"), &widths);
-    let want = [
-        "config.json",
-        "dense/exlr8-vocab.safetensors",
-        "manifests/exlr8-manifest-mixed.json",
-        "experts/exlr8-layer-003.index.safetensors",
-        "experts/exlr8-layer-003.k2.safetensors",
-        "experts/exlr8-layer-003.k4.safetensors",
-        "experts/exlr8-layer-023.index.safetensors",
-        "experts/exlr8-layer-023.k3.safetensors",
-        "experts/exlr8-layer-023.k4.safetensors",
-        "experts/exlr8-layer-078.index.safetensors",
-        "experts/exlr8-layer-078.k3.safetensors",
-        "experts/exlr8-layer-079.index.safetensors",
-        "experts/exlr8-layer-079.k2p5.safetensors",
-        "experts/exlr8-layer-079.k4.safetensors",
+    let left_out = [
+        "experts/exlr8-layer-003.k3.safetensors",
+        "experts/exlr8-layer-023.k2.safetensors",
+        "experts/exlr8-layer-079.k3.safetensors",
     ];
-    assert_eq!(got, want);
+    assert_eq!(got, without(&names, &left_out));
 }
 
 #[test]
@@ -458,30 +441,26 @@ fn serve_range(data: Vec<u8>, size: u64, fault: RangeFault) -> (String, JoinHand
     (format!("{base}/shard.safetensors"), server)
 }
 
+/// Stops a `serve_range` server.
+fn stop((url, server): (String, JoinHandle<()>)) {
+    let _ = ureq::get(&url.replace("/shard.safetensors", "/stop")).call();
+    server.join().unwrap();
+}
+
 fn check_sparse_ranges() {
+    use RangeFault::{MissingRange, OverLength, OverStream, Short, WrongRange};
     let size: u64 = 16 << 20;
-    assert!(header_only(
-        Files::Headers,
+    let headers = |name, size| header_only(Files::Headers, name, size);
+    let whole = |name| header_only(Files::Whole, name, size);
+    assert!(headers(
         "experts/exlr8-layer-003.index.safetensors",
         size - 1
     ));
-    assert!(header_only(Files::Headers, "ple/exlr8-ple-L001.bin", size));
-    assert!(!header_only(
-        Files::Headers,
-        "ple/exlr8-ple-L001.json",
-        size
-    ));
-    assert!(header_only(
-        Files::Headers,
-        "drafter/dflash.q4_0.pack",
-        size
-    ));
-    assert!(!header_only(
-        Files::Whole,
-        "dense/exlr8-dense-000.safetensors",
-        size
-    ));
-    assert!(!header_only(Files::Whole, "drafter/dflash.q4_0.pack", size));
+    assert!(headers("ple/exlr8-ple-L001.bin", size));
+    assert!(!headers("ple/exlr8-ple-L001.json", size));
+    assert!(headers("drafter/dflash.q4_0.pack", size));
+    assert!(!whole("dense/exlr8-dense-000.safetensors"));
+    assert!(!whole("drafter/dflash.q4_0.pack"));
     let scale_bytes: Vec<u8> = [1.5f32, 2.5, 3.5, 4.5]
         .iter()
         .flat_map(|v| v.to_le_bytes())
@@ -514,56 +493,40 @@ fn check_sparse_ranges() {
     assert_eq!(got_scale, scale_bytes.as_slice());
     // Range overflow fails cleanly without panicking.
     assert!(read_range(&url, None, u64::MAX, 8).is_err());
-    let _ = ureq::get(&url.replace("/shard.safetensors", "/stop")).call();
-    srv.join().unwrap();
+    stop((url, srv));
 
-    // Short 206 header fails without publishing a cache file.
-    let (url, srv) = serve_range(raw.clone(), size, RangeFault::Short(8, hdr.len() - 5));
-    let bad_hdr = dir.join("short_hdr.safetensors");
-    let err = fetch_header(&url, &bad_hdr, None, size).unwrap_err();
-    assert!(err.to_string().contains("short byte range"), "{err}");
-    assert!(!bad_hdr.exists() && !part_of(&bad_hdr).exists());
-    let err = remote_header(&url, None, Some(size)).unwrap_err();
-    assert!(err.to_string().contains("short byte range"), "{err}");
-    let _ = ureq::get(&url.replace("/shard.safetensors", "/stop")).call();
-    srv.join().unwrap();
-
-    // Bad 206 scale responses fail without publishing a cache file.
-    let faults = [
-        (
-            "short_scale",
-            RangeFault::Short(data_start, 8),
-            "short byte range",
-        ),
-        (
-            "wrong_range",
-            RangeFault::WrongRange(data_start),
-            "wrong Content-Range",
-        ),
-        (
-            "missing_range",
-            RangeFault::MissingRange(data_start),
-            "missing Content-Range",
-        ),
-        (
-            "over_len",
-            RangeFault::OverLength(data_start, 4),
-            "oversized byte range",
-        ),
-        (
-            "over_stream",
-            RangeFault::OverStream(data_start, 4),
-            "oversized byte range",
-        ),
-    ];
-    for (tag, fault, want) in faults {
-        let (url, srv) = serve_range(raw.clone(), size, fault);
+    let fails = |tag: &str, data: &[u8], size, fault, want: &str| {
+        let (url, srv) = serve_range(data.to_vec(), size, fault);
         let dst = dir.join(format!("{tag}.safetensors"));
         let err = fetch_header(&url, &dst, None, size).unwrap_err();
         assert!(err.to_string().contains(want), "{tag}: {err}");
         assert!(!dst.exists() && !part_of(&dst).exists(), "{tag}");
-        let _ = ureq::get(&url.replace("/shard.safetensors", "/stop")).call();
-        srv.join().unwrap();
+        (url, srv)
+    };
+    let head_fails = |(url, srv): (String, _), size, want: &str| {
+        let err = remote_header(&url, None, size).unwrap_err();
+        assert!(err.to_string().contains(want), "{err}");
+        stop((url, srv));
+    };
+
+    // Short 206 header fails without publishing a cache file.
+    let (short, over) = ("short byte range", "oversized byte range");
+    let served = fails("short_hdr", &raw, size, Short(8, hdr.len() - 5), short);
+    head_fails(served, Some(size), short);
+
+    // Bad 206 scale responses fail without publishing a cache file.
+    for (tag, fault, want) in [
+        ("short_scale", Short(data_start, 8), short),
+        ("wrong_range", WrongRange(data_start), "wrong Content-Range"),
+        (
+            "missing_range",
+            MissingRange(data_start),
+            "missing Content-Range",
+        ),
+        ("over_len", OverLength(data_start, 4), over),
+        ("over_stream", OverStream(data_start, 4), over),
+    ] {
+        stop(fails(tag, &raw, size, fault, want));
     }
 
     // Tensor span past declared file size fails before caching.
@@ -574,25 +537,13 @@ fn check_sparse_ranges() {
     );
     let mut oob = (oob_hdr.len() as u64).to_le_bytes().to_vec();
     oob.extend_from_slice(oob_hdr.as_bytes());
-    let (url, srv) = serve_range(oob, size, RangeFault::None);
-    let bad_oob = dir.join("oob.safetensors");
-    assert!(fetch_header(&url, &bad_oob, None, size).is_err());
-    assert!(!bad_oob.exists() && !part_of(&bad_oob).exists());
-    let _ = ureq::get(&url.replace("/shard.safetensors", "/stop")).call();
-    srv.join().unwrap();
+    let past = "short safetensors header";
+    stop(fails("oob", &oob, size, RangeFault::None, past));
 
     // Oversized remote header fails before body fetch.
-    let huge_size: u64 = 200 << 20;
-    let huge_head = ((128u64 << 20) + 1).to_le_bytes().to_vec();
-    let (url, srv) = serve_range(huge_head, huge_size, RangeFault::HeadOnly);
-    let err = remote_header(&url, None, None).unwrap_err();
-    assert!(err.to_string().contains("header too large"), "{err}");
-    let bad_huge = dir.join("huge_remote.safetensors");
-    let err = fetch_header(&url, &bad_huge, None, huge_size).unwrap_err();
-    assert!(err.to_string().contains("header too large"), "{err}");
-    assert!(!bad_huge.exists() && !part_of(&bad_huge).exists());
-    let _ = ureq::get(&url.replace("/shard.safetensors", "/stop")).call();
-    srv.join().unwrap();
+    let (huge, large) = (((128u64 << 20) + 1).to_le_bytes(), "header too large");
+    let served = fails("huge_remote", &huge, 200 << 20, RangeFault::HeadOnly, large);
+    head_fails(served, None, large);
 
     // Exclusive dir lock serializes concurrent threads.
     let active = std::sync::atomic::AtomicUsize::new(0);
@@ -630,42 +581,20 @@ fn modular_folders() {
 /// A dense-only exlr8 overlay repository is detected and fetched cleanly.
 #[test]
 fn dense_only_overlay_repo() {
-    let names: Vec<String> = [
-        "README.md",
-        "SHA256SUMS",
+    let (d0, d4, k4) = (
         "dense/exlr8-dense-000.safetensors",
         "dense/exlr8-dense-004.safetensors",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    assert!(has_weights(&refs));
-    assert!(crate::hub::is_exlr8(&names));
-    let got = choose(&names, None, None, &Manifest::default(), (None, true));
-    assert_eq!(
-        got,
-        [
-            "dense/exlr8-dense-000.safetensors",
-            "dense/exlr8-dense-004.safetensors",
-        ]
+        "manifests/exlr8-manifest-k4.json",
     );
-    let mut with_man = names.clone();
-    with_man.push("manifests/exlr8-manifest-k4.json".into());
-    assert!(crate::hub::is_exlr8(&with_man));
-    let got = choose(
-        &with_man,
-        None,
-        Some("k4"),
-        &Manifest::default(),
-        (None, true),
-    );
-    assert_eq!(
-        got,
-        [
-            "dense/exlr8-dense-000.safetensors",
-            "dense/exlr8-dense-004.safetensors",
-            "manifests/exlr8-manifest-k4.json",
-        ]
-    );
+    let dense = ["README.md", "SHA256SUMS", d0, d4];
+    assert!(has_weights(&dense));
+    let with_k4 = [&dense[..], &[k4]].concat();
+    for (names, manifest, want) in [
+        (owned(&dense), None, vec![d0, d4]),
+        (owned(&with_k4), Some("k4"), vec![d0, d4, k4]),
+    ] {
+        assert!(crate::hub::is_exlr8(&names));
+        let got = choose(&names, None, manifest, &Manifest::default(), (None, true));
+        assert_eq!(got, want);
+    }
 }

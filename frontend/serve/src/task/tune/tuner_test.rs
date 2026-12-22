@@ -15,10 +15,6 @@ use tessera_models::shared::Swiglu;
 use tessera_routes::Slot;
 use tessera_routes::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
 use tessera_tasks::api::{Generator, Params, Sink, Tune};
-/// The mocks, with a tuner over a host toy model.
-fn slot() -> Slot {
-    tuned(ReloadMode::Full).0
-}
 /// Host toy engine, graph, and a recipe barring `k`.
 fn toy() -> (Engine, Graph, Recipe) {
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
@@ -28,14 +24,25 @@ fn toy() -> (Engine, Graph, Recipe) {
     let engine = Engine::open(g.clone(), 16, &recipe, &host_settings()).unwrap();
     (engine, g, recipe)
 }
-/// The tuner under `mode`, too. Its recipe bars `k`.
+/// A recipe patch that sets the `attn_res` warps.
+fn warped(n: u64) -> Value {
+    json!({"shape": [["attn_res:warps", n]]})
+}
+/// The waker of a new seat, without timing asks.
+fn waker() -> (Waker, Option<tessera_engine::Asks>) {
+    let seat = Turns::new(RULES).seat("m", 0, 0);
+    (Waker::Seat(seat.asker()), None)
+}
+/// The mocks, with `tune`.
+fn tuning(tune: Arc<dyn Tune>) -> Slot {
+    loaded_as(&Arc::new(MockGenerator::default()), |m| m.tune = Some(tune))
+}
+/// The mocks and a tuner under `mode`, barring `k`.
 fn tuned(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
     let (engine, g, recipe) = toy();
-    let asker = Turns::new(RULES).seat("m", 0, 0).asker();
-    let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(asker), None));
+    let tuner = Tuner::new("m", &engine, &g, 4, &recipe, waker());
     let tuner = Arc::new(tuner.slots(4).build("0.1.0+t").reload_mode(mode));
-    let mock = Arc::new(MockGenerator::default());
-    (loaded_as(&mock, |m| m.tune = Some(tuner.clone())), tuner)
+    (tuning(tuner.clone()), tuner)
 }
 fn err_text(body: &Value) -> &str {
     body["error"]["message"].as_str().unwrap_or("")
@@ -43,7 +50,7 @@ fn err_text(body: &Value) -> &str {
 #[test]
 fn apply_keeps_fields() {
     let (slot, tuner) = tuned(ReloadMode::Full);
-    let ask = json!({"recipe": {"shape": [["attn_res:warps", 4]]}});
+    let ask = json!({"recipe": warped(4)});
     let (status, body) = json(&slot, "/tune/apply", Some(ask.clone()));
     assert_eq!((status, &body["applying"]), (200, &json!(true)));
     assert_eq!(json(&slot, "/tune/apply", Some(ask.clone())).0, 400);
@@ -86,7 +93,7 @@ fn reload_stages() {
 #[test]
 fn load_ids_and_abort() {
     let (slot, tuner) = tuned(ReloadMode::Full);
-    let w = json!({"recipe": {"shape": [["attn_res:warps", 4]]}});
+    let w = json!({"recipe": warped(4)});
     let apply_id = || json(&slot, "/tune/apply", Some(w.clone())).1["load_id"].clone();
     let rec = || json(&slot, "/tune/recipe", None).1;
     assert_eq!(apply_id(), 1);
@@ -95,7 +102,7 @@ fn load_ids_and_abort() {
     tuner.loaded(&toy().0, &asked.recipe, 0.0, None);
     assert!(tuner.cached(&asked.recipe, &lw(1)).is_none());
     assert!(rec()["error"].is_null() && rec()["load_id"] == 1 && rec()["closed"] == false);
-    let w = json!({"recipe": {"shape": [["attn_res:warps", 2]]}});
+    let w = json!({"recipe": warped(2)});
     assert_eq!(json(&slot, "/tune/apply", Some(w.clone())).1["load_id"], 2);
     tuner.take().unwrap();
     // A worker leaving fails the reload and refuses later applies.
@@ -109,10 +116,7 @@ fn load_ids_and_abort() {
 #[test]
 fn prepare_lowers_ask() {
     let (engine, _, now) = toy();
-    let ask = |warps: u64| {
-        let ask = json!({"recipe": {"shape": [["attn_res:warps", warps]]}});
-        serde_json::to_vec(&ask).unwrap()
-    };
+    let ask = |n| serde_json::to_vec(&json!({"recipe": warped(n)})).unwrap();
     let recipe = prepare(&engine, &now, &ask(4), 4).unwrap();
     assert_eq!(recipe.barred, ["k"]);
     assert_eq!(recipe.pins.mixed.get("experts"), Some(&vec![2, 3]));
@@ -147,7 +151,8 @@ fn measure_streams() {
             r.spec.as_ref() == Some(&spec) && (r.prompt_tokens, r.tokens, r.cached) == (6, 2, 3);
         assert!(ok && r.first <= r.last && r.last <= Some(r.seconds));
     }
-    let (slot, s, ctx) = (slot(), "`streams` takes 1 to 4", "exceeds context (16)");
+    let slot = tuned(ReloadMode::Full).0;
+    let (s, ctx) = ("`streams` takes 1 to 4", "exceeds context (16)");
     for (raw, want) in [
         (r#"{"prompt_tokens":2,"streams":0}"#, s),
         (r#"{"prompt_tokens":2,"streams":5}"#, s),
@@ -235,9 +240,7 @@ fn check_fast(slot: &Slot, tuner: &Arc<Tuner>, r_slot: &Slot, recipe: &Recipe, w
     assert!(sc_r["can_reload"] == true && sc_r["draft_reload"] == false);
     assert!(sc_r["explain_spots"] == true && sc_r["explain_phase"] == true);
     assert!(sc_r["apply_force"] == true && sc_r["reload_mode"] == "retune");
-    let fx = loaded_as(&Arc::new(MockGenerator::default()), |m| {
-        m.tune = Some(Arc::new(Fixed(tuner.clone())));
-    });
+    let fx = tuning(Arc::new(Fixed(tuner.clone())));
     let fsc = json(&fx, "/tune/schema", None).1;
     assert!(fsc["can_reload"] == false && fsc["draft_reload"] == false);
     assert_eq!(fsc["reload_refusal"], FIXED_REFUSAL);
@@ -269,12 +272,10 @@ fn draft_tune_routes() {
     let drafter = Drafter::open(dg, 16, 4, 0, &dr0, &s).unwrap();
     let probe = || Probe::for_draft(drafter.probe_parts());
     let mk = |ranked| {
-        let ask = Turns::new(RULES).seat("m", 0, 0).asker();
-        let t = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(ask), None));
+        let t = Tuner::new("m", &engine, &g, 4, &recipe, waker());
         let t = t.with_draft(probe(), &dr0).ranked(ranked);
         let t = Arc::new(t.reload_mode(ReloadMode::Retune));
-        let mock = Arc::new(MockGenerator::default());
-        (loaded_as(&mock, |m| m.tune = Some(t.clone())), t)
+        (tuning(t.clone()), t)
     };
     let (slot, tuner) = mk(false);
     let (st, schema) = json(&slot, "/tune/schema", None);
@@ -283,7 +284,7 @@ fn draft_tune_routes() {
     let bad = json!({"draft": {"shape": [["spec:suffix_max", 8]]}});
     assert_eq!(json(&slot, "/tune/explain", Some(bad.clone())).0, 400);
     assert_eq!(json(&slot, "/tune/apply", Some(bad)).0, 400);
-    let w = json!({"shape": [["attn_res:warps", 4]]});
+    let w = warped(4);
     let (st, err) = json(&slot, "/tune/apply", Some(json!({"recipe": w, "draft": w})));
     assert!(st == 400 && err_text(&err).contains("separately"));
     let d_ask = json!({"draft": w});
@@ -352,8 +353,8 @@ fn phase_cache_apply() {
     assert!(json(&slot, "/tune/recipe", None).1["recovered"] == true);
     // Pinning inherited drafter to equal shape triggers reload.
     let (e2, g2, r2) = toy();
-    let wk = Waker::Seat(Turns::new(RULES).seat("t", 0, 0).asker());
-    let d_tuner = Tuner::new("t", &e2, &g2, 4, &r2, (wk, None)).with_draft(e2.probe(), &r2);
+    let d_tuner = Tuner::new("t", &e2, &g2, 4, &r2, waker());
+    let d_tuner = d_tuner.with_draft(e2.probe(), &r2);
     d_tuner.mark_draft(false);
     let pin = d_tuner.apply(br#"{"draft":{"shape":[]}}"#).unwrap();
     assert!(pin["applying"] == true && d_tuner.take().unwrap().draft.is_some());
@@ -365,12 +366,9 @@ fn phase_cache_apply() {
     ] {
         assert!(err_text(&json(&slot, "/tune/apply", Some(r)).1).contains(e));
     }
-    let w = json!({"shape": [["attn_res:warps", 4]]});
+    let w = warped(4);
     check_phase(&slot, &tuner, &w);
-    let rec = |warps: u64| {
-        let patch = json!({"shape": [["attn_res:warps", warps]]});
-        merge_recipe(&now, serde_json::from_value(patch).unwrap()).unwrap()
-    };
+    let rec = |n| merge_recipe(&now, serde_json::from_value(warped(n)).unwrap()).unwrap();
     // Seeded entries prove hits skip lowering and keep others.
     tuner.remember((rec(4), lw(1), json!({"seeded": 4})));
     tuner.remember((rec(2), lw(1), json!({"seeded": 2})));
@@ -383,9 +381,7 @@ fn phase_cache_apply() {
     for n in 1..=16 {
         tuner.remember((rec(2), lw(n), json!(n)));
     }
-    let _ = (
-        tuner.cached(&rec(2), &lw(1)),
-        tuner.remember((rec(2), lw(17), json!(17))),
-    );
+    assert!(tuner.cached(&rec(2), &lw(1)).is_some());
+    tuner.remember((rec(2), lw(17), json!(17)));
     assert!(tuner.cached(&rec(2), &lw(1)).is_some() && tuner.cached(&rec(2), &lw(2)).is_none());
 }

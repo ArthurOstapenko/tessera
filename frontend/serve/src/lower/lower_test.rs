@@ -5,6 +5,13 @@ use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::testing as te;
 use tessera_engine::{Engine, KnobEntry, KnobTable, Knobs, Norm, Recipe, Target};
 
+/// The entry of `kernel` called `name` in `all`.
+fn entry<'a>(all: &'a Value, kernel: &str, name: &str) -> &'a Value {
+    let mut all = all.as_array().unwrap().iter();
+    let found = all.find(|v| v["kernel"] == kernel && v["name"] == name);
+    found.unwrap()
+}
+
 #[test]
 fn tune_helpers() {
     let rules = BTreeSet::from(["attn_res_cuda"]);
@@ -70,14 +77,12 @@ fn tune_helpers() {
     assert_eq!(pre, json!({"prefill": both["prefill"]}));
     let p = |shape: Value| Map::from_iter([("shape".into(), shape)]);
     let dup = json!([["attn_res:warps", 4], ["attn_res:warps", 4]]);
+    let off = json!([["attn_res:warps,chip=nochip", 4]]);
     for (s, want) in [
         (json!([["attn_res:warps", 99]]), "takes 1 to 32"),
         (json!([["attn_res:warps,rows=24..32", 99]]), "takes 1 to 32"),
         (dup, "changes nothing"),
-        (
-            json!([["attn_res:warps,chip=nochip", 4]]),
-            "outside the platform",
-        ),
+        (off, "outside the platform"),
         (json!([["attn_res:nope", 4]]), "no kernel knob called"),
     ] {
         assert!(merge_recipe(&now, p(s)).unwrap_err().contains(want));
@@ -92,20 +97,14 @@ fn tune_helpers() {
     let compact = at(&rec, Phase::Both, Rows::Each(vec![1, 4]), 4, false).unwrap();
     assert!(compact["decode"][0]["spots"].is_null() && compact["prefill"]["step_us"].is_null());
     let mut stripped = full;
-    let drop_heavy = |v: &mut Value| {
-        v.as_object_mut().unwrap().remove("spots");
-        v.as_object_mut().unwrap().remove("step_us");
-    };
-    drop_heavy(&mut stripped["decode"][0]);
-    drop_heavy(&mut stripped["decode"][1]);
-    drop_heavy(&mut stripped["prefill"]);
+    for at in ["/decode/0", "/decode/1", "/prefill"] {
+        let part = stripped.pointer_mut(at).unwrap();
+        for heavy in ["spots", "step_us"] {
+            part.as_object_mut().unwrap().remove(heavy);
+        }
+    }
     assert_eq!(compact, stripped);
-    let lf = |i: usize| {
-        let a = dec[i]["values"].as_array().unwrap();
-        a.iter()
-            .find(|v| v["kernel"] == "lanes" && v["name"] == "max_rows")
-            .unwrap()
-    };
+    let lf = |i: usize| entry(&dec[i]["values"], "lanes", "max_rows");
     assert!(lf(0)["from"] == "default" && lf(0)["value"] == 32);
     assert!(lf(1)["from"] == "recipe" && lf(1)["value"] == 4);
     let fp =
@@ -115,22 +114,12 @@ fn tune_helpers() {
     assert_eq!(fp(json!([["add_rms_norm:block_min,rows=4..4", 256]])), base);
     assert_ne!(fp(json!([["listed_fused:warps,rows=4..4", 4]])), base);
     assert_ne!(fp(json!([["argmax:argmax_threads,rows=4..4", 128]])), base);
-    let sc = schema_body(
-        ("m", "b"),
-        &probe,
-        &now.pins,
-        &layer_shapes(&g),
-        (4, 1, false, 1),
-    );
+    let (layers, sizes) = (layer_shapes(&g), (4, 1, false, 1));
+    let sc = schema_body(("m", "b"), &probe, &now.pins, &layers, sizes);
     assert!(sc["backend"].is_string() && sc["chip"].is_string());
     assert!(sc["vram_bytes"].is_u64() && sc["tesserax_version"].is_string());
     assert!(sc["base_hash"].is_null() && sc["schema_hash"].as_str().is_some_and(|s| !s.is_empty()));
-    let ks = sc["knobs"].as_array().unwrap();
-    let fk = |k, n| {
-        ks.iter()
-            .find(|x| x["kernel"] == k && x["name"] == n)
-            .unwrap()
-    };
+    let fk = |k, n| entry(&sc["knobs"], k, n);
     let w = fk("attn_res", "warps");
     assert!(w["kind"] == "base" && w["base"] == 9 && w["live"] == false);
     assert!(fk("attn_res", "min_groups_n3")["unset"] == true);

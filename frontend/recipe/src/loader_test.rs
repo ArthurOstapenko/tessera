@@ -111,6 +111,18 @@ fn answer(
 /// Recorded requests or deletions from a mock server.
 type Log<T> = Arc<Mutex<Vec<T>>>;
 
+/// A loader at `addr` over `store`.
+fn loader_at(addr: String, store: PathBuf, token: Option<&str>) -> ModelLoader {
+    ModelLoader {
+        addr,
+        store,
+        token: token.map(String::from),
+        #[cfg(windows)]
+        owner: None,
+        model: None,
+    }
+}
+
 /// A mock model-loader over `files`, on a socket or TCP.
 fn mock_full(
     name: &str,
@@ -150,15 +162,7 @@ fn mock_full(
             addr
         }
     };
-    let loader = ModelLoader {
-        addr,
-        store: dir,
-        token: tcp.map(String::from),
-        #[cfg(windows)]
-        owner: None,
-        model: None,
-    };
-    (loader, asks, deleted)
+    (loader_at(addr, dir, tcp), asks, deleted)
 }
 
 fn mock(
@@ -411,6 +415,21 @@ fn read_req(s: &mut impl Read) -> (String, String) {
     )
 }
 
+/// Serves `reply(method, target)` as JSON on a TCP address.
+fn serve_json(mut reply: impl FnMut(&str, &str) -> Value + Send + 'static) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let (method, target) = read_req(&mut s);
+            let out = reply(&method, &target).to_string();
+            let head = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n", out.len());
+            s.write_all((head + &out).as_bytes()).unwrap();
+        }
+    });
+    addr
+}
+
 #[test]
 fn p2p_snapshot_fallback() {
     let v2 = "12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -429,32 +448,12 @@ fn p2p_snapshot_fallback() {
     let raw = std::fs::read_to_string(&man_path).unwrap();
     std::fs::write(&man_path, raw.replace(COMMIT, "")).unwrap();
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let cat = json!({"models": [{"name": "m", "revision": "main", "source": {"type": "p2p", "magnet": mag_cat}}]}).to_string();
-    std::thread::spawn(move || {
-        for mut s in listener.incoming().flatten() {
-            let (_, target) = read_req(&mut s);
-            let out = if target == "/catalog" {
-                cat.clone()
-            } else {
-                r#"{"state":"ready","revision":"main"}"#.into()
-            };
-            let reply = format!(
-                "HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{out}",
-                out.len()
-            );
-            s.write_all(reply.as_bytes()).unwrap();
-        }
+    let cat = json!({"models": [{"name": "m", "revision": "main", "source": {"type": "p2p", "magnet": mag_cat}}]});
+    let addr = serve_json(move |_, target| match target {
+        "/catalog" => cat.clone(),
+        _ => json!({"state": "ready", "revision": "main"}),
     });
-    let loader = ModelLoader {
-        addr,
-        store: dir.clone(),
-        token: Some("t".into()),
-        #[cfg(windows)]
-        owner: None,
-        model: None,
-    };
+    let loader = loader_at(addr, dir.clone(), Some("t"));
     let (p, want) = (Progress::default(), dir.join("models/m/main"));
     let run = |t| snapshot_target(&loader, t, None, None, None, WHOLE, &p);
     let hub = |p2p| Target::Hub {
@@ -482,42 +481,23 @@ fn ask_renews_lease() {
 
     let dir = tessera_testkit::scratch(&format!("{}-loader-renew", std::process::id()));
     store(&dir, &[("config.json", b"{}".to_vec())]);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
     let puts = Arc::new(AtomicUsize::new(0));
-    let seen = puts.clone();
-    std::thread::spawn(move || {
-        let mut waits = 0usize;
-        for mut s in listener.incoming().flatten() {
-            let (method, target) = read_req(&mut s);
-            let out = if target == "/catalog" {
-                json!({"models": [{"name": "m", "revision": "main", "source": {"type": "huggingface", "repo": "Org/M"}}]})
-            } else if method == "PUT" {
-                assert!(target.ends_with("?ttl=300s"));
-                seen.fetch_add(1, Ordering::SeqCst);
-                json!({"state": "downloading", "revision": "main", "bytes_done": 1, "bytes_total": 4})
-            } else {
-                waits += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                let st = if waits >= 3 { "ready" } else { "downloading" };
-                json!({"state": st, "revision": "main", "bytes_done": waits, "bytes_total": 4})
-            }
-            .to_string();
-            let reply = format!(
-                "HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{out}",
-                out.len()
-            );
-            s.write_all(reply.as_bytes()).unwrap();
+    let (seen, mut waits) = (puts.clone(), 0usize);
+    let addr = serve_json(move |method, target| {
+        if target == "/catalog" {
+            json!({"models": [{"name": "m", "revision": "main", "source": {"type": "huggingface", "repo": "Org/M"}}]})
+        } else if method == "PUT" {
+            assert!(target.ends_with("?ttl=300s"));
+            seen.fetch_add(1, Ordering::SeqCst);
+            json!({"state": "downloading", "revision": "main", "bytes_done": 1, "bytes_total": 4})
+        } else {
+            waits += 1;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let st = if waits >= 3 { "ready" } else { "downloading" };
+            json!({"state": st, "revision": "main", "bytes_done": waits, "bytes_total": 4})
         }
     });
-    let loader = ModelLoader {
-        addr,
-        store: dir,
-        token: Some("t".into()),
-        #[cfg(windows)]
-        owner: None,
-        model: None,
-    };
+    let loader = loader_at(addr, dir, Some("t"));
     fetch(&loader, None, None);
     assert!(puts.load(Ordering::SeqCst) >= 4);
 }

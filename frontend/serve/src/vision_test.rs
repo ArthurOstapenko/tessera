@@ -67,10 +67,8 @@ fn vision_path_spec_flags() {
     // `--dense-overlay` sets `Overrides` and rejects empty values.
     let mut dov = Options::default();
     assert!(dov.flag("--dense-overlay", String::new()).is_none());
-    dov.flag("--dense-overlay", "/models/dense-ov".into())
-        .unwrap();
-    assert_eq!(
-        config_with_vision(&dov, &def_s).dense_overlay(),
-        Some(Path::new("/models/dense-ov"))
-    );
+    let dense = "/models/dense-ov";
+    dov.flag("--dense-overlay", dense.into()).unwrap();
+    let cfg = config_with_vision(&dov, &def_s);
+    assert_eq!(cfg.dense_overlay(), Some(Path::new(dense)));
 }
