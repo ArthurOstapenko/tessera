@@ -302,8 +302,23 @@ impl Engine {
         wants: Wants,
         peek: bool,
     ) -> Result<Vec<Slot>, Error> {
-        match self.run_sliced(rows, picks, head, wants, peek, 1, None)? {
+        match self.run_sliced(rows, picks, head, wants, (peek, false), 1, None)? {
             tessera_run::SliceOut::Done(out) => Ok(out),
+            tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
+        }
+    }
+
+    /// Runs `rows` locally while discarding every output.
+    pub(crate) fn run_local_discard(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        head: Head,
+        wants: Wants,
+        peek: bool,
+    ) -> Result<(), Error> {
+        match self.run_sliced(rows, picks, head, wants, (peek, true), 1, None)? {
+            tessera_run::SliceOut::Done(_) => Ok(()),
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         }
     }
@@ -732,13 +747,12 @@ impl Hooks for Engine {
         self.check_rows(rows)?;
         let (headless, with_head) = (self.fill_wants(), self.wants_full());
         let last = [rows.len() as u32 - 1];
-        if self.prefer_head(rows, &last, headless, with_head, true)? {
-            return self
-                .launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)
-                .map(|_| ());
-        }
+        let (picks, wants) = match self.prefer_head(rows, &last, headless, with_head, true)? {
+            true => (&last[..], with_head),
+            false => (&[][..], headless),
+        };
         self.bounded_local_begin(rows, false)?;
-        self.run_local(rows, &[], Head::Full(None), headless, false)?;
+        self.run_local_discard(rows, picks, Head::Full(None), wants, false)?;
         self.bounded_local_end(rows, false);
         self.report();
         Ok(())
@@ -781,7 +795,7 @@ impl Hooks for Engine {
         }
         let s = if use_slice { slices } else { 1 };
         self.bounded_local_begin(rows, false)?;
-        match self.run_sliced(rows, &[], Head::Full(None), wants, false, s, None)? {
+        match self.run_sliced(rows, &[], Head::Full(None), wants, (false, false), s, None)? {
             tessera_run::SliceOut::Done(outputs) => {
                 self.bounded_local_end(rows, false);
                 let buf = self.taps_buf(outputs[0], rows.len(), width)?;

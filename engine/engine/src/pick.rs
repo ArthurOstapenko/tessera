@@ -804,7 +804,7 @@ impl Engine {
         let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
         let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
         self.bounded_local_begin(rows, peek)?;
-        let outputs = match self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)? {
+        let outputs = match self.run_sliced(rows, picks, head, wants, (peek, false), 1, tap_cb)? {
             tessera_run::SliceOut::Done(out) => out,
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         };
@@ -833,7 +833,7 @@ impl Engine {
         picks: &[u32],
         head: Head,
         wants: Wants,
-        peek: bool,
+        (peek, discard_outputs): (bool, bool),
     ) -> Result<(SlicedFeeds, usize), Error> {
         let (mut sizes, [filled, wanted]) =
             launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
@@ -874,7 +874,7 @@ impl Engine {
         let order = if chunks > 0
             && filled == rows.len()
             && ranks::pool_aligned(rows, self.zigzag_ratio)
-            && ranks::order_free(graph, entry, wants)
+            && (discard_outputs || ranks::order_free(graph, entry, wants))
         {
             ranks::zigzag_order(
                 filled,

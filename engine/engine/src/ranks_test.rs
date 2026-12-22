@@ -177,3 +177,150 @@ fn ranks_park_profile_carries() {
     assert!(parked.carried.is_none() && matches!(parked.periodic, Some((u64::MAX, None))));
     drop(parked);
 }
+
+type PosLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<u32>>>>;
+type ReadCount = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+struct ReadSpy(Box<dyn tessera_run::Run>, ReadCount, usize, PosLog);
+
+macro_rules! fwd_run {
+    ($(ref $f:ident($($a:ident: $t:ty),*) -> $r:ty;)* $(mut $mf:ident($($ma:ident: $mt:ty),*) -> $mr:ty;)*) => {
+        $(fn $f(&self, $($a: $t),*) -> $r { self.0.$f($($a),*) })*
+        $(fn $mf(&mut self, $($ma: $mt),*) -> $mr { self.0.$mf($($ma),*) })*
+    };
+}
+
+impl tessera_run::Run for ReadSpy {
+    fwd_run! {
+        ref base() -> &tessera_run::Base; ref device() -> String;
+        ref platform() -> tessera_gpukit::Platform; ref precision() -> tessera_lower::Precision;
+        mut base_mut() -> &mut tessera_run::Base; mut replan(p: &tessera_lower::Plan) -> Result<(), tessera_run::Error>;
+        mut replan_shared(p: std::sync::Arc<tessera_lower::Plan>) -> Result<(), tessera_run::Error>;
+        mut submit(s: std::ops::Range<usize>) -> Result<(), tessera_run::Error>;
+        mut repeat(s: usize, n: usize) -> Result<f64, tessera_run::Error>;
+        mut agree_prep(r: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error>;
+        mut agree_range(v: u64) -> Result<(u64, u64), tessera_run::Error>;
+        mut agree_bytes(b: &[u8]) -> Result<bool, tessera_run::Error>;
+    }
+    fn write(
+        &mut self,
+        s: tessera_lower::Slot,
+        v: tessera_mem::View,
+    ) -> Result<(), tessera_run::Error> {
+        if self.0.plan().inputs.get(self.2) == Some(&s) {
+            let p = v.packed().unwrap();
+            let (chunks, tail) = p.as_chunks::<4>();
+            assert!(tail.is_empty());
+            let pos = chunks.iter().copied().map(u32::from_le_bytes).collect();
+            self.3.lock().unwrap().push(pos);
+        }
+        self.0.write(s, v)
+    }
+    fn read(&self, s: tessera_lower::Slot) -> Result<tessera_interp::Tensor, tessera_run::Error> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.read(s)
+    }
+    fn ids(&self, s: tessera_lower::Slot) -> Result<Vec<u32>, tessera_run::Error> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.ids(s)
+    }
+}
+
+#[test]
+fn fill_local_zigzag() {
+    use crate::testing::{open_ready, wrap_runner};
+    use crate::{Head, Hooks, PleConfig, PleRowFormat, PleStore, Row};
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering::Relaxed};
+    use tessera_graph::Role;
+    use tessera_models::{mla, mtp};
+    let mut cfg = mla::Config::glm53_small();
+    (cfg.stack.max_context, cfg.stack.ffn) = (64, 512);
+    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
+    let g = mla::stepper_host_embed::<mla::RotatedMoe>(&cfg);
+    let raw: Vec<u8> = (0..64 * 128)
+        .flat_map(|i| (((i as f32) * 0.013).sin() * 0.25).to_le_bytes())
+        .collect();
+    let path = tessera_testkit::stage("fill-local-zz.f32", &raw);
+    let ple = PleConfig::direct(path, 0, PleRowFormat::F32, 64, 128, 16);
+    let sp = |lo: u32, n: u32| -> Vec<Row> {
+        (0..n)
+            .map(|i| row(0, ((lo + i) * 3 + 1) % 32, lo + i))
+            .collect()
+    };
+    let ch = [sp(0, 4), sp(4, 4), sp(8, 4), sp(12, 8), sp(20, 4)];
+    let run = |e: &mut Engine, ch: &[Vec<Row>; 5], spy: Option<&AtomicUsize>| {
+        let (hl, wh, w) = (e.fill_wants(), e.wants_full(), e.taps.unwrap());
+        Hooks::hint_next_ple(e, ch[1].clone());
+        e.fill_local(&ch[0]).unwrap();
+        assert!(e.ple.as_ref().unwrap().is_busy());
+        let p0 = e.plans.len();
+        Hooks::hint_next_ple(e, ch[2].clone());
+        e.fill_local(&ch[1]).unwrap();
+        assert!(e.ple.as_ref().unwrap().is_busy());
+        let t2 = e.step_taps_only(&ch[2]).unwrap();
+        assert!(!e.ple.as_ref().unwrap().is_busy());
+        let t2 = t2.into_host(e.runner.as_ref(), w).unwrap();
+        assert_eq!(e.plans.len(), p0);
+        let k = e.head_pref_key(&ch[3], &[7], hl, wh);
+        e.head_pref.insert(k, true);
+        if let Some(s) = spy {
+            s.store(0, Relaxed);
+        }
+        e.fill_local(&ch[3]).unwrap();
+        if let Some(s) = spy {
+            assert_eq!(s.load(Relaxed), 0);
+        }
+        let (id, tb) = e.step_taps_last(&ch[4]).unwrap();
+        if let Some(s) = spy {
+            assert!(s.load(Relaxed) > 0);
+        }
+        (t2, id, tb.into_host(e.runner.as_ref(), w).unwrap())
+    };
+    let ([[s0, s1], [c0, c1]], set, rec) = (loopback_links(), host_settings(), Recipe::default());
+    let (g1, p1, ch1) = (g.clone(), ple.clone(), ch.clone());
+    let t = std::thread::spawn(move || {
+        let (rec1, set1) = (Recipe::default(), host_settings());
+        let mut e = open_ready(g1, [s1, c1], (64, &rec1, &set1), (23, true));
+        e.set_own_rows(4);
+        e.set_split_rows(8);
+        e.set_ple(PleStore::open(p1).unwrap());
+        run(&mut e, &ch1, None)
+    });
+    let mut e0 = open_ready(g.clone(), [s0, c0], (64, &rec, &set), (23, true));
+    e0.set_own_rows(4);
+    e0.set_split_rows(8);
+    e0.set_ple(PleStore::open(ple.clone()).unwrap());
+    let (reads, pos_log) = (Arc::new(AtomicUsize::new(0)), PosLog::default());
+    let ins = &e0.graph.entries[e0.full].inputs;
+    let pos_port = ins.iter().position(|p| p.role == Role::Positions).unwrap();
+    let (spy, pl) = (reads.clone(), pos_log.clone());
+    wrap_runner(&mut e0, |r| Box::new(ReadSpy(r, spy, pos_port, pl)));
+    for (rows, last, kind) in [(&ch[0], &[3u32][..], 1u8), (&ch[3], &[7u32][..], 3)] {
+        for (picks, wants) in [(&[][..], e0.fill_wants()), (last, e0.wants_full())] {
+            let feed = |d| {
+                e0.build_sliced_feeds(rows, picks, Head::Full(None), wants, (false, d))
+                    .unwrap()
+                    .0
+            };
+            let (no, yes) = (feed(false), feed(true));
+            assert!(no.order.is_none() && yes.order.is_some() && yes.graph == kind);
+        }
+    }
+    let got = run(&mut e0, &ch, Some(&reads));
+    let want_pos: [&[u32]; 5] = [
+        &[0, 3, 1, 2],
+        &[4, 7, 5, 6],
+        &[8, 9, 10, 11],
+        &[12, 15, 13, 14, 16, 19, 17, 18],
+        &[20, 21, 22, 23],
+    ];
+    assert_eq!(*pos_log.lock().unwrap(), want_pos);
+    assert_eq!(got, t.join().unwrap());
+    let mut r = open_on(g, None, (64, &rec, &set), (23, false));
+    r.set_ple(PleStore::open(ple).unwrap());
+    let want = run(&mut r, &ch, None);
+    assert_eq!(got.1, want.1);
+    for (a, b) in [(&got.0, &want.0), (&got.2, &want.2)] {
+        assert!(a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5));
+    }
+}

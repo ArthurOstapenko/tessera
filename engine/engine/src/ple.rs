@@ -143,7 +143,7 @@ impl crate::Engine {
         entry: usize,
         ple_feeds: &[usize],
         wants: tessera_lower::Wants,
-        peek: bool,
+        (peek, discard_outputs): (bool, bool),
     ) {
         if self.ple.is_none() {
             return;
@@ -187,7 +187,7 @@ impl crate::Engine {
                         } else {
                             0
                         };
-                        if chunks > 0 && ranks::order_free(g, entry, wants) {
+                        if chunks > 0 && (discard_outputs || ranks::order_free(g, entry, wants)) {
                             ranks::zigzag_order(nf, chunks, dev.division().ranks(), page, zz_ratio)
                                 .map(|(_, inv)| inv)
                         } else {

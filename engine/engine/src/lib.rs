@@ -816,10 +816,12 @@ impl Engine {
         picks: &[u32],
         head: Head,
         wants: Wants,
-        peek: bool,
+        (peek, discard_outputs): (bool, bool),
         slices: usize,
         on_taps: Option<(usize, tessera_engine_hooks::TapCb<'_>)>,
     ) -> Result<tessera_run::SliceOut, Error> {
+        debug_assert!(!discard_outputs || on_taps.is_none());
+        let discard = discard_outputs && on_taps.is_none();
         self.require_synced()?;
         let checked = self.check_launch(rows, picks, &head);
         self.agree_prep(checked)?;
@@ -827,7 +829,7 @@ impl Engine {
         self.grow_solo_pool(rows)?;
         // A stateful verify leaves its state for `commit`.
         let peek = self.stateful && peek;
-        let built = self.build_sliced_feeds(rows, picks, head, wants, peek);
+        let built = self.build_sliced_feeds(rows, picks, head, wants, (peek, discard));
         let (mut s, filled) = self.agree_prep(built)?;
         self.verified = s.verified.take();
         let graph = match s.graph {
@@ -892,7 +894,7 @@ impl Engine {
                 return Err(e);
             }
         };
-        self.start_ple_hint(s.entry, &s.ple_feeds, wants, peek);
+        self.start_ple_hint(s.entry, &s.ple_feeds, wants, (peek, discard));
         let ran = match on_taps {
             Some((idx, cb)) => {
                 tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)
