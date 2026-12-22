@@ -579,14 +579,16 @@ impl DiskKv {
         }
         let (seed, page_bytes) = layout_seed(rank, ranks, page, meta)?;
         Some(
-            crate::tier::TieredStore::open(cfg, rank, ranks).map(|store| Self {
-                store,
-                base_seed: seed,
-                seed,
-                enabled: true,
-                page,
-                page_bytes,
-                scratch: Vec::new(),
+            crate::tier::TieredStore::open_sized(cfg, rank, ranks, Some(page_bytes)).map(|store| {
+                Self {
+                    store,
+                    base_seed: seed,
+                    seed,
+                    enabled: true,
+                    page,
+                    page_bytes,
+                    scratch: Vec::new(),
+                }
             }),
         )
     }
@@ -770,19 +772,22 @@ impl DiskKv {
             self.scratch.resize(need, 0);
         }
         let mut phys = Vec::with_capacity(batch);
+        let mut keys = Vec::with_capacity(batch);
         let mut done = 0usize;
         for chunk in pairs.chunks(batch) {
-            phys.clear();
-            let mut n = 0usize;
-            for &(p, key) in chunk {
-                let dst = &mut self.scratch[n * self.page_bytes..(n + 1) * self.page_bytes];
-                if !self.store.load(key, dst).map_err(&mut io_err)? {
-                    break;
-                }
-                phys.push(p);
-                n += 1;
-            }
+            keys.clear();
+            keys.extend(chunk.iter().map(|&(_, k)| k));
+            let n = self
+                .store
+                .load_many(
+                    &keys,
+                    &mut self.scratch[..chunk.len() * self.page_bytes],
+                    self.page_bytes,
+                )
+                .map_err(&mut io_err)?;
             if n > 0 {
+                phys.clear();
+                phys.extend(chunk[..n].iter().map(|&(p, _)| p));
                 write(&phys, self.page, &mut self.scratch[..n * self.page_bytes])?;
                 done += n;
             }
@@ -817,15 +822,17 @@ impl DiskKv {
             self.scratch.resize(need, 0);
         }
         let mut phys = Vec::with_capacity(batch);
+        let mut keys = Vec::with_capacity(batch);
         for chunk in todo.chunks(batch) {
             phys.clear();
             phys.extend(chunk.iter().map(|&(p, _)| p));
+            keys.clear();
+            keys.extend(chunk.iter().map(|&(_, k)| k));
             let slice = &mut self.scratch[..chunk.len() * self.page_bytes];
             read(&phys, self.page, slice)?;
-            for (i, &(_, key)) in chunk.iter().enumerate() {
-                let page_buf = &slice[i * self.page_bytes..(i + 1) * self.page_bytes];
-                self.store.save_seen(key, page_buf).map_err(&mut io_err)?;
-            }
+            self.store
+                .save_many(&keys, slice, self.page_bytes)
+                .map_err(&mut io_err)?;
         }
         Ok(())
     }

@@ -671,7 +671,15 @@ fn attach_mtp_kv(engine: &Engine, drafter: &mut MtpDrafter, cfg: &KvConfig) -> R
                 *bytes = (*bytes / 16).max(256 << 20);
             }
             Ram { bytes } => *bytes = (*bytes / 16).max(64 << 20),
-            Remote { .. } => {}
+            Remote { bytes, group, .. } => {
+                *bytes = (*bytes / 16).max(64 << 20);
+                if let Some(g) = group {
+                    g.name.push_str("-mtp");
+                    if let Some(cap) = &mut g.cap {
+                        *cap = (*cap / 16).max(*bytes);
+                    }
+                }
+            }
         }
     }
     drafter

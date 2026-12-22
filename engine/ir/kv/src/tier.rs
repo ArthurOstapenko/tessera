@@ -1,5 +1,6 @@
 //! Host-RAM and multi-tier page stores below the GPU pool.
 
+use crate::remote::RemoteStore;
 use crate::spec::{Keep, KvConfig, StoreKind, rank_dir};
 use crate::store::{LruClock, PageKey, PageStore, StoreStats};
 use std::collections::HashMap;
@@ -245,6 +246,10 @@ enum Backend {
         disk: PageStore,
         cache: Option<Box<SpareCache>>,
     },
+    Remote {
+        store: Box<RemoteStore>,
+        cache: Option<Box<SpareCache>>,
+    },
 }
 
 struct Tier {
@@ -257,6 +262,7 @@ impl Tier {
         match &self.backend {
             Backend::Ram(r) => r.has(key),
             Backend::Ssd { disk, .. } => disk.has(key),
+            Backend::Remote { store, .. } => store.has(key),
         }
     }
 
@@ -275,6 +281,18 @@ impl Tier {
                 }
                 Ok(hit)
             }
+            Backend::Remote { store, cache } => {
+                if let Some(c) = cache
+                    && c.load(key, dst)
+                {
+                    return Ok(true);
+                }
+                let hit = store.load(key, dst)?;
+                if hit && let Some(c) = cache {
+                    c.fill(key, dst);
+                }
+                Ok(hit)
+            }
         }
     }
 
@@ -288,6 +306,13 @@ impl Tier {
                 }
                 Ok(Vec::new())
             }
+            Backend::Remote { store, cache } => {
+                let saved = store.save(key, data)?;
+                if saved && let Some(c) = cache {
+                    c.fill(key, data);
+                }
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -295,6 +320,7 @@ impl Tier {
         match &self.backend {
             Backend::Ram(r) => r.stats(),
             Backend::Ssd { disk, .. } => disk.stats(),
+            Backend::Remote { store, .. } => store.stats(),
         }
     }
 }
@@ -309,6 +335,16 @@ pub struct TieredStore {
 impl TieredStore {
     /// Opens every tier in `cfg` for `rank`/`ranks`.
     pub fn open(cfg: &KvConfig, rank: u32, ranks: u32) -> io::Result<Self> {
+        Self::open_sized(cfg, rank, ranks, None)
+    }
+
+    /// Opens every tier with an optional fixed page size.
+    pub fn open_sized(
+        cfg: &KvConfig,
+        rank: u32,
+        ranks: u32,
+        page_bytes: Option<usize>,
+    ) -> io::Result<Self> {
         let mut tiers = Vec::with_capacity(cfg.tiers.len());
         for t in &cfg.tiers {
             let keep = cfg.tier_keep(t);
@@ -324,11 +360,24 @@ impl TieredStore {
                     let cache = t.spare_ram.map(|f| Box::new(SpareCache::new(*bytes, f)));
                     Backend::Ssd { disk, cache }
                 }
-                StoreKind::Remote { address, .. } => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("remote KV store {address} is not implemented yet"),
-                    ));
+                StoreKind::Remote {
+                    address,
+                    bytes,
+                    group,
+                } => {
+                    let store = RemoteStore::open(
+                        address,
+                        *bytes,
+                        group.as_ref(),
+                        rank,
+                        ranks,
+                        page_bytes,
+                    )?;
+                    let cache = t.spare_ram.map(|f| Box::new(SpareCache::new(*bytes, f)));
+                    Backend::Remote {
+                        store: Box::new(store),
+                        cache,
+                    }
                 }
             };
             tiers.push(Tier { keep, backend });
@@ -394,6 +443,51 @@ impl TieredStore {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Reads a batch of `stride`-byte pages from tiers.
+    pub fn load_many(
+        &mut self,
+        keys: &[PageKey],
+        dst: &mut [u8],
+        stride: usize,
+    ) -> io::Result<usize> {
+        if self.tiers.len() == 1
+            && let Backend::Remote { store, cache: None } = &mut self.tiers[0].backend
+        {
+            return store.load_many(keys, dst, stride);
+        }
+        let mut loaded = 0usize;
+        for (i, &key) in keys.iter().enumerate() {
+            let slice = &mut dst[i * stride..(i + 1) * stride];
+            if !self.load(key, slice)? {
+                break;
+            }
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Saves a batch of previously seen `stride`-byte pages.
+    pub fn save_many(&mut self, keys: &[PageKey], src: &[u8], stride: usize) -> io::Result<()> {
+        if self.tiers.len() == 1 {
+            let keep = self.tiers[0].keep;
+            let all_ok = keys.iter().all(|k| {
+                let hits = self.seen.get(k).copied().unwrap_or(1);
+                accepts(keep, hits, self.system_after)
+            });
+            if all_ok
+                && let Backend::Remote { store, cache: None } = &mut self.tiers[0].backend
+            {
+                let _ = store.save_many(keys, src, stride)?;
+                return Ok(());
+            }
+        }
+        for (i, &key) in keys.iter().enumerate() {
+            let slice = &src[i * stride..(i + 1) * stride];
+            self.save_seen(key, slice)?;
+        }
+        Ok(())
     }
 
     /// Saves `data` after recording one touch for `key`.
