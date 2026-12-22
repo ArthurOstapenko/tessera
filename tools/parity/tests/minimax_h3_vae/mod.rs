@@ -32,13 +32,9 @@ fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "minimax_h3_vae",
-    release,
-    parameters: 2_423_531_096,
     regions: &[(Layer, 36)],
-    stepper: None,
-    small: None,
     files: &[(include_str!("manifests/hf.json"), release)],
-    golden: None,
+    ..Spec::new(release, 2_423_531_096)
 };
 
 suite!("minimax_h3_vae", SPEC);

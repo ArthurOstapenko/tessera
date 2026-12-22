@@ -29,7 +29,6 @@ fn tiny() -> Config {
         kv_heads: 2,
         rotary: 8,
         rope_theta: 100.0,
-        eps: 1e-6,
         linear: Recurrent {
             key_heads: 2,
             value_heads: 4,
@@ -38,10 +37,8 @@ fn tiny() -> Config {
             window: 4,
         },
         layers: vec![Mixing::Linear, Mixing::Linear, Mixing::Linear, Mixing::Full],
-        tied: false,
         mrope_section: [2, 1, 1],
-        mrope_interleaved: true,
-        multimodal: false,
+        ..clef(SEQS as u64, 16)
     }
 }
 
@@ -84,13 +81,11 @@ const STEPPER: Stepper = Stepper {
 
 const SPEC: Spec = Spec {
     name: "qwen35",
-    release,
-    parameters: 26_895_998_464,
     regions: &[(Layer, 64), (Mlp, 64), (Model, 1), (Named, 48)],
     small: Some(|| program(&tessera_models::qwen35::small())),
     stepper: Some(STEPPER),
     files: &[(include_str!("manifests/hf.json"), release)],
-    golden: None,
+    ..Spec::new(release, 26_895_998_464)
 };
 
 suite!("qwen35", SPEC);

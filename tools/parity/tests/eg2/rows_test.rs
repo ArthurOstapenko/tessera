@@ -1,5 +1,5 @@
-use super::rotation_test::text;
 use tessera_bundle::names::{repo, resolve};
+use tessera_graph::PathSeg;
 use tessera_models::Rotated;
 use tessera_models::eg2::{Config, program};
 use tessera_parity::slices;
@@ -12,7 +12,10 @@ fn stacked_rows() {
     let slices = slices(include_str!("manifests/exlr8.json"));
     let claims = resolve(&g, &slices, &[&repo("eg2").unwrap()]).unwrap();
     let claim = |name: &str| {
-        let at = g.weights.iter().position(|w| text(&w.path) == name);
+        let at = g
+            .weights
+            .iter()
+            .position(|w| PathSeg::dotted(&w.path) == name);
         claims[at.unwrap()].clone()
     };
     let per = config.per_layer as usize;

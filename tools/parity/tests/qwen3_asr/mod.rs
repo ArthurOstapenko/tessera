@@ -14,13 +14,8 @@ mod audio {
 
     const SPEC: Spec = Spec {
         name: "qwen3_asr_audio",
-        release,
-        parameters: 317_477_504,
         regions: &[(Attention, 24), (Mlp, 24)],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
+        ..Spec::new(release, 317_477_504)
     };
 
     suite!("qwen3_asr_audio", SPEC);
@@ -35,13 +30,8 @@ mod text {
 
     const SPEC: Spec = Spec {
         name: "qwen3_asr_text",
-        release,
-        parameters: 1_720_574_976,
         regions: &[(Model, 1), (Layer, 28), (Attention, 28), (Mlp, 28)],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
+        ..Spec::new(release, 1_720_574_976)
     };
 
     suite!("qwen3_asr_text", SPEC);

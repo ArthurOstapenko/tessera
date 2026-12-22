@@ -11,13 +11,8 @@ fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "nemotron3_diarization",
-    release,
-    parameters: 98_701_704,
     regions: &[(Attention, 31), (Mlp, 31)],
-    stepper: None,
-    small: None,
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 98_701_704)
 };
 
 suite!("nemotron3_diarization", SPEC);

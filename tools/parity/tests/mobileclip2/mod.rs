@@ -14,13 +14,8 @@ fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "mobileclip2",
-    release,
-    parameters: PARAMETERS,
-    regions: &[],
     small: Some(small),
-    stepper: None,
-    files: &[],
-    golden: None,
+    ..Spec::new(release, PARAMETERS)
 };
 
 suite!("mobileclip2", SPEC);

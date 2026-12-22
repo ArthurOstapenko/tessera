@@ -12,13 +12,7 @@ fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "clef_head",
-    release,
-    parameters: 109_175_812,
-    regions: &[],
-    stepper: None,
-    small: None,
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 109_175_812)
 };
 
 suite!("clef_head", SPEC);

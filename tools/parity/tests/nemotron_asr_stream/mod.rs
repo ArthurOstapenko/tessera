@@ -14,13 +14,7 @@ fn base() -> Graph {
 
 const BASE: Spec = Spec {
     name: "nemotron_asr_stream_sub",
-    release: base,
-    parameters: 4_596_736,
-    regions: &[],
-    stepper: None,
-    small: None,
-    files: &[],
-    golden: None,
+    ..Spec::new(base, 4_596_736)
 };
 
 suite!("nemotron_asr_stream_sub", BASE);

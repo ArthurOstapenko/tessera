@@ -32,21 +32,18 @@ pub fn fused_mxfp8(g: &Graph, sizes: &[(DimName, u64)], rule: &str) -> (usize, V
 
 /// KDA gates fuse at given rows under BF16.
 pub fn kda_gates_lower(g: &Graph, ab_rows: &[u64], decay_rows: &[u64], ab: usize, decay: usize) {
-    for &r in ab_rows {
-        let sizes = [
-            (DimName::Seqs, 1),
-            (DimName::Rows, r),
-            (DimName::Context, 64),
-        ];
-        assert_eq!(fused(g, &sizes, "cuda_kda_ab"), (ab, vec![]));
-    }
-    for &r in decay_rows {
-        let sizes = [
-            (DimName::Seqs, 1),
-            (DimName::Rows, r),
-            (DimName::Context, 64),
-        ];
-        assert_eq!(fused(g, &sizes, "cuda_kda_decay"), (decay, vec![]));
+    for (rows, rule, want) in [
+        (ab_rows, "cuda_kda_ab", ab),
+        (decay_rows, "cuda_kda_decay", decay),
+    ] {
+        for &r in rows {
+            let sizes = [
+                (DimName::Seqs, 1),
+                (DimName::Rows, r),
+                (DimName::Context, 64),
+            ];
+            assert_eq!(fused(g, &sizes, rule), (want, vec![]));
+        }
     }
 }
 

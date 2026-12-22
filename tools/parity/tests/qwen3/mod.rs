@@ -4,16 +4,22 @@ tessera_automod::dir!("tests/qwen3", private);
 
 use tessera_models::decoder::{Config, program, stepper};
 use tessera_models::shared::Swiglu;
-use tessera_parity::{LOGITS, Spec, Stepper, decoder, suite};
+use tessera_parity::{LOGITS, Spec, Stepper, stepped, suite};
 use tessera_trace::Composite::{Attention, Layer, Mlp, Model};
 use tessera_trace::{Graph, Norm};
 
-decoder!(Norm, Swiglu, Config::qwen3_small(), Config::qwen3);
+stepped!(
+    program::<Norm, Swiglu>,
+    stepper::<Norm, Swiglu>,
+    Config::qwen3_small(),
+    Config::qwen3,
+    (8, 40_960),
+    1024,
+    DRIFT
+);
 
 const SPEC: Spec = Spec {
     name: "qwen3",
-    release,
-    parameters: 596_049_920,
     regions: &[(Attention, 28), (Mlp, 28), (Layer, 28), (Model, 1)],
     small: Some(small),
     stepper: Some(STEPPER),
@@ -22,6 +28,7 @@ const SPEC: Spec = Spec {
         (include_str!("manifests/gguf.json"), release),
     ],
     golden: Some(LOGITS),
+    ..Spec::new(release, 596_049_920)
 };
 
 suite!("qwen3", SPEC);

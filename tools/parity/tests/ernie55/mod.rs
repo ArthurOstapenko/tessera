@@ -6,29 +6,23 @@ use tessera_interp::Tensor as HostTensor;
 use tessera_models::Stack;
 use tessera_models::ernie55::{Config, Mixing, Moe, RotatedMoe, hca_rope_tables, program, stepper};
 use tessera_models::kimi_k31::Index;
-use tessera_parity::{Spec, Stepper, interpreted, suite};
+use tessera_parity::{Spec, Stepper, interpreted, stepped, suite};
 use tessera_testkit::{cosine_f32, max_abs_diff};
 use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe as MoeRegion, Named};
 use tessera_trace::{Graph, PathSeg};
 
-fn small() -> Graph {
-    program::<RotatedMoe>(&Config::ernie55_small())
-}
-
-pub fn release() -> Graph {
-    program::<RotatedMoe>(&Config::ernie55_flash(2, 256))
-}
-
-const STEPPER: Stepper = Stepper {
-    small: || stepper::<RotatedMoe>(&Config::ernie55_small()),
-    release: || stepper::<RotatedMoe>(&Config::ernie55_flash(1, 256)),
-    drift: tessera_parity::MLA_DRIFT,
-};
+stepped!(
+    program::<RotatedMoe>,
+    stepper::<RotatedMoe>,
+    Config::ernie55_small(),
+    Config::ernie55_flash,
+    (2, 256),
+    256,
+    MLA_DRIFT
+);
 
 const SPEC: Spec = Spec {
     name: "ernie55",
-    release,
-    parameters: 279_855_957_471,
     regions: &[
         (Attention, 43),
         (Mlp, 1),
@@ -39,8 +33,7 @@ const SPEC: Spec = Spec {
     ],
     stepper: Some(STEPPER),
     small: Some(small),
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 279_855_957_471)
 };
 
 suite!("ernie55", SPEC);
@@ -65,13 +58,8 @@ fn tiny_cfg() -> Config {
     c.stack = Stack::sized([16, 16, 2, 2, 16, 16], 1, 6);
     (c.dense_ffn, c.shared_ffn, c.routed_hidden, c.experts) = (16, 16, 16, 4);
     (c.top_k, c.hca_nope, c.rope, c.q_latent) = (2, 8, 8, 8);
-    (
-        c.o_groups,
-        c.o_rank,
-        c.vha_rank,
-        c.compress_ratio,
-        c.sliding_window,
-    ) = (2, 8, 2, 2, 2);
+    (c.o_groups, c.o_rank, c.vha_rank) = (2, 8, 2);
+    (c.compress_ratio, c.sliding_window) = (2, 2);
     (c.mla_heads, c.mla_q_latent, c.mla_latent) = (2, 8, 8);
     (c.mla_nope, c.mla_v_dim, c.hc_mult, c.hc_eps, c.eps) = (8, 8, 2, 0.01, 0.1);
     c.index = Some(Index {
@@ -98,15 +86,7 @@ fn check_baidu_golden() -> (f32, f32) {
                     .iter()
                     .map(|d| d.poly(&g.dims).unwrap().eval(&|_| None).unwrap() as usize)
                     .collect();
-            let key: String = w
-                .path
-                .iter()
-                .map(|s| match s {
-                    PathSeg::Field(f) => f.to_string(),
-                    PathSeg::Index(i) => i.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(".");
+            let key = PathSeg::dotted(&w.path);
             let data = match key.as_str() {
                 "hca_cos" => cos.clone(),
                 "hca_sin" => sin.clone(),

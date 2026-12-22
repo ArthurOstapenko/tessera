@@ -67,30 +67,18 @@ pub fn check_col_scale(cases: &[(usize, usize, bool, bool)]) {
         }
         for &(m, k, bf, exp) in cases {
             let n = 256usize;
+            let act = if bf { BF16_FORM } else { F32_FORM };
             let rec = Recipe {
-                pins: Pins::default().pin("w", form).activations(if bf {
-                    BF16_FORM
-                } else {
-                    F32_FORM
-                }),
+                pins: Pins::default().pin("w", form).activations(act),
                 compute: if bf { Compute::Bf16 } else { Compute::Exact },
                 ..Recipe::default()
             };
             let dev = Device::guess(&set).with(&rec);
-            let pf = lower(
-                &graph(k as u64, n as u64, exp, false),
-                0,
-                &[(Rows, m as u64)],
-                &dev,
-            )
-            .unwrap();
-            let pr = lower(
-                &graph(k as u64, n as u64, exp, true),
-                0,
-                &[(Rows, m as u64)],
-                &dev,
-            )
-            .unwrap();
+            let plan = |keep| {
+                let g = graph(k as u64, n as u64, exp, keep);
+                lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap()
+            };
+            let (pf, pr) = (plan(false), plan(true));
             assert!(
                 pf.steps.iter().any(|s| s.kernel.name().contains("trellis"))
                     && !pf.steps.iter().any(|s| s.kernel.name().starts_with("map"))

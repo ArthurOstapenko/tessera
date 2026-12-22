@@ -4,28 +4,22 @@ mod runner_test;
 
 use tessera_models::drama3::{Config, program, stepper};
 use tessera_models::shared::PlainExperts;
-use tessera_parity::{DRIFT, Spec, Stepper, suite};
+use tessera_parity::{Spec, Stepper, stepped, suite};
 use tessera_trace::Composite::{Attention, Layer, Model, Moe, Named};
 use tessera_trace::Graph;
 
-fn small() -> Graph {
-    program::<PlainExperts>(&Config::small())
-}
-
-pub fn release() -> Graph {
-    program::<PlainExperts>(&Config::drama3(1, 1024))
-}
-
-const STEPPER: Stepper = Stepper {
-    small: || stepper::<PlainExperts>(&Config::small()),
-    release: || stepper::<PlainExperts>(&Config::drama3(1, 1024)),
-    drift: DRIFT,
-};
+stepped!(
+    program::<PlainExperts>,
+    stepper::<PlainExperts>,
+    Config::small(),
+    Config::drama3,
+    (1, 1024),
+    1024,
+    DRIFT
+);
 
 const SPEC: Spec = Spec {
     name: "drama3",
-    release,
-    parameters: 34_676_863_616,
     regions: &[
         (Attention, 10),
         (Moe, 40),
@@ -35,8 +29,7 @@ const SPEC: Spec = Spec {
     ],
     stepper: Some(STEPPER),
     small: Some(small),
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 34_676_863_616)
 };
 
 suite!("drama3", SPEC);

@@ -1,6 +1,8 @@
 //! End-to-end bounded KV engine, compaction, and batch tests.
 
-pub use crate::bounded_guards::{bounded_check_presets, bounded_check_rewrite_guards};
+pub use crate::bounded_guards::{
+    bounded_check_presets, bounded_check_qsa_prune, bounded_check_rewrite_guards,
+};
 use tessera_engine::testing::{host_settings, row};
 use tessera_engine::{
     Allowed, Batch, BoundedKvConfig, BoundedKvMode, Compute, Engine, Event, Fair, Graph, Launch,
@@ -293,4 +295,72 @@ pub fn bounded_check_mla_plan(g: &Graph, want: (usize, usize, usize, Pairs)) {
         let r = l.rope.expect("mla rope spec");
         assert_eq!((r.offset, r.width, r.turned, r.pairs), want);
     }
+}
+
+fn check_reupload_logits(fast: &mut Engine, full: &mut Engine, rows: &[Row], tag: &str) {
+    // Switching full's plan id forces a full SlotBias re-upload.
+    full.warm_minimal(if rows.len() == 1 { 2 } else { 1 }, false)
+        .unwrap();
+    assert_logits_exact(fast, full, rows, tag);
+}
+
+/// Steps match a full `SlotBias` re-upload bit for bit.
+pub fn bounded_bias_reupload(m: Setup) {
+    let mut cfg = frame(BoundedKvMode::Merge);
+    cfg.bias_scale = 1.0;
+    let mut fast = open_w(&m, &host_settings(), Some(cfg));
+    let mut full = open_w(&m, &host_settings(), Some(cfg));
+
+    // Prefill slot 0 past first compaction, then slot 1.
+    let p0: Vec<Row> = (0..260u32)
+        .map(|i| row(0, ((i * 7 + 3) % 60) + 1, i))
+        .collect();
+    let p1: Vec<Row> = (0..260u32)
+        .map(|i| row(1, ((i * 11 + 5) % 60) + 1, i))
+        .collect();
+    check_reupload_logits(&mut fast, &mut full, &p0, "prefill0");
+    check_reupload_logits(&mut fast, &mut full, &p1, "prefill1");
+    assert_eq!(fast.bounded_stats(0).unwrap().compactions, 1);
+    assert_eq!(fast.bounded_stats(1).unwrap().compactions, 1);
+
+    // Steady-state single-slot decodes across compaction boundary on slot 0.
+    for t in 260..330u32 {
+        check_reupload_logits(&mut fast, &mut full, &[row(0, (t % 60) + 1, t)], "dec0");
+    }
+    assert!(fast.bounded_stats(0).unwrap().compactions >= 2);
+    for t in 260..270u32 {
+        check_reupload_logits(&mut fast, &mut full, &[row(1, (t % 60) + 1, t)], "dec1");
+    }
+
+    // Batched shape switch (Rows=2) then back to Rows=1.
+    check_reupload_logits(
+        &mut fast,
+        &mut full,
+        &[row(0, 12, 330), row(1, 13, 270)],
+        "batch2",
+    );
+    check_reupload_logits(&mut fast, &mut full, &[row(0, 14, 331)], "back1");
+
+    // Reset slot 0 and rewind slot 1 across compaction.
+    fast.reset_slot(0);
+    full.reset_slot(0);
+    check_reupload_logits(&mut fast, &mut full, &p0[..20], "after_reset0");
+    assert!(fast.rewind_bounded(1, 32) && full.rewind_bounded(1, 32));
+    let cont1: Vec<Row> = (32..270u32)
+        .map(|i| row(1, ((i * 5 + 9) % 60) + 1, i))
+        .collect();
+    check_reupload_logits(&mut fast, &mut full, &cont1, "after_rewind1");
+    check_reupload_logits(&mut fast, &mut full, &[row(1, 21, 270)], "post_rewind_dec1");
+}
+
+/// Two engines give bit-equal logits for `rows`.
+pub fn assert_logits_exact(a: &mut Engine, b: &mut Engine, rows: &[Row], tag: &str) {
+    let (got, vg) = a.last_logits(rows).unwrap();
+    let (want, vw) = b.last_logits(rows).unwrap();
+    assert_eq!(vg, vw, "{tag}: vocab");
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "{tag}: logits bit-exact"
+    );
 }

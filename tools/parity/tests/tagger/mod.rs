@@ -22,13 +22,8 @@ fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "tagger",
-    release,
-    parameters: 1_570_514,
-    regions: &[],
-    stepper: None,
     small: Some(small),
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 1_570_514)
 };
 
 suite!("tagger", SPEC);

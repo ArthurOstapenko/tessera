@@ -55,30 +55,18 @@ fn stage(name: &str, calibrated: bool) -> Scratch {
     let (head, scales, codes) = nvfp4_parts(&vals);
     let up = "backbone.layers.0.mixer.up_proj";
     let ws = format!("{up}.weight_scale");
+    let bf = |name: &str, shape: Vec<usize>, v: f32| {
+        let raw = bf16_bytes(&vec![v; shape.iter().product()]);
+        (name.to_string(), "BF16", shape, raw)
+    };
     let mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = vec![
-        (
-            "backbone.embeddings.weight".into(),
-            "BF16",
-            vec![v, h],
-            bf16_bytes(&vec![0.02; v * h]),
-        ),
-        (
-            "backbone.norm_f.weight".into(),
-            "BF16",
-            vec![h],
-            bf16_bytes(&vec![1.0; h]),
-        ),
-        (
-            "backbone.layers.0.norm.weight".into(),
-            "BF16",
-            vec![h],
-            bf16_bytes(&vec![1.0; h]),
-        ),
-        (
-            "backbone.layers.0.mixer.down_proj.weight".into(),
-            "BF16",
+        bf("backbone.embeddings.weight", vec![v, h], 0.02),
+        bf("backbone.norm_f.weight", vec![h], 1.0),
+        bf("backbone.layers.0.norm.weight", vec![h], 1.0),
+        bf(
+            "backbone.layers.0.mixer.down_proj.weight",
             vec![h, ffn],
-            bf16_bytes(&vec![0.02; h * ffn]),
+            0.02,
         ),
         (format!("{up}.weight"), "U8", vec![ffn, h / 2], codes),
         (ws, "F8_E4M3", vec![ffn, h / 16], scales),

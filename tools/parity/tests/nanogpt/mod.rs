@@ -19,12 +19,7 @@ pub fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "nanogpt",
-    release,
-    parameters: 1768,
     regions: &[(Attention, 2), (Mlp, 2)],
-    stepper: None,
-    small: None,
-    files: &[],
     golden: Some(Golden {
         record: Some(golden::read),
         form: F32_FORM,
@@ -39,6 +34,7 @@ const SPEC: Spec = Spec {
         }],
         anywhere: true,
     }),
+    ..Spec::new(release, 1768)
 };
 
 suite!("nanogpt", SPEC);

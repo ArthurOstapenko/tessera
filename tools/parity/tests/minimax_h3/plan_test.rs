@@ -15,6 +15,12 @@ fn floats(v: &Value) -> Vec<f32> {
         .collect()
 }
 
+/// A JSON array of counts.
+pub(super) fn usizes(v: &Value) -> Vec<usize> {
+    let all = v.as_array().unwrap().iter();
+    all.map(|n| n.as_u64().unwrap() as usize).collect()
+}
+
 fn near(got: &[f32], want: &[f32], tol: f32) {
     assert_eq!(got.len(), want.len());
     let worst = got
@@ -43,12 +49,7 @@ fn canvas_and_clips() {
         );
     }
     for c in g["clips"].as_array().unwrap() {
-        let n: Vec<usize> = c
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as usize)
-            .collect();
+        let n = usizes(c);
         let clip = Clip::new(n[0], [17, 5], [768, 1344], 16);
         assert_eq!(
             (clip.frames, clip.latent[0], clip.audio),
@@ -128,12 +129,7 @@ fn schedules_match() {
 #[test]
 fn patches_match() {
     let p = &gold()["patchify"];
-    let shape: Vec<usize> = p["shape"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_u64().unwrap() as usize)
-        .collect();
+    let shape = usizes(&p["shape"]);
     let want: Vec<f32> = (0..shape.iter().product::<usize>())
         .map(|i| i as f32)
         .collect();

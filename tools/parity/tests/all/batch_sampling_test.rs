@@ -7,6 +7,7 @@ use tessera_engine::{
     Sampling, Site, Steps, Weight,
 };
 use tessera_graph::{DimExpr, DimName, Graph, Shape};
+use tessera_interp::Tensor;
 use tessera_lower::Knobs;
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_models::decoder::{Config, stepper};
@@ -62,6 +63,13 @@ fn rename_dim(g: &mut Graph, from: DimName, to: DimName) {
     }
 }
 
+/// Drops every `Role::Logits` output.
+fn strip(g: &mut Graph) {
+    for entry in &mut g.entries {
+        entry.outputs.retain(|o| o.role != Role::Logits);
+    }
+}
+
 fn apply_knobs(engine: &mut Engine, knobs: &[&str]) {
     if !knobs.is_empty() {
         let mut set = Knobs::default();
@@ -73,22 +81,19 @@ fn apply_knobs(engine: &mut Engine, knobs: &[&str]) {
 }
 
 fn open_with(steps: Steps, knobs: &[&str], tied: bool, vocab: u64, strip_logits: bool) -> Engine {
-    let mut cfg = Config::toy(2, 32);
-    cfg.stack.vocab = vocab;
-    cfg.stack.steps = steps;
-    let mut g = stepper::<Norm, Swiglu>(&cfg);
-    if strip_logits {
-        for entry in &mut g.entries {
-            entry.outputs.retain(|o| o.role != Role::Logits);
-        }
-    }
-    let mut w = weights(&g, &mut Noise(41));
-    if tied {
-        zero_last(&mut w);
-    }
-    let mut engine = open_target(&g, &w, 32, &host_settings());
-    apply_knobs(&mut engine, knobs);
-    engine
+    open_recipe(
+        steps,
+        knobs,
+        vocab,
+        strip_logits,
+        Pins::default(),
+        false,
+        |w| {
+            if tied {
+                zero_last(w);
+            }
+        },
+    )
 }
 
 fn open_inkling2(steps: Steps, knobs: &[&str], strip_logits: bool) -> Engine {
@@ -96,9 +101,7 @@ fn open_inkling2(steps: Steps, knobs: &[&str], strip_logits: bool) -> Engine {
     cfg.stack.steps = steps;
     let mut g = inkling2::stepper::<Plain>(&cfg);
     if strip_logits {
-        for entry in &mut g.entries {
-            entry.outputs.retain(|o| o.role != Role::Logits);
-        }
+        strip(&mut g);
     }
     tessera_graph::verify(&g).unwrap();
     let w = weights(&g, &mut Noise(41));
@@ -113,9 +116,7 @@ fn open_renamed_31_stripped(steps: Steps, knobs: &[&str]) -> Engine {
     cfg.stack.steps = steps;
     let mut g = stepper::<Norm, Swiglu>(&cfg);
     rename_dim(&mut g, DimName::Vocab, DimName::named("OutputClasses"));
-    for entry in &mut g.entries {
-        entry.outputs.retain(|o| o.role != Role::Logits);
-    }
+    strip(&mut g);
     assert!(g.dims.iter().all(|d| d.name != DimName::Vocab));
     tessera_graph::verify(&g).unwrap();
     let w = weights(&g, &mut Noise(41));
@@ -231,29 +232,13 @@ fn edit_overflow_owner_parity() {
     batch_edit_overflow_parity(&open, 32);
 }
 
-fn open_mutated(
-    steps: Steps,
-    knobs: &[&str],
-    mutate: impl FnOnce(&mut [tessera_interp::Tensor]),
-) -> Engine {
-    let mut cfg = Config::toy(2, 32);
-    cfg.stack.vocab = 32;
-    cfg.stack.steps = steps;
-    let g = stepper::<Norm, Swiglu>(&cfg);
-    let mut w = weights(&g, &mut Noise(41));
-    mutate(&mut w);
-    let mut engine = open_target(&g, &w, 32, &host_settings());
-    apply_knobs(&mut engine, knobs);
-    engine
-}
-
 #[test]
 fn scaled_inf_owner_parity() {
     batch_scaled_inf_parity(&|s, k| {
-        open_mutated(s, k, |w| {
+        open_recipe(s, k, 32, false, Pins::default(), false, |w| {
             let last = w.last_mut().unwrap();
             let scaled: Vec<f32> = last.floats().unwrap().iter().map(|&v| v * 1e33).collect();
-            *last = tessera_interp::Tensor::f32(last.shape.clone(), scaled);
+            *last = Tensor::f32(last.shape.clone(), scaled);
         })
     });
 }
@@ -261,11 +246,8 @@ fn scaled_inf_owner_parity() {
 #[test]
 fn raw_inf_owner_parity() {
     batch_raw_inf_parity(&|s, k| {
-        open_mutated(s, k, |w| {
-            let mut vals = w[0].floats().unwrap().to_vec();
-            let hidden = w[0].shape[1];
-            vals[8 * hidden] = -f32::INFINITY;
-            w[0] = tessera_interp::Tensor::f32(w[0].shape.clone(), vals);
+        open_recipe(s, k, 32, false, Pins::default(), false, |w| {
+            poison_token8(w, -f32::INFINITY)
         })
     });
 }
@@ -273,69 +255,42 @@ fn raw_inf_owner_parity() {
 #[test]
 fn all_nan_sentinel_parity() {
     batch_all_nan_parity(
-        &|s, k| {
-            open_mutated(s, k, |w| {
-                let last = w.last_mut().unwrap();
-                *last = tessera_interp::Tensor::f32(last.shape.clone(), vec![f32::NAN; last.len()]);
-            })
-        },
+        &|s, k| open_recipe(s, k, 32, false, Pins::default(), false, nan_last),
         32,
     );
-}
-
-fn open_bounded_mutated(
-    steps: Steps,
-    knobs: &[&str],
-    mutate: impl FnOnce(&mut [tessera_interp::Tensor]),
-) -> Engine {
-    let mut cfg = Config::toy(2, 512);
-    cfg.stack.vocab = 32;
-    cfg.stack.steps = steps;
-    let g = stepper::<Norm, Swiglu>(&cfg);
-    let mut w = weights(&g, &mut Noise(41));
-    mutate(&mut w);
-    let stored: Vec<Weight> = w.into_iter().map(Weight::Floats).collect();
-    let cfg_b = frame(BoundedKvMode::Streaming);
-    let mut engine =
-        Engine::open_bounded(g, 512, &Recipe::default(), &host_settings(), cfg_b).unwrap();
-    engine.load(&stored).unwrap();
-    apply_knobs(&mut engine, knobs);
-    engine
 }
 
 #[test]
 fn bounded_inf_owner_parity() {
     batch_bounded_inf_parity(
         &|s, k| {
-            open_bounded_mutated(s, k, |w| {
-                let mut vals = w[0].floats().unwrap().to_vec();
-                let hidden = w[0].shape[1];
-                vals[8 * hidden] = -f32::INFINITY;
-                w[0] = tessera_interp::Tensor::f32(w[0].shape.clone(), vals);
+            open_recipe(s, k, 32, false, Pins::default(), true, |w| {
+                poison_token8(w, -f32::INFINITY)
             })
         },
-        &|s, k| {
-            open_bounded_mutated(s, k, |w| {
-                let last = w.last_mut().unwrap();
-                *last = tessera_interp::Tensor::f32(last.shape.clone(), vec![f32::NAN; last.len()]);
-            })
-        },
+        &|s, k| open_recipe(s, k, 32, false, Pins::default(), true, nan_last),
         32,
     );
 }
 
+/// A toy stepper over 32 rows, or a bounded frame.
 fn open_recipe(
     steps: Steps,
     knobs: &[&str],
+    vocab: u64,
+    strip_logits: bool,
     pins: Pins,
     bounded: bool,
-    mutate: impl FnOnce(&mut [tessera_interp::Tensor]),
+    mutate: impl FnOnce(&mut [Tensor]),
 ) -> Engine {
     let ctx = if bounded { 512 } else { 32 };
     let mut cfg = Config::toy(2, ctx);
-    cfg.stack.vocab = 32;
+    cfg.stack.vocab = vocab;
     cfg.stack.steps = steps;
-    let g = stepper::<Norm, Swiglu>(&cfg);
+    let mut g = stepper::<Norm, Swiglu>(&cfg);
+    if strip_logits {
+        strip(&mut g);
+    }
     let mut w = weights(&g, &mut Noise(41));
     mutate(&mut w);
     let recipe = Recipe {
@@ -355,6 +310,20 @@ fn open_recipe(
     engine
 }
 
+/// Sets one hidden value of token 8's embedding to `v`.
+fn poison_token8(w: &mut [Tensor], v: f32) {
+    let mut vals = w[0].floats().unwrap().to_vec();
+    let hidden = w[0].shape[1];
+    vals[8 * hidden] = v;
+    w[0] = Tensor::f32(w[0].shape.clone(), vals);
+}
+
+/// Fills the last weight with `NaN`.
+fn nan_last(w: &mut [Tensor]) {
+    let last = w.last_mut().unwrap();
+    *last = Tensor::f32(last.shape.clone(), vec![f32::NAN; last.len()]);
+}
+
 #[test]
 fn bf16_logits_owner_parity() {
     for pins in [
@@ -362,8 +331,8 @@ fn bf16_logits_owner_parity() {
         Pins::default().outputs(BF16_FORM),
     ] {
         batch_form_owner_parity(
-            &|s, k| open_recipe(s, k, pins.clone(), false, |_| {}),
-            Some(&|s, k| open_recipe(s, k, pins.clone(), true, |_| {})),
+            &|s, k| open_recipe(s, k, 32, false, pins.clone(), false, |_| {}),
+            Some(&|s, k| open_recipe(s, k, 32, false, pins.clone(), true, |_| {})),
             false,
         );
     }
@@ -373,11 +342,8 @@ fn bf16_logits_owner_parity() {
 fn fp8_logits_owner_parity() {
     let pins = Pins::default().site(Site::Logits, FP8_FORM);
     batch_fp8_nan_parity(&|s, k| {
-        open_recipe(s, k, pins.clone(), false, |w| {
-            let mut vals = w[0].floats().unwrap().to_vec();
-            let hidden = w[0].shape[1];
-            vals[8 * hidden] = f32::NAN;
-            w[0] = tessera_interp::Tensor::f32(w[0].shape.clone(), vals);
+        open_recipe(s, k, 32, false, pins.clone(), false, |w| {
+            poison_token8(w, f32::NAN)
         })
     });
 }
@@ -386,7 +352,7 @@ fn fp8_logits_owner_parity() {
 fn bf16_act_f32_fast() {
     let pins = Pins::default().activations(BF16_FORM);
     batch_form_owner_parity(
-        &|s, k| open_recipe(s, k, pins.clone(), false, |_| {}),
+        &|s, k| open_recipe(s, k, 32, false, pins.clone(), false, |_| {}),
         None,
         true,
     );

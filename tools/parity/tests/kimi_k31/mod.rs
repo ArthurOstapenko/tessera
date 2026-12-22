@@ -4,17 +4,19 @@ mod composite_test;
 mod extra_test;
 
 use tessera_models::kimi_k31::{Config, RotatedMoe, program, stepper};
-use tessera_parity::{Spec, Stepper, source, suite};
+use tessera_parity::{Spec, Stepper, source, stepped, suite};
 use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe, Named};
 use tessera_trace::Graph;
 
-fn small() -> Graph {
-    program::<RotatedMoe>(&Config::kimi_k31_small())
-}
-
-pub fn release() -> Graph {
-    program::<RotatedMoe>(&Config::kimi_k31(4, 1024))
-}
+stepped!(
+    program::<RotatedMoe>,
+    stepper::<RotatedMoe>,
+    Config::kimi_k31_small(),
+    Config::kimi_k31,
+    (4, 1024),
+    1024,
+    MLA_DRIFT
+);
 
 /// The small step graph with an uncapped SiTU up.
 fn plain() -> Graph {
@@ -25,16 +27,8 @@ fn plain() -> Graph {
 
 source!("kimi_k31_plain", plain);
 
-const STEPPER: Stepper = Stepper {
-    small: || stepper::<RotatedMoe>(&Config::kimi_k31_small()),
-    release: || stepper::<RotatedMoe>(&Config::kimi_k31(1, 1024)),
-    drift: tessera_parity::MLA_DRIFT,
-};
-
 const SPEC: Spec = Spec {
     name: "kimi_k31",
-    release,
-    parameters: 2_781_309_663_840,
     regions: &[
         (Attention, 93),
         (Mlp, 1),
@@ -45,8 +39,7 @@ const SPEC: Spec = Spec {
     ],
     stepper: Some(STEPPER),
     small: Some(small),
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 2_781_309_663_840)
 };
 
 suite!("kimi_k31", SPEC);

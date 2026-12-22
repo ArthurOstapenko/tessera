@@ -118,23 +118,14 @@ fn spec(vocab: u64, hidden: u64) -> dflash::TargetSpec {
 }
 
 #[test]
-fn dspark_tp4_parity_toy() {
-    dspark_tp_parity(
-        "toy",
-        &dspark_cfg(&spec(4096, 64), (8, 4, 8, 128), 16),
-        4,
-        101,
-    );
-}
-
-#[test]
-fn dspark_tp4_ergo_heads() {
-    dspark_tp_parity(
-        "ergo",
-        &dspark_cfg(&spec(262_144, 128), (64, 8, 16, 256), 256),
-        4,
-        103,
-    );
+fn dspark_tp4_parity() {
+    let cases = [
+        ("toy", spec(4096, 64), (8, 4, 8, 128), 16, 101),
+        ("ergo", spec(262_144, 128), (64, 8, 16, 256), 256, 103),
+    ];
+    for (label, target, heads, rank, seed) in cases {
+        dspark_tp_parity(label, &dspark_cfg(&target, heads, rank), 4, seed);
+    }
 }
 
 #[test]
