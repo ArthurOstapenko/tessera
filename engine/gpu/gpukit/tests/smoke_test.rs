@@ -88,6 +88,33 @@ fn dynamic_shared() {
 
 #[cfg(feature = "cuda")]
 #[test]
+fn static_and_dynamic_shared() {
+    use tessera_gpukit::cuda::{BufferPool, Context, ContextConfig, KernelArgs};
+    use tessera_gpukit::launch::Launch;
+
+    let ctx = match Context::new(ContextConfig::default()) {
+        Ok(ctx) => ctx,
+        Err(e) => return eprintln!("skipping cuda static_and_dynamic_shared: {e}"),
+    };
+    let kernel = ctx
+        .compile_kernel(SMOKE_CU, "static_shared")
+        .expect("compile static_shared");
+    let shared = 24_640u32;
+    let mut pool = BufferPool::new();
+    let out = pool.allocate(&ctx, 4).expect("alloc out");
+    let mut args = KernelArgs::new();
+    args.device_ptr(out.device_ptr()).u32(shared / 4 - 1);
+    ctx.launch(&kernel, (1, 1, 1), (128, 1, 1), shared, &mut args)
+        .expect("launch static_shared");
+    ctx.synchronize().expect("synchronize");
+    let mut got = [0.0f32];
+    out.read_f32(&mut got).expect("download out");
+    assert_eq!(got[0], 43.0);
+    pool.release(out);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
 fn multi_lane_graph() {
     use tessera_gpukit::cuda::{BufferPool, Context, ContextConfig, KernelArgs, launch_1d};
 

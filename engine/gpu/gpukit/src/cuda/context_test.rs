@@ -355,3 +355,12 @@ fn host_numa_lifecycle() {
     assert_eq!(fresh.retired_count(), 1);
     assert_eq!(fresh.take_retired_hosts(), vec![0x1234]);
 }
+
+#[test]
+fn opt_in_counts_static() {
+    use crate::api::needs_opt_in;
+    assert!(!needs_opt_in(0, 49_152));
+    assert!(needs_opt_in(0, 49_153));
+    assert!(needs_opt_in(27_056, 24_640));
+    assert!(!needs_opt_in(27_056, 22_096));
+}

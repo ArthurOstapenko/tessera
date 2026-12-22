@@ -794,7 +794,12 @@ impl<A: Api> Context<A> {
         if shared <= kernel.shared.load(Ordering::Relaxed) {
             return Ok(());
         }
-        api.allow_shared(kernel.raw, shared)?;
+        let opt_in = api
+            .stats(kernel.raw)
+            .is_none_or(|s| needs_opt_in(s.shared_bytes, shared));
+        if opt_in {
+            api.allow_shared(kernel.raw, shared)?;
+        }
         kernel.shared.store(shared, Ordering::Relaxed);
         Ok(())
     }
@@ -916,13 +921,18 @@ impl<A: Api> Module<A> {
             _module: Arc::clone(self),
             raw,
             name: Arc::from(name),
-            shared: Arc::new(AtomicU32::new(DEFAULT_SHARED)),
+            shared: Arc::new(AtomicU32::new(0)),
         })
     }
 }
 
 /// Dynamic shared memory available before opt-in.
 const DEFAULT_SHARED: u32 = 48 * 1024;
+
+/// Whether static plus dynamic shared memory needs the opt-in call.
+pub(crate) fn needs_opt_in(static_bytes: u32, dynamic_bytes: u32) -> bool {
+    static_bytes.saturating_add(dynamic_bytes) > DEFAULT_SHARED
+}
 
 // Thread-safe for the same reason as `Inner`.
 unsafe impl<A: Api> Send for Module<A> {}
