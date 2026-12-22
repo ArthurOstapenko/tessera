@@ -106,7 +106,7 @@ fn negative_zero_gate() {
         check(&settings, &s, Compute::Exact, &sc, 0);
     }
 }
-/// A bf16 bias add rounds a near tie down.
+/// A bias add that only feeds top-k stays f32.
 #[test]
 fn bf16_bias_tie() {
     for settings in live() {
@@ -119,7 +119,7 @@ fn bf16_bias_tie() {
             let dev = device(&settings, true, Compute::Exact);
             let plan = lower(&route(&s), 0, &[(Rows, 1)], &dev).unwrap();
             let ins = [tensor(true, vec![1, w], &sc), tensor(true, vec![w], &bv)];
-            assert_eq!(exec(plan, &[], &ins, &settings)[1].indices().unwrap(), &[0]);
+            assert_eq!(exec(plan, &[], &ins, &settings)[1].indices().unwrap(), &[1]);
         }
     }
 }
