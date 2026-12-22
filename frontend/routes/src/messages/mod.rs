@@ -460,13 +460,22 @@ struct Started {
 }
 
 /// Starts one Anthropic `/v1/messages` generation.
-fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
-    let mut input: Input = serde_json::from_slice(body).map_err(|e| Fail::bad(e.to_string()))?;
-    if let Some(name) = &input.model
-        && *name != model.info.name
+fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fail> {
+    let mut input: Input =
+        serde_json::from_slice(&request.body).map_err(|e| Fail::bad(e.to_string()))?;
+    let query = request
+        .unique_query_param("model")
+        .map_err(|_| Fail::bad("conflicting `model` query parameters"))?;
+    if let (Some(q), Some(b)) = (&query, &input.model)
+        && q != b
     {
-        return Err(Fail::missing(format!("model `{name}` does not exist")));
+        return Err(Fail::bad("query and body `model` parameters disagree"));
     }
+    let echoed = match input.model.as_deref().or(query.as_deref()) {
+        Some(name) if model.accepts_llm(name) => name.to_string(),
+        Some(name) => return Err(Fail::missing(format!("model `{name}` does not exist"))),
+        None => model.info.name.clone(),
+    };
     if input.max_tokens == 0 {
         return Err(Fail::bad("max_tokens must be at least 1"));
     }
@@ -593,7 +602,7 @@ fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
     meter.admit();
     Ok(Started {
         id,
-        model: model.info.name.clone(),
+        model: echoed,
         input_tokens,
         stream: input.stream,
         parser,
@@ -944,7 +953,7 @@ pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
     let Some(model) = slot.get() else {
         return Fail::busy("the model is loading").response();
     };
-    let started = match start(model, &request.body, request.peer.cancel()) {
+    let started = match start(model, request, request.peer.cancel()) {
         Ok(s) => s,
         Err(fail) => return fail.response(),
     };

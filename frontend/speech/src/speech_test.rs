@@ -87,9 +87,11 @@ fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
 }
 
 fn call(model: &Model, dir: &Path, m: &str, p: &str, body: &str) -> (u16, Vec<u8>) {
+    let (path, query) = p.split_once('?').unwrap_or((p, ""));
     let req = Request {
         method: m.into(),
-        path: p.into(),
+        path: path.into(),
+        query: query.into(),
         body: body.as_bytes().to_vec(),
         ..Request::default()
     };
@@ -271,6 +273,12 @@ fn speech_routes() {
     let fm = mock_model(Some(Arc::new(MockSpeech(Some((503, "busy"))))));
     let r = go(&fm, "POST", p_sp, r#"{"input":"hi","stream":true}"#);
     assert_eq!(r.0, 503);
+    // Standalone non-live speech ignores voices/query model fields.
+    let sv = format!(r#"{{"model":"other","name":"sv","text":"Hi.","audio":"{b64}"}}"#);
+    assert_eq!(go(&m, "POST", &format!("{p_sp}?model=other"), r#"{"input":"Hi!"}"#).0, 200);
+    assert_eq!(go(&m, "POST", p_vc, &sv).0, 200);
+    assert_eq!(go(&m, "GET", &format!("{p_vc}?model=other"), "").0, 200);
+    assert_eq!(go(&m, "DELETE", &format!("{p_vc}/sv?model=other"), "").0, 200);
 }
 
 #[derive(Default)]

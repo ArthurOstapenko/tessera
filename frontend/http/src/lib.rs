@@ -122,13 +122,31 @@ impl Request {
 
     /// Decoded value of query parameter `name`, if present.
     pub fn query_param(&self, name: &str) -> Option<String> {
-        for pair in self.query.split('&').filter(|p| !p.is_empty()) {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if decode_pct(k) == name {
-                return Some(decode_pct(&v.replace('+', " ")));
-            }
+        self.query_params(name).into_iter().next()
+    }
+
+    /// All decoded values of query parameter `name`, in order.
+    pub fn query_params(&self, name: &str) -> Vec<String> {
+        self.query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                (decode_pct(k) == name).then(|| decode_pct(&v.replace('+', " ")))
+            })
+            .collect()
+    }
+
+    /// Unique decoded query parameter `name`, or an error on conflict.
+    pub fn unique_query_param(&self, name: &str) -> Result<Option<String>, String> {
+        let mut vals = self.query_params(name).into_iter();
+        let Some(first) = vals.next() else {
+            return Ok(None);
+        };
+        if vals.any(|v| v != first) {
+            return Err(format!("conflicting `{name}` query parameters"));
         }
-        None
+        Ok(Some(first))
     }
 }
 

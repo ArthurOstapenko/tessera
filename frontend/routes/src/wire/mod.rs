@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod wire_test;
 
-use crate::http::Response;
+use crate::http::{Request, Response};
 use crate::{Model, thinking_budget};
 use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, IgnoredAny, SeqAccess, Visitor};
@@ -116,30 +116,51 @@ pub(crate) fn object(body: &[u8]) -> Result<Map<String, Value>, Refusal> {
     serde_json::from_slice(body).map_err(|e| refuse(400, e.to_string(), None))
 }
 
-/// Validates that `got`, if set, names `model`.
-fn check_model(model: &Model, got: Option<&Value>) -> Result<(), Refusal> {
+/// Validates `got` with `accept`, returning the echoed model name.
+fn check_model(
+    model: &Model,
+    got: Option<&Value>,
+    accept: impl FnOnce(&str) -> bool,
+) -> Result<String, Refusal> {
     match got {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::String(m)) if *m == model.info.name => Ok(()),
+        None | Some(Value::Null) => Ok(model.info.name.clone()),
+        Some(Value::String(m)) if accept(m) => Ok(m.clone()),
         Some(m) => {
             let m = m.as_str().map_or_else(|| m.to_string(), str::to_string);
-            Err(refuse(
-                404,
-                format!("The model `{m}` does not exist."),
-                Some("model"),
-            ))
+            Err(refuse(404, format!("The model `{m}` does not exist."), Some("model")))
         }
     }
 }
 
 /// The body, for this model only.
-pub(crate) fn parse<T: DeserializeOwned + Bagged>(
-    model: &Model,
-    body: &[u8],
-) -> Result<T, Refusal> {
+pub(crate) fn parse<T: DeserializeOwned + Bagged>(model: &Model, body: &[u8]) -> Result<T, Refusal> {
     let body = object(body)?;
-    check_model(model, body.get("model"))?;
+    check_model(model, body.get("model"), |m| m == model.info.name)?;
     fields(model, body)
+}
+
+/// The body, accepting this model or its LLM companion.
+pub(crate) fn parse_llm<T: DeserializeOwned + Bagged>(
+    model: &Model,
+    request: &Request,
+) -> Result<(T, String), Refusal> {
+    let body = object(&request.body)?;
+    let query = request
+        .unique_query_param("model")
+        .map_err(|_| bad("conflicting `model` query parameters", "model"))?;
+    let body_model = body.get("model");
+    if let (Some(q), Some(Value::String(b))) = (&query, body_model)
+        && q != b
+    {
+        return Err(bad("query and body `model` parameters disagree", "model"));
+    }
+    let qval = query.map(Value::String);
+    let asked = match body_model {
+        None | Some(Value::Null) => qval.as_ref(),
+        some => some,
+    };
+    let name = check_model(model, asked, |m| model.accepts_llm(m))?;
+    Ok((fields(model, body)?, name))
 }
 
 /// Validates unknown fields in `top` and `nested` against `model.strict`.
@@ -890,7 +911,7 @@ pub(crate) fn parse_embeddings(
 ) -> Result<(Vec<EmbedInput>, EmbedOptions, bool), Refusal> {
     let req: EmbedRequest<'_> =
         serde_json::from_slice(body).map_err(|e| refuse(400, e.to_string(), None))?;
-    check_model(model, req.model.as_ref())?;
+    check_model(model, req.model.as_ref(), |m| m == model.info.name)?;
     let mut nested = Vec::new();
     for (i, msg) in req.messages.iter().flatten().enumerate() {
         nested.extend(msg.extra.iter().map(|k| format!("messages[{i}].{k}")));
@@ -925,9 +946,7 @@ pub(crate) fn parse_embeddings(
     if let Some(input) = req.input {
         let items = match input {
             EmbedInputWire::Text(s) => vec![EmbedInput::Text(s)],
-            EmbedInputWire::Texts(v) if !v.is_empty() => {
-                v.into_iter().map(EmbedInput::Text).collect()
-            }
+            EmbedInputWire::Texts(v) if !v.is_empty() => v.into_iter().map(EmbedInput::Text).collect(),
             EmbedInputWire::Ids(ids) if !ids.is_empty() => vec![EmbedInput::Tokens(ids)],
             EmbedInputWire::IdLists(ls) if !ls.is_empty() && ls.iter().all(|x| !x.is_empty()) => {
                 ls.into_iter().map(EmbedInput::Tokens).collect()
@@ -938,50 +957,35 @@ pub(crate) fn parse_embeddings(
     }
     let msgs = req
         .messages
-        .ok_or_else(|| bad("`input` or `messages` is required", "input"))?;
-    if msgs.is_empty() {
-        return Err(bad("`messages` must not be empty", "messages"));
-    }
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| bad("`input` or non-empty `messages` is required", "input"))?;
     let mut out = Vec::with_capacity(msgs.len());
     for msg in msgs {
         let parts = match msg.content.unwrap() {
             EmbedContent::Text(t) => vec![EmbedPart::Text(t.into_owned())],
-            EmbedContent::Parts(ps) => {
-                let mut list = Vec::with_capacity(ps.len());
-                for p in ps {
-                    let kind = p.kind.unwrap();
-                    let part = match kind.as_ref() {
-                        "text" => EmbedPart::Text(
-                            p.text
-                                .ok_or_else(|| bad("missing `text` field", "messages"))?
-                                .into_owned(),
-                        ),
-                        "image_url" | "image" => {
-                            let uri = match kind.as_ref() {
-                                "image_url" => p.image_url.and_then(|u| u.url),
-                                _ => p.image,
-                            }
-                            .ok_or_else(|| bad("missing image payload", "messages"))?;
-                            let raw =
-                                decode_uri(&uri).map_err(|e| bad(e.to_string(), "messages"))?;
-                            EmbedPart::Image(raw)
+            EmbedContent::Parts(ps) => ps
+                .into_iter()
+                .map(|p| match p.kind.unwrap().as_ref() {
+                    "text" => p
+                        .text
+                        .map(|t| EmbedPart::Text(t.into_owned()))
+                        .ok_or_else(|| bad("missing `text` field", "messages")),
+                    k @ ("image_url" | "image") => {
+                        let uri = if k == "image_url" {
+                            p.image_url.and_then(|u| u.url)
+                        } else {
+                            p.image
                         }
-                        other => {
-                            return Err(bad(
-                                format!("unsupported content part type `{other}`"),
-                                "messages",
-                            ));
-                        }
-                    };
-                    list.push(part);
-                }
-                list
-            }
+                        .ok_or_else(|| bad("missing image payload", "messages"))?;
+                        decode_uri(&uri)
+                            .map(EmbedPart::Image)
+                            .map_err(|e| bad(e.to_string(), "messages"))
+                    }
+                    other => Err(bad(format!("unsupported content part type `{other}`"), "messages")),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         };
-        out.push(EmbedMessage {
-            role: msg.role.unwrap().into_owned(),
-            parts,
-        });
+        out.push(EmbedMessage { role: msg.role.unwrap().into_owned(), parts });
     }
     let item = EmbedInput::Messages {
         messages: out,

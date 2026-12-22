@@ -836,6 +836,63 @@ impl Model {
             knobs: tessera_engine::Knobs::default(),
         }
     }
+
+    /// Whether this model serves live voice conversations.
+    pub fn is_live(&self) -> bool {
+        self.generator.is_some() && self.stream_asr.is_some()
+    }
+
+    /// LLM companion model id for a live model.
+    pub fn llm_companion(&self) -> Option<String> {
+        if !self.is_live() {
+            return None;
+        }
+        match self.info.name.strip_suffix("-live") {
+            Some(base) if !base.is_empty() => Some(base.to_string()),
+            _ => Some(format!("{}-llm", self.info.name)),
+        }
+    }
+
+    /// STT companion model id for a live model.
+    pub fn stt_companion(&self) -> Option<&'static str> {
+        if !self.is_live() {
+            return None;
+        }
+        let id = match self.stream_asr.as_deref()?.info().model {
+            "nemotron_asr_stream" => "nemotron-3.5-asr-0.6b",
+            other => other,
+        };
+        (!id.is_empty() && id != self.info.name).then_some(id)
+    }
+
+    /// TTS companion model id for a live model.
+    pub fn tts_companion(&self) -> Option<&'static str> {
+        if !self.is_live() {
+            return None;
+        }
+        let id = self.speech.as_deref()?.info().model;
+        (!id.is_empty() && id != self.info.name).then_some(id)
+    }
+
+    /// Whether `id` names this model or its LLM companion.
+    pub fn accepts_llm(&self, id: &str) -> bool {
+        id == self.info.name || self.llm_companion().as_deref() == Some(id)
+    }
+
+    /// Whether `id` names this model or its STT companion.
+    pub fn accepts_stt(&self, id: &str) -> bool {
+        id == self.info.name || self.stt_companion() == Some(id)
+    }
+
+    /// Whether `id` names this model or its TTS companion.
+    pub fn accepts_tts(&self, id: &str) -> bool {
+        id == self.info.name || self.tts_companion() == Some(id)
+    }
+
+    /// Whether `id` names this model or any companion.
+    pub fn has_model(&self, id: &str) -> bool {
+        self.accepts_llm(id) || self.stt_companion() == Some(id) || self.tts_companion() == Some(id)
+    }
 }
 
 pub mod watch;

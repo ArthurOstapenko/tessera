@@ -191,7 +191,7 @@ pub(crate) fn sender(
 /// Starts the answer to `prompt` on the model's generator.
 fn start(
     model: &Model,
-    kind: Kind,
+    (kind, echoed): (Kind, String),
     (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
     common: Common,
     echo: Option<EchoPrompt>,
@@ -270,7 +270,7 @@ fn start(
     Ok(Started {
         kind,
         id,
-        model: model.info.name.clone(),
+        model: echoed,
         prompt_tokens,
         stream: common.stream,
         usage: common.stream_options.is_some_and(|o| o.include_usage),
@@ -283,8 +283,8 @@ fn start(
     })
 }
 
-fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
-    let c: Completion = wire::parse(model, body)?;
+fn complete(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
+    let (c, echoed): (Completion, _) = wire::parse_llm(model, request)?;
     let echo_on = c.echo.unwrap_or(false);
     let prompt_top = parse_prompt_lp(c.prompt_logprobs.as_ref())?;
     let mut parsing = Parsing {
@@ -322,7 +322,7 @@ fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<St
     });
     start(
         model,
-        Kind::Text,
+        (Kind::Text, echoed),
         (prompt, vec![]),
         c.common,
         echo,
@@ -331,8 +331,8 @@ fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<St
     )
 }
 
-fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
-    let mut c: Chat = wire::parse(model, body)?;
+fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
+    let (mut c, echoed): (Chat, _) = wire::parse_llm(model, request)?;
     let given_tools = c.messages.tools.as_deref().unwrap_or(&[]);
     let allowed_tools: Vec<String> = given_tools
         .iter()
@@ -396,7 +396,7 @@ fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Starte
     };
     start(
         model,
-        Kind::Chat,
+        (Kind::Chat, echoed),
         (prompt, images),
         c.common,
         None,
@@ -918,9 +918,7 @@ pub(crate) fn ask(model: &Model, request: &Request) -> Result<Option<Ask>, Refus
 
 pub(crate) fn completions(slot: &Slot, request: &Request) -> Response {
     let cancel = request.peer.cancel();
-    match with_model(slot, |m| {
-        complete(m, &request.body, (ask(m, request)?, cancel))
-    }) {
+    match with_model(slot, |m| complete(m, request, (ask(m, request)?, cancel))) {
         Ok(started) => started.respond(&request.peer),
         Err(refused) => refused.into(),
     }
@@ -928,7 +926,7 @@ pub(crate) fn completions(slot: &Slot, request: &Request) -> Response {
 
 pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
     let cancel = request.peer.cancel();
-    match with_model(slot, |m| chat(m, &request.body, (ask(m, request)?, cancel))) {
+    match with_model(slot, |m| chat(m, request, (ask(m, request)?, cancel))) {
         Ok(started) => started.respond(&request.peer),
         Err(refused) => refused.into(),
     }

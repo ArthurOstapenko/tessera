@@ -37,15 +37,12 @@ pub fn route(model: &Model, req: &Request) -> Response {
             None,
         );
     };
-    let headers = match tessera_ws::accept(req, &["realtime"]) {
-        Ok(headers) => headers,
-        Err(why) => return error_response(426, "UpgradeRequired", why, None),
-    };
-    let intent = match req.query_param("intent").as_deref() {
-        None if model.generator.is_some() => SessionIntent::Conversation,
-        None | Some("transcription") => SessionIntent::Transcription,
-        Some("conversation") => SessionIntent::Conversation,
-        Some(other) => {
+    let intent = match req.unique_query_param("intent") {
+        Ok(None) if model.generator.is_some() => SessionIntent::Conversation,
+        Ok(None) => SessionIntent::Transcription,
+        Ok(Some(s)) if s == "transcription" => SessionIntent::Transcription,
+        Ok(Some(s)) if s == "conversation" => SessionIntent::Conversation,
+        Ok(Some(other)) => {
             return error_response(
                 400,
                 "InvalidRequestError",
@@ -53,6 +50,37 @@ pub fn route(model: &Model, req: &Request) -> Response {
                 Some("intent"),
             );
         }
+        Err(msg) => return error_response(400, "InvalidRequestError", &msg, Some("intent")),
+    };
+    let session_model = if model.is_live() {
+        let asked = match req.unique_query_param("model") {
+            Ok(v) => v.filter(|s| !s.is_empty()),
+            Err(msg) => return error_response(400, "InvalidRequestError", &msg, Some("model")),
+        };
+        match asked {
+            Some(asked) => {
+                let ok = match intent {
+                    SessionIntent::Conversation => asked == model.info.name,
+                    SessionIntent::Transcription => model.accepts_stt(&asked),
+                };
+                if !ok {
+                    return error_response(
+                        404,
+                        "NotFoundError",
+                        &format!("The model `{asked}` does not exist."),
+                        Some("model"),
+                    );
+                }
+                asked
+            }
+            None => model.info.name.clone(),
+        }
+    } else {
+        model.info.name.clone()
+    };
+    let headers = match tessera_ws::accept(req, &["realtime"]) {
+        Ok(headers) => headers,
+        Err(why) => return error_response(426, "UpgradeRequired", why, None),
     };
     let lookahead = match req.query_param("lookahead") {
         None => None,
@@ -87,7 +115,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
     };
     let mut sess = match RealtimeSession::open(
         asr.clone(),
-        model.info.name.clone(),
+        session_model,
         intent,
         config,
         speaker_diarization,

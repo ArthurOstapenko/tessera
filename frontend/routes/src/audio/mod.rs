@@ -5,8 +5,8 @@ use crate::wire::refuse;
 use crate::{Slot, with_model};
 use tessera_tasks::audio::{AudioBody, TranscribeError, handle_diarize, handle_transcribe};
 
-crate::endpoint!("POST", "/v1/audio/transcriptions", workload = "transcribe", "tessera:audio_requests_total", "Requests to /v1/audio/transcriptions." => |ctx| audio(ctx.slot, ctx.request, handle_transcribe));
-crate::endpoint!("POST", "/v1/diarize", workload = "diarize", "tessera:diarize_requests_total", "Requests to /v1/diarize." => |ctx| audio(ctx.slot, ctx.request, handle_diarize));
+crate::endpoint!("POST", "/v1/audio/transcriptions", workload = "transcribe", "tessera:audio_requests_total", "Requests to /v1/audio/transcriptions." => |ctx| audio(ctx.slot, ctx.request, handle_transcribe, true));
+crate::endpoint!("POST", "/v1/diarize", workload = "diarize", "tessera:diarize_requests_total", "Requests to /v1/diarize." => |ctx| audio(ctx.slot, ctx.request, handle_diarize, false));
 crate::endpoint!("POST", "/v1/audio/speech", workload = "speech", "tessera:speech_requests_total", "Requests to /v1/audio/speech." => |ctx| speech(ctx.slot, ctx.request));
 crate::endpoint!("GET", "/v1/audio/voices", workload = "speech" => |ctx| speech(ctx.slot, ctx.request));
 crate::endpoint!("POST", "/v1/audio/voices", workload = "speech" => |ctx| speech(ctx.slot, ctx.request));
@@ -15,8 +15,66 @@ crate::endpoint!("GET", "/v1/realtime", workload = "live", "tessera:realtime_req
 
 type Run = fn(&crate::Model, Option<&str>, &[u8]) -> Result<AudioBody, TranscribeError>;
 
-fn audio(slot: &Slot, req: &Request, f: Run) -> Response {
+/// Extracts trimmed `model` fields from a multipart request body.
+pub(crate) fn multipart_models(req: &Request) -> Vec<String> {
+    let Some(ct) = req.header("content-type") else {
+        return Vec::new();
+    };
+    let Ok(parts) = crate::http::form::multipart_parts(ct, &req.body) else {
+        return Vec::new();
+    };
+    parts
+        .into_iter()
+        .filter(|p| p.name == "model")
+        .map(|p| String::from_utf8_lossy(p.data).trim().to_string())
+        .collect()
+}
+
+fn check_stt_name(model: &crate::Model, asked: &str) -> Result<(), crate::Refusal> {
+    if !model.accepts_stt(asked) {
+        return Err(refuse(
+            404,
+            format!("The model `{asked}` does not exist."),
+            Some("model"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_stt(model: &crate::Model, req: &Request) -> Result<(), crate::Refusal> {
+    if !model.is_live() {
+        return Ok(());
+    }
+    let query = req
+        .unique_query_param("model")
+        .map_err(|e| crate::bad(e, "model"))?
+        .filter(|s| !s.is_empty());
+    if let Some(ref asked) = query {
+        check_stt_name(model, asked)?;
+    }
+    let form = multipart_models(req);
+    let field = if let Some(first) = form.first() {
+        if form[1..].iter().any(|v| v != first) {
+            return Err(crate::bad("conflicting `model` form fields", "model"));
+        }
+        (!first.is_empty()).then_some(first.as_str())
+    } else {
+        None
+    };
+    if let Some(asked) = field {
+        check_stt_name(model, asked)?;
+        if query.as_deref().is_some_and(|q| q != asked) {
+            return Err(crate::bad("conflicting `model` parameters", "model"));
+        }
+    }
+    Ok(())
+}
+
+fn audio(slot: &Slot, req: &Request, f: Run, stt: bool) -> Response {
     with_model(slot, |m| {
+        if stt {
+            check_stt(m, req)?;
+        }
         let out = f(m, req.header("content-type"), &req.body)
             .map_err(|e| refuse(e.status, e.message, e.field))?;
         Ok(crate::full(out.content_type, out.bytes))

@@ -688,10 +688,10 @@ struct Started {
 fn start(
     model: &Model,
     store: Arc<dyn ResponseStore>,
-    body: &[u8],
+    request: &Request,
     (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
-    let req: Create = wire::parse(model, body)?;
+    let (req, echoed): (Create, _) = wire::parse_llm(model, request)?;
     if req.background == Some(true) {
         return Err(bad("`background` mode is not supported", "background"));
     }
@@ -819,7 +819,7 @@ fn start(
     let meta = Meta {
         id,
         created_at: wire::now(),
-        model: model.info.name.clone(),
+        model: echoed,
         instructions: req.instructions,
         previous_response_id: req.previous_response_id,
         max_output_tokens: req.max_output_tokens,
@@ -894,7 +894,7 @@ fn route_stored(store: &dyn ResponseStore, method: &str, path: &str) -> Option<R
 pub(crate) fn create(slot: &Slot, store: Arc<dyn ResponseStore>, request: &Request) -> Response {
     let cancel = request.peer.cancel();
     let started = with_model(slot, |m| {
-        start(m, store, &request.body, (ask(m, request)?, cancel))
+        start(m, store, request, (ask(m, request)?, cancel))
     });
     match started {
         Ok(s) => s.respond(&request.peer),
