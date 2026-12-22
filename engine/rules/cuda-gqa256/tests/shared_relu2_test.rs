@@ -1,5 +1,5 @@
+use tessera_cuda_gqa256 as _;
 use tessera_cuda_linear as _;
-use tessera_cuda_relu2 as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
@@ -406,6 +406,9 @@ fn source_entries() {
     for sym in want.split_whitespace() {
         assert!(src.contains(sym), "missing {sym}");
     }
+    assert_eq!(tessera_lower::module::bare_bounds(src, Backend::Cuda), 0);
+    let mut kn = tessera_lower::Knobs::default();
+    assert!(kn.set("trellis_shared_relu2:evict", 2).is_err());
 }
 
 #[test]

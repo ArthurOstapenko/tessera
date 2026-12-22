@@ -12,7 +12,7 @@ use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-pub(crate) const SHARED_RELU2: &str = include_str!("shared_relu2.cu");
+const SHARED_RELU2: &str = include_str!("shared_relu2.cu");
 tessera_device::device_module!(
     shared_relu2_source,
     shared_relu2_source_with = Cuda("shared_relu2.kernel", SHARED_RELU2)

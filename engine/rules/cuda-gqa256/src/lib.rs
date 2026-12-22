@@ -2,6 +2,7 @@
 
 mod flash512;
 mod gqa512;
+mod shared_relu2;
 
 use tessera_cuda_attention::{
     MLA_COMMON_CUH, io_forms, io_match, page_shift, parse_span, plain_io,
