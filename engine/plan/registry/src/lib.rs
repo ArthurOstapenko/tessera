@@ -429,9 +429,11 @@ impl Knobs {
     fn set_for<'a>(&'a self, kernel: &str) -> Vec<Entry<'a>> {
         let mut out = Vec::new();
         for (spot, value) in &self.entries {
-            if let Ok((k, entry)) = Self::entry(spot, *value)
-                && k == kernel
-            {
+            // Parse only the spots that name `kernel`.
+            let named = spot
+                .strip_prefix(kernel)
+                .is_some_and(|rest| rest.starts_with(':'));
+            if named && let Ok((_, entry)) = Self::entry(spot, *value) {
                 out.push(entry);
             }
         }

@@ -5,6 +5,7 @@ use crate::held::Holds;
 use crate::run::{Base, Run, line};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 use tessera_engine_settings::Settings;
 use tessera_gpukit::{Limits, Platform};
@@ -19,7 +20,9 @@ use tessera_mem::{Buffer, Host};
 pub(crate) struct Runner {
     pub(crate) base: Base,
     /// Each step's tree. Hand-written kernels have none here.
-    bodies: Vec<Option<Body>>,
+    bodies: Vec<Option<Arc<Body>>>,
+    /// Trees by entry and source hash, across plans.
+    trees: HashMap<(Arc<str>, u64), Arc<Body>>,
     /// Each step's tree as host code, where it compiled.
     compiled: Vec<Option<Entry>>,
     /// Compiled trees by their kernel's print, across plans.
@@ -109,6 +112,7 @@ impl Runner {
         let mut runner = Self {
             base,
             bodies: Vec::new(),
+            trees: HashMap::new(),
             compiled: Vec::new(),
             known: HashMap::new(),
             lanes,
@@ -228,14 +232,23 @@ impl Runner {
         {
             self.clear_stash();
         }
-        self.bodies = plan
-            .steps
-            .iter()
-            .map(|step| match step.kernel.source() {
-                Source::Made(body) => Some(body),
-                Source::Fixed { .. } => None,
-            })
-            .collect();
+        // Generate each tree once: replans reuse them.
+        let mut bodies = Vec::with_capacity(plan.steps.len());
+        for step in &plan.steps {
+            let (entry, hash, made) = step.kernel.identity_info();
+            if !made {
+                bodies.push(None);
+                continue;
+            }
+            let tree = self.trees.entry((entry, hash)).or_insert_with(|| {
+                let Source::Made(body) = step.kernel.source() else {
+                    unreachable!("generated kernel without a tree")
+                };
+                Arc::new(body)
+            });
+            bodies.push(Some(Arc::clone(tree)));
+        }
+        self.bodies = bodies;
         // A tree that does not compile runs in lockstep instead.
         self.compiled = self
             .bodies
