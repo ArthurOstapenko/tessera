@@ -225,3 +225,77 @@ fn splits_p2p_flags() {
     let (_, p, r) = split_flags(&ws("serve -- --no-p2p --p2p-seed")).unwrap();
     assert!(p == P2pFlags::default() && r == ["serve", "--", "--no-p2p", "--p2p-seed"]);
 }
+
+#[test]
+fn syncs_v2_memory() {
+    use crate::machine::sync_v2_machine_with;
+    let dir = tessera_testkit::scratch("v2-multinode-sync");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "ds-sync-test", "native_max_model_len": 262144, "min_context": 131072, "target_context": 262144, "max_slots": 16}, "kv": {"ladder": ["nvfp4"], "bytes_per_token": {"nvfp4": 4096}}, "variants": [{"name": "k4", "default": true, "min_kv": "nvfp4", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 160u64 << 30}}]});
+    let ov = serde_json::json!({"schema": "2.0.0", "kind": "overlays", "model": "ds-sync-test", "overlays": {"cuda": {"scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 80u64 << 30}}]}}});
+    std::fs::write(dir.join("model.json"), doc.to_string()).unwrap();
+    std::fs::write(dir.join("overlays.json"), ov.to_string()).unwrap();
+    let mk_specs = |g: u64| crate::size::Specs {
+        name: "GB10".into(), backend: "cuda".into(), arch: "sm_121".into(), driver: String::new(),
+        integrated: true, memory: 128 << 30, free: Some(g << 30), max_buffer: None,
+        host: [128 << 30, g << 30],
+    };
+    let (s0, s1) = (mk_specs(112), mk_specs(94));
+    let src = Source::open(Some(Origin::Recipe(dir.display().to_string())), Progress::default()).unwrap();
+    let bundle = &src.v2.as_ref().unwrap().bundle;
+    let flag = |r: &tessera_recipe::Recipe, k: &str| {
+        r.flags().into_iter().find(|(f, _)| f == k).and_then(|(_, v)| v)
+    };
+    // Without sync, rank 0 and rank 1 diverge on slots.
+    let r0 = src.resolve_v2_on(&[], v2_machine(&s0, Some(2), None, Some(bundle), Device).unwrap()).unwrap().unwrap();
+    let r1 = src.resolve_v2_on(&[], v2_machine(&s1, Some(2), None, Some(bundle), Device).unwrap()).unwrap().unwrap();
+    assert_eq!((flag(&r0, "--slots").as_deref(), flag(&r1, "--slots").as_deref()), (Some("16"), Some("8")));
+    assert_ne!(flag(&r0, "--kv-cache-tokens"), flag(&r1, "--kv-cache-tokens"));
+    // With cluster sync, both ranks converge to identical settings.
+    let (l0, l1) = (tessera_testkit::tcp_bind().unwrap(), tessera_testkit::tcp_bind().unwrap());
+    let peers = format!("{},{}", l0.local_addr().unwrap(), l1.local_addr().unwrap());
+    let flags = ws(&format!("--peers {peers}"));
+    let mk_rank = |rank: u32, l| {
+        let mut o = tessera_serve::start::Options::default();
+        o.flag("--rank", rank.to_string()).unwrap();
+        o.flag("--peers", peers.clone()).unwrap();
+        o.ranks.listen(l);
+        o.ranks
+    };
+    let (mut rk0, mut rk1) = (mk_rank(0, l0), mk_rank(1, l1));
+    let (mut set0, set1) = (tessera_engine::Settings::default(), tessera_engine::Settings::default());
+    let sync = |rk0: &mut _, rk1: &mut _, set0: &_| {
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| sync_v2_machine_with(rk1, "ds-sync-test", &flags, bundle, &s1, &set1, &Progress::default()).unwrap());
+            let a0 = sync_v2_machine_with(rk0, "ds-sync-test", &flags, bundle, &s0, set0, &Progress::default()).unwrap();
+            (a0, h.join().unwrap())
+        })
+    };
+    set0.memory = Bytes(108 << 30);
+    let (a0, a1) = sync(&mut rk0, &mut rk1, &set0);
+    assert!(a0 == a1 && a0.room_bytes == 94 << 30 && a0.host_room_bytes == 94 << 30);
+    // Rank 0 TESSERA_MEMORY cap becomes the cluster minimum.
+    set0.memory = Bytes(90 << 30);
+    let (c0, c1) = sync(&mut rk0, &mut rk1, &set0);
+    assert!(c0 == c1 && c0.room_bytes == 90 << 30);
+    let (y0, y1) = (src.resolve_v2_on(&flags, a0).unwrap().unwrap(), src.resolve_v2_on(&flags, a1).unwrap().unwrap());
+    assert_eq!(flag(&y0, "--slots").as_deref(), Some("8"));
+    for k in ["--slots", "--kv-cache-tokens", "--max-model-len", "--kv-dtype"] {
+        assert_eq!(flag(&y0, k), flag(&y1, k), "{k}");
+    }
+    // serve_probe preserves base.serve HTTP flags identically for multi-node.
+    let pdir = tessera_testkit::scratch("v2-probe-http");
+    let _ = std::fs::remove_dir_all(&pdir);
+    std::fs::create_dir_all(&pdir).unwrap();
+    let pdoc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "probe-http", "native_max_model_len": 4096, "min_context": 4096, "target_context": 4096, "max_slots": 4}, "base": {"serve": {"max_connections": 512, "served_model_name": "pretty-name", "api_key": "secret", "port": 9123}}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
+    let sc = serde_json::json!({"scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 1000000}}]});
+    let pov = serde_json::json!({"schema": "2.0.0", "kind": "overlays", "model": "probe-http", "overlays": {"host": sc, "cuda": sc, "metal": sc, "rocm": sc, "intel": sc}});
+    std::fs::write(pdir.join("model.json"), pdoc.to_string()).unwrap();
+    std::fs::write(pdir.join("overlays.json"), pov.to_string()).unwrap();
+    let psrc = Source::open(Some(Origin::Recipe(pdir.display().to_string())), Progress::default()).unwrap();
+    let (solo, multi) = (psrc.serve_probe(&[]).unwrap(), psrc.serve_probe(&ws("--rank 0 --peers 127.0.0.1:1,127.0.0.1:2")).unwrap());
+    let http = |o: &tessera_serve::start::Options| (o.max_connections, o.name.clone(), o.api_key.clone(), o.port);
+    assert_eq!(http(&solo), (512, Some("pretty-name".into()), Some("secret".into()), 9123));
+    assert_eq!(http(&multi), http(&solo));
+}

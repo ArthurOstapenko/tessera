@@ -20,17 +20,23 @@ impl Run<Source> for Serve {
         let probe = source.serve_probe(&self.flags)?;
         // No-op when the Tern views already watch.
         let progress = probe.progress.clone();
+        let probe_name = probe.name.clone();
         watch::set(Arc::new(Lines {
             runs: Mutex::default(),
             print: Box::new(move |line| progress.note(line)),
         }));
         let flags = self.flags;
-        Ok(tessera_serve::start::run_preparing(probe, move |open| {
-            if let Some(open) = open {
-                source.attach_progress(open);
-            }
-            source.serve_options(&flags).map_err(|e| e.to_string())
-        })?)
+        Ok(tessera_serve::start::run_preparing(
+            probe,
+            move |ranks, open| {
+                if let Some(open) = open {
+                    source.attach_progress(open);
+                }
+                source
+                    .serve_options_ranked(&flags, ranks, probe_name)
+                    .map_err(|e| e.to_string())
+            },
+        )?)
     }
 }
 

@@ -554,6 +554,7 @@ pub struct Source {
     pub recipe: Option<Recipe>,
     pub profile: Option<String>,
     pub(crate) v2: Option<V2State>,
+    v2_machine: Option<v2::Machine>,
     v2_cache: Mutex<Option<(v2::Machine, Ask, Recipe)>>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
@@ -607,6 +608,7 @@ impl Source {
             recipe,
             profile,
             v2: v2_state,
+            v2_machine: None,
             v2_cache: Mutex::new(None),
             cache,
             token,
@@ -646,15 +648,20 @@ impl Source {
         let Some(state) = &self.v2 else {
             return Ok(None);
         };
-        let settings = tessera_frontend_settings::read();
-        let specs = crate::size::specs(&settings);
-        let machine = crate::machine::v2_machine(
-            &specs,
-            peers_count(rest),
-            fabric_flag(rest),
-            Some(&state.bundle),
-            settings.memory,
-        )?;
+        let machine = match &self.v2_machine {
+            Some(m) => m.clone(),
+            None => {
+                let settings = tessera_frontend_settings::read();
+                let specs = crate::size::specs(&settings);
+                crate::machine::v2_machine(
+                    &specs,
+                    peers_count(rest),
+                    fabric_flag(rest),
+                    Some(&state.bundle),
+                    settings.memory,
+                )?
+            }
+        };
         self.resolve_v2_on(rest, machine)
     }
 
@@ -714,19 +721,13 @@ impl Source {
             .position(|f| f == "--also")
             .unwrap_or(flags.len());
         let head = &flags[..end];
-        if let Some(state) = &self.v2
-            && let Some(n) = state.bundle.spec_count.filter(|&n| n > 1)
-            && peers_count(head).is_none()
-        {
-            return Err(Stop::Failed(format!(
-                "{}: :{n}x multi-node recipe requires --peers, --ranks, or --mentat",
-                state.bundle.source
-            )));
+        let peers = peers_count(head);
+        if let Some(state) = &self.v2 {
+            crate::machine::check_spec_count(&state.bundle, peers)?;
         }
         let mut options = Options::default();
         options.progress = self.progress.clone();
-        let v2_recipe = self.resolve_v2(head)?;
-        if let Some(r) = v2_recipe.as_ref().or(self.recipe.as_ref()) {
+        if let Some(r) = self.resolve_v2(head)?.as_ref().or(self.recipe.as_ref()) {
             for (flag, value) in r.flags() {
                 apply(&mut options, &flag, value)?;
             }
@@ -754,6 +755,38 @@ impl Source {
         Ok(v2_r.as_ref().or(self.recipe.as_ref()).is_some_and(|r| {
             r.weights.hf.is_some() || r.weights.magnet.is_some() || !r.profile.is_empty()
         }))
+    }
+
+    /// Syncs multi-node v2 memory bounds, then builds serve options.
+    pub(crate) fn serve_options_ranked(
+        mut self,
+        flags: &[String],
+        mut ranks: tessera_serve::ranks::Ranks,
+        probe_name: Option<String>,
+    ) -> Result<Options, Stop> {
+        let end = flags
+            .iter()
+            .position(|f| f == "--also")
+            .unwrap_or(flags.len());
+        let head = &flags[..end];
+        if let Some(state) = &self.v2
+            && !ranks.alone()
+        {
+            let model = probe_name
+                .or_else(|| state.bundle.model_id().map(String::from))
+                .unwrap_or_else(|| state.bundle.source.clone());
+            let agreed = crate::machine::sync_v2_machine(
+                &mut ranks,
+                &model,
+                head,
+                &state.bundle,
+                &self.progress,
+            )?;
+            self.v2_machine = Some(agreed);
+        }
+        let mut options = self.serve_options(flags)?;
+        options.ranks.adopt_prepared(ranks);
+        Ok(options)
     }
 
     /// Sizes recipes before their fetch, and live models together.

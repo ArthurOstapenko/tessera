@@ -242,7 +242,8 @@ fn begin_inner<'a>(
     let (mode, steps) = guided_steps(refuse_guided, load.on("--guided"))?;
     let start = Instant::now();
     let o = load.options;
-    let links = o.ranks.join(settings, &o.knobs(), &o.progress)?;
+    let mut links = o.ranks.join(settings, &o.knobs(), &o.progress)?;
+    crate::ranks::check_config(&mut links, o)?;
     Ok(Begin {
         start,
         links,

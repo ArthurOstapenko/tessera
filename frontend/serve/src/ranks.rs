@@ -1,5 +1,6 @@
 //! One served model over several ranks.
 
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::net::{SocketAddr, TcpListener};
 use std::rc::Rc;
@@ -32,6 +33,46 @@ pub(crate) type Links = ([Box<dyn Transport>; 2], Grids, LinkInfo);
 
 /// How long a reload waits for peers that still load.
 const REJOIN: Duration = Duration::from_secs(3600);
+
+/// Probed per-rank memory bounds exchanged before v2 recipe resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBounds {
+    pub device_memory_bytes: u64,
+    pub host_memory_bytes: u64,
+    pub room_bytes: u64,
+    pub host_room_bytes: u64,
+}
+
+impl MemoryBounds {
+    fn encode(self) -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        buf[0..8].copy_from_slice(&self.device_memory_bytes.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.host_memory_bytes.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.room_bytes.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.host_room_bytes.to_le_bytes());
+        buf
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let raw: [u8; 32] = bytes.try_into().ok()?;
+        let word = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
+        Some(Self {
+            device_memory_bytes: word(0),
+            host_memory_bytes: word(8),
+            room_bytes: word(16),
+            host_room_bytes: word(24),
+        })
+    }
+
+    fn min(self, other: Self) -> Self {
+        Self {
+            device_memory_bytes: self.device_memory_bytes.min(other.device_memory_bytes),
+            host_memory_bytes: self.host_memory_bytes.min(other.host_memory_bytes),
+            room_bytes: self.room_bytes.min(other.room_bytes),
+            host_room_bytes: self.host_room_bytes.min(other.host_room_bytes),
+        }
+    }
+}
 
 /// A grid for the sums, or for resident steps.
 pub(crate) enum Grids {
@@ -127,13 +168,15 @@ impl Ranks {
     }
 
     /// Joins on `listener` instead of binding this rank's address.
-    #[cfg(test)]
-    pub(crate) fn listen(&mut self, listener: TcpListener) {
+    pub fn listen(&mut self, listener: TcpListener) {
         self.listener = Some(listener);
     }
 
     /// Applies `TESSERA_MENTAT*` defaults and checks flag combinations.
     pub(crate) fn apply_mentat(&mut self, env: &MentatEnv) -> Result<(), String> {
+        if self.session.is_some() {
+            return Ok(());
+        }
         let m = &mut self.mentat;
         m.addr = m.addr.take().or_else(|| env.addr.clone());
         m.group = m.group.take().or_else(|| env.group.clone());
@@ -163,6 +206,9 @@ impl Ranks {
         settings: &Settings,
         progress: &Progress,
     ) -> Result<Option<Arc<ClusterSession>>, String> {
+        if let Some(session) = &self.session {
+            return Ok(Some(session.clone()));
+        }
         if !self.mentat.enabled() || tessera_engine::sizer::counting() {
             return Ok(None);
         }
@@ -202,8 +248,64 @@ impl Ranks {
         }
     }
 
+    /// Exchanges memory bounds across peers, returning the element-wise minimum.
+    pub fn sync_memory(
+        &mut self,
+        model: &str,
+        settings: &Settings,
+        progress: &Progress,
+        mine: MemoryBounds,
+    ) -> Result<MemoryBounds, String> {
+        if self.alone() || tessera_engine::sizer::counting() {
+            return Ok(mine);
+        }
+        if self.mentat.enabled() && self.session.is_none() {
+            self.start_mentat(model, settings, progress)?;
+        }
+        if self.rank as usize >= self.peers.len() {
+            return Err(format!("--rank {} needs --peers with it", self.rank));
+        }
+        let step = progress.step("sync memory", Unit::Items, None);
+        let mut met = self.met(None)?;
+        let raw = met
+            .exchange(&mine.encode())
+            .map_err(|e| format!("sync memory exchange: {e}"))?;
+        let mut agreed = mine;
+        for (r, bytes) in raw.iter().enumerate() {
+            let other = MemoryBounds::decode(bytes)
+                .ok_or_else(|| format!("rank {r} sent invalid memory bounds"))?;
+            agreed = agreed.min(other);
+        }
+        step.finish();
+        Ok(agreed)
+    }
+
+    /// Carries over the peer listener and mentat session from prepare.
+    pub fn adopt_prepared(&mut self, prepared: Ranks) {
+        if prepared.listener.is_some() {
+            self.listener = prepared.listener;
+        }
+        if let Some(session) = prepared.session {
+            self.rank = prepared.rank;
+            self.peers = prepared.peers;
+            if self.fabric.is_none() {
+                self.fabric = prepared.fabric;
+            }
+            self.session = Some(session);
+        }
+    }
+
+    /// Fabric topology name (`"ring"` or `"mesh"`), if known.
+    pub fn fabric_kind(&self) -> Option<&'static str> {
+        match self.fabric {
+            Some(Fabric::Ring { .. }) => Some("ring"),
+            Some(Fabric::Mesh(_)) => Some("mesh"),
+            None => None,
+        }
+    }
+
     /// One engine, with no peers.
-    pub(crate) fn alone(&self) -> bool {
+    pub fn alone(&self) -> bool {
         if self.peers.is_empty() && !self.rank_set {
             return !self.mentat.enabled() || self.mentat.effective_ranks() <= 1;
         }
@@ -211,7 +313,7 @@ impl Ranks {
     }
 
     /// Total ranks in this run.
-    pub(crate) fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         if !self.peers.is_empty() {
             return self.peers.len();
         }
@@ -569,6 +671,86 @@ impl Drop for ClaimRelease<'_> {
     fn drop(&mut self) {
         self.0.release_claim();
     }
+}
+
+/// Per-rank serving configuration checked across peers before compilation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RankConfig {
+    slots: usize,
+    max_model_len: usize,
+    kv_cache_tokens: Option<usize>,
+    kv_dtype: Option<String>,
+}
+
+/// Verifies ranks agree on KV and slot settings before compiling.
+pub(crate) fn check_config(
+    links: &mut Option<Links>,
+    o: &crate::start::Options,
+) -> Result<(), String> {
+    let Some(([_, control], _, _)) = links.as_mut() else {
+        return Ok(());
+    };
+    let mine = RankConfig {
+        slots: o.slots,
+        max_model_len: o.max_model_len,
+        kv_cache_tokens: o.kv_cache_tokens,
+        kv_dtype: o.kv_dtype.clone(),
+    };
+    let encoded = serde_json::to_vec(&mine).map_err(|e| format!("encoding rank config: {e}"))?;
+    let raw = control
+        .exchange(&encoded)
+        .map_err(|e| format!("rank config sync failed: {e}"))?;
+    let mut configs = Vec::with_capacity(raw.len());
+    for (r, bytes) in raw.iter().enumerate() {
+        let cfg: RankConfig = serde_json::from_slice(bytes)
+            .map_err(|e| format!("rank {r} sent invalid rank config: {e}"))?;
+        configs.push(cfg);
+    }
+    if configs.is_empty() {
+        return Ok(());
+    }
+    let rows = [
+        (
+            "slots",
+            configs.iter().map(|c| c.slots.to_string()).collect::<Vec<_>>(),
+        ),
+        (
+            "max_model_len",
+            configs.iter().map(|c| c.max_model_len.to_string()).collect(),
+        ),
+        (
+            "kv_cache_tokens",
+            configs
+                .iter()
+                .map(|c| c.kv_cache_tokens.map_or_else(|| "auto".into(), |n| n.to_string()))
+                .collect(),
+        ),
+        (
+            "kv_dtype",
+            configs
+                .iter()
+                .map(|c| c.kv_dtype.as_deref().unwrap_or("default").into())
+                .collect(),
+        ),
+    ];
+    let mut diffs = Vec::new();
+    for (name, vals) in rows {
+        if vals.iter().any(|v| v != &vals[0]) {
+            let listed: Vec<_> = vals
+                .iter()
+                .enumerate()
+                .map(|(r, v)| format!("rank {r}={v}"))
+                .collect();
+            diffs.push(format!("{name} ({})", listed.join(", ")));
+        }
+    }
+    if !diffs.is_empty() {
+        return Err(format!(
+            "rank configuration mismatch before compile: {}",
+            diffs.join("; ")
+        ));
+    }
+    Ok(())
 }
 
 /// Offline transport used when sizing a ranked layout.

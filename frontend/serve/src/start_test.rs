@@ -146,7 +146,7 @@ fn health_progress_during_prepare() {
         ..Options::default()
     };
     let handle = std::thread::spawn(move || {
-        crate::start::run_preparing(probe, move |open| {
+        crate::start::run_preparing(probe, move |_, open| {
             let open = open.expect("standalone run passes Open");
             let step = Progress::new(open).step(
                 "model-loader demo: the recipe's weights",

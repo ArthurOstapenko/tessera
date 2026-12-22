@@ -215,3 +215,63 @@ fn control_kept_with_arx() {
         }
     });
 }
+#[test]
+fn syncs_memory_checks_config() {
+    use crate::ranks::{MemoryBounds, check_config};
+    use crate::start::Options;
+    let s = host_settings();
+    let mb = |d: u64, h: u64, r: u64, hr: u64| MemoryBounds {
+        device_memory_bytes: d << 30, host_memory_bytes: h << 30,
+        room_bytes: r << 30, host_room_bytes: hr << 30,
+    };
+    let (b0, b1, want) = (mb(128, 128, 118, 116), mb(128, 96, 102, 118), mb(128, 96, 102, 116));
+    let base = || Options {
+        slots: 8, max_model_len: 131072, kv_cache_tokens: Some(2097152),
+        kv_dtype: Some("nvfp4".into()), ..Options::default()
+    };
+    let run_sync = |mut r0: Ranks, mut r1: Ranks| {
+        let s1 = host_settings();
+        let t = std::thread::spawn(move || {
+            let a = r1.sync_memory("demo", &s1, &Default::default(), b1).unwrap();
+            let mut l = r1.join(&s1, &Default::default(), &Default::default()).unwrap();
+            check_config(&mut l, &base()).unwrap();
+            a
+        });
+        let a0 = r0.sync_memory("demo", &s, &Default::default(), b0).unwrap();
+        let mut l0 = r0.join(&s, &Default::default(), &Default::default()).unwrap();
+        check_config(&mut l0, &base()).unwrap();
+        assert!(a0 == want && t.join().unwrap() == want);
+    };
+    let [r0, r1] = pair();
+    run_sync(r0, r1);
+    // Production path: bind and drop listeners across sync_memory and join.
+    let [p0, p1] = [(); 2].map(|()| tcp_bind().unwrap());
+    let addrs = format!("{},{}", p0.local_addr().unwrap(), p1.local_addr().unwrap());
+    drop((p0, p1));
+    let mk = |rank| {
+        let mut r = Ranks::default();
+        assert!(r.flag("--rank", rank).is_some() && r.flag("--peers", &addrs).is_some());
+        r
+    };
+    let (u0, u1) = (mk("0"), mk("1"));
+    assert_eq!(u0.fabric_kind(), None);
+    run_sync(u0, u1);
+    // Any manual flag mismatch fails fast, naming the differing field.
+    let run_pair = |o0: Options, o1: Options| {
+        let [p0, p1] = pair();
+        let (s, s1) = (host_settings(), host_settings());
+        let h = std::thread::spawn(move || check_config(&mut p1.join(&s1, &Default::default(), &Default::default()).unwrap(), &o1));
+        (check_config(&mut p0.join(&s, &Default::default(), &Default::default()).unwrap(), &o0), h.join().unwrap())
+    };
+    assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
+    type Mut = fn(&mut Options);
+    for (field, mutate) in [
+        ("slots", (|o| o.slots = 16) as Mut), ("max_model_len", |o| o.max_model_len = 65536),
+        ("kv_cache_tokens", |o| o.kv_cache_tokens = Some(4046848)), ("kv_dtype", |o| o.kv_dtype = Some("bf16".into())),
+    ] {
+        let mut o1 = base();
+        mutate(&mut o1);
+        let (e0, e1) = run_pair(base(), o1);
+        assert!(e0.unwrap_err().contains(field) && e1.unwrap_err().contains(field), "{field}");
+    }
+}

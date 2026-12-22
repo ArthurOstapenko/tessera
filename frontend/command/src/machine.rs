@@ -109,6 +109,76 @@ pub(crate) fn cap_room(m: &mut v2::Machine, memory: tessera_engine::Memory) {
     }
 }
 
+/// Validates a multi-node `:Nx` recipe selector against rank flags.
+pub(crate) fn check_spec_count(bundle: &Bundle, peers: Option<u32>) -> Result<(), Stop> {
+    let Some(n) = bundle.spec_count.filter(|&n| n > 1) else {
+        return Ok(());
+    };
+    match peers {
+        None => Err(Stop::Failed(format!(
+            "{}: :{n}x multi-node recipe requires --peers, --ranks, or --mentat",
+            bundle.source
+        ))),
+        Some(p) if u64::from(p) != n => Err(Stop::Failed(format!(
+            "{}: selector :{n}x conflicts with {p} ranks from --peers/--ranks",
+            bundle.source
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Exchanges v2 memory bounds across ranks, returning the cluster minimum.
+pub(crate) fn sync_v2_machine(
+    ranks: &mut tessera_serve::ranks::Ranks,
+    model: &str,
+    rest: &[String],
+    bundle: &Bundle,
+    progress: &tessera_engine::progress::Progress,
+) -> Result<v2::Machine, Stop> {
+    let settings = tessera_frontend_settings::read();
+    let specs = specs(&settings);
+    sync_v2_machine_with(ranks, model, rest, bundle, &specs, &settings, progress)
+}
+
+/// Like [`sync_v2_machine`], using explicit `specs` and `settings`.
+pub(crate) fn sync_v2_machine_with(
+    ranks: &mut tessera_serve::ranks::Ranks,
+    model: &str,
+    rest: &[String],
+    bundle: &Bundle,
+    specs: &crate::size::Specs,
+    settings: &tessera_engine::Settings,
+    progress: &tessera_engine::progress::Progress,
+) -> Result<v2::Machine, Stop> {
+    let nodes = Some(ranks.count() as u32)
+        .filter(|&n| n > 1)
+        .or_else(|| peers_count(rest));
+    let mut m = v2_machine(
+        specs,
+        nodes,
+        fabric_flag(rest),
+        Some(bundle),
+        settings.memory,
+    )?;
+    let mine = tessera_serve::ranks::MemoryBounds {
+        device_memory_bytes: m.device_memory_bytes,
+        host_memory_bytes: m.host_memory_bytes,
+        room_bytes: m.room_bytes,
+        host_room_bytes: m.host_room_bytes,
+    };
+    let agreed = ranks
+        .sync_memory(model, settings, progress, mine)
+        .map_err(Stop::Failed)?;
+    if m.fabric.is_none() {
+        m.fabric = ranks.fabric_kind().map(String::from);
+    }
+    m.device_memory_bytes = agreed.device_memory_bytes;
+    m.host_memory_bytes = agreed.host_memory_bytes;
+    m.room_bytes = agreed.room_bytes;
+    m.host_room_bytes = agreed.host_room_bytes;
+    Ok(m)
+}
+
 /// Builds a v2 machine description from probed hardware specs.
 pub(crate) fn v2_machine(
     specs: &crate::size::Specs,

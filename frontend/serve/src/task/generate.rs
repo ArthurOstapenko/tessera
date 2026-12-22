@@ -797,7 +797,8 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let bounded = super::bounded::config(o)?;
     let recall = crate::recall::open(load, &settings)?;
     let guided = load.on("--guided");
-    let links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
+    let mut links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
+    crate::ranks::check_config(&mut links, o)?;
     let rules = user_rules(&settings)?;
     let (slots, context) = (o.slots as u64, o.max_model_len as u64);
     // Ranks keep one entry, as they did before scoring.

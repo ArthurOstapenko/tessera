@@ -683,9 +683,9 @@ pub fn run(mut options: Options) -> Result<(), String> {
 /// Binds `/health` before running `prepare` to report fetch progress.
 pub fn run_preparing<F>(probe: Options, prepare: F) -> Result<(), String>
 where
-    F: FnOnce(Option<Arc<Open>>) -> Result<Options, String> + Send + 'static,
+    F: FnOnce(crate::ranks::Ranks, Option<Arc<Open>>) -> Result<Options, String> + Send + 'static,
 {
-    run_preparing_inner(probe, move |_, _, open| prepare(open))
+    run_preparing_inner(probe, move |ranks, _, open| prepare(ranks, open))
 }
 
 fn run_preparing_inner<F>(mut probe: Options, prepare: F) -> Result<(), String>
