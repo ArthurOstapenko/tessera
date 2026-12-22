@@ -5,12 +5,7 @@
     "sizes": {"Rows": 6},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "top_k"},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -20,12 +15,7 @@
     "sizes": {"Rows": 6},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "top_k"},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -35,12 +25,7 @@
     "sizes": {"Rows": 6},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "top_k"},
     "tol": {"abs": 0.0001, "peak": 0.0}
   }

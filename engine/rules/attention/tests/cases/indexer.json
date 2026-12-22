@@ -5,16 +5,12 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4], "sizes": {"Context": 8}},
       {"slots": [0, 1], "positions": [8, 5], "sizes": {"Context": 9}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.05, "peak": 0.0}
   },
@@ -24,8 +20,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "interleaved",
     "calls": [
@@ -33,7 +27,6 @@
       {"slots": [0, 1], "positions": [8, 5], "sizes": {"Context": 9}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.05, "peak": 0.0}
   },
@@ -43,8 +36,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged16",
     "calls": [
@@ -52,7 +43,6 @@
       {"slots": [0, 1], "positions": [8, 5], "sizes": {"Context": 9}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.05, "peak": 0.0}
   },
@@ -62,16 +52,12 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4], "sizes": {"Context": 8}},
       {"slots": [0, 1], "positions": [8, 5], "sizes": {"Context": 9}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.5, "peak": 0.0}
   },
@@ -81,8 +67,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "interleaved",
     "calls": [
@@ -90,7 +74,6 @@
       {"slots": [0, 1], "positions": [8, 5], "sizes": {"Context": 9}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.5, "peak": 0.0}
   },
@@ -100,8 +83,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged16",
     "calls": [
@@ -109,7 +90,6 @@
       {"slots": [0, 1], "positions": [8, 5], "sizes": {"Context": 9}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.5, "peak": 0.0}
   },
@@ -119,17 +99,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8], "sizes": {"Context": 13}},
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -139,18 +115,14 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8], "sizes": {"Context": 13}},
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -160,8 +132,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged",
     "calls": [
@@ -170,7 +140,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -180,8 +149,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged16",
     "calls": [
@@ -190,7 +157,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -200,8 +166,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
     "layout": "paged16",
@@ -211,7 +175,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -221,8 +184,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
     "layout": "paged",
@@ -232,7 +193,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -242,17 +202,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8], "sizes": {"Context": 13}},
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -262,8 +218,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged",
     "calls": [
@@ -272,7 +226,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -282,8 +235,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged16",
     "calls": [
@@ -292,7 +243,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -302,17 +252,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8], "sizes": {"Context": 13}},
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -322,18 +268,14 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8], "sizes": {"Context": 13}},
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -343,8 +285,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged",
     "calls": [
@@ -353,7 +293,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -363,8 +302,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
     "layout": "paged16",
@@ -374,7 +311,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -384,8 +320,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
     "layout": "paged",
@@ -395,7 +329,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -405,8 +338,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged16",
     "calls": [
@@ -415,7 +346,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -425,17 +355,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8], "sizes": {"Context": 13}},
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -445,18 +371,14 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0], "positions": [0], "sizes": {"Context": 1}},
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8], "sizes": {"Context": 13}},
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -466,8 +388,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged",
     "calls": [
@@ -476,7 +396,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -486,8 +405,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
     "layout": "paged16",
     "calls": [
@@ -496,7 +413,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -506,8 +422,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
     "layout": "paged16",
@@ -517,7 +431,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -527,8 +440,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 14},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
     "layout": "paged",
@@ -538,7 +449,6 @@
       {"slots": [0, 1, 3, 3, 3, 3, 2], "positions": [13, 5, 0, 1, 2, 3, 9], "sizes": {"Context": 14}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "scatter"}, {"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -548,13 +458,8 @@
     "sizes": {"Seqs": 2, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -564,14 +469,9 @@
     "sizes": {"Seqs": 2, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -581,13 +481,8 @@
     "sizes": {"Seqs": 2, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -597,14 +492,9 @@
     "sizes": {"Seqs": 2, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -614,13 +504,8 @@
     "sizes": {"Seqs": 2, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "live": true,
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "indexer_warp"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
@@ -630,14 +515,9 @@
     "sizes": {"Seqs": 2, "Context": 9},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "bar": ["indexer_warp"],
     "live": true,
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "indexer"}, {"decline": "batched"}, {"decline": "map"}]},
     "tol": {"abs": 0.0001, "peak": 0.0}
   }

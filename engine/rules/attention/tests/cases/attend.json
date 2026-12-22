@@ -5,13 +5,8 @@
     "sizes": {"Seqs": 1, "Rows": 16, "Context": 16},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "attend"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -21,12 +16,7 @@
     "sizes": {"Seqs": 2, "Rows": 70, "Context": 93},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "attend"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -36,13 +26,8 @@
     "sizes": {"Seqs": 2, "Rows": 70, "Context": 93},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
-    "layout": "dense",
-    "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "flash"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -52,17 +37,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "attend_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -72,8 +53,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "paged16",
@@ -82,7 +61,6 @@
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "attend_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -92,17 +70,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "attend_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -112,8 +86,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "paged16",
@@ -122,7 +94,6 @@
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "attend_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -132,17 +103,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "attend_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -152,8 +119,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "paged16",
@@ -162,7 +127,6 @@
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "attend_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -172,17 +136,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "flash_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -192,8 +152,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
     "layout": "paged16",
@@ -202,7 +160,6 @@
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "flash_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -212,17 +169,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "flash_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -232,8 +185,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
     "platform": "host",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
     "layout": "paged16",
@@ -242,7 +193,6 @@
       {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"kernel": "flash_rows"},
     "tol": {"abs": 0.001, "peak": 0.0}
   },
@@ -252,17 +202,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -272,8 +218,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "interleaved",
@@ -282,7 +226,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -292,8 +235,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "paged",
@@ -302,7 +243,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -312,8 +252,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "paged16",
@@ -322,7 +260,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -332,17 +269,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -352,8 +285,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
     "layout": "interleaved",
@@ -362,7 +293,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -372,8 +302,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
     "layout": "paged",
@@ -382,7 +310,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -392,8 +319,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
     "layout": "paged16",
@@ -402,7 +327,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -412,17 +336,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -432,17 +352,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed_fused",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -452,8 +368,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed_fused",
     "live": true,
     "layout": "interleaved",
@@ -462,7 +376,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -472,8 +385,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed_fused",
     "live": true,
     "layout": "paged",
@@ -482,7 +393,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -492,8 +402,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed_fused",
     "live": true,
     "layout": "paged16",
@@ -502,7 +410,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -512,8 +419,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed",
     "live": true,
     "layout": "interleaved",
@@ -522,7 +427,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -532,8 +436,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed",
     "live": true,
     "layout": "paged",
@@ -542,7 +444,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -552,8 +453,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "bf16", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed",
     "live": true,
     "layout": "paged16",
@@ -562,7 +461,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
@@ -572,17 +470,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -592,8 +486,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "interleaved",
@@ -602,7 +494,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -612,8 +503,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "paged",
@@ -622,7 +511,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -632,8 +520,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "attend",
     "live": true,
     "layout": "paged16",
@@ -642,7 +528,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "attend_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -652,17 +537,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -672,8 +553,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
     "layout": "interleaved",
@@ -682,7 +561,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -692,8 +570,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
     "layout": "paged",
@@ -702,7 +578,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -712,8 +587,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "flash",
     "live": true,
     "layout": "paged16",
@@ -722,7 +595,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "flash_rows"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -732,17 +604,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -752,17 +620,13 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed_fused",
     "live": true,
-    "layout": "dense",
     "calls": [
       {"slots": [0, 0, 0, 0, 0, 0], "positions": [0, 1, 2, 3, 4, 5], "sizes": {"Context": 6, "Segments": 1}},
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -772,8 +636,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed_fused",
     "live": true,
     "layout": "interleaved",
@@ -782,7 +644,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -792,8 +653,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed_fused",
     "live": true,
     "layout": "paged",
@@ -802,7 +661,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -812,8 +670,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed_fused",
     "live": true,
     "layout": "paged16",
@@ -822,7 +678,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_attend"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -832,8 +687,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed",
     "live": true,
     "layout": "interleaved",
@@ -842,7 +695,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -852,8 +704,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed",
     "live": true,
     "layout": "paged",
@@ -862,7 +712,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   },
@@ -872,8 +721,6 @@
     "sizes": {"Seqs": 4, "Rows": 1, "Context": 7, "Segments": 1},
     "platform": "host",
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "fp8", "named": []},
-    "compute": "exact",
-    "knobs": [],
     "favor": "listed",
     "live": true,
     "layout": "paged16",
@@ -882,7 +729,6 @@
       {"slots": [0], "positions": [6], "sizes": {"Context": 7, "Segments": 1}}
     ],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "spread": [],
     "want": {"all": [{"kernel": "listed_mix"}, {"decline": "widen"}, {"decline": "narrow"}]},
     "tol": {"abs": 0.25, "peak": 0.0}
   }

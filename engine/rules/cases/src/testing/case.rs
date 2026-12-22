@@ -1,7 +1,9 @@
 //! The JSON form of one lowering case.
 
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use tessera_graph::DimName;
 use tessera_lower::form::{Load, kept_writable, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept, rules};
@@ -29,7 +31,9 @@ pub struct Case {
     pub sizes: BTreeMap<String, u64>,
     pub platform: Target,
     pub pins: PinSet,
+    #[serde(default = "exact")]
     pub compute: Compute,
+    #[serde(default)]
     pub knobs: Vec<String>,
     /// Rule to choose where it fits. Its wins never count.
     #[serde(default)]
@@ -41,11 +45,14 @@ pub struct Case {
     #[serde(default)]
     pub live: bool,
     /// Where kept rows lie, a `kept` layout name.
+    #[serde(default = "dense")]
     pub layout: String,
     /// Calls in order over shared kept rows. None runs once.
+    #[serde(default)]
     pub calls: Vec<Call>,
     pub gain: Gain,
     /// Noise offset and gain by weight path or `input:<port>`.
+    #[serde(default)]
     pub spread: Vec<(String, f32, f32)>,
     pub want: Want,
     /// Parity bound. Required when the want picks a step.
@@ -55,6 +62,14 @@ pub struct Case {
     /// The file the case came from.
     #[serde(skip)]
     pub file: String,
+}
+
+fn exact() -> Compute {
+    Compute::Exact
+}
+
+fn dense() -> String {
+    "dense".into()
 }
 
 /// The scale of input noise and of weight noise.
@@ -138,11 +153,41 @@ pub enum Graph {
 
 /// The device the pick check lowers for.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(try_from = "Value")]
 pub enum Target {
     /// The host this test runs on.
     Host,
     Mock(Box<Mock>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Inline {
+    Mock(Box<Mock>),
+}
+
+/// Platforms that cases share, by name.
+static PLATFORMS: LazyLock<BTreeMap<String, Mock>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("platforms.json")).expect("platforms.json parses")
+});
+
+/// Reads `"host"`, a name in `platforms.json`, or `{"mock": ..}`.
+impl TryFrom<Value> for Target {
+    type Error = String;
+
+    fn try_from(value: Value) -> Result<Self, String> {
+        let Value::String(name) = value else {
+            let Inline::Mock(mock) = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            return Ok(Target::Mock(mock));
+        };
+        if name == "host" {
+            return Ok(Target::Host);
+        }
+        match PLATFORMS.get(&name) {
+            Some(mock) => Ok(Target::Mock(Box::new(mock.clone()))),
+            None => Err(format!("no platform named {name} in platforms.json")),
+        }
+    }
 }
 
 /// A GPU platform the pick check imitates.
