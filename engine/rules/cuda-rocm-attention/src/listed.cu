@@ -82,7 +82,7 @@ TESSERA_FN void listed_stage(
     constexpr u32 VECS = DC / 4u;
     constexpr u32 TOT = 16u * VECS;
     #pragma nounroll
-    for (u32 idx = ll; idx < TOT; idx += 32u) {
+    for (u32 idx = ll; idx < TOT; idx += TESSERA_LANES) {
         u32 kr = idx / VECS;
         u32 kc = (idx % VECS) * 4u;
         u64 row_id = w_rows[kr];
@@ -123,8 +123,8 @@ TESSERA_FN void listed_body(const ListedArgs& a) {
     u32 nh = (gqa - h0 < 16u) ? (gqa - h0) : 16u;
 
     u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
+    u32 warp = tid / TESSERA_LANES;
+    u32 lane = tid % TESSERA_LANES;
     u32 col16 = lane & 15u;
     u32 half = lane >> 4u;
     u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;
@@ -440,8 +440,8 @@ TESSERA_FN void listed_grp_body(const ListedArgs& a) {
     if (live_r == 0u) return;
 
     u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
+    u32 warp = tid / TESSERA_LANES;
+    u32 lane = tid % TESSERA_LANES;
     u32 col16 = lane & 15u;
     u32 half = lane >> 4u;
     u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;

@@ -33,7 +33,7 @@ TESSERA_FN float dec_warp_sum(float v) {
 }
 
 TESSERA_FN u32 dec_ld_u32(const void* p) {
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_NO_ALLOC_LOAD()
     u32 r;
     asm("ld.global.nc.L1::no_allocate.b32 %0, [%1];" : "=r"(r) : "l"(p));
     return r;
@@ -43,7 +43,7 @@ TESSERA_FN u32 dec_ld_u32(const void* p) {
 }
 
 TESSERA_FN uint2 dec_ld_u32x2(const void* p) {
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_NO_ALLOC_LOAD()
     uint2 r;
     asm("ld.global.nc.L1::no_allocate.v2.b32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
     return r;
@@ -53,7 +53,7 @@ TESSERA_FN uint2 dec_ld_u32x2(const void* p) {
 }
 
 TESSERA_FN uint4 dec_ld_u32x4(const void* p) {
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_NO_ALLOC_LOAD()
     uint4 r;
     asm("ld.global.nc.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];"
         : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
@@ -457,7 +457,7 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     u32 sp = blockIdx.x % a.splits, rk = blockIdx.x / a.splits;
     u32 kvh = rk % a.kv_heads, row = rk / a.kv_heads;
     if (row >= a.rows) return;
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 tid = threadIdx.x, warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES;
     u32 gqa = a.heads / a.kv_heads, slot = a.slots[row], pos = a.positions[row];
     u32 from, to;
     dec_window(a, pos, from, to);
@@ -567,8 +567,8 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
             float v[DEC_WARPS][D];
         } f;
         struct {
-            u32 k[(KV_FMT == 2u && D == 128u) ? 16u : 1u][32u];
-            u32 v[(KV_FMT == 2u && D == 128u) ? 16u : 1u][32u];
+            u32 k[(KV_FMT == 2u && D == 128u) ? 16u : 1u][TESSERA_LANES];
+            u32 v[(KV_FMT == 2u && D == 128u) ? 16u : 1u][TESSERA_LANES];
         } p8;
     } sm;
     __shared__ u32 sm_slot[DEC_WARPS];
@@ -580,8 +580,8 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
     u32 row_base = (rk / a.kv_heads) * DEC_WARPS;
     if (row_base >= a.rows) return;
 
-    u32 warp = threadIdx.x >> 5u;
-    u32 lane = threadIdx.x & 31u;
+    u32 warp = threadIdx.x / TESSERA_LANES;
+    u32 lane = threadIdx.x % TESSERA_LANES;
     u32 row = row_base + warp;
     u32 rn = (a.rows - row_base < DEC_WARPS) ? (a.rows - row_base) : DEC_WARPS;
     bool live = (warp < rn);
@@ -881,7 +881,7 @@ ROCM_DEC_ENTRY_AT(rocm_dec_grp_v2_256_fp8, dec_grp_body, 256u, 2u, ROCM_DEC_GRP_
 ROCM_DEC_ENTRY_AT(rocm_dec_grp_v2_256_nvfp4, dec_grp_body, 256u, 4u, ROCM_DEC_GRP_BOUNDS)
 #endif
 
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if TESSERA_HAS_FP16_MMA()
 ROCM_DEC_ENTRY_AT(
     cuda_dec_verify_tc_v2_128_fp8, dec_verify_tc_body, 128u, 2u, DEC_TC_BOUNDS)
 #endif

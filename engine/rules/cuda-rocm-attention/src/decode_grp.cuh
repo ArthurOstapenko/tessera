@@ -11,7 +11,7 @@ using namespace tessera;
 namespace {
 
 constexpr u32 DEC_GRP_WARPS = 4u;
-constexpr u32 DEC_GRP_THREADS = DEC_GRP_WARPS * 32u;
+constexpr u32 DEC_GRP_THREADS = DEC_GRP_WARPS * TESSERA_LANES;
 constexpr u32 DEC_GRP_BQ = DEC_GRP_WARPS * 16u;
 constexpr u32 DEC_GRP_BR = 8u;
 
@@ -95,8 +95,8 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
     u32 rn = (a.rows - r0 < DEC_GRP_BR) ? (a.rows - r0) : DEC_GRP_BR;
 
     u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
+    u32 warp = tid / TESSERA_LANES;
+    u32 lane = tid % TESSERA_LANES;
     u32 col16 = lane & 15u;
     u32 half = lane >> 4u;
     u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;

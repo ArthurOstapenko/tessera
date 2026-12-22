@@ -208,7 +208,7 @@ fn live_dev(settings: &Settings, layout: &'static dyn Layout, pins: Pins) -> Dev
 #[test]
 fn qsa_dense_selection() {
     for e in ["fp8", "bf16", "f32"] {
-        assert!(cuda_qsa_dense_source().contains(&format!("tessera_qsa_dense_256_{e}")));
+        assert!(cuda_qsa_dense_source(32).contains(&format!("tessera_qsa_dense_256_{e}")));
     }
     let sizes = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
     for &(heads, kv_heads) in &[(24u64, 2u64), (12, 1), (8, 1), (3, 1)] {

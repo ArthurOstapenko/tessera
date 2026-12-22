@@ -39,6 +39,9 @@ macro_rules! xy_entry {
     };
 }
 
+use tessera_device::Backend;
+use tessera_lower::{Lanes, Needs};
+
 tessera_automod::dir!("src", private);
 
 pub(crate) use decode::{RaggedMeta, decode_target, parse_ragged_with, sunk_args};
@@ -49,6 +52,18 @@ pub use sunk::{cuda_sunk_source, rocm_sunk_source};
 pub(crate) use sunk::{qsa_dense_ok, qsa_unique_ids};
 
 pub(crate) const ROCM_FLASH_CUH: &str = include_str!("rocm_flash.cuh");
+
+/// Lanes these kernels are written for.
+const LANES: usize = 32;
+const LANE_COUNTS: Lanes = Lanes::OneOf(&[LANES]);
+
+/// Needs of a compiled kernel in this crate.
+fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> Needs {
+    Needs {
+        lanes: LANE_COUNTS,
+        ..tessera_device::needs(backend, group_bytes, group_threads)
+    }
+}
 
 const LOCAL: &[(&str, &str)] = &[
     ("rocm_flash.cuh", ROCM_FLASH_CUH),

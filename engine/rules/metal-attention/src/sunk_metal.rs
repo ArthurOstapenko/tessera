@@ -1,14 +1,16 @@
 //! Metal bf16 matrix-unit tiles for wide ragged prefill.
 
+use tessera_attention::listed::Sizes;
 use tessera_attention::listed::sunk::{
     FlashSunk, GUESS, LACKS, check_sunk, sited, sunk_accepts, sunk_emits,
 };
-use tessera_attention::listed::Sizes;
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kept::Layout;
 use tessera_lower::module::LANES;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Tree, sites};
+use tessera_lower::{
+    Arg, Draft, Kernel, Lanes, Launch, Needs, Read, Shape, Source, Step, T, Tree, sites,
+};
 
 /// Queries and keys per block.
 const BLOCK: usize = 32;
@@ -56,7 +58,7 @@ fn source() -> Source {
 
 fn needs() -> Needs {
     Needs {
-        lanes: LANES,
+        lanes: Lanes::OneOf(&[LANES]),
         group_bytes: SMEM,
         group_threads: METAL_THREADS,
         tile: true,

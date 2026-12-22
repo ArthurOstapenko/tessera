@@ -935,6 +935,10 @@ fn stand_in(d: &Draft) -> Step {
 
 /// Whether a kernel is a tree, asked once per name.
 fn made(d: &Draft) -> bool {
+    // Hand-written text may not support this lane count.
+    if d.kernel.needs().compiler {
+        return false;
+    }
     // Building a body costs more than the cover.
     static MADE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
     let name = d.kernel.name();

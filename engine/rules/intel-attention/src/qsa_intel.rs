@@ -7,8 +7,8 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Tree,
+    Arg, Backend, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source,
+    Step, T, Tree,
 };
 
 tessera_lower::knob_table! {
@@ -131,7 +131,7 @@ impl QsaSite {
 
 fn intel_needs(bytes: usize, bf16_tile: bool) -> Needs {
     Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: bytes,
         group_threads: THREADS,
         compiler: true,

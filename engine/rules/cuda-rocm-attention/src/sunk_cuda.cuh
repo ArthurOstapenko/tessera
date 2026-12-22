@@ -4,7 +4,7 @@
 using namespace tessera;
 #if defined(TESSERA_CUDA)
 namespace {
-constexpr u32 CS_WARPS = 4u, CS_BQ = CS_WARPS * 16u, CS_THREADS = CS_WARPS * 32u;
+constexpr u32 CS_WARPS = 4u, CS_BQ = CS_WARPS * 16u, CS_THREADS = CS_WARPS * TESSERA_LANES;
 #ifdef CS_NO_REL
 constexpr bool CS_HAS_REL = false;
 #else
@@ -16,11 +16,13 @@ constexpr u32 CS_RD = 16u, CS_NONE = 0xffffffffu;
 constexpr float CS_FLOOR = -1e30f, CS_CUT = -1e20f, CS_LOG2E = 1.4426950408889634f;
 // Native QMMA FP8 exists on sm_89 and sm_120+.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#define CS_FP8_MMA 1
 constexpr bool CS_HAVE_FP8 = true;
 #ifndef CS_FP8_MIN_BLOCKS
 #define CS_FP8_MIN_BLOCKS 3
 #endif
 #else
+#define CS_FP8_MMA 0
 constexpr bool CS_HAVE_FP8 = false;
 #ifndef CS_FP8_MIN_BLOCKS
 #define CS_FP8_MIN_BLOCKS 2
@@ -33,7 +35,7 @@ constexpr bool CS_HAVE_FP8 = false;
 #define CS_MIN_BLOCKS 2
 #endif
 // D=256 native FP8 matches sm_120+ mxfp8_tile.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if TESSERA_HAS_MXFP8_MMA()
 constexpr bool CS_HAVE_FP8_256 = true;
 #else
 constexpr bool CS_HAVE_FP8_256 = false;
@@ -43,7 +45,7 @@ template <> struct CsKvElem<true> { using type = u8; };
 TESSERA_FN float cs_exp2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 TESSERA_FN u32 cs_pack_bf16(float lo, float hi) { return mma::f32x2_to_bf16x2(lo, hi); }
 TESSERA_FN u32 cs_pack_mma(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_BF16()
     return mma::f32x2_to_bf16x2(lo, hi);
 #else
     return prim::to_fp16x2(lo, hi);
@@ -58,7 +60,7 @@ TESSERA_FN void cs_store_out2(u16* p, float a, float b) { *reinterpret_cast<u32*
 TESSERA_FN void cs_store_out4(float* p, float a, float b, float c, float d) { *reinterpret_cast<float4*>(p) = make_float4(a, b, c, d); }
 TESSERA_FN void cs_store_out4(u16* p, float a, float b, float c, float d) { *reinterpret_cast<uint2*>(p) = make_uint2(cs_pack_bf16(a, b), cs_pack_bf16(c, d)); }
 TESSERA_FN u32 cs_e4m3x2(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#if CS_FP8_MMA
     u16 out; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(lo), "f"(hi)); return out;
 #else
     (void)lo; (void)hi; return 0u;
@@ -67,7 +69,7 @@ TESSERA_FN u32 cs_e4m3x2(float lo, float hi) {
 TESSERA_FN u32 cs_pack_e4m3x4(float a, float b, float c, float d) { return cs_e4m3x2(a, b) | (cs_e4m3x2(c, d) << 16u); }
 TESSERA_FN void cs_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) { mma::mma_staged_m16n8k16(d, a, b); }
 TESSERA_FN void cs_mma_fp8(float d[4], const u32 a[4], const u32 b[2]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#if CS_FP8_MMA
     asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #else
@@ -77,7 +79,7 @@ TESSERA_FN void cs_mma_fp8(float d[4], const u32 a[4], const u32 b[2]) {
 TESSERA_FN void cs_ldm_x4(u32 d[4], const void* s) { mma::ldmatrix_x4(d, s); }
 TESSERA_FN void cs_ldm_x4_t(u32 d[4], const void* s) { mma::ldmatrix_x4_trans(d, s); }
 TESSERA_FN void cs_cp_async(void* dst, const void* src, u32 bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_ASYNC_COPY()
     u32 a = u32(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes) : "memory");
 #else
@@ -87,12 +89,12 @@ TESSERA_FN void cs_cp_async(void* dst, const void* src, u32 bytes) {
 }
 TESSERA_FN void cs_cp_async16(void* dst, const void* src) { cs_cp_async(dst, src, 16u); }
 TESSERA_FN void cs_cp_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_ASYNC_COPY()
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 TESSERA_FN void cs_cp_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_ASYNC_COPY()
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 #endif
 }
@@ -120,7 +122,7 @@ TESSERA_FN bool cs_fast_row0(u32 slot, u32 k0, u32 bk, u32 ring_k0, u32 kept_mod
 template <u32 KV_FMT> TESSERA_FN uint4 cs_load8_bf16(const u8* buf, u64 off) {
     if constexpr (KV_FMT == 1u) {
         uint4 v = *reinterpret_cast<const uint4*>(buf + (off << 1u));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_BF16()
         return v;
 #else
         return make_uint4(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y), mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
@@ -128,7 +130,7 @@ template <u32 KV_FMT> TESSERA_FN uint4 cs_load8_bf16(const u8* buf, u64 off) {
     }
     if constexpr (KV_FMT == 2u) {
         uint2 raw = *reinterpret_cast<const uint2*>(buf + off);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TESSERA_HAS_BF16()
         float4 lo = prim::from_e4m3x4(raw.x), hi = prim::from_e4m3x4(raw.y);
         return make_uint4(cs_pack_mma(lo.x, lo.y), cs_pack_mma(lo.z, lo.w), cs_pack_mma(hi.x, hi.y), cs_pack_mma(hi.z, hi.w));
 #else

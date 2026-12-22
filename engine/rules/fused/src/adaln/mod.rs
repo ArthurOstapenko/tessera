@@ -100,7 +100,7 @@ fn adaln_accepts(k: &Adaln, input: usize, form: &dyn Stored) -> bool {
 
 fn adaln_needs(k: &Adaln) -> Needs {
     Needs {
-        lanes: k.lanes,
+        lanes: k.lanes.into(),
         group_bytes: if k.warps > 1 { 8 * k.warps } else { 0 },
         group_threads: k.warps * k.lanes,
         ..Needs::default()

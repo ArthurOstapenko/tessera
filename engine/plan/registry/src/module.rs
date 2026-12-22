@@ -17,13 +17,13 @@ use std::sync::Mutex;
 pub use tessera_graph::same_text;
 use tessera_mem::Backend;
 use tessera_steps::guards;
-use tessera_steps::{Needs, define_prefix, prefixed};
+use tessera_steps::{Lanes, Needs, define_prefix, prefixed};
 
 /// Lanes in one group of a kernel file's threads.
 pub const LANES: usize = 32;
 
-/// The define that carries `LANES` into a text.
-const LANES_DEFINE: &str = "TESSERA_LANES";
+/// The define that carries a lane count into a text.
+pub const LANES_DEFINE: &str = "TESSERA_LANES";
 
 /// A base value that reaches kernel text as a `#define`.
 #[derive(Clone, Copy, Debug)]
@@ -380,7 +380,7 @@ impl Module {
     /// Needs of a compiled kernel in this file.
     pub fn needs(&self, group_bytes: usize, group_threads: usize) -> Needs {
         Needs {
-            lanes: LANES,
+            lanes: Lanes::OneOf(&[LANES]),
             group_bytes,
             group_threads,
             compiler: true,

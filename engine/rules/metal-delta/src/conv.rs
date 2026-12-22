@@ -2,12 +2,12 @@
 
 use crate::delta_metal::{GUESS, LACKS, SOURCE};
 use crate::{io_match, plain_bf16};
-use tessera_lower::sites::match_conv_site as match_site;
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::sites::match_conv_site as match_site;
 use tessera_lower::{
-    Arg, Draft, Extent, Keeping, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
-    Tree, load_key,
+    Arg, Draft, Extent, Keeping, Kernel, Lanes, Launch, Load, Needs, Read, Shape, Source, Step, T,
+    Term, Tree, load_key,
 };
 
 const MAX_TAPS: usize = 16;
@@ -93,7 +93,7 @@ fn conv_accepts(k: &MetalConv, input: usize, form: &dyn Stored) -> bool {
 
 fn conv_needs(k: &MetalConv) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: CONV_SMEM,
         group_threads: k.threads(),
         compiler: true,

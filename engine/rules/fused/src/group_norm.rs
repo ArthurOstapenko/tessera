@@ -450,7 +450,7 @@ fn merge_accepts(_: &GnMerge, input: usize, form: &dyn Stored) -> bool {
 
 fn merge_needs(k: &GnMerge) -> Needs {
     Needs {
-        lanes: k.lanes,
+        lanes: k.lanes.into(),
         group_bytes: 3 * 4 * k.lanes,
         group_threads: k.lanes,
         ..Needs::default()

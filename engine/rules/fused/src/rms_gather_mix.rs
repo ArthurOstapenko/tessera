@@ -276,7 +276,7 @@ fn rgm_emits(k: &RmsGatherMix, form: &dyn Stored) -> bool {
 
 fn rgm_needs(k: &RmsGatherMix) -> Needs {
     Needs {
-        lanes: k.lanes,
+        lanes: k.lanes.into(),
         group_bytes: if k.warps > 1 { 4 * k.warps as usize } else { 0 },
         group_threads: k.warps as usize * k.lanes,
         ..Needs::default()

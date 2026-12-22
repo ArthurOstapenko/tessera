@@ -304,7 +304,7 @@ fn softmax_shape(k: &LaneSoftmax) -> Shape {
 fn softmax_needs(k: &LaneSoftmax) -> Needs {
     if k.block {
         Needs {
-            lanes: k.lanes,
+            lanes: k.lanes.into(),
             group_bytes: 8 * WARPS as usize,
             group_threads: block_threads(k.lanes),
             ..Needs::default()

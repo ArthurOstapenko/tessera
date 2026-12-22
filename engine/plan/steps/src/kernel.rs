@@ -6,7 +6,7 @@ use crate::plan::Step;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::fmt;
+use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -400,11 +400,51 @@ pub struct Crossing {
     pub len: usize,
 }
 
+/// The lanes a kernel runs together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Lanes {
+    #[default]
+    Any,
+    /// Text built for this count.
+    Exactly(usize),
+    /// Text that supports each listed count.
+    OneOf(&'static [usize]),
+}
+
+impl Lanes {
+    pub fn fits(self, lanes: usize) -> bool {
+        match self {
+            Lanes::Any => true,
+            Lanes::Exactly(n) => n == lanes,
+            Lanes::OneOf(list) => list.contains(&lanes),
+        }
+    }
+}
+
+/// Zero lanes is any count.
+impl From<usize> for Lanes {
+    fn from(lanes: usize) -> Self {
+        match lanes {
+            0 => Lanes::Any,
+            n => Lanes::Exactly(n),
+        }
+    }
+}
+
+impl Display for Lanes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Lanes::Any => write!(f, "any"),
+            Lanes::Exactly(n) => write!(f, "{n}"),
+            Lanes::OneOf(list) => write!(f, "one of {list:?}"),
+        }
+    }
+}
+
 /// A kernel's needs from the device to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Needs {
-    /// Exactly this many lanes together, or zero for any.
-    pub lanes: usize,
+    pub lanes: Lanes,
     pub group_bytes: usize,
     /// Dynamic shared memory opted in per block.
     pub dynamic_shared: usize,
@@ -436,7 +476,7 @@ impl Default for Needs {
 impl Needs {
     /// Nothing asked of the device.
     pub const NONE: Self = Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: 0,
         dynamic_shared: 0,
         group_threads: 0,
@@ -453,7 +493,7 @@ impl Needs {
     /// Hand-written Metal text in 32-lane SIMD groups.
     pub fn metal(group_threads: usize, group_bytes: usize) -> Self {
         Needs {
-            lanes: 32,
+            lanes: Lanes::OneOf(&[32]),
             group_bytes,
             group_threads,
             compiler: true,
@@ -465,7 +505,7 @@ impl Needs {
     /// SIMD groups of `lanes`, in groups of 256 threads.
     pub fn lanes(lanes: usize) -> Self {
         Needs {
-            lanes,
+            lanes: lanes.into(),
             group_threads: 256,
             ..Needs::default()
         }
@@ -482,7 +522,7 @@ impl Needs {
     pub fn fits(&self, platform: &LowerPlatform) -> bool {
         let limits = &platform.limits;
         let max_dyn = limits.dynamic_group_bytes.max(limits.group_bytes);
-        (self.lanes == 0 || self.lanes == limits.lanes)
+        self.lanes.fits(limits.lanes)
             && self.group_bytes <= limits.group_bytes
             && (self.dynamic_shared == 0 || self.dynamic_shared <= max_dyn)
             && self.group_threads <= limits.group_threads
@@ -525,7 +565,7 @@ impl Needs {
         if self.tile && platform.tile().is_none() {
             return Some("requires matrix tiles".into());
         }
-        if self.lanes != 0 && self.lanes != limits.lanes {
+        if !self.lanes.fits(limits.lanes) {
             return Some(format!(
                 "requires {} lanes, device has {}",
                 self.lanes, limits.lanes

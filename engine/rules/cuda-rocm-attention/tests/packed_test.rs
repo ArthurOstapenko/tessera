@@ -111,7 +111,7 @@ fn to_bf16(t: &Tensor) -> Tensor {
 
 #[test]
 fn packed_gpu_selection() {
-    for src in [packed_cuda_source(), packed_rocm_source()] {
+    for src in [packed_cuda_source(32), packed_rocm_source(32)] {
         for e in ["d16", "d64", "d80", "d128"] {
             assert!(src.contains(&format!("fa2_packed_{e}")), "missing {e}");
         }
@@ -291,8 +291,8 @@ fn packed_matches_cpu() {
 
 #[test]
 fn packed_launch_bounds_knobs() {
-    assert_eq!(bare_bounds(packed_cuda_source(), Backend::Cuda), 0);
-    assert_eq!(bare_bounds(packed_rocm_source(), Backend::Rocm), 0);
+    assert_eq!(bare_bounds(packed_cuda_source(32), Backend::Cuda), 0);
+    assert_eq!(bare_bounds(packed_rocm_source(32), Backend::Rocm), 0);
     let (g16, g128) = (packed_graph(4, 2, 16, true), packed_graph(16, 8, 128, true));
     let tuned = |be, arch, spec: &[&str]| {
         common::with_knobs(&Device::default().on(mock_gpu(be, arch)), spec)

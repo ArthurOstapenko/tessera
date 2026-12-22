@@ -507,7 +507,7 @@ fn attend_source(k: &ListedAttend) -> Source {
 fn attend_needs(k: &ListedAttend) -> Needs {
     let warps = k.1 as usize;
     Needs {
-        lanes: k.3,
+        lanes: k.3.into(),
         group_bytes: 4 * (warps * (k.0.width + 2)),
         group_threads: warps * k.3,
         lacks: split::lacks(k.2),

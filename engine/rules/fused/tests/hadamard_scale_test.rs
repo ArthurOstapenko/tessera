@@ -75,7 +75,7 @@ fn hadamard_scale_rocm_64() {
         let ns: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         assert_eq!(ns, ["scale_hadamard", "hadamard_scale"], "{ns:?}");
         for step in &plan.steps {
-            assert_eq!(step.kernel.needs().lanes, 64);
+            assert_eq!(step.kernel.needs().lanes, tessera_lower::Lanes::Exactly(64));
             let Source::Made(body) = step.kernel.source() else {
                 panic!("expected generated source");
             };

@@ -18,8 +18,8 @@ struct CsSmem {
     alignas(16) typename CsKvElem<USE_FP8>::type s_k[BK][D], s_v[BK][D];
     alignas(16) u16 kr[CS_HAS_REL ? (CS_BQ + BK) : 1u][CS_HAS_REL ? CS_RD : 1u];
     u32 slot_s[CS_BQ], pos_s[CS_BQ], from_s[CS_BQ], to_s[CS_BQ]; u64 krow_s[BK]; float sb_s[BK]; u8 khost_s[BK];
-    alignas(16) u32 q_s[Q_SK > 0u ? CS_WARPS : 1u][Q_SK > 0u ? Q_SK : 1u][Q_SK > 0u ? 32u : 1u][Q_SK > 0u ? 4u : 1u];
-    alignas(16) u32 r_s[(USE_FP8 && CS_HAS_REL) ? CS_WARPS : 1u][(USE_FP8 && CS_HAS_REL) ? 32u : 1u][(USE_FP8 && CS_HAS_REL) ? 4u : 1u];
+    alignas(16) u32 q_s[Q_SK > 0u ? CS_WARPS : 1u][Q_SK > 0u ? Q_SK : 1u][Q_SK > 0u ? TESSERA_LANES : 1u][Q_SK > 0u ? 4u : 1u];
+    alignas(16) u32 r_s[(USE_FP8 && CS_HAS_REL) ? CS_WARPS : 1u][(USE_FP8 && CS_HAS_REL) ? TESSERA_LANES : 1u][(USE_FP8 && CS_HAS_REL) ? 4u : 1u];
     float q_inv_s[USE_FP8 ? CS_BQ : 1u];
     u32 meta_s[16];
     u32 wspan_s[CS_WARPS][4];
@@ -68,7 +68,7 @@ TESSERA_FN void cs_stage_kv(typename CsKvElem<USE_FP8>::type (&dst)[CS_BK_V<D, U
     constexpr u32 BK = CS_BK_V<D, USE_FP8>, ELEMS = USE_FP8 ? 16u : 8u, VECS = D / ELEMS;
     constexpr u32 ROWS_STEP = CS_THREADS / VECS, STEPS = BK / ROWS_STEP;
     u32 kt = (k0 < kv_end) ? min(kv_end - k0, BK) : 0u;
-    u32 vec_id = tid & (VECS - 1u), kc = vec_id * ELEMS, base_kr = tid / VECS, leader = (tid & 31u) & ~(VECS - 1u);
+    u32 vec_id = tid & (VECS - 1u), kc = vec_id * ELEMS, base_kr = tid / VECS, leader = (tid % TESSERA_LANES) & ~(VECS - 1u);
     if constexpr (USE_FP8 || KV_FMT == 1u) {
         if (use_fast_row0) {
             constexpr u64 EB = USE_FP8 ? 1ull : 2ull;
@@ -222,7 +222,7 @@ TESSERA_FN void cs_attend_slot(
     constexpr bool ASYNC_KV = (KV_FMT == 1u) || USE_FP8;
     constexpr bool FAST_STAGE = CsSmem<D, USE_FP8>::FAST_STAGE;
     constexpr bool FAST_KV = USE_FP8 || (KV_FMT == 1u);
-    u32 warp = tid >> 5u, lane = tid & 31u, l = lane & 3u;
+    u32 warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES, l = lane & 3u;
     CsSpan sp = cs_pass_span<D, USE_FP8>(
         sm, positions, sm.meta_s[1], sm.meta_s[2], slot, keys, before, after, rel_mode, rel_win, warp, tid);
     if (lane == 0u) {
@@ -277,7 +277,7 @@ TESSERA_FN void cs_attend_slot(
                 bool all_in = (k0 >= sm.wspan_s[warp][2]) && (k0 + BK <= sm.wspan_s[warp][3]);
                 float sc[NT_K][4];
                 constexpr u32 Q_RK = CsSmem<D, USE_FP8>::Q_RK;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if TESSERA_FP16_MMA_K4()
                 if constexpr (!USE_FP8) {
                     u32 r = mma::sm70_qp_r(lane), qp = mma::sm70_qp_id(lane);
 #pragma unroll
@@ -513,7 +513,7 @@ TESSERA_FN void cs_attend_slot(
                         }
                     }
                 } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if TESSERA_FP16_MMA_K4()
                     u32 r = mma::sm70_qp_r(lane), qp = mma::sm70_qp_id(lane);
 #pragma unroll
                     for (u32 ks = 0u; ks < P_KS; ks++) mma::sm70_prep_a(p_a[ks], p_a[ks], lane);
@@ -555,7 +555,7 @@ TESSERA_FN void cs_attend_slot(
     }
     asm volatile("" ::: "memory");
     u32 e_hq = sm.meta_s[0], e_q0 = sm.meta_s[1], e_slot = sm.meta_s[8];
-    u32 e_ql0 = (tid >> 5u) * 16u + ((tid & 31u) >> 2u), e_ql1 = e_ql0 + 8u;
+    u32 e_ql0 = (tid / TESSERA_LANES) * 16u + ((tid % TESSERA_LANES) >> 2u), e_ql1 = e_ql0 + 8u;
     u32 e_row0 = e_q0 + e_ql0, e_row1 = e_q0 + e_ql1;
     if ((e_row0 < rows) && (sm.slot_s[e_ql0] == e_slot))
         cs_store_row<D, USE_FP8>(out, o_acc, 0u, e_row0, e_hq, heads, m_max0, l_sum0, sinks, sink_mode, tid & 3u);
@@ -586,7 +586,7 @@ TESSERA_FN u32 cs_nth_start(const u32* slots, u32 rows, u32 e, u32* scratch, u32
         bool hit = cs_inner_start(slots, rows, r);
         u32 n = u32(__syncthreads_count(hit));
         if (seen + n > e) {
-            u32 warp = tid >> 5u, lane = tid & 31u, ball = __ballot_sync(0xffffffffu, hit);
+            u32 warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES, ball = __ballot_sync(0xffffffffu, hit);
             if (lane == 0u) scratch[warp] = __popc(ball);
             __syncthreads();
             u32 rank = seen + __popc(ball & ((1u << lane) - 1u));
@@ -638,7 +638,7 @@ TESSERA_FN void cs_sunk_body(
     }
     u32 q0 = ((n_qblk - 1u) - q_rev) * CS_BQ, live_q = (q0 < rows) ? min(rows - q0, CS_BQ) : 0u;
     if (live_q == 0u) return;
-    u32 warp = tid >> 5u, lane = tid & 31u, l = lane & 3u;
+    u32 warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES, l = lane & 3u;
     u32 row0 = q0 + warp * 16u + (lane >> 2u), row1 = row0 + 8u;
     if (tid < CS_BQ) sm.slot_s[tid] = (tid < live_q) ? slots[q0 + tid] : CS_NONE;
     __syncthreads();
@@ -692,7 +692,7 @@ TESSERA_FN void cs_sunk_body(
                 float2 a1 = cs_load_q2(qp1 + c0), a3 = cs_load_q2(qp1 + c1);
                 qv[1] = cs_pack_mma(a1.x * sc_l2, a1.y * sc_l2); qv[3] = cs_pack_mma(a3.x * sc_l2, a3.y * sc_l2);
             }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if TESSERA_FP16_MMA_K4()
             mma::sm70_prep_a(qv, qv, lane);
 #endif
             if (ks < Q_RK) {

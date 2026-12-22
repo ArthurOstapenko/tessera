@@ -872,7 +872,7 @@ fn tiled_needs(schedule: &Schedule, parts: u32, lanes: usize) -> Needs {
         _ => 4 * (parts * bm + bn) * (bk / 2 + pad),
     };
     Needs {
-        lanes,
+        lanes: lanes.into(),
         group_bytes,
         group_threads: schedule.threads(lanes),
         tile: true,

@@ -2,6 +2,7 @@
 
 pub use crate::abi::Layout;
 use crate::abi::{Body, Decl, Entry, Member, Named, Struct};
+use std::fmt::{self, Display, Formatter};
 use std::sync::LazyLock;
 use tessera_mem::form::Form as Storage;
 
@@ -578,3 +579,83 @@ layout!(ImageStep = "image_step" {
     guidance: Ref,
     seed: Ref,
 });
+
+/// CUDA chips, by `__CUDA_ARCH__`: sm_89 is 890.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Sm {
+    From(u32),
+    Only(u32),
+    Never,
+}
+
+/// A chip feature. `#if NAME()` needs the header.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Feature {
+    pub name: &'static str,
+    about: &'static str,
+    pub sm: Sm,
+    pub gfx12: bool,
+}
+
+/// Declares the features, one line each.
+macro_rules! features {
+    ($($(#[doc = $about:literal])+ $name:ident = $sm:expr, $gfx12:literal;)*) => {
+        pub(crate) const FEATURES: &[Feature] = &[$(Feature {
+            name: stringify!($name),
+            about: concat!($($about),+),
+            sm: $sm,
+            gfx12: $gfx12,
+        }),*];
+    };
+}
+
+features! {
+    /// The matrix unit multiplies fp16 tiles.
+    TESSERA_HAS_FP16_MMA = Sm::From(700), false;
+    /// The fp16 tile is 8x8x4.
+    TESSERA_FP16_MMA_K4 = Sm::Only(700), false;
+    /// Converts to bf16 and multiplies bf16 tiles.
+    TESSERA_HAS_BF16 = Sm::From(800), false;
+    /// Copies global to shared memory without waiting.
+    TESSERA_HAS_ASYNC_COPY = Sm::From(800), false;
+    /// Loads can leave the L1 cache unchanged.
+    TESSERA_HAS_NO_ALLOC_LOAD = Sm::From(800), false;
+    /// Converts fp8 in hardware.
+    TESSERA_HAS_FP8_CVT = Sm::From(890), true;
+    /// The matrix unit multiplies mxfp8 tiles.
+    TESSERA_HAS_MXFP8_MMA = Sm::From(1200), false;
+    /// A lane holds four words of an fp16 tile.
+    TESSERA_WMMA_FOUR_WORDS = Sm::Never, true;
+}
+
+impl Display for Feature {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let (name, about) = (self.name, self.about);
+        writeln!(f, "\n//{about}")?;
+        let gfx12 = "defined(__GFX12__)";
+        match self.sm {
+            Sm::From(n) => write!(f, "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= {n}")?,
+            Sm::Only(n) => write!(f, "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == {n}")?,
+            Sm::Never => {
+                assert!(self.gfx12, "{name} is on for no chip");
+                write!(f, "#if {gfx12}")?;
+            }
+        }
+        if self.gfx12 && !matches!(self.sm, Sm::Never) {
+            write!(f, " || {gfx12}")?;
+        }
+        writeln!(f, "\n#define {name}() 1\n#else\n#define {name}() 0\n#endif")
+    }
+}
+
+/// The header `tessera/1/chip.h`.
+pub(crate) fn chip() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        let mut out = String::from("// Hardware facts, generated from Rust.\n");
+        for feature in FEATURES {
+            out.push_str(&feature.to_string());
+        }
+        out
+    });
+    &TEXT
+}

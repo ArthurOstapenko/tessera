@@ -236,7 +236,7 @@ fn wide_run(name: &str) -> Vec<&'static str> {
                 }
             }
             for step in &plan.steps {
-                if step.kernel.needs().lanes == 64 {
+                if step.kernel.needs().lanes == tessera_lower::Lanes::Exactly(64) {
                     ran.insert(step.kernel.name());
                 }
             }

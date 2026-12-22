@@ -9,7 +9,7 @@ using namespace tessera;
 namespace {
 
 constexpr u32 DEC_WARPS = 4u;
-constexpr u32 DEC_THREADS = 128u;
+constexpr u32 DEC_THREADS = DEC_WARPS * TESSERA_LANES;
 constexpr u32 DEC_REL_DIM = 16u;
 constexpr float DEC_LOG2E = 1.4426950408889634f;
 

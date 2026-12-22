@@ -7,8 +7,8 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Mask, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Attn, Draft, Kernel, Launch, Load, Needs, Read, Source, Step, T, Tree, module::LANES,
-    sites,
+    Arg, Attn, Draft, Kernel, Lanes, Launch, Load, Needs, Read, Source, Step, T, Tree,
+    module::LANES, sites,
 };
 
 pub mod sunk;
@@ -912,7 +912,7 @@ pub(crate) fn stream_floats(w: usize, bk: u32, held: bool) -> usize {
 pub(crate) fn flash_needs(a: &Attn, bk: u32, held: bool) -> Needs {
     let floats = stream_floats(chunk(a.width), bk, held) + BQ as usize;
     Needs {
-        lanes: LANES,
+        lanes: Lanes::OneOf(&[LANES]),
         group_bytes: 4 * floats,
         group_threads: THREADS as usize,
         tile: true,

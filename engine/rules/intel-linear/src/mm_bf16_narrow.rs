@@ -3,7 +3,8 @@
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::{MatmulBase, check_mm_base_with};
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Backend, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");
@@ -142,7 +143,7 @@ fn narrow_smem(k: &NarrowMm) -> usize {
 
 fn narrow_needs(k: &NarrowMm) -> Needs {
     Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: narrow_smem(k),
         group_threads: THREADS,
         compiler: true,

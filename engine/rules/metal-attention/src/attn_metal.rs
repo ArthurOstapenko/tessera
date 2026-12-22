@@ -5,7 +5,8 @@ use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
 tessera_lower::knob_table! {
@@ -216,7 +217,7 @@ fn attn_accepts(k: &MetalAttn, input: usize, form: &dyn Stored) -> bool {
 
 fn attn_needs(s: &Spec) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: if s.prefill {
             pf_smem(s.width)
         } else {
@@ -375,7 +376,7 @@ fn combine_needs() -> Needs {
     Needs {
         lacks: LACKS,
         compiler: true,
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_threads: THREADS,
         ..Needs::default()
     }

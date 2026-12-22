@@ -206,7 +206,7 @@ fn scales_accepts(k: &RmsMixScales, input: usize, form: &dyn Stored) -> bool {
 
 fn scales_needs(k: &RmsMixScales) -> Needs {
     Needs {
-        lanes: k.lanes,
+        lanes: k.lanes.into(),
         group_bytes: if k.warps > 1 { 4 * k.warps as usize } else { 0 },
         group_threads: k.warps as usize * k.lanes,
         ..Needs::default()

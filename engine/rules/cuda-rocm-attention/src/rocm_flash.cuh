@@ -1,4 +1,5 @@
 #include <tessera/1/core>
+#include <tessera/1/mma>
 
 using namespace tessera;
 
@@ -64,7 +65,7 @@ TESSERA_FN float flash_xor16_f32(float x) {
 
 // Expands two finite OCP E4M3 bytes directly to packed FP16x2.
 TESSERA_FN u32 flash_e4m3x2_to_f16x2(u32 p, bool hi) {
-#if defined(__GFX12__)
+#if TESSERA_HAS_FP8_CVT()
     typedef float v2f __attribute__((ext_vector_type(2)));
     v2f v = hi ? __builtin_amdgcn_cvt_pk_f32_fp8(p, true)
                : __builtin_amdgcn_cvt_pk_f32_fp8(p, false);
@@ -213,8 +214,8 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
 #if defined(__GFX12__)
     if constexpr (D == 256u && THREADS == 128u && (KV_FMT == 1u || KV_FMT == 2u)) {
         // Four warps stage four D=256 rows per step.
-        u32 warp = tid >> 5u;
-        u32 lane = tid & 31u;
+        u32 warp = tid / TESSERA_LANES;
+        u32 lane = tid % TESSERA_LANES;
         u32 kc = lane << 3u;
 #pragma unroll 2
         for (u32 r0 = 0u; r0 < BK; r0 += 4u) {
@@ -261,7 +262,7 @@ TESSERA_FN flash_frag flash_vf(const _Float16 (&s_vt)[D][BK], u32 dt, u32 nt, u3
     static_assert(BK <= 32u, "swizzle invariant requires BK <= 32");
     u32 d0 = lane & 15u;
     u32 sw = flash_swiz<BK>(d0);
-#if defined(__GFX12__)
+#if TESSERA_WMMA_FOUR_WORDS()
     const _Float16* base = &s_vt[d0][(nt * 16u + prim::wmma_koff(lane)) ^ sw];
     flash_u32x4 v = *reinterpret_cast<const flash_u32x4*>(base + dt * (16u * BK));
     return __builtin_bit_cast(flash_frag, v);
@@ -449,7 +450,7 @@ TESSERA_FN flash_frag flash_prob_frag(flash_f32x8 sv, float m_safe, u32 sel0, u3
     u32 u1 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p2, p3));
     u32 u2 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p4, p5));
     u32 u3 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p6, p7));
-#if defined(__GFX12__)
+#if TESSERA_WMMA_FOUR_WORDS()
     (void)sel0;
     (void)sel1;
     flash_u32x4 pw = {u0, u1, u2, u3};
@@ -553,7 +554,7 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
 
 constexpr u32 SUNK_WARPS = 4u;
 constexpr u32 SUNK_BQ = SUNK_WARPS * 16u;
-constexpr u32 SUNK_THREADS = SUNK_WARPS * 32u;
+constexpr u32 SUNK_THREADS = SUNK_WARPS * TESSERA_LANES;
 constexpr u32 SUNK_NONE = 0xffffffffu;
 
 template <u32 D>
@@ -564,7 +565,7 @@ TESSERA_FN u32 sunk_swiz_d(u32 r, u32 c) {
 // Loads one Q or K fragment from swizzled LDS.
 template <u32 R, u32 D>
 TESSERA_FN flash_frag sunk_frag(const _Float16 (&mat)[R][D], u32 row, u32 ks, u32 lane) {
-#if defined(__GFX12__)
+#if TESSERA_WMMA_FOUR_WORDS()
     flash_u32x4 v = *reinterpret_cast<const flash_u32x4*>(
         &mat[row][sunk_swiz_d<D>(row, ks * 16u + prim::wmma_koff(lane))]);
     return __builtin_bit_cast(flash_frag, v);

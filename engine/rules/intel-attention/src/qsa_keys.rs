@@ -4,8 +4,8 @@ use tessera_graph::{DType, Op, Order};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout, RowMap};
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
-    Tree,
+    Arg, Backend, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
 const SOURCE: &str = include_str!("qsa_keys.kernel");
@@ -108,7 +108,7 @@ fn keys_source(dim: usize) -> Source {
     accepts = keys_accepts,
     emits = keys_emits,
     needs = Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: keys_smem(&self.0),
         group_threads: keys_threads(self.0.dim),
         compiler: true,

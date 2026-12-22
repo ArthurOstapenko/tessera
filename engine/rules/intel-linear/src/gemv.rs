@@ -6,7 +6,8 @@ use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accept
 use tessera_linear::{MmDims, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Backend, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term,
+    Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");
@@ -308,7 +309,7 @@ struct IntelGemv {
 
 fn gemv_needs(k: &IntelGemv) -> Needs {
     Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: k.sched.smem(k.kind, k.split, k.chunk, k.reg, k.maxm, k.v2),
         group_threads: k.sched.threads(k.kind, k.split, k.chunk),
         compiler: true,

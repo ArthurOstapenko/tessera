@@ -1,6 +1,7 @@
 //! Native packed varlen FlashAttention-2 rules for CUDA and ROCm.
 
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
+use crate::{LANES, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
 use tessera_graph::{DimName, Mask, Op, Order, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -49,11 +50,12 @@ fn packed_entry(width: usize, dense: bool) -> &'static str {
 
 tessera_device::device_module!(
     pub packed_cuda_source,
-    packed_cuda_source_with = Cuda("packed.kernel", PACKED_KERNEL, crate::LOCAL)
+    packed_cuda_source_with = Cuda("packed.kernel", PACKED_KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS)
 );
-tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS));
 
 fn packed_source(
+    lanes: usize,
     rocm: bool,
     entry: &'static str,
     bound: Option<usize>,
@@ -72,9 +74,9 @@ fn packed_source(
     ];
     let defs = defs.into_iter().flatten();
     if rocm {
-        Source::rocm(cuda_prefixed(packed_rocm_source(), defs), entry)
+        Source::rocm(cuda_prefixed(packed_rocm_source(lanes), defs), entry)
     } else {
-        packed_cuda_source_with(entry, defs)
+        packed_cuda_source_with(lanes, entry, defs)
     }
 }
 
@@ -117,7 +119,7 @@ fn packed_threads(rocm: bool, width: usize) -> usize {
 fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
     let hpad = packed_hpad(width);
     let bq = packed_bq(rocm, width);
-    let warps = packed_threads(rocm, width) / 32;
+    let warps = packed_threads(rocm, width) / LANES;
     let bounds = (bq * 2 + warps * 2) * 4;
     if rocm {
         let bk = packed_bk(true, width);
@@ -140,6 +142,7 @@ fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
     needs = packed_needs(self),
     order = Order::PerConfig,
     source = packed_source(
+        self.lanes,
         self.rocm,
         packed_entry(self.attn.width, self.dense),
         self.min_blocks,
@@ -151,6 +154,7 @@ fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
     unproven,
 )]
 struct PackedAttend {
+    lanes: usize,
     attn: Attn,
     scale: f32,
     rocm: bool,
@@ -335,6 +339,7 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
     let (k, ks, ko) = peel_row_slice(tree, site.k, total_rows, kvw);
     let (v, vs, vo) = peel_row_slice(tree, site.v, total_rows, kvw);
     let kernel = PackedAttend {
+        lanes: tree.lanes,
         attn: a,
         scale: site.scale,
         rocm,

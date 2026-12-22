@@ -9,7 +9,8 @@ use tessera_lower::ir::{BinOp, Body, Expr, Stmt, Ty};
 use tessera_lower::kernels::finish;
 use tessera_lower::prelude::*;
 use tessera_lower::{
-    Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, plan_target,
+    Backend, Compute, Draft, GUESS, Kernel, Lanes, Launch, Load, Needs, Shape, Step, T, Tree,
+    plan_target,
 };
 
 use crate::tiled_metal::matmul_node;
@@ -423,7 +424,7 @@ impl LanesMetal {
 
 fn lanes_metal_needs(mode: Mode, m: usize) -> Needs {
     Needs {
-        lanes: LANES,
+        lanes: Lanes::OneOf(&[LANES]),
         group_bytes: mode.group_bytes(m),
         group_threads: mode.threads(m),
         lacks: LACKS,

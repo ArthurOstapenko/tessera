@@ -343,7 +343,7 @@ pub(crate) struct IndexerWarp(pub Sizes, pub u32, pub usize, pub usize);
 
 fn warp_needs(warps: u32, lanes: usize) -> Needs {
     Needs {
-        lanes,
+        lanes: lanes.into(),
         group_threads: warps as usize * lanes,
         ..Needs::default()
     }

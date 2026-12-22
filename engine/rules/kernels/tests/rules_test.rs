@@ -12,8 +12,8 @@ use tessera_graph::{DType, Dim, DimName, Graph, NodeId, TensorType, cut, verify}
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
 use tessera_lower::{
-    Cache, Device, Error, Limits, Pins, Plan, Platform, Settings, T, Term, Tree, Unsupported, View,
-    Wants, lower, rules,
+    Cache, Device, Error, Lanes, Limits, Pins, Plan, Platform, Settings, T, Term, Tree,
+    Unsupported, View, Wants, lower, rules,
 };
 use tessera_rule_cases::testing::{self, cuda_gpu, names, reverse_pages, rule_step};
 use tessera_run::open;
@@ -254,7 +254,7 @@ fn limits_bar_kernels() {
     let wide = guess.on(Platform::assumed(wide));
     let plan = lower(&g, 0, &SIZES, &wide).unwrap();
     let norm = plan.steps.iter().find(|s| s.kernel.name() == "lane_norm");
-    assert_eq!(norm.unwrap().kernel.needs().lanes, 64);
+    assert_eq!(norm.unwrap().kernel.needs().lanes, Lanes::Exactly(64));
     // An uncalibrated GPU picks lane_norm on wide rows.
     let wide_rows = graphs::rows(&dims(), 600);
     let plan = lower(&wide_rows, 0, &SIZES, &Device::default().on(cuda_gpu(""))).unwrap();

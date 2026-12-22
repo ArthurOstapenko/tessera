@@ -7,7 +7,7 @@ use tessera_graph::Order;
 use tessera_kernels::{BLOCK, spin, spin_inline};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Rotated;
-use tessera_lower::{Draft, Kernel, Load, Needs, Ops, Shape, Source, T, Tree};
+use tessera_lower::{Draft, Kernel, Lanes, Load, Needs, Ops, Shape, Source, T, Tree};
 
 thread_local! {
     /// Cached loop-trip ops per turned kernel variant.
@@ -140,7 +140,7 @@ fn accepts(t: &Turned, input: usize, form: &dyn Stored) -> bool {
 
 fn turned_needs(rows_cap: usize) -> Needs {
     Needs {
-        lanes: LANES,
+        lanes: Lanes::OneOf(&[LANES]),
         group_bytes: 4 * rows_cap * SPAN as usize,
         group_threads: BLOCK as usize,
         ..Needs::default()

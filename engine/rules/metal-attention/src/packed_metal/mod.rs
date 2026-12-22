@@ -4,7 +4,7 @@ use tessera_graph::{Op, Order, View};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, sites,
+    Arg, Draft, Kernel, Lanes, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, sites,
 };
 
 const THREADS: usize = 256;
@@ -93,7 +93,7 @@ fn accepts(k: &PackedMetal, input: usize, form: &dyn Stored) -> bool {
 
 fn needs(s: &Spec) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: smem_bytes(s.width),
         group_threads: THREADS,
         tile: true,

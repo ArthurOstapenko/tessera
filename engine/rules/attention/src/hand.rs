@@ -3,8 +3,8 @@
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, Keeping, Kernel, Launch, Load, Needs, Read, Shape, Source, Step,
-    T, Term, Tree, f32_only, load_key, sites,
+    Arg, Backend, Draft, Extent, Keeping, Kernel, Lanes, Launch, Load, Needs, Read, Shape, Source,
+    Step, T, Term, Tree, f32_only, load_key, sites,
 };
 
 /// Conv threads per group for prefill, then for decode.
@@ -69,7 +69,7 @@ fn delta_group(k: &HandDelta) -> [usize; 2] {
 fn delta_needs(k: &HandDelta) -> Needs {
     let chunk = if k.dec_f4 { 16 } else { 8 };
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: (chunk * k.site.key_width * 2 + 65) * 4,
         group_threads: delta_group(k)[0],
         compiler: true,
@@ -223,7 +223,7 @@ fn conv_threads(k: &HandConv) -> usize {
 
 fn conv_needs(k: &HandConv) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: k.kernels.group_bytes,
         group_threads: conv_threads(k),
         compiler: true,

@@ -7,7 +7,7 @@ use tessera_codegen::ir::Body;
 use tessera_codegen::kept;
 use tessera_graph::Order;
 use tessera_lower::module::LANES;
-use tessera_lower::{Attn, Kernel, Launch, Load, Needs, Shape, Source, Step};
+use tessera_lower::{Attn, Kernel, Lanes, Launch, Load, Needs, Shape, Source, Step};
 
 type Key = (u32, bool, &'static str, &'static str, &'static str);
 
@@ -122,7 +122,7 @@ fn rows_launches(k: &FlashRows, step: &Step) -> Vec<Launch> {
 fn rows_needs(a: &Attn) -> Needs {
     let floats = stream_floats(a.width, WAYS[0].0, false);
     Needs {
-        lanes: LANES,
+        lanes: Lanes::OneOf(&[LANES]),
         group_bytes: 4 * floats,
         group_threads: THREADS as usize,
         tile: true,

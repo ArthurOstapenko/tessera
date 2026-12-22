@@ -673,7 +673,7 @@ pub fn sunk_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
 fn sunk_needs(s: &Sizes) -> Needs {
     let floats = stream_floats(s.width, BK, false) + BQ as usize;
     Needs {
-        lanes: LANES,
+        lanes: Lanes::OneOf(&[LANES]),
         group_bytes: 4 * floats,
         group_threads: THREADS as usize,
         tile: true,

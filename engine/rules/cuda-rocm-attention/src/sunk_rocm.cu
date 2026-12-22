@@ -74,8 +74,8 @@ TESSERA_FN void sunk_stage(
         // Four warps stage four D=256 rows per step.
         u32 stid = tid;
         asm volatile("" : "+v"(stid));
-        u32 warp = stid >> 5u;
-        u32 lane = stid & 31u;
+        u32 warp = stid / TESSERA_LANES;
+        u32 lane = stid % TESSERA_LANES;
         u32 kc = lane << 3u;
 #if defined(__GFX12__)
         #pragma unroll 2
@@ -273,8 +273,8 @@ TESSERA_FN void sunk_rocm_body(
     FlashKept kept{kept_mode, kept_param, page_shift, page_mask, page_table};
 
     u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
+    u32 warp = tid / TESSERA_LANES;
+    u32 lane = tid % TESSERA_LANES;
     u32 col16 = lane & 15u;
     u32 half = lane >> 4u;
 

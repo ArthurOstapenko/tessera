@@ -42,10 +42,10 @@ pub use tessera_platform::{
 };
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
-    Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, KeyPart, Launch,
-    Loaded, Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, SourceKey,
-    Step, ToArg, WeightShare, define_prefix, kernel_identity, load_key, peak, prefixed, schedule,
-    small, source, source_key,
+    Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, KeyPart, Lanes,
+    Launch, Loaded, Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source,
+    SourceKey, Step, ToArg, WeightShare, define_prefix, kernel_identity, load_key, peak, prefixed,
+    schedule, small, source, source_key,
 };
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};

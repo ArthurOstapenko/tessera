@@ -4,7 +4,7 @@ use tessera_graph::{Op, Order, View};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Attn, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree,
+    Arg, Attn, Compute, Draft, Kernel, Lanes, Launch, Load, Needs, Shape, Step, T, Term, Tree,
     plan_target, sites,
 };
 
@@ -158,7 +158,7 @@ fn accepts(k: &FlashMetal, input: usize, form: &dyn Stored) -> bool {
 
 fn needs(k: &FlashMetal) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: smem_bytes(k.a.width, k.exact),
         group_threads: THREADS,
         tile: true,

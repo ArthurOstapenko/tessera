@@ -3,6 +3,7 @@ use crate::layout::*;
 use crate::{HEADERS, Header};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use tessera_gpukit::platform::{backend_of, rows};
 
 /// Asserts that the compiler lays out `T` as Rust does.
 fn check<T: Layout>(out: &mut String) {
@@ -210,4 +211,52 @@ fn q7x_cvt_exact() {
         }
     }
     assert_eq!(mismatches, 0, "decode_q7x_e4m3x4 bit mismatches over 2^20");
+}
+
+fn has(name: &str, arch: &str) -> bool {
+    let feature = FEATURES.iter().find(|f| f.name == name).unwrap();
+    let Some(sm) = arch.strip_prefix("sm_") else {
+        return feature.gfx12 && arch.starts_with("gfx12");
+    };
+    let sm = 10 * sm.parse::<u32>().unwrap();
+    match feature.sm {
+        Sm::From(n) => sm >= n,
+        Sm::Only(n) => sm == n,
+        Sm::Never => false,
+    }
+}
+
+/// Kernels and lowering agree on each chip's matrix tiles.
+#[test]
+fn matches_platform_rows() {
+    let mut chips = 0;
+    for row in rows().iter().filter(|r| backend_of(r) == "cuda") {
+        for arch in &row.check {
+            chips += 1;
+            for (name, want) in [
+                ("TESSERA_HAS_FP16_MMA", row.fp16_tile.is_some()),
+                ("TESSERA_FP16_MMA_K4", row.fp16_tile == Some([8, 8, 4])),
+                ("TESSERA_HAS_BF16", row.bf16_tile.is_some()),
+                ("TESSERA_HAS_MXFP8_MMA", row.mxfp8_tile.is_some()),
+            ] {
+                assert_eq!(has(name, arch), want, "{name} on {arch}");
+            }
+        }
+    }
+    assert!(chips > 0);
+}
+
+crate::device_module!(two = Cuda("two.cu", "#include <tessera/1/core>\nint body;\n"; lanes = tessera_lower::Lanes::OneOf(&[32, 64])));
+
+#[test]
+fn text_takes_device_lanes() {
+    for lanes in [32, 64] {
+        assert!(two(lanes).starts_with(&format!("#define TESSERA_LANES {lanes}\n")));
+    }
+}
+
+#[test]
+#[should_panic(expected = "kernel supports one of [32, 64] lanes, not 16")]
+fn text_rejects_unlisted_lanes() {
+    two(16);
 }

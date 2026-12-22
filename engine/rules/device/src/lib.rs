@@ -278,6 +278,24 @@ macro_rules! device_module {
             })
         }
     };
+    ($(#[$meta:meta])* $vis:vis $src:ident = $backend:ident($name:literal, $text:expr $(, $local:expr)?; lanes = $lanes:expr)) => {
+        $(#[$meta])*
+        $vis fn $src(lanes: usize) -> &'static str {
+            $crate::device_module!(text = $backend($name, $text $(, $local)?));
+            $crate::with_lanes(text(), $lanes, lanes)
+        }
+    };
+    ($vis:vis $src:ident, $with_vis:vis $with:ident = Cuda($name:literal, $text:expr $(, $local:expr)?; lanes = $lanes:expr)) => {
+        $crate::device_module!($vis $src = Cuda($name, $text $(, $local)?; lanes = $lanes));
+
+        $with_vis fn $with<'a>(
+            lanes: usize,
+            entry: &'static str,
+            defs: impl IntoIterator<Item = (&'a str, usize)>,
+        ) -> $crate::__lower::Source {
+            $crate::cuda_source_with($src(lanes), entry, defs)
+        }
+    };
     ($vis:vis $src:ident, $with_vis:vis $with:ident = Cuda($($args:tt)*)) => {
         $crate::device_module!($vis $src = Cuda($($args)*));
 
@@ -350,13 +368,22 @@ pub fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> tess
         CUDA_LACKS
     };
     tessera_lower::Needs {
-        lanes: 32,
+        lanes: tessera_lower::Lanes::OneOf(&[32]),
         group_bytes,
         group_threads,
         compiler: true,
         lacks,
         ..tessera_lower::Needs::default()
     }
+}
+
+/// Gives `text` the device's lane count.
+pub fn with_lanes(text: &'static str, list: tessera_lower::Lanes, lanes: usize) -> &'static str {
+    assert!(
+        list.fits(lanes),
+        "kernel supports {list} lanes, not {lanes}"
+    );
+    cuda_prefixed(text, [(tessera_lower::module::LANES_DEFINE, lanes)])
 }
 
 /// Prefixes CUDA text with `#define` overrides when non-empty.
@@ -505,8 +532,14 @@ fn trellis(imports: &[Import], backend: Backend) -> bool {
     has(imports, Import::Trellis) && backend != Backend::Metal
 }
 
+/// Whether a kernel can use the matrix unit.
+fn matrix(i: &[Import], backend: Backend) -> bool {
+    (has(i, Import::Mma) || has(i, Import::Trellis) || has(i, Import::Matmul))
+        && backend != Backend::Metal
+}
+
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 20] = [
+pub(crate) static HEADERS: [Header; 21] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -516,6 +549,13 @@ pub(crate) static HEADERS: [Header; 20] = [
         abi: Vec::new,
     },
     header!("core.h", None, |_, _| true, layout::core),
+    Header {
+        name: "tessera/1/chip.h",
+        text: layout::chip,
+        cap: None,
+        needed: matrix,
+        abi: Vec::new,
+    },
     header!("backend.h", None, device),
     header!("status.h", None, device),
     header!(
@@ -560,10 +600,7 @@ pub(crate) static HEADERS: [Header; 20] = [
         |i, b| { (has(i, Import::Epilogue) || has(i, Import::Matmul)) && b != Backend::Metal },
         layout::epilogue
     ),
-    header!("mma.h", Some("TESSERA_CAP_MMA"), |i, b| {
-        (has(i, Import::Mma) || has(i, Import::Trellis) || has(i, Import::Matmul))
-            && b != Backend::Metal
-    }),
+    header!("mma.h", Some("TESSERA_CAP_MMA"), matrix),
     header!("matmul.h", Some("TESSERA_CAP_MATMUL"), |i, b| {
         has(i, Import::Matmul) && b != Backend::Metal
     }),

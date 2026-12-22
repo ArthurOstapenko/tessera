@@ -4,7 +4,7 @@ use tessera_attention::hand::{ConvKernels, propose_conv};
 use tessera_device::Backend;
 use tessera_graph::Order;
 use tessera_linear::{DwSpec, dwconv_spec};
-use tessera_lower::{Draft, GUESS, Kernel, Needs, Shape, Source, T, Tree, load_key};
+use tessera_lower::{Draft, GUESS, Kernel, Lanes, Needs, Shape, Source, T, Tree, load_key};
 
 const KERNEL: &str = include_str!("conv.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
@@ -37,7 +37,7 @@ fn propose_intel_conv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     accepts = self.0.accepts(input, form),
     emits = form.name() == self.0.out_form().name(),
     needs = Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_threads: DW_THREADS,
         compiler: true,
         lacks: INTEL_LACKS,

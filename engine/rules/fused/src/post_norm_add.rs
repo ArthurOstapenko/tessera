@@ -125,7 +125,7 @@ fn post_norm_add_x4(
     emits = self.output_form(0).is_some_and(|f| f.name() == form.name()),
     emits_at = self.output_form(output).is_none_or(|f| f.name() == form.name()),
     needs = Needs {
-        lanes: self.lanes,
+        lanes: self.lanes.into(),
         group_bytes: self.shared_bytes(),
         group_threads: self.group_threads(),
         ..Needs::default()

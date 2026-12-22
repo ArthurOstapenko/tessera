@@ -8,8 +8,8 @@ use tessera_kernels::ssm::{
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Step, T, Tree, load_key,
-    sites,
+    Draft, GUESS, Keeping, Kernel, KernelRef, Lanes, Launch, Load, Needs, Ops, Step, T, Tree,
+    load_key, sites,
 };
 
 const SSD_THREADS: usize = 256;
@@ -77,7 +77,7 @@ fn ssd_out(s: &sites::Ssm) -> usize {
 
 fn ssd_needs() -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: SSD_SMEM,
         group_threads: SSD_THREADS,
         tile: true,

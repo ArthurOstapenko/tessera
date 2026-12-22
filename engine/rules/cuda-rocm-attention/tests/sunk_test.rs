@@ -34,7 +34,7 @@ fn cuda_dev(plat: Platform, c: Compute, kv: &'static dyn Load) -> Device {
 
 #[test]
 fn cuda_sunk_selection() {
-    assert!(!rocm_sunk_source().is_empty() && !cuda_sunk_source().is_empty());
+    assert!(!rocm_sunk_source(32).is_empty() && !cuda_sunk_source(32).is_empty());
     let g256 = common::kept_graph_seqs(2, Mask::Causal, 256, 256, 256, true);
     let bf = Compute::Bf16;
     let (r_cu, r_fb) = ("flash_sunk_cuda", "flash_sunk_cuda_fallback");
