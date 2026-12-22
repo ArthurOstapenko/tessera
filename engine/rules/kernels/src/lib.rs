@@ -10,7 +10,6 @@ tessera_automod::dir!(
         "gate",
         "gate_down",
         "gate_mm",
-        "gate_norm",
         "mean",
         "neighbours",
         "rope",
@@ -24,7 +23,6 @@ pub mod batched;
 pub mod gate;
 pub mod gate_down;
 pub mod gate_mm;
-pub mod gate_norm;
 pub mod mean;
 pub mod neighbours;
 pub mod rope;

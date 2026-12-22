@@ -49,69 +49,49 @@ fn check_parity(rows: usize, width: usize, k: usize, data: Vec<f32>, want_kernel
 /// Builds 10 edge-case rows of `width` floats.
 fn edge_rows(width: usize, k: usize) -> Vec<f32> {
     let mut noise = Noise(42);
+    let min_sub = f32::from_bits(1);
     let mut out = Vec::with_capacity(10 * width);
-    // Row 0: random noise.
     out.extend((0..width).map(|_| noise.draw()));
-    // Row 1: all negative infinity.
     out.extend(std::iter::repeat_n(f32::NEG_INFINITY, width));
-    // Row 2: sparse finite values and NaNs.
-    for i in 0..width {
-        let v = if i % (width / 10).max(1) == 3 {
-            (i as f32) * 0.25 - 5.0
-        } else if i % 7 == 0 {
-            f32::NAN
-        } else {
-            f32::NEG_INFINITY
-        };
-        out.push(v);
-    }
-    // Row 3: heavy ties across the threshold.
-    for i in 0..width {
-        let v = if i < k / 2 {
+    // Sparse finite values and NaNs.
+    let step = (width / 10).max(1);
+    out.extend((0..width).map(|i| match i {
+        i if i % step == 3 => (i as f32) * 0.25 - 5.0,
+        i if i % 7 == 0 => f32::NAN,
+        _ => f32::NEG_INFINITY,
+    }));
+    // Heavy ties across the threshold.
+    out.extend((0..width).map(|i| {
+        if i < k / 2 {
             5.0
         } else if i < k * 2 {
             1.0
         } else {
             -1.0
-        };
-        out.push(v);
-    }
-    // Row 4: signed zeros, infinities and NaNs.
-    for i in 0..width {
-        let v = match i % 8 {
-            0 => -0.0,
-            1 => 0.0,
-            2 => f32::NAN,
-            3 => f32::NEG_INFINITY,
-            4 if i < 24 => f32::INFINITY,
-            _ => -0.0,
-        };
-        out.push(v);
-    }
-    // Row 5: negatives and subnormals.
-    let min_sub = f32::from_bits(1);
-    for i in 0..width {
-        let v = match i % 7 {
-            0 => -f32::MAX,
-            1 => -1e20,
-            2 => -min_sub,
-            3 => -0.0,
-            4 => min_sub,
-            5 => -((i + 1) as f32),
-            _ => -1.0 / (i + 1) as f32,
-        };
-        out.push(v);
-    }
-    // Row 6: all equal.
+        }
+    }));
+    // Signed zeros, infinities, and NaNs.
+    out.extend((0..width).map(|i| match i % 8 {
+        1 => 0.0,
+        2 => f32::NAN,
+        3 => f32::NEG_INFINITY,
+        4 if i < 24 => f32::INFINITY,
+        _ => -0.0,
+    }));
+    // Negatives and subnormals.
+    out.extend((0..width).map(|i| match i % 7 {
+        0 => -f32::MAX,
+        1 => -1e20,
+        2 => -min_sub,
+        3 => -0.0,
+        4 => min_sub,
+        5 => -((i + 1) as f32),
+        _ => -1.0 / (i + 1) as f32,
+    }));
     out.extend(std::iter::repeat_n(3.5f32, width));
-    // Row 7: strictly ascending.
     out.extend((0..width).map(|i| i as f32));
-    // Row 8: strictly descending.
     out.extend((0..width).map(|i| (width - i) as f32));
-    // Row 9: exact top-k split triggering early exit.
-    for i in 0..width {
-        out.push(if i < k { 100.0 + i as f32 } else { -10.0 });
-    }
+    out.extend((0..width).map(|i| if i < k { 100.0 + i as f32 } else { -10.0 }));
     out
 }
 
@@ -119,18 +99,17 @@ fn edge_rows(width: usize, k: usize) -> Vec<f32> {
 fn radix_parity() {
     // Edge cases on odd width with k = 64.
     check_parity(10, 1025, 64, edge_rows(1025, 64), "radix_top_k");
-    // Width <= k cases.
+    // Width <= k, multi-row batch, and GLM-5.3 scale cases.
     let mut noise = Noise(9);
-    let small: Vec<f32> = (0..4 * 128).map(|_| noise.draw()).collect();
-    check_parity(4, 128, 256, small, "radix_top_k");
-    let eq: Vec<f32> = (0..2 * 2048).map(|_| noise.draw()).collect();
-    check_parity(2, 2048, 2048, eq, "radix_top_k");
-    // Multi-row batch.
-    let batch: Vec<f32> = (0..64 * 1024).map(|_| noise.draw()).collect();
-    check_parity(64, 1024, 64, batch, "radix_top_k");
-    // GLM-5.3 scale: k = 2048 at 5000 and 131072.
-    let mid: Vec<f32> = (0..4 * 5000).map(|_| noise.draw()).collect();
-    check_parity(4, 5000, 2048, mid, "radix_top_k");
+    for (r, w, k) in [
+        (4, 128, 256),
+        (2, 2048, 2048),
+        (64, 1024, 64),
+        (4, 5000, 2048),
+    ] {
+        let vals: Vec<f32> = (0..r * w).map(|_| noise.draw()).collect();
+        check_parity(r, w, k, vals, "radix_top_k");
+    }
     let mut big = Vec::with_capacity(2 * 131_072);
     big.extend((0..131_072).map(|_| noise.draw()));
     for i in 0..131_072 {
@@ -202,17 +181,8 @@ fn radix_plan_and_split() {
     let input = Tensor::f32(vec![2, 256], data);
     let mut runner = open(plan, &s).unwrap();
     let got = runner.run(&[input.view()]).unwrap().remove(0);
-    let out: Vec<u32> = got
-        .bytes()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
-        .collect();
-    assert_eq!(out[0], 128 + 79);
-    assert_eq!(out[63], 128 + 16);
-    assert_eq!(out[64], 128 + 19);
-    assert_eq!(out[64 + 20], 256);
+    let out = |i| u32::from_le_bytes(got.bytes().as_chunks::<4>().0[i]);
+    assert_eq!([out(0), out(63), out(64), out(84)], [207, 144, 147, 256]);
 }
 
 #[test]
