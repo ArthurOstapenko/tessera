@@ -85,22 +85,32 @@ fn v2_render() {
         assert!(m("d") == m("m") && m("m") == m("r"), "{spec}");
     }
     let disc = "--backend cuda --arch sm_86 --vram-gib 24";
-    for (f, mem, d, r, cls) in [
-        ("", Memory::Device, 32u64, 30u64, "cuda.sm_120.32g.1x"),
-        (disc, Memory::Bytes(14 << 30), 24, 14, "cuda.sm_86.24g.1x"),
-        (disc, Memory::Bytes(32 << 30), 24, 24, "cuda.sm_86.24g.1x"),
+    let res = |b| tessera_engine::device_reserve(b, false);
+    for (f, mem, d, rb, rv, eb, cls) in [
+        ("", Memory::Device, 32u64, (30 << 30) - res(30 << 30), 0, (32 << 30) - res(32 << 30), "cuda.sm_120.32g.1x"),
+        (disc, Memory::Device, 24, 24 << 30, res(24 << 30), (24 << 30) - res(24 << 30), "cuda.sm_86.24g.1x"),
+        (disc, Memory::Bytes(14 << 30), 24, 14 << 30, 0, 14 << 30, "cuda.sm_86.24g.1x"),
+        (disc, Memory::Bytes(32 << 30), 24, (24 << 30) - res(24 << 30), 0, 32 << 30, "cuda.sm_86.24g.1x"),
     ] {
-        let m = machine_from(&probe("d"), &flags(f), &state.bundle, mem).unwrap();
+        let mut m = machine_from(&probe("d"), &flags(f), &state.bundle, mem).unwrap();
+        let once = m.clone();
+        crate::machine::cap_room(&mut m, mem);
+        assert_eq!(m, once, "{f} {mem:?}");
         let out = tessera_recipe::v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
-        let json = render_v2(&state.bundle, &out, &state.ask, false, true).unwrap();
+        let json = render_v2(&state.bundle, &out, &state.ask, mem, false, true).unwrap();
         let js: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let (db, rb, jm) = (d << 30, r << 30, &js["machine"]);
+        let (db, jm) = (d << 30, &js["machine"]);
         assert!(m.device_memory_bytes == db && m.room_bytes == rb && js["ram_step"] == d);
         assert!(js["class"] == cls && jm["device_memory_bytes"] == db && jm["room_bytes"] == rb);
+        assert_eq!(
+            (jm["reserve_bytes"].as_u64(), jm["engine_budget_bytes"].as_u64()),
+            (Some(rv), Some(eb)),
+            "{f} {mem:?}"
+        );
         if f.is_empty() {
             let full = |k: &str| !js[k].as_array().unwrap().is_empty();
             assert!(full("options") && full("envelope") && full("layers"));
-            let toml = render_v2(&state.bundle, &out, &state.ask, false, false).unwrap();
+            let toml = render_v2(&state.bundle, &out, &state.ask, mem, false, false).unwrap();
             assert!(toml.contains("# class: cuda.sm_120.32g.1x"));
         }
     }

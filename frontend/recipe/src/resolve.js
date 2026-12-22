@@ -157,12 +157,14 @@ function assertSchemaVersion(doc, label) {
   }
 }
 
-function defaultReserveBytes(roomBytes) {
+function defaultReserveBytes(roomBytes, sharesHost) {
   if (!(roomBytes > 0) || !Number.isFinite(roomBytes)) return 0;
-  return Math.min(
-    2 * GIB,
-    Math.max(Math.min(512 * MIB, Math.floor(roomBytes * 0.05)), Math.floor(roomBytes * 0.03)),
-  );
+  const fivePct = Math.floor(roomBytes / 20);
+  if (sharesHost) {
+    const threePct = Math.floor((roomBytes * 3) / 100);
+    return Math.min(2 * GIB, Math.max(Math.min(512 * MIB, fivePct), threePct));
+  }
+  return Math.min(2560 * MIB, fivePct);
 }
 
 function defaultHostRoom(hostMem) {
@@ -170,8 +172,8 @@ function defaultHostRoom(hostMem) {
   return Math.max(0, hostMem - Math.min(2 * GIB, Math.floor(hostMem * 0.05)));
 }
 
-function parseReserve(raw, roomBytes) {
-  if (raw === undefined || raw === null) return defaultReserveBytes(roomBytes);
+function parseReserve(raw, roomBytes, sharesHost) {
+  if (raw === undefined || raw === null) return defaultReserveBytes(roomBytes, sharesHost);
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
     throw new Error(`machine: invalid reserve_bytes ${JSON.stringify(raw)}`);
   }
@@ -223,7 +225,7 @@ export function syntheticMachine(spec) {
     tesserax,
   };
   if (spec.reserve_bytes !== undefined && spec.reserve_bytes !== null) {
-    out.reserve_bytes = parseReserve(spec.reserve_bytes, room);
+    out.reserve_bytes = parseReserve(spec.reserve_bytes, room, shares);
   }
   return out;
 }
@@ -259,7 +261,7 @@ export function classifyMachine(machine) {
       : !sharesHost && hostMem > 0
         ? defaultHostRoom(hostMem)
         : hostMem;
-  const reserveBytes = parseReserve(machine.reserve_bytes, roomBytes);
+  const reserveBytes = parseReserve(machine.reserve_bytes, roomBytes, sharesHost);
   const cls =
     `${backend}.${deviceArch || "unknown"}.${ramStep}g.${nodes}x` +
     (nodes > 1 && fabric ? `.${fabric}` : "");

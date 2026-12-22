@@ -46,7 +46,7 @@ pub const PRESSURE_KEEP_STEPS: usize = 131_072;
 
 pub use tessera_profile::cache::CacheTrim;
 
-pub use run::{Base, Outcome, Reload, Run};
+pub use run::{Base, Outcome, Reload, Run, device_budget, device_reserve};
 pub use slice::{SliceOut, SlicedPlan};
 pub use tap_stage::{DEFAULT_STAGE_ROWS, TapStageOp, TapStageOut, TapsBuf, TapsIn};
 pub use tessera_engine_comm::{Backed, HostPool, SharedPool, Transport};

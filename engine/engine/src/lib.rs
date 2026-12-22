@@ -110,8 +110,8 @@ pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
     CompactOptions, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built, close_gpu,
-    compact_memory, configure, configure_heap, gpu, missing, pinning, pressure, select, sizer,
-    trim_heap, unbuilt,
+    compact_memory, configure, configure_heap, device_budget, device_reserve, gpu, missing,
+    pinning, pressure, select, sizer, trim_heap, unbuilt,
 };
 
 /// Offline CUDA kernel checks.

@@ -163,18 +163,18 @@ fn ledger_reserve_floor() {
     dt.set_device_reserve(&dts, 3_000);
     assert_eq!(
         (dd.reserved_bytes(), dt.avail_budget()),
-        (500, Some(11_100))
+        (500, Some(11_600))
     );
-    assert!(dt.try_reserve(11_100).is_ok() && dt.try_reserve(11_101).is_err());
-    dt.adopt(&pl(11_100));
+    assert!(dt.try_reserve(11_600).is_ok() && dt.try_reserve(11_601).is_err());
+    dt.adopt(&pl(11_600));
     dt.sync_ledger_net(0, 3_000);
     assert_eq!(dd.avail_budget(), Some(1_900));
     assert!(dd.try_reserve(1_900).is_ok() && dd.try_reserve(1_901).is_err());
     assert_eq!(
         (dd.reserved_bytes(), dt.avail_budget()),
-        (900, Some(11_100))
+        (900, Some(11_600))
     );
-    assert!(dt.try_reserve(11_100).is_ok() && dt.try_reserve(11_101).is_err());
+    assert!(dt.try_reserve(11_600).is_ok() && dt.try_reserve(11_601).is_err());
     drop(dd);
     let mut dd2 = Base::for_settings(&ds, &dp);
     dd2.set_device_reserve(&ds, 1_000);

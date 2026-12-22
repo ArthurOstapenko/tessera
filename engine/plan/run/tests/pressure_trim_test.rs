@@ -268,17 +268,20 @@ fn rank_drop_shared_reclaim() {
 #[test]
 fn unified_budget_full() {
     use tessera_engine_settings::Memory::{Bytes, Device, Off};
+    use tessera_run::device_reserve;
     let (mem, b) = (16u64 << 30, |m, p: &_| Base::new(m, p).budget);
     let mut p = Platform {
         memory: mem,
         ..Default::default()
     };
-    assert_eq!(b(Device, &p), Some(mem - mem / 10));
+    assert_eq!(b(Device, &p), Some(mem - device_reserve(mem, false)));
     p.integrated = true;
     assert_eq!(
         (b(Device, &p), b(Off, &p), b(Bytes(1), &p)),
-        (Some(mem), None, Some(1))
+        (Some(mem - device_reserve(mem, true)), None, Some(1))
     );
+    p.memory = 0;
+    assert_eq!(b(Device, &p), None);
 }
 
 #[test]
@@ -318,10 +321,11 @@ fn reserve_stage_and_attic() {
     let mut host = Platform::host(tessera_gpukit::Limits::host(1));
     let mut disc = Platform::preset("cuda", "sm_80").unwrap();
     (disc.memory, host.memory, host.integrated) = (gib, gib, false);
-    let (cap, mut dev) = (gib - gib / 10 - mib, MockDev::default());
+    let res = tessera_run::device_reserve(gib, false);
+    let (cap, mut dev) = (gib - res - mib, MockDev::default());
     let cases = [
         (Device, host.clone(), 0),
-        (Bytes(gib), host, gib / 10),
+        (Bytes(gib), host, res),
         (Device, disc, 0),
     ];
     for (m, pl, lv) in cases {
