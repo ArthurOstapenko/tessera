@@ -48,5 +48,6 @@
 <tr><td><a href="rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
 <tr><td><a href="tree-attn">tree-attn/</a></td><td>tessera-tree-attn</td><td>Exact tree-topology MLA/GQA/DSA attention, tree-causal masking, and accepted-path KV compaction rules</td></tr>
 <tr><td><a href="tree-kda">tree-kda/</a></td><td>tessera-tree-kda</td><td>CPU and CUDA tree-topology KDA and conv verification kernels</td></tr>
+<tr><td><a href="views">views/</a></td><td>tessera-views</td><td>Portable view, gather, cast, mask and Hadamard rules</td></tr>
 <tr><td><a href="wasm">wasm/</a></td><td>tessera-wasm</td><td>Lowering rules a sandboxed wasm module proposes, over JSON</td></tr>
 </table>

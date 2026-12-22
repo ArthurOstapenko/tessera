@@ -106,6 +106,17 @@ pub fn ids<const N: usize>(shape: [DimName; N]) -> Port {
     Port { role, ty }
 }
 
+/// `f` applied to one input of `shape` over `dims`.
+pub fn unary<const N: usize>(
+    dims: Vec<Dim>,
+    shape: [DimName; N],
+    f: impl FnOnce(&tessera_trace::Tensor) -> tessera_trace::Tensor,
+) -> Graph {
+    let m = Model::new(dims);
+    let [x] = m.entry(EntryKind::Forward, [floats(shape)]);
+    m.finish([(Role::Logits, &f(&x))])
+}
+
 /// `bounded`, then these fixed sizes.
 fn model(bounded: &[Dim], fixed: &[(DimName, u64)]) -> Model {
     let fixed = fixed.iter().map(|(name, n)| Dim::fixed(*name, *n));

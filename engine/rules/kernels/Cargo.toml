@@ -11,6 +11,7 @@ tessera-automod = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-views = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }

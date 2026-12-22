@@ -3833,6 +3833,7 @@ dependencies = [
  "tessera-testkit",
  "tessera-trace",
  "tessera-tree-attn",
+ "tessera-views",
 ]
 
 [[package]]
@@ -4864,6 +4865,26 @@ dependencies = [
  "tessera-images",
  "tessera-tasks",
  "tessera-tokenize",
+]
+
+[[package]]
+name = "tessera-views"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-automod",
+ "tessera-codegen",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+ "tessera-tree-attn",
 ]
 
 [[package]]

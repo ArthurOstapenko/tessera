@@ -1,6 +1,7 @@
 //! Parity and narrow-form lowering checks for Walsh-Hadamard transform.
 
 use tessera_kernels as _;
+use tessera_views as _;
 
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{DType, Dim, Graph, TensorType};

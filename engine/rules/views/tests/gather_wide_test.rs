@@ -1,6 +1,7 @@
 //! Parity tests for vectorized gather and kept_gather across forms.
 
 use tessera_kernels as _;
+use tessera_views as _;
 
 use std::slice::from_ref;
 use tessera_graph::DimName::{Context, Hidden, Rows, Seqs, Vocab};
@@ -9,9 +10,10 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, named};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Device, Pins, lower};
-use tessera_rule_cases::testing::{gap, reverse_pages, rule_step};
+use tessera_rule_cases::testing::{gap, names, reverse_pages, rule_step};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -183,4 +185,22 @@ fn gather_vector_width() {
             );
         }
     }
+}
+
+#[test]
+fn tables_keep_forms() {
+    let dims = [
+        Dim::bounded(Seqs, 4),
+        Dim::bounded(Rows, 8),
+        Dim::bounded(Context, 16),
+    ];
+    let sizes = [(Seqs, 2), (Rows, 3), (Context, 5)];
+    let g = graphs::table(&dims, 32, 16);
+    let guess = Device::guess(&tessera_run_device::testing::host());
+    let narrow = guess.clone().pinned(Pins::all(BF16_FORM));
+    assert!(names(&lower(&g, 0, &sizes, &narrow).unwrap()).contains(&"gather_bf16"));
+    // A table pinned f32 stays f32.
+    let pins = Pins::all(BF16_FORM).pin("embed", F32_FORM);
+    let plan = lower(&g, 0, &sizes, &guess.pinned(pins)).unwrap();
+    assert_eq!(names(&plan), ["gather"]);
 }

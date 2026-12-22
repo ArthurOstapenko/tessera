@@ -29,28 +29,15 @@ pub mod rope;
 pub mod route;
 pub mod ssm;
 
-pub use hadamard::{BLOCK, spin, spin_inline, spin_pair, spin_pair_inline};
-pub use norm::rms_norm::RmsNorm;
+// Linking this crate registers the view rules too.
+use tessera_views as _;
 
-use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
+pub use norm::rms_norm::RmsNorm;
+pub use tessera_views::{BLOCK, spin, spin_inline, spin_pair, spin_pair_inline};
+
+pub(crate) use tessera_lower::form::{WIDE, io_name, io_pair};
 pub(crate) use tessera_lower::plan_target;
 use tessera_lower::{Load, Ops};
-
-/// Coerces input and output forms to supported plain/writable float forms.
-pub(crate) fn io_pair(
-    in_form: &'static dyn Stored,
-    out_form: &'static dyn Stored,
-) -> (&'static dyn Stored, &'static dyn Stored) {
-    (plain(in_form), writable(out_form))
-}
-
-/// Unique entry name for a kernel specialized on `(in_form, out_form)`.
-pub(crate) fn io_name(base: &str, in_form: &dyn Stored, out_form: &dyn Stored) -> String {
-    plan_entry(base, &[in_form.name(), out_form.name()])
-}
-
-/// Elements one wide load brings a lane.
-pub(crate) const WIDE: u32 = 4;
 
 /// Trips unrolled, so a lane keeps several loads in flight.
 pub(crate) const AHEAD: u32 = 4;
