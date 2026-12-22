@@ -1,0 +1,111 @@
+//! Weight streams that repack weights to match their pins.
+
+use super::{fixed_shape, repack_weight};
+use crate::names::Rule;
+use crate::{Failure, Stream, numbered};
+use tessera_checkpoint::Offer;
+use tessera_engine::{Graph, Pins, Weight};
+
+/// Streamed weights from any `Offer`, repacking weights to match `pins`.
+pub struct Streamed {
+    base: crate::arch::Streamed,
+    pins: Pins,
+}
+
+impl Streamed {
+    pub fn new(graph: Graph, offer: Box<dyn Offer>, rules: Vec<Rule>, pins: Pins) -> Self {
+        Self {
+            base: crate::arch::Streamed {
+                graph,
+                offer,
+                rules,
+            },
+            pins,
+        }
+    }
+}
+
+impl Stream for Streamed {
+    fn stream(
+        &self,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
+        take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        stream(
+            &self.base.graph,
+            &*self.base.offer,
+            &self.base.rules,
+            &self.pins,
+            shares,
+            take,
+        )
+    }
+
+    fn offer(&self) -> Option<&dyn Offer> {
+        self.base.offer()
+    }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        self.base.decoded_float()
+    }
+}
+
+pub(super) fn repack_at(
+    graph: &Graph,
+    pins: &Pins,
+    at: usize,
+    w: Weight,
+    share: Option<tessera_engine::WeightShare>,
+) -> Result<Weight, Failure> {
+    let weight = &graph.weights[at];
+    let dims = fixed_shape(graph, &weight.ty.shape.0);
+    repack_weight(w, dims, share, pins.form(&weight.path))
+}
+
+/// Streams weights from `offer`, repacking any weight whose pin differs.
+pub fn stream(
+    graph: &Graph,
+    offer: &dyn Offer,
+    rules: &[Rule],
+    pins: &Pins,
+    shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
+    take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    numbered(graph, offer, &[rules], shares, &mut |at, w| {
+        take(at, repack_at(graph, pins, at as usize, w, shares(at))?)
+    })
+}
+
+/// Wraps any weight stream, repacking weights to match `pins`.
+pub(super) struct RepackStream {
+    pub(super) inner: Box<dyn Stream>,
+    pub(super) graph: Graph,
+    pub(super) pins: Pins,
+}
+
+impl Stream for RepackStream {
+    fn stream(
+        &self,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
+        take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.inner.stream(shares, &mut |at, w| {
+            take(
+                at,
+                repack_at(&self.graph, &self.pins, at as usize, w, shares(at))?,
+            )
+        })
+    }
+
+    fn i64s(&self, name: &str) -> Result<Vec<i64>, Failure> {
+        self.inner.i64s(name)
+    }
+
+    fn offer(&self) -> Option<&dyn Offer> {
+        self.inner.offer()
+    }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        self.inner.decoded_float()
+    }
+}

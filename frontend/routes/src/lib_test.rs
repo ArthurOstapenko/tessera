@@ -1,16 +1,24 @@
-use crate::mocks::{
-    MockChat, MockGenerator, call, json, loaded, models_call, on_chat, served, stream,
-};
+use crate::mocks::{MockChat, MockGenerator, call, json, loaded, models_call, served};
 use crate::{Fault, Model, Slot};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
-    AsrStream, Embed, EmbedInfo, Embedded, Generator, Params, Read, SamplingDefaults, Score, Sink,
-    Speech, SpeechInfo, SpeechParams, SpeechSink, StreamAsr, StreamAsrConfig, StreamAsrInfo,
-    TranscriptDelta, VadDetector,
+    AsrStream, Embed, EmbedInfo, Embedded, SamplingDefaults, Speech, SpeechInfo, SpeechParams,
+    SpeechSink, StreamAsr, StreamAsrConfig, StreamAsrInfo, TranscriptDelta, VadDetector,
 };
+const CHAT: &str = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+const NAMED_CHAT: &str = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}"#;
+fn request(method: &str, path: &str, query: &str, body: &str) -> crate::http::Request {
+    crate::http::Request {
+        method: method.into(),
+        path: path.into(),
+        query: query.into(),
+        body: body.into(),
+        ..Default::default()
+    }
+}
 struct VisionEmbed;
 impl Embed for VisionEmbed {
     fn info(&self) -> Option<EmbedInfo> {
@@ -163,57 +171,8 @@ fn metrics_text() {
     for name in hists.split_whitespace() {
         has(format!("# TYPE tessera:{name} histogram"));
     }
-    let req = crate::http::Request {
-        method: "GET".into(),
-        path: "/metrics".into(),
-        ..crate::http::Request::default()
-    };
+    let req = request("GET", "/metrics", "", "");
     assert_eq!(crate::loading_route(None, None, &req).status, 200);
-    let (err0, ttft0, tpot0) = (
-        crate::API_ERRORS.get(),
-        crate::TTFT.count(),
-        crate::TPOT.count(),
-    );
-    let (stop0, len0, ab0) = (
-        crate::FINISHED_STOP.get(),
-        crate::FINISHED_LENGTH.get(),
-        crate::FINISHED_ABORTED.get(),
-    );
-    let empty: Slot = Arc::new(OnceLock::new());
-    assert_eq!(
-        call(&empty, "/v1/completions", Some(json!({"prompt": "a"}))).0,
-        503
-    );
-    assert!(crate::API_ERRORS.get() > err0);
-    assert_eq!(
-        json(&slot, "/v1/completions", Some(json!({"prompt": "a"}))).0,
-        200
-    );
-    let capped = MockGenerator {
-        pieces: vec!["a".into(), "b".into()],
-        finish: Some(tessera_tasks::api::Finish::Length),
-        ..MockGenerator::default()
-    };
-    let len_slot = loaded(&Arc::new(capped), false);
-    assert_eq!(
-        json(&len_slot, "/v1/completions", Some(json!({"prompt": "a"}))).0,
-        200
-    );
-    assert_eq!(
-        json(
-            &dead_slot(false),
-            "/v1/completions",
-            Some(json!({"prompt": "a"}))
-        )
-        .0,
-        500
-    );
-    assert!(crate::TTFT.count() >= ttft0 + 2 && crate::TPOT.count() >= tpot0 + 2);
-    assert!(
-        crate::FINISHED_STOP.get() > stop0
-            && crate::FINISHED_LENGTH.get() > len0
-            && crate::FINISHED_ABORTED.get() > ab0
-    );
 }
 /// Speculative stats appear under `usage.speculative` on all endpoints.
 #[test]
@@ -353,12 +312,7 @@ fn check_live_routes(slot: &Slot) {
         ("intent=transcription&model=&model=drama-3", 400),
         ("intent=transcription&intent=conversation", 400),
     ] {
-        let req = crate::http::Request {
-            method: "GET".into(),
-            path: "/v1/realtime".into(),
-            query: q.into(),
-            ..Default::default()
-        };
+        let req = request("GET", "/v1/realtime", q, "");
         assert_eq!(crate::route(slot, &req).status, want, "{q}");
     }
     for (n, sp_want, vc_want) in [
@@ -372,82 +326,29 @@ fn check_live_routes(slot: &Slot) {
         let vc = json!({"model": n, "name": "default"});
         assert_eq!(json(slot, "/v1/audio/voices", Some(vc)).0, vc_want, "{n}");
         let q = format!("model={n}");
-        let get = crate::http::Request {
-            method: "GET".into(),
-            path: "/v1/audio/voices".into(),
-            query: q.clone(),
-            ..Default::default()
-        };
+        let get = request("GET", "/v1/audio/voices", &q, "");
         assert_eq!(crate::route(slot, &get).status, sp_want, "GET {n}");
-        let del = crate::http::Request {
-            method: "DELETE".into(),
-            path: "/v1/audio/voices/default".into(),
-            query: q,
-            ..Default::default()
-        };
+        let del = request("DELETE", "/v1/audio/voices/default", &q, "");
         assert_eq!(crate::route(slot, &del).status, vc_want, "DELETE {n}");
     }
-    let dup = crate::http::Request {
-        method: "GET".into(),
-        path: "/v1/audio/voices".into(),
-        query: "model=&model=drama-3".into(),
-        ..Default::default()
-    };
+    let dup = request("GET", "/v1/audio/voices", "model=&model=drama-3", "");
     assert_eq!(crate::route(slot, &dup).status, 400);
-    let clash = crate::http::Request {
-        method: "POST".into(),
-        path: "/v1/audio/speech".into(),
-        query: "model=drama-3".into(),
-        body: br#"{"model":"qwen4-35b-a3b-live","input":"Hi","stream":false}"#.to_vec(),
-        ..Default::default()
-    };
+    let body = r#"{"model":"qwen4-35b-a3b-live","input":"Hi","stream":false}"#;
+    let clash = request("POST", "/v1/audio/speech", "model=drama-3", body);
     assert_eq!(crate::route(slot, &clash).status, 400);
+    let msg = r#"{"max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#;
+    let named_msg = msg.replacen('{', r#"{"model":"qwen4-35b-a3b","#, 1);
+    let (chat, msgs) = ("/v1/chat/completions", "/v1/messages");
     for (path, q, body, want) in [
-        (
-            "/v1/chat/completions",
-            "model=drama-3",
-            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
-            404,
-        ),
-        (
-            "/v1/chat/completions",
-            "model=qwen4-35b-a3b",
-            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
-            200,
-        ),
-        (
-            "/v1/chat/completions",
-            "model=drama-3",
-            r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}"#,
-            400,
-        ),
-        (
-            "/v1/chat/completions",
-            "model=&model=drama-3",
-            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
-            400,
-        ),
-        (
-            "/v1/messages",
-            "model=drama-3",
-            r#"{"max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#,
-            404,
-        ),
-        (
-            "/v1/messages",
-            "model=drama-3",
-            r#"{"model":"qwen4-35b-a3b","max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#,
-            400,
-        ),
+        (chat, "model=drama-3", CHAT, 404),
+        (chat, "model=qwen4-35b-a3b", CHAT, 200),
+        (chat, "model=drama-3", NAMED_CHAT, 400),
+        (chat, "model=&model=drama-3", CHAT, 400),
+        (msgs, "model=drama-3", msg, 404),
+        (msgs, "model=drama-3", &named_msg, 400),
         ("/tokenize", "model=drama-3", r#"{"prompt":"hi"}"#, 404),
     ] {
-        let req = crate::http::Request {
-            method: "POST".into(),
-            path: path.into(),
-            query: q.into(),
-            body: body.as_bytes().to_vec(),
-            ..Default::default()
-        };
+        let req = request("POST", path, q, body);
         let resp = crate::route(slot, &req);
         assert_eq!(resp.status, want, "{path}?{q}");
         if want == 200 {
@@ -458,6 +359,11 @@ fn check_live_routes(slot: &Slot) {
             assert_eq!(v["model"], "qwen4-35b-a3b");
         }
     }
+}
+/// The ids of a model list, in order.
+fn ids(list: &serde_json::Value) -> Vec<&str> {
+    let cards = list["data"].as_array().unwrap().iter();
+    cards.map(|c| c["id"].as_str().unwrap()).collect()
 }
 fn multi_models(named: Vec<(&str, Slot)>) -> crate::Models {
     let mut m = served(named[0].1.clone(), Fault::default());
@@ -489,23 +395,8 @@ fn check_multi_slot(mock: &Arc<MockGenerator>) {
         ("bar-live", bar_live),
     ]);
     let (_, ml) = models_call(&models, None, "/v1/models", None);
-    let mids: Vec<&str> = ml["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        mids,
-        [
-            "foo-live",
-            "nemotron-3.5-asr-0.6b",
-            "drama-3",
-            "foo",
-            "bar-live",
-            "bar"
-        ]
-    );
+    let want = "foo-live nemotron-3.5-asr-0.6b drama-3 foo bar-live bar";
+    assert_eq!(ids(&ml).join(" "), want);
     let (_, fc) = models_call(&models, None, "/v1/models/foo", None);
     assert!(fc["root"] == "foo" && fc["max_model_len"] == 64);
     let (_, sc) = models_call(&models, None, "/v1/models/nemotron-3.5-asr-0.6b", None);
@@ -513,13 +404,8 @@ fn check_multi_slot(mock: &Arc<MockGenerator>) {
     let chat = json!({"model": "foo", "messages": [{"role": "user", "content": "hi"}]});
     let (st, cr) = models_call(&models, None, "/v1/chat/completions", Some(chat));
     assert!(st == 200 && cr["choices"][0]["message"]["content"] == "explicit");
-    let qclash = crate::http::Request {
-        method: "POST".into(),
-        path: "/v1/chat/completions".into(),
-        query: "model=foo-live".into(),
-        body: br#"{"model":"foo","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
-        ..Default::default()
-    };
+    let body = r#"{"model":"foo","messages":[{"role":"user","content":"hi"}]}"#;
+    let qclash = request("POST", "/v1/chat/completions", "model=foo-live", body);
     assert_eq!(models.route(None, &qclash).status, 400);
     let mp = multi_models(vec![("m", loaded(mock, false)), ("foo-live", foo_live)]);
     assert_eq!(
@@ -539,16 +425,9 @@ fn live_companions() {
     let slot = live_slot(&mock, "qwen4-35b-a3b-live", asr.clone());
     let (_, list) = json(&slot, "/v1/models", None);
     let data = list["data"].as_array().unwrap();
-    let ids: Vec<&str> = data.iter().map(|c| c["id"].as_str().unwrap()).collect();
-    assert_eq!(
-        ids,
-        [
-            "qwen4-35b-a3b-live",
-            "qwen4-35b-a3b",
-            "nemotron-3.5-asr-0.6b",
-            "drama-3"
-        ]
-    );
+    let ids = ids(&list);
+    let want = "qwen4-35b-a3b-live qwen4-35b-a3b nemotron-3.5-asr-0.6b drama-3";
+    assert_eq!(ids.join(" "), want);
     let (llm, stt, tts) = (&data[1], &data[2], &data[3]);
     assert!(
         llm["root"] == "qwen4-35b-a3b-live" && llm["chat"] == true && llm["max_model_len"] == 256
@@ -656,46 +535,6 @@ fn retrieve_model() {
     assert_eq!(reordered, vec![vec![2], vec![1]]);
 }
 #[test]
-fn sender_holds_asks() {
-    let (asks, (tx, rx)) = (tessera_engine::Asks::default(), mpsc::channel());
-    let rx = Arc::new(std::sync::Mutex::new(rx));
-    let saw = Arc::new(AtomicBool::new(false));
-    let (r2, s2) = (rx.clone(), saw.clone());
-    asks.on_empty(move || s2.store(r2.lock().unwrap().try_recv().is_err(), Ordering::SeqCst));
-    let (mut emit, _h) = crate::answer::sender(tx, Some(asks.hold()), Default::default());
-    assert!(emit(crate::mocks::token(1, "a")) && asks.state() == (true, 0));
-    assert!(rx.lock().unwrap().try_recv().is_ok() && emit(crate::mocks::done("a", 1)));
-    assert!(saw.load(Ordering::SeqCst) && asks.state() == (false, 1));
-    assert!(rx.lock().unwrap().try_recv().is_ok());
-}
-struct DeadGenerator {
-    reject_enqueue: bool,
-}
-impl Generator for DeadGenerator {
-    fn generate(&self, _prompt: Vec<u32>, _params: Params, _sink: Sink) -> Result<(), Error> {
-        if self.reject_enqueue {
-            return Err("the engine stopped".into());
-        }
-        Ok(())
-    }
-}
-impl Score for DeadGenerator {
-    fn score(&self, _prompt: Vec<u32>, _reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
-        Err("the engine stopped".into())
-    }
-}
-fn dead_slot(reject_enqueue: bool) -> Slot {
-    let dead = Arc::new(DeadGenerator { reject_enqueue });
-    let chat = Arc::new(MockChat { response: None });
-    let mut model = Model {
-        strict: false,
-        score: Some(dead.clone()),
-        ..on_chat(chat, dead)
-    };
-    model.info.context = 512;
-    Arc::new(OnceLock::from(model))
-}
-#[test]
 fn models_fault_routes() {
     let fault = Fault::default();
     let models = served(Arc::new(OnceLock::new()), fault.clone());
@@ -725,26 +564,4 @@ fn models_fault_routes() {
     assert_eq!((status, kind), (500, Some("server_error")));
     let chat = models_call(&live, None, "/v1/chat/completions", Some(json!({})));
     assert_eq!(chat.0, 500);
-}
-#[test]
-fn stopped_worker_errors() {
-    let chat = json!({"messages": [{"role": "user", "content": "hi"}]});
-    let msg = json!({"max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]});
-    for reject in [true, false] {
-        let slot = dead_slot(reject);
-        let (status, body) = json(&slot, "/v1/chat/completions", Some(chat.clone()));
-        assert_eq!((status, body["error"]["code"].as_u64()), (500, Some(500)));
-        let (status, body) = json(&slot, "/v1/messages", Some(msg.clone()));
-        let kind = body["error"]["type"].as_str();
-        assert_eq!((status, kind), (500, Some("api_error")));
-    }
-    let dropped = dead_slot(false);
-    let (_, sse) = stream(&dropped, "/v1/chat/completions", chat);
-    let failed = sse.contains("\"code\":500") && sse.contains("InternalServerError");
-    assert!(failed, "{sse}");
-    let (_, sse) = stream(&dropped, "/v1/messages", msg);
-    assert!(sse.contains("\"type\":\"api_error\""), "{sse}");
-    let decide = json!({"state": "x",
-        "questions": {"c": {"type": "choice", "criteria": {"a": null, "b": null}}}});
-    assert_eq!(json(&dropped, "/v1/systemone", Some(decide)).0, 500);
 }

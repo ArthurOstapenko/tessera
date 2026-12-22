@@ -701,57 +701,28 @@ fn routed_compact_scales() {
     let dir = tessera_testkit::scratch(&format!("{}-exlr8-cs", std::process::id()));
     write_dense_stubs(&dir, 2);
     let hi = 1.0f32 + 1.0 / 4096.0;
-    let mut owned: Vec<Entry> = Vec::new();
-    for (i, k) in ["gate.su_block", "up.su_block", "down.sv_block"]
-        .iter()
-        .enumerate()
-    {
-        owned.push((
-            format!("k3.{k}"),
-            "F16",
-            vec![2, 2],
-            halves(&[1.0 + i as f32, -2.5, 0.5, 3.75]),
-        ));
+    let hi_row = |k: &str, w: usize| (k.into(), "F32", vec![2, w], floats(&vec![hi; 2 * w]));
+    let mut owned: Vec<Entry> = vec![hi_row("k2.gate.su_block", 2), hi_row("k2.gate.svh", 256)];
+    for (i, end) in ENDS.iter().enumerate() {
+        let base = 1.0 + (i % 3) as f32;
+        let v: Vec<f32> = match i {
+            0..3 => vec![base, -2.5, 0.5, 3.75],
+            _ => (0..512).map(|j| base + (j % 17) as f32 * 0.0625).collect(),
+        };
+        owned.push((format!("k3.{end}"), "F16", vec![2, v.len() / 2], halves(&v)));
     }
-    for (i, k) in ["gate.svh", "up.svh", "down.suh"].iter().enumerate() {
-        let v: Vec<_> = (0..512)
-            .map(|j| 1.0 + i as f32 + (j % 17) as f32 * 0.0625)
-            .collect();
-        owned.push((format!("k3.{k}"), "F16", vec![2, 256], halves(&v)));
-    }
-    owned.push((
-        "k2.gate.su_block".into(),
-        "F32",
-        vec![2, 2],
-        floats(&[hi; 4]),
-    ));
-    owned.push((
-        "k2.gate.svh".into(),
-        "F32",
-        vec![2, 256],
-        floats(&[hi; 512]),
-    ));
     let mut index: Vec<Tensor> = vec![
         ("signs.in", "I8", vec![256], vec![1u8; 256]),
         ("signs.out", "I8", vec![256], vec![1u8; 256]),
     ];
     index.extend(refs(&owned));
     put(&dir, "experts/exlr8-layer-001.index.safetensors", &index);
-    let n = 2 * 256 * 256 * 3 / 8;
-    let cs: Vec<_> = ["gate", "up", "down"]
-        .iter()
-        .enumerate()
-        .map(|(i, p)| codes(format!("trellis.{p}"), &ramp(n, 3 + i)))
-        .collect();
-    put_l1(&dir, "k3", &cs);
-    put_l1(
-        &dir,
-        "k2",
-        &[codes(
-            "trellis.gate".into(),
-            &ramp(2 * 256 * 256 * 2 / 8, 9),
-        )],
-    );
+    let n = 2 * 256 * 256 / 8;
+    let k3 = [("gate", 3), ("up", 4), ("down", 5)];
+    let k3 = k3.map(|(p, seed)| codes(format!("trellis.{p}"), &ramp(3 * n, seed)));
+    put_l1(&dir, "k3", &k3);
+    let k2 = codes("trellis.gate".into(), &ramp(2 * n, 9));
+    put_l1(&dir, "k2", &[k2]);
     let rel = Release::open(&dir).unwrap().width(3);
     for (idx, leaf) in ["gate.su", "up.su", "down.sv", "gate.sv", "up.sv", "down.su"]
         .into_iter()
@@ -790,12 +761,4 @@ fn routed_compact_scales() {
         assert_eq!(f32_rel.floats(&nm).unwrap()[0], hi);
     }
     std::fs::remove_dir_all(dir).unwrap();
-    let gib = |ep: usize, tp: usize| {
-        (92 * 3 * (896 / ep) * (3584 * 4 - 56 + (3072 / tp) * 2)) as f64 / 1024.0_f64.powi(3)
-    };
-    assert!(
-        (gib(2, 2) - 1.998).abs() < 0.002
-            && (gib(1, 4) - 3.643).abs() < 0.002
-            && (gib(1, 6) - 3.525).abs() < 0.002
-    );
 }

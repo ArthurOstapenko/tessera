@@ -140,14 +140,10 @@ fn config_and_names() {
     let ov3 = Overlay::new(&a3, &b3);
     let claims3 = names::resolve(&g3, &ov3.slices(), &[&extra3]).unwrap();
     assert_eq!(claims3.len(), g3.weights.len());
-    assert_eq!(
-        ov3.packed_axis("fc.weight", 0, (0, 32)).unwrap(),
-        b"fc.weight:0:0:32"
-    );
-    assert_eq!(
-        ov3.packed_axis("lm_head.weight", 0, (64, 64)).unwrap(),
-        b"lm_head.weight:0:64:64"
-    );
+    for (name, first, count) in [("fc.weight", 0, 32), ("lm_head.weight", 64, 64)] {
+        let got = ov3.packed_axis(name, 0, (first, count)).unwrap();
+        assert_eq!(got, format!("{name}:0:{first}:{count}").into_bytes());
+    }
     let json4 = r#"{"architectures":["DSparkDraftModel"],"block_size":8,"draft_vocab_size":256,"hidden_size":64,"intermediate_size":128,"layer_types":["sliding_attention","sliding_attention"],"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-12,"rope_theta":1e6,"sliding_window":32768,"tie_word_embeddings":false,"use_sliding_window":true,"dflash_config":{"confidence_head_with_markov":true,"enable_confidence_head":true,"markov_head_type":"vanilla","markov_rank":32,"mask_token_id":4,"projector_type":"dspark","target_layer_ids":[1,5]}}"#;
     let cfg4 = read_cfg(json4, &target);
     assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8 && cfg4.causal);
@@ -250,14 +246,8 @@ fn check_mxfp8_quant() {
         (DraftQuant::Int4All, "int4_g32", "int4_g32"),
     ] {
         let got = h(&ov, q, None).unwrap();
-        let pf = |n| pin_form(&g, &got, n);
-        let got5 = [
-            pf("fc"),
-            pf("candidate_selector.hidden_projection"),
-            pf("layers.0.q"),
-            pf("layers.0.attention_conv.kernel_projection"),
-            pf("candidate_selector.predecessor_codebook"),
-        ];
+        let dots = "fc candidate_selector.hidden_projection layers.0.q layers.0.attention_conv.kernel_projection candidate_selector.predecessor_codebook";
+        let got5: Vec<_> = dots.split(' ').map(|n| pin_form(&g, &got, n)).collect();
         assert_eq!(got5, [Some(fc), Some(fc), Some(l0), Some(l0), Some("bf16")]);
     }
     use DraftQuant::{Bf16, MxFp8};
@@ -553,11 +543,11 @@ fn check_host_embed() {
     let d_off = Mock(vec![sl("fc.weight", &[8, 16])]);
     let comb = Overlay::new(&d_off, t_off.as_ref());
     let rules = shared_rules(&comb.slices());
-    let mut s0 = PleStore::open(he(&cfg, &ov, &[], &comb, &rules).unwrap().unwrap()).unwrap();
-    assert_eq!(
-        s0.fill_tokens(&[2], 1).unwrap().floats().unwrap(),
-        &vals[16..24]
-    );
+    let open = |o: &dyn Offer, r: &[names::Rule]| {
+        PleStore::open(he(&cfg, &ov, &[], o, r).unwrap().unwrap()).unwrap()
+    };
+    let row = |s: &mut PleStore, t: u32| s.fill_tokens(&[t], 1).unwrap().floats().unwrap().to_vec();
+    assert_eq!(row(&mut open(&comb, &rules), 2), vals[16..24]);
     let (mut no_h, u) = (Overrides::default(), [("embed".into(), "x".into())]);
     no_h.device_embed();
     assert!(he(&cfg, &no_h, &[], &comb, &rules).unwrap().is_none());
@@ -594,14 +584,11 @@ fn check_host_embed() {
         .write(&mp);
     let own_off = offer(&ddir, None).unwrap();
     let oc = Overlay::new(own_off.as_ref(), t_off.as_ref());
-    let mut own_s = PleStore::open(he(&cfg, &ov, &[], &oc, &[]).unwrap().unwrap()).unwrap();
+    let mut own_s = open(&oc, &[]);
     // Atomic rename keeps pinned inode reading own_v.
     std::fs::write(&tmp, vec![0xFFu8; 512]).unwrap();
     std::fs::rename(&tmp, &mp).unwrap();
-    assert_eq!(
-        own_s.fill_tokens(&[1], 1).unwrap().floats().unwrap(),
-        &own_v[8..16]
-    );
+    assert_eq!(row(&mut own_s, 1), own_v[8..16]);
     let mut bv = St::default();
     bv.meta(serde_json::json!({"format": "exlr8-v4"}))
         .raw("model.word_embeddings.weight", "BF16", &[4, 8], &bf)
@@ -610,28 +597,15 @@ fn check_host_embed() {
     let b_off = offer(&dir, None).unwrap();
     let bo = Overlay::new(&d_off, b_off.as_ref());
     let br = shared_rules(&bo.slices());
-    let mut sb = PleStore::open(he(&cfg, &ov, &[], &bo, &br).unwrap().unwrap()).unwrap();
-    assert_eq!(
-        sb.fill_tokens(&[2], 1).unwrap().floats().unwrap(),
-        &vals[16..24]
-    );
+    assert_eq!(row(&mut open(&bo, &br), 2), vals[16..24]);
     let bj = r#"{"block_size":16,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"mask_token_id":99,"target_layer_ids":[1,5]}}"#;
-    let (ma, mb) = (
-        Mock(draft_slices(2)),
-        Mock(vec![
-            sl("model.word_embeddings.weight", &[256, 64]),
-            sl("lm_head.weight", &[256, 64]),
-        ]),
-    );
-    let (g, sls) = (
-        stepper::<Norm>(&read_cfg(bj, &target(256, 64))),
-        Overlay::new(&ma, &mb).slices(),
-    );
+    let word = "model.word_embeddings.weight";
+    let vocab = [word, "lm_head.weight"].map(|n| sl(n, &[256, 64]));
+    let (ma, mb) = (Mock(draft_slices(2)), Mock(vocab.to_vec()));
+    let g = stepper::<Norm>(&read_cfg(bj, &target(256, 64)));
+    let sls = Overlay::new(&ma, &mb).slices();
     let c = names::resolve(&g, &sls, &[&shared_rules(&sls)]).unwrap();
-    assert_eq!(
-        (c.len(), c[0].name.as_str()),
-        (g.weights.len(), "model.word_embeddings.weight")
-    );
+    assert_eq!((c.len(), c[0].name.as_str()), (g.weights.len(), word));
 }
 
 #[test]

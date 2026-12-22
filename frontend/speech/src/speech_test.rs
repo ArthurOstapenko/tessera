@@ -122,6 +122,12 @@ fn flat(v: &Value) -> Vec<i32> {
     out
 }
 
+/// A sink that keeps every step, and its receiver.
+fn sink_all() -> (SpeechSink, mpsc::Receiver<SpeechStep>) {
+    let (tx, rx) = mpsc::channel();
+    (Box::new(move |s| tx.send(s).is_ok()), rx)
+}
+
 fn sink_once(tx: mpsc::Sender<SpeechStep>) -> SpeechSink {
     Box::new(move |s| {
         let _ = tx.send(s);
@@ -202,15 +208,13 @@ fn golden_cases() {
         }
     }
     if let Some(t) = &tok {
-        let ks = [
-            "<|im_start|>",
-            "<|im_end|>",
-            "<|voice|>",
-            "<|speaker:0|>",
-            "<|semantic:4095|>",
-        ];
-        let ids = [248_045, 248_046, 248_081, 248_083, 252_194];
-        for (k, id) in ks.into_iter().zip(ids) {
+        for (k, id) in [
+            ("<|im_start|>", 248_045),
+            ("<|im_end|>", 248_046),
+            ("<|voice|>", 248_081),
+            ("<|speaker:0|>", 248_083),
+            ("<|semantic:4095|>", 252_194),
+        ] {
             assert_eq!(t.id(k), Some(id));
         }
     }
@@ -275,22 +279,15 @@ fn speech_routes() {
     assert_eq!(r.0, 503);
     // Standalone non-live speech ignores voices/query model fields.
     let sv = format!(r#"{{"model":"other","name":"sv","text":"Hi.","audio":"{b64}"}}"#);
-    assert_eq!(
-        go(
-            &m,
-            "POST",
-            &format!("{p_sp}?model=other"),
-            r#"{"input":"Hi!"}"#
-        )
-        .0,
-        200
-    );
-    assert_eq!(go(&m, "POST", p_vc, &sv).0, 200);
-    assert_eq!(go(&m, "GET", &format!("{p_vc}?model=other"), "").0, 200);
-    assert_eq!(
-        go(&m, "DELETE", &format!("{p_vc}/sv?model=other"), "").0,
-        200
-    );
+    let other = |p: &str| format!("{p}?model=other");
+    for (method, path, body) in [
+        ("POST", other(p_sp), r#"{"input":"Hi!"}"#),
+        ("POST", p_vc.to_string(), &sv),
+        ("GET", other(p_vc), ""),
+        ("DELETE", other(&format!("{p_vc}/sv")), ""),
+    ] {
+        assert_eq!(go(&m, method, &path, body).0, 200, "{method} {path}");
+    }
 }
 
 #[derive(Default)]
@@ -407,8 +404,8 @@ fn spawn_fake(fail_bb: Option<usize>) -> (Scheduler, Arc<Mutex<Trace>>) {
 }
 
 fn say(c: &mut dyn SpeechClauses, text: &str) -> mpsc::Receiver<SpeechStep> {
-    let (tx, rx) = mpsc::channel();
-    c.say(text, Box::new(move |s| tx.send(s).is_ok())).unwrap();
+    let (sink, rx) = sink_all();
+    c.say(text, sink).unwrap();
     rx
 }
 
@@ -471,9 +468,8 @@ fn sched_flow() {
         emit_codes: true,
         ..clause_params(10)
     };
-    let (tx, rx) = mpsc::channel();
-    sc.synthesize(vec![7], 1, p, Box::new(move |s| tx.send(s).is_ok()))
-        .unwrap();
+    let (sink, rx) = sink_all();
+    sc.synthesize(vec![7], 1, p, sink).unwrap();
     let (chunks, fin) = drain_steps(rx);
     let want = vec![(1, 8, 10), (1, 8, 10), (2, 16, 20), (3, 24, 30)];
     assert_eq!((chunks, fin), (want, Some((Finish::Stop, 7))));
@@ -490,13 +486,10 @@ fn sched_flow() {
     assert_eq!(&g.dec[..5], &[1, 1, 2, 2, 1]);
     assert!(g.off.contains(&overlapped_slot(&g.log)));
     let (sc2, tr2) = spawn_fake(Some(2));
-    let (tx3, rx3) = mpsc::channel();
-    sc2.synthesize(vec![5], 1, p, Box::new(move |s| tx3.send(s).is_ok()))
-        .unwrap();
-    let err = rx3
-        .into_iter()
-        .any(|s| matches!(s, SpeechStep::Error { .. }));
-    assert!(err);
+    let (sink, rx3) = sink_all();
+    sc2.synthesize(vec![5], 1, p, sink).unwrap();
+    let mut steps = rx3.into_iter();
+    assert!(steps.any(|s| matches!(s, SpeechStep::Error { .. })));
     drop(sc2);
     overlapped_slot(&tr2.lock().unwrap().log);
 }
@@ -504,12 +497,8 @@ fn sched_flow() {
 /// Returns the slot whose first launch overlaps one backbone step.
 fn overlapped_slot(log: &[String]) -> usize {
     let at = log.iter().position(|e| e.starts_with("launch:[")).unwrap();
-    let slot: usize = log[at]["launch:[".len()..]
-        .split(']')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let (slot, _) = log[at]["launch:[".len()..].split_once(']').unwrap();
+    let slot: usize = slot.parse().unwrap();
     let want = [
         format!("launch:[{slot}]:1"),
         format!("bb:[{slot}]"),
@@ -666,9 +655,8 @@ fn qwen3_tts_flow() {
         (cs.into_iter().map(|(f, _, _)| f).collect::<Vec<_>>(), fin)
     };
     let send = |r: TextSpeechReq| {
-        let (tx, rx) = mpsc::channel();
-        sc.synthesize_text(r, Box::new(move |s| tx.send(s).is_ok()))
-            .unwrap();
+        let (sink, rx) = sink_all();
+        sc.synthesize_text(r, sink).unwrap();
         rx
     };
     let (rx1, rx2) = (send(mk("7", 10)), send(mk("9", 3)));

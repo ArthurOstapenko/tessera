@@ -538,3 +538,18 @@ fn thinking_off_prefills() {
         assert_eq!(call(&slots[0], chat, Some(body)).0, 400);
     }
 }
+#[test]
+fn sender_holds_asks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    let (asks, (tx, rx)) = (tessera_engine::Asks::default(), mpsc::channel());
+    let rx = Arc::new(std::sync::Mutex::new(rx));
+    let saw = Arc::new(AtomicBool::new(false));
+    let (r2, s2) = (rx.clone(), saw.clone());
+    asks.on_empty(move || s2.store(r2.lock().unwrap().try_recv().is_err(), Ordering::SeqCst));
+    let (mut emit, _h) = crate::answer::sender(tx, Some(asks.hold()), Default::default());
+    assert!(emit(crate::mocks::token(1, "a")) && asks.state() == (true, 0));
+    assert!(rx.lock().unwrap().try_recv().is_ok() && emit(crate::mocks::done("a", 1)));
+    assert!(saw.load(Ordering::SeqCst) && asks.state() == (false, 1));
+    assert!(rx.lock().unwrap().try_recv().is_ok());
+}
