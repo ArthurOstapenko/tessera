@@ -2,6 +2,9 @@
 
 #[cfg(test)]
 mod lib_test;
+pub mod progress;
+#[cfg(test)]
+mod progress_test;
 
 pub use scattered_collect::ScatteredSlice;
 pub use scattered_collect::declarative::{gather, scatter};

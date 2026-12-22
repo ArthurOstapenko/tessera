@@ -3306,11 +3306,11 @@ dependencies = [
  "tessera-automod",
  "tessera-device",
  "tessera-engine-comm",
- "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-lower",
  "tessera-mem",
  "tessera-p2p-ce",
+ "tessera-registry",
  "tessera-run",
 ]
 
@@ -4237,10 +4237,10 @@ dependencies = [
  "libc",
  "serde",
  "tessera-automod",
- "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-lower",
+ "tessera-registry",
  "tessera-testkit",
  "toml",
 ]

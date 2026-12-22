@@ -6,11 +6,17 @@ mod lib_test;
 pub mod metrics;
 #[cfg(test)]
 mod metrics_test;
-pub mod progress;
-#[cfg(test)]
-mod progress_test;
 
 pub use ledger::{Lease, Ledger};
+pub use tessera_registry::progress;
+
+/// Formats one note for a reporter: `note!(progress, "a {b}")`.
+#[macro_export]
+macro_rules! note {
+    ($to:expr, $($fmt:tt)+) => {
+        $to.note(&::std::format!($($fmt)+))
+    };
+}
 
 use std::fmt;
 use std::path::PathBuf;

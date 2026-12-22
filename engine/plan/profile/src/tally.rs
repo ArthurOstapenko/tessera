@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tessera_engine_settings::progress::{Progress, Step, Unit};
+use tessera_registry::progress::{Progress, Step, Unit};
 
 /// A compile shows its entry name after this long.
 const SLOW: Duration = Duration::from_secs(3);

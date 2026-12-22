@@ -4,7 +4,7 @@ use std::time::Duration;
 use tessera_device::resident::{Error, backend, persistent};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{ArxLink, ArxMem};
-use tessera_engine_settings::progress::{Progress, Unit};
+use tessera_registry::progress::{Progress, Unit};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};

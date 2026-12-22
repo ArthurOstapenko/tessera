@@ -6,7 +6,7 @@ use super::{
 };
 use tessera_device::resident::Error;
 use tessera_engine_comm::ArxLink;
-use tessera_engine_settings::progress::Step;
+use tessera_registry::progress::Step;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;

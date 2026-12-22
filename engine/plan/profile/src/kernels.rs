@@ -6,7 +6,7 @@ use crate::tally::Tally;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use tessera_engine_settings::progress::Progress;
+use tessera_registry::progress::Progress;
 use tessera_gpukit::Error;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs, cached_prefixed, cached_source, source_ready};
