@@ -6,9 +6,7 @@ use crate::source::{
 use serde_json::{Value, json};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use tessera_engine::Memory::Device;
 use tessera_engine::progress::{Event, Progress, Report};
-use tessera_recipe::v2;
 use tessera_serve::{ranks::Ranks, start::Options};
 
 const GLM53: &str = concat!(
@@ -175,6 +173,11 @@ fn v2_flags_override() {
     let flags = ws("--max-model-len 131072 --kv-cache-tokens 262144");
     let opts = src.options(&flags).unwrap();
     assert!(opts.max_model_len == 131072 && opts.kv_cache_tokens == Some(262144));
+    // Only a hand-set pool may exceed the offered slots.
+    let by_hand = src.options(&ws("--slots 32 --kv-cache-tokens 4194304"));
+    assert_eq!(by_hand.unwrap().slots, 32);
+    let refused = src.options(&ws("--slots 32")).err().unwrap();
+    assert!(refused.to_string().contains("not offered"), "{refused}");
     assert!(matches!(router_origin(&td), Ok(Origin::Recipe(_))));
     assert!(matches!(router_origin(&nd), Ok(Origin::Model(_))));
     let git = |a: &str| {
@@ -196,41 +199,34 @@ fn v2_flags_override() {
     s2.v2.as_mut().unwrap().bundle.spec_count = Some(2);
     let b2 = &s2.v2.as_ref().unwrap().bundle;
     let specs = crate::size::specs(&tessera_frontend_settings::read());
-    let ce = v2_machine(&specs, Some(4), None, Some(b2), Device).unwrap_err();
+    let ce = v2_machine(&specs, Some(4), None, Some(b2)).unwrap_err();
     assert!(ce.to_string().contains("conflicts with 4 ranks"), "{ce}");
     let pe = s2.serve_probe(&[]).err().unwrap();
     assert!(pe.to_string().contains("requires --peers"), "{pe}");
 }
 
-/// The room picks the variant, and its manifest follows.
+/// Installed memory picks the variant, and its manifest follows.
 #[test]
-fn v2_room_picks_variant() {
-    let specs = crate::size::specs(&tessera_frontend_settings::read());
-    let room = crate::size::room(&specs);
-    let res = tessera_engine::device_reserve(room, specs.integrated);
-    let u = room.saturating_sub(res);
-    let bpt = (u / 32768).max(1);
-    let (bsz, ssz) = (u.saturating_sub(4096 * bpt), u.saturating_sub(16384 * bpt));
-    let doc = json!({"schema": "2.0.0", "kind": "model", "model": {"id": "two", "native_max_model_len": 131072, "min_context": 131072, "target_context": 131072, "max_slots": 4}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": bpt}}, "variants": [{"name": "big", "default": true, "serve": {"manifest": "big-m"}, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": bsz}}, {"name": "small", "serve": {"manifest": "small-m"}, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": ssz}}]});
+fn v2_memory_picks_variant() {
+    let doc = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "two", "native_max_model_len": 131072}, "variants": [{"name": "big", "default": true, "serve": {"manifest": "big-m"}, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 64u64 << 30}}, {"name": "small", "serve": {"manifest": "small-m"}, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 32u64 << 30}}]});
     let two = recipe_dir("v2-2", &[("model.json", doc)]);
     let cmd = format!("--recipe {} --model hf:acme/m", two.display());
     let mut hub = Source::open(split(&ws(&cmd)).unwrap().0, Progress::default()).unwrap();
     hub.cache = None;
-    let err = hub.options(&[]).err().unwrap().to_string();
-    assert!(err.contains("does not fit"), "{err}");
-    let fl8 = ws("--max-model-len 8192 --slots 1 --kv-dtype fp8");
-    let hm = |r| hub.hub_manifest(Some(&r), &fl8);
-    let r1 = hub.resolve_v2(&fl8).unwrap().unwrap();
-    assert_eq!(hm(r1).as_deref(), Some("small-m"));
-    let f4 = ws("--max-model-len 8192 --slots 4 --kv-dtype fp8");
-    assert!(hub.resolve_v2(&f4).is_err());
-    let mut m = v2_machine(&specs, None, None, None, Device).unwrap();
-    m.device_memory_bytes = bsz + 16384 * bpt + res;
-    for (room, want) in [(bsz + 16384 * bpt, "big-m"), (ssz + 8192 * bpt, "small-m")] {
-        m.room_bytes = room;
-        let r = hub.resolve_v2_on(&fl8, m.clone()).unwrap().unwrap();
-        assert_eq!(hm(r).as_deref(), Some(want));
-    }
+    let specs = crate::size::specs(&tessera_frontend_settings::read());
+    let mut m = v2_machine(&specs, None, None, None).unwrap();
+    let mut manifest = |gib: u64| {
+        (m.device_memory_bytes, m.host_memory_bytes) = (gib << 30, gib << 30);
+        let r = hub.resolve_v2_on(&[], m.clone());
+        r.map(|r| hub.hub_manifest(r.as_ref(), &[]).unwrap())
+    };
+    assert_eq!(manifest(96).unwrap(), "big-m");
+    assert_eq!(manifest(48).unwrap(), "small-m");
+    let err = manifest(24).unwrap_err().to_string();
+    assert!(
+        err.contains("it needs 34.4 GB and 25.8 GB is installed"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -288,14 +284,11 @@ impl Report for Notes {
 
 #[test]
 fn v2_launch_notes() {
-    let st = tessera_frontend_settings::read();
-    let specs = crate::size::specs(&st);
-    let cur = crate::machine::v2_machine(&specs, None, None, None, st.memory).unwrap();
-    let step = v2::classify(&cur).unwrap().ram_step;
+    let backend = crate::size::specs(&tessera_frontend_settings::read()).backend;
     let launch = |model: Value, overlays: Option<Value>, flags: &str| {
         let mut files = vec![("model.json", model)];
         files.extend(overlays.map(|o| ("overlays.json", o)));
-        let dir = recipe_dir("cmd-v21-launch", &files);
+        let dir = recipe_dir("cmd-tuned-launch", &files);
         let notes = std::sync::Arc::new(Notes(Default::default()));
         let origin = Origin::Recipe(dir.display().to_string());
         let src = Source::open(Some(origin), Progress::new(notes.clone())).unwrap();
@@ -304,16 +297,12 @@ fn v2_launch_notes() {
             .unwrap();
         notes.0.lock().unwrap().clone()
     };
-    let model = json!({"schema": "2.1.0", "kind": "model", "model": {"id": "l21", "native_max_model_len": 4096, "min_context": 1024, "target_context": 2048, "max_slots": 4}, "base": {"serve": {"task": "embed"}}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "weights": {"path": "."}, "size": {"device_bytes": 1024}}]});
-    let overlays = json!({"schema": "2.1.0", "kind": "overlays", "model_id": "l21", "overlays": {cur.backend: {"scoped": [{"for": {"variant": "k4", "nodes": 1}, "tested": {"variant": "k4", "ram_step": step, "min_room_bytes": 0, "kv_dtype": "fp8", "slots": 1, "kv_cache_tokens": 2048, "max_model_len": 2048}}]}}});
-    let tested = launch(model.clone(), Some(overlays.clone()), "");
-    assert_eq!(tested, ["tesserax: Tested recipe"]);
-    let sized = launch(model, Some(overlays), "--slots 2");
-    assert_eq!(sized, ["tesserax: Auto-sized, not tested"]);
-    for (agreed, tested) in [(None, true), (Some(2048), true), (Some(1984), false)] {
-        let note = crate::source::launch_note(true, Some(2048), agreed);
-        assert_eq!(note == "tesserax: Tested recipe", tested, "{agreed:?}");
-    }
-    let model = json!({"schema": "2.1.0", "kind": "model", "model": {"id": "l21n"}, "base": {"serve": {"task": "embed"}}, "variants": [{"name": "fp16", "default": true, "weights": {"path": "."}, "size": {"device_bytes": 1024}}]});
+    let model = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "lt", "native_max_model_len": 4096}, "base": {"serve": {"task": "embed"}}, "variants": [{"name": "k4", "weights": {"path": "."}}]});
+    let overlays = json!({"schema": "2.0.1", "kind": "overlays", "model_id": "lt", "overlays": {backend: {"serve": {"slots": 1, "kv_cache_tokens": 2048, "max_model_len": 2048, "kv_dtype": "fp8"}}}});
+    let tuned = launch(model.clone(), Some(overlays), "");
+    assert_eq!(tuned, ["tesserax: Tuned recipe"]);
+    let untuned = launch(model, None, "");
+    assert_eq!(untuned, ["tesserax: Not tuned for this machine"]);
+    let model = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "lt"}, "base": {"serve": {"task": "embed"}}, "variants": [{"name": "k4", "weights": {"path": "."}}]});
     assert!(launch(model, None, "").is_empty());
 }

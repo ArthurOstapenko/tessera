@@ -273,17 +273,11 @@ fn syncs_memory_checks_config() {
     use crate::ranks::{MemoryBounds, check_config};
     use crate::start::Options;
     let s = host_settings();
-    let mb = |d: u64, h: u64, r: u64, hr: u64| MemoryBounds {
+    let mb = |d: u64, h: u64| MemoryBounds {
         device_memory_bytes: d << 30,
         host_memory_bytes: h << 30,
-        room_bytes: r << 30,
-        host_room_bytes: hr << 30,
     };
-    let (b0, b1, want) = (
-        mb(128, 128, 118, 116),
-        mb(128, 96, 102, 118),
-        mb(128, 96, 102, 116),
-    );
+    let (b0, b1, want) = (mb(96, 128), mb(128, 96), mb(96, 96));
     let base = || Options {
         slots: 8,
         max_model_len: 131072,

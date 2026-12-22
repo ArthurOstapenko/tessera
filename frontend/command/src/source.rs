@@ -527,15 +527,15 @@ pub(crate) fn open_side(
     }
 }
 
-/// A lowered KV pool is no longer the tested one.
-pub(crate) fn launch_note(tested: bool, pool: Option<i64>, agreed: Option<usize>) -> &'static str {
-    match tested && agreed.is_none_or(|t| Some(t as i64) == pool) {
-        true => "tesserax: Tested recipe",
-        false => "tesserax: Auto-sized, not tested",
+/// Whether the recipe states KV settings for this machine.
+pub(crate) fn tuned_text(tuned: bool) -> &'static str {
+    match tuned {
+        true => "Tuned recipe",
+        false => "Not tuned for this machine",
     }
 }
 
-/// The last resolve, and whether its recipe is tested.
+/// The last resolve, and whether its recipe is tuned.
 type V2Cache = (v2::Machine, Ask, Recipe, Option<bool>);
 
 /// An opened origin.
@@ -648,7 +648,6 @@ impl Source {
                     peers_count(rest),
                     fabric_flag(rest),
                     Some(&state.bundle),
-                    settings.memory,
                 )?
             }
         };
@@ -673,9 +672,8 @@ impl Source {
         let out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
         let id = state.bundle.model_id().unwrap_or(&state.bundle.source);
         let recipe = v2::require_recipe(&out, id, &ask)?;
-        let provenance = out.raw["chosen"]["provenance"].as_str();
-        let tested = provenance.map(|p| p == "tested");
-        *self.v2_cache.lock().expect("v2 cache") = Some((machine, ask, recipe.clone(), tested));
+        let tuned = out.raw["chosen"]["tuned"].as_bool();
+        *self.v2_cache.lock().expect("v2 cache") = Some((machine, ask, recipe.clone(), tuned));
         Ok(Some(recipe))
     }
 
@@ -793,10 +791,9 @@ impl Source {
                 }
                 Ok(o)
             })?;
-        if let Some((_, _, recipe, Some(tested))) = &*self.v2_cache.lock().expect("v2 cache") {
-            let pool = recipe.serve.get("kv_cache_tokens");
-            let pool = pool.and_then(|v| v.as_integer());
-            self.progress.note(launch_note(*tested, pool, agreed));
+        if let Some((_, _, _, Some(tuned))) = &*self.v2_cache.lock().expect("v2 cache") {
+            self.progress
+                .note(&format!("tesserax: {}", tuned_text(*tuned)));
         }
         if early {
             self.files = Files::Whole;

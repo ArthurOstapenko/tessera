@@ -1,11 +1,10 @@
 //! `recipe`: inspect a recipe's profiles and print its effective configuration.
 
-use crate::machine::{cap_room, v2_machine};
+use crate::machine::v2_machine;
 use crate::size::Specs;
 use crate::source::{OpenedRecipe, Origin, Stop, open_any};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
-use tessera_engine::Memory;
 use tessera_recipe::v2::{self, Ask, Bundle, Output};
 use tessera_recipe::{Host, Recipe, Resolved, Selection};
 use tessera_tasks::Error;
@@ -81,16 +80,6 @@ fn build_host(args: &RecipeCmd) -> Host {
     host
 }
 
-fn build_v2_machine(
-    args: &RecipeCmd,
-    bundle: &Bundle,
-) -> Result<(v2::Machine, Memory), tessera_recipe::Error> {
-    let settings = tessera_frontend_settings::read();
-    let specs = crate::size::specs(&settings);
-    let machine = machine_from(&specs, args, bundle, settings.memory)?;
-    Ok((machine, settings.memory))
-}
-
 fn infer_backend(arch: Option<&str>) -> Option<&'static str> {
     let arch = arch?;
     if arch.starts_with("sm_") {
@@ -108,7 +97,6 @@ pub(crate) fn machine_from(
     specs: &Specs,
     args: &RecipeCmd,
     bundle: &Bundle,
-    memory: Memory,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
     let want_backend = args.backend.as_deref().or(bundle.spec_backend.as_deref());
     let switched = want_backend.is_some_and(|b| b != specs.backend);
@@ -118,7 +106,7 @@ pub(crate) fn machine_from(
         || args.host_gib.is_some()
         || args.integrated.is_some()
         || switched;
-    let m = if synth_mode {
+    let mut m = if synth_mode {
         let backend = want_backend
             .or_else(|| infer_backend(args.arch.as_deref()))
             .unwrap_or(&specs.backend)
@@ -138,7 +126,7 @@ pub(crate) fn machine_from(
             .gpus
             .or_else(|| bundle.spec_count.map(|n| n as u32))
             .map(|n| n.max(1));
-        let mut s = v2::synthetic_machine(&v2::Synthetic {
+        v2::synthetic_machine(&v2::Synthetic {
             backend,
             device_arch: arch,
             memory_gib,
@@ -147,20 +135,13 @@ pub(crate) fn machine_from(
             nodes,
             fabric: args.fabric.clone(),
             tesserax: crate::source::release().map(String::from),
-            reserve_bytes: None,
-        })?;
-        if let Some(d) = &args.device {
-            s.device = d.clone();
-        }
-        cap_room(&mut s, memory);
-        s
+        })?
     } else {
-        let mut m = v2_machine(specs, args.gpus, args.fabric.clone(), Some(bundle), memory)?;
-        if let Some(d) = &args.device {
-            m.device = d.clone();
-        }
-        m
+        v2_machine(specs, args.gpus, args.fabric.clone(), Some(bundle))?
     };
+    if let Some(d) = &args.device {
+        m.device = d.clone();
+    }
     Ok(m)
 }
 
@@ -173,7 +154,8 @@ impl Run<Option<Origin>> for RecipeCmd {
                 render(&recipe, profile.as_deref(), &host, self.list, self.json)?
             }
             Some(OpenedRecipe::V2(state)) => {
-                let (machine, memory) = build_v2_machine(&self, &state.bundle)?;
+                let specs = crate::size::specs(&tessera_frontend_settings::read());
+                let machine = machine_from(&specs, &self, &state.bundle)?;
                 let mut ask = state.ask;
                 if let Some(s) = self.slots {
                     ask.slots = Some(s);
@@ -182,7 +164,7 @@ impl Run<Option<Origin>> for RecipeCmd {
                     ask.kv_dtype = Some(kv);
                 }
                 let out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
-                render_v2(&state.bundle, &out, &ask, memory, self.list, self.json)?
+                render_v2(&state.bundle, &out, &ask, self.list, self.json)?
             }
             None => return Err(Stop::Failed("recipe requires --recipe <src>".into()).into()),
         };
@@ -309,7 +291,6 @@ pub(crate) fn render_v2(
     bundle: &Bundle,
     out: &Output,
     ask: &Ask,
-    memory: Memory,
     list: bool,
     as_json: bool,
 ) -> Result<String, Stop> {
@@ -338,15 +319,8 @@ pub(crate) fn render_v2(
         return Ok(render_v2_list(id, &out.raw));
     }
     if as_json {
-        let mut machine = machine.clone();
-        let mem = machine["device_memory_bytes"].as_u64().unwrap_or(0);
-        let integrated = machine["shares_host_memory"].as_bool().unwrap_or(false);
-        let budget = tessera_engine::device_budget(memory, mem, integrated);
-        if let Some(obj) = machine.as_object_mut() {
-            obj.insert("engine_budget_bytes".into(), json!(budget));
-        }
-        let envelope = chosen
-            .get("envelope")
+        let stops = chosen
+            .get("stops")
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new()));
         let layers = chosen
@@ -376,7 +350,7 @@ pub(crate) fn render_v2(
             "machine": machine,
             "options": options,
             "chosen": chosen,
-            "envelope": envelope,
+            "stops": stops,
             "layers": layers,
             "notes": notes,
             "weights": weights,
@@ -399,14 +373,8 @@ pub(crate) fn render_v2(
         let role = chosen["role"].as_str().unwrap_or("only");
         let _ = writeln!(text, "# variant: {var} ({role})");
     }
-    match chosen["provenance"].as_str() {
-        Some("tested") => {
-            let _ = writeln!(text, "# Tested recipe");
-        }
-        Some("auto") => {
-            let _ = writeln!(text, "# Auto-sized, not tested");
-        }
-        _ => {}
+    if let Some(tuned) = chosen["tuned"].as_bool() {
+        let _ = writeln!(text, "# {}", crate::source::tuned_text(tuned));
     }
     if let Some(comps) = chosen["components"].as_object()
         && !comps.is_empty()
@@ -453,8 +421,8 @@ fn render_v2_list(id: &str, raw: &Value) -> String {
         let label = opt["label"].as_str().unwrap_or("");
         let kv = opt["kv_dtype"].as_str().unwrap_or("-");
         let slots = opt["slots"].as_u64().unwrap_or(0);
-        let tag = match opt["provenance"].as_str() {
-            Some("tested") => " tested",
+        let tag = match opt["tuned"].as_bool() {
+            Some(true) => " tuned",
             _ => "",
         };
         let _ = writeln!(

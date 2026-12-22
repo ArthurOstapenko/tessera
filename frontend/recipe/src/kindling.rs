@@ -8,7 +8,6 @@ use std::time::Duration;
 
 /// Where the repository's files are served.
 const RAW: &str = "https://raw.githubusercontent.com/kindlingai/recipes";
-const GIB: u64 = 1 << 30;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
 const NO_MODEL: &str = "name a model: kindling:<model>[:<backend>][:<N>x][@<ref>]";
@@ -24,20 +23,6 @@ pub struct Spec {
     pub backend: Option<String>,
     pub count: Option<u64>,
     pub reference: String,
-}
-
-/// The machine a recipe must fit.
-pub struct Machine<'a> {
-    pub backend: &'a str,
-    pub arch: &'a str,
-    /// This build's release. `None` skips version gates.
-    pub version: Option<&'a str>,
-    /// Bytes that weights can fill.
-    pub bytes: u64,
-    /// Installed host RAM in bytes, if known.
-    pub host_bytes: Option<u64>,
-    /// Available host RAM in bytes, if known.
-    pub host_free_bytes: Option<u64>,
 }
 
 impl Spec {
@@ -247,60 +232,6 @@ pub fn models(cache: Option<&Path>) -> Result<Vec<(String, Option<String>)>, Err
     };
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
-}
-
-/// Builds a v2 machine from `machine` and optional bundle selectors.
-pub(crate) fn v2_machine(machine: &Machine, bundle: &crate::v2::Bundle) -> crate::v2::Machine {
-    let switched = bundle
-        .spec_backend
-        .as_deref()
-        .is_some_and(|b| b != machine.backend);
-    let backend = bundle
-        .spec_backend
-        .as_deref()
-        .unwrap_or(machine.backend)
-        .to_string();
-    let device_arch = if switched { "" } else { machine.arch };
-    let nodes = bundle.spec_count.unwrap_or(1) as u32;
-    let shares = crate::v2::shares_host_memory(&backend, device_arch);
-    let (host_memory_bytes, host_room_bytes) = if shares {
-        (
-            machine.host_bytes.unwrap_or(machine.bytes),
-            machine.host_free_bytes.unwrap_or(machine.bytes),
-        )
-    } else {
-        let total = machine
-            .host_bytes
-            .unwrap_or_else(|| (64 * GIB).max(machine.bytes.saturating_mul(2)));
-        let room = machine
-            .host_free_bytes
-            .unwrap_or_else(|| total.saturating_sub((2 * GIB).min(total / 20)));
-        (total, room)
-    };
-    crate::v2::Machine {
-        backend,
-        device_arch: device_arch.to_string(),
-        device: String::new(),
-        nodes,
-        fabric: None,
-        shares_host_memory: shares,
-        device_memory_bytes: machine.bytes,
-        host_memory_bytes,
-        room_bytes: machine.bytes,
-        host_room_bytes,
-        reserve_bytes: None,
-        tesserax: machine.version.map(String::from),
-    }
-}
-
-/// The recipe `text` names for `machine`, kept in `cache`.
-pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
-    let bundle = load_v2(text, cache)?;
-    let v2_machine = v2_machine(machine, &bundle);
-    let ask = crate::v2::Ask::default();
-    let out = crate::v2::resolve(&bundle, &[], &v2_machine, &ask)?;
-    let id = bundle.model_id().unwrap_or(text);
-    crate::v2::require_recipe(&out, id, &ask)
 }
 
 /// Where file `path` at `reference` is kept.

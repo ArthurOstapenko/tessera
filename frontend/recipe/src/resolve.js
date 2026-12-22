@@ -1,19 +1,16 @@
-// Recipe v2 resolver (schema 2.1.0).
+// Recipe v2 resolver (schema 2.0.1).
 // Dependency-free ES module for QuickJS and JS runtimes.
 
-export const SCHEMA_VERSION = "2.1.0";
+export const SCHEMA_VERSION = "2.0.1";
 const SCHEMA_MAJOR = 2;
-const SCHEMA_MINOR = 1;
+const SCHEMA_MINOR = 0;
 
 export const RAM_STEPS = [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512];
-export const KV_PAGE_ROWS = 64;
-export const DEFAULT_MIN_CONTEXT = 131072;
-export const DEFAULT_TARGET_CONTEXT = 262144;
+export const KV_STEP = 131072;
+export const SMALL_KV_STEPS = [98304, 65536, 32768];
 export const DEFAULT_MAX_SLOTS = 16;
-export const SLIDER_SLOTS = [1, 2, 4, 8, 16];
 
-const MIB = 1024 * 1024;
-const GIB = 1024 * MIB;
+const GIB = 1024 * 1024 * 1024;
 const PATCH_KEYS = ["weights", "lower", "draft", "serve", "config"];
 const UNIFIED_ARCHES = ["sm_121", "gfx1151"];
 const SCHEMA_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -157,29 +154,6 @@ function assertSchemaVersion(doc, label) {
   }
 }
 
-function defaultReserveBytes(roomBytes, sharesHost) {
-  if (!(roomBytes > 0) || !Number.isFinite(roomBytes)) return 0;
-  const fivePct = Math.floor(roomBytes / 20);
-  if (sharesHost) {
-    const threePct = Math.floor((roomBytes * 3) / 100);
-    return Math.min(2 * GIB, Math.max(Math.min(512 * MIB, fivePct), threePct));
-  }
-  return Math.min(2560 * MIB, fivePct);
-}
-
-function defaultHostRoom(hostMem) {
-  if (!(hostMem > 0) || !Number.isFinite(hostMem)) return hostMem;
-  return Math.max(0, hostMem - Math.min(2 * GIB, Math.floor(hostMem * 0.05)));
-}
-
-function parseReserve(raw, roomBytes, sharesHost) {
-  if (raw === undefined || raw === null) return defaultReserveBytes(roomBytes, sharesHost);
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
-    throw new Error(`machine: invalid reserve_bytes ${JSON.stringify(raw)}`);
-  }
-  return Math.floor(raw);
-}
-
 // Builds a synthetic machine from backend and memory in GiB.
 export function syntheticMachine(spec) {
   if (!isObj(spec) || typeof spec.backend !== "string" || !spec.backend) {
@@ -197,37 +171,18 @@ export function syntheticMachine(spec) {
   const shares = typeof spec.shares_host_memory === "boolean"
     ? spec.shares_host_memory
     : backend === "metal" || backend === "host" || UNIFIED_ARCHES.includes(spec.device_arch);
-  const bytes = Math.round(gib * GIB);
-  let room = bytes;
-  if (shares && backend === "metal") {
-    room = Math.max(0, bytes - Math.min(20 * GIB, Math.max(Math.round(bytes * 0.28), Math.min(Math.round(4.5 * GIB), Math.round(bytes * 0.35)))));
-  } else if (shares) {
-    room = Math.max(0, bytes - Math.min(8 * GIB, Math.max(Math.min(2 * GIB, Math.round(bytes * 0.1)), Math.round(bytes * 0.05))));
-  }
-  const hostBytes = hasHost
-    ? Math.round(spec.host_memory_gib * GIB)
-    : shares ? bytes : Math.round(Math.max(64, gib * 2) * GIB);
-  const hostRoom = shares && (!hasHost || hostBytes === bytes) ? room : defaultHostRoom(hostBytes);
-  const nodes = Number.isInteger(spec.nodes) && spec.nodes >= 1 ? spec.nodes : 1;
-  const fabric = typeof spec.fabric === "string" && spec.fabric ? spec.fabric : null;
-  const tesserax = typeof spec.tesserax === "string" && spec.tesserax ? spec.tesserax : null;
-  const out = {
+  const hostGib = hasHost ? spec.host_memory_gib : shares ? gib : Math.max(64, gib * 2);
+  return {
     backend,
     device_arch: spec.device_arch ?? "",
     device: "",
-    nodes,
-    fabric,
+    nodes: Number.isInteger(spec.nodes) && spec.nodes >= 1 ? spec.nodes : 1,
+    fabric: typeof spec.fabric === "string" && spec.fabric ? spec.fabric : null,
     shares_host_memory: shares,
-    device_memory_bytes: bytes,
-    host_memory_bytes: hostBytes,
-    room_bytes: room,
-    host_room_bytes: hostRoom,
-    tesserax,
+    device_memory_bytes: Math.round(gib * GIB),
+    host_memory_bytes: Math.round(hostGib * GIB),
+    tesserax: typeof spec.tesserax === "string" && spec.tesserax ? spec.tesserax : null,
   };
-  if (spec.reserve_bytes !== undefined && spec.reserve_bytes !== null) {
-    out.reserve_bytes = parseReserve(spec.reserve_bytes, room, shares);
-  }
-  return out;
 }
 
 // Computes nearest ram_step and canonical class for a machine.
@@ -242,26 +197,12 @@ export function classifyMachine(machine) {
   const sharesHost = machine.shares_host_memory === true || backend === "host";
   const deviceMem = Number(machine.device_memory_bytes ?? 0);
   const hostMem = Number(machine.host_memory_bytes ?? 0);
-  const installedGib = (sharesHost ? hostMem || deviceMem : deviceMem || hostMem) / GIB;
+  const installed = sharesHost ? hostMem || deviceMem : deviceMem || hostMem;
 
   let ramStep = RAM_STEPS[0];
-  let bestDiff = Math.abs(installedGib - ramStep);
-  for (let i = 1; i < RAM_STEPS.length; i++) {
-    const diff = Math.abs(installedGib - RAM_STEPS[i]);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      ramStep = RAM_STEPS[i];
-    }
+  for (const step of RAM_STEPS) {
+    if (Math.abs(installed / GIB - step) < Math.abs(installed / GIB - ramStep)) ramStep = step;
   }
-
-  const roomBytes = Number(machine.room_bytes ?? (sharesHost ? deviceMem || hostMem : deviceMem));
-  const hostRoomBytes =
-    machine.host_room_bytes !== undefined && machine.host_room_bytes !== null
-      ? Number(machine.host_room_bytes)
-      : !sharesHost && hostMem > 0
-        ? defaultHostRoom(hostMem)
-        : hostMem;
-  const reserveBytes = parseReserve(machine.reserve_bytes, roomBytes, sharesHost);
   const cls =
     `${backend}.${deviceArch || "unknown"}.${ramStep}g.${nodes}x` +
     (nodes > 1 && fabric ? `.${fabric}` : "");
@@ -275,9 +216,7 @@ export function classifyMachine(machine) {
     shares_host_memory: sharesHost,
     device_memory_bytes: deviceMem,
     host_memory_bytes: hostMem,
-    room_bytes: roomBytes,
-    host_room_bytes: hostRoomBytes,
-    reserve_bytes: reserveBytes,
+    installed_bytes: installed,
     tesserax: machine.tesserax ?? null,
     ram_step: ramStep,
     class: cls,
@@ -289,14 +228,17 @@ function matchesNames(spec, value) {
   return Array.isArray(spec) ? spec.includes(value) : spec === value;
 }
 
-function matchesScope(scope, variantName, nodes, fabric) {
-  if (!isObj(scope)) return false;
-  if (scope.variant !== undefined && !matchesNames(scope.variant, variantName)) return false;
-  if (scope.nodes !== undefined && !matchesNames(scope.nodes, nodes)) return false;
-  if (scope.fabric !== undefined && (fabric === null || !matchesNames(scope.fabric, fabric))) {
-    return false;
-  }
-  return true;
+// A node's scoped entries for `m`, largest memory_gb last.
+function machineScoped(node, path, m) {
+  if (!Array.isArray(node.scoped)) return [];
+  return node.scoped
+    .map((patch, i) => ({ patch, path: `${path}/scoped[${i}]` }))
+    .filter(({ patch }) => {
+      const scope = patch?.for;
+      return isObj(scope) && matchesNames(scope.nodes, m.nodes) &&
+        matchesNames(scope.fabric, m.fabric) && m.ram_step >= (scope.memory_gb ?? 0);
+    })
+    .sort((a, b) => (a.patch.for.memory_gb ?? 0) - (b.patch.for.memory_gb ?? 0));
 }
 
 function applyRecipePatch(recipe, patch) {
@@ -316,17 +258,6 @@ function applyRecipePatch(recipe, patch) {
     if (isObj(recipe[k]) && Object.keys(recipe[k]).length === 0) delete recipe[k];
   }
   return changed;
-}
-
-function applyKvPatch(kv, patch) {
-  if (!isObj(patch)) return kv;
-  const out = kv ? deepClone(kv) : { ladder: [], opt_in: [], bytes_per_token: {} };
-  if (hasOwn(patch, "ladder") && Array.isArray(patch.ladder)) out.ladder = [...patch.ladder];
-  if (hasOwn(patch, "opt_in") && Array.isArray(patch.opt_in)) out.opt_in = [...patch.opt_in];
-  if (hasOwn(patch, "bytes_per_token") && isObj(patch.bytes_per_token)) {
-    out.bytes_per_token = mergePatch(out.bytes_per_token ?? {}, patch.bytes_per_token);
-  }
-  return out;
 }
 
 function applySizePatch(size, patch) {
@@ -357,42 +288,6 @@ function applyComponentOverrides(components, compMap, origin, overrideLog) {
   }
 }
 
-function roundDownPage(rows) {
-  if (rows <= 0 || !Number.isFinite(rows)) return 0;
-  return Math.floor(Math.floor(rows) / KV_PAGE_ROWS) * KV_PAGE_ROWS;
-}
-
-function poolFor(budgetBytes, kv, dtype) {
-  if (budgetBytes <= 0 || !kv || !isObj(kv.bytes_per_token) || !hasOwn(kv.bytes_per_token, dtype)) return 0;
-  const bpt = kv.bytes_per_token[dtype];
-  if (typeof bpt !== "number" || !(bpt > 0)) return 0;
-  return roundDownPage(budgetBytes / bpt);
-}
-
-function allocatedPool(pool, slots, nativeMax) {
-  return roundDownPage(Math.min(pool, slots * nativeMax));
-}
-
-function contextFor(pool, slots, nativeMax) {
-  const cap = allocatedPool(pool, slots, nativeMax);
-  return cap > 0 ? Math.min(nativeMax, Math.floor(cap / slots)) : 0;
-}
-
-function bestContext(pool, slotList, nativeMax) {
-  let best = 0;
-  for (const s of slotList) {
-    const c = contextFor(pool, s, nativeMax);
-    if (c > best) best = c;
-  }
-  return best;
-}
-
-function makePoint(slots, pool, dtype, nativeMax, lossy) {
-  const kv_cache_tokens = allocatedPool(pool, slots, nativeMax);
-  const context = kv_cache_tokens > 0 ? Math.min(nativeMax, Math.floor(kv_cache_tokens / slots)) : 0;
-  return { slots, context, kv_dtype: dtype, kv_cache_tokens, lossy, opt_in: lossy };
-}
-
 function globSpecificity(pattern) {
   let literal = 0;
   for (let i = 0; i < pattern.length; i++) {
@@ -401,8 +296,26 @@ function globSpecificity(pattern) {
   return literal;
 }
 
-// Step 1: walk each overlay document matching device_arch.
-function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
+// Notes names in an overlay entry that the model lacks.
+function checkNames(entry, where, modelDoc, notes) {
+  if (!isObj(entry)) return;
+  const named = [entry.for?.variant ?? [], entry.default_variant ?? []].flat();
+  for (const variant of new Set(named)) {
+    if (!(modelDoc.variants ?? []).some((v) => v.name === variant)) {
+      notes.push({ kind: "unknown_variant_in_overlay", ...where, variant });
+    }
+  }
+  for (const [component, rung] of Object.entries(entry.rungs ?? {})) {
+    const comp = (modelDoc.components ?? []).find((c) => c.name === component);
+    if (!comp?.ladder?.some((r) => r.name === rung)) {
+      notes.push({ kind: "unknown_rung_in_overlay", ...where, component, rung });
+    }
+  }
+}
+
+// Walks each overlay document along the nodes matching `m`.
+function collectOverlayPaths(overlayDocs, modelDoc, m, notes) {
+  const modelId = modelDoc.model?.id;
   const paths = [];
   for (let i = 0; i < overlayDocs.length; i++) {
     const doc = overlayDocs[i];
@@ -416,202 +329,168 @@ function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
       notes.push({ kind: "overlay_model_mismatch", doc: docLabel, expected: modelId, got: doc.model_id });
       continue;
     }
-    const root = isObj(doc.overlays) && hasOwn(doc.overlays, m.backend) ? doc.overlays[m.backend] : null;
-    if (!isObj(root)) continue;
-
-    const nodes = [];
-    let current = root;
+    let current = isObj(doc.overlays) && hasOwn(doc.overlays, m.backend) ? doc.overlays[m.backend] : null;
     let currentPath = m.backend;
-
-    while (current) {
+    const nodes = [];
+    while (isObj(current)) {
+      const where = { doc: docLabel, path: currentPath };
       if (current.status === "retired") {
-        notes.push({ kind: "overlay_skipped_retired", doc: docLabel, path: currentPath });
+        notes.push({ kind: "overlay_skipped_retired", ...where });
         break;
       }
       if (!satisfiesGate(m.tesserax, current.min_tesserax)) {
-        notes.push({
-          kind: "overlay_skipped_tesserax",
-          doc: docLabel,
-          path: currentPath,
-          min_tesserax: current.min_tesserax,
-        });
+        notes.push({ kind: "overlay_skipped_tesserax", ...where, min_tesserax: current.min_tesserax });
         break;
       }
-      if (hasOwn(current, "default_variant") && current.default_variant !== undefined && current.default_variant !== null) {
-        if (typeof current.default_variant !== "string" || !knownVariants.has(current.default_variant)) {
-          notes.push({
-            kind: "unknown_variant_in_overlay",
-            doc: docLabel,
-            path: currentPath,
-            variant: current.default_variant,
-          });
-        }
-      }
+      checkNames(current, where, modelDoc, notes);
       if (Array.isArray(current.scoped)) {
-        for (let si = 0; si < current.scoped.length; si++) {
-          const sp = current.scoped[si];
-          const spPath = `${currentPath}/scoped[${si}]`;
-          const reported = new Set();
-          const vSpec = sp?.for?.variant;
-          if (vSpec !== undefined) {
-            const names = Array.isArray(vSpec) ? vSpec : [vSpec];
-            for (const vn of names) {
-              if (!knownVariants.has(vn)) {
-                reported.add(vn);
-                notes.push({
-                  kind: "unknown_variant_in_overlay",
-                  doc: docLabel,
-                  path: spPath,
-                  variant: vn,
-                });
-              }
-            }
-          }
-          if (isObj(sp?.tested)) {
-            if (!knownVariants.has(sp.tested.variant) && !reported.has(sp.tested.variant)) {
-              notes.push({
-                kind: "unknown_variant_in_overlay",
-                doc: docLabel,
-                path: spPath,
-                variant: sp.tested.variant,
-              });
-            }
-          }
-        }
+        current.scoped.forEach((entry, si) =>
+          checkNames(entry, { doc: docLabel, path: `${currentPath}/scoped[${si}]` }, modelDoc, notes));
       }
-      nodes.push({ path: currentPath, node: current });
+      nodes.push({
+        source: current.source ?? doc.source ?? "hand",
+        entries: [{ patch: current, path: currentPath }, ...machineScoped(current, currentPath, m)],
+      });
 
       const children = current.overlays;
       if (!isObj(children) || !m.device_arch) break;
       const matched = Object.keys(children).filter((k) => globMatch(k, m.device_arch));
       if (matched.length === 0) break;
       if (matched.length > 1) {
-        notes.push({ kind: "overlapping_overlays", doc: docLabel, path: currentPath, keys: matched });
+        notes.push({ kind: "overlapping_overlays", ...where, keys: matched });
         matched.sort((a, b) => globSpecificity(b) - globSpecificity(a) || a.localeCompare(b));
       }
-      const nextKey = matched[0];
-      currentPath = `${currentPath}/${nextKey}`;
-      current = children[nextKey];
+      currentPath = `${currentPath}/${matched[0]}`;
+      current = children[matched[0]];
     }
-
-    if (nodes.length > 0) {
-      paths.push({ doc: docLabel, defaultSource: doc.source ?? "hand", nodes });
-    }
+    for (const node of nodes) paths.push({ doc: docLabel, ...node });
   }
   return paths;
 }
 
-function sliderSlotList(maxSlots) {
-  const out = SLIDER_SLOTS.filter((s) => s <= maxSlots);
-  if (out.length === 0 && maxSlots >= 1) out.push(maxSlots);
-  return out;
+// Rounds tokens down to an offered size, or the maximum.
+function stepDown(tokens, max) {
+  if (tokens >= max) return max;
+  const step = tokens >= KV_STEP ? KV_STEP : KV_STEP / 4;
+  return Math.floor(tokens / step) * step;
 }
 
-function askDisablesPin(ask, pinVariant) {
-  if (ask.slots !== undefined && ask.slots !== null) return true;
-  if (ask.kv_dtype !== undefined && ask.kv_dtype !== null) return true;
-  if (ask.min_context !== undefined && ask.min_context !== null) return true;
-  if (ask.allow_below_floor === true) return true;
-  if (isObj(ask.components) && Object.keys(ask.components).length > 0) return true;
-  if (ask.variant !== undefined && ask.variant !== null && ask.variant !== pinVariant) return true;
-  return false;
+// Powers of two up to `limit`, the published count, and `limit`.
+function sliderSlots(published, limit) {
+  const out = new Set([published, limit]);
+  for (let slots = 1; slots <= limit; slots *= 2) out.add(slots);
+  return [...out].sort((a, b) => a - b);
 }
 
-function buildEnvelope(budget, kv, allowedLadder, lowestAllowedKv, optIn, slotCandidates, bar, floor, nativeMax) {
-  const envelope = [];
-  for (const slots of slotCandidates) {
-    let pickedDtype = lowestAllowedKv;
-    for (const dtype of allowedLadder) {
-      if (contextFor(poolFor(budget, kv, dtype), slots, nativeMax) >= bar) {
-        pickedDtype = dtype;
-        break;
-      }
+// KV dtypes to try in order, or null for a bad ask.
+function kvDtypes(variant, serve, kv, asked, notes) {
+  if (asked === null && serve.kv_dtype !== undefined) return [serve.kv_dtype];
+  let ladder = kv.ladder;
+  if (variant.min_kv) {
+    const last = ladder.indexOf(variant.min_kv);
+    if (last < 0) {
+      notes.push({ kind: "min_kv_not_in_ladder", variant: variant.name, min_kv: variant.min_kv });
+      return null;
     }
-    const pt = makePoint(slots, poolFor(budget, kv, pickedDtype), pickedDtype, nativeMax, false);
-    if (pt.kv_cache_tokens > 0 && pt.context >= floor) envelope.push(pt);
+    ladder = ladder.slice(0, last + 1);
   }
-  for (const dtype of optIn) {
-    const p = poolFor(budget, kv, dtype);
-    if (p <= 0) continue;
-    for (const slots of slotCandidates) {
-      const pt = makePoint(slots, p, dtype, nativeMax, true);
-      if (pt.kv_cache_tokens > 0 && pt.context >= floor) envelope.push(pt);
-    }
-  }
-  return envelope;
+  if (asked === null) return ladder.length > 0 ? ladder : [null];
+  if (kv.ladder.length === 0 || [...ladder, ...kv.opt_in, serve.kv_dtype].includes(asked)) return [asked];
+  notes.push(
+    kv.ladder.includes(asked)
+      ? { kind: "asked_kv_below_min_kv", variant: variant.name, kv_dtype: asked, min_kv: variant.min_kv }
+      : { kind: "unknown_kv_dtype_in_ask", variant: variant.name, kv_dtype: asked },
+  );
+  return null;
 }
 
-function resolvePinSelection(applicableComponents, pinComponents) {
+// A stated pool split over `slots`, never above that pool.
+function tunedStop(slots, serve, longest, kvDtype) {
+  const pool = serve.kv_cache_tokens;
+  const share = Math.min(Math.floor(pool / slots), longest);
+  const context = stepDown(share, longest) || share;
+  if (slots === serve.slots) {
+    return { slots, context, kv_dtype: kvDtype, kv_cache_tokens: pool, max_model_len: serve.max_model_len };
+  }
+  if (slots > 1 && context < Math.min(KV_STEP, longest)) return null;
+  const tokens = slots * context;
+  return { slots, context, kv_dtype: kvDtype, kv_cache_tokens: tokens, max_model_len: Math.min(longest, tokens) };
+}
+
+// 128K per session, or one session on a smaller step.
+function untunedStop(slots, longest, dtypes, memory) {
+  const full = Math.min(KV_STEP, longest);
+  const contexts = slots === 1 ? [full, ...SMALL_KV_STEPS.filter((c) => c < full)] : [full];
+  for (const context of contexts) {
+    const tokens = slots * context;
+    const kvDtype = dtypes.find((d) => memory.need(tokens, d) <= memory.installed);
+    if (kvDtype !== undefined) {
+      return { slots, context, kv_dtype: kvDtype, kv_cache_tokens: tokens, max_model_len: Math.min(longest, tokens) };
+    }
+  }
+  return null;
+}
+
+// Lists the session stops and picks the one to serve.
+function planKv(variant, serve, kv, model, ask, memory, notes) {
+  const tuned = serve.kv_cache_tokens !== undefined;
+  if (tuned) {
+    const bad = ["slots", "kv_cache_tokens", "max_model_len"].filter((k) => !(Number.isInteger(serve[k]) && serve[k] > 0));
+    if (typeof serve.kv_dtype !== "string") bad.push("kv_dtype");
+    if (bad.length > 0) {
+      throw new Error(`variant ${variant.name}: serve states kv_cache_tokens without a valid ${bad.join(", ")}`);
+    }
+  }
+  const dtypes = kvDtypes(variant, serve, kv, ask.kv_dtype ?? null, notes);
+  if (!dtypes) return null;
+
+  const longest = Math.min(model.native_max_model_len ?? Infinity, serve.max_model_len ?? Infinity);
+  const published = tuned ? serve.slots : 1;
+  const limit = tuned ? Math.max(published, kv.max_slots ?? 0) : model.max_slots ?? DEFAULT_MAX_SLOTS;
+  const stopAt = (slots) => tuned
+    ? tunedStop(slots, serve, longest, dtypes[0])
+    : untunedStop(slots, longest, dtypes, memory);
+  const stops = sliderSlots(published, limit).map(stopAt).filter((s) => s !== null);
+  if (stops.length === 0) {
+    const least = Math.min(SMALL_KV_STEPS.at(-1), longest);
+    notes.push({ kind: "does_not_fit", variant: variant.name, need_bytes: memory.need(least, dtypes.at(-1)), installed_bytes: memory.installed });
+    return null;
+  }
+
+  const asked = ask.slots ?? null;
+  if (asked === null) return { tuned, stops, stop: stops.find((s) => s.slots === published) ?? stops[0] };
+  const stop = Number.isInteger(asked) && asked >= 1 && asked <= limit ? stopAt(asked) : null;
+  if (stop) return { tuned, stops, stop };
+  notes.push({ kind: "asked_slots_unavailable", variant: variant.name, slots: asked, offered: stops.map((s) => s.slots) });
+  return null;
+}
+
+// Picks each component's rung: the ask, the overlay, the first.
+function selectRungs(components, rungs, askInput, vName, notes) {
+  const ask = isObj(askInput) ? askInput : {};
+  for (const name of Object.keys(ask)) {
+    if (!components.some((c) => c.name === name)) {
+      notes.push({ kind: "unknown_component_in_ask", variant: vName, component: name });
+    }
+  }
   const selection = new Map();
-  if (applicableComponents.length === 0) {
-    if (pinComponents === undefined || pinComponents === null) return selection;
-    return isObj(pinComponents) && Object.keys(pinComponents).length === 0 ? selection : null;
-  }
-  if (!isObj(pinComponents)) return null;
-  const compNames = new Set(applicableComponents.map((c) => c.name));
-  for (const ck of Object.keys(pinComponents)) {
-    if (!compNames.has(ck)) return null;
-  }
-  for (const comp of applicableComponents) {
-    if (!hasOwn(pinComponents, comp.name)) return null;
-    const wanted = pinComponents[comp.name];
-    if (wanted === "none") {
-      if (comp.required) return null;
-      selection.set(comp.name, null);
-    } else {
-      const rung = comp.ladder.find((r) => r.name === wanted);
-      if (!rung) return null;
-      selection.set(comp.name, rung);
+  for (const comp of components) {
+    const find = (name) => comp.ladder.find((r) => r.name === name);
+    let rung = find(rungs[comp.name]) ?? comp.ladder[0];
+    const asked = hasOwn(ask, comp.name) ? ask[comp.name] : undefined;
+    if (asked === "none" || asked === null) {
+      if (comp.required) notes.push({ kind: "required_component_cannot_be_none", variant: vName, component: comp.name });
+      else rung = null;
+    } else if (asked !== undefined) {
+      if (find(asked)) rung = find(asked);
+      else notes.push({ kind: "unknown_component_rung_in_ask", variant: vName, component: comp.name, rung: asked });
     }
+    selection.set(comp.name, rung);
   }
   return selection;
 }
 
-function tryTestedPin(ctx) {
-  const {
-    pin, kv, allowedLadder, lowestAllowedKv, optIn, nativeMax, target, floor,
-    maxSlots, slotCandidates, applicableComponents, totalsFor, usableRoom,
-  } = ctx;
-  const t = pin.tested;
-  if (![t.slots, t.kv_cache_tokens, t.max_model_len].every((n) => Number.isInteger(n) && n > 0)) return null;
-  if (t.slots > maxSlots) return null;
-  if (!allowedLadder.includes(t.kv_dtype) || optIn.includes(t.kv_dtype)) return null;
-  if (!(hasOwn(kv.bytes_per_token ?? {}, t.kv_dtype) && kv.bytes_per_token[t.kv_dtype] > 0)) {
-    return null;
-  }
-  if (t.max_model_len > nativeMax || t.max_model_len > t.kv_cache_tokens) return null;
-
-  const selection = resolvePinSelection(applicableComponents, t.components);
-  if (!selection) return null;
-
-  const finalMem = totalsFor(selection);
-  if (!finalMem.hostOk || !(finalMem.budget > 0)) return null;
-  const maxPool = poolFor(finalMem.budget, kv, t.kv_dtype);
-  if (!(t.kv_cache_tokens <= maxPool)) return null;
-  const needBytes = finalMem.fixedOnDevice + Math.ceil(t.kv_cache_tokens * kv.bytes_per_token[t.kv_dtype]);
-  if (!(needBytes <= usableRoom)) return null;
-
-  const pinCtx = Math.min(t.max_model_len, Math.floor(t.kv_cache_tokens / t.slots));
-  const baseCtx = bestContext(poolFor(finalMem.budget, kv, lowestAllowedKv), slotCandidates, nativeMax);
-  const bar = baseCtx >= target ? Math.max(target, floor) : floor;
-  const envelope = buildEnvelope(finalMem.budget, kv, allowedLadder, lowestAllowedKv, optIn, slotCandidates, bar, floor, nativeMax);
-
-  return {
-    selection,
-    finalMem,
-    envelope,
-    kvDtype: t.kv_dtype,
-    slots: t.slots,
-    kvCacheTokens: t.kv_cache_tokens,
-    maxModelLen: t.max_model_len,
-    belowTarget: pinCtx < target,
-    needBytes,
-    provenance: "tested",
-  };
-}
-
-function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes, pin) {
-  const modelMeta = modelDoc.model;
+function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   const vName = variant.name;
   if (variant.status === "retired") return null;
 
@@ -627,413 +506,97 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes, pin) {
     }
   }
 
-  // Step 2: compute effective size, kv, components, and overlay patches.
-  let size = { device_bytes: 0, host_bytes: 0, disk_bytes: 0 };
-  if (isObj(variant.size)) size = applySizePatch(size, variant.size);
-
-  let kv = modelDoc.kv
-    ? {
-        ladder: [...(modelDoc.kv.ladder ?? [])],
-        opt_in: [...(modelDoc.kv.opt_in ?? [])],
-        bytes_per_token: deepClone(modelDoc.kv.bytes_per_token ?? {}),
-      }
-    : null;
-
-  const applicableComponents = (modelDoc.components ?? [])
+  let size = applySizePatch({ device_bytes: 0, host_bytes: 0, disk_bytes: 0 }, variant.size);
+  let kv = mergePatch({}, modelDoc.kv ?? {});
+  const components = (modelDoc.components ?? [])
     .filter((c) => !c.for || matchesNames(c.for.variant, vName))
     .map((c) => ({ ...c, ladder: (c.ladder ?? []).map((r) => deepClone(r)) }));
-
-  let hasMultiNodeSize = false;
-  const matchedOverlayEntries = [];
-  const compOverrideLog = new Map();
-
-  for (const docPath of overlayPaths) {
-    for (const { path, node } of docPath.nodes) {
-      const src = node.source ?? docPath.defaultSource;
-      if (hasOwn(node, "kv") && isObj(node.kv)) kv = applyKvPatch(kv, node.kv);
-      if (PATCH_KEYS.some((k) => hasOwn(node, k) && node[k] !== undefined)) {
-        matchedOverlayEntries.push({ doc: docPath.doc, path, source: src, patch: node });
+  const rungs = {};
+  const patches = [];
+  const rungLayers = new Map();
+  // Without per-rank numbers, the ranks share the whole.
+  let [sizeRanks, kvRanks] = [m.nodes, m.nodes];
+  for (const { doc, source, entries } of overlayPaths) {
+    for (const { patch, path } of entries) {
+      if (!matchesNames(patch.for?.variant, vName)) continue;
+      const origin = { doc, path, source };
+      kv = mergePatch(kv, patch.kv ?? {});
+      if (isObj(patch.components)) applyComponentOverrides(components, patch.components, origin, rungLayers);
+      for (const [name, rung] of Object.entries(patch.rungs ?? {})) {
+        const known = components.find((c) => c.name === name)?.ladder.some((r) => r.name === rung);
+        if (known) rungs[name] = rung;
       }
-      if (Array.isArray(node.scoped)) {
-        for (let si = 0; si < node.scoped.length; si++) {
-          const sp = node.scoped[si];
-          if (!matchesScope(sp.for, vName, m.nodes, m.fabric)) continue;
-          if (hasOwn(sp, "kv") && isObj(sp.kv)) kv = applyKvPatch(kv, sp.kv);
-          if (hasOwn(sp, "components") && isObj(sp.components)) {
-            applyComponentOverrides(applicableComponents, sp.components, { doc: docPath.doc, path: `${path}/scoped[${si}]`, source: src }, compOverrideLog);
-          }
-          if (hasOwn(sp, "size") && isObj(sp.size)) {
-            size = applySizePatch(size, sp.size);
-            if (m.nodes > 1 && sp.for.nodes !== undefined && sp.size.device_bytes > 0) {
-              hasMultiNodeSize = true;
-            }
-          }
-          if (PATCH_KEYS.some((k) => hasOwn(sp, k) && sp[k] !== undefined)) {
-            matchedOverlayEntries.push({ doc: docPath.doc, path: `${path}/scoped[${si}]`, source: src, patch: sp });
-          }
-        }
+      size = applySizePatch(size, patch.size);
+      if (patch.for?.nodes !== undefined) {
+        if (patch.size?.device_bytes > 0) sizeRanks = kvRanks = 1;
+        if (isObj(patch.kv?.bytes_per_token)) kvRanks = 1;
       }
+      if (PATCH_KEYS.some((k) => hasOwn(patch, k) && patch[k] !== undefined)) patches.push({ ...origin, patch });
     }
   }
+  kv = { ladder: [], opt_in: [], bytes_per_token: {}, ...kv };
+  const selection = selectRungs(components, rungs, ask.components, vName, notes);
+  const { recipe, layers } = buildFlatRecipe(modelDoc, variant, components, selection, patches, rungLayers);
 
-  if (m.nodes > 1 && !hasMultiNodeSize) {
-    notes.push({ kind: "missing_multinode_size", variant: vName, nodes: m.nodes });
-    return null;
+  const total = { ...size };
+  for (const rung of selection.values()) {
+    for (const k of SIZE_FIELDS) total[k] += sizeValue(rung?.size?.[k], `size.${k}`);
   }
-  if (!(size.device_bytes > 0)) {
-    notes.push({ kind: "missing_size", variant: vName });
-    return null;
-  }
-
-  const usableRoom = Math.max(0, m.room_bytes - m.reserve_bytes);
-  const totalsFor = (selection) => {
-    let dev = sizeValue(size.device_bytes, "size.device_bytes");
-    let host = sizeValue(size.host_bytes, "size.host_bytes");
-    let disk = sizeValue(size.disk_bytes, "size.disk_bytes");
-    for (const comp of applicableComponents) {
-      const rung = selection.get(comp.name);
-      if (!rung || !isObj(rung.size)) continue;
-      dev += sizeValue(rung.size.device_bytes, `component ${comp.name}.device_bytes`);
-      host += sizeValue(rung.size.host_bytes, `component ${comp.name}.host_bytes`);
-      disk += sizeValue(rung.size.disk_bytes, `component ${comp.name}.disk_bytes`);
-    }
-    const fixedOnDevice = m.shares_host_memory ? dev + host : dev;
-    const budget = usableRoom - fixedOnDevice;
-    if (![dev, host, disk, fixedOnDevice, budget].every((v) => Number.isFinite(v))) {
-      throw new Error("size arithmetic overflow");
-    }
-    return {
-      dev,
-      host,
-      disk,
-      fixedOnDevice,
-      budget,
-      hostOk: m.shares_host_memory ? true : host <= m.host_room_bytes,
-    };
+  const weights = total.device_bytes + (m.shares_host_memory ? total.host_bytes : 0);
+  const memory = {
+    installed: (total.device_bytes + total.host_bytes > 0 && m.installed_bytes) || Infinity,
+    need: (tokens, dtype) => Math.ceil(weights / sizeRanks + (tokens * (kv.bytes_per_token[dtype] ?? 0)) / kvRanks),
   };
-
-  const askComps = isObj(ask.components) ? ask.components : {};
-  const compNames = new Set(applicableComponents.map((c) => c.name));
-  for (const ck of Object.keys(askComps)) {
-    if (!compNames.has(ck)) notes.push({ kind: "unknown_component_in_ask", variant: vName, component: ck });
+  const hostNeed = m.shares_host_memory ? 0 : Math.ceil(total.host_bytes / sizeRanks);
+  const hostShort = m.host_memory_bytes > 0 && hostNeed > m.host_memory_bytes;
+  if (hostShort || memory.need(0) > memory.installed) {
+    const [need_bytes, installed_bytes] = hostShort
+      ? [hostNeed, m.host_memory_bytes]
+      : [memory.need(0), memory.installed];
+    notes.push({ kind: "does_not_fit", variant: vName, need_bytes, installed_bytes });
+    return null;
   }
 
-  // Non-KV models (embedding, image, detect, speech).
-  if (!kv) {
-    const maxSlots = modelMeta?.max_slots;
-    const askedSlots = ask.slots !== undefined && ask.slots !== null ? Number(ask.slots) : null;
-    if (askedSlots !== null && (!Number.isInteger(askedSlots) || askedSlots < 1 || (maxSlots && askedSlots > maxSlots))) {
-      notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots ?? null });
+  const serve = recipe.serve ?? {};
+  const modelMeta = modelDoc.model ?? {};
+  let plan = { tuned: null, stops: [], stop: null };
+  if (serve.kv_cache_tokens !== undefined || modelMeta.native_max_model_len > 0) {
+    plan = planKv(variant, serve, kv, modelMeta, ask, memory, notes);
+    if (!plan) return null;
+    const { context: _, kv_dtype, ...settings } = plan.stop;
+    recipe.serve = { ...serve, ...settings, ...(kv_dtype === null ? {} : { kv_dtype }) };
+  } else {
+    // Without a context length, the engine's KV defaults apply.
+    const { slots = null, kv_dtype = null } = ask;
+    if (slots !== null && (!Number.isInteger(slots) || slots < 1 || slots > (modelMeta.max_slots ?? Infinity))) {
+      notes.push({ kind: "asked_slots_unavailable", variant: vName, slots, offered: sliderSlots(1, modelMeta.max_slots ?? 1) });
       return null;
     }
-    const selection = new Map();
-    for (const comp of applicableComponents) {
-      selection.set(comp.name, comp.required ? comp.ladder[comp.ladder.length - 1] : null);
-    }
-    const smallest = totalsFor(selection);
-    if (!smallest.hostOk || smallest.budget < 0) return null;
-
-    for (const comp of applicableComponents) {
-      const asked = hasOwn(askComps, comp.name) ? askComps[comp.name] : undefined;
-      if (asked !== undefined) {
-        if (asked === "none" || asked === null) {
-          if (comp.required) notes.push({ kind: "required_component_cannot_be_none", variant: vName, component: comp.name });
-          else selection.set(comp.name, null);
-          continue;
-        }
-        const rung = comp.ladder.find((r) => r.name === asked);
-        if (!rung) {
-          notes.push({ kind: "unknown_component_rung_in_ask", variant: vName, component: comp.name, rung: asked });
-        } else {
-          const prev = selection.get(comp.name);
-          selection.set(comp.name, rung);
-          const t = totalsFor(selection);
-          if (!t.hostOk || t.budget < 0) {
-            selection.set(comp.name, prev);
-            notes.push({ kind: "asked_component_does_not_fit", variant: vName, component: comp.name, rung: asked });
-          }
-          continue;
-        }
-      }
-      for (const rung of comp.ladder) {
-        const prev = selection.get(comp.name);
-        selection.set(comp.name, rung);
-        const t = totalsFor(selection);
-        if (t.hostOk && t.budget >= 0) break;
-        selection.set(comp.name, prev);
-      }
-    }
-
-    const finalMem = totalsFor(selection);
-    const { recipe, layers } = buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries, compOverrideLog);
-    if (askedSlots !== null) recipe.serve = { ...(recipe.serve ?? {}), slots: askedSlots };
-    return {
-      variant: vName,
-      label: variant.label ?? vName,
-      default: variant.default === true,
-      role: null,
-      provenance: null,
-      below_target: false,
-      components: summarizeComponents(applicableComponents, selection),
-      envelope: [],
-      kv_dtype: null,
-      slots: recipe.serve?.slots ?? null,
-      kv_cache_tokens: null,
-      max_model_len: null,
-      need_bytes: finalMem.fixedOnDevice,
-      host_bytes: finalMem.host,
-      disk_bytes: finalMem.disk,
-      headroom_bytes: m.room_bytes - finalMem.fixedOnDevice,
-      recipe,
-      layers,
-    };
+    if (slots !== null) recipe.serve = { ...recipe.serve, slots };
+    if (kv_dtype !== null) recipe.serve = { ...recipe.serve, kv_dtype };
   }
 
-  // KV-bearing models: Steps 3-7 and 9.
-  const nativeMax = modelMeta?.native_max_model_len;
-  if (!Number.isInteger(nativeMax) || nativeMax <= 0) {
-    notes.push({ kind: "invalid_native_max_model_len", variant: vName });
-    return null;
-  }
-  const floor =
-    Number.isInteger(ask.min_context) && ask.min_context > 0
-      ? Math.min(ask.min_context, nativeMax)
-      : ask.allow_below_floor === true
-        ? Math.min(KV_PAGE_ROWS, nativeMax)
-        : Math.min(modelMeta.min_context ?? DEFAULT_MIN_CONTEXT, nativeMax);
-  const target = Math.min(modelMeta.target_context ?? DEFAULT_TARGET_CONTEXT, nativeMax);
-  const maxSlots = modelMeta.max_slots ?? DEFAULT_MAX_SLOTS;
-
-  const ladder = kv.ladder ?? [];
-  const optIn = kv.opt_in ?? [];
-  let allowedLadder = ladder;
-  if (variant.min_kv) {
-    const idx = ladder.indexOf(variant.min_kv);
-    if (idx < 0) {
-      notes.push({ kind: "min_kv_not_in_ladder", variant: vName, min_kv: variant.min_kv });
-      return null;
-    }
-    allowedLadder = ladder.slice(0, idx + 1);
-  }
-  if (allowedLadder.length === 0) return null;
-  const lowestAllowedKv = allowedLadder[allowedLadder.length - 1];
-  const slotCandidates = sliderSlotList(maxSlots);
-
-  let picked = null;
-  if (pin) {
-    picked = tryTestedPin({
-      pin, kv, allowedLadder, lowestAllowedKv, optIn, nativeMax, target, floor,
-      maxSlots, slotCandidates, applicableComponents, totalsFor, usableRoom,
-    });
-  }
-
-  if (!picked) {
-    const askedSlots = ask.slots !== undefined && ask.slots !== null ? Number(ask.slots) : null;
-    const askedKv = ask.kv_dtype !== undefined && ask.kv_dtype !== null ? String(ask.kv_dtype) : null;
-    let invalidAsk = false;
-    if (askedKv !== null) {
-      const inAllowed = allowedLadder.includes(askedKv) || optIn.includes(askedKv);
-      if (!inAllowed) {
-        notes.push(
-          ladder.includes(askedKv)
-            ? { kind: "asked_kv_below_min_kv", variant: vName, kv_dtype: askedKv, min_kv: variant.min_kv }
-            : { kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv },
-        );
-        invalidAsk = true;
-      } else if (!(hasOwn(kv.bytes_per_token ?? {}, askedKv) && kv.bytes_per_token[askedKv] > 0)) {
-        notes.push({ kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv });
-        invalidAsk = true;
-      }
-    }
-    if (askedSlots !== null && (!Number.isInteger(askedSlots) || askedSlots < 1 || askedSlots > maxSlots)) {
-      notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots });
-      invalidAsk = true;
-    }
-    if (invalidAsk) return null;
-
-    // Step 3: smallest build (required last rungs, optional out).
-    const checkSlots =
-      askedSlots !== null && !slotCandidates.includes(askedSlots)
-        ? [askedSlots, ...slotCandidates]
-        : slotCandidates;
-    const selection = new Map();
-    for (const comp of applicableComponents) {
-      selection.set(comp.name, comp.required ? comp.ladder[comp.ladder.length - 1] : null);
-    }
-    const smallest = totalsFor(selection);
-    const baseCtx = bestContext(poolFor(smallest.budget, kv, lowestAllowedKv), checkSlots, nativeMax);
-    const askedCtx = askedKv ? bestContext(poolFor(smallest.budget, kv, askedKv), checkSlots, nativeMax) : 0;
-    const smallestCtx = Math.max(baseCtx, askedCtx);
-    if (!smallest.hostOk || !(smallestCtx > 0) || smallestCtx < floor) return null;
-
-    // Step 4: bar and promotion targets.
-    const bar = smallestCtx >= target ? Math.max(target, floor) : floor;
-    const promoKv = askedKv ?? lowestAllowedKv;
-    const promoCtxFor = (budget) => {
-      const p = poolFor(budget, kv, promoKv);
-      return askedSlots !== null
-        ? contextFor(p, askedSlots, nativeMax)
-        : bestContext(p, slotCandidates, nativeMax);
-    };
-    const smallestPromoCtx = promoCtxFor(smallest.budget);
-    const promoBar = smallestPromoCtx >= bar ? bar : floor;
-
-    // Step 5: lock explicit ask.components, then promote remaining.
-    const locked = new Set();
-    for (const comp of applicableComponents) {
-      const asked = hasOwn(askComps, comp.name) ? askComps[comp.name] : undefined;
-      if (asked === undefined) continue;
-      if (asked === "none" || asked === null) {
-        if (comp.required) {
-          notes.push({ kind: "required_component_cannot_be_none", variant: vName, component: comp.name });
-        } else {
-          selection.set(comp.name, null);
-          locked.add(comp.name);
-        }
-        continue;
-      }
-      const rung = comp.ladder.find((r) => r.name === asked);
-      if (!rung) {
-        notes.push({ kind: "unknown_component_rung_in_ask", variant: vName, component: comp.name, rung: asked });
-        continue;
-      }
-      const prev = selection.get(comp.name);
-      selection.set(comp.name, rung);
-      const t = totalsFor(selection);
-      if (t.hostOk && promoCtxFor(t.budget) >= floor) {
-        locked.add(comp.name);
-      } else {
-        selection.set(comp.name, prev);
-        notes.push({ kind: "asked_component_does_not_fit", variant: vName, component: comp.name, rung: asked });
-      }
-    }
-
-    for (const comp of applicableComponents) {
-      if (locked.has(comp.name)) continue;
-      const current = selection.get(comp.name);
-      let chosen = current;
-      for (const rung of comp.ladder) {
-        if (rung === current) break;
-        selection.set(comp.name, rung);
-        const t = totalsFor(selection);
-        if (t.hostOk && promoCtxFor(t.budget) >= promoBar) {
-          chosen = rung;
-          break;
-        }
-      }
-      selection.set(comp.name, chosen);
-    }
-
-    const finalMem = totalsFor(selection);
-
-    // Steps 6-7: safe slider envelope and opt-in lossy points.
-    const envelope = buildEnvelope(finalMem.budget, kv, allowedLadder, lowestAllowedKv, optIn, slotCandidates, bar, floor, nativeMax);
-    if (envelope.length === 0 && askedKv === null && askedSlots === null) return null;
-
-    const activePoint = pickActivePoint({
-      envelope, askedSlots, askedKv, allowedLadder, lowestAllowedKv,
-      optIn, kv, budget: finalMem.budget, bar, floor, nativeMax, maxSlots, vName, notes,
-    });
-    if (!activePoint) return null;
-
-    const { kv_dtype: kvDtype, slots, kv_cache_tokens: kvCacheTokens } = activePoint;
-    const maxModelLen = Math.min(nativeMax, kvCacheTokens);
-    if (!(maxModelLen > 0) || maxModelLen < floor) return null;
-    const belowTarget = activePoint.context < target;
-    const needBytes = finalMem.fixedOnDevice + Math.ceil(kvCacheTokens * kv.bytes_per_token[kvDtype]);
-    picked = {
-      selection, finalMem, envelope, kvDtype, slots, kvCacheTokens,
-      maxModelLen, belowTarget, needBytes, provenance: "auto",
-    };
-  }
-
-  const {
-    selection, finalMem, envelope, kvDtype, slots, kvCacheTokens,
-    maxModelLen, belowTarget, needBytes, provenance,
-  } = picked;
-
-  // Step 9: emit flat recipe and provenance.
-  const { recipe, layers } = buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries, compOverrideLog);
-  recipe.serve = {
-    ...(recipe.serve ?? {}),
-    kv_dtype: kvDtype,
-    slots,
-    kv_cache_tokens: kvCacheTokens,
-    max_model_len: maxModelLen,
-  };
-
+  const { stop } = plan;
+  const measured = size.device_bytes > 0 && sizeRanks === 1;
+  const known = measured && (stop === null || hasOwn(kv.bytes_per_token, stop.kv_dtype));
   return {
     variant: vName,
     label: variant.label ?? vName,
     default: variant.default === true,
     role: null,
-    provenance,
-    below_target: belowTarget,
-    components: summarizeComponents(applicableComponents, selection),
-    envelope,
-    kv_dtype: kvDtype,
-    slots,
-    kv_cache_tokens: kvCacheTokens,
-    max_model_len: maxModelLen,
-    need_bytes: needBytes,
-    host_bytes: finalMem.host,
-    disk_bytes: finalMem.disk,
-    headroom_bytes: m.room_bytes - needBytes,
+    tuned: plan.tuned,
+    components: summarizeComponents(components, selection),
+    stops: plan.stops,
+    kv_dtype: stop?.kv_dtype ?? null,
+    slots: recipe.serve?.slots ?? null,
+    kv_cache_tokens: stop?.kv_cache_tokens ?? null,
+    max_model_len: stop?.max_model_len ?? null,
+    need_bytes: known ? memory.need(stop?.kv_cache_tokens ?? 0, stop?.kv_dtype) : null,
+    host_bytes: measured ? total.host_bytes : null,
+    disk_bytes: size.device_bytes > 0 ? total.disk_bytes : null,
     recipe,
     layers,
   };
-}
-
-function pickActivePoint(ctx) {
-  const {
-    envelope, askedSlots, askedKv, allowedLadder, lowestAllowedKv,
-    optIn, kv, budget, bar, floor, nativeMax, maxSlots, vName, notes,
-  } = ctx;
-  const safePoints = envelope.filter((pt) => !pt.opt_in);
-
-  if (askedKv !== null) {
-    const p = poolFor(budget, kv, askedKv);
-    const lossy = optIn.includes(askedKv);
-    if (askedSlots !== null) {
-      const pt = makePoint(askedSlots, p, askedKv, nativeMax, lossy);
-      if (!(pt.kv_cache_tokens > 0) || pt.context < floor) {
-        notes.push({ kind: "asked_point_below_floor", variant: vName, slots: askedSlots, kv_dtype: askedKv, context: pt.context, floor });
-        return null;
-      }
-      return pt;
-    }
-    const candidates = sliderSlotList(maxSlots)
-      .map((s) => makePoint(s, p, askedKv, nativeMax, lossy))
-      .filter((pt) => pt.kv_cache_tokens > 0 && pt.context >= floor);
-    if (candidates.length === 0) {
-      notes.push({ kind: "asked_kv_below_floor", variant: vName, kv_dtype: askedKv });
-      return null;
-    }
-    const atBar = candidates.filter((pt) => pt.context >= bar);
-    const pool = atBar.length > 0 ? atBar : candidates;
-    return pool[pool.length - 1];
-  }
-
-  if (askedSlots !== null) {
-    const existing = safePoints.find((pt) => pt.slots === askedSlots);
-    if (existing) return existing;
-    let pickedDtype = lowestAllowedKv;
-    for (const dtype of allowedLadder) {
-      if (contextFor(poolFor(budget, kv, dtype), askedSlots, nativeMax) >= bar) {
-        pickedDtype = dtype;
-        break;
-      }
-    }
-    const pt = makePoint(askedSlots, poolFor(budget, kv, pickedDtype), pickedDtype, nativeMax, false);
-    if (!(pt.kv_cache_tokens > 0) || pt.context < floor) {
-      notes.push({ kind: "asked_slots_below_floor", variant: vName, slots: askedSlots, context: pt.context, floor });
-      return null;
-    }
-    return pt;
-  }
-
-  const atBar = safePoints.filter((pt) => pt.context >= bar);
-  return atBar.length > 0 ? atBar[atBar.length - 1] : (safePoints[safePoints.length - 1] ?? null);
 }
 
 function buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries, compOverrideLog) {
@@ -1078,86 +641,45 @@ function resolveImpl(modelDoc, overlaysInput, machine, askInput) {
   assertSafeKeys(overlayDocs);
   assertSafeKeys(ask);
   const notes = [];
-  const knownVariants = new Set((modelDoc.variants ?? []).map((v) => v.name));
-  const overlayPaths = collectOverlayPaths(overlayDocs, modelDoc.model?.id, knownVariants, m, notes);
+  const variants = modelDoc.variants ?? [];
+  const overlayPaths = collectOverlayPaths(overlayDocs, modelDoc, m, notes);
 
-  const usableRoom = Math.max(0, m.room_bytes - m.reserve_bytes);
-  let pathDefault = null;
-  let matchedPin = null;
-  for (const docPath of overlayPaths) {
-    for (const { path, node } of docPath.nodes) {
-      if (typeof node.default_variant === "string" && knownVariants.has(node.default_variant)) {
-        pathDefault = node.default_variant;
-      }
-      if (!Array.isArray(node.scoped)) continue;
-      for (let si = 0; si < node.scoped.length; si++) {
-        const sp = node.scoped[si];
-        if (!isObj(sp?.tested) || !Number.isInteger(sp.for?.nodes)) continue;
-        const t = sp.tested;
-        if (!knownVariants.has(t.variant)) continue;
-        if (!matchesScope(sp.for, t.variant, m.nodes, m.fabric)) continue;
-        if (t.ram_step !== m.ram_step) continue;
-        if (!Number.isInteger(t.min_room_bytes) || usableRoom < t.min_room_bytes) continue;
-        matchedPin = { doc: docPath.doc, path: `${path}/scoped[${si}]`, tested: t };
-      }
-    }
+  const offered = [];
+  for (const variant of variants) {
+    const res = resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes);
+    if (res) offered.push(res);
   }
-  const activePin =
-    matchedPin && !askDisablesPin(ask, matchedPin.tested.variant) ? matchedPin : null;
-
-  const fitting = [];
-  for (const variant of modelDoc.variants ?? []) {
-    const pin = activePin && activePin.tested.variant === variant.name ? activePin : null;
-    const res = resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes, pin);
-    if (pin && res?.provenance !== "tested") {
-      notes.push({ kind: "tested_unusable", doc: pin.doc, path: pin.path, variant: variant.name });
-    }
-    if (res) fitting.push(res);
-  }
-
-  if (fitting.length === 0) {
+  if (offered.length === 0) {
     return { machine: m, options: [], all_options: [], chosen: null, notes };
   }
 
-  // Step 8: two curated options plus full all_options list.
-  const pathDefaultOpt = pathDefault ? fitting.find((v) => v.variant === pathDefault) : null;
-  if (pathDefaultOpt) {
-    for (const v of fitting) v.default = v.variant === pathDefault;
-  }
-  const defaultOpt = pathDefaultOpt ?? fitting.find((v) => v.default) ?? fitting[0];
-  const pinnedOpt = fitting.find((v) => v.provenance === "tested") ?? null;
-  const R = pinnedOpt ?? defaultOpt;
-  const rIdx = fitting.indexOf(R);
-  const options =
-    rIdx > 0
-      ? [
-          { ...fitting[0], role: "quality" },
-          { ...R, role: "fast" },
-        ]
-      : fitting.length > 1
-        ? [
-            { ...R, role: "quality" },
-            { ...fitting[1], role: "fast" },
-          ]
-        : [{ ...R, role: null }];
-
-  const roleByVariant = new Map(options.map((o) => [o.variant, o.role]));
-  const allOptions = fitting.map((v) => ({ ...v, role: roleByVariant.get(v.variant) ?? null }));
-
-  let chosen;
-  if (ask.variant !== undefined && ask.variant !== null) {
-    const asked = allOptions.find((v) => v.variant === ask.variant);
-    if (asked) {
-      chosen = asked;
-    } else {
-      notes.push({ kind: "asked_variant_unavailable", variant: ask.variant });
-      chosen = null;
+  // The last overlay entry naming an offered variant wins.
+  let picked = null;
+  for (const { entries } of overlayPaths) {
+    for (const { patch } of entries) {
+      if (patch.for?.variant !== undefined) continue;
+      picked = offered.find((v) => v.variant === patch.default_variant) ?? picked;
     }
-  } else {
-    chosen = options.find((o) => o.variant === R.variant) ?? R;
   }
+  picked ??= offered.find((v) => v.tuned) ?? offered.find((v) => v.default) ?? offered[0];
+  for (const v of offered) v.default = v === picked;
 
-  return { machine: m, options, all_options: allOptions, chosen, notes };
+  const at = offered.indexOf(picked);
+  if (at > 0) {
+    offered[0].role = "quality";
+    picked.role = "fast";
+  } else if (offered.length > 1) {
+    picked.role = "quality";
+    offered[1].role = "fast";
+  }
+  const options = offered.length > 1 ? [offered[0], at > 0 ? picked : offered[1]] : [picked];
+
+  let chosen = picked;
+  if (ask.variant !== undefined && ask.variant !== null) {
+    chosen = offered.find((v) => v.variant === ask.variant) ?? null;
+    if (!chosen) notes.push({ kind: "asked_variant_unavailable", variant: ask.variant });
+  }
+  return { machine: m, options, all_options: offered, chosen, notes };
 }
 
 // Resolves a model and overlays for a machine and ask.

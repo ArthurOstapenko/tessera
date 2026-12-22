@@ -13,16 +13,8 @@ fn resolve_vectors() {
     fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
         v[k].as_array().unwrap()
     }
-    let (ov, ok) = (&doc["overlays"], "variant,role,below_target,label");
-    let mk = "ram_step,class,reserve_bytes,host_room_bytes";
-    let ck = "variant,role,below_target,kv_dtype,slots,kv_cache_tokens,max_model_len,need_bytes,host_bytes,headroom_bytes,recipe";
-    let opt = |id: &str, a: &Value, b: &Value| {
-        for k in ["default", "provenance"] {
-            if b.get(k).is_some() {
-                assert_eq!(a[k], b[k], "{id}: {k}");
-            }
-        }
-    };
+    let ov = &doc["overlays"];
+    let ck = "variant,role,default,tuned,kv_dtype,slots,kv_cache_tokens,max_model_len,need_bytes,host_bytes,stops";
     for v in arr(&doc, "vectors") {
         let id = v["id"].as_str().unwrap();
         let m = &doc["models"][v["model_ref"].as_str().unwrap()];
@@ -32,13 +24,12 @@ fn resolve_vectors() {
             .collect();
         let inp = json!({"model": m, "overlays": ovs, "machine": v["machine"], "ask": v["ask"]});
         let (got, exp) = (s.call("resolve", &inp, &mut []).unwrap(), &v["expect"]);
-        eq(id, &got["machine"], exp, mk);
+        eq(id, &got["machine"], exp, "ram_step,class");
         let (go, eo) = (arr(&got, "options"), arr(exp, "options"));
         assert_eq!(go.len(), eo.len(), "{id}: opts");
-        go.iter().zip(eo).for_each(|(g, w)| {
-            eq(id, g, w, ok);
-            opt(id, g, w);
-        });
+        go.iter()
+            .zip(eo)
+            .for_each(|(g, w)| eq(id, g, w, "variant,role,label,tuned"));
         let (ga, ea) = (arr(&got, "all_options"), arr(exp, "all_options"));
         assert_eq!(ga.len(), ea.len(), "{id}: all_options");
         ga.iter()
@@ -48,16 +39,27 @@ fn resolve_vectors() {
         assert_eq!(gc.is_null(), wc.is_null(), "{id}: chosen null");
         if !wc.is_null() {
             eq(id, gc, wc, ck);
-            opt(id, gc, wc);
-            assert_eq!(gc["provenance"].is_null(), m["kv"].is_null(), "{id}: prov");
+            assert!(
+                wc["recipe"].is_null() || gc["recipe"] == wc["recipe"],
+                "{id}: recipe"
+            );
             for (k, x) in wc["components"].as_object().into_iter().flatten() {
                 assert_eq!(gc["components"][k]["rung"], *x, "{id}: {k}");
             }
         }
-        let ns = arr(&got, "notes");
-        for k in exp["note_kinds"].as_array().into_iter().flatten() {
-            assert!(ns.iter().any(|n| n["kind"] == *k), "{id}: {k}");
-        }
+        let ns: std::collections::BTreeSet<_> = arr(&got, "notes")
+            .iter()
+            .map(|n| n["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            json!(ns),
+            if exp["note_kinds"].is_null() {
+                json!([])
+            } else {
+                exp["note_kinds"].clone()
+            },
+            "{id}: notes"
+        );
     }
     for v in arr(&doc, "synthetic_machines") {
         let spec: crate::v2::Synthetic = serde_json::from_value(v["input"].clone()).unwrap();
@@ -65,11 +67,11 @@ fn resolve_vectors() {
         assert_eq!(crate::v2::synthetic_machine(&spec).unwrap(), want);
     }
     for bad_ver in ["0.8.2-", "0.8.2+", "0.8.2+???", "0.8.2-01"] {
-        let inp = json!({"model": doc["models"]["demo-llm"], "overlays": [], "machine": {"backend": "cuda", "device_arch": "sm_121", "shares_host_memory": true, "device_memory_bytes": 137438953472u64, "host_memory_bytes": 137438953472u64, "room_bytes": 133143986176u64, "tesserax": bad_ver}, "ask": {}});
+        let inp = json!({"model": doc["models"]["demo-llm"], "overlays": [], "machine": {"backend": "cuda", "device_arch": "sm_121", "shares_host_memory": true, "device_memory_bytes": 137438953472u64, "host_memory_bytes": 137438953472u64, "tesserax": bad_ver}, "ask": {}});
         assert!(s.call("resolve", &inp, &mut []).unwrap()["chosen"].is_null());
     }
     for (ver, want) in [
-        ("2.2.0", "newer resolver"),
+        ("2.1.0", "newer resolver"),
         ("2.0.0-rc.1", "invalid schema"),
         ("2.0.0+build", "invalid schema"),
     ] {
@@ -82,87 +84,43 @@ fn resolve_vectors() {
             "{ver}"
         );
     }
-    // Schema 2.1 edge cases: unknown variants, unusable pins, precedence.
-    let m21 = &doc["models"]["demo-v21"];
-    let mach32 = &arr(&doc, "vectors")
-        .iter()
-        .find(|v| v["id"] == "tested-pin-used")
-        .unwrap()["machine"];
-    let run21 = |s: &mut Script, ovs: Value| {
-        s.call(
-            "resolve",
-            &json!({"model": m21, "overlays": ovs, "machine": mach32, "ask": {}}),
-            &mut [],
-        )
+    // A stated pool needs the other three settings.
+    let part = json!({"schema": "2.0.1", "kind": "overlays", "overlays": {"cuda": {"serve": {"kv_cache_tokens": 131072, "slots": 1}, "scoped": [{"for": {"nodes": 1}, "default_variant": "ghost", "rungs": {"spec": "ghost"}}, {"for": {"nodes": 1}, "kv": {"ladder": null}}]}}});
+    let mut run = |ov: &Value| {
+        s.call("resolve", &json!({"model": doc["models"]["demo-tuned"], "overlays": [ov], "machine": {"backend": "cuda"}, "ask": {}}), &mut [])
     };
-    let ov21 = |o: Value| json!({"schema": "2.1.0", "kind": "overlays", "model_id": "demo-v21", "overlays": o});
-    let mkp = |v: &str, kv: &str, slots: Value, c: Option<&str>| json!({"variant": v, "ram_step": 32, "min_room_bytes": 0, "kv_dtype": kv, "slots": slots, "kv_cache_tokens": 262144, "max_model_len": 262144, "components": c.map(|r| json!({"spec": r}))});
-    let uo = run21(&mut s, json!([ov21(json!({"cuda": {"default_variant": "ghost", "scoped": [{"for": {"nodes": 1}, "tested": mkp("ghost2", "fp8", json!(4), Some("none"))}]}}))])).unwrap();
+    let err = run(&part).unwrap_err().to_string();
     assert!(
-        arr(&uo, "notes")
-            .iter()
-            .filter(|n| n["kind"] == "unknown_variant_in_overlay")
-            .count()
-            == 2
-            && uo["chosen"]["variant"] == "k4"
+        err.contains("without a valid max_model_len, kv_dtype"),
+        "{err}"
     );
-    let k3 = json!({"variant": "k3", "nodes": 1});
-    for (scope, kv, slots, c) in [
-        (&k3, "int4", json!(4), Some("none")),
-        (&k3, "fp8", json!(4), Some("missing")),
-        (&k3, "fp8", json!(4), None),
-        (&k3, "fp8", json!("4"), Some("none")),
-        (&k3, "fp8", json!(1000), Some("none")),
-        (&json!({}), "fp8", json!(4), Some("none")),
-    ] {
-        let r = run21(
-            &mut s,
-            json!([ov21(
-                json!({"cuda": {"scoped": [{"for": scope, "tested": mkp("k3", kv, slots, c)}]}})
-            )]),
-        )
-        .unwrap();
-        assert_eq!(
-            arr(&r, "notes")
-                .iter()
-                .any(|n| n["kind"] == "tested_unusable"),
-            scope == &k3
-        );
-        assert!(r["chosen"]["variant"] == "k4" && r["chosen"]["provenance"] == "auto");
-    }
-    let (o1, o2) = (
-        ov21(
-            json!({"cuda": {"default_variant": "k4", "overlays": {"sm_120": {"default_variant": "k3"}}}}),
-        ),
-        ov21(json!({"cuda": {"default_variant": "k4"}})),
+    // Names the model lacks are noted and skipped.
+    let mut named = part.clone();
+    named["overlays"]["cuda"]["serve"] = json!({});
+    let first = json!({"for": {"nodes": 1}, "rungs": {"spec": "mtp3"}});
+    named["overlays"]["cuda"]["scoped"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, first);
+    let out = run(&named).unwrap();
+    let kinds: Vec<_> = arr(&out, "notes")
+        .iter()
+        .map(|n| n["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["unknown_variant_in_overlay", "unknown_rung_in_overlay"]
     );
     assert!(
-        run21(&mut s, json!([o1])).unwrap()["chosen"]["variant"] == "k3"
-            && run21(&mut s, json!([o1, o2])).unwrap()["chosen"]["variant"] == "k4"
+        out["chosen"]["variant"] == "k4" && out["chosen"]["components"]["spec"]["rung"] == "mtp3"
     );
-    for (b, a) in [
-        ("metal", ""),
-        ("cuda", "sm_121"),
-        ("rocm", "gfx1151"),
-        ("host", ""),
-    ] {
-        let mut prev = 0u64;
-        for g in [1, 4, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128, 256, 512] {
-            let inp = json!({"backend": b, "device_arch": a, "memory_gib": g});
-            let r = s.call("syntheticMachine", &inp, &mut []).unwrap()["room_bytes"]
-                .as_u64()
-                .unwrap();
-            assert!(r >= prev, "{b}.{a}@{g}G: {prev}->{r}");
-            prev = r;
-        }
-    }
 }
 
 #[test]
 fn v2_runtime() {
     use crate::v2::{Ask, Machine, check_overlay, classify, load_overlay, open_local, resolve};
     let doc: Value = serde_json::from_str(include_str!("resolve-vectors.json")).unwrap();
-    let m: Machine = serde_json::from_value(json!({"backend": "cuda", "device_arch": "sm_121", "device": "GB10", "nodes": 2, "fabric": "ring", "shares_host_memory": true, "device_memory_bytes": 128u64 << 30, "host_memory_bytes": 128u64 << 30, "room_bytes": 120u64 << 30, "host_room_bytes": 120u64 << 30, "tesserax": "0.8.2"})).unwrap();
+    let m: Machine = serde_json::from_value(json!({"backend": "cuda", "device_arch": "sm_121", "device": "GB10", "nodes": 2, "fabric": "ring", "shares_host_memory": true, "device_memory_bytes": 128u64 << 30, "host_memory_bytes": 128u64 << 30, "tesserax": "0.8.2"})).unwrap();
     let c = classify(&m).unwrap();
     assert!(c.ram_step == 128 && c.class == "cuda.sm_121.128g.2x.ring");
     let dir = tessera_testkit::scratch("v2-local");
@@ -207,16 +165,8 @@ fn v2_runtime() {
     let ovs = json!({"schema": "2.0.0", "overlays": {"demo-llm": base_ov}}).to_string();
     wf(root.join("index.v2.json"), idx);
     wf(root.join("overlays.v2.json"), ovs);
-    let km = crate::kindling::Machine {
-        backend: "cuda",
-        arch: "sm_121",
-        version: Some("0.8.2"),
-        bytes: 96u64 << 30,
-        host_bytes: None,
-        host_free_bytes: None,
-    };
-    let open = |id| crate::kindling::open(&format!("{id}@{pin}"), &km, Some(&cache));
-    assert_eq!(open("demo-llm").unwrap().name, "demo-llm");
+    let open = |id| crate::kindling::load_v2(&format!("{id}@{pin}"), Some(&cache));
+    assert_eq!(open("demo-llm").unwrap().model_id(), Some("demo-llm"));
     assert!(
         open("missing")
             .unwrap_err()
@@ -262,7 +212,7 @@ fn v2_runtime() {
     (pb.model, pb.overlays) = (model.clone(), vec![]);
     pb.model["variants"][0]["min_kv"] = json!("bf16");
     let mut small = m1.clone();
-    (small.device_memory_bytes, small.room_bytes) = (18 << 30, 18 << 30);
+    (small.device_memory_bytes, small.host_memory_bytes) = (18 << 30, 18 << 30);
     let ask: Ask = serde_json::from_value(json!({"variant": "k4", "kv_dtype": "fp8"})).unwrap();
     let msg =
         crate::v2::require_recipe(&resolve(&pb, &[], &small, &ask).unwrap(), "demo-llm", &ask)
@@ -272,6 +222,20 @@ fn v2_runtime() {
         msg.contains("does not fit") && !msg.contains("min_kv"),
         "{msg}"
     );
+
+    // A variant too big to serve names its size.
+    pb.model = model.clone();
+    small.host_memory_bytes = 64 << 30;
+    let big: Ask = serde_json::from_value(json!({"variant": "bf16"})).unwrap();
+    let out = resolve(&pb, &[], &small, &big).unwrap();
+    let msg = crate::v2::require_recipe(&out, "demo-llm", &big)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        msg.contains("it needs 76.2 GB and 68.7 GB is installed"),
+        "{msg}"
+    );
+    small.host_memory_bytes = 18 << 30;
 
     // Local overlay cannot disable remote model validation.
     let loc = [crate::v2::OverlayDoc {
@@ -326,29 +290,6 @@ fn v2_runtime() {
         true,
     )];
     assert!(resolve(&pb, &empty_loc, &m1, &def).is_err());
-    // Explicit min_context takes precedence over allow_below_floor.
-    let two_var = json!({"schema": "2.0.0", "kind": "model", "model": {"id": "two", "native_max_model_len": 131072, "min_context": 131072, "target_context": 131072, "max_slots": 4}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1024}}, "variants": [{"name": "big", "default": true, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 16u64 << 20}}, {"name": "small", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 2u64 << 20}}]});
-    let mut tight = m1.clone();
-    (
-        tight.device_memory_bytes,
-        tight.host_memory_bytes,
-        tight.room_bytes,
-        tight.host_room_bytes,
-        tight.reserve_bytes,
-    ) = (20 << 20, 20 << 20, 20 << 20, 20 << 20, Some(0));
-    let mut tb = pb.clone();
-    (tb.remote, tb.model, tb.overlays) = (false, two_var, vec![]);
-    let a1: Ask =
-        serde_json::from_value(json!({"min_context": 8192, "allow_below_floor": true})).unwrap();
-    let a2: Ask = serde_json::from_value(json!({"allow_below_floor": true})).unwrap();
-    assert_eq!(
-        resolve(&tb, &[], &tight, &a1).unwrap().raw["chosen"]["variant"],
-        "small"
-    );
-    assert_eq!(
-        resolve(&tb, &[], &tight, &a2).unwrap().raw["chosen"]["variant"],
-        "big"
-    );
     let mut bs = pb.clone();
     (bs.remote, bs.model) = (
         false,
@@ -395,7 +336,7 @@ fn v2_runtime() {
         ),
         false,
     )];
-    assert!(req_err(&pb, &m, &def).contains("upgrade tesserax"));
+    assert!(req_err(&pb, &small, &def).contains("upgrade tesserax"));
     (pb.model, pb.overlays) = (model.clone(), vec![]);
     for (k, v, want) in [
         ("nope", "x", "unknown component"),
@@ -407,7 +348,7 @@ fn v2_runtime() {
         assert!(req_err(&pb, &m1, &ca).contains(want), "{k}={v}");
     }
     // Non-KV models honor ask.slots and emit component ask notes.
-    let nkv = json!({"schema": "2.0.0", "kind": "model", "model": {"id": "emb", "max_slots": 8}, "components": [{"name": "aux", "required": true, "ladder": [{"name": "hi", "serve": {"mtp": 2}, "size": {"device_bytes": 1u64 << 40}}, {"name": "lo", "serve": {"mtp": 1}, "size": {"device_bytes": 1000}}]}], "variants": [{"name": "fp16", "default": true, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
+    let nkv = json!({"schema": "2.0.0", "kind": "model", "model": {"id": "emb", "max_slots": 8}, "components": [{"name": "aux", "required": true, "ladder": [{"name": "lo", "serve": {"mtp": 1}, "size": {"device_bytes": 1000}}, {"name": "hi", "serve": {"mtp": 2}, "size": {"device_bytes": 1u64 << 40}}]}], "variants": [{"name": "fp16", "default": true, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
     (pb.model, pb.overlays) = (nkv, vec![]);
     let sa: Ask = serde_json::from_value(json!({"slots": 4})).unwrap();
     let out = resolve(&pb, &[], &m1, &sa).unwrap();
@@ -421,56 +362,4 @@ fn v2_runtime() {
     let mut c_nkv = Ask::default();
     c_nkv.components.insert("aux".into(), "hi".into());
     assert!(req_err(&pb, &m1, &c_nkv).contains("does not fit"));
-}
-
-#[test]
-fn fit_matrix() {
-    use tessera_engine::{Memory::Device, device_budget, device_reserve};
-    let doc: Value = serde_json::from_str(include_str!("resolve-vectors.json")).unwrap();
-    let mut s = Script::load("resolve.js", crate::RESOLVE_JS, Limits::default()).unwrap();
-    let specs: &[(&str, &str, &[u64])] = &[
-        ("cuda", "sm_120", &[24, 32, 48, 80, 96]),
-        ("rocm", "gfx1100", &[24, 32, 48, 80, 96]),
-        ("cuda", "sm_121", &[64, 128, 256, 512]),
-        ("metal", "applegpu_g16s", &[64, 128, 256, 512]),
-        ("rocm", "gfx1151", &[64, 128, 256, 512]),
-    ];
-    let keys = "variant,components,slots,kv_dtype,kv_cache_tokens,max_model_len,need_bytes";
-    let (mib, mut checked, mut multi) = (1u64 << 20, 0usize, 0usize);
-    for (mid, ov_id) in [("demo-llm", Some("demo-llm")), ("demo-det", None)] {
-        let (m, ovs) = (&doc["models"][mid], ov_id.map(|k| &doc["overlays"][k]));
-        let ovs: Vec<&Value> = ovs.into_iter().collect();
-        for &(backend, arch, mems) in specs {
-            for (&gib, nodes) in mems.iter().flat_map(|g| (1u64..=6).map(move |n| (g, n))) {
-                let spec = json!({"backend": backend, "device_arch": arch, "memory_gib": gib, "nodes": nodes, "tesserax": "0.8.2"});
-                let mach = s.call("syntheticMachine", &spec, &mut []).unwrap();
-                let inp = json!({"model": m, "overlays": ovs, "machine": &mach, "ask": {}});
-                let out = s.call("resolve", &inp, &mut []).unwrap();
-                let om = &out["machine"];
-                let dev = om["device_memory_bytes"].as_u64().unwrap();
-                let room = om["room_bytes"].as_u64().unwrap();
-                let int = om["shares_host_memory"].as_bool().unwrap();
-                let res = device_reserve(room, int);
-                let budget = device_budget(Device, dev, int).unwrap();
-                let usable = room.saturating_sub(res);
-                assert_eq!(om["reserve_bytes"].as_u64(), Some(res));
-                for opt in out["all_options"].as_array().unwrap() {
-                    let need = opt["need_bytes"].as_u64().unwrap();
-                    assert!(need <= budget, "{mid} {backend}.{arch}.{gib}g.{nodes}x");
-                    let mut pm = mach.clone();
-                    pm["room_bytes"] = json!(usable.min(need.div_ceil(mib) * mib));
-                    pm["reserve_bytes"] = json!(0);
-                    let req = json!({"model": m, "overlays": ovs, "machine": pm, "ask": {"variant": opt["variant"]}});
-                    let ch = &s.call("resolve", &req, &mut []).unwrap()["chosen"];
-                    assert!(!ch.is_null(), "{mid} {backend}.{arch}.{gib}g.{nodes}x");
-                    for f in keys.split(',') {
-                        assert_eq!(ch[f], opt[f], "{mid} {backend}.{arch}.{gib}g.{nodes}x {f}");
-                    }
-                    checked += 1;
-                    multi += usize::from(nodes > 1);
-                }
-            }
-        }
-    }
-    assert!(checked > 0 && multi > 0);
 }

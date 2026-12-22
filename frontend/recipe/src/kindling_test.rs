@@ -1,21 +1,4 @@
-use crate::kindling::{Machine, Spec};
-
-fn mach<'a>(
-    b: &'a str,
-    a: &'a str,
-    v: Option<&'a str>,
-    bytes: u64,
-    h: [Option<u64>; 2],
-) -> Machine<'a> {
-    Machine {
-        backend: b,
-        arch: a,
-        version: v,
-        bytes,
-        host_bytes: h[0],
-        host_free_bytes: h[1],
-    }
-}
+use crate::kindling::Spec;
 
 #[test]
 fn parses_specs() {
@@ -44,22 +27,17 @@ fn checks_standalone_recipes() {
 }
 
 #[test]
-fn v2_host_and_cache() {
-    use crate::kindling::{fetch_cached as fc, load_v2, v2_machine};
+fn v2_index_cache() {
+    use crate::kindling::{fetch_cached as fc, load_v2};
     use std::{cell::Cell, fs, time::Duration};
-    let (g, pin) = (1u64 << 30, "0123456789abcdef0123456789abcdef01234567");
+    let pin = "0123456789abcdef0123456789abcdef01234567";
     let cache = tessera_testkit::scratch("kc");
     let root = cache.join("kindling").join(pin);
     let _ = fs::remove_dir_all(&cache);
     fs::create_dir_all(&root).unwrap();
     let v: serde_json::Value = serde_json::from_str(include_str!("resolve-vectors.json")).unwrap();
-    let idx = serde_json::json!({
-        "schema": "2.0.0",
-        "models": {
-            "m": v["models"]["demo-llm"],
-            "hidden": {"available": false}
-        }
-    });
+    let models = serde_json::json!({"m": v["models"]["demo-llm"], "hidden": {"available": false}});
+    let idx = serde_json::json!({"schema": "2.0.0", "models": models});
     let load = |m: &str| load_v2(&format!("{m}@{pin}"), Some(&cache));
     let wf = |f, s: &str| fs::write(root.join(f), s).unwrap();
     wf("index.v2.json", "{bad");
@@ -89,14 +67,7 @@ fn v2_host_and_cache() {
         assert!(load("m").is_err(), "{bad}");
     }
     wf("overlays.v2.json", r#"{"overlays":{}}"#);
-    let b = load("m").unwrap();
-    let mk = |bk, a, bytes, h| v2_machine(&mach(bk, a, Some("0.8.2"), bytes, h), &b);
-    assert!(mk("cuda", "sm_121", 128 * g, [None; 2]).shares_host_memory);
-    assert!(mk("rocm", "gfx1151", 128 * g, [None; 2]).shares_host_memory);
-    let d = mk("cuda", "sm_120", 32 * g, [None; 2]);
-    let d2 = mk("cuda", "sm_120", 32 * g, [Some(128 * g), Some(100 * g)]);
-    assert!(!d.shares_host_memory && d.host_memory_bytes >= 64 * g);
-    assert!(d2.host_memory_bytes == 128 * g && d2.host_room_bytes == 100 * g);
+    assert_eq!(load("m").unwrap().model_id(), Some("demo-llm"));
     let (n, ttl) = (Cell::new(0usize), Duration::from_secs(300));
     let id = |s: &str| Ok(s.to_string());
     let g1 = |s: &str, t| {

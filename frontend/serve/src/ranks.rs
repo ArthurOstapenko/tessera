@@ -85,33 +85,27 @@ impl PeerLink {
     }
 }
 
-/// Probed per-rank memory bounds exchanged before v2 recipe resolution.
+/// Installed memory each rank reports before v2 recipe resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryBounds {
     pub device_memory_bytes: u64,
     pub host_memory_bytes: u64,
-    pub room_bytes: u64,
-    pub host_room_bytes: u64,
 }
 
 impl MemoryBounds {
-    fn encode(self) -> [u8; 32] {
-        let mut buf = [0u8; 32];
+    fn encode(self) -> [u8; 16] {
+        let mut buf = [0u8; 16];
         buf[0..8].copy_from_slice(&self.device_memory_bytes.to_le_bytes());
         buf[8..16].copy_from_slice(&self.host_memory_bytes.to_le_bytes());
-        buf[16..24].copy_from_slice(&self.room_bytes.to_le_bytes());
-        buf[24..32].copy_from_slice(&self.host_room_bytes.to_le_bytes());
         buf
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let raw: [u8; 32] = bytes.try_into().ok()?;
+        let raw: [u8; 16] = bytes.try_into().ok()?;
         let word = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
         Some(Self {
             device_memory_bytes: word(0),
             host_memory_bytes: word(8),
-            room_bytes: word(16),
-            host_room_bytes: word(24),
         })
     }
 
@@ -119,8 +113,6 @@ impl MemoryBounds {
         Self {
             device_memory_bytes: self.device_memory_bytes.min(other.device_memory_bytes),
             host_memory_bytes: self.host_memory_bytes.min(other.host_memory_bytes),
-            room_bytes: self.room_bytes.min(other.room_bytes),
-            host_room_bytes: self.host_room_bytes.min(other.host_room_bytes),
         }
     }
 }

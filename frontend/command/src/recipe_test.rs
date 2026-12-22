@@ -4,7 +4,6 @@ use crate::source::{OpenedRecipe, Origin, V2State, open_any, split};
 use crate::source_test::{recipe_dir, ws};
 use serde_json::Value;
 use std::path::Path;
-use tessera_engine::Memory;
 use tessera_recipe::v2::{self, Ask, Bundle, Machine};
 use tessera_recipe::{Host, Recipe};
 use tessera_tasks::task::Task as _;
@@ -67,9 +66,9 @@ fn demo(name: &str, vecs: &Value) -> V2State {
 }
 
 /// The machine that `spec` flags make from probe `p`.
-fn machine(p: &str, spec: &str, bundle: &Bundle, memory: Memory) -> Machine {
+fn machine(p: &str, spec: &str, bundle: &Bundle) -> Machine {
     let flags = RecipeCmd::parse(&ws(spec), &|_| None).unwrap();
-    machine_from(&probe(p), &flags, bundle, memory).unwrap()
+    machine_from(&probe(p), &flags, bundle).unwrap()
 }
 
 #[test]
@@ -80,20 +79,19 @@ fn v2_machines() {
         let (flags, want) = rest.split_once('|').unwrap();
         let mut bundle = bundle.clone();
         bundle.spec_backend = head.get(2..).map(String::from);
-        let m = machine(&head[..1], flags, &bundle, Memory::Device);
+        let m = machine(&head[..1], flags, &bundle);
         let g = [m.device_memory_bytes, m.host_memory_bytes].map(|x| x >> 30);
-        let r = [m.room_bytes, m.host_room_bytes].map(|x| x >> 30);
         let (b, a, d, s) = (&m.backend, &m.device_arch, &m.device, m.shares_host_memory);
         let (n, fab) = (m.nodes, m.fabric.as_deref().unwrap_or("-"));
-        let got = format!("{b} {a} {d} {n} {fab} {s} {g:?} {r:?}");
+        let got = format!("{b} {a} {d} {n} {fab} {s} {g:?}");
         assert_eq!(got, want, "{row}");
     }
     let empty = RecipeCmd::parse(&["--backend".into(), String::new()], &|_| None).unwrap();
-    let err = machine_from(&probe("d"), &empty, &bundle, Memory::Device).unwrap_err();
+    let err = machine_from(&probe("d"), &empty, &bundle).unwrap_err();
     assert!(err.to_string().contains("backend is required"), "{err}");
     let specs = "--backend cuda|--backend metal|--backend host|--arch sm_121|--arch gfx1100|--backend cuda --arch sm_121 --vram-gib 128|--backend cuda --arch sm_86 --vram-gib 24|--backend metal --vram-gib 64|--backend metal --vram-gib 16 --host-gib 24";
     for spec in specs.split('|') {
-        let [d, m, r] = ["d", "m", "r"].map(|p| machine(p, spec, &bundle, Memory::Device));
+        let [d, m, r] = ["d", "m", "r"].map(|p| machine(p, spec, &bundle));
         assert!(d == m && m == r, "{spec}");
     }
 }
@@ -101,53 +99,22 @@ fn v2_machines() {
 #[test]
 fn v2_render() {
     let state = demo("cmd-v2-render", &vectors());
-    let disc = "--backend cuda --arch sm_86 --vram-gib 24";
-    let gib = |n: u64| n << 30;
-    let res = |b| tessera_engine::device_reserve(b, false);
-    let less = |b| b - res(b);
-    let (dev, cap) = (Memory::Device, |n| Memory::Bytes(gib(n)));
-    // Memory, installed GiB, room, reserve and budget.
-    for (f, mem, d, room, reserve, budget) in [
-        ("", dev, 32, less(gib(30)), 0, less(gib(32))),
-        (disc, dev, 24, gib(24), res(gib(24)), less(gib(24))),
-        (disc, cap(14), 24, gib(14), 0, gib(14)),
-        (disc, cap(32), 24, less(gib(24)), 0, gib(32)),
-    ] {
-        let class = ["cuda.sm_86.24g.1x", "cuda.sm_120.32g.1x"][usize::from(f.is_empty())];
-        let mut m = machine("d", f, &state.bundle, mem);
-        let once = m.clone();
-        crate::machine::cap_room(&mut m, mem);
-        assert_eq!(m, once, "{f} {mem:?}");
-        assert!(m.device_memory_bytes == gib(d) && m.room_bytes == room);
-        let out = v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
-        let show = |json| render_v2(&state.bundle, &out, &state.ask, mem, false, json).unwrap();
-        let js: Value = serde_json::from_str(&show(true)).unwrap();
-        assert!(js["ram_step"] == d && js["class"] == class, "{f} {mem:?}");
-        for (key, want) in [
-            ("device_memory_bytes", gib(d)),
-            ("room_bytes", room),
-            ("reserve_bytes", reserve),
-            ("engine_budget_bytes", budget),
-        ] {
-            assert_eq!(js["machine"][key], want, "{f} {mem:?} {key}");
-        }
-        if f.is_empty() {
-            for key in ["options", "envelope", "layers"] {
-                assert!(!js[key].as_array().unwrap().is_empty(), "{key}");
-            }
-            let toml = show(false);
-            assert!(toml.contains("# class: cuda.sm_120.32g.1x"));
-            assert!(toml.contains("# variant: k4 (quality)\n# Auto-sized, not tested\n"));
-        }
+    let m = machine("d", "", &state.bundle);
+    let out = v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
+    let json = render_v2(&state.bundle, &out, &state.ask, false, true).unwrap();
+    let js: Value = serde_json::from_str(&json).unwrap();
+    assert!(js["ram_step"] == 32 && js["class"] == "cuda.sm_120.32g.1x");
+    for key in ["options", "stops", "layers"] {
+        assert!(!js[key].as_array().unwrap().is_empty(), "{key}");
     }
 }
 
-/// Provenance text and the list marker.
+/// Tuned text and the list marker.
 #[test]
-fn v2_provenance() {
+fn v2_tuned_text() {
     let vecs = vectors();
-    let state = demo("cmd-v2-tested", &vecs);
-    let m = machine("d", "", &state.bundle, Memory::Device);
+    let state = demo("cmd-v2-tuned", &vecs);
+    let m = machine("d", "", &state.bundle);
     let ask = Ask::default();
     let show = |id: &str, overlays| {
         let model = vecs["models"][id].clone();
@@ -157,16 +124,17 @@ fn v2_provenance() {
             ..state.bundle.clone()
         };
         let out = v2::resolve(&bundle, &[], &m, &ask).unwrap();
-        [false, true].map(|l| render_v2(&bundle, &out, &ask, Memory::Device, l, false).unwrap())
+        [false, true].map(|l| render_v2(&bundle, &out, &ask, l, false).unwrap())
     };
-    let doc = vecs["overlays"]["demo-v21"].clone();
-    let [text, list] = show("demo-v21", vec![v2::OverlayDoc { doc, remote: false }]);
-    assert!(text.contains("# variant: k3 (fast)\n# Tested recipe\n"));
-    assert!(list.contains("* k3 [fast] K3 (kv=fp8, slots=4) tested\n"));
-    assert!(!list.contains("K4 (kv=fp8, slots=2) tested"));
+    let doc = vecs["overlays"]["demo-tuned"].clone();
+    let [text, list] = show("demo-tuned", vec![v2::OverlayDoc { doc, remote: false }]);
+    assert!(text.contains("# variant: k4 (quality)\n# Tuned recipe\n"));
+    assert!(list.contains("* k4 [quality] K4 (kv=fp8, slots=4) tuned\n"));
+    assert!(list.contains("K2 (kv=bf16, slots=1)\n"));
+    let [text, _] = show("demo-tuned", vec![]);
+    assert!(text.contains("# Not tuned for this machine\n"));
     let [text, list] = show("demo-det", vec![]);
-    assert!(!text.contains("Tested recipe") && !text.contains("Auto-sized"));
-    assert!(!list.contains(" tested"));
+    assert!(!text.contains("uned") && !list.contains("uned"));
 }
 
 #[test]

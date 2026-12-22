@@ -57,14 +57,16 @@ pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
 /// Builds a v2 `Ask` with CLI serve overrides.
 pub(crate) fn v2_ask(base: &Ask, rest: &[String]) -> Result<Ask, Stop> {
     let mut ask = base.clone();
-    let (mut max_len, mut kv_toks) = (None, None);
+    // A hand-set pool may use any slot count.
+    let by_hand = rest.iter().any(|f| f == "--kv-cache-tokens");
     let mut i = 0;
     while i < rest.len() {
         let next = || rest.get(i + 1).ok_or(Stop::Usage);
         match rest[i].as_str() {
             "--slots" => {
                 let n = next()?.parse::<u32>().ok().filter(|&n| n > 0);
-                ask.slots = Some(n.ok_or(Stop::Usage)?);
+                let n = n.ok_or(Stop::Usage)?;
+                ask.slots = (!by_hand).then_some(n);
                 i += 2;
             }
             "--kv-dtype" => {
@@ -72,27 +74,8 @@ pub(crate) fn v2_ask(base: &Ask, rest: &[String]) -> Result<Ask, Stop> {
                 ask.kv_dtype = Some(v.ok_or(Stop::Usage)?.clone());
                 i += 2;
             }
-            "--max-model-len" => {
-                let n = next()?.parse::<u64>().ok().filter(|&n| n > 0);
-                max_len = Some(n.ok_or(Stop::Usage)?);
-                i += 2;
-            }
-            "--kv-cache-tokens" => {
-                let n = next()?.parse::<u64>().ok().filter(|&n| n > 0);
-                kv_toks = Some(n.ok_or(Stop::Usage)?);
-                i += 2;
-            }
             _ => i += 1,
         }
-    }
-    let kv_ctx = kv_toks.map(|k| (k / u64::from(ask.slots.unwrap_or(1))).max(1));
-    if let Some(req) = match (max_len, kv_ctx) {
-        (Some(m), Some(k)) => Some(m.min(k)),
-        (Some(m), None) | (None, Some(m)) => Some(m),
-        (None, None) => None,
-    } {
-        ask.min_context = Some(req);
-        ask.allow_below_floor = None;
     }
     Ok(ask)
 }
@@ -103,18 +86,6 @@ pub(crate) fn free_bytes(specs: &crate::size::Specs) -> Option<u64> {
         true => Some(crate::size::room(specs)),
         false => specs.free,
     }
-}
-
-/// Caps `m.room_bytes` to `memory` without reserving twice.
-pub(crate) fn cap_room(m: &mut v2::Machine, memory: tessera_engine::Memory) {
-    let tessera_engine::Memory::Bytes(budget) = memory else {
-        return;
-    };
-    let reserve = m
-        .reserve_bytes
-        .unwrap_or_else(|| tessera_engine::device_reserve(m.room_bytes, m.shares_host_memory));
-    m.room_bytes = m.room_bytes.saturating_sub(reserve).min(budget);
-    m.reserve_bytes = Some(0);
 }
 
 /// Validates a multi-node `:Nx` recipe selector against rank flags.
@@ -135,7 +106,7 @@ pub(crate) fn check_spec_count(bundle: &Bundle, peers: Option<u32>) -> Result<()
     }
 }
 
-/// Exchanges v2 memory bounds across ranks, returning the cluster minimum.
+/// Agrees on the smallest installed memory across ranks.
 pub(crate) fn sync_v2_machine(
     ranks: &mut tessera_serve::ranks::Ranks,
     model: &str,
@@ -161,18 +132,10 @@ pub(crate) fn sync_v2_machine_with(
     let nodes = Some(ranks.count() as u32)
         .filter(|&n| n > 1)
         .or_else(|| peers_count(rest));
-    let mut m = v2_machine(
-        specs,
-        nodes,
-        fabric_flag(rest),
-        Some(bundle),
-        settings.memory,
-    )?;
+    let mut m = v2_machine(specs, nodes, fabric_flag(rest), Some(bundle))?;
     let mine = tessera_serve::ranks::MemoryBounds {
         device_memory_bytes: m.device_memory_bytes,
         host_memory_bytes: m.host_memory_bytes,
-        room_bytes: m.room_bytes,
-        host_room_bytes: m.host_room_bytes,
     };
     let agreed = ranks
         .sync_memory(model, settings, progress, mine)
@@ -182,8 +145,6 @@ pub(crate) fn sync_v2_machine_with(
     }
     m.device_memory_bytes = agreed.device_memory_bytes;
     m.host_memory_bytes = agreed.host_memory_bytes;
-    m.room_bytes = agreed.room_bytes;
-    m.host_room_bytes = agreed.host_room_bytes;
     Ok(m)
 }
 
@@ -193,18 +154,13 @@ pub(crate) fn v2_machine(
     nodes: Option<u32>,
     fabric: Option<String>,
     bundle: Option<&Bundle>,
-    memory: tessera_engine::Memory,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
     let want_backend = bundle.and_then(|b| b.spec_backend.as_deref());
     let switched = want_backend.is_some_and(|b| b != specs.backend);
     let backend = want_backend.unwrap_or(&specs.backend).to_string();
-    let synth = match switched {
-        true => Some(synthetic(&backend, "", None, specs.host[0])?),
-        false => None,
-    };
-    let shares = match &synth {
-        Some(s) => s.shares_host_memory,
-        None => specs.integrated,
+    let shares = match switched {
+        true => v2::shares_host_memory(&backend, ""),
+        false => specs.integrated,
     };
     let (device_arch, device) = match switched {
         true => (String::new(), String::new()),
@@ -226,42 +182,20 @@ pub(crate) fn v2_machine(
         .or_else(|| bundle.and_then(|b| b.spec_count).map(|n| n as u32))
         .unwrap_or(1)
         .max(1);
-    let (dev_mem, room) = match synth {
-        Some(s) if s.shares_host_memory => (s.device_memory_bytes, s.room_bytes),
-        _ => (specs.memory, crate::size::room(specs)),
+    let device_memory_bytes = match switched && shares {
+        true => specs.host[0],
+        false => specs.memory,
     };
-    let reserve = tessera_engine::device_reserve(room, shares);
-    let mut m = v2::Machine {
+    Ok(v2::Machine {
         backend,
         device_arch,
         device,
         nodes,
         fabric,
         shares_host_memory: shares,
-        device_memory_bytes: dev_mem,
+        device_memory_bytes,
         host_memory_bytes: specs.host[0],
-        room_bytes: room.saturating_sub(reserve),
-        host_room_bytes: specs.host[1],
-        reserve_bytes: Some(0),
         tesserax: crate::source::release().map(String::from),
-    };
-    cap_room(&mut m, memory);
-    Ok(m)
-}
-
-/// A machine for `backend` with `bytes` of memory, from `resolve.js`.
-pub(crate) fn synthetic(
-    backend: &str,
-    arch: &str,
-    shares: Option<bool>,
-    bytes: u64,
-) -> Result<v2::Machine, tessera_recipe::Error> {
-    v2::synthetic_machine(&v2::Synthetic {
-        backend: backend.into(),
-        device_arch: arch.into(),
-        memory_gib: bytes as f64 / (1u64 << 30) as f64,
-        shares_host_memory: shares,
-        ..Default::default()
     })
 }
 
@@ -269,8 +203,7 @@ impl Run<()> for Machine {
     fn run(self, _: (), sink: &mut dyn Sink) -> Result<(), Error> {
         let settings = tessera_frontend_settings::read();
         let specs = specs(&settings);
-        let v2m = v2_machine(&specs, None, None, None, settings.memory)
-            .map_err(crate::source::Stop::from)?;
+        let v2m = v2_machine(&specs, None, None, None).map_err(crate::source::Stop::from)?;
         let classified = v2::classify(&v2m).map_err(crate::source::Stop::from)?;
         let free = free_bytes(&specs);
         sink.record(json!({

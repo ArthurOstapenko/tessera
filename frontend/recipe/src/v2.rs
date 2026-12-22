@@ -35,10 +35,6 @@ pub struct Machine {
     pub shares_host_memory: bool,
     pub device_memory_bytes: u64,
     pub host_memory_bytes: u64,
-    pub room_bytes: u64,
-    pub host_room_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reserve_bytes: Option<u64>,
     pub tesserax: Option<String>,
 }
 
@@ -66,8 +62,6 @@ pub struct Synthetic {
     pub fabric: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tesserax: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reserve_bytes: Option<u64>,
 }
 
 /// Optional user overrides fed to the v2 resolver.
@@ -79,10 +73,6 @@ pub struct Ask {
     pub slots: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_dtype: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_context: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allow_below_floor: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, String>,
 }
@@ -93,8 +83,6 @@ impl Ask {
         self.variant.is_none()
             && self.slots.is_none()
             && self.kv_dtype.is_none()
-            && self.min_context.is_none()
-            && self.allow_below_floor.is_none()
             && self.components.is_empty()
     }
 }
@@ -521,7 +509,6 @@ pub fn require_recipe(out: &Output, model: &str, ask: &Ask) -> Result<Recipe, Er
 
 fn component_ask_error(raw: &Value, model: &str) -> Option<Error> {
     let chosen_var = raw["chosen"]["variant"].as_str()?;
-    let class = raw["machine"]["class"].as_str().unwrap_or("unknown");
     for note in raw["notes"].as_array()? {
         if note["variant"].as_str() != Some(chosen_var) {
             continue;
@@ -540,12 +527,6 @@ fn component_ask_error(raw: &Value, model: &str) -> Option<Error> {
             Some("required_component_cannot_be_none") => {
                 return Some(Error::Kindling(format!(
                     "{model}: component `{c}` is required and cannot be `none`"
-                )));
-            }
-            Some("asked_component_does_not_fit") => {
-                let r = note["rung"].as_str().unwrap_or("?");
-                return Some(Error::Kindling(format!(
-                    "{model}: component `{c}={r}` does not fit on {class}"
                 )));
             }
             _ => {}
@@ -579,13 +560,9 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
             }
         }
         let variant_hit_overlay_gap = ask.variant.is_none()
-            || notes.iter().any(|n| {
-                matches_ask(n)
-                    && matches!(
-                        n["kind"].as_str(),
-                        Some("missing_multinode_size" | "missing_size")
-                    )
-            });
+            || notes
+                .iter()
+                .any(|n| matches_ask(n) && n["kind"].as_str() == Some("does_not_fit"));
         if variant_hit_overlay_gap
             && let Some(note) = notes
                 .iter()
@@ -603,15 +580,6 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
                 continue;
             }
             match note["kind"].as_str() {
-                Some("asked_variant_unavailable") => {
-                    let v = note["variant"]
-                        .as_str()
-                        .or(ask.variant.as_deref())
-                        .unwrap_or("?");
-                    return Error::Kindling(format!(
-                        "{model}: variant `{v}` is unavailable on {class}"
-                    ));
-                }
                 Some("unknown_kv_dtype_in_ask") => {
                     let kv = note["kv_dtype"].as_str().unwrap_or("?");
                     return Error::Kindling(format!("{model}: unknown kv_dtype `{kv}`"));
@@ -623,35 +591,32 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
                         "{model}: kv_dtype `{kv}` is below min_kv `{min}`"
                     ));
                 }
-                Some("invalid_slots_in_ask") => {
-                    let s = &note["slots"];
-                    let max = &note["max_slots"];
-                    return Error::Kindling(format!("{model}: invalid slots {s} (max {max})"));
-                }
-                Some(
-                    "asked_slots_below_floor" | "asked_point_below_floor" | "asked_kv_below_floor",
-                ) => {
+                Some("asked_slots_unavailable") => {
+                    let (slots, offered) = (&note["slots"], &note["offered"]);
                     return Error::Kindling(format!(
-                        "{model}: asked settings fall below the context floor on {class}"
+                        "{model}: {slots} slots are not offered on {class}: try one of {offered}"
                     ));
                 }
                 _ => {}
             }
         }
-        for note in notes {
-            if !matches_ask(note) {
-                continue;
-            }
-            if note["kind"].as_str() == Some("missing_multinode_size") {
-                let nodes = note["nodes"].as_u64().unwrap_or(0);
-                return Error::Kindling(format!(
-                    "{model}: no measured per-rank size for {nodes}x on {class}"
-                ));
-            }
+        let gb = |note: &Value, key: &str| note[key].as_f64().unwrap_or(0.0) / 1e9;
+        let least = notes
+            .iter()
+            .filter(|n| matches_ask(n) && n["kind"].as_str() == Some("does_not_fit"))
+            .min_by(|a, b| gb(a, "need_bytes").total_cmp(&gb(b, "need_bytes")));
+        if let Some(note) = least {
+            return Error::Kindling(format!(
+                "{model} does not fit {class}: it needs {:.1} GB and {:.1} GB is installed",
+                gb(note, "need_bytes"),
+                gb(note, "installed_bytes")
+            ));
         }
     }
-    let room = raw["machine"]["room_bytes"].as_f64().unwrap_or(0.0) / 1e9;
-    Error::Kindling(format!("{model} does not fit {class} ({room:.1} GB room)"))
+    Error::Kindling(match &ask.variant {
+        Some(v) => format!("{model}: variant `{v}` is unavailable on {class}"),
+        None => format!("{model} has no variant for {class}"),
+    })
 }
 
 fn check_keys(val: &Value, source: &str) -> Result<(), Error> {
