@@ -13,6 +13,7 @@ serde_json = "1"
 tessera-engine = { workspace = true }
 
 [dev-dependencies]
+tessera-engine-hooks = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-graph-passes = { workspace = true }

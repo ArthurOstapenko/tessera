@@ -1,14 +1,14 @@
-//! Recipe retuning and live prefix coalescing tests.
+//! Recipe retuning, rank checks and live prefix coalescing tests.
 
 use tessera_engine::comm::Transport;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, open_engine, req,
-    row, run_reuse, toy_decoder, two_place,
+    collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, open_engine,
+    open_ready, req, row, run_reuse, toy_decoder, two_place,
 };
 use tessera_engine::{Batch, Engine, Event, Fair, Knobs, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Compute, Dtype, Pins, Recipe, Settings, Wires, kept};
+use tessera_lower::{Compute, Dtype, Launching, Pins, Recipe, Settings, Wires, kept};
 use tessera_models::mla;
 use tessera_run_device::testing::runs;
 
@@ -45,6 +45,33 @@ fn retune_rejects_incompatible() {
         assert_eq!(gen_ids(&mut engine, req(&[3, 9, 4], 5)), want);
     }
     check_ranked_retune();
+}
+
+#[test]
+fn retune_matches_fresh() {
+    let mut next = Recipe {
+        barred: vec!["lanes".into()],
+        launch: Launching {
+            graphs: false,
+            pdl: false,
+        },
+        ..Recipe::default()
+    };
+    next.shape.parse("tiled:band=4").unwrap();
+    let (graph, w) = toy_decoder(2, 16, 41);
+    for settings in runs() {
+        let mut engine = open_engine(&graph, &w, 16, &Recipe::default(), &settings);
+        let _ = gen_ids(&mut engine, req(&[3, 9, 4, 2], 4));
+        assert!(engine.retune(&next).unwrap());
+        assert!(!engine.kernels().contains_key("lanes"));
+        for prompt in [&[1, 5, 2][..], &[7, 3, 8, 4, 6]] {
+            let mut fresh = open_engine(&graph, &w, 16, &next, &settings);
+            assert_eq!(
+                gen_ids(&mut engine, req(prompt, 5)),
+                gen_ids(&mut fresh, req(prompt, 5))
+            );
+        }
+    }
 }
 
 fn check_ranked_retune() {
@@ -304,4 +331,114 @@ fn place_split_threshold() {
         def.nodes.iter().filter(|n| n.op == ag).count(),
         rep.nodes.iter().filter(|n| n.op == ag).count() + 1
     );
+}
+
+#[test]
+fn stage_owned_budget() {
+    use tessera_engine::{Memory, sizer};
+    let mut cfg = mla::Config::glm53_small();
+    cfg.stack.layers = 2;
+    cfg.stack.max_context = 4096;
+    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
+    let mut r = Recipe::default();
+    r.shape.set("ranks:own_rows", 4).unwrap();
+    r.shape.set("batch:rows", 4).unwrap();
+    let mem_cfg = |memory| Settings {
+        memory,
+        ..host_settings()
+    };
+    let open = |context, memory| {
+        let guard = sizer::sizing();
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let s_cfg = mem_cfg(memory);
+        let rs = (&r, &s_cfg);
+        let mk = |s, c| {
+            Engine::open_ranked(g.clone(), context, rs, two_place(false), s, Box::new(c)).unwrap()
+        };
+        let (_e0, _e1) = (mk(s0, c0), mk(s1, c1));
+        let s = guard.sized();
+        (
+            s.weights / 2,
+            s.weights / 2 + s.kept / 2 + s.scratch / 2 + s.largest,
+        )
+    };
+    let (staged, need_16) = open(16, Memory::Off);
+    let (skipped, _) = open(16, Memory::Bytes(1));
+    assert!(staged > skipped);
+    let (mut lo, mut hi) = (0u64, need_16 + 64 * 1024 * 1024);
+    assert_eq!(open(16, Memory::Bytes(hi)).0, staged);
+    while hi - lo > 32 * 1024 {
+        let mid = lo + (hi - lo) / 2;
+        if open(16, Memory::Bytes(mid)).0 == staged {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    assert_eq!(open(16, Memory::Bytes(hi)).0, staged);
+    assert_eq!(open(4096, Memory::Bytes(hi)).0, skipped);
+    let tight = lo;
+    assert_eq!(open(16, Memory::Bytes(tight)).0, skipped);
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let (g1, r1) = (g.clone(), r.clone());
+    let peer = std::thread::spawn(move || {
+        open_ready(
+            g1,
+            [s1, c1],
+            (16, &r1, &mem_cfg(Memory::Bytes(tight))),
+            (5, false),
+        )
+        .follow()
+        .unwrap();
+    });
+    let mut e0 = open_ready(
+        g.clone(),
+        [s0, c0],
+        (16, &r, &mem_cfg(Memory::Off)),
+        (5, false),
+    );
+    let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
+    assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
+    e0.dismiss().unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn ready_rejects_guard_mismatch() {
+    use tessera_engine::ds41::{Config, Moe, NonBosGuard, stepper};
+    use tessera_graph::Parts;
+    use tessera_graph_passes::{MoeShard, shard_with};
+
+    let base = Config::ds41_small();
+    let guarded = |expert| Config {
+        non_bos_guard: Some(NonBosGuard {
+            bos_token: 0,
+            layers: vec![(1, vec![expert])],
+        }),
+        ..base.clone()
+    };
+    let (g_e0, g_e7) = (guarded(0), guarded(7));
+    let parts = Parts::even(2);
+    let any = |_: u32, _: &[usize], _: usize, _: usize| true;
+    let shard =
+        |c: &Config| shard_with(&stepper::<Moe>(c), &parts, &any, MoeShard::Tp, 200_000_000);
+    for (c0_cfg, c1_cfg) in [(&base, &g_e0), (&g_e0, &g_e7)] {
+        let (g0, g1) = (shard(c0_cfg).unwrap().graph, shard(c1_cfg).unwrap().graph);
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let r = Recipe::default();
+        let cfg = host_settings();
+        let (r1, cfg1) = (r.clone(), cfg.clone());
+        let peer = std::thread::spawn(move || {
+            let mut e1 =
+                Engine::open_ranked(g1, 16, (&r1, &cfg1), two_place(false), s1, Box::new(c1))
+                    .unwrap();
+            e1.ready().unwrap_err().to_string()
+        });
+        let mut e0 =
+            Engine::open_ranked(g0, 16, (&r, &cfg), two_place(false), s0, Box::new(c0)).unwrap();
+        let err0 = e0.ready().unwrap_err().to_string();
+        for err in [err0, peer.join().unwrap()] {
+            assert!(err.contains("router guard configuration differs"), "{err}");
+        }
+    }
 }

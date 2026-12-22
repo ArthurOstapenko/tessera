@@ -3497,6 +3497,7 @@ dependencies = [
  "serde_json",
  "tessera-automod",
  "tessera-engine",
+ "tessera-engine-hooks",
  "tessera-frontend-settings",
  "tessera-graph",
  "tessera-graph-passes",

@@ -2,17 +2,29 @@
 
 use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{
-    collect_ids, float_weights, host_settings, loopback_links, open_on, open_ready, req, row,
-    two_place, with_ready_ranks,
+    collect_ids, float_weights, host_settings, open_on, req, row, two_place, with_ready_ranks,
 };
 use tessera_engine::{Batch, Engine, Fair, PleConfig, PleRowFormat, PleStore};
+use tessera_frontend_comm::sockets_within;
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings, kept};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::mla;
 use tessera_models::shared::Swiglu;
 use tessera_run::Profile;
+use tessera_testkit::{TCP_TIMEOUT, tcp_bind};
 use tessera_trace::Norm;
+
+/// Two rank pairs joined over loopback by `sockets_within`.
+fn loopback_links() -> [[Sockets; 2]; 2] {
+    std::array::from_fn(|_| {
+        let [l0, l1] = [(); 2].map(|_| tcp_bind().unwrap());
+        let addrs = [l0.local_addr().unwrap(), l1.local_addr().unwrap()];
+        let one = std::thread::spawn(move || sockets_within(1, l1, &addrs, TCP_TIMEOUT, None));
+        let zero = sockets_within(0, l0, &addrs, TCP_TIMEOUT, None).unwrap();
+        [zero, one.join().unwrap().unwrap()]
+    })
+}
 
 fn opened(
     graph: fn() -> Graph,
@@ -576,75 +588,6 @@ fn finish_rank(mut lead: Engine, peer: std::thread::JoinHandle<()>) {
 }
 
 #[test]
-fn stage_owned_budget() {
-    use tessera_engine::{Memory, sizer};
-    let mut cfg = mla::Config::glm53_small();
-    cfg.stack.layers = 2;
-    cfg.stack.max_context = 4096;
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let mut r = Recipe::default();
-    r.shape.set("ranks:own_rows", 4).unwrap();
-    r.shape.set("batch:rows", 4).unwrap();
-    let mem_cfg = |memory| Settings {
-        memory,
-        ..host_settings()
-    };
-    let open = |context, memory| {
-        let guard = sizer::sizing();
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let s_cfg = mem_cfg(memory);
-        let rs = (&r, &s_cfg);
-        let mk = |s, c| {
-            Engine::open_ranked(g.clone(), context, rs, two_place(false), s, Box::new(c)).unwrap()
-        };
-        let (_e0, _e1) = (mk(s0, c0), mk(s1, c1));
-        let s = guard.sized();
-        (
-            s.weights / 2,
-            s.weights / 2 + s.kept / 2 + s.scratch / 2 + s.largest,
-        )
-    };
-    let (staged, need_16) = open(16, Memory::Off);
-    let (skipped, _) = open(16, Memory::Bytes(1));
-    assert!(staged > skipped);
-    let (mut lo, mut hi) = (0u64, need_16 + 64 * 1024 * 1024);
-    assert_eq!(open(16, Memory::Bytes(hi)).0, staged);
-    while hi - lo > 32 * 1024 {
-        let mid = lo + (hi - lo) / 2;
-        if open(16, Memory::Bytes(mid)).0 == staged {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    assert_eq!(open(16, Memory::Bytes(hi)).0, staged);
-    assert_eq!(open(4096, Memory::Bytes(hi)).0, skipped);
-    let tight = lo;
-    assert_eq!(open(16, Memory::Bytes(tight)).0, skipped);
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (g1, r1) = (g.clone(), r.clone());
-    let peer = std::thread::spawn(move || {
-        open_ready(
-            g1,
-            [s1, c1],
-            (16, &r1, &mem_cfg(Memory::Bytes(tight))),
-            (5, false),
-        )
-        .follow()
-        .unwrap();
-    });
-    let mut e0 = open_ready(
-        g.clone(),
-        [s0, c0],
-        (16, &r, &mem_cfg(Memory::Off)),
-        (5, false),
-    );
-    let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
-    assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
-    finish_rank(e0, peer);
-}
-
-#[test]
 fn bounded_taps_err() {
     use tessera_engine::Error;
     use tessera_engine::testing::small_band;
@@ -698,44 +641,4 @@ fn bounded_taps_err() {
     ));
     assert!(matches!(peer.join().unwrap(), Err(Error::Rows)));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn ready_rejects_guard_mismatch() {
-    use tessera_engine::ds41::{Config, Moe, NonBosGuard, stepper};
-    use tessera_graph::Parts;
-    use tessera_graph_passes::{MoeShard, shard_with};
-
-    let base = Config::ds41_small();
-    let guarded = |expert| Config {
-        non_bos_guard: Some(NonBosGuard {
-            bos_token: 0,
-            layers: vec![(1, vec![expert])],
-        }),
-        ..base.clone()
-    };
-    let (g_e0, g_e7) = (guarded(0), guarded(7));
-    let parts = Parts::even(2);
-    let any = |_: u32, _: &[usize], _: usize, _: usize| true;
-    let shard =
-        |c: &Config| shard_with(&stepper::<Moe>(c), &parts, &any, MoeShard::Tp, 200_000_000);
-    for (c0_cfg, c1_cfg) in [(&base, &g_e0), (&g_e0, &g_e7)] {
-        let (g0, g1) = (shard(c0_cfg).unwrap().graph, shard(c1_cfg).unwrap().graph);
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let r = Recipe::default();
-        let cfg = host_settings();
-        let (r1, cfg1) = (r.clone(), cfg.clone());
-        let peer = std::thread::spawn(move || {
-            let mut e1 =
-                Engine::open_ranked(g1, 16, (&r1, &cfg1), two_place(false), s1, Box::new(c1))
-                    .unwrap();
-            e1.ready().unwrap_err().to_string()
-        });
-        let mut e0 =
-            Engine::open_ranked(g0, 16, (&r, &cfg), two_place(false), s0, Box::new(c0)).unwrap();
-        let err0 = e0.ready().unwrap_err().to_string();
-        for err in [err0, peer.join().unwrap()] {
-            assert!(err.contains("router guard configuration differs"), "{err}");
-        }
-    }
 }
