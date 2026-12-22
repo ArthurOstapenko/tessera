@@ -5,6 +5,10 @@ using namespace tessera;
 namespace p2p {
 
 #define P2P_CPP 1
+#ifndef P2P_MIN_BLOCKS
+#define P2P_MIN_BLOCKS 1
+#endif
+#define P2P_BOUNDS __launch_bounds__(P2P_THREADS, P2P_MIN_BLOCKS)
 #define P2P_FN TESSERA_FN
 #define P2P_NOINLINE __device__ __noinline__
 #define P2P_GLOBAL

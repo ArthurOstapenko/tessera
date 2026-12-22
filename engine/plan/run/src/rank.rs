@@ -66,6 +66,7 @@ pub struct GatherOp<'a> {
     pub total: usize,
     pub widths: &'a [usize],
     pub rows: usize,
+    pub wire: DType,
     pub bf16: bool,
 }
 /// A sum or gather across ranks between two device addresses.
@@ -380,9 +381,11 @@ pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result
         AllGather::NAME => {
             let sizes = step.kernel.sizes();
             let rows = sizes[0];
-            let bf16 = match (src.form.name(), dst.form.name()) {
-                ("f32", "f32") | ("i32", "i32") | ("u32", "u32") => false,
-                ("bf16", "bf16") | ("f16", "f16") => true,
+            let (bf16, op_wire) = match (src.form.name(), dst.form.name()) {
+                ("f32", "f32") => (false, wire(step)),
+                ("i32", "i32") | ("u32", "u32") => (false, DType::F32),
+                ("bf16", "bf16") => (true, wire(step)),
+                ("f16", "f16") => (true, DType::Bf16),
                 _ => return Ok(false),
             };
             if sizes.len() > 1 {
@@ -401,6 +404,7 @@ pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result
                     total: dst.len,
                     widths,
                     rows,
+                    wire: op_wire,
                     bf16,
                 };
                 return grid.gather_parts(op);

@@ -512,6 +512,7 @@ fn bf16_collectives_dispatch() {
     ag_step.kernel = KernelRef::new(AllGather {
         len: 64,
         rows: 4,
+        wire: DType::F32,
         bf16: true,
         widths: Vec::new(),
     });

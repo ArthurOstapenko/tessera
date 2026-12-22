@@ -63,7 +63,7 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
             .unwrap()
             .steps
             .iter()
-            .filter(|s| s.kernel.wire().is_some())
+            .filter(|s| s.kernel.wire().is_some() && s.kernel.name() != "all_gather")
             .count()
     };
     // Mixers + 4 dense + 2 per MoE (latent + merged up_proj/shared).

@@ -827,6 +827,7 @@ fn propose_global(
     let pairs_ag = AllGather {
         len: 2 * rows * ranks,
         rows,
+        wire: tessera_graph::DType::F32,
         bf16: false,
         widths: Vec::new(),
     };
@@ -834,6 +835,7 @@ fn propose_global(
         let floors_ag = AllGather {
             len: rows * ranks,
             rows,
+            wire: tessera_graph::DType::F32,
             bf16: false,
             widths: Vec::new(),
         };

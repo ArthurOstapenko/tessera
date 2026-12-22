@@ -23,6 +23,7 @@ pub(crate) fn ag_step(r: Slot, w: Slot) -> Step {
     let k = AllGather {
         len: 8,
         rows: 1,
+        wire: DType::F32,
         bf16: false,
         widths: vec![],
     };

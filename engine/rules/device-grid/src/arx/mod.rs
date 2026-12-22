@@ -613,6 +613,7 @@ where
             total,
             widths,
             rows,
+            wire: _,
             bf16,
         } = op;
         let ranks = self.mem.ranks as usize;

@@ -12,24 +12,81 @@ const OPS: &str = include_str!("ops.kernel");
 const OPS_U4: &str = include_str!("ops_u4.kernel");
 const SCATTER: &str = include_str!("scatter.kernel");
 const COLLECT: &str = include_str!("collect.kernel");
+const GATHER: &str = include_str!("gather.kernel");
 const INTEL: &str = include_str!("intel.kernel");
 const ONESHOT: &str = include_str!("oneshot.kernel");
 const NORM: &str = include_str!("norm.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{OPS}\n{SCATTER}\n{COLLECT}")
+    format!("{KERNEL}\n{OPS}\n{SCATTER}\n{COLLECT}\n{GATHER}")
 }
 
 /// Full Intel OpenCL P2P kernel source.
 pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{SCATTER}\n{COLLECT}\n{NORM}")
+    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{SCATTER}\n{COLLECT}\n{GATHER}\n{NORM}")
 }
 
 pub(crate) const SUM_NORM_ENTRY: &str = "tessera_p2p_sum_norm";
 pub(crate) const SUM_NORM_BF16_ENTRY: &str = "tessera_p2p_sum_norm_bf16";
 pub(crate) const HC_POST_ENTRY: &str = "tessera_p2p_hc_post";
 pub(crate) const HC_POST_BF16_ENTRY: &str = "tessera_p2p_hc_post_bf16";
+pub(crate) const GATHER_BF16_ENTRY: &str = "tessera_p2p_gather_bf16";
+pub(crate) const GATHER_FP8_ENTRY: &str = "tessera_p2p_gather_fp8";
+
+/// Selects effective wire dtype for uneven `gather_parts`.
+pub(crate) fn pick_gather_wire(
+    mode: u8,
+    req: tessera_mem::DType,
+    bf16: bool,
+    widths: &[usize],
+    has_bf16: bool,
+    has_fp8: bool,
+) -> tessera_mem::DType {
+    use tessera_mem::DType;
+    if mode >= 2 && req == DType::Fp8 && has_fp8 && widths.iter().all(|&w| w.is_multiple_of(16)) {
+        DType::Fp8
+    } else if bf16
+        || (mode >= 1
+            && matches!(req, DType::Bf16 | DType::Fp8)
+            && has_bf16
+            && widths.iter().all(|&w| w.is_multiple_of(4)))
+    {
+        DType::Bf16
+    } else {
+        DType::F32
+    }
+}
+
+/// Launches column-wise gather with the chosen wire dtype.
+pub(crate) fn launch_gather<D>(
+    p: &mut P2p<D>,
+    from: u64,
+    to: u64,
+    shape: (u32, u32, u32, u32),
+    wire: DType,
+    bf16: bool,
+) -> Result<(), Error>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>, {
+    let (part, total, rows, my_off) = shape;
+    let part_bytes = wire_bytes(part as usize, wire);
+    let total_bytes = wire_bytes(total as usize, wire);
+    let grid_hint = if total_bytes >= COLLECT_GRID_BYTES {
+        p.collect_grid
+    } else {
+        p.large_grid
+    };
+    let (sched, grid, mut args) = p.prepare(part_bytes, part_bytes, from, to, Some(grid_hint))?;
+    let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
+    args.u32(part).u32(total).u32(rows).u32(my_off);
+    let kernel = match wire {
+        DType::Fp8 => p.gather_fp8_kernel.as_ref().unwrap_or(&p.gather_kernel),
+        DType::Bf16 if !bf16 => p.gather_bf16_kernel.as_ref().unwrap_or(&p.gather_kernel),
+        _ => &p.gather_kernel,
+    };
+    p.finish_launch(kernel, sched, grid, args)
+}
 
 /// Rank-local launch knobs and group-wide schedule thresholds.
 pub(crate) struct P2pKnobs {
@@ -48,6 +105,7 @@ pub(crate) struct P2pKnobs {
     pub p2p_fast: bool,
     pub p2p_fast_sync: bool,
     pub ce: (bool, usize, bool, bool, Option<usize>),
+    pub gather_wire: u8,
 }
 
 /// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
@@ -78,6 +136,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
             group.p2p_ce_ring() != 0,
             local.p2p_ce_grid(),
         ),
+        gather_wire: group.gather_wire() as u8,
     }
 }
 

@@ -106,6 +106,7 @@ tessera_lower::knob_table! {
     p2p_ce_i8 = 1, knob 0..=1;
     p2p_ce_ring = 1, knob 0..=1;
     p2p_ce_grid, knob 1..=128, unset;
+    gather_wire = 2, knob 0..=2;
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
     let units = units.max(1);
@@ -211,6 +212,8 @@ pub struct P2p<D: Device> {
     kernel: D::Kernel,
     move_fwd: D::Kernel,
     gather_kernel: D::Kernel,
+    gather_bf16_kernel: Option<D::Kernel>,
+    gather_fp8_kernel: Option<D::Kernel>,
     gather_rows_kernel: D::Kernel,
     gather_rows_bf16_kernel: D::Kernel,
     gather_rows_fp16_kernel: D::Kernel,
@@ -259,6 +262,7 @@ pub struct P2p<D: Device> {
     p2p_fast_sync: bool,
     p2p_ce: Option<P2pCe<D>>,
     ce_dirty: bool,
+    gather_wire: u8,
 }
 
 /// How long drop waits for peers' final acks.
@@ -343,6 +347,11 @@ where
         let kernel = compile(ENTRY)?;
         let move_fwd = compile(MOVE_ENTRY)?;
         let gather_kernel = compile(GATHER_ENTRY)?;
+        let (gather_bf16_kernel, gather_fp8_kernel) = if D::BACKEND != Gpu::Intel {
+            (Some(compile(fused::GATHER_BF16_ENTRY)?), Some(compile(fused::GATHER_FP8_ENTRY)?))
+        } else {
+            (None, None)
+        };
         let gather_rows_kernel = compile(GATHER_ROWS_ENTRY)?;
         let gather_rows_bf16_kernel = compile(GATHER_ROWS_BF16_ENTRY)?;
         let gather_rows_fp16_kernel = compile(GATHER_ROWS_FP16_ENTRY)?;
@@ -476,6 +485,8 @@ where
             kernel,
             move_fwd,
             gather_kernel,
+            gather_bf16_kernel,
+            gather_fp8_kernel,
             gather_rows_kernel,
             gather_rows_bf16_kernel,
             gather_rows_fp16_kernel,
@@ -520,6 +531,7 @@ where
             p2p_fast_sync: resolved.p2p_fast_sync && p2p_fast_sync_on(),
             p2p_ce,
             ce_dirty: false,
+            gather_wire: resolved.gather_wire,
         })
     }
 
@@ -642,29 +654,6 @@ where
         self.finish_launch(kernel, sched, grid, args)
     }
 
-    fn launch_gather(
-        &mut self,
-        from: u64,
-        to: u64,
-        shape: (u32, u32, u32, u32),
-        bf16: bool,
-    ) -> Result<(), Error> {
-        let (part, total, rows, my_off) = shape;
-        let elem_bytes = if bf16 { 2 } else { 4 };
-        let part_bytes = part as usize * elem_bytes;
-        let total_bytes = total as usize * elem_bytes;
-        let grid_hint = if total_bytes >= COLLECT_GRID_BYTES {
-            self.collect_grid
-        } else {
-            self.large_grid
-        };
-        let (sched, grid, mut args) =
-            self.prepare(part_bytes, part_bytes, from, to, Some(grid_hint))?;
-        let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
-        args.u32(part).u32(total).u32(rows).u32(my_off);
-        self.finish_launch(&self.gather_kernel, sched, grid, args)
-    }
-
     fn launch_rs(
         &mut self,
         from: u64,
@@ -734,11 +723,12 @@ where
         from: u64,
         to: u64,
         shape: (usize, usize, usize, usize),
+        wire: DType,
         bf16: bool,
     ) -> Result<bool, tessera_run::Error> {
         let (part, total, rows, my_off) = shape;
         self.check_alive()?;
-        let max_cols = if bf16 { H16_MAX_FLOATS } else { MAX_FLOATS };
+        let max_cols = wire_chunk(wire);
         let fits = rows > 0
             && part > 0
             && total > 0
@@ -757,7 +747,7 @@ where
         ) else {
             return Ok(false);
         };
-        self.launch_gather(from, to, (part, total, rows, my_off), bf16)
+        fused::launch_gather(self, from, to, (part, total, rows, my_off), wire, bf16)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
     }
@@ -876,7 +866,7 @@ where
             return Ok(false);
         }
         let my_off = self.rank as usize * (part / rows);
-        self.gather_typed(from, to, (part, total, rows, my_off), false)
+        self.gather_typed(from, to, (part, total, rows, my_off), DType::F32, false)
     }
 
     fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {
@@ -884,13 +874,16 @@ where
         if op.widths.len() != self.ranks as usize || op.widths[rank] * op.rows != op.part {
             return Ok(false);
         }
-        let my_off: usize = op.widths[..rank].iter().sum();
-        self.gather_typed(
-            op.from,
-            op.to,
-            (op.part, op.total, op.rows, my_off),
+        let wire = fused::pick_gather_wire(
+            self.gather_wire,
+            op.wire,
             op.bf16,
-        )
+            op.widths,
+            self.gather_bf16_kernel.is_some(),
+            self.gather_fp8_kernel.is_some(),
+        );
+        let my_off: usize = op.widths[..rank].iter().sum();
+        self.gather_typed(op.from, op.to, (op.part, op.total, op.rows, my_off), wire, op.bf16)
     }
 
     fn gather_bf16(
@@ -905,7 +898,7 @@ where
             return Ok(false);
         }
         let my_off = self.rank as usize * (part / rows);
-        self.gather_typed(from, to, (part, total, rows, my_off), true)
+        self.gather_typed(from, to, (part, total, rows, my_off), DType::Bf16, true)
     }
 
     fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {

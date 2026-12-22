@@ -103,6 +103,7 @@ fn ag(len: usize, rows: usize) -> KernelRef {
     KernelRef::new(AllGather {
         len,
         rows,
+        wire: DType::F32,
         bf16: false,
         widths,
     })
