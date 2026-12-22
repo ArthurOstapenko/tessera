@@ -191,30 +191,151 @@ fn join_rope_matches() {
         ];
         let want = run(&g, &[], 0, &inputs).unwrap();
         for settings in runs() {
-            let device = Device::guess(&settings);
-            let plan = lower(
-                &g,
-                0,
-                &[(Seqs, seqs as u64), (Context, ctx as u64)],
-                &device,
-            )
-            .unwrap();
+            let sz = [(Seqs, seqs as u64), (Context, ctx as u64)];
+            let plan = lower(&g, 0, &sz, &Device::guess(&settings)).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             assert_eq!(names, ["join_rope"], "rope_first={rope_first} rope={rope}");
             let tessera_lower::Source::Made(body) = plan.steps[0].kernel.source() else {
                 panic!("expected Made source");
             };
+            let want_p = "plain_buf rot_buf pos out positions heads plain_w rope_w \
+                plain_stride plain_off rot_stride rot_off turned log_step";
+            assert!(body.params.iter().map(|p| p.name()).eq(want_p.split(' ')));
+            assert_eq!(plan.steps[0].launches()[0].args.len(), 14);
             let flags: usize = body.entry.split('_').nth(3).unwrap().parse().unwrap();
             assert_eq!((flags & 16) != 0, rope >= 8, "{}", body.entry);
             let got = run_step(&mut None, plan, &settings, &inputs);
-            close(
-                &got,
-                &want[0],
-                1e-4,
-                &format!("partial rope_first={rope_first}"),
-            );
+            close(&got, &want[0], 1e-4, &format!("partial rf={rope_first}"));
         }
     }
+}
+
+/// Partial-MRoPE graph covering interleaved, split, and swapped layouts.
+fn partial_mrope(
+    (h, nope, rope, axes): (u64, u64, u64, u64),
+    (secs, inter, rf, pairs, swap): ([u32; 3], bool, bool, Pairs, bool),
+) -> Graph {
+    let (c, t) = (DimExpr::Const, TensorType::new);
+    let p = |role, ty| Port { role, ty };
+    let (tk, po) = (Role::Tokens, Role::Positions);
+    let m = Model::new(vec![Dim::bounded(Rows, 1 << 20), Dim::fixed(Heads, h)]);
+    let c_ty = t(vec![Rows.into(), c(axes)], DType::U32);
+    let x_ty = t(vec![Rows.into(), Heads.into(), c(nope + rope)], DType::F32);
+    let (ps, rs) = if swap {
+        let p_ty = t(vec![Heads.into(), Rows.into(), c(nope)], DType::F32);
+        let [pl, rot, pos] = m.entry(EntryKind::Step, [p(tk, p_ty), p(tk, x_ty), p(po, c_ty)]);
+        let s = rot.slice(2, nope, rope);
+        let rot = s.mrope_pairs(&pos, 1e4, secs, inter, pairs);
+        (pl.permute(&[1, 0, 2]), rot)
+    } else {
+        let [x, pos] = m.entry(EntryKind::Step, [p(tk, x_ty), p(po, c_ty)]);
+        let (r0, p0) = if rf { (0, rope) } else { (nope, 0) };
+        let s = x.slice(2, r0, rope);
+        let rot = s.mrope_pairs(&pos, 1e4, secs, inter, pairs);
+        (x.slice(2, p0, nope), rot)
+    };
+    let out = if rf { rs.concat(&ps) } else { ps.concat(&rs) };
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn join_rope_mrope_matches() {
+    let (adj, hlv, f32f, bf16) = (Pairs::Adjacent, Pairs::Halves, F32_FORM, BF16_FORM);
+    let (mut draws, rows, heads) = (Noise(131), 7usize, 4usize);
+    let cases = [
+        (16, 3, [4, 2, 2], true, false, adj, true, f32f, 1e-4),
+        (16, 3, [4, 2, 2], true, false, adj, false, f32f, 1e-4),
+        (4, 2, [1, 1, 0], true, false, adj, false, f32f, 1e-4),
+        (6, 3, [1, 1, 1], true, false, adj, false, f32f, 1e-4),
+        (16, 3, [4, 2, 2], true, true, hlv, false, f32f, 1e-4),
+        (16, 3, [4, 2, 2], true, true, hlv, false, bf16, 2e-2),
+        (16, 3, [4, 2, 2], false, true, hlv, false, f32f, 1e-4),
+        (16, 2, [4, 4, 0], false, true, hlv, false, f32f, 1e-4),
+    ];
+    for (rope, axes, secs, inter, rf, pairs, swap, form, tol) in cases {
+        let dims = (heads as u64, 24, rope, axes);
+        let g = partial_mrope(dims, (secs, inter, rf, pairs, swap));
+        let ax = axes as usize;
+        let c_data = (0..rows * ax).map(|i| (513 + (i / ax) * 37 + (i % ax) * 211) as u32);
+        let pos = Tensor::u32(vec![rows, ax], c_data.collect());
+        let x = noise(vec![rows, heads, 24 + rope as usize], &mut draws);
+        let ins = if swap {
+            vec![noise(vec![heads, rows, 24], &mut draws), x, pos]
+        } else {
+            vec![x, pos]
+        };
+        let want = run(&g, &[], 0, &ins).unwrap();
+        let (fnm, pins) = (form.name(), Pins::default().activations(form).outputs(form));
+        let want_wide = rope % if pairs == adj { 4 } else { 8 } == 0;
+        for s in runs() {
+            let dev = Device::guess(&s).pinned(pins.clone());
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+            assert_eq!(step_names(&plan), ["join_rope"]);
+            let step = &plan.steps[0];
+            let tessera_lower::Source::Made(body) = step.kernel.source() else {
+                panic!()
+            };
+            let pn: Vec<&str> = body.params.iter().map(|p| p.name()).collect();
+            let wn = if inter { 16 } else { 17 };
+            assert_eq!((pn.len(), step.launches()[0].args.len()), (wn, wn));
+            assert!(
+                !pn.contains(&"turned") && !pn.contains(&"log_step") && pn.contains(&"s0") != inter
+            );
+            let entry = body.entry;
+            let ok_f = step.write.form.name() == fnm && entry.ends_with(&format!("_{fnm}"));
+            assert!(ok_f, "{entry}");
+            let f: usize = entry.split('_').nth(3).unwrap().parse().unwrap();
+            let got_f = ((f & 4) != 0, (f & 16) != 0, (f & 32) != 0, (f & 64) != 0);
+            assert_eq!(got_f, (swap, want_wide, true, inter), "{entry}");
+            close(&run_step(&mut None, plan, &s, &ins), &want[0], tol, &entry);
+        }
+    }
+    let dev = Device::guess(&host());
+    for (axes, secs, inter) in [
+        (3u64, [2, 2, 0], false),
+        (2, [4, 2, 2], true),
+        (2, [0, 2_863_311_531, 0], true),
+        (2, [1, u32::MAX, 0], false),
+        (1, [1 << 31, 0, 0], false),
+    ] {
+        let mut g = partial_mrope((2, 24, 16, axes), ([8, 0, 0], false, true, hlv, false));
+        for n in &mut g.nodes {
+            let Op::Row(Row(st)) = &mut n.op else {
+                continue;
+            };
+            for s in st {
+                if let Stage::Mrope {
+                    sections,
+                    interleaved,
+                    ..
+                } = s
+                {
+                    (*sections, *interleaved) = (secs, inter);
+                }
+            }
+        }
+        assert!(!step_names(&lower(&g, 0, &[(Rows, 4)], &dev).unwrap()).contains(&"join_rope"));
+    }
+    let has_jr = |g: &Graph, r: u64| {
+        lower(g, 0, &[(Rows, r)], &dev).is_ok_and(|p| step_names(&p).contains(&"join_rope"))
+    };
+    let g_over = partial_mrope((128, 62, 4, 3), ([1, 1, 0], false, false, adj, false));
+    let g_wide = partial_mrope((128, 64, 4, 3), ([1, 1, 0], false, false, adj, false));
+    let g_str = {
+        let m = Model::new(vec![Dim::bounded(Rows, 1)]);
+        let (d, t) = (DimExpr::Const, TensorType::new);
+        let mk = |role, ty| Port { role, ty };
+        let x_p = mk(
+            Role::Tokens,
+            t(vec![Rows.into(), d(1), d(1 << 32)], DType::F32),
+        );
+        let c_p = mk(Role::Positions, t(vec![Rows.into(), d(3)], DType::U32));
+        let [x, pos] = m.entry(EntryKind::Step, [x_p, c_p]);
+        let s = x.slice(2, 4, 4);
+        let r = s.mrope_pairs(&pos, 1e4, [1, 1, 0], false, adj);
+        m.finish([(Role::Logits, &x.slice(2, 0, 4).concat(&r))])
+    };
+    assert!(!has_jr(&g_over, 524_288) && !has_jr(&g_str, 1) && has_jr(&g_wide, 524_288));
 }
 
 /// NoPE 512-wide MLA KV-prep graph with optional pre-norm producer.

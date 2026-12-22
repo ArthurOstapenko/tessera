@@ -60,7 +60,9 @@ fn check_launch_drop(cfg: &mla::Config, rows: u64, device: &Device) {
         .clone()
         .without("mla_kv_scatter")
         .without("mla_kv_scatter_plain")
-        .without("join_rope");
+        .without("join_rope")
+        .without("slice_rope_adj_x4")
+        .without("slice_rope_adj");
     let unfused = lower(&g, 0, &sizes, &bare).unwrap();
     let layers = cfg.stack.layers as usize;
     let indexing = (0..cfg.stack.layers).filter(|&l| cfg.indexes(l)).count();

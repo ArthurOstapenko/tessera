@@ -1,12 +1,66 @@
 //! Fused partial-RoPE and concat for MLA queries and partial heads.
 
+use crate::kv_prep::{rope_angle, rope_angle_inline};
 use tessera_codegen::prelude::*;
 use tessera_graph::{DType, Op, Pairs, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::{Arg, Draft, Home, Kernel, Launch, Shape, Source, Step, T, Term, Tree};
+use tessera_lower::{Draft, Home, Kernel, Launch, Shape, Source, Step, T, Term, ToArg, Tree};
 
 /// Elements one wide load brings per thread.
 const WIDE: u32 = 4;
+
+/// Rotation angle for one rotary pair, standard RoPE or MRoPE.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn pair_angle(
+    pos: Buf<U32>,
+    p: u32,
+    pair: u32,
+    rope_w: u32,
+    turned: u32,
+    axes: u32,
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    log_step: f32,
+    theta: f32,
+    #[build] mrope: bool,
+    #[build] interleaved: bool,
+) -> f32 {
+    let mut angle = 0.0f32;
+    if mrope {
+        let mut axis = 0u32;
+        let mut local = pair;
+        let mut denom = rope_w;
+        if interleaved {
+            let rem = pair % 3u32;
+            if rem == 1u32 && pair < s1 * 3u32 {
+                axis = 1u32;
+            } else if rem == 2u32 && pair < s2 * 3u32 {
+                axis = 2u32;
+            }
+        } else {
+            if pair < s0 {
+                denom = 2u32 * s0;
+            } else if pair < s0 + s1 {
+                axis = 1u32;
+                local = pair - s0;
+                denom = 2u32 * s1;
+            } else {
+                axis = 2u32;
+                local = pair - s0 - s1;
+                denom = 2u32 * s2;
+            }
+        }
+        let rpos = pos[p as u64 * axes as u64 + axis as u64];
+        angle = rope_angle(rpos, local, denom, u32::MAX, theta);
+    } else {
+        if pair < turned {
+            angle = (pos[p as u64] as f32) * exp(pair as f32 * log_step);
+        }
+    }
+    angle
+}
 
 /// Copies a plain slice and rotates a rotary slice.
 #[kernel]
@@ -25,12 +79,19 @@ fn join_rope(
     rot_stride: u32,
     rot_off: u32,
     turned: u32,
+    axes: u32,
+    s0: u32,
+    s1: u32,
+    s2: u32,
     log_step: f32,
+    theta: f32,
     #[build] wide: bool,
     #[build] wide_rot: bool,
     #[build] adjacent: bool,
     #[build] plain_swap: bool,
     #[build] rope_first: bool,
+    #[build] mrope: bool,
+    #[build] interleaved: bool,
     #[build] plain_form: &'static dyn Stored,
     #[build] rot_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
@@ -50,7 +111,7 @@ fn join_rope(
     let task = gid() - row_head * tasks;
     let p = row_head / heads;
     let h = row_head - p * heads;
-    let out_base = row_head as u64 * (plain_w + rope_w) as u64;
+    let out_base = row_head as u64 * (plain_w as u64 + rope_w as u64);
     if task < plain_tasks {
         let plain_row = if plain_swap {
             h * positions + p
@@ -71,100 +132,76 @@ fn join_rope(
         let src_at = row_head as u64 * rot_stride as u64 + rot_off as u64;
         let out_off = if rope_first { 0u64 } else { plain_w as u64 };
         let dst_at = out_base + out_off;
-        let pos_f = pos[p as u64] as f32;
+        let n = if wide_rot {
+            if adjacent { 2u32 } else { 4u32 }
+        } else {
+            1u32
+        };
+        let pair = (task - plain_tasks) * n;
+        let mut cs = [0.0f32; 4];
+        let mut sn = [0.0f32; 4];
+        for i in (0..n).unroll(4) {
+            let a = pair_angle(
+                pos,
+                p,
+                pair + i,
+                rope_w,
+                turned,
+                axes,
+                s0,
+                s1,
+                s2,
+                log_step,
+                theta,
+                mrope,
+                interleaved,
+            );
+            cs[i as usize] = cos(a);
+            sn[i as usize] = sin(a);
+        }
         if wide_rot {
             if adjacent {
-                let pair = (task - plain_tasks) * 2;
-                let f0 = exp(pair as f32 * log_step);
-                let f1 = exp((pair + 1) as f32 * log_step);
-                let a0 = if pair < turned { pos_f * f0 } else { 0.0f32 };
-                let a1 = if pair + 1 < turned {
-                    pos_f * f1
-                } else {
-                    0.0f32
-                };
-                let c0 = cos(a0);
-                let s0 = sin(a0);
-                let c1 = cos(a1);
-                let s1 = sin(a1);
                 let off = (pair * 2) as u64;
                 let v = rot_buf.load4(src_at + off);
                 out.store4(
                     dst_at + off,
                     F32x4::new(
-                        v.x * c0 - v.y * s0,
-                        v.x * s0 + v.y * c0,
-                        v.z * c1 - v.w * s1,
-                        v.z * s1 + v.w * c1,
+                        v.x * cs[0] - v.y * sn[0],
+                        v.x * sn[0] + v.y * cs[0],
+                        v.z * cs[1] - v.w * sn[1],
+                        v.z * sn[1] + v.w * cs[1],
                     ),
                 );
             } else {
-                let pair = (task - plain_tasks) * 4;
-                let f0 = exp(pair as f32 * log_step);
-                let f1 = exp((pair + 1) as f32 * log_step);
-                let f2 = exp((pair + 2) as f32 * log_step);
-                let f3 = exp((pair + 3) as f32 * log_step);
-                let a0 = if pair < turned { pos_f * f0 } else { 0.0f32 };
-                let a1 = if pair + 1 < turned {
-                    pos_f * f1
-                } else {
-                    0.0f32
-                };
-                let a2 = if pair + 2 < turned {
-                    pos_f * f2
-                } else {
-                    0.0f32
-                };
-                let a3 = if pair + 3 < turned {
-                    pos_f * f3
-                } else {
-                    0.0f32
-                };
-                let c0 = cos(a0);
-                let s0 = sin(a0);
-                let c1 = cos(a1);
-                let s1 = sin(a1);
-                let c2 = cos(a2);
-                let s2 = sin(a2);
-                let c3 = cos(a3);
-                let s3 = sin(a3);
                 let off = pair as u64;
                 let lo = rot_buf.load4(src_at + off);
                 let hi = rot_buf.load4(src_at + pairs as u64 + off);
                 out.store4(
                     dst_at + off,
                     F32x4::new(
-                        lo.x * c0 - hi.x * s0,
-                        lo.y * c1 - hi.y * s1,
-                        lo.z * c2 - hi.z * s2,
-                        lo.w * c3 - hi.w * s3,
+                        lo.x * cs[0] - hi.x * sn[0],
+                        lo.y * cs[1] - hi.y * sn[1],
+                        lo.z * cs[2] - hi.z * sn[2],
+                        lo.w * cs[3] - hi.w * sn[3],
                     ),
                 );
                 out.store4(
                     dst_at + pairs as u64 + off,
                     F32x4::new(
-                        lo.x * s0 + hi.x * c0,
-                        lo.y * s1 + hi.y * c1,
-                        lo.z * s2 + hi.z * c2,
-                        lo.w * s3 + hi.w * c3,
+                        lo.x * sn[0] + hi.x * cs[0],
+                        lo.y * sn[1] + hi.y * cs[1],
+                        lo.z * sn[2] + hi.z * cs[2],
+                        lo.w * sn[3] + hi.w * cs[3],
                     ),
                 );
             }
         } else {
-            let pair = task - plain_tasks;
-            let angle = if pair < turned {
-                pos_f * exp(pair as f32 * log_step)
-            } else {
-                0.0f32
-            };
-            let c = cos(angle);
-            let sn = sin(angle);
             let a = if adjacent { 2 * pair } else { pair };
             let b = if adjacent { a + 1 } else { pairs + pair };
             let x0 = rot_buf[src_at + a as u64];
             let x1 = rot_buf[src_at + b as u64];
-            out[dst_at + a as u64] = x0 * c - x1 * sn;
-            out[dst_at + b as u64] = x0 * sn + x1 * c;
+            out[dst_at + a as u64] = x0 * cs[0] - x1 * sn[0];
+            out[dst_at + b as u64] = x0 * sn[0] + x1 * cs[0];
         }
     }
 }
@@ -191,33 +228,99 @@ pub(crate) struct JoinRope {
     pub rot_stride: usize,
     pub rot_off: usize,
     pub turned: usize,
+    pub axes: usize,
+    pub s0: usize,
+    pub s1: usize,
+    pub s2: usize,
     pub theta: f32,
     pub wide: bool,
     pub wide_rot: bool,
     pub adjacent: bool,
     pub plain_swap: bool,
     pub rope_first: bool,
+    pub mrope: bool,
+    pub interleaved: bool,
     pub plain_form: &'static dyn Stored,
     pub rot_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
 }
 
-fn jr_source(k: &JoinRope) -> Source {
-    let body = join_rope_ir(
+impl JoinRope {
+    fn threads(&self) -> Option<usize> {
+        let plain_tasks = if self.wide {
+            self.plain_w / WIDE as usize
+        } else {
+            self.plain_w
+        };
+        let rope_tasks = if self.wide_rot {
+            if self.adjacent {
+                self.rope_w / 4
+            } else {
+                self.rope_w / 8
+            }
+        } else {
+            self.rope_w / 2
+        };
+        let max = u32::MAX as usize;
+        let tasks = plain_tasks.checked_add(rope_tasks)?;
+        if tasks == 0 || tasks > max {
+            return None;
+        }
+        self.positions.checked_mul(self.heads)?.checked_mul(tasks)
+    }
+
+    /// Whether all scalar arguments and launch threads fit in `u32`.
+    fn fits(&self) -> bool {
+        let max = u32::MAX as usize;
+        let nz = |n: usize| (1..=max).contains(&n);
+        if !nz(self.positions)
+            || !nz(self.heads)
+            || !nz(self.plain_w)
+            || !nz(self.rope_w)
+            || self.plain_stride > max
+            || self.plain_off > max
+            || self.rot_stride > max
+            || self.rot_off > max
+            || self.turned > max
+            || self.axes > max
+        {
+            return false;
+        }
+        self.threads().is_some_and(|t| (1..=max).contains(&t))
+    }
+}
+
+fn jr_body(k: &JoinRope) -> tessera_codegen::ir::Body {
+    let mut body = join_rope_ir(
         k.wide,
         k.wide_rot,
         k.adjacent,
         k.plain_swap,
         k.rope_first,
+        k.mrope,
+        k.interleaved,
         k.plain_form,
         k.rot_form,
         k.out_form,
     );
+    let unused: &[&str] = match (k.mrope, k.interleaved) {
+        (false, _) => &["axes", "s0", "s1", "s2", "theta"],
+        (true, false) => &["turned", "log_step"],
+        (true, true) => &["turned", "log_step", "s0"],
+    };
+    body.params.retain(|p| !unused.contains(&p.name()));
+    body
+}
+
+fn jr_source(k: &JoinRope) -> Source {
+    let body = jr_body(k);
     let flags = usize::from(k.wide)
         | (usize::from(k.adjacent) << 1)
         | (usize::from(k.plain_swap) << 2)
         | (usize::from(k.rope_first) << 3)
-        | (usize::from(k.wide_rot) << 4);
+        | (usize::from(k.wide_rot) << 4)
+        | (usize::from(k.mrope) << 5)
+        | (usize::from(k.interleaved) << 6);
     let entry = format!(
         "plan_join_rope_{flags}_{}_{}_{}",
         k.plain_form.name(),
@@ -228,41 +331,32 @@ fn jr_source(k: &JoinRope) -> Source {
 }
 
 fn jr_threads(k: &JoinRope) -> usize {
-    let plain_tasks = if k.wide {
-        k.plain_w / WIDE as usize
-    } else {
-        k.plain_w
-    };
-    let rope_tasks = if k.wide_rot {
-        if k.adjacent {
-            k.rope_w / 4
-        } else {
-            k.rope_w / 8
-        }
-    } else {
-        k.rope_w / 2
-    };
-    k.positions * k.heads * (plain_tasks + rope_tasks)
+    k.threads().expect("verified join_rope threads")
 }
 
 fn jr_launches(k: &JoinRope, step: &Step) -> Vec<Launch> {
-    let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
-    let counts = [
-        k.positions,
-        k.heads,
-        k.plain_w,
-        k.rope_w,
-        k.plain_stride,
-        k.plain_off,
-        k.rot_stride,
-        k.rot_off,
-        k.turned,
-    ];
-    args.extend(counts.map(Arg::count));
+    let body = jr_body(k);
     let log_step = (-2.0 * (k.theta as f64).ln() / k.rope_w as f64) as f32;
-    args.push(Arg::value(&log_step));
+    let scalar = |name: &str| match name {
+        "positions" => k.positions.arg(),
+        "heads" => k.heads.arg(),
+        "plain_w" => k.plain_w.arg(),
+        "rope_w" => k.rope_w.arg(),
+        "plain_stride" => k.plain_stride.arg(),
+        "plain_off" => k.plain_off.arg(),
+        "rot_stride" => k.rot_stride.arg(),
+        "rot_off" => k.rot_off.arg(),
+        "turned" => k.turned.arg(),
+        "axes" => k.axes.arg(),
+        "s0" => k.s0.arg(),
+        "s1" => k.s1.arg(),
+        "s2" => k.s2.arg(),
+        "log_step" => log_step.arg(),
+        "theta" => k.theta.arg(),
+        other => panic!("join_rope has no field `{other}`"),
+    };
     let shape = k.shape().expect("a line");
-    vec![Launch { args, shape }]
+    vec![Launch::of(&body, step, false, &scalar, shape)]
 }
 
 /// Whether `t` is a non-weight, non-append float tensor.
@@ -324,7 +418,12 @@ fn find_site(tree: &Tree, at: T) -> Option<(JoinRope, [T; 3])> {
     if !plain_float(tree, a) || !plain_float(tree, b) {
         return None;
     }
-    let is_rope = |t: T| matches!(tree.node(t).term, Term::Stage(Stage::Rope { .. }));
+    let is_rope = |t: T| {
+        matches!(
+            tree.node(t).term,
+            Term::Stage(Stage::Rope { .. } | Stage::Mrope { .. })
+        )
+    };
     let (plain_t, rope_t, rope_first) = match (is_rope(a), is_rope(b)) {
         (false, true) => (a, b, false),
         (true, false) => (b, a, true),
@@ -334,14 +433,6 @@ fn find_site(tree: &Tree, at: T) -> Option<(JoinRope, [T; 3])> {
         return None;
     }
     let rope_node = tree.node(rope_t);
-    let Term::Stage(Stage::Rope {
-        theta,
-        pairs,
-        turned,
-    }) = rope_node.term
-    else {
-        return None;
-    };
     let [rot_in, pos_t] = rope_node.args[..] else {
         return None;
     };
@@ -353,7 +444,80 @@ fn find_site(tree: &Tree, at: T) -> Option<(JoinRope, [T; 3])> {
     if plain_w == 0 || rope_w == 0 || !rope_w.is_multiple_of(2) {
         return None;
     }
-    let positions = tree.elements(pos_t);
+    let half = rope_w / 2;
+    let (theta, pairs, turned, positions, mrope, interleaved, axes, [s0, s1, s2]) = match rope_node
+        .term
+    {
+        Term::Stage(Stage::Rope {
+            theta,
+            pairs,
+            turned,
+        }) => (
+            theta,
+            pairs,
+            turned.map_or(half, |t| t as usize),
+            tree.elements(pos_t),
+            false,
+            false,
+            1,
+            [0, 0, 0],
+        ),
+        Term::Stage(Stage::Mrope {
+            theta,
+            sections,
+            interleaved,
+            pairs,
+        }) => {
+            let axes = *tree.node(pos_t).shape.last()?;
+            let pos_elems = tree.elements(pos_t);
+            if axes == 0 || !pos_elems.is_multiple_of(axes) {
+                return None;
+            }
+            let secs @ [s0, s1, s2] = sections.map(|s| s as usize);
+            let max_u32 = u32::MAX as usize;
+            if interleaved {
+                if s1 > max_u32 / 3 || s2 > max_u32 / 3 {
+                    return None;
+                }
+                let need_axes = if s2 > 0 && half > 2 {
+                    3
+                } else if s1 > 0 && half > 1 {
+                    2
+                } else {
+                    1
+                };
+                if axes < need_axes {
+                    return None;
+                }
+            } else {
+                if s0 > max_u32 / 2 || s1 > max_u32 / 2 || s2 > max_u32 / 2 || s0 + s1 > max_u32 {
+                    return None;
+                }
+                if half > s0 + s1 {
+                    if s2 == 0 || axes < 3 {
+                        return None;
+                    }
+                } else if half > s0 {
+                    if axes < 2 {
+                        return None;
+                    }
+                } else if axes < 1 {
+                    return None;
+                }
+            }
+            (
+                theta,
+                pairs,
+                half,
+                pos_elems / axes,
+                true,
+                interleaved,
+                axes,
+                secs,
+            )
+        }
+        _ => return None,
+    };
     let total_rows = tree.elements(rope_t) / rope_w;
     if positions == 0 || total_rows == 0 || !total_rows.is_multiple_of(positions) {
         return None;
@@ -382,17 +546,26 @@ fn find_site(tree: &Tree, at: T) -> Option<(JoinRope, [T; 3])> {
         plain_off,
         rot_stride,
         rot_off,
-        turned: turned.map_or(rope_w / 2, |t| t as usize),
+        turned,
+        axes,
+        s0,
+        s1,
+        s2,
         theta,
         wide,
         wide_rot,
         adjacent,
         plain_swap,
         rope_first,
+        mrope,
+        interleaved,
         plain_form: plain(tree.node(plain_src).form),
         rot_form: plain(tree.node(rot_src).form),
         out_form: writable(node.form),
     };
+    if !kernel.fits() {
+        return None;
+    }
     Some((kernel, [plain_src, rot_src, pos_t]))
 }
 

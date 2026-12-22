@@ -12,7 +12,7 @@ use tessera_lower::{
 
 mod slice;
 
-use slice::{SliceRope, fused_slice};
+use slice::{SliceRope, fused_slice, mrope_angles_fit, rope_angles_fit};
 
 tessera_lower::knob_table! {
     kernel "rope" as RopeTune;
@@ -100,15 +100,15 @@ fn angles(
     }
     let phase = rope_phase(positions[at as u64], pair, width, theta);
     let angle = if pair < turned { phase } else { 0.0 };
-    out[(at * width + 2 * pair) as u64] = cos(angle);
-    out[(at * width + 2 * pair + 1) as u64] = sin(angle);
+    out[at as u64 * width as u64 + (2 * pair) as u64] = cos(angle);
+    out[at as u64 * width as u64 + (2 * pair) as u64 + 1] = sin(angle);
 }
 
 /// Each position's cosine and sine, per pair.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     angles,
-    threads = line_or_grid(self.count * self.width / 2, self.threads),
+    threads = line_or_grid(self.count * (self.width / 2), self.threads),
     shared,
 )]
 pub(crate) struct Angles {
@@ -161,10 +161,10 @@ fn mrope_angles<const INTERLEAVED: bool>(
             denom = 2 * s2;
         }
     }
-    let pos = coords[(at * axes + axis) as u64];
+    let pos = coords[at as u64 * axes as u64 + axis as u64];
     let angle = rope_phase(pos, section_pair, denom, theta);
-    out[(at * width + 2 * pair) as u64] = cos(angle);
-    out[(at * width + 2 * pair + 1) as u64] = sin(angle);
+    out[at as u64 * width as u64 + (2 * pair) as u64] = cos(angle);
+    out[at as u64 * width as u64 + (2 * pair) as u64 + 1] = sin(angle);
 }
 
 /// Multi-axis cosine and sine per position and pair.
@@ -173,7 +173,7 @@ fn mrope_angles<const INTERLEAVED: bool>(
     mrope_angles,
     variant = self.interleaved,
     name = if self.interleaved { "mrope_interleaved_angles" } else { "mrope_angles" },
-    threads = self.count * self.width / 2,
+    threads = self.count * (self.width / 2),
     shared,
 )]
 pub(crate) struct MropeAngles {
@@ -662,7 +662,7 @@ fn push_fused(
     tree: &Tree,
     at: T,
     x: T,
-    angles: Draft,
+    (angles, angles_ok): (Draft, bool),
     rope: Rope,
     len: usize,
     drafts: &mut Vec<Draft>,
@@ -719,7 +719,7 @@ fn push_fused(
             drafts.push(Draft::new(kernel, reads, len).choice(1));
         }
     }
-    if !rope.adjacent
+    if rope.width.is_multiple_of(2)
         && let Some((src, src_stride, col_off)) =
             fused_slice(tree, x, rope.positions, rope.heads, rope.width)
     {
@@ -727,7 +727,7 @@ fn push_fused(
         let out_form = writable(tree.node(at).form);
         let wide = float_wide(in_form)
             && float_wide(out_form)
-            && rope.width.is_multiple_of(8)
+            && rope.width.is_multiple_of(if rope.adjacent { 4 } else { 8 })
             && src_stride.is_multiple_of(4)
             && col_off.is_multiple_of(4);
         let kernel = SliceRope {
@@ -739,9 +739,12 @@ fn push_fused(
             in_form,
             out_form,
             wide,
+            adjacent: rope.adjacent,
         };
-        drafts.push(angles.choice(2));
-        drafts.push(Draft::new(kernel, [Read::Node(src), Read::Draft(0)], len).choice(2));
+        if angles_ok && kernel.fits() {
+            drafts.push(angles.choice(2));
+            drafts.push(Draft::new(kernel, [Read::Node(src), Read::Draft(0)], len).choice(2));
+        }
     }
 }
 
@@ -759,7 +762,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let xf = plain(tree.node(x).form);
     let of = writable(tree.node(at).form);
     let form = if xf.name() == of.name() { of } else { F32_FORM };
-    let (a_draft, positions, adjacent, threads) = match stage {
+    let (a_draft, positions, adjacent, threads, angles_ok) = match stage {
         Stage::Rope {
             theta,
             pairs,
@@ -775,11 +778,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 turned: turned.map_or(width / 2, |t| t as usize),
                 threads,
             };
+            let ok = rope_angles_fit(op_len, width, angles.turned, threads);
             (
                 Draft::new(angles, [op], op_len * width),
                 op_len,
                 pairs == Pairs::Adjacent,
                 threads,
+                ok,
             )
         }
         Stage::Mrope {
@@ -803,11 +808,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 s2: sections[2] as usize,
                 interleaved,
             };
+            let ok = mrope_angles_fit(positions, width, axes, op_len, sections, interleaved);
             (
                 Draft::new(angles, [op], positions * width),
                 positions,
                 pairs == Pairs::Adjacent,
                 threads,
+                ok,
             )
         }
         _ => return None,
@@ -824,7 +831,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         a_draft.clone(),
         Draft::new(rope, [Read::Node(x), Read::Draft(0)], len),
     ];
-    push_fused(tree, at, x, a_draft, rope, len, &mut drafts);
+    push_fused(tree, at, x, (a_draft, angles_ok), rope, len, &mut drafts);
     Some(drafts)
 }
 
