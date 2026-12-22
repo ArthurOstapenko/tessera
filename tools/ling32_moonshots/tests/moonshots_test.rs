@@ -8,6 +8,10 @@ use tessera_ling32_moonshots::gumbel_verify::{
     merge_shard_cutoff, reduce_shard_hits, sparse_gumbel, sparse_shard_from_max,
 };
 use tessera_ling32_moonshots::math::Rng;
+use tessera_ling32_moonshots::moe_tail_prune::{
+    DEFAULT_BUDGETS, LING_EXPERTS, LING_GROUPS, LING_KEEP_GROUPS, LING_TOP_K, VerifyAction,
+    audit_moe_cert, certify_greedy, group_route, simulate_zipf, softsign_f32,
+};
 use tessera_ling32_moonshots::pca_audit::audit_pca_head;
 use tessera_ling32_moonshots::pca_head::{HeadBudget, PcaHead};
 use tessera_ling32_moonshots::split_trunk::{
@@ -431,6 +435,125 @@ fn gumbel_oracle_offset_panics() {
     assert!(hit.has_candidate && hit.global_token == 1);
     // Single-vocab oracle rejects nonzero vocab_offset cleanly.
     let _ = engine_oracle_gumbel(&shard, &x, cfg);
+}
+
+#[test]
+fn moe_tail_prune_exact() {
+    // Verify pinned IEEE-754 `softsign_f32` error bound directly.
+    let u32_u = 2.0f64.powi(-24);
+    let gamma2 = (2.0 * u32_u) / (1.0 - 2.0 * u32_u);
+    let eta32_h = 2.0f64.powi(-150);
+    let err_cap = gamma2 + eta32_h;
+    let mut rng_s = Rng::new(0x50f7_516e);
+    let specials = [
+        0.0f32,
+        -0.0,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        1.0,
+        -1.0,
+        16_777_215.0,
+        16_777_216.0,
+        -16_777_216.0,
+        f32::MAX,
+        f32::MIN,
+    ];
+    for &z in &specials {
+        let y = softsign_f32(z);
+        assert!(y.is_finite() && y.abs() <= 1.0);
+        let exact = f64::from(z) / (1.0 + f64::from(z).abs());
+        assert!((f64::from(y) - exact).abs() <= err_cap);
+    }
+    assert!(softsign_f32(f32::NAN).is_nan());
+    assert!(softsign_f32(f32::INFINITY).is_nan());
+    for _ in 0..10_000 {
+        let z = rng_s.normal() * 100.0;
+        let y = softsign_f32(z);
+        assert!(y.abs() <= 1.0);
+        let exact = f64::from(z) / (1.0 + f64::from(z).abs());
+        assert!((f64::from(y) - exact).abs() <= err_cap);
+    }
+
+    let zipf = simulate_zipf(0x5eed_0303, 3000, DEFAULT_BUDGETS);
+    assert!((zipf.analytical_u8 - 37.5).abs() < 0.6);
+    assert!(
+        (zipf.bernoulli_u8 - zipf.analytical_u8).abs() < 0.5,
+        "independent Bernoulli {} should match analytical {}",
+        zipf.bernoulli_u8,
+        zipf.analytical_u8
+    );
+    assert!(zipf.proxy_reduction_pct > 35.0);
+
+    // Tied group scores must select at most `keep_groups` groups.
+    let tied_logits = vec![0.0f32; LING_EXPERTS];
+    let tied_bias = vec![0.0f32; LING_EXPERTS];
+    let pick_tied = group_route(
+        &tied_logits,
+        &tied_bias,
+        LING_GROUPS,
+        LING_KEEP_GROUPS,
+        LING_TOP_K,
+    );
+    assert_eq!(pick_tied.ids.len(), LING_TOP_K);
+    let g_size = LING_EXPERTS / LING_GROUPS;
+    for &id in &pick_tied.ids {
+        assert!(
+            (id as usize) < LING_KEEP_GROUPS * g_size,
+            "tied group selection admitted expert {id} outside first {LING_KEEP_GROUPS} groups"
+        );
+    }
+
+    // Extreme negative finite logits keep winning expert and normalized weights.
+    for &(lo, hi) in &[(-90.0f32, -89.0f32), (-1000.0f32, -999.0f32)] {
+        let mut neg_logits = vec![lo; LING_EXPERTS];
+        neg_logits[LING_EXPERTS - 1] = hi;
+        let p = group_route(
+            &neg_logits,
+            &tied_bias,
+            LING_GROUPS,
+            LING_KEEP_GROUPS,
+            LING_TOP_K,
+        );
+        assert_eq!(p.ids[0], (LING_EXPERTS - 1) as u16);
+        assert!(p.probs[0] > 0.27 && p.probs[0] < 0.29);
+        assert!((p.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+    // Unrepresentably small -inf fallback returns normalized uniform weights.
+    let inf_pick = group_route(
+        &vec![f32::NEG_INFINITY; LING_EXPERTS],
+        &tied_bias,
+        LING_GROUPS,
+        LING_KEEP_GROUPS,
+        LING_TOP_K,
+    );
+    assert_eq!(inf_pick.probs, vec![0.125f32; LING_TOP_K]);
+
+    // Nonfinite rejection in `certify_greedy`.
+    assert_eq!(
+        certify_greedy(&[f32::NAN, 1.0, 2.0], 0.01).0,
+        VerifyAction::FallbackExact
+    );
+    assert_eq!(
+        certify_greedy(&[f32::INFINITY, 1.0], 0.01).0,
+        VerifyAction::FallbackExact
+    );
+    assert_eq!(
+        certify_greedy(&[5.0, 1.0], f64::NAN).0,
+        VerifyAction::FallbackExact
+    );
+    assert_eq!(
+        certify_greedy(&[5.0, 1.0], -0.1).0,
+        VerifyAction::FallbackExact
+    );
+
+    let cert = audit_moe_cert(0x5eed_0404, 500, DEFAULT_BUDGETS);
+    assert_eq!(cert.certified_errors, 0);
+    assert_eq!(cert.total_errors_with_fallback, 0);
+    assert_eq!(cert.nonfinite_logits, 0);
+    assert_eq!(cert.nonfinite_bounds, 0);
+    assert!(cert.max_bound_viol <= 0.0);
+    assert!(cert.certified_count > 0);
+    assert!(cert.fallback_count > 0);
 }
 
 #[test]

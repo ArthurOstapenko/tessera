@@ -1,6 +1,7 @@
 //! CLI runner printing Track 8 exactness and lockstep audits.
 
 use tessera_ling32_moonshots::gumbel_verify::audit_gumbel_verify;
+use tessera_ling32_moonshots::moe_tail_prune::{DEFAULT_BUDGETS, audit_moe_cert, simulate_zipf};
 use tessera_ling32_moonshots::pca_audit::audit_pca_head;
 use tessera_ling32_moonshots::pca_head::HeadBudget;
 use tessera_ling32_moonshots::split_trunk::audit_split_trunk;
@@ -55,6 +56,35 @@ fn main() {
         gumbel.block_mismatches,
         gumbel.block_visited_rescore_pct,
         gumbel.block_total_rescore_pct
+    );
+
+    let zipf = simulate_zipf(0x7803_0003, 5000, DEFAULT_BUDGETS);
+    println!(
+        "[2]  Zipf(alpha=1.15, E=512, k=8, M=8): analytic E[U(3)]={:.2}, E[U(8)]={:.2}, ind_Bernoulli={:.2}; synthetic Gumbel-top-k proxy raw={:.2} -> pruned={:.2} (-{:.1}%), retained_mass={:.3?}",
+        zipf.analytical_u3,
+        zipf.analytical_u8,
+        zipf.bernoulli_u8,
+        zipf.proxy_unpruned_u8,
+        zipf.proxy_pruned_u8,
+        zipf.proxy_reduction_pct,
+        zipf.mean_retained_mass
+    );
+
+    let cert = audit_moe_cert(0x7804_0004, 1000, DEFAULT_BUDGETS);
+    println!(
+        "[2]  Fixed-Route MoE Outward Certificate (pinned softsign, {} blocks, {} tail pos, real replay): certified={}, fallback={}, cert_err={}, flips_caught={}, total_err_after_replay={}, max_bound_viol={:.3e}, nonfinite_z={}, nonfinite_b={}, U8 raw={:.2} -> pruned={:.2}",
+        cert.blocks,
+        cert.tail_positions,
+        cert.certified_count,
+        cert.fallback_count,
+        cert.certified_errors,
+        cert.uncertified_flips_caught,
+        cert.total_errors_with_fallback,
+        cert.max_bound_viol,
+        cert.nonfinite_logits,
+        cert.nonfinite_bounds,
+        cert.mean_unpruned_u8,
+        cert.mean_pruned_u8
     );
 
     let st_oracle = audit_split_trunk(0x7805_0005, 20, 20, true);
