@@ -252,6 +252,25 @@ fn fine_rows_one_rank() {
 }
 
 #[test]
+fn pad_cut_one_rank() {
+    let mut eng = toy_knobs(2, &[]);
+    eng.device.platform.arch = "applegpu_g17d".into();
+    assert_eq!(eng.knob("batch", "pad_cut", 0), Some(1));
+    assert_eq!(eng.knob_reader()("batch", "pad_cut"), Some(1));
+    for ranks in [2, 3, 5, 6, 7] {
+        let mut e = toy_knobs(2, &[]);
+        e.device.platform.arch = "applegpu_g17d".into();
+        e.device = e.device.clone().ranked(vec![0; ranks]);
+        assert_eq!(e.knob("batch", "pad_cut", 0), Some(0), "ranks={ranks}");
+        assert_eq!(
+            e.knob_reader()("batch", "pad_cut"),
+            Some(0),
+            "ranks={ranks}"
+        );
+    }
+}
+
+#[test]
 fn chunk_aligns_rank_bucket() {
     let mut eng = open_toy(2, 4096, 19, true, &Recipe::default());
     eng.device = eng.device.clone().ranked(vec![1; 4]);

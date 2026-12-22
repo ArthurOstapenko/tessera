@@ -476,6 +476,24 @@ pub fn row_bucket(n: usize) -> usize {
     }
 }
 
+/// Cuts a prompt chunk just above a bucket step.
+pub fn pad_cut(n: usize) -> usize {
+    if n <= tessera_engine_settings::FAST_MAX_ROWS {
+        return n;
+    }
+    let upper = row_bucket(n);
+    let lower = if upper.is_power_of_two() {
+        upper - (upper >> 2)
+    } else {
+        upper / 3 * 2
+    };
+    if (n - lower) * 2 <= upper - lower {
+        lower
+    } else {
+        n
+    }
+}
+
 /// Coarse row buckets for 1-layer MTP launches.
 pub fn mtp_row_bucket(m: usize) -> usize {
     if m <= 4 {

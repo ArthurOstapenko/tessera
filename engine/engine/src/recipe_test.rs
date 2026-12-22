@@ -1,10 +1,14 @@
 use crate::reserve::{DraftAllowance, check_draft_peak, drafter_allowance};
 use crate::reserve::{open_target_with_reserve, target_settings};
-use crate::testing::host_settings;
-use crate::{Engine, Memory, Norm, Recipe, Settings};
+use crate::schedule::{Policy, Seq};
+use crate::testing::{host_settings, open_engine, req};
+use crate::{Batch, Engine, Memory, Norm, Recipe, Row, Settings};
 use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+use tessera_lower::Knobs;
 use tessera_models::shared::Swiglu;
 use tessera_models::{decoder::Config, decoder::stepper};
+use tessera_testkit::{Noise, weights};
 
 #[test]
 fn reserve_settings_reconcile() {
@@ -190,6 +194,70 @@ fn ledger_reserve_floor() {
             let (b, ch, wb) = (t.base(), r - la, raw.map(|x| x.saturating_sub(r - la)));
             assert!(b.reserve == r && b.reserve_held == h.min(r) && b.reserve_attic == la);
             assert!(b.reserve_charged == ch && b.live == m && b.avail_budget() == wb);
+        }
+    }
+}
+
+struct FoldSpy(Arc<Mutex<Option<usize>>>);
+impl Policy for FoldSpy {
+    fn pick(&mut self, _: &[&Seq], budget: usize) -> Vec<Row> {
+        *self.0.lock().unwrap() = Some(budget);
+        Vec::new()
+    }
+}
+fn folded(eng: &mut Engine, n: usize) -> usize {
+    let seen = Arc::new(Mutex::new(None));
+    let mut b = Batch::new(eng, Box::new(FoldSpy(seen.clone())));
+    let toks: Vec<u32> = (0..n).map(|i| (i % 31 + 1) as u32).collect();
+    b.submit(req(&toks, 1), Box::new(|_| true));
+    assert!(!b.step().unwrap());
+    seen.lock().unwrap().expect("policy picked")
+}
+fn plain_launches(eng: &mut Engine, n: usize) -> Vec<usize> {
+    let (mut left, mut out) = (n, Vec::new());
+    while left > 0 {
+        let take = folded(eng, left).min(left);
+        out.push(take);
+        left -= take;
+    }
+    out
+}
+fn open_toy(recipe: &Recipe) -> Engine {
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 8192));
+    let w = weights(&g, &mut Noise(19));
+    open_engine(&g, &w, 8192, recipe, &Settings::default())
+}
+#[test]
+fn fold_pad_cut() {
+    let prompts = [2100, 2500, 3000, 3300, 3700, 4096, 4112, 5000, 8187];
+    let table = "\
+2048 0=2048 52;2048 452;2048 952;2048 1252;2048 1652;2048 2048;2048 2048 16;2048 2048 904;2048 2048 2048 2043|\
+2048 1=2048 52;2048 452;2048 952;2048 1252;2048 1652;2048 2048;2048 2048 16;2048 2048 904;2048 2048 2048 2043|\
+4096 0=2100;2500;3000;3300;3700;4096;4096 16;4096 904;4096 4091|\
+4096 1=2048 52;2048 452;3000;3072 228;3700;4096;4096 16;4096 904;4096 4091|\
+8192 0=2100;2500;3000;3300;3700;4096;4112;5000;8187|\
+8192 1=2048 52;2048 452;3000;3072 228;3700;4096;4096 16;4096 904;8187";
+    for row in table.split('|') {
+        let (key, wants) = row.split_once('=').unwrap();
+        let (rows, on) = key.split_once(' ').unwrap();
+        let (rows, on) = (rows.parse::<usize>().unwrap(), on == "1");
+        let mut shape = Knobs::default();
+        shape.parse(&format!("batch:rows={rows}")).unwrap();
+        shape
+            .parse(&format!("batch:pad_cut={}", usize::from(on)))
+            .unwrap();
+        let recipe = Recipe {
+            shape,
+            ..Recipe::default()
+        };
+        let mut eng = open_toy(&recipe);
+        for (&n, want) in prompts.iter().zip(wants.split(';')) {
+            let want: Vec<usize> = want.split(' ').map(|x| x.parse().unwrap()).collect();
+            assert_eq!(
+                plain_launches(&mut eng, n),
+                want,
+                "rows={rows} on={on} n={n}"
+            );
         }
     }
 }

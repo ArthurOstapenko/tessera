@@ -10,8 +10,8 @@ use tessera_engine_hooks::sample::{
     DEFAULT_PROMPT_LP_MIB, PromptLpPlan, Sampler, Sampling, Target, accept, prompt_lp_chunk,
 };
 use tessera_engine_hooks::{
-    Error, Event, GumbelKey, Head, Hooks, Reason, Request, TapsBuf, TokenLogprob, prefill_len,
-    split_len,
+    Error, Event, GumbelKey, Head, Hooks, Reason, Request, TapsBuf, TokenLogprob, pad_cut,
+    prefill_len, split_len,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
 use tessera_speculate_core::guided_wire::{
@@ -433,10 +433,12 @@ fn run_solo_inner<D: SoloDraft>(
         } else {
             // Exact sampling keeps the last prompt row in plain's launch.
             let greedy = (guided.is_none() && !sampling) || !spec_req.residual;
+            let pad_cut_on = target.knob("batch", "pad_cut").unwrap_or(0) > 0;
             loop {
                 let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
                 let take = prefill_len(n, pos, step, greedy).min(bcap);
                 let len = split_len(n, pos, take, split);
+                let len = if pad_cut_on { pad_cut(len) } else { len };
                 if pos + len == n {
                     break;
                 }

@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Marks, Pick, Reason, Request, Row,
-    Sink, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len, prompt_tail_split,
-    split_len,
+    Sink, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len, pad_cut,
+    prompt_tail_split, split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
@@ -662,10 +662,12 @@ impl BatchMtp<'_> {
         );
         let fast = Mtp::fast(&seq);
         let chunk = self.core.prefill_cap(!self.active.is_empty());
+        let pad_cut_on = self.core.target.knob("batch", "pad_cut").unwrap_or(0) > 0;
         let len = prefill_len(n, pos0, chunk, fast);
         let len = split_len(n, pos0, len, split);
         let len = coalesce_len(&self.draft.coalesce_cuts[seq.slot as usize], pos0, len);
         let len = mark_len(&seq.d.marks, pos0, len);
+        let len = if pad_cut_on { pad_cut(len) } else { len };
         let dual_widths = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         span(

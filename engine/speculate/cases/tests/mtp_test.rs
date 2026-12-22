@@ -612,3 +612,45 @@ fn solo_sampled_launches() {
 fn knob_off_answers() {
     tessera_speculate_cases::testing::knob_off_answers();
 }
+
+/// `batch:pad_cut=1` keeps MTP answers identical while launching one more chunk.
+#[test]
+fn pad_cut_mtp_parity() {
+    let settings = host_settings();
+    let mut cfg = mla_cfg(false, 4);
+    (cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers) = (64, 4, 1);
+    (cfg.stack.heads, cfg.stack.head_dim) = (1, 2);
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 2128);
+    (cfg.dense_layers, cfg.nope, cfg.rope) = (0, 2, 2);
+    (cfg.q_latent, cfg.latent, cfg.dense_ffn) = (2, 2, 4);
+    (cfg.experts, cfg.top_k) = (2, 1);
+    cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
+    let t_graph = mla::stepper::<mla::Moe>(&cfg);
+    let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&cfg, false));
+    let t_weights = weights(&t_graph, &mut Noise(211));
+    let m_weights = weights(&m_graph, &mut Noise(223));
+    let prompt: Vec<u32> = (0..2120).map(|i| (i * 7 + 3) % 60 + 1).collect();
+    let run = |shape: &str| -> (Vec<u32>, usize) {
+        let mut recipe = tessera_engine::Recipe::default();
+        if !shape.is_empty() {
+            recipe.shape.parse(shape).unwrap();
+        }
+        let mut target =
+            tessera_engine::testing::open_engine(&t_graph, &t_weights, 2128, &recipe, &settings);
+        let mut drafter = open_mtp(&m_graph, &m_weights, 2128, &settings);
+        let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+            .unwrap()
+            .with_prefill_chunk(4096);
+        let (s, rx) = sink();
+        batch.submit(req(&prompt, 2), s);
+        let mut steps = 0;
+        while batch.step().unwrap() {
+            steps += 1;
+        }
+        (collect_ids(&rx.try_iter().collect::<Vec<_>>()), steps)
+    };
+    let (off, off_steps) = run("");
+    let (on, on_steps) = run("batch:pad_cut=1");
+    assert_eq!(on, off);
+    assert_eq!(on_steps, off_steps + 1, "off={off_steps} on={on_steps}");
+}

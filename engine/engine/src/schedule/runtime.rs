@@ -7,11 +7,11 @@ use crate::sample::Target as SampleTarget;
 use crate::{Engine, Error, Event, Reason, Row, TokenLogprob};
 use tessera_engine_hooks::sample::{PromptLpPlan, prompt_lp_chunk};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, state_ops_fit,
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, pad_cut, state_ops_fit,
     yoco_tail_split,
 };
-use tessera_lower::Device;
 use tessera_lower::module::Target;
+use tessera_lower::{Device, Knobs};
 use tessera_run::run::stage_bytes;
 
 tessera_lower::knob_table! {
@@ -28,6 +28,8 @@ tessera_lower::knob_table! {
     tail_fold_pad = 4, knob 0..=usize::MAX as u64;
     // One rank pads 257-2048 prompt rows to 128-row steps.
     fine_rows = 0, knob 0..=1;
+    // Cut prompt chunks just above a bucket step.
+    pad_cut = 0, knob 0..=1;
     // Maximum speculative verification rows across active slots.
     verify_rows = 0, knob 0..=usize::MAX as u64;
     // Minimum prefill row count probed for weight staging.
@@ -41,6 +43,7 @@ tessera_lower::knob_table! {
     // Host MiB cap for F32 logits in one prompt-logprobs chunk.
     prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
     fine_rows = 1, chip "sm_121";
+    pad_cut = 1, chip "applegpu_g17d";
 }
 
 tessera_lower::knob_table! {
@@ -96,7 +99,8 @@ impl Engine {
 
     /// The runtime `kernel:name` while `decoding` answers decode.
     pub fn knob(&self, kernel: &str, name: &str, decoding: usize) -> Option<usize> {
-        tessera_speculate::served_knob(&self.device.knobs, kernel, name, &self.target(decoding))
+        let (target, ranks) = (self.target(decoding), self.device.ranks());
+        served_knob(&self.device.knobs, kernel, name, &target, ranks)
     }
 
     /// Whether `spec:exact_sampled` is on: only kept picks draw.
@@ -147,14 +151,24 @@ impl Engine {
     /// As `knob` without decoding answers, checking `spec` chip entries.
     pub fn knob_reader(&self) -> impl Fn(&str, &str) -> Option<usize> + Send + use<> {
         let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
+        let ranks = self.device.ranks();
         move |kernel, name| {
             let target = Target {
                 rows: 0,
                 chip: &chip,
             };
-            tessera_speculate::served_knob(&knobs, kernel, name, &target)
+            served_knob(&knobs, kernel, name, &target, ranks)
         }
     }
+}
+
+/// Reads a served knob, gating `batch:pad_cut` to one rank.
+fn served_knob(k: &Knobs, kernel: &str, name: &str, t: &Target, ranks: usize) -> Option<usize> {
+    if kernel == "batch" && name == "pad_cut" {
+        let on = ranks <= 1 && BatchKnobs::at(k, *t).pad_cut() > 0;
+        return Some(usize::from(on));
+    }
+    tessera_speculate::served_knob(k, kernel, name, t)
 }
 
 /// Answers among `seqs` that feed one decode row next step.
@@ -377,19 +391,35 @@ impl Batch<'_> {
 
     /// Raises a pure-prefill `budget` to absorb a tail chunk.
     pub(super) fn fold_budget(&self, budget: usize) -> usize {
+        let mut count = self.active.iter().filter(|s| s.prefilling());
+        let single = count.next().is_some() && count.next().is_none();
+        let target = self.engine.target(self.decoding());
+        let k = &self.engine.device.knobs;
+        let ranks = self.engine.device.ranks();
+        let cut = single && served_knob(k, "batch", "pad_cut", &target, ranks) == Some(1);
         let (mut used, mut pre) = (0usize, self.active.iter().filter(|s| s.prefilling()));
+        let mut last = None;
         while self.decoding() == 0
             && let Some(seq) = pre.next()
         {
             if used.saturating_add(seq.pending()) <= budget {
                 used += seq.pending();
+                last = Some(seq);
             } else if pre.next().is_none() {
-                return self
+                let rows = self
                     .fold_take(budget, used, self.cut_limit_at(seq, seq.fed))
                     .unwrap_or(budget);
+                return if cut { pad_cut(rows) } else { rows };
             } else {
                 break;
             }
+        }
+        if cut
+            && self.decoding() == 0
+            && used > 0
+            && let Some(seq) = last
+        {
+            return pad_cut(used.min(self.cut_limit_at(seq, seq.fed)));
         }
         budget
     }
