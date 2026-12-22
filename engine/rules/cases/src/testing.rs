@@ -10,6 +10,7 @@ pub mod metal;
 pub mod mx4;
 mod parity;
 pub mod picked;
+pub mod plans;
 pub mod rocm;
 pub mod scope;
 pub mod slot_bias;
@@ -45,6 +46,18 @@ macro_rules! cases_test {
         fn $name() {
             let dir = $crate::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
             $crate::testing::check_dir(&dir, &[$($rule),+]);
+        }
+    };
+}
+
+/// Tests the plan tables in `tests/plans`.
+#[macro_export]
+macro_rules! plans_test {
+    ($name:ident) => {
+        #[test]
+        fn $name() {
+            let dir = $crate::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
+            $crate::testing::plans::check(&dir.with_file_name("plans"));
         }
     };
 }

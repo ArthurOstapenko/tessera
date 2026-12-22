@@ -5,20 +5,21 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use tessera_graph::DimName;
-use tessera_lower::form::{Load, kept_writable, named};
+use tessera_lower::form::{F32_FORM, Load, kept_writable, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept, rules};
 use tessera_run_device::testing::host;
 use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
     AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, Dense, DflashConv, Gate, GateBlend,
     GateDown, GdnAb, HcMix, HcPost, Hyper, Lightning, Listed, Matmul, MlaKv, Multi, Narrow, Near,
-    NormGate, PartialQ, PickedRows, PickedTrellis, PostGateNorm, QsaAttend, QsaIndex, RmsMix,
-    Route, Routed, SharedMlp, SplitMla, SsmScan, Stacked, Swiglu, TrellisPick, TurnedLinear,
-    WideTopK, absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule, dense_spec,
-    dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning, listed, matmul,
-    mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows, picked_trellis_spec,
-    post_gate_norm, qsa_attend, qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp,
-    split_mla, ssm_scan, stacked, swiglu, trellis_pick, turned_linear, wide_top_k,
+    NormGate, PartialQ, PickedRows, PickedTrellis, PostGateNorm, QsaAttend, QsaIndex, Ragged,
+    RmsMix, Route, Routed, SharedMlp, SplitMla, SsmScan, Stacked, Swiglu, TrellisPick,
+    TurnedLinear, WideTopK, absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule,
+    dense_spec, dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning,
+    listed, matmul, mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows,
+    picked_trellis_spec, post_gate_norm, qsa_attend, qsa_index, ragged, resid_gate, rms_mix, route,
+    routed_spec, shared_mlp, split_mla, ssm_scan, stacked, swiglu, trellis_pick, turned_linear,
+    wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -66,6 +67,10 @@ pub struct Case {
 
 fn exact() -> Compute {
     Compute::Exact
+}
+
+fn f32_form() -> String {
+    F32_FORM.name().into()
 }
 
 fn dense() -> String {
@@ -139,6 +144,7 @@ pub enum Graph {
     AbsorbedQ(AbsorbedQ),
     PartialQ(PartialQ),
     QsaAttend(QsaAttend),
+    Ragged(Ragged),
     ConvRows(ConvRows),
     ConvWhole(ConvWhole),
     DflashConv(DflashConv),
@@ -228,14 +234,18 @@ pub struct Mock {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinSet {
+    #[serde(default = "f32_form")]
     pub weights: String,
     /// A null keeps the device default.
-    #[serde(deserialize_with = "Option::deserialize")]
+    #[serde(default)]
     pub activations: Option<String>,
+    #[serde(default = "f32_form")]
     pub outputs: String,
     /// The form of kept rows.
+    #[serde(default = "f32_form")]
     pub kept: String,
     /// Weight path patterns and their forms. The last match wins.
+    #[serde(default)]
     pub named: Vec<(String, String)>,
 }
 
@@ -300,6 +310,7 @@ impl Graph {
             Graph::AbsorbedQ(spec) => absorbed_q(spec),
             Graph::PartialQ(spec) => partial_q(spec),
             Graph::QsaAttend(spec) => qsa_attend(spec),
+            Graph::Ragged(spec) => ragged(spec),
             Graph::ConvRows(spec) => conv_rows(spec),
             Graph::ConvWhole(spec) => conv_whole(spec),
             Graph::DflashConv(spec) => dflash_conv(spec),
@@ -395,6 +406,7 @@ impl Graph {
             Graph::AbsorbedQ(spec) => sizeless!(spec, sized, max_rows),
             Graph::PartialQ(spec) => sizeless!(spec, sized, seqs, context),
             Graph::QsaAttend(spec) => sizeless!(spec, sized, seqs, context; max_rows),
+            Graph::Ragged(spec) => sizeless!(spec, sized, seqs, context, max_rows),
             Graph::ConvRows(spec) => sizeless!(spec, sized, max_rows),
             Graph::ConvWhole(spec) => sizeless!(spec, sized, seqs, context),
             Graph::DflashConv(spec) => sizeless!(spec, sized, max_picks; max_rows),

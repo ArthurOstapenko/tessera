@@ -1,39 +1,19 @@
-//! Table-driven selection and GPU parity for the ragged family.
+//! GPU parity for the ragged family. `tests/plans` checks selection.
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_kernels as _;
 mod common;
-use common::{RaggedCase as Case, f32_port, u32_port};
+use common::RaggedCase as Case;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
+use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::Mask::{self, Back, Causal};
-use tessera_graph::{Act, Dim, EntryKind, Graph, Role};
+use tessera_graph::{Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Pins, Plan, Settings, Step, lower};
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, fill, max_abs_diff, weights_with};
-use tessera_trace::Model;
-
-/// Test GPU: CUDA arch and KiB, ROCm arch, or GB10.
-#[derive(Clone, Copy)]
-enum Gpu {
-    Cu(&'static str, usize),
-    Rc(&'static str),
-    Igpu,
-}
-use Gpu::{Cu, Igpu, Rc};
-
-impl Gpu {
-    fn platform(self) -> Platform {
-        match self {
-            Cu(arch, kib) => common::test_platform("cuda", arch, kib << 10),
-            Rc(arch) => common::test_platform("rocm", arch, 64 << 10),
-            Igpu => common::igpu(),
-        }
-    }
-}
 
 /// A test graph and its sizes.
 #[derive(Clone, Copy, Debug)]
@@ -42,8 +22,6 @@ enum G {
     Rag(Case, bool, u64),
     /// Kept KV: seqs, mask, context, rows, width, sinks.
     Kept(u64, Mask, u64, u64, u64, bool),
-    /// Kept KV over `2 * Rows`: seqs, context, rows, width.
-    Twice(u64, u64, u64, u64),
     /// Gated decode: context, heads, KV heads, width, sliced sigmoid.
     Gate(u64, u64, u64, u64, bool),
     /// Picked kept KV: seqs, context, heads, KV heads, width, picks.
@@ -55,64 +33,26 @@ impl G {
         match self {
             G::Rag(c, kept, cap) => common::ragged_graph(c, kept, cap),
             G::Kept(s, m, c, r, d, sunk) => common::kept_graph_seqs(s, m, c, r, d, sunk),
-            G::Twice(s, c, r, d) => common::doubled_kept_graph(s, c, r, d),
-            G::Gate(c, h, kh, w, sliced) => gated_graph(c, h, kh, w, sliced),
+            G::Gate(c, h, kh, w, sliced) => common::gated_graph(c, h, kh, w, sliced),
             G::Pick(s, c, h, kh, d, p) => common::picked_graph(s, c, h, kh, d, p),
         }
     }
     fn seqs(self) -> usize {
         let s = match self {
             G::Rag(c, ..) => c.0,
-            G::Kept(s, ..) | G::Twice(s, ..) | G::Pick(s, ..) => s,
+            G::Kept(s, ..) | G::Pick(s, ..) => s,
             G::Gate(..) => 2,
         };
         s as usize
     }
 }
 
-fn gated_graph(ctx: u64, heads: u64, kv_heads: u64, width: u64, sliced_sig: bool) -> Graph {
-    const DOUBLE_HEAD: DimName = DimName::named("DoubleHead");
-    let mut dims = vec![
-        Dim::fixed(Seqs, 2),
-        Dim::bounded(Context, ctx),
-        Dim::bounded(Rows, 16),
-        Dim::fixed(Heads, heads),
-        Dim::fixed(KvHeads, kv_heads),
-        Dim::fixed(HeadDim, width),
-    ];
-    if sliced_sig {
-        dims.push(Dim::fixed(DOUBLE_HEAD, width * 2));
-    }
-    let m = Model::new(dims);
-    let kv_p = f32_port(&[Seqs, Context, KvHeads, HeadDim]);
-    let g_p = f32_port(&[Rows, Heads, if sliced_sig { DOUBLE_HEAD } else { HeadDim }]);
-    let ports = vec![
-        f32_port(&[Rows, Heads, HeadDim]),
-        kv_p.clone(),
-        kv_p,
-        u32_port(Role::Slots, &[Rows]),
-        u32_port(Role::Positions, &[Rows]),
-        g_p,
-    ];
-    let ins = m.entry_many(EntryKind::Step, &ports);
-    let gate = if sliced_sig {
-        ins[5].slice(2, width, width).act(Act::Sigmoid)
-    } else {
-        ins[5].clone()
-    };
-    let scale = (width as f32).sqrt().recip();
-    let by = [&ins[3], &ins[4]];
-    let out = m.attend_rows(Causal, scale, [&ins[0], &ins[1], &ins[2]], by, None);
-    m.finish([(Role::Logits, &out.mul(&gate))])
-}
-
-/// Device changes: compute, KV form, weight form, paged pool, knobs.
+/// Device changes: compute, KV form, weight form, knobs.
 #[derive(Clone, Copy)]
 struct Mods {
     compute: Option<Compute>,
     kv: Option<&'static dyn Load>,
     all: Option<&'static dyn Load>,
-    paged: bool,
     knobs: &'static [&'static str],
 }
 
@@ -124,9 +64,6 @@ impl Mods {
         if self.kv.is_some() || self.all.is_some() {
             let pins = self.all.map_or_else(Pins::default, Pins::all);
             d = d.pinned(self.kv.map_or(pins.clone(), |form| pins.kept(form)));
-        }
-        if self.paged {
-            d.kept = tessera_lower::kept::named("paged").unwrap();
         }
         common::with_knobs(&d, self.knobs)
     }
@@ -147,12 +84,10 @@ const M0: Mods = Mods {
     compute: None,
     kv: None,
     all: None,
-    paged: false,
     knobs: &[],
 };
 const FP8: Mods = M0.kv(FP8_FORM);
 const TCM: Mods = FP8.compute(Compute::Bf16);
-const EX: Mods = M0.compute(Compute::Exact);
 const BF: Mods = M0.compute(Compute::Bf16);
 
 /// Rule, kernel name, or prefix. `*` is the backend name.
@@ -184,14 +119,10 @@ enum W {
     Lead(K),
     Has(K),
     Lacks(K),
-    /// The first matching step has this entry.
-    Entry(K, &'static str),
     /// Some step has this entry.
     Uses(&'static str),
-    /// The step of this rule has this split count.
-    Splits(&'static str, usize),
 }
-use W::{Entry, Has, Lacks, Lead, Names, Splits, Uses};
+use W::{Has, Lacks, Lead, Names, Uses};
 
 fn check(plan: &Plan, wants: &[W], be: &str, tag: &str) {
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -205,239 +136,16 @@ fn check(plan: &Plan, wants: &[W], be: &str, tag: &str) {
             Lead(k) => hit(k, &plan.steps[0], be),
             Has(k) => find(k).is_some(),
             Lacks(k) => find(k).is_none(),
-            Entry(k, e) => find(k).is_some_and(|s| *s.kernel.entry() == *e),
             Uses(e) => plan.steps.iter().any(|s| *s.kernel.entry() == *e),
-            Splits(r, n) => find(Rule(r)).is_some_and(|s| s.kernel.sizes()[4] == n),
         };
         assert!(ok, "{tag}: {names:?}");
     }
 }
 
-/// Lowers `g` on each GPU and row count, checks `wants`.
-fn check_rows(on: &[Gpu], g: G, m: Mods, at: (u64, &[u64], Option<u64>), wants: &[W], tag: &str) {
-    let (graph, (ctx, counts, seg)) = (g.build(), at);
-    for &gpu in on {
-        let p = gpu.platform();
-        let dev = m.on(Device::guess(&Settings::default()).on(p.clone()));
-        for &r in counts {
-            let mut sizes = vec![(Context, ctx), (Rows, r)];
-            sizes.extend(seg.map(|s| (Segments, s)));
-            let plan = lower(&graph, 0, &sizes, &dev).unwrap();
-            let tag = format!("{} rows={r}: {tag}", p.arch);
-            check(&plan, wants, &p.backend, &tag);
-        }
-    }
-}
-
-/// Rows of `gpus, graph, mods, context, [rows], segments => [wants];`.
-macro_rules! sel {
-    ($($on:expr, $g:expr, $m:expr, $ctx:expr, $n:expr, $seg:expr => $w:expr;)*) => {
-        $(check_rows($on, $g, $m, ($ctx, &$n, $seg), &$w, stringify!($g, $m, $ctx, $seg => $w));)*
-    };
-}
-
-const ALL: &[Gpu] = &[Cu("sm_120", 48), Rc("gfx1151"), Rc("gfx1201")];
-const CU: &[Gpu] = &[Cu("sm_120", 48)];
-const RC: &[Gpu] = &[Rc("gfx1151"), Rc("gfx1201")];
-const R11: &[Gpu] = &[Rc("gfx1151")];
-const IG: &[Gpu] = &[Igpu];
 const LEAD: [W; 1] = [Lead(Pre("*_decode"))];
 const DEC: &str = "cuda_decode_sunk";
-const TC: &str = "cuda_decode_verify_tc";
-const RDEC: &str = "rocm_decode_sunk";
 const FLASH: &str = "flash_sunk_cuda";
-const FB: &str = "flash_sunk_cuda_fallback";
 const ROCM_SUNK: &str = "flash_sunk_rocm";
-
-#[test]
-fn decode_selects() {
-    let c = |ctx, mask, rw, fr| G::Rag(Case(2, ctx, 24, 8, 128, mask, 2, rw, fr), false, 128);
-    let d = |c| G::Rag(c, false, 128);
-    let split = [Names(&["*_decode_split", "*_decode_merge"])];
-    let no_dec = [Lacks(Pre("*_decode"))];
-    let pf = c(2048, Back(1023), 1024, false);
-    sel! {
-        ALL, c(128, Causal, 1024, true), M0, 64, [1], None => [Names(&["*_decode_sunk"])];
-        ALL, c(2048, Back(1023), 1024, true), M0, 1024, [1, 2, 4], None => split;
-        CU, pf, M0, 1024, [65], None => no_dec;
-        RC, pf, M0, 1024, [33], None => no_dec;
-        RC, pf, M0, 512, [16], None => no_dec;
-        CU, pf, M0, 1024, [16, 32, 48, 64], None => LEAD;
-        RC, pf, M0, 1024, [16, 32], None => LEAD;
-        CU, c(8192, Causal, 1024, false), M0, 8192, [64], None => [Lead(Name(FLASH))];
-        CU, c(8192, Causal, 1024, false), M0, 8192, [8], None => LEAD;
-        ALL, c(512, Causal, 128, false), M0, 512, [2], None => LEAD;
-        ALL, d(Case(2, 300, 12, 2, 64, Causal, 1, 0, false)), M0, 300, [2], None => LEAD;
-        ALL, d(Case(2, 300, 8, 2, 256, Back(127), 0, 0, false)), M0, 300, [1], None => LEAD;
-        ALL, d(Case(2, 512, 24, 2, 256, Causal, 0, 0, false)), M0, 512, [8], None => LEAD;
-    }
-    let e = |entry| [Entry(Pre("*_decode"), entry)];
-    for mask in [Back(63), Causal] {
-        let k = G::Kept(2, mask, 512, 16, 128, false);
-        sel! {
-            ALL, k, M0, 512, [1], None => e("rocm_dec_sunk_v2_128_f32");
-            ALL, k, FP8, 512, [1], None => e("rocm_dec_sunk_v2_128_fp8");
-            CU, k, FP8, 512, [8], None => e("rocm_dec_verify_v2_128_fp8");
-            CU, k, TCM, 512, [8], None => e("cuda_dec_verify_tc_v2_128_fp8");
-            CU, k, M0, 512, [8], None => e("rocm_dec_verify_v2_128_f32");
-            RC, k, FP8, 512, [8], None => e("rocm_dec_grp_v2_128_fp8");
-            RC, k, TCM, 512, [8], None => e("rocm_dec_grp_v2_128_fp8");
-            RC, k, M0, 512, [8], None => e("rocm_dec_grp_v2_128_f32");
-            &[Cu("sm_61", 48)], k, TCM, 512, [8], None => e("rocm_dec_verify_v2_128_fp8");
-            &[Cu("sm_70", 48), Cu("sm_75", 48)], k, TCM, 512, [8], None => e("cuda_dec_verify_tc_v2_128_fp8");
-        }
-    }
-    let k = G::Kept(2, Causal, 64, 16, 128, false);
-    sel! {
-        CU, k, EX.kv(FP8_FORM), 64, [2], None => [Uses("rocm_dec_sunk_v2_128_fp8")];
-        CU, k, EX.kv(FP8_FORM), 64, [8], None => [Uses("rocm_dec_verify_v2_128_fp8")];
-    }
-    // Gated split-K decode fuses gate slice, sigmoid and mul.
-    let fused = [
-        Has(Name("*_decode_split")),
-        Has(Name("*_decode_merge")),
-        Lacks(Name("map")),
-    ];
-    for sliced in [true, false] {
-        sel! {
-            ALL, G::Gate(1024, 16, 2, 256, sliced), M0, 1024, [1], None => fused;
-            ALL, G::Gate(1024, 16, 2, 256, sliced), M0, 64, [1], None => [Has(Name("*_decode_sunk"))];
-        }
-    }
-}
-
-#[test]
-fn sunk_selects() {
-    let s = |c, h, kh, w, m, rw, fr| G::Rag(Case(2, c, h, kh, w, m, 2, rw, fr), false, 512);
-    let fused = s(512, 24, 8, 128, Back(1023), 1024, true);
-    let one = [Names(&[ROCM_SUNK])];
-    let (g128, g256) = (
-        G::Kept(2, Back(127), 256, 256, 128, true),
-        G::Kept(2, Causal, 256, 256, 256, true),
-    );
-    let (s120, s80, s89, s90) = (
-        &[Cu("sm_120", 96)],
-        &[Cu("sm_80", 96)],
-        &[Cu("sm_89", 96)],
-        &[Cu("sm_90", 96)],
-    );
-    let e = |rule, entry| [Entry(Rule(rule), entry)];
-    sel! {
-        R11, fused, M0, 512, [16, 64, 384], None => [one[0], Entry(Name(ROCM_SUNK), "rocm_flash_sunk_v2_128_f32_rel")];
-        R11, s(128, 12, 4, 64, Back(31), 64, false), M0, 128, [36], None => one;
-        R11, s(64, 8, 2, 128, Causal, 0, false), M0, 64, [20], None => one;
-        R11, s(256, 24, 2, 256, Causal, 0, false), M0, 256, [64], None => one;
-        R11, g128, FP8, 256, [128], None => e(ROCM_SUNK, "rocm_flash_sunk_v2_128_fp8");
-        R11, fused, M0, 512, [4], None => [Lacks(Name(ROCM_SUNK))];
-        s120, g128, EX.kv(F32_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_f32");
-        s120, g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_bf16");
-        s120, g128, EX.kv(FP8_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_fp8");
-        s120, g128, EX.kv(NVFP4_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_nvfp4");
-        s80, g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_bf16");
-        s120, g256, BF.kv(F32_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_256_f32");
-        s120, g256, BF.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_256_bf16");
-        s120, g256, BF.kv(FP8_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_256_fp8");
-        s120, g256, BF.kv(NVFP4_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_256_nvfp4");
-        s80, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_v2_256_fp8_bf16");
-        s89, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_v2_256_fp8_bf16");
-        s90, g256, BF.kv(FP8_FORM), 256, [128], None => e(FB, "cuda_flash_sunk_v2_256_fp8_bf16");
-        // sm_61 lacks FP16 MMA tiles while sm_70 and sm_75 select.
-        &[Cu("sm_61", 96)], g128, EX.kv(BF16_FORM), 256, [128], None => [Lacks(Rule(FLASH))];
-        &[Cu("sm_70", 96), Cu("sm_75", 96)], g128, EX.kv(BF16_FORM), 256, [128], None => e(FLASH, "cuda_flash_sunk_v2_128_bf16");
-    }
-    // D=256 CUDA falls back under Compute::Exact.
-    for form in [F32_FORM, BF16_FORM, FP8_FORM] {
-        sel! { s120, g256, EX.kv(form), 256, [128], None => [Lacks(Name(FLASH))]; }
-    }
-}
-
-#[test]
-fn slot_selects() {
-    let g = G::Kept(64, Causal, 8192, 64, 128, false);
-    let (dec, flash) = ([Has(Rule(DEC))], [Has(Rule(FLASH))]);
-    let long = G::Kept(64, Causal, 65_536, 64, 128, false);
-    sel! {
-        // Single-row slots keep Path::Single past 4096 keys.
-        IG, g, M0, 4096, [8], Some(8) => [Entry(Rule(DEC), "rocm_dec_sunk_v2_128_f32")];
-        IG, g, M0, 8192, [64], Some(64) => [Splits(DEC, 8)];
-        IG, g, M0, 8192, [64], Some(32) => flash;
-        IG, g, M0.knobs(&["cuda_decode_sunk:slot_rows=2"]), 8192, [64], Some(32) => dec;
-        // Paged pools and tensor-core verify shapes keep flash.
-        IG, g, Mods { paged: true, ..M0 }, 8192, [64], Some(64) => flash;
-        IG, g, FP8, 8192, [64], Some(64) => flash;
-        // Exact D=256 keeps listed attention.
-        IG, G::Kept(64, Causal, 8192, 64, 256, false), M0, 8192, [64], Some(64) => [Lacks(Rule(DEC)), Has(Pre("listed"))];
-        // 32 splits of 1024 keys reach 32768 keys.
-        IG, long, M0, 32_768, [64], Some(64) => [Splits(DEC, 32)];
-        IG, long, M0, 65_536, [64], Some(64) => [Lacks(Rule(DEC)), flash[0]];
-        // Tensor-core verify keeps its own split count.
-        IG, G::Kept(64, Causal, 32_768, 32, 128, false), TCM, 32_768, [32], Some(32) => [Splits(TC, 3)];
-    }
-}
-
-#[test]
-fn knob_selects() {
-    assert!(tessera_lower::knob_faults().is_empty());
-    let g = G::Kept(64, Causal, 32_768, 64, 128, false);
-    let (dec, flash, tc) = ([Has(Rule(DEC))], [Has(Rule(FLASH))], [Has(Rule(TC))]);
-    let (rc, no_rc, no_dec) = ([Has(Rule(RDEC))], [Lacks(Rule(RDEC))], [Lacks(Rule(DEC))]);
-    let (one, all) = (Some(1), Some(64));
-    let sk = M0.knobs(&["cuda_decode_sunk:split_keys=512"]);
-    // max_rows, long_keys, grp_max_rows and long_verify_seen move the handoff.
-    sel! {
-        IG, g, M0, 8192, [20], one => flash;
-        IG, g, M0.knobs(&["cuda_decode_sunk:max_rows=24"]), 8192, [20], one => dec;
-        IG, g, M0, 8192, [12], one => dec;
-        IG, g, M0.knobs(&["cuda_decode_sunk:max_rows=8"]), 8192, [12], one => flash;
-        IG, g, M0, 2048, [20], one => dec;
-        IG, g, M0.knobs(&["cuda_decode_sunk:long_keys=0"]), 2048, [20], one => flash;
-        IG, g, TCM, 8192, [40], one => flash;
-        IG, g, TCM.knobs(&["cuda_decode_sunk:grp_max_rows=48"]), 8192, [40], one => tc;
-        IG, g, TCM, 8192, [20], one => tc;
-        IG, g, TCM.knobs(&["cuda_decode_sunk:grp_max_rows=16"]), 8192, [20], one => flash;
-        IG, g, TCM.knobs(&["cuda_decode_sunk:long_verify_seen=8192"]), 8192, [20], one => flash;
-        // split_keys scales slot-decode split count and max supported keys.
-        IG, g, M0, 8192, [64], all => [Splits(DEC, 8)];
-        IG, g, sk, 8192, [64], all => [Splits(DEC, 16)];
-        IG, g, M0, 20_480, [64], all => dec;
-        IG, g, sk, 20_480, [64], all => flash;
-    }
-    let gr = G::Kept(2, Causal, 2048, 64, 128, false);
-    sel! {
-        R11, gr, M0, 256, [20], one => no_rc;
-        R11, gr, M0.knobs(&["rocm_decode_sunk:max_rows=24"]), 256, [20], one => rc;
-        R11, gr, M0.knobs(&["rocm_decode_sunk:long_verify_seen=128"]), 256, [20], one => rc;
-        R11, gr, M0, 1024, [40], one => no_rc;
-        R11, gr, M0.knobs(&["rocm_decode_sunk:grp_max_rows=48"]), 1024, [40], one => rc;
-        R11, gr, M0, 1024, [20], one => rc;
-        R11, gr, M0.knobs(&["rocm_decode_sunk:long_verify_seen=2048"]), 1024, [20], one => no_rc;
-    }
-    // Plan Rows=10 drives rows= and chip= on 20 rows.
-    let g2 = G::Twice(2, 8192, 64, 128);
-    let k = |s| M0.knobs(s);
-    sel! {
-        IG, g2, k(&["cuda_decode_sunk:max_rows=24,rows=10..10,chip=sm_121"]), 8192, [10], one => dec;
-        IG, g2, k(&["cuda_decode_sunk:max_rows=24,rows=20..20,chip=sm_121"]), 8192, [10], one => no_dec;
-        IG, g2, k(&["cuda_decode_sunk:max_rows=24,rows=10..10,chip=sm_89"]), 8192, [10], one => no_dec;
-        IG, g2, k(&["cuda_decode_sunk:max_rows=24,rows=10..10", "cuda_decode_sunk:splits=3,rows=10..10"]),
-            8192, [10], one => [Splits(DEC, 3)];
-        R11, g2, k(&["rocm_decode_sunk:max_rows=24,rows=10..10,chip=gfx1151"]), 256, [10], one => rc;
-        R11, g2, k(&["rocm_decode_sunk:max_rows=24,rows=20..20,chip=gfx1151"]), 256, [10], one => no_rc;
-    }
-}
-
-#[test]
-fn picked_selects() {
-    let g = G::Pick(2, 8192, 16, 2, 256, 2048);
-    let picked = [Has(Rule(DEC)), Lacks(Rule("listed_attend"))];
-    sel! {
-        CU, g, M0.kv(F32_FORM), 4096, [1, 4], None => picked;
-        CU, g, M0.kv(BF16_FORM), 4096, [1], None => picked;
-        CU, g, FP8, 4096, [1], None => picked;
-        CU, g, M0, 1024, [8], None => [Has(Rule(DEC))];
-        CU, g, M0.knobs(&["cuda_decode_sunk:max_rows=4"]), 1024, [8], None => [Lacks(Rule(DEC))];
-    }
-}
 
 /// Slot and position of each row at a step.
 #[derive(Clone, Copy)]
@@ -754,7 +462,7 @@ fn packed_prefill() {
     let g = tessera_testkit::graphs::with_bf16_x(raw);
     let pins = Pins::default().kept(NVFP4_FORM).outputs(BF16_FORM);
     let d = Device::default()
-        .on(Igpu.platform())
+        .on(common::igpu())
         .with_compute(Compute::Bf16)
         .pinned(pins);
     let plan = lower(&g, 0, &[(Context, 256), (Rows, 128)], &d).unwrap();

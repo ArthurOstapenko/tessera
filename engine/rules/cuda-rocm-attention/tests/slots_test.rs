@@ -24,11 +24,6 @@ fn step<'a>(p: &'a Plan, rule: &str) -> Option<&'a Step> {
     p.steps.iter().find(|s| s.rule == rule)
 }
 
-/// Splits of the decode step `rule` chose.
-fn splits(p: &Plan, rule: &str) -> usize {
-    step(p, rule).unwrap().kernel.sizes()[4]
-}
-
 #[test]
 fn cuda_slot_io() {
     // One row per slot past 4096 keys keeps BF16-I/O flash.
@@ -215,117 +210,9 @@ fn cuda_mixed_spread_parity() {
     }
 }
 
-fn check_dec_bound(
-    t: &common::KnobTarget<'_>,
-    merge: &str,
-    spec: &str,
-    pfx: &str,
-    oth: Option<&str>,
-) {
-    t.check_prefix(&[spec], pfx, true);
-    let (p0, p1) = (t.plan(&[]), t.plan(&[spec]));
-    let m0 = common::rule_step(&p0, t.rule, Some(merge));
-    let m1 = common::rule_step(&p1, t.rule, Some(merge));
-    assert!(!common::fixed_src(m1.kernel.source(), t.be).starts_with(pfx));
-    assert_eq!(m0.kernel.load_key(), m1.kernel.load_key());
-    if let Some(o) = oth {
-        t.check_prefix(&[o], pfx, false);
-    }
-}
-
 #[test]
-fn decode_bounds_knobs() {
+fn decode_bounds() {
     let src = include_str!("../src/decode.cu");
     assert_eq!(bare_bounds(src, Backend::Cuda), 0);
     assert_eq!(bare_bounds(src, Backend::Rocm), 0);
-    let dev = Device::guess(&Settings::default()).on(common::igpu());
-    let (cu, tc) = ("cuda_decode_sunk", "cuda_decode_verify_tc");
-    let rc = "rocm_decode_sunk";
-    let bad = "cuda_decode_sunk:min_blocks=0 cuda_decode_sunk:min_blocks=5 \
-        cuda_decode_sunk:tc_min_blocks=0 cuda_decode_sunk:tc_min_blocks=5 \
-        cuda_decode_sunk:long_verify_seen=63 cuda_decode_sunk:long_verify_seen=8193 \
-        rocm_decode_sunk:waves_per_eu=0 rocm_decode_sunk:waves_per_eu=4 \
-        rocm_decode_sunk:long_verify_seen=63 rocm_decode_sunk:long_verify_seen=8193";
-    common::assert_bad_knobs(&dev, &bad.split_whitespace().collect::<Vec<_>>());
-    let g = common::kept_graph_seqs(64, Mask::Causal, 32_768, 64, 128, false);
-    let sz_cu = [(Context, 8192), (Rows, 8), (Segments, 1)];
-    let sz_tc = [(Context, 8192), (Rows, 20), (Segments, 1)];
-    let kt =
-        |g, sizes, base, be, rule, nm| common::KnobTarget::new(g, sizes, base, be, rule, Some(nm));
-    let mb2 = "cuda_decode_sunk:min_blocks=2";
-    let tmb2 = "cuda_decode_sunk:tc_min_blocks=2";
-    let t_cu = kt(&g, &sz_cu, &dev, Backend::Cuda, cu, "cuda_decode_split");
-    let p_cu = "#define DEC_CUDA_MIN_BLOCKS 2\n";
-    check_dec_bound(&t_cu, "cuda_decode_merge", mb2, p_cu, Some(tmb2));
-    let dev_tc = dev
-        .clone()
-        .pinned(Pins::default().kept(FP8_FORM))
-        .with_compute(Compute::Bf16);
-    let tc_sm121 = kt(&g, &sz_tc, &dev_tc, Backend::Cuda, tc, "cuda_decode_split").plan(&[]);
-    let tc_src = common::fixed_src(
-        common::rule_step(&tc_sm121, tc, Some("cuda_decode_split"))
-            .kernel
-            .source(),
-        Backend::Cuda,
-    );
-    assert!(tc_src.contains("DEC_TC_MIN_BLOCKS 2\n") && tc_src.contains("DEC_TC_KV_L1 1\n"));
-    let mut p89 = common::igpu();
-    p89.arch = "sm_89".into();
-    let dev_tc89 = Device::guess(&Settings::default())
-        .on(p89)
-        .pinned(Pins::default().kept(FP8_FORM))
-        .with_compute(Compute::Bf16);
-    let t_tc = kt(
-        &g,
-        &sz_tc,
-        &dev_tc89,
-        Backend::Cuda,
-        tc,
-        "cuda_decode_split",
-    );
-    let p_tc = "#define DEC_TC_MIN_BLOCKS 2\n";
-    check_dec_bound(&t_tc, "cuda_decode_merge", tmb2, p_tc, Some(mb2));
-    let mk_rc = |a| Device::guess(&Settings::default()).on(common::test_platform("rocm", a, 65536));
-    let (rocm, rocm12) = (mk_rc("gfx1151"), mk_rc("gfx1201"));
-    let gr = common::kept_graph_seqs(2, Mask::Causal, 2048, 64, 128, false);
-    let sz_rc = [(Context, 2048), (Rows, 4), (Segments, 1)];
-    let t_rc = kt(&gr, &sz_rc, &rocm, Backend::Rocm, rc, "rocm_decode_split");
-    let w3 = "rocm_decode_sunk:waves_per_eu=3";
-    let p_rc = "#define DEC_ROCM_WAVES 3\n";
-    check_dec_bound(&t_rc, "rocm_decode_merge", w3, p_rc, None);
-    // gfx1201 caps waves_per_eu=3 to 2 to stay within occupancy.
-    let t12 = kt(&gr, &sz_rc, &rocm12, Backend::Rocm, rc, "rocm_decode_split");
-    let p2 = t12.plan(&["rocm_decode_sunk:waves_per_eu=2"]);
-    let p3 = t12.plan(&[w3]);
-    let s2 = common::rule_step(&p2, rc, t12.name);
-    let s3 = common::rule_step(&p3, rc, t12.name);
-    let s3_src = common::fixed_src(s3.kernel.source(), Backend::Rocm);
-    assert!(s3_src.starts_with("#define DEC_ROCM_WAVES 2\n"));
-    assert_eq!(s2.kernel.load_key(), s3.kernel.load_key());
-    let (p11, p12) = (plan(&gr, 2048, 1, 1, &rocm), plan(&gr, 2048, 1, 1, &rocm12));
-    assert_eq!((splits(&p11, rc), splits(&p12, rc)), (8, 16));
-    let k11 = step(&p11, rc).unwrap().kernel.source();
-    assert!(common::fixed_src(k11, Backend::Rocm).contains("DEC_SUNK_GC 8\n"));
-    // Plan Rows=4 drives rows= and chip= scoping on 2*Rows graph.
-    let g2 = common::doubled_kept_graph(2, 8192, 64, 128);
-    let sz2 = [(Context, 8192), (Rows, 4), (Segments, 1)];
-    kt(&g2, &sz2, &dev, Backend::Cuda, cu, "cuda_decode_split").check_scoped(
-        mb2,
-        p_cu,
-        &[
-            ("rows=4..4,chip=sm_121", true),
-            ("rows=8..8,chip=sm_121", false),
-            ("rows=4..4,chip=sm_89", false),
-        ],
-    );
-    let sz2_rc = [(Context, 2048), (Rows, 4), (Segments, 1)];
-    kt(&g2, &sz2_rc, &rocm, Backend::Rocm, rc, "rocm_decode_split").check_scoped(
-        w3,
-        p_rc,
-        &[
-            ("rows=4..4,chip=gfx1151", true),
-            ("rows=8..8,chip=gfx1151", false),
-            ("rows=4..4,chip=sm_89", false),
-        ],
-    );
 }
