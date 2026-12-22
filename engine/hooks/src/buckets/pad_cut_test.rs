@@ -1,4 +1,6 @@
-use super::{EXACT_TAIL_SPLIT, pad_cut, prefill_len, split_len};
+use super::{pad_cut, prefill_len, split_len};
+use crate::EXACT_TAIL_SPLIT;
+
 #[test]
 fn pad_cut_launches() {
     let t = "2048 2048;2049 2048;2100 2048;2560 2048;2561 2561;3072 3072;3073 3072;3584 3072;3585 3585;4096 4096;5120 4096;5121 5121;6144 6144";
