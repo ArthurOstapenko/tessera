@@ -1,7 +1,12 @@
-//! CUDA listed GQA-256 rules and D=512 GQA decode and prefill.
+//! CUDA GQA-256, D=512 GQA, shared ReLU^2 and small matmul rules.
 
+mod bf16_n256;
+#[cfg(test)]
+mod bounds_test;
 mod flash512;
 mod gqa512;
+mod mxfp8_gemv;
+mod mxint8_soa;
 mod share;
 mod shared_relu2;
 

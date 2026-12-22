@@ -118,10 +118,7 @@ fn mxfp8_decode_keeps_rules() {
         "cuda_gemv_mxfp8_narrow"
     );
     assert!(no_d(&rf(&dev, 1, 256, 8192, Epi::Plain)));
-    assert_eq!(
-        nm(&rf(&dev, 1, 8192, 8192, Epi::Relu2)),
-        "fast_gemv_mxfp8_relu2"
-    );
+    assert!(no_d(&rf(&dev, 1, 8192, 8192, Epi::Relu2)));
     assert!(no_d(&rf(&dev, 256, 2048, 8192, Epi::Plain)));
     let sm120 = cuda_sized("sm_120", "NVIDIA RTX 5090", 170, 1792e9, Some(true));
     let (mut dk1, mut dk4, mut dn) = (mxfp8_dev(&sm120, false, "mxfp8"), dev.clone(), dev.clone());

@@ -1,7 +1,8 @@
 //! Narrow-N 128x256x32 streaming-X BF16 prefill matmul rule.
 
-use crate::mxfp8_prefill::{
-    epi_supported, mm_prefill_launches, pick_split_k, prefill_base_load, split_red_draft,
+use tessera_cuda_linear::mxfp8_prefill::{
+    bf16_n256_source_with, epi_supported, mm_prefill_launches, pick_split_k, prefill_base_load,
+    split_red_draft,
 };
 use tessera_device::epilogue::EPI_SIGMOID;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
@@ -12,7 +13,6 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{Compute, Draft, Kernel, Load, Needs, Read, Shape, T, Tree, load_key};
 
-pub(crate) const SRC: &str = include_str!("bf16_n256.cu");
 const SMEM_BYTES: usize = 73_728;
 const SMEM_2STAGE_BF16: usize = 49_152;
 const SMEM_2STAGE_MX8: usize = 43_008;
@@ -24,16 +24,7 @@ pub(crate) const TARGET_GROUPS: usize = 48;
 pub(crate) const MAX_M: usize = (u32::MAX as usize) - 128;
 pub(crate) const MAX_K: usize = (u32::MAX as usize) - 64;
 
-tessera_device::device_module!(
-    pub(crate) bf16_n256_source,
-    pub(crate) bf16_n256_source_with = Cuda(
-        "bf16_n256.kernel",
-        SRC,
-        crate::PREFILL_UTIL
-    )
-);
-
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_mm_bf16_n256" as Bf16N256Tune;
     evict, knob 0..=1, unset;
     min_rows = MIN_ROWS, knob 16..=4096;

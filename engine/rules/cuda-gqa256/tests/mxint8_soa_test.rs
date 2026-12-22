@@ -1,20 +1,20 @@
 //! CPU lowering, PTX PDL ordering, and CUDA parity for `cuda_mxint8_soa`.
 
-mod common;
-
-use common::{Epi, lin_graph};
 use std::path::Path;
 use std::slice::from_ref;
-use tessera_cuda_linear as _;
+use tessera_cuda_gqa256 as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, E8M0, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Shape, lower};
 use tessera_rule_cases::testing::cuda::{
     assert_close, cuda_gb10, cuda_settings, gpu_out, ref_out, step_entry, step_text,
 };
+use tessera_rule_cases::testing::linear::{Epi, lin_graph};
 use tessera_rule_cases::testing::{logits, picked::act_in};
 use tessera_testkit::{Noise, Scratch, run};
 use tessera_trace::{EntryKind, Linear, Model, Role};

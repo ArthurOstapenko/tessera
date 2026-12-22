@@ -9,7 +9,6 @@ pub use prep::fused_prep_mm;
 #[cfg(test)]
 pub(crate) use multi::check_multi_bounds;
 
-use crate::bf16_n256;
 use tessera_cuda_kernels::hc_norm_fold;
 use tessera_device::epilogue::{
     self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2,
@@ -74,7 +73,8 @@ fn pick_sk(m: usize, n: usize, k: usize, min_groups: usize, target: usize) -> us
     pick_split_k(base, min_groups, target, k / 128, 4, 8, m, n)
 }
 
-pub(crate) fn mm_prefill_launches(
+/// Prefill matmul launches: `x`, `w`, epilogue reads, `y`.
+pub fn mm_prefill_launches(
     step: &Step,
     shape: Shape,
     m: usize,
@@ -144,7 +144,7 @@ fn split_red_source(r: &CudaSplitReduce) -> Source {
         EPI_SIGMOID => "cuda_bf16_red_sig",
         _ => "cuda_bf16_red_epi",
     };
-    bf16_n256::bf16_n256_source_with(entry, defs)
+    bf16_n256_source_with(entry, defs)
 }
 
 fn split_red_launches(r: &CudaSplitReduce, step: &Step) -> Vec<Launch> {
@@ -238,6 +238,14 @@ const fn smem_256(k: usize) -> usize {
 pub(crate) const MAX_M: usize = (u32::MAX as usize) - 256;
 pub(crate) const MAX_N: usize = (u32::MAX as usize) - 128;
 pub(crate) const MAX_K: usize = ((u32::MAX as usize / 33) * 32) & !255;
+
+/// The BF16 N=256 matmul and split-K reduce kernel text.
+pub(crate) const BF16_N256_SRC: &str = include_str!("../bf16_n256.cu");
+
+tessera_device::device_module!(
+    bf16_n256_source,
+    pub bf16_n256_source_with = Cuda("bf16_n256.kernel", BF16_N256_SRC, crate::PREFILL_UTIL)
+);
 
 tessera_device::device_module!(
     pub(crate) mxfp8_prefill_source,
@@ -661,7 +669,8 @@ fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
     }
 }
 
-pub(crate) fn prefill_base_load(
+/// Prefill matmul load over `groups` groups of `group` threads.
+pub fn prefill_base_load(
     groups: usize,
     group: usize,
     reads: Vec<f64>,

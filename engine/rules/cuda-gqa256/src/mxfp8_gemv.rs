@@ -1,8 +1,8 @@
 //! ReLU^2-fused MXFP8 decode GEMV rule.
 
-use crate::plain_bf16;
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
-use tessera_graph::{Act, Op, Order, Stage};
+use tessera_cuda_linear::{LINEAR_UTIL, match_clamped_relu2};
+use tessera_device::{Backend, cuda_rule, form_bf16 as plain_bf16, io_defs, needs};
+use tessera_graph::{Op, Order};
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -35,10 +35,10 @@ pub(crate) fn check_bounds(n: usize, k: usize) -> Option<()> {
 
 tessera_device::device_module!(
     mxfp8_gemv_source,
-    mxfp8_gemv_source_with = Cuda("mxfp8_gemv.kernel", MXFP8_GEMV, crate::LINEAR_UTIL)
+    mxfp8_gemv_source_with = Cuda("mxfp8_gemv.kernel", MXFP8_GEMV, LINEAR_UTIL)
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_gemv_mxfp8_relu2" as Relu2Tune;
     min_blocks, knob 1..=16, unset;
     load_hint, knob 0..=2, unset;
@@ -135,31 +135,6 @@ fn relu2_load(k: &Mxfp8GemvRelu2, _: usize) -> Option<Load> {
 
 fn relu2_launches(k: &Mxfp8GemvRelu2, step: &Step) -> Vec<Launch> {
     vec![Launch::plain(step, &[k.n, k.k], k.shape().expect("a grid"))]
-}
-
-/// Matches `ReLU^2` or `ReLU(cap * tanh(x / cap))^2` over an unshared matmul.
-pub fn match_clamped_relu2(tree: &Tree, at: T) -> Option<(T, bool, u32)> {
-    let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Mul) || node.args.len() != 2 || node.args[0] != node.args[1]
-    {
-        return None;
-    }
-    let relu = node.args[0];
-    let rnode = tree.node(relu);
-    if !tree.joins_square(relu) || rnode.term != Term::Stage(Stage::Act(Act::Relu)) {
-        return None;
-    }
-    let relu_bf16 = plain_bf16(rnode.form)?;
-    let &src = rnode.args.first()?;
-    let (mat, clamp_bits) = match tessera_lower::sites::Coded::softcap(tree, src) {
-        Some((x, cap)) => (x, cap.to_bits()),
-        None => (src, 0),
-    };
-    if tree.root(mat) || tree.node(mat).term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let mat_bf16 = plain_bf16(tree.node(mat).form)?;
-    Some((mat, mat_bf16 || relu_bf16, clamp_bits))
 }
 
 /// Matches plain `ReLU^2` over an unshared matmul, returning `(mat, mid_bf16)`.

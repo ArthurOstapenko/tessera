@@ -2992,6 +2992,7 @@ dependencies = [
  "tessera-cuda-rocm-qsa",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
+ "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-graph-passes",
@@ -4389,6 +4390,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]

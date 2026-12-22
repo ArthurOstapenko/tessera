@@ -1,15 +1,15 @@
 //! Lowering, guard, and CUDA parity tests for `cuda_mm_bf16_n256`.
 
-mod common;
-
-use common::*;
-use tessera_cuda_linear as _;
+use tessera_cuda_gqa256 as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Graph};
 use tessera_interp::Tensor;
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
+use tessera_rule_cases::testing::linear::*;
 use tessera_rule_cases::testing::{cuda::*, names, picked::act_in};
 use tessera_testkit::Noise;
 
