@@ -23,7 +23,6 @@ TESSERA_FN float route_lane(float v, u32 lane) {
 
 TESSERA_FN float route_neg_inf() { return __uint_as_float(0xff800000u); }
 TESSERA_FN float route_pos_inf() { return __uint_as_float(0x7f800000u); }
-TESSERA_FN float route_nan() { return __uint_as_float(0x7fc00000u); }
 
 TESSERA_FN float route_bias_at(const u8* bias, u32 idx, u32 bias_bf16) {
     return (bias_bf16 != 0u) ? prim::from_bf16(reinterpret_cast<const u16*>(bias)[idx])
@@ -100,7 +99,7 @@ TESSERA_FN void route_emit_poison(
     u32 out_bf16) {
     if (lane < k) {
         if (write_ids != 0u) out_ids[out_base + lane] = whole;
-        route_store_gate(out_gates, out_base + lane, route_nan(), out_bf16);
+        route_store_gate(out_gates, out_base + lane, 0.0f, out_bf16);
     }
 }
 
@@ -733,7 +732,7 @@ extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void N
         if (route_mode == 3u) for (u32 w = 0u; w < ROUTE_WIDE_WARPS; w++) poison |= (sm.st.nan[w] != 0u); \
         float sum = 0.0f;                                                                       \
         if (poison) {                                                                           \
-            for (u32 p = 0u; p < k; p++) { sm.st.pick[p] = width; sm.st.sc[p] = route_nan(); }  \
+            for (u32 p = 0u; p < k; p++) { sm.st.pick[p] = width; sm.st.sc[p] = 0.0f; }  \
             sum = 1.0f;                                                                         \
         } else if (route_mode >= 2u) {                                                          \
             float mx = neg_inf;                                                                 \
