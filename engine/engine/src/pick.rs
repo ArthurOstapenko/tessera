@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use tessera_engine_hooks::{Pick, TapCb, TapsBuf, VerifyOut, pad_candidates};
 use tessera_graph::DimName::{Candidates, EditWords};
-use tessera_graph::{DimName, Graph, Role};
+use tessera_graph::{DimExpr, DimName, Graph, Op, Role, Select, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{PEEK, Slot, Wants};
 
@@ -27,6 +27,79 @@ fn selected<'a, T: Clone>(all: &'a [T], idx: Option<&[usize]>) -> Cow<'a, [T]> {
         Some(ids) => Cow::Owned(ids.iter().map(|&i| all[i].clone()).collect()),
         None => Cow::Borrowed(all),
     }
+}
+
+/// Static width of `entry`'s unique `Tokens` top-1 input, if provable.
+pub(crate) fn token_width(g: &Graph, entry: usize) -> Option<usize> {
+    let mut outs = g.entries[entry]
+        .outputs
+        .iter()
+        .filter(|o| o.role == Role::Tokens);
+    let (Some(out), None) = (outs.next(), outs.next()) else {
+        return None;
+    };
+    let mut at = out.node;
+    while let Op::View(View::Reshape(_)) = g.node(at).op {
+        at = *g.node(at).args.first()?;
+    }
+    let top = g.node(at);
+    let Op::Select(Select::TopK { k }) = &top.op else {
+        return None;
+    };
+    (*k == DimExpr::Const(1) && top.args.len() == 1)
+        .then(|| g.node(top.args[0]).ty.shape.0.last())
+        .flatten()?
+        .value(&g.dims, &|_| None)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+}
+
+/// Whether `edits` stay finite and sign-preserving on the device head.
+pub(crate) fn safe_edits(edits: &[Edit]) -> bool {
+    let ok = |e: &Edit| e.add.abs() <= 1e12 && (1e-6..=1e6).contains(&e.rep);
+    edits.iter().all(ok) && guide::merged(edits.to_vec()).iter().all(ok)
+}
+
+/// Whether `bits` permits at least one in-vocabulary token.
+pub(crate) fn has_allowed_bit(bits: &[u32], vocab: usize) -> bool {
+    let (full, rem) = ((vocab / 32).min(bits.len()), vocab % 32);
+    let mask = (1u32 << rem) - 1;
+    bits[..full].iter().any(|&w| w != 0)
+        || (rem > 0 && bits.get(full).is_some_and(|&w| w & mask != 0))
+}
+
+/// Whether `bits` permits every in-vocabulary token `0..vocab`.
+fn all_bits_allowed(bits: &[u32], vocab: usize) -> bool {
+    let (full, rem, mask) = (vocab / 32, vocab % 32, (1u32 << (vocab % 32)) - 1);
+    bits.len() >= full
+        && bits[..full].iter().all(|&w| w == u32::MAX)
+        && (rem == 0 || bits.get(full).is_some_and(|&w| w & mask == mask))
+}
+
+/// Whether `v` is an exact finite F32 top-1 witness.
+fn exact_top(slot: Slot, v: f32) -> bool {
+    slot.form.name() == F32_FORM.name() && v.is_finite()
+}
+
+/// Lowest-index finite argmax inside `allow`, if any.
+fn finite_allowed_argmax(row: &[f32], allow: Option<&Allowed>) -> Option<u32> {
+    row.iter()
+        .enumerate()
+        .filter(|&(i, v)| v.is_finite() && allow.is_none_or(|a| a.allows(i as u32)))
+        .fold(None, |b: Option<(u32, f32)>, (i, &v)| {
+            b.is_none_or(|(_, bv)| v > bv)
+                .then_some((i as u32, v))
+                .or(b)
+        })
+        .map(|(id, _)| id)
+}
+
+/// Applies optional merged `edits` and returns finite-only argmax.
+fn host_argmax_row(row: &mut [f32], allow: Option<&Allowed>, edits: Option<&[Edit]>) -> u32 {
+    if let Some(ed) = edits {
+        guide::edit(row, &guide::merged(ed.to_vec()));
+    }
+    crate::sample::argmax(row, allow)
 }
 
 impl Engine {
@@ -124,11 +197,16 @@ impl Engine {
         Ok(wide && raw && Wants::top_of_logits(graph, full) && runner.replan(plan).is_ok())
     }
 
-    /// The place of `role` among the entry's `roles` outputs.
-    fn output(&self, roles: &[Role], role: Role) -> Option<usize> {
-        let outs = self.graph.entries[self.full].outputs.iter();
+    /// The place of `role` among `entry`'s `roles` outputs.
+    fn output_at(&self, entry: usize, roles: &[Role], role: Role) -> Option<usize> {
+        let outs = self.graph.entries[entry].outputs.iter();
         outs.filter(|o| roles.contains(&o.role))
             .position(|o| o.role == role)
+    }
+
+    /// The place of `role` among the full entry's `roles` outputs.
+    fn output(&self, roles: &[Role], role: Role) -> Option<usize> {
+        self.output_at(self.full, roles, role)
     }
 
     /// Elements `at` of `slot`, alone if they decode alone.
@@ -178,37 +256,259 @@ impl Engine {
         })
     }
 
+    /// Proven token head width from `Tokens` top-1 input or `Logits`.
+    pub(crate) fn mask_vocab(&self) -> Option<usize> {
+        token_width(&self.graph, self.full).or(self.vocab)
+    }
+
+    /// Whether `edits` fit the device head and stay numerically safe.
+    pub(crate) fn edits_for_device(&self, edits: &[Edit]) -> bool {
+        self.edits_fit(edits.len()) && safe_edits(edits)
+    }
+
+    /// Runs `entry` for `Tokens` and `Logits`, returning ids and slot.
+    fn run_top_and_logits(
+        &mut self,
+        entry: usize,
+        chunk: &[Row],
+        local: &[u32],
+        head: Head,
+    ) -> Result<(Vec<u32>, Slot), Error> {
+        let roles = [Role::Tokens, Role::Logits];
+        let ids_at = self.output_at(entry, &roles, Role::Tokens);
+        let logits_at = self.output_at(entry, &roles, Role::Logits);
+        let (ids_at, logits_at) = (ids_at.ok_or(Error::Rows)?, logits_at.ok_or(Error::Scores)?);
+        let wants = Wants::roles(&self.graph, entry, &roles);
+        let outputs = self.run(chunk, local, head, wants)?;
+        let mut ids = self.runner.ids(outputs[ids_at])?;
+        if ids.len() < local.len() {
+            return Err(Error::Rows);
+        }
+        ids.truncate(local.len());
+        Ok((ids, outputs[logits_at]))
+    }
+
+    /// Whether this engine can safely re-run a chunk unmasked.
+    fn can_relaunch(&self) -> bool {
+        !self.stateful && self.bounded.is_none()
+    }
+
+    /// Recomputes only `bad` pick indices from unmasked logits.
+    pub(crate) fn recover_unmasked(
+        &mut self,
+        (chunk, local): (&[Row], &[u32]),
+        bad: &[usize],
+        ids: &mut [u32],
+        vocab: usize,
+        (allowed, edits): (Option<&[Allowed]>, Option<&[&[Edit]]>),
+    ) -> Result<(), Error> {
+        if bad.is_empty() {
+            return Ok(());
+        }
+        if self.vocab != Some(vocab) || !self.can_relaunch() {
+            return Err(Error::Mask);
+        }
+        let bad_local: Vec<u32> = bad.iter().map(|&k| local[k]).collect();
+        let wants = Wants::role(&self.graph, self.full, Role::Logits);
+        let out = self.run(chunk, &bad_local, Head::Full(None), wants)?;
+        let mut logits = self.read_span(out[0], 0..bad_local.len() * vocab)?;
+        for (j, &k) in bad.iter().enumerate() {
+            let row = &mut logits[j * vocab..(j + 1) * vocab];
+            ids[k] = host_argmax_row(row, allowed.map(|a| &a[k]), edits.map(|e| e[k]));
+        }
+        self.report();
+        Ok(())
+    }
+
+    /// Launches full head and verifies finite winners, recovering degenerate rows.
+    fn launch_checked_full(
+        &mut self,
+        (chunk, local): (&[Row], &[u32]),
+        head: Head,
+        vocab: usize,
+        unrestricted: &[bool],
+        (allowed, edits): (Option<&[Allowed]>, Option<&[&[Edit]]>),
+    ) -> Result<Vec<u32>, Error> {
+        let ok = self.vocab == Some(vocab)
+            && self.f32_logits()
+            && (self.can_relaunch() || unrestricted.iter().all(|&u| u));
+        if ok && Wants::top_of_logits(&self.graph, self.full) {
+            let (mut ids, slot) = self.run_top_and_logits(self.full, chunk, local, head)?;
+            let mut bad = Vec::new();
+            for (k, id) in ids.iter_mut().enumerate() {
+                if (*id as usize) < vocab {
+                    let at = k * vocab + *id as usize;
+                    if exact_top(slot, self.read_span(slot, at..at + 1)?[0]) {
+                        continue;
+                    }
+                }
+                if slot.form.name() != F32_FORM.name() && !unrestricted[k] {
+                    bad.push(k);
+                    continue;
+                }
+                let row = self.read_span(slot, k * vocab..(k + 1) * vocab)?;
+                let allow = (!unrestricted[k]).then(|| allowed.map(|a| &a[k])).flatten();
+                match finite_allowed_argmax(&row, allow) {
+                    Some(tok) => *id = tok,
+                    None if unrestricted[k] => *id = 0,
+                    None => bad.push(k),
+                }
+            }
+            self.report();
+            self.recover_unmasked((chunk, local), &bad, &mut ids, vocab, (allowed, edits))?;
+            return Ok(ids);
+        }
+        if self.vocab == Some(vocab) {
+            let wants = Wants::role(&self.graph, self.full, Role::Logits);
+            let out = self.run(chunk, local, Head::Full(None), wants)?;
+            let mut logits = self.read_span(out[0], 0..local.len() * vocab)?;
+            let ids = logits
+                .chunks_exact_mut(vocab)
+                .enumerate()
+                .map(|(k, row)| host_argmax_row(row, allowed.map(|a| &a[k]), edits.map(|e| e[k])))
+                .collect();
+            self.report();
+            return Ok(ids);
+        }
+        let ids = self.launch(chunk, local, head)?;
+        ids.iter()
+            .all(|&id| (id as usize) < vocab)
+            .then_some(ids)
+            .ok_or(Error::Mask)
+    }
+
+    /// Attempts finite-verified sparse candidate selection when cheaper than full head.
+    fn try_sparse_guided(
+        &mut self,
+        (chunk, local): (&[Row], &[u32]),
+        sub: &[Allowed],
+        (vocab, words): (usize, usize),
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let Some(entry) = self
+            .sparse
+            .filter(|&e| self.vocab != Some(vocab) || self.f32_sparse(e))
+        else {
+            return Ok(None);
+        };
+        let mut lists = Vec::with_capacity(sub.len());
+        for a in sub {
+            match a {
+                Allowed::One(id) if (*id as usize) < vocab => lists.push(vec![*id]),
+                Allowed::Few(ids)
+                    if !ids.is_empty()
+                        && ids.len() <= FEW
+                        && ids.iter().all(|&id| (id as usize) < vocab) =>
+                {
+                    let mut s = ids.clone();
+                    s.sort_unstable();
+                    s.dedup();
+                    lists.push(s);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let (ids, k) = pad_candidates(&lists);
+        let no_rec = !self.can_relaunch() && self.vocab == Some(vocab);
+        // Past half the vocabulary, the full head reads less.
+        if 2 * local.len().next_power_of_two() * k > 32 * words
+            || (no_rec && lists.iter().any(|l| l.len() < vocab))
+        {
+            return Ok(None);
+        }
+        if Wants::top_of_logits(&self.graph, entry) {
+            let head = Head::Sparse(ids, k);
+            let (at, slot) = self.run_top_and_logits(entry, chunk, local, head)?;
+            let (mut out, mut bad) = (Vec::with_capacity(lists.len()), Vec::new());
+            for (r, list) in lists.iter().enumerate() {
+                let i = at[r] as usize;
+                if i < list.len()
+                    && exact_top(slot, self.read_span(slot, r * k + i..r * k + i + 1)?[0])
+                {
+                    out.push(list[i]);
+                    continue;
+                }
+                let cands = self.read_span(slot, r * k..r * k + list.len())?;
+                match finite_allowed_argmax(&cands, None) {
+                    Some(j) => out.push(list[j as usize]),
+                    None if list.len() == vocab => out.push(0),
+                    None => {
+                        out.push(u32::MAX);
+                        bad.push(r);
+                    }
+                }
+            }
+            self.report();
+            self.recover_unmasked((chunk, local), &bad, &mut out, vocab, (Some(sub), None))?;
+            return Ok(Some(out));
+        }
+        if self.vocab.is_none() {
+            let at = self.launch(chunk, local, Head::Sparse(ids, k))?;
+            let out: Vec<u32> = lists
+                .iter()
+                .zip(at)
+                .map(|(l, i)| l.get(i as usize).copied().unwrap_or(u32::MAX))
+                .collect();
+            return out
+                .iter()
+                .all(|&id| (id as usize) < vocab)
+                .then_some(Some(out))
+                .ok_or(Error::Mask);
+        }
+        Ok(None)
+    }
+
+    /// As `last`, with finite-only scalar-verified device picks.
+    pub(crate) fn last_checked(&mut self, rows: &[Row]) -> Result<Vec<u32>, Error> {
+        let vocab = self.mask_vocab().ok_or(Error::Mask)?;
+        self.bounded_picks(rows, &ends(rows), 0, |e, c, l, _| {
+            let u = vec![true; l.len()];
+            e.launch_checked_full((c, l), Head::Full(None), vocab, &u, (None, None))
+        })
+    }
+
     /// As `last`, each pick from its `allowed` set.
     pub fn last_guided(&mut self, rows: &[Row], allowed: &[Allowed]) -> Result<Vec<u32>, Error> {
+        self.guided(rows, allowed, true)
+    }
+
+    /// As `last_guided`, optionally bypassing the sparse candidate head.
+    pub(crate) fn guided(
+        &mut self,
+        rows: &[Row],
+        allowed: &[Allowed],
+        sparse: bool,
+    ) -> Result<Vec<u32>, Error> {
         let picks = ends(rows);
         if allowed.len() != picks.len() {
             return Err(Error::Mask);
         }
         self.bounded_picks(rows, &picks, 0, |e, chunk, local, idx| {
             let sub = selected(allowed, idx);
-            let mut lists = Vec::with_capacity(sub.len());
-            for a in sub.iter() {
-                match a {
-                    Allowed::One(id) => lists.push(vec![*id]),
-                    Allowed::Few(ids) if !ids.is_empty() && ids.len() <= FEW => {
-                        lists.push(ids.clone())
-                    }
-                    _ => break,
-                }
-            }
             let Some(words) = e.words else {
                 return e.pick_unmasked(chunk, local, &sub);
             };
-            if e.sparse.is_some() && lists.len() == sub.len() {
-                let (ids, k) = pad_candidates(&lists);
-                // Past half the vocabulary, the full head reads less.
-                if 2 * local.len().next_power_of_two() * k <= 32 * words {
-                    let at = e.launch(chunk, local, Head::Sparse(ids, k))?;
-                    return Ok(lists.iter().zip(at).map(|(l, i)| l[i as usize]).collect());
-                }
+            let vocab = e.mask_vocab().ok_or(Error::Mask)?;
+            if sparse
+                && let Some(ids) = e.try_sparse_guided((chunk, local), &sub, (vocab, words))?
+            {
+                return Ok(ids);
             }
-            let bits = sub.iter().flat_map(|a| a.bits(words)).collect();
-            e.launch(chunk, local, Head::Full(Some(bits)))
+            let (mut bits, mut unres) = (Vec::with_capacity(sub.len() * words), Vec::new());
+            for a in sub.iter() {
+                let row = a.bits(words);
+                let ok = has_allowed_bit(&row, vocab);
+                match ok {
+                    true => bits.extend_from_slice(&row),
+                    false => bits.extend(std::iter::repeat_n(u32::MAX, words)),
+                }
+                unres.push(!ok || all_bits_allowed(&row, vocab));
+            }
+            let restricted = unres.contains(&false);
+            if !e.can_relaunch() && e.vocab == Some(vocab) && e.f32_logits() && restricted {
+                return e.pick_unmasked(chunk, local, &sub);
+            }
+            let head = Head::Full(Some(bits));
+            e.launch_checked_full((chunk, local), head, vocab, &unres, (Some(&sub), None))
         })
     }
 
@@ -220,17 +520,35 @@ impl Engine {
         edits: &[&[Edit]],
     ) -> Result<Vec<u32>, Error> {
         let picks = ends(rows);
-        if allowed.len() != picks.len() || edits.len() != picks.len() {
+        if allowed.len() != picks.len()
+            || edits.len() != picks.len()
+            || self.words.is_none()
+            || !edits.iter().all(|es| self.edits_fit(es.len()))
+        {
             return Err(Error::Mask);
         }
+        let vocab = self.mask_vocab().ok_or(Error::Mask)?;
+        if !edits.iter().all(|es| safe_edits(es)) {
+            let (mut logits, v) = self.last_logits(rows)?;
+            return Ok(logits
+                .chunks_exact_mut(v)
+                .zip(allowed.iter().zip(edits))
+                .map(|(row, (allow, ed))| host_argmax_row(row, Some(allow), Some(ed)))
+                .collect());
+        }
         self.bounded_picks(rows, &picks, 0, |e, chunk, local, idx| {
-            let a: Vec<&Allowed> = match idx {
-                Some(ids) => ids.iter().map(|&k| &allowed[k]).collect(),
-                None => allowed.iter().collect(),
-            };
+            let words = e.words.ok_or(Error::Mask)?;
+            let sub = selected(allowed, idx);
+            let (mut a, mut unres) = (Vec::with_capacity(sub.len()), Vec::with_capacity(sub.len()));
+            for allow in sub.iter() {
+                let row = allow.bits(words);
+                let ok = has_allowed_bit(&row, vocab);
+                a.push(if ok { allow } else { &Allowed::Any });
+                unres.push(!ok || all_bits_allowed(&row, vocab));
+            }
             let ed = selected(edits, idx);
             let head = e.edited(&a, &ed)?;
-            e.launch(chunk, local, head)
+            e.launch_checked_full((chunk, local), head, vocab, &unres, (Some(&sub), Some(&ed)))
         })
     }
 

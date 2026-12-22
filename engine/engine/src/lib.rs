@@ -522,6 +522,42 @@ impl Engine {
         self.device.pins.kept.name()
     }
 
+    /// Whether `full` logits are exact F32.
+    pub(crate) fn f32_logits(&self) -> bool {
+        let p = &self.device.pins;
+        let f32 = |f: &'static dyn form::Load| f.name() == form::F32_FORM.name();
+        f32(p.site_form(Site::Logits).unwrap_or(p.outputs))
+            && p.spots
+                .iter()
+                .all(|s| s.sites.get(&Site::Logits).is_none_or(|&f| f32(f)))
+            && self.graph.entries[self.full]
+                .outputs
+                .iter()
+                .filter(|o| o.role == Role::Logits)
+                .all(|o| self.graph.node(o.node).ty.dtype == DType::F32)
+    }
+
+    /// Whether `full` emits non-F32 logits.
+    pub(crate) fn narrow_logits(&self) -> bool {
+        self.vocab.is_some() && !self.f32_logits()
+    }
+
+    /// Whether `sparse_entry` matches `full` F32 head precision.
+    pub(crate) fn f32_sparse(&self, sparse_entry: usize) -> bool {
+        let p = &self.device.pins;
+        let f32 = |f: &'static dyn form::Load| f.name() == form::F32_FORM.name();
+        self.f32_logits()
+            && f32(p.site_form(Site::Matmul).unwrap_or(p.activations))
+            && p.spots.iter().all(|s| {
+                s.activations.is_none_or(f32) && s.sites.get(&Site::Matmul).is_none_or(|&f| f32(f))
+            })
+            && self.graph.entries[sparse_entry]
+                .outputs
+                .iter()
+                .filter(|o| o.role == Role::Logits)
+                .all(|o| self.graph.node(o.node).ty.dtype == DType::F32)
+    }
+
     /// How often the plan in place launches each kernel.
     pub fn kernels(&self) -> BTreeMap<&'static str, usize> {
         let mut by = BTreeMap::new();

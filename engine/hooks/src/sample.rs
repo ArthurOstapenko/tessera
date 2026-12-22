@@ -266,7 +266,9 @@ impl Sampler {
         edits: &[Edit],
     ) -> Weights {
         edit(logits, edits);
-        if let Some(Allowed::One(id)) = allowed {
+        if let Some(Allowed::One(id)) = allowed
+            && logits.get(*id as usize).is_some_and(|v| v.is_finite())
+        {
             return Weights::one(*id);
         }
         if temp <= 0.0 {
@@ -661,7 +663,7 @@ fn each_allowed(logits: &[f32], allowed: Option<&Allowed>, mut f: impl FnMut(u32
             }
         }
         Some(Allowed::Bits(bits)) => {
-            for (w, &word) in bits.iter().enumerate() {
+            for (w, &word) in bits.iter().take(logits.len().div_ceil(32)).enumerate() {
                 let mut left = word;
                 while left != 0 {
                     let b = left.trailing_zeros() as usize;
@@ -672,6 +674,12 @@ fn each_allowed(logits: &[f32], allowed: Option<&Allowed>, mut f: impl FnMut(u32
                         f(idx as u32, v);
                     }
                     left &= left - 1;
+                }
+            }
+            let tail = bits.len().saturating_mul(32);
+            for (i, &v) in logits.get(tail..).into_iter().flatten().enumerate() {
+                if v.is_finite() {
+                    f((tail + i) as u32, v);
                 }
             }
         }

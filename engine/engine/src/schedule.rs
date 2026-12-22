@@ -821,6 +821,19 @@ impl<'a> Batch<'a> {
         ran
     }
 
+    /// Advances dropped sampling picks when `spec:exact_sampled` is off.
+    fn tick_dropped(&mut self, owners: &[(usize, bool)]) {
+        let mut exact = None;
+        for &(at, keep) in owners {
+            if !keep
+                && !self.active[at].request.sampling.greedy()
+                && !*exact.get_or_insert_with(|| self.engine.exact_sampled())
+            {
+                self.active[at].sampler.unit();
+            }
+        }
+    }
+
     /// Runs the device launch for `rows` without mutating sequence positions.
     fn launch_rows(
         &mut self,
@@ -828,7 +841,6 @@ impl<'a> Batch<'a> {
         ends: &[u32],
         owners: &[(usize, bool)],
         budget: usize,
-        sampling: bool,
     ) -> Result<StepOut, Error> {
         // Every pick is dropped, so skip the head.
         if owners.iter().all(|&(_, keep)| !keep) {
@@ -840,72 +852,66 @@ impl<'a> Batch<'a> {
                 true => self.engine.fill_early(rows)?,
                 false => self.engine.fill(rows)?,
             }
+            self.tick_dropped(owners);
             return Ok(StepOut::Filled(early));
         }
-        let edited = owners
-            .iter()
-            .any(|&(at, keep)| keep && !self.active[at].edits.is_empty());
+        let is_s = |s: &Seq| !s.request.sampling.greedy();
+        let kept = |p: &dyn Fn(&Seq) -> bool| owners.iter().any(|&(a, k)| k && p(&self.active[a]));
+        let sampling = kept(&is_s);
+        let edited = kept(&|s| !s.edits.is_empty());
         // Edits the device head cannot hold go to the host.
-        let fits = owners
-            .iter()
-            .all(|&(at, keep)| !keep || self.engine.edits_fit(self.active[at].edits.len()));
-        let need_lp = owners
-            .iter()
-            .any(|&(at, keep)| keep && self.active[at].request.logprobs.is_some());
-        let picked = match (
-            sampling || need_lp || (edited && !fits),
-            edited,
-            self.allowed(owners),
-        ) {
+        let host_ed = edited && kept(&|s| !self.engine.edits_for_device(&s.edits));
+        let need_lp = kept(&|s| s.request.logprobs.is_some());
+        let any_s = self.active.iter().any(is_s);
+        let need_logits = sampling || need_lp || host_ed || (any_s && self.engine.narrow_logits());
+        let drop_s = owners.iter().any(|&(a, k)| !k && is_s(&self.active[a]));
+        let exact = need_logits && drop_s && self.engine.exact_sampled();
+        let picked = match (need_logits, edited, self.allowed(owners)) {
             (true, false, None) if !need_lp && self.engine.can_sample_rows() => {
                 let mut params = Vec::with_capacity(owners.len());
-                let exact = self.engine.exact_sampled();
                 for &(at, keep) in owners {
-                    let sampler = &mut self.active[at].sampler;
-                    params.push(if keep || !exact {
-                        sampler.device_row()
-                    } else {
-                        sampler.ahead_row_temp(0, sampler.active_temp())
+                    let s = &mut self.active[at].sampler;
+                    params.push(match keep || !exact {
+                        true => s.device_row(),
+                        false => s.ahead_row_temp(0, s.active_temp()),
                     });
                 }
                 Picked::Ids(self.engine.last_sampled(rows, &params)?)
             }
             (true, _, allowed) => {
                 let (mut logits, vocab) = self.engine.last_logits(rows)?;
-                let mut weights = Vec::with_capacity(ends.len());
-                let mut units = Vec::with_capacity(ends.len());
-                let mut lps = Vec::with_capacity(ends.len());
-                let exact = self.engine.exact_sampled();
+                let (mut weights, mut units, mut lps) = (Vec::new(), Vec::new(), Vec::new());
                 for (k, &(at, keep)) in owners.iter().enumerate() {
                     let seq = &mut self.active[at];
                     let row = &mut logits[k * vocab..(k + 1) * vocab];
-                    let edits: &[Edit] = if keep { &seq.edits } else { &[] };
-                    let mask = allowed.as_ref().map(|a| &a[k]);
-                    let w = seq.sampler.weights(row, mask, edits);
+                    let (s, mask) = (&mut seq.sampler, allowed.as_ref().map(|a| &a[k]));
+                    let w = s.weights(row, mask, if keep { &seq.edits } else { &[] });
                     let u = match keep || !exact {
-                        true => seq.sampler.unit(),
-                        false => seq.sampler.unit_at(0),
+                        true => s.unit(),
+                        false => s.unit_at(0),
                     };
-                    let lp = (seq.request.logprobs)
-                        .filter(|_| keep)
-                        .map(|top_n| TokenLogprob::drawn(&w, u, row, top_n));
+                    let lp = seq.request.logprobs.filter(|_| keep);
+                    lps.push(lp.map(|n| TokenLogprob::drawn(&w, u, row, n)));
                     weights.push(w);
                     units.push(u);
-                    lps.push(lp);
                 }
                 Picked::Drawn(weights, units, lps)
             }
             (false, true, allowed) => {
                 let allowed = allowed.unwrap_or_else(|| vec![Allowed::Any; ends.len()]);
-                let mut edits: Vec<&[Edit]> = Vec::with_capacity(ends.len());
-                for &(at, keep) in owners {
-                    edits.push(if keep { &self.active[at].edits } else { &[] });
-                }
+                let ed = |&(a, k): &(usize, bool)| if k { &self.active[a].edits[..] } else { &[] };
+                let edits: Vec<&[Edit]> = owners.iter().map(ed).collect();
                 Picked::Ids(self.engine.last_edited(rows, &allowed, &edits)?)
             }
-            (false, false, Some(allowed)) => Picked::Ids(self.engine.last_guided(rows, &allowed)?),
+            (false, false, Some(allowed)) => {
+                Picked::Ids(self.engine.guided(rows, &allowed, !any_s)?)
+            }
+            (false, false, None) if any_s => Picked::Ids(self.engine.last_checked(rows)?),
             (false, false, None) => Picked::Ids(self.engine.last(rows)?),
         };
+        if !need_logits {
+            self.tick_dropped(owners);
+        }
         Ok(StepOut::Picked(picked))
     }
 
@@ -935,21 +941,15 @@ impl<'a> Batch<'a> {
         };
         let ends = ends(&rows);
         let owners = self.owners(&rows, &ends);
-        let sampling = self.active.iter().any(|s| !s.request.sampling.greedy());
-        let launched = match self.launch_rows(&rows, &ends, &owners, budget, sampling) {
+        let launched = match self.launch_rows(&rows, &ends, &owners, budget) {
             Ok(out) => out,
             Err(e) => return self.fail_over_budget(&rows, e),
         };
         let mut picked = match launched {
             StepOut::Filled(early) => {
                 self.launched(&owners, rows.len());
-                let exact = self.engine.exact_sampled();
                 for &(at, _) in &owners {
-                    // Exact sampling: only kept picks take a uniform.
                     let seq = &mut self.active[at];
-                    if sampling && !exact {
-                        seq.sampler.unit();
-                    }
                     let n = rows.iter().filter(|r| r.slot == seq.slot).count();
                     seq.advance(n, Target::Ids(&[]), None);
                 }

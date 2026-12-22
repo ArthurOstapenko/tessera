@@ -1,5 +1,5 @@
-use crate::sample::{Sampler, Sampling, check_top, exp_f32};
-use crate::{Allowed, Edit, Request, ThinkLimit, ThinkPhase, TokenSeq};
+use crate::sample::{Sampler, Sampling, Weights as W, argmax as am, check_top, exp_f32};
+use crate::{Allowed, Allowed::*, Edit, Request, ThinkLimit, ThinkPhase, TokenSeq};
 use tessera_engine_comm::{Reader, Writer};
 const LIMIT: ThinkLimit = ThinkLimit {
     open: TokenSeq::one(1),
@@ -117,4 +117,33 @@ fn top_above_weights() {
     let w = sam.weights(&mut b, None, &ed);
     assert_eq!(w, sam.weights(&mut v, Some(&all), &ed));
 }
-
+/// Short `Allowed::Bits` and OOV/non-finite `Allowed::One` fall back.
+#[test]
+fn short_bits_and_one() {
+    let (mut cfg, over) = (Sampling::default(), [1 << 5, 0, u32::MAX, u32::MAX]);
+    let (mut pk, mut nf) = (vec![0.0f32; 64], vec![0.0f32; 16]);
+    let c = |p: &[f32], b: &[u32]| am(p, Some(&Bits(b.to_vec())));
+    assert!(c(&pk, &[0]) == 32 && c(&pk, &[1 << 5]) == 5 && c(&pk, &[]) == 0);
+    (pk[5], pk[41], nf[5], nf[9], cfg.seed) = (1.0, 10.0, -2.5, 4.0, Some(7));
+    assert!(c(&pk, &[0, 0]) == 41 && c(&pk, &[1 << 5]) == 41 && c(&pk, &[0]) == 41);
+    let (ed, w) = (|id, add, rep| Edit { id, add, rep }, W::one);
+    let (bt, ov) = (ed(2, 100.0, 1.0), ed(5, 0.0, 2e38));
+    let bd = ed(5, -f32::INFINITY, 1.0);
+    for s in [0.0f32, 0.8].map(|temperature| Sampler::new(Sampling { temperature, ..cfg })) {
+        let f = |b: &[f32], a: &Allowed, e: &[Edit]| s.weights(&mut b.to_vec(), Some(a), e);
+        for n in [31usize, 33, 60, 64, 65] {
+            let v: Vec<f32> = (0..n).map(|i| i as f32 * 0.1).collect();
+            for b in [&[][..], &[0], &[1 << 5], &[0, 0], &over] {
+                let a = Bits(b.to_vec());
+                let p = Bits(a.bits(n.div_ceil(32)));
+                assert!(am(&v, Some(&a)) == am(&v, Some(&p)) && f(&v, &a, &[]) == f(&v, &p, &[]));
+            }
+        }
+        for (n, o) in [(63usize, 63u32), (31, 31), (31, 999_999)] {
+            let b: Vec<f32> = (0..n).map(|i| i as f32 * 0.1).collect();
+            assert!(f(&b, &One(o), &[]) == w(n as u32 - 1) && f(&b, &One(o), &[bt]) == w(2));
+        }
+        assert!(f(&nf, &One(5), &[ov]) == w(9) && f(&nf, &One(5), &[bd]) == w(9));
+        assert_eq!(f(&nf, &One(5), &[ov, bt]), w(2));
+    }
+}

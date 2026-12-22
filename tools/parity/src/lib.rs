@@ -24,6 +24,13 @@ pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
 pub use live::live_sequences;
 pub use resident::{check_l2_strip, check_l2_strip_live, launches, rank_plan, taken};
+pub use sampling::{
+    batch_all_nan_parity, batch_bounded_inf_parity, batch_edit_overflow_parity,
+    batch_empty_mask_parity, batch_exact_parity, batch_form_owner_parity, batch_fp8_nan_parity,
+    batch_hold_fast, batch_hold_sparse_tie, batch_mixed_fast, batch_no_logits_guard,
+    batch_off_parity, batch_raw_inf_parity, batch_scaled_inf_parity, batch_short_bits_parity,
+    batch_stop_oov_parity, batch_stripped_mask_parity,
+};
 pub use shard::{pair, shards, sliced_k_head, sliced_k_rules, step_ranks, step_ranks_moe};
 pub use step::steps;
 
