@@ -216,3 +216,11 @@ fn report_codes_distinct() {
     }
     assert_eq!(all.count_ones(), 56);
 }
+
+#[test]
+fn p2p_bounds_before_use() {
+    let c = source();
+    let def = c.find("#define P2P_BOUNDS").expect("P2P_BOUNDS defined");
+    let first = c.find("P2P_BOUNDS void").expect("P2P_BOUNDS used");
+    assert!(def < first, "P2P_BOUNDS used before its #define in the CUDA P2P source");
+}

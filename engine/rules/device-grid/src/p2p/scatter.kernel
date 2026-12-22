@@ -328,6 +328,11 @@ P2P_NOINLINE bool rs_ag_n(
 }
 
 #ifdef P2P_CPP
+// Defined here, not in collect.kernel: source() concatenates scatter first.
+#ifndef P2P_MIN_BLOCKS
+#define P2P_MIN_BLOCKS 1
+#endif
+#define P2P_BOUNDS __launch_bounds__(P2P_THREADS, P2P_MIN_BLOCKS)
 extern "C" __global__ P2P_BOUNDS void tessera_p2p_move_fwd(u64 src_p, u64 dst_p, u64 bytes) {
     TESSERA_PDL();
     constexpr u64 TILE = 8192ull;

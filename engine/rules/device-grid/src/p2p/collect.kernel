@@ -908,11 +908,6 @@ P2P_FN void gather_body(
 #ifdef P2P_CPP
 }  // namespace p2p
 
-#ifndef P2P_MIN_BLOCKS
-#define P2P_MIN_BLOCKS 1
-#endif
-#define P2P_BOUNDS __launch_bounds__(P2P_THREADS, P2P_MIN_BLOCKS)
-
 #define P2P_SUM_ENTRY(NAME, WIRE)                                                                 \
     extern "C" __global__ P2P_BOUNDS void NAME(                                                   \
         const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from_ptr, u64 to_ptr,      \
