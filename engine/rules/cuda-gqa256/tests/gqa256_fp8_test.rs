@@ -249,7 +249,8 @@ fn gqa256_fp8_sinks_splitk() {
         }
 
         for settings in cuda_runs() {
-            for (kv_form, tol) in [(FP8_FORM, 3.0e-2f32), (NVFP4_FORM, 5.0e-2)] {
+            // NVFP4 stores 2.0 as 2.0625: its scale is E4M3.
+            for (kv_form, tol) in [(FP8_FORM, 3.0e-2f32), (NVFP4_FORM, 6.25e-2)] {
                 let dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(kv_form), Some(splits));
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
                 if splits > 1 {
