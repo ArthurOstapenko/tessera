@@ -54,24 +54,14 @@ fn ds41_mx4_lowering() {
         assert_eq!(last.rule, "cuda_grouped_mx4", "rows={rows}");
         assert_eq!(last.kernel.source().entry(), want, "rows={rows}");
     }
-    let p_lo = lower(&clamped, 0, &[(Rows, 4)], &g1).unwrap();
-    assert!(!p_lo.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
-    let p_ex = lower(
-        &clamped,
-        0,
-        &[(Rows, 16)],
-        &mx_dev("sm_121", mx4, Compute::Exact),
-    )
-    .unwrap();
-    assert!(!p_ex.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
-    let p_90 = lower(
-        &clamped,
-        0,
-        &[(Rows, 16)],
-        &mx_dev("sm_90", mx4, Compute::Bf16),
-    )
-    .unwrap();
-    assert!(!p_90.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    for (arch, comp, rows) in [
+        ("sm_121", Compute::Bf16, 4u64),
+        ("sm_121", Compute::Exact, 16),
+        ("sm_90", Compute::Bf16, 16),
+    ] {
+        let p = lower(&clamped, 0, &[(Rows, rows)], &mx_dev(arch, mx4, comp)).unwrap();
+        assert!(!p.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    }
 }
 
 #[test]
@@ -224,16 +214,10 @@ fn ds41_mx4_relu2_lowering() {
     let gs = relu2_ffn(2048, [512, 10, 768, 4096], 16.0);
     let ps = lower(&gs, 0, &[(Rows, 2048)], &dev).unwrap();
     assert!(has_e(&ps, "ds41_mx4_r2_bm64_bf16") || has_e(&ps, "ds41_mx4_r2_bm64_f32"));
-    let p_ex = lower(
-        &g,
-        0,
-        &[(Rows, 2048)],
-        &mx_dev("sm_121", mx4, Compute::Exact),
-    )
-    .unwrap();
-    assert!(!p_ex.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
-    let p_90 = lower(&g, 0, &[(Rows, 2048)], &mx_dev("sm_90", mx4, Compute::Bf16)).unwrap();
-    assert!(!p_90.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    for (arch, comp) in [("sm_121", Compute::Exact), ("sm_90", Compute::Bf16)] {
+        let p = lower(&g, 0, &[(Rows, 2048)], &mx_dev(arch, mx4, comp)).unwrap();
+        assert!(!p.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    }
 }
 
 #[test]
@@ -705,14 +689,32 @@ fn ds41_mxfp4p_parity() {
             && has_e(&dev_d3, &g_lo, 640, "ds41_mx4_dmr128p_sq")
             && has_e(&dev_d3, &g_add, 64, "ds41_mx4_dmr128p_sq")
     );
-    let mut dev_bn64 = dev_d.clone();
-    dev_bn64.knobs.parse("cuda_ds41_pmx4:dgrp_bn128=0").unwrap();
-    for (d, g, th) in [(&dev_d, (4, 30), 256), (&dev_bn64, (8, 30), 128)] {
-        let p = lower(&g_lo, 0, &[(Rows, 5)], d).unwrap();
+    let (mut d_simt, mut d_bn64) = (dev_d.clone(), dev_d.clone());
+    d_simt.knobs.parse("cuda_ds41_pmx4:bf16_tc=0").unwrap();
+    d_bn64.knobs.parse("cuda_ds41_pmx4:dgrp_bn128=0").unwrap();
+    for (d, r, gg, dg, th) in [
+        (&dev_d, 4u64, (36, 24), (4, 24), 256),
+        (&dev_d, 5, (9, 30), (4, 30), 256),
+        (&d_simt, 5, (36, 30), (4, 30), 256),
+        (&d_bn64, 5, (9, 30), (8, 30), 128),
+    ] {
+        let p = lower(&g_lo, 0, &[(Rows, r)], d).unwrap();
+        let grp = p.steps.iter().find(|s| s.kernel.name() == "ds41_pmx4_grp");
+        assert_eq!(grp.unwrap().launches()[0].shape, Shape::grid(gg, 128));
         assert_eq!(
             p.steps.last().unwrap().launches()[1].shape,
-            Shape::grid(g, th)
+            Shape::grid(dg, th)
         );
+    }
+    let g_hi = moe_down_graph(256, [128, 6, 512, 576], 10.0);
+    let dev_120 = mx_dev("sm_120", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM, true));
+    for (r, ga) in [(39u64, 36usize), (40, 9)] {
+        let p = lower(&g_hi, 0, &[(Rows, r)], &dev_120).unwrap();
+        let grp = p.steps.iter().find(|s| s.kernel.name() == "ds41_pmx4_grp");
+        assert!(matches!(
+            grp.unwrap().launches()[0].shape,
+            Shape::Grid { across, .. } if across == ga
+        ));
     }
     let mut p_d3u = Pins::all(mx4).activations(BF16_FORM).outputs(BF16_FORM);
     p_d3u.named.push(("wd".into(), mx4p));
@@ -725,9 +727,10 @@ fn ds41_mxfp4p_parity() {
         return;
     };
     let mut rng = Noise(0x4D58_3450);
-    #[rustfmt::skip]
     let cases = [
-        (1usize, 16u64, 512u64, 10.0f32, true, false, false, false, 0u8),
+        (
+            1usize, 16u64, 512u64, 10.0f32, true, false, false, false, 0u8,
+        ),
         (1, 16, 1024, 10.0, false, false, false, false, 0),
         (5, 16, 512, 10.0, true, false, false, false, 0),
         (5, 8, 1024, 0.0, false, false, false, false, 0),
@@ -740,7 +743,9 @@ fn ds41_mxfp4p_parity() {
         (5, 8, 1024, 0.0, false, false, true, false, 0),
         (5, 8, 544, 10.0, true, false, true, false, 0),
         (5, 8, 544, 0.0, false, false, true, false, 0),
-        (24, 32, 512, 10.0, true, false, true, false, 0),
+        (12, 24, 512, 10.0, true, true, true, false, 1),
+        (12, 24, 512, 0.0, false, true, true, false, 1),
+        (24, 40, 512, 10.0, true, false, true, false, 0),
         (64, 16, 512, 10.0, true, false, true, true, 0),
         (192, 16, 512, 0.0, true, true, true, false, 0),
         (64, 16, 512, 10.0, true, false, true, true, 3),
@@ -760,15 +765,17 @@ fn ds41_mxfp4p_parity() {
         let mut d = Device::default()
             .on(plat.clone())
             .pinned(mk_pins(io, down_p));
-        if r >= 24 {
+        if r >= 24 || res == 1 {
             d = d.with_compute(Compute::Bf16);
         }
-        if r == 24 {
-            d.knobs.parse("cuda_ds41_pmx4:tc=1").unwrap();
-        }
-        if res == 3 {
-            d.knobs.parse("cuda_grouped_mx4:dmix_res=3").unwrap();
-            d.knobs.parse("cuda_grouped_mx4:dmix_gn=4").unwrap();
+        let ks: &[&str] = match (r, res) {
+            (24, _) => &["cuda_ds41_pmx4:tc=1"],
+            (_, 1) => &["cuda_ds41_pmx4:bf16_tc_min_rows=1"],
+            (_, 3) => &["cuda_grouped_mx4:dmix_res=3", "cuda_grouped_mx4:dmix_gn=4"],
+            _ => &[],
+        };
+        for k in ks {
+            d.knobs.parse(k).unwrap();
         }
         let plan = lower(&g, 0, &[(Rows, r as u64)], &d).unwrap();
         let entry = match (r, down_p, res) {
@@ -787,16 +794,10 @@ fn ds41_mxfp4p_parity() {
             bf16,
             add_b,
             hot,
-            min_cos: if r >= 24 || bf16 { 0.998 } else { 0.99999 },
+            min_cos: if r >= 12 || bf16 { 0.998 } else { 0.99999 },
         };
-        check_moe_parity(
-            &g,
-            open(plan, &s).unwrap(),
-            mx4,
-            &mut rng,
-            cfg,
-            &format!("p r={r} dp={down_p} res={res}"),
-        );
+        let tag = format!("p r={r} dp={down_p} res={res}");
+        check_moe_parity(&g, open(plan, &s).unwrap(), mx4, &mut rng, cfg, &tag);
     }
     if plat.mxfp8_tile().is_some() {
         let g = with_bias_out(moe_down_graph(256, [16, 6, 512, 576], 10.0), 512);
@@ -818,14 +819,7 @@ fn ds41_mxfp4p_parity() {
             hot: false,
             min_cos: 0.998,
         };
-        check_moe_parity(
-            &g,
-            open(plan, &s).unwrap(),
-            mx4,
-            &mut rng,
-            cfg,
-            "dmr128p_bf16",
-        );
+        check_moe_parity(&g, open(plan, &s).unwrap(), mx4, &mut rng, cfg, "dmr128p");
     }
 }
 
