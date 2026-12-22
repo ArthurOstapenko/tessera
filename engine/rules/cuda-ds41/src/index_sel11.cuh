@@ -641,8 +641,9 @@ TESSERA_FN u32 dsi_tile_extract_keys(
 }
 
 // Emits final sorted ascending IDs from unsorted u64 state[0..k).
+template <typename Sm>
 TESSERA_FN void dsi_state_emit_final(
-    const u64* state, u32 k, u32* dst, u32 tid, DsIdxSel11Smem& sm) {
+    const u64* state, u32 k, u32* dst, u32 tid, Sm& sm) {
     if (tid == 0u) sm.cnt_gt = 0u;
     prim::block_sync();
     for (u32 i = tid; i < k; i += DS_IDX_SEL_THREADS) {
@@ -683,10 +684,10 @@ TESSERA_FN u32 dsi_radix_hist_ab(
 }
 
 // In-place radix merge of state and smem B.
-template <u32 PER_T = 8u>
+template <u32 PER_T = 8u, typename Sm>
 TESSERA_FN void dsi_radix_replace(
     u64* state, u32 k, const u64* B, u32 nB, bool is_last, u32* dst, u32 tid,
-    DsIdxSel11Smem& sm, u32* work, u32 work_u32) {
+    Sm& sm, u32* work, u32 work_u32) {
     constexpr u32 BINS = PER_T * DS_IDX_SEL_THREADS;
     constexpr u32 BITS = (PER_T == 8u) ? 11u : 9u;
     u32 lane = tid & 31u, warp = tid >> 5u, tie_cap = 1u;

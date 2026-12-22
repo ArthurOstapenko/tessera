@@ -913,6 +913,22 @@ TESSERA_FN void dsi_nvf4_rescore(
         prim::block_sync();
     }
 }
+template <u32 U = 4u> TESSERA_FN void dsi_nvf4_pair(
+    const DsIdxNvf4Stage& st, const DsiNvf4QReg& qr, u32 rg, u32 lane, float& w0, float& w1) {
+    w0 = 0.0f; w1 = 0.0f;
+    u32 slot = rg >> 1u;
+#pragma unroll U
+    for (u32 kt = 0u; kt < 4u; kt++) {
+        float a[2], b[2];
+        dsi_nvf4_dot16(st, qr, (kt << 4u) + rg, lane, a, b);
+        bool hi1 = (rg & 1u) != 0u;
+        float s0 = (hi1 ? b[0] : a[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? a[0] : b[0], 4u);
+        float s1 = (hi1 ? b[1] : a[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? a[1] : b[1], 4u);
+        s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 8u); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 8u);
+        s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 16u); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 16u);
+        if (slot == kt) { w0 = s0; w1 = s1; }
+    }
+}
 template <bool TILED = false>
 TESSERA_FN void dsi_score_nvf4(
     const void* q, const void* w, const void* k_buf, const u32* slots, const u32* positions,
@@ -943,20 +959,8 @@ TESSERA_FN void dsi_score_nvf4(
         bool has_nxt = (j0 + 64u) < sm.c_lim;
         if (has_nxt) pref(j0 + 64u, p0, p1);
         if (j0 < my_klen) {
-            const DsIdxNvf4Stage& st = sm.st[cur];
-            float w0 = 0.0f, w1 = 0.0f;
-            u32 slot = rg >> 1u;
-#pragma unroll
-            for (u32 kt = 0u; kt < 4u; kt++) {
-                float a[2], b[2];
-                dsi_nvf4_dot16(st, qr, (kt << 4u) + rg, lane, a, b);
-                bool hi1 = (rg & 1u) != 0u;
-                float s0 = (hi1 ? b[0] : a[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? a[0] : b[0], 4u);
-                float s1 = (hi1 ? b[1] : a[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? a[1] : b[1], 4u);
-                s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 8u); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 8u);
-                s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, 16u); s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, 16u);
-                if (slot == kt) { w0 = s0; w1 = s1; }
-            }
+            float w0, w1;
+            dsi_nvf4_pair(sm.st[cur], qr, rg, lane, w0, w1);
             u32 kc = j0 + (lane << 1u), lc = TILED ? (kc - co) : kc;
             if (!TILED && ord16) {
                 u16* d16 = reinterpret_cast<u16*>(scores + sb);

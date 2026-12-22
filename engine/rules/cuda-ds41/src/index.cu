@@ -4,6 +4,7 @@
 #include "mla_common.cuh"
 #include "index_mx8.cuh"
 #include "index_sel11.cuh"
+#include "index_fused.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -692,6 +693,23 @@ extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_MIN_BLK) void te
     dsi_select_tiled(scores, slots, positions, out, m0, nm, live_rows, seqs, live_ctx, max_cols, col_off, sc_stride, ratio, topk, ctopk, bs, ragged, s11);
 #else
     (void)q; (void)w; (void)k_buf; (void)slots; (void)positions; (void)out; (void)scores; (void)pt; (void)mode; (void)m0; (void)nm; (void)live_rows; (void)seqs; (void)live_ctx; (void)max_cols; (void)tile_cols; (void)ratio; (void)kd; (void)topk; (void)ctopk; (void)bs; (void)ragged; (void)ctx_param; (void)pshift; (void)q_fmt; (void)w_fmt; (void)col_off; (void)sc_stride;
+#endif
+}
+#endif
+
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_FUSED_NVF4)
+extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_MIN_BLK) void tessera_dsi_fused_nvf4(DSI_BATCH_ARGS) {
+    (void)cand; (void)mode; (void)m0; (void)tile_cols; (void)ih; (void)id; (void)has_cand;
+    (void)cand_stride; (void)cand_off; (void)cand_len; (void)bs; (void)k_fmt;
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    extern __shared__ uint4 dsi_raw[];
+    dsi_fused_nvf4(q, w, k_buf, slots, positions, out, scores, pt, nm, live_rows, seqs, live_ctx,
+                   max_cols, ratio, kd, topk, ctopk, ragged, ctx_param, pshift, q_fmt, w_fmt,
+                   *reinterpret_cast<DsIdxFusedSmem*>(dsi_raw));
+#else
+    (void)q; (void)w; (void)k_buf; (void)slots; (void)positions; (void)out; (void)scores; (void)pt;
+    (void)nm; (void)live_rows; (void)seqs; (void)live_ctx; (void)max_cols; (void)ratio; (void)kd;
+    (void)topk; (void)ctopk; (void)ragged; (void)ctx_param; (void)pshift; (void)q_fmt; (void)w_fmt;
 #endif
 }
 #endif
