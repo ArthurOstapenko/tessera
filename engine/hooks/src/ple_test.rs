@@ -50,18 +50,10 @@ fn ple_slot_reuse() {
     let mut raw = vec![0xAAu8; 32];
     raw.extend((0..128usize).map(|r| E4M3::from((r % 16) as f32 * 0.25).0));
     std::fs::write(&fp8_path, &raw).unwrap();
-    let fp8_cfg = PleConfig::single(
-        ngram_tbl(
-            vec![PleShard::new(fp8_path, 32, 128)],
-            PleRowFormat::Fp8(0.5),
-            vec![100003, 200003, 300007],
-            (0..16).map(|h| h * 8).collect(),
-            vec![8; 16],
-        ),
-        15,
-        1,
-        32,
-    );
+    let offsets = (0..16).map(|h| h * 8).collect();
+    let hash = [vec![100003, 200003, 300007], offsets, vec![8; 16]];
+    let shards = vec![PleShard::new(fp8_path, 32, 128)];
+    let fp8_cfg = PleConfig::single(ngram_tbl(shards, PleRowFormat::Fp8(0.5), hash), 15, 1, 32);
     let mut ids = [0u64; 16];
     fp8_cfg.hash_token(&[5], &mut ids);
     let got = fill_r(&mut PleStore::open(fp8_cfg).unwrap(), &[row(0, 5, 0)], 1);
@@ -197,18 +189,9 @@ fn ple_prefetch_rollback() {
     let dir = Scratch::new("ple-rollback");
     let f32_path = dir.join("ngram_rows.bin");
     write_f32_table(&f32_path, 256, 4, |r, d| (r * 13 + d + 1) as f32);
-    let mut cfg = PleConfig::single(
-        ngram_tbl(
-            vec![PleShard::new(f32_path, 0, 256)],
-            PleRowFormat::F32,
-            vec![3, 5, 7],
-            vec![0, 64, 128, 192],
-            vec![61, 59, 53, 47],
-        ),
-        0,
-        4,
-        16,
-    );
+    let hash = [vec![3, 5, 7], vec![0, 64, 128, 192], vec![61, 59, 53, 47]];
+    let shards = vec![PleShard::new(f32_path, 0, 256)];
+    let mut cfg = PleConfig::single(ngram_tbl(shards, PleRowFormat::F32, hash), 0, 4, 16);
     cfg.stop_at_eos = false;
     let c0 = [row(0, 10, 0), row(0, 20, 1), row(0, 30, 2), row(0, 40, 3)];
     let (spec, actual) = ([row(0, 99, 4), row(0, 88, 5)], [row(0, 77, 5)]);
@@ -227,13 +210,9 @@ fn ple_prefetch_rollback() {
     assert_eq!(fill_r(&mut pref, &actual, 1), want);
 }
 
-fn ngram_tbl(
-    shards: Vec<PleShard>,
-    format: PleRowFormat,
-    multipliers: Vec<i64>,
-    offsets: Vec<i64>,
-    vocab_sizes: Vec<i64>,
-) -> PleTable {
+/// `hash` holds the multipliers, offsets and vocab sizes.
+fn ngram_tbl(shards: Vec<PleShard>, format: PleRowFormat, hash: [Vec<i64>; 3]) -> PleTable {
+    let [multipliers, offsets, vocab_sizes] = hash;
     PleTable {
         shards,
         format,
@@ -254,7 +233,11 @@ fn direct_cfg(
     vocab: i64,
 ) -> PleConfig {
     PleConfig {
-        tables: vec![ngram_tbl(shards, format, Vec::new(), offsets, vec![vocab])],
+        tables: vec![ngram_tbl(
+            shards,
+            format,
+            [Vec::new(), offsets, vec![vocab]],
+        )],
         pad_token: 0,
         stop_at_eos: false,
         row_dim: 2,
@@ -366,18 +349,9 @@ fn ple_sharded_tables() {
     let (shards, rows) = write_bf16_shards(&dir);
 
     // 6 BF16 shards across 2 files deduplicate to 2 FDs.
-    let cfg = PleConfig::single(
-        ngram_tbl(
-            shards.clone(),
-            PleRowFormat::Bf16,
-            vec![3, 5, 7],
-            vec![0, 16, 32, 48],
-            vec![16; 4],
-        ),
-        0,
-        2,
-        128,
-    );
+    let hash = [vec![3, 5, 7], vec![0, 16, 32, 48], vec![16; 4]];
+    let tbl = ngram_tbl(shards.clone(), PleRowFormat::Bf16, hash);
+    let cfg = PleConfig::single(tbl, 0, 2, 128);
     let mut store = PleStore::open(cfg.clone()).unwrap();
     assert_eq!(store.table_stats(0).0, 2);
     let seq = [row(0, 5, 0), row(0, 11, 1), row(0, 23, 2), row(0, 41, 3)];
@@ -450,15 +424,11 @@ fn ple_shard_and_inv() {
     let path = dir.join("e8m0.bin");
     std::fs::write(&path, &raw).unwrap();
     let shard = PleShard::new(path, 0, n_rows as u64).with_scale_offset((n_rows * dim) as u64);
-    let (fmt, mults, offs) = (
-        PleRowFormat::Fp8E8m0Group32,
-        vec![101, 211, 307],
-        vec![0, 16, 32, 48],
-    );
+    let hash = [vec![101, 211, 307], vec![0, 16, 32, 48], vec![16; 4]];
     let tbl = PleTable {
         row_dim: Some(dim),
         cache_rows: Some(32),
-        ..ngram_tbl(vec![shard], fmt, mults, offs, vec![16; 4])
+        ..ngram_tbl(vec![shard], PleRowFormat::Fp8E8m0Group32, hash)
     };
     let cfg = PleConfig::single(tbl, 0, dim, 32);
     let rows: Vec<_> = (0..8).map(|p| row(0, 10 + p * 3, p)).collect();

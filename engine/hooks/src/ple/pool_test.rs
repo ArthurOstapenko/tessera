@@ -136,11 +136,6 @@ fn fill_owned_matches_full() {
     let dir = Scratch::new("ple-owned-slice");
     let (_, mut cfg) = super::ple_table_in(&dir);
     (cfg.stop_at_eos, cfg.cache_rows) = (false, 256);
-    let r = |slot, token, position| crate::Row {
-        slot,
-        token,
-        position,
-    };
     let mut full = crate::PleStore::open(cfg.clone()).unwrap();
     let mut ranks: Vec<_> = (0..4)
         .map(|_| crate::PleStore::open(cfg.clone()).unwrap())

@@ -6,7 +6,12 @@ fn row(slot: u32, pos: u32) -> Row {
 }
 
 /// Keeps a 40-row tail with snapshots.
-fn keep_tail(kept: &mut Kept, tok: Vec<u32>, snaps: Vec<(usize, u32)>, drop: usize) -> u32 {
+pub(crate) fn keep_tail(
+    kept: &mut Kept,
+    tok: Vec<u32>,
+    snaps: Vec<(usize, u32)>,
+    drop: usize,
+) -> u32 {
     let a = kept.admit_exact_snap(&tok, drop).unwrap();
     if drop == 0 {
         kept.grow(a.slot, tok.len()).unwrap();

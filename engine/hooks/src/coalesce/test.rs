@@ -78,51 +78,18 @@ fn plan_coalesce_cases() {
         skip,
         snap,
     };
-    for (req, fed, grow, s, cfg, want) in [
-        (&ft[..], 512, true, &empty, (64, 0, 0, true), hold(2048)),
-        (&ft[..], 512, true, &empty, (64, 1, 0, true), hold(1984)),
-        (
-            &ft[..],
-            1984,
-            true,
-            &snaps,
-            (64, 1, 0, true),
-            fork(1984, Some(id)),
-        ),
-        (
-            &ft[..],
-            2048,
-            true,
-            &empty,
-            (64, 0, 0, false),
-            fork(2048, None),
-        ),
-        (
-            &ft[..],
-            1024,
-            false,
-            &empty,
-            (64, 0, 0, true),
-            CoalescePlan::None,
-        ),
-        (
-            &ft[..],
-            512,
-            true,
-            &empty,
-            (64, 0, 2048, true),
-            CoalescePlan::None,
-        ),
-        (
-            &ft[..64],
-            512,
-            true,
-            &empty,
-            (64, 0, 0, true),
-            CoalescePlan::None,
-        ),
+    let (sid, none) = (Some(id), || CoalescePlan::None);
+    for (len, fed, grow, s, (drop, free, state), want) in [
+        (2200, 512, true, &empty, (0, 0, true), hold(2048)),
+        (2200, 512, true, &empty, (1, 0, true), hold(1984)),
+        (2200, 1984, true, &snaps, (1, 0, true), fork(1984, sid)),
+        (2200, 2048, true, &empty, (0, 0, false), fork(2048, None)),
+        (2200, 1024, false, &empty, (0, 0, true), none()),
+        (2200, 512, true, &empty, (0, 2048, true), none()),
+        (64, 512, true, &empty, (0, 0, true), none()),
     ] {
-        assert_eq!(run(&lt, req, fed, grow, s, cfg), want);
+        let cfg = (64, drop, free, state);
+        assert_eq!(run(&lt, &ft[..len], fed, grow, s, cfg), want);
     }
     // Bounded cuts cap at 2 and reuse existing cuts.
     let mut cuts = CoalesceCuts::new(2, |_, _| None);
@@ -223,11 +190,8 @@ fn pick_waiting_edge_cases() {
 
     // Ready unaffordable follower holds FIFO priority to prevent starvation.
     let no_grow = CoalesceCfg::mtp(true, true, true).with_pregrow(false);
-    assert!(
-        pick(&mut fit_kept, &waiting, &ls, no_grow, |_, e| e <= 32)
-            .0
-            .is_none()
-    );
+    let (held, _) = pick(&mut fit_kept, &waiting, &ls, no_grow, |_, e| e <= 32);
+    assert!(held.is_none());
 
     // Capped failed admission preserves warm exact tail for later retry.
     let mut cap_kept = Kept::paged(2, 2048, 96, 16);
@@ -239,20 +203,11 @@ fn pick_waiting_edge_cases() {
     let (r1, need) = pick(&mut cap_kept, &waiting, &[], batch, |_, _| true);
     assert!(r1.is_none() && need > 96);
     let no_pre = batch.with_pregrow(false);
-    assert!(
-        pick(&mut cap_kept, &waiting, &[], no_pre, |_, _| true)
-            .0
-            .is_none()
-    );
+    let (r2, _) = pick(&mut cap_kept, &waiting, &[], no_pre, |_, _| true);
+    assert!(r2.is_none());
     cap_kept.finish(busy.slot, Vec::new());
-    assert_eq!(
-        pick(&mut cap_kept, &waiting, &[], no_pre, |_, _| true)
-            .0
-            .unwrap()
-            .1
-            .skip,
-        704
-    );
+    let (r3, _) = pick(&mut cap_kept, &waiting, &[], no_pre, |_, _| true);
+    assert_eq!(r3.unwrap().1.skip, 704);
 
     // Ranked MTP admission ignores req.reads to match follower replay.
     let mut mtp_kept = Kept::paged(2, 2048, 256, 16);
@@ -270,14 +225,8 @@ fn pick_waiting_edge_cases() {
         },
         (),
     )]);
-    let r4 = pick(
-        &mut mtp_kept,
-        &q_reads,
-        &[],
-        CoalesceCfg::mtp(false, true, true),
-        |_, _| true,
-    )
-    .0;
+    let mtp = CoalesceCfg::mtp(false, true, true);
+    let (r4, _) = pick(&mut mtp_kept, &q_reads, &[], mtp, |_, _| true);
     assert_eq!(r4.unwrap().1.skip, 1024);
 }
 

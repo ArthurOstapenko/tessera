@@ -1,6 +1,7 @@
 use crate::Row;
 use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END};
 use crate::lanes::Lanes;
+use crate::slot_snaps_test::keep_tail;
 use tessera_kv::Move;
 
 fn row(slot: u32, pos: u32) -> Row {
@@ -52,47 +53,36 @@ fn tier_demote_reuse() {
 
 #[test]
 fn tail_cow_adopt() {
-    let (slots, context, page) = (2, 64, 16);
-    let (kv_pages, idx_pages) = (4, 16);
-    let mut lanes = Lanes::new_split(page, slots * (context / page), slots, kv_pages, idx_pages);
-    lanes.enable_tier(idx_pages, Box::new(tessera_kv::Aged::default()));
-    let mut kept = Kept::paged(slots, context, lanes.pages(), page);
-    let mut allow = |_: Move, _: &[(u32, u32)]| Ok(true);
-    let (s0, _) = kept.admit(&[1; 20], 0).unwrap();
-    let grown = kept.grow_rows_tiered(&rows(s0, 0..20), &mut lanes, &mut allow);
-    assert!(grown.unwrap().is_empty());
-    kept.finish(s0, (0..20).collect());
+    let (slots, context, page, kv_pages) = (2, 64, 16, 4);
     let prompt: Vec<u32> = (0..20).chain([99]).collect();
-    let (s1, skip) = kept.admit(&prompt, 20).unwrap();
-    assert_eq!(skip, 20);
-    let ops = kept
-        .grow_rows_tiered(&[row(s1, 20)], &mut lanes, &mut allow)
-        .unwrap();
-    assert_eq!(ops.len(), 2);
-    assert_eq!((ops[0].1.rows, ops[0].2), (4, Some(true)));
-    assert_eq!((ops[1].1.rows, ops[1].2), (4, Some(false)));
-
-    // Non-split tiered COW emits one physical copy for all tensors.
-    let mut dense = Lanes::new(page, slots * (context / page), slots, kv_pages);
-    dense.enable_tier(
-        slots * (context / page),
-        Box::new(tessera_kv::Aged::default()),
-    );
-    assert!(dense.tiered() && !dense.split());
-    let mut dense_kept = Kept::paged(slots, context, dense.pages(), page);
-    let (d0, _) = dense_kept.admit(&[1; 20], 0).unwrap();
-    let drows = rows(d0, 0..20);
-    dense_kept
-        .grow_rows_tiered(&drows, &mut dense, &mut allow)
-        .unwrap();
-    dense_kept.finish(d0, (0..20).collect());
-    let (d1, dskip) = dense_kept.admit(&prompt, 20).unwrap();
-    assert_eq!(dskip, 20);
-    let dops = dense_kept
-        .grow_rows_tiered(&[row(d1, 20)], &mut dense, &mut allow)
-        .unwrap();
-    assert_eq!(dops.len(), 1);
-    assert_eq!((dops[0].1.rows, dops[0].2), (4, None));
+    let mut allow = |_: Move, _: &[(u32, u32)]| Ok(true);
+    let dense = slots * (context / page);
+    for (mut lanes, idx_pages, want) in [
+        (
+            Lanes::new_split(page, dense, slots, kv_pages, 16),
+            16,
+            vec![(4, Some(true)), (4, Some(false))],
+        ),
+        // Non-split tiered COW emits one physical copy for all tensors.
+        (
+            Lanes::new(page, dense, slots, kv_pages),
+            dense,
+            vec![(4, None)],
+        ),
+    ] {
+        lanes.enable_tier(idx_pages, Box::new(tessera_kv::Aged::default()));
+        assert!(lanes.tiered() && lanes.split() == (want.len() == 2));
+        let mut kept = Kept::paged(slots, context, lanes.pages(), page);
+        let (s0, _) = kept.admit(&[1; 20], 0).unwrap();
+        let grown = kept.grow_rows_tiered(&rows(s0, 0..20), &mut lanes, &mut allow);
+        assert!(grown.unwrap().is_empty());
+        kept.finish(s0, (0..20).collect());
+        let (s1, skip) = kept.admit(&prompt, 20).unwrap();
+        assert_eq!(skip, 20);
+        let ops = kept.grow_rows_tiered(&[row(s1, 20)], &mut lanes, &mut allow);
+        let got: Vec<_> = ops.unwrap().iter().map(|o| (o.1.rows, o.2)).collect();
+        assert_eq!(got, want);
+    }
 
     // Tight 1-slot pool adopts partial tail in place.
     let mut tight = Kept::paged(1, 32, 2, 16);
@@ -275,13 +265,7 @@ fn landmarks_stay_bounded() {
 fn failed_adopt_reports_gone() {
     let mut kept = Kept::paged(3, 128, 8, 16);
     let tail: Vec<u32> = (1..=40).collect();
-    let mut held = Vec::new();
-    for _ in 0..2 {
-        let a = kept.admit_exact_snap(&tail, 0).unwrap();
-        kept.grow(a.slot, 40).unwrap();
-        kept.finish_exact_snaps(a.slot, tail.clone(), vec![(20, 6)], 40);
-        held.push(a.slot);
-    }
+    let mut held = [(); 2].map(|()| keep_tail(&mut kept, tail.clone(), vec![(20, 6)], 0));
     // Retained tails keep their snapshots through cleanup.
     assert_eq!(kept.take_gone(), Vec::<u32>::new());
     assert!(held.iter().all(|&s| kept.snap_ids(s) == [6]));
@@ -296,12 +280,7 @@ fn failed_adopt_reports_gone() {
     assert_eq!(kept.take_gone(), held);
     // A miss that drops a tail, then fails, reports it.
     let mut kept = Kept::paged(3, 128, 8, 16);
-    let tails = [1, 2].map(|t| {
-        let a = kept.admit_exact_snap(&[t; 40], 0).unwrap();
-        kept.grow(a.slot, 40).unwrap();
-        kept.finish_exact_snaps(a.slot, vec![t; 40], vec![(20, 6)], 40);
-        a.slot
-    });
+    let tails = [1, 2].map(|t| keep_tail(&mut kept, vec![t; 40], vec![(20, 6)], 0));
     let c = kept.admit_exact_snap(&[9; 64], 0).unwrap();
     kept.grow(c.slot, 64).unwrap();
     assert!(kept.admit_exact_snap(&[8; 128], 0).is_none());

@@ -33,10 +33,7 @@ fn top_logprobs_sorted() {
 #[test]
 fn think_crosses_ranks() {
     let (o1, c1) = (TokenSeq::one(1), TokenSeq::one(2));
-    let (mo, mc) = (
-        TokenSeq::from_slice(&[10, 11, 12]).unwrap(),
-        TokenSeq::from_slice(&[20, 11, 12]).unwrap(),
-    );
+    let [mo, mc] = [[10, 11, 12], [20, 11, 12]].map(|s| TokenSeq::from_slice(&s).unwrap());
     let mk_p = |open, close| {
         Some(ThinkPhase {
             open,
@@ -54,15 +51,6 @@ fn think_crosses_ranks() {
     };
     let (lim, ph) = (mk_l(o1, c1, 3, false), mk_p(o1, c1));
     let (ml, mp) = (mk_l(mo, mc, 64, true), mk_p(mo, mc));
-    let key = |r: &Request| {
-        (
-            r.think,
-            r.think_phase,
-            r.sampling.think_temperature,
-            r.logprobs,
-            r.prompt_logprobs,
-        )
-    };
     for (think, think_phase, t, logprobs, prompt_logprobs) in [
         (lim, ph, Some(0.9), Some(0), Some(0)),
         (ml, mp, Some(0.6), Some(2), Some(3)),
@@ -83,9 +71,12 @@ fn think_crosses_ranks() {
             ..Request::default()
         };
         req.encode(&mut w);
+        let got = Request::decode(&mut Reader(&w.0)).unwrap();
+        assert_eq!((got.think, got.think_phase), (think, think_phase));
+        assert_eq!(got.sampling.think_temperature, t);
         assert_eq!(
-            Request::decode(&mut Reader(&w.0)).as_ref().map(key),
-            Some(key(&req))
+            (got.logprobs, got.prompt_logprobs),
+            (logprobs, prompt_logprobs)
         );
     }
     for (v, c, b, want) in [

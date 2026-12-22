@@ -178,6 +178,17 @@ impl Run for CopyRun {
     }
 }
 
+fn copy_run(src: Vec<u8>, dst_len: usize) -> CopyRun {
+    CopyRun {
+        base: Base::default(),
+        src_base: 0x5000,
+        dst_base: 0x8000,
+        src,
+        dst: vec![0u8; dst_len],
+        ops: Vec::new(),
+    }
+}
+
 #[test]
 fn copy_pad_bf16() {
     let mk_slot = |form| Slot {
@@ -193,14 +204,7 @@ fn copy_pad_bf16() {
         let src: Vec<u8> = (0..2 * row_bytes)
             .map(|i| (i as u8).wrapping_add(1))
             .collect();
-        let mut r = CopyRun {
-            base: Base::default(),
-            src_base: 0x5000,
-            dst_base: 0x8000,
-            src: src.clone(),
-            dst: vec![0u8; 6 * row_bytes],
-            ops: Vec::new(),
-        };
+        let mut r = copy_run(src.clone(), 6 * row_bytes);
         copy_pad_rows(&mut r, mk_slot(form), 0x5000, (1, 2, 6, 8)).unwrap();
         let tail = 0x8000 + (2 * row_bytes) as u64;
         assert_eq!(
@@ -220,14 +224,7 @@ fn copy_pad_bf16() {
             );
         }
     }
-    let mut r = CopyRun {
-        base: Base::default(),
-        src_base: 0x5000,
-        dst_base: 0x8000,
-        src: vec![0u8; 64],
-        dst: vec![0u8; 64],
-        ops: Vec::new(),
-    };
+    let mut r = copy_run(vec![0u8; 64], 64);
     assert!(matches!(
         copy_pad_rows(&mut r, mk_slot(F16_FORM), 0x5000, (0, 1, 2, 8)),
         Err(Error::Run(RunError::InputShape(0)))
