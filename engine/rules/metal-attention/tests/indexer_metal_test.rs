@@ -1,4 +1,4 @@
-//! Parity tests for native Metal simdgroup_matrix Lightning Indexer.
+//! Metal Indexer parity tests (simdgroup_matrix and Metal 4 matmul2d).
 
 use tessera_attention as _;
 use tessera_kernels as _;
@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Device, Knobs, Pins, Shape, View, lower};
 use tessera_run::open;
@@ -26,19 +26,23 @@ fn token_port<const N: usize>(dims: [tessera_graph::DimName; N]) -> Port {
     }
 }
 
-fn idx_model(heads: u64, dim: u64, max_ctx: u64) -> Model {
+fn idx_model_rows(heads: u64, dim: u64, max_ctx: u64, max_rows: u64) -> Model {
     Model::new(vec![
         Dim::fixed(Hidden, 1),
         Dim::fixed(HeadDim, dim),
         Dim::fixed(Heads, heads),
         Dim::bounded(Context, max_ctx),
-        Dim::bounded(Rows, 64),
+        Dim::bounded(Rows, max_rows),
         Dim::bounded(Seqs, 4),
     ])
 }
 
-fn build_step_graph(heads: u64, dim: u64, max_ctx: u64, causal: bool) -> Graph {
-    let model = idx_model(heads, dim, max_ctx);
+fn idx_model(heads: u64, dim: u64, max_ctx: u64) -> Model {
+    idx_model_rows(heads, dim, max_ctx, 64)
+}
+
+fn build_step_graph_rows(heads: u64, dim: u64, max_ctx: u64, max_rows: u64, causal: bool) -> Graph {
+    let model = idx_model_rows(heads, dim, max_ctx, max_rows);
     let u32_row = TensorType::new([Rows], DType::U32);
     let [q, k, w, slots, positions] = model.entry(
         EntryKind::Step,
@@ -69,6 +73,29 @@ fn build_step_graph(heads: u64, dim: u64, max_ctx: u64, causal: bool) -> Graph {
         scores
     };
     model.finish([(Role::Logits, &out)])
+}
+
+fn build_step_graph(heads: u64, dim: u64, max_ctx: u64, causal: bool) -> Graph {
+    build_step_graph_rows(heads, dim, max_ctx, 64, causal)
+}
+
+fn step_inputs(
+    draws: &mut Noise,
+    heads: u64,
+    dim: u64,
+    slots: Vec<u32>,
+    pos: Vec<u32>,
+) -> ([Tensor; 5], usize, u64) {
+    let n = slots.len();
+    let furthest = *pos.iter().max().unwrap() as u64 + 1;
+    let inputs = [
+        draws.tensor(vec![n, heads as usize, dim as usize]),
+        draws.tensor(vec![n, dim as usize]),
+        draws.tensor(vec![n, 1, heads as usize]),
+        Tensor::u32(vec![n], slots),
+        Tensor::u32(vec![n], pos),
+    ];
+    (inputs, n, furthest)
 }
 
 fn assert_close_scores(got: &[f32], want: &[f32], tol: f32, tag: &str) {
@@ -131,15 +158,7 @@ fn indexer_metal_ragged_matches() {
             ];
             for spec in steps {
                 let (slots, pos) = rows(spec);
-                let n = slots.len();
-                let furthest = *pos.iter().max().unwrap() as u64 + 1;
-                let inputs = [
-                    draws.tensor(vec![n, heads as usize, dim as usize]),
-                    draws.tensor(vec![n, dim as usize]),
-                    draws.tensor(vec![n, 1, heads as usize]),
-                    Tensor::u32(vec![n], slots),
-                    Tensor::u32(vec![n], pos),
-                ];
+                let (inputs, n, furthest) = step_inputs(&mut draws, heads, dim, slots, pos);
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                 let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
                 let mut device = Device::guess(&settings)
@@ -578,6 +597,123 @@ fn tree_indexer_metal_matches() {
                 kv_form.name(),
                 layout.name()
             );
+            assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
+        }
+    }
+}
+
+#[test]
+fn tx_dispatch_on_metal4() {
+    let mut m5 = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    m5.limits.msl_bfloat = true;
+    m5.limits.tensor_ops = true;
+    let g = build_step_graph(8, 128, 131_072, true);
+    let sizes = [(Seqs, 4), (Rows, 512), (Context, 131_072)];
+    let entry = |dev: &Device, gr: &Graph, sz: &[(tessera_graph::DimName, u64)], k: &str| {
+        let p = lower(gr, 0, sz, dev).unwrap();
+        p.steps
+            .iter()
+            .find(|s| s.kernel.name() == k)
+            .unwrap()
+            .kernel
+            .source()
+            .entry()
+            .to_string()
+    };
+    for (k_form, w_tx, w_qt) in [
+        (
+            BF16_FORM as &'static dyn Stored,
+            "idx_tx_128_bf16",
+            "idx_qt_128_bf16",
+        ),
+        (F16_FORM, "idx_tx_128_f16", "idx_qt_128_f16"),
+        (FP8_FORM, "idx_tx_128_fp8", "idx_qt_128_fp8"),
+    ] {
+        let dev = Device::guess(&host())
+            .on(m5.clone())
+            .pinned(Pins::default().kept(k_form));
+        assert_eq!(entry(&dev, &g, &sizes, "indexer_metal"), w_tx);
+        let mut d = dev.clone();
+        d.knobs.parse("indexer_metal:tx_min_rows=999999").unwrap();
+        assert_eq!(entry(&d, &g, &sizes, "indexer_metal"), w_qt);
+    }
+    let gt = build_tree_idx_graph(8, 128, 256);
+    let dev_t = Device::guess(&host())
+        .on(m5)
+        .pinned(Pins::default().kept(FP8_FORM));
+    assert_eq!(
+        entry(
+            &dev_t,
+            &gt,
+            &[(Seqs, 4), (Rows, 16), (Context, 64)],
+            "tree_indexer_metal"
+        ),
+        "tidx_tx_128_fp8"
+    );
+}
+
+#[test]
+fn indexer_metal_tx_parity() {
+    let Some(settings) = metal() else {
+        return;
+    };
+    let mut draws = Noise(733);
+    let (f32f, bf, f16, fp8) = (
+        F32_FORM as &dyn Stored,
+        BF16_FORM as &dyn Stored,
+        F16_FORM as &dyn Stored,
+        FP8_FORM as &dyn Stored,
+    );
+    let (dn, pg) = (kept::DENSE as &dyn Layout, &kept::PAGED16 as &dyn Layout);
+    let cases = [
+        (4, 128, bf, fp8, dn, 1.5, "tile_keys=256"),
+        (8, 128, bf, fp8, pg, 1.5, "tile_keys=256"),
+        (8, 128, f32f, fp8, dn, 1.5, "tile_keys=512"),
+        (8, 128, f16, fp8, pg, 1.5, "tile_keys=256"),
+        (8, 128, bf, bf, pg, 0.5, "tile_keys=512"),
+        (8, 128, f16, f16, dn, 0.5, "tile_keys=256"),
+        (32, 128, bf, fp8, pg, 2.5, "tile_keys=256"),
+        (64, 128, bf, bf, dn, 1.0, "tile_keys=256"),
+        (8, 64, bf, bf, pg, 0.5, "tile_keys=256"),
+    ];
+    for &(heads, dim, act_form, kv_form, layout, tol, knob) in &cases {
+        let g = build_step_graph_rows(heads, dim, 4096, 512, true);
+        let mut pins = Pins::default().kept(kv_form);
+        if act_form.name() != "f32" {
+            pins = pins.activations(act_form);
+        }
+        let (mut store, mut runner) = (Store::default(), None);
+        // Ragged multi-slot prefill and non-aligned tail rows.
+        let steps: [&[(u32, u32, u32)]; 2] = [
+            &[(0, 0, 260), (1, 0, 130)],
+            &[(0, 260, 73), (1, 130, 35), (2, 0, 64)],
+        ];
+        for spec in steps {
+            let (slots, pos) = rows(spec);
+            let (inputs, n, furthest) = step_inputs(&mut draws, heads, dim, slots, pos);
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            let mut dev = Device::guess(&settings)
+                .favoring("indexer_metal")
+                .pinned(pins.clone());
+            dev.kept = layout;
+            dev.knobs.parse(&format!("indexer_metal:{knob}")).unwrap();
+            let plan = lower(
+                &g,
+                0,
+                &[(Seqs, 4), (Rows, n as u64), (Context, furthest)],
+                &dev,
+            )
+            .unwrap();
+            let st = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "indexer_metal")
+                .unwrap();
+            if dev.platform.limits.tensor_ops {
+                assert!(st.kernel.source().entry().starts_with("idx_tx"));
+            }
+            let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
+            let tag = format!("tx h={heads} d={dim} {} {knob}", kv_form.name());
             assert_close_scores(got.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
         }
     }

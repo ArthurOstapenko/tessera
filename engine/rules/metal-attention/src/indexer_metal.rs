@@ -1,4 +1,4 @@
-//! Native Metal simdgroup_matrix Lightning Indexer scoring kernel.
+//! Metal Lightning Indexer (simdgroup_matrix and Metal 4 matmul2d).
 
 use tessera_attention::group_plan::{IndexerSizes as Sizes, find_indexer_site as find_site};
 use tessera_graph::{DType, Order, Stage};
@@ -15,28 +15,53 @@ const TINY_KEYS: usize = 2048;
 const SMALL_ROWS: usize = 4;
 const QT_MIN_ROWS: usize = 16;
 const TREE_QT_MIN_ROWS: usize = 4;
+const TX_MIN_ROWS: usize = 8;
+const TREE_TX_MIN_ROWS: usize = 4;
+const TX_BM: usize = 64;
+const TX_MAX_Q: usize = 16;
+const TX_SMEM: usize = 17_920;
 const SOURCE: &str = concat!(
+    include_str!("kv.metal"),
+    include_str!("indexer_metal.metal")
+);
+const SOURCE_M4: &str = concat!(
+    "// tessera:safe_math\n// tessera:metal4\n",
     include_str!("kv.metal"),
     include_str!("indexer_metal.metal")
 );
 /// Low default guess so Metal prefers native MMA indexer scoring.
 const GUESS: f64 = 1.0e-12;
 
-// Capped at IDX_MAX_TILE = 256 to match acc_s in indexer_metal.metal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum IdxMode {
+    Row,
+    Qt,
+    Tx,
+}
+
+impl IdxMode {
+    fn is_tx(self) -> bool {
+        matches!(self, Self::Tx)
+    }
+}
+
+// Row mode clamps to IDX_MAX_TILE = 256.
 tessera_lower::knob_table! {
     kernel "indexer_metal";
-    tile_keys, knob 32..=256, unset;
+    tile_keys, knob 32..=4096, unset;
     tiny_keys = TINY_KEYS, knob 128..=8192;
     small_rows = SMALL_ROWS, knob 1..=32;
     qt_min_rows = QT_MIN_ROWS, knob 1..=u32::MAX as u64;
+    tx_min_rows = TX_MIN_ROWS, knob 1..=u32::MAX as u64;
 }
 
 tessera_lower::knob_table! {
     kernel "tree_indexer_metal" as TreeTune;
-    tile_keys, knob 32..=256, unset;
+    tile_keys, knob 32..=4096, unset;
     tiny_keys = TINY_KEYS, knob 128..=8192;
     small_rows = SMALL_ROWS, knob 1..=32;
     qt_min_rows = TREE_QT_MIN_ROWS, knob 1..=u32::MAX as u64;
+    tx_min_rows = TREE_TX_MIN_ROWS, knob 1..=u32::MAX as u64;
 }
 
 pub(crate) fn plain_fmt(form: &dyn Stored) -> Option<usize> {
@@ -85,9 +110,26 @@ const QT_128: [(&str, usize, usize, usize); 4] = [
     ("idx_qt_128_fp8", 28_672, 64, 32),
 ];
 
-fn pick_entry(dim: usize, k_form: &dyn Stored, qt: bool) -> Option<(&'static str, usize)> {
+fn pick_tx_entry(dim: usize, k_form: &dyn Stored) -> Option<(&'static str, usize)> {
+    if dim > 128 {
+        return None;
+    }
+    let fi = match k_form.name() {
+        "bf16" => 0,
+        "f16" => 1,
+        "fp8" => 2,
+        _ => return None,
+    };
+    const NAMES: [&str; 3] = ["idx_tx_128_bf16", "idx_tx_128_f16", "idx_tx_128_fp8"];
+    Some((NAMES[fi], TX_SMEM))
+}
+
+fn pick_entry(dim: usize, k_form: &dyn Stored, mode: IdxMode) -> Option<(&'static str, usize)> {
+    if mode.is_tx() {
+        return pick_tx_entry(dim, k_form);
+    }
     let fi = k_fmt_idx(k_form)?;
-    if qt {
+    if matches!(mode, IdxMode::Qt) {
         if dim <= 128 {
             return Some((QT_128[fi].0, QT_128[fi].1));
         }
@@ -105,21 +147,34 @@ fn pick_entry(dim: usize, k_form: &dyn Stored, qt: bool) -> Option<(&'static str
     None
 }
 
-fn qt_block(s: &Sizes) -> (usize, usize) {
-    let (_, _, q_rows, bk) = QT_128[k_fmt_idx(s.k_form).expect("verified k_form")];
-    let h_stride = if s.heads <= 4 { 4 } else { 8 };
-    (q_rows / h_stride, bk)
+fn mode_block(heads: usize, k_form: &dyn Stored, mode: IdxMode) -> Option<(usize, usize)> {
+    match mode {
+        IdxMode::Row => None,
+        IdxMode::Qt => {
+            let (_, _, q_rows, bk) = QT_128[k_fmt_idx(k_form).expect("verified k_form")];
+            let h_stride = if heads <= 4 { 4 } else { 8 };
+            Some((q_rows / h_stride, bk))
+        }
+        IdxMode::Tx => Some(((2 * (TX_BM / heads)).min(TX_MAX_Q), 32)),
+    }
 }
 
-fn tile_keys(s: &Sizes, qt: bool, tune: Tune<'_>) -> usize {
+fn tile_keys(s: &Sizes, mode: IdxMode, tune: Tune<'_>) -> usize {
     if let Some(forced) = tune.tile_keys() {
-        return forced;
+        return if matches!(mode, IdxMode::Row) {
+            forced.min(256)
+        } else {
+            forced
+        };
     }
     let tiny_keys = tune.tiny_keys();
-    if qt {
-        let (bq, _) = qt_block(s);
+    if let Some((bq, _)) = mode_block(s.heads, s.k_form, mode) {
         return if s.out_keys() <= tiny_keys && s.rows.div_ceil(bq) <= 8 {
             64
+        } else if mode.is_tx() && s.out_keys() >= 65_536 {
+            1024
+        } else if mode.is_tx() && s.out_keys() >= 32_768 {
+            512
         } else {
             256
         };
@@ -142,12 +197,39 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, sizes.rows));
     let qt = sizes.heads <= 8 && sizes.dim <= 128 && sizes.rows >= tune.qt_min_rows();
-    let tile = tile_keys(&sizes, qt, tune);
-    Some(vec![Draft::new(
-        IndexerMetal { sizes, tile, qt },
-        reads,
-        sizes.out_len(),
-    )])
+    let legacy_mode = if qt { IdxMode::Qt } else { IdxMode::Row };
+    let legacy_tile = tile_keys(&sizes, legacy_mode, tune);
+    let mut drafts = vec![
+        Draft::new(
+            IndexerMetal {
+                sizes,
+                tile: legacy_tile,
+                mode: legacy_mode,
+            },
+            reads.clone(),
+            sizes.out_len(),
+        )
+        .choice(0),
+    ];
+    if sizes.heads <= TX_BM
+        && sizes.rows >= tune.tx_min_rows()
+        && pick_tx_entry(sizes.dim, sizes.k_form).is_some()
+    {
+        let tx_tile = tile_keys(&sizes, IdxMode::Tx, tune);
+        drafts.push(
+            Draft::new(
+                IndexerMetal {
+                    sizes,
+                    tile: tx_tile,
+                    mode: IdxMode::Tx,
+                },
+                reads,
+                sizes.out_len(),
+            )
+            .choice(1),
+        );
+    }
+    Some(drafts)
 }
 
 tessera_lower::rule!(
@@ -163,14 +245,14 @@ fn fits(s: &Sizes) -> bool {
         && s.heads > 0
         && s.dim >= 8
         && s.dim.is_multiple_of(8)
-        && pick_entry(s.dim, s.k_form, false).is_some()
+        && pick_entry(s.dim, s.k_form, IdxMode::Row).is_some()
         && plain_fmt(s.q_form).is_some()
         && plain_fmt(s.w_form).is_some()
         && plain_fmt(s.out_form).is_some()
         && (!s.ragged || kept_params(s.kept, s.context).is_some())
 }
 
-/// Native Metal simdgroup_matrix Lightning Indexer scoring kernel.
+/// Native Metal Lightning Indexer scoring kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "indexer_metal",
@@ -178,22 +260,33 @@ fn fits(s: &Sizes) -> bool {
     sizes = [self.sizes.rows, self.sizes.out_keys(), self.sizes.heads, self.sizes.dim],
     work = self.sizes.out_len() * self.sizes.heads * self.sizes.dim,
     guess = GUESS,
-    needs = metal_needs(&self.sizes, self.qt),
+    needs = idx_needs(pick_entry(self.sizes.dim, self.sizes.k_form, self.mode).expect("verified entry").1, self.mode),
     accepts = metal_accepts,
     emits = metal_emits,
-    source = metal_source(&self.sizes, self.qt),
+    source = idx_source(pick_entry(self.sizes.dim, self.sizes.k_form, self.mode).expect("verified entry").0, self.mode),
     launches = metal_launches,
     load = metal_load,
 )]
 struct IndexerMetal {
     sizes: Sizes,
     tile: usize,
-    qt: bool,
+    mode: IdxMode,
 }
 
-fn metal_needs(s: &Sizes, qt: bool) -> Needs {
-    let (_, smem) = pick_entry(s.dim, s.k_form, qt).expect("verified entry");
-    Needs::metal(THREADS, smem)
+fn idx_needs(smem: usize, mode: IdxMode) -> Needs {
+    if mode.is_tx() {
+        Needs {
+            msl_bfloat: true,
+            tensor_ops: true,
+            ..Needs::metal(THREADS, smem)
+        }
+    } else {
+        Needs::metal(THREADS, smem)
+    }
+}
+
+fn idx_source(entry: &'static str, mode: IdxMode) -> Source {
+    Source::metal(if mode.is_tx() { SOURCE_M4 } else { SOURCE }, entry)
 }
 
 fn metal_accepts(k: &IndexerMetal, input: usize, form: &dyn Stored) -> bool {
@@ -204,29 +297,40 @@ fn metal_emits(k: &IndexerMetal, form: &dyn Stored) -> bool {
     k.sizes.emits(form)
 }
 
-fn metal_source(s: &Sizes, qt: bool) -> Source {
-    let (entry, _) = pick_entry(s.dim, s.k_form, qt).expect("verified entry");
-    Source::metal(SOURCE, entry)
-}
-
 fn idx_load_model(
     rows: usize,
     out_keys: usize,
     heads: usize,
     dim: usize,
     tile: usize,
-    qt_blk: Option<(usize, usize)>,
+    mode: IdxMode,
     forms: [&'static dyn Stored; 3],
 ) -> Load {
-    let (down, trips) = match qt_blk {
-        Some((bq, bk)) => (rows.div_ceil(bq), tile.div_ceil(bk) as f64),
-        None => (rows, tile.div_ceil(64) as f64 * heads.div_ceil(8) as f64),
-    };
     let [q_form, k_form, out_form] = forms;
+    let blk = mode_block(heads, k_form, mode);
+    let (down, trips, tile_flops) = match blk {
+        Some((bq, bk)) => (
+            rows.div_ceil(bq),
+            tile.div_ceil(bk) as f64,
+            (2 * bq * heads * bk * dim) as f64 / THREADS as f64,
+        ),
+        None => (
+            rows,
+            tile.div_ceil(64) as f64 * heads.div_ceil(8) as f64,
+            (2 * 8 * 64 * dim) as f64 / THREADS as f64,
+        ),
+    };
+    let mut trip = tessera_lower::Ops::default();
+    if mode.is_tx() {
+        trip.tensor_flops = tile_flops;
+    } else {
+        trip.tile_flops = tile_flops;
+    }
     Load {
         threads: out_keys.div_ceil(tile) * down * THREADS,
         group: THREADS,
         trips,
+        trip,
         reads: vec![
             k_form.bytes(down * out_keys * dim) as f64,
             q_form.bytes(rows * heads * dim) as f64,
@@ -239,14 +343,13 @@ fn idx_load_model(
 
 fn metal_load(k: &IndexerMetal, _: usize) -> Option<Load> {
     let s = &k.sizes;
-    let blk = k.qt.then(|| qt_block(s));
     Some(idx_load_model(
         s.rows,
         s.out_keys(),
         s.heads,
         s.dim,
         k.tile,
-        blk,
+        k.mode,
         [s.q_form, s.k_form, s.out_form],
     ))
 }
@@ -285,10 +388,9 @@ fn idx_launch(
 fn metal_launches(k: &IndexerMetal, step: &Step) -> Vec<Launch> {
     let s = &k.sizes;
     let tk = k.tile;
-    let down = if k.qt {
-        s.rows.div_ceil(qt_block(s).0)
-    } else {
-        s.rows
+    let down = match mode_block(s.heads, s.k_form, k.mode) {
+        Some((bq, _)) => s.rows.div_ceil(bq),
+        None => s.rows,
     };
     let (kept_mode, kept_param, page_shift, page_mask) = if s.ragged {
         kept_params(s.kept, s.context).expect("verified layout")
@@ -335,9 +437,22 @@ fn metal_launches(k: &IndexerMetal, step: &Step) -> Vec<Launch> {
     )
 }
 
-fn pick_tree_entry(dim: usize, k_form: &dyn Stored, qt: bool) -> Option<(&'static str, usize)> {
+fn pick_tree_entry(dim: usize, k_form: &dyn Stored, mode: IdxMode) -> Option<(&'static str, usize)> {
+    if mode.is_tx() {
+        if dim > 128 {
+            return None;
+        }
+        let fi = match k_form.name() {
+            "bf16" => 0,
+            "f16" => 1,
+            "fp8" => 2,
+            _ => return None,
+        };
+        const NAMES: [&str; 3] = ["tidx_tx_128_bf16", "tidx_tx_128_f16", "tidx_tx_128_fp8"];
+        return Some((NAMES[fi], TX_SMEM));
+    }
     let fi = k_fmt_idx(k_form)?;
-    if qt {
+    if matches!(mode, IdxMode::Qt) {
         const NAMES: [&str; 4] = [
             "tidx_qt_128_f32",
             "tidx_qt_128_bf16",
@@ -382,11 +497,6 @@ impl TreeIdxSpec {
     fn out_len(&self) -> usize {
         self.rows * self.out_keys
     }
-
-    fn qt_block(&self) -> (usize, usize) {
-        let (_, _, q_rows, bk) = QT_128[k_fmt_idx(self.k_form).expect("verified k_form")];
-        (q_rows / if self.heads <= 4 { 4 } else { 8 }, bk)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -396,10 +506,10 @@ impl TreeIdxSpec {
     sizes = [self.spec.rows, self.spec.out_keys, self.spec.heads, self.spec.dim],
     work = self.spec.out_len() * self.spec.heads * self.spec.dim,
     guess = GUESS,
-    needs = tidx_needs(&self.spec, self.qt),
+    needs = idx_needs(pick_tree_entry(self.spec.dim, self.spec.k_form, self.mode).expect("verified entry").1, self.mode),
     accepts = tidx_accepts,
     emits = form.name() == self.spec.out_form.name(),
-    source = tidx_source(&self.spec, self.qt),
+    source = idx_source(pick_tree_entry(self.spec.dim, self.spec.k_form, self.mode).expect("verified entry").0, self.mode),
     launches = tidx_launches,
     load = tidx_load,
     load_key = tidx_key(self),
@@ -407,14 +517,14 @@ impl TreeIdxSpec {
 struct TreeIndexerMetal {
     spec: TreeIdxSpec,
     tile: usize,
-    qt: bool,
+    mode: IdxMode,
 }
 
 fn tidx_key(k: &TreeIndexerMetal) -> u64 {
     let s = &k.spec;
     load_key((
         (s.rows, s.out_keys, s.keys, s.context, s.heads, s.dim),
-        (s.kept.name(), s.sparse, k.tile, k.qt),
+        (s.kept.name(), s.sparse, k.tile, k.mode),
         (
             s.q_form.name(),
             s.k_form.name(),
@@ -422,16 +532,6 @@ fn tidx_key(k: &TreeIndexerMetal) -> u64 {
             s.out_form.name(),
         ),
     ))
-}
-
-fn tidx_needs(s: &TreeIdxSpec, qt: bool) -> Needs {
-    let (_, smem) = pick_tree_entry(s.dim, s.k_form, qt).expect("verified entry");
-    Needs::metal(THREADS, smem)
-}
-
-fn tidx_source(s: &TreeIdxSpec, qt: bool) -> Source {
-    let (entry, _) = pick_tree_entry(s.dim, s.k_form, qt).expect("verified entry");
-    Source::metal(SOURCE, entry)
 }
 
 fn tidx_accepts(k: &TreeIndexerMetal, input: usize, form: &dyn Stored) -> bool {
@@ -446,14 +546,13 @@ fn tidx_accepts(k: &TreeIndexerMetal, input: usize, form: &dyn Stored) -> bool {
 
 fn tidx_load(k: &TreeIndexerMetal, _: usize) -> Option<Load> {
     let s = &k.spec;
-    let blk = k.qt.then(|| s.qt_block());
     Some(idx_load_model(
         s.rows,
         s.out_keys,
         s.heads,
         s.dim,
         k.tile,
-        blk,
+        k.mode,
         [s.q_form, s.k_form, s.out_form],
     ))
 }
@@ -461,10 +560,9 @@ fn tidx_load(k: &TreeIndexerMetal, _: usize) -> Option<Load> {
 fn tidx_launches(k: &TreeIndexerMetal, step: &Step) -> Vec<Launch> {
     let s = &k.spec;
     let tk = k.tile;
-    let down = if k.qt {
-        s.rows.div_ceil(s.qt_block().0)
-    } else {
-        s.rows
+    let down = match mode_block(s.heads, s.k_form, k.mode) {
+        Some((bq, _)) => s.rows.div_ceil(bq),
+        None => s.rows,
     };
     let (kept_mode, kept_param, page_shift, page_mask) =
         kept_params(s.kept, s.context).expect("verified layout");
@@ -521,7 +619,7 @@ fn propose_tree(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         plain(tree.node(by_head).form),
         writable(node.form),
     );
-    pick_tree_entry(dim, k_form, false)?;
+    pick_tree_entry(dim, k_form, IdxMode::Row)?;
     plain_fmt(q_form)?;
     plain_fmt(w_form)?;
     plain_fmt(out_form)?;
@@ -541,11 +639,21 @@ fn propose_tree(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let tune = TreeTune::at(&tree.knobs, plan_target(tree, rows));
     let qt = heads <= 8 && dim <= 128 && rows >= tune.qt_min_rows();
-    let tile = tune.tile_keys().unwrap_or_else(|| {
+    let legacy_mode = if qt { IdxMode::Qt } else { IdxMode::Row };
+    let tree_tile = |mode: IdxMode| -> usize {
+        if let Some(forced) = tune.tile_keys() {
+            return if matches!(mode, IdxMode::Row) {
+                forced.min(256)
+            } else {
+                forced
+            };
+        }
         let tiny = tune.tiny_keys();
-        if qt {
-            if out_keys <= tiny && rows.div_ceil(spec.qt_block().0) <= 8 {
+        if let Some((bq, _)) = mode_block(heads, k_form, mode) {
+            if out_keys <= tiny && rows.div_ceil(bq) <= 8 {
                 64
+            } else if mode.is_tx() && out_keys >= 4096 {
+                512
             } else {
                 256
             }
@@ -556,13 +664,38 @@ fn propose_tree(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             256
         }
-    });
+    };
     let reads = [q, k_append, by_head, slots, tree_meta];
-    Some(vec![Draft::new(
-        TreeIndexerMetal { spec, tile, qt },
-        reads,
-        spec.out_len(),
-    )])
+    let mut drafts = vec![
+        Draft::new(
+            TreeIndexerMetal {
+                spec,
+                tile: tree_tile(legacy_mode),
+                mode: legacy_mode,
+            },
+            reads,
+            spec.out_len(),
+        )
+        .choice(0),
+    ];
+    if heads <= TX_BM
+        && rows >= tune.tx_min_rows()
+        && pick_tree_entry(dim, k_form, IdxMode::Tx).is_some()
+    {
+        drafts.push(
+            Draft::new(
+                TreeIndexerMetal {
+                    spec,
+                    tile: tree_tile(IdxMode::Tx),
+                    mode: IdxMode::Tx,
+                },
+                reads,
+                spec.out_len(),
+            )
+            .choice(1),
+        );
+    }
+    Some(drafts)
 }
 
 tessera_lower::rule!("tree_indexer_metal", propose_tree, lacks = LACKS);

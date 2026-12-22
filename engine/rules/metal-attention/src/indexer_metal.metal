@@ -474,6 +474,95 @@ static inline void idx_qt_finish_tile(
     }
 }
 
+template <bool TREE>
+static inline void idx_qt_init_hdr(
+    thread const IdxParams &p,
+    uint r0,
+    uint nr,
+    threadgroup IdxQtHdr &hdr) {
+    uint min_from = p.out_keys;
+    uint max_to = 0u;
+    uint ng = 0u;
+    uint empty_mask = 0u;
+    for (uint i = 0u; i < nr; i++) {
+        uint slot = 0u, from = 0u, to = 0u;
+        if constexpr (TREE) {
+            uint base = 0u;
+            ulong mask = 0ull;
+            idx_tree_meta(p.positions, r0 + i, p.live_keys, base, mask, to);
+            hdr.q_base[i] = base;
+            hdr.q_mlo[i] = uint(mask);
+            hdr.q_mhi[i] = uint(mask >> 32u);
+            hdr.q_from[i] = 0u;
+            hdr.q_to[i] = to;
+            if (to == 0u) {
+                empty_mask |= (1u << i);
+                continue;
+            }
+            slot = p.slots[r0 + i];
+        } else {
+            IdxWindow win = idx_row_window(r0 + i, p);
+            slot = win.slot;
+            from = win.from;
+            to = win.to;
+            hdr.q_from[i] = from;
+            hdr.q_to[i] = to;
+        }
+        if (from < min_from) min_from = from;
+        if (to > max_to) max_to = to;
+        uint g = 0u;
+        for (; g < ng; g++) {
+            if (hdr.grp_slot[g] == slot) break;
+        }
+        if (g == ng) {
+            hdr.grp_slot[ng] = slot;
+            hdr.grp_mask[ng] = 1u << i;
+            hdr.grp_from[ng] = from;
+            hdr.grp_to[ng] = to;
+            ng++;
+        } else {
+            hdr.grp_mask[g] |= 1u << i;
+            if (from < hdr.grp_from[g]) hdr.grp_from[g] = from;
+            if (to > hdr.grp_to[g]) hdr.grp_to[g] = to;
+        }
+    }
+    hdr.n_groups = ng;
+    hdr.min_from = min_from;
+    hdr.max_to = max_to;
+    hdr.empty_mask = empty_mask;
+}
+
+template <uint NTH, bool TREE>
+static inline bool idx_qt_handle_empty(
+    thread const IdxParams &p,
+    threadgroup const IdxQtHdr &hdr,
+    uint r0, uint nr, uint j_begin, uint j_end, uint tid) {
+    uint span = j_end - j_begin;
+    if (j_begin >= hdr.max_to || j_end <= hdr.min_from) {
+        uint tot = nr * span;
+        for (uint idx = tid; idx < tot; idx += NTH) {
+            uint qi = idx / span;
+            uint j = j_begin + (idx - qi * span);
+            kv_store1(p.out_buf, ulong(r0 + qi) * p.out_keys + j, -INFINITY, p.out_fmt);
+        }
+        return true;
+    }
+    if constexpr (TREE) {
+        uint em = hdr.empty_mask;
+        if (em != 0u) {
+            for (uint qi = 0u; qi < nr; qi++) {
+                if (((em >> qi) & 1u) != 0u) {
+                    ulong out_row = ulong(r0 + qi) * p.out_keys;
+                    for (uint idx = tid; idx < span; idx += NTH) {
+                        kv_store1(p.out_buf, out_row + j_begin + idx, -INFINITY, p.out_fmt);
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // Query-tiled Metal MMA indexer sharing K tiles across rows.
 template <uint K_FMT, uint Q_TILES, uint BK, uint STRIDE, typename T, typename T4, typename Mat8, bool TREE = false>
 static inline void idx_qt_mma_body(
@@ -491,86 +580,10 @@ static inline void idx_qt_mma_body(
     if (r0 >= p.rows || j_begin >= j_end) return;
     uint nr = min(bq, p.rows - r0);
 
-    if (tid == 0u) {
-        uint min_from = p.out_keys;
-        uint max_to = 0u;
-        uint ng = 0u;
-        uint empty_mask = 0u;
-        for (uint i = 0u; i < nr; i++) {
-            uint slot = 0u, from = 0u, to = 0u;
-            if constexpr (TREE) {
-                uint base = 0u;
-                ulong mask = 0ull;
-                idx_tree_meta(p.positions, r0 + i, p.live_keys, base, mask, to);
-                sm.h.q_base[i] = base;
-                sm.h.q_mlo[i] = uint(mask);
-                sm.h.q_mhi[i] = uint(mask >> 32u);
-                sm.h.q_from[i] = 0u;
-                sm.h.q_to[i] = to;
-                if (to == 0u) {
-                    empty_mask |= (1u << i);
-                    continue;
-                }
-                slot = p.slots[r0 + i];
-                from = 0u;
-            } else {
-                IdxWindow win = idx_row_window(r0 + i, p);
-                slot = win.slot;
-                from = win.from;
-                to = win.to;
-                sm.h.q_from[i] = from;
-                sm.h.q_to[i] = to;
-            }
-            if (from < min_from) min_from = from;
-            if (to > max_to) max_to = to;
-            uint g = 0u;
-            for (; g < ng; g++) {
-                if (sm.h.grp_slot[g] == slot) break;
-            }
-            if (g == ng) {
-                sm.h.grp_slot[ng] = slot;
-                sm.h.grp_mask[ng] = 1u << i;
-                sm.h.grp_from[ng] = from;
-                sm.h.grp_to[ng] = to;
-                ng++;
-            } else {
-                sm.h.grp_mask[g] |= 1u << i;
-                if (from < sm.h.grp_from[g]) sm.h.grp_from[g] = from;
-                if (to > sm.h.grp_to[g]) sm.h.grp_to[g] = to;
-            }
-        }
-        sm.h.n_groups = ng;
-        sm.h.min_from = min_from;
-        sm.h.max_to = max_to;
-        sm.h.empty_mask = empty_mask;
-    }
+    if (tid == 0u) idx_qt_init_hdr<TREE>(p, r0, nr, sm.h);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (j_begin >= sm.h.max_to || j_end <= sm.h.min_from) {
-        uint span = j_end - j_begin;
-        uint tot = nr * span;
-        for (uint idx = tid; idx < tot; idx += IDX_THREADS) {
-            uint qi = idx / span;
-            uint j = j_begin + (idx - qi * span);
-            kv_store1(p.out_buf, ulong(r0 + qi) * p.out_keys + j, -INFINITY, p.out_fmt);
-        }
-        return;
-    }
-
-    if constexpr (TREE) {
-        uint em = sm.h.empty_mask;
-        if (em != 0u) {
-            uint span = j_end - j_begin;
-            for (uint qi = 0u; qi < nr; qi++) {
-                if (((em >> qi) & 1u) != 0u) {
-                    ulong out_row = ulong(r0 + qi) * p.out_keys;
-                    for (uint idx = tid; idx < span; idx += IDX_THREADS) {
-                        kv_store1(p.out_buf, out_row + j_begin + idx, -INFINITY, p.out_fmt);
-                    }
-                }
-            }
-        }
-    }
+    if (idx_qt_handle_empty<IDX_THREADS, TREE>(p, sm.h, r0, nr, j_begin, j_end, tid)) return;
 
     if (tid < Q_ROWS) {
         uint qi = tid / h_stride;
@@ -682,3 +695,220 @@ IDX_ENTRY(tidx_qt_128_f32, IdxQtSmem, idx_qt_mma_body, KV_F32, 1u, 16u, 136u, fl
 IDX_ENTRY(tidx_qt_128_bf16, IdxQtSmem, idx_qt_mma_body, KV_BF16, 2u, 32u, 136u, half, half4, simdgroup_half8x8, true)
 IDX_ENTRY(tidx_qt_128_f16, IdxQtSmem, idx_qt_mma_body, KV_F16, 2u, 32u, 136u, half, half4, simdgroup_half8x8, true)
 IDX_ENTRY(tidx_qt_128_fp8, IdxQtSmem, idx_qt_mma_body, KV_FP8, 2u, 32u, 136u, half, half4, simdgroup_half8x8, true)
+
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace mpp::tensor_ops;
+using IdxDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
+using IdxDevB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+using IdxDevH = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+using IdxTgB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
+using IdxTgF = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
+
+template <uint FMT>
+static inline ulong2 idx_tx_load8_bf16(device const uchar *buf, ulong off) {
+    if constexpr (FMT == KV_BF16) {
+        return *(device const ulong2 *)(buf + (off << 1u));
+    } else if constexpr (FMT == KV_F16) {
+        half4 h0 = *(device const half4 *)(buf + (off << 1u));
+        half4 h1 = *(device const half4 *)(buf + ((off + 4ul) << 1u));
+        return ulong2(as_type<ulong>(bfloat4(float4(h0))), as_type<ulong>(bfloat4(float4(h1))));
+    } else {
+        float4 f0 = float4(kv_fp8_h4(*(device const uchar4 *)(buf + off)));
+        float4 f1 = float4(kv_fp8_h4(*(device const uchar4 *)(buf + off + 4ul)));
+        return ulong2(as_type<ulong>(bfloat4(f0)), as_type<ulong>(bfloat4(f1)));
+    }
+}
+
+template <uint K_FMT, uint BK, uint K_STRIDE, uint NTH>
+static inline void idx_tx_load_k(
+    thread const IdxParams &p,
+    uint slot, uint j0, uint g_from, uint g_to, uint j_lim, uint tid,
+    threadgroup bfloat *dst) {
+    uint d8 = p.dim >> 3u;
+    constexpr uint LPR = 8u, RPP = NTH / LPR;
+    uint kr0 = tid / LPR, kt = tid - kr0 * LPR;
+    for (uint kr = kr0; kr < BK; kr += RPP) {
+        uint j = j0 + kr;
+        if (j >= g_from && j < g_to && j < j_lim) {
+            uint krow = (p.ragged == 1u)
+                ? kv_kept_row(slot, j, p.kept_mode, p.kept_param, p.page_shift, p.page_mask, p.page_table)
+                : (slot * p.out_keys + j);
+            ulong base = ulong(krow) * p.dim;
+            for (uint q8 = kt; q8 < d8; q8 += LPR) {
+                *(threadgroup ulong2 *)(dst + kr * K_STRIDE + q8 * 8u) =
+                    idx_tx_load8_bf16<K_FMT>(p.k_buf, base + ulong(q8) * 8ul);
+            }
+        } else {
+            for (uint q8 = kt; q8 < d8; q8 += LPR) {
+                *(threadgroup ulong2 *)(dst + kr * K_STRIDE + q8 * 8u) = ulong2(0ul);
+            }
+        }
+    }
+}
+
+template <uint BK, uint K_STRIDE>
+struct IdxTx128Smem {
+    bfloat k_s[BK * K_STRIDE];
+    float s_s[64u * BK];
+    float w_s[128u];
+    IdxQtHdr h;
+};
+
+template <uint BK, uint NTH, bool TREE>
+static inline void idx_tx_reduce_store(
+    thread const IdxParams &p,
+    threadgroup const float *s_s, threadgroup const float *w_s,
+    threadgroup const IdxQtHdr &hdr,
+    uint r0, uint q_off, uint nr_sub, uint g_mask, uint j0, uint j_lim, uint tid) {
+    constexpr uint Q_STEP = NTH / BK;
+    uint k = tid & (BK - 1u), q_start = tid / BK;
+    if (k >= j_lim - j0) return;
+    uint j = j0 + k;
+    for (uint qi = q_start; qi < nr_sub; qi += Q_STEP) {
+        uint gi = q_off + qi;
+        if (((g_mask >> gi) & 1u) == 0u) continue;
+        bool vis;
+        if constexpr (TREE) {
+            ulong mask = ulong(hdr.q_mlo[gi]) | (ulong(hdr.q_mhi[gi]) << 32u);
+            vis = idx_tree_vis(j, hdr.q_base[gi], mask, hdr.q_to[gi]);
+        } else {
+            vis = (j >= hdr.q_from[gi] && j < hdr.q_to[gi]);
+        }
+        float val = -INFINITY;
+        if (vis) {
+            val = 0.0f;
+            uint row_base = qi * p.heads;
+            uint w_base = gi * p.heads;
+            if (p.heads == 8u) {
+                #pragma unroll
+                for (uint h = 0u; h < 8u; h++) {
+                    val += max(s_s[(row_base + h) * BK + k], 0.0f) * w_s[w_base + h];
+                }
+            } else {
+                for (uint h = 0u; h < p.heads; h++) {
+                    val += max(s_s[(row_base + h) * BK + k], 0.0f) * w_s[w_base + h];
+                }
+            }
+        }
+        kv_store1(p.out_buf, ulong(r0 + gi) * p.out_keys + j, val, p.out_fmt);
+    }
+}
+
+// Metal 4 matmul2d two-half query-tiled Lightning Indexer kernel.
+template <uint K_FMT, uint BK, uint K_STRIDE, uint SGS, bool TREE = false>
+static inline void idx_tx128_body(
+    thread const IdxParams &p, uint3 tg, uint tid,
+    threadgroup IdxTx128Smem<BK, K_STRIDE> &sm) {
+    constexpr uint NTH = SGS * 32u;
+    uint bq_half = 64u / p.heads;
+    uint bq = min(2u * bq_half, IDX_QT_MAX_Q), r0 = tg.y * bq;
+    uint j_begin = tg.x * p.tile_keys, j_end = min(j_begin + p.tile_keys, p.out_keys);
+    if (r0 >= p.rows || j_begin >= j_end) return;
+    uint nr = min(bq, p.rows - r0), total_m = nr * p.heads;
+    uint nr0 = min(nr, bq_half), m0 = nr0 * p.heads;
+    uint nr1 = (nr > bq_half) ? (nr - bq_half) : 0u, m1 = nr1 * p.heads;
+
+    if (tid == 0u) idx_qt_init_hdr<TREE>(p, r0, nr, sm.h);
+    if (tid < total_m) {
+        sm.w_s[tid] = idx_load1_plain(p.w_buf, ulong(r0) * p.heads + tid, p.w_fmt);
+    } else if (tid < 128u) {
+        sm.w_s[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (idx_qt_handle_empty<NTH, TREE>(p, sm.h, r0, nr, j_begin, j_end, tid)) return;
+
+    constexpr auto desc = matmul2d_descriptor(
+        64u, BK, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc128 = matmul2d_descriptor(
+        64u, BK, 128, false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<SGS>> op;
+    matmul2d<desc128, execution_simdgroups<SGS>> op128;
+
+    ulong q0_off = ulong(r0) * p.heads * p.dim;
+    ulong q1_off = ulong(r0 + bq_half) * p.heads * p.dim;
+    IdxDevB tqb0((device bfloat *)(p.q_buf + (q0_off << 1u)), dextents<int32_t, 2>(int(p.dim), int(m0)), array<int32_t, 2>({1, int(p.dim)}));
+    IdxDevF tqf0((device float *)(p.q_buf + (q0_off << 2u)), dextents<int32_t, 2>(int(p.dim), int(m0)), array<int32_t, 2>({1, int(p.dim)}));
+    IdxDevH tqh0((device half *)(p.q_buf + (q0_off << 1u)), dextents<int32_t, 2>(int(p.dim), int(m0)), array<int32_t, 2>({1, int(p.dim)}));
+    IdxDevB tqb1((device bfloat *)(p.q_buf + (q1_off << 1u)), dextents<int32_t, 2>(int(p.dim), int(max(m1, 1u))), array<int32_t, 2>({1, int(p.dim)}));
+    IdxDevF tqf1((device float *)(p.q_buf + (q1_off << 2u)), dextents<int32_t, 2>(int(p.dim), int(max(m1, 1u))), array<int32_t, 2>({1, int(p.dim)}));
+    IdxDevH tqh1((device half *)(p.q_buf + (q1_off << 1u)), dextents<int32_t, 2>(int(p.dim), int(max(m1, 1u))), array<int32_t, 2>({1, int(p.dim)}));
+
+    uint half0_mask = (bq_half < 32u) ? ((1u << bq_half) - 1u) : 0xFFFFFFFFu;
+    for (uint pass = 0u; pass < sm.h.n_groups; pass++) {
+        uint cur_slot = sm.h.grp_slot[pass], g_mask = sm.h.grp_mask[pass];
+        uint g_from = sm.h.grp_from[pass], g_to = sm.h.grp_to[pass];
+        bool do0 = (g_mask & half0_mask) != 0u;
+        bool do1 = (nr1 > 0u) && ((g_mask >> bq_half) != 0u);
+        for (uint j0 = j_begin; j0 < j_end; j0 += BK) {
+            uint j_lim = min(j0 + BK, j_end), span = j_lim - j0;
+            if (j0 >= g_to || j_lim <= g_from) {
+                constexpr uint Q_STEP = NTH / BK;
+                uint k = tid & (BK - 1u), q_start = tid / BK;
+                if (k < span) {
+                    for (uint qi = q_start; qi < nr; qi += Q_STEP) {
+                        if (((g_mask >> qi) & 1u) != 0u) {
+                            kv_store1(p.out_buf, ulong(r0 + qi) * p.out_keys + j0 + k, -INFINITY, p.out_fmt);
+                        }
+                    }
+                }
+                continue;
+            }
+            idx_tx_load_k<K_FMT, BK, K_STRIDE, NTH>(p, cur_slot, j0, g_from, g_to, j_lim, tid, sm.k_s);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            IdxTgB tk(sm.k_s, dextents<int32_t, 2>(int(p.dim), int(span)), array<int32_t, 2>({1, int(K_STRIDE)}));
+            if (do0) {
+                IdxTgF ts0(sm.s_s, dextents<int32_t, 2>(int(span), int(m0)), array<int32_t, 2>({1, int(BK)}));
+                if (p.dim == 128u) {
+                    if (p.q_fmt == KV_BF16) op128.run(tqb0, tk, ts0);
+                    else if (p.q_fmt == KV_F16) op128.run(tqh0, tk, ts0);
+                    else op128.run(tqf0, tk, ts0);
+                } else {
+                    if (p.q_fmt == KV_BF16) op.run(tqb0, tk, ts0);
+                    else if (p.q_fmt == KV_F16) op.run(tqh0, tk, ts0);
+                    else op.run(tqf0, tk, ts0);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                idx_tx_reduce_store<BK, NTH, TREE>(p, sm.s_s, sm.w_s, sm.h, r0, 0u, nr0, g_mask, j0, j_lim, tid);
+                if (do1) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (do1) {
+                IdxTgF ts1(sm.s_s, dextents<int32_t, 2>(int(span), int(m1)), array<int32_t, 2>({1, int(BK)}));
+                if (p.dim == 128u) {
+                    if (p.q_fmt == KV_BF16) op128.run(tqb1, tk, ts1);
+                    else if (p.q_fmt == KV_F16) op128.run(tqh1, tk, ts1);
+                    else op128.run(tqf1, tk, ts1);
+                } else {
+                    if (p.q_fmt == KV_BF16) op.run(tqb1, tk, ts1);
+                    else if (p.q_fmt == KV_F16) op.run(tqh1, tk, ts1);
+                    else op.run(tqf1, tk, ts1);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                idx_tx_reduce_store<BK, NTH, TREE>(p, sm.s_s, sm.w_s, sm.h, r0, bq_half, nr1, g_mask, j0, j_lim, tid);
+            }
+        }
+    }
+}
+
+#define IDX_TX128_ENTRY(NAME, FMT, BK, K_STRIDE, SGS, TREE)                                  \
+    kernel void NAME(IDX_ARGS) {                                                             \
+        threadgroup IdxTx128Smem<BK, K_STRIDE> sm;                                           \
+        IdxParams p = {                                                                      \
+            q_buf, k_buf, w_buf, slots, positions, page_table, out_buf, rows, out_keys,      \
+            live_keys, heads, dim, tile_keys, kept_param, page_shift, page_mask, queries,    \
+            past, back, ahead, flags & 3u, (flags >> 2u) & 1u, (flags >> 3u) & 1u,           \
+            (flags >> 4u) & 3u, (flags >> 6u) & 3u, (flags >> 8u) & 3u,                      \
+        };                                                                                   \
+        idx_tx128_body<FMT, BK, K_STRIDE, SGS, TREE>(p, tg, tid, sm);                        \
+    }
+
+IDX_TX128_ENTRY(idx_tx_128_bf16, KV_BF16, 32u, 128u, 4u, false)
+IDX_TX128_ENTRY(idx_tx_128_f16, KV_F16, 32u, 128u, 4u, false)
+IDX_TX128_ENTRY(idx_tx_128_fp8, KV_FP8, 32u, 128u, 4u, false)
+IDX_TX128_ENTRY(tidx_tx_128_bf16, KV_BF16, 32u, 128u, 4u, true)
+IDX_TX128_ENTRY(tidx_tx_128_f16, KV_F16, 32u, 128u, 4u, true)
+IDX_TX128_ENTRY(tidx_tx_128_fp8, KV_FP8, 32u, 128u, 4u, true)
+#endif
