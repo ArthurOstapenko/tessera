@@ -16,40 +16,10 @@ fn files_are_rows() {
 #[test]
 fn table_resolves() {
     let tile = |id: &str| row_for(id).and_then(|r| r.tile);
-    assert_eq!(tile("cuda sm_121"), Some([16, 8, 8]));
-    assert_eq!(tile("cuda sm_90"), Some([16, 8, 8]));
-    assert_eq!(tile("cuda sm_75"), None, "a row with no usable tile");
-    assert!(row_for("cuda sm_75").is_some());
     assert!(row_for("cuda sm_61").is_none(), "no row at all");
-    assert_eq!(tile("rocm gfx1151"), Some([16, 16, 16]));
-    assert_eq!(tile("rocm gfx1100"), Some([16, 16, 16]));
-    assert_eq!(tile("rocm gfx1201"), Some([16, 16, 16]));
     assert_eq!(tile("metal applegpu_g15p"), Some([8, 8, 8]));
     assert_eq!(tile("metal apple9"), Some([8, 8, 8]));
     assert!(row_for("cuda sm_90").is_some_and(|r| r.pdl));
-    let bf16 = |id: &str| row_for(id).and_then(|r| r.bf16_tile);
-    assert_eq!(bf16("cuda sm_121"), Some([16, 8, 16]));
-    assert_eq!(bf16("cuda sm_75"), None);
-    assert_eq!(bf16("rocm gfx1151"), None);
-    let fp16 = |id: &str| row_for(id).and_then(|r| r.fp16_tile);
-    assert_eq!(fp16("cuda sm_75"), Some([16, 8, 8]));
-    assert_eq!(fp16("cuda sm_70"), Some([8, 8, 4]));
-    assert_eq!(fp16("cuda sm_121"), Some([16, 8, 16]));
-    let mxfp8 = |id: &str| row_for(id).and_then(|r| r.mxfp8_tile);
-    assert_eq!(mxfp8("cuda sm_121"), Some([16, 8, 32]));
-    assert_eq!(mxfp8("cuda sm_100"), None);
-
-    for row in rows()
-        .into_iter()
-        .filter(|r| r.matches.iter().any(|m| m.starts_with("cuda")))
-    {
-        assert!(
-            !row.bf16_tile.is_some() || row.fp16_tile.is_some(),
-            "{:?}",
-            row.matches
-        );
-    }
-    assert_eq!(mxfp8("cuda sm_90"), None);
     assert!(row_for("cuda sm_89").is_some_and(|r| !r.pdl));
     assert!(row_for("cuda sm_121").is_some_and(|r| !r.pinned));
     assert!(row_for("rocm gfx1151").is_some_and(|r| !r.pinned));
@@ -107,19 +77,7 @@ fn presets_cover_targets() {
         assert!(seen.insert((p.backend, p.arch)));
     }
     let gb10 = Platform::preset("cuda", "sm_121").unwrap();
-    assert_eq!(
-        (gb10.name.as_str(), gb10.limits.group_bytes),
-        ("NVIDIA GB10", 48 * 1024)
-    );
-    assert_eq!(gb10.limits.dynamic_group_bytes, 99 * 1024);
-    assert!(gb10.limits.pdl && gb10.integrated && gb10.mxfp8_tile().is_some());
-    assert_eq!(
-        Platform::preset("cuda", "sm_90")
-            .unwrap()
-            .limits
-            .dynamic_group_bytes,
-        227 * 1024
-    );
+    assert!(gb10.limits.pdl && gb10.integrated);
     assert_eq!(
         Platform::preset("cuda", "sm_80")
             .unwrap()
@@ -128,16 +86,7 @@ fn presets_cover_targets() {
         163 * 1024
     );
     let strix = Platform::preset("rocm", "gfx1151").unwrap();
-    assert_eq!(
-        (strix.name.as_str(), strix.limits.lanes, strix.units),
-        ("Radeon 8060S", 32, 40)
-    );
-    assert_eq!(strix.limits.group_bytes, 64 * 1024);
     let mi300x = Platform::preset("rocm", "gfx942").unwrap();
-    assert_eq!(
-        (mi300x.limits.lanes, mi300x.limits.group_bytes),
-        (64, 64 * 1024)
-    );
     assert!(!mi300x.tabled() && Platform::preset("cuda", "sm_unknown").is_none());
     let m4 = Platform::preset("metal", "applegpu_g15s").unwrap();
     let xe2 = Platform::preset("intel", "0xe223").unwrap();

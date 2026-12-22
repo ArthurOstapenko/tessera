@@ -4212,7 +4212,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-automod",
+ "tessera-platform-facts",
 ]
+
+[[package]]
+name = "tessera-platform-facts"
+version = "0.4.0"
+source = "git+https://github.com/kindlingai/tessera-platform-facts?rev=cbe60a9394ff515e9411d31989c321363b1d85b9#cbe60a9394ff515e9411d31989c321363b1d85b9"
 
 [[package]]
 name = "tessera-profile"
