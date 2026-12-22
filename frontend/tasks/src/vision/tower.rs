@@ -7,7 +7,7 @@ use tessera_bundle::DecoderVision;
 pub(crate) use tessera_engine::codec::MakeInputs;
 use tessera_engine::codec::{Params, RawSpan, Tower, VisionCodec};
 use tessera_engine::progress::Progress;
-use tessera_engine::{Dtype, Graph, Model, Pins, Recipe, Settings, Tensor, VisualPrompt};
+use tessera_engine::{Compute, Dtype, Graph, Model, Pins, Recipe, Settings, Tensor, VisualPrompt};
 use tessera_engine::{VisualSpan, Weight};
 
 pub(crate) type ModelReply = mpsc::Sender<Result<Vec<f32>, String>>;
@@ -80,6 +80,10 @@ pub(crate) fn open_stage(
     if f32_operands && recipe.pins.is_native() {
         recipe.dtype.push(Dtype::new(":operand", "f32")?);
         recipe.settle();
+    }
+    // GPU matmuls may round f32 operands to bf16.
+    if f32_operands && settings.gpu().is_some() {
+        recipe.compute = Compute::Bf16;
     }
     let progress = Progress::default();
     let open = if warm {
@@ -202,6 +206,12 @@ impl Tower for VisionTower {
         &self.params
     }
 }
+
+// Keeps the impl live when no codec is registered.
+const _: () = {
+    let _ = <VisionTower as Tower>::run;
+    let _ = <VisionTower as Tower>::params;
+};
 
 /// Expands single placeholder tokens into full visual spans.
 pub(crate) fn expand_prompt(

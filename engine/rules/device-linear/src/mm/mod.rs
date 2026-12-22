@@ -852,6 +852,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             )));
         }
     };
+    if !kind.takes_x(x_bf16 || x_f16, tree.compute_at(mat)) {
+        return Some(Err(format!("{kind:?} rounds f32 x under exact compute")));
+    }
     let sliced_exact = tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact;
     Some(Ok(MmSite {
         x,
@@ -929,7 +932,10 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             fit_splits(sk.splits(), s)
                 .unwrap_or_else(|| r64_ks(site.m, site.n, s, sk.bf64_narrow_splits()))
         };
-        site.rebind(tree, if ks > 1 { Bf16TallSplit } else { Bf16Tall }, ks);
+        let kind = if ks > 1 { Bf16TallSplit } else { Bf16Tall };
+        kind.takes_x(site.x_bf16 || site.x_f16, tree.compute_at(at))
+            .then_some(())?;
+        site.rebind(tree, kind, ks);
     }
     (!site.is_lossy_on_exact(&tree.chip)).then(|| site.draft(epi))
 }
@@ -949,6 +955,7 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
         || site.m <= 64
         || site.n < min_n
         || site.m.div_ceil(64) * site.n.div_ceil(128) < 32
+        || !MmKind::Bf16Wide.takes_x(site.x_bf16 || site.x_f16, tree.compute_at(mat))
     {
         return None;
     }

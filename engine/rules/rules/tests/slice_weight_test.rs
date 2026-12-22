@@ -122,7 +122,7 @@ fn slice_rms_and_exact() {
     for (g, m, f, k, ok_bf, ok_ex) in [
         (&gbf, 128, "bf16", "fast_mm_bf16", true, false),
         (&gre, 17, "bf16", "tessera_mm_bf64", true, false),
-        (&reg, 128, "bf16", "fast_mm_bf16", true, true),
+        (&reg, 128, "bf16", "fast_mm_bf16", true, false),
         (&gmx, 128, "mxfp8", "fast_mm_mxfp8", true, false),
     ] {
         assert_eq!(has_k(g, m, f, bf, k), ok_bf);

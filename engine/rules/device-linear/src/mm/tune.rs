@@ -1,8 +1,8 @@
 use super::MmKind;
 use crate::epi::SplitK;
 use tessera_linear::io::pick_divisor;
-use tessera_lower::Knobs;
 use tessera_lower::module::Target;
+use tessera_lower::{Compute, Knobs};
 
 macro_rules! sk_knobs {
     ($kernel:literal as $name:ident $(, $extra:ident)*) => {
@@ -157,6 +157,13 @@ impl MmKind {
             Int4TallSplit => Int4SkTune::at(knobs, target).tall_min_blocks(),
         }
         .map(|v| v as u32)
+    }
+
+    /// The bf16 tiles round f32 `x` in one pass.
+    pub(super) fn takes_x(self, x16: bool, compute: Compute) -> bool {
+        use MmKind::*;
+        let rounds = matches!(self, Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big);
+        x16 || !rounds || compute == Compute::Bf16
     }
 
     pub(super) fn evict(self, knobs: &Knobs, target: Target) -> Option<u32> {

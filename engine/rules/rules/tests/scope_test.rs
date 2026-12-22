@@ -121,6 +121,7 @@ fn yolo_rule_picks() {
 
     let d75 = Device::default()
         .on(Platform::preset("cuda", "sm_75").unwrap())
+        .with_compute(Compute::Bf16)
         .pinned(Pins::default().pin("w", F16_FORM));
     let p75 = lower(&g1, 0, &[(Rows, 64)], &d75).unwrap();
     assert!(p75.steps.iter().any(|s| s.kernel.name() == "fast_mm_f16"));
