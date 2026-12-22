@@ -87,6 +87,9 @@ tessera_lower::knob_table! {
     pipe_min_rows = 1, chip "sm_121";
     a8, knob 0..=1, unset;
     a8_min_rows = 17, knob 1..=4096;
+    a8_min_n, knob 0..=8192, unset;
+    a8_min_k = 257, knob 0..=8192;
+    a8_max_aspect = 4, knob 0..=64;
 }
 
 /// Each int8 group form and its group size.
@@ -214,7 +217,7 @@ fn kernel_needs(k: &Int8G) -> Needs {
             let row = k.stage_row();
             let stages = if k.fast_pipe { 2 } else { 1 };
             let x_bytes = if k.a8 {
-                TILE[0] * STAGE
+                TILE[0] * STAGE + TILE[0] * 4
             } else {
                 let sx_cols = if k.fast_pipe { STAGE / 2 } else { STAGE };
                 TILE[0] * sx_cols * 2
@@ -235,7 +238,7 @@ fn kernel_needs(k: &Int8G) -> Needs {
                 _ => sm_n * 2 * (STAGE + 2 * STAGE / k.group),
             };
             let x_bytes = if k.a8 {
-                mt * STAGE
+                mt * STAGE + mt * 4
             } else {
                 let sx_cols = if k.sm_half_x { STAGE / 2 } else { STAGE };
                 mt * sx_cols * 2
@@ -338,6 +341,7 @@ fn kernel_launches(k: &Int8G, step: &Step) -> Vec<Launch> {
 
 fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
     let [x_w, y_w] = k.io.map(|b| if b { 2 } else { 4 });
+    let x_w = if k.a8 { 1 } else { x_w };
     let w_bytes = k.form.bytes(k.n * k.k) as f64;
     let (x_bytes, y_bytes) = ((k.m * k.k * x_w) as f64, (k.m * k.n * y_w) as f64);
     let Shape::Grid {
@@ -356,22 +360,42 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
                 Mode::Small => (small_mt(k.m, k.sm_mt48), k.warps * 16, k.ks),
                 Mode::Mv => unreachable!(),
             };
+            let (trips, trip) = if k.a8 {
+                (
+                    (k.k / 32) as f64 / ks as f64,
+                    Ops {
+                        fp8_flops: (2 * tm * tn * 32 / threads) as f64,
+                        int: (tn * 16 / threads) as f64,
+                        held: (tm * tn / threads) as f64,
+                        loads: match k.mode {
+                            Mode::Small => 2.0 / (STAGE / 32) as f64,
+                            _ => 2.0,
+                        },
+                        ..Ops::default()
+                    },
+                )
+            } else {
+                (
+                    (k.k / 16) as f64 / ks as f64,
+                    Ops {
+                        bf16_flops: (2 * tm * tn * 16 / threads) as f64,
+                        int: (3 * tn * 16 / threads) as f64,
+                        held: (tm * tn / threads) as f64,
+                        loads: match k.mode {
+                            Mode::Small => 2.0 / (STAGE / 16) as f64,
+                            _ => 2.0,
+                        },
+                        ..Ops::default()
+                    },
+                )
+            };
             (
                 vec![
                     w_bytes * (down as f64).sqrt(),
                     x_bytes * ((across / ks) as f64).sqrt(),
                 ],
-                (k.k / 16) as f64 / ks as f64,
-                Ops {
-                    bf16_flops: (2 * tm * tn * 16 / threads) as f64,
-                    int: (3 * tn * 16 / threads) as f64,
-                    held: (tm * tn / threads) as f64,
-                    loads: match k.mode {
-                        Mode::Small => 2.0 / (STAGE / 16) as f64,
-                        _ => 2.0,
-                    },
-                    ..Ops::default()
-                },
+                trips,
+                trip,
             )
         }
         Mode::Mv => (
@@ -408,12 +432,11 @@ fn stage_aligned(group: usize) -> bool {
 
 /// Picks split-K count for small-M tiles to fill GPU waves.
 fn pick_small_splits(
-    m: usize,
-    n: usize,
-    k: usize,
+    [m, n, k]: [usize; 3],
     warps: usize,
     stage: usize,
     mt: usize,
+    small_blk: usize,
     tune: Tune,
 ) -> usize {
     let chunks = k.div_ceil(stage);
@@ -424,9 +447,12 @@ fn pick_small_splits(
     if forced > 0 {
         return forced.min(chunks);
     }
-    let wave = tune.small_wave_ctas();
+    let mut wave = tune.small_wave_ctas();
     if wave == 0 {
         return 1;
+    }
+    if small_blk < tune.small_blk() {
+        wave = wave * small_blk / tune.small_blk();
     }
     let base = n.div_ceil(warps * 16) * m.div_ceil(mt);
     (wave / base).clamp(1, tune.small_max_splits().min(chunks))
@@ -467,7 +493,7 @@ fn pick_mv_splits(n: usize, k: usize, group: usize, warps: usize, rn: usize, tun
     (wave / nblk).clamp(1, tune.mv_max_splits().min(chunks))
 }
 
-/// Row-wise dynamic int8 activation quantizer shared across sibling matmuls.
+/// Per-128-column dynamic int8 activation quantizer shared across sibling matmuls.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_int8_g_prep_a8",
@@ -475,7 +501,7 @@ fn pick_mv_splits(n: usize, k: usize, group: usize, warps: usize, rn: usize, tun
     work = self.m * self.k,
     guess = GUESS * 0.01,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, 32, 256),
+    needs = needs(Backend::Cuda, 0, 256),
     accepts = prep_a8_accepts,
     emits = f32_only,
     source = prep_a8_source(self),
@@ -503,11 +529,12 @@ fn prep_a8_source(p: &I8gA8Prep) -> Source {
 }
 
 fn prep_a8_launches(p: &I8gA8Prep, step: &Step) -> Vec<Launch> {
+    let chunks = p.k.div_ceil(STAGE);
     vec![Launch {
         args: vec![step.read(0), step.out(), Arg::count(p.m), Arg::count(p.k)],
         shape: Shape::Grid {
-            across: p.m,
-            down: 1,
+            across: p.m.div_ceil(32),
+            down: chunks,
             threads: 256,
         },
     }]
@@ -516,18 +543,20 @@ fn prep_a8_launches(p: &I8gA8Prep, step: &Step) -> Vec<Launch> {
 fn prep_a8_load(p: &I8gA8Prep, _: usize) -> Option<Load> {
     let x_w = if p.x_bf16 { 2 } else { 4 };
     let k_pad = p.k.next_multiple_of(STAGE);
+    let chunks = k_pad / STAGE;
     Some(Load {
-        threads: p.m * 256,
+        threads: p.m.div_ceil(32) * chunks * 256,
         group: 256,
-        trips: p.k.div_ceil(256 * 8) as f64,
+        trips: 1.0,
         trip: Ops {
-            float: 16.0,
-            loads: 1.0,
+            float: 64.0,
+            loads: 2.0,
+            fresh: 1.0,
             width: 16.0,
             ..Ops::default()
         },
         reads: vec![(p.m * p.k * x_w) as f64],
-        written: (p.m * (k_pad + 4)) as f64,
+        written: (p.m * (k_pad + 4 * chunks)) as f64,
         flight: 512.0,
         ..Load::default()
     })
@@ -556,11 +585,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             Mode::Mv
         };
+        let sm121 = tree.chip.starts_with("sm_121");
         let a8_want = tune
             .a8()
             .unwrap_or(usize::from(tree.act_dtypes.dense == ActDtype::Int8));
+        // Skip a8 on skinny-N (sm_121 default), shallow-K, bf16->f32 pin.
+        let a8_min_n = tune.a8_min_n().unwrap_or(if sm121 { 257 } else { 0 });
+        let skinny_n = mode == Mode::Tall
+            && site.n < a8_min_n
+            && tune.a8_max_aspect() > 0
+            && site.m >= tune.a8_max_aspect() * site.n;
+        let shallow_k = site.k < tune.a8_min_k();
+        let f32_out_pin = site.x_bf16 && !site.y_bf16;
+        let a8 = a8_want != 0
+            && mode != Mode::Mv
+            && !skinny_n
+            && !shallow_k
+            && !f32_out_pin
+            && site.m >= tune.a8_min_rows()
+            && matches!(group, 32 | 64);
         // Exact compute takes Mv: the tiles round f32 x.
-        let exact_x = !site.x_bf16 && a8_want == 0 && tree.compute_at(at) != Compute::Bf16;
+        let exact_x = !site.x_bf16 && !a8 && tree.compute_at(at) != Compute::Bf16;
         let mode = if exact_x { Mode::Mv } else { mode };
         let fits = match mode {
             Mode::Tall | Mode::Small => mm_fits,
@@ -570,7 +615,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             return None;
         }
         let sm_cs = pick_small_cs(site.k, group, mode, tune);
-        let sm121 = tree.chip.starts_with("sm_121");
         let narrow_n =
             tune.small_narrow_n()
                 .unwrap_or(if sm121 && sm_cs == 2 && (5..=8).contains(&site.m) {
@@ -599,18 +643,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             base_rn
         };
         let sm_stage = if sm_cs == 2 { 2 * STAGE } else { STAGE };
-        let sm_mt48 = mode == Mode::Small && tune.small_mt48() != 0;
+        let sm_mt48 = mode == Mode::Small && !a8 && tune.small_mt48() != 0;
         let mt = small_mt(site.m, sm_mt48);
+        let sm32_q8_tail = mt == 32 && group == 32 && !site.k.is_multiple_of(STAGE);
+        let small_blk = if a8 && mode == Mode::Small && (mt > 32 || sm32_q8_tail) {
+            tune.small_blk().min(2)
+        } else {
+            tune.small_blk()
+        };
         let ks = match mode {
-            Mode::Small => pick_small_splits(site.m, site.n, site.k, warps, sm_stage, mt, tune),
+            Mode::Small => pick_small_splits(
+                [site.m, site.n, site.k],
+                warps,
+                sm_stage,
+                mt,
+                small_blk,
+                tune,
+            ),
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall => 1,
         };
         let sm_ctas = site.n.div_ceil(warps * 16) * site.m.div_ceil(mt) * ks;
-        let a8 = a8_want != 0
-            && mode != Mode::Mv
-            && site.m >= tune.a8_min_rows()
-            && matches!(group, 32 | 64);
         let half_mode = tune.small_half_x();
         let sm_half_x = mode == Mode::Small
             && !a8
@@ -627,11 +680,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             };
         let fast_pipe =
             tune.fast_pipe() != 0 && (mode != Mode::Tall || site.m >= tune.pipe_min_rows());
-        let small_blk = if a8 && mode == Mode::Small && sm_cs == 0 && mt == 64 {
-            tune.small_blk().min(2)
-        } else {
-            tune.small_blk()
-        };
         let kernel = Int8G {
             m: site.m,
             n: site.n,
@@ -670,12 +718,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         if a8 {
             let k_pad = site.k.next_multiple_of(STAGE);
+            let chunks = k_pad / STAGE;
             let prep = I8gA8Prep {
                 m: site.m,
                 k: site.k,
                 x_bf16: site.x_bf16,
             };
-            let prep_draft = Draft::new(prep, [site.x_t], site.m * (k_pad / 4) + site.m);
+            let prep_draft = Draft::new(prep, [site.x_t], site.m * (k_pad / 4) + site.m * chunks);
             return Some(vec![prep_draft, draft]);
         }
         return Some(vec![draft]);

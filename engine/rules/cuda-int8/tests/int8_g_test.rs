@@ -160,20 +160,16 @@ fn int8_g_parity() {
             ),
         }
     }
-    for (r, n, entry, def) in [
-        (
-            1u64,
-            3072usize,
-            "tessera_i8g_mv_r1",
-            "#define I8G_MV_STREAM 1",
-        ),
+    let cases: &[(u64, usize, &str, &str)] = &[
+        (1, 3072, "tessera_i8g_mv_r1", "#define I8G_MV_STREAM 1"),
         (7, 3072, "tessera_i8g_sm16", "#define I8G_SM_WARPS 2"),
         (7, 7168, "tessera_i8g_sm16", "#define I8G_SM_WARPS 4"),
         (48, 7168, "tessera_i8g_sm48", "#define I8G_SW 8"),
         (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_HALF_X 1"),
         (64, 3072, "tessera_i8g_sm64_sk", "#define I8G_SM_CS 2"),
         (512, 3072, "tessera_i8g_mm", "#define I8G_SW 4"),
-    ] {
+    ];
+    for &(r, n, entry, def) in cases {
         let p = lower(&graph(3072, n, false), 0, &[(Rows, r)], &q8_dev(None)).unwrap();
         let step = p.steps.iter().find(|s| s.rule == "cuda_int8_g").unwrap();
         let Source::Fixed {
@@ -211,72 +207,90 @@ fn int8_g_parity() {
 }
 
 fn check_a8_lower(plat: &Platform) {
-    let pin = |name: &str| {
-        let mut p = Pins::default()
-            .pin("w", named(name).unwrap())
-            .activations(BF16_FORM)
-            .outputs(BF16_FORM);
+    let pin = |name: &str, x_bf16: bool, y_bf16: bool| {
+        let mut p = Pins::default().pin("w", named(name).unwrap());
+        if x_bf16 {
+            p = p.activations(BF16_FORM);
+        }
+        if y_bf16 {
+            p = p.outputs(BF16_FORM);
+        }
         p.act_dtypes.dense = ActDtype::Int8;
         p
     };
-    for (name, r, want) in [
-        ("q8_0", 12u64, false),
-        ("q8_0", 24, true),
-        ("q8_0", 512, true),
-        ("int8_g64", 64, true),
-        ("int8_g16", 512, false),
-        ("int8_g128", 512, false),
+    // A8 lowering matrix.
+    for (name, [m, n, k], [xb, yb, ex, sm120], [wr, wa], es, blk) in [
+        (
+            "q8_0",
+            [12usize, 512, 2048],
+            [1u8, 1, 0, 0],
+            [1u8, 0],
+            "",
+            0u8,
+        ),
+        ("q8_0", [24, 2048, 2048], [1, 1, 0, 0], [1, 1], "sm32_sk", 3),
+        ("q8_0", [24, 2048, 736], [1, 1, 0, 0], [1, 1], "sm32_sk", 2),
+        ("q8_0", [48, 2048, 2048], [1, 1, 0, 0], [1, 1], "sm64_sk", 2),
+        ("q8_0", [512, 512, 2048], [1, 1, 0, 0], [1, 1], "", 0),
+        ("int8_g64", [64, 512, 2048], [1, 1, 0, 0], [1, 1], "", 0),
+        ("int8_g16", [512, 512, 2048], [1, 1, 0, 0], [1, 0], "", 0),
+        ("int8_g128", [512, 512, 2048], [1, 1, 0, 0], [0, 0], "", 0),
+        ("q8_0", [1024, 256, 8192], [1, 1, 0, 0], [1, 0], "", 0),
+        ("q8_0", [1024, 256, 8192], [1, 1, 0, 1], [1, 1], "", 0),
+        ("q8_0", [1024, 8192, 256], [1, 1, 0, 0], [1, 0], "", 0),
+        ("q8_0", [512, 512, 2048], [1, 0, 0, 0], [1, 0], "", 0),
+        ("q8_0", [1024, 256, 8192], [0, 0, 1, 0], [0, 0], "", 0),
+        ("q8_0", [1024, 8192, 256], [0, 0, 1, 0], [0, 0], "", 0),
+        ("q8_0", [512, 512, 2048], [0, 0, 1, 0], [1, 1], "", 0),
     ] {
+        let mut p = plat.clone();
+        if sm120 != 0 {
+            p.arch = "sm_120".into();
+        }
         let dev = Device::default()
-            .on(plat.clone())
-            .pinned(pin(name))
-            .with_compute(Compute::Bf16);
-        let p = lower(&graph(2048, 512, true), 0, &[(Rows, r)], &dev).unwrap();
-        assert_eq!(
-            p.steps
-                .iter()
-                .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8"),
-            want,
-            "{name} r={r}"
-        );
-        if want {
-            let step = p
+            .on(p)
+            .pinned(pin(name, xb != 0, yb != 0))
+            .with_compute([Compute::Bf16, Compute::Exact][ex as usize]);
+        let p = lower(&graph(k, n, xb != 0), 0, &[(Rows, m as u64)], &dev).unwrap();
+        let has_rule = p.steps.iter().any(|s| s.rule == "cuda_int8_g");
+        let has_a8 = p
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8");
+        assert_eq!((has_rule, has_a8), (wr != 0, wa != 0), "{name} {m}x{n}x{k}");
+        if wa != 0 {
+            let s = p
                 .steps
                 .iter()
                 .find(|s| s.kernel.name() == "cuda_int8_g")
                 .unwrap();
-            let Source::Fixed { text, .. } = step.kernel.source() else {
+            let Source::Fixed { entry, text, .. } = s.kernel.source() else {
                 panic!()
             };
-            assert!(text.0[Backend::Cuda as usize].contains("#define I8G_A8 1"));
+            let src = text.0[Backend::Cuda as usize];
+            assert!(src.contains("#define I8G_A8 1"));
+            if blk != 0 {
+                assert!(entry.ends_with(es) && src.contains(&format!("#define I8G_SM_BLK {blk}")));
+            }
         }
     }
     let mut g = graph(2048, 512, true);
     g.weights.push(g.weights[0].clone());
-    let mut w1 = g
-        .nodes
-        .iter()
-        .find(|u| matches!(u.op, Op::Weight(_)))
-        .unwrap()
-        .clone();
+    let find = |f: fn(&Op) -> bool| g.nodes.iter().find(|u| f(&u.op)).unwrap().clone();
+    let (mut w1, mut mm1) = (
+        find(|o| matches!(o, Op::Weight(_))),
+        find(|o| matches!(o, Op::Matmul)),
+    );
     w1.op = Op::Weight(1);
-    let w1_id = tessera_graph::NodeId(g.nodes.len() as u32);
+    mm1.args[1] = tessera_graph::NodeId(g.nodes.len() as u32);
     g.nodes.push(w1);
-    let mut mm1 = g
-        .nodes
-        .iter()
-        .find(|u| matches!(u.op, Op::Matmul))
-        .unwrap()
-        .clone();
-    mm1.args[1] = w1_id;
-    let mm1_id = tessera_graph::NodeId(g.nodes.len() as u32);
-    g.nodes.push(mm1);
     let mut out1 = g.entries[0].outputs[0].clone();
-    out1.node = mm1_id;
+    out1.node = tessera_graph::NodeId(g.nodes.len() as u32);
+    g.nodes.push(mm1);
     g.entries[0].outputs.push(out1);
     let dev = Device::default()
         .on(plat.clone())
-        .pinned(pin("q8_0"))
+        .pinned(pin("q8_0", true, true))
         .with_compute(Compute::Bf16);
     let p = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
     let count = |n| p.steps.iter().filter(|s| s.kernel.name() == n).count();
