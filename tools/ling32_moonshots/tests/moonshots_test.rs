@@ -2,7 +2,11 @@
 
 use std::collections::HashSet;
 use tessera_engine_hooks::sample::{Sampler, Sampling};
-use tessera_graph::Bf16;
+use tessera_graph::{Bf16, F16};
+use tessera_ling32_moonshots::cuda_oracle::{
+    CudaScreenMeta, DeviceHeadBuffers, cuda_fwht64_norm, cuda_screen_row, f32_add_ru, f32_fma_ru,
+    f32_mul_ru, f32_sqrt_ru, f64_add_ru, f64_f32_ru, f64_mul_ru,
+};
 use tessera_ling32_moonshots::gumbel_verify::{
     ShardTopK, SparseSample, admits_topk_edge, audit_gumbel_verify, engine_oracle_gumbel,
     merge_shard_cutoff, reduce_shard_hits, sparse_gumbel, sparse_shard_from_max,
@@ -54,6 +58,300 @@ fn pca_head_exact() {
     assert!(audit.max_lower_viol <= 0.0);
     assert!(audit.max_upper_viol <= 0.0);
     assert!(audit.mean_argmax_pct < 25.0);
+}
+
+#[test]
+fn pca_head_h4096_counterexample() {
+    // Astra H=4096, k=256, G=256, t=2^-24 counterexample on +/-x.
+    let h = 4096usize;
+    let k = 256usize;
+    let g = 256usize;
+    let t = 2.0f32.powi(-24);
+    assert_eq!(f32::from(Bf16::from(t)), t);
+
+    let mut basis = vec![vec![0.0f32; h]; k];
+    for (r, row) in basis.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+
+    let mut bf16_w = Vec::with_capacity(2 * h);
+    bf16_w.push(Bf16::from(0.0f32));
+    for _ in 1..h {
+        bf16_w.push(Bf16::from(t));
+    }
+    bf16_w.push(Bf16::from(2.0f32));
+    for _ in 1..h {
+        bf16_w.push(Bf16::from(t));
+    }
+
+    let head = PcaHead::pack(bf16_w, 2, h, basis, g);
+    let budget = HeadBudget::compute(2, h, k, g);
+    assert_eq!(head.abi_row_payload_bytes(), 1_328);
+    assert_eq!(head.abi_row_payload_bytes(), budget.abi_row_payload_bytes);
+
+    // Verify dense CUDA ABI serializer matches modeled byte counts.
+    let dev = DeviceHeadBuffers::from_pca_head(&head).expect("H=4096 k=256 G=256 is valid");
+    assert_eq!(dev.payload_bytes(), budget.abi_payload_bytes);
+    assert_eq!(dev.row_meta_bytes(), budget.abi_row_meta_bytes);
+
+    for sign in [1.0f32, -1.0f32] {
+        let x = vec![sign; h];
+        let sc = head.screen(&x);
+        let exact = head.brute_logits(&x);
+        for (i, &ex) in exact.iter().enumerate() {
+            let ex_d = f64::from(ex);
+            assert!(
+                sc.lower(i) <= ex_d,
+                "lower bound failed (sign={sign}, row={i}): lo={} > ex={ex_d}",
+                sc.lower(i)
+            );
+            assert!(
+                ex_d <= sc.upper(i),
+                "upper bound failed (sign={sign}, row={i}): ex={ex_d} > hi={}",
+                sc.upper(i)
+            );
+        }
+        let got = head.argmax_from_screen(&x, &sc);
+        let want = head.brute_argmax(&x);
+        assert_eq!(got.token, want.0);
+        assert_eq!(got.logit.to_bits(), want.1.to_bits());
+    }
+}
+
+#[test]
+fn cuda_abi_shape_check() {
+    // Reject pca_dim=1 with H=256, group_size=256.
+    let bad_pca = PcaHead::pack(
+        vec![Bf16::from(0.0f32); 256],
+        1,
+        256,
+        vec![vec![0.0f32; 256]; 1],
+        256,
+    );
+    assert!(DeviceHeadBuffers::from_pca_head(&bad_pca).is_err());
+
+    // Reject group_size=512 with H=512, pca_dim=256.
+    let mut basis_512 = vec![vec![0.0f32; 512]; 256];
+    for (r, row) in basis_512.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+    let bad_grp = PcaHead::pack(vec![Bf16::from(0.0f32); 512], 1, 512, basis_512, 512);
+    assert!(DeviceHeadBuffers::from_pca_head(&bad_grp).is_err());
+
+    // Accept valid H=256, pca_dim=256, group_size=256 and run oracle.
+    let mut basis_256 = vec![vec![0.0f32; 256]; 256];
+    for (r, row) in basis_256.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+    let valid = PcaHead::pack(vec![Bf16::from(0.0f32); 256], 1, 256, basis_256, 256);
+    let dev = DeviceHeadBuffers::from_pca_head(&valid).expect("valid 256/256 CUDA ABI");
+    assert_eq!(dev.pca_q.len(), 256);
+    assert_eq!(dev.res_codes.len(), 64);
+    assert_eq!(dev.res_scales.len(), 1);
+    assert_eq!(dev.res_errs.len(), 1);
+    let meta = CudaScreenMeta {
+        mu_x: 0.0,
+        mu_x_err_up: 0.0,
+        x_norm_up: 0.0,
+        x_par_norm_up: 0.0,
+        dx_total_up: 0.0,
+        fp_gamma_h_up: 0.0,
+    };
+    let tr = cuda_screen_row(
+        &dev,
+        0,
+        &vec![0.0f32; 256],
+        &vec![0.0f32; 256],
+        &[0.0f32],
+        meta,
+    );
+    assert_eq!(tr.acc_par, 0.0f32);
+    assert_eq!(tr.acc_perp, 0.0f32);
+}
+
+#[test]
+fn cuda_directed_ops_exact() {
+    // Astra R3 MAJOR witness: exact sum 1 + 2^-69 -> 1 + 2^-23.
+    let a = 1.0f32 + 2.0f32.powi(-23);
+    let b = 1.0f32 - 2.0f32.powi(-23);
+    let c = 2.0f32.powi(-46) + 2.0f32.powi(-69);
+    assert_eq!(f32_fma_ru(a, b, c).to_bits(), a.to_bits());
+    assert!(f32_fma_ru(a, b, c) > 1.0f32);
+
+    // Exact FP64 operations must not inflate exact results.
+    assert_eq!(f64_add_ru(0.0, 1.0).to_bits(), 1.0f64.to_bits());
+    assert_eq!(f64_mul_ru(1.0, 1.0).to_bits(), 1.0f64.to_bits());
+    assert_eq!(f64_add_ru(-0.0, -0.0).to_bits(), (-0.0f64).to_bits());
+    assert_eq!(f64_add_ru(0.0, -0.0).to_bits(), 0.0f64.to_bits());
+    assert_eq!(f64_add_ru(f64::MAX, 1.0), f64::INFINITY);
+    assert_eq!(f64_add_ru(-f64::MAX, -f64::MAX), -f64::MAX);
+    assert_eq!(f64_mul_ru(f64::from_bits(1), 0.5).to_bits(), 1u64);
+    assert_eq!(
+        f64_mul_ru(-f64::from_bits(1), 0.5).to_bits(),
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(f64_mul_ru(-f64::MAX, 2.0), -f64::MAX);
+    let p_lo = 1.0f64 - 2.0f64.powi(-52);
+    let p_hi = 1.0f64 + 2.0f64.powi(-52);
+    assert_eq!(f64_mul_ru(p_hi, p_lo).to_bits(), 1.0f64.to_bits());
+    assert_eq!(
+        f64_mul_ru(p_hi, p_hi).to_bits(),
+        (1.0f64 + 2.0f64.powi(-51)).next_up().to_bits()
+    );
+    assert_eq!(f64_add_ru(1.0, 2.0f64.powi(-100)), 1.0f64.next_up());
+    assert_eq!(
+        f64_add_ru(1.0, -2.0f64.powi(-100)).to_bits(),
+        1.0f64.to_bits()
+    );
+    assert_eq!(f64_mul_ru(f64::from_bits(3), 0.5).to_bits(), 2u64);
+    assert_eq!(f64_mul_ru(f64::from_bits(5), 0.25).to_bits(), 2u64);
+    assert_eq!(
+        f64_mul_ru(-f64::from_bits(3), 0.5).to_bits(),
+        (-f64::from_bits(1)).to_bits()
+    );
+    assert_eq!(
+        f64_mul_ru(-f64::from_bits(1), 0.75).to_bits(),
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(f64_f32_ru(-1.0e100), -f32::MAX);
+    assert_eq!(f64_f32_ru(2.0f64.powi(-200)).to_bits(), 1u32);
+    assert_eq!(
+        f64_f32_ru(-2.0f64.powi(-200)).to_bits(),
+        (-0.0f32).to_bits()
+    );
+
+    // Exact FP32 directed rounding boundaries including subnormal cancellation.
+    assert_eq!(f32_add_ru(0.0, 1.0).to_bits(), 1.0f32.to_bits());
+    assert_eq!(f32_add_ru(1.0, 2.0f32.powi(-100)), 1.0f32.next_up());
+    assert_eq!(f32_mul_ru(f32::from_bits(1), 0.5).to_bits(), 1u32);
+    assert_eq!(
+        f32_mul_ru(-f32::from_bits(1), 0.5).to_bits(),
+        (-0.0f32).to_bits()
+    );
+    assert_eq!(
+        f32_fma_ru(f32::from_bits(1), f32::from_bits(1), -f32::from_bits(1)).to_bits(),
+        (-0.0f32).to_bits()
+    );
+    assert_eq!(f32_sqrt_ru(4.0).to_bits(), 2.0f32.to_bits());
+
+    // Randomized exactness checks for mul, sqrt, and FMA RU.
+    let mut rng = Rng::new(0xdead_f00d);
+    for _ in 0..5_000 {
+        let x = rng.normal();
+        let y = rng.normal();
+        let z = rng.normal();
+        let m = f32_mul_ru(x, y);
+        let exact_m = f64::from(x) * f64::from(y);
+        assert!(f64::from(m) >= exact_m);
+        if m.is_finite() {
+            assert!(f64::from(m.next_down()) < exact_m);
+        }
+        let ax = x.abs();
+        let r = f32_sqrt_ru(ax);
+        assert!(f64::from(r) * f64::from(r) >= f64::from(ax));
+        if ax > 0.0 {
+            let rd = r.next_down();
+            assert!(f64::from(rd) * f64::from(rd) < f64::from(ax));
+        }
+        let f = f32_fma_ru(x, y, z);
+        let p = f64::from(x) * f64::from(y);
+        let zd = f64::from(z);
+        let (hi, lo) = if p.abs() >= zd.abs() {
+            (p, zd)
+        } else {
+            (zd, p)
+        };
+        let s = hi + lo;
+        let err = lo - (s - hi);
+        let fd = f64::from(f);
+        assert!(fd > s || (fd == s && err <= 0.0));
+        if f.is_finite() {
+            let prev = f64::from(f.next_down());
+            assert!(prev < s || (prev == s && err > 0.0));
+        }
+    }
+}
+
+#[test]
+fn cuda_underflow_counterexample() {
+    // Astra R2 BLOCKER 1 with launchable 256-zero PCA buffers.
+    let t = f32::from_bits(1);
+    assert_eq!(f64::from(t), 2.0f64.powi(-149));
+
+    let mut x_perp = vec![0.0f32; 256];
+    for blk in 0..4 {
+        x_perp[blk * 64] = 8.0f32 * t;
+    }
+    let (x_rot, g_norms_up, _) = cuda_fwht64_norm(&x_perp);
+    for &v in &x_rot {
+        assert_eq!(v.to_bits(), t.to_bits());
+    }
+
+    // Launchable row: 256 zero PCA codes, all residual codes=2, s=65504.
+    let buf = DeviceHeadBuffers {
+        hidden: 256,
+        pca_dim: 256,
+        group_size: 256,
+        pca_q: vec![0i8; 256],
+        pca_scale: vec![0.0f32],
+        pca_delta_up: vec![0.0f32],
+        row_dr_norm_up: vec![0.0f32],
+        row_aux_norm_up: vec![0.0f32],
+        row_norm_up: vec![0.0f32],
+        row_force_rescore: vec![0u8],
+        res_codes: vec![0xAAu8; 64],
+        res_scales: vec![F16::from(65_504.0f32)],
+        res_errs: vec![0u8],
+        err_step: 0.0f32,
+    };
+
+    let meta = CudaScreenMeta {
+        mu_x: 0.0,
+        mu_x_err_up: 0.0,
+        x_norm_up: 0.0,
+        x_par_norm_up: 0.0,
+        dx_total_up: 0.0,
+        fp_gamma_h_up: 0.0,
+    };
+    let x_par_zero = vec![0.0f32; 256];
+    let tr = cuda_screen_row(&buf, 0, &x_par_zero, &x_rot, &g_norms_up, meta);
+    // Confirm gradual underflow zeroed `acc_perp` while real dot > 7.5M * t.
+    assert_eq!(tr.acc_perp, 0.0f32);
+    assert!(tr.real_perp_dot > 7.5e6 * f64::from(t));
+    let perp_err = (tr.real_perp_dot - f64::from(tr.acc_perp)).abs();
+    assert!(
+        tr.eval_perp >= perp_err,
+        "CUDA eval_perp={} failed to bound underflow error={perp_err}",
+        tr.eval_perp
+    );
+    assert!(f64::from(tr.upper_logit) >= tr.real_perp_dot);
+
+    // Subnormal-input PCA test scaled by stored binary32 `pca_scale`.
+    let buf_par = DeviceHeadBuffers {
+        hidden: 256,
+        pca_dim: 256,
+        group_size: 256,
+        pca_q: vec![1i8; 256],
+        pca_scale: vec![1.0e20f32],
+        pca_delta_up: vec![0.0f32],
+        row_dr_norm_up: vec![0.0f32],
+        row_aux_norm_up: vec![0.0f32],
+        row_norm_up: vec![0.0f32],
+        row_force_rescore: vec![0u8],
+        res_codes: vec![0u8; 64],
+        res_scales: vec![F16::from(0.0f32)],
+        res_errs: vec![0u8],
+        err_step: 0.0f32,
+    };
+    let x_par_sub = vec![t; 256];
+    let tr_par = cuda_screen_row(&buf_par, 0, &x_par_sub, &vec![0.0f32; 256], &[0.0f32], meta);
+    let stored_ps = f64::from(buf_par.pca_scale[0]);
+    let par_err = (tr_par.real_par_dot - f64::from(tr_par.acc_par) * stored_ps).abs();
+    assert!(
+        tr_par.eval_par >= par_err,
+        "CUDA eval_par={} failed to bound subnormal-input error={par_err}",
+        tr_par.eval_par
+    );
 }
 
 #[test]

@@ -130,6 +130,13 @@ pub(crate) struct PackedRow {
     pub force_rescore: bool,
 }
 
+impl PackedRow {
+    /// Separate-array CUDA ABI payload bytes for this serialized row.
+    pub(crate) fn abi_payload_bytes(&self) -> usize {
+        self.pca_q.len() + self.res_codes.len() + self.res_scales.len() * 2 + self.res_errs.len()
+    }
+}
+
 /// Screened estimates and outward bounds per token.
 #[derive(Clone, Debug)]
 pub struct ScreenRow {
@@ -532,6 +539,11 @@ impl PcaHead {
             rows,
             bf16_w,
         }
+    }
+
+    /// Separate-array CUDA ABI payload bytes measured on packed row 0.
+    pub fn abi_row_payload_bytes(&self) -> usize {
+        self.rows[0].abi_payload_bytes()
     }
 
     /// Exact sequential BF16 dot product for vocabulary row `id`.
