@@ -142,6 +142,7 @@ macro_rules! load_weights {
                 |at| shares[at as usize],
                 |at, w| $target.load_weight(at, w),
             )
+            .map(|()| $target.mark_weights_loaded())
             .map_err(|e| format!("{}: {e}", $label))
     }};
 }

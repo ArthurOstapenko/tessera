@@ -573,6 +573,10 @@ pub trait Run {
         let attic = self.attic_bytes();
         self.base_mut().set_host_pool_net(charge, attic)
     }
+    /// Marks weights loaded so sizing clears the load copy.
+    fn mark_weights_loaded(&mut self) {
+        self.held_mut().mark_weights_loaded();
+    }
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
     /// Takes up a shared plan, avoiding deep clones when supported.

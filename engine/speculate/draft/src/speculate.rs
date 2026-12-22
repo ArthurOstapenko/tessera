@@ -188,6 +188,10 @@ macro_rules! draft_methods {
             pub fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
                 Ok(self.core.runner.load_weight(at, w)?)
             }
+            /// Marks weights loaded so sizing clears the load copy.
+            pub fn mark_weights_loaded(&mut self) {
+                self.core.runner.mark_weights_loaded();
+            }
             pub fn context(&self) -> usize {
                 self.core.context
             }

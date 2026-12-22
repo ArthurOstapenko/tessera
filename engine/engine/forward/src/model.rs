@@ -336,6 +336,7 @@ impl Model {
             model.load_one(at as u32, w)?;
             step.add(1);
         }
+        model.mark_weights_loaded();
         step.finish();
         trim_heap();
         Ok(model)
@@ -346,8 +347,16 @@ impl Model {
         for (at, w) in weights.iter().enumerate() {
             self.load_one(at as u32, w)?;
         }
+        self.mark_weights_loaded();
         trim_heap();
         Ok(())
+    }
+
+    /// Marks weights loaded so sizing clears the load copy.
+    pub fn mark_weights_loaded(&mut self) {
+        if let Executor::Planned(p) = &mut self.executor {
+            p.runner.mark_weights_loaded();
+        }
     }
 
     /// Takes the weight at `at`, so weights can stream in.

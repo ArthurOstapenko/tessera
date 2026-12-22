@@ -21,6 +21,10 @@ impl crate::Engine {
     /// Reserves host PLE cache bytes against unified-memory budgets.
     pub fn reserve_ple(&mut self, bytes: u64) -> Result<(), crate::Error> {
         self.runner.set_host_pool(bytes)?;
+        if tessera_run::sizer::counting() {
+            self.ple_guard = None;
+            self.ple_guard = tessera_run::sizer::track_ple(bytes);
+        }
         Ok(())
     }
 

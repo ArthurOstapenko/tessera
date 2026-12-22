@@ -208,13 +208,12 @@ fn plan(
     crate::task::load(options)?;
     let sizes = guard.sized();
     let copy = if specs.integrated { sizes.largest } else { 0 };
-    let ple = if specs.integrated { sizes.ple } else { 0 };
     let base_room = match memory {
         tessera_engine::Memory::Bytes(budget) => room(specs).min(budget),
         tessera_engine::Memory::Device | tessera_engine::Memory::Off => room(specs),
     };
     let avail = base_room.saturating_add(sizes.kept.min(attic));
-    let need = sizes.weights + sizes.kept + sizes.scratch + copy + ple;
+    let need = sizes.need(specs.integrated);
     Ok((sizes, copy, need, avail))
 }
 

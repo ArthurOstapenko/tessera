@@ -25,6 +25,8 @@ pub struct Sizes {
     pub largest: u64,
     /// Host PLE cache and resident scale tables.
     pub ple: u64,
+    /// Peak unified-memory footprint while weights are loading.
+    pub load_peak: u64,
 }
 
 impl Add for Sizes {
@@ -37,21 +39,39 @@ impl Add for Sizes {
             scratch: self.scratch + o.scratch,
             largest: self.largest.max(o.largest),
             ple: self.ple + o.ple,
+            load_peak: 0,
         }
     }
 }
 
 impl Sizes {
-    fn total(self) -> u64 {
-        self.weights + self.kept + self.scratch + self.largest + self.ple
+    fn run_total(self) -> u64 {
+        self.weights + self.kept + self.scratch + self.ple
     }
+
+    /// Peak bytes required on a unified (`integrated`) or discrete device.
+    pub fn need(self, integrated: bool) -> u64 {
+        if integrated {
+            self.run_total().max(self.load_peak)
+        } else {
+            self.weights + self.kept + self.scratch
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Live {
+    sizes: Sizes,
+    /// Largest weight copy live while this runner loads, else 0.
+    load_copy: u64,
 }
 
 /// Live runner byte counts and their peak sum.
 #[derive(Default)]
 struct Tracked {
-    live: Vec<Option<Sizes>>,
+    live: Vec<Option<Live>>,
     peak: Sizes,
+    peak_load: u64,
 }
 
 impl Tracked {
@@ -61,23 +81,46 @@ impl Tracked {
         }
     }
 
-    fn record(&mut self, at: usize, sizes: Sizes) {
+    fn snapshot(&mut self, extra_copy: u64) {
+        let mut now = Sizes::default();
+        let mut active_copy = extra_copy;
+        for entry in self.live.iter().flatten() {
+            now = now + entry.sizes;
+            active_copy = active_copy.max(entry.load_copy);
+        }
+        let run_now = now.run_total();
+        self.peak_load = self.peak_load.max(run_now.saturating_add(active_copy));
+        let largest = self.peak.largest.max(now.largest);
+        if run_now >= self.peak.run_total() {
+            self.peak = now;
+        }
+        self.peak.largest = largest;
+    }
+
+    fn record(&mut self, at: usize, sizes: Sizes, load_copy: u64, extra_copy: u64) {
         if let Some(entry) = self.live.get_mut(at) {
             let merged = match *entry {
                 Some(prev) => Sizes {
-                    weights: sizes.weights.max(prev.weights),
-                    kept: sizes.kept.max(prev.kept),
+                    weights: sizes.weights.max(prev.sizes.weights),
+                    kept: sizes.kept.max(prev.sizes.kept),
                     scratch: sizes.scratch,
-                    largest: sizes.largest.max(prev.largest),
-                    ple: prev.ple.max(sizes.ple),
+                    largest: sizes.largest.max(prev.sizes.largest),
+                    ple: prev.sizes.ple.max(sizes.ple),
+                    load_peak: 0,
                 },
                 None => sizes,
             };
-            *entry = Some(merged);
-            let now = (self.live.iter().flatten().copied()).fold(Sizes::default(), Add::add);
-            if now.total() >= self.peak.total() {
-                self.peak = now;
-            }
+            *entry = Some(Live {
+                sizes: merged,
+                load_copy,
+            });
+            self.snapshot(extra_copy);
+        }
+    }
+
+    fn mark_loaded(&mut self, at: usize) {
+        if let Some(Some(entry)) = self.live.get_mut(at) {
+            entry.load_copy = 0;
         }
     }
 }
@@ -179,7 +222,11 @@ pub struct SizerGuard {
 impl SizerGuard {
     /// Peak bytes of runners live together under this guard.
     pub fn sized(&self) -> Sizes {
-        self.tracked.lock().expect("sizes").peak
+        let guard = self.tracked.lock().expect("sizes");
+        Sizes {
+            load_peak: guard.peak_load,
+            ..guard.peak
+        }
     }
 }
 
@@ -223,7 +270,7 @@ pub fn track_ple(bytes: u64) -> Option<PleGuard> {
     let at = t.live.len();
     t.live.push(None);
     s.ple = bytes;
-    t.record(at, s);
+    t.record(at, s, 0, 0);
     drop(t);
     Some(PleGuard(tracked, at))
 }
@@ -571,6 +618,9 @@ pub fn attic(settings: &Settings) -> u64 {
 /// Callback invoked when a dry-run runner stages alternate-plan weights.
 type StageHook = Box<dyn FnMut(&Plan, &Plan) + Send>;
 
+/// Callback invoked when a dry-run runner finishes loading weights.
+type LoadedHook = Box<dyn FnMut() + Send>;
+
 /// Dry-run runner that adopts plans through `on_plan` without executing.
 struct Passive<F> {
     base: Base,
@@ -579,6 +629,7 @@ struct Passive<F> {
     staged: bool,
     on_plan: F,
     on_stage: Option<StageHook>,
+    on_loaded: Option<LoadedHook>,
 }
 
 impl<F: FnMut(&Plan) + Send> Passive<F> {
@@ -609,6 +660,7 @@ where
         staged: false,
         on_plan,
         on_stage: None,
+        on_loaded: None,
     };
     runner.adopt(plan);
     Box::new(runner)
@@ -623,11 +675,18 @@ struct Counter {
     held_weights: u64,
     /// Largest single weight slot across base and staged plans.
     held_largest: u64,
+    /// Whether this runner has not yet finished loading its weights.
+    loading: bool,
     /// GPU runners hold a state stage.
     staged: bool,
 }
 
 impl Counter {
+    fn mark_loaded(&mut self) {
+        self.loading = false;
+        self.tracked.lock().expect("sizes").mark_loaded(self.at);
+    }
+
     fn stage(&mut self, base: &Plan, plan: &Plan) {
         let largest = plan
             .weights
@@ -640,10 +699,14 @@ impl Counter {
         if delta > 0 {
             self.held_weights = self.held_weights.saturating_add(delta);
         }
-        self.count(base);
+        self.count_with(base, if delta > 0 { largest } else { 0 });
     }
 
     fn count(&mut self, plan: &Plan) {
+        self.count_with(plan, 0);
+    }
+
+    fn count_with(&mut self, plan: &Plan, extra_copy: u64) {
         let plan = crate::held::Held::default().split_var_weights(plan, true);
         let plan = plan.as_ref();
         let mut owned = vec![0u8; plan.buffers.len()];
@@ -698,7 +761,11 @@ impl Counter {
             .unwrap_or(0);
         self.held_largest = self.held_largest.max(largest);
         sizes.largest = self.held_largest;
-        self.tracked.lock().expect("sizes").record(self.at, sizes);
+        let load_copy = if self.loading { sizes.largest } else { 0 };
+        self.tracked
+            .lock()
+            .expect("sizes")
+            .record(self.at, sizes, load_copy, extra_copy);
     }
 }
 
@@ -756,7 +823,7 @@ impl Sizer {
                 .live
                 .iter()
                 .flatten()
-                .map(|s| s.weights + s.kept + s.scratch)
+                .map(|e| e.sizes.weights + e.sizes.kept + e.sizes.scratch)
                 .sum();
             guard.live.push(None);
             (guard.live.len() - 1, other)
@@ -776,6 +843,7 @@ impl Sizer {
             scratch: HashMap::new(),
             held_weights: 0,
             held_largest: 0,
+            loading: true,
             staged: settings.gpu().is_some(),
         }));
         let on_stage = {
@@ -783,6 +851,12 @@ impl Sizer {
             Box::new(move |base: &Plan, staged: &Plan| {
                 counter.lock().expect("counter").stage(base, staged);
             }) as Box<dyn FnMut(&Plan, &Plan) + Send>
+        };
+        let on_loaded = {
+            let counter = counter.clone();
+            Box::new(move || {
+                counter.lock().expect("counter").mark_loaded();
+            }) as Box<dyn FnMut() + Send>
         };
         let mut runner = Passive {
             base,
@@ -793,6 +867,7 @@ impl Sizer {
                 counter.lock().expect("counter").count(p);
             },
             on_stage: Some(on_stage),
+            on_loaded: Some(on_loaded),
         };
         runner.adopt(plan);
         Some(Box::new(runner))
@@ -828,6 +903,13 @@ impl<F: FnMut(&Plan) + Send> Run for Passive<F> {
         }
         self.base.record_extra_weights(plan);
         Ok(())
+    }
+
+    fn mark_weights_loaded(&mut self) {
+        self.base.held.mark_weights_loaded();
+        if let Some(on_loaded) = &mut self.on_loaded {
+            on_loaded();
+        }
     }
 
     stubs! {

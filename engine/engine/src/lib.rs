@@ -496,6 +496,11 @@ impl Engine {
         Ok(self.runner.load_weight(at, w)?)
     }
 
+    /// Marks weights loaded so sizing clears the load copy.
+    pub fn mark_weights_loaded(&mut self) {
+        self.runner.mark_weights_loaded();
+    }
+
     /// The backend and hardware under the runner.
     pub fn device(&self) -> String {
         self.runner.device()

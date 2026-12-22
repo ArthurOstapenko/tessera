@@ -1,5 +1,5 @@
 use crate::sizer;
-use crate::testing::host;
+use crate::testing::{host, loaded};
 use std::marker::PhantomData;
 use tessera_engine_settings::Memory::Device;
 use tessera_engine_settings::{Backend, Pick, Settings};
@@ -74,4 +74,48 @@ fn sizer_stage_gpu_only() {
     let mut gpu = host();
     gpu.backend = Pick::Gpu(Backend::Cuda);
     assert_eq!(kept(&gpu), kept(&host()) + 256);
+}
+
+#[test]
+fn sizer_load_run_peaks() {
+    let weighted = |w: usize, s: usize| {
+        let mut p = bare(vec![w, s]);
+        p.weights = vec![loaded(0, Slot::floats(0, w / 4))];
+        p
+    };
+    let (w, init_s, warm_s, ple) = (4096, 512, 8192, 2048);
+    // Run-dominated: post-load warm scratch exceeds init scratch + load_copy.
+    let g = sizer::sizing();
+    let mut r = crate::open(weighted(w, init_s), &host()).unwrap();
+    let _ple = sizer::track_ple(ple as u64);
+    r.mark_weights_loaded();
+    r.replan(&weighted(w, warm_s)).unwrap();
+    let s = g.sized();
+    assert_eq!(s.need(true), (w + warm_s + ple) as u64);
+    assert_eq!(s.need(false), (w + warm_s) as u64);
+    assert_eq!(s.largest, w as u64);
+    drop((_ple, r, g));
+
+    // Load-dominated: largest weight copy exceeds warm scratch growth.
+    let g = sizer::sizing();
+    let mut r = crate::open(weighted(w, init_s), &host()).unwrap();
+    let _ple = sizer::track_ple(ple as u64);
+    r.mark_weights_loaded();
+    r.replan(&weighted(w, init_s * 2)).unwrap();
+    let s = g.sized();
+    assert_eq!(s.need(true), (w + init_s + w + ple) as u64);
+    assert_eq!(s.need(false), (w + init_s * 2) as u64);
+    drop((_ple, r, g));
+
+    // Co-resident second runner loading alongside an already-warmed first runner.
+    let g = sizer::sizing();
+    let mut r1 = crate::open(weighted(w, init_s), &host()).unwrap();
+    r1.mark_weights_loaded();
+    r1.replan(&weighted(w, warm_s)).unwrap();
+    let mut r2 = crate::open(weighted(2048, init_s), &host()).unwrap();
+    r2.mark_weights_loaded();
+    let s = g.sized();
+    assert_eq!(s.need(true), (w + warm_s + 2048 + init_s + 2048) as u64);
+    assert_eq!(s.need(false), (w + warm_s + 2048 + init_s) as u64);
+    drop((r2, r1, g));
 }

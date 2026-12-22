@@ -217,7 +217,9 @@ impl Weights {
             count,
             |at| shares[at as usize],
             |at, w| engine.load_weight(at, w),
-        )
+        )?;
+        engine.mark_weights_loaded();
+        Ok(())
     }
 }
 
