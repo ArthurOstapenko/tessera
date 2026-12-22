@@ -703,7 +703,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             if m <= bf16_tune.split_max_rows()
                 && (n.is_multiple_of(16) || (n.is_multiple_of(8) && k.is_multiple_of(256)))
                 && k.is_multiple_of(128)
-                && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
+                && ((!n.is_multiple_of(32) && n <= bf16_tune.odd_max_n())
+                    || (n / 32) * m.div_ceil(16) < split_groups) =>
         {
             let chunks = k / if n.is_multiple_of(16) { 128 } else { 256 };
             let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), chunks)

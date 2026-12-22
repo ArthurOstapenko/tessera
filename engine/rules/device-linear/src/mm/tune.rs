@@ -25,6 +25,9 @@ tessera_lower::knob_table! {
     bf16_split_groups = 36, rows 17..=32, chip "sm_121";
     split_max_rows = 16, knob 1..=64;
     split_max_rows = 48, chip "sm_121";
+    odd_max_n = u32::MAX as usize, knob 0..=(u32::MAX as u64);
+    odd_max_n = 2064, rows 17..=32, chip "sm_121";
+    odd_max_n = 256, rows 33..=64, chip "sm_121";
     target_groups = 320, knob 1..=2048;
     target_groups = 96, chip "sm_121";
     min_blocks, knob 1..=16, unset;
