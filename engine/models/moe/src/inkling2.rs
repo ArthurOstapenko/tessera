@@ -603,12 +603,18 @@ impl<E: ExpertSet> Run<'_, E> {
             |t: Tensor, n: DimName, width: DimName| t.reshape(self.shape([n.into(), width.into()]));
         let kc = self.kv_conv(&a.k_conv, virt.map(|s| &s.hist_k), &ki.matmul(&a.wk), ki);
         let vc = self.kv_conv(&a.v_conv, virt.map(|s| &s.hist_v), &vi.matmul(&a.wv), vi);
+        let (sink, q_raw, r_raw, open_raw) = (
+            qi.matmul(&a.sink),
+            qi.matmul(&a.wq),
+            qi.matmul(&a.wr),
+            qi.matmul(&a.gate),
+        );
         let k = heads(kc, KvHeads, HeadDim).l2_clip(c.qk_l2_clip, c.eps);
         let val = heads(vc, KvHeads, HeadDim).rms(c.eps);
-        let mut q = heads(qi.matmul(&a.wq), Heads, HeadDim)
+        let mut q = heads(q_raw, Heads, HeadDim)
             .mul(&a.q_clip)
             .l2_clip(c.qk_l2_clip, c.eps);
-        let mut r = heads(qi.matmul(&a.wr), Heads, REL_DIM)
+        let mut r = heads(r_raw, Heads, REL_DIM)
             .mul(&a.rel_clip)
             .l2_clip(c.rel_l2_clip, c.eps);
         if glob {
@@ -617,7 +623,6 @@ impl<E: ExpertSet> Run<'_, E> {
             r = r.log_scale(self.positions, floor, alpha);
         }
         let rel = r.matmul(&a.rel_proj);
-        let sink = qi.matmul(&a.sink);
         let mask = if glob {
             Mask::Causal
         } else {
@@ -636,7 +641,7 @@ impl<E: ExpertSet> Run<'_, E> {
                 .m
                 .attend_biased(mask, scale, [&q, &k, &val], None, extras),
         };
-        let open = qi.matmul(&a.gate).act(Act::Sigmoid);
+        let open = open_raw.act(Act::Sigmoid);
         let gated = out.reshape(self.shape([Q_DIM.into()])).mul(&open);
         gated.matmul(&a.wo)
     }

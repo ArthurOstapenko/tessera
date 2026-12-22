@@ -485,9 +485,13 @@ impl Pass<'_> {
         let raw_q = h.matmul(&w.q);
         let raw_k = h.matmul(&w.k);
         let raw_v = h.matmul(&w.v);
+        let raw_g = h.matmul(&w.g);
         let q = filter(raw_q, &w.conv_q, 0);
         let k = filter(raw_k, &w.conv_k, 1);
         let v = filter(raw_v, &w.conv_v, 2);
+        let shape = self.lead([Heads.into(), HeadDim.into()]);
+        // Consume raw_g before gates so bf16_multi leaves kda_ab intact.
+        let g_in = raw_g.reshape(shape.clone());
         let width = c.stack.head_dim as f32;
         let q = q.rms(L2_EPS / width);
         let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
@@ -504,8 +508,7 @@ impl Pass<'_> {
             act: Act::Sigmoid,
             gate_first: true,
         };
-        let shape = self.lead([Heads.into(), HeadDim.into()]);
-        norm_gate(m, &by, &out, &h.matmul(&w.g), shape)
+        norm_gate(m, &by, &out, &g_in, shape)
             .reshape(self.lead([Heads * HeadDim]))
             .matmul(&w.o)
     }
@@ -514,13 +517,11 @@ impl Pass<'_> {
         &self,
         l: usize,
         w: &Indexer,
-        qr: &Tensor,
+        q_proj: Tensor,
         k_proj: Tensor,
         weights: Tensor,
     ) -> Tensor {
-        let q = qr
-            .matmul(&w.wq)
-            .reshape(self.lead([INDEX_HEADS.into(), INDEX_DIM.into()]));
+        let q = q_proj.reshape(self.lead([INDEX_HEADS.into(), INDEX_DIM.into()]));
         let k = k_proj
             .center()
             .rms_norm(&w.k_norm, self.c.eps)
@@ -557,16 +558,18 @@ impl Pass<'_> {
         let idx_k = ix.map(|ix| h.matmul(&ix.wk));
         let idx_w = ix.map(|ix| h.matmul(&ix.weights));
         let qr = qa.rms_norm(&w.q_norm, c.eps);
-        let keys = ix.map(|ix| {
+        let q_raw = qr.matmul(&w.q_b);
+        let idx_q = ix.map(|ix| qr.matmul(&ix.wq));
+        let keys = ix.zip(idx_q).map(|(ix, idx_q)| {
             self.pick_keys(
                 l,
                 ix,
-                &qr,
+                idx_q,
                 idx_k.expect("index k"),
                 idx_w.expect("index weights"),
             )
         });
-        let q = heads.split(qr.matmul(&w.q_b), Heads, NOPE + ROPE);
+        let q = heads.split(q_raw, Heads, NOPE + ROPE);
         let head = feature + 1;
         let nope = q.slice(head, 0u64, NOPE);
         let q_pe = q.slice(head, NOPE, ROPE);

@@ -107,8 +107,8 @@ fn turn_tail(
 pub(super) fn pick_standard(
     w: &Indexer,
     c: &Config,
-    [qr, h, positions]: [&Tensor; 3],
-    k_proj: Tensor,
+    positions: &Tensor,
+    [q_proj, k_proj, w_proj]: [Tensor; 3],
     mrope: Option<&Tensor>,
     lead: &[DimExpr],
     step: Option<(&Tensor, &Kept)>,
@@ -117,8 +117,7 @@ pub(super) fn pick_standard(
         panic!("standard indexer configured");
     };
     let q = turn_tail(
-        qr.matmul(&w.wq)
-            .reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()])),
+        q_proj.reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()])),
         c,
         positions,
         mrope,
@@ -135,8 +134,7 @@ pub(super) fn pick_standard(
         k = k.append(kept, [slots, positions]).gather(slots);
     }
     let scale = 1.0 / ((ix.heads * ix.dim) as f32).sqrt();
-    let by_head = h
-        .matmul(&w.weights)
+    let by_head = w_proj
         .scale(scale)
         .reshape(cat(lead, [1u64.into(), IDX_HEADS.into()]));
     crate::kimi_k31::score_index_keys(&q, &k, &by_head, lead, positions, step.is_some())
@@ -173,11 +171,19 @@ impl CompressedIndexer {
         }
     }
 
+    pub(super) fn project_h(&self, h: &Tensor) -> [Tensor; 2] {
+        [h.matmul(&self.head_w), h.matmul(&self.tk_proj)]
+    }
+
+    pub(super) fn project_q(&self, qr: &Tensor) -> Tensor {
+        qr.matmul(&self.q_proj)
+    }
+
     pub(super) fn pick(
         &self,
-        m: &Model,
-        c: &Config,
-        [h, qr, positions]: [&Tensor; 3],
+        (m, c): (&Model, &Config),
+        [q_proj, hw_raw, tk_raw]: [Tensor; 3],
+        positions: &Tensor,
         mrope: Option<&Tensor>,
         lead: &[DimExpr],
         step: Option<(&Tensor, (&Kept, &Kept))>,
@@ -185,13 +191,11 @@ impl CompressedIndexer {
         let Some(IndexKind::Compressed(ix)) = &c.index else {
             panic!("compressed indexer configured");
         };
-        let q_raw = qr
-            .matmul(&self.q_proj)
-            .reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()]));
+        let q_raw = q_proj.reshape(cat(lead, [IDX_HEADS.into(), IDX_DIM.into()]));
         let q = turn_tail(q_raw, c, positions, mrope, ix.dim);
         let hw_scale = 1.0 / ((ix.heads * ix.dim) as f32).sqrt();
-        let hw = h.matmul(&self.head_w).scale(hw_scale);
-        let tk = h.matmul(&self.tk_proj).rms_norm(&self.tk_norm, c.eps);
+        let hw = hw_raw.scale(hw_scale);
+        let tk = tk_raw.rms_norm(&self.tk_norm, c.eps);
         let kv = tk.matmul(&self.kv_proj);
         let kg = tk.matmul(&self.kg_proj);
         let cfg = GroupIndex {

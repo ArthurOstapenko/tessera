@@ -358,15 +358,18 @@ pub fn stepper(c: &DflyConfig) -> Graph {
         for (l, layer) in w.layers.iter().enumerate() {
             let [a_out] = m.composite(Composite::Attention, || {
                 let x = h.rms_norm(&layer.attn.input_norm, c.eps);
-                let q = x
-                    .matmul(&layer.attn.q_a)
+                let (qa, kv, gate_raw) = (
+                    x.matmul(&layer.attn.q_a),
+                    x.matmul(&layer.attn.kv_a),
+                    x.matmul(&layer.attn.linear_gate),
+                );
+                let q = qa
                     .rms_norm(&layer.attn.q_norm, c.eps)
                     .matmul(&layer.attn.q_b)
                     .reshape(vec![queries.clone(), Heads.into(), NOPE + ROPE]);
                 let q_rope = q
                     .slice(2, NOPE, ROPE)
                     .rope(&rope_pos, c.rope_theta, Pairs::Adjacent);
-                let kv = x.matmul(&layer.attn.kv_a);
                 let (la, pe) = (kv.slice(1, 0u64, LATENT), kv.slice(1, LATENT, ROPE));
                 let latent = la.rms_norm(&layer.attn.kv_norm, c.eps);
                 let k_pe = pe.rope(&rope_pos, c.rope_theta, Pairs::Adjacent);
@@ -412,7 +415,7 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                     .permute(&swap)
                     .matmul_rows(&set().slice(1, NOPE, HeadDim))
                     .permute(&swap);
-                let gate = x.matmul(&layer.attn.linear_gate).act(Act::Sigmoid);
+                let gate = gate_raw.act(Act::Sigmoid);
                 let proj = attn
                     .reshape(vec![queries.clone(), Heads * HeadDim])
                     .mul(&gate)

@@ -22,6 +22,10 @@ pub use composite::{fused, fused_mxfp8, fused_rank, kda_gates_lower, steppers_fu
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
+pub use hoist::{
+    assert_bit_exact, check_bf16_mxfp8, check_dflash_lower, check_dfly_lower, check_kda_multi,
+    check_mistral5_lower, check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
+};
 pub use live::live_sequences;
 pub use resident::{check_l2_strip, check_l2_strip_live, launches, rank_plan, taken};
 pub use sampling::{

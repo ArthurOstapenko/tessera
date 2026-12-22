@@ -144,10 +144,10 @@ impl PleBlock {
         let axis = lead.len() as u32;
         let p = c.ple.as_ref().expect("ple configured");
         let hc_shape = cat(lead, [HC.into(), Hidden.into()]);
-        let key_raw = ple.matmul(&self.key_proj).reshape(hc_shape.clone());
+        let (key_raw, val) = (ple.matmul(&self.key_proj), ple.matmul(&self.value_proj));
+        let key_raw = key_raw.reshape(hc_shape.clone());
         let key_n = grouped_norm(&key_raw, &self.norm_key, lead, c.eps).reshape(hc_shape.clone());
         let q_n = grouped_norm(hyper, &self.norm_query, lead, c.eps).reshape(hc_shape.clone());
-        let val = ple.matmul(&self.value_proj);
         let dot = key_n
             .mul(&q_n)
             .mean(axis + 1)

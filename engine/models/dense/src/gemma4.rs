@@ -357,7 +357,8 @@ impl Pass<'_> {
             let x_mid = x.add(&attn);
             let h = x_mid.rms_norm(&ff.pre_ff, eps);
             let [mlp] = m.composite(Composite::Mlp, || {
-                let inner = ff.gate.apply(&h).act(Act::GeluTanh).mul(&ff.up.apply(&h));
+                let (g, u) = (ff.gate.apply(&h), ff.up.apply(&h));
+                let inner = g.act(Act::GeluTanh).mul(&u);
                 [ff.down.apply(&inner).rms_norm(&ff.post_ff, eps)]
             });
             let mut out = x_mid.add(&mlp);
@@ -413,18 +414,22 @@ impl Pass<'_> {
             },
             Side::Value => t.rms(c.eps),
         };
-        let q = at.side(q, &h, Side::Query, turn);
-        let [k, v] = match heads {
+        let [q, k, v] = match heads {
             Block::Own(a) => {
-                let [k, v] = [(&a.k, Side::Key), (&a.v, Side::Value)];
-                let [k, v] = [k, v].map(|(w, side)| at.side(w, &h, side, turn));
-                self.append_kv(l, [k, v])
+                let [q, k, v] = at.heads([q, &a.k, &a.v], &h, turn);
+                let [k, v] = self.append_kv(l, [k, v]);
+                [q, k, v]
             }
             Block::Tied(a) => {
-                let [k, v] = at.tied_kv(&a.k, &h, turn);
-                self.append_kv(l, [k, v])
+                let [q, k, v] = at.tied_heads([q, &a.k], &h, turn);
+                let [k, v] = self.append_kv(l, [k, v]);
+                [q, k, v]
             }
-            Block::Shared(_) => shared.expect("an earlier layer's keys"),
+            Block::Shared(_) => {
+                let q = at.side(q, &h, Side::Query, turn);
+                let [k, v] = shared.expect("an earlier layer's keys");
+                [q, k, v]
+            }
         };
         let out = match self.step {
             Some((slots, _)) => {

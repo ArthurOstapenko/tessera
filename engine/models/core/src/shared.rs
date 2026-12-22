@@ -258,6 +258,34 @@ impl<'a, D: Dense> Attend<'a, D> {
         [key, val]
     }
 
+    /// Pre-projected `[pq, pk, pv]`, each side `turn`ed, then rotated.
+    pub fn heads_from(
+        &self,
+        [pq, pk, pv]: [Tensor; 3],
+        turn: impl Fn(Tensor, Side) -> Tensor,
+    ) -> [Tensor; 3] {
+        [
+            self.finish_side(pq, Side::Query, &turn),
+            self.finish_side(pk, Side::Key, &turn),
+            self.finish_side(pv, Side::Value, &turn),
+        ]
+    }
+
+    /// `h` through `[q, k]` with shared key/value projection.
+    pub fn tied_heads(
+        &self,
+        [q, k]: [&D; 2],
+        h: &Tensor,
+        turn: impl Fn(Tensor, Side) -> Tensor,
+    ) -> [Tensor; 3] {
+        let [pq, pk] = [q.apply(h), k.apply(h)];
+        let q = self.finish_side(pq, Side::Query, &turn);
+        let raw = self.split(pk, self.kv_heads.clone(), self.head_dim.clone());
+        let key = self.rotate(turn(raw.clone(), Side::Key));
+        let val = turn(raw, Side::Value);
+        [q, key, val]
+    }
+
     /// `h` through `[q, k, v]`, each side `turn`ed, then rotated.
     pub fn heads(
         &self,
@@ -265,12 +293,7 @@ impl<'a, D: Dense> Attend<'a, D> {
         h: &Tensor,
         turn: impl Fn(Tensor, Side) -> Tensor,
     ) -> [Tensor; 3] {
-        let [pq, pk, pv] = [q.apply(h), k.apply(h), v.apply(h)];
-        [
-            self.finish_side(pq, Side::Query, &turn),
-            self.finish_side(pk, Side::Key, &turn),
-            self.finish_side(pv, Side::Value, &turn),
-        ]
+        self.heads_from([q.apply(h), k.apply(h), v.apply(h)], turn)
     }
 
     /// Heads joined back into rows before `o`.

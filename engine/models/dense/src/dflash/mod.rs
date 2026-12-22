@@ -197,27 +197,24 @@ fn attention<N: HeadNorm, D: Dense>(
         None => (blk.clone(), h.clone(), &p.block_pos),
     };
     let no_rope = c.layer_no_rope(layer);
-    let q =
-        l.q.apply(h)
-            .reshape(vec![blk.clone(), Heads.into(), HeadDim.into()]);
+    let pq = l.q.apply(h);
+    let pk = l.k.apply(&kv_in);
+    let pv = l.v.apply(&kv_in);
+    let q = pq.reshape(vec![blk.clone(), Heads.into(), HeadDim.into()]);
     let q = l.q_norm.apply(q, c.eps);
     let q = if no_rope {
         q
     } else {
         q.rope(&p.block_pos, c.rope_theta, Pairs::Halves)
     };
-    let k =
-        l.k.apply(&kv_in)
-            .reshape(vec![kv_rows.clone(), KvHeads.into(), HeadDim.into()]);
+    let k = pk.reshape(vec![kv_rows.clone(), KvHeads.into(), HeadDim.into()]);
     let k = l.k_norm.apply(k, c.eps);
     let k = if no_rope {
         k
     } else {
         k.rope(k_rope_pos, c.rope_theta, Pairs::Halves)
     };
-    let v =
-        l.v.apply(&kv_in)
-            .reshape(vec![kv_rows, KvHeads.into(), HeadDim.into()]);
+    let v = pv.reshape(vec![kv_rows, KvHeads.into(), HeadDim.into()]);
     let by = [&p.kv_slots, &p.kv_pos];
     let (k, v) = (k.append(keys, by), v.append(values, by));
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
@@ -658,11 +655,11 @@ impl BridgeWeights {
                 .reshape(vec![pn.clone(), 1u64.into(), w.into()])
                 .expand(1, k)
         };
+        let (pg, val) = (e.matmul(&self.pred_gate), e.matmul(&self.prev));
         let gate = tail_k(q, r)
-            .add(&e.matmul(&self.pred_gate))
+            .add(&pg)
             .add_vector(&self.gate_bias)
             .act(Act::Sigmoid);
-        let val = e.matmul(&self.prev);
         let delta = gate
             .mul(&val)
             .matmul(self.writes.last().expect("at least one layer"));
@@ -940,18 +937,16 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     let by = [&ctx_slots, &ctx_pos];
     for (i, l) in layers.iter().enumerate() {
         let [keys, values] = &kept[i];
-        let k =
-            l.k.apply(&pre_ctx)
-                .reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
+        let pk = l.k.apply(&pre_ctx);
+        let pv = l.v.apply(&pre_ctx);
+        let k = pk.reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
         let k = l.k_norm.apply(k, c.eps);
         let k = if c.layer_no_rope(i) {
             k
         } else {
             k.rope(&ctx_pos, c.rope_theta, Pairs::Halves)
         };
-        let v =
-            l.v.apply(&pre_ctx)
-                .reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
+        let v = pv.reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
         let _ = (k.append(keys, by), v.append(values, by));
     }
     m.finish([])
