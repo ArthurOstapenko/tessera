@@ -10,6 +10,9 @@ use tessera_lower::{
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff, weights_with};
 
+/// Hashes hold on glibc: exact bits follow libm.
+const EXACT_BITS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
+
 /// Device preset on `kind`/`arch` with optional favored rule.
 fn preset(kind: &str, arch: &str, pins: Pins, favor: Option<&str>) -> Device {
     let recipe = Recipe {
@@ -373,7 +376,9 @@ pub fn check_entry1_parity(
     let mut st = Store::default();
     let o0 = run_kept(g, &ws, &mut st, 0, &f0).unwrap();
     let o1 = run_kept(g, &ws, &mut st, 1, &f1).unwrap();
-    assert_eq!((hash_bytes(&o0), hash_bytes(&o1)), want);
+    if EXACT_BITS {
+        assert_eq!((hash_bytes(&o0), hash_bytes(&o1)), want);
+    }
 
     let s0 = [
         (Seqs, picks as u64),
@@ -478,7 +483,7 @@ pub fn check_kda_multi(g: &Graph, kda_layers: usize, want_bf4: usize, want_mx: u
     );
 }
 
-/// Checks CPU interpreter outputs against exact `f32::to_bits` hashes.
+/// Checks CPU interpreter outputs against exact `f32::to_bits` hashes on glibc.
 pub fn assert_bit_exact(cases: &[(&str, Graph, u64)]) {
     let u = |v: Vec<u32>| Tensor::u32(vec![1, v.len()], v);
     let inp = [u(vec![1, 3, 2, 5]), u(vec![0, 1, 2, 3])];
@@ -494,6 +499,7 @@ pub fn assert_bit_exact(cases: &[(&str, Graph, u64)]) {
         let hash = fs.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
             (h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3)
         });
-        assert!(fs.iter().all(|v| v.is_finite()) && hash == *want, "{name}");
+        assert!(fs.iter().all(|v| v.is_finite()), "{name}: not finite");
+        assert!(!EXACT_BITS || hash == *want, "{name}");
     }
 }
