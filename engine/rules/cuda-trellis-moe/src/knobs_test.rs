@@ -1,7 +1,7 @@
 use super::moe_decode::{
     DecodeMoeTune, dec_pick, decode_slots, eff_split_k, pick_split_k, push_dec_prune,
 };
-use super::moe_prefill::{PrefillMoeTune, pf_pick, push_pf_prune};
+use super::moe_prefill::{PrefillMoeTune, pf_pick_for, push_pf_prune};
 use super::{Pick, plan_target};
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::kept::Dense;
@@ -30,6 +30,7 @@ fn scoped_moe_knobs() {
         let tgt = plan_target(&t, 512);
         let pf = PrefillMoeTune::at(&t.knobs, tgt);
         let dm = DecodeMoeTune::at(&t.knobs, tgt);
+        assert_eq!(pf.int8_f16(), 0, "{chip}");
         assert_eq!(pf.fuse_f16_max_rpe(), (chip == "sm_120").then_some(24));
         let pfv = [pf.min_rows_per_expert(), pf.down_swizzle()];
         let dmv = [dm.fc1_split_k(), dm.fc1_split_k_wide()];
@@ -73,6 +74,16 @@ fn scoped_moe_knobs() {
         decode_slots(&DecodeMoeTune::at(&t.knobs, plan_target(&t, 4)), 4, 32, 8).0
     };
     assert!(grouped(&[]) && !grouped(&["picked_trellis_decode:grouped=0"]));
+    let s8_t = chip_tree(
+        &g,
+        512,
+        "sm_121",
+        &["picked_trellis_moe_prefill:int8_f16=1"],
+    );
+    assert_eq!(
+        PrefillMoeTune::at(&s8_t.knobs, plan_target(&s8_t, 512)).int8_f16(),
+        1
+    );
 }
 
 const PF_SLOTS: [&str; 5] = ["pf_fc1", "pf_fc1f1", "pf_fc1f2", "pf_dn1", "pf_dn2"];
@@ -101,7 +112,7 @@ fn book_entries() {
     };
     let chk_pf = |book: u32, k2: u32, mx8: bool, tag: &str, want_k: Option<usize>| {
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
-            let p = pf_pick(slot, &[(k2, book); 3], mx8, 64, false);
+            let p = pf_pick_for(slot, &[(k2, book); 3], mx8, false, 64, false);
             let want = format!("{pfx}_{tag}");
             chk_prune(p, &want, (push_pf_prune, "PF"), [book, k2], want_k);
         }
@@ -126,9 +137,38 @@ fn book_entries() {
         chk_pf(5, k2, true, &format!("{tag}_mul1f"), wk);
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
             let want = format!("{pfx}_{pk2}");
-            assert_eq!(pf_pick(slot, &[(k2, 5); 3], false, 64, false).entry, want);
+            assert_eq!(
+                pf_pick_for(slot, &[(k2, 5); 3], false, false, 64, false).entry,
+                want
+            );
         }
     }
+    for (k2, tag) in [
+        (3u32, "k1p5"),
+        (4, "k2"),
+        (5, "k2p5"),
+        (6, "k3"),
+        (8, "k4"),
+        (9, "k4p5"),
+    ] {
+        for (slot, pfx) in PF_SLOTS.iter().enumerate() {
+            let p = pf_pick_for(slot, &[(k2, 3); 3], true, true, 64, false);
+            let want = format!("{pfx}_{tag}_pmul1xf_s8");
+            chk_prune(
+                p,
+                &want,
+                (push_pf_prune, "PF"),
+                [3, k2],
+                Some((k2 / 2) as usize),
+            );
+            let fp8 = pf_pick_for(slot, &[(k2, 3); 3], true, false, 64, false);
+            assert_eq!(fp8.entry, format!("{pfx}_{tag}_pmul1xf"));
+        }
+    }
+    let wg2_s8 = pf_pick_for(0, &[(8, 3); 3], true, true, 128, false);
+    let wg2_fp8 = pf_pick_for(0, &[(8, 3); 3], true, false, 128, false);
+    assert_eq!(wg2_s8.entry, "pf_fc1_k4_pmul1xf_s8");
+    assert!(wg2_s8.smem < wg2_fp8.smem);
     for (codes, want) in [
         (&[(12, 5), (10, 5)][..], "dec_fc1_k6_gen_v3"),
         (&[(10, 5), (8, 3)], "dec_fc1_k5_gen_v3"),

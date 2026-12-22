@@ -4,10 +4,10 @@ mod propose;
 mod wg2;
 
 use self::wg2::{
-    COMMON_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS, WG2_CUH,
-    pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
+    COMMON_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS, S8_CUH,
+    WG2_CUH, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
 };
-pub(crate) use self::wg2::{pf_pick, push_pf_prune};
+pub(crate) use self::wg2::{pf_pick_for, push_pf_prune};
 use super::{
     Pick, cast_kernel, dtr_needs, elem, group_draft, is_q7x, max_tiles, meta_len, mx8_codes,
     pre_len, pre_needs, sm_arch, wide_k2_def,
@@ -48,6 +48,7 @@ tessera_device::device_module!(
                 include_str!("moe_prefill_order.cuh")
             ),
             ("moe_prefill_common.cuh", COMMON_CUH),
+            ("moe_prefill_s8.cuh", S8_CUH),
             ("moe_prefill_wg2.cuh", WG2_CUH),
         ]
     )
@@ -70,6 +71,7 @@ tessera_lower::knob_table! {
     down_swizzle = 0, knob 0..=16;
     swizzle_wide_mb = 20, knob 0..=64;
     mx8_f16 = 0, knob 0..=1;
+    int8_f16 = 0, knob 0..=1;
     fused_cast = 0, knob 0..=1;
     single_ob_max_k = 0, knob 0..=4096;
     single_ob_max_mb = 0, knob 0..=64;
@@ -133,6 +135,7 @@ struct PfBase {
     first: usize,
     bm: usize,
     mx8: bool,
+    int8: bool,
     q7x_act: u8,
     down_opts: u8,
     flags: u32,
@@ -143,7 +146,10 @@ impl PfBase {
     fn key(self) -> ([usize; 4], u16, u32, Option<u32>, Option<u8>) {
         (
             [self.rows, self.count, self.first, self.bm],
-            u16::from(self.mx8) | (u16::from(self.down_opts) << 1) | (u16::from(self.q7x_act) << 8),
+            u16::from(self.mx8)
+                | (u16::from(self.down_opts) << 1)
+                | (u16::from(self.int8) << 7)
+                | (u16::from(self.q7x_act) << 8),
             self.flags,
             self.min_blocks,
             self.evict,
@@ -182,13 +188,13 @@ fn pf_needs(mx8: bool, bytes: usize) -> Needs {
 /// Rotates routed prefill inputs into interleaved gate/up slots.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.b.mx8 { "picked_trellis_pf_prep2" } else { "picked_trellis_pf_prep2_f16" },
+    name = if self.b.int8 { "picked_trellis_pf_prep2_s8" } else if self.b.mx8 { "picked_trellis_pf_prep2" } else { "picked_trellis_pf_prep2_f16" },
     order = Order::PerConfig,
-    source = pf_source(1, Pick::new(if self.b.mx8 { "pf_prep2" } else { "pf_prep2_f16" }, 0, 0, None), &[], self.b, 0, None),
+    source = pf_source(1, Pick::new(if self.b.int8 { "pf_prep2_s8" } else if self.b.mx8 { "pf_prep2" } else { "pf_prep2_f16" }, 0, 0, None), &[], self.b, 0, None),
     launches = prep2_launches,
     load = prep2_load,
     load_key = tessera_lower::load_key((self.b.key(), self.hidden, self.repeat)),
-    needs = pf_needs(self.b.mx8, prep_smem(self.b.mx8, self.b.bm)),
+    needs = pf_needs(self.b.mx8, prep_smem(self.b.mx8, self.b.int8, self.b.bm)),
     accepts = prep2_accepts,
     emits = f32_only,
     sizes = [self.b.rows, self.hidden, self.b.bm],
@@ -249,7 +255,7 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
         group: THREADS,
         trips: 1.0,
         flight: 512.0,
-        group_bytes: prep_smem(p.b.mx8, p.b.bm) as f64,
+        group_bytes: prep_smem(p.b.mx8, p.b.int8, p.b.bm) as f64,
         ..Load::default()
     })
 }
@@ -269,6 +275,7 @@ fn pf_source(
         }
     };
     add(!b.mx8, "PF_FORCE_FP16", 1);
+    add(b.int8, "PF_INT8_F16", 1);
     add(b.q7x_act != 0, "PF_Q7X_ACT", b.q7x_act as usize);
     add(
         (b.down_opts & 8) != 0 && b.mx8 && kind >= 2 && !b.wg2(),
@@ -313,10 +320,11 @@ fn pf_source(
     moe_prefill_source_with(p.entry, defs)
 }
 fn fc1_entry(k: &PfFc1) -> Pick {
-    pf_pick(
+    pf_pick_for(
         k.fuse_prep as usize,
         &k.codes,
         k.b.mx8,
+        k.b.int8,
         k.b.bm,
         (k.b.down_opts & 8) != 0,
     )
@@ -472,10 +480,11 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     )
 }
 fn down_entry(k: &PfDown) -> Pick {
-    pf_pick(
+    pf_pick_for(
         3 + usize::from(k.dual_ob),
         &[k.code],
         k.b.mx8,
+        k.b.int8,
         k.b.bm,
         (k.b.down_opts & 8) != 0,
     )

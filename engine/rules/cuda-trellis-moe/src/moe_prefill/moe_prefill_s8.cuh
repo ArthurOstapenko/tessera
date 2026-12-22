@@ -1,0 +1,475 @@
+#pragma once
+// Blackwell INT8 m16n8k32 prefill path for BOOK_PMUL1X_F16.
+#if defined(TESSERA_CUDA) && defined(PF_INT8_F16) && PF_INT8_F16 != 0
+
+namespace pf_s8 {
+
+using namespace tessera;
+
+constexpr u32 TILE = 264u;
+constexpr float BOOK_SCALE = 4.0f * trellis::book_scale<trellis::BOOK_PMUL1X_F16>();
+constexpr float BOOK_WHT_SCALE = BOOK_SCALE * trellis::INV_SQRT128;
+
+static __device__ __forceinline__ void wht128_unscaled(float v[4]) {
+    u32 lane = threadIdx.x & 31u;
+    float a0 = v[0] + v[1], a1 = v[0] - v[1];
+    float a2 = v[2] + v[3], a3 = v[2] - v[3];
+    v[0] = a0 + a2;
+    v[1] = a1 + a3;
+    v[2] = a0 - a2;
+    v[3] = a1 - a3;
+#pragma unroll
+    for (u32 mask = 1u; mask < 32u; mask <<= 1u) {
+        float sign = (lane & mask) ? -1.0f : 1.0f;
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            v[i] = trellis::shfl_xor_f32(v[i], mask) + sign * v[i];
+        }
+    }
+}
+
+static __device__ __forceinline__ u32 f32_to_s8(float x) {
+    u32 r;
+    asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+static __device__ __forceinline__ float rcp_approx(float x) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+static __device__ __forceinline__ void store_bfrag_128(
+    u32* tile, u32 row, u32 lane, const float v[4], float scale_mul) {
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    float sc = amax * (scale_mul * (1.0f / 127.0f));
+    float inv = (amax > 0.0f) ? (127.0f * rcp_approx(amax)) : 0.0f;
+    u32 q0 = trellis::prmt(f32_to_s8(v[0] * inv), f32_to_s8(v[1] * inv), 0x0040u);
+    u32 q1 = trellis::prmt(f32_to_s8(v[2] * inv), f32_to_s8(v[3] * inv), 0x0040u);
+    u32 ks32 = lane >> 3u, sub = lane & 7u;
+    u32 reg = sub >> 2u, hi_half = (sub >> 1u) & 1u, t0 = (sub & 1u) << 1u;
+    u16* p = reinterpret_cast<u16*>(tile + ((ks32 * 32u + row * 4u + t0) * 2u + reg));
+    p[hi_half] = u16(q0);
+    p[4u + hi_half] = u16(q1);
+    if (lane == 0u) reinterpret_cast<float*>(tile + 256u)[row] = sc;
+}
+
+static __device__ __forceinline__ u32 ld_w_256(const u8* p, u64 pol) {
+    u32 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(out) : "l"(p), "l"(pol));
+#else
+    (void)pol;
+    out = __ldg(reinterpret_cast<const u32*>(p));
+#endif
+    return out;
+}
+
+static __device__ __forceinline__ void mma_s8_z(int d[4], const u32 a[4], const u32 b[2]) {
+    u32 z = 0u;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(z));
+}
+
+static __device__ __forceinline__ u32 decode_pmul1x_x4(u32 w0, u32 w1) {
+    u32 x1_0 = w0 * trellis::PMUL1X_1, x2_0 = w0 * trellis::PMUL1X_2;
+    u32 b0 = trellis::prmt(x1_0, x2_0, 0x7610u), b1 = trellis::prmt(x1_0, x2_0, 0x5432u);
+    u32 s0, s1;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(s0) : "r"(b0), "r"(0x40404040u), "r"(0x80C0u));
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(s1) : "r"(b1), "r"(0x40404040u), "r"(0x8100u));
+    u32 x1_1 = w1 * trellis::PMUL1X_1, x2_1 = w1 * trellis::PMUL1X_2;
+    u32 b2 = trellis::prmt(x1_1, x2_1, 0x7610u), b3 = trellis::prmt(x1_1, x2_1, 0x5432u);
+    u32 s2, s3;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(s2) : "r"(b2), "r"(0x40404040u), "r"(0x80C0u));
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(s3) : "r"(b3), "r"(0x40404040u), "r"(0x8100u));
+    u32 p01 = trellis::prmt(s0, s1, 0x0051u);
+    u32 p23 = trellis::prmt(s2, s3, 0x0051u);
+    return trellis::prmt(p01, p23, 0x5410u);
+}
+
+template <u32 K2>
+static __device__ __forceinline__ void decode_word(
+    u32 raw, u32 lane, const trellis::word_map& wm, u32& r_lo, u32& r_hi) {
+    if constexpr (K2 == 8u) {
+        (void)wm;
+        u32 a = __shfl_sync(0xFFFFFFFFu, raw, (lane + 31u) & 31u);
+        u32 hi = trellis::shf_l(raw, a, 20u);
+        r_lo = decode_pmul1x_x4(hi >> 12u, (hi >> 4u) & 0xFFFFFu);
+        r_hi = decode_pmul1x_x4((raw >> 8u) & 0xFFFFFu, raw & 0xFFFFFu);
+    } else {
+        (void)lane;
+        u32 a = __shfl_sync(0xFFFFFFFFu, raw, wm.i0);
+        u32 b = __shfl_sync(0xFFFFFFFFu, raw, wm.i1);
+        u32 hi = trellis::shf_l(b, a, wm.sh), lo = b << wm.sh;
+        r_lo = decode_pmul1x_x4(trellis::word_at<12u>(hi, lo, 0u), trellis::word_at<12u>(hi, lo, K2));
+        r_hi = decode_pmul1x_x4(trellis::word_at<12u>(hi, lo, 2u * K2), trellis::word_at<12u>(hi, lo, 3u * K2));
+    }
+}
+
+template <u32 K2>
+static __device__ __forceinline__ void decode_smem(
+    const u32* tw, const trellis::word_map& wm, u32& r_lo, u32& r_hi) {
+    constexpr u32 TW = 4u * K2;
+    u32 a = tw[wm.i0], b = tw[wm.i1];
+    u32 c = tw[(wm.i1 + 1u == TW) ? 0u : (wm.i1 + 1u)];
+    u32 hi = trellis::shf_l(b, a, wm.sh), lo = trellis::shf_l(c, b, wm.sh);
+    r_lo = decode_pmul1x_x4(trellis::word_at<12u>(hi, 0u, 0u), trellis::word_at<12u>(hi, 0u, K2));
+    r_hi = decode_pmul1x_x4(trellis::word_at<12u>(hi, lo, 2u * K2), trellis::word_at<12u>(hi, lo, 3u * K2));
+}
+
+template <u32 K2>
+constexpr bool DIRECT_W = (K2 <= 8u);
+
+template <u32 K2>
+static __device__ __forceinline__ const u8* warp_w_ptr(const u8* base, u32 j, u32 lane) {
+    return base + j * (16u * K2) + (lane << 2u);
+}
+
+template <u32 K2>
+static __device__ __forceinline__ void load_w_blk(
+    const u8* wg_p, u32 lane, u64 wpol, u32 raw0[4], u32 raw1[4]) {
+    constexpr u32 TW = 4u * K2, HALF = 128u * K2, STEP = 256u * K2;
+    bool w_ok = (K2 == 8u) || (lane < TW);
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) {
+        if (w_ok) {
+            raw0[p] = ld_w_256(wg_p + p * STEP, wpol);
+            raw1[p] = ld_w_256(wg_p + p * STEP + HALF, wpol);
+        } else {
+            raw0[p] = 0u;
+            raw1[p] = 0u;
+        }
+    }
+}
+
+template <u32 K2>
+static __device__ __forceinline__ void load_w_p0(
+    const u8* wg_p, u32 lane, u64 wpol, u32& r0, u32& r1) {
+    constexpr u32 TW = 4u * K2, HALF = 128u * K2;
+    if ((K2 == 8u) || (lane < TW)) {
+        r0 = ld_w_256(wg_p, wpol);
+        r1 = ld_w_256(wg_p + HALF, wpol);
+    } else {
+        r0 = 0u;
+        r1 = 0u;
+    }
+}
+
+template <u32 G, u32 NT_EFF, bool SC_HOIST>
+static __device__ __forceinline__ void mma_group_p(
+    u32 p, u32 ti0, const u32 fa[4], const u32* btab, u32 lane, u32 t,
+    int id[G][4], float acc[][4]) {
+    const u32* bp = btab + p * 64u + (lane << 1u);
+    if constexpr (SC_HOIST) {
+        float2 sc[G];
+        if (p == 3u) {
+#pragma unroll
+            for (u32 dt = 0u; dt < G; dt++) {
+                u32 ti = ti0 + dt;
+                if (ti < NT_EFF) sc[dt] = reinterpret_cast<const float2*>(btab + ti * TILE + 256u)[t];
+            }
+        }
+#pragma unroll
+        for (u32 dt = 0u; dt < G; dt++) {
+            u32 ti = ti0 + dt;
+            if (ti >= NT_EFF) break;
+            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * TILE);
+            u32 fb[2] = {b2.x, b2.y};
+            if (p == 0u) mma_s8_z(id[dt], fa, fb);
+            else trellis::mma_s8_k32(id[dt], fa, fb);
+        }
+        if (p == 3u) {
+#pragma unroll
+            for (u32 dt = 0u; dt < G; dt++) {
+                u32 ti = ti0 + dt;
+                if (ti >= NT_EFF) break;
+                acc[ti][0] = fmaf(float(id[dt][0]), sc[dt].x, acc[ti][0]);
+                acc[ti][1] = fmaf(float(id[dt][1]), sc[dt].y, acc[ti][1]);
+                acc[ti][2] = fmaf(float(id[dt][2]), sc[dt].x, acc[ti][2]);
+                acc[ti][3] = fmaf(float(id[dt][3]), sc[dt].y, acc[ti][3]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (u32 dt = 0u; dt < G; dt++) {
+            u32 ti = ti0 + dt;
+            if (ti >= NT_EFF) break;
+            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * TILE);
+            u32 fb[2] = {b2.x, b2.y};
+            if (p == 0u) mma_s8_z(id[dt], fa, fb);
+            else trellis::mma_s8_k32(id[dt], fa, fb);
+            if (p == 3u) {
+                float2 s = reinterpret_cast<const float2*>(btab + ti * TILE + 256u)[t];
+                acc[ti][0] = fmaf(float(id[dt][0]), s.x, acc[ti][0]);
+                acc[ti][1] = fmaf(float(id[dt][1]), s.y, acc[ti][1]);
+                acc[ti][2] = fmaf(float(id[dt][2]), s.x, acc[ti][2]);
+                acc[ti][3] = fmaf(float(id[dt][3]), s.y, acc[ti][3]);
+            }
+        }
+    }
+}
+
+template <u32 K2, u32 NT_EFF, u32 G, bool SC_HOIST>
+static __device__ __forceinline__ void blk_mma_core(
+    const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, u32 lane,
+    const trellis::word_map& wm, u32 raw0[4], u32 raw1[4], float acc[][4]) {
+    constexpr u32 TW = 4u * K2, HALF = 128u * K2, STEP = 256u * K2;
+    bool w_ok = (K2 == 8u) || (lane < TW);
+    u32 t = lane & 3u;
+    auto load_nxt_p = [&](u32 p) {
+        if (has_nxt && w_ok) {
+            raw0[p] = ld_w_256(wg_nxt + p * STEP, wpol);
+            raw1[p] = ld_w_256(wg_nxt + p * STEP + HALF, wpol);
+        }
+    };
+    if constexpr (G >= NT_EFF) {
+        int id[NT_EFF][4];
+#pragma unroll
+        for (u32 p = 0u; p < 4u; p++) {
+            u32 fa[4];
+            decode_word<K2>(raw0[p], lane, wm, fa[0], fa[1]);
+            decode_word<K2>(raw1[p], lane, wm, fa[2], fa[3]);
+            load_nxt_p(p);
+            mma_group_p<NT_EFF, NT_EFF, SC_HOIST>(p, 0u, fa, btab, lane, t, id, acc);
+        }
+    } else {
+        u32 fa_all[4][4];
+        {
+            int id[G][4];
+#pragma unroll
+            for (u32 p = 0u; p < 4u; p++) {
+                decode_word<K2>(raw0[p], lane, wm, fa_all[p][0], fa_all[p][1]);
+                decode_word<K2>(raw1[p], lane, wm, fa_all[p][2], fa_all[p][3]);
+                mma_group_p<G, NT_EFF, SC_HOIST>(p, 0u, fa_all[p], btab, lane, t, id, acc);
+            }
+        }
+#pragma unroll
+        for (u32 ti0 = G; ti0 < NT_EFF; ti0 += G) {
+            int id[G][4];
+#pragma unroll
+            for (u32 p = 0u; p < 4u; p++) {
+                mma_group_p<G, NT_EFF, SC_HOIST>(p, ti0, fa_all[p], btab, lane, t, id, acc);
+            }
+        }
+#pragma unroll
+        for (u32 p = 0u; p < 4u; p++) load_nxt_p(p);
+    }
+}
+
+// Low-register MMA path for dual-OB and K2=9 entries.
+template <u32 K2, u32 NT_EFF, bool USE_SMEM, bool PARTIAL>
+static __device__ __forceinline__ void blk_mma_lowreg(
+    const u32* wtiles, const u8* wg_cur, const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab,
+    u32 j, u32 lane, const trellis::word_map& wm, u32& r0, u32& r1, float acc[][4], u32 active_ti = NT_EFF) {
+    constexpr u32 TW = 4u * K2, HALF = 128u * K2, STEP = 256u * K2;
+    bool w_ok = (K2 == 8u) || (lane < TW);
+    u32 t = lane & 3u;
+#pragma unroll 1
+    for (u32 p = 0u; p < 4u; p++) {
+        u32 fa[4];
+        if constexpr (USE_SMEM) {
+            u32 u0 = p << 1u;
+            decode_smem<K2>(wtiles + (u0 * 8u + j) * TW, wm, fa[0], fa[1]);
+            decode_smem<K2>(wtiles + ((u0 + 1u) * 8u + j) * TW, wm, fa[2], fa[3]);
+        } else {
+            decode_word<K2>(r0, lane, wm, fa[0], fa[1]);
+            decode_word<K2>(r1, lane, wm, fa[2], fa[3]);
+            if (w_ok) {
+                if (p < 3u) {
+                    const u8* np = wg_cur + (p + 1u) * STEP;
+                    r0 = ld_w_256(np, wpol);
+                    r1 = ld_w_256(np + HALF, wpol);
+                } else if (has_nxt) {
+                    r0 = ld_w_256(wg_nxt, wpol);
+                    r1 = ld_w_256(wg_nxt + HALF, wpol);
+                }
+            }
+        }
+        const u32* bp = btab + p * 64u + (lane << 1u);
+#pragma unroll
+        for (u32 ti = 0u; ti < NT_EFF; ti++) {
+            if (PARTIAL && ti >= active_ti) break;
+            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * TILE);
+            u32 fb[2] = {b2.x, b2.y};
+            int id[4];
+            mma_s8_z(id, fa, fb);
+            float2 s = reinterpret_cast<const float2*>(btab + ti * TILE + 256u)[t];
+            acc[ti][0] = fmaf(float(id[0]), s.x, acc[ti][0]);
+            acc[ti][1] = fmaf(float(id[1]), s.y, acc[ti][1]);
+            acc[ti][2] = fmaf(float(id[2]), s.x, acc[ti][2]);
+            acc[ti][3] = fmaf(float(id[3]), s.y, acc[ti][3]);
+            if constexpr (USE_SMEM && K2 > 8u && NT_EFF > 8u) asm volatile("" ::: "memory");
+        }
+    }
+}
+
+template <u32 K2, u32 NT, u32 G, bool SC_HOIST, bool SPEC4>
+static __device__ __forceinline__ void run_mma_direct(
+    const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, u32 lane, u32 active_ti,
+    const trellis::word_map& wm, u32 raw0[4], u32 raw1[4], float acc[NT][4]) {
+    if constexpr (NT == 16u) {
+        if (active_ti <= 4u) blk_mma_core<K2, 4u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+        else if (active_ti <= 8u) blk_mma_core<K2, 8u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+        else if (active_ti <= 12u) blk_mma_core<K2, 12u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+        else blk_mma_core<K2, 16u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+    } else if constexpr (NT == 8u) {
+        if constexpr (SPEC4) {
+            if (active_ti <= 2u) blk_mma_core<K2, 2u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+            else if (active_ti <= 4u) blk_mma_core<K2, 4u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+            else if (active_ti <= 6u) blk_mma_core<K2, 6u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+            else blk_mma_core<K2, 8u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+        } else {
+            if (active_ti <= 4u) blk_mma_core<K2, 4u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+            else blk_mma_core<K2, 8u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+        }
+    } else if constexpr (NT == 4u) {
+        if (active_ti <= 2u) blk_mma_core<K2, 2u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+        else blk_mma_core<K2, 4u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+    } else {
+        if (active_ti <= 1u) blk_mma_core<K2, 1u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+        else blk_mma_core<K2, 2u, G, SC_HOIST>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
+    }
+}
+
+template <u32 K2, u32 NT>
+static __device__ __forceinline__ void run_mma_lowreg(
+    const u8* wg_cur, const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, u32 lane,
+    u32 active_ti, const trellis::word_map& wm, u32& r0, u32& r1, float acc[NT][4]) {
+    static_assert(NT <= 8u, "run_mma_lowreg supports NT <= 8");
+    if constexpr (NT == 8u) {
+        if (active_ti <= 4u) blk_mma_lowreg<K2, 4u, false, false>(nullptr, wg_cur, wg_nxt, has_nxt, wpol, btab, 0u, lane, wm, r0, r1, acc);
+        else blk_mma_lowreg<K2, 8u, false, false>(nullptr, wg_cur, wg_nxt, has_nxt, wpol, btab, 0u, lane, wm, r0, r1, acc);
+    } else if constexpr (NT == 4u) {
+        if (active_ti <= 2u) blk_mma_lowreg<K2, 2u, false, false>(nullptr, wg_cur, wg_nxt, has_nxt, wpol, btab, 0u, lane, wm, r0, r1, acc);
+        else blk_mma_lowreg<K2, 4u, false, false>(nullptr, wg_cur, wg_nxt, has_nxt, wpol, btab, 0u, lane, wm, r0, r1, acc);
+    } else {
+        if (active_ti <= 1u) blk_mma_lowreg<K2, 1u, false, false>(nullptr, wg_cur, wg_nxt, has_nxt, wpol, btab, 0u, lane, wm, r0, r1, acc);
+        else blk_mma_lowreg<K2, 2u, false, false>(nullptr, wg_cur, wg_nxt, has_nxt, wpol, btab, 0u, lane, wm, r0, r1, acc);
+    }
+}
+
+template <u32 K2, u32 NT>
+static __device__ __forceinline__ void run_mma_smem(
+    const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
+    const trellis::word_map& wm, float acc[NT][4]) {
+    u32 r0 = 0u, r1 = 0u;
+    blk_mma_lowreg<K2, NT, true, true>(wtiles, nullptr, nullptr, false, 0ull, btab, j, lane, wm, r0, r1, acc, active_ti);
+}
+
+template <u32 K2, u32 NT, bool DUAL, class Prep>
+static __device__ __forceinline__ void fc1_fused_loop(
+    const u8* g_base, const u8* u_base, u32 g_stride, u32 u_stride, u32 g_cstep, u32 u_cstep,
+    bool has1, u32 nblk, u32 j, u32 lane, u32 active_ti, u64 wpol, const trellis::word_map& wm,
+    u32* b0, u32* b1, float ag[NT][4], float au[NT][4], float ag1[NT][4], float au1[NT][4],
+    Prep prep_blk) {
+    const u8* wg_g = warp_w_ptr<K2>(g_base, j, lane);
+    const u8* wg_u = warp_w_ptr<K2>(u_base, j, lane);
+    u32 r0, r1;
+    load_w_p0<K2>(wg_g, lane, wpol, r0, r1);
+    prep_blk(0u);
+    prim::block_sync();
+    for (u32 blk = 0u; blk < nblk; blk++) {
+        bool more = (blk + 1u < nblk);
+        if constexpr (DUAL) {
+            if (has1) {
+                run_mma_lowreg<K2, NT>(wg_g, wg_g + g_cstep, true, wpol, b0, lane, active_ti, wm, r0, r1, ag);
+                run_mma_lowreg<K2, NT>(wg_g + g_cstep, wg_u, true, wpol, b0, lane, active_ti, wm, r0, r1, ag1);
+                run_mma_lowreg<K2, NT>(wg_u, wg_u + u_cstep, true, wpol, b1, lane, active_ti, wm, r0, r1, au);
+                const u8* cur_u1 = wg_u + u_cstep;
+                if (more) { wg_g += g_stride; wg_u += u_stride; }
+                run_mma_lowreg<K2, NT>(cur_u1, wg_g, more, wpol, b1, lane, active_ti, wm, r0, r1, au1);
+            } else {
+                run_mma_lowreg<K2, NT>(wg_g, wg_u, true, wpol, b0, lane, active_ti, wm, r0, r1, ag);
+                const u8* cur_u = wg_u;
+                if (more) { wg_g += g_stride; wg_u += u_stride; }
+                run_mma_lowreg<K2, NT>(cur_u, wg_g, more, wpol, b1, lane, active_ti, wm, r0, r1, au);
+            }
+        } else {
+            (void)g_cstep; (void)u_cstep; (void)has1; (void)ag1; (void)au1;
+            run_mma_lowreg<K2, NT>(wg_g, wg_u, true, wpol, b0, lane, active_ti, wm, r0, r1, ag);
+            const u8* cur_u = wg_u;
+            if (more) { wg_g += g_stride; wg_u += u_stride; }
+            run_mma_lowreg<K2, NT>(cur_u, wg_g, more, wpol, b1, lane, active_ti, wm, r0, r1, au);
+        }
+        if (more) { prim::block_sync(); prep_blk(blk + 1u); prim::block_sync(); }
+    }
+}
+
+template <u32 K2, bool DUAL, u32 NT, u32 STRIDE, class Cp>
+static __device__ __forceinline__ void down_loop(
+    const u8* base0, u64 stride, u64 ob_step, const u32* dslot, u32 chunks, bool two,
+    u32 tid, u32 j, u32 lane, u32 active_ti, u64 wpol, const trellis::word_map& wm,
+    u32 btab[2][STRIDE], float acc0[NT][4], float acc1[NT][4], Cp cp_btab) {
+    const u8* wg0 = warp_w_ptr<K2>(base0, j, lane);
+    const u8* wg1 = wg0 + ob_step;
+    if constexpr (DUAL || (K2 < 8u && NT >= 8u)) {
+        u32 r0, r1;
+        load_w_p0<K2>(wg0, lane, wpol, r0, r1);
+        for (u32 c = 0u; c < chunks; c++) {
+            u32 cur = c & 1u;
+            bool more = c + 1u < chunks;
+            matmul::cp_wait0();
+            prim::block_sync();
+            if (more) cp_btab(btab[cur ^ 1u], dslot + u64(c + 1u) * STRIDE, tid, active_ti);
+            if (!DUAL || !two) {
+                const u8* cur0 = wg0;
+                if (more) wg0 += stride;
+                run_mma_lowreg<K2, NT>(cur0, wg0, more, wpol, btab[cur], lane, active_ti, wm, r0, r1, acc0);
+            } else {
+                run_mma_lowreg<K2, NT>(wg0, wg1, true, wpol, btab[cur], lane, active_ti, wm, r0, r1, acc0);
+                const u8* cur1 = wg1;
+                wg1 += stride;
+                if (more) wg0 += stride;
+                run_mma_lowreg<K2, NT>(cur1, wg0, more, wpol, btab[cur], lane, active_ti, wm, r0, r1, acc1);
+            }
+        }
+    } else {
+        (void)two; (void)wg1; (void)acc1;
+        constexpr bool HOIST = (K2 == 8u);
+        constexpr bool SPEC4 = (K2 == 8u);
+        u32 raw0[4], raw1[4];
+        load_w_blk<K2>(wg0, lane, wpol, raw0, raw1);
+        for (u32 c = 0u; c < chunks; c++) {
+            u32 cur = c & 1u;
+            bool more = c + 1u < chunks;
+            matmul::cp_wait0();
+            prim::block_sync();
+            if (more) {
+                cp_btab(btab[cur ^ 1u], dslot + u64(c + 1u) * STRIDE, tid, active_ti);
+                wg0 += stride;
+            }
+            run_mma_direct<K2, NT, 1u, HOIST, SPEC4>(wg0, more, wpol, btab[cur], lane, active_ti, wm, raw0, raw1, acc0);
+        }
+    }
+}
+
+template <u32 NT, u32 EP_TI>
+static __device__ __forceinline__ void scatter_ep(
+    const float a[NT][4], float dst[][132], u32 ti0, u32 active_ti, u32 col, u32 rc) {
+    auto put = [&](u32 dt, const float v[4]) {
+        u32 lr = (dt << 3u) + rc;
+        dst[lr][col] = v[0]; dst[lr][col + 8u] = v[2];
+        dst[lr + 1u][col] = v[1]; dst[lr + 1u][col + 8u] = v[3];
+    };
+#pragma unroll
+    for (u32 c = 0u; c < NT; c += EP_TI) {
+        if (ti0 == c) {
+#pragma unroll
+            for (u32 dt = 0u; dt < EP_TI; dt++) {
+                if (c + dt < active_ti) put(dt, a[c + dt]);
+            }
+        }
+    }
+}
+
+}  // namespace pf_s8
+
+#endif  // TESSERA_CUDA && PF_INT8_F16

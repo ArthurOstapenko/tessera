@@ -543,12 +543,19 @@ fn pf_one_slot() {
     let rt = (picks, vec![0.25f32; rows * 4]);
     let rp = "picked_trellis_prefill";
     let f_one = "trellis_k2_mul1 trellis_k4_pmcgx trellis_k3_pmul1x_f16";
-    let f_f16 = "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k2p5_pmul1x_f16 \
-        trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16 \
-        trellis_k4_mul1_f16 trellis_k5_mul1_f16 trellis_k6_mul1_f16";
+    let f_s8 = "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k2p5_pmul1x_f16 \
+        trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16";
+    let f_f16 = format!("{f_s8} trellis_k4_mul1_f16 trellis_k5_mul1_f16 trellis_k6_mul1_f16");
     for (rule, knob, seed, min_c, fnames) in [
         (rp, "picked_trellis:one_slot", 0x51A7u64, 0.99f32, f_one),
-        (MOE_PF, mk, 0x6F16, 0.985, f_f16),
+        (MOE_PF, mk, 0x6F16, 0.985, f_f16.as_str()),
+        (
+            MOE_PF,
+            "picked_trellis_moe_prefill:int8_f16",
+            0x7F16,
+            0.985,
+            f_s8,
+        ),
     ] {
         for f in fnames.split_whitespace() {
             let arm = |v: u8| {
@@ -900,6 +907,7 @@ fn pf_cuda_wg2_parity() {
     let wts: Vec<f32> = (0..rows * 2).map(|i| 0.2 + 0.1 * (i % 5) as f32).collect();
     let (k3, mix) = ("trellis_k3_mul1", "trellis_mix_mul1");
     let (fc, f16) = ("ordered=0 fused_cast=1", "mx8_f16=1 ordered=0 fused_cast=1");
+    let s8 = "int8_f16=1 ordered=0 fused_cast=1";
     let cases = [
         ("trellis_k2_mul1", fc),
         (k3, fc),
@@ -907,6 +915,8 @@ fn pf_cuda_wg2_parity() {
         (mix, fc),
         ("trellis_k4_pmul1x_f16", f16),
         ("trellis_k4p5_pmul1x_f16", f16),
+        ("trellis_k3_pmul1x_f16", s8),
+        ("trellis_k4p5_pmul1x_f16", s8),
         ("trellis_k3_mul1+trellis_k4_pmcgx", fc),
         (mix, "ordered=1"),
         (k3, "ordered=0 fused_cast=0"),

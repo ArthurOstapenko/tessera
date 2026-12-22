@@ -28,10 +28,16 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let act = tree.act_dtypes.moe;
     let fp8_cost =
         sm_arch(&tree.chip).is_some_and(|v| v >= 120) && act != tessera_lower::form::ActDtype::Fp16;
-    let allow_f16 = tune.mx8_f16() != 0
+    let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
+    let int8 = fp8_cost
+        && tune.int8_f16() != 0
+        && codes
+            .iter()
+            .all(|&(k2, b)| b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
+        && (m.gk2, m.gbook) == (m.uk2, m.ubook);
+    let allow_f16 = (tune.mx8_f16() != 0 || int8)
         && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5)
             || (m.gk2, m.gbook) == (m.uk2, m.ubook));
-    let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
     let q7x_act = if mx8 && codes.iter().all(|&(_, b)| is_q7x(b)) {
         match act {
@@ -152,6 +158,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         first: m.down.first,
         bm,
         mx8,
+        int8,
         q7x_act,
         down_opts: 0,
         flags,
@@ -182,11 +189,13 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let sm90 = sm_arch(&tree.chip).is_some_and(|v| v >= 90);
     let down_acc = if sm90 && !order { tune.down_acc() } else { 0 };
     let bf16_direct = down_acc == 2 && out_bf16;
-    let can_fcast = !order && !bf16_direct && tune.fused_cast() != 0;
+    let can_fcast =
+        !order && !bf16_direct && tune.fused_cast() != 0 && (!int8 || is_set("fused_cast"));
     let f16_pick_want = down_acc == 1 && can_fcast;
     let single_ob_k = m.down.k <= tune.single_ob_max_k();
     let single_ob_l2 = tune.single_ob_max_mb() > 0 && down_pre <= (tune.single_ob_max_mb() << 20);
-    let single_ob = can_fcast && mx8 && (single_ob_k || single_ob_l2) && tune.down_swizzle() > 0;
+    let single_ob_ok = if int8 { !order } else { can_fcast };
+    let single_ob = single_ob_ok && mx8 && (single_ob_k || single_ob_l2) && tune.down_swizzle() > 0;
     let dual_ob = wg2 || tune.dual_ob().map_or(!order && !single_ob, |v| v != 0);
     let d3 = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
     let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);

@@ -24,12 +24,24 @@ static __device__ __forceinline__ float pf_silu(float x) {
 #endif
 }
 
-#if !defined(PF_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(PF_INT8_F16) && PF_INT8_F16 != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define PF_MX8 1
+#define PF_S8 1
+constexpr u32 PF_TILE = 264u;
+#elif !defined(PF_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define PF_MX8 1
+#define PF_S8 0
 constexpr u32 PF_TILE = trellis::MX8_TILE;
 #else
 #define PF_MX8 0
+#define PF_S8 0
 constexpr u32 PF_TILE = 512u;
+#endif
+#define PF_S8_WW(K2) ((K2) <= 8u ? 0u : (256u * (K2)))
+#if PF_S8 && defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3
+#define PF_PMUL_WW(K2) PF_S8_WW(K2)
+#else
+#define PF_PMUL_WW(K2) (256u * (K2))
 #endif
 #define PF_WG2 (PF_MX8 && PF_BM == 128u && PF_THREADS == 512u)
 constexpr u32 PF_NT = PF_BM >> 3u, PF_STRIDE = PF_NT * PF_TILE;
@@ -86,8 +98,31 @@ static __device__ __forceinline__ void pf_load_scale4(const void* p, u64 off, u3
     if ((B) == trellis::BOOK_PMCGX) CALL(trellis::BOOK_PMCGX); else if ((B) == trellis::BOOK_PMUL1X) CALL(trellis::BOOK_PMUL1X); \
     else if ((B) == trellis::BOOK_MUL1) CALL(trellis::BOOK_MUL1); else if ((B) == trellis::BOOK_Q7X) CALL(trellis::BOOK_Q7X); else CALL(trellis::BOOK_MCG)
 
+static __device__ __forceinline__ void pf_wht128(float v[4]) {
+#if PF_S8
+    pf_s8::wht128_unscaled(v);
+#else
+    trellis::wht128(v, trellis::INV_SQRT128);
+#endif
+}
+static __device__ __forceinline__ void pf_mul_book(float v[4]) {
+#if PF_S8
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) v[i] *= pf_s8::BOOK_WHT_SCALE;
+#else
+    (void)v;
+#endif
+}
+template <u32 BOOK, u32 NT>
+static __device__ __forceinline__ void pf_scale_acc(float acc[NT][4]) {
+    if constexpr (!(PF_S8 && BOOK == trellis::BOOK_PMUL1X_F16)) trellis::scale_acc<BOOK, NT>(acc);
+}
+
 static __device__ __forceinline__ void pf_store_frag(u32* tile, u32 row, u32 lane, bool valid, const float v[4]) {
-#if PF_MX8
+#if PF_S8
+    (void)valid;
+    pf_s8::store_bfrag_128(tile, row, lane, v, trellis::INV_SQRT128);
+#elif PF_MX8
     (void)valid;
 #if defined(PF_Q7X_ACT) && PF_Q7X_ACT == 1
     trellis::store_bfrag_mx4(tile, row, lane, v);
@@ -122,7 +157,9 @@ template <bool SPLIT_TI = true> static __device__ __forceinline__ void pf_cp_bta
         matmul::cp_commit();
         return;
     }
-    u32 tot_ti = (PF_NT <= 4u) ? active_ti : (PF_NT == 16u ? ((active_ti + 3u) & ~3u) : ((active_ti + 1u) & ~1u));
+    u32 tot_ti = (PF_NT <= 2u) ? active_ti
+        : ((PF_NT == 4u) ? (PF_S8 ? ((active_ti + 1u) & ~1u) : active_ti)
+        : ((PF_NT == 16u || PF_S8) ? ((active_ti + 3u) & ~3u) : ((active_ti + 1u) & ~1u)));
     for (u32 i = tid; i < tot_ti * (PF_TILE >> 2u); i += 256u) pf_cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
     matmul::cp_commit();
 #else
@@ -136,6 +173,13 @@ template <u32 K2, u32 BOOK, bool SPLIT_TI = true>
 static __device__ __forceinline__ void pf_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
     const trellis::word_map& wm, float acc[PF_NT][4]) {
+#if PF_S8
+    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16) {
+        (void)SPLIT_TI;
+        pf_s8::run_mma_smem<K2, PF_NT>(wtiles, btab, j, lane, active_ti, wm, acc);
+        return;
+    }
+#endif
 #if PF_MX8
     if constexpr (BOOK == trellis::BOOK_Q7X || (K2 % 2u) == 0u || trellis::e4m3_pair(BOOK) || BOOK == trellis::BOOK_PMUL1X_F16) {
         #define PF_MM(N) trellis::blk_mma_mx8_b<K2, BOOK, N, false, (PF_PIPE_W != 0)>(wtiles, btab, j, lane, wm, acc)
@@ -256,7 +300,7 @@ static __device__ __forceinline__ void pf_load_x(
 static __device__ __forceinline__ void pf_scale_rot(const float xv[4], const float su[4], float v[4]) {
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) v[i] = xv[i] * su[i];
-    trellis::wht128(v, trellis::INV_SQRT128);
+    pf_wht128(v);
 }
 #endif
 #if defined(PF_FUSE_PREP)
