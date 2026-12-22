@@ -10,8 +10,10 @@ use tessera_lower::{
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff, weights_with};
 
-/// Hashes hold on glibc: exact bits follow libm.
-const EXACT_BITS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
+/// Exact hashes follow pre-2.41 glibc libm bits.
+fn exact_bits() -> bool {
+    cfg!(all(target_os = "linux", target_env = "gnu")) && 0.074_f32.tanh().to_bits() == 0x3d97_46a7
+}
 
 /// Device preset on `kind`/`arch` with optional favored rule.
 fn preset(kind: &str, arch: &str, pins: Pins, favor: Option<&str>) -> Device {
@@ -376,7 +378,7 @@ pub fn check_entry1_parity(
     let mut st = Store::default();
     let o0 = run_kept(g, &ws, &mut st, 0, &f0).unwrap();
     let o1 = run_kept(g, &ws, &mut st, 1, &f1).unwrap();
-    if EXACT_BITS {
+    if exact_bits() {
         assert_eq!((hash_bytes(&o0), hash_bytes(&o1)), want);
     }
 
@@ -500,6 +502,6 @@ pub fn assert_bit_exact(cases: &[(&str, Graph, u64)]) {
             (h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3)
         });
         assert!(fs.iter().all(|v| v.is_finite()), "{name}: not finite");
-        assert!(!EXACT_BITS || hash == *want, "{name}");
+        assert!(!exact_bits() || hash == *want, "{name}");
     }
 }
