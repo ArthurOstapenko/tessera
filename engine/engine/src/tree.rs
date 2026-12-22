@@ -43,7 +43,11 @@ fn validate_tree_parents(rows: &[Row], tree_meta: &[u32]) -> Result<Vec<u32>, Er
             return Err(Error::Rows);
         }
         let mask = (u64::from(tree_meta[i * 3 + 2]) << 32) | u64::from(tree_meta[i * 3 + 1]);
-        let valid = if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 };
+        let valid = if i >= 63 {
+            u64::MAX
+        } else {
+            (1u64 << (i + 1)) - 1
+        };
         if (mask & !valid) != 0 || (mask & (1u64 << i)) == 0 {
             return Err(Error::Rows);
         }
@@ -157,6 +161,7 @@ impl Engine {
         if !cur.kept.is_empty() && !same {
             self.kept_plan = Some(cur.clone());
         }
+        self.invalidate_bias_upload();
         up.replan = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             if had_commit && let Some(v) = &mut self.verified {
@@ -395,7 +400,7 @@ impl Engine {
             self.runner.replan_shared(plan)?;
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let _ = self.feed_with_ple(&ple_feeds, rows, filled, None, None, &mut feeds)?;
+            let _ = self.feed_with_ple(&ple_feeds, &[], 0, rows, filled, None, None, &mut feeds)?;
             Ok(())
         })();
         self.agree_prep(prep)?;
@@ -474,6 +479,7 @@ impl Engine {
             v.stale = true;
         }
         let tables = (plan.table, plan.index_table);
+        self.invalidate_bias_upload();
         let prep = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             self.upload_tables(tables)?;

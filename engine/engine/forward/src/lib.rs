@@ -21,6 +21,7 @@ pub mod recipe;
 pub mod retune;
 pub mod variants;
 
+pub use bounded_bias::BiasUpload;
 pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
 pub use bounded_io::{chunk_picks, global_kept_bytes};
 pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan};

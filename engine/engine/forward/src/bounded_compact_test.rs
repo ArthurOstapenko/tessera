@@ -176,3 +176,65 @@ fn nvme_pool_exact() {
     assert!(!dir.join("slot_0.pool").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bias_dirty_epoch() {
+    use crate::bounded_bias::BiasUpload;
+    use crate::bounded_compact::BoundedState;
+    use tessera_lower::Slot;
+
+    let specs = [(Some(rope((0, 16, 8), 1e4, Pairs::Halves)), false)];
+    let (mut plan, mut bplan) = fixture(BoundedKvMode::Merge, F32_FORM, (CAP, 2, 16), &specs);
+    for (i, (_, s)) in plan.kept.iter_mut().enumerate() {
+        (plan.kept_info[i].slots, s.len) = (2, s.len * 2);
+        plan.buffers[s.buffer as usize] *= 2;
+    }
+    let (mut r, mut st) = (runner(&plan, true).0, BoundedState::new(bplan.clone(), 2));
+    let stride = CAP * bplan.total_bias_heads * 4;
+    let is = |s: &BoundedState, ep, d: [bool; 2]| s.bias_epoch() == ep && s.dirty_bias() == d;
+    assert!(is(&st, 1, [true, true]) && st.has_slot_bias(2) && !st.has_slot_bias(1));
+    // Zero-slot reset and rewind skip epoch bumps.
+    st.clear_dirty_bias();
+    st.reset_slot(0);
+    assert!(st.rewind(1, 16) && is(&st, 1, [false, false]));
+    // Compacting slot 0 dirties slot 0 only and matches feed_port.
+    (st.slots[0].t_frame, st.slots[0].t_true) = (CAP, CAP);
+    st.compact_slot_with(r.as_mut(), 0, 1).unwrap();
+    let e1 = st.bias_epoch();
+    assert!(e1 > 1 && st.dirty_bias() == [true, false]);
+    assert!(st.slot_bias_bytes()[..stride].iter().any(|&b| b != 0));
+    assert!(st.slot_bias_bytes()[stride..].iter().all(|&b| b == 0));
+    let fed = st.feed_port(Role::SlotBias, 2, 1, None).unwrap();
+    assert_eq!(fed.bytes(), st.slot_bias_bytes());
+    // Non-zero reset and rewind bump once. Repeat stays clean.
+    st.clear_dirty_bias();
+    st.reset_slot(0);
+    let e2 = st.bias_epoch();
+    assert!(e2 > e1 && st.dirty_bias() == [true, false]);
+    assert!(st.slot_bias_bytes()[..stride].iter().all(|&b| b == 0));
+    st.clear_dirty_bias();
+    st.reset_slot(0);
+    assert!(is(&st, e2, [false, false]));
+    (st.slots[1].t_frame, st.slots[1].t_true) = (CAP, CAP);
+    st.compact_slot_with(r.as_mut(), 1, 1).unwrap();
+    let e3 = st.bias_epoch();
+    assert!(e3 > e2 && st.dirty_bias() == [false, true]);
+    st.clear_dirty_bias();
+    assert!(st.rewind(1, 16) && st.bias_epoch() > e3 && st.dirty_bias() == [false, true]);
+    let e4 = st.bias_epoch();
+    st.clear_dirty_bias();
+    assert!(st.rewind(1, 8) && is(&st, e4, [false, false]));
+    // Streaming mode leaves slot bias empty at epoch 0.
+    bplan.config.mode = BoundedKvMode::Streaming;
+    let mut s_st = BoundedState::new(bplan, 2);
+    assert!(!s_st.has_slot_bias(2) && s_st.bias_epoch() == 0 && s_st.dirty_bias().is_empty());
+    let up = BiasUpload {
+        plan_id: 7,
+        held_gen: 1,
+        slots: vec![(0, Slot::floats(0, 1))],
+        epoch: 1,
+    };
+    s_st.set_bias_upload(Some(up));
+    s_st.invalidate_bias_upload();
+    assert!(s_st.bias_upload().is_none());
+}

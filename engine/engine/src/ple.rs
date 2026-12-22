@@ -198,11 +198,53 @@ impl crate::Engine {
         }
     }
 
+    /// Feeds non-skipped entry inputs and syncs `Role::SlotBias`.
+    fn feed_inputs(
+        &mut self,
+        feeds: &[Tensor],
+        ple_skip: &[usize],
+        bias_feeds: &[usize],
+        prev_plan_id: u64,
+    ) -> Result<(), crate::Error> {
+        if bias_feeds.is_empty() {
+            self.invalidate_bias_upload();
+            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+            if ple_skip.is_empty() {
+                self.runner.feed(&views)?;
+            } else {
+                let mut skip = vec![false; feeds.len()];
+                for &idx in ple_skip {
+                    skip[idx] = true;
+                }
+                self.runner.feed_skip(&views, &skip)?;
+            }
+            return Ok(());
+        }
+        let res = (|| -> Result<(), crate::Error> {
+            if feeds.len() == self.runner.plan().inputs.len() {
+                self.check_bias_slots(bias_feeds)?;
+            }
+            let mut skip = vec![false; feeds.len()];
+            for &idx in ple_skip.iter().chain(bias_feeds) {
+                skip[idx] = true;
+            }
+            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+            self.runner.feed_skip(&views, &skip)?;
+            self.sync_slot_bias(prev_plan_id, bias_feeds)
+        })();
+        if res.is_err() {
+            self.invalidate_bias_upload();
+        }
+        res
+    }
+
     /// Completes `Role::Ple` feeds and uploads every entry input.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn feed_with_ple(
         &mut self,
         ple_feeds: &[usize],
+        bias_feeds: &[usize],
+        prev_plan_id: u64,
         rows: &[crate::Row],
         filled: usize,
         own: Option<(usize, usize)>,
@@ -210,8 +252,7 @@ impl crate::Engine {
         feeds: &mut [Tensor],
     ) -> Result<std::time::Duration, crate::Error> {
         if ple_feeds.is_empty() {
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-            self.runner.feed(&views)?;
+            self.feed_inputs(feeds, &[], bias_feeds, prev_plan_id)?;
             return Ok(std::time::Duration::ZERO);
         }
         let slice_own = own.filter(|&(lo, hi)| lo < hi && hi <= filled).filter(|_| {
@@ -256,12 +297,7 @@ impl crate::Engine {
         let dt = t0.elapsed();
         self.runner.note("engine: ple", dt.as_secs_f64());
         if let Some((lo, hi)) = slice_own {
-            let mut skip = vec![false; feeds.len()];
-            for &idx in ple_feeds {
-                skip[idx] = true;
-            }
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-            self.runner.feed_skip(&views, &skip)?;
+            self.feed_inputs(feeds, ple_feeds, bias_feeds, prev_plan_id)?;
             let raw = out.view().packed().map_err(tessera_run::Error::from)?;
             let slots: Vec<_> = ple_feeds
                 .iter()
@@ -270,11 +306,13 @@ impl crate::Engine {
             for (&idx, slot) in ple_feeds.iter().zip(slots) {
                 let width = slot.len / filled;
                 if out.len() != (hi - lo) * width {
+                    self.invalidate_bias_upload();
                     return Err(tessera_run::Error::InputShape(idx).into());
                 }
-                self.runner
-                    .held_mut()
-                    .upload_at(slot, lo * width * 4, &raw)?;
+                if let Err(e) = self.runner.held_mut().upload_at(slot, lo * width * 4, &raw) {
+                    self.invalidate_bias_upload();
+                    return Err(e.into());
+                }
             }
             return Ok(dt);
         }
@@ -282,8 +320,7 @@ impl crate::Engine {
             feeds[idx] = out.clone();
         }
         feeds[ple_feeds[0]] = out;
-        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        self.runner.feed(&views)?;
+        self.feed_inputs(feeds, &[], bias_feeds, prev_plan_id)?;
         Ok(dt)
     }
 }

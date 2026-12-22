@@ -518,6 +518,7 @@ impl Hooks for Engine {
     }
     fn copy_from(&mut self, dst: Slot, offset: usize, src: u64, bytes: usize) -> Result<(), Error> {
         self.require_synced()?;
+        self.invalidate_bias_upload();
         Ok(self.runner.copy_from(dst, offset, src, bytes)?)
     }
     fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error> {

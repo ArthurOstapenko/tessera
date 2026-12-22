@@ -1,5 +1,6 @@
 //! Periodic KV compaction and runtime bounded-frame state.
 
+use crate::bounded_bias::SlotBiasStore;
 use crate::bounded_io::{
     RopeTables, apply_rope, batch_download_layers, decode_row, encode_row, fill_merged_k,
     for_each_parallel, kv_slot, phys_row, read_table, run_mapped_shifts, shift_win_bulk,
@@ -471,7 +472,7 @@ pub struct BoundedState {
     pub plan: BoundedKvPlan,
     tables: Vec<Option<RopeTables>>,
     pub slots: Vec<SlotState>,
-    slot_bias: Vec<f32>,
+    pub(crate) bias: SlotBiasStore,
     pub active_frame_pos: Vec<u32>,
     stage: BulkStage,
     pool_dir: Option<PathBuf>,
@@ -485,16 +486,17 @@ impl BoundedState {
             .map(|l| l.rope.map(|spec| RopeTables::new(spec, &plan.config)))
             .collect();
         let slots = (0..num_slots).map(|_| SlotState::new(&plan)).collect();
-        let bias_len = if plan.config.uses_slot_bias() {
-            num_slots * plan.config.c_max() * plan.total_bias_heads
-        } else {
-            0
-        };
+        let bias = SlotBiasStore::new(
+            plan.config.uses_slot_bias(),
+            num_slots,
+            plan.config.c_max(),
+            plan.total_bias_heads,
+        );
         Self {
             plan,
             tables,
             slots,
-            slot_bias: vec![0.0; bias_len],
+            bias,
             active_frame_pos: Vec::new(),
             stage: BulkStage::default(),
             pool_dir: None,
@@ -549,12 +551,7 @@ impl BoundedState {
     }
 
     fn zero_bias(&mut self, slot: usize) {
-        let heads = self.plan.total_bias_heads;
-        if self.slot_bias.is_empty() || heads == 0 {
-            return;
-        }
-        let stride = self.plan.config.c_max() * heads;
-        self.slot_bias[slot * stride..(slot + 1) * stride].fill(0.0);
+        self.bias.zero_slot(slot);
     }
 
     /// Packs `Role::FramePositions` or `Role::SlotBias` launch input.
@@ -579,20 +576,17 @@ impl BoundedState {
                 Ok(Tensor::u32(vec![filled], data))
             }
             Role::SlotBias => {
-                let want = num_slots
-                    .checked_mul(self.plan.config.c_max())
-                    .and_then(|n| n.checked_mul(self.plan.total_bias_heads))
-                    .ok_or(Error::Rows)?;
-                if want == 0 || self.slot_bias.len() != want {
+                if !self.has_slot_bias(num_slots) {
                     return Err(Error::Rows);
                 }
-                Ok(Tensor::f32(
+                Ok(Tensor::from_bytes(
                     vec![
                         num_slots,
                         self.plan.config.c_max(),
                         self.plan.total_bias_heads,
                     ],
-                    self.slot_bias.clone(),
+                    DType::F32,
+                    self.bias.as_bytes(),
                 ))
             }
             _ => Err(Error::Rows),
@@ -936,17 +930,21 @@ impl BoundedState {
 
                 self.zero_bias(slot);
                 let scale = cfg.bias_scale;
-                if scale > 0.0 && !self.slot_bias.is_empty() {
+                if scale > 0.0 && !self.bias.is_empty() {
                     let heads = self.plan.total_bias_heads;
+                    let mut changed = false;
                     for (li, layer) in self.plan.layers.iter().enumerate() {
                         for hi in 0..layer.kv_heads {
                             for i in 0..m {
                                 let bias = fast_weight_ln(self.slots[slot].pools[li][hi].weight[i])
                                     * scale;
                                 let idx = (slot * c_max + s + i) * heads + layer.bias_offset + hi;
-                                self.slot_bias[idx] = bias;
+                                changed |= self.bias.write_elem(idx, bias);
                             }
                         }
+                    }
+                    if changed {
+                        self.bias.mark_dirty(slot);
                     }
                 }
                 if let Some(path) = self.pool_path(slot) {

@@ -19,6 +19,7 @@ pub(crate) struct SlicedFeeds {
     pub(crate) verified: Option<target::Verified>,
     pub(crate) feeds: Vec<Tensor>,
     pub(crate) ple_feeds: Vec<usize>,
+    pub(crate) bias_feeds: Vec<usize>,
     pub(crate) order: Option<(Vec<usize>, Vec<u32>)>,
 }
 
@@ -865,15 +866,10 @@ impl Engine {
             (false, true) => 2,
             (false, false) => usize::from(is_g(&self.owned)),
         };
-        let graph_kind = if is_g(&self.split_owned) {
-            3u8
-        } else if is_g(&self.split) {
-            2u8
-        } else if is_g(&self.owned) {
-            1u8
-        } else {
-            0u8
-        };
+        let graph_kind = [&self.owned, &self.split, &self.split_owned]
+            .iter()
+            .rposition(|o| is_g(o))
+            .map_or(0, |i| (i + 1) as u8);
         let page = self.lanes.as_ref().map_or(8, |l| l.page);
         let order = if chunks > 0
             && filled == rows.len()
@@ -903,8 +899,8 @@ impl Engine {
             Head::Sparse(ids, k) => (None, Some((ids, k)), None),
             Head::Edited(masks, packed, k) => (Some(masks), None, Some((packed, k))),
         };
-        let mut feeds = Vec::new();
-        let mut ple_feeds = Vec::new();
+        let (mut feeds, mut ple_feeds, mut bias_feeds) = (Vec::new(), Vec::new(), Vec::new());
+        let perm = order.as_ref().map(|(p, _)| p.as_slice());
         for port in &self.graph.entries[entry].inputs {
             let feed = match port.role {
                 Role::Tokens => column(|r| r.token),
@@ -960,7 +956,6 @@ impl Engine {
                     Tensor::f32(vec![], Vec::new())
                 }
                 Role::Mrope | Role::Visual | Role::VisualMask => {
-                    let perm = order.as_ref().map(|(p, _)| p.as_slice());
                     if port.role == Role::Mrope
                         && let Some(t) = self.bounded_mrope(rows.len(), filled, perm)?
                     {
@@ -969,9 +964,13 @@ impl Engine {
                         visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, perm)
                     }
                 }
-                Role::FramePositions | Role::SlotBias => {
-                    let perm = order.as_ref().map(|(p, _)| p.as_slice());
-                    self.bounded_feed(port.role, rows.len(), filled, perm)?
+                Role::FramePositions => {
+                    self.bounded_feed(Role::FramePositions, rows.len(), filled, perm)?
+                }
+                Role::SlotBias => {
+                    self.require_slot_bias()?;
+                    bias_feeds.push(feeds.len());
+                    Tensor::f32(vec![], Vec::new())
                 }
                 role => return Err(Error::Port { entry, role }),
             };
@@ -988,6 +987,7 @@ impl Engine {
                 verified,
                 feeds,
                 ple_feeds,
+                bias_feeds,
                 order,
             },
             filled,

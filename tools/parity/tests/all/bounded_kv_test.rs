@@ -420,3 +420,397 @@ fn prune_qsa_regions() {
             .any(|r| r.named.as_ref().is_some_and(|n| n.name == "plain_att"))
     );
 }
+
+fn check_reupload_logits(fast: &mut Engine, full: &mut Engine, rows: &[Row], tag: &str) {
+    // Switching full's plan id forces a full SlotBias re-upload.
+    full.warm_minimal(if rows.len() == 1 { 2 } else { 1 }, false)
+        .unwrap();
+    assert_logits_exact(fast, full, rows, tag);
+}
+
+#[test]
+fn bounded_bias_bit_exact() {
+    let (g, stored) = model(2, 16);
+    let mut cfg = frame(BoundedKvMode::Merge);
+    cfg.bias_scale = 1.0;
+    let (recipe, settings) = (Recipe::default(), host_settings());
+    let mut fast = Engine::open_bounded(g.clone(), 2048, &recipe, &settings, cfg).unwrap();
+    let mut full = Engine::open_bounded(g, 2048, &recipe, &settings, cfg).unwrap();
+    fast.load(&stored).unwrap();
+    full.load(&stored).unwrap();
+
+    // Prefill slot 0 past first compaction, then slot 1.
+    let p0: Vec<Row> = (0..260u32)
+        .map(|i| row(0, ((i * 7 + 3) % 60) + 1, i))
+        .collect();
+    let p1: Vec<Row> = (0..260u32)
+        .map(|i| row(1, ((i * 11 + 5) % 60) + 1, i))
+        .collect();
+    check_reupload_logits(&mut fast, &mut full, &p0, "prefill0");
+    check_reupload_logits(&mut fast, &mut full, &p1, "prefill1");
+    assert_eq!(fast.bounded_stats(0).unwrap().compactions, 1);
+    assert_eq!(fast.bounded_stats(1).unwrap().compactions, 1);
+
+    // Steady-state single-slot decodes across compaction boundary on slot 0.
+    for t in 260..330u32 {
+        check_reupload_logits(&mut fast, &mut full, &[row(0, (t % 60) + 1, t)], "dec0");
+    }
+    assert!(fast.bounded_stats(0).unwrap().compactions >= 2);
+    for t in 260..270u32 {
+        check_reupload_logits(&mut fast, &mut full, &[row(1, (t % 60) + 1, t)], "dec1");
+    }
+
+    // Batched shape switch (Rows=2) then back to Rows=1.
+    check_reupload_logits(
+        &mut fast,
+        &mut full,
+        &[row(0, 12, 330), row(1, 13, 270)],
+        "batch2",
+    );
+    check_reupload_logits(&mut fast, &mut full, &[row(0, 14, 331)], "back1");
+
+    // Reset slot 0 and rewind slot 1 across compaction.
+    fast.reset_slot(0);
+    full.reset_slot(0);
+    check_reupload_logits(&mut fast, &mut full, &p0[..20], "after_reset0");
+    assert!(fast.rewind_bounded(1, 32) && full.rewind_bounded(1, 32));
+    let cont1: Vec<Row> = (32..270u32)
+        .map(|i| row(1, ((i * 5 + 9) % 60) + 1, i))
+        .collect();
+    check_reupload_logits(&mut fast, &mut full, &cont1, "after_rewind1");
+    check_reupload_logits(&mut fast, &mut full, &[row(1, 21, 270)], "post_rewind_dec1");
+}
+
+#[derive(Default)]
+struct BiasSpy {
+    uploads: std::sync::Mutex<Vec<(usize, usize)>>,
+    skipped: std::sync::atomic::AtomicUsize,
+    fail_upload: std::sync::Mutex<Option<(usize, usize)>>,
+    fail_copy: std::sync::atomic::AtomicBool,
+}
+
+struct BiasSpyBuf(Vec<u8>, std::sync::Arc<BiasSpy>, bool);
+
+impl tessera_engine::testing::Backing for BiasSpyBuf {
+    fn bytes(&self) -> usize {
+        self.0.len()
+    }
+    fn mapped(&self) -> Option<&[u8]> {
+        Some(&self.0)
+    }
+    fn mapped_mut(&mut self) -> Option<&mut [u8]> {
+        Some(&mut self.0)
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+        self
+    }
+    fn upload(&mut self, at: usize, src: &[u8]) -> Result<(), tessera_engine::testing::MemError> {
+        if self.2 {
+            let mut target = self.1.fail_upload.lock().unwrap();
+            if *target == Some((at, src.len())) {
+                *target = None;
+                return Err(tessera_engine::testing::MemError::Device("injected".into()));
+            }
+            drop(target);
+            self.1.uploads.lock().unwrap().push((at, src.len()));
+        }
+        self.0[at..at + src.len()].copy_from_slice(src);
+        Ok(())
+    }
+    fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_engine::testing::MemError> {
+        out.copy_from_slice(&self.0[at..at + out.len()]);
+        Ok(())
+    }
+}
+
+fn bind_bias_spy(
+    h: &mut tessera_run::held::Held,
+    p: &tessera_engine::Plan,
+    s: &std::sync::Arc<BiasSpy>,
+) -> Result<(), tessera_run::Error> {
+    use tessera_engine::testing::Buffer;
+    use tessera_run::held::Holds;
+    h.bind(p, |z, n, k| {
+        Ok(Buffer::new(
+            z,
+            BiasSpyBuf(vec![0; n], std::sync::Arc::clone(s), k == Holds::Control),
+        ))
+    })
+    .map(drop)
+}
+
+struct BiasSpyRun(
+    Box<dyn tessera_run::Run>,
+    std::sync::Arc<BiasSpy>,
+    usize,
+    std::sync::Arc<std::sync::Mutex<tessera_engine::Slot>>,
+);
+
+impl tessera_run::Run for BiasSpyRun {
+    fn base(&self) -> &tessera_run::Base {
+        self.0.base()
+    }
+    fn base_mut(&mut self) -> &mut tessera_run::Base {
+        self.0.base_mut()
+    }
+    fn device(&self) -> String {
+        self.0.device()
+    }
+    fn platform(&self) -> tessera_run::Platform {
+        self.0.platform()
+    }
+    fn precision(&self) -> tessera_run::Precision {
+        self.0.precision()
+    }
+    fn validate_plan(&self, p: &tessera_engine::Plan) -> Result<(), tessera_run::Error> {
+        self.0.validate_plan(p)
+    }
+    fn submit(&mut self, s: std::ops::Range<usize>) -> Result<(), tessera_run::Error> {
+        self.0.submit(s)
+    }
+    fn repeat(&mut self, s: usize, t: usize) -> Result<f64, tessera_run::Error> {
+        self.0.repeat(s, t)
+    }
+    fn replan(&mut self, p: &tessera_engine::Plan) -> Result<(), tessera_run::Error> {
+        *self.3.lock().unwrap() = p.inputs[self.2];
+        if p.id != 0 && p.id == self.0.plan().id {
+            return Ok(());
+        }
+        bind_bias_spy(self.0.held_mut(), p, &self.1)?;
+        self.0.replan(p)
+    }
+    fn feed_skip(
+        &mut self,
+        ins: &[tessera_engine::testing::View],
+        skip: &[bool],
+    ) -> Result<(), tessera_run::Error> {
+        if skip.get(self.2).copied().unwrap_or(false) {
+            self.1
+                .skipped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.0.feed_skip(ins, skip)
+    }
+    fn copy_from(
+        &mut self,
+        dst: tessera_engine::Slot,
+        off: usize,
+        _src: u64,
+        bytes: usize,
+    ) -> Result<(), tessera_run::Error> {
+        if self
+            .1
+            .fail_copy
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(tessera_run::Error::Unaddressed(0));
+        }
+        let corrupt: Vec<u8> = std::iter::repeat_n(100.0f32.to_ne_bytes(), bytes / 4)
+            .flatten()
+            .collect();
+        self.0.held_mut().upload_at(dst, off, &corrupt)?;
+        Ok(())
+    }
+}
+
+type SpyFixture = (
+    Engine,
+    std::sync::Arc<BiasSpy>,
+    std::sync::Arc<std::sync::Mutex<tessera_engine::Slot>>,
+    usize,
+);
+
+fn open_spy_bounded(
+    g: tessera_graph::Graph,
+    stored: &[Weight],
+    cfg: BoundedKvConfig,
+) -> SpyFixture {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+    let settings = host_settings();
+    let spy = Arc::new(BiasSpy::default());
+    let cur_slot = Arc::new(Mutex::new(tessera_engine::Slot::floats(0, 0)));
+    let bi_cell = Arc::new(AtomicUsize::new(0));
+    let (sr, sc, sb) = (
+        Arc::clone(&spy),
+        Arc::clone(&cur_slot),
+        Arc::clone(&bi_cell),
+    );
+    let mut eng = tessera_engine::testing::open_bounded_with(
+        g,
+        2048,
+        &Recipe::default(),
+        &settings,
+        cfg,
+        |p| {
+            let mut inner = tessera_run::open(p.clone(), &settings)?;
+            *inner.held_mut() = tessera_run::held::Held::default();
+            bind_bias_spy(inner.held_mut(), &p, &sr)?;
+            let bi = p
+                .inputs
+                .iter()
+                .position(|s| s.form.dtype() == tessera_graph::DType::F32)
+                .unwrap();
+            sb.store(bi, Relaxed);
+            *sc.lock().unwrap() = p.inputs[bi];
+            Ok(Box::new(BiasSpyRun(inner, sr, bi, sc)))
+        },
+    )
+    .unwrap();
+    eng.load(stored).unwrap();
+    let bi = eng.probe().graph().entries[0]
+        .inputs
+        .iter()
+        .position(|p| p.role == tessera_engine::Role::SlotBias)
+        .unwrap();
+    assert_eq!(bi, bi_cell.load(Relaxed));
+    let bplan = eng.bounded_plan().unwrap();
+    let stride = bplan.config.c_max() * bplan.total_bias_heads * 4;
+    (eng, spy, cur_slot, stride)
+}
+
+fn bias_uploads(
+    spy: &BiasSpy,
+    cur_slot: &std::sync::Mutex<tessera_engine::Slot>,
+) -> Vec<(usize, usize)> {
+    let s = *cur_slot.lock().unwrap();
+    let (lo, hi) = (s.start(), s.start() + s.bytes());
+    spy.uploads
+        .lock()
+        .unwrap()
+        .drain(..)
+        .filter(|&(a, n)| a >= lo && a + n <= hi)
+        .map(|(a, n)| (a - lo, n))
+        .collect()
+}
+
+fn assert_logits_exact(a: &mut Engine, b: &mut Engine, rows: &[Row], tag: &str) {
+    let (got, vg) = a.last_logits(rows).unwrap();
+    let (want, vw) = b.last_logits(rows).unwrap();
+    assert_eq!(vg, vw, "{tag}: vocab");
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "{tag}: logits bit-exact"
+    );
+}
+
+fn bias_seq(s: u32, r: std::ops::Range<u32>) -> Vec<Row> {
+    r.map(|p| row(s, (p % 60) + 1, p)).collect()
+}
+
+fn check_partial_failure(
+    eng: &mut Engine,
+    spy: &BiasSpy,
+    cur_slot: &std::sync::Mutex<tessera_engine::Slot>,
+    stride: usize,
+) {
+    let full = stride * 2;
+    eng.reset_slot(0);
+    eng.reset_slot(1);
+    eng.fill(&bias_seq(0, 0..255)).unwrap();
+    eng.fill(&bias_seq(1, 0..255)).unwrap();
+    spy.uploads.lock().unwrap().clear();
+    eng.step(&[row(0, 1, 255), row(1, 2, 255)]).unwrap();
+    assert_eq!(bias_uploads(spy, cur_slot), &[(0, full)]);
+    let bias_start = cur_slot.lock().unwrap().start();
+    *spy.fail_upload.lock().unwrap() = Some((bias_start + stride, stride));
+    spy.uploads.lock().unwrap().clear();
+    assert!(eng.step(&[row(0, 3, 256), row(1, 4, 256)]).is_err());
+    assert_eq!(bias_uploads(spy, cur_slot), &[(0, stride)]);
+    assert!(spy.fail_upload.lock().unwrap().is_none());
+    spy.uploads.lock().unwrap().clear();
+    eng.step(&[row(0, 3, 256), row(1, 4, 256)]).unwrap();
+    assert_eq!(bias_uploads(spy, cur_slot), &[(0, full)]);
+    spy.uploads.lock().unwrap().clear();
+    eng.step(&[row(0, 5, 257), row(1, 6, 257)]).unwrap();
+    assert_eq!(bias_uploads(spy, cur_slot), &[]);
+}
+
+fn check_copy_invalidation(g: tessera_graph::Graph, stored: &[Weight], cfg: BoundedKvConfig) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tessera_engine::testing::copy_from_hook;
+
+    let (mut copy_eng, cspy, cslot, cstride) = open_spy_bounded(g.clone(), stored, cfg);
+    let mut ref_eng =
+        Engine::open_bounded(g, 2048, &Recipe::default(), &host_settings(), cfg).unwrap();
+    ref_eng.load(stored).unwrap();
+    let cfull = cstride * 2;
+    cspy.uploads.lock().unwrap().clear();
+    assert_logits_exact(&mut copy_eng, &mut ref_eng, &[row(0, 1, 0)], "copy_init");
+    assert_eq!(bias_uploads(&cspy, &cslot), &[(0, cfull)]);
+    assert_logits_exact(&mut copy_eng, &mut ref_eng, &[row(0, 2, 1)], "copy_steady");
+    assert_eq!(bias_uploads(&cspy, &cslot), &[]);
+    let dst = *cslot.lock().unwrap();
+    copy_from_hook(&mut copy_eng, dst, 0, 0, 4).unwrap();
+    cspy.uploads.lock().unwrap().clear();
+    assert_logits_exact(&mut copy_eng, &mut ref_eng, &[row(0, 3, 2)], "copy_ok");
+    assert_eq!(bias_uploads(&cspy, &cslot), &[(0, cfull)]);
+    assert_logits_exact(&mut copy_eng, &mut ref_eng, &[row(0, 4, 3)], "copy_ok_next");
+    assert_eq!(bias_uploads(&cspy, &cslot), &[]);
+    cspy.fail_copy.store(true, Relaxed);
+    assert!(copy_from_hook(&mut copy_eng, dst, 0, 0, 4).is_err());
+    cspy.uploads.lock().unwrap().clear();
+    assert_logits_exact(&mut copy_eng, &mut ref_eng, &[row(0, 5, 4)], "copy_err");
+    assert_eq!(bias_uploads(&cspy, &cslot), &[(0, cfull)]);
+    assert_logits_exact(
+        &mut copy_eng,
+        &mut ref_eng,
+        &[row(0, 6, 5)],
+        "copy_err_next",
+    );
+    assert_eq!(bias_uploads(&cspy, &cslot), &[]);
+}
+
+#[test]
+fn bounded_bias_dirty_upload() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let (g, stored) = model(2, 16);
+    let mut cfg = frame(BoundedKvMode::Merge);
+    cfg.bias_scale = 1.0;
+    let (mut eng, spy, cur_slot, stride) = open_spy_bounded(g.clone(), &stored, cfg);
+    let full = stride * 2;
+    let chk = |e: &mut Engine, rs: &[Row], want: &[(usize, usize)]| {
+        spy.uploads.lock().unwrap().clear();
+        e.step(rs).unwrap();
+        assert_eq!(bias_uploads(&spy, &cur_slot), want);
+    };
+
+    // First decode uploads full buffer. Steady-state decodes upload zero bytes.
+    chk(&mut eng, &[row(0, 1, 0)], &[(0, full)]);
+    for p in 1..4u32 {
+        chk(&mut eng, &[row(0, p + 1, p)], &[]);
+    }
+    assert!(spy.skipped.load(Relaxed) >= 4);
+
+    // Compacting slot 0 uploads only slot 0, then zero bytes.
+    eng.fill(&bias_seq(0, 4..256)).unwrap();
+    eng.step(&[row(1, 2, 0)]).unwrap();
+    chk(&mut eng, &[row(0, 3, 256)], &[(0, stride)]);
+    chk(&mut eng, &[row(0, 4, 257)], &[]);
+    chk(&mut eng, &[row(1, 5, 1)], &[]);
+
+    // Zero-slot reset skips upload. Dirty reset uploads slot 0.
+    eng.reset_slot(1);
+    chk(&mut eng, &[row(1, 6, 0)], &[]);
+    eng.reset_slot(0);
+    chk(&mut eng, &[row(0, 7, 0)], &[(0, stride)]);
+    eng.reset_slot(0);
+    chk(&mut eng, &[row(0, 8, 0)], &[]);
+
+    // Compacting and rewinding slot 1 uploads slot 1 only.
+    eng.fill(&bias_seq(1, 1..256)).unwrap();
+    eng.step(&[row(0, 9, 1)]).unwrap();
+    chk(&mut eng, &[row(1, 10, 256)], &[(stride, stride)]);
+    assert!(eng.rewind_bounded(1, 16));
+    chk(&mut eng, &[row(1, 11, 16)], &[(stride, stride)]);
+
+    // Plan switch between Rows buckets forces full re-upload.
+    chk(&mut eng, &[row(0, 1, 2), row(1, 2, 17)], &[(0, full)]);
+    chk(&mut eng, &[row(0, 3, 3)], &[(0, full)]);
+
+    // Mid-partial-upload failure and Hooks::copy_from invalidation paths.
+    check_partial_failure(&mut eng, &spy, &cur_slot, stride);
+    check_copy_invalidation(g, &stored, cfg);
+}

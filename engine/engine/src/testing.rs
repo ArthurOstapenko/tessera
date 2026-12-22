@@ -313,6 +313,32 @@ pub fn set_budget(engine: &mut Engine, bytes: u64) {
     engine.runner.base_mut().budget = Some(bytes);
 }
 
+/// Opens a bounded-KV engine with a custom runner factory.
+pub fn open_bounded_with(
+    mut graph: Graph,
+    context: usize,
+    recipe: &Recipe,
+    settings: &Settings,
+    bounded: crate::BoundedKvConfig,
+    run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn tessera_run::Run>, crate::Error>,
+) -> Result<Engine, crate::Error> {
+    let plan = crate::bounded::rewrite(&mut graph, Some(&bounded))?;
+    Engine::placed_with(graph, context, recipe, settings, None, plan, run)
+}
+
+/// Forwards `Hooks::copy_from` for parity tests.
+pub fn copy_from_hook(
+    engine: &mut Engine,
+    dst: tessera_lower::Slot,
+    offset: usize,
+    src: u64,
+    bytes: usize,
+) -> Result<(), crate::Error> {
+    crate::Hooks::copy_from(engine, dst, offset, src, bytes)
+}
+
+pub use tessera_mem::{Backing, Buffer, Error as MemError, View};
+
 pub fn with_ready_ranks(
     graph: fn() -> Graph,
     recipe: &Recipe,
