@@ -3,7 +3,7 @@
 use crate::testing::device;
 use crate::tiny_test::{
     CountTransport, MockSum, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx, make_plan,
-    open_runner, open_runner_with, rank_on, settings, step_of,
+    open_runner, open_runner_with, rank_on, resident, settings, step_of,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -168,13 +168,7 @@ fn attrs_use_shared() {
     (dyn_k.threads, dyn_k.dyn_shared) = (256, 49_152);
     let mut res_k = plain_kernel("res_smem", "res_smem_k", None);
     res_k.threads = 64;
-    let res = Resident {
-        threads: 128,
-        shared: 16_384,
-        scratch: 0,
-        lanes: vec![],
-    };
-    res_k.resident = Some(res);
+    res_k.resident = Some(resident(128, 16_384));
     let steps = vec![make_step(dyn_k, 0, 16), make_step(res_k, 0, 16)];
     let mut runner = open_runner(make_plan(vec![64], steps), false);
     assert_eq!(ctx.state().attr_calls, [(256, 49_152), (128, 16_384)]);
@@ -400,12 +394,7 @@ fn launch_override_dispatch_resident() {
     let rdir = dir.join("res");
     std::fs::create_dir_all(&rdir).unwrap();
     let res = FixedKernel {
-        resident: Some(Resident {
-            threads: 128,
-            shared: 1024,
-            scratch: 0,
-            lanes: vec![],
-        }),
+        resident: Some(resident(128, 1024)),
         ..plain_kernel("res_k", "res_k", None)
     };
     let p = make_plan(vec![64], vec![make_step(res, 0, 16)]);

@@ -1,13 +1,13 @@
 use crate::device::{Runner, device_buf};
 use crate::tiny_test::{
-    CountTransport, MockState, MockSum, TinyDevice, graphed, lock_ctx, make_plan, settings,
+    CountTransport, MockState, MockSum, TinyDevice, graphed, loaded, lock_ctx, make_plan, settings,
 };
 use crate::{lanes::LaneSync, paged::Pager};
 use std::sync::Arc;
 use tessera_engine_settings::Memory;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_lower::kernels::{AllGather, AllReduce, Batches, Map, Ring, place};
-use tessera_lower::{KernelRef, Loaded, Plan, Slot, Step, form::named};
+use tessera_lower::{KernelRef, Plan, Slot, Step, form::named};
 use tessera_mem::{Buffer, DType};
 use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
 use tessera_run::{Error, Rank, Run, SampleRow, held::Held};
@@ -50,14 +50,7 @@ pub(crate) fn wplan(n: usize) -> Plan {
     };
     let sl: Vec<_> = (0..n).map(mk_s).collect();
     let mut p = make_plan(vec![1040, 64], vec![step(sl.clone(), Slot::floats(1, 16))]);
-    let mk_w = |(i, slot)| Loaded {
-        weight: i as u32,
-        slot,
-        share: None,
-        part: None,
-        bytes: None,
-    };
-    p.weights = sl.into_iter().enumerate().map(mk_w).collect();
+    p.weights = (0..).zip(sl).map(|(i, slot)| loaded(i, slot)).collect();
     p
 }
 pub(crate) fn pay(seed: u8) -> [u8; 1040] {

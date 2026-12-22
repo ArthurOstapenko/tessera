@@ -1,13 +1,13 @@
 use super::io_stage::{IoStage, MIN_STAGE_BYTES};
 use super::l2::l2_persist_bytes_for;
 use super::{Runner, replay_chunks_for};
-use crate::tiny_test::{TinyDevice, kept_info, lock_ctx, make_plan, step_of};
+use crate::tiny_test::{TinyDevice, kept_info, loaded, lock_ctx, make_plan, resident, step_of};
 use std::sync::{Arc, MutexGuard};
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::Device;
 use tessera_lower::{
-    Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source, Step,
+    Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Plan, Shape, Slot, Source, Step,
 };
 use tessera_mem::DType;
 use tessera_run::{
@@ -103,17 +103,6 @@ fn lane_plan() -> Plan {
     make_plan(vec![64; 3], steps.collect())
 }
 
-/// Weight 0, loaded whole into `slot`.
-pub(crate) fn weight0(slot: Slot) -> Loaded {
-    Loaded {
-        weight: 0,
-        slot,
-        share: None,
-        part: None,
-        bytes: None,
-    }
-}
-
 #[test]
 fn multilane_failure_drains() {
     let (_guard, ctx) = lanes_ctx();
@@ -163,7 +152,7 @@ fn unified_queue_fence() {
     let plan = Plan {
         inputs: vec![ctl],
         table: Some(tbl),
-        weights: vec![weight0(wt)],
+        weights: vec![loaded(0, wt)],
         ..make_plan(vec![16; 4], vec![mk_step(0, vec![ctl, wt], out, Some(tbl))])
     };
     let mut t = Runner::<TinyDevice>::new(plan.clone(), &Settings::default()).unwrap();
@@ -258,38 +247,34 @@ fn l2_persist_knobs() {
     assert_eq!(l2_persist_bytes_for(&custom, "sm_120", 5), 0);
 
     let (_guard, ctx) = lanes_ctx();
-    let mut decode = lane_plan();
-    decode.batch_rows = Some(1);
-    let mut prefill = lane_plan();
-    prefill.batch_rows = Some(32);
+    let batch = |rows| Plan {
+        batch_rows: Some(rows),
+        ..lane_plan()
+    };
+    let windows = |r: &mut Runner<TinyDevice>| {
+        arm(ctx, 0, 0);
+        r.submit(0..1).unwrap();
+        ctx.state().l2.clone()
+    };
 
-    let mut r = Runner::<TinyDevice>::new(decode, &Settings::default()).unwrap();
+    let mut r = Runner::<TinyDevice>::new(batch(1), &Settings::default()).unwrap();
     r.knobs(&empty, "sm_121");
-    arm(ctx, 0, 0);
-    r.submit(0..1).unwrap();
-    assert_eq!(ctx.state().l2, vec![(0, 0, 0)]);
+    assert_eq!(windows(&mut r), [(0, 0, 0)]);
 
     r.knobs(&on, "sm_121");
-    arm(ctx, 0, 0);
-    r.submit(0..1).unwrap();
-    let [(ptr, window, persist)] = ctx.state().l2[..] else {
+    let [(ptr, window, persist)] = windows(&mut r)[..] else {
         panic!("one L2 window");
     };
     assert!(ctx.state().mem.contains_key(&ptr) && (window, persist) == (64, 4 * mib));
 
     // Smaller scratch need keeps full buffer window.
-    let mut small = lane_plan();
-    small.batch_rows = Some(1);
+    let mut small = batch(1);
     small.buffers = vec![32; 3];
     r.replan(&small).unwrap();
-    arm(ctx, 0, 0);
-    r.submit(0..1).unwrap();
-    assert_eq!(ctx.state().l2, vec![(ptr, 64, 4 * mib)]);
+    assert_eq!(windows(&mut r), [(ptr, 64, 4 * mib)]);
 
-    r.replan(&prefill).unwrap();
-    arm(ctx, 0, 0);
-    r.submit(0..1).unwrap();
-    assert_eq!(ctx.state().l2, vec![(0, 0, 0)]);
+    r.replan(&batch(32)).unwrap();
+    assert_eq!(windows(&mut r), [(0, 0, 0)]);
 }
 
 #[test]
@@ -606,7 +591,7 @@ fn mx4_kn_bind_budget() {
         let mut slot = Slot::floats(0, 1);
         slot.form = tessera_lower::form::BF16_FORM;
         let mut next = Plan::default();
-        (next.buffers, next.zones, next.weights) = (vec![2], vec![0], vec![weight0(slot)]);
+        (next.buffers, next.zones, next.weights) = (vec![2], vec![0], vec![loaded(0, slot)]);
         let estimated = r.base.held.plan_bytes(&next, |_, _| None);
         let (mx4, drop_saves) = (r.mx4_kn.bytes(), r.base.held.scratch_reclaimable(&next));
         r.base.budget = Some(estimated + r.base.stage + r.tap_stage.alloc_bytes() + mx4);
@@ -683,7 +668,7 @@ fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {
     let step = step_of(0, KernelRef::new(OneLaunch("step")), vec![weight], out);
     let mut plan = make_plan(buffers, vec![step]);
     plan.id = id;
-    plan.weights.push(weight0(weight));
+    plan.weights.push(loaded(0, weight));
     plan
 }
 fn stream_settings(memory: u64, staging: bool) -> Settings {
@@ -761,7 +746,7 @@ fn validate_plan_parity() {
     slot.buffer = 1;
     slot.form = tessera_lower::form::BF16_FORM;
     let mut tap = Plan::default();
-    (tap.buffers, tap.zones, tap.weights) = (vec![64, 2], vec![0, 0], vec![weight0(slot)]);
+    (tap.buffers, tap.zones, tap.weights) = (vec![64, 2], vec![0, 0], vec![loaded(0, slot)]);
     for (memory, fits) in [(4164, true), (4163, false)] {
         let mut r = small_runner(memory);
         tap_seed(&mut r);
@@ -812,10 +797,7 @@ fn cached_swap_skips_ready() {
             "res"
         }
         fn source(&self) -> Source {
-            Source::Fixed {
-                entry: "res",
-                text: ByBackend::only(Backend::Cuda, "mock"),
-            }
+            OneLaunch("res").source()
         }
         fn launches(&self, _: &Step) -> Vec<Launch> {
             vec![Launch {
@@ -824,12 +806,7 @@ fn cached_swap_skips_ready() {
             }]
         }
         fn resident(&self) -> Option<Resident> {
-            Some(Resident {
-                threads: 32,
-                shared: 0,
-                scratch: 0,
-                lanes: Vec::new(),
-            })
+            Some(resident(32, 0))
         }
     }
     struct CountGrid {

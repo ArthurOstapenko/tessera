@@ -69,31 +69,11 @@ fn plain_add_checks() {
         form: if bf { BF16_FORM } else { F32_FORM },
         ..Slot::floats(b, n)
     };
-    let mk_s = |kernel, reads, write| Step {
-        kernel,
-        rule: "t",
-        site: None,
-        reads,
-        write,
-        also: vec![],
-        covers: vec![],
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
-    };
+    let mk_s = |kernel, reads, write| Step::new(kernel, "t", reads, write);
     let mk_add = |a: Slot, b: Slot, d: Slot, st| {
-        mk_s(
-            KernelRef::new(Map(
-                vec![st],
-                vec![None],
-                vec![a.form, b.form],
-                d.form,
-                true,
-            )),
-            vec![a, b],
-            d,
-        )
+        let forms = vec![a.form, b.form];
+        let k = Map(vec![st], vec![None], forms, d.form, true);
+        mk_s(KernelRef::new(k), vec![a, b], d)
     };
     let mk_p = |steps, out: Option<Slot>, ranks| Plan {
         steps,
@@ -108,12 +88,7 @@ fn plain_add_checks() {
         ..Plan::default()
     };
     let addr = |s: Slot| (s.buffer as u64 + 1) * 1000;
-    let (ai, ao, re, ou) = (
-        slot(0, 7168, true),
-        slot(1, 7168, true),
-        slot(2, 7168, true),
-        slot(3, 7168, true),
-    );
+    let [ai, ao, re, ou] = [0, 1, 2, 3].map(|b| slot(b, 7168, true));
     let ar = mk_s(
         KernelRef::new(AllReduce {
             len: 7168,
@@ -124,51 +99,28 @@ fn plain_add_checks() {
         ao,
     );
     let chk = |p: &Plan| check_plain_add_with(p, &p.steps[0], (ao, false), 1, false, addr);
-    let p4 = mk_p(vec![ar.clone(), mk_add(re, ao, ou, MapStage::Add)], None, 4);
+    let pair =
+        |d, stage, live, ranks| mk_p(vec![ar.clone(), mk_add(re, ao, d, stage)], live, ranks);
+    let p4 = pair(ou, MapStage::Add, None, 4);
     let g = chk(&p4).unwrap();
     assert_eq!(
         (g.weight, g.save, g.rows, g.width, g.from, g.resid, g.out),
         (0, None, 28, 256, 1000, 3000, 4000)
     );
-    assert_eq!(
-        chk(&mk_p(
-            vec![ar.clone(), mk_add(re, ao, ou, MapStage::Add)],
-            None,
-            6
-        ))
-        .unwrap()
-        .width,
-        7168
-    );
-    assert_eq!(
-        chk(&mk_p(
-            vec![ar.clone(), mk_add(re, ao, re, MapStage::Add)],
-            None,
-            4
-        ))
-        .unwrap()
-        .out,
-        3000
-    );
+    let six = pair(ou, MapStage::Add, None, 6);
+    assert_eq!(chk(&six).unwrap().width, 7168);
+    let in_place = pair(re, MapStage::Add, None, 4);
+    assert_eq!(chk(&in_place).unwrap().out, 3000);
     for bad in [
-        mk_p(vec![ar.clone(), mk_add(re, ao, ai, MapStage::Add)], None, 4),
-        mk_p(
-            vec![ar.clone(), mk_add(re, ao, ou, MapStage::Add)],
-            Some(ao),
-            4,
-        ),
-        mk_p(vec![ar, mk_add(re, ao, ou, MapStage::Mul)], None, 4),
+        pair(ai, MapStage::Add, None, 4),
+        pair(ou, MapStage::Add, Some(ao), 4),
+        pair(ou, MapStage::Mul, None, 4),
     ] {
         assert!(chk(&bad).is_none());
     }
     let n = 128 * 7168;
-    let (ri, rf, nb, rr, ro) = (
-        slot(0, n * 4, false),
-        slot(1, n, false),
-        slot(2, n, true),
-        slot(3, n, true),
-        slot(4, n, true),
-    );
+    let (ri, rf) = (slot(0, n * 4, false), slot(1, n, false));
+    let [nb, rr, ro] = [2, 3, 4].map(|b| slot(b, n, true));
     let rs = mk_s(
         KernelRef::new(ReduceScatter {
             start: 0,

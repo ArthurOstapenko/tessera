@@ -3,7 +3,7 @@
 use tessera_graph::DimName::{Context, Embedding, Hidden, Picks, Rows, Segments, Seqs, Vocab};
 use tessera_graph::{
     DType, Dim, DimExpr, DimName, EntryKind, Graph, NodeId, Op, Outer, Parts, PathSeg, Placement,
-    Port, Role, Select, Stage, TensorType, View,
+    Port, Role, Select, Stage, TensorType, View, Weight,
 };
 use tessera_graph_passes::{MoeShard, Sharded, shard_mode};
 use tessera_interp::{Tensor, run, run_parts, run_ranks};
@@ -44,6 +44,22 @@ fn assert_clean_shard(sh: &Sharded, want_ar: usize, label: &str) {
     assert_eq!(ar, want_ar, "{label}");
 }
 
+/// The placement of the weight at `path`.
+fn place(g: &Graph, path: &str) -> Placement {
+    let mut weights = g.weights.iter();
+    let found = weights.find(|w| PathSeg::dotted(&w.path) == path);
+    found
+        .unwrap_or_else(|| panic!("missing {path}"))
+        .ty
+        .placement
+}
+
+/// How many weights `g` splits across ranks.
+fn splits(g: &Graph) -> usize {
+    let split = |w: &&Weight| w.ty.placement != Placement::Replicated;
+    g.weights.iter().filter(split).count()
+}
+
 #[test]
 fn qwen38_tp2_shard_clean() {
     let base = qwen4_exp::Config::qwen4_27b(1, 2048);
@@ -75,45 +91,17 @@ fn qwen38_tp2_shard_clean() {
     for (mode, want_split) in [(MoeShard::Ep, 1057usize), (MoeShard::Tp, 913)] {
         let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, mode).unwrap();
         assert_clean_shard(&sh, 96, &format!("{mode:?}"));
-        let split_w = sh
-            .graph
-            .weights
-            .iter()
-            .filter(|w| w.ty.placement != Placement::Replicated)
-            .count();
-        assert_eq!(split_w, want_split, "{mode:?}");
+        assert_eq!(splits(&sh.graph), want_split, "{mode:?}");
     }
     let dg = qwen4_exp::stepper::<qwen4_exp::DenseMlp>(&qwen4_exp::Config::qwen4_27b(1, 2048));
     let dsh = shard_mode(&dg, &Parts::even(2), &|_, _, _, _| true, MoeShard::Ep).unwrap();
     assert!(dsh.whole.is_empty());
-    let embed = dsh
-        .graph
-        .weights
-        .iter()
-        .find(|w| PathSeg::dotted(&w.path) == "embed")
-        .unwrap();
-    assert_eq!(embed.ty.placement, Placement::Replicated);
+    assert_eq!(place(&dsh.graph, "embed"), Placement::Replicated);
 }
 
 #[test]
 fn qwen4_35b_shard() {
     let cfg = qwen4_exp::Config::qwen4_35b_a3b(1, 2048);
-    let place = |sh: &Sharded, path: &str| {
-        sh.graph
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == path)
-            .unwrap()
-            .ty
-            .placement
-    };
-    let splits = |sh: &Sharded| {
-        sh.graph
-            .weights
-            .iter()
-            .filter(|w| w.ty.placement != Placement::Replicated)
-            .count()
-    };
     let plain = qwen4_exp::stepper::<Moe>(&cfg);
     let rot = qwen4_exp::stepper::<RotatedMoe>(&cfg);
     let p0 = Placement::split(0);
@@ -124,15 +112,15 @@ fn qwen4_35b_shard() {
         ] {
             let sh = shard_mode(g, &Parts::even(2), &|_, _, _, _| true, mode).unwrap();
             assert_clean_shard(&sh, 80, &format!("{kind}/{mode:?}"));
-            assert_eq!(splits(&sh), want_split, "{kind}/{mode:?}");
-            assert_eq!(place(&sh, "embed"), Placement::Replicated);
-            assert_ne!(place(&sh, "head"), Placement::Replicated);
-            assert_eq!(place(&sh, "layers.0.moe.gate"), gu);
-            assert_eq!(place(&sh, "layers.0.moe.up"), gu);
-            assert_eq!(place(&sh, "layers.0.moe.down"), dn);
+            assert_eq!(splits(&sh.graph), want_split, "{kind}/{mode:?}");
+            assert_eq!(place(&sh.graph, "embed"), Placement::Replicated);
+            assert_ne!(place(&sh.graph, "head"), Placement::Replicated);
+            assert_eq!(place(&sh.graph, "layers.0.moe.gate"), gu);
+            assert_eq!(place(&sh.graph, "layers.0.moe.up"), gu);
+            assert_eq!(place(&sh.graph, "layers.0.moe.down"), dn);
             for s in ["gate", "up", "down"] {
                 assert_ne!(
-                    place(&sh, &format!("layers.0.moe.shared.{s}")),
+                    place(&sh.graph, &format!("layers.0.moe.shared.{s}")),
                     Placement::Replicated
                 );
             }
@@ -156,19 +144,26 @@ fn qwen4_35b_shard() {
         ("rot", &rot, 863, 863),
     ] {
         let ep = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep).unwrap();
-        assert_eq!((ep.whole.len(), splits(&ep)), (20, ep4_split), "{kind}/ep4");
-        assert_eq!(place(&ep, "layers.0.moe.gate"), Placement::split(0));
+        assert_eq!(
+            (ep.whole.len(), splits(&ep.graph)),
+            (20, ep4_split),
+            "{kind}/ep4"
+        );
+        assert_eq!(place(&ep.graph, "layers.0.moe.gate"), Placement::split(0));
         let grid = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Grid(2)).unwrap();
         assert_eq!(
-            (grid.whole.len(), splits(&grid)),
+            (grid.whole.len(), splits(&grid.graph)),
             (20, grid_split),
             "{kind}/grid4"
         );
-        assert_eq!(place(&grid, "layers.0.moe.gate"), grid_p(1));
-        assert_eq!(place(&grid, "layers.0.moe.down"), grid_p(2));
+        assert_eq!(place(&grid.graph, "layers.0.moe.gate"), grid_p(1));
+        assert_eq!(place(&grid.graph, "layers.0.moe.down"), grid_p(2));
         if kind == "rot" {
-            assert_eq!(place(&ep, "layers.0.moe.gate_su"), Placement::split(0));
-            assert_eq!(place(&grid, "layers.0.moe.gate_sv"), grid_p(1));
+            assert_eq!(
+                place(&ep.graph, "layers.0.moe.gate_su"),
+                Placement::split(0)
+            );
+            assert_eq!(place(&grid.graph, "layers.0.moe.gate_sv"), grid_p(1));
         }
     }
 }
@@ -206,13 +201,8 @@ fn qwen4_35b_parity() {
     ] {
         let sh = shard_mode(&g, &parts, &|_, _, _, _| true, mode).unwrap();
         assert!(sh.whole.is_empty(), "{mode:?}: {:?}", sh.whole);
-        let gate = sh
-            .graph
-            .weights
-            .iter()
-            .find(|wt| PathSeg::dotted(&wt.path) == "layers.0.moe.gate")
-            .unwrap();
-        assert_eq!(gate.ty.placement, want_gate, "{mode:?}");
+        let gate = place(&sh.graph, "layers.0.moe.gate");
+        assert_eq!(gate, want_gate, "{mode:?}");
         let got = run_parts(&sh.graph, &w, 0, &feeds, &parts).unwrap();
         let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
         assert!(diff < 1e-4, "{mode:?} diff={diff:.3e}");
@@ -221,20 +211,13 @@ fn qwen4_35b_parity() {
 
 #[test]
 fn dflash_rotated_tp2_clean() {
-    let target = dflash::TargetSpec {
-        vocab: 248_320,
-        hidden: 2560,
-        layers: 48,
-        tied: false,
-    };
+    let target = target_spec(248_320, 2560, 48, false);
     let mut cfg = dflash::Config::toy(&target, 16, 0, 1, 2048);
     cfg.stack = Stack::sized([248_320, 2560, 5, 16, 128, 512], 1, 2048);
     cfg.kv_heads = 2;
     cfg.target_layers = vec![1, 12, 24, 36, 47];
     let g = dflash::stepper_rotated::<Norm>(&cfg);
-    let sh =
-        tessera_models_core::shared::dflash_shard::shard(&g, &Parts::even(2), &|_, _, _, _| true)
-            .unwrap();
+    let sh = dflash_shard::shard(&g, &Parts::even(2), &|_, _, _, _| true).unwrap();
     assert_clean_shard(&sh, 10, "dflash");
     let has = |suf: &str| {
         sh.graph
@@ -333,23 +316,14 @@ fn bf16_store_forms() {
     };
 
     // TP=2 shard_topk_from at Qwen 3.8 vocab size.
-    let target = dflash::TargetSpec {
-        vocab: 248_320,
-        hidden: 64,
-        layers: 4,
-        tied: false,
-    };
+    let target = target_spec(248_320, 64, 4, false);
     let mut cfg = dflash::Config::toy(&target, 4, 0, 1, 32);
     cfg.target_layers = vec![1, 2];
     let parts = Parts::even(2);
-    let sh = tessera_models_core::shared::dflash_shard::shard(
-        &dflash::stepper::<Norm>(&cfg),
-        &parts,
-        &|_, _, _, _| true,
-    )
-    .unwrap()
-    .graph
-    .wired(DType::F32);
+    let sh = dflash_shard::shard(&dflash::stepper::<Norm>(&cfg), &parts, &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
     let sizes = [
         (Seqs, 1),
         (Rows, 4),
@@ -362,19 +336,7 @@ fn bf16_store_forms() {
     }
 
     // TP=1 MarkovWeights::walk lowering and execution > 256.
-    let mk_target = dflash::TargetSpec {
-        vocab: 1024,
-        hidden: 16,
-        layers: 2,
-        tied: false,
-    };
-    let mut mk_cfg = dflash::Config::toy(&mk_target, 4, 0, 1, 24);
-    (mk_cfg.sliding_window, mk_cfg.sample_from_anchor) = (Some(16), true);
-    mk_cfg.markov = Some(dflash::MarkovConfig {
-        rank: 8,
-        confidence: Some(true),
-    });
-    let mk_g = dflash::stepper::<Norm>(&mk_cfg);
+    let mk_g = dflash::stepper::<Norm>(&dspark_cfg(&target_spec(1024, 16, 2, false)));
     let mk_dims = [
         (Seqs, 1),
         (Rows, 2),
@@ -395,22 +357,7 @@ fn bf16_store_forms() {
     hdata[777 * cols..778 * cols].fill(100.0);
     hdata[779 * cols..780 * cols].fill(-100.0);
     mk_w[head] = Tensor::f32(mk_w[head].shape.clone(), hdata);
-    let tap_w = mk_g
-        .dims
-        .iter()
-        .find(|d| d.name == Embedding)
-        .unwrap()
-        .size
-        .max() as usize;
-    let feeds = vec![
-        Tensor::u32(vec![4], vec![2, 0, 0, 0]),
-        Tensor::u32(vec![4], vec![2, 3, 4, 5]),
-        Tensor::u32(vec![4], vec![0; 4]),
-        Tensor::u32(vec![4, 3], [0, 63, 0].repeat(4)),
-        Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
-        Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
-        Tensor::u32(vec![6], vec![0; 6]),
-    ];
+    let feeds = toy_feeds(&mk_g, dim_max(&mk_g, Embedding));
     let want = run(&mk_g, &mk_w, 0, &feeds).unwrap()[0]
         .indices()
         .unwrap()
@@ -760,12 +707,8 @@ fn dflash_tp2_parity() {
         d4_logits_gathers.iter().filter(|&&n| n == d4_vocab).count() >= 4,
         "missing logits gathers: {d4_logits_gathers:?}"
     );
-    let w2 = d4_sharded
-        .weights
-        .iter()
-        .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
-        .unwrap();
-    assert!(w2.ty.placement != Placement::Replicated);
+    let w2 = place(&d4_sharded, "markov_head.markov_w2");
+    assert_ne!(w2, Placement::Replicated);
 
     let mut rot_cfg = rotated_cfg();
     for causal in [false, true] {
@@ -783,13 +726,8 @@ fn dflash_tp2_parity() {
             "layers.0.mlp.down.suh",
             "head",
         ] {
-            let w = sharded
-                .weights
-                .iter()
-                .find(|w| PathSeg::dotted(&w.path) == name)
-                .unwrap_or_else(|| panic!("missing {name} (causal={causal})"));
             assert_ne!(
-                w.ty.placement,
+                place(&sharded, name),
                 Placement::Replicated,
                 "{name} (causal={causal})"
             );
@@ -833,13 +771,8 @@ fn rotated_hadamard_guard() {
         "layers.0.mlp.down.w",
         "layers.0.mlp.down.suh",
     ] {
-        let w = sharded
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == name)
-            .unwrap_or_else(|| panic!("missing {name}"));
         assert_eq!(
-            w.ty.placement,
+            place(&sharded, name),
             Placement::Replicated,
             "{name} cut Hadamard block"
         );
@@ -902,13 +835,8 @@ fn kfly_bridge_weights_replicated() {
         "layers.0.bridge_write",
         "layers.1.bridge_write",
     ] {
-        let w = sh
-            .graph
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == name)
-            .unwrap_or_else(|| panic!("missing {name}"));
-        assert_eq!(w.ty.placement, Placement::Replicated, "{name}");
+        let at = place(&sh.graph, name);
+        assert_eq!(at, Placement::Replicated, "{name}");
     }
     let sharded = sh.graph.wired(DType::F32);
     let feeds = toy_feeds(&g, dim_max(&g, Embedding));

@@ -239,21 +239,20 @@ fn tiny_block_causal() {
     let want = lin(&n, w.0["out"], HID);
 
     // Positions are unsigned here. A shared shift keeps every gap.
-    let ids = |a: usize| {
-        Tensor::u32(
-            vec![1, pos.len()],
-            pos.iter().map(|p| (p[a] + 4.0) as u32).collect(),
-        )
+    let ids = |rows: std::ops::Range<usize>, a: usize| {
+        let at = pos[rows].iter().map(|p| (p[a] + 4.0) as u32);
+        Tensor::u32(vec![1, at.len()], at.collect())
     };
+    let all = pos.len();
     let floats = |shape: Vec<usize>, v: Vec<f32>| Tensor::f32(shape, v);
     let inputs = [
         floats(vec![1, ROWS, LATENT as usize], image),
         floats(vec![1, TEXT, TEXT_DIM], text),
         floats(vec![1, TIME as usize], time),
         floats(vec![1, TIME as usize], zero),
-        ids(0),
-        ids(1),
-        ids(2),
+        ids(0..all, 0),
+        ids(0..all, 1),
+        ids(0..all, 2),
     ];
     let got = run(&g, &weights, 0, &inputs).unwrap();
     let got = got[0].floats().unwrap();
@@ -264,31 +263,14 @@ fn tiny_block_causal() {
     assert!(max_abs_diff(got, &want) < 1e-3);
 
     // Cached text-KV entry + image-step entry must match full forward.
-    let txt_ids = |a: usize| {
-        Tensor::u32(
-            vec![1, TEXT],
-            pos[..TEXT].iter().map(|p| (p[a] + 4.0) as u32).collect(),
-        )
-    };
-    let img_ids = |a: usize| {
-        Tensor::u32(
-            vec![1, ROWS],
-            pos[TEXT..].iter().map(|p| (p[a] + 4.0) as u32).collect(),
-        )
-    };
-    let kv = run(
-        &g,
-        &weights,
-        1,
-        &[
-            inputs[1].clone(),
-            inputs[3].clone(),
-            txt_ids(0),
-            txt_ids(1),
-            txt_ids(2),
-        ],
-    )
-    .unwrap();
+    let text_inputs = [
+        inputs[1].clone(),
+        inputs[3].clone(),
+        ids(0..TEXT, 0),
+        ids(0..TEXT, 1),
+        ids(0..TEXT, 2),
+    ];
+    let kv = run(&g, &weights, 1, &text_inputs).unwrap();
     let layers = kv.len() / 2;
     let pack = |part: &[Tensor]| -> Tensor {
         let mut flat = Vec::new();
@@ -298,20 +280,15 @@ fn tiny_block_causal() {
         Tensor::f32(vec![layers, 1, TEXT, HID], flat)
     };
     let (k_text, v_text) = (pack(&kv[..layers]), pack(&kv[layers..]));
-    let cached = run(
-        &g,
-        &weights,
-        2,
-        &[
-            img_ids(0),
-            img_ids(1),
-            img_ids(2),
-            k_text,
-            v_text,
-            inputs[0].clone(),
-            inputs[2].clone(),
-        ],
-    )
-    .unwrap();
+    let image_inputs = [
+        ids(TEXT..all, 0),
+        ids(TEXT..all, 1),
+        ids(TEXT..all, 2),
+        k_text,
+        v_text,
+        inputs[0].clone(),
+        inputs[2].clone(),
+    ];
+    let cached = run(&g, &weights, 2, &image_inputs).unwrap();
     assert!(max_abs_diff(cached[0].floats().unwrap(), got) < 1e-5);
 }

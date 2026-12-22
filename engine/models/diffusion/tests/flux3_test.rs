@@ -259,11 +259,7 @@ fn matches_reference() {
             .collect()
     };
     let input = [mat(3, 6), mat(4, LATENT as usize), mat(2, LATENT as usize)];
-    let time = [
-        mat(1, TIME as usize),
-        mat(1, TIME as usize),
-        mat(1, TIME as usize),
-    ];
+    let time = [(); 3].map(|()| mat(1, TIME as usize));
     let ids: Vec<[f32; 4]> = (0..9)
         .map(|i| {
             [
@@ -279,10 +275,7 @@ fn matches_reference() {
         c: &c,
         ids: &ids,
     }
-    .forward(
-        [input[0].clone(), input[1].clone(), input[2].clone()],
-        time.clone(),
-    );
+    .forward(input.clone(), time.clone());
     let [cos, sin] = rope(c.axes, c.theta, &ids);
     let width = (c.hidden / c.heads) as usize;
     let table = |v| Tensor::f32(vec![1, 9, width], v);

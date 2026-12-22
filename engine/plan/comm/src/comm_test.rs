@@ -3,12 +3,6 @@ use crate::*;
 use std::{fs::*, io::Write, net::TcpStream, time::Duration};
 use tessera_testkit::{TCP_TIMEOUT, tcp_pair};
 
-#[test]
-fn rank_order() {
-    let parts = [[1.0f32, 2.0], [10.0, 20.0], [100.0, 200.0]];
-    assert_eq!(summed(parts.iter().map(|p| &p[..]), |x| x), [111.0, 222.0]);
-}
-
 /// A sized scratch file, open for reading and writing.
 fn sized(name: &str, len: usize) -> File {
     let path = tessera_testkit::scratch(&format!("{name}-{}", std::process::id()));
@@ -93,6 +87,18 @@ fn socket_link_exchange() {
     rounds(links.map(|l| Blocking::new(l, 64, TCP_TIMEOUT)).collect());
 }
 
+/// A put with its flag words in region 1.
+fn flagged(to: u32, from: Span, into: Span, words: [u64; 2], tag: u64) -> Put {
+    Put {
+        to,
+        from,
+        into,
+        flag: Span::new(1, 0, 16),
+        words,
+        tag,
+    }
+}
+
 #[test]
 fn socket_link_bad_frames() {
     let header = |len: u64| [0u64, 0, len].map(u64::to_le_bytes).concat();
@@ -126,14 +132,7 @@ fn socket_link_reset_drains() {
                 s.spawn(move || {
                     let mine = Span::new(0, 0, 4096);
                     link.write(mine, &[r as u8 + 1; 4096]).unwrap();
-                    let put = Put {
-                        to: 1 - r as u32,
-                        from: mine,
-                        into: mine,
-                        flag: Span::new(1, 0, 16),
-                        words: [1, 1],
-                        tag: 7,
-                    };
+                    let put = flagged(1 - r as u32, mine, mine, [1, 1], 7);
                     for _ in 0..8 {
                         link.put(put).unwrap();
                     }
@@ -166,16 +165,9 @@ fn shm_overlapping_put() {
     let source = Span::new(0, 0, 32);
     let bytes: Vec<u8> = (0..32).map(|i| i as u8).collect();
     link.write(source, &bytes).unwrap();
-    link.put(Put {
-        to: 0,
-        from: source,
-        into: Span::new(0, 8, 32),
-        flag: Span::new(1, 0, 16),
-        words: [1, 32],
-        tag: 1,
-    })
-    .unwrap();
-    assert_eq!(link.read(Span::new(0, 8, 32)).unwrap(), bytes);
+    let into = Span::new(0, 8, 32);
+    link.put(flagged(0, source, into, [1, 32], 1)).unwrap();
+    assert_eq!(link.read(into).unwrap(), bytes);
 }
 
 #[test]
@@ -188,15 +180,8 @@ fn socket_large_put() {
     let span = Span::new(0, 0, len);
     tx.write(span, &payload).unwrap();
     for ord in 1..=3u64 {
-        let put = Put {
-            to: 1,
-            from: span,
-            into: span,
-            flag: Span::new(1, 0, 16),
-            words: [ord, len as u64],
-            tag: ord,
-        };
-        tx.put(put).unwrap();
+        tx.put(flagged(1, span, span, [ord, len as u64], ord))
+            .unwrap();
         let mut done = Vec::new();
         while rx.load(Span::new(1, 0, 8)).unwrap() != ord {
             tx.poll(&mut done).unwrap();

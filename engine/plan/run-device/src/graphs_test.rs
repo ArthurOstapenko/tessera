@@ -3,8 +3,8 @@
 use crate::paged_test::{ag_step, ar_step, rd, step};
 use crate::testing::device;
 use crate::tiny_test::{
-    CountTransport, MockSum, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx, make_plan,
-    open_runner, rank_on, settings,
+    CountTransport, MockSum, SumLog, TinyDevice, graphed, held, kept_info, loaded, lock_ctx,
+    make_plan, open_runner, rank_on, settings,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_settings::Settings;
@@ -415,9 +415,8 @@ fn ranked_dev_state_snaps() {
 fn rank_io_kv_pause() {
     use crate::device::Runner;
     use crate::device::io_stage::MIN_STAGE_BYTES;
-    use crate::device::replay_test::{kn_plan, lanes_ctx, weight0};
+    use crate::device::replay_test::{kn_plan, lanes_ctx};
     use tessera_gpukit::device::Device;
-    use tessera_lower::Loaded;
     use tessera_mem::DType;
     use tessera_run::{KvBulkOp, KvShiftOp, SharedSum, Sum};
 
@@ -427,9 +426,11 @@ fn rank_io_kv_pause() {
     let live = || ctx.state().grid_running;
     let boot = |g: &mut dyn Sum| g.sum(0, 0, 0, DType::F32).unwrap();
     let eq = |t: &Tensor, w: &Tensor| t.floats().unwrap() == w.floats().unwrap();
-    let ranked_grid = |mut plan: Plan| {
+    let ranked_dev = |mut plan: Plan| {
         plan.ranks = 2;
-        let dev = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+        Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap()
+    };
+    let ranked_grid = |dev: Runner<TinyDevice>| {
         let (sum, _, _) = MockSum::new(ctx, false, false);
         let fail = sum.fail_pause.clone();
         let [grid, mut restart] = SharedSum::share::<2>(Box::new(sum));
@@ -439,8 +440,8 @@ fn rank_io_kv_pause() {
         (rank, restart, fail)
     };
     // Phase 1: IoStage cold fail_pause + retry + steady write/read + read_many growth.
-    let (mut rank, mut restart, fail) =
-        ranked_grid(make_plan(vec![(n + 1) * 4, n * 4], Vec::new()));
+    let dev = ranked_dev(make_plan(vec![(n + 1) * 4, n * 4], Vec::new()));
+    let (mut rank, mut restart, fail) = ranked_grid(dev);
     fail.lock().unwrap().push_back(true);
     assert!(rank.read(slots[0]).is_err());
     assert!(live() && ctx.state().pins == 0 && ctx.state().queued_uploads == 0);
@@ -471,7 +472,7 @@ fn rank_io_kv_pause() {
     // Phase 2: kv_bulk ProbeShift/Shift + cold Download + steady Upload/Download + Shift fail_pause.
     let slot = slots[0];
     let seed = vec![7u8; MIN_STAGE_BYTES];
-    let (mut rank, mut restart, fail) = ranked_grid(make_plan(vec![n * 4], Vec::new()));
+    let (mut rank, mut restart, fail) = ranked_grid(ranked_dev(make_plan(vec![n * 4], Vec::new())));
     rank.held_mut().upload(slot, &seed).unwrap();
     assert!(rank.kv_bulk(KvBulkOp::ProbeShift).unwrap());
     assert!(rank.kv_bulk(KvBulkOp::Shift(&[])).unwrap() && live());
@@ -506,30 +507,20 @@ fn rank_io_kv_pause() {
     // Phase 3: budgeted MX4 repack pauses before free.
     let (mut plan, w) = kn_plan();
     plan.ranks = 2;
-    plan.weights.push(weight0(w));
+    plan.weights.push(loaded(0, w));
     let mut grow = plan.clone();
     grow.buffers[1] += 4096;
-    grow.weights.push(Loaded {
-        weight: 1,
-        slot: Slot {
-            offset: w.start() + w.bytes(),
-            ..Slot::floats(1, 1)
-        },
-        share: None,
-        part: None,
-        bytes: None,
-    });
-    let mut dev = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+    let tail = Slot {
+        offset: w.start() + w.bytes(),
+        ..Slot::floats(1, 1)
+    };
+    grow.weights.push(loaded(1, tail));
+    let mut dev = ranked_dev(plan);
     let _ = dev
         .tap_stage(tessera_run::TapStageOp::Alloc { slot: 0, bytes: 8 })
         .unwrap();
     dev.base.budget = Some(dev.base.held.total() + dev.base.stage + w.bytes() as u64);
-    let (sum, _, _) = MockSum::new(ctx, false, false);
-    let fail = sum.fail_pause.clone();
-    let [grid, mut restart] = SharedSum::share::<2>(Box::new(sum));
-    let r = Rank::with_runner(Box::new(dev), CountTransport(Arc::default()));
-    let mut rank = r.unwrap().with_grid(Some(grid)).unwrap();
-    boot(&mut *restart);
+    let (mut rank, mut restart, fail) = ranked_grid(dev);
     let frees = ctx.state().frees;
     rank.submit(0..1).unwrap();
     assert!(!live() && ctx.state().frees > frees);

@@ -6,18 +6,12 @@ use std::sync::{Arc, Mutex};
 
 #[test]
 fn split_wiring_eligibility() {
-    let two_ports = vec![
-        Port {
-            device: "rocep1s0f0".into(),
-            gid: 3,
-            tclass: 0,
-        },
-        Port {
-            device: "roceP2p1s0f0".into(),
-            gid: 3,
-            tclass: 0,
-        },
-    ];
+    let port = |device: &str| Port {
+        device: device.into(),
+        gid: 3,
+        tclass: 0,
+    };
+    let two_ports = vec![port("rocep1s0f0"), port("roceP2p1s0f0")];
     let mesh = Fabric::Mesh(two_ports.clone());
     // Dual-rail mesh with 3..=8 ranks splits cleanly.
     for ranks in 3..=8 {
@@ -40,24 +34,13 @@ fn split_wiring_eligibility() {
     };
     assert!(!can_split_wiring(4, 2, 4, &ring.wiring(0, 4).unwrap()));
     // Shared port across two lanes must not split.
+    let to = |peer, ports| Channel {
+        peer,
+        ports,
+        meets: 0,
+    };
     let shared = Wiring {
-        channels: vec![
-            Channel {
-                peer: 0,
-                ports: Vec::new(),
-                meets: 0,
-            },
-            Channel {
-                peer: 1,
-                ports: vec![0, 0],
-                meets: 0,
-            },
-            Channel {
-                peer: 2,
-                ports: vec![0, 0],
-                meets: 0,
-            },
-        ],
+        channels: vec![to(0, vec![]), to(1, vec![0, 0]), to(2, vec![0, 0])],
         sends: vec![1, 2],
         relay: None,
     };
