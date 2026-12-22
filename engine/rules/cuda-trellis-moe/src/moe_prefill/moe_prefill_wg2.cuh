@@ -148,20 +148,20 @@ static __device__ __forceinline__ void pf_wg2_q7x_loop(
 }
 
 #if PF_S8
-template <u32 K2, bool IS_DOWN>
+template <u32 K2, u32 BOOK, bool IS_DOWN>
 static __device__ __forceinline__ void pf_wg2_s8_loop(
     u32 (&btab)[2][PF_STRIDE], const u32* xslot, const u8* base, u64 stride, u32 nblk,
     u64 wpol, u32 active_ti, u32 wg, u32 tid, u32 wtid, u32 j, u32 lane,
     bool active_wg, float acc[PF_NT][4]) {
     const u8* wg_p = pf_s8::warp_w_ptr<K2>(base, j, lane);
-    trellis::word_map wm = trellis::map_word_pair<K2>(lane);
+    trellis::word_map wm = trellis::book_map<K2, BOOK, false>(lane);
     constexpr u32 G = (K2 == 8u) ? 2u : 1u;
     constexpr bool HOIST = (K2 == 8u);
     u32 raw0[4], raw1[4];
     pf_wg2_direct_loop<IS_DOWN>(btab, xslot, wg_p, stride, nblk, active_ti, wg, tid, wtid, active_wg,
         [&](const u8* p) { pf_s8::load_w_blk<K2>(p, lane, wpol, raw0, raw1); },
         [&](const u8* nxt, bool more, const u32* b) {
-            pf_s8::run_mma_direct<K2, PF_NT, G, HOIST, false>(nxt, more, wpol, b, lane, active_ti, wm, raw0, raw1, acc);
+            pf_s8::run_mma_direct<K2, BOOK, PF_NT, G, HOIST, false>(nxt, more, wpol, b, lane, active_ti, wm, raw0, raw1, acc);
         });
 }
 #endif
@@ -195,8 +195,8 @@ static __device__ __forceinline__ void pf_fc1_wg2_half(
         pf_wg2_q7x_loop<K2, false>(
             sm.k.btab[wg], pt.xslot, base, stride, nblk, wpol, pt.active_ti, wg, 0u, wtid, j, lane, true, acc);
 #if PF_S8
-    } else if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 && pf_s8::DIRECT_W<K2>) {
-        pf_wg2_s8_loop<K2, false>(
+    } else if constexpr ((trellis::book_scale<BOOK>() != 1.0f) && pf_s8::DIRECT_W<K2>) {
+        pf_wg2_s8_loop<K2, BOOK, false>(
             sm.k.btab[wg], pt.xslot, base, stride, nblk, wpol, pt.active_ti, wg, 0u, wtid, j, lane, true, acc);
 #endif
     } else {
@@ -387,8 +387,8 @@ static __device__ __forceinline__ void pf_down_wg2_body(
             pf_wg2_q7x_loop<K2, true>(
                 sm.k.btab, dslot, base, stride, chunks, wpol, pt.active_ti, wg, tid, wtid, j, lane, active_wg, acc);
 #if PF_S8
-        } else if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 && pf_s8::DIRECT_W<K2>) {
-            pf_wg2_s8_loop<K2, true>(
+        } else if constexpr ((trellis::book_scale<BOOK>() != 1.0f) && pf_s8::DIRECT_W<K2>) {
+            pf_wg2_s8_loop<K2, BOOK, true>(
                 sm.k.btab, dslot, base, stride, chunks, wpol, pt.active_ti, wg, tid, wtid, j, lane, active_wg, acc);
 #endif
         } else {

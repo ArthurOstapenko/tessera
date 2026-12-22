@@ -165,10 +165,28 @@ fn book_entries() {
             assert_eq!(fp8.entry, format!("{pfx}_{tag}_pmul1xf"));
         }
     }
+    for (k2, tag) in [(4u32, "k2"), (6, "k3"), (8, "k4"), (10, "k5"), (12, "k6")] {
+        for (slot, pfx) in PF_SLOTS.iter().enumerate() {
+            let p = pf_pick_for(slot, &[(k2, 5); 3], true, true, 64, false);
+            let want = format!("{pfx}_{tag}_mul1f_s8");
+            chk_prune(
+                p,
+                &want,
+                (push_pf_prune, "PF"),
+                [5, k2],
+                Some((k2 / 2) as usize),
+            );
+            let fp8 = pf_pick_for(slot, &[(k2, 5); 3], true, false, 64, false);
+            assert_eq!(fp8.entry, format!("{pfx}_{tag}_mul1f"));
+        }
+    }
     let wg2_s8 = pf_pick_for(0, &[(8, 3); 3], true, true, 128, false);
     let wg2_fp8 = pf_pick_for(0, &[(8, 3); 3], true, false, 128, false);
     assert_eq!(wg2_s8.entry, "pf_fc1_k4_pmul1xf_s8");
     assert!(wg2_s8.smem < wg2_fp8.smem);
+    let wg2_m1 = pf_pick_for(0, &[(8, 5); 3], true, true, 128, false);
+    assert_eq!(wg2_m1.entry, "pf_fc1_k4_mul1f_s8");
+    assert!(wg2_m1.smem < wg2_fp8.smem);
     for (codes, want) in [
         (&[(12, 5), (10, 5)][..], "dec_fc1_k6_gen_v3"),
         (&[(10, 5), (8, 3)], "dec_fc1_k5_gen_v3"),

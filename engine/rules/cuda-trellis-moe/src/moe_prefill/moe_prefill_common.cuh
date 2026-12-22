@@ -38,7 +38,7 @@ constexpr u32 PF_TILE = trellis::MX8_TILE;
 constexpr u32 PF_TILE = 512u;
 #endif
 #define PF_S8_WW(K2) ((K2) <= 8u ? 0u : (256u * (K2)))
-#if PF_S8 && defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3
+#if PF_S8 && defined(PF_ONLY_BOOK) && (PF_ONLY_BOOK == 3 || PF_ONLY_BOOK == 5)
 #define PF_PMUL_WW(K2) PF_S8_WW(K2)
 #else
 #define PF_PMUL_WW(K2) (256u * (K2))
@@ -115,7 +115,7 @@ static __device__ __forceinline__ void pf_mul_book(float v[4]) {
 }
 template <u32 BOOK, u32 NT>
 static __device__ __forceinline__ void pf_scale_acc(float acc[NT][4]) {
-    if constexpr (!(PF_S8 && BOOK == trellis::BOOK_PMUL1X_F16)) trellis::scale_acc<BOOK, NT>(acc);
+    if constexpr (!(PF_S8 && trellis::book_scale<BOOK>() != 1.0f)) trellis::scale_acc<BOOK, NT>(acc);
 }
 
 static __device__ __forceinline__ void pf_store_frag(u32* tile, u32 row, u32 lane, bool valid, const float v[4]) {
@@ -174,9 +174,9 @@ static __device__ __forceinline__ void pf_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
     const trellis::word_map& wm, float acc[PF_NT][4]) {
 #if PF_S8
-    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16) {
+    if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
         (void)SPLIT_TI;
-        pf_s8::run_mma_smem<K2, PF_NT>(wtiles, btab, j, lane, active_ti, wm, acc);
+        pf_s8::run_mma_smem<K2, BOOK, PF_NT>(wtiles, btab, j, lane, active_ti, wm, acc);
         return;
     }
 #endif

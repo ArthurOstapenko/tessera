@@ -72,6 +72,7 @@ tessera_lower::knob_table! {
     swizzle_wide_mb = 20, knob 0..=64;
     mx8_f16 = 0, knob 0..=1;
     int8_f16 = 0, knob 0..=1;
+    int8_min_rpe = 64, knob 0..=1024;
     fused_cast = 0, knob 0..=1;
     single_ob_max_k = 0, knob 0..=4096;
     single_ob_max_mb = 0, knob 0..=64;

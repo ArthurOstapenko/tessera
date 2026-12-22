@@ -28,12 +28,17 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let act = tree.act_dtypes.moe;
     let fp8_cost =
         sm_arch(&tree.chip).is_some_and(|v| v >= 120) && act != tessera_lower::form::ActDtype::Fp16;
+    let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
+    let int8_want = tune.int8_f16() != 0
+        || (act == tessera_lower::form::ActDtype::Int8
+            && m.total_rows >= ex.saturating_mul(tune.int8_min_rpe()));
     let int8 = fp8_cost
-        && tune.int8_f16() != 0
-        && codes
-            .iter()
-            .all(|&(k2, b)| b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
+        && int8_want
+        && codes.iter().all(|&(k2, b)| {
+            (b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
+                || (b == 5 && matches!(k2, 4 | 6 | 8 | 10 | 12))
+        })
         && (m.gk2, m.gbook) == (m.uk2, m.ubook);
     let allow_f16 = (tune.mx8_f16() != 0 || int8)
         && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5)
@@ -55,7 +60,6 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     } else {
         tune.min_rows_per_expert_f16(|| tune.min_rows_per_expert())
     };
-    let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let mut pre_min = m.pre_min;
     let user_min = ["pre_min_rows", "pre_min_rows_per_expert"].map(|k| set_in("picked_trellis", k));
     if rpe > 0 && user_min == [false; 2] {

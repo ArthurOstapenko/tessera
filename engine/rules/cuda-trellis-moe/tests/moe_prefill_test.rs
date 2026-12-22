@@ -533,6 +533,16 @@ fn pf_one_slot() {
             &["pf_prep2", &fc1, &dn2],
         );
     }
+    for (f, ent, f16_ent) in [
+        ("trellis_k4_pmul1x_f16", "pf_fc1_k4_pmul1xf_s8", "pf_fc1_k2"),
+        ("trellis_k4_mul1_f16", "pf_fc1_k4_mul1f_s8", "pf_fc1_k2"),
+        ("trellis_k5_mul1_f16", "pf_fc1_k5_mul1f_s8", "pf_fc1_k5"),
+    ] {
+        let mut d = moe_dev(&gb10(), Compute::Bf16, f, true);
+        d.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+        assert_entries(f, &low(&g, 16, &d), &[f16_ent]);
+        assert_entries(f, &low(&g, 256, &d), &["pf_prep2_s8", ent]);
+    }
     let ok_mx8 = |c: &GpuCtx| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some());
     let Some(ctx) = live_fp16_cuda().filter(ok_mx8) else {
         return;
@@ -543,18 +553,19 @@ fn pf_one_slot() {
     let rt = (picks, vec![0.25f32; rows * 4]);
     let rp = "picked_trellis_prefill";
     let f_one = "trellis_k2_mul1 trellis_k4_pmcgx trellis_k3_pmul1x_f16";
-    let f_s8 = "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k2p5_pmul1x_f16 \
-        trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16";
-    let f_f16 = format!("{f_s8} trellis_k4_mul1_f16 trellis_k5_mul1_f16 trellis_k6_mul1_f16");
+    let f_f16 = "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k2p5_pmul1x_f16 \
+        trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16 \
+        trellis_k2_mul1_f16 trellis_k3_mul1_f16 trellis_k4_mul1_f16 \
+        trellis_k5_mul1_f16 trellis_k6_mul1_f16";
     for (rule, knob, seed, min_c, fnames) in [
         (rp, "picked_trellis:one_slot", 0x51A7u64, 0.99f32, f_one),
-        (MOE_PF, mk, 0x6F16, 0.985, f_f16.as_str()),
+        (MOE_PF, mk, 0x6F16, 0.985, f_f16),
         (
             MOE_PF,
             "picked_trellis_moe_prefill:int8_f16",
             0x7F16,
             0.985,
-            f_s8,
+            f_f16,
         ),
     ] {
         for f in fnames.split_whitespace() {
@@ -917,6 +928,8 @@ fn pf_cuda_wg2_parity() {
         ("trellis_k4p5_pmul1x_f16", f16),
         ("trellis_k3_pmul1x_f16", s8),
         ("trellis_k4p5_pmul1x_f16", s8),
+        ("trellis_k4_mul1_f16", s8),
+        ("trellis_k5_mul1_f16", s8),
         ("trellis_k3_mul1+trellis_k4_pmcgx", fc),
         (mix, "ordered=1"),
         (k3, "ordered=0 fused_cast=0"),

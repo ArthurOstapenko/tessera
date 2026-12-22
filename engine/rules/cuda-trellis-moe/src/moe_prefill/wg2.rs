@@ -7,7 +7,7 @@ use tessera_lower::{Load, Needs};
 /// Shared helpers included by `moe_prefill.cu`.
 pub(super) const COMMON_CUH: &str = include_str!("moe_prefill_common.cuh");
 
-/// Blackwell INT8 prefill helpers for `BOOK_PMUL1X_F16`.
+/// Blackwell INT8 prefill helpers for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
 pub(super) const S8_CUH: &str = include_str!("moe_prefill_s8.cuh");
 
 /// 512-thread WG2 BM=128 Blackwell MXFP8 prefill kernels.
@@ -183,14 +183,19 @@ const PF_MX8: [PfFast<&str>; 14] = pf_fast![one;
     (6, 5, "k1p25_q7x", 0)
 ];
 
-/// INT8 hand entries for `BOOK_PMUL1X_F16`.
-const PF_S8: [PfFast<&str>; 6] = pf_fast![one;
+/// INT8 hand entries for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
+const PF_S8: [PfFast<&str>; 11] = pf_fast![one;
     (3, 3, "k1p5_pmul1xf_s8", 0),
     (3, 4, "k2_pmul1xf_s8", 0),
     (3, 5, "k2p5_pmul1xf_s8", 0),
     (3, 6, "k3_pmul1xf_s8", 0),
     (3, 8, "k4_pmul1xf_s8", 0),
-    (3, 9, "k4p5_pmul1xf_s8", 2304)
+    (3, 9, "k4p5_pmul1xf_s8", 2304),
+    (5, 4, "k2_mul1f_s8", 0),
+    (5, 6, "k3_mul1f_s8", 0),
+    (5, 8, "k4_mul1f_s8", 0),
+    (5, 10, "k5_mul1f_s8", 2560),
+    (5, 12, "k6_mul1f_s8", 3072)
 ];
 
 /// Fallback entries with the one book each runs.
