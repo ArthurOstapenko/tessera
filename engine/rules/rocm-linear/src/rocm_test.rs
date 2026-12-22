@@ -7,7 +7,7 @@ use crate::{
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_trellis::rocm_trellis_source;
-use tessera_device_linear::rocm_gemv_source;
+use tessera_device_linear::gemv::rocm_gemv_source;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;

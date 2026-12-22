@@ -4,7 +4,7 @@ mod relu2;
 #[cfg(test)]
 mod relu2_test;
 
-use crate::epi::{gemv_launch, gemv_load_for};
+pub use crate::epi::{gemv_launch, gemv_load_for};
 use crate::{Backend, WARPS, cuda_rule, needs, rocm_rule, trip};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::io::{THREADS, mx8_code, weight_x_accepts, x_accepts};

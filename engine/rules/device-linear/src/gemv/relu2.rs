@@ -1,9 +1,10 @@
 //! ROCm cooperative BF16 GEMV with a softcapped squared ReLU.
 
 use super::{
-    GemvKind, R4_ROWS, R4_SMEM, R4_STEP, RocmBf16Tune, rocm_bf16_kind, rocm_gemv_source, rocm_trip,
+    GemvKind, R4_ROWS, R4_SMEM, R4_STEP, RocmBf16Tune, gemv_launch, gemv_load_for, rocm_bf16_kind,
+    rocm_gemv_source, rocm_trip,
 };
-use crate::{Backend, gemv_launch, gemv_load_for, needs, plan_target, rocm_rule};
+use crate::{Backend, needs, plan_target, rocm_rule};
 use tessera_device::form_bf16;
 use tessera_graph::{Act, Order, Stage};
 use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};

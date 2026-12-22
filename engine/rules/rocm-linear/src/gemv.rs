@@ -2,7 +2,8 @@
 
 use crate::{plan_target, rocm_source};
 use tessera_device::{f32_only, rocm_rule};
-use tessera_device_linear::{LOCAL, gemv_epi, gemv_launch, gemv_load_for};
+use tessera_device_linear::LOCAL;
+use tessera_device_linear::gemv::{gemv_epi, gemv_launch, gemv_load_for};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{rocm_needs, weight_x_accepts};
 use tessera_lower::form::Load as Stored;
