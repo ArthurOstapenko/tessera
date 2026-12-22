@@ -92,15 +92,35 @@ TESSERA_FN float2 nv4_pair(u8 code) {
 #endif
 }
 
-TESSERA_FN u32 nv4_b2(u32 code, u32 sc_h2) {
+TESSERA_FN void nv4_pre_scale(float head, u32& pre_b2, float& post) {
+    u32 bits = __float_as_uint(head);
+    u32 mag = bits & 0x7FFFFFFFu;
+    u32 exp = mag >> 23u;
+    if (mag == 0u) {
+        pre_b2 = 0u;
+        post = head;
+    } else if (exp >= 127u) {
+        pre_b2 = 0x3F803F80u;
+        post = head;
+    } else {
+        u32 pe = exp < 13u ? 13u : exp;
+        u32 bf = pe << 7u;
+        pre_b2 = bf | (bf << 16u);
+        post = head * __uint_as_float((254u - pe) << 23u);
+    }
+}
+
+TESSERA_FN u32 nv4_b2(u32 code, u32 sc_h2, u32 pre_b2) {
 #if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH__ >= 1000
-    u32 pair, prod;
+    u32 pair, prod, bf;
     asm("{.reg .b8 p; cvt.u8.u16 p,%1; cvt.rn.f16x2.e2m1x2 %0,p;}"
         : "=r"(pair) : "h"(u16(code)));
     asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prod) : "r"(pair), "r"(sc_h2));
-    return prim::to_bf16x2(mma::f16_to_f32(prod), mma::f16_to_f32(prod >> 16));
+    bf = prim::to_bf16x2(mma::f16_to_f32(prod), mma::f16_to_f32(prod >> 16));
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(bf) : "r"(bf), "r"(pre_b2));
+    return bf;
 #else
-    float s = __uint_as_float(sc_h2);
+    float s = __uint_as_float(sc_h2) * __uint_as_float((pre_b2 & 0xFFFFu) << 16u);
     float2 v = nv4_pair(static_cast<u8>(code));
     return prim::to_bf16x2(v.x * s, v.y * s);
 #endif
@@ -366,7 +386,7 @@ TESSERA_FN const u8* nv4_wrow(
 
 TESSERA_FN void nv4_mma_step(
     float acc[NV4_TILES][NV4_NTILES][4], const u32 (*sm)[32], const u8* w,
-    u64 col, u32 n, u64 row_bytes, u32 c, u64 pol, u32 lane, u32 r, u32 q) {
+    u64 col, u32 n, u64 row_bytes, u32 c, u64 pol, u32 pre_b2, u32 lane, u32 r, u32 q) {
     u32 wx[NV4_NTILES], wy[NV4_NTILES], wsc[NV4_NTILES];
 #pragma unroll
     for (u32 nt = 0; nt < NV4_NTILES; nt++) {
@@ -385,8 +405,8 @@ TESSERA_FN void nv4_mma_step(
             u32 gy = __shfl_sync(0xffffffffu, wy[nt], g, 4);
             u32 gs = __shfl_sync(0xffffffffu, wsc[nt], g, 4);
             u32 sc_h = nv4_sc_pack(gs);
-            b[nt][0] = nv4_b2((gx >> (8u * q)) & 0xFFu, sc_h);
-            b[nt][1] = nv4_b2((gy >> (8u * q)) & 0xFFu, sc_h);
+            b[nt][0] = nv4_b2((gx >> (8u * q)) & 0xFFu, sc_h, pre_b2);
+            b[nt][1] = nv4_b2((gy >> (8u * q)) & 0xFFu, sc_h, pre_b2);
         }
         u32 lc = (g << 1u) | (lane >> 4u);
 #pragma unroll
@@ -550,7 +570,7 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_red(
     nv4_store_one(y, idx, total, flags);
 }
 
-// Group products fit BF16. Tensor scale applies at epilogue.
+// Group products fit BF16. Power-of-two head folds before MMA.
 extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
     const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE) {
     u32 lane = threadIdx.x & 31u, r = lane >> 2u, q = lane & 3u;
@@ -560,6 +580,9 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
     u64 base = u64(blockIdx.y) * NV4_BM;
     float acc[NV4_TILES][NV4_NTILES][4] = {};
     u64 row_bytes = u64(k >> 4u) * 9ull;
+    u32 pre_b2 = 0x3F803F80u;
+    float head_post = 0.0f;
+    if (active) nv4_pre_scale(*reinterpret_cast<const float*>(w), pre_b2, head_post);
     if ((k & 63u) == 0u) {
         __shared__ __align__(16) u32 sm_a[2][NV4_BM][32];
         u32 chunks = k >> 6u;
@@ -574,7 +597,7 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
                 nv4_load_a(sm_a[nxt], x, base, m, k, flags, c + 1u);
             }
             if (active) {
-                nv4_mma_step(acc, sm_a[st], w, col, n, row_bytes, c, pol, lane, r, q);
+                nv4_mma_step(acc, sm_a[st], w, col, n, row_bytes, c, pol, pre_b2, lane, r, q);
             }
             if (c + 1u < chunks) {
                 if (flags & 1u) nv4_cp_wait();
@@ -591,8 +614,8 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
             for (u32 nt = 0; nt < NV4_NTILES; nt++) {
                 const u8* g = nv4_wrow(w, col, nt, r, n, row_bytes) + u64(i) * 9ull;
                 u32 sc_h = nv4_sc_pack(__ldg(g));
-                b[nt][0] = nv4_b2(__ldg(g + 1u + q), sc_h);
-                b[nt][1] = nv4_b2(__ldg(g + 5u + q), sc_h);
+                b[nt][0] = nv4_b2(__ldg(g + 1u + q), sc_h, pre_b2);
+                b[nt][1] = nv4_b2(__ldg(g + 5u + q), sc_h, pre_b2);
             }
 #pragma unroll
             for (u32 j = 0; j < NV4_TILES; j++) {
@@ -610,8 +633,7 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
         }
     }
     if (!active) return;
-    float head = *reinterpret_cast<const float*>(w);
-    nv4_store_mma(acc, y, base, col, m, n, flags, head, r, q);
+    nv4_store_mma(acc, y, base, col, m, n, flags, head_post, r, q);
 }
 #endif
 

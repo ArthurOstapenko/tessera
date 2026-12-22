@@ -17,6 +17,7 @@ const SK_MAX_BYTES: usize = 8 * 1024 * 1024;
 tessera_lower::knob_table! {
     kernel "nvfp4_route" as Route;
     mma_rows = 5, knob 1..=4294967295;
+    mma_rows = 2, chip "sm_121";
     sk_target = 0, knob 0..=1024;
     sk_min_k = 2048, knob 512..=65536;
 }
@@ -204,8 +205,8 @@ tessera_lower::kernel_module! {
         tiles = 2, rows 17..=32;
         tiles = 4, rows 33..=64;
         tiles = 8, rows 65..=4294967295;
-        evict = 1, chip "sm_121";
-        kwarps = 4, rows 1..=4, chip "sm_121";
+        evict = 1, rows 1..=1, chip "sm_121";
+        kwarps = 4, rows 1..=1, chip "sm_121";
         warps = 8, rows 17..=4294967295, chip "sm_121";
         ntiles = 2, rows 5..=4294967295, chip "sm_121";
         tiles = 4, rows 65..=4294967295, chip "sm_121";

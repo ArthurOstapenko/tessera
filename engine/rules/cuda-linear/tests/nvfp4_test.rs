@@ -1,14 +1,16 @@
 //! Packed NVFP4 group and row tails.
 mod common;
 
-use common::rand_tensor;
+use common::{prefix_def, rand_tensor};
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_rule_cases::testing::cuda::{
-    assert_close, cuda_gb10, cuda_settings_strict, gpu_out, opt_bf16_x, ref_out, with_knobs,
+    assert_close, cuda_gb10, cuda_settings_strict, gpu_out, opt_bf16_x, ref_out, step_text,
+    with_knobs,
 };
 use tessera_rule_cases::testing::picked::act_in;
 use tessera_testkit::{Noise, graphs::linear};
@@ -175,16 +177,43 @@ fn blackwell_routes() {
         assert_eq!(p_sk.steps[1].kernel.name(), "cuda_nvfp4_sk_red");
         assert_eq!(p_sk.steps[1].kernel.source().entry(), "tessera_nvfp4_red");
         let g_wide = opt_bf16_x(linear(&[Dim::bounded(Rows, 128)], 4096, n_wide), true);
+        let def = |p: &tessera_lower::Plan, k| prefix_def(step_text(&p.steps[0]), k);
+        let sm121 = arch == "sm_121";
+        let m4_entry = if sm121 {
+            "tessera_nvfp4_mma"
+        } else {
+            "tessera_nvfp4_mm"
+        };
         for (m, want) in [
             (1, "tessera_nvfp4_mm"),
-            (4, "tessera_nvfp4_mm"),
-            (8, "tessera_nvfp4_mma"),
-            (32, "tessera_nvfp4_mma"),
+            (2, m4_entry),
+            (4, m4_entry),
+            (5, "tessera_nvfp4_mma"),
+            (64, "tessera_nvfp4_mma"),
+            (65, "tessera_nvfp4_mma"),
             (128, "tessera_nvfp4_mma"),
         ] {
             let p = lower(&g_wide, 0, &[(Rows, m)], &dev).unwrap();
             assert_eq!(p.steps[0].kernel.name(), "cuda_nvfp4_mm");
             assert_eq!(p.steps[0].kernel.source().entry(), want);
+            assert_eq!(
+                def(&p, "NV4_EVICT").as_deref(),
+                Some(if sm121 && m == 1 { "1" } else { "0" })
+            );
+            assert_eq!(
+                def(&p, "NV4_KWARPS").as_deref(),
+                Some(if sm121 && m == 1 { "4" } else { "1" })
+            );
+            assert_eq!(
+                def(&p, "NV4_NTILES").as_deref(),
+                Some(if sm121 && m >= 5 { "2" } else { "1" })
+            );
+            if m >= 65 {
+                assert_eq!(
+                    def(&p, "NV4_TILES").as_deref(),
+                    Some(if sm121 { "4" } else { "8" })
+                );
+            }
         }
         let g_exact = linear(&[Dim::bounded(Rows, 16)], 4096, n_wide);
         let dev_ex = Device::default()
@@ -192,18 +221,22 @@ fn blackwell_routes() {
             .pinned(Pins::default().pin("w", nv))
             .favoring("cuda_nvfp4_mm")
             .with_compute(Compute::Exact);
-        let p_ex = lower(&g_exact, 0, &[(Rows, 16)], &dev_ex).unwrap();
-        assert_eq!(p_ex.steps[0].kernel.source().entry(), "tessera_nvfp4_mm");
-        // Exact keeps single K-warp (no cross-warp cancellation drift on K=576).
+        for m in [2u64, 16] {
+            let p_ex = lower(&g_exact, 0, &[(Rows, m)], &dev_ex).unwrap();
+            assert_eq!(p_ex.steps[0].kernel.source().entry(), "tessera_nvfp4_mm");
+            assert_eq!(def(&p_ex, "NV4_EVICT").as_deref(), Some("0"));
+            assert_eq!(def(&p_ex, "NV4_KWARPS").as_deref(), Some("1"));
+        }
+        // Exact keeps single K-warp on K=576.
         let g_ex_k = linear(&[Dim::bounded(Rows, 4)], 576, 128);
         let p_ex_k = lower(&g_ex_k, 0, &[(Rows, 1)], &dev_ex).unwrap();
         assert_eq!(p_ex_k.steps[0].kernel.name(), "cuda_nvfp4_mm");
         assert_eq!(p_ex_k.steps[0].kernel.needs().group_bytes, 0);
-        if let tessera_lower::Source::Fixed { text, .. } = p_ex_k.steps[0].kernel.source() {
-            assert!(text.0.iter().any(|s| s.contains("#define NV4_KWARPS 1")));
-        } else {
-            panic!("expected fixed cuda source");
-        }
+        assert_eq!(def(&p_ex_k, "NV4_KWARPS").as_deref(), Some("1"));
+        assert_eq!(
+            def(&p_ex_k, "NV4_EVICT").as_deref(),
+            Some(if sm121 { "1" } else { "0" })
+        );
         // BF16 input on Exact stays on tessera_nvfp4_mm.
         let g_exact_bf = opt_bf16_x(linear(&[Dim::bounded(Rows, 16)], 4096, n_wide), true);
         let dev_ex_bf = Device::default()
@@ -218,5 +251,75 @@ fn blackwell_routes() {
         let p_tail = lower(&g_tail, 0, &[(Rows, 16)], &dev).unwrap();
         assert_eq!(p_tail.steps[0].kernel.source().entry(), "tessera_nvfp4_mma");
         assert!(p_tail.steps[0].kernel.needs().group_bytes > 0);
+    }
+}
+
+#[test]
+fn bf16_mma_parity() {
+    let nv = named("nvfp4").unwrap();
+    let live = live_cuda(false);
+    let mut rng = Noise(919);
+    for k in [64usize, 80] {
+        let w = rand_tensor(&mut rng, vec![17, k], 0.125, nv);
+        let reference = linear(&[Dim::bounded(Rows, 65)], k as u64, 17);
+        for bf in [false, true] {
+            let g = opt_bf16_x(reference.clone(), bf);
+            let mut pins = Pins::default().pin("w", nv);
+            if bf {
+                pins = pins.outputs(BF16_FORM);
+            }
+            let d = Device::default()
+                .on(cuda_gb10("sm_121"))
+                .pinned(pins)
+                .favoring("cuda_nvfp4_mm")
+                .with_compute(Compute::Bf16);
+            for m in [2usize, 4, 65] {
+                let plan = lower(&g, 0, &[(Rows, m as u64)], &d).unwrap();
+                assert_eq!(plan.steps[0].kernel.source().entry(), "tessera_nvfp4_mma");
+                let Some(set) = &live else { continue };
+                let vals: Vec<_> = (0..m * k).map(|_| rng.draw()).collect();
+                let xs = [act_in(vec![m, k], &vals, bf)];
+                let x = if bf { BF16_FORM.roundtrip(&vals) } else { vals };
+                let want = ref_out(
+                    &reference,
+                    std::slice::from_ref(&w),
+                    &[act_in(vec![m, k], &x, false)],
+                );
+                let got = gpu_out(plan, set, &[&w], &xs);
+                assert_close(&want, &got, 0.9999, 0.025, "nvfp4_mma_bf16");
+            }
+        }
+    }
+    // Pre-head overflow regression: x=2^120, w=21/32 -> finite 0x1.5p119.
+    let mut w_raw = vec![0.0f32; 8 * 64];
+    for c in 0..8 {
+        w_raw[c * 64] = 21.0 / 32.0;
+    }
+    let w_ov = Tensor::f32(vec![8, 64], nv.roundtrip(&w_raw));
+    let ref_ov = linear(&[Dim::bounded(Rows, 65)], 64, 8);
+    let expect = (21.0f32 / 32.0) * 2.0f32.powi(120);
+    for bf in [true, false] {
+        let g = opt_bf16_x(ref_ov.clone(), bf);
+        let mut pins = Pins::default().pin("w", nv);
+        if bf {
+            pins = pins.outputs(BF16_FORM);
+        }
+        let d = Device::default()
+            .on(cuda_gb10("sm_121"))
+            .pinned(pins)
+            .favoring("cuda_nvfp4_mm")
+            .with_compute(Compute::Bf16);
+        for m in [2usize, 65] {
+            let plan = lower(&g, 0, &[(Rows, m as u64)], &d).unwrap();
+            assert_eq!(plan.steps[0].kernel.source().entry(), "tessera_nvfp4_mma");
+            let Some(set) = &live else { continue };
+            let mut x_raw = vec![0.0f32; m * 64];
+            for r in 0..m {
+                x_raw[r * 64] = 2.0f32.powi(120);
+            }
+            let got = gpu_out(plan, set, &[&w_ov], &[act_in(vec![m, 64], &x_raw, bf)]);
+            assert_eq!(got.len(), m * 8);
+            assert!(got.iter().all(|v| v.is_finite() && *v == expect));
+        }
     }
 }
