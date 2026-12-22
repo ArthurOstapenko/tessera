@@ -183,24 +183,21 @@ fn cuda_run_case(
         2 => &["narrow8_max_n=512", "narrow8_min_k=4096"],
         _ => &["narrow_max_n=512", "narrow_min_k=2048", "narrow8_max_n=0"],
     };
-    dev = with_knobs(dev, "cuda_mxfp8_decode", &["max_rows=4"]);
-    dev = with_knobs(dev, "cuda_mxfp8_decode", kvs);
-    dev = with_knobs(dev, "cuda_mxfp8_decode", extra);
+    for opts in [&["max_rows=4"][..], kvs, extra] {
+        dev = with_knobs(dev, "cuda_mxfp8_decode", opts);
+    }
     let epi = if r.is_some() { Epi::Add } else { Epi::Plain };
     let plan = run_plan(&dev, rows as u64, n as u64, k as u64, bf16, epi);
     let tag = ["mxfp8_", "mxfp8p_"][usize::from(form == "mxfp8p")];
     let want = entry.replacen("mxfp8_", tag, 1);
-    assert_eq!(
-        (plan.steps.len(), step_entry(&plan.steps[0])),
-        (1, want.as_str())
-    );
-    assert_eq!(
-        step_text(&plan.steps[0]).contains("#define W_I8 1"),
-        form == "mxint8"
-    );
-    if let Some(ev) = extra.iter().find_map(|kv| kv.strip_prefix("evict=")) {
-        let got_ev = prefix_def(step_text(&plan.steps[0]), "MXD_EVICT");
-        assert_eq!(got_ev.as_deref(), Some(ev));
+    let step = &plan.steps[0];
+    let src = step_text(step);
+    assert_eq!((plan.steps.len(), step_entry(step)), (1, want.as_str()));
+    assert_eq!(src.contains("#define W_I8 1"), form == "mxint8");
+    for (key, def) in [("nar4_warps=", "MXD_NAR4_WARPS"), ("evict=", "MXD_EVICT")] {
+        if let Some(v) = extra.iter().find_map(|kv| kv.strip_prefix(key)) {
+            assert_eq!(prefix_def(src, def).as_deref(), Some(v));
+        }
     }
     let mut ins = vec![act_in(vec![rows, k], x, bf16)];
     if let Some(rv) = r {
@@ -218,7 +215,8 @@ fn mxfp8_decode_cuda_parity() {
         1280, 0, 0, 4, 1024, 1280, 0, 0, 3, 1024, 2048, 0, 0, 4, 1024, 2048, 0, 0, 2, 256, 2304, 1,
         0, 3, 256, 2048, 1, 0, 4, 256, 2048, 1, 0, 2, 256, 4096, 2, 0, 3, 256, 4096, 2, 0, 4, 256,
         4352, 2, 0, 2, 1024, 1536, 0, 1, 1, 1025, 576, 0, 0, 2, 1025, 608, 0, 0, 4, 1025, 896, 0,
-        1,
+        1, 2, 256, 2560, 1, 0, 2, 256, 3072, 1, 0, 3, 256, 3072, 1, 0, 4, 256, 3072, 1, 0, 2, 256,
+        3584, 1, 0, 4, 256, 2080, 1, 1,
     ];
     let tail_i8 = [
         1usize, 1025, 576, 0, 0, 2, 1025, 608, 0, 0, 4, 1025, 896, 0, 1, 2, 256, 2080, 1, 0,
@@ -238,20 +236,20 @@ fn mxfp8_decode_cuda_parity() {
                 if let Some(rv) = &r_r {
                     ins.push(Tensor::f32(vec![rows, n], act.roundtrip(rv)));
                 }
-                let g = linear_graph(
-                    n as u64,
-                    k as u64,
-                    false,
-                    if add { Epi::Add } else { Epi::Plain },
-                );
+                let epi = if add { Epi::Add } else { Epi::Plain };
+                let g = linear_graph(n as u64, k as u64, false, epi);
                 let exp = ref_out(&g, std::slice::from_ref(&w_t), &ins);
-                let got = cuda_run_case((&s, bf16), c, &w_t, &x_r, r_r.as_deref(), (wf, &[]));
-                let (tol, tag) = (
-                    if bf16 { 0.2 } else { 1e-3 },
-                    format!("{wf} {} {add} {bf16}", dec_entry(rows, kind)),
-                );
+                let extra: &[&str] = match (kind, k) {
+                    (1, 2560) => &["nar4_warps=5"],
+                    (1, 3072) => &["nar4_warps=6"],
+                    (1, 3584) => &["nar4_warps=7"],
+                    _ => &[],
+                };
+                let got = cuda_run_case((&s, bf16), c, &w_t, &x_r, r_r.as_deref(), (wf, extra));
+                let tol = if bf16 { 0.2 } else { 1e-3 };
+                let tag = format!("{wf} {} {add} {bf16} k={k}", dec_entry(rows, kind));
                 // Planar layout produces matching values (lane grouping differs).
-                if wf == "mxfp8" && k.is_multiple_of(256) {
+                if wf == "mxfp8" && extra.is_empty() && k.is_multiple_of(256) {
                     let planar =
                         cuda_run_case((&s, bf16), c, &w_t, &x_r, r_r.as_deref(), ("mxfp8p", &[]));
                     assert_close(&exp, &planar, 0.9999, tol, &format!("{tag} planar"));
@@ -442,11 +440,40 @@ fn decode_knobs() {
         let p = run_plan(&sm120, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
     }
+    let nar = "cuda_mxfp8_decode_narrow";
+    let dev = sm120.clone().favoring(nar);
     let sm120_m4 = with_knobs(sm120, "cuda_mxfp8_decode", &["max_rows=4"]);
-    assert_eq!(
-        step_entry(&run_plan(&sm120_m4, 4, 8192, 2048, true, Epi::Plain).steps[0]),
-        "cuda_mxfp8_dec_wide_m4"
-    );
+    let dev_m4 = sm120_m4.clone().favoring(nar);
+    for (m, n, k, w) in [
+        (2, 256, 2560, 5),
+        (2, 256, 3072, 6),
+        (3, 256, 3072, 6),
+        (4, 256, 3072, 6),
+        (2, 256, 3584, 7),
+        (2, 512, 3072, 4),
+    ] {
+        let d = if m > 2 { &dev_m4 } else { &dev };
+        let p = plain(d, m, n, k, true);
+        let kernel = &p.steps[0].kernel;
+        assert_eq!(kernel.name(), nar);
+        assert_eq!(step_entry(&p.steps[0]), dec_entry(m as usize, 1));
+        assert_eq!(kernel.shape(), Some(Shape::grid((n as usize, 1), 32 * w)));
+        assert_eq!(kernel.needs().group_bytes, 4 * w * (136 + m as usize));
+        assert!(hdr(&p).contains("MXD_EARLY 1"));
+    }
+    for m in [3, 4] {
+        for n in [256, 257] {
+            assert!(avoids(&plain(&dev, m, n, 3072, true), "cuda_mxfp8_decode"));
+        }
+    }
+    for (k, kv, w) in [(3072, "nar4_warps=7", 7), (4096, "nar8_warps=5", 5)] {
+        let d = with_knobs(dev.clone(), "cuda_mxfp8_decode", &[kv]);
+        let p = plain(&d, 2, 512, k, true);
+        let shape = p.steps[0].kernel.shape();
+        assert_eq!(shape, Some(Shape::grid((512, 1), 32 * w)));
+    }
+    let p = plain(&sm120_m4, 4, 8192, 2048, true);
+    assert_eq!(step_entry(&p.steps[0]), "cuda_mxfp8_dec_wide_m4");
     let sm121 = mxfp8_dev(&cuda_gb10("sm_121"), true, "mxfp8");
     for (m, n, k, want) in [
         (3, 4096, 2048, "cuda_mxfp8_dec_wide_m3"),

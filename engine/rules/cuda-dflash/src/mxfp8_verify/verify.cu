@@ -824,8 +824,12 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
     u32 nb_tiles = (n + MV_BN - 1u) >> 4u, ob = SPLIT ? (blockIdx.x % nb_tiles) : blockIdx.x;
     u32 p = SPLIT ? (blockIdx.x / nb_tiles) : 0u, n0 = ob << 4u;
     u32 nchunks = ((k >> 5u) + 15u) >> 4u;
-    u32 ch0 = SPLIT ? u32((u64(p) * u64(nchunks)) / u64(ks)) : 0u;
-    u32 ch1 = SPLIT ? u32((u64(p + 1u) * u64(nchunks)) / u64(ks)) : nchunks;
+#if defined(MV_SPLITS)
+    if constexpr (SPLIT && NT == 1u) ks = MV_SPLITS;
+#endif
+    // check_bounds limits ks * nchunks to u32.
+    u32 ch0 = SPLIT ? (p * nchunks) / ks : 0u;
+    u32 ch1 = SPLIT ? ((p + 1u) * nchunks) / ks : nchunks;
     mv_accum_tile<NT, ONE_CH>(sm, x, w, n0, n, m, k, ch0, ch1, p, warp, lane, g, t);
     u32 col = tid & 15u, tr0 = tid >> 4u, gc = n0 + col;
     if constexpr (!SPLIT) {

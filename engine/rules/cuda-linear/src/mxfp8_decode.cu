@@ -19,13 +19,20 @@
 #ifndef MXD_WIDE_MN_BLK
 #define MXD_WIDE_MN_BLK ((24 / MXD_WIDE_WARPS) > 16 ? 16 : (24 / MXD_WIDE_WARPS))
 #endif
-#define MXD_NAR4_THREADS 128
-#ifndef MXD_NAR4_BLK
-#define MXD_NAR4_BLK 8
+#ifndef MXD_NAR4_WARPS
+#define MXD_NAR4_WARPS 4
 #endif
-#define MXD_NAR8_THREADS 256
+// Budget 32 resident warps for the 7-warp launch, not 28.
+#define MXD_NAR4_THREADS ((MXD_NAR4_WARPS == 7 ? 8 : MXD_NAR4_WARPS) * 32)
+#ifndef MXD_NAR4_BLK
+#define MXD_NAR4_BLK ((32 / MXD_NAR4_WARPS) < 8 ? (32 / MXD_NAR4_WARPS) : 8)
+#endif
+#ifndef MXD_NAR8_WARPS
+#define MXD_NAR8_WARPS 8
+#endif
+#define MXD_NAR8_THREADS (MXD_NAR8_WARPS * 32)
 #ifndef MXD_NAR8_BLK
-#define MXD_NAR8_BLK 4
+#define MXD_NAR8_BLK ((32 / MXD_NAR8_WARPS) < 4 ? (32 / MXD_NAR8_WARPS) : 4)
 #endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
@@ -253,6 +260,9 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
     const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
 #if defined(X_BF16)
     constexpr u32 UNR = (M >= 3u && PREFETCH) ? 1u : 2u;
+#elif !defined(MXD_NO_T256) && !defined(MXD_PLAIN)
+    // Avoid spills in F32 narrow tails with epilogues.
+    constexpr u32 UNR = (M == 4u && STRIDE >= 4u && PREFETCH) ? 2u : 1u;
 #else
     constexpr u32 UNR = 1u;
 #endif
@@ -313,11 +323,12 @@ TESSERA_FN void mxd_nar_run(const mma::x_t* __restrict__ x, const u8* __restrict
 #endif
     __shared__ float part[M][W_WARPS];
     u32 row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31u; if (row >= n) return;
+    constexpr bool PREFETCH = W_WARPS >= 4u && W_WARPS <= 7u;
     float acc[M];
 #if defined(MXD_PLANAR)
-    mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, nullptr, x, w, row, k, warp, lane, warp == 0u);
+    mxd_row_accum<M, W_WARPS, PREFETCH>(acc, nullptr, x, w, row, k, warp, lane, warp == 0u);
 #else
-    mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, sm_buf[warp], x, w, row, k, warp, lane, warp == 0u);
+    mxd_row_accum<M, W_WARPS, PREFETCH>(acc, sm_buf[warp], x, w, row, k, warp, lane, warp == 0u);
 #endif
 #pragma unroll
     for (u32 r = 0u; r < M; r++) { float ws = lu_warp_sum(acc[r]); if (lane == 0u) part[r][warp] = ws; }
@@ -374,12 +385,12 @@ MXD_WIDE_DEF(MXD_NAME(dec_wide_m1), 1u, MXD_WIDE_M1_BLK)
 MXD_WIDE_DEF(MXD_NAME(dec_wide_m2), 2u, MXD_WIDE_MN_BLK)
 MXD_WIDE_DEF(MXD_NAME(dec_wide_m3), 3u, MXD_WIDE_MN_BLK)
 MXD_WIDE_DEF(MXD_NAME(dec_wide_m4), 4u, MXD_WIDE_MN_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar4_m2), 2u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar4_m3), 3u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar4_m4), 4u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar8_m2), 2u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar8_m3), 3u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar8_m4), 4u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m2), 2u, MXD_NAR4_WARPS, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m3), 3u, MXD_NAR4_WARPS, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m4), 4u, MXD_NAR4_WARPS, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m2), 2u, MXD_NAR8_WARPS, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m3), 3u, MXD_NAR8_WARPS, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m4), 4u, MXD_NAR8_WARPS, MXD_NAR8_THREADS, MXD_NAR8_BLK)
 MXD_MULTI_DEF(MXD_NAME(dec_m2_c2), 2u, 2u)
 MXD_MULTI_DEF(MXD_NAME(dec_m3_c2), 3u, 2u)
 MXD_MULTI_DEF(MXD_NAME(dec_m4_c2), 4u, 2u)

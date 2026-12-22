@@ -61,16 +61,17 @@ pub(super) fn has_swiglu(tree: &Tree, x: T, m: usize, k: usize) -> bool {
 /// Fuses upstream SwiGLU into the TMA-swizzled MXFP8 prep launch.
 pub(super) fn swiglu_draft(tree: &Tree, s: &PrefillSite) -> Option<Draft> {
     let (gate, up, x_bf16, limit) = match_swiglu(tree, s.b.x, s.b.m, s.b.k)?;
-    let (m, k, evict, min_blocks) = (s.b.m, s.b.k, s.evict, s.prep_blk);
+    let (m, k, evict) = (s.b.m, s.b.k, s.evict);
     let spec = PrepSpec {
         m,
         k,
         x_bf16,
         evict,
-        min_blocks,
+        min_blocks: s.prep_blk.min_blocks,
     };
     let kernel = CudaMxfp8Prep {
         spec,
+        quads: s.prep_blk.quads,
         flat: 3,
         limit: limit.to_bits(),
     };

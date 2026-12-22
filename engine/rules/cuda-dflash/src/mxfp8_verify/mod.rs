@@ -45,12 +45,9 @@ tessera_lower::knob_table! {
     k256_min_blocks, knob 1..=6, unset;
     k256_min_blocks = 5, chip "sm_121";
     splits, knob 1..=32, unset;
-    min_groups = 128, knob 1..=2048;
-    min_groups = 192, chip "sm_120";
-    target_groups = 192, knob 1..=2048;
-    target_groups = 512, chip "sm_120";
-    target_groups = 1024, rows 5..=8, chip "sm_120";
-    target_groups = 512, chip "sm_121";
+    min_groups, knob 1..=2048, dynamic;
+    fixed_splits = 0, knob 0..=1;
+    target_groups, knob 1..=2048, dynamic;
     min_chunks = 1, knob 1..=4;
     m8_min_blocks, knob 1..=6, unset;
     m8_min_blocks = 4, chip "sm_120";
@@ -118,6 +115,7 @@ pub(super) fn smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
 }
 
 pub(super) fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
+    // Fused rules skip the packed single-matmul split policies.
     pick_ks_for(0, n, k, false, tune)
 }
 
@@ -141,7 +139,21 @@ pub(super) fn pick_ks_for(
         return s.min(hi).max(1);
     }
     let nb = n.div_ceil(BN);
-    if nb == 0 || nb >= tune.min_groups() || nchunks < 4 {
+    let (min_groups, target_groups) = match tune.target {
+        Some(t) if t.chip == "sm_120" && (5..=8).contains(&t.rows) => {
+            // One 512-element chunk per split through 256 output groups.
+            if m != 0 && !planar && k == 6 * 512 {
+                (257, 256 * 6)
+            } else {
+                (192, 1024)
+            }
+        }
+        Some(t) if t.chip == "sm_120" => (192, 512),
+        Some(t) if t.chip == "sm_121" => (128, 512),
+        _ => (128, 192),
+    };
+    let min_groups = tune.min_groups(|| min_groups);
+    if nb == 0 || nb >= min_groups || nchunks < 4 {
         return 1;
     }
     if !planar
@@ -154,7 +166,10 @@ pub(super) fn pick_ks_for(
         return k / 256;
     }
     let cap = (nchunks / tune.min_chunks()).clamp(1, 16);
-    let want = tune.target_groups().div_ceil(nb).clamp(1, cap);
+    let want = tune
+        .target_groups(|| target_groups)
+        .div_ceil(nb)
+        .clamp(1, cap);
     let max_chunks = nchunks.div_ceil(want);
     nchunks.div_ceil(max_chunks)
 }
@@ -224,6 +239,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
             self.early,
             self.short_k,
             self.pre_x,
+            self.fixed_splits,
         ),
     )),
     pdl,
@@ -241,6 +257,7 @@ struct CudaMxfp8Verify {
     early: bool,
     short_k: bool,
     pre_x: bool,
+    fixed_splits: bool,
 }
 
 fn ver_smem(k: &CudaMxfp8Verify) -> usize {
@@ -308,6 +325,7 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
         defs.extend(on.then_some((name, 1)));
     }
     defs.extend(k.evict.map(|v| ("MV_EVICT", v as usize)));
+    defs.extend(k.fixed_splits.then_some(("MV_SPLITS", k.ks)));
     let v = variant(k.dims[0], k.ks);
     defs.extend(k.min_blocks.map(|blk| (BLK_DEFS[v], blk as usize)));
     let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
@@ -580,6 +598,7 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         early: tree.weighed(site.w_t),
         short_k,
         pre_x: tune.pre_x() != 0,
+        fixed_splits: ks > 1 && site.m <= 8 && tune.fixed_splits() != 0,
     };
     let reads = [site.x_t, site.w_t].into_iter().chain(epi.other);
     let mut draft = Draft::new(kernel, reads, site.m * site.n);

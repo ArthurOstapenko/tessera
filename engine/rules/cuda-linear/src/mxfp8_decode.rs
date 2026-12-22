@@ -8,6 +8,7 @@ use tessera_device::epilogue::{
 };
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
+use tessera_kernel_registry::names;
 use tessera_linear::io::{
     epi_accepts, mx8_code, mx8_weight, push_epi_reads, weight_x_accepts, x_accepts,
 };
@@ -21,6 +22,7 @@ use tessera_lower::{
 
 pub(crate) const SRC: &str = include_str!("mxfp8_decode.cu");
 const WIDE_WARPS: usize = 4;
+const SHORT_NAR_MAX_N: usize = 256;
 const SMEM_U32_PER_WARP: usize = 136;
 
 pub(crate) const MAX_M: usize = 4;
@@ -34,11 +36,12 @@ tessera_device::device_module!(
 
 tessera_kernel_registry::knob_table! {
     kernel "cuda_mxfp8_decode" as DecodeTune;
-    max_rows = MAX_M, knob 0..=4;
-    max_rows = 2, chip "sm_120";
+    max_rows, knob 0..=4, dynamic;
     evict, knob 0..=2, unset;
     evict = 1, chip "sm_121";
     wide_warps = WIDE_WARPS, knob 1..=8;
+    nar4_warps, knob 1..=8, dynamic;
+    nar8_warps = 8, knob 1..=8;
     narrow_max_n = 512, knob 0..=u32::MAX as u64;
     narrow_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow_min_k = 2048, knob 256..=16384;
@@ -64,56 +67,22 @@ impl DecKind {
     fn name(self) -> &'static str {
         ["cuda_mxfp8_decode_narrow", "cuda_mxfp8_decode"][usize::from(self == Self::Wide)]
     }
-    fn warps(self, w: usize) -> usize {
-        match self {
-            Self::Wide => w,
-            Self::Nar4 => 4,
-            Self::Nar8 => 8,
-        }
-    }
-    fn smem(self, m: usize, w: usize, planar: bool) -> usize {
-        let nw = self.warps(w);
+    fn smem(self, m: usize, nw: usize, planar: bool) -> usize {
         let stage = if planar { 0 } else { nw * SMEM_U32_PER_WARP };
         (stage + if self == Self::Wide { 0 } else { m * nw }) * 4
     }
     fn entry(self, m: usize, planar: bool) -> &'static str {
         const WIDE: [[&str; 4]; 2] = [
-            [
-                "cuda_mxfp8_dec_wide_m1",
-                "cuda_mxfp8_dec_wide_m2",
-                "cuda_mxfp8_dec_wide_m3",
-                "cuda_mxfp8_dec_wide_m4",
-            ],
-            [
-                "cuda_mxfp8p_dec_wide_m1",
-                "cuda_mxfp8p_dec_wide_m2",
-                "cuda_mxfp8p_dec_wide_m3",
-                "cuda_mxfp8p_dec_wide_m4",
-            ],
+            names!(["cuda_mxfp8_dec_wide_m"] "1" "2" "3" "4"),
+            names!(["cuda_mxfp8p_dec_wide_m"] "1" "2" "3" "4"),
         ];
         const NAR4: [[&str; 3]; 2] = [
-            [
-                "cuda_mxfp8_dec_nar4_m2",
-                "cuda_mxfp8_dec_nar4_m3",
-                "cuda_mxfp8_dec_nar4_m4",
-            ],
-            [
-                "cuda_mxfp8p_dec_nar4_m2",
-                "cuda_mxfp8p_dec_nar4_m3",
-                "cuda_mxfp8p_dec_nar4_m4",
-            ],
+            names!(["cuda_mxfp8_dec_nar4_m"] "2" "3" "4"),
+            names!(["cuda_mxfp8p_dec_nar4_m"] "2" "3" "4"),
         ];
         const NAR8: [[&str; 3]; 2] = [
-            [
-                "cuda_mxfp8_dec_nar8_m2",
-                "cuda_mxfp8_dec_nar8_m3",
-                "cuda_mxfp8_dec_nar8_m4",
-            ],
-            [
-                "cuda_mxfp8p_dec_nar8_m2",
-                "cuda_mxfp8p_dec_nar8_m3",
-                "cuda_mxfp8p_dec_nar8_m4",
-            ],
+            names!(["cuda_mxfp8_dec_nar8_m"] "2" "3" "4"),
+            names!(["cuda_mxfp8p_dec_nar8_m"] "2" "3" "4"),
         ];
         let p = usize::from(planar);
         match self {
@@ -150,18 +119,18 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = if input >= 2 { epi_accepts(self.mode, input, 2, self.bf16[2], form) } else { weight_x_accepts(input, self.bf16[0], self.form, form) },
     emits = x_accepts(self.bf16[1], form),
-    needs = needs(Backend::Cuda, self.kind.smem(self.dims[0], self.wide_warps, self.form.name() == "mxfp8p"), self.kind.warps(self.wide_warps) * 32),
+    needs = needs(Backend::Cuda, self.kind.smem(self.dims[0], self.warps, self.form.name() == "mxfp8p"), self.warps * 32),
     order = Order::PerConfig,
     source = dec_source_for(self, self.kind.entry(self.dims[0], self.form.name() == "mxfp8p")),
     launches = dec_launches,
     shape = Shape::grid(
-        (self.kind.groups(self.dims[1], self.wide_warps), 1),
-        self.kind.warps(self.wide_warps) * 32,
+        (self.kind.groups(self.dims[1], self.warps), 1),
+        self.warps * 32,
     ),
     load = dec_load,
     load_key = load_key((
         (self.kind, self.dims, self.mode, self.bf16, self.sm12x_gemv_bias, self.early),
-        (self.mid_bf16, self.act_bf16, self.form.name(), self.wide_warps, self.evict, self.min_blocks),
+        (self.mid_bf16, self.act_bf16, self.form.name(), self.warps, self.evict, self.min_blocks),
     )),
     unproven,
     pdl,
@@ -174,7 +143,7 @@ struct CudaMxfp8Decode {
     mid_bf16: bool,
     act_bf16: bool,
     form: &'static dyn Stored,
-    wide_warps: usize,
+    warps: usize,
     evict: Option<u32>,
     min_blocks: Option<u32>,
     sm12x_gemv_bias: bool,
@@ -198,8 +167,12 @@ fn dec_source_for(k: &CudaMxfp8Decode, entry: &'static str) -> Source {
     }
     defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
     defs.extend(mx8_code(k.form));
-    let wide = k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS;
-    defs.extend(wide.then_some(("MXD_WIDE_WARPS", k.wide_warps)));
+    let (name, default) = match k.kind {
+        DecKind::Wide => ("MXD_WIDE_WARPS", WIDE_WARPS),
+        DecKind::Nar4 => ("MXD_NAR4_WARPS", 4),
+        DecKind::Nar8 => ("MXD_NAR8_WARPS", 8),
+    };
+    defs.extend((k.warps != default).then_some((name, k.warps)));
     if let Some(blk) = k.min_blocks {
         let name = match (k.kind, k.dims[0]) {
             (DecKind::Wide, 1) => "MXD_WIDE_M1_BLK",
@@ -246,22 +219,19 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
     ];
     let (m, n, kk) = (k.dims[0], k.dims[1], k.dims[2]);
     let (x_bf16, y_bf16, o_bf16) = (k.bf16[0], k.bf16[1], k.bf16[2]);
-    let (groups, threads) = (
-        k.kind.groups(n, k.wide_warps),
-        k.kind.warps(k.wide_warps) * 32,
-    );
+    let (groups, threads) = (k.kind.groups(n, k.warps), k.warps * 32);
     let (x_e, y_e) = (if x_bf16 { 2 } else { 4 }, if y_bf16 { 2 } else { 4 });
     let mut reads = vec![k.form.bytes(n * kk) as f64, (x_e * m * kk) as f64];
     push_epi_reads(&mut reads, k.mode, o_bf16, m, n);
-    let (ki, step_k) = match k.kind {
-        DecKind::Wide => (0, 512.0),
-        DecKind::Nar4 => (1, 2048.0),
-        DecKind::Nar8 => (2, 4096.0),
+    let (ki, wpg) = match k.kind {
+        DecKind::Wide => (0, 1.0),
+        DecKind::Nar4 => (1, k.warps as f64),
+        DecKind::Nar8 => (2, k.warps as f64),
     };
     let held = HELD[ki][(m - 1).min(3) * 2 + usize::from(!x_bf16)];
     let sm12x_m1 = k.sm12x_gemv_bias && m == 1 && kk >= 1024 && kk.is_multiple_of(512);
     let x_vl = [0.03125 * m as f64, [4.0, 2.0][usize::from(x_bf16)]][usize::from(sm12x_m1)];
-    let (rem, wpg) = (kk % 512, step_k / 512.0);
+    let rem = kk % 512;
     let (vt, tt) = (
         (kk / 512) as f64 / wpg,
         if rem != 0 {
@@ -292,7 +262,7 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
         reads,
         written: (y_e * m * n) as f64,
         flight: 256.0,
-        group_bytes: k.kind.smem(m, k.wide_warps, k.form.name() == "mxfp8p") as f64,
+        group_bytes: k.kind.smem(m, k.warps, k.form.name() == "mxfp8p") as f64,
     })
 }
 
@@ -350,13 +320,14 @@ fn dec_target<'a>(tree: &'a Tree, form: &dyn Stored, m: usize) -> Target<'a> {
     }
 }
 
-fn dec_max_rows(tree: &Tree, form: &dyn Stored, t: &Target, tune: &DecodeTune<'_>) -> usize {
-    if planar_sm120(tree, form) {
-        tree.knobs
-            .read_or("cuda_mxfp8_decode", "max_rows", Some(t), &[], || MAX_M)
-    } else {
-        tune.max_rows()
-    }
+fn dec_max_rows(tree: &Tree, form: &dyn Stored, tune: &DecodeTune<'_>) -> usize {
+    tune.max_rows(|| {
+        if tree.chip == "sm_120" && form.name() != "mxfp8p" {
+            2
+        } else {
+            MAX_M
+        }
+    })
 }
 
 fn dec_evict(tree: &Tree, form: &dyn Stored, t: &Target, tune: &DecodeTune<'_>) -> Option<u32> {
@@ -426,13 +397,20 @@ fn draft_mm(
     } else {
         dec_mid_bf16(tree, at, [Some(base.x_t), Some(base.w_t), epi.other], c)?
     };
-    let wide_warps = [WIDE_WARPS, tune.wide_warps()][usize::from(kind == DecKind::Wide)];
-    (kind.groups(base.n, wide_warps) <= i32::MAX as usize).then_some(())?;
+    let warps = match kind {
+        DecKind::Wide => tune.wide_warps(),
+        DecKind::Nar4 => tune.nar4_warps(|| match (tree.chip.as_str(), base.n, base.k) {
+            ("sm_120", ..=SHORT_NAR_MAX_N, 2560 | 3072 | 3584) => base.k / 512,
+            _ => 4,
+        }),
+        DecKind::Nar8 => tune.nar8_warps(),
+    };
+    (kind.groups(base.n, warps) <= i32::MAX as usize).then_some(())?;
     let min_blocks = match (kind, base.m) {
-        (DecKind::Wide, 1) => clamp_blk(tune.wide_m1_min_blocks(), 48, wide_warps),
-        (DecKind::Wide, _) => clamp_blk(tune.wide_mn_min_blocks(), 28, wide_warps),
-        (DecKind::Nar4, _) => tune.nar4_min_blocks().map(|v| v as u32),
-        (DecKind::Nar8, _) => tune.nar8_min_blocks().map(|v| v as u32),
+        (DecKind::Wide, 1) => clamp_blk(tune.wide_m1_min_blocks(), 48, warps),
+        (DecKind::Wide, _) => clamp_blk(tune.wide_mn_min_blocks(), 28, warps),
+        (DecKind::Nar4, _) => clamp_blk(tune.nar4_min_blocks(), 32, warps),
+        (DecKind::Nar8, _) => clamp_blk(tune.nar8_min_blocks(), 32, warps),
     };
     let kernel = CudaMxfp8Decode {
         kind,
@@ -442,7 +420,7 @@ fn draft_mm(
         mid_bf16,
         act_bf16,
         form: base.form,
-        wide_warps,
+        warps,
         evict: dec_evict(tree, base.form, t, &tune),
         min_blocks,
         sm12x_gemv_bias: sm12x_gemv_bias(tree, base.form),
@@ -459,7 +437,7 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (tune, has) = (DecodeTune::at(&tree.knobs, t), |nm| {
         tree.knobs.at("cuda_mxfp8_decode", nm, &t).is_some()
     });
-    let max_rows = dec_max_rows(tree, site.0.form, &t, &tune);
+    let max_rows = dec_max_rows(tree, site.0.form, &tune);
     (m <= max_rows).then_some(())?;
     let max_n = tune.narrow_max_n();
     let n8 =
@@ -524,7 +502,7 @@ impl CudaMxfp8DecodeMulti {
             mid_bf16: false,
             act_bf16: false,
             form: self.form,
-            wide_warps: self.wide_warps,
+            warps: self.wide_warps,
             evict: self.evict,
             min_blocks: self.min_blocks,
             sm12x_gemv_bias: false,
@@ -536,28 +514,12 @@ impl CudaMxfp8DecodeMulti {
 fn dm_source(k: &CudaMxfp8DecodeMulti) -> Source {
     const ENTRIES: [[[&str; 3]; 2]; 2] = [
         [
-            [
-                "cuda_mxfp8_dec_m2_c2",
-                "cuda_mxfp8_dec_m3_c2",
-                "cuda_mxfp8_dec_m4_c2",
-            ],
-            [
-                "cuda_mxfp8_dec_m2_c3",
-                "cuda_mxfp8_dec_m3_c3",
-                "cuda_mxfp8_dec_m4_c3",
-            ],
+            names!(["cuda_mxfp8_dec_"] "m2_c2" "m3_c2" "m4_c2"),
+            names!(["cuda_mxfp8_dec_"] "m2_c3" "m3_c3" "m4_c3"),
         ],
         [
-            [
-                "cuda_mxfp8p_dec_m2_c2",
-                "cuda_mxfp8p_dec_m3_c2",
-                "cuda_mxfp8p_dec_m4_c2",
-            ],
-            [
-                "cuda_mxfp8p_dec_m2_c3",
-                "cuda_mxfp8p_dec_m3_c3",
-                "cuda_mxfp8p_dec_m4_c3",
-            ],
+            names!(["cuda_mxfp8p_dec_"] "m2_c2" "m3_c2" "m4_c2"),
+            names!(["cuda_mxfp8p_dec_"] "m2_c3" "m3_c3" "m4_c3"),
         ],
     ];
     let p = usize::from(k.form.name() == "mxfp8p");
@@ -586,7 +548,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let t = dec_target(tree, head.form, head.m);
     let tune = DecodeTune::at(&tree.knobs, t);
     let w = tune.wide_warps();
-    let max_rows = dec_max_rows(tree, head.form, &t, &tune);
+    let max_rows = dec_max_rows(tree, head.form, &tune);
     if head.m < 2
         || head.m > max_rows.min(MAX_M)
         || has_blocking_knobs(tree, head.m)

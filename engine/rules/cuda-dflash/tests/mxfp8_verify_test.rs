@@ -8,7 +8,7 @@ use tessera_gpukit::backend::{Backend as Gpu, picked};
 use tessera_graph::{DType, Dim, DimName::Rows, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Plan, Platform, Source, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Plan, Platform, Shape, Source, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -71,14 +71,17 @@ fn verify_bounds() {
     assert!(!b(5, 3584, 7168, 1) && !b(7, 1536, 7168, 8) && !b(8, 7168, 576, 1));
 }
 
+fn meta(p: &Plan) -> (&'static str, &'static str) {
+    match p.steps[0].kernel.source() {
+        Source::Fixed { entry, text, .. } => (entry, text[Backend::Cuda]),
+        _ => panic!("fixed"),
+    }
+}
+
 #[test]
 fn verify_wins() {
     let r = "cuda_mxfp8_verify";
     let es = ["m16", "m16_sk", "m8", "m8_sk"].map(|s| format!("{r}_{s}"));
-    let meta = |p: &Plan| match p.steps[0].kernel.source() {
-        Source::Fixed { entry, text, .. } => (entry, text[Backend::Cuda]),
-        _ => panic!("fixed"),
-    };
     let sh = [(3584u64, 7168u64, 0, 1), (7168, 576, 0, 0)];
     let sk = [(1535, 7168, 1, 1), (1536, 6144, 1, 1)];
     let p256 = [(3072, 1280, 0, 0), (512, 256, 0, 0), (256, 2304, 1, 0)];
@@ -142,9 +145,44 @@ fn verify_wins() {
         assert!(meta(&c(7, 0, &dk)).1.contains(want));
     }
     let (d120, d121) = (
-        dev_p("sm_120", 188, 1792e9, true, true, Compute::Bf16),
+        dev_p("sm_120", 170, 1502e9, true, true, Compute::Bf16),
         dev_p("sm_121", 48, 273e9, true, true, Compute::Bf16),
     );
+    for m in 5..=8 {
+        for n in [3072, 4096] {
+            let p = lo(n, 3072, m, true, 0, &d120);
+            let (entry, src) = meta(&p);
+            assert_eq!(entry, es[3]);
+            assert!(src.contains("MV_ONE_CHUNK 1"));
+            assert_eq!(
+                p.steps[0].kernel.shape(),
+                Some(Shape::grid((n as usize / 16 * 6, 1), 128))
+            );
+            assert_eq!(meta(&lo(n, 3072, m, true, 0, &d121)).0, es[2]);
+        }
+    }
+    assert_eq!(meta(&lo(4097, 3072, 5, true, 0, &d120)).0, es[2]);
+    assert_eq!(meta(&lo(4096, 3072, 9, true, 0, &d120)).0, es[0]);
+    let mut fixed_m = graph(Some(5), 4096, 3072, true, 0);
+    fixed_m.dims.push(Dim::bounded(Rows, 16));
+    let p = lower(&fixed_m, 0, &[(Rows, 9)], &d120).unwrap();
+    assert_eq!(meta(&p).0, es[2]);
+    for dev in [d120.clone().favoring(r), d121.clone().favoring(r)] {
+        let p = lo(256, 3072, 5, true, 0, &dev);
+        assert!(meta(&p).1.contains("MV_ONE_CHUNK 1"));
+    }
+    let mut tuned = d120.clone();
+    ps(&mut tuned, "cuda_mxfp8_verify:target_groups=1024");
+    let p = lo(4096, 3072, 5, true, 0, &tuned);
+    assert_eq!(
+        p.steps[0].kernel.shape(),
+        Some(Shape::grid((256 * 3, 1), 128))
+    );
+    let mut narrow = d120.clone().favoring(r);
+    ps(&mut narrow, "cuda_mxfp8_verify:splits=12");
+    ps(&mut narrow, "cuda_mxfp8_verify:fixed_splits=1");
+    let (_, half) = meta(&lo(256, 3072, 5, true, 0, &narrow));
+    assert!(half.contains("MV_ONE_HALF 1") && half.contains("MV_SPLITS 12"));
     for m in [8, 16] {
         let base = usize::from(m <= 8) * 2;
         let (e120, t120) = meta(&lo(2048, 4096, m, true, 0, &d120));
@@ -215,10 +253,12 @@ fn verify_parity() {
             .clone()
             .pinned(p.outputs(BF16_FORM))
             .with_compute(Compute::Bf16);
-        for (m, n, k, e, sk) in cases
+        let split = [3072, 4096].into_iter().map(|n| ((5, n, 3072, 0, 0), true));
+        let regular = cases
             .into_iter()
             .filter(|c| wf == "mxfp8" || (c.2 % align == 0 && c.4 == 0))
-        {
+            .map(|case| (case, false));
+        for ((m, n, k, e, sk), six) in regular.chain(split.filter(|_| wf == "mxfp8")) {
             let mut t = |r: u64, c: u64, f: &dyn Load| {
                 let v: Vec<f32> = (0..(r * c) as usize).map(|_| rng.draw() * 0.5).collect();
                 let sh = vec![r as usize, c as usize];
@@ -231,13 +271,14 @@ fn verify_parity() {
             let want = run(&graph(None, n, k, false, e), &ws, 0, &ri[..ni]).unwrap();
             let want = want[0].view().to_f32().unwrap();
             let vs: Vec<_> = gi[..ni].iter().map(Tensor::view).collect();
-            let evs: &[Option<u32>] = match (sk, e) {
-                (1, _) => &[Some(3)],
-                (0, 0) => &[None, Some(2), Some(3)],
-                _ => &[None],
+            let variants: &[(Option<u32>, bool)] = match (sk, e) {
+                _ if six => &[(None, false), (None, true)],
+                (1, _) => &[(Some(3), false)],
+                (0, 0) => &[(None, false), (Some(2), false), (Some(3), false)],
+                _ => &[(None, false)],
             };
-            for &ev in evs {
-                let mut d = if sk == 1 || (wf == "mxfp8" && k % 512 == 256) {
+            for &(ev, fixed) in variants {
+                let mut d = if six || sk == 1 || (wf == "mxfp8" && k % 512 == 256) {
                     dev.clone().favoring(rule)
                 } else {
                     dev.clone()
@@ -246,7 +287,18 @@ fn verify_parity() {
                 if let Some(v) = ev {
                     d.knobs.parse(&format!("{rule}:evict={v}")).unwrap();
                 }
+                if six {
+                    d.knobs.parse("cuda_mxfp8_verify:splits=6").unwrap();
+                }
+                if fixed {
+                    d.knobs.parse("cuda_mxfp8_verify:fixed_splits=1").unwrap();
+                }
                 let pl = lo(n, k, m, true, e, &d);
+                if six {
+                    let (_, src) = meta(&pl);
+                    assert!(src.contains("MV_ONE_CHUNK 1"));
+                    assert_eq!(src.contains("MV_SPLITS 6"), fixed);
+                }
                 assert!(
                     pl.steps[0].rule == rule
                         && pl.steps[0].kernel.source().entry().starts_with(&pfx)
