@@ -61,7 +61,11 @@ impl Run<Option<Origin>> for Size {
             out["device"]["max_buffer"] = limit.into();
         }
         if self.boot {
-            out["boot"] = self::boot(options, &settings)?;
+            let guard = sizer::sizing().starting_pool();
+            crate::task::load(source.options(&flags)?)?;
+            let dry = guard.sized();
+            drop(guard);
+            out["boot"] = self::boot(options, &settings, dry, specs.integrated)?;
         } else {
             let attic = sizer::attic(&settings);
             let (progress, requested) = (options.progress.clone(), options.kv_cache_tokens);
@@ -493,10 +497,35 @@ impl Lows {
     }
 }
 
+/// Bytes beyond the dry run's need, and measured `device_bytes`.
+pub(crate) fn calibrate(
+    dry: sizer::Sizes,
+    integrated: bool,
+    device: Option<u64>,
+    host: u64,
+) -> Option<(i64, u64)> {
+    let ple = if integrated { dry.ple } else { 0 };
+    // A shared-memory device reports either its own buffers or nothing.
+    let used = match device {
+        Some(device) => device + ple,
+        None if integrated => host,
+        None => return None,
+    };
+    let fixed = used.checked_sub(dry.kept + ple)?;
+    Some((used as i64 - dry.need(integrated) as i64, fixed))
+}
+
 /// Loads, runs one step, and measures memory and time.
-fn boot(mut options: tessera_serve::start::Options, settings: &Settings) -> Result<Value, Stop> {
+fn boot(
+    mut options: tessera_serve::start::Options,
+    settings: &Settings,
+    dry: sizer::Sizes,
+    integrated: bool,
+) -> Result<Value, Stop> {
     let phases = Arc::new(Phases::default());
     options.progress = options.progress.also(phases.clone());
+    // Borrowed display memory is outside the free readings.
+    let attic = sizer::attic(settings).min(dry.kept);
     let before = (sizer::host()[1], sizer::free(settings));
     let lows = Arc::new(Lows {
         host: AtomicU64::new(before.0),
@@ -531,14 +560,20 @@ fn boot(mut options: tessera_serve::start::Options, settings: &Settings) -> Resu
     let device = before
         .1
         .map(|b| b - lows.device.load(Ordering::Relaxed).min(b));
+    let host = before.0 - lows.host.load(Ordering::Relaxed).min(before.0);
+    let calibrated = calibrate(dry, integrated, device, host + attic);
     Ok(json!({
         "phases": steps,
         "load_seconds": loaded,
         "first_step_seconds": step,
         "first_step": stepped,
         "peak_rss": peak_rss(),
-        "peak_host_used": before.0 - lows.host.load(Ordering::Relaxed).min(before.0),
+        "peak_host_used": host,
         "peak_device_used": device,
+        "need": dry.need(integrated),
+        "kv": dry.kept,
+        "runtime_overhead_bytes": calibrated.map(|c| c.0),
+        "calibrated_device_bytes": calibrated.map(|c| c.1),
     }))
 }
 

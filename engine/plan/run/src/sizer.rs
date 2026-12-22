@@ -69,6 +69,8 @@ struct Live {
 /// Live runner byte counts and their peak sum.
 #[derive(Default)]
 struct Tracked {
+    /// Count the KV pool at its launch size.
+    starting_pool: bool,
     live: Vec<Option<Live>>,
     peak: Sizes,
     peak_load: u64,
@@ -220,6 +222,12 @@ pub struct SizerGuard {
 }
 
 impl SizerGuard {
+    /// Counts the KV pool at its launch size.
+    pub fn starting_pool(self) -> Self {
+        self.tracked.lock().expect("sizes").starting_pool = true;
+        self
+    }
+
     /// Peak bytes of runners live together under this guard.
     pub fn sized(&self) -> Sizes {
         let guard = self.tracked.lock().expect("sizes");
@@ -250,6 +258,11 @@ pub fn sizing() -> SizerGuard {
 /// Whether `open` gives runners that only count bytes.
 pub fn counting() -> bool {
     top_active().is_some() || crate::check::active()
+}
+
+/// Whether to count a growing KV pool at its cap.
+pub fn counting_full_pool() -> bool {
+    counting() && !top_active().is_some_and(|t| t.lock().expect("sizes").starting_pool)
 }
 
 /// Live host PLE allocation tracked until dropped.

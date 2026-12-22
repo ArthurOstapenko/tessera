@@ -348,3 +348,14 @@ fn clamps_kv_budget() {
     let step = plan_clamped(Some(1024), 512, 1000, 0, false, true, |kv| Ok(Sizes { kept: (kv.unwrap() as u64).div_ceil(128) * 128, ..Default::default() })).unwrap();
     assert!(step.clamped == Some(832) && step.need <= 1000);
 }
+
+#[test]
+fn calibrates_boot_memory() {
+    let dry = tessera_engine::sizer::Sizes { weights: 9, kept: 3, scratch: 1, ple: 2, ..Default::default() };
+    for (integrated, device, host, want) in [
+        (false, Some(15), 40, Some((2, 12))), (false, Some(2), 40, None), (false, None, 40, None),
+        (true, Some(15), 40, Some((2, 12))), (true, None, 18, Some((3, 13))), (true, None, 4, None),
+    ] {
+        assert_eq!(crate::size::calibrate(dry, integrated, device, host), want);
+    }
+}

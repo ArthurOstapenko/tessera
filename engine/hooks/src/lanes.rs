@@ -57,7 +57,7 @@ pub fn dynamic_kv_bounds(
         None => slots * context,
     };
     let max_pages = max_rows.div_ceil(page);
-    if tessera_run::sizer::counting() {
+    if tessera_run::sizer::counting_full_pool() {
         return (None, max_pages, max_pages);
     }
     if let Some(explicit) = device.kept_alloc_rows {

@@ -119,3 +119,14 @@ fn sizer_load_run_peaks() {
     assert_eq!(s.need(false), (w + warm_s + 2048 + init_s) as u64);
     drop((r2, r1, g));
 }
+
+#[test]
+fn sizes_starting_pool() {
+    assert!(!sizer::counting_full_pool());
+    let _full = sizer::sizing();
+    assert!(sizer::counting_full_pool());
+    let _start = sizer::sizing().starting_pool();
+    let worker = sizer::current_scope().unwrap();
+    let seen = std::thread::spawn(|| worker.run(|| (sizer::counting(), sizer::counting_full_pool())));
+    assert_eq!(seen.join().unwrap(), (true, false));
+}
