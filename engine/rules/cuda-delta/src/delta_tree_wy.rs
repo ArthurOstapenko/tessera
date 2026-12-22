@@ -163,7 +163,7 @@ fn twy_load_key(k: &CudaDeltaTreeWy) -> u64 {
 }
 
 fn twy_load(k: &CudaDeltaTreeWy, _: usize) -> Option<Load> {
-    if k.erase && (!k.site.vector_decay || !k.vd_prefer) {
+    if k.erase && !k.site.vector_decay {
         return None;
     }
     let d = &k.site;
@@ -206,17 +206,35 @@ fn twy_load(k: &CudaDeltaTreeWy, _: usize) -> Option<Load> {
     } else {
         (rows * d.heads * d.width * b(5)) as f64
     };
+    let (trips, trip) = if k.vd_prefer {
+        (
+            rows.div_ceil(active.max(1)).div_ceil(16) as f64,
+            Ops {
+                bf16_flops: (vtile * 128 + 512) as f64,
+                float: 64.0,
+                special: 16.0,
+                held: 128.0,
+                ..Ops::default()
+            },
+        )
+    } else {
+        // Price serial seq_replay fallback so chip-modeled lowering defers.
+        let serial = (d.key_width * TWY_THREADS_DEF) as f64;
+        (
+            rows as f64,
+            Ops {
+                float: serial * vtile as f64,
+                special: serial,
+                held: 128.0,
+                ..Ops::default()
+            },
+        )
+    };
     Some(Load {
         threads: active * d.heads * d.width.div_ceil(vtile) * TWY_THREADS_DEF,
         group: TWY_THREADS_DEF,
-        trips: (rows.div_ceil(active.max(1)).div_ceil(16)) as f64,
-        trip: Ops {
-            bf16_flops: (vtile * 128 + 512) as f64,
-            float: 64.0,
-            special: 16.0,
-            held: 128.0,
-            ..Ops::default()
-        },
+        trips,
+        trip,
         reads: vec![state + (rows * (qk + vdb)) as f64],
         written: if store { state } else { 0.0 } + out,
         flight: 64.0,
