@@ -149,3 +149,74 @@ fn grouped_projections() {
         }
     }
 }
+
+#[test]
+fn blackwell_routes() {
+    let nv = named("nvfp4").unwrap();
+    let pins = Pins::default().pin("w", nv).outputs(BF16_FORM);
+    for (arch, n_sk, n_wide) in [("sm_121", 128u64, 4096u64), ("sm_120", 256u64, 4096u64)] {
+        let dev = Device::default()
+            .on(cuda_gb10(arch))
+            .pinned(pins.clone())
+            .favoring("cuda_nvfp4_mm")
+            .with_compute(Compute::Bf16);
+        let g_sk = opt_bf16_x(linear(&[Dim::bounded(Rows, 4)], 4096, n_sk), true);
+        let p_def = lower(&g_sk, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(p_def.steps[0].kernel.name(), "cuda_nvfp4_mm");
+        let sk_knob = if arch == "sm_121" {
+            "sk_target=192"
+        } else {
+            "sk_target=680"
+        };
+        let sk_dev = with_knobs(dev.clone(), "nvfp4_route", &[sk_knob]);
+        let p_sk = lower(&g_sk, 0, &[(Rows, 1)], &sk_dev).unwrap();
+        assert_eq!(p_sk.steps[0].kernel.name(), "cuda_nvfp4_sk");
+        assert_eq!(p_sk.steps[0].kernel.source().entry(), "tessera_nvfp4_sk");
+        assert_eq!(p_sk.steps[1].kernel.name(), "cuda_nvfp4_sk_red");
+        assert_eq!(p_sk.steps[1].kernel.source().entry(), "tessera_nvfp4_red");
+        let g_wide = opt_bf16_x(linear(&[Dim::bounded(Rows, 128)], 4096, n_wide), true);
+        for (m, want) in [
+            (1, "tessera_nvfp4_mm"),
+            (4, "tessera_nvfp4_mm"),
+            (8, "tessera_nvfp4_mma"),
+            (32, "tessera_nvfp4_mma"),
+            (128, "tessera_nvfp4_mma"),
+        ] {
+            let p = lower(&g_wide, 0, &[(Rows, m)], &dev).unwrap();
+            assert_eq!(p.steps[0].kernel.name(), "cuda_nvfp4_mm");
+            assert_eq!(p.steps[0].kernel.source().entry(), want);
+        }
+        let g_exact = linear(&[Dim::bounded(Rows, 16)], 4096, n_wide);
+        let dev_ex = Device::default()
+            .on(cuda_gb10(arch))
+            .pinned(Pins::default().pin("w", nv))
+            .favoring("cuda_nvfp4_mm")
+            .with_compute(Compute::Exact);
+        let p_ex = lower(&g_exact, 0, &[(Rows, 16)], &dev_ex).unwrap();
+        assert_eq!(p_ex.steps[0].kernel.source().entry(), "tessera_nvfp4_mm");
+        // Exact keeps single K-warp (no cross-warp cancellation drift on K=576).
+        let g_ex_k = linear(&[Dim::bounded(Rows, 4)], 576, 128);
+        let p_ex_k = lower(&g_ex_k, 0, &[(Rows, 1)], &dev_ex).unwrap();
+        assert_eq!(p_ex_k.steps[0].kernel.name(), "cuda_nvfp4_mm");
+        assert_eq!(p_ex_k.steps[0].kernel.needs().group_bytes, 0);
+        if let tessera_lower::Source::Fixed { text, .. } = p_ex_k.steps[0].kernel.source() {
+            assert!(text.0.iter().any(|s| s.contains("#define NV4_KWARPS 1")));
+        } else {
+            panic!("expected fixed cuda source");
+        }
+        // BF16 input on Exact stays on tessera_nvfp4_mm.
+        let g_exact_bf = opt_bf16_x(linear(&[Dim::bounded(Rows, 16)], 4096, n_wide), true);
+        let dev_ex_bf = Device::default()
+            .on(cuda_gb10(arch))
+            .pinned(pins.clone())
+            .favoring("cuda_nvfp4_mm")
+            .with_compute(Compute::Exact);
+        let p_ex_bf = lower(&g_exact_bf, 0, &[(Rows, 16)], &dev_ex_bf).unwrap();
+        assert_eq!(p_ex_bf.steps[0].kernel.source().entry(), "tessera_nvfp4_mm");
+        // Tail MMA still charges static shared memory.
+        let g_tail = opt_bf16_x(linear(&[Dim::bounded(Rows, 16)], 80, n_wide), true);
+        let p_tail = lower(&g_tail, 0, &[(Rows, 16)], &dev).unwrap();
+        assert_eq!(p_tail.steps[0].kernel.source().entry(), "tessera_nvfp4_mma");
+        assert!(p_tail.steps[0].kernel.needs().group_bytes > 0);
+    }
+}
