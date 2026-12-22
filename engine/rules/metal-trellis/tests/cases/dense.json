@@ -1,5 +1,107 @@
 [
   {
+    "name": "dense_g17d_k6_12",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 12},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05},
+    "reason": "12 rows: mid-row tensor tile with split-K"
+  },
+  {
+    "name": "dense_g17d_k6_16",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 16},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_g17d_k6_16_down",
+    "graph": {"turned_linear": {"k": 5632, "n": 7168, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 16},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05},
+    "reason": "16 rows, wide N=7168: tensor tile beats pf16"
+  },
+  {
+    "name": "dense_g17d_k6_32",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 32},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05},
+    "reason": "32 rows: last row count on 16-row split-K tensor tiles"
+  },
+  {
+    "name": "dense_g17d_k6_64_narrow",
+    "graph": {"turned_linear": {"k": 4096, "n": 1024, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 64},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_g17d_k6_8",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turned_trellis_k6_mul1_f16", "entry": "tm_m1f_k6_d8"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_g17d_pmcgx_16",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 16},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k4_pmcgx"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k4_pmcgx", "entry": "tm_densetx16_pmcgx_k4"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_g17d_pmul1xf16_16",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 16},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmul1x_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx16_pmul1xf16_k3"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_m4_k6_16",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 16},
+    "platform": "m4_pro_no_bfloat",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"pick": {"kernel": "trellis_turned_trellis_k6_mul1_f16", "entry": "tm_m1f_k6_pf16"}},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
     "name": "dense_pf64_k2p5_pmul1x_f16",
     "graph": {"turned_linear": {"k": 2048, "n": 2048, "max_rows": 128, "post": "signs"}},
     "sizes": {"Rows": 128},
@@ -42,6 +144,18 @@
     "gain": {"inputs": 0.5, "weights": 0.5},
     "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_tx16_16_m5max",
+    "graph": {"turned_linear": {"k": 2048, "n": 2048, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 16},
+    "platform": "m5_max",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05},
+    "reason": "16 rows, 2048x2048 on M5 Max: stays on tensor ops"
   },
   {
     "name": "dense_tx16_32",
