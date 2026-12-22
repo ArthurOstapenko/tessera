@@ -13,6 +13,12 @@ const REC_SOURCE: &str = concat!(
     include_str!("../slot_chunk.metal"),
     include_str!("hh_metal.metal")
 );
+const WY_SOURCE: &str = concat!(
+    "// tessera:safe_math\n// tessera:metal4\n",
+    include_str!("../slot_chunk.metal"),
+    include_str!("hh_wy_prep_metal.metal"),
+    include_str!("hh_wy_rec_metal.metal")
+);
 /// Low default guess so Metal prefers native Householder recurrence.
 const GUESS: f64 = 1.0e-13;
 const ONE_THREADS: usize = 128;
@@ -24,6 +30,20 @@ const V1_WIDE_THREADS: usize = 128;
 const V1_STEPS: usize = 18;
 /// `MdhV1Smem` bytes for `V1_STEPS` staged steps (`< 16 KB`).
 const V1_SMEM: usize = 14_336;
+/// Max Householder rank for Metal 4 chunkwise WY.
+const WY_MAX_HH: usize = 32;
+const WY_MAX_TOKS: usize = 32;
+const WY_THREADS: usize = 256;
+const WY_VTILE: usize = 32;
+const WY_SCAN_SMEM: usize = 2_048;
+const WY_PREP_SMEM: usize = 26_624;
+const WY_REC_SMEM_BF16: usize = 26_624;
+const WY_REC_SMEM_F32: usize = 30_720;
+const WY_DESC_WORDS: usize = 36;
+const WY_PREP_BF16_WORDS: usize = 3_204;
+const WY_PREP_F32_WORDS: usize = 6_276;
+/// Work floor so 3-step WY beats 1-step portable delta_rows.
+const WY_MIN_WORK: usize = 250_000_000;
 
 tessera_lower::knob_table! {
     kernel "delta_hh_metal";
@@ -32,6 +52,9 @@ tessera_lower::knob_table! {
     one_row = 1, knob 0..=1;
     v1_wide_max = 0, knob 0..=65536;
     v1_wide_max = 63, chip "applegpu_g17d";
+    wy = 1, knob 0..=1;
+    wy_min_rows = 512, knob 2..=65536;
+    wy_max_hh = 2, knob 0..=32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +205,248 @@ fn hh_launches(k: &MetalDeltaHh, step: &Step) -> Vec<Launch> {
     }]
 }
 
+fn wy_needs(smem: usize) -> Needs {
+    Needs {
+        msl_bfloat: true,
+        tensor_ops: true,
+        ..Needs::metal(WY_THREADS, smem)
+    }
+}
+
+fn wy_f32_emits<K>(_: &K, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "delta_hh_metal_wy_scan",
+    sizes = [self.site.seqs, self.site.rows.most()],
+    work = self.site.rows.most() * self.site.seqs,
+    guess = GUESS * 0.001,
+    accepts = wy_scan_accepts,
+    emits = wy_f32_emits,
+    needs = wy_needs(WY_SCAN_SMEM),
+    order = Order::PerConfig,
+    source = Source::metal(WY_SOURCE, "mdh_wy_scan"),
+    launches = wy_scan_launches,
+    load_key = load_key((10u8, self.site.seqs, self.site.rows, self.max_toks, self.max_chunks)),
+)]
+struct MetalDeltaHhWyScan {
+    site: sites::Delta,
+    max_toks: usize,
+    max_chunks: usize,
+}
+
+fn wy_scan_accepts(_: &MetalDeltaHhWyScan, input: usize, form: &dyn Stored) -> bool {
+    input <= 1 && !form.narrow()
+}
+
+fn wy_scan_launches(k: &MetalDeltaHhWyScan, step: &Step) -> Vec<Launch> {
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        step.out(),
+        Arg::count(k.site.seqs),
+        Arg::size(Keeping::Stores.rows(k.site.rows)),
+        Arg::count(k.max_toks),
+        Arg::count(k.max_chunks),
+    ];
+    vec![Launch {
+        args,
+        shape: Shape::Grid {
+            across: 1,
+            down: 1,
+            threads: WY_THREADS,
+        },
+    }]
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "delta_hh_metal_wy_prep",
+    sizes = [self.max_chunks, self.site.heads, self.site.householder],
+    work = self.max_chunks * self.site.heads * self.site.key_width * 128,
+    guess = GUESS * 0.002,
+    accepts = wy_prep_accepts,
+    emits = wy_f32_emits,
+    needs = wy_needs(WY_PREP_SMEM),
+    order = Order::PerConfig,
+    source = Source::metal(WY_SOURCE, if self.bf_kq { "mdh_wy_prep_bf16" } else { "mdh_wy_prep_f32" }),
+    launches = wy_prep_launches,
+    load_key = load_key((
+        11u8,
+        self.site.seqs,
+        self.site.rows,
+        self.site.heads,
+        self.site.kv_heads,
+        self.site.key_width,
+        self.site.householder,
+        self.io_flags,
+        self.max_chunks,
+        self.bf_kq,
+    )),
+)]
+struct MetalDeltaHhWyPrep {
+    site: sites::Delta,
+    max_chunks: usize,
+    io_flags: u8,
+    bf_kq: bool,
+}
+
+fn wy_prep_accepts(k: &MetalDeltaHhWyPrep, input: usize, form: &dyn Stored) -> bool {
+    if input == 4 {
+        return form.name() == "f32";
+    }
+    [0u8, 1, 3, 4]
+        .get(input)
+        .is_some_and(|&bit| io_match(((k.io_flags >> bit) & 1) != 0, form))
+}
+
+fn wy_prep_launches(k: &MetalDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
+    let d = &k.site;
+    let store = 1usize | (usize::from(k.io_flags) << 1) | (d.householder << 9);
+    let mut args: Vec<Arg> = (0..5).map(|i| step.read(i)).collect();
+    args.extend([
+        step.out(),
+        Arg::value(&d.scale),
+        Arg::count(d.seqs),
+        Arg::count(d.heads),
+        Arg::count(d.kv_heads),
+        Arg::count(store),
+    ]);
+    vec![Launch {
+        args,
+        shape: Shape::Grid {
+            across: k.max_chunks.max(1),
+            down: d.heads.max(1),
+            threads: WY_THREADS,
+        },
+    }]
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "delta_hh_metal_wy_rec",
+    sizes = [self.site.seqs, self.site.rows.most(), self.site.heads, self.site.width],
+    work = self.site.out() * self.site.key_width * self.site.householder * 2,
+    guess = GUESS * 0.25,
+    accepts = wy_rec_accepts,
+    emits = wy_rec_emits,
+    needs = wy_needs(if self.bf_kq { WY_REC_SMEM_BF16 } else { WY_REC_SMEM_F32 }),
+    order = Order::PerConfig,
+    source = Source::metal(WY_SOURCE, if self.bf_kq { "mdh_wy_rec_bf16" } else { "mdh_wy_rec_f32" }),
+    launches = wy_rec_launches,
+    load_key = load_key((
+        12u8,
+        self.site.seqs,
+        self.site.rows,
+        self.site.heads,
+        self.site.kv_heads,
+        self.site.key_width,
+        self.site.width,
+        self.site.householder,
+        self.io_flags,
+        self.bf_kq,
+    )),
+)]
+struct MetalDeltaHhWyRec {
+    site: sites::Delta,
+    io_flags: u8,
+    bf_kq: bool,
+}
+
+fn wy_rec_accepts(k: &MetalDeltaHhWyRec, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0..=4 => io_match(((k.io_flags >> input) & 1) != 0, form),
+        5 | 6 => !form.narrow(),
+        7..=9 => form.name() == "f32",
+        _ => false,
+    }
+}
+
+fn wy_rec_emits(k: &MetalDeltaHhWyRec, form: &dyn Stored) -> bool {
+    io_match(((k.io_flags >> 5) & 1) != 0, form)
+}
+
+fn wy_rec_launches(k: &MetalDeltaHhWyRec, step: &Step) -> Vec<Launch> {
+    let d = &k.site;
+    let store = 1usize | (usize::from(k.io_flags) << 1) | (d.householder << 9);
+    // Reads: q..pos, scan, prep, state.
+    let mut args: Vec<Arg> = (0..7).map(|i| step.read(i)).collect();
+    args.extend([
+        step.read(9),
+        step.read(7),
+        step.read(8),
+        step.out(),
+        Keeping::Stores.keep(step),
+        Arg::value(&d.scale),
+        Arg::count(d.seqs),
+        Arg::count(d.heads),
+        Arg::count(d.kv_heads),
+        Arg::count(d.width),
+        Arg::size(Keeping::Stores.rows(d.rows)),
+        Arg::count(store),
+    ]);
+    vec![Launch {
+        args,
+        shape: Shape::Grid {
+            across: d.width.div_ceil(WY_VTILE).max(1),
+            down: (d.seqs * d.heads).max(1),
+            threads: WY_THREADS,
+        },
+    }]
+}
+
+fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>) -> Option<Vec<Draft>> {
+    let rows = site.rows.most();
+    let max_toks = (64 / site.householder).clamp(2, WY_MAX_TOKS);
+    let max_chunks = rows
+        .div_ceil(max_toks)
+        .saturating_add(site.seqs.saturating_mul(2))
+        .saturating_add(16)
+        .min(rows);
+    let head_pad = site.seqs.checked_add(3)? & !3;
+    let scan_words = 4usize
+        .checked_add(head_pad)?
+        .checked_add(max_chunks.checked_mul(WY_DESC_WORDS)?)?;
+    let bf_kq = (io_flags & 3) == 3;
+    let prep_word_stride = if bf_kq {
+        WY_PREP_BF16_WORDS
+    } else {
+        WY_PREP_F32_WORDS
+    };
+    let prep_words = max_chunks
+        .checked_mul(site.heads)?
+        .checked_mul(prep_word_stride)?;
+    let scan = MetalDeltaHhWyScan {
+        site,
+        max_toks,
+        max_chunks,
+    };
+    let prep = MetalDeltaHhWyPrep {
+        site,
+        max_chunks,
+        io_flags,
+        bf_kq,
+    };
+    let rec = MetalDeltaHhWyRec {
+        site,
+        io_flags,
+        bf_kq,
+    };
+    let d0 = Draft::new(scan, [reads[5], reads[6]], scan_words);
+    let d1 = Draft::new(
+        prep,
+        [reads[0], reads[1], reads[3], reads[4], Read::Draft(0)],
+        prep_words,
+    );
+    let mut rec_reads = reads;
+    let kept = rec_reads.pop()?;
+    rec_reads.extend([Read::Draft(0), Read::Draft(1), kept]);
+    let d2 = Draft::new(rec, rec_reads, site.out());
+    Some(vec![d0, d1, d2])
+}
+
 fn pick_mode(site: &sites::Delta, tune: Tune) -> HhMode {
     let one = tune.one_row() == 1 && site.rows.most() == 1;
     if !one && site.key_width == 128 && site.householder <= V1_STEPS && tune.rec_v1() != 0 {
@@ -197,6 +462,14 @@ fn pick_mode(site: &sites::Delta, tune: Tune) -> HhMode {
         (128, false) => HhMode::Rec128,
         _ => HhMode::Rec64,
     }
+}
+
+fn is_metal4_chip(chip: &str) -> bool {
+    let Some(rest) = chip.strip_prefix("applegpu_g") else {
+        return false;
+    };
+    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+    rest[..n].parse::<u32>().is_ok_and(|g| g >= 17)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -223,6 +496,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mode = pick_mode(&site, tune);
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
+    let work = site
+        .out()
+        .saturating_mul(site.key_width)
+        .saturating_mul(site.householder)
+        .saturating_mul(4);
+    let wy_ok = tree.keeping() == Keeping::Stores
+        && tree.msl_bfloat
+        && tree.tensor_ops
+        && site.key_width == 128
+        && site.householder <= tune.wy_max_hh().min(WY_MAX_HH)
+        && site.rows.most() / site.seqs.max(1) >= tune.wy_min_rows()
+        && work >= WY_MIN_WORK
+        && tune.wy() != 0
+        && is_metal4_chip(&tree.chip);
+    if wy_ok && let Some(drafts) = wy_drafts(site, io_flags, reads.clone()) {
+        return Some(drafts);
+    }
     let kernel = MetalDeltaHh {
         site,
         keeping: tree.keeping(),

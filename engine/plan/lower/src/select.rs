@@ -78,6 +78,8 @@ pub(crate) fn select_with(
     tree.chip = device.platform.arch.clone();
     tree.is_cuda = device.platform.backend == "cuda";
     tree.group_bytes = device.platform.limits.group_bytes;
+    tree.msl_bfloat = device.platform.limits.msl_bfloat;
+    tree.tensor_ops = device.platform.limits.tensor_ops;
     tree.favored = device.favored().map(str::to_owned);
     tree.barred = device.barred().to_vec();
     tree.scoped = device.scoped.clone();

@@ -1,0 +1,345 @@
+//! Verifies Metal 4 chunkwise WY multi-Householder Gated DeltaProduct prefill.
+
+mod common;
+
+use common::{hh_graph, hh_inputs};
+use tessera_attention as _;
+use tessera_graph::DType;
+use tessera_graph::DimName::{Rows, Seqs};
+use tessera_interp::{Store, Tensor, run_kept};
+use tessera_kernels as _;
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{COMMIT, Device, PEEK, Pins, Source, lower};
+use tessera_metal_delta as _;
+use tessera_rule_cases::testing::metal::{advance, apple, metal};
+use tessera_rule_cases::testing::{has_step as has, m4_pro, retyped, to_f32, tuned};
+use tessera_run_device::testing::host;
+use tessera_testkit::Noise;
+
+fn err_metrics(got: &[f32], want: &[f32]) -> (f32, f32, f32) {
+    let (mut max_abs, mut err2, mut ref2, mut dot, mut got2) =
+        (0.0f32, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (&g, &w) in got.iter().zip(want) {
+        let d = (g - w).abs();
+        if d > max_abs {
+            max_abs = d;
+        }
+        let (gd, wd) = (f64::from(g), f64::from(w));
+        err2 += (gd - wd) * (gd - wd);
+        ref2 += wd * wd;
+        got2 += gd * gd;
+        dot += gd * wd;
+    }
+    let rel_l2 = (err2.sqrt() / ref2.sqrt().max(1e-12)) as f32;
+    let cos = (dot / (got2.sqrt() * ref2.sqrt()).max(1e-12)) as f32;
+    (max_abs, rel_l2, cos)
+}
+
+fn state_probe_inputs([h, kh, dk, dv, hh]: [usize; 5], bf: bool) -> ([Tensor; 7], [Tensor; 7]) {
+    let n = 2 * dk;
+    let mut q_vals = vec![0.0f32; n * kh * dk];
+    for s in 0..2 {
+        for d in 0..dk {
+            for k in 0..kh {
+                q_vals[((s * dk + d) * kh + k) * dk + d] = dk as f32;
+            }
+        }
+    }
+    let pack = |sh: Vec<usize>, xs: Vec<f32>| {
+        let pk = bf.then(|| BF16_FORM.pack(&xs));
+        let rt = Tensor::f32(
+            sh.clone(),
+            pk.as_ref().map_or(xs, |p| BF16_FORM.unpack_all(p)),
+        );
+        let dt = pk.map_or_else(|| rt.clone(), |p| Tensor::from_bytes(sh, DType::Bf16, &p));
+        (dt, rt)
+    };
+    let (q, qr) = pack(vec![n, kh, dk], q_vals);
+    let (k, kr) = pack(vec![n, kh, hh, dk], vec![0.0; n * kh * hh * dk]);
+    let (v, vr) = pack(vec![n, h, hh, dv], vec![0.0; n * h * hh * dv]);
+    let (g, gr) = pack(vec![n, h], vec![0.0; n * h]);
+    let (b, br) = pack(vec![n, h, hh], vec![0.0; n * h * hh]);
+    let sl: Vec<u32> = (0..dk).map(|_| 0).chain((0..dk).map(|_| 1)).collect();
+    let po: Vec<u32> = (0..n as u32).map(|i| 10_000 + i).collect();
+    let [ts, tp] = [sl, po].map(|x| Tensor::u32(vec![n], x));
+    (
+        [q, k, v, g, b, ts.clone(), tp.clone()],
+        [qr, kr, vr, gr, br, ts, tp],
+    )
+}
+
+#[test]
+fn delta_hh_wy_metal() {
+    let mut plat = apple("applegpu_g17d", "M5", 80, 1228e9);
+    plat.limits.msl_bfloat = true;
+    plat.limits.tensor_ops = true;
+    let dev = Device::guess(&host()).on(plat);
+    let bf_pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let g_f = hh_graph(2, [40, 40, 128, 64], 2);
+    let g_b = retyped(g_f.clone(), DType::Bf16, DType::Bf16);
+    let g_many = hh_graph(256, [40, 40, 128, 64], 2);
+    for (g, sq, bf, r, k, wn, we) in [
+        (
+            &g_f,
+            2u64,
+            false,
+            1u64,
+            "",
+            "delta_hh_metal_rows",
+            "mdh_one_128",
+        ),
+        (
+            &g_f,
+            2,
+            false,
+            512,
+            "",
+            "delta_hh_metal_rows",
+            "mdh_rec_v1_128",
+        ),
+        (
+            &g_f,
+            2,
+            false,
+            1024,
+            "",
+            "delta_hh_metal_wy_rec",
+            "mdh_wy_rec_f32",
+        ),
+        (
+            &g_f,
+            2,
+            false,
+            4096,
+            "delta_hh_metal:wy=0",
+            "delta_hh_metal_rows",
+            "mdh_rec_v1_128",
+        ),
+        (
+            &g_b,
+            2,
+            true,
+            4096,
+            "",
+            "delta_hh_metal_wy_rec",
+            "mdh_wy_rec_bf16",
+        ),
+        (
+            &g_b,
+            2,
+            true,
+            4096,
+            "delta_hh_metal:wy=0",
+            "delta_hh_metal_rows",
+            "mdh_rec_v1_128",
+        ),
+        (
+            &g_many,
+            256,
+            false,
+            256,
+            "",
+            "delta_hh_metal_rows",
+            "mdh_rec_v1_128",
+        ),
+    ] {
+        let mut d = if bf {
+            dev.clone().pinned(bf_pins.clone())
+        } else {
+            dev.clone()
+        };
+        if !k.is_empty() {
+            d = tuned(&d, &[k]);
+        }
+        let p = lower(g, 0, &[(Seqs, sq), (Rows, r)], &d).unwrap();
+        let names: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
+        let last = p.steps.last().unwrap();
+        assert!(
+            has(&p, wn)
+                && matches!(last.kernel.source(), Source::Fixed { entry, .. } if entry == we),
+            "sq={sq} r={r} bf={bf} k={k} want={wn}/{we} steps={names:?}"
+        );
+    }
+    // Matrix across chips, shapes, rows, dtypes: never pick delta_rows.
+    let mut m5_10 = apple("applegpu_g17g", "M5", 10, 153e9);
+    m5_10.limits.msl_bfloat = true;
+    m5_10.limits.tensor_ops = true;
+    let mut m5_80_tx = apple("applegpu_g17d", "M5", 80, 1228e9);
+    m5_80_tx.limits.msl_bfloat = true;
+    m5_80_tx.limits.tensor_ops = true;
+    let mut m5_80_notx = apple("applegpu_g17d", "M5", 80, 1228e9);
+    m5_80_notx.limits.msl_bfloat = true;
+    m5_80_notx.limits.tensor_ops = false;
+    let chips = [
+        ("m1", apple("applegpu_g13g", "M1", 8, 68e9), false),
+        ("m3_ultra", apple("applegpu_g15d", "M3", 80, 800e9), false),
+        ("m4_pro", m4_pro(true), false),
+        ("m5_10c_tx", m5_10, true),
+        ("m5_80c_tx", m5_80_tx, true),
+        ("m5_80c_notx", m5_80_notx, false),
+    ];
+    let shapes = [[40u64, 40, 128, 64], [8, 4, 128, 128], [4, 4, 128, 16]];
+    for (cname, p_chip, has_m4_tx) in chips {
+        let cdev = Device::guess(&host()).on(p_chip);
+        for dims in shapes {
+            let gf = hh_graph(1, dims, 2);
+            let gb = retyped(gf.clone(), DType::Bf16, DType::Bf16);
+            for (g, bf) in [(&gf, false), (&gb, true)] {
+                let d = if bf {
+                    cdev.clone().pinned(bf_pins.clone())
+                } else {
+                    cdev.clone()
+                };
+                for r in [256u64, 512, 1024, 2048, 4096] {
+                    let p = lower(g, 0, &[(Seqs, 1), (Rows, r)], &d).unwrap();
+                    let names: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
+                    assert!(
+                        !has(&p, "delta_rows"),
+                        "portable delta_rows stolen: chip={cname} dims={dims:?} bf={bf} r={r} steps={names:?}"
+                    );
+                    let work = (r as usize) * (dims[0] as usize) * (dims[3] as usize) * 128 * 2 * 4;
+                    let want_wy = has_m4_tx && r >= 512 && work >= 250_000_000;
+                    assert_eq!(
+                        has(&p, "delta_hh_metal_wy_rec"),
+                        want_wy,
+                        "wy mismatch: chip={cname} dims={dims:?} bf={bf} r={r} steps={names:?}"
+                    );
+                    assert_eq!(
+                        has(&p, "delta_hh_metal_rows"),
+                        !want_wy,
+                        "native mismatch: chip={cname} dims={dims:?} bf={bf} r={r} steps={names:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    let Some(settings) = metal() else { return };
+    let base = Device::guess(&settings);
+    if !base.platform.limits.tensor_ops {
+        return;
+    }
+    let mut draws = Noise(919);
+    let rag_s: Vec<u32> = (0..254)
+        .map(|i| i & 1)
+        .chain([0, 0, 1, 1])
+        .chain((0..254).map(|i| i & 1))
+        .collect();
+    let rag_p: Vec<u32> = (0..254)
+        .map(|i| i >> 1)
+        .chain([126, 126, 0, 1])
+        .chain((0..254).map(|i| {
+            if i & 1 == 0 {
+                127 + (i >> 1)
+            } else {
+                2 + (i >> 1)
+            }
+        }))
+        .collect();
+    let c2_s: Vec<u32> = [0u32; 256].into_iter().chain([1u32; 256]).collect();
+    let c2_p: Vec<u32> = (260..516u32).chain(260..516u32).collect();
+    let batches: Vec<(&str, Vec<u32>, Vec<u32>)> = vec![
+        ("rag_512", rag_s, rag_p),
+        ("contig_2slot_posgt0_512", c2_s, c2_p),
+        ("long_4096", vec![0u32; 4096], (0..4096u32).collect()),
+    ];
+    for ([h, kh, dk, dv], hh, bf, rel_tol, cos_min) in [
+        ([8u64, 8, 128, 64], 2u32, false, 2e-5f32, 0.999999f32),
+        ([8, 8, 128, 64], 2, true, 2.5e-2, 0.9995),
+        ([8, 4, 128, 128], 2, true, 2.5e-2, 0.9995),
+        ([8, 8, 128, 64], 3, false, 2e-5, 0.999999),
+        ([8, 4, 128, 64], 3, true, 2.5e-2, 0.9995),
+    ] {
+        let gr = hh_graph(2, [h, kh, dk, dv], hh);
+        let g = if bf {
+            retyped(gr.clone(), DType::Bf16, DType::Bf16)
+        } else {
+            gr.clone()
+        };
+        let mut d = if bf {
+            base.clone().pinned(bf_pins.clone())
+        } else {
+            base.clone()
+        };
+        if hh > 2 {
+            d = tuned(&d, &["delta_hh_metal:wy_max_hh=3"]);
+        }
+        let d_short = tuned(&d, &["delta_hh_metal:wy_min_rows=256"]);
+        let (mut st, mut run) = (Store::default(), None);
+        let dm = [h, kh, dk, dv, u64::from(hh)].map(|v| v as usize);
+        let (pi_d, pi_r) = state_probe_inputs(dm, bf);
+        let probe_plan = lower(&g, 0, &[(Seqs, 2), (Rows, 2 * dk), (PEEK, 1)], &d).unwrap();
+        for (tag, sl, po) in &batches {
+            let (di, ri) = hh_inputs(dm, [sl, po], bf, &mut draws);
+            let want = run_kept(&gr, &[], &mut st, 0, &ri).unwrap().remove(0);
+            let dev_b = if sl.len() < 1024 { &d_short } else { &d };
+            let plan = lower(&g, 0, &[(Seqs, 2), (Rows, sl.len() as u64)], dev_b).unwrap();
+            assert!(has(&plan, "delta_hh_metal_wy_rec"));
+            let gf = to_f32(&advance(&mut run, plan, &settings, None, &di).remove(0));
+            let wf = want.floats().unwrap();
+            let (off, rel, cos) = err_metrics(&gf, wf);
+            if !bf && *tag == "long_4096" {
+                let chunk_rows = (64 / hh as usize).clamp(2, 32);
+                let row_elems = (h * dv) as usize;
+                let mut rels: Vec<f32> = (0..sl.len().div_ceil(chunk_rows))
+                    .map(|ch| {
+                        let r0 = ch * chunk_rows;
+                        let r1 = (r0 + chunk_rows).min(sl.len());
+                        err_metrics(
+                            &gf[r0 * row_elems..r1 * row_elems],
+                            &wf[r0 * row_elems..r1 * row_elems],
+                        )
+                        .1
+                    })
+                    .collect();
+                rels.sort_by(|a, b| a.total_cmp(b));
+                let (cmin, cmed, cmax) = (rels[0], rels[rels.len() / 2], rels[rels.len() - 1]);
+                eprintln!(
+                    "CHUNKS hh={hh} long_4096 ({} chunks): min={cmin:.3e} med={cmed:.3e} max={cmax:.3e}",
+                    rels.len()
+                );
+                assert!(cmax < rel_tol, "chunk rel_l2 hh={hh} max={cmax:e}");
+            }
+            let sw = run_kept(&gr, &[], &mut st.clone(), 0, &pi_r)
+                .unwrap()
+                .remove(0);
+            let r = run.as_mut().unwrap();
+            r.replan(&probe_plan).unwrap();
+            r.bind(COMMIT, 0);
+            let sg = to_f32(&r.run(&pi_d.each_ref().map(Tensor::view)).unwrap().remove(0));
+            let (s_off, s_rel, s_cos) = err_metrics(&sg, sw.floats().unwrap());
+            eprintln!(
+                "PARITY hh={hh} dv={dv} kh={kh} bf={bf} {tag}: out(max={off:.3e}, rel_l2={rel:.3e}, cos={cos:.6}) state(max={s_off:.3e}, rel_l2={s_rel:.3e}, cos={s_cos:.6})"
+            );
+            assert!(
+                gf.iter().all(|x| x.is_finite()) && rel < rel_tol && cos > cos_min,
+                "out hh={hh} dv={dv} bf={bf} {tag} max={off:e} rel={rel:e} cos={cos}"
+            );
+            assert!(
+                sg.iter().all(|x| x.is_finite()) && s_rel < rel_tol && s_cos > cos_min,
+                "state hh={hh} dv={dv} bf={bf} {tag} max={s_off:e} rel={s_rel:e} cos={s_cos}"
+            );
+        }
+        if hh == 2 && dv == 64 {
+            let (sl, po) = (vec![0u32; 512], (4096..4608u32).collect::<Vec<_>>());
+            let (di, ri) = hh_inputs(dm, [&sl, &po], bf, &mut draws);
+            let pw = run_kept(&gr, &[], &mut st.clone(), 0, &ri)
+                .unwrap()
+                .remove(0);
+            let pk = lower(&g, 0, &[(Seqs, 2), (Rows, 512), (PEEK, 1)], &d).unwrap();
+            let r = run.as_mut().unwrap();
+            r.replan(&pk).unwrap();
+            for c in [0u32, 256] {
+                r.bind(COMMIT, c);
+                let out = to_f32(&r.run(&di.each_ref().map(Tensor::view)).unwrap().remove(0));
+                let (off, rel, cos) = err_metrics(&out, pw.floats().unwrap());
+                assert!(
+                    rel < rel_tol && cos > cos_min,
+                    "peek c={c} bf={bf} max={off:e} rel={rel:e} cos={cos}"
+                );
+            }
+        }
+    }
+}

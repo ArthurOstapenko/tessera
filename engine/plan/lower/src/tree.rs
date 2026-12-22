@@ -134,6 +134,9 @@ pub struct Tree<'a> {
     pub knobs: Knobs,
     /// Shared memory limit per thread group on the platform.
     pub group_bytes: usize,
+    /// Whether the platform supports MSL `bfloat` and Metal 4 `mpp::tensor_ops`.
+    pub msl_bfloat: bool,
+    pub tensor_ops: bool,
     pub(crate) is_cuda: bool,
     pub(crate) favored: Option<String>,
     pub(crate) barred: Vec<String>,
@@ -402,6 +405,8 @@ impl<'a> Tree<'a> {
             computes: Vec::new(),
             knobs: Knobs::default(),
             group_bytes: usize::MAX,
+            msl_bfloat: false,
+            tensor_ops: false,
             is_cuda: false,
             favored: None,
             barred: Vec::new(),
