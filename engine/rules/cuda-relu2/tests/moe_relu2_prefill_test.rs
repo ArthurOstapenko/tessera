@@ -496,9 +496,13 @@ fn a8_ampere_select() {
         [(Rows, 96)],
     );
     let plan = lower(&g, 0, &at, &dev).unwrap();
-    assert!(has_def(
-        &plan,
-        "picked_trellis_r2_pf_up",
+    let up = "picked_trellis_r2_pf_up";
+    assert!(has_def(&plan, up, "#define R2_PF_A8 1"));
+    let mut m1 = r2_dev(&plat, "trellis_k4_mul1_f16", "trellis_k4_mul1_f16", false);
+    m1.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+    assert!(!has_def(
+        &lower(&g, 0, &at, &m1).unwrap(),
+        up,
         "#define R2_PF_A8 1"
     ));
     // Dense keeps A8 where MXFP8 cannot serve it.

@@ -1,4 +1,4 @@
-//! Int8 activation (A8) path for rotated pmul1x-f16 trellis matmuls.
+//! Int8 activation (A8) path for rotated trellis matmuls.
 
 use tessera_device::Dense;
 use tessera_device::io::{BLOCK, THREADS, cuda_needs, x_accepts};
@@ -15,8 +15,9 @@ pub use fused::{FusedSpec, fused_prep_draft, norm_accepts, norm_input_slots};
 /// Device code that `prefill.cu` includes for `DTR_A8` entries.
 pub const A8_CUH: &str = include_str!("a8.cuh");
 
-/// The pmul1x-f16 codebook index.
+/// The pmul1x-f16 and mul1-f16 codebook indices.
 const PMUL1X_F16: u32 = 3;
+const MUL1_F16: u32 = 5;
 
 /// Words of one int8 tile: 8 rows, 128 inputs.
 const TILE_WORDS: usize = 256;
@@ -52,21 +53,24 @@ a8_knobs! {
 
 /// Prefill entry names by tile rows, `k2` and split.
 macro_rules! pre_names {
-    ($($nt:literal),*) => {[$(pre_names!(@k2 $nt; 3, 4, 5, 6, 8)),*]};
-    (@k2 $nt:literal; $($k2:literal),*) => {[$([
-        concat!("dtr_pre_pmul_i8_k", $k2, "_", $nt),
-        concat!("dtr_pre_pmul_i8_k", $k2, "_", $nt, "s"),
+    ($pfx:literal; $($k2:literal),*) => {[$(pre_names!(@nt $pfx, $k2; 4, 8, 12, 16)),*]};
+    (@nt $pfx:literal, $k2:literal; $($nt:literal),*) => {[$([
+        concat!($pfx, $k2, "_", $nt),
+        concat!($pfx, $k2, "_", $nt, "s"),
     ]),*]};
 }
 
 /// The int8 prefill entry for `nt` tile rows.
-pub fn pre_entry(nt: usize, k2: u32, split: bool) -> &'static str {
-    const NAMES: [[[&str; 2]; 5]; 4] = pre_names!(4, 8, 12, 16);
-    let ki = [3, 4, 5, 6, 8]
-        .iter()
-        .position(|&v| v == k2)
-        .expect("A8 width");
-    NAMES[nt / 4 - 1][ki][usize::from(split)]
+pub fn pre_entry(nt: usize, book: u32, k2: u32, split: bool) -> &'static str {
+    const PMUL: [[[&str; 2]; 4]; 5] = pre_names!("dtr_pre_pmul_i8_k"; 3, 4, 5, 6, 8);
+    const MUL1: [[[&str; 2]; 4]; 5] = pre_names!("dtr_pre_m1f_i8_k"; 4, 6, 8, 10, 12);
+    let (table, widths): (&[[[&str; 2]; 4]; 5], &[u32; 5]) = match book {
+        PMUL1X_F16 => (&PMUL, &[3, 4, 5, 6, 8]),
+        MUL1_F16 => (&MUL1, &[4, 6, 8, 10, 12]),
+        _ => panic!("unsupported A8 book {book}"),
+    };
+    let ki = widths.iter().position(|&v| v == k2).expect("A8 width");
+    table[ki][nt / 4 - 1][usize::from(split)]
 }
 
 /// A8 mode of a dense prefill site, 0 under MXFP8.
@@ -89,7 +93,7 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
         d.turned() && !d.pre_rotated && !mx8_tile,
         tree.compute_at(mm) == Compute::Bf16,
     ];
-    mode(on, &tree.chip, [d.k2, d.book], ok, d.k)
+    mode_for(on, &tree.chip, [d.k2, d.book], ok, d.k, true)
 }
 
 /// Largest `k / 128` handled in one register-buffered token-scale pass.
@@ -137,17 +141,23 @@ pub fn prep_or(
     Draft::new(prep, reads, xpre_len(m, k, mode, single))
 }
 
-/// A8 mode: 0 off, 1 token scales, 2 block scales.
-pub fn mode(
+/// A8 mode (pmul1x-f16): 0 off, 1 token, 2 block.
+pub fn mode(on: [usize; 2], chip: &str, form: [u32; 2], ok: [bool; 2], k: usize) -> u32 {
+    mode_for(on, chip, form, ok, k, false)
+}
+
+fn mode_for(
     [on, block]: [usize; 2],
     chip: &str,
     [k2, book]: [u32; 2],
     [turned, bf16]: [bool; 2],
     k: usize,
+    allow_mul1: bool,
 ) -> u32 {
     // Token scales hold one int32 sum over all of `k`.
     let fits = block != 0 || k.saturating_mul(MAX_PRODUCT) <= i32::MAX as usize;
-    let form = book == PMUL1X_F16 && matches!(k2, 3 | 4 | 5 | 6 | 8);
+    let form = (book == PMUL1X_F16 && matches!(k2, 3 | 4 | 5 | 6 | 8))
+        || (allow_mul1 && book == MUL1_F16 && matches!(k2, 4 | 6 | 8 | 10 | 12));
     if on == 0 || !turned || !bf16 || !form || !int8_mma(chip) || !fits {
         return 0;
     }

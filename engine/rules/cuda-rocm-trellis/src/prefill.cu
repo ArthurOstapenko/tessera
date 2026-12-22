@@ -238,7 +238,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
     float acc[NT][4];
     if constexpr (DTR_A8 != 0) {
         u64 a8_slot = u64((m + 63u) >> 6u) * (u64(blk_total) * 2048u + (DTR_A8 == 1 ? 64u : 64u * blk_total));
-        a8::dense<K2, NT, DTR_A8 == 1>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm, acc, xpre_f + u64(xslot) * a8_slot, m, blk_total, r0, ib0);
+        a8::dense<K2, NT, DTR_A8 == 1, BOOK>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm, acc, xpre_f + u64(xslot) * a8_slot, m, blk_total, r0, ib0);
     }
     else {
         constexpr bool FOLD_RBLK = (NT >= 8u && NT % 8u == 0u);
@@ -412,7 +412,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #elif PRE_ONLY_NT == 12
 #define DTR_PK2_BLK DTR_GEN12_BLK
 #elif PRE_ONLY_NT == 8
-#if defined(DTR_GEN8_DEFAULT) && !DTR_MX8 && DTR_PK2_W > 2048u && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(DTR_GEN8_DEFAULT) && !DTR_MX8 && !DTR_A8 && DTR_PK2_W > 2048u && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define DTR_PK2_BLK 3
 #elif defined(DTR_GEN8_DEFAULT) && DTR_PMCGX_PRE
 #define DTR_PK2_BLK 4
@@ -458,6 +458,7 @@ DTR_PK2_DEF(DTR_PGEN_NAME(PRE_ONLY_NT, PRE_ONLY_K2, PRE_ONLY_BOOK), PRE_ONLY_K2,
 #define DTR_PK2_N(P, NT) DTR_PK2_N2(P, NT)
 #define DTR_PK2_T(P, K2, BOOK) DTR_PK2_DEF(DTR_PK2_N(P, PRE_ONLY_NT), K2, BOOK, PRE_ONLY_NT, DTR_PK2_BLK)
 #define DTR_PMUL_N(K2) DTR_PMUL_N2(K2)
+#define DTR_M1F_N(K2) DTR_M1F_N2(K2)
 #if PRE_ONLY_BOOK == 3
 DTR_PK2_T(DTR_PMUL_N(PRE_ONLY_K2), PRE_ONLY_K2, trellis::BOOK_PMUL1X_F16)
 #elif PRE_ONLY_BOOK == 4 && PRE_ONLY_K2 == 3
@@ -465,7 +466,7 @@ DTR_PK2_T(dtr_pre_pmul1x_k3, 3u, trellis::BOOK_PMUL1X)
 #elif PRE_ONLY_BOOK == 4
 DTR_PK2_T(dtr_pre_pmul1x_k5, 5u, trellis::BOOK_PMUL1X)
 #elif PRE_ONLY_BOOK == 5
-DTR_PK2_T(dtr_pre_m1f, PRE_ONLY_K2, trellis::BOOK_MUL1_F16)
+DTR_PK2_T(DTR_M1F_N(PRE_ONLY_K2), PRE_ONLY_K2, trellis::BOOK_MUL1_F16)
 #elif PRE_ONLY_K2 == 3
 DTR_PK2_T(dtr_pre_pmcgx_k3, 3u, trellis::BOOK_PMCGX)
 #else

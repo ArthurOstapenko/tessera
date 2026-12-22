@@ -1,7 +1,7 @@
 //! A8 prefill parity against a host int8 reference.
 
 use tessera_cuda_rocm_trellis as _;
-use tessera_cuda_trellis_a8::{quantize, weight_code};
+use tessera_cuda_trellis_a8::{mode, quantize, weight_code};
 use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_interp::Tensor;
@@ -65,28 +65,34 @@ fn a8_turned_parity() {
         return;
     };
     let mut rng = Noise(0xA8A8);
-    for (fname, k, block, m, tile) in [
-        ("k3", K, 0, 37, 128),
-        ("k2p5", K, 1, 130, 128),
-        ("k4", K, 0, 200, 128),
-        ("k4", K, 0, 200, 96),
-        ("k4", 1024, 0, 129, 128),
-        ("k4", 2048, 0, 73, 128),
-        ("k4", 2048, 1, 73, 96),
-        ("k4", 3072, 0, 65, 128),
+    let (p, u) = (Codebook::Pmul1xF16, Codebook::Mul1F16);
+    for (fname, book, k, block, m, tile) in [
+        ("trellis_k3_pmul1x_f16", p, K, 0, 37, 128),
+        ("trellis_k2p5_pmul1x_f16", p, K, 1, 130, 128),
+        ("trellis_k4_pmul1x_f16", p, K, 0, 200, 128),
+        ("trellis_k4_pmul1x_f16", p, K, 0, 200, 96),
+        ("trellis_k4_pmul1x_f16", p, 1024, 0, 129, 128),
+        ("trellis_k4_pmul1x_f16", p, 2048, 0, 73, 128),
+        ("trellis_k4_pmul1x_f16", p, 2048, 1, 73, 96),
+        ("trellis_k4_pmul1x_f16", p, 3072, 0, 65, 128),
+        ("trellis_k2_mul1_f16", u, K, 0, 37, 128),
+        ("trellis_k3_mul1_f16", u, K, 1, 130, 128),
+        ("trellis_k4_mul1_f16", u, K, 0, 200, 128),
+        ("trellis_k4_mul1_f16", u, 2048, 1, 73, 96),
+        ("trellis_k5_mul1_f16", u, K, 0, 65, 128),
+        ("trellis_k6_mul1_f16", u, K, 1, 65, 96),
     ] {
         let g = if k == K {
             turned(&[Dim::bounded(Rows, 256)])
         } else {
             turned_k(k)
         };
-        let fname = format!("trellis_{fname}_pmul1x_f16");
-        let k2 = parse_form_half(&fname).unwrap().0;
-        let bytes = pack_form([1, k, 128], &fname, None, INPUT_SIDE, &mut rng);
-        let form = form_for_half(k2, Codebook::Pmul1xF16).unwrap();
+        let k2 = parse_form_half(fname).unwrap().0;
+        let bytes = pack_form([1, k, 128], fname, None, INPUT_SIDE, &mut rng);
+        let form = form_for_half(k2, book).unwrap();
         let w = form.unpack_all(&bytes);
         let [suh, svh, x] = [vec![k], vec![128], vec![m, k]].map(|s| fill_f32(s, 1.0, &mut rng));
-        let mut dev = pinned(&live, Compute::Bf16, &fname);
+        let mut dev = pinned(&live, Compute::Bf16, fname);
         dev.pins.act_dtypes.dense = ActDtype::Int8;
         for kv in [
             &format!("prefill_tile={tile}"),
@@ -96,7 +102,7 @@ fn a8_turned_parity() {
         }
         let mut runner = tessera_run::open(low(&g, m as u64, &dev), &target).unwrap();
         runner.load_weight(0, &Weight::Floats(suh.clone())).unwrap();
-        let load = named(&fname).unwrap();
+        let load = named(fname).unwrap();
         runner.load_weight(1, &Weight::Packed(load, bytes)).unwrap();
         runner.load_weight(2, &Weight::Floats(svh.clone())).unwrap();
         let got = first_out(&mut *runner, std::slice::from_ref(&x));
@@ -111,4 +117,13 @@ fn a8_turned_parity() {
             "{fname} k={k} b={block}: {off} {cos}"
         );
     }
+}
+
+/// Shared `mode()` stays pmul1x-f16 only so non-dense callers stay safe.
+#[test]
+fn mode_rejects_mul1() {
+    for k2 in [4, 6, 8, 10, 12] {
+        assert_eq!(mode([1, 1], "sm_120a", [k2, 5], [true, true], 4096), 0);
+    }
+    assert_eq!(mode([1, 1], "sm_120a", [8, 3], [true, true], 4096), 2);
 }

@@ -471,8 +471,8 @@ macro_rules! pre_k2_entry {
     ($nt:literal, $t:expr) => {{
         let s = $t.ks > 1;
         match ($t.book, $t.bits) {
+            (3 | 5, k2) if $t.a8 != 0 => tessera_cuda_trellis_a8::pre_entry($nt, $t.book, k2, s),
             (5, _) => pre_k2_entry!(@pair "dtr_pre_m1f_", $nt, s),
-            (3, k2) if $t.a8 != 0 => tessera_cuda_trellis_a8::pre_entry($nt, k2, s),
             (3, 3) => pre_k2_entry!(@pair "dtr_pre_pmul_k3_", $nt, s),
             (3, 4) => pre_k2_entry!(@pair "dtr_pre_pmul_k4_", $nt, s),
             (3, 5) => pre_k2_entry!(@pair "dtr_pre_pmul_k5_", $nt, s),
