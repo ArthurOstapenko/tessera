@@ -1,7 +1,7 @@
 use crate::norm::RowBase;
 use crate::norm::add_rms_norm::AddLaneNorm;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Limits, Platform};
+use tessera_lower::{Device, Platform};
 
 #[test]
 fn sum_form_key_order() {
@@ -32,16 +32,7 @@ fn sum_form_key_order() {
         sum_form: BF16_FORM,
         ..base
     };
-    let dev = || {
-        Device::default().on(Platform {
-            name: "NVIDIA GB10".into(),
-            backend: "cuda".into(),
-            units: 48,
-            bandwidth: 273e9,
-            limits: Limits::assumed(),
-            ..Default::default()
-        })
-    };
+    let dev = || Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
     let n = base.base.rows * base.base.width;
     let (x, y) = (dev().seconds(&base, n), dev().seconds(&b, n));
     let (ab, ba) = (dev(), dev());

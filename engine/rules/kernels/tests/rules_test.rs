@@ -22,6 +22,9 @@ use tessera_testkit::graphs::{self, floats, ids};
 use tessera_testkit::{Noise, fill, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Model, Norm, Pairs, Role, Vector, Weights, declare};
 
+mod common;
+use common::{guessed, parity, unary};
+
 const SIZES: [(DimName, u64); 3] = [(Seqs, 2), (Rows, 3), (Context, 5)];
 
 /// The bounds every shared graph here is built with.
@@ -76,24 +79,23 @@ fn ours() -> Vec<&'static tessera_lower::Rule> {
         .collect()
 }
 
-/// Residual add, center, RMS norm and bias.
-fn layer_norm_graph(d: &[Dim], width: u64) -> Graph {
-    let mut dims = d.to_vec();
-    dims.push(Dim::fixed(Hidden, width));
-    let m = Model::new(dims);
+/// Residual add, center, RMS norm, bias. `join` adds the sum.
+fn add_ln(lead: &[Dim], width: u64, port: tessera_trace::Port, join: bool) -> Graph {
+    let m = Model::new([lead, &[Dim::fixed(Hidden, width)]].concat());
     let lw: LnW = declare(&m);
-    let [a, b] = m.entry(
-        EntryKind::Forward,
-        [floats([Seqs, Rows, Hidden]), floats([Seqs, Rows, Hidden])],
-    );
+    let [a, b] = m.entry(EntryKind::Forward, [port.clone(), port]);
     let sum = a.add(&b);
     let ln = sum.center().rms_norm(&lw.w, 1e-6).add_vector(&lw.b);
-    m.finish([(Role::Logits, &ln.add(&sum))])
+    match join {
+        true => m.finish([(Role::Logits, &ln.add(&sum))]),
+        false => m.finish([(Role::Logits, &ln), (Role::Logits, &sum)]),
+    }
 }
 
 /// Every rule's launches under `settings`. Returns the rules used.
 fn rules_match(settings: &Settings) -> Vec<&'static str> {
     let d = dims();
+    let ln = |w| add_ln(&d, w, floats([Seqs, Rows, Hidden]), true);
     // Rows of 600: more entries than threads for the argmax.
     let graphs = [
         graphs::rows(&d, 32),
@@ -111,8 +113,8 @@ fn rules_match(settings: &Settings) -> Vec<&'static str> {
         graphs::pair_rms(&d, 32),
         graphs::pair_rms(&d, 600),
         clipped(),
-        layer_norm_graph(&d, 32),
-        layer_norm_graph(&d, 1024),
+        ln(32),
+        ln(1024),
     ];
     let ours = ours();
     let mut used: Vec<&str> = Vec::new();
@@ -209,20 +211,13 @@ fn count(plan: &Plan, kernel: &str) -> usize {
 
 #[test]
 fn rotations_share_angles() {
-    let plan = lower(&rotations(), 0, &SIZES, &Device::guess(&host())).unwrap();
-    assert_eq!((count(&plan, "angles"), count(&plan, "rope")), (1, 2));
-}
-
-#[test]
-fn favoring_stays_local() {
-    // Rope has no competing rule, so favoring it changes nothing.
     let g = rotations();
     let plain = lower(&g, 0, &SIZES, &Device::guess(&host())).unwrap();
+    assert_eq!((count(&plain, "angles"), count(&plain, "rope")), (1, 2));
+    // Rope has no competing rule, so favoring it changes nothing.
     let favored = Device::guess(&host()).favoring("rope");
-    assert!(
-        plain == lower(&g, 0, &SIZES, &favored).unwrap(),
-        "a favored rule skewed its readers' choice"
-    );
+    let skewed = plain != lower(&g, 0, &SIZES, &favored).unwrap();
+    assert!(!skewed, "a favored rule skewed its readers' choice");
 }
 
 #[test]
@@ -419,13 +414,10 @@ fn stage_rules() {
 
 #[test]
 fn wide_strided_narrow_forms() {
-    let m = Model::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 16)]);
-    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
-    let sliced = x.act(Act::Silu).slice(1, 4, 8);
-    let g = m.finish([(Role::Logits, &sliced)]);
+    let dims = vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 16)];
+    let g = unary(dims, [Rows, Hidden], |x| x.act(Act::Silu).slice(1, 4, 8));
     let mut noise = Noise(7);
     let inp = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, 4)], &mut noise).unwrap();
-    let want = run(&g, &[], 0, std::slice::from_ref(&inp)).unwrap();
     // Bf16 reads take the x4 copy for each output form.
     for (out, entry) in [
         (F32_FORM, "plan_strided_x4_bf16_f32"),
@@ -436,10 +428,7 @@ fn wide_strided_narrow_forms() {
         let src = rule_step(&plan, "view", None).kernel.source();
         assert_eq!(src.entry(), entry);
         if out.name() == "f32" {
-            for settings in runs() {
-                let diff = testing::gap(plan.clone(), &settings, &[], from_ref(&inp), &want);
-                assert!(diff < 2e-2, "diff={diff:e}");
-            }
+            parity(&g, &[], from_ref(&inp), 2e-2, entry, |_| plan.clone());
         }
     }
 }
@@ -447,10 +436,8 @@ fn wide_strided_narrow_forms() {
 #[test]
 fn tiled_strided_unaligned() {
     let slice_entry = |full: u64, start: u64, width: u64, rows: u64| {
-        let m = Model::new(vec![Dim::bounded(Rows, 16), Dim::fixed(Hidden, full)]);
-        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
-        let y = x.slice(1, start, width);
-        let g = m.finish([(Role::Logits, &y)]);
+        let dims = vec![Dim::bounded(Rows, 16), Dim::fixed(Hidden, full)];
+        let g = unary(dims, [Rows, Hidden], |x| x.slice(1, start, width));
         let plan = lower(&g, 0, &[(Rows, rows)], &Device::default()).unwrap();
         let step = plan.steps.iter().find(|s| s.rule == "view").unwrap();
         let tessera_lower::Source::Made(body) = step.kernel.source() else {
@@ -468,49 +455,37 @@ fn tiled_strided_unaligned() {
         let _ = body.text().render(tessera_codegen::Dialect::Metal);
         body.wgsl().expect("plan_strided_t4 wgsl renders");
         let inp = fill(&g, &g.entries[0].inputs[0].ty, &[(Rows, rows)], &mut noise).unwrap();
-        let want = run(&g, &[], 0, std::slice::from_ref(&inp)).unwrap();
-        for settings in runs() {
-            let diff = testing::gap(plan.clone(), &settings, &[], from_ref(&inp), &want);
-            assert_eq!(diff, 0.0, "start={start} width={width} diff={diff:e}");
-        }
+        let label = format!("start={start} width={width}");
+        parity(&g, &[], from_ref(&inp), 0.0, &label, |_| plan.clone());
     }
 }
 
 #[test]
 fn kernel_launch_knobs() {
     let mut knobs = tessera_lower::Knobs::default();
-    knobs.parse("lane_norm:warps=4").unwrap();
-    knobs.parse("lane_norm:block_rows=64").unwrap();
-    knobs.parse("lane_norm:ahead=2").unwrap();
+    for spec in ["warps=4", "block_rows=64", "ahead=2"] {
+        knobs.parse(&format!("lane_norm:{spec}")).unwrap();
+    }
     knobs.parse("softmax:threads=64").unwrap();
-    let gpu = cuda_gpu("sm_90");
     let wide = graphs::rows(&dims(), 600);
-    let base = lower(&wide, 0, &SIZES, &Device::default().on(gpu.clone())).unwrap();
-    let mut tuned_dev = Device::default().on(gpu.clone());
-    tuned_dev.knobs = knobs.clone();
-    let tuned = lower(&wide, 0, &SIZES, &tuned_dev).unwrap();
-    let norm = |p: &Plan| {
-        p.steps
-            .iter()
-            .find(|s| s.kernel.name().contains("norm"))
-            .unwrap()
-            .clone()
+    let lowered = |knobs: &tessera_lower::Knobs, favor: Option<&str>| {
+        let mut dev = Device::default().on(cuda_gpu("sm_90"));
+        if let Some(rule) = favor {
+            dev = dev.favoring(rule);
+        }
+        dev.knobs = knobs.clone();
+        lower(&wide, 0, &SIZES, &dev).unwrap()
     };
-    assert_ne!(
-        norm(&base).kernel.identity(),
-        norm(&tuned).kernel.identity()
-    );
-    let n = norm(&tuned).launches()[0].shape;
-    assert!(matches!(n, tessera_lower::Shape::Grid { threads: 128, .. }));
-
-    let mut sm_dev = Device::default().on(gpu).favoring("softmax");
-    sm_dev.knobs = knobs;
-    let sm_tuned = lower(&wide, 0, &SIZES, &sm_dev).unwrap();
-    let step = rule_step(&sm_tuned, "softmax", Some("softmax"));
-    assert!(matches!(
-        step.launches()[0].shape,
-        tessera_lower::Shape::Grid { threads: 64, .. }
-    ));
+    let tuned = lowered(&knobs, None);
+    let norm = |p: &Plan| rule_step(p, "lane_norm", None).kernel.identity();
+    assert_ne!(norm(&lowered(&Default::default(), None)), norm(&tuned));
+    let grid = |s: &tessera_lower::Step| match s.launches()[0].shape {
+        tessera_lower::Shape::Grid { threads, .. } => threads,
+        shape => panic!("{shape:?} is not a grid"),
+    };
+    assert_eq!(grid(rule_step(&tuned, "lane_norm", None)), 128);
+    let soft = lowered(&knobs, Some("softmax"));
+    assert_eq!(grid(rule_step(&soft, "softmax", Some("softmax"))), 64);
 }
 
 /// Exact GELU and 2D/3D M-RoPE match the interpreter.
@@ -558,26 +533,18 @@ fn gelu_and_mrope() {
             vec![width as usize],
             (0..width as usize).map(|_| 0.5 + noise.draw()).collect(),
         );
-        let weights = [w_val];
-        let inputs = [x_val, c_val];
-        let want = run(&g, &weights, 0, &inputs).unwrap();
         let want_norm = if width == 128 {
             "norm_rope4"
         } else {
             "norm_rope"
         };
-        for settings in runs() {
-            let device = Device::guess(&settings);
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+        let label = format!("w={width} interleaved={interleaved}");
+        parity(&g, &[w_val], &[x_val, c_val], 1e-4, &label, |settings| {
+            let plan = guessed(&g, &[(Rows, rows as u64)], settings);
             let ns = names(&plan);
             assert!(ns.contains(&want_norm), "expected {want_norm} in {ns:?}");
-            let off = testing::gap(plan, &settings, &weights, &inputs, &want);
-            assert!(
-                off < 1e-4,
-                "w={width} interleaved={interleaved} {:?}: {off:e}",
-                settings.backend
-            );
-        }
+            plan
+        });
     }
 }
 
@@ -619,43 +586,27 @@ fn scaled_norm_rope() {
     for (g, x, rel) in cases {
         let inputs = [x, at_t.clone()];
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let norm = if rel {
-            want[0]
-                .floats()
-                .unwrap()
-                .iter()
-                .map(|v| v.abs())
-                .fold(0.0f32, f32::max)
-                .max(1e-30)
-        } else {
-            1.0
-        };
-        for settings in runs() {
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &Device::guess(&settings)).unwrap();
+        let out = want[0].floats().unwrap();
+        let peak = out.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        let norm = if rel { peak.max(1e-30) } else { 1.0 };
+        parity(&g, &[], &inputs, 1e-4 * norm, "scaled", |settings| {
+            let plan = guessed(&g, &[(Rows, rows as u64)], settings);
             let ns = names(&plan);
             assert!(
                 ns.contains(&"rms_rope4") || ns.contains(&"rms_rope"),
                 "{ns:?}"
             );
             assert!(plan.steps.iter().any(|s| s.kernel.entry().contains("_v2")));
-            let off = testing::gap(plan, &settings, &[], &inputs, &want);
-            assert!(off / norm < 1e-4, "{:?}: {off:e}", settings.backend);
-        }
+            plan
+        });
     }
 }
 
 /// Fused layer norm and wide-row block norm match the interpreter.
 #[test]
 fn fused_layer_norm() {
-    let m = Model::new(vec![Dim::bounded(Rows, 4096), Dim::fixed(Hidden, 1152)]);
-    let lw: LnW = declare(&m);
-    let [a, b] = m.entry(
-        EntryKind::Forward,
-        [floats([Rows, Hidden]), floats([Rows, Hidden])],
-    );
-    let sum = a.add(&b);
-    let ln = sum.center().rms_norm(&lw.w, 1e-6).add_vector(&lw.b);
-    let g = m.finish([(Role::Logits, &ln), (Role::Logits, &sum)]);
+    let lead = [Dim::bounded(Rows, 4096)];
+    let g = add_ln(&lead, 1152, floats([Rows, Hidden]), false);
     let mut noise = Noise(29);
     let rows = 3usize;
     let width = 1152usize;
@@ -666,16 +617,12 @@ fn fused_layer_norm() {
         (0..width).map(|_| 0.5 + noise.draw()).collect(),
     );
     let bias_val = noise.tensor(vec![width]);
-    let weights = [w_val, bias_val];
-    let inputs = [a_val, b_val];
-    let want = run(&g, &weights, 0, &inputs).unwrap();
-    for settings in runs() {
-        let device = Device::guess(&settings);
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+    let (ws, ins) = ([w_val, bias_val], [a_val, b_val]);
+    parity(&g, &ws, &ins, 1e-4, "ln", |settings| {
+        let plan = guessed(&g, &[(Rows, rows as u64)], settings);
         assert_eq!(names(&plan), ["block_add_ln_bsave"]);
-        let off = testing::gap(plan, &settings, &weights, &inputs, &want);
-        assert!(off < 1e-4, "{:?}: {off:e}", settings.backend);
-    }
+        plan
+    });
     // Wide rows above 2048 still stay in single-pass block mode.
     let big = lower(&g, 0, &[(Rows, 4096)], &Device::default().on(cuda_gpu(""))).unwrap();
     assert_eq!(names(&big), ["block_add_ln_bsave"]);
@@ -752,34 +699,21 @@ fn fused_slice_ln() {
         Tensor::f32(vec![72], (0..72).map(|_| 0.5 + noise.draw()).collect()),
     ];
     let inputs = [qkv_v, rot_v, res_v, raw_v];
-    let want = run(&g, &ws, 0, &inputs).unwrap();
-    for settings in runs() {
-        let device = Device::guess(&settings);
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+    parity(&g, &ws, &inputs, 1e-4, "slice ln", |settings| {
+        let plan = guessed(&g, &[(Rows, rows as u64)], settings);
         let ns = names(&plan);
-        assert!(
-            ns.contains(&"slice_rope_x4"),
-            "expected slice_rope_x4 in {ns:?}"
-        );
-        assert!(
-            ns.contains(&"lane_add_ln_bsave"),
-            "expected fused biased ln in {ns:?}"
-        );
-        assert!(ns.contains(&"norm_rope"), "expected norm_rope in {ns:?}");
-        assert!(
-            !ns.iter().any(|n| n.starts_with("strided")),
-            "strided_x4 should be fused in {ns:?}"
-        );
-        let off = testing::gap(plan, &settings, &ws, &inputs, &want);
-        assert!(off < 1e-4, "{:?}: {off:e}", settings.backend);
-    }
+        for want in ["slice_rope_x4", "lane_add_ln_bsave", "norm_rope"] {
+            assert!(ns.contains(&want), "expected {want} in {ns:?}");
+        }
+        assert!(!ns.iter().any(|n| n.starts_with("strided")), "{ns:?}");
+        plan
+    });
 }
 
 /// Rows of `width` floats, clipped to length 1.
 fn clip_rows(width: u64) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 1024), Dim::fixed(HeadDim, width)]);
-    let [x] = m.entry(EntryKind::Forward, [floats([Rows, HeadDim])]);
-    m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))])
+    let dims = vec![Dim::bounded(Rows, 1024), Dim::fixed(HeadDim, width)];
+    unary(dims, [Rows, HeadDim], |x| x.l2_clip(1.0, 1e-3))
 }
 
 /// The host, on an apple9 chip called `name`.
@@ -826,13 +760,13 @@ fn lane_clip_matches() {
         let g = clip_rows(width as u64);
         let want = run(&g, &[], 0, &inputs).unwrap();
         assert!(want[0].floats().unwrap()[..width].iter().all(|v| *v == 0.0));
-        for settings in runs() {
-            let device = Device::guess(&settings).favoring("lane_l2_clip");
+        let label = format!("width {width}");
+        parity(&g, &[], &inputs, 1e-6, &label, |settings| {
+            let device = Device::guess(settings).favoring("lane_l2_clip");
             let plan = lower(&g, 0, &[(Rows, 5)], &device).unwrap();
             assert_eq!(plan.steps[0].rule, "lane_l2_clip");
-            let off = testing::gap(plan, &settings, &[], &inputs, &want);
-            assert!(off < 1e-6, "width {width} is off by {off:e}");
-        }
+            plan
+        });
     }
 }
 

@@ -4,14 +4,15 @@ use tessera_kernels as _;
 
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, TensorType};
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Site, lower};
-use tessera_rule_cases::testing::{cuda_gpu, gap};
-use tessera_run_device::testing::runs;
+use tessera_rule_cases::testing::cuda_gpu;
 use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Norm, Port, Role, Weights, declare};
+
+mod common;
 
 #[derive(Weights)]
 struct NormWeight {
@@ -59,23 +60,12 @@ fn assert_parity(
 ) {
     let sizes = [(Rows, rows)];
     let mut noise = Noise(42);
-    let weights: Vec<Tensor> = g
-        .weights
-        .iter()
-        .map(|w| fill(g, &w.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let inputs: Vec<Tensor> = g.entries[0]
-        .inputs
-        .iter()
-        .map(|p| fill(g, &p.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let want = run(g, &weights, 0, &inputs).unwrap();
+    let fill_w = |w: &tessera_graph::Weight| fill(g, &w.ty, &sizes, &mut noise).unwrap();
+    let weights: Vec<Tensor> = g.weights.iter().map(fill_w).collect();
+    let inputs = common::inputs(g, &sizes, &mut noise);
     let plan = lower(g, 0, &sizes, device).unwrap();
     check_plan(&plan);
-    for settings in runs() {
-        let diff = gap(plan.clone(), &settings, &weights, &inputs, &want);
-        assert!(diff < tol, "off by {diff:e} (tol {tol:e})");
-    }
+    common::parity(g, &weights, &inputs, tol, "", |_| plan.clone());
 }
 
 /// Parity of one `kernel` step with `also` extra outputs.

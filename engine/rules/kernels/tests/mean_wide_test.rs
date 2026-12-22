@@ -4,14 +4,16 @@ use tessera_kernels as _;
 
 use tessera_graph::Dim;
 use tessera_graph::DimName::{Heads, Hidden, Rows};
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
-use tessera_rule_cases::testing::{gap, names};
-use tessera_run_device::testing::runs;
+use tessera_rule_cases::testing::names;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{floats, ids};
 use tessera_trace::{Act, EntryKind, Model, Role};
+
+mod common;
+use common::{guessed, parity, unary};
 
 #[test]
 fn mean_mix_wide_match() {
@@ -54,29 +56,24 @@ fn mean_mix_wide_match() {
                         vec![noise.tensor(vec![rows, count, inner])],
                     )
                 };
-                let want = run(&g, &[], 0, &inputs).unwrap();
                 let pins = if narrow {
                     Pins::default().activations(form)
                 } else {
                     Pins::default()
                 };
                 let tol = if narrow { 5e-2 } else { 1e-4 };
-                for settings in runs() {
-                    let device = Device::guess(&settings).pinned(pins.clone());
+                let expect = if weighted { "mix" } else { "mean" };
+                let label = format!("{expect} r={rows} c={count} i={inner} {}", form.name());
+                parity(&g, &[], &inputs, tol, &label, |settings| {
+                    let device = Device::guess(settings).pinned(pins.clone());
                     let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
                     let names = names(&plan);
-                    let expect = if weighted { "mix" } else { "mean" };
                     assert!(names.contains(&expect), "{names:?}");
                     if form.name() == "bf16" {
                         assert!(!names.contains(&"widen"), "unexpected widen: {names:?}");
                     }
-                    let diff = gap(plan, &settings, &[], &inputs, &want);
-                    assert!(
-                        diff < tol,
-                        "{expect} r={rows} c={count} i={inner} {}: diff={diff:e}",
-                        form.name()
-                    );
-                }
+                    plan
+                });
             }
         }
     }
@@ -114,15 +111,13 @@ fn mix_join_expand() {
     ];
     // Each run picks `kernel` and matches the interpreter.
     let check = |g: &tessera_graph::Graph, inputs: &[Tensor], kernel: &str| {
-        let want = run(g, &[], 0, inputs).unwrap();
-        for settings in runs() {
-            let plan = lower(g, 0, &[(Rows, rows as u64)], &Device::guess(&settings)).unwrap();
+        parity(g, &[], inputs, 1e-4, kernel, |settings| {
+            let plan = guessed(g, &[(Rows, rows as u64)], settings);
             let names = names(&plan);
             assert!(names.contains(&kernel), "{names:?}");
             assert!(!names.contains(&"strided"), "expected zero-copy: {names:?}");
-            let diff = gap(plan, &settings, &[], inputs, &want);
-            assert!(diff < 1e-4, "{kernel} diff={diff:e}");
-        }
+            plan
+        });
     };
     check(&g, &inputs, "mix_join");
 
@@ -165,9 +160,8 @@ fn clip_lane_threshold() {
     let mut dev = Device::guess(&settings).favoring("lane_l2_clip");
     dev.knobs.parse("l2_clip:lane_min=8,rows=3..4").unwrap();
     for (rows, width, lane) in [(3, 8, true), (2, 8, false), (3, 10, false), (3, 4, false)] {
-        let m = Model::new(vec![Dim::bounded(Rows, 4), Dim::fixed(Hidden, width)]);
-        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
-        let g = m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))]);
+        let dims = vec![Dim::bounded(Rows, 4), Dim::fixed(Hidden, width)];
+        let g = unary(dims, [Rows, Hidden], |x| x.l2_clip(1.0, 1e-3));
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         assert_eq!(plan.steps[0].rule == "lane_l2_clip", lane);
     }
@@ -226,24 +220,19 @@ fn l2_clip_fused() {
             }
             (false, true) => unreachable!(),
         };
-        let want = run(&g, &[], 0, &inputs).unwrap();
         let expect = if width == 16 {
             "vec16_l2_clip"
         } else {
             "lane_l2_clip"
         };
-        for settings in runs() {
-            let dev = Device::guess(&settings);
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        let label = format!("r={rows} h={heads} w={width} s={with_scale} l={with_log}");
+        parity(&g, &[], &inputs, 1e-4, &label, |settings| {
+            let plan = guessed(&g, &[(Rows, rows as u64)], settings);
             if settings.gpu().is_some() {
                 let names = names(&plan);
                 assert!(names.contains(&expect), "w={width} got {names:?}");
             }
-            let diff = gap(plan, &settings, &[], &inputs, &want);
-            assert!(
-                diff < 1e-4,
-                "r={rows} h={heads} w={width} s={with_scale} l={with_log}: {diff:e}"
-            );
-        }
+            plan
+        });
     }
 }

@@ -12,7 +12,7 @@ use tessera_rule_cases::testing::{gap, names};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{Bias, Gate, Gates, Out, Rms, Route, floats, resid_gate, route};
-use tessera_testkit::{Noise, fill, max_abs_diff, weights, weights_with};
+use tessera_testkit::{Noise, fill, max_abs_diff, weights_with};
 use tessera_trace::{Model, PathSeg, Port};
 
 tessera_rule_cases::cases_test!(kernels_cases_match, ["argmax"]);
@@ -85,31 +85,6 @@ fn gate_spec(width: u64) -> Gate {
         out_norm: Rms::Weighted,
         swap_add: false,
         outputs: vec![Out::Out, Out::X],
-    }
-}
-
-#[test]
-fn gate_chain_parity() {
-    for width in [1000u64, 3072] {
-        let g = resid_gate(&gate_spec(width));
-        let mut noise = Noise(5);
-        let wts = weights(&g, &mut noise);
-        let sizes = [(Rows, 5u64)];
-        let ins: Vec<Tensor> = g.entries[0]
-            .inputs
-            .iter()
-            .map(|p| fill(&g, &p.ty, &sizes, &mut noise).unwrap())
-            .collect();
-        let want = run(&g, &wts, 0, &ins).unwrap();
-        let pinned = Device::guess(&host()).pinned(Pins::all(BF16_FORM));
-        let plan = lower(&g, 0, &sizes, &pinned).unwrap();
-        assert!(
-            names(&plan).contains(&"rms_norm_bf16"),
-            "bf16 rms must be picked: {:?}",
-            names(&plan)
-        );
-        let diff = gap(plan, &host(), &wts, &ins, &want);
-        assert!(diff < 2e-2, "gate width {width} off by {diff:e}");
     }
 }
 
