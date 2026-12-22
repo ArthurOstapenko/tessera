@@ -3,7 +3,7 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::Graph;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
-use tessera_lower::{Device, Pins, Plan, Platform, Source, Weight, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Source, Weight, lower};
 use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_sized};
 use tessera_rule_cases::testing::{run_step, tuned};
 use tessera_rules as _;
@@ -26,6 +26,7 @@ fn moe_graph(fused: bool, out_n: usize, max_rows: u64) -> Graph {
 fn picked_dev(platform: Platform, [w, a, o]: Forms, specs: &[&str]) -> Device {
     let d = Device::default()
         .on(platform)
+        .with_compute(Compute::Bf16)
         .pinned(Pins::all(w).activations(a).outputs(o));
     tuned(&d.favoring("picked_bf16"), specs)
 }

@@ -2,7 +2,7 @@ use super::{cuda_source, propose_picked_bf16, round_bf16, sort_cpu, syrk_tiles_c
 use tessera_graph::DimName::Rows;
 use tessera_graph::Graph;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Backend, Device, Kernel, Pins, Tree, Wants};
+use tessera_lower::{Backend, Compute, Device, Kernel, Pins, Tree, Wants};
 use tessera_rule_cases::testing::fixed_src;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::picked_ffn;
@@ -14,6 +14,8 @@ fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, specs: &[&str]) -> Tree<
     for s in specs {
         tree.knobs.parse(s).unwrap();
     }
+    // The tiles stage f32 x as bf16.
+    tree.compute = Compute::Bf16;
     tree
 }
 /// The CUDA text of `k`.

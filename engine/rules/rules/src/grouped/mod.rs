@@ -555,6 +555,10 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
         return None;
     }
     let x_f32 = x_form.name() == "f32";
+    // The tiles stage f32 x as bf16.
+    if x_f32 && tree.compute_at(mat) != Compute::Bf16 {
+        return None;
+    }
     let &[count, n, k] = tree.node(w).shape.as_slice() else {
         return None;
     };
