@@ -81,14 +81,13 @@ fn responses_tools_and_stream() {
         {"type": "function_call", "call_id": "c1", "name": "save", "arguments": "{\"a\":1}"},
         {"type": "function_call_output", "call_id": "c1", "output": "ok"}
     ]);
-    let msgs = to_messages(None, history.as_array().unwrap()).unwrap();
+    let (msgs, imgs) = to_messages(None, history.as_array().unwrap()).unwrap();
     let got = (
         msgs.len(),
         msgs[0].role.as_str(),
         msgs[1].reasoning.as_deref(),
-        msgs[2].role.as_str(),
     );
-    assert_eq!(got, (3, "system", Some("plan"), "tool"));
+    assert!(imgs.is_empty() && got == (3, "system", Some("plan")) && msgs[2].role == "tool");
     let pieces = [
         "<think>plan</think>",
         "<tool_call>save\n<arg_key>body</arg_key><arg_value>",
@@ -303,4 +302,32 @@ fn responses_unclosed_thinking() {
         (r["output"][0]["content"][0]["text"].as_str(), rtok(r)),
         (Some("Direct answer."), Some(2))
     );
+}
+#[test]
+fn responses_input_image() {
+    let url = "data:image/png;base64,AQID";
+    let img = json!({"type": "input_image", "image_url": url, "detail": "high"});
+    let u = json!({"role": "user", "content": [img, {"type": "input_text", "text": "see"}]});
+    let mut g = MockGenerator::saying(&["Red."]);
+    g.vision_model = Some("glm53v");
+    let (mock, db): (_, Arc<dyn ResponseStore>) = (Arc::new(g), Arc::new(MemoryStore::default()));
+    let (slot, cslot) = (loaded_glm53(&mock), chat_slot(mock.clone(), None));
+    let post = |s: &Slot, b| send_json((s, &db), "POST", "/v1/responses", Some(b));
+    let imgs = || mock.images.lock().unwrap().clone();
+    let req = json!({"model": "m", "input": [u]});
+    let (st, f) = post(&slot, req.clone());
+    assert!(st == 200 && f["output"][0]["content"][0]["text"] == "Red." && imgs() == [[1, 2, 3]]);
+    let p = MockTokens.decode(&mock.prompt.lock().unwrap());
+    let prev = json!({"model": "m", "previous_response_id": f["id"], "input": "again"});
+    assert!(p.contains("<|image|>") && post(&slot, prev).0 == 200 && imgs() == [[1, 2, 3]]);
+    let sreq = json!({"model": "m", "input": [u], "stream": true, "reasoning": {"effort": "none"}});
+    let (ss, sse) = send((&slot, &db), "POST", "/v1/responses", Some(sreq));
+    let plain = chat_slot(Arc::new(MockGenerator::default()), None);
+    assert!(ss == 200 && sse.contains("response.output_text.delta") && post(&plain, req).0 == 400);
+    let fi = json!({"model": "m", "input": [u, {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_image", "image_url": "data:image/png;base64,BAUG"}]}]});
+    assert!(post(&cslot, fi).0 == 200 && imgs() == [[1, 2, 3], [4, 5, 6]]);
+    let bad = json!([{"role": "user", "content": [{"type": "input_image"}]}, {"role": "user", "content": [{"type": "input_image", "image_url": url, "detail": 1}]}, {"role": "user", "content": [{"type": "input_image", "image_url": "https://a/b.png"}]}, {"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,!!!"}]}, {"type": "reasoning", "content": [img]}]);
+    for item in bad.as_array().unwrap() {
+        assert_eq!(post(&slot, json!({"model": "m", "input": [item]})).0, 400);
+    }
 }

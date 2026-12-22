@@ -209,14 +209,8 @@ fn start(
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
-    let (prompt, visual) = if images.is_empty() {
-        (prompt, None)
-    } else {
-        let (expanded, vis) = generator
-            .prepare_visual(prompt, &images)
-            .map_err(|e| bad(e.to_string(), "messages"))?;
-        (expanded, Some(vis))
-    };
+    let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
+        .map_err(|e| bad(e.to_string(), "messages"))?;
     let logprobs = parse_logprobs(kind, common.logprobs.as_ref(), common.top_logprobs)?;
     let echo = echo.map(|mut e| {
         if e.text.is_some() {
