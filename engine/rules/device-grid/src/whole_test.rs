@@ -255,10 +255,6 @@ fn plans_collective_lanes() {
     let planned = plan(&kernel, layout, 2, 1).unwrap();
     let got: Vec<(Op, u32)> = planned.lanes.iter().map(|l| (l.op, l.elem)).collect();
     assert_eq!(got, [(Op::Sum, F32), (Op::Sum, BF16)]);
-    let sums = crate::sums::plan(4);
-    let lanes: Vec<(Op, u32)> = sums.lanes.iter().map(|l| (l.op, l.elem)).collect();
-    assert_eq!(lanes, [(Op::Sum, BF16), (Op::Gather, F32), (Op::Sum, F32)]);
-    assert_eq!(sums.pools[0].send_bytes as usize, crate::sums::RELAY);
 }
 
 fn sample_bufs() -> TableBufs {
@@ -293,12 +289,4 @@ fn caches_refill_records() {
     let mut updated = sample_bufs();
     updated.synth[1] = 2;
     assert!(!cache.needs_refill(&updated));
-}
-
-#[test]
-fn sum_kernel_flattens() {
-    let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    let sum = tessera_device::flatten("sum.cu", include_str!("sum.cu"), &|_| None, &options);
-    let text = sum.unwrap().text;
-    assert!(text.contains("stage_bf16") && text.contains("cvt.rn.bf16x2.f32"));
 }

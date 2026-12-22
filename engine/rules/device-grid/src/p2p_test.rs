@@ -91,8 +91,6 @@ fn collective_chip_scoping() {
     let mut knobs = Knobs::default();
     // Rank-local launch knobs may vary by chip.
     for spec in [
-        "grid_sum:threads=256,chip=sm_121",
-        "grid_sum:share=4,chip=sm_121",
         "p2p_sum:threads=128,chip=sm_121",
         "p2p_sum:grid=8,chip=sm_121",
         "p2p_sum:collect_grid=48,chip=sm_121",
@@ -112,13 +110,6 @@ fn collective_chip_scoping() {
     ] {
         knobs.parse(spec).unwrap();
     }
-
-    let hit_k = crate::chip_knobs(&knobs, "sm_121");
-    let miss_k = crate::chip_knobs(&knobs, "sm_120");
-    let hit_grid = crate::sums::Tune::of(&hit_k);
-    let miss_grid = crate::sums::Tune::of(&miss_k);
-    assert_eq!((hit_grid.threads(), hit_grid.share()), (256, 4));
-    assert_eq!((miss_grid.threads(), miss_grid.share()), (512, 64));
 
     let (p2p_a, p2p_b) = (
         p2p_resolve_knobs(&knobs, "sm_121"),

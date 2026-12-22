@@ -32,6 +32,7 @@ tessera-interp = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-models = { workspace = true }
+tessera-p2p-ce = { workspace = true }
 tessera-recipe = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }

@@ -3366,6 +3366,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-models",
+ "tessera-p2p-ce",
  "tessera-registry",
  "tessera-rules",
  "tessera-run",
@@ -4165,8 +4166,11 @@ name = "tessera-p2p-ce"
 version = "0.1.0"
 dependencies = [
  "tessera-device",
+ "tessera-engine-comm",
  "tessera-gpukit",
+ "tessera-lower",
  "tessera-mem",
+ "tessera-run",
 ]
 
 [[package]]
@@ -4286,6 +4290,7 @@ dependencies = [
  "tessera-interp",
  "tessera-lower",
  "tessera-models",
+ "tessera-p2p-ce",
  "tessera-recipe",
  "tessera-rules",
  "tessera-run",

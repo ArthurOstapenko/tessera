@@ -169,13 +169,7 @@ pub fn resident(
     fabric: &Fabric,
     settings: &Settings,
 ) -> Result<Box<dyn Grid>, Box<dyn std::error::Error>> {
-    let link = link(
-        met,
-        fabric,
-        settings,
-        (whole::regions, whole::RELAY),
-        "steps",
-    )?;
+    let link = link(met, fabric, settings, (sums::regions, sums::RELAY), "steps")?;
     Ok(whole::open(settings.gpu(), link, 1)?)
 }
 
