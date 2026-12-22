@@ -15,6 +15,7 @@ use tessera_run::{AddNorm, HcPostSum, Sum};
 mod fused;
 #[cfg(test)]
 mod fused_test;
+mod schedule;
 
 pub use fused::sum_plan;
 use fused::{FUSED_MAX_WIDTH, P2pKnobs, Peers};
@@ -24,6 +25,8 @@ pub(crate) use fused::{
     intel_source, lean_sched, lean_sum_on, p2p_fast_on, p2p_fast_sync_on, resident_payload,
     resident_ranges, resolve_knobs, source,
 };
+pub use schedule::Schedule;
+pub(crate) use schedule::pick;
 
 const ENTRY: &str = "tessera_p2p_sum";
 const MOVE_ENTRY: &str = "tessera_p2p_move_fwd";
@@ -137,74 +140,6 @@ pub(crate) fn spin_limit(intel: bool, ticks: f64, spins: u64) -> u64 {
     } else {
         (TIMEOUT.as_secs_f64() * ticks) as u64
     }
-}
-
-/// Schedule choice for P2P transfers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Schedule {
-    /// Fan-out, butterfly, or halving-doubling by payload size.
-    #[default]
-    Auto,
-    /// Every rank writes all peers at once.
-    Fanout,
-    /// One peer per round: XOR for power-of-two ranks, shift otherwise.
-    Rounds,
-    /// Recursive doubling for power-of-two ranks, rounds otherwise.
-    Butterfly,
-    /// Reduce-scatter and all-gather for three or more ranks, fan-out otherwise.
-    Scatter,
-}
-
-/// Picks `(sched_code, grid_blocks)` from payload and wire bytes.
-pub(crate) const fn pick(
-    bytes: usize,
-    scatter_bytes: usize,
-    ranks: u32,
-    schedule: Schedule,
-    cross: [usize; 2],
-) -> (u32, u32) {
-    let large = bytes >= cross[0];
-    let huge = scatter_bytes >= cross[1];
-    let pow2 = ranks.is_power_of_two();
-    let sched = match schedule {
-        Schedule::Fanout => 0,
-        Schedule::Rounds => {
-            if ranks > 2 {
-                1
-            } else {
-                0
-            }
-        }
-        Schedule::Butterfly => {
-            if ranks >= 4 && pow2 {
-                2
-            } else if ranks > 2 {
-                1
-            } else {
-                0
-            }
-        }
-        Schedule::Scatter => {
-            if ranks >= 3 {
-                3
-            } else {
-                0
-            }
-        }
-        Schedule::Auto => {
-            if ranks >= 3 && (huge || (!pow2 && scatter_bytes >= cross[1] / 4)) {
-                3
-            } else if large && ranks >= 4 && pow2 {
-                2
-            } else if large && ranks > 2 {
-                1
-            } else {
-                0
-            }
-        }
-    };
-    let grid = if large { LARGE_GRID } else { 1 };
-    (sched, grid)
 }
 
 /// Direct P2P all-reduce over CUDA or HIP IPC.

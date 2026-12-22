@@ -1,4 +1,4 @@
-use super::moe_decode::{
+use super::moe_decode_pick::{
     DecodeMoeTune, dec_pick, decode_slots, eff_split_k, pick_split_k, push_dec_prune,
 };
 use super::moe_prefill::{PrefillMoeTune, pf_pick_for, push_pf_prune};

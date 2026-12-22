@@ -1,8 +1,8 @@
 use super::{
     KERNEL, MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SELF_COPY, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES,
     SPLIT, SPLIT_KERNEL, TWO_RANK_BYTES, TWO_SHOT_BYTES, Tune, WIRE, default_single_lane,
-    default_two_shot, forward_overlap, pipe_align, prefers_two_shot, resolve_knobs, send_fit,
-    sum_chunk, use_pipe_gather, use_single_cta, use_single_lane, wire_elems,
+    default_two_shot, pipe_align, resolve_knobs, send_fit, use_pipe_gather, use_single_cta,
+    use_single_lane,
 };
 use tessera_engine_comm::{ArxLink, Fabric, Port, single_lane_for};
 use tessera_lower::{Knobs, knob_faults};
@@ -75,62 +75,6 @@ fn arx_kernel_flattens() {
     assert!(!disjoint(0x1000, 0x401, 0x1400, 0x400));
     assert!(disjoint(u64::MAX - 0x400, 0x400, 0x1000, 0x400));
     assert!(!disjoint(u64::MAX - 0x400, 0x400, u64::MAX - 0x200, 0x200));
-}
-
-#[test]
-fn sum_chunk_bounds() {
-    for wire in [DType::F32, DType::Bf16, DType::Fp8] {
-        let one_max = match wire {
-            DType::Fp8 => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
-            _ => wire_elems(wire, ArxLink::SLOT_BYTES),
-        };
-        for ranks in [2usize, 4] {
-            let align = match wire {
-                DType::Fp8 => ranks * 1024,
-                _ => ranks * 8,
-            };
-            let two_max = (send_fit(wire, ranks) / align) * align;
-            let high = ArxLink::SLOT_BYTES + (8 << 20);
-            let over = (wire_elems(wire, ArxLink::SLOT_BYTES + (2 << 20)) / align) * align;
-            let under = (wire_elems(wire, ArxLink::SLOT_BYTES - (4 << 20)) / align) * align;
-            if over <= two_max && over > one_max {
-                assert_eq!(sum_chunk(over, wire, ranks, true, high), (over, true));
-            }
-            let (step, two) = sum_chunk(under, wire, ranks, true, high);
-            assert!(!two && step <= one_max && step == under);
-            assert_eq!(
-                sum_chunk(one_max + align, wire, ranks, false, 256 << 10),
-                (one_max, false)
-            );
-            let want_body = ((one_max + 3).min(two_max) / align) * align;
-            assert_eq!(
-                sum_chunk(one_max + 3, wire, ranks, true, 256 << 10),
-                (want_body, true)
-            );
-        }
-    }
-    // Six-rank unaligned shapes split a two-shot body plus tail.
-    let ts6 = default_two_shot(6);
-    assert_eq!(ts6, 192 << 10);
-    // Unaligned 224 KiB stays one-shot to skip tail RTT.
-    assert!(!prefers_two_shot(16 * 7168, DType::Bf16, 6, ts6));
-    // Aligned 252 KiB takes zero-tail two-shot.
-    assert!(prefers_two_shot(18 * 7168, DType::Bf16, 6, ts6));
-    assert_eq!(
-        sum_chunk(18 * 7168, DType::Bf16, 6, true, ts6),
-        (18 * 7168, true)
-    );
-    // Unaligned 448 KiB takes two-shot plus 32-elem tail.
-    assert!(prefers_two_shot(32 * 7168, DType::Bf16, 6, ts6));
-    assert_eq!(
-        sum_chunk(32 * 7168, DType::Bf16, 6, true, ts6),
-        (32 * 7168 - 32, true)
-    );
-    assert_eq!(sum_chunk(32, DType::Bf16, 6, true, ts6), (32, false));
-    assert!(!forward_overlap(0x1000, 0x1000, 64));
-    assert!(!forward_overlap(0x1000, 0x1040, 64));
-    assert!(!forward_overlap(0x1010, 0x1000, 64));
-    assert!(forward_overlap(0x1000, 0x1010, 64));
 }
 
 #[test]

@@ -1,12 +1,13 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
-use super::moe_decode::{
+use super::moe_decode::{DecDown, DecFc1, MoeChain, decode_takes};
+use super::moe_decode_pick::{
     DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_DSU_SHIFT, DEC_DSV_SHIFT,
     DEC_FIXED_MIX, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_GSU_SHIFT, DEC_GSV_SHIFT,
     DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
     DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16,
-    DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
-    DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes, fused_gu_pick,
+    DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecKnobs,
+    DecodeMoeTune, btab_chunk_words, decode_slots, fused_gu_pick,
 };
 use super::{
     BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode,
@@ -287,7 +288,7 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (grouped, max_slots) = decode_slots(&tune, rows, total_rows, down.count);
     let base_ctas = (up.n / BLOCK) * max_slots;
     let dims = [up.n, total_rows, down.count, ex, 1];
-    let (knob_sk, _) = super::moe_decode::decode_knob_sk(tree, tgt, &tune, dims, base_ctas);
+    let (knob_sk, _) = super::moe_decode_pick::decode_knob_sk(tree, tgt, &tune, dims, base_ctas);
     let split_k = pick_plain_split_k(&tune, [up.k, up.n, max_slots], knob_sk);
     let w_t = down_reads[4];
     let coded = CodedChain {

@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod knobs_test;
 mod moe_decode;
+mod moe_decode_pick;
 mod moe_decode_plain;
 mod moe_prefill;
 

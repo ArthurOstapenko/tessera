@@ -6,15 +6,16 @@ use tessera_device::epilogue::{
     self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD,
 };
 use tessera_linear::io::{
-    RocmSource, epi_f16_accepts, f16_io_accepts, mx8_code, push_epi_reads_sized, x_accepts,
+    epi_f16_accepts, f16_io_accepts, mx8_code, push_epi_reads_sized, x_accepts,
 };
 use tessera_linear::{
-    Epi, MatmulBase, MmDims, check_mm_base_f16, match_cuda_site, match_f16_site, match_mm_site,
+    Epi, MatmulBase, check_mm_base_f16, match_cuda_site, match_f16_site, match_mm_site,
 };
 mod multi;
 mod mx8;
 mod norm;
 mod reduce;
+mod site;
 mod tune;
 
 use tune::{
@@ -25,11 +26,10 @@ use tune::{
 #[cfg(test)]
 pub(crate) use multi::propose_mm_multi_mx8;
 pub(crate) use mx8::propose_mm_mx8;
-use mx8::{MxIo, Mxfp8Reduce};
 #[cfg(test)]
 pub(crate) use mx8::{propose_mm_mxfp8_wide, propose_r64_mx8};
-use reduce::FastMmReduce;
 pub use reduce::mm_draft;
+use site::MmSite;
 use tessera_graph::Order;
 use tessera_lower::form::{F16_FORM, Load as Stored};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
@@ -524,138 +524,6 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
         args.extend([step.out_at(1), step.out_at(2)]);
     }
     crate::one_launch(args, k.shape().expect("a grid"))
-}
-
-pub(super) struct MmSite {
-    pub(super) x: T,
-    pub(super) w: T,
-    pub(super) m: usize,
-    pub(super) n: usize,
-    pub(super) k: usize,
-    pub(super) ks: usize,
-    pub(super) kind: MmKind,
-    pub(super) min_blocks: Option<u32>,
-    pub(super) prep_min_blocks: Option<u32>,
-    pub(super) reduce_min_blocks: Option<u32>,
-    pub(super) evict: Option<u32>,
-    pub(super) rms_eps: Option<f32>,
-    pub(super) x_bf16: bool,
-    pub(super) x_f16: bool,
-    pub(super) x_mx8: bool,
-    pub(super) w8a16: bool,
-    pub(super) form: &'static dyn Stored,
-    /// Convert f32 input to BF16 once before an MXINT8 tile.
-    pub(super) x_pairs: bool,
-    pub(super) sliced_exact: bool,
-}
-
-impl MmDims for MmSite {
-    fn dims(&self) -> (usize, usize) {
-        (self.m, self.n)
-    }
-}
-
-impl MmSite {
-    pub(super) fn is_lossy_on_exact(&self, chip: &str) -> bool {
-        self.sliced_exact
-            && ((self.kind.in_bf16_mm() && !self.x_bf16 && !self.x_f16)
-                || (matches!(self.form.name(), "mxfp8" | "mxfp8p")
-                    && !self.x_mx8
-                    && tessera_device::sm_arch(chip).is_some_and(|v| v >= 120)
-                    && (!self.kind.is_mx_small() || !self.w8a16)))
-    }
-
-    pub(super) fn rebind(&mut self, tree: &Tree, kind: MmKind, ks: usize) {
-        let target = crate::plan_target(tree, self.m);
-        (self.kind, self.ks) = (kind, ks);
-        self.w8a16 = kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, self.m);
-        self.min_blocks = kind.min_blocks(&tree.knobs, target);
-        self.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
-        self.evict = kind.evict(&tree.knobs, target);
-    }
-
-    pub(super) fn reduce_draft(&self, prev: usize, epi: Epi) -> Draft {
-        let reads = [Read::Draft(prev)]
-            .into_iter()
-            .chain(epi.other.map(Read::Node))
-            .chain(epi.bias2.map(Read::Node));
-        if epi.y_mx8 || epi.o_mx8 {
-            let red = Mxfp8Reduce {
-                m: self.m,
-                n: self.n,
-                ks: self.ks,
-                mode: epi.mode,
-                min_blocks: self.reduce_min_blocks,
-                evict: self.evict,
-                y_io: MxIo::from_flags(epi.y_bf16, epi.y_mx8),
-                o_io: MxIo::from_flags(epi.o_bf16, epi.o_mx8),
-            };
-            return Draft::new(red, reads, self.m * self.n);
-        }
-        let red = FastMmReduce {
-            m: self.m,
-            n: self.n,
-            ks: self.ks,
-            mode: epi.mode,
-            rocm: RocmSource(None),
-            min_blocks: self.reduce_min_blocks,
-            y_bf16: epi.y_bf16,
-            o_bf16: epi.o_bf16,
-        };
-        Draft::new(red, reads, self.m * self.n)
-    }
-
-    pub(super) fn draft(self, epi: Epi) -> Vec<Draft> {
-        let ks = if self.kind.is_split() { self.ks } else { 1 };
-        let fused = self.kind.is_fused_split();
-        let direct = ks == 1 || fused;
-        let mm = FastMm {
-            m: self.m,
-            n: self.n,
-            k: self.k,
-            ks,
-            mode: if direct { epi.mode } else { 0 },
-            min_blocks: self.min_blocks,
-            evict: self.evict,
-            kind: self.kind,
-            rms_eps: self.rms_eps,
-            x_bf16: self.x_bf16,
-            y_bf16: direct && epi.y_bf16,
-            o_bf16: direct && epi.o_bf16,
-            f16_io: [self.x_f16, direct && epi.y_f16, direct && epi.o_f16],
-            w8a16: self.w8a16,
-            form: self.form,
-            x_pairs: self.x_pairs,
-        };
-        let len = self.m * self.k;
-        let mut out: Vec<Draft> = match self.x_pairs {
-            true => vec![Draft::new(mx8::XBf16 { len }, [self.x], len / 2)],
-            false => Vec::new(),
-        };
-        let x = out.first().map_or(Read::Node(self.x), |_| Read::Draft(0));
-        if !direct {
-            out.push(Draft::new(
-                mm,
-                [x, Read::Node(self.w)],
-                ks * self.m * self.n,
-            ));
-            out.push(self.reduce_draft(out.len() - 1, epi));
-            return out;
-        }
-        let reads = [x, Read::Node(self.w)]
-            .into_iter()
-            .chain(epi.other.map(Read::Node))
-            .chain(epi.bias2.map(Read::Node));
-        let mut d = Draft::new(mm, reads, self.m * self.n);
-        if fused {
-            let (_, down) = self.kind.grid(self.m, self.n, self.k, ks);
-            d = d
-                .scratch(ks * self.m * self.n)
-                .counters((self.n / 16) * down);
-        }
-        out.push(d);
-        out
-    }
 }
 
 /// Validates a multi-row 2D matmul site or explains its rejection.

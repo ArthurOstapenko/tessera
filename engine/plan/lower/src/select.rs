@@ -2,6 +2,7 @@
 
 mod cover;
 mod emit;
+mod fit;
 mod report;
 mod trace;
 

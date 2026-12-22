@@ -1,4 +1,5 @@
-use super::cover::{Cover, EDGE, Variants, fits, grid_mismatch, reads, site_label, writes};
+use super::cover::{Cover, EDGE, Variants, reads, site_label, writes};
+use super::fit::{fits, grid_mismatch};
 use super::{Home, Selected, Value};
 use crate::KnobRead;
 use crate::cost::Device;

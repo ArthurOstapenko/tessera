@@ -36,6 +36,7 @@ pub mod mode;
 use mode::{Mode, PrefillPhase, SeqMode};
 mod packed;
 mod preempt;
+mod slots;
 pub(crate) mod tuned;
 #[cfg(test)]
 mod tuned_test;
