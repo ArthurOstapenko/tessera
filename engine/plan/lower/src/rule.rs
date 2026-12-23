@@ -503,6 +503,14 @@ macro_rules! kernel_module {
             $crate::knob_table!(@entry $oname = $ovalue, [$($orows)?], [$($ochip)?])
         ),*];
 
+        const _: () = assert!(
+            $crate::module::in_src(file!()),
+            concat!(
+                "rule \"", $rule, "\": put the file directly in the src ",
+                "directory of its crate",
+            ),
+        );
+
         pub(crate) static MODULE: $crate::module::Module = $crate::module::Module {
             krate: $crate::module::home(file!()),
             file: $file,

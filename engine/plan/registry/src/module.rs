@@ -246,6 +246,21 @@ pub const fn same_crate(a: &str, b: &str) -> bool {
     true
 }
 
+/// Whether `file` is directly in a `src` directory.
+pub const fn in_src(file: &str) -> bool {
+    let bytes = file.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && !sep(bytes[end - 1]) {
+        end -= 1;
+    }
+    if end < 4 {
+        return false;
+    }
+    let at = end - 4;
+    let (_, dir) = bytes.split_at(at);
+    (at == 0 || sep(bytes[at - 1])) && matches!(dir, [b's', b'r', b'c', _, ..])
+}
+
 /// The crate directory of `file`, which is in its `src`.
 pub const fn home(file: &str) -> &str {
     let bytes = file.as_bytes();
@@ -520,6 +535,24 @@ pub fn module(key: &str, backend: Backend) -> Option<&'static Module> {
         .map(|m| &m.value)
 }
 
+/// The fault for a module whose key matches no base.
+fn no_base(m: &Module, key: &str) -> String {
+    let lead = format!("{}: {} has no base {key}", m.krate, m.file);
+    let Some(b) = BASES.iter().find(|b| b.kernel() == m.kernel()) else {
+        return lead;
+    };
+    let fam = family(m.krate);
+    format!(
+        "{lead}: base \"{}\" in {} has key {}. The key is \
+         <crate directory minus backend>/<file stem>. Put the base in \
+         crate directory {fam} or <backend>-{fam} to match {}",
+        b.kernel(),
+        b.krate,
+        b.key(),
+        m.krate,
+    )
+}
+
 /// Each way the linked bases and modules disagree.
 pub fn faults() -> Vec<String> {
     let mut out = Vec::new();
@@ -570,7 +603,7 @@ pub fn faults() -> Vec<String> {
             continue;
         };
         if !bases.contains(&key) {
-            out.push(format!("{}: {} has no base {key}", m.krate, m.file));
+            out.push(no_base(m, &key));
         }
         if seen.contains(&(key.clone(), backend)) {
             out.push(format!("{key} has two {} files", backend.name()));
@@ -743,6 +776,13 @@ macro_rules! kernel_base {
         const _: () = assert!(
             $crate::module::same_text($kernel, $crate::module::stem(file!())),
             concat!("kernel \"", $kernel, "\" is not the file stem"),
+        );
+        const _: () = assert!(
+            $crate::module::in_src(file!()),
+            concat!(
+                "kernel \"", $kernel, "\": put the base file directly in the src ",
+                "directory of its crate. The key uses the directory above src",
+            ),
         );
         $($(
             $crate::register! {

@@ -1,4 +1,4 @@
-use super::{home, stem};
+use super::{home, in_src, stem};
 
 #[test]
 fn splits_either_separator() {
@@ -9,5 +9,7 @@ fn splits_either_separator() {
     ] {
         assert_eq!(home(file), "kernels");
         assert_eq!(stem(file), "topk");
+        assert!(in_src(file));
     }
+    assert!(!in_src("kernels/src/norm/mean.rs"));
 }
