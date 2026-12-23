@@ -471,13 +471,22 @@ fn finish_v2(
     }
     let mut extra = Vec::with_capacity(select.overlays.len());
     for spec in &select.overlays {
-        extra.push(v2::load_overlay(spec, bundle.model_id(), cache)?);
+        extra.push(v2::load_overlay(&pin(spec)?, bundle.model_id(), cache)?);
     }
     Ok(OpenedRecipe::V2(Box::new(V2State {
         bundle,
         extra,
         ask: select.ask,
     })))
+}
+
+/// Pins a git tag or branch and prints the commit.
+fn pin(spec: &str) -> Result<String, Stop> {
+    let pinned = tessera_recipe::pin(spec)?;
+    if pinned != spec {
+        eprintln!("tesserax: {spec} is {pinned}");
+    }
+    Ok(pinned)
 }
 
 pub(crate) fn open_side(
@@ -507,6 +516,7 @@ pub(crate) fn open_side(
             }
         },
         Origin::Recipe(src) => {
+            let src = &pin(src)?;
             if let Some(bundle) = v2::open_source(src, cache)? {
                 return Ok(Some(finish_v2(bundle, profile, select, cache)?));
             }

@@ -218,6 +218,10 @@ pub fn open_source(source: &str, cache: Option<&Path>) -> Result<Option<Bundle>,
     let remote = matches!(parsed, Source::Git { .. });
     let dir = parsed.resolve(cache)?;
     let Some(mut bundle) = open_local(&dir)? else {
+        if remote && !dir.join("recipe.toml").is_file() {
+            let why = "no model.json here: if the repository holds several models, add :<folder>";
+            return Err(Error::Source(source.into(), why));
+        }
         return Ok(None);
     };
     if remote {

@@ -41,7 +41,7 @@ pub use profile::{Filter, Host, Profile, Resolved, Selection};
 
 /// Embedded schema v2 JavaScript resolver executed by QuickJS.
 pub(crate) const RESOLVE_JS: &str = include_str!("resolve.js");
-pub use source::Source;
+pub use source::{Source, pin};
 pub use tessera_engine::progress;
 pub use tuned::tuned_toml;
 
