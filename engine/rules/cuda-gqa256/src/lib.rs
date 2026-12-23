@@ -68,6 +68,7 @@ tessera_lower::knob_table! {
     nvfp4_min_blocks = 2, rows 1..=8, chip "sm_121";
     bf16_kv_l1 = 1, chip "sm_121";
     fp8_mma = 1, rows 64..=u64::MAX, chip "sm_120";
+    fp8_mma = 1, rows 64..=u64::MAX, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
