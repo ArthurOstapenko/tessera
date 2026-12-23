@@ -77,6 +77,20 @@ pub mod form {
     pub fn io_name(base: &str, in_form: &dyn Load, out_form: &dyn Load) -> String {
         plan_entry(base, &[in_form.name(), out_form.name()])
     }
+
+    /// Whether a plain f32 or bf16 `form` is bf16.
+    pub fn bf16_flag(form: &dyn Load) -> Option<bool> {
+        match form.name() {
+            "f32" => Some(false),
+            "bf16" => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The bf16 form if `bf16`, else f32.
+    pub fn f32_or_bf16(bf16: bool) -> &'static dyn Load {
+        if bf16 { BF16_FORM } else { F32_FORM }
+    }
 }
 
 /// Accepts only f32 outputs.

@@ -1,7 +1,7 @@
 //! A picked matmul on coded matrices, between optional rotations.
 
 use super::Rotated;
-use crate::form::Load as Stored;
+use crate::form::{Load as Stored, bf16_flag};
 use crate::tree::{T, Term, Tree};
 use crate::{Arg, Launch, Load, Read, Shape, Step};
 use tessera_graph::{Act, Op, Select, Stage, View};
@@ -34,14 +34,6 @@ pub struct Coded {
     pub y_bf16: bool,
     /// Whether the `post` operand is stored as bf16.
     pub o_bf16: bool,
-}
-
-fn f32_or_bf16(tree: &Tree, t: T) -> Option<bool> {
-    match tree.node(t).form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
 }
 
 fn elem(bf16: bool) -> usize {
@@ -108,7 +100,7 @@ impl Coded {
         let t = tree.node(at).args[0];
         let s = tree.node(t).args[0];
         for n in [at, t, s] {
-            f32_or_bf16(tree, n)?;
+            bf16_flag(tree.node(n).form)?;
         }
         Some((x, cap))
     }
@@ -248,7 +240,7 @@ impl Coded {
     }
 
     fn rotated(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
-        f32_or_bf16(tree, at)?;
+        bf16_flag(tree.node(at).form)?;
         let r = tree.site::<Rotated>(at)?;
         if r.block as usize != block {
             return None;
@@ -289,7 +281,7 @@ impl Coded {
     }
 
     fn find_with(tree: &Tree, at: T, block: usize, softcap: bool) -> Option<(Self, Vec<T>)> {
-        let y_bf16 = f32_or_bf16(tree, at)?;
+        let y_bf16 = bf16_flag(tree.node(at).form)?;
         let (mut site, reads) = Self::find_any(tree, at, block, softcap)?;
         site.y_bf16 = y_bf16;
         Some((site, reads))
@@ -345,7 +337,7 @@ impl Coded {
             if cand == other || tree.root(cand) {
                 continue;
             }
-            let Some(o_bf16) = f32_or_bf16(tree, other) else {
+            let Some(o_bf16) = bf16_flag(tree.node(other).form) else {
                 continue;
             };
             // A gated product scales by whole rows.

@@ -1,10 +1,10 @@
 //! Masked entries set to -inf, then packed edits.
 
 use crate::WIDE;
-use crate::mask::x_then_plain;
+use crate::mask::{inf_writable, masked_source, x_then_plain};
 use tessera_codegen::prelude::*;
 use tessera_graph::Stage;
-use tessera_lower::form::{F32_FORM, Load as Stored, plain};
+use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{Draft, Kernel, Source, T, Tree, sites};
 
 /// Masks vocab logits, four entries per thread.
@@ -141,13 +141,7 @@ pub(crate) struct Allow {
 
 fn allow_source(k: &Allow) -> Source {
     let body = allow_ir(k.wide, k.x_form, k.out_form);
-    let mode = if k.wide { "w" } else { "s" };
-    let entry = format!(
-        "plan_allow_{mode}_{}_{}",
-        k.x_form.name(),
-        k.out_form.name(),
-    );
-    Source::named(body, entry)
+    masked_source("allow", body, k.wide, k.x_form, k.out_form)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -171,10 +165,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             && first.is_multiple_of(WIDE as usize)
             && site.width.is_multiple_of(WIDE as usize),
         x_form: plain(tree.node(site.x).form),
-        out_form: match tree.node(at).form.name() {
-            "bf16" | "f16" if tree.node(at).form.stores() => tree.node(at).form,
-            _ => F32_FORM,
-        },
+        out_form: inf_writable(tree.node(at).form),
     };
     Some(vec![Draft::new(kernel, site.reads(), site.len)])
 }

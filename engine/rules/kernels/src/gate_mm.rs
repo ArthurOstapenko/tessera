@@ -1,11 +1,12 @@
 //! The fused low-rank gate, blend and norm site and kernel.
 
-use crate::gate::{GateMatch, f32_only, match_normed, peel_mul_pair, peel_slice, row_dims};
+use crate::gate::{GateMatch, match_normed, peel_mul_pair, peel_slice, row_dims};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::{LANES, Ported};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, f32_only,
+    load_key,
 };
 
 /// The text has one entry for each rank.
@@ -146,7 +147,7 @@ fn gate_mm_norm_load(k: &GateMmNorm, _: usize) -> Option<Load> {
         reads: vec![buf, buf, buf, g_b, w_b, w_b, nw_b],
         written: 2.0 * buf,
         flight: 256.0,
-        group_bytes: group_bytes(k.0.tune) as f64,
+        ..Load::default()
     })
 }
 

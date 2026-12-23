@@ -239,7 +239,6 @@ fn ported_load(k: &Ported, _: usize) -> Option<Load> {
         ],
         written: (elem * k.batches * k.m * k.n) as f64,
         flight: 512.0,
-        group_bytes: k.group_bytes() as f64,
         ..Load::default()
     })
 }

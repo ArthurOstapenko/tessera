@@ -1,10 +1,10 @@
 //! The fused dual-RMS concat and cross-pass gate sites and kernels.
 
 use tessera_graph::{Act, Op, Order, Stage, View};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::form::{F32_FORM, Load as Stored, bf16_flag, f32_or_bf16};
 use tessera_lower::module::{LANES, Ported};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, f32_only, load_key,
 };
 
 const CONCAT: usize = 0;
@@ -50,21 +50,17 @@ fn row_trips(tune: Tune, width: usize) -> f64 {
     }
 }
 
-pub(crate) fn f32_only<K>(_: &K, form: &dyn Stored) -> bool {
-    form.name() == F32_FORM.name()
-}
-
 #[derive(Clone, Copy, Debug)]
-struct RmsConcatSpec {
-    rows: usize,
-    w_a: usize,
-    w_b: usize,
-    stride_a: usize,
-    off_a: usize,
-    stride_b: usize,
-    off_b: usize,
-    eps_a: f32,
-    eps_b: f32,
+pub(crate) struct RmsConcatSpec {
+    pub rows: usize,
+    pub w_a: usize,
+    pub w_b: usize,
+    pub stride_a: usize,
+    pub off_a: usize,
+    pub stride_b: usize,
+    pub off_b: usize,
+    pub eps_a: f32,
+    pub eps_b: f32,
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -101,7 +97,6 @@ fn rms_concat_load(k: &RmsConcat, _: usize) -> Option<Load> {
         reads: vec![(4 * s.rows * s.w_a) as f64, (4 * s.rows * s.w_b) as f64],
         written: (4 * s.rows * (s.w_a + s.w_b)) as f64,
         flight: 256.0,
-        group_bytes: sum_bytes(k.0.tune) as f64,
         ..Load::default()
     })
 }
@@ -186,12 +181,7 @@ fn gate_accepts(k: &Gate, input: usize, form: &dyn Stored) -> bool {
     let s = &k.0.spec;
     let w_idx = if s.mode == 0 { 3 } else { 4 };
     if s.with_norm && input == w_idx {
-        form.name()
-            == if s.w_bf16 {
-                BF16_FORM.name()
-            } else {
-                F32_FORM.name()
-            }
+        form.name() == f32_or_bf16(s.w_bf16).name()
     } else {
         form.name() == F32_FORM.name()
     }
@@ -219,7 +209,6 @@ fn gate_load(k: &Gate, _: usize) -> Option<Load> {
         reads,
         written: buf,
         flight: 256.0,
-        group_bytes: k.group_bytes() as f64,
         ..Load::default()
     })
 }
@@ -293,8 +282,9 @@ pub(crate) fn peel_slice(tree: &Tree, t: T, rows: usize, width: usize) -> (T, us
     (t, width, 0)
 }
 
-fn match_rms_concat(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Option<Draft> {
-    let node = tree.node(at);
+/// Matches `Concat(Rms(a), Rms(b))` over f32 rows, then peels slices.
+pub(crate) fn match_rms_pair(tree: &Tree, concat: T) -> Option<(RmsConcatSpec, [T; 2])> {
+    let node = tree.node(concat);
     if node.term != Term::Op(Op::View(View::Concat)) || node.form.name() != F32_FORM.name() {
         return None;
     }
@@ -339,10 +329,16 @@ fn match_rms_concat(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opti
         eps_a,
         eps_b,
     };
+    Some((spec, [a, b]))
+}
+
+fn match_rms_concat(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Option<Draft> {
+    let (spec, reads) = match_rms_pair(tree, at)?;
+    let len = spec.rows * (spec.w_a + spec.w_b);
     Some(Draft::new(
         RmsConcat(Ported::new(spec, port, tune)),
-        [a, b],
-        rows * (w_a + w_b),
+        reads,
+        len,
     ))
 }
 
@@ -554,11 +550,7 @@ pub(crate) fn match_normed(tree: &Tree, at: T, rows: usize, width: usize) -> Opt
     if tree.root(inner) || tree.elements(w) != width {
         return None;
     }
-    let w_bf16 = match tree.node(w).form.name() {
-        "f32" => false,
-        "bf16" => true,
-        _ => return None,
-    };
+    let w_bf16 = bf16_flag(tree.node(w).form)?;
     let gate = match_gate_expr(tree, inner, rows * width)?;
     Some(Normed {
         gate,

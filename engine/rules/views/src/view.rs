@@ -184,14 +184,6 @@ fn dense_steps(shape: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-/// Whether `f` supports vectorized float loads and stores.
-fn float_form(f: &dyn Stored) -> bool {
-    matches!(
-        f.dtype(),
-        DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8
-    )
-}
-
 /// Up to four runs as a kernel, outer runs first.
 fn nested(
     tree: &Tree,
@@ -215,8 +207,8 @@ fn nested(
     else {
         return None;
     };
-    let wide = float_form(in_form)
-        && float_form(out_form)
+    let wide = in_form.dtype().is_float()
+        && out_form.dtype().is_float()
         && inner_step == 1
         && inner.is_multiple_of(4)
         && start.is_multiple_of(4)
@@ -561,9 +553,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let keys = xs[1] * (rows / (xs[0] * xs[1]).max(1));
             let a_form = plain(tree.node(x).form);
             let b_form = plain(tree.node(y).form);
-            let wide = float_form(a_form)
-                && float_form(b_form)
-                && float_form(out_form)
+            let wide = a_form.dtype().is_float()
+                && b_form.dtype().is_float()
+                && out_form.dtype().is_float()
                 && left.is_multiple_of(4)
                 && right.is_multiple_of(4);
             let kernel = KeptJoin {

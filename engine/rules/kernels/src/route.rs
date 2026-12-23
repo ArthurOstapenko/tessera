@@ -1,7 +1,7 @@
 //! The fused MoE router and small-width top-k site and kernel.
 
 use tessera_graph::{Op, Order, Select, Stage};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::form::{Load as Stored, bf16_flag, f32_or_bf16};
 use tessera_lower::module::{LANES, Ported};
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, sites,
@@ -184,25 +184,17 @@ impl Route {
     }
 }
 
-fn form_name(bf16: bool) -> &'static str {
-    if bf16 {
-        BF16_FORM.name()
-    } else {
-        F32_FORM.name()
-    }
-}
-
 fn route_accepts(k: &Route, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == form_name(k.0.spec.scores_bf16),
-        1 if k.0.spec.has_bias => form.name() == form_name(k.0.spec.bias_bf16),
+        0 => form.name() == f32_or_bf16(k.0.spec.scores_bf16).name(),
+        1 if k.0.spec.has_bias => form.name() == f32_or_bf16(k.0.spec.bias_bf16).name(),
         _ => true,
     }
 }
 
 fn route_emits(k: &Route, form: &dyn Stored) -> bool {
     let want = if k.0.spec.route_mode != 0 {
-        form_name(k.0.spec.out_bf16)
+        f32_or_bf16(k.0.spec.out_bf16).name()
     } else {
         "u32"
     };
@@ -242,7 +234,6 @@ fn route_load(k: &Route, _: usize) -> Option<Load> {
         reads,
         written: ((gate_b + if s.write_ids { 4 } else { 0 }) * s.rows * s.k) as f64,
         flight: 256.0,
-        group_bytes: k.group_bytes() as f64,
         ..Load::default()
     })
 }
@@ -287,14 +278,6 @@ fn route_launches(k: &Route, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn form_is_bf16(name: &str) -> Option<bool> {
-    match name {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
-}
-
 /// Matches `scores` or unshared `scores + bias`.
 pub fn match_bias(
     tree: &Tree,
@@ -323,13 +306,13 @@ pub fn match_bias_shared(
     let &[left, right] = node.args.as_slice() else {
         return None;
     };
-    let add_bf16 = form_is_bf16(node.form.name())?;
+    let add_bf16 = bf16_flag(node.form)?;
     [(left, right), (right, left)]
         .into_iter()
         .find_map(|(s, b)| {
             let bn = tree.node(b);
             (s == scores && tree.elements(b) == width && bn.shape.last() == Some(&width))
-                .then(|| form_is_bf16(bn.form.name()).map(|bf16| Some((b, bf16, add_bf16))))?
+                .then(|| bf16_flag(bn.form).map(|bf16| Some((b, bf16, add_bf16))))?
         })
 }
 
@@ -346,7 +329,7 @@ pub struct RouteHead {
 /// Matches the head of a fused router at `at`.
 pub fn route_head(tree: &Tree, at: T) -> Option<RouteHead> {
     let node = tree.node(at);
-    let out_bf16 = form_is_bf16(node.form.name())?;
+    let out_bf16 = bf16_flag(node.form)?;
     let (unit_id, scale) = match node.term {
         Term::Stage(Stage::Scale(scale)) if !tree.root(node.args[0]) => (node.args[0], scale),
         Term::Stage(Stage::UnitSum | Stage::Softmax) => (at, 1.0f32),
@@ -358,7 +341,7 @@ pub fn route_head(tree: &Tree, at: T) -> Option<RouteHead> {
         Term::Stage(Stage::Softmax) => true,
         _ => return None,
     };
-    let unit_bf16 = unit_id != at && form_is_bf16(un.form.name())?;
+    let unit_bf16 = unit_id != at && bf16_flag(un.form)?;
     Some(RouteHead {
         out_bf16,
         unit_bf16,
@@ -382,8 +365,8 @@ pub fn route_take(tree: &Tree, take_id: T) -> Option<RouteTake> {
     let &[scores, ids] = tree.inner(take_id, &Term::Op(Op::Select(Select::Take)))? else {
         return None;
     };
-    let take_bf16 = form_is_bf16(tree.node(take_id).form.name())?;
-    let scores_bf16 = form_is_bf16(tree.node(scores).form.name())?;
+    let take_bf16 = bf16_flag(tree.node(take_id).form)?;
+    let scores_bf16 = bf16_flag(tree.node(scores).form)?;
     let top: sites::Top = tree.site(ids)?;
     Some(RouteTake {
         scores,
@@ -471,7 +454,7 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port) -> Option<Vec<Draf
         && tree.node(t.scores).term == Term::Stage(Stage::Softmax)
         && tree.compute_at(t.scores) != Compute::Exact
         && let [logits] = tree.node(t.scores).args.as_slice()
-        && let Some(logits_bf16) = form_is_bf16(tree.node(*logits).form.name())
+        && let Some(logits_bf16) = bf16_flag(tree.node(*logits).form)
         && tree.elements(*logits) == rows * width
         && tree.node(*logits).shape.last() == Some(&width)
     {
@@ -499,7 +482,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     if top.rows == 0 || top.width == 0 || top.k == 0 {
         return Some(Err("empty top_k dimensions".into()));
     }
-    let Some(scores_bf16) = form_is_bf16(tree.node(top.x).form.name()) else {
+    let Some(scores_bf16) = bf16_flag(tree.node(top.x).form) else {
         return Some(Err("route requires f32 or bf16 input".into()));
     };
     let spec = RouteSpec {

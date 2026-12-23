@@ -1,6 +1,6 @@
 //! The grouped norm after a gate, read from nodes.
 
-use crate::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
+use crate::form::{F32_FORM, Load as Stored, bf16_flag, writable};
 use crate::sites::Pattern;
 use crate::{Arg, Launch, Load, Shape, Step, T, Term, Tree, load_key};
 use tessera_graph::{Act, Op, Stage as Row, View};
@@ -22,15 +22,8 @@ pub struct PostGateNorm {
     pub reads: [T; 5],
 }
 
-fn is_plain_bf16(form: &dyn Stored) -> Option<bool> {
-    let n = form.name();
-    (n == BF16_FORM.name())
-        .then_some(true)
-        .or_else(|| (n == F32_FORM.name()).then_some(false))
-}
-
 fn plain_ok(form: &dyn Stored, allow_bf16: bool) -> Option<bool> {
-    is_plain_bf16(form).filter(|&bf| allow_bf16 || !bf)
+    bf16_flag(form).filter(|&bf| allow_bf16 || !bf)
 }
 
 fn peel_reshape(tree: &Tree, mut id: T, len: usize, absorb: bool, allow_bf16: bool) -> Option<T> {
@@ -42,7 +35,7 @@ fn peel_reshape(tree: &Tree, mut id: T, len: usize, absorb: bool, allow_bf16: bo
         let next = tree.node(id).args[0];
         let nf = tree.node(next).form;
         let same = if allow_bf16 {
-            nf.name() == want && is_plain_bf16(nf).is_some()
+            nf.name() == want && bf16_flag(nf).is_some()
         } else {
             nf.name() == F32_FORM.name()
         };
@@ -107,12 +100,12 @@ fn find_d_skip(
                     break;
                 }
                 let next = tree.node(d_id).args[0];
-                if is_plain_bf16(tree.node(next).form).is_none() || tree.elements(next) != heads {
+                if bf16_flag(tree.node(next).form).is_none() || tree.elements(next) != heads {
                     break;
                 }
                 d_id = next;
             }
-            let Some(d_bf16) = is_plain_bf16(tree.node(d_id).form) else {
+            let Some(d_bf16) = bf16_flag(tree.node(d_id).form) else {
                 continue;
             };
             let (Some(x_id), Some(scan_id)) = (
@@ -156,7 +149,7 @@ impl PostGateNorm {
         }
         for (rms_raw, w_id) in [(a, b), (b, a)] {
             let wn = tree.node(w_id);
-            let Some(w_bf16) = is_plain_bf16(wn.form) else {
+            let Some(w_bf16) = bf16_flag(wn.form) else {
                 continue;
             };
             let dim = tree.elements(w_id);
@@ -309,19 +302,19 @@ impl PostGateNorm {
     }
 
     pub fn accepts(self, input: usize, form: &dyn Stored) -> bool {
-        let io = |bit: u8| is_plain_bf16(form) == Some((self.io_bf16 & (1 << bit)) != 0);
+        let io = |bit: u8| bf16_flag(form) == Some((self.io_bf16 & (1 << bit)) != 0);
         match (self.has_d, input) {
             (true, 0) | (false, 0) => io(0),
             (true, 1) => io(1),
-            (true, 2) => is_plain_bf16(form) == Some(self.d_bf16),
+            (true, 2) => bf16_flag(form) == Some(self.d_bf16),
             (true, 3) | (false, 1) => io(2),
-            (true, 4) | (false, 2) => is_plain_bf16(form) == Some(self.w_bf16),
+            (true, 4) | (false, 2) => bf16_flag(form) == Some(self.w_bf16),
             _ => false,
         }
     }
 
     pub fn emits(self, form: &dyn Stored) -> bool {
-        is_plain_bf16(form) == Some((self.io_bf16 & 8) != 0)
+        bf16_flag(form) == Some((self.io_bf16 & 8) != 0)
     }
 
     pub fn launch(self, step: &Step, groups_per_wg: usize) -> Launch {

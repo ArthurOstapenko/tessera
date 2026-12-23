@@ -2,7 +2,7 @@
 
 use crate::mean::peel_mix_concat;
 use tessera_graph::{Op, Order, Stage, View};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::form::{F32_FORM, Load as Stored, bf16_flag, f32_or_bf16, plain, writable};
 use tessera_lower::module::{LANES, Ported, Target};
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Kernel, Knobs, Launch, Load, Shape, Step, T, Term, Tree, load_key,
@@ -106,19 +106,48 @@ impl AttnRes {
 }
 
 fn attn_res_launches(k: &AttnRes, step: &Step) -> Vec<Launch> {
-    k.0.spec.launches(step, k.0.tune.warps() * LANES)
+    let s = &k.0.spec;
+    let shape = Shape::grid((s.outer.most(), 1), k.0.tune.warps() * LANES);
+    let flags = usize::from(s.rms_last) | (usize::from(s.q_bf16) << 1);
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        step.out(),
+        Arg::size(s.outer),
+        Arg::count(s.prev),
+        Arg::count(s.width),
+        Arg::value(&s.eps),
+        Arg::value(&s.scale),
+        Arg::count(flags),
+    ];
+    vec![Launch { args, shape }]
 }
 
 fn attn_res_load(k: &AttnRes, _: usize) -> Option<Load> {
-    k.0.spec
-        .load(k.0.tune.warps() * LANES, k.group_bytes() as f64)
+    let s = &k.0.spec;
+    let (outer, threads) = (s.outer.most(), k.0.tune.warps() * LANES);
+    let q_elem = if s.q_bf16 { 2 } else { 4 };
+    Some(Load {
+        threads: outer * threads,
+        group: threads,
+        trips: (s.prev + 1) as f64,
+        reads: vec![
+            (4 * outer * s.prev * s.width) as f64,
+            (4 * outer * s.width) as f64,
+            (q_elem * s.queries * s.width) as f64,
+        ],
+        written: (4 * outer * s.queries * s.width) as f64,
+        flight: 64.0,
+        ..Load::default()
+    })
 }
 
 /// Drafts the fused kernel with `port`'s file.
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
     let site = match_attn_res(tree, at, MAX_PREV, WIDE)?;
-    let target = crate::plan_target(tree, site.outer.most());
-    let tune = pick_tune(port, &tree.knobs, &target, site.width);
+    let target = crate::plan_target(tree, site.spec.outer.most());
+    let tune = pick_tune(port, &tree.knobs, &target, site.spec.width);
     Some(Ok(
         site.drafts(|spec| AttnRes(Ported::new(spec, port, tune)))
     ))
@@ -154,98 +183,37 @@ impl AttnResSpec {
     }
 
     pub fn accepts(self, input: usize, form: &dyn Stored) -> bool {
-        match input {
-            2 if self.q_bf16 => form.name() == BF16_FORM.name(),
-            _ => form.name() == F32_FORM.name(),
-        }
-    }
-
-    pub fn launches(self, step: &Step, threads: usize) -> Vec<Launch> {
-        let shape = Shape::grid((self.outer.most(), 1), threads);
-        let flags = usize::from(self.rms_last) | (usize::from(self.q_bf16) << 1);
-        vec![Launch {
-            args: vec![
-                step.read(0),
-                step.read(1),
-                step.read(2),
-                step.out(),
-                Arg::size(self.outer),
-                Arg::count(self.prev),
-                Arg::count(self.width),
-                Arg::value(&self.eps),
-                Arg::value(&self.scale),
-                Arg::count(flags),
-            ],
-            shape,
-        }]
-    }
-
-    pub fn load(self, threads: usize, group_bytes: f64) -> Option<Load> {
-        let outer = self.outer.most();
-        let q_elem = if self.q_bf16 { 2 } else { 4 };
-        Some(Load {
-            threads: outer * threads,
-            group: threads,
-            trips: (self.prev + 1) as f64,
-            reads: vec![
-                (4 * outer * self.prev * self.width) as f64,
-                (4 * outer * self.width) as f64,
-                (q_elem * self.queries * self.width) as f64,
-            ],
-            written: (4 * outer * self.queries * self.width) as f64,
-            flight: 64.0,
-            group_bytes,
-            ..Load::default()
-        })
+        form.name() == f32_or_bf16(input == 2 && self.q_bf16).name()
     }
 }
 
 /// Matched depth-attention residual site feeding `Op::Mix`.
 struct AttnResSite {
-    pub outer: Extent,
-    pub queries: usize,
-    pub prev: usize,
-    pub width: usize,
-    pub joined: T,
-    pub last: T,
-    pub partial: Option<(T, f32)>,
-    pub query: T,
-    pub scale: f32,
-    pub q_bf16: bool,
+    /// The unfused spec. The fused spec adds the norm.
+    spec: AttnResSpec,
+    joined: T,
+    last: T,
+    partial: Option<(T, f32)>,
+    query: T,
 }
 
 impl AttnResSite {
     /// Builds optional fused-RMS and unfused drafts for `build`.
     fn drafts<K: Kernel + 'static>(&self, build: impl Fn(AttnResSpec) -> K) -> Vec<Draft> {
-        let out_len = self.outer.most() * self.queries * self.width;
+        let s = self.spec;
+        let out_len = s.outer.most() * s.queries * s.width;
         let mut drafts = Vec::new();
         if let Some((partial, eps)) = self.partial {
             let spec = AttnResSpec {
-                outer: self.outer,
-                queries: self.queries,
-                prev: self.prev,
-                width: self.width,
                 eps,
-                scale: self.scale,
                 rms_last: true,
-                q_bf16: self.q_bf16,
+                ..s
             };
-            drafts.push(
-                Draft::new(build(spec), [self.joined, partial, self.query], out_len).choice(0),
-            );
+            let reads = [self.joined, partial, self.query];
+            drafts.push(Draft::new(build(spec), reads, out_len).choice(0));
         }
-        let spec = AttnResSpec {
-            outer: self.outer,
-            queries: self.queries,
-            prev: self.prev,
-            width: self.width,
-            eps: 0.0,
-            scale: self.scale,
-            rms_last: false,
-            q_bf16: self.q_bf16,
-        };
-        drafts
-            .push(Draft::new(build(spec), [self.joined, self.last, self.query], out_len).choice(1));
+        let reads = [self.joined, self.last, self.query];
+        drafts.push(Draft::new(build(s), reads, out_len).choice(1));
         drafts
     }
 }
@@ -347,11 +315,7 @@ fn match_scores(
     {
         return None;
     }
-    let q_bf16 = match plain(tree.node(query).form).name() {
-        "f32" => false,
-        "bf16" => true,
-        _ => return None,
-    };
+    let q_bf16 = bf16_flag(plain(tree.node(query).form))?;
     Some((query, scale, q_bf16))
 }
 
@@ -373,17 +337,22 @@ fn build_site(
         }
         _ => None,
     };
-    AttnResSite {
+    let spec = AttnResSpec {
         outer,
         queries,
         prev,
         width,
+        eps: 0.0,
+        scale,
+        rms_last: false,
+        q_bf16,
+    };
+    AttnResSite {
+        spec,
         joined,
         last,
         partial,
         query,
-        scale,
-        q_bf16,
     }
 }
 

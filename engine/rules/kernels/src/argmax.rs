@@ -846,7 +846,6 @@ fn picked_load(p: &Picked, _: usize) -> Option<Load> {
         reads: vec![read as f64],
         written: (4 * written) as f64,
         flight: threads as f64,
-        group_bytes: p.group_bytes as f64,
         ..Load::default()
     })
 }

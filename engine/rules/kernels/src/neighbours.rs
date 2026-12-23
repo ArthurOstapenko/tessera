@@ -227,7 +227,6 @@ fn ported_load(k: &Ported, _: usize) -> Option<Load> {
         reads: vec![x_bytes, w_bytes],
         written: out_bytes,
         flight: 512.0,
-        group_bytes: k.group_bytes() as f64,
         ..Load::default()
     })
 }

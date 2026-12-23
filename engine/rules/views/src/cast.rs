@@ -114,22 +114,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     let x = *node.args.first()?;
     let len = tree.elements(at);
-    let plain_float = |f: &dyn Stored| {
-        matches!(
-            f.dtype(),
-            DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8
-        )
-    };
     match node.term {
         Term::Op(Op::Cast(DType::U32)) => {
             let form = tree.node(x).form;
-            let wide = len.is_multiple_of(4) && plain_float(form);
+            let wide = len.is_multiple_of(4) && form.dtype().is_float();
             let cast = Cast { len, form, wide };
             Some(vec![Draft::new(cast, [x], len)])
         }
         Term::Op(Op::Cast(DType::F32)) if tree.node(x).form.dtype() == DType::U32 => {
             let out_form = writable(node.form);
-            let wide = len.is_multiple_of(4) && plain_float(out_form);
+            let wide = len.is_multiple_of(4) && out_form.dtype().is_float();
             let cast = CastF32 {
                 len,
                 out_form,

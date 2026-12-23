@@ -1,11 +1,12 @@
 //! Fused dual-RMS concat and MXFP8 `Gate::down` site and kernel.
 
-use crate::gate::{f32_only, peel_slice};
-use tessera_graph::{Op, Order, Stage, View};
+use crate::gate::{RmsConcatSpec, match_rms_pair};
+use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::module::{LANES, Ported, Target};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, f32_only,
+    load_key,
 };
 use tessera_rows::RowCfg;
 
@@ -156,7 +157,7 @@ fn gate_down_load(k: &GateDown, _: usize) -> Option<Load> {
         ],
         written: (4 * s.rows * s.n) as f64 + sk_bytes,
         flight: 256.0,
-        group_bytes: s.smem() as f64,
+        ..Load::default()
     })
 }
 
@@ -238,49 +239,32 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     } else {
         x_raw
     };
-    if tree.root(concat)
-        || tree.node(concat).term != Term::Op(Op::View(View::Concat))
-        || tree.node(concat).form.name() != F32_FORM.name()
-    {
+    if tree.root(concat) {
         return None;
     }
-    let &[left, right] = tree.node(concat).args.as_slice() else {
-        return None;
-    };
-    let (&Term::Stage(Stage::Rms { eps: eps_a }), &Term::Stage(Stage::Rms { eps: eps_b })) =
-        (&tree.node(left).term, &tree.node(right).term)
-    else {
-        return None;
-    };
-    let (a_in, b_in) = (tree.node(left).args[0], tree.node(right).args[0]);
-    if tree.root(left)
-        || tree.root(right)
-        || [left, right, a_in, b_in]
-            .into_iter()
-            .any(|id| tree.node(id).form.name() != F32_FORM.name())
-    {
-        return None;
-    }
-    let w_a = *tree.node(a_in).shape.last()?;
-    let w_b = *tree.node(b_in).shape.last()?;
-    if w_a < 128
-        || w_b < 128
+    let (pair, [a, b]) = match_rms_pair(tree, concat)?;
+    let RmsConcatSpec {
+        rows,
+        w_a,
+        w_b,
+        stride_a,
+        off_a,
+        stride_b,
+        off_b,
+        eps_a,
+        eps_b,
+    } = pair;
+    let rms = &tree.node(concat).args;
+    if rms
+        .iter()
+        .any(|&id| tree.node(id).form.name() != F32_FORM.name())
         || !w_a.is_multiple_of(128)
         || !w_b.is_multiple_of(128)
         || w_a + w_b != k
-    {
-        return None;
-    }
-    let rows = tree.elements(a_in) / w_a;
-    if rows == 0
-        || rows * w_a != tree.elements(a_in)
-        || rows * w_b != tree.elements(b_in)
         || tree.elements(at) != rows * n
     {
         return None;
     }
-    let (a, stride_a, off_a) = peel_slice(tree, a_in, rows, w_a);
-    let (b, stride_b, off_b) = peel_slice(tree, b_in, rows, w_b);
     let target = crate::plan_target(tree, rows);
     if !stride_a.is_multiple_of(4)
         || !off_a.is_multiple_of(4)

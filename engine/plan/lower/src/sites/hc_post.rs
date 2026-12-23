@@ -1,6 +1,6 @@
 //! Shared matcher for HyperConn post-norm wrappers.
 
-use crate::form::{BF16_FORM, F32_FORM, Load as Stored};
+use crate::form::bf16_flag;
 use crate::tree::{T, Term, Tree};
 use tessera_graph::{Op, Stage, View};
 
@@ -13,13 +13,6 @@ pub struct PostNormSite {
     pub eps: f32,
     pub gain_bf16: bool,
     pub out_bf16: bool,
-}
-
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
-    let n = form.name();
-    (n == BF16_FORM.name())
-        .then_some(true)
-        .or_else(|| (n == F32_FORM.name()).then_some(false))
 }
 
 /// Strips consecutive reshape views from `id`.
@@ -47,7 +40,7 @@ pub fn match_post_norm<P>(
     if add.term != Term::Stage(Stage::Add) {
         return None;
     }
-    let out_bf16 = plain_bf16(add.form)?;
+    let out_bf16 = bf16_flag(add.form)?;
     if out_bf16 && !allow_bf16_out {
         return None;
     }
@@ -71,7 +64,7 @@ pub fn match_post_norm<P>(
         } else {
             continue;
         };
-        let Some(gain_bf16) = plain_bf16(tree.node(gain_id).form) else {
+        let Some(gain_bf16) = bf16_flag(tree.node(gain_id).form) else {
             continue;
         };
         let rms_id = peel_reshape(tree, r_id);
