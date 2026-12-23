@@ -741,6 +741,9 @@ pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec
             (None, Some(_)) => ends(name, &[".json"]),
             (Some((top, _)), Some(folders)) => folders.iter().any(|f| f == top),
             (Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")), None) => true,
+            (Some(("speech_tokenizer", file)), None) => {
+                file == "model.safetensors" || file.ends_with(".json")
+            }
             (Some(_), None) => false,
         };
         if keep {
@@ -826,6 +829,9 @@ pub(crate) fn exlr8_files<'a>(
             None => KEEP.iter().any(|k| name.ends_with(k)),
             Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")) => true,
             Some(("codec", "exlr8-codec.safetensors")) => true,
+            Some(("speech_tokenizer", file)) => {
+                file == "model.safetensors" || file.ends_with(".json")
+            }
             Some(("dense", _)) => keep_dense.contains(name.as_str()),
             Some(("manifests", file)) => match &picked {
                 Some(want) => file.ends_with(".json") || file == want,

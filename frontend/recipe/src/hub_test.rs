@@ -63,6 +63,9 @@ fn plain_repo() {
         "tokenizer-compat/chat_template.jinja",
         "tokenizer-compat/extra.json",
         "tokenizer-compat/extra.jinja",
+        "speech_tokenizer/config.json",
+        "speech_tokenizer/model.safetensors",
+        "speech_tokenizer/other.safetensors",
         "x.bin",
         "onnx/config.json",
     ]);
@@ -73,6 +76,8 @@ fn plain_repo() {
             "model.safetensors",
             "tokenizer-compat/tokenizer.json",
             "tokenizer-compat/chat_template.jinja",
+            "speech_tokenizer/config.json",
+            "speech_tokenizer/model.safetensors",
         ]
     );
     let pt_only = owned(&["config.json", "model.pt", "README.md"]);
@@ -102,6 +107,9 @@ fn exlr8_one_width() {
         "tokenizer-compat/extra.jinja",
         "codec/exlr8-codec.safetensors",
         "codec/other.safetensors",
+        "speech_tokenizer/config.json",
+        "speech_tokenizer/model.safetensors",
+        "speech_tokenizer/other.safetensors",
         "dense/exlr8-dense-000.safetensors",
         "dense/exlr8-extra-audio.safetensors",
         "dense/exlr8-extra-vision.safetensors",
@@ -125,7 +133,8 @@ fn exlr8_one_width() {
     ]);
     let at = |k| exlr8_files(&names, k, None, &Manifest::default()).join(" ");
     let head = "config.json tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja \
-                codec/exlr8-codec.safetensors dense/exlr8-dense-000.safetensors \
+                codec/exlr8-codec.safetensors speech_tokenizer/config.json \
+                speech_tokenizer/model.safetensors dense/exlr8-dense-000.safetensors \
                 dense/exlr8-extra-audio.safetensors dense/exlr8-extra-vision.safetensors \
                 dense/exlr8-vocab.safetensors \
                 manifests/exlr8-manifest-bit309.json engram/exlr8-engram-L001.bin \
