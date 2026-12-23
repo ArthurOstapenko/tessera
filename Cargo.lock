@@ -4677,7 +4677,7 @@ name = "tessera-sprite-module"
 version = "0.1.0"
 dependencies = [
  "tessera-guest",
- "tessera-models",
+ "tessera-models-diffusion",
 ]
 
 [[package]]

@@ -11,4 +11,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 tessera-guest = { workspace = true }
-tessera-models = { workspace = true }
+tessera-models-diffusion = { workspace = true }

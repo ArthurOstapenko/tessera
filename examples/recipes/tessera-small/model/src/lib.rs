@@ -1,7 +1,7 @@
 //! tessera-small's graph and tables, built inside the recipe's sandbox.
 
 use tessera_guest::{Build, Table};
-use tessera_models::sprite::{self, Config};
+use tessera_models_diffusion::sprite::{self, Config};
 
 fn config(b: &Build) -> Result<Config, String> {
     Config::upstream(&b.config.to_string(), b.seqs)
