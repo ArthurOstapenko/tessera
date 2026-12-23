@@ -80,9 +80,8 @@ impl Speech for Engine {
 }
 
 #[test]
-fn clause_boundaries() {
-    let mut split = Clauser::default();
-    let mut q = VecDeque::new();
+fn voice_clauses() {
+    let (mut split, mut q) = (Clauser::default(), VecDeque::new());
     split.push("one two three four sev", &mut q);
     split.push("en, for 3.5 dollars; ok?", &mut q);
     assert_eq!(q, ["one two three four", " seven, for 3.5 dollars;"]);
@@ -90,12 +89,7 @@ fn clause_boundaries() {
     let mut split = Clauser::default();
     split.push("  ...", &mut q);
     assert_eq!(split.finish(), ("  ...".into(), false));
-}
-
-#[test]
-fn held_playback_clock() {
-    let t0 = Duration::ZERO;
-    let ms = Duration::from_millis;
+    let (t0, ms) = (Duration::ZERO, Duration::from_millis);
     let mut pace = Pace::default();
     pace.hold(t0);
     pace.add(t0, ms(100));
@@ -105,10 +99,8 @@ fn held_playback_clock() {
     assert_eq!(pace.lead(t0 + ms(600)), ms(100));
     assert_eq!(pace.lead(t0 + ms(800)), Duration::ZERO);
     // Mid-reply clauses do not reset resampler lookahead.
-    let (mut r, mut r2) = (
-        crate::audio::Resampler::new(44_100, 16_000),
-        crate::audio::Resampler::new(44_100, 16_000),
-    );
+    let mk = || crate::audio::Resampler::new(44_100, 16_000);
+    let (mut r, mut r2) = (mk(), mk());
     let tone: Vec<f32> = (0..8820).map(|i| (i as f32 * 0.05).sin()).collect();
     let split = [
         r.process(&tone[..4410], false),

@@ -101,6 +101,20 @@ pub trait Speech: Send + Sync {
         false
     }
 
+    /// Default sampling parameters for live clause synthesis.
+    fn default_params(&self) -> SpeechParams {
+        SpeechParams {
+            max_frames: 600,
+            temperature: 0.7,
+            top_p: 0.7,
+            top_k: 30,
+            repetition_penalty: 1.0,
+            seed: None,
+            emit_pcm: true,
+            emit_codes: false,
+        }
+    }
+
     /// Reserves a slot for clauses in a stored voice.
     fn open_clauses(
         &self,

@@ -597,14 +597,16 @@ fn prepare_speech(
         |x| x > 0.0,
         "`repetition_penalty` must be a finite number > 0",
     )?;
+    let speech_ctx = match info.max_prompt_rows {
+        0 => model.info.context,
+        n => n,
+    };
     let max_frames = match body.get("max_new_tokens") {
-        None | Some(Value::Null) if q3 => {
-            if model.info.context > 1 {
-                qwen3_tts::DEFAULT_MAX_FRAMES.min(model.info.context - 1)
-            } else {
-                qwen3_tts::DEFAULT_MAX_FRAMES
-            }
-        }
+        None | Some(Value::Null) if q3 => qwen3_tts::DEFAULT_MAX_FRAMES.min(
+            speech_ctx
+                .saturating_sub(1)
+                .max(usize::from(speech_ctx <= 1) * usize::MAX),
+        ),
         None | Some(Value::Null) => CHUNK_MAX_FRAMES,
         Some(v) => v
             .as_u64()
@@ -633,15 +635,8 @@ fn prepare_speech(
             emit_pcm: true,
             emit_codes: false,
         };
-        let req = qwen3_tts::parse_text_req(
-            &body,
-            input,
-            model.info.context,
-            params,
-            &refs,
-            speaker_embed,
-        )
-        .map_err(|(p, m)| bad(m, p))?;
+        let req = qwen3_tts::parse_text_req(&body, input, speech_ctx, params, &refs, speaker_embed)
+            .map_err(|(p, m)| bad(m, p))?;
         return Ok(Prepared {
             speech,
             info,

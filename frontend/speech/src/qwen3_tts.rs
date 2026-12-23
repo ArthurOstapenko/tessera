@@ -18,6 +18,7 @@ pub(crate) const DEFAULT_TOP_P: f32 = 1.0;
 pub(crate) const DEFAULT_TOP_K: usize = 50;
 pub(crate) const DEFAULT_REP_PENALTY: f32 = 1.05;
 pub(crate) const DEFAULT_MAX_FRAMES: usize = 2048;
+const DEFAULT_LIVE_MAX_FRAMES: usize = 600;
 
 const SEED_INIT: u64 = 0x517c_c1b7_2722_0a95;
 const STRIDES: [usize; 3] = [1, 2, 4];
@@ -792,6 +793,24 @@ impl Drop for Qwen3TtsScheduler {
 impl Speech for Qwen3TtsScheduler {
     fn info(&self) -> SpeechInfo {
         self.info
+    }
+
+    fn default_params(&self) -> SpeechParams {
+        let cap = if self.info.max_prompt_rows > 1 {
+            DEFAULT_LIVE_MAX_FRAMES.min(self.info.max_prompt_rows - 1)
+        } else {
+            DEFAULT_LIVE_MAX_FRAMES
+        };
+        SpeechParams {
+            max_frames: cap,
+            temperature: DEFAULT_TEMPERATURE,
+            top_p: DEFAULT_TOP_P,
+            top_k: DEFAULT_TOP_K,
+            repetition_penalty: DEFAULT_REP_PENALTY,
+            seed: None,
+            emit_pcm: true,
+            emit_codes: false,
+        }
     }
 
     fn synthesize_text(&self, req: TextSpeechReq, sink: SpeechSink) -> Result<(), Error> {

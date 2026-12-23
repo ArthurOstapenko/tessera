@@ -574,7 +574,9 @@ impl Worker {
 
     fn open_voice(&self, item: &str, serial: u64, hold: bool) -> Result<(Voice, Spoken), Error> {
         let speech = self.speech.as_ref().ok_or("audio needs a speech model")?;
-        let cfg = self.output.config(self.generator.speech_lead_ms());
+        let cfg = self
+            .output
+            .config(self.generator.speech_lead_ms(), speech.default_params());
         let spoken = Spoken::new(item, self.history.len(), cfg.rate);
         let inbox = self.inbox.clone();
         let voice = Voice::open(speech.as_ref(), self.generator.clone(), cfg, move |ev| {

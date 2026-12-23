@@ -92,21 +92,12 @@ impl Output {
         }
     }
 
-    pub fn config(&self, ahead_ms: u64) -> VoiceConfig {
+    pub fn config(&self, ahead_ms: u64, params: SpeechParams) -> VoiceConfig {
         VoiceConfig {
             voice: self.voice.clone(),
             rate: self.rate.unwrap_or(24_000),
             ahead_ms,
-            params: SpeechParams {
-                max_frames: 600,
-                temperature: 0.7,
-                top_p: 0.7,
-                top_k: 30,
-                repetition_penalty: 1.0,
-                seed: None,
-                emit_pcm: true,
-                emit_codes: false,
-            },
+            params,
         }
     }
 }

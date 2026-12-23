@@ -600,9 +600,13 @@ fn qwen3_tts_flow() {
         Ok((m, FakeQ3Audio(c_c, None), info))
     };
     let sc = Arc::new(Qwen3TtsScheduler::spawn(4, vec![1, 1, 2, 4], mk_q3).unwrap());
+    let dp = sc.default_params();
+    assert_eq!((dp.max_frames, dp.top_k, dp.emit_pcm), (600, 50, true));
+    assert!((dp.temperature - 0.9).abs() < 1e-6 && (dp.repetition_penalty - 1.05).abs() < 1e-6);
     let dir = tessera_testkit::scratch("qwen3-tts-routes");
     let mut m = mock_model(Some(sc.clone()));
     m.info.name = "qwen3-tts".into();
+    m.info.context = 32_768;
     let post = |p: &str, b: &str| call(&m, &dir, "POST", p, b);
     let (sp, vc, b64) = ("/v1/audio/speech", "/v1/audio/voices", base64(&wav24));
     let q = r#"{"model":"qwen3-tts","input":"7","language":"english","non_streaming_mode":true}"#;
@@ -625,7 +629,7 @@ fn qwen3_tts_flow() {
     }
     for (b, want) in [
         (r#"{"input":"fail","stream":true}"#, 500),
-        (r#"{"input":"hi","max_new_tokens":100000}"#, 400),
+        (r#"{"input":"hi","max_new_tokens":9000}"#, 400),
         (r#"{"input":"hi","language":42}"#, 400),
         (r#"{"input":"hi","non_streaming_mode":"yes"}"#, 400),
         (r#"{"input":"hi","x_vector_only_mode":1}"#, 400),
