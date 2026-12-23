@@ -76,12 +76,12 @@ fn live_and_summary() {
                     {"before": 105.5, "after": 113.8, "spills_after": 0, "unit": "step/s"},
                     {"before": 9880.0, "after": 10615.0, "spills_after": 0, "unit": "tok/s"}
                 ],
-                "evaluated": 54, "skipped": 21, "saved": "tuned/recipe.toml"
+                "evaluated": 54, "skipped": 21, "saved": "tuned/overlay.json"
             }),
         )
         .unwrap();
     assert!(done.contains("EXECUTIVE SCORECARD") && done.contains("NEEDS QUALITY GATE (1)"));
-    assert!(done.contains("step/s") && done.contains("Saved finished recipe to tuned/recipe.toml"));
+    assert!(done.contains("step/s") && done.contains("Saved overlay to tuned/overlay.json"));
     for w in [42, 46, 72, 80, 88] {
         let fin = ui.render_summary_at(w, true, Duration::from_secs(402));
         assert!(

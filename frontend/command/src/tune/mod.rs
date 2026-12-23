@@ -1,6 +1,9 @@
 //! `tune`: scriptable knob tuning and kernel profiling.
 
 pub(crate) mod live;
+mod save;
+#[cfg(test)]
+mod save_test;
 mod store;
 #[cfg(test)]
 mod tune_test;
@@ -10,6 +13,7 @@ pub(crate) mod ui;
 mod ui_test;
 
 use crate::source::{Origin, Source, Stop};
+use save::{Save, overlay_target, save_recipe};
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
 #[cfg(feature = "tern")]
@@ -24,7 +28,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) use store::JournalPaths;
 use store::{
     LocalBackend, MEASURE_TIMEOUT, RemoteBackend, journal_append, journal_commit, journal_read,
-    write_atomic,
 };
 use tessera_script::{Guest, Host, Limits, Script};
 use tessera_tasks::Error;
@@ -155,7 +158,7 @@ pub(crate) struct Tune {
     /// Comma-separated stages: rules, launch, shape, engine, kept, draft.
     #[arg(value = "<list>")]
     pub stages: Vec<String>,
-    /// Recipe file to complete with the tuned fields.
+    /// TOML recipe to complete when the output ends in `.toml`.
     #[arg(value = "<file>")]
     pub base: Option<PathBuf>,
     /// Probe candidate rules in a profile.
@@ -179,7 +182,7 @@ pub(crate) struct Tune {
     pub no_abba: bool,
     /// Enable paired ABBA final confirmation.
     pub abba: bool,
-    /// File path to write the winning overlay.
+    /// Overlay JSON file, or a TOML recipe if `.toml`.
     #[arg(value = "<file>")]
     pub output: Option<PathBuf>,
     /// Print the final result as JSON.
@@ -424,9 +427,10 @@ impl Run<Option<Origin>> for Tune {
         };
         // The journal header binds the base recipe by hash.
         config["base_text"] = base.clone().map_or(Value::Null, Value::String);
-        let save = Save {
+        let mut save = Save {
             output: args.output.clone(),
             base,
+            ..Save::default()
         };
         let journal = JournalPaths::of(&args.extra, args.output.as_deref())?;
         let (driver_sink, captured) = if sink.passthrough() {
@@ -476,6 +480,7 @@ impl Run<Option<Origin>> for Tune {
             None => {
                 let progress = sink.progress();
                 let src = Source::open_or_kind(origin, Some("generate"), progress)?;
+                overlay_target(&mut save, &src, &args.serve)?;
                 let mut options = src.options(&args.serve)?;
                 enable_tune(&mut options, required_streams(&args))?;
                 Rc::new(LocalBackend(crate::task::load(options)?))
@@ -600,13 +605,6 @@ fn load_guest(path: Option<&Path>) -> Result<Guest, Stop> {
     }
 }
 
-/// Where `save` writes, and the recipe it completes.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Save {
-    pub output: Option<PathBuf>,
-    pub base: Option<String>,
-}
-
 /// Callback receiving structured live events from `search.js`.
 pub(crate) type EventHandler = RefCell<dyn FnMut(&Value)>;
 
@@ -724,7 +722,7 @@ fn dispatch(
             }
             Ok(out)
         }
-        "save" => save_recipe(&args, save),
+        "save" => save_recipe(&args, save, backend),
         "journal_read" => journal_read(journal),
         "journal_commit" => journal_commit(journal, &args),
         "journal_append" => journal_append(journal, &args),
@@ -930,43 +928,4 @@ fn settle(
         "settled_draft": kept("draft"),
         "draft_custom": kept("draft_custom"),
     }))
-}
-
-/// Writes tuned fields as `recipe.toml`, or JSON for `.json`.
-pub(crate) fn save_recipe(args: &Value, save: &Save) -> Result<Value, String> {
-    let lower = match (args.get("lower"), args.get("shape")) {
-        (Some(lower), _) => lower.clone(),
-        (None, Some(shape)) => json!({ "shape": shape }),
-        (None, None) => return Err("save expects {\"lower\": {...}} or {\"shape\": [...]}".into()),
-    };
-    let serve = args.get("serve").cloned().unwrap_or_else(|| json!({}));
-    let mut body = json!({ "lower": lower, "serve": serve });
-    if let Some(draft) = args.get("draft") {
-        body["draft"] = draft.clone();
-    }
-    let output = save.output.as_deref();
-    let want_json = args
-        .get("format")
-        .and_then(Value::as_str)
-        .is_some_and(|f| f.eq_ignore_ascii_case("json"))
-        || output
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let text = if want_json {
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?
-        )
-    } else {
-        tessera_recipe::tuned_toml(save.base.as_deref(), &body).map_err(|e| e.to_string())?
-    };
-    let saved_path = match output {
-        Some(path) => {
-            write_atomic(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
-            Value::String(path.display().to_string())
-        }
-        None => Value::Null,
-    };
-    Ok(json!({ "path": saved_path, "text": text }))
 }

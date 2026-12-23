@@ -22,7 +22,7 @@ fn parse(rest: &[String]) -> Result<Args, Stop> {
         .into_args()
 }
 #[derive(Default)]
-struct Mock {
+pub(super) struct Mock {
     shape: RefCell<Vec<Value>>,
     favor: RefCell<Option<String>>,
     applies: RefCell<usize>,
@@ -50,7 +50,7 @@ const KNOBS: [&str; 4] = [
     r#"[{"kernel":"k_attn","name":"w","least":1,"most":5,"default":1},{"kernel":"k_moe","name":"w","least":1,"most":5,"default":1},{"kernel":"k_proj","name":"w","least":1,"most":5,"default":1},{"kernel":"k_q","name":"fp8_q","least":0,"most":1,"default":0},{"kernel":"k_proj","name":"a4","least":0,"most":1,"default":0},{"kernel":"k_attn","name":"fast_exp2","least":0,"most":1,"default":0},{"kernel":"k_moe","name":"gqa_mx8","least":0,"most":1,"default":0},{"kernel":"k_c","name":"m","least":0,"most":1,"default":0,"lossy":true}]"#,
 ];
 impl Mock {
-    fn of(mode: u8) -> Rc<Self> {
+    pub(super) fn of(mode: u8) -> Rc<Self> {
         Rc::new(Self {
             mode,
             ..Self::default()
@@ -89,11 +89,14 @@ const ENG: [(&str, u64); 6] = [
 impl Backend for Mock {
     fn schema(&self) -> Result<Value, String> {
         let (m, k) = (self.mode, self.knobs());
-        let s = if m == 8 {
+        let mut s = if m == 8 {
             json!({"model":"toy","device":"mock-gpu","slots":4,"prefill_rows":256,"ranked":false,"knobs":k})
         } else {
             json!({"model":"toy","device":"mock-gpu","backend":"cuda","chip":"sm_120a","vram_bytes":34359738368u64,"tesserax_version":"0.4.9","slots":4,"prefill_rows":256,"ranked":matches!(m,3|6),"knobs":k,"explain_spots":matches!(m,2|7),"can_reload":m!=7,"explain_phase":m>=10,"apply_force":m>=10})
         };
+        if m == 5 {
+            s["world_size"] = json!(2);
+        }
         Ok(s)
     }
     fn recipe(&self) -> Result<Value, String> {
@@ -276,7 +279,7 @@ fn run_src(mock: Rc<Mock>, args: Args, src: &str) -> Result<(Value, Collect), St
     let j = JournalPaths::of(&args.extra, args.output.as_deref())?;
     let s = Save {
         output: args.output.clone(),
-        base: None,
+        ..Save::default()
     };
     let out = drive(g, "t.js", src, &c, mock, &s, &j, sink, cb, fl)?;
     Ok((out, buf.take()))

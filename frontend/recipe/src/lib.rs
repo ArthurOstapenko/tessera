@@ -43,7 +43,7 @@ pub use profile::{Filter, Host, Profile, Resolved, Selection};
 pub(crate) const RESOLVE_JS: &str = include_str!("resolve.js");
 pub use source::{Source, pin};
 pub use tessera_engine::progress;
-pub use tuned::tuned_toml;
+pub use tuned::{TunedScope, tuned_overlay, tuned_toml};
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};

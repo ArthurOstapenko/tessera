@@ -832,11 +832,11 @@ fn push_footer(ui: &TuneState, out: &mut String, width: usize, compact: bool, p:
         let _ = write!(out, "\n {}RECIPE{}", p.b, p.r);
         if let Some(path) = &ui.final_saved {
             let shown = truncate(path, width.saturating_sub(34));
-            let _ = writeln!(out, "  {}✓ Saved finished recipe to {shown}{}", p.g, p.r);
+            let _ = writeln!(out, "  {}✓ Saved overlay to {shown}{}", p.g, p.r);
         } else {
             let _ = writeln!(
                 out,
-                "  {}Preview run (pass --output recipe.toml to save to disk){}",
+                "  {}Preview run (pass --output overlay.json to save to disk){}",
                 p.d, p.r
             );
         }

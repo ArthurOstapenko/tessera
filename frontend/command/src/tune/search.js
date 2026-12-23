@@ -2446,7 +2446,7 @@ function sayCard(ctx, card, guardRows) {
   host("say", "Left to other steps:\n");
   for (const b of BOUNDARY) host("say", `  ${b.field}: ${b.reason}. Next: ${b.next}\n`);
   if (ctx.saved && ctx.saved.text) host("say", `\n${ctx.saved.text}`);
-  if (ctx.saved && ctx.saved.path) host("note", `saved recipe to ${ctx.saved.path}`);
+  if (ctx.saved && ctx.saved.path) host("note", `saved overlay to ${ctx.saved.path}`);
 }
 
 function finishCancelled(ctx, schema, target, stages) {

@@ -10,7 +10,7 @@ fn tune_block_lifecycle() {
         &json!({
             "kind": "init", "model": "Qwen4-35B-A3B", "device": "RTX 5090",
             "regimes": [{"target": "decode", "streams": 1, "prompt_tokens": 128}],
-            "stages": ["rules", "launch"], "max_trials": 20, "output": "tuned.toml"
+            "stages": ["rules", "launch"], "max_trials": 20, "output": "overlay.json"
         }),
         t0,
     );
@@ -33,13 +33,13 @@ fn tune_block_lifecycle() {
     assert!(live.contains("Disabled GPU kernel launch overlap"));
 
     state.tune(
-        &json!({"kind": "done", "scorecard": [{"before": 100.0, "after": 103.5, "spills_after": 0}], "evaluated": 12, "skipped": 2, "saved": "tuned.toml"}),
+        &json!({"kind": "done", "scorecard": [{"before": 100.0, "after": 103.5, "spills_after": 0}], "evaluated": 12, "skipped": 2, "saved": "overlay.json"}),
         Duration::from_secs(30),
     );
     let done = format!("{:?}", state.view(Duration::from_secs(30)));
     assert!(done.contains("Complete"));
     assert!(done.contains("Needs Quality Gate (1)"));
-    assert!(done.contains("tuned.toml"));
+    assert!(done.contains("overlay.json"));
 
     let mut cancelled = crate::tune_state::TuneState::default();
     let msg = cancelled

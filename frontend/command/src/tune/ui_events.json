@@ -1,5 +1,5 @@
 [
-  ["init", {"model": "Qwen4-35B-A3B", "device": "NVIDIA RTX 5090", "ranked": false, "regimes": [{"label": "128x32x1:decode", "target": "decode", "streams": 1, "prompt_tokens": 128}, {"label": "128x32x4:decode", "target": "decode", "streams": 4, "prompt_tokens": 128}, {"label": "2048x1x1:prefill", "target": "prefill", "streams": 1, "prompt_tokens": 2048}], "stages": ["rules", "launch", "shape", "engine"], "max_trials": 60, "output": "tuned/recipe.toml"}],
+  ["init", {"model": "Qwen4-35B-A3B", "device": "NVIDIA RTX 5090", "ranked": false, "regimes": [{"label": "128x32x1:decode", "target": "decode", "streams": 1, "prompt_tokens": 128}, {"label": "128x32x4:decode", "target": "decode", "streams": 4, "prompt_tokens": 128}, {"label": "2048x1x1:prefill", "target": "prefill", "streams": 1, "prompt_tokens": 2048}], "stages": ["rules", "launch", "shape", "engine"], "max_trials": 60, "output": "tuned/overlay.json"}],
   ["baseline", {"drafted": false, "regimes": [{"score": 138.2, "spills": 0}, {"score": 105.5, "spills": 0}, {"score": 9880.0, "spills": 0}]}],
   ["parity", {"enabled": true}],
   ["stage_start", {"stage": "rules", "regime_index": 0}],
