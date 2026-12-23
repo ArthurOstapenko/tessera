@@ -1,9 +1,9 @@
 //! Generation through the engine thread's queue.
 
 use crate::api::{
-    AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, LiveSequence,
-    Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob, channel,
-    collect, image_slots,
+    AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, EncodedImage, Finish, Generator,
+    LiveSequence, Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob,
+    channel, collect, image_slots,
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
@@ -265,6 +265,12 @@ impl Generator for Queued {
         let aud = self.generate.audio.as_ref();
         aud.ok_or("this model has no audio encoder")?
             .encode(prompt, pcm)
+    }
+
+    fn encode_image(&self, image: &[u8]) -> Result<EncodedImage, Error> {
+        let vis = self.generate.vision.as_ref();
+        vis.ok_or("this model has no vision tower")?
+            .encode_image(image)
     }
 
     fn prepare_visual(

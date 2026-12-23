@@ -289,7 +289,7 @@ impl RealtimeSession {
             ClientEvent::Other { event_id, body } => {
                 let kind = body["type"].as_str().unwrap_or_default();
                 if let Some(dialog) = &self.dialog {
-                    return match Action::parse(kind, &body) {
+                    return match Action::parse(kind, &body, event_id.clone()) {
                         Ok(action) => dialog.send(action),
                         Err(msg) => self.send_err(
                             tx,

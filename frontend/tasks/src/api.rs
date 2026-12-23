@@ -251,12 +251,30 @@ pub enum Step {
     Error { message: String, retryable: bool },
 }
 
+/// One encoded image ready to place into rendered prompts.
+#[derive(Clone, Debug)]
+pub struct EncodedImage {
+    pub embeddings: Vec<f32>,
+    pub hidden: usize,
+    pub len: u32,
+    pub grid_h: u32,
+    pub grid_w: u32,
+    pub row_stride: u32,
+    pub image_token: u32,
+    pub prepend: bool,
+}
+
 /// Takes each step. Returns false when it wants no more.
 pub type Sink = Box<dyn FnMut(Step) -> bool + Send>;
 
 /// Answers a prompt, a step at a time, into `sink`.
 pub trait Generator: Send + Sync {
     fn generate(&self, prompt: Vec<u32>, params: Params, sink: Sink) -> Result<(), Error>;
+
+    /// Encodes one image through the vision tower for reuse.
+    fn encode_image(&self, _image: &[u8]) -> Result<EncodedImage, Error> {
+        Err("this model has no vision tower".into())
+    }
 
     /// Encodes images and expands placeholder tokens before generation.
     fn prepare_visual(
@@ -334,6 +352,18 @@ pub trait Generator: Send + Sync {
 pub trait LiveSequence: Send {
     /// Makes the rows `tokens`. Returns the rows kept.
     fn set(&mut self, tokens: Vec<u32>) -> Result<usize, Error>;
+
+    /// Makes the rows `(tokens, visual)`. Returns rows kept.
+    fn set_visual(
+        &mut self,
+        tokens: Vec<u32>,
+        visual: Option<Arc<VisualPrompt>>,
+    ) -> Result<usize, Error> {
+        if visual.is_some() {
+            return Err("this live sequence has no vision support".into());
+        }
+        self.set(tokens)
+    }
 
     /// The chance of each of `ids` as the next token.
     fn peek(&mut self, ids: Vec<u32>) -> Result<Vec<f32>, Error>;

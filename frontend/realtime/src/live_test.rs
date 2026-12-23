@@ -1,7 +1,7 @@
 use crate::live::{Input, LiveWire, close, create};
 use crate::peer::Peer;
 use crate::playout::{FRAME, Playout, RATE};
-use crate::realtime_test::{Answers, Mock, done_step, model, prompt};
+use crate::realtime_test::{Answers, Mock, Prompted, done_step, model, prompt};
 use crate::wire::Wire;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -96,31 +96,55 @@ pub(crate) fn listen(heard: &Receiver<Input>, loud: bool) {
     panic!("speaker never turned loud: {loud}");
 }
 
-#[test]
-fn live_call() {
-    let stub = Arc::new(Mock(false));
-    let mut m = model(stub.clone());
-    assert_eq!(create(&m, &post(PATH, &json!({}))).status, 404);
-    let (tx, replies) = channel();
+/// Fails unless the next error has `code`.
+pub(crate) fn refused(heard: &Receiver<Input>, code: &str) {
+    assert_eq!(wait(heard, "error")["error"]["code"], code);
+}
+
+pub(crate) fn speak(mic: &LiveWire) {
+    let tone = |i: usize| (((i as f32 * 0.13).sin() * 12000.0) as i16).to_le_bytes();
+    let tone: Vec<u8> = (0..RATE as usize / 2).flat_map(tone).collect();
+    let talk = json!({"type":"response.output_audio.delta","item_id":"i","delta":base64(&tone)});
+    mic.send(talk).unwrap();
+}
+
+/// A speaking model that calls functions, and its prompts.
+pub(crate) fn caller(
+    chat: impl FnOnce(ResponseParser) -> Arc<dyn Chat>,
+    live: bool,
+) -> (Model, Receiver<Prompted>) {
+    let (stub, (tx, replies)) = (Arc::new(Mock(false)), channel());
     let cfg = r#"{"response_template":{"fields":{"tool_calls":{"open":"<call>","close":"</call>","content":"json"}}}}"#;
     let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
-    m.chat = Some(Arc::new(Caller(parser)));
-    m.generator = Some(Arc::new(Answers(tx, false)));
+    let mut m = model(stub.clone());
+    m.chat = Some(chat(parser));
+    m.generator = Some(Arc::new(Answers(tx, live, None)));
     m.speech = Some(Arc::new(crate::voice_test::Engine::default()));
     m.stream_asr = Some(stub);
+    (m, replies)
+}
+
+#[test]
+fn live_call() {
+    let bare = model(Arc::new(Mock(false)));
+    assert_eq!(create(&bare, &post(PATH, &json!({}))).status, 404);
+    let (m, replies) = caller(|parser| Arc::new(Caller(parser)), false);
     let sdp = json!({"type":"webrtc","sdp":"v=0"});
     let other = json!({"session":{"model":"other"},"transport":sdp});
     assert_eq!(create(&m, &post(PATH, &other)).status, 404);
+    let image = json!([{"type":"input_image","image_url":"AQID"}]);
+    let image = json!({"input":[{"type":"message","role":"user","content":image}]});
     for (session, transport, param) in [
+        (image, &sdp, "session.input"),
         (json!({}), &json!({"type":"sip"}), "transport.type"),
         (json!({}), &sdp, "transport.sdp"),
         (json!({"input":[{}]}), &sdp, "session.input"),
         (json!({"delegation":{}}), &sdp, "session.delegation"),
     ] {
         let ask = json!({"session":session,"transport":transport});
-        let refused = create(&m, &post(PATH, &ask));
-        assert_eq!(refused.status, 400);
-        assert_eq!(body(refused)["error"]["param"], param);
+        let answer = create(&m, &post(PATH, &ask));
+        assert_eq!(answer.status, 400);
+        assert_eq!(body(answer)["error"]["param"], param);
     }
 
     let said = |role: &str, text: &str| json!({"type":"message","role":role,"content":[{"type":"input_text","text":text}]});
@@ -145,10 +169,7 @@ fn live_call() {
     listen(&heard, false);
 
     // The model hands a spoken request to the client.
-    let tone = |i: usize| (((i as f32 * 0.13).sin() * 12000.0) as i16).to_le_bytes();
-    let tone: Vec<u8> = (0..RATE as usize / 2).flat_map(tone).collect();
-    let talk = json!({"type":"response.output_audio.delta","item_id":"i","delta":base64(&tone)});
-    mic.send(talk).unwrap();
+    speak(&mic);
     let words = wait(&heard, "session.input_transcript.delta");
     assert!(words["end_ms"].as_u64() > words["start_ms"].as_u64());
     let (ids, mut sink) = replies.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -166,21 +187,13 @@ fn live_call() {
     let muted = wait(&heard, "session.input_audio.muted");
     assert_eq!(muted["client_event_id"], "event_2");
     mic.emit(json!({"type":"nope"}));
-    let refused = wait(&heard, "error");
-    assert_eq!(refused["error"]["client_event_id"], "event_3");
-    for (ev, code) in [
-        (
-            json!({"type":"session.update","session":{}}),
-            "immutable_field_update",
-        ),
-        (
-            json!({"type":"response.item.create","item":{}}),
-            "unsupported_event",
-        ),
-        (json!({"type":"response.create"}), "unsupported_event"),
-    ] {
-        mic.emit(ev);
-        assert_eq!(wait(&heard, "error")["error"]["code"], code);
+    let error = wait(&heard, "error");
+    assert_eq!(error["error"]["client_event_id"], "event_3");
+    mic.emit(json!({"type":"session.update","session":{}}));
+    refused(&heard, "immutable_field_update");
+    for kind in ["response.item.create", "response.create"] {
+        mic.emit(json!({"type":kind,"item":{}}));
+        refused(&heard, "unsupported_event");
     }
 
     let hangup = format!("{PATH}/{}/close", session["id"].as_str().unwrap());

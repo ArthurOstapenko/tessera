@@ -4,7 +4,7 @@ use super::{Answer, Generate, Job};
 use crate::Error;
 use crate::api::{LiveSequence, Params, Sink};
 use std::sync::{Arc, mpsc};
-use tessera_engine::{Batch, LiveId, LiveMark};
+use tessera_engine::{Batch, LiveId, LiveMark, VisualPrompt};
 
 /// The engine thread's queue, and its wakeup.
 #[derive(Clone)]
@@ -61,9 +61,18 @@ impl Live {
 
 impl LiveSequence for Live {
     fn set(&mut self, tokens: Vec<u32>) -> Result<usize, Error> {
+        self.set_visual(tokens, None)
+    }
+
+    fn set_visual(
+        &mut self,
+        tokens: Vec<u32>,
+        visual: Option<Arc<VisualPrompt>>,
+    ) -> Result<usize, Error> {
         let id = self.id;
-        self.line
-            .call(true, move |batch| batch.live_set(id, &tokens))
+        self.line.call(true, move |batch| {
+            batch.live_set_visual(id, &tokens, visual)
+        })
     }
 
     fn peek(&mut self, ids: Vec<u32>) -> Result<Vec<f32>, Error> {

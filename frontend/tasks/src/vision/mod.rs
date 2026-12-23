@@ -5,6 +5,7 @@ pub mod tower;
 use crate::Error;
 pub(crate) use tessera_engine::codec::decode_image;
 use tessera_http::base64_decode_any;
+pub use tower::{build_visual, expand_spans};
 
 /// Decodes an image data URI or raw base64 string.
 pub fn decode_uri(uri: &str) -> Result<Vec<u8>, Error> {

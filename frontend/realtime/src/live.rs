@@ -394,7 +394,7 @@ impl Live {
             // Chat templates refuse a system message after the first.
             ("session.thinking.append", Some(text)) => {
                 let note = format!("[Status note from the agent, not from the user: {text}]");
-                self.act(Action::Item(Message::text("user", note)))?;
+                self.act(Action::text_item(Message::text("user", note)))?;
                 None
             }
             (
@@ -475,12 +475,16 @@ impl Setup {
             if developer {
                 item["role"] = json!("system");
             }
-            let parsed = Action::parse("conversation.item.create", &json!({"item":item}));
+            let parsed = Action::parse("conversation.item.create", &json!({"item":item}), None);
             actions.push(
                 match parsed.map_err(|why| refuse((why, "session.input")))? {
                     // Chat templates take one system message, the first.
-                    Action::Item(msg) if msg.role == "system" => {
+                    Action::Item { msg, .. } if msg.role == "system" => {
                         Action::Instruct(msg.content.unwrap_or_default())
+                    }
+                    // Delegation renders this history as text only.
+                    Action::Item { images, .. } if !images.is_empty() => {
+                        return Err(refuse(("expected a text part", "session.input")));
                     }
                     action => action,
                 },

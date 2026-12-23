@@ -5,6 +5,7 @@ mod delegate;
 #[cfg(test)]
 mod delegate_test;
 mod dialog;
+mod items;
 mod live;
 #[cfg(test)]
 mod live_test;

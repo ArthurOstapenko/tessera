@@ -3,7 +3,8 @@
 use super::{Batch, Seq};
 use crate::kept::{ExactAdopt, SnapTrack};
 use crate::sample::Target;
-use crate::{Error, Event, Hooks, Reason, Request, Row, Sink};
+use crate::{Error, Event, Hooks, Reason, Request, Row, Sink, VisualPrompt};
+use std::sync::Arc;
 use tessera_engine_forward::{Live, LiveMark};
 
 /// A live sequence: its slot, and which one held it.
@@ -61,13 +62,6 @@ impl Batch<'_> {
     }
 
     /// Feeds `tokens` after the held rows, keeping the last logits.
-    pub fn live_append(&mut self, id: LiveId, tokens: &[u32]) -> Result<(), Error> {
-        self.with_live(id, |b, live| {
-            live.idle()?;
-            b.live_feed(live, id.0, tokens)
-        })
-    }
-
     fn live_feed(&mut self, live: &mut Live, slot: u32, tokens: &[u32]) -> Result<(), Error> {
         if live.tokens().len() + tokens.len() > self.engine.context {
             return Err(Error::Live("the rows pass the context"));
@@ -93,21 +87,41 @@ impl Batch<'_> {
 
     /// Makes the held rows `tokens`. Returns the rows kept.
     pub fn live_set(&mut self, id: LiveId, tokens: &[u32]) -> Result<usize, Error> {
+        self.live_set_visual(id, tokens, None)
+    }
+
+    /// Makes held rows `(tokens, visual)`. Returns rows kept.
+    pub fn live_set_visual(
+        &mut self,
+        id: LiveId,
+        tokens: &[u32],
+        visual: Option<Arc<VisualPrompt>>,
+    ) -> Result<usize, Error> {
         if tokens.is_empty() {
             return Err(Error::Live("no tokens"));
         }
-        if let Some(prefix) = self.live_tokens(id)
-            && tokens.len() > prefix.len()
-            && let Some(suffix) = tokens.strip_prefix(prefix)
+        let visual = visual.filter(|v| !v.spans.is_empty());
+        if let Some(v) = &visual
+            && v.spans.iter().any(|s| {
+                s.pos
+                    .checked_add(s.len)
+                    .is_none_or(|e| e as usize > tokens.len())
+            })
         {
-            self.live_append(id, suffix)?;
-            return Ok(tokens.len() - suffix.len());
+            return Err(Error::Live("visual span passes the prompt"));
         }
         self.with_live(id, |b, live| {
             live.idle()?;
-            let (keep, from) = live.plan(tokens, b.engine.stateful());
+            if tokens.len() > b.engine.context {
+                return Err(Error::Live("the rows pass the context"));
+            }
+            let (keep, from) = live.plan(tokens, visual.as_deref(), b.engine.stateful())?;
             if keep < live.tokens().len() {
                 live.cut(&mut *b.engine, b.kept.as_mut(), id.0, (keep, from))?;
+            }
+            if !live.same_visual(visual.as_deref()) {
+                b.engine.set_slot_visual(id.0, visual.as_deref().cloned());
+                live.set_visual(visual);
             }
             b.live_feed(live, id.0, &tokens[live.tokens().len()..])?;
             Ok(keep)
@@ -199,7 +213,12 @@ impl Batch<'_> {
         }
         if let Some(live) = self.live[id.0 as usize].take() {
             let written = live.tokens().len();
-            self.release_slot(id.0, live.tokens().to_vec(), Vec::new(), (written, None));
+            self.release_slot(
+                id.0,
+                live.tokens().to_vec(),
+                Vec::new(),
+                (written, live.visual()),
+            );
         }
     }
 

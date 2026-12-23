@@ -1,7 +1,10 @@
 //! Prefill of an open user turn, and the end-of-turn score.
 
+use crate::items::Images;
 use serde_json::Value;
+use std::sync::Arc;
 use tessera_chat::{Message, RenderOptions};
+use tessera_engine::VisualPrompt;
 use tessera_tasks::Error;
 use tessera_tasks::api::{Chat, LiveSequence, Tokens};
 
@@ -9,10 +12,11 @@ use tessera_tasks::api::{Chat, LiveSequence, Tokens};
 pub(crate) const SENTINEL: &str = "PREFILLSLOT";
 
 /// Chat state around one open user turn.
-pub struct Prompt<'a> {
+pub(crate) struct Prompt<'a> {
     pub chat: &'a dyn Chat,
     pub tokens: &'a dyn Tokens,
     pub history: &'a mut Vec<Message>,
+    pub images: &'a mut Images,
     /// Becomes the first, system message of each render.
     pub instructions: Option<&'a str>,
     pub tools: &'a [Value],
@@ -23,21 +27,24 @@ pub struct Prompt<'a> {
 struct Frame {
     before: String,
     after: String,
+    order: Vec<usize>,
 }
 
 struct Cut {
     frame: Frame,
     /// Rows through all but the held word.
     stable: Vec<u32>,
+    stable_vis: Option<Arc<VisualPrompt>>,
     /// Rows through the held word, before the turn close.
     through: Vec<u32>,
+    visual: Option<Arc<VisualPrompt>>,
 }
 
 impl Prompt<'_> {
     /// Rows become the prompt through all but the last word.
     pub fn stable(&mut self, live: &mut dyn LiveSequence, text: &str) -> Result<(), Error> {
         let cut = self.cut(text.trim())?;
-        live.set(cut.stable)?;
+        live.set_visual(cut.stable, cut.stable_vis)?;
         Ok(())
     }
 
@@ -48,7 +55,7 @@ impl Prompt<'_> {
             return Ok(None);
         }
         let cut = self.cut(text)?;
-        let whole = self.encode(&cut.frame, text, &cut.frame.after)?;
+        let (whole, _) = self.encode(&cut.frame, text, &cut.frame.after)?;
         self.fit(whole.len())?;
         let Some(close) = whole
             .strip_prefix(cut.through.as_slice())
@@ -56,9 +63,9 @@ impl Prompt<'_> {
         else {
             return Ok(None);
         };
-        live.set(cut.stable)?;
+        live.set_visual(cut.stable, cut.stable_vis)?;
         live.mark()?;
-        match peek_close(live, cut.through, *close) {
+        match peek_close(live, cut.through, cut.visual, *close) {
             Ok(chance) => Ok(Some(chance)),
             Err(e) => Err(match live.rewind() {
                 Ok(()) => e,
@@ -71,19 +78,28 @@ impl Prompt<'_> {
         let frame = self.frame()?;
         let held = text.rfind(char::is_whitespace);
         let head = held.map_or("", |at| text[..at].trim_end());
-        let through = self.encode(&frame, text, "")?;
+        let (through, visual) = self.encode(&frame, text, "")?;
         self.fit(through.len())?;
-        let mut stable = self.encode(&frame, head, "")?;
+        let (mut stable, stable_vis) = self.encode(&frame, head, "")?;
         let same = stable
             .iter()
             .zip(&through)
             .take_while(|(a, b)| a == b)
             .count();
         stable.truncate(same);
+        if let Some(v) = &stable_vis
+            && v.spans
+                .iter()
+                .any(|s| (s.pos + s.len) as usize > stable.len())
+        {
+            return Err("prompt prefix diverged inside a visual span".into());
+        }
         Ok(Cut {
             frame,
             stable,
+            stable_vis,
             through,
+            visual,
         })
     }
 
@@ -95,7 +111,7 @@ impl Prompt<'_> {
             slot.push('X');
         }
         let data = self.chat.data(&slot)?;
-        let rendered = self.render(&slot)?;
+        let (rendered, order) = self.render(&slot)?;
         let mut found = rendered.match_indices(&data);
         let (Some((at, _)), None) = (found.next(), found.next()) else {
             return Err("the chat template must render the user text once".into());
@@ -103,10 +119,11 @@ impl Prompt<'_> {
         Ok(Frame {
             before: rendered[..at].into(),
             after: rendered[at + data.len()..].into(),
+            order,
         })
     }
 
-    fn render(&mut self, text: &str) -> Result<String, Error> {
+    fn render(&mut self, text: &str) -> Result<(String, Vec<usize>), Error> {
         if let Some(instructions) = self.instructions {
             self.history
                 .insert(0, Message::text("system", instructions));
@@ -117,7 +134,9 @@ impl Prompt<'_> {
             tools: self.tools,
             ..RenderOptions::default()
         };
-        let out = self.chat.render_options(self.history.as_slice(), &options);
+        let out = self
+            .chat
+            .render_multimodal(self.history.as_slice(), &options);
         self.history.pop();
         if self.instructions.is_some() {
             self.history.remove(0);
@@ -126,10 +145,17 @@ impl Prompt<'_> {
     }
 
     /// Ids of the prompt through `text`, then `after`.
-    fn encode(&self, frame: &Frame, text: &str, after: &str) -> Result<Vec<u32>, Error> {
+    fn encode(
+        &mut self,
+        frame: &Frame,
+        text: &str,
+        after: &str,
+    ) -> Result<(Vec<u32>, Option<Arc<VisualPrompt>>), Error> {
         let data = self.chat.data(text)?;
-        self.tokens
-            .encode_chat(&[frame.before.as_str(), &data, after].concat())
+        let raw = self
+            .tokens
+            .encode_chat(&[frame.before.as_str(), &data, after].concat())?;
+        self.images.expand(raw, &frame.order)
     }
 
     fn fit(&self, rows: usize) -> Result<(), Error> {
@@ -143,8 +169,13 @@ impl Prompt<'_> {
     }
 }
 
-fn peek_close(live: &mut dyn LiveSequence, through: Vec<u32>, close: u32) -> Result<f32, Error> {
-    live.set(through)?;
+fn peek_close(
+    live: &mut dyn LiveSequence,
+    through: Vec<u32>,
+    visual: Option<Arc<VisualPrompt>>,
+    close: u32,
+) -> Result<f32, Error> {
+    live.set_visual(through, visual)?;
     let chances = live.peek(vec![close])?;
     match chances[..] {
         [chance] if chance.is_finite() => Ok(chance),

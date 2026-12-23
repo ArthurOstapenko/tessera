@@ -1,6 +1,7 @@
 //! Shared vision tower worker thread for multimodal chat models.
 
 use crate::Error;
+use crate::api::EncodedImage;
 use crate::worker::spawn_ready;
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::DecoderVision;
@@ -149,43 +150,46 @@ impl VisionTower {
         self.codec.image_marks()
     }
 
+    /// Encodes one image for reuse across turns.
+    pub fn encode_image(&self, raw_image: &[u8]) -> Result<EncodedImage, Error> {
+        let (embeddings, hidden, raw_spans) = self.codec.encode(self, &[raw_image.to_vec()])?;
+        let [(len, embed_off, grid_h, grid_w, row_stride)] = raw_spans.as_slice() else {
+            return Err(format!("expected one visual span, got {}", raw_spans.len()).into());
+        };
+        if *embed_off != 0 {
+            return Err("unexpected nonzero visual span offset".into());
+        }
+        Ok(EncodedImage {
+            embeddings,
+            hidden,
+            len: *len,
+            grid_h: *grid_h,
+            grid_w: *grid_w,
+            row_stride: *row_stride,
+            image_token: self.image_token,
+            prepend: self.codec.prepend_visual(),
+        })
+    }
+
     /// Encodes images and expands placeholder tokens.
     pub fn encode(
         &self,
         prompt: Vec<u32>,
         raw_images: &[Vec<u8>],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
-        let (all_embeds, hidden, raw_spans) = self.codec.encode(self, raw_images)?;
+        let (embeddings, hidden, raw_spans) = self.codec.encode(self, raw_images)?;
         if self.codec.prepend_visual() {
-            let total = raw_spans.first().map_or(0, |s| s.0 as usize);
-            let text: Vec<u32> = prompt
-                .into_iter()
-                .filter(|&id| id != self.image_token)
-                .collect();
-            let mut expanded = Vec::with_capacity(total + text.len());
-            expanded.resize(total, self.image_token);
-            expanded.extend_from_slice(&text);
-            let spans = raw_spans
-                .into_iter()
-                .map(|(len, embed_off, grid_h, grid_w, row_stride)| VisualSpan {
-                    pos: 0,
-                    len,
-                    embed_off,
-                    grid_h,
-                    grid_w,
-                    row_stride,
-                })
-                .collect();
+            let (expanded, spans) = prepend_spans(prompt, self.image_token, &raw_spans);
             return Ok((
                 expanded,
                 VisualPrompt {
-                    embeddings: all_embeds,
+                    embeddings,
                     hidden,
                     spans,
                 },
             ));
         }
-        expand_prompt(prompt, self.image_token, raw_spans, all_embeds, hidden)
+        expand_prompt(prompt, self.image_token, raw_spans, embeddings, hidden)
     }
 }
 
@@ -213,15 +217,37 @@ const _: () = {
     let _ = <VisionTower as Tower>::params;
 };
 
-/// Expands single placeholder tokens into full visual spans.
-pub(crate) fn expand_prompt(
+fn prepend_spans(
     prompt: Vec<u32>,
     image_token: u32,
-    raw_spans: Vec<RawSpan>,
-    embeddings: Vec<f32>,
-    hidden: usize,
-) -> Result<(Vec<u32>, VisualPrompt), Error> {
-    let mut expanded = Vec::with_capacity(prompt.len() + embeddings.len() / hidden.max(1));
+    raw_spans: &[RawSpan],
+) -> (Vec<u32>, Vec<VisualSpan>) {
+    let total = raw_spans.first().map_or(0, |s| s.0 as usize);
+    let text: Vec<u32> = prompt.into_iter().filter(|&id| id != image_token).collect();
+    let mut expanded = Vec::with_capacity(total + text.len());
+    expanded.resize(total, image_token);
+    expanded.extend_from_slice(&text);
+    let spans = raw_spans
+        .iter()
+        .map(|&(len, embed_off, grid_h, grid_w, row_stride)| VisualSpan {
+            pos: 0,
+            len,
+            embed_off,
+            grid_h,
+            grid_w,
+            row_stride,
+        })
+        .collect();
+    (expanded, spans)
+}
+
+fn place_spans(
+    prompt: Vec<u32>,
+    image_token: u32,
+    raw_spans: &[RawSpan],
+) -> Result<(Vec<u32>, Vec<VisualSpan>), Error> {
+    let extra: usize = raw_spans.iter().map(|s| s.0 as usize).sum();
+    let mut expanded = Vec::with_capacity(prompt.len() + extra);
     let mut spans = Vec::with_capacity(raw_spans.len());
     let mut img_i = 0usize;
     for tok in prompt {
@@ -250,6 +276,70 @@ pub(crate) fn expand_prompt(
         )
         .into());
     }
+    Ok((expanded, spans))
+}
+
+/// Expands single placeholders using pre-encoded images without copying floats.
+pub fn expand_spans(
+    prompt: Vec<u32>,
+    images: &[&EncodedImage],
+) -> Result<(Vec<u32>, Vec<VisualSpan>), Error> {
+    let Some(first) = images.first() else {
+        return Ok((prompt, Vec::new()));
+    };
+    let (image_token, prepend) = (first.image_token, first.prepend);
+    let mut raw_spans = Vec::with_capacity(images.len());
+    let mut total = 0u32;
+    for img in images {
+        if img.image_token != image_token || img.prepend != prepend || img.hidden != first.hidden {
+            return Err("mismatched encoded image layout".into());
+        }
+        raw_spans.push((img.len, total, img.grid_h, img.grid_w, img.row_stride));
+        total = total
+            .checked_add(img.len)
+            .ok_or("visual token count overflow")?;
+    }
+    if prepend {
+        let merged = if total > 0 {
+            vec![(total, 0, 1, total, total)]
+        } else {
+            Vec::new()
+        };
+        return Ok(prepend_spans(prompt, image_token, &merged));
+    }
+    place_spans(prompt, image_token, &raw_spans)
+}
+
+/// Concatenates pre-encoded image embeddings into one `VisualPrompt`.
+pub fn build_visual(
+    images: &[&EncodedImage],
+    spans: Vec<VisualSpan>,
+) -> Result<VisualPrompt, Error> {
+    let hidden = images.first().map_or(0, |i| i.hidden);
+    let total: usize = images.iter().map(|i| i.embeddings.len()).sum();
+    let mut embeddings = Vec::with_capacity(total);
+    for img in images {
+        if img.hidden != hidden {
+            return Err("mismatched vision hidden size".into());
+        }
+        embeddings.extend_from_slice(&img.embeddings);
+    }
+    Ok(VisualPrompt {
+        embeddings,
+        hidden,
+        spans,
+    })
+}
+
+/// Expands single placeholder tokens into full visual spans.
+pub(crate) fn expand_prompt(
+    prompt: Vec<u32>,
+    image_token: u32,
+    raw_spans: Vec<RawSpan>,
+    embeddings: Vec<f32>,
+    hidden: usize,
+) -> Result<(Vec<u32>, VisualPrompt), Error> {
+    let (expanded, spans) = place_spans(prompt, image_token, &raw_spans)?;
     Ok((
         expanded,
         VisualPrompt {

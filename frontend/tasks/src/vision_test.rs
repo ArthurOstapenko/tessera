@@ -1,7 +1,7 @@
-use super::api::{EmbedMessage, EmbedPart, Image};
+use super::api::{EmbedMessage, EmbedPart, EncodedImage, Image};
 use super::embed::format_chat;
 use super::vision::tower::expand_prompt;
-use super::vision::{decode_image, decode_uri};
+use super::vision::{build_visual, decode_image, decode_uri, expand_spans};
 use tessera_http::base64;
 
 #[test]
@@ -62,5 +62,30 @@ fn mrope_and_expansion() {
     assert_eq!(
         (vp.spans[0].pos, vp.spans[0].len, vp.spans[0].row_stride),
         (1, 6, 3)
+    );
+    let enc = |v: f32, prepend| EncodedImage {
+        embeddings: vec![v; 4],
+        hidden: 2,
+        len: 2,
+        grid_h: 1,
+        grid_w: 2,
+        row_stride: 2,
+        image_token: 99,
+        prepend,
+    };
+    let (e1, e2) = (enc(1.0, false), enc(2.0, false));
+    let (et, es) = expand_spans(vec![10, 99, 11, 99], &[&e1, &e2]).unwrap();
+    let ev = build_visual(&[&e1, &e2], es).unwrap();
+    assert_eq!(et, [10, 99, 99, 11, 99, 99]);
+    assert_eq!(
+        (ev.spans[0].pos, ev.spans[1].pos, ev.spans[1].embed_off),
+        (1, 4, 2)
+    );
+    assert_eq!(ev.embed_at(4), Some(&[2.0, 2.0][..]));
+    let (p1, p2) = (enc(3.0, true), enc(4.0, true));
+    let (pt, ps) = expand_spans(vec![10, 99, 11], &[&p1, &p2]).unwrap();
+    assert_eq!(
+        (pt, ps[0].pos, ps[0].len),
+        (vec![99, 99, 99, 99, 10, 11], 0, 4)
     );
 }

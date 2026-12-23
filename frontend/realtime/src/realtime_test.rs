@@ -1,10 +1,12 @@
 use crate::audio::{AudioFormat, AudioIn};
+use crate::prefill_test::{Bytes, Live, VisLog};
 use crate::route;
 use crate::vad::{EnergyVad, ServerVad, TurnManager, VadAction};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::Duration;
 use tessera_http::{Limits, Request, Response, base64, run};
 use tessera_tasks::{Error, api::*};
 use tessera_testkit::{tcp_bind, tcp_connect};
@@ -141,17 +143,34 @@ impl Chat for Mock {
             .collect())
     }
 }
-pub(crate) struct Answers(pub std::sync::mpsc::Sender<(Vec<u32>, Sink)>, pub bool);
+/// A prompt, and where its answer goes.
+pub(crate) type Prompted = (Vec<u32>, Sink);
+pub(crate) struct Answers(
+    pub std::sync::mpsc::Sender<Prompted>,
+    pub bool,
+    pub Option<VisLog>,
+);
 impl Generator for Answers {
+    fn encode_image(&self, b: &[u8]) -> Result<EncodedImage, Error> {
+        self.2.as_ref().ok_or("no vision")?.lock().unwrap().0 += 1;
+        Ok(EncodedImage {
+            embeddings: vec![b[0] as f32; 4],
+            hidden: 2,
+            len: 2,
+            grid_h: 1,
+            grid_w: 2,
+            row_stride: 2,
+            image_token: b'I' as u32,
+            prepend: false,
+        })
+    }
     fn generate(&self, prompt: Vec<u32>, _: Params, sink: Sink) -> Result<(), Error> {
-        self.0
-            .send((prompt, sink))
-            .map_err(|_| "test stopped".into())
+        self.0.send((prompt, sink)).map_err(|_| "stopped".into())
     }
     fn open_live(&self) -> Result<Option<Box<dyn LiveSequence>>, Error> {
-        Ok(self
-            .1
-            .then(|| Box::new(crate::prefill_test::Live::with_tx(self.0.clone())) as _))
+        let log = self.2.clone().unwrap_or_default();
+        let make = || Box::new(Live(vec![], false, Some(self.0.clone()), vec![], log)) as _;
+        Ok(self.1.then(make))
     }
 }
 fn handshake(
@@ -302,17 +321,17 @@ fn realtime_pipeline() {
 fn conversation(mut model: Model, stub: Arc<Mock>) {
     let (tx, replies) = std::sync::mpsc::channel();
     model.chat = Some(stub.clone());
-    model.generator = Some(Arc::new(Answers(tx, false)));
+    model.generator = Some(Arc::new(Answers(tx, false, None)));
     let mut s = start_ws(stub.clone(), Some(model));
     let timeout = std::time::Duration::from_secs(5);
     assert_eq!(read_json(&mut s)["type"], "session.created");
+    assert_eq!(ask(&mut s, &picture("user", PNG))["error"]["event_id"], "p");
     let config =
         r#"{"type":"session.update","session":{"instructions":"A","turn_detection":null}}"#;
     let nulls = r#"{"type":"session.update","session":{"instructions":null,"tools":null,"voice":null,"output_audio_format":null,"turn_detection":{"type":"server_vad","threshold":0.5,"silence_duration_ms":null,"create_response":null,"interrupt_response":null}}}"#;
     assert_eq!(ask(&mut s, nulls)["type"], "session.updated");
-    let det = crate::output::Detection::parse(
-        &serde_json::json!({"turn_detection":{"silence_duration_ms":null}}),
-    );
+    let det =
+        crate::output::Detection::parse(&json!({"turn_detection":{"silence_duration_ms":null}}));
     assert!(!det.unwrap().explicit_silence);
     let cancel_null = br#"{"type":"response.cancel","response_id":null}"#;
     send_frame(&mut s, 1, cancel_null);
@@ -347,30 +366,57 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     drop(replies.recv_timeout(timeout).unwrap());
     assert_eq!(read_json(&mut s)["type"], "error");
     assert_eq!(read_json(&mut s)["response"]["status"], "failed");
-    // Speculative turn failure stays silent and unblocks commit.
-    let (tx2, r2) = std::sync::mpsc::channel();
+    // Speculative turn failure stays silent, then multimodal turns reuse images.
+    let ((tx2, r2), vis) = (std::sync::mpsc::channel(), VisLog::default());
     let mut lm = crate::realtime_test::model(stub.clone());
-    lm.chat = Some(Arc::new(crate::prefill_test::Bytes));
-    lm.generator = Some(Arc::new(Answers(tx2.clone(), true)));
+    lm.chat = Some(Arc::new(Bytes));
+    lm.generator = Some(Arc::new(Answers(tx2.clone(), true, Some(vis.clone()))));
     let mut ls = start_ws(stub.clone(), Some(lm));
     assert_eq!(read_json(&mut ls)["type"], "session.created");
     let spec = r#"{"type":"session.update","session":{"input_audio_format":"pcm16_16k","turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":0,"create_response":true}}}"#;
     assert_eq!(ask(&mut ls, spec)["type"], "session.updated");
-    let mut turn = sine(1600);
-    turn.extend([0; 2560]);
+    let turn = [sine(1600), vec![0; 2560]].concat();
     append(&mut ls, &turn);
     drop(r2.recv_timeout(timeout).unwrap());
     send_frame(&mut ls, 1, br#"{"type":"input_audio_buffer.commit"}"#);
     send_frame(&mut ls, 1, create.as_bytes());
-    let (_, mut real_sink) = r2.recv_timeout(timeout).unwrap();
-    real_sink(done_step("ok"));
+    r2.recv_timeout(timeout).unwrap().1(done_step("ok"));
     let end = until(&mut ls, &["response.done"]);
-    assert!(end.iter().all(|e| e["type"] != "error"));
+    assert!(end.iter().all(|e| e["type"] != "error") && vis.lock().unwrap().1.is_empty());
+    assert_eq!(end.last().unwrap()["response"]["status"], "completed");
+    let bad = "data:image/png;base64,!";
+    for (role, url) in [("user", "https://a/b.png"), ("user", bad), ("system", PNG)] {
+        assert_eq!(ask(&mut ls, &picture(role, url))["type"], "error");
+    }
+    send_frame(&mut ls, 1, picture("user", PNG).as_bytes());
+    assert!(r2.recv_timeout(Duration::from_millis(80)).is_err());
+    send_frame(&mut ls, 1, create.as_bytes());
+    let (ids, mut s1) = r2.recv_timeout(timeout).unwrap();
+    assert!(prompt(ids).ends_with("assistant:ok\nuser:QII\n"));
+    assert_eq!(vis.lock().unwrap().1[0].embeddings[0], 1.0);
+    s1(done_step("a1"));
+    until(&mut ls, &["response.done"]);
+    send_frame(&mut ls, 1, br#"{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#);
+    let second = picture("user", "data:image/png;base64,BAUG");
+    send_frame(&mut ls, 1, second.as_bytes());
+    append(&mut ls, &turn);
+    let (sids, _) = r2.recv_timeout(timeout).unwrap();
+    send_frame(&mut ls, 1, br#"{"type":"input_audio_buffer.commit"}"#);
+    send_frame(&mut ls, 1, create.as_bytes());
+    let (fids, mut fsink) = r2.recv_timeout(timeout).unwrap();
+    let mid = "user:QII\nassistant:a1\ntool:ok\nuser:QII\nuser:";
+    assert!(prompt(sids).contains(mid) && prompt(fids).contains(mid));
+    let (n, seen) = &*vis.lock().unwrap();
+    let v2 = seen.last().unwrap();
+    assert!(*n == 2 && v2.spans.len() == 2 && v2.embeddings[0] == 1.0 && v2.embeddings[4] == 4.0);
+    assert!(seen[1..].iter().all(|v| Arc::ptr_eq(v, v2)));
+    fsink(done_step("saw"));
+    let end = until(&mut ls, &["response.done"]);
     assert_eq!(end.last().unwrap()["response"]["status"], "completed");
     let mut cm = crate::realtime_test::model(stub.clone());
     cm.info.name = "q-live".into();
     cm.stream_asr = Some(stub);
-    cm.generator = Some(Arc::new(Answers(tx2, false)));
+    cm.generator = Some(Arc::new(Answers(tx2, false, None)));
     let (cm, q) = (Arc::new(cm), "intent=transcription&model=mock_asr");
     let (mut s, h) = handshake(q, move |r| route(&cm, r));
     let m = read_json(&mut s)["session"]["input_audio_transcription"]["model"].clone();
@@ -406,10 +452,18 @@ fn truncate(s: &mut TcpStream, item: &str, ms: u64, id: &str) -> Value {
         .pop()
         .unwrap()
 }
+const PNG: &str = "data:image/png;base64,AQID";
+/// An event that adds a message with these parts.
+fn message(role: &str, parts: Value) -> String {
+    let item = json!({"type":"message","role":role,"content":parts});
+    json!({"type":"conversation.item.create","event_id":"p","item":item}).to_string()
+}
+fn picture(role: &str, url: &str) -> String {
+    let image = json!({"type":"input_image","image_url":url,"detail":"high"});
+    message(role, json!([{"type":"input_text","text":"Q"}, image]))
+}
 fn user(s: &mut TcpStream, text: &str) {
-    let raw = format!(
-        r#"{{"type":"conversation.item.create","item":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}}}"#
-    );
+    let raw = message("user", json!([{"type":"input_text","text":text}]));
     send_frame(s, 1, raw.as_bytes());
     send_frame(s, 1, br#"{"type":"response.create"}"#);
 }
@@ -426,7 +480,7 @@ fn barge_in(stub: Arc<Mock>) {
     let (tx, replies) = std::sync::mpsc::channel();
     let mut m = model(stub.clone());
     m.chat = Some(stub.clone());
-    m.generator = Some(Arc::new(Answers(tx, false)));
+    m.generator = Some(Arc::new(Answers(tx, false, None)));
     m.speech = Some(Arc::new(crate::voice_test::Engine::default()));
     let mut s = start_ws(stub, Some(m));
     let timeout = std::time::Duration::from_secs(5);

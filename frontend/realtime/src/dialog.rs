@@ -1,5 +1,6 @@
 //! Serial conversation history, independent of microphone reads.
 
+use crate::items::{self, Images, string};
 use crate::metrics::Spans;
 use crate::output::{Detection, Output, Report, Spoken};
 use crate::prefill::Prompt;
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 use tessera_chat::{Message, RenderOptions, ResponseEvent, ResponseParser, ToolCall};
+use tessera_engine::VisualPrompt;
 use tessera_tasks::Error;
 use tessera_tasks::api::{Chat, Finish, Generator, Model, Params, Step, Tokens};
 use tessera_tasks::api::{LiveSequence, Sink, Speech};
@@ -41,7 +43,11 @@ pub(crate) enum Action {
         marks: Option<TurnMarks>,
         transcribed: Instant,
     },
-    Item(Message),
+    Item {
+        msg: Message,
+        images: Vec<Vec<u8>>,
+        event_id: Option<String>,
+    },
     Ask(Option<String>),
     /// Speaks this text as the assistant.
     Say(String),
@@ -64,15 +70,9 @@ enum Source {
 struct Plan {
     prompt: String,
     ids: Vec<u32>,
+    visual: Option<Arc<VisualPrompt>>,
     params: Params,
     parser: Option<ResponseParser>,
-}
-
-fn string(v: &Value, field: &str) -> Result<String, &'static str> {
-    v[field]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or("expected a string")
 }
 
 impl Action {
@@ -109,7 +109,15 @@ impl Action {
         })
     }
 
-    pub fn parse(kind: &str, v: &Value) -> Result<Self, &'static str> {
+    pub fn text_item(msg: Message) -> Self {
+        Self::Item {
+            msg,
+            images: Vec::new(),
+            event_id: None,
+        }
+    }
+
+    pub fn parse(kind: &str, v: &Value, event_id: Option<String>) -> Result<Self, &'static str> {
         match kind {
             "conversation.item.truncate" => Ok(Self::Truncate(Report::parse(v)?)),
             "response.cancel" => Ok(Self::Cancel(
@@ -128,32 +136,12 @@ impl Action {
                 ))
             }
             "conversation.item.create" => {
-                let item = &v["item"];
-                if item["type"] == "function_call_output" {
-                    let mut msg = Message::text("tool", string(item, "output")?);
-                    msg.tool_call_id = Some(string(item, "call_id")?);
-                    return Ok(Self::Item(msg));
-                }
-                let role = string(item, "role")?;
-                if item["type"] != "message"
-                    || !matches!(role.as_str(), "system" | "user" | "assistant")
-                {
-                    return Err("expected a user, assistant or system message");
-                }
-                let mut text = String::new();
-                for part in item["content"]
-                    .as_array()
-                    .ok_or("expected message content")?
-                {
-                    if !matches!(
-                        part["type"].as_str(),
-                        Some("text" | "input_text" | "output_text")
-                    ) {
-                        return Err("expected a text part");
-                    }
-                    text.push_str(part["text"].as_str().ok_or("expected text")?);
-                }
-                Ok(Self::Item(Message::text(role, text)))
+                let (msg, images) = items::parse(&v["item"])?;
+                Ok(Self::Item {
+                    msg,
+                    images,
+                    event_id,
+                })
             }
             _ => Err("unsupported conversation event"),
         }
@@ -257,6 +245,7 @@ impl Dialog {
                 tokens,
                 context,
                 history: Vec::new(),
+                images: Images::default(),
                 instructions: None,
                 tools: Vec::new(),
                 delegates: false,
@@ -307,6 +296,7 @@ struct Worker {
     tokens: Arc<dyn Tokens>,
     context: usize,
     history: Vec<Message>,
+    images: Images,
     instructions: Option<String>,
     tools: Vec<Value>,
     delegates: bool,
@@ -365,6 +355,7 @@ impl Worker {
                     chat: self.chat.as_ref(),
                     tokens: self.tokens.as_ref(),
                     history: &mut self.history,
+                    images: &mut self.images,
                     instructions: self.instructions.as_deref(),
                     tools: &self.tools,
                     context: self.context,
@@ -386,7 +377,7 @@ impl Worker {
                 transcribed,
             } => {
                 if !text.trim().is_empty() {
-                    self.handle(Action::Item(Message::text("user", text)))?;
+                    self.handle(Action::text_item(Message::text("user", text)))?;
                     if respond {
                         self.spans.commit(marks, transcribed);
                         self.respond(Source::Model(None), false)?;
@@ -407,9 +398,18 @@ impl Worker {
                     self.tools = tools;
                 }
             }
-            Action::Item(msg) => {
+            Action::Item {
+                msg,
+                images,
+                event_id,
+            } => {
                 if self.history.len() >= self.context {
                     return Err("conversation exceeds model context".into());
+                }
+                if let Err(e) = self.images.encode(self.generator.as_ref(), &images) {
+                    let why = e.to_string();
+                    let err = ProtoError::invalid("invalid_value", why, Some("item"), event_id);
+                    return self.emit(error_event("", &err));
                 }
                 self.history.push(msg);
             }
@@ -596,11 +596,11 @@ impl Worker {
         if let Some(text) = system {
             self.history.insert(0, Message::text("system", text));
         }
-        let rendered = self.chat.render_options(&self.history, &options);
+        let rendered = self.chat.render_multimodal(&self.history, &options);
         if system.is_some() {
             self.history.remove(0);
         }
-        let mut prompt = rendered?;
+        let (mut prompt, order) = rendered?;
         let tools = !self.tools.is_empty();
         let parser = self
             .chat
@@ -614,7 +614,8 @@ impl Worker {
         if let Some((end, _)) = skip {
             prompt.push_str(end);
         }
-        let ids = self.tokens.encode_chat(&prompt)?;
+        let raw = self.tokens.encode_chat(&prompt)?;
+        let (ids, visual) = self.images.expand(raw, &order)?;
         if ids.len() >= self.context {
             return Err("conversation exceeds model context".into());
         }
@@ -629,6 +630,7 @@ impl Worker {
         Ok(Plan {
             prompt,
             ids,
+            visual,
             params,
             parser,
         })
@@ -733,6 +735,7 @@ impl Worker {
             Box::new(move |step| !closed.load(Ordering::Acquire) && reply.push(step));
         let is_given = given.is_some();
         let (ids, params) = (mem::take(&mut plan.ids), mem::take(&mut plan.params));
+        let visual = plan.visual.take();
         if let Some(text) = given {
             sink(Step::Done {
                 text,
@@ -741,10 +744,11 @@ impl Worker {
                 cached: 0,
             });
         } else if let Some(live) = &mut self.live {
-            live.set(ids)?;
+            live.set_visual(ids, visual)?;
             live.generate(params, sink)?;
         } else {
-            self.generator.generate(ids, params, sink)?;
+            let visual = visual.as_deref().cloned();
+            self.generator.generate_visual(ids, visual, params, sink)?;
         }
         let item = format!("item_{id}");
         let mut voice: Option<Voice> = None;

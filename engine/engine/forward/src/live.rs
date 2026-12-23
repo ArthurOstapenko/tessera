@@ -1,7 +1,8 @@
 //! Rows a live sequence holds, and its rewind marks.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use tessera_engine_hooks::{Error, Hooks, Kept};
+use tessera_engine_hooks::{Error, Hooks, Kept, VisualPrompt, match_key};
 
 /// Mark snapshots take host ids above every landmark id.
 const MARK_SNAPS: u32 = 1 << 16;
@@ -19,12 +20,14 @@ struct Saved {
     /// Whether recurrent state was saved under this mark.
     snap: bool,
     logits: Option<Vec<f32>>,
+    visual: Option<Arc<VisualPrompt>>,
 }
 
 /// The rows a slot holds, and what rewinds them.
 pub struct Live {
     epoch: u32,
     tokens: Vec<u32>,
+    visual: Option<Arc<VisualPrompt>>,
     /// Most rows held. Sliding rings wrap past it.
     peak: usize,
     /// Logits after the last row between answers.
@@ -39,6 +42,7 @@ impl Default for Live {
         Self {
             epoch: EPOCH.fetch_add(1, Relaxed),
             tokens: Vec::new(),
+            visual: None,
             peak: 0,
             logits: None,
             marks: Vec::new(),
@@ -55,6 +59,23 @@ impl Live {
 
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
+    }
+
+    pub fn visual(&self) -> Option<&VisualPrompt> {
+        self.visual.as_deref()
+    }
+
+    /// Whether `visual` is identical to the held visual prompt.
+    pub fn same_visual(&self, visual: Option<&VisualPrompt>) -> bool {
+        match (self.visual.as_deref(), visual) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            _ => false,
+        }
+    }
+
+    pub fn set_visual(&mut self, visual: Option<Arc<VisualPrompt>>) {
+        self.visual = visual;
     }
 
     /// Fails while an answer runs.
@@ -101,20 +122,31 @@ impl Live {
         at.ok_or(Error::Live("the mark is gone"))
     }
 
-    /// Rows kept to make `tokens`, and the mark to restore.
-    pub fn plan(&self, tokens: &[u32], stateful: bool) -> (usize, Option<usize>) {
+    /// Rows kept for `tokens` and `visual`, and the mark.
+    pub fn plan(
+        &self,
+        tokens: &[u32],
+        visual: Option<&VisualPrompt>,
+        stateful: bool,
+    ) -> Result<(usize, Option<usize>), Error> {
         let held = self.tokens.len();
-        let same = self.tokens.iter().zip(tokens).take_while(|(a, b)| a == b);
-        let same = same.count();
+        let same = if self.same_visual(visual) {
+            let same = self.tokens.iter().zip(tokens);
+            same.take_while(|(a, b)| a == b).count()
+        } else {
+            let new = match_key(tokens, visual).ok_or(Error::Live("invalid visual prompt"))?;
+            let old = match_key(&self.tokens, self.visual.as_deref()).unwrap_or_default();
+            old.iter().zip(&new).take_while(|(a, b)| a == b).count()
+        };
         if same == held && (same < tokens.len() || self.logits.is_some()) {
-            return (held, None);
+            return Ok((held, None));
         }
         if !stateful {
-            return (same.min(tokens.len() - 1), None);
+            return Ok((same.min(tokens.len() - 1), None));
         }
         // Recurrent state returns only to a mark.
         let at = self.marks.iter().rposition(|m| m.len <= same);
-        (at.map_or(0, |at| self.marks[at].len), at)
+        Ok((at.map_or(0, |at| self.marks[at].len), at))
     }
 
     /// Cuts the rows to `len`, restoring mark `from`.
@@ -129,19 +161,21 @@ impl Live {
             return Err(Error::Live("the rewind passes the sliding window"));
         }
         let mut logits = None;
-        match from.map(|at| &self.marks[at]) {
+        let next_visual = match from.map(|at| &self.marks[at]) {
             Some(m) => {
                 let state = MARK_SNAPS + m.id;
                 if m.snap && !target.restore_state(slot, slot, state)? {
                     return Err(Error::Live("the state snapshot is gone"));
                 }
                 logits = m.logits.clone();
+                m.visual.clone()
             }
             None if target.stateful() && len > 0 => {
                 return Err(Error::Live("the state returns only to a mark"));
             }
-            None => {}
-        }
+            None if len == 0 => None,
+            None => self.visual.clone(),
+        };
         if let Some(kept) = kept {
             kept.truncate(slot, len)?;
         }
@@ -150,6 +184,10 @@ impl Live {
             self.peak = 0;
         }
         self.logits = logits;
+        if !self.same_visual(next_visual.as_deref()) {
+            target.set_slot_visual(slot, next_visual.as_deref().cloned());
+            self.visual = next_visual;
+        }
         self.marks.retain(|m| m.len <= len);
         target.clear_state_snaps(slot, &self.keep());
         target.seed_ple(slot, &self.tokens);
@@ -171,6 +209,7 @@ impl Live {
             len,
             snap,
             logits,
+            visual: self.visual.clone(),
         });
         self.next += 1;
         Ok(LiveMark(id))

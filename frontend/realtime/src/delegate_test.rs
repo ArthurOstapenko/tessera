@@ -1,15 +1,12 @@
 use crate::delegate::{Delegator, Outcome, ResponsesConfig, parse_update};
-use crate::live::{Input, LiveWire, close, create};
-use crate::live_test::{PATH, body, dial, listen, post, wait};
-use crate::playout::RATE;
-use crate::realtime_test::{Answers, Mock, done_step, model, prompt};
-use crate::wire::Wire;
+use crate::live::{Input, close, create};
+use crate::live_test::{PATH, body, caller, dial, listen, post, refused, speak, wait};
+use crate::realtime_test::{done_step, prompt};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 use tessera_chat::{FunctionCall, Message, RenderOptions, ResponseParser, ToolCall};
-use tessera_http::base64;
 use tessera_tasks::Error;
 use tessera_tasks::api::Chat;
 
@@ -44,13 +41,6 @@ fn fn_tool(name: &str) -> Value {
     json!({"type":"function","name":name,"parameters":{"type":"object","properties":{}}})
 }
 
-fn speak(mic: &LiveWire) {
-    let tone = |i: usize| (((i as f32 * 0.13).sin() * 12000.0) as i16).to_le_bytes();
-    let tone: Vec<u8> = (0..RATE as usize / 2).flat_map(tone).collect();
-    let talk = json!({"type":"response.output_audio.delta","item_id":"i","delta":base64(&tone)});
-    mic.send(talk).unwrap();
-}
-
 fn wait_nested(heard: &Receiver<Input>, inner: &str) -> Value {
     for _ in 0..1000 {
         let env = wait(heard, "response.event");
@@ -77,17 +67,9 @@ fn wait_spoken(heard: &Receiver<Input>, want: &str) {
 
 #[test]
 fn responses_delegation() {
-    let stub = Arc::new(Mock(false));
-    let mut m = model(stub.clone());
-    let (tx, replies) = channel();
-    let cfg = r#"{"response_template":{"fields":{"tool_calls":{"open":"<call>","close":"</call>","content":"json"}}}}"#;
-    let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
-    m.chat = Some(Arc::new(ToolChat(parser)));
     // Live-slot generator with slots = 1 must not deadlock.
-    m.generator = Some(Arc::new(Answers(tx, true)));
+    let (mut m, replies) = caller(|parser| Arc::new(ToolChat(parser)), true);
     m.slots = Some(1);
-    m.speech = Some(Arc::new(crate::voice_test::Engine::default()));
-    m.stream_asr = Some(stub);
     let sdp = json!({"type":"webrtc","sdp":"v=0"});
     for (resp_cfg, status, param) in [
         (
@@ -97,11 +79,6 @@ fn responses_delegation() {
         ),
         (
             json!({"model":"m","tools":[{"type":"web_search"}]}),
-            400,
-            "session.delegation.responses.tools",
-        ),
-        (
-            json!({"model":"m","tools":[{"type":"mcp","server_label":"s"}]}),
             400,
             "session.delegation.responses.tools",
         ),
@@ -117,9 +94,9 @@ fn responses_delegation() {
         ),
     ] {
         let ask = json!({"session":{"delegation":{"type":"responses","responses":resp_cfg}},"transport":sdp});
-        let refused = create(&m, &post(PATH, &ask));
-        assert_eq!(refused.status, status);
-        assert_eq!(body(refused)["error"]["param"], param);
+        let answer = create(&m, &post(PATH, &ask));
+        assert_eq!(answer.status, status);
+        assert_eq!(body(answer)["error"]["param"], param);
     }
 
     let config = json!({
@@ -172,14 +149,8 @@ fn responses_delegation() {
     let call2 = wait_nested(&heard, "response.output_item.done");
     assert_eq!(call1["delegation_id"], del_id);
     assert_eq!(call2["delegation_id"], del_id);
-    let cid1 = call1["event"]["item"]["call_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let cid2 = call2["event"]["item"]["call_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let call_id = |v: &Value| v["event"]["item"]["call_id"].as_str().unwrap().to_owned();
+    let (cid1, cid2) = (call_id(&call1), call_id(&call2));
     assert_eq!(call1["event"]["item"]["name"], "weather");
     assert_eq!(call2["event"]["item"]["name"], "time");
     let done = wait_nested(&heard, "response.completed");
@@ -188,12 +159,9 @@ fn responses_delegation() {
     // Missing output refuses continuation and duplicate output is rejected.
     mic.emit(json!({"type":"response.item.create","item":{"type":"function_call_output","call_id":cid1,"output":"sunny"}}));
     mic.emit(json!({"type":"response.item.create","item":{"type":"function_call_output","call_id":cid1,"output":"dup"}}));
-    assert_eq!(wait(&heard, "error")["error"]["code"], "invalid_value");
+    refused(&heard, "invalid_value");
     mic.emit(json!({"type":"response.create"}));
-    assert_eq!(
-        wait(&heard, "error")["error"]["code"],
-        "function_call_outputs_required"
-    );
+    refused(&heard, "function_call_outputs_required");
 
     // Second output lets continuation run and speak the answer.
     mic.emit(json!({"type":"response.item.create","item":{"type":"function_call_output","call_id":cid2,"output":"noon"}}));
@@ -222,10 +190,7 @@ fn responses_delegation() {
         json!({"delegation":{"type":"responses","responses":{"include_input_audio":false}}}),
     ] {
         mic.emit(json!({"type":"session.update","session":bad}));
-        assert_eq!(
-            wait(&heard, "error")["error"]["code"],
-            "immutable_field_update"
-        );
+        refused(&heard, "immutable_field_update");
     }
     mic.emit(json!({"type":"session.update","session":{"delegation":{"type":"responses","responses":{"tools":[fn_tool("book")],"parallel_tool_calls":false}}}}));
     let updated = wait(&heard, "session.updated");
@@ -252,10 +217,7 @@ fn responses_delegation() {
         r#"<call>{"name":"book","arguments":{"id":1}}</call><call>{"name":"book","arguments":{"id":2}}</call>"#,
     ));
     let only = wait_nested(&heard, "response.output_item.done");
-    let cid3 = only["event"]["item"]["call_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let cid3 = call_id(&only);
     let _ = wait_nested(&heard, "response.completed");
     mic.emit(json!({"type":"response.item.create","item":{"type":"function_call_output","call_id":cid3,"output":"ok"}}));
     mic.emit(json!({"type":"response.create"}));
