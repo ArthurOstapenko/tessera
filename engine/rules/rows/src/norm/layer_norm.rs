@@ -194,38 +194,9 @@ fn match_norm(tree: &Tree, norm_t: T, len: usize, width: usize) -> Option<(T, Op
     Some((x, weight, eps))
 }
 
-/// Unwraps optional trailing 1D bias `Stage::Add` at `at`.
-fn match_bias(tree: &Tree, at: T, len: usize, width: usize) -> Option<(T, Option<T>)> {
-    let node = tree.node(at);
-    if node.term == Term::Stage(Stage::Add) {
-        let [lhs, rhs] = node.args.as_slice() else {
-            return None;
-        };
-        let (norm_t, bias_t) = if tree.elements(*lhs) == len && tree.elements(*rhs) == width {
-            (*lhs, *rhs)
-        } else if tree.elements(*rhs) == len && tree.elements(*lhs) == width {
-            (*rhs, *lhs)
-        } else {
-            return None;
-        };
-        if tree.root(norm_t) {
-            return None;
-        }
-        return Some((norm_t, Some(bias_t)));
-    }
-    Some((at, None))
-}
-
-/// Matches an unshared 1D bias add `(tensor, bias)` at `t`.
-fn in_bias_pair(tree: &Tree, t: T, len: usize, width: usize) -> Option<(T, T)> {
-    if tree.root(t) || len == width {
-        return None;
-    }
-    let node = tree.node(t);
-    if node.term != Term::Stage(Stage::Add) {
-        return None;
-    }
-    let [lhs, rhs] = node.args.as_slice() else {
+/// `(tensor, bias)` of a 1D bias add node `t`.
+fn bias_operands(tree: &Tree, t: T, len: usize, width: usize) -> Option<(T, T)> {
+    let [lhs, rhs] = tree.node(t).args.as_slice() else {
         return None;
     };
     if tree.elements(*lhs) == len && tree.elements(*rhs) == width {
@@ -237,6 +208,23 @@ fn in_bias_pair(tree: &Tree, t: T, len: usize, width: usize) -> Option<(T, T)> {
     }
 }
 
+/// Unwraps optional trailing 1D bias `Stage::Add` at `at`.
+fn match_bias(tree: &Tree, at: T, len: usize, width: usize) -> Option<(T, Option<T>)> {
+    if tree.node(at).term != Term::Stage(Stage::Add) {
+        return Some((at, None));
+    }
+    let (norm_t, bias_t) = bias_operands(tree, at, len, width)?;
+    (!tree.root(norm_t)).then_some((norm_t, Some(bias_t)))
+}
+
+/// Matches an unshared 1D bias add `(tensor, bias)` at `t`.
+fn in_bias_pair(tree: &Tree, t: T, len: usize, width: usize) -> Option<(T, T)> {
+    if tree.root(t) || len == width || tree.node(t).term != Term::Stage(Stage::Add) {
+        return None;
+    }
+    bias_operands(tree, t, len, width)
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let len = tree.elements(at);
     let width = *tree.node(at).shape.last()?;
@@ -246,7 +234,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (norm_t, bias) = match_bias(tree, at, len, width)?;
     let (x, weight, eps) = match_norm(tree, norm_t, len, width)?;
     let rows = len / width;
-    let cfg = RowCfg::at(&tree.knobs, "layer_norm", crate::plan_target(tree, rows));
+    let cfg = RowCfg::layer_norm(&tree.knobs, crate::plan_target(tree, rows));
     let block = cfg.use_block(rows, width);
     let warps = cfg.warps(width);
     let out_form = writable(tree.node(at).form);

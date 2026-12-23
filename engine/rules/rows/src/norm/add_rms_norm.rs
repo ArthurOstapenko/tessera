@@ -1,12 +1,11 @@
 //! Fused residual add and RMS norm, per warp or block.
 
-use crate::WIDE;
 use crate::norm::lane_norm::{
-    RowBase, RowCfg, RowSpec, rms_plus_one, row_body, row_launches, row_load, row_needs, row_shape,
+    RowBase, RowCfg, RowSpec, rms_site, row_body, row_launches, row_load, row_needs, row_shape,
 };
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
-use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree, sites};
+use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, Tree};
 
 /// Fused add + RMS norm over `rows` of `width`, one launch.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -155,18 +154,7 @@ pub(crate) fn add_operands(tree: &Tree, t: T, len: usize) -> Option<(T, T)> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (sum, w, eps, weighted, plus_one, w_groups, len, width) =
-        if let Some((x, g, eps, len, width, groups)) = rms_plus_one(tree, at) {
-            (x, Some(g), eps, true, true, groups, len, width)
-        } else {
-            let site: sites::Stage = tree.site(at)?;
-            let (eps, weighted) = site.rms()?;
-            let w = site.operand.map(|(o, _)| o);
-            (site.x, w, eps, weighted, false, 1, site.len, site.width)
-        };
-    if !width.is_multiple_of(WIDE as usize) {
-        return None;
-    }
+    let (sum, w, eps, weighted, plus_one, w_groups, len, width) = rms_site(tree, at)?;
     let (a, b) = add_operands(tree, sum, len)?;
     let save_sum = tree.root(sum);
     let out_form = writable(tree.node(at).form);
@@ -176,7 +164,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let w_form = w.map_or(F32_FORM, |o| plain(tree.node(o).form));
     let rows = len / width;
-    let cfg = RowCfg::at(&tree.knobs, "add_rms_norm", crate::plan_target(tree, rows));
+    let cfg = RowCfg::add_rms_norm(&tree.knobs, crate::plan_target(tree, rows));
     let block = cfg.use_block(rows, width);
     let warps = cfg.warps(width);
     let make = |reads: Vec<T>, forms: [&'static dyn Stored; 3], add3: bool, choice: usize| {

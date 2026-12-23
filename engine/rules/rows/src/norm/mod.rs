@@ -65,7 +65,7 @@ impl Default for RowCfg {
 }
 
 macro_rules! norm_table {
-    ($k:literal as $ty:ident) => {
+    ($k:literal, $read:ident as $ty:ident) => {
         tessera_lower::knob_table! {
             kernel $k as $ty;
             warps = WARPS as usize, knob 1..=32;
@@ -78,42 +78,33 @@ macro_rules! norm_table {
             cache_trips = CACHE_TRIPS as usize, knob 0..=32;
             ahead = AHEAD as usize, knob 1..=16;
         }
-    };
-}
 
-norm_table!("lane_norm" as LaneNormTune);
-norm_table!("add_rms_norm" as AddRmsTune);
-norm_table!("pair_rms_concat" as PairRmsTune);
-norm_table!("layer_norm" as LayerNormTune);
-
-macro_rules! read_row_cfg {
-    ($tune:expr) => {
-        Self {
-            warps: $tune.warps() as u32,
-            wide_warps: $tune.wide_warps() as u32,
-            block_min: $tune.block_min(),
-            wide_block_min: $tune.wide_block_min(),
-            wide_warps_min: $tune.wide_warps_min(),
-            block_rows: $tune.block_rows(),
-            wide_block_rows: $tune.wide_block_rows(),
-            cache_trips: $tune.cache_trips() as u32,
-            ahead: $tune.ahead() as u32,
+        impl RowCfg {
+            /// Reads this kernel's shape knobs at `target`.
+            pub fn $read(knobs: &Knobs, target: Target<'_>) -> Self {
+                let tune = $ty::at(knobs, target);
+                Self {
+                    warps: tune.warps() as u32,
+                    wide_warps: tune.wide_warps() as u32,
+                    block_min: tune.block_min(),
+                    wide_block_min: tune.wide_block_min(),
+                    wide_warps_min: tune.wide_warps_min(),
+                    block_rows: tune.block_rows(),
+                    wide_block_rows: tune.wide_block_rows(),
+                    cache_trips: tune.cache_trips() as u32,
+                    ahead: tune.ahead() as u32,
+                }
+            }
         }
     };
 }
+
+norm_table!("lane_norm", lane_norm as LaneNormTune);
+norm_table!("add_rms_norm", add_rms_norm as AddRmsTune);
+norm_table!("pair_rms_concat", pair_rms_concat as PairRmsTune);
+norm_table!("layer_norm", layer_norm as LayerNormTune);
 
 impl RowCfg {
-    /// Reads shape knobs for `kernel` at `target`.
-    pub fn at(knobs: &Knobs, kernel: &str, target: Target<'_>) -> Self {
-        match kernel {
-            "lane_norm" => read_row_cfg!(LaneNormTune::at(knobs, target)),
-            "add_rms_norm" => read_row_cfg!(AddRmsTune::at(knobs, target)),
-            "pair_rms_concat" => read_row_cfg!(PairRmsTune::at(knobs, target)),
-            "layer_norm" => read_row_cfg!(LayerNormTune::at(knobs, target)),
-            _ => panic!("no row knob table for {kernel}"),
-        }
-    }
-
     pub fn warps(self, width: usize) -> u32 {
         if width >= self.wide_warps_min {
             self.wide_warps
@@ -179,28 +170,31 @@ impl RowBase {
     }
 }
 
-/// Peels an unshared `Reshape -> Slice` per row.
-pub(crate) fn peel_row_slice(
-    tree: &Tree,
-    mut t: T,
-    rows: usize,
-    width: usize,
-    form: &dyn Stored,
-) -> Option<(T, usize, usize)> {
-    while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
-        t = tree.node(t).args[0];
-    }
+/// Unshared slice past reshapes above `t`: node, axis, start.
+pub fn slice_under(tree: &Tree, t: T) -> Option<(T, usize, u64)> {
+    let t = tree.strip_reshapes(t);
     if tree.root(t) {
         return None;
     }
     let Term::Op(Op::View(View::Slice { axis, start, .. })) = &tree.node(t).term else {
         return None;
     };
-    let a = *axis as usize;
+    Some((t, *axis as usize, tree.eval(start)?))
+}
+
+/// Peels an unshared `Reshape -> Slice` per row.
+pub(crate) fn peel_row_slice(
+    tree: &Tree,
+    t: T,
+    rows: usize,
+    width: usize,
+    form: &dyn Stored,
+) -> Option<(T, usize, usize)> {
+    let (t, a, q) = slice_under(tree, t)?;
     if tree.node(t).shape.get(a).copied() != Some(1) {
         return None;
     }
-    let q = tree.eval(start)? as usize;
+    let q = q as usize;
     let src_id = tree.node(t).args[0];
     let src = tree.node(src_id);
     if plain(src.form).name() != form.name() {

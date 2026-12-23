@@ -8,8 +8,8 @@ mod norm;
 mod softmax;
 mod softmax_lanes;
 
-pub use norm::RowCfg;
 pub use norm::rms_norm::RmsNorm;
+pub use norm::{RowCfg, slice_under};
 
 pub(crate) use tessera_lower::form::{WIDE, io_name, io_pair};
 pub(crate) use tessera_lower::plan_target;

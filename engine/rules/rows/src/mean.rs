@@ -6,7 +6,7 @@ use crate::norm::lane_norm::{
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
-use tessera_lower::{Arg, Draft, Extent, Kernel, Launch, Load, Ops, Source, Step, T, Term, Tree};
+use tessera_lower::{Draft, Extent, Kernel, Load, Ops, Source, T, Term, Tree};
 
 /// Elements handled per thread on the vectorized path.
 const WIDE: usize = 4;
@@ -414,11 +414,11 @@ fn mean_row(
 /// Parallel row mean for wide `inner == 1` rows.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
+    mean_row(self.lanes as u32, self.warps, self.block, self.count.is_multiple_of(WIDE), self.x_form, self.out_form),
     name = "mean",
     sizes = [self.rows, self.count, 1],
     work = self.rows * self.count,
-    launches = mean_row_launches,
-    shape = row_shape(self.rows, self.block, self.warps, self.lanes),
+    threads = row_shape(self.rows, self.block, self.warps, self.lanes),
     needs = row_needs(self.block, self.warps, self.lanes),
     order = Order::PerConfig,
     accepts = input == 0 && form.name() == self.x_form.name(),
@@ -439,17 +439,6 @@ struct MeanRow {
     warps: u32,
     x_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
-}
-
-fn mean_row_launches(k: &MeanRow, step: &Step) -> Vec<Launch> {
-    let shape = row_shape(k.rows, k.block, k.warps, k.lanes);
-    let args = vec![
-        step.read(0),
-        step.out(),
-        Arg::count(k.rows),
-        Arg::count(k.count),
-    ];
-    vec![Launch { args, shape }]
 }
 
 fn mean_row_source(k: &MeanRow) -> Source {

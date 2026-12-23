@@ -2,9 +2,8 @@
 
 use tessera_codegen::prelude::*;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
-    Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Step, T, Tree, load_key, sites,
+    Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, load_key, sites,
 };
 
 use crate::radix::{HIST_BINS, RADIX_MAX_K, RADIX_THREADS, RadixTopK};
@@ -28,46 +27,19 @@ tessera_lower::knob_table! {
     radix_threads = 1024, rows 1..=32, chip "sm_121";
 }
 
-#[derive(Clone, Copy)]
-struct ArgmaxCfg {
-    parts: usize,
-    chunk_min_width: usize,
-    chunk_max_k: usize,
-    radix_min_k: usize,
-    argmax_threads: u32,
-    chunk_threads: u32,
-    merge_threads: u32,
-    merge_max: u32,
-    radix_threads: u32,
-    cache_keys: Option<bool>,
-}
-
-impl ArgmaxCfg {
-    fn at(knobs: &Knobs, target: Target<'_>) -> Self {
-        let tune = ArgmaxTune::at(knobs, target);
-        let cfg = Self {
-            parts: tune.parts(),
-            chunk_min_width: tune.chunk_min_width(),
-            chunk_max_k: tune.chunk_max_k(),
-            radix_min_k: tune.radix_min_k(),
-            argmax_threads: tune.argmax_threads() as u32,
-            chunk_threads: tune.chunk_threads() as u32,
-            merge_threads: tune.merge_threads() as u32,
-            merge_max: tune.merge_max() as u32,
-            radix_threads: tune.radix_threads() as u32,
-            cache_keys: tune.cache_keys().map(|v| v != 0),
-        };
-        let threads = [
-            ("argmax_threads", cfg.argmax_threads),
-            ("chunk_threads", cfg.chunk_threads),
-            ("radix_threads", cfg.radix_threads),
-        ];
-        for (name, n) in threads {
-            let fits = n.is_power_of_two() && HIST_BINS.is_multiple_of(n);
-            assert!(fits, "argmax:{name}={n} must be a power of two");
-        }
-        cfg
-    }
+/// Argmax, chunk and radix threads, checked as powers of two.
+fn thread_knobs(tune: ArgmaxTune<'_>) -> [u32; 3] {
+    let threads = [
+        ("argmax_threads", tune.argmax_threads()),
+        ("chunk_threads", tune.chunk_threads()),
+        ("radix_threads", tune.radix_threads()),
+    ];
+    threads.map(|(name, n)| {
+        let n = n as u32;
+        let fits = n.is_power_of_two() && HIST_BINS.is_multiple_of(n);
+        assert!(fits, "argmax:{name}={n} must be a power of two");
+        n
+    })
 }
 
 /// The best index in each piece of each row.
@@ -535,8 +507,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first,
         whole,
     } = tree.site(at)?;
-    let cfg = ArgmaxCfg::at(&tree.knobs, crate::plan_target(tree, rows));
-    let parts = cfg.parts.min(width);
+    let tune = ArgmaxTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    let [argmax_threads, chunk_threads, radix_threads] = thread_knobs(tune);
+    let parts = tune.parts().min(width);
     let first_peaks = |parts: usize| {
         if width >= parts * 16 && rows <= (1 << 25) / parts.div_ceil(4) {
             Draft::new(PeaksChunk { rows, width, parts }, [x], rows * parts)
@@ -545,11 +518,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
     };
     if k > 1 {
-        let can_chunk = width > cfg.chunk_min_width
-            && k <= cfg.chunk_max_k
-            && k * k <= cfg.merge_max as usize
+        let merge_max = tune.merge_max();
+        let can_chunk = width > tune.chunk_min_width()
+            && k <= tune.chunk_max_k()
+            && k * k <= merge_max
             && parts >= k
-            && parts <= cfg.merge_max as usize;
+            && parts <= merge_max;
         if can_chunk {
             let merge = |total, first, whole, src| {
                 Draft::new(
@@ -560,8 +534,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                         k,
                         first,
                         whole,
-                        threads: cfg.merge_threads,
-                        merge_max: cfg.merge_max,
+                        threads: tune.merge_threads() as u32,
+                        merge_max: merge_max as u32,
                     },
                     [Read::Node(x), Read::Draft(src)],
                     rows * k,
@@ -576,7 +550,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                         width,
                         parts,
                         k,
-                        threads: cfg.chunk_threads,
+                        threads: chunk_threads,
                     },
                     [Read::Node(x), Read::Draft(1)],
                     rows * k * k,
@@ -595,7 +569,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             [x],
             rows * k,
         )];
-        if k >= cfg.radix_min_k && k <= RADIX_MAX_K {
+        if k >= tune.radix_min_k() && k <= RADIX_MAX_K {
             drafts.push(
                 Draft::new(
                     RadixTopK {
@@ -604,8 +578,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                         k,
                         first,
                         whole,
-                        threads: cfg.radix_threads,
-                        cache_keys: cfg.cache_keys.unwrap_or(k <= 2048),
+                        threads: radix_threads,
+                        cache_keys: tune.cache_keys().map_or(k <= 2048, |v| v != 0),
                     },
                     [x],
                     rows * k,
@@ -626,7 +600,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 parts,
                 first,
                 whole,
-                threads: cfg.argmax_threads,
+                threads: argmax_threads,
             },
             both,
             rows,

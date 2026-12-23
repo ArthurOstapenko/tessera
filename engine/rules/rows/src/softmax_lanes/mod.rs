@@ -1,20 +1,13 @@
 //! Softmax over rows, one warp or block per row.
 
+use crate::norm::lane_norm::{
+    CACHE_TRIPS, WARPS, block_threads, cache_trips, row_needs, row_shape,
+};
 use crate::{AHEAD, WIDE};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
-use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, ToArg, Tree, sites,
-};
-
-/// SIMD groups sharing one wide row in block mode.
-const WARPS: u32 = 8;
-
-/// Threads per row in block mode.
-fn block_threads(lanes: usize) -> usize {
-    WARPS as usize * lanes
-}
+use tessera_lower::{Draft, Kernel, Load, Source, T, Tree, sites};
 
 /// Whether `warp_max` has a shuffle chain for `lanes`.
 fn chained(lanes: usize) -> bool {
@@ -35,9 +28,6 @@ const WIDE_BLOCK_ROWS: usize = 2048;
 
 /// Width above which block mode always runs.
 const HUGE_WIDTH: usize = 4096;
-
-/// Maximum wide trips held in registers across passes.
-const CACHE_TRIPS: u32 = 8;
 
 /// Per-thread register slots for cached pass-1 values.
 const CACHE_SLOTS: usize = (CACHE_TRIPS * WIDE) as usize;
@@ -74,20 +64,6 @@ fn block_reduce<const SUM: bool>(v: f32, #[build] lanes: u32) -> f32 {
     }
     barrier();
     acc
-}
-
-/// Trip count cached in registers, or zero when uncached.
-fn cache_trips(width: usize, block: bool, wide: bool, lanes: usize) -> u32 {
-    if !wide {
-        return 0;
-    }
-    let stride = if block { block_threads(lanes) } else { lanes } * WIDE as usize;
-    let trips = width.div_ceil(stride);
-    if trips <= CACHE_TRIPS as usize {
-        trips as u32
-    } else {
-        0
-    }
 }
 
 /// Whether `rows` of `width` should run one block per row.
@@ -257,17 +233,17 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
 /// Warp- or block-parallel softmax over `rows` of `width`.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
+    softmax_lanes::<WIDE, AHEAD>(self.lanes as u32, self.x_form, self.out_form, self.block, self.wide, self.cached() > 0, self.cached()),
     name = if self.block { "block_softmax" } else { "lane_softmax" },
-    launches = softmax_launches,
-    shape = softmax_shape(self),
+    threads = row_shape(self.rows, self.block, WARPS, self.lanes),
     work = self.rows * self.width,
-    needs = softmax_needs(self),
+    needs = row_needs(self.block, WARPS, self.lanes),
     order = Order::PerConfig,
     accepts = softmax_accepts,
     emits = form.name() == self.out_form.name(),
     source = softmax_source,
     source_key = softmax_key,
-    load = softmax_load,
+    load = softmax_load(self, &body),
     load_key = tessera_lower::load_key((softmax_key(self), self.rows, self.width)),
     unproven,
 )]
@@ -281,8 +257,16 @@ pub(crate) struct LaneSoftmax {
     pub out_form: &'static dyn Stored,
 }
 
+impl LaneSoftmax {
+    /// Trip count cached in registers, or zero when uncached.
+    fn cached(&self) -> u32 {
+        let most = if self.wide { CACHE_TRIPS } else { 0 };
+        cache_trips(self.width, self.block, WARPS, most, self.lanes)
+    }
+}
+
 fn softmax_key(k: &LaneSoftmax) -> tessera_lower::SourceKey {
-    let trips = cache_trips(k.width, k.block, k.wide, k.lanes);
+    let trips = k.cached();
     tessera_lower::source_key((
         k.lanes,
         k.block,
@@ -293,27 +277,6 @@ fn softmax_key(k: &LaneSoftmax) -> tessera_lower::SourceKey {
     ))
 }
 
-fn softmax_shape(k: &LaneSoftmax) -> Shape {
-    if k.block {
-        Shape::grid((k.rows, 1), block_threads(k.lanes))
-    } else {
-        Shape::Line(k.rows * k.lanes)
-    }
-}
-
-fn softmax_needs(k: &LaneSoftmax) -> Needs {
-    if k.block {
-        Needs {
-            lanes: k.lanes.into(),
-            group_bytes: 8 * WARPS as usize,
-            group_threads: block_threads(k.lanes),
-            ..Needs::default()
-        }
-    } else {
-        Needs::lanes(k.lanes)
-    }
-}
-
 fn softmax_accepts(k: &LaneSoftmax, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == k.x_form.name(),
@@ -321,9 +284,9 @@ fn softmax_accepts(k: &LaneSoftmax, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn softmax_body(k: &LaneSoftmax) -> tessera_codegen::ir::Body {
-    let cached = cache_trips(k.width, k.block, k.wide, k.lanes);
-    softmax_lanes_ir::<WIDE, AHEAD>(
+fn softmax_source(k: &LaneSoftmax) -> Source {
+    let cached = k.cached();
+    let body = softmax_lanes_ir::<WIDE, AHEAD>(
         k.lanes as u32,
         k.x_form,
         k.out_form,
@@ -331,31 +294,9 @@ fn softmax_body(k: &LaneSoftmax) -> tessera_codegen::ir::Body {
         k.wide,
         cached > 0,
         cached,
-    )
-}
-
-fn softmax_launches(k: &LaneSoftmax, step: &Step) -> Vec<Launch> {
-    let scalar = |name: &str| match name {
-        "rows" => k.rows.arg(),
-        "width" => k.width.arg(),
-        other => panic!("LaneSoftmax has no field `{other}`"),
-    };
-    let ty = std::any::TypeId::of::<LaneSoftmax>();
-    vec![Launch::of_cached(
-        ty,
-        k.source_key(),
-        || softmax_body(k),
-        step,
-        false,
-        &scalar,
-        softmax_shape(k),
-    )]
-}
-
-fn softmax_source(k: &LaneSoftmax) -> Source {
-    let body = softmax_body(k);
+    );
     let base = k.name();
-    let mode = match (k.wide, cache_trips(k.width, k.block, k.wide, k.lanes)) {
+    let mode = match (k.wide, cached) {
         (true, n) if n > 0 => format!("_c{n}"),
         (true, _) => "_w4".into(),
         (false, _) => String::new(),
@@ -367,21 +308,17 @@ fn softmax_source(k: &LaneSoftmax) -> Source {
     Source::named(body, entry)
 }
 
-fn softmax_load(k: &LaneSoftmax, _: usize) -> Option<Load> {
-    let body = softmax_body(k);
+fn softmax_load(k: &LaneSoftmax, body: &tessera_codegen::ir::Body) -> Option<Load> {
     let elems = k.rows * k.width;
     let x_bytes = k.x_form.bytes(elems) as f64;
-    let cached = cache_trips(k.width, k.block, k.wide, k.lanes) > 0;
+    let cached = k.cached() > 0;
     let reads = if cached {
         vec![x_bytes]
     } else {
         vec![x_bytes, x_bytes]
     };
-    let per_row = if k.block {
-        block_threads(k.lanes)
-    } else {
-        k.lanes
-    };
+    let group = block_threads(WARPS, k.lanes) as usize;
+    let per_row = if k.block { group } else { k.lanes };
     let step = if k.wide { WIDE as usize } else { 1 };
     let trips = if cached {
         1.0
@@ -391,7 +328,7 @@ fn softmax_load(k: &LaneSoftmax, _: usize) -> Option<Load> {
     let flight_elems = if k.wide { (WIDE * AHEAD) as usize } else { 1 };
     Some(Load {
         threads: k.rows * per_row,
-        group: block_threads(k.lanes),
+        group,
         trips,
         trip: body.trip(),
         reads,

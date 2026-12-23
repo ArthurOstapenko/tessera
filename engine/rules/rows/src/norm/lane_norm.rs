@@ -827,8 +827,25 @@ pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Opti
     })
 }
 
+/// `x`, gain, eps, weighted, plus one, gain groups, len, width.
+pub(crate) type RmsMatch = (T, Option<T>, f32, bool, bool, u32, usize, usize);
+
+/// An RMS norm site, plain or plus one, wide-aligned.
+pub(crate) fn rms_site(tree: &Tree, at: T) -> Option<RmsMatch> {
+    let found = match rms_plus_one(tree, at) {
+        Some(found) => found,
+        None => {
+            let site: sites::Stage = tree.site(at)?;
+            let (eps, weighted) = site.rms()?;
+            let w = site.operand.map(|(o, _)| o);
+            (site.x, w, eps, weighted, false, 1, site.len, site.width)
+        }
+    };
+    found.7.is_multiple_of(WIDE as usize).then_some(found)
+}
+
 /// Matches `r + r * gain` where `r` is `rms(x, eps)`.
-pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usize, u32)> {
+fn rms_plus_one(tree: &Tree, at: T) -> Option<RmsMatch> {
     let node = tree.node(at);
     let Term::Stage(Stage::Add) = &node.term else {
         return None;
@@ -869,7 +886,7 @@ pub(crate) fn rms_plus_one(tree: &Tree, at: T) -> Option<(T, T, f32, usize, usiz
             && (len / width).is_multiple_of(full_w / width)
         {
             let groups = u32::try_from(full_w / width).ok()?;
-            return Some((*x, gain, *eps, len, width, groups));
+            return Some((*x, Some(gain), *eps, true, true, groups, len, width));
         }
     }
     None
@@ -890,23 +907,12 @@ fn norm_load(k: &LaneNorm, _: usize) -> Option<Load> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (x, w, eps, weighted, plus_one, w_groups, len, width) =
-        if let Some((x, g, eps, len, width, groups)) = rms_plus_one(tree, at) {
-            (x, Some(g), eps, true, true, groups, len, width)
-        } else {
-            let site: sites::Stage = tree.site(at)?;
-            let (eps, weighted) = site.rms()?;
-            let w = site.operand.map(|(o, _)| o);
-            (site.x, w, eps, weighted, false, 1, site.len, site.width)
-        };
-    if !width.is_multiple_of(WIDE as usize) {
-        return None;
-    }
+    let (x, w, eps, weighted, plus_one, w_groups, len, width) = rms_site(tree, at)?;
     let x_form = plain(tree.node(x).form);
     let w_form = w.map_or(x_form, |o| plain(tree.node(o).form));
     let out_form = writable(tree.node(at).form);
     let rows = len / width;
-    let cfg = RowCfg::at(&tree.knobs, "lane_norm", crate::plan_target(tree, rows));
+    let cfg = RowCfg::lane_norm(&tree.knobs, crate::plan_target(tree, rows));
     let block = cfg.use_block(rows, width);
     let kernel = LaneNorm {
         base: RowBase {

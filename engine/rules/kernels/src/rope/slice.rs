@@ -2,11 +2,9 @@
 
 use crate::io_name;
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
-use tessera_lower::{
-    Home, Kernel, Launch, Load, Shape, Source, Step, T, Term, ToArg, Tree, load_key,
-};
+use tessera_lower::{Home, Kernel, Load, Shape, Source, T, Term, Tree, load_key};
+use tessera_rows::slice_under;
 
 /// Fused strided slice and rotary embedding into a dense output.
 #[kernel]
@@ -104,14 +102,14 @@ fn slice_rope(
 /// Fused strided slice and RoPE, vectorized when four-aligned.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
+    slice_rope(self.in_form, self.out_form, self.wide, self.adjacent),
     name = slice_rope_name(self),
-    launches = slice_rope_launch,
-    shape = slice_rope_shape(self),
+    threads = slice_rope_shape(self),
     work = self.positions * self.heads * self.width,
     accepts = slice_rope_accepts,
     emits = form.name() == self.out_form.name(),
     source = slice_rope_source,
-    load = slice_rope_load, load_key = load_key((self.positions, self.heads, self.width, self.wide, self.adjacent, self.in_form.name(), self.out_form.name())),
+    load = slice_rope_load(self, &body), load_key = load_key((self.positions, self.heads, self.width, self.wide, self.adjacent, self.in_form.name(), self.out_form.name())),
     unproven,
 )]
 pub(super) struct SliceRope {
@@ -257,29 +255,12 @@ fn slice_rope_accepts(k: &SliceRope, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn slice_rope_body(k: &SliceRope) -> tessera_codegen::ir::Body {
-    slice_rope_ir(k.in_form, k.out_form, k.wide, k.adjacent)
-}
-
-fn slice_rope_launch(k: &SliceRope, step: &Step) -> Vec<Launch> {
-    let body = slice_rope_body(k);
-    let scalar = |name: &str| match name {
-        "positions" => k.positions.arg(),
-        "heads" => k.heads.arg(),
-        "width" => k.width.arg(),
-        "src_stride" => k.src_stride.arg(),
-        "col_off" => k.col_off.arg(),
-        other => panic!("slice_rope has no field `{other}`"),
-    };
-    vec![Launch::of(&body, step, false, &scalar, slice_rope_shape(k))]
-}
-
 fn slice_rope_source(k: &SliceRope) -> Source {
-    Source::named(slice_rope_body(k), io_name(k.name(), k.in_form, k.out_form))
+    let body = slice_rope_ir(k.in_form, k.out_form, k.wide, k.adjacent);
+    Source::named(body, io_name(k.name(), k.in_form, k.out_form))
 }
 
-fn slice_rope_load(k: &SliceRope, _: usize) -> Option<Load> {
-    let body = slice_rope_body(k);
+fn slice_rope_load(k: &SliceRope, body: &tessera_codegen::ir::Body) -> Option<Load> {
     let elems = k.positions * k.heads * k.width;
     let threads = k.threads().expect("verified slice_rope threads");
     let flight = if k.wide {
@@ -309,32 +290,19 @@ fn slice_rope_load(k: &SliceRope, _: usize) -> Option<Load> {
 /// Unshared slice (past any reshapes) feeding `x`, if row-aligned.
 pub(super) fn fused_slice(
     tree: &Tree,
-    mut cur: T,
+    cur: T,
     positions: usize,
     heads: usize,
     width: usize,
 ) -> Option<(T, usize, usize)> {
-    while matches!(tree.node(cur).term, Term::Op(Op::View(View::Reshape(_)))) {
-        if tree.root(cur) {
-            return None;
-        }
-        cur = tree.node(cur).args[0];
-    }
-    if tree.root(cur) {
-        return None;
-    }
-    let node = tree.node(cur);
-    let Term::Op(Op::View(View::Slice { axis, start, .. })) = &node.term else {
-        return None;
-    };
-    let src = node.args[0];
+    let (cur, a, start) = slice_under(tree, cur)?;
+    let src = tree.node(cur).args[0];
     let src_node = tree.node(src);
     if !src_node.form.dtype().is_float()
         || matches!(src_node.term, Term::Leaf(Home::Weight(_) | Home::Part(..)))
     {
         return None;
     }
-    let a = *axis as usize;
     let outer = src_node.shape[..a]
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
@@ -342,7 +310,7 @@ pub(super) fn fused_slice(
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
     let elems = positions.checked_mul(heads)?.checked_mul(width)?;
-    let start = usize::try_from(tree.eval(start)?).ok()?;
+    let start = usize::try_from(start).ok()?;
     if outer != positions || tree.elements(cur) != elems {
         return None;
     }
