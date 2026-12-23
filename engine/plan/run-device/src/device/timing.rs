@@ -11,6 +11,7 @@ use tessera_gpukit::launch::Launch;
 use tessera_lower::Dialect;
 use tessera_lower::Step;
 use tessera_run::cache::{self, Lru};
+use tessera_run::fuse::rs_scratch_bytes;
 use tessera_run::kernels;
 use tessera_run::marks;
 use tessera_run::overrides::{self, Pending, Ready};
@@ -732,7 +733,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sums: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(Option<f64>, Option<usize>), Error> {
         if let Some(grid) = sums.as_deref_mut() {
-            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone(), grid);
+            let supports = |r, w, d| grid.supports_rs_add_norm(r, w, d);
+            let need = rs_scratch_bytes(&self.base.plan, steps.clone(), supports);
             if need > 0 {
                 grid.prep_rs_scratch(need)?;
             }
@@ -761,7 +763,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         profiled: bool,
     ) -> Result<D::Graph, Capture> {
         if cross && let Some(grid) = sums.as_deref_mut() {
-            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone(), grid);
+            let supports = |r, w, d| grid.supports_rs_add_norm(r, w, d);
+            let need = rs_scratch_bytes(&self.base.plan, steps.clone(), supports);
             if need > 0 {
                 grid.prep_rs_scratch(need).map_err(Capture::Err)?;
             }

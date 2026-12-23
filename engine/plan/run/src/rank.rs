@@ -11,41 +11,7 @@ use tessera_engine_settings::Settings;
 use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
 use tessera_lower::{Launching, Plan, Step};
 use tessera_mem::DType;
-/// Parameters for a fused all-reduce, residual add, and RMS norm.
-#[derive(Clone, Copy, Debug)]
-pub struct AddNorm {
-    pub from: u64,
-    pub resid: u64,
-    pub weight: u64,
-    pub out: u64,
-    pub save: Option<u64>,
-    pub rows: usize,
-    pub width: usize,
-    pub eps: f32,
-    pub wire: DType,
-    pub w_bf16: bool,
-    pub io_bf16: bool,
-    pub resid_bf16: bool,
-    pub out_bf16: bool,
-    pub save_bf16: bool,
-    pub ar_round_bf16: bool,
-    pub plus_one: bool,
-}
-/// Parameters for a fused all-reduce and hyper-connection post-mix.
-#[derive(Clone, Copy, Debug)]
-pub struct HcPostSum {
-    pub from: u64,
-    pub hyper: u64,
-    pub inj: u64,
-    pub out: u64,
-    pub rows: usize,
-    pub hc: usize,
-    pub hidden: usize,
-    /// Bits 0..3 mark `hyper`, `y`, `inj`, `out` as BF16.
-    pub flags: u8,
-    pub wire: DType,
-    pub io_bf16: bool,
-}
+pub use tessera_profile::fuse::{AddNorm, HcPostSum, wire};
 /// Parameters for a reduce-scatter or contiguous row gather.
 #[derive(Clone, Copy, Debug)]
 pub struct SliceOp {
@@ -347,12 +313,6 @@ pub trait RankRun: Run {
 /// Unpinned sums' wire: `setting`, else `grid`'s, else F32 for host.
 pub fn sum_wire(setting: Option<DType>, grid: Option<&dyn Sum>) -> DType {
     setting.unwrap_or_else(|| grid.map_or(DType::F32, |g| g.wire()))
-}
-/// The wire dtype of all-reduce `step`.
-pub fn wire(step: &Step) -> DType {
-    step.kernel
-        .wire()
-        .expect("an all-reduce step has a wire dtype")
 }
 /// Fails if `grid` cannot carry a wire of `plan`.
 fn carried(plan: &Plan, grid: Option<&dyn Sum>) -> Result<(), Error> {

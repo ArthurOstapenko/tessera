@@ -476,6 +476,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 this.shelf = None;
             }
         };
+        let undo = |this: &mut Self, e: Error| {
+            drop_new_pager(this);
+            e
+        };
         let split = self.base.held.split_var_weights(staged.as_ref(), false);
         let sized = |w, p| self.paged_bytes(w, p);
         let reused = self.base.held.reuse_weights(split.as_ref(), sized);
@@ -503,20 +507,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         };
         let mut pre = pre_of(self, expanded);
-        if avail.is_some_and(|l| pre + pager_min + reserve(self) > l)
-            && let Err(e) = self.invalidate_mx4_kn(None, &mut sum)
-        {
-            drop_new_pager(self);
-            return Err(e);
+        if avail.is_some_and(|l| pre + pager_min + reserve(self) > l) {
+            self.invalidate_mx4_kn(None, &mut sum)
+                .map_err(|e| undo(self, e))?;
         }
         if (self.stash.alloc_bytes() > 0 || self.tap_stage.alloc_bytes() > 0)
             && avail.is_some_and(|l| pre + pager_bytes + reserve(self) > l)
         {
             self.stash.drop_idle();
-            if let Err(e) = self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut()) {
-                drop_new_pager(self);
-                return Err(e);
-            }
+            self.tap_stage
+                .drop_idle(self.ctx, sum.as_deref_mut())
+                .map_err(|e| undo(self, e))?;
             pre = pre_of(self, expanded);
         }
         let drop_saves = self.base.held.scratch_reclaimable(plan);
@@ -547,16 +548,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             })
         {
             if self.pager.is_some() {
-                if let Some(g) = sum.as_deref_mut()
-                    && let Err(e) = g.pause()
-                {
-                    drop_new_pager(self);
-                    return Err(e);
+                if let Some(g) = sum.as_deref_mut() {
+                    g.pause().map_err(|e| undo(self, e))?;
                 }
-                if let Err(e) = self.clear_graphs() {
-                    drop_new_pager(self);
-                    return Err(e);
-                }
+                self.clear_graphs().map_err(|e| undo(self, e))?;
                 if let Some(pager) = &mut self.pager
                     && let Err(e) = pager.unlend(self.ctx, None)
                 {
@@ -569,26 +564,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.dirty = true;
             pending = true;
             prev_gen = None;
-            if let Err(e) = self.retire(sum.as_deref_mut(), false) {
-                drop_new_pager(self);
-                return Err(e);
-            }
+            self.retire(sum.as_deref_mut(), false)
+                .map_err(|e| undo(self, e))?;
             expanded -= drop_saves;
             pre = pre_of(self, expanded);
         }
-        if (pending || plan.id == 0 || plan.id != self.base.plan.id)
-            && let Err(e) = self.base.try_reserve(pre + pager_min + reserve(self))
-        {
-            drop_new_pager(self);
-            return Err(e);
+        if pending || plan.id == 0 || plan.id != self.base.plan.id {
+            self.base
+                .try_reserve(pre + pager_min + reserve(self))
+                .map_err(|e| undo(self, e))?;
         }
         let budget = avail.map(|l| l.saturating_sub(reserve(self)));
         if self.pager.is_some()
             && let Some(g) = sum.as_deref_mut()
-            && let Err(e) = g.pause()
         {
-            drop_new_pager(self);
-            return Err(e);
+            g.pause().map_err(|e| undo(self, e))?;
         }
         let paged = super::pager::fit(&mut self.pager, self.ctx, pre, budget)
             .and_then(|bytes| Ok(bytes + self.fit_shelf(pre, budget)?));
@@ -607,10 +597,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         {
             let used = self.base.held.total().max(expanded) + extra + stage(self);
             if used + self.tap_stage.alloc_bytes() > l {
-                if let Err(e) = self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut()) {
-                    drop_new_pager(self);
-                    return Err(e);
-                }
+                self.tap_stage
+                    .drop_idle(self.ctx, sum.as_deref_mut())
+                    .map_err(|e| undo(self, e))?;
                 if self.tap_stage.alloc_bytes() > 0
                     && let Some(err) = self.base.over_budget(used + self.tap_stage.alloc_bytes())
                 {
@@ -622,10 +611,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !pending && plan.id != 0 && plan.id == self.base.plan.id {
             return Ok(());
         }
-        if let Err(e) = self.base.try_reserve(expanded + extra + reserve(self)) {
-            drop_new_pager(self);
-            return Err(e);
-        }
+        self.base
+            .try_reserve(expanded + extra + reserve(self))
+            .map_err(|e| undo(self, e))?;
         if stage_alloc > self.base.stage {
             let prep = (|| -> Result<DeviceBuffer<D>, Error> {
                 if let Some(g) = sum.as_deref_mut() {
@@ -642,10 +630,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     self.snaps.stage = Some(buf);
                     self.base.stage = stage_alloc;
                 }
-                Err(e) => {
-                    drop_new_pager(self);
-                    return Err(e);
-                }
+                Err(e) => return Err(undo(self, e)),
             }
         }
         let dead_kept: HashSet<u64> = self
@@ -655,10 +640,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .into_iter()
             .map(|b| super::device_buf::<D>(b).device_ptr())
             .collect();
-        if let Err(e) = self.retire_ptrs(sum.as_deref_mut(), &dead_kept) {
-            drop_new_pager(self);
-            return Err(e);
-        }
+        self.retire_ptrs(sum.as_deref_mut(), &dead_kept)
+            .map_err(|e| undo(self, e))?;
         let (ctx, unified) = (self.ctx, self.ctx.unified());
         let alloc_start = self.base.profile.is_some().then(Instant::now);
         let mut allocated = false;
@@ -697,11 +680,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             {
                 // Free scratch or stash before retrying bind.
                 eprintln!("warning: buffer bind failed, freeing graphs and scratch: {e}");
-                if let Some(g) = sum.as_deref_mut()
-                    && let Err(e) = g.pause()
-                {
-                    drop_new_pager(self);
-                    return Err(e);
+                if let Some(g) = sum.as_deref_mut() {
+                    g.pause().map_err(|e| undo(self, e))?;
                 }
                 if let Some(pager) = &mut self.pager {
                     pager.unlend(self.ctx, None)?;
@@ -774,11 +754,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.kv.bind(plan);
         self.mx4_kn.bind_plan(plan);
         if self.pager.is_some() {
-            if let Some(g) = sum.as_deref_mut()
-                && let Err(e) = g.pause()
-            {
-                drop_new_pager(self);
-                return Err(e);
+            if let Some(g) = sum.as_deref_mut() {
+                g.pause().map_err(|e| undo(self, e))?;
             }
             if let Some(pager) = &mut self.pager {
                 // Loans above this plan's scratch stay. The rest go cold.
