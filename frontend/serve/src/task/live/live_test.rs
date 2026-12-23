@@ -1,4 +1,4 @@
-use super::{refuse, unshared};
+use super::{companion, refuse, unshared};
 use crate::start::Options;
 use crate::task::pick;
 
@@ -31,4 +31,19 @@ fn live_flags() {
     o.also.push(Options::default());
     assert!(unshared(&o).unwrap_err().contains("--also"));
     assert!(unshared(&Options::default()).is_ok());
+    let dir = tessera_testkit::scratch("live-companion");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("codec.safetensors");
+    std::fs::write(&file, b"ok").unwrap();
+    let (d, f) = (dir.display().to_string(), file.display().to_string());
+    let at = |k, v, af| companion(&live(&[(k, v)]), k, None, af);
+    assert_eq!(at("--tts", &d, false).unwrap(), Some(dir.clone()));
+    assert!(at("--tts", &f, false).unwrap_err().contains("directory"));
+    assert_eq!(at("--codec-path", &d, true).unwrap(), Some(dir));
+    assert_eq!(at("--codec-path", &f, true).unwrap(), Some(file));
+    assert!(
+        at("--codec-path", "hf:bad", true)
+            .unwrap_err()
+            .contains("path")
+    );
 }

@@ -84,18 +84,24 @@ pub(super) fn refuse(o: &Options) -> Result<(), String> {
     }
 }
 
-/// A path, or `hf:<owner>/<name>[@<rev>]` fetched to the cache.
-fn directory(load: &Load, flag: &str, manifest: Option<&str>) -> Result<Option<PathBuf>, String> {
-    let Some(spec) = load.given(flag) else {
+/// A local path, or `hf:<owner>/<name>[@<rev>]` fetched to the cache.
+fn companion(
+    o: &Options,
+    flag: &str,
+    manifest: Option<&str>,
+    allow_file: bool,
+) -> Result<Option<PathBuf>, String> {
+    let Some(spec) = o.given.get(flag).and_then(|v| v.last()).map(String::as_str) else {
         return Ok(None);
     };
-    if Path::new(spec).is_dir() {
-        return Ok(Some(spec.into()));
+    let path = Path::new(spec);
+    if path.is_dir() || (allow_file && path.is_file()) {
+        return Ok(Some(path.to_path_buf()));
     }
     let repo = spec.strip_prefix("hf:").filter(|r| r.contains('/'));
-    let repo = repo.ok_or_else(|| {
-        format!("{flag} {spec}: not a directory or hf:<owner>/<name>[@<revision>]")
-    })?;
+    let kind = if allow_file { "path" } else { "directory" };
+    let repo = repo
+        .ok_or_else(|| format!("{flag} {spec}: not a {kind} or hf:<owner>/<name>[@<revision>]"))?;
     let settings = tessera_frontend_settings::read();
     let cache = (settings.recipes.as_deref())
         .ok_or_else(|| format!("{flag} {spec}: fetching needs a recipe cache directory"))?;
@@ -107,7 +113,7 @@ fn directory(load: &Load, flag: &str, manifest: Option<&str>) -> Result<Option<P
     };
     let at = (files, manifest);
     let token = settings.hf_token.as_deref();
-    fetch_hf(repo, cache, token, &load.options.progress, at)
+    fetch_hf(repo, cache, token, &o.progress, at)
         .map(Some)
         .map_err(|e| format!("fetch {flag} {spec}: {e}"))
 }
@@ -117,8 +123,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     refuse(o)?;
     let manifest = load.given("--asr-manifest");
-    let dir = directory(load, "--asr", manifest)?.expect("--asr is given");
-    let vad = directory(load, "--vad", None)?.map(|p| p.display().to_string());
+    let dir = companion(o, "--asr", manifest, false)?.expect("--asr is given");
+    let vad = companion(o, "--vad", None, false)?.map(|p| p.display().to_string());
     let extras = tessera_realtime::Extras {
         manifest,
         max_batch: Some(load.count("--asr-batch", 1) as u64),
@@ -130,9 +136,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let frames = transcribe::FRAMES;
     let opened = tessera_realtime::open(&dir, extras, &none, &settings, &o.progress, frames)?;
     let manifest = load.given("--tts-manifest");
-    let speech = match directory(load, "--tts", manifest)? {
+    let speech = match companion(o, "--tts", manifest, false)? {
         Some(dir) => {
-            let codec = load.given("--codec-path").map(PathBuf::from);
+            let codec = companion(o, "--codec-path", None, true)?;
             let (slots, context) = (
                 load.count("--tts-slots", o.slots),
                 load.count("--tts-context", o.max_model_len),
