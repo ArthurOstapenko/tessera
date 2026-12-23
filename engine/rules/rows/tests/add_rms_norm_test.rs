@@ -1,18 +1,17 @@
 //! Parity, narrow-form, and safety tests for `add_rms_norm`.
 
 use tessera_kernels as _;
+use tessera_rows as _;
 
 use tessera_graph::DimName::{Heads, Hidden, Rows, Seqs};
 use tessera_graph::{Dim, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Site, lower};
-use tessera_rule_cases::testing::{cuda_gpu, parity};
+use tessera_rule_cases::testing::{cuda_gpu, inputs, parity};
 use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Norm, Role, Vector, Weights, declare};
-
-mod common;
 
 #[derive(Weights)]
 struct NormWeight {
@@ -55,7 +54,7 @@ fn assert_parity(
     let mut noise = Noise(42);
     let fill_w = |w: &tessera_graph::Weight| fill(g, &w.ty, &sizes, &mut noise).unwrap();
     let weights: Vec<Tensor> = g.weights.iter().map(fill_w).collect();
-    let inputs = common::inputs(g, &sizes, &mut noise);
+    let inputs = inputs(g, &sizes, &mut noise);
     let plan = lower(g, 0, &sizes, device).unwrap();
     check_plan(&plan);
     parity(g, &weights, &inputs, tol, "", |_| plan.clone());
@@ -253,4 +252,20 @@ fn pair_rms_parity() {
     for rows in [1u64, 16] {
         assert_parity(&g, rows, &device, 1e-5, one_pair);
     }
+}
+
+#[test]
+fn trips_are_counted() {
+    // Walking a row opens a line every sixteen floats.
+    let norm = tessera_rows::RmsNorm {
+        rows: 4,
+        width: 64,
+        eps: 1e-5,
+        weighted: true,
+        w_form: tessera_lower::form::F32_FORM,
+    };
+    let trip = tessera_lower::Kernel::load(&norm, 64).unwrap().trip;
+    assert_eq!((trip.loads, trip.stores), (3.0, 1.0));
+    assert!((trip.fresh - 1.0 / 16.0).abs() < 1e-9, "{trip:?}");
+    assert_eq!(trip.special, 0.0, "the root lies outside the loops");
 }

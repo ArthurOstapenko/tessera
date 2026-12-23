@@ -1,6 +1,7 @@
 //! Parity and form tests for warp- and block-parallel softmax.
 
 use tessera_kernels as _;
+use tessera_rows as _;
 
 use std::slice::from_ref;
 use tessera_graph::DimName::{Hidden, Rows};

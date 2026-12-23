@@ -4,8 +4,9 @@ steps = [
   { do = "define", with = "tessera_graph::stages!", like = "engine/ir/graph/src/stages.rs" },
   { do = "define", with = "tessera_interp::cpu::stage", like = "engine/ir/interp/src/cpu.rs" },
   { do = "define", with = "tessera_lower::kernels::MapStage", like = "engine/plan/lower/src/kernels/map.rs" },
-  { do = "register", with = "tessera_lower::stage_rule!", like = "engine/rules/kernels/src/softmax.rs" },
+  { do = "register", with = "tessera_lower::stage_rule!", like = "engine/rules/rows/src/softmax.rs" },
   { do = "run", pkg = "tessera-graph", mode = "test" },
   { do = "run", pkg = "tessera-interp", mode = "test" },
+  { do = "run", pkg = "tessera-rows", mode = "test" },
   { do = "run", pkg = "tessera-kernels", mode = "test" },
 ]

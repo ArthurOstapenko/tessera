@@ -10,6 +10,7 @@ description = "Kernels and the lowering rules for each"
 tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-rows = { workspace = true }
 tessera-views = { workspace = true }
 
 [dev-dependencies]

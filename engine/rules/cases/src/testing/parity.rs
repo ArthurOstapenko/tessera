@@ -4,13 +4,13 @@ use super::trellis::{
     MoeFix, MoeSpec, assert_close, fill_f32, first_out, low, moe_dev, moe_graph, moe_pins,
     set_knobs,
 };
-use tessera_graph::Graph;
+use tessera_graph::{DimName, Graph};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{B128_F16_FORM, F16_FORM};
-use tessera_lower::{Compute, Device, Limits, Pins, Plan, Platform, Settings, Weight};
+use tessera_lower::{Compute, Device, Limits, Pins, Plan, Platform, Settings, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::{Noise, fill, max_abs_diff};
 
 /// A CUDA platform at `arch` for cost-based lowering tests.
 pub fn cuda_gpu(arch: &str) -> Platform {
@@ -76,6 +76,20 @@ pub fn parity(
             settings.backend
         );
     }
+}
+
+/// Noise for each input of the first entry of `g`.
+pub fn inputs(g: &Graph, sizes: &[(DimName, u64)], noise: &mut Noise) -> Vec<Tensor> {
+    let ports = &g.entries[0].inputs;
+    ports
+        .iter()
+        .map(|p| fill(g, &p.ty, sizes, noise).unwrap())
+        .collect()
+}
+
+/// `g` at `sizes` on the guessed device of `settings`.
+pub fn guessed(g: &Graph, sizes: &[(DimName, u64)], settings: &Settings) -> Plan {
+    lower(g, 0, sizes, &Device::guess(settings)).unwrap()
 }
 
 /// Pins up/gate/down weights to `fname` and scales to compact forms.

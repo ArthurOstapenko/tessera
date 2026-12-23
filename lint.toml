@@ -26,9 +26,7 @@ max_crate_lines = 15000
 
 # Larger `max` file counts for one crate directory ending in `/`.
 # Each needs a maintainer's approval and a reason.
-file_limits = [
-    { path = "engine/rules/kernels/", max = 45, reason = "One file for each kernel base." },
-]
+file_limits = []
 
 # Larger `max` lines for one file, or one crate directory ending in `/`.
 # Each needs a maintainer's approval and a reason.
@@ -100,7 +98,7 @@ crate_test_limits = [
     { path = "engine/rules/fused/", max = 20, reason = "Measured 20. Target 10." },
     { path = "engine/rules/guest/", max = 12, reason = "Measured 12. Target 10." },
     { path = "engine/rules/intel-linear/", max = 5, reason = "Frozen at measured 5. Target 10." },
-    { path = "engine/rules/kernels/", max = 17, reason = "Measured 17 after view rules moved to engine/rules/views. Target 10." },
+    { path = "engine/rules/kernels/", max = 17, reason = "Measured 17 after row and view rules moved out. Target 10." },
     { path = "engine/rules/linear/", max = 25, reason = "Measured 25. Target 10." },
     { path = "engine/rules/metal-attention/", max = 26, reason = "Measured 26. Target 10." },
     { path = "engine/rules/metal-delta/", max = 21, reason = "Measured 21. Target 10." },
@@ -109,6 +107,7 @@ crate_test_limits = [
     { path = "engine/rules/metal-trellis/", max = 18, reason = "Measured 18. Target 10." },
     { path = "engine/rules/rocm-kernels/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/rocm-linear/", max = 23, reason = "Measured 23. Target 10." },
+    { path = "engine/rules/rows/", max = 17, reason = "Measured 17 with tests moved from engine/rules/kernels. Target 10." },
     { path = "engine/rules/rules/", max = 21, reason = "Measured 21. Target 10." },
     { path = "engine/rules/views/", max = 30, reason = "Measured 30 with tests moved from engine/rules/kernels. Target 10." },
     { path = "engine/rules/wasm/", max = 39, reason = "Measured 39 after automod removed mod lines. Target 10." },

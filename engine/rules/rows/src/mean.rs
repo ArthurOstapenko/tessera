@@ -335,7 +335,7 @@ fn mix_expand_source(k: &MixExpand) -> Source {
 }
 
 /// Peels an unshared depth `Concat` feeding a `Mix`.
-pub(crate) fn peel_mix_concat(
+pub fn peel_mix_concat(
     tree: &Tree,
     x_id: T,
     outer_len: usize,

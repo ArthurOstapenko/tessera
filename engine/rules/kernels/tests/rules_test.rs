@@ -13,15 +13,12 @@ use tessera_lower::{
     Cache, Device, Error, Lanes, Limits, Pins, Plan, Platform, Settings, T, Term, Tree,
     Unsupported, View, Wants, lower, rules,
 };
-use tessera_rule_cases::testing::{cuda_gpu, names, parity, rule_step};
+use tessera_rule_cases::testing::{cuda_gpu, guessed, names, parity, rule_step};
 use tessera_run::open;
 use tessera_run_device::testing::{host, lockstep, runs};
-use tessera_testkit::graphs::{self, floats, ids, unary};
+use tessera_testkit::graphs::{self, floats, ids};
 use tessera_testkit::{Noise, fill, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Model, Norm, Pairs, Role, Vector, Weights, declare};
-
-mod common;
-use common::guessed;
 
 const SIZES: [(DimName, u64); 3] = [(Seqs, 2), (Rows, 3), (Context, 5)];
 
@@ -73,7 +70,7 @@ fn port(role: Role, ty: TensorType) -> tessera_trace::Port {
 /// The rules this crate registers.
 fn ours() -> Vec<&'static tessera_lower::Rule> {
     let ours = rules().into_iter();
-    let crates = ["tessera_kernels::", "tessera_views::"];
+    let crates = ["tessera_kernels::", "tessera_rows::", "tessera_views::"];
     ours.filter(|r| crates.iter().any(|c| r.module.starts_with(c)))
         .collect()
 }
@@ -217,22 +214,6 @@ fn rotations_share_angles() {
     let favored = Device::guess(&host()).favoring("rope");
     let skewed = plain != lower(&g, 0, &SIZES, &favored).unwrap();
     assert!(!skewed, "a favored rule skewed its readers' choice");
-}
-
-#[test]
-fn trips_are_counted() {
-    // Walking a row opens a line every sixteen floats.
-    let norm = tessera_kernels::RmsNorm {
-        rows: 4,
-        width: 64,
-        eps: 1e-5,
-        weighted: true,
-        w_form: tessera_lower::form::F32_FORM,
-    };
-    let trip = tessera_lower::Kernel::load(&norm, 64).unwrap().trip;
-    assert_eq!((trip.loads, trip.stores), (3.0, 1.0));
-    assert!((trip.fresh - 1.0 / 16.0).abs() < 1e-9, "{trip:?}");
-    assert_eq!(trip.special, 0.0, "the root lies outside the loops");
 }
 
 #[test]
@@ -513,66 +494,6 @@ fn fused_slice_ln() {
         assert!(!ns.iter().any(|n| n.starts_with("strided")), "{ns:?}");
         plan
     });
-}
-
-/// Rows of `width` floats, clipped to length 1.
-fn clip_rows(width: u64) -> Graph {
-    let dims = vec![Dim::bounded(Rows, 1024), Dim::fixed(HeadDim, width)];
-    unary(dims, [Rows, HeadDim], |x| x.l2_clip(1.0, 1e-3))
-}
-
-/// The host, on an apple9 chip called `name`.
-fn apple9(name: &str) -> Device {
-    let metal = Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: name.into(),
-        ..Platform::assumed(Limits::assumed())
-    };
-    Device::guess(&host()).on(metal)
-}
-
-#[test]
-fn lane_clip_is_picked() {
-    // The chip table prices both kernels.
-    let device = apple9("Apple M3 Pro");
-    let shapes = [
-        (8, 128),
-        (24, 128),
-        (24, 16),
-        (4, 256),
-        (256, 128),
-        (768, 128),
-    ];
-    for (rows, width) in shapes {
-        let plan = lower(&clip_rows(width), 0, &[(Rows, rows)], &device).unwrap();
-        assert_eq!(plan.steps[0].rule, "lane_l2_clip", "{rows}x{width}");
-    }
-    // A row off the four-float grid stays scalar.
-    let plan = lower(&clip_rows(18), 0, &[(Rows, 8)], &device).unwrap();
-    assert_eq!(plan.steps[0].rule, "l2_clip");
-}
-
-#[test]
-fn lane_clip_matches() {
-    // Rows cycle: zero, shorter than 1, longer than 1.
-    const SCALE: [f32; 3] = [0.0, 0.01, 1.0];
-    for width in [16usize, 128, 144, 256] {
-        let x: Vec<f32> = (0..5 * width)
-            .map(|i| SCALE[i / width % 3] * ((i * 37 % 23) as f32 - 11.0) / 11.0)
-            .collect();
-        let inputs = [Tensor::f32(vec![5, width], x)];
-        let g = clip_rows(width as u64);
-        let want = run(&g, &[], 0, &inputs).unwrap();
-        assert!(want[0].floats().unwrap()[..width].iter().all(|v| *v == 0.0));
-        let label = format!("width {width}");
-        parity(&g, &[], &inputs, 1e-6, &label, |settings| {
-            let device = Device::guess(settings).favoring("lane_l2_clip");
-            let plan = lower(&g, 0, &[(Rows, 5)], &device).unwrap();
-            assert_eq!(plan.steps[0].rule, "lane_l2_clip");
-            plan
-        });
-    }
 }
 
 /// 32 token outputs, then one with role `last`.

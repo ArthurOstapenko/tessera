@@ -3784,6 +3784,7 @@ dependencies = [
  "tessera-interp",
  "tessera-linear",
  "tessera-lower",
+ "tessera-rows",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -4374,6 +4375,21 @@ dependencies = [
  "tessera-tasks",
  "tessera-testkit",
  "tessera-video",
+]
+
+[[package]]
+name = "tessera-rows"
+version = "0.1.0"
+dependencies = [
+ "tessera-codegen",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]

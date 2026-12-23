@@ -1,9 +1,10 @@
 # Add a kernel written in the DSL and its lowering rule.
 [task.add-kernel-rule]
 steps = [
-  { do = "define", with = "tessera_codegen::prelude::kernel", like = "engine/rules/kernels/src/softmax.rs" },
-  { do = "implement", with = "tessera_lower::Kernel", like = "engine/rules/kernels/src/softmax.rs" },
-  { do = "register", with = "tessera_lower::rule!", like = "engine/rules/kernels/src/softmax.rs" },
-  { do = "list", at = "engine/rules/kernels/src/lib.rs", like = "engine/rules/kernels/src/softmax.rs" },
+  { do = "define", with = "tessera_codegen::prelude::kernel", like = "engine/rules/rows/src/softmax.rs" },
+  { do = "implement", with = "tessera_lower::Kernel", like = "engine/rules/rows/src/softmax.rs" },
+  { do = "register", with = "tessera_lower::rule!", like = "engine/rules/rows/src/softmax.rs" },
+  { do = "list", at = "engine/rules/rows/src/lib.rs", like = "engine/rules/rows/src/softmax.rs" },
+  { do = "run", pkg = "tessera-rows", mode = "test" },
   { do = "run", pkg = "tessera-kernels", mode = "test" },
 ]

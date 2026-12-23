@@ -9,15 +9,12 @@ use tessera_graph::DimName::{Context, Rows, Seqs, TopK};
 use tessera_graph::{Dim, Graph, Placement};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Dialect, Limits, Platform, Source, lower};
-use tessera_rule_cases::testing::parity;
+use tessera_rule_cases::testing::{guessed, inputs, parity};
 use tessera_run::open;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{self, floats};
 use tessera_trace::{EntryKind, Model, Role};
-
-mod common;
-use common::{guessed, inputs};
 
 fn top_k_graph(rows: u64, width: u64, k: u64, split: bool) -> Graph {
     let m = Model::new(vec![

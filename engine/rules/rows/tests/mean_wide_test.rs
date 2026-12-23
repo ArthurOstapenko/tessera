@@ -1,19 +1,18 @@
-//! Parity tests for vectorized mean and mix across float forms.
+//! Parity tests for vectorized mean, mix and L2 clip.
 
 use tessera_kernels as _;
+use tessera_rows as _;
 
-use tessera_graph::Dim;
-use tessera_graph::DimName::{Heads, Hidden, Rows};
-use tessera_interp::Tensor;
+use tessera_graph::DimName::{HeadDim, Heads, Hidden, Rows};
+use tessera_graph::{Dim, Graph};
+use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Device, Pins, lower};
-use tessera_rule_cases::testing::{names, parity};
+use tessera_lower::{Device, Limits, Pins, Platform, lower};
+use tessera_rule_cases::testing::{guessed, names, parity};
+use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{floats, ids, unary};
 use tessera_trace::{Act, EntryKind, Model, Role};
-
-mod common;
-use common::guessed;
 
 #[test]
 fn mean_mix_wide_match() {
@@ -156,7 +155,7 @@ fn mix_join_expand() {
 
 #[test]
 fn clip_lane_threshold() {
-    let settings = tessera_run_device::testing::host();
+    let settings = host();
     let mut dev = Device::guess(&settings).favoring("lane_l2_clip");
     dev.knobs.parse("l2_clip:lane_min=8,rows=3..4").unwrap();
     for (rows, width, lane) in [(3, 8, true), (2, 8, false), (3, 10, false), (3, 4, false)] {
@@ -232,6 +231,66 @@ fn l2_clip_fused() {
                 let names = names(&plan);
                 assert!(names.contains(&expect), "w={width} got {names:?}");
             }
+            plan
+        });
+    }
+}
+
+/// Rows of `width` floats, clipped to length 1.
+fn clip_rows(width: u64) -> Graph {
+    let dims = vec![Dim::bounded(Rows, 1024), Dim::fixed(HeadDim, width)];
+    unary(dims, [Rows, HeadDim], |x| x.l2_clip(1.0, 1e-3))
+}
+
+/// The host, on an apple9 chip called `name`.
+fn apple9(name: &str) -> Device {
+    let metal = Platform {
+        backend: "metal".into(),
+        arch: "apple9".into(),
+        name: name.into(),
+        ..Platform::assumed(Limits::assumed())
+    };
+    Device::guess(&host()).on(metal)
+}
+
+#[test]
+fn lane_clip_is_picked() {
+    // The chip table prices both kernels.
+    let device = apple9("Apple M3 Pro");
+    let shapes = [
+        (8, 128),
+        (24, 128),
+        (24, 16),
+        (4, 256),
+        (256, 128),
+        (768, 128),
+    ];
+    for (rows, width) in shapes {
+        let plan = lower(&clip_rows(width), 0, &[(Rows, rows)], &device).unwrap();
+        assert_eq!(plan.steps[0].rule, "lane_l2_clip", "{rows}x{width}");
+    }
+    // A row off the four-float grid stays scalar.
+    let plan = lower(&clip_rows(18), 0, &[(Rows, 8)], &device).unwrap();
+    assert_eq!(plan.steps[0].rule, "l2_clip");
+}
+
+#[test]
+fn lane_clip_matches() {
+    // Rows cycle: zero, shorter than 1, longer than 1.
+    const SCALE: [f32; 3] = [0.0, 0.01, 1.0];
+    for width in [16usize, 128, 144, 256] {
+        let x: Vec<f32> = (0..5 * width)
+            .map(|i| SCALE[i / width % 3] * ((i * 37 % 23) as f32 - 11.0) / 11.0)
+            .collect();
+        let inputs = [Tensor::f32(vec![5, width], x)];
+        let g = clip_rows(width as u64);
+        let want = run(&g, &[], 0, &inputs).unwrap();
+        assert!(want[0].floats().unwrap()[..width].iter().all(|v| *v == 0.0));
+        let label = format!("width {width}");
+        parity(&g, &[], &inputs, 1e-6, &label, |settings| {
+            let device = Device::guess(settings).favoring("lane_l2_clip");
+            let plan = lower(&g, 0, &[(Rows, 5)], &device).unwrap();
+            assert_eq!(plan.steps[0].rule, "lane_l2_clip");
             plan
         });
     }
