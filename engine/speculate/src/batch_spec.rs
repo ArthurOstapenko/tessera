@@ -126,11 +126,12 @@ impl<'a> BatchCore<'a> {
         }
     }
 
-    /// Prefill row budget, capped by `batch:prefill_rows` while decoding.
+    /// Prefill budget, bounded by target rings and live decode policy.
     pub(crate) fn prefill_cap(&self, decoding: bool) -> usize {
+        let chunk = crate::solo::prefill_chunk(self.target, self.prefill_chunk);
         self.prefill_rows
             .filter(|_| decoding)
-            .map_or(self.prefill_chunk, |r| r.min(self.prefill_chunk))
+            .map_or(chunk, |r| r.min(chunk))
     }
 
     pub fn reuse(&mut self, slots: usize) -> bool {
@@ -988,3 +989,6 @@ impl BatchMtp<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod ring_test;

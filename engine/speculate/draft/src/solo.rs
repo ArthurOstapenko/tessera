@@ -33,6 +33,19 @@ use tessera_speculate_core::follow::{
     agree_target_prep, bad_markers, clamp_ranked_req, decode_told, fnv_u32, solo_local_bad,
     solo_max_ctx, solo_target_unmanaged, span, take_one,
 };
+/// Limits a prefill launch to the target's allocated sliding-ring slack.
+pub fn prefill_chunk(target: &dyn Hooks, rows: usize) -> usize {
+    let slack = target.exact_tail_slack();
+    if slack == usize::MAX {
+        return rows;
+    }
+    let cap = target
+        .knob("kv", "ring_chunk")
+        .unwrap_or(tessera_lower::RING_CHUNK)
+        .max(1);
+    rows.min(cap).min(slack)
+}
+
 /// Speculative request with chunk limit, coupling, cap, and tree config.
 pub struct SpecReq {
     pub request: Request,
@@ -336,7 +349,10 @@ fn run_solo_inner<D: SoloDraft>(
             break 'run Some(Reason::Context);
         }
         let n = prompt.len();
-        let raw_step = spec_req.chunk.unwrap_or(tessera_lower::FAST_MAX_ROWS);
+        let raw_step = prefill_chunk(
+            target,
+            spec_req.chunk.unwrap_or(tessera_lower::FAST_MAX_ROWS),
+        );
         let step = match request.prompt_logprobs {
             Some(_) => {
                 let vocab = target.vocab().ok_or(Error::Scores)?;

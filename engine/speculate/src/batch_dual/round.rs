@@ -688,7 +688,7 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
         .target
         .knob("batch", "prompt_lp_mib")
         .unwrap_or(DEFAULT_PROMPT_LP_MIB);
-    let cap = prompt_lp_chunk(vocab, r.core.prefill_chunk, mib);
+    let cap = prompt_lp_chunk(vocab, r.core.prefill_cap(false), mib);
     let bcap = r
         .core
         .target

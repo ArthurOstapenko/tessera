@@ -629,43 +629,55 @@ fn tuned_spec_len() {
 
 #[test]
 fn dflash_prompt_lp_matches() {
-    use tessera_engine::{Batch, Event, Fair, Request};
-    let toy = Toy::new(stateful_pair(2, 32), 32, (181, 191));
-    let mk = |max_tokens| Request {
-        tokens: vec![1, 3, 5, 2, 7, 4],
-        max_tokens,
-        logprobs: Some(1),
-        prompt_logprobs: Some(1),
-        ..Request::default()
-    };
-    let plps = |ev: &[Event]| -> Vec<f32> {
-        ev.iter()
-            .filter_map(|e| match e {
-                Event::PromptLogprobs(v) => Some(v.iter().map(|x| x.logprob)),
-                _ => None,
-            })
-            .flatten()
-            .collect()
-    };
-    let (mut ref_eng, (tx, rx)) = (toy.target(), sink());
-    let mut ref_batch = Batch::new(&mut ref_eng, Box::new(Fair));
-    ref_batch.submit(mk(2), tx);
-    while ref_batch.step().unwrap() {}
-    let ref_ev: Vec<Event> = rx.try_iter().collect();
-    let ((got_plp, got_ids), _) = toy.with_batch(toy.target(), Some(3), |batch| {
-        batch.reuse();
-        let (tx, rx) = sink();
-        batch.submit(mk(2), tx);
-        while batch.step().unwrap() {}
-        let ev: Vec<Event> = rx.try_iter().collect();
-        (plps(&ev), collect_ids(&ev))
-    });
-    assert_eq!(got_ids, collect_ids(&ref_ev));
-    let ref_plp = plps(&ref_ev);
-    assert_eq!(got_plp.len(), ref_plp.len());
-    for (g, w) in got_plp.iter().zip(&ref_plp) {
-        assert!((g - w).abs() < 1e-4, "got {g} want {w}");
+    use tessera_graph::{Mask, Op};
+    let mut graphs = toy_pair(2, 512, None);
+    for node in &mut graphs.0.nodes {
+        if let Op::Attend(a) = &mut node.op {
+            a.mask = Mask::Back(31);
+        }
     }
+    let mut toy = Toy::new(graphs, 512, (181, 191));
+    toy.s.legacy_knobs = vec![("kv:ring_chunk".into(), 64)];
+    let run = |batch, prompt_lp: bool, chunk| {
+        let ask = Request {
+            tokens: (0..160).map(|i| (i * 5 % 13) + 1).collect(),
+            max_tokens: 1,
+            logprobs: Some(32),
+            prompt_logprobs: prompt_lp.then_some(1),
+            ..Request::default()
+        };
+        let ev = if batch {
+            toy.with_batch(toy.target(), Some(chunk), |b| {
+                run_all(b, vec![ask]).pop().unwrap()
+            })
+            .0
+        } else {
+            let (mut te, mut dr) = (toy.target(), toy.drafter());
+            spec_events(|e| {
+                Speculate::new(&mut te, &mut dr)
+                    .unwrap()
+                    .with_prefill_chunk(chunk)
+                    .generate(ask, e)
+            })
+            .0
+        };
+        let out: Vec<_> = ev
+            .into_iter()
+            .flat_map(|e| match e {
+                Event::Logprob(lp) => vec![lp],
+                Event::PromptLogprobs(lps) => lps,
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(out.len(), if prompt_lp { 160 } else { 1 });
+        out
+    };
+    let mut matched = Vec::new();
+    for (batch, lp) in [(false, false), (false, true), (true, true)] {
+        let equal = run(batch, lp, 256) == run(batch, lp, 64);
+        matched.push(equal);
+    }
+    assert_eq!(matched, [true; 3]);
 }
 
 #[test]
