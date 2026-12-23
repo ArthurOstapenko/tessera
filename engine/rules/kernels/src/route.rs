@@ -377,6 +377,19 @@ pub fn route_take(tree: &Tree, take_id: T) -> Option<RouteTake> {
     })
 }
 
+/// The top-k picks from whole `scores` rows.
+pub fn whole_rows(tree: &Tree, top: &sites::Top, scores: T) -> bool {
+    let (rows, width, k) = (top.rows, top.width, top.k);
+    rows > 0
+        && width > 0
+        && k > 0
+        && k <= width
+        && top.first == 0
+        && top.whole == width
+        && tree.elements(scores) == rows * width
+        && tree.node(scores).shape.last() == Some(&width)
+}
+
 fn pick_tune(tree: &Tree, port: &'static Port, s: &RouteSpec) -> Tune {
     let target = crate::plan_target(tree, s.rows);
     let mut tune = port.tune(&tree.knobs, &target);
@@ -406,16 +419,7 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port) -> Option<Vec<Draf
     let max_k = port
         .tune(&tree.knobs, &crate::plan_target(tree, rows))
         .max_k();
-    let ok = !(t.take_bf16 && !t.scores_bf16)
-        && rows > 0
-        && width > 0
-        && k > 0
-        && k <= max_k
-        && k <= width
-        && t.top.first == 0
-        && t.top.whole == width
-        && tree.elements(t.scores) == rows * width
-        && tree.node(t.scores).shape.last() == Some(&width);
+    let ok = !(t.take_bf16 && !t.scores_bf16) && k <= max_k && whole_rows(tree, &t.top, t.scores);
     ok.then_some(())?;
     let (has_bias, bias_bf16, add_bf16, reads) = match match_bias(tree, t.top.x, t.scores, width)? {
         Some((b, bf16, add_bf)) => (true, bf16, add_bf, vec![t.scores, b]),

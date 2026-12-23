@@ -6,27 +6,11 @@ use tessera_device::epilogue::{
 };
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage};
-fn fmt_code(form: &dyn Stored) -> Option<u32> {
-    match form.name() {
-        "f32" => Some(0),
-        "bf16" => Some(1),
-        "f16" => Some(2),
-        _ => None,
-    }
-}
 use tessera_lower::form::{BF16_FORM, F16_FORM, Load as Stored, writable};
 use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree};
 
 const NEAR_T128: usize = 128;
 const NEAR_T256: usize = 256;
-
-fn fmt_name(code: u32) -> &'static str {
-    match code {
-        1 => "bf16",
-        2 => "f16",
-        _ => "f32",
-    }
-}
 
 fn bias_fmt(mode: u32) -> u32 {
     let hi = (mode >> 14) & 3;
@@ -253,18 +237,18 @@ fn near_load(k: &RocmMmNear, _: usize) -> Option<Load> {
     Some(load)
 }
 
-use tessera_kernels::neighbours::{NearMm, match_near_add, match_near_mm};
+use tessera_kernels::neighbours::{NearMm, fmt_name, io_fmt, match_near_add, match_near_mm};
 
 fn rocm_w_ok(hit: &NearMm) -> bool {
     matches!(hit.w_form.name(), "f16" | "bf16")
 }
 
 fn match_matmul(tree: &Tree, mat: T) -> Option<NearMm> {
-    match_near_mm(tree, mat, fmt_code).filter(rocm_w_ok)
+    match_near_mm(tree, mat).filter(rocm_w_ok)
 }
 
 fn match_bias_add(tree: &Tree, at: T) -> Option<(NearMm, u32, T)> {
-    let (hit, rhs, is_bias, rf) = match_near_add(tree, at, fmt_code, rocm_w_ok)?;
+    let (hit, rhs, is_bias, rf) = match_near_add(tree, at, rocm_w_ok)?;
     let mode = if is_bias {
         let bf = match rf {
             1 => EPI_BIAS_BF16,
@@ -282,7 +266,7 @@ type MatchedSite = (NearMm, u32, Option<T>, Option<T>);
 
 fn match_near_site(tree: &Tree, at: T) -> Option<MatchedSite> {
     let node = tree.node(at);
-    let y_fmt = fmt_code(writable(node.form))?;
+    let y_fmt = io_fmt(writable(node.form))?;
     let finish = |hit: NearMm, mode: u32, other, bias2| {
         let full = mode | (hit.x_fmt << 8) | (y_fmt << 10);
         Some((hit, full, other, bias2))
@@ -300,7 +284,7 @@ fn match_near_site(tree: &Tree, at: T) -> Option<MatchedSite> {
                 if inner == resid || tree.root(inner) {
                     continue;
                 }
-                let Some(of) = fmt_code(tree.node(resid).form) else {
+                let Some(of) = io_fmt(tree.node(resid).form) else {
                     continue;
                 };
                 let Some((hit, imode, bias)) = match_bias_add(tree, inner) else {
@@ -325,7 +309,7 @@ fn match_near_site(tree: &Tree, at: T) -> Option<MatchedSite> {
                 if mat == rhs || tree.root(mat) {
                     continue;
                 }
-                let Some(of) = fmt_code(tree.node(rhs).form) else {
+                let Some(of) = io_fmt(tree.node(rhs).form) else {
                     continue;
                 };
                 let Some(hit) = match_matmul(tree, mat) else {

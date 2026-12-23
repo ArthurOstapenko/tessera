@@ -27,23 +27,6 @@ const BIT_ADD: u32 = 2;
 const BIT_SILU: u32 = 4;
 const BIT_ADD_AFTER: u32 = 8;
 
-fn fmt_name(code: u32) -> &'static str {
-    match code {
-        1 => "bf16",
-        2 => "f16",
-        _ => "f32",
-    }
-}
-
-fn near_io_fmt(form: &dyn Stored) -> Option<u32> {
-    match form.name() {
-        "f32" => Some(0),
-        "bf16" => Some(1),
-        "f16" => Some(2),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.w_form.name() == "f16" { "near_metal_f16" } else { "near_metal" },
@@ -275,7 +258,7 @@ fn near_launches(k: &MetalNear, step: &Step) -> Vec<Launch> {
     }]
 }
 
-use tessera_kernels::neighbours::{NearMm, match_near_add, match_near_mm};
+use tessera_kernels::neighbours::{NearMm, fmt_name, io_fmt, match_near_add, match_near_mm};
 
 fn metal_w_ok(hit: &NearMm) -> bool {
     matches!(hit.w_form.name(), "f16" | "f32" | "bf16")
@@ -283,17 +266,16 @@ fn metal_w_ok(hit: &NearMm) -> bool {
 }
 
 fn match_bias(tree: &Tree, at: T) -> Option<(NearMm, u32, Option<T>)> {
-    if let Some(site) = match_near_mm(tree, at, near_io_fmt).filter(metal_w_ok) {
+    if let Some(site) = match_near_mm(tree, at).filter(metal_w_ok) {
         return Some((site, 0, None));
     }
-    let (site, bias, is_bias, bf) = match_near_add(tree, at, near_io_fmt, metal_w_ok)?;
+    let (site, bias, is_bias, bf) = match_near_add(tree, at, metal_w_ok)?;
     is_bias.then_some((site, BIT_BIAS | (bf << 4), Some(bias)))
 }
 
 fn match_silu(tree: &Tree, at: T) -> Option<(NearMm, u32, Option<T>)> {
     let node = tree.node(at);
-    if node.term == Term::Stage(Stage::Act(Act::Silu)) && near_io_fmt(writable(node.form)).is_some()
-    {
+    if node.term == Term::Stage(Stage::Act(Act::Silu)) && io_fmt(writable(node.form)).is_some() {
         let inner = *node.args.first()?;
         if !tree.root(inner)
             && let Some((site, mode, bias)) = match_bias(tree, inner)
@@ -313,7 +295,7 @@ struct MatchedNear {
 
 fn match_near_site(tree: &Tree, at: T) -> Option<MatchedNear> {
     let out = tree.node(at);
-    let y_fmt = near_io_fmt(writable(out.form))?;
+    let y_fmt = io_fmt(writable(out.form))?;
     if out.term == Term::Stage(Stage::Add)
         && let [lhs, rhs] = out.args[..]
     {
@@ -328,7 +310,7 @@ fn match_near_site(tree: &Tree, at: T) -> Option<MatchedNear> {
             let en = tree.node(extra);
             if tree.elements(extra) == m * n
                 && en.shape == out.shape
-                && let Some(af) = near_io_fmt(en.form)
+                && let Some(af) = io_fmt(en.form)
             {
                 let after = if (inner_mode & BIT_SILU) != 0 {
                     BIT_ADD_AFTER

@@ -2,8 +2,8 @@
 
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Select, Stage};
-use tessera_kernels::route::{RouteHead, route_head};
-use tessera_lower::form::{BF16_FORM, Load as Stored};
+use tessera_kernels::route::{RouteHead, match_bias, route_head, whole_rows};
+use tessera_lower::form::{BF16_FORM, Load as Stored, bf16_flag};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
@@ -105,14 +105,6 @@ struct RocmRouteGemv {
     max_groups: usize,
 }
 
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "bf16" => Some(true),
-        "f32" => Some(false),
-        _ => None,
-    }
-}
-
 fn rg_smem(k: &RocmRouteGemv) -> usize {
     let slots = match (k.rows, k.width <= 256) {
         (1, _) => 1,
@@ -131,11 +123,11 @@ fn rg_accepts(k: &RocmRouteGemv, input: usize, form: &dyn Stored) -> bool {
     let scale_in = 2 + usize::from(k.has_bias);
     let swi_in = scale_in + usize::from(k.has_scale);
     if input == 0 {
-        plain_bf16(form) == Some(k.x_bf16)
+        bf16_flag(form) == Some(k.x_bf16)
     } else if k.has_bias && input == 2 {
-        plain_bf16(form) == Some(k.bias_bf16)
+        bf16_flag(form) == Some(k.bias_bf16)
     } else if input == 1 {
-        plain_bf16(form) == Some(k.w_bf16)
+        bf16_flag(form) == Some(k.w_bf16)
     } else if (k.has_scale && input == scale_in)
         || (k.swi_n > 0 && (input == swi_in || input == swi_in + 1))
     {
@@ -146,20 +138,20 @@ fn rg_accepts(k: &RocmRouteGemv, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn rg_emits(k: &RocmRouteGemv, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some(k.out_bf16)
+    bf16_flag(form) == Some(k.out_bf16)
 }
 
 fn rg_emits_at(k: &RocmRouteGemv, output: usize, form: &dyn Stored) -> bool {
     let scale_out = 1 + usize::from(k.write_ids);
     let swi_out = scale_out + usize::from(k.has_scale);
     if output == 0 {
-        plain_bf16(form) == Some(k.out_bf16)
+        bf16_flag(form) == Some(k.out_bf16)
     } else if k.write_ids && output == 1 {
         form.name() == "u32"
     } else if k.has_scale && output == scale_out {
-        plain_bf16(form) == Some(k.scale_bf16)
+        bf16_flag(form) == Some(k.scale_bf16)
     } else if k.swi_n > 0 && output == swi_out {
-        plain_bf16(form) == Some(k.swi_bf16)
+        bf16_flag(form) == Some(k.swi_bf16)
     } else {
         true
     }
@@ -338,23 +330,6 @@ fn only_use(tree: &Tree, t: T) -> bool {
     tree.readers_of(t).len() == 1 && !tree.outputs.iter().any(|(o, _)| *o == t)
 }
 
-fn find_bias(tree: &Tree, top_x: T, scores: T, width: usize) -> Option<Option<(T, bool, bool)>> {
-    if top_x == scores {
-        return Some(None);
-    }
-    let &[l, r] = tree.inner(top_x, &Term::Stage(Stage::Add))? else {
-        return None;
-    };
-    let add_bf16 = plain_bf16(tree.node(top_x).form)?;
-    for (s, b) in [(l, r), (r, l)] {
-        if s == scores && tree.elements(b) == width && tree.node(b).shape.last() == Some(&width) {
-            let bias_bf16 = plain_bf16(tree.node(b).form)?;
-            return Some(Some((b, bias_bf16, add_bf16)));
-        }
-    }
-    None
-}
-
 fn find_scale(
     tree: &Tree,
     x: T,
@@ -389,7 +364,7 @@ fn find_scale(
         let &[mx, mw] = tree.node(mat).args.as_slice() else {
             continue;
         };
-        let Some(scale_bf16) = plain_bf16(tree.node(t).form) else {
+        let Some(scale_bf16) = bf16_flag(tree.node(t).form) else {
             continue;
         };
         if mx != x
@@ -427,7 +402,7 @@ fn find_swiglu(
         let &[a, b] = n.args.as_slice() else {
             continue;
         };
-        let Some(swi_bf16) = plain_bf16(n.form) else {
+        let Some(swi_bf16) = bf16_flag(n.form) else {
             continue;
         };
         let Some(&swi_n) = n.shape.last() else {
@@ -498,21 +473,10 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
     };
     let top: tessera_lower::sites::Top = tree.site(ids)?;
     let (rows, width, top_k) = (top.rows, top.width, top.k);
-    if rows == 0
-        || rows > MAX_ROWS
-        || width == 0
-        || width > MAX_WIDTH
-        || top_k == 0
-        || top_k > MAX_K
-        || top_k > width
-        || top.first != 0
-        || top.whole != width
-        || tree.elements(scores) != rows * width
-        || tree.node(scores).shape.last() != Some(&width)
-    {
+    if rows > MAX_ROWS || width > MAX_WIDTH || top_k > MAX_K || !whole_rows(tree, &top, scores) {
         return None;
     }
-    let score_bias = find_bias(tree, top.x, scores, width);
+    let score_bias = match_bias(tree, top.x, scores, width);
     let (route_mode, logits_t, bias) = match (&tree.node(scores).term, post_softmax) {
         (Term::Stage(Stage::Softmax), false) => {
             let &[lg] = tree.node(scores).args.as_slice() else {
@@ -533,7 +497,7 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
                 }
                 (SIGMOID_SCORE, lg, bias)
             } else {
-                let bias = find_bias(tree, top.x, lg, width)??;
+                let bias = match_bias(tree, top.x, lg, width)??;
                 if tree.users(lg).len() != 2 || !only_use(tree, scores) {
                     return None;
                 }
@@ -543,9 +507,9 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
         _ => (if post_softmax { 2 } else { 1 }, scores, score_bias?),
     };
     let sigmoid = matches!(route_mode, SIGMOID_SCORE | SIGMOID_LOGIT);
-    let logits_bf16 = sigmoid && plain_bf16(tree.node(logits_t).form)?;
-    let scores_bf16 = sigmoid && plain_bf16(tree.node(scores).form)?;
-    if sigmoid && plain_bf16(tree.node(take).form)? && !scores_bf16 {
+    let logits_bf16 = sigmoid && bf16_flag(tree.node(logits_t).form)?;
+    let scores_bf16 = sigmoid && bf16_flag(tree.node(scores).form)?;
+    if sigmoid && bf16_flag(tree.node(take).form)? && !scores_bf16 {
         return None;
     }
     if tree.node(logits_t).term != Term::Op(Op::Matmul) {
@@ -554,11 +518,11 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
     let &[x, w_router] = tree.node(logits_t).args.as_slice() else {
         return None;
     };
-    let w_bf16 = plain_bf16(tree.node(w_router).form)?;
+    let w_bf16 = bf16_flag(tree.node(w_router).form)?;
     if !tree.leaf(w_router) || (!sigmoid && !w_bf16) {
         return None;
     }
-    let x_bf16 = plain_bf16(tree.node(x).form)?;
+    let x_bf16 = bf16_flag(tree.node(x).form)?;
     let [wn, k_dim] = tree.node(w_router).shape[..] else {
         return None;
     };

@@ -1,8 +1,8 @@
 //! Fused Metal 4-stream manifold Hyper-Connections (mHC) lowering.
 
 use super::{DI_THREADS, LACKS, PORT, THREADS, base, is_bf16, why};
-use crate::form_bf16;
 use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_lower::form::bf16_flag;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree, load_key,
@@ -12,7 +12,7 @@ use tessera_lower::{
 const WIDE_RMS_PROJ_ROWS: usize = 16;
 
 fn is_form(bf16: bool, f: &dyn Stored) -> bool {
-    form_bf16(f) == Some(bf16)
+    bf16_flag(f) == Some(bf16)
 }
 
 fn bit_form(mask: u32, bit: u32, f: &dyn Stored) -> bool {
@@ -74,11 +74,11 @@ fn peel_last_slice(tree: &Tree, id: T, rows: usize, width: usize) -> (T, usize, 
 fn pack_bf16(tree: &Tree, inputs: &[T], out: T) -> Option<u32> {
     let mut mask = 0u32;
     for (idx, &t) in inputs.iter().enumerate() {
-        if form_bf16(tree.node(t).form)? {
+        if bf16_flag(tree.node(t).form)? {
             mask |= 1u32 << idx;
         }
     }
-    if form_bf16(writable(tree.node(out).form))? {
+    if bf16_flag(writable(tree.node(out).form))? {
         mask |= 1u32 << inputs.len();
     }
     Some(mask)

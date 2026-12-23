@@ -1,14 +1,14 @@
 //! Wave32 argmax and fused norm-RoPE rules on ROCm.
 
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
-use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
+use tessera_graph::{DType, Order, Pairs, Stage};
 use tessera_kernels::argmax::Entry;
-use tessera_kernels::rope::{fused_norm, norm_inplace};
-use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
+use tessera_kernels::rope::{fused_norm, fused_slice, norm_inplace};
+use tessera_lower::form::{F32_FORM, Load as Stored, bf16_flag, plain, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, GUESS, Home, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
-    load_key, sites,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
+    sites,
 };
 
 tessera_lower::kernel_module! {
@@ -39,14 +39,6 @@ tessera_kernel_registry::knob_table! {
     min_pos_multi = 256, knob 1..=4096;
     otf_min_pos = 1024, knob 0..=65536;
     waves_per_eu, knob 1..=16, unset;
-}
-
-fn form_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
 }
 
 fn bit_set(flags: u8, bit: u8) -> bool {
@@ -184,16 +176,16 @@ impl NrSpec {
 
     fn accepts(self, input: usize, form: &dyn Stored) -> bool {
         match input {
-            0 => form_bf16(form) == Some(bit_set(self.flags, 0)),
+            0 => bf16_flag(form) == Some(bit_set(self.flags, 0)),
             1 if self.otf => form.dtype() == DType::U32,
             1 => form.name() == F32_FORM.name(),
-            2 if self.weighted => form_bf16(form) == Some(bit_set(self.flags, 1)),
+            2 if self.weighted => bf16_flag(form) == Some(bit_set(self.flags, 1)),
             _ => false,
         }
     }
 
     fn emits(self, form: &dyn Stored) -> bool {
-        form_bf16(form) == Some(bit_set(self.flags, 2))
+        bf16_flag(form) == Some(bit_set(self.flags, 2))
     }
 
     fn source(self, inplace: bool) -> Source {
@@ -329,38 +321,6 @@ fn nr_load_ip(k: &RocmNormRopeInplace, _: usize) -> Option<Load> {
     k.0.load()
 }
 
-fn peel_row_slice(
-    tree: &Tree,
-    mut cur: T,
-    positions: usize,
-    row_elems: usize,
-) -> Option<(T, usize, usize)> {
-    while !tree.root(cur) && matches!(tree.node(cur).term, Term::Op(Op::View(View::Reshape(_)))) {
-        cur = tree.node(cur).args[0];
-    }
-    if tree.root(cur) {
-        return None;
-    }
-    let Term::Op(Op::View(View::Slice { axis, start, .. })) = &tree.node(cur).term else {
-        return None;
-    };
-    let src = tree.node(cur).args[0];
-    let src_node = tree.node(src);
-    if !src_node.form.dtype().is_float()
-        || matches!(src_node.term, Term::Leaf(Home::Weight(_) | Home::Part(..)))
-    {
-        return None;
-    }
-    let ax = *axis as usize;
-    let outer: usize = src_node.shape[..ax].iter().product();
-    let inner: usize = src_node.shape[ax + 1..].iter().product();
-    let start = tree.eval(start)? as usize;
-    if outer != positions || tree.elements(cur) != positions * row_elems {
-        return None;
-    }
-    Some((src, src_node.shape[ax] * inner, start * inner))
-}
-
 fn pick_ppl(adjacent: bool, width: usize, src_stride: usize, col_off: usize) -> u8 {
     if adjacent {
         return 0;
@@ -422,17 +382,17 @@ fn eval_rocm_norm_rope(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>>
     let (src, src_stride, col_off) = if inplace {
         (normed, row_elems, 0)
     } else {
-        peel_row_slice(tree, normed, positions, row_elems).unwrap_or((normed, row_elems, 0))
+        fused_slice(tree, normed, positions, 1, row_elems).unwrap_or((normed, row_elems, 0))
     };
     if src_stride > u32::MAX as usize || col_off > u32::MAX as usize {
         return None;
     }
-    let x_bf = form_bf16(plain(tree.node(src).form))?;
+    let x_bf = bf16_flag(plain(tree.node(src).form))?;
     let w_bf = match weight {
-        Some(w) => form_bf16(plain(tree.node(w).form))?,
+        Some(w) => bf16_flag(plain(tree.node(w).form))?,
         None => false,
     };
-    let y_bf = form_bf16(out_form)?;
+    let y_bf = bf16_flag(out_form)?;
     let flags = u8::from(x_bf) | (u8::from(w_bf) << 1) | (u8::from(y_bf) << 2);
     let adjacent = pairs == Pairs::Adjacent;
     let ppl = pick_ppl(adjacent, width, src_stride, col_off);

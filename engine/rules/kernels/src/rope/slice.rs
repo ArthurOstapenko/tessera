@@ -283,7 +283,7 @@ fn slice_rope_load(k: &SliceRope, body: &tessera_codegen::ir::Body) -> Option<Lo
 }
 
 /// Unshared slice (past any reshapes) feeding `x`, if row-aligned.
-pub(super) fn fused_slice(
+pub fn fused_slice(
     tree: &Tree,
     cur: T,
     positions: usize,

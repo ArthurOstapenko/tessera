@@ -2,7 +2,7 @@
 
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::{Order, Stage};
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::form::{Load as Stored, bf16_flag, plain, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
@@ -36,14 +36,6 @@ const MODE_SCALE_NORM: u8 = 1;
 const MODE_NORM_ADD: u8 = 2;
 const MODE_NORM_ADD_SCALE: u8 = 3;
 
-fn form_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
-}
-
 fn flag_bf16(flags: u8, bit: u8) -> bool {
     (flags >> bit) & 1 != 0
 }
@@ -69,7 +61,7 @@ fn post_name(mode: u8) -> &'static str {
     order = Order::PerConfig,
     needs = needs(Backend::Rocm, 0, self.warps * 32),
     accepts = np_accepts(self, input, form),
-    emits = form_bf16(form) == Some(flag_bf16(self.flags, 4)),
+    emits = bf16_flag(form) == Some(flag_bf16(self.flags, 4)),
     source = np_source(self),
     launches = np_launches,
     shape = Shape::grid((self.rows.div_ceil(self.warps), 1), self.warps * 32),
@@ -103,7 +95,7 @@ fn np_accepts(k: &RocmNormPost, input: usize, form: &dyn Stored) -> bool {
         MODE_NORM_ADD => 3,
         _ => 4,
     };
-    input < n_in && form_bf16(form) == Some(flag_bf16(k.flags, input as u8))
+    input < n_in && bf16_flag(form) == Some(flag_bf16(k.flags, input as u8))
 }
 
 fn np_source(k: &RocmNormPost) -> Source {
@@ -307,9 +299,9 @@ fn eval_rocm_norm_post(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>>
         return None;
     }
     let out_form = writable(tree.node(at).form);
-    let mut flags = u8::from(form_bf16(out_form)?) << 4;
+    let mut flags = u8::from(bf16_flag(out_form)?) << 4;
     for (i, &r) in m.reads.iter().enumerate() {
-        let bf = form_bf16(plain(tree.node(r).form))?;
+        let bf = bf16_flag(plain(tree.node(r).form))?;
         flags |= u8::from(bf) << i;
     }
     let warps = if m.rows <= tune.small_rows() { 1 } else { 4 };

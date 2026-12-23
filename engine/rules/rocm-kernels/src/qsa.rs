@@ -2,7 +2,7 @@
 
 use tessera_device::ROCM_LACKS;
 use tessera_graph::{DType, DimName, Op, Order, Qsa};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
+use tessera_lower::form::{Load as Stored, bf16_flag, f32_or_bf16, plain};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -87,14 +87,6 @@ fn k_fmt_code(form: &dyn Stored) -> Option<usize> {
         "f32" => Some(0),
         "bf16" => Some(1),
         "fp8" => Some(2),
-        _ => None,
-    }
-}
-
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
         _ => None,
     }
 }
@@ -238,7 +230,7 @@ fn keys_launches(k: &RocmQsaKeys, step: &Step) -> Vec<Launch> {
     let s = &k.s;
     let (has_mr, inter, sec) = s.mrope_meta();
     let k_fmt = k_fmt_code(s.forms[1]).expect("checked k_form");
-    let kn_bf16 = usize::from(plain_bf16(s.forms[2]).expect("checked kn_form"));
+    let kn_bf16 = usize::from(bf16_flag(s.forms[2]).expect("checked kn_form"));
     let table = step
         .kept_for(s.kept, s.is_index)
         .unwrap_or_else(|| step.read(0));
@@ -297,7 +289,7 @@ fn keys_launches(k: &RocmQsaKeys, step: &Step) -> Vec<Launch> {
         Arg::count(kn_bf16),
     ]);
     if s.cached {
-        let bk_bf16 = usize::from(plain_bf16(s.forms[3]).expect("checked bk_form"));
+        let bk_bf16 = usize::from(bf16_flag(s.forms[3]).expect("checked bk_form"));
         args.push(Arg::count(bk_bf16));
     }
     args.extend([
@@ -413,8 +405,8 @@ fn score_launches(k: &RocmQsaScore, step: &Step) -> Vec<Launch> {
     let table = step
         .kept_for(lay, s.is_index)
         .unwrap_or_else(|| step.read(0));
-    let q_bf16 = usize::from(plain_bf16(s.forms[0]).expect("checked q_form"));
-    let bk_bf16 = usize::from(plain_bf16(s.forms[3]).expect("checked bk_form"));
+    let q_bf16 = usize::from(bf16_flag(s.forms[0]).expect("checked q_form"));
+    let bk_bf16 = usize::from(bf16_flag(s.forms[3]).expect("checked bk_form"));
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -555,7 +547,7 @@ fn check_rocm_qsa(
         return None;
     }
     let [qf, kf, nf] = [q, k, kn].map(|n| plain(tree.node(n).form));
-    if plain_bf16(qf).is_none() || k_fmt_code(kf).is_none() || plain_bf16(nf).is_none() {
+    if bf16_flag(qf).is_none() || k_fmt_code(kf).is_none() || bf16_flag(nf).is_none() {
         return None;
     }
     let mut kept: &'static dyn Layout = &Dense;
@@ -628,11 +620,7 @@ fn check_rocm_qsa(
     if cached_bk.is_some() && !contig {
         return None;
     }
-    let bk_form = if cached_bk.is_some() && kf.name() != "f32" {
-        BF16_FORM
-    } else {
-        F32_FORM
-    };
+    let bk_form = f32_or_bf16(cached_bk.is_some() && kf.name() != "f32");
     let s = QsaSpec {
         op,
         rows: rows_ext,

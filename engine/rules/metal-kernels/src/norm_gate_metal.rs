@@ -1,7 +1,7 @@
 //! Fused Metal RMSNorm with trailing SiLU or Sigmoid gate.
 
-use crate::form_bf16;
 use tessera_graph::{Order, Stage};
+use tessera_lower::form::bf16_flag;
 use tessera_lower::form::{F32_FORM, Load as Stored, metal_code, plain, writable};
 use tessera_lower::{
     Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
@@ -98,7 +98,7 @@ struct MetalNormGate {
 fn ng_accepts(k: &MetalNormGate, i: usize, f: &dyn Stored) -> bool {
     match i {
         0 | 2 => f.name() == F32_FORM.name(),
-        1 => form_bf16(f) == Some(k.w_bf16),
+        1 => bf16_flag(f) == Some(k.w_bf16),
         _ => false,
     }
 }
@@ -182,7 +182,7 @@ fn propose_pre(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draf
     let f32_form = |form: &dyn Stored| form.name() == F32_FORM.name();
     let ends = [at, x, z].iter().all(|&t| f32_form(tree.node(t).form));
     (ends && f32_form(norm.form) && f32_form(gate.form)).then_some(())?;
-    let w_bf16 = form_bf16(tree.node(w).form)?;
+    let w_bf16 = bf16_flag(tree.node(w).form)?;
     let len = tree.elements(at);
     let width = *tree.node(x).shape.last()?;
     let sized = eps.is_finite()

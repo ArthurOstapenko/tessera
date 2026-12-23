@@ -2,7 +2,7 @@
 
 use tessera_device::{Backend, needs};
 use tessera_graph::{Op, Order};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
+use tessera_lower::form::{Load as Stored, bf16_flag, f32_or_bf16, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
@@ -84,21 +84,8 @@ struct RocmFp8G128 {
     form: &'static dyn Stored,
 }
 
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        n if n == F32_FORM.name() => Some(false),
-        n if n == BF16_FORM.name() => Some(true),
-        _ => None,
-    }
-}
-
 fn x_form_ok(bf16: bool, form: &dyn Stored) -> bool {
-    form.name()
-        == if bf16 {
-            BF16_FORM.name()
-        } else {
-            F32_FORM.name()
-        }
+    form.name() == f32_or_bf16(bf16).name()
 }
 
 fn kernel_accepts(k: &RocmFp8G128, input: usize, form: &dyn Stored) -> bool {
@@ -225,8 +212,8 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> 
     if k == 0 || !k.is_multiple_of(128) {
         return None;
     }
-    let x_bf16 = plain_bf16(tree.node(x_t).form)?;
-    let y_bf16 = plain_bf16(writable(node.form))?;
+    let x_bf16 = bf16_flag(tree.node(x_t).form)?;
+    let y_bf16 = bf16_flag(writable(node.form))?;
     let x_elems = tree.elements(x_t);
     if !x_elems.is_multiple_of(k) {
         return None;

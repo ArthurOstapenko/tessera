@@ -1,7 +1,7 @@
 //! Fused Metal HyperConn residual injection with grouped RMSNorm and gating.
 
-use crate::form_bf16;
 use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_lower::form::bf16_flag;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::sites::{gain_shape_ok, match_post_norm, peel_reshape};
 use tessera_lower::{
@@ -277,7 +277,7 @@ struct MetalHcPostNorm {
 
 fn pn_accepts(k: &MetalHcPostNorm, i: usize, f: &dyn Stored) -> bool {
     if i == 3 {
-        form_bf16(f) == Some(k.gain_bf16)
+        bf16_flag(f) == Some(k.gain_bf16)
     } else {
         i < if k.gated { 6 } else { 4 } && is_f32(f)
     }

@@ -2,7 +2,8 @@
 
 use tessera_device::cuda_rule;
 use tessera_graph::{Act, Op, Order, Select, Stage, View};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_kernels::route::{RouteTake, match_bias_shared, route_head, route_take, whole_rows};
+use tessera_lower::form::{Load as Stored, bf16_flag, f32_or_bf16};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, plan_target,
     sites,
@@ -25,22 +26,6 @@ tessera_lower::kernel_module! {
 const NOAUX_ENTRY: &str = "cuda_noaux_group_route";
 const NOAUX_THREADS: usize = 64;
 const NOAUX_SMEM_BYTES: usize = 320;
-
-fn form_is_bf16(name: &str) -> Option<bool> {
-    match name {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
-}
-
-fn form_name(bf16: bool) -> &'static str {
-    if bf16 {
-        BF16_FORM.name()
-    } else {
-        F32_FORM.name()
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct NoAuxGroupSpec {
@@ -112,14 +97,14 @@ struct NoAuxGroupRoute {
 
 fn noaux_accepts(k: &NoAuxGroupRoute, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == form_name(k.spec.in_bf16()),
-        1 if k.spec.has_bias() => form.name() == form_name(k.spec.bias_bf16()),
+        0 => form.name() == f32_or_bf16(k.spec.in_bf16()).name(),
+        1 if k.spec.has_bias() => form.name() == f32_or_bf16(k.spec.bias_bf16()).name(),
         _ => true,
     }
 }
 
 fn noaux_emits(k: &NoAuxGroupRoute, form: &dyn Stored) -> bool {
-    form.name() == form_name(k.spec.out_bf16())
+    form.name() == f32_or_bf16(k.spec.out_bf16()).name()
 }
 
 fn noaux_load(k: &NoAuxGroupRoute, _: usize) -> Option<Load> {
@@ -239,8 +224,8 @@ fn match_group_mask(
     if !drop_val.is_finite() || drop_val < 0.0 {
         return None;
     }
-    let drop_map_bf16 = form_is_bf16(n_drop.form.name())?;
-    let drop_expand_bf16 = form_is_bf16(n_exp.form.name())?;
+    let drop_map_bf16 = bf16_flag(n_drop.form)?;
+    let drop_expand_bf16 = bf16_flag(n_exp.form)?;
     let drop_bf16 = drop_map_bf16 || drop_expand_bf16;
     let &[drop_min] = n_drop.args.as_slice() else {
         return None;
@@ -252,7 +237,7 @@ fn match_group_mask(
     if hi != 0.0 {
         return None;
     }
-    let _ = form_is_bf16(n_min.form.name())?;
+    let _ = bf16_flag(n_min.form)?;
     let &[drop_max] = n_min.args.as_slice() else {
         return None;
     };
@@ -263,7 +248,7 @@ fn match_group_mask(
     if lo != -1.0 {
         return None;
     }
-    let _ = form_is_bf16(n_max.form.name())?;
+    let _ = bf16_flag(n_max.form)?;
     let &[drop_steep] = n_max.args.as_slice() else {
         return None;
     };
@@ -271,7 +256,7 @@ fn match_group_mask(
     let Term::Stage(Stage::Scale(steep)) = n_steep.term else {
         return None;
     };
-    let _ = form_is_bf16(n_steep.form.name())?;
+    let _ = bf16_flag(n_steep.form)?;
     if !steep.is_finite() || steep <= 0.0 {
         return None;
     }
@@ -282,7 +267,7 @@ fn match_group_mask(
     if n_gap.term != Term::Stage(Stage::Add) {
         return None;
     }
-    let _ = form_is_bf16(n_gap.form.name())?;
+    let _ = bf16_flag(n_gap.form)?;
     // The drop stages must fuse into one Map.
     if tree.root(gap_id) || tree.root(drop_steep) || tree.root(drop_max) || tree.root(drop_min) {
         return None;
@@ -329,7 +314,7 @@ fn match_group_mask(
             if neg1 != -1.0 {
                 return None;
             }
-            let kept_bf16 = form_is_bf16(n_kept.form.name())?;
+            let kept_bf16 = bf16_flag(n_kept.form)?;
             let &[kept_raw] = n_kept.args.as_slice() else {
                 return None;
             };
@@ -337,7 +322,7 @@ fn match_group_mask(
             if n_kraw.term != Term::Op(Op::Select(Select::Take)) {
                 return None;
             }
-            let kept_take_bf16 = form_is_bf16(n_kraw.form.name())?;
+            let kept_take_bf16 = bf16_flag(n_kraw.form)?;
             let &[g_score2, k_top_ids] = n_kraw.args.as_slice() else {
                 return None;
             };
@@ -358,7 +343,7 @@ fn match_group_mask(
             let Term::Stage(Stage::Scale(gb_scale)) = n_gscore.term else {
                 return None;
             };
-            let score_bf16 = form_is_bf16(n_gscore.form.name())?;
+            let score_bf16 = bf16_flag(n_gscore.form)?;
             let &[mean_best] = n_gscore.args.as_slice() else {
                 return None;
             };
@@ -366,7 +351,7 @@ fn match_group_mask(
             let Term::Op(Op::Mean(m_axis)) = n_mean.term else {
                 return None;
             };
-            let mean_bf16 = form_is_bf16(n_mean.form.name())?;
+            let mean_bf16 = bf16_flag(n_mean.form)?;
             let &[best_id] = n_mean.args.as_slice() else {
                 return None;
             };
@@ -376,7 +361,7 @@ fn match_group_mask(
             {
                 return None;
             }
-            let best_bf16 = form_is_bf16(n_best.form.name())?;
+            let best_bf16 = bf16_flag(n_best.form)?;
             let &[grouped, g_top_ids] = n_best.args.as_slice() else {
                 return None;
             };
@@ -404,8 +389,7 @@ fn match_group_mask(
             let &[biased2] = n_grouped.args.as_slice() else {
                 return None;
             };
-            let floor_bf16 =
-                form_is_bf16(n_floor.form.name())? || form_is_bf16(n_fexp.form.name())?;
+            let floor_bf16 = bf16_flag(n_floor.form)? || bf16_flag(n_fexp.form)?;
             let mask_flags = u32::from(mean_bf16)
                 | (u32::from(score_bf16) << 1)
                 | (u32::from(kept_bf16) << 2)
@@ -426,41 +410,30 @@ fn match_group_mask(
 }
 
 fn propose_noaux_group(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let head = tessera_kernels::route::route_head(tree, at)?;
+    let head = route_head(tree, at)?;
     if head.post_softmax || !head.scale.is_finite() {
         return None;
     }
     let (out_bf16, unit_bf16, route_scale, take_id) =
         (head.out_bf16, head.unit_bf16, head.scale, head.take);
-    let tessera_kernels::route::RouteTake {
+    let RouteTake {
         scores,
         ids,
         top,
         take_bf16,
         scores_bf16,
-    } = tessera_kernels::route::route_take(tree, take_id)?;
+    } = route_take(tree, take_id)?;
     let (rows, width, k) = (top.rows, top.width, top.k);
     let target = plan_target(tree, rows);
     let tune = PORT.tune(&tree.knobs, &target);
-    if rows == 0
-        || rows > (1 << 30)
-        || width == 0
-        || width > 512
-        || k == 0
-        || k > tune.max_k()
-        || k > width
-        || top.first != 0
-        || top.whole != width
-        || tree.elements(scores) != rows.checked_mul(width)?
-        || tree.node(scores).shape.last() != Some(&width)
-    {
+    if rows > (1 << 30) || width > 512 || k > tune.max_k() || !whole_rows(tree, &top, scores) {
         return None;
     }
     let n_masked = tree.node(top.x);
     if n_masked.term != Term::Stage(Stage::Add) {
         return None;
     }
-    let mask_add_bf16 = form_is_bf16(n_masked.form.name())?;
+    let mask_add_bf16 = bf16_flag(n_masked.form)?;
     let &[ml, mr] = n_masked.args.as_slice() else {
         return None;
     };
@@ -468,7 +441,7 @@ fn propose_noaux_group(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .into_iter()
         .find_map(|(b, df)| match_group_mask(tree, b, df, rows, width).map(|gm| (b, gm)))?;
     let (has_bias, bias_bf16, add_bf16, bias_node) =
-        match tessera_kernels::route::match_bias_shared(tree, biased, scores, width, true)? {
+        match match_bias_shared(tree, biased, scores, width, true)? {
             Some((b, bf16, add_bf)) => (true, bf16, add_bf, Some(b)),
             None => (false, false, false, None),
         };
@@ -512,7 +485,7 @@ fn propose_noaux_group(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mut drafts = vec![make(base_spec, scores, 0)];
     if tree.node(scores).term == Term::Stage(Stage::Act(Act::Sigmoid))
         && let [logits] = tree.node(scores).args.as_slice()
-        && let Some(logits_bf16) = form_is_bf16(tree.node(*logits).form.name())
+        && let Some(logits_bf16) = bf16_flag(tree.node(*logits).form)
         && (!logits_bf16 || !matches!(tree.node(*logits).term, Term::Stage(_)))
         && tree.elements(*logits) == rows * width
         && tree.node(*logits).shape.last() == Some(&width)

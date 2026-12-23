@@ -11,7 +11,8 @@ use tessera_lower::{
 
 mod slice;
 
-use slice::{SliceRope, fused_slice, mrope_angles_fit, rope_angles_fit};
+pub use slice::fused_slice;
+use slice::{SliceRope, mrope_angles_fit, rope_angles_fit};
 
 tessera_lower::knob_table! {
     kernel "rope" as RopeTune;

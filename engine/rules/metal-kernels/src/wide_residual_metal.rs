@@ -1,7 +1,7 @@
 //! Fused Metal multi-stream wide-residual lowering rules.
 
-use crate::form_bf16;
 use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_lower::form::bf16_flag;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree, load_key,
@@ -163,7 +163,7 @@ impl MetalWide {
     }
 
     fn check_input(&self, idx: usize, form: &dyn Stored) -> bool {
-        idx < self.meta().2 && form_bf16(form) == Some(self.bit_bf16(idx))
+        idx < self.meta().2 && bf16_flag(form) == Some(self.bit_bf16(idx))
     }
 
     fn check_output(&self, idx: usize, form: &dyn Stored) -> bool {
@@ -172,7 +172,7 @@ impl MetalWide {
             OpKind::FusedNorm2(_, _, _, emit) => idx == 0 || idx == 1 || (emit && idx == 2),
             _ => idx == 0,
         };
-        valid && form_bf16(form) == Some(self.bit_bf16(self.meta().2 + idx))
+        valid && bf16_flag(form) == Some(self.bit_bf16(self.meta().2 + idx))
     }
 
     fn build_launches(&self, step: &Step) -> Vec<Launch> {
@@ -379,12 +379,12 @@ fn parse_shape(shape: &[usize]) -> Option<[usize; 3]> {
 fn mask_for(tree: &Tree, inputs: &[T], outputs: &[T]) -> Option<u16> {
     let mut out = 0u16;
     for (bit, &id) in inputs.iter().enumerate() {
-        if form_bf16(tree.node(id).form)? {
+        if bf16_flag(tree.node(id).form)? {
             out |= 1u16 << bit;
         }
     }
     for (idx, &id) in outputs.iter().enumerate() {
-        if form_bf16(writable(tree.node(id).form))? {
+        if bf16_flag(writable(tree.node(id).form))? {
             out |= 1u16 << (inputs.len() + idx);
         }
     }

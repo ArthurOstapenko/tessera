@@ -304,8 +304,27 @@ pub struct NearMm {
     pub x_fmt: u32,
 }
 
+/// Near IO format code: f32 0, bf16 1, f16 2.
+pub fn io_fmt(form: &dyn Stored) -> Option<u32> {
+    match form.name() {
+        "f32" => Some(0),
+        "bf16" => Some(1),
+        "f16" => Some(2),
+        _ => None,
+    }
+}
+
+/// The form name of an `io_fmt` code.
+pub fn fmt_name(code: u32) -> &'static str {
+    match code {
+        1 => "bf16",
+        2 => "f16",
+        _ => "f32",
+    }
+}
+
 /// Matches a leaf-weight `Near` matmul with float IO.
-pub fn match_near_mm(tree: &Tree, mat: T, fmt: fn(&dyn Stored) -> Option<u32>) -> Option<NearMm> {
+pub fn match_near_mm(tree: &Tree, mat: T) -> Option<NearMm> {
     let node = tree.node(mat);
     if node.term != Term::Op(Op::Matmul) {
         return None;
@@ -313,7 +332,7 @@ pub fn match_near_mm(tree: &Tree, mat: T, fmt: fn(&dyn Stored) -> Option<u32>) -
     let [x, w] = node.args[..] else {
         return None;
     };
-    if !tree.leaf(w) || fmt(writable(node.form)).is_none() {
+    if !tree.leaf(w) || io_fmt(writable(node.form)).is_none() {
         return None;
     }
     let w_node = tree.node(w);
@@ -326,7 +345,7 @@ pub fn match_near_mm(tree: &Tree, mat: T, fmt: fn(&dyn Stored) -> Option<u32>) -
     }
     let m = x_elems / k;
     let near: Near = tree.site(x)?;
-    let x_fmt = fmt(tree.node(near.src).form)?;
+    let x_fmt = io_fmt(tree.node(near.src).form)?;
     let dims = [m, n, k, near.pixels, near.in_pixels, near.cin, near.taps];
     if dims.iter().any(|&v| v == 0 || u32::try_from(v).is_err())
         || k != near.taps * near.cin
@@ -351,11 +370,10 @@ pub fn match_near_mm(tree: &Tree, mat: T, fmt: fn(&dyn Stored) -> Option<u32>) -
 pub fn match_near_add(
     tree: &Tree,
     at: T,
-    fmt: fn(&dyn Stored) -> Option<u32>,
     ok: fn(&NearMm) -> bool,
 ) -> Option<(NearMm, T, bool, u32)> {
     let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Add) || fmt(writable(node.form)).is_none() {
+    if node.term != Term::Stage(Stage::Add) || io_fmt(writable(node.form)).is_none() {
         return None;
     }
     let [a, b] = node.args[..] else {
@@ -365,12 +383,12 @@ pub fn match_near_add(
         if mat == rhs || tree.root(mat) {
             continue;
         }
-        let Some(hit) = match_near_mm(tree, mat, fmt).filter(ok) else {
+        let Some(hit) = match_near_mm(tree, mat).filter(ok) else {
             continue;
         };
         let [m, n, ..] = hit.dims;
         let rn = tree.node(rhs);
-        let Some(rf) = fmt(rn.form) else {
+        let Some(rf) = io_fmt(rn.form) else {
             continue;
         };
         if tree.elements(rhs) == n && rn.shape.last().copied() == Some(n) {
