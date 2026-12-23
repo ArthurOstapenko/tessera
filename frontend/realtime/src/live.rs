@@ -1,11 +1,13 @@
 //! OpenAI Live sessions over WebRTC, on the Realtime conversation.
 
+use crate::delegate::{self, Backend, Delegator, Reject, ResponsesConfig};
 use crate::dialog::Action;
 use crate::error_response;
 use crate::output::{Detection, Output, Report};
 use crate::peer::Peer;
 use crate::playout::{FRAME, Playout, RATE};
 use crate::protocol::SessionIntent;
+use crate::responses;
 use crate::session::RealtimeSession;
 use crate::wire::{Tx, Wire};
 use serde_json::{Value, json};
@@ -14,7 +16,7 @@ use std::io;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
-use tessera_chat::Message;
+use tessera_chat::{Message, ToolCall};
 use tessera_http::{Request, Response, base64_decode};
 use tessera_tasks::api::{Model, StreamAsrConfig};
 
@@ -24,12 +26,33 @@ pub(crate) enum Input {
     /// Decoded 16 kHz mono audio.
     Pcm(Vec<f32>),
     Event(String),
+    Delegated {
+        id: String,
+        offset_ms: u64,
+        messages: Vec<Message>,
+    },
+    BackendEvent {
+        run_id: u64,
+        event: Value,
+        call: Option<ToolCall>,
+    },
+    BackendDone {
+        run_id: u64,
+        event: Value,
+        outcome: delegate::Outcome,
+    },
     /// Ends the session for this reason.
     End(&'static str),
 }
 
-/// Open sessions by id, for the close route.
-static OPEN: LazyLock<Mutex<HashMap<String, Sender<Input>>>> = LazyLock::new(Mutex::default);
+struct Open {
+    inbox: Sender<Input>,
+    responses: bool,
+    pinned: bool,
+}
+
+/// Open sessions by id, for close and slot checks.
+static OPEN: LazyLock<Mutex<HashMap<String, Open>>> = LazyLock::new(Mutex::default);
 
 fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
@@ -72,6 +95,7 @@ pub(crate) struct LiveWire {
     id: String,
     /// Audio span behind one transcript fragment.
     chunk_ms: u64,
+    responses: bool,
     inbox: Sender<Input>,
     out: Mutex<Outbox>,
 }
@@ -81,8 +105,16 @@ impl LiveWire {
         Self {
             id,
             chunk_ms,
+            responses: false,
             inbox,
             out: Mutex::default(),
+        }
+    }
+
+    fn with_responses(id: String, chunk_ms: u64, inbox: Sender<Input>, responses: bool) -> Self {
+        Self {
+            responses,
+            ..Self::new(id, chunk_ms, inbox)
         }
     }
 
@@ -144,7 +176,18 @@ impl Wire for LiveWire {
             }
             "response.delegated" => {
                 let now = out.now();
-                out.push(json!({"type":"session.delegation.created","offset_ms":now,"delegation":{"id":event["call_id"],"type":"delegation","target":"client"}}));
+                if self.responses {
+                    let id = event["call_id"].as_str().unwrap_or_default().to_owned();
+                    let messages: Vec<Message> =
+                        serde_json::from_value(event["messages"].clone()).unwrap_or_default();
+                    let _ = self.inbox.send(Input::Delegated {
+                        id,
+                        offset_ms: now,
+                        messages,
+                    });
+                } else {
+                    out.push(json!({"type":"session.delegation.created","offset_ms":now,"delegation":{"id":event["call_id"],"type":"delegation","target":"client"}}));
+                }
             }
             // The server itself makes the truncation reports.
             "error" if event["error"]["code"] != "invalid_truncation" => {
@@ -175,13 +218,19 @@ struct Live {
     session: RealtimeSession,
     wire: Arc<LiveWire>,
     tx: Tx,
+    inbox: Sender<Input>,
     resource: Value,
     muted: bool,
+    backend: Option<Backend>,
+    delegator: Option<Delegator>,
 }
 
 impl Live {
     fn run(mut self, rx: Receiver<Input>) {
         let reason = self.serve(rx).unwrap_or("connection_lost");
+        if let Some(d) = &self.delegator {
+            d.cancel();
+        }
         hold(&OPEN).remove(&self.wire.id);
         // Ends the reply thread, so the close event is last.
         self.session.dialog = None;
@@ -189,6 +238,21 @@ impl Live {
         let seconds = hold(&self.wire.out).now().div_ceil(1000);
         self.wire.emit(json!({"type":"session.closed","reason":reason,"session":self.resource,"usage":{"seconds":seconds}}));
         hold(&self.wire.out).done = true;
+    }
+
+    fn apply_effects(&mut self, effects: delegate::Effects) -> io::Result<()> {
+        for event in effects.emit {
+            self.wire.emit(event);
+        }
+        if let Some(text) = effects.speak {
+            self.act(Action::Say(text))?;
+        }
+        if let Some(spec) = effects.run
+            && let Some(backend) = self.backend.clone()
+        {
+            responses::spawn(backend, spec, self.inbox.clone())?;
+        }
+        Ok(())
     }
 
     /// Returns why the session closed.
@@ -213,6 +277,37 @@ impl Live {
                         return Ok("close_requested");
                     }
                 }
+                Input::Delegated {
+                    id,
+                    offset_ms,
+                    messages,
+                } => {
+                    if let Some(d) = &mut self.delegator {
+                        let effects = d.delegated(id, offset_ms, messages);
+                        self.apply_effects(effects)?;
+                    }
+                }
+                Input::BackendEvent {
+                    run_id,
+                    event,
+                    call,
+                } => {
+                    if let Some(d) = &mut self.delegator
+                        && let Some(envelope) = d.backend_event(run_id, event, call)
+                    {
+                        self.wire.emit(envelope);
+                    }
+                }
+                Input::BackendDone {
+                    run_id,
+                    event,
+                    outcome,
+                } => {
+                    if let Some(d) = &mut self.delegator {
+                        let effects = d.backend_done(run_id, event, outcome);
+                        self.apply_effects(effects)?;
+                    }
+                }
                 Input::End(reason) => return Ok(reason),
             }
         }
@@ -224,13 +319,66 @@ impl Live {
         dialog.ok_or(io::ErrorKind::NotConnected)?.send(action)
     }
 
+    fn emit_reject(&self, event: &Value, reject: Reject) {
+        let id = &event["event_id"];
+        let mut err = json!({"type":"invalid_request_error","code":reject.code,"message":reject.message,"client_event_id":id});
+        if let Some(param) = reject.param {
+            err["param"] = json!(param);
+        }
+        let mut reply = json!({"type":"error","error":err});
+        if id.is_string() {
+            reply["client_event_id"] = id.clone();
+        }
+        self.wire.emit(reply);
+    }
+
     /// Handles one client event. Returns true for a close.
     fn command(&mut self, text: &str) -> io::Result<bool> {
         let event: Value = serde_json::from_str(text).unwrap_or_default();
         let kind = event["type"].as_str().unwrap_or_default();
+        match kind {
+            "session.close" => return Ok(true),
+            "session.update" => {
+                let current = self.delegator.as_ref().map(Delegator::config);
+                let accepts = |m: &str| self.backend.as_ref().is_some_and(|b| b.accepts_llm(m));
+                match delegate::parse_update(&event["session"], current, accepts) {
+                    Ok(updated) => {
+                        if let (Some(cfg), Some(d)) = (updated, &mut self.delegator) {
+                            self.resource["delegation"] = cfg.to_json();
+                            d.set_config(cfg);
+                        }
+                        let mut reply = json!({"type":"session.updated","session":self.resource});
+                        if event["event_id"].is_string() {
+                            reply["client_event_id"] = event["event_id"].clone();
+                        }
+                        self.wire.emit(reply);
+                    }
+                    Err(reject) => self.emit_reject(&event, reject),
+                }
+                return Ok(false);
+            }
+            "response.item.create" if self.delegator.is_some() => {
+                if let Err(reject) = self.delegator.as_mut().unwrap().item_create(&event["item"]) {
+                    self.emit_reject(&event, reject);
+                }
+                return Ok(false);
+            }
+            "response.create" if self.delegator.is_some() => {
+                let cid = event["event_id"].as_str().map(str::to_owned);
+                match self.delegator.as_mut().unwrap().response_create(cid) {
+                    Ok(Some(spec)) => {
+                        let backend = self.backend.clone().unwrap();
+                        responses::spawn(backend, spec, self.inbox.clone())?;
+                    }
+                    Ok(None) => {}
+                    Err(reject) => self.emit_reject(&event, reject),
+                }
+                return Ok(false);
+            }
+            _ => {}
+        }
         let content = event["content"].as_str().map(str::trim);
         let refusal = match (kind, content) {
-            ("session.close", _) => return Ok(true),
             ("session.input_audio.mute" | "session.input_audio.unmute", _) => {
                 self.muted = kind.ends_with(".mute");
                 None
@@ -255,10 +403,6 @@ impl Live {
                 | "session.thinking.append",
                 _,
             ) => Some(("invalid_value", "expected string `content`")),
-            ("session.update", _) => Some((
-                "immutable_field_update",
-                "start a new session to change its configuration",
-            )),
             _ => Some(("unsupported_event", "unsupported client event")),
         };
         let mut reply = match refusal {
@@ -281,22 +425,41 @@ impl Live {
     }
 }
 
+enum Delegation {
+    None,
+    Client,
+    Responses(Box<ResponsesConfig>),
+}
+
 /// The settings of a new session.
 struct Setup {
     /// Applied in order before the client connects.
     actions: Vec<Action>,
     voice: Option<String>,
-    delegate: bool,
+    delegation: Delegation,
 }
 
 type Bad = (&'static str, &'static str);
 
+fn refuse((why, param): Bad) -> Response {
+    error_response(400, "InvalidRequestError", why, Some(param))
+}
+
+fn reject_http(r: Reject) -> Response {
+    let kind = if r.status == 404 {
+        "NotFoundError"
+    } else {
+        "InvalidRequestError"
+    };
+    error_response(r.status, kind, &r.message, r.param)
+}
+
 impl Setup {
-    fn parse(session: &Value) -> Result<Self, Bad> {
+    fn parse(session: &Value, model: &Model) -> Result<Self, Response> {
         let text = |v: &Value, param| match v {
             Value::Null => Ok(None),
             Value::String(s) => Ok(Some(s.clone())),
-            _ => Err(("expected a string", param)),
+            _ => Err(refuse(("expected a string", param))),
         };
         let mut actions = Vec::new();
         let given = text(&session["instructions"], "session.instructions")?;
@@ -304,7 +467,7 @@ impl Setup {
         let input = match &session["input"] {
             Value::Null => &[][..],
             Value::Array(items) => items,
-            _ => return Err(("expected an array of messages", "session.input")),
+            _ => return Err(refuse(("expected an array of messages", "session.input"))),
         };
         for item in input {
             let developer = item["role"] == "developer";
@@ -313,32 +476,41 @@ impl Setup {
                 item["role"] = json!("system");
             }
             let parsed = Action::parse("conversation.item.create", &json!({"item":item}));
-            actions.push(match parsed.map_err(|why| (why, "session.input"))? {
-                // Chat templates take one system message, the first.
-                Action::Item(msg) if msg.role == "system" => {
-                    Action::Instruct(msg.content.unwrap_or_default())
-                }
-                action => action,
-            });
+            actions.push(
+                match parsed.map_err(|why| refuse((why, "session.input")))? {
+                    // Chat templates take one system message, the first.
+                    Action::Item(msg) if msg.role == "system" => {
+                        Action::Instruct(msg.content.unwrap_or_default())
+                    }
+                    action => action,
+                },
+            );
         }
         let voice = &session["audio"]["output"]["voice"];
         let voice = voice.get("id").unwrap_or(voice);
         let delegation = &session["delegation"];
-        let delegate = match delegation["type"].as_str() {
-            Some("client") => true,
-            None if delegation.is_null() => false,
-            _ => return Err(("expected client delegation", "session.delegation")),
+        let delegation = match delegation["type"].as_str() {
+            Some("client") => Delegation::Client,
+            Some("responses") => {
+                let cfg =
+                    ResponsesConfig::parse(&delegation["responses"], |m| model.accepts_llm(m))
+                        .map_err(reject_http)?;
+                Delegation::Responses(Box::new(cfg))
+            }
+            None if delegation.is_null() => Delegation::None,
+            _ => {
+                return Err(refuse((
+                    "expected client or responses delegation",
+                    "session.delegation",
+                )));
+            }
         };
         Ok(Self {
             actions,
             voice: text(voice, "session.audio.output.voice")?,
-            delegate,
+            delegation,
         })
     }
-}
-
-fn refuse((why, param): Bad) -> Response {
-    error_response(400, "InvalidRequestError", why, Some(param))
 }
 
 /// Answers `POST /v1/live/sessions` for `model`.
@@ -349,8 +521,26 @@ pub fn create(model: &Model, req: &Request) -> Response {
     }
 }
 
+fn pin_slot(model: &Model, is_responses: bool) -> Result<bool, Response> {
+    let Some(slots) = model.slots else {
+        return Ok(true);
+    };
+    let open = hold(&OPEN);
+    let pinned = open.values().filter(|e| e.pinned).count();
+    let any_responses = open.values().any(|e| e.responses);
+    if is_responses && pinned >= slots {
+        return Err(error_response(
+            503,
+            "ServiceUnavailableError",
+            "no free slot",
+            None,
+        ));
+    }
+    Ok(!(is_responses || any_responses) || pinned + 1 < slots)
+}
+
 fn open(model: &Model, body: &[u8]) -> Result<Value, Response> {
-    let (Some(asr), Some(chat), Some(speech), Some(_)) = (
+    let (Some(asr), Some(chat), Some(speech), Some(generator)) = (
         &model.stream_asr,
         &model.chat,
         &model.speech,
@@ -379,14 +569,27 @@ fn open(model: &Model, body: &[u8]) -> Result<Value, Response> {
     let Some(offer) = transport["sdp"].as_str() else {
         return Err(refuse(("expected an SDP offer", "transport.sdp")));
     };
-    let mut setup = Setup::parse(session).map_err(refuse)?;
+    let mut setup = Setup::parse(session, model)?;
     // Clients send OpenAI voice names. Unknown ones use the default.
     setup.voice = setup.voice.filter(|name| speech.has_voice(name));
-    setup.delegate &= chat.response().is_some_and(|p| p.supports_tools());
+    let supports_tools = chat.response().is_some_and(|p| p.supports_tools());
+    match &setup.delegation {
+        Delegation::Responses(_) if !supports_tools => {
+            return Err(refuse((
+                "this model does not support tool calling",
+                "session.delegation",
+            )));
+        }
+        Delegation::Client if !supports_tools => setup.delegation = Delegation::None,
+        _ => {}
+    }
+    let is_responses = matches!(setup.delegation, Delegation::Responses(_));
+    let pin_live = pin_slot(model, is_responses)?;
 
     let intent = SessionIntent::Conversation;
     let config = StreamAsrConfig::default();
-    let (mut live, start) = crate::open_session(model, asr, name.clone(), intent, config, false)?;
+    let (mut live, start) =
+        crate::open_session(model, asr, name.clone(), intent, config, false, pin_live)?;
     let (peer, answer) = Peer::answer(offer)
         .map_err(|e| error_response(400, "InvalidRequestError", &e, Some("transport.sdp")))?;
     let failed = |e: io::Error| error_response(500, "ServerError", &e.to_string(), None);
@@ -395,16 +598,31 @@ fn open(model: &Model, body: &[u8]) -> Result<Value, Response> {
     let info = asr.info();
     let lookahead = intent.lookahead(&info.supported_lookaheads).unwrap_or(0);
     let chunk_ms = info.frame_ms as u64 * (lookahead as u64 + 1);
-    let wire = Arc::new(LiveWire::new(id.clone(), chunk_ms, inbox.clone()));
+    let wire = Arc::new(LiveWire::with_responses(
+        id.clone(),
+        chunk_ms,
+        inbox.clone(),
+        is_responses,
+    ));
     let tx: Tx = wire.clone();
     let start = start.ok_or_else(|| failed(io::ErrorKind::Unsupported.into()))?;
     let dialog = start(tx.clone()).map_err(failed)?;
+    let (delegation_json, delegates, backend, delegator) = match setup.delegation {
+        Delegation::None => (Value::Null, false, None, None),
+        Delegation::Client => (json!({"type":"client"}), true, None, None),
+        Delegation::Responses(cfg) => (
+            cfg.to_json(),
+            true,
+            Some(Backend::from_model(model, chat.clone(), generator.clone())),
+            Some(Delegator::new(id.clone(), *cfg)),
+        ),
+    };
     let resource = json!({
         "id": id,
         "model": name,
         "instructions": session["instructions"],
         "audio": {"output": {"voice": setup.voice.as_deref().unwrap_or("default")}},
-        "delegation": setup.delegate.then(|| json!({"type":"client"})),
+        "delegation": delegation_json,
     });
     let configure = Action::Configure {
         instructions: None,
@@ -416,23 +634,35 @@ fn open(model: &Model, body: &[u8]) -> Result<Value, Response> {
         },
         detection: Detection::default(),
     };
-    let delegate = setup.delegate.then_some(Action::Delegate);
+    let delegate = delegates.then_some(Action::Delegate);
     for action in [configure].into_iter().chain(delegate).chain(setup.actions) {
         dialog.send(action).map_err(failed)?;
     }
+    let pinned = dialog.pinned;
     live.dialog = Some(dialog);
     let live = Live {
         session: live,
         wire: wire.clone(),
         tx,
+        inbox: inbox.clone(),
         resource: resource.clone(),
         muted: false,
+        backend,
+        delegator,
     };
+    hold(&OPEN).insert(
+        id.clone(),
+        Open {
+            inbox: inbox.clone(),
+            responses: is_responses,
+            pinned,
+        },
+    );
     let thread = |name: &str| std::thread::Builder::new().name(name.into());
-    thread("live-session")
-        .spawn(move || live.run(rx))
-        .map_err(failed)?;
-    hold(&OPEN).insert(id, inbox.clone());
+    if let Err(e) = thread("live-session").spawn(move || live.run(rx)) {
+        hold(&OPEN).remove(&id);
+        return Err(failed(e));
+    }
     let hangup = inbox.clone();
     if let Err(e) = thread("live-peer").spawn(move || peer.run(&wire, &inbox)) {
         let _ = hangup.send(Input::End("connection_lost"));
@@ -451,7 +681,7 @@ pub fn close(req: &Request) -> Response {
     let ended = id.is_some_and(|id| {
         let open = hold(&OPEN);
         open.get(id)
-            .is_some_and(|inbox| inbox.send(Input::End("close_requested")).is_ok())
+            .is_some_and(|entry| entry.inbox.send(Input::End("close_requested")).is_ok())
     });
     if !ended {
         return error_response(404, "NotFoundError", "no such live session", None);

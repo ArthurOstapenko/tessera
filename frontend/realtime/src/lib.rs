@@ -1,6 +1,9 @@
 //! OpenAI Realtime WebSocket sessions for streaming transcription and speech.
 
 mod audio;
+mod delegate;
+#[cfg(test)]
+mod delegate_test;
 mod dialog;
 mod live;
 #[cfg(test)]
@@ -16,6 +19,7 @@ mod prefill_test;
 mod protocol;
 #[cfg(test)]
 mod realtime_test;
+mod responses;
 mod session;
 mod vad;
 #[cfg(test)]
@@ -65,6 +69,7 @@ fn open_session(
     intent: SessionIntent,
     config: StreamAsrConfig,
     speaker_diarization: bool,
+    pin_live: bool,
 ) -> Result<(RealtimeSession, Option<Start>), Response> {
     let opened = RealtimeSession::open(asr.clone(), name, intent, config, speaker_diarization);
     let session = opened.map_err(|e| match e.downcast_ref::<Refused>() {
@@ -74,7 +79,7 @@ fn open_session(
     if intent != SessionIntent::Conversation || model.generator.is_none() {
         return Ok((session, None));
     }
-    let start = Dialog::prepare(model, session.id().to_owned()).map_err(|e| {
+    let start = Dialog::prepare(model, session.id().to_owned(), pin_live).map_err(|e| {
         let msg = e.to_string();
         let (status, kind) = if msg.contains("no free slot") {
             (503, "ServiceUnavailableError")
@@ -179,6 +184,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
         intent,
         config,
         speaker_diarization,
+        true,
     );
     let (mut sess, start) = match opened {
         Ok(opened) => opened,

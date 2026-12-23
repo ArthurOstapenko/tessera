@@ -14,7 +14,7 @@ use tessera_http::{Body, Request, Response, base64};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Chat, Model};
 
-const PATH: &str = "/v1/live/sessions";
+pub(crate) const PATH: &str = "/v1/live/sessions";
 
 /// Renders like [`Mock`], and reads function calls.
 struct Caller(ResponseParser);
@@ -28,7 +28,7 @@ impl Chat for Caller {
     }
 }
 
-fn post(path: &str, body: &Value) -> Request {
+pub(crate) fn post(path: &str, body: &Value) -> Request {
     Request {
         method: "POST".into(),
         path: path.into(),
@@ -37,7 +37,7 @@ fn post(path: &str, body: &Value) -> Request {
     }
 }
 
-fn body(response: Response) -> Value {
+pub(crate) fn body(response: Response) -> Value {
     let Body::Full { bytes, .. } = response.body else {
         panic!("expected a full body");
     };
@@ -45,7 +45,7 @@ fn body(response: Response) -> Value {
 }
 
 /// Calls the server from a peer acting as the browser.
-fn dial(model: &Model, session: Value) -> (Value, Arc<LiveWire>, Receiver<Input>) {
+pub(crate) fn dial(model: &Model, session: Value) -> (Value, Arc<LiveWire>, Receiver<Input>) {
     let mut peer = Peer::open("a=candidate:1 1 udp 1 127.0.0.1 9 typ host").unwrap();
     let mut api = peer.rtc.sdp_api();
     let audio = api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
@@ -72,7 +72,7 @@ fn next(heard: &Receiver<Input>) -> Input {
 }
 
 /// Fails after 20 s of audio without the event.
-fn wait(heard: &Receiver<Input>, kind: &str) -> Value {
+pub(crate) fn wait(heard: &Receiver<Input>, kind: &str) -> Value {
     for _ in 0..1000 {
         if let Input::Event(text) = next(heard) {
             let event: Value = serde_json::from_str(&text).unwrap();
@@ -85,7 +85,7 @@ fn wait(heard: &Receiver<Input>, kind: &str) -> Value {
 }
 
 /// Waits until the speaker is loud, or is quiet.
-fn listen(heard: &Receiver<Input>, loud: bool) {
+pub(crate) fn listen(heard: &Receiver<Input>, loud: bool) {
     for _ in 0..1000 {
         if let Input::Pcm(pcm) = next(heard)
             && pcm.iter().any(|s| s.abs() > 0.01) == loud
@@ -168,6 +168,20 @@ fn live_call() {
     mic.emit(json!({"type":"nope"}));
     let refused = wait(&heard, "error");
     assert_eq!(refused["error"]["client_event_id"], "event_3");
+    for (ev, code) in [
+        (
+            json!({"type":"session.update","session":{}}),
+            "immutable_field_update",
+        ),
+        (
+            json!({"type":"response.item.create","item":{}}),
+            "unsupported_event",
+        ),
+        (json!({"type":"response.create"}), "unsupported_event"),
+    ] {
+        mic.emit(ev);
+        assert_eq!(wait(&heard, "error")["error"]["code"], code);
+    }
 
     let hangup = format!("{PATH}/{}/close", session["id"].as_str().unwrap());
     assert_eq!(close(&post(&hangup, &json!({}))).status, 200);

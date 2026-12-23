@@ -198,6 +198,7 @@ impl Reply {
 
 pub(crate) struct Dialog {
     pub semantic: bool,
+    pub pinned: bool,
     inbox: mpsc::Sender<Event>,
     tx: Tx,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -220,6 +221,7 @@ impl Dialog {
     pub fn prepare(
         model: &Model,
         session: String,
+        pin_live: bool,
     ) -> Result<impl FnOnce(Tx) -> io::Result<Self> + Send + 'static, Error> {
         let chat = model
             .chat
@@ -230,8 +232,13 @@ impl Dialog {
             .clone()
             .ok_or("a conversation needs a generator")?;
         let tokens = model.tokens.clone();
-        let live = generator.open_live()?;
-        let semantic = live.is_some() && chat.marks_data();
+        let live = if pin_live {
+            generator.open_live()?
+        } else {
+            None
+        };
+        let pinned = live.is_some();
+        let semantic = pinned && chat.marks_data();
         let speech = model.speech.clone();
         let context = model.info.context;
         Ok(move |tx: Tx| {
@@ -268,6 +275,7 @@ impl Dialog {
                 .spawn(move || worker.run())?;
             Ok(Self {
                 semantic,
+                pinned,
                 inbox,
                 tx,
                 handle: Some(handle),
@@ -646,11 +654,35 @@ impl Worker {
         Ok(calls)
     }
 
+    /// Conversation context without internal Live delegation tool turns.
+    fn context(&self) -> Vec<Message> {
+        let mut out: Vec<Message> = Vec::new();
+        for msg in &self.history {
+            if msg.role == "tool" {
+                continue;
+            }
+            if msg.role == "assistant" {
+                if let Some(text) = msg.content.as_deref().filter(|t| !t.is_empty()) {
+                    if let Some(prev) = out.last_mut().filter(|m| m.role == "assistant") {
+                        let buf = prev.content.get_or_insert_default();
+                        buf.push(' ');
+                        buf.push_str(text);
+                    } else {
+                        out.push(Message::text("assistant", text));
+                    }
+                }
+                continue;
+            }
+            out.push(msg.clone());
+        }
+        out
+    }
+
     /// The event that tells the client about `call`.
     fn called(&self, id: &str, index: usize, call: &ToolCall) -> Value {
         let (name, call_id) = (&call.function.name, &call.id);
         if self.delegates && name == DELEGATE {
-            return json!({"type":"response.delegated","call_id":call_id});
+            return json!({"type":"response.delegated","call_id":call_id,"messages":self.context()});
         }
         json!({"type":"response.function_call_arguments.done","response_id":id,"item_id":call_id,"output_index":index,"call_id":call_id,"name":name,"arguments":call.function.arguments.to_string()})
     }
@@ -699,6 +731,7 @@ impl Worker {
         let closed = self.closed.clone();
         let mut sink: Sink =
             Box::new(move |step| !closed.load(Ordering::Acquire) && reply.push(step));
+        let is_given = given.is_some();
         let (ids, params) = (mem::take(&mut plan.ids), mem::take(&mut plan.params));
         if let Some(text) = given {
             sink(Step::Done {
@@ -781,10 +814,12 @@ impl Worker {
                     if let Some(live) = &mut self.live {
                         live.cancel()?;
                     }
-                    let queued = self.pending.len();
-                    self.pending.retain(|a| !matches!(a, Action::Say(_)));
-                    let dropped = queued - self.pending.len();
-                    self.capacity.fetch_add(dropped, Ordering::Relaxed);
+                    if is_given {
+                        let queued = self.pending.len();
+                        self.pending.retain(|a| !matches!(a, Action::Say(_)));
+                        let dropped = queued - self.pending.len();
+                        self.capacity.fetch_add(dropped, Ordering::Relaxed);
+                    }
                     break 'turn "cancelled";
                 }
                 Event::Audio(n, event) if n == serial => {
