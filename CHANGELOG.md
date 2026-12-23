@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.8.21](https://github.com/kindlingai/tessera/compare/v0.8.20...v0.8.21) (2026-12-23)
+
+
+### Features
+
+* **cuda:** enable rotated stacked trellis matmul ([#4333](https://github.com/kindlingai/tessera/issues/4333)) ([17dc59a](https://github.com/kindlingai/tessera/commit/17dc59a62a174d208b525878fb209d05925e03e0))
+* **realtime:** support input_image in conversations ([#4338](https://github.com/kindlingai/tessera/issues/4338)) ([b48d51c](https://github.com/kindlingai/tessera/commit/b48d51ca66ebae5f77afa424101e8e37d2d80341))
+* **realtime:** support input_image in Live delegation ([#4340](https://github.com/kindlingai/tessera/issues/4340)) ([93ad3c4](https://github.com/kindlingai/tessera/commit/93ad3c498d41b1835c32f6aed7f0366af71ba93c))
+* **realtime:** support Responses delegation on Live sessions ([#4337](https://github.com/kindlingai/tessera/issues/4337)) ([ec56c13](https://github.com/kindlingai/tessera/commit/ec56c13469a4a1bd9809df9bb29d6eb2e447d79b))
+* **recipe:** convert built-in and example recipes to model.json ([#4332](https://github.com/kindlingai/tessera/issues/4332)) ([3c201b2](https://github.com/kindlingai/tessera/commit/3c201b2a26663b02319c7a43a6e83ca160a5f3bd))
+* **recipe:** open git recipes by tag, branch and folder ([#4319](https://github.com/kindlingai/tessera/issues/4319)) ([75d78f4](https://github.com/kindlingai/tessera/commit/75d78f49f8d4cb0bc2f18ba87a2719a3a2abaea7))
+* **run-device:** load experts from files on Metal ([#4273](https://github.com/kindlingai/tessera/issues/4273)) ([1f6610a](https://github.com/kindlingai/tessera/commit/1f6610a2ecca98b53a90db35107b4bb9cd549061))
+* **tune:** write tune output as a recipe overlay entry ([#4331](https://github.com/kindlingai/tessera/issues/4331)) ([9daffcb](https://github.com/kindlingai/tessera/commit/9daffcbaa20baf4cbccad5ff18feb2a7c229cf18))
+
+
+### Bug Fixes
+
+* **cuda-attention,rocm-kernels:** hoist radix select rem read before block_sync ([#4328](https://github.com/kindlingai/tessera/issues/4328)) ([bd0450c](https://github.com/kindlingai/tessera/commit/bd0450ce49f5e500a4fd5d234793fcd1adbc04ea))
+* **speculate:** cap prefill launches to target ring capacity ([#4329](https://github.com/kindlingai/tessera/issues/4329)) ([2ac09ab](https://github.com/kindlingai/tessera/commit/2ac09ab83901f2fc0bde1786d3718d3d08b6ac44))
+
+
+### Performance
+
+* **cuda-int8:** pipeline dmr256p_sq K-loop and smart L2 evict (sm_120/sm_121) ([#4321](https://github.com/kindlingai/tessera/issues/4321)) ([d3a706f](https://github.com/kindlingai/tessera/commit/d3a706f41e69e454ea6331abfa271ea69641dc97))
+* **metal-kernels:** rank expert routes in one pass ([#4242](https://github.com/kindlingai/tessera/issues/4242)) ([338ff63](https://github.com/kindlingai/tessera/commit/338ff6389a48c2a598f18cd0276c331815d5fc04))
+* **metal-linear:** split int4_g32 decode and repack q8_0 weights ([#4241](https://github.com/kindlingai/tessera/issues/4241)) ([d061f98](https://github.com/kindlingai/tessera/commit/d061f986a2fb69b3ff5cc2f34e2d81b4c765a9c7))
+* **metal-trellis:** decode q7x routed experts ([#4221](https://github.com/kindlingai/tessera/issues/4221)) ([3019bf8](https://github.com/kindlingai/tessera/commit/3019bf88136aca8dc2cc328355e7856b7cdc3729))
+
 ## [0.8.20](https://github.com/kindlingai/tessera/compare/v0.8.19...v0.8.20) (2026-12-23)
 
 
