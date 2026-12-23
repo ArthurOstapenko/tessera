@@ -76,3 +76,14 @@ fn module_picks_manifest() {
     let err = crate::offer(dup.dir, dup.manifest).err().unwrap();
     assert!(err.to_string().contains("ambiguous manifest"), "got: {err}");
 }
+
+/// JSON resolvers write `12.0` as `12`.
+#[test]
+fn reads_whole_floats() {
+    let mut files = serde_json::Map::new();
+    files.insert("pipeline".into(), json!({"shift": 12, "seconds": 5}));
+    let read = Overrides::new(files).read("pipeline", None, |k| {
+        (k.or(&["shift"], 1.5f32), k.or(&["seconds"], 1.5f64))
+    });
+    assert_eq!(read.unwrap(), (12.0, 5.0));
+}

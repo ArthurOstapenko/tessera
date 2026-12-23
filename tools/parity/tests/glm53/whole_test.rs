@@ -18,7 +18,7 @@ const NAME: &str = "glm53_whole";
 
 fn recipe() -> Recipe {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/glm53-whole");
-    Recipe::read(&dir).unwrap()
+    tessera_recipe::v2::read(&dir).unwrap()
 }
 
 /// The recipe's rule, from its module built to wasm.

@@ -1,0 +1,51 @@
+{
+  "schema": "2.0.1",
+  "kind": "overlays",
+  "model_id": "hy4-flash",
+  "overlays": {
+    "cuda": {
+      "overlays": {
+        "sm_120*": {
+          "note": "RTX PRO 6000 (96 GB).",
+          "scoped": [
+            {
+              "for": { "nodes": 1, "variant": "bit350-v3" },
+              "serve": { "max_batch_rows": 1024 }
+            },
+            {
+              "for": { "nodes": 1, "variant": "bit350-v3", "memory_gb": 96 },
+              "note": "3M pooled INT4 KV tokens and DFly2.",
+              "serve": {
+                "slots": 4,
+                "kv_cache_tokens": 3145728
+              }
+            }
+          ]
+        },
+        "sm_121*": {
+          "note": "GB10 (128 GB unified memory).",
+          "scoped": [
+            {
+              "for": { "nodes": 1, "variant": "k4" },
+              "note": "1x GB10: 5M pooled INT4 KV tokens and DFly2.",
+              "serve": {
+                "slots": 5,
+                "kv_cache_tokens": 5242880
+              }
+            },
+            {
+              "for": { "nodes": 2, "variant": "k4" },
+              "note": "2x GB10 TP=2: 11M pooled INT4 KV tokens and DFly2.",
+              "serve": {
+                "slots": 11,
+                "kv_cache_tokens": 11534336,
+                "moe": "tp",
+                "sums": "arx"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

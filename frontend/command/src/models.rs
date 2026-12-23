@@ -59,10 +59,10 @@ pub fn examples(root: &Path) -> Result<Vec<(String, Recipe)>, Stop> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&dir).map_err(failed)? {
         let path = entry.map_err(failed)?.path();
-        if !path.join("recipe.toml").exists() {
+        if !path.join("model.json").exists() {
             continue;
         }
-        let recipe = Recipe::read(&path)?;
+        let recipe = tessera_recipe::v2::read(&path)?;
         if recipe.weights.hf.is_none() {
             continue;
         }

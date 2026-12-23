@@ -541,101 +541,130 @@ fn merge_toml_table(base: &mut toml::Table, over: &toml::Table) {
     }
 }
 
-/// Renders a resolved [`Recipe`] as standalone valid TOML.
-pub(crate) fn effective_toml(recipe: &Recipe) -> Result<String, Error> {
-    let mut root = toml::Table::new();
-    root.insert("name".into(), toml::Value::String(recipe.name.clone()));
-    if let Some(about) = &recipe.about {
-        root.insert("about".into(), toml::Value::String(about.clone()));
+/// A model id from `name`, with `-` for odd characters.
+fn slug(name: &str) -> String {
+    let id: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| match c.is_ascii_alphanumeric() || c == '.' {
+            true => c,
+            false => '-',
+        })
+        .collect();
+    match id.trim_start_matches(['.', '-']) {
+        "" => "model".into(),
+        id => id.into(),
     }
-    if let Some(names) = &recipe.names {
-        root.insert(
-            "names".into(),
-            toml::Value::String(names.display().to_string()),
-        );
+}
+
+/// A resolved [`Recipe`] as a one-variant schema v2 `model.json`.
+pub(crate) fn model_json(
+    recipe: &Recipe,
+    variant: &str,
+    note: Option<&str>,
+) -> Result<serde_json::Value, Error> {
+    let bad = |e: serde_json::Error| Error::Profile(e.to_string());
+    let mut var = serde_json::Map::new();
+    var.insert("name".into(), variant.into());
+    if let Some(note) = note {
+        var.insert("note".into(), note.into());
     }
-    if let Some(module) = &recipe.module {
-        root.insert(
-            "module".into(),
-            toml::Value::String(module.display().to_string()),
-        );
-    }
-    if let Some(script) = &recipe.script {
-        root.insert(
-            "script".into(),
-            toml::Value::String(script.display().to_string()),
-        );
-    }
-    let mut weights = toml::Table::new();
-    if let Some(path) = &recipe.weights.path {
-        weights.insert(
-            "path".into(),
-            toml::Value::String(path.display().to_string()),
-        );
-    }
-    if let Some(hf) = &recipe.weights.hf {
-        weights.insert("hf".into(), toml::Value::String(hf.clone()));
-    }
-    if let Some(magnet) = &recipe.weights.magnet {
-        weights.insert("magnet".into(), toml::Value::String(magnet.clone()));
-    }
-    if let Some(revision) = &recipe.weights.revision {
-        weights.insert("revision".into(), toml::Value::String(revision.clone()));
-    }
-    if let Some(file) = &recipe.weights.file {
-        weights.insert("file".into(), toml::Value::String(file.clone()));
-    }
-    if let Some(width) = recipe.weights.width {
-        weights.insert("width".into(), toml::Value::Integer(width as i64));
-    }
-    if !recipe.weights.extra.is_empty() {
-        let mut extra = toml::Table::new();
-        for (k, v) in &recipe.weights.extra {
-            extra.insert(k.clone(), toml::Value::String(v.clone()));
+    let local = [
+        ("names", &recipe.names),
+        ("module", &recipe.module),
+        ("script", &recipe.script),
+    ];
+    for (key, path) in local {
+        if let Some(path) = path {
+            var.insert(key.into(), path.display().to_string().into());
         }
-        weights.insert("extra".into(), toml::Value::Table(extra));
     }
-    if !recipe.weights.extra_magnets.is_empty() {
-        let mut extra_magnets = toml::Table::new();
-        for (k, v) in &recipe.weights.extra_magnets {
-            extra_magnets.insert(k.clone(), toml::Value::String(v.clone()));
+    let w = &recipe.weights;
+    let mut weights = serde_json::Map::new();
+    if let Some(path) = &w.path {
+        weights.insert("path".into(), path.display().to_string().into());
+    }
+    let named = [
+        ("hf", &w.hf),
+        ("magnet", &w.magnet),
+        ("revision", &w.revision),
+        ("file", &w.file),
+    ];
+    for (key, value) in named {
+        if let Some(value) = value {
+            weights.insert(key.into(), value.as_str().into());
         }
-        weights.insert("extra_magnets".into(), toml::Value::Table(extra_magnets));
     }
-    root.insert("weights".into(), toml::Value::Table(weights));
+    if let Some(width) = w.width {
+        weights.insert("width".into(), width.into());
+    }
+    for (key, table) in [("extra", &w.extra), ("extra_magnets", &w.extra_magnets)] {
+        if !table.is_empty() {
+            weights.insert(key.into(), serde_json::json!(table));
+        }
+    }
+    var.insert("weights".into(), weights.into());
     if let Some(lower) = &recipe.lower {
         let diff = lower_diff(lower)?;
         if !diff.is_empty() {
-            root.insert("lower".into(), toml::Value::Table(diff));
+            var.insert("lower".into(), diff.into());
         }
     }
-    if let Some(draft_lower) = recipe.draft.as_ref().and_then(|d| d.lower.as_ref()) {
-        let mut draft = toml::Table::new();
-        draft.insert("lower".into(), toml::Value::Table(lower_diff(draft_lower)?));
-        root.insert("draft".into(), toml::Value::Table(draft));
+    if let Some(lower) = recipe.draft.as_ref().and_then(|d| d.lower.as_ref()) {
+        var.insert(
+            "draft".into(),
+            serde_json::json!({"lower": lower_diff(lower)?}),
+        );
     }
-    if !recipe.serve.is_empty() {
-        root.insert("serve".into(), toml::Value::Table(recipe.serve.clone()));
+    let mut serve = serde_json::to_value(&recipe.serve).map_err(bad)?;
+    let id = slug(&recipe.name);
+    if id != recipe.name
+        && let Some(serve) = serve.as_object_mut()
+    {
+        serve
+            .entry("served_model_name")
+            .or_insert_with(|| recipe.name.as_str().into());
     }
-    if !recipe.config.is_empty() {
-        root.insert("config".into(), toml::Value::Table(recipe.config.clone()));
+    let tables = [serve, serde_json::to_value(&recipe.config).map_err(bad)?];
+    for (key, table) in ["serve", "config"].into_iter().zip(tables) {
+        if table.as_object().is_some_and(|t| !t.is_empty()) {
+            var.insert(key.into(), table);
+        }
     }
-    toml::to_string_pretty(&root).map_err(|e| Error::Profile(e.to_string()))
+    let task = recipe.serve.get("task").and_then(toml::Value::as_str);
+    let workload = match task.unwrap_or("generate") {
+        "generate" => "llm",
+        other => other,
+    };
+    let mut model = serde_json::json!({
+        "id": id,
+        "title": recipe.name,
+        "workload": workload,
+        "default_model_name": recipe.name,
+    });
+    if let Some(about) = &recipe.about {
+        model["summary"] = about.as_str().into();
+    }
+    Ok(serde_json::json!({
+        "schema": "2.0.1",
+        "kind": "model",
+        "model": model,
+        "variants": [var],
+    }))
 }
 
-/// Only emits `[lower]` entries that differ from `tessera_engine::Recipe::default()`.
-fn lower_diff(lower: &tessera_engine::Recipe) -> Result<toml::Table, Error> {
+/// Only emits `lower` entries that differ from `tessera_engine::Recipe::default()`.
+fn lower_diff(
+    lower: &tessera_engine::Recipe,
+) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
     let cur = serde_json::to_value(lower).map_err(|e| Error::Profile(e.to_string()))?;
     let def = serde_json::to_value(tessera_engine::Recipe::default())
         .map_err(|e| Error::Profile(e.to_string()))?;
-    let mut out = toml::Table::new();
+    let mut out = serde_json::Map::new();
     if let (serde_json::Value::Object(cm), serde_json::Value::Object(dm)) = (cur, def) {
         for (k, v) in cm {
-            if dm.get(&k) == Some(&v) {
-                continue;
-            }
-            if let Some(tv) = json_to_toml(&v) {
-                out.insert(k, tv);
+            if dm.get(&k) != Some(&v) {
+                out.insert(k, v);
             }
         }
     }

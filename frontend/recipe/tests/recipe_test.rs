@@ -1,10 +1,10 @@
 use std::path::Path;
-use tessera_recipe::Recipe;
+use tessera_recipe::v2::{self, Ask, Synthetic};
 
 #[test]
 fn glm53_gb10x4_reads() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/glm53-gb10x4");
-    let recipe = Recipe::read(&dir).unwrap();
+    let recipe = v2::read(&dir).unwrap();
     assert_eq!(recipe.name, "glm53-gb10x4");
     assert_eq!(
         recipe.weights.hf.as_deref(),
@@ -37,27 +37,27 @@ fn glm53_gb10x4_reads() {
 }
 
 #[test]
-fn hy4_flash_profiles_resolve() {
+fn hy4_flash_overlays_resolve() {
     let pin = "kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a8517d2ea804d40bece8ec4929e6ff7f73b9";
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/hy4-flash");
-    let base = Recipe::read(&dir).unwrap();
-    assert_eq!(base.name, "hy4-flash");
-    assert_eq!(base.weights.hf.as_deref(), Some(pin));
+    let bundle = v2::open_local(&dir).unwrap().unwrap();
+    assert_eq!(bundle.model_id(), Some("hy4-flash"));
 
-    let host = |arch: &str, gpus: u32, vram_gib: u64, integrated: bool| tessera_recipe::Host {
-        backend: "cuda".into(),
-        arch: arch.into(),
-        device: String::new(),
-        gpus,
-        vram_bytes: vram_gib << 30,
-        host_bytes: 256u64 << 30,
-        integrated,
+    let machine = |arch: &str, nodes: u32, gib: f64| {
+        let spec = Synthetic {
+            backend: "cuda".into(),
+            device_arch: arch.into(),
+            memory_gib: gib,
+            nodes: Some(nodes),
+            ..Synthetic::default()
+        };
+        v2::synthetic_machine(&spec).unwrap()
     };
 
-    for (prof, h, manifest, slots, pool, extra) in [
+    for (name, m, manifest, slots, pool, extra) in [
         (
             "pro6000",
-            host("sm_120a", 1, 96, false),
+            machine("sm_120a", 1, 96.0),
             "bit350-v3",
             "4",
             "3145728",
@@ -65,7 +65,7 @@ fn hy4_flash_profiles_resolve() {
         ),
         (
             "gb10x1",
-            host("sm_121", 1, 128, true),
+            machine("sm_121", 1, 128.0),
             "k4",
             "5",
             "5242880",
@@ -73,17 +73,16 @@ fn hy4_flash_profiles_resolve() {
         ),
         (
             "gb10x2",
-            host("sm_121", 2, 128, true),
+            machine("sm_121", 2, 128.0),
             "k4",
             "11",
             "11534336",
             &[("--moe", Some("tp")), ("--sums", Some("arx"))][..],
         ),
     ] {
-        let resolved = base.resolve_profile(None, Some(&h)).unwrap();
-        assert_eq!(resolved.profile.as_deref(), Some(prof));
-        assert_eq!(resolved.selection, tessera_recipe::Selection::Auto);
-        let recipe = resolved.recipe;
+        let out = v2::resolve(&bundle, &[], &m, &Ask::default()).unwrap();
+        let recipe = v2::require_recipe(&out, "hy4-flash", &Ask::default()).unwrap();
+        assert_eq!(out.raw["chosen"]["tuned"], true, "{name}");
         assert_eq!(recipe.weights.hf.as_deref(), Some(pin));
         assert_eq!(
             recipe.lower.as_ref().map(|l| l.compute),
@@ -105,7 +104,7 @@ fn hy4_flash_profiles_resolve() {
         for (f, v) in want {
             assert!(
                 flags.iter().any(|(k, val)| k == f && val.as_deref() == v),
-                "{prof}: missing flag ({f:?}, {v:?})"
+                "{name}: missing flag ({f:?}, {v:?})"
             );
         }
     }

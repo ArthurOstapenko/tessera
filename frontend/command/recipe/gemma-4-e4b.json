@@ -1,0 +1,23 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "gemma-4-e4b",
+    "title": "gemma-4-e4b",
+    "workload": "llm",
+    "default_model_name": "gemma-4-e4b",
+    "summary": "Google Gemma 4 E4B: chat, questions and short writing tasks"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "google/gemma-4-E4B-it as exlr8 trellis codes: the default model of tesserax. Release v0.2: its per-layer embedding table is a K4 row trellis. 3.09 bits a weight: of the release's profiles, the nearest to BF16.",
+      "weights": {
+        "hf": "kindlingai/gemma-4-e4b-exlr8@0f1e200dba737d3f2162950ab04614ebce2ab501"
+      },
+      "serve": {
+        "manifest": "bit309"
+      }
+    }
+  ]
+}

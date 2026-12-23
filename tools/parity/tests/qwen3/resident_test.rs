@@ -18,7 +18,7 @@ const NAME: &str = "resident_decoder";
 
 fn recipe() -> Recipe {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/resident-decoder");
-    Recipe::read(&dir).unwrap()
+    tessera_recipe::v2::read(&dir).unwrap()
 }
 
 /// The recipe's rule, from its module built to wasm.

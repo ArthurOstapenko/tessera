@@ -1,0 +1,44 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "hy4-flash",
+    "title": "hy4-flash",
+    "workload": "llm",
+    "default_model_name": "hy4-flash",
+    "summary": "Hy4-flash exlr8 (MXFP8, BF16 compute, INT4 KV, DFly2) with profiles: gb10x1, gb10x2, pro6000"
+  },
+  "base": {
+    "weights": {
+      "hf": "kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a8517d2ea804d40bece8ec4929e6ff7f73b9"
+    },
+    "lower": {
+      "compute": "bf16"
+    },
+    "serve": {
+      "task": "generate",
+      "weight_dtype": "mxfp8",
+      "max_model_len": 1048576,
+      "kv_dtype": "int4",
+      "mtp": 5,
+      "spec_len": 5
+    }
+  },
+  "variants": [
+    {
+      "name": "bit350-v3",
+      "note": "Hy4-flash exlr8 stack (MXFP8 weights, BF16 operand compute, INT4 KV, DFly2). bit350-v3 for 1x RTX PRO 6000 (96 GB): overlays.json sets its sessions and KV.",
+      "serve": {
+        "manifest": "bit350-v3"
+      }
+    },
+    {
+      "name": "k4",
+      "default": true,
+      "note": "Hy4-flash exlr8 stack (MXFP8 weights, BF16 operand compute, INT4 KV, DFly2). k4 for GB10 (128 GB), 1x or 2x TP=2: overlays.json sets its sessions and KV.",
+      "serve": {
+        "manifest": "k4"
+      }
+    }
+  ]
+}

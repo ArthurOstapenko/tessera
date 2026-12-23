@@ -40,7 +40,7 @@ fn graph(model: &str) -> Result<Graph, Box<dyn Error>> {
 
 /// The recipe's choices, with its module's rules.
 fn choices(dir: &Path, settings: &Settings) -> Result<Recipe, Box<dyn Error>> {
-    let recipe = tessera_recipe::Recipe::read(dir)?;
+    let recipe = tessera_recipe::Recipe::open(&dir.to_string_lossy(), None)?;
     let bytes = recipe.module_bytes(Some(Path::new("target/recipes")))?;
     let overrides = recipe.overrides();
     let mut lower = recipe.lower.unwrap_or_default();

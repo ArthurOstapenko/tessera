@@ -1,0 +1,26 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "glm53-moe",
+    "title": "glm53-moe",
+    "workload": "llm",
+    "default_model_name": "glm53-moe"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "GLM-5.3 with its routed block as one CUDA kernel. The rule and its kernel come from the module crate.",
+      "module": "model",
+      "weights": {
+        "path": "weights"
+      },
+      "lower": {
+        "favor": "glm53_moe"
+      },
+      "serve": {
+        "task": "generate"
+      }
+    }
+  ]
+}

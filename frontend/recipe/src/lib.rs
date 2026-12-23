@@ -161,8 +161,11 @@ pub struct Recipe {
 }
 
 impl Recipe {
-    /// Reads `source`, cloned into `cache` when remote.
+    /// Reads `source`'s `model.json` or `recipe.toml`, cloned into `cache`.
     pub fn open(source: &str, cache: Option<&Path>) -> Result<Self, Error> {
+        if let Some(bundle) = v2::open_source(source, cache)? {
+            return v2::resolve_host(&bundle);
+        }
         let parsed = Source::parse(source)?;
         let remote = matches!(parsed, Source::Git { .. });
         let dir = parsed.resolve(cache)?;
@@ -411,9 +414,13 @@ impl Recipe {
         profile::resolve(self, explicit, host)
     }
 
-    /// Renders this recipe as standalone valid TOML.
-    pub fn effective_toml(&self) -> Result<String, Error> {
-        profile::effective_toml(self)
+    /// This recipe as a one-variant schema v2 `model.json`.
+    pub fn model_json(
+        &self,
+        variant: &str,
+        note: Option<&str>,
+    ) -> Result<serde_json::Value, Error> {
+        profile::model_json(self, variant, note)
     }
 
     /// `[serve]` as `--flag` and value. `true` gives a bare flag.

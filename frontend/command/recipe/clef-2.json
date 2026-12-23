@@ -1,0 +1,23 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "clef-2",
+    "title": "clef-2",
+    "workload": "decide",
+    "default_model_name": "clef-2",
+    "summary": "Clef 2: one joint decision over a state's typed questions"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "Cloudflare/clef-2: a state's typed questions, decided together.",
+      "weights": {
+        "hf": "Cloudflare/clef-2@0fe0dd34811ce7402715d7f37ea48ae3147394df"
+      },
+      "serve": {
+        "task": "decide"
+      }
+    }
+  ]
+}

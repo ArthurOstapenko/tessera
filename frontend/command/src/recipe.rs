@@ -193,38 +193,22 @@ pub(crate) fn render(
             serde_json::to_string_pretty(&out).map_err(|e| Stop::Failed(e.to_string()))?
         ));
     }
-    render_toml(&resolved)
-}
-
-fn render_toml(resolved: &Resolved) -> Result<String, Stop> {
-    let mut out = String::new();
     let sel = match resolved.selection {
         Selection::Base => "base",
         Selection::Explicit => "explicit",
         Selection::Auto => "auto",
         Selection::Default => "default",
     };
-    match &resolved.profile {
-        Some(name) => {
-            let _ = writeln!(out, "# profile: {name} ({sel})");
-        }
-        None => {
-            let _ = writeln!(out, "# profile: none ({sel})");
-        }
-    }
-    if resolved.filter.is_some() {
-        if resolved.mismatches.is_empty() {
-            let _ = writeln!(out, "# filter: matched");
-        } else {
-            let _ = writeln!(
-                out,
-                "# filter: MISMATCH ({})",
-                resolved.mismatches.join("; ")
-            );
-        }
-    }
-    out.push_str(&resolved.recipe.effective_toml()?);
-    Ok(out)
+    let name = resolved.profile.as_deref();
+    let note = name.map(|p| format!("Profile {p} ({sel})."));
+    model_text(&resolved.recipe, name.unwrap_or("default"), note.as_deref())
+}
+
+/// `recipe` as a one-variant `model.json`.
+fn model_text(recipe: &Recipe, variant: &str, note: Option<&str>) -> Result<String, Stop> {
+    let doc = recipe.model_json(variant, note)?;
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| Stop::Failed(e.to_string()))?;
+    Ok(text + "\n")
 }
 
 fn recipe_fields(r: &Recipe) -> Result<(Value, Value, Value, Value, Vec<String>), Stop> {
@@ -366,39 +350,13 @@ pub(crate) fn render_v2(
         ));
     }
     let recipe = v2::require_recipe(out, id, ask)?;
-    let mut text = String::new();
     let cls = machine["class"].as_str().unwrap_or("unknown");
-    let _ = writeln!(text, "# class: {cls}");
-    if let Some(var) = chosen["variant"].as_str() {
-        let role = chosen["role"].as_str().unwrap_or("only");
-        let _ = writeln!(text, "# variant: {var} ({role})");
-    }
+    let mut note = format!("Resolved for {cls}.");
     if let Some(tuned) = chosen["tuned"].as_bool() {
-        let _ = writeln!(text, "# {}", crate::source::tuned_text(tuned));
+        let _ = write!(note, " {}.", crate::source::tuned_text(tuned));
     }
-    if let Some(comps) = chosen["components"].as_object()
-        && !comps.is_empty()
-    {
-        let mut parts = Vec::new();
-        for (k, v) in comps {
-            let rung = v["rung"].as_str().unwrap_or("none");
-            parts.push(format!("{k}={rung}"));
-        }
-        let _ = writeln!(text, "# components: {}", parts.join(", "));
-    }
-    if let Some(layers) = chosen["layers"].as_array()
-        && !layers.is_empty()
-    {
-        let mut parts = Vec::new();
-        for layer in layers {
-            let doc = layer["doc"].as_str().unwrap_or("?");
-            let path = layer["path"].as_str().unwrap_or("?");
-            parts.push(format!("{doc}:{path}"));
-        }
-        let _ = writeln!(text, "# layers: {}", parts.join(", "));
-    }
-    text.push_str(&recipe.effective_toml()?);
-    Ok(text)
+    let variant = chosen["variant"].as_str().unwrap_or("default");
+    model_text(&recipe, variant, Some(&note))
 }
 
 fn render_v2_list(id: &str, raw: &Value) -> String {

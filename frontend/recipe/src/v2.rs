@@ -318,7 +318,8 @@ pub fn resolve(
     let raw: Value = call_js("resolve", &input)?;
     let recipe = match raw.get("chosen").and_then(|c| c.get("recipe")) {
         Some(val) if val.is_object() => {
-            let r = recipe_from_json(val, &bundle.dir, bundle.remote)?;
+            let mut r = recipe_from_json(val, &bundle.dir, bundle.remote)?;
+            r.about = bundle.model["model"]["summary"].as_str().map(String::from);
             if !has_local {
                 crate::kindling::check_standalone(&r, &bundle.source)?;
             } else if has_remote {
@@ -496,6 +497,24 @@ fn recipe_from_json(value: &Value, dir: &Path, remote: bool) -> Result<Recipe, E
     };
     recipe.remote = remote;
     Ok(recipe)
+}
+
+/// Resolves `bundle` on a generic host, for recipes without hardware.
+pub fn resolve_host(bundle: &Bundle) -> Result<Recipe, Error> {
+    let spec = Synthetic {
+        backend: "host".into(),
+        memory_gib: 64.0,
+        ..Synthetic::default()
+    };
+    let ask = Ask::default();
+    let out = resolve(bundle, &[], &synthetic_machine(&spec)?, &ask)?;
+    require_recipe(&out, bundle.model_id().unwrap_or(&bundle.source), &ask)
+}
+
+/// Reads `dir`'s local `model.json` with [`resolve_host`].
+pub fn read(dir: &Path) -> Result<Recipe, Error> {
+    let none = || Error::V2(format!("{}: no model.json", dir.display()));
+    resolve_host(&open_local(dir)?.ok_or_else(none)?)
 }
 
 /// Unwraps the chosen [`Recipe`] or returns an actionable error.

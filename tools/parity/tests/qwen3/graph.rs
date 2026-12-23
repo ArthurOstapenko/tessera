@@ -17,7 +17,7 @@ pub const SMALL: &str = r#"{"vocab_size": 64, "hidden_size": 64, "num_hidden_lay
 pub fn module() -> Module {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/qwen3-graph");
     let cache = tessera_testkit::scratch("recipes");
-    let recipe = tessera_recipe::Recipe::read(&dir).unwrap();
+    let recipe = tessera_recipe::v2::read(&dir).unwrap();
     Module::open(&recipe.module_bytes(Some(&cache)).unwrap().unwrap()).unwrap()
 }
 

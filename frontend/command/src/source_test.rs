@@ -1,7 +1,7 @@
 use crate::machine::v2_machine;
 use crate::source::{
-    OpenedRecipe::{V1, V2},
-    Origin, P2pFlags, Source, kindling_arch, open_side, router_origin, split, split_flags,
+    OpenedRecipe::V2, Origin, P2pFlags, Source, kindling_arch, open_side, router_origin, split,
+    split_flags,
 };
 use serde_json::{Value, json};
 use std::net::TcpListener;
@@ -31,6 +31,13 @@ pub(crate) fn recipe_dir(name: &str, files: &[(&str, Value)]) -> PathBuf {
     for (file, doc) in files {
         std::fs::write(dir.join(file), doc.to_string()).unwrap();
     }
+    dir
+}
+
+/// A fresh folder that holds the TOML recipe `text`.
+pub(crate) fn toml_dir(name: &str, text: &str) -> PathBuf {
+    let dir = fresh(name);
+    std::fs::write(dir.join("recipe.toml"), text).unwrap();
     dir
 }
 
@@ -85,7 +92,7 @@ fn pairs_model_override() {
     assert!(names == ["glm53_moe"] && l.favor.as_deref() == Some("glm53_moe"));
     assert!(opts.module.is_some());
     let def = Source::open_or_kind(None, None, Progress::default()).unwrap();
-    let def = def.recipe.unwrap();
+    let def = def.resolve_v2(&[]).unwrap().unwrap();
     assert!(def.weights.hf.is_some() && def.flags().iter().any(|(f, _)| f == "--manifest"));
     let paired = |cmd: &str, cache| {
         let (orig, rest) = split(&ws(cmd)).unwrap();
@@ -96,8 +103,8 @@ fn pairs_model_override() {
     };
     let lw = Path::new("local/weights");
     for cmd in [
-        "--recipe recipe/gemma-4-e4b.toml --model local/weights",
-        "--model local/weights --recipe recipe/gemma-4-e4b.toml",
+        "--recipe recipe/gemma-4-e4b.json --model local/weights",
+        "--model local/weights --recipe recipe/gemma-4-e4b.json",
     ] {
         let o = paired(cmd, None);
         assert!(o.model == lw && o.name.as_deref() == Some("gemma-4-e4b") && o.kv_dtype.is_none());
@@ -150,7 +157,8 @@ fn v2_flags_override() {
     for bad in bads.split('|') {
         assert!(sp(bad).is_err(), "{bad}");
     }
-    let (v1p, _) = sp("--recipe recipe/gemma-4-e4b.toml --slots 4 serve").unwrap();
+    let v1 = toml_dir("v1-slots", "name = \"v1\"\n[weights]\npath = \"w\"\n");
+    let (v1p, _) = sp(&format!("--recipe {} --slots 4 serve", v1.display())).unwrap();
     assert!(open_side(v1p.as_ref(), None).is_err());
     let cache = fresh("v2-g");
     let index = cache.join("kindling/main/index.v2.json");
@@ -158,7 +166,7 @@ fn v2_flags_override() {
     std::fs::write(&index, r#"{"schema":"2.0.0","models":{}}"#).unwrap();
     let side = |id: &str| open_side(Some(&Origin::Kindling(id.into())), Some(&cache));
     let fallback = side("minimax-h3").unwrap();
-    assert!(matches!(fallback, Some(V1 { recipe, .. }) if recipe.name == "minimax-h3"));
+    assert!(matches!(fallback, Some(V2(s)) if s.bundle.model_id() == Some("minimax-h3")));
     for miss in ["unknown-model", "minimax-h3:cuda", "minimax-h3@main"] {
         assert!(side(miss).is_err(), "{miss}");
     }

@@ -102,7 +102,7 @@ const SMALL: &str = r#"{"vocab_size": 512, "grid_size": 16, "dim": 512, "n_heads
 #[test]
 fn module_graph_matches() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/tessera-small");
-    let mut recipe = Recipe::read(&dir.join("recipe.toml")).unwrap();
+    let mut recipe = crate::v2::read(&dir).unwrap();
     assert_eq!(recipe.dir, dir);
     let cache = tessera_testkit::scratch("recipes");
     let bytes = recipe.module_bytes(Some(&cache)).unwrap().unwrap();

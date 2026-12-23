@@ -11,7 +11,8 @@ export const SMALL_KV_STEPS = [98304, 65536, 32768];
 export const DEFAULT_MAX_SLOTS = 16;
 
 const GIB = 1024 * 1024 * 1024;
-const PATCH_KEYS = ["weights", "lower", "draft", "serve", "config"];
+// `module`, `script` and `names` are local file paths: the host refuses them from remote documents.
+const PATCH_KEYS = ["weights", "lower", "draft", "serve", "config", "module", "script", "names"];
 const UNIFIED_ARCHES = ["sm_121", "gfx1151"];
 const SCHEMA_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SEMVER_RE =

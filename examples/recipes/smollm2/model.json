@@ -1,0 +1,25 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "smollm2",
+    "title": "smollm2",
+    "workload": "llm",
+    "default_model_name": "smollm2",
+    "summary": "SmolLM2 1.7B Instruct: chat with OpenAI tool calling"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "HuggingFaceTB/SmolLM2-1.7B-Instruct with OpenAI tool calling. The tool prompt and call format come from instructions_function_calling.md.",
+      "weights": {
+        "hf": "HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2e869a7173562077fd711b654946d38674"
+      },
+      "config": {
+        "tokenizer_config.json": {
+          "chat_template": "{%- macro tool_prompt() -%}\nYou are an expert in composing functions. You are given a question and a set of possible functions.\nBased on the question, you will need to make one or more function/tool calls to achieve the purpose.\nIf none of the functions can be used, point it out and refuse to answer.\nIf the given question lacks the parameters required by the function, also point it out.\n\nYou have access to the following tools:\n<tools>{{ tools | tojson }}</tools>\n\nThe output MUST strictly adhere to the following format, and NO other text MUST be included.\nThe example format is as follows. Please make sure the parameter type is correct. If no function call is needed, please make the tool calls an empty list '[]'.\n<tool_call>[\n{\"name\": \"func_name1\", \"arguments\": {\"argument1\": \"value1\", \"argument2\": \"value2\"}},\n... (more tool calls as required)\n]</tool_call>\n{%- endmacro -%}\n{%- for message in messages -%}\n{%- if loop.first and message.role != 'system' -%}\n{{ '<|im_start|>system\\n' }}\n{%- if tools -%}{{ tool_prompt() }}\n{%- else -%}{{ 'You are a helpful AI assistant named SmolLM, trained by Hugging Face' }}\n{%- endif -%}\n{{ '<|im_end|>\\n' }}\n{%- endif -%}\n{{ '<|im_start|>' + message.role + '\\n' + (message.content or '') }}\n{%- if message.role == 'system' and tools -%}{{ '\\n\\n' + tool_prompt() }}{%- endif -%}\n{%- if message.tool_calls -%}\n{{ '<tool_call>[' }}\n{%- for call in message.tool_calls -%}\n{{ '{\"name\": ' + (call.function.name | tojson) + ', \"arguments\": ' + (call.function.arguments | tojson) + '}' }}\n{%- if not loop.last -%}{{ ', ' }}{%- endif -%}\n{%- endfor -%}\n{{ ']</tool_call>' }}\n{%- endif -%}\n{{ '<|im_end|>\\n' }}\n{%- endfor -%}\n{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\\n' }}{%- endif -%}\n"
+        }
+      }
+    }
+  ]
+}

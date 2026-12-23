@@ -1,6 +1,22 @@
+use crate::v2::{Bundle, resolve_host};
 use crate::{Error, Filter, Host, Recipe, Selection};
 use std::path::Path;
 use tessera_engine::Compute;
+
+/// `recipe` written as a `model.json`, then read back.
+fn reload(recipe: &Recipe) -> Recipe {
+    let model = recipe.model_json("v", None).unwrap();
+    let bundle = Bundle {
+        model,
+        overlays: Vec::new(),
+        dir: recipe.dir.clone(),
+        remote: false,
+        source: "reload".into(),
+        spec_backend: None,
+        spec_count: None,
+    };
+    resolve_host(&bundle).unwrap()
+}
 
 const STACK: &str = r#"
 name = "hy4-flash"
@@ -87,8 +103,7 @@ fn applies_profile() {
     assert_eq!(lower.compute, Compute::Bf16);
     assert_eq!(lower.favor.as_deref(), Some("custom_tp2"));
 
-    let rendered = gb2.effective_toml().unwrap();
-    let reparsed = Recipe::parse(&rendered, Path::new("/r/effective.toml")).unwrap();
+    let reparsed = reload(&gb2);
     assert_eq!(reparsed.name, gb2.name);
     assert_eq!(reparsed.weights, gb2.weights);
     assert_eq!(reparsed.flags(), gb2.flags());
@@ -196,7 +211,7 @@ fn profile_draft_lower() {
         [profile.bad.draft.lower]\nshape=[[\"spec:suffix_max\",8]]\n";
     let base = Recipe::parse(text, p).unwrap();
     let fast = base.apply_profile("fast").unwrap();
-    let reparsed = Recipe::parse(&fast.effective_toml().unwrap(), p).unwrap();
+    let reparsed = reload(&fast);
     fn get(r: &Recipe) -> Option<&tessera_engine::Recipe> {
         r.draft.as_ref().and_then(|d| d.lower.as_ref())
     }
@@ -207,7 +222,7 @@ fn profile_draft_lower() {
     }
     assert!(matches!(base.apply_profile("bad"), Err(Error::Draft(_))));
     let empty = Recipe::parse("name=\"m\"\n[weights]\npath=\"w\"\n[draft.lower]\n", p).unwrap();
-    let round = Recipe::parse(&empty.effective_toml().unwrap(), p).unwrap();
+    let round = reload(&empty);
     assert!(get(&round).is_some());
 }
 
@@ -257,7 +272,7 @@ fn profile_p2p_weights() {
         (Some(hf), Some(m2), Some("v2"))
     );
     assert!(dual.weights.extra_magnets["clip"] == e1 && dual.weights.extra_magnets["draft"] == e2);
-    let reparsed = Recipe::parse(&dual.effective_toml().unwrap(), Path::new("/r/e.toml")).unwrap();
+    let reparsed = reload(&dual);
     assert_eq!(reparsed.weights, dual.weights);
     let local = base.apply_profile("local").unwrap();
     assert!(

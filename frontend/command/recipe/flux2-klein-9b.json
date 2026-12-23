@@ -1,0 +1,30 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "flux2-klein-9b",
+    "title": "flux2-klein-9b",
+    "workload": "image",
+    "default_model_name": "flux2-klein-9b",
+    "summary": "FLUX.2 klein 9B: pictures from a text prompt"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "black-forest-labs/FLUX.2-klein-9B: a prompt to a picture. The diffusers pipeline sets config.pipeline in code, not in a config file. text_layers are the Qwen3 layers the transformer reads, as hidden states. text_rows are the text rows each prompt pads to.",
+      "weights": {
+        "hf": "black-forest-labs/FLUX.2-klein-9B@1498bcb8aaebb230bae82c34b02ecc4087beebac"
+      },
+      "serve": {
+        "task": "image"
+      },
+      "config": {
+        "pipeline": {
+          "text_layers": [9, 18, 27],
+          "text_rows": 512,
+          "steps": 4
+        }
+      }
+    }
+  ]
+}

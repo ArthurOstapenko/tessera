@@ -1,0 +1,30 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "flux3-klein",
+    "title": "flux3-klein",
+    "workload": "image",
+    "default_model_name": "flux3-klein",
+    "summary": "FLUX.3 klein: pictures from a text prompt"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "black-forest-labs/flux-3-image-klein: a prompt to a picture. The diffusers pipeline sets config.pipeline in code, not in a config file. text_layers are the Qwen3-VL layers the transformer reads, as hidden states. text_rows is the longest prompt: prompts pad to a multiple of 80.",
+      "weights": {
+        "hf": "black-forest-labs/flux-3-image-klein@3b767ff9b5261d71645e2ec49d87d298d955238d"
+      },
+      "serve": {
+        "task": "image"
+      },
+      "config": {
+        "pipeline": {
+          "text_layers": [4, 8, 12, 16, 20, 24, 28, 32],
+          "text_rows": 1024,
+          "steps": 16
+        }
+      }
+    }
+  ]
+}

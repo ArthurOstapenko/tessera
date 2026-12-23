@@ -1,0 +1,23 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "resident-decoder",
+    "title": "resident-decoder",
+    "workload": "llm",
+    "default_model_name": "resident-decoder"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "A small Qwen3-shaped decoder as one persistent kernel per step. The rule fits the tests' small model, not a release.",
+      "module": "model",
+      "weights": {
+        "path": "weights"
+      },
+      "lower": {
+        "favor": "resident_decoder"
+      }
+    }
+  ]
+}

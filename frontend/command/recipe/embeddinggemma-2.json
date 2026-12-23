@@ -1,0 +1,24 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "embeddinggemma-2",
+    "title": "embeddinggemma-2",
+    "workload": "embed",
+    "default_model_name": "embeddinggemma-2",
+    "summary": "EmbeddingGemma 2: one vector for each text, for search"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "EmbeddingGemma 2 as exlr8 K4 pmul1x-f16 trellis codes.",
+      "weights": {
+        "hf": "kindlingai/embeddinggemma-2-exlr8-mixed-k@bcc16c7055a681ffc32a283345932359e11ff06c"
+      },
+      "serve": {
+        "task": "embed",
+        "manifest": "bit400"
+      }
+    }
+  ]
+}

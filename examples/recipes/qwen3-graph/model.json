@@ -1,0 +1,24 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "qwen3-graph",
+    "title": "qwen3-graph",
+    "workload": "llm",
+    "default_model_name": "qwen3-graph",
+    "summary": "Qwen3 0.6B, with its step graph built by a wasm recipe module"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "Qwen/Qwen3-0.6B, with its step graph built by this recipe's module. The graph comes from the module crate, built for wasm.",
+      "module": "model",
+      "weights": {
+        "hf": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca"
+      },
+      "serve": {
+        "task": "generate"
+      }
+    }
+  ]
+}

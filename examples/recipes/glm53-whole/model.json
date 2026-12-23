@@ -1,0 +1,26 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "glm53-whole",
+    "title": "glm53-whole",
+    "workload": "llm",
+    "default_model_name": "glm53-whole"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "GLM-5.3 embedding to logits as one persistent kernel per step.",
+      "module": "model",
+      "weights": {
+        "path": "weights"
+      },
+      "lower": {
+        "favor": "glm53_whole"
+      },
+      "serve": {
+        "task": "generate"
+      }
+    }
+  ]
+}

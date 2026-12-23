@@ -9,7 +9,7 @@ fn recipe_round_trips_calls() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../examples/recipes/smollm2"
     );
-    let recipe = tessera_recipe::Recipe::read(dir.as_ref()).unwrap();
+    let recipe = tessera_recipe::v2::read(dir.as_ref()).unwrap();
     let base = tessera_testkit::stage("tokenizer_config.json", b"{}");
     let text = Overrides::new(recipe.overrides()).merged("tokenizer_config.json", &base);
     let text = text.unwrap();

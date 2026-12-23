@@ -363,3 +363,56 @@ fn v2_runtime() {
     c_nkv.components.insert("aux".into(), "hi".into());
     assert!(req_err(&pb, &m1, &c_nkv).contains("does not fit"));
 }
+
+#[test]
+fn v2_local_files() {
+    use crate::v2::{Synthetic, check_model, open_local, read, resolve, synthetic_machine};
+    const HF: &str = "a/b@0123456789abcdef0123456789abcdef01234567";
+    let doc = |base: Value, variant: Value| {
+        let model = json!({"id": "local", "title": "local", "workload": "llm", "default_model_name": "local"});
+        json!({"schema": "2.0.1", "kind": "model", "model": model, "base": base, "variants": [variant]})
+    };
+    let dir = tessera_testkit::scratch("v2-local-files");
+    fs::create_dir_all(&dir).unwrap();
+    let write = |doc: Value| fs::write(dir.join("model.json"), doc.to_string()).unwrap();
+    let base = json!({"module": "m.wasm", "names": "names.toml", "weights": {"path": "w"}});
+    write(doc(base.clone(), json!({"name": "a", "script": "s.js"})));
+    let recipe = read(&dir).unwrap();
+    assert_eq!(recipe.dir, dir);
+    let at = |p: &str| Some(dir.join(p));
+    let weights = recipe.weights(None, None, &Default::default()).unwrap();
+    assert_eq!(weights, dir.join("w"));
+    assert_eq!(recipe.module(), at("m.wasm"));
+    assert_eq!(recipe.script(), at("s.js"));
+    assert_eq!(recipe.names(), at("names.toml"));
+    // A variant can drop what the base states.
+    write(doc(base, json!({"name": "a", "module": null})));
+    assert!(read(&dir).unwrap().module().is_none());
+    // A remote document that states any of them is refused.
+    let host = Synthetic {
+        backend: "host".into(),
+        memory_gib: 64.0,
+        ..Synthetic::default()
+    };
+    let machine = synthetic_machine(&host).unwrap();
+    let local = [
+        json!({"module": "m.wasm"}),
+        json!({"script": "s.js"}),
+        json!({"names": "n.toml"}),
+    ];
+    for state in local.into_iter().chain([json!({"weights": {"path": "w"}})]) {
+        for (base, variant) in [(&state, &json!({})), (&json!({}), &state)] {
+            let mut remote = doc(base.clone(), variant.clone());
+            remote["base"]
+                .as_object_mut()
+                .unwrap()
+                .entry("weights")
+                .or_insert(json!({"hf": HF}));
+            remote["variants"][0]["name"] = json!("a");
+            assert!(check_model(&remote, "git+x").is_err(), "{remote}");
+            let mut bundle = open_local(&dir).unwrap().unwrap();
+            (bundle.model, bundle.remote, bundle.source) = (remote, true, "git+x".into());
+            assert!(resolve(&bundle, &[], &machine, &Default::default()).is_err());
+        }
+    }
+}

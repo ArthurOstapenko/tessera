@@ -71,7 +71,7 @@ pub enum Origin {
     Paired(Box<Origin>, Box<Origin>),
 }
 
-/// One TOML file per built-in recipe, keyed by stem.
+/// One `model.json` document per built-in recipe, keyed by stem.
 static RECIPES: Dir = include_dir!("$CARGO_MANIFEST_DIR/recipe");
 
 /// Default built-in recipe name.
@@ -106,7 +106,7 @@ pub(crate) fn builtins() -> Vec<(&'static str, &'static str)> {
         let Some(name) = file.path().file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if file.path().extension().and_then(|e| e.to_str()) != Some("toml") {
+        if file.path().extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         let Some(text) = file.contents_utf8() else {
@@ -124,11 +124,26 @@ const CATALOG_PREFIX: &str = "catalog:";
 /// The `--recipe` prefix that names a kindlingai/recipes model.
 pub(crate) const KINDLING_PREFIX: &str = "kindling:";
 
-/// Built-in recipe `name`.
-pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
+/// Built-in recipe `name`, as a v2 bundle.
+fn builtin_bundle(name: &str) -> Option<Result<Bundle, Stop>> {
     let (_, text) = builtins().into_iter().find(|(n, _)| *n == name)?;
-    let path = PathBuf::from(format!("builtin/{name}.toml"));
-    Some(Recipe::parse(text, &path).map_err(Stop::from))
+    let source = format!("builtin/{name}.json");
+    let model = serde_json::from_str(text).map_err(|e| Stop::Failed(format!("{source}: {e}")));
+    Some(model.map(|model| Bundle {
+        model,
+        overlays: Vec::new(),
+        dir: PathBuf::from("builtin"),
+        remote: false,
+        source,
+        spec_backend: None,
+        spec_count: None,
+    }))
+}
+
+/// Built-in recipe `name`, resolved for a generic host.
+pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
+    let bundle = builtin_bundle(name)?;
+    Some(bundle.and_then(|b| Ok(v2::resolve_host(&b)?)))
 }
 
 /// The version of a build the release tool never stamped.
@@ -502,15 +517,11 @@ pub(crate) fn open_side(
             Ok(bundle) => Ok(Some(finish_v2(bundle, profile, select, cache)?)),
             Err(err) => {
                 // Selectors and refs never mean the built-in recipe.
-                if let tessera_recipe::Error::NoRecipe(ref model, _) = err
+                if let tessera_recipe::Error::NoRecipe(model, _) = &err
                     && !spec.contains([':', '@'])
-                    && let Some(recipe) = builtin(model)
+                    && let Some(bundle) = builtin_bundle(model)
                 {
-                    reject_v2_flags(&select, model)?;
-                    return Ok(Some(OpenedRecipe::V1 {
-                        recipe: Box::new(recipe?),
-                        profile: profile.map(String::from),
-                    }));
+                    return Ok(Some(finish_v2(bundle?, profile, select, cache)?));
                 }
                 Err(err.into())
             }
@@ -527,11 +538,8 @@ pub(crate) fn open_side(
             }))
         }
         Origin::Builtin(name) => {
-            reject_v2_flags(&select, name)?;
-            Ok(Some(OpenedRecipe::V1 {
-                recipe: Box::new(builtin(name).ok_or(Stop::Usage)??),
-                profile: profile.map(String::from),
-            }))
+            let bundle = builtin_bundle(name).ok_or(Stop::Usage)??;
+            Ok(Some(finish_v2(bundle, profile, select, cache)?))
         }
         _ => Ok(None),
     }

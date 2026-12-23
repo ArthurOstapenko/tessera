@@ -1,0 +1,33 @@
+{
+  "schema": "2.0.1",
+  "kind": "model",
+  "model": {
+    "id": "tessera-small",
+    "title": "tessera-small",
+    "workload": "image",
+    "default_model_name": "tessera-small",
+    "summary": "tessera-small: 16x16 palette sprites from a text prompt (CC BY-NC 4.0)"
+  },
+  "variants": [
+    {
+      "name": "default",
+      "note": "thejagstudio/tessera-small: 16x16 palette sprites from a text prompt. The weights are CC BY-NC 4.0. CLIP's text tower reads the prompt. The graph comes from the module crate, built for wasm. The upstream repository names no pipeline class.",
+      "module": "model",
+      "weights": {
+        "hf": "thejagstudio/tessera-small@e019edd7b29367821c05e6261bc40294ce6f8d27",
+        "extra": {
+          "clip": "openai/clip-vit-base-patch32@3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268"
+        }
+      },
+      "serve": {
+        "task": "image",
+        "slots": 4
+      },
+      "config": {
+        "model_index.json": {
+          "_class_name": "TesseraSmallPipeline"
+        }
+      }
+    }
+  ]
+}

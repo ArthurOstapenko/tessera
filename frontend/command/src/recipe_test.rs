@@ -1,7 +1,7 @@
 use crate::recipe::{RecipeCmd, machine_from, render, render_v2};
 use crate::size::Specs;
 use crate::source::{OpenedRecipe, Origin, V2State, open_any, split};
-use crate::source_test::{recipe_dir, ws};
+use crate::source_test::{recipe_dir, toml_dir, ws};
 use serde_json::Value;
 use std::path::Path;
 use tessera_recipe::v2::{self, Ask, Bundle, Machine};
@@ -21,8 +21,9 @@ pub(crate) const SAMPLE: &str = concat!(
 
 #[test]
 fn split_parses_profile_flag() {
-    let cmd = "--recipe recipe/gemma-4-e4b.toml --profile fast recipe --json";
-    let (origin, rest) = split(&ws(cmd)).unwrap();
+    let dir = toml_dir("cmd-profile-flag", SAMPLE);
+    let cmd = format!("--recipe {} --profile fast recipe --json", dir.display());
+    let (origin, rest) = split(&ws(&cmd)).unwrap();
     assert!(matches!(origin, Some(Origin::Profiled(_, _))) && rest == ["recipe", "--json"]);
     assert!(split(&ws("--profile fast serve")).is_err());
     let opened = open_any(&origin.unwrap()).unwrap();
@@ -128,13 +129,33 @@ fn v2_tuned_text() {
     };
     let doc = vecs["overlays"]["demo-tuned"].clone();
     let [text, list] = show("demo-tuned", vec![v2::OverlayDoc { doc, remote: false }]);
-    assert!(text.contains("# variant: k4 (quality)\n# Tuned recipe\n"));
+    assert!(text.contains(r#""name": "k4""#) && text.contains("Tuned recipe."));
     assert!(list.contains("* k4 [quality] K4 (kv=fp8, slots=4) tuned\n"));
     assert!(list.contains("K2 (kv=bf16, slots=1)\n"));
     let [text, _] = show("demo-tuned", vec![]);
-    assert!(text.contains("# Not tuned for this machine\n"));
+    assert!(text.contains("Not tuned for this machine."));
     let [text, list] = show("demo-det", vec![]);
     assert!(!text.contains("uned") && !list.contains("uned"));
+}
+
+/// `recipe` prints a `model.json` that serves what the TOML did.
+#[test]
+fn recipe_output_reloads() {
+    let text = "name = \"Local Demo\"\nmodule = \"m.wasm\"\nscript = \"s.js\"\nnames = \"n.toml\"\n\
+        [weights]\npath = \"w\"\n[lower]\ncompute = \"bf16\"\n[serve]\ntask = \"image\"\nslots = 2\n\
+        [config.pipeline]\nsteps = 4\n";
+    let dir = toml_dir("cmd-recipe-reload", text);
+    let recipe = Recipe::read(&dir).unwrap();
+    let printed = render(&recipe, None, &Host::default(), false, false).unwrap();
+    std::fs::remove_file(dir.join("recipe.toml")).unwrap();
+    std::fs::write(dir.join("model.json"), printed).unwrap();
+    let mut want = recipe.clone();
+    // The id is a slug: the name stays served.
+    want.name = "local-demo".into();
+    want.serve
+        .insert("served_model_name".into(), "Local Demo".into());
+    let got = v2::read(&dir).unwrap();
+    assert_eq!(format!("{got:?}"), format!("{want:?}"));
 }
 
 #[test]
@@ -149,10 +170,9 @@ fn renders_effective() {
         host_bytes: 256u64 << 30,
         integrated: false,
     };
-    let toml_out = render(&raw, None, &host_p1, false, false).unwrap();
-    for s in "# profile: p1 (auto)|# filter: matched|slots = 4|mtp = 3".split('|') {
-        assert!(toml_out.contains(s), "{s}");
-    }
+    let printed = render(&raw, None, &host_p1, false, false).unwrap();
+    let parts = r#""name": "p1"|Profile p1 (auto)|"slots": 4|"mtp": 3|"summary": "1x Blackwell""#;
+    assert!(parts.split('|').all(|s| printed.contains(s)), "{printed}");
     let json_out = render(&raw, Some("p2"), &host_p1, false, true).unwrap();
     let v: Value = serde_json::from_str(&json_out).unwrap();
     assert!(v["profile"] == "p2" && v["selection"] == "explicit" && v["filter_matches"] == false);
