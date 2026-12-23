@@ -7,7 +7,7 @@ use crate::{AHEAD, WIDE};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
-use tessera_lower::{Draft, Kernel, Load, Source, T, Tree, sites};
+use tessera_lower::{Draft, Kernel, Load, T, Tree, sites};
 
 /// Whether `warp_max` has a shuffle chain for `lanes`.
 fn chained(lanes: usize) -> bool {
@@ -241,7 +241,7 @@ fn softmax_lanes<const WIDE: u32, const AHEAD: u32>(
     order = Order::PerConfig,
     accepts = softmax_accepts,
     emits = form.name() == self.out_form.name(),
-    source = softmax_source,
+    entry = softmax_entry,
     source_key = softmax_key,
     load = softmax_load(self, &body),
     load_key = tessera_lower::load_key((softmax_key(self), self.rows, self.width)),
@@ -284,28 +284,16 @@ fn softmax_accepts(k: &LaneSoftmax, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn softmax_source(k: &LaneSoftmax) -> Source {
-    let cached = k.cached();
-    let body = softmax_lanes_ir::<WIDE, AHEAD>(
-        k.lanes as u32,
-        k.x_form,
-        k.out_form,
-        k.block,
-        k.wide,
-        cached > 0,
-        cached,
-    );
-    let base = k.name();
-    let mode = match (k.wide, cached) {
+fn softmax_entry(k: &LaneSoftmax) -> String {
+    let mode = match (k.wide, k.cached()) {
         (true, n) if n > 0 => format!("_c{n}"),
         (true, _) => "_w4".into(),
         (false, _) => String::new(),
     };
-    let entry = plan_entry(
-        &format!("{base}{mode}"),
+    plan_entry(
+        &format!("{}{mode}", k.name()),
         &[k.x_form.name(), k.out_form.name()],
-    );
-    Source::named(body, entry)
+    )
 }
 
 fn softmax_load(k: &LaneSoftmax, body: &tessera_codegen::ir::Body) -> Option<Load> {

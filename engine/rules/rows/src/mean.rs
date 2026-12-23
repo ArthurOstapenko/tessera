@@ -6,7 +6,7 @@ use crate::norm::lane_norm::{
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};
-use tessera_lower::{Draft, Extent, Kernel, Load, Ops, Source, T, Term, Tree};
+use tessera_lower::{Draft, Extent, Kernel, Load, Ops, T, Term, Tree};
 
 /// Elements handled per thread on the vectorized path.
 const WIDE: usize = 4;
@@ -131,7 +131,10 @@ fn mean<const WEIGHTED: bool>(
     work = self.outer.most() * (self.count.most() + self.count_b) * self.inner,
     accepts = mean_accepts,
     emits = form.name() == self.out_form.name(),
-    source = mean_source,
+    entry = plan_entry(
+        &format!("{}{}", self.name(), x4_tag(self.inner)),
+        &[self.x_form.name(), self.w_form.name(), self.out_form.name()],
+    ),
     source_key = tessera_lower::source_key((self.weighted, self.joined, self.inner.is_multiple_of(WIDE), self.x_form.name(), self.w_form.name(), self.out_form.name())),
     load = mean_load,
 )]
@@ -157,19 +160,9 @@ fn mean_accepts(k: &Mean, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mean_source(k: &Mean) -> Source {
-    let wide = k.inner.is_multiple_of(WIDE);
-    let body = match k.weighted {
-        true => mean_ir::<true>(k.x_form, k.w_form, k.out_form, wide, k.joined),
-        false => mean_ir::<false>(k.x_form, k.w_form, k.out_form, wide, k.joined),
-    };
-    let base = k.name();
-    let tag = if wide { "_x4" } else { "" };
-    let entry = plan_entry(
-        &format!("{base}{tag}"),
-        &[k.x_form.name(), k.w_form.name(), k.out_form.name()],
-    );
-    Source::named(body, entry)
+/// `_x4` when rows of `n` take four-wide loads.
+fn x4_tag(n: usize) -> &'static str {
+    if n.is_multiple_of(WIDE) { "_x4" } else { "" }
 }
 
 fn mean_load(k: &Mean, _: usize) -> Option<Load> {
@@ -298,7 +291,7 @@ fn mix_expand(
     work = self.outer.most() * self.queries * self.count * self.inner,
     accepts = mix_expand_accepts,
     emits = form.name() == self.out_form.name(),
-    source = mix_expand_source,
+    entry = mix_expand_entry,
 )]
 struct MixExpand {
     outer: Extent,
@@ -318,20 +311,16 @@ fn mix_expand_accepts(k: &MixExpand, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mix_expand_source(k: &MixExpand) -> Source {
-    let wide = k.inner.is_multiple_of(WIDE);
-    let d2 = k.count == 2;
-    let body = mix_expand_ir(k.x_form, k.w_form, k.out_form, wide, d2);
-    let tag = match (wide, d2) {
+fn mix_expand_entry(k: &MixExpand) -> String {
+    let tag = match (k.inner.is_multiple_of(WIDE), k.count == 2) {
         (true, true) => "_x4_d2",
         (true, false) => "_x4",
         (false, _) => "",
     };
-    let entry = plan_entry(
+    plan_entry(
         &format!("mix_expand{tag}"),
         &[k.x_form.name(), k.w_form.name(), k.out_form.name()],
-    );
-    Source::named(body, entry)
+    )
 }
 
 /// Peels an unshared depth `Concat` feeding a `Mix`.
@@ -423,7 +412,7 @@ fn mean_row(
     order = Order::PerConfig,
     accepts = input == 0 && form.name() == self.x_form.name(),
     emits = form.name() == self.out_form.name(),
-    source = mean_row_source,
+    entry = mean_row_entry,
     load = mean_row_load,
     load_key = tessera_lower::load_key((
         self.lanes, self.rows, self.count, self.block, self.warps,
@@ -441,19 +430,15 @@ struct MeanRow {
     out_form: &'static dyn Stored,
 }
 
-fn mean_row_source(k: &MeanRow) -> Source {
-    let wide = k.count.is_multiple_of(WIDE);
-    let body = mean_row_ir(k.lanes as u32, k.warps, k.block, wide, k.x_form, k.out_form);
+fn mean_row_entry(k: &MeanRow) -> String {
     let mode = match k.block {
         true => format!("b{}", k.warps),
         false => "w".into(),
     };
-    let tag = if wide { "_x4" } else { "" };
-    let entry = plan_entry(
-        &format!("mean_row_{mode}{tag}"),
+    plan_entry(
+        &format!("mean_row_{mode}{}", x4_tag(k.count)),
         &[k.x_form.name(), k.out_form.name()],
-    );
-    Source::named(body, entry)
+    )
 }
 
 fn mean_row_load(k: &MeanRow, _: usize) -> Option<Load> {

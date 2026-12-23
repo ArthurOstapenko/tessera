@@ -116,10 +116,8 @@ fn early_reader_parity() {
     // An earlier outside reader of `h` blocks fusion safely.
     let m = Model::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 64)]);
     let nw: NormWeight = declare(&m);
-    let [x, a] = m.entry(
-        EntryKind::Forward,
-        [floats([Rows, Hidden]), floats([Rows, Hidden])],
-    );
+    let p = || floats([Rows, Hidden]);
+    let [x, a] = m.entry(EntryKind::Forward, [p(), p()]);
     let h = x.add(&a);
     let early = h.act(Act::Silu);
     let normed = h.rms_norm(&nw.w, 1e-5);
@@ -130,11 +128,8 @@ fn early_reader_parity() {
 }
 
 /// Standalone RMS norm graph for cached lane and block paths.
-fn solo_norm_graph(max_rows: u64, width: u64, weighted: bool) -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Rows, max_rows),
-        Dim::fixed(Hidden, width),
-    ]);
+fn solo_norm_graph(width: u64, weighted: bool) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
     let nw: NormWeight = declare(&m);
     let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
     let normed = if weighted {
@@ -154,7 +149,7 @@ fn cached_lane_norm_parity() {
         (6144, 2, true, "block_norm"),
         (12288, 2, true, "block_norm"),
     ] {
-        let g = solo_norm_graph(64, width, weighted);
+        let g = solo_norm_graph(width, weighted);
         one_step(&g, rows, want, 0);
     }
     // Fused add_rms_norm still beats map + cached block_norm at 2048 rows.
@@ -187,12 +182,9 @@ fn plus_one_rms_parity() {
         } else {
             declare::<FlatW>(&m).w
         };
-        let p = || {
-            if grouped {
-                floats([Rows, Heads, Hidden])
-            } else {
-                floats([Rows, Hidden])
-            }
+        let p = || match grouped {
+            true => floats([Rows, Heads, Hidden]),
+            false => floats([Rows, Hidden]),
         };
         let (h, save) = if add {
             let [x, a] = m.entry(EntryKind::Forward, [p(), p()]);
@@ -232,10 +224,8 @@ fn pair_rms_parity() {
     let device = gpu_device();
     for (rows, width) in [(1u64, 2304u64), (8, 2304), (4, 128)] {
         let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
-        let [a, b] = m.entry(
-            EntryKind::Forward,
-            [floats([Rows, Hidden]), floats([Rows, Hidden])],
-        );
+        let p = || floats([Rows, Hidden]);
+        let [a, b] = m.entry(EntryKind::Forward, [p(), p()]);
         let g = m.finish([(Role::Logits, &a.rms(1e-6).concat(&b.rms(1e-5)))]);
         assert_parity(&g, rows, &device, 1e-5, one_pair);
     }

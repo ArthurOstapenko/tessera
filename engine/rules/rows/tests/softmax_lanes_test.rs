@@ -17,8 +17,7 @@ use tessera_trace::{Act, EntryKind, Model, Port, Role};
 
 /// Rows of `width`, maybe through silu, then softmax.
 fn softmax_graph(width: usize, silu: bool) -> Graph {
-    let dims = vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width as u64)];
-    unary(dims, [Rows, Hidden], |x| match silu {
+    rows64(width as u64, |x| match silu {
         true => x.act(Act::Silu).softmax(),
         false => x.softmax(),
     })
@@ -26,11 +25,8 @@ fn softmax_graph(width: usize, silu: bool) -> Graph {
 
 /// Rows of `width` floats, 64 at most, then `f`.
 fn rows64(width: u64, f: impl FnOnce(&tessera_trace::Tensor) -> tessera_trace::Tensor) -> Graph {
-    unary(
-        vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)],
-        [Rows, Hidden],
-        f,
-    )
+    let dims = vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)];
+    unary(dims, [Rows, Hidden], f)
 }
 
 #[test]

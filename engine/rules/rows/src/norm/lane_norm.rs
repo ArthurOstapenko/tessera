@@ -500,14 +500,12 @@ fn rms_norm_lanes<const WIDE: u32>(
 /// An RMS norm over `rows` of `width`, one launch.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = match (self.base.weighted, self.base.block, self.base.plus_one) {
-        (true, true, true) => "block_norm1",
-        (true, true, false) => "block_norm",
-        (false, true, _) => "block_rms",
-        (true, false, true) => "lane_norm1",
-        (true, false, false) => "lane_norm",
-        (false, false, _) => "lane_rms",
-    },
+    name = crate::flag_name!(
+        (self.base.block) { true => "block", false => "lane" }
+        ((self.base.weighted, self.base.plus_one)) {
+            (true, true) => "_norm1", (true, false) => "_norm", (false, _) => "_rms",
+        }
+    ),
     launches = norm_launches,
     shape = row_shape(self.base.rows, self.base.block, self.base.warps, self.base.lanes),
     work = self.base.rows * self.base.width,

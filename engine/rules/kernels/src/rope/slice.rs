@@ -3,7 +3,7 @@
 use crate::io_name;
 use tessera_codegen::prelude::*;
 use tessera_lower::form::{F32_FORM, Load as Stored};
-use tessera_lower::{Home, Kernel, Load, Shape, Source, T, Term, Tree, load_key};
+use tessera_lower::{Home, Kernel, Load, Shape, T, Term, Tree, load_key};
 use tessera_rows::slice_under;
 
 /// Fused strided slice and rotary embedding into a dense output.
@@ -108,7 +108,7 @@ fn slice_rope(
     work = self.positions * self.heads * self.width,
     accepts = slice_rope_accepts,
     emits = form.name() == self.out_form.name(),
-    source = slice_rope_source,
+    entry = io_name(self.name(), self.in_form, self.out_form),
     load = slice_rope_load(self, &body), load_key = load_key((self.positions, self.heads, self.width, self.wide, self.adjacent, self.in_form.name(), self.out_form.name())),
     unproven,
 )]
@@ -253,11 +253,6 @@ fn slice_rope_accepts(k: &SliceRope, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == F32_FORM.name(),
         _ => !form.narrow(),
     }
-}
-
-fn slice_rope_source(k: &SliceRope) -> Source {
-    let body = slice_rope_ir(k.in_form, k.out_form, k.wide, k.adjacent);
-    Source::named(body, io_name(k.name(), k.in_form, k.out_form))
 }
 
 fn slice_rope_load(k: &SliceRope, body: &tessera_codegen::ir::Body) -> Option<Load> {

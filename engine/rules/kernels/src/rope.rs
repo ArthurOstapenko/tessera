@@ -6,8 +6,7 @@ use tessera_graph::{DType, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
 use tessera_lower::module::LANES;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
-    load_key, sites,
+    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree, load_key, sites,
 };
 
 mod slice;
@@ -196,7 +195,7 @@ pub(crate) struct MropeAngles {
     threads = line_or_grid(self.positions * self.heads * self.width / 2, self.threads),
     accepts = rope_accepts,
     emits = form.name() == self.form.name(),
-    source = rope_source,
+    entry = io_name(self.name(), self.form, self.form),
     overwrites,
 )]
 pub struct Rope {
@@ -210,16 +209,6 @@ pub struct Rope {
 
 fn rope_accepts(k: &Rope, input: usize, form: &dyn Stored) -> bool {
     form.name() == if input == 0 { k.form.name() } else { "f32" }
-}
-
-fn rope_source(k: &Rope) -> Source {
-    let base = if k.adjacent { "rope_adjacent" } else { "rope" };
-    let body = if k.adjacent {
-        rope_ir::<true>(k.form)
-    } else {
-        rope_ir::<false>(k.form)
-    };
-    Source::named(body, io_name(base, k.form, k.form))
 }
 
 /// One warp per head: RMS norm followed by rotary embedding.
@@ -329,7 +318,7 @@ fn norm_rope<const ADJACENT: bool>(
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = norm_rope_name(self),
-    launches = norm_rope_launch,
+    body = norm_rope_body,
     shape = Shape::Line(self.positions * self.heads * self.lanes),
     work = self.positions * self.heads * self.width,
     needs = Needs::lanes(self.lanes),
@@ -337,8 +326,8 @@ fn norm_rope<const ADJACENT: bool>(
     order = Order::PerConfig,
     accepts = norm_accepts([self.x_form, self.w_form], self.weighted, input, form),
     emits = form.name() == self.out_form.name(),
-    source = norm_rope_source,
-    load = norm_rope_load, load_key = load_key((self.positions, self.heads, self.width, self.adjacent, self.weighted, self.src_stride, self.x_form.name(), self.w_form.name(), self.out_form.name())),
+    entry = norm_rope_entry,
+    load = norm_rope_load(self, &body), load_key = load_key((self.positions, self.heads, self.width, self.adjacent, self.weighted, self.src_stride, self.x_form.name(), self.w_form.name(), self.out_form.name())),
     unproven,
 )]
 pub(crate) struct NormRope {
@@ -359,12 +348,11 @@ pub(crate) struct NormRope {
 }
 
 fn norm_rope_name(k: &NormRope) -> &'static str {
-    match (k.adjacent, k.weighted) {
-        (false, true) => "norm_rope",
-        (false, false) => "rms_rope",
-        (true, true) => "norm_rope_adj",
-        (true, false) => "rms_rope_adj",
-    }
+    tessera_rows::flag_name!(
+        (k.weighted) { true => "norm", false => "rms" }
+        "_rope"
+        (k.adjacent) { true => "_adj", false => "" }
+    )
 }
 
 /// Inputs: x, f32 angles, then the weight if weighted.
@@ -401,37 +389,7 @@ fn norm_rope_body(k: &NormRope) -> tessera_codegen::ir::Body {
     body
 }
 
-/// One launch of a fused body, a group per row.
-fn fused_launch(
-    body: &tessera_codegen::ir::Body,
-    step: &Step,
-    wide: bool,
-    [positions, heads, width, lanes, src_stride, col_off]: [usize; 6],
-    eps: f32,
-    scale: f32,
-) -> Vec<Launch> {
-    let scalar = |name: &str| match name {
-        "positions" => positions.arg(),
-        "heads" => heads.arg(),
-        "width" => width.arg(),
-        "eps" => eps.arg(),
-        "scale" => scale.arg(),
-        "src_stride" => src_stride.arg(),
-        "col_off" => col_off.arg(),
-        other => panic!("norm_rope has no field `{other}`"),
-    };
-    let shape = Shape::Line(positions * heads * lanes);
-    vec![Launch::of(body, step, wide, &scalar, shape)]
-}
-
-fn norm_rope_launch(k: &NormRope, step: &Step) -> Vec<Launch> {
-    let (h, w) = (k.heads, k.width);
-    let sizes = [k.positions, h, w, k.lanes, k.src_stride, k.col_off];
-    fused_launch(&norm_rope_body(k), step, false, sizes, k.eps, k.scale)
-}
-
-fn norm_rope_source(k: &NormRope) -> Source {
-    let body = norm_rope_body(k);
+fn norm_rope_entry(k: &NormRope) -> String {
     let base = k.name();
     let cached = rope_trips(k.width, k.lanes);
     let mut tag = String::new();
@@ -446,12 +404,10 @@ fn norm_rope_source(k: &NormRope) -> Source {
         forms.push(k.w_form.name());
     }
     forms.push(k.out_form.name());
-    let entry = plan_entry(&format!("{base}{tag}_v2"), &forms);
-    Source::named(body, entry)
+    plan_entry(&format!("{base}{tag}_v2"), &forms)
 }
 
-fn norm_rope_load(k: &NormRope, _: usize) -> Option<Load> {
-    let body = norm_rope_body(k);
+fn norm_rope_load(k: &NormRope, body: &tessera_codegen::ir::Body) -> Option<Load> {
     let elems = k.positions * k.heads * k.width;
     let x_bytes = k.x_form.bytes(elems) as f64;
     let cached = rope_trips(k.width, k.lanes) > 0;
@@ -550,7 +506,7 @@ fn norm_rope4(
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.weighted { "norm_rope4" } else { "rms_rope4" },
-    launches = norm_rope4_launch,
+    body = norm_rope4_body,
     shape = Shape::Line(self.positions * self.heads * LANES),
     work = self.positions * self.heads * 128,
     needs = Needs::lanes(LANES),
@@ -558,8 +514,8 @@ fn norm_rope4(
     order = Order::PerConfig,
     accepts = norm_accepts([self.x_form, self.w_form], self.weighted, input, form),
     emits = form.name() == self.x_form.name(),
-    source = norm_rope4_source,
-    load = norm_rope4_load, load_key = load_key((self.positions, self.heads, self.weighted, self.x_form.name(), self.w_form.name())),
+    entry = norm_rope4_entry,
+    load = norm_rope4_load(self, &body), load_key = load_key((self.positions, self.heads, self.weighted, self.x_form.name(), self.w_form.name())),
     overwrites,
     unproven,
 )]
@@ -581,24 +537,15 @@ fn norm_rope4_body(k: &NormRope4) -> tessera_codegen::ir::Body {
     body
 }
 
-fn norm_rope4_launch(k: &NormRope4, step: &Step) -> Vec<Launch> {
-    let sizes = [k.positions, k.heads, 128, LANES, k.heads * 128, 0];
-    fused_launch(&norm_rope4_body(k), step, true, sizes, k.eps, k.scale)
-}
-
-fn norm_rope4_source(k: &NormRope4) -> Source {
-    let body = norm_rope4_body(k);
-    let base = k.name();
+fn norm_rope4_entry(k: &NormRope4) -> String {
     let mut forms = vec![k.x_form.name()];
     if k.weighted {
         forms.push(k.w_form.name());
     }
-    let entry = plan_entry(&format!("{base}_v2"), &forms);
-    Source::named(body, entry)
+    plan_entry(&format!("{}_v2", k.name()), &forms)
 }
 
-fn norm_rope4_load(k: &NormRope4, _: usize) -> Option<Load> {
-    let body = norm_rope4_body(k);
+fn norm_rope4_load(k: &NormRope4, body: &tessera_codegen::ir::Body) -> Option<Load> {
     let elems = k.positions * k.heads * 128;
     let x_bytes = k.x_form.bytes(elems) as f64;
     let mut reads = vec![x_bytes, 4.0 * (k.positions * 128) as f64];

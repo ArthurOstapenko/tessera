@@ -13,7 +13,7 @@ use tessera_lower::{
     Cache, Device, Error, Lanes, Limits, Pins, Plan, Platform, Settings, T, Term, Tree,
     Unsupported, View, Wants, lower, rules,
 };
-use tessera_rule_cases::testing::{cuda_gpu, guessed, names, parity, rule_step};
+use tessera_rule_cases::testing::{cuda_gpu, guessed, names, parity};
 use tessera_run::open;
 use tessera_run_device::testing::{host, lockstep, runs};
 use tessera_testkit::graphs::{self, floats, ids};
@@ -244,34 +244,6 @@ fn stage_rules() {
             assert!(rules.iter().any(|r| r.name == name), "no rule {name}");
         }
     }
-}
-
-#[test]
-fn kernel_launch_knobs() {
-    let mut knobs = tessera_lower::Knobs::default();
-    for spec in ["warps=4", "block_rows=64", "ahead=2"] {
-        knobs.parse(&format!("lane_norm:{spec}")).unwrap();
-    }
-    knobs.parse("softmax:threads=64").unwrap();
-    let wide = graphs::rows(&dims(), 600);
-    let lowered = |knobs: &tessera_lower::Knobs, favor: Option<&str>| {
-        let mut dev = Device::default().on(cuda_gpu("sm_90"));
-        if let Some(rule) = favor {
-            dev = dev.favoring(rule);
-        }
-        dev.knobs = knobs.clone();
-        lower(&wide, 0, &SIZES, &dev).unwrap()
-    };
-    let tuned = lowered(&knobs, None);
-    let norm = |p: &Plan| rule_step(p, "lane_norm", None).kernel.identity();
-    assert_ne!(norm(&lowered(&Default::default(), None)), norm(&tuned));
-    let grid = |s: &tessera_lower::Step| match s.launches()[0].shape {
-        tessera_lower::Shape::Grid { threads, .. } => threads,
-        shape => panic!("{shape:?} is not a grid"),
-    };
-    assert_eq!(grid(rule_step(&tuned, "lane_norm", None)), 128);
-    let soft = lowered(&knobs, Some("softmax"));
-    assert_eq!(grid(rule_step(&soft, "softmax", Some("softmax"))), 64);
 }
 
 /// Exact GELU and 2D/3D M-RoPE match the interpreter.

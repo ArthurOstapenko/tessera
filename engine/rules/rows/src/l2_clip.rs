@@ -5,10 +5,7 @@ use tessera_codegen::ir::Body;
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain};
-use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
-    stage_rule,
-};
+use tessera_lower::{Draft, Kernel, Load, Needs, Shape, T, Term, Tree, sites, stage_rule};
 
 tessera_lower::knob_table! {
     kernel "l2_clip";
@@ -133,13 +130,13 @@ fn l2_clip_vec16(
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "vec16_l2_clip",
-    launches = vec16_launches,
+    body = vec16_body,
     shape = Shape::Line(self.rows),
     work = self.rows * 16,
     order = Order::PerConfig,
     accepts = clip_accepts(self.scaled, self.w_form, input, form),
-    source = vec16_source,
-    load = Some(vec16_load(self)),
+    entry = clip_entry(self.name(), self.scaled, self.log_scaled, self.w_form),
+    load = Some(vec16_load(self, &body)),
     load_key = tessera_lower::load_key((
         self.rows, self.period, self.per, self.threshold.to_bits(), self.eps.to_bits(),
         self.floor.to_bits(), self.alpha.to_bits(), self.scaled, self.log_scaled,
@@ -191,50 +188,18 @@ fn vec16_body(k: &Vec16L2Clip) -> Body {
     clip_params(body, k.scaled, k.log_scaled)
 }
 
-fn clip_source(
-    base: &str,
-    body: Body,
-    scaled: bool,
-    log_scaled: bool,
-    w_form: &dyn Stored,
-) -> Source {
-    let mut entry = base.to_string();
+fn clip_entry(name: &str, scaled: bool, log_scaled: bool, w_form: &dyn Stored) -> String {
+    let mut entry = format!("plan_{name}");
     if scaled {
         entry.push_str(&format!("_mul_{}", w_form.name()));
     }
     if log_scaled {
         entry.push_str("_log");
     }
-    Source::named(body, entry)
+    entry
 }
 
-fn vec16_source(k: &Vec16L2Clip) -> Source {
-    clip_source(
-        "plan_vec16_l2_clip",
-        vec16_body(k),
-        k.scaled,
-        k.log_scaled,
-        k.w_form,
-    )
-}
-
-fn vec16_launches(k: &Vec16L2Clip, step: &Step) -> Vec<Launch> {
-    let body = vec16_body(k);
-    let scalar = |name: &str| match name {
-        "rows" => k.rows.arg(),
-        "period" => k.period.arg(),
-        "per" => k.per.arg(),
-        "threshold" => k.threshold.arg(),
-        "eps" => k.eps.arg(),
-        "floor" => k.floor.arg(),
-        "alpha" => k.alpha.arg(),
-        other => panic!("vec16_l2_clip has no field `{other}`"),
-    };
-    vec![Launch::of(&body, step, false, &scalar, Shape::Line(k.rows))]
-}
-
-fn vec16_load(k: &Vec16L2Clip) -> Load {
-    let body = vec16_body(k);
+fn vec16_load(k: &Vec16L2Clip, body: &Body) -> Load {
     let all = 4.0 * (k.rows * 16) as f64;
     let mut reads = vec![all];
     let scale = k.scaled.then(|| k.w_form.bytes(k.period * 16));
@@ -338,15 +303,15 @@ fn l2_clip_lanes<const WIDE: u32, const CACHED: bool>(
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "lane_l2_clip",
-    launches = lane_launches,
+    body = lane_body,
     shape = Shape::Line(self.rows * self.lanes),
     work = self.rows * self.width,
     needs = Needs::lanes(self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = clip_accepts(self.scaled, self.w_form, input, form),
-    source = lane_source,
-    load = Some(lane_load(self)),
+    entry = clip_entry(self.name(), self.scaled, self.log_scaled, self.w_form),
+    load = Some(lane_load(self, &body)),
     load_key = tessera_lower::load_key((
         self.rows, self.width, self.period, self.per, self.threshold.to_bits(), self.eps.to_bits(),
         self.floor.to_bits(), self.alpha.to_bits(), self.scaled, self.log_scaled,
@@ -385,35 +350,7 @@ fn lane_body(k: &LaneL2Clip) -> Body {
     clip_params(body, k.scaled, k.log_scaled)
 }
 
-fn lane_source(k: &LaneL2Clip) -> Source {
-    clip_source(
-        "plan_lane_l2_clip",
-        lane_body(k),
-        k.scaled,
-        k.log_scaled,
-        k.w_form,
-    )
-}
-
-fn lane_launches(k: &LaneL2Clip, step: &Step) -> Vec<Launch> {
-    let body = lane_body(k);
-    let shape = Shape::Line(k.rows * k.lanes);
-    let scalar = |name: &str| match name {
-        "rows" => k.rows.arg(),
-        "width" => k.width.arg(),
-        "period" => k.period.arg(),
-        "per" => k.per.arg(),
-        "threshold" => k.threshold.arg(),
-        "eps" => k.eps.arg(),
-        "floor" => k.floor.arg(),
-        "alpha" => k.alpha.arg(),
-        other => panic!("lane_l2_clip has no field `{other}`"),
-    };
-    vec![Launch::of(&body, step, false, &scalar, shape)]
-}
-
-fn lane_load(k: &LaneL2Clip) -> Load {
-    let body = lane_body(k);
+fn lane_load(k: &LaneL2Clip, body: &Body) -> Load {
     let all = 4.0 * (k.rows * k.width) as f64;
     let mut reads = match k.cached() {
         true => vec![all],

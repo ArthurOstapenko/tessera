@@ -1,5 +1,24 @@
 //! Row norm and reduction rules. Linking this crate registers them.
 
+/// A static name: literals and one choice per `(flag) { arms }`.
+#[macro_export]
+macro_rules! flag_name {
+    (@go [$($acc:literal)*] []) => { concat!($($acc),*) };
+    (@go $acc:tt [$lit:literal $($rest:tt)*]) => {
+        $crate::flag_name!(@push $acc $lit [$($rest)*])
+    };
+    (@go $acc:tt [$sel:tt $arms:tt $($rest:tt)*]) => {
+        $crate::flag_name!(@seg $acc $sel $arms [$($rest)*])
+    };
+    (@seg $acc:tt ($sel:expr) { $($pat:pat => $s:literal),+ $(,)? } $rest:tt) => {
+        match $sel { $($pat => $crate::flag_name!(@push $acc $s $rest),)+ }
+    };
+    (@push [$($acc:literal)*] $s:literal [$($rest:tt)*]) => {
+        $crate::flag_name!(@go [$($acc)* $s] [$($rest)*])
+    };
+    ($($seg:tt)+) => { $crate::flag_name!(@go [] [$($seg)+]) };
+}
+
 mod by_sum;
 mod l2_clip;
 mod log_scale;

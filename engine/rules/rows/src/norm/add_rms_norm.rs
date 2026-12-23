@@ -44,38 +44,15 @@ impl AddLaneNorm {
 }
 
 fn add_norm_name(k: &AddLaneNorm) -> &'static str {
-    match (
-        k.base.block,
-        k.add3,
-        k.base.weighted,
-        k.save_sum,
-        k.base.plus_one,
-    ) {
-        (true, false, true, true, true) => "block_add_norm1_save",
-        (true, false, true, true, false) => "block_add_norm_save",
-        (true, false, false, true, _) => "block_add_rms_save",
-        (true, false, true, false, true) => "block_add_norm1",
-        (true, false, true, false, false) => "block_add_norm",
-        (true, false, false, false, _) => "block_add_rms",
-        (true, true, true, true, true) => "block_add3_norm1_save",
-        (true, true, true, true, false) => "block_add3_norm_save",
-        (true, true, false, true, _) => "block_add3_rms_save",
-        (true, true, true, false, true) => "block_add3_norm1",
-        (true, true, true, false, false) => "block_add3_norm",
-        (true, true, false, false, _) => "block_add3_rms",
-        (false, false, true, true, true) => "lane_add_norm1_save",
-        (false, false, true, true, false) => "lane_add_norm_save",
-        (false, false, false, true, _) => "lane_add_rms_save",
-        (false, false, true, false, true) => "lane_add_norm1",
-        (false, false, true, false, false) => "lane_add_norm",
-        (false, false, false, false, _) => "lane_add_rms",
-        (false, true, true, true, true) => "lane_add3_norm1_save",
-        (false, true, true, true, false) => "lane_add3_norm_save",
-        (false, true, false, true, _) => "lane_add3_rms_save",
-        (false, true, true, false, true) => "lane_add3_norm1",
-        (false, true, true, false, false) => "lane_add3_norm",
-        (false, true, false, false, _) => "lane_add3_rms",
-    }
+    crate::flag_name!(
+        (k.base.block) { true => "block", false => "lane" }
+        "_add"
+        (k.add3) { true => "3", false => "" }
+        ((k.base.weighted, k.base.plus_one)) {
+            (true, true) => "_norm1", (true, false) => "_norm", (false, _) => "_rms",
+        }
+        (k.save_sum) { true => "_save", false => "" }
+    )
 }
 
 fn add_norm_accepts(k: &AddLaneNorm, input: usize, form: &dyn Stored) -> bool {

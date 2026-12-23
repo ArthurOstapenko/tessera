@@ -9,7 +9,7 @@ use crate::{WIDE, per_row};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
-use tessera_lower::{Draft, Kernel, Launch, Load, Source, Step, T, Term, ToArg, Tree, sites};
+use tessera_lower::{Draft, Kernel, Load, T, Term, Tree, sites};
 
 /// One thread per row. Summing in order keeps batches alike.
 #[kernel]
@@ -210,15 +210,15 @@ fn pair_rms_lanes<const WIDE: u32>(
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.block { "pair_block_rms" } else { "pair_lane_rms" },
-    launches = pair_launches,
+    body = pair_body,
     shape = row_shape(self.rows * 2, self.block, self.warps, self.lanes),
     work = self.rows * self.width * 2,
     needs = row_needs(self.block, self.warps, self.lanes),
     order = Order::PerConfig,
     accepts = pair_accepts,
     emits = form.name() == self.out_form.name(),
-    source = pair_source,
-    load = pair_load,
+    entry = pair_entry,
+    load = pair_load(self, &body),
     load_key = tessera_lower::load_key((
         self.rows,
         self.width,
@@ -295,42 +295,16 @@ fn pair_body(k: &PairRmsConcat) -> tessera_codegen::ir::Body {
     body
 }
 
-fn pair_source(k: &PairRmsConcat) -> Source {
-    let body = pair_body(k);
-    let base = k.name();
+fn pair_entry(k: &PairRmsConcat) -> String {
     let tag = row_tag(k.width, k.block, k.warps, k.cache_trips, k.ahead, k.lanes);
     let st = if k.strided() { "_strided" } else { "" };
-    let entry = plan_entry(
-        &format!("{base}{tag}{st}"),
+    plan_entry(
+        &format!("{}{tag}{st}", k.name()),
         &[k.a_form.name(), k.b_form.name(), k.out_form.name()],
-    );
-    Source::named(body, entry)
+    )
 }
 
-fn pair_launches(k: &PairRmsConcat, step: &Step) -> Vec<Launch> {
-    let body = pair_body(k);
-    let shape = row_shape(k.rows * 2, k.block, k.warps, k.lanes);
-    let args = [
-        ("rows", k.rows.arg()),
-        ("width", k.width.arg()),
-        ("eps_a", k.eps_a.arg()),
-        ("eps_b", k.eps_b.arg()),
-        ("a_stride", k.a_stride.arg()),
-        ("a_off", k.a_off.arg()),
-        ("b_stride", k.b_stride.arg()),
-        ("b_off", k.b_off.arg()),
-    ];
-    let scalar = |name: &str| {
-        args.iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| panic!("pair_rms_concat has no field `{name}`"))
-    };
-    vec![Launch::of(&body, step, false, &scalar, shape)]
-}
-
-fn pair_load(k: &PairRmsConcat, _: usize) -> Option<Load> {
-    let body = pair_body(k);
+fn pair_load(k: &PairRmsConcat, body: &tessera_codegen::ir::Body) -> Option<Load> {
     let side_elems = k.rows * k.width;
     let cached = cache_trips(k.width, k.block, k.warps, k.cache_trips, k.lanes) > 0;
     let passes = if cached { 1 } else { 2 };

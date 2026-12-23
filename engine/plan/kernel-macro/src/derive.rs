@@ -11,8 +11,10 @@ use syn::{
 };
 
 /// Keys that take `= expr`.
-const VALUES: [&str; 27] = [
+const VALUES: [&str; 29] = [
     "name",
+    "body",
+    "entry",
     "threads",
     "sizes",
     "work",
@@ -265,7 +267,11 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
         }
         (None, None) => return Err(Error::new_spanned(attr, "give `name = ...`")),
     };
-    let body = kernel.as_ref().map(|k| k.body(line.expr("variant")));
+    let body = match (line.expr("body"), &kernel) {
+        (Some(e), Some(_)) => return Err(Error::new_spanned(e, "`body` replaces the kernel")),
+        (Some(e), None) => Some(applied(e, &[quote!(self)])),
+        (None, k) => k.as_ref().map(|k| k.body(line.expr("variant"))),
+    };
     let source = source(&line, body.as_ref(), &krate, attr)?;
     let launches = launches(&line, body.as_ref(), &krate, &arms, ty, attr)?;
     let sizes = match line.expr("sizes") {
@@ -329,6 +335,7 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
         let call = applied(e, &[quote!(self)]);
         Some(quote!(fn source_key(&self) -> Option<#krate::SourceKey> { Some(#call) }))
     } else if line.expr("source").is_none()
+        && line.expr("entry").is_none()
         && line.expr("variant").is_none()
         && kernel.as_ref().is_some_and(|k| k.build.is_empty())
     {
@@ -490,23 +497,26 @@ fn row_slicing(line: &Line, krate: &Tokens) -> Result<(Option<Tokens>, Option<To
     Ok((rp, sr))
 }
 
-/// `source`, else the kernel function's tree under `plan_<name>`.
+/// `source`, else the tree under `entry` or `plan_<name>`.
 fn source(
     line: &Line,
     body: Option<&Tokens>,
     krate: &Tokens,
     attr: &syn::Attribute,
 ) -> Result<Tokens, Error> {
-    let body = match (line.expr("source"), body) {
-        (Some(e), _) => applied(e, &[quote!(self)]),
-        (None, Some(body)) => {
+    let entry = line.expr("entry").map(|e| applied(e, &[quote!(self)]));
+    let body = match (line.expr("source"), body, entry) {
+        (Some(e), _, None) => applied(e, &[quote!(self)]),
+        (Some(e), _, Some(_)) => return Err(Error::new_spanned(e, "`source` names its entry")),
+        (None, Some(body), Some(entry)) => quote!(#krate::Source::named(#body, #entry)),
+        (None, Some(body), None) => {
             quote! {
                 let entry = format!("plan_{}", #krate::Kernel::name(self));
                 #krate::Source::named(#body, entry)
             }
         }
-        (None, None) => {
-            let note = "name the kernel function first, or give `source = ...`";
+        (None, None, _) => {
+            let note = "name the kernel function, or give `body` or `source`";
             return Err(Error::new_spanned(attr, note));
         }
     };
@@ -531,10 +541,10 @@ fn launches(
         return Ok(quote!(fn launches(&self, #step) -> Vec<#krate::Launch> { #call }));
     }
     let Some(body) = body else {
-        let note = "name the kernel function first, or give `launches = ...`";
+        let note = "name the kernel function, or give `body` or `launches`";
         return Err(Error::new_spanned(attr, note));
     };
-    let threads = (line.expr("threads"))
+    let threads = (line.expr("threads").or(line.expr("shape")))
         .ok_or_else(|| Error::new_spanned(attr, "give `threads = ...` or `launches = ...`"))?;
     let overwrites = line.flag("overwrites");
     let ty_name = ty.to_string();

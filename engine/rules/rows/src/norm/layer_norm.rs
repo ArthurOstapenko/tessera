@@ -52,20 +52,17 @@ pub(crate) struct LayerNorm {
 }
 
 fn ln_name(k: &LayerNorm) -> &'static str {
-    match (k.block, k.add2, k.biased, k.save_sum) {
-        (true, false, false, _) => "block_layer_norm",
-        (true, false, true, _) => "block_layer_bias",
-        (true, true, false, false) => "block_add_ln",
-        (true, true, false, true) => "block_add_ln_save",
-        (true, true, true, false) => "block_add_ln_bias",
-        (true, true, true, true) => "block_add_ln_bsave",
-        (false, false, false, _) => "lane_layer_norm",
-        (false, false, true, _) => "lane_layer_bias",
-        (false, true, false, false) => "lane_add_ln",
-        (false, true, false, true) => "lane_add_ln_save",
-        (false, true, true, false) => "lane_add_ln_bias",
-        (false, true, true, true) => "lane_add_ln_bsave",
-    }
+    crate::flag_name!(
+        (k.block) { true => "block_", false => "lane_" }
+        ((k.add2, k.biased, k.save_sum)) {
+            (false, false, _) => "layer_norm",
+            (false, true, _) => "layer_bias",
+            (true, false, false) => "add_ln",
+            (true, false, true) => "add_ln_save",
+            (true, true, false) => "add_ln_bias",
+            (true, true, true) => "add_ln_bsave",
+        }
+    )
 }
 
 fn ln_accepts(k: &LayerNorm, input: usize, form: &dyn Stored) -> bool {
