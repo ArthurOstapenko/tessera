@@ -6,7 +6,7 @@ const PMUL1X_BOOK: u32 = 4;
 /// Book 5 of `parse_form_half`: mul1-f16.
 pub const MUL1_F16_BOOK: u32 = 5;
 
-/// Book 6 of `parse_form_cuda`: q7x quad codebook.
+/// Book 6 of `parse_form_any`: q7x quad codebook.
 pub const Q7X_BOOK: u32 = 6;
 
 /// Parses `trellis_k{2,3,4}[_{mul1,pmcgx,pmul1x}]` for whole-width E4M3 decoders.
@@ -63,7 +63,7 @@ fn parse_form_q7x(name: &str) -> Option<(u32, u32)> {
 }
 
 /// Parses half-bit forms as `(2*k, book)`, q7x as `(4*k, 6)`.
-pub fn parse_form_cuda(name: &str) -> Option<(u32, u32)> {
+pub fn parse_form_any(name: &str) -> Option<(u32, u32)> {
     parse_form_half(name).or_else(|| parse_form_q7x(name))
 }
 

@@ -27,7 +27,7 @@ template <uint K2, uint BOOK, typename E>
 static inline void tm_tx_decode(
     device const uint *tiles, uint c, uint cg, uint lane, threadgroup E *ws, uint wrt0,
     TmWordMap wm, uint sh, uint rsh, uint rsh3, threadgroup const ushort *lut = nullptr) {
-    constexpr uint tw = 4u * K2;
+    constexpr uint tw = tm_tile_words<K2, BOOK>();
     constexpr uint steps = TM_TX_KC / 16u;
     uint ra[steps], rb[steps];
     uint rc[K2 > 8u ? steps : 1u];
@@ -129,7 +129,7 @@ static inline void tm_tx_body(
 
 #define TM_PICKTX_CALL(K2, BOOK, BM, H, LUT)                                                     \
     tm_tx_body<K2, BOOK, true, H>(                                                               \
-        xh + ulong(t) * uint(BM) * k, tm_picked_walk<K2>(w, mat, n, k, ob),                      \
+        xh + ulong(t) * uint(BM) * k, tm_picked_walk<K2, BOOK>(w, mat, n, k, ob),                \
         sv, ulong(e) * n, extra, out, n, k, post, cap, turned, ob, 0u, nr, tid,                  \
         scratch.ws, scratch.os, row_ids, LUT)
 
@@ -177,7 +177,7 @@ static inline void tm_tx_body(
     TM_PICKTX_ONE(tm_picktx32_##TAG##_t, BOOK, 32u)                                              \
     TM_PICKTX_ONE(tm_picktx_##TAG##_t, BOOK, 64u)
 
-TM_EACH_BOOK(TM_PICKTX_SET)
+TM_EACH_PICKED_BOOK(TM_PICKTX_SET)
 
 #define TM_PICKTX_FIXED_BODY(K2, BOOK, BM, LUT)                                                  \
     TM_PICKTX_LADDER(TM_PICKTX_CALL, K2, BOOK, BM, LUT)
@@ -196,10 +196,12 @@ TM_PICKTX_FIXED(tm_picktx_mul1_k4_t, 8u, TM_BOOK_MUL1, 64u)
 TM_PICKTX_FIXED_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
 TM_PICKTX_FIXED_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
 TM_PICKTX_FIXED_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
+TM_PICKTX_FIXED_SET(q7x, k1, 4u, TM_BOOK_Q7X)
+TM_PICKTX_FIXED_SET(q7x, k1p25, 5u, TM_BOOK_Q7X)
 
 #define TM_DENSETX_CALL(K2, BOOK, BM)                                                            \
     tm_tx_body<K2, BOOK, false, BM>(                                                             \
-        (device const half *)x + ulong(r0) * k, tm_walk<K2>(w, n, k, ks, ob, p), svh, 0ull,      \
+        (device const half *)x + ulong(r0) * k, tm_walk<K2, BOOK>(w, n, k, ks, ob, p), svh, 0ull, \
         nullptr, out, n, k, 0u, 0.0f, turned, ob, r0, min(uint(BM), m - r0), tid,                \
         scratch.ws, scratch.os, nullptr, nullptr, m, ks, p)
 

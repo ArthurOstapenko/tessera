@@ -5,7 +5,7 @@ use tessera_graph::Op;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites::Rotated;
 use tessera_lower::{Arg, Step, T, Term, Tree};
-use tessera_mem::trellis::{Q7X_BOOK, parse_form, parse_form_cuda, parse_form_half};
+use tessera_mem::trellis::{Q7X_BOOK, parse_form, parse_form_any, parse_form_half};
 
 #[derive(Clone, Copy)]
 enum ParseMode {
@@ -138,7 +138,7 @@ impl Dense {
         };
         let form = tree.node(w).form;
         let parsed = match mode {
-            ParseMode::Cuda => parse_form_cuda(form.name()).map(|(w, b)| {
+            ParseMode::Cuda => parse_form_any(form.name()).map(|(w, b)| {
                 let whole = if b != Q7X_BOOK && w % 2 == 0 {
                     w / 2
                 } else {

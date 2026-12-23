@@ -1,8 +1,8 @@
 //! Picked trellis decode and split-K.
 
 use crate::trellis_metal::{
-    DEC_SMEM, GUESS, PickedTune, SK_SMEM, ScaleForm, fixed, group_draft, lut_smem, picked_accepts,
-    picked_scale_args,
+    DEC_SMEM, GUESS, PickedTune, SK_SMEM, ScaleForm, book_slot, fixed, group_draft, lut_smem,
+    picked_accepts, picked_scale_args,
 };
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
@@ -10,13 +10,13 @@ use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
-use tessera_mem::trellis::{parse_form_half, parse_mix_half};
+use tessera_mem::trellis::{Q7X_BOOK, parse_form_any, parse_mix_half};
 
 const REDUCE_THREADS: usize = 32;
-/// Split-K decode entries for books 0 to 4.
-const SK_ENTRIES: [&str; 5] = book_row!("pick_sk");
-/// Grouped split-K decode entries for books 0 to 4.
-const GRP_SK_ENTRIES: [&str; 5] = book_row!("pickgrp_sk");
+/// Split-K decode entries, in `book_slot` order.
+const SK_ENTRIES: [&str; 6] = book_row!("pick_sk");
+/// Grouped split-K decode entries, in `book_slot` order.
+const GRP_SK_ENTRIES: [&str; 6] = book_row!("pickgrp_sk");
 
 /// Direct, split-K, grouped, and grouped split-K fixed-width entries.
 macro_rules! fixed_row {
@@ -43,6 +43,8 @@ pub(crate) fn fixed_pick(book: u32, bits: u32, kind: usize) -> Option<&'static s
         (3, 5, fixed_row!("pmul1xf16", "k2p5")),
         (3, 6, fixed_row!("pmul1xf16", "k3")),
         (3, 8, fixed_row!("pmul1xf16", "k4")),
+        (Q7X_BOOK, 4, fixed_row!("q7x", "k1")),
+        (Q7X_BOOK, 5, fixed_row!("q7x", "k1p25")),
     ];
     SET.iter()
         .find(|&&(b, k, _)| b == book && k == bits)
@@ -58,7 +60,7 @@ pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
         Some("bf16 picked input or output".into())
     } else if s.post > 8 {
         Some(format!("unsupported picked post {}", s.post))
-    } else if parse_form_half(name).is_none() && parse_mix_half(name).is_none() {
+    } else if parse_form_any(name).is_none() && parse_mix_half(name).is_none() {
         Some(format!("unsupported trellis form {name}"))
     } else {
         None
@@ -146,7 +148,7 @@ fn picked_load(p: &PickedTrellisMetal, _: usize) -> Option<Load> {
 
 fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
     if p.site.turned {
-        fixed_pick(p.book, p.bits, 0).unwrap_or(book_row!("pickmix")[p.book as usize])
+        fixed_pick(p.book, p.bits, 0).unwrap_or(book_row!("pickmix")[book_slot(p.book)])
     } else {
         "tm_picked_gen"
     }
@@ -197,10 +199,11 @@ struct PickedTrellisSkMetal {
 }
 
 fn sk_entry(k: &PickedTrellisSkMetal) -> &'static str {
+    let slot = book_slot(k.book);
     let (kind, fallback) = if k.grouped {
-        (3, GRP_SK_ENTRIES[k.book as usize])
+        (3, GRP_SK_ENTRIES[slot])
     } else {
-        (1, SK_ENTRIES[k.book as usize])
+        (1, SK_ENTRIES[slot])
     };
     fixed_pick(k.book, k.bits, kind).unwrap_or(fallback)
 }

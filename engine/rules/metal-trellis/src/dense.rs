@@ -16,6 +16,7 @@ tessera_lower::knob_table! {
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
     split_goal = 320, knob 1..=1024;
+    split_goal = 480, chip "applegpu_g17d";
     split_cap = 12, knob 1..=16;
     split_min_blocks = 3, knob 1..=16;
     inline_in = 1, knob 0..=1;

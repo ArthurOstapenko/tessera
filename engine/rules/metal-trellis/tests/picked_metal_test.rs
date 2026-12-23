@@ -8,6 +8,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Device, Pins, Plan, Settings, Shape, Weight, lower};
+use tessera_mem::trellis::{Q7X_BOOK, parse_form_any};
 use tessera_metal_trellis as _;
 use tessera_rule_cases::testing::{
     any_gpu, asked, assert_cos, codes, gpu_runs, m5_max, run_on, tuned,
@@ -257,8 +258,14 @@ fn grouped_decode_select() {
 
 /// Packs `count` expert matrices of shape `[k, n]`.
 fn pack_codes(form: &str, [k, n]: [usize; 2], count: usize, side: u32, d: &mut Noise) -> Vec<u8> {
-    if let Some((k2, _)) = tessera_mem::trellis::parse_form_half(form) {
-        return packed(k, n, side, &codes(count * n * k * k2 as usize / 16, d));
+    if let Some((width, book)) = parse_form_any(form) {
+        let per_byte = if book == Q7X_BOOK { 32 } else { 16 };
+        return packed(
+            k,
+            n,
+            side,
+            &codes(count * n * k * width as usize / per_byte, d),
+        );
     }
     let widths: Vec<u32> = (0..count).map(|i| [2u32, 3, 4][i % 3]).collect();
     let (mut bytes, at) = alloc_mixed(k, n, side, &widths);
@@ -499,6 +506,7 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let fixed_k = match (book, form.split('_').nth(1)) {
         ("mul1" | "pmcgx", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
         ("pmul1xf16", Some(k @ ("k2" | "k2p5" | "k3" | "k4"))) => Some(k),
+        ("q7x", Some(k @ ("k1" | "k1p25"))) => Some(k),
         _ => None,
     };
     let entry = |kind: &str| format!("tm_{kind}_{book}_t");
@@ -507,6 +515,7 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let [split, grp, grp_sk] = ["pick_sk", "pickgrp", "pickgrp_sk"].map(pick);
     let fixed_tx = match (book, form.split('_').nth(1)) {
         ("mul1" | "pmul1xf16", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
+        ("q7x", Some(k @ ("k1" | "k1p25"))) => Some(k),
         _ => None,
     };
     let tx_entry = |kind: &str| match fixed_tx {
@@ -604,6 +613,13 @@ fn grp_sk_matches_cpu() {
             }
         }
     }
+}
+
+#[test]
+fn q7x_matches_cpu() {
+    check_ways("trellis_k0p75_q7x", "q7x", 0x51a7_0306);
+    check_ways("trellis_k1_q7x", "q7x", 0x51a7_0406);
+    check_ways("trellis_k1p25_q7x", "q7x", 0x51a7_0506);
 }
 
 #[test]

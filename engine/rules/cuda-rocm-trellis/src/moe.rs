@@ -23,7 +23,7 @@ use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
-use tessera_mem::trellis::{parse_form_cuda, parse_mix_half};
+use tessera_mem::trellis::{parse_form_any, parse_mix_half};
 
 const PF_SMEM: usize = DTR_SMEM + 128;
 const PREP_SMEM: usize = DTR_SMEM + 512;
@@ -662,7 +662,7 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
 
 pub fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
-    parse_form_cuda(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
+    parse_form_any(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
 }
 
 pub fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {

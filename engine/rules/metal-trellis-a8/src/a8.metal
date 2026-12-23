@@ -209,7 +209,7 @@ static inline void tm_a8_body(
 
 #define TM_A8_CALL(K2, BOOK, BLOCKED)                                                            \
     tm_a8_body<K2, BLOCKED, (BLOCKED) ? TM_A8_BLK_ROWS : TM_TX_ROWS>(                            \
-        (device const int8_t *)x, tm_walk<K2>(w, n, k, 1u, ob, 0u), svh,                         \
+        (device const int8_t *)x, tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u), svh,                   \
         out, m, n, k, turned, ob, r0, tid, scratch.ws, scratch.os, rs)
 
 #define TM_A8_KERNEL(NAME, BLOCKED)                                                              \

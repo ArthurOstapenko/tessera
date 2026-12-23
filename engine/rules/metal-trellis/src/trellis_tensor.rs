@@ -2,7 +2,7 @@
 
 use crate::dense::{MetalTurnIn, TrellisTune};
 use crate::trellis_metal::{
-    GUESS, ScaleForm, fixed, group_draft, grouped_accepts, grouped_load, lut_smem,
+    GUESS, ScaleForm, book_slot, fixed, group_draft, grouped_accepts, grouped_load, lut_smem,
     picked_scale_args,
 };
 use tessera_graph::Order;
@@ -12,9 +12,12 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::names;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
+use tessera_mem::trellis::Q7X_BOOK;
 
 /// Trellis sources plus the tensor-op kernels, compiled as MSL 4.0.
 const SOURCE: &str = concat!(
+    include_str!("trellis_decode.metal"),
+    "\n",
     include_str!("trellis_metal.metal"),
     "\n",
     include_str!("trellis_metal_picked.metal"),
@@ -28,7 +31,7 @@ pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
 
 pub(crate) const TX_THREADS: usize = THREADS;
 /// Tensor-op picked entries by tile height and book.
-const TX_ENTRIES: [[&str; 5]; 3] = [
+const TX_ENTRIES: [[&str; 6]; 3] = [
     book_row!("picktx16"),
     book_row!("picktx32"),
     book_row!("picktx"),
@@ -55,6 +58,8 @@ fn tx_fixed_entry(bm: usize, book: u32, bits: u32) -> Option<&'static str> {
         (3, 4, fixed_tx_row!("pmul1xf16", "k2")),
         (3, 6, fixed_tx_row!("pmul1xf16", "k3")),
         (3, 8, fixed_tx_row!("pmul1xf16", "k4")),
+        (Q7X_BOOK, 4, fixed_tx_row!("q7x", "k1")),
+        (Q7X_BOOK, 5, fixed_tx_row!("q7x", "k1p25")),
     ];
     let tier = match bm {
         16 => 0,
@@ -77,7 +82,7 @@ fn tx_entry(bm: usize, book: u32, bits: u32) -> &'static str {
         64 => 2,
         _ => panic!("unsupported tx bm {bm}"),
     };
-    TX_ENTRIES[tier][book as usize]
+    TX_ENTRIES[tier][book_slot(book)]
 }
 
 /// Picked tile height (`16`, `32`, or `64`) from per-expert occupancy.

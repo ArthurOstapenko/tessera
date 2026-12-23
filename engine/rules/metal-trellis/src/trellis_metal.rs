@@ -12,10 +12,12 @@ use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
-use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
+use tessera_mem::trellis::{MUL1_F16_BOOK, Q7X_BOOK, parse_form_any, parse_mix_half};
 
 pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
+    include_str!("trellis_decode.metal"),
+    "\n",
     include_str!("trellis_metal.metal"),
     "\n",
     include_str!("trellis_metal_picked.metal")
@@ -25,6 +27,14 @@ pub(crate) const DEC_SMEM: usize = SK_SMEM + 128 * 4;
 pub(crate) const LUT_SMEM: usize = 1024 * 2;
 pub(crate) fn lut_smem(book: u32) -> usize {
     if matches!(book, 1 | 4) { LUT_SMEM } else { 0 }
+}
+/// The `book_row!` column of a picked book.
+pub(crate) fn book_slot(book: u32) -> usize {
+    match book {
+        0..=4 => book as usize,
+        Q7X_BOOK => 5,
+        _ => panic!("no picked entries for trellis book {book}"),
+    }
 }
 /// Expert buckets that fit in threadgroup memory, as `TM_GROUP_BUCKETS`.
 const GROUP_BUCKETS: usize = 1025;
@@ -211,7 +221,7 @@ fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) 
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
-    const ROWS: [[&str; 5]; 4] = [
+    const ROWS: [[&str; 6]; 4] = [
         book_row!("pickgrp"),
         book_row!("pickmix_pf16"),
         book_row!("pickmix_pf32"),
@@ -229,7 +239,7 @@ fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
         {
             return entry;
         }
-        return ROWS[tier][p.book as usize];
+        return ROWS[tier][book_slot(p.book)];
     }
     match p.bm {
         GRP_BM => "tm_pickgrp_gen",
@@ -345,8 +355,8 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let name = site.form.name();
     let mixed = parse_mix_half(name).map(|book| (0, book));
-    let (bits, book) = parse_form_half(name)
-        .filter(|&(_, b)| b != MUL1_F16_BOOK)
+    let (bits, book) = parse_form_any(name)
+        .filter(|&(_, b)| b != MUL1_F16_BOOK && (b != Q7X_BOOK || site.turned))
         .or(mixed)?;
     let scales = if site.turned {
         [
