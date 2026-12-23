@@ -121,6 +121,135 @@ pub fn check_l2_strip(g: &Graph) {
     }
 }
 
+/// Checks Q8_0 CUDA L2 row-strip lowering and sm_12x parity.
+pub fn check_l2_strip_q8(g: &Graph) {
+    use tessera_testkit::{Noise, max_abs_diff, weights};
+    let cnt = |p: &Plan, k: &str| p.steps.iter().filter(|s| s.kernel.name() == k).count();
+    let sum_rows_n = |p: &Plan, k: &str, n: usize| -> usize {
+        p.steps
+            .iter()
+            .filter(|s| s.kernel.name() == k && s.kernel.sizes().get(1) == Some(&n))
+            .map(|s| s.kernel.sizes()[0])
+            .sum()
+    };
+    let (hc, ng, i8, prep) = (
+        "cuda_hc_post_norm_inject",
+        "norm_gate_cuda_bf16",
+        "cuda_int8_g",
+        "cuda_int8_g_prep_a8",
+    );
+    let q8 = named("q8_0").unwrap();
+    let pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .pin("*a_log*", F32_FORM)
+        .pin("*hc.down", q8)
+        .pin("*hc.up", q8)
+        .pin("*.out", q8);
+    let dev = gb10(pins.clone());
+    let s2 = [(Seqs, 1), (Rows, 2048), (Context, 2048)];
+    let s1 = [(Seqs, 1), (Rows, 1024), (Context, 1024)];
+    let st = [(Seqs, 1), (Rows, 1500), (Context, 1500)];
+    let p2 = lower(g, 0, &s2, &dev).unwrap();
+    let p1 = lower(g, 0, &s1, &dev).unwrap();
+    let pt = lower(g, 0, &st, &dev).unwrap();
+    let mut dev_off = dev.clone();
+    dev_off.knobs.parse("l2_strip:budget_mib=0").unwrap();
+    let pb = lower(g, 0, &s2, &dev_off).unwrap();
+    let cnt_n = |p: &Plan, k: &str, n: usize| {
+        p.steps
+            .iter()
+            .filter(|s| s.kernel.name() == k && s.kernel.sizes().get(1) == Some(&n))
+            .count()
+    };
+    // Skinny-N stays unsliced while wide-N output and norm_gate strip cleanly.
+    assert_eq!([cnt(&pb, hc), cnt(&p2, hc), cnt(&p1, hc)], [1, 1, 1]);
+    let n256 = cnt_n(&pb, i8, 256);
+    assert!(n256 > 0 && [cnt_n(&p2, i8, 256), cnt_n(&p1, i8, 256)] == [n256, n256]);
+    assert!(cnt(&p2, ng) > cnt(&pb, ng) && cnt(&p2, i8) > cnt(&pb, i8));
+    assert!(cnt(&pt, ng) > 1 && sum_rows_n(&pt, i8, 2048) == 1500);
+    // W8A8 strips packed prep for aligned and unaligned rows.
+    let mut dev_a8 = dev.clone();
+    dev_a8.knobs.parse("cuda_int8_g:a8=1").unwrap();
+    let pa8 = lower(g, 0, &s2, &dev_a8).unwrap();
+    let mut dev_a8_t = dev_a8.clone();
+    dev_a8_t.knobs.parse("l2_strip:budget_mib=16").unwrap();
+    let pa8_t = lower(g, 0, &st, &dev_a8_t).unwrap();
+    dev_a8.knobs.parse("l2_strip:budget_mib=0").unwrap();
+    let pa8_off = lower(g, 0, &s2, &dev_a8).unwrap();
+    assert!(
+        cnt(&pa8, prep) > cnt(&pa8_off, prep)
+            && cnt(&pa8, i8) > cnt(&pa8_off, i8)
+            && cnt(&pa8_t, prep) > 1
+            && sum_rows_n(&pa8_t, i8, 2048) == 1500,
+        "a8 strip failed: prep={}->{} i8={}->{} tail_prep={}",
+        cnt(&pa8_off, prep),
+        cnt(&pa8, prep),
+        cnt(&pa8_off, i8),
+        cnt(&pa8, i8),
+        cnt(&pa8_t, prep),
+    );
+    for set in tessera_run_device::testing::runs() {
+        let mut d = Device::guess(&set).pinned(pins.clone());
+        if d.platform.backend == "cuda" && d.platform.arch.starts_with("sm_12") {
+            let (ws, t) = (weights(g, &mut Noise(2048)), tessera_interp::Tensor::u32);
+            d = d.with_compute(Compute::Bf16);
+            // Cover both a8=0/a8=1 and aligned/unaligned rows on GB10 SMs.
+            let cases: [(u64, usize, usize, Option<&str>); 2] = [
+                (2048, 48, 22, None),
+                (1500, 48, 16, Some("cuda_int8_g:a8=1")),
+            ];
+            for (rows, units, budget, extra) in cases {
+                let sz = [(Seqs, 1), (Rows, rows), (Context, rows)];
+                let mut dl = d.clone();
+                dl.platform.units = units;
+                if let Some(k) = extra {
+                    dl.knobs.parse(k).unwrap();
+                }
+                dl.knobs
+                    .parse(&format!("l2_strip:budget_mib={budget}"))
+                    .unwrap();
+                let ps = lower(g, 0, &sz, &dl).unwrap();
+                dl.knobs.parse("l2_strip:budget_mib=0").unwrap();
+                let pb = lower(g, 0, &sz, &dl).unwrap();
+                let (i8_b, i8_s) = (cnt(&pb, i8), cnt(&ps, i8));
+                let (prep_b, prep_s) = (cnt(&pb, prep), cnt(&ps, prep));
+                assert!(
+                    i8_s > i8_b,
+                    "q8_0 rows={rows} extra={extra:?} did not strip i8: {i8_b} -> {i8_s}",
+                );
+                if extra.is_some() {
+                    assert!(
+                        prep_s > prep_b,
+                        "q8_0 rows={rows} extra={extra:?} did not strip prep: {prep_b} -> {prep_s}",
+                    );
+                } else {
+                    assert!(cnt(&ps, ng) > 1);
+                }
+                let n = rows as usize;
+                let u = |f: fn(u32) -> u32| t(vec![n], (0..rows as u32).map(f).collect());
+                let ins = [u(|i| i % 16), u(|i| i), u(|_| 0)];
+                let vs: Vec<_> = ins.iter().map(tessera_interp::Tensor::view).collect();
+                let run = |p: Plan| {
+                    let mut rt = tessera_run::open(p, &set).unwrap();
+                    for (i, w) in ws.iter().enumerate() {
+                        rt.load(i as u32, w.view()).unwrap();
+                    }
+                    rt.run(&vs).unwrap()[1].view().to_f32().unwrap()
+                };
+                let (os, ob) = (run(ps), run(pb));
+                let diff = max_abs_diff(&os, &ob);
+                eprintln!(
+                    "q8_0 l2_strip rows={rows} units={units} budget={budget} extra={extra:?} i8={i8_b}->{i8_s} prep={prep_b}->{prep_s} max_abs_diff={diff:e}"
+                );
+                assert_eq!(
+                    diff, 0.0,
+                    "q8_0 l2_strip rows={rows} extra={extra:?} drifted"
+                );
+            }
+        }
+    }
+}
+
 /// Verifies `layer_live` covers stripped residual reads across layers.
 pub fn check_l2_strip_live(g: &Graph) {
     let dev = gb10(l2_pins());

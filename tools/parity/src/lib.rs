@@ -36,7 +36,9 @@ pub use hoist::{
     check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
 };
 pub use live::live_sequences;
-pub use resident::{check_l2_strip, check_l2_strip_live, launches, rank_plan, taken};
+pub use resident::{
+    check_l2_strip, check_l2_strip_live, check_l2_strip_q8, launches, rank_plan, taken,
+};
 pub use sampling::{
     batch_all_nan_parity, batch_bounded_inf_parity, batch_edit_overflow_parity,
     batch_empty_mask_parity, batch_exact_parity, batch_form_owner_parity, batch_fp8_nan_parity,

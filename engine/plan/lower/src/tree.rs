@@ -144,6 +144,8 @@ pub struct Tree<'a> {
     pub(crate) labels: Vec<String>,
     /// The platform's architecture name, such as `sm_100`.
     pub chip: String,
+    /// Streaming multiprocessors or compute units on the platform.
+    pub units: usize,
     /// Threads per SIMD group on the platform.
     pub lanes: usize,
     /// Lanes a tile kernel can run with on the platform.
@@ -413,6 +415,7 @@ impl<'a> Tree<'a> {
             scoped: Vec::new(),
             labels: Vec::new(),
             chip: String::new(),
+            units: 0,
             lanes: crate::module::LANES,
             tile_lanes: tessera_codegen::TILE_LANES,
             config: None,

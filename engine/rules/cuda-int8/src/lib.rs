@@ -170,6 +170,8 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     shape = kernel_shape(self),
     load = kernel_load,
     load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x, self.mv_stream, self.a8))),
+    row_plan = int8g_row_plan(self),
+    slice_rows = int8g_slice_rows(self, rows),
 )]
 struct Int8G {
     m: usize,
@@ -191,6 +193,7 @@ struct Int8G {
     sm_half_x: bool,
     mv_stream: bool,
     a8: bool,
+    units: usize,
     form: &'static dyn Stored,
 }
 
@@ -493,6 +496,71 @@ fn pick_mv_splits(n: usize, k: usize, group: usize, warps: usize, rn: usize, tun
     (wave / nblk).clamp(1, tune.mv_max_splits().min(chunks))
 }
 
+/// Row-stripping metadata for non-split-K tiled int8 group matmuls.
+fn int8g_row_plan(k: &Int8G) -> Option<tessera_lower::RowPlan> {
+    if k.ks != 1 || k.m == 0 {
+        return None;
+    }
+    let (bm, bn) = match k.mode {
+        Mode::Tall => (TILE[0], TILE[1]),
+        Mode::Small if small_mt(k.m, k.sm_mt48) == 64 => (64, k.warps * 16),
+        Mode::Small | Mode::Mv => return None,
+    };
+    let n_tiles = k.n.div_ceil(bn).max(1);
+    let min_rows = k.units.div_ceil(n_tiles).max(1) * bm;
+    Some(tessera_lower::RowPlan {
+        rows: k.m,
+        align: if k.m.is_multiple_of(bm) { bm } else { 1 },
+        min_rows,
+        row_reads: u16::from(!k.a8),
+        packed_reads: u16::from(k.a8),
+        packed_writes: 0,
+        stream_reads: 0,
+        stream_writes: 0,
+    })
+}
+
+fn int8g_slice_rows(k: &Int8G, rows: usize) -> Option<(tessera_lower::KernelRef, Vec<usize>)> {
+    let rp = int8g_row_plan(k)?;
+    (rows >= rp.min_rows).then(|| {
+        (
+            tessera_lower::KernelRef::new(Int8G { m: rows, ..*k }),
+            Vec::new(),
+        )
+    })
+}
+
+/// Output `f32` elements for `I8gA8Prep` (codes plus per-128-col scales).
+fn prep_a8_len(m: usize, k: usize) -> usize {
+    let k_pad = k.next_multiple_of(STAGE);
+    m * (k_pad / 4) + m * (k_pad / STAGE)
+}
+
+fn prep_a8_row_plan(p: &I8gA8Prep) -> Option<tessera_lower::RowPlan> {
+    (p.m > 0).then_some(tessera_lower::RowPlan {
+        rows: p.m,
+        align: 1,
+        min_rows: 1,
+        row_reads: 1,
+        packed_reads: 0,
+        packed_writes: 1,
+        stream_reads: 0,
+        stream_writes: 0,
+    })
+}
+
+fn prep_a8_slice_rows(
+    p: &I8gA8Prep,
+    rows: usize,
+) -> Option<(tessera_lower::KernelRef, Vec<usize>)> {
+    (rows > 0).then(|| {
+        (
+            tessera_lower::KernelRef::new(I8gA8Prep { m: rows, ..*p }),
+            vec![prep_a8_len(rows, p.k)],
+        )
+    })
+}
+
 /// Per-128-column dynamic int8 activation quantizer shared across sibling matmuls.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -509,6 +577,8 @@ fn pick_mv_splits(n: usize, k: usize, group: usize, warps: usize, rn: usize, tun
     load = prep_a8_load,
     load_key = load_key((self.m, self.k, self.x_bf16)),
     shared,
+    row_plan = prep_a8_row_plan(self),
+    slice_rows = prep_a8_slice_rows(self, rows),
 )]
 struct I8gA8Prep {
     m: usize,
@@ -698,6 +768,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             sm_half_x,
             mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
             a8,
+            units: tree.units,
             form: site.form,
         };
         let mut draft = if a8 {
@@ -717,14 +788,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             draft = draft.scratch(ks * site.m * site.n).counters(cnt);
         }
         if a8 {
-            let k_pad = site.k.next_multiple_of(STAGE);
-            let chunks = k_pad / STAGE;
             let prep = I8gA8Prep {
                 m: site.m,
                 k: site.k,
                 x_bf16: site.x_bf16,
             };
-            let prep_draft = Draft::new(prep, [site.x_t], site.m * (k_pad / 4) + site.m * chunks);
+            let prep_draft = Draft::new(prep, [site.x_t], prep_a8_len(site.m, site.k));
             return Some(vec![prep_draft, draft]);
         }
         return Some(vec![draft]);

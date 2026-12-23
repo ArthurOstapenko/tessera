@@ -77,6 +77,7 @@ pub(crate) fn select_with(
     .with_compute(device.compute);
     tree.config = device.config.clone();
     tree.chip = device.platform.arch.clone();
+    tree.units = device.platform.units;
     tree.is_cuda = device.platform.backend == "cuda";
     tree.group_bytes = device.platform.limits.group_bytes;
     tree.msl_bfloat = device.platform.limits.msl_bfloat;

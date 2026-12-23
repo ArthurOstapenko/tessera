@@ -535,6 +535,19 @@ fn validate_region(
     };
 
     let strip_rows = pick_strip_rows(rows, start_align, align, min_rows, budget, peak_at)?;
+    // Skip when extra weight re-reads match or exceed saved reads.
+    let n_strips = rows.div_ceil(strip_rows);
+    let extra_w = total_w.saturating_mul(n_strips.saturating_sub(1));
+    let saved_reads: usize = (0..vals.len())
+        .filter(|&v| in_written[v] && has_in_read[v])
+        .map(|v| {
+            let in_r = readers[v].iter().filter(|&&r| in_reg[r]).count();
+            vals[v].bytes.saturating_mul(in_r)
+        })
+        .sum();
+    if extra_w >= saved_reads {
+        return None;
+    }
     Some(StripRegion {
         ops: reg_ops,
         insert_at,

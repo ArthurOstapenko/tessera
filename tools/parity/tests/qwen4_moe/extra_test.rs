@@ -92,15 +92,25 @@ fn hidden_has_no_head() {
     assert_eq!(kept.len(), hidden.weights.len());
 }
 
-#[test]
-fn qwen4_l2_strip() {
+fn l2_strip_cfg() -> Config {
     let mut c = Config::tiny();
     (c.stack.hidden, c.stack.layers, c.stack.max_context) = (2048, 1, 2048);
     (c.hc_count, c.hc_rank, c.ple) = (4, 256, None);
     (c.linear.value_heads, c.linear.value_dim) = (32, 128);
     c.layers = vec![tessera_models::qwen35::Mixing::Linear];
+    c
+}
+
+#[test]
+fn qwen4_l2_strip() {
+    let mut c = l2_strip_cfg();
     tessera_parity::check_l2_strip(&stepper::<Moe>(&c));
     c.stack.layers = 2;
     c.layers = vec![tessera_models::qwen35::Mixing::Linear; 2];
     tessera_parity::check_l2_strip_live(&stepper::<Moe>(&c));
+}
+
+#[test]
+fn qwen4_l2_strip_q8() {
+    tessera_parity::check_l2_strip_q8(&stepper::<Moe>(&l2_strip_cfg()));
 }
