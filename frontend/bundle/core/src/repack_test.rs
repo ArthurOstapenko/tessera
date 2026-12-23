@@ -227,9 +227,7 @@ fn repacks_head_and_body() {
     let q = [f("layers"), PathSeg::Index(0), f("q")];
     let dn = [f("layers"), PathSeg::Index(0), f("mlp"), f("down")];
     assert_eq!(forms(&planar, [&q, &dn]), ["mxfp8p", "mxfp8"]);
-    let q = [f("layers"), PathSeg::Index(0), f("q")];
     let o = [f("layers"), PathSeg::Index(0), f("o")];
-    let dn = [f("layers"), PathSeg::Index(0), f("mlp"), f("down")];
     for (h, heads, ffn, r, wq, wo, wd) in [
         (320, 4, 640, 1, "mxfp8", "mxfp8", "mxfp8"),
         (320, 4, 640, 2, "mxfp8", "mxfp8", "mxfp8"),
@@ -272,8 +270,13 @@ fn repacks_head_and_body() {
     }
     let nat = repack_weights(toy(), Some("mxfp8"), Some("native"), &p1, ep).unwrap();
     assert_eq!(forms(&nat, [&head, &q, &dn]), ["bf16", "mxfp8", "mxfp8"]);
-    for wf in ["q8_0", "rocmfp4", "rocmfp4_fast", "rocmfp2"] {
-        let r = repack_weights(toy(), Some(wf), Some("native"), &p1, ep).unwrap();
+    for wf in ["rocmfp4", "rocmfp4_fast", "rocmfp2", "q8_0", "int4_g32"] {
+        // The last form repacks the q8_0 weights.
+        let from = if wf == "int4_g32" { "q8_0" } else { wf };
+        let mut r = repack_weights(toy(), Some(from), Some("native"), &p1, ep).unwrap();
+        if from != wf {
+            r = repack_weights(r, Some(wf), None, &p1, ep).unwrap();
+        }
         assert_eq!(forms(&r, [&head, &q, &dn]), ["bf16", wf, wf]);
     }
     let g = toy().graph;

@@ -491,7 +491,10 @@ fn repack_matching(
         let picked = dims.and_then(|dims| {
             let cands = pick(idx, &w.path);
             let eligible = |t: Repack| {
-                if !is_repackable_into(src.name(), t.form.name()) || src.name() == t.form.name() {
+                let (from, into) = (src.name(), t.form.name());
+                // Loses precision, so the caller must name the dtype.
+                let narrows = from == "q8_0" && into == "int4_g32";
+                if from == into || !(narrows || is_repackable_into(from, into)) {
                     return false;
                 }
                 match (parts.ranks() > 1, placement) {
@@ -615,10 +618,16 @@ fn repack_graph(
         .stream_ref()
         .map(Stream::decoded_float)
         .unwrap_or_default();
-    if let Some(p) = pins.as_ref().filter(|_| want_p8) {
+    let packed = match dense.map(|w| w.form.name()) {
+        Some("mxfp8p") => Some("mxfp8"),
+        Some("int4_g32") => Some("q8_0"),
+        _ => None,
+    };
+    if let Some((p, packed)) = pins.as_ref().zip(packed) {
         quant.resize(graph.weights.len(), false);
-        for (q, w) in quant.iter_mut().zip(&graph.weights) {
-            *q |= p.form(&w.path).name() == "mxfp8";
+        for (at, (q, w)) in quant.iter_mut().zip(&graph.weights).enumerate() {
+            let used = want_p8 || matmuls.as_ref().is_some_and(|m| m[at]);
+            *q |= used && p.form(&w.path).name() == packed;
         }
     }
     let only_quant = quant.iter().any(|&q| q);

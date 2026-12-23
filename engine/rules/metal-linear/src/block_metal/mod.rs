@@ -45,6 +45,9 @@ tessera_lower::knob_table! {
     q8_splits = 4, knob 1..=32;
     q8_min_rows = 1, knob 1..=64;
     q8_min_rows = 2, chip "applegpu_g17d";
+    int4_mx = 0, knob 0..=1;
+    int4_mx = 1, chip "applegpu_g17d";
+    int4_splits = 4, knob 1..=32;
 }
 
 macro_rules! bm_entries {
@@ -82,6 +85,7 @@ struct MxEntries {
 const MXFP8: MxEntries = mx_table!("bm_mxfp8");
 const MXINT8: MxEntries = mx_table!("bm_mxint8");
 const Q8_MX: MxEntries = mx_table!("bm_q8_0_mx");
+const INT4_MX: MxEntries = mx_table!("bm_int4_g32_mx");
 
 const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
     ("mxfp4", bm_entries!("bm_mxfp4"), None),
@@ -103,6 +107,7 @@ fn mx_entries(form: &str, cfg: BlockKnobs<'_>) -> Option<&'static MxEntries> {
         "mxfp8" => Some(&MXFP8),
         "mxint8" => Some(&MXINT8),
         "q8_0" if cfg.q8_mx() == 1 => Some(&Q8_MX),
+        "int4_g32" if cfg.int4_mx() == 1 => Some(&INT4_MX),
         _ => None,
     }
 }
@@ -165,8 +170,12 @@ fn split_k(form: &str, [m, n, k]: [usize; 3], cols: Option<usize>, cfg: BlockKno
         return 1;
     }
     let max_by_k = blocks / cfg.min_kblocks();
-    if form == "q8_0" && cols.is_some() {
-        return cfg.q8_splits().min(max_by_k).max(1);
+    if cols.is_some() {
+        match form {
+            "q8_0" => return cfg.q8_splits().min(max_by_k).max(1),
+            "int4_g32" => return cfg.int4_splits().min(max_by_k).max(1),
+            _ => {}
+        }
     }
     if n_tiles > max_ntiles {
         return 1;

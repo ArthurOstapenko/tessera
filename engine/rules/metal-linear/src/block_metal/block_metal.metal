@@ -42,6 +42,11 @@ static inline half4 bm_int4_x4(ushort v) {
     return half4(as_type<half2>(lo), as_type<half2>(hi)) - half4(1032.0h);
 }
 
+// Nibbles as subnormal halves, in `2^-24` units.
+static inline half4 bm_int4_raw(ushort v) {
+    return as_type<half4>(ushort4(v & 0xFu, extract_bits(v, 4u, 4u), extract_bits(v, 8u, 4u), v >> 12u));
+}
+
 // The low nibble of each byte of `q`, as halves.
 static inline half4 bm_q4_x4(ushort2 q) {
     ushort2 lo = ushort2(q.x & 0xFu, (q.x >> 8u) & 0xFu) | ushort2(0x6400u);
@@ -60,6 +65,10 @@ static inline void bm_mx_h4(
         uchar4 c1 = uchar4(*(device const packed_uchar4 *)(b + 5u + sub));
         wa = lut ? half4(lut[c0.x], lut[c0.y], lut[c0.z], lut[c0.w]) : bm_e4m3_4(c0);
         wb = lut ? half4(lut[c1.x], lut[c1.y], lut[c1.z], lut[c1.w]) : bm_e4m3_4(c1);
+    } else if constexpr (KIND == BM_INT4_G32) {
+        ushort2 raw = *(device const packed_ushort2 *)(b + 2u + lane_sub * 4u);
+        wa = bm_int4_raw(raw.x);
+        wb = bm_int4_raw(raw.y);
     } else {
         constexpr uint HEAD = KIND == BM_Q8_0 ? 2u : 1u;
         char4 c0 = char4(*(device const packed_char4 *)(b + HEAD + sub));
@@ -73,7 +82,24 @@ static inline void bm_mx_h4(
 template <uint KIND>
 static inline float bm_mx_scale(device const uchar *b) {
     if constexpr (KIND == BM_Q8_0) return float(*(device const half *)b);
+    else if constexpr (KIND == BM_INT4_G32) return float(*(device const half *)b) * 0x1p24f;
     else return as_type<float>(uint(b[0]) << 23u);
+}
+
+// Removes the 8 added to each int4 code.
+template <uint KIND>
+static inline float bm_mx_offset(float4 xa, float4 xb) {
+    if constexpr (KIND != BM_INT4_G32) return 0.0f;
+    float4 s = xa + xb;
+    return (s.x + s.y + s.z + s.w) * -0x1p-21f;
+}
+
+template <uint KIND>
+static inline float bm_mx_dot(float4 xa, float4 xb, float4 wa, float4 wb, float offset) {
+    if constexpr (KIND != BM_INT4_G32) return dot(xa, wa) + dot(xb, wb);
+    float2 d = fma(xa.xy, wa.xy, float2(offset, 0.0f));
+    d = fma(xb.zw, wb.zw, fma(xb.xy, wb.xy, fma(xa.zw, wa.zw, d)));
+    return d.x + d.y;
 }
 
 template <uint KIND>
@@ -251,11 +277,13 @@ static inline void bm_mx_body(
         ulong xoff = ulong(blk) << 5u;
         if constexpr (MT <= 2u) {
             float4 xa[MT], xb[MT];
+            float off[MT];
             #pragma unroll
             for (uint r = 0u; r < MT; r++) {
                 device const float *xr = x0 + ulong(r) * ulong(k) + xoff;
                 xa[r] = *(device const float4 *)(xr);
                 xb[r] = *(device const float4 *)(xr + 4u);
+                off[r] = bm_mx_offset<KIND>(xa[r], xb[r]);
             }
             #pragma unroll
             for (uint c = 0u; c < NC; c++) {
@@ -267,7 +295,7 @@ static inline void bm_mx_body(
                     float4 fa = float4(wa), fb = float4(wb);
                     #pragma unroll
                     for (uint r = 0u; r < MT; r++) {
-                        float d = dot(xa[r], fa) + dot(xb[r], fb);
+                        float d = bm_mx_dot<KIND>(xa[r], xb[r], fa, fb, off[r]);
                         acc[c][r] = fma(sc, d, acc[c][r]);
                     }
                 }
@@ -287,9 +315,10 @@ static inline void bm_mx_body(
                 if (SPLIT_K || r0 + r < m) {
                     float4 xa = *(device const float4 *)(xr);
                     float4 xb = *(device const float4 *)(xr + 4u);
+                    float off = bm_mx_offset<KIND>(xa, xb);
                     #pragma unroll
                     for (uint c = 0u; c < NC; c++) {
-                        float d = dot(xa, float4(wa[c])) + dot(xb, float4(wb[c]));
+                        float d = bm_mx_dot<KIND>(xa, xb, float4(wa[c]), float4(wb[c]), off);
                         acc[c][r] = fma(sc[c], d, acc[c][r]);
                     }
                 }
@@ -754,6 +783,7 @@ kernel void NAME(BM_ARGS_SK) { \
 BM_MX_SET(bm_mxfp8, BM_MXFP8, BM_DEF_MX_LUT, BM_DEF_MX_LUT_SK)
 BM_MX_SET(bm_mxint8, BM_MXINT8, BM_DEF_MX, BM_DEF_MX_SK)
 BM_MX_SET(bm_q8_0_mx, BM_Q8_0, BM_DEF_MX, BM_DEF_MX_SK)
+BM_MX_SET(bm_int4_g32_mx, BM_INT4_G32, BM_DEF_MX, BM_DEF_MX_SK)
 BM_FORM(bm_q8_0, BM_Q8_0, 4u, BM_DEF, BM_DEF_MMA)
 BM_DEF(bm_int4_g32_m1_c2, BM_INT4_G32, 1u, 2u)
 BM_FORM(bm_int4_g32, BM_INT4_G32, 8u, BM_DEF, BM_DEF_MMA)
