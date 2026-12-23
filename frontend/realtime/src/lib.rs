@@ -43,7 +43,8 @@ use tessera_http::{Body, Request, Response};
 use tessera_tasks::api::{Model, Refused, StreamAsr, StreamAsrConfig};
 use tessera_ws::WebSocket;
 
-const MAX_WS_MSG: usize = 32 << 20;
+/// Largest client message, on a WebSocket or data channel.
+const MAX_CLIENT_MSG: u32 = 32 << 20;
 
 fn error_response(status: u16, kind: &str, message: &str, param: Option<&str>) -> Response {
     Response::json(
@@ -196,7 +197,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
         body: Body::Upgrade {
             headers,
             run: Box::new(move |stream, buf| {
-                if let Ok(socket) = WebSocket::server(stream, buf, MAX_WS_MSG) {
+                if let Ok(socket) = WebSocket::server(stream, buf, MAX_CLIENT_MSG as usize) {
                     if let Some(start) = start {
                         match start(Arc::new(socket.sender())) {
                             Ok(dialog) => sess.dialog = Some(dialog),

@@ -1,11 +1,13 @@
 //! Worker execution and event streaming for delegated Live Responses.
 
 use crate::delegate::{Backend, Outcome, RunSpec};
-use crate::live::Input;
+use crate::live::{Input, hold};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_chat::{FunctionCall, Message, RenderOptions, ResponseEvent, ResponseParser, ToolCall};
+use tessera_engine::VisualPrompt;
 use tessera_tasks::api::{Chat, Finish, Params, Step, ToolChoice};
 
 /// Spawns one backend Responses run on a worker thread.
@@ -475,6 +477,7 @@ fn prefix_for(
 
 struct Prepared {
     ids: Vec<u32>,
+    visual: Option<Arc<VisualPrompt>>,
     params: Params,
     parser: Option<ResponseParser>,
     tools_on: bool,
@@ -497,7 +500,7 @@ fn prepare(backend: &Backend, spec: &RunSpec) -> Result<Prepared, String> {
     let parser = parser.map(|p| p.with_tools(active_tools));
     let (think, effort) =
         tessera_chat::choose_effort(None, None, backend.default_effort.as_deref());
-    let mut msgs = build_messages(cfg.instructions.as_deref(), &spec.messages);
+    let mut msgs = build_messages(cfg.instructions.as_deref(), &spec.context.messages);
     if let Some(recall) = &backend.recall {
         recall.augment_messages(&mut msgs);
     }
@@ -507,9 +510,9 @@ fn prepare(backend: &Backend, spec: &RunSpec) -> Result<Prepared, String> {
         reasoning_effort: effort,
         tools: active_tools,
     };
-    let mut rendered = backend
+    let (mut rendered, order) = backend
         .chat
-        .render_options(&msgs, &options)
+        .render_multimodal(&msgs, &options)
         .map_err(|e| e.to_string())?;
     let tools_on = !active_tools.is_empty();
     let mut thinking_budget = backend.default_thinking_budget;
@@ -531,6 +534,11 @@ fn prepare(backend: &Backend, spec: &RunSpec) -> Result<Prepared, String> {
     let ids = backend
         .tokens
         .encode_chat(&rendered)
+        .map_err(|e| e.to_string())?;
+    let mut images = hold(&spec.context.images);
+    let (ids, visual) = images
+        .encode(backend.generator.as_ref(), &spec.context.fresh)
+        .and_then(|()| images.expand(ids, &order))
         .map_err(|e| e.to_string())?;
     if ids.is_empty() {
         return Err("the prompt is empty".into());
@@ -563,6 +571,7 @@ fn prepare(backend: &Backend, spec: &RunSpec) -> Result<Prepared, String> {
     };
     Ok(Prepared {
         ids,
+        visual,
         params,
         parser,
         tools_on,
@@ -597,7 +606,9 @@ fn execute(backend: Backend, spec: RunSpec, inbox: Sender<Input>) {
     let (tx, rx) = mpsc::channel();
     let cancel = spec.cancel.clone();
     let sink = Box::new(move |step: Step| !cancel.is_set() && tx.send(step).is_ok());
-    if let Err(e) = backend.generator.generate(prep.ids, prep.params, sink) {
+    let visual = prep.visual.map(Arc::unwrap_or_clone);
+    let (ids, params) = (prep.ids, prep.params);
+    if let Err(e) = backend.generator.generate_visual(ids, visual, params, sink) {
         fail(&mut streamer, e.to_string());
         return;
     }

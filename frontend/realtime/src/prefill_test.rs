@@ -8,24 +8,23 @@ use tessera_tasks::Error;
 use tessera_tasks::api::{Chat, LiveSequence, Params, Sink};
 
 pub(crate) type VisLog = Arc<Mutex<(usize, Vec<Arc<VisualPrompt>>)>>;
+/// The text of `m`, with `I` for an image.
+pub(crate) fn shown(m: &Message) -> String {
+    let Some(parts) = &m.parts else {
+        return m.content.clone().unwrap_or_default();
+    };
+    let part = |p: &MessagePart| match p {
+        MessagePart::Text { text } => text.clone(),
+        MessagePart::ImageUrl {} => "I".into(),
+    };
+    parts.iter().map(part).collect()
+}
 /// Bytes as tokens. Lines are `role:text`.
 pub(crate) struct Bytes;
 impl Chat for Bytes {
     fn render_options(&self, messages: &[Message], _: &RenderOptions) -> Result<String, Error> {
-        let body = |m: &Message| match &m.parts {
-            Some(ps) => ps
-                .iter()
-                .map(|p| match p {
-                    MessagePart::Text { text } => text.as_str(),
-                    MessagePart::ImageUrl {} => "I",
-                })
-                .collect(),
-            None => m.content.clone().unwrap_or_default(),
-        };
-        Ok(messages
-            .iter()
-            .map(|m| format!("{}:{}\n", m.role, body(m)))
-            .collect())
+        let line = |m: &Message| format!("{}:{}\n", m.role, shown(m));
+        Ok(messages.iter().map(line).collect())
     }
     fn marks_data(&self) -> bool {
         true

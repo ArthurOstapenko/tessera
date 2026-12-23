@@ -1,8 +1,9 @@
 //! Responses delegation config and state machine for Live sessions.
 
+use crate::items::{self, Images, Item};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tessera_chat::{Message, ToolCall};
 use tessera_engine::Cancel;
 use tessera_tasks::api::{
@@ -510,13 +511,40 @@ pub(crate) enum Outcome {
     Failed,
 }
 
+/// Messages for the backend, and their images in order.
+#[derive(Default)]
+pub(crate) struct Context {
+    pub messages: Vec<Message>,
+    /// Images the next run encodes.
+    pub fresh: Vec<Vec<u8>>,
+    pub images: Arc<Mutex<Images>>,
+}
+
+impl Context {
+    fn add(&mut self, items: impl Iterator<Item = Item>) {
+        for (msg, mut images) in items {
+            self.messages.push(msg);
+            self.fresh.append(&mut images);
+        }
+    }
+
+    /// Takes the fresh images into the context of one run.
+    fn hand(&mut self) -> Self {
+        Self {
+            messages: self.messages.clone(),
+            fresh: std::mem::take(&mut self.fresh),
+            images: self.images.clone(),
+        }
+    }
+}
+
 /// Spec for one backend Responses worker thread.
 pub(crate) struct RunSpec {
     pub run_id: u64,
     pub response_id: String,
     pub previous_response_id: Option<String>,
     pub config: ResponsesConfig,
-    pub messages: Vec<Message>,
+    pub context: Context,
     pub cancel: Cancel,
 }
 
@@ -530,18 +558,18 @@ pub(crate) struct Effects {
 
 struct PendingCall {
     call_id: String,
-    output: Option<String>,
+    output: Option<Item>,
 }
 
 struct Active {
     delegation_id: Option<String>,
     run_id: u64,
     response_id: String,
-    messages: Vec<Message>,
+    context: Context,
     in_flight: bool,
     cancel: Cancel,
     calls: Vec<PendingCall>,
-    extra: Vec<Message>,
+    extra: Vec<Item>,
     continue_after: Option<Option<String>>,
 }
 
@@ -558,7 +586,7 @@ pub(crate) struct Delegator {
     seq: u64,
     active: Option<Active>,
     queued: VecDeque<Queued>,
-    staged: Vec<Message>,
+    staged: Vec<Item>,
     last_context: Vec<Message>,
 }
 
@@ -590,33 +618,24 @@ fn error_envelope(
     out
 }
 
-fn extract_text(val: &Value, param: &'static str) -> Result<String, Reject> {
-    if let Some(s) = val.as_str() {
-        return Ok(s.to_owned());
-    }
-    let Some(parts) = val.as_array() else {
-        return Err(Reject::bad(
-            "invalid_value",
-            "expected string or text parts",
-            Some(param),
-        ));
+/// Reads string or part content as a message from `role`.
+fn read_content(
+    role: &str,
+    raw: &Value,
+    vision: bool,
+    param: &'static str,
+) -> Result<Item, Reject> {
+    let item = match raw {
+        Value::String(text) => Ok((Message::text(role, text.as_str()), Vec::new())),
+        Value::Array(parts) => items::read_parts(role, parts),
+        _ => Err("expected a string or content parts"),
     };
-    let mut out = String::new();
-    for part in parts {
-        let kind = part["type"].as_str().unwrap_or("");
-        if !matches!(kind, "input_text" | "output_text" | "text") {
-            return Err(Reject::bad(
-                "invalid_value",
-                "expected a text part",
-                Some(param),
-            ));
-        }
-        let text = part["text"].as_str().ok_or_else(|| {
-            Reject::bad("invalid_value", "content part missing `text`", Some(param))
-        })?;
-        out.push_str(text);
+    let refuse = |why| Reject::bad("invalid_value", why, Some(param));
+    let (msg, images) = item.map_err(refuse)?;
+    if !images.is_empty() && !vision {
+        return Err(refuse("this model has no vision tower"));
     }
-    Ok(out)
+    Ok((msg, images))
 }
 
 impl Delegator {
@@ -651,11 +670,38 @@ impl Delegator {
         (self.seq, format!("resp_{}_b{}", self.session_id, self.seq))
     }
 
-    fn start_delegation(&mut self, q: Queued) -> Effects {
+    /// Starts a run on `messages`, then the staged items.
+    fn start(&mut self, delegation_id: Option<String>, messages: Vec<Message>) -> RunSpec {
         let (run_id, response_id) = self.next_ids();
-        let mut messages = q.messages;
-        messages.append(&mut self.staged);
-        let cancel = Cancel::default();
+        let mut context = Context {
+            messages,
+            ..Context::default()
+        };
+        context.add(self.staged.drain(..));
+        let run = RunSpec {
+            run_id,
+            response_id: response_id.clone(),
+            previous_response_id: None,
+            config: self.config.clone(),
+            context: context.hand(),
+            cancel: Cancel::default(),
+        };
+        self.active = Some(Active {
+            delegation_id,
+            run_id,
+            response_id,
+            context,
+            in_flight: true,
+            cancel: run.cancel.clone(),
+            calls: Vec::new(),
+            extra: Vec::new(),
+            continue_after: None,
+        });
+        run
+    }
+
+    fn start_delegation(&mut self, q: Queued) -> Effects {
+        let run = self.start(Some(q.delegation_id.clone()), q.messages);
         let created = json!({
             "type": "session.delegation.created",
             "offset_ms": q.offset_ms,
@@ -663,27 +709,8 @@ impl Delegator {
                 "id": q.delegation_id,
                 "type": "delegation",
                 "target": "responses",
-                "response_id": response_id,
+                "response_id": run.response_id,
             }
-        });
-        let run = RunSpec {
-            run_id,
-            response_id: response_id.clone(),
-            previous_response_id: None,
-            config: self.config.clone(),
-            messages: messages.clone(),
-            cancel: cancel.clone(),
-        };
-        self.active = Some(Active {
-            delegation_id: Some(q.delegation_id),
-            run_id,
-            response_id,
-            messages,
-            in_flight: true,
-            cancel,
-            calls: Vec::new(),
-            extra: Vec::new(),
-            continue_after: None,
         });
         Effects {
             emit: vec![created],
@@ -767,7 +794,7 @@ impl Delegator {
                     tool_calls: (!calls.is_empty()).then_some(calls),
                     ..Message::default()
                 };
-                active.messages.push(msg);
+                active.context.messages.push(msg);
                 if active.calls.is_empty() {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
@@ -791,8 +818,8 @@ impl Delegator {
         out
     }
 
-    /// Handles `response.item.create`.
-    pub fn item_create(&mut self, item: &Value) -> Result<(), Reject> {
+    /// Handles `response.item.create`. `vision` allows images.
+    pub fn item_create(&mut self, item: &Value, vision: bool) -> Result<(), Reject> {
         let Some(obj) = item.as_object() else {
             return Err(Reject::bad(
                 "invalid_value",
@@ -820,7 +847,8 @@ impl Delegator {
                         Some("item.output"),
                     )
                 })?;
-                let output = extract_text(raw_out, "item.output")?;
+                let mut output = read_content("tool", raw_out, vision, "item.output")?;
+                output.0.tool_call_id = Some(call_id.to_owned());
                 let found = self
                     .active
                     .as_mut()
@@ -861,12 +889,11 @@ impl Delegator {
                         Some("item.content"),
                     )
                 })?;
-                let text = extract_text(content, "item.content")?;
                 let role = if role == "developer" { "system" } else { role };
-                let msg = Message::text(role, text);
+                let item = read_content(role, content, vision, "item.content")?;
                 match &mut self.active {
-                    Some(active) => active.extra.push(msg),
-                    None => self.staged.push(msg),
+                    Some(active) => active.extra.push(item),
+                    None => self.staged.push(item),
                 }
                 Ok(())
             }
@@ -912,12 +939,8 @@ impl Delegator {
         }
         let (run_id, response_id) = self.next_ids();
         let active = self.active.as_mut().unwrap();
-        for call in active.calls.drain(..) {
-            let mut msg = Message::text("tool", call.output.unwrap_or_default());
-            msg.tool_call_id = Some(call.call_id);
-            active.messages.push(msg);
-        }
-        active.messages.append(&mut active.extra);
+        let outputs = active.calls.drain(..).filter_map(|c| c.output);
+        active.context.add(outputs.chain(active.extra.drain(..)));
         let prev = std::mem::replace(&mut active.response_id, response_id.clone());
         let cancel = Cancel::default();
         active.run_id = run_id;
@@ -928,7 +951,7 @@ impl Delegator {
             response_id,
             previous_response_id: Some(prev),
             config: self.config.clone(),
-            messages: active.messages.clone(),
+            context: active.context.hand(),
             cancel,
         }))
     }
@@ -941,36 +964,13 @@ impl Delegator {
         if self.active.is_some() {
             return self.continue_active(client_event_id);
         }
-        let mut messages = self.last_context.clone();
-        messages.append(&mut self.staged);
-        if messages.is_empty() {
+        if self.last_context.is_empty() && self.staged.is_empty() {
             return Err(Reject::bad(
                 "invalid_value",
                 "no pending calls or input items",
                 None,
             ));
         }
-        let (run_id, response_id) = self.next_ids();
-        let cancel = Cancel::default();
-        let run = RunSpec {
-            run_id,
-            response_id: response_id.clone(),
-            previous_response_id: None,
-            config: self.config.clone(),
-            messages: messages.clone(),
-            cancel: cancel.clone(),
-        };
-        self.active = Some(Active {
-            delegation_id: None,
-            run_id,
-            response_id,
-            messages,
-            in_flight: true,
-            cancel,
-            calls: Vec::new(),
-            extra: Vec::new(),
-            continue_after: None,
-        });
-        Ok(Some(run))
+        Ok(Some(self.start(None, self.last_context.clone())))
     }
 }

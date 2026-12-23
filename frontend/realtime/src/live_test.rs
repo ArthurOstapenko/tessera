@@ -1,6 +1,7 @@
 use crate::live::{Input, LiveWire, close, create};
 use crate::peer::Peer;
 use crate::playout::{FRAME, Playout, RATE};
+use crate::prefill_test::VisLog;
 use crate::realtime_test::{Answers, Mock, Prompted, done_step, model, prompt};
 use crate::wire::Wire;
 use serde_json::{Value, json};
@@ -112,13 +113,14 @@ pub(crate) fn speak(mic: &LiveWire) {
 pub(crate) fn caller(
     chat: impl FnOnce(ResponseParser) -> Arc<dyn Chat>,
     live: bool,
+    vis: Option<VisLog>,
 ) -> (Model, Receiver<Prompted>) {
     let (stub, (tx, replies)) = (Arc::new(Mock(false)), channel());
     let cfg = r#"{"response_template":{"fields":{"tool_calls":{"open":"<call>","close":"</call>","content":"json"}}}}"#;
     let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
     let mut m = model(stub.clone());
     m.chat = Some(chat(parser));
-    m.generator = Some(Arc::new(Answers(tx, live, None)));
+    m.generator = Some(Arc::new(Answers(tx, live, vis)));
     m.speech = Some(Arc::new(crate::voice_test::Engine::default()));
     m.stream_asr = Some(stub);
     (m, replies)
@@ -128,7 +130,7 @@ pub(crate) fn caller(
 fn live_call() {
     let bare = model(Arc::new(Mock(false)));
     assert_eq!(create(&bare, &post(PATH, &json!({}))).status, 404);
-    let (m, replies) = caller(|parser| Arc::new(Caller(parser)), false);
+    let (m, replies) = caller(|parser| Arc::new(Caller(parser)), false, None);
     let sdp = json!({"type":"webrtc","sdp":"v=0"});
     let other = json!({"session":{"model":"other"},"transport":sdp});
     assert_eq!(create(&m, &post(PATH, &other)).status, 404);

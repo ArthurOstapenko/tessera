@@ -167,6 +167,21 @@ impl Generator for Answers {
     fn generate(&self, prompt: Vec<u32>, _: Params, sink: Sink) -> Result<(), Error> {
         self.0.send((prompt, sink)).map_err(|_| "stopped".into())
     }
+    fn vision_model(&self) -> Option<&'static str> {
+        self.2.as_ref().map(|_| "mock")
+    }
+    fn generate_visual(
+        &self,
+        prompt: Vec<u32>,
+        visual: Option<tessera_engine::VisualPrompt>,
+        params: Params,
+        sink: Sink,
+    ) -> Result<(), Error> {
+        if let Some(log) = &self.2 {
+            log.lock().unwrap().1.extend(visual.map(Arc::new));
+        }
+        self.generate(prompt, params, sink)
+    }
     fn open_live(&self) -> Result<Option<Box<dyn LiveSequence>>, Error> {
         let log = self.2.clone().unwrap_or_default();
         let make = || Box::new(Live(vec![], false, Some(self.0.clone()), vec![], log)) as _;

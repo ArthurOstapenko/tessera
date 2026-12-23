@@ -15,21 +15,27 @@ pub(crate) fn string(v: &Value, field: &str) -> Result<String, &'static str> {
         .ok_or("expected a string")
 }
 
-/// Reads a `conversation.item.create` item, and its image bytes.
-pub(crate) fn parse(item: &Value) -> Result<(Message, Vec<Vec<u8>>), &'static str> {
-    let mut images = Vec::new();
+/// A message, and the bytes of its images in order.
+pub(crate) type Item = (Message, Vec<Vec<u8>>);
+
+/// Reads a `conversation.item.create` item.
+pub(crate) fn parse(item: &Value) -> Result<Item, &'static str> {
     if item["type"] == "function_call_output" {
         let mut msg = Message::text("tool", string(item, "output")?);
         msg.tool_call_id = Some(string(item, "call_id")?);
-        return Ok((msg, images));
+        return Ok((msg, Vec::new()));
     }
     let role = string(item, "role")?;
     if item["type"] != "message" || !matches!(role.as_str(), "system" | "user" | "assistant") {
         return Err("expected a user, assistant or system message");
     }
-    let content = item["content"]
-        .as_array()
-        .ok_or("expected message content")?;
+    let content = item["content"].as_array();
+    read_parts(&role, content.ok_or("expected message content")?)
+}
+
+/// Reads content parts as a message from `role`.
+pub(crate) fn read_parts(role: &str, content: &[Value]) -> Result<Item, &'static str> {
+    let mut images = Vec::new();
     let mut parts = Vec::with_capacity(content.len());
     for part in content {
         match part["type"].as_str() {
@@ -38,8 +44,8 @@ pub(crate) fn parse(item: &Value) -> Result<(Message, Vec<Vec<u8>>), &'static st
                 parts.push(MessagePart::Text { text });
             }
             Some("input_image") => {
-                if role != "user" {
-                    return Err("input_image is only supported in user messages");
+                if !matches!(role, "user" | "tool") {
+                    return Err("input_image needs a user message or a tool output");
                 }
                 if !matches!(part["detail"], Value::Null | Value::String(_)) {
                     return Err("input_image detail must be a string");

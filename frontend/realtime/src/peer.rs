@@ -124,6 +124,7 @@ impl Peer {
             .set_crypto_provider(Arc::new(rind_str0m::default_provider()))
             .clear_codecs()
             .enable_opus(true, false)
+            .set_sctp_max_message_size(crate::MAX_CLIENT_MSG)
             .build(Instant::now());
         // shortcut: IPv4 only, add a second socket for IPv6-only clients.
         let socket =

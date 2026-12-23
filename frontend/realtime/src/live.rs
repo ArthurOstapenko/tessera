@@ -54,7 +54,7 @@ struct Open {
 /// Open sessions by id, for close and slot checks.
 static OPEN: LazyLock<Mutex<HashMap<String, Open>>> = LazyLock::new(Mutex::default);
 
-fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -358,7 +358,10 @@ impl Live {
                 return Ok(false);
             }
             "response.item.create" if self.delegator.is_some() => {
-                if let Err(reject) = self.delegator.as_mut().unwrap().item_create(&event["item"]) {
+                let sees = |b: &Backend| b.generator.vision_model().is_some();
+                let vision = self.backend.as_ref().is_some_and(sees);
+                let delegator = self.delegator.as_mut().unwrap();
+                if let Err(reject) = delegator.item_create(&event["item"], vision) {
                     self.emit_reject(&event, reject);
                 }
                 return Ok(false);
@@ -482,7 +485,7 @@ impl Setup {
                     Action::Item { msg, .. } if msg.role == "system" => {
                         Action::Instruct(msg.content.unwrap_or_default())
                     }
-                    // Delegation renders this history as text only.
+                    // The Live model takes text only. The backend takes images.
                     Action::Item { images, .. } if !images.is_empty() => {
                         return Err(refuse(("expected a text part", "session.input")));
                     }
