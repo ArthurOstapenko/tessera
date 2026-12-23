@@ -38,50 +38,20 @@ const REJOIN: Duration = Duration::from_secs(3600);
 pub struct PeerLink(Box<dyn Transport>);
 
 impl PeerLink {
-    /// Exchanges requested config and local pool, closing the link.
-    pub fn exchange_kv(
-        mut self,
-        mine: Option<(&RankConfig, Option<usize>)>,
-    ) -> Result<Option<usize>, String> {
-        let msg = KvSync {
-            ok: mine.map(|(c, k)| (c.clone(), k)),
-        };
-        let encoded = serde_json::to_vec(&msg).map_err(|e| format!("encoding kv sync: {e}"))?;
+    /// Checks that every rank passed preflight with the same settings.
+    pub fn agree(mut self, mine: Option<&RankConfig>) -> Result<(), String> {
+        let encoded = serde_json::to_vec(&mine).map_err(|e| format!("encoding preflight: {e}"))?;
         let raw = self
             .0
             .exchange(&encoded)
-            .map_err(|e| format!("sync kv exchange: {e}"))?;
-        let mut msgs = Vec::with_capacity(raw.len());
+            .map_err(|e| format!("preflight exchange: {e}"))?;
+        let mut configs = Vec::with_capacity(raw.len());
         for (r, bytes) in raw.iter().enumerate() {
-            let m: KvSync = serde_json::from_slice(bytes)
-                .map_err(|e| format!("rank {r} sent invalid kv sync: {e}"))?;
-            msgs.push(m);
+            let theirs: Option<RankConfig> = serde_json::from_slice(bytes)
+                .map_err(|e| format!("rank {r} sent invalid preflight: {e}"))?;
+            configs.push(theirs.ok_or_else(|| format!("rank {r} failed preflight"))?);
         }
-        if let Some((r, _)) = msgs.iter().enumerate().find(|(_, m)| m.ok.is_none()) {
-            return Err(format!("rank {r} failed preflight"));
-        }
-        let cfgs: Vec<_> = msgs
-            .iter()
-            .filter_map(|m| m.ok.as_ref().map(|(c, _)| c.clone()))
-            .collect();
-        diff_configs(&cfgs)?;
-        let folded = msgs
-            .iter()
-            .filter_map(|m| m.ok.as_ref().and_then(|(c, k)| (*k).or(c.kv_cache_tokens)))
-            .min();
-        let Some((config, _)) = mine else {
-            return Err("preflight failed".into());
-        };
-        if let (Some(req), Some(min_kv)) = (config.kv_cache_tokens, folded)
-            && min_kv < req
-            && min_kv < config.max_model_len
-        {
-            return Err(format!(
-                "clamped kv_cache_tokens ({min_kv}) is below max_model_len ({})",
-                config.max_model_len
-            ));
-        }
-        Ok(folded)
+        diff_configs(&configs)
     }
 }
 
@@ -357,23 +327,11 @@ impl Ranks {
     pub fn detach_prepared(&mut self) -> Ranks {
         Ranks {
             rank: self.rank,
-            rank_set: self.rank_set,
             peers: self.peers.clone(),
             fabric: self.fabric.clone(),
             listener: self.listener.take(),
-            mentat: self.mentat.clone(),
             session: self.session.take(),
             ..Ranks::default()
-        }
-    }
-
-    /// Copies rank layout from `prepared` for dry-run sizing.
-    pub fn copy_topology(&mut self, prepared: &Ranks) {
-        if !prepared.alone() {
-            self.rank = prepared.rank;
-            self.rank_set = prepared.rank_set;
-            self.peers = prepared.peers.clone();
-            self.mentat = prepared.mentat.clone();
         }
     }
 
@@ -789,12 +747,6 @@ impl RankConfig {
             kv_dtype: o.kv_dtype.clone(),
         }
     }
-}
-
-/// Requested config and local clamp exchanged before load.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct KvSync {
-    ok: Option<(RankConfig, Option<usize>)>,
 }
 
 /// Checks that every rank's `RankConfig` fields match.

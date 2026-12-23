@@ -146,13 +146,16 @@ fn sizes_ranks_offline() {
     let at = (&Recipe::default(), &settings);
     let _engine = ranks.open(links, toy(), 16, at).unwrap();
     assert!(guard.sized().weights > 0);
-    // Unequal --parts sizes differently per elected rank after copy_topology.
+    // Unequal --parts size differently per rank.
     let size_part = |rank| {
-        let (mut prep, mut sizing) = (Ranks::default(), Ranks::default());
-        prep.flag("--rank", rank).unwrap();
-        prep.flag("--peers", "127.0.0.1:1,127.0.0.2:1").unwrap();
-        sizing.flag("--parts", "1,3").unwrap();
-        sizing.copy_topology(&prep);
+        let mut sizing = Ranks::default();
+        [
+            ("--rank", rank),
+            ("--peers", "127.0.0.1:1,127.0.0.2:1"),
+            ("--parts", "1,3"),
+        ]
+        .iter()
+        .for_each(|(f, v)| sizing.flag(f, v).unwrap());
         let g = tessera_engine::sizer::sizing();
         let l = joined(&sizing, &settings);
         let _e = sizing.open(l, toy(), 16, at).unwrap();
@@ -306,53 +309,50 @@ fn syncs_memory_checks_config() {
         (e0, e1)
     };
     assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
-    // PeerLink folds clamps, rejects mismatches, and fails on drop.
+    // PeerLink rejects failed peers, mismatches, and dropped links.
     let cfg = crate::ranks::RankConfig::from_options(&base());
-    let run_kv = |m0: Option<(crate::ranks::RankConfig, Option<usize>)>,
-                  m1: Option<(crate::ranks::RankConfig, Option<usize>)>| {
+    let agree = |m0: Option<&crate::ranks::RankConfig>, m1: Option<&crate::ranks::RankConfig>| {
         let [mut p0, mut p1] = pair();
-        let h = std::thread::spawn(move || {
-            p1.meet_peers(&Default::default())
-                .unwrap()
-                .unwrap()
-                .exchange_kv(m1.as_ref().map(|(c, k)| (c, *k)))
-        });
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                p1.meet_peers(&Default::default())
+                    .unwrap()
+                    .unwrap()
+                    .agree(m1)
+            });
+            (
+                p0.meet_peers(&Default::default())
+                    .unwrap()
+                    .unwrap()
+                    .agree(m0),
+                h.join().unwrap(),
+            )
+        })
+    };
+    assert_eq!(agree(Some(&cfg), Some(&cfg)), (Ok(()), Ok(())));
+    for (theirs, want) in [
+        (None, "rank 1"),
         (
-            p0.meet_peers(&Default::default())
-                .unwrap()
-                .unwrap()
-                .exchange_kv(m0.as_ref().map(|(c, k)| (c, *k))),
-            h.join().unwrap(),
-        )
-    };
-    assert_eq!(
-        run_kv(
-            Some((cfg.clone(), None)),
-            Some((cfg.clone(), Some(1966080)))
+            Some(&crate::ranks::RankConfig {
+                kv_cache_tokens: Some(4046848),
+                ..cfg.clone()
+            }),
+            "kv_cache_tokens",
         ),
-        (Ok(Some(1966080)), Ok(Some(1966080)))
-    );
-    let (b0, b1) = run_kv(Some((cfg.clone(), None)), Some((cfg.clone(), Some(65536))));
-    assert!(b0.unwrap_err().contains("max_model_len") && b1.unwrap_err().contains("max_model_len"));
-    let (f0, f1) = run_kv(Some((cfg.clone(), None)), None);
-    assert!(f0.unwrap_err().contains("rank 1") && f1.unwrap_err().contains("rank 1"));
-    let diff = crate::ranks::RankConfig {
-        kv_cache_tokens: Some(4046848),
-        ..cfg.clone()
-    };
-    let (d0, d1) = run_kv(Some((cfg.clone(), None)), Some((diff, Some(2097152))));
-    assert!(
-        d0.unwrap_err().contains("kv_cache_tokens") && d1.unwrap_err().contains("kv_cache_tokens")
-    );
-    let [mut dp0, mut dp1] = pair();
-    let dh = std::thread::spawn(move || drop(dp1.meet_peers(&Default::default()).unwrap()));
-    let de = dp0
+    ] {
+        let (e0, e1) = agree(Some(&cfg), theirs);
+        assert!(e0.unwrap_err().contains(want) && e1.unwrap_err().contains(want));
+    }
+    let [mut p0, mut p1] = pair();
+    let gone = std::thread::spawn(move || drop(p1.meet_peers(&Default::default()).unwrap()));
+    let err = p0
         .meet_peers(&Default::default())
         .unwrap()
         .unwrap()
-        .exchange_kv(Some((&cfg, None)));
-    dh.join().unwrap();
-    assert!(de.unwrap_err().contains("sync kv exchange"));
+        .agree(Some(&cfg))
+        .unwrap_err();
+    gone.join().unwrap();
+    assert!(err.contains("preflight exchange"));
     type Mut = fn(&mut Options);
     for (field, mutate) in [
         ("slots", (|o| o.slots = 16) as Mut),

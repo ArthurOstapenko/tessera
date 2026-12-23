@@ -1,7 +1,6 @@
 use crate::machine::free_bytes;
 use crate::size::{
-    PlanResult, Specs, base_room, check_fit, check_room, finish_preflight, kv_page_rows,
-    plan_clamped, room, start_preflight,
+    PlanResult, Specs, base_room, check_plan, finish_preflight, room, start_preflight,
 };
 use crate::source::Stop;
 use crate::source_test::rank_pair;
@@ -10,22 +9,8 @@ use tessera_serve::ranks::{RankConfig, Ranks};
 
 const G: u64 = 1_000_000_000;
 
-fn sizes(weights: u64, kept: u64) -> Sizes {
-    Sizes {
-        weights,
-        kept,
-        ..Default::default()
-    }
-}
-
 #[test]
-fn checks_room() {
-    let f = 6 << 30;
-    assert!(check_room(f, f).is_ok() && check_fit(f, f, 4 << 30, Some(5 << 30)).is_ok());
-    let e1 = check_room(15_910_108_672, f).unwrap_err().to_string();
-    let e2 = check_fit(f, f, f, Some(5 << 30)).unwrap_err().to_string();
-    assert!(e1.contains("15.91 GB") && check_fit(f, f, f, None).is_ok());
-    assert!(e2.contains("max buffer"));
+fn reads_free_memory() {
     let mut ms = Specs::default();
     (ms.backend, ms.integrated, ms.memory) = ("metal".into(), true, 24 << 30);
     (ms.free, ms.host) = (Some(20 << 30), [32 << 30, 12 << 30]);
@@ -34,45 +19,37 @@ fn checks_room() {
     assert_eq!(free_bytes(&ms), Some(12 << 30));
 }
 
-/// Sized and unsized ranks agree. Failures and mismatches reach both.
+/// Failures and mismatches reach both ranks.
 #[test]
 fn preflight_ranks_agree() {
     let ([mut rk0, mut rk1], _) = rank_pair();
     let cfg = RankConfig {
         slots: 8,
         max_model_len: 131_072,
-        kv_cache_tokens: Some(5_152_768),
+        kv_cache_tokens: Some(4_194_304),
         kv_dtype: None,
     };
     let bad = RankConfig {
         kv_cache_tokens: Some(4_000_000),
         ..cfg.clone()
     };
-    let local = |c: &RankConfig, cap: u64| -> Result<Option<PlanResult>, Stop> {
-        let (kv, len) = (c.kv_cache_tokens, c.max_model_len);
-        let size = |kv: Option<usize>| Ok(sizes(84_790_000_000, kv.unwrap() as u64 * 5_628));
-        let r = plan_clamped(kv, len, cap, 0, false, true, size)?;
-        check_fit(r.need, r.avail, 0, None).map(|()| Some(r))
-    };
-    let one = |rank: &mut Ranks, c: &RankConfig, plan| -> Result<Option<usize>, Stop> {
+    let one = |rank: &mut Ranks, c: &RankConfig, plan| -> Result<(), Stop> {
         let p = Progress::default();
         let met = start_preflight(rank, "flat", &Settings::default(), &p)?;
-        finish_preflight(met, c, plan, &p)
+        finish_preflight(met, c, plan)
     };
     let mut both = |c1: &RankConfig, plan| {
         std::thread::scope(|sc| {
             let other = sc.spawn(|| one(&mut rk1, c1, plan));
-            (one(&mut rk0, &cfg, Ok(None)), other.join().unwrap())
+            (one(&mut rk0, &cfg, Ok(())), other.join().unwrap())
         })
     };
-    let (r0, r1) = both(&cfg, local(&cfg, 113_490_000_000));
-    assert!(r0.unwrap() == Some(5_099_456) && r1.unwrap() == Some(5_099_456));
+    assert!(matches!(both(&cfg, Ok(())), (Ok(()), Ok(()))));
     let failed = Err(Stop::Failed("bad header".into()));
     let kv = "kv_cache_tokens";
     for (c1, plan, w0, w1) in [
-        (&cfg, local(&cfg, 80 * G), "rank 1", "recipe needs"),
         (&cfg, failed, "rank 1", "bad header"),
-        (&bad, local(&bad, 120 * G), kv, kv),
+        (&bad, Ok(()), kv, kv),
     ] {
         let (e0, e1) = both(c1, plan);
         assert!(e0.unwrap_err().to_string().contains(w0), "{w0}");
@@ -81,12 +58,13 @@ fn preflight_ranks_agree() {
 }
 
 #[test]
-fn clamps_kv_budget() {
+fn checks_installed_memory() {
     let mem = 24u64 << 30;
     let sp = |free| Specs {
         backend: "cuda".into(),
         memory: mem,
         free: Some(free),
+        max_buffer: Some(8 * G),
         ..Default::default()
     };
     let db = tessera_engine::device_budget(Device, mem, false).unwrap();
@@ -98,38 +76,34 @@ fn clamps_kv_budget() {
     ] {
         assert_eq!(base_room(&sp(free), memory), want, "{memory:?}");
     }
-    // Weights, other kept bytes, and bytes for each token.
-    let plan = |kv, len, [weights, kept, each]: [u64; 3], cap, elastic| {
-        let size = |kv: Option<usize>| Ok(sizes(weights, kept + kv.unwrap_or(0) as u64 * each));
-        let r = plan_clamped(kv, len, cap, 0, false, elastic, size).unwrap();
-        let fit = check_fit(r.need, r.avail, 0, None);
-        match r.clamped {
-            Some(to) => assert!(to.is_multiple_of(kv_page_rows()) && r.need <= r.avail),
-            None if r.need <= r.avail => {}
-            None => assert!(fit.unwrap_err().to_string().contains("recipe needs")),
-        }
-        r.clamped
+    // Weights, KV, scratch, largest weight and available memory in GB.
+    let check = |[weights, kept, scratch, largest, avail]: [u64; 5], installed| {
+        let sizes = Sizes {
+            weights: weights * G,
+            kept: kept * G,
+            scratch: scratch * G,
+            largest: largest * G,
+            ..Default::default()
+        };
+        let plan = PlanResult {
+            sizes,
+            copy: 0,
+            need: sizes.need(false),
+            avail: avail * G,
+            installed,
+        };
+        check_plan(&plan, &sp(mem)).map_err(|e| e.to_string())
     };
-    let (flat, split) = ([84_790_000_000, 0, 5_628], [70 * G, 25 * G, 2_000]);
-    let (wide, small) = ([100 * G, 0, 100_000], [0, 0, 1_000]);
-    for (kv, len, model, cap, want) in [
-        (5_152_768, 131_072, flat, 113_490_000_000, Some(5_099_456)),
-        (10_000_000, 131_072, split, 114 * G, Some(9_333_184)),
-        (262_144, 131_072, wide, 113_107_200_000, Some(131_072)),
-        (262_144, 131_072, wide, 110 * G, None),
-        (8_192, 4_097, small, 4_160_000, Some(4_160)),
-        (8_192, 4_097, small, 4_150_000, None),
-        (4_100, 4_097, small, 4_160_000, None),
-    ] {
-        assert_eq!(plan(Some(kv), len, model, cap, true), want, "{kv} {cap}");
-    }
-    let fixed = plan(Some(5_152_768), 131_072, flat, 113_490_000_000, false);
-    assert_eq!(fixed, None);
-    let room = base_room(&sp(mem), Device);
-    assert_eq!(plan(None, 4096, [db + 1, 0, 0], room, true), None);
-    let paged = |kv: Option<usize>| Ok(sizes(0, (kv.unwrap() as u64).div_ceil(128) * 128));
-    let step = plan_clamped(Some(1024), 512, 1000, 0, false, true, paged).unwrap();
-    assert!(step.clamped == Some(832) && step.need <= 1000);
+    let full = Some(24 * G);
+    assert_eq!(check([10, 5, 1, 1, 20], full), Ok(None));
+    let tight = check([20, 4, 4, 1, 12], full).unwrap().unwrap();
+    assert!(tight.contains("needs about 28.00 GB and 12.00 GB is available"));
+    let big = check([20, 5, 0, 1, 30], full).unwrap_err();
+    assert!(big.contains("need 25.00 GB but this machine has 24.00 GB"));
+    let wide = check([10, 5, 1, 9, 20], full).unwrap_err();
+    assert!(wide.contains("max buffer"));
+    // Unknown installed memory sets no limit.
+    assert_eq!(check([20, 5, 0, 1, 30], None), Ok(None));
 }
 
 #[test]

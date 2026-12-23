@@ -747,7 +747,7 @@ impl Source {
         }))
     }
 
-    /// Syncs multi-node bounds, clamps KV, and builds serve options.
+    /// Syncs multi-node bounds, checks memory, and builds serve options.
     pub(crate) fn serve_options_ranked(
         mut self,
         flags: &[String],
@@ -782,15 +782,7 @@ impl Source {
             self.options(flags)?
         };
         let do_size = early || first.live();
-        let (agreed, ranks, kept) =
-            crate::size::preflight_ranked(first, ranks, do_size, &self.progress, |r, kv| {
-                let mut o = self.one(head)?;
-                o.ranks.copy_topology(r);
-                if let Some(tokens) = kv {
-                    o.kv_cache_tokens = Some(tokens);
-                }
-                Ok(o)
-            })?;
+        let (ranks, kept) = crate::size::preflight_ranked(first, ranks, do_size, &self.progress)?;
         if let Some((_, _, _, Some(tuned))) = &*self.v2_cache.lock().expect("v2 cache") {
             self.progress
                 .note(&format!("tesserax: {}", tuned_text(*tuned)));
@@ -802,9 +794,6 @@ impl Source {
             Some(o) => o,
             None => self.options(flags)?,
         };
-        if let Some(tokens) = agreed {
-            options.kv_cache_tokens = Some(tokens);
-        }
         options.ranks.adopt_prepared(ranks);
         Ok(options)
     }
