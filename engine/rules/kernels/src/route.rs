@@ -27,6 +27,8 @@ tessera_lower::kernel_base! {
     default {
         standalone: bool = true;
         wide_block: bool = true;
+        // Each lane group lists its own best entries.
+        wide_lists: bool = false;
     }
     concrete {
         // One lane writes each picked entry.
@@ -178,6 +180,8 @@ impl Route {
         let blk = (warps * max_k * 12 + warps * 4).next_multiple_of(8);
         if self.0.port.wide_block {
             blk.max(stream)
+        } else if self.0.port.wide_lists {
+            (warps * (8 * max_k + 4) + 8 * max_k).next_multiple_of(16)
         } else {
             stream
         }
@@ -204,7 +208,7 @@ fn route_emits(k: &Route, form: &dyn Stored) -> bool {
 fn route_load(k: &Route, _: usize) -> Option<Load> {
     let s = &k.0.spec;
     let threads = k.threads();
-    let trips = if k.wide_block() {
+    let trips = if k.wide_block() || (k.wide() && k.0.port.wide_lists) {
         s.width.div_ceil(threads) + s.k
     } else if k.wide() {
         s.k * s.width.div_ceil(threads)

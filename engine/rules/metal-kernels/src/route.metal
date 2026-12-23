@@ -450,53 +450,64 @@ static inline void mr_wide_body(
     float pos_inf = mr_pos_inf();
     ulong base = ulong(row) * width;
 
+    // Each SIMD group lists its own best entries in order.
+    float last_v = pos_inf;
+    uint last_i = 0u;
+    bool lane_bad = false;
     for (uint p = 0u; p < k; p++) {
         float bv = neg_inf;
         uint bi = 0xffffffffu;
-        bool lane_bad = false;
         for (uint idx = tid; idx < width; idx += MR_WIDE_THREADS) {
-            bool used = false;
-            for (uint prev = 0u; prev < p; prev++) {
-                if (sm_pick[prev] == idx) { used = true; break; }
+            float sc = EXT_BF16
+                ? mr_score_at(scores, base + idx, scores_bf16)
+                : scores[base + idx];
+            if (p == 0u && !(sc < pos_inf)) lane_bad = true;
+            float v = sc;
+            if (has_bias != 0u) {
+                v = EXT_BF16
+                    ? mr_add_bias(sc, bias, idx, bias_bf16, add_bf16)
+                    : (sc + mr_bias_at(bias, idx, bias_bf16));
             }
-            if (!used) {
-                float sc = EXT_BF16
-                    ? mr_score_at(scores, base + idx, scores_bf16)
-                    : scores[base + idx];
-                if (p == 0u && !(sc < pos_inf)) lane_bad = true;
-                float v = sc;
-                if (has_bias != 0u) {
-                    v = EXT_BF16
-                        ? mr_add_bias(sc, bias, idx, bias_bf16, add_bf16)
-                        : (sc + mr_bias_at(bias, idx, bias_bf16));
-                }
-                if (v > neg_inf && mr_better(v, idx, bv, bi)) {
-                    bv = v;
-                    bi = idx;
-                }
+            bool open = (p == 0u) || mr_better(last_v, last_i, v, idx);
+            if (open && v > neg_inf && mr_better(v, idx, bv, bi)) {
+                bv = v;
+                bi = idx;
             }
         }
-        bool w_bad = (p == 0u) && simd_any(lane_bad);
         mr_wave_best(bv, bi);
+        last_v = bv;
+        last_i = bi;
         if (lane == 0u) {
-            sm_v[warp] = bv;
-            sm_i[warp] = bi;
-            if (p == 0u) sm_nan[warp] = w_bad ? 1u : 0u;
+            sm_v[warp * ROUTE_MAX_K + p] = bv;
+            sm_i[warp * ROUTE_MAX_K + p] = bi;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (warp == 0u) {
-            float wv = (lane < ROUTE_WIDE_WARPS) ? sm_v[lane] : neg_inf;
-            uint wi = (lane < ROUTE_WIDE_WARPS) ? sm_i[lane] : 0xffffffffu;
-            mr_wave_best(wv, wi);
-            if (lane == 0u) {
-                sm_pick[p] = wi;
-                sm_sc[p] = (wi < width)
-                    ? (EXT_BF16 ? mr_score_at(scores, base + wi, scores_bf16) : scores[base + wi])
-                    : 0.0f;
+    }
+    bool w_bad = simd_any(lane_bad);
+    if (lane == 0u) sm_nan[warp] = w_bad ? 1u : 0u;
+    if (tid < k) {
+        sm_pick[tid] = 0xffffffffu;
+        sm_sc[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The rank is the count of better listed entries.
+    if (lane < k) {
+        float v = sm_v[warp * ROUTE_MAX_K + lane];
+        uint idx = sm_i[warp * ROUTE_MAX_K + lane];
+        uint rank = lane;
+        for (uint w = 0u; w < ROUTE_WIDE_WARPS && rank < k; w++) {
+            if (w == warp) continue;
+            for (uint p = 0u; p < k; p++) {
+                if (!mr_better(sm_v[w * ROUTE_MAX_K + p], sm_i[w * ROUTE_MAX_K + p], v, idx)) break;
+                rank++;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (idx < width && rank < k) {
+            sm_pick[rank] = idx;
+            sm_sc[rank] = EXT_BF16 ? mr_score_at(scores, base + idx, scores_bf16) : scores[base + idx];
+        }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u && route_mode != 0u) {
         bool poison = false;
@@ -546,8 +557,8 @@ static inline void mr_wide_body(
 kernel void metal_route_wide(
     MR_PARAMS,
     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sm_v[ROUTE_WIDE_WARPS], sm_sc[ROUTE_MAX_K];
-    threadgroup uint sm_i[ROUTE_WIDE_WARPS], sm_nan[ROUTE_WIDE_WARPS], sm_pick[ROUTE_MAX_K];
+    threadgroup float sm_v[ROUTE_WIDE_WARPS * ROUTE_MAX_K], sm_sc[ROUTE_MAX_K];
+    threadgroup uint sm_i[ROUTE_WIDE_WARPS * ROUTE_MAX_K], sm_nan[ROUTE_WIDE_WARPS], sm_pick[ROUTE_MAX_K];
     mr_wide_body<false>(
         scores, bias, out_gates, out_ids, route_scale, rows, width, k, first, whole,
         has_bias, bias_bf16, mode_flags, write_ids, tg, tid, sm_v, sm_sc, sm_i, sm_nan, sm_pick);
@@ -556,8 +567,8 @@ kernel void metal_route_wide(
 kernel void metal_route_wide_bf16(
     MR_PARAMS,
     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sm_v[ROUTE_WIDE_WARPS], sm_sc[ROUTE_MAX_K];
-    threadgroup uint sm_i[ROUTE_WIDE_WARPS], sm_nan[ROUTE_WIDE_WARPS], sm_pick[ROUTE_MAX_K];
+    threadgroup float sm_v[ROUTE_WIDE_WARPS * ROUTE_MAX_K], sm_sc[ROUTE_MAX_K];
+    threadgroup uint sm_i[ROUTE_WIDE_WARPS * ROUTE_MAX_K], sm_nan[ROUTE_WIDE_WARPS], sm_pick[ROUTE_MAX_K];
     mr_wide_body<true>(
         scores, bias, out_gates, out_ids, route_scale, rows, width, k, first, whole,
         has_bias, bias_bf16, mode_flags, write_ids, tg, tid, sm_v, sm_sc, sm_i, sm_nan, sm_pick);

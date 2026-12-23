@@ -30,7 +30,7 @@ fn metal_route_budget() {
     let st = &plan.steps[0];
     assert_eq!(
         (st.rule, st.kernel.needs().group_bytes),
-        ("metal_route", 352)
+        ("metal_route", 2336)
     );
-    assert_eq!(st.kernel.load(0).unwrap().trips, 64.0);
+    assert_eq!(st.kernel.load(0).unwrap().trips, 20.0);
 }

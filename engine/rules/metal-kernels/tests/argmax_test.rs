@@ -180,7 +180,7 @@ fn metal_route_parity() {
         return;
     };
     let mut rng = Noise(0x2026_1206);
-    // flags: bit0=bf16, bit1=input bias, bit2=softmax gates.
+    // flags: bit0=bf16, bit1=input bias, bit2=softmax gates, bit3=tied scores.
     let cases: &[(usize, u64, u64, u8, f32, &str)] = &[
         (1, 256, 8, 4, 1.0, "metal_route_wave"),
         (4, 256, 8, 4, 1.0, "metal_route_wave"),
@@ -190,6 +190,9 @@ fn metal_route_parity() {
         (40, 512, 10, 3, 1.0, "metal_route_wave512"),
         (2, 576, 8, 0, 1.0, "metal_route_wide"),
         (2, 576, 8, 3, 2.5, "metal_route_wide_bf16"),
+        (3, 896, 16, 12, 1.0, "metal_route_wide"),
+        (2, 896, 32, 10, 1.0, "metal_route_wide"),
+        (2, 896, 16, 3, 1.0, "metal_route_wide_bf16"),
     ];
     for &(rows, width, top_k, flags, scale, want_entry) in cases {
         let bf16 = (flags & 1) != 0;
@@ -241,12 +244,21 @@ fn metal_route_parity() {
                 *v = v.abs() + 0.05;
             }
         }
+        if (flags & 8) != 0 {
+            for v in &mut s_vals {
+                *v = (*v * 8.0).ceil() / 8.0;
+            }
+        }
         let scores = route_tensor(bf16, vec![rows, w], s_vals);
         let wide_s = Tensor::f32(scores.shape.to_vec(), as_f32(&scores));
         let mut ins = vec![scores];
         let mut f32_ins = vec![wide_s];
         if !matches!(bias, Bias::None) {
-            let b_vals: Vec<f32> = (0..w).map(|_| rng.draw() * 0.5).collect();
+            let tied = (flags & 8) != 0;
+            let mut b_vals: Vec<f32> = (0..w).map(|_| rng.draw() * 0.5).collect();
+            if tied {
+                b_vals = (0..w).map(|i| (i % 5) as f32 / 8.0).collect();
+            }
             let b = route_tensor(bf16, vec![w], b_vals);
             let wide_b = Tensor::f32(b.shape.to_vec(), as_f32(&b));
             ins.push(b);
