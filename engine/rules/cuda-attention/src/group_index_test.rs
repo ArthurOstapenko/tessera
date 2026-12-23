@@ -1,0 +1,107 @@
+use super::group_index::{QT_SMEM, gi_source};
+use tessera_device::{Backend, needs};
+use tessera_gpukit::backend::picked;
+use tessera_interp::Tensor;
+use tessera_lower::form::U32_FORM;
+use tessera_lower::{
+    Arg, Kernel, KernelRef, Launch, Needs, Output, Plan, Shape, Slot, Source, Step,
+};
+use tessera_run::{open, testing::step};
+use tessera_run_device::testing::runs;
+
+#[derive(Debug)]
+struct SelectProbe([usize; 5]);
+
+impl Kernel for SelectProbe {
+    fn name(&self) -> &'static str {
+        "group_select_probe"
+    }
+    fn source(&self) -> Source {
+        gi_source("tessera_group_batch", None)
+    }
+    fn needs(&self) -> Needs {
+        needs(Backend::Cuda, QT_SMEM, 256)
+    }
+    fn launches(&self, s: &Step) -> Vec<Launch> {
+        let ([r, mg, rat, gtk, ctk], p) = (self.0, s.read(0));
+        let mut args = vec![p.clone(); 5];
+        args.extend([s.read(1), s.out(), p]);
+        args.extend([2, 0, r, mg, rat, 16, 128, gtk, ctk, 32, 0, 0, 0, 0, 0].map(Arg::count));
+        let shape = Shape::Grid {
+            across: r,
+            down: 1,
+            threads: 256,
+        };
+        vec![Launch { args, shape }]
+    }
+}
+
+fn ref_select(scores: &[f32], [rows, comp, rat, gtk, ctk]: [usize; 5]) -> Vec<usize> {
+    let ord = |v: f32| {
+        let b = if v.is_nan() { f32::NEG_INFINITY } else { v }.to_bits();
+        b ^ if (b >> 31) != 0 { u32::MAX } else { 1 << 31 }
+    };
+    let (take, mut out) = (gtk - 1, vec![u32::MAX as usize; rows * ctk]);
+    for (row, dst) in scores.chunks_exact(comp).zip(out.chunks_exact_mut(ctk)) {
+        let mut ords: Vec<u32> = row.iter().map(|&v| ord(v)).collect();
+        let (_, &mut thr, _) = ords.select_nth_unstable_by(take - 1, |a, b| b.cmp(a));
+        let gt = row.iter().enumerate().filter(|&(_, &v)| ord(v) > thr);
+        let eq = row.iter().enumerate().filter(|&(_, &v)| ord(v) == thr);
+        let picks = gt.chain(eq).map(|p| p.0).take(take).chain([comp]);
+        for (i, g) in picks.enumerate() {
+            for sub in 0..rat.min(ctk.saturating_sub(i * rat)) {
+                dst[i * rat + sub] = g * rat + sub;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn radix_select_parity() {
+    let Some(set) = (picked() == Some(Backend::Cuda))
+        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
+        .flatten()
+    else {
+        return;
+    };
+    let (rows, rat, gtk, ctk) = (64usize, 4usize, 512usize, 2048usize);
+    let (mul, add) = (6364136223846793005u64, 1442695040888963407u64);
+    for comp in [513usize, 700, 1025, 1500, 4096] {
+        let dims = [rows, comp, rat, gtk, ctk];
+        let (mut s_pos, s_sc) = (Slot::floats(0, rows), Slot::floats(1, rows * comp));
+        let mut s_out = Slot::floats(2, rows * ctk);
+        (s_pos.form, s_out.form, s_out.dims) = (U32_FORM, U32_FORM, 2);
+        s_out.shape = [rows as u32, ctk as u32, 0, 0];
+        let (mut plan, k) = (Plan::default(), KernelRef::new(SelectProbe(dims)));
+        (plan.id, plan.batch_rows) = (Plan::fresh(), Some(rows as u64));
+        plan.buffers = vec![s_pos.bytes(), s_sc.bytes(), s_out.bytes()];
+        plan.steps = vec![step(k, vec![s_pos, s_sc], s_out)];
+        plan.inputs = vec![s_pos, s_sc];
+        plan.outputs = vec![Output {
+            slot: s_out,
+            shape: vec![rows, ctk],
+        }];
+        let mut runner = open(plan, &set).unwrap();
+        let pos = Tensor::u32(vec![rows], vec![(comp * rat) as u32; rows]);
+        for (kind, name) in [(0u64, "random"), (1, "clustered"), (2, "tied")] {
+            let mut s = 0x517C_C1B7_2722_0A95u64 ^ ((comp as u64) << 8) ^ kind;
+            let scores: Vec<f32> = (0..rows * comp)
+                .map(|_| {
+                    s = s.wrapping_mul(mul).wrapping_add(add);
+                    match kind {
+                        0 => ((s >> 40) as f32) / 16_777_216.0 - 0.5,
+                        1 => 1.0 + (s % 4096) as f32 / 8_388_608.0,
+                        _ => ((s % 5) as f32) * 0.25,
+                    }
+                })
+                .collect();
+            let want = ref_select(&scores, dims);
+            let sc = Tensor::f32(vec![rows * comp], scores);
+            for iter in 0..200usize {
+                let out = runner.run(&[pos.view(), sc.view()]).unwrap();
+                assert_eq!(out[0].indices().unwrap(), want, "{comp} {name} #{iter}");
+            }
+        }
+    }
+}

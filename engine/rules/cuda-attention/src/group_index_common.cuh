@@ -583,6 +583,7 @@ static __device__ __forceinline__ void gi_radix_select(
             if (lane >= o) wsum += v;
         }
         if (lane == 31u) sm.s_scan[warp] = wsum;
+        u32 rem = sm.s_rem;
         prim::block_sync();
         u32 wb = 0u;
 #pragma unroll
@@ -591,7 +592,6 @@ static __device__ __forceinline__ void gi_radix_select(
         }
         u32 incl = wb + wsum;
         u32 excl = incl - c;
-        u32 rem = sm.s_rem;
         if (rem == 0u ? (tid == 0u) : (excl < rem && rem <= incl)) {
             sm.s_prefix = pref | ((255u - tid) << shift);
             sm.s_rem = (rem == 0u) ? 0u : (rem - excl);

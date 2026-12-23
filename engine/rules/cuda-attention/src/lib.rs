@@ -7,6 +7,8 @@ mod b8_test;
 mod flash_mma;
 mod flash_mma512;
 mod group_index;
+#[cfg(test)]
+mod group_index_test;
 mod group_tree;
 mod indexer;
 mod indexer_topk;

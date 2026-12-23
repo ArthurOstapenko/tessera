@@ -249,6 +249,7 @@ TESSERA_FN void rq_radix_pass(const float* sc, u32 complete, u32 shift, u32 mask
         if (lane + off < 32u) wsum += up;
     }
     if (lane == 0u) scan[warp] = wsum;
+    u32 rem_val = rem;
     prim::block_sync();
 
     u32 above_warp = 0u;
@@ -258,12 +259,12 @@ TESSERA_FN void rq_radix_pass(const float* sc, u32 complete, u32 shift, u32 mask
     u32 grp_lo = grp_hi - my_sum;
     if (first && tid == 0u) {
         total_fin = grp_hi;
-        if (grp_hi < rem || rem == 0u) {
+        if (grp_hi < rem_val || rem_val == 0u) {
             prefix = 0u;
         }
     }
-    if (rem > 0u && grp_lo < rem && rem <= grp_hi) {
-        u32 r = rem - grp_lo;
+    if (rem_val > 0u && grp_lo < rem_val && rem_val <= grp_hi) {
+        u32 r = rem_val - grp_lo;
         for (int sub = int(per_t) - 1; sub >= 0; sub--) {
             u32 b = b_start + u32(sub);
             u32 c = hist[b];
