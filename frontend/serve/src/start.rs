@@ -938,7 +938,7 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
         settings.asks = Some(tessera_engine::Asks::default());
     }
     settings.names = options.names.clone().or(settings.names);
-    settings.weight_streaming |= options.allow_weight_streaming;
+    tessera_frontend_settings::apply_streaming(&mut settings, options.allow_weight_streaming);
     settings.weight_staging |= options.stage_weights;
     tessera_frontend_settings::apply_reads(&mut settings, options.reads, options.read_threads);
     if options.attic && settings.attic.is_none() {

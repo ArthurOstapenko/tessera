@@ -4,9 +4,22 @@ use super::Runner;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::{Dialect, Plan};
-use tessera_run::{Error, kernels};
+use tessera_run::{Error, Sum, kernels};
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
+    /// Rereads changed files before a launch, pausing `sum` if needed.
+    pub(crate) fn reread_with(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        let found = self.reload_with(sum)?;
+        for reload in &found {
+            kernels::log_reload(reload, &self.entries, &self.attrs);
+        }
+        self.missed.extend(found);
+        Ok(())
+    }
+
     /// Gives each step its file's kernel, else the plan's.
     pub(super) fn apply(&mut self) {
         self.waits.clone_from(&self.planned_waits);

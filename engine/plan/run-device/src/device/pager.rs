@@ -4,6 +4,7 @@ use super::Runner;
 use crate::paged::{self, Pager};
 use std::borrow::Cow;
 use std::ops::Range;
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
@@ -272,8 +273,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let open_limit = budget.saturating_sub(open_reserve);
         let (staged, pager_min) = self.validated_stage(plan, open_limit);
         let split = self.base.held.split_var_weights(staged.as_ref(), false);
-        let pager = self.pager.as_ref();
-        let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
+        let sized = |w, p| self.paged_bytes(w, p);
         let reused = self.base.held.reuse_weights(split.as_ref(), sized);
         let expanded = self.base.held.plan_bytes(reused.as_ref(), sized);
         let drop_saves = self.base.held.scratch_reclaimable(reused.as_ref());
@@ -296,9 +296,22 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let pager_min = pager.fixed_vram_bytes();
             return (Cow::Owned(pager.rewrite_layout(plan)), pager_min);
         }
+        if let Some(shelf) = &self.shelf {
+            return (Cow::Owned(shelf.rewrite_layout(plan)), 0);
+        }
         let raw: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
-        if !self.base.streams || self.ctx.unified() || raw <= limit {
+        if !self.base.streams || raw <= limit {
             return (Cow::Borrowed(plan), self.base.beside);
+        }
+        if self.ctx.unified() && D::BACKEND != Backend::Metal {
+            return (Cow::Borrowed(plan), self.base.beside);
+        }
+        if self.ctx.unified() {
+            let layout = Layout::build(plan);
+            return match layout {
+                Some(layout) => (Cow::Owned(layout.rewrite(plan)), 0),
+                None => (Cow::Borrowed(plan), self.base.beside),
+            };
         }
         let Some(layout) = Layout::build(plan) else {
             return (Cow::Borrowed(plan), self.base.beside);

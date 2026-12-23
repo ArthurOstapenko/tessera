@@ -468,8 +468,11 @@ pub(crate) fn filed<R: Run + ?Sized>(
     r: &mut R,
     weight: u32,
     form: &dyn tessera_lower::form::Load,
-    file: &dyn tessera_lower::Filed,
+    file: &std::sync::Arc<dyn tessera_lower::Filed>,
 ) -> Result<bool, Error> {
+    if r.page_weight(weight, file)? {
+        return Ok(true);
+    }
     if form.checks_bytes() {
         return Ok(false);
     }
@@ -503,4 +506,23 @@ pub(crate) fn filed<R: Run + ?Sized>(
         r.held_mut().upload(l.slot, &bytes[..len])?;
     }
     Ok(true)
+}
+
+/// This rank's part of weight `weight`, if it is split.
+pub(crate) fn shared<'a>(
+    plan: &tessera_lower::Plan,
+    weight: u32,
+    data: tessera_mem::View<'a>,
+) -> Result<tessera_mem::View<'a>, Error> {
+    let Some(l) = plan.weights.iter().find(|l| l.weight == weight) else {
+        return Ok(data);
+    };
+    let Some(s) = l.share.filter(|_| data.len() != l.slot.len) else {
+        return Ok(data);
+    };
+    let view = match s.outer_axis {
+        Some([f, c, _]) => data.slice(0, f, c),
+        None => data,
+    };
+    Ok(view.slice(s.axis as usize, s.first, s.count))
 }

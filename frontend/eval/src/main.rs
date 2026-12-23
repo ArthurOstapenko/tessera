@@ -265,7 +265,7 @@ fn reference(dir: &Path) -> Result<(Vec<u32>, Vec<u32>), Failure> {
 fn evaluate(args: &Args) -> Result<Report, Failure> {
     let slots = args.m.iter().copied().max().unwrap_or(1) as u64;
     let mut settings = tessera_frontend_settings::read();
-    settings.weight_streaming |= args.allow_weight_streaming;
+    tessera_frontend_settings::apply_streaming(&mut settings, args.allow_weight_streaming);
     let rules = match &settings.names {
         Some(path) => tessera_bundle::names::rules(&std::fs::read_to_string(path)?)?,
         None => Vec::new(),

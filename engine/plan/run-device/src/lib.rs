@@ -19,9 +19,9 @@ mod rank;
 mod router_lane_test;
 #[cfg(test)]
 mod runtime_test;
-mod tap_stage;
 #[cfg(test)]
-mod tap_stage_test;
+mod shelf_test;
+mod tap_stage;
 pub mod testing;
 #[cfg(test)]
 mod tiny_test;

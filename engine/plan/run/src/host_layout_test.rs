@@ -1,11 +1,15 @@
-use super::host_layout;
-use crate::tiny_test::kept_info;
+use crate::host_layout::host_layout;
 use tessera_lower::{KeptInfo, Plan, Slot};
 
 fn plan() -> Plan {
     let info = KeptInfo {
+        slots: 1,
+        context: 2,
+        width: 1,
+        page_rows: 1,
+        interleaved: false,
+        sparse: false,
         replicated: true,
-        ..kept_info(1, 2, 1, 1)
     };
     Plan {
         kept: vec![(0, Slot::floats(0, 1))],

@@ -44,6 +44,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 return Ok(());
             }
         }
+        let shelf = self.shelf.as_ref();
+        if shelf.is_some_and(|s| s.slot_bytes(weight, None).is_some()) {
+            let form = "packed bytes for a paged expert file";
+            return Err(Error::WeightSize { weight, form });
+        }
         if is_var_weight(slot.form.name()) && slot.start() == 0 {
             let res = (|| -> Result<(), Error> {
                 let need = bytes.len().max(4);
@@ -369,6 +374,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.base.shared_bus |= sum.as_deref().is_some_and(|s| s.shares_bus());
         if !pending
             && self.pager.is_none()
+            && self.shelf.is_none()
             && plan.id != 0
             && self.plans.get(&plan.id).is_some_and(|c| {
                 c.bound_gen == Some(self.base.held.generation()) && c.beside == self.base.beside
@@ -450,6 +456,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let had_pager = self.pager.is_some();
         let staged =
             super::pager::prepare(&mut self.pager, self.ctx, plan, &self.base, page_reserve)?;
+        let had_shelf = self.shelf.is_some();
+        let staged = tessera_run::shelf::prepare(
+            &mut self.shelf,
+            self.ctx,
+            staged,
+            &self.base,
+            page_reserve,
+        )?;
         if let Some(p) = &self.pager {
             self.base.beside = p.vram_bytes();
         }
@@ -458,10 +472,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 this.pager = None;
                 this.base.beside = prev_beside;
             }
+            if !had_shelf {
+                this.shelf = None;
+            }
         };
         let split = self.base.held.split_var_weights(staged.as_ref(), false);
-        let pager = self.pager.as_ref();
-        let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
+        let sized = |w, p| self.paged_bytes(w, p);
         let reused = self.base.held.reuse_weights(split.as_ref(), sized);
         let unmodified = matches!(staged, Cow::Borrowed(_))
             && matches!(split, Cow::Borrowed(_))
@@ -473,10 +489,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .pager
             .as_ref()
             .map_or(self.base.beside, |p| p.vram_bytes());
-        let pager_min = self
-            .pager
-            .as_ref()
-            .map_or(self.base.beside, |p| p.fixed_vram_bytes());
+        // Slots shrink to fit.
+        let pager_min = match (&self.pager, &self.shelf) {
+            (Some(p), _) => p.fixed_vram_bytes(),
+            (None, Some(_)) => 0,
+            (None, None) => self.base.beside,
+        };
         let pre_of = |this: &Self, exp: u64| {
             if this.tap_stage.alloc_bytes() > 0 {
                 this.base.held.total().max(exp)
@@ -572,7 +590,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             drop_new_pager(self);
             return Err(e);
         }
-        let extra = match super::pager::fit(&mut self.pager, self.ctx, pre, budget) {
+        let paged = super::pager::fit(&mut self.pager, self.ctx, pre, budget)
+            .and_then(|bytes| Ok(bytes + self.fit_shelf(pre, budget)?));
+        let extra = match paged {
             Ok(v) => v,
             Err(e) => {
                 drop_new_pager(self);
@@ -645,8 +665,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.dirty = true;
         let before = self.retired.len();
         let mut bind_once = |this: &mut Self, sum: &mut Option<&mut (dyn Sum + 'static)>| {
-            let pager = this.pager.as_ref();
-            let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
+            let (pager, shelf) = (this.pager.as_ref(), this.shelf.as_ref());
+            let sized = |w, p| {
+                (pager.and_then(|g| g.slot_bytes(w, p)))
+                    .or_else(|| shelf.and_then(|s| s.slot_bytes(w, p)))
+            };
             let fence = &this.fence;
             this.base
                 .held

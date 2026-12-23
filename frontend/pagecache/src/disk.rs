@@ -421,4 +421,9 @@ impl Filed for Span {
     fn read(&self, into: &mut [u8], reads: Reads) -> io::Result<()> {
         self.disk.read(self.at, into, reads)
     }
+
+    fn read_at(&self, at: usize, into: &mut [u8], reads: Reads) -> io::Result<()> {
+        assert!(at + into.len() <= self.bytes, "read past a tensor");
+        self.disk.read_one(self.at + at as u64, into, reads)
+    }
 }

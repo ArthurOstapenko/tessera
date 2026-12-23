@@ -13,7 +13,7 @@ use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
-use tessera_lower::{Dialect, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
+use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
 use tessera_run::{
     Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
@@ -40,6 +40,7 @@ mod replan;
 #[cfg(test)]
 pub(crate) mod replay_test;
 mod sample;
+mod shelf;
 pub(crate) mod split_ar;
 mod timing;
 
@@ -112,6 +113,8 @@ pub(crate) struct Runner<D: Device> {
     spills: HashSet<String>,
     /// Hot-cold expert weight pager, opened on VRAM overflow.
     pub(crate) pager: Option<Pager<D>>,
+    /// Expert slots filled from files on shared memory.
+    pub(crate) shelf: Option<tessera_run::shelf::Shelf<D>>,
     /// Cached GPU-repacked MXFP4 weight buffers.
     pub(crate) mx4_kn: crate::mx4_kn::Mx4KnCache<D>,
     /// Pinned host staging and `TIER_HOST` KV pool.
@@ -215,6 +218,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             log_attrs: settings.profile.is_some() || settings.kernels.is_some(),
             spills: HashSet::new(),
             pager: None,
+            shelf: None,
             mx4_kn: crate::mx4_kn::Mx4KnCache::default(),
             kv: KvMem::default(),
             snaps: crate::kv::StateSnaps::default(),
@@ -392,7 +396,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Launches every step, as a recorded graph when eligible.
-    pub(crate) fn run(
+    pub(crate) fn run_span(
         &mut self,
         steps: Range<usize>,
         timed: bool,
@@ -523,19 +527,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.maintain_pager(maintain, &steps, sums)?;
         Ok((secs, None))
-    }
-
-    /// Rereads changed files before a launch, pausing `sum` if needed.
-    pub(crate) fn reread_with(
-        &mut self,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<(), Error> {
-        let found = self.reload_with(sum)?;
-        for reload in &found {
-            kernels::log_reload(reload, &self.entries, &self.attrs);
-        }
-        self.missed.extend(found);
-        Ok(())
     }
 
     /// Every launch of `steps`, in order.
@@ -851,6 +842,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.verify_draws(s, v, r)
     }
 
+    fn make_room(&mut self, bytes: u64) -> Result<(), Error> {
+        self.shrink_shelf(bytes)
+    }
+    fn page_weight(&mut self, weight: u32, file: &Arc<dyn Filed>) -> Result<bool, Error> {
+        self.shelve(weight, file)
+    }
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
         self.upload_weight_impl(weight, slot, bytes, None)
     }

@@ -584,6 +584,19 @@ pub fn apply_reads(settings: &mut Settings, reads: Option<Reads>, threads: Optio
     }
 }
 
+/// Applies the weight streaming flag from a command line.
+pub fn apply_streaming(settings: &mut Settings, on: bool) {
+    settings.weight_streaming |= on;
+    let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
+    current.get_or_insert_with(|| parse(&[])).weight_streaming |= on;
+}
+
+/// Whether experts may stay in their files on this backend.
+pub fn pages_experts() -> bool {
+    let current = CURRENT.read().unwrap_or_else(|e| e.into_inner());
+    (current.as_ref()).is_some_and(|s| s.weight_streaming && s.backend == Pick::Gpu(Backend::Metal))
+}
+
 /// Applies CLI `--no-p2p` and `--p2p-seed` overrides.
 pub fn apply_p2p(no_p2p: bool, p2p_seed: bool) {
     if !no_p2p && !p2p_seed {

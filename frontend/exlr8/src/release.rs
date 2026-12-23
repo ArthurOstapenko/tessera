@@ -386,13 +386,13 @@ impl Release {
     }
 
     /// Quarter-bit trellis width (`4*k`) for one layer's expert projection.
-    fn expert_width(&self, layer: usize, shared: bool, proj: experts::Proj) -> u32 {
+    pub(crate) fn expert_width(&self, layer: usize, shared: bool, proj: experts::Proj) -> u32 {
         let fallback = self.width * 4;
         self.experts_widths().get(layer, shared, proj, fallback)
     }
 
     /// Each routed expert's quarter-bit width, where a projection mixes them.
-    fn expert_mix(&self, layer: usize, proj: experts::Proj) -> Option<&[u32]> {
+    pub(crate) fn expert_mix(&self, layer: usize, proj: experts::Proj) -> Option<&[u32]> {
         self.experts_widths().mixed(layer, proj)
     }
 
@@ -405,7 +405,7 @@ impl Release {
         }
     }
 
-    fn probe_widths(&self, layer: usize) -> (u32, u32) {
+    pub(crate) fn probe_widths(&self, layer: usize) -> (u32, u32) {
         let p = self.expert_projs(layer)[0];
         (
             self.expert_width(layer, false, p),
@@ -482,7 +482,7 @@ impl Release {
     }
 
     /// Verifies unmodified base expert checksums when overlay targets them.
-    fn check_expert(
+    pub(crate) fn check_expert(
         &self,
         layer: usize,
         shared: bool,
@@ -593,7 +593,7 @@ impl Release {
         }
     }
 
-    fn with<T>(
+    pub(crate) fn with<T>(
         &self,
         file: &str,
         read: impl FnOnce(&File) -> Result<T, Error>,
@@ -716,7 +716,7 @@ impl Release {
 
 impl Release {
     /// Routed expert. Uncoded shared experts stay in `dense/`.
-    fn expert<'a>(&self, name: &'a str) -> Option<(usize, &'a str)> {
+    pub(crate) fn expert<'a>(&self, name: &'a str) -> Option<(usize, &'a str)> {
         let (layer, local) = experts::split(name, self.expert_prefix()?)?;
         let coded = !local.starts_with("shared_experts.")
             || self
@@ -900,6 +900,9 @@ impl Offer for Release {
 
     fn slices(&self) -> Vec<Slice> {
         self.scan().0
+    }
+    fn filed(&self, name: &str) -> Option<std::sync::Arc<dyn tessera_engine::Filed>> {
+        self.expert_file(name)
     }
 
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {

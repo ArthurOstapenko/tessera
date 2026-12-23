@@ -12,6 +12,7 @@ mod overlay_test;
 mod pack;
 #[cfg(test)]
 mod pack_test;
+mod paged;
 mod release;
 #[cfg(test)]
 mod release_test;

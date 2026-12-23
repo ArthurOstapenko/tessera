@@ -26,6 +26,11 @@ pub trait Filed: Send + Sync {
     fn bytes(&self) -> usize;
     /// Fills `into`, which is `bytes()` long.
     fn read(&self, into: &mut [u8], reads: Reads) -> std::io::Result<()>;
+    /// Fills `into` from byte `at` on the calling thread.
+    fn read_at(&self, at: usize, into: &mut [u8], reads: Reads) -> std::io::Result<()> {
+        let _ = (at, into, reads);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 impl<T> Weight<T> {

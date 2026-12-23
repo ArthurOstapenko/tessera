@@ -4479,6 +4479,7 @@ dependencies = [
  "tessera-profile",
  "tessera-registry",
  "tessera-sim",
+ "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
  "thiserror",

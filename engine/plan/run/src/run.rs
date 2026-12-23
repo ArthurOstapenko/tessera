@@ -562,6 +562,10 @@ pub trait Run {
     fn check_memory_pressure(&mut self, _p: usize, _s: usize) -> Result<CacheTrim, Error> {
         Ok(CacheTrim::None)
     }
+    /// Shrinks caches so a host pool of `bytes` fits.
+    fn make_room(&mut self, _bytes: u64) -> Result<(), Error> {
+        Ok(())
+    }
     /// Charges host-pool bytes against the budget on unified memory.
     fn set_host_pool(&mut self, bytes: u64) -> Result<(), Error> {
         let p = self.platform();
@@ -571,6 +575,7 @@ pub trait Run {
             0
         };
         let attic = self.attic_bytes();
+        self.make_room(charge)?;
         self.base_mut().set_host_pool_net(charge, attic)
     }
     /// Marks weights loaded so sizing clears the load copy.
@@ -734,17 +739,11 @@ pub trait Run {
     fn precision(&self) -> Precision;
     /// This rank's part of weight `weight`, if it is split.
     fn share<'a>(&self, weight: u32, data: View<'a>) -> Result<View<'a>, Error> {
-        let Some(l) = self.plan().weights.iter().find(|l| l.weight == weight) else {
-            return Ok(data);
-        };
-        let Some(s) = l.share.filter(|_| data.len() != l.slot.len) else {
-            return Ok(data);
-        };
-        let view = match s.outer_axis {
-            Some([f, c, _]) => data.slice(0, f, c),
-            None => data,
-        };
-        Ok(view.slice(s.axis as usize, s.first, s.count))
+        crate::slice::shared(self.plan(), weight, data)
+    }
+    /// Keeps `weight` in its file. False when it must load.
+    fn page_weight(&mut self, _: u32, _: &Arc<dyn tessera_lower::Filed>) -> Result<bool, Error> {
+        Ok(false)
     }
     /// Uploads packed bytes for `weight` into `slot`.
     fn upload_weight(&mut self, _weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
@@ -770,7 +769,7 @@ pub trait Run {
             Weight::Floats(t) => return self.load(weight, t.view()),
             Weight::Packed(form, bytes) => (form, bytes),
             Weight::Filed(form, file) => {
-                if !has_extra && filed(self, weight, *form, file.as_ref())? {
+                if !has_extra && filed(self, weight, *form, file)? {
                     return Ok(());
                 }
                 let reads = self.base().reads;

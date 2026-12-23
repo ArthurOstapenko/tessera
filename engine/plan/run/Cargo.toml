@@ -24,6 +24,7 @@ tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-profile = { workspace = true }
 tessera-registry = { workspace = true }
+tessera-steps = { workspace = true }
 thiserror = "2"
 
 [dev-dependencies]
