@@ -363,10 +363,10 @@ fn stacked_wo_graph(b: u64, n: u64, k: u64, dt: DType, wo_b: Option<(u64, bool)>
 }
 
 #[rustfmt::skip]
-fn da_stacked_wo_graph(with_rope: bool, wo_b: Option<u64>, leak_o: bool) -> Graph {
+fn da_stacked_wo_graph(with_rope: bool, wo_b: Option<u64>, leak_o: bool, n: u64) -> Graph {
     let mut g = ds41_pipe_graph_opt(PipeCfg(1, 256, 64, 512, 32, 128, 32, 2, 64, 0), with_rope);
     let o = g.entries[0].outputs[0].node;
-    let (y, _) = attach_stacked_wo(&mut g, o, [8, 128, 4096], DType::F32, wo_b.map(|nb| (nb, false)));
+    let (y, _) = attach_stacked_wo(&mut g, o, [8, n, 4096], DType::F32, wo_b.map(|nb| (nb, false)));
     g.entries[0].outputs[0].node = y;
     if leak_o { g.entries[0].outputs.push(Output { role: Role::Logits, node: o }); }
     g
@@ -648,8 +648,9 @@ fn da_stacked_xmx8_parity() {
     let set_k = |d: &mut Device, p, kvs: &[&str]| {
         kvs.iter().for_each(|kv| d.knobs.parse(&format!("{p}:{kv}")).unwrap());
     };
-    let (g_plain, g2) = (da_stacked_wo_graph(false, Some(128), false), da_stacked_wo_graph(true, None, false));
-    let (g3, g_leak) = (da_stacked_wo_graph(true, Some(128), false), da_stacked_wo_graph(true, Some(128), true));
+    let (g_plain, g2) = (da_stacked_wo_graph(false, Some(128), false, 128), da_stacked_wo_graph(true, None, false, 128));
+    let (g3, g_leak) = (da_stacked_wo_graph(true, Some(128), false, 128), da_stacked_wo_graph(true, Some(128), true, 128));
+    let g256 = da_stacked_wo_graph(true, Some(128), false, 256);
     let has = |p: &Plan, e: &str| p.steps.iter().any(|s| s.kernel.source().entry() == e);
     let lo = |g: &Graph, r, d: &Device| lower(g, 0, &sz(r), d).unwrap();
     let mk_p = |f| Pins::all(named(f).unwrap()).kept(NVFP4_FORM).activations(BF16_FORM).outputs(BF16_FORM);
@@ -665,11 +666,12 @@ fn da_stacked_xmx8_parity() {
                 assert!(has(&p3, da_e) && has(&p3, &format!("{pref}tc128_xmx8_prep")));
                 assert!(p3.steps.iter().all(|s| s.kernel.name() != "cuda_mm_mxfp8_prep"));
                 assert!(has(&pp, da_e) && has(&pp, &format!("{pref}tc128_xmx8_prep")));
+                let e256 = if fname == "mxfp8p" { "ds41_stacked_mx8p_tc256_xmx8_prep" } else { "ds41_stacked_mx8_tc128_xmx8_prep" };
+                let mut d130 = d.clone(); set_k(&mut d130, "cuda_mm_mxfp8_prefill", &["inline_max_n=0"]);
+                assert!(has(&lo(&g256, 195, &d), e256) && has(&lo(&g256, 130, &d130), e256));
                 if arch == "sm_121" {
                     let (mut no_x, mut no_p, mut no_r) = (d.clone(), d.clone(), d.clone());
-                    set_k(&mut no_x, sm, &["x_mx8=0"]);
-                    set_k(&mut no_p, sm, &["prep=0"]);
-                    set_k(&mut no_r, da, &["fuse_rope=0"]);
+                    set_k(&mut no_x, sm, &["x_mx8=0"]); set_k(&mut no_p, sm, &["prep=0"]); set_k(&mut no_r, da, &["fuse_rope=0"]);
                     let px = lo(&g3, 195, &no_x);
                     assert!(!has(&px, da_e) && has(&px, &format!("{pref}tc128_prep")));
                     let np = lo(&g3, 195, &no_p);
@@ -684,33 +686,36 @@ fn da_stacked_xmx8_parity() {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 92 * 1024 { return; }
         let mut rng = Noise(0xF750_1214);
         let (norm, sinks) = (fill_bf16(vec![512], &mut rng, 0.5), fill_bf16(vec![64], &mut rng, 0.25));
-        let ins = pipe_step_rope([64, 512, 32, 128], (&norm, &sinks), (vec![0; 195], (0..195).collect()), &mut rng);
-        let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let ins195 = pipe_step_rope([64, 512, 32, 128], (&norm, &sinks), (vec![0; 195], (0..195).collect()), &mut rng);
+        let ins130 = pipe_step_rope([64, 512, 32, 128], (&norm, &sinks), (vec![0; 130], (0..130).collect()), &mut rng);
+        let (vs195, vs130): (Vec<_>, Vec<_>) = (ins195.iter().map(Tensor::view).collect(), ins130.iter().map(Tensor::view).collect());
         for fname in ["mxfp8p", "mxfp8"] {
             let (wf, pins) = (named(fname).unwrap(), mk_p(fname));
-            let (_, wa) = pack_wt(wf, vec![1024, 4096], &mut rng);
-            let (_, wb) = pack_wt(wf, vec![128, 1024], &mut rng);
-            for (gr, has_wb) in [(&g2, false), (&g3, true)] {
+            let ((_, wa), (_, wb)) = (pack_wt(wf, vec![1024, 4096], &mut rng), pack_wt(wf, vec![128, 1024], &mut rng));
+            let ((_, wa2), (_, wb2)) = (pack_wt(wf, vec![2048, 4096], &mut rng), pack_wt(wf, vec![128, 2048], &mut rng));
+            for (gr, has_wb, w_a, w_b, n256, r, vs) in [(&g2, false, &wa, &wb, false, 195u64, &vs195), (&g3, true, &wa, &wb, false, 195, &vs195), (&g256, true, &wa2, &wb2, true, 130, &vs130)] {
                 let eval = |hg: u32, xm: u32, pr: u32| {
                     let mut dev = base_dev.clone().pinned(pins.clone()).with_compute(Compute::Bf16);
                     set_k(&mut dev, da, &["splits=1", &format!("hg64={hg}"), "fuse_rope=1"]);
                     set_k(&mut dev, sm, &[&format!("x_mx8={xm}"), &format!("prep={pr}")]);
-                    let plan = lo(gr, 195, &dev);
+                    if n256 { set_k(&mut dev, "cuda_mm_mxfp8_prefill", &["inline_max_n=0"]); }
+                    let plan = lo(gr, r, &dev);
                     if xm == 1 && pr == 1 && has_wb {
-                        let e = if fname == "mxfp8p" { "ds41_stacked_mx8p_tc128_xmx8_prep" } else { "ds41_stacked_mx8_tc128_xmx8_prep" };
+                        let e = if fname == "mxfp8p" && n256 { "ds41_stacked_mx8p_tc256_xmx8_prep" }
+                            else if fname == "mxfp8p" { "ds41_stacked_mx8p_tc128_xmx8_prep" }
+                            else { "ds41_stacked_mx8_tc128_xmx8_prep" };
                         assert!(has(&plan, e) && plan.steps.iter().all(|s| s.kernel.name() != "cuda_mm_mxfp8_prep"));
                     }
-                    let nst = plan.steps.len();
-                    let mut exe = launch(plan);
+                    let (nst, mut exe) = (plan.steps.len(), launch(plan));
                     (0..nst).for_each(|i| assert_eq!(exe.step_attrs(i).unwrap().local_bytes, 0, "spill {i}"));
-                    exe.load_weight(0, &wa).unwrap();
-                    if has_wb { exe.load_weight(1, &wb).unwrap(); }
-                    exe.run(&vs).unwrap().remove(0)
+                    exe.load_weight(0, w_a).unwrap();
+                    if has_wb { exe.load_weight(1, w_b).unwrap(); }
+                    exe.run(vs).unwrap().remove(0)
                 };
                 for hg in [1u32, 2] {
                     let (want, got) = (eval(hg, 0, 0), eval(hg, 1, u32::from(has_wb)));
                     let cos = cosine_f32(got.floats().unwrap(), want.floats().unwrap());
-                    assert!(cos > 0.997, "da_stacked_xmx8 {fname} hg={hg} wb={has_wb} cos={cos}");
+                    assert!(cos > 0.997, "da_stacked_xmx8 {fname} hg={hg} wb={has_wb} n256={n256} cos={cos}");
                 }
             }
         }

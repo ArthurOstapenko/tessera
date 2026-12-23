@@ -184,12 +184,13 @@ static __device__ __forceinline__ void smx8_cp_w128p(
     }
     matmul::cp_commit();
 }
-template <u32 C_BASE, u16 BA, u16 BB>
+template <u32 C_BASE, u16 BA, u16 BB, u32 SWS_SHIFT = 2u, bool WIDE_N = false>
 static __device__ __forceinline__ void smx8_run_k32p(
     const u32 (*sw_st)[16], const u32 (*sx_st)[16], const u32* sxs_st, const u32* sws_st,
     float acc[2][8][4]) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
-    u32 m_base = (warp >> 2u) << 6u, n_base = (warp & 3u) << 5u;
+    u32 m_base = WIDE_N ? 0u : ((warp >> 2u) << 6u);
+    u32 n_base = WIDE_N ? (warp << 5u) : ((warp & 3u) << 5u);
     u32 la_row = lane & 15u, la_half = (lane >> 4u) & 1u;
     u32 lb_row = ((lane >> 4u) << 3u) | (lane & 7u), lb_half = (lane >> 3u) & 1u;
     u32 sw_base = static_cast<u32>(
@@ -202,7 +203,7 @@ static __device__ __forceinline__ void smx8_run_k32p(
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                      : "=r"(fa[ni][0]), "=r"(fa[ni][1]), "=r"(fa[ni][2]), "=r"(fa[ni][3])
                      : "r"(addr));
-        sa[ni] = sws_st[(sa_r0 + (ni << 4u)) << 2u];
+        sa[ni] = sws_st[(sa_r0 + (ni << 4u)) << SWS_SHIFT];
     }
     u32 sx_base = static_cast<u32>(
         __cvta_generic_to_shared(&sx_st[m_base + lb_row][smx8_swiz16(lb_row, C_BASE | lb_half)]));
@@ -322,5 +323,190 @@ struct Smx128Epi {
     mma::y_t* ob;
     u32 rows, n0, r0, s_end, w_rem, step, x_rs, o_rs, o_bs;
 };
+
+#if defined(DS41_SMX8_PREP)
+template <bool TC256>
+static __device__ __forceinline__ void smx8_prep_epilogue(
+    float (&sm_out)[64][132], u32 (&sm_xs)[64], const float (&acc)[2][8][4],
+    const volatile Smx128Epi* ep, u32 tid) {
+    mma::y_t* ob = ep->ob;
+    u32 erows = ep->rows, er0 = ep->r0, eors = ep->o_rs, eobs = ep->o_bs;
+    u32 warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+    u32 half_sel = warp >> 2u, n_base = (warp & 3u) << 5u;
+    u32 by = er0 >> 7u;
+#pragma unroll 1
+    for (u32 pass = 0u; pass < 2u; pass++) {
+        prim::block_sync();
+        if (half_sel == pass) {
+#pragma unroll
+            for (u32 ni = 0u; ni < 2u; ni++) {
+                u32 c0 = n_base + (ni << 4u) + g, c1 = c0 + 8u;
+#pragma unroll
+                for (u32 mi = 0u; mi < 8u; mi++) {
+                    u32 lr = (mi << 3u) + (t << 1u);
+                    sm_out[lr][c0] = acc[ni][mi][0];
+                    sm_out[lr][c1] = acc[ni][mi][2];
+                    sm_out[lr + 1u][c0] = acc[ni][mi][1];
+                    sm_out[lr + 1u][c1] = acc[ni][mi][3];
+                }
+            }
+        }
+        prim::block_sync();
+        u32 r_half = TC256 ? ((er0 >> 6u) & 1u) : pass;
+        u32 epair = TC256 ? (eobs + pass) : eobs;
+        u32 sub8 = tid & 7u, ns = eors >> 6u;
+        u32 s = (epair << 1u) | (sub8 >> 2u), c16 = sub8 & 3u;
+        u32* dst_tile = reinterpret_cast<u32*>(ob) + (u64(by) * ns + s) * 2048ull;
+#pragma unroll 1
+        for (u32 dr = 0u; dr < 64u; dr += 32u) {
+            u32 lr = (tid >> 3u) + dr, r_in_128 = (r_half << 6u) + lr;
+            bool ok = ((by << 7u) + r_in_128) < erows;
+            float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
+            if (ok) {
+                const float* sp = &sm_out[lr][sub8 << 4u];
+                v0 = *reinterpret_cast<const float4*>(sp);
+                v1 = *reinterpret_cast<const float4*>(sp + 4u);
+                v2 = *reinterpret_cast<const float4*>(sp + 8u);
+                v3 = *reinterpret_cast<const float4*>(sp + 12u);
+            }
+            u32 uam = max(max(smx8_f4_umax(v0), smx8_f4_umax(v1)),
+                          max(smx8_f4_umax(v2), smx8_f4_umax(v3)));
+            uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
+            u32 e = 127u;
+            uint4 q = make_uint4(0u, 0u, 0u, 0u);
+            if (ok) {
+                float inv = 1.0f;
+                e = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+                q = make_uint4(smx8_f4_e4m3(v0, inv), smx8_f4_e4m3(v1, inv),
+                               smx8_f4_e4m3(v2, inv), smx8_f4_e4m3(v3, inv));
+            }
+            *reinterpret_cast<uint4*>(
+                &dst_tile[(r_in_128 << 4u) + smx8_swiz16(r_in_128, c16)]) = q;
+            u32 sc4 = mma::pack_sc4<2u>(e);
+            if (sub8 == 0u) sm_xs[lr] = sc4;
+        }
+        prim::block_sync();
+        if (tid < 16u) {
+            u32* xs_t = reinterpret_cast<u32*>(
+                reinterpret_cast<u8*>(ob) + u64((erows + 127u) & ~127u) * u64(eors));
+            *reinterpret_cast<uint4*>(
+                xs_t + (u64(by) * (eors >> 7u) + epair) * 128ull
+                + (r_half << 6u) + (tid << 2u)) = *reinterpret_cast<const uint4*>(&sm_xs[tid << 2u]);
+        }
+    }
+}
+#endif
+
+#if defined(DS41_SMX8_PLANAR) && defined(DS41_SMX8_X_MX8) && defined(DS41_SMX8_PREP)
+static __device__ __forceinline__ void smx8_cp_x64(
+    u32 (*sx_st)[16], u32* sxs_st, const u8* xb, const u8* xsb, u32 x_row_b,
+    u32 r0, u32 rows, u32 tid, u32 s, bool load_sxs) {
+    u32 rl = tid >> 2u, sub4 = tid & 3u, sw = smx8_swiz16(rl, sub4);
+    u64 col = (u64(s) << 6u) + (u64(sub4) << 4u);
+    bool ok0 = (r0 + rl) < rows;
+    u32 a0 = static_cast<u32>(__cvta_generic_to_shared(&sx_st[rl][sw]));
+    const u8* p0 = ok0 ? (xb + u64(rl) * x_row_b + col) : xb;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(a0), "l"(p0), "r"(ok0 ? 16u : 0u));
+    if (load_sxs && tid < 64u) {
+        bool oks = (r0 + tid) < rows;
+        u32 as = static_cast<u32>(__cvta_generic_to_shared(&sxs_st[tid]));
+        const u8* ps = oks ? (xsb + u64(tid) * x_row_b + (u64(s) << 1u)) : xsb;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                     :: "r"(as), "l"(ps), "r"(oks ? 4u : 0u));
+    }
+}
+
+static __device__ __forceinline__ void smx8_cp_w256p(
+    u32 (*sw_st)[16], u32 (*sws_st)[512], const u8* wb, const u8* wsb, u32 step,
+    u32 tid, u32 s, bool load_sws) {
+    u32 wr = tid >> 2u, wc = tid & 3u, sw = smx8_swiz16(wr, wc);
+    u64 col = (u64(s) << 6u) + (u64(wc) << 4u);
+    const u8* p0 = wb + u64(wr) * step + col;
+    u64 s64 = u64(step) << 6u;
+#pragma unroll
+    for (u32 h = 0u; h < 4u; h++) {
+        u32 a = static_cast<u32>(__cvta_generic_to_shared(&sw_st[wr + (h << 6u)][sw]));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(p0 + h * s64));
+    }
+    if (load_sws) {
+        u32 pair = s >> 1u;
+        if ((pair & 1u) == 0u) {
+            u32 sb = (pair >> 1u) & 1u;
+            const u8* wp = wsb + u64(tid) * u64(step >> 5u) + (u64(pair) << 2u);
+            matmul::cp8(&sws_st[sb][tid << 1u], wp, true);
+        }
+    }
+    matmul::cp_commit();
+}
+
+static __device__ __forceinline__ void smx8_tc256_run(
+    const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
+    u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
+    union alignas(16) sm_mx256_t {
+        struct { u32 sx[2][64][16]; u32 sw[2][256][16]; u32 sxs[2][64]; u32 sws[2][512]; } k;
+        struct { float out[64][132]; alignas(16) u32 xs[64]; } ep;
+    };
+    __shared__ sm_mx256_t sm;
+    __shared__ Smx128Epi epi;
+    u32 tid = threadIdx.x;
+    if (tid == 0u) {
+        u32 rtiles = ((rows + 127u) >> 7u) << 1u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+        bool row_outer = false;
+#else
+        bool row_outer = (x_rs > x_bs || o_rs > o_bs)
+            && u64(rows) * x_rs >= (12ull << 20u)
+            && u64(batches) * n * step <= (12ull << 20u);
+#endif
+        u32 batch = row_outer ? (blockIdx.y % batches) : (blockIdx.y / rtiles);
+        u32 r0 = (row_outer ? (blockIdx.y / batches) : (blockIdx.y % rtiles)) << 6u;
+        u32 n0 = blockIdx.x << 8u;
+        u32 epi_xrs = x_rs + (x_rs >> 5u);
+        const u8* x_u8 = reinterpret_cast<const u8*>(x);
+        const mma::x_t* xb = reinterpret_cast<const mma::x_t*>(
+            x_u8 + u64(r0) * epi_xrs + u64(batch) * x_bs);
+        const u8* xsb = x_u8 + u64(r0) * epi_xrs + u64(x_rs) + u64(batch) * (x_bs >> 5u);
+        u64 row0 = u64(batch) * block + first + n0;
+        const u8* wb = w + 128ull + row0 * step;
+        const u8* wsb = w + 128ull + __ldg(reinterpret_cast<const unsigned long long*>(w))
+            + row0 * (step >> 5u);
+        u32 epi_bs = batch * (n >> 7u) + (blockIdx.x << 1u);
+        epi = {xb, xsb, wb, wsb, out, rows, n0, r0, k >> 6u, 0u, step, epi_xrs, o_rs, epi_bs};
+    }
+    prim::block_sync();
+    const volatile Smx128Epi* ep = &epi;
+    float acc[2][8][4] = {};
+    const u8* xb_u8 = reinterpret_cast<const u8*>(ep->xb);
+    smx8_cp_x64(sm.k.sx[0], sm.k.sxs[0], xb_u8, ep->xsb, ep->x_rs, ep->r0, ep->rows, tid, 0u, true);
+    smx8_cp_w256p(sm.k.sw[0], sm.k.sws, ep->wb, ep->wsb, ep->step, tid, 0u, true);
+    smx8_cp_x64(sm.k.sx[1], sm.k.sxs[0], xb_u8, ep->xsb, ep->x_rs, ep->r0, ep->rows, tid, 1u, false);
+    smx8_cp_w256p(sm.k.sw[1], sm.k.sws, ep->wb, ep->wsb, ep->step, tid, 1u, false);
+    matmul::cp_wait1(); prim::block_sync();
+#pragma unroll 1
+    for (u32 s = 0u; s < ep->s_end; s += 2u) {
+        u32 pair = s >> 1u, sxb = pair & 1u;
+        const u32* sws_p = &sm.k.sws[(pair >> 1u) & 1u][pair & 1u];
+        const u32* sxs_p = sm.k.sxs[sxb];
+        bool has_nxt = (s + 2u) < ep->s_end;
+        smx8_run_k32p<0u, 0u, 0u, 1u, true>(sm.k.sw[0], sm.k.sx[0], sxs_p, sws_p, acc);
+        smx8_run_k32p<2u, 1u, 1u, 1u, true>(sm.k.sw[0], sm.k.sx[0], sxs_p, sws_p, acc);
+        matmul::cp_wait0(); prim::block_sync();
+        if (has_nxt) {
+            smx8_cp_x64(sm.k.sx[0], sm.k.sxs[sxb ^ 1u], xb_u8, ep->xsb, ep->x_rs, ep->r0, ep->rows, tid, s + 2u, true);
+            smx8_cp_w256p(sm.k.sw[0], sm.k.sws, ep->wb, ep->wsb, ep->step, tid, s + 2u, true);
+            smx8_run_k32p<0u, 2u, 2u, 1u, true>(sm.k.sw[1], sm.k.sx[1], sxs_p, sws_p, acc);
+            smx8_run_k32p<2u, 3u, 3u, 1u, true>(sm.k.sw[1], sm.k.sx[1], sxs_p, sws_p, acc);
+            matmul::cp_wait0(); prim::block_sync();
+            smx8_cp_x64(sm.k.sx[1], sm.k.sxs[sxb ^ 1u], xb_u8, ep->xsb, ep->x_rs, ep->r0, ep->rows, tid, s + 3u, false);
+            smx8_cp_w256p(sm.k.sw[1], sm.k.sws, ep->wb, ep->wsb, ep->step, tid, s + 3u, false);
+        } else {
+            smx8_run_k32p<0u, 2u, 2u, 1u, true>(sm.k.sw[1], sm.k.sx[1], sxs_p, sws_p, acc);
+            smx8_run_k32p<2u, 3u, 3u, 1u, true>(sm.k.sw[1], sm.k.sx[1], sxs_p, sws_p, acc);
+        }
+    }
+    smx8_prep_epilogue<true>(sm.ep.out, sm.ep.xs, acc, ep, tid);
+}
+#endif
 
 #endif

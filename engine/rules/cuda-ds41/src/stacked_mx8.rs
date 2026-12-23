@@ -29,6 +29,7 @@ const TC_SMEM: usize = 20_992;
 const TC_PLANAR_SMEM: usize = 17_408;
 const TC128_SMEM: usize = 38_016;
 const TC128_PLANAR_SMEM: usize = 38_016;
+const TC256_PLANAR_SMEM: usize = 46_080;
 
 tessera_device::device_module!(
     smx8_source,
@@ -85,7 +86,7 @@ struct StackedMx8 {
     step: usize,
     x_stride: [usize; 2],
     o_stride: [usize; 2],
-    tc_tile: u8,
+    tc_tile: u16,
     ks: u8,
     min_blocks: Option<u32>,
     x_bf16: bool,
@@ -112,6 +113,10 @@ fn smx8_accepts(k: &StackedMx8, input: usize, form: &dyn Stored) -> bool {
 
 fn smx8_needs(k: &StackedMx8) -> Needs {
     match k.tc_tile {
+        256 => Needs {
+            mxfp8_tile: true,
+            ..needs(Backend::Cuda, TC256_PLANAR_SMEM, THREADS)
+        },
         128 => Needs {
             mxfp8_tile: true,
             ..needs(
@@ -177,7 +182,7 @@ fn smx8_needs(k: &StackedMx8) -> Needs {
 }
 
 fn smx8_entry(
-    tile: u8,
+    tile: u16,
     ks: u8,
     rows: usize,
     planar: bool,
@@ -194,6 +199,7 @@ fn smx8_entry(
         };
     }
     match tile {
+        256 => (e!("tc256_xmx8_prep"), "DS41_SMX8_TC128_BLK"),
         128 => (
             match (x_mx8, prep) {
                 (true, true) => e!("tc128_xmx8_prep"),
@@ -254,9 +260,22 @@ fn smx8_source_for(k: &StackedMx8) -> Source {
 
 fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
     let elem = |bf16| if bf16 { 2 } else { 4 };
-    let rstep = if k.tc_tile > 0 { k.tc_tile as usize } else { 8 };
-    let rtiles = k.rows.div_ceil(rstep);
-    let w_bytes = k.batches * rtiles * k.n * (k.k / 32) * 33;
+    // Paired 64-row CTAs share 256-row W through L2.
+    let (rtiles, w_rtiles) = match k.tc_tile {
+        256 => {
+            let p = k.rows.div_ceil(128);
+            (p * 2, p)
+        }
+        0 => {
+            let r = k.rows.div_ceil(8);
+            (r, r)
+        }
+        t => {
+            let r = k.rows.div_ceil(usize::from(t));
+            (r, r)
+        }
+    };
+    let w_bytes = k.batches * w_rtiles * k.n * (k.k / 32) * 33;
     let x_bytes = if k.x_mx8 {
         k.batches * k.rows * (k.k / 32) * 33
     } else {
@@ -285,8 +304,9 @@ fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
             fresh: 1.0,
             ..Ops::default()
         };
+        let nstep = usize::from(k.tc_tile);
         (
-            (k.n / rstep) * k.batches * rtiles,
+            (k.n / nstep) * k.batches * rtiles,
             THREADS,
             k.k as f64 / 64.0,
             ops,
@@ -344,6 +364,8 @@ fn smx8_launches(k: &StackedMx8, step: &Step) -> Vec<Launch> {
         ((k.n / 16) * usize::from(k.ks), k.batches, TC32_THREADS)
     } else if k.tc_tile == 32 {
         (k.n / 16, k.batches * k.rows.div_ceil(32), TC32_THREADS)
+    } else if k.tc_tile == 256 {
+        (k.n / 256, k.batches * (k.rows.div_ceil(128) * 2), THREADS)
     } else if k.tc_tile > 0 {
         let tile = k.tc_tile as usize;
         (k.n / tile, k.batches * k.rows.div_ceil(tile), THREADS)
@@ -518,7 +540,7 @@ fn match_smx8<'a>(tree: &'a Tree<'_>, at: T, need_swap: bool) -> Option<(Smx8Mat
 
 fn build_kern(
     m: &Smx8Match,
-    tc_tile: u8,
+    tc_tile: u16,
     ks: u8,
     min_blocks: Option<u32>,
     prep: bool,
@@ -637,7 +659,12 @@ fn prep_drafts(tree: &Tree, x: T, rows: usize, k_out: usize) -> Option<Vec<Draft
     let min_blk = tune.tc128_min_blocks().map(|v| v as u32);
     let out_len = pre_len(rows, k_out);
     if let Some(da) = da_in_draft(tree, &m, &tune) {
-        let kern = build_kern(&m, 128, 1, min_blk, true, true);
+        let tile = if m.planar && m.n.is_multiple_of(256) {
+            256
+        } else {
+            128
+        };
+        let kern = build_kern(&m, tile, 1, min_blk, true, true);
         return Some(vec![
             da,
             Draft::new(kern, [Read::Draft(0), Read::Node(m.leaf)], out_len),
