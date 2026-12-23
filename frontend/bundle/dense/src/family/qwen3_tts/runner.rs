@@ -109,6 +109,10 @@ fn open_step_runner(
         ..Recipe::default()
     };
     let mut runner = StepRunner::open(graph.clone(), max_model_len, &recipe, settings)?;
+    // Preflight has tensor headers, not the weight payloads.
+    if tessera_engine::sizer::counting() {
+        return Ok(runner);
+    }
     if repack.is_some() {
         repack::stream(&graph, offer, rules, &p, &|_| None, &mut |at, w| {
             if !skip_load.contains(&at) {

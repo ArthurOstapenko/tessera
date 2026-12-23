@@ -427,7 +427,9 @@ impl StreamDecoder {
             spec.context_bound,
         )?;
         let mut model = Model::open(graph, &f16_decoder_recipe(f32_pats), settings)?;
-        model.load(weights)?;
+        if !weights.is_empty() {
+            model.load(weights)?;
+        }
         let max_up_in = spec.hop / spec.last_stride;
         let dec_k3 = spec.with_k3.then(|| {
             (1..=spec.max_stride)
@@ -717,7 +719,11 @@ impl<F: CodecFamily> CodecRunner<F> {
     ) -> Result<Self, Error> {
         let file = F::open_file(path)?;
         let graph = F::decode_graph(&cfg, max_slots, max_stride);
-        let weights = F::load_weights(&file, &cfg, &graph)?;
+        let weights = if tessera_engine::sizer::counting() {
+            Vec::new()
+        } else {
+            F::load_weights(&file, &cfg, &graph)?
+        };
         let (cfg_off, cfg_tail) = (cfg.clone(), cfg.clone());
         let stream = StreamDecoder::open(
             F::stream_spec(&cfg, max_slots, max_stride),

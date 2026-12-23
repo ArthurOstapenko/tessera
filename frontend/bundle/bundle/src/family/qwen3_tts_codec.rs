@@ -328,9 +328,15 @@ impl Qwen3TtsSpeaker {
     ) -> Result<Self, Error> {
         let max_frames = DEFAULT_MEL_FRAMES;
         let graph = speaker_program(&cfg, max_frames);
-        let weights = load_speaker_weights(offer, &graph)?;
+        let weights = if tessera_engine::sizer::counting() {
+            Vec::new()
+        } else {
+            load_speaker_weights(offer, &graph)?
+        };
         let mut model = Model::open(graph, &fp32_encoder_recipe(), settings)?;
-        model.load(&weights)?;
+        if !weights.is_empty() {
+            model.load(&weights)?;
+        }
         Ok(Self {
             cfg,
             settings: settings.clone(),

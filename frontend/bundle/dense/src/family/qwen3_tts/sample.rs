@@ -84,8 +84,14 @@ pub(crate) fn sample_talker(
     let mut scores = logits.to_vec();
     if (cfg.repetition_penalty - 1.0).abs() > 1e-6 && cfg.repetition_penalty > 0.0 {
         let rp = cfg.repetition_penalty;
+        let mut seen = vec![false; scores.len()];
         for &tok in history {
-            if let Some(s) = scores.get_mut(tok as usize) {
+            let idx = tok as usize;
+            if let Some(flag) = seen.get_mut(idx)
+                && !*flag
+            {
+                *flag = true;
+                let s = &mut scores[idx];
                 *s = if *s < 0.0 { *s * rp } else { *s / rp };
             }
         }

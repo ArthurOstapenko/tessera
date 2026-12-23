@@ -241,6 +241,20 @@ fn runner_steps() {
         &mut rng,
     );
     assert_eq!(pick, 1);
+    let mut rep = Q3Sampling::greedy(4);
+    rep.repetition_penalty = 1.2;
+    assert_eq!(
+        sample_talker(
+            &[1.5, 2.0, 0.0, 5.0],
+            &[1, 1, 1],
+            (2, 4),
+            3,
+            0,
+            &rep,
+            &mut rng
+        ),
+        1
+    );
     let sub = sample_codebook(&logits, &Q3Sampling::default(), &mut rng);
     assert!((sub as usize) < logits.len());
     let sr_greedy = codebook_sample_row(&Q3Sampling::greedy(4), &mut rng);
