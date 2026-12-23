@@ -689,11 +689,11 @@ fn dmix_res2_parity() {
         let (mut rng, pins) = (Noise(0xD256_5120), mx4::io_pins(mx4, true));
         #[rustfmt::skip]
         let cases = [
-            (2, 800, 256, 256, false, true, 1, 2, 0, 64, "ds41_mx4_dmr256_sq"),
+            (2, 800, 256, 256, false, true, 1, 2, 0, 128, "ds41_mx4_dmr256_sq"),
             (2, 96, 512, 576, true, false, 1, 1, 1, 64, "ds41_mx4_dmr256_sq"),
             (2, 800, 512, 576, true, true, 1, 40, 2, 128, "ds41_mx4_dmr256_sq"),
             (2, 64, 256, 576, false, true, 0, 1, 1, 64, "ds41_mx4_dmr256_bf16"),
-            (3, 800, 384, 256, false, true, 1, 4, 0, 64, "ds41_mx4_dmr128_sq"),
+            (3, 800, 384, 256, false, true, 1, 4, 0, 128, "ds41_mx4_dmr128_sq"),
             (3, 96, 512, 576, true, false, 1, 2, 1, 64, "ds41_mx4_dmr128_sq"),
             (3, 800, 512, 576, true, true, 1, 40, 2, 128, "ds41_mx4_dmr128_sq"),
             (3, 64, 256, 576, false, true, 0, 3, 1, 64, "ds41_mx4_dmr128_bf16"),
@@ -959,7 +959,7 @@ fn planar_guq_parity() {
     let has_ovr = |p: &Plan, k: &str| p.steps.iter().any(|s| matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].lines().any(|l| l.starts_with(k) && !l.ends_with("0u"))));
     let (p_2k, p_121_8k) = (lo(&d121, 2048), lo(&d121, 8192));
     assert!(mx4::has_entry(&p_2k, "ds41_mx4_dmr256p_sq") && has_def(&p_2k, "DS41_MX4_DMR_BM 64") && has_def(&p_2k, "#define DS41_MX4_DMIX_GN 1") && !has_ovr(&p_2k, "#define DS41_MX4_DMIX_EVICT"));
-    assert!(mx4::has_entry(&p_121_8k, "ds41_mx4_dmr256p_sq") && !has_ovr(&p_121_8k, "#define DS41_MX4_DMIX_GN") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_EVICT 2"));
+    assert!(mx4::has_entry(&p_121_8k, "ds41_mx4_dmr256p_sq") && !has_ovr(&p_121_8k, "#define DS41_MX4_DMIX_GN") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_EVICT 1"));
     let d_wd121 = cuda::mx_dev("sm_121", mx4, Compute::Bf16).pinned(mx4::io_pins(mx4, true).pin("wd", mx4p));
     let (d_wd121_off, d_np121) = (mx4::with_knobs(d_wd121.clone(), &["cuda_grouped_mx4:routed_ffn=0"]), sm121_dev(mx4, BF16_FORM));
     for (h, r) in [(384u64, 128u64), (384, 192), (640, 128), (640, 192), (1408, 128), (1408, 192)] {

@@ -366,13 +366,8 @@ static __device__ __forceinline__ void mx4_dmr_loop(mx4_smem_dmr<BN>& sm) {
                     }
                 }
             };
-            if constexpr (BM == 64u) {
 #pragma unroll
-                for (u32 sub = 0u; sub < 2u; sub++) run_sub(kb, st, sub);
-            } else {
-#pragma unroll 1
-                for (u32 sub = 0u; sub < BK_BLKS; sub++) run_sub(kb, st, sub);
-            }
+            for (u32 sub = 0u; sub < BK_BLKS; sub++) run_sub(kb, st, sub);
         };
         u32 k_blks = mp->k_blks;
         if constexpr (BM == 64u) {
@@ -423,15 +418,17 @@ static __device__ __forceinline__ void mx4_dmr_loop(mx4_smem_dmr<BN>& sm) {
                     u32 st = (BK_BLKS == 2u) ? ((kb >> 1u) & 1u) : (kb & 1u);
                     bool has_nxt = (kb + BK_BLKS) < k_blks;
                     uint4 x_nxt = make_uint4(0u, 0u, 0u, 0u);
+                    u16 as_nxt = 0u;
                     if (has_nxt) {
                         if (tid < A_THR && a_base) {
                             x_nxt = mx4_ld_evict4(a_base + (u64(kb + BK_BLKS) << 5u), mp->x_pol);
                         }
-                        if (tid < BM) sm.a_s[st ^ 1u][tid] = ld_as(kb + BK_BLKS);
+                        if (tid < BM) as_nxt = ld_as(kb + BK_BLKS);
                     }
                     run_mma(kb, st);
                     if (has_nxt) {
                         if (tid < A_THR) *reinterpret_cast<uint4*>(a_dst(st ^ 1u)) = x_nxt;
+                        if (tid < BM) sm.a_s[st ^ 1u][tid] = as_nxt;
                         prim::block_sync();
                     }
                 }
@@ -456,18 +453,20 @@ static __device__ __forceinline__ void mx4_dmr_loop(mx4_smem_dmr<BN>& sm) {
                 }
             }
         }
-        prim::block_sync();
-        u32 te = mx4_fresh_tid();
+        u32 te = mx4_fresh_tid(), tok_r = 0u;
+        float g_r = 0.0f;
         if (te < BM) {
             u32 tr = m0 + te;
             if (tr < mp->n_tok) {
                 u32 p = __ldg(mp->perm + mp->start + tr);
-                sm.rows[te] = mx4_div_tk(p, mp->top_k);
-                sm.ep_g[te] = mx4_ld_g(mp->gates, p, mp->g_bf16);
-            } else {
-                sm.rows[te] = 0u;
-                sm.ep_g[te] = 0.0f;
+                tok_r = mx4_div_tk(p, mp->top_k);
+                g_r = mx4_ld_g(mp->gates, p, mp->g_bf16);
             }
+        }
+        prim::block_sync();
+        if (te < BM) {
+            sm.rows[te] = tok_r;
+            sm.ep_g[te] = g_r;
         }
         prim::block_sync();
         u32 n_tok = mp->n_tok;

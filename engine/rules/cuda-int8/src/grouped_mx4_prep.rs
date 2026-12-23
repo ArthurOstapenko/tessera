@@ -108,7 +108,7 @@ pub(crate) fn dmix_evict_eff(
     if !sm121 {
         0
     } else if planar && matches!(res, 2 | 3) {
-        u32::from(x_rows >= 6144) * 2
+        u32::from(x_rows >= 6144)
     } else if x_rows <= 1024 {
         2
     } else {
