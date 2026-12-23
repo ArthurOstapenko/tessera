@@ -106,6 +106,7 @@ tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
 tessera-cuda-delta = { path = "engine/rules/cuda-delta" }
 tessera-cuda-dflash = { path = "engine/rules/cuda-dflash" }
 tessera-cuda-ds41 = { path = "engine/rules/cuda-ds41" }
+tessera-cuda-stacked-trellis = { path = "engine/rules/cuda-stacked-trellis" }
 tessera-cuda-fitq = { path = "engine/rules/cuda-fitq" }
 tessera-cuda-gqa256 = { path = "engine/rules/cuda-gqa256" }
 tessera-cuda-head = { path = "engine/rules/cuda-head" }

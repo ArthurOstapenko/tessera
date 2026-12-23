@@ -3,6 +3,7 @@
 mod own;
 mod pair;
 mod pin;
+mod turn;
 
 use crate::Extent;
 use crate::Share;
@@ -497,6 +498,9 @@ impl<'a> Tree<'a> {
                 Op::Row(_) => form,
                 _ => pin::fit_align(form, &shape, split, n.ty.dtype.is_float(), i)?,
             };
+            if tree.propagate_turn(i, (&shape, &extents), &mut at, &mut turned) {
+                continue;
+            }
             let rotated = |a: &NodeId| turned[a.0 as usize].is_some();
             let read = |(j, a): (usize, &NodeId)| rotated(a) && (n.op != Op::Matmul || j != 1);
             if n.args.iter().enumerate().any(read) {

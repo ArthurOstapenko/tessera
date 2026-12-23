@@ -18,3 +18,9 @@ tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
+
+[dev-dependencies]
+tessera-cuda-stacked-trellis = { workspace = true }
+tessera-hca = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-linear = { workspace = true }

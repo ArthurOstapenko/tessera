@@ -18,6 +18,7 @@ use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_bf16 as _;
 use tessera_cuda_rocm_qsa as _;
 use tessera_cuda_rocm_trellis as _;
+use tessera_cuda_stacked_trellis as _;
 use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
 use tessera_fused as _;

@@ -3230,6 +3230,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-stacked-trellis"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-graph",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+]
+
+[[package]]
 name = "tessera-cuda-trellis-a8"
 version = "0.1.0"
 dependencies = [
@@ -4398,9 +4409,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-cuda-stacked-trellis",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-hca",
  "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
  "tessera-lower",
  "tessera-mem",
  "tessera-run",
@@ -4431,6 +4446,7 @@ dependencies = [
  "tessera-cuda-rocm-bf16",
  "tessera-cuda-rocm-qsa",
  "tessera-cuda-rocm-trellis",
+ "tessera-cuda-stacked-trellis",
  "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",

@@ -470,12 +470,16 @@ impl<'a> Tree<'a> {
     pub(super) fn turn(
         &mut self,
         x: T,
-        [codes, suh, svh]: [T; 3],
+        [codes, suh, mut svh]: [T; 3],
         (shape, extents): (&[usize], &[Extent]),
         out_form: &'static dyn Load,
         from: NodeId,
     ) -> T {
         let (rows, wide) = (self.node(x).shape.clone(), self.node(x).extents.clone());
+        let expand_svh = shape.len() == 3
+            && self.node(svh).shape.len() == 3
+            && self.node(svh).shape[1] == 1
+            && shape[1] != 1;
         let turn = Stage::Hadamard { block: 128 };
         let mut step = |term: Term, args: Vec<T>, out: bool, form: &'static dyn Load| {
             let (shape, extents) = match out {
@@ -485,6 +489,13 @@ impl<'a> Tree<'a> {
             self.add(Node::new(term, args, (shape, extents), form, from), None)
         };
         let f32 = F32_FORM;
+        if expand_svh {
+            let expand = Term::Op(Op::View(View::Expand {
+                axis: 1,
+                to: DimExpr::Const(shape[1] as u64),
+            }));
+            svh = step(expand, vec![svh], true, f32);
+        }
         let scaled = step(Term::Stage(Stage::Mul), vec![x, suh], false, f32);
         let turned = step(Term::Stage(turn.clone()), vec![scaled], false, f32);
         let product = step(Term::Op(Op::Matmul), vec![turned, codes], true, f32);
