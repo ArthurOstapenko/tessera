@@ -193,8 +193,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let sm90 = sm_arch(&tree.chip).is_some_and(|v| v >= 90);
     let down_acc = if sm90 && !order { tune.down_acc() } else { 0 };
     let bf16_direct = down_acc == 2 && out_bf16;
-    let can_fcast =
-        !order && !bf16_direct && tune.fused_cast() != 0 && (!int8 || is_set("fused_cast"));
+    let can_fcast = !order && !bf16_direct && tune.fused_cast() != 0;
     let f16_pick_want = down_acc == 1 && can_fcast;
     let single_ob_k = m.down.k <= tune.single_ob_max_k();
     let single_ob_l2 = tune.single_ob_max_mb() > 0 && down_pre <= (tune.single_ob_max_mb() << 20);

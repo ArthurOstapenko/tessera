@@ -429,11 +429,11 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
             for (u32 blk = 0u; blk < nblk; blk++) {
                 matmul::cp_wait0(); prim::block_sync();
                 pf_cp_btab(sm.k.btab[1], pt.xslot + (u64(blk) * 2ull + 1ull) * PF_STRIDE, tid, pt.active_ti);
-                pf_s8::run_mma_lowreg<K2, BOOK, PF_NT>(wg_g, wg_u, true, wpol, sm.k.btab[0], lane, pt.active_ti, wm, r0, r1, ag);
+                pf_s8::run_mma_lowreg<K2, BOOK, PF_NT, 2u>(wg_g, wg_u, true, wpol, sm.k.btab[0], lane, pt.active_ti, wm, r0, r1, ag);
                 matmul::cp_wait0(); prim::block_sync();
                 const u8* cur_u = wg_u; bool more = (blk + 1u < nblk);
                 if (more) { wg_g += g_stride; wg_u += u_stride; pf_cp_btab(sm.k.btab[0], pt.xslot + u64(blk + 1u) * 2ull * PF_STRIDE, tid, pt.active_ti); }
-                pf_s8::run_mma_lowreg<K2, BOOK, PF_NT>(cur_u, wg_g, more, wpol, sm.k.btab[1], lane, pt.active_ti, wm, r0, r1, au);
+                pf_s8::run_mma_lowreg<K2, BOOK, PF_NT, 2u>(cur_u, wg_g, more, wpol, sm.k.btab[1], lane, pt.active_ti, wm, r0, r1, au);
             }
         } else {
             u32 raw0[4], raw1[4]; pf_s8::load_w_blk<K2>(wg_g, lane, wpol, raw0, raw1);
