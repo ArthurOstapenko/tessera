@@ -701,6 +701,7 @@ fn ds41_mxfp4p_parity() {
     for (d, r, gg, dg, th) in [
         (&dev_d, 4u64, (36, 24), (4, 24), 256),
         (&dev_d, 5, (9, 30), (4, 30), 256),
+        (&dev_d, 24, (9, 37), (4, 37), 256),
         (&d_simt, 5, (36, 30), (4, 30), 256),
         (&d_bn64, 5, (9, 30), (8, 30), 128),
     ] {
@@ -751,6 +752,8 @@ fn ds41_mxfp4p_parity() {
         (5, 8, 544, 0.0, false, false, true, false, 0),
         (12, 24, 512, 10.0, true, true, true, false, 1),
         (12, 24, 512, 0.0, false, true, true, false, 1),
+        (20, 24, 512, 10.0, true, true, true, false, 1),
+        (20, 24, 768, 10.0, true, true, true, false, 1),
         (24, 40, 512, 10.0, true, false, true, false, 0),
         (64, 16, 512, 10.0, true, false, true, true, 0),
         (192, 16, 512, 0.0, true, true, true, false, 0),

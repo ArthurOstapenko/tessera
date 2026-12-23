@@ -31,13 +31,31 @@ const GU_SMEM: usize = WARPS * 272 * 4;
 const DMIX_COLS: usize = WARPS * 2;
 const DMIX_SMEM: usize = WARPS * 164 * 4;
 const TC_BM: usize = 16;
+const BF16_TC_BM: usize = 32;
 const GRP_SMEM: usize = (WARPS * 272 + 4 * 16 + 16) * 4;
-const GU_BF16_TC_SMEM: usize = 16 * 264 * 2 + WARPS * 16 * 9 * 16 + 16 * 12;
+const GU_BF16_TC_K8_SMEM: usize = 16 * 264 * 2 + WARPS * 16 * 9 * 16 + BF16_TC_BM * 12;
+const GU_BF16_TC_K16_SMEM: usize = 8 * 520 * 2 + WARPS * 16 * 16 * 16 + BF16_TC_BM * 12;
 const GU_TC_SMEM: usize = 2 * 16 * 68 * 4 * 2 + 2 * 16 * 64 * 2 + 16 * 12;
 const DGRP_BN128_THREADS: usize = 256;
 const DGRP_BN128_W_SMEM: usize = 8 * 16 * 18 * 17;
-const DGRP_BF16_TC_SMEM: usize = 8 * 584 * 2 + DGRP_BN128_W_SMEM + 16 * 8;
+const DGRP_BF16_TC_SMEM: usize = 8 * 584 * 2 + DGRP_BN128_W_SMEM + 8 * 8;
 const DGRP_TC_SMEM: usize = 16 * 576 * 2 + 4908 * 4 + 16 * 8;
+
+fn gu_smem(grouped: bool, tc: bool, bf16_tc: bool, k: usize) -> usize {
+    if tc {
+        GU_TC_SMEM
+    } else if bf16_tc {
+        if k.is_multiple_of(512) {
+            GU_BF16_TC_K16_SMEM
+        } else {
+            GU_BF16_TC_K8_SMEM
+        }
+    } else if grouped {
+        GRP_SMEM
+    } else {
+        GU_SMEM
+    }
+}
 
 fn dgrp_smem(x_bf16: bool, tc: bool, bn128: bool, bf16_tc: bool) -> usize {
     if tc {
@@ -146,7 +164,7 @@ type Pmx4Group = PickGroup<Pmx4GroupBackend>;
     emits = form_bf16(form) == Some(self.y_bf16),
     needs = needs(
         Backend::Cuda,
-        if self.tc { GU_TC_SMEM } else if self.bf16_tc { GU_BF16_TC_SMEM } else if self.grouped { GRP_SMEM } else { GU_SMEM },
+        gu_smem(self.grouped, self.tc, self.bf16_tc, self.k),
         if self.tc { GU_TC_THREADS } else { THREADS },
     ),
     order = Order::PerConfig,
@@ -196,6 +214,7 @@ const F_ALIGN16: u8 = 4;
 const F_PLANAR: u8 = 8;
 const F_BN128: u8 = 16;
 const F_BF16_TC: u8 = 32;
+const F_K16: u8 = 64;
 
 fn pmx4_align16(count: usize, stride: usize, offset: usize, n: usize, k: usize) -> bool {
     let total = count
@@ -223,6 +242,7 @@ fn pmx4_source(
         ("PMX4_PLANAR", usize::from((flags & F_PLANAR) != 0)),
         ("PMX4_DGRP_BN128", usize::from((flags & F_BN128) != 0)),
         ("PMX4_BF16_TC", usize::from((flags & F_BF16_TC) != 0)),
+        ("PMX4_K16", usize::from((flags & F_K16) != 0)),
     ];
     if let Some(v) = mb {
         base.push(("PMX4_BLK", v as usize));
@@ -256,10 +276,12 @@ fn gu_source(k: &Pmx4Gu) -> Source {
         && (k.k / 32).is_multiple_of(32)
         && k.offset.saturating_add(k.n) <= k.stride
         && (!k.planar || aln);
+    let k16 = k.bf16_tc && k.k.is_multiple_of(512);
     let flags = if k32 { F_K32 } else { 0 }
         | if aln { F_ALIGN16 } else { 0 }
         | if k.planar { F_PLANAR } else { 0 }
-        | if k.bf16_tc { F_BF16_TC } else { 0 };
+        | if k.bf16_tc { F_BF16_TC } else { 0 }
+        | if k16 { F_K16 } else { 0 };
     pmx4_source(entry, kind, k.evict, k.mb, k.x_bf16, k.y_bf16, flags)
 }
 
@@ -349,7 +371,13 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     let yb = if k.y_bf16 { 2 } else { 4 };
     let x_rows = k.rows / k.repeat;
     let active = k.rows.min(k.count);
-    let bm = if k.tc || k.bf16_tc { TC_BM } else { GRP_BM };
+    let bm = if k.bf16_tc {
+        BF16_TC_BM
+    } else if k.tc {
+        TC_BM
+    } else {
+        GRP_BM
+    };
     let tiles = if k.grouped {
         k.rows.div_ceil(bm).max(active)
     } else {
@@ -365,15 +393,7 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
         WARPS
     };
     let threads = if k.tc { GU_TC_THREADS } else { THREADS };
-    let smem = if k.tc {
-        GU_TC_SMEM
-    } else if k.bf16_tc {
-        GU_BF16_TC_SMEM
-    } else if k.grouped {
-        GRP_SMEM
-    } else {
-        GU_SMEM
-    };
+    let smem = gu_smem(k.grouped, k.tc, k.bf16_tc, k.k);
     Some(Load {
         threads: k.n.div_ceil(cols_cta) * tiles * threads,
         group: threads,
@@ -572,7 +592,13 @@ fn dgrp_load(k: &Pmx4DownGrp, _: usize) -> Option<Load> {
     let cols = if k.bn128 { 128 } else { WARPS * 16 };
     let rows = k.x_rows * k.top_k;
     let active = rows.min(k.count);
-    let bm = if k.tc || k.bf16_tc { TC_BM } else { GRP_BM };
+    let bm = if k.bf16_tc {
+        BF16_TC_BM
+    } else if k.tc {
+        TC_BM
+    } else {
+        GRP_BM
+    };
     let tiles = rows.div_ceil(bm).max(active);
     let w_row = (k.k / 32) * 17;
     Some(Load {
@@ -632,7 +658,13 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
         && n.is_multiple_of(16)
         && k.is_multiple_of(256);
-    let bm = if tc || bf16_tc { TC_BM } else { GRP_BM };
+    let bm = if bf16_tc {
+        BF16_TC_BM
+    } else if tc {
+        TC_BM
+    } else {
+        GRP_BM
+    };
     if gs.rows >= tune.group_min_rows()
         && let Some((mt, mlen)) = tile_layout(gs.rows, count, bm)
         && u16::try_from(mt).is_ok()
@@ -734,7 +766,13 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && tree.compute_at(m.down) == Compute::Bf16
         && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
         && n.is_multiple_of(16);
-    let bm = if tc || bf16_tc { TC_BM } else { GRP_BM };
+    let bm = if bf16_tc {
+        BF16_TC_BM
+    } else if tc {
+        TC_BM
+    } else {
+        GRP_BM
+    };
     let dmix_lim = count.saturating_mul(tune.dmix_max_rpe()).max(32);
     if tune.dmix_grp() != 0
         && tune.dmix_max_rpe() > 0

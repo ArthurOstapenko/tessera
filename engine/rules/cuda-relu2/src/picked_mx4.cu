@@ -603,7 +603,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 #if !defined(PMX4_KIND) || PMX4_KIND == 3
 #if defined(PMX4_PLANAR) && PMX4_PLANAR == 1 && defined(PMX4_BF16_TC) && PMX4_BF16_TC == 1
 #define PMX4_GRP_TC_BF16 1
-constexpr u32 PMX4_GRP_BM = 16u;
+constexpr u32 PMX4_GRP_BM = 32u;
 constexpr u32 PMX4_GRP_BN = 64u;
 #else
 #define PMX4_GRP_TC_BF16 0
@@ -618,8 +618,13 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 #if PMX4_GRP_TC_BF16
     __shared__ union {
         struct {
+#if defined(PMX4_K16) && PMX4_K16 == 1
+            alignas(16) u16 x_bf16[8][520];
+            alignas(16) uint4 q[PMX4_WARPS][16][16];
+#else
             alignas(16) u16 x_bf16[16][264];
             alignas(16) uint4 q[PMX4_WARPS][16][9];
+#endif
         } main;
         alignas(16) float out_f[PMX4_WARPS][8][16];
     } sm;
@@ -653,15 +658,8 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
     }
     prim::block_sync();
 #if PMX4_GRP_TC_BF16
-    if (nr <= 8u) {
-        pmx4_grp_bf16_tc_run<1u>(sm.main.x_bf16, sm.main.q[warp], sm.out_f, sm_xoff, sm_rid, x, wg,
-                                 wu, out, n, k, e, stride, offset, col_cta, nr, lim, tid, warp,
-                                 lane);
-    } else {
-        pmx4_grp_bf16_tc_run<2u>(sm.main.x_bf16, sm.main.q[warp], sm.out_f, sm_xoff, sm_rid, x, wg,
-                                 wu, out, n, k, e, stride, offset, col_cta, nr, lim, tid, warp,
-                                 lane);
-    }
+    pmx4_grp_bf16_tc_dispatch(sm.main.x_bf16, sm.main.q[warp], sm.out_f, sm_xoff, sm_rid, x, wg, wu,
+                              out, n, k, e, stride, offset, col_cta, nr, lim, tid, warp, lane);
 #else
     u32 col0 = col_cta + (warp << 2u);
     u32 nc = (col0 < n) ? min(4u, n - col0) : 0u;
@@ -874,8 +872,8 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
     __shared__ __align__(16) u16 sm_x[8][584];
     __shared__ __align__(16) uint4 sm_q[8][16 * 18];
     __shared__ __align__(16) u8 sm_s[8][16 * 18];
-    __shared__ u32 sm_tok[16];
-    __shared__ float sm_gw[16];
+    __shared__ u32 sm_tok[8];
+    __shared__ float sm_gw[8];
 #else
     __shared__ __align__(16) mma::x_t sm_x[4][576];
 #if PMX4_DGRP_WIDE
@@ -897,6 +895,36 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
     if (e == count) return;
     u32 start = meta[2u + 3u * tile_idx], nr = meta[3u + 3u * tile_idx];
     const u32* order = meta + 1u + 3u * max_tiles;
+#if PMX4_DGRP_TC_BF16
+    u32 chunks8 = k >> 3u;
+    u32 col_w = col_cta + (warp << 4u), k_blks = k >> 5u, row0 = offset + col_w;
+    bool loaded_w = false;
+#pragma unroll 1
+    for (u32 r0 = 0u; r0 < nr; r0 += 8u) {
+        u32 nri = min(8u, nr - r0);
+        if (tid < nri) {
+            u32 p_idx = order[start + r0 + tid];
+            sm_tok[tid] = p_idx / top_k;
+            sm_gw[tid] = g_bf16
+                             ? __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + p_idx)) << 16u)
+                             : __ldg(static_cast<const float*>(gates) + p_idx);
+        }
+        for (u32 idx = tid; idx < nri * chunks8; idx += PMX4_DGRP_THREADS) {
+            u32 r = idx / chunks8, c8 = (idx - r * chunks8) << 3u;
+            pmx4_cp_x8_bf16(&sm_x[r][c8], x + u64(order[start + r0 + r]) * u64(k) + c8);
+        }
+        prim::block_sync();
+        if (col_w < n) {
+            if (!loaded_w) {
+                pmx4_dgrp_bf16_tc_load(sm_q[warp], sm_s[warp], w, k_blks, e, row0, stride, lane);
+                loaded_w = true;
+            }
+            pmx4_dgrp_bf16_tc_run(sm_q[warp], sm_s[warp], sm_x, sm_tok, sm_gw, out, n, k_blks,
+                                  col_w, nri, lane);
+        }
+        if (r0 + 8u < nr) prim::block_sync();
+    }
+#else
     if (tid < nr) {
         u32 p_idx = order[start + tid];
         sm_tok[tid] = p_idx / top_k;
@@ -904,33 +932,6 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
                          ? __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + p_idx)) << 16u)
                          : __ldg(static_cast<const float*>(gates) + p_idx);
     }
-#if PMX4_DGRP_TC_BF16
-    u32 chunks8 = k >> 3u, nr0 = min(8u, nr);
-    for (u32 idx = tid; idx < nr0 * chunks8; idx += PMX4_DGRP_THREADS) {
-        u32 r = idx / chunks8, c8 = (idx - r * chunks8) << 3u;
-        pmx4_cp_x8_bf16(&sm_x[r][c8], x + u64(order[start + r]) * u64(k) + c8);
-    }
-    prim::block_sync();
-    u32 col_w = col_cta + (warp << 4u), k_blks = k >> 5u, row0 = offset + col_w;
-    if (col_w < n) {
-        pmx4_dgrp_bf16_tc_load(sm_q[warp], sm_s[warp], w, k_blks, e, row0, stride, lane);
-        pmx4_dgrp_bf16_tc_run(sm_q[warp], sm_s[warp], sm_x, sm_tok, sm_gw, out, n, k_blks, col_w,
-                              nr0, lane);
-    }
-    if (nr > 8u) {
-        prim::block_sync();
-        u32 nr1 = nr - 8u;
-        for (u32 idx = tid; idx < nr1 * chunks8; idx += PMX4_DGRP_THREADS) {
-            u32 r = idx / chunks8, c8 = (idx - r * chunks8) << 3u;
-            pmx4_cp_x8_bf16(&sm_x[r][c8], x + u64(order[start + 8u + r]) * u64(k) + c8);
-        }
-        prim::block_sync();
-        if (col_w < n) {
-            pmx4_dgrp_bf16_tc_run(sm_q[warp], sm_s[warp], sm_x, sm_tok + 8u, sm_gw + 8u, out, n,
-                                  k_blks, col_w, nr1, lane);
-        }
-    }
-#else
     if (k <= 576u) {
         u32 chunks8 = k >> 3u;
         for (u32 idx = tid; idx < nr * chunks8; idx += PMX4_DGRP_THREADS) {
