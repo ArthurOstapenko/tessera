@@ -144,11 +144,16 @@ TESSERA_FN prim::Fp8Blk pack_fp8_16(float4 v0, float4 v1, float4 v2, float4 v3) 
 }
 
 // Writes one 16-float FP8 block to a wire chunk.
-TESSERA_FN void store_fp8_blk(u8* base, u32 blk_idx, prim::Fp8Blk blk) {
+TESSERA_FN void store_fp8_blk(u8* base, u32 blk_idx, prim::Fp8Blk blk, bool stream = false) {
     u8* p = base + u64(blk_idx >> 6) * FP8_CHUNK_BYTES;
     u32 b = blk_idx & 63u;
-    reinterpret_cast<uint4*>(p)[b] = blk.q;
-    reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[b] = blk.s;
+    if (stream) {
+        store_cs4(p + u64(b) * 16ull, blk.q);
+        store_cs_u16(reinterpret_cast<u16*>(p + FP8_SCALE_OFF) + b, blk.s);
+    } else {
+        reinterpret_cast<uint4*>(p)[b] = blk.q;
+        reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[b] = blk.s;
+    }
 }
 
 // Reads one 16-float FP8 block from a wire chunk.
@@ -642,13 +647,17 @@ TESSERA_FN float block_sum_f32(float v, float* red) {
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void pack_slice_piece(const typename Local<LOCAL_BF16>::type* src_r, u8* send_r,
                                  u64 lo, u64 hi, u64 p_lo, u64 p_hi, u32 tid, u32 stride,
-                                 bool al = true) {
+                                 bool al = true, bool stream = false) {
+    auto put4 = [stream](u8* dst, uint4 v) {
+        if (stream) store_cs4(dst, v);
+        else *reinterpret_cast<uint4*>(dst) = v;
+    };
     if constexpr (W == Wire::Fp8) {
         u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
         for (u32 j = b_lo + tid; j < b_hi; j += stride) {
             float4 v0, v1, v2, v3;
             load_local16<LOCAL_BF16>(src_r, j, al, v0, v1, v2, v3);
-            store_fp8_blk(send_r, j, pack_fp8_16(v0, v1, v2, v3));
+            store_fp8_blk(send_r, j, pack_fp8_16(v0, v1, v2, v3), stream);
         }
     } else {
         u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
@@ -656,8 +665,7 @@ TESSERA_FN void pack_slice_piece(const typename Local<LOCAL_BF16>::type* src_r, 
             for (u32 j = v_lo + tid; j < v_hi; j += stride) {
                 if constexpr (LOCAL_BF16) {
                     if (al) {
-                        *reinterpret_cast<uint4*>(send_r + u64(j) * 16ull) =
-                            reinterpret_cast<const uint4*>(src_r)[j];
+                        put4(send_r + u64(j) * 16ull, reinterpret_cast<const uint4*>(src_r)[j]);
                     } else {
                         u16* d = reinterpret_cast<u16*>(send_r) + u64(j) * 8ull;
                         const u16* s = src_r + u64(j) * 8ull;
@@ -669,7 +677,7 @@ TESSERA_FN void pack_slice_piece(const typename Local<LOCAL_BF16>::type* src_r, 
                                   : make_float4(s[0], s[1], s[2], s[3]);
                     float4 b = al ? reinterpret_cast<const float4*>(src_r)[u64(j) * 2ull + 1ull]
                                   : make_float4(s[4], s[5], s[6], s[7]);
-                    *reinterpret_cast<uint4*>(send_r + u64(j) * 16ull) = pack_bf16x8(a, b);
+                    put4(send_r + u64(j) * 16ull, pack_bf16x8(a, b));
                 }
             }
         } else {
@@ -679,12 +687,14 @@ TESSERA_FN void pack_slice_piece(const typename Local<LOCAL_BF16>::type* src_r, 
                     float4 v = al ? unpack_bf16x4(reinterpret_cast<const uint2*>(src_r)[j])
                                   : make_float4(prim::from_bf16(s[0]), prim::from_bf16(s[1]),
                                                 prim::from_bf16(s[2]), prim::from_bf16(s[3]));
-                    *reinterpret_cast<float4*>(send_r + u64(j) * 16ull) = v;
+                    put4(send_r + u64(j) * 16ull, make_uint4(__float_as_uint(v.x),
+                         __float_as_uint(v.y), __float_as_uint(v.z), __float_as_uint(v.w)));
                 } else {
                     const float* s = src_r + u64(j) * 4ull;
-                    float4 v = al ? reinterpret_cast<const float4*>(src_r)[j]
-                                  : make_float4(s[0], s[1], s[2], s[3]);
-                    *reinterpret_cast<float4*>(send_r + u64(j) * 16ull) = v;
+                    uint4 v = al ? reinterpret_cast<const uint4*>(src_r)[j]
+                                 : make_uint4(__float_as_uint(s[0]), __float_as_uint(s[1]),
+                                              __float_as_uint(s[2]), __float_as_uint(s[3]));
+                    put4(send_r + u64(j) * 16ull, v);
                 }
             }
         }

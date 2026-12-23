@@ -167,6 +167,15 @@ impl<D: Device> SplitKernels<D> {
     }
 }
 
+/// Splits `len` into balanced `align`-aligned chunks capped at `max_part`.
+pub(crate) fn balanced_part(len: usize, max_part: usize, align: usize) -> usize {
+    if len <= max_part || max_part == 0 || align == 0 {
+        return max_part;
+    }
+    let chunks = len.div_ceil(max_part);
+    len.div_ceil(chunks).next_multiple_of(align).min(max_part)
+}
+
 /// CTA grid size for one-shot fused add-norm.
 pub(crate) fn one_norm_grid(wbytes: usize, single_cta_bytes: usize, rows: usize, cap: u32) -> u32 {
     if use_single_cta(wbytes, single_cta_bytes) {

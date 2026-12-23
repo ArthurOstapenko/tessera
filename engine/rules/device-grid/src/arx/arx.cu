@@ -170,6 +170,74 @@ TESSERA_FN void two_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,
                                           norm_flags, me, nr, lanes, timeout, single_piece);
 }
 
+// Stages one scatter piece with streaming stores when direct.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void stage_rs_piece(ctl* c, u32* blocks, u64* state, u8* send0,
+                               const typename Local<LOCAL_BF16>::type* src, u64 seq0, u64 slice,
+                               u64 slice_chunks, u32 part_stride, u32 me, u32 nr, u32 p,
+                               bool single_piece, bool direct_self, u32 blk_base) {
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 stride = gridDim.x * blockDim.x;
+    u64 lo, hi, p_lo, p_hi;
+    piece_span<W>(slice, slice_chunks, p, single_piece, lo, hi, p_lo, p_hi);
+    bool stream = direct_self && !single_piece;
+    for (u32 r = 0u; r < nr; r++) {
+        if (direct_self && r == me) continue;
+        pack_slice_piece<W, LOCAL_BF16>(src + u64(r) * part_stride, send0 + u64(r) * slice, lo, hi,
+                                        p_lo, p_hi, tid, stride, true, stream);
+    }
+    publish_piece(c, blocks, state, blk_base + p, MODE_SCATTER_PIECE, seq0, p, slice, lo, hi);
+}
+
+// Waits on and reduces one reduce-scatter piece into `dst`.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN bool reduce_rs_piece(ctl* c, const u64* flag, u64* state, const u8* own_rs,
+                                const void* own_ptr, const u8* recv,
+                                typename Local<LOCAL_BF16>::type* dst, u64 seq0, u64 par0,
+                                u64 slice, u64 slice_chunks, u32 p, bool single_piece, u32 me,
+                                u32 nr, u32 lanes, u64 timeout, bool direct_self) {
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 stride = gridDim.x * blockDim.x;
+    u64 lo, hi, p_lo, p_hi;
+    piece_span<W>(slice, slice_chunks, p, single_piece, lo, hi, p_lo, p_hi);
+    if (!wait_flags(c, flag, state, flag_of(seq0, p), me, nr, lanes, timeout)) return false;
+    if constexpr (W == Wire::Fp8) {
+        u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
+        for (u32 j = b_lo + tid; j < b_hi; j += stride) {
+            float4 a0, a1, a2, a3;
+            if (direct_self) {
+                sum_fp8_blk<true, LOCAL_BF16>(own_rs, recv, par0, j, me, nr, a0, a1, a2, a3,
+                                              own_ptr);
+            } else {
+                sum_fp8_blk<false, LOCAL_BF16>(own_rs, recv, par0, j, me, nr, a0, a1, a2, a3);
+            }
+            store_local16<LOCAL_BF16>(dst, j, true, a0, a1, a2, a3);
+        }
+    } else {
+        u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
+        for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+            if constexpr (W == Wire::Bf16) {
+                float acc[8];
+                if (direct_self) {
+                    sum_bf16x8<true, LOCAL_BF16>(own_rs, recv, par0, j, me, nr, acc, own_ptr);
+                } else {
+                    sum_bf16x8<false, LOCAL_BF16>(own_rs, recv, par0, j, me, nr, acc);
+                }
+                store_scatter_bf16<false, LOCAL_BF16>(
+                    nullptr, dst, j, make_float4(acc[0], acc[1], acc[2], acc[3]),
+                    make_float4(acc[4], acc[5], acc[6], acc[7]));
+            } else {
+                float4 acc =
+                    direct_self
+                        ? sum_f32x4<true, LOCAL_BF16>(own_rs, recv, par0, j, me, nr, own_ptr)
+                        : sum_f32x4<false, LOCAL_BF16>(own_rs, recv, par0, j, me, nr);
+                store_scatter_f32<false, LOCAL_BF16>(nullptr, dst, j, acc);
+            }
+        }
+    }
+    return true;
+}
+
 // Multi-chunk pipelined reduce-scatter with direct local reduction.
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void rs_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks,
@@ -184,7 +252,7 @@ TESSERA_FN void rs_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* stat
     u64 own_p = from_p + u64(me) * u64(len) * Local<LOCAL_BF16>::BYTES;
     u64 len_bytes = u64(len) * Local<LOCAL_BF16>::BYTES;
     bool direct_self = (to_p == own_p) || ranges_disjoint(to_p, len_bytes, own_p, len_bytes);
-
+#if defined(ARX_RING_RS)
     for (u64 off = 0ull; off < u64(len);) {
         seq += 1ull;
         u64 par = seq & 1ull;
@@ -192,19 +260,69 @@ TESSERA_FN void rs_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* stat
         u8* send0 = reinterpret_cast<u8*>(send_p) + par * SEND_BYTES;
         const Elem* src = reinterpret_cast<const Elem*>(from_p) + off;
         Elem* dst = reinterpret_cast<Elem*>(to_p) + off;
-#if defined(ARX_RING_RS)
         if (!scatter_round_ring<W, false, LOCAL_BF16>(c, flag, state, blocks, send0, nullptr, recv,
                                                       src, dst, seq, 0ull, len, chunk, me, nr,
                                                       lanes, timeout, direct_self))
             return;
-#else
-        if (!scatter_round<W, false, LOCAL_BF16>(c, flag, state, blocks, send0, nullptr, recv, src,
-                                                 dst, seq, 0ull, len, chunk, me, nr, lanes,
-                                                 timeout, direct_self))
-            return;
-#endif
         off += u64(chunk);
     }
+#else
+    bool safe_pipe = ranges_disjoint(to_p, len_bytes, from_p, u64(nr) * len_bytes) ||
+                     (to_p >= from_p && ((to_p - from_p) % len_bytes) == 0ull);
+    bool prev_pre = false;
+    for (u64 off = 0ull; off < u64(len);) {
+        seq += 1ull;
+        u64 par = seq & 1ull;
+        u32 chunk = static_cast<u32>(min(u64(len) - off, u64(max_part)));
+        u64 sc = u64(chunk >> 10);
+        u64 slice = (W == Wire::Fp8) ? (sc * FP8_CHUNK_BYTES)
+                                     : (u64(chunk) * (W == Wire::Bf16 ? 2ull : 4ull));
+        bool single = slice <= ONE_PIECE_SLICE;
+        u32 n_pieces = single ? 1u : PIECES;
+        u64 next_off = off + u64(chunk);
+        u32 next_chunk = next_off < u64(len)
+                             ? static_cast<u32>(min(u64(len) - next_off, u64(max_part)))
+                             : 0u;
+        u64 next_sc = u64(next_chunk >> 10);
+        u64 next_slice = (W == Wire::Fp8) ? (next_sc * FP8_CHUNK_BYTES)
+                                          : (u64(next_chunk) * (W == Wire::Bf16 ? 2ull : 4ull));
+        u8* send0 = reinterpret_cast<u8*>(send_p) + par * SEND_BYTES;
+        const Elem* src = reinterpret_cast<const Elem*>(from_p) + off;
+        Elem* dst = reinterpret_cast<Elem*>(to_p) + off;
+        bool pre_ok =
+            safe_pipe && next_chunk > 0u && !single && next_slice > ONE_PIECE_SLICE;
+
+        u32 stage_from = prev_pre ? PRE_PIECES : 0u;
+        for (u32 pi = stage_from; pi < n_pieces; pi++) {
+            u32 p = single ? (PIECES - 1u) : pi;
+            stage_rs_piece<W, LOCAL_BF16>(c, blocks, state, send0, src, seq, slice, sc, len, me, nr,
+                                          p, single, direct_self, u32(par) * PIECES);
+        }
+
+        const u8* own_rs = send0 + u64(me) * slice;
+        const void* own_ptr = src + u64(me) * len;
+        u32 gate = prev_pre ? PRE_PIECES : 0u;
+        u64 next_seq = seq + 1ull;
+        u64 next_par = next_seq & 1ull;
+        u8* next_send = reinterpret_cast<u8*>(send_p) + next_par * SEND_BYTES;
+        const Elem* next_src = reinterpret_cast<const Elem*>(from_p) + next_off;
+
+        for (u32 pi = 0u; pi < n_pieces; pi++) {
+            u32 p = single ? (PIECES - 1u) : pi;
+            if (!reduce_rs_piece<W, LOCAL_BF16>(c, flag, state, own_rs, own_ptr, recv, dst, seq,
+                                                par, slice, sc, p, single, me, nr, lanes, timeout,
+                                                direct_self))
+                return;
+            if (pre_ok && pi >= gate && pi < gate + PRE_PIECES) {
+                stage_rs_piece<W, LOCAL_BF16>(c, blocks, state, next_send, next_src, next_seq,
+                                              next_slice, next_sc, len, me, nr, pi - gate, false,
+                                              direct_self, u32(next_par) * PIECES);
+            }
+        }
+        prev_pre = pre_ok;
+        off += u64(chunk);
+    }
+#endif
     finish_seq(blocks, state, seq);
 }
 

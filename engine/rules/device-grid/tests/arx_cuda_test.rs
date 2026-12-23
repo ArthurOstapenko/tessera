@@ -26,6 +26,7 @@ fn arx_cuda_parity() {
         k_one,
         k_two,
         k_rs,
+        k_rs_fp8,
         k_norm,
         k_ag_f32,
         k_ag_bf16,
@@ -35,6 +36,7 @@ fn arx_cuda_parity() {
         "tessera_arx_one_bf16io_bf16",
         "tessera_arx_two_bf16io_bf16",
         "tessera_arx_rs_bf16io_bf16",
+        "tessera_arx_rs_bf16io_fp8",
         "tessera_arx_one_norm_bf16io_bf16",
         "tessera_arx_allgather",
         "tessera_arx_allgather_bf16io",
@@ -98,15 +100,18 @@ fn arx_cuda_parity() {
         }
     }
 
-    // Multi-chunk reduce_scatter (two chunks with parity flip).
-    {
-        let part = 128usize;
+    // Multi-chunk pipelined reduce_scatter (BF16/FP8 across parity flips).
+    for (label, kernel, part, mp, grid, tol) in [
+        ("rs_bf16_small", &k_rs, 128usize, 64u32, 2u32, 0.0f32),
+        ("rs_bf16_pipe3", &k_rs, 589_824, 196_608, 4, 0.0f32),
+        ("rs_fp8_pipe3", &k_rs_fp8, 884_736, 294_912, 4, 0.25f32),
+    ] {
         let total = part * 2;
         let v0: Vec<u16> = (0..total)
-            .map(|i| f32_to_bf16((i as f32) * 0.125))
+            .map(|i| f32_to_bf16(((i % 29) as f32) * 0.125 - 1.5))
             .collect();
         let v1: Vec<u16> = (0..total)
-            .map(|i| f32_to_bf16(1.0 + (i as f32) * 0.0625))
+            .map(|i| f32_to_bf16(0.75 + ((i % 19) as f32) * 0.0625))
             .collect();
         let in_b = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
         let out_b = alloc_n::<2>(ctx, part * 2);
@@ -115,10 +120,10 @@ fn arx_cuda_parity() {
             a.u64(in_b[r].device_ptr())
                 .u64(out_b[r].device_ptr())
                 .u32(part as u32)
-                .u32(64);
+                .u32(mp);
             ctx.launch(
-                &k_rs,
-                (2, 1, 1),
+                kernel,
+                (grid, 1, 1),
                 (256, 1, 1),
                 0,
                 a.u32(r as u32).u32(2).u32(1).u64(timeout),
@@ -127,10 +132,16 @@ fn arx_cuda_parity() {
         });
         for (r, ob) in out_b.iter().enumerate() {
             let got = download_bf16(ob, part);
-            for (i, &g) in got.iter().enumerate() {
-                let idx = r * part + i;
-                let want = f32_to_bf16(bf16_to_f32(v0[idx]) + bf16_to_f32(v1[idx]));
-                assert_eq!(g, want, "rs_bf16 r={r} i={i}");
+            for i in 0..part {
+                let want = bf16_to_f32(v0[r * part + i]) + bf16_to_f32(v1[r * part + i]);
+                if tol == 0.0 {
+                    assert_eq!(got[i], f32_to_bf16(want), "{label} r={r} i={i}");
+                } else {
+                    assert!(
+                        (bf16_to_f32(got[i]) - want).abs() <= tol,
+                        "{label} r={r} i={i}"
+                    );
+                }
             }
         }
     }

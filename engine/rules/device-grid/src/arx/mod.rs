@@ -25,7 +25,7 @@ pub(crate) use chunk::{
 #[cfg(test)]
 pub(crate) use chunk::{SINGLE_LANE_BYTES, TWO_SHOT_BYTES};
 mod split;
-use split::{NormKernels, SplitKernels, compile_tail, compile_wired, kernel_count};
+use split::{NormKernels, SplitKernels, balanced_part, compile_tail, compile_wired, kernel_count};
 
 const KERNEL: &str = include_str!("arx.cu");
 const SPLIT_KERNEL: &str = include_str!("arx_split.cu");
@@ -557,16 +557,17 @@ where
             return Ok(false);
         };
         let max_part = ((send_fit(wire, ranks) / ranks) / part_align) * part_align;
-        let Ok(max_part_u32) = u32::try_from(max_part) else {
+        let step = balanced_part(len, max_part, part_align);
+        let Ok(step_u32) = u32::try_from(step) else {
             return Ok(false);
         };
-        if max_part == 0 {
+        if step == 0 {
             return Ok(false);
         }
         let mut args = self.base_args();
-        args.u64(from).u64(to).u32(len_u32).u32(max_part_u32);
+        args.u64(from).u64(to).u32(len_u32).u32(step_u32);
         self.finish_args_with(&mut args, self.mem.lanes);
-        let elems = (len.min(max_part) * ranks) as u32;
+        let elems = (len.min(step) * ranks) as u32;
         let grid = self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap);
         let kernel = if local_bf16 {
             &self.rs_bf16[slot(wire)]

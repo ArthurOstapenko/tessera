@@ -62,6 +62,20 @@ constexpr u32 ST_SPLIT_OK = 12;
 constexpr u32 BLK_ONE = 32;
 constexpr u32 BLK_DONE = 33;
 constexpr u32 BLK_HOP2 = 34;
+constexpr u32 PRE_PIECES = 4;
+
+#if defined(TESSERA_CUDA)
+TESSERA_FN void store_cs4(void* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+TESSERA_FN void store_cs_u16(u16* p, u16 v) {
+    asm volatile("st.global.cs.u16 [%0], %1;" :: "l"(p), "h"(v) : "memory");
+}
+#else
+TESSERA_FN void store_cs4(void* p, uint4 v) { *reinterpret_cast<uint4*>(p) = v; }
+TESSERA_FN void store_cs_u16(u16* p, u16 v) { *p = v; }
+#endif
 
 struct work {
     u64 op;
