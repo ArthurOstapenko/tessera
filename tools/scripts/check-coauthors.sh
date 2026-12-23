@@ -8,12 +8,15 @@ set -e
 bots='anthropic|claude|openai|chatgpt|codex|z\.ai|zhipu|glm|copilot|gemini|cursor|devin|aider|\[bot\]'
 unread='<(no-?reply|bot)@|\.(invalid|example|test|localhost)>'
 pattern="^[[:space:]]*co-authored-by:.*($bots|$unread)"
-# The project's own release-please app.
-release='^[[:space:]]*co-authored-by:[[:space:]]*kindling-release-bot\[bot\][[:space:]]*<360750344\+kindling-release-bot\[bot\]@users\.noreply\.github\.com>[[:space:]]*$'
+# The project's own apps: release-please, and the queue bot.
+# GitHub credits the queue bot for merging main into a branch.
+release='kindling-release-bot\[bot\][[:space:]]*<360750344\+kindling-release-bot\[bot\]'
+queue='tessera-tiers\[bot\][[:space:]]*<362024860\+tessera-tiers\[bot\]'
+own="^[[:space:]]*co-authored-by:[[:space:]]*($release|$queue)@users\.noreply\.github\.com>[[:space:]]*\$"
 
 # Prints offending lines from stdin. True if any.
 offending() {
-    grep -v '^#' | grep -Eiv "$release" | grep -Ei "$pattern"
+    grep -v '^#' | grep -Eiv "$own" | grep -Ei "$pattern"
 }
 
 if [ "$1" = "--message" ]; then
