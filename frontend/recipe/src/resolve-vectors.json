@@ -558,6 +558,18 @@
         }
       }
     },
+    "demo-speech": {
+      "schema": "2.0.0",
+      "kind": "overlays",
+      "model_id": "demo-new",
+      "overlays": {
+        "cuda": {
+          "serve": {
+            "tts_slots": 2
+          }
+        }
+      }
+    },
     "demo-comp-override": {
       "schema": "2.0.0",
       "kind": "overlays",
@@ -3835,6 +3847,99 @@
             }
           ]
         }
+      }
+    },
+    {
+      "id": "untuned-stops-end-at-speech-slots",
+      "model_ref": "demo-new",
+      "overlay_refs": [
+        "demo-speech"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_121",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 129922760704,
+        "host_memory_bytes": 129922760704,
+        "tesserax": "0.8.21"
+      },
+      "ask": {},
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [
+          {
+            "variant": "full",
+            "role": null,
+            "label": "full",
+            "tuned": false
+          }
+        ],
+        "all_options": [
+          {
+            "variant": "full",
+            "role": null
+          }
+        ],
+        "chosen": {
+          "variant": "full",
+          "role": null,
+          "default": true,
+          "tuned": false,
+          "components": {},
+          "kv_dtype": null,
+          "slots": 1,
+          "kv_cache_tokens": 131072,
+          "max_model_len": 131072,
+          "need_bytes": null,
+          "host_bytes": null,
+          "stops": [
+            {
+              "slots": 1,
+              "context": 131072,
+              "kv_dtype": null,
+              "kv_cache_tokens": 131072,
+              "max_model_len": 131072
+            },
+            {
+              "slots": 2,
+              "context": 131072,
+              "kv_dtype": null,
+              "kv_cache_tokens": 262144,
+              "max_model_len": 262144
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ask-slots-above-speech-slots",
+      "model_ref": "demo-new",
+      "overlay_refs": [
+        "demo-speech"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_121",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 129922760704,
+        "host_memory_bytes": 129922760704,
+        "tesserax": "0.8.21"
+      },
+      "ask": {
+        "slots": 4
+      },
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [],
+        "all_options": [],
+        "chosen": null,
+        "note_kinds": [
+          "asked_slots_unavailable"
+        ]
       }
     },
     {

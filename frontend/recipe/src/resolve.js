@@ -447,7 +447,9 @@ function planKv(variant, serve, kv, model, ask, memory, notes) {
 
   const longest = Math.min(model.native_max_model_len ?? Infinity, serve.max_model_len ?? Infinity);
   const published = tuned ? serve.slots : 1;
-  const limit = tuned ? Math.max(published, kv.max_slots ?? 0) : model.max_slots ?? DEFAULT_MAX_SLOTS;
+  // Each spoken reply holds a speech slot. Without a free one, the reply fails.
+  const untunedLimit = Math.min(model.max_slots ?? DEFAULT_MAX_SLOTS, serve.tts_slots ?? Infinity);
+  const limit = tuned ? Math.max(published, kv.max_slots ?? 0) : untunedLimit;
   const stopAt = (slots) => tuned
     ? tunedStop(slots, serve, longest, dtypes[0])
     : untunedStop(slots, longest, dtypes, memory);
