@@ -347,7 +347,7 @@ key_fields!(GroupIndex { theta, eps, tree } counts { ratio, rope, group_topk, ca
 key_fields!(Hca { scale, eps } counts { ratio, window, rope } kept { state });
 key_fields!(PoolKv { eps } counts { ratio } kept { state });
 key_fields!(SparseIndex { has_cand, ragged } counts { ratio, topk, cand_topk, block_size, cand_off } kept {});
-key_fields!(DualAttend { scale, ragged } counts { window, ratio, topk } kept {});
+key_fields!(DualAttend { scale, ragged, no_sinks } counts { window, ratio, topk } kept {});
 key_fields!(Qsa { theta, eps, ragged, mrope } counts { compress, budget, rotary } kept { block_cache });
 key_fields!(QsaMrope { interleaved } counts { sections } kept {});
 

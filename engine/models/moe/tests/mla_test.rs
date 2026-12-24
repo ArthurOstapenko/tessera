@@ -30,6 +30,7 @@ fn indexer_rotates_prefix() {
         eps: 1e-5,
         multimodal: false,
         tree_verify: false,
+        looped: None,
     };
     let g = program::<Moe>(&cfg);
     let ropes = |g: &tessera_graph::Graph, want: Pairs| {
@@ -262,6 +263,7 @@ fn glm53_tp3_ragged() {
         eps: 1e-5,
         multimodal: false,
         tree_verify: false,
+        looped: None,
     };
     let g = stepper::<RotatedMoe>(&cfg);
     let parts = Parts::even(3);
@@ -374,5 +376,74 @@ fn rotated_moe_gauge_taps() {
                 w * scale
             );
         }
+    }
+}
+
+/// Looped MLA forward matches stepper and shards TP=4.
+#[test]
+fn glm54_loop_parity() {
+    use tessera_graph::{Parts, verify};
+    use tessera_graph_passes::{MoeShard, shard_mode};
+
+    let cfg = Config::glm54_small();
+    let fwd = program::<Moe>(&cfg);
+    let step = stepper::<Moe>(&cfg);
+    verify(&fwd).expect("glm54_small forward verifies");
+    verify(&step).expect("glm54_small stepper verifies");
+
+    let ws = weights(&fwd, &mut Noise(19));
+    let ctx = 8usize;
+    let toks: Vec<u32> = (0..ctx as u32).map(|i| (i * 7 + 3) % 64).collect();
+    let pos: Vec<u32> = (0..ctx as u32).collect();
+    let f = run(
+        &fwd,
+        &ws,
+        0,
+        &[
+            Tensor::u32(vec![1, ctx], toks.clone()),
+            Tensor::u32(vec![1, ctx], pos.clone()),
+        ],
+    )
+    .unwrap();
+    let mut store = Store::default();
+    let pf = run_kept(
+        &step,
+        &ws,
+        &mut store,
+        0,
+        &[
+            Tensor::u32(vec![6], toks[..6].to_vec()),
+            Tensor::u32(vec![6], pos[..6].to_vec()),
+            Tensor::u32(vec![6], vec![0; 6]),
+        ],
+    )
+    .unwrap();
+    let dec = run_kept(
+        &step,
+        &ws,
+        &mut store,
+        0,
+        &[
+            Tensor::u32(vec![2], toks[6..].to_vec()),
+            Tensor::u32(vec![2], pos[6..].to_vec()),
+            Tensor::u32(vec![2], vec![0; 2]),
+        ],
+    )
+    .unwrap();
+    let fl = f[0].floats().unwrap();
+    let mut sl = pf[1].floats().unwrap().to_vec();
+    sl.extend_from_slice(dec[1].floats().unwrap());
+    assert_eq!(fl.len(), sl.len());
+    for (i, (&a, &b)) in fl.iter().zip(&sl).enumerate() {
+        assert!((a - b).abs() < 1e-4, "idx {i}: fwd {a} != step {b}");
+    }
+
+    let full = Config::glm54(4, 512);
+    let g = stepper::<Moe>(&full);
+    verify(&g).expect("glm54 stepper verifies");
+    let parts = Parts::even(4);
+    for mode in [MoeShard::Tp, MoeShard::EpBal(8)] {
+        let sharded = shard_mode(&g, &parts, &|_, _, _, _| true, mode).expect("glm54 shards tp=4");
+        verify(&sharded.graph).expect("sharded glm54 verifies");
     }
 }

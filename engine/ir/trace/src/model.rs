@@ -628,7 +628,24 @@ impl Model {
         step: Option<[&Tensor; 2]>,
     ) -> Tensor {
         cfg.ragged = step.is_some();
+        cfg.no_sinks = false;
         let mut args = vec![q, swa, comp, ids, sinks];
+        if let Some([slots, positions]) = step {
+            args.extend([slots, positions]);
+        }
+        push(&self.g, Op::DualAttend(cfg), &args)
+    }
+
+    /// Shared-softmax MQA attention over SWA and picked keys.
+    pub fn dual_attend_plain(
+        &self,
+        mut cfg: tessera_graph::DualAttend,
+        [q, swa, comp, ids]: [&Tensor; 4],
+        step: Option<[&Tensor; 2]>,
+    ) -> Tensor {
+        cfg.ragged = step.is_some();
+        cfg.no_sinks = true;
+        let mut args = vec![q, swa, comp, ids];
         if let Some([slots, positions]) = step {
             args.extend([slots, positions]);
         }

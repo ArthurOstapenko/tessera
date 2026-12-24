@@ -1,5 +1,7 @@
 //! DeepSeek-style decoders: low-rank attention, MoE, indexed keys.
 
+use crate::mla_loop::{LOOP_CYCLES, next_read};
+pub use crate::mla_loop::{LoopConfig, LoopGate};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::rope_scale::{
     ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, rope_by_table, table_dims,
@@ -18,7 +20,7 @@ use tessera_trace::{mask_port, pick, tokens};
 /// Width of the low-rank query.
 const Q_LATENT: DimName = DimName::named("QLatent");
 /// Width of the low-rank keys and values.
-const LATENT: DimName = DimName::named("Latent");
+pub(crate) const LATENT: DimName = DimName::named("Latent");
 /// A dense layer's MLP width. Experts use `Ffn`.
 pub(crate) const DENSE_FFN: DimName = DimName::named("DenseFfn");
 const INDEX_HEADS: DimName = DimName::named("IndexHeads");
@@ -57,6 +59,8 @@ pub struct Config {
     pub multimodal: bool,
     /// Emits tree-mask verification and snapshot KV compaction entries.
     pub tree_verify: bool,
+    /// Optional looped middle block (`glm_loop` / GLM-5.4).
+    pub looped: Option<LoopConfig>,
 }
 
 /// A scaled rotation and its attention score factor.
@@ -106,6 +110,7 @@ impl Config {
             eps: 1e-5,
             multimodal: false,
             tree_verify: false,
+            looped: None,
         }
     }
 
@@ -129,6 +134,7 @@ impl Config {
             eps: 1e-6,
             multimodal: false,
             tree_verify: false,
+            looped: None,
         }
     }
 
@@ -151,6 +157,7 @@ impl Config {
             eps: 1e-6,
             multimodal: false,
             tree_verify: false,
+            looped: None,
         }
     }
 
@@ -199,6 +206,7 @@ impl Config {
             (DENSE_LAYERS, self.dense_layers),
             (MOE_LAYERS, layers - self.dense_layers),
             (INDEX_LAYERS, indexing as u64),
+            (LOOP_CYCLES, self.looped.map_or(0, |l| l.cycles)),
         ];
         let scaled = self.rope_scale.is_some();
         own.extend(table_dims(scaled, self.rope, self.stack.max_context));
@@ -275,6 +283,9 @@ pub struct MlaBody<R: Routed> {
     /// Cos, then sin, by position.
     #[shape(ROPE_TABLES, ROPE_POS, ROPE_HALF)]
     pub rope_tables: Vec<Embed>,
+    /// Per-cycle scalar damping gates for looped decoders.
+    #[shape(LOOP_CYCLES)]
+    pub loop_gates: Vec<LoopGate>,
 }
 
 /// Full MLA weights including device token embeddings.
@@ -293,19 +304,25 @@ pub(crate) struct Cache {
 }
 
 /// The keys a layer reads.
-enum Keys<'a> {
+pub(crate) enum Keys<'a> {
     All,
     /// Keys an earlier layer picked.
     Given(Tensor),
     /// Keys this indexer picks.
     Pick(&'a Indexer),
+    /// Cycle-1 dual-bank attention over cycle-0 KV and SWA.
+    Dual {
+        prefix: Tensor,
+        picked: Tensor,
+        window: u32,
+    },
 }
 
 /// State one pass over the layers shares.
-struct Pass<'a> {
-    m: &'a Model,
-    c: &'a Config,
-    positions: &'a Tensor,
+pub(crate) struct Pass<'a> {
+    pub(crate) m: &'a Model,
+    pub(crate) c: &'a Config,
+    pub(crate) positions: &'a Tensor,
     /// RoPE logical positions. Equals `positions` outside tree verify.
     rope_positions: &'a Tensor,
     /// Optional `[Rows, 3]` tree ancestor mask for tree verification.
@@ -315,7 +332,7 @@ struct Pass<'a> {
     /// Optional visual embeddings and keep mask (`1` text, `0` visual).
     visual: Option<(&'a Tensor, &'a Tensor)>,
     /// When stepping: each row's slot, and every layer's kept rows.
-    step: Option<(&'a Tensor, &'a [Cache])>,
+    pub(crate) step: Option<(&'a Tensor, &'a [Cache])>,
     /// Calibration taps recorded during tracing.
     calib: CalibTaps,
 }
@@ -397,52 +414,54 @@ impl Pass<'_> {
         };
         let mut indexers = w.indexers.iter();
         let mut keys: Option<Tensor> = None;
-        for l in 0..w.attn.len() {
-            let reused = keys.clone().filter(|_| !c.indexes(l as u64));
-            let read = match (reused, &c.index) {
-                (Some(k), _) => Keys::Given(k),
-                (None, None) => Keys::All,
-                (None, Some(_)) => {
-                    Keys::Pick(indexers.next().expect("an indexer per indexing layer"))
-                }
-            };
-            let picks = matches!(read, Keys::Pick(_));
-            let layer = || self.layer(w, l, &x, read);
-            let (out, picked) = self.region(Composite::Layer, picks, layer);
-            x = out;
-            keys = picked.or(keys);
-            if !layers.is_empty() {
-                let plain_id = l as u64 + 1;
-                let gauge_id = 1000 + plain_id;
-                if layers.contains(&plain_id) {
-                    tap(plain_id, &x);
-                }
-                if layers.contains(&gauge_id) {
-                    let row = match l.checked_sub(w.dense.len()) {
-                        Some(i) => w.moe[i].tap_gauge(&x),
-                        None => x.clone(),
-                    };
-                    tap(gauge_id, &row);
-                }
+        let record_tap = |l: usize, x: &Tensor, tap: &mut dyn FnMut(u64, &Tensor)| {
+            if layers.is_empty() {
+                return;
             }
-        }
-        x
+            let plain_id = l as u64 + 1;
+            let gauge_id = 1000 + plain_id;
+            if layers.contains(&plain_id) {
+                tap(plain_id, x);
+            }
+            if layers.contains(&gauge_id) {
+                let row = match l.checked_sub(w.dense.len()) {
+                    Some(i) => w.moe[i].tap_gauge(x),
+                    None => x.clone(),
+                };
+                tap(gauge_id, &row);
+            }
+        };
+        let Some(lp) = c.looped else {
+            for l in 0..w.attn.len() {
+                let read = next_read(c, l, &keys, &mut indexers);
+                let picks = matches!(read, Keys::Pick(_));
+                let layer = || self.layer(w, l, l, &x, read, false);
+                let (out, picked, _) = self.region(Composite::Layer, picks, false, layer);
+                x = out;
+                keys = picked.or(keys);
+                record_tap(l, &x, &mut tap);
+            }
+            return x;
+        };
+        self.trunk_looped(lp, w, x, axis, &mut indexers, keys, &record_tap, &mut tap)
     }
 
-    /// One decoder layer, and the keys its attention picked.
-    fn layer<R: Routed>(
+    /// One decoder layer, its picked keys, and optional KV bank.
+    pub(crate) fn layer<R: Routed>(
         &self,
         w: &MlaBody<R>,
         l: usize,
+        cache_slot: usize,
         x: &Tensor,
         read: Keys,
-    ) -> (Tensor, Option<Tensor>) {
+        save_kv: bool,
+    ) -> (Tensor, Option<Tensor>, Option<Tensor>) {
         let (m, c, a) = (self.m, self.c, &w.attn[l]);
         let h = x.rms_norm(&a.norm, c.eps);
         self.note(CalibTap::AttnIn, &h);
         let picks = matches!(read, Keys::Pick(_));
-        let attend = || self.mla(l, a, &h, read, (None, &w.rope_tables));
-        let (attn, keys) = self.region(Composite::Attention, picks, attend);
+        let attend = || self.mla(l, cache_slot, a, &h, read, (None, &w.rope_tables), save_kv);
+        let (attn, keys, kv) = self.region(Composite::Attention, picks, save_kv, attend);
         let x = x.add(&attn);
         let h = x.rms_norm(&w.mlp_norm[l], c.eps);
         self.note(CalibTap::MlpIn, &h);
@@ -456,29 +475,11 @@ impl Pass<'_> {
                 [w.moe[i].apply_calib(m, c, &h, &self.calib)]
             }),
         };
-        (x.add(&mlp), keys)
-    }
-
-    /// `body` as a `kind` region. Picked keys are output two.
-    fn region(
-        &self,
-        kind: Composite,
-        picks: bool,
-        body: impl FnOnce() -> (Tensor, Option<Tensor>),
-    ) -> (Tensor, Option<Tensor>) {
-        if !picks {
-            let [out] = self.m.composite(kind, || [body().0]);
-            return (out, None);
-        }
-        let [out, keys] = self.m.composite(kind, || {
-            let (out, keys) = body();
-            [out, keys.expect("picked keys")]
-        });
-        (out, Some(keys))
+        (x.add(&mlp), keys, kv)
     }
 
     /// The axes before a row's features: `[Seqs, Context]`, or `[Rows]`.
-    fn lead(&self, rest: impl IntoIterator<Item = DimExpr>) -> Vec<DimExpr> {
+    pub(crate) fn lead(&self, rest: impl IntoIterator<Item = DimExpr>) -> Vec<DimExpr> {
         let lead = match self.step {
             Some(_) => vec![Rows.into()],
             None => rows([]),
@@ -486,15 +487,18 @@ impl Pass<'_> {
         lead.into_iter().chain(rest).collect()
     }
 
-    /// The output, and the keys it picked, if any.
+    /// The output, picked keys, and optional latent KV bank.
+    #[allow(clippy::too_many_arguments)]
     fn mla(
         &self,
         l: usize,
+        cache_slot: usize,
         w: &Attention,
         h: &Tensor,
         read: Keys,
         (gate, tables): (Option<&Linear>, &[Embed]),
-    ) -> (Tensor, Option<Tensor>) {
+        save_kv: bool,
+    ) -> (Tensor, Option<Tensor>, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
         let feature = self.lead([]).len() as u32;
         let shape = [Heads.into(), Heads.into(), HeadDim.into()];
@@ -510,16 +514,24 @@ impl Pass<'_> {
         };
         let qa = h.matmul(&w.q_a);
         let kv = h.matmul(&w.kv_a);
-        let idx_k = match read {
+        let idx_k = match &read {
             Keys::Pick(ix) => Some(h.matmul(&ix.wk)),
             _ => None,
         };
         let qr = qa.rms_norm(&w.q_norm, c.eps);
         self.note(CalibTap::QResid, &qr);
-        let keys = match read {
-            Keys::All => None,
-            Keys::Given(k) => Some(k),
-            Keys::Pick(ix) => Some(self.pick_keys(l, ix, &qr, h, idx_k.expect("picked indexer"))),
+        let (keys, dual) = match read {
+            Keys::All => (None, None),
+            Keys::Given(k) => (Some(k), None),
+            Keys::Pick(ix) => (
+                Some(self.pick_keys(l, ix, &qr, h, idx_k.expect("picked indexer"))),
+                None,
+            ),
+            Keys::Dual {
+                prefix,
+                picked,
+                window,
+            } => (None, Some((prefix, picked, window))),
         };
         let q = heads.split(qr.matmul(&w.q_b), Heads, NOPE + ROPE);
         let head = feature + 1;
@@ -530,38 +542,58 @@ impl Pass<'_> {
         let shared = turn(kv.slice(feature, LATENT, ROPE));
         let score = c.rope_scale.as_ref().map_or(1.0, |r| r.score);
         let scale = score / ((c.nope + c.rope) as f32).sqrt();
-        let out = match &self.step {
-            None => {
-                let q = nope.concat(&rope);
-                let [k, v] = keys_values(w, &latent, &shared);
-                // Gated only: host lowering lacks narrow-value attention output.
-                let pad = match gate {
-                    Some(_) => (c.nope + c.rope).saturating_sub(c.stack.head_dim),
-                    None => 0,
-                };
-                if pad == 0 {
-                    m.attend(Mask::Causal, scale, [&q, &k, &v], keys.as_ref())
-                } else {
-                    let v = v.concat(&k.slice(head, 0u64, pad).scale(0.0));
-                    let out = m.attend(Mask::Causal, scale, [&q, &k, &v], keys.as_ref());
-                    out.slice(head, 0u64, HeadDim)
+        let topk = c.index.as_ref().map_or(0, |i| i.keep as u32);
+        let (out, saved_kv) = if let Some(dual) = dual {
+            let out = self.dual_step(
+                cache_slot,
+                w,
+                [&nope, &rope, &latent, &shared],
+                dual,
+                topk,
+                scale,
+            );
+            (out, None)
+        } else {
+            match &self.step {
+                None => {
+                    let bank = save_kv.then(|| {
+                        latent
+                            .concat(&shared)
+                            .reshape(rows([DimExpr::Const(1), LATENT + ROPE]))
+                    });
+                    let q = nope.concat(&rope);
+                    let [k, v] = keys_values(w, &latent, &shared);
+                    // Gated only: host lowering lacks narrow-value attention output.
+                    let pad = match gate {
+                        Some(_) => (c.nope + c.rope).saturating_sub(c.stack.head_dim),
+                        None => 0,
+                    };
+                    let out = if pad == 0 {
+                        m.attend(Mask::Causal, scale, [&q, &k, &v], keys.as_ref())
+                    } else {
+                        let v = v.concat(&k.slice(head, 0u64, pad).scale(0.0));
+                        let out = m.attend(Mask::Causal, scale, [&q, &k, &v], keys.as_ref());
+                        out.slice(head, 0u64, HeadDim)
+                    };
+                    (out, bank)
                 }
-            }
-            Some((slots, caches)) => {
-                let by = [*slots, self.positions];
-                let kv_row = latent
-                    .concat(&shared)
-                    .reshape(self.lead([DimExpr::Const(1), LATENT + ROPE]));
-                let k = kv_row.append(&caches[l].kv, by);
-                absorbed(
-                    m,
-                    w,
-                    [&nope, &rope],
-                    &k,
-                    (scale, by),
-                    keys.as_ref(),
-                    self.tree_meta,
-                )
+                Some((slots, caches)) => {
+                    let by = [*slots, self.positions];
+                    let kv_row = latent
+                        .concat(&shared)
+                        .reshape(self.lead([DimExpr::Const(1), LATENT + ROPE]));
+                    let k = kv_row.append(&caches[cache_slot].kv, by);
+                    let out = absorbed(
+                        m,
+                        w,
+                        [&nope, &rope],
+                        &k,
+                        (scale, by),
+                        keys.as_ref(),
+                        self.tree_meta,
+                    );
+                    (out, save_kv.then_some(k))
+                }
             }
         };
         let out = match gate {
@@ -575,7 +607,7 @@ impl Pass<'_> {
         };
         let o_in = heads.merge_in(out);
         self.note(CalibTap::OIn, &o_in);
-        (w.o.apply(&o_in), keys)
+        (w.o.apply(&o_in), keys, saved_kv)
     }
 
     /// Each query's best `INDEX_KEEP` visible keys.
@@ -772,11 +804,12 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let visual = vis.as_ref().map(|(_, e, mk)| (e, mk));
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
+    let total_caches = c.stack.layers + c.looped.map_or(0, LoopConfig::extra_caches);
     let cache = |l| Cache {
         kv: m.kept(kv_ty.clone()),
-        index: c.indexes(l).then(|| m.kept(idx_ty.clone())),
+        index: (l < c.stack.layers && c.indexes(l)).then(|| m.kept(idx_ty.clone())),
     };
-    let caches: Vec<Cache> = (0..c.stack.layers).map(cache).collect();
+    let caches: Vec<Cache> = (0..total_caches).map(cache).collect();
     let pass = Pass {
         m: &m,
         c,
@@ -841,23 +874,10 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let (tlogits, ttaps) = tpass.logits_taps(&body, embed.as_ref(), &ttok, &c.stack.taps);
     let _ = pick(&m, &tlogits, tallowed.as_ref(), ttaps.as_ref());
     // Snapshot KV compaction entry across all KV and indexer caches.
-    let [cs, csrc, cdst] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Slots, [Rows], DType::U32),
-            port(Role::CompactSrc, [Rows], DType::U32),
-            port(Role::CompactDst, [Rows], DType::U32),
-        ],
-    );
-    let mut compacts = Vec::with_capacity(caches.len() * 2);
-    for cache in &caches {
-        compacts.push(m.compact_kept(&cache.kv, &cs, &csrc, &cdst));
-        if let Some(idx) = &cache.index {
-            compacts.push(m.compact_kept(idx, &cs, &csrc, &cdst));
-        }
-    }
-    let outs: Vec<(Role, &Tensor)> = compacts.iter().map(|t| (Role::CompactDst, t)).collect();
-    m.finish_many(&outs)
+    let kept = caches
+        .iter()
+        .flat_map(|c| std::iter::once(&c.kv).chain(c.index.iter()));
+    crate::compact_kv_entry(&m, kept)
 }
 
 /// Allocates one kept MLA KV cache.
@@ -897,7 +917,8 @@ pub(crate) fn gated_attention_with(
         step: slots.zip(slice),
         calib: CalibTaps::default(),
     };
-    pass.mla(0, attn, h, Keys::All, (Some(gate), &[])).0
+    pass.mla(0, 0, attn, h, Keys::All, (Some(gate), &[]), false)
+        .0
 }
 
 /// Low-rank attention with a sigmoid gate on each head.
@@ -959,7 +980,7 @@ pub(crate) fn step_layer<R: Routed>(
     let [out] = m.composite(Composite::Layer, || {
         let h = x.rms_norm(&attn.norm, c.eps);
         let [a] = m.composite(Composite::Attention, || {
-            [pass.mla(0, attn, &h, read, (None, &[])).0]
+            [pass.mla(0, 0, attn, &h, read, (None, &[]), false).0]
         });
         let x = x.add(&a);
         let h = x.rms_norm(mlp_norm, c.eps);

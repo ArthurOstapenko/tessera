@@ -113,6 +113,7 @@ fn build(ragged: bool, ratio: usize) -> (Graph, Vec<Tensor>) {
         scale: 0.25,
         topk: 3,
         ragged,
+        no_sinks: false,
     };
     let out = if !ragged {
         let f = |s: Vec<DimExpr>| p(s, DType::F32);

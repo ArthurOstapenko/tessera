@@ -15,7 +15,7 @@ use tessera_engine::form::BF16_FORM;
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
 use tessera_engine::hf::ROPE_THETA;
 use tessera_engine::mla::{
-    Config, Index, Moe, RopeScale, RotatedMoe, program, stepper, stepper_host_embed,
+    Config, Index, LoopConfig, Moe, RopeScale, RotatedMoe, program, stepper, stepper_host_embed,
 };
 use tessera_engine::rope_scale::{Base, Params, scale, yarn_mscale};
 use tessera_engine::{Linear, PleConfig, Site, Stack, Steps};
@@ -46,7 +46,7 @@ const GLM53_VISION: Glm53VisionSpec = Glm53VisionSpec {
     sidecars: &GLM53_VISION_SIDECARS,
 };
 
-/// Whether `json` reads as a DeepSeek-style config.
+/// Whether `json` reads as a DeepSeek-style or GLM-loop config.
 fn probe(json: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
         return false;
@@ -60,7 +60,7 @@ fn probe(json: &str) -> bool {
     {
         return false;
     }
-    serde_json::from_str::<Hf>(json).is_ok_and(|h| h.theta().is_some())
+    parse_hf(&v).is_ok_and(|h| h.theta().is_some())
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built, Box<dyn Error + Send + Sync>> {
@@ -82,7 +82,10 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built, Box<dyn Error + Send + Sync>> {
 fn part(_: &Arch, cut: &Cut) -> Result<Part, Box<dyn Error + Send + Sync>> {
     let [seqs, context] = cut.sized(256);
     let mut cfg = config(cut.json, seqs, context)?;
-    if cfg.stack.hidden == GLM53_HIDDEN && vision_offer(&cut.dir, cut.overrides)?.is_some() {
+    if cfg.looped.is_none()
+        && cfg.stack.hidden == GLM53_HIDDEN
+        && vision_offer(&cut.dir, cut.overrides)?.is_some()
+    {
         cfg.multimodal = true;
     }
     let layers = cfg.stack.layers;
@@ -102,6 +105,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part, Box<dyn Error + Send + Sync>> {
 }
 
 const MLA_EMBED_STEM: &str = "model.embed_tokens";
+const GLM_LOOP_EMBED_STEM: &str = "model.language_model.embed_tokens";
 
 /// `offer`, with host rotary tables when `cfg` scales its rotation.
 pub fn with_tables(offer: Box<dyn Offer>, cfg: &Config) -> Box<dyn Offer> {
@@ -122,7 +126,7 @@ pub fn host_embed(
         manifest,
         vocab,
         user,
-        &[MLA_EMBED_STEM],
+        &[MLA_EMBED_STEM, GLM_LOOP_EMBED_STEM],
         Some(want),
     )
 }
@@ -179,7 +183,56 @@ struct Hf {
     index_head_dim: Option<u64>,
     index_topk: Option<u64>,
     index_topk_freq: Option<u64>,
+    indexer_types: Option<Vec<String>>,
     indexer_rope_interleave: Option<bool>,
+    /// GLM-5.4 (`glm_loop`) looped middle-block parameters.
+    loop_prelude_layers: Option<u64>,
+    loop_layers: Option<u64>,
+    loop_cycles: Option<u64>,
+    loop_coda_layers: Option<u64>,
+    loop_swa_window: Option<u64>,
+}
+
+/// Parses flat MLA config or `glm_loop` nested `text_config`.
+fn parse_hf(v: &serde_json::Value) -> Result<Hf, serde_json::Error> {
+    if v["model_type"].as_str() == Some("glm_loop")
+        && let Some(tc) = v.get("text_config")
+    {
+        return serde_json::from_value(tc.clone());
+    }
+    serde_json::from_value(v.clone())
+}
+
+/// Infers `every` from `indexer_types` and verifies the periodic schedule.
+fn indexer_every(types: &[String], layers: u64, dense: u64) -> Result<u64, serde_json::Error> {
+    let err = |msg: String| serde::de::Error::custom(format_args!("config.json: {msg}"));
+    if types.len() != layers as usize {
+        return Err(err(format!(
+            "indexer_types length {} != num_hidden_layers {layers}",
+            types.len()
+        )));
+    }
+    let next_full = types
+        .iter()
+        .enumerate()
+        .skip(dense as usize)
+        .find(|(_, kind)| kind.as_str() == "full")
+        .map(|(i, _)| (i as u64) + 1 - dense);
+    let every = next_full.unwrap_or(1);
+    for (l, kind) in types.iter().enumerate() {
+        let want_full = (l as u64) < dense || ((l as u64) + 1 - dense).is_multiple_of(every);
+        let is_full = match kind.as_str() {
+            "full" => true,
+            "shared" => false,
+            other => return Err(err(format!("unknown indexer_types[{l}]={other:?}"))),
+        };
+        if is_full != want_full {
+            return Err(err(format!(
+                "non-periodic indexer_types[{l}]={kind:?} for dense={dense}, every={every}"
+            )));
+        }
+    }
+    Ok(every)
 }
 
 impl Hf {
@@ -219,7 +272,8 @@ impl Hf {
 
 /// The model `json` describes: `seqs` sequences of `context` rows.
 pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json::Error> {
-    let h: Hf = serde_json::from_str(json)?;
+    let v: serde_json::Value = serde_json::from_str(json)?;
+    let h: Hf = parse_hf(&v)?;
     let sizes = [
         h.vocab_size,
         h.hidden_size,
@@ -228,14 +282,41 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         h.v_head_dim,
         h.moe_intermediate_size,
     ];
+    let every = match (&h.indexer_types, h.index_topk_freq) {
+        (Some(types), _) => indexer_every(types, h.num_hidden_layers, h.first_k_dense_replace)?,
+        (None, freq) => freq.unwrap_or(1),
+    };
     let index = match (h.index_n_heads, h.index_head_dim, h.index_topk) {
         (Some(heads), Some(dim), Some(keep)) => Some(Index {
             heads,
             dim,
             keep,
-            every: h.index_topk_freq.unwrap_or(1),
+            every,
             rope_interleave: h.indexer_rope_interleave.unwrap_or(true),
         }),
+        _ => None,
+    };
+    let looped = match (
+        h.loop_prelude_layers,
+        h.loop_layers,
+        h.loop_cycles,
+        h.loop_coda_layers,
+        h.loop_swa_window,
+    ) {
+        (Some(prelude), Some(layers), Some(cycles), Some(coda), Some(swa_window)) if cycles > 1 => {
+            if prelude + layers + coda != h.num_hidden_layers || layers == 0 || swa_window == 0 {
+                return Err(serde::de::Error::custom(
+                    "config.json: invalid glm_loop region counts",
+                ));
+            }
+            Some(LoopConfig {
+                prelude,
+                layers,
+                cycles,
+                coda,
+                swa_window,
+            })
+        }
         _ => None,
     };
     let theta = h
@@ -258,6 +339,7 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         eps: h.rms_norm_eps,
         multimodal: false,
         tree_verify: false,
+        looped,
     })
 }
 
@@ -294,7 +376,18 @@ pub fn attn_rules(
     indexer_prefix: Option<&str>,
     rules: &mut Vec<Rule>,
 ) {
-    let at = format!("model.layers.{layer}");
+    attn_rules_under("model", layer, attn_prefix, mlp_norm, indexer_prefix, rules);
+}
+
+fn attn_rules_under(
+    root: &str,
+    layer: u64,
+    attn_prefix: &str,
+    mlp_norm: &str,
+    indexer_prefix: Option<&str>,
+    rules: &mut Vec<Rule>,
+) {
+    let at = format!("{root}.layers.{layer}");
     for (field, stem) in ATTENTION {
         rules.push((format!("{attn_prefix}.{field}"), format!("{at}.{stem}")));
     }
@@ -311,7 +404,11 @@ pub fn attn_rules(
 
 /// Adds routed and shared expert rules for one MoE layer.
 pub fn moe_rules(layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Rule>) {
-    let at = format!("model.layers.{layer}");
+    moe_rules_under("model", layer, moe_prefix, rotated, rules);
+}
+
+fn moe_rules_under(root: &str, layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Rule>) {
+    let at = format!("{root}.layers.{layer}");
     rules.push((format!("{moe_prefix}.router"), format!("{at}.mlp.gate")));
     rules.push((
         format!("{moe_prefix}.router_bias"),
@@ -344,11 +441,28 @@ pub fn moe_rules(layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Ru
 
 /// Each weight's HF slice. `rotated` names GLM's exlr8 experts.
 pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
+    let root = if c.looped.is_some() {
+        "model.language_model"
+    } else {
+        "model"
+    };
     let mut rules: Vec<Rule> = Vec::new();
-    rules.push(("embed".into(), MLA_EMBED_STEM.into()));
-    rules.push(("norm".into(), "model.norm".into()));
+    rules.push(("embed".into(), format!("{root}.embed_tokens")));
+    rules.push(("norm".into(), format!("{root}.norm")));
     rules.push(("head".into(), "lm_head".into()));
     rules.extend(rope::rules(c.rope_scale.is_some()));
+    if let Some(lp) = c.looped {
+        for cycle in 0..lp.cycles {
+            rules.push((
+                format!("loop_gates.{cycle}.proj"),
+                format!("loop_region_gate_1_{cycle}"),
+            ));
+            rules.push((
+                format!("loop_gates.{cycle}.bias"),
+                format!("loop_region_gate_1_{cycle}.bias"),
+            ));
+        }
+    }
     let mut indexers = 0;
     for l in 0..c.stack.layers {
         let idx = c.indexes(l).then(|| {
@@ -356,7 +470,8 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             indexers += 1;
             p
         });
-        attn_rules(
+        attn_rules_under(
+            root,
             l,
             &format!("attn.{l}"),
             &format!("mlp_norm.{l}"),
@@ -365,13 +480,13 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
         );
         // Routed layers count from the first one.
         let Some(m) = l.checked_sub(c.dense_layers) else {
-            let at = format!("model.layers.{l}");
+            let at = format!("{root}.layers.{l}");
             for (field, stem) in MLP {
                 rules.push((format!("dense.{l}.{field}"), format!("{at}.mlp.{stem}")));
             }
             continue;
         };
-        moe_rules(l, &format!("moe.{m}"), rotated, &mut rules);
+        moe_rules_under(root, l, &format!("moe.{m}"), rotated, &mut rules);
     }
     rules
 }
@@ -564,7 +679,7 @@ pub(super) fn glm53_vision_desc(
 /// Describes the GLM-5.3 vision sidecar when present for `ask`.
 pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error + Send + Sync>> {
     let cfg = config(ask.json, 1, 1)?;
-    if cfg.stack.hidden != GLM53_HIDDEN {
+    if cfg.looped.is_some() || cfg.stack.hidden != GLM53_HIDDEN {
         return Ok(None);
     }
     glm53_vision_desc(ask, GLM53_VISION)
@@ -644,6 +759,7 @@ fn open(
     };
     let mut config = config(json, seqs, context)?;
     if step.is_some()
+        && config.looped.is_none()
         && config.stack.hidden == GLM53_HIDDEN
         && let Some(ov) = overrides
         && vision_offer(dir, ov)?.is_some()

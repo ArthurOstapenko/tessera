@@ -141,9 +141,9 @@ ops! {
         reduces: true,
         pin: Pin::Attention,
     }
-    /// Shared-softmax MQA over window, picked keys, sinks.
+    /// Shared-softmax MQA over window, picked keys, optional sinks.
     DualAttend(d: DualAttend) => {
-        args: 5 + 2 * usize::from(d.ragged),
+        args: d.arity(),
         reduces: true,
         pin: Pin::Attention,
     }

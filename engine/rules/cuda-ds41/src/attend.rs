@@ -432,6 +432,9 @@ fn build_da(
     let Term::Op(Op::DualAttend(cfg)) = &node.term else {
         return None;
     };
+    if cfg.no_sinks {
+        return None;
+    }
     let [q, swa, comp, ids, sinks] = [
         node.args[0],
         node.args[1],

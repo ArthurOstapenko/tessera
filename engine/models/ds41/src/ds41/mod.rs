@@ -783,6 +783,7 @@ impl Pass<'_> {
                     scale,
                     topk: c.index.topk as u32,
                     ragged: step_ids.is_some(),
+                    no_sinks: false,
                 };
                 let comp_kv = shared.comp.as_ref().expect("shared comp_kv");
                 let ids = shared.ids.as_ref().expect("shared topk ids");

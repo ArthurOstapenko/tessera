@@ -621,39 +621,55 @@ pub(crate) fn dual_attend(
     need(d.window > 0 && d.ratio > 0, ErrorKind::Value, || {
         "dual_attend requires positive window and ratio".into()
     })?;
-    let (q, swa, comp, ids, sinks) = (a[0], a[1], a[2], a[3], a[4]);
+    let (q, swa, comp, ids) = (a[0], a[1], a[2], a[3]);
+    let sinks = (!d.no_sinks).then(|| a[4]);
     let lead = if d.ragged { 1 } else { 2 };
     let (head_ax, dim_ax) = (lead, lead + 1);
-    let comp_ok = comp.rank() == 3
-        && if d.ragged {
+    let comp_dim = match comp.rank() {
+        3 => Some(&comp.shape.0[2]),
+        4 if same(&g.dims, &comp.shape.0[2], &DimExpr::Const(1))? => Some(&comp.shape.0[3]),
+        _ => None,
+    };
+    let comp_ok = if let Some(cd) = comp_dim {
+        if d.ragged {
             same(&g.dims, &swa.shape.0[0], &comp.shape.0[0])?
                 && same(&g.dims, &swa.shape.0[1], &comp.shape.0[1])?
                 && same(
                     &g.dims,
-                    &(comp.shape.0[2].clone() * u64::from(d.ratio)),
+                    &(cd.clone() * u64::from(d.ratio)),
                     &q.shape.0[dim_ax],
                 )?
         } else {
             same_shape(&g.dims, &front(&comp.shape, 2), &front(&q.shape, 2))?
-                && same(&g.dims, &comp.shape.0[2], &q.shape.0[dim_ax])?
-        };
+                && same(&g.dims, cd, &q.shape.0[dim_ax])?
+        }
+    } else {
+        false
+    };
+    let sinks_ok = match sinks {
+        Some(s) => s.rank() == 1 && same(&g.dims, &s.shape.0[0], &q.shape.0[head_ax])?,
+        None => true,
+    };
     let fits = q.rank() == lead + 2
         && swa.rank() == 4
-        && sinks.rank() == 1
+        && sinks_ok
         && same(&g.dims, &swa.shape.0[2], &DimExpr::Const(1))?
         && same(&g.dims, &swa.shape.0[3], &q.shape.0[dim_ax])?
-        && same(&g.dims, &sinks.shape.0[0], &q.shape.0[head_ax])?
         && (d.ragged || same_shape(&g.dims, &front(&swa.shape, 2), &front(&q.shape, 2))?)
         && comp_ok;
     need(fits, ErrorKind::Shape, || {
         format!(
-            "dual_attend mismatch: q={}, swa={}, comp={}, sinks={}",
-            q.shape, swa.shape, comp.shape, sinks.shape
+            "dual_attend mismatch: q={}, swa={}, comp={}, sinks={:?}",
+            q.shape,
+            swa.shape,
+            comp.shape,
+            sinks.map(|s| &s.shape)
         )
     })?;
     key_lists(&g.dims, ids, q, lead)?;
     need(
-        [q, swa, comp, sinks].iter().all(|t| t.dtype.is_float()),
+        [q, swa, comp].iter().all(|t| t.dtype.is_float())
+            && sinks.is_none_or(|s| s.dtype.is_float()),
         ErrorKind::DType,
         || "dual_attend requires float inputs".into(),
     )?;
@@ -670,17 +686,19 @@ pub(crate) fn dual_attend(
     need(
         swa.placement == Placement::Replicated
             && comp.placement == Placement::Replicated
-            && sinks.placement == want_sinks,
+            && sinks.is_none_or(|s| s.placement == want_sinks),
         ErrorKind::Placement,
         || {
             format!(
                 "dual_attend placement mismatch: q={:?}, sinks={:?}",
-                q.placement, sinks.placement
+                q.placement,
+                sinks.map(|s| s.placement)
             )
         },
     )?;
     if d.ragged {
-        row_ids(&g.dims, &q.shape, a[5], a[6])?;
+        let off = 5 - usize::from(d.no_sinks);
+        row_ids(&g.dims, &q.shape, a[off], a[off + 1])?;
     }
     Ok(q.clone())
 }

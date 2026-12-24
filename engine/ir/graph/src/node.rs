@@ -415,7 +415,7 @@ impl SparseIndex {
     }
 }
 
-/// Shared-softmax MQA over sliding window, picked keys, sinks.
+/// Shared-softmax MQA over sliding window, picked keys, optional sinks.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DualAttend {
@@ -427,6 +427,16 @@ pub struct DualAttend {
     pub topk: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ragged: bool,
+    /// Omits the per-head attention sink argument when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_sinks: bool,
+}
+
+impl DualAttend {
+    /// Input count: `q, swa, comp, ids[, sinks][, slots, positions]`.
+    pub fn arity(self) -> usize {
+        5 - usize::from(self.no_sinks) + 2 * usize::from(self.ragged)
+    }
 }
 
 /// Multi-axis rotary parameters for QSA block keys.

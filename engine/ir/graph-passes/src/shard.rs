@@ -765,8 +765,12 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
             continue;
         }
         if matches!(node.op, Op::Hca(_) | Op::DualAttend(_)) {
-            let si = if matches!(node.op, Op::Hca(_)) { 8 } else { 4 };
             pending.push(node.args[0]);
+            let si = match node.op {
+                Op::Hca(_) => 8,
+                Op::DualAttend(d) if !d.no_sinks => 4,
+                _ => continue,
+            };
             col_weights
                 .extend(whole_weight(g, node.args[si], 1).then(|| weight_idx(node.args[si])));
             continue;

@@ -155,7 +155,7 @@ fn pairs_quant_forms() {
     let df = |n: &str| offer.is_decoded_float(&format!("l0.{n}.weight"));
     let decoded = ["gate_proj", "q_proj", "v_proj", "norm"].map(df);
     assert_eq!(decoded, [true, false, false, false]);
-    // Direct `Quant::new` with explicit `Scheme::Fp8`.
+    // Direct `Quant::new` with `Scheme::Fp8` and `Scheme::MxFp4`.
     let shards = Shards::from_files(vec![File::open(&dir.join("model.safetensors")).unwrap()]);
     let fp8_only = Quant::new(
         shards,
@@ -164,6 +164,10 @@ fn pairs_quant_forms() {
         },
     );
     assert_eq!(fp8_only.floats("l0.gate_proj.weight").unwrap(), want_fp8);
+    let shards = Shards::from_files(vec![File::open(&dir.join("model.safetensors")).unwrap()]);
+    let mx4_fp8 = Quant::new(shards, Scheme::MxFp4);
+    assert_eq!(mx4_fp8.packed("l0.k_proj.weight").unwrap(), mxfp4_want);
+    assert_eq!(mx4_fp8.floats("l0.gate_proj.weight").unwrap(), want_fp8);
 }
 
 #[test]

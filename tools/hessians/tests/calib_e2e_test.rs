@@ -27,6 +27,7 @@ fn toy_mla() -> mla::Config {
         eps: 1e-6,
         multimodal: false,
         tree_verify: false,
+        looped: None,
     }
 }
 

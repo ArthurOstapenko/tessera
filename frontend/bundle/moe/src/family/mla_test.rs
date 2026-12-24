@@ -248,3 +248,65 @@ fn glm53f_multimodal_inputs() {
     let p = tessera_engine::glm53f::program::<tessera_engine::glm53f::Plain>(&small);
     assert_eq!(p.entries[0].inputs.len(), 4);
 }
+
+#[test]
+fn glm_loop_rules() {
+    let json = r#"{
+      "model_type": "glm_loop",
+      "text_config": {
+        "vocab_size": 64, "hidden_size": 128, "num_hidden_layers": 4,
+        "num_attention_heads": 2, "q_lora_rank": 32, "kv_lora_rank": 32,
+        "qk_nope_head_dim": 16, "qk_rope_head_dim": 16, "v_head_dim": 32,
+        "intermediate_size": 128, "moe_intermediate_size": 128,
+        "n_routed_experts": 2, "num_experts_per_tok": 2, "first_k_dense_replace": 1,
+        "routed_scaling_factor": 2.5, "rope_parameters": {"rope_theta": 8000000},
+        "rms_norm_eps": 1e-5, "index_n_heads": 2, "index_head_dim": 32,
+        "index_topk": 4, "indexer_rope_interleave": true,
+        "indexer_types": ["full", "shared", "full", "shared"],
+        "loop_prelude_layers": 1, "loop_layers": 2, "loop_cycles": 2,
+        "loop_coda_layers": 1, "loop_swa_window": 4
+      }
+    }"#;
+    assert_eq!(spot(json).unwrap().name, "mla");
+    let c = config(json, 1, 16).unwrap();
+    let lp = c.looped.expect("loop config");
+    assert_eq!(
+        (lp.prelude, lp.layers, lp.cycles, lp.coda, lp.swa_window),
+        (1, 2, 2, 1, 4)
+    );
+    assert_eq!(c.index.unwrap().every, 2);
+    let g = program::<Moe>(&c);
+    let rs = rules(&c, false);
+    let mut slices = Vec::new();
+    for w in &g.weights {
+        let path = PathSeg::dotted(&w.path);
+        let (_, stem) = rs.iter().find(|(p, _)| *p == path).expect(&path);
+        let shape = shape_of(&g, &w.ty.shape);
+        if stem.contains("{}") {
+            for e in 0..shape[0] {
+                let name = format!("{}.weight", stem.replace("{}", &e.to_string()));
+                slices.push(slice(name, shape[1..].to_vec(), Stored::F32));
+            }
+        } else {
+            let name = if stem.ends_with("bias") {
+                stem.clone()
+            } else {
+                format!("{stem}.weight")
+            };
+            slices.push(slice(name, shape, Stored::F32));
+        }
+    }
+    let claims = resolve(&g, &slices, &[&rs]).unwrap();
+    assert_eq!(claims.len(), g.weights.len());
+    assert!(
+        slices
+            .iter()
+            .any(|s| s.name == "loop_region_gate_1_0.weight")
+    );
+    assert!(slices.iter().any(|s| s.name == "loop_region_gate_1_1.bias"));
+    assert!(
+        slices
+            .iter()
+            .any(|s| s.name == "model.language_model.embed_tokens.weight")
+    );
+}

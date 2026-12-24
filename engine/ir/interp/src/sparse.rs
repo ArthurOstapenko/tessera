@@ -260,7 +260,11 @@ fn attend_key(q: &[f32], k: &[f32], scale: f32, m: &mut f32, l: &mut f32, acc: &
     }
     let sc = dot * scale;
     let m_new = (*m).max(sc);
-    let corr = (*m - m_new).exp();
+    let corr = if *m == f32::NEG_INFINITY {
+        0.0
+    } else {
+        (*m - m_new).exp()
+    };
     let pr = (sc - m_new).exp();
     *m = m_new;
     *l = *l * corr + pr;
@@ -269,17 +273,18 @@ fn attend_key(q: &[f32], k: &[f32], scale: f32, m: &mut f32, l: &mut f32, acc: &
     }
 }
 
-/// Shared-softmax MQA attention over SWA keys, picked compressed keys, sinks.
+/// Shared-softmax MQA attention over SWA keys, picked keys, optional sinks.
 pub(crate) fn dual_attend(cfg: DualAttend, args: &[&Tensor]) -> Result<Tensor, Error> {
     let (q, swa, comp) = (args[0].floats()?, args[1].floats()?, args[2].floats()?);
-    let (ids, sinks) = (args[3].indices()?, args[4].floats()?);
+    let ids = args[3].indices()?;
+    let sinks = (!cfg.no_sinks).then(|| args[4].floats()).transpose()?;
     let [seqs, ctx, _, dim] = [
         args[1].shape[0],
         args[1].shape[1],
         args[1].shape[2],
         args[1].shape[3],
     ];
-    let cd = args[2].shape[2];
+    let cd = *args[2].shape.last().unwrap();
     let id_w = *args[3].shape.last().unwrap();
     let topk = if cfg.topk > 0 {
         (cfg.topk as usize).min(id_w)
@@ -291,8 +296,9 @@ pub(crate) fn dual_attend(cfg: DualAttend, args: &[&Tensor]) -> Result<Tensor, E
     } else {
         (args[0].shape[0] * args[0].shape[1], args[0].shape[2])
     };
+    let off = 5 - usize::from(cfg.no_sinks);
     let (slots, pos) = if cfg.ragged {
-        (Some(args[5].indices()?), Some(args[6].indices()?))
+        (Some(args[off].indices()?), Some(args[off + 1].indices()?))
     } else {
         (None, None)
     };
@@ -310,10 +316,13 @@ pub(crate) fn dual_attend(cfg: DualAttend, args: &[&Tensor]) -> Result<Tensor, E
         let lo = (p + 1).saturating_sub(win);
         let klen = (p + 1) / ratio;
         let row_ids = &ids[r * id_w..r * id_w + topk];
-        for (h, &sink) in sinks.iter().enumerate().take(heads) {
+        for h in 0..heads {
             let qo = (r * heads + h) * dim;
             let qh = &q[qo..qo + dim];
-            let (mut m, mut l) = (sink, 1.0f32);
+            let (mut m, mut l) = match sinks {
+                Some(sk) => (sk[h], 1.0f32),
+                None => (f32::NEG_INFINITY, 0.0f32),
+            };
             acc.fill(0.0);
             for t in lo..=p {
                 let ko = (s * ctx + t) * dim;

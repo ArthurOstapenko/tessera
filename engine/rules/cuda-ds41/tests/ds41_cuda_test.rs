@@ -115,7 +115,7 @@ fn ds41_pipe_graph_opt(cfg: PipeCfg, with_rope: bool) -> Graph {
     });
     let idx = op(si(ctopk, false, 0), vec![idx_q, idx_w, ck, slots, pos], u32t(vec![rw(), c(u64::from(topk + ctopk))]));
     drop(op);
-    let da = Op::DualAttend(DualAttend { scale: 1.0 / (dim as f32).sqrt(), window, ratio, topk, ragged: true });
+    let da = Op::DualAttend(DualAttend { scale: 1.0 / (dim as f32).sqrt(), window, ratio, topk, ragged: true, no_sinks: false });
     let q_in = cs.map_or(q, |(cos, sin)| push_rope_heads(&mut g, q, cos, sin, false));
     let out0 = push_node(&mut g, da, vec![q_in, swa, comp, idx, sinks, slots, pos], TensorType::new([Rows, Heads, HeadDim], DType::F32));
     let out = cs.map_or(out0, |(cos, sin)| push_rope_heads(&mut g, out0, cos, sin, true));

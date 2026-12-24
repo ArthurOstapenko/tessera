@@ -149,7 +149,7 @@ impl Scheme {
     pub(crate) fn allows_fp8(&self) -> bool {
         matches!(
             self,
-            Self::Fp8 { .. } | Self::MixedFp8 { .. } | Self::NvFp4 | Self::Mixed
+            Self::Fp8 { .. } | Self::MixedFp8 { .. } | Self::NvFp4 | Self::MxFp4 | Self::Mixed
         )
     }
 

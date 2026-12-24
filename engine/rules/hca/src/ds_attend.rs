@@ -16,7 +16,7 @@ mqa_attend_kernel! {
     mid_u32: [swa_stride],
     extra_build: [id_stride, topk, cd],
     extra_forms: [comp_form],
-    vars: (swa, seqs, ctx, ratio, window, dim, row, s, p, d0, d1, idx, valid, kv0, kv1),
+    vars: (swa, seqs, ctx, ratio, window, dim, row, s, p, d0, d1, d2, idx, valid, kv0, kv1, kv2),
     setup: {
         let lo = if p + 1 > window { p + 1 - window } else { 0 };
         let n_swa = p + 1 - lo;
@@ -43,6 +43,9 @@ mqa_attend_kernel! {
             if d1 < dim {
                 kv1 = swa[off + d1 as u64];
             }
+            if d2 < dim {
+                kv2 = swa[off + d2 as u64];
+            }
         } else {
             let j = ids[id_base + (idx - n_swa) as u64];
             if j >= klen {
@@ -58,6 +61,9 @@ mqa_attend_kernel! {
                 }
                 if d1 < dim {
                     kv1 = comp[off + d1 as u64];
+                }
+                if d2 < dim {
+                    kv2 = comp[off + d2 as u64];
                 }
             }
         }
@@ -77,12 +83,13 @@ mqa_attend_kernel! {
     launches = da_launches,
     shape = Shape::grid((self.spec.groups().max(1), 1), ATTN_THREADS as usize),
     load = da_load,
-    load_key = tessera_lower::load_key((self.spec.key(), self.swa_stride, self.swa_mode, self.ratio, self.window, self.id_stride, self.topk, self.cd, self.has_dep, self.comp_form.name())),
+    load_key = tessera_lower::load_key((self.spec.key(), self.swa_stride, self.swa_mode, self.ratio, self.window, self.id_stride, self.topk, self.cd, self.has_dep, self.no_sinks, self.comp_form.name())),
     unproven,
 )]
 struct DualAttendStep {
     spec: AttendSpec,
     has_dep: bool,
+    no_sinks: bool,
     swa_mode: u32,
     swa_stride: usize,
     ratio: usize,
@@ -98,13 +105,12 @@ fn da_emits(k: &DualAttendStep, form: &dyn Stored) -> bool {
 }
 
 fn da_accepts(k: &DualAttendStep, input: usize, form: &dyn Stored) -> bool {
-    k.spec.accepts(
-        input,
-        form,
-        &[k.comp_form.name(), "u32", "f32"],
-        true,
-        k.has_dep,
-    )
+    let mid: &[&str] = if k.no_sinks {
+        &[k.comp_form.name(), "u32"]
+    } else {
+        &[k.comp_form.name(), "u32", "f32"]
+    };
+    k.spec.accepts(input, form, mid, true, k.has_dep)
 }
 
 fn da_source(k: &DualAttendStep) -> Source {
@@ -117,6 +123,7 @@ fn da_source(k: &DualAttendStep) -> Source {
         s.dim as u32,
         k.cd as u32,
     ];
+    let hs = u32::from(!k.no_sinks);
     let raw = match (s.ragged, k.swa_mode) {
         (false, _) => ds_dual_attend_ir::<false, 0>(
             r,
@@ -125,6 +132,7 @@ fn da_source(k: &DualAttendStep) -> Source {
             tk,
             cd,
             d,
+            hs,
             s.hg,
             s.q_form,
             s.swa_form,
@@ -138,6 +146,7 @@ fn da_source(k: &DualAttendStep) -> Source {
             tk,
             cd,
             d,
+            hs,
             s.hg,
             s.q_form,
             s.swa_form,
@@ -151,6 +160,7 @@ fn da_source(k: &DualAttendStep) -> Source {
             tk,
             cd,
             d,
+            hs,
             s.hg,
             s.q_form,
             s.swa_form,
@@ -164,6 +174,7 @@ fn da_source(k: &DualAttendStep) -> Source {
             tk,
             cd,
             d,
+            hs,
             s.hg,
             s.q_form,
             s.swa_form,
@@ -176,10 +187,11 @@ fn da_source(k: &DualAttendStep) -> Source {
         s.ragged,
         s.kept,
         format!(
-            "plan_ds_da_{}_{}_g{}",
+            "plan_ds_da_{}_{}_g{}_s{}",
             usize::from(s.ragged),
             k.swa_mode,
-            s.hg
+            s.hg,
+            hs
         ),
         &[s.q_form, s.swa_form, k.comp_form, s.out_form],
         &[r, w, is, tk, d],
@@ -187,7 +199,8 @@ fn da_source(k: &DualAttendStep) -> Source {
 }
 
 fn da_launches(k: &DualAttendStep, step: &Step) -> Vec<Launch> {
-    k.spec.launch(step, 5, 3, &[k.swa_stride])
+    let n_base = 5 - usize::from(k.no_sinks);
+    k.spec.launch(step, n_base, 3, &[k.swa_stride], k.no_sinks)
 }
 
 fn da_load(k: &DualAttendStep, _: usize) -> Option<Load> {
@@ -206,13 +219,8 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Term::Op(Op::DualAttend(cfg)) = &node.term else {
         return None;
     };
-    let [q, swa, comp, ids, sinks] = [
-        node.args[0],
-        node.args[1],
-        node.args[2],
-        node.args[3],
-        node.args[4],
-    ];
+    let [q, swa, comp, ids] = [node.args[0], node.args[1], node.args[2], node.args[3]];
+    let sinks = (!cfg.no_sinks).then(|| node.args[4]);
     let id_stride = *tree.node(ids).shape.last()?;
     let topk = if cfg.topk > 0 {
         (cfg.topk as usize).min(id_stride)
@@ -247,8 +255,9 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let (_, swa_l, swa_ctx) = tree.kept_layout(swa_i)?;
         let cn = tree.node(comp);
-        let &[_, _, cd] = &cn.shape[..] else {
-            return None;
+        let cd = match cn.shape.as_slice() {
+            &[_, _, cd] | &[_, _, 1, cd] => cd,
+            _ => return None,
         };
         let (ci, comp_read, dep, cf) = crate::kept_comp(tree, comp)?;
         let (_, comp_l, ctx) = tree.kept_layout(ci)?;
@@ -303,19 +312,17 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
             plain(tree.node(comp).form),
         )
     };
-    if dim > 2 * ATTN_THREADS as usize {
+    if dim > 3 * ATTN_THREADS as usize {
         return None;
     }
-    let mut reads = vec![
-        Read::Node(q),
-        Read::Node(swa),
-        comp_read,
-        Read::Node(ids),
-        Read::Node(sinks),
-    ];
+    let mut reads = vec![Read::Node(q), Read::Node(swa), comp_read, Read::Node(ids)];
+    if let Some(sk) = sinks {
+        reads.push(Read::Node(sk));
+    }
     if cfg.ragged {
-        reads.push(Read::Node(node.args[5]));
-        reads.push(Read::Node(node.args[6]));
+        let off = 5 - usize::from(cfg.no_sinks);
+        reads.push(Read::Node(node.args[off]));
+        reads.push(Read::Node(node.args[off + 1]));
     }
     if let Some(d) = dep {
         reads.push(d);
@@ -339,6 +346,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
             out_form: writable(node.form),
         },
         has_dep: dep.is_some(),
+        no_sinks: cfg.no_sinks,
         swa_mode,
         swa_stride,
         ratio: cfg.ratio as usize,

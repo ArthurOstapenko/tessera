@@ -32,8 +32,8 @@ macro_rules! mqa_attend_kernel {
         extra_forms: [ $( $ef:ident ),* ],
         vars: (
             $swa:ident, $seqs:ident, $ctx:ident, $ratio:ident, $window:ident, $dim:ident,
-            $row:ident, $s:ident, $p:ident, $d0:ident, $d1:ident,
-            $idx:ident, $valid:ident, $kv0:ident, $kv1:ident
+            $row:ident, $s:ident, $p:ident, $d0:ident, $d1:ident, $d2:ident,
+            $idx:ident, $valid:ident, $kv0:ident, $kv1:ident, $kv2:ident
         ),
         setup: { $($setup:tt)* },
         count: { $($count:tt)* },
@@ -59,6 +59,7 @@ macro_rules! mqa_attend_kernel {
             #[build] $window: u32,
             $( #[build] $eb: u32, )*
             #[build] $dim: u32,
+            #[build] has_sinks: u32,
             #[build] hg: usize,
             scale: f32,
             #[build] q_form: &'static dyn Stored,
@@ -75,6 +76,7 @@ macro_rules! mqa_attend_kernel {
             let h0 = (group % head_groups) * hg as u32;
             let $d0 = lid();
             let $d1 = $d0 + crate::attend::ATTN_THREADS;
+            let $d2 = $d1 + crate::attend::ATTN_THREADS;
             let $s = if $ragged { slots[$row as u64] } else { $row / $ctx };
             let $p = if $ragged {
                 positions[$row as u64]
@@ -84,8 +86,10 @@ macro_rules! mqa_attend_kernel {
             let in_bounds = !$ragged || ($s < $seqs && $p < $ctx);
             let mut q_lo = local::<f32>(hg);
             let mut q_hi = local::<f32>(hg);
+            let mut q_ex = local::<f32>(hg);
             let mut o_lo = local::<f32>(hg);
             let mut o_hi = local::<f32>(hg);
+            let mut o_ex = local::<f32>(hg);
             let mut best = local::<f32>(hg);
             let mut denom = local::<f32>(hg);
             for h in (0..hg as u32).unroll(hg as u32) {
@@ -93,7 +97,8 @@ macro_rules! mqa_attend_kernel {
                 let hi = h as usize;
                 o_lo[hi] = 0.0f32;
                 o_hi[hi] = 0.0f32;
-                denom[hi] = 1.0f32;
+                o_ex[hi] = 0.0f32;
+                denom[hi] = if has_sinks != 0 { 1.0f32 } else { 0.0f32 };
                 if in_bounds && qh < heads {
                     let base = ($row as u64 * heads as u64 + qh as u64) * $dim as u64;
                     q_lo[hi] = if $d0 < $dim {
@@ -106,10 +111,20 @@ macro_rules! mqa_attend_kernel {
                     } else {
                         0.0f32
                     };
-                    best[hi] = sinks[qh as u64];
+                    q_ex[hi] = if $d2 < $dim {
+                        q[base + $d2 as u64]
+                    } else {
+                        0.0f32
+                    };
+                    best[hi] = if has_sinks != 0 {
+                        sinks[qh as u64]
+                    } else {
+                        -1.0e38f32
+                    };
                 } else {
                     q_lo[hi] = 0.0f32;
                     q_hi[hi] = 0.0f32;
+                    q_ex[hi] = 0.0f32;
                     best[hi] = 0.0f32;
                 }
             }
@@ -121,12 +136,13 @@ macro_rules! mqa_attend_kernel {
                     let mut $valid = true;
                     let mut $kv0 = 0.0f32;
                     let mut $kv1 = 0.0f32;
+                    let mut $kv2 = 0.0f32;
                     $($fetch)*
                     if $valid {
                         for h in (0..hg as u32).unroll(hg as u32) {
                             let hi = h as usize;
                             red[h * crate::attend::ATTN_THREADS + $d0] =
-                                q_lo[hi] * $kv0 + q_hi[hi] * $kv1;
+                                q_lo[hi] * $kv0 + q_hi[hi] * $kv1 + q_ex[hi] * $kv2;
                         }
                         barrier();
                         let mut span = crate::attend::ATTN_HALF;
@@ -150,6 +166,7 @@ macro_rules! mqa_attend_kernel {
                             denom[hi] = denom[hi] * w_old + w_new;
                             o_lo[hi] = o_lo[hi] * w_old + w_new * $kv0;
                             o_hi[hi] = o_hi[hi] * w_old + w_new * $kv1;
+                            o_ex[hi] = o_ex[hi] * w_old + w_new * $kv2;
                         }
                         barrier();
                     }
@@ -172,6 +189,9 @@ macro_rules! mqa_attend_kernel {
                     if $d1 < $dim {
                         out[base + $d1 as u64] = o_hi[hi] * inv;
                     }
+                    if $d2 < $dim {
+                        out[base + $d2 as u64] = o_ex[hi] * inv;
+                    }
                 }
             }
         }
@@ -185,7 +205,7 @@ mqa_attend_kernel! {
     mid_u32: [max_blocks, comp_stride],
     extra_build: [],
     extra_forms: [],
-    vars: (swa, seqs, ctx, ratio, window, dim, _row, s, p, d0, d1, idx, _valid, kv0, kv1),
+    vars: (swa, seqs, ctx, ratio, window, dim, _row, s, p, d0, d1, d2, idx, _valid, kv0, kv1, kv2),
     setup: {
         let raw_comp = (p + 1) / ratio;
         let n_comp = if raw_comp < max_blocks {
@@ -220,6 +240,13 @@ mqa_attend_kernel! {
                 comp[k_off + d1 as u64]
             } else {
                 swa[k_off + d1 as u64]
+            };
+        }
+        if d2 < dim {
+            kv2 = if is_comp {
+                comp[k_off + d2 as u64]
+            } else {
+                swa[k_off + d2 as u64]
             };
         }
     }
@@ -263,9 +290,9 @@ fn attn_source(k: &HcaAttendStep) -> Source {
     let [r, w, d] = [k.ratio as u32, k.window as u32, k.spec.dim as u32];
     let s = &k.spec;
     let raw = if s.ragged {
-        hca_attend_ir::<true>(r, w, d, s.hg, s.q_form, s.swa_form, s.out_form)
+        hca_attend_ir::<true>(r, w, d, 1, s.hg, s.q_form, s.swa_form, s.out_form)
     } else {
-        hca_attend_ir::<false>(r, w, d, s.hg, s.q_form, s.swa_form, s.out_form)
+        hca_attend_ir::<false>(r, w, d, 1, s.hg, s.q_form, s.swa_form, s.out_form)
     };
     let mode = if s.ragged { "rows" } else { "seq" };
     kept_source(
@@ -370,8 +397,12 @@ impl AttendSpec {
         n_base: usize,
         dummy: usize,
         mid: &[usize],
+        no_sinks: bool,
     ) -> Vec<Launch> {
         let mut args: Vec<Arg> = (0..n_base).map(|i| step.read(i)).collect();
+        if no_sinks {
+            args.push(step.read(0));
+        }
         let (sl, pos) = if self.ragged {
             (step.read(n_base), step.read(n_base + 1))
         } else {
@@ -413,7 +444,8 @@ impl AttendSpec {
 }
 
 fn attn_launches(k: &HcaAttendStep, step: &Step) -> Vec<Launch> {
-    k.spec.launch(step, 4, 0, &[k.max_blocks, k.comp_stride])
+    k.spec
+        .launch(step, 4, 0, &[k.max_blocks, k.comp_stride], false)
 }
 
 fn attn_load(k: &HcaAttendStep, _: usize) -> Option<Load> {
