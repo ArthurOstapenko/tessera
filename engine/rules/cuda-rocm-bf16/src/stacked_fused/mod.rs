@@ -363,11 +363,19 @@ fn peel_x(
             && !(w == 576
                 && k == 512
                 && val == 0
-                && matches!(tree.node(parent).term, Term::Op(Op::Attend(_)))
-                && matches!(
-                    tree.node(tree.node(parent).args[1]).form.name(),
-                    "fp8" | "int4"
-                ))
+                && match &tree.node(parent).term {
+                    Term::Op(Op::Attend(_)) => matches!(
+                        tree.node(tree.node(parent).args[1]).form.name(),
+                        "fp8" | "int4"
+                    ),
+                    Term::Op(Op::DualAttend(d)) if d.ragged && d.no_sinks && d.ratio == 1 => {
+                        matches!(
+                            tree.node(tree.node(parent).args[1]).form.name(),
+                            "fp8" | "int4" | "bf16"
+                        )
+                    }
+                    _ => false,
+                })
             && ((swapped && d0 == rows && d1 == batches)
                 || (!swapped && d0 == batches && d1 == rows))
         {

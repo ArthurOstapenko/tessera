@@ -475,3 +475,220 @@ fn indexer_topk_cuda_parity() {
         }
     }
 }
+
+#[test]
+fn dual_mla_parity() {
+    use tessera_gpukit::backend::picked;
+    use tessera_graph::{DualAttend, NodeId, Output, Stage};
+    use tessera_interp::{Store, Tensor, run_kept};
+    use tessera_lower::lower;
+    use tessera_run::open;
+    use tessera_run_device::testing::runs;
+
+    let (b, f) = (Dim::bounded, Dim::fixed);
+    let mut g = Graph::new(vec![
+        b(Seqs, 2),
+        b(Rows, 8),
+        b(Context, 128),
+        f(Heads, 16),
+        f(KvHeads, 1),
+        f(HeadDim, MLA_WIDTH as u64),
+    ]);
+    let ty = |dims: &[tessera_graph::DimName], dt| {
+        let shape: Vec<DimExpr> = dims.iter().copied().map(Into::into).collect();
+        TensorType::new(shape, dt)
+    };
+    let kv_ty = TensorType::new(
+        vec![Seqs.into(), Context.into(), 1u64.into(), HeadDim.into()],
+        DType::F32,
+    );
+    let (k_swa, k_comp) = (g.kept.len() as u32, (g.kept.len() + 1) as u32);
+    g.kept.push(kv_ty.clone());
+    g.kept.push(kv_ty.clone());
+    let nw_ty = TensorType::new(vec![(MLA_LATENT as u64).into()], DType::F32);
+    let nw = push(&mut g, Op::Weight(0), vec![], nw_ty.clone());
+    g.weights.push(tessera_graph::Weight {
+        path: vec![tessera_graph::PathSeg::Field("kn".into())],
+        ty: nw_ty,
+    });
+    let ids_ty = TensorType::new(vec![Rows.into(), 32u64.into()], DType::U32);
+    let ins = add_inputs(
+        &mut g,
+        &[
+            (Role::Tokens, ty(&[Rows, Heads, HeadDim], DType::F32)),
+            (Role::Tokens, ty(&[Rows, KvHeads, HeadDim], DType::F32)),
+            (Role::Tokens, ty(&[Rows, KvHeads, HeadDim], DType::F32)),
+            (Role::Tokens, ids_ty),
+            (Role::Slots, ty(&[Rows], DType::U32)),
+            (Role::Positions, ty(&[Rows], DType::U32)),
+        ],
+    );
+    let prep = |g: &mut Graph, src: NodeId| {
+        let kn_ty = TensorType::new(vec![Rows.into(), KvHeads.into(), 512u64.into()], DType::F32);
+        let kr_ty = TensorType::new(vec![Rows.into(), KvHeads.into(), 64u64.into()], DType::F32);
+        let sl = |st: u64, ln: u64| {
+            Op::View(View::Slice {
+                axis: 2,
+                start: st.into(),
+                len: ln.into(),
+            })
+        };
+        let kn = push(g, sl(0, 512), vec![src], kn_ty.clone());
+        let rms = Op::Row(tessera_graph::Row(vec![Stage::RmsNorm { eps: 1e-5 }]));
+        let kn = push(g, rms, vec![kn, nw], kn_ty);
+        let kr = push(g, sl(512, 64), vec![src], kr_ty);
+        push(
+            g,
+            Op::View(View::Concat),
+            vec![kn, kr],
+            ty(&[Rows, KvHeads, HeadDim], DType::F32),
+        )
+    };
+    let k1_c = prep(&mut g, ins[1]);
+    let k0_c = prep(&mut g, ins[2]);
+    let swa = push(
+        &mut g,
+        Op::Append(k_swa),
+        vec![k1_c, ins[4], ins[5]],
+        kv_ty.clone(),
+    );
+    let comp = push(
+        &mut g,
+        Op::Append(k_comp),
+        vec![k0_c, ins[4], ins[5]],
+        kv_ty,
+    );
+    let da = push(
+        &mut g,
+        Op::DualAttend(DualAttend {
+            window: 16,
+            ratio: 1,
+            scale: 1.0 / (MLA_WIDTH as f32).sqrt(),
+            topk: 32,
+            ragged: true,
+            no_sinks: true,
+        }),
+        vec![ins[0], swa, comp, ins[3], ins[4], ins[5]],
+        ty(&[Rows, Heads, HeadDim], DType::F32),
+    );
+    let out = push(
+        &mut g,
+        Op::View(View::Slice {
+            axis: 2,
+            start: 0u64.into(),
+            len: (MLA_LATENT as u64).into(),
+        }),
+        vec![da],
+        TensorType::new(
+            vec![Rows.into(), Heads.into(), (MLA_LATENT as u64).into()],
+            DType::F32,
+        ),
+    );
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node: out,
+    });
+    let sz = [(Rows, 1), (Seqs, 2), (Context, 128)];
+    let mut lim = tessera_lower::Limits::assumed();
+    (lim.lanes, lim.group_bytes, lim.group_threads, lim.compiler) = (32, 48 * 1024, 1024, true);
+    let mut sim_plat = tessera_lower::LowerPlatform::host(lim);
+    (sim_plat.name, sim_plat.backend, sim_plat.arch) =
+        ("NVIDIA GB10".into(), "cuda".into(), "sm_121".into());
+    sim_plat.row.get_or_insert_with(Default::default).fp16_tile = Some([16, 8, 16]);
+    for kv in [FP8_FORM, INT4_FORM, BF16_FORM] {
+        let mut dev = Device::default()
+            .on(sim_plat.clone())
+            .pinned(Pins::default().kept(kv).activations(BF16_FORM));
+        dev.knobs.parse("fast_dual_mla:splits=4").unwrap();
+        let plan = lower(&g, 0, &sz, &dev).unwrap();
+        assert!(
+            plan.steps.iter().any(|s| s.rule == "fast_dual_mla"),
+            "kv={}",
+            kv.name()
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.rule == "fast_dual_mla" && s.kernel.name() == "fast_mla_reduce")
+        );
+    }
+    let Some(set) = (picked() == Some(Backend::Cuda))
+        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
+        .flatten()
+    else {
+        return;
+    };
+    let probe_dev = Device::guess(&set).pinned(Pins::default().kept(BF16_FORM));
+    let plat = open(lower(&g, 0, &sz, &probe_dev).unwrap(), &set)
+        .unwrap()
+        .platform();
+    for (kv, min_cos) in [
+        (BF16_FORM, 0.9999f64),
+        (FP8_FORM, 0.995),
+        (INT4_FORM, 0.985),
+    ] {
+        for splits in [1usize, 4] {
+            let mut dev = Device::default()
+                .on(plat.clone())
+                .pinned(Pins::default().kept(kv).activations(BF16_FORM));
+            dev.knobs
+                .parse(&format!("fast_dual_mla:splits={splits}"))
+                .unwrap();
+            let plan = lower(&g, 0, &sz, &dev).unwrap();
+            assert!(plan.steps.iter().any(|s| s.rule == "fast_dual_mla"));
+            let mut exe = open(plan, &set).unwrap();
+            let wt = Tensor::f32(vec![512], vec![1.0; 512]);
+            exe.load_weight(0, &tessera_lower::Weight::Floats(wt.clone()))
+                .unwrap();
+            let mut store = Store::default();
+            let mut rng = tessera_testkit::Noise(0xDA54);
+            for pos in 0..48u32 {
+                let mut draw = |n: usize| (0..n).map(|_| rng.draw() * 0.4).collect::<Vec<f32>>();
+                let q = Tensor::f32(vec![1, 16, MLA_WIDTH], draw(16 * MLA_WIDTH));
+                let k1 = Tensor::f32(vec![1, 1, MLA_WIDTH], draw(MLA_WIDTH));
+                let k0 = Tensor::f32(vec![1, 1, MLA_WIDTH], draw(MLA_WIDTH));
+                let mut idv = vec![999u32; 32];
+                for j in 0..32u32 {
+                    if j <= pos {
+                        idv[j as usize] = (pos - j) % (pos + 1);
+                    }
+                }
+                let ids = Tensor::u32(vec![1, 32], idv);
+                let sl = Tensor::u32(vec![1], vec![0]);
+                let ps = Tensor::u32(vec![1], vec![pos]);
+                let got = exe
+                    .run(&[
+                        q.view(),
+                        k1.view(),
+                        k0.view(),
+                        ids.view(),
+                        sl.view(),
+                        ps.view(),
+                    ])
+                    .unwrap();
+                let want = run_kept(
+                    &g,
+                    std::slice::from_ref(&wt),
+                    &mut store,
+                    0,
+                    &[q, k1, k0, ids, sl, ps],
+                )
+                .unwrap();
+                if pos == 47 {
+                    let (gv, wv) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+                    let mut acc = (0.0f64, 0.0f64, 0.0f64);
+                    for (&a, &b) in gv.iter().zip(wv) {
+                        let (af, bf) = (a as f64, b as f64);
+                        acc = (acc.0 + af * bf, acc.1 + af * af, acc.2 + bf * bf);
+                    }
+                    let cos = acc.0 / (acc.1.sqrt() * acc.2.sqrt());
+                    assert!(
+                        gv.iter().all(|v| v.is_finite()) && cos > min_cos,
+                        "kv={} splits={splits} cos={cos}",
+                        kv.name()
+                    );
+                }
+            }
+        }
+    }
+}

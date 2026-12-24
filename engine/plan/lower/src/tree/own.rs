@@ -731,8 +731,12 @@ pub(crate) fn mla_int4_plan(
                         }
                     }
                     Op::DualAttend(d) if d.ragged && matches!(pos, 1 | 2) => {
-                        gqa_found[ku] = true;
-                        no_rot[ku] = true;
+                        if d.no_sinks && d.ratio == 1 {
+                            found[ku] = true;
+                        } else {
+                            gqa_found[ku] = true;
+                            no_rot[ku] = true;
+                        }
                     }
                     Op::SparseIndex(s) if s.ragged && pos == 2 => {
                         gqa_found[ku] = true;
@@ -827,6 +831,9 @@ pub(crate) fn mla_int4_plan(
     let mut rot_prefix_out = vec![false; n_nodes];
     let att_width = |n: &tessera_graph::Node| match &n.op {
         Op::Attend(a) if a.ragged && n.args.len() >= 3 && n.args[1] == n.args[2] => {
+            kept_of[n.args[1].0 as usize].map_or(0, width_of)
+        }
+        Op::DualAttend(d) if d.ragged && d.no_sinks && d.ratio == 1 => {
             kept_of[n.args[1].0 as usize].map_or(0, width_of)
         }
         _ => 0,

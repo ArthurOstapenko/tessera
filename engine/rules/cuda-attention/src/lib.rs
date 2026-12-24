@@ -4,6 +4,7 @@
 mod attend_test;
 #[cfg(test)]
 mod b8_test;
+mod dual_mla;
 mod flash_mma;
 mod flash_mma512;
 mod group_index;
@@ -66,7 +67,7 @@ const RING_SHIFT: usize = 32;
 use split_q::{MLA_32_I4_ENTRY, MLA_I4_32_ENTRY, MLA_NOPE_I4_32_ENTRY, is_32h, is_i4_32};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum AttendKind {
+pub(crate) enum AttendKind {
     Mla,
     MlaNoPe,
     Mla64,
@@ -448,15 +449,15 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
     unproven,
     pdl,
 )]
-struct SplitReduce {
-    kind: AttendKind,
-    lists: usize,
-    splits: usize,
-    out_width: usize,
-    threads: usize,
-    min_blocks: Option<u32>,
-    y_bf16: bool,
-    rot_out: bool,
+pub(crate) struct SplitReduce {
+    pub(crate) kind: AttendKind,
+    pub(crate) lists: usize,
+    pub(crate) splits: usize,
+    pub(crate) out_width: usize,
+    pub(crate) threads: usize,
+    pub(crate) min_blocks: Option<u32>,
+    pub(crate) y_bf16: bool,
+    pub(crate) rot_out: bool,
 }
 
 fn reduce_source(r: &SplitReduce) -> Source {
