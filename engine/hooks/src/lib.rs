@@ -68,8 +68,8 @@ pub use slot_snaps::{
     encode_head, encode_launch, encode_state_frame, release_snaps, snap_need, state_ops_fit,
 };
 pub use taps::{
-    Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_dev_cols,
-    read_tap_row, split_taps,
+    Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_cols_at,
+    read_dev_cols, read_tap_row, split_taps,
 };
 pub use visual::{VisualPrompt, VisualSpan, match_key};
 pub use yoco::yoco_tail_split;

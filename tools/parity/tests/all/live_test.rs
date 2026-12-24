@@ -7,7 +7,11 @@ use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::hy4::{self, PlainLatent, dfly};
 use tessera_models::keys::{Keys, Offered};
 use tessera_models::shared::Swiglu;
-use tessera_parity::{check_dflash_live, check_dfly_live, check_visual_live, live_sequences};
+use tessera_models::{mla, mtp};
+use tessera_parity::{
+    check_dflash_live, check_dfly_live, check_dual_live, check_mtp_live, check_mtp_recurrent,
+    check_mtp_visual, check_visual_live, live_sequences,
+};
 use tessera_testkit::{Noise, max_abs_diff, weights};
 use tessera_trace::Norm;
 
@@ -102,17 +106,51 @@ fn visual_live_matches_fresh() {
     );
 }
 
+fn mla_toy(slots: u64, ctx: u64) -> mla::Config {
+    let mut c = mla::Config::deepseek_small();
+    (c.stack.max_seqs, c.stack.max_context) = (slots, ctx);
+    c
+}
+
+fn spec_of(v: u64, h: u64, l: u64) -> TargetSpec {
+    TargetSpec {
+        vocab: v,
+        hidden: h,
+        layers: l,
+        tied: false,
+    }
+}
+
+#[test]
+fn mtp_dense_live() {
+    for slots in [2u64, 1] {
+        let mut c = mla_toy(slots, 48);
+        c.stack.taps = vec![mtp::tap_layer(&c)];
+        let (tg, mg) = (
+            mla::stepper::<mla::Moe>(&c),
+            mtp::stepper::<mla::Moe>(&mtp::config(&c, false)),
+        );
+        let (tw, mw) = (weights(&tg, &mut Noise(61)), float_weights(&mg, 67));
+        check_mtp_live(&tg, &mg, &tw, &mw, slots, c.stack.vocab as u32);
+    }
+}
+
+#[test]
+fn mtp_recurrent_live() {
+    check_mtp_recurrent();
+}
+
+#[test]
+fn mtp_visual_live() {
+    check_mtp_visual();
+}
+
 #[test]
 fn dflash_live() {
     for (slots, window) in [(2u64, None), (1, None), (2, Some(8))] {
         let mut c = DecConfig::toy(slots, 48);
         (c.tied, c.stack.taps) = (false, vec![1, 2]);
-        let spec = TargetSpec {
-            vocab: c.stack.vocab,
-            hidden: c.stack.hidden,
-            layers: c.stack.layers,
-            tied: false,
-        };
+        let spec = spec_of(c.stack.vocab, c.stack.hidden, c.stack.layers);
         let mut dc = dflash::Config::toy(&spec, 4, 0, slots, 48);
         dc.sliding_window = window;
         let (tg, dg) = (
@@ -122,6 +160,38 @@ fn dflash_live() {
         let (tw, dw) = (weights(&tg, &mut Noise(89)), float_weights(&dg, 97));
         let one = slots == 1 || window.is_some();
         check_dflash_live(&tg, &dg, &tw, &dw, slots, c.stack.vocab as u32, one);
+    }
+}
+
+#[test]
+fn dual_live() {
+    for slots in [2u64, 1] {
+        let mut c = mla_toy(slots, 48);
+        let dc = dflash::Config::toy(
+            &spec_of(c.stack.vocab, c.stack.hidden, c.stack.layers),
+            4,
+            0,
+            slots,
+            48,
+        );
+        c.stack.taps = dc
+            .tap_layers()
+            .into_iter()
+            .chain([mtp::tap_layer(&c)])
+            .collect();
+        let (tg, dg) = (mla::stepper::<mla::Moe>(&c), dflash::stepper::<()>(&dc));
+        let mg = mtp::stepper::<mla::Moe>(&mtp::config(&c, false));
+        let w = (
+            weights(&tg, &mut Noise(101)),
+            float_weights(&dg, 103),
+            float_weights(&mg, 107),
+        );
+        check_dual_live(
+            (&tg, &dg, &mg),
+            (&w.0, &w.1, &w.2),
+            slots,
+            c.stack.vocab as u32,
+        );
     }
 }
 

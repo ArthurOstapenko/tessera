@@ -350,13 +350,14 @@ impl BatchMtp<'_> {
         ends: Vec<(usize, usize, u32, Vec<u32>)>,
         taps: &TapsBuf,
     ) -> Result<(), Error> {
-        if self.core.draft_off || !self.can_reuse() {
+        if self.core.draft_off {
             return Ok(());
         }
+        let reuse = self.can_reuse();
         let width = self.draft.drafter.hidden();
         let dual = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
         for (i, off, old, toks) in ends {
-            if toks.is_empty() {
+            if toks.is_empty() || !(reuse || self.active[i].seq.live.is_some()) {
                 continue;
             }
             let slot = self.active[i].seq.slot;
@@ -597,14 +598,17 @@ impl BatchMtp<'_> {
         }
         let min_keep = usize::from(!allow_active_last);
         if self.active.len() > min_keep {
+            let free = |s: &MtpSeq| s.seq.live.is_none();
             let idx = self
                 .active
                 .iter()
-                .rposition(|s| !self.core.target.has_slot_visual(s.seq.slot))
-                .unwrap_or(self.active.len() - 1);
-            let victim = self.active.remove(idx);
-            self.pause_active_seq(victim);
-            return true;
+                .rposition(|s| free(s) && !self.core.target.has_slot_visual(s.seq.slot))
+                .or_else(|| self.active.iter().rposition(free));
+            if let Some(idx) = idx {
+                let victim = self.active.remove(idx);
+                self.pause_active_seq(victim);
+                return true;
+            }
         }
         false
     }

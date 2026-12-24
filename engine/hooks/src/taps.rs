@@ -451,7 +451,7 @@ pub fn read_tap_row(
 }
 
 /// Reads `[col_off..col_off + width)` from `rows` rows starting at `row_off`.
-fn read_cols_at(
+pub fn read_cols_at(
     runner: &dyn Run,
     buf: &TapsBuf,
     row_off: usize,

@@ -35,7 +35,10 @@ pub use hoist::{
     check_dfly_lower, check_entry1_parity, check_kda_multi, check_mistral5_lower,
     check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
 };
-pub use live::{check_dflash_live, check_dfly_live, check_visual_live, live_sequences};
+pub use live::{
+    check_dflash_live, check_dfly_live, check_dual_live, check_mtp_live, check_mtp_recurrent,
+    check_mtp_visual, check_visual_live, live_sequences,
+};
 pub use resident::{
     check_l2_strip, check_l2_strip_live, check_l2_strip_q8, launches, rank_plan, taken,
 };

@@ -1,18 +1,23 @@
 //! Live sequences rewind to what a fresh prefill gives.
 use std::sync::{Arc, Mutex};
 use tessera_engine::testing::{
-    answer as run_answer, batch_events, collect_ids, host_settings, image, open_engine, req,
+    answer as run_answer, batch_events, collect_ids, float_weights, host_settings, image,
+    open_engine, req,
 };
 use tessera_engine::{
-    Batch, BatchDFlash, BatchDfly, DflyDrafter, Drafter, Engine, Error, Event, Fair, LiveBatch,
-    LiveId, Reason, Recipe, Request, Sink, VisualPrompt, VisualSpan, Weight,
+    Batch, BatchDFlash, BatchDfly, BatchMtp, CostModel, DflyDrafter, Drafter, DualSelector, Engine,
+    Error, Event, Fair, LiveBatch, LiveId, MtpDrafter, Reason, Recipe, Request, Sink, SpecLen,
+    VisualPrompt, VisualSpan, Weight, qwen35,
 };
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
+use tessera_testkit::{Noise, weights};
 
 trait LiveInspect: LiveBatch {
     fn tokens(&self, id: LiveId) -> Option<&[u32]>;
     fn set(&mut self, id: LiveId, tokens: &[u32]) -> Result<usize, Error>;
+    fn enable_reuse(&mut self);
+    fn step_one(&mut self) -> bool;
 }
 
 macro_rules! live_inspect {
@@ -25,12 +30,18 @@ macro_rules! live_inspect {
                 fn set(&mut self, id: LiveId, tokens: &[u32]) -> Result<usize, Error> {
                     self.live_set(id, tokens)
                 }
+                fn enable_reuse(&mut self) {
+                    self.reuse();
+                }
+                fn step_one(&mut self) -> bool {
+                    self.step().unwrap()
+                }
             }
         )+
     };
 }
 
-live_inspect!(Batch<'_>, BatchDFlash<'_>, BatchDfly<'_>);
+live_inspect!(Batch<'_>, BatchDFlash<'_>, BatchDfly<'_>, BatchMtp<'_>);
 
 const A: [u32; 6] = [1, 3, 5, 2, 7, 4];
 const B: [u32; 9] = [1, 3, 5, 2, 7, 4, 9, 6, 2];
@@ -213,6 +224,12 @@ fn open_dflash(g: &Graph, w: &[Weight], ctx: usize, block: usize, mask: u32) -> 
     dr
 }
 
+fn open_mtp(g: &Graph, w: &[Weight], ctx: usize, r: &Recipe) -> MtpDrafter {
+    let mut dr = MtpDrafter::open(g.clone(), ctx, r, &host_settings()).unwrap();
+    dr.load(w).unwrap();
+    dr
+}
+
 fn open_dfly(g: &Graph, w: &[Weight], ctx: usize, mask: u32, r: &Recipe) -> DflyDrafter {
     let mut dr = DflyDrafter::open(g.clone(), ctx, mask, r, &host_settings()).unwrap();
     for (at, wt) in w.iter().enumerate() {
@@ -247,6 +264,50 @@ fn run_layouts(
         if one {
             break;
         }
+    }
+}
+
+fn check_spec<B: LiveInspect>(b: &mut B, reuse: bool, open: Open, vocab: u32, single: bool) {
+    if reuse {
+        b.enable_reuse();
+    }
+    check_live_batch(b, |b| b.step_one(), open, vocab, true, single);
+}
+
+/// Checks `BatchMtp` live operations against fresh target answers.
+pub fn check_mtp_live(
+    tg: &Graph,
+    mg: &Graph,
+    tw: &[Tensor],
+    mw: &[Weight],
+    slots: u64,
+    vocab: u32,
+) {
+    run_layouts(
+        tg,
+        tw,
+        vocab,
+        (slots == 1, slots == 1),
+        |te, r, reuse, open, v, s| {
+            let mut dr = open_mtp(mg, mw, 48, r);
+            let mut b = BatchMtp::new(te, &mut dr, 2).unwrap();
+            check_spec(&mut b, reuse, open, v, s);
+        },
+    );
+}
+
+/// Checks recurrent Qwen3.5 `BatchMtp` live operations.
+pub fn check_mtp_recurrent() {
+    for slots in [2u64, 1] {
+        let mut c = qwen35::small();
+        (c.stack.max_seqs, c.stack.max_context) = (slots, 48);
+        c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];
+        let (tg, mg) = (
+            qwen35::stepper(&c),
+            qwen35::mtp_stepper(&qwen35::mtp_config(&c)),
+        );
+        let (tw, mw) = (weights(&tg, &mut Noise(71)), float_weights(&mg, 73));
+        check_mtp_live(&tg, &mg, &tw, &mw, slots, c.stack.vocab as u32);
     }
 }
 
@@ -327,6 +388,50 @@ pub fn check_visual_live<B: LiveBatch>(
     b.live_close(id);
 }
 
+/// Checks multimodal `BatchMtp` live prefill, generation and rewind.
+pub fn check_mtp_visual() {
+    let mut c = qwen35::small();
+    (c.stack.max_seqs, c.stack.max_context, c.multimodal) = (2, 48, true);
+    c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];
+    let (h, vocab) = (c.stack.hidden as usize, c.stack.vocab as u32);
+    let (tg, mg) = (
+        qwen35::stepper(&c),
+        qwen35::mtp_stepper(&qwen35::mtp_config(&c)),
+    );
+    let (tw, mw) = (weights(&tg, &mut Noise(79)), float_weights(&mg, 83));
+    let mut recipe = Recipe::default();
+    recipe.shape.parse("kv:snap_floor_mib=0").unwrap();
+    let open = || open_engine(&tg, &tw, 48, &recipe, &host_settings());
+    let (mut te, mut dr) = (open(), open_mtp(&mg, &mw, 48, &recipe));
+    let mut b = BatchMtp::new(&mut te, &mut dr, 2).unwrap();
+    b.reuse();
+    check_visual_live(&mut b, |b| b.step().unwrap(), &open, h, vocab, 4);
+}
+
+/// Checks dual DFlash+MTP live operations against fresh target answers.
+pub fn check_dual_live(
+    graphs: (&Graph, &Graph, &Graph),
+    w: (&[Tensor], &[Weight], &[Weight]),
+    slots: u64,
+    vocab: u32,
+) {
+    let f = (slots == 1, slots == 1);
+    run_layouts(graphs.0, w.0, vocab, f, |te, r, reuse, open, v, s| {
+        let (mut ddr, mut mdr) = (
+            open_dflash(graphs.1, w.1, 48, 4, 0),
+            open_mtp(graphs.2, w.2, 48, r),
+        );
+        let sel = DualSelector::new(
+            SpecLen::fixed(3).with_cost(CostModel::dual_dflash()),
+            SpecLen::fixed(2)
+                .with_cost(CostModel::dual_mtp())
+                .with_mtp_seeds(),
+        );
+        let mut b = BatchMtp::new_dual(te, &mut ddr, &mut mdr, 2, sel).unwrap();
+        check_spec(&mut b, reuse, open, v, s);
+    });
+}
+
 /// Checks `BatchDFlash` live operations against fresh target answers.
 pub fn check_dflash_live(
     tg: &Graph,
@@ -344,11 +449,13 @@ pub fn check_dflash_live(
         (slots == 1, one_layout),
         |te, _, reuse, open, v, s| {
             let mut dr = open_dflash(dg, dw, 48, 4, 0);
-            let mut b = BatchDFlash::new(te, &mut dr).unwrap();
-            if reuse {
-                b.reuse();
-            }
-            check_live_batch(&mut b, |b| b.step().unwrap(), open, v, true, s);
+            check_spec(
+                &mut BatchDFlash::new(te, &mut dr).unwrap(),
+                reuse,
+                open,
+                v,
+                s,
+            );
         },
     );
 }
@@ -370,11 +477,7 @@ pub fn check_dfly_live(
         (slots == 1, slots == 1),
         |te, r, reuse, open, v, s| {
             let mut dr = open_dfly(dg, dw, 48, mask, r);
-            let mut b = BatchDfly::new(te, &mut dr).unwrap();
-            if reuse {
-                b.reuse();
-            }
-            check_live_batch(&mut b, |b| b.step().unwrap(), open, v, true, s);
+            check_spec(&mut BatchDfly::new(te, &mut dr).unwrap(), reuse, open, v, s);
         },
     );
 }

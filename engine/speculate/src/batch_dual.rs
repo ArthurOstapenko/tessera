@@ -5,7 +5,7 @@ use crate::batch_spec::{BatchMtp, DraftJob, KeepRule, Mtp, MtpSeq, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::spec_len::{SpecLen, take_cols};
 use crate::spec_loop::span;
-use round::Slot;
+use round::{Slot, SlotDraft};
 use std::collections::VecDeque;
 use tessera_engine_hooks::{Error, Head, Hooks, Pick, Row, TapsBuf, TapsIn, VerifyOut, split_len};
 use tessera_lower::Wants;
@@ -18,16 +18,17 @@ use tessera_speculate_draft::{
 pub(crate) use tessera_speculate_draft::{ChunkTaps, initial_dflash_base, run_dflash_chunks};
 
 mod dflash;
-pub(crate) mod live;
+mod live;
+mod live_mtp;
 pub mod round;
 mod shared;
-pub use live::LiveDraft;
 pub use shared::*;
 mod dual_batch;
 use tessera_speculate_core::interleave;
 
 pub use dflash::BatchDFlash;
 pub(crate) use dual_batch::BatchDfSeq;
+pub use live::LiveDraft;
 
 /// Context rows retained per slot for DFlash tail promotion.
 pub(crate) const DFLASH_TAIL_WIN: usize = 128;
@@ -313,16 +314,27 @@ impl<'a> BatchMtp<'a> {
             (v.accepted, v.keep_n, v.fin),
             &v.committed,
         )?;
-        let (accepted, committed, fin, keep_n) = (v.accepted, v.committed, v.fin, v.keep_n);
-        let committed_res = self.core.target.commit(keep_n);
+        let committed_res = self.core.target.commit(v.keep_n);
         sync_adopt(self.core.target, committed_res)?;
+        self.finish_dual_live(0, &v, &taps)?;
+        let (accepted, committed, fin) = (v.accepted, v.committed, v.fin);
         let commit = committed.len();
         if fin {
-            if self.core.kept.is_some()
-                && let SeqMode::Solo(solo) = &self.active[0].d.mode
-            {
-                let (slot, m_start, m_len) =
-                    (self.active[0].seq.slot, solo.m_start, solo.m_tokens.len());
+            let flush_info = match &self.active[0].d.mode {
+                SeqMode::Solo(solo)
+                    if self.core.kept.is_some() || self.active[0].seq.live.is_some() =>
+                {
+                    Some((self.active[0].seq.slot, solo.m_start, solo.m_tokens.len()))
+                }
+                _ => None,
+            };
+            if let Some((slot, m_start, m_len)) = flush_info {
+                if m_len > 0 && self.draft.drafter.lanes().is_some() {
+                    self.ensure_slot_pages(slot, m_start as usize + m_len, None)?;
+                }
+                let SeqMode::Solo(solo) = &self.active[0].d.mode else {
+                    unreachable!("solo mode");
+                };
                 let fl = flush_mtp(
                     self.core.target,
                     self.draft.drafter,
@@ -332,14 +344,18 @@ impl<'a> BatchMtp<'a> {
                     false,
                 );
                 if let Err(e) = sync_adopt(self.core.target, fl) {
-                    let s = self.active.remove(0).seq.slot;
-                    self.drop_prefill_slot(s);
+                    let s = self.active.remove(0);
+                    if s.seq.live.is_some() {
+                        Mtp::live_back(self, s);
+                    } else {
+                        self.drop_prefill_slot(s.seq.slot);
+                    }
                     return Err(e);
                 }
                 self.active[0].d.mtp_valid = m_start as usize + m_len;
             }
-            let Slot { seq, d, .. } = self.active.remove(0);
-            self.retire_slot(seq.slot, seq.history, d.mtp_valid);
+            let s = self.active.remove(0);
+            Mtp::retire(self, s);
             return Ok(());
         }
         let Slot { seq, d: mtp, .. } = &mut self.active[0];

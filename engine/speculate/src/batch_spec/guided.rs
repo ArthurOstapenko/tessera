@@ -3,7 +3,7 @@
 use super::verified::commit_of;
 use super::{ActiveSeq, BatchMtp, DraftJob, KeepRule, MtpSlot, PrefillSeq, Verified};
 use crate::batch_dual::round::Slot;
-use crate::batch_dual::taps_slice;
+use crate::batch_dual::{LiveDraft, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::guided_wire::{
     GuidedRun, PrefillOut, VerifyOutRow, batch_head, pick_guided_anchor, run_guided_head,
@@ -405,13 +405,18 @@ impl BatchMtp<'_> {
                         (seq.start, seq.anchor) = (start + take_n, chunk[take_n - 1]);
                         seq.history.extend_from_slice(&chunk);
                         d.draft_vocab.observe(&chunk);
-                        let end = seq.start;
-                        (self.draft.snaps).save(
-                            self.exact(),
-                            self.core.target,
-                            slot,
-                            (end, end),
-                        )?;
+                        let (end, live) = (seq.start, seq.live.is_some());
+                        if live {
+                            let tap = Some((&taps, take_n - 1, self.draft.tap_width()));
+                            self.core.note_live_verify(slot, end, tap)?;
+                        } else {
+                            (self.draft.snaps).save(
+                                self.exact(),
+                                self.core.target,
+                                slot,
+                                (end, end),
+                            )?;
+                        }
                         return Ok(true);
                     }
                     Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
@@ -452,7 +457,8 @@ impl BatchMtp<'_> {
         };
         let held = self.load_on();
         let any_spec = batch.plans.iter().any(|p| p.plan.has_spec());
-        let peek = self.exact() || (self.core.target.stateful() && any_spec);
+        let any_live = self.active.iter().any(|s| s.seq.live.is_some());
+        let peek = self.exact() || (self.core.target.stateful() && (any_spec || any_live));
         let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
         let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
         let settled = settle_batch(
@@ -466,13 +472,23 @@ impl BatchMtp<'_> {
         )?;
         let mut round = MtpRound::new(self.active.len(), batch.rows.len(), true);
         for (i, (gv, (v, can_spec))) in batch.plans.iter().zip(settled).enumerate() {
-            let Slot { spec, d, .. } = &mut self.active[i];
+            let Slot { seq, spec, d, .. } = &mut self.active[i];
+            let live_slot = seq.live.is_some().then_some(seq.slot);
             let spec_n = gv.plan.spec_count();
             if spec_n > 0 {
                 let lp = (!d.draft_lps.is_empty()).then_some(d.draft_lps.as_slice());
                 spec.observe_held(spec_n, gv.plan.spec_accepted(v.accepted), lp, held);
             }
             d.draft_lps.clear();
+            if let Some(slot) = live_slot {
+                let tap = (v.keep_n > 0).then_some((
+                    &run.raw_taps,
+                    v.off + v.keep_n - 1,
+                    self.draft.tap_width(),
+                ));
+                self.core
+                    .note_live_verify(slot, v.old_start + 1 + v.k, tap)?;
+            }
             self.route_verified(i, v, can_spec, &mut round);
         }
         agree_sums_u32s(self.core.target, &[self.core.hash])?;

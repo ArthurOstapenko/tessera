@@ -43,7 +43,11 @@ impl BatchMtp<'_> {
             }
             for s in &self.active {
                 let a = &s.seq;
-                if on && !matches!(s.d.mode, SeqMode::Solo(_)) && !tgt.has_slot_visual(a.slot) {
+                if on
+                    && a.live.is_none()
+                    && !matches!(s.d.mode, SeqMode::Solo(_))
+                    && !tgt.has_slot_visual(a.slot)
+                {
                     let d = (a.request.tokens.len(), a.start, s.d.mtp_valid);
                     let sn = Some(self.draft.snaps.track(a.slot));
                     ls.push(CoalesceLeader::of(a.slot, &a.history, d, sn).fixed());

@@ -1,6 +1,6 @@
 //! Batched multi-slot DFlash drafting inside dual-drafter `BatchMtp`.
 
-use super::round::Slot;
+use super::round::{Slot, SlotDraft};
 use super::{
     ChunkTaps, DualPeer, alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks,
     run_prefill_taps,
@@ -13,7 +13,7 @@ use crate::spec_loop::span;
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob, read_dev_cols};
+use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob, read_cols_at};
 use tessera_speculate_core::adaptive::{Mode, SlotRates};
 use tessera_speculate_core::follow::{
     agree_dual_round, agree_slot_drafts, agree_sums_u32s, sync_adopt,
@@ -32,18 +32,18 @@ pub(crate) struct BatchDfSeq {
     pub(crate) m_taps: Vec<f32>,
 }
 
-struct DualDfJob {
-    active_idx: usize,
-    slot: u32,
-    old_start: usize,
-    new_start: usize,
-    d_old: usize,
-    d_new: usize,
-    anchor: u32,
-    tap_row_off: usize,
-    commit: usize,
-    avail: usize,
-    committed: Vec<u32>,
+pub(crate) struct DualDfJob {
+    pub(crate) active_idx: usize,
+    pub(crate) slot: u32,
+    pub(crate) old_start: usize,
+    pub(crate) new_start: usize,
+    pub(crate) d_old: usize,
+    pub(crate) d_new: usize,
+    pub(crate) anchor: u32,
+    pub(crate) tap_row_off: usize,
+    pub(crate) commit: usize,
+    pub(crate) avail: usize,
+    pub(crate) committed: Vec<u32>,
 }
 
 fn batch_want_mtp(
@@ -111,34 +111,6 @@ fn batch_want_mtp(
 
 fn is_sampled_final(seq: &PrefillSeq) -> bool {
     !seq.request.fast_greedy() && seq.request.tokens.len() - seq.pos == 1
-}
-
-fn read_cols_at(
-    runner: &dyn tessera_run::Run,
-    buf: &TapsBuf,
-    row_off: usize,
-    rows: usize,
-    stride: usize,
-    col_off: usize,
-    width: usize,
-) -> Result<Vec<f32>, Error> {
-    if rows == 0 {
-        return Ok(Vec::new());
-    }
-    match buf {
-        TapsBuf::Device { slot, .. } => {
-            let shifted = tessera_lower::Slot {
-                offset: slot.offset + (row_off * stride) * 4,
-                ..*slot
-            };
-            read_dev_cols(runner, shifted, rows, stride, col_off, width)
-        }
-        TapsBuf::Host(v) => {
-            let lo = row_off * stride;
-            let hi = lo + rows * stride;
-            Ok(take_cols(&v[lo..hi], rows, stride, col_off, width))
-        }
-    }
 }
 
 fn host_d_taps(buf: &TapsBuf, rows: usize, d_w: usize, total: usize) -> Option<Vec<f32>> {
@@ -619,9 +591,10 @@ impl BatchMtp<'_> {
         let rule = KeepRule::mtp(ranked, self.exact());
         for (i, &span) in spans.iter().enumerate() {
             let (off, k) = span;
-            let Slot { seq, d: mtp, .. } = &mut self.active[i];
             let ctx = (self.core.max_ctx, &mut self.core.hash);
-            let v = seq.verified(span, &mut out, ctx, rule);
+            let v = self.active[i].seq.verified(span, &mut out, ctx, rule);
+            self.finish_dual_live(i, &v, &raw_taps)?;
+            let Slot { seq, d: mtp, .. } = &mut self.active[i];
             let (old_start, accepted, committed) = (v.old_start, v.accepted, v.committed);
             {
                 let df = mtp.mode.df_mut();
@@ -827,19 +800,23 @@ impl BatchMtp<'_> {
                 self.flush_df_mtp(job.active_idx, None)?;
             }
         }
-        // Write pending MTP rows so the kept prefix holds them.
-        if self.core.kept.is_some() {
-            for idx in (0..s_count).filter(|&i| finished[i]) {
+        // Write pending MTP rows for kept and live prefixes.
+        for (idx, &done) in finished.iter().enumerate().take(s_count) {
+            if done && (self.core.kept.is_some() || self.active[idx].seq.live.is_some()) {
                 self.flush_df_mtp(idx, None)?;
             }
         }
         for s in retire_finished(&mut self.active, &finished) {
-            self.retire_slot(s.seq.slot, s.seq.history, s.d.mtp_valid);
+            crate::batch_spec::Mtp::retire(self, s);
         }
         Ok(())
     }
 
-    fn flush_df_mtp(&mut self, idx: usize, live_taps: Option<&mut TapsBuf>) -> Result<(), Error> {
+    pub(crate) fn flush_df_mtp(
+        &mut self,
+        idx: usize,
+        live_taps: Option<&mut TapsBuf>,
+    ) -> Result<(), Error> {
         let (slot, start) = (self.active[idx].seq.slot, self.active[idx].seq.start);
         let (ms, toks, taps) = {
             let df = self.active[idx].d.mode.df_mut();
@@ -896,7 +873,7 @@ impl BatchMtp<'_> {
         Ok(())
     }
 
-    fn run_dual_df_jobs(
+    pub(crate) fn run_dual_df_jobs(
         &mut self,
         jobs: &[DualDfJob],
         raw_taps: &TapsBuf,

@@ -1,7 +1,7 @@
 //! Generic continuous-batching MTP and dual speculative decoding.
 
 use crate::batch_dual::round::{Prefill, Res, Round, Slot, SlotDraft};
-use crate::batch_dual::{DualCfg, DualPeer, dual_shrink_pool, finish_admit_grow};
+use crate::batch_dual::{DualCfg, DualPeer, LiveDraft, dual_shrink_pool, finish_admit_grow};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
@@ -331,6 +331,8 @@ pub struct Mtp<'a> {
     pub(crate) batch_depth: usize,
     pub(crate) load: Option<LoadDepth>,
     pub(crate) single_timing: StepTiming,
+    pub(crate) live_mtp: Vec<usize>,
+    pub(crate) live_df: Vec<tessera_engine_hooks::LiveDf>,
 }
 
 /// Multi-slot continuous-batching MTP and optional DFlash decoder.
@@ -385,6 +387,8 @@ impl<'a> Mtp<'a> {
             peak: vec![0; slots],
             marks: None,
             evicted: Vec::new(),
+            live_mtp: vec![0; slots],
+            live_df: vec![Default::default(); slots],
         };
         Ok((core, cfg, draft))
     }
@@ -510,7 +514,11 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
         res
     }
     fn retire(r: &mut BatchMtp<'a>, s: Slot<MtpSlot>) {
-        r.retire_slot(s.seq.slot, s.seq.history, s.d.mtp_valid);
+        if s.seq.live.is_some() {
+            Self::live_back(r, s);
+        } else {
+            r.retire_slot(s.seq.slot, s.seq.history, s.d.mtp_valid);
+        }
     }
     fn retire_prefill(r: &mut BatchMtp<'a>, p: PrefillSeq) {
         r.retire_prefill(p);
@@ -565,7 +573,7 @@ impl BatchMtp<'_> {
     }
 
     /// Initial draft state for a completed prompt.
-    fn fresh_drafts(&self, act: &mut MtpSeq) {
+    pub(crate) fn fresh_drafts(&self, act: &mut MtpSeq) {
         act.spec = self.cfg.spec_len.fresh();
         let cap = self.core.target.draft_vocab_cap();
         act.d.draft_vocab = DraftVocabState::new(&act.seq.history, cap);
@@ -798,7 +806,8 @@ impl BatchMtp<'_> {
         };
         let held = self.load_on();
         let drafted = spans.iter().any(|&(_, k)| k > 0);
-        let peek = self.exact() || (self.core.target.stateful() && drafted);
+        let any_live = self.active.iter().any(|s| s.seq.live.is_some());
+        let peek = self.exact() || (self.core.target.stateful() && (drafted || any_live));
         let step = self.step_verify_batch(&rows, &picks, peek);
         let (mut out, raw_taps) = sync_adopt(self.core.target, step)?;
         let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
@@ -807,11 +816,20 @@ impl BatchMtp<'_> {
             let Slot { seq, spec, d, .. } = &mut self.active[i];
             let ctx = (self.core.max_ctx, &mut self.core.hash);
             let v = seq.verified((off, k), &mut out, ctx, rule);
+            let live_slot = seq.live.is_some().then_some(seq.slot);
             if k > 0 {
                 let (mk, ma) = seq.suffix.observe(k, v.accepted);
                 let lp = (mk > 0 && !d.draft_lps.is_empty()).then_some(d.draft_lps.as_slice());
                 spec.observe_held(mk, ma, lp, held);
                 d.draft_lps.clear();
+            }
+            if let Some(slot) = live_slot {
+                let tap = (v.keep_n > 0).then_some((
+                    &raw_taps,
+                    off + v.keep_n - 1,
+                    self.draft.tap_width(),
+                ));
+                self.core.note_live_verify(slot, v.old_start + 1 + k, tap)?;
             }
             self.route_verified(i, v, true, &mut round);
         }
@@ -935,7 +953,7 @@ impl BatchMtp<'_> {
             draft_ms,
         );
         for s in retire_finished(&mut self.active, &finished) {
-            self.retire_slot(s.seq.slot, s.seq.history, s.d.mtp_valid);
+            Mtp::retire(self, s);
         }
         Ok(())
     }
