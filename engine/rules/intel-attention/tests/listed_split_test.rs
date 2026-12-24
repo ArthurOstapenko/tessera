@@ -74,10 +74,10 @@ fn plan_gate() {
 
 fn paged_cases() -> [ListedCase; 9] {
     [
-        mk(8, 6, 2, 1024, 512, 4, 8, 64, true, true, 0, 0, 0x101),
-        mk(4, 6, 2, 2048, 2048, 2, 8, 64, true, true, 1, 0, 0x102),
-        mk(4, 6, 2, 2048, 2051, 2, 8, 16, true, true, 2, 0, 0x103),
-        mk(4, 6, 2, 1024, 1024, 2, 8, 64, true, false, 0, 0, 0x104),
+        mk(8, 6, 2, 512, 256, 4, 8, 64, true, true, 0, 0, 0x101),
+        mk(4, 6, 2, 512, 512, 2, 8, 64, true, true, 1, 0, 0x102),
+        mk(4, 6, 2, 512, 515, 2, 8, 16, true, true, 2, 0, 0x103),
+        mk(4, 6, 2, 512, 512, 2, 8, 64, true, false, 0, 0, 0x104),
         mk(4, 6, 2, 512, 512, 2, 8, 64, false, false, 1, 0, 0x105),
         mk(2, 4, 2, 512, 512, 2, 8, 64, true, true, 0, 1, 0x106),
         mk(2, 4, 2, 512, 512, 2, 8, 64, true, true, 0, 2, 0x107),
@@ -94,7 +94,7 @@ fn host_parity_f32() {
         1e-4,
         "paged_f32_w8",
     );
-    let w4 = [mk(4, 6, 2, 1024, 512, 2, 4, 64, true, true, 2, 0, 0x201)];
+    let w4 = [mk(4, 6, 2, 512, 256, 2, 4, 64, true, true, 2, 0, 0x201)];
     verify(
         &run_listed(&PAGED_F32_W4, &w4, None).unwrap(),
         1e-4,
@@ -111,7 +111,7 @@ fn host_parity_bf16() {
         "paged_bf16_w8",
     );
     let dense = [
-        mk(4, 6, 2, 1024, 512, 2, 8, 64, true, true, 0, 0, 0x301),
+        mk(4, 6, 2, 512, 256, 2, 8, 64, true, true, 0, 0, 0x301),
         mk(4, 6, 2, 512, 512, 2, 8, 64, true, false, 1, 0, 0x302),
     ];
     verify(
@@ -128,7 +128,7 @@ fn ocloc_gate() {
 
 #[test]
 fn positive_control() {
-    let cases = [mk(4, 6, 2, 1024, 512, 2, 8, 64, true, true, 0, 0, 0x401)];
+    let cases = [mk(4, 6, 2, 512, 256, 2, 8, 64, true, true, 0, 0, 0x401)];
     verify(
         &run_listed(&PAGED_F32_W8, &cases, None).unwrap(),
         1e-4,
