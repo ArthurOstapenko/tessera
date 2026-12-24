@@ -4,7 +4,9 @@ use tessera_graph::{Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::names;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree};
+use tessera_lower::{
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree,
+};
 
 const THREADS: usize = 128;
 const TILE_ROWS: usize = 4;
@@ -250,7 +252,9 @@ fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str>
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = launches,
     load = load,
-    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.splits, self.cols, self.entry)),
+    load_key = tessera_lower::load_key((
+        self.m, self.n, self.k, self.splits, self.cols, self.priced, self.entry,
+    )),
 )]
 struct BlockMetal {
     m: usize,
@@ -259,6 +263,7 @@ struct BlockMetal {
     splits: usize,
     cols: usize,
     mma: bool,
+    priced: bool,
     form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -362,12 +367,12 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
     };
     // Thirty-two lanes read contiguous 256-element stretches.
     l.trip.fresh = 1.0;
-    if b.m > 8 && matches!(b.form.name(), "mxfp8" | "mxint8" | "mxfp4") {
+    if b.priced {
         let blks = 256 / block_elems(b.form.name());
         l.reads[1] *= b.n.div_ceil(b.cols) as f64;
         l.trip.float = (2 * TILE_ROWS * b.cols * 256 / THREADS) as f64;
         l.trip.decode = (4 * b.cols * 256 / THREADS) as f64;
-        if b.form.name() != "mxint8" {
+        if !matches!(b.form.name(), "mxint8" | "q8_0") {
             l.trip.shared = (b.cols * 256 / THREADS) as f64;
         }
         l.trip.loads = (blks * (TILE_ROWS + b.cols / 4)) as f64;
@@ -432,6 +437,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let splits = split_k(name, [m, n, k], None, cfg);
         (cols, splits, entry(name, m, n, cfg.small_n())?)
     };
+    let priced = m > 8
+        && (matches!(name, "mxfp8" | "mxint8" | "mxfp4")
+            || (name == "q8_0" && tree.tensor_ops && tree.compute_at(at) == Compute::Bf16));
     let kernel = BlockMetal {
         m,
         n,
@@ -439,6 +447,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         splits,
         cols,
         mma: mx.is_none() && uses_split_k(m),
+        priced,
         form,
         entry: ent,
     };

@@ -550,22 +550,34 @@ kernel void NAME(device const uchar *w [[buffer(0)]], device bfloat4 *out [[buff
 MM_DEQ_ENTRY(mm_dequant_mxfp8_bf16, true)
 MM_DEQ_ENTRY(mm_dequant_fp8_bf16, false)
 
-// Coalesced MXFP4 to BF16 dequant for large-M prefill.
-kernel void mm_dequant_mxfp4_bf16(
-    device const uchar *w [[buffer(0)]], device bfloat4 *out [[buffer(1)]],
-    constant uint &cnt [[buffer(2)]], uint tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+// Coalesced 32-element block dequant to BF16 for large-M prefill.
+template <uint KIND>
+static inline void mm_dequant_blk32(
+    device const uchar *w, device bfloat4 *out, uint cnt, uint tg_id, uint tid) {
     uint base = tg_id * 2048u + tid;
     #pragma unroll
     for (uint j = 0u; j < 8u; j++) {
         uint gid = base + j * 256u;
         uint blk = gid >> 3u, sub = gid & 7u;
         if (blk >= cnt) return;
-        device const uchar *b = w + ulong(blk) * 17ull;
-        float sc = as_type<float>(uint(b[0]) << 23u);
-        uint bo = 1u + sub * 2u;
-        half4 v = mx4_e2m1_2b(b[bo], b[bo + 1u]);
-        out[ulong(blk) * 8ull + sub] = bfloat4(float4(v) * sc);
+        if constexpr (KIND == MM_MXFP4) {
+            device const uchar *b = w + ulong(blk) * 17ull;
+            float sc = as_type<float>(uint(b[0]) << 23u);
+            uint bo = 1u + sub * 2u;
+            half4 v = mx4_e2m1_2b(b[bo], b[bo + 1u]);
+            out[ulong(blk) * 8ull + sub] = bfloat4(float4(v) * sc);
+        } else {
+            device const uchar *b = w + ulong(blk) * 34ull;
+            float sc = float(*(device const half *)b);
+            char4 q = char4(*(device const packed_char4 *)(b + 2u + sub * 4u));
+            out[ulong(blk) * 8ull + sub] = bfloat4(float4(q) * sc);
+        }
     }
 }
+#define MM_DEQ32_ENTRY(NAME, K) \
+kernel void NAME(device const uchar *w [[buffer(0)]], device bfloat4 *out [[buffer(1)]], \
+    constant uint &cnt [[buffer(2)]], uint tg_id [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { mm_dequant_blk32<K>(w, out, cnt, tg_id, tid); }
+MM_DEQ32_ENTRY(mm_dequant_mxfp4_bf16, MM_MXFP4)
+MM_DEQ32_ENTRY(mm_dequant_q8_bf16, MM_Q8_0)
 #endif

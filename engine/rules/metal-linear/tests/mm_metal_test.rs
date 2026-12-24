@@ -192,6 +192,8 @@ fn mm_metal_matches() {
             ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x64"),
             ("mxfp4", 2048, 512, 1024, "tmm_bf16_64x64"),
             ("fp8", 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("q8_0", 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("q8_0", 2065, 577, 2048, "tmm_bf16_64x64"),
             ("mxfp8", 2065, 576, 2048, "tmm_bf16_64x64"),
             ("mxfp8", 2065, 64, 1024, "tmm_bf16_32x64"),
         ] {
@@ -199,14 +201,8 @@ fn mm_metal_matches() {
             let (x_t, w_t) = xw(m, n, k, &mut draws);
             let got = check(&g, m, pins(fname), &w_t, &x_t);
             let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
-            assert_eq!(
-                entries,
-                [
-                    "tmm_cast_bf16".into(),
-                    format!("mm_dequant_{fname}_bf16"),
-                    want_tmm.into(),
-                ]
-            );
+            let deq = format!("mm_dequant_{}_bf16", fname.trim_end_matches("_0"));
+            assert_eq!(entries, ["tmm_cast_bf16".into(), deq, want_tmm.into()]);
         }
     }
     let w_pin = |f: &str| Pins::default().pin("w", named(f).unwrap());
@@ -560,21 +556,53 @@ fn tx_g17d_split_schedule() {
         assert_eq!((across, down), want, "{spec}");
     }
 
-    // Unpriced forms keep legacy schedule on g17d.
-    let q8 = Device::guess(&host())
-        .on(g17d)
-        .pinned(pins("q8_0"))
-        .with_compute(tessera_lower::Compute::Bf16);
-    for (m, n, k, want_e, want_a) in [
-        (16u64, 1024u64, 1024u64, "mm_tx16_q8_0", 32usize),
-        (16, 5632, 1536, "mm_tx16_q8_0", 176),
-        (48, 7680, 5632, "mm_tx32_q8_0", 240),
+    // q8_0 keeps legacy split-K and uses dequant+tmm on prefill.
+    let q8_dev = |plat: Platform, bf16| {
+        let d = Device::guess(&host()).on(plat).pinned(pins("q8_0"));
+        if bf16 {
+            d.with_compute(tessera_lower::Compute::Bf16)
+        } else {
+            d
+        }
+    };
+    let q8 = q8_dev(g17d.clone(), true);
+    for (m, n, k, want_e, want_a, want_d, want_s) in [
+        (16, 1024, 1024, "mm_tx16_q8_0", 32, 1, 1),
+        (16, 5632, 1536, "mm_tx16_q8_0", 176, 1, 1),
+        (16, 2048, 2048, "mm_tx16_q8_0", 64, 4, 2),
+        (48, 7680, 5632, "mm_tx32_q8_0", 240, 1, 1),
     ] {
-        let p = lower(&vocab(m.max(16), k, n, 0), 0, &[(Rows, m)], &q8).unwrap();
+        let p = lower(&vocab(m, k, n, 0), 0, &[(Rows, m)], &q8).unwrap();
         let (a, d, _) = grid(&p.steps[0]);
         assert_eq!(
             (p.steps[0].kernel.source().entry(), a, d, p.steps.len()),
-            (want_e, want_a, 1, 1)
+            (want_e, want_a, want_d, want_s)
         );
+    }
+    for (m, n, k, want_tmm) in [
+        (2048, 4096, 2048, "tmm_bf16_64x128"),
+        (8192, 8192, 2048, "tmm_bf16_64x128"),
+        (2048, 512, 2048, "tmm_bf16_64x64"),
+    ] {
+        let p = lower(&vocab(m, k, n, 0), 0, &[(Rows, m)], &q8).unwrap();
+        let e: Vec<_> = p
+            .steps
+            .iter()
+            .map(|s| s.kernel.source().entry().to_string())
+            .collect();
+        assert_eq!(e, ["tmm_cast_bf16", "mm_dequant_q8_bf16", want_tmm]);
+    }
+    // Exact compute and non-tensor-ops Metal keep legacy q8_0 selection.
+    let mut no_tx = g17d.clone();
+    no_tx.limits.tensor_ops = false;
+    for dev in [q8_dev(g17d, false), q8_dev(no_tx, true)] {
+        for (m, n, k, want) in [
+            (16, 2048, 2048, "mm16_q8_0"),
+            (64, 512, 2048, "mm64_q8_0"),
+            (2048, 4096, 2048, "mm64_q8_0"),
+        ] {
+            let p = lower(&vocab(m, k, n, 0), 0, &[(Rows, m)], &dev).unwrap();
+            assert_eq!(p.steps[0].kernel.source().entry(), want);
+        }
     }
 }
