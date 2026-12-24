@@ -4,6 +4,7 @@ mod call;
 mod closer;
 mod formats;
 mod json;
+mod opener;
 mod pattern;
 #[cfg(test)]
 mod pattern_test;
@@ -160,14 +161,11 @@ impl ResponseParser {
 
     /// Whether `prompt` already opened the thinking block.
     pub fn starts_thinking(&self, prompt: &str) -> bool {
-        matches!(
-            &self.thinking,
-            Some(BlockSpec { open: Opener::Literal(opens), .. })
-                if opens.iter().any(|s| {
-                    prompt.ends_with(s.as_str())
-                        || prompt.trim_end_matches('\n').ends_with(s.as_str())
-                })
-        )
+        self.thinking.as_ref().is_some_and(|t| {
+            t.open.literal_opens().iter().any(|s| {
+                prompt.ends_with(s.as_str()) || prompt.trim_end_matches('\n').ends_with(s.as_str())
+            })
+        })
     }
 
     /// Whether `prompt` already opened a single-opener literal content block.

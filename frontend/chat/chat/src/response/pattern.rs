@@ -16,6 +16,8 @@ pub(super) struct TagDelims {
     pub has_type: bool,
     pub key_forbid: Option<char>,
     pub type_forbid: Option<char>,
+    pub trim_key_lead: bool,
+    pub trim_key_trail: bool,
 }
 
 impl TagDelims {
@@ -23,12 +25,19 @@ impl TagDelims {
     pub(super) fn from_pattern(pattern: &str) -> Option<Self> {
         let (rest, dotall) = strip_dotall_flag(pattern);
         let key_at = rest.find("(?P<key>")?;
-        let key_open = unescape_lit(&rest[..key_at])?;
+        let (raw_ko, trim_key_lead) = match rest[..key_at].strip_suffix("\\s*") {
+            Some(s) => (s, true),
+            None => (&rest[..key_at], false),
+        };
+        let key_open = unescape_lit(raw_ko)?;
         let key_end = matching_paren(rest, key_at)?;
         let key_body = &rest[key_at + 8..key_end];
         let after_key = &rest[key_end + 1..];
         let val_at = after_key.find("(?P<value>")?;
-        let mid = &after_key[..val_at];
+        let (mid, trim_key_trail) = match after_key[..val_at].strip_prefix("\\s*") {
+            Some(s) => (s, true),
+            None => (&after_key[..val_at], false),
+        };
         let val_end = matching_paren(after_key, val_at)?;
         is_lazy_any(&after_key[val_at + 10..val_end], dotall).then_some(())?;
         let (key_close, val_open, trim_lead_nl, has_type, type_forbid) = if let Some(type_at) =
@@ -83,7 +92,18 @@ impl TagDelims {
             has_type,
             key_forbid,
             type_forbid,
+            trim_key_lead,
+            trim_key_trail,
         })
+    }
+
+    pub(super) fn clean_key<'a>(&self, raw: &'a str) -> &'a str {
+        let s = if self.trim_key_lead {
+            raw.trim_start()
+        } else {
+            raw
+        };
+        if self.trim_key_trail { s.trim_end() } else { s }
     }
 
     pub(super) fn val_needles(&self) -> Vec<&str> {
@@ -146,21 +166,42 @@ pub(super) fn parse_literal_closers(pat: &str) -> Option<Vec<Closer>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Splits an optional leading `(?:...)?` prefix from `pat`.
-pub(super) fn split_opt_prefix(pat: &str) -> (Option<String>, String) {
-    let prefix = literal_prefix(pat);
+/// Splits optional leading `\s*` and `(?:...)?` prefix from `pat`.
+pub(super) fn split_opt_prefix(pat: &str) -> (Option<String>, String, bool) {
+    if has_top_level_alt(pat) {
+        return (None, String::new(), false);
+    }
+    let (lead_ws, rest) = match pat.strip_prefix("\\s*") {
+        Some(r) => (true, r),
+        None => (false, pat),
+    };
+    let prefix = literal_prefix(rest);
     if !prefix.is_empty() {
-        return (None, prefix);
+        return (None, prefix, lead_ws);
     }
-    if pat.starts_with("(?:")
-        && let Some(end) = matching_paren(pat, 0)
-        && pat.as_bytes().get(end + 1) == Some(&b'?')
+    if rest.starts_with("(?:")
+        && let Some(end) = matching_paren(rest, 0)
+        && rest.as_bytes().get(end + 1) == Some(&b'?')
     {
-        let opt = literal_prefix(&pat[3..end]);
-        let req = literal_prefix(&pat[end + 2..]);
-        return ((!opt.is_empty()).then_some(opt), req);
+        let opt = literal_prefix(&rest[3..end]);
+        let req = literal_prefix(&rest[end + 2..]);
+        return ((!opt.is_empty()).then_some(opt), req, lead_ws);
     }
-    (None, String::new())
+    (None, String::new(), false)
+}
+
+/// Consuming opens and all needles for literal-branch opener alternations.
+pub(super) fn opener_branches(pat: &str) -> (Vec<String>, Vec<String>) {
+    let Some(list) = parse_literal_closers(pat) else {
+        return (Vec::new(), Vec::new());
+    };
+    let opens = list
+        .iter()
+        .filter(|c| c.consume)
+        .map(|c| c.needle.clone())
+        .collect();
+    let needles = list.into_iter().map(|c| c.needle).collect();
+    (opens, needles)
 }
 
 fn strip_group(mut s: &str) -> &str {

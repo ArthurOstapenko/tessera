@@ -562,10 +562,11 @@ impl ToolState {
                     && close.is_none_or(|(c_at, _)| start + end <= c_at)
                     && (eof || close.is_some() || start + end <= safe_end)
                 {
-                    if delims.key_nonempty && k == 0 {
+                    let key = delims.clean_key(&tail[..k]);
+                    if delims.key_nonempty && key.is_empty() {
                         return reject_key(buf, phase, first);
                     }
-                    let key = tail[..k].to_string();
+                    let key = key.to_string();
                     buf.drain(..start + end);
                     *phase = next_after_val_open(delims, first, key, TagType::Any);
                     return StepOutcome::Continue;

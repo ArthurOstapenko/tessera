@@ -1,0 +1,192 @@
+//! Compiled block openers: literal strings or regex patterns.
+
+use super::closer::{find_literals_for, tail_hold};
+use super::pattern::{opener_branches, split_opt_prefix};
+use super::spec::Strings;
+use fancy_regex::Regex;
+use std::collections::BTreeMap;
+use std::error::Error;
+
+#[derive(Clone)]
+pub(super) enum Opener {
+    /// Any one of these strings.
+    Literal(Vec<String>),
+    Pattern {
+        opt_prefix: Option<String>,
+        prefix: String,
+        lead_ws: bool,
+        alt_opens: Vec<String>,
+        alt_needles: Vec<String>,
+        regex: Box<Regex>,
+    },
+}
+
+impl Opener {
+    pub(super) fn compile(
+        open: Option<Strings>,
+        pattern: Option<String>,
+    ) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
+        if let Some(pat) = pattern {
+            let (opt_prefix, prefix, lead_ws) = split_opt_prefix(&pat);
+            let (alt_opens, alt_needles) = if prefix.is_empty() && opt_prefix.is_none() {
+                opener_branches(&pat)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let regex = Box::new(Regex::new(&pat)?);
+            return Ok(Some(Opener::Pattern {
+                opt_prefix,
+                prefix,
+                lead_ws,
+                alt_opens,
+                alt_needles,
+                regex,
+            }));
+        }
+        let mut opens = open.map(Strings::list).unwrap_or_default();
+        opens.retain(|s| !s.is_empty());
+        Ok((!opens.is_empty()).then_some(Opener::Literal(opens)))
+    }
+
+    pub(super) fn literal_opens(&self) -> &[String] {
+        match self {
+            Opener::Literal(opens)
+            | Opener::Pattern {
+                alt_opens: opens, ..
+            } => opens,
+        }
+    }
+
+    /// The literals, or the pattern's source.
+    pub(super) fn source(&self) -> Vec<&str> {
+        match self {
+            Opener::Literal(opens) => opens.iter().map(String::as_str).collect(),
+            Opener::Pattern { regex, .. } => vec![regex.as_str()],
+        }
+    }
+
+    pub(super) fn triggers(&self) -> Vec<&str> {
+        match self {
+            Opener::Literal(opens) => opens.iter().map(String::as_str).collect(),
+            Opener::Pattern { prefix, .. } if !prefix.is_empty() => vec![prefix.as_str()],
+            Opener::Pattern { alt_opens, .. } => alt_opens.iter().map(String::as_str).collect(),
+        }
+    }
+
+    pub(super) fn find_for(&self, text: &str, eof: bool) -> Option<(usize, usize)> {
+        match self {
+            Opener::Literal(opens) => find_literals_for(text, opens, eof),
+            Opener::Pattern {
+                opt_prefix: None,
+                prefix,
+                lead_ws,
+                ..
+            } if !prefix.is_empty() => text.find(prefix.as_str()).map(|at| {
+                (
+                    if *lead_ws {
+                        text[..at].trim_end().len()
+                    } else {
+                        at
+                    },
+                    0,
+                )
+            }),
+            Opener::Pattern { regex, .. } => {
+                regex.find(text).ok().flatten().map(|m| (m.start(), 0))
+            }
+        }
+    }
+
+    /// Trailing bytes held to match this opener across chunks.
+    pub(super) fn hold(&self, buf: &str) -> usize {
+        match self {
+            Opener::Literal(opens) => {
+                let needles: Vec<&str> = opens.iter().map(String::as_str).collect();
+                tail_hold(buf, &needles)
+            }
+            Opener::Pattern {
+                opt_prefix,
+                prefix,
+                lead_ws,
+                alt_needles,
+                ..
+            } => {
+                let mut needles: Vec<&str> = alt_needles.iter().map(String::as_str).collect();
+                if !prefix.is_empty() {
+                    needles.push(prefix.as_str());
+                }
+                if let Some(opt) = opt_prefix {
+                    needles.push(opt.as_str());
+                }
+                let mut keep = tail_hold(buf, &needles);
+                if *lead_ws && !prefix.is_empty() {
+                    keep = buf.len() - buf[..buf.len() - keep].trim_end().len();
+                }
+                if let Some(opt) = opt_prefix {
+                    if let Some(at) = buf.rfind(opt.as_str()) {
+                        keep = keep.max(buf.len() - at);
+                    }
+                    if !prefix.is_empty()
+                        && let Some(at) = buf.rfind(prefix.as_str())
+                    {
+                        keep = keep.max(buf.len() - at);
+                    }
+                }
+                keep
+            }
+        }
+    }
+
+    /// Earliest byte offset where a block closer can match.
+    pub(super) fn min_close_offset(&self, text: &str) -> usize {
+        let floor = text.chars().next().map_or(0, char::len_utf8);
+        match self {
+            Opener::Literal(opens) => opens
+                .iter()
+                .find(|s| text.starts_with(s.as_str()))
+                .map_or(floor, String::len),
+            Opener::Pattern {
+                opt_prefix: None,
+                prefix,
+                lead_ws,
+                ..
+            } if !prefix.is_empty() => {
+                let ws = if *lead_ws {
+                    text.len() - text.trim_start().len()
+                } else {
+                    0
+                };
+                if text[ws..].starts_with(prefix) {
+                    ws + prefix.len()
+                } else {
+                    floor
+                }
+            }
+            Opener::Pattern { .. } => floor,
+        }
+    }
+
+    /// Strips the opener at byte zero and returns captures.
+    pub(super) fn strip<'a>(&self, block: &'a str) -> Option<(BTreeMap<String, String>, &'a str)> {
+        match self {
+            Opener::Literal(opens) => {
+                let rest = opens.iter().find_map(|s| block.strip_prefix(s.as_str()))?;
+                Some((BTreeMap::new(), rest))
+            }
+            Opener::Pattern { regex, .. } => {
+                let caps = regex.captures(block).ok()??;
+                let whole = caps.get(0)?;
+                if whole.start() != 0 {
+                    return None;
+                }
+                let mut map = BTreeMap::new();
+                for name in regex.capture_names().flatten() {
+                    if let Some(m) = caps.name(name) {
+                        map.insert(name.to_string(), m.as_str().to_string());
+                    }
+                }
+                Some((map, &block[whole.end()..]))
+            }
+        }
+    }
+}

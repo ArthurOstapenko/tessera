@@ -294,6 +294,7 @@ impl ResponseParser {
                 opt_prefix,
                 prefix,
                 regex,
+                ..
             } if !prefix.is_empty() => {
                 if let Some((name_key, args_key)) = json_wrapper_keys(block.transform.as_ref())
                     && matches!(block.body, Body::Json(_))
