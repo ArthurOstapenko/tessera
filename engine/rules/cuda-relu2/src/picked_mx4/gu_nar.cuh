@@ -1,4 +1,4 @@
-#if !defined(PMX4_KIND) || PMX4_KIND == 8
+#if !defined(PMX4_KIND) || PMX4_KIND == 8 || PMX4_KIND == 9
 #ifndef PMX4_NAR_WARPS
 #define PMX4_NAR_WARPS 8u
 #endif
@@ -13,48 +13,120 @@
 #define PMX4_NAR_BLK 6
 #endif
 
-#if defined(PMX4_K32) && PMX4_K32 == 1
-static __device__ __forceinline__ float pmx4_nar_dot_k32(
-    u32* sm, const mma::x_t* x, u64 x_base, const u8* w, const u8* w_next, u64 row_off,
-    u32 k_blks, u32 warp, u32 lane, uint4& p, uint4& t) {
-    u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
-    const u8* s8 = reinterpret_cast<const u8*>(sm);
+#if !defined(PMX4_KIND) || PMX4_KIND == 8
+static __device__ __forceinline__ float pmx4_nar_mac(
+    const mma::x_t* xp, u32 qv, float sc, float acc) {
+    float4 xa, xb, w0, w1;
+    pmx4_ldg_x8(xp, xa, xb);
+    pmx4_decode8_raw(qv, w0, w1);
+    return fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc);
+}
+
+template <typename StageFn, typename PfFn, typename StepFn>
+static __device__ __forceinline__ float pmx4_nar_loop(
+    u32 k_blks, u32 warp, StageFn&& stage, PfFn&& prefetch, StepFn&& step_fn) {
     float acc = 0.0f;
-    u32 aligned_sh = ((lb + 1u) & 3u) << 3u;
     u32 b0 = warp << 5u;
     if (b0 < k_blks) {
         constexpr u32 STEP = PMX4_NAR_WARPS << 5u;
 #pragma unroll 1
         for (; b0 < k_blks; b0 += STEP) {
-            *reinterpret_cast<uint4*>(sm + (lane << 2u)) = p;
-            if (lane < 2u) *reinterpret_cast<uint4*>(sm + 128u + (lane << 2u)) = t;
+            stage();
             __syncwarp();
-            if (b0 + STEP < k_blks) {
-                u64 noff = row_off + u64(b0 + STEP) * 17ull;
-                p = pmx4_ld4(w + noff + (u64(lane) << 4u));
-                if (lane < 2u) t = pmx4_ld4(w + noff + 512ull + (u64(lane) << 4u));
-            } else if (w_next) {
-                u64 uoff = row_off + u64(warp << 5u) * 17ull;
-                p = pmx4_ld4(w_next + uoff + (u64(lane) << 4u));
-                if (lane < 2u) t = pmx4_ld4(w_next + uoff + 512ull + (u64(lane) << 4u));
-            }
-#pragma unroll
-            for (u32 step = 0u; step < 4u; step++) {
-                u32 bi = step * 8u + lb;
-                u32 o0 = bi * 17u;
-                float sc = pmx4_e8m0(s8[o0]);
-                u32 qo = o0 + sub_off;
-                u32 q = pmx4_sm_u32(sm, qo >> 2u, aligned_sh);
-                u32 col = ((b0 + step * 8u) << 5u) + (lane << 3u);
-                float4 xa, xb, w0, w1;
-                pmx4_ldg_x8(x + x_base + col, xa, xb);
-                pmx4_decode8_raw(q, w0, w1);
-                acc = fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc);
-            }
-            if (b0 + STEP < k_blks || w_next) __syncwarp();
+            bool sync = prefetch(b0 + STEP < k_blks, b0 + STEP);
+            acc = step_fn(b0, acc);
+            if (sync) __syncwarp();
         }
     }
     return pmx4_warp_sum(acc);
+}
+
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+template <bool ALIGNED>
+static __device__ __forceinline__ void pmx4_nar_ld_p(
+    const u8* q, const u8* s, u32 b0, u32 k_blks, u32 lane, uint4& pq, u32& ps) {
+    if constexpr (ALIGNED) {
+        (void)k_blks;
+        pq = pmx4_ld4(q + (u64(b0 + lane) << 4u));
+        if (lane < 8u) ps = pmx4_ld1(s + u64(b0) + (u64(lane) << 2u));
+    } else {
+        u32 b = b0 + lane;
+        pq = (b < k_blks) ? pmx4_planar_ld_q(q, b) : make_uint4(0u, 0u, 0u, 0u);
+        ps = (b < k_blks) ? u32(__ldg(s + b)) : 0x7Fu;
+    }
+}
+
+static __device__ __forceinline__ float pmx4_nar_dot_planar(
+    u32* sm, const mma::x_t* x, u64 x_base, const u8* q, const u8* s, const u8* q_next,
+    const u8* s_next, u32 k_blks, u32 warp, u32 lane, uint4& pq, u32& ps) {
+    const u8* s8 = reinterpret_cast<const u8*>(sm + 128u);
+    u32 lb = lane >> 2u;
+#if defined(PMX4_K32) && PMX4_K32 == 1
+    constexpr bool ALIGNED = true;
+#else
+    constexpr bool ALIGNED = false;
+#endif
+    return pmx4_nar_loop(
+        k_blks, warp,
+        [&]() {
+            *reinterpret_cast<uint4*>(sm + (lane << 2u)) = pq;
+            if constexpr (ALIGNED) {
+                if (lane < 8u) sm[128u + lane] = ps;
+            } else {
+                reinterpret_cast<u8*>(sm + 128u)[lane] = static_cast<u8>(ps);
+            }
+        },
+        [&](bool more, u32 nb0) {
+            if (more) pmx4_nar_ld_p<ALIGNED>(q, s, nb0, k_blks, lane, pq, ps);
+            else if (q_next) pmx4_nar_ld_p<ALIGNED>(q_next, s_next, warp << 5u, k_blks, lane, pq, ps);
+            return more || q_next;
+        },
+        [&](u32 b0, float acc) {
+            u32 nb = ALIGNED ? 32u : min(32u, k_blks - b0);
+#pragma unroll
+            for (u32 step = 0u; step < 4u; step++) {
+                u32 bi = (step << 3u) + lb;
+                if constexpr (!ALIGNED) {
+                    if (bi >= nb) break;
+                }
+                u32 col = ((b0 + (step << 3u)) << 5u) + (lane << 3u);
+                acc = pmx4_nar_mac(x + x_base + col, sm[(step << 5u) + lane], pmx4_e8m0(s8[bi]), acc);
+            }
+            return acc;
+        });
+}
+#elif defined(PMX4_K32) && PMX4_K32 == 1
+static __device__ __forceinline__ float pmx4_nar_dot_k32(
+    u32* sm, const mma::x_t* x, u64 x_base, const u8* w, const u8* w_next, u64 row_off,
+    u32 k_blks, u32 warp, u32 lane, uint4& p, uint4& t) {
+    u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
+    const u8* s8 = reinterpret_cast<const u8*>(sm);
+    u32 aligned_sh = ((lb + 1u) & 3u) << 3u;
+    return pmx4_nar_loop(
+        k_blks, warp,
+        [&]() {
+            *reinterpret_cast<uint4*>(sm + (lane << 2u)) = p;
+            if (lane < 2u) *reinterpret_cast<uint4*>(sm + 128u + (lane << 2u)) = t;
+        },
+        [&](bool more, u32 nb0) {
+            if (more || w_next) {
+                const u8* src = more ? w : w_next;
+                u64 off = row_off + u64(more ? nb0 : (warp << 5u)) * 17ull;
+                p = pmx4_ld4(src + off + (u64(lane) << 4u));
+                if (lane < 2u) t = pmx4_ld4(src + off + 512ull + (u64(lane) << 4u));
+            }
+            return more || w_next;
+        },
+        [&](u32 b0, float acc) {
+#pragma unroll
+            for (u32 step = 0u; step < 4u; step++) {
+                u32 o0 = (step * 8u + lb) * 17u, qo = o0 + sub_off;
+                u32 q = pmx4_sm_u32(sm, qo >> 2u, aligned_sh);
+                u32 col = ((b0 + step * 8u) << 5u) + (lane << 3u);
+                acc = pmx4_nar_mac(x + x_base + col, q, pmx4_e8m0(s8[o0]), acc);
+            }
+            return acc;
+        });
 }
 #else
 static __device__ __forceinline__ float pmx4_nar_dot_one(
@@ -86,10 +158,7 @@ static __device__ __forceinline__ float pmx4_nar_dot_one(
                     u32 qo = o0 + sub_off;
                     u32 q = pmx4_sm_u32(sm, qo >> 2u, (qo & 3u) << 3u);
                     u32 col = ((b0 + step * 8u) << 5u) + (lane << 3u);
-                    float4 xa, xb, w0, w1;
-                    pmx4_ldg_x8(x + x_base + col, xa, xb);
-                    pmx4_decode8_raw(q, w0, w1);
-                    acc = fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc);
+                    acc = pmx4_nar_mac(x + x_base + col, q, sc, acc);
                 }
             }
             rem = nrem;
@@ -116,9 +185,31 @@ extern "C" __global__ __launch_bounds__(PMX4_NAR_THREADS, PMX4_NAR_BLK) void ds4
         return;
     }
     u32 e = raw - first, k_blks = k >> 5u;
+    u64 x_base = u64(row / repeat) * u64(k);
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
+    u64 q_exp = u64(stride) * q_rb;
+    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
+    u64 col_q = u64(offset + col) * q_rb, col_s = u64(offset + col) * s_rb;
+    const u8* qg = wg + exp_off + col_q;
+    const u8* sg = wg + exp_off + q_exp + col_s;
+    const u8* qu = wu + exp_off + col_q;
+    const u8* su = wu + exp_off + q_exp + col_s;
+    uint4 pq = make_uint4(0u, 0u, 0u, 0u);
+    u32 ps = 0u;
+    if ((warp << 5u) < k_blks) {
+#if defined(PMX4_K32) && PMX4_K32 == 1
+        pmx4_nar_ld_p<true>(qg, sg, warp << 5u, k_blks, lane, pq, ps);
+#else
+        pmx4_nar_ld_p<false>(qg, sg, warp << 5u, k_blks, lane, pq, ps);
+#endif
+    }
+    float g = pmx4_nar_dot_planar(sm_w[warp], x, x_base, qg, sg, qu, su, k_blks, warp, lane, pq, ps);
+    float u = pmx4_nar_dot_planar(sm_w[warp], x, x_base, qu, su, nullptr, nullptr, k_blks, warp,
+                                  lane, pq, ps);
+#else
     u64 row_bytes = u64(k_blks) * 17ull;
     u64 row_off = (u64(e) * u64(stride) + u64(offset + col)) * row_bytes;
-    u64 x_base = u64(row / repeat) * u64(k);
 #if defined(PMX4_K32) && PMX4_K32 == 1
     uint4 p = make_uint4(0u, 0u, 0u, 0u), t = make_uint4(0u, 0u, 0u, 0u);
     if ((warp << 5u) < k_blks) {
@@ -135,6 +226,7 @@ extern "C" __global__ __launch_bounds__(PMX4_NAR_THREADS, PMX4_NAR_BLK) void ds4
     __syncwarp();
     float u = pmx4_nar_dot_one(sm_w[warp], x, x_base, wu, row_off, w_total, k_blks, warp, lane);
 #endif
+#endif
     if (lane == 0u) {
         sm_red[0][warp] = g;
         sm_red[1][warp] = u;
@@ -149,6 +241,206 @@ extern "C" __global__ __launch_bounds__(PMX4_NAR_THREADS, PMX4_NAR_BLK) void ds4
             vu += __shfl_down_sync(0xFFFFFFFFu, vu, off);
         }
         if (lane == 0u) mma::store_y(out, u64(row) * u64(n) + u64(col), pmx4_swiglu(vg, vu, lim));
+    }
+}
+#endif
+
+#if (!defined(PMX4_KIND) || PMX4_KIND == 9) && defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+template <u32 NR>
+static __device__ __forceinline__ void pmx4_grp_nar_half(
+    const u32* sm, float (*sm_red)[2][PMX4_NAR_WARPS], const u64* sm_xoff, const mma::x_t* x,
+    u32 b0, u32 slot, u32 warp, u32 lane) {
+    const u8* s8 = reinterpret_cast<const u8*>(sm + 128u);
+    u32 lb = lane >> 2u;
+    float acc[NR] = {};
+    if constexpr (NR <= 2u) {
+#pragma unroll
+        for (u32 step = 0u; step < 4u; step++) {
+            u32 bi = (step << 3u) + lb;
+            float sc = pmx4_e8m0(s8[bi]);
+            u32 qv = sm[(step << 5u) + lane];
+            u32 col_k = ((b0 + (step << 3u)) << 5u) + (lane << 3u);
+            float4 w0, w1;
+            pmx4_decode8_raw(qv, w0, w1);
+#pragma unroll
+            for (u32 r = 0u; r < NR; r++) {
+                float4 xa, xb;
+                pmx4_ldg_x8(x + sm_xoff[r] + col_k, xa, xb);
+                acc[r] = fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc[r]);
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (u32 step = 0u; step < 4u; step++) {
+            u32 bi = (step << 3u) + lb;
+            float sc = pmx4_e8m0(s8[bi]);
+            u32 qv = sm[(step << 5u) + lane];
+            u32 col_k = ((b0 + (step << 3u)) << 5u) + (lane << 3u);
+            float4 w0, w1;
+            pmx4_decode8_raw(qv, w0, w1);
+#pragma unroll
+            for (u32 r = 0u; r < NR; r++) {
+                float4 xa, xb;
+                pmx4_ldg_x8(x + sm_xoff[r] + col_k, xa, xb);
+                acc[r] = fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) {
+        float v = pmx4_warp_sum(acc[r]);
+        if (lane == 0u) sm_red[r][slot][warp] = v;
+    }
+}
+
+template <u32 NR>
+static __device__ __forceinline__ void pmx4_grp_nar_pass(
+    u32* sm, float (*sm_red)[2][PMX4_NAR_WARPS], const u64* sm_xoff, const mma::x_t* x,
+    const u8* wg, const u8* wu, u64 q_off, u64 s_off, u32 warp, u32 lane) {
+    u32 b0 = warp << 5u;
+    uint4 pq = pmx4_ld4(wg + q_off + (u64(b0 + lane) << 4u));
+    u32 ps = (lane < 8u) ? pmx4_ld1(wg + s_off + u64(b0) + (u64(lane) << 2u)) : 0u;
+    *reinterpret_cast<uint4*>(sm + (lane << 2u)) = pq;
+    if (lane < 8u) sm[128u + lane] = ps;
+    __syncwarp();
+    pq = pmx4_ld4(wu + q_off + (u64(b0 + lane) << 4u));
+    if (lane < 8u) ps = pmx4_ld1(wu + s_off + u64(b0) + (u64(lane) << 2u));
+    pmx4_grp_nar_half<NR>(sm, sm_red, sm_xoff, x, b0, 0u, warp, lane);
+    __syncwarp();
+    *reinterpret_cast<uint4*>(sm + (lane << 2u)) = pq;
+    if (lane < 8u) sm[128u + lane] = ps;
+    __syncwarp();
+    pmx4_grp_nar_half<NR>(sm, sm_red, sm_xoff, x, b0, 1u, warp, lane);
+}
+
+static __device__ __forceinline__ bool pmx4_grp_setup(
+    const u32* meta, mma::y_t* out, u64* sm_xoff, u32* sm_rid, u32 n, u32 k, u32 count, u32 repeat,
+    u32 max_tiles, u32 col, u32 tid, u32& e, u32& nr) {
+    u32 tile = blockIdx.y;
+    if (col >= n || tile >= meta[0]) return false;
+    const u32* td = meta + 1u + 3u * tile;
+    e = td[0];
+    u32 start = td[1];
+    nr = td[2];
+    const u32* order = meta + 1u + 3u * max_tiles;
+    if (e == count) {
+        if (tid < nr) mma::store_y(out, u64(order[start + tid]) * u64(n) + u64(col), 0.0f);
+        return false;
+    }
+    if (tid < nr) {
+        u32 row = order[start + tid];
+        sm_rid[tid] = row;
+        sm_xoff[tid] = u64(row / repeat) * u64(k);
+    }
+    prim::block_sync();
+    return true;
+}
+
+// Grouped warp-split-K planar MXFP4 gate+up+SwiGLU kernel.
+extern "C" __global__ __launch_bounds__(PMX4_NAR_THREADS, PMX4_NAR_BLK) void ds41_pmx4_grp_nar(
+    const mma::x_t* x, const u8* wg, const u8* wu, const u32* meta, mma::y_t* out, u32 n, u32 k,
+    u32 count, u32 stride, u32 offset, u32 repeat, u32 max_tiles, float lim) {
+    TESSERA_PDL();
+    __shared__ __align__(16) u32 sm_w[PMX4_NAR_WARPS][136];
+    __shared__ float sm_red[4][2][PMX4_NAR_WARPS];
+    __shared__ __align__(8) u64 sm_xoff[4];
+    __shared__ u32 sm_rid[4];
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, col = blockIdx.x, e = 0u, nr = 0u;
+    if (!pmx4_grp_setup(meta, out, sm_xoff, sm_rid, n, k, count, repeat, max_tiles, col, tid, e, nr)) {
+        return;
+    }
+    u32 k_blks = k >> 5u;
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks), q_exp = u64(stride) * q_rb;
+    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
+    u64 q_off = exp_off + u64(offset + col) * q_rb;
+    u64 s_off = exp_off + q_exp + u64(offset + col) * s_rb;
+    if (nr == 1u) {
+        pmx4_grp_nar_pass<1u>(sm_w[warp], sm_red, sm_xoff, x, wg, wu, q_off, s_off, warp, lane);
+    } else if (nr == 2u) {
+        pmx4_grp_nar_pass<2u>(sm_w[warp], sm_red, sm_xoff, x, wg, wu, q_off, s_off, warp, lane);
+    } else if (nr == 3u) {
+        pmx4_grp_nar_pass<3u>(sm_w[warp], sm_red, sm_xoff, x, wg, wu, q_off, s_off, warp, lane);
+    } else {
+        pmx4_grp_nar_pass<4u>(sm_w[warp], sm_red, sm_xoff, x, wg, wu, q_off, s_off, warp, lane);
+    }
+    prim::block_sync();
+    if (warp == 0u && lane < nr) {
+        float vg = 0.0f, vu = 0.0f;
+#pragma unroll
+        for (u32 w = 0u; w < PMX4_NAR_WARPS; w++) {
+            vg += sm_red[lane][0][w];
+            vu += sm_red[lane][1][w];
+        }
+        mma::store_y(out, u64(sm_rid[lane]) * u64(n) + u64(col), pmx4_swiglu(vg, vu, lim));
+    }
+}
+#endif
+#endif
+
+#if (!defined(PMX4_KIND) || PMX4_KIND == 4) && defined(PMX4_PLANAR) && PMX4_PLANAR == 1 && \
+    defined(PMX4_DMIX_WARPS) && PMX4_DMIX_WARPS > 0
+#define PMX4_DMIX_THREADS (PMX4_DMIX_WARPS * 32u)
+#if defined(PMX4_BLK_SET)
+#define PMX4_DMIX_BLK PMX4_BLK
+#elif PMX4_DMIX_WARPS >= 7u
+#define PMX4_DMIX_BLK 4
+#elif PMX4_DMIX_WARPS >= 5u
+#define PMX4_DMIX_BLK 6
+#else
+#define PMX4_DMIX_BLK 8
+#endif
+
+// Expert-parallel planar MXFP4 down_proj + mix, 4 cols/CTA.
+extern "C" __global__ __launch_bounds__(PMX4_DMIX_THREADS, PMX4_DMIX_BLK) void ds41_pmx4_dmix(
+    const mma::x_t* x, const u8* w, const u32* ids, const void* gates, mma::y_t* out, u32 n, u32 k,
+    u32 count, u32 stride, u32 offset, u32 top_k, u32 first, u32 g_bf16) {
+    TESSERA_PDL();
+    __shared__ __align__(16) u32 sm_w[PMX4_DMIX_WARPS][164];
+    __shared__ float sm_red[PMX4_DMIX_WARPS][4];
+    u32 col0 = blockIdx.x << 2u;
+    if (col0 >= n) return;
+    u32 tok = blockIdx.y, tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 k_blks = k >> 5u;
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
+    u64 q_exp = u64(stride) * q_rb, eb = u64(stride) * (q_rb + s_rb);
+    float tot[4] = {};
+    u32* sm = sm_w[warp];
+#pragma unroll 1
+    for (u32 ki = warp; ki < top_k; ki += PMX4_DMIX_WARPS) {
+        u32 p_idx = tok * top_k + ki;
+        u32 raw = __ldg(ids + p_idx);
+        if (raw < first || (raw - first) >= count) continue;
+        u64 eo = u64(raw - first) * eb;
+        float gw = pmx4_ld_gate(gates, p_idx, g_bf16);
+        const mma::x_t* xp = x + u64(p_idx) * u64(k);
+#pragma unroll
+        for (u32 p = 0u; p < 2u; p++) {
+            u64 rc = u64(offset + col0 + (p << 1u));
+            Pmx4PairPf pf{};
+            pmx4_planar_ld_pair(w + eo + rc * q_rb, w + eo + q_exp + rc * s_rb, k_blks, lane, pf);
+            pmx4_planar_st_pair(sm, k_blks, lane, pf);
+            __syncwarp();
+            float a0[1] = {}, a1[1] = {};
+            pmx4_planar_dot_pair<1u, true>(
+                a0, a1, sm, k_blks, lane, [&](u32, u32 col, float4& xa, float4& xb) {
+                    pmx4_ldg_x8(xp + col, xa, xb);
+                });
+            tot[p << 1u] = fmaf(gw, a0[0], tot[p << 1u]);
+            tot[(p << 1u) + 1u] = fmaf(gw, a1[0], tot[(p << 1u) + 1u]);
+            __syncwarp();
+        }
+    }
+#pragma unroll
+    for (u32 c = 0u; c < 4u; c++) {
+        float s = pmx4_warp_sum(tot[c]);
+        if (lane == 0u) sm_red[warp][c] = s;
+    }
+    prim::block_sync();
+    if (warp == 0u && lane < 4u && col0 + lane < n) {
+        float sum = 0.0f;
+#pragma unroll
+        for (u32 w = 0u; w < PMX4_DMIX_WARPS; w++) sum += sm_red[w][lane];
+        mma::store_y(out, u64(tok) * u64(n) + u64(col0 + lane), sum);
     }
 }
 #endif

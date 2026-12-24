@@ -708,10 +708,8 @@ fn ds41_mxfp4p_parity() {
         let p = lower(&g_lo, 0, &[(Rows, r)], d).unwrap();
         let grp = p.steps.iter().find(|s| s.kernel.name() == "ds41_pmx4_grp");
         assert_eq!(grp.unwrap().launches()[0].shape, Shape::grid(gg, 128));
-        assert_eq!(
-            p.steps.last().unwrap().launches()[1].shape,
-            Shape::grid(dg, th)
-        );
+        let dn_sh = p.steps.last().unwrap().launches()[1].shape;
+        assert_eq!(dn_sh, Shape::grid(dg, th));
     }
     let g_hi = moe_down_graph(256, [128, 6, 512, 576], 10.0);
     let dev_120 = mx_dev("sm_120", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM, true));
@@ -729,36 +727,27 @@ fn ds41_mxfp4p_parity() {
     dev_d3u.knobs.parse("cuda_grouped_mx4:dmix_res=3").unwrap();
     dev_d3u.knobs.set("cuda_grouped_mx4:routed_ffn", 0).unwrap();
     assert!(has_e(&dev_d3u, &g_add, 64, "ds41_mx4_dmr128p_bf16"));
+    let g_real = moe_down_graph(384, [384, 6, 5120, 576], 10.0);
+    #[rustfmt::skip]
+    let lo = [(1, "ds41_pmx4_gu_nar"), (1, "ds41_pmx4_dmix"), (4, "ds41_pmx4_grp_nar"), (12, "ds41_pmx4_grp_nar"), (16, "ds41_pmx4_grp")];
+    for (r, e) in lo {
+        assert!(has_e(&dev_d, &g_real, r, e), "missing {e} r={r}");
+    }
+    let p1 = lower(&g_real, 0, &[(Rows, 1)], &dev_d).unwrap();
+    let s1 = p1.steps.last().unwrap().launches()[0].shape;
+    assert_eq!(s1, Shape::grid((1280, 1), 192));
 
-    let Some((plat, s)) = cuda_env() else {
-        return;
-    };
+    let Some((plat, s)) = cuda_env() else { return };
     let mut rng = Noise(0x4D58_3450);
+    #[rustfmt::skip]
     let cases = [
-        (
-            1usize, 16u64, 512u64, 10.0f32, true, false, false, false, 0u8,
-        ),
-        (1, 16, 1024, 10.0, false, false, false, false, 0),
-        (5, 16, 512, 10.0, true, false, false, false, 0),
-        (5, 8, 1024, 0.0, false, false, false, false, 0),
-        (64, 16, 512, 10.0, true, false, false, false, 0),
-        (192, 16, 512, 10.0, true, false, false, false, 0),
-        (192, 16, 512, 0.0, true, true, false, false, 0),
-        (1, 16, 512, 10.0, true, false, true, false, 0),
-        (1, 16, 1024, 10.0, false, false, true, false, 0),
-        (5, 16, 512, 10.0, true, false, true, false, 0),
-        (5, 8, 1024, 0.0, false, false, true, false, 0),
-        (5, 8, 544, 10.0, true, false, true, false, 0),
-        (5, 8, 544, 0.0, false, false, true, false, 0),
-        (12, 24, 512, 10.0, true, true, true, false, 1),
-        (12, 24, 512, 0.0, false, true, true, false, 1),
-        (20, 24, 512, 10.0, true, true, true, false, 1),
-        (20, 24, 768, 10.0, true, true, true, false, 1),
-        (24, 40, 512, 10.0, true, false, true, false, 0),
-        (64, 16, 512, 10.0, true, false, true, true, 0),
-        (192, 16, 512, 0.0, true, true, true, false, 0),
-        (64, 16, 512, 10.0, true, false, true, true, 3),
-        (192, 16, 512, 0.0, true, true, true, false, 3),
+        (1usize, 16u64, 512u64, 10.0f32, true, false, false, false, 0u8), (1, 16, 1024, 10.0, false, false, false, false, 0), (5, 16, 512, 10.0, true, false, false, false, 0), (5, 8, 1024, 0.0, false, false, false, false, 0),
+        (64, 16, 512, 10.0, true, false, false, false, 0), (192, 16, 512, 10.0, true, false, false, false, 0), (192, 16, 512, 0.0, true, true, false, false, 0), (1, 16, 512, 10.0, true, false, true, false, 0),
+        (1, 16, 1024, 10.0, false, false, true, false, 0), (5, 16, 512, 10.0, true, false, true, false, 0), (5, 8, 1024, 0.0, false, false, true, false, 0), (5, 8, 544, 10.0, true, false, true, false, 0),
+        (5, 8, 544, 0.0, false, false, true, false, 0), (12, 24, 512, 10.0, true, true, true, false, 1), (12, 24, 512, 0.0, false, true, true, false, 1), (20, 24, 512, 10.0, true, true, true, false, 1),
+        (20, 24, 768, 10.0, true, true, true, false, 1), (24, 40, 512, 10.0, true, false, true, false, 0), (64, 16, 512, 10.0, true, false, true, true, 0), (192, 16, 512, 0.0, true, true, true, false, 0),
+        (64, 16, 512, 10.0, true, false, true, true, 3), (192, 16, 512, 0.0, true, true, true, false, 3), (5, 24, 512, 10.0, true, false, true, false, 1), (1, 4, 5120, 10.0, true, false, true, false, 2),
+        (1, 4, 2048, 0.0, false, false, true, false, 2), (4, 4, 5120, 10.0, true, true, true, false, 2), (3, 10, 4096, 0.0, false, false, true, false, 2), (3, 6, 4096, 10.0, true, false, true, false, 2),
     ];
     for (r, ne, hid, lim, bf16, hot, down_p, add_b, res) in cases {
         if r >= 24 && plat.mxfp8_tile().is_none() {
@@ -774,12 +763,14 @@ fn ds41_mxfp4p_parity() {
         let mut d = Device::default()
             .on(plat.clone())
             .pinned(mk_pins(io, down_p));
-        if r >= 24 || res == 1 {
+        if r >= 24 || res == 1 || (res == 2 && bf16) {
             d = d.with_compute(Compute::Bf16);
         }
+        #[rustfmt::skip]
         let ks: &[&str] = match (r, res) {
             (24, _) => &["cuda_ds41_pmx4:tc=1"],
             (_, 1) => &["cuda_ds41_pmx4:bf16_tc_min_rows=1"],
+            (_, 2) => &["cuda_ds41_pmx4:gu_nar_max_n=1024", "cuda_ds41_pmx4:grp_nar_rows=72", "cuda_ds41_pmx4:dmix_kpar=1"],
             (_, 3) => &["cuda_grouped_mx4:dmix_res=3", "cuda_grouped_mx4:dmix_gn=4"],
             _ => &[],
         };
@@ -789,15 +780,22 @@ fn ds41_mxfp4p_parity() {
         let plan = lower(&g, 0, &[(Rows, r as u64)], &d).unwrap();
         let entry = match (r, down_p, res) {
             (64.., true, 3) => "ds41_mx4_dmr128p_sq",
+            (128.., true, _) if plat.arch.starts_with("sm_121") => "ds41_mx4_dmr256p_sq",
             (64.., true, _) => "ds41_mx4_dmhq64p_sq",
             (64.., false, _) => "ds41_mx4_guq_bn96p",
             (24, true, _) => "ds41_pmx4_dgrp_tc",
+            (3..=4, true, 2) => "ds41_pmx4_grp_nar",
+            (1, true, 2) => "ds41_pmx4_gu_nar",
             (5.., true, _) => "ds41_pmx4_dgrp",
             (5.., false, _) => "ds41_pmx4_grp",
             (_, true, _) => "ds41_pmx4_dmix",
             (_, false, _) => "ds41_pmx4_gu",
         };
         assert!(has_entry(&plan, entry), "missing {entry} r={r} dp={down_p}");
+        if res == 2 {
+            let dn = ["ds41_pmx4_dgrp", "ds41_pmx4_dmix"][usize::from(r == 1)];
+            assert!(has_entry(&plan, dn), "missing {dn} r={r}");
+        }
         let cfg = MoeParity {
             dims: [r, ne as usize, 6, hid as usize, 576],
             bf16,

@@ -685,7 +685,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 }
 #endif
 
-#if !defined(PMX4_KIND) || PMX4_KIND == 4
+#if (!defined(PMX4_KIND) || PMX4_KIND == 4) && (!defined(PMX4_DMIX_WARPS) || PMX4_DMIX_WARPS == 0)
 static __device__ __forceinline__ float pmx4_dmix_blk(
     const u32* sm, const u8* sm8, u32 bo, u32 sub_off, float4 xa, float4 xb) {
     float sc = pmx4_e8m0(sm8[bo]);
@@ -916,7 +916,7 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
         prim::block_sync();
         if (col_w < n) {
             if (!loaded_w) {
-                pmx4_dgrp_bf16_tc_load(sm_q[warp], sm_s[warp], w, k_blks, e, row0, stride, lane);
+                pmx4_dgrp_ld_w(sm_q[warp], sm_s[warp], w, k_blks, e, row0, stride, 16u, lane);
                 loaded_w = true;
             }
             pmx4_dgrp_bf16_tc_run(sm_q[warp], sm_s[warp], sm_x, sm_tok, sm_gw, out, n, k_blks,

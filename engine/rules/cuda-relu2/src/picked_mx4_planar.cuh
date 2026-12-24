@@ -373,13 +373,9 @@ static __device__ __forceinline__ void pmx4_red16(
 #endif
 }
 
-template <u32 NR>
-static __device__ __forceinline__ void pmx4_dgrp_bn128(
-    u32* sm_q, u8* sm_s, const mma::x_t (*sm_x)[576], const u32* sm_tok, const float* sm_gw,
-    const u8* w, mma::y_t* out, u32 n, u32 k_blks, u32 e, u32 row0, u32 stride, u32 col_w,
+static __device__ __forceinline__ void pmx4_dgrp_ld_w(
+    uint4* sm_q, u8* sm_s, const u8* w, u32 k_blks, u32 e, u32 row0, u32 stride, u32 nc,
     u32 lane) {
-    if (col_w >= n) return;
-    u32 nc = min(16u, n - col_w);
     u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
     u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
     const u8* qp = w + exp_off + u64(row0) * q_rb;
@@ -392,15 +388,17 @@ static __device__ __forceinline__ void pmx4_dgrp_bn128(
         uint4 v0 = pmx4_planar_ld_q(qp, i);
         uint4 v1 = pmx4_planar_ld_q(qp, i + 32u);
         uint4 v2 = pmx4_planar_ld_q(qp, i + 64u);
-        *reinterpret_cast<uint4*>(sm_q + (i << 2u)) = v0;
-        *reinterpret_cast<uint4*>(sm_q + ((i + 32u) << 2u)) = v1;
-        *reinterpret_cast<uint4*>(sm_q + ((i + 64u) << 2u)) = v2;
+        sm_q[i] = v0; sm_q[i + 32u] = v1; sm_q[i + 64u] = v2;
     }
-    for (; i < n_qv4; i += 32u) {
-        *reinterpret_cast<uint4*>(sm_q + (i << 2u)) = pmx4_planar_ld_q(qp, i);
-    }
+    for (; i < n_qv4; i += 32u) sm_q[i] = pmx4_planar_ld_q(qp, i);
     if (lane < n_sv4) *reinterpret_cast<uint4*>(sm_s + (lane << 4u)) = sv;
     __syncwarp();
+}
+
+template <u32 NR, typename LoadXFn>
+static __device__ __forceinline__ void pmx4_dgrp_simt(
+    const uint4* sm_q, const u8* sm_s, const u32* sm_tok, const float* sm_gw, mma::y_t* out, u32 n,
+    u32 k_blks, u32 col_w, u32 nc, u32 lane, LoadXFn&& load_x) {
     u32 c = lane >> 1u, half = lane & 1u;
     u32 row_blk = ((c < nc) ? c : 0u) * k_blks;
     float acc[NR];
@@ -412,7 +410,7 @@ static __device__ __forceinline__ void pmx4_dgrp_bn128(
         u32 bi = (step << 1u) + half;
         u32 bidx = row_blk + bi;
         float sc = pmx4_e8m0(sm_s[bidx]);
-        uint4 qv = *reinterpret_cast<const uint4*>(sm_q + (bidx << 2u));
+        uint4 qv = sm_q[bidx];
         if (half) {
             u32 t0 = qv.x; qv.x = qv.z; qv.z = t0;
             u32 t1 = qv.y; qv.y = qv.w; qv.w = t1;
@@ -427,14 +425,12 @@ static __device__ __forceinline__ void pmx4_dgrp_bn128(
 #pragma unroll
             for (u32 r = 0u; r < NR; r++) {
                 float4 xa, xb;
-                pmx4_ld_x8(&sm_x[r][col], xa, xb);
+                load_x(r, col, xa, xb);
                 bsum[r] += pmx4_dot8(w0, w1, xa, xb);
             }
         };
-        do_sub(qv.x, 0u);
-        do_sub(qv.y, 1u);
-        do_sub(qv.z, 2u);
-        do_sub(qv.w, 3u);
+        do_sub(qv.x, 0u); do_sub(qv.y, 1u);
+        do_sub(qv.z, 2u); do_sub(qv.w, 3u);
 #pragma unroll
         for (u32 r = 0u; r < NR; r++) acc[r] = fmaf(sc, bsum[r], acc[r]);
     }
@@ -443,6 +439,21 @@ static __device__ __forceinline__ void pmx4_dgrp_bn128(
         float v = (acc[r] + __shfl_xor_sync(0xFFFFFFFFu, acc[r], 1u)) * sm_gw[r];
         pmx4_red16(out, u64(sm_tok[r]) * u64(n) + u64(col_w), v, nc, lane);
     }
+}
+
+template <u32 NR>
+static __device__ __forceinline__ void pmx4_dgrp_bn128(
+    u32* sm_q, u8* sm_s, const mma::x_t (*sm_x)[576], const u32* sm_tok, const float* sm_gw,
+    const u8* w, mma::y_t* out, u32 n, u32 k_blks, u32 e, u32 row0, u32 stride, u32 col_w,
+    u32 lane) {
+    if (col_w >= n) return;
+    u32 nc = min(16u, n - col_w);
+    uint4* q4 = reinterpret_cast<uint4*>(sm_q);
+    pmx4_dgrp_ld_w(q4, sm_s, w, k_blks, e, row0, stride, nc, lane);
+    pmx4_dgrp_simt<NR>(q4, sm_s, sm_tok, sm_gw, out, n, k_blks, col_w, nc, lane,
+                       [&](u32 r, u32 col, float4& xa, float4& xb) {
+                           pmx4_ld_x8(&sm_x[r][col], xa, xb);
+                       });
 }
 
 static __device__ __forceinline__ void pmx4_dmix_planar(
@@ -942,32 +953,24 @@ static __device__ __forceinline__ void pmx4_tc_red8(
 #endif
 }
 
-static __device__ __forceinline__ void pmx4_dgrp_bf16_tc_load(
-    uint4* sm_q, u8* sm_s, const u8* w, u32 k_blks, u32 e, u32 row0, u32 stride, u32 lane) {
-    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
-    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
-    const u8* qp = w + exp_off + u64(row0) * q_rb;
-    const u8* sp = w + exp_off + u64(stride) * q_rb + u64(row0) * s_rb;
-    u32 n_q4 = k_blks << 4u;
-    uint4 sv = (lane < k_blks) ? pmx4_planar_ld_q(sp, lane) : make_uint4(0u, 0u, 0u, 0u);
-    u32 i = lane;
-#pragma unroll 1
-    for (; i + 64u < n_q4; i += 96u) {
-        uint4 v0 = pmx4_planar_ld_q(qp, i);
-        uint4 v1 = pmx4_planar_ld_q(qp, i + 32u);
-        uint4 v2 = pmx4_planar_ld_q(qp, i + 64u);
-        sm_q[i] = v0;
-        sm_q[i + 32u] = v1;
-        sm_q[i + 64u] = v2;
-    }
-    for (; i < n_q4; i += 32u) sm_q[i] = pmx4_planar_ld_q(qp, i);
-    if (lane < k_blks) *reinterpret_cast<uint4*>(sm_s + (lane << 4u)) = sv;
-    __syncwarp();
-}
-
 static __device__ __forceinline__ void pmx4_dgrp_bf16_tc_run(
     const uint4* sm_q, const u8* sm_s, const u16 (*sm_x)[584], const u32* sm_tok,
     const float* sm_gw, mma::y_t* out, u32 n, u32 k_blks, u32 col_w, u32 nr, u32 lane) {
+    if (nr <= 2u) {
+        auto ld_bf16 = [&](u32 r, u32 col, float4& xa, float4& xb) {
+            uint4 h = *reinterpret_cast<const uint4*>(&sm_x[r][col]);
+            xa = make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
+                             __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
+            xb = make_float4(__uint_as_float(h.z << 16u), __uint_as_float(h.z & 0xFFFF0000u),
+                             __uint_as_float(h.w << 16u), __uint_as_float(h.w & 0xFFFF0000u));
+        };
+        if (nr == 1u) {
+            pmx4_dgrp_simt<1u>(sm_q, sm_s, sm_tok, sm_gw, out, n, k_blks, col_w, 16u, lane, ld_bf16);
+        } else {
+            pmx4_dgrp_simt<2u>(sm_q, sm_s, sm_tok, sm_gw, out, n, k_blks, col_w, 16u, lane, ld_bf16);
+        }
+        return;
+    }
     u32 g = lane >> 2u, t = lane & 3u;
     u32 row_g = g * k_blks, row_g8 = (g + 8u) * k_blks;
     float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};

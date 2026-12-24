@@ -55,7 +55,11 @@ fn auto_nar_warps(k: usize) -> u8 {
 
 fn gu_smem(grouped: bool, tc: bool, bf16_tc: bool, nar: u8, k: usize) -> usize {
     if nar > 0 {
-        usize::from(nar) * (136 + 2) * 4
+        if grouped {
+            usize::from(nar) * (136 + 8) * 4 + 48
+        } else {
+            usize::from(nar) * (136 + 2) * 4
+        }
     } else if tc {
         GU_TC_SMEM
     } else if bf16_tc {
@@ -80,6 +84,14 @@ fn dgrp_smem(x_bf16: bool, tc: bool, bn128: bool, bf16_tc: bool) -> usize {
         4 * 576 * if x_bf16 { 2 } else { 4 } + DGRP_BN128_W_SMEM + 32
     } else {
         4 * 576 * if x_bf16 { 2 } else { 4 } + (WARPS * 164 + 4 * 64 + 16) * 4
+    }
+}
+
+fn dmix_smem(kpar: u8) -> usize {
+    if kpar > 0 {
+        usize::from(kpar) * (164 + 4) * 4
+    } else {
+        DMIX_SMEM
     }
 }
 
@@ -111,6 +123,10 @@ tessera_lower::knob_table! {
     gu_nar_max_n = 0, knob 0..=4096;
     gu_nar_max_n = 1024, chip "sm_121";
     gu_nar_warps, knob 4..=8, unset;
+    grp_nar_rows = 0, knob 0..=4096;
+    grp_nar_rows = 72, chip "sm_121";
+    dmix_kpar = 0, knob 0..=1;
+    dmix_kpar = 1, chip "sm_121";
     zskip = 0, knob 0..=1;
     zskip_ks = 4, knob 1..=64;
     zskip_max_layers = 0, knob 0..=256;
@@ -174,7 +190,7 @@ type Pmx4Group = PickGroup<Pmx4GroupBackend>;
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.tc { "ds41_pmx4_grp_tc" } else if self.grouped { "ds41_pmx4_grp" } else if self.nar > 0 { "ds41_pmx4_gu_nar" } else { "ds41_pmx4_gu" },
+    name = if self.tc { "ds41_pmx4_grp_tc" } else if self.grouped && self.nar > 0 { "ds41_pmx4_grp_nar" } else if self.grouped { "ds41_pmx4_grp" } else if self.nar > 0 { "ds41_pmx4_gu_nar" } else { "ds41_pmx4_gu" },
     sizes = [self.rows, self.n, self.k],
     work = self.rows * self.n * self.k * 2,
     accepts = gu_accepts,
@@ -263,7 +279,12 @@ fn pmx4_source(
         ("PMX4_K16", usize::from((flags & F_K16) != 0)),
     ];
     if nar > 0 {
-        base.push(("PMX4_NAR_WARPS", usize::from(nar)));
+        let key = if kind == 4 {
+            "PMX4_DMIX_WARPS"
+        } else {
+            "PMX4_NAR_WARPS"
+        };
+        base.push((key, usize::from(nar)));
     }
     if let Some(v) = mb {
         base.push(("PMX4_BLK", v as usize));
@@ -281,6 +302,8 @@ fn planar_align16(stride: usize, offset: usize, n: usize, k: usize) -> bool {
 fn gu_source(k: &Pmx4Gu) -> Source {
     let (entry, kind) = if k.tc {
         ("ds41_pmx4_grp_tc", 6usize)
+    } else if k.grouped && k.nar > 0 {
+        ("ds41_pmx4_grp_nar", 9usize)
     } else if k.grouped {
         ("ds41_pmx4_grp", 3usize)
     } else if k.nar > 0 {
@@ -340,7 +363,7 @@ fn dmix_source(k: &Pmx4DownMix) -> Source {
         4,
         k.evict,
         k.mb,
-        0,
+        k.kpar,
         (k.x_bf16, k.y_bf16),
         flags,
     )
@@ -458,7 +481,7 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
         .max(1.0)
             * if k.tc || k.bf16_tc {
                 1.0
-            } else if k.grouped {
+            } else if k.grouped && k.nar == 0 {
                 4.0
             } else {
                 1.0
@@ -484,13 +507,17 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     work = self.x_rows * self.top_k * self.n * self.k,
     accepts = dmix_accepts,
     emits = form_bf16(form) == Some(self.y_bf16),
-    needs = needs(Backend::Cuda, DMIX_SMEM, THREADS),
+    needs = needs(
+        Backend::Cuda,
+        dmix_smem(self.kpar),
+        if self.kpar > 0 { usize::from(self.kpar) * 32 } else { THREADS },
+    ),
     order = Order::PerConfig,
     source = dmix_source(self),
     launches = dmix_launches,
     load = dmix_load,
     load_key = load_key((
-        (self.planar, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
+        (self.planar, self.kpar, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
         (self.first, self.x_bf16, self.g_bf16, self.y_bf16, self.mb, self.evict),
     )),
     pdl,
@@ -498,6 +525,7 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
 )]
 struct Pmx4DownMix {
     planar: bool,
+    kpar: u8,
     x_rows: usize,
     top_k: usize,
     n: usize,
@@ -534,7 +562,13 @@ fn dmix_launches(k: &Pmx4DownMix, step: &Step) -> Vec<Launch> {
         k.first,
         usize::from(k.g_bf16),
     ];
-    let grid = Shape::grid((k.n.div_ceil(DMIX_COLS), k.x_rows), THREADS);
+    let cols = if k.kpar > 0 { 4 } else { DMIX_COLS };
+    let threads = if k.kpar > 0 {
+        usize::from(k.kpar) * 32
+    } else {
+        THREADS
+    };
+    let grid = Shape::grid((k.n.div_ceil(cols), k.x_rows), threads);
     vec![Launch::plain(step, &counts, grid)]
 }
 
@@ -543,10 +577,21 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     let yb = if k.y_bf16 { 2 } else { 4 };
     let rows = k.x_rows * k.top_k;
     let w_row = (k.k / 32) * 17;
+    let cols = if k.kpar > 0 { 4 } else { DMIX_COLS };
+    let threads = if k.kpar > 0 {
+        usize::from(k.kpar) * 32
+    } else {
+        THREADS
+    };
     Some(Load {
-        threads: k.n.div_ceil(DMIX_COLS) * k.x_rows * THREADS,
-        group: THREADS,
-        trips: (k.top_k as f64) * (k.k as f64 / 1024.0).max(0.5),
+        threads: k.n.div_ceil(cols) * k.x_rows * threads,
+        group: threads,
+        trips: (k.top_k as f64 / if k.kpar > 0 { f64::from(k.kpar) } else { 1.0 }).max(1.0)
+            * if k.kpar > 0 {
+                2.0
+            } else {
+                (k.k as f64 / 1024.0).max(0.5)
+            },
         trip: mx4_ops(20.0),
         reads: vec![
             (rows * k.n * w_row) as f64,
@@ -555,7 +600,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
         ],
         written: (yb * k.x_rows * k.n) as f64,
         flight: 256.0,
-        group_bytes: DMIX_SMEM as f64,
+        group_bytes: dmix_smem(k.kpar) as f64,
     })
 }
 
@@ -709,6 +754,18 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     }
     let mb = tune.gu_min_blocks().map(|v| v as u32);
     let planar = gs.planar;
+    let nar_w = if n <= tune.gu_nar_max_n() && k >= 2048 {
+        tune.gu_nar_warps()
+            .map_or_else(|| auto_nar_warps(k), |w| w as u8)
+    } else {
+        0
+    };
+    let grp_nar = planar
+        && nar_w > 0
+        && gs.rows >= tune.group_min_rows()
+        && gs.rows <= tune.grp_nar_rows()
+        && planar_align16(n, 0, n, k)
+        && (k / 32) == usize::from(nar_w) * 32;
     let tc = !planar
         && tune.gu_tc() != 0
         && tree.compute_at(at) == Compute::Bf16
@@ -716,6 +773,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && n.is_multiple_of(16)
         && k.is_multiple_of(512);
     let bf16_tc = planar
+        && !grp_nar
         && tune.bf16_tc() != 0
         && gs.rows >= tune.bf16_tc_min_rows()
         && tree.compute_at(at) == Compute::Bf16
@@ -729,33 +787,34 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     } else {
         GRP_BM
     };
+    let mk_gu = |grouped, tc, bf16_tc, nar, max_tiles| Pmx4Gu {
+        grouped,
+        tc,
+        bf16_tc,
+        planar,
+        nar,
+        rows: gs.rows,
+        n,
+        k,
+        count,
+        stride: n,
+        offset: 0,
+        repeat: gs.repeat,
+        first,
+        max_tiles,
+        x_bf16: !gs.x_f32,
+        y_bf16,
+        lim: lim.to_bits(),
+        mb,
+        evict: tune.evict().unwrap_or(1) as u8,
+    };
     if gs.rows >= tune.group_min_rows()
         && let Some((mt, mlen)) = tile_layout(gs.rows, count, bm)
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
     {
         let group = Pmx4Group::new(gs.rows, count, first, bm);
-        let kern = Pmx4Gu {
-            grouped: true,
-            tc,
-            bf16_tc,
-            planar,
-            nar: 0,
-            rows: gs.rows,
-            n,
-            k,
-            count,
-            stride: n,
-            offset: 0,
-            repeat: gs.repeat,
-            first,
-            max_tiles: mt,
-            x_bf16: !gs.x_f32,
-            y_bf16,
-            lim: lim.to_bits(),
-            mb,
-            evict: tune.evict().unwrap_or(1) as u8,
-        };
+        let kern = mk_gu(true, tc, bf16_tc, if grp_nar { nar_w } else { 0 }, mt);
         return Some(vec![
             Draft::new(group, [Read::Node(gs.ids)], mlen),
             Draft::new(
@@ -771,33 +830,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         ]);
     }
     u16::try_from(gs.rows).ok()?;
-    let nar = if !planar && n <= tune.gu_nar_max_n() && k >= 2048 {
-        tune.gu_nar_warps()
-            .map_or_else(|| auto_nar_warps(k), |w| w as u8)
-    } else {
-        0
-    };
-    let kern = Pmx4Gu {
-        grouped: false,
-        tc: false,
-        bf16_tc: false,
-        planar,
-        nar,
-        rows: gs.rows,
-        n,
-        k,
-        count,
-        stride: n,
-        offset: 0,
-        repeat: gs.repeat,
-        first,
-        max_tiles: 0,
-        x_bf16: !gs.x_f32,
-        y_bf16,
-        lim: lim.to_bits(),
-        mb,
-        evict: tune.evict().unwrap_or(1) as u8,
-    };
+    let kern = mk_gu(false, false, false, nar_w, 0);
     Some(vec![Draft::new(
         kern,
         [gs.x, gs.w, w_up, gs.ids],
@@ -896,8 +929,20 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     if m.x_rows > tune.down_mix_max_rows() || u16::try_from(m.x_rows).is_err() {
         return None;
     }
+    let kpar = if site.planar
+        && tune.dmix_kpar() != 0
+        && (k / 32) <= 18
+        && n.is_multiple_of(4)
+        && (4..=8).contains(&m.top_k)
+        && planar_align16(n, 0, n, k)
+    {
+        m.top_k as u8
+    } else {
+        0
+    };
     let kern = Pmx4DownMix {
         planar: site.planar,
+        kpar,
         x_rows: m.x_rows,
         top_k: m.top_k,
         n,
