@@ -7,6 +7,8 @@ mod exlr8_test;
 pub mod family;
 mod gguf;
 #[cfg(test)]
+mod gguf_test;
+#[cfg(test)]
 mod names_test;
 pub mod taps;
 #[cfg(test)]
