@@ -1,16 +1,20 @@
 //! Multi-slot Qwen3-TTS speech scheduler, codec, and speaker encoder runtime.
 
+mod clauses;
+
+use clauses::{Clauses, Stream, Voice, compatible};
 use std::collections::VecDeque;
-use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread::JoinHandle;
 use tessera_bundle::family::qwen3_tts_codec::{Qwen3TtsCodec, Qwen3TtsSpeaker};
 use tessera_bundle::qwen3_tts::{Q3Sampling, Qwen3TtsRunner, VoicePrompt};
 use tessera_engine::Settings;
 use tessera_engine::qwen3_tts_codec::CodecConfig;
 use tessera_tasks::Error;
 use tessera_tasks::api::{
-    Finish, Speech, SpeechChunk, SpeechInfo, SpeechParams, SpeechSink, SpeechStep, TextSpeechReq,
+    Finish, Speech, SpeechChunk, SpeechClauses, SpeechInfo, SpeechParams, SpeechSink, SpeechStep,
+    TextSpeechReq, Tokens,
 };
 
 pub(crate) const DEFAULT_TEMPERATURE: f32 = 0.9;
@@ -229,7 +233,21 @@ enum Cmd {
     Synth(TextSpeechReq, SpeechSink),
     Encode(Vec<f32>, mpsc::SyncSender<Result<Vec<i32>, String>>),
     Speaker(Vec<f32>, mpsc::SyncSender<Result<Option<Vec<f32>>, String>>),
+    Open {
+        voice: Voice,
+        params: SpeechParams,
+        reply: mpsc::SyncSender<Result<u64, String>>,
+    },
+    Say {
+        stream: u64,
+        text: String,
+        sink: SpeechSink,
+    },
+    Close(u64),
+    Shutdown,
 }
+
+type StepHook = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
 struct ActiveSlot {
     params: SpeechParams,
@@ -260,17 +278,27 @@ struct Worker<M, A> {
     info: SpeechInfo,
     strides: Vec<usize>,
     slots: Vec<Option<ActiveSlot>>,
+    streams: Vec<Option<Stream>>,
     pending: VecDeque<(TextSpeechReq, SpeechSink)>,
+    before_step: StepHook,
     seed: u64,
+    next_stream: u64,
     tick: usize,
     cohort_phase: Option<usize>,
     in_flight: Option<InFlightDecode>,
+    stopping: bool,
 }
 
 impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
+    fn yield_asr(&self) {
+        if let Some(wait) = self.before_step.get() {
+            wait();
+        }
+    }
+
     fn run(mut self, rx: mpsc::Receiver<Cmd>) {
         loop {
-            if self.active_slots().is_empty() && self.pending.is_empty() {
+            if self.active_slots().is_empty() && self.pending.is_empty() && !self.has_queued() {
                 self.finish_in_flight();
                 self.cohort_phase = None;
                 match rx.recv() {
@@ -281,6 +309,13 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             while let Ok(cmd) = rx.try_recv() {
                 self.handle_cmd(cmd);
             }
+            if self.stopping {
+                break;
+            }
+            if self.active_slots().is_empty() && self.pending.is_empty() && !self.has_queued() {
+                continue;
+            }
+            self.yield_asr();
             self.admit();
             let active = self.active_slots();
             if !active.is_empty() {
@@ -299,6 +334,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
                     message: "speech engine stopped".into(),
                 });
             }
+            self.abort_stream(s, Some((503, "speech engine stopped")));
         }
     }
 
@@ -306,12 +342,24 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
         match cmd {
             Cmd::Synth(req, sink) => self.pending.push_back((req, sink)),
             Cmd::Encode(pcm, reply) => {
+                self.yield_asr();
                 self.finish_in_flight();
                 let _ = reply.send(self.audio.encode_audio(&pcm));
             }
             Cmd::Speaker(pcm, reply) => {
+                self.yield_asr();
                 let _ = reply.send(self.audio.extract_speaker(&pcm));
             }
+            Cmd::Open {
+                voice,
+                params,
+                reply,
+            } => {
+                let _ = reply.send(self.open_stream(voice, params));
+            }
+            Cmd::Say { stream, text, sink } => self.queue_clause(stream, text, sink),
+            Cmd::Close(stream) => self.close_stream(stream),
+            Cmd::Shutdown => self.stopping = true,
         }
     }
 
@@ -324,7 +372,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
     }
 
     fn admit(&mut self) {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && !self.has_queued() {
             return;
         }
         let had_active = self.slots.iter().any(Option::is_some);
@@ -341,8 +389,8 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             if self.slots[s].is_some() {
                 continue;
             }
-            let Some((req, mut sink)) = self.pending.pop_front() else {
-                break;
+            let Some((req, mut sink, streamed)) = self.next_job(s) else {
+                continue;
             };
             if req.params.max_frames == 0 {
                 let _ = sink(SpeechStep::Done {
@@ -360,8 +408,11 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             if let Err(message) = res {
                 let _ = sink(SpeechStep::Error {
                     status: 500,
-                    message,
+                    message: message.clone(),
                 });
+                if streamed {
+                    self.abort_stream(s, Some((500, &message)));
+                }
             } else {
                 self.slots[s] = Some(ActiveSlot {
                     params: req.params,
@@ -469,7 +520,11 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             .iter()
             .enumerate()
             .any(|(i, st)| st.is_some() && !hit_limit.contains(&i));
-        let overlap_idx = if self.audio.can_overlap() && self.pending.is_empty() && has_next_tick {
+        let overlap_idx = if self.audio.can_overlap()
+            && self.pending.is_empty()
+            && !self.has_queued()
+            && has_next_tick
+        {
             [2usize, 1].into_iter().find(|&idx| {
                 !by_stride[idx].is_empty() && by_stride[idx].iter().all(|s| !hit_limit.contains(s))
             })
@@ -526,6 +581,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
         if !keep {
             self.slots[s] = None;
             self.model.deactivate(s);
+            self.abort_stream(s, None);
         }
         keep
     }
@@ -581,13 +637,15 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             return;
         }
         for ((i, &s), codes) in batch.iter().enumerate().zip(saved_codes) {
+            if self.slots[s].is_none() {
+                continue;
+            }
+            let slice = &samples[i * per..(i + 1) * per];
+            self.record_pcm(s, slice);
+            let pcm: Vec<u8> = slice.iter().flat_map(|v| v.to_le_bytes()).collect();
             let Some(st) = self.slots[s].as_mut() else {
                 continue;
             };
-            let pcm: Vec<u8> = samples[i * per..(i + 1) * per]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
             let keep = (st.sink)(SpeechStep::Chunk(SpeechChunk {
                 frames: stride,
                 pcm,
@@ -596,6 +654,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             if !keep {
                 self.slots[s] = None;
                 self.model.deactivate(s);
+                self.abort_stream(s, None);
             }
         }
     }
@@ -646,13 +705,17 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
                     let stride = [4, 2, 1].into_iter().find(|&k| k <= left).unwrap_or(1);
                     let sl = &st.buf[at * cb..(at + stride) * cb];
                     match self.audio.decode_frames(&[s], sl, stride) {
-                        Ok(wav) => pcm.extend(wav.iter().flat_map(|x| x.to_le_bytes())),
+                        Ok(wav) => {
+                            self.record_pcm(s, &wav);
+                            pcm.extend(wav.iter().flat_map(|x| x.to_le_bytes()));
+                        }
                         Err(message) => {
                             let _ = (st.sink)(SpeechStep::Error {
                                 status: 500,
-                                message,
+                                message: message.clone(),
                             });
                             self.model.deactivate(s);
+                            self.abort_stream(s, Some((500, &message)));
                             return;
                         }
                     }
@@ -670,13 +733,16 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
                 codes,
             }));
         }
+        self.model.deactivate(s);
         if keep {
             let _ = (st.sink)(SpeechStep::Done {
                 finish,
                 frames: st.done,
             });
+            self.lock_voice(s);
+        } else {
+            self.abort_stream(s, None);
         }
-        self.model.deactivate(s);
     }
 
     fn abort_slot(&mut self, s: usize, message: &str) {
@@ -687,12 +753,16 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             });
         }
         self.model.deactivate(s);
+        self.abort_stream(s, Some((500, message)));
     }
 }
 
 /// Multi-slot speech backend driving Qwen3-TTS on a worker thread.
 pub(crate) struct Qwen3TtsScheduler {
     info: SpeechInfo,
+    before_step: StepHook,
+    tokens: Arc<dyn Tokens>,
+    voices: PathBuf,
     inner: Mutex<Option<(mpsc::Sender<Cmd>, JoinHandle<()>)>>,
 }
 
@@ -701,6 +771,8 @@ impl Qwen3TtsScheduler {
     pub(crate) fn spawn<M, A, F>(
         max_slots: usize,
         strides: Vec<usize>,
+        tokens: Arc<dyn Tokens>,
+        voices: PathBuf,
         init: F,
     ) -> Result<Self, String>
     where
@@ -708,64 +780,54 @@ impl Qwen3TtsScheduler {
         A: Q3Audio,
         F: FnOnce() -> Result<(M, A, SpeechInfo), String> + Send + 'static,
     {
-        if max_slots == 0 {
-            return Err("speech scheduler requires at least 1 slot".into());
-        }
         let (tx, rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SpeechInfo, String>>(1);
-        let scopes = tessera_engine::sizer::Scopes::current();
-        let handle = thread::Builder::new()
-            .name("qwen3-tts-engine".into())
-            .stack_size(8 << 20)
-            .spawn(move || {
-                let (model, audio, info) = match scopes.run(init) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                if ready_tx.send(Ok(info)).is_err() {
-                    return;
-                }
+        let before_step: StepHook = Arc::new(OnceLock::new());
+        let hook = before_step.clone();
+        let (info, handle) = crate::runtime::spawn_worker(
+            "qwen3-tts-engine",
+            max_slots,
+            init,
+            move |model, audio, info| {
                 let worker = Worker {
                     model,
                     audio,
                     info,
                     strides,
                     slots: (0..max_slots).map(|_| None).collect(),
+                    streams: (0..max_slots).map(|_| None).collect(),
                     pending: VecDeque::new(),
+                    before_step: hook,
                     seed: SEED_INIT,
+                    next_stream: 0,
                     tick: 0,
                     cohort_phase: None,
                     in_flight: None,
+                    stopping: false,
                 };
                 worker.run(rx);
-            })
-            .map_err(|e| format!("spawn qwen3-tts-engine: {e}"))?;
-        let info = match ready_rx.recv() {
-            Ok(Ok(info)) => info,
-            Ok(Err(e)) => {
-                let _ = handle.join();
-                return Err(e);
-            }
-            Err(_) => {
-                let _ = handle.join();
-                return Err("qwen3-tts engine exited during startup".into());
-            }
-        };
+            },
+        )?;
         Ok(Self {
             info,
+            before_step,
+            tokens,
+            voices,
             inner: Mutex::new(Some((tx, handle))),
         })
     }
 
-    fn send(&self, cmd: Cmd) -> Result<(), Error> {
+    fn sender(&self) -> Result<mpsc::Sender<Cmd>, Error> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some((tx, _)) = g.as_ref() else {
             return Err("speech engine stopped".into());
         };
-        tx.send(cmd).map_err(|_| "speech engine stopped".into())
+        Ok(tx.clone())
+    }
+
+    fn send(&self, cmd: Cmd) -> Result<(), Error> {
+        self.sender()?
+            .send(cmd)
+            .map_err(|_| "speech engine stopped".into())
     }
     fn rpc<R>(
         &self,
@@ -784,6 +846,7 @@ impl Qwen3TtsScheduler {
 impl Drop for Qwen3TtsScheduler {
     fn drop(&mut self) {
         if let Some((tx, handle)) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Cmd::Shutdown);
             drop(tx);
             let _ = handle.join();
         }
@@ -791,6 +854,12 @@ impl Drop for Qwen3TtsScheduler {
 }
 
 impl Speech for Qwen3TtsScheduler {
+    fn before_step(&self, wait: Box<dyn Fn() + Send + Sync>) -> Result<(), String> {
+        self.before_step
+            .set(wait)
+            .map_err(|_| "speech step hook already installed".into())
+    }
+
     fn info(&self) -> SpeechInfo {
         self.info
     }
@@ -811,6 +880,25 @@ impl Speech for Qwen3TtsScheduler {
             emit_pcm: true,
             emit_codes: false,
         }
+    }
+
+    fn tokens(&self) -> Option<Arc<dyn Tokens>> {
+        Some(self.tokens.clone())
+    }
+
+    fn has_voice(&self, name: &str) -> bool {
+        matches!(
+            crate::voices::load_voice(&self.voices, name),
+            Ok(Some(rec)) if compatible(&rec, self.info)
+        )
+    }
+
+    fn open_clauses(
+        &self,
+        voice: Option<&str>,
+        params: SpeechParams,
+    ) -> Result<Box<dyn SpeechClauses>, Error> {
+        Clauses::open(self.sender()?, &self.voices, self.info, voice, params)
     }
 
     fn synthesize_text(&self, req: TextSpeechReq, sink: SpeechSink) -> Result<(), Error> {
@@ -846,6 +934,8 @@ pub(crate) fn open(
     max_stride: usize,
     max_slots: usize,
     max_model_len: usize,
+    tokens: Arc<dyn Tokens>,
+    voices: PathBuf,
     settings: &Settings,
 ) -> Result<Arc<dyn Speech>, String> {
     let cpath = match codec_path {
@@ -862,7 +952,7 @@ pub(crate) fn open(
     let model_dir = dir.to_path_buf();
     let manifest = manifest.map(str::to_string);
     let settings = settings.clone();
-    let sched = Qwen3TtsScheduler::spawn(max_slots, strides, move || {
+    let sched = Qwen3TtsScheduler::spawn(max_slots, strides, tokens, voices, move || {
         let runner = Qwen3TtsRunner::open(
             &model_dir,
             manifest.as_deref(),

@@ -3,7 +3,8 @@
 use crate::sched::{self, Codec, Runner, Scheduler};
 use crate::voices;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
 use tessera_bundle::drama3::{Drama3Runner, FrameSampling};
 use tessera_bundle::family::modded_dac::ModdedDac;
 use tessera_engine::Settings;
@@ -167,6 +168,8 @@ pub fn open(
             max_stride,
             max_slots,
             max_model_len,
+            tokens.clone(),
+            voices::default_dir(),
             settings,
         )?
     } else {
@@ -212,4 +215,51 @@ pub fn open(
         )?)
     };
     Ok(Loaded { tokens, speech })
+}
+
+/// Spawns a speech engine thread and awaits startup metadata.
+pub(crate) fn spawn_worker<R, C, F, W>(
+    name: &str,
+    max_slots: usize,
+    init: F,
+    run: W,
+) -> Result<(SpeechInfo, JoinHandle<()>), String>
+where
+    F: FnOnce() -> Result<(R, C, SpeechInfo), String> + Send + 'static,
+    W: FnOnce(R, C, SpeechInfo) + Send + 'static,
+{
+    if max_slots == 0 {
+        return Err("speech scheduler requires at least 1 slot".into());
+    }
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SpeechInfo, String>>(1);
+    let scopes = tessera_engine::sizer::Scopes::current();
+    let handle = thread::Builder::new()
+        .name(name.into())
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let (runner, codec, info) = match scopes.run(init) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            if ready_tx.send(Ok(info)).is_err() {
+                return;
+            }
+            run(runner, codec, info);
+        })
+        .map_err(|e| format!("spawn {name}: {e}"))?;
+    let info = match ready_rx.recv() {
+        Ok(Ok(info)) => info,
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = handle.join();
+            return Err(format!("{name} exited during startup"));
+        }
+    };
+    Ok((info, handle))
 }

@@ -6,7 +6,7 @@ use clauses::{Clauses, Cmd, Stream};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use tessera_tasks::Error;
 use tessera_tasks::api::{
     Finish, Speech, SpeechChunk, SpeechClauses, SpeechInfo, SpeechParams, SpeechSink, SpeechStep,
@@ -715,52 +715,26 @@ impl Scheduler {
         C: Codec,
         F: FnOnce() -> Result<(R, C, SpeechInfo), String> + Send + 'static,
     {
-        if max_slots == 0 {
-            return Err("speech scheduler requires at least 1 slot".into());
-        }
         let queue = Arc::new(Queue::new());
         let q = queue.clone();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SpeechInfo, String>>(1);
-        let scopes = tessera_engine::sizer::Scopes::current();
-        let handle = thread::Builder::new()
-            .name("speech-engine".into())
-            .stack_size(8 << 20)
-            .spawn(move || {
-                let (runner, codec, info) = match scopes.run(init) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                if ready_tx.send(Ok(info)).is_err() {
-                    return;
-                }
-                let slots = (0..max_slots).map(|_| None).collect();
+        let (info, handle) = crate::runtime::spawn_worker(
+            "speech-engine",
+            max_slots,
+            init,
+            move |runner, codec, info| {
                 let engine = Engine {
                     runner,
                     codec,
                     info,
                     strides,
-                    slots,
+                    slots: (0..max_slots).map(|_| None).collect(),
                     streams: (0..max_slots).map(|_| None).collect(),
                     next_seed: DEFAULT_SEED,
                     next_stream: 0,
                 };
                 engine.run(q);
-            })
-            .map_err(|e| format!("spawn speech-engine: {e}"))?;
-        let info = match ready_rx.recv() {
-            Ok(Ok(info)) => info,
-            Ok(Err(e)) => {
-                let _ = handle.join();
-                return Err(e);
-            }
-            Err(_) => {
-                let _ = handle.join();
-                return Err("speech engine exited during startup".into());
-            }
-        };
+            },
+        )?;
         Ok(Self {
             info,
             queue,

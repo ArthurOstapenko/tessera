@@ -561,7 +561,7 @@ impl Q3Audio for FakeQ3Audio {
     fn decode_frames(&mut self, sl: &[usize], c: &[i32], st: usize) -> Result<Vec<i16>, String> {
         assert!(self.1.is_none() && c.len() == sl.len() * st * Q3_CB);
         self.0.lock().unwrap().push((sl.len(), st, false));
-        Ok(vec![7i16; sl.len() * st * 4])
+        Ok(vec![700i16; sl.len() * st * 4])
     }
     fn can_overlap(&self) -> bool {
         true
@@ -592,6 +592,7 @@ fn qwen3_tts_flow() {
     let (seen, dropped, calls): (Arc<Mutex<_>>, Arc<Mutex<_>>, Arc<Mutex<_>>) = Default::default();
     let gate: Q3Gate = Arc::default();
     let (s_c, d_c, c_c, g_c) = (seen.clone(), dropped.clone(), calls.clone(), gate.clone());
+    let dir = tessera_testkit::scratch("qwen3-tts-routes");
     let mk_q3 = move || {
         let mut info = MockSpeech(None).info();
         (info.sample_rate, info.codebooks, info.frame_samples) = (24_000, Q3_CB, 4);
@@ -599,11 +600,19 @@ fn qwen3_tts_flow() {
         let m = FakeQ3Model(vec![0; 4], s_c, d_c, g_c);
         Ok((m, FakeQ3Audio(c_c, None), info))
     };
-    let sc = Arc::new(Qwen3TtsScheduler::spawn(4, vec![1, 1, 2, 4], mk_q3).unwrap());
+    let sc = Arc::new(
+        Qwen3TtsScheduler::spawn(
+            4,
+            vec![1, 1, 2, 4],
+            Arc::new(ByteTokens),
+            dir.clone(),
+            mk_q3,
+        )
+        .unwrap(),
+    );
     let dp = sc.default_params();
     assert_eq!((dp.max_frames, dp.top_k, dp.emit_pcm), (600, 50, true));
     assert!((dp.temperature - 0.9).abs() < 1e-6 && (dp.repetition_penalty - 1.05).abs() < 1e-6);
-    let dir = tessera_testkit::scratch("qwen3-tts-routes");
     let mut m = mock_model(Some(sc.clone()));
     m.info.name = "qwen3-tts".into();
     m.info.context = 32_768;
@@ -699,6 +708,44 @@ fn qwen3_tts_flow() {
     let has_a = log.iter().any(|&(b, st, _)| b == 3 && st == 1);
     let has_b = log.iter().any(|&(b, st, ov)| b == 4 && st == 4 && ov);
     assert!(has_a && has_b, "{log:?}");
-    drop((log, m, sc));
+    drop(log);
+    // Priority hook, voices, clause streaming, and slot release.
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hc = hits.clone();
+    sc.before_step(Box::new(move || {
+        hc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }))
+    .unwrap();
+    assert!(sc.before_step(Box::new(|| {})).is_err());
+    assert!(
+        sc.tokens().is_some()
+            && sc.has_voice("xvec")
+            && sc.has_voice("icl")
+            && !sc.has_voice("none")
+    );
+    let mut cl = sc.open_clauses(None, clause_params(16)).unwrap();
+    let (r_s, r_a, r_b) = (say(&mut *cl, "3"), say(&mut *cl, "15"), say(&mut *cl, "2"));
+    assert_eq!(drain(r_s).1, Some((Finish::Stop, 3)));
+    assert_eq!(drain(r_a).1, Some((Finish::Stop, 15)));
+    assert_eq!(drain(r_b).1, Some((Finish::Stop, 2)));
+    assert!(hits.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    let log_seen = seen.lock().unwrap();
+    let last = log_seen.last().unwrap();
+    assert!(last.non_streaming_mode && last.speaker_embed.as_deref() == Some(&[60.0; 3][..]));
+    assert!(log_seen[log_seen.len() - 2].speaker_embed.is_none());
+    drop(log_seen);
+    let mut cl_v = sc.open_clauses(Some("icl"), clause_params(4)).unwrap();
+    assert_eq!(drain(say(&mut *cl_v, "2")).1, Some((Finish::Stop, 2)));
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap().ref_text.as_deref(),
+        Some("Ref.")
+    );
+    let mut held: Vec<_> = (0..2)
+        .map(|_| sc.open_clauses(None, clause_params(4)).unwrap())
+        .collect();
+    assert!(sc.open_clauses(None, clause_params(4)).is_err());
+    drop((cl, cl_v, held.pop()));
+    assert!(sc.open_clauses(None, clause_params(4)).is_ok());
+    drop((m, sc));
     assert!(dropped.lock().unwrap().contains(&0));
 }
