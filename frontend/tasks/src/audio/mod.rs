@@ -85,8 +85,13 @@ fn decode_audio(
         )
         .map_err(|e| format!("audio probe failed: {e}"))?;
     let mut format = probed.format;
-    let track = format
-        .default_track()
+    // MP4 and MOV list video tracks too, often first.
+    let sound = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.sample_rate.is_some());
+    let track = sound
+        .or(format.default_track())
         .ok_or("audio is missing a default track")?;
     let track_id = track.id;
     let sample_rate = track
