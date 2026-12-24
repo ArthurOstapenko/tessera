@@ -16,31 +16,9 @@ pub(crate) struct Post {
 }
 
 impl Post {
-    pub(crate) const NONE: Self = Self {
-        code: 0,
-        s0: 1.0f32.to_bits(),
-        s1: 1.0f32.to_bits(),
-    };
     pub(crate) const TANH_MUL: u32 = 4;
     pub(crate) const RELU2: u32 = 10;
     pub(crate) const CLAMPED_RELU2: u32 = 11;
-
-    /// `ReLU^2` or `ReLU(cap * tanh(x / cap))^2` post-op.
-    pub(crate) fn relu2(cap: f32) -> Self {
-        if cap > 0.0 {
-            Self {
-                code: Self::CLAMPED_RELU2,
-                s0: cap.recip().to_bits(),
-                s1: cap.to_bits(),
-            }
-        } else {
-            Self {
-                code: Self::RELU2,
-                s0: 1.0f32.to_bits(),
-                s1: 1.0f32.to_bits(),
-            }
-        }
-    }
 
     /// Matches the finishing stages. `allow_bin` admits bare add or mul.
     pub(crate) fn from_product(p: &Product, allow_bin: bool) -> Option<Self> {

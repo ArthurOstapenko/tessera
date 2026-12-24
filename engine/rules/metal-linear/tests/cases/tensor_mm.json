@@ -1,5 +1,38 @@
 [
   {
+    "name": "tmm_fp8_post3_2048x512x256",
+    "graph": {"dense": {"k": 256, "n": 512, "post": 3, "max_rows": 4096}},
+    "sizes": {"Rows": 2048},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "fp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "mm_metal_dequant", "entry": "mm_dequant_fp8_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
+    "tol": {"abs": 0.15, "peak": 0.05}
+  },
+  {
+    "name": "tmm_mxfp4_post3_2048x512x256",
+    "graph": {"dense": {"k": 256, "n": 512, "post": 3, "max_rows": 4096}},
+    "sizes": {"Rows": 2048},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "mxfp4", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "mm_metal_dequant", "entry": "mm_dequant_mxfp4_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
+    "tol": {"abs": 0.15, "peak": 0.08}
+  },
+  {
+    "name": "tmm_mxfp8_post3_2048x512x256",
+    "graph": {"dense": {"k": 256, "n": 512, "post": 3, "max_rows": 4096}},
+    "sizes": {"Rows": 2048},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "mm_metal_dequant", "entry": "mm_dequant_mxfp8_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
+    "tol": {"abs": 0.15, "peak": 0.05}
+  },
+  {
     "name": "tmm_post0_1024x1024x256",
     "graph": {"dense": {"k": 256, "n": 1024, "post": 0, "max_rows": 4096}},
     "sizes": {"Rows": 1024},
@@ -190,5 +223,60 @@
     "gain": {"inputs": 0.5, "weights": 0.5},
     "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_32x64"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
+  },
+  {
+    "name": "tmm_q8_post3_2048x2048x256",
+    "graph": {"dense": {"k": 256, "n": 2048, "post": 3, "max_rows": 4096}},
+    "sizes": {"Rows": 2048},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "mm_metal_dequant", "entry": "mm_dequant_q8_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
+    "tol": {"abs": 0.15, "peak": 0.03}
+  },
+  {
+    "name": "tmm_q8_post3_2065x577x256",
+    "graph": {"dense": {"k": 256, "n": 577, "post": 3, "max_rows": 4096}},
+    "sizes": {"Rows": 2065},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "mm_metal_dequant", "entry": "mm_dequant_q8_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
+    "tol": {"abs": 0.15, "peak": 0.03}
+  },
+  {
+    "name": "tmm_q8_post3_513x257x256",
+    "graph": {"dense": {"k": 256, "n": 257, "post": 3, "max_rows": 4096}},
+    "sizes": {"Rows": 513},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "mm_metal_dequant", "entry": "mm_dequant_q8_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_32x64"}}]},
+    "tol": {"abs": 0.15, "peak": 0.03}
+  },
+  {
+    "name": "tmm_q8_post5_2065x257x1024",
+    "graph": {"dense": {"k": 1024, "n": 257, "post": 5, "max_rows": 4096}},
+    "sizes": {"Rows": 2065},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "mm_metal_dequant", "entry": "mm_dequant_q8_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
+    "tol": {"abs": 0.15, "peak": 0.03}
+  },
+  {
+    "name": "tmm_q8_post8_2048x512x256",
+    "graph": {"dense": {"k": 256, "n": 512, "post": 8, "max_rows": 4096}},
+    "sizes": {"Rows": 2048},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "mm_metal_dequant", "entry": "mm_dequant_q8_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
+    "tol": {"abs": 0.15, "peak": 0.03}
   }
 ]

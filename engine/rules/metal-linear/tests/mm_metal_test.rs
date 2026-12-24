@@ -7,13 +7,13 @@ use tessera_graph::DimName::{Hidden, Rows, Vocab};
 use tessera_graph::{Act, DType, Dim, Graph, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Backend, Device, Limits, Pins, Platform, lower};
+use tessera_lower::{Backend, Compute, Device, Limits, Pins, Plan, Platform, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Vector, Weights};
 
-/// Step-entry matmul with optional epilogue mode 0..=5 and scaled inputs.
+/// Step-entry matmul with optional epilogue mode 0..=9 and scaled inputs.
 fn vocab_in(max_rows: u64, k: u64, n: u64, epi: u8, act_in: bool) -> Graph {
     let model = Model::new(vec![
         Dim::bounded(Rows, max_rows),
@@ -24,7 +24,7 @@ fn vocab_in(max_rows: u64, k: u64, n: u64, epi: u8, act_in: bool) -> Graph {
         role: Role::Tokens,
         ty: TensorType::new([Rows, d], DType::F32),
     };
-    let (x, r) = if epi == 4 {
+    let (x, r) = if matches!(epi, 4 | 8) {
         let [x, r] = model.entry(EntryKind::Step, [port(Hidden), port(Vocab)]);
         if act_in {
             (x.scale(1.0), Some(r.scale(1.0)))
@@ -56,6 +56,8 @@ fn vocab_in(max_rows: u64, k: u64, n: u64, epi: u8, act_in: bool) -> Graph {
             let r = c.act(Act::Relu);
             r.mul(&r)
         }
+        8 => r.as_ref().unwrap().mul(&out.act(Act::Sigmoid)),
+        9 => out.scale(0.25).act(Act::Silu),
         _ => out,
     };
     model.finish([(Role::Logits, &out)])
@@ -71,6 +73,19 @@ fn pins(name: &str) -> Pins {
         weights: named(name).unwrap(),
         ..Default::default()
     }
+}
+
+fn on_metal(plat: &Platform, form: &str, bf16: bool) -> Device {
+    let d = Device::guess(&host()).on(plat.clone()).pinned(pins(form));
+    if bf16 {
+        d.with_compute(Compute::Bf16)
+    } else {
+        d
+    }
+}
+
+fn lower_v(dev: &Device, epi: u8, m: u64, n: u64, k: u64) -> Plan {
+    lower(&vocab(m.max(16), k, n, epi), 0, &[(Rows, m)], dev).unwrap()
 }
 
 #[test]
@@ -136,7 +151,7 @@ fn mm_metal_matches() {
         |g: &Graph, m: usize, fname: &str, w_t: &[Tensor], x_t: &[Tensor], got: &Tensor| {
             let d_tx = Device::guess(&settings)
                 .pinned(pins(fname))
-                .with_compute(tessera_lower::Compute::Bf16);
+                .with_compute(Compute::Bf16);
             let p_tx = lower(g, 0, &[(Rows, m as u64)], &d_tx).unwrap();
             let entries: Vec<_> = p_tx
                 .steps
@@ -188,21 +203,37 @@ fn mm_metal_matches() {
                 [want, "bm_reduce"]
             );
         }
-        for (fname, m, n, k, want_tmm) in [
-            ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x64"),
-            ("mxfp4", 2048, 512, 1024, "tmm_bf16_64x64"),
-            ("fp8", 2048, 512, 1024, "tmm_bf16_64x64"),
-            ("q8_0", 2048, 512, 1024, "tmm_bf16_64x64"),
-            ("q8_0", 2065, 577, 2048, "tmm_bf16_64x64"),
-            ("mxfp8", 2065, 576, 2048, "tmm_bf16_64x64"),
-            ("mxfp8", 2065, 64, 1024, "tmm_bf16_32x64"),
+        for (fname, epi, m, n, k, want_tmm) in [
+            ("mxfp8", 0u8, 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("mxfp4", 0, 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("fp8", 0, 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("q8_0", 0, 2065, 577, 2048, "tmm_bf16_64x64"),
+            ("mxfp8", 0, 2065, 64, 1024, "tmm_bf16_32x64"),
+            ("q8_0", 8, 2065, 577, 256, "tmm_bf16_64x64"),
+            ("q8_0", 9, 2065, 257, 1024, "tmm_bf16_64x64"),
         ] {
-            let g = vocab(m as u64, k as u64, n as u64, 0);
-            let (x_t, w_t) = xw(m, n, k, &mut draws);
-            let got = check(&g, m, pins(fname), &w_t, &x_t);
-            let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
+            let g = vocab(m as u64, k as u64, n as u64, epi);
+            let mut xs = vec![fill(vec![m, k], &mut draws)];
+            if epi == 8 {
+                xs.push(fill(vec![m, n], &mut draws));
+            }
+            let ws = [fill(vec![n, k], &mut draws)];
+            let base = if epi == 0 {
+                check(&g, m, pins(fname), &ws, &xs)
+            } else {
+                let d = Device::guess(&settings).pinned(pins(fname));
+                run_floats(
+                    lower(&g, 0, &[(Rows, m as u64)], &d).unwrap(),
+                    &settings,
+                    &ws,
+                    &xs,
+                )
+            };
             let deq = format!("mm_dequant_{}_bf16", fname.trim_end_matches("_0"));
-            assert_eq!(entries, ["tmm_cast_bf16".into(), deq, want_tmm.into()]);
+            assert_eq!(
+                check_tx(&g, m, fname, &ws, &xs, &base),
+                ["tmm_cast_bf16".into(), deq, want_tmm.into()]
+            );
         }
     }
     let w_pin = |f: &str| Pins::default().pin("w", named(f).unwrap());
@@ -292,9 +323,11 @@ fn small_tile_select() {
     let g = vocab(64, 2304, 1024, 0);
     let m4 = m4_pro(false);
     // BF16 wins exact mode and yields under Bf16 compute.
-    let dev_f32 = Device::guess(&host()).on(m4.clone()).pinned(pins("bf16"));
     assert_eq!(
-        lower(&g, 0, &[(Rows, 64)], &dev_f32).unwrap().steps[0].rule,
+        lower(&g, 0, &[(Rows, 64)], &on_metal(&m4, "bf16", false))
+            .unwrap()
+            .steps[0]
+            .rule,
         "mm_metal"
     );
     let mut bf_plat = Platform {
@@ -304,84 +337,60 @@ fn small_tile_select() {
         },
         ..m4
     };
-    let dev_bf = |p: Platform| {
-        Device::guess(&host())
-            .on(p)
-            .pinned(pins("bf16"))
-            .with_compute(tessera_lower::Compute::Bf16)
-    };
-    let s_m4 = &lower(&g, 0, &[(Rows, 64)], &dev_bf(bf_plat.clone()))
-        .unwrap()
-        .steps[0];
-    assert_eq!(s_m4.rule, "tiled_metal");
-    bf_plat.arch = "applegpu_g14".into();
-    let s_m2 = &lower(&g, 0, &[(Rows, 64)], &dev_bf(bf_plat)).unwrap().steps[0];
-    assert_eq!(s_m2.kernel.source().entry(), "mm64_bf16_h16");
-    // Metal 4 tensor_ops selection under Compute::Bf16, fallback under Exact.
-    let mut tx_p = m5_max();
-    tx_p.limits.msl_bfloat = true;
-    let g2 = vocab(2048, 2048, 2048, 0);
-    for (m, want) in [
-        (12u64, "mm_tx16_mxfp8"),
-        (24, "mm_tx32_mxfp8"),
-        (256, "mm_tx64_mxfp8"),
-        (2048, "tmm_cast_bf16"),
-    ] {
-        let d = Device::guess(&host())
-            .on(tx_p.clone())
-            .pinned(pins("mxfp8"))
-            .with_compute(tessera_lower::Compute::Bf16);
-        let p = lower(&g2, 0, &[(Rows, m)], &d).unwrap();
-        assert_eq!(p.steps[0].kernel.source().entry(), want, "m={m}");
-        assert!(p.steps[0].kernel.needs().tensor_ops, "m={m}");
-        if m == 2048 {
-            assert_eq!(p.steps[1].kernel.source().entry(), "mm_dequant_mxfp8_bf16");
-            assert_eq!(p.steps[2].kernel.source().entry(), "tmm_bf16_64x128");
-        }
-    }
-    let d_ex = Device::guess(&host())
-        .on(tx_p.clone())
-        .pinned(pins("mxfp8"));
     assert_eq!(
-        lower(&g2, 0, &[(Rows, 256)], &d_ex).unwrap().steps[0]
+        lower(&g, 0, &[(Rows, 64)], &on_metal(&bf_plat, "bf16", true))
+            .unwrap()
+            .steps[0]
+            .rule,
+        "tiled_metal"
+    );
+    bf_plat.arch = "applegpu_g14".into();
+    assert_eq!(
+        lower(&g, 0, &[(Rows, 64)], &on_metal(&bf_plat, "bf16", true))
+            .unwrap()
+            .steps[0]
             .kernel
             .source()
             .entry(),
-        "mm64_mxfp8"
+        "mm64_bf16_h16"
     );
+    // Metal 4 tensor_ops selection under Compute::Bf16, fallback under Exact.
+    let mut tx_p = m5_max();
+    tx_p.limits.msl_bfloat = true;
+    let d_mx8 = on_metal(&tx_p, "mxfp8", true);
+    for (m, n, want) in [
+        (12u64, 2048u64, "mm_tx16_mxfp8"),
+        (24, 2048, "mm_tx32_mxfp8"),
+        (64, 4096, "mm_tx64_mxfp8"),
+        (2048, 2048, "tmm_cast_bf16"),
+    ] {
+        let p = lower_v(&d_mx8, 0, m, n, 2048);
+        assert_eq!(p.steps[0].kernel.source().entry(), want, "m={m}");
+        assert!(p.steps[0].kernel.needs().tensor_ops, "m={m}");
+        if m == 2048 {
+            assert_eq!(
+                entries(&p),
+                ["tmm_cast_bf16", "mm_dequant_mxfp8_bf16", "tmm_bf16_64x128"]
+            );
+        }
+    }
+    let p_ex = lower_v(&on_metal(&tx_p, "mxfp8", false), 0, 256, 2048, 2048);
+    assert_eq!(p_ex.steps[0].kernel.source().entry(), "mm64_mxfp8");
     // Clamped ReLU^2 fuses on Metal dense rules.
-    let g_cap = vocab(2048, 2048, 2048, 7);
-    let d_mx4 = Device::guess(&host())
-        .on(tx_p.clone())
-        .pinned(pins("mxfp4"))
-        .with_compute(tessera_lower::Compute::Bf16);
+    let d_mx4 = on_metal(&tx_p, "mxfp4", true);
     for (m, want) in [
         (12u64, "mm_tx16_mxfp4"),
         (32, "mm_tx32_mxfp4"),
         (2048, "tmm_cast_bf16"),
     ] {
-        let p = lower(&g_cap, 0, &[(Rows, m)], &d_mx4).unwrap();
-        assert!(
-            p.steps.iter().all(|s| s.rule != "map"),
-            "m={m} steps={:?}",
-            names(&p)
-        );
+        let p = lower_v(&d_mx4, 7, m, 2048, 2048);
+        assert!(!names(&p).contains(&"map"), "m={m} steps={:?}", names(&p));
         assert_eq!(p.steps[0].kernel.source().entry(), want, "m={m}");
     }
-    let d_bf = Device::guess(&host())
-        .on(tx_p)
-        .pinned(pins("bf16"))
-        .with_compute(tessera_lower::Compute::Bf16);
+    let d_bf = on_metal(&tx_p, "bf16", true);
     for m in [8u64, 64] {
-        let p = lower(&g_cap, 0, &[(Rows, m)], &d_bf).unwrap();
-        assert!(
-            p.steps.iter().all(|s| s.rule != "map"),
-            "bf16 m={m} steps={:?}",
-            names(&p)
-        );
-        if m == 64 {
-            assert!(p.steps.iter().any(|s| s.rule == "tensor_mm_metal"));
-        }
+        let rs = rules(&lower_v(&d_bf, 7, m, 2048, 2048));
+        assert!(!rs.contains(&"map") && (m != 64 || rs.contains(&"tensor_mm_metal")));
     }
 }
 
@@ -389,10 +398,7 @@ fn small_tile_select() {
 fn tmm_shared_cast_tiles() {
     let mut tx_p = m5_max();
     tx_p.limits.msl_bfloat = true;
-    let dev = Device::guess(&host())
-        .on(tx_p)
-        .pinned(pins("bf16"))
-        .with_compute(tessera_lower::Compute::Bf16);
+    let dev = on_metal(&tx_p, "bf16", true);
     // Sibling BF16 projections sharing `x` reuse one `tmm_cast_bf16` step.
     let model = Model::new(vec![
         Dim::bounded(Rows, 2048),
@@ -404,17 +410,11 @@ fn tmm_shared_cast_tiles() {
         ty: TensorType::new([Rows, Hidden], DType::F32),
     };
     let x = model.entry(EntryKind::Step, [port])[0].clone();
-    let w0 = Linear::declare(
-        &model,
-        &mut vec![PathSeg::Field("w0".into())],
-        &[Hidden.into(), Vocab.into()],
-    );
-    let w1 = Linear::declare(
-        &model,
-        &mut vec![PathSeg::Field("w1".into())],
-        &[Hidden.into(), Vocab.into()],
-    );
-    let out = x.matmul(&w0).add(&x.matmul(&w1));
+    let w = |n: &str| {
+        let mut path = vec![PathSeg::Field(n.into())];
+        Linear::declare(&model, &mut path, &[Hidden.into(), Vocab.into()])
+    };
+    let out = x.matmul(&w("w0")).add(&x.matmul(&w("w1")));
     let g = model.finish([(Role::Logits, &out)]);
     let plan = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
     let casts: Vec<_> = plan
@@ -422,18 +422,19 @@ fn tmm_shared_cast_tiles() {
         .iter()
         .filter(|s| s.kernel.source().entry() == "tmm_cast_bf16")
         .collect();
-    assert_eq!(casts.len(), 1);
-    assert_eq!(casts[0].kernel.load(0).unwrap().threads, 256 * 128);
+    assert_eq!(
+        (casts.len(), casts[0].kernel.load(0).unwrap().threads),
+        (1, 256 * 128)
+    );
     let tmms: Vec<_> = plan
         .steps
         .iter()
         .filter(|s| s.rule == "tensor_mm_metal" && s.kernel.source().entry() != "tmm_cast_bf16")
         .collect();
     assert_eq!(tmms.len(), 2);
-    assert!(tmms.iter().all(|s| s.reads[0] == casts[0].write));
     assert!(
         tmms.iter()
-            .all(|s| s.kernel.source().entry() == "tmm_bf16_64x64")
+            .all(|s| s.reads[0] == casts[0].write && s.kernel.source().entry() == "tmm_bf16_64x64")
     );
     // Tile selection covers 64x128, 64x64, and 32x64 tiers.
     for (m, n, k, favor, want) in [
@@ -443,14 +444,15 @@ fn tmm_shared_cast_tiles() {
         (512, 1536, 256, true, "tmm_bf16_64x64"),
         (512, 256, 256, true, "tmm_bf16_32x64"),
     ] {
-        let g = vocab(m, k, n, 0);
         let d = if favor {
             dev.clone().favoring("tensor_mm_metal")
         } else {
             dev.clone()
         };
-        let p = lower(&g, 0, &[(Rows, m)], &d).unwrap();
-        assert_eq!(p.steps[1].kernel.source().entry(), want, "{m}x{n}");
+        assert_eq!(
+            lower_v(&d, 0, m, n, k).steps[1].kernel.source().entry(),
+            want
+        );
     }
 }
 
@@ -465,144 +467,123 @@ fn tx_g17d_split_schedule() {
         bandwidth: 1228e9,
         ..non_g17d.clone()
     };
-    let lower_shape = |plat: Platform, m: u64, n: u64, k: u64, specs: &[&str]| {
-        let g = vocab(m.max(16), k, n, 0);
-        let dev = tuned(
-            &Device::guess(&host())
-                .on(plat)
-                .pinned(pins("mxfp8"))
-                .with_compute(tessera_lower::Compute::Bf16),
-            specs,
-        );
-        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let entry = plan.steps[0].kernel.source().entry().to_string();
-        let (across, down, threads) = grid(&plan.steps[0]);
+    let ls = |plat: &Platform, m: u64, n: u64, k: u64, specs: &[&str]| {
+        let p = lower_v(&tuned(&on_metal(plat, "mxfp8", true), specs), 0, m, n, k);
+        let (a, d, th) = grid(&p.steps[0]);
+        let s = &p.steps[0];
         (
-            entry,
-            across,
-            down,
-            threads,
-            plan.steps[0].kernel.needs().group_bytes,
-            plan.steps.len(),
+            s.kernel.source().entry().to_string(),
+            a,
+            d,
+            th,
+            s.kernel.needs().group_bytes,
+            p.steps.len(),
         )
     };
-
     // Non-g17d keeps legacy tx_split_goal=240 and tx_split_min_k=2048 defaults.
-    for (n, k, want_across) in [(7680u64, 5632u64, 240usize), (5632, 1536, 176)] {
-        let (e, across, down, _, smem, steps) = lower_shape(non_g17d.clone(), 16, n, k, &[]);
+    for (n, k, want_a) in [(7680u64, 5632u64, 240usize), (5632, 1536, 176)] {
+        let (e, a, d, _, smem, steps) = ls(&non_g17d, 16, n, k, &[]);
         assert_eq!(
-            (e.as_str(), across, down, smem, steps),
-            ("mm_tx16_mxfp8", want_across, 1, 5632, 1)
+            (e.as_str(), a, d, smem, steps),
+            ("mm_tx16_mxfp8", want_a, 1, 5632, 1)
         );
     }
-
-    // applegpu_g17d scales split-K and keeps unsplit tensor ops when cheaper.
-    for (m, n, k, want_across, want_splits) in [
-        (16u64, 1536u64, 5632u64, 48usize, 16usize),
-        (16, 2560, 5632, 80, 13),
-        (16, 5120, 5632, 160, 7),
-        (16, 5632, 5632, 176, 6),
-        (16, 7680, 5632, 240, 5),
-        (16, 8192, 5632, 256, 4),
-        (16, 15360, 5632, 480, 3),
-        (16, 16384, 1536, 512, 1),
-        (16, 22528, 5632, 704, 2),
-        (16, 5632, 1536, 176, 6),
-        (16, 5632, 2560, 176, 6),
-        (16, 5632, 8192, 176, 6),
-        (16, 262144, 5632, 8192, 1),
+    // applegpu_g17d scales split-K for mm_tx16 and single-buffered mm_tx32.
+    for (m, n, k, we, wa, ws) in [
+        (16u64, 1536u64, 5632u64, "mm_tx16_mxfp8", 48usize, 16usize),
+        (16, 2560, 5632, "mm_tx16_mxfp8", 80, 13),
+        (16, 5120, 5632, "mm_tx16_mxfp8", 160, 7),
+        (16, 5632, 5632, "mm_tx16_mxfp8", 176, 6),
+        (16, 7680, 5632, "mm_tx16_mxfp8", 240, 5),
+        (16, 8192, 5632, "mm_tx16_mxfp8", 256, 4),
+        (16, 15360, 5632, "mm_tx16_mxfp8", 480, 3),
+        (16, 16384, 1536, "mm_tx16_mxfp8", 512, 1),
+        (16, 22528, 5632, "mm_tx16_mxfp8", 704, 2),
+        (16, 5632, 1536, "mm_tx16_mxfp8", 176, 6),
+        (16, 5632, 2560, "mm_tx16_mxfp8", 176, 6),
+        (16, 5632, 8192, "mm_tx16_mxfp8", 176, 6),
+        (16, 262144, 5632, "mm_tx16_mxfp8", 8192, 1),
+        (48, 7680, 5632, "mm_tx32_mxfp8", 240, 5),
+        (48, 5632, 2560, "mm_tx32_mxfp8", 176, 6),
+        (48, 7680, 1536, "mm_tx32_mxfp8", 240, 1),
     ] {
-        let (e, across, down, threads, smem, steps) = lower_shape(g17d.clone(), m, n, k, &[]);
+        let (e, a, d, th, smem, steps) = ls(&g17d, m, n, k, &[]);
         assert_eq!(
-            (e.as_str(), across, down, threads, smem, steps),
-            (
-                "mm_tx16_mxfp8",
-                want_across,
-                want_splits,
-                128,
-                5632,
-                usize::from(want_splits > 1) + 1
-            ),
-            "{m}x{n}x{k}"
+            (e.as_str(), a, d, th, smem, steps),
+            (we, wa, ws, 128, 5632, usize::from(ws > 1) + 1)
         );
     }
-
-    // mm_tx32 uses single-buffered sb plus 512 B half LUT.
-    for (n, k, want_across, want_splits) in [
-        (7680u64, 5632u64, 240usize, 5usize),
-        (5632, 2560, 176, 6),
-        (7680, 1536, 240, 1),
-    ] {
-        let (e, across, down, _, smem, steps) = lower_shape(g17d.clone(), 48, n, k, &[]);
-        assert_eq!(
-            (e.as_str(), across, down, smem, steps),
-            (
-                "mm_tx32_mxfp8",
-                want_across,
-                want_splits,
-                5632,
-                usize::from(want_splits > 1) + 1
-            ),
-            "48x{n}x{k}"
-        );
-    }
-
     // Explicit knob overrides still take precedence on applegpu_g17d.
     for (n, k, spec, want) in [
         (7680u64, 5632u64, "mm_metal:tx_split_goal=960", (240, 4)),
         (5632, 1536, "mm_metal:tx_split_min_k=2048", (176, 1)),
     ] {
-        let (_, across, down, _, _, _) = lower_shape(g17d.clone(), 16, n, k, &[spec]);
-        assert_eq!((across, down), want, "{spec}");
+        let (_, a, d, _, _, _) = ls(&g17d, 16, n, k, &[spec]);
+        assert_eq!((a, d), want, "{spec}");
     }
-
-    // q8_0 keeps legacy split-K and uses dequant+tmm on prefill.
-    let q8_dev = |plat: Platform, bf16| {
-        let d = Device::guess(&host()).on(plat).pinned(pins("q8_0"));
-        if bf16 {
-            d.with_compute(tessera_lower::Compute::Bf16)
-        } else {
-            d
-        }
-    };
-    let q8 = q8_dev(g17d.clone(), true);
-    for (m, n, k, want_e, want_a, want_d, want_s) in [
+    // q8_0 keeps split-K and fuses quantized prefill posts.
+    let q8 = on_metal(&g17d, "q8_0", true);
+    for (m, n, k, e, a, d, s) in [
         (16, 1024, 1024, "mm_tx16_q8_0", 32, 1, 1),
         (16, 5632, 1536, "mm_tx16_q8_0", 176, 1, 1),
         (16, 2048, 2048, "mm_tx16_q8_0", 64, 4, 2),
         (48, 7680, 5632, "mm_tx32_q8_0", 240, 1, 1),
+        (8192, 128, 8192, "mm_tx64_q8_0", 128, 1, 1),
     ] {
-        let p = lower(&vocab(m, k, n, 0), 0, &[(Rows, m)], &q8).unwrap();
-        let (a, d, _) = grid(&p.steps[0]);
+        let p = lower_v(&q8, 0, m, n, k);
+        let (ga, gd, _) = grid(&p.steps[0]);
         assert_eq!(
-            (p.steps[0].kernel.source().entry(), a, d, p.steps.len()),
-            (want_e, want_a, want_d, want_s)
+            (p.steps[0].kernel.source().entry(), ga, gd, p.steps.len()),
+            (e, a, d, s)
         );
     }
-    for (m, n, k, want_tmm) in [
-        (2048, 4096, 2048, "tmm_bf16_64x128"),
-        (8192, 8192, 2048, "tmm_bf16_64x128"),
-        (2048, 512, 2048, "tmm_bf16_64x64"),
-    ] {
-        let p = lower(&vocab(m, k, n, 0), 0, &[(Rows, m)], &q8).unwrap();
-        let e: Vec<_> = p
-            .steps
-            .iter()
-            .map(|s| s.kernel.source().entry().to_string())
-            .collect();
-        assert_eq!(e, ["tmm_cast_bf16", "mm_dequant_q8_bf16", want_tmm]);
+    let cases = [
+        (0u8, 8192, 8192, 2048, "tmm_bf16_64x128"),
+        (0, 4096, 256, 8192, "tmm_bf16_64x64"),
+        (0, 8192, 256, 8192, "tmm_bf16_64x64"),
+        (0, 8192, 256, 2048, "tmm_bf16_64x64"),
+        (8, 8192, 8192, 256, "tmm_bf16_64x128"),
+        (9, 2048, 256, 8192, "tmm_bf16_64x64"),
+        (9, 8192, 256, 8192, "tmm_bf16_64x64"),
+    ];
+    for plat in [&g17d, &non_g17d] {
+        for (form, deq) in [
+            ("q8_0", "mm_dequant_q8_bf16"),
+            ("mxfp8", "mm_dequant_mxfp8_bf16"),
+        ] {
+            let dev = on_metal(plat, form, true);
+            for (epi, m, n, k, want) in cases {
+                assert_eq!(
+                    entries(&lower_v(&dev, epi, m, n, k)),
+                    ["tmm_cast_bf16", deq, want]
+                );
+            }
+            for m in [1, 4, 8] {
+                let rs = rules(&lower_v(&dev, 8, m, 8192, 256));
+                assert!(!rs.contains(&"mm_metal") && !rs.contains(&"tensor_mm_metal"));
+            }
+        }
     }
     // Exact compute and non-tensor-ops Metal keep legacy q8_0 selection.
     let mut no_tx = g17d.clone();
     no_tx.limits.tensor_ops = false;
-    for dev in [q8_dev(g17d, false), q8_dev(no_tx, true)] {
+    for dev in [
+        on_metal(&g17d, "q8_0", false),
+        on_metal(&no_tx, "q8_0", true),
+        on_metal(&m4_pro(false), "q8_0", true),
+    ] {
         for (m, n, k, want) in [
             (16, 2048, 2048, "mm16_q8_0"),
             (64, 512, 2048, "mm64_q8_0"),
             (2048, 4096, 2048, "mm64_q8_0"),
         ] {
-            let p = lower(&vocab(m, k, n, 0), 0, &[(Rows, m)], &dev).unwrap();
-            assert_eq!(p.steps[0].kernel.source().entry(), want);
+            assert_eq!(
+                lower_v(&dev, 0, m, n, k).steps[0].kernel.source().entry(),
+                want
+            );
+        }
+        for (e, m, n, k) in [(8, 8192, 8192, 256), (9, 8192, 256, 8192)] {
+            assert!(!rules(&lower_v(&dev, e, m, n, k)).contains(&"tensor_mm_metal"));
         }
     }
 }

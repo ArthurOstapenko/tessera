@@ -21,7 +21,16 @@ const BAND: usize = 8;
 const MIN_ROWS: usize = 64;
 const MIN_N: usize = 16;
 const MIN_K: usize = 64;
+/// Native BF16 vs trellis tensor rate (62.4/100 TF/s).
+const NATIVE_TENSOR_SCALE: f64 = 0.62;
 const LACKS: &[Backend] = Backend::Metal.others();
+
+fn hw_tensor_chip(arch: &str) -> bool {
+    arch.strip_prefix("applegpu_g")
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|d| d.parse::<u32>().ok())
+        .is_some_and(|fam| fam >= 17)
+}
 const SOURCE: &str = concat!(
     include_str!("../dense.metal"),
     "\n",
@@ -76,13 +85,14 @@ impl Tile {
     source = source(self),
     launches = launches,
     load = load,
-    load_key = self.product.key_with((self.post, self.tile, self.raw_bf16)),
+    load_key = self.product.key_with((self.post, self.tile, self.raw_bf16, self.hw_tensor)),
 )]
 struct TensorMmMetal {
     product: Product,
     post: Post,
     tile: Tile,
     raw_bf16: bool,
+    hw_tensor: bool,
 }
 
 /// Casts F32 activations to packed BF16 for native BF16×BF16 `matmul2d`.
@@ -136,7 +146,7 @@ fn cast_launches(c: &TmmCastBf16, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-pub(crate) fn cast_draft(m: usize, k: usize, x: Read) -> Draft {
+fn cast_draft(m: usize, k: usize, x: Read) -> Draft {
     Draft::new(TmmCastBf16 { m, k }, [x], (m * k).div_ceil(2))
 }
 
@@ -149,40 +159,6 @@ fn strides_fit(tile: Tile, m: usize, n: usize, k: usize) -> bool {
         && u32::try_from(m.saturating_mul(k)).is_ok()
         && i32::try_from(bm.max(bn).saturating_mul(k)).is_ok()
         && i32::try_from(m.min(bm).saturating_mul(n)).is_ok()
-}
-
-/// Plain Metal 4 BF16 matmul reading raw BF16 draft bytes.
-pub(crate) fn draft_raw(
-    m: usize,
-    n: usize,
-    k: usize,
-    x: Read,
-    w: Read,
-    post: Post,
-) -> Option<Draft> {
-    let tile = Tile::pick(m, n);
-    if !strides_fit(tile, m, n, k) || post.has_other() {
-        return None;
-    }
-    let product = Product {
-        m,
-        n,
-        k,
-        form: BF16_FORM,
-        x_form: F32_FORM,
-        out_form: F32_FORM,
-        other_forms: Vec::new(),
-        after: Default::default(),
-        picked: None,
-        near: None,
-    };
-    let kernel = TensorMmMetal {
-        product,
-        post,
-        tile,
-        raw_bf16: true,
-    };
-    Some(Draft::new(kernel, [x, w], m * n))
 }
 
 fn source(k: &TensorMmMetal) -> Source {
@@ -223,7 +199,12 @@ fn load(t: &TensorMmMetal, _: usize) -> Option<Load> {
         flight: 512.0,
         ..Load::default()
     };
-    load.trip.tensor_flops = (2 * bm * bn * bk / THREADS) as f64;
+    let scale = if t.hw_tensor {
+        NATIVE_TENSOR_SCALE
+    } else {
+        1.0
+    };
+    load.trip.tensor_flops = scale * (2 * bm * bn * bk / THREADS) as f64;
     load.trip.loads = x_loads + w_loads;
     load.trip.width = 16.0;
     load.trip.fresh = 1.0;
@@ -243,7 +224,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if product.picked.is_some()
         || product.x_form.name() != F32_FORM.name()
         || product.out_form.name() != F32_FORM.name()
-        || product.form.name() != BF16_FORM.name()
     {
         return None;
     }
@@ -253,18 +233,39 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let post = Post::from_product(&product, true)?;
-    let (m, k, outputs) = (product.m, product.k, product.outputs());
+    let hw_tensor = hw_tensor_chip(&tree.chip);
+    let (m, n, k, outputs) = (product.m, product.n, product.k, product.outputs());
     let mut tmm_reads = reads;
     let x_node = tmm_reads[0];
     tmm_reads[0] = Read::Draft(0);
+    if product.form.name() == BF16_FORM.name() {
+        let kernel = TensorMmMetal {
+            product,
+            post,
+            tile,
+            raw_bf16: false,
+            hw_tensor,
+        };
+        return Some(vec![
+            cast_draft(m, k, x_node),
+            Draft::new(kernel, tmm_reads, outputs),
+        ]);
+    }
+    let deq = crate::mm_metal::dequant_draft(product.form, n, k, tmm_reads[1])?;
+    tmm_reads[1] = Read::Draft(1);
     let kernel = TensorMmMetal {
-        product,
+        product: Product {
+            form: BF16_FORM,
+            ..product
+        },
         post,
         tile,
-        raw_bf16: false,
+        raw_bf16: true,
+        hw_tensor,
     };
     Some(vec![
         cast_draft(m, k, x_node),
+        deq,
         Draft::new(kernel, tmm_reads, outputs),
     ])
 }

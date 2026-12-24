@@ -334,6 +334,27 @@ fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
     }]
 }
 
+/// Coalesced weight dequant to packed BF16 for `tensor_mm_metal`.
+pub(crate) fn dequant_draft(
+    form: &'static dyn Stored,
+    n: usize,
+    k: usize,
+    w: Read,
+) -> Option<Draft> {
+    let elems = n.checked_mul(k)?;
+    let entry = match form.name() {
+        "mxfp8" if k.is_multiple_of(32) => "mm_dequant_mxfp8_bf16",
+        "mxfp4" if k.is_multiple_of(32) => "mm_dequant_mxfp4_bf16",
+        "q8_0" if k.is_multiple_of(32) => "mm_dequant_q8_bf16",
+        "fp8" if elems.is_multiple_of(4) => "mm_dequant_fp8_bf16",
+        _ => return None,
+    };
+    let deq = MetalMmDequant { n, k, form, entry };
+    let (_, across) = deq_grid(&deq);
+    u32::try_from(across.saturating_mul(DEQ_THREADS * DEQ_ITERS)).ok()?;
+    Some(Draft::new(deq, [w], elems / 2))
+}
+
 tessera_lower::knob_table! {
     kernel "mm_metal" as MmKnobs;
     tx_splits, knob 1..=32, unset;
@@ -490,34 +511,10 @@ fn base_site(
         .flatten()
         .map(Read::Node)
         .collect();
-    let mut drafts = Vec::with_capacity(4);
+    let mut drafts = Vec::with_capacity(3);
     let mut choice = 0usize;
-    let deq_entry = match fname {
-        "mxfp8" => Some("mm_dequant_mxfp8_bf16"),
-        "mxfp4" => Some("mm_dequant_mxfp4_bf16"),
-        "fp8" => Some("mm_dequant_fp8_bf16"),
-        "q8_0" => Some("mm_dequant_q8_bf16"),
-        _ => None,
-    };
     let tx_epi = epi == 0 || epi == EPI_RELU2 || epi == EPI_CLAMPED_RELU2;
-    let raw_post = match epi {
-        EPI_RELU2 => crate::post::Post::relu2(0.0),
-        EPI_CLAMPED_RELU2 => crate::post::Post::relu2(cap),
-        _ => crate::post::Post::NONE,
-    };
     if tx_epi && !f16_io && !bf16_io && compute == Compute::Bf16 && aligned {
-        if let Some(entry) = deq_entry
-            && u32::try_from(n.saturating_mul(k) / 4).is_ok()
-            && let Some(tmm) =
-                crate::tensor_mm_metal::draft_raw(m, n, k, Read::Draft(0), Read::Draft(1), raw_post)
-        {
-            let deq = MetalMmDequant { n, k, form, entry };
-            drafts
-                .push(crate::tensor_mm_metal::cast_draft(m, k, Read::Node(site.x)).choice(choice));
-            drafts.push(Draft::new(deq, [site.w], (n * k) / 2).choice(choice));
-            drafts.push(tmm.choice(choice));
-            choice += 1;
-        }
         let g17d_priced = g17d_split_priced(fname) && tree.chip == "applegpu_g17d";
         let cfg = MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m));
         if let Some(tx_k) = tx_kernel(&site, kernel, g17d_priced, cfg) {
