@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ArgType {
     String,
+    /// A string, or `null` for the bare word.
+    StringOrNull,
     Boolean,
 }
 
@@ -22,12 +24,14 @@ fn prop_type(prop: &Value) -> Option<ArgType> {
             Value::String(s) if s == "string" => Some(ArgType::String),
             Value::String(s) if s == "boolean" => Some(ArgType::Boolean),
             Value::Array(ts) if !ts.is_empty() => {
-                if ts.iter().all(|v| v.as_str() == Some("string")) {
-                    return Some(ArgType::String);
-                }
                 let non_null: Vec<_> = ts.iter().filter(|v| v.as_str() != Some("null")).collect();
-                (!non_null.is_empty() && non_null.iter().all(|v| v.as_str() == Some("boolean")))
-                    .then_some(ArgType::Boolean)
+                let all = |name| non_null.iter().all(|v| v.as_str() == Some(name));
+                let nullable = non_null.len() < ts.len();
+                match (non_null.is_empty(), all("string"), all("boolean")) {
+                    (false, true, _) => Some(string_hint(nullable)),
+                    (false, _, true) => Some(ArgType::Boolean),
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -35,16 +39,28 @@ fn prop_type(prop: &Value) -> Option<ArgType> {
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = prop.get(key).and_then(Value::as_array) {
             let non_null: Vec<_> = branches.iter().filter(|b| !is_null_prop(b)).collect();
-            if !non_null.is_empty()
-                && non_null
-                    .iter()
-                    .all(|b| prop_type(b) == Some(ArgType::Boolean))
-            {
+            let all = |kind| non_null.iter().all(|b| prop_type(b) == Some(kind));
+            let nullable = non_null.len() < branches.len();
+            if !non_null.is_empty() && all(ArgType::Boolean) {
                 return Some(ArgType::Boolean);
+            }
+            if !non_null.is_empty() && all(ArgType::String) {
+                return Some(string_hint(nullable));
             }
         }
     }
-    None
+    // A string enum takes strings, and `null` if listed.
+    let values = prop.get("enum").and_then(Value::as_array)?;
+    let strings = values.iter().filter(|v| v.is_string()).count();
+    let nulls = values.iter().filter(|v| v.is_null()).count();
+    (strings > 0 && strings + nulls == values.len()).then(|| string_hint(nulls > 0))
+}
+
+fn string_hint(nullable: bool) -> ArgType {
+    match nullable {
+        true => ArgType::StringOrNull,
+        false => ArgType::String,
+    }
 }
 
 /// Collects string and boolean parameter hints from OpenAI `tools`.
@@ -70,6 +86,11 @@ pub(super) fn arg_types(tools: &[Value]) -> ArgTypes {
         }
     }
     out
+}
+
+/// Whether `raw` is the word `null` between blanks.
+pub(super) fn is_null_word(raw: &str) -> bool {
+    raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r')) == "null"
 }
 
 /// Parses a JSON boolean literal, accepting ASCII case variants.

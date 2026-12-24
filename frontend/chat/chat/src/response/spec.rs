@@ -7,7 +7,7 @@ use super::closer::{CloserCursor, Closers, tail_hold};
 use super::json::{ObjScan, parse_json};
 pub(super) use super::opener::Opener;
 use super::pattern::TagDelims;
-use super::schema::{ArgType, parse_bool_literal};
+use super::schema::{ArgType, is_null_word, parse_bool_literal};
 use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -125,6 +125,12 @@ impl TagType {
         if hint == Some(ArgType::String) || self == Self::String {
             return Some(Value::String(raw.to_string()));
         }
+        if hint == Some(ArgType::StringOrNull) {
+            return Some(match is_null_word(raw) {
+                true => Value::Null,
+                false => Value::String(raw.to_string()),
+            });
+        }
         if self.bool_ci(hint)
             && let Some(b) = parse_bool_literal(raw)
         {
@@ -147,6 +153,12 @@ impl TagType {
     pub(super) fn encode(self, raw: &str, hint: Option<ArgType>) -> String {
         if hint == Some(ArgType::String) || self == Self::String {
             return super::json::json_str(raw);
+        }
+        if hint == Some(ArgType::StringOrNull) {
+            return match is_null_word(raw) {
+                true => "null".into(),
+                false => super::json::json_str(raw),
+            };
         }
         if self.bool_ci(hint)
             && let Some(b) = parse_bool_literal(raw)

@@ -1375,6 +1375,72 @@
     },
     {
       "kind": "parse",
+      "name": "qwen35_nullable_string_args",
+      "parser": {
+        "format": "qwen35"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "set",
+            "parameters": {
+              "properties": {
+                "ver": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "note": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "zip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "level": {
+                  "enum": [
+                    "1",
+                    "2"
+                  ]
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>\n<function=set>\n<parameter=ver>\n3.10\n</parameter>\n<parameter=note>\nnull\n</parameter>\n<parameter=zip>\n12345\n</parameter>\n<parameter=level>\n2\n</parameter>\n<parameter=count>\n7\n</parameter>\n</function>\n</tool_call><|im_end|>",
+      "chunk_bytes": 1,
+      "want": {
+        "tool_calls": [
+          {
+            "name": "set",
+            "arguments": {
+              "ver": "3.10",
+              "note": null,
+              "zip": "12345",
+              "level": "2",
+              "count": 7
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "qwen35_tagged_parameter_calls",
       "parser": {
         "format": "qwen35"
