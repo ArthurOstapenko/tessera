@@ -2,9 +2,13 @@ use super::hf::Hf;
 use serde_json::{Value, json};
 use std::fs;
 
+/// A BPE file, with stored limits that loading drops.
 fn bpe_json(vocab: Value, ignore_merges: bool) -> String {
     json!({
         "version": "1.0",
+        "truncation": { "max_length": 1, "strategy": "LongestFirst", "stride": 0 },
+        "padding": { "strategy": { "Fixed": 9 }, "direction": "Right",
+            "pad_id": 0, "pad_type_id": 0, "pad_token": "a" },
         "added_tokens": [],
         "pre_tokenizer": { "type": "Whitespace" },
         "model": {
