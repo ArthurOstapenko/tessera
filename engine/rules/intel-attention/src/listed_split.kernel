@@ -1,0 +1,354 @@
+// Intel Xe2 SIMD16 split-K listed attention (width 256).
+
+#pragma OPENCL EXTENSION cl_intel_subgroups : enable
+
+#define ILS_WIDTH 256u
+#define ILS_STRIDE 258u
+#define ILS_UINTS 128u
+#define ILS_LANES 16u
+#define ILM_THREADS 256u
+#define ILM_MAX_SPLITS 32u
+
+static inline float ils_bf_lo(uint w) {
+    return as_float(w << 16u);
+}
+
+static inline float ils_bf_hi(uint w) {
+    return as_float(w & 0xffff0000u);
+}
+
+static inline ushort ils_bf(float x) {
+    uint b = as_uint(x);
+    if ((b & 0x7fffffffu) > 0x7f800000u) {
+        return (ushort)((b >> 16u) | 0x0040u);
+    }
+    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+
+#ifdef ILS_BUILD_SPLIT
+
+#define ILS_THREADS (ILS_WARPS * ILS_LANES)
+
+// Split-K listed attention for width-256 BF16 Q/K/V.
+__attribute__((reqd_work_group_size(ILS_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void ILS_ENTRY(
+    global const uint *q,
+    global const uint *k,
+    global const uint *v,
+    global const uint *ids,
+    global const uint *slots,
+    global const uint *positions,
+#if ILS_PAGED
+    global const uint *k_host,
+    global const uint *v_host,
+    global const uint *page_table,
+#endif
+    global float *parts,
+    float scale,
+    uint lists,
+    uint queries,
+    uint keys,
+    uint heads,
+    uint kv_heads,
+    uint picks,
+    uint splits,
+    uint ragged,
+    uint from_list,
+    uint before,
+    uint after,
+    uint kept_param,
+    uint page_shift,
+    uint page_mask) {
+    uint group_id = get_group_id(0);
+    uint list = group_id / splits;
+    if (list >= lists) {
+        return;
+    }
+    uint split_id = group_id - list * splits;
+    uint tid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+
+    uint head = list % heads;
+    uint row = list / heads;
+    uint kv_head = head / (heads / kv_heads);
+
+    uint slot = row / queries;
+    uint position = keys - queries + (row % queries);
+    if (ragged != 0u) {
+        slot = slots[row];
+        position = positions[row];
+    }
+
+    uint from = (position > before) ? (position - before) : 0u;
+    uint to = ((ulong)position + (ulong)after < (ulong)keys)
+        ? (position + after + 1u)
+        : keys;
+
+    // Load 256 BF16 query values via one 512B send.
+    uint8 qv = intel_sub_group_block_read8(q + (ulong)list * ILS_UINTS);
+    uint qw[8] = {
+        qv.s0, qv.s1, qv.s2, qv.s3,
+        qv.s4, qv.s5, qv.s6, qv.s7,
+    };
+    float qr[16];
+    float acc[16];
+    #pragma unroll
+    for (uint j = 0u; j < 8u; j++) {
+        qr[j * 2u] = ils_bf_lo(qw[j]);
+        qr[j * 2u + 1u] = ils_bf_hi(qw[j]);
+        acc[j * 2u] = 0.0f;
+        acc[j * 2u + 1u] = 0.0f;
+    }
+
+    uint start = (from_list == 0u) ? from : 0u;
+    start += split_id * ILS_WARPS;
+    uint stop = (from_list == 0u && to < picks) ? to : picks;
+    if (from_list != 0u && picks > 0u) {
+        ulong base = (ulong)row * (ulong)picks;
+        if (ids[base + (ulong)(picks - 1u)] >= keys) {
+            uint lo = 0u;
+            uint hi = picks;
+            while (lo < hi) {
+                uint mid = (lo + hi) >> 1u;
+                if (ids[base + (ulong)mid] < keys) {
+                    lo = mid + 1u;
+                } else {
+                    hi = mid;
+                }
+            }
+            stop = lo;
+        }
+    }
+
+    float peak = -INFINITY;
+    float total = 0.0f;
+    uint hits = 0u;
+    uint step_p = ILS_WARPS * splits;
+    ulong row_ids_base = (ulong)row * (ulong)picks;
+
+    for (uint p = start + sg; p < stop; p += step_p) {
+        uint j = (from_list != 0u) ? ids[row_ids_base + (ulong)p] : p;
+        if (j >= from && j < to) {
+#if ILS_PAGED
+            uint ent = page_table[(ulong)slot * (ulong)kept_param + (ulong)(j >> page_shift)];
+            uint krow = ((ent & 0x3fffffffu) << page_shift) | (j & page_mask);
+            uint tier = ent >> 30u;
+            global const uint *k_src = (tier != 0u) ? k_host : k;
+            global const uint *v_src = (tier != 0u) ? v_host : v;
+#else
+            uint krow = slot * kept_param + j;
+            global const uint *k_src = k;
+            global const uint *v_src = v;
+#endif
+            ulong k_at_u = ((ulong)krow * (ulong)kv_heads + (ulong)kv_head) * ILS_UINTS;
+            uint8 kv = intel_sub_group_block_read8(k_src + k_at_u);
+            uint8 vv = intel_sub_group_block_read8(v_src + k_at_u);
+            uint kw[8] = {
+                kv.s0, kv.s1, kv.s2, kv.s3,
+                kv.s4, kv.s5, kv.s6, kv.s7,
+            };
+            uint vw[8] = {
+                vv.s0, vv.s1, vv.s2, vv.s3,
+                vv.s4, vv.s5, vv.s6, vv.s7,
+            };
+
+            float dot0 = 0.0f;
+            float dot1 = 0.0f;
+            #pragma unroll
+            for (uint c = 0u; c < 8u; c++) {
+                dot0 = fma(qr[c * 2u], ils_bf_lo(kw[c]), dot0);
+                dot1 = fma(qr[c * 2u + 1u], ils_bf_hi(kw[c]), dot1);
+            }
+            float dot = sub_group_reduce_add(dot0 + dot1);
+            float score = dot * scale;
+
+            hits = 1u;
+            // Minus-infinity score weighs zero, values still propagate.
+            bool dropped = (as_uint(score) == 0xff800000u);
+            bool seen = ((as_uint(total) & 0x7fffffffu) != 0u);
+            float next = seen ? fmax(peak, score) : score;
+            float prev = seen ? (total * exp(peak - next)) : 0.0f;
+            float wt = exp(score - (dropped ? 0.0f : next));
+            float sum_l = prev + wt;
+            bool live = ((as_uint(sum_l) & 0x7fffffffu) != 0u);
+            float old_s = live ? (prev / sum_l) : 1.0f;
+            float new_s = live ? (wt / sum_l) : wt;
+            peak = next;
+            total = sum_l;
+
+            // Quarter-scaled running mean prevents overflow.
+            #pragma unroll
+            for (uint c = 0u; c < 8u; c++) {
+                acc[c * 2u] = fma(new_s, ils_bf_lo(vw[c]) * 0.25f, acc[c * 2u] * old_s);
+                acc[c * 2u + 1u] =
+                    fma(new_s, ils_bf_hi(vw[c]) * 0.25f, acc[c * 2u + 1u] * old_s);
+            }
+        }
+    }
+
+    local float m_s[ILS_WARPS];
+    local float l_s[ILS_WARPS];
+    local float o_s[ILS_WARPS * ILS_WIDTH];
+
+    if (lane == 0u) {
+        // Dead subgroup that saw keys leaves NaN.
+        bool dead = ((as_uint(total) & 0x7fffffffu) == 0u);
+        float mark = (hits != 0u) ? (peak * total) : 0.0f;
+        m_s[sg] = dead ? mark : peak;
+        l_s[sg] = total;
+    }
+
+    // Store block_read8 strided elements in canonical order.
+    uint o_base = sg * ILS_WIDTH;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; j++) {
+        uint d0 = (j * ILS_LANES + lane) << 1u;
+        o_s[o_base + d0] = acc[j * 2u];
+        o_s[o_base + d0 + 1u] = acc[j * 2u + 1u];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float best = -INFINITY;
+    float hole = 0.0f;
+    #pragma unroll
+    for (uint w = 0u; w < ILS_WARPS; w++) {
+        float lw = l_s[w];
+        float mw = m_s[w];
+        if ((as_uint(lw) & 0x7fffffffu) != 0u) {
+            best = fmax(best, mw);
+        } else {
+            hole += mw;
+        }
+    }
+
+    float denom = 0.0f;
+    #pragma unroll
+    for (uint w = 0u; w < ILS_WARPS; w++) {
+        float lw = l_s[w];
+        if ((as_uint(lw) & 0x7fffffffu) != 0u) {
+            denom += lw * exp(m_s[w] - best);
+        }
+    }
+
+    bool empty = ((as_uint(denom) & 0x7fffffffu) == 0u);
+    float inv = empty ? 0.0f : (1.0f / denom);
+    ulong part_base = (ulong)group_id * ILS_STRIDE;
+    if (tid == 0u) {
+        parts[part_base] = empty ? hole : best;
+        parts[part_base + 1ul] = denom;
+    }
+
+    float weight[ILS_WARPS];
+    #pragma unroll
+    for (uint w = 0u; w < ILS_WARPS; w++) {
+        float lw = l_s[w];
+        bool live = ((as_uint(lw) & 0x7fffffffu) != 0u);
+        float share = live ? exp(m_s[w] - best) : 1.0f;
+        weight[w] = (lw * share) * inv;
+    }
+
+    for (uint d = tid; d < ILS_WIDTH; d += ILS_THREADS) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint w = 0u; w < ILS_WARPS; w++) {
+            sum = fma(o_s[w * ILS_WIDTH + d], weight[w], sum);
+        }
+        parts[part_base + 2ul + (ulong)d] = sum;
+    }
+}
+
+#endif
+
+#ifdef ILS_BUILD_MERGE
+
+// Merges split-K partial outputs with optional sinks.
+__attribute__((reqd_work_group_size(ILM_THREADS, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void ILM_ENTRY(
+    global const float *parts,
+    global const float *sinks,
+    global uchar *out,
+    uint lists,
+    uint heads,
+    uint splits,
+    uint sink_mode) {
+    uint list = get_group_id(0);
+    if (list >= lists) {
+        return;
+    }
+    uint tid = get_local_id(0);
+    local float w_s[ILM_MAX_SPLITS];
+    ulong at = (ulong)list * (ulong)splits * ILS_STRIDE;
+
+    if (tid == 0u) {
+        uint sink_at = (sink_mode == 1u) ? (list % heads) : list;
+        float sink_v = -INFINITY;
+        float best = -INFINITY;
+        if (sink_mode != 0u) {
+            sink_v = sinks[sink_at];
+            best = sink_v;
+        }
+        float hole = 0.0f;
+        uint any_hit = 0u;
+        for (uint s = 0u; s < splits; s++) {
+            ulong p = at + (ulong)s * ILS_STRIDE;
+            float pm = parts[p];
+            float pl = parts[p + 1ul];
+            if ((as_uint(pl) & 0x7fffffffu) != 0u) {
+                best = fmax(best, pm);
+                any_hit = 1u;
+            } else {
+                if ((as_uint(pm) & 0x7fffffffu) != 0u) {
+                    any_hit = 1u;
+                }
+                hole += pm;
+            }
+        }
+        float denom = 0.0f;
+        if (sink_mode != 0u && as_uint(sink_v) != 0xff800000u) {
+            denom = exp(sink_v - best);
+        }
+        for (uint s = 0u; s < splits; s++) {
+            ulong p = at + (ulong)s * ILS_STRIDE;
+            float pm = parts[p];
+            float pl = parts[p + 1ul];
+            if ((as_uint(pl) & 0x7fffffffu) != 0u) {
+                denom += pl * exp(pm - best);
+            }
+        }
+        float inv;
+        if (any_hit == 0u) {
+            inv = 0.0f;
+        } else if ((as_uint(denom) & 0x7fffffffu) != 0u) {
+            inv = 1.0f / denom;
+        } else {
+            inv = hole;
+        }
+        for (uint s = 0u; s < splits; s++) {
+            ulong p = at + (ulong)s * ILS_STRIDE;
+            float pm = parts[p];
+            float pl = parts[p + 1ul];
+            bool live = ((as_uint(pl) & 0x7fffffffu) != 0u);
+            float share = live ? exp(pm - best) : 1.0f;
+            w_s[s] = (pl * share) * inv;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float sum = 0.0f;
+    for (uint s = 0u; s < splits; s++) {
+        sum = fma(parts[at + (ulong)s * ILS_STRIDE + 2ul + (ulong)tid], w_s[s], sum);
+    }
+    float r = sum * 4.0f;
+    bool finite = ((as_uint(sum) & 0x7f800000u) != 0x7f800000u);
+    float out_v = finite ? clamp(r, -FLT_MAX, FLT_MAX) : r;
+#if ILM_OBF
+    ((global ushort *)out)[(ulong)list * ILS_WIDTH + (ulong)tid] = ils_bf(out_v);
+#else
+    ((global float *)out)[(ulong)list * ILS_WIDTH + (ulong)tid] = out_v;
+#endif
+}
+
+#endif
