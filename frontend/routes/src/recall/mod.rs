@@ -789,7 +789,13 @@ fn inject_recall(msg: &mut Message, query: &str, block: &str, split_at: Option<u
             *text = clean;
         }
     }
-    if let Some(at) = split_at {
+    // Each part was stripped alone, so query offsets drift.
+    let tail = split_at.map(|at| &query[at..]);
+    let texts = parts.iter().filter_map(|p| match p {
+        MessagePart::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    if let Some(at) = tail.and_then(|tail| texts.collect::<String>().rfind(tail)) {
         let mut seen = 0;
         for p in parts.iter_mut() {
             let MessagePart::Text { text } = p else {

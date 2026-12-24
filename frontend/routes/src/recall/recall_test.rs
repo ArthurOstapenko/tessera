@@ -220,6 +220,12 @@ fn chat_isolation() {
             assert!(excerpt_of(&joined).contains("OMEGA-7"));
         },
     );
+    // A stripped `<think>` part must not shift the split.
+    let texts = ["Why <think>?\n".into(), "Розділ.\n\n".repeat(200)];
+    let mut msg = Message::parts("user", texts.map(|text| MessagePart::Text { text }).into());
+    let query = strip_recall(&msg.joined_text().unwrap()).into_owned();
+    inject_recall(&mut msg, &query, "B", Some(find_split(&query, 2048)));
+    assert!(msg.joined_text().unwrap().contains(".\n\nB\n\nРозділ"));
 }
 
 #[test]
