@@ -63,6 +63,8 @@ struct Seat {
     running: usize,
     /// The first load has not happened.
     prime: bool,
+    /// Loaded, and has not stepped since.
+    fresh: bool,
     /// When it began to wait for its weights.
     since: f64,
     /// The step count when it last ran.
@@ -134,6 +136,7 @@ impl Table {
             busy: false,
             running: 0,
             prime: true,
+            fresh: false,
             since: now,
             ran: 0,
             last: now,
@@ -167,7 +170,9 @@ impl Table {
         if !to.wants() || to.priority < s.priority {
             return false;
         }
-        to.priority > s.priority || now - since >= self.rules.quantum * s.seconds
+        // Each load gets one step that admits answers.
+        let served = !s.fresh && now - since >= self.rules.quantum * s.seconds;
+        to.priority > s.priority || served
     }
 
     /// Sends models out while loaded sizes pass the budget.
@@ -337,7 +342,7 @@ impl Table {
         self.steps += 1;
         let s = &mut self.seats[at];
         (s.busy, s.running, s.bytes) = (busy, running, bytes);
-        (s.ran, s.last) = (self.steps, now);
+        (s.ran, s.last, s.fresh) = (self.steps, now, false);
     }
 
     /// The seat's weights loaded in `seconds`.
@@ -347,7 +352,7 @@ impl Table {
         }
         let s = &mut self.seats[at];
         (s.place, s.bytes, s.seconds) = (Place::In(now), bytes, seconds);
-        (s.prime, s.last, s.loads) = (false, now, s.loads + 1);
+        (s.prime, s.last, s.loads, s.fresh) = (false, now, s.loads + 1, true);
     }
 
     /// The seat dropped its weights.

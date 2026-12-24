@@ -77,7 +77,9 @@ fn busy_model_drains() {
     t.settle(42.0);
     assert_eq!(t.turn(a), Some(Turn::Leave));
     t.left(a, 42.0);
-    load(&mut t, b, 1.0, 42.0);
+    load(&mut t, b, 0.0, 42.0);
+    t.asked(a, 42.0);
+    step(&mut t, b, true, 1, 42.0);
 }
 
 #[test]
