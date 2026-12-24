@@ -35,7 +35,7 @@ pub(crate) const BLOCK: usize = 1 << 16;
 
 /// A file's first `len` bytes, mapped and shared.
 #[cfg_attr(not(unix), allow(dead_code))] // `over` builds one and needs Unix.
-pub(crate) struct Mapped {
+pub struct Mapped {
     base: *mut u8,
     len: usize,
     _file: File,
@@ -46,12 +46,12 @@ unsafe impl Send for Mapped {}
 
 impl Mapped {
     #[cfg(not(unix))]
-    pub(crate) fn over(_: File, _: usize) -> Result<Self, Error> {
+    pub fn over(_: File, _: usize) -> Result<Self, Error> {
         Err(Error::Io(std::io::ErrorKind::Unsupported.into()))
     }
 
     #[cfg(unix)]
-    pub(crate) fn over(file: File, len: usize) -> Result<Self, Error> {
+    pub fn over(file: File, len: usize) -> Result<Self, Error> {
         let (prot, fd) = (PROT_READ_WRITE, file.as_raw_fd());
         let base = unsafe { mmap(std::ptr::null_mut(), len, prot, MAP_SHARED, fd, 0) };
         if base as isize == -1 {
@@ -64,7 +64,8 @@ impl Mapped {
         })
     }
 
-    pub(crate) fn base(&self) -> *mut u8 {
+    /// Start of the shared mapping.
+    pub fn base(&self) -> *mut u8 {
         self.base
     }
 

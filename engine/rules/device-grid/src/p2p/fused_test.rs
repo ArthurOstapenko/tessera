@@ -227,3 +227,16 @@ fn p2p_bounds_before_use() {
         "P2P_BOUNDS used before its #define in the CUDA P2P source"
     );
 }
+
+#[test]
+fn ce_drains_every_hit() {
+    let mut drains = 0;
+    for (hit, expected) in [(true, 1), (true, 2), (false, 2), (true, 3)] {
+        let result = super::fused::finish_ce(hit, || {
+            drains += 1;
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), hit);
+        assert_eq!(drains, expected);
+    }
+}

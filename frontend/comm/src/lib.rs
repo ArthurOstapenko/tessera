@@ -136,7 +136,7 @@ pub fn p2p(
     let device = settings.device.unwrap_or(rank as usize);
     tessera_engine::select(device);
     let sums = p2p::open(settings.gpu(), met, knobs)?;
-    eprintln!("rank {rank}: sums over direct GPU P2P (device {device})");
+    eprintln!("rank {rank}: sums over GPU P2P (device {device})");
     Ok(sums)
 }
 

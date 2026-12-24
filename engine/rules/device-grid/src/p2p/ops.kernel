@@ -605,10 +605,14 @@ P2P_FN bool exchange_all(
     return true;
 }
 
+#ifndef P2P_SHM
+#define P2P_SHM false
+#endif
+
 P2P_FN void finish_chunk(
     P2P_GLOBAL const ulong* areas, P2P_GLOBAL uint* ci, P2P_GLOBAL ulong* seq_ptr,
     ulong seq, uint me, uint nr, bool is_last_chunk P2P_LAST_PARAM) {
-    if (P2P_LAST_CTA(ci + 1, false) && is_leader_thread()) {
+    if (P2P_LAST_CTA(ci + 1, P2P_SHM) && is_leader_thread()) {
         if (is_last_chunk) {
 #ifdef P2P_CPP
             prim::timing_end(timing_of(seq_ptr));

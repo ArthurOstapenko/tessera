@@ -276,6 +276,7 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     table: [u64; super::MAX_RANKS],
     (areas, p2p_seq): (u64, u64),
     (rank, ranks, collect_grid): (u32, u32, u32),
+    shm: bool,
 ) -> Result<Option<tessera_p2p_ce::P2pCe<D>>, Error> {
     let (ce_on, min_bytes, prefer_i8, ring_mode, ce_grid) = resolved.ce;
     if !ce_on {
@@ -297,34 +298,42 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             min_bytes,
             prefer_i8,
             ring_mode,
+            shm,
         },
     )
 }
 
-/// Drains pending `p2p_ce` WAR acks before SM-store reuse.
-pub(crate) fn drain_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    p2p: &mut P2p<D>,
-) -> Result<(), Error> {
-    if p2p.ce_dirty {
-        if let Some(ce) = &p2p.p2p_ce {
-            ce.drain_war(&p2p.ctx, p2p.fault.device_ptr(), p2p.timeout_ticks)?;
-        }
-        p2p.ce_dirty = false;
+/// Capture the WAR drain with its producer.
+pub(super) fn finish_ce(
+    hit: bool,
+    drain: impl FnOnce() -> Result<(), Error>,
+) -> Result<bool, Error> {
+    if hit {
+        drain()?;
     }
-    Ok(())
+    Ok(hit)
 }
 
-/// Runs a `p2p_ce` op under `Schedule::Auto` and marks dirty.
 fn try_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     p2p: &mut P2p<D>,
+    (op, bit): (&str, u64),
+    wire: DType,
+    elems: usize,
     run: impl FnOnce(&tessera_p2p_ce::P2pCe<D>, &D, u64, u64) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
-    let hit = match (&p2p.p2p_ce, p2p.schedule) {
-        (Some(ce), Schedule::Auto) => run(ce, &p2p.ctx, p2p.fault.device_ptr(), p2p.timeout_ticks)?,
-        _ => false,
+    let (Some(ce), Schedule::Auto) = (&p2p.p2p_ce, p2p.schedule) else {
+        return Ok(false);
     };
-    p2p.ce_dirty |= hit;
-    Ok(hit)
+    let fault = p2p.fault.device_ptr();
+    let hit = run(ce, &p2p.ctx, fault, p2p.timeout_ticks)?;
+    if hit && seen_once(&mut p2p.seen_paths, bit) {
+        eprintln!(
+            "rank {}: {op} p2p_ce (wire {}, elems {elems})",
+            p2p.rank,
+            ce.wire_name(wire)
+        );
+    }
+    finish_ce(hit, || ce.drain_war(&p2p.ctx, fault, p2p.timeout_ticks))
 }
 
 /// Dispatches `all_reduce` to `p2p_ce` when enabled.
@@ -335,7 +344,7 @@ pub(crate) fn ce_sum<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     wire: DType,
     bf16: bool,
 ) -> Result<bool, Error> {
-    try_ce(p2p, |ce, c, f, t| {
+    try_ce(p2p, ("all_reduce", 56), wire, elems, |ce, c, f, t| {
         ce.try_all_reduce(c, from, to, elems, wire, bf16, f, t)
     })
 }
@@ -349,7 +358,7 @@ pub(crate) fn ce_rs<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     bf16: bool,
 ) -> Result<bool, Error> {
     let s = (start as usize, len as usize, total as usize);
-    try_ce(p2p, |ce, c, f, t| {
+    try_ce(p2p, ("reduce_scatter", 57), wire, s.2, |ce, c, f, t| {
         ce.try_reduce_scatter(c, from, to, s, wire, bf16, f, t)
     })
 }
@@ -368,7 +377,7 @@ pub(crate) fn ce_gr<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         part as usize * p2p.ranks as usize,
     );
     Ok(limit == part
-        && try_ce(p2p, |ce, c, f, t| {
+        && try_ce(p2p, ("gather_rows", 58), wire, s.2, |ce, c, f, t| {
             ce.try_gather_rows(c, from, to, s, wire, bf16, f, t)
         })?)
 }

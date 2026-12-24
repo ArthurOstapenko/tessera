@@ -39,7 +39,7 @@ pub use link::{Blocking, Link, Put, Span, exchange_regions};
 pub use memory::Memory;
 pub use pin::{Pinned, Pinning};
 pub use shared::{Backed, HostPool, SharedPool};
-pub use shm::{Shm, ShmLink};
+pub use shm::{Mapped, Shm, ShmLink};
 pub use sockets::Sockets;
 pub use tessera_mem::{Reader, Writer};
 pub use verbs::Verbs;

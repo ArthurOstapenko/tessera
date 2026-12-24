@@ -82,15 +82,15 @@ TESSERA_FN float warp_amax(float v) {
     return v;
 }
 
-TESSERA_FN void store_i8_group(u64 dst_buf, u32 m, u32 wid, u32 lane, float4 v) {
+TESSERA_FN float4 store_i8_group(u64 dst_buf, u32 m, u32 wid, u32 lane, float4 v) {
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = warp_amax(amax);
-    float scale = amax * (1.0f / 127.0f);
+    u16 scale = prim::to_fp16(amax * (1.0f / 127.0f));
     float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    if (lane == 0u) {
-        reinterpret_cast<u16*>(dst_buf + m)[wid] = prim::to_fp16(scale);
-    }
-    reinterpret_cast<u32*>(dst_buf)[(wid << 5u) | lane] = pack_i8x4(v, inv);
+    u32 packed = pack_i8x4(v, inv);
+    if (lane == 0u) reinterpret_cast<u16*>(dst_buf + m)[wid] = scale;
+    reinterpret_cast<u32*>(dst_buf)[(wid << 5u) | lane] = packed;
+    return unpack_i8x4(packed, prim::from_fp16(scale));
 }
 
 TESSERA_FN float4 load_wire4(Wire w, u64 buf, u32 idx) {
@@ -157,23 +157,7 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u32 n_peers = MULTI ? nr : 1u;
-    if constexpr (W == Wire::I8) {
-        u32 wid = tid >> 5u, lane = tid & 31u;
-        u32 total_warps = m >> 7u, stride_warps = stride >> 5u;
-        for (u32 w = wid; w < total_warps; w += stride_warps) {
-            u32 idx = (w << 7u) | (lane << 2u);
-            float4 acc = load_io4(src, elem_off + idx, io_bf16);
-            for (u32 p = 0u; p < n_peers; p++) {
-                if (MULTI && p == me) continue;
-                u64 rb = MULTI ? (recv_base + u64(p) * slot_bytes) : recv_base;
-                float scale = prim::from_fp16(reinterpret_cast<const u16*>(rb + m)[w]);
-                u32 packed = reinterpret_cast<const u32*>(rb)[(w << 5u) | lane];
-                acc = prim::add4(acc, unpack_i8x4(packed, scale));
-            }
-            if (write_dst != 0u) store_io4(dst, dst_off + idx, acc, io_bf16);
-            if (write_send != 0u) store_i8_group(send_buf, m, w, lane, acc);
-        }
-    } else if constexpr (W == Wire::Fp8) {
+    if constexpr (W == Wire::Fp8) {
         u32 n_blks = m >> 4u;
         for (u32 b = tid; b < n_blks; b += stride) {
             u32 idx = b << 4u;
@@ -193,16 +177,17 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
                 s2 = prim::add4(s2, a2);
                 s3 = prim::add4(s3, a3);
             }
+            if (write_send != 0u) {
+                prim::Fp8Blk out_blk = prim::pack_fp8_blk(s0, s1, s2, s3);
+                reinterpret_cast<uint4*>(send_buf)[b] = out_blk.q;
+                reinterpret_cast<u16*>(send_buf + m)[b] = out_blk.s;
+                if (write_dst != 0u) prim::unpack_fp8_blk(out_blk, s0, s1, s2, s3);
+            }
             if (write_dst != 0u) {
                 store_io4(dst, dst_off + idx, s0, io_bf16);
                 store_io4(dst, dst_off + idx + 4u, s1, io_bf16);
                 store_io4(dst, dst_off + idx + 8u, s2, io_bf16);
                 store_io4(dst, dst_off + idx + 12u, s3, io_bf16);
-            }
-            if (write_send != 0u) {
-                prim::Fp8Blk out_blk = prim::pack_fp8_blk(s0, s1, s2, s3);
-                reinterpret_cast<uint4*>(send_buf)[b] = out_blk.q;
-                reinterpret_cast<u16*>(send_buf + m)[b] = out_blk.s;
             }
         }
     } else {
@@ -213,10 +198,28 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
             for (u32 p = 0u; p < n_peers; p++) {
                 if (MULTI && p == me) continue;
                 u64 rb = MULTI ? (recv_base + u64(p) * slot_bytes) : recv_base;
-                acc = prim::add4(acc, load_wire4(W, rb, idx));
+                if constexpr (W == Wire::I8) {
+                    float scale = prim::from_fp16(reinterpret_cast<const u16*>(rb + m)[i >> 5u]);
+                    u32 packed = reinterpret_cast<const u32*>(rb)[i];
+                    acc = prim::add4(acc, unpack_i8x4(packed, scale));
+                } else {
+                    acc = prim::add4(acc, load_wire4(W, rb, idx));
+                }
             }
-            if (write_dst != 0u) store_io4(dst, dst_off + idx, acc, io_bf16);
-            if (write_send != 0u) store_wire4(W, send_buf, idx, acc);
+            if constexpr (W == Wire::I8) {
+                if (write_send != 0u) acc = store_i8_group(send_buf, m, i >> 5u, i & 31u, acc);
+            } else if (write_send != 0u) {
+                store_wire4(W, send_buf, idx, acc);
+            }
+            if (write_dst != 0u) {
+                if (write_send != 0u && (W == Wire::F16 || (W == Wire::Bf16 && !io_bf16))) {
+                    auto round = [](float x) {
+                        return W == Wire::Bf16 ? prim::round_bf16(x) : prim::round_fp16(x);
+                    };
+                    acc = make_float4(round(acc.x), round(acc.y), round(acc.z), round(acc.w));
+                }
+                store_io4(dst, dst_off + idx, acc, io_bf16);
+            }
         }
     }
 }

@@ -42,12 +42,10 @@ fn p2p_layout_and_schedule() {
     );
     assert_eq!(p(CROSSOVER, 4, Schedule::Auto, CROSS), (2, LARGE_GRID));
     assert_eq!(p(CROSSOVER, 8, Schedule::Auto, CROSS), (2, LARGE_GRID));
-    assert_eq!(p(CROSSOVER, 3, Schedule::Auto, CROSS), (1, LARGE_GRID));
-    assert_eq!(p(CROSSOVER, 5, Schedule::Auto, CROSS), (1, LARGE_GRID));
-    assert_eq!(p(CROSSOVER, 6, Schedule::Auto, CROSS), (1, LARGE_GRID));
-    assert_eq!(p(64 << 10, 3, Schedule::Auto, CROSS), (3, LARGE_GRID));
-    assert_eq!(p(64 << 10, 5, Schedule::Auto, CROSS), (3, LARGE_GRID));
-    assert_eq!(p(64 << 10, 6, Schedule::Auto, CROSS), (3, LARGE_GRID));
+    for ranks in [3, 5, 6] {
+        assert_eq!(p(CROSSOVER, ranks, Schedule::Auto, CROSS), (1, LARGE_GRID));
+        assert_eq!(p(64 << 10, ranks, Schedule::Auto, CROSS), (3, LARGE_GRID));
+    }
     assert_eq!(p(CROSSOVER, 2, Schedule::Auto, CROSS), (0, LARGE_GRID));
     assert_eq!(p(1 << 20, 4, Schedule::Auto, CROSS), (3, LARGE_GRID));
     assert_eq!(p(1 << 20, 5, Schedule::Auto, CROSS), (3, LARGE_GRID));
