@@ -22,6 +22,7 @@ pub fn config(target: &Config, indexed: bool) -> Config {
     c.stack.steps = Steps::Plain;
     c.stack.taps.clear();
     c.dense_layers = 0;
+    c.looped = None;
     c.index = target
         .index
         .filter(|_| indexed)

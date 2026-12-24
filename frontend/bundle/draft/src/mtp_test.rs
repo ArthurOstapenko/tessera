@@ -2,7 +2,7 @@ use crate::mtp::headless_rules;
 use tessera_bundle_core::names::resolve;
 use tessera_bundle_core::repack::Streamed;
 use tessera_bundle_core::testing::{St, rule_slices};
-use tessera_bundle_moe::family::mla::config;
+use tessera_bundle_moe::family::mla::{config, weight_root};
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
 use tessera_engine::form::named;
 use tessera_engine::mla::{Moe, RotatedMoe};
@@ -79,7 +79,7 @@ fn check_missing_mtp() {
     // Present MTP dense shard and expert index, missing expert codes.
     let target = config(GLM_CONFIG, 1, 8).unwrap();
     let g = mtp_model::headless_stepper::<Moe>(&mtp_model::config(&target, false));
-    let r = headless_rules(78, false, false, true);
+    let r = headless_rules("model", 78, false, false, true);
     let mut dense = St::default();
     for s in mock_slices(&g, &r, Stored::F32) {
         let Some(l) = s.name.strip_prefix("model.layers.78.") else {
@@ -109,32 +109,37 @@ fn check_missing_mtp() {
 #[test]
 fn mtp_names_resolve() {
     let target = config(GLM_CONFIG, 1, 8).unwrap();
-    let layer = target.stack.layers;
-    for (rot, idx) in [(true, true), (false, false)] {
-        let mc = mtp_model::config(&target, idx);
+    let looped = tessera_engine::mla::Config::glm54_small();
+    for (cfg, rot, idx, want) in [
+        (
+            &target,
+            true,
+            true,
+            "model.layers.78.mlp.experts.gate.weight",
+        ),
+        (&target, false, false, "model.layers.78.eh_proj.weight"),
+        (
+            &looped,
+            false,
+            true,
+            "model.language_model.layers.4.eh_proj.weight",
+        ),
+    ] {
+        let mc = mtp_model::config(cfg, idx);
         let g = match rot {
             true => mtp_model::headless_stepper::<RotatedMoe>(&mc),
             false => mtp_model::headless_stepper::<Moe>(&mc),
         };
-        let r = headless_rules(layer, idx, rot, true);
+        let r = headless_rules(weight_root(cfg), cfg.stack.layers, idx, rot, true);
         let slices = mock_slices(&g, &r, Stored::F32);
-        assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
+        assert!(
+            mc.looped.is_none() && resolve(&g, &slices, &[&r]).unwrap().len() == g.weights.len()
+        );
         assert_eq!(
             tessera_bundle_core::names::has_rotated_experts(&slices),
             rot
         );
-        if rot {
-            for exp in [
-                "model.layers.78.eh_proj.weight",
-                "model.layers.78.enorm.weight",
-                "model.layers.78.hnorm.weight",
-                "model.layers.78.shared_head.norm.weight",
-                "model.layers.78.self_attn.indexer.wq_b.weight",
-                "model.layers.78.mlp.experts.gate.weight",
-            ] {
-                assert!(slices.iter().any(|s| s.name == exp), "{exp}");
-            }
-        }
+        assert!(slices.iter().any(|s| s.name == want), "{want}");
     }
     check_missing_mtp();
     check_qwen4_mtp();

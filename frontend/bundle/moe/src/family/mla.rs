@@ -368,18 +368,17 @@ const MLP: [(&str, &str); 3] = [
     ("down", "down_proj"),
 ];
 
-/// Adds attention, indexer and MLP norm rules for one layer.
-pub fn attn_rules(
-    layer: u64,
-    attn_prefix: &str,
-    mlp_norm: &str,
-    indexer_prefix: Option<&str>,
-    rules: &mut Vec<Rule>,
-) {
-    attn_rules_under("model", layer, attn_prefix, mlp_norm, indexer_prefix, rules);
+/// Weight-name root prefix for `c`.
+pub fn weight_root(c: &Config) -> &'static str {
+    if c.looped.is_some() {
+        "model.language_model"
+    } else {
+        "model"
+    }
 }
 
-fn attn_rules_under(
+/// Adds attention, indexer and MLP norm rules for one layer.
+pub fn attn_rules(
     root: &str,
     layer: u64,
     attn_prefix: &str,
@@ -403,11 +402,7 @@ fn attn_rules_under(
 }
 
 /// Adds routed and shared expert rules for one MoE layer.
-pub fn moe_rules(layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Rule>) {
-    moe_rules_under("model", layer, moe_prefix, rotated, rules);
-}
-
-fn moe_rules_under(root: &str, layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Rule>) {
+pub fn moe_rules(root: &str, layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Rule>) {
     let at = format!("{root}.layers.{layer}");
     rules.push((format!("{moe_prefix}.router"), format!("{at}.mlp.gate")));
     rules.push((
@@ -441,11 +436,7 @@ fn moe_rules_under(root: &str, layer: u64, moe_prefix: &str, rotated: bool, rule
 
 /// Each weight's HF slice. `rotated` names GLM's exlr8 experts.
 pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
-    let root = if c.looped.is_some() {
-        "model.language_model"
-    } else {
-        "model"
-    };
+    let root = weight_root(c);
     let mut rules: Vec<Rule> = Vec::new();
     rules.push(("embed".into(), format!("{root}.embed_tokens")));
     rules.push(("norm".into(), format!("{root}.norm")));
@@ -470,7 +461,7 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             indexers += 1;
             p
         });
-        attn_rules_under(
+        attn_rules(
             root,
             l,
             &format!("attn.{l}"),
@@ -486,7 +477,7 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             }
             continue;
         };
-        moe_rules_under(root, l, &format!("moe.{m}"), rotated, &mut rules);
+        moe_rules(root, l, &format!("moe.{m}"), rotated, &mut rules);
     }
     rules
 }

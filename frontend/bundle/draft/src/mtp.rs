@@ -29,12 +29,13 @@ pub struct Mtp {
 
 /// Weight-name rules for headless MLA MTP layer `layer`.
 pub(crate) fn headless_rules(
+    root: &str,
     layer: u64,
     indexed: bool,
     rotated: bool,
     has_embed: bool,
 ) -> Vec<Rule> {
-    let at = format!("model.layers.{layer}");
+    let at = format!("{root}.layers.{layer}");
     let mut out = Vec::new();
     push_rules(
         &mut out,
@@ -43,16 +44,17 @@ pub(crate) fn headless_rules(
         "enorm hnorm eh_proj norm=shared_head.norm",
     );
     if has_embed {
-        out.push(("embed".into(), "model.embed_tokens".into()));
+        out.push(("embed".into(), format!("{root}.embed_tokens")));
     }
     attn_rules(
+        root,
         layer,
         "attn",
         "mlp_norm",
         indexed.then_some("indexers.0"),
         &mut out,
     );
-    moe_rules(layer, "moe", rotated, &mut out);
+    moe_rules(root, layer, "moe", rotated, &mut out);
     out
 }
 
@@ -170,17 +172,18 @@ pub fn load(
     let cfg = mla::config(&json, shape[0], shape[1]).map_err(|e| {
         format!("--mtp requires an MLA, Ling, Mistral 5, Qwen3.5, or Qwen4 checkpoint: {e}")
     })?;
+    let root = mla::weight_root(&cfg);
     let layer = cfg.stack.layers;
     let off = offer_for(dir, manifest, overrides)?;
     let slices = off.slices();
-    let eh = format!("model.layers.{layer}.eh_proj.weight");
+    let eh = format!("{root}.layers.{layer}.eh_proj.weight");
     let label = format!("MTP layer {layer}");
     if !slices.iter().any(|s| s.name == eh) {
         return Err(missing_mtp(&label, dir, &eh));
     }
-    let idx_pre = format!("model.layers.{layer}.self_attn.indexer.");
+    let idx_pre = format!("{root}.layers.{layer}.self_attn.indexer.");
     let indexed = cfg.index.is_some() && slices.iter().any(|s| s.name.starts_with(&idx_pre));
-    let signs = format!("model.layers.{layer}.mlp.experts.signs_in");
+    let signs = format!("{root}.layers.{layer}.mlp.experts.signs_in");
     let rotated = slices.iter().any(|s| s.name == signs);
     let host_emb = !overrides.uses_device_embed()
         && mla::host_embed(dir, manifest, overrides.target_vocab(), user, &cfg)?.is_some();
@@ -191,7 +194,7 @@ pub fn load(
         (false, true) => mtp_model::headless_host_embed::<Moe>(&mc),
         (false, false) => mtp_model::headless_stepper::<Moe>(&mc),
     };
-    let mut rules = headless_rules(layer, indexed, rotated, !host_emb);
+    let mut rules = headless_rules(root, layer, indexed, rotated, !host_emb);
     rules.extend_from_slice(user);
     let hint = format!(
         "checkpoint lacks complete MTP layer {layer} weights. Drop --mtp to serve the target model alone."
