@@ -1,12 +1,30 @@
-//! Tree pattern matchers for `cuda_dspark_shortlist`.
+//! Shared DSpark Top-K shortlist Markov and branch scorer matchers.
 
-use crate::dflash_shortlist::{DS_THREADS, DSparkShortlist, Kind, ShortlistCfg};
-use crate::kit::{all_fixed, form_bf16};
+use crate::dflash_bridge::{all_fixed, form_bf16};
 use tessera_graph::{Act, DType, Op, Select, Stage, View};
 use tessera_lower::form::{plain, writable};
-use tessera_lower::{Compute, Draft, T, Term, Tree, sites};
+use tessera_lower::{Compute, T, Term, Tree, sites};
 
-const MAX_DIM: usize = (u32::MAX as usize) - DS_THREADS * 8;
+/// Fused DSpark shortlist kernel variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Walk,
+    Conf,
+    Branch,
+}
+
+/// Graph match output for a DSpark shortlist operation.
+#[derive(Clone, Debug)]
+pub struct Matched {
+    pub kind: Kind,
+    pub reads: Vec<T>,
+    pub out_len: usize,
+    pub dims: [usize; 6],
+    pub strides: [usize; 2],
+    pub flags: u16,
+    pub mult_bits: u32,
+    pub cap_bits: u32,
+}
 
 fn pack_u16(bits: &[bool]) -> u16 {
     bits.iter()
@@ -14,13 +32,31 @@ fn pack_u16(bits: &[bool]) -> u16 {
         .fold(0u16, |acc, (i, &b)| acc | (u16::from(b) << i))
 }
 
-fn bounds_ok(grid_x: usize, threads: usize, dims: &[usize]) -> bool {
-    grid_x > 0
-        && grid_x
-            .checked_mul(threads)
-            .and_then(|t| u32::try_from(t).ok())
-            .is_some()
-        && dims.iter().all(|&v| v <= MAX_DIM)
+pub fn flag_u16(flags: u16, bit: u8) -> bool {
+    (flags & (1u16 << bit)) != 0
+}
+
+pub fn flag_u16_bytes(flags: u16, bit: u8, elems: usize) -> f64 {
+    (if flag_u16(flags, bit) { 2 } else { 4 } * elems) as f64
+}
+
+/// Returns whether `at` can root a shortlist subgraph.
+pub fn is_shortlist_root(tree: &Tree, at: T) -> bool {
+    matches!(
+        tree.node(at).term,
+        Term::Op(Op::Cast(DType::U32))
+            | Term::Stage(Stage::Act(Act::Sigmoid) | Stage::Scale(_) | Stage::Add)
+    )
+}
+
+/// Matches any DSpark shortlist walk, confidence, or branch subgraph.
+pub fn match_shortlist(tree: &Tree, at: T, max_steps: usize) -> Option<Matched> {
+    match &tree.node(at).term {
+        Term::Op(Op::Cast(DType::U32)) => match_walk(tree, at, max_steps),
+        Term::Stage(Stage::Act(Act::Sigmoid)) => match_conf(tree, at),
+        Term::Stage(Stage::Scale(_) | Stage::Add) => match_branch(tree, at),
+        _ => None,
+    }
 }
 
 fn peel_reshapes(tree: &Tree, mut t: T) -> T {
@@ -171,9 +207,10 @@ fn collect_leaves(
     t: T,
     picks: usize,
     allow_bf16: bool,
+    max_steps: usize,
     out: &mut Vec<T>,
 ) -> Option<()> {
-    if out.len() > MAX_DIM {
+    if out.len() > max_steps {
         return None;
     }
     let cur = peel_reshapes(tree, t);
@@ -194,8 +231,8 @@ fn collect_leaves(
             {
                 return None;
             }
-            collect_leaves(tree, n.args[0], picks, allow_bf16, out)?;
-            collect_leaves(tree, n.args[1], picks, allow_bf16, out)?;
+            collect_leaves(tree, n.args[0], picks, allow_bf16, max_steps, out)?;
+            collect_leaves(tree, n.args[1], picks, allow_bf16, max_steps, out)?;
             Some(())
         }
         Term::Op(Op::Select(Select::Take)) => {
@@ -418,7 +455,7 @@ fn match_gumbel_add(tree: &Tree, t: T, picks: usize, steps: usize) -> Option<(T,
 }
 
 /// Matches the full sequential Top-K shortlist Markov walk at `ids`.
-pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Draft>> {
+fn match_walk(tree: &Tree, at: T, max_steps: usize) -> Option<Matched> {
     let n = tree.node(at);
     if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
         return None;
@@ -467,16 +504,20 @@ pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
         return None;
     }
     let mut leaves = Vec::new();
-    collect_leaves(tree, inner, picks, gumbel_in.is_some(), &mut leaves)?;
+    collect_leaves(
+        tree,
+        inner,
+        picks,
+        gumbel_in.is_some(),
+        max_steps,
+        &mut leaves,
+    )?;
     let steps = leaves.len();
-    if steps == 0 || steps > MAX_DIM {
+    if steps == 0 || steps > max_steps {
         return None;
     }
     let out_len = picks.checked_mul(steps)?;
     let s0 = parse_step(tree, leaves[0], 0, picks, steps, None)?;
-    if gumbel_in.is_some() && s0.k > 512 {
-        return None;
-    }
     let (blk, block_size) = s0.block_tokens?;
     for (i, &leaf) in leaves.iter().enumerate().skip(1) {
         let si = parse_step(tree, leaf, i, picks, steps, Some(leaves[i - 1]))?;
@@ -522,16 +563,16 @@ pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
     } else {
         (s0.w2, false, false)
     };
-    let mut inputs = vec![blk, s0.w1, w2_in, s0.base, s0.cands];
+    let mut reads = vec![blk, s0.w1, w2_in, s0.base, s0.cands];
     if let Some(g) = gumbel_in {
-        inputs.push(g);
+        reads.push(g);
     }
     let want_w2_elems = if fused_w2 {
         vocab.checked_mul(rank)?
     } else {
         out_len.checked_mul(s0.k)?.checked_mul(rank)?
     };
-    if inputs.iter().any(|&t| !all_fixed(tree, t))
+    if reads.iter().any(|&t| !all_fixed(tree, t))
         || tree.node(blk).form.name() != "u32"
         || tree.node(s0.cands).form.name() != "u32"
         || tree.elements(blk) != picks.checked_mul(block_size)?
@@ -557,27 +598,20 @@ pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
         fused_w2,
         gumbel_in.is_some(),
     ]);
-    let kernel = DSparkShortlist {
+    Some(Matched {
         kind: Kind::Walk,
+        reads,
+        out_len,
         dims: [picks, block_size, steps, s0.k, rank, vocab],
         strides: [0, 0],
         flags,
         mult_bits: s0.mult.to_bits(),
         cap_bits: s0.cap.unwrap_or(0.0).to_bits(),
-        cfg,
-    };
-    if !bounds_ok(
-        picks,
-        (cfg.warps as usize) * 32,
-        &[picks, block_size, steps, s0.k, rank, vocab, out_len],
-    ) {
-        return None;
-    }
-    Some(vec![Draft::new(kernel, inputs, out_len)])
+    })
 }
 
 /// Matches shortlist confidence head reading `w1` via `[anchor, ids]`.
-pub(crate) fn match_conf(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Draft>> {
+fn match_conf(tree: &Tree, at: T) -> Option<Matched> {
     let n = tree.node(at);
     if n.term != Term::Stage(Stage::Act(Act::Sigmoid)) || !all_fixed(tree, at) {
         return None;
@@ -677,8 +711,8 @@ pub(crate) fn match_conf(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
         let (blk, block_size) = match_anchor_tok(tree, prev_f, rows)?;
         (rows, 1, block_size, blk, blk)
     };
-    let inputs = [draft, proj, bias, w1, blk, ids];
-    if inputs.iter().any(|&t| !all_fixed(tree, t))
+    let reads = vec![draft, proj, bias, w1, blk, ids];
+    if reads.iter().any(|&t| !all_fixed(tree, t))
         || tree.elements(blk) != picks.checked_mul(block_size)?
     {
         return None;
@@ -697,25 +731,20 @@ pub(crate) fn match_conf(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
     let flags = pack_u16(&[
         draft_bf16, w1_bf16, proj_bf16, bias_bf16, out_bf16, dot_bf16, add_bf16, feat_bf16,
     ]);
-    let kernel = DSparkShortlist {
+    Some(Matched {
         kind: Kind::Conf,
+        reads,
+        out_len: rows,
         dims: [picks, block_size, steps, hidden, rank, vocab],
         strides: [0, 0],
         flags,
         mult_bits: 0,
         cap_bits: 0,
-        cfg,
-    };
-    bounds_ok(
-        rows,
-        DS_THREADS,
-        &[picks, block_size, steps, hidden, rank, in_dim, vocab, rows],
-    )
-    .then(|| vec![Draft::new(kernel, inputs, rows)])
+    })
 }
 
 /// Matches parent-conditioned shortlist branch scoring `base + w1[u] @ w2_s^T`.
-pub(crate) fn match_branch(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Draft>> {
+fn match_branch(tree: &Tree, at: T) -> Option<Matched> {
     if !all_fixed(tree, at) {
         return None;
     }
@@ -783,8 +812,8 @@ pub(crate) fn match_branch(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<
     } else {
         return None;
     };
-    let inputs = [parents, w1, w2_in, base_in];
-    if inputs.iter().any(|&t| !all_fixed(tree, t)) {
+    let reads = vec![parents, w1, w2_in, base_in];
+    if reads.iter().any(|&t| !all_fixed(tree, t)) {
         return None;
     }
     let w1_bf16 = form_bf16(plain(tree.node(w1).form))?;
@@ -801,19 +830,14 @@ pub(crate) fn match_branch(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<
         base_use_bf16 && !base_bf16,
     ]);
     let out_len = branches.checked_mul(k)?;
-    let kernel = DSparkShortlist {
+    Some(Matched {
         kind: Kind::Branch,
+        reads,
+        out_len,
         dims: [branches, k, rank, vocab, 0, 0],
         strides: [base_stride, w2_stride],
         flags,
         mult_bits: post.mult.to_bits(),
         cap_bits: post.cap.unwrap_or(0.0).to_bits(),
-        cfg,
-    };
-    bounds_ok(
-        branches,
-        (cfg.warps as usize) * 32,
-        &[branches, k, rank, vocab, base_stride, w2_stride, out_len],
-    )
-    .then(|| vec![Draft::new(kernel, inputs, out_len)])
+    })
 }

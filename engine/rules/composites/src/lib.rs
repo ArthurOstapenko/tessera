@@ -1,6 +1,8 @@
 //! Named composites: what a rule reads from one.
 
 pub mod dflash_bridge;
+pub mod dflash_markov;
+pub mod dflash_shortlist;
 
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, tap, value};
 use tessera_lower::form::Load;

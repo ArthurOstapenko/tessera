@@ -2,7 +2,8 @@
 
 mod matcher;
 
-pub use self::matcher::{match_bridge, match_join1};
+pub use self::matcher::match_bridge;
+pub(crate) use self::matcher::match_join1;
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Extent, Launch, Load, Shape, Step, T, Term, Tree, load_key};
@@ -96,20 +97,20 @@ pub fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
     (if flag_bf16(flags, bit) { 2 } else { 4 } * elems) as f64
 }
 
-pub fn pack_flags(bits: &[bool]) -> u8 {
+pub(crate) fn pack_flags(bits: &[bool]) -> u8 {
     bits.iter()
         .enumerate()
         .fold(0u8, |acc, (i, &b)| acc | (u8::from(b) << i))
 }
 
-pub fn all_fixed(tree: &Tree, t: T) -> bool {
+pub(crate) fn all_fixed(tree: &Tree, t: T) -> bool {
     tree.node(t)
         .extents
         .iter()
         .all(|e| matches!(e, Extent::Fixed(_)))
 }
 
-pub fn peel_reshapes(tree: &Tree, mut t: T) -> T {
+pub(crate) fn peel_reshapes(tree: &Tree, mut t: T) -> T {
     let want = tree.node(t).form.name();
     while !tree.root(t)
         && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_))))

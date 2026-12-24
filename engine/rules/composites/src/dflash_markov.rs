@@ -1,20 +1,134 @@
-//! Tree pattern matchers for `cuda_dspark_markov`.
+//! Shared DSpark Markov and confidence head graph matchers.
 
-use crate::dflash_markov::{DSparkMarkov, Kind, MAX_STEPS, MAX_WIDTH, MarkovCfg, base};
-use crate::kit::{all_fixed, flag_bf16, form_bf16, match_u32_leaves, pack_flags, peel_reshapes};
+use crate::dflash_bridge::{all_fixed, form_bf16, match_join1, pack_flags, peel_reshapes};
 use tessera_graph::{Act, DType, Op, Select, Stage, View};
 use tessera_lower::form::{plain, writable};
-use tessera_lower::{Compute, Draft, Extent, Read, T, Term, Tree, sites};
+use tessera_lower::{Compute, T, Term, Tree, sites};
 
-type StepAdd = (T, T, T, usize, usize, usize, u8);
+/// Fused DSpark Markov kernel variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Anchor,
+    Argmax,
+    ArgmaxPair,
+    Peaks,
+    Reduce,
+    ReducePair,
+    Winner,
+    Pack,
+    Conf,
+    StepPeaks,
+}
 
-fn bounds_ok(grid_x: usize, threads: usize, counts: &[usize]) -> bool {
-    grid_x > 0
-        && grid_x
-            .checked_mul(threads)
-            .and_then(|t| u32::try_from(t).ok())
-            .is_some()
-        && counts.iter().all(|&v| u32::try_from(v).is_ok())
+/// Matched `base + emb @ w2` fused step-add subgraph.
+#[derive(Clone, Copy, Debug)]
+pub struct StepAdd {
+    pub emb: T,
+    pub w2: T,
+    pub base_src: T,
+    pub rank: usize,
+    pub n_steps: usize,
+    pub step_idx: usize,
+    pub flags: u8,
+}
+
+/// Matched anchor embedding gather and slice subgraph.
+#[derive(Clone, Copy, Debug)]
+pub struct AnchorMatch {
+    pub table: T,
+    pub ids: T,
+    pub picks: usize,
+    pub block: usize,
+    pub rank: usize,
+    pub vocab: usize,
+    pub first: usize,
+    pub pb: usize,
+    pub out_len: usize,
+    pub flags: u8,
+}
+
+/// Matched `TopK(1)` or `[val, global_idx_f]` argmax subgraph.
+#[derive(Clone, Copy, Debug)]
+pub struct ArgmaxMatch {
+    pub x: T,
+    pub x_sole: bool,
+    pub rows: usize,
+    pub width: usize,
+    pub first: usize,
+    pub whole: usize,
+    pub out_len: usize,
+    pub flags: u8,
+    pub pair: bool,
+    pub step_add: Option<StepAdd>,
+}
+
+/// Matched post-`AllGather` global winner extraction subgraph.
+#[derive(Clone, Copy, Debug)]
+pub struct WinnerMatch {
+    pub gathered: T,
+    pub rows: usize,
+    pub ranks: usize,
+    pub pad_bits: usize,
+    pub flags: u8,
+}
+
+/// Matched `Cast(U32)` token packing subgraph.
+#[derive(Clone, Debug)]
+pub struct PackMatch {
+    pub leaves: Vec<T>,
+    pub picks: usize,
+    pub steps: usize,
+    pub out_len: usize,
+}
+
+/// Matched confidence head subgraph.
+#[derive(Clone, Debug)]
+pub struct ConfMatch {
+    pub reads: Vec<T>,
+    pub picks: usize,
+    pub steps: usize,
+    pub hidden: usize,
+    pub rank: usize,
+    pub rows: usize,
+    pub flags: u8,
+}
+
+/// Graph match output for a DSpark Markov operation.
+#[derive(Clone, Debug)]
+pub enum Matched {
+    Anchor(AnchorMatch),
+    Argmax(ArgmaxMatch),
+    Winner(WinnerMatch),
+    Pack(PackMatch),
+    Conf(ConfMatch),
+}
+
+/// Returns whether `at` can root a Markov subgraph.
+pub fn is_markov_root(tree: &Tree, at: T) -> bool {
+    matches!(
+        tree.node(at).term,
+        Term::Op(
+            Op::View(View::Slice { axis: 1, .. } | View::Concat)
+                | Op::Select(Select::TopK { .. })
+                | Op::Cast(DType::U32)
+        ) | Term::Stage(Stage::Act(Act::Sigmoid))
+    )
+}
+
+/// Matches any DSpark Markov or confidence head subgraph.
+pub fn match_markov(tree: &Tree, at: T, max_steps: usize) -> Option<Matched> {
+    match &tree.node(at).term {
+        Term::Op(Op::View(View::Slice { axis: 1, .. })) => {
+            match_anchor(tree, at).map(Matched::Anchor)
+        }
+        Term::Op(Op::View(View::Concat)) => match_argmax_pair(tree, at).map(Matched::Argmax),
+        Term::Op(Op::Select(Select::TopK { .. })) => match_argmax(tree, at).map(Matched::Argmax),
+        Term::Op(Op::Cast(DType::U32)) => match_winner(tree, at)
+            .map(Matched::Winner)
+            .or_else(|| match_pack(tree, at, max_steps).map(Matched::Pack)),
+        Term::Stage(Stage::Act(Act::Sigmoid)) => match_conf(tree, at, max_steps).map(Matched::Conf),
+        _ => None,
+    }
 }
 
 fn match_slice1(tree: &Tree, t: T, want_start: usize, want_len: usize) -> Option<T> {
@@ -34,7 +148,7 @@ fn match_slice1(tree: &Tree, t: T, want_start: usize, want_len: usize) -> Option
 }
 
 /// Matches `w1.gather(block_tokens).reshape([P, B, R]).slice(1, 0, 1)`.
-pub(crate) fn match_anchor(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Draft>> {
+fn match_anchor(tree: &Tree, at: T) -> Option<AnchorMatch> {
     let n = tree.node(at);
     let Term::Op(Op::View(View::Slice {
         axis: 1,
@@ -89,7 +203,7 @@ pub(crate) fn match_anchor(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
     }
     let pb = picks.checked_mul(block)?;
     let out_len = picks.checked_mul(rank)?;
-    if tree.elements(ids) != pb || rank > MAX_WIDTH {
+    if tree.elements(ids) != pb {
         return None;
     }
     let vocab = tree.node(table).shape[0];
@@ -99,24 +213,21 @@ pub(crate) fn match_anchor(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
         form_bf16(writable(n.form))?,
         form_bf16(tree.node(g_t).form)?,
     ]);
-    let k = DSparkMarkov {
-        kind: Kind::Anchor,
-        dims: [picks, block, rank, 0],
+    Some(AnchorMatch {
+        table,
+        ids,
+        picks,
+        block,
+        rank,
+        vocab,
         first,
-        whole: vocab,
-        n_reads: 2,
+        pb,
+        out_len,
         flags,
-        p_tile: 0,
-        tune,
-    };
-    bounds_ok(
-        k.grid_x(),
-        k.kind.threads(),
-        &[picks, block, rank, vocab, first, pb],
-    )
-    .then(|| vec![Draft::new(k, [table, ids], out_len)])
+    })
 }
 
+/// Matches `base + emb @ w2` for fused Markov step peaks.
 fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepAdd> {
     if picks == 0 || width < 512 {
         return None;
@@ -149,11 +260,7 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
             continue;
         }
         let rank = tree.node(w2).shape[1];
-        if rank == 0
-            || rank > 1024
-            || !rank.is_multiple_of(8)
-            || tree.node(emb).shape != [picks, rank]
-        {
+        if rank == 0 || !rank.is_multiple_of(8) || tree.node(emb).shape != [picks, rank] {
             continue;
         }
         let Some(emb_bf16) = form_bf16(tree.node(emb).form) else {
@@ -203,137 +310,18 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
         let Some(base_bf16) = form_bf16(tree.node(base_src).form) else {
             continue;
         };
-        let sflags = pack_flags(&[emb_bf16, base_bf16, dot_bf16, out_bf16]);
-        return Some((emb, w2, base_src, rank, n_steps, step_idx, sflags));
+        let flags = pack_flags(&[emb_bf16, base_bf16, dot_bf16, out_bf16]);
+        return Some(StepAdd {
+            emb,
+            w2,
+            base_src,
+            rank,
+            n_steps,
+            step_idx,
+            flags,
+        });
     }
     None
-}
-
-fn build_argmax(
-    tree: &Tree,
-    (x, x_sole): (T, bool),
-    (rows, width, first, whole): (usize, usize, usize, usize),
-    flags: u8,
-    pair: bool,
-    cfg: MarkovCfg,
-    tune: base::Tune,
-) -> Option<Vec<Draft>> {
-    if rows == 0 || width == 0 || width > MAX_WIDTH {
-        return None;
-    }
-    let out_len = if pair { rows.checked_mul(2)? } else { rows };
-    let reduce_kind = if pair { Kind::ReducePair } else { Kind::Reduce };
-    if cfg.step_fuse
-        && x_sole
-        && let Some((emb, w2, base_src, rank, n_steps, step_idx, sflags)) =
-            match_step_add(tree, x, rows, width)
-    {
-        let parts = width
-            .div_ceil(128)
-            .max(48)
-            .min(cfg.step_parts)
-            .clamp(1, width);
-        let scratch_len = rows.checked_mul(parts)?.checked_mul(2)?;
-        let sp = DSparkMarkov {
-            kind: Kind::StepPeaks,
-            dims: [rows, width, rank, parts],
-            first: step_idx,
-            whole: n_steps,
-            n_reads: 3,
-            flags: sflags,
-            p_tile: cfg.step_p_tile.clamp(1, 16) as u8,
-            tune,
-        };
-        let reduce = DSparkMarkov {
-            kind: reduce_kind,
-            dims: [rows, width, parts, 0],
-            first,
-            whole,
-            n_reads: 1,
-            flags,
-            p_tile: 0,
-            tune,
-        };
-        let ok = bounds_ok(
-            sp.grid_x(),
-            sp.kind.threads(),
-            &[rows, width, rank, parts, n_steps, step_idx, scratch_len],
-        ) && bounds_ok(
-            reduce.grid_x(),
-            reduce.kind.threads(),
-            &[rows, width, parts, first, whole],
-        );
-        if ok {
-            return Some(vec![
-                Draft::new(
-                    sp,
-                    [Read::Node(emb), Read::Node(w2), Read::Node(base_src)],
-                    scratch_len,
-                ),
-                Draft::new(reduce, [Read::Draft(0)], out_len),
-            ]);
-        }
-    }
-    if !(pair || flag_bf16(flags, 0)) {
-        return None;
-    }
-    if width <= cfg.single_max {
-        let kind = if pair { Kind::ArgmaxPair } else { Kind::Argmax };
-        let k = DSparkMarkov {
-            kind,
-            dims: [rows, width, 0, 0],
-            first,
-            whole,
-            n_reads: 1,
-            flags,
-            p_tile: 0,
-            tune,
-        };
-        return bounds_ok(k.grid_x(), k.kind.threads(), &[rows, width, first, whole])
-            .then(|| vec![Draft::new(k, [x], out_len)]);
-    }
-    let max_parts = if width.is_multiple_of(4) {
-        width / 4
-    } else {
-        width
-    };
-    let parts = cfg.peaks_parts.min(max_parts).max(1);
-    let scratch_len = rows.checked_mul(parts)?.checked_mul(2)?;
-    let peaks = DSparkMarkov {
-        kind: Kind::Peaks,
-        dims: [rows, width, parts, 0],
-        first: 0,
-        whole: 0,
-        n_reads: 1,
-        flags,
-        p_tile: 0,
-        tune,
-    };
-    let reduce = DSparkMarkov {
-        kind: reduce_kind,
-        dims: [rows, width, parts, 0],
-        first,
-        whole,
-        n_reads: 1,
-        flags,
-        p_tile: 0,
-        tune,
-    };
-    let ok = bounds_ok(
-        peaks.grid_x(),
-        peaks.kind.threads(),
-        &[rows, width, parts, first, whole, scratch_len],
-    ) && bounds_ok(
-        reduce.grid_x(),
-        reduce.kind.threads(),
-        &[rows, width, parts],
-    );
-    ok.then(|| {
-        vec![
-            Draft::new(peaks, [Read::Node(x)], scratch_len),
-            Draft::new(reduce, [Read::Draft(0)], out_len),
-        ]
-    })
 }
 
 /// Strips an out-of-range `-inf` pad around `Take(x, idx)`.
@@ -368,12 +356,7 @@ fn unpad_val(tree: &Tree, t: T, idx_f: T) -> (T, Option<(T, f32)>) {
 }
 
 /// Matches `shard_topk_from` pre-`AllGather` `[val, global_idx_f]` pair.
-pub(crate) fn match_argmax_pair(
-    tree: &Tree,
-    at: T,
-    cfg: MarkovCfg,
-    tune: base::Tune,
-) -> Option<Vec<Draft>> {
+fn match_argmax_pair(tree: &Tree, at: T) -> Option<ArgmaxMatch> {
     let n = tree.node(at);
     if n.term != Term::Op(Op::View(View::Concat))
         || n.args.len() != 2
@@ -440,35 +423,39 @@ pub(crate) fn match_argmax_pair(
     };
     if tx != x
         || trows != rows
+        || rows == 0
+        || width == 0
         || tree.row_share(x).0 != first
         || bias.is_some_and(|b| b != -((whole.saturating_sub(1)) as f32))
     {
         return None;
     }
+    let out_len = rows.checked_mul(2)?;
     let x_users = tree.users(x);
     let x_sole = !tree.outputs.iter().any(|(o, _)| *o == x)
         && x_users.len() == 2
         && x_users.contains(&v_t)
         && x_users.contains(&idx_t);
     let flags = pack_flags(&[form_bf16(tree.node(x).form)?, out_bf16]);
-    build_argmax(
-        tree,
-        (x, x_sole),
-        (rows, width, first, whole),
+    let step_add = x_sole
+        .then(|| match_step_add(tree, x, rows, width))
+        .flatten();
+    Some(ArgmaxMatch {
+        x,
+        x_sole,
+        rows,
+        width,
+        first,
+        whole,
+        out_len,
         flags,
-        true,
-        cfg,
-        tune,
-    )
+        pair: true,
+        step_add,
+    })
 }
 
 /// Matches BF16 `TopK(1)` or Markov `base + emb @ w2` argmax.
-pub(crate) fn match_argmax(
-    tree: &Tree,
-    at: T,
-    cfg: MarkovCfg,
-    tune: base::Tune,
-) -> Option<Vec<Draft>> {
+fn match_argmax(tree: &Tree, at: T) -> Option<ArgmaxMatch> {
     if !all_fixed(tree, at) {
         return None;
     }
@@ -483,23 +470,29 @@ pub(crate) fn match_argmax(
     else {
         return None;
     };
-    if width <= 512 || !all_fixed(tree, x) {
+    if rows == 0 || width <= 512 || !all_fixed(tree, x) {
         return None;
     }
     let x_bf16 = form_bf16(tree.node(x).form)?;
     let x_sole = !tree.outputs.iter().any(|(o, _)| *o == x) && tree.users(x) == [at];
-    if !x_bf16 && !(cfg.step_fuse && x_sole && match_step_add(tree, x, rows, width).is_some()) {
+    let step_add = x_sole
+        .then(|| match_step_add(tree, x, rows, width))
+        .flatten();
+    if !x_bf16 && step_add.is_none() {
         return None;
     }
-    build_argmax(
-        tree,
-        (x, x_sole),
-        (rows, width, first, whole),
-        u8::from(x_bf16),
-        false,
-        cfg,
-        tune,
-    )
+    Some(ArgmaxMatch {
+        x,
+        x_sole,
+        rows,
+        width,
+        first,
+        whole,
+        out_len: rows,
+        flags: u8::from(x_bf16),
+        pair: false,
+        step_add,
+    })
 }
 
 type WinnerPad = (f32, bool, bool);
@@ -575,7 +568,7 @@ fn peel_inner_reshapes(tree: &Tree, mut t: T, skip_first: bool) -> Option<T> {
 }
 
 /// Matches `shard_topk_from` post-`AllGather` global winner extraction.
-pub(crate) fn match_winner(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Draft>> {
+fn match_winner(tree: &Tree, at: T) -> Option<WinnerMatch> {
     let n = tree.node(at);
     if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
         return None;
@@ -643,22 +636,24 @@ pub(crate) fn match_winner(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
         Some((id, pb, fb)) => (id.to_bits() as usize, true, pb, fb),
         None => (0, false, false, false),
     };
-    let k = DSparkMarkov {
-        kind: Kind::Winner,
-        dims: [rows, ranks, 0, 0],
-        first: 0,
-        whole: pad_bits,
-        n_reads: 1,
-        flags: pack_flags(&[val_bf16, has_pad, pad_bf16, first_bf16]),
-        p_tile: 0,
-        tune,
-    };
-    bounds_ok(k.grid_x(), k.kind.threads(), &[rows, ranks])
-        .then(|| vec![Draft::new(k, [gathered], rows)])
+    let flags = pack_flags(&[val_bf16, has_pad, pad_bf16, first_bf16]);
+    Some(WinnerMatch {
+        gathered,
+        rows,
+        ranks,
+        pad_bits,
+        flags,
+    })
 }
 
-fn collect_u32_leaves(tree: &Tree, t: T, picks: usize, out: &mut Vec<T>) -> Option<()> {
-    if out.len() > MAX_STEPS || tree.root(t) {
+fn collect_u32_leaves(
+    tree: &Tree,
+    t: T,
+    picks: usize,
+    max_steps: usize,
+    out: &mut Vec<T>,
+) -> Option<()> {
+    if out.len() > max_steps || tree.root(t) {
         return None;
     }
     let cur = peel_reshapes(tree, t);
@@ -677,8 +672,8 @@ fn collect_u32_leaves(tree: &Tree, t: T, picks: usize, out: &mut Vec<T>) -> Opti
             {
                 return None;
             }
-            collect_u32_leaves(tree, n.args[0], picks, out)?;
-            collect_u32_leaves(tree, n.args[1], picks, out)?;
+            collect_u32_leaves(tree, n.args[0], picks, max_steps, out)?;
+            collect_u32_leaves(tree, n.args[1], picks, max_steps, out)?;
             Some(())
         }
         Term::Op(Op::Cast(DType::F32)) => {
@@ -697,29 +692,36 @@ fn collect_u32_leaves(tree: &Tree, t: T, picks: usize, out: &mut Vec<T>) -> Opti
 }
 
 /// Matches `Cast(U32)(Concat(...Cast(F32, tok_i)...))` packing.
-pub(crate) fn match_pack(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Draft>> {
-    let (picks, out_len, leaves) = match_u32_leaves(
-        tree,
-        at,
-        2,
-        MAX_STEPS,
-        true,
-        peel_reshapes,
-        collect_u32_leaves,
-    )?;
-    let steps = leaves.len();
-    let k = DSparkMarkov {
-        kind: Kind::Pack,
-        dims: [picks, steps, 0, 0],
-        first: 0,
-        whole: 0,
-        n_reads: steps as u8,
-        flags: 0,
-        p_tile: 0,
-        tune,
+fn match_pack(tree: &Tree, at: T, max_steps: usize) -> Option<PackMatch> {
+    let n = tree.node(at);
+    if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
+        return None;
+    }
+    let inner = peel_reshapes(tree, n.args[0]);
+    if tree.root(inner) || tree.node(inner).term != Term::Op(Op::View(View::Concat)) {
+        return None;
+    }
+    let picks = match tree.node(inner).shape.as_slice() {
+        [p, _] => *p,
+        [_] => 1,
+        _ => return None,
     };
-    bounds_ok(k.grid_x(), k.kind.threads(), &[picks, steps, out_len])
-        .then(|| vec![Draft::new(k, leaves, out_len)])
+    if picks == 0 {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    collect_u32_leaves(tree, inner, picks, max_steps, &mut leaves)?;
+    let steps = leaves.len();
+    let out_len = picks.checked_mul(steps)?;
+    if !(2..=max_steps).contains(&steps) || tree.elements(at) != out_len {
+        return None;
+    }
+    Some(PackMatch {
+        leaves,
+        picks,
+        steps,
+        out_len,
+    })
 }
 
 fn collect_emb_leaves(
@@ -727,16 +729,17 @@ fn collect_emb_leaves(
     t: T,
     picks: usize,
     rank: usize,
+    max_steps: usize,
     out: &mut Vec<T>,
 ) -> Option<()> {
-    if out.len() > MAX_STEPS {
+    if out.len() > max_steps {
         return None;
     }
     if !tree.root(t)
-        && let Some((a, b, _, _, _)) = crate::dflash_bridge::match_join1(tree, t)
+        && let Some((a, b, _, _, _)) = match_join1(tree, t)
     {
-        collect_emb_leaves(tree, a, picks, rank, out)?;
-        collect_emb_leaves(tree, b, picks, rank, out)?;
+        collect_emb_leaves(tree, a, picks, rank, max_steps, out)?;
+        collect_emb_leaves(tree, b, picks, rank, max_steps, out)?;
         return Some(());
     }
     let leaf = peel_reshapes(tree, t);
@@ -748,7 +751,7 @@ fn collect_emb_leaves(
 }
 
 /// Matches confidence head with or without concatenated Markov embeddings.
-pub(crate) fn match_conf(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Draft>> {
+fn match_conf(tree: &Tree, at: T, max_steps: usize) -> Option<ConfMatch> {
     let n = tree.node(at);
     if n.term != Term::Stage(Stage::Act(Act::Sigmoid)) || !all_fixed(tree, at) {
         return None;
@@ -827,9 +830,9 @@ pub(crate) fn match_conf(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Dra
             _ => return None,
         };
         let mut embs = Vec::new();
-        collect_emb_leaves(tree, st_inner, picks, rank, &mut embs)?;
+        collect_emb_leaves(tree, st_inner, picks, rank, max_steps, &mut embs)?;
         let steps = embs.len();
-        if !(1..=MAX_STEPS).contains(&steps) || picks.checked_mul(steps) != Some(rows) {
+        if !(1..=max_steps).contains(&steps) || picks.checked_mul(steps) != Some(rows) {
             return None;
         }
         let ef = form_bf16(tree.node(embs[0]).form)?;
@@ -857,9 +860,6 @@ pub(crate) fn match_conf(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Dra
         }
         (feat_t, false, rows, 1, hidden, 0, vec![feat_t, proj, bias])
     };
-    if hidden > MAX_WIDTH || rank > MAX_WIDTH {
-        return None;
-    }
     let draft_bf16 = form_bf16(tree.node(draft).form)?;
     let feat_bf16 = form_bf16(tree.node(feat_t).form)?;
     if proj_bf16 && !feat_bf16 && (!draft_bf16 || (rank > 0 && !emb_bf16)) {
@@ -868,26 +868,16 @@ pub(crate) fn match_conf(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Dra
     let flags = pack_flags(&[
         draft_bf16, emb_bf16, proj_bf16, bias_bf16, out_bf16, dot_bf16, add_bf16, feat_bf16,
     ]);
-    let n_reads = reads.len();
-    let k = DSparkMarkov {
-        kind: Kind::Conf,
-        dims: [picks, steps, hidden, rank],
-        first: 0,
-        whole: 0,
-        n_reads: n_reads as u8,
+    if !reads.iter().all(|&r| all_fixed(tree, r)) {
+        return None;
+    }
+    Some(ConfMatch {
+        reads,
+        picks,
+        steps,
+        hidden,
+        rank,
+        rows,
         flags,
-        p_tile: 0,
-        tune,
-    };
-    let ok = reads.iter().all(|&r| {
-        tree.node(r)
-            .extents
-            .iter()
-            .all(|e| matches!(e, Extent::Fixed(_)))
-    }) && bounds_ok(
-        k.grid_x(),
-        k.kind.threads(),
-        &[picks, steps, hidden, rank, rows],
-    );
-    ok.then(|| vec![Draft::new(k, reads, rows)])
+    })
 }

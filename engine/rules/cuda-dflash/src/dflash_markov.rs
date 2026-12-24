@@ -1,24 +1,26 @@
 //! Fused CUDA DSpark Markov and confidence head rules.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
-use crate::markov_match::{
-    match_anchor, match_argmax, match_argmax_pair, match_conf, match_pack, match_winner,
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, grid_bounds_ok, plan_target};
+use tessera_composites::dflash_markov::{
+    AnchorMatch, ArgmaxMatch, ConfMatch, Kind, Matched, PackMatch, WinnerMatch, is_markov_root,
+    match_markov,
 };
-use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
+use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Step, T, Tree, load_key,
 };
 
 pub const MARKOV_RULE: &str = "cuda_dspark_markov";
 
-pub(crate) const DM_THREADS: usize = 128;
-pub(crate) const DM_WARPS: usize = DM_THREADS / 32;
-pub(crate) const ANCHOR_THREADS: usize = DM_THREADS;
-pub(crate) const PACK_THREADS: usize = DM_THREADS;
-pub(crate) const WINNER_THREADS: usize = DM_THREADS;
-pub(crate) const MAX_STEPS: usize = 16;
-pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - DM_THREADS * 4;
+const DM_THREADS: usize = 128;
+const DM_WARPS: usize = DM_THREADS / 32;
+const ANCHOR_THREADS: usize = DM_THREADS;
+const PACK_THREADS: usize = DM_THREADS;
+const WINNER_THREADS: usize = DM_THREADS;
+const MAX_STEPS: usize = 16;
+const MAX_STEP_RANK: usize = 1024;
+const MAX_WIDTH: usize = (u32::MAX as usize) - DM_THREADS * 4;
 
 pub const MARKOV_ENTRIES: [&str; 10] = [
     "cuda_dspark_anchor",
@@ -70,57 +72,17 @@ tessera_lower::kernel_module! {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct MarkovCfg {
-    pub single_max: usize,
-    pub peaks_parts: usize,
-    pub step_parts: usize,
-    pub step_p_tile: usize,
-    pub step_fuse: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Kind {
-    Anchor,
-    Argmax,
-    ArgmaxPair,
-    Peaks,
-    Reduce,
-    ReducePair,
-    Winner,
-    Pack,
-    Conf,
-    StepPeaks,
-}
-
-impl Kind {
-    pub(crate) fn entry(self) -> &'static str {
-        MARKOV_ENTRIES[self as usize]
-    }
-
-    pub(crate) fn threads(self) -> usize {
-        match self {
-            Self::Anchor => ANCHOR_THREADS,
-            Self::Pack => PACK_THREADS,
-            Self::Winner => WINNER_THREADS,
-            _ => DM_THREADS,
-        }
-    }
-
-    pub(crate) fn smem_bytes(self) -> usize {
-        match self {
-            Self::Argmax | Self::ArgmaxPair | Self::Peaks | Self::Reduce | Self::ReducePair => {
-                DM_WARPS * 8
-            }
-            Self::Conf => DM_WARPS * 4,
-            Self::StepPeaks => DM_WARPS * 16 * 8,
-            _ => 0,
-        }
-    }
+struct MarkovCfg {
+    single_max: usize,
+    peaks_parts: usize,
+    step_parts: usize,
+    step_p_tile: usize,
+    step_fuse: bool,
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.kind.entry(),
+    name = self.entry(),
     sizes = [self.dims[0], self.dims[1], self.dims[2], self.dims[3]],
     work = self.work_elems(),
     guess = GUESS * 0.1,
@@ -128,7 +90,7 @@ impl Kind {
     accepts = dm_accepts,
     emits = dm_emits,
     needs = dm_needs(self),
-    source = PORT.source(self.tune, self.kind.entry()),
+    source = PORT.source(self.tune, self.entry()),
     launches = dm_launches,
     load = dm_load,
     load_key = load_key((
@@ -142,18 +104,42 @@ impl Kind {
         self.tune,
     )),
 )]
-pub(crate) struct DSparkMarkov {
-    pub kind: Kind,
-    pub dims: [usize; 4],
-    pub first: usize,
-    pub whole: usize,
-    pub n_reads: u8,
-    pub flags: u8,
-    pub p_tile: u8,
-    pub tune: base::Tune,
+struct DSparkMarkov {
+    kind: Kind,
+    dims: [usize; 4],
+    first: usize,
+    whole: usize,
+    n_reads: u8,
+    flags: u8,
+    p_tile: u8,
+    tune: base::Tune,
 }
 
 impl DSparkMarkov {
+    fn entry(&self) -> &'static str {
+        MARKOV_ENTRIES[self.kind as usize]
+    }
+
+    fn threads(&self) -> usize {
+        match self.kind {
+            Kind::Anchor => ANCHOR_THREADS,
+            Kind::Pack => PACK_THREADS,
+            Kind::Winner => WINNER_THREADS,
+            _ => DM_THREADS,
+        }
+    }
+
+    fn smem_bytes(&self) -> usize {
+        match self.kind {
+            Kind::Argmax | Kind::ArgmaxPair | Kind::Peaks | Kind::Reduce | Kind::ReducePair => {
+                DM_WARPS * 8
+            }
+            Kind::Conf => DM_WARPS * 4,
+            Kind::StepPeaks => DM_WARPS * 16 * 8,
+            _ => 0,
+        }
+    }
+
     fn step_p_tile(&self) -> usize {
         usize::from(self.p_tile.max(1)).min(self.dims[0].max(1))
     }
@@ -193,7 +179,7 @@ impl DSparkMarkov {
         }
     }
 
-    pub(crate) fn grid_x(&self) -> usize {
+    fn grid_x(&self) -> usize {
         let [d0, d1, d2, d3] = self.dims;
         match self.kind {
             Kind::Anchor => (d0 * (d2 / 4)).div_ceil(ANCHOR_THREADS),
@@ -210,7 +196,7 @@ impl DSparkMarkov {
 fn dm_needs(k: &DSparkMarkov) -> Needs {
     Needs {
         dynamic_shared: k.step_dyn_smem(),
-        ..PORT.module.needs(k.kind.smem_bytes(), k.kind.threads())
+        ..PORT.module.needs(k.smem_bytes(), k.threads())
     }
 }
 
@@ -349,7 +335,7 @@ fn dm_launches(k: &DSparkMarkov, step: &Step) -> Vec<Launch> {
     }
     vec![Launch {
         args,
-        shape: Shape::grid((k.grid_x(), 1), k.kind.threads()),
+        shape: Shape::grid((k.grid_x(), 1), k.threads()),
     }]
 }
 
@@ -423,11 +409,11 @@ fn dm_load(k: &DSparkMarkov, _: usize) -> Option<Load> {
     } else {
         Ops::default()
     };
-    let th = k.kind.threads();
+    let th = k.threads();
     Some(Load {
         threads: k.grid_x() * th,
         group: th,
-        group_bytes: k.kind.smem_bytes() as f64,
+        group_bytes: k.smem_bytes() as f64,
         trips,
         trip,
         reads,
@@ -440,19 +426,228 @@ fn dm_load(k: &DSparkMarkov, _: usize) -> Option<Load> {
     })
 }
 
+fn bounds_ok(grid_x: usize, threads: usize, counts: &[usize]) -> bool {
+    grid_bounds_ok(grid_x, threads, counts, u32::MAX as usize)
+}
+
+fn build_anchor(m: AnchorMatch, tune: base::Tune) -> Option<Vec<Draft>> {
+    if m.rank > MAX_WIDTH {
+        return None;
+    }
+    let k = DSparkMarkov {
+        kind: Kind::Anchor,
+        dims: [m.picks, m.block, m.rank, 0],
+        first: m.first,
+        whole: m.vocab,
+        n_reads: 2,
+        flags: m.flags,
+        p_tile: 0,
+        tune,
+    };
+    bounds_ok(
+        k.grid_x(),
+        k.threads(),
+        &[m.picks, m.block, m.rank, m.vocab, m.first, m.pb],
+    )
+    .then(|| vec![Draft::new(k, [m.table, m.ids], m.out_len)])
+}
+
+fn build_argmax(m: ArgmaxMatch, cfg: MarkovCfg, tune: base::Tune) -> Option<Vec<Draft>> {
+    if m.rows == 0 || m.width == 0 || m.width > MAX_WIDTH {
+        return None;
+    }
+    let reduce_kind = if m.pair {
+        Kind::ReducePair
+    } else {
+        Kind::Reduce
+    };
+    if cfg.step_fuse
+        && let Some(sa) = m.step_add
+        && sa.rank <= MAX_STEP_RANK
+    {
+        let parts = m
+            .width
+            .div_ceil(128)
+            .max(48)
+            .min(cfg.step_parts)
+            .clamp(1, m.width);
+        let scratch_len = m.rows.checked_mul(parts)?.checked_mul(2)?;
+        let sp = DSparkMarkov {
+            kind: Kind::StepPeaks,
+            dims: [m.rows, m.width, sa.rank, parts],
+            first: sa.step_idx,
+            whole: sa.n_steps,
+            n_reads: 3,
+            flags: sa.flags,
+            p_tile: cfg.step_p_tile.clamp(1, 16) as u8,
+            tune,
+        };
+        let reduce = DSparkMarkov {
+            kind: reduce_kind,
+            dims: [m.rows, m.width, parts, 0],
+            first: m.first,
+            whole: m.whole,
+            n_reads: 1,
+            flags: m.flags,
+            p_tile: 0,
+            tune,
+        };
+        let ok = bounds_ok(
+            sp.grid_x(),
+            sp.threads(),
+            &[
+                m.rows,
+                m.width,
+                sa.rank,
+                parts,
+                sa.n_steps,
+                sa.step_idx,
+                scratch_len,
+            ],
+        ) && bounds_ok(
+            reduce.grid_x(),
+            reduce.threads(),
+            &[m.rows, m.width, parts, m.first, m.whole],
+        );
+        if ok {
+            return Some(vec![
+                Draft::new(
+                    sp,
+                    [
+                        Read::Node(sa.emb),
+                        Read::Node(sa.w2),
+                        Read::Node(sa.base_src),
+                    ],
+                    scratch_len,
+                ),
+                Draft::new(reduce, [Read::Draft(0)], m.out_len),
+            ]);
+        }
+    }
+    if !(m.pair || flag_bf16(m.flags, 0)) {
+        return None;
+    }
+    if m.width <= cfg.single_max {
+        let kind = if m.pair {
+            Kind::ArgmaxPair
+        } else {
+            Kind::Argmax
+        };
+        let k = DSparkMarkov {
+            kind,
+            dims: [m.rows, m.width, 0, 0],
+            first: m.first,
+            whole: m.whole,
+            n_reads: 1,
+            flags: m.flags,
+            p_tile: 0,
+            tune,
+        };
+        return bounds_ok(
+            k.grid_x(),
+            k.threads(),
+            &[m.rows, m.width, m.first, m.whole],
+        )
+        .then(|| vec![Draft::new(k, [m.x], m.out_len)]);
+    }
+    let max_parts = if m.width.is_multiple_of(4) {
+        m.width / 4
+    } else {
+        m.width
+    };
+    let parts = cfg.peaks_parts.min(max_parts).max(1);
+    let scratch_len = m.rows.checked_mul(parts)?.checked_mul(2)?;
+    let peaks = DSparkMarkov {
+        kind: Kind::Peaks,
+        dims: [m.rows, m.width, parts, 0],
+        first: 0,
+        whole: 0,
+        n_reads: 1,
+        flags: m.flags,
+        p_tile: 0,
+        tune,
+    };
+    let reduce = DSparkMarkov {
+        kind: reduce_kind,
+        dims: [m.rows, m.width, parts, 0],
+        first: m.first,
+        whole: m.whole,
+        n_reads: 1,
+        flags: m.flags,
+        p_tile: 0,
+        tune,
+    };
+    let ok = bounds_ok(
+        peaks.grid_x(),
+        peaks.threads(),
+        &[m.rows, m.width, parts, m.first, m.whole, scratch_len],
+    ) && bounds_ok(reduce.grid_x(), reduce.threads(), &[m.rows, m.width, parts]);
+    ok.then(|| {
+        vec![
+            Draft::new(peaks, [Read::Node(m.x)], scratch_len),
+            Draft::new(reduce, [Read::Draft(0)], m.out_len),
+        ]
+    })
+}
+
+fn build_winner(m: WinnerMatch, tune: base::Tune) -> Option<Vec<Draft>> {
+    let k = DSparkMarkov {
+        kind: Kind::Winner,
+        dims: [m.rows, m.ranks, 0, 0],
+        first: 0,
+        whole: m.pad_bits,
+        n_reads: 1,
+        flags: m.flags,
+        p_tile: 0,
+        tune,
+    };
+    bounds_ok(k.grid_x(), k.threads(), &[m.rows, m.ranks])
+        .then(|| vec![Draft::new(k, [m.gathered], m.rows)])
+}
+
+fn build_pack(m: PackMatch, tune: base::Tune) -> Option<Vec<Draft>> {
+    let k = DSparkMarkov {
+        kind: Kind::Pack,
+        dims: [m.picks, m.steps, 0, 0],
+        first: 0,
+        whole: 0,
+        n_reads: m.steps as u8,
+        flags: 0,
+        p_tile: 0,
+        tune,
+    };
+    bounds_ok(k.grid_x(), k.threads(), &[m.picks, m.steps, m.out_len])
+        .then(|| vec![Draft::new(k, m.leaves, m.out_len)])
+}
+
+fn build_conf(m: ConfMatch, tune: base::Tune) -> Option<Vec<Draft>> {
+    if m.hidden > MAX_WIDTH || m.rank > MAX_WIDTH {
+        return None;
+    }
+    let k = DSparkMarkov {
+        kind: Kind::Conf,
+        dims: [m.picks, m.steps, m.hidden, m.rank],
+        first: 0,
+        whole: 0,
+        n_reads: m.reads.len() as u8,
+        flags: m.flags,
+        p_tile: 0,
+        tune,
+    };
+    bounds_ok(
+        k.grid_x(),
+        k.threads(),
+        &[m.picks, m.steps, m.hidden, m.rank, m.rows],
+    )
+    .then(|| vec![Draft::new(k, m.reads, m.rows)])
+}
+
 fn check_markov(
     tree: &Tree,
     at: T,
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
-    if !matches!(
-        tree.node(at).term,
-        Term::Op(
-            Op::View(View::Slice { axis: 1, .. } | View::Concat)
-                | Op::Select(Select::TopK { .. })
-                | Op::Cast(DType::U32)
-        ) | Term::Stage(Stage::Act(Act::Sigmoid))
-    ) {
+    if !is_markov_root(tree, at) {
         return None;
     }
     let rows_hint = tree.node(at).shape.first().copied().unwrap_or(1).max(1);
@@ -469,11 +664,12 @@ fn check_markov(
         step_fuse: mt.step_fuse() != 0,
     };
     let tune = port.tune(&tree.knobs, &target);
-    let drafts = match_anchor(tree, at, tune)
-        .or_else(|| match_argmax_pair(tree, at, cfg, tune))
-        .or_else(|| match_argmax(tree, at, cfg, tune))
-        .or_else(|| match_winner(tree, at, tune))
-        .or_else(|| match_pack(tree, at, tune))
-        .or_else(|| match_conf(tree, at, tune))?;
+    let drafts = match match_markov(tree, at, MAX_STEPS)? {
+        Matched::Anchor(m) => build_anchor(m, tune),
+        Matched::Argmax(m) => build_argmax(m, cfg, tune),
+        Matched::Winner(m) => build_winner(m, tune),
+        Matched::Pack(m) => build_pack(m, tune),
+        Matched::Conf(m) => build_conf(m, tune),
+    }?;
     Some(Ok(drafts))
 }

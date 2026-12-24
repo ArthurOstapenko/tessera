@@ -21,7 +21,7 @@ fn match_slice(tree: &Tree, t: T, want_axis: u32, want_start: usize, want_len: u
 }
 
 /// Matches axis-1 `Permute([0,2,1]) -> Concat -> Permute([0,2,1])`.
-pub fn match_join1(tree: &Tree, at: T) -> Option<(T, T, usize, usize, usize)> {
+pub(crate) fn match_join1(tree: &Tree, at: T) -> Option<(T, T, usize, usize, usize)> {
     let n = tree.node(at);
     let Term::Op(Op::View(View::Permute(ord))) = &n.term else {
         return None;

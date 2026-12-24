@@ -7,8 +7,6 @@ use tessera_lower::{Draft, GUESS, Kernel, Needs, T, Tree};
 
 const TC_SMEM: usize = 24_576;
 
-pub(crate) use tessera_composites::dflash_bridge::match_join1;
-
 tessera_lower::knob_table! {
     kernel "dflash_bridge_tc" as TcTune;
     dot_tc = 1, knob 0..=1;

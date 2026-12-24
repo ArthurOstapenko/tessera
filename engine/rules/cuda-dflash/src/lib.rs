@@ -7,9 +7,7 @@ mod dflash_markov;
 mod dflash_shortlist;
 mod kimi_attn_res;
 mod kit;
-mod markov_match;
 pub mod mxfp8_verify;
-mod shortlist_match;
 
 /// Lowering rule name registered by this crate.
 pub const RULE: &str = "cuda_dflash_bridge";
