@@ -57,6 +57,7 @@ pub struct YoloRunner {
     input: Tensor,
     batch_buf: Vec<f32>,
     max_batch: usize,
+    max_side: u64,
     scratch: LetterboxScratch,
     device: String,
     kind: RunnerKind,
@@ -94,6 +95,7 @@ impl YoloRunner {
             config,
             variant,
             graph,
+            max_side,
             weights,
             pins,
             labels,
@@ -170,6 +172,7 @@ impl YoloRunner {
             input,
             batch_buf,
             max_batch,
+            max_side,
             scratch: LetterboxScratch::default(),
             device,
             kind,
@@ -189,6 +192,11 @@ impl YoloRunner {
     /// Maximum dynamic batch size supported by this runner.
     pub(crate) fn max_batch(&self) -> usize {
         self.max_batch
+    }
+
+    /// The largest square side this model's graph allows.
+    pub(crate) fn max_side(&self) -> u64 {
+        self.max_side
     }
 
     /// Serving task tag advertised on `/v1/models`.
@@ -578,6 +586,7 @@ pub struct Detector {
     jobs: Arc<Mutex<mpsc::Sender<Job>>>,
     pool: PixelPool,
     default_sz: u64,
+    max_sz: u64,
     mode: DetectMode,
     info: DetectInfo,
 }
@@ -623,10 +632,11 @@ impl Detector {
                 image_size,
                 classes: labels,
             };
-            Ok::<_, String>(((ctx, first), (info, mode)))
+            let max_sz = first.max_side();
+            Ok::<_, String>(((ctx, first), (info, mode, max_sz)))
         };
         let open = crate::worker::scoped(open);
-        let (info, mode) = spawn_ready("tessera-detect", open, move |(ctx, first)| {
+        let (info, mode, max_sz) = spawn_ready("tessera-detect", open, move |(ctx, first)| {
             let (mut first, mut sized) = (first, Lru::new());
             worker_loop(rx, (&mut first, &mut sized), &worker_pool, &ctx);
         })
@@ -635,6 +645,7 @@ impl Detector {
             jobs: Arc::new(Mutex::new(tx)),
             pool,
             default_sz,
+            max_sz,
             mode,
             info,
         })
@@ -778,6 +789,10 @@ impl Detect for Detector {
 
     fn detect(&self, req: &DetectRequest) -> Result<DetectResult, Error> {
         let sz = check_imgsz(req.imgsz.map(|n| n as u64).unwrap_or(self.default_sz))?;
+        if sz > self.max_sz {
+            let why = format!("imgsz {sz} must be at most {} for this model", self.max_sz);
+            return Err(Refused(why, "imgsz").into());
+        }
         let filter = match self.mode.variant {
             Yolo26Variant::Detect | Yolo26Variant::Pose { .. } => {
                 resolve_classes(req.classes.as_deref(), &self.info.classes).map_err(Error::from)?
