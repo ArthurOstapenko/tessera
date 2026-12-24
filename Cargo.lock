@@ -3233,6 +3233,7 @@ dependencies = [
 name = "tessera-cuda-stacked-trellis"
 version = "0.1.0"
 dependencies = [
+ "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-graph",
  "tessera-linear",

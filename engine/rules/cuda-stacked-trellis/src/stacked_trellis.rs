@@ -22,6 +22,8 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "cuda_stacked_trellis" as SttrTune;
     enabled = 1, knob 0..=1;
+    prefill_fp8 = 0, knob 0..=1;
+    prefill_fp8_min_rows = 2048, knob 128..=16384;
     splits, knob 1..=16, unset;
     tile_rows, knob 8..=32, unset;
     tile8_max_rows = 8, knob 1..=32;
@@ -60,26 +62,26 @@ tessera_lower::knob_table! {
     )),
     unproven,
 )]
-struct StackedTrellis {
-    len: usize,
-    batches: usize,
-    rows: usize,
-    n: usize,
-    k: usize,
-    total_n: usize,
-    block_rows: usize,
-    first_row: usize,
-    x_stride: [usize; 2],
-    o_stride: [usize; 2],
-    ks: usize,
-    tile: usize,
-    k2: u32,
-    book: u32,
-    turned: bool,
-    min_blocks: Option<u32>,
-    x_bf16: bool,
-    y_bf16: bool,
-    form: &'static dyn Stored,
+pub(crate) struct StackedTrellis {
+    pub(crate) len: usize,
+    pub(crate) batches: usize,
+    pub(crate) rows: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    pub(crate) total_n: usize,
+    pub(crate) block_rows: usize,
+    pub(crate) first_row: usize,
+    pub(crate) x_stride: [usize; 2],
+    pub(crate) o_stride: [usize; 2],
+    pub(crate) ks: usize,
+    pub(crate) tile: usize,
+    pub(crate) k2: u32,
+    pub(crate) book: u32,
+    pub(crate) turned: bool,
+    pub(crate) min_blocks: Option<u32>,
+    pub(crate) x_bf16: bool,
+    pub(crate) y_bf16: bool,
+    pub(crate) form: &'static dyn Stored,
 }
 
 impl StackedTrellis {
@@ -420,6 +422,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some([suh, svh]) = turn_leaves {
         reads.push(suh);
         reads.push(svh);
+    }
+    if tune.prefill_fp8() != 0
+        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
+        && crate::stacked_trellis_fp8::eligible(
+            &kern,
+            tree.compute_at(mat_t),
+            tune.prefill_fp8_min_rows(),
+        )
+    {
+        return Some(crate::stacked_trellis_fp8::drafts(kern, reads));
     }
     let mut draft = Draft::new(kern, reads, len);
     if ks > 1 {

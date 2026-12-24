@@ -779,3 +779,8 @@ fn trellis_refusals() {
         }
     }
 }
+
+mod stacked_sub8bit {
+    use super::*;
+    mod fp8_test;
+}

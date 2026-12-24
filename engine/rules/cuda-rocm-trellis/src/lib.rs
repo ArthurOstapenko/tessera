@@ -67,6 +67,14 @@ tessera_device::device_module!(
     )
 );
 
+/// Internal prefill primitives for strided stacked trellis adapters.
+pub const PREFILL_HEADERS: &[(&str, &str)] = &[
+    ("dense_prefill.cu", PREFILL),
+    ("prefill_wide.cuh", include_str!("prefill_wide.cuh")),
+    ("pmcgx_pre.cuh", include_str!("pmcgx_pre.cuh")),
+    ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH),
+];
+
 /// Split groups a matmul of 16 rows or fewer targets.
 pub(crate) const TARGET_GROUPS: usize = 288;
 
