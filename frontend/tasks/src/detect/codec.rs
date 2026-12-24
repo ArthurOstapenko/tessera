@@ -492,16 +492,10 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
 
 /// Splits comma-separated label strings, trims, and deduplicates in order.
 pub(crate) fn clean_labels(raw: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for item in raw {
-        for part in item.split(',') {
-            let s = part.trim();
-            if !s.is_empty() && !out.iter().any(|x| x == s) {
-                out.push(s.to_string());
-            }
-        }
-    }
-    out
+    let mut seen = std::collections::HashSet::new();
+    let parts = raw.iter().flat_map(|item| item.split(',')).map(str::trim);
+    let fresh = parts.filter(|s| !s.is_empty() && seen.insert(*s));
+    fresh.map(str::to_string).collect()
 }
 
 /// Host bytes of `vecs`.
