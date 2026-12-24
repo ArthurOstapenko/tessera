@@ -70,10 +70,10 @@ impl Servers {
         sink: &mut dyn Sink,
     ) -> Result<(), Error> {
         self.started += 1;
-        let name = format!("tesserax-{}-{}.port", std::process::id(), self.started);
+        let stem = format!("tesserax-{}-{}", std::process::id(), self.started);
         let temp = tessera_frontend_settings::read().temp;
-        let port_file = temp.ok_or("no directory for the port file")?.join(name);
-        let _ = std::fs::remove_file(&port_file);
+        let dir = private_dir(&temp.ok_or("no directory for the port file")?, &stem)?;
+        let port_file = dir.join("port");
         let local = ["serve", "--host", "127.0.0.1", "--port", "0", "--port-file"];
         let mut child = Command::new(std::env::current_exe()?)
             .args(flags)
@@ -83,7 +83,9 @@ impl Servers {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()?;
-        let port = match bound_port(&mut child, &port_file) {
+        let bound = bound_port(&mut child, &port_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        let port = match bound {
             Ok(port) => port,
             Err(e) => {
                 let _ = child.kill();
@@ -101,6 +103,21 @@ impl Servers {
             "{ready}. Until then its body lists the load steps"
         ));
         Ok(())
+    }
+}
+
+/// A fresh directory under `temp`, closed to other users.
+fn private_dir(temp: &Path, stem: &str) -> std::io::Result<std::path::PathBuf> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let mut n = 0;
+    loop {
+        let dir = temp.join(format!("{stem}-{n}"));
+        match builder.create(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            made => return made.map(|()| dir),
+        }
     }
 }
 
