@@ -416,10 +416,15 @@ where
         let held = Held(limits.gate.clone(), peer);
         OPEN.add(1);
         let (limits, route) = (limits.clone(), route.clone());
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().spawn(move || {
             let _held = held;
             connection(stream, &limits, &*route);
         });
+        // A refused thread closes this connection, not the server.
+        if let Err(e) = spawned {
+            eprintln!("tessera-serve: connection thread: {e}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
