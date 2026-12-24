@@ -466,31 +466,25 @@ fn down_matmul(g: &Graph, mut id: NodeId) -> Option<(NodeId, u32, Option<NodeId>
     }
 }
 
-/// Computes weight placements and sum target for `split_moe`.
+/// Computes weight placements and sum targets for `split_moe`.
 fn collect_split_moe(
     g: &Graph,
     id: NodeId,
     fit: &Fit,
     grid: Option<u32>,
     ep: bool,
-) -> Option<(Vec<(usize, Placement)>, NodeId)> {
-    let parts = fit.parts;
+) -> Option<(ragged::WeightUpdates, Vec<NodeId>)> {
     if !matches!(g.node(id).op, Op::Mix(_)) || g.node(id).ty.placement != Placement::Replicated {
         return None;
     }
-    let (down, down_w, sum_at) = down_matmul(g, g.node(id).args[0])?;
+    let (_, down_w, _) = down_matmul(g, g.node(id).args[0])?;
     let whole = poly(&g.dims, &g.weights[down_w as usize].ty.shape.0[2])
         .ok()?
         .as_const()? as usize;
     let split_ranks = match grid {
-        Some(tp) => {
-            let (ep, _, _) = parts.group(tp, 0)?;
-            if ep <= 1 {
-                return None;
-            }
-            tp as usize
-        }
-        None => parts.ranks(),
+        Some(tp) if fit.parts.group(tp, 0)?.0 > 1 => tp as usize,
+        Some(_) => return None,
+        None => fit.parts.ranks(),
     };
     if split_ranks == 0 || whole / split_ranks < 256 {
         return None;
@@ -504,11 +498,10 @@ fn collect_split_moe(
         },
         None => Placement::split(axis),
     };
-    let down_ids = g.node(g.node(down).args[1]).args[1];
+    let (peers, targets) = ragged::moe_down_peers(g, down_w);
     let mut updates = Vec::new();
-    let mut pending = vec![g.node(down).args[0]];
-    let mut seen = vec![false; g.nodes.len()];
-    let mut ep_roots = Vec::new();
+    let mut pending: Vec<_> = peers.iter().map(|p| g.node(p.down).args[0]).collect();
+    let (mut seen, mut ep_roots) = (vec![false; g.nodes.len()], Vec::new());
     while let Some(n) = pending.pop() {
         if std::mem::replace(&mut seen[n.0 as usize], true) {
             continue;
@@ -523,25 +516,30 @@ fn collect_split_moe(
         }
         if let Some(w) = gathered(g, n, 2) {
             let ok = same_axis0(g, w, down_w)
-                && only_gathers(g, w, |id| g.node(id).args[1] == down_ids)
+                && only_gathers(g, w, |i| peers.iter().any(|p| p.ids == g.node(i).args[1]))
                 && grid.is_none_or(|tp| fits_ep_weight(g, w, tp, fit));
-            let outer = if ok { Outer::Split } else { Outer::Replicated };
-            updates.push((w as usize, place_moe(1, outer)));
+            updates.push((
+                w as usize,
+                place_moe(1, if ok { Outer::Split } else { Outer::Replicated }),
+            ));
             continue;
         }
         pending.extend(node.args.iter().copied());
     }
     if ep && let Some(tp) = grid {
-        let mut cur = sum_at.unwrap_or_else(|| g.node(id).args[0]);
-        while cur != down {
-            let node = g.node(cur);
-            ep_roots.extend(node.args.iter().skip(1).copied());
-            cur = node.args[0];
+        for p in &peers {
+            let mut cur = p.sum_at.unwrap_or_else(|| g.node(p.mix).args[0]);
+            while cur != p.down {
+                ep_roots.extend(g.node(cur).args.iter().skip(1).copied());
+                cur = g.node(cur).args[0];
+            }
         }
-        split_ep_scales_split(g, &mut updates, ep_roots, (down_ids, down_w, tp), fit);
+        split_ep_scales_split(g, &mut updates, ep_roots, (peers[0].ids, down_w, tp), fit);
     }
     updates.push((down_w as usize, place_moe(2, Outer::Split)));
-    Some((updates, sum_at.unwrap_or(id)))
+    updates.sort_unstable_by_key(|&(w, _)| w);
+    updates.dedup_by_key(|u| u.0);
+    Some((updates, targets))
 }
 
 type RetypeRes = Result<(), (usize, TypeError)>;
@@ -556,18 +554,20 @@ fn split_moe_tx(
     ep: bool,
     fast: bool,
 ) -> Option<(Tx, RetypeRes)> {
-    let (updates, target) = collect_split_moe(g, id, fit, grid, ep)?;
+    let (updates, targets) = collect_split_moe(g, id, fit, grid, ep)?;
     let mut tx = Tx::begin(g);
     for (w, p) in updates {
         tx.set_weight(g, w, p);
     }
-    let sum = Node {
-        op: Op::Row(Row(vec![Stage::AllReduce])),
-        args: vec![target],
-        ty: g.node(target).ty.clone(),
-        numerics: Some(Numerics::default()),
-    };
-    tx.insert_after(g, uses, target, sum);
+    for target in targets {
+        let sum = Node {
+            op: Op::Row(Row(vec![Stage::AllReduce])),
+            args: vec![target],
+            ty: g.node(target).ty.clone(),
+            numerics: Some(Numerics::default()),
+        };
+        tx.insert_after(g, uses, target, sum);
+    }
     let claimed = tx.claimed(g);
     let res = retype_tx(g, &claimed, &tx.inserted_pos, &mut tx.retype, fast);
     Some((tx, res))

@@ -489,18 +489,15 @@ fn named_leaves_sum() {
     );
 }
 
-#[test]
-fn grid_bal() {
+fn moe_step_graph(dims: [u64; 5], weights: &[(&str, [tessera_graph::DimName; 3])]) -> Graph {
     use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
-    use tessera_graph::{EpPart, ErrorKind, Outer, Placement, Select, Shape, verify};
-    use tessera_graph_passes::{MoeShard, shard_mode};
-    let p4 = Parts::even(4);
+    use tessera_graph::Shape;
     let mut g = Graph::new(vec![
-        Dim::bounded(Rows, 16),
-        Dim::fixed(Hidden, 4096),
-        Dim::fixed(Ffn, 1280),
-        Dim::fixed(Experts, 512),
-        Dim::fixed(TopK, 8),
+        Dim::bounded(Rows, dims[0]),
+        Dim::fixed(Hidden, dims[1]),
+        Dim::fixed(Ffn, dims[2]),
+        Dim::fixed(Experts, dims[3]),
+        Dim::fixed(TopK, dims[4]),
     ]);
     let ft = |sh: Shape| TensorType::new(sh, DType::F32);
     let ins = [
@@ -520,15 +517,35 @@ fn grid_bal() {
         inputs: ports,
         outputs: Vec::new(),
     });
+    for &(name, sh) in weights {
+        g.weights.push(Weight {
+            path: vec![PathSeg::Field(name.into())],
+            ty: ft(sh.into()),
+        });
+    }
+    g
+}
+
+#[test]
+fn grid_bal() {
+    use tessera_graph::DimName::{Experts, Ffn, Hidden};
+    use tessera_graph::{EpPart, ErrorKind, Outer, Placement, Select, Shape, verify};
+    use tessera_graph_passes::{MoeShard, shard_mode};
+    let p4 = Parts::even(4);
+    let mut g = moe_step_graph(
+        [16, 4096, 1280, 512, 8],
+        &[
+            ("gate", [Experts, Ffn, Hidden]),
+            ("down", [Experts, Hidden, Ffn]),
+        ],
+    );
     for (name, sh) in [
-        ("gate", Shape::from([Experts, Ffn, Hidden])),
-        ("down", Shape::from([Experts, Hidden, Ffn])),
         ("gate_su", Shape::from([Experts, Hidden])),
         ("gate_sv", Shape::from([Experts, Ffn])),
     ] {
         g.weights.push(Weight {
             path: vec![PathSeg::Field(name.into())],
-            ty: ft(sh),
+            ty: TensorType::new(sh, DType::F32),
         });
     }
     let [x, ids, rw] = [0, 1, 2].map(|port| push(&mut g, Op::Input { entry: 0, port }, &[]));
@@ -588,4 +605,53 @@ fn grid_bal() {
         }
         assert_eq!(verify(&bad).unwrap_err().error.kind, ErrorKind::Placement);
     }
+}
+
+#[test]
+fn looped_moe_tp_shards() {
+    use tessera_graph::DimName::{Experts, Ffn, Hidden};
+    use tessera_graph::{Placement, Select, verify};
+    use tessera_graph_passes::{MoeShard, shard_mode};
+
+    let mut g = moe_step_graph(
+        [8, 256, 1024, 4, 2],
+        &[
+            ("up", [Experts, Ffn, Hidden]),
+            ("dn", [Experts, Hidden, Ffn]),
+        ],
+    );
+    let [x0, ids, rw] = [0, 1, 2].map(|port| push(&mut g, Op::Input { entry: 0, port }, &[]));
+    let [up, dn] = [0, 1].map(|w| push(&mut g, Op::Weight(w), &[]));
+    let mut mixed = Vec::new();
+    for _ in 0..2 {
+        let [wu, wd] = [up, dn].map(|w| push(&mut g, Op::Select(Select::Gather), &[w, ids]));
+        let h = push(&mut g, Op::Matmul, &[x0, wu]);
+        let h = push(&mut g, Op::Row(Row(vec![Stage::Act(Act::Silu)])), &[h]);
+        let y = push(&mut g, Op::Matmul, &[h, wd]);
+        let m = push(&mut g, Op::Mix(1), &[y, rw]);
+        mixed.push(push(
+            &mut g,
+            Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
+            &[m],
+        ));
+    }
+    let out = push(
+        &mut g,
+        Op::Row(Row(vec![Stage::Add])),
+        &[mixed[0], mixed[1]],
+    );
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node: out,
+    });
+    let s = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Tp)
+        .unwrap()
+        .graph;
+    verify(&s).unwrap();
+    assert_eq!(
+        [0, 1].map(|i| s.weights[i].ty.placement),
+        [Placement::split(1), Placement::split(2)]
+    );
+    let ar = Op::Row(Row(vec![Stage::AllReduce]));
+    assert_eq!(s.nodes.iter().filter(|n| n.op == ar).count(), 2);
 }

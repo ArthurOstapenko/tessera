@@ -949,3 +949,40 @@ pub(super) fn route_ep(g: &Graph, fit: &Fit) -> Graph {
     insert_ep_reduces(&mut out, mixes.into_iter().map(|(id, _, _)| id).collect());
     out
 }
+
+/// Weight placement updates from MoE TP sharding.
+pub(super) type WeightUpdates = Vec<(usize, Placement)>;
+
+/// One replicated `Mix` site sharing a routed down weight.
+pub(super) struct MoePeer {
+    pub mix: NodeId,
+    pub down: NodeId,
+    pub sum_at: Option<NodeId>,
+    pub ids: NodeId,
+}
+
+/// Replicated `Mix` sites sharing `down_w` and reversed targets.
+pub(super) fn moe_down_peers(g: &Graph, down_w: u32) -> (Vec<MoePeer>, Vec<NodeId>) {
+    let mut peers = Vec::new();
+    for i in 0..g.nodes.len() {
+        let mix = NodeId(i as u32);
+        if matches!(g.node(mix).op, Op::Mix(_))
+            && g.node(mix).ty.placement == Placement::Replicated
+            && let Some((down, w, sum_at)) = down_matmul(g, g.node(mix).args[0])
+            && w == down_w
+        {
+            let ids = g.node(g.node(down).args[1]).args[1];
+            peers.push(MoePeer {
+                mix,
+                down,
+                sum_at,
+                ids,
+            });
+        }
+    }
+    let mut targets: Vec<NodeId> = peers.iter().map(|p| p.sum_at.unwrap_or(p.mix)).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    targets.reverse();
+    (peers, targets)
+}
