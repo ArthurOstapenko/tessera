@@ -5,11 +5,7 @@ use crate::kept::{ExactAdopt, SnapTrack};
 use crate::sample::Target;
 use crate::{Error, Event, Hooks, Reason, Request, Row, Sink, VisualPrompt};
 use std::sync::Arc;
-use tessera_engine_forward::{Live, LiveMark};
-
-/// A live sequence: its slot, and which one held it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LiveId(u32, u32);
+use tessera_engine_hooks::{Live, LiveId, LiveMark, check_live_input};
 
 impl Batch<'_> {
     /// Takes a slot that stays until `live_close`.
@@ -32,14 +28,14 @@ impl Batch<'_> {
         let ad = placed.ok_or(Error::Live("no free slot"))?;
         self.adopt(&ad, &[], 0)?;
         let live = Live::default();
-        let id = LiveId(ad.slot, live.epoch());
+        let id = LiveId::new(ad.slot, live.epoch());
         self.live[ad.slot as usize] = Some(live);
         Ok(id)
     }
 
     fn live_ref(&self, id: LiveId) -> Result<&Live, Error> {
-        let live = self.live.get(id.0 as usize).and_then(Option::as_ref);
-        live.filter(|l| l.epoch() == id.1)
+        let live = self.live.get(id.slot() as usize).and_then(Option::as_ref);
+        live.filter(|l| l.epoch() == id.epoch())
             .ok_or(Error::Live("no such live sequence"))
     }
 
@@ -50,9 +46,11 @@ impl Batch<'_> {
         f: impl FnOnce(&mut Self, &mut Live) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.live_ref(id)?;
-        let mut live = self.live[id.0 as usize].take().expect("an open sequence");
+        let mut live = self.live[id.slot() as usize]
+            .take()
+            .expect("an open sequence");
         let out = f(self, &mut live);
-        self.live[id.0 as usize] = Some(live);
+        self.live[id.slot() as usize] = Some(live);
         out
     }
 
@@ -97,19 +95,8 @@ impl Batch<'_> {
         tokens: &[u32],
         visual: Option<Arc<VisualPrompt>>,
     ) -> Result<usize, Error> {
-        if tokens.is_empty() {
-            return Err(Error::Live("no tokens"));
-        }
-        let visual = visual.filter(|v| !v.spans.is_empty());
-        if let Some(v) = &visual
-            && v.spans.iter().any(|s| {
-                s.pos
-                    .checked_add(s.len)
-                    .is_none_or(|e| e as usize > tokens.len())
-            })
-        {
-            return Err(Error::Live("visual span passes the prompt"));
-        }
+        let visual = check_live_input(tokens, visual)?;
+        let slot = id.slot();
         self.with_live(id, |b, live| {
             live.idle()?;
             if tokens.len() > b.engine.context {
@@ -117,13 +104,13 @@ impl Batch<'_> {
             }
             let (keep, from) = live.plan(tokens, visual.as_deref(), b.engine.stateful())?;
             if keep < live.tokens().len() {
-                live.cut(&mut *b.engine, b.kept.as_mut(), id.0, (keep, from))?;
+                live.cut(&mut *b.engine, b.kept.as_mut(), slot, (keep, from))?;
             }
             if !live.same_visual(visual.as_deref()) {
-                b.engine.set_slot_visual(id.0, visual.as_deref().cloned());
+                b.engine.set_slot_visual(slot, visual.as_deref().cloned());
                 live.set_visual(visual);
             }
-            b.live_feed(live, id.0, &tokens[live.tokens().len()..])?;
+            b.live_feed(live, slot, &tokens[live.tokens().len()..])?;
             Ok(keep)
         })
     }
@@ -135,19 +122,19 @@ impl Batch<'_> {
 
     /// Saves the rows held, and on stateful models their state.
     pub fn live_mark(&mut self, id: LiveId) -> Result<LiveMark, Error> {
-        self.with_live(id, |b, live| live.mark(&mut *b.engine, id.0))
+        self.with_live(id, |b, live| live.mark(&mut *b.engine, id.slot()))
     }
 
     /// Frees a mark and its snapshot.
     pub fn live_release(&mut self, id: LiveId, mark: LiveMark) -> Result<(), Error> {
-        self.with_live(id, |b, live| live.release(&mut *b.engine, id.0, mark))
+        self.with_live(id, |b, live| live.release(&mut *b.engine, id.slot(), mark))
     }
 
     /// Returns to a mark, ending any running answer first.
     pub fn live_rewind(&mut self, id: LiveId, mark: LiveMark) -> Result<(), Error> {
         self.live_cancel(id)?;
         self.with_live(id, |b, live| {
-            live.rewind((&mut *b.engine, b.kept.as_mut()), id.0, mark)
+            live.rewind((&mut *b.engine, b.kept.as_mut()), id.slot(), mark)
         })
     }
 
@@ -161,7 +148,7 @@ impl Batch<'_> {
             let mut request = request;
             request.tokens = live.tokens().to_vec();
             let n = request.tokens.len();
-            let mut seq = Seq::new(id.0, request, sink, n, SnapTrack::default());
+            let mut seq = Seq::new(id.slot(), request, sink, n, SnapTrack::default());
             seq.live = Some(id);
             let first = match seq.request.max_tokens {
                 0 => Some(Reason::Length),
@@ -202,7 +189,9 @@ impl Batch<'_> {
     /// Takes an ended answer's rows back into its sequence.
     pub(super) fn live_back(&mut self, seq: Seq) {
         let id = seq.live.expect("a live answer");
-        let live = self.live[id.0 as usize].as_mut().expect("an open sequence");
+        let live = self.live[id.slot() as usize]
+            .as_mut()
+            .expect("an open sequence");
         live.end(seq.history);
     }
 
@@ -211,10 +200,10 @@ impl Batch<'_> {
         if self.live_cancel(id).is_err() {
             return;
         }
-        if let Some(live) = self.live[id.0 as usize].take() {
+        if let Some(live) = self.live[id.slot() as usize].take() {
             let written = live.tokens().len();
             self.release_slot(
-                id.0,
+                id.slot(),
                 live.tokens().to_vec(),
                 Vec::new(),
                 (written, live.visual()),
@@ -230,3 +219,5 @@ impl Batch<'_> {
         first.or_else(|| self.active.iter().rposition(|s| s.live.is_none()))
     }
 }
+
+tessera_engine_hooks::impl_live_batch!(['a] Batch<'a>);

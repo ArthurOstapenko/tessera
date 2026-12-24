@@ -34,7 +34,7 @@ tessera_engine::metric!(
 );
 
 /// Work for the engine thread's batch, run between steps.
-pub type Command = Box<dyn FnOnce(&mut tessera_engine::Batch<'_>) + Send>;
+pub type Command = Box<dyn FnOnce(&mut dyn tessera_engine::LiveBatch) + Send>;
 
 /// A queued request, its sink, and its waiting guard.
 pub struct Job {

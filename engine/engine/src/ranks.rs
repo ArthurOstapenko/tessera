@@ -763,7 +763,7 @@ impl Engine {
         let mut d = d.map_err(Error::Store)?;
         let mut recipe = self.device.recipe();
         recipe.sums = self.sums.clone();
-        use tessera_engine_hooks::recipe_key::recipe_words;
+        use tessera_engine_forward::recipe_key::recipe_words;
         d.reseed(recipe_words(&recipe, &self.graph).as_deref());
         self.kv_store = Some(d);
         Ok(())

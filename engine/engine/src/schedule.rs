@@ -11,8 +11,7 @@ use crate::{
 };
 use std::collections::VecDeque;
 use std::time::Instant;
-use tessera_engine_forward::Live;
-use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
+use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, Live, LiveId, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
 use tessera_lower::{PEEK, Wants};
@@ -23,7 +22,6 @@ mod marks;
 mod runtime;
 mod warm;
 
-pub use live::LiveId;
 pub(crate) use runtime::buckets;
 pub use runtime::{Fair, Hold};
 use tessera_engine_forward::probe::sample_at;

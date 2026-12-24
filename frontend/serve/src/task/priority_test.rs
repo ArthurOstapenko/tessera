@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 use tessera_engine::testing::{host_settings, open_target};
-use tessera_engine::{Batch, Engine, Fair, Norm};
+use tessera_engine::{Batch, Engine, Fair, LiveBatch, Norm};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 use tessera_tasks::Job;
@@ -20,7 +20,7 @@ fn toy_engine() -> Engine {
 fn send_cmd(
     tx: &mpsc::Sender<Job>,
     compute: bool,
-    f: impl FnOnce(&mut Batch<'_>) + Send + 'static,
+    f: impl FnOnce(&mut dyn LiveBatch) + Send + 'static,
 ) {
     tx.send(Job::command(Box::new(f), compute)).unwrap();
 }

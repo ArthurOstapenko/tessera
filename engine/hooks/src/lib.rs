@@ -21,6 +21,7 @@ pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+pub mod live;
 pub mod marks;
 mod place;
 pub mod ple;
@@ -29,9 +30,6 @@ mod ple_test;
 pub mod rank_wire;
 #[cfg(test)]
 mod rank_wire_test;
-pub mod recipe_key;
-#[cfg(test)]
-mod recipe_key_test;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
@@ -57,6 +55,7 @@ pub use kept::{
     EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, KeptGrowSnapshot, SnapTrack,
 };
 pub use lanes::{Lanes, LanesSnapshot};
+pub use live::{Live, LiveBatch, LiveId, LiveMark, check_live_input};
 pub use marks::{Marks, mark_len};
 pub use place::{
     Place, open_rank, own_shared, own_unshard_elems, resolve_activations, resolve_engine,

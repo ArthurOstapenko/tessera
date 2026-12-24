@@ -168,3 +168,52 @@ impl VadDetector for Gated<dyn VadDetector> {
         self.inner.reset();
     }
 }
+
+/// Target batch accepting queued requests and live commands.
+pub(super) trait LiveSink {
+    fn submit_job(&mut self, request: tessera_engine::Request, sink: tessera_engine::Sink);
+    fn as_live(&mut self) -> Option<&mut dyn tessera_engine::LiveBatch>;
+}
+
+impl LiveSink for tessera_engine::Batch<'_> {
+    fn submit_job(&mut self, request: tessera_engine::Request, sink: tessera_engine::Sink) {
+        self.submit(request, sink);
+    }
+    fn as_live(&mut self) -> Option<&mut dyn tessera_engine::LiveBatch> {
+        Some(self)
+    }
+}
+
+/// Runs control commands, then yields before compute commands and submits.
+pub(super) fn drain_jobs(
+    batch: &mut impl LiveSink,
+    ready: Vec<tessera_tasks::Job>,
+    gates: Option<&Gates>,
+) {
+    let mut deferred = Vec::new();
+    for mut job in ready {
+        if !job.live_compute
+            && let Some(run) = job.live.take()
+        {
+            if let Some(live) = batch.as_live() {
+                run(live);
+            }
+            continue;
+        }
+        deferred.push(job);
+    }
+    for mut job in deferred {
+        if let Some(run) = job.live.take() {
+            if let Some(gates) = gates {
+                gates.output.yield_to();
+                gates.input.yield_to();
+            }
+            if let Some(live) = batch.as_live() {
+                run(live);
+            }
+            continue;
+        }
+        let (request, sink) = job.into_parts();
+        batch.submit_job(request, sink);
+    }
+}

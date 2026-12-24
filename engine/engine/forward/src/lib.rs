@@ -12,7 +12,6 @@ pub mod bounded_kv;
 mod bounded_kv_test;
 mod bounded_pool;
 mod bounded_rope;
-mod live;
 mod lower;
 #[cfg(test)]
 mod lower_test;
@@ -23,6 +22,7 @@ mod offload_test;
 pub mod owned;
 pub mod probe;
 pub mod recipe;
+pub mod recipe_key;
 #[cfg(test)]
 mod recipe_test;
 pub mod retune;
@@ -38,7 +38,6 @@ pub use bounded_bias::BiasUpload;
 pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
 pub use bounded_io::{chunk_picks, global_kept_bytes};
 pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan};
-pub use live::{Live, LiveMark};
 pub use lower::Lower;
 pub use model::{Model, ModelInput};
 pub use offload::diffusers_offload;

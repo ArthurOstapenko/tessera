@@ -261,3 +261,25 @@ fn fold_pad_cut() {
         }
     }
 }
+
+#[test]
+fn key_share_align() {
+    use std::collections::BTreeMap;
+    use tessera_engine_forward::recipe_key::recipe_words;
+    let with_align = |items: &[(&str, [usize; 2])]| {
+        let mut recipe = Recipe::default();
+        let map: BTreeMap<String, [usize; 2]> = items
+            .iter()
+            .map(|(path, align)| ((*path).to_string(), *align))
+            .collect();
+        recipe.pins.share_align = Arc::new(map);
+        recipe_words(&recipe, &tessera_graph::Graph::new(vec![])).unwrap()
+    };
+    let empty = with_align(&[]);
+    let one = with_align(&[("w", [16, 128])]);
+    assert_ne!(empty, one);
+    assert_eq!(one, with_align(&[("w", [16, 128])]));
+    assert_ne!(one, with_align(&[("w", [32, 128])]));
+    assert_ne!(one, with_align(&[("w", [16, 64])]));
+    assert_ne!(one, with_align(&[("x", [16, 128])]));
+}

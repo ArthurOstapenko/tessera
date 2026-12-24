@@ -4,7 +4,7 @@ use super::{Answer, Generate, Job};
 use crate::Error;
 use crate::api::{LiveSequence, Params, Sink};
 use std::sync::{Arc, mpsc};
-use tessera_engine::{Batch, LiveId, LiveMark, VisualPrompt};
+use tessera_engine::{LiveBatch, LiveId, LiveMark, VisualPrompt};
 
 /// The engine thread's queue, and its wakeup.
 #[derive(Clone)]
@@ -30,10 +30,10 @@ impl Line {
     fn call<T: Send + 'static>(
         &self,
         compute: bool,
-        f: impl FnOnce(&mut Batch<'_>) -> Result<T, tessera_engine::Error> + Send + 'static,
+        f: impl FnOnce(&mut dyn LiveBatch) -> Result<T, tessera_engine::Error> + Send + 'static,
     ) -> Result<T, Error> {
         let (reply, result) = mpsc::channel();
-        let run = Box::new(move |batch: &mut Batch<'_>| drop(reply.send(f(batch))));
+        let run = Box::new(move |batch: &mut dyn LiveBatch| drop(reply.send(f(batch))));
         self.send(Job::command(run, compute))?;
         Ok(result.recv().map_err(|_| "the engine stopped")??)
     }
@@ -116,7 +116,7 @@ impl LiveSequence for Live {
 impl Drop for Live {
     fn drop(&mut self) {
         let id = self.id;
-        let close = Box::new(move |batch: &mut Batch<'_>| batch.live_close(id));
+        let close = Box::new(move |batch: &mut dyn LiveBatch| batch.live_close(id));
         // The engine already stopped when the send fails.
         let _ = self.line.send(Job::command(close, false));
     }

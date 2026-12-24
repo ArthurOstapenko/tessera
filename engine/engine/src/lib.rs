@@ -55,20 +55,21 @@ pub use owned::parse_spec_defaults;
 pub use ranks::ParkedProfile;
 pub use reserve::{DraftAllowance, check_draft_peak, open_target_with_reserve};
 pub use sample::Sampling;
-pub use schedule::{Batch, Fair, LiveId, Parked};
+pub use schedule::{Batch, Fair, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
 pub use tessera_engine_forward::recipe::{
     DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split, layer_knobs,
     lower_recipe,
 };
 pub use tessera_engine_forward::{
-    BoundedKvConfig, BoundedKvMode, DenseScorer, LiveMark, Lower, Model, ModelInput, StepInput,
-    StepRunner, diffusers_offload, split_batch,
+    BoundedKvConfig, BoundedKvMode, DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner,
+    diffusers_offload, split_batch,
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
-    Cancel, Error, Event, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit,
-    ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan, over_budget_msg, row_bucket,
+    Cancel, Error, Event, LiveBatch, LiveId, LiveMark, PhaseState, Place, Read, Reason, Request,
+    Row, Sink, ThinkLimit, ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan,
+    over_budget_msg, row_bucket,
 };
 pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,

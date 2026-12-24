@@ -1,8 +1,8 @@
 //! Rows a live sequence holds, and its rewind marks.
 
+use crate::{Error, Hooks, Kept, Request, Sink, VisualPrompt, match_key};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use tessera_engine_hooks::{Error, Hooks, Kept, VisualPrompt, match_key};
 
 /// Mark snapshots take host ids above every landmark id.
 const MARK_SNAPS: u32 = 1 << 16;
@@ -10,9 +10,120 @@ const MARK_SNAPS: u32 = 1 << 16;
 /// Tells apart the sequences that held one slot in turn.
 static EPOCH: AtomicU32 = AtomicU32::new(0);
 
+/// A live sequence: its slot, and which one held it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveId(u32, u32);
+
+impl LiveId {
+    pub fn new(slot: u32, epoch: u32) -> Self {
+        Self(slot, epoch)
+    }
+
+    pub fn slot(self) -> u32 {
+        self.0
+    }
+
+    pub fn epoch(self) -> u32 {
+        self.1
+    }
+}
+
 /// A row count a live sequence can rewind to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveMark(u32);
+
+/// Engine batches that keep pinned live sequences.
+pub trait LiveBatch {
+    fn live_open(&mut self) -> Result<LiveId, Error>;
+    fn live_set_visual(
+        &mut self,
+        id: LiveId,
+        tokens: &[u32],
+        visual: Option<Arc<VisualPrompt>>,
+    ) -> Result<usize, Error>;
+    fn live_peek(&self, id: LiveId, ids: &[u32]) -> Result<Vec<f32>, Error>;
+    fn live_mark(&mut self, id: LiveId) -> Result<LiveMark, Error>;
+    fn live_release(&mut self, id: LiveId, mark: LiveMark) -> Result<(), Error>;
+    fn live_rewind(&mut self, id: LiveId, mark: LiveMark) -> Result<(), Error>;
+    fn live_generate(&mut self, id: LiveId, request: Request, sink: Sink) -> Result<(), Error>;
+    fn live_cancel(&mut self, id: LiveId) -> Result<(), Error>;
+    fn live_close(&mut self, id: LiveId);
+}
+
+/// Delegates `LiveBatch` methods to inherent methods on `$ty`.
+#[macro_export]
+macro_rules! impl_live_batch {
+    ([$($generics:tt)*] $ty:ty $(where $($bound:tt)*)?) => {
+        impl<$($generics)*> $crate::LiveBatch for $ty $(where $($bound)*)? {
+            fn live_open(&mut self) -> Result<$crate::LiveId, $crate::Error> {
+                Self::live_open(self)
+            }
+            fn live_set_visual(
+                &mut self,
+                id: $crate::LiveId,
+                tokens: &[u32],
+                visual: Option<std::sync::Arc<$crate::VisualPrompt>>,
+            ) -> Result<usize, $crate::Error> {
+                Self::live_set_visual(self, id, tokens, visual)
+            }
+            fn live_peek(&self, id: $crate::LiveId, ids: &[u32]) -> Result<Vec<f32>, $crate::Error> {
+                Self::live_peek(self, id, ids)
+            }
+            fn live_mark(&mut self, id: $crate::LiveId) -> Result<$crate::LiveMark, $crate::Error> {
+                Self::live_mark(self, id)
+            }
+            fn live_release(
+                &mut self,
+                id: $crate::LiveId,
+                mark: $crate::LiveMark,
+            ) -> Result<(), $crate::Error> {
+                Self::live_release(self, id, mark)
+            }
+            fn live_rewind(
+                &mut self,
+                id: $crate::LiveId,
+                mark: $crate::LiveMark,
+            ) -> Result<(), $crate::Error> {
+                Self::live_rewind(self, id, mark)
+            }
+            fn live_generate(
+                &mut self,
+                id: $crate::LiveId,
+                request: $crate::Request,
+                sink: $crate::Sink,
+            ) -> Result<(), $crate::Error> {
+                Self::live_generate(self, id, request, sink)
+            }
+            fn live_cancel(&mut self, id: $crate::LiveId) -> Result<(), $crate::Error> {
+                Self::live_cancel(self, id)
+            }
+            fn live_close(&mut self, id: $crate::LiveId) {
+                Self::live_close(self, id)
+            }
+        }
+    };
+}
+
+/// Validates live `tokens` and visual span bounds.
+pub fn check_live_input(
+    tokens: &[u32],
+    visual: Option<Arc<VisualPrompt>>,
+) -> Result<Option<Arc<VisualPrompt>>, Error> {
+    if tokens.is_empty() {
+        return Err(Error::Live("no tokens"));
+    }
+    let visual = visual.filter(|v| !v.spans.is_empty());
+    if let Some(v) = &visual
+        && v.spans.iter().any(|s| {
+            s.pos
+                .checked_add(s.len)
+                .is_none_or(|e| e as usize > tokens.len())
+        })
+    {
+        return Err(Error::Live("visual span passes the prompt"));
+    }
+    Ok(visual)
+}
 
 struct Saved {
     id: u32,
@@ -142,7 +253,9 @@ impl Live {
             return Ok((held, None));
         }
         if !stateful {
-            return Ok((same.min(tokens.len() - 1), None));
+            let keep = same.min(tokens.len() - 1);
+            let at = self.marks.iter().rposition(|m| m.len == keep);
+            return Ok((keep, at));
         }
         // Recurrent state returns only to a mark.
         let at = self.marks.iter().rposition(|m| m.len <= same);
@@ -178,6 +291,9 @@ impl Live {
         };
         if let Some(kept) = kept {
             kept.truncate(slot, len)?;
+            if let (Some(pages), Some(lanes)) = (kept.pages(slot), target.lanes_mut()) {
+                lanes.set(slot, pages);
+            }
         }
         self.tokens.truncate(len);
         if len == 0 {
@@ -202,13 +318,12 @@ impl Live {
         if snap && !target.copy_state(slot, MARK_SNAPS + self.next, true)? {
             return Err(Error::Live("no room for the state snapshot"));
         }
-        let logits = self.logits.clone();
         let id = self.next;
         self.marks.push(Saved {
             id,
             len,
             snap,
-            logits,
+            logits: self.logits.clone(),
             visual: self.visual.clone(),
         });
         self.next += 1;
