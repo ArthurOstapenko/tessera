@@ -400,7 +400,7 @@ static __device__ __forceinline__ void mma_pair_step(
     }
 }
 
-// Pipelined 4-step MMA with full-block register prefetch (K2 > 8).
+// Pipelined 4-step MMA with full-block register prefetch (K2 >= 8).
 template <u32 K2, u32 BOOK, u32 NT, bool PAIR, class NxtFn>
 static __device__ __forceinline__ void run_mma_blk4_fn(
     NxtFn wg_nxt, bool has_nxt, bool keep_l2, const u32* btab, u32 lane,
@@ -602,11 +602,8 @@ static __device__ __forceinline__ void fc1_fused_loop(
     }
 }
 
-template <u32 K2, class WPol>
-static __device__ __forceinline__ u64 resolve_wpol(WPol v) {
-    if constexpr (K2 > 8u) return wpol_of(v);
-    else return v;
-}
+static __device__ __forceinline__ u64 resolve_wpol(bool v) { return wpol_of(v); }
+static __device__ __forceinline__ u64 resolve_wpol(u64 v) { return v; }
 
 template <u32 K2, u32 BOOK, u32 NT, u32 STRIDE, class WPol, class Cp>
 static __device__ __forceinline__ void fc1_loop(
@@ -615,7 +612,7 @@ static __device__ __forceinline__ void fc1_loop(
     u32 btab[2][STRIDE], float ag[NT][4], float au[NT][4], Cp cp_btab) {
     const u8* wg_g = warp_w_ptr<K2>(g_base, j, lane);
     const u8* wg_u = warp_w_ptr<K2>(u_base, j, lane);
-    if constexpr (K2 <= 8u && NT >= 8u) {
+    if constexpr (K2 < 8u && NT >= 8u) {
         u64 wpol = wpol_or_l2;
         u32 r0, r1;
         load_w_p0<K2>(wg_g, lane, wpol, r0, r1);
@@ -638,14 +635,14 @@ static __device__ __forceinline__ void fc1_loop(
         return;
     }
     w_reg<K2> raw0[4], raw1[4];
-    load_w_blk<K2>(wg_g, lane, resolve_wpol<K2>(wpol_or_l2), raw0, raw1);
+    load_w_blk<K2>(wg_g, lane, resolve_wpol(wpol_or_l2), raw0, raw1);
     auto step = [&](const u8* nxt, bool more, const u32* bt, float acc[NT][4]) {
-        if constexpr (K2 > 8u && NT >= 8u) {
+        if constexpr (K2 >= 8u && NT >= 8u) {
             run_mma_blk4_fn<K2, BOOK, NT, false>(
                 [&]() { return nxt; }, more, wpol_or_l2, bt, lane, active_ti, wm, raw0, raw1, acc);
         } else {
             run_mma_direct<K2, BOOK, NT, (K2 == 8u) ? 2u : 1u, K2 == 8u, false>(
-                nxt, more, resolve_wpol<K2>(wpol_or_l2), bt, lane, active_ti, wm, raw0, raw1, acc);
+                nxt, more, resolve_wpol(wpol_or_l2), bt, lane, active_ti, wm, raw0, raw1, acc);
         }
     };
     for (u32 blk = 0u; blk < nblk; blk++) {
@@ -679,7 +676,7 @@ static __device__ __forceinline__ void down_loop(
     u32 tid, u32 j, u32 lane, u32 active_ti, WPol wpol_or_l2, const trellis::word_map& wm,
     u32 btab[2][STRIDE], float acc0[NT][4], float acc1[NT][4], Cp cp_btab) {
     const u8* wg0 = warp_w_ptr<K2>(base0, j, lane);
-    if constexpr (K2 > 8u && DUAL) {
+    if constexpr (K2 >= 8u && DUAL) {
         w_reg<K2> raw0[4], raw1[4];
         load_w_blk<K2>(wg0, lane, wpol_of(wpol_or_l2), raw0, raw1);
         for (u32 c = 0u; c < chunks; c++) {
@@ -688,14 +685,14 @@ static __device__ __forceinline__ void down_loop(
             down_stage_btab<STRIDE>(dslot, c, cur, more, tid, active_ti, btab, cp_btab);
             if (!two) {
                 if (more) wg0 += stride;
-                run_mma_blk4_fn<K2, BOOK, NT, true>(
+                run_mma_blk4_fn<K2, BOOK, NT, (K2 > 8u)>(
                     [&]() { return wg0; }, more, wpol_or_l2, btab[cur], lane, active_ti, wm, raw0, raw1, acc0);
             } else {
                 const u8* cur1 = wg0 + ob_step;
-                run_mma_blk4_fn<K2, BOOK, NT, true>(
+                run_mma_blk4_fn<K2, BOOK, NT, (K2 > 8u)>(
                     [&]() { return cur1; }, true, wpol_or_l2, btab[cur], lane, active_ti, wm, raw0, raw1, acc0);
                 if (more) wg0 += stride;
-                run_mma_blk4_fn<K2, BOOK, NT, true>(
+                run_mma_blk4_fn<K2, BOOK, NT, (K2 > 8u)>(
                     [&]() { return wg0; }, more, wpol_or_l2, btab[cur], lane, active_ti, wm, raw0, raw1, acc1);
             }
         }
@@ -738,7 +735,7 @@ static __device__ __forceinline__ void down_loop(
         }
     } else {
         (void)two; (void)ob_step; (void)acc1;
-        u64 wpol = resolve_wpol<K2>(wpol_or_l2);
+        u64 wpol = resolve_wpol(wpol_or_l2);
         constexpr bool HOIST = (K2 >= 8u);
         constexpr bool SPEC4 = (K2 >= 8u);
         w_reg<K2> raw0[4], raw1[4];

@@ -426,7 +426,7 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
         (void)g_aln; (void)u_aln;
         pf_cp_btab(sm.k.btab[0], pt.xslot, tid, pt.active_ti);
         auto cp = [](u32* d, const u32* s, u32 t, u32 a) { pf_cp_btab(d, s, t, a); };
-        if constexpr (K2 > 8u) {
+        if constexpr (K2 > 8u || (K2 == 8u && PF_NT >= 8u)) {
             (void)wpol;
             pf_s8::fc1_loop<K2, BOOK, PF_NT, PF_STRIDE>(g_base, u_base, g_stride, u_stride, pt.xslot, nblk, tid, j, lane, pt.active_ti, pf_keep_l2(pt.keep_l2), wm, sm.k.btab, ag, au, cp);
         } else {
@@ -495,7 +495,7 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
 #endif
     pf_scale_acc<BOOK, PF_NT>(ag); pf_scale_acc<BOOK, PF_NT>(au);
     // Recompute wide S8 tile coords to save MMA regs.
-    constexpr bool wide_s8 = (PF_S8 != 0) && (K2 > 8u);
+    constexpr bool wide_s8 = (PF_S8 != 0) && (K2 > 8u || (K2 == 8u && PF_NT >= 8u));
     u32 ep_c = wide_s8 ? pf_fc1_c() : pt.c;
     pf_fc1_epilogue<wide_s8>(ag, au, gate_sv, up_sv, down_su, down_pre, pt, ep_c, ffn, flags, up_cap, gate_cap, tid, j, lane, sm);
 #if defined(PF_FUSE_PREP) && defined(PF_FC1_DUAL)
@@ -784,9 +784,9 @@ static __device__ __forceinline__ void pf_down_body(
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
         (void)aln;
         auto cp = [](u32* d, const u32* s, u32 t, u32 a) { pf_cp_btab(d, s, t, a); };
-        if constexpr (K2 > 8u) {
+        if constexpr (K2 > 8u || (K2 == 8u && DUAL)) {
             (void)wpol;
-            pf_s8::down_loop<K2, BOOK, DUAL, PF_NT, PF_STRIDE, (PF_NT >= 8u && PF_DN1_BLK >= 3)>(base0, stride, ob_step, dslot, chunks, two, tid, j, lane, pt.active_ti, pf_keep_l2(pt.keep_l2), wm, sm.k.btab, acc0, acc1, cp);
+            pf_s8::down_loop<K2, BOOK, DUAL, PF_NT, PF_STRIDE, (K2 > 8u && PF_NT >= 8u && PF_DN1_BLK >= 3)>(base0, stride, ob_step, dslot, chunks, two, tid, j, lane, pt.active_ti, pf_keep_l2(pt.keep_l2), wm, sm.k.btab, acc0, acc1, cp);
         } else {
             pf_s8::down_loop<K2, BOOK, DUAL, PF_NT, PF_STRIDE>(base0, stride, ob_step, dslot, chunks, two, tid, j, lane, pt.active_ti, wpol, wm, sm.k.btab, acc0, acc1, cp);
         }

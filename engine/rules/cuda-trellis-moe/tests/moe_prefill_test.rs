@@ -371,8 +371,10 @@ fn pf_cuda_parity() {
         fuse2_k2|trellis_k2_pmul1x_f16|bm=32 fuse_prep=2;\
         q7x_bm16_f1|trellis_k1_q7x|bm=16 fuse_prep=1 down_swizzle=4;\
         q7x_bm32_f1|trellis_k1_q7x|bm=32 fuse_prep=1 down_swizzle=4;\
-        k3_s8_dn2|trellis_k3_pmul1x_f16|int8_f16=1 bm=64 dual_ob=1;\
-        k4p5_s8_dn1|trellis_k4p5_pmul1x_f16|int8_f16=1 bm=64 dual_ob=0;\
+        k3_s8_dn2|trellis_k3_pmul1x_f16|int8_f16=1 bm=64 dual_ob=1;k4p_s8_dn1|trellis_k4_pmul1x_f16|int8_f16=1 bm=64 dual_ob=0;\
+        k4p_s8_dn2|trellis_k4_pmul1x_f16|int8_f16=1 bm=64 dual_ob=1;k4p_s8_b32|trellis_k4_pmul1x_f16|int8_f16=1 bm=32 fuse_prep=0 dual_ob=1;\
+        k4p_s8_b16|trellis_k4_pmul1x_f16|int8_f16=1 bm=16 fuse_prep=0 dual_ob=1;k4m_s8_dn2|trellis_k4_mul1_f16|int8_f16=1 bm=64 dual_ob=1;\
+        k4m_s8_ord|trellis_k4_mul1_f16|int8_f16=1 bm=64 ordered=1;k4p5_s8_dn1|trellis_k4p5_pmul1x_f16|int8_f16=1 bm=64 dual_ob=0;\
         k4p5_s8_f2|trellis_k4p5_pmul1x_f16|int8_f16=1 bm=32 fuse_prep=2;\
         k5_s8_dn1|trellis_k5_mul1_f16|int8_f16=1 bm=64 dual_ob=0;\
         k5_s8_f1|trellis_k5_mul1_f16|int8_f16=1 bm=32 fuse_prep=1;\
@@ -924,6 +926,7 @@ fn pf_cuda_wg2_parity() {
         ("trellis_k4_pmul1x_f16", f16),
         ("trellis_k4p5_pmul1x_f16", f16),
         ("trellis_k3_pmul1x_f16", s8),
+        ("trellis_k4_pmul1x_f16", s8),
         ("trellis_k4p5_pmul1x_f16", s8),
         ("trellis_k4_mul1_f16", s8),
         ("trellis_k5_mul1_f16", s8),

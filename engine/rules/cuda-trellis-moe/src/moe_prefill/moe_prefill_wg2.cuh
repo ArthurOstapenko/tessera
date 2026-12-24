@@ -157,7 +157,7 @@ static __device__ __forceinline__ void pf_wg2_s8_loop(
     trellis::word_map wm = trellis::book_map<K2, BOOK, false>(lane);
     constexpr u32 G = (K2 == 8u) ? 2u : 1u;
     constexpr bool HOIST = (K2 == 8u);
-    if constexpr (K2 > 8u) {
+    if constexpr (K2 > 8u || (K2 == 8u && IS_DOWN)) {
         pf_s8::w_reg<K2> raw0[4], raw1[4];
         pf_wg2_direct_loop<IS_DOWN>(btab, xslot, wg_p, stride, nblk, active_ti, wg, tid, wtid, active_wg,
             [&](const u8* p) { pf_s8::load_w_blk<K2>(p, lane, pf_s8::wpol_of(keep_l2), raw0, raw1); },
