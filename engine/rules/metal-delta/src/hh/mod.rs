@@ -1,8 +1,12 @@
 //! Native Metal multi-Householder Gated DeltaProduct rules.
 
-use crate::{io_match, plain_bf16};
+use crate::wy::{
+    MetalWyScan, WY_SCAN_THREADS, is_metal4_chip, wy_f32_emits, wy_max_chunks, wy_needs,
+    wy_rec_accepts, wy_rec_emits, wy_rec_launches, wy_scan_words, wy_three_drafts,
+};
+use crate::{delta_io_flags, io_match};
 use tessera_graph::Order;
-use tessera_lower::form::{Load as Stored, writable};
+use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Backend, Draft, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Source, Step, T,
     Tree, load_key, plan_target, sites,
@@ -16,6 +20,7 @@ const REC_SOURCE: &str = concat!(
 const WY_SOURCE: &str = concat!(
     "// tessera:safe_math\n// tessera:metal4\n",
     include_str!("../slot_chunk.metal"),
+    include_str!("../wy_common.metal"),
     include_str!("hh_wy_prep_metal.metal"),
     include_str!("hh_wy_rec_metal.metal")
 );
@@ -205,60 +210,8 @@ fn hh_launches(k: &MetalDeltaHh, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn wy_needs(smem: usize) -> Needs {
-    Needs {
-        msl_bfloat: true,
-        tensor_ops: true,
-        ..Needs::metal(WY_THREADS, smem)
-    }
-}
-
-fn wy_f32_emits<K>(_: &K, form: &dyn Stored) -> bool {
-    form.name() == "f32"
-}
-
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "delta_hh_metal_wy_scan",
-    sizes = [self.site.seqs, self.site.rows.most()],
-    work = self.site.rows.most() * self.site.seqs,
-    guess = GUESS * 0.001,
-    accepts = wy_scan_accepts,
-    emits = wy_f32_emits,
-    needs = wy_needs(WY_SCAN_SMEM),
-    order = Order::PerConfig,
-    source = Source::metal(WY_SOURCE, "mdh_wy_scan"),
-    launches = wy_scan_launches,
-    load_key = load_key((10u8, self.site.seqs, self.site.rows, self.max_toks, self.max_chunks)),
-)]
-struct MetalDeltaHhWyScan {
-    site: sites::Delta,
-    max_toks: usize,
-    max_chunks: usize,
-}
-
-fn wy_scan_accepts(_: &MetalDeltaHhWyScan, input: usize, form: &dyn Stored) -> bool {
-    input <= 1 && !form.narrow()
-}
-
-fn wy_scan_launches(k: &MetalDeltaHhWyScan, step: &Step) -> Vec<Launch> {
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.out(),
-        Arg::count(k.site.seqs),
-        Arg::size(Keeping::Stores.rows(k.site.rows)),
-        Arg::count(k.max_toks),
-        Arg::count(k.max_chunks),
-    ];
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across: 1,
-            down: 1,
-            threads: WY_THREADS,
-        },
-    }]
+fn hh_wy_needs(smem: usize) -> Needs {
+    wy_needs(WY_SCAN_THREADS, smem)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -267,12 +220,12 @@ fn wy_scan_launches(k: &MetalDeltaHhWyScan, step: &Step) -> Vec<Launch> {
     sizes = [self.max_chunks, self.site.heads, self.site.householder],
     work = self.max_chunks * self.site.heads * self.site.key_width * 128,
     guess = GUESS * 0.002,
-    accepts = wy_prep_accepts,
+    accepts = hh_prep_accepts,
     emits = wy_f32_emits,
-    needs = wy_needs(WY_PREP_SMEM),
+    needs = hh_wy_needs(WY_PREP_SMEM),
     order = Order::PerConfig,
     source = Source::metal(WY_SOURCE, if self.bf_kq { "mdh_wy_prep_bf16" } else { "mdh_wy_prep_f32" }),
-    launches = wy_prep_launches,
+    launches = hh_prep_launches,
     load_key = load_key((
         11u8,
         self.site.seqs,
@@ -293,7 +246,7 @@ struct MetalDeltaHhWyPrep {
     bf_kq: bool,
 }
 
-fn wy_prep_accepts(k: &MetalDeltaHhWyPrep, input: usize, form: &dyn Stored) -> bool {
+fn hh_prep_accepts(k: &MetalDeltaHhWyPrep, input: usize, form: &dyn Stored) -> bool {
     if input == 4 {
         return form.name() == "f32";
     }
@@ -302,7 +255,7 @@ fn wy_prep_accepts(k: &MetalDeltaHhWyPrep, input: usize, form: &dyn Stored) -> b
         .is_some_and(|&bit| io_match(((k.io_flags >> bit) & 1) != 0, form))
 }
 
-fn wy_prep_launches(k: &MetalDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
+fn hh_prep_launches(k: &MetalDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
     let d = &k.site;
     let store = 1usize | (usize::from(k.io_flags) << 1) | (d.householder << 9);
     let mut args: Vec<Arg> = (0..5).map(|i| step.read(i)).collect();
@@ -319,7 +272,7 @@ fn wy_prep_launches(k: &MetalDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
         shape: Shape::Grid {
             across: k.max_chunks.max(1),
             down: d.heads.max(1),
-            threads: WY_THREADS,
+            threads: WY_SCAN_THREADS,
         },
     }]
 }
@@ -330,12 +283,12 @@ fn wy_prep_launches(k: &MetalDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
     sizes = [self.site.seqs, self.site.rows.most(), self.site.heads, self.site.width],
     work = self.site.out() * self.site.key_width * self.site.householder * 2,
     guess = GUESS * 0.25,
-    accepts = wy_rec_accepts,
-    emits = wy_rec_emits,
-    needs = wy_needs(if self.bf_kq { WY_REC_SMEM_BF16 } else { WY_REC_SMEM_F32 }),
+    accepts = hh_rec_accepts,
+    emits = hh_rec_emits,
+    needs = hh_wy_needs(if self.bf_kq { WY_REC_SMEM_BF16 } else { WY_REC_SMEM_F32 }),
     order = Order::PerConfig,
     source = Source::metal(WY_SOURCE, if self.bf_kq { "mdh_wy_rec_bf16" } else { "mdh_wy_rec_f32" }),
-    launches = wy_rec_launches,
+    launches = hh_rec_launches,
     load_key = load_key((
         12u8,
         self.site.seqs,
@@ -355,60 +308,24 @@ struct MetalDeltaHhWyRec {
     bf_kq: bool,
 }
 
-fn wy_rec_accepts(k: &MetalDeltaHhWyRec, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0..=4 => io_match(((k.io_flags >> input) & 1) != 0, form),
-        5 | 6 => !form.narrow(),
-        7..=9 => form.name() == "f32",
-        _ => false,
-    }
+fn hh_rec_accepts(k: &MetalDeltaHhWyRec, input: usize, form: &dyn Stored) -> bool {
+    wy_rec_accepts(k.io_flags, input, form)
 }
 
-fn wy_rec_emits(k: &MetalDeltaHhWyRec, form: &dyn Stored) -> bool {
-    io_match(((k.io_flags >> 5) & 1) != 0, form)
+fn hh_rec_emits(k: &MetalDeltaHhWyRec, form: &dyn Stored) -> bool {
+    wy_rec_emits(k.io_flags, form)
 }
 
-fn wy_rec_launches(k: &MetalDeltaHhWyRec, step: &Step) -> Vec<Launch> {
-    let d = &k.site;
-    let store = 1usize | (usize::from(k.io_flags) << 1) | (d.householder << 9);
-    // Reads: q..pos, scan, prep, state.
-    let mut args: Vec<Arg> = (0..7).map(|i| step.read(i)).collect();
-    args.extend([
-        step.read(9),
-        step.read(7),
-        step.read(8),
-        step.out(),
-        Keeping::Stores.keep(step),
-        Arg::value(&d.scale),
-        Arg::count(d.seqs),
-        Arg::count(d.heads),
-        Arg::count(d.kv_heads),
-        Arg::count(d.width),
-        Arg::size(Keeping::Stores.rows(d.rows)),
-        Arg::count(store),
-    ]);
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across: d.width.div_ceil(WY_VTILE).max(1),
-            down: (d.seqs * d.heads).max(1),
-            threads: WY_THREADS,
-        },
-    }]
+fn hh_rec_launches(k: &MetalDeltaHhWyRec, step: &Step) -> Vec<Launch> {
+    let store = 1usize | (usize::from(k.io_flags) << 1) | (k.site.householder << 9);
+    wy_rec_launches(&k.site, WY_VTILE, WY_THREADS, store, step)
 }
 
 fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>) -> Option<Vec<Draft>> {
     let rows = site.rows.most();
     let max_toks = (64 / site.householder).clamp(2, WY_MAX_TOKS);
-    let max_chunks = rows
-        .div_ceil(max_toks)
-        .saturating_add(site.seqs.saturating_mul(2))
-        .saturating_add(16)
-        .min(rows);
-    let head_pad = site.seqs.checked_add(3)? & !3;
-    let scan_words = 4usize
-        .checked_add(head_pad)?
-        .checked_add(max_chunks.checked_mul(WY_DESC_WORDS)?)?;
+    let max_chunks = wy_max_chunks(rows, site.seqs, max_toks);
+    let scan_words = wy_scan_words(site.seqs, max_chunks, WY_DESC_WORDS)?;
     let bf_kq = (io_flags & 3) == 3;
     let prep_word_stride = if bf_kq {
         WY_PREP_BF16_WORDS
@@ -418,7 +335,12 @@ fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>) -> Option<Vec<D
     let prep_words = max_chunks
         .checked_mul(site.heads)?
         .checked_mul(prep_word_stride)?;
-    let scan = MetalDeltaHhWyScan {
+    let scan = MetalWyScan {
+        name: "delta_hh_metal_wy_scan",
+        source: WY_SOURCE,
+        entry: "mdh_wy_scan",
+        key_tag: 10,
+        smem: WY_SCAN_SMEM,
         site,
         max_toks,
         max_chunks,
@@ -434,17 +356,15 @@ fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>) -> Option<Vec<D
         io_flags,
         bf_kq,
     };
-    let d0 = Draft::new(scan, [reads[5], reads[6]], scan_words);
-    let d1 = Draft::new(
+    let prep_reads = [reads[0], reads[1], reads[3], reads[4], Read::Draft(0)];
+    wy_three_drafts(
+        scan,
         prep,
-        [reads[0], reads[1], reads[3], reads[4], Read::Draft(0)],
-        prep_words,
-    );
-    let mut rec_reads = reads;
-    let kept = rec_reads.pop()?;
-    rec_reads.extend([Read::Draft(0), Read::Draft(1), kept]);
-    let d2 = Draft::new(rec, rec_reads, site.out());
-    Some(vec![d0, d1, d2])
+        rec,
+        prep_reads,
+        reads,
+        [scan_words, prep_words, site.out()],
+    )
 }
 
 fn pick_mode(site: &sites::Delta, tune: Tune) -> HhMode {
@@ -464,14 +384,6 @@ fn pick_mode(site: &sites::Delta, tune: Tune) -> HhMode {
     }
 }
 
-fn is_metal4_chip(chip: &str) -> bool {
-    let Some(rest) = chip.strip_prefix("applegpu_g") else {
-        return false;
-    };
-    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
-    rest[..n].parse::<u32>().is_ok_and(|g| g >= 17)
-}
-
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
     if site.vector_decay || site.householder <= 1 || site.householder > (u32::MAX >> 9) as usize {
@@ -486,10 +398,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let mut io_flags = u8::from(plain_bf16(writable(tree.node(at).form))?) << 5;
-    for (i, &r) in site.reads.iter().enumerate() {
-        io_flags |= u8::from(plain_bf16(tree.node(r).form)?) << i;
-    }
+    let io_flags = delta_io_flags(tree, at, &site.reads)?;
     let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
     let max_sgs = site.width.div_ceil(4).clamp(1, 8);
     let dec_sgs = tune.dec_sgs().clamp(1, max_sgs);

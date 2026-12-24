@@ -28,7 +28,7 @@ static METAL_DELTA: DeltaKernels = DeltaKernels {
 };
 
 fn propose_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_hand_delta(&METAL_DELTA, tree, at)
+    crate::delta_wy::propose_wy(tree, at).or_else(|| propose_hand_delta(&METAL_DELTA, tree, at))
 }
 
 fn why(_: &Tree, _: T) -> Option<String> {

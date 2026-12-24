@@ -1,4 +1,93 @@
 #if __METAL_VERSION__ >= 400
+static inline void wy_split3(
+    float x, thread bfloat &hi, thread bfloat &lo, thread bfloat &rem) {
+    hi = bfloat(x);
+    float r1 = x - float(hi);
+    lo = bfloat(r1);
+    rem = bfloat(r1 - float(lo));
+}
+
+template <uint STRIDE, typename CT>
+static inline void wy_smem_ct(threadgroup const float *src, thread CT &ct) {
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto at = ct.get_multidimensional_index(i);
+            ct[i] = src[uint(at[1]) * STRIDE + uint(at[0])];
+        }
+    }
+}
+
+template <typename CT>
+static inline void wy_scale_pq(thread CT &pq, threadgroup const float *exp_g, uint cnt) {
+    for (uint16_t i = 0; i < pq.get_capacity(); ++i) {
+        if (pq.is_valid_element(i)) {
+            auto at = pq.get_multidimensional_index(i);
+            uint tk = uint(at[1]);
+            pq[i] = (tk < cnt) ? (pq[i] * exp_g[tk]) : 0.0f;
+        }
+    }
+}
+
+template <uint C, uint L, uint DK, uint VTILE, uint NSG, typename ST, typename PQT>
+static inline void wy_bf16_finish(
+    thread ST &S,
+    thread PQT &pq,
+    WyTgB tqk,
+    device const bfloat *t_hi,
+    device const bfloat *cq_hi,
+    threadgroup bfloat *plane_hi,
+    threadgroup bfloat *plane_lo,
+    threadgroup const uint *row_idx,
+    threadgroup const float *exp_g,
+    threadgroup const float *exp_last,
+    threadgroup const uchar *st_tk,
+    threadgroup float *last_out,
+    device uchar *out,
+    float scale,
+    uint cnt,
+    uint L_len,
+    uint heads,
+    uint head,
+    uint width,
+    uint j_base,
+    uint ob,
+    uint skip_out) {
+    WyMul<L, VTILE, L, false, false, NSG> u_mul;
+    WyAcc<DK, VTILE, L, true, false, NSG> upd_acc;
+    WyAcc<C, VTILE, L, false, false, NSG> o_acc;
+
+    WyDevB tt_hi = wy_dev_view(t_hi, L, L, L);
+    WyTgB tr_hi = wy_tg_view(plane_hi, VTILE, L);
+    auto U = u_mul.template get_destination_cooperative_tensor<WyDevB, WyTgB, float>();
+    u_mul.run(tt_hi, tr_hi, U);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint16_t i = 0; i < U.get_capacity(); ++i) {
+        if (U.is_valid_element(i)) {
+            auto at = U.get_multidimensional_index(i);
+            uint col = uint(at[0]), row = uint(at[1]);
+            float uv = (row < L_len && j_base + col < width) ? U[i] : 0.0f;
+            uint tk = uint(st_tk[row]);
+            uint idx = row * VTILE + col;
+            plane_hi[idx] = bfloat(uv);
+            plane_lo[idx] = bfloat(uv * exp_last[tk]);
+        }
+    }
+    if (!skip_out) wy_scale_pq(pq, exp_g, cnt);
+    wy_scale_ct(S, exp_g[cnt - 1u]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    WyTgB tus_hi = wy_tg_view(plane_lo, VTILE, L);
+    upd_acc.run(tqk, tus_hi, S);
+
+    if (!skip_out) {
+        WyDevB tcq_hi = wy_dev_view(cq_hi, L, C, L);
+        WyTgB tu_hi = wy_tg_view(plane_hi, VTILE, L);
+        o_acc.run(tcq_hi, tu_hi, pq);
+        wy_emit_pq(pq, row_idx, last_out, out, scale, cnt, heads, head, width, j_base, ob);
+    }
+}
+
 template <bool F32_KQ>
 struct WyRecSmem {
     uint row_idx[MDH_WY_C];
@@ -123,6 +212,30 @@ static inline void wy_pack_rhs(
     if (local_bad) atomic_store_explicit(&sm.bad, 1u, memory_order_relaxed);
 }
 
+template <bool LO>
+static inline void wy_stage_q16(
+    device const uchar *q,
+    threadgroup const uint *row_idx,
+    uint t0,
+    uint cnt,
+    uint kv_heads,
+    uint kh,
+    uint qb,
+    uint tid,
+    threadgroup bfloat *dst) {
+    for (uint idx = tid; idx < (16u * MDH_WY_DK) / 4u; idx += MDH_WY_THREADS) {
+        uint lt = idx >> 5u, d4 = (idx & 31u) << 2u;
+        uint tk = t0 + lt;
+        bfloat4 qv = bfloat4(bfloat(0.0f));
+        if (tk < cnt) {
+            ulong q_off = (ulong(row_idx[tk]) * ulong(kv_heads) + ulong(kh)) * 128ull + ulong(d4);
+            float4 f4 = slot_load4(q, q_off, qb);
+            qv = LO ? bfloat4(f4 - float4(bfloat4(f4))) : bfloat4(f4);
+        }
+        *(threadgroup bfloat4 *)(&dst[lt * MDH_WY_DK + d4]) = qv;
+    }
+}
+
 template <bool F32_KQ, typename PrepT>
 static inline void wy_rec_body(
     device const uchar *q, device const uchar *k, device const uchar *v,
@@ -146,47 +259,15 @@ static inline void wy_rec_body(
 
     // Overflow fallback runs sequential scan over rows.
     if (scan_buf[1] != 0u) {
-        bool loaded = false;
-        uint prev_pos = 0xFFFFFFFFu, prev_row = 0xFFFFFFFFu;
-        for (uint r = 0u; r < rows; r++) {
-            if (slots[r] != seq) continue;
-            uint po = positions[r];
-            if (!loaded) {
-                loaded = true;
-                for (uint idx = tid; idx < MDH_WY_DK * MDH_WY_VTILE; idx += MDH_WY_THREADS) {
-                    uint d = idx >> 5u, vc = idx & 31u;
-                    sm.u.seq_s[idx] = (po != 0u && j_base + vc < width)
-                        ? state[st_base + ulong(d) * ulong(width) + ulong(j_base + vc)]
-                        : 0.0f;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            } else if (po == prev_pos) {
-                if (!skip_out && prev_row != 0xFFFFFFFFu && tid < MDH_WY_VTILE && j_base + tid < width) {
-                    ulong dst_o = (ulong(r) * ulong(heads) + ulong(head)) * ulong(width) + ulong(j_base + tid);
-                    slot_store1(out, dst_o, sm.last_out[tid], ob);
-                }
-                continue;
-            } else if (po == 0u) {
-                for (uint idx = tid; idx < MDH_WY_DK * MDH_WY_VTILE; idx += MDH_WY_THREADS) sm.u.seq_s[idx] = 0.0f;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            if (tid == 0u) sm.row_idx[0] = r;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        WY_OVF_LOOP(
+            MDH_WY_DK,
+            MDH_WY_VTILE,
+            MDH_WY_THREADS,
+            commit,
+            skip_out,
             wy_rec_seq_chunk(
                 sm.u.seq_s, sm.row_idx, sm.last_out, q, k, v, decay, rate, out, scale,
-                heads, kv_heads, width, hh, head, kh, j_base, io, skip_out, 1u, sg, lane);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            prev_pos = po;
-            prev_row = r;
-        }
-        if (commit && loaded) {
-            for (uint idx = tid; idx < MDH_WY_DK * MDH_WY_VTILE; idx += MDH_WY_THREADS) {
-                uint d = idx >> 5u, vc = idx & 31u;
-                if (j_base + vc < width) {
-                    keep[st_base + ulong(d) * ulong(width) + ulong(j_base + vc)] = sm.u.seq_s[idx];
-                }
-            }
-        }
+                heads, kv_heads, width, hh, head, kh, j_base, io, skip_out, 1u, sg, lane));
         return;
     }
 
@@ -233,45 +314,20 @@ static inline void wy_rec_body(
     matmul2d<o_mul_d, execution_simdgroups<8>> o_mul;
     matmul2d<upd_acc_d, execution_simdgroups<8>> upd_acc;
 
-    auto S = upd_acc.template get_destination_cooperative_tensor<WyTgB, WyTgB, float>();
-    for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-        if (S.is_valid_element(i)) S[i] = 0.0f;
-    }
+    auto S = wy_make_state<MDH_WY_DK, MDH_WY_VTILE, MDH_WY_L, 8u>(
+        descs[cid], state, st_base, width, j_base);
 
     bool loaded = false;
     uint prev_row = 0xFFFFFFFFu;
-    if (descs[cid].dup_r == 0xFFFFFFFFu && descs[cid].cnt > 0u && descs[cid].action == 1u) {
-        for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-            if (S.is_valid_element(i)) {
-                auto at = S.get_multidimensional_index(i);
-                uint j_col = j_base + uint(at[0]), d_row = uint(at[1]);
-                S[i] = (j_col < width) ? state[st_base + ulong(d_row) * ulong(width) + ulong(j_col)] : 0.0f;
-            }
-        }
-    }
 
     while (cid != 0xFFFFFFFFu) {
         device const WyChunkDesc &desc = descs[cid];
-        uint cnt = desc.cnt, action = desc.action, dup_r = desc.dup_r, next_cid = desc.next_cid;
-        if (dup_r != 0xFFFFFFFFu) {
-            if (!skip_out && prev_row != 0xFFFFFFFFu && tid < MDH_WY_VTILE && j_base + tid < width) {
-                ulong dst_o = (ulong(dup_r) * ulong(heads) + ulong(head)) * ulong(width) + ulong(j_base + tid);
-                slot_store1(out, dst_o, sm.last_out[tid], ob);
-            }
-            cid = next_cid;
-            continue;
-        }
+        uint next_cid = desc.next_cid;
+        uint cnt = wy_begin_chunk(
+            desc, S, sm.row_idx, sm.bad, sm.last_out, out, heads, head, width, j_base,
+            ob, skip_out, tid, MDH_WY_VTILE, prev_row, loaded);
+        if (cnt == 0xFFFFFFFFu) { cid = next_cid; continue; }
         if (cnt == 0u) break;
-
-        loaded = true;
-        if (tid < cnt) sm.row_idx[tid] = desc.row_idx[tid];
-        if (tid == 0u) atomic_store_explicit(&sm.bad, 0u, memory_order_relaxed);
-        if (action == 2u) {
-            for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-                if (S.is_valid_element(i)) S[i] = 0.0f;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         device const PrepT &prep = preps[ulong(cid) * ulong(heads) + ulong(head)];
         uint L = cnt * hh;
@@ -302,12 +358,7 @@ static inline void wy_rec_body(
                     *(threadgroup bfloat4 *)(&sm.u.wy.k_buf[st * MDH_WY_DK + d4]) = bfloat4(bfloat(0.0f));
                 }
             }
-            for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-                if (S.is_valid_element(i)) {
-                    auto at = S.get_multidimensional_index(i);
-                    sm.u.wy.work.s_plane[uint(at[1]) * MDH_WY_VTILE + uint(at[0])] = bfloat(S[i]);
-                }
-            }
+            wy_pack_s<MDH_WY_VTILE>(S, sm.u.wy.work.s_plane);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             WyTgB tk_t(sm.u.wy.k_buf, dextents<int32_t, 2>(int(MDH_WY_DK), int(MDH_WY_L)),
@@ -368,64 +419,11 @@ static inline void wy_rec_body(
                 if (atomic_load_explicit(&sm.bad, memory_order_relaxed) != 0u) {
                     use_seq = true;
                 } else {
-                    WyDevB tt_hi((device bfloat *)prep.t_hi, dextents<int32_t, 2>(int(MDH_WY_L), int(MDH_WY_L)),
-                                 array<int32_t, 2>({1, int(MDH_WY_L)}));
-                    WyTgB tr_hi(sm.u.wy.work.plane_v.hi, dextents<int32_t, 2>(int(MDH_WY_VTILE), int(MDH_WY_L)),
-                                array<int32_t, 2>({1, int(MDH_WY_VTILE)}));
-                    auto U = u_mul.template get_destination_cooperative_tensor<WyDevB, WyTgB, float>();
-                    u_mul.run(tt_hi, tr_hi, U);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    // Pack U -> plane_v.hi and U*exp_last -> plane_v.lo together.
-                    for (uint16_t i = 0; i < U.get_capacity(); ++i) {
-                        if (U.is_valid_element(i)) {
-                            auto at = U.get_multidimensional_index(i);
-                            uint col = uint(at[0]), row = uint(at[1]);
-                            float uv = (row < L && j_base + col < width) ? U[i] : 0.0f;
-                            uint idx = row * MDH_WY_VTILE + col;
-                            sm.u.wy.work.plane_v.hi[idx] = bfloat(uv);
-                            sm.u.wy.work.plane_v.lo[idx] = bfloat(uv * sm.exp_last[sm.st_tk[row]]);
-                        }
-                    }
-                    if (!skip_out) {
-                        for (uint16_t i = 0; i < pq.get_capacity(); ++i) {
-                            if (pq.is_valid_element(i)) {
-                                auto at = pq.get_multidimensional_index(i);
-                                uint tk = uint(at[1]);
-                                pq[i] = (tk < cnt) ? (pq[i] * sm.exp_g[tk]) : 0.0f;
-                            }
-                        }
-                    }
-                    float g_end = sm.exp_g[cnt - 1u];
-                    for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-                        if (S.is_valid_element(i)) S[i] *= g_end;
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                    WyTgB tus_hi(sm.u.wy.work.plane_v.lo, dextents<int32_t, 2>(int(MDH_WY_VTILE), int(MDH_WY_L)),
-                                 array<int32_t, 2>({1, int(MDH_WY_VTILE)}));
-                    upd_acc.run(tk_t, tus_hi, S);
-
-                    if (!skip_out) {
-                        WyDevB tcq_hi((device bfloat *)prep.cq_hi, dextents<int32_t, 2>(int(MDH_WY_L), int(MDH_WY_C)),
-                                      array<int32_t, 2>({1, int(MDH_WY_L)}));
-                        WyTgB tu_hi(sm.u.wy.work.plane_v.hi, dextents<int32_t, 2>(int(MDH_WY_VTILE), int(MDH_WY_L)),
-                                    array<int32_t, 2>({1, int(MDH_WY_VTILE)}));
-                        o_acc.run(tcq_hi, tu_hi, pq);
-                        for (uint16_t i = 0; i < pq.get_capacity(); ++i) {
-                            if (pq.is_valid_element(i)) {
-                                auto at = pq.get_multidimensional_index(i);
-                                uint j_col = j_base + uint(at[0]), tk = uint(at[1]);
-                                if (tk < cnt && j_col < width) {
-                                    float y = pq[i] * scale;
-                                    ulong o_off = (ulong(sm.row_idx[tk]) * ulong(heads) + ulong(head)) * ulong(width)
-                                        + ulong(j_col);
-                                    slot_store1(out, o_off, y, ob);
-                                    if (tk + 1u == cnt) sm.last_out[uint(at[0])] = y;
-                                }
-                            }
-                        }
-                    }
+                    wy_bf16_finish<MDH_WY_C, MDH_WY_L, MDH_WY_DK, MDH_WY_VTILE, 8u>(
+                        S, pq, tk_t, prep.t_hi, prep.cq_hi,
+                        sm.u.wy.work.plane_v.hi, sm.u.wy.work.plane_v.lo,
+                        sm.row_idx, sm.exp_g, sm.exp_last, sm.st_tk, sm.last_out,
+                        out, scale, cnt, L, heads, head, width, j_base, ob, skip_out);
                 }
             } else {
             auto pk = pk_mul.template get_destination_cooperative_tensor<WyTgB, WyTgB, float>();
@@ -439,31 +437,12 @@ static inline void wy_rec_body(
                               array<int32_t, 2>({1, int(MDH_WY_DK)}));
                     for (uint half_q = 0u; half_q < 2u; half_q++) {
                         uint t0 = half_q * 16u;
-                        for (uint idx = tid; idx < (16u * MDH_WY_DK) / 4u; idx += MDH_WY_THREADS) {
-                            uint lt = idx >> 5u, d4 = (idx & 31u) << 2u;
-                            uint tk = t0 + lt;
-                            bfloat4 qv = bfloat4(bfloat(0.0f));
-                            if (tk < cnt) {
-                                ulong q_off = (ulong(sm.row_idx[tk]) * ulong(kv_heads) + ulong(kh)) * 128ull + ulong(d4);
-                                qv = bfloat4(slot_load4(q, q_off, qb));
-                            }
-                            *(threadgroup bfloat4 *)(&sm.u.wy.q_half[lt * MDH_WY_DK + d4]) = qv;
-                        }
+                        wy_stage_q16<false>(q, sm.row_idx, t0, cnt, kv_heads, kh, qb, tid, sm.u.wy.q_half);
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                         if (half_q == 0u) pq16_mul.run(tqh, ts_p, pq0);
                         else pq16_mul.run(tqh, ts_p, pq1);
                         threadgroup_barrier(mem_flags::mem_threadgroup);
-                        for (uint idx = tid; idx < (16u * MDH_WY_DK) / 4u; idx += MDH_WY_THREADS) {
-                            uint lt = idx >> 5u, d4 = (idx & 31u) << 2u;
-                            uint tk = t0 + lt;
-                            bfloat4 qlo = bfloat4(bfloat(0.0f));
-                            if (tk < cnt) {
-                                ulong q_off = (ulong(sm.row_idx[tk]) * ulong(kv_heads) + ulong(kh)) * 128ull + ulong(d4);
-                                float4 f4 = slot_load4(q, q_off, qb);
-                                qlo = bfloat4(f4 - float4(bfloat4(f4)));
-                            }
-                            *(threadgroup bfloat4 *)(&sm.u.wy.q_half[lt * MDH_WY_DK + d4]) = qlo;
-                        }
+                        wy_stage_q16<true>(q, sm.row_idx, t0, cnt, kv_heads, kh, qb, tid, sm.u.wy.q_half);
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                         if (half_q == 0u) pq16_acc.run(tqh, ts_p, pq0);
                         else pq16_acc.run(tqh, ts_p, pq1);
@@ -489,17 +468,8 @@ static inline void wy_rec_body(
                     WyTgB tqh(sm.u.wy.q_half, dextents<int32_t, 2>(int(MDH_WY_DK), 16),
                               array<int32_t, 2>({1, int(MDH_WY_DK)}));
                     for (uint half_q = 0u; half_q < 2u; half_q++) {
-                        uint t0 = half_q * 16u;
-                        for (uint idx = tid; idx < (16u * MDH_WY_DK) / 4u; idx += MDH_WY_THREADS) {
-                            uint lt = idx >> 5u, d4 = (idx & 31u) << 2u;
-                            uint tk = t0 + lt;
-                            bfloat4 qv = bfloat4(bfloat(0.0f));
-                            if (tk < cnt) {
-                                ulong q_off = (ulong(sm.row_idx[tk]) * ulong(kv_heads) + ulong(kh)) * 128ull + ulong(d4);
-                                qv = bfloat4(slot_load4(q, q_off, qb));
-                            }
-                            *(threadgroup bfloat4 *)(&sm.u.wy.q_half[lt * MDH_WY_DK + d4]) = qv;
-                        }
+                        wy_stage_q16<false>(
+                            q, sm.row_idx, half_q * 16u, cnt, kv_heads, kh, qb, tid, sm.u.wy.q_half);
                         threadgroup_barrier(mem_flags::mem_threadgroup);
                         if (half_q == 0u) pq16_acc.run(tqh, ts_p, pq0);
                         else pq16_acc.run(tqh, ts_p, pq1);
@@ -508,12 +478,7 @@ static inline void wy_rec_body(
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-                if (S.is_valid_element(i)) {
-                    auto at = S.get_multidimensional_index(i);
-                    sm.u.wy.work.s_plane[uint(at[1]) * MDH_WY_VTILE + uint(at[0])] = bfloat(S[i]);
-                }
-            }
+            wy_pack_s<MDH_WY_VTILE>(S, sm.u.wy.work.s_plane);
             for (uint idx = tid; idx < (MDH_WY_L * MDH_WY_DK) / 4u; idx += MDH_WY_THREADS) {
                 uint st = idx >> 5u, d4 = (idx & 31u) << 2u;
                 bfloat4 klo = bfloat4(bfloat(0.0f));
@@ -673,23 +638,13 @@ static inline void wy_rec_body(
 
         if (use_seq) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-                if (S.is_valid_element(i)) {
-                    auto at = S.get_multidimensional_index(i);
-                    sm.u.seq_s[uint(at[1]) * MDH_WY_VTILE + uint(at[0])] = S[i];
-                }
-            }
+            wy_ct_smem<MDH_WY_VTILE>(S, sm.u.seq_s);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             wy_rec_seq_chunk(
                 sm.u.seq_s, sm.row_idx, sm.last_out, q, k, v, decay, rate, out, scale,
                 heads, kv_heads, width, hh, head, kh, j_base, io, skip_out, cnt, sg, lane);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-                if (S.is_valid_element(i)) {
-                    auto at = S.get_multidimensional_index(i);
-                    S[i] = sm.u.seq_s[uint(at[1]) * MDH_WY_VTILE + uint(at[0])];
-                }
-            }
+            wy_smem_ct<MDH_WY_VTILE>(sm.u.seq_s, S);
         }
 
         prev_row = sm.row_idx[cnt - 1u];
@@ -699,17 +654,7 @@ static inline void wy_rec_body(
         }
     }
 
-    if (commit && loaded) {
-        for (uint16_t i = 0; i < S.get_capacity(); ++i) {
-            if (S.is_valid_element(i)) {
-                auto at = S.get_multidimensional_index(i);
-                uint j_col = j_base + uint(at[0]), d_row = uint(at[1]);
-                if (j_col < width) {
-                    keep[st_base + ulong(d_row) * ulong(width) + ulong(j_col)] = S[i];
-                }
-            }
-        }
-    }
+    if (commit && loaded) wy_store_state(S, keep, st_base, width, j_base);
 }
 
 kernel void mdh_wy_rec_bf16(

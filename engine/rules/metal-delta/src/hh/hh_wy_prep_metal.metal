@@ -1,8 +1,4 @@
 #if __METAL_VERSION__ >= 400
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-
-using namespace mpp::tensor_ops;
 
 constant uint MDH_WY_L = 64u;
 constant uint MDH_WY_C = 32u;
@@ -11,18 +7,13 @@ constant uint MDH_WY_VTILE = 32u;
 constant uint MDH_WY_THREADS = 256u;
 constant float MDH_WY_LIMIT = 2048.0f;
 
-using WyDevB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
-using WyTgB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
-using WyTgF = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
-
-struct alignas(16) WyChunkDesc {
-    uint row_idx[MDH_WY_C];
-    uint cnt;
-    uint action;
-    uint dup_r;
-    uint next_cid;
-};
+using WyChunkDesc = WyChunkDescT<MDH_WY_C>;
 static_assert(sizeof(WyChunkDesc) == 144u, "WyChunkDesc size");
+
+static inline void wy_split2(float x, thread bfloat &hi, thread bfloat &lo) {
+    hi = bfloat(x);
+    lo = bfloat(x - float(hi));
+}
 
 struct alignas(16) WyChunkPrepBf16 {
     bfloat t_hi[MDH_WY_L * MDH_WY_L];
@@ -48,23 +39,6 @@ struct alignas(16) WyChunkPrepF32 {
 };
 static_assert(sizeof(WyChunkPrepF32) == 25104u, "WyChunkPrepF32 size");
 
-static inline uint wy_descs_off(uint seqs) {
-    return 4u + ((seqs + 3u) & ~3u);
-}
-
-static inline void wy_split2(float x, thread bfloat &hi, thread bfloat &lo) {
-    hi = bfloat(x);
-    lo = bfloat(x - float(hi));
-}
-
-static inline void wy_split3(
-    float x, thread bfloat &hi, thread bfloat &lo, thread bfloat &rem) {
-    hi = bfloat(x);
-    float r1 = x - float(hi);
-    lo = bfloat(r1);
-    rem = bfloat(r1 - float(lo));
-}
-
 // Single-TG chunk scan emitting descriptors and overflow flag.
 kernel void mdh_wy_scan(
     device const uint *slots [[buffer(0)]],
@@ -75,180 +49,8 @@ kernel void mdh_wy_scan(
     constant uint &max_toks [[buffer(5)]],
     constant uint &max_chunks [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]]) {
-    uint sg = tid >> 5u, lane = tid & 31u;
-    threadgroup atomic_uint sm_total;
-    threadgroup atomic_uint sm_overflow;
-    threadgroup uint sm_rows[8][MDH_WY_C];
-    if (tid == 0u) {
-        atomic_store_explicit(&sm_total, 0u, memory_order_relaxed);
-        atomic_store_explicit(&sm_overflow, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device uint *seq_head = scan_buf + 4u;
-    device WyChunkDesc *descs = (device WyChunkDesc *)(scan_buf + wy_descs_off(seqs));
-
-    for (uint seq = sg; seq < seqs; seq += 8u) {
-        bool hit = false;
-        for (uint r = lane; r < rows; r += 32u) {
-            if (slots[r] == seq) { hit = true; break; }
-        }
-        if (!simd_any(hit)) {
-            if (lane == 0u) seq_head[seq] = 0xFFFFFFFFu;
-            continue;
-        }
-        uint loaded = 0u, prev_pos = 0xFFFFFFFFu, cursor = 0u;
-        uint first_cid = 0xFFFFFFFFu, tail_cid = 0xFFFFFFFFu;
-        while (cursor < rows) {
-            uint cnt = 0u, next_cur = rows, action = 0u, dup_r = 0xFFFFFFFFu, new_prev = prev_pos;
-            bool fast = false;
-            if (max_toks <= rows - cursor) {
-                uint sl = (lane < max_toks) ? slots[cursor + lane] : seq;
-                uint po = (lane < max_toks) ? positions[cursor + lane] : 0u;
-                uint ppo = simd_shuffle_up(po, ushort(1u));
-                bool ok = (lane >= max_toks) ||
-                    ((sl == seq) &&
-                     (lane == 0u ? (loaded == 0u || (po != 0u && po != prev_pos))
-                                 : (po != 0u && po != ppo)));
-                if (simd_all(ok)) {
-                    uint po0 = simd_shuffle(po, ushort(0u));
-                    uint po_last = simd_shuffle(po, ushort(max_toks - 1u));
-                    if (lane < max_toks) sm_rows[sg][lane] = cursor + lane;
-                    cnt = max_toks;
-                    next_cur = cursor + max_toks;
-                    action = (loaded == 0u) ? ((po0 == 0u) ? 2u : 1u) : 0u;
-                    new_prev = po_last;
-                    fast = true;
-                }
-            }
-            if (!fast) {
-                if (lane == 0u) {
-                    uint c = 0u, cur = cursor, act = 0u, ld = loaded, pv = prev_pos, dr = 0xFFFFFFFFu;
-                    while (cur < rows && c < max_toks) {
-                        if (slots[cur] != seq) { cur++; continue; }
-                        uint po = positions[cur];
-                        if (ld == 0u) { ld = 1u; act = (po == 0u) ? 2u : 1u; }
-                        else if (po == pv) { if (c > 0u) break; dr = cur; cur++; break; }
-                        else if (po == 0u) { if (c > 0u) break; act = 2u; }
-                        sm_rows[sg][c++] = cur++;
-                        pv = po;
-                    }
-                    cnt = c; next_cur = cur; action = act; dup_r = dr; new_prev = pv;
-                }
-                cnt = simd_shuffle(cnt, ushort(0u));
-                next_cur = simd_shuffle(next_cur, ushort(0u));
-                action = simd_shuffle(action, ushort(0u));
-                dup_r = simd_shuffle(dup_r, ushort(0u));
-                new_prev = simd_shuffle(new_prev, ushort(0u));
-            }
-            if (dup_r == 0xFFFFFFFFu && cnt == 0u) break;
-
-            uint cid = 0xFFFFFFFFu;
-            if (lane == 0u) {
-                cid = atomic_fetch_add_explicit(&sm_total, 1u, memory_order_relaxed);
-                if (cid < max_chunks) {
-                    if (first_cid == 0xFFFFFFFFu) {
-                        first_cid = cid;
-                        seq_head[seq] = cid;
-                    } else {
-                        descs[tail_cid].next_cid = cid;
-                    }
-                    tail_cid = cid;
-                    descs[cid].cnt = cnt;
-                    descs[cid].action = action;
-                    descs[cid].dup_r = dup_r;
-                    descs[cid].next_cid = 0xFFFFFFFFu;
-                } else {
-                    atomic_store_explicit(&sm_overflow, 1u, memory_order_relaxed);
-                }
-            }
-            cid = simd_shuffle(cid, ushort(0u));
-            if (cid >= max_chunks) break;
-            if (lane < cnt) descs[cid].row_idx[lane] = sm_rows[sg][lane];
-
-            cursor = next_cur;
-            if (dup_r == 0xFFFFFFFFu) {
-                loaded = 1u;
-                prev_pos = new_prev;
-            }
-        }
-        if (lane == 0u && first_cid == 0xFFFFFFFFu) seq_head[seq] = 0xFFFFFFFFu;
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        uint ov = atomic_load_explicit(&sm_overflow, memory_order_relaxed);
-        scan_buf[0] = ov ? 0u : atomic_load_explicit(&sm_total, memory_order_relaxed);
-        scan_buf[1] = ov;
-        scan_buf[2] = 0u;
-        scan_buf[3] = 0u;
-    }
-}
-
-template <uint B, uint TOTAL>
-static inline void wy_invert_merge(threadgroup float *L, uint L_len, uint tid) {
-    constexpr uint SHIFT = (B == 8u) ? 3u : ((B == 16u) ? 4u : 5u);
-    constexpr uint BLK_SHIFT = SHIFT * 2u;
-    for (uint idx = tid; idx < TOTAL; idx += MDH_WY_THREADS) {
-        uint blk = idx >> BLK_SHIFT;
-        uint rb = blk * (2u * B) + B, cb = blk * (2u * B);
-        if (rb < L_len) {
-            uint lr = (idx >> SHIFT) & (B - 1u), lc = idx & (B - 1u);
-            float z = 0.0f;
-            for (uint kk = 0u; kk <= lr; kk++) {
-                z = fma(L[(rb + lr) * MDH_WY_L + (rb + kk)],
-                        L[(rb + kk) * MDH_WY_L + (cb + lc)], z);
-            }
-            L[(cb + lr) * MDH_WY_L + (rb + lc)] = -z;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint idx = tid; idx < TOTAL; idx += MDH_WY_THREADS) {
-        uint blk = idx >> BLK_SHIFT;
-        uint rb = blk * (2u * B) + B, cb = blk * (2u * B);
-        if (rb < L_len) {
-            uint lr = (idx >> SHIFT) & (B - 1u), lc = idx & (B - 1u);
-            float tv = 0.0f;
-            for (uint kk = lc; kk < B; kk++) {
-                tv = fma(L[(cb + lr) * MDH_WY_L + (rb + kk)],
-                         L[(cb + kk) * MDH_WY_L + (cb + lc)], tv);
-            }
-            L[(rb + lr) * MDH_WY_L + (cb + lc)] = tv;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-// Invert unit lower-triangular (I + M) in 64x64 FP32 matrix.
-static inline void wy_invert_64x64(
-    threadgroup float *L,
-    uint L_len,
-    uint tid,
-    uint sg,
-    uint lane) {
-    // Invert eight 8x8 diagonal blocks in parallel.
-    uint base = sg * 8u;
-    if (base < L_len) {
-        uint col = base + lane;
-        for (uint row = base; row < base + 8u; row++) {
-            float a = (lane < 8u) ? L[row * MDH_WY_L + col] : 0.0f;
-            float sum = a;
-            for (uint kk = base + 1u; kk < row; kk++) {
-                float coef = simd_shuffle(a, ushort(kk - base));
-                if (lane < 8u && kk > col) sum = fma(coef, L[kk * MDH_WY_L + col], sum);
-            }
-            if (lane < 8u && col <= row) {
-                L[row * MDH_WY_L + col] = (col == row) ? 1.0f : -sum;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (L_len <= 8u) return;
-    wy_invert_merge<8u, 256u>(L, L_len, tid);
-    if (L_len <= 16u) return;
-    wy_invert_merge<16u, 512u>(L, L_len, tid);
-    if (L_len <= 32u) return;
-    wy_invert_merge<32u, 1024u>(L, L_len, tid);
+    threadgroup WyScanSmem<MDH_WY_C> sm;
+    wy_scan_body<MDH_WY_C>(slots, positions, scan_buf, seqs, rows, max_toks, max_chunks, tid, sm);
 }
 
 struct WyPrepSmem {
@@ -520,15 +322,10 @@ static inline void wy_prep_body(
         if (tid == 0u) prep.bad = 1u;
         return;
     }
-    for (uint16_t i = 0; i < kk.get_capacity(); ++i) {
-        if (kk.is_valid_element(i)) {
-            auto at = kk.get_multidimensional_index(i);
-            sm.u.l_mat[uint(at[1]) * MDH_WY_L + uint(at[0])] = kk[i];
-        }
-    }
+    wy_ct_smem<MDH_WY_L>(kk, sm.u.l_mat);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    wy_invert_64x64(sm.u.l_mat, L, tid, sg, lane);
+    wy_invert<MDH_WY_L>(sm.u.l_mat, L, tid, sg, lane);
 
     for (uint idx = tid; idx < MDH_WY_L * MDH_WY_L; idx += MDH_WY_THREADS) {
         uint r = idx >> 6u, c = idx & 63u;

@@ -1,4 +1,4 @@
-//! Verifies Metal 4 chunkwise WY multi-Householder Gated DeltaProduct prefill.
+//! Verifies Metal 4 chunkwise WY prefill for DeltaNet and DeltaProduct.
 
 mod common;
 
@@ -9,12 +9,13 @@ use tessera_graph::DimName::{Rows, Seqs};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Device, PEEK, Pins, Source, lower};
+use tessera_lower::{COMMIT, Compute, Device, PEEK, Pins, Source, lower};
 use tessera_metal_delta as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal};
 use tessera_rule_cases::testing::{has_step as has, m4_pro, retyped, to_f32, tuned};
 use tessera_run_device::testing::host;
-use tessera_testkit::Noise;
+use tessera_testkit::graphs::ragged_delta;
+use tessera_testkit::{Noise, delta_inputs};
 
 fn err_metrics(got: &[f32], want: &[f32]) -> (f32, f32, f32) {
     let (mut max_abs, mut err2, mut ref2, mut dot, mut got2) =
@@ -341,5 +342,412 @@ fn delta_hh_wy_metal() {
                 );
             }
         }
+    }
+}
+
+fn pack_delta_io(ins: [Tensor; 7], bf: bool) -> ([Tensor; 7], [Tensor; 7]) {
+    if !bf {
+        return (ins.clone(), ins);
+    }
+    let mut dt = Vec::with_capacity(7);
+    let mut rt = Vec::with_capacity(7);
+    for (i, t) in ins.into_iter().enumerate() {
+        if i < 5 {
+            let pk = BF16_FORM.pack(t.floats().unwrap());
+            let sh = t.shape.clone();
+            rt.push(Tensor::f32(sh.clone(), BF16_FORM.unpack_all(&pk)));
+            dt.push(Tensor::from_bytes(sh, DType::Bf16, &pk));
+        } else {
+            rt.push(t.clone());
+            dt.push(t);
+        }
+    }
+    (dt.try_into().unwrap(), rt.try_into().unwrap())
+}
+
+fn delta_probe([h, kh, dk, dv]: [usize; 4], bf: bool) -> ([Tensor; 7], [Tensor; 7]) {
+    let n = 2 * dk;
+    let mut qv = vec![0.0f32; n * kh * dk];
+    for s in 0..2 {
+        for d in 0..dk {
+            for k in 0..kh {
+                qv[((s * dk + d) * kh + k) * dk + d] = dk as f32;
+            }
+        }
+    }
+    let sl: Vec<u32> = (0..dk).map(|_| 0).chain((0..dk).map(|_| 1)).collect();
+    let po: Vec<u32> = (0..n as u32).map(|i| 10_000 + i).collect();
+    let raw = [
+        Tensor::f32(vec![n, kh, dk], qv),
+        Tensor::f32(vec![n, kh, dk], vec![0.0; n * kh * dk]),
+        Tensor::f32(vec![n, h, dv], vec![0.0; n * h * dv]),
+        Tensor::f32(vec![n, h], vec![0.0; n * h]),
+        Tensor::f32(vec![n, h], vec![0.0; n * h]),
+        Tensor::u32(vec![n], sl),
+        Tensor::u32(vec![n], po),
+    ];
+    pack_delta_io(raw, bf)
+}
+
+#[test]
+fn delta_wy_plans() {
+    let mut m5 = apple("applegpu_g17d", "M5", 80, 1228e9);
+    (m5.limits.msl_bfloat, m5.limits.tensor_ops) = (true, true);
+    let dev = Device::guess(&host()).on(m5).with_compute(Compute::Bf16);
+    let bf_pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let g_q4 = ragged_delta(8, [32, 16, 128, 128], 8192);
+    let g_bf = retyped(g_q4.clone(), DType::Bf16, DType::Bf16);
+    let g_64 = ragged_delta(2, [32, 16, 64, 128], 2048);
+    let g_many = ragged_delta(256, [32, 16, 128, 128], 256);
+    for (g, sq, bf, r, k, wn, we) in [
+        (
+            &g_q4,
+            8u64,
+            false,
+            1u64,
+            "",
+            "delta_metal_rows",
+            "dm_dec_128",
+        ),
+        (&g_q4, 8, false, 16, "", "delta_metal_rows", "dm_dec_128"),
+        (&g_q4, 8, false, 64, "", "delta_metal_rows", "dm_delta_128"),
+        (
+            &g_q4,
+            8,
+            false,
+            256,
+            "",
+            "delta_metal_wy_rec",
+            "dm_wy_rec_c64_128_v16",
+        ),
+        (
+            &g_q4,
+            8,
+            false,
+            2048,
+            "",
+            "delta_metal_wy_rec",
+            "dm_wy_rec_c64_128_v16",
+        ),
+        (
+            &g_q4,
+            8,
+            false,
+            8192,
+            "",
+            "delta_metal_wy_rec",
+            "dm_wy_rec_c64_128_v16",
+        ),
+        (
+            &g_q4,
+            8,
+            false,
+            2048,
+            "delta_metal:wy=0",
+            "delta_metal_rows",
+            "dm_delta_128",
+        ),
+        (
+            &g_q4,
+            8,
+            false,
+            2048,
+            "delta_metal:wy_chunk=32",
+            "delta_metal_wy_rec",
+            "dm_wy_rec_c32_128_v16",
+        ),
+        (
+            &g_q4,
+            8,
+            false,
+            2048,
+            "delta_metal:wy_vtile=32",
+            "delta_metal_wy_rec",
+            "dm_wy_rec_c64_128_v32",
+        ),
+        (
+            &g_bf,
+            8,
+            true,
+            2048,
+            "",
+            "delta_metal_wy_rec",
+            "dm_wy_rec_c64_128_v16",
+        ),
+        (
+            &g_64,
+            2,
+            false,
+            1024,
+            "",
+            "delta_metal_wy_rec",
+            "dm_wy_rec_c64_64_v32",
+        ),
+        (
+            &g_64,
+            2,
+            false,
+            1024,
+            "delta_metal:wy_chunk=32",
+            "delta_metal_wy_rec",
+            "dm_wy_rec_c32_64_v32",
+        ),
+        (
+            &g_many,
+            256,
+            false,
+            256,
+            "",
+            "delta_metal_rows",
+            "dm_delta_128",
+        ),
+    ] {
+        let mut d = if bf {
+            dev.clone().pinned(bf_pins.clone())
+        } else {
+            dev.clone()
+        };
+        if !k.is_empty() {
+            d = tuned(&d, &[k]);
+        }
+        let p = lower(g, 0, &[(Seqs, sq), (Rows, r)], &d).unwrap();
+        let last = p.steps.last().unwrap();
+        assert!(
+            has(&p, wn)
+                && matches!(last.kernel.source(), Source::Fixed { entry, .. } if entry == we),
+            "sq={sq} r={r} bf={bf} k={k} want={wn}/{we} got={:?}",
+            p.steps.iter().map(|s| s.kernel.name()).collect::<Vec<_>>()
+        );
+    }
+    // Exact compute, PEEK, and non-Metal-4 stay on delta_metal_rows.
+    let exact = dev.clone().with_compute(Compute::Exact);
+    assert!(has(
+        &lower(&g_q4, 0, &[(Seqs, 8), (Rows, 2048)], &exact).unwrap(),
+        "delta_metal_rows"
+    ));
+    assert!(has(
+        &lower(&g_q4, 0, &[(Seqs, 8), (Rows, 2048), (PEEK, 1)], &dev).unwrap(),
+        "delta_metal_rows"
+    ));
+    let mut no_tx = apple("applegpu_g17d", "M5", 80, 1228e9);
+    no_tx.limits.msl_bfloat = true;
+    for chip in [apple("applegpu_g13g", "M1", 8, 68e9), m4_pro(true), no_tx] {
+        let d = Device::guess(&host()).on(chip).with_compute(Compute::Bf16);
+        let p = lower(&g_q4, 0, &[(Seqs, 8), (Rows, 2048)], &d).unwrap();
+        assert!(has(&p, "delta_metal_rows") && !has(&p, "delta_rows"));
+    }
+    // Below WY_MIN_WORK stays on delta_metal_rows, never portable delta_rows.
+    let g_small = ragged_delta(2, [8, 4, 128, 128], 2048);
+    let p_sm = lower(&g_small, 0, &[(Seqs, 2), (Rows, 364)], &dev).unwrap();
+    assert!(has(&p_sm, "delta_metal_rows") && !has(&p_sm, "delta_rows"));
+    // Non-multiple-of-4 width rejects WY.
+    let g_odd = ragged_delta(2, [32, 16, 128, 45], 2048);
+    let p_odd = lower(&g_odd, 0, &[(Seqs, 2), (Rows, 512)], &dev).unwrap();
+    assert!(!has(&p_odd, "delta_metal_wy_rec"));
+}
+
+fn delta_wy_batches() -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
+    let rag_s: Vec<u32> = (0..180)
+        .map(|i| i & 1)
+        .chain([0, 0, 1, 1])
+        .chain((0..180).map(|i| i & 1))
+        .collect();
+    let rag_p: Vec<u32> = (0..180)
+        .map(|i| i >> 1)
+        .chain([89, 89, 0, 1])
+        .chain((0..180).map(|i| {
+            if i & 1 == 0 {
+                90 + (i >> 1)
+            } else {
+                2 + (i >> 1)
+            }
+        }))
+        .collect();
+    let c2_s: Vec<u32> = [0u32; 200].into_iter().chain([1u32; 200]).collect();
+    let c2_p: Vec<u32> = (260..460u32).chain(260..460u32).collect();
+    vec![
+        ("rag_364", rag_s, rag_p),
+        ("contig_2slot_posgt0", c2_s, c2_p),
+        ("long_1024", vec![0u32; 1024], (0..1024u32).collect()),
+    ]
+}
+
+fn delta_wy_cases(cases: &[([u64; 4], bool, &str)]) {
+    let Some(settings) = metal() else { return };
+    let base = Device::guess(&settings).with_compute(Compute::Bf16);
+    if !base.platform.limits.tensor_ops {
+        return;
+    }
+    let bf_pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let mut draws = Noise(733);
+    let batches = delta_wy_batches();
+    for &([h, kh, dk, dv], bf, knob) in cases {
+        let gr = ragged_delta(2, [h, kh, dk, dv], 2048);
+        let g = if bf {
+            retyped(gr.clone(), DType::Bf16, DType::Bf16)
+        } else {
+            gr.clone()
+        };
+        let mut dev = if bf {
+            base.clone().pinned(bf_pins.clone())
+        } else {
+            base.clone()
+        };
+        dev = tuned(&dev, &["delta_metal:wy_min_rows=256"]);
+        if !knob.is_empty() {
+            dev = tuned(&dev, &[knob]);
+        }
+        let (mut st, mut run) = (Store::default(), None);
+        let dims_u = [h, kh, dk, dv].map(|v| v as usize);
+        let (pi_d, pi_r) = delta_probe(dims_u, bf);
+        let probe_dev = tuned(&dev, &["delta_metal:wy=0"]);
+        let probe_plan = lower(&g, 0, &[(Seqs, 2), (Rows, 2 * dk), (PEEK, 1)], &probe_dev).unwrap();
+        for (tag, sl, po) in &batches {
+            let raw = delta_inputs([h, kh, dk, dv], sl.clone(), po.clone(), &mut draws);
+            let (di, ri) = pack_delta_io(raw, bf);
+            let want = run_kept(&gr, &[], &mut st, 0, &ri).unwrap().remove(0);
+            let plan = lower(&g, 0, &[(Seqs, 2), (Rows, sl.len() as u64)], &dev).unwrap();
+            assert!(
+                has(&plan, "delta_metal_wy_rec"),
+                "{tag} dk={dk} dv={dv} bf={bf} {knob}"
+            );
+            let gf = to_f32(&advance(&mut run, plan, &settings, None, &di).remove(0));
+            let (off, rel, cos) = err_metrics(&gf, want.floats().unwrap());
+            let sw = run_kept(&gr, &[], &mut st.clone(), 0, &pi_r)
+                .unwrap()
+                .remove(0);
+            let r = run.as_mut().unwrap();
+            r.replan(&probe_plan).unwrap();
+            r.bind(COMMIT, 0);
+            let sg = to_f32(&r.run(&pi_d.each_ref().map(Tensor::view)).unwrap().remove(0));
+            let (s_off, s_rel, s_cos) = err_metrics(&sg, sw.floats().unwrap());
+            eprintln!(
+                "DM_WY dk={dk} dv={dv} bf={bf} {knob} {tag}: out(max={off:.3e} rel={rel:.3e} cos={cos:.6}) state(max={s_off:.3e} rel={s_rel:.3e} cos={s_cos:.6})"
+            );
+            assert!(
+                gf.iter().all(|x| x.is_finite()) && rel < 1e-2 && cos > 0.9995,
+                "out {tag} dk={dk} dv={dv} bf={bf} {knob}: max={off:e} rel={rel:e} cos={cos}"
+            );
+            assert!(
+                sg.iter().all(|x| x.is_finite()) && s_rel < 1e-2 && s_cos > 0.9995,
+                "state {tag} dk={dk} dv={dv} bf={bf} {knob}: max={s_off:e} rel={s_rel:e} cos={s_cos}"
+            );
+        }
+        // Verify decode step after WY prefill stays on delta_metal_rows.
+        if !bf && dk == 128 && dv == 128 && knob.is_empty() {
+            let dec = delta_inputs([h, kh, dk, dv], vec![0], vec![1024], &mut draws);
+            let want = run_kept(&gr, &[], &mut st, 0, &dec).unwrap().remove(0);
+            let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 1)], &dev).unwrap();
+            assert!(has(&plan, "delta_metal_rows"));
+            let gf = to_f32(&advance(&mut run, plan, &settings, None, &dec).remove(0));
+            let (off, rel, cos) = err_metrics(&gf, want.floats().unwrap());
+            assert!(
+                gf.iter().all(|x| x.is_finite()) && rel < 1e-2 && cos > 0.9995,
+                "dec {off:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn delta_wy_metal() {
+    delta_wy_cases(&[
+        ([32, 16, 128, 128], false, ""),
+        ([32, 16, 128, 128], true, ""),
+    ]);
+}
+
+#[test]
+fn delta_wy_variants_metal() {
+    delta_wy_cases(&[
+        ([16, 8, 128, 128], false, "delta_metal:wy_chunk=32"),
+        ([16, 8, 128, 128], false, "delta_metal:wy_vtile=32"),
+        ([32, 16, 128, 44], false, ""),
+        ([32, 16, 64, 128], false, ""),
+        ([32, 16, 64, 128], false, "delta_metal:wy_chunk=32"),
+    ]);
+    let Some(settings) = metal() else { return };
+    let base = Device::guess(&settings).with_compute(Compute::Bf16);
+    if !base.platform.limits.tensor_ops {
+        return;
+    }
+    let mut draws = Noise(739);
+    // Stress WY (padded_dup, fast_decay) and 3 fallbacks.
+    let g_fb = ragged_delta(2, [16, 8, 128, 128], 512);
+    let dev_fb = tuned(&base, &["delta_metal:wy_min_rows=256"]);
+    let pad_po: Vec<u32> = (0..180u32)
+        .chain(std::iter::repeat_n(179u32, 140))
+        .collect();
+    for (tag, sl, po, scale_v, bad_decay) in [
+        ("padded_dup", vec![0u32; 320], pad_po, 1.0f32, None),
+        (
+            "wy_limit",
+            vec![0u32; 320],
+            (0..320u32).collect::<Vec<_>>(),
+            2.0e7f32,
+            None,
+        ),
+        (
+            "prep_bad",
+            vec![0u32; 320],
+            (0..320u32).collect::<Vec<_>>(),
+            1.0f32,
+            Some(1.5f32),
+        ),
+        (
+            "fast_decay",
+            vec![0u32; 320],
+            (0..320u32).collect::<Vec<_>>(),
+            1.0f32,
+            Some(-25.0f32),
+        ),
+        (
+            "scan_ovf",
+            vec![0u32; 320],
+            (0..320u32).map(|i| i & 1).collect::<Vec<_>>(),
+            1.0f32,
+            None,
+        ),
+    ] {
+        let mut ins = delta_inputs([16, 8, 128, 128], sl, po, &mut draws);
+        let vs: Vec<f32> = ins[2]
+            .floats()
+            .unwrap()
+            .iter()
+            .map(|x| x * scale_v)
+            .collect();
+        ins[2] = Tensor::f32(ins[2].shape.clone(), vs);
+        if let Some(dv) = bad_decay {
+            let mut ds = ins[3].floats().unwrap().to_vec();
+            if dv > 0.0 {
+                for x in ds.iter_mut().take(8) {
+                    *x = dv;
+                }
+            } else {
+                ds.fill(dv);
+            }
+            ins[3] = Tensor::f32(ins[3].shape.clone(), ds);
+        }
+        let mut st = Store::default();
+        let want = run_kept(&g_fb, &[], &mut st, 0, &ins).unwrap().remove(0);
+        let plan = lower(&g_fb, 0, &[(Seqs, 2), (Rows, 320)], &dev_fb).unwrap();
+        assert!(has(&plan, "delta_metal_wy_rec"), "{tag}");
+        let mut run = None;
+        let gf = to_f32(&advance(&mut run, plan, &settings, None, &ins).remove(0));
+        let (off, rel, cos) = err_metrics(&gf, want.floats().unwrap());
+        let tol = if matches!(tag, "fast_decay" | "padded_dup") {
+            1e-2
+        } else {
+            5e-3
+        };
+        eprintln!("DM_WY_FB {tag}: max={off:.3e} rel={rel:.3e} cos={cos:.6}");
+        assert!(
+            gf.iter().all(|x| x.is_finite()) && rel < tol && cos > 0.9995,
+            "fb {tag}: max={off:e} rel={rel:e} cos={cos}"
+        );
     }
 }
