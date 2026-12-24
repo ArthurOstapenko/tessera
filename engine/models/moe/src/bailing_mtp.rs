@@ -85,9 +85,7 @@ pub fn headless_stepper<E: ExpertSet>(c: &Config) -> Graph {
             });
             let x = x.add(&a);
             let h = x.rms_norm(&w.mlp_norm, eps);
-            let [ffn] = m.composite(Composite::Moe, || {
-                [apply_moe(&w.moe, &m, c, 0, &h, &[Rows.into()])]
-            });
+            let [ffn] = m.composite(Composite::Moe, || [apply_moe(&w.moe, &m, c, 0, &h)]);
             [x.add(&ffn)]
         });
         [x.rms_norm(&w.norm, eps)]

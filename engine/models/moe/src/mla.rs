@@ -2,6 +2,7 @@
 
 use crate::mla_loop::{LOOP_CYCLES, next_read};
 pub use crate::mla_loop::{LoopConfig, LoopGate};
+use crate::mla_route::{GROUP_SIZE, GROUPS, KEEP_GROUPS, route};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::rope_scale::{
     ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, rope_by_table, table_dims,
@@ -51,6 +52,9 @@ pub struct Config {
     pub dense_ffn: u64,
     pub experts: u64,
     pub top_k: u64,
+    /// Expert groups, and the best groups each row keeps.
+    pub groups: u64,
+    pub keep_groups: u64,
     pub route_scale: f32,
     /// Some layers score keys first. None read them all.
     pub index: Option<Index>,
@@ -105,6 +109,8 @@ impl Config {
             dense_ffn: 12_288,
             experts: 256,
             top_k: 8,
+            groups: 1,
+            keep_groups: 1,
             route_scale: 2.5,
             index: Some(index),
             eps: 1e-5,
@@ -129,6 +135,8 @@ impl Config {
             dense_ffn: 18_432,
             experts: 256,
             top_k: 8,
+            groups: 1,
+            keep_groups: 1,
             route_scale: 2.5,
             index: None,
             eps: 1e-6,
@@ -152,6 +160,8 @@ impl Config {
             dense_ffn: 64,
             experts: 32,
             top_k: 2,
+            groups: 1,
+            keep_groups: 1,
             route_scale: 2.5,
             index: None,
             eps: 1e-6,
@@ -208,6 +218,13 @@ impl Config {
             (INDEX_LAYERS, indexing as u64),
             (LOOP_CYCLES, self.looped.map_or(0, |l| l.cycles)),
         ];
+        if self.keep_groups < self.groups {
+            own.extend([
+                (GROUPS, self.groups),
+                (GROUP_SIZE, self.experts / self.groups),
+                (KEEP_GROUPS, self.keep_groups),
+            ]);
+        }
         let scaled = self.rope_scale.is_some();
         own.extend(table_dims(scaled, self.rope, self.stack.max_context));
         if let Some(i) = &self.index {
@@ -695,14 +712,6 @@ pub trait Routed: Weights {
     fn tap_gauge(&self, h: &Tensor) -> Tensor {
         h.clone()
     }
-}
-
-/// Each row's top experts, and their weights.
-fn route(c: &Config, router: &Linear, bias: &Vector, h: &Tensor) -> [Tensor; 2] {
-    let scores = h.matmul(router).act(Act::Sigmoid);
-    let ids = scores.add_vector(bias).top_k(TopK);
-    let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-    [ids, gates]
 }
 
 impl<E: ExpertSet> Routed for MoeOf<E> {

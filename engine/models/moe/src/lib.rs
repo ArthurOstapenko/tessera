@@ -15,6 +15,7 @@ mod kimi_k31_test;
 pub mod mistral5;
 pub mod mla;
 mod mla_loop;
+mod mla_route;
 pub mod mtp;
 pub mod nemotron_h;
 

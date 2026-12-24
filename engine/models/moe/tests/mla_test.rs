@@ -19,6 +19,8 @@ fn indexer_rotates_prefix() {
         dense_ffn: 4,
         experts: 2,
         top_k: 1,
+        groups: 1,
+        keep_groups: 1,
         route_scale: 1.0,
         index: Some(Index {
             heads: 1,
@@ -258,6 +260,8 @@ fn glm53_tp3_ragged() {
         dense_ffn: 12_288,
         experts: 256,
         top_k: 8,
+        groups: 1,
+        keep_groups: 1,
         route_scale: 2.5,
         index: None,
         eps: 1e-5,
@@ -311,6 +315,8 @@ fn rotated_moe_gauge_taps() {
         dense_ffn: 128,
         experts: 2,
         top_k: 1,
+        groups: 1,
+        keep_groups: 1,
         route_scale: 1.0,
         eps: 1e-5,
         ..Config::deepseek_small()

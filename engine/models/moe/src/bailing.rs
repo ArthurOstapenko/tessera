@@ -18,15 +18,6 @@ const WINDOW: DimName = DimName::named("Window");
 const KDA_HIST: DimName = DimName::named("KdaHist");
 const KDA_LAYERS: DimName = DimName::named("KdaLayers");
 const MLA_LAYERS: DimName = DimName::named("MlaLayers");
-const GROUPS: DimName = DimName::named("Groups");
-const GROUP_SIZE: DimName = DimName::named("GroupSize");
-const KEEP_GROUPS: DimName = DimName::named("KeepGroups");
-/// A group scores the sum of its best two experts.
-const GROUP_BEST: u64 = 2;
-/// Moves a one-ulp gap past the clamp at `-1`.
-const STEEP: f32 = 1.267_650_6e30;
-/// Pushes experts of dropped groups below every kept score.
-const DROP: f32 = 1e30;
 
 /// Token mixer kind per layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +33,6 @@ pub struct Config {
     pub layers: Vec<Mixing>,
     pub conv_window: u64,
     pub gate_lower_bound: f32,
-    pub groups: u64,
-    pub keep_groups: u64,
     /// Per layer clamp on routed experts.
     pub limits: Vec<Option<f32>>,
     /// Per layer clamp on the shared expert.
@@ -124,6 +113,8 @@ impl Config {
             dense_ffn: k.read(&at, "intermediate_size"),
             experts: k.read(&at, "num_experts"),
             top_k: k.read(&at, TOP_K),
+            groups: k.read(&at, "n_group"),
+            keep_groups: k.read(&at, "topk_group"),
             route_scale: k.read(&at, "routed_scaling_factor"),
             index: None,
             eps: k.read(&at, EPS),
@@ -147,8 +138,6 @@ impl Config {
             layers: schedule(layers, every),
             conv_window: k.read(&at, "short_conv_kernel_size"),
             gate_lower_bound: k.read(&at, "kda_lower_bound"),
-            groups: k.read(&at, "n_group"),
-            keep_groups: k.read(&at, "topk_group"),
             limits: limits(&routed),
             shared_limits: limits(&shared),
         }
@@ -171,6 +160,8 @@ impl Config {
                 dense_ffn: 10_240,
                 experts: 512,
                 top_k: 8,
+                groups: 8,
+                keep_groups: 4,
                 route_scale: 2.5,
                 index: None,
                 eps: 1e-6,
@@ -181,8 +172,6 @@ impl Config {
             layers: schedule(72, 8),
             conv_window: 4,
             gate_lower_bound: -5.0,
-            groups: 8,
-            keep_groups: 4,
             limits: (0..72).map(clamp).collect(),
             shared_limits: (0..72).map(clamp).collect(),
         }
@@ -203,11 +192,11 @@ impl Config {
                 dense_ffn: 64,
                 experts: 8,
                 top_k: 2,
+                groups: 4,
+                keep_groups: 2,
                 ..full.base
             },
             layers: schedule(4, 2),
-            groups: 4,
-            keep_groups: 2,
             limits: vec![None, None, None, Some(10.0)],
             shared_limits: vec![None, None, Some(10.0), Some(10.0)],
             ..full
@@ -225,15 +214,11 @@ impl Config {
     }
 
     pub fn dims(&self) -> Vec<Dim> {
-        let groups = self.groups.max(1);
         self.base.dims_with(&[
             (WINDOW, self.conv_window),
             (KDA_HIST, self.conv_window.saturating_sub(1)),
             (KDA_LAYERS, self.count(Mixing::Kda)),
             (MLA_LAYERS, self.count(Mixing::Mla)),
-            (GROUPS, groups),
-            (GROUP_SIZE, self.base.experts / groups),
-            (KEEP_GROUPS, self.keep_groups),
         ])
     }
 }
@@ -306,41 +291,6 @@ pub(crate) fn clamp_join(gate: Tensor, up: Tensor, limit: f32) -> Tensor {
         .mul(&up.min(limit).max(-limit))
 }
 
-/// Masks all but the best groups. Ties may keep more.
-fn group_mask(biased: &Tensor, lead: &[DimExpr]) -> Tensor {
-    let axis = lead.len() as u32;
-    let grouped = biased.reshape(cat(lead, [GROUPS.into(), GROUP_SIZE.into()]));
-    let best = grouped.take(&grouped.top_k(GROUP_BEST));
-    let score = best.mean(axis + 1).scale(GROUP_BEST as f32);
-    let kept = score.take(&score.top_k(KEEP_GROUPS)).scale(-1.0);
-    let floor = kept.take(&kept.top_k(1u64));
-    let gap = score.add(&floor.expand(axis, GROUPS));
-    let drop = gap.scale(STEEP).max(-1.0).min(0.0).scale(DROP);
-    drop.reshape(cat(lead, [GROUPS.into(), 1u64.into()]))
-        .expand(axis + 1, GROUP_SIZE)
-        .reshape(cat(lead, [Experts.into()]))
-}
-
-/// Each row's top experts in its best groups, with weights.
-pub fn route(
-    c: &Config,
-    router: &Linear,
-    bias: &Vector,
-    h: &Tensor,
-    lead: &[DimExpr],
-) -> [Tensor; 2] {
-    let scores = h.matmul(router).act(Act::Sigmoid);
-    let biased = scores.add_vector(bias);
-    let biased = if c.keep_groups < c.groups {
-        biased.add(&group_mask(&biased, lead))
-    } else {
-        biased
-    };
-    let ids = biased.top_k(TopK);
-    let gates = scores.take(&ids).unit_sum().scale(c.base.route_scale);
-    [ids, gates]
-}
-
 /// A SwiGLU MLP, clamped when `limit` is set.
 fn shared_mlp(s: &Swiglu, h: &Tensor, limit: Option<f32>) -> Tensor {
     match limit {
@@ -358,9 +308,8 @@ pub(crate) fn apply_moe<E: ExpertSet>(
     c: &Config,
     l: usize,
     h: &Tensor,
-    lead: &[DimExpr],
 ) -> Tensor {
-    let picks = route(c, &w.router, &w.router_bias, h, lead);
+    let picks = crate::mla_route::route(&c.base, &w.router, &w.router_bias, h);
     let shared = shared_mlp(&w.shared, h, c.shared_limits[l]);
     let [ids, gates] = &picks;
     let routed = match c.limits[l] {
@@ -465,8 +414,7 @@ impl Pass<'_> {
         let [ffn] = match l.checked_sub(w.dense.len()) {
             None => m.composite(Composite::Mlp, || [shared_mlp(&w.dense[l], &h, None)]),
             Some(i) => {
-                let lead = self.lead();
-                let body = || [apply_moe(&w.moe[i], m, c, l, &h, &lead)];
+                let body = || [apply_moe(&w.moe[i], m, c, l, &h)];
                 m.composite(Composite::Moe, body)
             }
         };

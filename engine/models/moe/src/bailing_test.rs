@@ -1,9 +1,8 @@
 //! Bailing routing and step parity tests.
 
-use crate::bailing::{
-    Config, Mixing, Moe, RotatedMoe, clamp_join, program, route, schedule, stepper,
-};
+use crate::bailing::{Config, Mixing, Moe, RotatedMoe, clamp_join, program, schedule, stepper};
 use crate::glm53f::clamped_swiglu;
+use crate::mla_route::route;
 use tessera_graph::verify;
 use tessera_interp::{Store, Tensor as T, run, run_kept};
 use tessera_models_core::shared::port;
@@ -31,7 +30,7 @@ fn route_keeps_best_groups() {
         EntryKind::Forward,
         [port(Role::Taps, [Rows, Hidden], DType::F32)],
     );
-    let [ids, gates] = route(&c, &w.router, &w.bias, &h, &[Rows.into()]);
+    let [ids, gates] = route(&c.base, &w.router, &w.bias, &h);
     let g = m.finish([(Role::Tokens, &ids), (Role::Logits, &gates)]);
     // Group scores 0.9, 1.2, 1.1, 0.2 keep groups 1, 2.
     let probs = [0.9f32, 0.0, 0.6, 0.6, 0.55, 0.55, 0.1, 0.1];
