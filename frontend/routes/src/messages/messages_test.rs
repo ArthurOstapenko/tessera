@@ -5,7 +5,7 @@ use crate::mocks::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::ToolChoice;
+use tessera_tasks::api::{Tokens, ToolChoice};
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{
       "thinking":{"open":"<think>","close":"</think>","content":"text"},
@@ -184,6 +184,20 @@ fn messages_default_think_budget() {
         assert_eq!(json(&model, "/v1/messages", Some(req)).0, 200);
         assert_eq!(mock.took().thinking_budget, want);
     }
+}
+#[test]
+fn messages_prefill() {
+    let mock = Arc::new(MockGenerator::saying(&["1}"]));
+    let body = json!({"max_tokens": 9, "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "{\"a\":"}]});
+    assert_eq!(
+        call(&inkling(&mock, "none", None), "/v1/messages", Some(body)).0,
+        200
+    );
+    assert!(
+        MockTokens
+            .decode(&mock.prompt.lock().unwrap())
+            .ends_with("{\"a\":")
+    );
 }
 /// A `tool_choice` request body with `tools`.
 fn forced(tc: &Value, tools: Value) -> Value {

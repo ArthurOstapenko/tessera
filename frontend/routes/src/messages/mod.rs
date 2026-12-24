@@ -534,8 +534,20 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         .render_multimodal(&msgs, &options)
         .map_err(|e| Fail::bad(e.to_string()))?;
     let images = crate::reorder_images(images, &order).map_err(Fail::bad)?;
+    // A trailing assistant message is a prefill the answer continues.
+    let prefill = msgs
+        .last()
+        .filter(|m| m.role == "assistant")
+        .and_then(|m| m.joined_text());
+    let prefill = prefill.filter(|t| !t.trim().is_empty());
+    if let Some(text) = &prefill {
+        if tool_choice != ToolChoice::Auto {
+            return Err(Fail::bad("a forced tool_choice cannot continue a prefill"));
+        }
+        continue_final(&mut rendered, text)?;
+    }
     let off = (
-        think == Some(false) && tool_choice == ToolChoice::Auto,
+        prefill.is_none() && think == Some(false) && tool_choice == ToolChoice::Auto,
         !tools.is_empty(),
     );
     let asked = input.thinking_budget.or(enabled_budget);
@@ -961,4 +973,22 @@ pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
         status: 200,
         body: Body::Events(Events::guarded(events, guard)),
     }
+}
+
+/// Cuts `rendered` right after `last`, as transformers' `continue_final_message` does.
+fn continue_final(rendered: &mut String, last: &str) -> Result<(), Fail> {
+    let trimmed = last.trim();
+    let Some(at) = rendered.rfind(trimmed) else {
+        return Err(Fail::bad(
+            "the chat template drops the prefill, so it cannot be continued",
+        ));
+    };
+    let lead = last.trim_start();
+    let keep = if rendered[at..].starts_with(lead) {
+        lead.len()
+    } else {
+        trimmed.len()
+    };
+    rendered.truncate(at + keep);
+    Ok(())
 }
