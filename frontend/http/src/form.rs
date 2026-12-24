@@ -1,10 +1,11 @@
 //! `multipart/form-data` bodies.
 
+/// Linear time, whatever boundary the client sends.
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    if needle.is_empty() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 fn parse_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {

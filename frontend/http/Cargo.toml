@@ -8,6 +8,7 @@ description = "HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents"
 
 [dependencies]
 httparse = "1"
+memchr = "2"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4"
 serde_json = "1"
