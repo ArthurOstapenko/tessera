@@ -507,8 +507,16 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         .output_config
         .as_ref()
         .and_then(|c| c.effort.as_deref());
-    let (think, effort) =
+    let (mut think, mut effort) =
         tessera_chat::choose_effort(think, asked_effort, model.default_effort.as_deref());
+    let asked = input.thinking_budget.or(enabled_budget);
+    crate::starve_think(model, asked, &mut think, &mut effort);
+    // Below 4 tokens there is no room to close thinking.
+    let budget = asked.or(model.default_thinking_budget);
+    let tight = budget.is_none_or(|n| n as usize >= input.max_tokens - 1);
+    if input.max_tokens < 4 && tight && tool_choice == ToolChoice::Auto {
+        (think, effort) = (Some(false), None);
+    }
     let sampling = model
         .default_sampling
         .resolve(
@@ -538,7 +546,6 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         think == Some(false) && tool_choice == ToolChoice::Auto,
         !tools.is_empty(),
     );
-    let asked = input.thinking_budget.or(enabled_budget);
     let mut thinking_budget = crate::skip_thinking(model, off, &mut rendered, asked);
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut rendered, &tool_choice)

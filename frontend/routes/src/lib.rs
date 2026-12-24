@@ -207,6 +207,7 @@ fn render(
     let (mut think, mut effort) =
         tessera_chat::choose_effort(switch, effort, model.default_effort.as_deref());
     unframe_guided(guided_format, parser, &mut think, &mut effort);
+    starve_think(model, asked, &mut think, &mut effort);
     let clear_thinking = match (kwargs.clear_thinking, kwargs.preserve_thinking) {
         (Some(c), Some(p)) if c == p => {
             return Err(bad(
@@ -232,6 +233,18 @@ fn render(
     let off = (off, !tools.is_empty() && !guided_format);
     let budget = skip_thinking(model, off, &mut prompt, asked).filter(|_| !guided_format);
     Ok((prompt, images, budget))
+}
+
+/// Thinking off when its budget is zero tokens.
+pub(crate) fn starve_think(
+    m: &Model,
+    asked: Option<u32>,
+    think: &mut Option<bool>,
+    effort: &mut Option<&str>,
+) {
+    if asked.or(m.default_thinking_budget) == Some(0) {
+        (*think, *effort) = (Some(false), None);
+    }
 }
 
 /// Skips thinking when off. Gives the thinking budget.
