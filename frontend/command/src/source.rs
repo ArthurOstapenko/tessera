@@ -740,7 +740,7 @@ impl Source {
         }
         let mut options = Options::default();
         options.progress = self.progress.clone();
-        if let Some(r) = self.resolve_v2(head)?.as_ref().or(self.recipe.as_ref()) {
+        if let Some(r) = self.resolved(head)? {
             for (flag, value) in r.flags() {
                 apply(&mut options, &flag, value)?;
             }
@@ -893,27 +893,31 @@ impl Source {
         )?))
     }
 
+    /// The recipe for `rest`, its profile picked for this host.
+    fn resolved(&self, rest: &[String]) -> Result<Option<Recipe>, Stop> {
+        if let Some(r) = self.resolve_v2(rest)? {
+            return Ok(Some(r));
+        }
+        Ok(match &self.recipe {
+            Some(r) if !r.profile.is_empty() => {
+                let settings = tessera_frontend_settings::read();
+                let host = crate::size::host(&crate::size::specs(&settings), peers_count(rest));
+                Some(
+                    r.resolve_profile(self.profile.as_deref(), Some(&host))?
+                        .recipe,
+                )
+            }
+            Some(r) => Some(r.clone()),
+            None => None,
+        })
+    }
+
     /// Serve options for this model alone.
     fn one(&self, rest: &[String]) -> Result<Options, Stop> {
         let mut options = Options::default();
         options.progress = self.progress.clone();
         options.build = crate::version::build();
-        let resolved = if let Some(r) = self.resolve_v2(rest)? {
-            Some(r)
-        } else {
-            match &self.recipe {
-                Some(r) if !r.profile.is_empty() => {
-                    let settings = tessera_frontend_settings::read();
-                    let host = crate::size::host(&crate::size::specs(&settings), peers_count(rest));
-                    Some(
-                        r.resolve_profile(self.profile.as_deref(), Some(&host))?
-                            .recipe,
-                    )
-                }
-                Some(r) => Some(r.clone()),
-                None => None,
-            }
-        };
+        let resolved = self.resolved(rest)?;
         // A given `--draft auto` needs the bundled drafter.
         let resolved = resolved.map(|mut r| {
             if rest.windows(2).any(|w| w[0] == "--draft" && w[1] == "auto") {
