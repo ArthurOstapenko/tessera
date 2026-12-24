@@ -186,36 +186,24 @@ fn l2_clip_fused() {
             floats([Heads, Hidden]),
             ids([Rows]),
         );
-        let (g, inputs) = match (with_scale, with_log) {
+        let mut inputs = vec![noise.tensor(vec![rows, heads, width])];
+        let g = match (with_scale, with_log) {
             (false, false) => {
                 let [x] = m.entry(EntryKind::Forward, [x_p]);
-                (
-                    m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))]),
-                    vec![noise.tensor(vec![rows, heads, width])],
-                )
+                m.finish([(Role::Logits, &x.l2_clip(1.0, 1e-3))])
             }
             (true, false) => {
                 let [x, w] = m.entry(EntryKind::Forward, [x_p, w_p]);
-                (
-                    m.finish([(Role::Logits, &x.mul(&w).l2_clip(1.0, 1e-3))]),
-                    vec![
-                        noise.tensor(vec![rows, heads, width]),
-                        noise.tensor(vec![heads, width]),
-                    ],
-                )
+                inputs.push(noise.tensor(vec![heads, width]));
+                m.finish([(Role::Logits, &x.mul(&w).l2_clip(1.0, 1e-3))])
             }
             (true, true) => {
                 let [x, w, pos] = m.entry(EntryKind::Forward, [x_p, w_p, p_p]);
                 let out = x.mul(&w).l2_clip(1.0, 1e-3).log_scale(&pos, 4.0, 0.5);
                 let pos_data: Vec<u32> = (0..rows as u32).map(|i| i * 3 + 1).collect();
-                (
-                    m.finish([(Role::Logits, &out)]),
-                    vec![
-                        noise.tensor(vec![rows, heads, width]),
-                        noise.tensor(vec![heads, width]),
-                        Tensor::u32(vec![rows], pos_data),
-                    ],
-                )
+                inputs.push(noise.tensor(vec![heads, width]));
+                inputs.push(Tensor::u32(vec![rows], pos_data));
+                m.finish([(Role::Logits, &out)])
             }
             (false, true) => unreachable!(),
         };

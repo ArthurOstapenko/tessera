@@ -91,7 +91,14 @@ fn add_norm_spec(k: &AddLaneNorm) -> RowSpec {
 }
 
 fn add_norm_launches(k: &AddLaneNorm, step: &Step) -> Vec<Launch> {
-    row_launches(k, add_norm_spec(k), step, k.base.rows, k.base.eps, (0, 0))
+    row_launches(
+        k,
+        add_norm_spec(k),
+        step,
+        k.base.rows,
+        [k.base.eps; 2],
+        [(0, 0); 2],
+    )
 }
 
 fn add_norm_source(k: &AddLaneNorm) -> Source {

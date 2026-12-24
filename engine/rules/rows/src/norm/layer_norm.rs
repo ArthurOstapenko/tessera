@@ -132,7 +132,7 @@ fn ln_spec(k: &LayerNorm) -> RowSpec {
 }
 
 fn ln_launches(k: &LayerNorm, step: &Step) -> Vec<Launch> {
-    row_launches(k, ln_spec(k), step, k.rows, k.eps, (0, 0))
+    row_launches(k, ln_spec(k), step, k.rows, [k.eps; 2], [(0, 0); 2])
 }
 
 fn ln_source(k: &LayerNorm) -> Source {

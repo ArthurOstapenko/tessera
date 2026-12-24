@@ -8,7 +8,7 @@ use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
-use tessera_lower::{Device, Pins, lower};
+use tessera_lower::{Device, Pins, Plan, lower};
 use tessera_rule_cases::testing::{names, parity};
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::unary;
@@ -23,6 +23,15 @@ fn softmax_graph(width: usize, silu: bool) -> Graph {
     })
 }
 
+/// Plans `g` on `dev` and checks parity on noise.
+fn noise_parity(g: &Graph, rows: u64, seed: u64, dev: &Device, tol: f32, label: &str) -> Plan {
+    let sizes = [(Rows, rows)];
+    let inp = fill(g, &g.entries[0].inputs[0].ty, &sizes, &mut Noise(seed)).unwrap();
+    let plan = lower(g, 0, &sizes, dev).unwrap();
+    parity(g, &[], from_ref(&inp), tol, label, |_| plan.clone());
+    plan
+}
+
 /// Rows of `width` floats, 64 at most, then `f`.
 fn rows64(width: u64, f: impl FnOnce(&tessera_trace::Tensor) -> tessera_trace::Tensor) -> Graph {
     let dims = vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)];
@@ -32,7 +41,7 @@ fn rows64(width: u64, f: impl FnOnce(&tessera_trace::Tensor) -> tessera_trace::T
 #[test]
 fn lane_softmax_parity() {
     let cases = [
-        (3usize, 2usize, "lane_softmax"),
+        (3u64, 2usize, "lane_softmax"),
         (3, 17, "lane_softmax"),
         (4, 32, "lane_softmax"),
         (4, 128, "lane_softmax"),
@@ -42,18 +51,10 @@ fn lane_softmax_parity() {
     ];
     for (rows, width, want_kernel) in cases {
         let g = softmax_graph(width, false);
-        let sizes = [(Rows, rows as u64)];
-        let mut noise = Noise(19);
-        let inp = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
         let dev = Device::guess(&host()).favoring("lane_softmax");
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let got = names(&plan);
-        assert!(
-            got.contains(&want_kernel),
-            "rows={rows} width={width}: {got:?}"
-        );
         let label = format!("rows={rows} width={width}");
-        parity(&g, &[], from_ref(&inp), 1e-5, &label, |_| plan.clone());
+        let got = names(&noise_parity(&g, rows, 19, &dev, 1e-5, &label));
+        assert!(got.contains(&want_kernel), "{label}: {got:?}");
     }
 
     // Narrow forms run directly without widen or narrow steps.
@@ -65,21 +66,14 @@ fn lane_softmax_parity() {
     for (act, out_form, tol) in narrow_cases {
         for width in [64usize, 600, 9216] {
             let g = softmax_graph(width, true);
-            let sizes = [(Rows, 2u64)];
-            let mut noise = Noise(23);
-            let inp = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
             let dev = Device::guess(&host())
                 .favoring("lane_softmax")
                 .pinned(Pins::all(act).activations(act).outputs(out_form));
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
             let label = format!("form {}->{} width={width}", act.name(), out_form.name());
+            let plan = noise_parity(&g, 2, 23, &dev, tol, &label);
             let lane = plan.steps.iter().any(|s| s.rule == "lane_softmax");
             assert!(lane, "expected lane_softmax for {label}");
-            assert!(
-                !names(&plan).contains(&"widen"),
-                "unexpected widen for {label}"
-            );
-            parity(&g, &[], from_ref(&inp), tol, &label, |_| plan.clone());
+            assert!(!names(&plan).contains(&"widen"), "{label}");
         }
     }
 }

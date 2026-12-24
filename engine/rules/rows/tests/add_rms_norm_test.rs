@@ -213,15 +213,13 @@ fn plus_one_rms_parity() {
     run(true, 1536, true, 2, "block_add_norm1_save");
 }
 
-/// The plan is one `pair_rms_concat` step.
-fn one_pair(plan: &tessera_lower::Plan) {
-    assert_eq!(plan.steps.len(), 1);
-    assert_eq!(plan.steps[0].rule, "pair_rms_concat");
-}
-
 #[test]
 fn pair_rms_parity() {
     let device = gpu_device();
+    let one_pair = |plan: &tessera_lower::Plan| {
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].rule, "pair_rms_concat");
+    };
     for (rows, width) in [(1u64, 2304u64), (8, 2304), (4, 128)] {
         let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
         let p = || floats([Rows, Hidden]);
