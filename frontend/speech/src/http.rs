@@ -624,6 +624,7 @@ fn prepare_speech(
 
     let (refs, speaker_embed, history) =
         parse_refs(&body, speech.as_ref(), &model.knobs, voices_dir)?;
+    let tokens = speech.tokens().unwrap_or_else(|| model.tokens.clone());
     if q3 {
         let params = SpeechParams {
             max_frames,
@@ -635,7 +636,8 @@ fn prepare_speech(
             emit_pcm: true,
             emit_codes: false,
         };
-        let req = qwen3_tts::parse_text_req(&body, input, speech_ctx, params, &refs, speaker_embed)
+        let text = (input, tokens.as_ref());
+        let req = qwen3_tts::parse_text_req(&body, text, speech_ctx, params, &refs, speaker_embed)
             .map_err(|(p, m)| bad(m, p))?;
         return Ok(Prepared {
             speech,
@@ -661,7 +663,6 @@ fn prepare_speech(
         emit_pcm: true,
         emit_codes: need_codes,
     };
-    let tokens = speech.tokens().unwrap_or_else(|| model.tokens.clone());
     let first_rows = chunk_rows(
         tokens.as_ref(),
         model.info.context,

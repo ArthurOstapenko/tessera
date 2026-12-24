@@ -636,9 +636,11 @@ fn qwen3_tts_flow() {
     ] {
         assert_eq!(post(p, &b).0, 200);
     }
+    let long = format!(r#"{{"input":"{}"}}"#, "a".repeat(8192));
     for (b, want) in [
         (r#"{"input":"fail","stream":true}"#, 500),
         (r#"{"input":"hi","max_new_tokens":9000}"#, 400),
+        (long.as_str(), 400),
         (r#"{"input":"hi","language":42}"#, 400),
         (r#"{"input":"hi","non_streaming_mode":"yes"}"#, 400),
         (r#"{"input":"hi","x_vector_only_mode":1}"#, 400),
