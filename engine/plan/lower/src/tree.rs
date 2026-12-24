@@ -859,7 +859,7 @@ impl<'a> Tree<'a> {
             Term::Op(op) if op.keeps() || matches!(op, Op::Qsa(q) if q.block_cache.is_some())
         )
     }
-    pub(crate) fn output(&self, t: T) -> bool {
+    pub fn output(&self, t: T) -> bool {
         self.is_output[t.0 as usize]
     }
     /// Direct consumer nodes of `t`, in ascending order.

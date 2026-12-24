@@ -771,6 +771,8 @@ fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
     match_post_norm(tree, at, true)
 }
 
+pub use inject::hc_inject_i8g_fold;
+
 /// The norm at `x`, also writing an MXFP8 prep.
 pub fn hc_norm_fold(tree: &Tree, x: T, (m, k, len): (usize, usize, usize)) -> Option<Draft> {
     let draft = pn_draft(tree, peel_reshape(tree, x), false, true, Some(len))?;

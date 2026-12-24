@@ -9,6 +9,7 @@ mod grouped_mx4_prep;
 pub use grouped_mx4::match_swiglu_pair;
 pub use grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick_any};
 
+use tessera_cuda_kernels::hc_inject_i8g_fold;
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_device::{form_bf16 as plain_bf16, match_matmul};
 use tessera_graph::Order;
@@ -667,13 +668,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             && site.m >= tune.a8_max_aspect() * site.n;
         let shallow_k = site.k < tune.a8_min_k();
         let f32_out_pin = site.x_bf16 && !site.y_bf16;
-        let a8 = a8_want != 0
+        let a8_base = a8_want != 0
             && mode != Mode::Mv
-            && !skinny_n
             && !shallow_k
             && !f32_out_pin
             && site.m >= tune.a8_min_rows()
             && matches!(group, 32 | 64);
+        let prep_len = prep_a8_len(site.m, site.k);
+        let fold_draft = if a8_base {
+            hc_inject_i8g_fold(tree, site.x_t, at, (site.m, site.k, prep_len))
+        } else {
+            None
+        };
+        let a8 = a8_base && (!skinny_n || fold_draft.is_some());
         // Exact compute takes Mv: the tiles round f32 x.
         let exact_x = !site.x_bf16 && !a8 && tree.compute_at(at) != Compute::Bf16;
         let mode = if exact_x { Mode::Mv } else { mode };
@@ -793,7 +800,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 k: site.k,
                 x_bf16: site.x_bf16,
             };
-            let prep_draft = Draft::new(prep, [site.x_t], prep_a8_len(site.m, site.k));
+            let prep_draft = Draft::new(prep, [site.x_t], prep_len);
+            if let Some(fold_draft) = fold_draft {
+                if skinny_n {
+                    return Some(vec![fold_draft, draft]);
+                }
+                return Some(vec![
+                    prep_draft.choice(0),
+                    draft.clone().choice(0),
+                    fold_draft.choice(1),
+                    draft.choice(1),
+                ]);
+            }
             return Some(vec![prep_draft, draft]);
         }
         return Some(vec![draft]);

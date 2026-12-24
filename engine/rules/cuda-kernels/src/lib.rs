@@ -13,7 +13,7 @@ mod kit;
 mod route;
 mod shared_mlp;
 mod topk;
-pub use hc_post::hc_norm_fold;
+pub use hc_post::{hc_inject_i8g_fold, hc_norm_fold};
 
 pub use shared_mlp::{PLAIN_BODIES, SITU_BODIES};
 

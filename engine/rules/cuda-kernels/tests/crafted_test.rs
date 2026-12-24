@@ -4,14 +4,18 @@ use common::{
     assert_close, bf16_io, bits, cuda, exec, fixed_src, gb10_host, live_platform, live_runs,
 };
 use common::{shift_input, smlp, to_f32, tuned, typed};
+use tessera_cuda_int8 as _;
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows};
-use tessera_graph::{Composite, DType, Graph, NodeId, Op, Region};
+use tessera_graph::{
+    Composite, DType, DimExpr, Graph, NodeId, Op, PathSeg, Region, Row, Shape, Stage, TensorType,
+    View,
+};
 use tessera_interp::{Tensor, run};
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, named};
+use tessera_lower::form::{ActDtype, BF16_FORM, F16_FORM, F32_FORM, named};
 use tessera_lower::module::bare_bounds;
 use tessera_lower::{
     Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, Source, knob_faults, lower,
@@ -20,7 +24,7 @@ use tessera_rocm_kernels as _;
 use tessera_rule_cases::testing::names;
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
 use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart};
-use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, wide_top_k};
+use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, push_node, wide_top_k};
 use tessera_testkit::{Noise, max_abs_diff, x_pair_of};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
@@ -503,6 +507,44 @@ fn nonfinite_scale_declines() {
         let g = g_inj(4, 2560, true, 4, true, s1, s2);
         let p = lower(&g, 0, &[(Rows, 64)], &dev).unwrap();
         assert!(p.steps.iter().all(|x| x.rule != PNI));
+    }
+}
+/// Non-root inject folds per-128 a8 prep safely.
+#[test]
+fn hc_fold_nonroot() {
+    let mut plat = gb10_host();
+    plat.limits.dynamic_group_bytes = 99 << 10;
+    let mut pins = bf16_io(Pins::default()).pin("w_inj", BF16_FORM);
+    pins = pins.pin("w_dn", named("q8_0").unwrap());
+    pins.act_dtypes.dense = ActDtype::Int8;
+    let dev = Device::default().on(plat).pinned(pins);
+    let dev = dev.with_compute(Compute::Bf16);
+    for (n, two, skip, i8g) in [(4, 0, true, 1), (8, 0, false, 1), (4, 1, false, 2)] {
+        let mut g = g_inj(4, 256, true, n, true, 0.25, 2.0);
+        let (inj, hn) = (g.entries[0].outputs[0].node, g.entries[0].outputs[1].node);
+        let [r, c1, c256]: [DimExpr; 3] = [Rows.into(), 1.into(), 256.into()];
+        let wd = vec![c256.clone(), 1024u64.into()];
+        let mut w = g.weights[0].clone();
+        (w.path, w.ty.shape) = (vec![PathSeg::Field("w_dn".into())], Shape(wd.clone()));
+        g.weights.extend(std::iter::repeat_n(w, 1 + two));
+        let mut add = |op, a, d| push_node(&mut g, op, a, TensorType::new(d, DType::Bf16));
+        let wn = add(Op::Weight(1), vec![], wd.clone());
+        let mm = add(Op::Matmul, vec![hn, wn], vec![r.clone(), c256.clone()]);
+        let ir = vec![r.clone(), n.into(), c1];
+        let out0 = add(Op::View(View::Reshape(Shape(ir.clone()))), vec![inj], ir);
+        let mut out1 = mm;
+        if two != 0 {
+            let wn2 = add(Op::Weight(2), vec![], wd);
+            let mm2 = add(Op::Matmul, vec![hn, wn2], vec![r.clone(), c256.clone()]);
+            out1 = add(Op::Row(Row(vec![Stage::Add])), vec![mm, mm2], vec![r, c256]);
+        }
+        (g.entries[0].outputs[0].node, g.entries[0].outputs[1].node) = (out0, out1);
+        let p = lower(&g, 0, &[(Rows, 1024)], &dev).unwrap();
+        let cnt = |x| p.steps.iter().filter(|s| s.kernel.name() == x).count();
+        assert_eq!((cnt("cuda_int8_g"), cnt("cuda_int8_g_prep_a8")), (i8g, 0));
+        let pni = p.steps.iter().find(|s| s.kernel.name() == PNI).unwrap();
+        let src = fixed_src(pni.kernel.source(), Backend::Cuda);
+        assert!(src.contains("HCP_FOLD_I8G 1") && src.contains("HCP_SKIP_HN 1") == skip);
     }
 }
 /// Extreme 1e20f pre-scale stability for fast and wide paths.

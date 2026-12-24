@@ -11,7 +11,7 @@ use tessera_lower::{
 use super::{
     MAX_INJ, RocmNormCfg, RocmPostTune, RocmTune, base, flag_bf16, flag_bytes, flag_form,
     form_bf16, match_hc_post_norm, norm_needs, norm_setup, norm_smem, norm_source, norm_stream,
-    norm_threads,
+    norm_threads, peel_reshape, with_cuda_define,
 };
 
 /// Minimum rows where 1 block/row beats parallel small-M kernels.
@@ -39,15 +39,19 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     emits = pni_emits,
     emits_at = pni_emits_at,
     needs = norm_needs(self.hidden, self.rocm, self.rocm_tune.norm_256, true),
-    source = norm_source(self.tune, self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj), self.slots, self.hidden, self.flags, self.rocm.then_some(RocmNormCfg { tune: self.rocm_tune, hc: self.hc, n_inj: Some(self.n_inj) })),
+    source = pni_source(self),
     launches = pni_launches,
     load = pni_load,
     load_key = load_key((
         self.rows, self.hc, self.hidden, self.n_inj, self.flags, self.inj_flags,
-        self.gated, self.s1.to_bits(), self.s2.to_bits(), (self.tune, self.rocm, self.rocm_waves, self.rocm_tune, self.slots),
+        self.gated, self.s1.to_bits(), self.s2.to_bits(),
+        (self.tune, self.rocm, self.rocm_waves, self.rocm_tune, self.slots, self.fold_i8g, self.skip_hn),
     )),
-    row_slice = (rows, 1, 33, 0b110_0111, 0, 0),
-    stream_io = (norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, true) * 0b010_0011, norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, true) * 4),
+    row_slice = (rows, 1, if self.fold_i8g { self.rows + 1 } else { 33 }, 0b110_0111, 0, 0),
+    stream_io = (
+        if self.fold_i8g { 0 } else { norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, true) * 0b010_0011 },
+        if self.fold_i8g { 0 } else { norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, true) * 4 },
+    ),
     pdl,
 )]
 struct HcPostNormInject {
@@ -66,6 +70,33 @@ struct HcPostNormInject {
     rocm_waves: Option<usize>,
     rocm_tune: RocmPostTune,
     slots: usize,
+    /// Whether output 0 is folded per-128 int8 prep.
+    fold_i8g: bool,
+    /// Whether `hn` has no external readers.
+    skip_hn: bool,
+}
+
+fn pni_source(k: &HcPostNormInject) -> tessera_lower::Source {
+    let mut s = norm_source(
+        k.tune,
+        k.rocm_waves,
+        inject_entry(k.gated, k.flags, k.n_inj),
+        k.slots,
+        k.hidden,
+        k.flags,
+        k.rocm.then_some(RocmNormCfg {
+            tune: k.rocm_tune,
+            hc: k.hc,
+            n_inj: Some(k.n_inj),
+        }),
+    );
+    if k.fold_i8g {
+        s = with_cuda_define(s, "HCP_FOLD_I8G", 1);
+    }
+    if k.skip_hn {
+        s = with_cuda_define(s, "HCP_SKIP_HN", 1);
+    }
+    s
 }
 
 fn pni_accepts(k: &HcPostNormInject, i: usize, f: &dyn Stored) -> bool {
@@ -78,14 +109,18 @@ fn pni_accepts(k: &HcPostNormInject, i: usize, f: &dyn Stored) -> bool {
 }
 
 fn pni_emits(k: &HcPostNormInject, f: &dyn Stored) -> bool {
+    if k.fold_i8g {
+        return f.name() == "f32";
+    }
     form_bf16(f) == Some((k.inj_flags & 1) != 0)
 }
 
 fn pni_emits_at(k: &HcPostNormInject, out: usize, f: &dyn Stored) -> bool {
-    let want = match out {
-        0 => (k.inj_flags & 1) != 0,
-        1 => flag_bf16(k.flags, 4),
-        2 => flag_bf16(k.flags, 5),
+    let want = match out.checked_sub(usize::from(k.fold_i8g)) {
+        None => return f.name() == "f32",
+        Some(0) => (k.inj_flags & 1) != 0,
+        Some(1) => flag_bf16(k.flags, 4),
+        Some(2) => flag_bf16(k.flags, 5),
         _ => return false,
     };
     form_bf16(f) == Some(want)
@@ -93,10 +128,15 @@ fn pni_emits_at(k: &HcPostNormInject, out: usize, f: &dyn Stored) -> bool {
 
 fn pni_launches(k: &HcPostNormInject, step: &Step) -> Vec<Launch> {
     let n_in = if k.gated { 7 } else { 5 };
-    let tail = [
-        step.out_at(0),
-        step.out_at(1),
-        step.out_at(2),
+    let mut args: Vec<Arg> = (0..n_in).map(|i| step.read(i)).collect();
+    if k.fold_i8g {
+        args.push(step.out_at(0));
+    }
+    let o0 = usize::from(k.fold_i8g);
+    args.extend([
+        step.out_at(o0),
+        step.out_at(o0 + 1),
+        step.out_at(o0 + 2),
         Arg::count(k.rows),
         Arg::count(k.hc),
         Arg::count(k.hidden),
@@ -106,8 +146,7 @@ fn pni_launches(k: &HcPostNormInject, step: &Step) -> Vec<Launch> {
         Arg::value(&k.s2),
         Arg::count(usize::from(k.flags)),
         Arg::count(usize::from(k.inj_flags)),
-    ];
-    let args = (0..n_in).map(|i| step.read(i)).chain(tail).collect();
+    ]);
     let nt = norm_threads(k.hidden, k.rocm, k.rocm_tune.norm_256, true);
     vec![Launch {
         args,
@@ -136,12 +175,22 @@ fn pni_load(k: &HcPostNormInject, _: usize) -> Option<Load> {
     }
     let nt = norm_threads(k.hidden, k.rocm, k.rocm_tune.norm_256, true);
     let inj_b = if (k.inj_flags & 1) != 0 { 2 } else { 4 } * k.rows * k.n_inj;
+    let hn_b = if k.skip_hn {
+        0.0
+    } else {
+        flag_bytes(k.flags, 4, h_el)
+    };
+    let fold_b = if k.fold_i8g {
+        (h_el + k.rows * (k_dim / 128) * 4) as f64
+    } else {
+        0.0
+    };
     Some(Load {
         threads: k.rows * nt,
         group: nt,
         trips: (k.hc * k.hidden.div_ceil(nt * 8)) as f64,
         reads,
-        written: flag_bytes(k.flags, 4, h_el) + flag_bytes(k.flags, 5, h_el) + inj_b as f64,
+        written: hn_b + flag_bytes(k.flags, 5, h_el) + inj_b as f64 + fold_b,
         flight: nt as f64,
         group_bytes: norm_smem(nt, true) as f64,
         ..Load::default()
@@ -158,7 +207,16 @@ fn peel_scale(tree: &Tree, id: T, form_inner: bool) -> Option<(T, f32, bool)> {
     })?
 }
 
-fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
+struct PniSite {
+    kernel: HcPostNormInject,
+    reads: Vec<T>,
+    mat_id: T,
+    hn_id: T,
+    post_id: T,
+    total: usize,
+}
+
+fn match_pni_site(tree: &Tree, at: T, rocm: bool) -> Option<PniSite> {
     let inj_out_bf16 = form_bf16(tree.node(at).form)?;
     let (sig_id, s2, round_sig) = peel_scale(tree, at, true)?;
     if tree.node(sig_id).term != Term::Stage(Stage::Act(Act::Sigmoid)) {
@@ -241,12 +299,113 @@ fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, S
         rocm_waves,
         rocm_tune,
         slots,
+        fold_i8g: false,
+        skip_hn: false,
     };
+    Some(PniSite {
+        kernel,
+        reads,
+        mat_id,
+        hn_id,
+        post_id: m.post_id,
+        total: m.pm.total,
+    })
+}
+
+fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
+    let s = match_pni_site(tree, at, rocm)?;
     Some(Ok(vec![
-        Draft::new(kernel, reads, m.pm.rows * n_inj)
-            .also(hn_id, m.pm.total)
-            .also(m.post_id, m.pm.total),
+        Draft::new(s.kernel, s.reads, s.kernel.rows * s.kernel.n_inj)
+            .also(s.hn_id, s.total)
+            .also(s.post_id, s.total),
     ]))
+}
+
+/// Folds `hc_post_norm_inject` with per-128 int8 prep.
+pub fn hc_inject_i8g_fold(
+    tree: &Tree,
+    x_t: T,
+    dn_at: T,
+    (m, k, len): (usize, usize, usize),
+) -> Option<Draft> {
+    let hn_id = peel_reshape(tree, x_t);
+    if !tree.root(hn_id) {
+        return None;
+    }
+    for &u in tree.users(hn_id) {
+        let node = tree.node(u);
+        if node.term != Term::Op(Op::Matmul) || node.args[0] != hn_id {
+            continue;
+        }
+        // Walk to the outermost inject match.
+        let mut cur = u;
+        let mut matched = None;
+        for _ in 0..=6 {
+            if let Some(site) = match_pni_site(tree, cur, false) {
+                matched = Some((cur, site));
+            }
+            let &[next] = tree.users(cur) else {
+                break;
+            };
+            cur = next;
+        }
+        let Some((inj_id, mut s)) = matched else {
+            continue;
+        };
+        if !tree.root(inj_id)
+            && !tree
+                .users(inj_id)
+                .iter()
+                .all(|&usr| matches!(tree.node(usr).term, Term::Op(_)))
+        {
+            continue;
+        }
+        let max_fast_hidden =
+            norm_threads(s.kernel.hidden, false, false, true) * s.kernel.slots * 8;
+        if s.hn_id != hn_id
+            || s.kernel.rows != m
+            || s.kernel.hc * s.kernel.hidden != k
+            || !s.kernel.hidden.is_multiple_of(128)
+            || s.kernel.hidden > max_fast_hidden
+        {
+            continue;
+        }
+        let mut dn_branch = dn_at;
+        let mut c = x_t;
+        let mut branch_ok = true;
+        while c != hn_id {
+            if tree.output(c) || tree.users(c) != [dn_branch] {
+                branch_ok = false;
+                break;
+            }
+            dn_branch = c;
+            c = tree.node(c).args[0];
+        }
+        let early = inj_id.0 >= dn_at.0
+            || [inj_id, hn_id, s.post_id].into_iter().any(|w| {
+                tree.users(w)
+                    .iter()
+                    .any(|&u| u != dn_branch && inj_id.0 < u.0 && u.0 < dn_at.0)
+            });
+        if early {
+            continue;
+        }
+        s.kernel.fold_i8g = true;
+        s.kernel.skip_hn = s.kernel.n_inj <= 4
+            && branch_ok
+            && !tree.output(hn_id)
+            && tree
+                .users(hn_id)
+                .iter()
+                .all(|&usr| usr == s.mat_id || usr == dn_branch);
+        return Some(
+            Draft::new(s.kernel, s.reads, len)
+                .also(inj_id, s.kernel.rows * s.kernel.n_inj)
+                .also(s.hn_id, s.total)
+                .also(s.post_id, s.total),
+        );
+    }
+    None
 }
 
 fn check_post_inject(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
