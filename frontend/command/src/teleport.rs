@@ -174,8 +174,16 @@ pub fn platform(uname: &str) -> Option<(&'static str, &'static str)> {
     Some((found.1, found.2))
 }
 
+/// `root` as a sh word. Only a leading `$HOME` expands.
+pub(crate) fn root_word(root: &str) -> String {
+    match root.strip_prefix("$HOME") {
+        Some(r) if r.is_empty() || r.starts_with('/') => format!("\"$HOME\"{}", quote(r)),
+        _ => quote(root),
+    }
+}
+
 fn probe(host: &str, root: &str) -> Result<Host, String> {
-    let out = shell(host, &format!("uname -sm; echo \"{root}\""))?;
+    let out = shell(host, &format!("uname -sm; echo {}", root_word(root)))?;
     let (uname, root) = out.split_once('\n').ok_or(format!("{host}: no uname"))?;
     let (platform, asset) = platform(uname).ok_or(format!("{host}: no build for {uname}"))?;
     let root = root.trim().to_string();

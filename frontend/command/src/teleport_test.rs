@@ -14,6 +14,8 @@ fn maps_uname() {
     assert_eq!(arm, Some(("aarch64-linux", "tesserax-linux-arm64")));
     assert_eq!(platform("Linux riscv64"), None);
     assert_eq!(quote("a'b"), r"'a'\''b'");
+    assert_eq!(crate::teleport::root_word("$HOME/a"), r#""$HOME"'/a'"#);
+    assert_eq!(crate::teleport::root_word("$(id)/$HOME"), "'$(id)/$HOME'");
 }
 
 #[test]
