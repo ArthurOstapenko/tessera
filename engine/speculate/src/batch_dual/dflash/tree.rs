@@ -57,7 +57,8 @@ impl<'a> Round<'a, DFlash<'a>> {
             return None;
         }
         let item = &self.active[jobs[0].active_idx];
-        if item.seq.guided.is_some() || item.seq.request.min_tokens != 0 {
+        if item.seq.guided.is_some() || item.seq.request.min_tokens != 0 || item.seq.live.is_some()
+        {
             return None;
         }
         Some(tcfg)

@@ -1,8 +1,11 @@
 //! Slot restore, retire and release for `BatchCore`.
 
-use super::{BatchCore, Snap};
+use super::{ActiveSeq, BatchCore, Snap};
+use crate::spec_loop::fnv_u32;
+use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Error, Kept, KeptGrowSnapshot, Lanes, LanesSnapshot, VisualPrompt, match_key, release_snaps,
+    Error, Kept, KeptGrowSnapshot, Lanes, LanesSnapshot, Pick, Request, Row, Sink, TokenLogprob,
+    VisualPrompt, match_key, release_snaps,
 };
 
 impl BatchCore<'_> {
@@ -172,4 +175,57 @@ impl BatchCore<'_> {
             self.retire(slot, Vec::new(), None);
         }
     }
+
+    /// Builds `ActiveSeq` after picking `anchor` for a finished prompt.
+    pub fn accept_prefill(
+        &mut self,
+        slot: u32,
+        request: Request,
+        sink: Option<Sink>,
+        sampler: Sampler,
+        (anchor, anchor_lp): (u32, Option<TokenLogprob>),
+    ) -> (ActiveSeq, bool) {
+        let (n, history) = (request.tokens.len(), request.tokens.clone());
+        fnv_u32(&mut self.hash, anchor);
+        let mut act = ActiveSeq::fresh(slot, request, sink, history, (n, anchor), sampler);
+        let (done, _) = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
+        let ended = done.is_some() || (self.target.rank().is_none() && act.cancelled);
+        (act, ended)
+    }
+
+    /// Max suffix draft tokens allowed for `seq` across `streams`.
+    pub(crate) fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
+        let per = (self.prefill_chunk.min(self.max_ctx) / streams.max(1)).saturating_sub(1);
+        let tier_cap = self
+            .target
+            .lanes()
+            .filter(|l| l.tiered())
+            .map_or(usize::MAX, |l| {
+                ((seq.start / l.page) + 1) * l.page - (seq.start + 1)
+            });
+        seq.room(self.max_ctx)
+            .min(self.target.exact_tail_slack())
+            .min(per)
+            .min(tier_cap)
+    }
+}
+
+/// Builds verify rows, spans, and how each row picks.
+pub(crate) fn verify_rows<T>(
+    active: &[T],
+    max_ctx: usize,
+    seq_of: impl Fn(&T) -> &ActiveSeq,
+) -> (Vec<Row>, Vec<(usize, usize)>, Vec<Pick>) {
+    let mut rows = Vec::new();
+    let mut spans = Vec::with_capacity(active.len());
+    let mut picks = Vec::new();
+    for item in active {
+        let seq = seq_of(item);
+        let k = seq.drafts.len().min(seq.room(max_ctx));
+        spans.push((rows.len(), k));
+        let drafts = &seq.drafts[..k];
+        picks.extend(Pick::of(&seq.request, &seq.sampler, drafts, rows.len()));
+        seq.verify(&mut rows, k);
+    }
+    (rows, spans, picks)
 }

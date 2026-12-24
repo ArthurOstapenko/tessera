@@ -5,14 +5,14 @@ use crate::batch_dual::{DualCfg, DualPeer, dual_shrink_pool, finish_admit_grow};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
-use crate::spec_loop::{FNV_SEED, fnv_u32, span};
+use crate::spec_loop::{FNV_SEED, span};
 use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Marks, Pick, Reason, Request, Row,
-    Sink, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len, pad_cut,
-    prompt_tail_split, split_len,
+    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Marks, Reason, Request, Row, Sink,
+    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len, pad_cut, prompt_tail_split,
+    split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
@@ -64,6 +64,7 @@ pub struct BatchCore<'a> {
     pub waiting: VecDeque<(Request, Sink)>,
     pub(crate) free: Vec<u32>,
     pub kept: Option<Kept>,
+    pub(crate) live: Vec<Option<tessera_engine_hooks::Live>>,
     pub(crate) headroom: usize,
     pub(crate) admit: Box<dyn admit::Admit>,
     /// KV pool growth, then idle pool size, as percents.
@@ -78,7 +79,7 @@ pub struct BatchCore<'a> {
     pub load: LoadGauge,
     visual_reuse: bool,
     /// Max tokens past a boundary before any ring wraps.
-    slack: usize,
+    pub(crate) slack: usize,
 }
 
 impl<'a> BatchCore<'a> {
@@ -111,6 +112,7 @@ impl<'a> BatchCore<'a> {
             waiting: VecDeque::new(),
             free,
             kept,
+            live: (0..slots).map(|_| None).collect(),
             headroom: admit::Headroom::DEFAULT_ROWS,
             admit: Box::new(admit::Headroom::default()),
             pool: [200, 200],
@@ -196,61 +198,9 @@ impl<'a> BatchCore<'a> {
             mrope_delta,
         }
     }
-
-    /// Builds `ActiveSeq` after picking `anchor` for a finished prompt.
-    pub fn accept_prefill(
-        &mut self,
-        slot: u32,
-        request: Request,
-        sink: Option<Sink>,
-        sampler: Sampler,
-        (anchor, anchor_lp): (u32, Option<TokenLogprob>),
-    ) -> (ActiveSeq, bool) {
-        let (n, history) = (request.tokens.len(), request.tokens.clone());
-        fnv_u32(&mut self.hash, anchor);
-        let mut act = ActiveSeq::fresh(slot, request, sink, history, (n, anchor), sampler);
-        let (done, _) = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
-        let ended = done.is_some() || (self.target.rank().is_none() && act.cancelled);
-        (act, ended)
-    }
-
-    /// Max suffix draft tokens allowed for `seq` across `streams`.
-    pub(crate) fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
-        let per = (self.prefill_chunk.min(self.max_ctx) / streams.max(1)).saturating_sub(1);
-        let tier_cap = self
-            .target
-            .lanes()
-            .filter(|l| l.tiered())
-            .map_or(usize::MAX, |l| {
-                ((seq.start / l.page) + 1) * l.page - (seq.start + 1)
-            });
-        seq.room(self.max_ctx)
-            .min(self.target.exact_tail_slack())
-            .min(per)
-            .min(tier_cap)
-    }
 }
 
-/// Builds verify rows, spans, and how each row picks.
-pub fn verify_rows<T>(
-    active: &[T],
-    max_ctx: usize,
-    seq_of: impl Fn(&T) -> &ActiveSeq,
-) -> (Vec<Row>, Vec<(usize, usize)>, Vec<Pick>) {
-    let mut rows = Vec::new();
-    let mut spans = Vec::with_capacity(active.len());
-    let mut picks = Vec::new();
-    for item in active {
-        let seq = seq_of(item);
-        let k = seq.drafts.len().min(seq.room(max_ctx));
-        spans.push((rows.len(), k));
-        let drafts = &seq.drafts[..k];
-        picks.extend(Pick::of(&seq.request, &seq.sampler, drafts, rows.len()));
-        seq.verify(&mut rows, k);
-    }
-    (rows, spans, picks)
-}
-
+pub(crate) use slots::verify_rows;
 pub(crate) use tessera_engine_hooks::prefill_len;
 pub(crate) use tessera_engine_hooks::{retire_finished, retire_from};
 
@@ -273,6 +223,7 @@ pub struct ActiveSeq {
     pub history: Vec<u32>,
     pub(crate) sampler: Sampler,
     pub(crate) guided: Option<GuidedSeq>,
+    pub(crate) live: Option<tessera_engine_hooks::LiveId>,
 }
 
 impl ActiveSeq {

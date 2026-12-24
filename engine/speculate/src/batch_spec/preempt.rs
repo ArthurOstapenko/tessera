@@ -73,6 +73,7 @@ impl ActiveSeq {
             history,
             sampler,
             guided: None,
+            live: None,
         }
     }
 }

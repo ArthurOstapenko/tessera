@@ -1,10 +1,15 @@
-use std::sync::Arc;
 use tessera_engine::testing::{
-    answer, collect_ids, host_settings, image, open_engine, req, toy_decoder,
+    answer, collect_ids, float_weights, host_settings, open_engine, req, toy_decoder,
 };
-use tessera_engine::{Batch, Fair, Recipe, Request, VisualPrompt, VisualSpan, qwen35};
-use tessera_parity::live_sequences;
+use tessera_engine::{Batch, Fair, Recipe, Request, qwen35};
+use tessera_models::decoder::{Config as DecConfig, stepper as dec_stepper};
+use tessera_models::dflash::{self, TargetSpec};
+use tessera_models::hy4::{self, PlainLatent, dfly};
+use tessera_models::keys::{Keys, Offered};
+use tessera_models::shared::Swiglu;
+use tessera_parity::{check_dflash_live, check_dfly_live, check_visual_live, live_sequences};
 use tessera_testkit::{Noise, max_abs_diff, weights};
+use tessera_trace::Norm;
 
 #[test]
 fn dense_matches_fresh() {
@@ -75,79 +80,11 @@ fn visual_live_matches_fresh() {
     let mut recipe = Recipe::default();
     recipe.shape.parse("kv:snap_floor_mib=0").unwrap();
     let open = || open_engine(&g, &w, 48, &recipe, &host_settings());
-    let ids: Vec<u32> = (0..vocab).collect();
-    let vis1 = Arc::new(image(2, [1, 2], vec![2.5; 2 * h]));
-    let vis1_alt = Arc::new(image(2, [1, 2], vec![-2.5; 2 * h]));
-    let vis2 = Arc::new(VisualPrompt {
-        embeddings: [vec![2.5; 2 * h], vec![-1.5; 2 * h]].concat(),
-        hidden: h,
-        spans: vec![
-            VisualSpan {
-                pos: 2,
-                len: 2,
-                embed_off: 0,
-                grid_h: 1,
-                grid_w: 2,
-                row_stride: 2,
-            },
-            VisualSpan {
-                pos: 7,
-                len: 2,
-                embed_off: 2,
-                grid_h: 1,
-                grid_w: 2,
-                row_stride: 2,
-            },
-        ],
-    });
-    let p_a = [1, 3, 9, 9, 4, 5];
-    let p_b = [1, 3, 9, 9, 4, 5, 6, 7];
-    let p_c = [1, 3, 9, 9, 4, 5, 8, 9, 9, 10];
-    let fresh = |toks: &[u32], vis: Option<Arc<VisualPrompt>>| {
-        let mut e = open();
-        let mut b = Batch::new(&mut e, Box::new(Fair));
-        let id = b.live_open().unwrap();
-        b.live_set_visual(id, toks, vis).unwrap();
-        b.live_peek(id, &ids).unwrap()
-    };
-    let (want_a, want_alt, want_b, want_c) = (
-        fresh(&p_a, Some(vis1.clone())),
-        fresh(&p_a, Some(vis1_alt.clone())),
-        fresh(&p_b, Some(vis1.clone())),
-        fresh(&p_c, Some(vis2.clone())),
-    );
-    assert!(max_abs_diff(&want_a, &want_alt) > 1e-3);
     let mut e = open();
     let mut b = Batch::new(&mut e, Box::new(Fair));
     b.reuse();
-    let id = b.live_open().unwrap();
-    assert_eq!(b.live_set_visual(id, &p_a, Some(vis1.clone())).unwrap(), 0);
-    let mark = b.live_mark(id).unwrap();
-    assert_eq!(
-        b.live_set_visual(id, &p_b, Some(vis1.clone())).unwrap(),
-        p_a.len()
-    );
-    assert!(max_abs_diff(&b.live_peek(id, &ids).unwrap(), &want_b) < 1e-5);
-    let (tx, rx) = std::sync::mpsc::channel();
-    b.live_generate(id, req(&[], 2), Box::new(move |e| tx.send(e).is_ok()))
-        .unwrap();
-    while b.step().unwrap() {}
-    let mut ge = open();
-    let want_gen = collect_ids(&answer(
-        &mut Batch::new(&mut ge, Box::new(Fair)),
-        Request {
-            visual: Some((*vis1).clone()),
-            ..req(&p_b, 2)
-        },
-    ));
-    assert_eq!(collect_ids(&rx.try_iter().collect::<Vec<_>>()), want_gen);
-    b.live_rewind(id, mark).unwrap();
-    assert!(max_abs_diff(&b.live_peek(id, &ids).unwrap(), &want_a) < 1e-5);
-    assert_eq!(b.live_set_visual(id, &p_c, Some(vis2)).unwrap(), p_a.len());
-    assert!(max_abs_diff(&b.live_peek(id, &ids).unwrap(), &want_c) < 1e-5);
-    assert!(b.live_set_visual(id, &p_a, Some(vis1_alt)).unwrap() < 2);
-    assert!(max_abs_diff(&b.live_peek(id, &ids).unwrap(), &want_alt) < 1e-5);
-    b.live_close(id);
+    check_visual_live(&mut b, |b| b.step().unwrap(), &open, h, vocab, 2);
+    let p_a = [1, 3, 9, 9, 4, 5];
     let mut plain_e = open();
     let plain_want = collect_ids(&answer(
         &mut Batch::new(&mut plain_e, Box::new(Fair)),
@@ -163,4 +100,57 @@ fn visual_live_matches_fresh() {
         )),
         plain_want
     );
+}
+
+#[test]
+fn dflash_live() {
+    for (slots, window) in [(2u64, None), (1, None), (2, Some(8))] {
+        let mut c = DecConfig::toy(slots, 48);
+        (c.tied, c.stack.taps) = (false, vec![1, 2]);
+        let spec = TargetSpec {
+            vocab: c.stack.vocab,
+            hidden: c.stack.hidden,
+            layers: c.stack.layers,
+            tied: false,
+        };
+        let mut dc = dflash::Config::toy(&spec, 4, 0, slots, 48);
+        dc.sliding_window = window;
+        let (tg, dg) = (
+            dec_stepper::<Norm, Swiglu>(&c),
+            dflash::stepper::<Norm>(&dc),
+        );
+        let (tw, dw) = (weights(&tg, &mut Noise(89)), float_weights(&dg, 97));
+        let one = slots == 1 || window.is_some();
+        check_dflash_live(&tg, &dg, &tw, &dw, slots, c.stack.vocab as u32, one);
+    }
+}
+
+#[test]
+fn dfly_live() {
+    for slots in [2u64, 1] {
+        let mut cfg = hy4::Config::hy4_small();
+        (cfg.stack.max_seqs, cfg.stack.max_context) = (slots, 48);
+        let offer = [Offered::value(
+            "dfly",
+            serde_json::json!({
+                "dfly_num_hidden_layers": 1,
+                "dfly_target_kv_layers": [1],
+                "dfly_intermediate_size": 48,
+                "dfly_mask_token_id": cfg.stack.vocab - 1,
+            }),
+        )];
+        let dcfg = dfly::DflyConfig::read(&mut Keys::new(&offer), &cfg, 3).unwrap();
+        cfg.stack.taps = dcfg.target_taps(cfg.stack.layers);
+        let (tg, dg) = (hy4::stepper::<PlainLatent>(&cfg), dfly::stepper(&dcfg));
+        let (tw, dw) = (weights(&tg, &mut Noise(109)), float_weights(&dg, 113));
+        check_dfly_live(
+            &tg,
+            &dg,
+            &tw,
+            &dw,
+            dcfg.mask_token,
+            slots,
+            cfg.stack.vocab as u32,
+        );
+    }
 }

@@ -582,6 +582,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             let ctx = (self.core.max_ctx, &mut self.core.hash);
             let v = item.seq.verified((off, k), &mut out, ctx, rule);
             v.mark(&mut keep);
+            let live_slot = item.seq.live.is_some().then_some(item.seq.slot);
             let trackers = (&mut item.seq, &mut item.rates, &mut item.spec);
             let adaptive = &mut self.cfg.adaptive;
             observe_verified(
@@ -592,6 +593,11 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 &v.committed,
             );
             D::verified(item, &v);
+            if let Some(slot) = live_slot {
+                let tap =
+                    (v.keep_n > 0).then_some((&raw_taps, off + v.keep_n - 1, self.cfg.tap_width));
+                self.core.note_live_verify(slot, v.old_start + 1 + k, tap)?;
+            }
             agree_sums_u32s(self.core.target, &[self.core.hash, u32::from(v.fin)])?;
             match v.fin {
                 true => {

@@ -50,7 +50,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         self.counts() != (0, 0)
     }
 
-    fn counts(&self) -> (usize, usize) {
+    pub(crate) fn counts(&self) -> (usize, usize) {
         let running = self.active.len() + self.prefilling.len();
         (running, self.core.waiting.len() + self.draft.parked())
     }
@@ -118,8 +118,12 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         true
     }
 
-    fn shrink_idle(&mut self) -> Result<(), Error> {
-        if !self.active.is_empty() || !self.prefilling.is_empty() || self.draft.parked() > 0 {
+    pub(crate) fn shrink_idle(&mut self) -> Result<(), Error> {
+        if !self.active.is_empty()
+            || !self.prefilling.is_empty()
+            || self.draft.parked() > 0
+            || self.core.any_live()
+        {
             return Ok(());
         }
         D::shrink_pool(self)

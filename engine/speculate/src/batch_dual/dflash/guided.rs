@@ -12,7 +12,7 @@ use crate::spec_len::{BatchSkip, SkipEvent, SpecStats};
 use crate::spec_loop::{fnv_u32, span};
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Allowed, Error, Hooks, TapsBuf, TapsIn, TokenLogprob};
+use tessera_engine_hooks::{Allowed, Error, Hooks, Row, TapsBuf, TapsIn, TokenLogprob};
 use tessera_lower::Wants;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_draft::{Drafter, TapJob};
@@ -90,6 +90,35 @@ impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
 }
 
 impl<'a> Round<'a, DFlash<'a>> {
+    pub(super) fn warm_ple(&mut self, finished: Option<&[bool]>) {
+        if !self.core.target.has_ple() {
+            return;
+        }
+        let mut rows = Vec::with_capacity(self.active.len() * 4);
+        for (i, item) in self.active.iter().enumerate() {
+            if finished.is_some_and(|f| f[i]) {
+                continue;
+            }
+            let (slot, start, anchor) = (item.seq.slot, item.seq.start, item.seq.anchor);
+            rows.push(Row {
+                slot,
+                position: start as u32,
+                token: anchor,
+            });
+            let room = item.seq.room(self.core.max_ctx);
+            for (k, &token) in item.seq.drafts.iter().take(room).enumerate() {
+                rows.push(Row {
+                    slot,
+                    position: (start + 1 + k) as u32,
+                    token,
+                });
+            }
+        }
+        if !rows.is_empty() {
+            self.core.target.warm_ple(rows);
+        }
+    }
+
     /// Finishes final-row prefills for sampled or guided requests.
     pub(super) fn prefill_sampled_finals(&mut self) -> Result<usize, Error> {
         let (mut ready, rest): (Vec<_>, Vec<_>) =
@@ -518,8 +547,13 @@ impl<'a> Round<'a, DFlash<'a>> {
         item.seq.history.extend_from_slice(&chunk[..take_n - 1]);
         item.d.peak_rows = item.d.peak_rows.max(item.seq.start);
         item.rates.scan(self.cfg.adaptive.tokens(), &chunk);
-        let end = item.seq.start;
-        self.save_prefill_snap(slot, end, end)?;
+        let (end, live) = (item.seq.start, item.seq.live.is_some());
+        if live {
+            let tap = Some((&taps, take_n - 1, self.cfg.tap_width));
+            self.core.note_live_verify(slot, end, tap)?;
+        } else {
+            self.save_prefill_snap(slot, end, end)?;
+        }
         self.draft.drafter.ttt.clear_cached([slot]);
         self.stage_skipped_taps(i, old_start, &taps, &mut None, (0, take_n))?;
         Ok(true)
@@ -651,7 +685,9 @@ impl<'a> Round<'a, DFlash<'a>> {
             batch.plans.iter().any(|p| p.plan.has_spec()),
         );
         let bounded = self.core.target.bounded_c_max().is_some();
-        let peek = self.exact_reuse() || ((self.core.target.stateful() || bounded) && any_spec);
+        let any_live = self.active.iter().any(|s| s.seq.live.is_some());
+        let peek = self.exact_reuse()
+            || ((self.core.target.stateful() || bounded) && (any_spec || any_live));
         let cold0 = self.core.target.runner().cold_events();
         let t0 = Instant::now();
         let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
@@ -686,7 +722,15 @@ impl<'a> Round<'a, DFlash<'a>> {
                 committed,
             );
             item.d.peak_rows = item.d.peak_rows.max(old_start + 1 + k);
-            let slot = item.seq.slot;
+            let (slot, live) = (item.seq.slot, item.seq.live.is_some());
+            if live {
+                let tap = (v.keep_n > 0).then_some((
+                    &run.raw_taps,
+                    off + v.keep_n - 1,
+                    self.cfg.tap_width,
+                ));
+                self.core.note_live_verify(slot, old_start + 1 + k, tap)?;
+            }
             agree_sums_u32s(self.core.target, &[self.core.hash, u32::from(fin)])?;
             if fin {
                 finished[i] = true;

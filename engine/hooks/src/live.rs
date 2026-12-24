@@ -1,5 +1,6 @@
 //! Rows a live sequence holds, and its rewind marks.
 
+use crate::taps::TapsBuf;
 use crate::{Error, Hooks, Kept, Request, Sink, VisualPrompt, match_key};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -125,6 +126,55 @@ pub fn check_live_input(
     Ok(visual)
 }
 
+/// Tracks one live slot's DFlash context window.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveDf {
+    pub d_base: usize,
+    pub d_ctx_pos: usize,
+    pub d_peak: usize,
+}
+
+impl LiveDf {
+    /// Adjusts the window after target truncates to `keep`.
+    pub fn cut(&mut self, keep: usize, has_tap: bool, sw: Option<usize>) {
+        if keep == 0 {
+            *self = Self::default();
+            return;
+        }
+        let want = if has_tap { keep - 1 } else { keep };
+        let in_range = want >= self.d_base && self.d_base + self.d_ctx_pos >= want;
+        let next = want.saturating_sub(self.d_base);
+        let sw_ok = sw.is_none_or(|w| self.d_peak.saturating_sub(next) <= w);
+        if in_range && sw_ok {
+            self.d_ctx_pos = next;
+        } else {
+            *self = Self {
+                d_base: want,
+                d_ctx_pos: 0,
+                d_peak: 0,
+            };
+        }
+    }
+
+    /// Updates window state when a live answer returns.
+    pub fn finish(&mut self, len: usize, d_base: usize, d_ctx_pos: usize, peak: usize) {
+        let end = d_base + d_ctx_pos;
+        if len > 0 && (end == len || end + 1 == len) {
+            *self = Self {
+                d_base,
+                d_ctx_pos,
+                d_peak: self.d_peak.max(d_ctx_pos).max(peak),
+            };
+        } else {
+            *self = Self {
+                d_base: len.saturating_sub(1),
+                d_ctx_pos: 0,
+                d_peak: 0,
+            };
+        }
+    }
+}
+
 struct Saved {
     id: u32,
     len: usize,
@@ -132,6 +182,7 @@ struct Saved {
     snap: bool,
     logits: Option<Vec<f32>>,
     visual: Option<Arc<VisualPrompt>>,
+    tap: Option<Vec<f32>>,
 }
 
 /// The rows a slot holds, and what rewinds them.
@@ -143,6 +194,8 @@ pub struct Live {
     peak: usize,
     /// Logits after the last row between answers.
     logits: Option<Vec<f32>>,
+    /// Tap row after the last held token.
+    tap: Option<Vec<f32>>,
     marks: Vec<Saved>,
     next: u32,
     generating: bool,
@@ -156,6 +209,7 @@ impl Default for Live {
             visual: None,
             peak: 0,
             logits: None,
+            tap: None,
             marks: Vec::new(),
             next: 0,
             generating: false,
@@ -174,6 +228,18 @@ impl Live {
 
     pub fn visual(&self) -> Option<&VisualPrompt> {
         self.visual.as_deref()
+    }
+
+    pub fn tap(&self) -> Option<&[f32]> {
+        self.tap.as_deref()
+    }
+
+    pub fn take_tap(&mut self) -> Option<Vec<f32>> {
+        self.tap.take()
+    }
+
+    pub fn bump_peak(&mut self, peak: usize) {
+        self.peak = self.peak.max(peak);
     }
 
     /// Whether `visual` is identical to the held visual prompt.
@@ -199,9 +265,15 @@ impl Live {
 
     /// Records rows fed after the held ones.
     pub fn fed(&mut self, rows: &[u32], logits: Option<Vec<f32>>) {
+        self.fed_tap(rows, logits, None);
+    }
+
+    /// Records fed rows with optional logits and last tap.
+    pub fn fed_tap(&mut self, rows: &[u32], logits: Option<Vec<f32>>, tap: Option<Vec<f32>>) {
         self.tokens.extend_from_slice(rows);
         self.peak = self.peak.max(self.tokens.len());
         self.logits = logits;
+        self.tap = tap;
     }
 
     /// The logits an answer starts from.
@@ -219,7 +291,25 @@ impl Live {
     /// Takes the rows an ended answer fed.
     pub fn end(&mut self, history: Vec<u32>) {
         self.peak = self.peak.max(history.len());
+        (self.tokens, self.logits, self.tap, self.generating) = (history, None, None, false);
+    }
+
+    /// Takes ended answer rows, keeping the last tap.
+    pub fn end_tapped(&mut self, history: Vec<u32>, peak: usize) {
+        self.peak = self.peak.max(history.len()).max(peak);
         (self.tokens, self.logits, self.generating) = (history, None, false);
+    }
+
+    /// Captures row `row` of `taps` as the held tap.
+    pub fn capture_tap(
+        &mut self,
+        runner: &dyn tessera_run::Run,
+        taps: &TapsBuf,
+        row: usize,
+        width: usize,
+    ) -> Result<(), Error> {
+        self.tap = Some(crate::taps::read_tap_row(runner, taps, row, width)?);
+        Ok(())
     }
 
     /// Host snapshot ids for the active marks.
@@ -268,12 +358,25 @@ impl Live {
         target: &mut dyn Hooks,
         kept: Option<&mut Kept>,
         slot: u32,
-        (len, from): (usize, Option<usize>),
+        cut: (usize, Option<usize>),
     ) -> Result<(), Error> {
-        if len > 0 && self.peak - len > target.exact_tail_slack() {
+        let slack = target.exact_tail_slack();
+        self.cut_with_slack(target, kept, slot, cut, slack)
+    }
+
+    /// Cuts rows to `len` with explicit ring `slack`.
+    pub fn cut_with_slack(
+        &mut self,
+        target: &mut dyn Hooks,
+        kept: Option<&mut Kept>,
+        slot: u32,
+        (len, from): (usize, Option<usize>),
+        slack: usize,
+    ) -> Result<(), Error> {
+        if len > 0 && self.peak - len > slack {
             return Err(Error::Live("the rewind passes the sliding window"));
         }
-        let mut logits = None;
+        let (mut logits, mut tap) = (None, None);
         let next_visual = match from.map(|at| &self.marks[at]) {
             Some(m) => {
                 let state = MARK_SNAPS + m.id;
@@ -281,6 +384,7 @@ impl Live {
                     return Err(Error::Live("the state snapshot is gone"));
                 }
                 logits = m.logits.clone();
+                tap = m.tap.clone();
                 m.visual.clone()
             }
             None if target.stateful() && len > 0 => {
@@ -299,7 +403,7 @@ impl Live {
         if len == 0 {
             self.peak = 0;
         }
-        self.logits = logits;
+        (self.logits, self.tap) = (logits, tap);
         if !self.same_visual(next_visual.as_deref()) {
             target.set_slot_visual(slot, next_visual.as_deref().cloned());
             self.visual = next_visual;
@@ -325,6 +429,7 @@ impl Live {
             snap,
             logits: self.logits.clone(),
             visual: self.visual.clone(),
+            tap: self.tap.clone(),
         });
         self.next += 1;
         Ok(LiveMark(id))
@@ -350,8 +455,21 @@ impl Live {
         slot: u32,
         mark: LiveMark,
     ) -> Result<(), Error> {
+        let slack = target.exact_tail_slack();
+        self.rewind_with_slack(target, kept, slot, mark, slack)
+    }
+
+    /// Returns to a mark with explicit ring `slack`.
+    pub fn rewind_with_slack(
+        &mut self,
+        target: &mut dyn Hooks,
+        kept: Option<&mut Kept>,
+        slot: u32,
+        mark: LiveMark,
+        slack: usize,
+    ) -> Result<(), Error> {
         let at = self.find(mark)?;
-        self.cut(target, kept, slot, (self.marks[at].len, Some(at)))
+        self.cut_with_slack(target, kept, slot, (self.marks[at].len, Some(at)), slack)
     }
 
     /// The chance of each of `ids` as the next token.

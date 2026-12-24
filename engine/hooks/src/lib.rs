@@ -55,7 +55,7 @@ pub use kept::{
     EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, KeptGrowSnapshot, SnapTrack,
 };
 pub use lanes::{Lanes, LanesSnapshot};
-pub use live::{Live, LiveBatch, LiveId, LiveMark, check_live_input};
+pub use live::{Live, LiveBatch, LiveDf, LiveId, LiveMark, check_live_input};
 pub use marks::{Marks, mark_len};
 pub use place::{
     Place, open_rank, own_shared, own_unshard_elems, resolve_activations, resolve_engine,
@@ -69,7 +69,7 @@ pub use slot_snaps::{
 };
 pub use taps::{
     Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_dev_cols,
-    split_taps,
+    read_tap_row, split_taps,
 };
 pub use visual::{VisualPrompt, VisualSpan, match_key};
 pub use yoco::yoco_tail_split;

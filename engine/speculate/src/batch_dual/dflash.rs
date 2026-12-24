@@ -1,4 +1,5 @@
 //! Multi-slot continuous-batching DFlash decoder.
+use super::live::LiveDraft;
 use super::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
@@ -41,9 +42,9 @@ fn is_sampled_final(s: &Prefill<DFlashPre>) -> bool {
 /// DFlash state of one decoding answer.
 pub struct DFlashSlot {
     last_lp: Option<Vec<f32>>,
-    d_base: usize,
-    skip: BatchSkip,
-    peak_rows: usize,
+    pub(crate) d_base: usize,
+    pub(crate) skip: BatchSkip,
+    pub(crate) peak_rows: usize,
     pending_tree: Option<SpecTree>,
 }
 type DFlashSeq = Slot<DFlashSlot>;
@@ -61,15 +62,16 @@ pub struct DFlashJob {
 }
 /// DFlash drafter and its batch state.
 pub struct DFlash<'a> {
-    drafter: &'a mut Drafter,
+    pub(crate) drafter: &'a mut Drafter,
     timing: StepTiming,
-    draft_ctx: usize,
-    block: usize,
+    pub(crate) draft_ctx: usize,
+    pub(crate) block: usize,
     overlap: bool,
     overlapped: bool,
     chain_cfg: [usize; 3],
     snaps: SlotSnaps,
-    slot_floor: Vec<usize>,
+    pub(crate) slot_floor: Vec<usize>,
+    pub(crate) live_df: Vec<tessera_engine_hooks::LiveDf>,
     tree: Option<TreeConfig>,
 }
 /// Multi-slot continuous-batching DFlash decoder.
@@ -169,13 +171,13 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
         Ok(hit)
     }
-    fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
+    pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
         dual_with_growth(&mut self.core, &mut (), |core, _| match &mut core.kept {
             Some(kept) => core.target.grow_kept(kept, rows),
             None => Ok(()),
         })
     }
-    fn activate_prefill(
+    pub(crate) fn activate_prefill(
         &mut self,
         mut act: ActiveSeq,
         seq_d_base: usize,
@@ -184,7 +186,9 @@ impl<'a> Round<'a, DFlash<'a>> {
         cached_host: &mut Option<Vec<f32>>,
     ) -> Result<Option<DFlashJob>, Error> {
         let (n, block, draft_ctx) = (act.start, self.draft.block, self.draft.draft_ctx);
-        self.save_prefill_snap(act.slot, n, n)?;
+        if act.live.is_none() {
+            self.save_prefill_snap(act.slot, n, n)?;
+        }
         let bcap = self
             .core
             .target
@@ -274,35 +278,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             gumbel,
         }))
     }
-    fn warm_ple(&mut self, finished: Option<&[bool]>) {
-        if !self.core.target.has_ple() {
-            return;
-        }
-        let mut rows = Vec::with_capacity(self.active.len() * 4);
-        for (i, item) in self.active.iter().enumerate() {
-            if finished.is_some_and(|f| f[i]) {
-                continue;
-            }
-            let (slot, start, anchor) = (item.seq.slot, item.seq.start, item.seq.anchor);
-            rows.push(Row {
-                slot,
-                position: start as u32,
-                token: anchor,
-            });
-            let room = item.seq.room(self.core.max_ctx);
-            for (k, &token) in item.seq.drafts.iter().take(room).enumerate() {
-                rows.push(Row {
-                    slot,
-                    position: (start + 1 + k) as u32,
-                    token,
-                });
-            }
-        }
-        if !rows.is_empty() {
-            self.core.target.warm_ple(rows);
-        }
-    }
-    fn run_draft_jobs(
+    pub(crate) fn run_draft_jobs(
         &mut self,
         jobs: Vec<DFlashJob>,
         raw_taps: &TapsBuf,
@@ -523,7 +499,11 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         r.verify_round()
     }
     fn retire(r: &mut Round<'a, Self>, s: DFlashSeq) {
-        r.free_slot(s.seq.slot, s.seq.history, s.d.peak_rows);
+        if s.seq.live.is_some() {
+            Self::live_back(r, s);
+        } else {
+            r.free_slot(s.seq.slot, s.seq.history, s.d.peak_rows);
+        }
     }
     fn retire_prefill(r: &mut Round<'a, Self>, p: Prefill<DFlashPre>) {
         r.retire_cancelled(p);
@@ -620,6 +600,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             chain_cfg: [1, 50, 0],
             snaps: SlotSnaps::new(slots),
             slot_floor: vec![0; slots],
+            live_df: vec![Default::default(); slots],
             tree: None,
         };
         Ok((core, cfg, draft))

@@ -12,8 +12,8 @@ use crate::batch_dual::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
 use crate::batch_dual::{
-    DualCfg, admit_kept_queue, dual_ensure_pages, dual_ensure_slot_pages, dual_shrink_pool,
-    finish_admit_grow, run_prefill_taps, taps_slice,
+    DualCfg, LiveDraft, admit_kept_queue, dual_ensure_pages, dual_ensure_slot_pages,
+    dual_shrink_pool, finish_admit_grow, run_prefill_taps, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::{CostModel, DflyDrafter, SpecLen, SpecStats, dfly_ring_slack};
@@ -40,12 +40,12 @@ pub struct DflyJob {
 
 /// Hy4 DFly2 drafter of a batch.
 pub struct Dfly<'a> {
-    drafter: &'a mut DflyDrafter,
+    pub(crate) drafter: &'a mut DflyDrafter,
     snaps: SlotSnaps,
     /// End of the rows each slot fed to the drafter.
-    fed: Vec<usize>,
+    pub(crate) fed: Vec<usize>,
     /// End of the drafter ring rows each slot wrote.
-    peak: Vec<usize>,
+    pub(crate) peak: Vec<usize>,
     /// Whether drafter rows follow kept rows on reuse.
     follows: bool,
 }
@@ -54,7 +54,7 @@ pub struct Dfly<'a> {
 pub type BatchDfly<'a> = Round<'a, Dfly<'a>>;
 
 impl Dfly<'_> {
-    fn step(
+    pub(crate) fn step(
         &mut self,
         target: &mut dyn Hooks,
         seqs: &[DflySeq<'_>],
@@ -119,7 +119,7 @@ impl Dfly<'_> {
         r.core.retire(slot, history, exact);
     }
 
-    fn try_slot_pages(
+    pub(crate) fn try_slot_pages(
         r: &mut BatchDfly<'_>,
         slot: u32,
         anchor_pos: usize,
@@ -188,7 +188,11 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
     }
 
     fn retire(r: &mut BatchDfly<'a>, s: Slot<i32>) {
-        Self::free_slot(r, s.seq.slot, s.seq.history);
+        if s.seq.live.is_some() {
+            Self::live_back(r, s);
+        } else {
+            Self::free_slot(r, s.seq.slot, s.seq.history);
+        }
     }
 
     fn retire_prefill(r: &mut BatchDfly<'a>, p: Prefill<i32>) {
@@ -333,7 +337,9 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         _taps: &TapsBuf,
         _host: &mut Host,
     ) -> Res<Option<DflyJob>> {
-        Self::save_snap(r, act.slot, (act.start, act.start))?;
+        if act.live.is_none() {
+            Self::save_snap(r, act.slot, (act.start, act.start))?;
+        }
         let draft_k = r.draft.drafter.draft_k();
         let avail = act.room(r.core.max_ctx).min(draft_k);
         let spec = r.cfg.spec_len.fresh();
@@ -499,14 +505,14 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     ) -> Res<Option<DflyJob>> {
         let (draft_k, item) = (r.draft.drafter.draft_k(), &r.active[i]);
         let avail = item.seq.room(r.core.max_ctx).min(draft_k);
-        if avail == 0 && !r.reuse {
+        if avail == 0 && !(r.reuse || item.seq.live.is_some()) {
             return Ok(None);
         }
         Ok(Self::job(r, (i, v), avail))
     }
 
     fn ended(r: &BatchDfly<'a>, v: (usize, &Verified)) -> Res<Option<DflyJob>> {
-        Ok(Self::job(r, v, 0).filter(|_| r.reuse))
+        Ok(Self::job(r, v, 0).filter(|_| r.reuse || r.active[v.0].seq.live.is_some()))
     }
 
     fn finish(r: &mut BatchDfly<'a>, end: RoundEnd<'_, DflyJob>) -> Res<()> {

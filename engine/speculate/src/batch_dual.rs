@@ -18,8 +18,10 @@ use tessera_speculate_draft::{
 pub(crate) use tessera_speculate_draft::{ChunkTaps, initial_dflash_base, run_dflash_chunks};
 
 mod dflash;
+pub(crate) mod live;
 pub mod round;
 mod shared;
+pub use live::LiveDraft;
 pub use shared::*;
 mod dual_batch;
 use tessera_speculate_core::interleave;

@@ -440,6 +440,48 @@ pub fn read_dev_cols(
     Ok(out)
 }
 
+/// Reads one tap row of `width` floats from `taps`.
+pub fn read_tap_row(
+    runner: &dyn Run,
+    taps: &TapsBuf,
+    row: usize,
+    width: usize,
+) -> Result<Vec<f32>, Error> {
+    read_cols_at(runner, taps, row, 1, width, 0, width)
+}
+
+/// Reads `[col_off..col_off + width)` from `rows` rows starting at `row_off`.
+fn read_cols_at(
+    runner: &dyn Run,
+    buf: &TapsBuf,
+    row_off: usize,
+    rows: usize,
+    stride: usize,
+    col_off: usize,
+    width: usize,
+) -> Result<Vec<f32>, Error> {
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    match buf {
+        TapsBuf::Device { slot, .. } => {
+            let shifted = tessera_lower::Slot {
+                offset: slot.offset + (row_off * stride) * 4,
+                ..*slot
+            };
+            read_dev_cols(runner, shifted, rows, stride, col_off, width)
+        }
+        TapsBuf::Host(v) => {
+            let mut out = Vec::with_capacity(rows * width);
+            for r in 0..rows {
+                let lo = (row_off + r) * stride + col_off;
+                out.extend_from_slice(&v[lo..lo + width]);
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Copies device rows into `dst` and pads tail to `pad_to`.
 pub fn copy_pad_rows(
     runner: &mut dyn Run,

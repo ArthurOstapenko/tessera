@@ -25,6 +25,8 @@ pub use tessera_speculate_draft::{DflyDrafter, DraftProbe, Drafter, MtpDrafter};
 pub use tessera_speculate_tree::{MAX_TREE_NODES, parents_from_meta};
 
 #[doc(hidden)]
+pub use batch_dual::LiveDraft;
+#[doc(hidden)]
 pub use batch_dual::round::SlotDraft;
 pub(crate) use tessera_speculate_core::is_lead;
 
