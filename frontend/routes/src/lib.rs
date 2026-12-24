@@ -526,7 +526,7 @@ fn model_card<'a>(
 fn tokenize(slot: &Slot, request: &Request) -> Response {
     reply(slot, |m| {
         let tokens = match wire::parse_llm(m, request)?.0 {
-            Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
+            Tokenize::Prompt { prompt, .. } => m.tokens.encode_prompt(&prompt),
             Tokenize::Chat { messages, .. } => {
                 let auto = &ToolChoice::Auto;
                 let text = render(m, messages, (true, false), auto, None, &mut None)?.0;

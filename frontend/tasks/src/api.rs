@@ -35,6 +35,11 @@ pub trait Tokens: Send + Sync {
     fn encode_data(&self, text: &str) -> Result<Vec<u32>, Error> {
         self.encode(text)
     }
+
+    /// Ids of a raw prompt, plus the file's special tokens.
+    fn encode_prompt(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.encode(text)
+    }
 }
 
 /// Messages to one prompt, in the model's chat layout.
