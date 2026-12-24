@@ -399,3 +399,100 @@ fn k6_decode_schedule() {
         assert_entries(form, &low(&base_graph(), 1, &dev), &[want]);
     }
 }
+
+#[test]
+fn rocm_small_m_schedule() {
+    use super::rocm_mma::dtr_ks_for;
+    use tessera_lower::Compute;
+    use tessera_rule_cases::testing::trellis::{
+        assert_entries, gpu_platform, grid, has_def, low, pinned,
+    };
+    use tessera_testkit::graphs::{TurnPost, TurnedLinear, turned_linear};
+
+    let g = base_graph();
+    let ks = |chip: &str, specs: &[&str], m, n, k| {
+        let t = scoped_tree(&g, m as u64, chip, specs);
+        dtr_ks_for(RocmTune::at(&t.knobs, plan_target(&t, m)), m, n, k)
+    };
+    for (m, n, k, want) in [
+        (16, 6656, 19968, 3),
+        (16, 8192, 8192, 2),
+        (16, 4096, 14336, 4),
+        (16, 14336, 4096, 1),
+        (16, 19968, 6656, 1),
+        (1, 6656, 19968, 2),
+        (16, 512, 512, 4),
+        (16, 3072, 768, 3),
+        (16, 2048, 512, 4),
+    ] {
+        assert_eq!(ks("gfx1151", &[], m, n, k), want, "m={m} n={n} k={k}");
+    }
+    assert_eq!(ks("", &[], 16, 6656, 19968), 2);
+    assert_eq!(
+        ks(
+            "gfx1151",
+            &["rocm_trellis_mma:target_large=64"],
+            16,
+            6656,
+            19968
+        ),
+        2
+    );
+    assert_eq!(
+        ks(
+            "gfx1151",
+            &["rocm_trellis_mma:split_min_blk=1"],
+            16,
+            3072,
+            768
+        ),
+        5
+    );
+    assert_eq!(
+        ks(
+            "gfx1151",
+            &["rocm_trellis_mma:split_min_ob=0"],
+            16,
+            512,
+            512
+        ),
+        2
+    );
+
+    let plat = gpu_platform(
+        ["rocm", "gfx1151", "gfx1151"],
+        40,
+        256e9,
+        [64 << 10; 2],
+        false,
+    );
+    let graph = turned_linear(&TurnedLinear {
+        k: 19968,
+        n: 6656,
+        max_rows: 32,
+        post: TurnPost::Signs,
+    });
+    let form = "trellis_k4_pmul1x_f16";
+    let name = "rocm_trellis_turned_trellis_k4_pmul1x_f16";
+    let mut dev = pinned(&plat, Compute::Bf16, form);
+    let sx = "#define DTR_SINGLE_X 1\n";
+    for (m, entry, blocks) in [
+        (1, "rocm_dtr_pmul_k8_v1s", 104),
+        (4, "rocm_dtr_pmul_k8_n1s", 104),
+        (8, "rocm_dtr_pmul_k8_n2s", 156),
+        (16, "rocm_dtr_pmul_k8_t1s", 156),
+    ] {
+        let plan = low(&graph, m, &dev);
+        assert_entries(form, &plan, &[entry]);
+        assert_eq!(grid(&plan, name).1, blocks);
+        assert!(has_def(&plan, entry, sx), "m={m} missing DTR_SINGLE_X");
+        let step = plan.steps.iter().find(|s| s.kernel.name() == name).unwrap();
+        assert_eq!(step.kernel.needs().group_bytes, 12 * 1024);
+    }
+    dev.knobs.parse("rocm_trellis_mma:bf16_single_x=0").unwrap();
+    assert!(!has_def(&low(&graph, 16, &dev), "rocm_dtr_pmul_k8_t1s", sx));
+    let exact = pinned(&plat, Compute::Exact, "trellis_k4");
+    let plan = low(&graph, 16, &exact);
+    assert_entries("trellis_k4", &plan, &["rocm_dtr_k4_t1s"]);
+    assert!(!has_def(&plan, "rocm_dtr_k4_t1s", sx));
+}

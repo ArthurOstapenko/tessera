@@ -15,8 +15,8 @@ use tessera_linear::launch_args;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step};
 
-const ROCM_SMEM_T1: usize = 24 * 1024;
-const ROCM_SMEM_T2: usize = 32 * 1024;
+const ROCM_SMEM_T1: usize = 12 * 1024;
+const ROCM_SMEM_T2: usize = 20 * 1024;
 const ROCM_SMEM_PRE: usize = 21_504;
 /// x rows the ROCm `_v1`, `_v3`, `_n1`, `_n2` entries stage.
 const ROCM_NARROW_ROWS: [usize; 4] = [1, 3, 4, 8];
@@ -419,7 +419,7 @@ fn trellis_mma_load(
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: (k / BLOCK / ks) as f64,
+        trips: (k / BLOCK).div_ceil(ks) as f64,
         reads,
         written: (y_elem * ks * m * n) as f64,
         flight: 1024.0,

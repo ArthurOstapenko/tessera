@@ -1,11 +1,11 @@
 //! RDNA 3/3.5 ROCm trellis WMMA rule dispatch.
 
 use crate::{
-    BLOCK, Dense, PrepCfg, RocmSource, TrellisMma, match_trellis_site, plan_target,
+    BLOCK, Dense, PrepCfg, RocmSource, TrellisMma, find_matmul, match_trellis_site, plan_target,
     plan_trellis_pre, rocm_dense_pick_pre, trellis_mma_epi_draft,
 };
 use tessera_device::{cuda_prefixed, rocm_rule};
-use tessera_lower::{Draft, T, Tree};
+use tessera_lower::{Compute, Draft, T, Tree};
 
 const ROCM_TRELLIS: &str = include_str!("rocm_mma.cu");
 
@@ -18,9 +18,12 @@ tessera_lower::knob_table! {
     kernel "rocm_trellis_mma";
     target_small = 80, knob 1..=1024;
     target_large = 96, knob 1..=1024;
-    target_large = 64, chip "gfx1151";
+    target_large = 112, chip "gfx1151";
     narrow_rows = 4, knob 1..=16;
     split_cap = 8, knob 1..=64;
+    split_min_blk = 1, knob 1..=64;
+    split_min_blk = 2, chip "gfx1151";
+    split_min_ob = 20, knob 0..=1024;
     pre_t256_min_groups = 40, knob 1..=1024;
     pre_t256_min_groups = 1024, chip "gfx1151";
     pre_t256_tail_min = 192, knob 1..=256;
@@ -65,7 +68,7 @@ fn trellis_slice(m: usize, k2: u32, book: u32, turned: bool, split: bool) -> Def
     ]
 }
 
-fn dtr_ks_for(tune: Tune<'_>, m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn dtr_ks_for(tune: Tune<'_>, m: usize, n: usize, k: usize) -> usize {
     let (narrow_m, targets) = (
         tune.narrow_rows(),
         [tune.target_small(), tune.target_large()],
@@ -74,9 +77,15 @@ fn dtr_ks_for(tune: Tune<'_>, m: usize, n: usize, k: usize) -> usize {
     if m > 16 || ibs <= 1 {
         return 1;
     }
-    let cap = ibs.min(tune.split_cap());
+    let ob = n / BLOCK;
+    let min_blk = if m > narrow_m && ob >= tune.split_min_ob() {
+        tune.split_min_blk()
+    } else {
+        1
+    };
+    let cap = (ibs / min_blk).max(1).min(tune.split_cap());
     let raw = targets[usize::from(m > narrow_m)]
-        .div_ceil(n / BLOCK)
+        .div_ceil(ob)
         .clamp(1, cap);
     let hi = if m <= narrow_m { cap.min(raw * 2) } else { raw };
     (raw..=hi).find(|&ks| ibs.is_multiple_of(ks)).unwrap_or(raw)
@@ -96,10 +105,12 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let tune = Tune::at(&tree.knobs, plan_target(tree, m));
     let ks = dtr_ks_for(tune, m, n, k);
+    let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
+    let single_x =
+        m < 33 && (d.x_bf16 || tree.compute_at(mm) == Compute::Bf16) && tune.bf16_single_x() != 0;
     let tail = [
         (m < 33 && epi.mode != 0).then_some(("DTR_EPI", (epi.mode & 15) as usize)),
-        (m > 8 && m < 33 && d.x_bf16 && tune.bf16_single_x() != 0)
-            .then_some(("DTR_SINGLE_X", 1usize)),
+        single_x.then_some(("DTR_SINGLE_X", 1usize)),
         tune.waves_per_eu().map(|v| ("ROCM_DTR_WAVES", v)),
         tune.prep_waves_per_eu().map(|v| ("ROCM_DTR_PREP_WAVES", v)),
         tune.reduce_waves_per_eu()
