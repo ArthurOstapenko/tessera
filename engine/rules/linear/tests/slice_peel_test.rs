@@ -46,4 +46,10 @@ fn slice_rejections() {
     }
     assert!(ok(&g, "int4_g32", &[]) && !ok(&rg, "int4_g32", &[Rows]));
     assert!(ok(&rg, "int4_g32", &[]));
+    if let Some(mx4p) = named("mxfp4p") {
+        let d = Device::default().pinned(Pins::all(mx4p));
+        let (a, v) = (&[(Rows, 1)], d.division());
+        let t = Tree::upto(&g, 0, Wants::ALL, a, &[], &d.pins, d.kept, &v, 0).unwrap();
+        assert!(tessera_linear::Product::find(&t, t.outputs[0].0).is_none());
+    }
 }

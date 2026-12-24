@@ -223,6 +223,7 @@ impl Product {
         }
         let site: sites::Finished = tree.site(at)?;
         if site.product.form.name() == tessera_mem::ec_mxfp8::NAME
+            || site.product.form.name() == "mxfp4p"
             || tessera_mem::fitq::is_fitq(site.product.form.name())
             || !keep(&site.product)
         {
