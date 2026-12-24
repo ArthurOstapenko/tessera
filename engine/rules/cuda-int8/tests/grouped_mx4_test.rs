@@ -622,7 +622,7 @@ fn dmix_res2_parity() {
     let mg = |r, ex, h, f| mx4::moe_down_graph(r, [ex, 6, h, f], 10.0);
     let g = mg(512, 16, 2048, 576);
     for (d, ent, want) in [
-        (&d2, "ds41_mx4_dmr256_sq", (97_024usize, 512usize)),
+        (&d2, "ds41_mx4_dmr256_sq", (99_328usize, 512usize)),
         (&d3, "ds41_mx4_dmr128_sq", (49_408, 256)),
     ] {
         let pl = lower(&g, 0, &[(Rows, 256)], d).unwrap();

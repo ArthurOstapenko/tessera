@@ -253,6 +253,15 @@ fn planar_dmr_parity() {
             assert!(has_entry(&pd, ent) && !has_def(&pd, "DS41_MX4_DMR_BM 64") && has_def(&pd, "DS41_MX4_DMIX_EVICT 1"), "missing {ent}");
             mx4::check_moe_parity(&g64, run_p(pd), mx4, &mut rng, moe_cfg([128, 24, 6, 512, 576], false, true), ent);
         }
+        // Multi-m0 (>256 rows/expert) covers cross-m0 prefetch and epilogue.
+        let g_hi = mx4::moe_down_graph(200, [8, 6, 512, 576], 10.0);
+        for (rt, ent) in [(1u32, "ds41_mx4_dmr256p_sq"), (0, "ds41_mx4_dmr256p_bf16")] {
+            let ks = [format!("cuda_grouped_mx4:routed_ffn={rt}"), "cuda_grouped_mx4:dmhq_max_rpe=0".into(), "cuda_grouped_mx4:dmix_res=2".into(), "cuda_grouped_mx4:bm=128".into(), "cuda_grouped_mx4:dmix_evict=1".into()];
+            let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
+            let pd = lower(&g_hi, 0, &[(Rows, 200)], &mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &refs)).unwrap();
+            assert!(has_entry(&pd, ent) && !has_def(&pd, "DS41_MX4_DMR_BM 64") && has_def(&pd, "DS41_MX4_DMIX_EVICT 1"), "missing {ent} m300");
+            mx4::check_moe_parity(&g_hi, run_p(pd), mx4, &mut rng, moe_cfg([200, 8, 6, 512, 576], false, true), &format!("{ent}_m300"));
+        }
     });
 }
 
