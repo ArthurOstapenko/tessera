@@ -507,64 +507,45 @@ extern "C" __global__ RDB_BOUNDS void rocm_dflash_rms(
     }
 }
 
-// Fused bridge gate for non-anchor slots.
+#define RDB_GATE_PTRS \
+    const u8* __restrict__ q, const u8* __restrict__ s, const u8* __restrict__ bias, \
+    const u8* __restrict__ v, u8* __restrict__ out
+
+// Bridge gate across non-anchor block slots.
 extern "C" __global__ RDB_BOUNDS void rocm_dflash_gate(
-    const u8* __restrict__ q,
-    const u8* __restrict__ s,
-    const u8* __restrict__ bias,
-    const u8* __restrict__ v,
-    u8* __restrict__ out,
-    u32 picks,
-    u32 block,
-    u32 rank,
-    u32 flags) {
+    RDB_GATE_PTRS, u32 picks, u32 block, u32 rank, u32 flags) {
     rdb_gate_run<false>(q, s, bias, v, out, picks, block, 1u, rank, RdbFlags{flags});
 }
 
-// Fused refine gate across candidate slots.
+// Candidate refine gate across non-anchor slots.
 extern "C" __global__ RDB_BOUNDS void rocm_dflash_refine_gate(
-    const u8* __restrict__ q,
-    const u8* __restrict__ s,
-    const u8* __restrict__ bias,
-    const u8* __restrict__ v,
-    u8* __restrict__ out,
-    u32 picks,
-    u32 block,
-    u32 k_cand,
-    u32 rank,
-    u32 flags) {
+    RDB_GATE_PTRS, u32 picks, u32 block, u32 k_cand, u32 rank, u32 flags) {
     rdb_gate_run<true>(q, s, bias, v, out, picks, block, k_cand, rank, RdbFlags{flags});
 }
 
-// Fused bridge residual output joining anchor and updated slots.
+#undef RDB_GATE_PTRS
+
+// Residual bridge output preserving anchor slot zero.
 extern "C" __global__ RDB_BOUNDS void rocm_dflash_out(
-    const u8* __restrict__ raw,
-    const u8* __restrict__ rms,
-    const u8* __restrict__ delta,
-    u8* __restrict__ out,
-    u32 picks,
-    u32 block,
-    u32 hidden,
-    u32 flags) {
+    const u8* __restrict__ raw, const u8* __restrict__ rms, const u8* __restrict__ delta,
+    u8* __restrict__ out, u32 picks, u32 block, u32 hidden, u32 flags) {
     u32 h4 = hidden >> 2u;
-    u32 gid = blockIdx.x * RDB_THREADS + threadIdx.x;
-    if (gid >= picks * block * h4) {
+    u32 idx = blockIdx.x * RDB_THREADS + threadIdx.x;
+    if (idx >= picks * block * h4) {
         return;
     }
     RdbFlags fl{flags};
-    u32 row = gid / h4;
-    u32 col = (gid - row * h4) << 2u;
+    u32 row = idx / h4;
+    u32 col = (idx % h4) << 2u;
     u32 slot = row % block;
-    u64 raw_off = u64(row) * hidden + col;
-    float4 rv = rdb_ld4(raw, raw_off, fl.bit(0u));
-    if (slot == 0u) {
-        rdb_st4(out, raw_off, fl.bit(3u), rv);
-        return;
+    u64 off = u64(row) * hidden + col;
+    float4 val = rdb_ld4(raw, off, fl.bit(0u));
+    if (slot != 0u) {
+        u64 d_off = u64((row / block) * (block - 1u) + (slot - 1u)) * hidden + col;
+        float sc = rdb_ld1(rms, u64(row), fl.bit(1u));
+        val = rdb_scale_add(val, rdb_ld4(delta, d_off, fl.bit(2u)), sc, fl.bit(4u), false);
     }
-    u32 d_row = (row / block) * (block - 1u) + (slot - 1u);
-    float sc = rdb_ld1(rms, u64(row), fl.bit(1u));
-    float4 dv = rdb_ld4(delta, u64(d_row) * hidden + col, fl.bit(2u));
-    rdb_st4(out, raw_off, fl.bit(3u), rdb_scale_add(rv, dv, sc, fl.bit(4u), false));
+    rdb_st4(out, off, fl.bit(3u), val);
 }
 
 // Fused predecessor token gather with optional scaling.

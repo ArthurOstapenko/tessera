@@ -44,55 +44,76 @@ fn run_gpu(plan: Plan, wts: &[IT], ins: &[IT], cfg: &Settings) -> Vec<f32> {
     r.run(&vs).unwrap()[0].view().to_f32().unwrap()
 }
 
-fn full_bridge([b, k, w, h, v]: [u64; 5], dt: DType) -> Graph {
-    let de = |d: &[u64]| d.iter().map(|&x| DimExpr::from(x)).collect::<Vec<_>>();
-    let ty = |d: &[u64], t| TensorType::new(de(d), t);
-    let pt = |d: &[u64], t| Port {
+fn view(t: &Tensor, d: &[u64]) -> Tensor {
+    t.reshape(d.iter().copied().map(DimExpr::from).collect::<Vec<_>>())
+}
+
+fn splice_ax1(a: &Tensor, b: &Tensor) -> Tensor {
+    let (ap, bp) = (a.permute(&[0, 2, 1]), b.permute(&[0, 2, 1]));
+    ap.concat(&bp).permute(&[0, 2, 1])
+}
+
+fn full_bridge([blk, cand, rank, hid, vocab]: [u64; 5], dt: DType) -> Graph {
+    let tail = blk - 1;
+    let model = Model::new(vec![Dim::fixed(Vocab, vocab), Dim::fixed(Hidden, hid)]);
+    let ty =
+        |d: &[u64], t| TensorType::new(d.iter().copied().map(DimExpr::from).collect::<Vec<_>>(), t);
+    let port = |ty| Port {
         role: Role::Tokens,
-        ty: ty(d, t),
+        ty,
     };
-    let wt = |m: &Model, s: &str, d: &[u64]| m.weight(&[PathSeg::Field(s.into())], ty(d, dt));
-    let rs = |t: &Tensor, d: &[u64]| t.reshape(de(d));
-    let j1 = |a: &Tensor, c: &Tensor| {
-        let p = |x: &Tensor| x.permute(&[0, 2, 1]);
-        p(&p(a).concat(&p(c)))
-    };
-    let sl = |t: &Tensor, [p, n, d]: [u64; 3], s: u64| {
-        rs(&rs(t, &[p, n, d]).slice(1, s, n - 1), &[n - 1, d])
-    };
-    let tk =
-        |t: &Tensor, [p, n, c, d]: [u64; 4]| rs(&sl(t, [p, n, d], 1), &[n - 1, 1, d]).expand(1, c);
-    let gm = |a: &Tensor, c: &Tensor, bi: &Vector, vv: &Tensor| {
-        a.add(c).add_vector(bi).act(Act::Sigmoid).mul(vv)
-    };
-    let (n, d3, u) = (b - 1, [1, b, w], DType::U32);
-    let m = Model::new(vec![Dim::fixed(Vocab, v), Dim::fixed(Hidden, h)]);
-    let p = [pt(&[b, h], dt), pt(&[b], u), pt(&[n * k], u)];
-    let [cur, bt, ca] = m.entry(EntryKind::Forward, p);
-    let (cb, hd) = (wt(&m, "cb", &[v, w]), wt(&m, "head", &[v, h]));
-    let lin = |s: &str, d: &[u64]| Linear::of(wt(&m, s, d));
-    let (gw, sw, vw) = (lin("gw", &[w, w]), lin("sw", &[w, w]), lin("vw", &[w, w]));
-    let (rw, lw) = (lin("rw", &[w, h]), lin("lw", &[h, w]));
-    let (bi, nw) = (Vector::of(wt(&m, "b", &[w])), Norm::of(wt(&m, "nw", &[h])));
-    let norm = cur.rms(1e-5);
-    let rms = rs(&cur.mul(&norm).mean(1), &[b, 1]);
-    let a0 = rs(&cb.gather(&bt), &d3).slice(1, 0u64, 1u64);
-    let pr = rs(&norm.matmul(&rw).rms(1e-6), &d3);
-    let codes = rs(&j1(&a0.scale(0.5), &pr.slice(1, 1u64, n)), &[b, w]);
-    let (q, s, vv) = (codes.matmul(&gw), codes.matmul(&sw), codes.matmul(&vw));
-    let dl = gm(&sl(&q, d3, 1), &sl(&s, d3, 0), &bi, &sl(&vv, d3, 0)).matmul(&lw);
-    let r3 = rs(&cur, &[1, b, h]);
-    let tl = rs(&r3.slice(1, 1u64, n), &[n, h]).add(&sl(&rms, [1, b, 1], 1).expand(1, h).mul(&dl));
-    let out0 = rs(&j1(&r3.slice(1, 0u64, 1u64), &rs(&tl, &[1, n, h])), &[b, h]);
-    let a0p = rs(&cb.gather(&bt), &d3).slice(1, 0u64, 1u64);
-    let rh = rs(&cb.gather(&ca), &[1, n, k * w]).slice(1, 0u64, n - 1);
-    let pred = rs(&j1(&rs(&a0p.expand(1, k), &[1, 1, k * w]), &rh), &[n, k, w]).scale(0.5);
-    let ps = pred.matmul(&sw);
-    let rdl = gm(&tk(&q, [1, b, k, w]), &ps, &bi, &pred.matmul(&vw)).matmul(&lw);
-    let tr = tk(&rms, [1, b, k, 1]).expand(2, h).mul(&rdl);
-    let rn = tk(&out0, [1, b, k, h]).add(&tr).rms_norm(&nw, 1e-5);
-    let sc = rn.matmul_rows(&rs(&hd.gather(&ca), &[n, k, h]));
-    m.finish([(Role::Logits, &sc.add(&pred.matmul_rows(&ps)))])
+    let wt = |k: &str, d: &[u64]| model.weight(&[PathSeg::Field(k.into())], ty(d, dt));
+    let span =
+        |t: &Tensor, w: u64, at: u64| view(&view(t, &[1, blk, w]).slice(1, at, tail), &[tail, w]);
+    let tile = |t: &Tensor, w: u64| view(&span(t, w, 1), &[tail, 1, w]).expand(1, cand);
+    let [hidden, toks, cands] = model.entry(
+        EntryKind::Forward,
+        [
+            port(ty(&[blk, hid], dt)),
+            port(ty(&[blk], DType::U32)),
+            port(ty(&[tail * cand], DType::U32)),
+        ],
+    );
+    let (codebook, lm_head) = (wt("cb", &[vocab, rank]), wt("head", &[vocab, hid]));
+    let [wg, ws, wv] = ["gw", "sw", "vw"].map(|k| Linear::of(wt(k, &[rank, rank])));
+    let w_down = Linear::of(wt("rw", &[rank, hid]));
+    let w_up = Linear::of(wt("lw", &[hid, rank]));
+    let bias = Vector::of(wt("b", &[rank]));
+    let norm_w = Norm::of(wt("nw", &[hid]));
+    let mix =
+        |q: &Tensor, s: &Tensor, v: &Tensor| q.add(s).add_vector(&bias).act(Act::Sigmoid).mul(v);
+    let unit = hidden.rms(1e-5);
+    let rms = view(&hidden.mul(&unit).mean(1), &[blk, 1]);
+    let anchor = view(&codebook.gather(&toks), &[1, blk, rank]).slice(1, 0u64, 1u64);
+    let proj = view(&unit.matmul(&w_down).rms(1e-6), &[1, blk, rank]);
+    let codes = view(
+        &splice_ax1(&anchor.scale(0.5), &proj.slice(1, 1u64, tail)),
+        &[blk, rank],
+    );
+    let (q_p, s_p, v_p) = (codes.matmul(&wg), codes.matmul(&ws), codes.matmul(&wv));
+    let delta = mix(
+        &span(&q_p, rank, 1),
+        &span(&s_p, rank, 0),
+        &span(&v_p, rank, 0),
+    )
+    .matmul(&w_up);
+    let hid3 = view(&hidden, &[1, blk, hid]);
+    let scaled_d = span(&rms, 1, 1).expand(1, hid).mul(&delta);
+    let upd = view(&hid3.slice(1, 1u64, tail), &[tail, hid]).add(&scaled_d);
+    let bridged = view(
+        &splice_ax1(&hid3.slice(1, 0u64, 1u64), &view(&upd, &[1, tail, hid])),
+        &[blk, hid],
+    );
+    let p_anc = view(&codebook.gather(&toks), &[1, blk, rank]).slice(1, 0u64, 1u64);
+    let p_hist = view(&codebook.gather(&cands), &[1, tail, cand * rank]).slice(1, 0u64, tail - 1);
+    let p_wide = view(&p_anc.expand(1, cand), &[1, 1, cand * rank]);
+    let pred = view(&splice_ax1(&p_wide, &p_hist), &[tail, cand, rank]).scale(0.5);
+    let pred_s = pred.matmul(&ws);
+    let r_delta = mix(&tile(&q_p, rank), &pred_s, &pred.matmul(&wv)).matmul(&w_up);
+    let r_scaled = tile(&rms, 1).expand(2, hid).mul(&r_delta);
+    let refined = tile(&bridged, hid).add(&r_scaled).rms_norm(&norm_w, 1e-5);
+    let scores = refined.matmul_rows(&view(&lm_head.gather(&cands), &[tail, cand, hid]));
+    model.finish([(Role::Logits, &scores.add(&pred.matmul_rows(&pred_s)))])
 }
 
 #[test]

@@ -202,50 +202,6 @@ fn split_add_mm(tree: &Tree, add_t: T) -> Option<(T, T)> {
     }
 }
 
-fn collect_leaves(
-    tree: &Tree,
-    t: T,
-    picks: usize,
-    allow_bf16: bool,
-    max_steps: usize,
-    out: &mut Vec<T>,
-) -> Option<()> {
-    if out.len() > max_steps {
-        return None;
-    }
-    let cur = peel_reshapes(tree, t);
-    let n = tree.node(cur);
-    let form_ok = if allow_bf16 {
-        form_bf16(n.form).is_some()
-    } else {
-        n.form.name() == "f32"
-    };
-    if !form_ok {
-        return None;
-    }
-    match &n.term {
-        Term::Op(Op::View(View::Concat)) if n.args.len() == 2 => {
-            if (n.shape.len() == 2 && n.shape[0] != picks)
-                || (n.shape.len() == 1 && picks != 1)
-                || n.shape.len() > 2
-            {
-                return None;
-            }
-            collect_leaves(tree, n.args[0], picks, allow_bf16, max_steps, out)?;
-            collect_leaves(tree, n.args[1], picks, allow_bf16, max_steps, out)?;
-            Some(())
-        }
-        Term::Op(Op::Select(Select::Take)) => {
-            if tree.elements(cur) != picks {
-                return None;
-            }
-            out.push(cur);
-            Some(())
-        }
-        _ => None,
-    }
-}
-
 fn match_anchor_tok(tree: &Tree, t: T, picks: usize) -> Option<(T, usize)> {
     let src = match_slice1(tree, t, 0, 1)?;
     let [p, block_size] = tree.node(src).shape[..] else {
@@ -504,13 +460,21 @@ fn match_walk(tree: &Tree, at: T, max_steps: usize) -> Option<Matched> {
         return None;
     }
     let mut leaves = Vec::new();
-    collect_leaves(
+    let rule = crate::dflash_markov::LeafRule {
+        picks,
+        max_steps,
+        allow_bf16: gumbel_in.is_some(),
+        skip_root: false,
+    };
+    crate::dflash_markov::collect_concat_leaves(
         tree,
         inner,
-        picks,
-        gumbel_in.is_some(),
-        max_steps,
+        &rule,
         &mut leaves,
+        &mut |tr, cur| {
+            (tr.node(cur).term == Term::Op(Op::Select(Select::Take)) && tr.elements(cur) == picks)
+                .then_some(cur)
+        },
     )?;
     let steps = leaves.len();
     if steps == 0 || steps > max_steps {

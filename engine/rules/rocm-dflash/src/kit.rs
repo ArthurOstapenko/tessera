@@ -5,29 +5,25 @@ use tessera_composites::dflash_bridge::{
 };
 use tessera_lower::{Launch, Load, Shape, Step};
 
+macro_rules! bridge_names {
+    ($($s:literal),+ $(,)?) => { [$(concat!("rocm_dflash_", $s)),+] };
+}
+
 /// LDS bytes for double-buffered 16x16x128 RDNA WMMA.
 pub(crate) const TC_SMEM: usize = 16_384;
 
 /// Kernel names exposed by the ROCm DFlash bridge lowering rule.
-pub const ENTRIES: [&str; 9] = [
-    "rocm_dflash_codes",
-    "rocm_dflash_rms",
-    "rocm_dflash_gate",
-    "rocm_dflash_refine_gate",
-    "rocm_dflash_out",
-    "rocm_dflash_gather_pred",
-    "rocm_dflash_refine_norm",
-    "rocm_dflash_dot",
-    "rocm_dflash_gather_dot",
-];
-
-pub(crate) fn tc_entry(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Dot => "rocm_dflash_dot_tc",
-        Kind::GatherDot => "rocm_dflash_gdot_tc",
-        _ => ENTRIES[kind as usize],
-    }
-}
+pub const ENTRIES: [&str; 9] = bridge_names!(
+    "codes",
+    "rms",
+    "gate",
+    "refine_gate",
+    "out",
+    "gather_pred",
+    "refine_norm",
+    "dot",
+    "gather_dot",
+);
 
 pub(crate) fn is_rdna_wmma(chip: &str) -> bool {
     chip.starts_with("gfx11") || chip.starts_with("gfx12")
@@ -190,5 +186,15 @@ pub(crate) fn wmma_eligible(core: &BridgeCore, chip: &str, lanes: usize, cfg: [u
         m >= i4_min_m && ctas >= i4_min_ctas && k.is_multiple_of(32)
     } else {
         false
+    }
+}
+
+pub(crate) fn tc_entry(kind: Kind) -> &'static str {
+    if kind == Kind::Dot {
+        "rocm_dflash_dot_tc"
+    } else if kind == Kind::GatherDot {
+        "rocm_dflash_gdot_tc"
+    } else {
+        ENTRIES[kind as usize]
     }
 }

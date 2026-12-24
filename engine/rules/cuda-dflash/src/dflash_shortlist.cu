@@ -1,11 +1,46 @@
-// Fused CUDA DSpark Top-K shortlist Markov kernels.
+// Fused CUDA and HIP DSpark Top-K shortlist kernels.
 
 #include <tessera/1/core>
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
+#if defined(TESSERA_HIP)
+#define DS_SYM(n) rocm_dspark_##n
+#ifndef TESSERA_LANES
+#define TESSERA_LANES 32u
+#endif
+#ifndef RDS_WALK_WAVES
+#define RDS_WALK_WAVES 8u
+#endif
+#ifndef RDS_CONF_WAVES
+#define RDS_CONF_WAVES 8u
+#endif
+#ifndef RDS_BRANCH_WAVES
+#define RDS_BRANCH_WAVES 8u
+#endif
+#ifdef RDS_GUMBEL_K
+#define DS_GUMBEL_K RDS_GUMBEL_K
+#endif
+#define DS_LANES TESSERA_LANES
+#define DS_WARPS RDS_CONF_WAVES
+#define DS_WALK_WARPS RDS_WALK_WAVES
+#define DS_BRANCH_WARPS RDS_BRANCH_WAVES
+#define DS_THREADS (DS_WARPS * DS_LANES)
+#define DS_WALK_THREADS (DS_WALK_WARPS * DS_LANES)
+#define DS_BRANCH_THREADS (DS_BRANCH_WARPS * DS_LANES)
+#if defined(RDS_WAVES_PER_EU) && RDS_WAVES_PER_EU > 0
+#define DS_OCC __attribute__((amdgpu_waves_per_eu(RDS_WAVES_PER_EU, 16)))
+#else
+#define DS_OCC
+#endif
+#define DS_WALK_BOUNDS __launch_bounds__(DS_WALK_THREADS) DS_OCC
+#define DS_CONF_BOUNDS __launch_bounds__(DS_THREADS) DS_OCC
+#define DS_BRANCH_BOUNDS __launch_bounds__(DS_BRANCH_THREADS) DS_OCC
+#else
+#define DS_SYM(n) cuda_dspark_##n
+#define DS_LANES 32u
 #ifndef DS_THREADS
 #define DS_THREADS 512u
 #endif
@@ -15,60 +50,138 @@ using namespace tessera;
 #ifndef DS_BRANCH_THREADS
 #define DS_BRANCH_THREADS DS_THREADS
 #endif
-
 #define DS_WARPS (DS_THREADS >> 5u)
 #define DS_WALK_WARPS (DS_WALK_THREADS >> 5u)
 #define DS_BRANCH_WARPS (DS_BRANCH_THREADS >> 5u)
+#ifndef DS_WALK_BLK
+#define DS_WALK_BLK 1u
+#endif
+#define DS_WALK_BOUNDS __launch_bounds__(DS_WALK_THREADS, DS_WALK_BLK)
+#ifdef DS_CONF_BLK
+#define DS_CONF_BOUNDS __launch_bounds__(DS_THREADS, DS_CONF_BLK)
+#else
+#define DS_CONF_BOUNDS __launch_bounds__(DS_THREADS)
+#endif
+#ifndef DS_BRANCH_BLK
+#define DS_BRANCH_BLK (DS_BRANCH_THREADS > 512u ? 1u : 2u)
+#endif
+#define DS_BRANCH_BOUNDS __launch_bounds__(DS_BRANCH_THREADS, DS_BRANCH_BLK)
+#endif
+
 #define DS_SMEM_RANK 1024u
 #define DS_NEG_INF (__uint_as_float(0xff800000u))
 
 #ifndef DS_GUMBEL_K
 #define DS_GUMBEL_K 0u
 #endif
-
-#ifndef DS_WALK_BLK
-#define DS_WALK_BLK 1u
+#ifndef DS_FAST_MATH
+#define DS_FAST_MATH 1
 #endif
-#define DS_WALK_BOUNDS __launch_bounds__(DS_WALK_THREADS, DS_WALK_BLK)
-
-#ifdef DS_CONF_BLK
-#define DS_CONF_BOUNDS __launch_bounds__(DS_THREADS, DS_CONF_BLK)
-#else
-#define DS_CONF_BOUNDS __launch_bounds__(DS_THREADS)
-#endif
-
-#ifndef DS_BRANCH_BLK
-#define DS_BRANCH_BLK (DS_BRANCH_THREADS > 512u ? 1u : 2u)
-#endif
-#define DS_BRANCH_BOUNDS __launch_bounds__(DS_BRANCH_THREADS, DS_BRANCH_BLK)
 
 namespace {
 
+constexpr u32 DS_LANE_MASK = DS_LANES - 1u;
+
+union alignas(16) DsWalkMem {
+    float x[DS_SMEM_RANK];
+#if DS_GUMBEL_K > 0u
+    u64 q[DS_GUMBEL_K];
+    struct {
+        double v[DS_WALK_WARPS];
+        u32 f[DS_WALK_WARPS];
+    } g;
+#endif
+};
+
+TESSERA_FN void ds_barrier() {
+#if defined(TESSERA_HIP)
+    prim::lds_barrier();
+#else
+    __syncthreads();
+#endif
+}
+
+template <typename T>
+TESSERA_FN T ds_ro_load(const T* p) {
+#if defined(TESSERA_CUDA)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
 TESSERA_FN float ds_ld1(const void* p, u64 o, bool bf16) {
-    if (bf16) {
-        return prim::from_bf16(static_cast<const u16*>(p)[o]);
-    }
-    return static_cast<const float*>(p)[o];
+    return bf16 ? prim::from_bf16(static_cast<const u16*>(p)[o])
+                : static_cast<const float*>(p)[o];
 }
 
 TESSERA_FN void ds_st1(void* p, u64 o, float v, bool bf16) {
     if (bf16) {
         static_cast<u16*>(p)[o] = prim::to_bf16(v);
-    } else {
-        static_cast<float*>(p)[o] = v;
+        return;
     }
+    static_cast<float*>(p)[o] = v;
 }
 
 TESSERA_FN float ds_round(float x, bool bf16) {
     return bf16 ? prim::round_bf16(x) : x;
 }
 
+TESSERA_FN float ds_shfl_f32(float v, u32 off) {
+#if defined(TESSERA_CUDA)
+    return __shfl_down_sync(0xffffffffu, v, int(off));
+#else
+    return prim::wave_xor_f32(v, off);
+#endif
+}
+
+TESSERA_FN u32 ds_shfl_u32(u32 v, u32 off) {
+#if defined(TESSERA_CUDA)
+    return __shfl_down_sync(0xffffffffu, v, int(off));
+#else
+    return prim::wave_xor_u32(v, off);
+#endif
+}
+
 TESSERA_FN float ds_warp_sum0(float v) {
+#if defined(TESSERA_HIP) && defined(__GFX12__) && TESSERA_LANES == 32
+    return prim::wave_sum_f32(v);
+#else
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_down_sync(0xffffffffu, v, off);
+    for (u32 off = DS_LANES >> 1u; off > 0u; off >>= 1u) {
+        v += ds_shfl_f32(v, off);
     }
     return v;
+#endif
+}
+
+TESSERA_FN float ds_tanh(float x) {
+#if defined(TESSERA_CUDA)
+    const float s = fminf(fmaxf(x, -8.0f), 8.0f);
+#if DS_FAST_MATH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(s));
+    return t;
+#else
+    return tanhf(s);
+#endif
+#elif defined(TESSERA_HIP) && DS_FAST_MATH
+    return prim::fast_tanh(x);
+#else
+    return tanhf(x);
+#endif
+}
+
+TESSERA_FN float ds_sigmoid(float z) {
+#if DS_FAST_MATH
+#if defined(TESSERA_CUDA)
+    return __frcp_rn(1.0f + __expf(-z));
+#else
+    return prim::fast_sigmoid(z);
+#endif
+#else
+    return 1.0f / (1.0f + expf(-z));
+#endif
 }
 
 TESSERA_FN float ds_dot_bf16x8(uint4 r, float4 x0, float4 x1, float acc) {
@@ -115,7 +228,7 @@ TESSERA_FN void ds_load_smem_x(
         const u16* wp = static_cast<const u16*>(w1) + w1_base;
         for (u32 c = tid * 8u; c < rank; c += n_threads * 8u) {
             if (valid_tok) {
-                const uint4 r = __ldg(reinterpret_cast<const uint4*>(wp + c));
+                const uint4 r = ds_ro_load(reinterpret_cast<const uint4*>(wp + c));
                 *reinterpret_cast<float4*>(smem_x + c) = make_float4(
                     prim::from_bf16(u16(r.x)), prim::from_bf16(u16(r.x >> 16u)),
                     prim::from_bf16(u16(r.y)), prim::from_bf16(u16(r.y >> 16u)));
@@ -152,26 +265,26 @@ TESSERA_FN float ds_dot_row(
     if (use_smem) {
         if (w2_bf16 && (rank & 7u) == 0u) {
             const u16* w = static_cast<const u16*>(w2) + w2_base;
-            for (u32 c = lane * 8u; c < rank; c += 256u) {
-                const uint4 r = __ldg(reinterpret_cast<const uint4*>(w + c));
+            for (u32 c = lane * 8u; c < rank; c += DS_LANES * 8u) {
+                const uint4 r = ds_ro_load(reinterpret_cast<const uint4*>(w + c));
                 const float4 x0 = *reinterpret_cast<const float4*>(smem_x + c);
                 const float4 x1 = *reinterpret_cast<const float4*>(smem_x + c + 4u);
                 acc = ds_dot_bf16x8(r, x0, x1, acc);
             }
         } else if (!w2_bf16 && !w2_r && (rank & 3u) == 0u) {
             const float* w = static_cast<const float*>(w2) + w2_base;
-            for (u32 c = lane * 4u; c < rank; c += 128u) {
-                const float4 r = __ldg(reinterpret_cast<const float4*>(w + c));
+            for (u32 c = lane * 4u; c < rank; c += DS_LANES * 4u) {
+                const float4 r = ds_ro_load(reinterpret_cast<const float4*>(w + c));
                 const float4 x = *reinterpret_cast<const float4*>(smem_x + c);
                 acc = ds_dot_f32x4(r, x, acc);
             }
         } else {
-            for (u32 c = lane; c < rank; c += 32u) {
+            for (u32 c = lane; c < rank; c += DS_LANES) {
                 acc = fmaf(ds_round(ds_ld1(w2, w2_base + c, w2_bf16), w2_r), smem_x[c], acc);
             }
         }
     } else {
-        for (u32 c = lane; c < rank; c += 32u) {
+        for (u32 c = lane; c < rank; c += DS_LANES) {
             const float xv = ds_round(ds_ld1(w1, w1_base + c, w1_bf16), emb_r);
             const float wv = ds_round(ds_ld1(w2, w2_base + c, w2_bf16), w2_r);
             acc = fmaf(wv, xv, acc);
@@ -187,34 +300,65 @@ TESSERA_FN float ds_post(float base, float dot, u32 flags, float mult, float cap
     if (mult != 1.0f) {
         v *= mult;
     }
-#ifndef DS_FAST_MATH
-#define DS_FAST_MATH 1
-#endif
     if (cap > 0.0f) {
-        const float scaled = fminf(fmaxf(v * (1.0f / cap), -8.0f), 8.0f);
-        float t;
-#if DS_FAST_MATH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-        asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(scaled));
-#else
-        t = tanhf(scaled);
-#endif
-        v = t * cap;
+        v = ds_tanh(v * (1.0f / cap)) * cap;
     }
     return ds_round(v, out_bf16);
 }
 
+template <bool FINITE>
 TESSERA_FN void ds_better(float& bv, u32& bi, float v, u32 i) {
-    if (v > DS_NEG_INF && (v > bv || (v == bv && i < bi))) {
+    const bool ok = FINITE ? isfinite(v) : (v > DS_NEG_INF);
+    if (ok && (v > bv || (v == bv && i < bi))) {
         bv = v;
         bi = i;
     }
 }
 
+template <bool FINITE>
+TESSERA_FN void ds_warp_arg(float& bv, u32& bi) {
+#pragma unroll
+    for (u32 off = DS_LANES >> 1u; off > 0u; off >>= 1u) {
+        const float ov = ds_shfl_f32(bv, off);
+        const u32 oi = ds_shfl_u32(bi, off);
+        if (oi != 0xffffffffu) {
+            ds_better<FINITE>(bv, bi, ov, oi);
+        }
+    }
+}
+
 #if DS_GUMBEL_K > 0u
+TESSERA_FN u32 ds_warp_sum_u32(u32 v) {
+#pragma unroll
+    for (u32 off = DS_LANES >> 1u; off > 0u; off >>= 1u) {
+        v += ds_shfl_u32(v, off);
+    }
+    return v;
+}
+
+TESSERA_FN double ds_shfl_f64(double v, u32 off) {
+#if defined(TESSERA_CUDA)
+    return __shfl_down_sync(0xffffffffu, v, int(off));
+#else
+    const u64 bits = __builtin_bit_cast(u64, v);
+    const u32 lo = prim::wave_xor_u32(u32(bits), off);
+    const u32 hi = prim::wave_xor_u32(u32(bits >> 32u), off);
+    return __builtin_bit_cast(double, u64(lo) | (u64(hi) << 32u));
+#endif
+}
+
+#if defined(TESSERA_HIP)
+#pragma clang fp contract(off)
+TESSERA_FN float ds_s_mul(float a, float b) { return a * b; }
+TESSERA_FN float ds_s_add(float a, float b) { return a + b; }
+TESSERA_FN float ds_s_sub(float a, float b) { return a - b; }
+TESSERA_FN float ds_s_div(float a, float b) { return a / b; }
+#else
 TESSERA_FN float ds_s_mul(float a, float b) { return __fmul_rn(a, b); }
 TESSERA_FN float ds_s_add(float a, float b) { return __fadd_rn(a, b); }
 TESSERA_FN float ds_s_sub(float a, float b) { return __fsub_rn(a, b); }
 TESSERA_FN float ds_s_div(float a, float b) { return __fdiv_rn(a, b); }
+#endif
 
 TESSERA_FN float ds_s_floor(float max_val, float temp, float min_p_ln) {
     float floor_v = ds_s_sub(max_val, ds_s_mul(20.0f, temp));
@@ -246,9 +390,17 @@ TESSERA_FN float ds_s_weight(float v, float max_val, float temp) {
     return ds_s_exp(ds_s_div(ds_s_sub(v, max_val), temp));
 }
 
+#if defined(TESSERA_HIP)
+#pragma clang fp contract(on)
+#endif
+
 TESSERA_FN float ds_fixed_scale(u32 width) {
     const u32 w = width > 0u ? width : 1u;
+#if defined(TESSERA_CUDA)
     const u32 bits = 32u - u32(__clz(int(w)));
+#else
+    const u32 bits = 32u - u32(__builtin_clz(w));
+#endif
     return __uint_as_float((127u + (63u - bits)) << 23u);
 }
 
@@ -267,6 +419,14 @@ TESSERA_FN bool ds_s_before(float va, u32 ia, float vb, u32 ib) {
     return (ka > kb) || (ka == kb && ia < ib);
 }
 
+TESSERA_FN u32 ds_umulhi(u32 a, u32 b) {
+#if defined(TESSERA_CUDA)
+    return __umulhi(a, b);
+#else
+    return u32((u64(a) * u64(b)) >> 32u);
+#endif
+}
+
 TESSERA_FN double ds_philox_gumbel(u32 seed_lo, u32 seed_hi, u64 pos, u32 id) {
     u32 c0 = id;
     u32 c1 = u32(pos);
@@ -277,9 +437,9 @@ TESSERA_FN double ds_philox_gumbel(u32 seed_lo, u32 seed_hi, u64 pos, u32 id) {
 #pragma unroll 1
     for (int r = 0; r < 10; ++r) {
         const u32 p0_lo = 0xD2511F53u * c0;
-        const u32 p0_hi = __umulhi(0xD2511F53u, c0);
+        const u32 p0_hi = ds_umulhi(0xD2511F53u, c0);
         const u32 p1_lo = 0xCD9E8D57u * c2;
-        const u32 p1_hi = __umulhi(0xCD9E8D57u, c2);
+        const u32 p1_hi = ds_umulhi(0xCD9E8D57u, c2);
         c0 = p1_hi ^ c1 ^ k0;
         c1 = p1_lo;
         c2 = p0_hi ^ c3 ^ k1;
@@ -300,10 +460,22 @@ TESSERA_FN void ds_gumbel_better(double& bg, u32& bi, bool& bf, double g, u32 i)
     }
 }
 
+TESSERA_FN void ds_warp_gumbel(double& bg, u32& bi, bool& bf) {
+#pragma unroll
+    for (u32 off = DS_LANES >> 1u; off > 0u; off >>= 1u) {
+        const double og = ds_shfl_f64(bg, off);
+        const u32 oi = ds_shfl_u32(bi, off);
+        const u32 of = ds_shfl_u32(u32(bf), off);
+        if (of != 0u) {
+            ds_gumbel_better(bg, bi, bf, og, oi);
+        }
+    }
+}
+
 TESSERA_FN u32 ds_gumbel_pick(
     float* smem_g_val,
     u32* smem_g_id,
-    float* smem_x,
+    DsWalkMem& smem_buf,
     float* smem_v,
     u32* smem_i,
     const float* src_scores,
@@ -320,57 +492,38 @@ TESSERA_FN u32 ds_gumbel_pick(
     u32 top_k,
     float top_p,
     float min_p_ln) {
-    // 1. Find finite max score and argmax fallback.
+    // Find finite max score and argmax fallback.
     float lmax = DS_NEG_INF;
     u32 larg = 0xffffffffu;
     for (u32 j = tid; j < k; j += DS_WALK_THREADS) {
         const u32 cid = row_cands[j];
         const float v = (cid < vocab) ? src_scores[j] : DS_NEG_INF;
-        if (isfinite(v) && (v > lmax || (v == lmax && cid < larg))) {
-            lmax = v;
-            larg = cid;
-        }
+        ds_better<true>(lmax, larg, v, cid);
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, lmax, off);
-        const u32 oi = __shfl_down_sync(0xffffffffu, larg, off);
-        if (oi != 0xffffffffu && (ov > lmax || (ov == lmax && oi < larg))) {
-            lmax = ov;
-            larg = oi;
-        }
-    }
+    ds_warp_arg<true>(lmax, larg);
     if (lane == 0u) {
         smem_v[warp] = lmax;
         smem_i[warp] = larg;
     }
-    __syncthreads();
+    ds_barrier();
     if (warp == 0u) {
         float bv = (lane < DS_WALK_WARPS) ? smem_v[lane] : DS_NEG_INF;
         u32 bi = (lane < DS_WALK_WARPS) ? smem_i[lane] : 0xffffffffu;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-            const u32 oi = __shfl_down_sync(0xffffffffu, bi, off);
-            if (oi != 0xffffffffu && (ov > bv || (ov == bv && oi < bi))) {
-                bv = ov;
-                bi = oi;
-            }
-        }
+        ds_warp_arg<true>(bv, bi);
         if (lane == 0u) {
             smem_v[0] = bv;
             smem_i[0] = bi;
         }
     }
-    __syncthreads();
+    ds_barrier();
     const float max_v = smem_v[0];
     const u32 fallback_id = smem_i[0];
-    __syncthreads();
+    ds_barrier();
     if (!isfinite(max_v) || fallback_id == 0xffffffffu) {
         return (k > 0u) ? row_cands[0] : 0u;
     }
 
-    // 2. Floor filter and populate shared candidate arrays.
+    // Filter candidates by floor and count survivors.
     const float floor_v = ds_s_floor(max_v, temp, min_p_ln);
     u32 local_kept = 0u;
     for (u32 idx = tid; idx < DS_GUMBEL_K; idx += DS_WALK_THREADS) {
@@ -388,32 +541,26 @@ TESSERA_FN u32 ds_gumbel_pick(
         smem_g_val[idx] = v;
         smem_g_id[idx] = cid;
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_kept += __shfl_down_sync(0xffffffffu, local_kept, off);
-    }
+    local_kept = ds_warp_sum_u32(local_kept);
     if (lane == 0u) {
         smem_i[warp] = local_kept;
     }
-    __syncthreads();
+    ds_barrier();
     if (warp == 0u) {
         u32 sum = (lane < DS_WALK_WARPS) ? smem_i[lane] : 0u;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            sum += __shfl_down_sync(0xffffffffu, sum, off);
-        }
+        sum = ds_warp_sum_u32(sum);
         if (lane == 0u) {
             smem_i[0] = sum;
         }
     }
-    __syncthreads();
+    ds_barrier();
     const u32 kept = smem_i[0];
-    __syncthreads();
+    ds_barrier();
     if (kept <= 1u) {
         return fallback_id;
     }
 
-    // 3. Optional bitonic sort + top_k / top_p truncation.
+    // Sort and truncate for top-k or top-p.
     const bool need_topk = (top_k > 0u) && (kept > top_k);
     const bool need_topp = (top_p < 1.0f);
     u32 lim = kept;
@@ -438,7 +585,7 @@ TESSERA_FN u32 ds_gumbel_pick(
                         }
                     }
                 }
-                __syncthreads();
+                ds_barrier();
             }
         }
         if (need_topk) {
@@ -446,22 +593,21 @@ TESSERA_FN u32 ds_gumbel_pick(
         }
         if (need_topp && lim > 1u) {
             const float scale0 = ds_fixed_scale(kept);
-            u64* smem_q = reinterpret_cast<u64*>(smem_x);
             for (u32 i = tid; i < lim; i += DS_WALK_THREADS) {
-                smem_q[i] = ds_s_fix(ds_s_weight(smem_g_val[i], max_v, temp), scale0);
+                smem_buf.q[i] = ds_s_fix(ds_s_weight(smem_g_val[i], max_v, temp), scale0);
             }
-            __syncthreads();
+            ds_barrier();
             if (tid == 0u) {
                 u64 total = 0ull;
                 for (u32 i = 0u; i < lim; ++i) {
-                    total += smem_q[i];
+                    total += smem_buf.q[i];
                 }
                 const double need_d = ceil(double(top_p) * double(total));
                 const u64 limit = (need_d > 0.0) ? u64(need_d) : 0ull;
                 u64 acc = 0ull;
                 u32 keep = lim;
                 for (u32 i = 0u; i < lim; ++i) {
-                    acc += smem_q[i];
+                    acc += smem_buf.q[i];
                     if (acc >= limit) {
                         keep = i + 1u;
                         break;
@@ -469,14 +615,14 @@ TESSERA_FN u32 ds_gumbel_pick(
                 }
                 smem_i[0] = (keep > 0u) ? keep : 1u;
             }
-            __syncthreads();
+            ds_barrier();
             lim = smem_i[0];
-            __syncthreads();
+            ds_barrier();
         }
         n_scan = lim;
     }
 
-    // 4. Exact Philox4x32 Gumbel-Max over the `lim` kept candidates.
+    // Exact Philox4x32 Gumbel-Max over retained candidates.
     const float scale = ds_fixed_scale(lim);
     double best_g = -1e308;
     u32 best_cid = fallback_id;
@@ -493,43 +639,25 @@ TESSERA_FN u32 ds_gumbel_pick(
         const double g = log(double(q)) + ds_philox_gumbel(seed_lo, seed_hi, pos_step, cid);
         ds_gumbel_better(best_g, best_cid, found, g, cid);
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const double og = __shfl_down_sync(0xffffffffu, best_g, off);
-        const u32 oi = __shfl_down_sync(0xffffffffu, best_cid, off);
-        const u32 of = __shfl_down_sync(0xffffffffu, u32(found), off);
-        if (of != 0u) {
-            ds_gumbel_better(best_g, best_cid, found, og, oi);
-        }
-    }
-    double* smem_gv = reinterpret_cast<double*>(smem_x);
-    u32* smem_gf = reinterpret_cast<u32*>(smem_gv + DS_WALK_WARPS);
+    ds_warp_gumbel(best_g, best_cid, found);
     if (lane == 0u) {
-        smem_gv[warp] = best_g;
+        smem_buf.g.v[warp] = best_g;
         smem_i[warp] = best_cid;
-        smem_gf[warp] = u32(found);
+        smem_buf.g.f[warp] = u32(found);
     }
-    __syncthreads();
+    ds_barrier();
     if (warp == 0u) {
-        double bg = (lane < DS_WALK_WARPS) ? smem_gv[lane] : -1e308;
+        double bg = (lane < DS_WALK_WARPS) ? smem_buf.g.v[lane] : -1e308;
         u32 bi = (lane < DS_WALK_WARPS) ? smem_i[lane] : fallback_id;
-        bool bf = (lane < DS_WALK_WARPS) ? (smem_gf[lane] != 0u) : false;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const double og = __shfl_down_sync(0xffffffffu, bg, off);
-            const u32 oi = __shfl_down_sync(0xffffffffu, bi, off);
-            const u32 of = __shfl_down_sync(0xffffffffu, u32(bf), off);
-            if (of != 0u) {
-                ds_gumbel_better(bg, bi, bf, og, oi);
-            }
-        }
+        bool bf = (lane < DS_WALK_WARPS) ? (smem_buf.g.f[lane] != 0u) : false;
+        ds_warp_gumbel(bg, bi, bf);
         if (lane == 0u) {
             smem_i[0] = bf ? bi : fallback_id;
         }
     }
-    __syncthreads();
+    ds_barrier();
     const u32 picked = smem_i[0];
-    __syncthreads();
+    ds_barrier();
     return picked;
 }
 #endif
@@ -537,7 +665,7 @@ TESSERA_FN u32 ds_gumbel_pick(
 } // namespace
 
 // Top-K shortlist Markov walk with fused w2 and Gumbel-Max.
-extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
+extern "C" __global__ DS_WALK_BOUNDS void DS_SYM(shortlist_walk)(
     const u32* __restrict__ block_tokens,
     const void* __restrict__ w1,
     const void* __restrict__ w2_sub,
@@ -559,13 +687,13 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
         return;
     }
     const u32 tid = threadIdx.x;
-    const u32 lane = tid & 31u;
-    const u32 warp = tid >> 5u;
+    const u32 lane = tid & DS_LANE_MASK;
+    const u32 warp = tid / DS_LANES;
     const bool use_smem = rank <= DS_SMEM_RANK;
     const bool check_pad = (flags & 256u) != 0u;
     const bool fused_w2 = (flags & 512u) != 0u;
 
-    __shared__ alignas(16) float smem_x[DS_SMEM_RANK];
+    __shared__ DsWalkMem smem_buf;
     __shared__ float smem_v[DS_WALK_WARPS];
     __shared__ u32 smem_i[DS_WALK_WARPS];
     __shared__ u32 smem_prev;
@@ -589,17 +717,13 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
     const float cap = __uint_as_float(cap_bits);
 
     for (u32 s = 0u; s < steps; ++s) {
-        if (tid == 0u) {
-            smem_prev = (s == 0u) ? block_tokens[u64(p) * block_size] : smem_prev;
-        }
-        __syncthreads();
-        const u32 prev_tok = smem_prev;
+        const u32 prev_tok = (s == 0u) ? block_tokens[u64(p) * block_size] : smem_prev;
         const bool valid_tok = prev_tok < vocab;
         const u64 w1_base = valid_tok ? u64(prev_tok) * rank : 0ull;
         if (use_smem) {
-            ds_load_smem_x(smem_x, w1, w1_base, rank, tid, DS_WALK_THREADS, flags, valid_tok);
+            ds_load_smem_x(smem_buf.x, w1, w1_base, rank, tid, DS_WALK_THREADS, flags, valid_tok);
+            ds_barrier();
         }
-        __syncthreads();
 
         float best_v = DS_NEG_INF;
         u32 best_j = 0xffffffffu;
@@ -619,7 +743,7 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
                 : ((row_base + j) * rank);
             const float dot = (valid_tok && (!fused_w2 || cid < vocab))
                 ? ds_dot_row(
-                    smem_x, w1, w1_base, w2_sub, w2_base, rank, lane, flags, use_smem)
+                    smem_buf.x, w1, w1_base, w2_sub, w2_base, rank, lane, flags, use_smem)
                 : 0.0f;
             if (lane == 0u) {
                 const float b = ds_round(
@@ -632,7 +756,7 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
                 } else
 #endif
                 {
-                    ds_better(best_v, best_j, v, j);
+                    ds_better<false>(best_v, best_j, v, j);
                 }
             }
         }
@@ -642,18 +766,11 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
                 smem_v[warp] = best_v;
                 smem_i[warp] = best_j;
             }
-            __syncthreads();
+            ds_barrier();
             if (warp == 0u) {
                 float bv = (lane < DS_WALK_WARPS) ? smem_v[lane] : DS_NEG_INF;
                 u32 bj = (lane < DS_WALK_WARPS) ? smem_i[lane] : 0xffffffffu;
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-                    const u32 oj = __shfl_down_sync(0xffffffffu, bj, off);
-                    if (oj != 0xffffffffu) {
-                        ds_better(bv, bj, ov, oj);
-                    }
-                }
+                ds_warp_arg<false>(bv, bj);
                 if (lane == 0u) {
                     const u32 picked = (bj < k) ? cands[row_base + bj] : 0u;
                     out_ids[u64(p) * steps + s] = picked;
@@ -663,9 +780,9 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
         }
 #if DS_GUMBEL_K > 0u
         else {
-            __syncthreads();
+            ds_barrier();
             const u32 picked = ds_gumbel_pick(
-                smem_g_val, smem_g_id, smem_x, smem_v, smem_i,
+                smem_g_val, smem_g_id, smem_buf, smem_v, smem_i,
                 smem_g_val, cands + row_base, k, vocab, tid, warp, lane,
                 g_seed_lo, g_seed_hi, g_pos0 + u64(s),
                 g_temp, g_top_k, g_top_p, g_min_p_ln);
@@ -675,12 +792,12 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
             }
         }
 #endif
-        __syncthreads();
+        ds_barrier();
     }
 }
 
 // Fused confidence head reading `w1` from anchor and `ids`.
-extern "C" __global__ DS_CONF_BOUNDS void cuda_dspark_shortlist_conf(
+extern "C" __global__ DS_CONF_BOUNDS void DS_SYM(shortlist_conf)(
     const void* __restrict__ draft,
     const void* __restrict__ proj,
     const void* __restrict__ bias,
@@ -701,8 +818,8 @@ extern "C" __global__ DS_CONF_BOUNDS void cuda_dspark_shortlist_conf(
         return;
     }
     const u32 tid = threadIdx.x;
-    const u32 lane = tid & 31u;
-    const u32 warp = tid >> 5u;
+    const u32 lane = tid & DS_LANE_MASK;
+    const u32 warp = tid / DS_LANES;
     const u32 p = row / steps;
     const u32 s = row % steps;
     const bool draft_bf16 = (flags & 1u) != 0u;
@@ -724,8 +841,8 @@ extern "C" __global__ DS_CONF_BOUNDS void cuda_dspark_shortlist_conf(
         const u16* dp = static_cast<const u16*>(draft) + d_off;
         const u16* pp = static_cast<const u16*>(proj);
         for (u32 c = tid * 8u; c < hidden; c += DS_THREADS * 8u) {
-            const uint4 dv = __ldg(reinterpret_cast<const uint4*>(dp + c));
-            const uint4 pv = __ldg(reinterpret_cast<const uint4*>(pp + c));
+            const uint4 dv = ds_ro_load(reinterpret_cast<const uint4*>(dp + c));
+            const uint4 pv = ds_ro_load(reinterpret_cast<const uint4*>(pp + c));
             acc = ds_dot_bf16_pair(dv, pv, acc);
         }
     } else {
@@ -739,8 +856,8 @@ extern "C" __global__ DS_CONF_BOUNDS void cuda_dspark_shortlist_conf(
             const u16* wp = static_cast<const u16*>(w1) + w_off;
             const u16* pp = static_cast<const u16*>(proj) + hidden;
             for (u32 c = tid * 8u; c < rank; c += DS_THREADS * 8u) {
-                const uint4 ev = __ldg(reinterpret_cast<const uint4*>(wp + c));
-                const uint4 pv = __ldg(reinterpret_cast<const uint4*>(pp + c));
+                const uint4 ev = ds_ro_load(reinterpret_cast<const uint4*>(wp + c));
+                const uint4 pv = ds_ro_load(reinterpret_cast<const uint4*>(pp + c));
                 acc = ds_dot_bf16_pair(ev, pv, acc);
             }
         } else {
@@ -756,7 +873,7 @@ extern "C" __global__ DS_CONF_BOUNDS void cuda_dspark_shortlist_conf(
     if (lane == 0u) {
         smem_s[warp] = wsum;
     }
-    __syncthreads();
+    ds_barrier();
     if (tid == 0u) {
         float sum = 0.0f;
         for (u32 w = 0u; w < DS_WARPS; ++w) {
@@ -764,17 +881,12 @@ extern "C" __global__ DS_CONF_BOUNDS void cuda_dspark_shortlist_conf(
         }
         const float dot = ds_round(sum, dot_bf16);
         const float z = ds_round(dot + ds_ld1(bias, 0u, bias_bf16), add_bf16);
-#if DS_FAST_MATH
-        const float sig = __frcp_rn(1.0f + __expf(-z));
-#else
-        const float sig = 1.0f / (1.0f + expf(-z));
-#endif
-        ds_st1(out, row, sig, out_bf16);
+        ds_st1(out, row, ds_sigmoid(z), out_bf16);
     }
 }
 
 // Parent-conditioned Markov branch scores on the Top-K shortlist.
-extern "C" __global__ DS_BRANCH_BOUNDS void cuda_dspark_branch_score(
+extern "C" __global__ DS_BRANCH_BOUNDS void DS_SYM(branch_score)(
     const u32* __restrict__ parents,
     const void* __restrict__ w1,
     const void* __restrict__ w2_sub,
@@ -800,8 +912,8 @@ extern "C" __global__ DS_BRANCH_BOUNDS void cuda_dspark_branch_score(
     }
     const u32 j_end = (k_tile > 0u && j_begin + k_tile < k) ? (j_begin + k_tile) : k;
     const u32 tid = threadIdx.x;
-    const u32 lane = tid & 31u;
-    const u32 warp = tid >> 5u;
+    const u32 lane = tid & DS_LANE_MASK;
+    const u32 warp = tid / DS_LANES;
     const bool use_smem = rank <= DS_SMEM_RANK;
 
     __shared__ alignas(16) float smem_x[DS_SMEM_RANK];
@@ -810,8 +922,8 @@ extern "C" __global__ DS_BRANCH_BOUNDS void cuda_dspark_branch_score(
     if (use_smem) {
         const u64 w1_base = valid_tok ? u64(tok) * rank : 0ull;
         ds_load_smem_x(smem_x, w1, w1_base, rank, tid, DS_BRANCH_THREADS, flags, valid_tok);
+        ds_barrier();
     }
-    __syncthreads();
 
     const float mult = __uint_as_float(mult_bits);
     const float cap = __uint_as_float(cap_bits);

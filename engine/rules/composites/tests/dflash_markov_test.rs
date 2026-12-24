@@ -6,27 +6,41 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Compute, Pins, T, Tree, kept::Dense};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role, Tensor, Vector};
 
-fn de(d: &[u64]) -> Vec<DimExpr> {
-    d.iter().map(|&x| x.into()).collect()
+struct GuardBuilder {
+    model: Model,
 }
 
-fn port(d: &[u64], dt: DType) -> Port {
-    Port {
-        role: Role::Tokens,
-        ty: TensorType::new(de(d), dt),
+impl GuardBuilder {
+    fn new(dims: Vec<Dim>) -> Self {
+        Self {
+            model: Model::new(dims),
+        }
     }
-}
 
-fn weight(m: &Model, k: &str, d: &[u64]) -> Tensor {
-    m.weight(
-        &[PathSeg::Field(k.into())],
-        TensorType::new(de(d), DType::F32),
-    )
-}
+    fn tensor_ty(shape: &[u64], dt: DType) -> TensorType {
+        TensorType::new(
+            shape.iter().copied().map(DimExpr::from).collect::<Vec<_>>(),
+            dt,
+        )
+    }
 
-fn join1(a: &Tensor, b: &Tensor) -> Tensor {
-    let p = |t: &Tensor| t.permute(&[0, 2, 1]);
-    p(&p(a).concat(&p(b)))
+    fn input(shape: &[u64], dt: DType) -> Port {
+        Port {
+            role: Role::Tokens,
+            ty: Self::tensor_ty(shape, dt),
+        }
+    }
+
+    fn param(&self, field: &str, shape: &[u64]) -> Tensor {
+        self.model.weight(
+            &[PathSeg::Field(field.into())],
+            Self::tensor_ty(shape, DType::F32),
+        )
+    }
+
+    fn reshape(t: &Tensor, shape: &[u64]) -> Tensor {
+        t.reshape(shape.iter().copied().map(DimExpr::from).collect::<Vec<_>>())
+    }
 }
 
 fn find_matches(g: &Graph, compute: Compute, max_steps: usize) -> Vec<Matched> {
@@ -52,12 +66,13 @@ fn markov_matcher_guards() {
     let (ef, f, u) = (EntryKind::Forward, DType::F32, DType::U32);
     // Reshaped anchor output matches via `root_reshape`.
     let anch_r = {
-        let m = Model::new(vec![]);
-        let [ids] = m.entry(ef, [port(&[2, 4], u)]);
-        let g = weight(&m, "w1", &[32, 16])
-            .gather(&ids)
-            .reshape(de(&[2, 4, 16]));
-        m.finish([(Role::Taps, &g.slice(1, 0u64, 1u64).reshape(de(&[2, 16])))])
+        let b = GuardBuilder::new(vec![]);
+        let [ids] = b.model.entry(ef, [GuardBuilder::input(&[2, 4], u)]);
+        let g = GuardBuilder::reshape(&b.param("w1", &[32, 16]).gather(&ids), &[2, 4, 16]);
+        b.model.finish([(
+            Role::Taps,
+            &GuardBuilder::reshape(&g.slice(1, 0u64, 1u64), &[2, 16]),
+        )])
     };
     assert!(matches!(
         find_matches(&anch_r, Compute::Bf16, 16).as_slice(),
@@ -66,12 +81,18 @@ fn markov_matcher_guards() {
 
     // Broadcast bias rejects fused step-add while argmax still matches.
     let bcast = {
-        let m = Model::new(vec![]);
-        let [e, b] = m.entry(ef, [port(&[2, 16], f), port(&[513], f)]);
-        let w = Linear::of(weight(&m, "w2", &[513, 16]));
-        m.finish([(
+        let b = GuardBuilder::new(vec![]);
+        let [e, bias] = b.model.entry(
+            ef,
+            [
+                GuardBuilder::input(&[2, 16], f),
+                GuardBuilder::input(&[513], f),
+            ],
+        );
+        let w = Linear::of(b.param("w2", &[513, 16]));
+        b.model.finish([(
             Role::Tokens,
-            &e.matmul(&w).add_vector(&Vector::of(b)).top_k(1u64),
+            &e.matmul(&w).add_vector(&Vector::of(bias)).top_k(1u64),
         )])
     };
     assert!(
@@ -82,24 +103,28 @@ fn markov_matcher_guards() {
 
     // Step-add matches in Bf16, rejects Exact and extra output.
     let step_graph = |extra_out: bool| {
-        let m = Model::new(vec![Dim::fixed(Vocab, 512)]);
-        let [emb, b3] = m.entry(ef, [port(&[2, 16], f), port(&[2, 3, 512], f)]);
-        let w2 = Linear::of(weight(&m, "w2", &[512, 16]));
-        let cur = b3
-            .slice(1, 1u64, 1u64)
-            .reshape(de(&[2, 512]))
+        let b = GuardBuilder::new(vec![Dim::fixed(Vocab, 512)]);
+        let [emb, b3] = b.model.entry(
+            ef,
+            [
+                GuardBuilder::input(&[2, 16], f),
+                GuardBuilder::input(&[2, 3, 512], f),
+            ],
+        );
+        let w2 = Linear::of(b.param("w2", &[512, 16]));
+        let cur = GuardBuilder::reshape(&b3.slice(1, 1u64, 1u64), &[2, 512])
             .add(&emb.scale(1.0).matmul(&w2));
         let li = cur.top_k(1u64);
         let lif = li.cast(f);
         let pad = lif.shift(-511.0).max(0.0).min(1.0).scale(-1e30).scale(1e10);
         let lv = cur.take(&li).add(&pad);
-        let pair = lv
-            .reshape(de(&[2, 1, 1]))
-            .concat(&lif.reshape(de(&[2, 1, 1])));
+        let pair =
+            GuardBuilder::reshape(&lv, &[2, 1, 1]).concat(&GuardBuilder::reshape(&lif, &[2, 1, 1]));
         if extra_out {
-            m.finish([(Role::Tokens, &pair.cast(u)), (Role::Logits, &cur)])
+            b.model
+                .finish([(Role::Tokens, &pair.cast(u)), (Role::Logits, &cur)])
         } else {
-            m.finish([(Role::Tokens, &pair.cast(u))])
+            b.model.finish([(Role::Tokens, &pair.cast(u))])
         }
     };
     assert!(matches!(
@@ -117,11 +142,11 @@ fn markov_matcher_guards() {
 
     // Confidence head rejects Exact compute.
     let conf = {
-        let m = Model::new(vec![Dim::fixed(Hidden, 32)]);
-        let [dr] = m.entry(ef, [port(&[6, 32], f)]);
-        let pr = Linear::of(weight(&m, "pr", &[1, 32]));
-        let bi = Vector::of(weight(&m, "bi", &[1]));
-        m.finish([(
+        let b = GuardBuilder::new(vec![Dim::fixed(Hidden, 32)]);
+        let [dr] = b.model.entry(ef, [GuardBuilder::input(&[6, 32], f)]);
+        let pr = Linear::of(b.param("pr", &[1, 32]));
+        let bi = Vector::of(b.param("bi", &[1]));
+        b.model.finish([(
             Role::Logits,
             &dr.scale(1.0).matmul(&pr).add_vector(&bi).act(Act::Sigmoid),
         )])
@@ -134,17 +159,26 @@ fn markov_matcher_guards() {
 
     // Winner pad guard rejects non-zero scale or extra reader.
     for (sc, extra) in [(1.0f32, false), (0.0, true)] {
-        let m = Model::new(vec![]);
-        let [gv, gi] = m.entry(ef, [port(&[2, 1, 4], f), port(&[2, 1, 4], u)]);
-        let g = join1(&gv, &gi.cast(f));
-        let av = g.slice(1, 0u64, 1u64).reshape(de(&[2, 4]));
-        let ai = g.slice(1, 1u64, 1u64).reshape(de(&[2, 4]));
+        let b = GuardBuilder::new(vec![]);
+        let [gv, gi] = b.model.entry(
+            ef,
+            [
+                GuardBuilder::input(&[2, 1, 4], f),
+                GuardBuilder::input(&[2, 1, 4], u),
+            ],
+        );
+        let g = gv
+            .permute(&[0, 2, 1])
+            .concat(&gi.cast(f).permute(&[0, 2, 1]))
+            .permute(&[0, 2, 1]);
+        let av = GuardBuilder::reshape(&g.slice(1, 0u64, 1u64), &[2, 4]);
+        let ai = GuardBuilder::reshape(&g.slice(1, 1u64, 1u64), &[2, 4]);
         let p = ai.slice(1, 0u64, 1u64).scale(sc).shift(129_536.0);
         let y = ai.concat(&p).take(&av.top_k(1u64)).cast(u);
         let gr = if extra {
-            m.finish([(Role::Tokens, &y), (Role::Logits, &ai)])
+            b.model.finish([(Role::Tokens, &y), (Role::Logits, &ai)])
         } else {
-            m.finish([(Role::Tokens, &y)])
+            b.model.finish([(Role::Tokens, &y)])
         };
         assert!(
             !find_matches(&gr, Compute::Bf16, 16)
@@ -155,10 +189,13 @@ fn markov_matcher_guards() {
 
     // Pack respects the caller-provided `max_steps` limit.
     let pack = {
-        let m = Model::new(vec![]);
-        let [t0, t1, t2] = m.entry(ef, [(); 3].map(|_| port(&[2, 1], u)));
+        let b = GuardBuilder::new(vec![]);
+        let [t0, t1, t2] = b
+            .model
+            .entry(ef, [(); 3].map(|_| GuardBuilder::input(&[2, 1], u)));
         let c = t0.cast(f).concat(&t1.cast(f)).concat(&t2.cast(f));
-        m.finish([(Role::Tokens, &c.reshape(de(&[6])).cast(u))])
+        b.model
+            .finish([(Role::Tokens, &GuardBuilder::reshape(&c, &[6]).cast(u))])
     };
     assert!(matches!(
         find_matches(&pack, Compute::Bf16, 3).as_slice(),

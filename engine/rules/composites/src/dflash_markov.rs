@@ -646,48 +646,55 @@ fn match_winner(tree: &Tree, at: T) -> Option<WinnerMatch> {
     })
 }
 
-fn collect_u32_leaves(
+pub(crate) struct LeafRule {
+    pub picks: usize,
+    pub max_steps: usize,
+    pub allow_bf16: bool,
+    pub skip_root: bool,
+}
+
+pub(crate) fn collect_concat_leaves<F>(
     tree: &Tree,
     t: T,
-    picks: usize,
-    max_steps: usize,
+    rule: &LeafRule,
     out: &mut Vec<T>,
-) -> Option<()> {
-    if out.len() > max_steps || tree.root(t) {
+    on_leaf: &mut F,
+) -> Option<()>
+where
+    F: FnMut(&Tree, T) -> Option<T>,
+{
+    if out.len() > rule.max_steps || (rule.skip_root && tree.root(t)) {
         return None;
     }
     let cur = peel_reshapes(tree, t);
-    if tree.root(cur) {
+    if rule.skip_root && tree.root(cur) {
         return None;
     }
     let n = tree.node(cur);
-    if n.form.name() != "f32" {
+    let form_ok = if rule.allow_bf16 {
+        form_bf16(n.form).is_some()
+    } else {
+        n.form.name() == "f32"
+    };
+    if !form_ok {
         return None;
     }
     match &n.term {
         Term::Op(Op::View(View::Concat)) if n.args.len() == 2 => {
-            if (n.shape.len() == 2 && n.shape[0] != picks)
-                || (n.shape.len() == 1 && picks != 1)
+            if (n.shape.len() == 2 && n.shape[0] != rule.picks)
+                || (n.shape.len() == 1 && rule.picks != 1)
                 || n.shape.len() > 2
             {
                 return None;
             }
-            collect_u32_leaves(tree, n.args[0], picks, max_steps, out)?;
-            collect_u32_leaves(tree, n.args[1], picks, max_steps, out)?;
+            collect_concat_leaves(tree, n.args[0], rule, out, on_leaf)?;
+            collect_concat_leaves(tree, n.args[1], rule, out, on_leaf)?;
             Some(())
         }
-        Term::Op(Op::Cast(DType::F32)) => {
-            let src = n.args[0];
-            if tree.node(src).form.name() != "u32"
-                || !all_fixed(tree, src)
-                || tree.elements(src) != picks
-            {
-                return None;
-            }
-            out.push(src);
+        _ => {
+            out.push(on_leaf(tree, cur)?);
             Some(())
         }
-        _ => None,
     }
 }
 
@@ -709,8 +716,24 @@ fn match_pack(tree: &Tree, at: T, max_steps: usize) -> Option<PackMatch> {
     if picks == 0 {
         return None;
     }
+    let rule = LeafRule {
+        picks,
+        max_steps,
+        allow_bf16: false,
+        skip_root: true,
+    };
     let mut leaves = Vec::new();
-    collect_u32_leaves(tree, inner, picks, max_steps, &mut leaves)?;
+    collect_concat_leaves(tree, inner, &rule, &mut leaves, &mut |tr, cur| {
+        let nd = tr.node(cur);
+        if nd.term != Term::Op(Op::Cast(DType::F32)) {
+            return None;
+        }
+        let src = nd.args[0];
+        if tr.node(src).form.name() != "u32" || !all_fixed(tr, src) || tr.elements(src) != picks {
+            return None;
+        }
+        Some(src)
+    })?;
     let steps = leaves.len();
     let out_len = picks.checked_mul(steps)?;
     if !(2..=max_steps).contains(&steps) || tree.elements(at) != out_len {
