@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.8.22](https://github.com/kindlingai/tessera/compare/v0.8.21...v0.8.22) (2026-12-24)
+
+
+### Features
+
+* **mla:** add GLM-5.4 looped decoder and mixed MXFP4/FP8 loading ([#4358](https://github.com/kindlingai/tessera/issues/4358)) ([3c5d3b2](https://github.com/kindlingai/tessera/commit/3c5d3b206d26c68c96ddebb80d09d42fc612bf98))
+* **serve:** accept hf pins for --codec-path in live mode ([#4351](https://github.com/kindlingai/tessera/issues/4351)) ([97abd3c](https://github.com/kindlingai/tessera/commit/97abd3cf3145965f788ff90ddc99935f5966e118))
+* **speculate:** add LiveBatch support for DFlash and DFly ([#4357](https://github.com/kindlingai/tessera/issues/4357)) ([2080385](https://github.com/kindlingai/tessera/commit/2080385418fc46a93b01b45e8e75808cfc714fda))
+* **speculate:** add LiveBatch support for MTP and Dual ([#4359](https://github.com/kindlingai/tessera/issues/4359)) ([f0e9f72](https://github.com/kindlingai/tessera/commit/f0e9f72606b3c9165b22706f908d70ea35277ffc))
+
+
+### Bug Fixes
+
+* **examples:** build the sprite recipe module from tessera-models-diffusion ([#4347](https://github.com/kindlingai/tessera/issues/4347)) ([8d59478](https://github.com/kindlingai/tessera/commit/8d59478685eaabaa74b2141229fbec295feceefd))
+* **linear:** reject mxfp4p in generic linear Product::find_if ([#4365](https://github.com/kindlingai/tessera/issues/4365)) ([a10ba3a](https://github.com/kindlingai/tessera/commit/a10ba3a5cc999e9bf5835b67e553c7da9d61e3f9))
+* **qwen3-tts:** skip weight loads while sizing and apply rep penalty once ([#4350](https://github.com/kindlingai/tessera/issues/4350)) ([9550d95](https://github.com/kindlingai/tessera/commit/9550d959821afd3cd9741c356088f760433ecd72))
+* **recipe:** fetch bundled speech_tokenizer with exlr8 weights ([#4348](https://github.com/kindlingai/tessera/issues/4348)) ([2d79d37](https://github.com/kindlingai/tessera/commit/2d79d377b51f6803ff043dea3a009571cc2f04c3))
+* **recipe:** stop untuned live sessions at the speech slots ([#4345](https://github.com/kindlingai/tessera/issues/4345)) ([287d7f8](https://github.com/kindlingai/tessera/commit/287d7f843a2436051ee6487bd3c3778c4d5ca3a7))
+
+
+### Performance
+
+* **cuda-attention:** add Blackwell Tensor-Core fast_dual_mla and int4 KV support ([#4362](https://github.com/kindlingai/tessera/issues/4362)) ([6cedbd3](https://github.com/kindlingai/tessera/commit/6cedbd3f949082529f77ed521a4c5e6aba0e9d7c))
+* **cuda-relu2:** K16 + BM=32 for planar BF16 TC pmx4 decode ([#4349](https://github.com/kindlingai/tessera/issues/4349)) ([a6d6f17](https://github.com/kindlingai/tessera/commit/a6d6f175fd2e91edbaa972b6b607cb5cb0007149))
+* **cuda-stacked-trellis:** add opt-in FP8 prefill kernel with min_rows threshold ([#4360](https://github.com/kindlingai/tessera/issues/4360)) ([1b92d52](https://github.com/kindlingai/tessera/commit/1b92d520906891f6354f7f65f8813f7ce2920e20))
+* **intel-attention:** add Xe2 SIMD16 block_read8 listed_split on 0xe223 ([#4163](https://github.com/kindlingai/tessera/issues/4163)) ([cf75f06](https://github.com/kindlingai/tessera/commit/cf75f06f1d3b9f6ecf9014d0816bfd0bdc13d5e0))
+
 ## [0.8.21](https://github.com/kindlingai/tessera/compare/v0.8.20...v0.8.21) (2026-12-23)
 
 
