@@ -39,6 +39,19 @@ pub(crate) const SERVER_FLAGS: &[&str] = &[
     "[--also <model and its flags>]...",
 ];
 
+/// Flags for the whole server, read before the first `--also`.
+pub const SERVER_WIDE: [&str; 9] = [
+    "--host",
+    "--port",
+    "--port-file",
+    "--max-connections",
+    "--max-body",
+    "--api-key",
+    "--api-key-file",
+    "--cors-origin",
+    "--swap-quantum",
+];
+
 pub(crate) const ENGINE_FLAGS: &[&str] = &[
     "[--max-model-len <tokens>]",
     "[--slots <n>]",

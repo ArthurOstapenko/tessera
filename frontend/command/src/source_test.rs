@@ -279,6 +279,8 @@ fn probe_keeps_http() {
         let names = (o.name.as_deref(), o.api_key.as_deref());
         assert_eq!(names, (Some("pretty-name"), Some("secret")), "{flags}");
     }
+    let late = src.serve_probe(&ws("--also --api-key k")).err();
+    assert!(late.unwrap().to_string().starts_with("--api-key sets"));
 }
 
 /// Keeps the notes of a launch.
