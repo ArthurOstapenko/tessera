@@ -137,6 +137,7 @@ tessera-metal-trellis = { path = "engine/rules/metal-trellis" }
 tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }
 tessera-overlay = { path = "frontend/overlay" }
 tessera-p2p-ce = { path = "engine/rules/p2p-ce" }
+tessera-rocm-dflash = { path = "engine/rules/rocm-dflash" }
 tessera-rocm-kernels = { path = "engine/rules/rocm-kernels" }
 tessera-rocm-linear = { path = "engine/rules/rocm-linear" }
 tessera-attention = { path = "engine/rules/attention" }
