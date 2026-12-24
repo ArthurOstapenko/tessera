@@ -10,10 +10,10 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Graph, Op, Row, Stage};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins, named};
-use tessera_lower::{Compute, Device, Weight, lower};
+use tessera_lower::{Compute, Device, Plan, Weight, lower};
 use tessera_rule_cases::testing::{
     cuda::{mx_dev, pack_wt},
-    mx4::{attach_down_mix, has_entry},
+    mx4::{self, attach_down_mix, has_entry},
     run_on,
 };
 use tessera_run::open;
@@ -190,4 +190,68 @@ fn dm256_tp_parity() {
             );
         }
     }
+}
+
+fn has_def(p: &Plan, def: &str) -> bool {
+    p.steps.iter().any(|s| {
+        matches!(
+            s.kernel.source(),
+            tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains(def)
+        )
+    })
+}
+
+fn moe_cfg(dims: [usize; 5], add_b: bool, hot: bool) -> mx4::MoeParity {
+    mx4::MoeParity {
+        dims,
+        bf16: true,
+        add_b,
+        hot,
+        min_cos: 0.998,
+    }
+}
+
+#[test]
+#[rustfmt::skip]
+fn planar_dmhq_parity() {
+    let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    mx4::with_cuda(|cp, run_p| {
+        let (mut rng, pins, pins_wd) = (Noise(0x9664_1281), mx4::io_pins(mx4p, true), mx4::io_pins(mx4, true).pin("wd", mx4p));
+        for (r, h, hot, ab, rt, bm, gn, ev, ent) in [
+            (40u64, 512u64, true, false, 1u32, 64u32, 0u32, 0u32, "ds41_mx4_dmhq64p_sq"),
+            (120, 1024, false, true, 1, 64, 2, 0, "ds41_mx4_dmhq64p_sq"),
+            (120, 1024, true, true, 1, 128, 0, 2, "ds41_mx4_dmhq64p_sq"),
+            (40, 512, true, false, 0, 64, 0, 0, "ds41_mx4_dmhq64p_bf16"),
+            (120, 1024, false, true, 0, 128, 2, 2, "ds41_mx4_dmhq64p_bf16"),
+        ] {
+            let b = mx4::moe_down_graph(r, [8, 6, h, 576], 10.0);
+            let gx = if ab { mx4::with_bias_out(b, h) } else { b };
+            let ks = [format!("cuda_grouped_mx4:routed_ffn={rt}"), format!("cuda_grouped_mx4:bm={bm}"), format!("cuda_grouped_mx4:dmix_gn={gn}"), format!("cuda_grouped_mx4:dmix_evict={ev}")];
+            let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
+            let plan = lower(&gx, 0, &[(Rows, r)], &mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &refs)).unwrap();
+            assert!(has_entry(&plan, ent) && has_def(&plan, "DS41_MX4_DMHQ_SPLIT 1") == (bm == 128), "dmhq {ent}");
+            mx4::check_moe_parity(&gx, run_p(plan), mx4, &mut rng, moe_cfg([r as usize, 8, 6, h as usize, 576], ab, hot), &format!("hq {ent} r={r} bm={bm}"));
+        }
+    });
+}
+
+#[test]
+#[rustfmt::skip]
+fn planar_dmr_parity() {
+    let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    mx4::with_cuda(|cp, run_p| {
+        let (mut rng, pins, pins_wd) = (Noise(0x9664_1282), mx4::io_pins(mx4p, true), mx4::io_pins(mx4, true).pin("wd", mx4p));
+        let g64 = mx4::moe_down_graph(128, [24, 6, 512, 576], 10.0);
+        let ks64: &[&str] = if cp.arch.starts_with("sm_121") { &[] } else { &["cuda_grouped_mx4:dmhq_max_rpe=0", "cuda_grouped_mx4:bm128_rpe=49", "cuda_grouped_mx4:dmix_gn=1"] };
+        let p64 = lower(&g64, 0, &[(Rows, 128)], &mx4::mx4_dev(&cp, pins.clone(), ks64)).unwrap();
+        assert!(has_entry(&p64, "ds41_mx4_dmr256p_sq") && has_def(&p64, "DS41_MX4_DMR_BM 64") && has_def(&p64, "DS41_MX4_DMIX_GN 1"));
+        mx4::check_moe_parity(&g64, run_p(p64), mx4, &mut rng, moe_cfg([128, 24, 6, 512, 576], false, false), "dmr256p_bm64_gn1");
+        for (res, rt, ent) in [(2u32, 1u32, "ds41_mx4_dmr256p_sq"), (3, 1, "ds41_mx4_dmr128p_sq"), (3, 0, "ds41_mx4_dmr128p_bf16")] {
+            let ks = [format!("cuda_grouped_mx4:routed_ffn={rt}"), "cuda_grouped_mx4:dmhq_max_rpe=0".into(), format!("cuda_grouped_mx4:dmix_res={res}"), "cuda_grouped_mx4:bm=128".into(), "cuda_grouped_mx4:dmix_evict=1".into()];
+            let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
+            let pd = lower(&g64, 0, &[(Rows, 128)], &mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &refs)).unwrap();
+            assert!(has_entry(&pd, ent) && !has_def(&pd, "DS41_MX4_DMR_BM 64") && has_def(&pd, "DS41_MX4_DMIX_EVICT 1"), "missing {ent}");
+            mx4::check_moe_parity(&g64, run_p(pd), mx4, &mut rng, moe_cfg([128, 24, 6, 512, 576], false, true), ent);
+        }
+    });
 }
