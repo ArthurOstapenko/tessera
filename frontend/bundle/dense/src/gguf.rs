@@ -3,13 +3,154 @@
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use tessera_bundle_core::names::Rule;
-use tessera_bundle_core::{Bundle, ChatConfig, Overrides};
-use tessera_checkpoint::Gguf;
+use tessera_bundle_core::{Bundle, ChatConfig, Overrides, rope};
+use tessera_checkpoint::{Error as Read, Gguf, Offer, Slice};
 use tessera_engine::decoder::{Config, Scales};
+use tessera_engine::rope_scale::{Base, Params, Scaled, scale};
 use tessera_engine::{Stack, Steps};
 use tessera_tokenize::hf::Hf;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// Architectures whose q and k rows llama.cpp interleaves per head.
+const INTERLEAVED: [&str; 3] = ["llama", "granite", "granitemoe"];
+
+/// The file's scaled rotation. llama3 factors sit in `rope_freqs`.
+fn rope_scale(gguf: &Gguf, arch: &str, theta: f32, dim: u64) -> Result<Option<Scaled>, Failure> {
+    let base = Base {
+        theta: f64::from(theta),
+        dim,
+        max_positions: None,
+    };
+    if gguf.has("rope_freqs.weight") {
+        let factors = gguf.floats("rope_freqs.weight")?;
+        let plain = base.inv_freq();
+        if factors.len() != plain.len() {
+            return Err(format!("rope_freqs.weight needs {} factors", plain.len()).into());
+        }
+        let inv_freq = plain.iter().zip(&factors).map(|(f, d)| f / f64::from(*d));
+        return Ok(Some(Scaled {
+            inv_freq: inv_freq.collect(),
+            attention: 1.0,
+        }));
+    }
+    match gguf.str(&format!("{arch}.rope.scaling.type")) {
+        None | Some("none") => Ok(None),
+        Some("linear") => {
+            let factor = gguf
+                .f32(&format!("{arch}.rope.scaling.factor"))
+                .ok_or_else(|| format!("missing {arch}.rope.scaling.factor"))?;
+            let p = Params {
+                rope_type: Some("linear".into()),
+                factor: Some(f64::from(factor)),
+                ..Params::default()
+            };
+            Ok(Some(scale(&p, &base)?))
+        }
+        Some(kind) => Err(format!("{arch}.rope.scaling.type {kind} is not supported").into()),
+    }
+}
+
+/// GGUF file with q and k rows read in halves.
+struct Halves {
+    gguf: Gguf,
+    /// Query heads, then key heads.
+    heads: [usize; 2],
+}
+
+impl Halves {
+    /// Rows and heads of `name`, when llama.cpp interleaved its rows.
+    fn layout(&self, name: &str) -> Result<Option<(usize, usize)>, Read> {
+        let heads = match name.rsplit_once(".attn_").map(|(_, tail)| tail) {
+            Some("q.weight" | "q.bias") => self.heads[0],
+            Some("k.weight" | "k.bias") => self.heads[1],
+            _ => return Ok(None),
+        };
+        let dims = self.gguf.dims(name)?;
+        let rows = match dims {
+            [rows] => *rows,
+            [_, outer @ ..] => outer.iter().product(),
+            [] => 0,
+        } as usize;
+        if rows == 0 || !rows.is_multiple_of(2 * heads) {
+            return Err(Read::Format(format!(
+                "{name}: {rows} rows for {heads} heads"
+            )));
+        }
+        Ok(Some((rows, heads)))
+    }
+
+    /// `data` of `name` with its rows put back in halves.
+    fn whole<T: Copy>(&self, name: &str, data: Vec<T>) -> Result<Vec<T>, Read> {
+        match self.layout(name)? {
+            Some((rows, heads)) => Ok(unweave(&data, rows, heads)),
+            None => Ok(data),
+        }
+    }
+}
+
+impl Offer for Halves {
+    fn slices(&self) -> Vec<Slice> {
+        self.gguf.slices()
+    }
+
+    fn floats(&self, name: &str) -> Result<Vec<f32>, Read> {
+        self.whole(name, self.gguf.floats(name)?)
+    }
+
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Read> {
+        match self.layout(name)? {
+            Some((n, _)) => cut(name, &self.floats(name)?, n, rows),
+            None => self.gguf.float_rows(name, rows),
+        }
+    }
+
+    fn packed(&self, name: &str) -> Result<Vec<u8>, Read> {
+        self.whole(name, self.gguf.packed(name)?)
+    }
+
+    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Read> {
+        match self.layout(name)? {
+            Some((n, _)) => cut(name, &self.packed(name)?, n, rows),
+            None => self.gguf.packed_rows(name, rows),
+        }
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Read> {
+        match self.layout(name)? {
+            Some(_) => self.packed_rows(name, rows),
+            None => self.gguf.packed_share(name, rows),
+        }
+    }
+
+    tessera_checkpoint::forward_offer!(self.gguf, name => name; origin, max_readers);
+}
+
+/// Rows `at` from `data` that holds `rows` rows.
+fn cut<T: Copy>(name: &str, data: &[T], rows: usize, at: (usize, usize)) -> Result<Vec<T>, Read> {
+    let width = data.len() / rows;
+    let span = at.0 * width..(at.0 + at.1) * width;
+    let part = data
+        .get(span)
+        .ok_or_else(|| Read::Format(format!("{name}: rows {}..{} of {rows}", at.0, at.0 + at.1)))?;
+    Ok(part.to_vec())
+}
+
+/// Moves each head's interleaved row pairs back to two halves.
+pub(crate) fn unweave<T: Copy>(data: &[T], rows: usize, heads: usize) -> Vec<T> {
+    let width = data.len() / rows;
+    let half = rows / heads / 2;
+    let mut out = Vec::with_capacity(data.len());
+    for head in 0..heads {
+        for side in 0..2 {
+            for j in 0..half {
+                let row = head * 2 * half + 2 * j + side;
+                out.extend_from_slice(&data[row * width..(row + 1) * width]);
+            }
+        }
+    }
+    out
+}
 
 /// The stack's sizes, under the file's own architecture prefix.
 fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, Failure> {
@@ -29,13 +170,15 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
         Some(n) => n,
         None => gguf.elements("token_embd.weight")? as u64 / hidden,
     };
+    let head_dim = head_dim(integer("attention.key_length").ok(), hidden, heads);
+    let rope_theta = float("rope.freq_base")?;
     let config = Config {
         stack: Stack {
             vocab,
             hidden,
             layers: integer("block_count")?,
             heads,
-            head_dim: head_dim(integer("attention.key_length").ok(), hidden, heads),
+            head_dim,
             ffn: integer("feed_forward_length")?,
             max_seqs: slots,
             max_context: context,
@@ -43,8 +186,8 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
             taps: Vec::new(),
         },
         kv_heads: integer("attention.head_count_kv")?,
-        rope_theta: float("rope.freq_base")?,
-        rope_scale: None,
+        rope_theta,
+        rope_scale: rope_scale(gguf, arch, rope_theta, head_dim)?,
         eps: float("attention.layer_norm_rms_epsilon")?,
         experts: 0,
         top_k: 0,
@@ -176,8 +319,18 @@ fn load(
         }
     }
     let tokenizer = tokenizer(&gguf)?;
-    let (graph, weights, pins) =
-        tessera_bundle_core::streamed(graph, Box::new(gguf), layers, user.to_vec())?;
+    let offer: Box<dyn Offer> = match INTERLEAVED.contains(&arch) {
+        true => {
+            let heads = [config.stack.heads, config.kv_heads].map(|n| n as usize);
+            Box::new(Halves { gguf, heads })
+        }
+        false => Box::new(gguf),
+    };
+    let scaled = config.rope_scale.as_ref();
+    let offer = rope::with_tables(offer, scaled, config.stack.max_context);
+    let mut rules = rope::rules(scaled.is_some());
+    rules.extend_from_slice(user);
+    let (graph, weights, pins) = tessera_bundle_core::streamed(graph, offer, layers, rules)?;
     Ok(Bundle {
         graph,
         weights,
