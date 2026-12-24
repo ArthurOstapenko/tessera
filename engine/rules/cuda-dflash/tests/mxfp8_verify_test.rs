@@ -188,10 +188,80 @@ fn verify_wins() {
         let (e120, t120) = meta(&lo(2048, 4096, m, true, 0, &d120));
         assert_eq!(e120, es[base + 1]);
         assert_eq!(t120.contains("MV_ONE_CHUNK 1"), m <= 8);
-        assert_eq!(meta(&lo(2048, 4096, m, true, 0, &d121)).0, es[base]);
+        let (e121, t121) = meta(&lo(2048, 4096, m, true, 0, &d121));
+        if m == 8 {
+            assert_eq!(e121, es[2]);
+            assert!(t121.contains("MV_FMA_M 8") && t121.contains("MV_FMA_WARPS 4"));
+            assert!(t121.contains("MV_EVICT 2"));
+        } else {
+            assert_eq!(e121, es[1]);
+            assert!(t121.contains("MV_ONE_CHUNK 1") && t121.contains("MV_PRE_X 1"));
+        }
         assert_eq!(meta(&lo(3584, 7168, m, true, 0, &d120)).0, es[base]);
     }
     assert_eq!(meta(&lo(1280, 5120, 12, true, 0, &d121)).0, es[1]);
+    for wf in ["mxfp8", "mxfp8p"] {
+        let df = dev_f("sm_121", 48, 273e9, true, true, Compute::Bf16, wf);
+        let fma_cases: &[(u64, u64, u64, usize)] = if wf == "mxfp8p" {
+            &[
+                (5, 576, 5120, 5),
+                (6, 576, 5120, 5),
+                (7, 1152, 5120, 5),
+                (8, 2304, 5120, 5),
+                (8, 5120, 2048, 4),
+                (8, 1536, 6144, 6),
+                (8, 3584, 7168, 7),
+            ]
+        } else {
+            &[
+                (5, 1152, 5120, 5),
+                (6, 1536, 6144, 6),
+                (7, 2304, 5120, 5),
+                (8, 2304, 5120, 5),
+                (8, 5120, 2048, 4),
+                (8, 3584, 7168, 7),
+            ]
+        };
+        for &(m, n, k, w) in fma_cases {
+            let p = lo(n, k, m, true, 0, &df);
+            let (e, t) = meta(&p);
+            assert_eq!(e, format!("cuda_{wf}_verify_m8"));
+            assert!(t.contains(&format!("MV_FMA_M {m}")));
+            assert!(t.contains(&format!("MV_FMA_WARPS {w}")));
+            assert_eq!(
+                p.steps[0].kernel.shape(),
+                Some(Shape::grid((n as usize, 1), w * 32))
+            );
+        }
+        if wf == "mxfp8" {
+            for (m, n, k) in [(5, 576, 5120), (8, 1536, 6144)] {
+                let (_, t) = meta(&lo(n, k, m, true, 0, &df));
+                assert!(t.contains("MV_ONE_CHUNK 1") && t.contains("MV_PRE_X 1"));
+                assert!(!t.split("// Shared").next().unwrap().contains("MV_FMA_M"));
+            }
+        }
+        let (_, t16) = meta(&lo(2304, 5120, 16, true, 0, &df));
+        assert!(t16.contains("MV_ONE_CHUNK 1") && t16.contains("MV_PRE_X 1"));
+        assert!(!t16.split("// Shared").next().unwrap().contains("MV_FMA_M"));
+    }
+    let mut no_fma = d121.clone();
+    ps(&mut no_fma, "cuda_mxfp8_verify:fma_max_rows=0");
+    assert!(
+        !meta(&lo(5120, 5120, 8, true, 0, &no_fma))
+            .1
+            .split("// Shared")
+            .next()
+            .unwrap()
+            .contains("MV_FMA_M")
+    );
+    assert!(
+        !meta(&lo(5120, 5120, 8, true, 0, &d120))
+            .1
+            .split("// Shared")
+            .next()
+            .unwrap()
+            .contains("MV_FMA_M")
+    );
     let mut ds = d121.clone();
     let sk = |d: &Device, n, k, e| meta(&lo(n, k, 6, true, e, d)).1.contains("MV_SHORT_K 1");
     assert!(!sk(&d120, 5120, 576, 0) && sk(&ds, 5120, 576, 2) && sk(&ds, 64, 32, 0));
@@ -244,6 +314,11 @@ fn verify_parity() {
         (12, 5120, 576, 0, 1),
         (6, 65, 576, 0, 1),
         (5, 17, 32, 0, 1),
+        (6, 1152, 5120, 0, 0),
+        (7, 1152, 5120, 2, 0),
+        (8, 1025, 2048, 2, 0),
+        (8, 2049, 2048, 2, 0),
+        (16, 1536, 5120, 0, 0),
     ];
     for wf in ["mxfp8", "mxfp8p"] {
         let (mx8, pfx) = (named(wf).unwrap(), format!("cuda_{wf}_"));
@@ -311,6 +386,21 @@ fn verify_parity() {
                 assert!(cosine_f32(&want, &got) >= 0.994 && (d2 / w2.max(1e-12)).sqrt() <= 0.10);
             }
         }
+        // Cancelling chunks across FMA warps stay finite via FP64 fallback.
+        let (a, nf, kf) = (2.0f32.powi(127), 2048usize, 5120usize);
+        let (mut wr, mut xr) = (vec![0.0; nf * kf], vec![0.0; 8 * kf]);
+        wr[..kf].fill(1.0);
+        (xr[0], xr[512], xr[2560]) = (a, -a, a);
+        let wt = Tensor::f32(vec![nf, kf], mx8.roundtrip(&wr));
+        let xt = Tensor::from_bytes(vec![8, kf], DType::Bf16, &BF16_FORM.pack(&xr));
+        let mut df = dev.clone().favoring(rule);
+        df.knobs.parse("cuda_mxfp8_verify:fma_max_rows=8").unwrap();
+        let pl = lo(nf as u64, kf as u64, 8, true, 0, &df);
+        assert!(meta(&pl).1.contains("MV_FMA_M 8"));
+        let mut rt = open(pl, &set).unwrap();
+        rt.load(0, wt.view()).unwrap();
+        let got = rt.run(&[xt.view()]).unwrap()[0].view().to_f32().unwrap();
+        assert_eq!(got[0], a, "fma cancel {wf}");
     }
 }
 
@@ -380,6 +470,11 @@ fn swiglu_verify_parity() {
         (6, 512, 1280, true, false, 0.0),
         (7, 576, 5120, true, false, 10.0),
         (6, 576, 5120, true, true, 1.5),
+        (16, 1536, 5120, true, false, 0.0),
+        (16, 1537, 5120, true, true, 1.5),
+        (8, 1152, 5120, true, false, 0.0),
+        (7, 1536, 5120, false, false, 0.0),
+        (8, 2048, 5120, true, false, 0.0),
     ];
     for wf in ["mxfp8", "mxfp8p"] {
         let (mx8, pfx) = (named(wf).unwrap(), format!("cuda_{wf}_"));
@@ -411,11 +506,37 @@ fn swiglu_verify_parity() {
             let act = [F32_FORM, BF16_FORM][usize::from(bf16_io)];
             let pins = Pins::all(act).pin("gate", mx8).pin("up", mx8);
             let (g, ref_g) = (mk_g(dt), mk_g(DType::F32));
-            for (a, u, bw) in [("sm_120", 188, 1792e9), ("sm_121a", 48, 273e9)] {
+            for (a, u, bw) in [
+                ("sm_120", 188, 1792e9),
+                ("sm_121a", 48, 273e9),
+                ("sm_121", 48, 273e9),
+            ] {
                 let dev = dev_p(a, u, bw, true, bf16_io, Compute::Bf16).pinned(pins.clone());
                 let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
                 let ok = pl.steps.len() == 1 && pl.steps[0].rule == rule;
-                assert!(ok && pl.steps[0].kernel.source().entry().starts_with(&pfx));
+                assert!(
+                    ok && pl.steps[0].kernel.source().entry().starts_with(&pfx),
+                    "sg {wf} arch={a} m={m} n={n} k={k} b={bf16_io} s={swap} l={lim}: steps={:?}",
+                    pl.steps
+                        .iter()
+                        .map(|s| (s.rule, s.kernel.source().entry().to_owned()))
+                        .collect::<Vec<_>>()
+                );
+                if a == "sm_121" && k == 5120 {
+                    let (e, t) = meta(&pl);
+                    let min_n = match (wf == "mxfp8p", m <= 6) {
+                        (true, true) => 512,
+                        (true, false) | (false, true) => 1024,
+                        (false, false) => 2048,
+                    };
+                    if m <= 8 && n >= min_n {
+                        assert!(e.ends_with("_m8_fused") && t.contains(&format!("MV_FMA_M {m}")));
+                    } else if n >= 1536 {
+                        assert!(e.ends_with("_fused") && t.contains("MV_SG_FUSED 1"));
+                    } else if n == 576 && m == 7 {
+                        assert!(t.contains("MV_ONE_CHUNK 1") && t.contains("MV_PRE_X 1"));
+                    }
+                }
             }
             if wf == "mxfp8p" && m == 16 {
                 let mix = Pins::all(act)

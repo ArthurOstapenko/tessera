@@ -2,6 +2,7 @@
 #include <tessera/1/core>
 #include <tessera/1/epilogue>
 #include <tessera/1/mma>
+#include "fma.cuh"
 #define MV_THREADS 128
 #ifndef MV_M8_BLK
 #define MV_M8_BLK 5
@@ -15,73 +16,10 @@
 #ifndef MV_SK_M16_BLK
 #define MV_SK_M16_BLK 4
 #endif
-#ifndef MV_EVICT
-#define MV_EVICT 1
-#endif
-#ifndef MV_EARLY
-#define MV_EARLY 0
-#endif
-#ifndef MV_K512
-#define MV_K512 0
-#endif
-#ifndef MV_K256
-#define MV_K256 0
-#endif
-#ifndef MV_ONE_CHUNK
-#define MV_ONE_CHUNK 0
-#endif
-#ifndef MV_ONE_HALF
-#define MV_ONE_HALF 0
-#endif
-#ifndef MV_PRE_X
-#define MV_PRE_X 0
-#endif
-#ifndef MV_SHORT_K
-#define MV_SHORT_K 0
-#endif
-#ifndef MV_PLANAR
-#define MV_PLANAR 0
-#endif
 #if defined(TESSERA_CUDA)
-using namespace tessera;
 namespace {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define MV_BLACKWELL 1
-#else
-#define MV_BLACKWELL 0
-#endif
-#if MV_BLACKWELL
+#if MV_BLACKWELL && MV_FMA_M == 0
 constexpr u32 MV_BN = 16u;
-TESSERA_FN u64 mv_evict_pol() {
-#if MV_EVICT == 1 || MV_EVICT == 3
-    u64 pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol)); return pol;
-#else
-    return 0ull;
-#endif
-}
-TESSERA_FN uint4 mv_ld_nc4(const void* p) {
-    u32 d[4]; mma::ld_nc_v4(static_cast<const u8*>(p), d); return make_uint4(d[0], d[1], d[2], d[3]);
-}
-#if MV_EVICT == 3
-#define MV_EV_OP "ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint."
-#elif MV_EVICT == 1
-#define MV_EV_OP "ld.global.L1::no_allocate.L2::cache_hint."
-#endif
-TESSERA_FN uint4 mv_ld_evict4(const void* p, u64 pol) {
-#if defined(MV_EV_OP)
-    uint4 v;
-    asm(MV_EV_OP "v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
-    return v;
-#elif MV_EVICT == 2
-    (void)pol; uint4 v;
-    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-    return v;
-#else
-    (void)pol; return mv_ld_nc4(p);
-#endif
-}
 #if !MV_K512 && !MV_PLANAR && !MV_K256
 TESSERA_FN uint4 mv_safe_tail4(const u8* w, u64 ptr_off, u64 w_total) {
     if (ptr_off + 16ull <= w_total) return mv_ld_nc4(w + ptr_off);
@@ -151,9 +89,6 @@ union alignas(16) MvSmem {
     float red[4][M_PAD][17];
 };
 #if MV_PLANAR
-TESSERA_FN const u8* mv_planar_scales(const u8* w) {
-    return w + 128ull + __ldg(reinterpret_cast<const unsigned long long*>(w));
-}
 TESSERA_FN uint4 mv_ld_wps(const u8* p, bool full, u64 pol) {
 #if MV_K512
     (void)full; return mv_ld_evict4(p, pol);
@@ -341,16 +276,6 @@ TESSERA_FN void mv_load_fa512(const u32* sw0, const u32* sw1, u32 w0, u32 (&fa)[
     }
 }
 #endif
-TESSERA_FN float mv_load_x1(const mma::x_t* p, u64 idx) {
-#if defined(X_BF16)
-    return __uint_as_float(u32(p[idx]) << 16u);
-#else
-    return p[idx];
-#endif
-}
-TESSERA_FN float mv_e8m0_f32(u32 e) {
-    return __uint_as_float(e == 0u ? 0x00400000u : (e == 0xFFu ? 0x7FC00000u : (e << 23u)));
-}
 TESSERA_FN float4 mv_inf_delta(u32 fa0, u32 fa1, u32 fa2, u32 fa3, u32 sa,
                                const mma::x_t* __restrict__ x, u32 m, u32 k,
                                u32 k0, u32 m0, u32 g, u32 t) {
@@ -510,20 +435,6 @@ TESSERA_FN void mv_mma_blk(const u32* sw0, const u32* sw1, u32 warp, u32 ph0, u3
     fa[3] = __funnelshift_r(sw1[w1 + 4u], sw1[w1 + 5u], sh1);
 #endif
     mv_mma_core<NT>(fa, sa, x, x_row, m, k, (ch_blk + bidx) << 5u, g, t, acc);
-}
-TESSERA_FN float mv_epi(float v, u32 mode, const mma::o_t* __restrict__ other, u32 r, u32 gc, u32 n) {
-#if defined(MV_PLAIN)
-    (void)mode; (void)other; (void)r; (void)gc; (void)n; return v;
-#else
-    if (mode == 0u) return v;
-#if defined(MV_MID_BF16)
-    v = __uint_as_float(u32(mma::f32_to_bf16(v)) << 16u);
-#endif
-    u32 c = epi::code(mode);
-    float o = epi::per_out(c) ? mma::load_o(other, u64(r) * u64(n) + u64(gc))
-                              : (epi::per_col(c) ? mma::load_o(other, u64(gc)) : 0.0f);
-    return epi::apply(v, c, o);
-#endif
 }
 template <u32 NT, bool ONE_CH>
 TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __restrict__ x,
@@ -891,6 +802,15 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
 #define MV_HCDI_NAME(s) MV_CAT(cuda_hc_down_inject_mxfp8_, s)
 #endif
 #ifndef MV_NO_ENTRIES
+#if MV_FMA_M > 0
+extern "C" __global__ __launch_bounds__(MV_FMA_THREADS, MV_FMA_BLK) void MV_NAME(verify_m8)(
+    const mma::x_t* __restrict__ x, const u8* __restrict__ w,
+    const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out,
+    u32 m, u32 n, u32 k, u32 mode) {
+    MV_BODY((mv_fma_run<MV_FMA_M, MV_FMA_WARPS>(x, w, other, out, m, n, k, mode)),
+            ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode));
+}
+#else
 #define MV_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) { MV_BODY((mv_run<NT, false>(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode)); }
 #define MV_SK_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks, float* __restrict__ part, u32* __restrict__ cnt) { MV_BODY((mv_run<NT, true>(x, w, other, out, part, cnt, m, n, k, mode, ks)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode, (void)ks, (void)part, (void)cnt)); }
 MV_DEF(MV_NAME(verify_m8), 1u, MV_M8_BLK)
@@ -899,6 +819,7 @@ MV_SK_DEF(MV_NAME(verify_m8_sk), 1u, MV_SK_M8_BLK)
 MV_SK_DEF(MV_NAME(verify_m16_sk), 2u, MV_SK_M16_BLK)
 #undef MV_DEF
 #undef MV_SK_DEF
+#endif
 #undef MV_BODY
 #endif
 #endif

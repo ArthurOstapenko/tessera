@@ -21,6 +21,8 @@ mod swiglu;
 pub use hc_down_inject::SRC as HC_DI_SRC;
 pub use swiglu::SRC as SWIGLU_SRC;
 pub const SRC: &str = include_str!("verify.cu");
+pub(super) const FMA_SRC: &str = include_str!("fma.cuh");
+const FMA_INC: &[(&str, &str)] = &[("fma.cuh", FMA_SRC)];
 pub(super) const BN: usize = 16;
 pub(super) const THREADS: usize = 128;
 pub const MIN_M: usize = 5;
@@ -30,7 +32,7 @@ pub const MAX_K: usize = (u32::MAX as usize) - 512;
 
 tessera_device::device_module!(
     verify_source,
-    verify_source_with = Cuda("mxfp8_verify.kernel", SRC, &[])
+    verify_source_with = Cuda("mxfp8_verify.kernel", SRC, FMA_INC)
 );
 
 tessera_lower::knob_table! {
@@ -40,6 +42,9 @@ tessera_lower::knob_table! {
     short_k = 1, chip "sm_121";
     pre_x = 0, knob 0..=1;
     pre_x = 1, chip "sm_121";
+    fma_max_rows = 0, knob 0..=8;
+    fma_max_rows = 8, chip "sm_121";
+    fma_warps, knob 4..=7, dynamic;
     one_half_max_rows = 0, knob 0..=16;
     one_half_max_rows = 8, chip "sm_121";
     k256_min_blocks, knob 1..=6, unset;
@@ -87,6 +92,45 @@ pub(super) fn one_half(k: usize, ks: usize, planar: bool) -> bool {
 
 pub(super) fn short_k_ok(k: usize, ks: usize, planar: bool) -> bool {
     !planar && ks == 1 && !k.is_multiple_of(512) && k <= 576
+}
+
+pub(super) fn balanced_warps(k: usize) -> usize {
+    let chunks = k / 512;
+    [7, 6, 5, 4]
+        .into_iter()
+        .find(|&w| chunks >= w && chunks.is_multiple_of(w))
+        .unwrap_or(4)
+}
+
+pub(super) fn pick_fma_warps(
+    m: usize,
+    n: usize,
+    k: usize,
+    planar: bool,
+    tune: &VerifyTune<'_>,
+) -> usize {
+    let min_n = if planar {
+        if m <= 6 { 512 } else { 1024 }
+    } else if m <= 6 {
+        1024
+    } else {
+        2048
+    };
+    if tune.splits().is_some()
+        || m > tune.fma_max_rows()
+        || k < 2048
+        || !k.is_multiple_of(512)
+        || n < min_n
+        || n > i32::MAX as usize
+    {
+        return 0;
+    }
+    tune.fma_warps(|| balanced_warps(k))
+}
+
+pub(super) fn fma_smem_bytes(m: usize, warps: usize, planar: bool) -> usize {
+    let stage = if planar { 0 } else { warps * 136 };
+    (stage + m * warps) * 4
 }
 
 pub(super) fn is_k256(k: usize, planar: bool) -> bool {
@@ -149,7 +193,7 @@ pub(super) fn pick_ks_for(
             }
         }
         Some(t) if t.chip == "sm_120" => (192, 512),
-        Some(t) if t.chip == "sm_121" => (128, 512),
+        Some(t) if t.chip == "sm_121" => (145, 1440),
         _ => (128, 192),
     };
     let min_groups = tune.min_groups(|| min_groups);
@@ -222,12 +266,12 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     emits = x_accepts(self.bf16[1], form),
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, ver_smem(self), THREADS)
+        ..needs(Backend::Cuda, ver_smem(self), ver_threads(self))
     },
     order = Order::PerConfig,
     source = ver_source(self),
     launches = ver_launches,
-    shape = Shape::grid((self.dims[1].div_ceil(BN) * self.ks, 1), THREADS),
+    shape = Shape::grid((ver_groups(self), 1), ver_threads(self)),
     load = ver_load,
     load_key = load_key((
         (self.dims, self.ks, self.mode, self.bf16),
@@ -240,6 +284,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
             self.short_k,
             self.pre_x,
             self.fixed_splits,
+            self.fma_warps,
         ),
     )),
     pdl,
@@ -258,11 +303,30 @@ struct CudaMxfp8Verify {
     short_k: bool,
     pre_x: bool,
     fixed_splits: bool,
+    fma_warps: usize,
+}
+
+fn ver_threads(k: &CudaMxfp8Verify) -> usize {
+    if k.fma_warps > 0 {
+        k.fma_warps * 32
+    } else {
+        THREADS
+    }
+}
+
+fn ver_groups(k: &CudaMxfp8Verify) -> usize {
+    if k.fma_warps > 0 {
+        k.dims[1]
+    } else {
+        k.dims[1].div_ceil(BN) * k.ks
+    }
 }
 
 fn ver_smem(k: &CudaMxfp8Verify) -> usize {
     let planar = k.form.name() == "mxfp8p";
-    if k.short_k {
+    if k.fma_warps > 0 {
+        fma_smem_bytes(k.dims[0], k.fma_warps, planar)
+    } else if k.short_k {
         16 * 156 * 4 + 16
     } else {
         smem_bytes(k.dims[2], k.ks, planar)
@@ -325,9 +389,15 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
         defs.extend(on.then_some((name, 1)));
     }
     defs.extend(k.evict.map(|v| ("MV_EVICT", v as usize)));
-    defs.extend(k.fixed_splits.then_some(("MV_SPLITS", k.ks)));
+    if k.fma_warps > 0 {
+        defs.push(("MV_FMA_M", k.dims[0]));
+        defs.push(("MV_FMA_WARPS", k.fma_warps));
+    } else {
+        defs.extend(k.fixed_splits.then_some(("MV_SPLITS", k.ks)));
+        let v = variant(k.dims[0], k.ks);
+        defs.extend(k.min_blocks.map(|blk| (BLK_DEFS[v], blk as usize)));
+    }
     let v = variant(k.dims[0], k.ks);
-    defs.extend(k.min_blocks.map(|blk| (BLK_DEFS[v], blk as usize)));
     let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
     verify_source_with(VER_ENTRIES[usize::from(planar)][v], io)
 }
@@ -440,6 +510,33 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
         reads.push((4 * k.ks * m * nb * BN) as f64);
     }
     let planar = k.form.name() == "mxfp8p";
+    if k.fma_warps > 0 {
+        let threads = k.fma_warps * 32;
+        let trips = (kk as f64 / (512.0 * k.fma_warps as f64)).max(0.25);
+        let x_vl = 0.03125 * m as f64;
+        let vl = 1.03125 + x_vl;
+        let trip = Ops {
+            float: (20 * m) as f64,
+            int: 16.0,
+            loads: vl,
+            width: 16.0,
+            fresh: 1.0,
+            shared: if planar { 0.0 } else { 1.0 },
+            held: if m <= 6 { 64.0 } else { 78.0 },
+            e4m3: 16.0,
+            ..Ops::default()
+        };
+        return Some(Load {
+            threads: n * threads,
+            group: threads,
+            trips,
+            trip,
+            reads,
+            written,
+            flight: 256.0,
+            group_bytes: ver_smem(k) as f64,
+        });
+    }
     let mut load = mv_load(m, kk, k.ks, nb * k.ks, [x_bf16, planar], reads, written)?;
     load.group_bytes = ver_smem(k) as f64;
     if k.short_k {
@@ -575,17 +672,28 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mb = epi.mode != 0 && mid_bf16(tree, at, [Some(site.x_t), Some(site.w_t), epi.other])?;
     let tune = VerifyTune::at(&tree.knobs, plan_target(tree, site.m));
     let planar = site.form.name() == "mxfp8p";
-    let ks = pick_ks_for(site.m, site.n, site.k, planar, &tune);
+    let fma_warps = pick_fma_warps(site.m, site.n, site.k, planar, &tune);
+    let ks = if fma_warps > 0 {
+        1
+    } else {
+        pick_ks_for(site.m, site.n, site.k, planar, &tune)
+    };
     check_bounds(site.m, site.n, site.k, ks)?;
     let w_bytes = site.form.bytes(site.n * site.k);
-    let short_k = tune.short_k() != 0 && short_k_ok(site.k, ks, planar);
-    let min_blocks = if ks == 1 && !short_k && is_k256(site.k, planar) {
+    let short_k = fma_warps == 0 && tune.short_k() != 0 && short_k_ok(site.k, ks, planar);
+    let min_blocks = if fma_warps > 0 {
+        None
+    } else if ks == 1 && !short_k && is_k256(site.k, planar) {
         tune.k256_min_blocks()
             .map(|v| v as u32)
             .or_else(|| pick_min_blocks(&tune, site.m, site.k, ks, w_bytes))
     } else {
         pick_min_blocks(&tune, site.m, site.k, ks, w_bytes)
     };
+    let evict = tune
+        .evict()
+        .map(|v| v as u32)
+        .or_else(|| (fma_warps > 0).then_some(2));
     let kernel = CudaMxfp8Verify {
         dims: [site.m, site.n, site.k],
         ks,
@@ -593,12 +701,13 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bf16: [site.x_bf16, epi.y_bf16, epi.o_bf16],
         mid_bf16: mb,
         form: site.form,
-        evict: tune.evict().map(|v| v as u32),
+        evict,
         min_blocks,
         early: tree.weighed(site.w_t),
         short_k,
-        pre_x: tune.pre_x() != 0,
+        pre_x: fma_warps == 0 && tune.pre_x() != 0,
         fixed_splits: ks > 1 && site.m <= 8 && tune.fixed_splits() != 0,
+        fma_warps,
     };
     let reads = [site.x_t, site.w_t].into_iter().chain(epi.other);
     let mut draft = Draft::new(kernel, reads, site.m * site.n);

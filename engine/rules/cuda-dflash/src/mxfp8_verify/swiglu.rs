@@ -2,7 +2,7 @@
 
 use super::{
     BN, MAX_M, MIN_M, THREADS, VerifyTune, check_bounds, has_blocking_knobs, is_mx8_form,
-    one_chunk, pick_ks, plain_bf16, smem_bytes,
+    one_chunk, pick_fma_warps, pick_ks, plain_bf16, smem_bytes,
 };
 use crate::kit::plan_target;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
@@ -15,12 +15,19 @@ use tessera_lower::{
 };
 
 pub const SRC: &str = include_str!("swiglu.cu");
-const VERIFY_INC: &[(&str, &str)] = &[("verify.cu", super::SRC)];
+const VERIFY_INC: &[(&str, &str)] = &[("verify.cu", super::SRC), ("fma.cuh", super::FMA_SRC)];
 
 tessera_device::device_module!(
     swiglu_source,
     swiglu_source_with = Cuda("mxfp8_verify_swiglu.kernel", SRC, VERIFY_INC)
 );
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SgMode {
+    Split,
+    Fused,
+    Fma(usize),
+}
 
 /// Fused Blackwell MXFP8 SwiGLU verify matmul for `M = 5..16`.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -36,15 +43,15 @@ tessera_device::device_module!(
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, sg_smem_bytes(self.dims[2], self.ks, self.form.name() == "mxfp8p"), THREADS)
+        ..needs(Backend::Cuda, sg_smem_bytes(self), sg_threads(self))
     },
     order = Order::PerConfig,
     source = sg_src(self),
     launches = sg_launches,
-    shape = Shape::grid((2 * self.dims[1].div_ceil(BN) * self.ks, 1), THREADS),
+    shape = Shape::grid((sg_groups(self), 1), sg_threads(self)),
     load = sg_load,
     load_key = load_key((
-        (self.dims, self.ks, self.x_bf16, self.y_bf16),
+        (self.dims, self.ks, self.x_bf16, self.y_bf16, self.sg_mode),
         (
             self.mid_bf16,
             self.clamp_lim > 0.0,
@@ -52,6 +59,7 @@ tessera_device::device_module!(
             self.evict,
             self.min_blocks,
             self.early,
+            self.pre_x,
         ),
     )),
     pdl,
@@ -60,6 +68,7 @@ tessera_device::device_module!(
 struct CudaMxfp8VerifySwiglu {
     dims: [usize; 3],
     ks: usize,
+    sg_mode: SgMode,
     x_bf16: bool,
     y_bf16: bool,
     mid_bf16: u8,
@@ -68,18 +77,51 @@ struct CudaMxfp8VerifySwiglu {
     evict: Option<u32>,
     min_blocks: Option<u32>,
     early: bool,
+    pre_x: bool,
 }
 
-fn sg_smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
-    smem_bytes(k, ks, planar) + if ks == 1 { 16 } else { 0 }
+fn sg_threads(k: &CudaMxfp8VerifySwiglu) -> usize {
+    match k.sg_mode {
+        SgMode::Fma(w) => w * 32,
+        SgMode::Split | SgMode::Fused => THREADS,
+    }
 }
 
-fn sg_entry(m: usize, planar: bool) -> &'static str {
-    match (m <= 8, planar) {
-        (true, false) => "cuda_mxfp8_verify_swiglu_m8",
-        (false, false) => "cuda_mxfp8_verify_swiglu_m16",
-        (true, true) => "cuda_mxfp8p_verify_swiglu_m8",
-        (false, true) => "cuda_mxfp8p_verify_swiglu_m16",
+fn sg_groups(k: &CudaMxfp8VerifySwiglu) -> usize {
+    let nb = k.dims[1].div_ceil(BN);
+    match k.sg_mode {
+        SgMode::Fma(_) => k.dims[1],
+        SgMode::Fused => nb,
+        SgMode::Split => 2 * nb * k.ks,
+    }
+}
+
+fn sg_smem_bytes(k: &CudaMxfp8VerifySwiglu) -> usize {
+    let planar = k.form.name() == "mxfp8p";
+    match k.sg_mode {
+        SgMode::Fma(w) => {
+            let stage = if planar { 0 } else { w * 136 };
+            (stage + 2 * k.dims[0] * w) * 4
+        }
+        SgMode::Fused => smem_bytes(k.dims[2], 1, planar),
+        SgMode::Split => smem_bytes(k.dims[2], k.ks, planar) + if k.ks == 1 { 16 } else { 0 },
+    }
+}
+
+fn sg_entry(m: usize, planar: bool, sg_mode: SgMode) -> &'static str {
+    match (sg_mode, m <= 8, planar) {
+        (SgMode::Fma(_), _, false) | (SgMode::Fused, true, false) => {
+            "cuda_mxfp8_verify_swiglu_m8_fused"
+        }
+        (SgMode::Fused, false, false) => "cuda_mxfp8_verify_swiglu_m16_fused",
+        (SgMode::Fma(_), _, true) | (SgMode::Fused, true, true) => {
+            "cuda_mxfp8p_verify_swiglu_m8_fused"
+        }
+        (SgMode::Fused, false, true) => "cuda_mxfp8p_verify_swiglu_m16_fused",
+        (SgMode::Split, true, false) => "cuda_mxfp8_verify_swiglu_m8",
+        (SgMode::Split, false, false) => "cuda_mxfp8_verify_swiglu_m16",
+        (SgMode::Split, true, true) => "cuda_mxfp8p_verify_swiglu_m8",
+        (SgMode::Split, false, true) => "cuda_mxfp8p_verify_swiglu_m16",
     }
 }
 
@@ -90,44 +132,70 @@ fn sg_src(k: &CudaMxfp8VerifySwiglu) -> Source {
         (true, "MV_NO_ENTRIES"),
         (true, "MV_PLAIN"),
         (k.dims[2].is_multiple_of(512), "MV_K512"),
-        (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
+        (
+            k.sg_mode == SgMode::Split && one_chunk(k.dims[2], k.ks),
+            "MV_ONE_CHUNK",
+        ),
+        (
+            k.sg_mode == SgMode::Split && k.pre_x && one_chunk(k.dims[2], k.ks),
+            "MV_PRE_X",
+        ),
+        (k.sg_mode == SgMode::Fused, "MV_SG_FUSED"),
         (k.early, "MV_EARLY"),
         (planar, "MV_PLANAR"),
     ] {
         defs.extend(on.then_some((name, 1)));
+    }
+    if let SgMode::Fma(w) = k.sg_mode {
+        defs.push(("MV_FMA_M", k.dims[0]));
+        defs.push(("MV_FMA_WARPS", w));
     }
     if k.mid_bf16 != 0 {
         defs.push(("MV_SG_MID_BF16", usize::from(k.mid_bf16)));
     }
     defs.extend(k.evict.map(|v| ("MV_EVICT", v as usize)));
     if let Some(blk) = k.min_blocks {
-        let name = if k.dims[0] <= 8 {
-            "MV_SK_M8_BLK"
-        } else {
-            "MV_SK_M16_BLK"
+        let name = match (k.sg_mode, k.dims[0] <= 8) {
+            (SgMode::Fused, true) => "MV_M8_BLK",
+            (SgMode::Fused, false) => "MV_M16_BLK",
+            (SgMode::Split, true) => "MV_SK_M8_BLK",
+            (SgMode::Split, false) => "MV_SK_M16_BLK",
+            (SgMode::Fma(_), _) => "MV_SG_FMA_BLK",
         };
         defs.push((name, blk as usize));
     }
     let io = io_defs(defs, k.x_bf16, k.y_bf16, false);
-    swiglu_source_with(sg_entry(k.dims[0], planar), io)
+    swiglu_source_with(sg_entry(k.dims[0], planar, k.sg_mode), io)
 }
 
 fn sg_launches(k: &CudaMxfp8VerifySwiglu, step: &Step) -> Vec<Launch> {
     let [m, n, kk] = k.dims;
-    let args = [
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.out(),
-        Arg::count(m),
-        Arg::count(n),
-        Arg::count(kk),
-        Arg::count(k.ks),
-        step.out_at(1),
-        step.out_at(2),
-        Arg::value(&k.clamp_lim),
-    ]
-    .into();
+    let args = if k.sg_mode == SgMode::Split {
+        vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.out(),
+            Arg::count(m),
+            Arg::count(n),
+            Arg::count(kk),
+            Arg::count(k.ks),
+            step.out_at(1),
+            step.out_at(2),
+            Arg::value(&k.clamp_lim),
+        ]
+    } else {
+        vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.out(),
+            Arg::count(m),
+            Arg::count(n),
+            Arg::count(kk),
+            Arg::value(&k.clamp_lim),
+        ]
+    };
     vec![Launch {
         args,
         shape: k.shape().expect("a grid"),
@@ -137,11 +205,45 @@ fn sg_launches(k: &CudaMxfp8VerifySwiglu, step: &Step) -> Vec<Launch> {
 fn sg_load(k: &CudaMxfp8VerifySwiglu, _: usize) -> Option<Load> {
     let (m, n, kk) = (k.dims[0], k.dims[1], k.dims[2]);
     let nb = n.div_ceil(BN);
-    let groups = 2 * nb * k.ks;
     let (x_e, y_e) = (if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 });
     let w_bytes = k.form.bytes(n * kk) as f64;
-    let sk_bytes = (4 * 2 * k.ks * m * nb * BN) as f64;
-    let reads = vec![w_bytes, w_bytes, (x_e * m * kk) as f64, sk_bytes];
+    if let SgMode::Fma(w) = k.sg_mode {
+        let planar = k.form.name() == "mxfp8p";
+        let threads = w * 32;
+        let trips = (kk as f64 / (512.0 * w as f64)).max(0.25);
+        let vl = 2.0625 + 0.03125 * m as f64;
+        return Some(Load {
+            threads: n * threads,
+            group: threads,
+            trips,
+            trip: Ops {
+                float: (40 * m) as f64,
+                int: 24.0,
+                loads: vl,
+                width: 16.0,
+                fresh: 1.0,
+                shared: if planar { 0.0 } else { 2.0 },
+                held: if m <= 6 { 64.0 } else { 78.0 },
+                e4m3: 32.0,
+                ..Ops::default()
+            },
+            reads: vec![w_bytes, w_bytes, (x_e * m * kk) as f64],
+            written: (y_e * m * n) as f64,
+            flight: 256.0,
+            group_bytes: sg_smem_bytes(k) as f64,
+        });
+    }
+    let fused = k.sg_mode == SgMode::Fused;
+    let groups = sg_groups(k);
+    let sk_bytes = if fused {
+        0.0
+    } else {
+        (4 * 2 * k.ks * m * nb * BN) as f64
+    };
+    let mut reads = vec![w_bytes, w_bytes, (x_e * m * kk) as f64];
+    if !fused {
+        reads.push(sk_bytes);
+    }
     let written = (y_e * m * n) as f64 + sk_bytes;
     let (m_pad, k512) = (if m <= 8 { 8 } else { 16 }, kk.is_multiple_of(512));
     let planar = k.form.name() == "mxfp8p";
@@ -149,8 +251,15 @@ fn sg_load(k: &CudaMxfp8VerifySwiglu, _: usize) -> Option<Load> {
     let trips = (kk as f64 / (512.0 * k.ks as f64)).max(1.0);
     let nt = if m <= 8 { 1.0 } else { 2.0 };
     let x_loads = 8.0 * nt * (m as f64 / m_pad as f64);
-    let w_loads = if fast { 4.125 } else { 4.25 };
-    let pe = (m * BN) as f64 / (THREADS as f64 * trips);
+    let w_loads = (if fused { 2.0 } else { 1.0 }) * if fast { 4.125 } else { 4.25 };
+    let (pe, sp) = if fused {
+        (0.0, 0.0)
+    } else {
+        (
+            (m * BN) as f64 / (THREADS as f64 * trips),
+            1.0 / (THREADS as f64 * trips),
+        )
+    };
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
@@ -158,20 +267,26 @@ fn sg_load(k: &CudaMxfp8VerifySwiglu, _: usize) -> Option<Load> {
         trip: Ops {
             float: 8.0 * nt + pe,
             int: 8.0 + if fast { 4.0 } else { 8.0 },
-            special: 1.0 / (THREADS as f64 * trips),
+            special: sp,
             loads: w_loads + x_loads,
             stores: pe,
             width: (w_loads * 16.0 + x_loads * (4 * x_e) as f64) / (w_loads + x_loads),
             fresh: 1.0,
-            shared: if fast { 4.0 } else { 6.0 },
+            shared: if fused {
+                8.0
+            } else if fast {
+                4.0
+            } else {
+                6.0
+            },
             held: if m <= 8 { 96.0 } else { 113.0 },
-            fp8_flops: (2 * BN * m_pad * 512 / THREADS) as f64,
+            fp8_flops: ((if fused { 4 } else { 2 }) * BN * m_pad * 512 / THREADS) as f64,
             ..Ops::default()
         },
         reads,
         written,
         flight: 512.0,
-        group_bytes: sg_smem_bytes(kk, k.ks, planar) as f64,
+        group_bytes: sg_smem_bytes(k) as f64,
     })
 }
 
@@ -345,29 +460,58 @@ fn propose_swiglu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         form,
     } = match_swiglu(tree, at)?;
     let tune = VerifyTune::at(&tree.knobs, plan_target(tree, m));
-    let ks = pick_ks(n, k, &tune);
+    let planar = form.name() == "mxfp8p";
+    let fma_w = pick_fma_warps(m, n, k, planar, &tune);
+    let sm121 = tune.target.is_some_and(|t| t.chip == "sm_121");
+    let nb = n.div_ceil(BN);
+    let sg_mode = if fma_w > 0 {
+        SgMode::Fma(fma_w)
+    } else if sm121 && tune.splits().is_none() && k.is_multiple_of(512) && nb >= 96 {
+        SgMode::Fused
+    } else {
+        SgMode::Split
+    };
+    let ks = if sg_mode == SgMode::Split {
+        pick_ks(n, k, &tune)
+    } else {
+        1
+    };
     check_sg_bounds(m, n, k, ks)?;
-    let min_blocks = match m <= 8 {
-        true => tune.sk_m8_min_blocks(),
-        false => tune.sk_m16_min_blocks(),
-    }
-    .map(|v| v as u32);
+    let min_blocks = match sg_mode {
+        SgMode::Fma(_) => None,
+        SgMode::Fused => match m <= 8 {
+            true => tune.m8_min_blocks(),
+            false => tune.m16_min_blocks(),
+        }
+        .map(|v| v as u32),
+        SgMode::Split => match m <= 8 {
+            true => tune.sk_m8_min_blocks(),
+            false => tune.sk_m16_min_blocks(),
+        }
+        .map(|v| v as u32),
+    };
+    let evict = tune
+        .evict()
+        .map(|v| v as u32)
+        .or_else(|| matches!(sg_mode, SgMode::Fma(_)).then_some(2));
     let kernel = CudaMxfp8VerifySwiglu {
         dims: [m, n, k],
         ks,
+        sg_mode,
         x_bf16,
         y_bf16,
         mid_bf16,
         clamp_lim,
         form,
-        evict: tune.evict().map(|v| v as u32),
+        evict,
         min_blocks,
         early: tree.weighed(w_gate) && tree.weighed(w_up),
+        pre_x: sg_mode == SgMode::Split && tune.pre_x() != 0,
     };
-    let nb = n.div_ceil(BN);
-    let draft = Draft::new(kernel, [x_t, w_gate, w_up], m * n)
-        .scratch(2 * ks * m * nb * BN)
-        .counters(nb);
+    let mut draft = Draft::new(kernel, [x_t, w_gate, w_up], m * n);
+    if sg_mode == SgMode::Split {
+        draft = draft.scratch(2 * ks * m * nb * BN).counters(nb);
+    }
     Some(vec![draft])
 }
 
