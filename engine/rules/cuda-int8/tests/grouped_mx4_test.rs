@@ -96,12 +96,12 @@ fn dmix_bn256_parity() {
     // Default sm_121 enables resident down_proj (<=2048 rows) and BM=128 guq_bn96.
     assert!(mx4::has_entry(
         &lower(&g_wide, 0, &[(Rows, 64)], &dev).unwrap(),
-        "ds41_mx4_dmres_sq_f32"
+        "ds41_mx4_dmr256_sq_f32"
     ));
     let p320_r = lower(&g_wide, 0, &[(Rows, 320)], &dev).unwrap();
     assert!(
         mx4::has_entry(&p320_r, "ds41_mx4_guq_bn96")
-            && mx4::has_entry(&p320_r, "ds41_mx4_dmres_sq_f32")
+            && mx4::has_entry(&p320_r, "ds41_mx4_dmr256_sq_f32")
     );
     assert!(mx4::has_entry(
         &lower(&g_wide, 0, &[(Rows, 2560)], &dev).unwrap(),
@@ -645,8 +645,8 @@ fn dmix_res2_parity() {
     let df3 = mx4::with_knobs(sm121_dev(mx4, F32_FORM), &[k3]);
     chk(g.clone(), &dr, "ds41_mx4_dmr256_bf16");
     chk(g.clone(), &dr3, "ds41_mx4_dmr128_bf16");
-    chk(g.clone(), &df, "ds41_mx4_dmres_sq_f32");
-    chk(g, &df3, "ds41_mx4_dmres_sq_f32");
+    chk(g.clone(), &df, "ds41_mx4_dmr256_sq_f32");
+    chk(g, &df3, "ds41_mx4_dmr128_sq_f32");
     chk(mg(512, 16, 384, 576), &d2, "ds41_mx4_dmres_sq_bf16");
     chk(mg(512, 16, 384, 576), &d3, "ds41_mx4_dmr128_sq");
     let pk = lower(&mg(512, 16, 256, 640), 0, &[(Rows, 256)], &d2).unwrap();

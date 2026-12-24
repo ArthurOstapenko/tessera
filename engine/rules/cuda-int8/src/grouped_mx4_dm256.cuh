@@ -85,9 +85,9 @@ static __device__ __forceinline__ void mx4_dmr_b_frag(u32 q, u32 b[2]) {
 }
 
 static __device__ __forceinline__ u32 mx4_div_tk(u32 p, u32 top_k) {
+    if ((top_k & (top_k - 1u)) == 0u) return p >> (__ffs(top_k) - 1);
     if (top_k == 10u) return static_cast<u32>((u64(p) * 0xCCCCCCCDull) >> 35u);
     if (top_k == 6u) return static_cast<u32>((u64(p) * 0xAAAAAAABull) >> 34u);
-    if (top_k == 1u) return p;
     return p / top_k;
 }
 
@@ -96,7 +96,7 @@ struct alignas(16) Mx4DmrMeta {
     const u8* x_s;
     const void* gates;
     const u32* perm;
-    u16* out_ptr;
+    void* out_ptr;
     u64 x_pol;
     u32 start, n_tok, n0, n, k, k_blks, repeat, shift, g_bf16, top_k;
 };
@@ -122,7 +122,10 @@ struct alignas(16) mx4_smem_dmr {
             };
         };
         struct {
-            u16 ep_bf16[32][BN + 8u];
+            union {
+                u16 ep_bf16[32][BN + 8u];
+                float ep_f32[16][BN + 4u];
+            };
             float ep_g[BM];
         };
     };
@@ -141,7 +144,7 @@ static __device__ __forceinline__ void mx4_dmr_unpack(
     u32 tot_b = rem0 + BN * rb, n_v4 = (tot_b + 15u) >> 4u;
     const u8* base_a = wb0 - rem0;
     for (u32 i = tid; i + 1u < n_v4; i += THR)
-        *reinterpret_cast<uint4*>(&sm.w_raw[i << 2u]) = mx4_ld_evict4(base_a + (u64(i) << 4u), w_pol);
+        *reinterpret_cast<uint4*>(&sm.w_raw[i << 2u]) = mx4_ld_ev256_4(base_a + (u64(i) << 4u), w_pol);
     if (tid == 0u) {
         u32 last = n_v4 - 1u, nb = tot_b - (last << 4u);
         u8* dst = reinterpret_cast<u8*>(&sm.w_raw[last << 2u]);
@@ -322,7 +325,61 @@ static __device__ __forceinline__ void mx4_dmr_emit_ep(
     }
 }
 
-template <u32 BN, bool SORTED_X, bool PRE_A0 = false>
+// Writes scaled F32 epilogue tiles with coalesced v4.f32 reductions.
+template <u32 BN, u32 MI>
+static __device__ __forceinline__ void mx4_dmr_emit_ep_f32(
+    float (&ep_f32)[16][BN + 4u], const u32* rows, const float* ep_g, const float acc[MI][4][4],
+    float* out_ptr, u32 m0, u32 n0, u32 n, u32 n_tok, u32 m_mask, bool more_iters) {
+    constexpr u32 WN_SH = (BN == 256u) ? 3u : 2u, WN_MSK = (1u << WN_SH) - 1u;
+    constexpr u32 V4_SH = (BN == 256u) ? 6u : 5u, V4_MSK = (1u << V4_SH) - 1u;
+    u32 te = mx4_fresh_tid(), warp = te >> 5u, lane = te & 31u;
+    u32 wm_e = warp >> WN_SH, wn = warp & WN_MSK, g = lane >> 2u, t4 = lane & 3u;
+    bool v4_ok = (reinterpret_cast<u64>(out_ptr) & 15ull) == 0ull;
+    u32 r0 = te >> V4_SH, c4 = (te & V4_MSK) << 2u;
+#pragma unroll
+    for (u32 mi = 0u; mi < MI; mi++) {
+        if (m0 + (mi << 4u) >= n_tok) break;
+#pragma unroll
+        for (u32 half = 0u; half < 2u; half++) {
+            if ((m_mask >> mi) & 1u) {
+                u32 lr = (wm_e << 3u) + g;
+                u32 lm = (((wm_e * MI) + mi) << 4u) + (half << 3u) + g;
+                if (m0 + lm < n_tok) {
+                    float gv = ep_g[lm];
+#pragma unroll
+                    for (u32 ni = 0u; ni < 4u; ni++) {
+                        u32 c = (wn << 5u) + (ni << 3u) + (t4 << 1u);
+                        float v0 = acc[mi][ni][half << 1u] * gv;
+                        float v1 = acc[mi][ni][(half << 1u) | 1u] * gv;
+                        *reinterpret_cast<float2*>(&ep_f32[lr][c]) = make_float2(v0, v1);
+                    }
+                }
+            }
+            prim::block_sync();
+#pragma unroll
+            for (u32 p = 0u; p < 2u; p++) {
+                u32 lm = (((p * MI) + mi) << 4u) + (half << 3u) + r0;
+                if (m0 + lm < n_tok) {
+                    u64 rbo = u64(rows[lm]) * u64(n) + u64(n0) + u64(c4);
+                    float4 v = *reinterpret_cast<const float4*>(&ep_f32[(p << 3u) + r0][c4]);
+                    if (v4_ok) {
+                        asm volatile("red.global.v4.f32.add [%0], {%1,%2,%3,%4};"
+                                     :: "l"(out_ptr + rbo), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                                     : "memory");
+                    } else {
+                        atomicAdd(out_ptr + rbo, v.x);
+                        atomicAdd(out_ptr + rbo + 1u, v.y);
+                        atomicAdd(out_ptr + rbo + 2u, v.z);
+                        atomicAdd(out_ptr + rbo + 3u, v.w);
+                    }
+                }
+            }
+            if (half == 0u || mi + 1u < MI || more_iters) prim::block_sync();
+        }
+    }
+}
+
+template <u32 BN, bool SORTED_X, bool PRE_A0 = false, bool OUT_F32 = false>
 static __device__ __forceinline__ void mx4_dmr_loop(mx4_smem_dmr<BN>& sm) {
     constexpr u32 BM = u32(DS41_MX4_DMR_BM), MI = BM >> 5u, WM_SH = (BM == 128u) ? 6u : 5u;
     constexpr u32 BK_BLKS = (BM == 64u || BN == 256u) ? 2u : 1u;
@@ -493,17 +550,24 @@ static __device__ __forceinline__ void mx4_dmr_loop(mx4_smem_dmr<BN>& sm) {
         }
         prim::block_sync();
         u32 n_tok = mp->n_tok;
-        mx4_dmr_emit_ep<BN, MI>(sm.ep_bf16, sm.rows, sm.ep_g, acc, mp->out_ptr, m0, mp->n0,
-                                mp->n, n_tok, m_mask, m0 + BM < n_tok);
+        if constexpr (OUT_F32) {
+            mx4_dmr_emit_ep_f32<BN, MI>(sm.ep_f32, sm.rows, sm.ep_g, acc,
+                                        static_cast<float*>(mp->out_ptr), m0, mp->n0, mp->n, n_tok,
+                                        m_mask, m0 + BM < n_tok);
+        } else {
+            mx4_dmr_emit_ep<BN, MI>(sm.ep_bf16, sm.rows, sm.ep_g, acc,
+                                    static_cast<u16*>(mp->out_ptr), m0, mp->n0, mp->n, n_tok,
+                                    m_mask, m0 + BM < n_tok);
+        }
     }
 }
 
-template <u32 BN, bool SORTED_X, bool PLANAR = false>
+template <u32 BN, bool SORTED_X, bool PLANAR = false, bool OUT_F32 = false>
 static __device__ __forceinline__ void mx4_dmr_body(
     const u8* x_q, const u8* x_s, const u8* w0, const void* gates, const u32* offsets,
     const u32* perm, const u32* tile_meta, void* out_ptr, u32 n, u32 k, u32 stride, u32 w_off,
     u32 repeat, u32 g_bf16, u32 top_k, const void* bias, u32 bias_mode, mx4_smem_dmr<BN>& sm) {
-    if (repeat == 0u) { mx4_init_out<false>(out_ptr, bias, bias_mode, k, n); return; }
+    if (repeat == 0u) { mx4_init_out<OUT_F32>(out_ptr, bias, bias_mode, k, n); return; }
     u32 total_m = tile_meta[0];
     if (blockIdx.y >= total_m) return;
     u32 n_tiles = gridDim.x, linear = blockIdx.y * n_tiles + blockIdx.x;
@@ -524,7 +588,7 @@ static __device__ __forceinline__ void mx4_dmr_body(
         ? mx4_evict_pol()
         : mx4_norm_pol();
     if (threadIdx.x == 0u) {
-        sm.meta = {x_q, x_s, gates, perm, static_cast<u16*>(out_ptr), x_pol,
+        sm.meta = {x_q, x_s, gates, perm, out_ptr, x_pol,
                    start0 + m_base, n_tok_cap,
                    n0, n, k, k_blks, repeat, shift, g_bf16, top_k};
     }
@@ -577,7 +641,7 @@ static __device__ __forceinline__ void mx4_dmr_body(
             mx4_dmr_unpack<BN>(sm, wb0, k_blks, rb, w_pol);
         }
     }
-    mx4_dmr_loop<BN, SORTED_X, PRE_A0>(sm);
+    mx4_dmr_loop<BN, SORTED_X, PRE_A0, OUT_F32>(sm);
 }
 
 struct alignas(16) Mx4HqMeta {

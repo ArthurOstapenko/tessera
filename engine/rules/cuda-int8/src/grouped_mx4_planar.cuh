@@ -525,7 +525,7 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
     mx4_gu96_epi<4u, 2u>(sm.ep, acc, &sm.epi, m_mask);
 }
 
-#ifndef DS41_MX4_ONLY_BN128
+#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32)
 extern "C" __global__ __launch_bounds__(DS41_MX4_PL_THR, DS41_MX4_PL_MB) void
 ds41_mx4_guq_bn96p(
     const u8* x_q, const u8* x_s, const u8* wg, const u8* wu, const u32* offsets, const u32* perm,

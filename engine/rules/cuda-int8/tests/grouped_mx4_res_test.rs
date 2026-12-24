@@ -295,3 +295,35 @@ fn guq_bn128_parity() {
 fn guq_bn128_m64_parity() {
     check_guq_bn128(64);
 }
+
+#[test]
+fn dmr_f32_parity() {
+    let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    let g = mx4::moe_down_graph(128, [8, 8, 512, 256], 10.0);
+    mx4::with_cuda(|cp, run_p| {
+        let mut rng = Noise(0xD256_F320);
+        let p_pk = mx4::io_pins(mx4, false);
+        let p_pl = p_pk.clone().pin("wd", mx4p);
+        for (res, bm, planar, ent) in [
+            (2u32, 128u32, false, "ds41_mx4_dmr256_sq_f32"),
+            (2, 64, false, "ds41_mx4_dmr256_sq_f32"),
+            (3, 128, false, "ds41_mx4_dmr128_sq_f32"),
+            (2, 128, true, "ds41_mx4_dmr256p_sq_f32"),
+        ] {
+            let kr = format!("cuda_grouped_mx4:dmix_res={res}");
+            let kb = format!("cuda_grouped_mx4:bm={bm}");
+            let ks = [
+                kr.as_str(),
+                kb.as_str(),
+                "cuda_grouped_mx4:dmix_gn=1",
+                "cuda_grouped_mx4:dmix_evict=0",
+            ];
+            let pins = if planar { p_pl.clone() } else { p_pk.clone() };
+            let plan = lower(&g, 0, &[(Rows, 128)], &mx4::mx4_dev(&cp, pins, &ks)).unwrap();
+            assert!(has_entry(&plan, ent) && has_def(&plan, "DS41_MX4_DMR_BM 64") == (bm == 64));
+            let mut cfg = moe_cfg([128, 8, 8, 512, 256], false, true);
+            cfg.bf16 = false;
+            mx4::check_moe_parity(&g, run_p(plan), mx4, &mut rng, cfg, &format!("{ent}_{bm}"));
+        }
+    });
+}
