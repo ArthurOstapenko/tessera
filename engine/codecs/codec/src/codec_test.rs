@@ -36,3 +36,15 @@ fn png_round_trip() {
     }
     assert!(encode_png(2, 2, &[0; 4]).is_err());
 }
+
+#[test]
+fn room_refuses_overflow() {
+    let mut room = Room::new(8);
+    room.take(5).unwrap();
+    room.take(3).unwrap();
+    let err = room.take(1).unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "the images do not fit in the 8 context tokens the text leaves"
+    );
+}

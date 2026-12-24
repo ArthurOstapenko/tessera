@@ -4,7 +4,7 @@
 mod nemotron_parse_test;
 
 use tessera_codec::{
-    EncodedBatch, Error, RgbImage, Tower, VisionCodec, decode_image, parallel_chunks,
+    Encoded, Error, RgbImage, Room, Tower, VisionCodec, decode_image, parallel_chunks,
     resize_bilinear, workers,
 };
 use tessera_mem::Tensor;
@@ -361,7 +361,7 @@ impl VisionCodec for NemotronParse {
         true
     }
 
-    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>], mut room: Room) -> Encoded {
         let params = tower.params();
         let table = params
             .pos_embed
@@ -379,6 +379,7 @@ impl VisionCodec for NemotronParse {
                 params.max_merged,
             )?;
             let page_tokens = page.merged + 1;
+            room.take(page_tokens)?;
             let floats = tower.run(Box::new(move || page_tensors(page)))?;
             hidden = floats.len() / page_tokens.max(1);
             all_embeds.extend_from_slice(&floats);

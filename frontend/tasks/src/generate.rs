@@ -277,10 +277,11 @@ impl Generator for Queued {
         &self,
         prompt: Vec<u32>,
         imgs: &[Vec<u8>],
+        room: usize,
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         let vis = self.generate.vision.as_ref();
         vis.ok_or("this model has no vision tower")?
-            .encode(prompt, imgs)
+            .encode(prompt, imgs, room)
     }
 
     fn generate(&self, prompt: Vec<u32>, params: Params, sink: Sink) -> Result<(), Error> {

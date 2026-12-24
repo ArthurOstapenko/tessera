@@ -4,7 +4,7 @@
 mod ds41_test;
 
 use tessera_codec::{
-    EncodedBatch, Error, RawSpan, Tower, VisionCodec, decode_image, resize_bicubic,
+    Encoded, Error, RawSpan, Room, Tower, VisionCodec, decode_image, resize_bicubic,
 };
 use tessera_mem::Tensor;
 
@@ -296,7 +296,7 @@ impl VisionCodec for Ds41 {
         false
     }
 
-    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>], room: Room) -> Encoded {
         let params = tower.params();
         let nl = params
             .newline
@@ -312,8 +312,7 @@ impl VisionCodec for Ds41 {
             params.max_merged
         };
         let max_patches = max_merged * MERGE_AREA;
-        let mut prepped = Vec::with_capacity(raw_images.len());
-        for bytes in raw_images {
+        let prepped = room.prepare(raw_images, |bytes| {
             let im = decode_image(bytes)?;
             let p = prepare_rgb(
                 &im.pixels,
@@ -322,11 +321,12 @@ impl VisionCodec for Ds41 {
                 params.min_pixels,
                 max_merged,
             )?;
-            if p.llm_h * p.llm_w > max_merged {
+            let merged = p.llm_h * p.llm_w;
+            if merged > max_merged {
                 return Err(format!("image exceeds {max_merged} aligner tokens").into());
             }
-            prepped.push(p);
-        }
+            Ok((p, merged))
+        })?;
         let mut all_embeds = Vec::new();
         let mut hidden = 0usize;
         let mut raw_spans = Vec::with_capacity(prepped.len());

@@ -276,11 +276,12 @@ pub trait Generator: Send + Sync {
         Err("this model has no vision tower".into())
     }
 
-    /// Encodes images and expands placeholder tokens before generation.
+    /// Encodes images within `room` tokens and expands placeholders.
     fn prepare_visual(
         &self,
         _prompt: Vec<u32>,
         _images: &[Vec<u8>],
+        _room: usize,
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         Err("this model has no vision tower".into())
     }

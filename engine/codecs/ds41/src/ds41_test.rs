@@ -1,5 +1,5 @@
 use super::{Ds41, num_image_tokens, pack_batch, pad_rgb, plan_image_grid, prepare_rgb};
-use tessera_codec::{Error, MakeInputs, Params, Tower, VisionCodec, synthetic_rgb};
+use tessera_codec::{Error, MakeInputs, Params, Room, Tower, VisionCodec, synthetic_rgb};
 
 struct StubTower(Params, usize);
 impl Tower for StubTower {
@@ -48,7 +48,9 @@ fn codec_grid_encode() {
         max_pixels: 0,
         max_merged: 64,
     };
-    let (e, hid, sp) = Ds41.encode(&StubTower(p, 2), &[png]).unwrap();
+    let (e, hid, sp) = Ds41
+        .encode(&StubTower(p, 2), &[png], Room::new(usize::MAX))
+        .unwrap();
     let (len, off, gh, gw, st) = sp[0];
     assert_eq!((hid, off, st), (2, 0, gw + 1));
     assert_eq!(len as usize, num_image_tokens(gh as usize, gw as usize));

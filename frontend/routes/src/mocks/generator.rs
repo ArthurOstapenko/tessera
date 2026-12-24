@@ -42,6 +42,7 @@ impl Generator for MockGenerator {
         &self,
         prompt: Vec<u32>,
         images: &[Vec<u8>],
+        _room: usize,
     ) -> Result<(Vec<u32>, tessera_engine::VisualPrompt), Error> {
         if self.vision_model.is_none() {
             return Err("this model has no vision tower".into());

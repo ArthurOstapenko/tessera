@@ -827,8 +827,9 @@ fn start(
         .tokens
         .encode_chat(&rendered)
         .map_err(|e| bad(e.to_string(), "input"))?;
-    let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
-        .map_err(|e| bad(e.to_string(), "input"))?;
+    let (prompt, visual) =
+        crate::images::prepare_visual(&**generator, prompt, &images, model.info.context)
+            .map_err(|e| bad(e.to_string(), "input"))?;
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "input"));
     }

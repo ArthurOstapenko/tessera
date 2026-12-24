@@ -127,16 +127,20 @@ pub(crate) fn decode_chat_parts(parts: Vec<ChatPart>) -> Result<DecodedParts, cr
     Ok((None, Some(out_parts), images))
 }
 
-/// Encodes `images` into `prompt` when present.
+/// Encodes `images` into `prompt` within the `context` left by text.
 pub(crate) fn prepare_visual(
     generator: &dyn tessera_tasks::api::Generator,
     prompt: Vec<u32>,
     images: &[Vec<u8>],
+    context: usize,
 ) -> Result<(Vec<u32>, Option<tessera_engine::VisualPrompt>), tessera_tasks::Error> {
     if images.is_empty() {
         return Ok((prompt, None));
     }
-    let (expanded, vis) = generator.prepare_visual(prompt, images)?;
+    // Each image has one placeholder token in `prompt`.
+    let text = prompt.len().saturating_sub(images.len());
+    let room = context.saturating_sub(text);
+    let (expanded, vis) = generator.prepare_visual(prompt, images, room)?;
     Ok((expanded, Some(vis)))
 }
 

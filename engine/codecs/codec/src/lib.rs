@@ -18,6 +18,9 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 /// Encoded batch embeddings, hidden width, and placeholder spans.
 pub type EncodedBatch = (Vec<f32>, usize, Vec<RawSpan>);
 
+/// The result of `VisionCodec::encode`.
+pub type Encoded = Result<EncodedBatch, Error>;
+
 /// Span length, embed offset, grid rows, grid columns, row stride.
 pub type RawSpan = (u32, u32, u32, u32, u32);
 
@@ -33,6 +36,44 @@ pub struct Params {
     pub min_pixels: usize,
     pub max_pixels: usize,
     pub max_merged: usize,
+}
+
+/// Visual tokens left for the images of one prompt.
+pub struct Room {
+    left: usize,
+    all: usize,
+}
+
+impl Room {
+    pub fn new(all: usize) -> Self {
+        Self { left: all, all }
+    }
+
+    /// Takes the `merged` tokens of the next image.
+    pub fn take(&mut self, merged: usize) -> Result<(), Error> {
+        self.left = self.left.checked_sub(merged).ok_or_else(|| {
+            format!(
+                "the images do not fit in the {} context tokens the text leaves",
+                self.all
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Prepares each image. `prepare` also gives its merged tokens.
+    pub fn prepare<T>(
+        mut self,
+        raw_images: &[Vec<u8>],
+        mut prepare: impl FnMut(&[u8]) -> Result<(T, usize), Error>,
+    ) -> Result<Vec<T>, Error> {
+        let mut prepped = Vec::with_capacity(raw_images.len());
+        for bytes in raw_images {
+            let (image, merged) = prepare(bytes)?;
+            self.take(merged)?;
+            prepped.push(image);
+        }
+        Ok(prepped)
+    }
 }
 
 /// The vision tower calls and values that codecs use.
@@ -80,7 +121,8 @@ pub trait VisionCodec: Sync {
     fn image_marks(&self) -> Option<(&'static str, &'static str)>;
     /// True puts all visual tokens before the text.
     fn prepend_visual(&self) -> bool;
-    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error>;
+    /// Fails before the tower runs if the images overflow `room`.
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>], room: Room) -> Encoded;
     /// Packed multimodal embedder support, when implemented.
     fn packed(&self) -> Option<&dyn PackedCodec> {
         None
@@ -88,7 +130,7 @@ pub trait VisionCodec: Sync {
 }
 
 /// The type of `VisionCodec::encode` for one codec.
-pub type Encode<T> = fn(&T, &dyn Tower, &[Vec<u8>]) -> Result<EncodedBatch, Error>;
+pub type Encode<T> = fn(&T, &dyn Tower, &[Vec<u8>], Room) -> Encoded;
 
 /// Names `encode` so dead code checks see a caller.
 pub const fn caller<T: VisionCodec>(_: &T) -> Encode<T> {
