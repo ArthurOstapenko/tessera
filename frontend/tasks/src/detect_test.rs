@@ -131,6 +131,8 @@ fn end2end_topk() {
     assert_eq!(rc(&["0, 5"]), Ok(Some(vec![0, 5])));
     assert_eq!(rc(&["person, bus"]), Ok(Some(vec![0, 5])));
     assert!(rc(&["not_a_class"]).is_err() && rc(&["99, 100"]).is_err());
+    let cleaned = crate::detect::codec::clean_labels(&mk(&["b, a", " a ", "c,,b", ""]));
+    assert_eq!(cleaned, ["b", "a", "c"]);
 
     let (mut cache, mut encoded) = (EmbedCache::new(|| 0), Vec::<String>::new());
     let mut enc = |refs: &[&str]| {
