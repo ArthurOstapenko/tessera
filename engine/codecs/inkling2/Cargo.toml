@@ -7,6 +7,5 @@ publish.workspace = true
 description = "The Inkling-2 vision codec"
 
 [dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 tessera-codec = { workspace = true }
 tessera-mem = { workspace = true }

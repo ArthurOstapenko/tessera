@@ -35,4 +35,15 @@ fn png_round_trip() {
         assert_eq!(dec.pixels, rgb);
     }
     assert!(encode_png(2, 2, &[0; 4]).is_err());
+    // EXIF orientation 8 turns the row into a column.
+    use image::ImageEncoder as _;
+    let tiff = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0\0\0\0\0";
+    let mut png = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut png);
+    enc.set_exif_metadata(tiff.to_vec()).unwrap();
+    let rgb = image::ExtendedColorType::Rgb8;
+    enc.write_image(&[1, 2, 3, 4, 5, 6], 2, 1, rgb).unwrap();
+    let dec = decode_image(&png).unwrap();
+    assert_eq!((dec.width, dec.height), (1, 2));
+    assert_eq!(dec.pixels, [4, 5, 6, 1, 2, 3]);
 }
