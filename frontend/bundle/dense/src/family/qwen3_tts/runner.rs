@@ -555,7 +555,7 @@ impl Qwen3TtsRunner {
             None
         };
         let codes_stage = if meta_ptrs.is_some() {
-            self.code_predictor.alloc_stage(1, groups * b * 4)?
+            self.code_predictor.hold_stage(1, groups * b * 4)?
         } else {
             None
         };

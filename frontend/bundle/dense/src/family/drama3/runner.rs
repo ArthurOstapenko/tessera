@@ -776,7 +776,7 @@ impl Drama3Runner {
             .transpose()?
             .flatten();
         let stage = (n_res > 0)
-            .then(|| self.tower.alloc_stage(1, n_res * m * 4))
+            .then(|| self.tower.hold_stage(1, n_res * m * 4))
             .transpose()?
             .flatten();
         let mut async_codes: Option<(u64, u64)> = None;

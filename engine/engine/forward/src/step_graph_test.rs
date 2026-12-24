@@ -71,6 +71,7 @@ fn bucketed_matches_interp() {
     let _ = runner.stage_rows(slots0[0], 0, 10, filled0).unwrap();
     assert!(runner.stage_inputs_u32(2, &[1, 2], 10).unwrap().is_none());
     assert!(runner.alloc_stage(1, 16).unwrap().is_none());
+    assert!(runner.hold_stage(1, 16).unwrap().is_none());
     assert!(runner.upload_stage_u32(2, &[]).unwrap().is_none());
     assert!(runner.upload_stage_u32(2, &[1, 2, 3]).unwrap().is_none());
     let _ = runner.read_stage_u32(1, 0, 0).unwrap();
