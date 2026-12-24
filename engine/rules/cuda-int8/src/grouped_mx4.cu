@@ -4,6 +4,7 @@
 #include "grouped_mx4_res.cuh"
 #include "grouped_mx4_dm256.cuh"
 #include "grouped_mx4_planar.cuh"
+#include "grouped_mx4_bn128.cuh"
 #include "grouped_mx4_wide.cuh"
 #include "grouped_mx4_t3_res.cuh"
 
@@ -929,6 +930,7 @@ extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
 #define DS41_MX4_DMW_DEF(NAME, OF, SQ, BM, BN) DS41_MX4_DM256_DEF(NAME, OF, BM, SQ)
 #endif
 
+#ifndef DS41_MX4_ONLY_BN128
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bf16, false, DS41_MX4_TILE)
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_f32, true, DS41_MX4_TILE)
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bm64_bf16, false, 64u)
@@ -985,5 +987,6 @@ DS41_MX4_DMW_DEF(ds41_mx4_dm256m64_bf16, false, false, 64u, DS41_MX4_BN256)
 DS41_MX4_DMW_DEF(ds41_mx4_dm256m64_f32, true, false, 64u, DS41_MX4_BN256)
 DS41_MX4_DMW_DEF(ds41_mx4_dm256s64_bf16, false, true, 64u, DS41_MX4_BN256)
 DS41_MX4_DMW_DEF(ds41_mx4_dm256s64_f32, true, true, 64u, DS41_MX4_BN256)
+#endif
 
 #endif

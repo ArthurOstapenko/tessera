@@ -13,11 +13,13 @@ const RES_CUH: &str = include_str!("grouped_mx4_res.cuh");
 const DM256_CUH: &str = include_str!("grouped_mx4_dm256.cuh");
 const WIDE_CUH: &str = include_str!("grouped_mx4_wide.cuh");
 const PLANAR_CUH: &str = include_str!("grouped_mx4_planar.cuh");
+const BN128_CUH: &str = include_str!("grouped_mx4_bn128.cuh");
 const T3_RES_CUH: &str = include_str!("grouped_mx4_t3_res.cuh");
 const MX4_LOCAL: &[(&str, &str)] = &[
     ("grouped_mx4_res.cuh", RES_CUH),
     ("grouped_mx4_dm256.cuh", DM256_CUH),
     ("grouped_mx4_planar.cuh", PLANAR_CUH),
+    ("grouped_mx4_bn128.cuh", BN128_CUH),
     ("grouped_mx4_wide.cuh", WIDE_CUH),
     ("grouped_mx4_t3_res.cuh", T3_RES_CUH),
 ];
@@ -29,6 +31,7 @@ pub(crate) const SMEM_GU96: usize = 77_568;
 pub(crate) const SMEM_GU96_S3: usize = 97_536;
 pub(crate) const SMEM_GU96_P: usize = 99_328;
 pub(crate) const SMEM_GU96_P64: usize = 43_520;
+pub(crate) const SMEM_GU128_64: usize = 82_432;
 pub(crate) const THREADS: usize = 256;
 pub(crate) const THREADS_RES256: usize = 512;
 pub(crate) const BN_WIDE: usize = 256;
@@ -256,6 +259,8 @@ pub(crate) fn gu_entry(tm: usize, wide: bool, relu2: bool, planar: bool, bn96: u
         _ if wide => "ds41_mx4_r2w256_m128",
         BM_SMALL if relu2 => "ds41_mx4_r2q_bm64",
         _ if relu2 => "ds41_mx4_r2q",
+        _ if bn96 == 3 && planar => "ds41_mx4_guq_bn128p",
+        _ if bn96 == 3 => "ds41_mx4_guq_bn128",
         _ if planar => "ds41_mx4_guq_bn96p",
         _ if bn96 >= 2 => "ds41_mx4_guq_bn96s3",
         _ if bn96 != 0 => "ds41_mx4_guq_bn96",
@@ -371,7 +376,7 @@ impl SortPass {
     emits = u32_only,
     needs = sort_needs(self.pass.smem(), self.pass.threads()),
     order = Order::PerConfig,
-    source = tessera_device::cuda_source_with(mx4_source(), self.pass.entry(), []),
+    source = tessera_device::cuda_source_with(mx4_source(), self.pass.entry(), [("DS41_MX4_NO_BN128", 1)]),
     launches = sort_launches,
     load = sort_load,
     load_key = load_key((self.count, self.sort_blocks, self.pass)),
@@ -543,7 +548,7 @@ fn quant_source(k: &QuantX) -> Source {
     } else {
         "ds41_mx4_quant_bf16"
     };
-    tessera_device::cuda_source_with(mx4_source(), entry, [])
+    tessera_device::cuda_source_with(mx4_source(), entry, [("DS41_MX4_NO_BN128", 1)])
 }
 
 fn quant_launches(k: &QuantX, step: &Step) -> Vec<Launch> {

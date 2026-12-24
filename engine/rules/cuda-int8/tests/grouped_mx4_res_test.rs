@@ -255,3 +255,43 @@ fn planar_dmr_parity() {
         }
     });
 }
+
+fn check_guq_bn128(bm: u32) {
+    let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    let g = mx4::moe_down_graph(140, [8, 4, 512, 256], 10.0);
+    mx4::with_cuda(|cp, run_p| {
+        let mut rng = Noise(0xB128_5454 ^ u64::from(bm));
+        let p_pk = mx4::io_pins(mx4, false);
+        let p_pl = p_pk.clone().pin("gate", mx4p).pin("up", mx4p);
+        let bm_k = format!("cuda_grouped_mx4:bm={bm}");
+        let ks = ["cuda_grouped_mx4:gu_bn128=1", bm_k.as_str()];
+        for (planar, ent) in [(false, "ds41_mx4_guq_bn128"), (true, "ds41_mx4_guq_bn128p")] {
+            let pins = if planar { p_pl.clone() } else { p_pk.clone() };
+            let plan = lower(&g, 0, &[(Rows, 140)], &mx4::mx4_dev(&cp, pins, &ks)).unwrap();
+            assert!(has_entry(&plan, ent) && has_def(&plan, "DS41_MX4_GU_BM 64") == (bm == 64));
+            let mut cfg = moe_cfg([140, 8, 4, 512, 256], false, true);
+            cfg.bf16 = false;
+            mx4::check_moe_parity(&g, run_p(plan), mx4, &mut rng, cfg, &format!("{ent}_{bm}"));
+        }
+    });
+}
+
+#[test]
+fn guq_bn128_parity() {
+    let mx4 = named("mxfp4").unwrap();
+    let g = mx4::moe_down_graph(140, [8, 4, 512, 256], 10.0);
+    let dev = mx_dev("sm_121", mx4, Compute::Bf16).pinned(mx4::io_pins(mx4, false));
+    let p_def = lower(&g, 0, &[(Rows, 140)], &dev).unwrap();
+    assert!(has_entry(&p_def, "ds41_mx4_guq_bn128") && has_def(&p_def, "DS41_MX4_GM 6"));
+    let dev_off = mx4::with_knobs(dev, &["cuda_grouped_mx4:gu_bn128=0"]);
+    assert!(has_entry(
+        &lower(&g, 0, &[(Rows, 140)], &dev_off).unwrap(),
+        "ds41_mx4_gu_q"
+    ));
+    check_guq_bn128(128);
+}
+
+#[test]
+fn guq_bn128_m64_parity() {
+    check_guq_bn128(64);
+}

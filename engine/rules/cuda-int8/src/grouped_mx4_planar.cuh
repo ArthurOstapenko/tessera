@@ -192,18 +192,18 @@ static __device__ __forceinline__ void mx4_pl_st_swiglu(
     }
 }
 
-// SwiGLU and MXFP8 epilogue for BM=64/128 BN=96 planar kernels.
-template <u32 NM, u32 NH>
+// SwiGLU and MXFP8 epilogue for BM=64/128 BN=96/128 kernels.
+template <u32 NM, u32 NH, u32 BN = 96u>
 static __device__ __forceinline__ void mx4_gu96_epi(
-    float (&ep_sm)[64][100], const float acc[NM][NH * 2u][4], const volatile Mx4Epi* ep,
+    float (&ep_sm)[64][BN + 4u], const float acc[NM][NH * 2u][4], const volatile Mx4Epi* ep,
     u32 m_mask) {
     constexpr u32 PASSES = NM >> 1u;
     u8 *oq = static_cast<u8*>(ep->out_ptr), *os = static_cast<u8*>(ep->out_s_ptr);
     u32 e_start = ep->start, e_ntok = ep->n_tok, e_m0 = ep->m0, e_n0 = ep->n0, e_n = ep->n;
     float e_lim = ep->swiglu_lim;
     u32 tid = mx4_fresh_tid(), warp = tid >> 5u, lane = tid & 31u;
-    u32 wm = (NH == 3u) ? (warp >> 2u) : ((warp >= 6u) ? 1u : 0u);
-    u32 wn = (NH == 3u) ? (warp & 3u) : (warp - wm * 6u);
+    u32 wm = (BN == 128u) ? (warp >> 3u) : ((NH == 3u) ? (warp >> 2u) : ((warp >= 6u) ? 1u : 0u));
+    u32 wn = (BN == 128u) ? (warp & 7u) : ((NH == 3u) ? (warp & 3u) : (warp - wm * 6u));
     u32 g = lane >> 2u, t4 = lane & 3u;
     u32 c_base = wn * (NH << 3u) + (t4 << 1u);
     u64 ef = mx4_evict_pol();
@@ -223,7 +223,18 @@ static __device__ __forceinline__ void mx4_gu96_epi(
             }
         }
         prim::block_sync();
-        if constexpr (PASSES == 1u) {
+        if constexpr (BN == 128u) {
+            u32 rr = tid >> 3u, u = tid & 7u, blk = u >> 1u, sub = u & 1u;
+            u32 col0 = (blk << 5u) + (sub << 4u);
+            u32 t_r = (PASSES == 1u)
+                ? (e_m0 + rr)
+                : (e_m0 + ((((rr >> 5u) << 2u) + (hp << 1u) + ((rr >> 4u) & 1u)) << 4u)
+                   + (rr & 15u));
+            mx4_pl_q16(reinterpret_cast<const float4*>(&ep_sm[rr][col0]), oq, os,
+                       u64(e_start + t_r), e_n0 + col0, e_n, (e_n0 >> 5u) + blk, sub,
+                       t_r < e_ntok, ef);
+            if (PASSES > 1u && hp == 0u) prim::block_sync();
+        } else if constexpr (PASSES == 1u) {
             if (tid < 192u) {
                 u32 r0 = tid / 6u, u = tid - r0 * 6u, blk = u >> 1u, sub = u & 1u;
                 u32 col0 = (blk << 5u) + (sub << 4u);
@@ -514,6 +525,7 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
     mx4_gu96_epi<4u, 2u>(sm.ep, acc, &sm.epi, m_mask);
 }
 
+#ifndef DS41_MX4_ONLY_BN128
 extern "C" __global__ __launch_bounds__(DS41_MX4_PL_THR, DS41_MX4_PL_MB) void
 ds41_mx4_guq_bn96p(
     const u8* x_q, const u8* x_s, const u8* wg, const u8* wu, const u32* offsets, const u32* perm,
@@ -537,6 +549,7 @@ ds41_mx4_guq_bn96p(
     mx4_guq_bn96p128_body(x_q, x_s, wg, wu, k, stride, tile, sm);
 #endif
 }
+#endif
 
 #elif defined(TESSERA_CUDA)
 extern "C" __global__ void ds41_mx4_guq_bn96p(
