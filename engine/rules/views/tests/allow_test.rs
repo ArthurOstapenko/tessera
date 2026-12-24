@@ -156,3 +156,21 @@ fn causal_wide_narrow_parity() {
         check_forms(&g, 5, "causal", &[x, pos], &format!("causal width={width}"));
     }
 }
+
+#[test]
+fn allow_inplace_reuses_slot() {
+    let g = allow_graph(4096, 128, 0);
+    for settings in runs() {
+        for form in [F32_FORM, BF16_FORM] {
+            let pins = Pins::default().activations(form).outputs(form);
+            let plan = lower(&g, 0, &[(Rows, 8)], &Device::guess(&settings).pinned(pins)).unwrap();
+            let s = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "allow")
+                .unwrap();
+            assert!(s.kernel.overwrites() && s.write == s.reads[0]);
+            assert!(!s.kernel.sizes().is_empty() && s.kernel.shape().is_some());
+        }
+    }
+}

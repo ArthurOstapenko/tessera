@@ -139,6 +139,21 @@ pub(crate) struct Allow {
     pub out_form: &'static dyn Stored,
 }
 
+/// `Allow` over its own input.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "allow",
+    sizes = self.0.sizes(),
+    shape = self.0.shape()?,
+    work = self.0.len,
+    accepts = self.0.accepts(input, form),
+    emits = self.0.emits(form),
+    source = self.0.source(),
+    launches = self.0.launches(step),
+    overwrites,
+)]
+pub(crate) struct AllowInplace(Allow);
+
 fn allow_source(k: &Allow) -> Source {
     let body = allow_ir(k.wide, k.x_form, k.out_form);
     masked_source("allow", body, k.wide, k.x_form, k.out_form)
@@ -153,6 +168,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let words = whole.div_ceil(32);
     let stride = all / site.len.checked_div(site.width)?.max(1);
     let count = stride.saturating_sub(words) / 3;
+    let x_form = plain(tree.node(site.x).form);
+    let out_form = inf_writable(tree.node(at).form);
     let kernel = Allow {
         len: site.len,
         width: site.width,
@@ -164,10 +181,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         wide: count == 0
             && first.is_multiple_of(WIDE as usize)
             && site.width.is_multiple_of(WIDE as usize),
-        x_form: plain(tree.node(site.x).form),
-        out_form: inf_writable(tree.node(at).form),
+        x_form,
+        out_form,
     };
-    Some(vec![Draft::new(kernel, site.reads(), site.len)])
+    let draft = if x_form.name() == out_form.name() {
+        Draft::new(AllowInplace(kernel), site.reads(), site.len)
+    } else {
+        Draft::new(kernel, site.reads(), site.len)
+    };
+    Some(vec![draft])
 }
 
 tessera_lower::rule!("allow", propose);
