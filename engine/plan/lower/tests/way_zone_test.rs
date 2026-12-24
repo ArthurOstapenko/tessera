@@ -202,6 +202,32 @@ fn uncovered_names_refusal() {
 }
 
 #[test]
+fn uncovered_past_all_reduce() {
+    let mut g = stage_chain(
+        vec![Dim::bounded(Rows, 8)],
+        &[
+            Stage::Softmax,
+            Stage::AllReduce,
+            Stage::Center,
+            Stage::UnitSum,
+        ],
+    );
+    g.nodes[2].numerics = Some(tessera_graph::Numerics::default());
+    g = g.wired(DType::F32);
+    let dev = Device::default()
+        .on(gb10_platform())
+        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
+        .ranked(vec![0, 1])
+        .adding(mk_rule("fused_center", propose_fused));
+    let u = match lower(&g, 0, &[(Rows, 4)], &dev) {
+        Err(Error::Unsupported(Unsupported::Uncovered(u))) => u,
+        other => panic!("expected Uncovered, got {other:?}"),
+    };
+    assert_eq!(u.term, Term::Stage(Stage::Softmax));
+    assert_eq!(u.under, Some(Term::Stage(Stage::UnitSum)));
+}
+
+#[test]
 fn turned_weight_rank() {
     let rot = named("trellis_k4_rot").expect("trellis_k4_rot registered");
     let dev = Device::default().pinned(Pins::all(rot));

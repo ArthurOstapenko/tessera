@@ -310,11 +310,7 @@ impl<'a> Cover<'a> {
         if append.is_some() && zone != EDGE {
             return None;
         }
-        if let Term::Stage(
-            stage
-            @ (Stage::AllReduce | Stage::AllGather | Stage::ReduceScatter | Stage::GatherRows),
-        ) = &n.term
-        {
+        if let Some(stage) = collective_stage(&n.term) {
             let len = self.tree.elements(t);
             let src = n.args[0];
             let bf16 = self.tree.node(src).form.name() == "bf16" && n.form.name() == "bf16";
@@ -702,6 +698,15 @@ impl<'a> Cover<'a> {
                 continue;
             }
             let mut deeper = false;
+            if (self.tree.alias(t) || collective_stage(&self.tree.node(t).term).is_some())
+                && let Some(&r) = self.tree.node(t).args.first()
+                && !self.tree.leaf(r)
+                && !self.tree.root(r)
+                && !self.covered(r)
+            {
+                stack.push(r);
+                deeper = true;
+            }
             for rule in &self.rules {
                 if rule.propose.regions() && self.tree.regions_at(t).is_empty() {
                     continue;
@@ -916,5 +921,16 @@ pub(crate) fn graph_site(tree: &Tree<'_>, labels: Option<&[String]>, t: T) -> St
         (Some(r), None) => format!("{r}@n{id}"),
         (None, Some(w)) => format!("{w}@n{id}"),
         (None, None) => format!("n{id}"),
+    }
+}
+
+/// Built-in collective stage handled directly by `Cover::choose`.
+fn collective_stage(term: &Term) -> Option<&Stage> {
+    match term {
+        Term::Stage(
+            stage
+            @ (Stage::AllReduce | Stage::AllGather | Stage::ReduceScatter | Stage::GatherRows),
+        ) => Some(stage),
+        _ => None,
     }
 }

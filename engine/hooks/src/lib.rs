@@ -24,6 +24,8 @@ pub mod lanes;
 pub mod live;
 pub mod marks;
 mod place;
+#[cfg(test)]
+mod place_test;
 pub mod ple;
 #[cfg(test)]
 mod ple_test;

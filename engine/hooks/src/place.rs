@@ -217,8 +217,19 @@ fn prefer_cheaper(
 ) -> Result<Device, Error> {
     let mut ratio = 1.0f64;
     let mut compared = false;
-    for sizes in probes {
-        let base_plan = lower(g, entry, sizes, &base)?;
+    for (i, sizes) in probes.iter().enumerate() {
+        let base_plan = match lower(g, entry, sizes, &base) {
+            Ok(plan) => plan,
+            Err(err) => {
+                // Accept `cand` when it lowers all remaining probes.
+                for p in &probes[i..] {
+                    if lower(g, entry, p, &cand).is_err() {
+                        return Err(err.into());
+                    }
+                }
+                return Ok(cand);
+            }
+        };
         let Ok(cand_plan) = lower(g, entry, sizes, &cand) else {
             return Ok(base);
         };
@@ -245,6 +256,32 @@ pub fn resolve_activations(
     resolve_for(device, g, entry, &[sizes])
 }
 
+fn resolve_kept(
+    cur: Device,
+    g: &Graph,
+    entry: usize,
+    probes: &[&[(DimName, u64)]],
+) -> Result<Device, Error> {
+    let f32_kv = cur.clone().pinned(cur.pins.clone().kept(F32_FORM));
+    if g.kept.is_empty() || !cur.platform.native_bf16() {
+        return Ok(f32_kv);
+    }
+    let bf16_kv = cur.clone().pinned(cur.pins.clone().kept(BF16_FORM));
+    prefer_cheaper(f32_kv, bf16_kv, g, entry, probes)
+}
+
+fn resolve_act(
+    cur: Device,
+    g: &Graph,
+    entry: usize,
+    probes: &[&[(DimName, u64)]],
+) -> Result<Device, Error> {
+    match native_candidates(&cur) {
+        (f32_dev, Some(bf16_dev)) => prefer_cheaper(f32_dev, bf16_dev, g, entry, probes),
+        (f32_dev, None) => Ok(f32_dev),
+    }
+}
+
 /// Resolves native KV cache and activations across probe launch shapes.
 fn resolve_for(
     device: &Device,
@@ -256,20 +293,19 @@ fn resolve_for(
         return Ok(device.clone());
     }
     let mut cur = device.clone();
+    let mut deferred_kept = false;
     if cur.pins.is_native_kept() {
-        let f32_kv = cur.clone().pinned(cur.pins.clone().kept(F32_FORM));
-        cur = if g.kept.is_empty() || !cur.platform.native_bf16() {
-            f32_kv
-        } else {
-            let bf16_kv = cur.clone().pinned(cur.pins.clone().kept(BF16_FORM));
-            prefer_cheaper(f32_kv, bf16_kv, g, entry, probes)?
-        };
+        match resolve_kept(cur.clone(), g, entry, probes) {
+            Ok(next) => cur = next,
+            Err(_) if cur.pins.is_native() => deferred_kept = true,
+            Err(err) => return Err(err),
+        }
     }
     if cur.pins.is_native() {
-        cur = match native_candidates(&cur) {
-            (f32_dev, Some(bf16_dev)) => prefer_cheaper(f32_dev, bf16_dev, g, entry, probes)?,
-            (f32_dev, None) => f32_dev,
-        };
+        cur = resolve_act(cur, g, entry, probes)?;
+    }
+    if deferred_kept {
+        cur = resolve_kept(cur, g, entry, probes)?;
     }
     Ok(cur)
 }
