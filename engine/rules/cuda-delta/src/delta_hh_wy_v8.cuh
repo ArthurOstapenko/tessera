@@ -4,7 +4,7 @@
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ >= 800)
 
 namespace {
 
@@ -83,9 +83,13 @@ TESSERA_FN u32 hh_make_k_step(u32 tid, u32 hh) {
 
 // Transpose rounded planes from V pairs to row pairs.
 TESSERA_FN u32 hh_transpose(u32 x) {
+#if __CUDA_ARCH__ == 700
+    return hh70::transpose(x);
+#else
     u32 y;
     asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
     return y;
+#endif
 }
 
 template <u32 STRIDE>
@@ -244,6 +248,9 @@ TESSERA_FN u32 hh_rhs_col(u32 r, u32 vc) {
 TESSERA_FN void hh_tf32_step(
     float acc[4], float abs_acc[4],
     float fa0, float fa1, float fa2, float fa3, float fb0, float fb1) {
+#if __CUDA_ARCH__ == 700
+    hh70::tf32_step(acc, abs_acc, fa0, fa1, fa2, fa3, fb0, fb1);
+#else
     u32 ah[4], al[4], bh[2], bl[2];
     ah[0] = hh_to_tf32(fa0); float ar0 = fa0 - __uint_as_float(ah[0]); al[0] = hh_to_tf32(ar0);
     ah[1] = hh_to_tf32(fa1); float ar1 = fa1 - __uint_as_float(ah[1]); al[1] = hh_to_tf32(ar1);
@@ -268,6 +275,7 @@ TESSERA_FN void hh_tf32_step(
     bl[1] = hh_to_tf32(br1 - __uint_as_float(bl[1]));
     hh_mma_tf32(acc, ah, bl);
     hh_mma_tf32(acc, al, bh);
+#endif
 }
 
 template <u32 VTILE>
@@ -338,6 +346,9 @@ TESSERA_FN bool hh_solve_cq_u_tf32(
 template <bool CLAMP_A24>
 TESSERA_FN void hh_gemm_k128_v8(
     float acc[4], u32 a_base, u32 s_hi_base, u32 s_lo_base, u32 s_rem_base, u32 mb, u32 lane) {
+#if __CUDA_ARCH__ == 700
+    hh70::gemm_v8<CLAMP_A24>(acc, a_base, s_hi_base, s_lo_base, s_rem_base, mb, lane);
+#else
     u32 ar = CLAMP_A24
         ? ((mb == 16u) ? (16u + (lane & 7u)) : (lane & 15u))
         : (mb + (lane & 15u));
@@ -360,11 +371,15 @@ TESSERA_FN void hh_gemm_k128_v8(
         hh_ldm2(fb, rb_rem + b_off);
         hh_mma(acc, fa, fb);
     }
+#endif
 }
 
 TESSERA_FN void hh_state_upd_v8(
     float s_reg[HH_V8_NT][4], u32 a_k, u32 a_ud_hi, u32 a_ud_lo, u32 a_ud_rem,
     u32 warp, u32 lane, u32 k_steps) {
+#if __CUDA_ARCH__ == 700
+    hh70::state_upd<HH_V8_NT>(s_reg, a_k, a_ud_hi, a_ud_lo, a_ud_rem, warp, lane, k_steps);
+#else
     u32 u_loc = ((lane >> 4u) << 3u) | (lane & 7u);
     u32 k_c4 = (warp << 1u) | ((lane >> 3u) & 1u);
     u32 k_base = a_k + (u_loc << 8u) + ((k_c4 ^ (u_loc & 7u)) << 4u);
@@ -384,6 +399,7 @@ TESSERA_FN void hh_state_upd_v8(
         hh_ldm2(ub, rb_rem + b_off);
         hh_mma(s_reg[0], ka, ub);
     }
+#endif
 }
 
 }  // namespace
@@ -444,9 +460,13 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda
     hh_zero_s<HH_V8_NT>(s_reg);
     u32 prev_row = 0xFFFFFFFFu;
     // Flags: stage, qk_ready, s_ready, s_bad, loaded, async, pack_s, prefetch.
+#if __CUDA_ARCH__ >= 800
     u32 fl = (((store & 6u) == 6u)
               && ((reinterpret_cast<u64>(k) & 15ull) == 0ull)
               && ((reinterpret_cast<u64>(q) & 15ull) == 0ull)) ? 32u : 0u;
+#else
+    u32 fl = 0u;
+#endif
 
     if (descs[cid].dup_r == 0xFFFFFFFFu && descs[cid].cnt > 0u && descs[cid].action == 1u) {
         u32 t0 = threadIdx.x;

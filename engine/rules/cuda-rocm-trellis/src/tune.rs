@@ -18,16 +18,16 @@ macro_rules! dtr_knobs {
     (@ret) => { usize };
     (@ret unset) => { Option<usize> };
     ($($name:ident $(= $default:expr)?, knob $range:expr $(, $unset:ident)?;)*
-     $(@chip $($cname:ident = $cval:expr, chip $chip:literal;)*)?) => {
+     $(@chip $($cname:ident = $cval:expr $(, rows $crows:expr)?, chip $chip:literal;)*)?) => {
         tessera_lower::knob_table! {
             kernel "trellis_mma" as MmaTune;
             $($name $(= $default)?, knob $range $(, $unset)?;)*
-            $($($cname = $cval, chip $chip;)*)?
+            $($($cname = $cval $(, rows $crows)?, chip $chip;)*)?
         }
         tessera_lower::knob_table! {
             kernel "trellis_turned" as TurnedTune;
             $($name $(= $default)?, knob $range $(, $unset)?;)*
-            $($($cname = $cval, chip $chip;)*)?
+            $($($cname = $cval $(, rows $crows)?, chip $chip;)*)?
         }
         impl<'a> DtrTune<'a> {
             $(pub fn $name(self) -> dtr_knobs!(@ret $($unset)?) {
@@ -89,6 +89,7 @@ dtr_knobs! {
     prefill_t128_down_groups = 64, knob 0..=1024;
     prefill_t64_down_groups = 32, knob 0..=1024;
     @chip
+    m1f_db = 1, rows 1..=8, chip "sm_70";
     prep_rms = 1, chip "sm_120";
     prefill_min_groups = 1, chip "sm_120";
     prefill_min_groups = 16, chip "sm_121";

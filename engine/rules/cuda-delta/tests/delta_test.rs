@@ -437,6 +437,7 @@ fn cuda_hh_wy_prefill() {
     );
     for src in [
         include_str!("../src/delta_hh_wy.cu"),
+        include_str!("../src/delta_hh_wy_sm70.cuh"),
         include_str!("../src/delta_hh_wy_prep.cuh"),
         include_str!("../src/delta_hh_wy_v8.cuh"),
     ] {
@@ -460,6 +461,10 @@ fn cuda_hh_wy_prefill() {
     assert_eq!(
         row_entry(&g, 256, &dev.clone().on(cuda_plat("sm_75", 64))),
         old
+    );
+    assert_eq!(
+        ents(&g, 256, &dev.clone().on(cuda_plat("sm_70", 96))),
+        vec![scan, prep, wy8]
     );
     // On sm_121, TP=1 uses v16 and TP=2 single-seq uses v8.
     let (g_tp1, g_tp2) = (
@@ -580,7 +585,7 @@ fn cuda_hh_wy_prefill() {
         return;
     };
     let d = Device::guess(&settings).with_compute(Compute::Bf16);
-    if d.platform.bf16_tile().is_none() {
+    if d.platform.bf16_tile().is_none() && d.platform.arch != "sm_70" {
         return;
     }
     let ov_pos: Vec<u32> = (0..256).map(|i| i & 1).collect();
@@ -596,9 +601,14 @@ fn cuda_hh_wy_prefill() {
         };
         let plan = |r, dev: &Device| lower(&graph, 0, &[(Rows, r)], dev).unwrap();
         let pf = plan(257, &device);
+        let want_wy = if device.platform.arch == "sm_70" {
+            wy8
+        } else {
+            wy
+        };
         assert_eq!(
             pf.steps.iter().map(step_entry).collect::<Vec<_>>(),
-            vec![scan, prep, wy]
+            vec![scan, prep, want_wy]
         );
         let mut fast = open(pf, &settings).unwrap();
         let reference = tuned(&device, &off);
@@ -896,7 +906,8 @@ fn cuda_hh_narrow_lowering() {
     chk(&g, 1, &sm90, "cuda_delta_hh_one128", 128, 4);
     chk(&g, 4, &sm90, "cuda_delta_hh_dec128", 128, 4);
     chk(&g, 32, &wide90, "cuda_delta_hh_wide128", 128, 4);
-    for dev in [&sm120, &sm121] {
+    let sm70 = sm90.clone().on(cuda_plat("sm_70", 96));
+    for dev in [&sm70, &sm120, &sm121] {
         let wide = tuned(dev, &wide);
         chk(&g, 1, dev, "cuda_delta_hh_one128_n16", 64, 16);
         chk(&g, 4, dev, "cuda_delta_hh_dec128_n16", 64, 16);

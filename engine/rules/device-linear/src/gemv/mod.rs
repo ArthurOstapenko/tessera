@@ -18,8 +18,10 @@ tessera_lower::knob_table! {
     narrow_min_k = 1024, knob 256..=131072;
     warps, knob 1..=32, unset;
     min_blocks, knob 1..=16, unset;
+    min_blocks = 4, chip "sm_70";
     min_blocks = 4, chip "sm_120";
     evict, knob 0..=1, unset;
+    narrow_max_n = 1024, chip "sm_70";
     narrow_max_n = 4096, chip "sm_120";
     narrow_max_n = u32::MAX as usize, chip "sm_121";
 }
@@ -353,6 +355,7 @@ struct FastGemv {
     x_bf16: bool,
     y_bf16: bool,
     rocm: bool,
+    sm70: bool,
     early: bool,
     form: &'static dyn Stored,
 }
@@ -378,7 +381,7 @@ fn gemv_accepts(k: &FastGemv, input: usize, form: &dyn Stored) -> bool {
 fn gemv_needs(k: &FastGemv) -> Needs {
     let smem = k.spec().smem + usize::from(k.rms_eps.is_some()) * k.warps * 4;
     Needs {
-        bf16_tile: !k.rocm,
+        bf16_tile: !k.rocm && !k.sm70,
         ..needs(
             if k.rocm { Backend::Rocm } else { Backend::Cuda },
             smem,
@@ -723,6 +726,7 @@ fn check_gemv(
         x_bf16,
         y_bf16,
         rocm,
+        sm70: !rocm && tessera_device::sm_arch(&tree.chip) == Some(70),
         early: tree.weighed(w_leaf),
         form: tree.node(w_leaf).form,
     };

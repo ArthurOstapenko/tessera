@@ -85,10 +85,35 @@ static __device__ __forceinline__ float fg_dot8_step(float acc, const mma::x_t* 
     uint4 h = fg_bf16_ld4(wr + i);
     return fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, mma::load_x4(x + i)), h.z, h.w, mma::load_x4(x + i + 4u));
 }
-static __device__ __forceinline__ float fg_dot8_bf16(const mma::x_t* x, const u16* wr, u32 k, u32 lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+static __device__ __forceinline__ void fg_dot8_pair(
+    float& a0, float& a1, const mma::x_t* x, const u16* wr, u32 i0, u32 i1) {
+    uint4 h0 = fg_bf16_ld4(wr + i0);
+    uint4 h1 = fg_bf16_ld4(wr + i1);
+    a0 = fg_dot4_bf16(fg_dot4_bf16(a0, h0.x, h0.y, mma::load_x4(x + i0)),
+                      h0.z, h0.w, mma::load_x4(x + i0 + 4u));
+    a1 = fg_dot4_bf16(fg_dot4_bf16(a1, h1.x, h1.y, mma::load_x4(x + i1)),
+                      h1.z, h1.w, mma::load_x4(x + i1 + 4u));
+}
+#endif
+template <u32 STEP>
+static __device__ __forceinline__ float fg_dot8_loop(
+    const mma::x_t* x, const u16* wr, u32 start, u32 end) {
     float acc = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    float acc1 = 0.0f;
+    u32 i = start;
+    for (; i + STEP < end; i += STEP << 1) fg_dot8_pair(acc, acc1, x, wr, i, i + STEP);
+    acc += acc1;
+    if (i < end) acc = fg_dot8_step(acc, x, wr, i);
+#else
+    for (u32 i = start; i < end; i += STEP) acc = fg_dot8_step(acc, x, wr, i);
+#endif
+    return acc;
+}
+static __device__ __forceinline__ float fg_dot8_bf16(const mma::x_t* x, const u16* wr, u32 k, u32 lane) {
     u32 full = k & ~255u;
-    for (u32 i = lane << 3; i < full; i += 256u) acc = fg_dot8_step(acc, x, wr, i);
+    float acc = fg_dot8_loop<256u>(x, wr, lane << 3, full);
     if ((k & 128u) != 0u) {
         u32 i = full + (lane << 2);
         uint2 h = matmul::ld_nc2(wr + i);
@@ -108,32 +133,46 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
     if (lane == 0u) mma::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
 }
 
-// Streaming 4-F32 narrow decode GEMV, one block per output row.
-extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void tessera_gemv_f32_narrow(
-    const mma::x_t* x, const float* w, const float* other, mma::y_t* out, u32 n, u32 k,
+// Streaming narrow decode GEMV, one block per output row.
+template <bool BF16, u32 WARPS, class W>
+static __device__ __forceinline__ void fg_gemv_narrow(
+    const mma::x_t* x, const W* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
-    TESSERA_PDL(); __shared__ float part[GEMV_F32_WARPS];
+    TESSERA_PDL(); __shared__ float part[WARPS];
 #ifdef RMS_EPS_BITS
-    __shared__ float part_ss[GEMV_F32_WARPS];
+    __shared__ float part_ss[WARPS];
 #endif
     u32 row = blockIdx.x;
     if (row >= n) return;
     u32 tid = threadIdx.x;
-    const float* wr = w + u64(row) * k;
+    const W* wr = w + u64(row) * k;
     float acc = 0.0f;
 #ifdef RMS_EPS_BITS
     float ss = 0.0f;
 #endif
-    for (u32 i = tid << 2; i < k; i += (GEMV_F32_WARPS << 7)) {
-        uint4 wv = matmul::ld_nc4(wr + i);
-        float4 xv = mma::load_x4(x + i);
+    if constexpr (!BF16) {
+        for (u32 i = tid << 2; i < k; i += (WARPS << 7)) {
+            uint4 wv = matmul::ld_nc4(wr + i);
+            float4 xv = mma::load_x4(x + i);
 #ifdef RMS_EPS_BITS
-        ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
+            ss = fg_ss4(ss, xv);
 #endif
-        acc = fmaf(__uint_as_float(wv.x), xv.x,
-                   fmaf(__uint_as_float(wv.y), xv.y,
-                        fmaf(__uint_as_float(wv.z), xv.z,
-                             fmaf(__uint_as_float(wv.w), xv.w, acc))));
+            acc = fmaf(__uint_as_float(wv.x), xv.x,
+                       fmaf(__uint_as_float(wv.y), xv.y,
+                            fmaf(__uint_as_float(wv.z), xv.z,
+                                 fmaf(__uint_as_float(wv.w), xv.w, acc))));
+        }
+    } else {
+#ifdef RMS_EPS_BITS
+        for (u32 i = tid << 3; i < k; i += (WARPS << 8)) {
+            uint4 h = fg_bf16_ld4(wr + i);
+            float4 x0 = mma::load_x4(x + i), x1 = mma::load_x4(x + i + 4u);
+            ss = fg_ss4(fg_ss4(ss, x0), x1);
+            acc = fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, x0), h.z, h.w, x1);
+        }
+#else
+        acc = fg_dot8_loop<WARPS << 8>(x, wr, tid << 3, k);
+#endif
     }
     float ws = matmul::warp_sum(acc);
     if ((tid & 31u) == 0u) part[tid >> 5] = ws;
@@ -145,61 +184,27 @@ extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void 
     if (tid == 0u) {
         float s = 0.0f;
 #pragma unroll
-        for (u32 wi = 0u; wi < GEMV_F32_WARPS; wi++) s += part[wi];
+        for (u32 wi = 0u; wi < WARPS; wi++) s += part[wi];
 #ifdef RMS_EPS_BITS
         float ss_sum = 0.0f;
 #pragma unroll
-        for (u32 wi = 0u; wi < GEMV_F32_WARPS; wi++) ss_sum += part_ss[wi];
-        float eps = __uint_as_float(u32(RMS_EPS_BITS));
-        s *= rsqrtf(ss_sum / float(k) + eps);
+        for (u32 wi = 0u; wi < WARPS; wi++) ss_sum += part_ss[wi];
+        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
 #endif
         mma::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
     }
 }
 
-// Streaming 8-BF16 narrow decode GEMV, one block per output row.
+extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void tessera_gemv_f32_narrow(
+    const mma::x_t* x, const float* w, const float* other, mma::y_t* out, u32 n, u32 k,
+    u32 mode, float a, float b) {
+    fg_gemv_narrow<false, GEMV_F32_WARPS>(x, w, other, out, n, k, mode, a, b);
+}
+
 extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) void tessera_gemv_bf16_narrow(
     const mma::x_t* x, const u16* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
-    TESSERA_PDL(); __shared__ float part[GEMV_BF16_WARPS];
-#ifdef RMS_EPS_BITS
-    __shared__ float part_ss[GEMV_BF16_WARPS];
-#endif
-    u32 row = blockIdx.x;
-    if (row >= n) return;
-    u32 tid = threadIdx.x;
-    const u16* wr = w + u64(row) * k;
-    float acc = 0.0f;
-#ifdef RMS_EPS_BITS
-    float ss = 0.0f;
-    for (u32 i = tid << 3; i < k; i += (GEMV_BF16_WARPS << 8)) {
-        uint4 h = fg_bf16_ld4(wr + i);
-        float4 x0 = mma::load_x4(x + i), x1 = mma::load_x4(x + i + 4u);
-        ss = fg_ss4(fg_ss4(ss, x0), x1);
-        acc = fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, x0), h.z, h.w, x1);
-    }
-#else
-    for (u32 i = tid << 3; i < k; i += (GEMV_BF16_WARPS << 8)) acc = fg_dot8_step(acc, x, wr, i);
-#endif
-    float ws = matmul::warp_sum(acc);
-    if ((tid & 31u) == 0u) part[tid >> 5] = ws;
-#ifdef RMS_EPS_BITS
-    float wss = matmul::warp_sum(ss);
-    if ((tid & 31u) == 0u) part_ss[tid >> 5] = wss;
-#endif
-    prim::block_sync();
-    if (tid == 0u) {
-        float s = 0.0f;
-#pragma unroll
-        for (u32 wi = 0u; wi < GEMV_BF16_WARPS; wi++) s += part[wi];
-#ifdef RMS_EPS_BITS
-        float ss_sum = 0.0f;
-#pragma unroll
-        for (u32 wi = 0u; wi < GEMV_BF16_WARPS; wi++) ss_sum += part_ss[wi];
-        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
-#endif
-        mma::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
-    }
+    fg_gemv_narrow<true, GEMV_BF16_WARPS>(x, w, other, out, n, k, mode, a, b);
 }
 // E8M0 scale byte `eb` as a float.
 static __device__ __forceinline__ float fg_e8m0(u32 eb) {
@@ -431,9 +436,12 @@ static __device__ __forceinline__ u32 fg_mxfp8p_ld1(const void* p, u64 pol) {
 #elif GEMV_MXFP8_LOAD == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                  : "=r"(v) : "l"(p), "l"(pol));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     (void)pol;
     asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+#else
+    (void)pol;
+    asm("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(p));
 #endif
     return v;
 }

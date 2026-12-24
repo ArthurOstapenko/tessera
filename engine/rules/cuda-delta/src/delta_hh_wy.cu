@@ -1,12 +1,13 @@
 // Chunkwise WY prefill for multi-Householder GDP.
 
 #include <tessera/1/core>
+#include "delta_hh_wy_sm70.cuh"
 #include "delta_hh_wy_prep.cuh"
 #include "delta_hh_wy_v8.cuh"
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ >= 800)
 
 namespace {
 
@@ -38,6 +39,9 @@ template <bool DO_Q>
 TESSERA_FN void hh_gemm_kq_s_v16(
     float pk[4], float pq[4], u32 a_k, u32 a_q, u32 a_s_hi, u32 a_s_lo, u32 a_s_rem,
     u32 mb, u32 nb, u32 lane) {
+#if __CUDA_ARCH__ == 700
+    hh70::gemm_v16<DO_Q>(pk, pq, a_k, a_q, a_s_hi, a_s_lo, a_s_rem, mb, nb, lane);
+#else
     u32 ar_k = mb + (lane & 15u), br = nb + (lane & 7u);
     u32 ak_row = a_k + (ar_k << 8u);
     u32 ar_q = (mb == 16u) ? (16u + (lane & 7u)) : (lane & 15u);
@@ -71,11 +75,15 @@ TESSERA_FN void hh_gemm_kq_s_v16(
             hh_mma(pk, ka, fb);
         }
     }
+#endif
 }
 
 TESSERA_FN void hh_state_upd_v16(
     float s_reg[HH_V16_NT][4], u32 a_k, u32 a_ud_hi, u32 a_ud_lo, u32 a_ud_rem,
     u32 warp, u32 lane, u32 k_steps) {
+#if __CUDA_ARCH__ == 700
+    hh70::state_upd<HH_V16_NT>(s_reg, a_k, a_ud_hi, a_ud_lo, a_ud_rem, warp, lane, k_steps);
+#else
     u32 u_loc = ((lane >> 4u) << 3u) | (lane & 7u);
     u32 k_c4 = (warp << 1u) | ((lane >> 3u) & 1u);
     u32 k_off = (k_c4 ^ (u_loc & 7u)) << 4u;
@@ -100,6 +108,7 @@ TESSERA_FN void hh_state_upd_v16(
         hh_mma(s_reg[0], ka, u0);
         hh_mma(s_reg[1], ka, u0 + 2u);
     }
+#endif
 }
 
 }  // namespace
@@ -142,9 +151,13 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
     if (cid == 0xFFFFFFFFu) return;
 
     u32 hh = store >> 8u;
+#if __CUDA_ARCH__ >= 800
     bool fast_async = ((store & 6u) == 6u)
         && ((reinterpret_cast<u64>(k) & 15ull) == 0ull)
         && ((reinterpret_cast<u64>(q) & 15ull) == 0ull);
+#else
+    bool fast_async = false;
+#endif
     // Optional warps 8..11 own Q and output.
     bool owns_k = warp < 8u;
     bool owns_q = WY_THREADS == 256 ? warp < 4u : !owns_k;

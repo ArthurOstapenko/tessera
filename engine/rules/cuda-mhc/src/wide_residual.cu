@@ -227,6 +227,23 @@ TESSERA_FN void wr_norm_body(
         return wr_mix_streams(streams, row_s, off, u64(dim), s_cnt, sb, rw);
     };
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if (d4 <= WR_THREADS) {
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < d4) {
+            v = eval_vec(u64(tid) << 2u, emit);
+            ss = wr_sq4(v);
+        }
+        float inv = rsqrtf(block_sum(ss, sm) / float(dim) + eps);
+        bool gb = ((mask >> (HasWrite ? 5u : 2u)) & 1u) != 0u;
+        bool ob = ((mask >> (HasWrite ? 6u : 3u)) & 1u) != 0u;
+        if (tid < d4) {
+            wr_store_norm4(out, gain, row_u, u64(tid) << 2u, v, inv, gb, ob);
+        }
+        return;
+    }
+#endif
+
     if (d4 <= WR_THREADS * WR_CACHE_SLOTS) {
         WrSlotCache<HasWrite> cache(sm_c, tid);
         wr_for_slots<!HasWrite>([&](u32 k) {

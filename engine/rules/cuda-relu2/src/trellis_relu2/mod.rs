@@ -9,7 +9,8 @@ use tessera_device::{cuda_rule, f32_only, sm_arch};
 use tessera_graph::Order;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
+    Arg, Draft, Kernel, Launch, Load, Platform, Read, Shape, Source, Step, T, Tree,
+    form::Load as Stored,
 };
 
 const MOE_RELU2: &str = include_str!("decode.cu");
@@ -491,7 +492,12 @@ fn dec_up_load(k: &Relu2DecUp, _: usize) -> Option<Load> {
 
 fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
     if k.split_n > 1 {
-        return ("r2c_dec_dn_split_k3", true, 0);
+        let entry = if k.opts.k2 == 4 {
+            "r2c_dec_dn_split_k2"
+        } else {
+            "r2c_dec_dn_split_k3"
+        };
+        return (entry, true, 0);
     }
     let names = if k.dual_ob { &DN2_NAMES } else { &DN1_NAMES };
     let k2_smem = if k.dual_ob {
@@ -721,13 +727,24 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && (m.x_rows, m.total_rows, m.down.count) == (1, 10, 512)
         && (m.up.k, m.up.n, m.uk2, m.ubook) == (768, 4096, 6, 3)
         && (m.down.n, m.dk2, m.dbook) == (768, 6, 3);
+    let sm70_units = (sm_arch(&tree.chip) == Some(70))
+        .then(|| Platform::preset("cuda", &tree.chip).map(|p| p.units))
+        .flatten();
+    let sm70_k2_split = sm70_units.is_some_and(|u| {
+        (m.dk2, m.dbook) == (4, 3) && (m.down.n / BLOCK).saturating_mul(active_slots) < u
+    });
     let mut up_split = tune.up_split_k();
-    if sm120_k3_nano_m1 && up_split == 0 {
+    if (sm120_k3_nano_m1
+        || sm70_units.is_some_and(|u| {
+            !grouped && (m.uk2, m.ubook) == (4, 3) && chunks.saturating_mul(active_slots) >= 4 * u
+        }))
+        && up_split == 0
+    {
         up_split = 1;
     }
-    let dn_split = if !grouped && !dual_ob && (m.dk2, m.dbook) == (6, 3) {
+    let dn_split = if !grouped && !dual_ob && matches!((m.dk2, m.dbook), (4 | 6, 3)) {
         let mut dn_split_log2 = tune.dn_split_n_log2();
-        if sm120_k3_nano_m1
+        if (sm120_k3_nano_m1 || sm70_k2_split)
             && tree
                 .knobs
                 .lookup_at("picked_trellis_relu2_decode", "dn_split_n_log2", &target)

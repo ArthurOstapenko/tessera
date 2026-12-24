@@ -747,11 +747,20 @@ fn propose_with<K: Kernel + 'static>(
 }
 
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
-    propose_with(tree, at, |spec| {
+    let bad = std::cell::Cell::new(None);
+    let drafts = propose_with(tree, at, |mut spec| {
         let tune = port.tune(&tree.knobs, &plan_target(tree, spec.rows));
+        let threads = tune.threads();
+        if !threads.is_multiple_of(32) {
+            bad.set(Some(threads));
+        }
+        spec.threads = threads;
         WideResidual(Ported::new(spec, port, tune))
+    })?;
+    Some(match bad.get() {
+        Some(t) => Err(format!("threads={t} (requires a multiple of 32)")),
+        None => Ok(drafts),
     })
-    .map(Ok)
 }
 
 fn check_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -772,7 +781,10 @@ kernel_file! {
     rule = "cuda_wide_residual",
     check = check,
     concrete {
-        threads: WR_THREADS = 256;
+        threads: WR_THREADS = 256, knob 32..=992;
+    }
+    entries {
+        threads = 768, rows 1..=16, chip "sm_70";
     }
 }
 

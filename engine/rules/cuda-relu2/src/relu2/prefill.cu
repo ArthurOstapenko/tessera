@@ -21,14 +21,14 @@ using namespace tessera;
 #endif
 #endif
 #ifndef R2_PF_UP_BLK
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && __CUDA_ARCH__ != 700
 #define R2_PF_UP_BLK 1
 #else
 #define R2_PF_UP_BLK 2
 #endif
 #endif
 #ifndef R2_PF_DN_BLK
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && __CUDA_ARCH__ != 700
 #define R2_PF_DN_BLK 1
 #else
 #define R2_PF_DN_BLK 2
@@ -303,6 +303,8 @@ template <u32 K2, u32 BOOK, u32 NT> static __device__ __forceinline__ void r2p_r
     }
 #elif defined(R2_PF_A8)
     a8::block<K2, NT, R2P_A8_STREAM, R2P_A8_CHUNK>(wtiles, btab, j, lane, active_ti, wm, acc);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    trellis::sm70_blk_mma_batched<K2, BOOK, NT, 8u, true>(wtiles, btab + (lane << 1u), R2_PF_TILE, j, active_ti, wm, acc);
 #else
     const u32* x_ptr = btab + (lane << 1u);
     if (active_ti <= 1u) {

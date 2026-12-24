@@ -397,6 +397,13 @@ fn dec_cuda_parity() {
         (8, true, &[(R_DU, 0)]),
     ];
     run_dec_parity(K3_HALF, 6, 16.0, &[false, true], &k3_c);
+    run_dec_parity(
+        "trellis_k2_pmul1x_f16",
+        4,
+        16.0,
+        &[true],
+        &[(1, false, &[(R_SK, 1)])],
+    );
     let dual: &[_] = &[(R_DU, 1), (R_DO, 1)];
     for (f, k2) in [
         ("trellis_k2_mul1_f16", 4),

@@ -50,6 +50,7 @@ tessera_lower::knob_table! {
     // First-row reduction needs 1, 2 or 4 warps.
     cdh_threads = 128, knob 32..=128;
     cdh_n16_threads = 64, knob 32..=64;
+    dec_narrow = 1, chip "sm_70";
     dec_narrow = 1, chip "sm_120";
     dec_narrow = 1, chip "sm_121";
 }
@@ -227,6 +228,7 @@ struct CudaDeltaHh {
 
 const WY_KERNEL: &str = include_str!("delta_hh_wy.cu");
 const WY_LOCAL: &[(&str, &str)] = &[
+    ("delta_hh_wy_sm70.cuh", include_str!("delta_hh_wy_sm70.cuh")),
     ("delta_hh_wy_prep.cuh", include_str!("delta_hh_wy_prep.cuh")),
     ("delta_hh_wy_v8.cuh", include_str!("delta_hh_wy_v8.cuh")),
 ];
@@ -269,9 +271,10 @@ fn wy_src(groups: usize, threads: usize, entry: &'static str) -> Source {
     )
 }
 
-fn wy_needs(smem: usize, threads: usize) -> Needs {
+fn wy_needs(smem: usize, threads: usize, sm70: bool) -> Needs {
     Needs {
-        bf16_tile: true,
+        bf16_tile: !sm70,
+        fp16_tile: sm70,
         ..needs(Backend::Cuda, smem, threads)
     }
 }
@@ -306,7 +309,7 @@ fn wy_rec_work(k: &CudaDeltaHhWyRec) -> f64 {
     guess = GUESS * 0.05,
     accepts = wy_scan_accepts,
     emits = wy_f32_emits,
-    needs = wy_needs(WY_SCAN_SMEM, WY_BASE_THREADS),
+    needs = wy_needs(WY_SCAN_SMEM, WY_BASE_THREADS, self.sm70),
     order = Order::PerConfig,
     source = wy_src(self.groups, WY_BASE_THREADS, "cuda_delta_hh_wy_scan_v2"),
     launches = wy_scan_launches,
@@ -319,6 +322,7 @@ struct CudaDeltaHhWyScan {
     max_toks: usize,
     max_chunks: usize,
     groups: usize,
+    sm70: bool,
 }
 
 fn wy_scan_accepts(_: &CudaDeltaHhWyScan, input: usize, form: &dyn Stored) -> bool {
@@ -378,7 +382,7 @@ fn wy_scan_launches(k: &CudaDeltaHhWyScan, step: &Step) -> Vec<Launch> {
     guess = GUESS * 0.1,
     accepts = wy_prep_accepts,
     emits = wy_f32_emits,
-    needs = wy_needs(WY_PREP_SMEM, self.threads),
+    needs = wy_needs(WY_PREP_SMEM, self.threads, self.sm70),
     order = Order::PerConfig,
     source = wy_src(self.groups, self.threads, if self.threads == WY_SPLIT_THREADS { "cuda_delta_hh_wy_prep_t384" } else { "cuda_delta_hh_wy_prep" }),
     launches = wy_prep_launches,
@@ -404,6 +408,7 @@ struct CudaDeltaHhWyPrep {
     groups: usize,
     threads: usize,
     io_flags: u8,
+    sm70: bool,
 }
 
 fn wy_prep_accepts(k: &CudaDeltaHhWyPrep, input: usize, form: &dyn Stored) -> bool {
@@ -489,7 +494,7 @@ fn wy_prep_launches(k: &CudaDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
     guess = GUESS * 0.1,
     accepts = wy_rec_accepts,
     emits = wy_rec_emits,
-    needs = wy_needs(if self.v_tile == 8 { WY_REC_SMEM_V8 } else { WY_REC_SMEM_V16 }, self.threads),
+    needs = wy_needs(if self.v_tile == 8 { WY_REC_SMEM_V8 } else { WY_REC_SMEM_V16 }, self.threads, self.sm70),
     order = Order::PerConfig,
     source = wy_src(self.groups, self.threads, wy_rec_entry(self)),
     launches = wy_rec_launches,
@@ -503,6 +508,7 @@ struct CudaDeltaHhWyRec {
     groups: usize,
     threads: usize,
     io_flags: u8,
+    sm70: bool,
 }
 
 fn wy_rec_entry(k: &CudaDeltaHhWyRec) -> &'static str {
@@ -623,6 +629,13 @@ fn wy_rec_launches(k: &CudaDeltaHhWyRec, step: &Step) -> Vec<Launch> {
 }
 
 fn wy_auto_v8(site: &sites::Delta, chip: &str) -> bool {
+    if chip == "sm_70" {
+        let tiles = site.width.div_ceil(16);
+        return site.width.div_ceil(8) > tiles
+            && Platform::preset("cuda", chip).is_some_and(|p| {
+                site.seqs.saturating_mul(site.heads).saturating_mul(tiles) < p.units
+            });
+    }
     if site.seqs != 1 {
         return false;
     }
@@ -705,11 +718,13 @@ fn wy_drafts(
         .checked_mul(site.heads)?
         .checked_mul(WY_PREP_WORDS)?;
     let _ = prep_words.checked_mul(4)?;
+    let sm70 = tessera_device::sm_arch(chip) == Some(70);
     let scan = CudaDeltaHhWyScan {
         site,
         max_toks,
         max_chunks,
         groups,
+        sm70,
     };
     let prep = CudaDeltaHhWyPrep {
         site,
@@ -717,6 +732,7 @@ fn wy_drafts(
         groups,
         threads,
         io_flags,
+        sm70,
     };
     let rec = CudaDeltaHhWyRec {
         site,
@@ -724,6 +740,7 @@ fn wy_drafts(
         groups,
         threads,
         io_flags,
+        sm70,
     };
     let d0 = Draft::new(scan, vec![reads[5], reads[6]], scan_words);
     let d1 = Draft::new(
@@ -889,7 +906,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
             && site.householder <= 16
             && site.heads.is_multiple_of(site.kv_heads)
             && tree.compute_at(at) == Compute::Bf16
-            && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
+            && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v == 70 || v >= 80)
             && let Some(drafts) = wy_drafts(site, io_flags, reads.clone(), wy, &tree.chip)
         {
             return Some(Ok(drafts));

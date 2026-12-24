@@ -4,7 +4,7 @@
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ >= 800)
 
 #ifndef WY_THREADS
 #define WY_THREADS 256
@@ -151,12 +151,19 @@ TESSERA_FN u32 hh_sw64(u32 r, u32 cu) { return cu ^ ((r & 7u) << 2u); }
 TESSERA_FN u32 hh_sw64_f(u32 r, u32 c) { return c ^ r; }
 
 TESSERA_FN u32 hh_pack_bf16(float a, float b) {
+#if __CUDA_ARCH__ == 700
+    return hh70::pack2(a, b);
+#else
     u32 r;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
     return r;
+#endif
 }
 
 TESSERA_FN void hh_pack_hilo3(float a, float b, u32& hi, u32& lo, u32& rem) {
+#if __CUDA_ARCH__ == 700
+    hh70::pack_hilo3(a, b, hi, lo, rem);
+#else
     hi = hh_pack_bf16(a, b);
     float ra = a - prim::from_bf16(u16(hi));
     float rb = b - prim::from_bf16(u16(hi >> 16u));
@@ -164,6 +171,7 @@ TESSERA_FN void hh_pack_hilo3(float a, float b, u32& hi, u32& lo, u32& rem) {
     rem = hh_pack_bf16(
         ra - prim::from_bf16(u16(lo)),
         rb - prim::from_bf16(u16(lo >> 16u)));
+#endif
 }
 
 TESSERA_FN bool hh_bf16x2_bad(u32 w, u32 lim) {
@@ -208,6 +216,7 @@ TESSERA_FN u32 hh_smem_addr(const void* ptr) {
 }
 
 TESSERA_FN void hh_cp_async_16(void* smem_dst, const void* gmem_src, bool pred) {
+#if __CUDA_ARCH__ >= 800
     if (pred) {
         u32 dst = hh_smem_addr(smem_dst);
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
@@ -215,17 +224,26 @@ TESSERA_FN void hh_cp_async_16(void* smem_dst, const void* gmem_src, bool pred) 
     } else {
         *reinterpret_cast<uint4*>(smem_dst) = make_uint4(0u, 0u, 0u, 0u);
     }
+#else
+    *reinterpret_cast<uint4*>(smem_dst) =
+        pred ? *reinterpret_cast<const uint4*>(gmem_src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 
 TESSERA_FN void hh_cp_async_commit() {
+#if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
 
 template <int N>
 TESSERA_FN void hh_cp_async_wait() {
+#if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
 }
 
+#if __CUDA_ARCH__ >= 800
 TESSERA_FN void hh_ldm4(u32 (&r)[4], u32 addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
@@ -260,6 +278,7 @@ TESSERA_FN void hh_mma_tf32(float d[4], const u32 a[4], const u32 b[2]) {
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+#endif
 
 TESSERA_FN float hh_reduce_g(float x) {
     x += __shfl_xor_sync(0xFFFFFFFFu, x, 4);
@@ -553,6 +572,9 @@ TESSERA_FN bool prep_finish_qk_bufs(
 template <bool DUAL, bool CLAMP_Q = false>
 TESSERA_FN void hh_gemm_ab_k128(
     float c0[2][4], float c1[2][4], u32 a0, u32 a1, u32 b_base, u32 mb0, u32 mb1, u32 nb) {
+#if __CUDA_ARCH__ == 700
+    hh70::gemm_ab<DUAL, CLAMP_Q>(c0, c1, a0, a1, b_base, mb0, mb1, nb);
+#else
     u32 lane = threadIdx.x & 31u;
     u32 ar0 = CLAMP_Q ? ((mb0 == 16u) ? (16u + (lane & 7u)) : (lane & 15u)) : (mb0 + (lane & 15u));
     u32 ar1 = mb1 + (lane & 15u);
@@ -575,6 +597,7 @@ TESSERA_FN void hh_gemm_ab_k128(
             hh_mma(c1[1], qa, kb + 2u);
         }
     }
+#endif
 }
 
 template <u32 B, u32 V>
@@ -869,8 +892,12 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
     u32 io = (store >> 1u) & 63u, hh = store >> 8u;
     bool bf_q = (io & 1u) != 0u, bf_k = (io & 2u) != 0u;
     bool bf_d = (io & 8u) != 0u, bf_b = (io & 16u) != 0u;
+#if __CUDA_ARCH__ >= 800
     bool k_u4 = bf_k && ((reinterpret_cast<u64>(k) & 15ull) == 0ull);
     bool q_u4 = bf_q && ((reinterpret_cast<u64>(q) & 15ull) == 0ull);
+#else
+    bool k_u4 = false, q_u4 = false;
+#endif
     u32 kh, gqa_grp, tmp;
     hh_divmod_small(heads, kv_heads, gqa_grp, tmp);
     hh_divmod_small(head, gqa_grp, kh, tmp);
