@@ -199,13 +199,17 @@ fn drain_on_apply(tuner: &Tuner) {
     let sink: Sink = Box::new(|_| true);
     queue.send(Job::new(Request::default(), sink)).unwrap();
     // The running answer finishes. The queued one waits.
-    let asked = drive_tuned(&mut batch, &mut feed, Some(tuner)).unwrap();
+    let asked = drive_tuned(&mut batch, &mut feed, Some(tuner), None).unwrap();
     let warps = asked.unwrap().recipe.shape.get("attn_res", "warps");
     assert_eq!(warps, Some(4));
     assert_eq!((batch.steps, batch.submitted), (3, 1));
     assert_eq!(feed.ready(false).len(), 1);
     drop(queue);
-    assert!(drive_tuned(&mut batch, &mut feed, None).unwrap().is_none());
+    assert!(
+        drive_tuned(&mut batch, &mut feed, None, None)
+            .unwrap()
+            .is_none()
+    );
 }
 fn check_spec(immediate: bool) {
     spec_load(&[], None, |load, engine, at, slot| {

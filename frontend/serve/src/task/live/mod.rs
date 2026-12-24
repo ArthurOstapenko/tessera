@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod live_test;
 
-use super::{Beside, Flag, Load, generate, transcribe};
+use super::{Beside, Flag, Load, draft, generate, mtp, transcribe};
 use crate::start::Options;
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
@@ -30,6 +30,9 @@ const SPEECH: &[&str] = &[
     "--codec-path",
 ];
 
+/// The flags that only mean something with `--draft` or `--mtp`.
+const SPEC: &[&str] = &["--draft-quant", "--spec-adaptive", "--spec-len"];
+
 const FLAGS: &[Flag] = &[
     Flag::text("--asr", "<path-or-hf-id>"),
     Flag::text("--asr-manifest", "<name>"),
@@ -54,6 +57,26 @@ super::serve_entry!("live" {
     open,
 });
 
+super::serve_entry!("live" given ["--draft"] {
+    flags: &[
+        Flag::text("--draft", "<path>"),
+        mtp::DRAFT_QUANT,
+        draft::ADAPTIVE,
+        draft::SPEC_LEN,
+    ],
+    open: open_draft,
+});
+
+super::serve_entry!("live" given ["--mtp"] {
+    flags: &[mtp::MTP, draft::ADAPTIVE, draft::SPEC_LEN],
+    open: open_mtp,
+});
+
+super::serve_entry!("live" given ["--draft", "--mtp"] {
+    flags: &[],
+    open: open_dual,
+});
+
 /// Refuses `--also`: a live task keeps every model resident.
 pub(crate) fn unshared(options: &Options) -> Result<(), String> {
     let live = std::iter::once(options)
@@ -70,18 +93,29 @@ pub(super) fn refuse(o: &Options) -> Result<(), String> {
     if !o.ranks.alone() {
         return Err("--task live cannot run over ranks".into());
     }
-    let owned = |flag: &str| FLAGS.iter().any(|f| f.name == flag);
+    let flags = super::flags_of("live");
+    let owned = |flag: &str| flags.iter().any(|f| f.name == flag);
     if let Some(flag) = o.given.keys().find(|flag| !owned(flag)) {
         return Err(format!("{flag} does not apply to --task live"));
     }
     if !o.given.contains_key("--asr") {
         return Err("--task live needs --asr".into());
     }
-    let speech = SPEECH.iter().find(|flag| o.given.contains_key(**flag));
-    match speech {
-        Some(flag) if !o.given.contains_key("--tts") => Err(format!("{flag} needs --tts")),
-        _ => Ok(()),
+    if let Some(flag) = SPEECH.iter().find(|flag| o.given.contains_key(**flag))
+        && !o.given.contains_key("--tts")
+    {
+        return Err(format!("{flag} needs --tts"));
     }
+    let has_spec = o.given.contains_key("--draft") || o.given.contains_key("--mtp");
+    if let Some(flag) = SPEC.iter().find(|flag| o.given.contains_key(**flag))
+        && !has_spec
+    {
+        return Err(format!("{flag} needs --draft or --mtp"));
+    }
+    if mtp::prefix_marks(o) > 0 && o.given.contains_key("--draft") {
+        return Err("--prefix-marks only combines with native --mtp, not --draft".into());
+    }
+    Ok(())
 }
 
 /// A local path, or `hf:<owner>/<name>[@<rev>]` fetched to the cache.
@@ -118,8 +152,15 @@ fn companion(
         .map_err(|e| format!("fetch {flag} {spec}: {e}"))
 }
 
-/// Loads ASR and speech first, then the text model.
-fn open(load: &Load, settings: Settings) -> Result<(), String> {
+fn draft_dir(load: &Load) -> Result<PathBuf, String> {
+    if load.given("--draft") == Some("auto") {
+        return Ok(load.options.model.clone());
+    }
+    Ok(companion(load.options, "--draft", None, false)?.expect("--draft is given"))
+}
+
+/// Loads resident ASR, VAD, and optional TTS companions.
+fn open_companions(load: &Load, settings: &Settings) -> Result<(), String> {
     let o = load.options;
     refuse(o)?;
     let manifest = load.given("--asr-manifest");
@@ -134,7 +175,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let none = Overrides::default();
     let frames = transcribe::FRAMES;
-    let opened = tessera_realtime::open(&dir, extras, &none, &settings, &o.progress, frames)?;
+    let opened = tessera_realtime::open(&dir, extras, &none, settings, &o.progress, frames)?;
     let manifest = load.given("--tts-manifest");
     let speech = match companion(o, "--tts", manifest, false)? {
         Some(dir) => {
@@ -151,7 +192,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 strides,
                 slots,
                 context,
-                &settings,
+                settings,
             )?;
             if let Some(gates) = &load.priority {
                 let input = gates.input.clone();
@@ -167,5 +208,28 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         asr: Some(opened.asr),
         speech,
     };
+    Ok(())
+}
+
+/// Loads ASR and speech first, then the text model.
+fn open(load: &Load, settings: Settings) -> Result<(), String> {
+    open_companions(load, &settings)?;
     generate::open(load, settings)
+}
+
+fn open_draft(load: &Load, settings: Settings) -> Result<(), String> {
+    open_companions(load, &settings)?;
+    let dir = draft_dir(load)?;
+    draft::open_dflash(load, settings, &dir, None)
+}
+
+fn open_mtp(load: &Load, settings: Settings) -> Result<(), String> {
+    open_companions(load, &settings)?;
+    mtp::open(load, settings)
+}
+
+fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
+    open_companions(load, &settings)?;
+    let dir = draft_dir(load)?;
+    mtp::open_dual_at(load, settings, &dir)
 }

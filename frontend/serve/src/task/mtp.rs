@@ -36,14 +36,17 @@ pub(super) const DRAFT_QUANT: Flag = Flag {
     repeat: false,
 };
 
+/// Native MTP or built-in drafter depth (`--mtp <k|auto>`).
+pub(super) const MTP: Flag = Flag {
+    name: "--mtp",
+    value: "<k|auto>",
+    check: |v| v == "auto" || v.parse::<usize>().is_ok_and(|depth| depth > 0),
+    repeat: false,
+};
+
 super::serve_entry!("generate" given ["--mtp"] {
     flags: &[
-        Flag {
-            name: "--mtp",
-            value: "<k|auto>",
-            check: |v| v == "auto" || v.parse::<usize>().is_ok_and(|depth| depth > 0),
-            repeat: false,
-        },
+        MTP,
         ADAPTIVE,
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
@@ -244,8 +247,8 @@ impl_spec_run!(DflySpeculate<'_>, MtpSpeculate<'_>, DualSpeculate<'_>);
 impl_spec_batch!(BatchMtp<'_>, BatchDfly<'_>);
 
 fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), String> {
-    let o = load.options;
-    let b = begin(load, &settings, (o.slots > 1, false))?;
+    let (o, batched) = (load.options, load.options.slots > 1 || load.options.live());
+    let b = begin(load, &settings, (batched, false))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
@@ -306,12 +309,12 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         (target, &recipe),
         None,
         s,
-        (false, None),
+        (batched, None),
     )?;
     let adp = auto_batch_adaptive(slots, load.on("--spec-len"), engine.moe_shape());
     let sl = spec_len(load, dk, CostModel::mtp(), false, adp);
     let err = |e: tessera_engine::Error| e.to_string();
-    if slots > 1 {
+    if batched {
         let mut batch = BatchDfly::new(&mut engine, &mut drafter)
             .map_err(err)?
             .with_spec_len(sl)
@@ -432,7 +435,7 @@ fn serve_mtp(
 ) -> Result<(), String> {
     let (o, batched) = (
         load.options,
-        load.options.slots > 1 || prefix_marks(load.options) > 0,
+        load.options.slots > 1 || prefix_marks(load.options) > 0 || load.options.live(),
     );
     let cap = if batched {
         load.count("--spec-len", depth).min(depth)
@@ -466,7 +469,7 @@ fn serve_mtp(
         let asked = match batched {
             true => {
                 let mut b = mtp_batch(load, &mut engine, &mut drafter, cap, &sl)?;
-                drive_tuned(&mut b, &mut jobs, tuner.as_deref())?
+                drive_tuned(&mut b, &mut jobs, tuner.as_deref(), load.priority.as_ref())?
             }
             false => {
                 let mut s = mtp_solo(o, &mut engine, &mut drafter, depth, &sl)?;
@@ -736,7 +739,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_mtp)?;
     let (batched, tuned) = (
-        slots > 1 || prefix_marks(o) > 0,
+        slots > 1 || prefix_marks(o) > 0 || o.live(),
         load.on("--tune") && !o.ranks.follows(),
     );
     let graph = tuned.then(|| target.graph.clone());
@@ -792,9 +795,18 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
 }
 
 fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
+    let draft_dir = super::draft::draft_path(load.given("--draft"), &load.options.model);
+    open_dual_at(load, settings, draft_dir)
+}
+
+pub(super) fn open_dual_at(
+    load: &Load,
+    settings: Settings,
+    draft_dir: &std::path::Path,
+) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
-    let draft_dir = super::draft::draft_path(load.given("--draft"), &o.model);
-    let b = begin(load, &settings, (o.slots > 1, false))?;
+    let batched = o.slots > 1 || o.live();
+    let b = begin(load, &settings, (batched, false))?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);
@@ -863,7 +875,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_mtp)?;
-    let batched = o.slots > 1;
+    let batched = o.slots > 1 || o.live();
     let (served, _) = serving(
         load,
         b.mode,

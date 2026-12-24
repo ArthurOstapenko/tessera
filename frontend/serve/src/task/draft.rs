@@ -474,6 +474,20 @@ pub(crate) trait SpecBatch {
     fn settle(&mut self) -> Result<(), tessera_engine::Error>;
     fn step(&mut self) -> Result<bool, tessera_engine::Error>;
     fn follow(&mut self) -> Result<(), tessera_engine::Error>;
+    fn as_live(&mut self) -> Option<&mut dyn tessera_engine::LiveBatch> {
+        None
+    }
+}
+
+struct SpecSink<'a, B>(&'a mut B);
+
+impl<B: SpecBatch> super::priority::LiveSink for SpecSink<'_, B> {
+    fn submit_job(&mut self, request: Request, sink: Sink) {
+        self.0.submit(request, sink);
+    }
+    fn as_live(&mut self) -> Option<&mut dyn tessera_engine::LiveBatch> {
+        self.0.as_live()
+    }
 }
 
 macro_rules! impl_spec_batch {
@@ -484,6 +498,7 @@ macro_rules! impl_spec_batch {
             fn settle(&mut self) -> Result<(), tessera_engine::Error> { self.settle() }
             fn step(&mut self) -> Result<bool, tessera_engine::Error> { self.step() }
             fn follow(&mut self) -> Result<(), tessera_engine::Error> { self.follow() }
+            fn as_live(&mut self) -> Option<&mut dyn tessera_engine::LiveBatch> { Some(self) }
         }
     )+};
 }
@@ -502,9 +517,10 @@ pub(crate) fn drive_batch(
         return batch.follow().map_err(|e| e.to_string());
     }
     let tuner = served.tuner();
+    let gates = load.priority.as_ref();
     Tuner::track(
         tuner.as_deref(),
-        drive_tuned(batch, &mut served.queue(load), None).map(drop),
+        drive_tuned(batch, &mut served.queue(load), None, gates).map(drop),
     )
 }
 
@@ -514,6 +530,7 @@ pub(crate) fn drive_tuned(
     batch: &mut impl SpecBatch,
     jobs: &mut Feed<Job>,
     tuner: Option<&Tuner>,
+    gates: Option<&super::priority::Gates>,
 ) -> Result<Option<Asked>, String> {
     let mut step = || -> Result<Option<Asked>, String> {
         loop {
@@ -531,13 +548,16 @@ pub(crate) fn drive_tuned(
                 if !started.is_empty() {
                     batch.settle().map_err(|e| e.to_string())?;
                 }
-                for job in started {
-                    let (request, sink) = job.into_parts();
-                    batch.submit(request, sink);
-                }
+                super::priority::drain_jobs(&mut SpecSink(batch), started, gates);
                 if woke && !batch.busy() && tuner.is_some_and(Tuner::asked) {
                     continue;
                 }
+            }
+            if batch.busy()
+                && let Some(gates) = gates
+            {
+                gates.output.yield_to();
+                gates.input.yield_to();
             }
             batch.step().map_err(|e| e.to_string())?;
         }
@@ -545,24 +565,7 @@ pub(crate) fn drive_tuned(
     Tuner::track(tuner, step())
 }
 
-/// Enables adaptive levels, confidence priors, and zero-draft fallback.
-pub(super) fn fine_conf(sl: SpecLen) -> SpecLen {
-    if !sl.is_adaptive() {
-        return sl;
-    }
-    sl.with_fine_levels().with_conf_prior().with_allow_zero()
-}
-
-/// Resolves `--draft`, mapping `"auto"` to the model directory.
-pub(super) fn draft_path<'a>(
-    given: Option<&'a str>,
-    model: &'a std::path::Path,
-) -> &'a std::path::Path {
-    match given {
-        Some("auto") => model,
-        other => std::path::Path::new(other.unwrap_or_default()),
-    }
-}
+pub(super) use super::{draft_path, fine_conf};
 
 /// Loads a target and DFlash drafter, then answers requests.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
@@ -621,10 +624,10 @@ pub(super) fn open_dflash(
         } else {
             1
         };
+        let batched = o.slots > 1 || o.live();
         let (blk, max_k) = (
             bundle.block,
-            d.max_draft_k(o.slots > 1)
-                .max((d.draft_k() * chain).min(15)),
+            d.max_draft_k(batched).max((d.draft_k() * chain).min(15)),
         );
         let kept = tuned_solo.then_some(bundle);
         (d, d_recipe, kept, target, blk, max_k, spec_defaults)
@@ -661,7 +664,7 @@ pub(super) fn open_dflash(
     let max_rows = warm_spec_cap(o, &engine, max_k, own).max(tree_budget.min(own));
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
-    let (batched, s) = (o.slots > 1, &settings);
+    let (batched, s) = (o.slots > 1 || o.live(), &settings);
     let tuned = load.on("--tune") && !o.ranks.follows();
     let draft_init = tuned.then(|| (Probe::for_draft(drafter.probe_parts()), &draft_recipe));
     let (served, tuner) = serving(
@@ -719,7 +722,7 @@ fn serve_dflash(
     (mut current, mut draft_recipe, draft_kept): DFlashKeep,
     (sl, reuse, caps, reserved): (SpecLen, bool, (usize, usize), DraftAllowance),
 ) -> Result<(), String> {
-    let (o, batched) = (load.options, load.options.slots > 1);
+    let (o, batched) = (load.options, load.options.slots > 1 || load.options.live());
     let modes = (batched && sl.is_adaptive()).then(|| super::mtp::mode_tokens(&served.generate));
     if o.ranks.follows() {
         load.ready();
@@ -745,7 +748,7 @@ fn serve_dflash(
             drain_live(
                 &mut b,
                 (tuner, &mut current),
-                |b| drive_tuned(b, &mut jobs, tuner),
+                |b| drive_tuned(b, &mut jobs, tuner, load.priority.as_ref()),
                 apply,
             )?
         } else {

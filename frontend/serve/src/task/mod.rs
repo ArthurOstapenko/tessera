@@ -891,3 +891,22 @@ pub(super) fn rebudget_pair<E, D, K>(
         err,
     })
 }
+
+/// Enables adaptive levels, confidence priors, and zero-draft fallback.
+pub(super) fn fine_conf(sl: tessera_engine::SpecLen) -> tessera_engine::SpecLen {
+    if !sl.is_adaptive() {
+        return sl;
+    }
+    sl.with_fine_levels().with_conf_prior().with_allow_zero()
+}
+
+/// Resolves `--draft`, mapping `"auto"` to the model directory.
+pub(super) fn draft_path<'a>(
+    given: Option<&'a str>,
+    model: &'a std::path::Path,
+) -> &'a std::path::Path {
+    match given {
+        Some("auto") => model,
+        other => std::path::Path::new(other.unwrap_or_default()),
+    }
+}

@@ -492,7 +492,7 @@ pub(super) fn seated(
     tune: Option<Arc<dyn Tune>>,
     recall: Option<Arc<dyn Recall>>,
 ) -> Feed<Job> {
-    let live = serves_live(load.options) && matches!(waker, Waker::Seat(_));
+    let live = serves_live(load.options);
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
     let (sent, feed) = match waker {
