@@ -1,4 +1,6 @@
-# Kindling AI's Tessera
+# Tessera: Ultra-Fast Inference for NVIDIA, AMD, Apple and More
+
+Brought to you by [Kindling AI](https://kindlingai.dev).
 
 Tessera is an incredibly fast engine that runs every kind of AI model on every kind of hardware.
 
