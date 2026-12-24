@@ -187,6 +187,18 @@ fn book_entries() {
     let wg2_m1 = pf_pick_for(0, &[(8, 5); 3], true, true, 128, false);
     assert_eq!(wg2_m1.entry, "pf_fc1_k4_mul1f_s8");
     assert!(wg2_m1.smem < wg2_fp8.smem);
+    // Wide INT8 formats stage weights in registers (zero wtiles SMEM).
+    for (k2, book) in [(9u32, 3u32), (10, 5), (12, 5)] {
+        for bm in [64usize, 128] {
+            for slot in 0..PF_SLOTS.len() {
+                let s8 = pf_pick_for(slot, &[(k2, book); 3], true, true, bm, false);
+                let k4_s8 = pf_pick_for(slot, &[(8, book); 3], true, true, bm, false);
+                let fp8 = pf_pick_for(slot, &[(k2, book); 3], true, false, bm, false);
+                assert_eq!(s8.smem, k4_s8.smem, "k2={k2} bm={bm} slot={slot}");
+                assert!(s8.smem < fp8.smem, "k2={k2} bm={bm} slot={slot}");
+            }
+        }
+    }
     for (codes, want) in [
         (&[(12, 5), (10, 5)][..], "dec_fc1_k6_gen_v3"),
         (&[(10, 5), (8, 3)], "dec_fc1_k5_gen_v3"),

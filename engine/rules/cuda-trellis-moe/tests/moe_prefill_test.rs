@@ -362,30 +362,27 @@ fn pf_cuda_parity() {
     ));
     let (got_cl, want_cl) = run(clamp, "trellis_k4_pmcgx", &[], 0xC1A0_0003);
     assert_parity("clamp_k4_dual", &got_cl, &want_cl, 0.998);
-    let (mut sw, k1p5, k2) = (spec, "trellis_k1p5_pmul1x_f16", "trellis_k2_pmul1x_f16");
+    let mut sw = spec;
     sw.out_dim = 640;
-    for (idx, (t, f, k)) in [
-        ("bm16", k1p5, "bm=16"),
-        ("bm32_sw2", k1p5, "bm=32 down_swizzle=2"),
-        ("bm16_ord", k1p5, "bm=16 ordered=1"),
-        ("mx8_bm32", "trellis_k3_pmcgx", "bm=32"),
-        ("fuse1", k1p5, "bm=32 fuse_prep=1"),
-        ("fuse2", k1p5, "bm=32 fuse_prep=2"),
-        ("fuse2_k2", k2, "bm=32 fuse_prep=2"),
-        (
-            "q7x_bm16_f1",
-            "trellis_k1_q7x",
-            "bm=16 fuse_prep=1 down_swizzle=4",
-        ),
-        (
-            "q7x_bm32_f1",
-            "trellis_k1_q7x",
-            "bm=32 fuse_prep=1 down_swizzle=4",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let sw_cases = "\
+        bm16|trellis_k1p5_pmul1x_f16|bm=16;bm32_sw2|trellis_k1p5_pmul1x_f16|bm=32 down_swizzle=2;\
+        bm16_ord|trellis_k1p5_pmul1x_f16|bm=16 ordered=1;mx8_bm32|trellis_k3_pmcgx|bm=32;\
+        fuse1|trellis_k1p5_pmul1x_f16|bm=32 fuse_prep=1;fuse2|trellis_k1p5_pmul1x_f16|bm=32 fuse_prep=2;\
+        fuse2_k2|trellis_k2_pmul1x_f16|bm=32 fuse_prep=2;\
+        q7x_bm16_f1|trellis_k1_q7x|bm=16 fuse_prep=1 down_swizzle=4;\
+        q7x_bm32_f1|trellis_k1_q7x|bm=32 fuse_prep=1 down_swizzle=4;\
+        k3_s8_dn2|trellis_k3_pmul1x_f16|int8_f16=1 bm=64 dual_ob=1;\
+        k4p5_s8_dn1|trellis_k4p5_pmul1x_f16|int8_f16=1 bm=64 dual_ob=0;\
+        k4p5_s8_f2|trellis_k4p5_pmul1x_f16|int8_f16=1 bm=32 fuse_prep=2;\
+        k5_s8_dn1|trellis_k5_mul1_f16|int8_f16=1 bm=64 dual_ob=0;\
+        k5_s8_f1|trellis_k5_mul1_f16|int8_f16=1 bm=32 fuse_prep=1;\
+        k6_s8_dn1|trellis_k6_mul1_f16|int8_f16=1 bm=64 dual_ob=0;\
+        k6_s8_dn2|trellis_k6_mul1_f16|int8_f16=1 bm=64 dual_ob=1;\
+        k6_s8_ord|trellis_k6_mul1_f16|int8_f16=1 ordered=1;\
+        k6_s8_f1|trellis_k6_mul1_f16|int8_f16=1 bm=32 fuse_prep=1";
+    for (idx, row) in sw_cases.split(';').enumerate() {
+        let mut it = row.split('|');
+        let (t, f, k) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
         let ks: Vec<_> = k.split_whitespace().collect();
         let (got, want) = run(sw, f, &ks, 0xB116_0001 + idx as u64);
         assert_parity(t, &got, &want, 0.998);
@@ -930,6 +927,8 @@ fn pf_cuda_wg2_parity() {
         ("trellis_k4p5_pmul1x_f16", s8),
         ("trellis_k4_mul1_f16", s8),
         ("trellis_k5_mul1_f16", s8),
+        ("trellis_k6_mul1_f16", s8),
+        ("trellis_k6_mul1_f16", "int8_f16=1 ordered=0 down_acc=2"),
         ("trellis_k3_mul1+trellis_k4_pmcgx", fc),
         (mix, "ordered=1"),
         (k3, "ordered=0 fused_cast=0"),
