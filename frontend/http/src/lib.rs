@@ -731,13 +731,17 @@ fn read_chunked(
         if next > max_body {
             return Err(too_large());
         }
-        let start = body.len();
-        body.resize(next, 0);
-        let take = buffer.len().min(size);
-        body[start..start + take].copy_from_slice(&buffer[..take]);
-        buffer.drain(..take);
-        if take < size {
-            read_into(stream, &mut body[start + take..], deadline)?;
+        // Grow with the bytes that arrive, not the declared size.
+        loop {
+            let take = buffer.len().min(next - body.len());
+            body.extend_from_slice(&buffer[..take]);
+            buffer.drain(..take);
+            if body.len() == next {
+                break;
+            }
+            if fill(stream, buffer, deadline)? == 0 {
+                return Err(Fail::Gone);
+            }
         }
         while buffer.len() < 2 {
             if fill(stream, buffer, deadline)? == 0 {
