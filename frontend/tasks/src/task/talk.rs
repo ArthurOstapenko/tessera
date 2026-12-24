@@ -52,7 +52,7 @@ impl Model {
         let generator = self.generator.as_ref().ok_or_else(none)?;
         let ids = match chat {
             true => self.tokens.encode_chat(prompt)?,
-            false => self.tokens.encode(prompt)?,
+            false => self.tokens.encode_prompt(prompt)?,
         };
         let room = self.info.context.saturating_sub(ids.len());
         if ids.is_empty() || room == 0 {
