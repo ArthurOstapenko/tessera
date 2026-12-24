@@ -344,11 +344,23 @@ jobs:
           cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
           lock-match: ${{ steps.rust-cache.outputs.lock-match }}
 
-  hwtest-metal:
-    name: hwtest (metal/arm64)
+  pick-mac:
     needs: plan
     if: needs.plan.outputs.hwtest == 'true'
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['docker-hwtest-metal'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC || '{}').fork || 'macos-15' }}
+    uses: kindlingai/tessera-stickler/.github/workflows/pick-runner.yml@17ff592b6f487d131a8bdc451860446fd7049db7 # main
+    with:
+      runner-prefix: gha-orchard-macos-arm64-
+      preferred: '{"group": "build-pool", "labels": ["macos", "arm64"]}'
+      fallback: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['docker-hwtest-metal'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC || '{}').fork || 'macos-15' }}
+    secrets:
+      CI_GATE_APP_ID: ${{ secrets.CI_GATE_APP_ID }}
+      CI_GATE_APP_PRIVATE_KEY: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
+
+  hwtest-metal:
+    name: hwtest (metal/arm64)
+    needs: [plan, pick-mac]
+    if: needs.plan.outputs.hwtest == 'true'
+    runs-on: ${{ fromJSON(needs.pick-mac.outputs.runs-on) }}
     permissions:
       contents: read
       packages: write

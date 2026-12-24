@@ -25,6 +25,11 @@ on:
       install_test:
         type: boolean
         default: true
+    secrets:
+      CI_GATE_APP_ID:
+        required: false
+      CI_GATE_APP_PRIVATE_KEY:
+        required: false
   push:
     branches: [main]
     paths:
@@ -57,8 +62,20 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  # Picks one of our own Macs when one is idle, else the RUNNERS_MAC label.
+  pick:
+    uses: kindlingai/tessera-stickler/.github/workflows/pick-runner.yml@17ff592b6f487d131a8bdc451860446fd7049db7 # main
+    with:
+      runner-prefix: gha-orchard-macos-arm64-
+      preferred: '{"group": "build-pool", "labels": ["macos", "arm64"]}'
+      fallback: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['macos-build'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC || '{}').fork || 'macos-15' }}
+    secrets:
+      CI_GATE_APP_ID: ${{ secrets.CI_GATE_APP_ID }}
+      CI_GATE_APP_PRIVATE_KEY: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
+
   build:
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['macos-build'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC || '{}').fork || 'macos-15' }}
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.runs-on) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1

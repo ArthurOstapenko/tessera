@@ -1,7 +1,8 @@
 name: R2 sccache warm
 
-# Populates the Tier 1 CI Cloudflare R2 sccache bucket from main exclusively
-# on GitHub-hosted runners inside the main-only sccache-ci environment.
+# Populates the Tier 1 CI Cloudflare R2 sccache bucket, only from main and
+# inside the main-only sccache-ci environment. The Linux jobs use GitHub-hosted
+# runners. The Mac job uses one of our own Macs when one is idle.
 # PRs, forks, and build-pool pods only read this bucket via the public endpoint.
 on:
   push:
@@ -90,9 +91,21 @@ jobs:
       - if: always()
         run: sccache --show-stats || true
 
-  macos-arm64:
+  pick-mac:
     if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
-    runs-on: ${{ fromJSON(vars.RUNNERS_MAC)['sccache-warm-macos-arm64'] || fromJSON(vars.RUNNERS_MAC).default }}
+    uses: kindlingai/tessera-stickler/.github/workflows/pick-runner.yml@17ff592b6f487d131a8bdc451860446fd7049db7 # main
+    with:
+      runner-prefix: gha-orchard-macos-arm64-
+      preferred: '{"group": "build-pool", "labels": ["macos", "arm64"]}'
+      fallback: ${{ fromJSON(vars.RUNNERS_MAC)['sccache-warm-macos-arm64'] || fromJSON(vars.RUNNERS_MAC).default }}
+    secrets:
+      CI_GATE_APP_ID: ${{ secrets.CI_GATE_APP_ID }}
+      CI_GATE_APP_PRIVATE_KEY: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
+
+  macos-arm64:
+    needs: pick-mac
+    if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(needs.pick-mac.outputs.runs-on) }}
     environment: sccache-ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

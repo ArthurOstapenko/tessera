@@ -376,6 +376,9 @@ jobs:
       kernels: ${{ needs.changes.outputs.macos_kernels == 'true' }}
       ci_full: ${{ needs.changes.outputs.ci_full == 'true' }}
       install_test: ${{ needs.changes.outputs.has_install == 'true' }}
+    secrets:
+      CI_GATE_APP_ID: ${{ secrets.CI_GATE_APP_ID }}
+      CI_GATE_APP_PRIVATE_KEY: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
 
   arm64:
     # The aarch64 host paths (SIMD, JIT, proxy) that the x86_64 jobs do
