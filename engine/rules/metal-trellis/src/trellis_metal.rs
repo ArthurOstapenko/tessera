@@ -31,8 +31,7 @@ pub(crate) fn lut_smem(book: u32) -> usize {
 /// The `book_row!` column of a picked book.
 pub(crate) fn book_slot(book: u32) -> usize {
     match book {
-        0..=4 => book as usize,
-        Q7X_BOOK => 5,
+        0..=4 | MUL1_F16_BOOK | Q7X_BOOK => book as usize,
         _ => panic!("no picked entries for trellis book {book}"),
     }
 }
@@ -221,7 +220,7 @@ fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) 
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
-    const ROWS: [[&str; 6]; 4] = [
+    const ROWS: [[&str; 7]; 4] = [
         book_row!("pickgrp"),
         book_row!("pickmix_pf16"),
         book_row!("pickmix_pf32"),
@@ -356,7 +355,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let name = site.form.name();
     let mixed = parse_mix_half(name).map(|book| (0, book));
     let (bits, book) = parse_form_any(name)
-        .filter(|&(_, b)| b != MUL1_F16_BOOK && (b != Q7X_BOOK || site.turned))
+        .filter(|&(_, b)| b != Q7X_BOOK || site.turned)
         .or(mixed)?;
     let scales = if site.turned {
         [

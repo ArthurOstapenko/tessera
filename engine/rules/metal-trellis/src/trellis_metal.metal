@@ -714,7 +714,7 @@ TM_DENSE_SET(m1f, k6, 12u, TM_BOOK_MUL1_F16)
     X(pmul1x, TM_BOOK_PMUL1X) X(pmul1xf16, TM_BOOK_PMUL1X_F16)
 
 // The same, plus the books that only experts use.
-#define TM_EACH_PICKED_BOOK(X) TM_EACH_BOOK(X) X(q7x, TM_BOOK_Q7X)
+#define TM_EACH_PICKED_BOOK(X) TM_EACH_BOOK(X) X(mul1f16, TM_BOOK_MUL1_F16) X(q7x, TM_BOOK_Q7X)
 
 #define TM_BOOK_SWITCH(CALL, ...) \
     if (book == TM_BOOK_PMCGX) { CALL(TM_BOOK_PMCGX, __VA_ARGS__) } \
@@ -722,3 +722,7 @@ TM_DENSE_SET(m1f, k6, 12u, TM_BOOK_MUL1_F16)
     else if (book == TM_BOOK_PMUL1X_F16) { CALL(TM_BOOK_PMUL1X_F16, __VA_ARGS__) } \
     else if (book == TM_BOOK_MUL1) { CALL(TM_BOOK_MUL1, __VA_ARGS__) } \
     else { CALL(TM_BOOK_MCG, __VA_ARGS__) }
+
+#define TM_PICK_BOOK_SWITCH(CALL, ...) \
+    if (book == TM_BOOK_MUL1_F16) { CALL(TM_BOOK_MUL1_F16, __VA_ARGS__) } \
+    else TM_BOOK_SWITCH(CALL, __VA_ARGS__)

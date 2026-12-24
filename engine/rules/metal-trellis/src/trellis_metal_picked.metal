@@ -345,7 +345,7 @@ kernel void tm_pick_reduce(
 kernel void tm_picked_gen(TM_PICKED_ARGS) {
     (void)turned; (void)post;
     TM_PICKED_START
-    TM_BOOK_SWITCH(TM_PICKED_BOOK, 0)
+    TM_PICK_BOOK_SWITCH(TM_PICKED_BOOK, 0)
 }
 
 constant uint TM_PF_WST_STRIDE = 20u;
@@ -650,7 +650,7 @@ static inline void tm_pick_grp_body(
 
 #define TM_PICK_GRP_BOOK(BOOK, M, KB) TM_PICK_GRP_K(BOOK, M, KB, false, 0u, 0.0f, nullptr)
 
-#define TM_PICK_GRP_GEN_M(M, KB) TM_BOOK_SWITCH(TM_PICK_GRP_BOOK, M, KB)
+#define TM_PICK_GRP_GEN_M(M, KB) TM_PICK_BOOK_SWITCH(TM_PICK_GRP_BOOK, M, KB)
 
 #define TM_PICK_GRP_PAIR_KERNEL(TAG, BOOK) \
     kernel void tm_pickgrp_##TAG##_t(TM_PICKED_PF_ARGS) { \
@@ -734,6 +734,7 @@ TM_PICK_FIXED_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
 TM_PICK_FIXED_SET(pmcgx, k2, 4u, TM_BOOK_PMCGX)
 TM_PICK_FIXED_SET(pmcgx, k3, 6u, TM_BOOK_PMCGX)
 TM_PICK_FIXED_SET(pmcgx, k4, 8u, TM_BOOK_PMCGX)
+TM_PICK_FIXED_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
 TM_PICK_FIXED_SET(q7x, k1, 4u, TM_BOOK_Q7X)
 TM_PICK_FIXED_SET(q7x, k1p25, 5u, TM_BOOK_Q7X)
 
@@ -792,7 +793,7 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
         threadgroup float xs[TM * 8u][TM_XS_STRIDE]; \
         threadgroup float ws[8][16 * TM_WS_STRIDE]; \
         TM_PICK_TILE_START(TM * 8u) \
-        TM_BOOK_SWITCH(TM_PICK_PF_BOOK, TM) \
+        TM_PICK_BOOK_SWITCH(TM_PICK_PF_BOOK, TM) \
     }
 
 TM_EACH_PICKED_BOOK(TM_PICKMIX_PF_BOOK)

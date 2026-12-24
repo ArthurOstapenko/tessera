@@ -506,6 +506,7 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let fixed_k = match (book, form.split('_').nth(1)) {
         ("mul1" | "pmcgx", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
         ("pmul1xf16", Some(k @ ("k2" | "k2p5" | "k3" | "k4"))) => Some(k),
+        ("mul1f16", Some(k @ "k6")) => Some(k),
         ("q7x", Some(k @ ("k1" | "k1p25"))) => Some(k),
         _ => None,
     };
@@ -515,6 +516,7 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let [split, grp, grp_sk] = ["pick_sk", "pickgrp", "pickgrp_sk"].map(pick);
     let fixed_tx = match (book, form.split('_').nth(1)) {
         ("mul1" | "pmul1xf16", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
+        ("mul1f16", Some(k @ "k6")) => Some(k),
         ("q7x", Some(k @ ("k1" | "k1p25"))) => Some(k),
         _ => None,
     };
@@ -613,6 +615,15 @@ fn grp_sk_matches_cpu() {
             }
         }
     }
+}
+
+#[test]
+fn mul1_f16_matches_cpu() {
+    check_ways("trellis_k2_mul1_f16", "mul1f16", 0x51a7_0205);
+    check_ways("trellis_k3_mul1_f16", "mul1f16", 0x51a7_0305);
+    check_ways("trellis_k4_mul1_f16", "mul1f16", 0x51a7_0405);
+    check_ways("trellis_k5_mul1_f16", "mul1f16", 0x51a7_0505);
+    check_ways("trellis_k6_mul1_f16", "mul1f16", 0x51a7_0605);
 }
 
 #[test]

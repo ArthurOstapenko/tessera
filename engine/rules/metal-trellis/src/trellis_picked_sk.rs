@@ -10,13 +10,13 @@ use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
-use tessera_mem::trellis::{Q7X_BOOK, parse_form_any, parse_mix_half};
+use tessera_mem::trellis::{MUL1_F16_BOOK, Q7X_BOOK, parse_form_any, parse_mix_half};
 
 const REDUCE_THREADS: usize = 32;
 /// Split-K decode entries, in `book_slot` order.
-const SK_ENTRIES: [&str; 6] = book_row!("pick_sk");
+const SK_ENTRIES: [&str; 7] = book_row!("pick_sk");
 /// Grouped split-K decode entries, in `book_slot` order.
-const GRP_SK_ENTRIES: [&str; 6] = book_row!("pickgrp_sk");
+const GRP_SK_ENTRIES: [&str; 7] = book_row!("pickgrp_sk");
 
 /// Direct, split-K, grouped, and grouped split-K fixed-width entries.
 macro_rules! fixed_row {
@@ -43,6 +43,7 @@ pub(crate) fn fixed_pick(book: u32, bits: u32, kind: usize) -> Option<&'static s
         (3, 5, fixed_row!("pmul1xf16", "k2p5")),
         (3, 6, fixed_row!("pmul1xf16", "k3")),
         (3, 8, fixed_row!("pmul1xf16", "k4")),
+        (MUL1_F16_BOOK, 12, fixed_row!("mul1f16", "k6")),
         (Q7X_BOOK, 4, fixed_row!("q7x", "k1")),
         (Q7X_BOOK, 5, fixed_row!("q7x", "k1p25")),
     ];

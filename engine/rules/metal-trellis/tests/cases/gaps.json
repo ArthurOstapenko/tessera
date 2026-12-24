@@ -251,22 +251,24 @@
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
-    "name": "gap_picked_k2_mul1_f16_declines",
+    "name": "gap_picked_k2_mul1_f16",
     "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
     "sizes": {"Rows": 2},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k2_mul1_f16"]]},
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"decline": "tm_pick"}
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2_mul1_f16", "entry": "tm_pickmix_mul1f16_t"}}, {"decline": "map"}]},
+    "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
-    "name": "gap_picked_k4_mul1_f16_declines",
+    "name": "gap_picked_k4_mul1_f16",
     "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
     "sizes": {"Rows": 2},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_mul1_f16"]]},
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"decline": "tm_pick"}
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_mul1_f16", "entry": "tm_pickmix_mul1f16_t"}}, {"decline": "map"}]},
+    "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
     "name": "gap_split_default_04",

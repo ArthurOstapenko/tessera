@@ -12,7 +12,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::names;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
-use tessera_mem::trellis::Q7X_BOOK;
+use tessera_mem::trellis::{MUL1_F16_BOOK, Q7X_BOOK};
 
 /// Trellis sources plus the tensor-op kernels, compiled as MSL 4.0.
 const SOURCE: &str = concat!(
@@ -31,7 +31,7 @@ pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
 
 pub(crate) const TX_THREADS: usize = THREADS;
 /// Tensor-op picked entries by tile height and book.
-const TX_ENTRIES: [[&str; 6]; 3] = [
+const TX_ENTRIES: [[&str; 7]; 3] = [
     book_row!("picktx16"),
     book_row!("picktx32"),
     book_row!("picktx"),
@@ -58,6 +58,7 @@ fn tx_fixed_entry(bm: usize, book: u32, bits: u32) -> Option<&'static str> {
         (3, 4, fixed_tx_row!("pmul1xf16", "k2")),
         (3, 6, fixed_tx_row!("pmul1xf16", "k3")),
         (3, 8, fixed_tx_row!("pmul1xf16", "k4")),
+        (MUL1_F16_BOOK, 12, fixed_tx_row!("mul1f16", "k6")),
         (Q7X_BOOK, 4, fixed_tx_row!("q7x", "k1")),
         (Q7X_BOOK, 5, fixed_tx_row!("q7x", "k1p25")),
     ];
