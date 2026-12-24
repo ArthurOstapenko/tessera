@@ -78,7 +78,7 @@ fn messages_tools_and_stream() {
     for thinking in [adaptive, budgeted] {
         assert_eq!(json(&slot, "/v1/messages", Some(thinking)).0, 200);
     }
-    assert_eq!(mock.took().thinking_budget, Some(0));
+    assert_eq!(mock.took().thinking_budget, Some(512));
 }
 #[test]
 fn messages_stream_tool_deltas() {
