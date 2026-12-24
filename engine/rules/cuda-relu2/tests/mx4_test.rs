@@ -700,10 +700,10 @@ fn ds41_mxfp4p_parity() {
     d_bn64.knobs.parse("cuda_ds41_pmx4:dgrp_bn128=0").unwrap();
     for (d, r, gg, dg, th) in [
         (&dev_d, 4u64, (36, 24), (4, 24), 256),
-        (&dev_d, 5, (9, 30), (4, 30), 256),
-        (&dev_d, 24, (9, 37), (4, 37), 256),
+        (&dev_d, 5, (36, 30), (4, 30), 256),
+        (&dev_d, 24, (36, 37), (4, 37), 256),
         (&d_simt, 5, (36, 30), (4, 30), 256),
-        (&d_bn64, 5, (9, 30), (8, 30), 128),
+        (&d_bn64, 5, (36, 30), (8, 30), 128),
     ] {
         let p = lower(&g_lo, 0, &[(Rows, r)], d).unwrap();
         let grp = p.steps.iter().find(|s| s.kernel.name() == "ds41_pmx4_grp");
@@ -713,13 +713,10 @@ fn ds41_mxfp4p_parity() {
     }
     let g_hi = moe_down_graph(256, [128, 6, 512, 576], 10.0);
     let dev_120 = mx_dev("sm_120", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM, true));
-    for (r, ga) in [(39u64, 36usize), (40, 9)] {
+    for (r, smem) in [(4u64, 4_672usize), (5, 24_576)] {
         let p = lower(&g_hi, 0, &[(Rows, r)], &dev_120).unwrap();
         let grp = p.steps.iter().find(|s| s.kernel.name() == "ds41_pmx4_grp");
-        assert!(matches!(
-            grp.unwrap().launches()[0].shape,
-            Shape::Grid { across, .. } if across == ga
-        ));
+        assert_eq!(grp.unwrap().kernel.needs().group_bytes, smem);
     }
     let mut p_d3u = Pins::all(mx4).activations(BF16_FORM).outputs(BF16_FORM);
     p_d3u.named.push(("wd".into(), mx4p));
@@ -729,7 +726,7 @@ fn ds41_mxfp4p_parity() {
     assert!(has_e(&dev_d3u, &g_add, 64, "ds41_mx4_dmr128p_bf16"));
     let g_real = moe_down_graph(384, [384, 6, 5120, 576], 10.0);
     #[rustfmt::skip]
-    let lo = [(1, "ds41_pmx4_gu_nar"), (1, "ds41_pmx4_dmix"), (4, "ds41_pmx4_grp_nar"), (12, "ds41_pmx4_grp_nar"), (16, "ds41_pmx4_grp")];
+    let lo = [(1, "ds41_pmx4_gu_nar"), (1, "ds41_pmx4_dmix"), (4, "ds41_pmx4_grp_nar"), (8, "ds41_pmx4_grp_nar"), (12, "ds41_pmx4_grp")];
     for (r, e) in lo {
         assert!(has_e(&dev_d, &g_real, r, e), "missing {e} r={r}");
     }
@@ -746,8 +743,9 @@ fn ds41_mxfp4p_parity() {
         (1, 16, 1024, 10.0, false, false, true, false, 0), (5, 16, 512, 10.0, true, false, true, false, 0), (5, 8, 1024, 0.0, false, false, true, false, 0), (5, 8, 544, 10.0, true, false, true, false, 0),
         (5, 8, 544, 0.0, false, false, true, false, 0), (12, 24, 512, 10.0, true, true, true, false, 1), (12, 24, 512, 0.0, false, true, true, false, 1), (20, 24, 512, 10.0, true, true, true, false, 1),
         (20, 24, 768, 10.0, true, true, true, false, 1), (24, 40, 512, 10.0, true, false, true, false, 0), (64, 16, 512, 10.0, true, false, true, true, 0), (192, 16, 512, 0.0, true, true, true, false, 0),
-        (64, 16, 512, 10.0, true, false, true, true, 3), (192, 16, 512, 0.0, true, true, true, false, 3), (5, 24, 512, 10.0, true, false, true, false, 1), (1, 4, 5120, 10.0, true, false, true, false, 2),
-        (1, 4, 2048, 0.0, false, false, true, false, 2), (4, 4, 5120, 10.0, true, true, true, false, 2), (3, 10, 4096, 0.0, false, false, true, false, 2), (3, 6, 4096, 10.0, true, false, true, false, 2),
+        (64, 16, 512, 10.0, true, false, true, true, 3), (192, 16, 512, 0.0, true, true, true, false, 3), (5, 24, 512, 10.0, true, false, true, false, 1), (5, 24, 5120, 10.0, true, false, true, false, 1),
+        (12, 16, 5120, 10.0, true, true, true, false, 1), (12, 16, 256, 10.0, true, true, true, false, 1), (1, 4, 5120, 10.0, true, false, true, false, 2), (1, 4, 2048, 0.0, false, false, true, false, 2),
+        (4, 4, 5120, 10.0, true, true, true, false, 2), (7, 12, 5120, 10.0, true, true, true, false, 2), (3, 10, 4096, 0.0, false, false, true, false, 2), (3, 6, 4096, 10.0, true, false, true, false, 2),
     ];
     for (r, ne, hid, lim, bf16, hot, down_p, add_b, res) in cases {
         if r >= 24 && plat.mxfp8_tile().is_none() {
@@ -769,8 +767,8 @@ fn ds41_mxfp4p_parity() {
         #[rustfmt::skip]
         let ks: &[&str] = match (r, res) {
             (24, _) => &["cuda_ds41_pmx4:tc=1"],
-            (_, 1) => &["cuda_ds41_pmx4:bf16_tc_min_rows=1"],
-            (_, 2) => &["cuda_ds41_pmx4:gu_nar_max_n=1024", "cuda_ds41_pmx4:grp_nar_rows=72", "cuda_ds41_pmx4:dmix_kpar=1"],
+            (_, 1) => &["cuda_ds41_pmx4:bf16_tc_min_rows=1", "cuda_ds41_pmx4:grp_nar_rows=0", "cuda_ds41_pmx4:gu_max_rpe=6", "cuda_ds41_pmx4:dmix_max_rpe=6"],
+            (_, 2) => &["cuda_ds41_pmx4:gu_nar_max_n=1024", "cuda_ds41_pmx4:grp_nar_rows=72", "cuda_ds41_pmx4:dmix_kpar=1", "cuda_grouped_mx4:enabled=0"],
             (_, 3) => &["cuda_grouped_mx4:dmix_res=3", "cuda_grouped_mx4:dmix_gn=4"],
             _ => &[],
         };
@@ -784,7 +782,7 @@ fn ds41_mxfp4p_parity() {
             (64.., true, _) => "ds41_mx4_dmhq64p_sq",
             (64.., false, _) => "ds41_mx4_guq_bn96p",
             (24, true, _) => "ds41_pmx4_dgrp_tc",
-            (3..=4, true, 2) => "ds41_pmx4_grp_nar",
+            (3..=7, true, 2) => "ds41_pmx4_grp_nar",
             (1, true, 2) => "ds41_pmx4_gu_nar",
             (5.., true, _) => "ds41_pmx4_dgrp",
             (5.., false, _) => "ds41_pmx4_grp",

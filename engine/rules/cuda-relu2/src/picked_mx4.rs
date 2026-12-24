@@ -2,7 +2,7 @@
 
 mod zskip;
 
-use crate::picked_group::{GRP_BM, SORT_SMEM, SORT_THREADS, tile_layout};
+use crate::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
 use tessera_cuda_int8::{match_mix, match_mx4_pick_any, match_swiglu_pair};
 use tessera_device::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
@@ -22,9 +22,12 @@ const KERNEL: &str = concat!(
 );
 const TC_CUH: &str = include_str!("picked_mx4_tc.cuh");
 const PLANAR_CUH: &str = include_str!("picked_mx4_planar.cuh");
+const GRP_TC_CUH: &str = include_str!("picked_mx4/grp_tc.cuh");
 const PMX4_LOCAL: &[(&str, &str)] = &[
     ("picked_mx4_tc.cuh", TC_CUH),
     ("picked_mx4_planar.cuh", PLANAR_CUH),
+    ("picked_mx4/grp_tc.cuh", GRP_TC_CUH),
+    HEADER,
 ];
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
@@ -35,8 +38,7 @@ const DMIX_SMEM: usize = WARPS * 164 * 4;
 const TC_BM: usize = 16;
 const BF16_TC_BM: usize = 32;
 const GRP_SMEM: usize = (WARPS * 272 + 4 * 16 + 16) * 4;
-const GU_BF16_TC_K8_SMEM: usize = 16 * 264 * 2 + WARPS * 16 * 9 * 16 + BF16_TC_BM * 12;
-const GU_BF16_TC_K16_SMEM: usize = 8 * 520 * 2 + WARPS * 16 * 16 * 16 + BF16_TC_BM * 12;
+const GU_BF16_TC_SMEM: usize = 16 * 512 * 2 + WARPS * 16 * 8 * 16;
 const GU_TC_SMEM: usize = 2 * 16 * 68 * 4 * 2 + 2 * 16 * 64 * 2 + 16 * 12;
 const DGRP_BN128_THREADS: usize = 256;
 const DGRP_BN128_W_SMEM: usize = 8 * 16 * 18 * 17;
@@ -53,21 +55,17 @@ fn auto_nar_warps(k: usize) -> u8 {
     8
 }
 
-fn gu_smem(grouped: bool, tc: bool, bf16_tc: bool, nar: u8, k: usize) -> usize {
+fn gu_smem(grouped: bool, tc: bool, bf16_tc: bool, nar: u8) -> usize {
     if nar > 0 {
         if grouped {
-            usize::from(nar) * (136 + 8) * 4 + 48
+            usize::from(nar) * (136 + 64) * 4 + 384
         } else {
             usize::from(nar) * (136 + 2) * 4
         }
     } else if tc {
         GU_TC_SMEM
     } else if bf16_tc {
-        if k.is_multiple_of(512) {
-            GU_BF16_TC_K16_SMEM
-        } else {
-            GU_BF16_TC_K8_SMEM
-        }
+        GU_BF16_TC_SMEM
     } else if grouped {
         GRP_SMEM
     } else {
@@ -113,8 +111,7 @@ tessera_lower::knob_table! {
     dmix_max_rpe = 6, chip "sm_121";
     dgrp_bn128 = 1, knob 0..=1;
     bf16_tc = 1, knob 0..=1;
-    bf16_tc_min_rows = 240, knob 1..=4096;
-    bf16_tc_min_rows = 30, chip "sm_121";
+    bf16_tc_min_rows = 30, knob 1..=4096;
     tc = 0, knob 0..=1;
     gu_tc = 0, knob 0..=1;
     evict, knob 0..=3, unset;
@@ -124,9 +121,8 @@ tessera_lower::knob_table! {
     gu_nar_max_n = 1024, chip "sm_121";
     gu_nar_warps, knob 4..=8, unset;
     grp_nar_rows = 0, knob 0..=4096;
-    grp_nar_rows = 72, chip "sm_121";
-    dmix_kpar = 0, knob 0..=1;
-    dmix_kpar = 1, chip "sm_121";
+    grp_nar_rows = 48, chip "sm_121";
+    dmix_kpar = 1, knob 0..=1;
     zskip = 0, knob 0..=1;
     zskip_ks = 4, knob 1..=64;
     zskip_max_layers = 0, knob 0..=256;
@@ -197,7 +193,7 @@ type Pmx4Group = PickGroup<Pmx4GroupBackend>;
     emits = form_bf16(form) == Some(self.y_bf16),
     needs = needs(
         Backend::Cuda,
-        gu_smem(self.grouped, self.tc, self.bf16_tc, self.nar, self.k),
+        gu_smem(self.grouped, self.tc, self.bf16_tc, self.nar),
         if self.nar > 0 { usize::from(self.nar) * 32 } else if self.tc { GU_TC_THREADS } else { THREADS },
     ),
     order = Order::PerConfig,
@@ -248,7 +244,6 @@ const F_ALIGN16: u8 = 4;
 const F_PLANAR: u8 = 8;
 const F_BN128: u8 = 16;
 const F_BF16_TC: u8 = 32;
-const F_K16: u8 = 64;
 
 fn pmx4_align16(count: usize, stride: usize, offset: usize, n: usize, k: usize) -> bool {
     let total = count
@@ -276,7 +271,6 @@ fn pmx4_source(
         ("PMX4_PLANAR", usize::from((flags & F_PLANAR) != 0)),
         ("PMX4_DGRP_BN128", usize::from((flags & F_BN128) != 0)),
         ("PMX4_BF16_TC", usize::from((flags & F_BF16_TC) != 0)),
-        ("PMX4_K16", usize::from((flags & F_K16) != 0)),
     ];
     if nar > 0 {
         let key = if kind == 4 {
@@ -327,12 +321,10 @@ fn gu_source(k: &Pmx4Gu) -> Source {
         && (k.k / 32).is_multiple_of(k_step)
         && k.offset.saturating_add(k.n) <= k.stride
         && (!k.planar || aln);
-    let k16 = k.bf16_tc && k.k.is_multiple_of(512);
     let flags = if k32 { F_K32 } else { 0 }
         | if aln { F_ALIGN16 } else { 0 }
         | if k.planar { F_PLANAR } else { 0 }
-        | if k.bf16_tc { F_BF16_TC } else { 0 }
-        | if k16 { F_K16 } else { 0 };
+        | if k.bf16_tc { F_BF16_TC } else { 0 };
     pmx4_source(
         entry,
         kind,
@@ -413,8 +405,6 @@ fn gu_launches(k: &Pmx4Gu, step: &Step) -> Vec<Launch> {
     let gy = if k.grouped { k.max_tiles } else { k.rows };
     let cols_cta = if k.nar > 0 {
         1
-    } else if k.bf16_tc {
-        64
     } else if k.grouped {
         16
     } else {
@@ -454,8 +444,6 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     let half_w = (tiles * k.n * w_row) as f64;
     let cols_cta = if k.nar > 0 {
         1
-    } else if k.bf16_tc {
-        64
     } else if k.grouped {
         16
     } else {
@@ -468,7 +456,7 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     } else {
         THREADS
     };
-    let smem = gu_smem(k.grouped, k.tc, k.bf16_tc, k.nar, k.k);
+    let smem = gu_smem(k.grouped, k.tc, k.bf16_tc, k.nar);
     Some(Load {
         threads: k.n.div_ceil(cols_cta) * tiles * threads,
         group: threads,
@@ -766,21 +754,19 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && gs.rows <= tune.grp_nar_rows()
         && planar_align16(n, 0, n, k)
         && (k / 32) == usize::from(nar_w) * 32;
-    let tc = !planar
-        && tune.gu_tc() != 0
-        && tree.compute_at(at) == Compute::Bf16
-        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
-        && n.is_multiple_of(16)
-        && k.is_multiple_of(512);
+    let tc_ok = tree.compute_at(at) == Compute::Bf16
+        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80);
+    let tc = !planar && tune.gu_tc() != 0 && tc_ok && n.is_multiple_of(16) && k.is_multiple_of(512);
     let bf16_tc = planar
         && !grp_nar
         && tune.bf16_tc() != 0
         && gs.rows >= tune.bf16_tc_min_rows()
-        && tree.compute_at(at) == Compute::Bf16
-        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
+        && tc_ok
         && n.is_multiple_of(16)
         && k.is_multiple_of(256);
-    let bm = if bf16_tc {
+    let grp_nar_bm32 =
+        grp_nar && tune.bf16_tc() != 0 && gs.rows >= tune.bf16_tc_min_rows() && tc_ok;
+    let bm = if bf16_tc || grp_nar_bm32 {
         BF16_TC_BM
     } else if tc {
         TC_BM

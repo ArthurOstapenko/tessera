@@ -2,13 +2,13 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "picked_group/picked_group.cuh"
 #include "picked_mx4_tc.cuh"
 #include "picked_mx4_planar.cuh"
+#include "picked_mx4/grp_tc.cuh"
 
 #if defined(TESSERA_CUDA)
 
-constexpr u32 PMX4_SORT_THREADS = 256u;
-constexpr u32 PMX4_SORT_BLK = 2u;
 #if defined(PMX4_BLK)
 #define PMX4_BLK_SET 1
 #else
@@ -156,20 +156,6 @@ static __device__ __forceinline__ float pmx4_warp_sum(float v) {
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
     return v;
-}
-
-static __device__ __forceinline__ u32 pmx4_bucket(u32 raw, u32 first, u32 count) {
-    return (raw >= first && raw - first < count) ? (raw - first) : count;
-}
-
-template <u32 W>
-static __device__ __forceinline__ void pmx4_scan2(u32& a, u32& b, u32 lane) {
-#pragma unroll
-    for (u32 off = 1u; off < W; off <<= 1u) {
-        u32 pa = __shfl_up_sync(0xFFFFFFFFu, a, off);
-        u32 pb = __shfl_up_sync(0xFFFFFFFFu, b, off);
-        if (lane >= off) { a += pa; b += pb; }
-    }
 }
 
 template <u32 NR, u32 STEPS, bool ALIGNED = false, bool UNROLL = true, typename LoadXFn>
@@ -485,93 +471,16 @@ static __device__ __forceinline__ void pmx4_dgrp_finish(
 #endif
 }
 
-struct Pmx4GroupBuf {
-    u32* tiles;
-    u32* order;
-    u32* counts;
-    u32* cursor;
-    u32 buckets;
-};
-
-static __device__ __forceinline__ Pmx4GroupBuf pmx4_group_buf(
-    u32* meta, u32* sh, u32 rows, u32 count, u32 bm) {
-    u32 buckets = count + 1u;
-    u32 max_tiles = min(rows, (rows / bm) + buckets);
-    u32* tiles = meta + 1u;
-    u32* order = tiles + 3u * max_tiles;
-    bool in_smem = buckets <= 1024u;
-    u32* counts = in_smem ? sh : (order + rows);
-    u32* cursor = in_smem ? (sh + buckets) : (counts + buckets);
-    return {tiles, order, counts, cursor, buckets};
-}
-
-static __device__ __forceinline__ void pmx4_block_scan(
-    u32 c, u32 nt, u32* wc, u32* wt, u32 warp, u32 lane, u32& c_excl, u32& t_excl) {
-    u32 c_sc = c, t_sc = nt;
-    pmx4_scan2<32u>(c_sc, t_sc, lane);
-    if (lane == 31u) { wc[warp] = c_sc; wt[warp] = t_sc; }
-    prim::block_sync();
-    if (warp == 0u) {
-        u32 vc = (lane < 8u) ? wc[lane] : 0u;
-        u32 vt = (lane < 8u) ? wt[lane] : 0u;
-        pmx4_scan2<8u>(vc, vt, lane);
-        if (lane < 8u) { wc[lane] = vc; wt[lane] = vt; }
-    }
-    prim::block_sync();
-    c_excl = c_sc - c + (warp > 0u ? wc[warp - 1u] : 0u);
-    t_excl = t_sc - nt + (warp > 0u ? wt[warp - 1u] : 0u);
-}
-
-static __device__ __forceinline__ void pmx4_emit_tiles(
-    u32* tiles, u32 b, u32 c, u32 tbm, u32 nt, u32 c_pre, u32 t_pre) {
-    for (u32 i = 0u; i < nt; i++) {
-        u32 off = i * tbm;
-        u32* d = tiles + 3u * (t_pre + i);
-        d[0] = b;
-        d[1] = c_pre + off;
-        d[2] = min(tbm, c - off);
-    }
-}
-
 }  // namespace
 
 #if !defined(PMX4_KIND) || PMX4_KIND == 1
-// Single-CTA expert grouper for BM=4 tiles.
-extern "C" __global__ __launch_bounds__(PMX4_SORT_THREADS, PMX4_SORT_BLK) void ds41_pmx4_group(
-    const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
+// Single-CTA expert grouper for picked MXFP4 tiles.
+extern "C" __global__ __launch_bounds__(PICKED_GROUP_THREADS, PICKED_GROUP_MIN_BLOCKS) void
+ds41_pmx4_group(const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
     TESSERA_PDL();
-    __shared__ u32 sh[2048];
-    __shared__ u32 wc_tot[8], wt_tot[8];
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    Pmx4GroupBuf buf = pmx4_group_buf(meta, sh, rows, count, bm);
-    for (u32 b = tid; b < buf.buckets; b += PMX4_SORT_THREADS) buf.counts[b] = 0u;
-    prim::block_sync();
-    for (u32 r = tid; r < rows; r += PMX4_SORT_THREADS) {
-        atomicAdd(buf.counts + pmx4_bucket(ids[r], first, count), 1u);
-    }
-    prim::block_sync();
-    u32 c_carry = 0u, t_carry = 0u;
-    for (u32 base = 0u; base < buf.buckets; base += PMX4_SORT_THREADS) {
-        u32 b = base + tid;
-        u32 c = (b < buf.buckets) ? buf.counts[b] : 0u;
-        u32 tbm = (b == count) ? 32u : bm;
-        u32 nt = (c > 0u) ? ((c + tbm - 1u) / tbm) : 0u;
-        u32 c_ex, t_ex;
-        pmx4_block_scan(c, nt, wc_tot, wt_tot, warp, lane, c_ex, t_ex);
-        if (b < buf.buckets) {
-            u32 c_pre = c_carry + c_ex;
-            buf.cursor[b] = c_pre;
-            pmx4_emit_tiles(buf.tiles, b, c, tbm, nt, c_pre, t_carry + t_ex);
-        }
-        c_carry += wc_tot[7];
-        t_carry += wt_tot[7];
-        if (base + PMX4_SORT_THREADS < buf.buckets) prim::block_sync();
-    }
-    if (tid == 0u) meta[0] = t_carry;
-    prim::block_sync();
-    for (u32 r = tid; r < rows; r += PMX4_SORT_THREADS) {
-        buf.order[atomicAdd(buf.cursor + pmx4_bucket(ids[r], first, count), 1u)] = r;
-    }
+    __shared__ u32 sh[PICKED_GROUP_SH_WORDS];
+    __shared__ u32 wc_tot[PICKED_GROUP_WARPS], wt_tot[PICKED_GROUP_WARPS];
+    picked_group_run(sh, wc_tot, wt_tot, ids, meta, rows, count, first, bm);
 }
 #endif
 
@@ -603,13 +512,10 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 #if !defined(PMX4_KIND) || PMX4_KIND == 3
 #if defined(PMX4_PLANAR) && PMX4_PLANAR == 1 && defined(PMX4_BF16_TC) && PMX4_BF16_TC == 1
 #define PMX4_GRP_TC_BF16 1
-constexpr u32 PMX4_GRP_BM = 32u;
-constexpr u32 PMX4_GRP_BN = 64u;
 #else
 #define PMX4_GRP_TC_BF16 0
-constexpr u32 PMX4_GRP_BM = 4u;
-constexpr u32 PMX4_GRP_BN = 16u;
 #endif
+constexpr u32 PMX4_GRP_BN = 16u;
 // Expert-grouped fused MXFP4 gate+up+SwiGLU kernel.
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_grp(
     const mma::x_t* x, const u8* wg, const u8* wu, const u32* meta, mma::y_t* out, u32 n, u32 k,
@@ -618,27 +524,27 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 #if PMX4_GRP_TC_BF16
     __shared__ union {
         struct {
-#if defined(PMX4_K16) && PMX4_K16 == 1
-            alignas(16) u16 x_bf16[8][520];
-            alignas(16) uint4 q[PMX4_WARPS][16][16];
-#else
-            alignas(16) u16 x_bf16[16][264];
-            alignas(16) uint4 q[PMX4_WARPS][16][9];
-#endif
-        } main;
-        alignas(16) float out_f[PMX4_WARPS][8][16];
+            alignas(16) u16 x_bf16[16][512];
+            alignas(16) uint4 q[PMX4_WARPS][16][8];
+        } tc;
+        struct {
+            alignas(16) u16 x_bf16[2][5120];
+            alignas(16) u32 g[PMX4_WARPS][128];
+            alignas(16) u32 u[PMX4_WARPS][128];
+        } s12;
+        alignas(16) float out_f[2][2][8][16];
     } sm;
 #else
     __shared__ __align__(16) u32 sm_g[PMX4_WARPS][136];
     __shared__ __align__(16) u32 sm_u[PMX4_WARPS][136];
     __shared__ __align__(16) float sm_out[4][16];
+    __shared__ __align__(8) u64 sm_xoff[4];
+    __shared__ u32 sm_rid[4];
 #endif
-    __shared__ __align__(8) u64 sm_xoff[PMX4_GRP_BM];
-    __shared__ u32 sm_rid[PMX4_GRP_BM];
     u32 tile_idx = blockIdx.y;
     if (tile_idx >= meta[0]) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 col_cta = blockIdx.x * PMX4_GRP_BN;
+    u32 col_cta = blockIdx.x << 4u;
     if (col_cta >= n) return;
     u32 e = meta[1u + 3u * tile_idx], start = meta[2u + 3u * tile_idx];
     u32 nr = meta[3u + 3u * tile_idx];
@@ -651,16 +557,19 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
         }
         return;
     }
+#if PMX4_GRP_TC_BF16
+    u32 my_rid = (lane < nr) ? __ldg(order + start + lane) : 0u;
+    u32 my_xrow = my_rid / repeat;
+    pmx4_grp_bf16_tc_dispatch(sm.tc.x_bf16, sm.tc.q[warp], sm.s12.x_bf16, sm.s12.g[warp],
+                              sm.s12.u[warp], sm.out_f, my_xrow, my_rid, x, wg, wu, out, n, k, e,
+                              stride, offset, col_cta, nr, lim, tid, warp, lane);
+#else
     if (tid < nr) {
         u32 row = order[start + tid];
         sm_rid[tid] = row;
         sm_xoff[tid] = u64(row / repeat) * u64(k);
     }
     prim::block_sync();
-#if PMX4_GRP_TC_BF16
-    pmx4_grp_bf16_tc_dispatch(sm.main.x_bf16, sm.main.q[warp], sm.out_f, sm_xoff, sm_rid, x, wg, wu,
-                              out, n, k, e, stride, offset, col_cta, nr, lim, tid, warp, lane);
-#else
     u32 col0 = col_cta + (warp << 2u);
     u32 nc = (col0 < n) ? min(4u, n - col0) : 0u;
     u32 row0 = offset + col0;
