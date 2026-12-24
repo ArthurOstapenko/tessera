@@ -652,7 +652,7 @@ impl Started {
         if let Some(parser) = &self.parser {
             let stopped = finish == Finish::Stop;
             let parsed = if self.tool_choice != ToolChoice::Auto {
-                let Some(parsed) = parser
+                let parsed = parser
                     .parse_forced(
                         &self.forced_prefix,
                         text,
@@ -660,30 +660,34 @@ impl Started {
                         self.content,
                         stopped,
                     )
-                    .filter(|p| p.calls_within_depth(125))
-                else {
-                    return Fail::internal(missing_call(&self.tool_choice).message).response();
-                };
-                parsed
+                    .filter(|p| p.calls_within_depth(125));
+                match parsed {
+                    Some(parsed) => parsed,
+                    // A cut answer may end before its call parses.
+                    None if !stopped => Default::default(),
+                    None => {
+                        return Fail::internal(missing_call(&self.tool_choice).message).response();
+                    }
+                }
             } else {
                 parser.parse_in(text, self.tools, self.thinking, self.content, stopped)
             };
-            if let Err(err) =
-                check_calls(&self.tool_choice, &self.allowed_tools, &parsed.tool_calls)
-            {
-                return Fail::internal(err.message).response();
-            }
+            let choice = (&self.tool_choice, &self.allowed_tools);
+            let calls = match check_calls(choice.0, choice.1, &parsed.tool_calls, !stopped) {
+                Ok(calls) => calls,
+                Err(err) => return Fail::internal(err.message).response(),
+            };
             if !parsed.reasoning.is_empty() {
                 content.push(json!({"type": "thinking", "thinking": parsed.reasoning}));
             }
             if !parsed.commentary.is_empty() {
                 content.push(json!({"type": "text", "text": parsed.commentary}));
             }
-            if !parsed.content.is_empty() || (parsed.tool_calls.is_empty() && content.is_empty()) {
+            if !parsed.content.is_empty() || (calls.is_empty() && content.is_empty()) {
                 content.push(json!({"type": "text", "text": parsed.content}));
             }
-            called = !parsed.tool_calls.is_empty();
-            for tc in &parsed.tool_calls {
+            called = !calls.is_empty();
+            for tc in &calls {
                 content.push(tool_block(tc));
             }
         } else {
@@ -776,7 +780,7 @@ impl Started {
             {
                 let full = format!("{}{raw}", self.forced_prefix);
                 let stopped = finish == Finish::Stop;
-                let Some(parsed) = p
+                let parsed = p
                     .parse_forced(
                         &self.forced_prefix,
                         &full,
@@ -784,18 +788,24 @@ impl Started {
                         self.content,
                         stopped,
                     )
-                    .filter(|p| p.calls_within_depth(125))
-                else {
-                    let err = missing_call(&self.tool_choice);
-                    let _ = send("error", Fail::internal(err.message).body());
-                    return;
+                    .filter(|p| p.calls_within_depth(125));
+                let checked = match parsed {
+                    Some(parsed) => Ok(parsed),
+                    None if !stopped => Ok(Default::default()),
+                    None => Err(missing_call(&self.tool_choice)),
                 };
-                if let Err(err) =
-                    check_calls(&self.tool_choice, &self.allowed_tools, &parsed.tool_calls)
-                {
-                    let _ = send("error", Fail::internal(err.message).body());
-                    return;
-                }
+                let choice = (&self.tool_choice, &self.allowed_tools);
+                let checked = checked.and_then(|parsed| {
+                    let calls = check_calls(choice.0, choice.1, &parsed.tool_calls, !stopped)?;
+                    Ok((parsed, calls))
+                });
+                let (parsed, calls) = match checked {
+                    Ok(done) => done,
+                    Err(err) => {
+                        let _ = send("error", Fail::internal(err.message).body());
+                        return;
+                    }
+                };
                 if !parsed.reasoning.is_empty() {
                     events.push(ResponseEvent::Reasoning(parsed.reasoning));
                 }
@@ -805,7 +815,7 @@ impl Started {
                 if !parsed.content.is_empty() {
                     events.push(ResponseEvent::Content(parsed.content));
                 }
-                events.extend(parsed.tool_calls.into_iter().map(ResponseEvent::ToolCall));
+                events.extend(calls.into_iter().map(ResponseEvent::ToolCall));
             }
             for ev in events.drain(..) {
                 if !blocks.emit(ev, &send) {
@@ -816,7 +826,7 @@ impl Started {
                 if !blocks.close(&send) {
                     return;
                 }
-                if forced && !blocks.called {
+                if forced && !blocks.called && finish != Finish::Length {
                     let err = missing_call(&self.tool_choice);
                     let _ = send("error", Fail::internal(err.message).body());
                     return;

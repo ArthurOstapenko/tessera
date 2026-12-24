@@ -466,8 +466,8 @@ impl Started {
             true => parsed.tool_calls.len(),
             false => 1.min(parsed.tool_calls.len()),
         };
-        let chosen = &parsed.tool_calls[..limit];
-        check_calls(&p.tool_choice, &p.allowed_tools, chosen)?;
+        let (calls, cut) = (&parsed.tool_calls[..limit], end == Some(Finish::Length));
+        let chosen = check_calls(&p.tool_choice, &p.allowed_tools, calls, cut)?;
         let called = !chosen.is_empty();
         let mut msg = Map::new();
         msg.insert("role".into(), json!("assistant"));
@@ -651,7 +651,7 @@ impl Started {
             send(self.body(json!([choice]), None))
         };
         let p = &self.parsing;
-        let check = |name: &str| check_call_name(&p.tool_choice, &p.allowed_tools, name);
+        let check = |name: &str, n| drop_call(&p.tool_choice, &p.allowed_tools, name, n);
         let mut stream = parser.stream_with(p.tools, p.thinking, p.content);
         let mut fed = Fed::default();
         let mut pending_content: Vec<String> = Vec::new();
@@ -688,8 +688,10 @@ impl Started {
                         if !self.parsing.parallel_tools && calls > 0 {
                             continue;
                         }
-                        if let Err(refused) = check(&tc.function.name) {
-                            return self.done(out, Some(refused.body()));
+                        match check(&tc.function.name, calls) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(refused) => return self.done(out, Some(refused.body())),
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -701,12 +703,13 @@ impl Started {
                         json!({"tool_calls": [chunk]})
                     }
                     ResponseEvent::ToolCallStart { id, kind, name } => {
-                        if !self.parsing.parallel_tools && calls > 0 {
+                        let dropped = match check(&name, calls) {
+                            Ok(dropped) => dropped,
+                            Err(refused) => return self.done(out, Some(refused.body())),
+                        };
+                        if dropped || (!self.parsing.parallel_tools && calls > 0) {
                             suppress_call = true;
                             continue;
-                        }
-                        if let Err(refused) = check(&name) {
-                            return self.done(out, Some(refused.body()));
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -749,7 +752,7 @@ impl Started {
                 }
             }
             if let Some((reason, tokens, cached)) = end {
-                if forced && calls == 0 {
+                if forced && calls == 0 && reason != Finish::Length {
                     return self.done(out, Some(missing_call(&p.tool_choice).body()));
                 }
                 let chunk_lps = std::mem::take(&mut step_lp);
@@ -881,22 +884,38 @@ pub(crate) fn check_call_name(
     }
 }
 
-/// Validates all tool calls against `choice`.
+/// True to drop a refused call after `calls` allowed ones.
+pub(crate) fn drop_call(
+    choice: &ToolChoice,
+    allowed: &[String],
+    name: &str,
+    calls: usize,
+) -> Result<bool, Refusal> {
+    match check_call_name(choice, allowed, name) {
+        Ok(()) => Ok(false),
+        Err(_) if calls > 0 => Ok(true),
+        Err(refused) => Err(refused),
+    }
+}
+
+/// The calls `choice` allows. A `cut` answer may lack one.
 pub(crate) fn check_calls(
     choice: &ToolChoice,
     allowed: &[String],
     calls: &[ToolCall],
-) -> Result<(), Refusal> {
-    if *choice == ToolChoice::Auto {
-        return Ok(());
+    cut: bool,
+) -> Result<Vec<ToolCall>, Refusal> {
+    let mut kept = Vec::new();
+    for call in calls {
+        let auto = *choice == ToolChoice::Auto;
+        if auto || !drop_call(choice, allowed, &call.function.name, kept.len())? {
+            kept.push(call.clone());
+        }
     }
-    if calls.is_empty() {
+    if *choice != ToolChoice::Auto && kept.is_empty() && !cut {
         return Err(missing_call(choice));
     }
-    for call in calls {
-        check_call_name(choice, allowed, &call.function.name)?;
-    }
-    Ok(())
+    Ok(kept)
 }
 
 /// A hold on the profile count, if `request` asks.

@@ -218,7 +218,7 @@ fn check_forced(pr: &ResponseParser, guides: bool, tc: &Value, list: &str, want:
         };
         let c = &got["content"][0];
         assert!(st == 200 && ss == 200 && got["stop_reason"] == "tool_use" && hit(&sse));
-        assert!(c["name"] == "go" && c["input"] == *w);
+        assert!(c["name"] == "go" && c["input"] == *w && !sse.contains("\"other\""));
     }
 }
 #[test]
@@ -247,7 +247,7 @@ fn messages_tool_choice() {
     let (tp, x1, mt) = (tags_parser(false), json!({"x": 1}), json!({}));
     let tp_b = "\x1e\n<tool_call>other<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>";
     let wp_b = "{\x1e{}}\tgarbage</tool_call>\x1e{\"x\":\"</tool_call>\"}}</tool_call>\x1e{}}</tool_call><tool_call>\n{\"name\":\"go\",\"arguments\":{\"x\":\"</tool_call>\"}}</tool_call>\x1e{}}</tool_call>\n<tool_call>\nfree text</tool_call>\x1e{}}</tool_call><tool_call>\n{\"arguments\":{\"x\":1},\"name\":\"go\"}</tool\x1e{},\"name\":\"other\",\"arguments\":{\"x\":1}}</tool_call>";
-    let wp_o = "{\t}\t}\x1e{}}\t\n</\ttoo\tl";
+    let wp_o = "{\t}\t}\x1e{}}\t\n</\ttoo\tl\x1e{}}</tool_call><tool_call>\n{\"name\":\"other\",\"arguments\":{}}</tool_call>";
     let gq = "<tool_call>\n{\"name\": \"go\", \"arguments\": {\"x\":\"</tool_call>\"}}</tool_call>\x1e<tool_call>\nfree</tool_call>\n<tool_call>\n{\"name\":\"go\",\"arguments\":{}}\n</tool_call>";
     let kv = "\n<arg_key>x</arg_key>\t<arg_value>1</arg_value></tool_call>";
     let qim = "{\"x\":\"<|im_end|>\"}}</tool_call>";
@@ -327,4 +327,10 @@ fn messages_tool_choice() {
     h.unwrap().join().unwrap();
     let ((st, _), (ss, sse)) = run(&glm53v(&["<tool_call>go\nfree text"], None), &go);
     assert!(st == 500 && ss == 200 && failed(&sse, "\"tool_use\""));
+    let cut = glm53v(
+        &["<tool_call>go\nfree text"],
+        Some(tessera_tasks::api::Finish::Length),
+    );
+    let ((st, got), (_, sse)) = run(&cut, &go);
+    assert!(st == 200 && got["stop_reason"] == "max_tokens" && sse.contains("max_tokens"));
 }
