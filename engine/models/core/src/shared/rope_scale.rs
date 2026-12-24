@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use std::f64::consts::TAU;
+use tessera_trace::hf::{ROPE_PARAMETERS, ROPE_SCALING};
 use tessera_trace::{DimExpr, DimName, Embed, Model, Pairs, Tensor};
 
 /// Host rotary tables: two when scaled, else none.
@@ -60,6 +61,20 @@ impl Params {
     pub fn factor(&self) -> Result<f64, String> {
         self.factor
             .ok_or_else(|| "rope scaling without factor".to_string())
+    }
+}
+
+/// `rope_scaling`, else a typed `rope_parameters` as transformers 5 writes.
+pub fn scaling_params<'a>(
+    scaling: Option<&'a Params>,
+    parameters: Option<&'a Params>,
+) -> Option<(&'static str, &'a Params)> {
+    match (scaling, parameters) {
+        (Some(p), _) => Some((ROPE_SCALING.name, p)),
+        (None, Some(p)) if p.rope_type.is_some() || p.kind.is_some() => {
+            Some((ROPE_PARAMETERS.name, p))
+        }
+        _ => None,
     }
 }
 

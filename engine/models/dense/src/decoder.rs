@@ -4,7 +4,8 @@ use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::Swiglu;
 use tessera_models_core::shared::rope_scale::{
-    Base, Params, ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, scale, table_dims,
+    Base, Params, ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, scale, scaling_params,
+    table_dims,
 };
 use tessera_models_core::shared::{
     Attend, Dense, ExpertSet, PlainExperts, Side, Stack, Steps, TapSink, sparse_pick,
@@ -153,10 +154,11 @@ pub struct Config {
     pub tied: bool,
 }
 
-/// The scaled rotation `rope_scaling` sets, if any. Unknown kinds misfit.
+/// The config's scaled rotation, if any. Unknown kinds misfit.
 fn rope_scale(k: &mut Keys, theta: f32, dim: u64) -> Option<Scaled> {
-    let p: Option<Params> = k.or(&[ROPE_SCALING.name], None);
-    let p = p?;
+    let scaling: Option<Params> = k.or(&[ROPE_SCALING.name], None);
+    let parameters: Option<Params> = k.or(&[ROPE_PARAMETERS.name], None);
+    let (key, p) = scaling_params(scaling.as_ref(), parameters.as_ref())?;
     let base = Base {
         theta: f64::from(theta),
         dim,
@@ -164,12 +166,12 @@ fn rope_scale(k: &mut Keys, theta: f32, dim: u64) -> Option<Scaled> {
     };
     let scaled = p.name().and_then(|name| match name {
         "default" => Ok(None),
-        _ => scale(&p, &base).map(Some),
+        _ => scale(p, &base).map(Some),
     });
     match scaled {
         Ok(s) => s,
         Err(e) => {
-            k.misfit(ROPE_SCALING.name, e);
+            k.misfit(key, e);
             None
         }
     }
