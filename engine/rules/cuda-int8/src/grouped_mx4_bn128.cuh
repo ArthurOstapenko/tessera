@@ -14,7 +14,6 @@ struct alignas(16) mx4_smem_bn128 {
     };
     u32 rows[BM];
     Mx4Epi epi;
-    u32 exp_id;
 };
 static_assert(sizeof(mx4_smem_bn128<64u>) <= 82432u, "gu128_64 smem");
 static_assert(sizeof(mx4_smem_bn128<128u>) <= 99328u, "gu128 smem");
@@ -65,14 +64,18 @@ static __device__ __forceinline__ void mx4_bn128_st_packed_p(
     else mx4_bn128_st_packed<3u>(w_q, wr, half, v0, v1, v2);
 }
 
+static __device__ __forceinline__ u32 mx4_bn128_sc_lane(uint4 v, u32 sub) {
+    return (sub == 0u) ? v.x : ((sub == 1u) ? v.y : ((sub == 2u) ? v.z : v.w));
+}
+
 static __device__ __forceinline__ void mx4_bn128_st_planar(
-    u32 (&w_q)[256][8][4], u32 wr, u32 half, uint4 qa, uint4 qb, u32 ws_val) {
+    u32 (&w_q)[256][8][4], u32 wr, u32 half, uint4 qa, uint4 qb, u32 sc_val, bool write_sc) {
     u32 sw = (half << 2u) ^ (wr & 7u);
     *reinterpret_cast<uint2*>(&w_q[wr][sw][0]) = make_uint2(qa.x, qa.y);
     *reinterpret_cast<uint2*>(&w_q[wr][sw ^ 1u][0]) = make_uint2(qa.z, qa.w);
     *reinterpret_cast<uint2*>(&w_q[wr][sw ^ 2u][0]) = make_uint2(qb.x, qb.y);
     *reinterpret_cast<uint2*>(&w_q[wr][sw ^ 3u][0]) = make_uint2(qb.z, qb.w);
-    if (half == 0u) w_q[wr][wr & 7u][2] = ws_val;
+    if (write_sc) w_q[wr][(half ^ (wr & 7u))][2] = sc_val;
 }
 
 template <u32 BM, u32 NM, bool FULL, bool HOIST_SA>
@@ -144,15 +147,27 @@ static __device__ __forceinline__ void mx4_guq_bn128_body(
     u32 k_steps = k >> 7u;
 
     const u8* wrow = nullptr;
+    const u8* sp = nullptr;
     {
         u32 wr = tid >> 1u, half = tid & 1u, k_blks = k >> 5u;
-        if (tid == 0u) sm.exp_id = tile.e;
         if constexpr (PLANAR) {
-            u64 q_rb = u64(k) >> 1u, s_rb = u64(k_blks);
+            u64 q_rb = u64(k) >> 1u, s_rb = u64(k_blks), q_exp = u64(stride) * q_rb;
             u64 exp_off = u64(tile.e) * u64(stride) * (q_rb + s_rb);
             const u8* base = (wr < 128u ? wg : wu) + exp_off;
             u64 r_in = u64(tile.n0 + (wr & 127u));
             wrow = base + r_in * q_rb + (u64(half) << 5u);
+            if (half == 0u) {
+                sp = base + q_exp + r_in * s_rb;
+            } else if (wr < BM) {
+                u32 sr = sm.rows[wr];
+                if (sr != 0xFFFFFFFFu) {
+#if DS41_MX4_TILED_X != 0u
+                    sp = x_s + (u64(sr >> 7u) * u64(k >> 7u) * 128ull + u64(sr & 127u)) * 4ull;
+#else
+                    sp = x_s + u64(sr) * mx4_xs_stride(k_blks);
+#endif
+                }
+            }
         } else {
             wrow = (wr < 128u ? (tile.wb0 + u64(wr) * tile.rb)
                               : (tile.wb1 + u64(wr - 128u) * tile.rb)) + (u64(half) << 5u);
@@ -191,18 +206,20 @@ static __device__ __forceinline__ void mx4_guq_bn128_body(
             }
         }
         matmul::cp_commit();
-        if (t < BM) {
-            u32 sr = sm.rows[t];
-            if (sr != 0xFFFFFFFFu) {
+        if constexpr (!PLANAR) {
+            if (t < BM) {
+                u32 sr = sm.rows[t];
+                if (sr != 0xFFFFFFFFu) {
 #if DS41_MX4_TILED_X != 0u
-                u32 sv = __ldg(reinterpret_cast<const u32*>(
-                    x_s + (u64(sr >> 7u) * u64(k >> 7u) * 128ull + u64(sr & 127u)) * 4ull
-                    + (u64(ks) << 9u)));
+                    u32 sv = __ldg(reinterpret_cast<const u32*>(
+                        x_s + (u64(sr >> 7u) * u64(k >> 7u) * 128ull + u64(sr & 127u)) * 4ull
+                        + (u64(ks) << 9u)));
 #else
-                u32 sv = __ldg(reinterpret_cast<const u32*>(
-                    x_s + u64(sr) * mx4_xs_stride(k >> 5u) + (ks << 2u)));
+                    u32 sv = __ldg(reinterpret_cast<const u32*>(
+                        x_s + u64(sr) * mx4_xs_stride(k >> 5u) + (ks << 2u)));
 #endif
-                sm.w_q[st][t][1u ^ (t & 7u)][2] = sv;
+                    sm.w_q[st][t][1u ^ (t & 7u)][2] = sv;
+                }
             }
         }
     };
@@ -212,6 +229,19 @@ static __device__ __forceinline__ void mx4_guq_bn128_body(
             const u8* wp = wrow + (u64(ks) << 6u);
             rw0 = mx4_ld_ev256_4(wp, w_pol);
             rw1 = mx4_ld_ev256_4(wp + 16u, w_pol);
+            if (sp) {
+#if DS41_MX4_TILED_X != 0u
+                if ((threadIdx.x & 1u) != 0u) {
+                    rw2.x = __ldg(reinterpret_cast<const u32*>(sp + (u64(ks) << 9u)));
+                } else if ((ks & 3u) == 0u) {
+                    rw2 = __ldg(reinterpret_cast<const uint4*>(sp + (u64(ks) << 2u)));
+                }
+#else
+                if ((ks & 3u) == 0u) {
+                    rw2 = __ldg(reinterpret_cast<const uint4*>(sp + (u64(ks) << 2u)));
+                }
+#endif
+            }
         } else {
             const u8* wp = wrow + ((ks * 68u) & ~15u);
             rw0 = mx4_ld_ev256_4(wp, w_pol);
@@ -220,15 +250,13 @@ static __device__ __forceinline__ void mx4_guq_bn128_body(
         }
     };
     auto st_w_planar = [&](u32 st, u32 ks) {
-        u32 tw = threadIdx.x, wr = tw >> 1u, half = tw & 1u, ws_val = 0x7F7F7F7Fu;
-        if (half == 0u) {
-            u64 q_rb = u64(k) >> 1u, s_rb = u64(k >> 5u), q_exp = u64(stride) * q_rb;
-            u64 exp_off = u64(sm.exp_id) * u64(stride) * (q_rb + s_rb);
-            const u8* base = (wr < 128u ? wg : wu) + exp_off + q_exp;
-            u64 r_in = u64(sm.epi.n0 + (wr & 127u));
-            ws_val = __ldg(reinterpret_cast<const u32*>(base + r_in * s_rb + (ks << 2u)));
-        }
-        mx4_bn128_st_planar(sm.w_q[st], wr, half, rw0, rw1, ws_val);
+        u32 tw = threadIdx.x, wr = tw >> 1u, half = tw & 1u;
+#if DS41_MX4_TILED_X != 0u
+        u32 sc_val = (half != 0u) ? rw2.x : mx4_bn128_sc_lane(rw2, ks & 3u);
+#else
+        u32 sc_val = mx4_bn128_sc_lane(rw2, ks & 3u);
+#endif
+        mx4_bn128_st_planar(sm.w_q[st], wr, half, rw0, rw1, sc_val, sp != nullptr);
     };
 
     float acc[NM][4][4] = {};
@@ -244,7 +272,6 @@ static __device__ __forceinline__ void mx4_guq_bn128_body(
         ld_w(0u, false);
         u32 tw = threadIdx.x;
         if constexpr (PLANAR) {
-            prim::block_sync();
             st_w_planar(0u, 0u);
         } else {
             mx4_bn128_st_packed<0u>(sm.w_q[0], tw >> 1u, tw & 1u, rw0, rw1, rw2);
