@@ -860,6 +860,7 @@ fn match_routed_ffn(
         UpStage::Relu2(r) => (r.clamp_bits, r.flags as u8),
     };
     let dmw = use_dmw(dmix_res == 0, tune.w4a8_wide(), m.x_rows, &ds, tile_m);
+    let gu_gm = u(tune.group_m()).or_else(|| (planar && sm121 && tile_m == TILE).then_some(6));
     let gu = GroupedMx4 {
         out_form,
         fused: is_swiglu,
@@ -887,7 +888,7 @@ fn match_routed_ffn(
         max_tiles,
         sort_blocks,
         min_blocks: u(tune.min_blocks()),
-        group_m: u(tune.group_m()),
+        group_m: gu_gm,
         rows: gs.rows,
         n: gs.n(),
         k: gs.k(),
@@ -926,6 +927,7 @@ fn match_routed_ffn(
             tune.dmix_gn_max_rpe(),
         ),
         dmix_evict: dmix_evict_eff(tune.dmix_evict(), ds.planar, sm121, dmix_res, target.rows),
+        group_m: u(tune.group_m()),
         n: ds.n(),
         k: ds.k(),
         stride: ds.n(),

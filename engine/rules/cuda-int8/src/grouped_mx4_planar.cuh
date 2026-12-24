@@ -92,28 +92,79 @@ static __device__ __forceinline__ Mx4PlInit mx4_pl_init(
     return {k_steps, q_rb, wg_q, wu_q, sp, s_cur, s_cur};
 }
 
+static __device__ __forceinline__ u64 mx4_evict_last_pol() {
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
+static __device__ __forceinline__ void mx4_pl_cp16_hint(void* dst, const void* src, u64 pol) {
+    u32 smem_addr = static_cast<u32>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+                 :: "r"(smem_addr), "l"(src), "l"(pol)
+                 : "memory");
+}
+
+static __device__ __forceinline__ void mx4_pl_cp16_hint256(void* dst, const void* src, u64 pol) {
+    u32 smem_addr = static_cast<u32>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global.L2::256B.L2::cache_hint [%0], [%1], 16, %2;"
+                 :: "r"(smem_addr), "l"(src), "l"(pol)
+                 : "memory");
+}
+
+template <u32 NM>
+static __device__ __forceinline__ u32 mx4_pl_mmask(u32 warp_m0, u32 n_tok) {
+    u32 m_mask = 0u;
+#pragma unroll
+    for (u32 mi = 0u; mi < NM; mi++) {
+        if (warp_m0 + (mi << 4u) < n_tok) m_mask |= (1u << mi);
+    }
+    return m_mask;
+}
+
+template <u32 NA>
+struct Mx4PlA {
+    const u8* ptr[NA];
+    u32 off[NA];
+
+    __device__ __forceinline__ void cp(u32* aq_st, u32 aoff) const {
+#pragma unroll
+        for (u32 j = 0u; j < NA; j++) {
+            if (ptr[j]) matmul::cp16(aq_st + off[j], ptr[j] + aoff, true);
+        }
+    }
+
+    __device__ __forceinline__ void cp_hint(u32* aq_st, u32 aoff, u64 pol) const {
+#pragma unroll
+        for (u32 j = 0u; j < NA; j++) {
+            if (ptr[j]) mx4_pl_cp16_hint(aq_st + off[j], ptr[j] + aoff, pol);
+        }
+    }
+};
+
 template <u32 ST, u32 BM, u32 THR, u32 NA>
-static __device__ __forceinline__ void mx4_pl_init_a(
-    u32 tid, u32 k, const u8* x_q, const u32 (&rows)[BM], u32 (&a_q)[ST][2][BM][16],
-    const u8* (&ap)[NA], u32 (&a_off)[NA]) {
+static __device__ __forceinline__ Mx4PlA<NA> mx4_pl_init_a(
+    u32 tid, u32 k, const u8* x_q, const u32 (&rows)[BM], u32 (&a_q)[ST][2][BM][16]) {
     constexpr u32 KH_SH = (BM == 64u) ? 10u : 11u;
+    Mx4PlA<NA> out = {};
 #pragma unroll
     for (u32 j = 0u; j < NA; j++) {
         u32 u = tid + j * THR;
         if (u < (BM << 3u)) {
             u32 r = u >> 3u, c16 = u & 7u, sr = rows[r];
-            a_off[j] = ((c16 >> 2u) << KH_SH) | (r << 4u) | mx4_swiz16(r, c16 & 3u);
+            out.off[j] = ((c16 >> 2u) << KH_SH) | (r << 4u) | mx4_swiz16(r, c16 & 3u);
             if (sr != 0xFFFFFFFFu) {
-                ap[j] = x_q + u64(sr) * mx4_xq_stride(k) + (c16 << 4u);
+                out.ptr[j] = x_q + u64(sr) * mx4_xq_stride(k) + (c16 << 4u);
             } else {
 #pragma unroll
                 for (u32 s = 0u; s < ST; s++) {
-                    *reinterpret_cast<uint4*>(&a_q[s][0][0][0] + a_off[j]) =
+                    *reinterpret_cast<uint4*>(&a_q[s][0][0][0] + out.off[j]) =
                         make_uint4(0u, 0u, 0u, 0u);
                 }
             }
         }
     }
+    return out;
 }
 
 // Quantizes 16 floats to MXFP8 and writes with evict-first hint.
@@ -231,9 +282,8 @@ static __device__ __forceinline__ void mx4_gu96_epi128(
 static __device__ __forceinline__ void mx4_guq_bn96p64_body(
     const u8* x_q, u32 k, const Mx4GuTile& tile, Mx4PlInit& p, mx4_smem_pl<2u, 64u>& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 wm = warp >> 2u, wn = warp & 3u, warp_m0 = tile.m0 + (wm << 5u), m_mask = 0u;
-    if (warp_m0 < tile.n_tok) m_mask |= 1u;
-    if (warp_m0 + 16u < tile.n_tok) m_mask |= 2u;
+    u32 wm = warp >> 2u, wn = warp & 3u;
+    u32 m_mask = mx4_pl_mmask<2u>(tile.m0 + (wm << 5u), tile.n_tok);
     u32 wr0 = tid >> 2u, wc0 = tid & 3u, wsw = mx4_swiz16(wr0, wc0);
     const u8* wp[3] = {
         p.wg_q + u64(tile.n0 + wr0) * p.q_rb + (wc0 << 4u),
@@ -241,17 +291,12 @@ static __device__ __forceinline__ void mx4_guq_bn96p64_body(
                    : (p.wu_q + u64(tile.n0 + wr0 - 32u) * p.q_rb)) + (wc0 << 4u),
         p.wu_q + u64(tile.n0 + wr0 + 32u) * p.q_rb + (wc0 << 4u),
     };
-    const u8* ap[2] = {};
-    u32 a_off[2] = {};
-    mx4_pl_init_a<2u, 64u, 256u, 2u>(tid, k, x_q, sm.rows, sm.a_q, ap, a_off);
+    auto a = mx4_pl_init_a<2u, 64u, 256u, 2u>(tid, k, x_q, sm.rows, sm.a_q);
     u64 w_pol = mx4_evict_pol();
     uint4 rw[3];
     auto issue = [&](u32 st, u32 ks) {
-        u32 qoff = ks << 6u, aoff = ks << 7u, *aq_st = &sm.a_q[st][0][0][0];
-#pragma unroll
-        for (u32 j = 0u; j < 2u; j++) {
-            if (ap[j]) matmul::cp16(aq_st + a_off[j], ap[j] + aoff, true);
-        }
+        u32 qoff = ks << 6u, aoff = ks << 7u;
+        a.cp(&sm.a_q[st][0][0][0], aoff);
         matmul::cp_commit();
 #pragma unroll
         for (u32 j = 0u; j < 3u; j++) rw[j] = mx4_ld_evict4(wp[j] + qoff, w_pol);
@@ -328,25 +373,18 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
     const u8* x_q, u32 k, const Mx4GuTile& tile, Mx4PlInit& p, mx4_smem_pl<3u, 128u>& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 wm = (warp >= 6u) ? 1u : 0u, wn = warp - wm * 6u;
-    u32 warp_m0 = tile.m0 + (wm << 6u), m_mask = 0u;
-#pragma unroll
-    for (u32 mi = 0u; mi < 4u; mi++) {
-        if (warp_m0 + (mi << 4u) < tile.n_tok) m_mask |= (1u << mi);
-    }
+    u32 m_mask = mx4_pl_mmask<4u>(tile.m0 + (wm << 6u), tile.n_tok);
     u32 wr0 = tid >> 2u, wc0 = tid & 3u, wr1 = wr0 + 96u, wsw = mx4_swiz16(wr0, wc0);
     const u8* wp0 = p.wg_q + u64(tile.n0 + wr0) * p.q_rb + (wc0 << 4u);
     const u8* wp1 = p.wu_q + u64(tile.n0 + wr0) * p.q_rb + (wc0 << 4u);
-    const u8* ap[3] = {};
-    u32 a_off[3] = {};
-    mx4_pl_init_a<3u, 128u, 384u, 3u>(tid, k, x_q, sm.rows, sm.a_q, ap, a_off);
+    auto a = mx4_pl_init_a<3u, 128u, 384u, 3u>(tid, k, x_q, sm.rows, sm.a_q);
+    u64 w_pol = (tile.n_tok <= 128u) ? mx4_evict_pol() : mx4_norm_pol();
+    u64 a_pol = mx4_evict_last_pol();
     auto issue = [&](u32 st, u32 ks) {
-        u32 qoff = ks << 6u, aoff = ks << 7u, *aq_st = &sm.a_q[st][0][0][0];
-        matmul::cp16(&sm.w_q[st][wr0][wsw], wp0 + qoff, true);
-        matmul::cp16(&sm.w_q[st][wr1][wsw], wp1 + qoff, true);
-#pragma unroll
-        for (u32 j = 0u; j < 3u; j++) {
-            if (ap[j]) matmul::cp16(aq_st + a_off[j], ap[j] + aoff, true);
-        }
+        u32 qoff = ks << 6u, aoff = ks << 7u;
+        mx4_pl_cp16_hint256(&sm.w_q[st][wr0][wsw], wp0 + qoff, w_pol);
+        mx4_pl_cp16_hint256(&sm.w_q[st][wr1][wsw], wp1 + qoff, w_pol);
+        a.cp_hint(&sm.a_q[st][0][0][0], aoff, a_pol);
         matmul::cp_commit();
         mx4_pl_scwr(tid, ks, p.k_steps, p.sp, p.s_cur, p.s_nxt, sm.w_s[st], sm.a_s[st]);
     };
