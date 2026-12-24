@@ -632,6 +632,7 @@ fn repack_graph(
     }
     let only_quant = quant.iter().any(|&q| q);
     let tp_dn = parts.ranks() <= 1 || matches!(moe, MoeShard::Tp);
+    let p4_128 = Repack::named("mxfp4p", [128, 512], 512);
     let p4_dn = tp_dn
         .then(|| Repack::named("mxfp4p", [256, 64], 64))
         .flatten();
@@ -640,7 +641,7 @@ fn repack_graph(
             && let Some((Some(_), _)) = fixed_shape(graph, &graph.weights[idx].ty.shape.0)
         {
             return match path.last() {
-                Some(PathSeg::Field(f)) if f == "gate" || f == "up" => [Some(p4), None],
+                Some(PathSeg::Field(f)) if f == "gate" || f == "up" => [Some(p4), p4_128],
                 Some(PathSeg::Field(f)) if f == "down" => [p4_dn, None],
                 _ => [None, None],
             };

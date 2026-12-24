@@ -344,31 +344,28 @@ fn repacks_moe_modes() {
     };
     let res = [f("layers"), PathSeg::Index(1), f("attn_res")];
     let o = [f("layers"), PathSeg::Index(1), f("kda"), f("o")];
-    // Dual weight-dtype repacks mxfp4p experts and mxfp8p dense.
+    // Dual repack handles N%96 and N%128 mxfp4p experts.
     let (mx4, mx8) = (named("mxfp4").unwrap(), named("mxfp8").unwrap());
-    let mut cfg2 = KCfg::kimi_k31_small();
-    cfg2.stack = Stack::sized([64, 1024, 2, 4, 192, 576], 1, 16);
-    (cfg2.routed_hidden, cfg2.experts, cfg2.layers) = (1024, 4, vec![Mixing::Kda; 2]);
-    let mut b2 = bundle_of(
-        kstep::<Moe>(&cfg2),
-        Weights::Streamed(Box::new(NoStream(Vec::new()))),
-    );
+    let up = [f("layers"), PathSeg::Index(1), f("moe"), f("up")];
+    let (wf, hf) = (Some("mxfp4p,mxfp8p"), Some("native"));
     let mut p2 = Pins::all(mx8);
     p2.named
         .extend(["gate", "up", "down"].map(|s| (format!("layers.1.moe.{s}"), mx4)));
-    b2.pins = Some(p2);
-    let dual = repack_weights(
-        b2,
-        Some("mxfp4p,mxfp8p"),
-        Some("native"),
-        &Parts::even(1),
-        MoeShard::Tp,
-    )
-    .unwrap();
-    assert_eq!(
-        forms(&dual, [&gate, &down, &o]),
-        ["mxfp4p", "mxfp4p", "mxfp8p"]
-    );
+    for (ffn, r) in [(576, 1), (2048, 4)] {
+        let mut c = KCfg::kimi_k31_small();
+        c.stack = Stack::sized([64, 1024, 2, 4, 192, ffn], 1, 16);
+        (c.routed_hidden, c.experts, c.layers) = (1024, 4, vec![Mixing::Kda; 2]);
+        let mut b = bundle_of(
+            kstep::<Moe>(&c),
+            Weights::Streamed(Box::new(NoStream(vec![]))),
+        );
+        b.pins = Some(p2.clone());
+        let d = repack_weights(b, wf, hf, &Parts::even(r), MoeShard::Tp).unwrap();
+        assert_eq!(
+            forms(&d, [&gate, &up, &down, &o]),
+            ["mxfp4p", "mxfp4p", "mxfp4p", "mxfp8p"]
+        );
+    }
     // Dual repack keeps native bf16 and upgrades stacked wo_a.
     let mut dcfg = tessera_engine::ds41::Config::ds41_small();
     dcfg.stack = Stack::sized([64, 512, 2, 8, 64, 512], 1, 16);
