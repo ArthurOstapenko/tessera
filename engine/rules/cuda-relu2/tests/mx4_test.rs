@@ -93,8 +93,10 @@ fn ds41_pmx4_parity() {
     assert_eq!(p_add.steps.last().unwrap().kernel.name(), "ds41_mx4_dmix");
     assert_eq!(p_add.steps.len(), p64.steps.len());
     let g_real = moe_down_graph(384, [384, 6, 5120, 576], 10.0);
+    let p_real1 = lower(&g_real, 0, &[(Rows, 1)], &dev).unwrap();
     assert!(
-        has_k(&g_real, 1, "ds41_pmx4_dmix")
+        has_entry(&p_real1, "ds41_pmx4_gu_nar")
+            && has_k(&g_real, 1, "ds41_pmx4_dmix")
             && has_k(&g_real, 5, "ds41_pmx4_dgrp")
             && has_k(&g_real, 96, "ds41_pmx4_dgrp")
             && has_k(&g_real, 384, "ds41_mx4_dmix")
@@ -114,19 +116,17 @@ fn ds41_pmx4_parity() {
     let mut rng = Noise(0x504D_5834);
     #[rustfmt::skip]
     let cases = [(1usize, 16u64, 6u64, 512u64, 576u64, 10.0f32, true), (1, 16, 6, 1024, 576, 10.0, false),
-        (5, 16, 6, 512, 576, 10.0, true), (5, 8, 6, 1024, 576, 0.0, false),
-        (1, 16, 6, 1024, 576, 10.0, true), (5, 8, 6, 1024, 576, 10.0, true),
+        (1, 16, 6, 2048, 512, 10.0, true), (1, 16, 6, 2048, 512, 10.0, false), (5, 16, 6, 512, 576, 10.0, true),
+        (5, 8, 6, 1024, 576, 0.0, false), (1, 16, 6, 1024, 576, 10.0, true), (5, 8, 6, 1024, 576, 10.0, true),
         (64, 16, 6, 512, 576, 10.0, true), (64, 16, 6, 512, 576, 10.0, false),
         (192, 16, 6, 512, 576, 10.0, true), (192, 16, 6, 512, 576, 10.0, false)];
     for (rows, ex, tk, hid, ffn, lim, bf16) in cases {
         let add_b = rows >= 64;
-        let g = {
-            let base = moe_down_graph(256, [ex, tk, hid, ffn], lim);
-            if add_b {
-                with_bias_out(base, hid)
-            } else {
-                base
-            }
+        let base = moe_down_graph(256, [ex, tk, hid, ffn], lim);
+        let g = if add_b {
+            with_bias_out(base, hid)
+        } else {
+            base
         };
         let io = if bf16 { BF16_FORM } else { F32_FORM };
         let mut d = Device::default()

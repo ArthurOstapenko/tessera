@@ -101,7 +101,7 @@ fn zskip_source(k: &Pmx4Zskip) -> Source {
     let evict = if k.mode == 2 { 0 } else { k.evict };
     let (x_bf16, y_bf16) =
         [(k.x_bf16, false), (k.x_bf16, false), (k.x_bf16, k.y_bf16)][k.mode as usize];
-    pmx4_source(entry, kind, evict, mb, x_bf16, y_bf16, 0)
+    pmx4_source(entry, kind, evict, mb, 0, (x_bf16, y_bf16), 0)
 }
 
 fn zskip_launches(k: &Pmx4Zskip, step: &Step) -> Vec<Launch> {
