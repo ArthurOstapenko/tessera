@@ -771,10 +771,8 @@ impl Template {
                 ));
             }
         }
-        let mut prefix = String::from("[[tessera_img_slot_");
-        while has_text(messages, &prefix) {
-            prefix.push('_');
-        }
+        let base = "[[tessera_img_slot_";
+        let prefix = format!("{base}{}", "_".repeat(free_run(messages, base)));
         let sub = with_sentinels(messages, &prefix);
         let mut fallback = options.clone();
         if fallback.think.is_none() && self.flags.closes_open_think {
@@ -889,22 +887,31 @@ fn text_arguments(messages: &[Message]) -> Option<Vec<Message>> {
     Some(out)
 }
 
+/// Each message's content and text parts.
+fn texts(messages: &[Message]) -> impl Iterator<Item = &str> {
+    messages.iter().flat_map(|m| {
+        let parts = m.parts.iter().flatten().filter_map(|p| match p {
+            MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        m.content.as_deref().into_iter().chain(parts)
+    })
+}
+
 fn has_text(messages: &[Message], needle: &str) -> bool {
-    for m in messages {
-        if m.content.as_deref().is_some_and(|s| s.contains(needle)) {
-            return true;
-        }
-        if let Some(parts) = &m.parts {
-            for p in parts {
-                if let MessagePart::Text { text } = p
-                    && text.contains(needle)
-                {
-                    return true;
-                }
-            }
+    texts(messages).any(|s| s.contains(needle))
+}
+
+/// One more `_` than any run after `base` in the texts.
+fn free_run(messages: &[Message], base: &str) -> usize {
+    let mut most = 0;
+    for text in texts(messages) {
+        for (at, _) in text.match_indices(base) {
+            let tail = &text.as_bytes()[at + base.len()..];
+            most = most.max(1 + tail.iter().take_while(|&&b| b == b'_').count());
         }
     }
-    false
+    most
 }
 
 fn count_images(messages: &[Message]) -> usize {
