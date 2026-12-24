@@ -327,7 +327,7 @@
       "call_prefix": [
         {
           "name": "ping",
-          "want": "<ctrl3>{\"name\": \"ping\", \"arguments\": "
+          "want": "<ctrl3>{\"name\": \"ping\", \"arguments\":"
         }
       ]
     },
