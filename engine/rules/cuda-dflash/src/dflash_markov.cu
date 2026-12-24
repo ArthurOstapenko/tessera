@@ -1,11 +1,12 @@
-// Fused CUDA DSpark Markov and confidence head kernels.
+// Fused CUDA and HIP DSpark Markov and confidence head kernels.
 
 #include <tessera/1/core>
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
+#if defined(TESSERA_CUDA)
 #ifndef DM_THREADS
 #define DM_THREADS 128u
 #endif
@@ -16,11 +17,41 @@ using namespace tessera;
 #define DM_STEP_MIN_BLOCKS 6u
 #endif
 #endif
-
+#define DM_LANES 32u
 #define DM_WARPS (DM_THREADS >> 5u)
+#define DM_BOUNDS __launch_bounds__(DM_THREADS)
+#define DM_STEP_BOUNDS __launch_bounds__(DM_THREADS, DM_STEP_MIN_BLOCKS)
+#define DM_SYM(n) cuda_dspark_##n
+#else
+#ifndef TESSERA_LANES
+#define TESSERA_LANES 32u
+#endif
+#ifndef RDM_WAVES
+#define RDM_WAVES 4u
+#endif
+#define DM_LANES TESSERA_LANES
+#define DM_WARPS RDM_WAVES
+#define DM_THREADS (RDM_WAVES * TESSERA_LANES)
+#if defined(RDM_WAVES_PER_EU) && RDM_WAVES_PER_EU > 0
+#define DM_BOUNDS __launch_bounds__(DM_THREADS) __attribute__((amdgpu_waves_per_eu(RDM_WAVES_PER_EU, 16)))
+#else
+#define DM_BOUNDS __launch_bounds__(DM_THREADS)
+#endif
+#define DM_STEP_BOUNDS DM_BOUNDS
+#define DM_SYM(n) rocm_dspark_##n
+#endif
+
 #define DM_NEG_INF (__uint_as_float(0xff800000u))
 
 namespace {
+
+TESSERA_FN void dm_barrier() {
+#if defined(TESSERA_CUDA)
+    __syncthreads();
+#else
+    prim::lds_barrier();
+#endif
+}
 
 TESSERA_FN float dm_ld1(const void* p, u64 o, bool bf16) {
     if (bf16) {
@@ -60,31 +91,42 @@ TESSERA_FN u32 dm_f2u(float f) {
     return (f >= 4294967296.0f) ? 0xffffffffu : static_cast<u32>(f);
 }
 
-TESSERA_FN void dm_chunk_bounds(
-    u32 width, u32 parts, u32 part, bool aligned4, u32& from, u32& to) {
-    if (aligned4) {
-        const u64 w4 = static_cast<u64>(width >> 2u);
-        const u64 span4 = (w4 + static_cast<u64>(parts) - 1ull) / static_cast<u64>(parts);
-        const u64 f4 = static_cast<u64>(part) * span4;
-        const u64 t4 = (f4 + span4 < w4) ? (f4 + span4) : w4;
-        from = static_cast<u32>((f4 < w4 ? f4 : w4) << 2u);
-        to = static_cast<u32>(t4 << 2u);
-    } else {
-        const u64 w = static_cast<u64>(width);
-        const u64 span = (w + static_cast<u64>(parts) - 1ull) / static_cast<u64>(parts);
-        const u64 f = static_cast<u64>(part) * span;
-        const u64 t = (f + span < w) ? (f + span) : w;
-        from = static_cast<u32>(f < w ? f : w);
-        to = static_cast<u32>(t);
+TESSERA_FN u32 dm_vec_shift(u32 width, bool bf16) {
+#if defined(TESSERA_HIP)
+    if (bf16 && (width & 7u) == 0u) {
+        return 3u;
     }
+#else
+    (void)bf16;
+#endif
+    return ((width & 3u) == 0u) ? 2u : 0u;
+}
+
+TESSERA_FN void dm_span(u32 width, u32 parts, u32 part, u32 shift, u32& from, u32& to) {
+    const u64 wu = static_cast<u64>(width >> shift);
+    const u64 span = (wu + static_cast<u64>(parts) - 1ull) / static_cast<u64>(parts);
+    const u64 fu = static_cast<u64>(part) * span;
+    const u64 tu = (fu + span < wu) ? (fu + span) : wu;
+    from = static_cast<u32>((fu < wu ? fu : wu) << shift);
+    to = static_cast<u32>(tu << shift);
 }
 
 TESSERA_FN float dm_warp_sum0(float v) {
+#if defined(TESSERA_CUDA)
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_down_sync(0xffffffffu, v, off);
     }
     return v;
+#elif defined(__GFX12__) && TESSERA_LANES == 32
+    return prim::wave_sum_f32(v);
+#else
+#pragma unroll
+    for (u32 d = DM_LANES >> 1u; d > 0u; d >>= 1u) {
+        v += __shfl_xor(v, static_cast<int>(d));
+    }
+    return v;
+#endif
 }
 
 TESSERA_FN float dm_dot_bf16x8_x(
@@ -109,257 +151,91 @@ TESSERA_FN void dm_better(float& bv, u32& bi, float v, u32 i) {
 
 TESSERA_FN void dm_warp_max(float& v, u32& i) {
 #pragma unroll
-    for (u32 d = 16u; d > 0u; d >>= 1u) {
+    for (u32 d = DM_LANES >> 1u; d > 0u; d >>= 1u) {
+#if defined(TESSERA_CUDA)
         const float ov = __shfl_xor_sync(0xffffffffu, v, static_cast<int>(d));
         const u32 oi = __shfl_xor_sync(0xffffffffu, i, static_cast<int>(d));
+#else
+        const float ov = prim::wave_xor_f32(v, d);
+        const u32 oi = prim::wave_xor_u32(i, d);
+#endif
         dm_better(v, i, ov, oi);
     }
 }
 
 TESSERA_FN void dm_block_max(float& v, u32& i, float* smem_v, u32* smem_i) {
     dm_warp_max(v, i);
-    const u32 tid = threadIdx.x;
-    const u32 lane = tid & 31u;
-    const u32 warp = tid >> 5u;
-    if (lane == 0u) {
-        smem_v[warp] = v;
-        smem_i[warp] = i;
-    }
-    __syncthreads();
-    if (warp == 0u) {
-        float wv = (lane < DM_WARPS) ? smem_v[lane] : DM_NEG_INF;
-        u32 wi = (lane < DM_WARPS) ? smem_i[lane] : 0xffffffffu;
-        dm_warp_max(wv, wi);
+    if constexpr (DM_WARPS == 1u) {
+        (void)smem_v;
+        (void)smem_i;
+    } else {
+        const u32 tid = threadIdx.x;
+        const u32 lane = tid & (DM_LANES - 1u);
+        const u32 warp = tid / DM_LANES;
         if (lane == 0u) {
-            smem_v[0] = wv;
-            smem_i[0] = wi;
+            smem_v[warp] = v;
+            smem_i[warp] = i;
         }
+        dm_barrier();
+        if (warp == 0u) {
+            v = (lane < DM_WARPS) ? smem_v[lane] : DM_NEG_INF;
+            i = (lane < DM_WARPS) ? smem_i[lane] : 0xffffffffu;
+            dm_warp_max(v, i);
+        }
+        dm_barrier();
     }
-    __syncthreads();
-    v = smem_v[0];
-    i = smem_i[0];
 }
 
 TESSERA_FN void dm_scan_range(
-    const void* x,
-    u64 row_off,
-    u32 from,
-    u32 to,
-    u32 width,
-    bool bf16,
-    bool aligned4,
-    float& best,
-    u32& arg) {
+    const void* x, u64 row_off, u32 from, u32 to, u32 width, bool bf16, u32 shift,
+    float& best, u32& arg) {
     const u32 tid = threadIdx.x;
     best = DM_NEG_INF;
     arg = width;
-    if (aligned4) {
+#if defined(TESSERA_HIP)
+    if (shift == 3u) {
+        const u16* xp = static_cast<const u16*>(x) + row_off;
+        for (u32 i = from + (tid << 3u); i < to; i += (DM_THREADS << 3u)) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(xp + i);
+            const u32 ws[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (u32 k = 0u; k < 4u; k++) {
+                const float a = prim::from_bf16(u16(ws[k]));
+                const float b = prim::from_bf16(u16(ws[k] >> 16u));
+                if (a > best) { best = a; arg = i + (k << 1u); }
+                if (b > best) { best = b; arg = i + (k << 1u) + 1u; }
+            }
+        }
+        return;
+    }
+#endif
+    if (shift == 2u) {
         for (u32 i = from + tid * 4u; i < to; i += DM_THREADS * 4u) {
             const float4 v = dm_ld4(x, row_off + static_cast<u64>(i), bf16);
-            if (v.x > best) {
-                best = v.x;
-                arg = i;
-            }
-            if (v.y > best) {
-                best = v.y;
-                arg = i + 1u;
-            }
-            if (v.z > best) {
-                best = v.z;
-                arg = i + 2u;
-            }
-            if (v.w > best) {
-                best = v.w;
-                arg = i + 3u;
-            }
+            if (v.x > best) { best = v.x; arg = i; }
+            if (v.y > best) { best = v.y; arg = i + 1u; }
+            if (v.z > best) { best = v.z; arg = i + 2u; }
+            if (v.w > best) { best = v.w; arg = i + 3u; }
         }
     } else {
         for (u32 i = from + tid; i < to; i += DM_THREADS) {
             const float v = dm_ld1(x, row_off + static_cast<u64>(i), bf16);
-            if (v > best) {
-                best = v;
-                arg = i;
-            }
+            if (v > best) { best = v; arg = i; }
         }
     }
 }
 
-TESSERA_FN const void* dm_pick16(
-    u32 idx,
-    const void* p0,
-    const void* p1,
-    const void* p2,
-    const void* p3,
-    const void* p4,
-    const void* p5,
-    const void* p6,
-    const void* p7,
-    const void* p8,
-    const void* p9,
-    const void* p10,
-    const void* p11,
-    const void* p12,
-    const void* p13,
-    const void* p14,
-    const void* p15) {
-    switch (idx) {
-        case 0u: return p0;
-        case 1u: return p1;
-        case 2u: return p2;
-        case 3u: return p3;
-        case 4u: return p4;
-        case 5u: return p5;
-        case 6u: return p6;
-        case 7u: return p7;
-        case 8u: return p8;
-        case 9u: return p9;
-        case 10u: return p10;
-        case 11u: return p11;
-        case 12u: return p12;
-        case 13u: return p13;
-        case 14u: return p14;
-        default: return p15;
-    }
-}
-
-}  // namespace
-
-// Gathers only slot-0 anchor embeddings from block tokens.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_anchor(
-    const void* __restrict__ table,
-    const u32* __restrict__ block_tokens,
-    void* __restrict__ out,
-    u32 picks,
-    u32 block,
-    u32 rank,
-    u32 vocab,
-    u32 first,
-    u32 flags) {
-    const u32 r4 = rank >> 2u;
-    const u32 gid = blockIdx.x * DM_THREADS + threadIdx.x;
-    if (gid >= picks * r4) {
-        return;
-    }
-    const u32 p = gid / r4;
-    const u32 c = (gid % r4) << 2u;
-    const u32 id = block_tokens[p * block];
-    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (id >= first && (id - first) < vocab) {
-        const u64 src = static_cast<u64>(id - first) * static_cast<u64>(rank) + c;
-        v = dm_ld4(table, src, (flags & 1u) != 0u);
-        if ((flags & 4u) != 0u && (flags & 1u) == 0u) {
-            v = dm_maybe_bf16_4(v, true);
-        }
-    }
-    const u64 dst = static_cast<u64>(p) * static_cast<u64>(rank) + c;
-    if ((flags & 2u) != 0u) {
-        *reinterpret_cast<uint2*>(static_cast<u16*>(out) + dst) =
-            make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
-    } else {
-        *reinterpret_cast<float4*>(static_cast<float*>(out) + dst) = v;
-    }
-}
-
-// Single-stage argmax over BF16 or F32 rows.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_argmax(
-    const void* __restrict__ x,
-    u32* __restrict__ out,
-    u32 rows,
-    u32 width,
-    u32 first,
-    u32 whole,
-    u32 flags) {
-    const u32 row = blockIdx.x;
-    if (row >= rows) {
-        return;
-    }
-    const bool x_bf16 = (flags & 1u) != 0u;
+TESSERA_FN void dm_argmax_row(
+    const void* x, u32 row, u32 width, bool bf16, float& best, u32& arg) {
     const u64 row_off = static_cast<u64>(row) * static_cast<u64>(width);
-    float best;
-    u32 arg;
-    dm_scan_range(x, row_off, 0u, width, width, x_bf16, (width & 3u) == 0u, best, arg);
+    dm_scan_range(x, row_off, 0u, width, width, bf16, dm_vec_shift(width, bf16), best, arg);
     __shared__ float smem_v[DM_WARPS];
     __shared__ u32 smem_i[DM_WARPS];
     dm_block_max(best, arg, smem_v, smem_i);
-    if (threadIdx.x == 0u) {
-        out[row] = (arg < width) ? (first + arg) : whole;
-    }
 }
 
-// Single-stage argmax emitting `[val, global_idx_f32]` pairs.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_argmax_pair(
-    const void* __restrict__ x,
-    float* __restrict__ out,
-    u32 rows,
-    u32 width,
-    u32 first,
-    u32 whole,
-    u32 flags) {
-    const u32 row = blockIdx.x;
-    if (row >= rows) {
-        return;
-    }
-    const bool x_bf16 = (flags & 1u) != 0u;
-    const bool val_bf16 = (flags & 2u) != 0u;
-    const u64 row_off = static_cast<u64>(row) * static_cast<u64>(width);
-    float best;
-    u32 arg;
-    dm_scan_range(x, row_off, 0u, width, width, x_bf16, (width & 3u) == 0u, best, arg);
-    __shared__ float smem_v[DM_WARPS];
-    __shared__ u32 smem_i[DM_WARPS];
-    dm_block_max(best, arg, smem_v, smem_i);
-    if (threadIdx.x == 0u) {
-        const u64 dst = static_cast<u64>(row) * 2ull;
-        if (arg < width) {
-            out[dst] = dm_maybe_bf16(best, val_bf16);
-            out[dst + 1ull] = static_cast<float>(first + arg);
-        } else {
-            out[dst] = DM_NEG_INF;
-            out[dst + 1ull] = static_cast<float>(whole);
-        }
-    }
-}
-
-// Stage-1 chunked peaks writing raw `(val_bits, idx)` pairs.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_peaks(
-    const void* __restrict__ x,
-    u32* __restrict__ out,
-    u32 rows,
-    u32 width,
-    u32 parts,
-    u32 flags) {
-    const u32 blk = blockIdx.x;
-    const u32 row = blk / parts;
-    const u32 part = blk % parts;
-    if (row >= rows) {
-        return;
-    }
-    const bool x_bf16 = (flags & 1u) != 0u;
-    const bool aligned4 = (width & 3u) == 0u;
-    u32 from;
-    u32 to;
-    dm_chunk_bounds(width, parts, part, aligned4, from, to);
-    const u64 row_off = static_cast<u64>(row) * static_cast<u64>(width);
-    float best;
-    u32 arg;
-    dm_scan_range(x, row_off, from, to, width, x_bf16, aligned4, best, arg);
-    __shared__ float smem_v[DM_WARPS];
-    __shared__ u32 smem_i[DM_WARPS];
-    dm_block_max(best, arg, smem_v, smem_i);
-    if (threadIdx.x == 0u) {
-        const u64 dst = (static_cast<u64>(row) * static_cast<u64>(parts) + part) * 2ull;
-        out[dst] = __float_as_uint(best);
-        out[dst + 1ull] = arg;
-    }
-}
-
-__device__ __forceinline__ void dm_reduce_peaks(
-    const u32* __restrict__ peaks,
-    u32 row,
-    u32 width,
-    u32 parts,
-    float& best,
-    u32& arg) {
+TESSERA_FN void dm_reduce_peaks(
+    const u32* __restrict__ peaks, u32 row, u32 width, u32 parts, float& best, u32& arg) {
     const u64 base = static_cast<u64>(row) * static_cast<u64>(parts);
     best = DM_NEG_INF;
     arg = width;
@@ -375,202 +251,29 @@ __device__ __forceinline__ void dm_reduce_peaks(
     dm_block_max(best, arg, smem_v, smem_i);
 }
 
-// Stage-2 reduction from raw `(val_bits, idx)` peaks to `u32`.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_reduce(
-    const u32* __restrict__ peaks,
-    u32* __restrict__ out,
-    u32 rows,
-    u32 width,
-    u32 parts,
-    u32 first,
-    u32 whole) {
-    const u32 row = blockIdx.x;
-    if (row >= rows) {
-        return;
-    }
-    float best;
-    u32 arg;
-    dm_reduce_peaks(peaks, row, width, parts, best, arg);
-    if (threadIdx.x == 0u) {
-        out[row] = (arg < width) ? (first + arg) : whole;
+TESSERA_FN void dm_emit_pair(
+    float* out, u32 row, float best, u32 arg, u32 width, u32 first, u32 whole, bool val_bf16) {
+    const u64 dst = static_cast<u64>(row) * 2ull;
+    if (arg < width) {
+        out[dst] = dm_maybe_bf16(best, val_bf16);
+        out[dst + 1ull] = static_cast<float>(first + arg);
+    } else {
+        out[dst] = DM_NEG_INF;
+        out[dst + 1ull] = static_cast<float>(whole);
     }
 }
 
-// Stage-2 reduction from raw peaks to `[val, global_idx_f32]`.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_reduce_pair(
-    const u32* __restrict__ peaks,
-    float* __restrict__ out,
-    u32 rows,
-    u32 width,
-    u32 parts,
-    u32 first,
-    u32 whole,
-    u32 flags) {
-    const u32 row = blockIdx.x;
-    if (row >= rows) {
-        return;
-    }
-    float best;
-    u32 arg;
-    dm_reduce_peaks(peaks, row, width, parts, best, arg);
-    if (threadIdx.x == 0u) {
-        const u64 dst = static_cast<u64>(row) * 2ull;
-        if (arg < width) {
-            out[dst] = dm_maybe_bf16(best, (flags & 2u) != 0u);
-            out[dst + 1ull] = static_cast<float>(first + arg);
-        } else {
-            out[dst] = DM_NEG_INF;
-            out[dst + 1ull] = static_cast<float>(whole);
-        }
-    }
-}
-
-// Selects global winning token id across gathered rank pairs.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_winner(
-    const float* __restrict__ gathered,
-    u32* __restrict__ out,
-    u32 rows,
-    u32 ranks,
-    u32 pad_bits,
-    u32 flags) {
-    const u32 p = blockIdx.x * DM_THREADS + threadIdx.x;
-    if (p >= rows) {
-        return;
-    }
-    const bool val_bf16 = (flags & 1u) != 0u;
-    const u64 val_base = static_cast<u64>(p) * 2ull * static_cast<u64>(ranks);
-    const u64 idx_base = val_base + static_cast<u64>(ranks);
-    float best = DM_NEG_INF;
-    u32 best_r = ranks;
-    for (u32 r = 0u; r < ranks; ++r) {
-        const float v = dm_maybe_bf16(gathered[val_base + r], val_bf16);
-        if (v > best) {
-            best = v;
-            best_r = r;
-        }
-    }
-    u32 tok = 0u;
-    if (best_r < ranks) {
-        tok = dm_f2u(gathered[idx_base + best_r]);
-    } else if ((flags & 2u) != 0u) {
-        const float first = dm_maybe_bf16(gathered[idx_base], (flags & 8u) != 0u);
-        const float pad_v =
-            dm_maybe_bf16(first * 0.0f + __uint_as_float(pad_bits), (flags & 4u) != 0u);
-        tok = dm_f2u(pad_v);
-    }
-    out[p] = tok;
-}
-
-// Packs up to 16 per-step token vectors into `[picks * steps]`.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_pack(
-    const u32* __restrict__ p0,
-    const u32* __restrict__ p1,
-    const u32* __restrict__ p2,
-    const u32* __restrict__ p3,
-    const u32* __restrict__ p4,
-    const u32* __restrict__ p5,
-    const u32* __restrict__ p6,
-    const u32* __restrict__ p7,
-    const u32* __restrict__ p8,
-    const u32* __restrict__ p9,
-    const u32* __restrict__ p10,
-    const u32* __restrict__ p11,
-    const u32* __restrict__ p12,
-    const u32* __restrict__ p13,
-    const u32* __restrict__ p14,
-    const u32* __restrict__ p15,
-    u32* __restrict__ out,
-    u32 picks,
-    u32 steps) {
-    const u32 gid = blockIdx.x * DM_THREADS + threadIdx.x;
-    if (gid >= picks * steps) {
-        return;
-    }
-    const u32 p = gid / steps;
-    const u32 s = gid % steps;
-    const u32* src = static_cast<const u32*>(dm_pick16(
-        s, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15));
-    out[gid] = dm_f2u(static_cast<float>(src[p]));
-}
-
-// Fused confidence head over draft hidden states and Markov embeddings.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_conf(
-    const void* __restrict__ draft,
-    const void* __restrict__ proj,
-    const void* __restrict__ bias,
-    const void* __restrict__ e0,
-    const void* __restrict__ e1,
-    const void* __restrict__ e2,
-    const void* __restrict__ e3,
-    const void* __restrict__ e4,
-    const void* __restrict__ e5,
-    const void* __restrict__ e6,
-    const void* __restrict__ e7,
-    const void* __restrict__ e8,
-    const void* __restrict__ e9,
-    const void* __restrict__ e10,
-    const void* __restrict__ e11,
-    const void* __restrict__ e12,
-    const void* __restrict__ e13,
-    const void* __restrict__ e14,
-    const void* __restrict__ e15,
-    void* __restrict__ out,
-    u32 picks,
-    u32 steps,
-    u32 hidden,
-    u32 rank,
-    u32 flags) {
-    const u32 row = blockIdx.x;
-    if (row >= picks * steps) {
-        return;
-    }
-    const u32 tid = threadIdx.x;
-    const u32 p = row / steps;
-    const u32 s = row % steps;
-    const bool draft_bf16 = (flags & 1u) != 0u;
-    const bool emb_bf16 = (flags & 2u) != 0u;
-    const bool proj_bf16 = (flags & 4u) != 0u;
-    const bool bias_bf16 = (flags & 8u) != 0u;
-    const bool out_bf16 = (flags & 16u) != 0u;
-    const bool dot_bf16 = (flags & 32u) != 0u;
-    const bool feat_bf16 = (flags & 128u) != 0u;
-
-    const u64 d_off = static_cast<u64>(row) * static_cast<u64>(hidden);
-    float acc = 0.0f;
-    for (u32 c = tid * 4u; c < hidden; c += DM_THREADS * 4u) {
-        const float4 dv = dm_maybe_bf16_4(dm_ld4(draft, d_off + c, draft_bf16), feat_bf16 && !draft_bf16);
-        const float4 pv = dm_ld4(proj, static_cast<u64>(c), proj_bf16);
-        acc = fmaf(dv.x, pv.x, fmaf(dv.y, pv.y, fmaf(dv.z, pv.z, fmaf(dv.w, pv.w, acc))));
-    }
-    if (rank > 0u) {
-        const void* emb = dm_pick16(
-            s, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15);
-        const u64 e_off = static_cast<u64>(p) * static_cast<u64>(rank);
-        const u64 p_base = static_cast<u64>(hidden);
-        for (u32 c = tid * 4u; c < rank; c += DM_THREADS * 4u) {
-            const float4 ev = dm_maybe_bf16_4(dm_ld4(emb, e_off + c, emb_bf16), feat_bf16 && !emb_bf16);
-            const float4 pv = dm_ld4(proj, p_base + c, proj_bf16);
-            acc = fmaf(ev.x, pv.x, fmaf(ev.y, pv.y, fmaf(ev.z, pv.z, fmaf(ev.w, pv.w, acc))));
-        }
-    }
-    __shared__ float smem[DM_WARPS];
-    const float wsum = dm_warp_sum0(acc);
-    if ((tid & 31u) == 0u) {
-        smem[tid >> 5u] = wsum;
-    }
-    __syncthreads();
-    if (tid < 32u) {
-        const float tot = dm_warp_sum0((tid < DM_WARPS) ? smem[tid] : 0.0f);
-        if (tid == 0u) {
-            const float d = (picks * steps > 1u) ? dm_maybe_bf16(tot, dot_bf16) : tot;
-            const float b = dm_ld1(bias, 0ull, bias_bf16);
-            const float prob = __frcp_rn(1.0f + __expf(-(d + b)));
-            if (out_bf16) {
-                static_cast<u16*>(out)[row] = prim::to_bf16(prob);
-            } else {
-                static_cast<float*>(out)[row] = prob;
-            }
-        }
+TESSERA_FN const void* dm_pick16(
+    u32 idx,
+    const void* p0, const void* p1, const void* p2, const void* p3,
+    const void* p4, const void* p5, const void* p6, const void* p7,
+    const void* p8, const void* p9, const void* p10, const void* p11,
+    const void* p12, const void* p13, const void* p14, const void* p15) {
+    switch (idx) {
+        case 0u: return p0;   case 1u: return p1;   case 2u: return p2;   case 3u: return p3;
+        case 4u: return p4;   case 5u: return p5;   case 6u: return p6;   case 7u: return p7;
+        case 8u: return p8;   case 9u: return p9;   case 10u: return p10; case 11u: return p11;
+        case 12u: return p12; case 13u: return p13; case 14u: return p14; default: return p15;
     }
 }
 
@@ -583,12 +286,16 @@ struct DmStepArgs {
 };
 
 template <u32 PT>
-TESSERA_FN void dm_step_peaks_body(const DmStepArgs& a, const u16* smem_x) {
-    const u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+TESSERA_FN void dm_step_peaks_body(
+    const DmStepArgs& a, const u16* smem_x, float* smem_v, u32* smem_i) {
+    const u32 tid = threadIdx.x;
+    const u32 warp = tid / DM_LANES;
+    const u32 lane = tid & (DM_LANES - 1u);
     const bool base_bf16 = (a.flags & 2u) != 0u, out_bf16 = (a.flags & 8u) != 0u;
+    constexpr u32 MAX_SH = (DM_LANES == 64u) ? 6u : 5u;
     u32 g_shift = 0u;
-    while (g_shift < 5u && (8u << g_shift) < a.rank) g_shift++;
-    const u32 g = 1u << g_shift, rows_per_warp = 32u >> g_shift;
+    while (g_shift < MAX_SH && (8u << g_shift) < a.rank) g_shift++;
+    const u32 g = 1u << g_shift, rows_per_warp = DM_LANES >> g_shift;
     const u32 stride_v = DM_WARPS * rows_per_warp;
     const u32 row_in_warp = lane >> g_shift, sub_lane = lane & (g - 1u);
     const u32 c_init = sub_lane << 3u, c_stride = g << 3u;
@@ -623,7 +330,11 @@ TESSERA_FN void dm_step_peaks_body(const DmStepArgs& a, const u16* smem_x) {
         for (u32 off = 1u; off < g; off <<= 1u) {
 #pragma unroll
             for (u32 ip = 0u; ip < PT; ip++) {
+#if defined(TESSERA_CUDA)
                 acc[ip] += __shfl_down_sync(0xffffffffu, acc[ip], static_cast<int>(off));
+#else
+                acc[ip] += __shfl_xor(acc[ip], static_cast<int>(off));
+#endif
             }
         }
         if (sub_lane == 0u && active) {
@@ -638,8 +349,6 @@ TESSERA_FN void dm_step_peaks_body(const DmStepArgs& a, const u16* smem_x) {
         }
     }
 
-    __shared__ float smem_v[DM_WARPS];
-    __shared__ u32 smem_i[DM_WARPS];
 #pragma unroll
     for (u32 ip = 0u; ip < PT; ip++) if (ip < a.p_cnt) {
         dm_block_max(best[ip], arg[ip], smem_v, smem_i);
@@ -651,7 +360,7 @@ TESSERA_FN void dm_step_peaks_body(const DmStepArgs& a, const u16* smem_x) {
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
 TESSERA_FN u32 dm_smem_ptr(const void* p) {
     return static_cast<u32>(__cvta_generic_to_shared(p));
@@ -853,34 +562,260 @@ TESSERA_FN void dm_dispatch_tc(
 
 #endif
 
+}  // namespace
+
+// Gathers slot-0 anchor embeddings from block tokens.
+extern "C" __global__ DM_BOUNDS void DM_SYM(anchor)(
+    const void* __restrict__ table,
+    const u32* __restrict__ block_tokens,
+    void* __restrict__ out,
+    u32 picks, u32 block, u32 rank, u32 vocab, u32 first, u32 flags) {
+    const u32 r4 = rank >> 2u;
+    const u32 gid = blockIdx.x * DM_THREADS + threadIdx.x;
+    if (gid >= picks * r4) {
+        return;
+    }
+    const u32 p = gid / r4;
+    const u32 c = (gid % r4) << 2u;
+    const u32 id = block_tokens[p * block];
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (id >= first && (id - first) < vocab) {
+        const u64 src = static_cast<u64>(id - first) * static_cast<u64>(rank) + c;
+        v = dm_ld4(table, src, (flags & 1u) != 0u);
+        if ((flags & 4u) != 0u && (flags & 1u) == 0u) {
+            v = dm_maybe_bf16_4(v, true);
+        }
+    }
+    const u64 dst = static_cast<u64>(p) * static_cast<u64>(rank) + c;
+    if ((flags & 2u) != 0u) {
+        *reinterpret_cast<uint2*>(static_cast<u16*>(out) + dst) =
+            make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+    } else {
+        *reinterpret_cast<float4*>(static_cast<float*>(out) + dst) = v;
+    }
+}
+
+// Single-stage argmax over BF16 or F32 rows.
+extern "C" __global__ DM_BOUNDS void DM_SYM(argmax)(
+    const void* __restrict__ x, u32* __restrict__ out,
+    u32 rows, u32 width, u32 first, u32 whole, u32 flags) {
+    const u32 row = blockIdx.x;
+    if (row >= rows) return;
+    float best;
+    u32 arg;
+    dm_argmax_row(x, row, width, (flags & 1u) != 0u, best, arg);
+    if (threadIdx.x == 0u) {
+        out[row] = (arg < width) ? (first + arg) : whole;
+    }
+}
+
+// Single-stage argmax emitting `[val, global_idx_f32]` pairs.
+extern "C" __global__ DM_BOUNDS void DM_SYM(argmax_pair)(
+    const void* __restrict__ x, float* __restrict__ out,
+    u32 rows, u32 width, u32 first, u32 whole, u32 flags) {
+    const u32 row = blockIdx.x;
+    if (row >= rows) return;
+    float best;
+    u32 arg;
+    dm_argmax_row(x, row, width, (flags & 1u) != 0u, best, arg);
+    if (threadIdx.x == 0u) {
+        dm_emit_pair(out, row, best, arg, width, first, whole, (flags & 2u) != 0u);
+    }
+}
+
+// Stage-1 chunked peaks writing raw `(val_bits, idx)` pairs.
+extern "C" __global__ DM_BOUNDS void DM_SYM(peaks)(
+    const void* __restrict__ x, u32* __restrict__ out,
+    u32 rows, u32 width, u32 parts, u32 flags) {
+    const u32 blk = blockIdx.x;
+    const u32 row = blk / parts;
+    const u32 part = blk % parts;
+    if (row >= rows) return;
+    const bool x_bf16 = (flags & 1u) != 0u;
+    const u32 shift = dm_vec_shift(width, x_bf16);
+    u32 from, to;
+    dm_span(width, parts, part, shift, from, to);
+    const u64 row_off = static_cast<u64>(row) * static_cast<u64>(width);
+    float best;
+    u32 arg;
+    dm_scan_range(x, row_off, from, to, width, x_bf16, shift, best, arg);
+    __shared__ float smem_v[DM_WARPS];
+    __shared__ u32 smem_i[DM_WARPS];
+    dm_block_max(best, arg, smem_v, smem_i);
+    if (threadIdx.x == 0u) {
+        const u64 dst = (static_cast<u64>(row) * static_cast<u64>(parts) + part) * 2ull;
+        out[dst] = __float_as_uint(best);
+        out[dst + 1ull] = arg;
+    }
+}
+
+// Stage-2 reduction from raw peaks to `u32`.
+extern "C" __global__ DM_BOUNDS void DM_SYM(reduce)(
+    const u32* __restrict__ peaks, u32* __restrict__ out,
+    u32 rows, u32 width, u32 parts, u32 first, u32 whole) {
+    const u32 row = blockIdx.x;
+    if (row >= rows) return;
+    float best;
+    u32 arg;
+    dm_reduce_peaks(peaks, row, width, parts, best, arg);
+    if (threadIdx.x == 0u) {
+        out[row] = (arg < width) ? (first + arg) : whole;
+    }
+}
+
+// Stage-2 reduction from raw peaks to `[val, global_idx_f32]`.
+extern "C" __global__ DM_BOUNDS void DM_SYM(reduce_pair)(
+    const u32* __restrict__ peaks, float* __restrict__ out,
+    u32 rows, u32 width, u32 parts, u32 first, u32 whole, u32 flags) {
+    const u32 row = blockIdx.x;
+    if (row >= rows) return;
+    float best;
+    u32 arg;
+    dm_reduce_peaks(peaks, row, width, parts, best, arg);
+    if (threadIdx.x == 0u) {
+        dm_emit_pair(out, row, best, arg, width, first, whole, (flags & 2u) != 0u);
+    }
+}
+
+// Selects global winning token id across gathered rank pairs.
+extern "C" __global__ DM_BOUNDS void DM_SYM(winner)(
+    const float* __restrict__ gathered, u32* __restrict__ out,
+    u32 rows, u32 ranks, u32 pad_bits, u32 flags) {
+    const u32 p = blockIdx.x * DM_THREADS + threadIdx.x;
+    if (p >= rows) return;
+    const bool val_bf16 = (flags & 1u) != 0u;
+    const u64 val_base = static_cast<u64>(p) * 2ull * static_cast<u64>(ranks);
+    const u64 idx_base = val_base + static_cast<u64>(ranks);
+    float best = DM_NEG_INF;
+    u32 best_r = ranks;
+    for (u32 r = 0u; r < ranks; ++r) {
+        const float v = dm_maybe_bf16(gathered[val_base + r], val_bf16);
+        if (v > best) {
+            best = v;
+            best_r = r;
+        }
+    }
+    u32 tok = 0u;
+    if (best_r < ranks) {
+        tok = dm_f2u(gathered[idx_base + best_r]);
+    } else if ((flags & 2u) != 0u) {
+        const float first = dm_maybe_bf16(gathered[idx_base], (flags & 8u) != 0u);
+        const float pad_v =
+            dm_maybe_bf16(first * 0.0f + __uint_as_float(pad_bits), (flags & 4u) != 0u);
+        tok = dm_f2u(pad_v);
+    }
+    out[p] = tok;
+}
+
+// Packs per-step token vectors into `[picks * steps]`.
+extern "C" __global__ DM_BOUNDS void DM_SYM(pack)(
+    const u32* __restrict__ p0, const u32* __restrict__ p1,
+    const u32* __restrict__ p2, const u32* __restrict__ p3,
+    const u32* __restrict__ p4, const u32* __restrict__ p5,
+    const u32* __restrict__ p6, const u32* __restrict__ p7,
+    const u32* __restrict__ p8, const u32* __restrict__ p9,
+    const u32* __restrict__ p10, const u32* __restrict__ p11,
+    const u32* __restrict__ p12, const u32* __restrict__ p13,
+    const u32* __restrict__ p14, const u32* __restrict__ p15,
+    u32* __restrict__ out, u32 picks, u32 steps) {
+    const u32 gid = blockIdx.x * DM_THREADS + threadIdx.x;
+    if (gid >= picks * steps) return;
+    const u32 p = gid / steps;
+    const u32 s = gid % steps;
+    const u32* src = static_cast<const u32*>(dm_pick16(
+        s, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15));
+    out[gid] = dm_f2u(static_cast<float>(src[p]));
+}
+
+// Fused confidence head over draft hidden states and embeddings.
+extern "C" __global__ DM_BOUNDS void DM_SYM(conf)(
+    const void* __restrict__ draft, const void* __restrict__ proj, const void* __restrict__ bias,
+    const void* __restrict__ e0, const void* __restrict__ e1,
+    const void* __restrict__ e2, const void* __restrict__ e3,
+    const void* __restrict__ e4, const void* __restrict__ e5,
+    const void* __restrict__ e6, const void* __restrict__ e7,
+    const void* __restrict__ e8, const void* __restrict__ e9,
+    const void* __restrict__ e10, const void* __restrict__ e11,
+    const void* __restrict__ e12, const void* __restrict__ e13,
+    const void* __restrict__ e14, const void* __restrict__ e15,
+    void* __restrict__ out, u32 picks, u32 steps, u32 hidden, u32 rank, u32 flags) {
+    const u32 row = blockIdx.x;
+    if (row >= picks * steps) return;
+    const u32 tid = threadIdx.x;
+    const u32 p = row / steps;
+    const u32 s = row % steps;
+    const bool draft_bf16 = (flags & 1u) != 0u;
+    const bool emb_bf16 = (flags & 2u) != 0u;
+    const bool proj_bf16 = (flags & 4u) != 0u;
+    const bool bias_bf16 = (flags & 8u) != 0u;
+    const bool out_bf16 = (flags & 16u) != 0u;
+    const bool dot_bf16 = (flags & 32u) != 0u;
+    const bool feat_bf16 = (flags & 128u) != 0u;
+
+    const u64 d_off = static_cast<u64>(row) * static_cast<u64>(hidden);
+    float acc = 0.0f;
+    for (u32 c = tid * 4u; c < hidden; c += DM_THREADS * 4u) {
+        const float4 dv = dm_maybe_bf16_4(dm_ld4(draft, d_off + c, draft_bf16), feat_bf16 && !draft_bf16);
+        const float4 pv = dm_ld4(proj, static_cast<u64>(c), proj_bf16);
+        acc = fmaf(dv.x, pv.x, fmaf(dv.y, pv.y, fmaf(dv.z, pv.z, fmaf(dv.w, pv.w, acc))));
+    }
+    if (rank > 0u) {
+        const void* emb = dm_pick16(
+            s, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15);
+        const u64 e_off = static_cast<u64>(p) * static_cast<u64>(rank);
+        const u64 p_base = static_cast<u64>(hidden);
+        for (u32 c = tid * 4u; c < rank; c += DM_THREADS * 4u) {
+            const float4 ev = dm_maybe_bf16_4(dm_ld4(emb, e_off + c, emb_bf16), feat_bf16 && !emb_bf16);
+            const float4 pv = dm_ld4(proj, p_base + c, proj_bf16);
+            acc = fmaf(ev.x, pv.x, fmaf(ev.y, pv.y, fmaf(ev.z, pv.z, fmaf(ev.w, pv.w, acc))));
+        }
+    }
+    __shared__ float smem[DM_WARPS];
+    float tot = dm_warp_sum0(acc);
+    if constexpr (DM_WARPS == 1u) {
+        (void)smem;
+    } else {
+        const u32 lane = tid & (DM_LANES - 1u);
+        const u32 warp = tid / DM_LANES;
+        if (lane == 0u) smem[warp] = tot;
+        dm_barrier();
+        if (warp == 0u) {
+            tot = dm_warp_sum0((lane < DM_WARPS) ? smem[lane] : 0.0f);
+        }
+    }
+    if (tid == 0u) {
+        const float d = (picks * steps > 1u) ? dm_maybe_bf16(tot, dot_bf16) : tot;
+        const float b = dm_ld1(bias, 0ull, bias_bf16);
+        const float prob = prim::fast_sigmoid(d + b);
+        if (out_bf16) {
+            static_cast<u16*>(out)[row] = prim::to_bf16(prob);
+        } else {
+            static_cast<float*>(out)[row] = prob;
+        }
+    }
+}
+
 // Fused Markov BF16 GEMV, base add, and chunked peaks.
-extern "C" __global__ __launch_bounds__(DM_THREADS, DM_STEP_MIN_BLOCKS) void cuda_dspark_step_peaks(
+extern "C" __global__ DM_STEP_BOUNDS void DM_SYM(step_peaks)(
     const void* __restrict__ emb,
     const void* __restrict__ w2,
     const void* __restrict__ base3,
     u32* __restrict__ out,
-    u32 picks,
-    u32 width,
-    u32 rank,
-    u32 n_steps,
-    u32 step_idx,
-    u32 parts,
-    u32 p_tile,
-    u32 flags) {
+    u32 picks, u32 width, u32 rank, u32 n_steps, u32 step_idx, u32 parts, u32 p_tile, u32 flags) {
     const u32 blk = blockIdx.x, p_blk = blk / parts, part = blk % parts;
     const u32 p0 = p_blk * p_tile;
     if (p0 >= picks) return;
     const u32 p_cnt = (p0 + p_tile <= picks) ? p_tile : (picks - p0);
 
-    extern __shared__ u8 raw_smem[];
-    __shared__ float smem_v[DM_WARPS][16];
-    __shared__ u32 smem_i[DM_WARPS][16];
+    extern __shared__ uint4 raw_smem[];
     u32 from, to;
-    dm_chunk_bounds(width, parts, part, false, from, to);
+    dm_span(width, parts, part, 0u, from, to);
     DmStepArgs a{emb, static_cast<const u16*>(w2), base3, out, p0, p_cnt, part, from, to,
                  width, rank, n_steps, step_idx, parts, flags};
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ float smem_v[DM_WARPS][16];
+    __shared__ u32 smem_i[DM_WARPS][16];
     if ((rank & 15u) == 0u && p_cnt >= 2u && p_cnt <= 16u) {
         const u32 tiles = (width + 63u) >> 6u;
         const u32 base_t = tiles / parts, rem_t = tiles % parts;
@@ -888,11 +823,17 @@ extern "C" __global__ __launch_bounds__(DM_THREADS, DM_STEP_MIN_BLOCKS) void cud
         const u32 t1 = t0 + base_t + ((part < rem_t) ? 1u : 0u);
         a.from = (t0 << 6u < width) ? (t0 << 6u) : width;
         a.to = (t1 << 6u < width) ? (t1 << 6u) : width;
-        if ((rank & 63u) == 0u) dm_dispatch_tc<64u>(a, raw_smem, smem_v, smem_i);
-        else if ((rank & 31u) == 0u) dm_dispatch_tc<32u>(a, raw_smem, smem_v, smem_i);
-        else dm_dispatch_tc<16u>(a, raw_smem, smem_v, smem_i);
+        u8* sm_raw = reinterpret_cast<u8*>(raw_smem);
+        if ((rank & 63u) == 0u) dm_dispatch_tc<64u>(a, sm_raw, smem_v, smem_i);
+        else if ((rank & 31u) == 0u) dm_dispatch_tc<32u>(a, sm_raw, smem_v, smem_i);
+        else dm_dispatch_tc<16u>(a, sm_raw, smem_v, smem_i);
         return;
     }
+    float* sv = &smem_v[0][0];
+    u32* si = &smem_i[0][0];
+#else
+    __shared__ float sv[DM_WARPS];
+    __shared__ u32 si[DM_WARPS];
 #endif
 
     u16* smem_x = reinterpret_cast<u16*>(raw_smem);
@@ -900,23 +841,23 @@ extern "C" __global__ __launch_bounds__(DM_THREADS, DM_STEP_MIN_BLOCKS) void cud
     if ((flags & 1u) != 0u) {
         const uint4* emb_u4 = reinterpret_cast<const uint4*>(
             static_cast<const u16*>(emb) + static_cast<u64>(p0) * static_cast<u64>(rank));
-        uint4* sm_u4 = reinterpret_cast<uint4*>(smem_x);
-        for (u32 idx = tid; idx < (total >> 3u); idx += DM_THREADS) sm_u4[idx] = emb_u4[idx];
+        for (u32 idx = tid; idx < (total >> 3u); idx += DM_THREADS) raw_smem[idx] = emb_u4[idx];
     } else {
         const float* emb_f =
             static_cast<const float*>(emb) + static_cast<u64>(p0) * static_cast<u64>(rank);
         for (u32 idx = tid; idx < total; idx += DM_THREADS) smem_x[idx] = prim::to_bf16(emb_f[idx]);
     }
-    __syncthreads();
+    dm_barrier();
 
     if (p_cnt == 1u) {
-        dm_step_peaks_body<1u>(a, smem_x);
+        dm_step_peaks_body<1u>(a, smem_x, sv, si);
     } else {
         for (u32 off = 0u; off < p_cnt; off += 4u) {
             DmStepArgs sub = a;
             sub.p0 = p0 + off;
             sub.p_cnt = (off + 4u <= p_cnt) ? 4u : (p_cnt - off);
-            dm_step_peaks_body<4u>(sub, smem_x + static_cast<u64>(off) * static_cast<u64>(rank));
+            dm_step_peaks_body<4u>(
+                sub, smem_x + static_cast<u64>(off) * static_cast<u64>(rank), sv, si);
         }
     }
 }
