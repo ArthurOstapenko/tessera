@@ -29,9 +29,9 @@ constexpr u32 DSI_SEL11_SMEM = 24640u;
 constexpr u32 DSI_NVF4_SMEM = 29248u;
 static_assert(sizeof(DsIdxSel11Smem) <= DSI_SEL11_SMEM, "sel11 smem");
 
-template <u32 PER_T>
-TESSERA_FN void dsi_rx_find(const u32* hist, u32 scan[8], u32 tid, u32 rem, u32& out_tb, u32& out_gt, u32& out_cnt) {
-    constexpr u32 TOP = PER_T * DS_IDX_SEL_THREADS - 1u;
+template <u32 PER_T, u32 NTH = DS_IDX_SEL_THREADS>
+TESSERA_FN void dsi_rx_find(const u32* hist, u32* scan, u32 tid, u32 rem, u32& out_tb, u32& out_gt, u32& out_cnt) {
+    constexpr u32 TOP = PER_T * NTH - 1u, WARPS = NTH >> 5u;
     u32 vals[PER_T], sum = 0u, base = tid * PER_T;
 #pragma unroll
     for (u32 i = 0u; i < PER_T; i++) { vals[i] = hist[TOP - (base + i)]; sum += vals[i]; }
@@ -42,7 +42,7 @@ TESSERA_FN void dsi_rx_find(const u32* hist, u32 scan[8], u32 tid, u32 rem, u32&
     prim::block_sync();
     u32 wb = 0u;
 #pragma unroll
-    for (u32 w = 0u; w < 8u; w++) if (w < warp) wb += scan[w];
+    for (u32 w = 0u; w < WARPS; w++) if (w < warp) wb += scan[w];
     u32 excl = wb + wsum - sum, incl = wb + wsum;
     if (excl < rem && rem <= incl) {
         u32 acc = excl;
@@ -426,7 +426,9 @@ TESSERA_FN void dsi_tile_push_u64(
     }
 }
 
+template <u32 NTH = DS_IDX_SEL_THREADS>
 TESSERA_FN u64 dsi_block_max_u64(u64 v, u32 pick[DS_IDX_MAX_PICK], u32 tid) {
+    constexpr u32 WARPS = NTH >> 5u;
 #pragma unroll
     for (u32 o = 16u; o > 0u; o >>= 1u) {
         u64 t = __shfl_xor_sync(0xFFFFFFFFu, v, o);
@@ -437,7 +439,7 @@ TESSERA_FN u64 dsi_block_max_u64(u64 v, u32 pick[DS_IDX_MAX_PICK], u32 tid) {
     prim::block_sync();
     u64 mx = wb[0];
 #pragma unroll
-    for (u32 w = 1u; w < 8u; w++) if (wb[w] > mx) mx = wb[w];
+    for (u32 w = 1u; w < WARPS; w++) if (wb[w] > mx) mx = wb[w];
     prim::block_sync();
     return mx;
 }
@@ -556,6 +558,7 @@ TESSERA_FN u32 dsi_tile_extract_topk(
     if (lane == 0u) sm.scan[warp] = my_v;
     prim::block_sync();
     u32 n_val = sm.scan[0] + sm.scan[1] + sm.scan[2] + sm.scan[3] + sm.scan[4] + sm.scan[5] + sm.scan[6] + sm.scan[7];
+    prim::block_sync();
     if (n_val == 0u) return 0u;
     if (n_val <= k) {
         if (n_val == len) {
@@ -641,31 +644,31 @@ TESSERA_FN u32 dsi_tile_extract_keys(
 }
 
 // Emits final sorted ascending IDs from unsorted u64 state[0..k).
-template <typename Sm>
+template <u32 NTH = DS_IDX_SEL_THREADS, typename Sm>
 TESSERA_FN void dsi_state_emit_final(
     const u64* state, u32 k, u32* dst, u32 tid, Sm& sm) {
     if (tid == 0u) sm.cnt_gt = 0u;
     prim::block_sync();
-    for (u32 i = tid; i < k; i += DS_IDX_SEL_THREADS) {
+    for (u32 i = tid; i < k; i += NTH) {
         u64 kv = state[i];
         if (kv != 0xFFFFFFFFFFFFFFFFull) { u32 pi = atomicAdd(&sm.cnt_gt, 1u); if (pi < k) sm.pick[pi] = u32(kv); }
     }
     prim::block_sync();
     u32 n = sm.cnt_gt;
-    dsi_bitonic_sort(sm.pick, n, tid);
-    for (u32 i = tid; i < k; i += DS_IDX_SEL_THREADS) dst[i] = (i < n) ? sm.pick[i] : 0xFFFFFFFFu;
+    dsi_bitonic_sort<NTH>(sm.pick, n, tid);
+    for (u32 i = tid; i < k; i += NTH) dst[i] = (i < n) ? sm.pick[i] : 0xFFFFFFFFu;
     prim::block_sync();
 }
 
 // Histograms matching keys across state and B.
-template <u32 BINS>
+template <u32 BINS, u32 NTH = DS_IDX_SEL_THREADS>
 TESSERA_FN u32 dsi_radix_hist_ab(
     u32* hist, const u64* state, u32 k, const u64* B, u32 nB,
     u64 pmask, u64 pref, u32 sh, u32 bm, u32 tid, u32 lane) {
-    for (u32 i = tid; i < BINS; i += DS_IDX_SEL_THREADS) hist[i] = 0u;
+    for (u32 i = tid; i < BINS; i += NTH) hist[i] = 0u;
     prim::block_sync();
     u32 my_sent = 0u;
-    for (u32 i0 = 0u; i0 < k; i0 += DS_IDX_SEL_THREADS) {
+    for (u32 i0 = 0u; i0 < k; i0 += NTH) {
         u32 i = i0 + tid; bool ok = i < k;
         u64 kv = ok ? state[i] : 0xFFFFFFFFFFFFFFFFull, desc = ~kv;
         bool v_ok = ok && (kv != 0xFFFFFFFFFFFFFFFFull);
@@ -673,7 +676,7 @@ TESSERA_FN u32 dsi_radix_hist_ab(
         bool m = v_ok && ((desc & pmask) == pref);
         dsi_hist_add(hist, m ? u32((desc >> sh) & u64(bm)) : 0u, m, lane);
     }
-    for (u32 j0 = 0u; j0 < nB; j0 += DS_IDX_SEL_THREADS) {
+    for (u32 j0 = 0u; j0 < nB; j0 += NTH) {
         u32 j = j0 + tid; bool ok = j < nB;
         u64 desc = ok ? ~B[j] : 0ull;
         bool m = ok && ((desc & pmask) == pref);
@@ -684,25 +687,27 @@ TESSERA_FN u32 dsi_radix_hist_ab(
 }
 
 // In-place radix merge of state and smem B.
-template <u32 PER_T = 8u, typename Sm>
+template <u32 PER_T = 8u, u32 NTH = DS_IDX_SEL_THREADS, typename Sm>
 TESSERA_FN void dsi_radix_replace(
     u64* state, u32 k, const u64* B, u32 nB, bool is_last, u32* dst, u32 tid,
     Sm& sm, u32* work, u32 work_u32) {
-    constexpr u32 BINS = PER_T * DS_IDX_SEL_THREADS;
-    constexpr u32 BITS = (PER_T == 8u) ? 11u : 9u;
+    constexpr u32 BINS = PER_T * NTH, WARPS = NTH >> 5u;
+    constexpr u32 BITS = (BINS == 2048u) ? 11u : 9u;
     u32 lane = tid & 31u, warp = tid >> 5u, tie_cap = 1u;
     while ((tie_cap << 2u) <= work_u32) tie_cap <<= 1u;
-    u32 my_sent = dsi_radix_hist_ab<BINS>(work, state, k, B, nB, 0ull, 0ull, 64u - BITS, BINS - 1u, tid, lane);
+    u32 my_sent = dsi_radix_hist_ab<BINS, NTH>(work, state, k, B, nB, 0ull, 0ull, 64u - BITS, BINS - 1u, tid, lane);
 #pragma unroll
     for (u32 o = 16u; o > 0u; o >>= 1u) my_sent += __shfl_xor_sync(0xFFFFFFFFu, my_sent, o);
     if (lane == 0u) sm.scan[warp] = my_sent;
     prim::block_sync();
-    u32 n_sent = sm.scan[0] + sm.scan[1] + sm.scan[2] + sm.scan[3] + sm.scan[4] + sm.scan[5] + sm.scan[6] + sm.scan[7];
+    u32 n_sent = 0u;
+#pragma unroll
+    for (u32 w = 0u; w < WARPS; w++) n_sent += sm.scan[w];
     prim::block_sync();
 
     u64 thr_key = 0xFFFFFFFFFFFFFFFEull;
     if (nB > n_sent) {
-        dsi_rx_find<PER_T>(work, sm.scan, tid, k, sm.tb, sm.gt, sm.ok_f);
+        dsi_rx_find<PER_T, NTH>(work, sm.scan, tid, k, sm.tb, sm.gt, sm.ok_f);
         u32 cur_sh = 64u - BITS, gt = sm.gt, cnt_tb = sm.ok_f;
         u64 pref = u64(sm.tb) << cur_sh;
         bool found = false;
@@ -713,19 +718,19 @@ TESSERA_FN void dsi_radix_replace(
                 prim::block_sync();
                 u64* tbuf = reinterpret_cast<u64*>(work);
                 u64 pmask = ~((1ull << cur_sh) - 1ull);
-                for (u32 i0 = 0u; i0 < k; i0 += DS_IDX_SEL_THREADS) {
+                for (u32 i0 = 0u; i0 < k; i0 += NTH) {
                     u32 i = i0 + tid; bool ok = i < k;
                     u64 kv = ok ? state[i] : 0xFFFFFFFFFFFFFFFFull;
                     dsi_tile_push_u64(ok && kv != 0xFFFFFFFFFFFFFFFFull && ((~kv & pmask) == pref), kv, sm.cnt_gt, tbuf, tie_cap, lane);
                 }
-                for (u32 j0 = 0u; j0 < nB; j0 += DS_IDX_SEL_THREADS) {
+                for (u32 j0 = 0u; j0 < nB; j0 += NTH) {
                     u32 j = j0 + tid; bool ok = j < nB;
                     u64 kv = ok ? B[j] : 0xFFFFFFFFFFFFFFFFull;
                     dsi_tile_push_u64(ok && ((~kv & pmask) == pref), kv, sm.cnt_gt, tbuf, tie_cap, lane);
                 }
                 prim::block_sync();
                 u32 nt = min(sm.cnt_gt, tie_cap);
-                dsi_bitonic_t<u64>(tbuf, nt, tid, 0xFFFFFFFFFFFFFFFFull);
+                dsi_bitonic_t<u64, NTH>(tbuf, nt, tid, 0xFFFFFFFFFFFFFFFFull);
                 thr_key = tbuf[k - gt - 1u];
                 prim::block_sync();
                 found = true;
@@ -733,8 +738,8 @@ TESSERA_FN void dsi_radix_replace(
             }
             u32 w = min(BITS, cur_sh), sh = cur_sh - w, bm = (1u << w) - 1u;
             prim::block_sync();
-            dsi_radix_hist_ab<BINS>(work, state, k, B, nB, ~((1ull << cur_sh) - 1ull), pref, sh, bm, tid, lane);
-            dsi_rx_find<PER_T>(work, sm.scan, tid, k - gt, sm.tb, sm.gt, sm.ok_f);
+            dsi_radix_hist_ab<BINS, NTH>(work, state, k, B, nB, ~((1ull << cur_sh) - 1ull), pref, sh, bm, tid, lane);
+            dsi_rx_find<PER_T, NTH>(work, sm.scan, tid, k - gt, sm.tb, sm.gt, sm.ok_f);
             pref |= u64(sm.tb) << sh; gt += sm.gt; cnt_tb = sm.ok_f; cur_sh = sh;
         }
         if (!found) thr_key = ~pref;
@@ -743,29 +748,29 @@ TESSERA_FN void dsi_radix_replace(
     if (tid == 0u) sm.cnt_gt = 0u;
     prim::block_sync();
     if (is_last) {
-        for (u32 i = tid; i < k; i += DS_IDX_SEL_THREADS) { u64 kv = state[i]; if (kv <= thr_key) { u32 pi = atomicAdd(&sm.cnt_gt, 1u); if (pi < k) work[pi] = u32(kv); } }
-        for (u32 j = tid; j < nB; j += DS_IDX_SEL_THREADS) { u64 kv = B[j]; if (kv <= thr_key) { u32 pi = atomicAdd(&sm.cnt_gt, 1u); if (pi < k) work[pi] = u32(kv); } }
+        for (u32 i = tid; i < k; i += NTH) { u64 kv = state[i]; if (kv <= thr_key) { u32 pi = atomicAdd(&sm.cnt_gt, 1u); if (pi < k) work[pi] = u32(kv); } }
+        for (u32 j = tid; j < nB; j += NTH) { u64 kv = B[j]; if (kv <= thr_key) { u32 pi = atomicAdd(&sm.cnt_gt, 1u); if (pi < k) work[pi] = u32(kv); } }
         prim::block_sync();
         u32 tot = min(sm.cnt_gt, k);
-        dsi_bitonic_sort(work, tot, tid);
-        for (u32 i = tid; i < k; i += DS_IDX_SEL_THREADS) dst[i] = (i < tot) ? work[i] : 0xFFFFFFFFu;
+        dsi_bitonic_sort<NTH>(work, tot, tid);
+        for (u32 i = tid; i < k; i += NTH) dst[i] = (i < tot) ? work[i] : 0xFFFFFFFFu;
         prim::block_sync();
         return;
     }
-    for (u32 j = tid; j < nB; j += DS_IDX_SEL_THREADS) { if (B[j] <= thr_key) { u32 pi = atomicAdd(&sm.cnt_gt, 1u); if (pi < k) work[pi] = j; } }
+    for (u32 j = tid; j < nB; j += NTH) { if (B[j] <= thr_key) { u32 pi = atomicAdd(&sm.cnt_gt, 1u); if (pi < k) work[pi] = j; } }
     prim::block_sync();
     u32 n_in = sm.cnt_gt;
     prim::block_sync();
     if (tid == 0u) sm.cnt_gt = 0u;
     prim::block_sync();
     u64 my_max = 0ull;
-    for (u32 i = tid; i < k; i += DS_IDX_SEL_THREADS) {
+    for (u32 i = tid; i < k; i += NTH) {
         u64 kv = state[i];
         if (kv > thr_key) { u32 r = atomicAdd(&sm.cnt_gt, 1u); if (r < n_in) { kv = B[work[r]]; state[i] = kv; } }
         if (kv > my_max) my_max = kv;
     }
     prim::block_sync();
-    u64 bm = dsi_block_max_u64(my_max, work, tid);
+    u64 bm = dsi_block_max_u64<NTH>(my_max, work, tid);
     if (tid == 0u) state[k] = bm;
     prim::block_sync();
 }
@@ -836,6 +841,7 @@ TESSERA_FN void dsi_tile_merge_1d(
     }
     prim::block_sync();
     u32 n_surv = sm.cnt_eq;
+    prim::block_sync();
     if (n_surv == 0u) { if (is_last) dsi_state_emit_final(state, k, dst, tid, sm); return; }
     if (n_surv > DSI_R11_TIE) n_surv = dsi_tile_extract_keys(sc, len, id_base, k, tid, sm);
     dsi_radix_replace<8u>(state, k, sm.tie, n_surv, is_last, dst, tid, sm, sm.pick, DS_IDX_MAX_PICK);
@@ -909,6 +915,7 @@ TESSERA_FN void dsi_select_tiled(
             });
         prim::block_sync();
         u32 f_surv = sm.cnt_gt, c_surv = sm.cnt_eq;
+        prim::block_sync();
         if (f_surv == 0u) { if (is_last) dsi_state_emit_final(f_state, topk, dst, tid, sm); }
         else if (f_surv <= f_cap) {
             if (split) dsi_radix_replace<2u>(f_state, topk, f_buf, f_surv, is_last, dst, tid, sm, sm.pick + 1536u, 512u);

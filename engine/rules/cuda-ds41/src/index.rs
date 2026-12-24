@@ -24,10 +24,13 @@ const IDX_LOCAL: &[(&str, &str)] = &[
 const SCORE_THREADS: usize = 128;
 const MX8_THREADS: usize = 256;
 const SEL_THREADS: usize = 256;
+const FUSED_THREADS: usize = 512;
+const FUSED_ROWS: usize = 16;
 const MAX_PICK: usize = 2048;
 const SEL11_SMEM: usize = 24_640;
 const NVF4_SMEM: usize = 29_248;
-const FUSED_SMEM: usize = 17_920;
+const FUSED_SMEM: usize = 18_432;
+const FUSED_CAND_SMEM: usize = 46_592;
 const FUSED_FCAP: usize = 2_624;
 const FUSED_CCAP: usize = 2_568;
 
@@ -47,8 +50,7 @@ tessera_lower::knob_table! {
     stream_rows = 64, knob 1..=2048;
     l2_mb = 22, knob 1..=256;
     l2_mb = 88, chip "sm_120";
-    stream_ctas = 96, knob 16..=512;
-    stream_ctas = 192, chip "sm_120";
+    stream_ctas, knob 16..=1024, dynamic;
     fused = 1, knob 0..=1;
 }
 
@@ -58,7 +60,8 @@ fn idx_entry_source(entry: &'static str, tag: &'static str) -> Source {
 
 fn idx_source(mx8: bool, nvf4: bool, has_cand: bool, stream: bool, fused: bool) -> Source {
     let (entry, tag) = match (fused, stream, nvf4, mx8, has_cand) {
-        (true, _, _, _, _) => ("tessera_dsi_fused_nvf4", "DSI_ONLY_FUSED_NVF4"),
+        (true, _, _, _, true) => ("tessera_dsi_fused_cand_nvf4", "DSI_ONLY_FUSED_CAND_NVF4"),
+        (true, _, _, _, false) => ("tessera_dsi_fused_nvf4", "DSI_ONLY_FUSED_NVF4"),
         (false, true, true, _, false) => ("tessera_dsi_tiled_nvf4", "DSI_ONLY_TILED_NVF4"),
         (false, true, false, true, false) => ("tessera_dsi_tiled_mx8", "DSI_ONLY_TILED_MX8"),
         (false, true, _, _, _) => ("tessera_dsi_tiled_tc", "DSI_ONLY_TILED_TC"),
@@ -272,7 +275,9 @@ struct Ds41IdxStep {
 fn idx_needs(k: &Ds41IdxStep) -> Needs {
     Needs {
         fp16_tile: k.c.tc,
-        dynamic_shared: if k.fused_ctas > 0 {
+        dynamic_shared: if k.fused_ctas > 0 && k.c.has_cand {
+            FUSED_CAND_SMEM
+        } else if k.fused_ctas > 0 {
             FUSED_SMEM
         } else if k.nvf4 {
             NVF4_SMEM
@@ -281,7 +286,15 @@ fn idx_needs(k: &Ds41IdxStep) -> Needs {
         } else {
             0
         },
-        ..needs(Backend::Cuda, 0, SEL_THREADS)
+        ..needs(
+            Backend::Cuda,
+            0,
+            if k.fused_ctas > 0 && !k.c.has_cand {
+                FUSED_THREADS
+            } else {
+                SEL_THREADS
+            },
+        )
     }
 }
 
@@ -330,10 +343,23 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
         args
     };
     if k.fused_ctas > 0 {
-        return vec![Launch {
+        if c.has_cand {
+            return vec![Launch {
+                args: build_args(0, 0, rows, 0, 0),
+                shape: Shape::grid((rows, 1), SEL_THREADS),
+            }];
+        }
+        let mut out = vec![Launch {
             args: build_args(0, 0, rows, 0, 0),
-            shape: Shape::grid((k.fused_ctas, 1), SEL_THREADS),
+            shape: Shape::grid((k.fused_ctas, 1), FUSED_THREADS),
         }];
+        if c.total_rows.runtime() || !rows.div_ceil(FUSED_ROWS).is_multiple_of(k.fused_ctas) {
+            out.push(Launch {
+                args: build_args(1, 0, rows, 0, 0),
+                shape: Shape::grid((rows, 1), FUSED_THREADS),
+            });
+        }
+        return out;
     }
     let score_mode = if k.nvf4 && k.radix11 == 3 {
         4usize
@@ -755,23 +781,53 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         0
     };
     let score_y = score_grid_y(batch, mx8);
+    let auto_stream_ctas = if tree.units > 0 {
+        2 * tree.units
+    } else if tree.chip.starts_with("sm_120") {
+        192
+    } else {
+        96
+    };
+    let stream_ctas = tune.stream_ctas(|| auto_stream_ctas);
     let nvf4 = mx8 && !cfg.has_cand && inp.ih == 32 && inp.k_fmt == 4 && tune.mx8() == 2;
-    let fused = nvf4
+    let fused_cand = cand_mx8
+        && cfg.has_cand
+        && inp.ih == 32
+        && inp.k_fmt == 4
+        && tune.mx8() == 2
+        && tune.fused() != 0
+        && bs == 8
+        && topk > 0
+        && topk <= 512
+        && ctopk == 0
+        && cand_len > 0
+        && rows >= (auto_stream_ctas / 8).max(1);
+    let fused_wave = (stream_ctas / 2).max(1);
+    let n_groups = rows.div_ceil(FUSED_ROWS);
+    let fused_full = nvf4
         && tune.fused() != 0
         && stream_cols > 0
         && radix11 != 3
         && topk > 0
         && max_cols > topk
         && (ctopk == 0 || bs == 8)
-        && rows >= 16 * tune.stream_ctas();
-    let fused_ctas = if fused {
-        rows.div_ceil(8).min(tune.stream_ctas())
+        && (ctopk > 0 || max_cols > 4 * stream_cols || n_groups * 2 >= fused_wave);
+    let fused = fused_full || fused_cand;
+    let fused_ctas = if fused_cand {
+        rows
+    } else if fused_full {
+        let max_work = n_groups * max_cols.div_ceil(2048).max(1);
+        fused_wave.min(max_work).max(1)
     } else {
         0
     };
     let target_ctas: usize = if nvf4 {
         if stream_cols > 0 {
-            tune.stream_ctas()
+            if tree.chip.starts_with("sm_120") {
+                192
+            } else {
+                96
+            }
         } else {
             192
         }
@@ -788,10 +844,13 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         .div_ceil(target_ctas.div_ceil(score_y).max(1))
         .next_multiple_of(tc_step)
         .clamp(tc_step, max_tc);
-    let tile_cols = tune
-        .tile_cols(|| auto_tc)
-        .next_multiple_of(tc_step)
-        .max(tc_step);
+    let tile_cols = if fused {
+        fused_ctas
+    } else {
+        tune.tile_cols(|| auto_tc)
+            .next_multiple_of(tc_step)
+            .max(tc_step)
+    };
 
     let mut reads = vec![Read::Node(q), Read::Node(w), inp.k_read];
     push_opt_reads(&mut reads, &node.args, cfg.has_cand, cfg.ragged);
@@ -805,8 +864,13 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         } else {
             0
         };
-    let sc_len = if fused {
-        (fused_ctas * 8 * fused_row_u64 * 2).max(1)
+    let fused_part_u64 = (topk + 1) + if ctopk > 0 { ctopk + 1 } else { 0 };
+    let sc_len = if fused_cand {
+        1
+    } else if fused_full {
+        let work_u64 = fused_ctas * FUSED_ROWS * fused_row_u64;
+        let part_u64 = (2 * fused_ctas) * FUSED_ROWS * fused_part_u64;
+        ((work_u64 + part_u64) * 2).max(1)
     } else if stream_cols > 0 {
         (batch * stream_cols).next_multiple_of(4) + batch * state_words
     } else {
@@ -839,7 +903,7 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         w_bf16,
         k_fmt: inp.k_fmt,
     };
-    if batch >= rows && !nvf4 && radix11 == 0 && stream_cols == 0 {
+    if batch >= rows && !nvf4 && !fused && radix11 == 0 && stream_cols == 0 {
         let mut sel_reads = vec![Read::Draft(0)];
         push_opt_reads(&mut sel_reads, &node.args, cfg.has_cand, cfg.ragged);
         let select = Ds41IdxSelect {

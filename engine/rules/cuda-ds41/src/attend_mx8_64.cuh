@@ -32,6 +32,7 @@ struct alignas(16) DaMx8Smem64W16 {
     alignas(16) u8 kv_sc[2u][16u];
     u8 q_sc[64u][16u];
     u8 valid_b[2u][64u];
+    alignas(16) u64 rp_next[64u];
 };
 static_assert(sizeof(DaMx8Smem64W16) <= DA64_W16_SMEM_B, "da64 w16 smem");
 
@@ -323,29 +324,30 @@ TESSERA_FN void da64_softmax_rescale(
     psc1 = mma::mx_scale((mx1 >= nm1) ? 1.0f : attn_exp2(mx1 - nm1), pinv1);
 }
 
-TESSERA_FN void da64_stage_w16_bk64(
+TESSERA_FN void da64_resolve_w16_bk64(
     DaMx8Smem64W16& sm, const DaArgs& a, const Da64State& st,
     u32 k0, u32 warp, u32 lane, u32 vbuf) {
     u32 kt = (k0 < st.ke) ? min(st.ke - k0, 64u) : 0u;
-    const u8* rp = nullptr;
-    u32 base_r = warp << 2u;
     if (lane < 4u) {
-        u32 idx = base_r + lane;
+        u32 idx = (warp << 2u) + lane;
         u64 id_base = u64(st.row) * u64(a.id_stride);
         const u8* kp = a.swa;
         u64 kb = 0ull;
         u32 kf = 0u;
         bool ok = (idx < kt) && da_resolve_key(a, st.s, st.lo, st.n_swa, st.klen, id_base, k0 + idx, kp, kb, kf);
         sm.valid_b[vbuf][idx] = ok ? 1u : 0u;
-        if (ok) rp = kp + (kb >> 4u) * 9ull;
+        sm.rp_next[idx] = ok ? reinterpret_cast<u64>(kp + (kb >> 4u) * 9ull) : 0ull;
     }
-    u64 rp_u = reinterpret_cast<u64>(rp);
+}
+
+TESSERA_FN void da64_issue_w16_bk64(DaMx8Smem64W16& sm, const DaArgs& a, u32 warp, u32 lane) {
+    u32 base_r = warp << 2u;
     if ((((u32(reinterpret_cast<u64>(a.swa)) | u32(reinterpret_cast<u64>(a.comp))) & 15u)
          | (a.cd & 255u)) == 0u) {
         if (lane < 18u) {
 #pragma unroll
             for (u32 j = 0u; j < 4u; j++) {
-                const u8* rj = reinterpret_cast<const u8*>(__shfl_sync(0x0003FFFFu, rp_u, j));
+                const u8* rj = reinterpret_cast<const u8*>(sm.rp_next[base_r + j]);
                 attn_cp_async16(&sm.raw[base_r + j][lane << 2u],
                                 rj ? (rj + (lane << 4u)) : a.swa,
                                 rj ? 16u : 0u);
@@ -354,7 +356,7 @@ TESSERA_FN void da64_stage_w16_bk64(
     } else {
 #pragma unroll
         for (u32 j = 0u; j < 4u; j++) {
-            const u8* rj = reinterpret_cast<const u8*>(__shfl_sync(0xFFFFFFFFu, rp_u, j));
+            const u8* rj = reinterpret_cast<const u8*>(sm.rp_next[base_r + j]);
             u32* dst = sm.raw[base_r + j];
             if (!rj) {
                 if (lane < 18u) attn_cp_async16(&dst[lane << 2u], a.swa, 0u);
@@ -369,6 +371,14 @@ TESSERA_FN void da64_stage_w16_bk64(
         }
     }
     attn_cp_commit();
+}
+
+TESSERA_FN void da64_stage_w16_bk64(
+    DaMx8Smem64W16& sm, const DaArgs& a, const Da64State& st,
+    u32 k0, u32 warp, u32 lane, u32 vbuf) {
+    da64_resolve_w16_bk64(sm, a, st, k0, warp, lane, vbuf);
+    __syncwarp();
+    da64_issue_w16_bk64(sm, a, warp, lane);
 }
 
 TESSERA_FN void da64_unpack_nv4_half(
@@ -606,36 +616,33 @@ TESSERA_FN void da_tc512_mx8_64_w16(const DaArgs& a, const DaRopeArgs& rp, DaMx8
     Da64State st;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     if (!da64_init<DA64_W16_THREADS, OUT_MX8, 2u, 4u>(a, rp, sm, st, warp, lane)) return;
-    u32 g = lane >> 2u, t = lane & 3u;
-    u32 hg = warp >> 2u, sw = warp & 3u, gh0 = hg << 4u;
-
-    float o[16][4] = {};
-    float scale2 = a.scale * DA_LOG2E;
-    u32 k_half = sw >> 1u;
-    u32 k_row = ((sw & 1u) << 4u) + ((lane >> 4u) << 3u) + (lane & 7u);
-    u32 d_base = sw << 7u, sb0 = sw << 2u, vr7 = lane & 7u;
+    u32 sw = warp & 3u, hg = warp >> 2u, gh0 = hg << 4u, k_half = sw >> 1u;
+    u32 g = lane >> 2u, t = lane & 3u, vr7 = lane & 7u;
+    u32 k_row = ((sw & 1u) << 4u) + ((lane >> 4u) << 3u) + vr7;
+    u32 d_base = sw << 7u, sb0 = sw << 2u;
     u32 k_base_s = u32(__cvta_generic_to_shared(&sm.nope[k_half][k_row][0]));
     u32 v_base_s1 = u32(__cvta_generic_to_shared(&sm.nope[1u][lane][0]));
+    float o[16][4] = {};
+    float scale2 = a.scale * DA_LOG2E;
 
     u32 bi = 0u;
     for (u32 k0 = st.ks; k0 < st.ke; k0 += 64u, bi++) {
         u32 vcur = bi & 1u;
+        bool has_next = (k0 + 64u) < st.ke;
+        if (has_next) da64_resolve_w16_bk64(sm, a, st, k0 + 64u, warp, lane, vcur ^ 1u);
         attn_cp_wait0();
         prim::block_sync();
         u32 mask_lo = __ballot_sync(0xFFFFFFFFu, sm.valid_b[vcur][lane] != 0u);
         u32 mask_hi = __ballot_sync(0xFFFFFFFFu, sm.valid_b[vcur][32u + lane] != 0u);
         if ((mask_lo | mask_hi) == 0u) {
-            if (k0 + 64u < st.ke) {
-                da64_stage_w16_bk64(sm, a, st, k0 + 64u, warp, lane, vcur ^ 1u);
-            }
+            if (has_next) da64_issue_w16_bk64(sm, a, warp, lane);
+            prim::block_sync();
             continue;
         }
         if (mask_lo != 0u) da64_unpack_nv4_half(sm, warp, lane, mask_lo, 0u);
         if (mask_hi != 0u) da64_unpack_nv4_half(sm, warp, lane, mask_hi, 1u);
         prim::block_sync();
-        if (k0 + 64u < st.ke) {
-            da64_stage_w16_bk64(sm, a, st, k0 + 64u, warp, lane, vcur ^ 1u);
-        }
+        if (has_next) da64_issue_w16_bk64(sm, a, warp, lane);
 
         float s0[4] = {}, s1[4] = {};
         u32 m16 = (((k_half == 0u) ? mask_lo : mask_hi) >> ((sw & 1u) << 4u)) & 0xFFFFu;

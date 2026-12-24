@@ -65,10 +65,15 @@ TESSERA_FN bool da_resolve_key(
         fmt = a.swa_fmt;
         return true;
     }
-    u32 j = a.ids[id_base + u64(idx - n_swa)];
+    u32 j = __ldg(&a.ids[id_base + u64(idx - n_swa)]);
     if (j >= klen) return false;
     u64 cr = (a.ragged != 0u)
-        ? kv_row_at(a.comp_pt, s, j * a.ratio, a.comp_ctx, a.comp_pshift)
+        ? ((a.comp_pshift == 0u)
+               ? (u64(s) * u64(a.comp_ctx) + u64(j * a.ratio))
+               : ((a.comp_pshift == 32u)
+                      ? (u64(s) * u64(a.comp_ctx) + u64((j * a.ratio) % a.comp_ctx))
+                      : ((u64(__ldg(&a.comp_pt[u64(s) * u64(a.comp_ctx) + u64((j * a.ratio) >> a.comp_pshift)]) & 0x3FFFFFFFu) << a.comp_pshift)
+                         | u64((j * a.ratio) & ((1u << a.comp_pshift) - 1u)))))
         : (u64(s) * u64(a.live_ctx) + u64(j * a.ratio + a.ratio - 1u));
     ptr = a.comp;
     elem_off = cr * u64((a.ragged != 0u) ? a.cd : a.dim);

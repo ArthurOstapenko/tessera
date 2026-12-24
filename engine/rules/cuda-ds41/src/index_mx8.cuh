@@ -61,16 +61,16 @@ TESSERA_FN void dsi_load_k16_bf16(
     }
 }
 
-template <typename Sm>
+template <u32 NROWS = 8u, typename Sm>
 TESSERA_FN void dsi_init_8row(
     Sm& sm, const u32* slots, const u32* positions, u32 m0, u32 r0, u32 nr,
-    u32 live_rows, u32 seqs, u32 live_ctx, u32 ratio, u32 ragged, u32 tid) {
-    if (tid < 8u) {
+    u32 live_rows, u32 seqs, u32 live_ctx, u32 ratio, u32 ragged, u32 tid, u32 max_cols = 0xFFFFFFFFu) {
+    if (tid < NROWS) {
         bool ok = tid < nr && (m0 + r0 + tid) < live_rows;
         u32 m = m0 + r0 + tid;
         u32 s = ok ? (ragged ? slots[m] : (m / live_ctx)) : 0u;
         u32 p = ok ? (ragged ? positions[m] : (m % live_ctx)) : 0u;
-        sm.my_klen[tid] = (ok && s < seqs && p < live_ctx) ? ((p + 1u) / ratio) : 0u;
+        sm.my_klen[tid] = min((ok && s < seqs && p < live_ctx) ? ((p + 1u) / ratio) : 0u, max_cols);
         sm.my_slot[tid] = s;
     }
     prim::block_sync();
@@ -981,20 +981,20 @@ TESSERA_FN void dsi_score_nvf4(
 #endif
 #endif
 
-template <typename Val>
+template <typename Val, u32 NTH = DS_IDX_SEL_THREADS>
 TESSERA_FN void dsi_bitonic_t(Val* arr, u32 n, u32 tid, Val pad) {
     if (n <= 1u) return;
     u32 pow2 = 1u; while (pow2 < n) pow2 <<= 1u;
-    for (u32 i = n + tid; i < pow2; i += DS_IDX_SEL_THREADS) arr[i] = pad;
+    for (u32 i = n + tid; i < pow2; i += NTH) arr[i] = pad;
     prim::block_sync();
     for (u32 k = 2u; k <= pow2; k <<= 1u) for (u32 j = k >> 1u; j > 0u; j >>= 1u) {
-        for (u32 i = tid; i < pow2; i += DS_IDX_SEL_THREADS) {
+        for (u32 i = tid; i < pow2; i += NTH) {
             u32 ixj = i ^ j;
             if (ixj > i) { Val a = arr[i], b = arr[ixj]; if (((i & k) == 0u) ? (a > b) : (a < b)) { arr[i] = b; arr[ixj] = a; } }
         }
         prim::block_sync();
     }
 }
-TESSERA_FN void dsi_bitonic_sort(u32* arr, u32 n, u32 tid) { dsi_bitonic_t<u32>(arr, n, tid, 0xFFFFFFFFu); }
+template <u32 NTH = DS_IDX_SEL_THREADS> TESSERA_FN void dsi_bitonic_sort(u32* arr, u32 n, u32 tid) { dsi_bitonic_t<u32, NTH>(arr, n, tid, 0xFFFFFFFFu); }
 } // namespace
 #endif
