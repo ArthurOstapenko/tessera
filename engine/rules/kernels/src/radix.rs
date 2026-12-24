@@ -16,6 +16,7 @@ pub(super) const HIST_BINS: u32 = 2048;
 
 /// Elements per thread in each collect tile.
 const TILE_ELEMS: u32 = 4;
+const _: () = assert!(TILE_ELEMS == 4);
 
 /// Maximum `k` handled by the radix selector.
 pub(super) const RADIX_MAX_K: usize = 8192;
@@ -285,16 +286,27 @@ fn radix_top_k(
     let tile = threads * TILE_ELEMS;
     for base in (0..width).by(tile) {
         let t_base = base + l * TILE_ELEMS;
-        let mut keys = [0u32; TILE_ELEMS as usize];
+        let mut k0 = 0u32;
+        let mut k1 = 0u32;
+        let mut k2 = 0u32;
+        let mut k3 = 0u32;
         let mut c_gt = 0u32;
         let mut c_eq = 0u32;
-        for s in 0..TILE_ELEMS {
+        for s in (0..TILE_ELEMS).unroll(TILE_ELEMS) {
             let idx = t_base + s;
             let mut key = 0u32;
             if idx < width {
                 key = float_key(x[at + idx as u64]);
             }
-            keys[s as usize] = key;
+            if s == 0u32 {
+                k0 = key;
+            } else if s == 1u32 {
+                k1 = key;
+            } else if s == 2u32 {
+                k2 = key;
+            } else {
+                k3 = key;
+            }
             if key >= strict_min {
                 c_gt += 1u32;
             } else if need_eq > 0u32 && key == thresh {
@@ -327,9 +339,17 @@ fn radix_top_k(
         let pre = w_pre + scan[l];
         let mut pos_gt = running_gt + (pre & 0xffffu32);
         let mut pos_eq = running_eq + (pre >> 16u32);
-        for s in 0..TILE_ELEMS {
+        for s in (0..TILE_ELEMS).unroll(TILE_ELEMS) {
             let idx = t_base + s;
-            let key = keys[s as usize];
+            let key = if s == 0u32 {
+                k0
+            } else if s == 1u32 {
+                k1
+            } else if s == 2u32 {
+                k2
+            } else {
+                k3
+            };
             if key >= strict_min {
                 if pos_gt < k {
                     pool[pos_gt] = idx;
