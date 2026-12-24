@@ -180,6 +180,7 @@ fn detect_into_f32() {
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn detect_sizer_counts() {
+    use crate::api::{Detect, DetectRequest};
     use tessera_engine::{PathSeg, Pick, Settings, sizer, yolo26};
     let g = yolo26::program(&yolo26::Config::preset(yolo26::Scale::N, 32));
     let (mut hdr, mut off) = (serde_json::Map::new(), 0usize);
@@ -206,6 +207,13 @@ fn detect_sizer_counts() {
     let guard = sizer::sizing();
     drop(crate::detect::Detector::open_with(&path, 32, o, &r, &s, &p).unwrap());
     let sized = guard.sized();
+    drop(guard);
+    // A side past the graph's `u32` counts fails before decoding.
+    let d = crate::detect::Detector::open_with(&path, 32, Default::default(), &r, &s, &p);
+    let mut req = DetectRequest::new(Vec::new());
+    req.imgsz = Some(65_504);
+    let err = d.unwrap().detect(&req).unwrap_err().to_string();
+    assert!(err.contains("must be at most"), "{err}");
     let _ = std::fs::remove_file(&path);
     let ok = sized.weights > 0 && sized.scratch > 0 && sized.largest > 0;
     assert!(ok, "{sized:?}");

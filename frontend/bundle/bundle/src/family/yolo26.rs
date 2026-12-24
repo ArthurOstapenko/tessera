@@ -92,6 +92,8 @@ pub struct LoadedYolo26 {
     pub config: Config,
     pub variant: Yolo26Variant,
     pub graph: Graph,
+    /// The largest square side whose graph keeps `u32` counts.
+    pub max_side: u64,
     pub weights: Vec<Weight>,
     pub pins: Pins,
     pub labels: Vec<String>,
@@ -746,32 +748,72 @@ pub fn load_rect_batched(
     let src = Source::open(path)?;
     let config = src.infer_config(img_h, img_w, max_seqs)?;
     let labels = src.labels_vec(config.nc as usize);
-    let (graph, variant) = if src.is_yoloe() {
+    let (build, variant) = if src.is_yoloe() {
         let (ycfg, head) = load_yoloe_head(&src, &config)?;
-        (program_yoloe(&ycfg), Yolo26Variant::Yoloe(Box::new(head)))
+        (Build::Yoloe(ycfg), Yolo26Variant::Yoloe(Box::new(head)))
     } else if src.is_pose() {
         let pcfg = pose_config(&src, &config)?;
-        (
-            program_pose(&pcfg),
-            Yolo26Variant::Pose {
-                kpts: pcfg.kpts as usize,
-                kpt_dim: pcfg.kpt_dim as usize,
-            },
-        )
+        let (kpts, kpt_dim) = (pcfg.kpts as usize, pcfg.kpt_dim as usize);
+        (Build::Pose(pcfg), Yolo26Variant::Pose { kpts, kpt_dim })
     } else {
-        (program(&config), Yolo26Variant::Detect)
+        (Build::Detect(config.clone()), Yolo26Variant::Detect)
     };
+    let graph = build.graph(img_h, img_w);
     check_counts(&graph)?;
+    let max_side = build.max_side();
     let form = target_form(weight_dtype)?;
     let (weights, pins) = bind_weights(&src, &graph, form)?;
     Ok(LoadedYolo26 {
         config,
         variant,
         graph,
+        max_side,
         weights,
         pins,
         labels,
     })
+}
+
+/// One variant's config, to build its graph at any size.
+enum Build {
+    Detect(Config),
+    Pose(PoseConfig),
+    Yoloe(YoloeConfig),
+}
+
+impl Build {
+    /// This variant's graph for `h` by `w` pixel images.
+    fn graph(&self, h: u64, w: u64) -> Graph {
+        let sized = |base: &Config| Config {
+            img_h: h,
+            img_w: w,
+            ..base.clone()
+        };
+        match self {
+            Build::Detect(c) => program(&sized(c)),
+            Build::Pose(p) => program_pose(&PoseConfig {
+                base: sized(&p.base),
+                ..p.clone()
+            }),
+            Build::Yoloe(y) => program_yoloe(&YoloeConfig {
+                base: sized(&y.base),
+                ..y.clone()
+            }),
+        }
+    }
+
+    /// The largest multiple of 32 side that passes `check_counts`.
+    fn max_side(&self) -> u64 {
+        let (mut lo, mut hi) = (0, u64::from(u32::MAX).isqrt() / 32);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            match check_counts(&self.graph(mid * 32, mid * 32)) {
+                Ok(()) => lo = mid,
+                Err(_) => hi = mid - 1,
+            }
+        }
+        lo * 32
+    }
 }
 
 /// Refuses a graph whose largest tensor overflows `u32` kernel counts.
