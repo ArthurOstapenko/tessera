@@ -2792,7 +2792,6 @@ dependencies = [
 name = "tessera-codec-inkling2"
 version = "0.1.0"
 dependencies = [
- "image",
  "tessera-codec",
  "tessera-mem",
 ]

@@ -36,8 +36,7 @@ impl Prepared {
 
 /// Decodes image bytes into RGB, compositing transparent images onto checkerboard.
 fn decode_rgb_checkerboard(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Error> {
-    let dyn_im =
-        image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
+    let dyn_im = tessera_codec::load_upright(bytes)?;
     let (w, h) = (dyn_im.width() as usize, dyn_im.height() as usize);
     if w == 0 || h == 0 {
         return Err("image has zero dimension".into());
