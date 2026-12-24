@@ -127,6 +127,7 @@ pub(crate) struct P2pKnobs {
     pub ce: (bool, usize, bool, bool, Option<usize>),
     pub gather_wire: u8,
     pub wire_fp4: u8,
+    pub wire_i8: bool,
 }
 
 /// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
@@ -159,6 +160,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         ),
         gather_wire: group.gather_wire() as u8,
         wire_fp4: group.wire_fp4() as u8,
+        wire_i8: group.wire_i8() != 0,
     }
 }
 
@@ -303,6 +305,21 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     )
 }
 
+/// Opens `P2pSmI8` when enabled by knobs.
+pub(crate) fn open_sm_i8<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    ctx: &D,
+    resolved: &P2pKnobs,
+    rank: u32,
+    ranks: u32,
+    threads: u32,
+    grid: u32,
+) -> Result<Option<tessera_p2p_ce::P2pSmI8<D>>, Error> {
+    if !resolved.wire_i8 {
+        return Ok(None);
+    }
+    tessera_p2p_ce::P2pSmI8::open(ctx, rank, ranks, threads, grid)
+}
+
 /// Capture the WAR drain with its producer.
 pub(super) fn finish_ce(
     hit: bool,
@@ -312,6 +329,22 @@ pub(super) fn finish_ce(
         drain()?;
     }
     Ok(hit)
+}
+
+fn try_sm_i8<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &P2p<D>,
+    run: impl FnOnce(&tessera_p2p_ce::P2pSmI8<D>, &D, (u64, u64, u64, u64), u64) -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    let (Some(sm), Schedule::Auto) = (&p2p.sm_i8, p2p.schedule) else {
+        return Ok(false);
+    };
+    let ptrs = (
+        p2p.areas.device_ptr(),
+        p2p.counters.device_ptr(),
+        p2p.fault.device_ptr(),
+        p2p.seq.device_ptr(),
+    );
+    run(sm, &p2p.ctx, ptrs, p2p.timeout_ticks)
 }
 
 fn try_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
@@ -349,7 +382,7 @@ pub(crate) fn ce_sum<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     })
 }
 
-/// Dispatches `reduce_scatter` to `p2p_ce` when enabled.
+/// Dispatches `reduce_scatter` to `p2p_ce` or `P2pSmI8` when enabled.
 pub(crate) fn ce_rs<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     p2p: &mut P2p<D>,
     (from, to): (u64, u64),
@@ -358,12 +391,17 @@ pub(crate) fn ce_rs<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     bf16: bool,
 ) -> Result<bool, Error> {
     let s = (start as usize, len as usize, total as usize);
-    try_ce(p2p, ("reduce_scatter", 57), wire, s.2, |ce, c, f, t| {
+    if try_ce(p2p, ("reduce_scatter", 57), wire, s.2, |ce, c, f, t| {
         ce.try_reduce_scatter(c, from, to, s, wire, bf16, f, t)
+    })? {
+        return Ok(true);
+    }
+    try_sm_i8(p2p, |sm, c, ptrs, t| {
+        sm.try_reduce_scatter(c, ptrs, (from, to), s, wire, bf16, t)
     })
 }
 
-/// Dispatches `gather_rows` to `p2p_ce` when enabled.
+/// Dispatches `gather_rows` to `p2p_ce` or `P2pSmI8` when enabled.
 pub(crate) fn ce_gr<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     p2p: &mut P2p<D>,
     (from, to): (u64, u64),
@@ -371,15 +409,22 @@ pub(crate) fn ce_gr<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     wire: DType,
     bf16: bool,
 ) -> Result<bool, Error> {
+    if limit != part {
+        return Ok(false);
+    }
     let s = (
         start as usize,
         part as usize,
         part as usize * p2p.ranks as usize,
     );
-    Ok(limit == part
-        && try_ce(p2p, ("gather_rows", 58), wire, s.2, |ce, c, f, t| {
-            ce.try_gather_rows(c, from, to, s, wire, bf16, f, t)
-        })?)
+    if try_ce(p2p, ("gather_rows", 58), wire, s.2, |ce, c, f, t| {
+        ce.try_gather_rows(c, from, to, s, wire, bf16, f, t)
+    })? {
+        return Ok(true);
+    }
+    try_sm_i8(p2p, |sm, c, ptrs, t| {
+        sm.try_gather_rows(c, ptrs, (from, to), s, wire, bf16, t)
+    })
 }
 
 // Both parities cover each slot a peer writes.

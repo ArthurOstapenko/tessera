@@ -1,0 +1,56 @@
+// Shared I8 G=128 quantization primitives for P2P collectives.
+
+#include <tessera/1/core>
+
+using namespace tessera;
+
+namespace p2p_i8 {
+
+TESSERA_FN float4 load_io4(u64 base, u32 idx, u32 io_bf16) {
+    if (io_bf16) {
+        uint2 pk = reinterpret_cast<const uint2*>(base)[idx >> 2u];
+        return make_float4(prim::from_bits(pk.x << 16u), prim::from_bits(pk.x & 0xFFFF0000u),
+                           prim::from_bits(pk.y << 16u), prim::from_bits(pk.y & 0xFFFF0000u));
+    }
+    return reinterpret_cast<const float4*>(base)[idx >> 2u];
+}
+
+TESSERA_FN void store_io4(u64 base, u32 idx, float4 v, u32 io_bf16) {
+    if (io_bf16) {
+        reinterpret_cast<uint2*>(base)[idx >> 2u] =
+            make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+        return;
+    }
+    reinterpret_cast<float4*>(base)[idx >> 2u] = v;
+}
+
+TESSERA_FN u32 pack_i8x4(float4 v, float inv) {
+    auto q = [&](float x) -> u32 {
+        int i = static_cast<int>(rintf(x * inv));
+        i = i < -127 ? -127 : (i > 127 ? 127 : i);
+        return static_cast<u32>(static_cast<u8>(static_cast<signed char>(i)));
+    };
+    return q(v.x) | (q(v.y) << 8u) | (q(v.z) << 16u) | (q(v.w) << 24u);
+}
+
+TESSERA_FN float4 unpack_i8x4(u32 packed, float scale) {
+    float x = static_cast<float>(static_cast<signed char>(packed & 0xFFu)) * scale;
+    float y = static_cast<float>(static_cast<signed char>((packed >> 8u) & 0xFFu)) * scale;
+    float z = static_cast<float>(static_cast<signed char>((packed >> 16u) & 0xFFu)) * scale;
+    float w = static_cast<float>(static_cast<signed char>((packed >> 24u) & 0xFFu)) * scale;
+    return make_float4(x, y, z, w);
+}
+
+TESSERA_FN float warp_amax(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#if defined(TESSERA_CUDA)
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+#else
+        v = fmaxf(v, __shfl_xor(v, off));
+#endif
+    }
+    return v;
+}
+
+}  // namespace p2p_i8

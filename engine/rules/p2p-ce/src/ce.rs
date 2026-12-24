@@ -8,7 +8,10 @@ use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
 
-const SOURCE: &str = include_str!("p2p_ce.kernel");
+const SOURCE: &str = concat!(
+    include_str!("i8_codec.kernel"),
+    include_str!("p2p_ce.kernel")
+);
 
 /// Maximum ranks in one `p2p_ce` group.
 pub const MAX_RANKS: usize = 8;

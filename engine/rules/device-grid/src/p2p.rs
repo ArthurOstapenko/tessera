@@ -9,7 +9,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_p2p_ce::{DEFAULT_MIN_BYTES as CE_MIN_BYTES, P2pCe};
+use tessera_p2p_ce::{DEFAULT_MIN_BYTES as CE_MIN_BYTES, P2pCe, P2pSmI8};
 use tessera_run::{AddNorm, HcPostSum, Sum};
 
 mod area;
@@ -117,6 +117,7 @@ tessera_lower::knob_table! {
     p2p_ce_grid, knob 1..=128, unset;
     gather_wire = 2, knob 0..=2;
     wire_fp4 = 0, knob 0..=2;
+    wire_i8 = 0, knob 0..=1;
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
     let units = units.max(1);
@@ -202,6 +203,7 @@ pub struct P2p<D: Device> {
     p2p_fast: bool,
     p2p_fast_sync: bool,
     p2p_ce: Option<P2pCe<D>>,
+    sm_i8: Option<P2pSmI8<D>>,
     gather_wire: u8,
 }
 
@@ -380,6 +382,7 @@ where
             (rank, ranks, collect_grid),
             shm,
         )?;
+        let sm_i8 = fused::open_sm_i8(ctx, &resolved, rank, ranks, threads, collect_grid)?;
 
         Ok(P2p {
             ctx: ctx.clone(),
@@ -430,6 +433,7 @@ where
             p2p_fast: !shm && resolved.p2p_fast && p2p_fast_on(),
             p2p_fast_sync: !shm && resolved.p2p_fast_sync && p2p_fast_sync_on(),
             p2p_ce,
+            sm_i8,
             gather_wire: resolved.gather_wire,
         })
     }

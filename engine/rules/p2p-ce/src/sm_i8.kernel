@@ -1,0 +1,261 @@
+// Single-kernel fused SM-store I8 G=128 P2P collectives.
+
+namespace sm_i8 {
+
+static constexpr u32 TIMEOUT = 1u;
+static constexpr u32 MAX_RANKS = 8u;
+static constexpr u32 RING = 4u;
+static constexpr u32 CNT_STRIDE = MAX_RANKS + 2u;
+static constexpr u64 MAX_BYTES = 16ull << 20;
+static constexpr u64 SLOT_BYTES = MAX_BYTES + 4096ull;
+
+TESSERA_FN u64 slot_off(u64 seq, u32 src, u32 nr) {
+    return ((seq & 1ull) * u64(nr) + u64(src)) * SLOT_BYTES;
+}
+
+TESSERA_FN u64* tail_of(u64 area, u64 seq, u32 src, u32 nr) {
+    return reinterpret_cast<u64*>(area + slot_off(seq, src, nr) + MAX_BYTES);
+}
+
+TESSERA_FN u64* ack_of(u64 area, u32 nr, u32 peer) {
+    return reinterpret_cast<u64*>(area + 2ull * u64(nr) * SLOT_BYTES) + peer;
+}
+
+TESSERA_FN bool spin_ge(const u64* p, u64 want, u64 deadline, u32* fault, int* stop) {
+    if (prim::leader_thread()) {
+        for (u32 spin = 1u; prim::load_acquire_sys(p) < want; spin++) {
+            if (*static_cast<volatile u32*>(fault) != 0u) {
+                *stop = 1;
+                break;
+            }
+            if ((spin & 255u) == 0u && deadline != 0ull && prim::clock_ticks() > deadline) {
+                prim::cas(fault, 0u, TIMEOUT);
+                *stop = 1;
+                break;
+            }
+            if (spin >= 4096u) prim::pause();
+        }
+    }
+    prim::block_sync();
+    return *stop == 0;
+}
+
+TESSERA_FN bool grid_arrive(u32* cnt) {
+    prim::fence_sys();
+    prim::block_sync();
+    if (prim::blocks() == 1u) return true;
+    __shared__ int is_last;
+    if (prim::leader_thread()) {
+        u32 prev = prim::fetch_add_gpu(cnt, 1u);
+        is_last = (prev + 1u == prim::blocks()) ? 1 : 0;
+        if (is_last) {
+            prim::store_relaxed_gpu(cnt, 0u);
+            prim::fence_sys();
+        }
+    }
+    prim::block_sync();
+    return is_last != 0;
+}
+
+TESSERA_FN bool spin_all_acks(u64 mine, u32 me, u32 nr, u64 want, u64 deadline, u32* fault,
+                              int* stop) {
+    for (u32 p = 0u; p < nr; p++) {
+        if (p != me && !spin_ge(ack_of(mine, nr, p), want, deadline, fault, stop)) return false;
+    }
+    return true;
+}
+
+TESSERA_FN bool spin_all_tails(u64 mine, u64 seq, u32 me, u32 nr, u64 want, u64 deadline,
+                               u32* fault, int* stop) {
+    for (u32 p = 0u; p < nr; p++) {
+        if (p != me && !spin_ge(tail_of(mine, seq, p, nr), want, deadline, fault, stop)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+using p2p_i8::load_io4;
+using p2p_i8::pack_i8x4;
+using p2p_i8::store_io4;
+using p2p_i8::unpack_i8x4;
+using p2p_i8::warp_amax;
+
+TESSERA_FN void quant_i8_group(float4 v, u32& packed, u16& scale_h) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = warp_amax(amax);
+    scale_h = prim::to_fp16(amax * (1.0f / 127.0f));
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    packed = pack_i8x4(v, inv);
+}
+
+TESSERA_FN void store_remote_u32(u32* p, u32 v) {
+#if defined(TESSERA_CUDA)
+    asm volatile("st.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *p = v;
+#endif
+}
+
+TESSERA_FN void store_remote_u16(u16* p, u16 v) {
+#if defined(TESSERA_CUDA)
+    asm volatile("st.global.u16 [%0], %1;" :: "l"(p), "h"(v) : "memory");
+#else
+    *p = v;
+#endif
+}
+
+TESSERA_FN u32 load_fresh_u32(const u32* p) {
+#if defined(TESSERA_CUDA)
+    u32 v;
+    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return prim::load_fresh(p);
+#endif
+}
+
+TESSERA_FN void publish_tails(const u64* areas, u32* ci, u64 seq, u32 me, u32 nr) {
+    if (grid_arrive(ci) && prim::leader_thread()) {
+        for (u32 s = 1u; s < nr; s++) {
+            u32 peer = (me + s) % nr;
+            prim::store_release_sys(tail_of(areas[peer], seq, me, nr), seq);
+        }
+    }
+}
+
+TESSERA_FN void finish_ack(const u64* areas, u32* ci, u64* seq_ptr, u64 seq, u32 me, u32 nr) {
+    if (grid_arrive(ci) && prim::leader_thread()) {
+        for (u32 s = 1u; s < nr; s++) {
+            u32 peer = (me + s) % nr;
+            prim::store_release_sys(ack_of(areas[peer], nr, me), seq);
+        }
+        prim::store_release_gpu64(seq_ptr, seq + 1ull);
+    }
+}
+
+struct Work {
+    u64 seq;
+    u64 mine;
+    u64 deadline;
+    u32* ci;
+    u32 wid;
+    u32 lane;
+    u32 total_warps;
+    u32 stride_warps;
+};
+
+TESSERA_FN bool enter(const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u32 me, u32 nr,
+                      u32 m, u64 timeout, int* stop, u64* seq_s, u64* rem, Work& w) {
+    w.deadline = 0ull;
+    if (prim::leader_thread()) {
+        *stop = (*static_cast<volatile u32*>(fault) != 0u) ? 1 : 0;
+        *seq_s = prim::load_acquire_gpu64(seq_ptr);
+        if (timeout != 0ull) w.deadline = prim::clock_ticks() + timeout;
+    }
+    prim::block_sync();
+    if (*stop != 0) return false;
+    w.seq = *seq_s;
+    w.mine = areas[me];
+    w.ci = counters + u32(w.seq % RING) * CNT_STRIDE;
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    w.wid = tid >> 5u;
+    w.lane = tid & 31u;
+    w.total_warps = m >> 7u;
+    w.stride_warps = (gridDim.x * blockDim.x) >> 5u;
+    if (threadIdx.x >= 1u && threadIdx.x < nr) {
+        u32 peer = (me + threadIdx.x) % nr;
+        rem[threadIdx.x] = areas[peer] + slot_off(w.seq, me, nr);
+    }
+    return spin_all_acks(w.mine, me, nr, w.seq - 2ull, w.deadline, fault, stop);
+}
+
+TESSERA_FN void write_remote_group(u64 dst_slot, u32 m, u32 w, u32 lane, u32 packed, u16 scale_h) {
+    store_remote_u32(reinterpret_cast<u32*>(dst_slot) + ((w << 5u) | lane), packed);
+    if (lane == 0u) store_remote_u16(reinterpret_cast<u16*>(dst_slot + m) + w, scale_h);
+}
+
+TESSERA_FN float4 read_remote_group(u64 rb, u32 m, u32 w, u32 lane) {
+    float scale = prim::from_fp16(prim::load_fresh(reinterpret_cast<const u16*>(rb + m) + w));
+    u32 packed = load_fresh_u32(reinterpret_cast<const u32*>(rb) + ((w << 5u) | lane));
+    return unpack_i8x4(packed, scale);
+}
+
+}  // namespace sm_i8
+
+extern "C" __global__ void tessera_p2p_i8_rs(
+    const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from, u64 to, u32 slice,
+    u32 chunk_off, u32 m, u32 nr, u32 me, u32 io_bf16, u32 dst_in_slice, u64 timeout) {
+    __shared__ int stop;
+    __shared__ u64 seq_s;
+    __shared__ u64 rem[sm_i8::MAX_RANKS];
+    sm_i8::Work wk;
+    if (!sm_i8::enter(areas, counters, fault, seq_ptr, me, nr, m, timeout, &stop, &seq_s, rem, wk)) {
+        return;
+    }
+    for (u32 s = 1u; s < nr; s++) {
+        u32 peer = (me + s) % nr;
+        u32 base = peer * slice + chunk_off;
+        for (u32 w = wk.wid; w < wk.total_warps; w += wk.stride_warps) {
+            u32 idx = (w << 7u) | (wk.lane << 2u);
+            u32 packed;
+            u16 scale_h;
+            sm_i8::quant_i8_group(sm_i8::load_io4(from, base + idx, io_bf16), packed, scale_h);
+            sm_i8::write_remote_group(rem[s], m, w, wk.lane, packed, scale_h);
+        }
+    }
+    sm_i8::publish_tails(areas, wk.ci + 0, wk.seq, me, nr);
+    if (!sm_i8::spin_all_tails(wk.mine, wk.seq, me, nr, wk.seq, wk.deadline, fault, &stop)) return;
+    u32 elem_off = me * slice + chunk_off;
+    u32 dst_off = dst_in_slice ? chunk_off : elem_off;
+    for (u32 w = wk.wid; w < wk.total_warps; w += wk.stride_warps) {
+        u32 idx = (w << 7u) | (wk.lane << 2u);
+        float4 acc = sm_i8::load_io4(from, elem_off + idx, io_bf16);
+        for (u32 p = 0u; p < nr; p++) {
+            if (p == me) continue;
+            u64 rb = wk.mine + sm_i8::slot_off(wk.seq, p, nr);
+            acc = prim::add4(acc, sm_i8::read_remote_group(rb, m, w, wk.lane));
+        }
+        sm_i8::store_io4(to, dst_off + idx, acc, io_bf16);
+    }
+    sm_i8::finish_ack(areas, wk.ci + 1, seq_ptr, wk.seq, me, nr);
+}
+
+extern "C" __global__ void tessera_p2p_i8_gr(
+    const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from, u64 to, u32 slice,
+    u32 chunk_off, u32 m, u32 nr, u32 me, u32 io_bf16, u64 timeout) {
+    __shared__ int stop;
+    __shared__ u64 seq_s;
+    __shared__ u64 rem[sm_i8::MAX_RANKS];
+    sm_i8::Work wk;
+    if (!sm_i8::enter(areas, counters, fault, seq_ptr, me, nr, m, timeout, &stop, &seq_s, rem, wk)) {
+        return;
+    }
+    u32 my_dst_base = me * slice + chunk_off;
+    u64 eb = io_bf16 ? 2ull : 4ull;
+    bool copy_self = (to + u64(my_dst_base) * eb) != (from + u64(chunk_off) * eb);
+    for (u32 w = wk.wid; w < wk.total_warps; w += wk.stride_warps) {
+        u32 idx = (w << 7u) | (wk.lane << 2u);
+        float4 v = sm_i8::load_io4(from, chunk_off + idx, io_bf16);
+        u32 packed;
+        u16 scale_h;
+        sm_i8::quant_i8_group(v, packed, scale_h);
+        if (copy_self) sm_i8::store_io4(to, my_dst_base + idx, v, io_bf16);
+        for (u32 s = 1u; s < nr; s++) {
+            sm_i8::write_remote_group(rem[s], m, w, wk.lane, packed, scale_h);
+        }
+    }
+    sm_i8::publish_tails(areas, wk.ci + 0, wk.seq, me, nr);
+    if (!sm_i8::spin_all_tails(wk.mine, wk.seq, me, nr, wk.seq, wk.deadline, fault, &stop)) return;
+    for (u32 p = 0u; p < nr; p++) {
+        if (p == me) continue;
+        u64 rb = wk.mine + sm_i8::slot_off(wk.seq, p, nr);
+        u32 dst_base = p * slice + chunk_off;
+        for (u32 w = wk.wid; w < wk.total_warps; w += wk.stride_warps) {
+            u32 idx = (w << 7u) | (wk.lane << 2u);
+            sm_i8::store_io4(to, dst_base + idx, sm_i8::read_remote_group(rb, m, w, wk.lane),
+                             io_bf16);
+        }
+    }
+    sm_i8::finish_ack(areas, wk.ci + 1, seq_ptr, wk.seq, me, nr);
+}

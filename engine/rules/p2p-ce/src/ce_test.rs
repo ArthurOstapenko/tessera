@@ -49,6 +49,10 @@ fn p2p_ce_flatten() {
         ] {
             assert!(flat.text.contains(sym), "missing {sym}");
         }
+        let flat_sm = flatten("sm_i8.kernel", crate::sm_i8::SOURCE, &|_| None, &opts).unwrap();
+        for sym in ["tessera_p2p_i8_rs", "tessera_p2p_i8_gr"] {
+            assert!(flat_sm.text.contains(sym), "missing {sym}");
+        }
     }
 }
 
