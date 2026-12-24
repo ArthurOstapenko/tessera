@@ -213,10 +213,11 @@ fn mxfp8_decode_cuda_parity() {
         0, 3, 256, 2048, 1, 0, 4, 256, 2048, 1, 0, 2, 256, 4096, 2, 0, 3, 256, 4096, 2, 0, 4, 256,
         4352, 2, 0, 2, 1024, 1536, 0, 1, 1, 1025, 576, 0, 0, 2, 1025, 608, 0, 0, 4, 1025, 896, 0,
         1, 2, 256, 2560, 1, 0, 2, 256, 3072, 1, 0, 3, 256, 3072, 1, 0, 4, 256, 3072, 1, 0, 2, 256,
-        3584, 1, 0, 4, 256, 2080, 1, 1,
+        3584, 1, 0, 4, 256, 2080, 1, 1, 1, 1, 576, 0, 0, 2, 256, 5120, 1, 0, 4, 256, 5120, 1, 1,
     ];
     let tail_i8 = [
-        1usize, 1025, 576, 0, 0, 2, 1025, 608, 0, 0, 4, 1025, 896, 0, 1, 2, 256, 2080, 1, 0,
+        1usize, 1025, 576, 0, 0, 2, 1025, 608, 0, 0, 4, 1025, 896, 0, 1, 2, 256, 2080, 1, 0, 4,
+        256, 2080, 1, 0,
     ];
     for (wf, list) in [("mxfp8", &cases[..]), ("mxint8", &tail_i8[..])] {
         let form = named(wf).unwrap();
@@ -472,17 +473,28 @@ fn decode_knobs() {
     let p = plain(&sm120_m4, 4, 8192, 2048, true);
     assert_eq!(step_entry(&p.steps[0]), "cuda_mxfp8_dec_wide_m4");
     let sm121 = mxfp8_dev(&cuda_gb10("sm_121"), true, "mxfp8");
-    for (m, n, k, want) in [
-        (2, 256, 8192, "cuda_mxfp8_dec_nar4_m2"),
-        (3, 4096, 2048, "cuda_mxfp8_dec_wide_m3"),
-        (3, 4096, 5120, "cuda_mxfp8_dec_nar4_m3"),
-        (3, 4096, 6144, "cuda_mxfp8_dec_nar4_m3"),
-        (4, 4096, 5120, "cuda_mxfp8_dec_nar4_m4"),
-        (4, 4096, 6144, "cuda_mxfp8_dec_nar4_m4"),
+    for (m, n, k, want, want_w) in [
+        (2, 256, 8192, "cuda_mxfp8_dec_nar4_m2", 4usize),
+        (3, 4096, 2048, "cuda_mxfp8_dec_wide_m3", 4),
+        (3, 4096, 5120, "cuda_mxfp8_dec_nar4_m3", 5),
+        (3, 4096, 6144, "cuda_mxfp8_dec_nar4_m3", 6),
+        (4, 4096, 5120, "cuda_mxfp8_dec_nar4_m4", 5),
+        (4, 4096, 6144, "cuda_mxfp8_dec_nar4_m4", 6),
+        (4, 3584, 7168, "cuda_mxfp8_dec_nar4_m4", 7),
     ] {
         let p = run_plan(&sm121, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
         assert!(hdr(&p).contains("#define MXD_EVICT 2"));
+        if want.contains("_nar4_") {
+            assert_eq!(
+                p.steps[0].kernel.shape(),
+                Some(Shape::grid((n as usize, 1), want_w * 32))
+            );
+            assert_eq!(
+                prefix_def(step_text(&p.steps[0]), "MXD_NAR4_WARPS").as_deref(),
+                (want_w != 4).then(|| want_w.to_string()).as_deref()
+            );
+        }
     }
     let sm121_n8 = with_knobs(sm121.clone(), "cuda_mxfp8_decode", &["narrow8_max_n=4096"]);
     for k in [4096u64, 6144] {

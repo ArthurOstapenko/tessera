@@ -371,6 +371,17 @@ pub fn dec_mid_bf16(tree: &Tree, at: T, skip: [Option<T>; 3], c: u32) -> Option<
     epi_mid_bf16(tree, at, skip).map(|mid| (mid, false))
 }
 
+fn sm121_nar4_warps(k: usize) -> usize {
+    if !k.is_multiple_of(512) {
+        return 4;
+    }
+    let chunks = k / 512;
+    [7, 6, 5, 4]
+        .into_iter()
+        .find(|&w| chunks >= w && chunks.is_multiple_of(w))
+        .unwrap_or(4)
+}
+
 fn draft_mm(
     tree: &Tree,
     at: T,
@@ -397,6 +408,7 @@ fn draft_mm(
         DecKind::Wide => tune.wide_warps(),
         DecKind::Nar4 => tune.nar4_warps(|| match (tree.chip.as_str(), base.n, base.k) {
             ("sm_120", ..=SHORT_NAR_MAX_N, 2560 | 3072 | 3584) => base.k / 512,
+            ("sm_121", _, k) => sm121_nar4_warps(k),
             _ => 4,
         }),
         DecKind::Nar8 => tune.nar8_warps(),
