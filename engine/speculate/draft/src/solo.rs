@@ -22,8 +22,13 @@ use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig};
 use tree::verify_tree_round;
 use wire::{decode_req, encode_req};
 
+mod dflash;
+mod runners;
 mod tree;
 mod wire;
+
+pub use dflash::{drop_all_stages, run_dflash_req};
+pub use runners::{run_dual_req, run_mtp_req};
 
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;

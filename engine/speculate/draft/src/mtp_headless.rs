@@ -32,7 +32,13 @@ fn push_ple_rows(rows: &mut Vec<Row>, slot: u32, start: usize, anchor: u32, draf
 }
 
 /// Warms target PLE cache for solo verify rows (`anchor + drafts`).
-pub fn warm_solo_ple(target: &mut dyn Hooks, slot: u32, start: usize, anchor: u32, drafts: &[u32]) {
+pub(crate) fn warm_solo_ple(
+    target: &mut dyn Hooks,
+    slot: u32,
+    start: usize,
+    anchor: u32,
+    drafts: &[u32],
+) {
     if !target.has_ple() {
         return;
     }

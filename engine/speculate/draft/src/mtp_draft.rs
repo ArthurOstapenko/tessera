@@ -820,7 +820,7 @@ pub fn draft_mtp_batch(
 
 /// Runs an MTP first-form pass plus adaptive chain steps.
 #[allow(clippy::too_many_arguments)]
-pub fn draft_mtp(
+pub(crate) fn draft_mtp(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     spec: &SpecLen,

@@ -18,7 +18,7 @@ mod overlap;
 mod overlap_test;
 mod peak;
 pub mod solo;
-pub mod solo_pool;
+mod solo_pool;
 #[cfg(test)]
 mod solo_pool_test;
 mod speculate;
@@ -29,10 +29,12 @@ mod warm;
 mod warm_test;
 
 pub use dfly_draft::DflyDrafter;
-pub use mtp_draft::{MtpDrafter, MtpJob, MtpSpan, draft_mtp, draft_mtp_batch};
+pub(crate) use mtp_draft::draft_mtp;
+pub use mtp_draft::{MtpDrafter, MtpJob, MtpSpan, draft_mtp_batch};
+pub(crate) use mtp_headless::warm_solo_ple;
 pub use mtp_headless::{
     BatchDrafts, draft_batch_headless, flush_mtp, run_first_batch, split_tail_prefill,
-    warm_batch_ple, warm_solo_ple,
+    warm_batch_ple,
 };
 pub use solo_pool::SoloPool;
 pub use speculate::{Drafter, TapJob};
