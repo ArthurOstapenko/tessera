@@ -32,6 +32,20 @@ static __device__ __forceinline__ u16 gqa_e4m3x2(float lo, float hi) {
 #endif
 }
 
+static __device__ __forceinline__ float2 gqa_e4m3x2_f32(u16 x) {
+#if GQA_ARCH_FP8_MMA
+    u32 h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(x));
+    float lo, hi;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(lo) : "h"(u16(h2)));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(hi) : "h"(u16(h2 >> 16u)));
+    return make_float2(lo, hi);
+#else
+    (void)x;
+    return make_float2(0.0f, 0.0f);
+#endif
+}
+
 static __device__ __forceinline__ u32 gqa_pack_e4m3x4(float4 v, float inv) {
     return u32(gqa_e4m3x2(v.x * inv, v.y * inv)) |
            (u32(gqa_e4m3x2(v.z * inv, v.w * inv)) << 16u);

@@ -6,7 +6,7 @@ use tessera_cuda_rocm_qsa as _;
 
 use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::{DType, Graph, TensorType};
+use tessera_graph::{DType, Graph, Node, Op, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, kept, lower};
@@ -14,7 +14,7 @@ use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step};
 use tessera_rule_cases::testing::{opened, qsa_spec};
 use tessera_run::{open, overrides::entry};
 use tessera_testkit::graphs::qsa_index;
-use tessera_testkit::{Noise, fill};
+use tessera_testkit::{Noise, fill, x_pair_of};
 
 const H: DimName = DimName::named("IndexHeads");
 const D: DimName = DimName::named("IndexDim");
@@ -23,6 +23,16 @@ fn ragged_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32, block_cache: bool) ->
     let mut spec = qsa_spec(seqs, ctx, Some(rows), [4, budget, 64]);
     spec.block_cache = block_cache;
     qsa_index(&spec)
+}
+
+/// A graph that can use the wide score form.
+fn wide_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32) -> Graph {
+    let mut g = ragged_qsa(seqs, ctx, rows, budget, true);
+    let is_query = |n: &&mut Node| matches!(n.op, Op::Input { entry: 0, port: 0 });
+    let query = g.nodes.iter_mut().find(is_query).unwrap();
+    query.ty.dtype = DType::Bf16;
+    g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+    g
 }
 
 const V2: &str = "tessera_qsa_batch_v2";
@@ -73,7 +83,7 @@ fn qsa_tc_selection() {
     assert_eq!(qsa_entry(&long, &sz, &dev), TC);
     let no_tile = bf("sm_61").favoring("fast_qsa").requiring_favored(true);
     assert_eq!(qsa_entry(&long, &sz, &no_tile), V2);
-    // sm_120 / sm_121 defaults: score_batch=512 (and QSA_TC_MIN_BLOCKS=5 on sm_121).
+    // Blackwell scores 4K keys in one batch.
     let g1k = ragged_qsa(1, 4096, 1024, 512, true);
     let sz1k = [(Seqs, 1), (Context, 4096), (Rows, 1024)];
     let p120 = lower(&g1k, 0, &sz1k, &bf("sm_120")).unwrap();
@@ -82,13 +92,130 @@ fn qsa_tc_selection() {
     let s120 = find_step(&p120, "fast_qsa_batch");
     let s121 = find_step(&p121, "fast_qsa_batch");
     let s90 = find_step(&p90, "fast_qsa_batch");
-    assert_eq!(s120.kernel.launches(s120).len(), 4);
-    assert_eq!(s121.kernel.launches(s121).len(), 4);
+    assert_eq!(s120.kernel.launches(s120).len(), 2);
+    assert_eq!(s121.kernel.launches(s121).len(), 2);
     assert_eq!(s90.kernel.launches(s90).len(), 8);
     let Source::Fixed { text, .. } = s121.kernel.source() else {
         panic!("expected fixed QSA source");
     };
     assert!(text[Backend::Cuda].contains("#define QSA_TC_MIN_BLOCKS 5"));
+}
+
+/// The batch step's launch count and first score grid.
+fn score_grid(p: &Plan) -> (usize, [usize; 3]) {
+    let step = find_step(p, "fast_qsa_batch");
+    let launches = step.kernel.launches(step);
+    let Shape::Grid {
+        across,
+        down,
+        threads,
+    } = launches[0].shape
+    else {
+        panic!("expected a score grid");
+    };
+    (launches.len(), [across, down, threads])
+}
+
+#[test]
+fn qsa_wide_selection() {
+    // Batch rows shrink as context grows, down to a minimum.
+    let (ctx, long) = (131_072, 1 << 20);
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
+    let grid_at = |g: &Graph, ctx: u64, arch: &str, rows: u64, knobs: &[&str]| {
+        let mut dev = cuda_dev(arch, Compute::Bf16)
+            .pinned(pins.clone())
+            .without("fast_qsa_cert");
+        for k in knobs {
+            dev.knobs.parse(&format!("fast_qsa:{k}")).unwrap();
+        }
+        let sz = [(Seqs, 1), (Context, ctx), (Rows, rows)];
+        score_grid(&lower(g, 0, &sz, &dev).unwrap())
+    };
+    let grid =
+        |g: &Graph, arch: &str, rows: u64, knobs: &[&str]| grid_at(g, ctx, arch, rows, knobs);
+    let g = wide_qsa(1, ctx, 1024, 2048);
+    assert_eq!(grid(&g, "sm_120", 1024, &[]), (4, [128, 16, 512]));
+    assert_eq!(grid(&g, "sm_121", 1024, &[]), (16, [128, 4, 512]));
+    assert_eq!(grid(&g, "sm_90", 1024, &[]), (8, [512, 16, 256]));
+    let g1m = wide_qsa(1, long, 1024, 2048);
+    assert_eq!(
+        grid_at(&g1m, long, "sm_120", 1024, &[]),
+        (8, [1024, 8, 512])
+    );
+    assert_eq!(
+        grid_at(&g1m, long, "sm_121", 1024, &[]),
+        (32, [1024, 2, 512])
+    );
+    let f32_queries = ragged_qsa(1, ctx, 1024, 2048, true);
+    let f32_blocks = ragged_qsa(1, ctx, 1024, 2048, false);
+    for arch in ["sm_120", "sm_121"] {
+        // Decode rows, f32 inputs, and wide_tiles=0 keep the narrow tiles.
+        assert_eq!(grid(&g, arch, 1, &[]), (2, [512, 1, 256]));
+        assert_eq!(grid(&g, arch, 1024, &["wide_tiles=0"]).1[2], 256);
+        assert_eq!(grid(&f32_queries, arch, 1024, &[]).1[2], 256);
+        assert_eq!(grid(&f32_blocks, arch, 1024, &[]).1[2], 256);
+        // An explicit batch wins over the cache size.
+        let fixed = ["score_batch=256", "score_mb=1"];
+        assert_eq!(grid(&g, arch, 1024, &fixed), (8, [128, 8, 512]));
+    }
+}
+
+#[test]
+fn qsa_wide_parity() {
+    // Wide and narrow tiles must pick the same keys.
+    let (ctx, rows) = (2048u64, 1000usize);
+    let sz = [(Seqs, 2), (Context, ctx), (Rows, rows as u64)];
+    let g = wide_qsa(2, ctx, rows as u64, 64);
+    let mut n = Noise(4207);
+    let w = [fill(&g, &TensorType::new([D], DType::F32), &sz, &mut n).unwrap()];
+    let mut feeds = Vec::new();
+    for step in 0..4usize {
+        // Even steps alternate two slots. Odd steps fill one first.
+        let at = |r: usize| match step % 2 {
+            0 => (r % 2, r / 2),
+            _ => (r / 500, r % 500),
+        };
+        let pos = |r: usize| (step * 500 + at(r).1) as u32;
+        let q = fill(&g, &TensorType::new([Rows, H, D], DType::F32), &sz, &mut n).unwrap();
+        let q = q.floats().unwrap().to_vec();
+        feeds.push([
+            x_pair_of(vec![rows, 4, 128], q, true).1,
+            fill(&g, &TensorType::new([Rows, D], DType::F32), &sz, &mut n).unwrap(),
+            Tensor::u32(vec![rows], (0..rows).map(|r| at(r).0 as u32).collect()),
+            Tensor::u32(vec![rows], (0..rows).map(pos).collect()),
+        ]);
+    }
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
+    for cfg in cuda_runs() {
+        if Device::guess(&cfg).platform.bf16_tile().is_none() {
+            continue;
+        }
+        for layout in [kept::DENSE, &kept::PAGED16] {
+            let mut runs = [0usize, 1, 3, 8].map(|tiles| {
+                let mut dev = Device::guess(&cfg)
+                    .pinned(pins.clone())
+                    .with_compute(Compute::Bf16)
+                    .without("fast_qsa_cert");
+                dev.kept = layout;
+                let knob = format!("fast_qsa:wide_tiles={tiles}");
+                dev.knobs.parse(&knob).unwrap();
+                let plan = lower(&g, 0, &sz, &dev).unwrap();
+                let threads = if tiles == 0 { 256 } else { 512 };
+                assert_eq!(score_grid(&plan).1[2], threads, "{knob}");
+                (tiles, opened(plan, &cfg, &w))
+            });
+            for (step, feed) in feeds.iter().enumerate() {
+                let views: Vec<_> = feed.iter().map(Tensor::view).collect();
+                let got = runs
+                    .each_mut()
+                    .map(|(_, r)| r.run(&views).unwrap()[0].indices().unwrap());
+                for ((tiles, _), wide) in runs.iter().zip(&got).skip(1) {
+                    let name = layout.name();
+                    assert_eq!(wide, &got[0], "{name} step {step} wide_tiles={tiles}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -150,6 +277,11 @@ fn qsa_tc_knob() {
         "fast_qsa:keys_min_blocks=13",
         "fast_qsa:min_blocks=0",
         "fast_qsa:min_blocks=5",
+        "fast_qsa:score_batch=0",
+        "fast_qsa:score_mb=0",
+        "fast_qsa:score_mb=257",
+        "fast_qsa:score_min_rows=0",
+        "fast_qsa:wide_tiles=65",
     ] {
         assert!(dev.clone().knobs.parse(bad).is_err(), "{bad} should fail");
     }

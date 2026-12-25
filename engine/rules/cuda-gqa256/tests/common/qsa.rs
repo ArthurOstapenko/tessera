@@ -23,6 +23,7 @@ pub fn share_mode_for(share_rows: usize) -> usize {
     match share_rows {
         2 => 1,
         4 => 2,
+        8 => 3,
         _ => 0,
     }
 }

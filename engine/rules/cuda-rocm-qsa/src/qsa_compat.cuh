@@ -36,15 +36,8 @@ static __device__ __forceinline__ u64 kv_row_tier(
 
 static __device__ __forceinline__ bool qsa_same_block(
     const u32* slots, const u32* positions, u32 j, u32 s, u32 b_lo, u32 compress) {
-    if (slots[j] != s) return false;
-    u32 pj = positions[j];
-    return pj >= b_lo && pj - b_lo < compress;
-}
-
-static __device__ __forceinline__ float qsa_load_k(const void* p, u64 idx, u32 fmt) {
-    if (fmt == 0u) return prim::from_e4m3(static_cast<const u8*>(p)[idx]);
-    if (fmt == 1u) return __int_as_float(u32(static_cast<const u16*>(p)[idx]) << 16u);
-    return static_cast<const float*>(p)[idx];
+    u32 sj = slots[j], pj = positions[j];
+    return sj == s && pj >= b_lo && pj - b_lo < compress;
 }
 
 static __device__ __forceinline__ float qsa_load_f(const void* p, u64 idx, u32 is_bf16) {

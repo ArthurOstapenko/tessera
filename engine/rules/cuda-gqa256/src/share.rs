@@ -11,9 +11,13 @@ use tessera_lower::{
     load_key,
 };
 
-const SHARE_PREP_SMEM: usize = 16_528;
+const SHARE_PREP_SMEM: usize = 16_592;
 const SHARE2_ATTEND_SMEM: usize = 18_432;
 const SHARE4_ATTEND_SMEM: usize = 31_488;
+const SHARE8_ATTEND_SMEM: usize = 34_048;
+const SHARE8_THREADS: usize = 128;
+/// The 8-row prep keeps 29 bits of block index.
+const SHARE8_MAX_KEYS: usize = 4 << 29;
 
 tessera_device::device_module!(
     gqa256_share_source = Cuda("gqa256_share.cu", include_str!("gqa256_share.cu"), LOCAL)
@@ -23,6 +27,7 @@ fn share_attend_entry(share_rows: usize, x_bf16: bool, y_bf16: bool) -> Option<&
     let base = match share_rows {
         2 => "tessera_gqa256_attend_fp8_share2",
         4 => "tessera_gqa256_attend_fp8_share4",
+        8 => "tessera_gqa256_attend_fp8_share8",
         _ => return None,
     };
     Some(super::io_prefixed(base, x_bf16, y_bf16))
@@ -32,6 +37,7 @@ fn share_prep_entry(share_rows: usize) -> Option<&'static str> {
     match share_rows {
         2 => Some("tessera_gqa256_share2_prep"),
         4 => Some("tessera_gqa256_share4_prep"),
+        8 => Some("tessera_gqa256_share8_prep"),
         _ => None,
     }
 }
@@ -175,10 +181,18 @@ impl FastGqa256ShareAttend {
     }
 
     fn smem(&self) -> usize {
-        if self.share_rows == 4 {
-            SHARE4_ATTEND_SMEM
+        match self.share_rows {
+            8 => SHARE8_ATTEND_SMEM,
+            4 => SHARE4_ATTEND_SMEM,
+            _ => SHARE2_ATTEND_SMEM,
+        }
+    }
+
+    fn threads(&self) -> usize {
+        if self.share_rows == 8 {
+            SHARE8_THREADS
         } else {
-            SHARE2_ATTEND_SMEM
+            GQA256_THREADS
         }
     }
 }
@@ -201,15 +215,15 @@ fn attend_needs(k: &FastGqa256ShareAttend) -> Needs {
     Needs {
         fp16_tile: true,
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, k.smem(), GQA256_THREADS)
+        ..needs(Backend::Cuda, k.smem(), k.threads())
     }
 }
 
 fn attend_source(k: &FastGqa256ShareAttend) -> Source {
-    let def_name = if k.share_rows == 4 {
-        "GQA256_FP8_SHARE4_MIN_BLOCKS"
-    } else {
-        "GQA256_FP8_SHARE2_MIN_BLOCKS"
+    let def_name = match k.share_rows {
+        8 => "GQA256_FP8_SHARE8_MIN_BLOCKS",
+        4 => "GQA256_FP8_SHARE4_MIN_BLOCKS",
+        _ => "GQA256_FP8_SHARE2_MIN_BLOCKS",
     };
     let def = k.min_blocks.map(|v| (def_name, v as usize));
     let text = cuda_prefixed(
@@ -236,8 +250,8 @@ fn attend_load(k: &FastGqa256ShareAttend, _: usize) -> Option<Load> {
     };
     let out_bytes = (y_elem * rows * k.heads * out_stride) as f64;
     Some(Load {
-        threads: groups * GQA256_THREADS,
-        group: GQA256_THREADS,
+        threads: groups * k.threads(),
+        group: k.threads(),
         trips: seen.div_ceil(32 * k.splits) as f64,
         reads: vec![kv_bytes, q_bytes],
         written: out_bytes,
@@ -278,7 +292,7 @@ fn attend_launches(k: &FastGqa256ShareAttend, step: &Step) -> Vec<Launch> {
         shape: Shape::Grid {
             across: k.splits,
             down: max_groups * k.hgroups(),
-            threads: GQA256_THREADS,
+            threads: k.threads(),
         },
     }]
 }
@@ -324,6 +338,9 @@ pub(super) fn plan_share(p: SharePlan) -> Option<Vec<Draft>> {
         return None;
     }
     if p.kept.page().is_some_and(|pg| pg < 4) {
+        return None;
+    }
+    if p.share_rows == 8 && p.keys.most() > SHARE8_MAX_KEYS {
         return None;
     }
     if p.kept.name() == "ring" && !p.context.is_multiple_of(4) {

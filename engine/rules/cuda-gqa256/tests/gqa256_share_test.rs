@@ -27,6 +27,8 @@ fn gqa256_share_lowering_gates() {
     set_q_dtype(&mut g, DType::Bf16);
     let sizes = [(Seqs, 1), (Context, 128), (Rows, 16)];
     let sizes64 = [(Seqs, 1), (Context, 128), (Rows, 64)];
+    let mut g_wide = qsa_gqa256_graph(QsaSpec::basic(1, 128, 512, 16, 64));
+    set_q_dtype(&mut g_wide, DType::Bf16);
     let pins = Pins::default().kept(FP8_FORM).outputs(BF16_FORM);
     let assert_unshared = |p: &tessera_lower::Plan| {
         assert_eq!(
@@ -50,16 +52,16 @@ fn gqa256_share_lowering_gates() {
         );
     };
 
-    // Invalid share_mode=3 is rejected.
+    // Invalid share_mode=4 is rejected.
     let mut dev_bad = cuda_dev("sm_121", Compute::Bf16).pinned(pins.clone());
     assert!(
         dev_bad
             .knobs
-            .parse("fast_gqa256_attend:share_mode=3")
+            .parse("fast_gqa256_attend:share_mode=4")
             .is_err()
     );
 
-    // Blackwell defaults: share2 at rows>=64, unshared below 64.
+    // Blackwell defaults: share2 from 64 rows, share8 from 512.
     let mut g_gqa16 = qsa_gqa256_graph(QsaSpec::basic(1, 128, 64, 32, 64));
     set_q_dtype(&mut g_gqa16, DType::Bf16);
     for chip in ["sm_120", "sm_121"] {
@@ -67,6 +69,10 @@ fn gqa256_share_lowering_gates() {
         dev_def.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
         assert_shared(&lower(&g, 0, &sizes64, &dev_def).unwrap(), 2);
         assert_unshared(&lower(&g, 0, &sizes, &dev_def).unwrap());
+        for (rows, r) in [(511u64, 2usize), (512, 8)] {
+            let sizes_wide = [(Seqs, 1), (Context, 128), (Rows, rows)];
+            assert_shared(&lower(&g_wide, 0, &sizes_wide, &dev_def).unwrap(), r);
+        }
 
         // gqa=16: unshared for mode 1, share4 for mode 2.
         assert_unshared(&lower(&g_gqa16, 0, &sizes64, &dev_def).unwrap());
@@ -99,8 +105,8 @@ fn gqa256_share_lowering_gates() {
     let mut g_plain = ragged_gqa256_graph(1, 128, 16, 16, 2, 64, false);
     set_q_dtype(&mut g_plain, DType::Bf16);
 
-    // share_mode 1 (R=2) and 2 (R=4) activate shared KV.
-    for (mode, r) in [(1usize, 2usize), (2, 4)] {
+    // share_mode 1 to 3 share KV across R rows.
+    for (mode, r) in [(1usize, 2usize), (2, 4), (3, 8)] {
         let mut dev_sr = cuda_dev("sm_121", Compute::Bf16).pinned(pins.clone());
         dev_sr.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
         dev_sr
@@ -285,7 +291,7 @@ fn gqa256_share_cases() {
             settings: &settings,
             kn: &kn,
         };
-        for sr in [2usize, 4] {
+        for sr in [2usize, 4, 8] {
             for (label, layout) in [("dense", kept::DENSE), ("paged16", &kept::PAGED16)] {
                 let mut dev = share_dev(
                     &settings,
@@ -316,7 +322,7 @@ fn gqa256_share_variants() {
         if !has_fp8_mma(&settings) {
             continue;
         }
-        for (sr, heads) in [(2usize, 12usize), (4, 24)] {
+        for (sr, heads) in [(2usize, 12usize), (4, 24), (8, 24)] {
             let g_ref = qsa_gqa256_graph(QsaSpec::basic(
                 1,
                 ctx as u64,
@@ -371,13 +377,18 @@ fn gqa256_share_variants() {
             }
 
             // Mixed TIER_HOST page 0 and VRAM page 1.
-            let g_host = qsa_gqa256_graph(QsaSpec::basic(1, 32, 4, 16, 32));
-            let h_sizes = [(Seqs, 1), (Context, 32), (Rows, 4)];
+            let h_rows = sr.max(4);
+            let g_host = qsa_gqa256_graph(QsaSpec::basic(1, 32, h_rows as u64, 16, 32));
+            let h_sizes = [(Seqs, 1), (Context, 32), (Rows, h_rows as u64)];
             let mut dev = share_dev(&settings, Pins::all(F32_FORM).kept(FP8_FORM), sr);
             dev.kept = &kept::PAGED16;
             dev.index_rows = Some((32, 32));
             let plan = lower(&g_host, 0, &h_sizes, &dev).unwrap();
             assert!(plan.index_table.is_some());
+            assert_eq!(
+                find_entry(&plan, "fast_gqa256_attend").0,
+                format!("tessera_gqa256_attend_fp8_share{sr}")
+            );
             let mut runner = open(plan.clone(), &settings).unwrap();
             runner.load(0, kn_host.view()).unwrap();
             if runner.open_host_kv(2, 16, Backed::Lead).unwrap() == HostPool::None {
@@ -388,23 +399,27 @@ fn gqa256_share_variants() {
                     let bytes: Vec<u8> = pages.iter().copied().flat_map(u32::to_le_bytes).collect();
                     r.held_mut().upload(slot, &bytes).unwrap();
                 };
-            let z4 = |h, val| Tensor::f32(vec![4, h, 256], vec![val; 4 * h * 256]);
-            let (iq4, _) = ones_idx(4);
-            let ik4 = Tensor::f32(vec![4, IDX_DIM as usize], vec![2.0; 4 * IDX_DIM as usize]);
+            let full = |h, val| Tensor::f32(vec![h_rows, h, 256], vec![val; h_rows * h * 256]);
+            let (iq_h, _) = ones_idx(h_rows);
+            let ik_h = Tensor::f32(
+                vec![h_rows, IDX_DIM as usize],
+                vec![2.0; h_rows * IDX_DIM as usize],
+            );
+            let positions = |from: usize| (from..from + h_rows).map(|p| p as u32).collect();
             upload_table(runner.as_mut(), plan.table.unwrap(), &[0, 1]);
             if let Some(idx_tbl) = plan.index_table {
                 upload_table(runner.as_mut(), idx_tbl, &[0, 1]);
             }
             let f_p = pack_qsa_feeds(
                 [
-                    z4(16, 1.0),
-                    z4(2, 4.0),
-                    z4(2, 8.0),
-                    iq4.clone(),
-                    ik4.clone(),
+                    full(16, 1.0),
+                    full(2, 4.0),
+                    full(2, 8.0),
+                    iq_h.clone(),
+                    ik_h.clone(),
                 ],
-                vec![0; 4],
-                vec![0, 1, 2, 3],
+                vec![0; h_rows],
+                positions(0),
             );
             let v_p: Vec<_> = f_p.iter().map(Tensor::view).collect();
             runner.run(&v_p).unwrap();
@@ -412,15 +427,15 @@ fn gqa256_share_variants() {
             // Move KV page 0 to host, keep index on VRAM.
             upload_table(runner.as_mut(), plan.table.unwrap(), &[HOST_BIT, 1]);
             let f_m = pack_qsa_feeds(
-                [z4(16, 1.0), z4(2, 0.0), z4(2, 2.0), iq4, ik4],
-                vec![0; 4],
-                vec![16, 17, 18, 19],
+                [full(16, 1.0), full(2, 0.0), full(2, 2.0), iq_h, ik_h],
+                vec![0; h_rows],
+                positions(16),
             );
             let v_m: Vec<_> = f_m.iter().map(Tensor::view).collect();
             let got = runner.run(&v_m).unwrap();
             let out = got[0].floats().unwrap();
             let mut want_host = Vec::with_capacity(out.len());
-            for r in 0..4usize {
+            for r in 0..h_rows {
                 let val = 2.0 * ((r + 1) as f32) / ((17 + r) as f32);
                 want_host.resize(want_host.len() + 16 * 256, val);
             }
@@ -517,7 +532,7 @@ fn gqa256_share_multiwin() {
             );
             let want_f32 = want[0].view().to_f32().unwrap();
 
-            for sr in [2usize, 4] {
+            for sr in [2usize, 4, 8] {
                 let mut dev = share_dev(&settings, pins.clone(), sr);
                 dev.kept = layout;
                 let got = ctx_run.run(
@@ -572,7 +587,7 @@ fn gqa256_share_bench() {
         ("32K", 32768, 4096, 2048),
         ("1M", 1_048_576, 512, 2048),
     ];
-    let configs: [(&str, &[&str], &str, Option<&str>); 4] = [
+    let configs: [(&str, &[&str], &str, Option<&str>); 5] = [
         (
             "base_fp8_mma0",
             &["splits=1", "share_mode=0", "fp8_mma=0"],
@@ -596,6 +611,12 @@ fn gqa256_share_bench() {
             &["splits=1", "share_mode=2"],
             "bf16xy_tessera_gqa256_attend_fp8_share4",
             Some("tessera_gqa256_share4_prep"),
+        ),
+        (
+            "share8",
+            &["splits=1", "share_mode=3"],
+            "bf16xy_tessera_gqa256_attend_fp8_share8",
+            Some("tessera_gqa256_share8_prep"),
         ),
     ];
     let kn = unit_kn();
@@ -661,7 +682,7 @@ fn gqa256_share_bench() {
                 .as_ref()
                 .map(|f| f.iter().map(Tensor::view).collect());
 
-            // Build all four runners and assert entry names.
+            // Build all five runners and assert entry names.
             let mut runners: Vec<(&str, &str, Box<dyn tessera_run::Run>, usize)> = Vec::new();
             for (label, knobs, want_attend, want_prep) in configs {
                 let mut dev = Device::guess(&settings)
@@ -705,8 +726,8 @@ fn gqa256_share_bench() {
                 }
             }
             let (mut totals, mut prep_ms, mut attn_ms, iters) =
-                ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4], 10usize);
-            for idx in [0usize, 1, 2, 3, 3, 2, 1, 0] {
+                ([0.0f64; 5], [0.0f64; 5], [0.0f64; 5], 10usize);
+            for idx in [0usize, 1, 2, 3, 4, 4, 3, 2, 1, 0] {
                 let r = &mut runners[idx].2;
                 r.profiling(true);
                 for _ in 0..iters {

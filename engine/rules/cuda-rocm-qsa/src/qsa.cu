@@ -2,6 +2,8 @@
 #include <tessera/1/mma>
 #include "mla_common.cuh"
 #include "qsa_compat.cuh"
+#include "qsa_score.cuh"
+#include "qsa_topk.cuh"
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
@@ -21,15 +23,6 @@ constexpr u32 QSA_MAX_TOPK = 2048u, QSA_KEY_SMEM = 512u;
 #ifndef QSA_TC_MIN_BLOCKS
 #define QSA_TC_MIN_BLOCKS QSA_TC_DEF
 #endif
-
-static __device__ __forceinline__ u16 qsa_f32_to_bf16_rn(float v) {
-    u32 bits = __float_as_uint(v);
-    u32 mag = bits & 0x7FFFFFFFu;
-    if (mag > 0x7F800000u) return u16((bits >> 16u) | 0x0040u);
-    if (mag == 0x7F800000u) return u16(bits >> 16u);
-    u32 lsb = (bits >> 16u) & 1u;
-    return u16((bits + (0x7FFFu + lsb)) >> 16u);
-}
 
 static __device__ __forceinline__ void qsa_store_bk(void* p, u64 idx, float v, u32 is_bf16) {
     if (is_bf16 != 0u) {
@@ -125,14 +118,14 @@ static __device__ __forceinline__ void qsa_sincos(float ang, float &sn, float &c
     sn = (k & 2) ? (0.0f - so) : so;
 }
 
-static __device__ __forceinline__ float qsa_rot_angle(
-    u32 j, u32 base_pos, u32 rotary, float theta, u32 has_mrope, u32 interleaved,
-    u32 s0, u32 s1, u32 s2, const u32 s_mrope[3]) {
-    float pos = float(base_pos);
+// Rotation step of pair j and the axis it follows.
+static __device__ __forceinline__ float qsa_rot_step(
+    u32 j, u32 rotary, float theta, u32 has_mrope, u32 interleaved,
+    u32 s0, u32 s1, u32 s2, u32& axis) {
     u32 local = j;
     u32 denom = rotary;
+    axis = 0u;
     if (has_mrope != 0u) {
-        u32 axis = 0u;
         if (interleaved != 0u) {
             u32 rem = j % 3u;
             if (rem == 1u && j < s1 * 3u) axis = 1u;
@@ -148,19 +141,34 @@ static __device__ __forceinline__ float qsa_rot_angle(
             local = j - s0 - s1;
             denom = s2 << 1u;
         }
-        pos = float(s_mrope[axis]);
     }
-    return pos * powf(theta, -float(local << 1u) / float(denom));
+    return powf(theta, -float(local << 1u) / float(denom));
+}
+
+// Sums squares in element order, 32 loads at a time.
+static __device__ __forceinline__ float qsa_sum_squares(const float* src, u32 dim, bool vec) {
+    float sq = 0.0f;
+    u32 d = 0u;
+#pragma unroll 1
+    for (; vec && d + 32u <= dim; d += 32u) {
+        float4 v[8];
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) v[i] = reinterpret_cast<const float4*>(src + d)[i];
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) {
+            sq = fmaf(v[i].x, v[i].x, sq);
+            sq = fmaf(v[i].y, v[i].y, sq);
+            sq = fmaf(v[i].z, v[i].z, sq);
+            sq = fmaf(v[i].w, v[i].w, sq);
+        }
+    }
+#pragma unroll 1
+    for (; d < dim; d++) sq = fmaf(src[d], src[d], sq);
+    return sq;
 }
 
 static __device__ __forceinline__ void qsa_rms_scale(
-    const float* src, u32 dim, float eps, float& out_scale, float& out_inv) {
-    float max_abs = 0.0f;
-#pragma unroll 1
-    for (u32 d = 0u; d < dim; d++) {
-        float a = fabsf(src[d]);
-        if (a > max_abs) max_abs = a;
-    }
+    const float* src, u32 dim, bool vec, float eps, float max_abs, float& out_scale, float& out_inv) {
     if (isfinite(max_abs) && (max_abs > 1e10f || (max_abs > 0.0f && max_abs < 1e-10f))) {
         float sc = fmaxf(max_abs, sqrtf(eps));
         if (sc > 0.0f) {
@@ -176,14 +184,8 @@ static __device__ __forceinline__ void qsa_rms_scale(
             return;
         }
     }
-    float sq = 0.0f;
-#pragma unroll 1
-    for (u32 d = 0u; d < dim; d++) {
-        float m = src[d];
-        sq = fmaf(m, m, sq);
-    }
     out_scale = 1.0f;
-    out_inv = rsqrtf(sq / float(dim) + eps);
+    out_inv = rsqrtf(qsa_sum_squares(src, dim, vec) / float(dim) + eps);
 }
 
 struct qsa_pool_acc {
@@ -220,12 +222,50 @@ struct qsa_pool_acc {
     }
 };
 
-struct qsa_key_smem {
-    float scale;
-    float inv;
+struct alignas(16) qsa_key_smem {
     float pool[QSA_KEY_SMEM];
+    float scale, inv, most[QSA_KEY_THREADS / 32];
     u32 mrope[3];
 };
+
+static __device__ __forceinline__ float qsa_key_f32(u8 v) { return prim::from_e4m3(v); }
+static __device__ __forceinline__ float qsa_key_f32(u16 v) { return __int_as_float(u32(v) << 16u); }
+static __device__ __forceinline__ float qsa_key_f32(float v) { return v; }
+
+// Where the rows of one key block live.
+struct qsa_key_rows {
+    const void *dev, *host;
+    const u32* page_table;
+    u64 row0;
+    u32 s, start, dim, compress, ctx_param, page_shift;
+    bool host0;
+};
+
+// Mean of column d. Loads overlap, sums keep their order.
+template <bool INC, typename K>
+static __device__ __forceinline__ float qsa_pool_column(const qsa_key_rows& r, u32 d) {
+    qsa_pool_acc acc;
+#pragma unroll 1
+    for (u32 o = 0u; o < r.compress; o += 4u) {
+        u64 at[4];
+        bool far[4];
+        K v[4];
+#pragma unroll
+        for (u32 j = 0u; j < 4u; j++) {
+            at[j] = r.row0 + u64(o + j);
+            far[j] = r.host0;
+            if (!INC && o + j < r.compress)
+                at[j] = kv_row_tier(r.page_table, r.s, r.start + o + j, r.ctx_param, r.page_shift, far[j]);
+        }
+#pragma unroll
+        for (u32 j = 0u; j < 4u; j++)
+            v[j] = (o + j < r.compress) ? static_cast<const K*>(far[j] ? r.host : r.dev)[at[j] * u64(r.dim) + u64(d)] : K(0);
+#pragma unroll
+        for (u32 j = 0u; j < 4u; j++)
+            if (o + j < r.compress) acc.add(qsa_key_f32(v[j]));
+    }
+    return acc.finish(r.compress);
+}
 
 template <bool INC>
 static __device__ __forceinline__ void qsa_pool_and_finish(
@@ -234,64 +274,61 @@ static __device__ __forceinline__ void qsa_pool_and_finish(
     float theta, float eps, u32 s, u32 start, u32 dim, u32 compress, u32 rotary, u32 ctx_param,
     u32 page_shift, u32 k_fmt, u32 kn_bf16, u32 bk_bf16, u32 has_mrope, u32 interleaved,
     u32 axes, u32 s0, u32 s1, u32 s2, u32 mrope_stride) {
-    u32 tid = threadIdx.x;
+    u32 tid = threadIdx.x, pairs = rotary >> 1u;
     __shared__ qsa_key_smem sm;
+    bool use_smem = INC || (dim <= QSA_KEY_SMEM);
+    bool reads_mrope = has_mrope != 0u && pairs > 0u && tid < 3u && tid < axes;
+    qsa_key_rows rows{k_ptr, k_host, page_table, 0ull, s, start, dim, compress, ctx_param, page_shift, false};
+    if (INC || (reads_mrope && mrope_stride == 0u))
+        rows.row0 = kv_row_tier(page_table, s, start, ctx_param, page_shift, rows.host0);
     void* bk_dst = nullptr;
     if constexpr (INC) {
-        bool is_host = false;
-        u64 row0 = kv_row_tier(page_table, s, start, ctx_param, page_shift, is_host);
-        const void* k_src = is_host ? k_host : k_ptr;
-        bk_dst = is_host ? bk_host : bk_ptr;
-        dst_base = row0 * u64(dim / compress);
-        for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
-            qsa_pool_acc acc;
-            u64 idx = row0 * u64(dim) + u64(d);
-#pragma unroll 1
-            for (u32 o = 0u; o < compress; o++) {
-                acc.add(qsa_load_k(k_src, idx, k_fmt));
-                idx += u64(dim);
-            }
-            sm.pool[d] = acc.finish(compress);
-        }
-    } else {
-        for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
-            qsa_pool_acc acc;
-#pragma unroll 1
-            for (u32 o = 0u; o < compress; o++) {
-                bool is_host = false;
-                u64 row = kv_row_tier(page_table, s, start + o, ctx_param, page_shift, is_host);
-                acc.add(qsa_load_k(is_host ? k_host : k_ptr, row * u64(dim) + d, k_fmt));
-            }
-            float m = acc.finish(compress);
-            if (dim <= QSA_KEY_SMEM) sm.pool[d] = m;
-            else out_f[dst_base + d] = m;
-        }
+        bk_dst = rows.host0 ? bk_host : bk_ptr;
+        dst_base = rows.row0 * u64(dim / compress);
     }
+    // These loads and the first rotation overlap the key loads.
+    float kn0 = (tid < dim) ? qsa_load_f(kn_ptr, tid, kn_bf16) : 0.0f;
+    u32 mr = 0u;
+    if (reads_mrope) {
+        bool far = mrope_stride == 0u && rows.host0;
+        u64 mr_row = (mrope_stride == 0u) ? rows.row0 : (u64(s) * u64(mrope_stride) + u64(start));
+        mr = (far ? mrope_host : mrope)[mr_row * u64(axes) + u64(tid)];
+    }
+    float most = 0.0f;
+    for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
+        float m = (k_fmt == 0u) ? qsa_pool_column<INC, u8>(rows, d)
+            : (k_fmt == 1u) ? qsa_pool_column<INC, u16>(rows, d) : qsa_pool_column<INC, float>(rows, d);
+        most = fmaxf(most, fabsf(m));
+        if (use_smem) sm.pool[d] = m;
+        else out_f[dst_base + d] = m;
+    }
+    if (reads_mrope) sm.mrope[tid] = mr;
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) most = fmaxf(most, qsa_shfl_xor(most, off));
+    if ((tid & 31u) == 0u) sm.most[tid >> 5u] = most;
     prim::block_sync();
-    bool use_smem = INC || (dim <= QSA_KEY_SMEM);
     if (tid == 0u) {
-        qsa_rms_scale(use_smem ? sm.pool : (out_f + dst_base), dim, eps, sm.scale, sm.inv);
+#pragma unroll
+        for (u32 w = 1u; w < QSA_KEY_THREADS / 32u; w++) most = fmaxf(most, sm.most[w]);
+        qsa_rms_scale(use_smem ? sm.pool : (out_f + dst_base), dim, use_smem, eps, most, sm.scale, sm.inv);
     }
+    u32 axis0 = 0u;
+    float step0 = (tid < pairs) ? qsa_rot_step(tid, rotary, theta, has_mrope, interleaved, s0, s1, s2, axis0) : 0.0f;
     prim::block_sync();
     float sc = sm.scale, inv = sm.inv;
     for (u32 d = tid; d < dim; d += QSA_KEY_THREADS) {
         float raw = use_smem ? sm.pool[d] : out_f[dst_base + d];
-        float v = ((sc == 1.0f) ? raw : (raw / sc)) * inv * (1.0f + qsa_load_f(kn_ptr, d, kn_bf16));
+        float kn = (d == tid) ? kn0 : qsa_load_f(kn_ptr, d, kn_bf16);
+        float v = ((sc == 1.0f) ? raw : (raw / sc)) * inv * (1.0f + kn);
         if (use_smem) sm.pool[d] = v;
         else out_f[dst_base + d] = v;
     }
-    u32 pairs = rotary >> 1u;
-    if (has_mrope != 0u && pairs > 0u && tid < 3u && tid < axes) {
-        bool mr_host = false;
-        u64 mr_row = (mrope_stride == 0u)
-            ? kv_row_tier(page_table, s, start, ctx_param, page_shift, mr_host)
-            : (u64(s) * u64(mrope_stride) + u64(start));
-        sm.mrope[tid] = (mr_host ? mrope_host : mrope)[mr_row * u64(axes) + u64(tid)];
-    }
     prim::block_sync();
     for (u32 j = tid; j < pairs; j += QSA_KEY_THREADS) {
+        u32 axis = axis0;
+        float step = (j == tid) ? step0 : qsa_rot_step(j, rotary, theta, has_mrope, interleaved, s0, s1, s2, axis);
         float sn, cs;
-        qsa_sincos(qsa_rot_angle(j, start, rotary, theta, has_mrope, interleaved, s0, s1, s2, sm.mrope), sn, cs);
+        qsa_sincos(float((has_mrope != 0u) ? sm.mrope[axis] : start) * step, sn, cs);
         float a = use_smem ? sm.pool[j] : out_f[dst_base + j];
         float c = use_smem ? sm.pool[j + pairs] : out_f[dst_base + j + pairs];
         float r0 = a * cs - c * sn, r1 = fmaf(c, cs, __fmul_rn(a, sn));
@@ -348,12 +385,12 @@ extern "C" __global__ QSA_KEY_BOUNDS void tessera_qsa_keys_inc(
     u32* out, u32 picks) {
     u32 g = blockIdx.x;
     if (g >= live_rows) return;
-    u32 pos = positions[g];
+    u32 pos = positions[g], s = slots[g];
     if (picks > 0u) {
         u32* dst = out + u64(g) * u64(picks);
         for (u32 i = threadIdx.x; i < picks; i += QSA_KEY_THREADS) dst[i] = (i <= pos) ? i : QSA_SKIP;
     }
-    u32 b = pos / compress, s = slots[g];
+    u32 b = pos / compress;
     if (b >= max_blocks || s >= seqs) return;
     u32 b_lo = b * compress;
     if (g + 1u < live_rows && qsa_same_block(slots, positions, g + 1u, s, b_lo, compress)) return;
@@ -380,14 +417,9 @@ struct alignas(16) qsa_topk_smem {
     u32 hist[256];
     u32 scan[8];
     u32 prefix, rem, total_fin, cand_cnt;
+    u32 peak[8];
 };
-static_assert(sizeof(qsa_topk_smem) == 17456u, "qsa_topk_smem");
-
-struct alignas(16) qsa_score_tc_smem {
-    u16 q[64][40], k[64][40];
-    float tot[16][64];
-    u32 slot[16], comp[16], max_comp, same_slot, rem_mask, cur_slot, cur_max;
-};
+static_assert(sizeof(qsa_topk_smem) == 17488u, "qsa_topk_smem");
 
 union alignas(16) qsa_batch_smem {
     qsa_score_smem sc;
@@ -396,242 +428,19 @@ union alignas(16) qsa_batch_smem {
 
 union alignas(16) qsa_batch_tc_smem {
     qsa_score_tc_smem sc;
+    qsa_wide_smem wd;
     qsa_topk_smem tk;
 };
-
-template <u32 ROW_TILE>
-static __device__ __forceinline__ bool qsa_init_rows(
-    const u32* slots, const u32* positions, u32 m0, u32 r0, u32 nr, u32 seqs,
-    u32 queries, u32 max_blocks, u32 compress, u32 block_topk, u32 ragged, u32 b0,
-    u32* s_slot, u32* s_comp, u32& s_max_comp, u32& s_same_slot, u32& s_rem_mask) {
-    u32 tid = threadIdx.x;
-    if (tid < 32u) {
-        u32 sl = 0u, cp = 0u;
-        if (tid < nr) {
-            u32 m = m0 + r0 + tid;
-            sl = (ragged != 0u) ? slots[m] : (m / queries);
-            u32 pos = (ragged != 0u) ? positions[m] : (m % queries);
-            if (sl < seqs) {
-                cp = (pos == 0xFFFFFFFFu) ? max_blocks : ((pos + 1u) / compress);
-                if (cp > max_blocks) cp = max_blocks;
-            } else {
-                sl = 0u;
-                cp = 0u;
-            }
-        }
-        if (tid < ROW_TILE) { s_slot[tid] = sl; s_comp[tid] = cp; }
-        u32 sl0 = qsa_shfl(sl, 0u);
-        u32 same = (tid < nr) ? ((sl == sl0) ? 1u : 0u) : 1u;
-        u32 mc = cp;
-        for (u32 off = ROW_TILE >> 1u; off > 0u; off >>= 1u) {
-            u32 oc = qsa_shfl_xor(mc, off);
-            if (oc > mc) mc = oc;
-            same &= qsa_shfl_xor(same, off);
-        }
-        if (tid == 0u) {
-            s_max_comp = mc;
-            s_same_slot = same;
-            s_rem_mask = (nr == 32u) ? 0xFFFFFFFFu : ((1u << nr) - 1u);
-        }
-    }
-    prim::block_sync();
-    return s_max_comp > block_topk && b0 < s_max_comp;
-}
-
-template <u32 TILE, typename Smem>
-static __device__ __forceinline__ bool qsa_tile_begin(
-    const u32* slots, const u32* positions, u32 m0, u32 nm, u32 live_rows,
-    u32 seqs, u32 queries, u32 max_blocks, u32 compress, u32 block_topk, u32 ragged,
-    Smem& sm, u32& r0, u32& b0, u32& nr) {
-    if (m0 >= live_rows) return false;
-    u32 eff_nm = min(live_rows - m0, nm);
-    r0 = blockIdx.y * TILE;
-    b0 = blockIdx.x * 64u;
-    if (r0 >= eff_nm || b0 >= max_blocks) return false;
-    nr = min(eff_nm - r0, TILE);
-    return qsa_init_rows<TILE>(
-        slots, positions, m0, r0, nr, seqs, queries, max_blocks, compress,
-        block_topk, ragged, b0, sm.slot, sm.comp, sm.max_comp, sm.same_slot,
-        sm.rem_mask);
-}
-
-static __device__ __forceinline__ bool qsa_next_slot(
-    const u32* slot, const u32* comp, u32 nr, u32 max_comp, u32 same_slot,
-    u32& rem_mask, u32& cur_slot, u32* cur_max) {
-    if (threadIdx.x == 0u) {
-        u32 rm = rem_mask;
-        if (rm == 0u) {
-            cur_slot = 0xFFFFFFFFu;
-        } else {
-            u32 lead = __ffs(rm) - 1u, cs = slot[lead];
-            cur_slot = cs;
-            if (same_slot != 0u) {
-                rem_mask = 0u;
-                if (cur_max != nullptr) *cur_max = max_comp;
-            } else {
-                u32 cm = 0u;
-                for (u32 i = lead; i < nr; i++) {
-                    if (slot[i] == cs) { rm &= ~(1u << i); if (comp[i] > cm) cm = comp[i]; }
-                }
-                rem_mask = rm;
-                if (cur_max != nullptr) *cur_max = cm;
-            }
-        }
-    }
-    prim::block_sync();
-    return cur_slot != 0xFFFFFFFFu;
-}
-
-static __device__ __forceinline__ const void* qsa_bk_row_ptr(
-    const void* bk, const void* bk_host, const u32* page_table,
-    u32 cur_slot, u32 b, u32 max_blocks, u32 dim, u32 compress,
-    u32 bk_bf16, u32 cached, u32 ctx_param, u32 page_shift) {
-    if (cached != 0u) {
-        bool is_host = false;
-        u64 r = kv_row_tier(page_table, cur_slot, b * compress, ctx_param, page_shift, is_host);
-        const u8* base = static_cast<const u8*>(is_host ? bk_host : bk);
-        u64 eb = (bk_bf16 != 0u) ? 2ull : 4ull;
-        return base + r * u64(dim / compress) * eb;
-    }
-    return static_cast<const float*>(bk) + (u64(cur_slot) * u64(max_blocks) + u64(b)) * u64(dim);
-}
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-
-static __device__ __forceinline__ void qsa_load_bf16_8(
-    const void* row_ptr, u32 d0, u32 di, u32 dim, u32 is_bf16, u16* dst) {
-    u32 c = d0 + di;
-    if (c + 8u <= dim) {
-        if (is_bf16 != 0u) {
-            const u16* p = static_cast<const u16*>(row_ptr) + c;
-            if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) { *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(p); return; }
-            for (u32 i = 0u; i < 8u; i++) dst[i] = p[i];
-            return;
-        }
-        const float* p = static_cast<const float*>(row_ptr) + c;
-        if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) {
-            float4 v0 = *reinterpret_cast<const float4*>(p), v1 = *reinterpret_cast<const float4*>(p + 4u);
-            *reinterpret_cast<uint4*>(dst) = make_uint4(
-                attn_pack2<true>(v0.x, v0.y), attn_pack2<true>(v0.z, v0.w),
-                attn_pack2<true>(v1.x, v1.y), attn_pack2<true>(v1.z, v1.w));
-            return;
-        }
-        for (u32 i = 0u; i < 8u; i++) dst[i] = qsa_f32_to_bf16_rn(p[i]);
-        return;
-    }
-    for (u32 i = 0u; i < 8u; i++) {
-        u32 col = c + i;
-        dst[i] = (col < dim) ? (is_bf16 ? static_cast<const u16*>(row_ptr)[col]
-            : qsa_f32_to_bf16_rn(static_cast<const float*>(row_ptr)[col])) : 0u;
-    }
-}
-
-static __device__ __forceinline__ void qsa_tc_emit(
-    const float a[4], u32 nt, bool h_ok, bool first_h, bool last_h,
-    u32 hl, u32 t, u32 wn, u32 b0, u32 rl0, u32 rl1, bool active0, bool active1,
-    u32 mc0, u32 mc1, float* dst0, float* dst1, float tot[16][64]) {
-    float v[4];
-#pragma unroll
-    for (u32 k = 0u; k < 4u; k++) v[k] = (h_ok && a[k] > 0.0f) ? a[k] : 0.0f;
-#pragma unroll
-    for (u32 off = 8u; off >= 4u; off >>= 1u) {
-#pragma unroll
-        for (u32 k = 0u; k < 4u; k++) v[k] += __shfl_xor_sync(0xFFFFFFFFu, v[k], off);
-    }
-    if (hl != 0u) return;
-    u32 c0 = (wn << 5u) + (nt << 3u) + (t << 1u);
-    if (active0) {
-        float s0 = first_h ? v[0] : (tot[rl0][c0] + v[0]);
-        float s1 = first_h ? v[1] : (tot[rl0][c0 + 1u] + v[1]);
-        if (last_h) {
-            if (b0 + c0 < mc0) dst0[b0 + c0] = s0;
-            if (b0 + c0 + 1u < mc0) dst0[b0 + c0 + 1u] = s1;
-        } else { tot[rl0][c0] = s0; tot[rl0][c0 + 1u] = s1; }
-    }
-    if (active1) {
-        float s2 = first_h ? v[2] : (tot[rl1][c0] + v[2]);
-        float s3 = first_h ? v[3] : (tot[rl1][c0 + 1u] + v[3]);
-        if (last_h) {
-            if (b0 + c0 < mc1) dst1[b0 + c0] = s2;
-            if (b0 + c0 + 1u < mc1) dst1[b0 + c0 + 1u] = s3;
-        } else { tot[rl1][c0] = s2; tot[rl1][c0 + 1u] = s3; }
-    }
-}
-
-static __device__ __forceinline__ void qsa_score_tc_body(
-    const void* q, const void* bk, const u32* slots, const u32* positions,
-    float* scores, const u32* page_table, const void* bk_host, u32 m0, u32 nm,
-    u32 live_rows, u32 seqs, u32 queries, u32 max_blocks, u32 heads, u32 dim,
-    u32 compress, u32 block_topk, u32 ragged, u32 q_bf16, u32 bk_bf16,
-    u32 cached, u32 ctx_param, u32 page_shift, qsa_score_tc_smem& sm) {
-    u32 r0, b0, nr;
-    if (!qsa_tile_begin<16u>(slots, positions, m0, nm, live_rows, seqs, queries, max_blocks, compress, block_topk, ragged, sm, r0, b0, nr)) return;
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 wm = warp >> 1u, wn = warp & 1u, q_idx = tid >> 2u, ld_di = (tid & 3u) << 3u;
-    u32 rl0 = (wm << 2u) + (lane >> 4u), rl1 = rl0 + 2u;
-    while (qsa_next_slot(sm.slot, sm.comp, nr, sm.max_comp, sm.same_slot, sm.rem_mask, sm.cur_slot, &sm.cur_max)) {
-        u32 cur_slot = sm.cur_slot, cur_max = sm.cur_max;
-        if (cur_max <= block_topk || b0 >= cur_max) { prim::block_sync(); continue; }
-        u32 wn_b0 = b0 + (wn << 5u);
-        bool active0 = (rl0 < nr) && (sm.slot[rl0] == cur_slot) && (sm.comp[rl0] > block_topk) && (wn_b0 < sm.comp[rl0]);
-        bool active1 = (rl1 < nr) && (sm.slot[rl1] == cur_slot) && (sm.comp[rl1] > block_topk) && (wn_b0 < sm.comp[rl1]);
-        bool warp_active = __any_sync(0xFFFFFFFFu, active0 || active1);
-        const void* k_row = ((b0 + q_idx) < cur_max)
-            ? qsa_bk_row_ptr(bk, bk_host, page_table, cur_slot, b0 + q_idx, max_blocks, dim, compress, bk_bf16, cached, ctx_param, page_shift)
-            : nullptr;
-#pragma unroll 1
-        for (u32 h0 = 0u; h0 < heads; h0 += 4u) {
-            float a[4][4] = {{0.0f}};
-            const void* q_row = nullptr;
-            if ((q_idx >> 2u) < nr && (h0 + (q_idx & 3u)) < heads) {
-                u64 qoff = (u64(m0 + r0 + (q_idx >> 2u)) * u64(heads) + u64(h0 + (q_idx & 3u))) * u64(dim);
-                q_row = static_cast<const u8*>(q) + qoff * ((q_bf16 != 0u) ? 2ull : 4ull);
-            }
-#pragma unroll 1
-            for (u32 d0 = 0u; d0 < dim; d0 += 32u) {
-                if (q_row != nullptr) qsa_load_bf16_8(q_row, d0, ld_di, dim, q_bf16, &sm.q[q_idx][ld_di]);
-                else *reinterpret_cast<uint4*>(&sm.q[q_idx][ld_di]) = make_uint4(0u, 0u, 0u, 0u);
-                if (k_row != nullptr) qsa_load_bf16_8(k_row, d0, ld_di, dim, bk_bf16, &sm.k[q_idx][ld_di]);
-                else *reinterpret_cast<uint4*>(&sm.k[q_idx][ld_di]) = make_uint4(0u, 0u, 0u, 0u);
-                prim::block_sync();
-                if (warp_active) {
-                    u32 q_row_sm = (wm << 4u) + (lane & 15u), q_col_sm = (lane >> 4u) << 3u;
-                    u32 k_row_sm = (wn << 5u) + ((lane >> 4u) << 3u) + (lane & 7u), k_col_sm = ((lane >> 3u) & 1u) << 3u;
-#pragma unroll
-                    for (u32 ks = 0u; ks < 2u; ks++) {
-                        u32 k_off = ks << 4u, qa[4], kb[4];
-                        attn_ldm_x4(qa, &sm.q[q_row_sm][k_off + q_col_sm]);
-                        attn_ldm_x4(kb, &sm.k[k_row_sm][k_off + k_col_sm]);
-                        attn_mma<true>(a[0], qa, kb); attn_mma<true>(a[1], qa, kb + 2u);
-                        attn_ldm_x4(kb, &sm.k[k_row_sm + 16u][k_off + k_col_sm]);
-                        attn_mma<true>(a[2], qa, kb); attn_mma<true>(a[3], qa, kb + 2u);
-                    }
-                }
-                prim::block_sync();
-            }
-            if (warp_active) {
-                u32 hl = (lane >> 2u) & 3u, t = lane & 3u;
-                bool h_ok = (h0 + hl) < heads, first_h = (h0 == 0u), last_h = (h0 + 4u >= heads);
-                float* dst0 = scores + u64(r0 + rl0) * u64(max_blocks);
-                float* dst1 = scores + u64(r0 + rl1) * u64(max_blocks);
-                u32 mc0 = active0 ? sm.comp[rl0] : 0u, mc1 = active1 ? sm.comp[rl1] : 0u;
-#pragma unroll
-                for (u32 nt = 0u; nt < 4u; nt++)
-                    qsa_tc_emit(a[nt], nt, h_ok, first_h, last_h, hl, t, wn, b0, rl0, rl1, active0, active1, mc0, mc1, dst0, dst1, sm.tot);
-            }
-        }
-        if (sm.same_slot != 0u) break;
-    }
-}
-
-#endif
 
 static __device__ __forceinline__ void qsa_score_body(
     const void* q, const void* bk, const u32* slots, const u32* positions,
     float* scores, const u32* page_table, const void* bk_host, u32 m0, u32 nm,
     u32 live_rows, u32 seqs, u32 queries, u32 max_blocks, u32 heads, u32 dim,
     u32 compress, u32 block_topk, u32 ragged, u32 q_bf16, u32 bk_bf16,
-    u32 cached, u32 ctx_param, u32 page_shift, qsa_score_smem& sm) {
+    u32 cached, u32 ctx_param, u32 page_shift, qsa_batch_smem& shared) {
+    qsa_score_smem& sm = shared.sc;
+    if (threadIdx.x == 0u) sm.max_comp = 0u;
+    prim::block_sync();
     u32 r0, b0, nr;
     if (!qsa_tile_begin<32u>(slots, positions, m0, nm, live_rows, seqs, queries, max_blocks, compress, block_topk, ragged, sm, r0, b0, nr)) return;
     u32 tid = threadIdx.x;
@@ -864,27 +673,10 @@ static __device__ __forceinline__ void qsa_hist12_pick(
     prim::block_sync();
 }
 
-static __device__ __forceinline__ void qsa_topk_expand_body(
-    const float* scores, const u32* positions, u32* out,
-    u32 m0, u32 nm, u32 live_rows, u32 queries, u32 max_blocks, u32 picks,
-    u32 block_topk, u32 compress, u32 ragged, qsa_topk_smem& sm) {
-    u32 lm = blockIdx.x;
-    if (lm >= nm || m0 + lm >= live_rows) return;
-    u32 m = m0 + lm;
-    u32 tid = threadIdx.x;
-    u32 pos = (ragged != 0u) ? positions[m] : (m % queries);
-    u32 complete = (pos == 0xFFFFFFFFu) ? max_blocks : ((pos + 1u) / compress);
-    if (complete > max_blocks) complete = max_blocks;
-    u32* dst = out + u64(m) * u64(picks);
-    if (complete <= block_topk) {
-        for (u32 i = tid; i < picks; i += 256u) {
-            dst[i] = (i <= pos) ? i : QSA_SKIP;
-        }
-        return;
-    }
-    const float* sc = scores + u64(lm) * u64(max_blocks);
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
+// Handles any scores: atomic histogram, refined threshold, bitonic sort.
+static __device__ __forceinline__ const u32* qsa_topk_general(
+    const float* sc, u32 complete, u32 block_topk, u32 tid, u32 warp, u32 lane, qsa_topk_smem& sm) {
+    prim::block_sync();
     qsa_hist12_pick(sc, complete, block_topk, tid, warp, lane, sm);
     u32 sort_cnt = block_topk;
     if (block_topk > 0u && sm.total_fin >= block_topk && sm.cand_cnt <= QSA_MAX_TOPK) {
@@ -934,6 +726,37 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
     }
     prim::block_sync();
     qsa_bitonic_sort(keys, idxs, sort_n, tid, warp, lane);
+    return idxs;
+}
+
+static __device__ __forceinline__ void qsa_topk_expand_body(
+    const float* scores, const u32* positions, u32* out,
+    u32 m0, u32 nm, u32 live_rows, u32 queries, u32 max_blocks, u32 picks,
+    u32 block_topk, u32 compress, u32 ragged, qsa_topk_smem& sm) {
+    u32 lm = blockIdx.x;
+    if (lm >= nm || m0 + lm >= live_rows) return;
+    u32 m = m0 + lm;
+    u32 tid = threadIdx.x;
+    u32 pos = (ragged != 0u) ? positions[m] : (m % queries);
+    u32 complete = (pos == 0xFFFFFFFFu) ? max_blocks : ((pos + 1u) / compress);
+    if (complete > max_blocks) complete = max_blocks;
+    u32* dst = out + u64(m) * u64(picks);
+    if (complete <= block_topk) {
+        for (u32 i = tid; i < picks; i += 256u) {
+            dst[i] = (i <= pos) ? i : QSA_SKIP;
+        }
+        return;
+    }
+    const float* sc = scores + u64(lm) * u64(max_blocks);
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    const u32* idxs = nullptr;
+#if defined(TESSERA_CUDA) && QSA_FAST_TOPK
+    bool fits = block_topk - 1u < QSA_RUN_CAP;
+    if (fits && (max_blocks & 3u) == 0u && (reinterpret_cast<u64>(sc) & 15ull) == 0ull)
+        idxs = qsa_run_topk(sc, complete, block_topk, tid, warp, lane, sm.buf, sm.hist, sm.scan, sm.peak);
+#endif
+    if (idxs == nullptr) idxs = qsa_topk_general(sc, complete, block_topk, tid, warp, lane, sm);
     u32 block_tokens = block_topk * compress;
     u32 tail_len = (pos + 1u) % compress;
     bool pow2_c = (compress & (compress - 1u)) == 0u;
@@ -961,12 +784,10 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         __shared__ SMEM_T sm;                                                                      \
         float* scores = scores_buf + score_off;                                                    \
         if (mode == 0u) {                                                                          \
-            if (threadIdx.x == 0u) sm.sc.max_comp = 0u;                                            \
-            prim::block_sync();                                                                    \
             SCORE_FN(                                                                              \
                 q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs,     \
                 queries, max_blocks, heads, dim, compress, block_topk, ragged, q_bf16, bk_bf16,    \
-                cached, ctx_param, page_shift, sm.sc);                                             \
+                cached, ctx_param, page_shift, sm);                                                \
         } else {                                                                                   \
             if (threadIdx.x == 0u) sm.tk.prefix = 0u;                                              \
             prim::block_sync();                                                                    \
@@ -986,9 +807,30 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
 QSA_BATCH_KERNEL(tessera_qsa_batch_v2, QSA_BATCH_BOUNDS, qsa_batch_smem, qsa_score_body)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+static __device__ __forceinline__ void qsa_score_tc_any(
+    const void* q, const void* bk, const u32* slots, const u32* positions,
+    float* scores, const u32* page_table, const void* bk_host, u32 m0, u32 nm,
+    u32 live_rows, u32 seqs, u32 queries, u32 max_blocks, u32 heads, u32 dim,
+    u32 compress, u32 block_topk, u32 ragged, u32 q_bf16, u32 bk_bf16,
+    u32 cached, u32 ctx_param, u32 page_shift, qsa_batch_tc_smem& sm) {
+    if (blockDim.x == QSA_WIDE_THREADS) {
+        qsa_score_wide_body(
+            q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs, queries,
+            max_blocks, compress, block_topk, ragged, cached, ctx_param, page_shift, sm.wd);
+    } else {
+        if (threadIdx.x == 0u) sm.sc.max_comp = 0u;
+        prim::block_sync();
+        qsa_score_tc_body(
+            q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs, queries,
+            max_blocks, heads, dim, compress, block_topk, ragged, q_bf16, bk_bf16, cached, ctx_param,
+            page_shift, sm.sc);
+    }
+}
+
 QSA_BATCH_KERNEL(
-    tessera_qsa_batch_tc_v2, __launch_bounds__(QSA_BATCH_THREADS, QSA_TC_MIN_BLOCKS),
-    qsa_batch_tc_smem, qsa_score_tc_body)
+    tessera_qsa_batch_tc_v2,
+    __launch_bounds__(QSA_WIDE_THREADS, (QSA_TC_MIN_BLOCKS > 1) ? QSA_TC_MIN_BLOCKS / 2 : 1),
+    qsa_batch_tc_smem, qsa_score_tc_any)
 #endif
 #undef QSA_BATCH_KERNEL
 #endif

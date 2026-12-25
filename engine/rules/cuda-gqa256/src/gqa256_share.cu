@@ -2,7 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
-#include "gqa256_fp8.cuh"
+#include "gqa256_share8.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -40,17 +40,17 @@ constexpr u32 GQA_PREP_WORDS = 4096u; // 16 KB bitmask window
 struct alignas(16) gqa256_share_prep_smem {
     u32 masks[GQA_PREP_WORDS];
     u32 wcnt[2][8];
-    u32 slot[4];
-    u32 lslot[4];
-    u32 from[4];
-    u32 to[4];
+    u32 slot[8];
+    u32 lslot[8];
+    u32 from[8];
+    u32 to[8];
     u32 n_lslots;
     u32 occ_lo;
     u32 occ_hi;
     u32 max_blk;
 };
 
-static_assert(sizeof(gqa256_share_prep_smem) <= 16528u, "prep smem exceeds budget");
+static_assert(sizeof(gqa256_share_prep_smem) <= 16592u, "prep smem exceeds budget");
 
 struct alignas(16) gqa256_fp8_share2_smem {
     union { u8 v_u8[32][256]; float s[16][4][32]; } sv;
@@ -82,34 +82,13 @@ struct alignas(16) gqa256_fp8_share4_smem {
 static_assert(sizeof(gqa256_fp8_share4_smem) <= 31488u, "share4 smem exceeds budget");
 
 template <u32 R>
-static __device__ __forceinline__ u32 share_init_slots(
-    const u32* slots, u32 r_base, u32 rows, u32 queries, u32 ragged, u32 out_slot[R],
-    u32* out_lslot = nullptr) {
-    u32 n_ls = 0u;
-#pragma unroll
-    for (u32 ri = 0u; ri < R; ri++) {
-        u32 r = r_base + ri;
-        if (r < rows) {
-            u32 sl = (ragged != 0u) ? slots[r] : (r / queries);
-            u32 found = n_ls;
-            for (u32 j = 0u; j < n_ls; j++) {
-                if (out_slot[j] == sl) { found = j; break; }
-            }
-            if (found == n_ls) out_slot[n_ls++] = sl;
-            if (out_lslot != nullptr) out_lslot[ri] = found;
-        } else if (out_lslot != nullptr) {
-            out_lslot[ri] = 0xFFFFFFFFu;
-        }
-    }
-    return n_ls;
-}
-
-template <u32 R>
 static __device__ __forceinline__ void share_or_mask(u32* masks, u32 rel, u32 bits) {
     if constexpr (R <= 2u) {
         atomicOr(&masks[rel >> 2u], bits << ((rel & 3u) << 3u));
-    } else {
+    } else if constexpr (R <= 4u) {
         atomicOr(&masks[rel >> 1u], bits << ((rel & 1u) << 4u));
+    } else {
+        atomicOr(&masks[rel], bits);
     }
 }
 
@@ -118,9 +97,9 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
     const u32* ids, const u32* slots, const u32* positions, u32* out,
     u32 rows, u32 queries, u32 keys, u32 picks, u32 ragged, u32 before, u32 after,
     u32 entries_off, u32 group_cap, gqa256_share_prep_smem& sm) {
-    constexpr u32 BLKS_PER_WORD = (R <= 2u) ? 4u : 2u;
+    constexpr u32 BLKS_PER_WORD = (R <= 2u) ? 4u : (R <= 4u) ? 2u : 1u;
     constexpr u32 WIN_BLKS = GQA_PREP_WORDS * BLKS_PER_WORD;
-    constexpr u32 WIN_SHIFT = (R <= 2u) ? 14u : 13u;
+    constexpr u32 WIN_SHIFT = (R <= 2u) ? 14u : (R <= 4u) ? 13u : 12u;
     u32 group = blockIdx.x;
     u32 n_groups = (rows + R - 1u) / R;
     if (group >= n_groups) return;
@@ -173,7 +152,7 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
             }
         }
         u32 win_hi_eff = win_hi;
-        u32 slot_tag = ls << 30u;
+        u32 slot_tag = ls << ((R <= 4u) ? 30u : 29u);
         for (u32 w0 = win_lo; w0 < win_hi_eff; w0 += WIN_BLKS) {
             bool first_win = (w0 == win_lo);
             if (multi_win && !first_win) {
@@ -277,8 +256,10 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
                 if (rel < w_blks) {
                     if constexpr (R <= 2u) {
                         m = (sm.masks[rel >> 2u] >> ((rel & 3u) << 3u)) & 0xFFu;
-                    } else {
+                    } else if constexpr (R <= 4u) {
                         m = (sm.masks[rel >> 1u] >> ((rel & 1u) << 4u)) & 0xFFFFu;
+                    } else {
+                        m = sm.masks[rel];
                     }
                 }
                 u32 ball = __ballot_sync(0xFFFFFFFFu, m != 0u);
@@ -399,20 +380,6 @@ static __device__ __forceinline__ void gqa_share_stage_v(
     if (__builtin_expect(__any_sync(0xFFFFFFFFu, (nan_or & 0x80808080u) != 0u), 0)) {
         if (lane == 0u) atomicOr(&v_has_nan, 1u);
     }
-}
-
-static __device__ __forceinline__ float2 gqa_e4m3x2_f32(u16 x) {
-#if GQA_ARCH_FP8_MMA
-    u32 h2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(x));
-    float lo, hi;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(lo) : "h"(u16(h2)));
-    asm("cvt.f32.f16 %0, %1;" : "=f"(hi) : "h"(u16(h2 >> 16u)));
-    return make_float2(lo, hi);
-#else
-    (void)x;
-    return make_float2(0.0f, 0.0f);
-#endif
 }
 
 static __device__ __forceinline__ void gqa_share_pv_nan_pair(
@@ -614,40 +581,11 @@ template <u32 R, typename Smem>
 static __device__ __forceinline__ bool gqa_share_init_group(
     const u32* prep_buf, const u32* slots, mma::y_t* out, u32 rows, u32 queries,
     u32 heads, u32 kv_heads, u32 ragged, u32 splits, u32 tid, Smem& sm) {
-    u32 split = blockIdx.x;
-    u32 gqa = heads / kv_heads, per_kv = (gqa + 7u) >> 3u, kg_groups = kv_heads * per_kv;
-    u32 n_groups = (rows + R - 1u) / R;
-    u32 gb = blockIdx.y / kg_groups, kg = blockIdx.y % kg_groups;
-    if (gb >= n_groups || split >= splits) return false;
-    u32 group = (n_groups - 1u) - gb;
-    u32 r_base = group * R;
-    u32 kv_head = kg / per_kv, h_sub = (kg % per_kv) << 3u;
-    u32 h0 = kv_head * gqa + h_sub;
-    u32 nh = (gqa - h_sub < 8u) ? (gqa - h_sub) : 8u;
-    u32 n_blks = prep_buf[group];
-    u32 total_tiles = (n_blks + 7u) >> 3u;
-    u32 per_split = (total_tiles + splits - 1u) / splits;
-    u32 t_begin = split * per_split;
-    u32 split_tiles = (t_begin < total_tiles)
-        ? ((total_tiles - t_begin < per_split) ? (total_tiles - t_begin) : per_split)
-        : 0u;
-    if (split_tiles == 0u) {
-#pragma unroll
-        for (u32 ri = 0u; ri < R; ri++) {
-            u32 r = r_base + ri;
-            if (r < rows) {
-                attn_store_empty<256u, 260u, GQA_SHARE_THREADS>(
-                    out, nullptr, 0u, r, heads, h0, nh, split, splits, tid);
-            }
-        }
+    if (!gqa_share_place<R, GQA_SHARE_THREADS>(
+            prep_buf, slots, out, rows, queries, heads, kv_heads, ragged, splits, tid, sm)) {
         return false;
     }
-    if (tid == 0u) {
-        share_init_slots<R>(slots, r_base, rows, queries, ragged, sm.slot);
-        sm.r_base = r_base; sm.h0 = h0; sm.nh = nh; sm.kv_head = kv_head;
-        sm.n_blks = n_blks; sm.t_begin = t_begin; sm.split_tiles = split_tiles;
-        sm.v_has_nan = 0u;
-    }
+    if (tid == 0u) sm.v_has_nan = 0u;
     if (tid < (R << 3u)) {
         sm.m[tid] = attn_neg_inf();
         sm.l[tid] = 0.0f;
@@ -904,6 +842,17 @@ tessera_gqa256_share4_prep(
         entries_off, group_cap, sm);
 }
 
+extern "C" __global__ __launch_bounds__(GQA_SHARE_THREADS, GQA256_SHARE_PREP_MIN_BLOCKS) void
+tessera_gqa256_share8_prep(
+    const u32* ids, const u32* slots, const u32* positions, u32* out,
+    u32 rows, u32 queries, u32 keys, u32 picks, u32 ragged, u32 before, u32 after,
+    u32 entries_off, u32 group_cap) {
+    __shared__ gqa256_share_prep_smem sm;
+    gqa256_share_prep_body<8u>(
+        ids, slots, positions, out, rows, queries, keys, picks, ragged, before, after,
+        entries_off, group_cap, sm);
+}
+
 extern "C" __global__ __launch_bounds__(GQA_SHARE_THREADS, GQA256_FP8_SHARE2_MIN_BLOCKS) void
 GQA256_SHARE_NAME(tessera_gqa256_attend_fp8_share2)(
     const mma::x_t* q, const u8* k, const u8* v, const u32* prep_buf, const u32* slots,
@@ -926,6 +875,17 @@ GQA256_SHARE_NAME(tessera_gqa256_attend_fp8_share4)(
     gqa256_fp8_share_body<4u>(
         q, k, v, prep_buf, slots, out, scale, rows, queries, context, heads, kv_heads,
         ragged, splits, entries_off, group_cap, page_table, page_shift, k_host, v_host, sm);
+}
+
+extern "C" __global__ __launch_bounds__(GQA_SHARE8_THREADS, GQA256_FP8_SHARE8_MIN_BLOCKS) void
+GQA256_SHARE_NAME(tessera_gqa256_attend_fp8_share8)(
+    const mma::x_t* q, const u8* k, const u8* v, const u32* prep_buf, const u32* slots,
+    mma::y_t* out, float scale, u32 rows, u32 queries, u32 context, u32 heads,
+    u32 kv_heads, u32 ragged, u32 splits, u32 entries_off, u32 group_cap,
+    const u32* page_table, u32 page_shift, const u8* k_host, const u8* v_host) {
+    __shared__ gqa256_fp8_share8_smem sm;
+    share8_args a{k, v, k_host, v_host, prep_buf, page_table, kv_heads, context, page_shift, entries_off, group_cap};
+    gqa256_fp8_share8_body(q, slots, out, scale, rows, queries, heads, ragged, splits, a, sm);
 }
 
 #endif

@@ -27,6 +27,11 @@ use tessera_lower::{
 const LOCAL: &[(&str, &str)] = &[
     ("mla_common.cuh", MLA_COMMON_CUH),
     ("gqa256_fp8.cuh", include_str!("gqa256_fp8.cuh")),
+    (
+        "gqa256_share_group.cuh",
+        include_str!("gqa256_share_group.cuh"),
+    ),
+    ("gqa256_share8.cuh", include_str!("gqa256_share8.cuh")),
 ];
 const GQA256_WIDTH: usize = 256;
 const GQA256_STRIDE: usize = GQA256_WIDTH + 4;
@@ -59,8 +64,8 @@ tessera_lower::knob_table! {
     reduce_min_blocks, knob 1..=8, unset;
     fp8_mma = 0, knob 0..=1;
     bf16_kv_l1 = 0, knob 0..=1;
-    // Shared-KV mode: 0=off, 1=2 rows, 2=4 rows.
-    share_mode = 0, knob 0..=2;
+    // Shared-KV mode: 0=off, 1=2 rows, 2=4 rows, 3=8 rows.
+    share_mode = 0, knob 0..=3;
     split_wave = 192, chip "sm_121";
     split_cap = 16, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
@@ -69,8 +74,10 @@ tessera_lower::knob_table! {
     bf16_kv_l1 = 1, chip "sm_121";
     fp8_mma = 1, rows 64..=u64::MAX, chip "sm_120";
     fp8_mma = 1, rows 64..=u64::MAX, chip "sm_121";
-    share_mode = 1, rows 64..=u64::MAX, chip "sm_120";
-    share_mode = 1, rows 64..=u64::MAX, chip "sm_121";
+    share_mode = 1, rows 64..=511, chip "sm_120";
+    share_mode = 1, rows 64..=511, chip "sm_121";
+    share_mode = 3, rows 512..=u64::MAX, chip "sm_120";
+    share_mode = 3, rows 512..=u64::MAX, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
@@ -139,6 +146,7 @@ impl GqaKnobs {
                 share_rows: match t.share_mode() {
                     1 => 2,
                     2 => 4,
+                    3 => 8,
                     _ => 1,
                 },
             }
@@ -619,7 +627,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         && !a.sinks
         && a.ragged
         && qsa_unique_ids(tree, ids, span.slots, span.positions)
-        && matches!(tune.share_rows, 2 | 4)
+        && matches!(tune.share_rows, 2 | 4 | 8)
     {
         let share_hgroups = kv_heads * gqa.div_ceil(8);
         if tune.share_rows * hgroups >= 2 * share_hgroups {

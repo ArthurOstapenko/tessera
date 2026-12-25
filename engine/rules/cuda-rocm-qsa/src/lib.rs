@@ -26,14 +26,26 @@ const SCORE_BATCH: usize = 256;
 const QSA_MAX_TOPK: usize = 2048;
 const QSA_MAX_ROPE_ANGLE: f64 = 1_048_576.0;
 const QSA_KEY_DIM_MAX: usize = 512;
-const QSA_KEY_SMEM: usize = QSA_KEY_DIM_MAX * 4 + 32;
+const QSA_KEY_SMEM: usize = QSA_KEY_DIM_MAX * 4 + 48;
 const QSA_BATCH_SMEM: usize = 17_600;
+/// Rows and key blocks of one wide score tile.
+const QSA_WIDE_TILE: usize = 32;
+const QSA_WIDE_THREADS: usize = 512;
 
 tessera_lower::knob_table! {
     kernel "fast_qsa";
-    score_batch = SCORE_BATCH, knob 1..=1024;
-    score_batch = 512, chip "sm_120";
-    score_batch = 512, chip "sm_121";
+    score_batch, knob 1..=1024, dynamic;
+    // MiB of scores per batch, sized to stay in L2.
+    score_mb, knob 1..=256, unset;
+    score_mb = 64, chip "sm_120";
+    score_mb = 16, chip "sm_121";
+    // Fewer rows would leave SMs idle in top-k.
+    score_min_rows = 64, knob 1..=1024;
+    score_min_rows = 256, chip "sm_120";
+    // Key tiles per wide score block. 0 = off.
+    wide_tiles = 0, knob 0..=64;
+    wide_tiles = 8, rows 32..=u64::MAX, chip "sm_120";
+    wide_tiles = 8, rows 32..=u64::MAX, chip "sm_121";
     keys_min_blocks, knob 1..=12, unset;
     min_blocks, knob 1..=4, unset;
     tc_min_blocks, knob 1..=5, unset;
@@ -51,6 +63,8 @@ tessera_lower::knob_table! {
 const QSA_LOCAL: &[(&str, &str)] = &[
     ("mla_common.cuh", MLA_COMMON_CUH),
     ("qsa_compat.cuh", include_str!("qsa_compat.cuh")),
+    ("qsa_score.cuh", include_str!("qsa_score.cuh")),
+    ("qsa_topk.cuh", include_str!("qsa_topk.cuh")),
 ];
 
 tessera_device::device_module!(qsa_text = Cuda("qsa.cu", KERNEL_QSA, QSA_LOCAL));
@@ -341,11 +355,12 @@ fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
     source = qbatch_source(self),
     launches = qbatch_launches,
     load = qbatch_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context, self.rocm), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.tc_bf16), (self.min_blocks, self.fast_topk, self.cached, self.kept.name(), self.score_off))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context, self.rocm), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.tc_bf16), (self.min_blocks, self.wide_tiles, self.fast_topk, self.cached, self.kept.name(), self.score_off))),
     unproven,
 )]
 struct FastQsaBatch {
     batch: usize,
+    wide_tiles: usize,
     min_blocks: Option<usize>,
     fast_topk: bool,
     seqs: usize,
@@ -367,6 +382,26 @@ struct FastQsaBatch {
     cached: bool,
     score_off: usize,
     rocm: bool,
+}
+
+impl FastQsaBatch {
+    /// Blocks across and down, and threads, of one score pass.
+    fn score_grid(&self, rows: usize) -> [usize; 3] {
+        let (keys, tile, threads) = if self.wide_tiles > 0 {
+            (
+                QSA_WIDE_TILE * self.wide_tiles,
+                QSA_WIDE_TILE,
+                QSA_WIDE_THREADS,
+            )
+        } else {
+            (64, if self.tc_bf16 { 16 } else { 32 }, 256)
+        };
+        [
+            self.max_blocks.div_ceil(keys).max(1),
+            rows.div_ceil(tile).max(1),
+            threads,
+        ]
+    }
 }
 
 fn qbatch_source(k: &FastQsaBatch) -> Source {
@@ -391,7 +426,7 @@ fn qbatch_needs(k: &FastQsaBatch) -> Needs {
         ..needs(
             if k.rocm { Backend::Rocm } else { Backend::Cuda },
             QSA_BATCH_SMEM,
-            256,
+            k.score_grid(k.batch)[2],
         )
     }
 }
@@ -424,20 +459,18 @@ fn qbatch_load(k: &FastQsaBatch, _: usize) -> Option<Load> {
             ..Load::default()
         });
     }
-    let bx = k.max_blocks.div_ceil(64).max(1);
-    let row_tile = if k.tc_bf16 { 16 } else { 32 };
-    let by = k.rows.div_ceil(row_tile).max(1);
+    let [bx, by, group] = k.score_grid(k.rows);
     let q_elem = if k.q_bf16 { 2 } else { 4 };
     let bk_elem = if k.bk_bf16 { 2 } else { 4 };
     let q_bytes = (k.rows * k.heads * k.dim * q_elem) as f64;
     let bk_bytes = (k.max_blocks * k.dim * bk_elem) as f64;
     let k_step = if k.tc_bf16 { 32 } else { 16 };
-    let threads = bx * by * 256;
-    let trips = (k.dim.div_ceil(k_step) * k.heads.div_ceil(4)).max(1) as f64;
+    let threads = bx * by * group;
+    let trips = (k.dim.div_ceil(k_step) * k.heads.div_ceil(4) * k.wide_tiles.max(1)).max(1) as f64;
     let ops = (k.rows * k.max_blocks * k.heads * k.dim * 2) as f64 / (threads as f64 * trips);
     let mut load = Load {
         threads,
-        group: 256,
+        group,
         trips,
         reads: vec![q_bytes, bk_bytes],
         written: (k.rows * k.picks * 4) as f64,
@@ -454,8 +487,6 @@ fn qbatch_load(k: &FastQsaBatch, _: usize) -> Option<Load> {
 }
 
 fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
-    let score_bx = k.max_blocks.div_ceil(64).max(1);
-    let row_tile = if k.tc_bf16 { 16 } else { 32 };
     let scores = if k.cached { step.read(4) } else { step.read(1) };
     let table = if k.cached {
         step.kept_for(k.kept, true).unwrap_or_else(|| step.read(1))
@@ -516,12 +547,13 @@ fn qbatch_launches(k: &FastQsaBatch, step: &Step) -> Vec<Launch> {
     let mut m0 = 0usize;
     while m0 < k.rows {
         let nm = (k.rows - m0).min(k.batch);
+        let [across, down, threads] = k.score_grid(nm);
         out.push(Launch {
             args: mk_args(0, m0, nm),
             shape: Shape::Grid {
-                across: score_bx,
-                down: nm.div_ceil(row_tile).max(1),
-                threads: 256,
+                across,
+                down,
+                threads,
             },
         });
         out.push(Launch {
@@ -607,6 +639,12 @@ fn parse_mrope(
         axes,
         stride,
     })))
+}
+
+/// Rows whose scores fill `mb` MiB, at least `least`.
+fn score_rows(mb: usize, least: usize, max_blocks: usize) -> usize {
+    let tiles = mb.saturating_mul(1 << 18) / max_blocks.max(1) / QSA_WIDE_TILE;
+    tiles.max(least.div_ceil(QSA_WIDE_TILE)) * QSA_WIDE_TILE
 }
 
 fn fits_u32(v: usize) -> bool {
@@ -723,13 +761,14 @@ fn check_qsa_mode(
     }
     let picks = budget.checked_add(compress)?.checked_sub(1)?;
     let target = tessera_lower::plan_target(tree, span.rows);
-    let (score_batch, keys_min_blocks, min_blocks, fast_topk) = if rocm {
+    let (score_batch, keys_min_blocks, min_blocks, fast_topk, wide_tiles) = if rocm {
         let rt = RocmTune::at(&tree.knobs, target);
         (
             rt.score_batch(),
             rt.keys_waves_per_eu().map(|v| v as u32),
             rt.waves_per_eu(),
             true,
+            0,
         )
     } else {
         let tune = Tune::at(&tree.knobs, target);
@@ -738,11 +777,17 @@ fn check_qsa_mode(
         } else {
             tune.min_blocks()
         };
+        let auto = || {
+            tune.score_mb().map_or(SCORE_BATCH, |mb| {
+                score_rows(mb, tune.score_min_rows(), max_blocks)
+            })
+        };
         (
-            tune.score_batch(),
+            tune.score_batch(auto),
             tune.keys_min_blocks().map(|v| v as u32),
             mb,
             tune.fast_topk() != 0,
+            tune.wide_tiles(),
         )
     };
     let batch = span.rows.clamp(1, score_batch);
@@ -783,8 +828,12 @@ fn check_qsa_mode(
     } else {
         Extent::Fixed(span.rows)
     };
+    // Wide tiles need four 128-wide bf16 heads and paired scores.
+    let wide_shape =
+        tc_bf16 && q_bf16 && span.heads == 4 && dim == 128 && max_blocks.is_multiple_of(2);
     let mk_batch = |bk_bf16, cached, score_off| FastQsaBatch {
         batch,
+        wide_tiles: if wide_shape && bk_bf16 { wide_tiles } else { 0 },
         min_blocks,
         fast_topk,
         seqs,

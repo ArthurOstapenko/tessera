@@ -116,7 +116,7 @@ fn gqa256_share_nan_isolation() {
         let base_dev = base_fp8_dev(&settings, pins.clone());
         let want = ctx_run.run(&base_dev, false, &refs, "tessera_gqa256_attend_fp8");
         let want_f32 = want[0].floats().unwrap();
-        for sr in [2usize, 4] {
+        for sr in [2usize, 4, 8] {
             for splits in [1usize, 2] {
                 let dev = share_dev_splits(&settings, pins.clone(), sr, splits);
                 let got = ctx_run.run(
@@ -195,7 +195,7 @@ fn gqa256_share_splitk() {
         let base_dev = base_fp8_dev(&settings, pins_f32.clone());
         let want_full = ctx_run.run(&base_dev, false, &full, "tessera_gqa256_attend_fp8");
         let want_short = ctx_run.run(&base_dev, false, &short, "tessera_gqa256_attend_fp8");
-        for sr in [2usize, 4] {
+        for sr in [2usize, 4, 8] {
             let entry = format!("tessera_gqa256_attend_fp8_share{sr}");
             for (splits, pins, tag, layout) in [
                 (2usize, pins_f32.clone(), "dense_f32", kept::DENSE),
