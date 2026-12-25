@@ -854,9 +854,10 @@ impl<'a> ResponseStream<'a> {
         {
             pick(at, skip, Hit::Content);
         }
-        // A framed content closer also ends bare text.
+        // A framed content closer also ends bare text, unless empty.
         if let Some(c) = &self.parser.content
             && let Some((at, len)) = c.close.find_for(&self.buf, eof)
+            && len > 0
         {
             pick(at, len, Hit::End);
         }

@@ -159,6 +159,11 @@ fn split_stop_precedence() {
             "<t>go</t>",
             0,
         ),
+        (
+            r#"{"fields":{"content":{"open":"<a>","close_pattern":"$","content":"text"},"tool_calls":{"open":"<t>","close":"</t>","content":"json"}}}"#,
+            "<a>hi",
+            0,
+        ),
     ] {
         let p = mk(j);
         assert_eq!(p.parse(raw, true, false).tool_calls.len(), want);
