@@ -5,9 +5,9 @@ use tessera_models_core::shared::cat;
 use tessera_trace::DimName::*;
 use tessera_trace::{Act, DimExpr, DimName, Linear, Tensor, Vector};
 
-pub(crate) const GROUPS: DimName = DimName::named("Groups");
-pub(crate) const GROUP_SIZE: DimName = DimName::named("GroupSize");
-pub(crate) const KEEP_GROUPS: DimName = DimName::named("KeepGroups");
+const GROUPS: DimName = DimName::named("Groups");
+const GROUP_SIZE: DimName = DimName::named("GroupSize");
+const KEEP_GROUPS: DimName = DimName::named("KeepGroups");
 /// A group scores the sum of its best two experts.
 const GROUP_BEST: u64 = 2;
 /// Moves a one-ulp gap past the clamp at `-1`.
@@ -28,6 +28,20 @@ fn group_mask(biased: &Tensor, lead: &[DimExpr]) -> Tensor {
     drop.reshape(cat(lead, [GROUPS.into(), 1u64.into()]))
         .expand(axis + 1, GROUP_SIZE)
         .reshape(cat(lead, [Experts.into()]))
+}
+
+/// The group sizes `route` uses, none without groups.
+pub(crate) fn group_dims(c: &Config) -> Vec<(DimName, u64)> {
+    if c.keep_groups < c.groups {
+        let size = c.experts / c.groups;
+        vec![
+            (GROUPS, c.groups),
+            (GROUP_SIZE, size),
+            (KEEP_GROUPS, c.keep_groups),
+        ]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Each row's top experts in its best groups, with weights.
