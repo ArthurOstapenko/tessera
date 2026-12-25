@@ -59,6 +59,8 @@ pub(crate) struct Peaks {
     work = self.rows * self.width,
     needs = group_needs(8 * 128, 128),
     launches = peaks_chunk_launches,
+    load = peaks_chunk_load,
+    load_key = load_key((self.rows, self.width, self.parts)),
 )]
 pub(crate) struct PeaksChunk {
     pub rows: usize,
@@ -75,6 +77,20 @@ fn peaks_chunk_launches(p: &PeaksChunk, step: &Step) -> Vec<Launch> {
     )
 }
 
+fn peaks_chunk_load(p: &PeaksChunk, _: usize) -> Option<Load> {
+    let groups = p.rows * p.parts.div_ceil(4);
+    let chunk = p.width.div_ceil(p.parts.max(1));
+    Some(Load {
+        threads: groups * 128,
+        group: 128,
+        trips: chunk.div_ceil(32) as f64,
+        reads: vec![(4 * p.rows * p.width) as f64],
+        written: (4 * p.rows * p.parts) as f64,
+        flight: 128.0,
+        ..Load::default()
+    })
+}
+
 /// The best of each row's peaks.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -83,6 +99,8 @@ fn peaks_chunk_launches(p: &PeaksChunk, step: &Step) -> Vec<Launch> {
     work = self.rows * self.parts,
     needs = group_needs(8 * self.threads as usize, self.threads),
     launches = argmax_launches,
+    load = argmax_load,
+    load_key = load_key((self.rows, self.width, self.parts, self.threads)),
 )]
 pub(crate) struct Argmax {
     pub rows: usize,
@@ -91,6 +109,19 @@ pub(crate) struct Argmax {
     pub first: usize,
     pub whole: usize,
     pub threads: u32,
+}
+
+fn argmax_load(a: &Argmax, _: usize) -> Option<Load> {
+    let threads = a.threads as usize;
+    Some(Load {
+        threads: a.rows * threads,
+        group: threads,
+        trips: a.parts.div_ceil(threads) as f64,
+        reads: vec![(8 * a.rows * a.parts) as f64],
+        written: (4 * a.rows) as f64,
+        flight: threads as f64,
+        ..Load::default()
+    })
 }
 
 /// Group memory of `bytes` for `threads`.

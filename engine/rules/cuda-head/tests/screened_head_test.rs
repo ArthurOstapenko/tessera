@@ -19,7 +19,7 @@ fn screened_head_cuda() {
     let head = [Field("head".into())];
     let posts: Vec<_> = include_str!("screened_post.txt").lines().collect();
     let gr = |v: usize, k: usize, top: u64, pick: bool, role: Role, post: u8| {
-        let m = Model::new(vec![Dim::bounded(Rows, 40)]);
+        let m = Model::new(vec![Dim::bounded(Rows, 2048)]);
         let ty = TT::new(vec![Rows.into(), (k as u64).into()], F32);
         let wt = TT::new(vec![(v as u64).into(), (k as u64).into()], F32);
         let [x] = m.entry(Forward, [Port { role, ty }]);
@@ -41,7 +41,7 @@ fn screened_head_cuda() {
         }
     };
     let has = |p: &tessera_lower::Plan, k| p.steps.iter().any(|x| x.kernel.name() == k);
-    let has_entry = |p: &tessera_lower::Plan, e| {
+    let has_entry = |p: &tessera_lower::Plan, e: &str| {
         p.steps
             .iter()
             .any(|x| matches!(x.kernel.source(), Source::Fixed { entry, .. } if entry == e))
@@ -61,20 +61,51 @@ fn screened_head_cuda() {
         has(c.wanting(&gb, 0, w, &[(Rows, 1)], &[], &d).unwrap().0, SK)
     };
     assert!(tok_sk(bf.clone()) && !tok_sk(bf.clone().site(Site::Logits, BF16)));
-    let gm = gr(8192, 256, 1, true, L, 11);
-    let sm_bf = sm.clone().pinned(bf.clone());
-    assert!(has_entry(
-        c.wanting(&gm, 0, rtok(&gm), &[(Rows, 16)], &[], &sm_bf)
-            .unwrap()
-            .0,
-        "dh_screen_mma",
-    ));
-    assert!(has_entry(
-        c.wanting(&gm, 0, rtok(&gm), &[(Rows, 32)], &[], &sm_bf)
-            .unwrap()
-            .0,
-        "dh_screen_mma2",
-    ));
+    let (gm, sm_bf) = (gr(8192, 256, 1, true, L, 11), sm.clone().pinned(bf.clone()));
+    for (r, s) in [16, 32, 48, 64, 96, 128, 192]
+        .into_iter()
+        .zip(["", "2", "4", "4", "8", "8", "8"])
+    {
+        let p = c.wanting(&gm, 0, rtok(&gm), &[(Rows, r)], &[], &sm_bf);
+        assert!(has_entry(p.unwrap().0, &format!("dh_screen_mma{s}")));
+    }
+    let fb = gr(32_320, 5120, 1, true, L, 11);
+    for (arch, cases) in [
+        (
+            "sm_120",
+            &[
+                (1u64, Some("dh_screen")),
+                (2, Some("dh_screen_mma")),
+                (32, Some("dh_screen_mma2")),
+                (64, None),
+                (2048, None),
+            ][..],
+        ),
+        (
+            "sm_121",
+            &[
+                (1u64, Some("dh_screen")),
+                (4, Some("dh_screen")),
+                (6, Some("dh_screen_mma")),
+                (32, Some("dh_screen_mma2")),
+                (64, Some("dh_screen_mma4")),
+                (2048, None),
+            ][..],
+        ),
+    ] {
+        let p = Platform::preset("cuda", arch).unwrap();
+        let sm_un = Device::default().on(p).pinned(bf.clone());
+        for &(r, want) in cases {
+            let pl = c
+                .wanting(&fb, 0, rtok(&fb), &[(Rows, r)], &[], &sm_un)
+                .unwrap()
+                .0;
+            assert_eq!(has(pl, SK), want.is_some(), "{arch} r={r}");
+            if let Some(ent) = want {
+                assert!(has_entry(pl, ent), "{arch} r={r} {ent}");
+            }
+        }
+    }
     let s = runs().into_iter().find(|s| s.gpu() == Some(Cuda));
     let Some(s) = s.filter(|_| picked() == Some(Cuda)) else {
         return;
@@ -101,25 +132,17 @@ fn screened_head_cuda() {
         a.indices().ok() == b.indices().ok() && a.floats().ok() == b.floats().ok()
     };
     let same = |a, b, w: &[f32], x: &[f32], k, h, want: Option<bool>| {
-        let (g, sc) = gpu(a, w, x, k, h);
-        let (r, _) = gpu(b, w, x, k, h);
+        let ((g, sc), (r, _)) = (gpu(a, w, x, k, h), gpu(b, w, x, k, h));
         assert!(
             want.is_none_or(|e| sc == e) && eq(&g, &r),
-            "FAIL v={} rows={} k={} h={:?} sc={} want={:?} got_idx={:?} ref_idx={:?}",
-            w.len() / k,
-            x.len() / k,
-            k,
-            h,
-            sc,
-            want,
-            g.indices().ok(),
-            r.indices().ok(),
+            "r={} k={k} h={h:?}",
+            x.len() / k
         );
     };
     let ck = |w: &[f32], x: &[f32], h: (u64, bool, Role, u8)| {
-        let (pw, dr, rows) = (pad(w), h.2 == Role::Taps, x.len() / 256);
+        let (pw, dr) = (pad(w), h.2 == Role::Taps);
         let (got, sc) = gpu(&dev, &pw, x, 256, h);
-        assert_eq!(sc, rows <= 32 && (h.1 || dr));
+        assert_eq!(sc, h.1 || dr);
         let wt = if dr && sc { scr.roundtrip(&pw) } else { pw };
         let t = |v: Vec<f32>| Tensor::f32(vec![v.len() / 256, 256], v);
         let g = gr(8192, 256, 1, h.1, h.2, h.3);
@@ -171,13 +194,13 @@ fn screened_head_cuda() {
     same(&dev, &plain, &wn, &xn, 1024, ex, Some(false));
     let mut ws: Vec<f32> = gd(&mut rng, 8192 * 256, 127., 1. / 256.);
     let _ = [7usize, 19].map(|r| ws.copy_within(0..256, r * 256));
-    for r in [1usize, 3, 8, 16, 32] {
+    for r in [1usize, 3, 8, 16, 32, 48, 64, 96, 128] {
         let xr = gx(&mut rng, r);
         same(&dev, &plain, &ws, &xr, 256, ex, Some(true));
         same(&bf16, &pbf16, &ws, &xr, 256, (1, true, L, 11), Some(true));
     }
     let wn8: Vec<f32> = gd(&mut rng, 4103 * 256, 127., 1. / 256.);
-    for r in [8usize, 12, 16, 20, 32] {
+    for r in [8usize, 12, 16, 20, 32, 48, 64, 96, 128] {
         let xr = gx(&mut rng, r);
         same(&bf16, &pbf16, &wn8, &xr, 256, (1, true, L, 11), Some(true));
         same(&bf16, &pbf16, &wn8, &xr, 256, (1, true, L, 10), Some(true));
@@ -186,9 +209,9 @@ fn screened_head_cuda() {
         let mut xb: Vec<f32> = gd(&mut rng, 3 * 256, 4., 1. / 16.);
         xb[261] = bad;
         let _ = [0, 3].map(|pm| same(&dev, &plain, &ws, &xb, 256, (1, true, L, pm), Some(true)));
-        for r in [8usize, 24] {
+        for r in [8usize, 24, 64] {
             let mut xb: Vec<f32> = gd(&mut rng, r * 256, 4., 1. / 16.);
-            xb[261] = bad;
+            (xb[261], xb[(r - 1) * 256 + 5]) = (bad, bad);
             same(&bf16, &pbf16, &ws, &xb, 256, (1, true, L, 11), Some(true));
         }
     }
@@ -206,22 +229,23 @@ fn screened_head_cuda() {
         assert!(sc && g.indices().unwrap() == [7] && eq(&g, &gpu(&plain, rw, &xsat, 256, h).0));
     }
     let (v, k, pl0, g) = (8448usize, 256usize, &plain, gr(8448, 256, 1, false, L, 0));
-    let (ws, wa) = (Wants::role(&g, 0, L).screened(), Wants::ALL);
-    let mut pair = |w: &[f32], x: &[f32]| {
-        let rr = &[(Rows, (x.len() / k) as u64)];
-        let ps = c.wanting(&g, 0, ws, rr, &[], &dev).unwrap().0.clone();
-        assert!(has(&ps, "cuda_dh_screen_ab"));
-        let pp = c.wanting(&g, 0, wa, rr, &[], pl0).unwrap().0.clone();
-        let xt = Tensor::f32(vec![x.len() / k, k], x.to_vec());
-        [(ps, &dev), (pp, pl0)].map(|(pl, d)| {
-            let (mut r, f) = (open(pl, &s).unwrap(), d.pins.form(&head));
-            r.load_weight(0, &Weight::Packed(f, f.pack(w))).unwrap();
-            let (n, slot) = (r.plan().steps.len(), r.plan().outputs[0].slot);
-            r.feed(&[xt.view()]).unwrap();
-            r.submit(0..n).unwrap();
-            (r, slot)
-        })
-    };
+    let mut pair_on =
+        |gr: &tessera_graph::Graph, d0: &Device, d1: &Device, w: &[f32], x: &[f32], ent: &str| {
+            let (ws, wa) = (Wants::role(gr, 0, L).screened(), Wants::role(gr, 0, L));
+            let rr = &[(Rows, (x.len() / k) as u64)];
+            let ps = c.wanting(gr, 0, ws, rr, &[], d0).unwrap().0.clone();
+            assert!(has(&ps, "cuda_dh_screen_ab") && has_entry(&ps, ent));
+            let pp = c.wanting(gr, 0, wa, rr, &[], d1).unwrap().0.clone();
+            let xt = Tensor::f32(vec![x.len() / k, k], x.to_vec());
+            [(ps, d0), (pp, d1)].map(|(pl, d)| {
+                let (mut r, f) = (open(pl, &s).unwrap(), d.pins.form(&head));
+                r.load_weight(0, &Weight::Packed(f, f.pack(w))).unwrap();
+                let (n, slot) = (r.plan().steps.len(), r.plan().outputs[0].slot);
+                r.feed(&[xt.view()]).unwrap();
+                r.submit(0..n).unwrap();
+                (r, slot)
+            })
+        };
     for (seed, tag, mode) in [(31, "s", 0), (53, "v", 1), (89, "u", 2), (101, "e", 3)] {
         let (sp, vr): (Vec<_>, Vec<_>) = include_str!("screened_sample.txt")
             .lines()
@@ -247,7 +271,7 @@ fn screened_head_cuda() {
             x[4 * k..5 * k].fill(0.);
             (w[0], w[k], x[4 * k]) = (0.5, 2.0, f32::MAX);
         }
-        let [mut p0, mut p1] = pair(&w, &x);
+        let [mut p0, mut p1] = pair_on(&g, &dev, pl0, &w, &x, "dh_screen_ab");
         let s0 = (mode % 2 == 0).then(|| p0.0.sample_rows(p0.1, v, &sp).unwrap());
         let s1 = (mode % 2 == 0).then(|| p1.0.sample_rows(p1.1, v, &sp).unwrap());
         let v0 = (mode > 0).then(|| p0.0.verify_rows(p0.1, v, &vr).unwrap());
@@ -257,6 +281,24 @@ fn screened_head_cuda() {
             let oob = [VR::new(sp[0], 0, vr.len() as u32)];
             assert!(p0.0.verify_rows(p0.1, v, &oob).is_err());
         }
+    }
+    let w48 = gd(&mut rng, v * k, 127., 1. / 256.);
+    let g_bf = gr(v, k, 1, false, L, 11);
+    let mk_s = |i| SR::new(if i % 3 == 0 { 0. } else { 0.7 }, 0.9, 0.05, 0.37, 16);
+    for (gr, d0, d1, rows, ent) in [
+        (&g, &dev, pl0, 48usize, "dh_screen_ab"),
+        (&g_bf, &bf16, &pbf16, 48, "dh_screen_ab_mma4"),
+        (&g_bf, &bf16, &pbf16, 96, "dh_screen_ab_mma8"),
+        (&g_bf, &bf16, &pbf16, 128, "dh_screen_ab_mma8"),
+    ] {
+        let x = gd(&mut rng, rows * k, 8., 1. / 16.);
+        let sp: Vec<_> = (0..rows as u32).map(mk_s).collect();
+        let vr: Vec<_> = (0..rows)
+            .map(|i| VR::new(sp[i], [3, NO_DRAFT][i & 1], (rows - 1 - i) as u32))
+            .collect();
+        let [mut a, mut b] = pair_on(gr, d0, d1, &w48, &x, ent);
+        assert!(a.0.sample_rows(a.1, v, &sp).unwrap() == b.0.sample_rows(b.1, v, &sp).unwrap());
+        assert!(a.0.verify_rows(a.1, v, &vr).unwrap() == b.0.verify_rows(b.1, v, &vr).unwrap());
     }
 }
 

@@ -14,6 +14,8 @@ const LANES: usize = 32;
 const NARROW: usize = 1024;
 /// Elements one warp pass covers, eight per lane.
 const PASS: usize = 8 * LANES;
+/// Vocab rows per block in the block-tiled MMA screen.
+const MMA_BN: usize = 64;
 
 mod base {
     use tessera_lower::{Draft, T, Tree};
@@ -44,8 +46,9 @@ tessera_lower::knob_table! {
     kernel "dualhead" as Share;
     // Expected candidate share per input row, per mille.
     cand = 2, knob 0..=1000;
-    // Minimum BF16 rows for tensor-core screening (33 disables).
-    mma_rows = 8, knob 1..=33;
+    // Minimum BF16 rows for tensor-core screening.
+    mma_rows = 2, knob 1..=4294967295;
+    mma_rows = 5, chip "sm_121";
     // Gather seeded floors across equal TP ranks before rescoring.
     global_floor = 0, knob 0..=1;
 }
@@ -56,8 +59,8 @@ tessera_lower::kernel_module! {
     rule = "cuda_screened_head",
     over = [
         rows = 4, rows 3..=4, chip "sm_121";
-        warps = 16, rows 3..=7, chip "sm_121";
-        vrows = 2, rows 3..=7, chip "sm_121";
+        warps = 16, rows 3..=4, chip "sm_121";
+        vrows = 2, rows 3..=4, chip "sm_121";
     ],
 }
 
@@ -177,7 +180,7 @@ struct Head {
     pad: usize,
     floor_ranks: usize,
     x_bf16: bool,
-    mma: bool,
+    mr: u8,
     exact: bool,
     post: Post,
     /// Expected candidate share per row, per mille.
@@ -192,6 +195,14 @@ impl Head {
 
     fn tiles(&self) -> usize {
         self.n.div_ceil(self.tune.tile())
+    }
+
+    fn screen_tiles(&self) -> usize {
+        if self.mr > 0 {
+            self.n.div_ceil(MMA_BN)
+        } else {
+            self.tiles()
+        }
     }
 
     fn threads(&self) -> usize {
@@ -212,16 +223,40 @@ impl Head {
     }
 
     fn use_mma(&self) -> bool {
-        self.mma && matches!(self.stage, Stage::Screen(_) | Stage::ScreenAb)
+        self.mr > 0 && matches!(self.stage, Stage::Screen(_) | Stage::ScreenAb)
+    }
+
+    fn bm(&self) -> usize {
+        if self.use_mma() {
+            usize::from(self.mr) * 16
+        } else if matches!(
+            self.stage,
+            Stage::Screen(_) | Stage::ScreenAb | Stage::Rescore
+        ) {
+            LANES
+        } else {
+            1
+        }
+    }
+
+    fn y_blocks(&self) -> usize {
+        match self.stage {
+            Stage::Screen(_) | Stage::ScreenAb | Stage::Rescore => self.rows.div_ceil(self.bm()),
+            Stage::Seed | Stage::Fold(..) | Stage::FoldGlobal => 1,
+        }
     }
 
     fn entry(&self) -> &'static str {
         if self.use_mma() {
-            match (self.stage, self.rows) {
-                (Stage::Screen(_), ..=16) => "dh_screen_mma",
-                (Stage::Screen(_), _) => "dh_screen_mma2",
-                (Stage::ScreenAb, ..=16) => "dh_screen_ab_mma",
-                (Stage::ScreenAb, _) => "dh_screen_ab_mma2",
+            match (self.stage, self.mr) {
+                (Stage::Screen(_), 1) => "dh_screen_mma",
+                (Stage::Screen(_), 2) => "dh_screen_mma2",
+                (Stage::Screen(_), 4) => "dh_screen_mma4",
+                (Stage::Screen(_), 8) => "dh_screen_mma8",
+                (Stage::ScreenAb, 1) => "dh_screen_ab_mma",
+                (Stage::ScreenAb, 2) => "dh_screen_ab_mma2",
+                (Stage::ScreenAb, 4) => "dh_screen_ab_mma4",
+                (Stage::ScreenAb, 8) => "dh_screen_ab_mma8",
                 _ => unreachable!(),
             }
         } else {
@@ -246,13 +281,15 @@ impl Head {
     }
 
     fn needs(&self) -> Needs {
+        let split_ab = matches!(self.stage, Stage::ScreenAb);
         let norms = match self.stage {
-            Stage::Screen(_) | Stage::ScreenAb => self.rows * self.k / 32 * 2,
+            Stage::Screen(_) | Stage::ScreenAb if !self.use_mma() => {
+                self.rows.min(self.bm()) * (self.k / 32) * 2
+            }
             _ => 0,
         };
         let static_smem = if self.use_mma() {
-            let max_r = if self.rows <= 16 { 16 } else { 32 };
-            self.tune.warps() * (8 * 33 + 8 * 7 + max_r * 2) * 4 + max_r * 4
+            mma_static(usize::from(self.mr), split_ab)
         } else {
             0
         };
@@ -265,7 +302,8 @@ impl Head {
 
     /// Row groups' rescore work and BF16 passes, as expected values.
     fn rescored(&self) -> (f64, f64) {
-        let (group, keep) = (self.tune.rows(), 1.0 - self.share as f64 / 1000.0);
+        let rate = self.share as f64 / (1000.0 * self.floor_ranks.max(1) as f64);
+        let (group, keep) = (self.tune.rows(), 1.0 - rate);
         let groups = [(self.rows / group, group), (1, self.rows % group)];
         let hit = |(count, rows): (usize, usize)| {
             let any = 1.0 - keep.powi(rows as i32);
@@ -281,39 +319,54 @@ impl Head {
         let x = rows * k * if self.x_bf16 { 2.0 } else { 4.0 };
         // A lane's eight inputs: one 16-byte load, two in f32.
         let x_loads = if self.x_bf16 { 1.0 } else { 2.0 };
-        let (tiles, vrows) = (self.tiles(), self.tune.vrows() as f64);
+        let (tiles, stiles, vrows) = (self.tiles(), self.screen_tiles(), self.tune.vrows() as f64);
         let warp_rows = (self.tune.tile() / self.tune.warps()) as f64;
-        let (bounds, pairs) = (4.0 * rows * n, 8.0 * rows * tiles as f64);
+        let (bounds, pairs, spairs) = (
+            4.0 * rows * n,
+            8.0 * rows * tiles as f64,
+            8.0 * rows * stiles as f64,
+        );
         let (chunks, (work, passes)) = ((self.k / PASS) as f64, self.rescored());
         let records = n * k * RECORD_BYTES as f64 / RECORD as f64;
         let (group, unroll) = (self.tune.rows() as f64, self.tune.unroll() as f64);
+        let yb = self.y_blocks();
         // Each row group rereads the records, and shares their loads.
-        let (sweeps, shared) = ((rows / group).ceil(), rows.min(group));
+        let sweeps = ((self.rows / LANES) * LANES.div_ceil(self.tune.rows())
+            + (self.rows % LANES).div_ceil(self.tune.rows())) as f64;
+        let shared = rows.min(group);
         let screen_load = |written| {
             if self.use_mma() {
                 let groups_k = (self.k / 32) as f64;
-                let nv_tiles = (self.tune.tile() / self.tune.warps() / 8).max(1) as f64;
-                let m_blocks = self.rows.div_ceil(16) as f64;
+                let nr = f64::from(self.mr);
+                let x_pass = (nr / 2.0).max(1.0);
                 (
-                    tiles,
-                    vec![x, records],
+                    stiles * yb,
+                    vec![x, records * yb as f64],
                     written,
-                    nv_tiles * groups_k * m_blocks,
+                    groups_k,
                     Ops {
-                        bf16_flops: 256.0,
-                        float: 8.0,
-                        decode: 8.0,
-                        loads: 2.0,
-                        held: 64.0,
+                        bf16_flops: 256.0 * nr,
+                        float: 8.0 * nr + 16.0 * x_pass + 4.0,
+                        int: 8.0 + 3.5 * x_pass,
+                        decode: 4.0,
+                        special: 0.5 * x_pass,
+                        loads: 1.1,
+                        shared: 4.0 * nr + 1.5 * x_pass,
+                        held: match self.mr {
+                            1 => 72.0,
+                            2 => 76.0,
+                            4 => 114.0,
+                            _ => 124.0,
+                        },
                         ..Ops::default()
                     },
                 )
             } else {
                 (
-                    tiles,
+                    tiles * yb,
                     vec![x, records * sweeps],
                     written,
-                    warp_rows / vrows * chunks * rows,
+                    warp_rows / vrows * chunks * (rows / yb as f64),
                     Ops {
                         float: 10.0 * vrows,
                         loads: x_loads + vrows / shared,
@@ -324,11 +377,11 @@ impl Head {
             }
         };
         let (groups, reads, written, trips, trip) = match self.stage {
-            Stage::Screen(floors) => screen_load(bounds + if floors { pairs } else { 0.0 }),
-            Stage::ScreenAb => screen_load(2.0 * bounds + pairs),
+            Stage::Screen(floors) => screen_load(bounds + if floors { spairs } else { 0.0 }),
+            Stage::ScreenAb => screen_load(2.0 * bounds + spairs),
             Stage::Seed => (
                 self.rows,
-                vec![x, 2.0 * rows * k, pairs],
+                vec![x, 2.0 * rows * k, spairs],
                 4.0 * rows,
                 chunks.max(1.0),
                 Ops {
@@ -338,8 +391,10 @@ impl Head {
                     ..Ops::default()
                 },
             ),
-            Stage::Fold(_, 2) => (self.rows, vec![pairs], 8.0 * rows, 1.0, Ops::default()),
-            Stage::Fold(..) => (self.rows, vec![pairs], 4.0 * rows, 1.0, Ops::default()),
+            Stage::Fold(true, 2) => (self.rows, vec![spairs], 8.0 * rows, 1.0, Ops::default()),
+            Stage::Fold(true, _) => (self.rows, vec![spairs], 4.0 * rows, 1.0, Ops::default()),
+            Stage::Fold(false, 2) => (self.rows, vec![pairs], 8.0 * rows, 1.0, Ops::default()),
+            Stage::Fold(false, _) => (self.rows, vec![pairs], 4.0 * rows, 1.0, Ops::default()),
             Stage::FoldGlobal => (
                 self.rows,
                 vec![8.0 * rows * self.ranks as f64],
@@ -348,10 +403,10 @@ impl Head {
                 Ops::default(),
             ),
             Stage::Rescore => (
-                tiles,
+                tiles * yb,
                 vec![x, bounds, 2.0 * n * k * passes],
                 pairs,
-                warp_rows * chunks * work,
+                warp_rows * chunks * (work / yb as f64),
                 Ops {
                     float: 8.0,
                     loads: x_loads / 2.0 + 1.0 / shared,
@@ -360,6 +415,7 @@ impl Head {
                 },
             ),
         };
+        let needs = self.needs();
         Load {
             threads: groups * self.threads(),
             group: self.threads(),
@@ -372,7 +428,7 @@ impl Head {
             reads,
             written,
             flight: 16.0 * unroll,
-            ..Load::default()
+            group_bytes: (needs.group_bytes + needs.dynamic_shared) as f64,
         }
     }
 }
@@ -391,31 +447,29 @@ fn head_launches(h: &Head, s: &Step) -> Vec<Launch> {
             ]);
             a.push(Arg::count(usize::from(pairs)));
             a.extend(h.post.args());
-            (a, (h.tiles(), 1))
+            (a, (h.screen_tiles(), h.y_blocks()))
         }
         Stage::ScreenAb => {
             let mut a = vec![s.read(0), s.read(1), s.read(2), s.out()];
             a.extend(sizes);
             a.extend([Arg::value(&err_step()), Arg::value(&dot_slack(h.k))]);
             a.push(Arg::count(1));
-            (a, (h.tiles(), 1))
+            (a, (h.screen_tiles(), h.y_blocks()))
         }
         Stage::Seed => {
-            let skip = h.rows * h.n;
             let mut a = vec![s.read(0), s.read(1), s.read(2), s.out()];
             a.extend(sizes);
-            a.extend(counts(&[h.tiles(), skip]));
+            a.extend(counts(&[h.screen_tiles(), 1]));
             a.extend(h.post.args());
             (a, (h.rows, 1))
         }
         Stage::Fold(floors, mode) => {
-            let skip = usize::from(floors) * h.rows * h.n;
             let mut a = vec![s.read(0), s.out()];
             a.extend(counts(&[
                 h.rows,
                 h.n,
-                h.tiles(),
-                skip,
+                if floors { h.screen_tiles() } else { h.tiles() },
+                usize::from(floors),
                 usize::from(mode),
                 h.first,
                 h.whole,
@@ -432,11 +486,35 @@ fn head_launches(h: &Head, s: &Step) -> Vec<Launch> {
             a.extend(sizes);
             a.extend(h.post.args());
             a.push(Arg::count(h.floor_ranks));
-            (a, (h.tiles(), 1))
+            (a, (h.tiles(), h.y_blocks()))
         }
     };
     let shape = Shape::grid(grid, h.threads());
     vec![Launch { args, shape }]
+}
+
+/// Static shared bytes for MMA screen with `mr` row blocks.
+fn mma_static(mr: usize, split_ab: bool) -> usize {
+    let bm = mr * 16;
+    let st = 2 * bm * 32 * 4;
+    let ep = (if split_ab { 2 } else { 1 } * 16 * 68 + 8 * 16 * 2) * 4;
+    st.max(ep) + (2 * bm * 2 + bm) * 4
+}
+
+/// Picks the MMA row multiplier minimizing weight passes within `group_bytes`.
+fn pick_mr(rows: usize, group_bytes: usize) -> Option<u8> {
+    let mut best: Option<(usize, u8)> = None;
+    for mr in [1u8, 2, 4, 8] {
+        let bm = usize::from(mr) * 16;
+        if mma_static(usize::from(mr), true) > group_bytes {
+            continue;
+        }
+        let yb = rows.div_ceil(bm);
+        if best.is_none_or(|(by, _)| yb < by) {
+            best = Some((yb, mr));
+        }
+    }
+    best.map(|(_, mr)| mr)
 }
 
 /// Matmul `mat` over screened BF16 rows: input, rows, records, sizes.
@@ -449,16 +527,30 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option<([T; 3], H
     };
     let rows = tree.elements(x) / k.max(1);
     let fits = |v: usize| u32::try_from(v).is_ok();
-    if k == 0 || !k.is_multiple_of(PASS) || rows == 0 || !fits(n * rows) || !fits(rows * k) {
+    if k == 0
+        || !k.is_multiple_of(PASS)
+        || rows == 0
+        || !fits(rows)
+        || !fits(n)
+        || !fits(k)
+        || rows.checked_mul(n).is_none()
+        || rows.checked_mul(k).is_none()
+    {
         return None;
     }
-    let tune = port.tune(&tree.knobs, &target(tree, rows));
-    let knobs = Share::of(&tree.knobs);
+    let tgt = target(tree, rows);
+    let tune = port.tune(&tree.knobs, &tgt);
+    let knobs = Share::at(&tree.knobs, tgt);
     let share = knobs.cand();
-    let mma = x_bf16
+    let mr = if x_bf16
         && rows >= knobs.mma_rows()
-        && tune.warps() <= 16
-        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80);
+        && tune.warps() == 8
+        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
+    {
+        pick_mr(rows, tree.group_bytes).unwrap_or(0)
+    } else {
+        0
+    };
     // MTP drafts read tapped rows and skip the exact rescore.
     let exact = !matches!(tree.g.nodes[tree.node(x).from.0 as usize].op, Op::Input { entry, port }
         if tree.g.entries[entry as usize].inputs[port as usize].role == Role::Taps);
@@ -474,7 +566,7 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option<([T; 3], H
         pad: n,
         floor_ranks: 1,
         x_bf16,
-        mma,
+        mr,
         exact,
         post: Post::none(),
         share,
@@ -556,7 +648,7 @@ fn peel_post(tree: &Tree, cur: T) -> (T, Post) {
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     if tree.node(at).term == Term::Op(Op::Matmul) {
         let ([x, w, records], h) = screened(tree, at, port)?;
-        if tree.node(at).form.name() != "f32" || h.rows > LANES || h.n <= NARROW {
+        if tree.node(at).form.name() != "f32" || h.n <= NARROW {
             return None;
         }
         if !h.exact {
@@ -565,7 +657,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
             return Some(Ok(vec![Draft::new(h, [x, records], h.rows * h.n)]));
         }
         if tree.screen_node() == Some(at) {
-            let len = h.rows * (2 * h.n + 2 * h.tiles() + h.k);
+            let len = h.rows * (2 * h.n + 2 * h.screen_tiles() + h.k);
             let h = h.at(Stage::ScreenAb);
             return Some(Ok(vec![Draft::new(h, [x, records, w], len)]));
         }
@@ -595,10 +687,9 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         || first.checked_add(width).is_none_or(|end| end > whole)
         || u32::try_from(first).is_err()
         || u32::try_from(whole).is_err()
-        || rows > LANES
     {
         return Some(Err(format!(
-            "{rows} rows of {width} (offset {first} in {whole}) need {LANES} rows at most"
+            "{rows} rows of {width} (offset {first} in {whole}) out of range"
         )));
     }
     // The rescore sums in the wide GEMV order.
@@ -610,8 +701,8 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     h.whole = whole;
     h.pad = whole;
     h.floor_ranks = 1;
-    let tiles = h.tiles();
-    let screen = Draft::new(h, [x, records], rows * (h.n + 2 * tiles));
+    let (tiles, stiles) = (h.tiles(), h.screen_tiles());
+    let screen = Draft::new(h, [x, records], rows * (h.n + 2 * stiles));
     let guess = Draft::new(h.at(Stage::Fold(true, 0)), [Read::Draft(0)], rows);
     if !h.exact {
         return Some(Ok(vec![screen, guess]));
@@ -652,17 +743,22 @@ fn slice_col(tree: &Tree, t: T, at_col: u64) -> Option<T> {
     (tree.eval(start)? == at_col && tree.eval(len)? == 1).then_some(n.args[0])
 }
 
-/// Verifies `shard_topk_from`'s invalid-index `-inf` mask chain.
+/// Verifies invalid-index `-inf` mask chain from sharded argmax/topk.
 fn match_pad_mask(tree: &Tree, t: T, idx_f: T, whole: usize) -> bool {
-    let want = [
-        GStage::Scale(1e10),
-        GStage::Scale(-1e30),
-        GStage::Min(1.0),
+    let mut cur = t;
+    for stage in [GStage::Scale(1e10), GStage::Scale(-1e30)] {
+        if tree.node(cur).term != Term::Stage(stage) {
+            return false;
+        }
+        cur = tree.node(cur).args[0];
+    }
+    if tree.node(cur).term == Term::Stage(GStage::Min(1.0)) {
+        cur = tree.node(cur).args[0];
+    }
+    for stage in [
         GStage::Max(0.0),
         GStage::Shift(-((whole.saturating_sub(1)) as f32)),
-    ];
-    let mut cur = t;
-    for stage in want {
+    ] {
         if tree.node(cur).term != Term::Stage(stage) {
             return false;
         }
@@ -737,7 +833,11 @@ fn propose_global(
     if ranks < 2 || ranks != tree.ranks() || pick_whole != ranks || tree.elements(at) != rows {
         return None;
     }
-    let (all_idx_f, pad) = match_idx_ext(tree, idx_ext, rows, ranks)?;
+    let (all_idx_f, pad, padded) = match match_idx_ext(tree, idx_ext, rows, ranks) {
+        Some((all_idx_f, pad)) => (all_idx_f, pad, true),
+        None if tree.node(idx_ext).shape == [rows, ranks] => (idx_ext, 0, false),
+        None => return None,
+    };
     let gathered = slice_col(tree, peel_reshapes(tree, all_val), 0)?;
     if slice_col(tree, peel_reshapes(tree, all_idx_f), 1) != Some(gathered) {
         return None;
@@ -777,7 +877,7 @@ fn propose_global(
     if mrows != rows
         || !even_ranks
         || whole > (1usize << 24)
-        || pad < whole
+        || (padded && pad < whole)
         || tree.node(mat).term != Term::Op(Op::Matmul)
         || tree.node(mat).form.name() != "f32"
     {
@@ -803,7 +903,6 @@ fn propose_global(
         || h.rows != rows
         || h.n != width
         || h.n <= NARROW
-        || rows > LANES
         || first.checked_add(width).is_none_or(|end| end > whole)
         || u32::try_from(first).is_err()
         || u32::try_from(whole).is_err()
@@ -811,14 +910,14 @@ fn propose_global(
     {
         return None;
     }
-    let global_floor = Share::of(&tree.knobs).global_floor() != 0;
+    let global_floor = Share::at(&tree.knobs, target(tree, rows)).global_floor() != 0;
     h.first = first;
     h.whole = whole;
     h.ranks = ranks;
     h.pad = pad;
     h.floor_ranks = if global_floor { ranks } else { 1 };
-    let tiles = h.tiles();
-    let screen = Draft::new(h, [x, records], rows * (h.n + 2 * tiles));
+    let (tiles, stiles) = (h.tiles(), h.screen_tiles());
+    let screen = Draft::new(h, [x, records], rows * (h.n + 2 * stiles));
     let seed = Draft::new(
         h.at(Stage::Seed),
         [Read::Node(x), Read::Node(w), Read::Draft(0)],

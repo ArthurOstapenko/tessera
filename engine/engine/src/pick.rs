@@ -240,9 +240,7 @@ impl Engine {
             let sub = selected(params, idx);
             let vocab = e.vocab.ok_or(Error::Scores)?;
             let full = Wants::role(&e.graph, e.full, Role::Logits);
-            let screen = local.len() <= 32
-                && sub.iter().all(|p| p.temp.is_finite())
-                && e.screened(local.len());
+            let screen = sub.iter().all(|p| p.temp.is_finite()) && e.screened(local.len());
             let out = e.run(chunk, local, Head::Full(None), full.screen_if(screen))?[0];
             let ids = match e.runner.sample_rows(out, vocab, &sub)? {
                 Some(ids) => ids,
