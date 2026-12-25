@@ -4,12 +4,18 @@ use crate::{io_match, match_conv};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, ByBackend, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Shape, Source, Step,
     T, Tree,
 };
 
 const TCONV_THREADS: usize = 128;
+
+tessera_lower::knob_table! {
+    kernel "cuda_tree_conv" as TreeConvTune;
+    fast_math = 1, knob 0..=1;
+}
 
 tessera_device::device_module!(conv_text = Cuda("tree_conv.cu", include_str!("tree_conv.cu"), &[]));
 
@@ -90,12 +96,19 @@ fn conv_launches(k: &CudaTreeConv, step: &Step) -> Vec<Launch> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sp = match_conv(tree, at, false)?;
+    let tune = TreeConvTune::at(
+        &tree.knobs,
+        Target {
+            rows: sp.rows.most() as u64,
+            chip: &tree.chip,
+        },
+    );
     let kernel = CudaTreeConv {
         seqs: sp.seqs,
         rows: sp.rows,
         width: sp.width,
         taps: sp.taps,
-        fast_math: sp.fast_math,
+        fast_math: sp.fast_math && tune.fast_math() != 0,
         keeping: sp.keeping,
         bf16_mask: sp.bf16_mask,
     };

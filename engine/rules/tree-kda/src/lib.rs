@@ -7,7 +7,7 @@ pub mod lazy_commit;
 
 use tessera_graph::{DType, Math, Op, Order};
 use tessera_lower::form::{Load as Stored, writable};
-use tessera_lower::{Extent, Keeping, Read, T, Term, Tree};
+use tessera_lower::{Compute, Extent, Keeping, Read, T, Term, Tree};
 
 /// Max tree nodes (`u64` ancestor mask width).
 pub(crate) const MAX_NODES: usize = u64::BITS as usize;
@@ -193,7 +193,8 @@ pub(crate) fn match_kda(tree: &Tree, at: T, flat_jobs: bool) -> Option<KdaSpec> 
         width,
         householder,
         vector_decay: tree.node(dec_t).shape.len() == 3,
-        fast_math: num.math == Math::Approx && num.order != Order::Fixed,
+        fast_math: tree.compute_at(at) != Compute::Exact
+            || (num.math == Math::Approx && num.order != Order::Fixed),
         keeping: tree.keeping(),
         bf16_mask,
         reads,
@@ -267,7 +268,7 @@ pub(crate) fn match_conv(tree: &Tree, at: T, flat_jobs: bool) -> Option<ConvSpec
         rows,
         width,
         taps,
-        fast_math: num.math == Math::Approx,
+        fast_math: tree.compute_at(at) != Compute::Exact || num.math == Math::Approx,
         keeping: tree.keeping(),
         bf16_mask,
         reads,

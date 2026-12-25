@@ -2,11 +2,12 @@
 use tessera_graph::DimName::{
     HeadDim as D, Heads as H, Hidden as V, KvHeads as K, Rows as R, Seqs as S,
 };
-use tessera_graph::TensorType;
-use tessera_graph::{DType, DType::*, Dim, DimName, EntryKind::Step, Graph, Port, Role::*};
+use tessera_graph::{DType, DType::*, Dim, DimName, EntryKind::Step, Graph, Math, Numerics, Order};
+use tessera_graph::{Port, Role::*, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Backend::Cuda, COMMIT, Compute::Bf16, Device, PEEK, Pick, Pins, Settings};
+use tessera_lower::{Backend::Cuda, COMMIT, Compute, Device, Knobs, PEEK, Pick, Pins, Scoped};
+use tessera_lower::{Launch, Settings, Step as PlanStep, knob_faults, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -14,28 +15,21 @@ use tessera_trace::Model;
 use tessera_tree_kda::RULES;
 const ROOT: u32 = u32::MAX;
 const PA: [u32; 16] = [ROOT, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
+const CPA: [u32; 16] = [ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
 const DP: [u32; 16] = [0, 1, 2, 3, 1, 2, 2, 3, 1, 2, 3, 2, 3, 4, 3, 4];
 const ACC: [usize; 5] = [0, 8, 11, 12, 13];
-const PATHS: [&[usize]; 6] = [
-    &[0, 1, 2, 3],
-    &[0, 4, 5],
-    &[0, 4, 6, 7],
-    &[0, 8, 9, 10],
-    &ACC,
-    &[0, 8, 11, 14, 15],
-];
-fn pt<const N: usize>(ds: [DimName; N], dt: DType) -> Port {
-    Port {
-        role: Tokens,
-        ty: TensorType::new(ds, dt),
-    }
+type Ts<'a> = &'a [Tensor];
+fn u(v: Vec<u32>) -> Tensor {
+    Tensor::u32(vec![v.len()], v)
+}
+fn pt<const N: usize>(d: [DimName; N], t: DType) -> Port {
+    let ty = TensorType::new(d, t);
+    Port { role: Tokens, ty }
 }
 fn dims(xs: &[(DimName, u64)]) -> Vec<Dim> {
-    let mut ds = vec![Dim::bounded(R, 64)];
-    ds.extend(xs.iter().map(|&(n, v)| Dim::fixed(n, v)));
-    ds
+    let it = xs.iter().map(|&(n, v)| Dim::fixed(n, v));
+    std::iter::once(Dim::bounded(R, 64)).chain(it).collect()
 }
-
 fn kda_g(h: u64, dk: u64, dv: u64, hh: u32) -> Graph {
     let mh = DimName::named("Hh");
     let ds = [(S, 1), (H, h), (K, h), (D, dk), (V, dv), (mh, hh as u64)];
@@ -60,8 +54,7 @@ fn conv_g(seqs: u64, w: u64, dt: DType) -> Graph {
     let [x, sl, po, pa] = m.entry(Step, [pt([R, V], dt), i.clone(), i.clone(), i]);
     let wt = m.weight(&[], TensorType::new([V, tp], dt));
     let st = m.kept(TensorType::new([S, hi, V], F32));
-    let o = x.conv_tree_rows_raw(&wt, 1, &st, [&sl, &po, &pa]);
-    m.finish([(Logits, &o)])
+    m.finish([(Logits, &x.conv_tree_rows_raw(&wt, 1, &st, [&sl, &po, &pa]))])
 }
 fn det(n: usize, mut s: u64) -> Vec<f32> {
     (0..n)
@@ -74,33 +67,26 @@ fn det(n: usize, mut s: u64) -> Vec<f32> {
 fn kins_w(m: usize, h: usize, d: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
     let mut dec = det(m * h * d, s + 3);
     dec.iter_mut().for_each(|x| *x = -x.abs() - 0.05);
-    let mut rt = det(m * h, s + 4);
-    rt.iter_mut()
-        .for_each(|x| *x = (*x + 0.5).clamp(0.05, 0.95));
+    let mut r = det(m * h, s + 4);
+    r.iter_mut().for_each(|x| *x = (*x + 0.5).clamp(0.05, 0.95));
     let a = |k| Tensor::f32(vec![m, h, d], det(m * h * d, s + k));
-    let (b, c) = (Tensor::f32(vec![m, h, d], dec), Tensor::f32(vec![m, h], rt));
-    let u = |v| Tensor::u32(vec![m], v);
+    let (b, c) = (Tensor::f32(vec![m, h, d], dec), Tensor::f32(vec![m, h], r));
     [a(0), a(1), a(2), b, c, u(vec![0; m]), u(pos), u(pa)]
-}
-fn kins(m: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
-    kins_w(m, 4, 16, pos, pa, s)
 }
 fn cins(d: Vec<f32>, pos: Vec<u32>, pa: Vec<u32>) -> [Tensor; 4] {
     let m = pos.len();
-    let u = |v| Tensor::u32(vec![m], v);
     [Tensor::f32(vec![m, 32], d), u(vec![0; m]), u(pos), u(pa)]
 }
-fn run_pair(
-    s: &Settings,
-    g: &Graph,
-    cfg: (&str, Option<&Tensor>, usize, usize),
-    ab: (&[Tensor], &[Tensor]),
-) -> (Tensor, Tensor) {
-    let sz = [(S, 1), (R, cfg.3 as u64), (PEEK, 1)];
-    let p = tessera_lower::lower(g, 0, &sz, &Device::guess(s)).unwrap();
-    assert_eq!(p.steps[0].kernel.name(), cfg.0);
+fn rk(g: &Graph, ws: &[Tensor], st: &mut Store, xs: &[Tensor]) -> Tensor {
+    run_kept(g, ws, st, 0, xs).unwrap().pop().unwrap()
+}
+fn rp(s: &Settings, d: &Device, g: &Graph, n: &str, w: Ts<'_>, ab: [Ts<'_>; 2]) -> [Tensor; 2] {
+    let si = if w.is_empty() { 5 } else { 1 };
+    let m = ab[0][si].len();
+    let p = lower(g, 0, &[(S, 1), (R, m as u64), (PEEK, 1)], d).unwrap();
+    assert_eq!(p.steps[0].kernel.name(), n);
     let mut r = open(p, s).unwrap();
-    if let Some(t) = cfg.1 {
+    if let Some(t) = w.first() {
         r.load(0, t.view()).unwrap();
     }
     let go = |r: &mut dyn tessera_run::Run, xs: &[Tensor]| {
@@ -109,168 +95,183 @@ fn run_pair(
         r.submit(r.plan().forward()).unwrap();
         r.read(r.plan().outputs[0].slot).unwrap()
     };
-    let o1 = go(&mut *r, ab.0);
-    let m: Vec<u32> = (0..cfg.3)
-        .map(|i| if ACC.contains(&i) { 0 } else { ROOT })
-        .collect();
-    let mv = Tensor::u32(vec![cfg.3], m);
-    r.write(r.plan().inputs[cfg.2], mv.view()).unwrap();
+    let o1 = go(&mut *r, ab[0]);
+    let f = |i| if ACC.contains(&i) { 0 } else { ROOT };
+    let mv = u((0..m).map(f).collect());
+    r.write(r.plan().inputs[si], mv.view()).unwrap();
     r.bind(COMMIT, 1024);
     r.submit(r.plan().commit()).unwrap();
-    (o1, go(&mut *r, ab.1))
+    [o1, go(&mut *r, ab[1])]
 }
 #[test]
 fn tree_kda_and_conv() {
-    assert_eq!(RULES.len(), 6);
+    use Compute::{Bf16 as Bf, Exact as Ex};
+    use Order::{Fixed as Fx, PerConfig as Pc};
+    assert!(RULES.len() == 6 && knob_faults().is_empty());
+    let (ck, cc) = ("cuda_tree_kda_rows", "cuda_tree_conv_rows");
     let (gk, gc) = (kda_g(4, 16, 16, 1), conv_g(1, 32, F32));
+    let kins = |m, pos, pa, s| kins_w(m, 4, 16, pos, pa, s);
+    let rk0 = |g: &Graph, ws: &[Tensor], xs: &[Tensor]| rk(g, ws, &mut Store::default(), xs);
     let ki = kins(16, DP.to_vec(), PA.to_vec(), 100);
     let mut knx = kins(16, vec![5; 16], vec![ROOT; 16], 200);
-    let mut ns = vec![ROOT; 16];
-    ns[0] = 0;
-    knx[5] = Tensor::u32(vec![16], ns.clone());
-    let w = Tensor::f32(vec![32, 4], det(128, 300));
+    let ns: Vec<u32> = (0..16).map(|i| if i == 0 { 0 } else { ROOT }).collect();
+    let ws = [Tensor::f32(vec![32, 4], det(128, 300))];
     let (x, nx) = (det(512, 301), det(512, 302));
     let ci = cins(x.clone(), DP.to_vec(), PA.to_vec());
     let mut cnx = cins(nx, vec![5; 16], vec![ROOT; 16]);
-    cnx[1] = Tensor::u32(vec![16], ns);
-    let kr = run_kept(&gk, &[], &mut Store::default(), 0, &ki).unwrap();
-    let cr = run_kept(&gc, std::slice::from_ref(&w), &mut Store::default(), 0, &ci).unwrap();
+    (knx[5], cnx[1]) = (u(ns.clone()), u(ns));
+    let (kr, cr) = (rk0(&gk, &[], &ki), rk0(&gc, &ws, &ci));
     let (mut ks4, mut cs4) = (Store::default(), Store::default());
-    for (pi, path) in PATHS.iter().enumerate() {
+    let pa1: &[&[usize]] = &[&[0, 1, 2, 3], &[0, 4, 5], &[0, 4, 6, 7]];
+    let pa2: &[&[usize]] = &[&[0, 8, 9, 10], &ACC, &[0, 8, 11, 14, 15]];
+    let (kf, cf) = (kr.floats().unwrap(), cr.floats().unwrap());
+    for (pi, path) in pa1.iter().chain(pa2).enumerate() {
         let (mut ks, mut cs) = (Store::default(), Store::default());
         for (t, &n) in path.iter().enumerate() {
             let sl = |i: usize, w: usize| ki[i].floats().unwrap()[n * w..(n + 1) * w].to_vec();
-            let (a, u) = (
-                |i| Tensor::f32(vec![1, 4, 16], sl(i, 64)),
-                |v| Tensor::u32(vec![1], vec![v]),
-            );
-            let r4 = Tensor::f32(vec![1, 4], sl(4, 4));
-            let krw = [a(0), a(1), a(2), a(3), r4, u(0), u(t as u32), u(ROOT)];
-            let ko = run_kept(&gk, &[], &mut ks, 0, &krw).unwrap();
+            let a = |i| Tensor::f32(vec![1, 4, 16], sl(i, 64));
+            let (r4, u1) = (Tensor::f32(vec![1, 4], sl(4, 4)), |v| u(vec![v]));
+            let krw = [a(0), a(1), a(2), a(3), r4, u1(0), u1(t as u32), u1(ROOT)];
             let crw = cins(x[n * 32..(n + 1) * 32].to_vec(), vec![t as u32], vec![ROOT]);
-            let co = run_kept(&gc, std::slice::from_ref(&w), &mut cs, 0, &crw).unwrap();
-            let (kf, cf) = (kr[0].floats().unwrap(), cr[0].floats().unwrap());
-            assert_eq!(ko[0].floats().unwrap(), &kf[n * 64..(n + 1) * 64]);
-            assert_eq!(co[0].floats().unwrap(), &cf[n * 32..(n + 1) * 32]);
+            let (ko, co) = (rk(&gk, &[], &mut ks, &krw), rk(&gc, &ws, &mut cs, &crw));
+            assert_eq!(ko.floats().unwrap(), &kf[n * 64..(n + 1) * 64]);
+            assert_eq!(co.floats().unwrap(), &cf[n * 32..(n + 1) * 32]);
         }
         if pi == 4 {
             (ks4, cs4) = (ks, cs);
         }
     }
-    let kr2 = run_kept(&gk, &[], &mut ks4, 0, &knx).unwrap();
-    let cr2 = run_kept(&gc, std::slice::from_ref(&w), &mut cs4, 0, &cnx).unwrap();
-    let ok = |a: &Tensor, b: &Tensor, n: usize| {
+    let (kr2, cr2) = (rk(&gk, &[], &mut ks4, &knx), rk(&gc, &ws, &mut cs4, &cnx));
+    let oqt = |a: &Tensor, b: &Tensor, n: usize, t: f32| {
         let (fa, fb) = (a.floats().unwrap(), b.floats().unwrap());
-        fa[..n]
-            .iter()
-            .zip(&fb[..n])
-            .all(|(x, y)| (x - y).abs() < 1e-5)
+        fa[..n].iter().zip(&fb[..n]).all(|(x, y)| (x - y).abs() < t)
     };
-    let mut bks = vec![(
-        Settings::default(),
-        "cpu_tree_kda_rows",
-        "cpu_tree_conv_rows",
-    )];
+    let ok = |a: &Tensor, b: &Tensor, n: usize| oqt(a, b, n, 1e-5);
+    let (uk, uc) = ("cpu_tree_kda_rows", "cpu_tree_conv_rows");
+    let (tk, tc) = ("tree_kda_rows", "tree_conv_rows");
+    let mut bks = vec![(Settings::default(), uk, uc)];
     bks[0].0.backend = Pick::Cpu;
     for s in runs() {
-        match s.backend {
-            Pick::Gpu(Cuda) => bks.push((s, "cuda_tree_kda_rows", "cuda_tree_conv_rows")),
-            Pick::Gpu(_) => bks.push((s, "tree_kda_rows", "tree_conv_rows")),
-            _ => {}
+        if let Pick::Gpu(b) = s.backend {
+            bks.push(if b == Cuda { (s, ck, cc) } else { (s, tk, tc) });
         }
     }
-    let cpa = vec![ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
-    let comb_in = kins(16, vec![1; 16], cpa.clone(), 500);
-    let comb_ref = run_kept(&gk, &[], &mut Store::default(), 0, &comb_in).unwrap();
+    let comb = kins(16, vec![1; 16], CPA.to_vec(), 500);
     let mut orph = kins(16, vec![1; 16], PA.to_vec(), 600);
-    orph[5] = Tensor::u32(vec![16], [ROOT, 0].into_iter().cycle().take(16).collect());
-    let orph_ref = run_kept(&gk, &[], &mut Store::default(), 0, &orph).unwrap();
-    assert!(orph_ref[0].floats().unwrap().iter().all(|&v| v == 0.0));
-    let w1 = Tensor::f32(vec![1, 4], vec![1.0; 4]);
+    orph[5] = u([ROOT, 0].into_iter().cycle().take(16).collect());
+    let (cb_r, or_r) = (rk0(&gk, &[], &comb), rk0(&gk, &[], &orph));
+    assert!(or_r.floats().unwrap().iter().all(|&v| v == 0.0));
+    let w1s = [Tensor::f32(vec![1, 4], vec![1.0; 4])];
     let xc = Tensor::f32(vec![4, 1], vec![67108864.0, -67108864.0, 1.0, 1.0]);
-    let u4 = |v| Tensor::u32(vec![4], v);
-    let c4f = [
-        xc,
-        u4(vec![0; 4]),
-        u4(vec![0, 1, 2, 3]),
-        u4(vec![ROOT, 0, 1, 2]),
-    ];
-    let gc1 = conv_g(1, 1, F32);
-    for (s, kn, cn) in &bks {
-        let (ko1, ko2) = run_pair(s, &gk, (kn, None, 5, 16), (&ki, &knx));
-        let (co1, co2) = run_pair(s, &gc, (cn, Some(&w), 1, 16), (&ci, &cnx));
-        let (cb1, _) = run_pair(s, &gk, (kn, None, 5, 16), (&comb_in, &knx));
-        let (or1, _) = run_pair(s, &gk, (kn, None, 5, 16), (&orph, &knx));
-        let (c4o, _) = run_pair(s, &gc1, (cn, Some(&w1), 1, 4), (&c4f, &c4f));
-        assert!(ok(&ko1, &kr[0], 1024) && ok(&ko2, &kr2[0], 64) && ok(&cb1, &comb_ref[0], 1024));
-        assert!(ok(&or1, &orph_ref[0], 1024) && ok(&co1, &cr[0], 512) && ok(&co2, &cr2[0], 32));
-        assert_eq!(c4o.floats().unwrap()[3], 1.0);
-    }
-    let cuda = Settings {
-        backend: Pick::Gpu(Cuda),
-        ..Default::default()
-    };
-    let pins = Pins::all(F32_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
-    let cdev = Device::guess(&cuda).pinned(pins.clone()).with_compute(Bf16);
-    let (sz, sz2) = ([(S, 1), (R, 16), (PEEK, 1)], [(S, 65_536), (R, 1)]);
-    for (g, d, want) in [
-        (kda_g(96, 128, 128, 1), &sz[..], "cuda_tree_kda_rows"),
-        (kda_g(2, 8, 4, 3), &sz[..], "tree_kda_rows"),
-        (conv_g(1, 12288, F32), &sz[..], "cuda_tree_conv_rows"),
-        (kda_g(4, 32, 129, 1), &sz[..], "cuda_tree_kda_rows"),
-        (conv_g(65_536, 1, F32), &sz2[..], "cuda_tree_conv_rows"),
-    ] {
-        let p = tessera_lower::lower(&g, 0, d, &cdev).unwrap();
-        assert_eq!(p.steps[0].kernel.name(), want);
-    }
-    if let Some(s) = runs().into_iter().find(|s| s.backend == Pick::Gpu(Cuda)) {
-        let gw = kda_g(2, 128, 128, 1);
-        let cpa = vec![ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
-        for (pa, seed) in [(PA.to_vec(), 700), (cpa, 800)] {
-            let ins = kins_w(16, 2, 128, DP.to_vec(), pa, seed);
-            let rf = run_kept(&gw, &[], &mut Store::default(), 0, &ins).unwrap();
-            let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
-            for (vt, cs, bf) in [(32, 2, false), (16, 3, false), (8, 5, false), (32, 2, true)] {
-                let mut dev = Device::guess(&s);
-                if bf {
-                    dev = dev.pinned(pins.clone()).with_compute(Bf16);
-                }
-                dev.knobs
-                    .parse(&format!("cuda_tree_kda:v_tile={vt}"))
-                    .unwrap();
-                dev.knobs
-                    .parse(&format!("cuda_tree_kda:cow_slots={cs}"))
-                    .unwrap();
-                let p = tessera_lower::lower(&gw, 0, &sz[..2], &dev).unwrap();
-                let mut r = open(p, &s).unwrap();
-                let out = r.run(&vs).unwrap();
-                let tol = if bf { 5e-2 } else { 1e-5 };
-                let (fa, fb) = (out[0].floats().unwrap(), rf[0].floats().unwrap());
-                assert!(fa.iter().zip(fb).all(|(x, y)| (x - y).abs() < tol));
-            }
-        }
-    }
-    let pa40: Vec<u32> = (0..40)
-        .map(|i| match i {
-            0 => ROOT,
-            _ if i % 4 == 0 => i - 4,
-            _ => i - 1,
-        })
-        .collect();
+    let [z4, p4, a4] = [vec![0; 4], vec![0, 1, 2, 3], vec![ROOT, 0, 1, 2]].map(u);
+    let (c4f, gc1) = ([xc, z4, p4, a4], conv_g(1, 1, F32));
+    let d4 = |i: u32| if i.is_multiple_of(4) { i - 4 } else { i - 1 };
+    let pa40: Vec<_> = (0..40).map(|i| if i == 0 { ROOT } else { d4(i) }).collect();
     let dp40: Vec<u32> = (0..40).map(|i| (i / 4) + (i % 4)).collect();
     let ki40 = kins(40, dp40.clone(), pa40.clone(), 900);
-    let ci40 = cins(det(40 * 32, 901), dp40, pa40);
-    let (mut sk, mut sc) = (Store::default(), Store::default());
-    let kr40 = run_kept(&gk, &[], &mut sk, 0, &ki40).unwrap();
-    let cr40 = run_kept(&gc, std::slice::from_ref(&w), &mut sc, 0, &ci40).unwrap();
+    let ci40 = cins(det(1280, 901), dp40, pa40);
+    let (kr40, cr40) = (rk0(&gk, &[], &ki40), rk0(&gc, &ws, &ci40));
     for (s, kn, cn) in &bks {
-        let (ko40, _) = run_pair(s, &gk, (kn, None, 5, 40), (&ki40, &ki40));
-        let (co40, _) = run_pair(s, &gc, (cn, Some(&w), 1, 40), (&ci40, &ci40));
-        assert!(ok(&ko40, &kr40[0], 40 * 64) && ok(&co40, &cr40[0], 40 * 32));
+        let d = Device::guess(s);
+        let [ko1, ko2] = rp(s, &d, &gk, kn, &[], [&ki, &knx]);
+        let [co1, co2] = rp(s, &d, &gc, cn, &ws, [&ci, &cnx]);
+        let [co40, _] = rp(s, &d, &gc, cn, &ws, [&ci40, &ci40]);
+        let [c4o, _] = rp(s, &d, &gc1, cn, &w1s, [&c4f, &c4f]);
+        assert!(ok(&ko1, &kr, 1024) && ok(&ko2, &kr2, 64) && ok(&co1, &cr, 512));
+        assert!(ok(&co2, &cr2, 32) && ok(&co40, &cr40, 1280) && c4o.floats().unwrap()[3] == 1.0);
+        assert!(ok(&rp(s, &d, &gk, kn, &[], [&comb, &knx])[0], &cb_r, 1024));
+        assert!(ok(&rp(s, &d, &gk, kn, &[], [&orph, &knx])[0], &or_r, 1024));
+        assert!(ok(&rp(s, &d, &gk, kn, &[], [&ki40, &ki40])[0], &kr40, 2560));
     }
-    let gh = kda_g(2, 8, 4, 3);
-    let cp = tessera_lower::lower(&gh, 0, &sz, &Device::guess(&bks[0].0)).unwrap();
-    assert_eq!(cp.steps[0].kernel.name(), "cpu_tree_kda_rows");
+    let mut cuda = bks[0].0.clone();
+    cuda.backend = Pick::Gpu(Cuda);
+    let (cbase, ccpu) = (Device::guess(&cuda), Device::guess(&bks[0].0));
+    let pins = Pins::all(F32_FORM).activations(BF16_FORM);
+    let pins = pins.outputs(BF16_FORM);
+    let cdev = cbase.clone().pinned(pins.clone()).with_compute(Bf);
+    let (sz, sz2) = ([(S, 1), (R, 16), (PEEK, 1)], [(S, 65_536), (R, 1)]);
+    for (g, d, dev, want) in [
+        (kda_g(96, 128, 128, 1), &sz[..], &cdev, ck),
+        (kda_g(2, 8, 4, 3), &sz[..], &cdev, tk),
+        (kda_g(2, 8, 4, 3), &sz[..], &ccpu, uk),
+        (conv_g(1, 12288, F32), &sz[..], &cdev, cc),
+        (kda_g(4, 32, 129, 1), &sz[..], &cdev, ck),
+        (conv_g(65_536, 1, F32), &sz2[..], &cdev, cc),
+    ] {
+        assert_eq!(lower(&g, 0, d, dev).unwrap().steps[0].kernel.name(), want);
+    }
+    let bad = |k| Knobs::default().parse(k).is_err();
+    assert!(bad("cuda_tree_kda:fast_math=2") && bad("cuda_tree_conv:fast_math=2"));
+    let approx = |g: &Graph, o| {
+        let mut g = g.clone();
+        let mut n = Numerics::default();
+        (n.math, n.order) = (Math::Approx, o);
+        g.nodes.last_mut().unwrap().numerics = Some(n);
+        g
+    };
+    let chk = |g: &Graph, dev: &Device, nm: &str, fm: bool, o: Order| {
+        let p = lower(g, 0, &sz, dev).unwrap();
+        let (st, cm) = (&p.steps[0], &p.steps[p.commit().start]);
+        let (tw, f) = (st.kernel.commit().unwrap(), u32::from(fm) << 1);
+        let fl = |ls: Vec<Launch>| ls[0].args.last().unwrap().u32().unwrap();
+        let info = |s: &PlanStep| (s.kernel.name(), s.kernel.order(), fl(s.launches()) & 3);
+        let tf = fl(tw.launches(cm));
+        assert_eq!((info(st), info(cm)), ((nm, o, f), (nm, o, 1 | f)));
+        assert_eq!((tw.order(), tf, p.order()), (o, fl(cm.launches()), o));
+    };
+    let off = ["cuda_tree_kda:fast_math=0", "cuda_tree_conv:fast_math=0"];
+    for (g_k, g_c, c, sc, kfm, cfm) in [
+        (&gk, &gc, Bf, None, true, true),
+        (&gk, &gc, Ex, None, false, false),
+        (&approx(&gk, Pc), &approx(&gc, Pc), Ex, None, true, true),
+        (&approx(&gk, Fx), &approx(&gc, Fx), Ex, None, false, true),
+        (&gk, &gc, Bf, Some(Ex), false, false),
+        (&gk, &gc, Ex, Some(Bf), true, true),
+    ] {
+        for no in [false, true] {
+            let mut r = cbase.clone().with_compute(c).recipe();
+            let n = usize::from(no) * 2;
+            off[..n].iter().for_each(|k| r.shape.parse(k).unwrap());
+            let mut x = Scoped::default();
+            (x.at, x.compute) = ("tail".into(), sc);
+            r.scoped.extend(sc.map(|_| x));
+            let (dev, kf, cf) = (cbase.clone().with(&r), kfm && !no, cfm && !no);
+            chk(g_k, &dev, ck, kf, if kf { Pc } else { Fx });
+            chk(g_c, &dev, cc, cf, Fx);
+        }
+    }
+    chk(&gk, &cdev, ck, true, Pc);
+    chk(&gc, &cdev, cc, true, Fx);
+    if let Some(s) = runs().into_iter().find(|s| s.backend == Pick::Gpu(Cuda)) {
+        let (gw, gdev) = (kda_g(2, 128, 128, 1), Device::guess(&s));
+        let bdev = gdev.clone().pinned(pins).with_compute(Bf);
+        for (pa, seed) in [(PA.to_vec(), 700), (CPA.to_vec(), 800)] {
+            let ins = kins_w(16, 2, 128, DP.to_vec(), pa, seed);
+            let rf = rk0(&gw, &[], &ins);
+            let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+            for (vt, cs) in [(32, 2), (16, 3), (8, 5)] {
+                for (base, fm, tol) in [(&gdev, 1, 1e-5), (&bdev, 0, 2e-4), (&bdev, 1, 2e-4)] {
+                    let mut d = base.clone();
+                    for (k, v) in [("v_tile", vt), ("cow_slots", cs), ("fast_math", fm)] {
+                        d.knobs.parse(&format!("cuda_tree_kda:{k}={v}")).unwrap();
+                    }
+                    let p = lower(&gw, 0, &sz[..2], &d).unwrap();
+                    let out = open(p, &s).unwrap().run(&vs).unwrap();
+                    assert!(oqt(&out[0], &rf, 4096, tol));
+                }
+            }
+        }
+        let cvs: Vec<_> = ci.iter().map(Tensor::view).collect();
+        for k in ["cuda_tree_conv:fast_math=0", "cuda_tree_conv:fast_math=1"] {
+            let mut d = bdev.clone();
+            d.knobs.parse(k).unwrap();
+            let mut r = open(lower(&gc, 0, &sz[..2], &d).unwrap(), &s).unwrap();
+            r.load(0, ws[0].view()).unwrap();
+            assert!(oqt(&r.run(&cvs).unwrap()[0], &cr, 512, 1e-3));
+        }
+        let [ko1, ko2] = rp(&s, &bdev, &gk, ck, &[], [&ki, &knx]);
+        let [co1, co2] = rp(&s, &bdev, &gc, cc, &ws, [&ci, &cnx]);
+        assert!(oqt(&ko1, &kr, 1024, 2e-4) && oqt(&ko2, &kr2, 64, 2e-4));
+        assert!(oqt(&co1, &cr, 512, 1e-3) && oqt(&co2, &cr2, 32, 1e-3));
+    }
 }

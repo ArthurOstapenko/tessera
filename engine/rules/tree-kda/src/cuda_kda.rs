@@ -18,6 +18,7 @@ tessera_lower::knob_table! {
     cow_slots = 2, chip "sm_121";
     min_blocks = 4, knob 1..=8;
     min_blocks = 2, chip "sm_121";
+    fast_math = 1, knob 0..=1;
 }
 
 tessera_device::device_module!(kda_text = Cuda("tree_kda.cu", include_str!("tree_kda.cu"), &[]));
@@ -184,7 +185,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         key_width: sp.key_width,
         width: sp.width,
         vector_decay: sp.vector_decay,
-        fast_math: sp.fast_math,
+        fast_math: sp.fast_math && tune.fast_math() != 0,
         keeping: sp.keeping,
         bf16_mask: sp.bf16_mask,
         v_tile,
