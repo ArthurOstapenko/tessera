@@ -20,6 +20,8 @@ static __device__ __noinline__ void dec_gu_finish(const dec_gu_prep* pa, u32* sm
     u32 chunks = ffn >> 7u;
     bool grouped = (flags & DEC_GROUPED) != 0u;
     bool compact = !grouped || ((flags & DEC_COMPACT_ONE) != 0u && nr == 1u);
+    bool warp0_only = compact && nr == 1u;
+    if (warp0_only && j > 0u) return;
     u32 bstride = dec_btab_words(grouped);
     float (*sm_g)[128] = reinterpret_cast<float (*)[128]>(sm_btab);
     float (*sm_u)[128] = reinterpret_cast<float (*)[128]>(sm_btab + 1024u);
@@ -32,10 +34,10 @@ static __device__ __noinline__ void dec_gu_finish(const dec_gu_prep* pa, u32* sm
         trellis::load4(&sm_g[j][lane << 2u], gv);
         trellis::load4(&sm_u[j][lane << 2u], uv);
         dec_load_scale4(pa->down_su, sv_off, (flags >> DEC_DSU_SHIFT) & 3u, dsu);
-        trellis::wht128(gv, trellis::INV_SQRT128);
-        trellis::wht128(uv, trellis::INV_SQRT128);
         dec_load_scale4(pa->gate_sv, sv_off, (flags >> DEC_GSV_SHIFT) & 3u, gsc);
         dec_load_scale4(pa->up_sv, sv_off, (flags >> DEC_USV_SHIFT) & 3u, usc);
+        trellis::wht128(gv, trellis::INV_SQRT128);
+        trellis::wht128(uv, trellis::INV_SQRT128);
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) { gv[i] *= gsc[i]; uv[i] *= usc[i]; }
         float up_cap = pa->up_cap, gate_cap = pa->gate_cap;
@@ -68,12 +70,12 @@ static __device__ __noinline__ void dec_gu_finish(const dec_gu_prep* pa, u32* sm
         }
         trellis::wht128(a, trellis::INV_SQRT128);
     }
-    prim::block_sync();
+    if (warp0_only) __syncwarp(); else prim::block_sync();
     if (j < nr) {
         if (!compact) trellis::store_bfrag(sm_btab, j, lane, a);
         else dec_store_compact(sm_btab, lane, a);
     }
-    prim::block_sync();
+    if (warp0_only) __syncwarp(); else prim::block_sync();
     u32 n_v4 = compact ? 16u : 128u;
     if (tid < n_v4) {
         u32* bdst = pa->down_btab + (u64(slot) * chunks + c) * bstride;
@@ -300,6 +302,23 @@ static __device__ __forceinline__ u32 dec_gu_kstep_par(
 }
 #endif
 
+#if !DEC_GU_PAR && DEC_USE_TMA
+template <u32 K2, u32 BOOK, u32 WT_WORDS>
+static __device__ __forceinline__ void dec_gu_tma_pass(
+    u32 idx, u32 ek, const u8*& w_ptr, u32 w_stride, u32 w_bytes, const u32* xb, u32 nb,
+    bool more, u32 ph, u64 pol, u32 tid, u32 j, u32 lane, bool c_one,
+    const trellis::word_map& wm, dec_fc1_smem<WT_WORDS>& sm, float acc[1][4]) {
+    dec_mbar_wait(&sm.k.mbar[idx], ph);
+    if (c_one) dec_gu_mma<K2, BOOK, true>(ek, sm.k.wtiles[idx], xb, nb, j, lane, wm, acc);
+    else dec_gu_mma<K2, BOOK, false>(ek, sm.k.wtiles[idx], xb, nb, j, lane, wm, acc);
+    if (more) {
+        prim::block_sync();
+        w_ptr += w_stride;
+        if (tid == 0u) dec_tma_issue(sm.k.wtiles[idx], w_ptr, w_bytes, &sm.k.mbar[idx], pol);
+    }
+}
+#endif
+
 template <u32 K2, u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_gu_body(
     u32 gek, u32 uek, const void* x, const void* signs_in, const u8* gate_w, const u8* gate_mat,
@@ -307,7 +326,6 @@ static __device__ __forceinline__ void dec_gu_body(
     u32 repeat, u32 flags, u32 c, u32 slot, u32 raw, u32 nr, u32 my_rid,
     dec_fc1_smem<WT_WORDS>& sm) {
     constexpr bool EVICT = DEC_EVICT != 0;
-    constexpr u32 REGS = (K2 == 0u) ? trellis::blk_regs_b<8u, BOOK> : trellis::blk_regs_b<K2, BOOK>;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool c_one = (flags & DEC_COMPACT_ONE) != 0u && nr == 1u;
     u32 blk_per = hidden >> 7u;
@@ -319,10 +337,65 @@ static __device__ __forceinline__ void dec_gu_body(
     u32 usG = (u_in ? (ffn >> 1u) : 64u) * u_tb;
     const u8* gb = gate_mat + (g_in ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u))) * g_tb;
     const u8* ub = up_mat + (u_in ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u))) * u_tb;
-    bool aln = ((reinterpret_cast<u64>(gb) | reinterpret_cast<u64>(ub)) & 15ull) == 0ull;
+    bool aln = ((reinterpret_cast<u64>(gb) | reinterpret_cast<u64>(ub) | u64(gsG) | u64(usG)) & 15ull) == 0ull;
     trellis::word_map wmg = dec_gu_map<K2, BOOK>(gek, lane);
     trellis::word_map wmu = (K2 != 0u || uek == gek) ? wmg : dec_gu_map<K2, BOOK>(uek, lane);
     u32 step_k = c_one ? 8u : 2u;
+    float acc_g[1][4] = {}, acc_u[1][4] = {};
+#if !DEC_GU_PAR && DEC_USE_TMA
+    u32 g_bytes = 64u * g_tb, u_bytes = 64u * u_tb;
+    if (aln) {
+        u64 pol = dec_tma_pol(EVICT);
+        if (tid == 0u) {
+            dec_tma_init2(sm.k.mbar);
+            dec_tma_issue(sm.k.wtiles[0], gb, g_bytes, &sm.k.mbar[0], pol);
+            dec_tma_issue(sm.k.wtiles[1], ub, u_bytes, &sm.k.mbar[1], pol);
+        }
+        u32 ph = 0u;
+        for (u32 c0 = 0u; c0 < blk_per; c0 += step_k) {
+            u32 nb = min(step_k, blk_per - c0);
+            dec_gu_stage_x(x, signs_in, gate_su, up_su, hidden, repeat, flags, slot, raw, nr,
+                           my_rid, c0, nb, c_one, j, lane, sm.k.btab);
+            prim::block_sync();
+            u32 xstep = c_one ? 64u : 512u;
+            for (u32 g = 0u; g < nb; g++) {
+                bool more = (c0 + g + 1u < blk_per);
+                const u32* xbg = sm.k.btab + g * xstep + (c_one ? 0u : (lane << 1u));
+                const u32* xbu = sm.k.btab + 1024u + g * xstep + (c_one ? 0u : (lane << 1u));
+                dec_gu_tma_pass<K2, BOOK>(0u, gek, gb, gsG, g_bytes, xbg, nb, more, ph,
+                                          pol, tid, j, lane, c_one, wmg, sm, acc_g);
+                dec_gu_tma_pass<K2, BOOK>(1u, uek, ub, usG, u_bytes, xbu, nb, more, ph,
+                                          pol, tid, j, lane, c_one, wmu, sm, acc_u);
+                ph ^= 1u;
+            }
+        }
+    } else {
+        for (u32 c0 = 0u; c0 < blk_per; c0 += step_k) {
+            u32 nb = min(step_k, blk_per - c0);
+            if (c0 > 0u) prim::block_sync();
+            dec_gu_stage_x(x, signs_in, gate_su, up_su, hidden, repeat, flags, slot, raw, nr,
+                           my_rid, c0, nb, c_one, j, lane, sm.k.btab);
+            u32 xstep = c_one ? 64u : 512u;
+            for (u32 g = 0u; g < nb; g++) {
+                dec_load_unaligned_smem<K2, BOOK>(gb, tid, g_bytes >> 2u, sm.k.wtiles[0]);
+                dec_load_unaligned_smem<K2, BOOK>(ub, tid, u_bytes >> 2u, sm.k.wtiles[1]);
+                prim::block_sync();
+                gb += gsG; ub += usG;
+                const u32* xbg = sm.k.btab + g * xstep + (c_one ? 0u : (lane << 1u));
+                const u32* xbu = sm.k.btab + 1024u + g * xstep + (c_one ? 0u : (lane << 1u));
+                if (c_one) {
+                    dec_gu_mma<K2, BOOK, true>(gek, sm.k.wtiles[0], xbg, nb, j, lane, wmg, acc_g);
+                    dec_gu_mma<K2, BOOK, true>(uek, sm.k.wtiles[1], xbu, nb, j, lane, wmu, acc_u);
+                } else {
+                    dec_gu_mma<K2, BOOK, false>(gek, sm.k.wtiles[0], xbg, nb, j, lane, wmg, acc_g);
+                    dec_gu_mma<K2, BOOK, false>(uek, sm.k.wtiles[1], xbu, nb, j, lane, wmu, acc_u);
+                }
+                prim::block_sync();
+            }
+        }
+    }
+#else
+    constexpr u32 REGS = (K2 == 0u) ? trellis::blk_regs_b<8u, BOOK> : trellis::blk_regs_b<K2, BOOK>;
     u32 nw[REGS];
 #if DEC_GU_PAR && DEC_WIDE_PAR
     u32 nw1[REGS];
@@ -341,7 +414,6 @@ static __device__ __forceinline__ void dec_gu_body(
 #else
     dec_gu_load<K2, BOOK, EVICT>(gek, gb, tid, aln, nw);
 #endif
-    float acc_g[1][4] = {}, acc_u[1][4] = {};
     for (u32 c0 = 0u; c0 < blk_per; c0 += step_k) {
         u32 nb = min(step_k, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
@@ -379,6 +451,7 @@ static __device__ __forceinline__ void dec_gu_body(
         }
 #endif
     }
+#endif
     trellis::scale_acc<BOOK, 1u>(acc_g);
     trellis::scale_acc<BOOK, 1u>(acc_u);
     float (*sm_g)[128] = reinterpret_cast<float (*)[128]>(sm.k.btab);
@@ -409,13 +482,10 @@ static __device__ __forceinline__ void dec_gu_body(
         u32 c = blockIdx.x, slot = blockIdx.y; dec_slot dsg;                                     \
         bool grouped = (flags & DEC_GROUPED) != 0u;                                              \
         if (!dec_resolve_slot(gate_w, meta, slot, c == 0u, total_rows, ffn, hidden, count,       \
-                              first, K2, BOOK, grouped, nullptr, dsg))                           \
+                              first, K2, BOOK, grouped, dsg))                                    \
             return;                                                                              \
-        u32 lane = threadIdx.x & 31u, my_rid = 0u;                                               \
-        if (grouped && lane < dsg.nr) {                                                          \
-            u32 max_t = min(total_rows, (total_rows >> 3u) + count + 1u);                        \
-            my_rid = meta[1u + 3u * max_t + dsg.row0 + lane];                                    \
-        }                                                                                        \
+        u32 lane = threadIdx.x & 31u;                                                            \
+        u32 my_rid = dec_load_my_rid(meta, total_rows, count, grouped, dsg.row0, dsg.nr, lane);  \
         u32 uek;                                                                                 \
         const u8* umat = trellis::expert_mat_b(up_w, ffn, hidden, K2, BOOK, dsg.b, uek);         \
         if constexpr ((K2) != 0u) {                                                              \

@@ -4,8 +4,8 @@ use super::moe_decode_pick::{
     DEC_BM, DEC_DSU_SHIFT, DEC_DSV_SHIFT, DEC_FIXED_MIX, DEC_GROUPED, DEC_GSU_SHIFT, DEC_GSV_SHIFT,
     DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
     DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16,
-    DEC_ZERO_PHASE, DecKnobs, DecodeMoeTune, btab_chunk_words, dec_pick, dec_smem, dec_source,
-    decode_knob_sk, decode_slots, fused_gu_pick, pick_split_k, q7x_pick_smem,
+    DEC_ZERO_PHASE, DecKnobs, DecodeMoeTune, btab_chunk_words, dec_pick, dec_smem_for, dec_source,
+    decode_knob_sk, decode_slots, fused_gu_pick, pick_split_k, pick_wt_words,
 };
 use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
 use super::{
@@ -20,6 +20,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree};
 
 fn fc1_pick(k: &DecFc1) -> Pick {
+    let codes = [(k.gk2, k.gbook), (k.uk2, k.ubook)];
     if k.fused_gu
         && let Some(mut p) = fused_gu_pick(
             k.gk2,
@@ -33,16 +34,20 @@ fn fc1_pick(k: &DecFc1) -> Pick {
         if p.book == 6 && k.knobs.gu_par && k.gk2 <= 4 {
             let mult = if k.knobs.wide_par && k.gk2 == 4 { 4 } else { 2 };
             p.smem = (2048 + 2 * mult * 128 * k.gk2 as usize) * 4;
+        } else {
+            let wt = pick_wt_words(p, &codes, k.knobs.q7x_smem);
+            let mbar = if k.knobs.eff_tma(4, p) { 16 } else { 0 };
+            p.smem = (2048 + 2 * wt) * 4 + mbar;
         }
         return p;
     }
-    let mut p = q7x_pick_smem(
-        dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)]),
-        0,
-        k.knobs.q7x_smem,
-    );
+    let mut p = dec_pick(0, &codes);
     if k.knobs.fc1_par && k.knobs.q7x_smem && p.book == 6 && k.gk2 <= 4 {
-        p.smem = dec_smem(2 * 128 * k.gk2 as usize)[0];
+        p.smem = dec_smem_for(2 * 128 * k.gk2 as usize, k.knobs.eff_chunk(), false, false)[0];
+    } else {
+        let wt = pick_wt_words(p, &codes, k.knobs.q7x_smem);
+        let chunk = k.knobs.eff_chunk_for(p, wt);
+        p.smem = dec_smem_for(wt, chunk, k.knobs.eff_tma(1, p), false)[0];
     }
     p
 }
@@ -57,7 +62,7 @@ fn fc1_pick(k: &DecFc1) -> Pick {
     load = fc1_load,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.local_slots, self.split_k],
-        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.gate_form.name(), self.up_form.name()),
+        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.knobs.tma, self.knobs.eff_chunk(), self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,
@@ -246,11 +251,21 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
 }
 fn down_pick(k: &DecDown) -> Pick {
     let slot = 1 + usize::from(k.dual_ob);
-    let mut p = q7x_pick_smem(dec_pick(slot, &[(k.dk2, k.dbook)]), slot, k.knobs.q7x_smem);
+    let kind = if k.dual_ob { 3 } else { 2 };
+    let codes = [(k.dk2, k.dbook)];
+    let mut p = dec_pick(slot, &codes);
     if !k.dual_ob && k.knobs.down_par && k.knobs.q7x_smem && p.book == 6 && k.dk2 == 4 {
         let mult = if k.knobs.wide_par { 4 } else { 2 };
         let wt = mult * 128 * k.dk2 as usize;
-        p.smem = (2 * wt + 2 * mult * 512) * 4 + 32;
+        p.smem = (2 * wt + 2 * mult * 512) * 4;
+    } else {
+        let reg = k.knobs.eff_reg(kind, p);
+        let wt = if reg {
+            0
+        } else {
+            pick_wt_words(p, &codes, k.knobs.q7x_smem)
+        };
+        p.smem = dec_smem_for(wt, 4, k.knobs.eff_tma(kind, p), reg)[slot];
     }
     p
 }
@@ -269,7 +284,7 @@ fn down_pick(k: &DecDown) -> Pick {
     work = self.max_slots * self.out_dim * self.ffn,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.k_top, self.max_slots],
-        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.knobs.wide_par, self.down_form.name()),
+        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.knobs.wide_par, self.knobs.tma, self.knobs.reg8, self.knobs.reg12, self.down_form.name()),
     )),
     unproven,
     pdl,
@@ -308,6 +323,7 @@ fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
 fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
     let has_sg = (k.flags & DEC_HAS_SIGNS_OUT) != 0;
     let fixed_mix = (k.flags & DEC_FIXED_MIX) != 0;
+    let n_ob = k.out_dim / BLOCK;
     let make_args = |flags: u32| {
         let mut a = vec![
             step.read(0),
@@ -325,7 +341,6 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
         a
     };
     if (k.flags & (DEC_NO_MIX | DEC_FIXED_MIX)) != 0 {
-        let n_ob = k.out_dim / BLOCK;
         let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
         return crate::one_launch(
             make_args(k.flags),

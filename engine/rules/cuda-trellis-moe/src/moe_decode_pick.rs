@@ -8,8 +8,25 @@ use tessera_lower::{Source, Tree};
 
 const MOE_DECODE: &str = include_str!("moe_decode.cu");
 pub(super) const fn dec_smem(wt: usize) -> [usize; 3] {
-    let down = (2 * wt + 2 * 512) * 4 + 32;
-    [(2048 + 2 * wt) * 4 + 48, down, down]
+    let fc1 = (2048 + 2 * wt) * 4;
+    let down = (2 * wt + 2 * 512) * 4;
+    [fc1, down, down]
+}
+pub(super) const fn dec_smem_for(wt: usize, chunk: usize, tma: bool, reg_down: bool) -> [usize; 3] {
+    let btab = if chunk <= 2 { 1024 } else { chunk * 512 };
+    let mbar = if tma && wt > 0 { 16 } else { 0 };
+    let fc1 = if wt == 0 {
+        (if btab > 1024 { btab } else { 1028 }) * 4
+    } else {
+        (btab + 2 * wt) * 4 + mbar
+    };
+    let down_bt = if wt == 0 && reg_down {
+        4 * 512
+    } else {
+        2 * 512
+    };
+    let down = (2 * wt + down_bt) * 4 + mbar;
+    [fc1, down, down]
 }
 pub(crate) const DEC_BM: usize = 8;
 pub(crate) const DEC_GROUPED: u32 = 1 << 0;
@@ -81,6 +98,10 @@ tessera_lower::knob_table! {
     down_par = 0, knob 0..=1;
     fc1_par = 0, knob 0..=1;
     wide_par = 0, knob 0..=1;
+    tma = 0, knob 0..=1;
+    reg8 = 0, knob 0..=1;
+    reg12 = 0, knob 0..=1;
+    reg_down_min_rows = 1, knob 1..=U32_MOST;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
     fused_gu_books = 0, knob 0..=1;
@@ -92,6 +113,7 @@ tessera_lower::knob_table! {
     chunk, knob 1..=4, unset;
     compact_chunk, knob 1..=8, unset;
     k3_min_blocks, knob 1..=16, unset;
+    reg_down_min_blocks, knob 1..=16, unset;
     fc1_k3_min_blocks, knob 1..=16, unset;
     pmcgx_min_blocks, knob 1..=16, unset;
     gen_min_blocks, knob 1..=16, unset;
@@ -102,6 +124,10 @@ tessera_lower::knob_table! {
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
+    reg8 = 1, chip "sm_120";
+    reg12 = 1, chip "sm_120";
+    reg_down_min_rows = 4, chip "sm_120";
+    reg_down_min_blocks = 5, chip "sm_120";
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
     fused_gu_min_ctas = 1100, chip "sm_120";
@@ -121,6 +147,7 @@ tessera_lower::knob_table! {
     down_par = 1, chip "sm_121";
     fc1_par = 1, chip "sm_121";
     wide_par = 1, chip "sm_121";
+    tma = 1, chip "sm_121";
     batch_sk_lo = 192, chip "sm_121";
     batch_sk_hi = 640, chip "sm_121";
 }
@@ -130,6 +157,7 @@ pub(crate) struct DecKnobs {
     chunks: [Option<usize>; 2],
     evict: Option<usize>,
     k3_blk: Option<usize>,
+    reg_down_blk: Option<usize>,
     fc1_k3_blk: Option<usize>,
     fc1_gu_blk: Option<usize>,
     pmcgx_blk: Option<usize>,
@@ -141,6 +169,9 @@ pub(crate) struct DecKnobs {
     pub(crate) down_par: bool,
     pub(crate) fc1_par: bool,
     pub(crate) wide_par: bool,
+    pub(crate) tma: bool,
+    pub(crate) reg8: bool,
+    pub(crate) reg12: bool,
     pub(crate) fused_gu_all: bool,
 }
 impl DecKnobs {
@@ -149,6 +180,7 @@ impl DecKnobs {
             chunks: [tune.chunk(), tune.compact_chunk().or(tune.chunk())],
             evict: tune.evict(),
             k3_blk: tune.k3_min_blocks(),
+            reg_down_blk: tune.reg_down_min_blocks(),
             fc1_k3_blk: tune.fc1_k3_min_blocks(),
             fc1_gu_blk: tune.fc1_gu_min_blocks(),
             pmcgx_blk: tune.pmcgx_min_blocks(),
@@ -160,8 +192,54 @@ impl DecKnobs {
             down_par: tune.down_par() != 0,
             fc1_par: tune.fc1_par() != 0,
             wide_par: tune.wide_par() != 0,
+            tma: tune.tma() != 0,
+            reg8: tune.reg8() != 0,
+            reg12: tune.reg12() != 0,
             fused_gu_all: tune.fused_gu_books() != 0,
         }
+    }
+    /// Effective chunk count for `fc1` btab sizing.
+    pub(crate) fn eff_chunk(self) -> usize {
+        self.chunks[0].unwrap_or(4)
+    }
+    /// Effective `fc1` chunk count for `p` with `wt` words.
+    pub(crate) fn eff_chunk_for(self, p: Pick, wt: usize) -> usize {
+        if let Some(c) = self.chunks[0] {
+            return c;
+        }
+        if self.eff_tma(1, p) && dec_smem_for(wt, 4, true, false)[0] > 32 * 1024 {
+            2
+        } else {
+            4
+        }
+    }
+    /// Whether `p` uses the `K2 == 8` register-direct down path.
+    pub(crate) fn eff_reg8(self, kind: usize, p: Pick) -> bool {
+        self.reg8 && kind == 2 && p.k2 == Some(8) && p.book != 6
+    }
+    /// Whether `p` uses the `K2 == 12` register-direct down path.
+    pub(crate) fn eff_reg12(self, kind: usize, p: Pick) -> bool {
+        self.reg12 && kind == 2 && p.k2 == Some(12) && p.book == 5
+    }
+    /// Whether `p` uses any warp-register-direct weight path as `kind`.
+    pub(crate) fn eff_reg(self, kind: usize, p: Pick) -> bool {
+        self.eff_reg8(kind, p) || self.eff_reg12(kind, p)
+    }
+    /// Whether `p` uses 1D TMA async weight staging as `kind`.
+    pub(crate) fn eff_tma(self, kind: usize, p: Pick) -> bool {
+        if !self.tma || self.eff_reg(kind, p) {
+            return false;
+        }
+        let q7x = p.book == 6;
+        if q7x && !self.q7x_smem {
+            return false;
+        }
+        let q7x_par = q7x
+            && self.q7x_smem
+            && ((kind == 4 && self.gu_par && p.k2.is_some_and(|k2| k2 <= 4))
+                || (kind == 2 && self.down_par && p.k2 == Some(4))
+                || (kind == 1 && self.fc1_par && p.k2.is_some_and(|k2| k2 <= 4)));
+        !q7x_par
     }
     /// The minimum-blocks define and knob of `p` as `kind`.
     fn blk(self, kind: usize, p: Pick) -> (&'static str, Option<usize>) {
@@ -174,6 +252,9 @@ impl DecKnobs {
             };
             return (def, self.fc1_gu_blk);
         }
+        if self.eff_reg(kind, p) {
+            return ("DEC_REG_DOWN_BLK", self.reg_down_blk.or(self.k3_blk));
+        }
         let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
         let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
         match (kind == 1, p.book, p.k2) {
@@ -181,7 +262,10 @@ impl DecKnobs {
             (_, 0, None) | (_, 5, Some(10 | 12)) | (true, 3, Some(9)) => {
                 ("DEC_GEN_BLK", self.gen_blk)
             }
-            (true, 0 | 1 | 2 | 4, Some(8)) | (_, 2, None) => ("DEC_PMCGX_BLK", self.pmcgx_blk),
+            (true, 0 | 1 | 2 | 4, Some(8)) if !self.eff_tma(1, p) => {
+                ("DEC_PMCGX_BLK", self.pmcgx_blk)
+            }
+            (_, 2, None) => ("DEC_PMCGX_BLK", self.pmcgx_blk),
             (true, _, Some(_)) => ("DEC_FC1_K3_BLK", wide_or(self.fc1_k3_blk)),
             (_, 4 | 6, None) if kind == 2 => ("DEC_K3_BLK", wide_or(self.k3_blk)),
             (_, _, None) => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
@@ -189,11 +273,16 @@ impl DecKnobs {
         }
     }
     /// Appends the defines `p` reads as `kind`.
-    fn push(self, kind: usize, p: Pick, defs: &mut Vec<(&'static str, usize)>) {
+    fn push(self, kind: usize, p: Pick, wt: usize, defs: &mut Vec<(&'static str, usize)>) {
         if let (def, Some(v)) = self.blk(kind, p) {
             defs.push((def, v));
         }
-        for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], self.chunks) {
+        let chunk = self.chunks[0].or_else(|| {
+            let c = self.eff_chunk_for(p, wt);
+            (kind == 1 && c != 4).then_some(c)
+        });
+        for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], [chunk, self.chunks[1]])
+        {
             defs.extend(c.filter(|_| kind == 1).map(|c| (def, c)));
         }
         if let Some(ev) = self.evict {
@@ -204,6 +293,15 @@ impl DecKnobs {
         }
         if self.fast_math && matches!(kind, 1 | 4) {
             defs.push(("DEC_FAST_MATH", 1));
+        }
+        if self.eff_reg8(kind, p) {
+            defs.push(("DEC_REG8", 1));
+        }
+        if self.eff_reg12(kind, p) {
+            defs.push(("DEC_REG12", 1));
+        }
+        if self.eff_tma(kind, p) {
+            defs.push(("DEC_TMA", 1));
         }
         let q7x = self.q7x_smem && p.book == 6;
         if self.gu_par && kind == 4 && q7x && p.k2.is_some_and(|k2| k2 <= 4) {
@@ -396,22 +494,35 @@ pub(super) fn dec_source(kind: usize, p: Pick, codes: &[(u32, u32)], knobs: DecK
     } else {
         push_dec_prune(&mut defs, p);
     }
-    knobs.push(kind, p, &mut defs);
+    let wt = if knobs.eff_reg(kind, p) {
+        0
+    } else {
+        pick_wt_words(p, codes, knobs.q7x_smem)
+    };
+    knobs.push(kind, p, wt, &mut defs);
     moe_decode_source_with(p.entry, defs)
 }
 
-pub(super) fn q7x_pick_smem(mut p: Pick, slot: usize, q7x_smem: bool) -> Pick {
-    if q7x_smem
-        && p.book == 6
-        && let Some(k2) = p.k2
-    {
-        p.smem = dec_smem(128 * k2)[slot];
+pub(super) fn pick_wt_words(p: Pick, codes: &[(u32, u32)], q7x_smem: bool) -> usize {
+    if p.book == 6 {
+        if q7x_smem {
+            return 128 * p.k2.unwrap_or(4);
+        }
+        return 0;
     }
-    p
+    if let Some(k2) = p.k2 {
+        return 256 * k2;
+    }
+    if p.k2_gen
+        && let Some((_, _, wt)) = wide_k2_def(codes)
+    {
+        return wt;
+    }
+    2048
 }
 macro_rules! dec_gu_fast {
     ($(($book:literal, $k2:literal, $tag:literal, $wt:literal)),*) => {
-        [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), dec_smem($wt)[0] + 96)),*]
+        [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), (2048 + 2 * $wt) * 4)),*]
     };
 }
 const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
@@ -471,5 +582,5 @@ pub(crate) fn fused_gu_pick(
     DEC_GU_BOOK
         .iter()
         .find(|&&(b, _)| b == gbook)
-        .map(|&(_, entry)| Pick::new(entry, dec_smem(2048)[0] + 96, gbook, None))
+        .map(|&(_, entry)| Pick::new(entry, (2048 + 2 * 2048) * 4, gbook, None))
 }

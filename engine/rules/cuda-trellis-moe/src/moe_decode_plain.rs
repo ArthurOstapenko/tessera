@@ -108,6 +108,12 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     }
 
     let knobs = DecKnobs::read(tune);
+    let mut down_knobs = knobs;
+    if c.rows < tune.reg_down_min_rows() {
+        down_knobs.reg8 = false;
+        down_knobs.reg12 = false;
+    }
+    let dual_ob = tune.dual_ob_min_rows().is_some_and(|v| c.rows >= v);
     let down_k = DecDown {
         rows: c.rows,
         total_rows: c.total_rows,
@@ -120,10 +126,10 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         max_slots: dc.max_slots,
         dk2: c.dk2,
         dbook: c.dbook,
-        dual_ob: tune.dual_ob_min_rows().is_some_and(|v| c.rows >= v),
+        dual_ob,
         flags: down_flags,
         down_form: c.down.form,
-        knobs,
+        knobs: down_knobs,
     };
 
     let chunks = c.gate.n / BLOCK;

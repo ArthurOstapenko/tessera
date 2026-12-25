@@ -148,13 +148,13 @@ fn decode_moe_selection() {
     let p_k15 = || moe_pins("trellis_k1p5_pmul1x_f16", false);
     let k4p5 = named("trellis_k4p5_pmul1x_f16").unwrap();
     for (pins, want, smems) in [
-        (p_k15(), [e_f, e_d], [14_384, 10_272]),
-        (p_k15().pin("w", k4p5), [f_k4, e_d], [26_672, 10_272]),
-        (p_k15().pin("w", k2p5), [f_k2, e_d], [24_624, 10_272]),
+        (p_k15(), [e_f, e_d], [14_336, 10_240]),
+        (p_k15().pin("w", k4p5), [f_k4, e_d], [26_624, 10_240]),
+        (p_k15().pin("w", k2p5), [f_k2, e_d], [24_576, 10_240]),
         (
             p_k15().pin("w.down", k2p5),
             [e_f, "dec_down_s_k2_gen_v3"],
-            [14_384, 20_512],
+            [14_336, 20_480],
         ),
     ] {
         let d = Device::default()
@@ -188,6 +188,32 @@ fn decode_moe_selection() {
         };
         let want = (dims[3] / 128) * 2 * sk;
         assert_eq!(grid(&p, "picked_trellis_dec_fc1").1, want);
+    }
+    let g_q4 = moe_graph(
+        moe_spec([256, 8, 2048, 512], [true, true], None, true),
+        None,
+    );
+    let d_k6 = moe_dev(&gb10, Compute::Bf16, "trellis_k6_mul1_f16", true);
+    for m in [8u64, 16] {
+        let p = low(&g_q4, m, &d_k6);
+        let e = "dec_fc1_k6_mul1_f16_v3";
+        assert!(has_def(&p, e, "#define DEC_CHUNK 2") && smem_of(&p, e) == Some(28_688));
+    }
+    let p6000 = sm120_platform();
+    for (tag, rdef, f_smem) in [
+        ("k6_mul1_f16", "#define DEC_REG12 1", 32_768),
+        ("k4_pmul1x_f16", "#define DEC_REG8 1", 24_576),
+    ] {
+        let (fc1, dn) = (format!("dec_fc1_{tag}_v3"), format!("dec_down_s_{tag}_v3"));
+        let dev = moe_dev(&p6000, Compute::Bf16, &format!("trellis_{tag}"), true);
+        let (p1, p4) = (low(&g_q4, 1, &dev), low(&g_q4, 4, &dev));
+        assert!(!has_def(&p1, &dn, rdef) && !has_def(&p1, &fc1, rdef));
+        assert!(has_def(&p4, &dn, rdef) && has_def(&p4, &dn, "#define DEC_REG_DOWN_BLK 5"));
+        assert!(!has_def(&p4, &fc1, rdef) && smem_of(&p4, &dn) == Some(8_192));
+        assert_eq!(
+            (smem_of(&p1, &fc1), smem_of(&p4, &fc1)),
+            (Some(f_smem), Some(f_smem))
+        );
     }
 }
 #[test]
@@ -331,6 +357,29 @@ fn decode_moe_knobs() {
     );
     assert!(!prefix(&p_q0, "dec_fc1_k1_q7x_v3").contains("DEC_Q7X_SMEM"));
     assert!(!prefix(&p_q0, "dec_fc1_k1_q7x_v3").contains("DEC_FAST_MATH"));
+    // K4 books 0/1/2/4 switch fc1 block define with tma=1.
+    for (fname, entry) in [
+        ("trellis_k4", "dec_fc1_k4_mcg_v3"),
+        ("trellis_k4_mul1", "dec_fc1_k4_mul1_v3"),
+        ("trellis_k4_pmcgx", "dec_fc1_k4_pmcgx_v3"),
+        ("trellis_k4_pmul1x", "dec_fc1_k4_pmul1x_v3"),
+    ] {
+        let mut dk = dev_knobs(&[
+            ("pmcgx_min_blocks", 3),
+            ("fc1_k3_min_blocks", 2),
+            ("tma", 0),
+        ]);
+        dk.pins = moe_pins(fname, false);
+        let p0 = low(&g, 1, &dk);
+        let pre0 = prefix(&p0, entry);
+        assert!(pre0.contains("#define DEC_PMCGX_BLK 3") && !pre0.contains("FC1_K3_BLK"));
+        set_dec(&mut dk, &[("tma", 1)]);
+        let p1 = low(&g, 1, &dk);
+        let pre1 = prefix(&p1, entry);
+        assert!(pre1.contains("#define DEC_FC1_K3_BLK 2") && !pre1.contains("PMCGX_BLK"));
+    }
+    assert!(d121_q.knobs.set("picked_trellis_decode:reg8", 2).is_err());
+    assert!(d121_q.knobs.set("picked_trellis_decode:reg12", 2).is_err());
 }
 #[test]
 fn decode_moe_cuda_parity() {
@@ -351,18 +400,22 @@ fn decode_moe_cuda_parity() {
         ("k4_pmcgx", 256, 25, &[1, 4]),
         ("mix_pmcgx", 256, 35, &[1, 6]),
         ("k3_mul1", 256, 1, &[1, 4]),
+        ("k4_mul1", 512, 19, &[1, 4, 8]),
         ("mix_mul1", 256, 51, &[1, 6]),
         ("k1p5_pmul1x_f16", 512, 7, &[1, 2, 4, 8]),
         ("k1p5_pmul1x_f16", 256, 55, &[1, 2, 4, 8]),
         ("k2_pmul1x_f16", 256, 17, &[1, 4, 8]),
         ("k3_pmul1x_f16", 256, 19, &[1, 4, 8]),
         ("k4_pmul1x_f16", 512, 19, &[1, 2, 4, 8]),
+        ("k4_pmul1x_f16", 1024, 19, &[4, 8]),
         ("k2p5_pmul1x_f16", 256, 3, &[1, 6]),
         ("k4p5_pmul1x_f16", 256, 3, &[1, 4, 8]),
         ("k2_mul1_f16", 256, 17, &[1, 4, 8]),
         ("k4_mul1_f16", 512, 19, &[1, 2, 4, 8]),
         ("k5_mul1_f16", 256, 3, &[1, 4, 8]),
-        ("k6_mul1_f16", 256, 19, &[1, 4, 8]),
+        ("k6_mul1_f16", 512, 19, &[1, 2, 4, 8]),
+        ("k6_mul1_f16", 1024, 19, &[4, 8]),
+        ("k6_mul1_f16", 256, 35, &[1, 4]),
         ("k3_pmul1x", 512, 3, &[1, 4]),
         ("k2_pmul1x", 256, 17, &[1, 8]),
         ("mix_pmul1x", 256, 35, &[1, 6]),
@@ -371,55 +424,87 @@ fn decode_moe_cuda_parity() {
         ("k1_q7x", 512, 19, &[1, 2, 4, 8]),
         ("k1p25_q7x", 256, 35, &[1, 6]),
     ];
+    let mut run_case =
+        |tag: &str, ffn: usize, bits: u8, row_list: &[usize], extra: &[(&str, u64)]| {
+            let fname = format!("trellis_{tag}");
+            let bf16 = (bits & 16) != 0;
+            let side = if (bits & 32) != 0 { 2 } else { 1 };
+            let soft =
+                ((bits & 4) != 0).then_some(if tag == "k1p5_pmul1x_f16" { 4.0 } else { 7.0 });
+            let clamp = ((bits & 8) != 0).then_some(7.0);
+            let ex = if (bits & 64) != 0 {
+                128
+            } else if ffn > 1024 {
+                8
+            } else {
+                16
+            };
+            let cfg = spec(
+                ex,
+                ffn,
+                [(bits & 1) != 0, (bits & 2) != 0],
+                soft,
+                clamp,
+                bf16,
+            );
+            let label = format!("{tag}_{bits}_{ffn}");
+            let g = moe_graph(cfg, None);
+            let (e, tk, h) = (cfg.experts, cfg.top_k, cfg.hidden);
+            let weights = MoeFix::make(cfg, &fname, side, false, [0.5; 3], &mut rng);
+            let mut dev = moe_dev(&platform, Compute::Bf16, &fname, bf16);
+            set_dec(&mut dev, &[("max_rows", 32)]);
+            set_dec(&mut dev, extra);
+            for &m in row_list {
+                let x = fill_f32(vec![m, h], 0.5, &mut rng);
+                let ids: Vec<u32> = (0..m * tk)
+                    .map(|i| (((i / tk) * 2 + (i % tk) * 3) % e) as u32)
+                    .collect();
+                let wts: Vec<f32> = (0..m * tk)
+                    .map(|i| 0.1 + 0.2 * ((i % tk) as f32 + 1.0) / tk as f32)
+                    .collect();
+                let inputs = vec![
+                    x,
+                    Tensor::u32(vec![m, tk], ids),
+                    Tensor::f32(vec![m, tk], wts),
+                ];
+                let want = run(&g, &weights.ref_w, 0, &inputs).unwrap();
+                let plan = low(&g, m as u64, &dev);
+                assert!(!plan_entries(&plan).is_empty(), "{label} m={m}");
+                let mut runner = open(plan, &settings).unwrap();
+                weights.load_into(&mut *runner);
+                let got = first_out(&mut *runner, &inputs);
+                assert_eq!(got, first_out(&mut *runner, &inputs), "{label} m={m}");
+                let cos = cosine_f32(&got, want[0].floats().unwrap());
+                let diff = max_abs_diff(&got, want[0].floats().unwrap());
+                let min_cos = if bf16 { 0.999 } else { 0.9999 };
+                assert!(cos >= min_cos, "{label} m={m}: cos={cos} diff={diff}");
+            }
+        };
     for &(tag, ffn, bits, row_list) in cases {
-        let fname = format!("trellis_{tag}");
-        let bf16 = (bits & 16) != 0;
-        let side = if (bits & 32) != 0 { 2 } else { 1 };
-        let soft = ((bits & 4) != 0).then_some(if tag == "k1p5_pmul1x_f16" { 4.0 } else { 7.0 });
-        let clamp = ((bits & 8) != 0).then_some(7.0);
-        let ex = if (bits & 64) != 0 { 128 } else { 16 };
-        let cfg = spec(
-            ex,
-            ffn,
-            [(bits & 1) != 0, (bits & 2) != 0],
-            soft,
-            clamp,
-            bf16,
-        );
-        let label = format!("{tag}_{bits}");
-        let fname = fname.as_str();
-        let g = moe_graph(cfg, None);
-        let (e, tk, h) = (cfg.experts, cfg.top_k, cfg.hidden);
-        let weights = MoeFix::make(cfg, fname, side, false, [0.5; 3], &mut rng);
-        let ref_w = &weights.ref_w;
-        let mut dev = moe_dev(&platform, Compute::Bf16, fname, bf16);
-        set_dec(&mut dev, &[("max_rows", 32)]);
-        for &m in row_list {
-            let x = fill_f32(vec![m, h], 0.5, &mut rng);
-            let ids: Vec<u32> = (0..m * tk)
-                .map(|i| (((i / tk) * 2 + (i % tk) * 3) % e) as u32)
-                .collect();
-            let wts: Vec<f32> = (0..m * tk)
-                .map(|i| 0.1 + 0.2 * ((i % tk) as f32 + 1.0) / tk as f32)
-                .collect();
-            let inputs = vec![
-                x,
-                Tensor::u32(vec![m, tk], ids),
-                Tensor::f32(vec![m, tk], wts),
-            ];
-            let want = run(&g, ref_w, 0, &inputs).unwrap();
-            let plan = low(&g, m as u64, &dev);
-            assert!(!plan_entries(&plan).is_empty(), "{label} m={m}");
-            let mut runner = open(plan, &settings).unwrap();
-            weights.load_into(&mut *runner);
-            let got = first_out(&mut *runner, &inputs);
-            assert_eq!(got, first_out(&mut *runner, &inputs), "{label} m={m}");
-            let cos = cosine_f32(&got, want[0].floats().unwrap());
-            let diff = max_abs_diff(&got, want[0].floats().unwrap());
-            let min_cos = if bf16 { 0.999 } else { 0.9999 };
-            assert!(cos >= min_cos, "{label} m={m}: cos={cos} diff={diff}");
-        }
+        run_case(tag, ffn, bits, row_list, &[]);
     }
+    // Explicit reg8/reg12 pre==false and TMA >16-chunk compact cases.
+    run_case(
+        "k4_pmul1x_f16",
+        1024,
+        19,
+        &[4, 8],
+        &[("reg8", 1), ("reg_down_min_rows", 1), ("tma", 0)],
+    );
+    run_case(
+        "k6_mul1_f16",
+        1024,
+        19,
+        &[4, 8],
+        &[("reg12", 1), ("reg_down_min_rows", 1), ("tma", 0)],
+    );
+    run_case(
+        "k6_mul1_f16",
+        2560,
+        19,
+        &[1],
+        &[("tma", 1), ("reg8", 0), ("reg12", 0)],
+    );
 }
 #[test]
 fn decode_bf16_cancel_cuda() {
@@ -483,6 +568,7 @@ fn decode_moe_edges_cuda() {
         "trellis_k1p5_pmul1x_f16",
         "trellis_mix_mul1",
         "trellis_k4",
+        "trellis_k6_mul1_f16",
     ] {
         let weights = MoeFix::make(cfg, fname, 1, false, [0.5; 3], &mut rng);
         let ref_w = &weights.ref_w;
