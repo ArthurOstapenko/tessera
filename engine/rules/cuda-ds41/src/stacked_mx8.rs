@@ -45,6 +45,9 @@ tessera_lower::knob_table! {
     tc32_max_rows = 32, knob 0..=128;
     tc128_min_rows = 128, knob 16..=8192;
     tc16_splits, knob 1..=8, unset;
+    tc16_min_k = 2048, knob 512..=65536;
+    tc64k_max_blk = 64, knob 0..=4096;
+    tc16_auto_splits = 4, knob 1..=8;
     min_blocks, knob 1..=16, unset;
     tc32_min_blocks, knob 1..=16, unset;
     tc_min_blocks, knob 1..=16, unset;
@@ -112,72 +115,30 @@ fn smx8_accepts(k: &StackedMx8, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn smx8_needs(k: &StackedMx8) -> Needs {
+    let tc = |smem, thr| Needs {
+        mxfp8_tile: true,
+        ..needs(Backend::Cuda, smem, thr)
+    };
+    let pl = |a, b| if k.planar { a } else { b };
     match k.tc_tile {
-        256 => Needs {
-            mxfp8_tile: true,
-            ..needs(Backend::Cuda, TC256_PLANAR_SMEM, THREADS)
-        },
-        128 => Needs {
-            mxfp8_tile: true,
-            ..needs(
-                Backend::Cuda,
-                if k.planar {
-                    TC128_PLANAR_SMEM
-                } else {
-                    TC128_SMEM
-                },
-                THREADS,
-            )
-        },
-        64 => Needs {
-            mxfp8_tile: true,
-            ..needs(
-                Backend::Cuda,
-                if k.planar { TC_PLANAR_SMEM } else { TC_SMEM },
-                THREADS,
-            )
-        },
-        32 => Needs {
-            mxfp8_tile: true,
-            ..needs(
-                Backend::Cuda,
-                if k.planar {
-                    TC32_PLANAR_SMEM
-                } else {
-                    TC32_SMEM
-                },
-                TC32_THREADS,
-            )
-        },
+        256 => tc(TC256_PLANAR_SMEM, THREADS),
+        128 => tc(pl(TC128_PLANAR_SMEM, TC128_SMEM), THREADS),
+        64 => tc(pl(TC_PLANAR_SMEM, TC_SMEM), THREADS),
+        32 => tc(pl(TC32_PLANAR_SMEM, TC32_SMEM), TC32_THREADS),
         16 => {
             let ks = usize::from(k.ks);
             let smem = if ks > 1 {
-                if ks == k.k / 512 {
-                    if k.planar {
-                        SK16_ONE_CHUNK_PLANAR_SMEM
-                    } else {
-                        8_976
-                    }
-                } else if k.planar {
-                    SK16_PLANAR_SMEM
+                if ks == k.k / 512 && k.rows <= 32 {
+                    pl(SK16_ONE_CHUNK_PLANAR_SMEM, 8_976)
                 } else {
-                    17_936
+                    pl(SK16_PLANAR_SMEM, 17_936)
                 }
-            } else if k.planar {
-                TC16_PLANAR_SMEM
             } else {
-                TC16_SMEM
+                pl(TC16_PLANAR_SMEM, TC16_SMEM)
             };
-            Needs {
-                mxfp8_tile: true,
-                ..needs(Backend::Cuda, smem, TC32_THREADS)
-            }
+            tc(smem, TC32_THREADS)
         }
-        _ => needs(
-            Backend::Cuda,
-            if k.planar { 0 } else { WARPS * 544 },
-            THREADS,
-        ),
+        _ => needs(Backend::Cuda, pl(0, WARPS * 544), THREADS),
     }
 }
 
@@ -212,13 +173,21 @@ fn smx8_entry(
         64 => (e!("tc64"), "DS41_SMX8_TC_BLK"),
         32 => (e!("tc32"), "DS41_SMX8_TC32_BLK"),
         16 => (
-            match (ks > 1, rows <= 8) {
-                (false, true) => e!("tc8"),
-                (false, false) => e!("tc16"),
-                (true, true) => e!("sk8"),
-                (true, false) => e!("sk16"),
+            match (ks > 1, rows) {
+                (false, ..=8) => e!("tc8"),
+                (false, 9..=16) => e!("tc16"),
+                (false, 17..=32) => e!("tc32k"),
+                (false, _) => e!("tc64k"),
+                (true, ..=8) => e!("sk8"),
+                (true, 9..=16) => e!("sk16"),
+                (true, 17..=32) => e!("sk32"),
+                (true, _) => e!("sk64"),
             },
-            "DS41_SMX8_TC16_BLK",
+            if rows > 32 {
+                "DS41_SMX8_TC64K_BLK"
+            } else {
+                "DS41_SMX8_TC16_BLK"
+            },
         ),
         _ => (
             match rows {
@@ -239,23 +208,21 @@ fn smx8_source_for(k: &StackedMx8) -> Source {
         .map(|v| (blk, v as usize))
         .into_iter()
         .collect();
-    if k.planar {
-        base.push(("DS41_SMX8_PLANAR", 1));
+    for (on, name) in [
+        (k.planar, "DS41_SMX8_PLANAR"),
+        (k.early, "DS41_SMX8_EARLY"),
+        (k.prep, "DS41_SMX8_PREP"),
+        (k.x_mx8, "DS41_SMX8_X_MX8"),
+        (
+            k.ks > 1 && usize::from(k.ks) == k.k / 512,
+            "DS41_SMX8_ONE_CHUNK",
+        ),
+    ] {
+        if on {
+            base.push((name, 1));
+        }
     }
-    if k.early {
-        base.push(("DS41_SMX8_EARLY", 1));
-    }
-    if k.prep {
-        base.push(("DS41_SMX8_PREP", 1));
-    }
-    if k.x_mx8 {
-        base.push(("DS41_SMX8_X_MX8", 1));
-    }
-    if k.ks > 1 && usize::from(k.ks) == k.k / 512 {
-        base.push(("DS41_SMX8_ONE_CHUNK", 1));
-    }
-    let defs = io_defs(base, k.x_bf16, k.y_bf16, false);
-    smx8_source_with(entry, defs)
+    smx8_source_with(entry, io_defs(base, k.x_bf16, k.y_bf16, false))
 }
 
 fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
@@ -266,6 +233,7 @@ fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
             let p = k.rows.div_ceil(128);
             (p * 2, p)
         }
+        16 => (1, 1),
         0 => {
             let r = k.rows.div_ceil(8);
             (r, r)
@@ -281,11 +249,11 @@ fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
     } else {
         elem(k.x_bf16) * k.batches * k.rows * k.k
     };
+    let fresh = Ops {
+        fresh: 1.0,
+        ..Ops::default()
+    };
     let (groups, group, trips, trip, flight) = if k.tc_tile == 16 || k.tc_tile == 32 {
-        let ops = Ops {
-            fresh: 1.0,
-            ..Ops::default()
-        };
         let ks = if k.tc_tile == 16 {
             usize::from(k.ks)
         } else {
@@ -296,26 +264,20 @@ fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
             (k.n / 16) * k.batches * rtiles * ks,
             TC32_THREADS,
             (k.k as f64 / step_k) / ks as f64,
-            ops,
+            fresh,
             1024.0,
         )
     } else if k.tc_tile > 0 {
-        let ops = Ops {
-            fresh: 1.0,
-            ..Ops::default()
-        };
-        let nstep = usize::from(k.tc_tile);
         (
-            (k.n / nstep) * k.batches * rtiles,
+            (k.n / usize::from(k.tc_tile)) * k.batches * rtiles,
             THREADS,
             k.k as f64 / 64.0,
-            ops,
+            fresh,
             1024.0,
         )
     } else {
         let r = k.rows.min(8);
-        let xl = if k.x_bf16 { 1 } else { 2 };
-        let xb = if k.x_bf16 { 16 } else { 32 };
+        let (xl, xb) = if k.x_bf16 { (1, 16) } else { (2, 32) };
         let loads = (1 + xl * r) as f64;
         let ops = Ops {
             float: (8 * r) as f64,
@@ -579,17 +541,19 @@ fn da_in_draft(tree: &Tree, m: &Smx8Match, tune: &Smx8Tune) -> Option<Draft> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (m, tune) = match_smx8(tree, at, false)?;
+    let k16_ok = m.use_tc && m.k.is_multiple_of(512) && m.width.is_multiple_of(512);
     let tc_tile = if m.use_tc
         && m.rows >= tune.tc128_min_rows()
         && m.n.is_multiple_of(128)
         && m.k.is_multiple_of(256)
     {
         128
-    } else if m.use_tc
-        && m.rows <= 16
-        && m.rows <= tune.tc32_max_rows()
-        && m.k.is_multiple_of(512)
-        && m.width.is_multiple_of(512)
+    } else if k16_ok
+        && ((m.rows <= 16 && m.rows <= tune.tc32_max_rows())
+            || (m.k >= tune.tc16_min_k()
+                && ((m.rows <= tune.tc32_max_rows() && m.rows <= 32)
+                    || ((33..=64).contains(&m.rows)
+                        && (!m.planar || m.batches * (m.n / 64) <= tune.tc64k_max_blk())))))
     {
         16
     } else if m.use_tc && m.rows <= tune.tc32_max_rows() && m.k.is_multiple_of(128) {
@@ -602,6 +566,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let min_blocks = match tc_tile {
         128 => tune.tc128_min_blocks(),
         64 => tune.tc_min_blocks().or_else(|| tune.min_blocks()),
+        16 if m.rows > 32 => tune.tc_min_blocks().or_else(|| tune.min_blocks()),
         16 | 32 => tune.tc32_min_blocks().or_else(|| tune.tc_min_blocks()),
         _ => tune.min_blocks(),
     }
@@ -617,8 +582,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ]);
     }
     let nchunks = m.k / 512;
+    let ctas = m.batches * (m.n / 16);
     let want_ks = if tc_tile == 16 && nchunks > 1 {
-        tune.tc16_splits().unwrap_or(1).clamp(1, nchunks.min(8))
+        if let Some(v) = tune.tc16_splits() {
+            v.clamp(1, nchunks.min(8))
+        } else if m.rows > 16
+            && tune.tc16_auto_splits() > 1
+            && tree.units > 0
+            && ctas < 2 * tree.units
+        {
+            (3 * tree.units)
+                .div_ceil(ctas)
+                .clamp(1, nchunks.min(tune.tc16_auto_splits()))
+        } else {
+            1
+        }
     } else {
         1
     };
@@ -628,14 +606,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             .and_then(|v| v.checked_mul(4))
             .is_some()
         && u32::try_from((m.n / 16).saturating_mul(want_ks)).is_ok()
-        && u32::try_from(m.batches.saturating_mul(m.n / 16)).is_ok();
+        && u32::try_from(ctas).is_ok();
     let ks = if ks_ok { want_ks as u8 } else { 1 };
     let kern = build_kern(&m, tc_tile, ks, min_blocks, false, false);
     let mut draft = Draft::new(kern, [m.x, m.leaf], len);
     if ks > 1 {
-        draft = draft
-            .scratch(usize::from(ks) * len)
-            .counters(m.batches * (m.n / 16));
+        draft = draft.scratch(usize::from(ks) * len).counters(ctas);
     }
     Some(vec![draft])
 }

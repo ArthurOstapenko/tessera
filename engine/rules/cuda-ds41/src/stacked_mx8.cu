@@ -171,18 +171,7 @@ static __device__ __forceinline__ void smx8_lanes_run(
             n_ch_o = (tot + 15u) >> 4u;
             if (lane >= n_ch_o) return make_uint4(0u, 0u, 0u, 0u);
             const u8* src = (bp - rem_o) + (u64(lane) << 4u);
-            if (ch + 1u == chunks && lane + 1u == n_ch_o) {
-                u32 nb = tot - (lane << 4u), v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
-#pragma unroll 1
-                for (u32 b = 0u; b < nb; b++) {
-                    u32 s = u32(__ldg(src + b)) << ((b & 3u) << 3u), wi = b >> 2u;
-                    if (wi == 0u) v0 |= s;
-                    else if (wi == 1u) v1 |= s;
-                    else if (wi == 2u) v2 |= s;
-                    else v3 |= s;
-                }
-                return make_uint4(v0, v1, v2, v3);
-            }
+            if (ch + 1u == chunks && lane + 1u == n_ch_o) return smx8_ld_cs4_safe(bp - rem_o, u64(lane) << 4u, tot);
             return smx8_ld_v4(src);
         };
         u32 rem = 0u, n_ch = 0u, nrem = 0u, nn_ch = 0u;
@@ -267,22 +256,31 @@ DS41_SMX8_DEF(DS41_SMX8_NAME(r8), 8u)
 
 static __device__ __forceinline__ void smx8_quant16(
     const mma::x_t* xp, bool ok, uint4& q, u32& sc) {
+#if defined(X_BF16) && !defined(DS41_SMX8_PLANAR)
+    uint4 h0 = make_uint4(0u, 0u, 0u, 0u), h1 = h0;
+    if (ok) {
+        const u16* bp = reinterpret_cast<const u16*>(xp);
+        h0 = *reinterpret_cast<const uint4*>(bp);
+        h1 = *reinterpret_cast<const uint4*>(bp + 8u);
+    }
+    smx8_cvt_bf16(h0, h1, ok, q, sc);
+#else
     float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
     if (ok) {
         v0 = mma::load_x4(xp); v1 = mma::load_x4(xp + 4u);
         v2 = mma::load_x4(xp + 8u); v3 = mma::load_x4(xp + 12u);
     }
-    u32 uam = max(max(smx8_f4_umax(v0), smx8_f4_umax(v1)),
-                  max(smx8_f4_umax(v2), smx8_f4_umax(v3)));
+    u32 uam = max(max(mma::umax4(v0), mma::umax4(v1)), max(mma::umax4(v2), mma::umax4(v3)));
     uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
     sc = 127u;
     q = make_uint4(0u, 0u, 0u, 0u);
     if (ok) {
         float inv = 1.0f;
         sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-        q = make_uint4(smx8_f4_e4m3(v0, inv), smx8_f4_e4m3(v1, inv),
-                       smx8_f4_e4m3(v2, inv), smx8_f4_e4m3(v3, inv));
+        q = make_uint4(mma::e4m3x4(v0, inv), mma::e4m3x4(v1, inv),
+                       mma::e4m3x4(v2, inv), mma::e4m3x4(v3, inv));
     }
+#endif
 }
 
 static __device__ __forceinline__ void smx8_quant_x(
@@ -757,6 +755,18 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
     smx8_cp_w128<false>(sm.k.sw[1], ep->wb, ep->step, tid, wrc, 1u);
 #endif
     matmul::cp_wait1(); prim::block_sync();
+#if defined(X_BF16) && !defined(DS41_SMX8_X_MX8)
+    u32 s = 0u;
+#pragma unroll 1
+    for (; s + 4u < ep->s_end; s += 2u) {
+        smx8_np_k2<false>(sm.k, ep, tid, wrc, s, acc);
+    }
+    u32 wrc_t = smx8_pack_wrc128(tid);
+#pragma unroll 1
+    for (; s < ep->s_end; s += 2u) {
+        smx8_np_k2<true>(sm.k, ep, tid, wrc_t, s, acc);
+    }
+#else
 #pragma unroll 1
     for (u32 s = 0u; s < ep->s_end; s += 2u) {
 #if defined(DS41_SMX8_X_MX8)
@@ -790,6 +800,7 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
             else smx8_cp_w128<false>(sm.k.sw[1], ep->wb, ep->step, tid, wrc, s + 3u);
         }
     }
+#endif
 #endif
 #if defined(DS41_SMX8_PREP)
     smx8_prep_epilogue<false>(sm.ep.out, sm.ep.xs, acc, ep, tid);
@@ -842,26 +853,24 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
 }
 #endif
 #else
-extern "C" __global__ void DS41_SMX8_NAME(tc8)(
-    const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {}
-extern "C" __global__ void DS41_SMX8_NAME(tc16)(
-    const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {}
-extern "C" __global__ void DS41_SMX8_NAME(sk8)(
-    const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32,
-    u32, float*, u32*) {}
-extern "C" __global__ void DS41_SMX8_NAME(sk16)(
-    const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32,
-    u32, float*, u32*) {}
-extern "C" __global__ void DS41_SMX8_NAME(tc32)(
-    const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {}
-extern "C" __global__ void DS41_SMX8_NAME(tc64)(
-    const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {}
-extern "C" __global__ void DS41_SMX8_TC128_ENTRY(
-    const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {}
+#define DS41_SMX8_STUB(NAME) extern "C" __global__ void NAME(const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {}
+#define DS41_SMX8_SK_STUB(NAME) extern "C" __global__ void NAME(const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, float*, u32*) {}
+DS41_SMX8_STUB(DS41_SMX8_NAME(tc8))
+DS41_SMX8_STUB(DS41_SMX8_NAME(tc16))
+DS41_SMX8_STUB(DS41_SMX8_NAME(tc32k))
+DS41_SMX8_STUB(DS41_SMX8_NAME(tc64k))
+DS41_SMX8_SK_STUB(DS41_SMX8_NAME(sk8))
+DS41_SMX8_SK_STUB(DS41_SMX8_NAME(sk16))
+DS41_SMX8_SK_STUB(DS41_SMX8_NAME(sk32))
+DS41_SMX8_SK_STUB(DS41_SMX8_NAME(sk64))
+DS41_SMX8_STUB(DS41_SMX8_NAME(tc32))
+DS41_SMX8_STUB(DS41_SMX8_NAME(tc64))
+DS41_SMX8_STUB(DS41_SMX8_TC128_ENTRY)
 #if defined(DS41_SMX8_PLANAR) && defined(DS41_SMX8_X_MX8) && defined(DS41_SMX8_PREP)
-extern "C" __global__ void DS41_SMX8_NAME(tc256_xmx8_prep)(
-    const mma::x_t*, const u8*, mma::y_t*, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {}
+DS41_SMX8_STUB(DS41_SMX8_NAME(tc256_xmx8_prep))
 #endif
+#undef DS41_SMX8_STUB
+#undef DS41_SMX8_SK_STUB
 #endif
 
 #endif

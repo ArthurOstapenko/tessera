@@ -381,12 +381,10 @@ fn ds41_stacked_mx8_lowering() {
         let form = named(fname).unwrap();
         let g = stacked_wo_graph(8, 256, 512, DType::Bf16, None);
         let (bf16, exact) = (mx_dev("sm_121", form, Compute::Bf16), mx_dev("sm_121", form, Compute::Exact));
-        let cases = [
+        for (d, rows, suf) in [
             (&bf16, 1u64, "r1"), (&bf16, 4, "r4"), (&bf16, 5, "tc8"), (&bf16, 16, "tc16"),
-            (&bf16, 24, "tc32"), (&bf16, 64, "tc64"), (&bf16, 128, "tc128"), (&bf16, 2048, "tc128"),
-            (&exact, 64, "r8"),
-        ];
-        for (d, rows, suf) in cases {
+            (&bf16, 24, "tc32"), (&bf16, 64, "tc64"), (&bf16, 128, "tc128"), (&bf16, 2048, "tc128"), (&exact, 64, "r8"),
+        ] {
             let p = lo(&g, rows, d);
             assert_eq!((p.steps.len(), p.steps[0].rule, p.steps[0].kernel.source().entry()),
                        (1, "cuda_stacked_mx8", format!("{pref}{suf}").as_str()));
@@ -396,25 +394,38 @@ fn ds41_stacked_mx8_lowering() {
             let dev = mx_dev(arch, form, Compute::Bf16);
             for rows in [128u64, 195, 1536] {
                 let p = lo(&gp, rows, &dev);
-                assert_eq!((p.steps[0].rule, p.steps[0].kernel.source().entry()),
-                           ("cuda_stacked_mx8_prep", format!("{pref}tc128_prep").as_str()));
+                assert_eq!((p.steps[0].rule, p.steps[0].kernel.source().entry()), ("cuda_stacked_mx8_prep", format!("{pref}tc128_prep").as_str()));
                 assert!(p.steps.iter().all(|s| s.kernel.name() != "cuda_mm_mxfp8_prep"));
             }
         }
-        let mut off = bf16.clone();
-        off.knobs.parse("cuda_stacked_mx8:prep=0").unwrap();
+        let mut off = bf16.clone(); off.knobs.parse("cuda_stacked_mx8:prep=0").unwrap();
         let gl = stacked_wo_graph(4, 128, 256, DType::Bf16, Some((256, true)));
         assert!(!has_prep(&lo(&gp, 1536, &off)) && !has_prep(&lo(&gp, 64, &bf16)) && !has_prep(&lo(&gl, 256, &bf16)));
         let gk = stacked_wo_graph(2, 64, 4096, DType::Bf16, None);
         for (rows, ks, suf, one_ch) in [(6u64, 4u32, "sk8", false), (6, 8, "sk8", true), (12, 4, "sk16", false)] {
-            let mut d = bf16.clone();
-            d.knobs.parse(&format!("cuda_stacked_mx8:tc16_splits={ks}")).unwrap();
+            let mut d = bf16.clone(); d.knobs.parse(&format!("cuda_stacked_mx8:tc16_splits={ks}")).unwrap();
             let p = lo(&gk, rows, &d);
-            assert_eq!(p.steps[0].rule, "cuda_stacked_mx8");
             let tessera_lower::Source::Fixed { entry, text, .. } = p.steps[0].kernel.source() else { panic!("fixed") };
-            assert_eq!((entry, text[tessera_device::Backend::Cuda].contains("DS41_SMX8_ONE_CHUNK 1")),
-                       (format!("{pref}{suf}").as_str(), one_ch));
+            assert_eq!((p.steps[0].rule, entry, text[tessera_device::Backend::Cuda].contains("DS41_SMX8_ONE_CHUNK 1")),
+                       ("cuda_stacked_mx8", format!("{pref}{suf}").as_str(), one_ch));
         }
+        let (g8, g2) = (stacked_wo_graph(8, 1024, 4096, DType::Bf16, None), stacked_wo_graph(2, 1024, 4096, DType::Bf16, None));
+        let (g1k, g2k) = (stacked_wo_graph(2, 1024, 1024, DType::Bf16, None), stacked_wo_graph(2, 1024, 2048, DType::Bf16, None));
+        let gsm = stacked_wo_graph(8, 128, 4096, DType::Bf16, None);
+        let mut sm120 = mx_dev("sm_120", form, Compute::Bf16); sm120.platform.units = 188;
+        let with_kv = |d: &Device, kv: &str| { let mut x = d.clone(); x.knobs.parse(&format!("cuda_stacked_mx8:{kv}")).unwrap(); x };
+        let (no32_121, no32_120) = (with_kv(&bf16, "tc32_max_rows=0"), with_kv(&sm120, "tc32_max_rows=0"));
+        let (sp1_120, auto1_120) = (with_kv(&sm120, "tc16_splits=1"), with_kv(&sm120, "tc16_auto_splits=1"));
+        let e64 = if fname == "mxfp8p" { "tc64" } else { "tc64k" };
+        for (gr, d, rows, suf) in [
+            (&g8, &bf16, 24u64, "tc32k"), (&g8, &bf16, 64, e64), (&g8, &sm120, 24, "tc32k"), (&g8, &sm120, 64, e64),
+            (&g2, &bf16, 24, "tc32k"), (&g2, &bf16, 48, "tc64k"), (&g2, &sm120, 24, "sk32"), (&g2, &sm120, 48, "sk64"),
+            (&g1k, &bf16, 24, "tc32"), (&g1k, &bf16, 48, "tc64"), (&g2k, &bf16, 24, "tc32k"), (&g2k, &bf16, 48, "tc64k"),
+            (&gsm, &bf16, 24, "sk32"), (&gsm, &bf16, 48, "sk64"),
+            (&g2, &no32_121, 12, "tc64"), (&g2, &no32_121, 24, "tc64"), (&g2, &no32_120, 24, "tc64"), (&g8, &no32_121, 24, "tc64"),
+            (&g2, &sp1_120, 24, "tc32k"), (&g2, &sp1_120, 48, "tc64k"), (&g2, &auto1_120, 24, "tc32k"), (&g2, &auto1_120, 48, "tc64k"),
+            (&g8, &with_kv(&bf16, "tc64k_max_blk=128"), 64, "tc64k"),
+        ] { assert_eq!(lo(gr, rows, d).steps[0].kernel.source().entry(), format!("{pref}{suf}").as_str()); }
     }
 }
 
@@ -427,12 +438,10 @@ fn ds41_stacked_mx8_parity() {
         let mut check = |form, [b, n, rows, k]: [u64; 4], bf16, comp, kvs: &[&str], reps, nb: Option<u64>| {
             let g = stacked_wo_graph(b, n, k, DType::F32, nb.map(|v| (v, false)));
             let io = if bf16 { BF16_FORM } else { F32_FORM };
-            let mut dev = Device::default().on(plat.clone())
-                .pinned(Pins::all(form).activations(io).outputs(io)).with_compute(comp);
+            let mut dev = Device::default().on(plat.clone()).pinned(Pins::all(form).activations(io).outputs(io)).with_compute(comp);
             kvs.iter().for_each(|kv| dev.knobs.parse(kv).unwrap());
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-            let rule = nb.map_or("cuda_stacked_mx8", |_| "cuda_stacked_mx8_prep");
-            assert!(plan.steps.iter().any(|s| s.rule == rule));
+            assert!(plan.steps.iter().any(|s| s.rule == nb.map_or("cuda_stacked_mx8", |_| "cuda_stacked_mx8_prep")));
             if nb.is_some() {
                 let want_e = if form.name() == "mxfp8p" { "ds41_stacked_mx8p_tc128_prep" } else { "ds41_stacked_mx8_tc128_prep" };
                 assert!(plan.steps.iter().any(|s| s.rule == "cuda_stacked_mx8_prep" && s.kernel.source().entry() == want_e));
@@ -442,12 +451,10 @@ fn ds41_stacked_mx8_parity() {
             let (wr, w) = pack_wt(form, vec![(b * n) as usize, k as usize], &mut rng);
             let wb = nb.map(|v| pack_wt(form, vec![v as usize, (b * n) as usize], &mut rng));
             let raw: Vec<f32> = (0..(rows * b * k) as usize).map(|_| rng.draw() * 0.5).collect();
-            let data = if bf16 { BF16_FORM.roundtrip(&raw) } else { raw };
-            let x_t = Tensor::f32(vec![rows as usize, b as usize, k as usize], data);
+            let x_t = Tensor::f32(vec![rows as usize, b as usize, k as usize], if bf16 { BF16_FORM.roundtrip(&raw) } else { raw });
             let ws: Vec<_> = std::iter::once(wr).chain(wb.as_ref().map(|(r, _)| r.clone())).collect();
             let want = run(&g, &ws, 0, std::slice::from_ref(&x_t)).unwrap();
-            let nst = plan.steps.len();
-            let mut exe = launch(plan);
+            let (nst, mut exe) = (plan.steps.len(), launch(plan));
             exe.load_weight(0, &w).unwrap();
             if let Some((_, w1)) = &wb {
                 (0..nst).for_each(|i| assert_eq!(exe.step_attrs(i).expect("attrs").local_bytes, 0, "spill {i}"));
@@ -456,37 +463,32 @@ fn ds41_stacked_mx8_parity() {
             let tc = comp == bf && rows >= 5 && plat.mxfp8_tile().is_some();
             let tol = nb.map_or(if tc { 0.999 } else { 0.9999 }, |_| 0.998);
             for _ in 0..reps {
-                let got = exe.run(&[x_t.view()]).unwrap().remove(0);
-                let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+                let cos = cosine_f32(exe.run(&[x_t.view()]).unwrap().remove(0).floats().unwrap(), want[0].floats().unwrap());
                 assert!(cos > tol, "{} r={rows} k={k} nb={nb:?}: {cos}", form.name());
             }
         };
-        let b256 = [
-            "cuda_mm_mxfp8_prefill:min_rows_256=256", "cuda_mm_mxfp8_prefill:min_groups_256=1",
-            "cuda_mm_mxfp8_prefill:min_rows_128=512", "cuda_mm_mxfp8_prefill:planar_min_rows=512",
-        ];
+        let b256 = ["cuda_mm_mxfp8_prefill:min_rows_256=256", "cuda_mm_mxfp8_prefill:min_groups_256=1",
+                    "cuda_mm_mxfp8_prefill:min_rows_128=512", "cuda_mm_mxfp8_prefill:planar_min_rows=512"];
         let base_cases = [
             (1u64, 512u64, true, bf), (1, 96, false, Compute::Exact), (1, 256, false, Compute::Exact),
             (4, 512, true, bf), (7, 1024, true, bf), (12, 1024, true, bf), (29, 256, false, bf),
-            (64, 512, true, bf), (64, 512, false, bf), (75, 256, true, bf),
-            (140, 512, true, bf), (140, 256, false, bf), (140, 768, true, bf),
+            (24, 2048, true, bf), (48, 2048, true, bf), (64, 2048, true, bf), (64, 512, true, bf),
+            (64, 512, false, bf), (75, 256, true, bf), (140, 512, true, bf), (140, 256, false, bf), (140, 768, true, bf),
         ];
         let prep_cases = [(128, true, &[][..]), (195, true, &[]), (195, false, &[]), (256, true, &b256[..])];
         let sk_cases = [(6, 4096, "4", 2), (6, 4096, "8", 2), (12, 4096, "4", 1), (12, 4096, "8", 1), (6, 1536, "2", 1), (6, 1024, "4", 1)];
         for fname in ["mxfp8", "mxfp8p"] {
             let form = named(fname).unwrap();
             for (rows, k, bf16, comp) in base_cases {
-                if (k as usize).is_multiple_of(form.align()) {
-                    check(form, [8, 128, rows, k], bf16, comp, &[], 1, None);
-                }
+                if (k as usize).is_multiple_of(form.align()) { check(form, [8, 128, rows, k], bf16, comp, &[], 1, None); }
             }
             if plat.mxfp8_tile().is_none() { continue; }
-            for (r, is_bf, kvs) in prep_cases {
-                check(form, [2, 128, r, 256], is_bf, bf, kvs, 1, Some(256));
-            }
+            for (r, is_bf, kvs) in prep_cases { check(form, [2, 128, r, 256], is_bf, bf, kvs, 1, Some(256)); }
             for (rows, k, ks, reps) in sk_cases {
-                let kstr = format!("cuda_stacked_mx8:tc16_splits={ks}");
-                check(form, [2, 64, rows, k], true, bf, &[&kstr], reps, None);
+                check(form, [2, 64, rows, k], true, bf, &[&format!("cuda_stacked_mx8:tc16_splits={ks}")], reps, None);
+            }
+            for rows in [24u64, 48] {
+                for kvs in [&[][..], &["cuda_stacked_mx8:tc16_splits=1"][..]] { check(form, [2, 64, rows, 4096], true, bf, kvs, 2, None); }
             }
         }
     });
