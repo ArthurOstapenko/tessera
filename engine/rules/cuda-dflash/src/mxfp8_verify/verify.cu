@@ -36,26 +36,37 @@ TESSERA_FN uint4 mv_safe_evict4(const u8* w, u64 ptr_off, u64 w_total, u64 pol) 
     return (ptr_off + 16ull <= w_total) ? mv_ld_evict4(w + ptr_off, pol) : mv_safe_tail4(w, ptr_off, w_total);
 }
 #endif
+template <u32 M_PAD, bool ONE_CH, bool SEPARATE = (ONE_CH || (MV_ONE_HALF != 0))>
+struct alignas(16) MvSmem {
+    union {
+#if MV_PLANAR
+        u32 sw[2][16][132];
+#elif MV_K512
+        u32 sw[2][16][140];
+#elif MV_K256
+        u32 sw[2][16][136];
+#elif MV_SHORT_K
+        struct {
+            u32 sw[16][156];
+            u8 w_ph[16];
+        } s;
+#else
+        struct {
+            u32 sw[2][16][140];
+            u8 w_ph[2][16];
+        } k;
+#endif
+        float red[4][M_PAD][17];
+    };
+};
 template <u32 M_PAD, bool ONE_CH>
-union alignas(16) MvSmem {
+struct alignas(16) MvSmem<M_PAD, ONE_CH, true> {
 #if MV_ONE_HALF
     u32 sw[16][68];
 #elif MV_PLANAR
-    u32 sw[ONE_CH ? 1 : 2][16][132];
-#elif MV_K512
-    u32 sw[ONE_CH ? 1 : 2][16][140];
-#elif MV_K256
-    u32 sw[2][16][136];
-#elif MV_SHORT_K
-    struct {
-        u32 sw[16][156];
-        u8 w_ph[16];
-    } s;
+    u32 sw[1][16][132];
 #else
-    struct {
-        u32 sw[2][16][140];
-        u8 w_ph[2][16];
-    } k;
+    u32 sw[1][16][140];
 #endif
     float red[4][M_PAD][17];
 };
@@ -625,7 +636,7 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #endif
     }
 #endif
-    prim::block_sync();
+    if constexpr (!(ONE_CH || (MV_ONE_HALF != 0))) prim::block_sync();
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 tr = (ti << 3u) + (t << 1u);
@@ -672,7 +683,7 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                        float* __restrict__ part, u32* __restrict__ cnt,
                        u32 m, u32 n, u32 k, u32 mode, u32 ks) {
     constexpr u32 M_PAD = NT * 8u;
-    constexpr bool ONE_CH = (MV_K512 != 0) && (MV_ONE_CHUNK != 0) && SPLIT;
+    constexpr bool ONE_CH = (MV_K512 != 0) && (MV_ONE_CHUNK != 0);
     __shared__ MvSmem<M_PAD, ONE_CH> sm; __shared__ u32 is_last;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 nb_tiles = (n + MV_BN - 1u) >> 4u, ob = SPLIT ? (blockIdx.x % nb_tiles) : blockIdx.x;

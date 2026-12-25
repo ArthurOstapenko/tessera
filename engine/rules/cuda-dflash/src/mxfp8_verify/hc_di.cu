@@ -111,7 +111,7 @@ TESSERA_FN void mv_hc_di_run(const mma::x_t* __restrict__ x, const u8* __restric
                              u32* __restrict__ cnt, u32 m, u32 n_dn, u32 n_inj, u32 k,
                              float s1_dn, float s1_inj, float s2_inj, u32 ks) {
     constexpr u32 M_PAD = NT * 8u;
-    constexpr bool ONE_CH = (MV_K512 != 0) && (MV_ONE_CHUNK != 0) && SPLIT;
+    constexpr bool ONE_CH = (MV_K512 != 0) && (MV_ONE_CHUNK != 0);
     u32 nb_dn = (n_dn + MV_BN - 1u) >> 4u, nb_inj = (n_inj + MV_BN - 1u) >> 4u;
     u32 nb_all = nb_dn + nb_inj;
     u32 ob = SPLIT ? (blockIdx.x % nb_all) : blockIdx.x;

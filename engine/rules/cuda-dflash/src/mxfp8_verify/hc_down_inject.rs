@@ -35,7 +35,7 @@ tessera_device::device_module!(
     emits_at = hc_di_emits_at,
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, smem_bytes(self.k, self.ks, self.form.name() == "mxfp8p"), THREADS)
+        ..needs(Backend::Cuda, smem_bytes(self.m, self.k, self.ks, self.form.name() == "mxfp8p"), THREADS)
     },
     order = Order::PerConfig,
     source = hc_di_src(self),

@@ -328,6 +328,7 @@ TESSERA_FN void ds_warp_arg(float& bv, u32& bi) {
 }
 
 #if DS_GUMBEL_K > 0u
+#if !defined(TESSERA_CUDA) || DS_GUMBEL_K != 32u
 TESSERA_FN u32 ds_warp_sum_u32(u32 v) {
 #pragma unroll
     for (u32 off = DS_LANES >> 1u; off > 0u; off >>= 1u) {
@@ -335,6 +336,7 @@ TESSERA_FN u32 ds_warp_sum_u32(u32 v) {
     }
     return v;
 }
+#endif
 
 TESSERA_FN double ds_shfl_f64(double v, u32 off) {
 #if defined(TESSERA_CUDA)
@@ -472,6 +474,48 @@ TESSERA_FN void ds_warp_gumbel(double& bg, u32& bi, bool& bf) {
     }
 }
 
+#if defined(TESSERA_CUDA) && DS_GUMBEL_K == 32u
+TESSERA_FN u32 ds_gumbel_w32(const float* src, const u32* cands, u32 k, u32 vocab, u32 lane, u32 seed_lo,
+                             u32 seed_hi, u64 pos_step, float temp, u32 top_k, float top_p, float min_p_ln) {
+    const u32 raw_id = (lane < k) ? cands[lane] : 0xffffffffu;
+    const float raw_v = (lane < k && raw_id < vocab) ? src[lane] : DS_NEG_INF;
+    float max_v = DS_NEG_INF; u32 fallback_id = 0xffffffffu;
+    ds_better<true>(max_v, fallback_id, raw_v, raw_id); ds_warp_arg<true>(max_v, fallback_id);
+    max_v = __shfl_sync(0xffffffffu, max_v, 0); fallback_id = __shfl_sync(0xffffffffu, fallback_id, 0);
+    if (!isfinite(max_v) || fallback_id == 0xffffffffu) return (k > 0u) ? cands[0] : 0u;
+    const bool pass = (lane < k) && (raw_id < vocab) && isfinite(raw_v) && (raw_v >= ds_s_floor(max_v, temp, min_p_ln));
+    float val = pass ? raw_v : DS_NEG_INF; u32 cid = pass ? raw_id : 0xffffffffu;
+    const u32 kept = u32(__popc(__ballot_sync(0xffffffffu, pass)));
+    if (kept <= 1u) return fallback_id;
+    u32 lim = kept, n_scan = k;
+    if ((top_k > 0u && kept > top_k) || (top_p < 1.0f)) {
+#pragma unroll
+        for (u32 sz = 2u; sz <= 32u; sz <<= 1u)
+#pragma unroll
+            for (u32 st = sz >> 1u; st > 0u; st >>= 1u) {
+                const float ov = __shfl_xor_sync(0xffffffffu, val, int(st)); const u32 oi = __shfl_xor_sync(0xffffffffu, cid, int(st));
+                if ((((lane & sz) == 0u) == ((lane & st) == 0u)) ? ds_s_before(ov, oi, val, cid) : ds_s_before(val, cid, ov, oi)) { val = ov; cid = oi; }
+            }
+        if (top_k > 0u && kept > top_k) lim = top_k;
+        if (top_p < 1.0f && lim > 1u) {
+            u64 acc = (lane < lim) ? ds_s_fix(ds_s_weight(val, max_v, temp), ds_fixed_scale(kept)) : 0ull;
+#pragma unroll
+            for (u32 off = 1u; off < 32u; off <<= 1u) {
+                const u64 o = u64(__shfl_up_sync(0xffffffffu, u32(acc), off)) | (u64(__shfl_up_sync(0xffffffffu, u32(acc >> 32u), off)) << 32u); if (lane >= off) acc += o;
+            }
+            const u64 tot = u64(__shfl_sync(0xffffffffu, u32(acc), 31)) | (u64(__shfl_sync(0xffffffffu, u32(acc >> 32u), 31)) << 32u);
+            const double nd = ceil(double(top_p) * double(tot)); const u32 msk = __ballot_sync(0xffffffffu, (lane < lim) && (acc >= (nd > 0.0 ? u64(nd) : 0ull)));
+            lim = (msk != 0u) ? u32(__ffs(int(msk))) : lim;
+        }
+        n_scan = lim;
+    }
+    double best_g = -1e308; u32 best_cid = fallback_id; bool found = false;
+    const u64 q = (lane < n_scan && cid != 0xffffffffu) ? ds_s_fix(ds_s_weight(val, max_v, temp), ds_fixed_scale(lim)) : 0ull;
+    if (q != 0ull) { best_g = log(double(q)) + ds_philox_gumbel(seed_lo, seed_hi, pos_step, cid); best_cid = cid; found = true; }
+    ds_warp_gumbel(best_g, best_cid, found);
+    return found ? best_cid : fallback_id;
+}
+#else
 TESSERA_FN u32 ds_gumbel_pick(
     float* smem_g_val,
     u32* smem_g_id,
@@ -661,6 +705,7 @@ TESSERA_FN u32 ds_gumbel_pick(
     return picked;
 }
 #endif
+#endif
 
 } // namespace
 
@@ -781,18 +826,22 @@ extern "C" __global__ DS_WALK_BOUNDS void DS_SYM(shortlist_walk)(
 #if DS_GUMBEL_K > 0u
         else {
             ds_barrier();
+#if defined(TESSERA_CUDA) && DS_GUMBEL_K == 32u
+            const u32 picked = (warp == 0u) ? ds_gumbel_w32(smem_g_val, cands + row_base, k, vocab, lane, g_seed_lo, g_seed_hi, g_pos0 + u64(s), g_temp, g_top_k, g_top_p, g_min_p_ln) : 0u;
+#else
             const u32 picked = ds_gumbel_pick(
                 smem_g_val, smem_g_id, smem_buf, smem_v, smem_i,
                 smem_g_val, cands + row_base, k, vocab, tid, warp, lane,
                 g_seed_lo, g_seed_hi, g_pos0 + u64(s),
                 g_temp, g_top_k, g_top_p, g_min_p_ln);
+#endif
             if (tid == 0u) {
                 out_ids[u64(p) * steps + s] = picked;
                 smem_prev = picked;
             }
         }
 #endif
-        ds_barrier();
+        if (s + 1u < steps) ds_barrier();
     }
 }
 
