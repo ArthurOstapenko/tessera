@@ -396,7 +396,10 @@ fn parse_refs(
         let arr = v
             .as_array()
             .ok_or_else(|| bad("`references` must be a list of objects", "references"))?;
-        for item in arr {
+        let mut frames = 0;
+        // Qwen3-TTS reads only the first reference.
+        let one = usize::from(refs.is_empty());
+        for item in arr.iter().take(if q3 { one } else { arr.len() }) {
             let obj = item
                 .as_object()
                 .ok_or_else(|| bad("each reference must be an object", "references"))?;
@@ -419,10 +422,13 @@ fn parse_refs(
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("reference missing base64 WAV `audio`", "references"))?;
             let (codes, spk) = encode_ref(speech, knobs, audio, "references")?;
-            if speaker_embed.is_none() {
-                speaker_embed = spk;
-            }
+            speaker_embed = speaker_embed.or(spk);
+            frames += codes.len() / codebooks.max(1);
             refs.push(ReferenceItem { text, codes });
+            // Frames past the prompt rows can never be spoken.
+            if info.max_prompt_rows > 0 && frames > info.max_prompt_rows {
+                return Err(bad("`references` exceed the prompt rows", "references"));
+            }
         }
     }
 
