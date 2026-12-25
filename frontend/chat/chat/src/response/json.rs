@@ -269,7 +269,8 @@ pub(super) fn step_relaxed(
                     state.mode = RelaxedMode::Normal;
                     continue;
                 }
-                if let Some((at, len)) = spec.close.find_for(buf, eof) {
+                // Before the end the closing delimiter may still come.
+                if eof && let Some((at, len)) = spec.close.find_for(buf, eof) {
                     emitted.push_str(&json_escape_inner(&buf[..at]));
                     emitted.push('"');
                     buf.drain(..at + len);

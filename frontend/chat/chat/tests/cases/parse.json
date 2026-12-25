@@ -477,6 +477,29 @@
     },
     {
       "kind": "parse",
+      "name": "gemma4_stream_closer_in_string",
+      "parser": {
+        "format": "gemma4"
+      },
+      "chunks": [
+        "<|tool_call>call:edit{code:<|\"|>a",
+        "<tool_call|>",
+        "b<|\"|>}<tool_call|>"
+      ],
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "edit",
+            "arguments": {
+              "code": "a<tool_call|>b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "glm53_arg_key_calls",
       "parser": {
         "format": "glm53"
