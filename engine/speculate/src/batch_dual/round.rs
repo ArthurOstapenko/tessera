@@ -715,7 +715,7 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
     let plan = PromptLpPlan::of(pos0, len, n, seq.request.max_tokens, seq.prompt_lp_sent);
     if plan.pick_n == 0 {
         send_done(Some(Reason::Length), false, &mut seq.sink);
-        H::retire(r, seq, n);
+        H::retire(r, seq, pos0);
         return Ok(0);
     }
     let need_taps = H::need_taps(&seq.request);
@@ -792,7 +792,10 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
         Ok(Some(seq))
     }
     fn retire(r: &mut Round<'a, D>, seq: Prefill<D::Pre>, end: usize) {
-        D::free(r, seq.slot, seq.request.tokens, end);
+        // Only rows before `end` hold this prompt's KV.
+        let mut tokens = seq.request.tokens;
+        tokens.truncate(end);
+        D::free(r, seq.slot, tokens, end);
     }
     fn feed(
         r: &mut Round<'a, D>,

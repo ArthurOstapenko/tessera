@@ -680,6 +680,30 @@ fn dflash_prompt_lp_matches() {
     assert_eq!(matched, [true; 3]);
 }
 
+/// Reuse keeps only the prompt rows that scoring computed.
+#[test]
+fn dflash_keeps_computed_rows() {
+    let toy = Toy::new(toy_pair(2, 512, None), 512, (181, 191));
+    let prompt: Vec<u32> = (0..65).map(|i| (i * 5 % 13) + 1).collect();
+    let score = Request {
+        tokens: prompt.clone(),
+        max_tokens: 0,
+        prompt_logprobs: Some(1),
+        ..Request::default()
+    };
+    let longer: Vec<u32> = prompt.iter().copied().chain([3, 4, 5]).collect();
+    let kept = toy.with_batch(toy.target(), Some(64), |batch| {
+        batch.reuse();
+        run_all(batch, vec![score]);
+        kept_steps(batch, req(&longer, 1)).0
+    });
+    assert!(
+        (1..=64).contains(&kept.0),
+        "kept {} rows, 64 were computed",
+        kept.0
+    );
+}
+
 #[test]
 fn cold_timing_guard() {
     use tessera_speculate_core::spec_len::{StepTiming, is_single_timing_tag};
