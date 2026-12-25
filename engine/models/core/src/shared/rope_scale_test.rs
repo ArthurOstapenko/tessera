@@ -1,4 +1,4 @@
-use super::rope_scale::{Base, Params, scale};
+use super::rope_scale::{Base, Params, scale, scaling_params};
 
 /// Picked pairs of each table, from the HF formulas.
 #[test]
@@ -75,4 +75,18 @@ fn matches_hf_tables() {
         max_positions: None,
     };
     assert!(scale(&unknown, &base).is_err());
+}
+
+/// `rope_parameters` counts only when it names a kind.
+#[test]
+fn scaling_params_order() {
+    let named = Params {
+        rope_type: Some("linear".into()),
+        ..Params::default()
+    };
+    let bare = Params::default();
+    assert!(scaling_params(None, Some(&bare)).is_none());
+    let pick = |a, b| scaling_params(a, b).map(|(key, _)| key);
+    assert_eq!(pick(None, Some(&named)), Some("rope_parameters"));
+    assert_eq!(pick(Some(&bare), Some(&named)), Some("rope_scaling"));
 }

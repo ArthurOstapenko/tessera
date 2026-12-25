@@ -17,7 +17,7 @@ use tessera_engine::hf::ROPE_THETA;
 use tessera_engine::mla::{
     Config, Index, LoopConfig, Moe, RopeScale, RotatedMoe, program, stepper, stepper_host_embed,
 };
-use tessera_engine::rope_scale::{Base, Params, scale, yarn_mscale};
+use tessera_engine::rope_scale::{Base, Params, scale, scaling_params, yarn_mscale};
 use tessera_engine::{Linear, PleConfig, Site, Stack, Steps};
 
 const GLM53_HIDDEN: u64 = 6144;
@@ -244,10 +244,9 @@ impl Hf {
     /// The scaled rotation, if any. Unknown kinds fail.
     fn rope_scale(&self, theta: f32) -> Result<Option<RopeScale>, serde_json::Error> {
         let err = |e: String| serde::de::Error::custom(format_args!("config.json: {e}"));
-        let p = match (&self.rope_scaling, &self.rope_parameters) {
-            (Some(p), _) => p,
-            (None, Some(p)) if p.rope_type.is_some() || p.kind.is_some() => p,
-            _ => return Ok(None),
+        let picked = scaling_params(self.rope_scaling.as_ref(), self.rope_parameters.as_ref());
+        let Some((_, p)) = picked else {
+            return Ok(None);
         };
         if p.name().map_err(err)? == "default" {
             return Ok(None);
