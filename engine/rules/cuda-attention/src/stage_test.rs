@@ -57,6 +57,7 @@ pub(super) fn paged_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> 
     )
     .unwrap();
     t.knobs = dev.knobs.clone();
+    t.compute = dev.compute;
     t
 }
 

@@ -7,13 +7,14 @@ use tessera_graph::{DType, Dim, Graph, Op, TensorType};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Device, Pins, Shape, lower};
+use tessera_lower::{Compute, Device, Pins, Shape, lower};
 use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_testkit::graphs;
-fn dev(arch: &str, bw: f64, pin: &str, rule: &str, spec: &str) -> Device {
+fn dev_with(arch: &str, bw: f64, pin: &str, rule: &str, spec: &str, compute: Compute) -> Device {
     let mut d = Device::default()
         .on(cuda_plat(arch, 48, bw, 99 * 1024))
-        .pinned(Pins::all(named(pin).unwrap()));
+        .pinned(Pins::all(named(pin).unwrap()))
+        .with_compute(compute);
     if !rule.is_empty() {
         d = d.favoring(rule);
     }
@@ -21,6 +22,9 @@ fn dev(arch: &str, bw: f64, pin: &str, rule: &str, spec: &str) -> Device {
         d.knobs.parse(part).unwrap();
     }
     d
+}
+fn dev(arch: &str, bw: f64, pin: &str, rule: &str, spec: &str) -> Device {
+    dev_with(arch, bw, pin, rule, spec, Compute::Exact)
 }
 /// 1-row matmul carrying a bounded plan `Rows` dimension.
 fn gemv_rows(k: u64, n: u64) -> Graph {
@@ -38,11 +42,36 @@ fn gemv_rows(k: u64, n: u64) -> Graph {
 }
 struct Case<'a>(&'a Graph, &'a str, &'a str, &'a str);
 impl Case<'_> {
-    fn info(&self, sz: &[(DimName, u64)], arch: &str, sp: &str) -> (Option<u64>, Shape, String) {
-        let p = lower(self.0, 0, sz, &dev(arch, 273e9, self.1, self.2, sp)).unwrap();
+    fn info_c(
+        &self,
+        sz: &[(DimName, u64)],
+        arch: &str,
+        sp: &str,
+        c: Compute,
+    ) -> (Option<u64>, Shape, String) {
+        let p = lower(self.0, 0, sz, &dev_with(arch, 273e9, self.1, self.2, sp, c)).unwrap();
         let s = p.steps.iter().find(|s| s.kernel.name() == self.3).unwrap();
         let meta = fixed_meta(s).1.to_owned();
         (s.kernel.load_key(), s.launches()[0].shape, meta)
+    }
+    fn info(&self, sz: &[(DimName, u64)], arch: &str, sp: &str) -> (Option<u64>, Shape, String) {
+        self.info_c(sz, arch, sp, Compute::Exact)
+    }
+    fn check_c(
+        &self,
+        h: &[(DimName, u64)],
+        m: &[(DimName, u64)],
+        cs: [&str; 2],
+        sp: &str,
+        sub: &str,
+        c: Compute,
+    ) -> Shape {
+        let (b, t) = (self.info_c(h, cs[0], "", c), self.info_c(h, cs[0], sp, c));
+        assert_ne!(b.0, t.0);
+        assert!(sub.is_empty() || t.2.contains(sub));
+        assert_eq!(self.info_c(h, cs[1], "", c), self.info_c(h, cs[1], sp, c));
+        assert_eq!(self.info_c(m, cs[0], "", c), self.info_c(m, cs[0], sp, c));
+        t.1
     }
     fn check(
         &self,
@@ -52,12 +81,7 @@ impl Case<'_> {
         sp: &str,
         sub: &str,
     ) -> Shape {
-        let (b, t) = (self.info(h, cs[0], ""), self.info(h, cs[0], sp));
-        assert_ne!(b.0, t.0);
-        assert!(sub.is_empty() || t.2.contains(sub));
-        assert_eq!(self.info(h, cs[1], ""), self.info(h, cs[1], sp));
-        assert_eq!(self.info(m, cs[0], ""), self.info(m, cs[0], sp));
-        t.1
+        self.check_c(h, m, cs, sp, sub, Compute::Exact)
     }
 }
 #[test]
@@ -98,12 +122,33 @@ fn mm_multi_mx8_scope() {
     let (r6, r8, r16, cs) = ([(Rows, 6)], [(Rows, 8)], [(Rows, 16)], ["sm_120", "sm_121"]);
     let sp = "fast_mm_mxfp8:min_blocks=2,rows=6..6,chip=sm_120";
     wm.check(&r6, &r8, cs, sp, "#define MM_MX_R8_SK_BLK 2");
-    let w8a16 = |chip, sp| wm.info(&r8, chip, sp).2.contains("MM_MX_W8A16");
-    assert!(w8a16("sm_121", "") && !w8a16("sm_120", ""));
+    let w8a16 = |chip, sp, c| wm.info_c(&r8, chip, sp, c).2.contains("MM_MX_W8A16");
+    assert!(w8a16("sm_121", "", Compute::Bf16) && !w8a16("sm_120", "", Compute::Bf16));
     let sp = "fast_mm_mxfp8:w8a16_rows=16,rows=8..8,chip=sm_120";
-    wm.check(&r8, &r16, cs, sp, "#define MM_MX_W8A16 1");
+    wm.check_c(&r8, &r16, cs, sp, "#define MM_MX_W8A16 1", Compute::Bf16);
     let off = "fast_mm_mxfp8:w8a16_rows=0,rows=8..8,chip=sm_121";
-    assert!(!w8a16("sm_121", off));
+    assert!(!w8a16("sm_121", off, Compute::Bf16));
+    // Exact f32 x keeps W8A16 on sm_120 small tiles.
+    assert!(w8a16("sm_120", "", Compute::Exact) && w8a16("sm_121", off, Compute::Exact));
+    let sg = graphs::linear(&[Dim::bounded(Rows, 64)], 256, 160);
+    let sg_sk = graphs::linear(&[Dim::bounded(Rows, 64)], 2048, 3072);
+    for (gr, rule, kn, r) in [
+        (&sg, "fast_mm", "fast_mm_mxfp8", 4),
+        (&sg, "fast_mm", "fast_mm_mxfp8", 12),
+        (&sg_sk, "fast_mm_mxfp8_wide", "fast_mm_mxfp8_sk", 8),
+    ] {
+        let c = Case(gr, "mxfp8", rule, kn);
+        assert!(
+            c.info_c(&[(Rows, r)], "sm_120", "", Compute::Exact)
+                .2
+                .contains("MM_MX_W8A16")
+        );
+        assert!(
+            !c.info_c(&[(Rows, r)], "sm_120", "", Compute::Bf16)
+                .2
+                .contains("MM_MX_W8A16")
+        );
+    }
     // Plan Rows wins over local m in mx8.
     let g = graphs::linear(&[Dim::bounded(Seqs, 4), Dim::bounded(Rows, 128)], 512, 1024);
     let mx = "fast_mm_mxfp8_mx8:prep_min_blocks=2,rows=32..32,chip=sm_120a";

@@ -32,8 +32,8 @@ use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
-    Tree,
+    Arg, ByBackend, Compute, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step,
+    T, Term, Tree,
 };
 
 pub const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
@@ -596,6 +596,10 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let (kv_form, vf) = (tree.node(k).form, tree.node(v).form.name());
     let kv = kv_form.name();
     require!(vf == kv, "key form {kv} and value form {vf} differ");
+    require!(
+        kv != "f32" || tree.compute_at(attend_t) == Compute::Bf16,
+        "f32 kv rounds to 16-bit under exact compute"
+    );
     let tune = tune::AttendTune::at(tree, kind, rows);
     let fp8_q = tune.fp8_q();
     let (i4_32_e, i4_16_e) = match (kind, kv) {

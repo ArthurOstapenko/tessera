@@ -28,6 +28,7 @@ pub(crate) struct MmSite {
     pub(super) form: &'static dyn Stored,
     /// Convert f32 input to BF16 once before an MXINT8 tile.
     pub(super) x_pairs: bool,
+    pub(super) exact_f32_x: bool,
     pub(super) sliced_exact: bool,
 }
 
@@ -50,7 +51,8 @@ impl MmSite {
     pub(super) fn rebind(&mut self, tree: &Tree, kind: MmKind, ks: usize) {
         let target = crate::plan_target(tree, self.m);
         (self.kind, self.ks) = (kind, ks);
-        self.w8a16 = kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, self.m);
+        self.w8a16 =
+            kind.is_mx_small() && (self.exact_f32_x || tune::mx_w8a16(&tree.knobs, target, self.m));
         self.min_blocks = kind.min_blocks(&tree.knobs, target);
         self.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
         self.evict = kind.evict(&tree.knobs, target);

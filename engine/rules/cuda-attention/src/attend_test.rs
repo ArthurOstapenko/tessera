@@ -27,7 +27,9 @@ fn f32_ty(s: &[tessera_graph::DimName]) -> TensorType {
 }
 
 pub(super) fn kept_dev(f: &'static dyn Load) -> Device {
-    Device::default().pinned(Pins::default().kept(f))
+    let mut d = Device::default().pinned(Pins::default().kept(f));
+    d.compute = [Compute::Exact, Compute::Bf16][usize::from(f.name() == "f32")];
+    d
 }
 
 fn with_knob(mut dev: Device, spec: &str) -> Device {
@@ -189,6 +191,10 @@ pub(super) fn gqa_step(draft: &Draft) -> tessera_lower::Step {
 
 fn check_ring(g: &Graph, mla: bool, want: &'static str) {
     let (mut offers, rows) = (Vec::new(), if mla { 4 } else { 16 });
+    let ex = ring_tree(g, &kept_dev(F32_FORM).with_compute(Compute::Exact), rows);
+    let err = |f: Check| f(&ex, ex.outputs[0].0).unwrap().unwrap_err();
+    assert!(err(if mla { check_mla } else { check_gqa }).contains("exact"));
+    assert!(!mla || err(check_mla64).contains("exact"));
     for kv_form in [FP8_FORM, BF16_FORM, F32_FORM] {
         let tree = ring_tree(g, &kept_dev(kv_form), rows);
         let (_, layout, ring) = tree.kept_layout(0).unwrap();

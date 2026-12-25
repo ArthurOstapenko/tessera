@@ -364,7 +364,11 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
     if (!r64_dbuf && tier != 3) || first.m < mx_tune.multi_min_rows() {
         return None;
     }
-    let w8a16 = tier < 3 && super::tune::mx_w8a16(&tree.knobs, target, first.m);
+    let exact_f32_x = !first.x_bf16
+        && group
+            .iter()
+            .any(|&(t, _, _)| tree.compute_at(t) == Compute::Exact);
+    let w8a16 = tier < 3 && (exact_f32_x || super::tune::mx_w8a16(&tree.knobs, target, first.m));
     let sliced_exact = tree.compute_at(at) == Compute::Exact
         && group.iter().any(|&(t, w, _)| tree.node(t).args[1] != w);
     if sliced_exact

@@ -91,6 +91,7 @@ fn mx8_planar_site(tree: &Tree, mat: T) -> Option<MmSite> {
         w8a16: false,
         form,
         x_pairs: false,
+        exact_f32_x: false,
         sliced_exact: tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact,
     })
 }

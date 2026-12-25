@@ -730,7 +730,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
     if !kind.takes_x(x_bf16 || x_f16, tree.compute_at(mat)) {
         return Some(Err(format!("{kind:?} rounds f32 x under exact compute")));
     }
-    let sliced_exact = tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact;
+    let exact = tree.compute_at(mat) == Compute::Exact;
+    let exact_f32_x = exact && !x_bf16 && !x_f16;
+    let sliced_exact = tree.node(mat).args[1] != w && exact;
     Some(Ok(MmSite {
         x,
         w,
@@ -747,7 +749,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         x_bf16,
         x_f16,
         x_mx8,
-        w8a16: kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, m),
+        w8a16: kind.is_mx_small() && (exact_f32_x || tune::mx_w8a16(&tree.knobs, target, m)),
         form,
         x_pairs: matches!(
             kind,
@@ -755,6 +757,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         ) && !x_bf16
             && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
             && Mxfp8Tune::at(&tree.knobs, target).mxint8_bf16_x() == 1,
+        exact_f32_x,
         sliced_exact,
     }))
 }
