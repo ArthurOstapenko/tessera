@@ -249,6 +249,19 @@ impl Batch<'_> {
         BatchKnobs::at(&self.engine.device.knobs, target).prompt_lp_mib()
     }
 
+    /// Advances dropped sampling picks when `spec:exact_sampled` is off.
+    pub(super) fn tick_dropped(&mut self, owners: &[(usize, bool)]) {
+        let mut exact = None;
+        for &(at, keep) in owners {
+            if !keep
+                && !self.active[at].request.sampling.greedy()
+                && !*exact.get_or_insert_with(|| self.engine.exact_sampled())
+            {
+                self.active[at].sampler.unit();
+            }
+        }
+    }
+
     /// `pages` grown by `kv:grow_percent`, doubled by default.
     pub(super) fn grow_percent(&self) -> usize {
         let target = self.engine.target(self.decoding());
@@ -454,23 +467,6 @@ impl Batch<'_> {
         }
     }
 
-    /// Whether `rows` can skip trailing sliding-window layers via `Wants::EARLY`.
-    pub(super) fn can_yoco_early(&self, rows: &[Row], owners: &[(usize, bool)]) -> bool {
-        let tail = self.engine.yoco_tail();
-        if tail == 0 || self.engine.bounded_plan().is_some() {
-            return false;
-        }
-        owners.iter().all(|&(at, _)| {
-            let seq = &self.active[at];
-            let n = rows.iter().filter(|r| r.slot == seq.slot).count();
-            let end = seq.fed + n;
-            let hits = |bs: &[usize]| bs.iter().any(|&b| b >= end && b < end + tail);
-            seq.pending().saturating_sub(n) >= tail
-                && !hits(&seq.marks)
-                && !hits(&self.coalesce_cuts[seq.slot as usize])
-        })
-    }
-
     /// Saves a recurrent checkpoint for `active[idx]` at its current `fed`.
     pub(super) fn save_seq_snap(&mut self, idx: usize) -> Result<(), Error> {
         if !self.exact_reuse() {
@@ -516,6 +512,7 @@ impl Batch<'_> {
         (written, visual): (usize, Option<&tessera_engine_hooks::VisualPrompt>),
     ) {
         self.coalesce_cuts[slot as usize].clear();
+        let floor = std::mem::take(&mut self.slot_floor[slot as usize]);
         self.engine.set_slot_visual(slot, None);
         self.engine.reset_slot(slot);
         let exact = self.exact_reuse();
@@ -524,7 +521,7 @@ impl Batch<'_> {
         if matched.is_none() {
             history.truncate(text_end);
         }
-        if exact && history.len() < written {
+        if (exact && history.len() < written) || (!exact && floor > 0) {
             history.clear();
             snaps.clear();
         }
@@ -563,6 +560,7 @@ impl Batch<'_> {
             }
             if exact {
                 kept.finish_exact_key(slot, key, snaps, (0, written));
+                kept.set_exact_floor(slot, floor);
             } else {
                 kept.finish_key(slot, key);
             }

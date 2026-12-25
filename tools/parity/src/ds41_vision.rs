@@ -255,18 +255,42 @@ pub fn check() {
     }
 }
 
-/// Checks DS4.1 YOCO tail bound and bit-for-bit prefill truncation parity.
-pub fn check_yoco() {
-    use tessera_engine::ds41::{Config, Moe, stepper};
-    use tessera_engine::testing::{collect_ids, open_engine, req, row};
-    use tessera_engine::{Batch, Fair, Recipe, Row};
-    use tessera_lower::{Wants, lower_upto, yoco_tail};
+/// Checks DS4.1 YOCO bounds and early-prefill lowering.
+pub fn check_yoco_bounds() {
+    use tessera_engine::ds41::{Config, Moe, dspark, stepper};
+    use tessera_graph::Parts;
+    use tessera_graph_passes::{MoeShard, shard_with};
+    use tessera_lower::{Wants, lower_upto, yoco_tail, yoco_tap_back};
     use tessera_run_device::testing::host;
-    use tessera_testkit::weights;
     use tessera_trace::DimName::{Context, Rows, Seqs};
 
-    let rel = stepper::<Moe>(&Config::ds41_flash(1, 4096));
-    assert_eq!(yoco_tail(&rel, 0), 20 * 127 + 1);
+    let rel_cfg = Config::ds41_flash(1, 4096);
+    let rel = stepper::<Moe>(&rel_cfg);
+    assert_eq!(
+        (yoco_tail(&rel, 0), yoco_tap_back(&rel, 0)),
+        (20 * 127 + 1, 0)
+    );
+    let mut rel_tap_cfg = rel_cfg.clone();
+    rel_tap_cfg.stack.taps = dspark::Config::ds41_flash(1, 4096).target_layers;
+    let rel_tap = stepper::<Moe>(&rel_tap_cfg);
+    assert_eq!(
+        (yoco_tail(&rel_tap, 0), yoco_tap_back(&rel_tap, 0)),
+        (20 * 127 + 1, 19 * 127)
+    );
+    let sh_tap = shard_with(
+        &rel_tap,
+        &Parts::even(4),
+        &|_, _, _, _| true,
+        MoeShard::Tp,
+        0,
+    )
+    .unwrap()
+    .graph;
+    assert_eq!(
+        (yoco_tail(&sh_tap, 0), yoco_tap_back(&sh_tap, 0)),
+        (20 * 127 + 1, 19 * 127)
+    );
+
     let dev = Device::guess(&host());
     let sz = [(Seqs, 1), (Context, 4096), (Rows, 64)];
     let full = lower_upto(&rel, 0, Wants::NONE, &sz, &[], &dev).unwrap();
@@ -277,13 +301,42 @@ pub fn check_yoco() {
         early.steps.len(),
         full.steps.len()
     );
+}
+
+/// Small DS4.1 target and DSpark YOCO fixture.
+fn yoco_fixture(
+    max_context: u64,
+) -> (
+    tessera_engine::ds41::dspark::Config,
+    Graph,
+    Graph,
+    Vec<Tensor>,
+    Vec<tessera_lower::Weight>,
+) {
+    use tessera_engine::ds41::{Config, Moe, dspark, stepper};
+    use tessera_engine::testing::float_weights;
+    use tessera_lower::{yoco_tail, yoco_tap_back};
+    use tessera_testkit::weights;
 
     let mut cfg = Config::ds41_small();
-    cfg.stack.max_context = 32;
+    cfg.stack.max_context = max_context;
+    let dcfg = dspark::Config::small(&cfg);
+    cfg.stack.taps = dcfg.target_layers.clone();
     let g = stepper::<Moe>(&cfg);
-    assert_eq!(yoco_tail(&g, 0), 7);
+    let dg = dspark::stepper::<Moe>(&dcfg);
+    assert_eq!((yoco_tail(&g, 0), yoco_tap_back(&g, 0)), (7, 3));
     let ws = weights(&g, &mut Noise(4107));
-    let prompt: Vec<u32> = (0..14u32).map(|i| (i * 7 + 3) % 64).collect();
+    let dw = float_weights(&dg, 4109);
+    (dcfg, g, dg, ws, dw)
+}
+
+/// Checks DS4.1 YOCO early-prefill and `Batch` prefix-reuse parity.
+pub fn check_yoco() {
+    use tessera_engine::testing::{collect_ids, kept_k, open_engine, req, row};
+    use tessera_engine::{Batch, Cancel, Event, Fair, Recipe, Request, Row};
+
+    let (_, g, _, ws, _) = yoco_fixture(48);
+    let prompt: Vec<u32> = (0..20u32).map(|i| (i * 7 + 3) % 64).collect();
     let rows_all: Vec<Row> = prompt
         .iter()
         .enumerate()
@@ -291,13 +344,13 @@ pub fn check_yoco() {
         .collect();
 
     for settings in runs() {
-        let mut e_full = open_engine(&g, &ws, 32, &Recipe::default(), &settings);
-        let mut e_yoco = open_engine(&g, &ws, 32, &Recipe::default(), &settings);
-        assert_eq!(e_yoco.yoco_tail(), 7);
+        let mut e_full = open_engine(&g, &ws, 48, &Recipe::default(), &settings);
+        let mut e_yoco = open_engine(&g, &ws, 48, &Recipe::default(), &settings);
+        assert_eq!((e_yoco.yoco_tail(), e_yoco.yoco_tap_back()), (7, 3));
         e_full.fill(&rows_all[..7]).unwrap();
-        let (want_logits, _) = e_full.last_logits(&rows_all[7..]).unwrap();
+        let (want_logits, _) = e_full.last_logits(&rows_all[7..14]).unwrap();
         e_yoco.fill_early(&rows_all[..7]).unwrap();
-        let (got_logits, _) = e_yoco.last_logits(&rows_all[7..]).unwrap();
+        let (got_logits, _) = e_yoco.last_logits(&rows_all[7..14]).unwrap();
         let diff = max_abs_diff(&got_logits, &want_logits);
         assert_eq!(diff, 0.0, "yoco diff={diff} on {:?}", settings.backend);
 
@@ -314,17 +367,282 @@ pub fn check_yoco() {
             assert_eq!(max_abs_diff(&gl, &wl), 0.0, "decode step {step}");
         }
 
-        let mut e_ref = open_engine(&g, &ws, 32, &Recipe::default(), &settings);
-        let mut e_bat = open_engine(&g, &ws, 32, &Recipe::default(), &settings);
-        let run_batch = |eng: &mut tessera_engine::Engine, budget: usize| {
-            let mut b = Batch::new(eng, Box::new(Fair));
-            b.budget(budget);
+        let run_one = |b: &mut Batch<'_>, r: Request| {
             let (tx, rx) = std::sync::mpsc::channel();
-            b.submit(req(&prompt, 4), Box::new(move |e| tx.send(e).is_ok()));
+            b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            while b.step().unwrap() {}
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let mut ref_ids = |p: &[u32], m: usize| {
+            let mut b = Batch::new(&mut e_full, Box::new(Fair));
+            b.budget(48);
+            collect_ids(&run_one(&mut b, req(p, m)))
+        };
+
+        let want = ref_ids(&prompt, 6);
+        let mut bat = Batch::new(&mut e_yoco, Box::new(Fair));
+        bat.reuse();
+        bat.budget(4);
+
+        // Cancelled YOCO prefill (`len=4 < floor=10`) is not adopted.
+        let cancel = Cancel::default();
+        let mut c_req = req(&prompt, 6);
+        c_req.cancel = Some(cancel.clone());
+        bat.submit(c_req, Box::new(|_| true));
+        assert!(bat.step().unwrap());
+        cancel.set();
+        while bat.step().unwrap() {}
+        let evs = run_one(&mut bat, req(&prompt, 6));
+        assert_eq!(kept_k(&evs), None);
+        assert_eq!(collect_ids(&evs), want);
+
+        // Completed YOCO prefill adopts cleanly on continuation.
+        let mut cont = prompt.clone();
+        cont.extend_from_slice(&want);
+        cont.push(11);
+        let want_cont = ref_ids(&cont, 4);
+        let evs_c = run_one(&mut bat, req(&cont, 4));
+        assert!(kept_k(&evs_c).is_some_and(|k| k >= 20));
+        assert_eq!(collect_ids(&evs_c), want_cont);
+
+        // Mid-tail chunks (`end=8 < floor=10`) never save poisoned snapshots.
+        let mut div = prompt[..8].to_vec();
+        div.extend_from_slice(&[55, 42, 19, 7, 3, 29]);
+        let want_div = ref_ids(&div, 4);
+        assert_eq!(collect_ids(&run_one(&mut bat, req(&div, 4))), want_div);
+
+        // `prompt_logprobs` matches single-chunk reference bit-for-bit.
+        let mut lp_of = |budget: usize| {
+            let mut b = Batch::new(&mut e_full, Box::new(Fair));
+            b.budget(budget);
+            let mut r = req(&prompt[..14], 1);
+            r.prompt_logprobs = Some(3);
+            run_one(&mut b, r)
+                .into_iter()
+                .flat_map(|ev| match ev {
+                    Event::PromptLogprobs(v) => v,
+                    _ => Vec::new(),
+                })
+                .map(|lp| lp.logprob)
+                .collect::<Vec<_>>()
+        };
+        let lp_tol = if settings.backend.name() == "cpu" {
+            0.0
+        } else {
+            1e-3
+        };
+        let lp4 = lp_of(4);
+        let lp48 = lp_of(48);
+        assert!(max_abs_diff(&lp4, &lp48) <= lp_tol);
+    }
+}
+
+/// Checks DSpark `BatchDFlash` and `Solo` YOCO parity.
+pub fn check_yoco_dspark() {
+    use tessera_engine::testing::{collect_ids, kept_k, open_engine, req};
+    use tessera_engine::{Batch, BatchDFlash, Cancel, Drafter, Fair, Recipe, Request, Speculate};
+
+    let (dcfg, g, dg, ws, dw) = yoco_fixture(48);
+    let prompt: Vec<u32> = (0..20u32).map(|i| (i * 7 + 3) % 64).collect();
+
+    for settings in runs() {
+        let mut e_ref = open_engine(&g, &ws, 48, &Recipe::default(), &settings);
+        let mut e_bat = open_engine(&g, &ws, 48, &Recipe::default(), &settings);
+        let mut ref_ids = |p: &[u32], m: usize| {
+            let mut b = Batch::new(&mut e_ref, Box::new(Fair));
+            b.budget(48);
+            let (tx, rx) = std::sync::mpsc::channel();
+            b.submit(req(p, m), Box::new(move |e| tx.send(e).is_ok()));
             while b.step().unwrap() {}
             collect_ids(&rx.try_iter().collect::<Vec<_>>())
         };
-        assert_eq!(run_batch(&mut e_bat, 4), run_batch(&mut e_ref, 32));
+        let want = ref_ids(&prompt, 6);
+        let mut cont = prompt.clone();
+        cont.extend_from_slice(&want);
+        cont.push(11);
+        let want_cont = ref_ids(&cont, 4);
+        let mut div = prompt[..8].to_vec();
+        div.extend_from_slice(&[55, 42, 19, 7, 3, 29]);
+        let want_div = ref_ids(&div, 4);
+
+        let open_d = || {
+            let mut d = Drafter::open(
+                dg.clone(),
+                48,
+                dcfg.block_size as usize,
+                dcfg.noise_token,
+                &Recipe::default(),
+                &settings,
+            )
+            .unwrap();
+            d.load(&dw).unwrap();
+            d
+        };
+        let run_bd = |b: &mut BatchDFlash<'_>, r: Request| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            while b.step().unwrap() {}
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let mut dr_ref = open_d();
+        assert_eq!(dr_ref.sliding_window(), Some(7));
+        {
+            let mut b_ref = BatchDFlash::new(&mut e_ref, &mut dr_ref)
+                .unwrap()
+                .with_prefill_chunk(48);
+            assert_eq!(collect_ids(&run_bd(&mut b_ref, req(&prompt, 6))), want);
+        }
+        let ref_launches = dr_ref.launches();
+        let mut dr_y = open_d();
+        {
+            let mut b_y = BatchDFlash::new(&mut e_bat, &mut dr_y)
+                .unwrap()
+                .with_prefill_chunk(4);
+            assert!(b_y.reuse());
+            let cancel = Cancel::default();
+            let mut c_req = req(&prompt, 6);
+            c_req.cancel = Some(cancel.clone());
+            b_y.submit(c_req, Box::new(|_| true));
+            assert!(b_y.step().unwrap());
+            cancel.set();
+            while b_y.step().unwrap() {}
+            let evs = run_bd(&mut b_y, req(&prompt, 6));
+            assert_eq!(kept_k(&evs), None);
+            assert_eq!(collect_ids(&evs), want);
+        }
+        // Chunked prefill splits tap ingest `[13..16)` + `[16..20)`.
+        assert_eq!(dr_y.launches(), ref_launches + 1);
+        assert_eq!(dr_y.tap_stats(), dr_ref.tap_stats());
+        {
+            let mut b_reuse = BatchDFlash::new(&mut e_bat, &mut dr_y)
+                .unwrap()
+                .with_prefill_chunk(4);
+            assert!(b_reuse.reuse());
+            assert_eq!(collect_ids(&run_bd(&mut b_reuse, req(&prompt, 6))), want);
+            let evs_c = run_bd(&mut b_reuse, req(&cont, 4));
+            assert!(kept_k(&evs_c).is_some_and(|k| k >= 20));
+            assert_eq!(collect_ids(&evs_c), want_cont);
+            assert_eq!(collect_ids(&run_bd(&mut b_reuse, req(&div, 4))), want_div);
+        }
+
+        // Solo `Speculate` matches single-chunk draft stats and reuse safety.
+        let run_solo = |sp: &mut Speculate<'_>, r: Request| {
+            let mut evs = Vec::new();
+            let st = sp.generate(r, &mut |e| {
+                evs.push(e);
+                true
+            });
+            (evs, st.unwrap())
+        };
+        let mut sp_ref = Speculate::new(&mut e_ref, &mut dr_ref)
+            .unwrap()
+            .with_prefill_chunk(48);
+        let (ref_ev, ref_st) = run_solo(&mut sp_ref, req(&prompt, 6));
+        assert_eq!(collect_ids(&ref_ev), want);
+
+        let mut sp = Speculate::new(&mut e_bat, &mut dr_y)
+            .unwrap()
+            .with_prefill_chunk(4);
+        assert!(sp.reuse());
+        let (y_ev, y_st) = run_solo(&mut sp, req(&prompt, 6));
+        assert_eq!(collect_ids(&y_ev), want);
+        assert_eq!(
+            (y_st.drafted, y_st.accepted),
+            (ref_st.drafted, ref_st.accepted)
+        );
+        let (c_ev, _) = run_solo(&mut sp, req(&cont, 4));
+        assert!(kept_k(&c_ev).is_some_and(|k| k >= 20));
+        assert_eq!(collect_ids(&c_ev), want_cont);
+        let (d_ev, _) = run_solo(&mut sp, req(&div, 4));
+        assert_eq!(collect_ids(&d_ev), want_div);
+    }
+}
+
+/// Checks `BatchDFlash` preserves `yoco_floor` after warm adoption against stride rewind.
+pub fn check_yoco_adopt_floor() {
+    use tessera_engine::testing::{collect_ids, kept_k, open_engine, req};
+    use tessera_engine::{Batch, BatchDFlash, Drafter, Event, Fair, Recipe, Request};
+    use tessera_run_device::testing::runs;
+
+    let (dcfg, g, dg, ws, dw) = yoco_fixture(192);
+    let lps = |evs: &[Event]| -> Vec<f32> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Event::Logprob(l) => Some(l.logprob),
+                _ => None,
+            })
+            .collect()
+    };
+
+    for settings in runs() {
+        let tol = if settings.backend.name() == "cpu" {
+            1e-4
+        } else {
+            1e-3
+        };
+        let mut e_ref = open_engine(&g, &ws, 192, &Recipe::default(), &settings);
+        let mut te = open_engine(&g, &ws, 192, &Recipe::default(), &settings);
+        let mut dr = Drafter::open(
+            dg.clone(),
+            192,
+            dcfg.block_size as usize,
+            dcfg.noise_token,
+            &Recipe::default(),
+            &settings,
+        )
+        .unwrap();
+        dr.load(&dw).unwrap();
+        let mut fresh = |r: Request| {
+            let mut b = Batch::new(&mut e_ref, Box::new(Fair));
+            b.budget(64);
+            let (tx, rx) = std::sync::mpsc::channel();
+            b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            while b.step().unwrap() {}
+            rx.try_iter().collect::<Vec<_>>()
+        };
+
+        // Early chunks [0..128), floor 138 > EXACT_TAIL_SPLIT=64.
+        for (seed, cut) in [(5u32, 80usize), (9u32, 112usize)] {
+            let a: Vec<u32> = (0..148u32)
+                .map(|i| (i * i * seed + i * 7 + 3) % 64)
+                .collect();
+            let mut d = a[..cut].to_vec();
+            d.extend_from_slice(&[55, 42]);
+            let mk = || {
+                let mut q = req(&d, 4);
+                q.logprobs = Some(1);
+                q
+            };
+            let want = fresh(mk());
+            for warm in [false, true] {
+                let mut b = BatchDFlash::new(&mut te, &mut dr)
+                    .unwrap()
+                    .with_prefill_chunk(64);
+                assert!(b.reuse());
+                let mut run = |r: Request| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+                    while b.step().unwrap() {}
+                    rx.try_iter().collect::<Vec<_>>()
+                };
+                let out = collect_ids(&run(req(&a, 2)));
+                if warm {
+                    let mut c = a.clone();
+                    c.extend_from_slice(&out);
+                    c.push(11);
+                    assert!(kept_k(&run(req(&c, 2))).is_some());
+                }
+                let ev = run(mk());
+                assert_eq!(kept_k(&ev), None, "seed={seed} cut={cut} warm={warm}");
+                assert_eq!(
+                    collect_ids(&ev),
+                    collect_ids(&want),
+                    "seed={seed} cut={cut} warm={warm}"
+                );
+                let err = max_abs_diff(&lps(&ev), &lps(&want));
+                assert!(err <= tol, "seed={seed} cut={cut} warm={warm} err={err}");
+            }
+        }
     }
 }
 

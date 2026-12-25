@@ -465,6 +465,22 @@ impl SoloDraft for DFlashCtx<'_> {
         !self.draft_off && pos + len > drop && prompt_len.saturating_sub(drop) + block <= d_ctx
     }
 
+    fn yoco_tail(&self, target: &dyn Hooks, prompt_len: usize, need_taps: bool) -> usize {
+        let tail = target.yoco_tail();
+        if tail == 0 || target.bounded_chunk_cap(0).is_some() {
+            return 0;
+        }
+        if !need_taps || self.draft_off {
+            return tail;
+        }
+        let [block, _, _, d_ctx, drop, _] = self.dims;
+        let keep = prompt_len.saturating_sub(drop);
+        if keep + block > d_ctx {
+            return tail;
+        }
+        tail.max(keep.saturating_add(target.yoco_tap_back()))
+    }
+
     fn split_spec(
         &self,
         st: &DFlashSuffix,

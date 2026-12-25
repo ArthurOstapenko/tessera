@@ -16,7 +16,7 @@ use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
 pub(crate) use own::{kept_flags, sliding_ring_window};
 pub use own::{sliding_ring, sliding_ring_slack};
-pub use pin::yoco_tail;
+pub use pin::{yoco_tail, yoco_tap_back};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tessera_codegen::kept::Layout;

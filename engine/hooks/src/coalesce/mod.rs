@@ -582,6 +582,7 @@ impl Kept {
         self.evict(dst);
         self.free.remove(dst_idx);
         self.bind(dst, forked, skip);
+        self.carry[dst as usize] = self.carry[src as usize].min(skip);
         Some(ExactAdopt::new((dst, src), skip, snap, Vec::new()))
     }
 

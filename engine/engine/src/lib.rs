@@ -229,6 +229,8 @@ pub struct Engine {
     ring_slack: usize,
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
     yoco_tail: usize,
+    /// Full-depth lead rows before `Role::Taps` after `Wants::EARLY`.
+    yoco_tap_back: usize,
     /// Pending verify awaiting commit, if any.
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
@@ -390,6 +392,7 @@ impl Engine {
         let ring_chunk = schedule::ring_chunk(&graph, &device.knobs);
         let ring_slack = tessera_lower::sliding_ring_slack_with(&graph, &device.knobs);
         let yoco_tail = tessera_lower::yoco_tail(&graph, full);
+        let yoco_tap_back = tessera_lower::yoco_tap_back(&graph, full);
         let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
         let zigzag_ratio = ranks::zigzag_pool_ratio(&graph);
         let stateful = recurrent || ring_chunk > 0;
@@ -461,6 +464,7 @@ impl Engine {
             prefill_chunk: None,
             ring_slack,
             yoco_tail,
+            yoco_tap_back,
             verified: None,
             head_pref: HashMap::new(),
             kept_plan: None,
@@ -489,6 +493,11 @@ impl Engine {
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
     pub fn yoco_tail(&self) -> usize {
         self.yoco_tail
+    }
+
+    /// Full-depth lead rows before `Role::Taps` after `Wants::EARLY`.
+    pub fn yoco_tap_back(&self) -> usize {
+        self.yoco_tap_back
     }
 
     /// Whether causal block-zigzag row reordering is allowed.

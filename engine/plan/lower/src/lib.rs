@@ -51,7 +51,9 @@ pub use tessera_steps::{
 };
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};
-pub use tree::{RING_CHUNK, T, Term, Tree, Wants, sliding_ring, sliding_ring_slack, yoco_tail};
+pub use tree::{
+    RING_CHUNK, T, Term, Tree, Wants, sliding_ring, sliding_ring_slack, yoco_tail, yoco_tap_back,
+};
 
 /// Pins: registered storage forms for a lowered graph.
 pub mod form {

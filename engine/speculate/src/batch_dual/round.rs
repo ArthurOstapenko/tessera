@@ -167,6 +167,10 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
     fn tail_split(_r: &Round<'a, Self>) -> usize {
         0
     }
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    fn yoco_tail(_r: &Round<'a, Self>, _s: &Prefill<Self::Pre>) -> usize {
+        0
+    }
     /// Grows KV pages for `rows`.
     fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()>;
     /// Runs the target. Gives `None` after a plain fill.
@@ -353,22 +357,25 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Runs one packed prefill chunk and starts finished prompts.
     pub fn prefill_round(&mut self) -> Result<usize, Error> {
         let tail = D::tail_split(self);
-        let yoco = self.core.target.yoco_tail();
         let period = self.core.target.state_period();
-        let yoco_pad = if yoco > 0 && period > 1 {
-            yoco + period - 1
-        } else {
-            yoco
-        };
+        let mut yocos = vec![0usize; self.draft.slots()];
+        for s in &self.prefilling {
+            let y = D::yoco_tail(self, s);
+            yocos[s.slot as usize] = if y > 0 && period > 1 {
+                y + period - 1
+            } else {
+                y
+            };
+        }
         let chunk = self.core.prefill_cap(!self.active.is_empty());
-        let split_cfg = (chunk, yoco_pad, tail);
         let target = &*self.core.target;
         let kv_page = (target.stateful() && target.has_kv_store())
             .then(|| target.lanes().map(|l| l.page))
             .flatten()
             .unwrap_or(0);
-        let split_for = |n: usize, start_pos: usize, pos: usize| {
-            let base = yoco_tail_split(n, start_pos, pos, split_cfg);
+        let split_for = |slot: u32, n: usize, start_pos: usize, pos: usize| {
+            let cfg = (chunk, yocos[slot as usize], tail);
+            let base = yoco_tail_split(n, start_pos, pos, cfg);
             if kv_page > 0 && n > kv_page {
                 let last_page = (n.saturating_sub(1) / kv_page) * kv_page;
                 let aligned = n - last_page;
@@ -382,7 +389,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             &mut self.prefilling,
             chunk,
             |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
-            |s| split_for(s.request.tokens.len(), s.start_pos, s.pos),
+            |s| split_for(s.slot, s.request.tokens.len(), s.start_pos, s.pos),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
         );
@@ -404,7 +411,10 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             self.core.target,
             (&packed, !self.prefilling.is_empty()),
             chunk,
-            |s, next_pos| yoco_tail_split(s.request.tokens.len(), s.start_pos, next_pos, split_cfg),
+            |s, next_pos| {
+                let cfg = (chunk, yocos[s.slot as usize], tail);
+                yoco_tail_split(s.request.tokens.len(), s.start_pos, next_pos, cfg)
+            },
             |s| (s.slot, &s.request.tokens),
         );
         let launched = D::launch(self, &rows, &packed);

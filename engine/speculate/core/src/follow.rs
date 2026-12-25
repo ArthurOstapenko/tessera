@@ -399,10 +399,7 @@ impl SoloKept {
             * tokens.len().saturating_sub(1);
         let adopt = self.kept.admit_any(tokens, limit, (self.exact, 0));
         let adopt = adopt.ok_or(Error::RowPlace)?;
-        (self.skip, self.peak) = (adopt.skip, 0);
-        if adopt.skip == 0 {
-            self.floor = 0;
-        }
+        (self.skip, self.peak, self.floor) = (adopt.skip, 0, 0);
         self.fed.clear();
         let adopted = self.snaps.adopt(target, 0, adopt, &tokens[..self.skip]);
         if adopted.is_err() {
@@ -411,13 +408,21 @@ impl SoloKept {
         adopted.map(|_| self.skip)
     }
 
+    /// Exact tail split offset when stateful reuse is active.
+    pub fn exact_split(&self) -> usize {
+        usize::from(self.exact) * EXACT_TAIL_SPLIT
+    }
+
     /// Stateful split offset for `n` prompt rows.
     pub fn split(&self, n: usize) -> usize {
-        prompt_tail_split(n, self.skip, usize::from(self.exact) * EXACT_TAIL_SPLIT)
+        prompt_tail_split(n, self.skip, self.exact_split())
     }
 
     /// Checkpoints slot zero after `end` of `n` prompt rows.
     pub fn save(&mut self, target: &mut dyn Hooks, end: usize, n: usize) -> Result<(), Error> {
+        if end < self.floor {
+            return Ok(());
+        }
         self.snaps.save(self.exact, target, 0, (end, n))
     }
 
@@ -435,6 +440,7 @@ impl SoloKept {
     /// Keeps the fed rows, or none after a failed answer.
     pub fn retire(&mut self, target: &mut dyn Hooks, ok: bool) {
         let mut history = std::mem::take(&mut self.fed);
+        let floor = std::mem::take(&mut self.floor);
         history.truncate(usize::from(ok) * history.len());
         let cut = target.slot_visual_cut(0, history.len());
         let snaps = self.snaps.take(0);
@@ -442,8 +448,11 @@ impl SoloKept {
             history.truncate(usize::from(cut >= history.len()) * cut);
             let key = match_key(&history, None).expect("text key");
             self.kept.finish_exact_key(0, key, snaps, (0, self.peak));
-            self.kept.set_exact_floor(0, self.floor);
+            self.kept.set_exact_floor(0, floor);
         } else {
+            if floor > 0 {
+                history.clear();
+            }
             history.truncate(cut);
             self.kept.finish(0, history);
         }

@@ -737,11 +737,9 @@ pub(super) fn early_keeps(g: &Graph, full: &[bool]) -> Vec<usize> {
         .collect()
 }
 
-/// Full-depth tail tokens required before `Wants::EARLY` is exact.
-pub fn yoco_tail(g: &Graph, entry: usize) -> usize {
-    let Some(e) = g.entries.get(entry) else {
-        return 0;
-    };
+/// Full and early-keep dependency masks for `entry`.
+fn yoco_masks(g: &Graph, entry: usize) -> Option<(Vec<bool>, Vec<bool>)> {
+    let e = g.entries.get(entry)?;
     let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
     let full = if all.is_empty() {
         entry_owned(g, entry)
@@ -749,22 +747,53 @@ pub fn yoco_tail(g: &Graph, entry: usize) -> usize {
         super::needed(g, &all)
     };
     let roots = early_keeps(g, &full);
-    if roots.is_empty() {
-        return 0;
-    }
-    let early = super::needed(g, &roots);
-    let (mut tail, mut omitted) = (0usize, false);
+    (!roots.is_empty()).then(|| (full, super::needed(g, &roots)))
+}
+
+/// Sum of omitted sliding-ring lead tokens inside `scope`.
+fn yoco_ring_span(g: &Graph, scope: &[bool], early: &[bool]) -> Option<(usize, bool)> {
+    let (mut span, mut omitted) = (0usize, false);
     for i in 0..g.nodes.len() {
-        if !full[i] || early[i] || !g.nodes[i].op.keeps() {
+        if !scope[i] || early[i] || !g.nodes[i].op.keeps() {
             continue;
         }
-        let Some(w) = ring_append_window(g, &g.nodes[i].op) else {
-            return 0;
-        };
-        tail = tail.saturating_add(w.saturating_sub(1));
+        let w = ring_append_window(g, &g.nodes[i].op)?;
+        span = span.saturating_add(w.saturating_sub(1));
         omitted = true;
     }
-    if omitted { tail.saturating_add(1) } else { 0 }
+    Some((span, omitted))
+}
+
+/// Full-depth tail tokens required before `Wants::EARLY` is exact.
+pub fn yoco_tail(g: &Graph, entry: usize) -> usize {
+    let Some((full, early)) = yoco_masks(g, entry) else {
+        return 0;
+    };
+    match yoco_ring_span(g, &full, &early) {
+        Some((span, true)) => span.saturating_add(1),
+        _ => 0,
+    }
+}
+
+/// Full-depth lead rows before `Role::Taps` after `Wants::EARLY`.
+pub fn yoco_tap_back(g: &Graph, entry: usize) -> usize {
+    let Some((full, early)) = yoco_masks(g, entry) else {
+        return 0;
+    };
+    if !matches!(yoco_ring_span(g, &full, &early), Some((_, true))) {
+        return 0;
+    }
+    let taps: Vec<usize> = g.entries[entry]
+        .outputs
+        .iter()
+        .filter(|o| o.role == Role::Taps)
+        .map(|o| o.node.0 as usize)
+        .collect();
+    if taps.is_empty() {
+        return 0;
+    }
+    let need = super::needed(g, &taps);
+    yoco_ring_span(g, &need, &early).map_or(0, |(span, _)| span)
 }
 
 /// Whether `t` is a routed MoE `Op::Mix` through view wrappers.

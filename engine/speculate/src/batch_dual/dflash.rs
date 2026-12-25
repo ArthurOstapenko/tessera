@@ -113,11 +113,30 @@ impl<'a> Round<'a, DFlash<'a>> {
         self.draft.tree = TreeConfig::from_knobs(|k, n| self.core.target.knob(k, n));
     }
     fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error> {
+        if end < self.draft.slot_floor[slot as usize] {
+            return Ok(());
+        }
         let res = self
             .draft
             .snaps
             .save(self.exact_reuse(), self.core.target, slot, (end, n));
         sync_adopt(self.core.target, res)
+    }
+    /// Full-depth tail covering both logits and ingested drafter taps.
+    fn yoco_tail_for(&self, s: &Prefill<DFlashPre>) -> usize {
+        let tail = self.core.target.yoco_tail();
+        if tail == 0 || self.core.target.bounded_chunk_cap(s.slot).is_some() {
+            return 0;
+        }
+        if self.core.draft_off || s.request.max_tokens <= 1 {
+            return tail;
+        }
+        let tap_back = self.core.target.yoco_tap_back();
+        if tap_back == 0 {
+            return tail;
+        }
+        let keep = s.request.tokens.len().saturating_sub(s.d.d_base);
+        tail.max(keep.saturating_add(tap_back))
     }
     /// Whether a prompt chunk ending at `end` feeds the drafter.
     fn ingests(&self, s: &Prefill<DFlashPre>, end: usize) -> bool {
@@ -129,12 +148,14 @@ impl<'a> Round<'a, DFlash<'a>> {
     fn free_slot(&mut self, slot: u32, history: Vec<u32>, peak: usize) {
         self.draft.drafter.drop_stage(slot);
         self.draft.drafter.ttt.reset_slot(slot);
+        let floor = std::mem::take(&mut self.draft.slot_floor[slot as usize]);
         let snaps = self.draft.snaps.take(slot);
         let exact = self.exact_reuse().then_some((snaps, 0, peak));
+        let keep = self.reuse && (exact.is_some() || floor == 0);
         self.core
-            .retire(slot, if self.reuse { history } else { Vec::new() }, exact);
+            .retire(slot, if keep { history } else { Vec::new() }, exact);
         if let Some(kept) = self.core.kept.as_mut() {
-            kept.set_exact_floor(slot, self.draft.slot_floor[slot as usize]);
+            kept.set_exact_floor(slot, floor);
         }
     }
     fn trim_suffix_drafts(&mut self) -> bool {
@@ -611,6 +632,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         }
         usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
     }
+    fn yoco_tail(r: &Round<'a, Self>, s: &Prefill<DFlashPre>) -> usize {
+        r.yoco_tail_for(s)
+    }
     fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()> {
         r.ensure_pages(rows)
     }
@@ -628,7 +652,8 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             let early = tail > 0
                 && packed.iter().all(|s| {
                     let end = s.pos0 + s.len;
-                    s.seq.request.tokens.len().saturating_sub(end) >= tail
+                    let need = r.yoco_tail_for(&s.seq);
+                    need > 0 && s.seq.request.tokens.len().saturating_sub(end) >= need
                 });
             if early {
                 for s in packed {
@@ -654,10 +679,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     }
     fn feed(r: &mut Round<'a, Self>, s: &Packed<DFlashPre>, taps: Option<&mut TapsBuf>) -> Res<()> {
         let (n, end, seq) = (s.seq.request.tokens.len(), s.pos0 + s.len, &s.seq);
-        let tail = r.core.target.yoco_tail();
-        if tail == 0 || n.saturating_sub(end) < tail || taps.is_some() {
-            r.save_prefill_snap(seq.slot, end, n)?;
-        }
+        r.save_prefill_snap(seq.slot, end, n)?;
         let Some(raw_taps) = taps.filter(|_| r.ingests(seq, end)) else {
             return Ok(());
         };
@@ -774,6 +796,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     fn drop_slot(r: &mut Round<'a, Self>, slot: u32) {
         r.draft.drafter.drop_stage(slot);
         r.draft.drafter.ttt.reset_slot(slot);
+        r.draft.slot_floor[slot as usize] = 0;
         let _ = r.draft.snaps.take(slot);
         r.core.retire(slot, Vec::new(), None);
     }
@@ -806,11 +829,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             (follower, exact),
         )?;
         let tokens = &request.tokens;
-        r.draft.slot_floor[slot as usize] = if adopt.skip == 0 {
-            0
-        } else {
-            r.draft.slot_floor[adopt.source_slot as usize]
-        };
+        r.draft.slot_floor[slot as usize] = 0;
         let adopt_skip = adopt.skip;
         let adopted = r
             .draft

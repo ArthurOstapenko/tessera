@@ -15,6 +15,14 @@ pub(crate) struct ExactSlot {
     pub(crate) snaps: Vec<(usize, u32)>,
     pub(crate) kept_at: u64,
     pub(crate) floor: usize,
+    pub(crate) yoco_floor: usize,
+}
+
+impl ExactSlot {
+    /// Whether the retained exact tail cleared every skipped YOCO ring.
+    pub(crate) fn clean_tail(&self, drop: usize) -> bool {
+        self.tail.len().saturating_sub(drop) >= self.yoco_floor
+    }
 }
 
 /// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
@@ -27,7 +35,7 @@ pub(crate) fn match_exact(
 ) -> Option<(usize, Option<u32>)> {
     let mut best: Option<(usize, Option<u32>)> = None;
     let len = entry.tail.len().saturating_sub(drop);
-    if len > 0 && len <= limit && prompt.starts_with(&entry.tail) {
+    if len > 0 && len <= limit && entry.clean_tail(drop) && prompt.starts_with(&entry.tail) {
         best = Some((len, None));
     }
     if stride > 0 {
@@ -44,7 +52,8 @@ pub(crate) fn match_exact(
             .saturating_sub(drop)
             .checked_div(stride)
             .map_or(0, |q| q * stride);
-        if p >= crate::EXACT_TAIL_SPLIT && p >= entry.floor && best.is_none_or(|(b, _)| p > b) {
+        let floor = entry.floor.max(entry.yoco_floor);
+        if p >= crate::EXACT_TAIL_SPLIT && p >= floor && best.is_none_or(|(b, _)| p > b) {
             best = Some((p, None));
         }
     }

@@ -382,3 +382,42 @@ pub fn guided_head_cuda() {
         }
     }
 }
+
+/// Checks direct 0-ULP tap parity at the DSpark YOCO boundary.
+pub fn ds41_yoco_dspark_parity() {
+    use tessera_engine::testing::open_engine;
+    use tessera_engine_hooks::Hooks;
+    use tessera_testkit::weights;
+
+    let mut tcfg = ds41::Config::ds41_small();
+    tcfg.stack.max_context = 48;
+    let dcfg = ds41::dspark::Config::small(&tcfg);
+    tcfg.stack.taps = dcfg.target_layers.clone();
+    let tg = ds41::stepper::<ds41::Moe>(&tcfg);
+    let tw = weights(&tg, &mut Noise(4107));
+    let rows_all: Vec<_> = (0..20u32).map(|i| row(0, (i * 7 + 3) % 64, i)).collect();
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let settings = host_settings();
+    let open_t = || open_engine(&tg, &tw, 48, &Recipe::default(), &settings);
+    let read_taps = |e: &mut Engine, rs: &[tessera_engine::Row]| -> Vec<f32> {
+        let w = Hooks::tap_width(e).unwrap();
+        let buf = Hooks::step_taps_only(e, rs).unwrap();
+        buf.into_host(Hooks::runner(e), w).unwrap()[..rs.len() * w].to_vec()
+    };
+    let (mut t_ref, mut t_ok, mut t_bad) = (open_t(), open_t(), open_t());
+    let tap_w = Hooks::tap_width(&t_ref).unwrap();
+    assert_eq!((t_ref.yoco_tail(), t_ref.yoco_tap_back()), (7, 3));
+    t_ref.fill(&rows_all[..10]).unwrap();
+    let ref_t = read_taps(&mut t_ref, &rows_all[10..]);
+    t_ok.fill_early(&rows_all[..10]).unwrap();
+    let ok_t = read_taps(&mut t_ok, &rows_all[10..]);
+    assert_eq!(max_diff(&ok_t[3 * tap_w..], &ref_t[3 * tap_w..]), 0.0);
+    t_bad.fill_early(&rows_all[..13]).unwrap();
+    let bad_t = read_taps(&mut t_bad, &rows_all[13..]);
+    assert!(max_diff(&bad_t[..3 * tap_w], &ref_t[3 * tap_w..6 * tap_w]) > 0.0);
+}

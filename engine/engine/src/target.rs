@@ -762,6 +762,10 @@ impl Hooks for Engine {
         self.yoco_tail
     }
 
+    fn yoco_tap_back(&self) -> usize {
+        self.yoco_tap_back
+    }
+
     fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         if self.yoco_tail == 0 || self.bounded.is_some() {
             return self.fill_local(rows);

@@ -240,6 +240,8 @@ pub struct Kept {
     pub(crate) runs: Vec<Option<RunId>>,
     /// Retained exact-tail runs pinned to their physical slots.
     pub(crate) exact: Vec<Option<ExactSlot>>,
+    /// Carried YOCO floor from an adopted prefix per slot.
+    pub(crate) carry: Vec<usize>,
     /// Max tokens past a prompt boundary before sliding rings wrap.
     pub(crate) ring_slack: usize,
     /// Periodic recurrent reset stride for snapshot-free rewind, or `0`.
@@ -287,6 +289,7 @@ impl Kept {
             page: 0,
             runs: vec![None; slots],
             exact: (0..slots).map(|_| None).collect(),
+            carry: vec![0; slots],
             ring_slack: usize::MAX,
             rewind_stride: 0,
             free: Vec::new(),
@@ -315,10 +318,10 @@ impl Kept {
         self
     }
 
-    /// Raises `slot`'s minimum snapshot-free rewind position to `floor`.
+    /// Raises `slot`'s minimum exact-tail and rewind position to `floor`.
     pub fn set_exact_floor(&mut self, slot: u32, floor: usize) {
         if let Some(e) = self.exact.get_mut(slot as usize).and_then(Option::as_mut) {
-            e.floor = e.floor.max(floor);
+            e.yoco_floor = e.yoco_floor.max(floor);
         }
     }
 
@@ -455,7 +458,7 @@ impl Kept {
                 // Under marks, a free page beats cutting a tail short.
                 let cut = self.holds_evicted && {
                     let tail = self.exact[s].as_ref().expect("matched exact slot");
-                    tail.tail.len().saturating_sub(drop + skip) > skip
+                    tail.clean_tail(drop) && tail.tail.len().saturating_sub(drop + skip) > skip
                 };
                 if cut && self.pool.has_free() {
                     break;
@@ -464,6 +467,7 @@ impl Kept {
                 if let Ok(adopted) = self.pool.adopt(entry.run, skip, worst) {
                     let slot = self.pool.pages(adopted).ok()?[0];
                     self.bind(slot, adopted, skip);
+                    self.carry[slot as usize] = entry.yoco_floor.min(skip);
                     // Marks may keep the cut tail for its owner.
                     if cut {
                         self.evicted = tail_text(entry.tail).map(|t| (slot, t));
@@ -483,11 +487,11 @@ impl Kept {
         let need = self.need(prompt.len());
         while let Some((idx, skip, restored)) = self.best_exact_paged(prompt, limit, drop) {
             let src = self.free[idx];
-            let (src_run, src_len) = {
+            let (src_run, src_len, src_floor) = {
                 let e = self.exact[src as usize]
                     .as_ref()
                     .expect("matched exact slot");
-                (e.run, e.tail.len().saturating_sub(drop))
+                (e.run, e.tail.len().saturating_sub(drop), e.yoco_floor)
             };
             // Sliding rings are slot-addressed and not copied by restore_state.
             if skip > 0
@@ -503,6 +507,7 @@ impl Kept {
                     }
                     self.free.remove(dst_idx);
                     self.bind(dst, forked, skip);
+                    self.carry[dst as usize] = src_floor.min(skip);
                     return Some(ExactAdopt::new((dst, src), skip, restored, Vec::new()));
                 }
             }
@@ -515,6 +520,7 @@ impl Kept {
                     let entry = self.take_tail(src).expect("matched exact slot");
                     self.free.remove(idx);
                     self.bind(src, adopted, skip);
+                    self.carry[src as usize] = entry.yoco_floor.min(skip);
                     return Some(ExactAdopt::new((src, src), skip, restored, entry.snaps));
                 }
                 Err(tessera_kv::Error::NoRoom(_)) => return None,
@@ -596,8 +602,7 @@ impl Kept {
     pub(crate) fn evict(&mut self, slot: u32) {
         if let Some(old) = self.take_tail(slot) {
             let _ = self.pool.release(old.run);
-            self.evicted = self
-                .holds_evicted
+            self.evicted = (self.holds_evicted && old.clean_tail(0))
                 .then(|| tail_text(old.tail).map(|t| (slot, t)))
                 .flatten();
         }
@@ -683,6 +688,7 @@ impl Kept {
     /// Gives `slot` the run `run` and counts the hit.
     pub(crate) fn bind(&mut self, slot: u32, run: RunId, skip: usize) {
         self.runs[slot as usize] = Some(run);
+        self.carry[slot as usize] = 0;
         if let Some(laned) = &mut self.laned {
             laned[slot as usize] = 0;
         }
@@ -921,6 +927,7 @@ impl Kept {
     fn retain_slot(&mut self, slot: u32, rows: usize) -> Option<RunId> {
         let run = self.runs[slot as usize].take()?;
         self.exact[slot as usize] = None;
+        self.carry[slot as usize] = 0;
         if self.laned.is_some() {
             self.free.push(slot);
         }
@@ -962,6 +969,7 @@ impl Kept {
         } else {
             usize::MAX
         };
+        let yoco_floor = std::mem::take(&mut self.carry[slot as usize]);
         if let Some(run) = self.retain_slot(slot, rows) {
             let kept_at = self.next_stamp();
             self.exact[slot as usize] = Some(ExactSlot {
@@ -970,6 +978,7 @@ impl Kept {
                 snaps,
                 kept_at,
                 floor,
+                yoco_floor,
             });
         }
     }

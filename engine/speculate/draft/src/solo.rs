@@ -11,7 +11,7 @@ use tessera_engine_hooks::sample::{
 };
 use tessera_engine_hooks::{
     Error, Event, GumbelKey, Head, Hooks, Reason, Request, TapsBuf, TokenLogprob, pad_cut,
-    prefill_len, split_len,
+    prefill_len, split_len, yoco_tail_split,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
 use tessera_speculate_core::guided_wire::{
@@ -186,6 +186,15 @@ pub trait SoloDraft {
     /// Whether prefill chunk `[pos, pos + len)` needs target taps extracted.
     fn needs_chunk_taps(&self, _pos: usize, _len: usize, _prompt_len: usize) -> bool {
         true
+    }
+
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    fn yoco_tail(&self, target: &dyn Hooks, _prompt_len: usize, need_taps: bool) -> usize {
+        if need_taps || target.bounded_chunk_cap(0).is_some() {
+            0
+        } else {
+            target.yoco_tail()
+        }
     }
 
     /// Takes one prefill chunk and its taps.
@@ -455,23 +464,34 @@ fn run_solo_inner<D: SoloDraft>(
             // Exact sampling keeps the last prompt row in plain's launch.
             let greedy = (guided.is_none() && !sampling) || !spec_req.residual;
             let pad_cut_on = target.knob("batch", "pad_cut").unwrap_or(0) > 0;
+            let start_pos = pos;
+            let raw_tail = target.yoco_tail();
+            let eff_tail = drafter.yoco_tail(target, n, need_taps);
+            let period = target.state_period();
+            let yoco_pad = if eff_tail > 0 && period > 1 {
+                eff_tail + period - 1
+            } else {
+                eff_tail
+            };
+            let exact = drafter.kept().map_or(0, |k| k.exact_split());
             loop {
                 let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
                 let take = prefill_len(n, pos, step, greedy).min(bcap);
-                let len = split_len(n, pos, take, split);
+                let chunk_split =
+                    yoco_tail_split(n, start_pos, pos, (step.min(bcap), yoco_pad, exact));
+                let len = split_len(n, pos, take, chunk_split);
                 let len = if pad_cut_on { pad_cut(len) } else { len };
                 if pos + len == n {
                     break;
                 }
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
-                let tail = target.yoco_tail();
                 let mut early = false;
                 if need_taps && drafter.needs_chunk_taps(pos, len, n) {
                     let taps = target.step_taps_only(&rows)?;
                     let res = drafter.on_chunk(target, pos, &prompt, len, taps);
                     agree_target_prep(target, res)?;
-                } else if tail > 0 && n.saturating_sub(pos + len) >= tail {
+                } else if eff_tail > 0 && n.saturating_sub(pos + len) >= eff_tail {
                     target.fill_early_local(&rows)?;
                     early = true;
                 } else {
@@ -480,7 +500,7 @@ fn run_solo_inner<D: SoloDraft>(
                 pos += len;
                 if let Some(k) = drafter.kept() {
                     if early {
-                        k.raise_floor(pos + tail.saturating_sub(1));
+                        k.raise_floor(pos + raw_tail.saturating_sub(1));
                     } else {
                         k.save(target, pos, n)?;
                     }

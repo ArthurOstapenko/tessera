@@ -178,8 +178,45 @@ impl Batch<'_> {
         self.engine.bounded_frame_rows(rows)
     }
 
+    /// Whether `rows` can skip trailing sliding-window layers via `Wants::EARLY`.
+    pub(super) fn can_yoco_early(&self, rows: &[Row], owners: &[(usize, bool)]) -> bool {
+        let tail = self.engine.yoco_tail();
+        if tail == 0 || self.engine.bounded_plan().is_some() {
+            return false;
+        }
+        owners.iter().all(|&(at, _)| {
+            let seq = &self.active[at];
+            let n = rows.iter().filter(|r| r.slot == seq.slot).count();
+            let end = seq.fed + n;
+            let hits = |bs: &[usize]| bs.iter().any(|&b| b >= end && b < end + tail);
+            seq.pending().saturating_sub(n) >= tail
+                && !hits(&seq.marks)
+                && !hits(&self.coalesce_cuts[seq.slot as usize])
+        })
+    }
+
+    /// Runs `Wants::EARLY` and raises each owner's clean-ring floor.
+    pub(super) fn fill_yoco_early(
+        &mut self,
+        rows: &[Row],
+        owners: &[(usize, bool)],
+    ) -> Result<(), Error> {
+        let tail = self.engine.yoco_tail();
+        for &(at, _) in owners {
+            let seq = &self.active[at];
+            let n = rows.iter().filter(|r| r.slot == seq.slot).count();
+            let f = &mut self.slot_floor[seq.slot as usize];
+            *f = (*f).max(seq.fed + n + tail.saturating_sub(1));
+        }
+        self.engine.fill_early(rows)
+    }
+
     /// Saves the slot snapshot when `snap`, then any due mark.
     pub(super) fn save_points(&mut self, at: usize, snap: bool) -> Result<(), Error> {
+        let seq = &self.active[at];
+        if seq.fed < self.slot_floor[seq.slot as usize] {
+            return Ok(());
+        }
         if snap {
             self.save_seq_snap(at)?;
         }

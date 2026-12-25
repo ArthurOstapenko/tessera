@@ -220,6 +220,7 @@ check_tests! {
     short_mtp_keeps => mtp_reuse::short_mtp_keeps;
     mixed_mtp_keeps => mtp_reuse::mixed_mtp_keeps;
     paged_mismatch_err => mtp_reuse::paged_mismatch_err;
+    ds41_yoco_dspark_parity => guided_head::ds41_yoco_dspark_parity;
 }
 
 #[test]

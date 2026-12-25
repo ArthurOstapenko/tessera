@@ -191,3 +191,55 @@ fn periodic_rewind() {
     off.finish_exact_snaps(o.slot, (1..=72).collect(), vec![], 72);
     assert_eq!(off.admit_exact_snap(&long, 69).unwrap().skip, 0);
 }
+
+#[test]
+fn yoco_exact_floor() {
+    let (p40, p50): (Vec<u32>, Vec<u32>) = ((1..=40).collect(), (1..=50).collect());
+    let mut k = Kept::new(2, 128).with_slack(6);
+    k.hold_evicted();
+    // Stride 0 rejects poisoned tails and skips mark eviction.
+    let a = k.admit_exact_snap(&p40, 39).unwrap();
+    k.finish_exact_snaps(a.slot, p40.clone(), vec![], 40);
+    k.set_exact_floor(a.slot, 45);
+    assert_eq!(k.admit_exact_snap(&p50, 49).unwrap().skip, 0);
+    let c = k.admit_exact_snap(&[9; 20], 19).unwrap();
+    assert_eq!((c.slot, k.take_evicted()), (a.slot, None));
+    // Clean pre-YOCO snapshot and completed tail adopt cleanly.
+    let mut s = Kept::new(2, 128).with_slack(6);
+    let x = s.admit_exact_snap(&p40[..24], 23).unwrap();
+    s.finish_exact_snaps(x.slot, p40[..24].to_vec(), vec![(20, 0)], 24);
+    s.set_exact_floor(x.slot, 29);
+    let hit = s.admit_exact_snap(&p50, 49).unwrap();
+    assert_eq!((hit.slot, hit.skip, hit.restored), (x.slot, 20, Some(0)));
+    s.finish_exact_snaps(hit.slot, p40.clone(), vec![], 40);
+    s.set_exact_floor(hit.slot, 40);
+    assert_eq!(s.admit_exact_snap(&p50, 49).unwrap().skip, 40);
+    // Carried floor survives dense/paged adopt and paged fork.
+    let a: Vec<u32> = (1..=300).collect();
+    let c = [&a[..], &[901, 902]].concat();
+    let br = [&a[..100], &[777]].concat();
+    let fq = [&a[..128], &[801]].concat();
+    for mode in 0u8..3 {
+        let mut k = match mode {
+            0 => Kept::new(2, 512).with_slack(256),
+            1 => Kept::paged(2, 512, 32, 32).with_slack(256),
+            _ => Kept::paged(2, 512, 32, 32),
+        }
+        .with_rewind_stride(4);
+        let (snap, q, want) = if mode == 2 {
+            (Some((128, 4)), &fq[..], 128)
+        } else {
+            (None, &c[..], 300)
+        };
+        let s0 = k.admit_exact_snap(&a, 299).unwrap();
+        assert!(k.grow(s0.slot, 300).is_ok());
+        k.finish_exact_snaps(s0.slot, a.clone(), snap.into_iter().collect(), 300);
+        k.set_exact_floor(s0.slot, 260);
+        let ad = k.admit_exact_snap(q, q.len() - 1).unwrap();
+        assert_eq!((ad.skip, snap.is_some()), (want, ad.slot != s0.slot));
+        assert!(k.grow(ad.slot, q.len()).is_ok());
+        k.finish_exact_snaps(ad.slot, q.to_vec(), vec![], q.len());
+        k.set_exact_floor(ad.slot, 0);
+        assert_eq!(k.admit_exact_snap(&br, br.len() - 1).unwrap().skip, 0);
+    }
+}

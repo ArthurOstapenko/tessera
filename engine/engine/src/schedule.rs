@@ -278,6 +278,8 @@ pub struct Batch<'a> {
     marks: Option<marks::Marks>,
     /// Coalesced prefix cut targets per slot, ascending.
     coalesce_cuts: CoalesceCuts,
+    /// Minimum clean row per slot after `Wants::EARLY`.
+    slot_floor: Vec<usize>,
     /// Live sequences by slot.
     live: Vec<Option<Live>>,
     load: LoadGauge,
@@ -411,6 +413,7 @@ impl<'a> Batch<'a> {
             closed: false,
             marks: None,
             coalesce_cuts: cuts,
+            slot_floor: vec![0; slots],
             live: (0..slots).map(|_| None).collect(),
             load: LoadGauge::default(),
         };
@@ -533,7 +536,11 @@ impl<'a> Batch<'a> {
         for pregrow in [true, false] {
             let mut ls = Vec::new();
             for s in self.active.iter() {
-                if on && s.request.visual.is_none() && s.request.reads.is_empty() {
+                if on
+                    && s.request.visual.is_none()
+                    && s.request.reads.is_empty()
+                    && (st || s.fed >= self.slot_floor[s.slot as usize])
+                {
                     let d = (s.prompt_len, s.fed, s.fed);
                     let l = CoalesceLeader::of(s.slot, &s.request.tokens, d, Some(&s.snaps));
                     ls.push(if s.pending() > 0 { l } else { l.fixed() });
@@ -617,6 +624,7 @@ impl<'a> Batch<'a> {
             seq.start_pos = skip;
             seq.marks = self.plan_marks(&tokens, skip, &seq.request);
             self.coalesce_cuts[ad.slot as usize].clear();
+            self.slot_floor[ad.slot as usize] = 0;
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
             self.active.push(seq);
@@ -626,6 +634,7 @@ impl<'a> Batch<'a> {
         }
         while let Some((idx, ad, limit)) = self.place_coalesced()? {
             self.coalesce_cuts[ad.slot as usize].clear();
+            self.slot_floor[ad.slot as usize] = 0;
             let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
             let text_end = visual_cut(request.visual.as_ref(), limit);
             let skip = self.adopt(&ad, &request.tokens[..limit], text_end)?;
@@ -816,19 +825,6 @@ impl<'a> Batch<'a> {
         ran
     }
 
-    /// Advances dropped sampling picks when `spec:exact_sampled` is off.
-    fn tick_dropped(&mut self, owners: &[(usize, bool)]) {
-        let mut exact = None;
-        for &(at, keep) in owners {
-            if !keep
-                && !self.active[at].request.sampling.greedy()
-                && !*exact.get_or_insert_with(|| self.engine.exact_sampled())
-            {
-                self.active[at].sampler.unit();
-            }
-        }
-    }
-
     /// Runs the device launch for `rows` without mutating sequence positions.
     fn launch_rows(
         &mut self,
@@ -844,7 +840,7 @@ impl<'a> Batch<'a> {
             }
             let early = self.can_yoco_early(rows, owners);
             match early {
-                true => self.engine.fill_early(rows)?,
+                true => self.fill_yoco_early(rows, owners)?,
                 false => self.engine.fill(rows)?,
             }
             self.tick_dropped(owners);

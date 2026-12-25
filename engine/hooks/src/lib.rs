@@ -702,6 +702,10 @@ pub trait Hooks {
     fn yoco_tail(&self) -> usize {
         0
     }
+    /// Full-depth lead rows before `Role::Taps` after `Wants::EARLY`.
+    fn yoco_tap_back(&self) -> usize {
+        0
+    }
     /// Local early-prefix prefill skipping trailing sliding-window layers.
     fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.fill_local(rows)

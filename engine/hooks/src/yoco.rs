@@ -18,6 +18,15 @@ fn prev_row_bucket(x: usize) -> usize {
     if x >= mid { mid } else { p >> 1 }
 }
 
+/// Full-depth bucket cost and launch count of `r` rows.
+fn full_cost(r: usize, chunk: usize) -> (usize, usize) {
+    let full = r / chunk;
+    let rem = r % chunk;
+    let launches = full + usize::from(rem > 0);
+    let tail = if rem > 0 { 2 * row_bucket(rem) } else { 0 };
+    (full * 2 * row_bucket(chunk) + tail, launches)
+}
+
 /// Splits a YOCO prompt before its tail when buckets shrink.
 pub fn yoco_tail_split(
     n: usize,
@@ -29,19 +38,25 @@ pub fn yoco_tail_split(
     let cut = n.saturating_sub(yoco);
     let rem = n.saturating_sub(pos);
     let len = rem.min(chunk);
-    if yoco > 0 && cut > pos && pos + len > cut {
+    if yoco > 0 && chunk > 0 && cut > pos && pos + len > cut {
         let early = cut - pos;
-        let mut best = (2 * row_bucket(len), 0usize);
-        let c_exact = row_bucket(early) + 2 * row_bucket(yoco) + LAUNCH_MARGIN;
-        if c_exact < best.0 {
-            best = (c_exact, yoco);
+        let (base_cost, base_n) = full_cost(rem, chunk);
+        let eval = |e: usize| {
+            let tail = rem - e;
+            let (tc, tn) = full_cost(tail, chunk);
+            let extra = (1 + tn).saturating_sub(base_n);
+            (row_bucket(e) + tc + extra * LAUNCH_MARGIN, tail)
+        };
+        let mut best = (base_cost, 0usize);
+        let exact_c = eval(early);
+        if exact_c.0 < best.0 {
+            best = exact_c;
         }
         let ef = prev_row_bucket(early);
-        if ef > 0 && ef < early && rem - ef <= chunk {
-            let tail = rem - ef;
-            let c_floor = row_bucket(ef) + 2 * row_bucket(tail) + LAUNCH_MARGIN;
-            if c_floor <= best.0 && c_floor < 2 * row_bucket(len) {
-                best = (c_floor, tail);
+        if ef > 0 && ef < early {
+            let floor_c = eval(ef);
+            if floor_c.0 < best.0 {
+                best = floor_c;
             }
         }
         if best.1 > 0 {

@@ -26,6 +26,7 @@ impl Batch<'_> {
             None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
         };
         let ad = placed.ok_or(Error::Live("no free slot"))?;
+        self.slot_floor[ad.slot as usize] = 0;
         self.adopt(&ad, &[], 0)?;
         let live = Live::default();
         let id = LiveId::new(ad.slot, live.epoch());
