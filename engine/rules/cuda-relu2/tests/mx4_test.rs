@@ -751,7 +751,8 @@ fn ds41_mxfp4p_parity() {
         if r >= 24 && plat.mxfp8_tile().is_none() {
             continue;
         }
-        let base = moe_down_graph(256, [ne, 6, hid, 576], lim);
+        let ffn = if hid == 768 { 2304 } else { 576 };
+        let base = moe_down_graph(256, [ne, 6, hid, ffn], lim);
         let g = if add_b {
             with_bias_out(base, hid)
         } else {
@@ -795,7 +796,7 @@ fn ds41_mxfp4p_parity() {
             assert!(has_entry(&plan, dn), "missing {dn} r={r}");
         }
         let cfg = MoeParity {
-            dims: [r, ne as usize, 6, hid as usize, 576],
+            dims: [r, ne as usize, 6, hid as usize, ffn as usize],
             bf16,
             add_b,
             hot,

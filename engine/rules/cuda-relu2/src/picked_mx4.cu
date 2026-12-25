@@ -77,11 +77,7 @@ static __device__ __forceinline__ void pmx4_cp_x8(mma::x_t* dst, const mma::x_t*
 template <bool LDG>
 static __device__ __forceinline__ void pmx4_ld_x8_impl(const mma::x_t* p, float4& a, float4& b) {
 #if defined(X_BF16)
-    uint4 h = LDG ? __ldg(reinterpret_cast<const uint4*>(p)) : *reinterpret_cast<const uint4*>(p);
-    a = make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
-                    __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
-    b = make_float4(__uint_as_float(h.z << 16u), __uint_as_float(h.z & 0xFFFF0000u),
-                    __uint_as_float(h.w << 16u), __uint_as_float(h.w & 0xFFFF0000u));
+    pmx4_unpack_bf16x8(LDG ? __ldg(reinterpret_cast<const uint4*>(p)) : *reinterpret_cast<const uint4*>(p), a, b);
 #else
     a = LDG ? __ldg(reinterpret_cast<const float4*>(p)) : *reinterpret_cast<const float4*>(p);
     b = LDG ? __ldg(reinterpret_cast<const float4*>(p + 4u)) : *reinterpret_cast<const float4*>(p + 4u);
@@ -143,7 +139,6 @@ struct Pmx4GuPrefetch {
     u32 rg, ru;
 #endif
 };
-
 static __device__ __forceinline__ void pmx4_gu_prefetch(
     const u8* wg, const u8* wu, u64 off, u64 w_total, u32 k_blks, u32 lane, Pmx4GuPrefetch& pf) {
 #if defined(PMX4_K32) && PMX4_K32 == 1
@@ -401,6 +396,10 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
             alignas(16) uint4 q[PMX4_WARPS][16][8];
         } tc;
         struct {
+            alignas(16) u16 x_bf16[32][256];
+            alignas(16) uint4 q[2][16][8];
+        } msp;
+        struct {
             alignas(16) u16 x_bf16[2][5120];
             alignas(16) u32 g[PMX4_WARPS][128];
             alignas(16) u32 u[PMX4_WARPS][128];
@@ -432,11 +431,8 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
     }
 #if PMX4_GRP_TC_BF16
     u32 my_rid = (lane < nr) ? __ldg(order + start + lane) : 0u;
-    u32 my_xrow = my_rid / repeat;
-    pmx4_grp_bf16_tc_dispatch(sm.tc.x_bf16, sm.tc.q[warp], sm.s12.x_bf16, sm.s12.g[warp],
-                              sm.s12.u[warp], sm.out_f, my_xrow, my_rid, x, wg, wu, out, n, k, e,
-                              count, stride, offset, col_cta, nr, lim, tid, warp, lane, PMX4_CS_G,
-                              PMX4_CS_U);
+    Pmx4GrpCtx gc{x, wg, wu, out, PMX4_CS_G, PMX4_CS_U, my_rid / repeat, my_rid, n, k, e, count, stride, offset, col_cta, nr, tid, warp, lane, lim};
+    pmx4_grp_bf16_tc_dispatch(sm.tc.x_bf16, sm.tc.q[warp], sm.msp.x_bf16, sm.msp.q, sm.s12.x_bf16, sm.s12.g[warp], sm.s12.u[warp], sm.out_f, gc);
 #else
     if (tid < nr) {
         u32 row = order[start + tid];
@@ -625,11 +621,20 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
         return;
     }
 #if PMX4_DGRP_TC_BF16
-    __shared__ __align__(16) u16 sm_x[8][584];
+#if defined(PMX4_K18) && PMX4_K18 == 1
+    __shared__ union {
+        alignas(16) u16 x8[8][584];
+        alignas(16) u16 x16[16][256];
+        alignas(16) u16 x32[32][128];
+    } sm_x;
     __shared__ __align__(16) uint4 sm_q[8][16 * 18];
     __shared__ __align__(16) u8 sm_s[8][16 * 18];
-    __shared__ u32 sm_tok[8];
-    __shared__ float sm_gw[8];
+#else
+    __shared__ __align__(16) u16 sm_x[32][256];
+    __shared__ __align__(16) uint4 sm_q[8][16][8];
+#endif
+    __shared__ u32 sm_tok[32];
+    __shared__ float sm_gw[32];
 #else
 #if PMX4_DGRP_WIDE
     __shared__ __align__(16) mma::x_t sm_x[4][576];
@@ -663,33 +668,24 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
     u32 start = meta[2u + 3u * tile_idx], nr = meta[3u + 3u * tile_idx];
     const u32* order = meta + 1u + 3u * max_tiles;
 #if PMX4_DGRP_TC_BF16
-    u32 chunks8 = k >> 3u;
     u32 col_w = col_cta + (warp << 4u), k_blks = k >> 5u, row0 = offset + col_w;
-    bool loaded_w = false;
-#pragma unroll 1
-    for (u32 r0 = 0u; r0 < nr; r0 += 8u) {
-        u32 nri = min(8u, nr - r0);
-            if (tid < nri) {
-                u32 p_idx = order[start + r0 + tid];
-                sm_tok[tid] = p_idx / top_k;
-                sm_gw[tid] = pmx4_ld_gate(gates, p_idx, g_bf16);
-            }
-        for (u32 idx = tid; idx < nri * chunks8; idx += PMX4_DGRP_THREADS) {
-            u32 r = idx / chunks8, c8 = (idx - r * chunks8) << 3u;
-            pmx4_cp_x8_bf16(&sm_x[r][c8], x + u64(order[start + r0 + r]) * u64(k) + c8);
-        }
-        prim::block_sync();
-        if (col_w < n) {
-            if (!loaded_w) {
-                pmx4_dgrp_ld_w(sm_q[warp], sm_s[warp], w, k_blks, e, row0, count, stride, 16u, lane,
-                               PMX4_CS_W);
-                loaded_w = true;
-            }
-            pmx4_dgrp_bf16_tc_run(sm_q[warp], sm_s[warp], sm_x, sm_tok, sm_gw, out, n, k_blks,
-                                  col_w, nri, lane);
-        }
-        if (r0 + 8u < nr) prim::block_sync();
+    if (tid < nr) {
+        u32 p_idx = __ldg(order + start + tid);
+        sm_tok[tid] = p_idx / top_k;
+        sm_gw[tid] = pmx4_ld_gate(gates, p_idx, g_bf16);
     }
+    Pmx4DgrpCtx ctx{sm_tok, order, PMX4_CS_W, sm_gw, x, w, out, start, n, k, k_blks, e, row0, count, stride, col_w, nr, tid, lane};
+#if defined(PMX4_K18) && PMX4_K18 == 1
+    if (nr <= 8u) pmx4_dgrp_k18_le8(sm_x.x8, sm_q[warp], sm_s[warp], ctx);
+    else if (nr <= 16u) pmx4_dgrp_k18_tc<2u, 256u, 8u>(sm_x.x16, sm_q[warp], sm_s[warp], ctx);
+    else pmx4_dgrp_k18_tc<4u, 128u, 4u>(sm_x.x32, sm_q[warp], sm_s[warp], ctx);
+#else
+    if (nr == 1u) pmx4_dgrp_k8_simt<1u>(sm_x, sm_q[warp], ctx);
+    else if (nr == 2u) pmx4_dgrp_k8_simt<2u>(sm_x, sm_q[warp], ctx);
+    else if (nr <= 8u) pmx4_dgrp_k8_tc<1u>(sm_x, sm_q[warp], ctx);
+    else if (nr <= 16u) pmx4_dgrp_k8_tc<2u>(sm_x, sm_q[warp], ctx);
+    else pmx4_dgrp_k8_tc<4u>(sm_x, sm_q[warp], ctx);
+#endif
 #else
     if (tid < nr) {
         u32 p_idx = order[start + tid];

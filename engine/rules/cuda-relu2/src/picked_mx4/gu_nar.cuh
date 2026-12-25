@@ -179,12 +179,9 @@ extern "C" __global__ __launch_bounds__(PMX4_NAR_THREADS, PMX4_NAR_BLK) void ds4
     u32 e = raw - first, k_blks = k >> 5u;
     u64 x_base = u64(row / repeat) * u64(k);
 #if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
-    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks), q_exp = u64(stride) * q_rb;
-    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
     u32 wrow = offset + col;
-    u64 col_q = u64(wrow) * q_rb, col_s = u64(wrow) * s_rb;
-    const u8 *qg = wg + exp_off + col_q, *sg = wg + exp_off + q_exp + col_s;
-    const u8 *qu = wu + exp_off + col_q, *su = wu + exp_off + q_exp + col_s;
+    Pmx4PlanarBase bg = pmx4_planar_base(wg, e, wrow, stride, k_blks);
+    Pmx4PlanarBase bu = pmx4_planar_base(wu, e, wrow, stride, k_blks);
     uint4 pq = make_uint4(0u, 0u, 0u, 0u);
     u32 ps = 0u;
     Pmx4CsView csg = pmx4_cs_view(PMX4_CS_G, count, stride, k_blks);
@@ -192,14 +189,14 @@ extern "C" __global__ __launch_bounds__(PMX4_NAR_THREADS, PMX4_NAR_BLK) void ds4
     u32 dg = pmx4_cs_desc(csg, e, wrow, stride), du = pmx4_cs_desc(csu, e, wrow, stride);
     if ((warp << 5u) < k_blks) {
 #if defined(PMX4_K32) && PMX4_K32 == 1
-        pmx4_nar_ld_p<true>(qg, sg, warp << 5u, k_blks, lane, pq, ps, csg, dg, e, wrow, stride);
+        pmx4_nar_ld_p<true>(bg.q, bg.s, warp << 5u, k_blks, lane, pq, ps, csg, dg, e, wrow, stride);
 #else
-        pmx4_nar_ld_p<false>(qg, sg, warp << 5u, k_blks, lane, pq, ps, csg, dg, e, wrow, stride);
+        pmx4_nar_ld_p<false>(bg.q, bg.s, warp << 5u, k_blks, lane, pq, ps, csg, dg, e, wrow, stride);
 #endif
     }
-    float g = pmx4_nar_dot_planar(sm_w[warp], x, x_base, qg, sg, qu, su, k_blks, warp, lane, pq,
-                                  ps, csg, dg, csu, du, e, wrow, stride);
-    float u = pmx4_nar_dot_planar(sm_w[warp], x, x_base, qu, su, nullptr, nullptr, k_blks, warp,
+    float g = pmx4_nar_dot_planar(sm_w[warp], x, x_base, bg.q, bg.s, bu.q, bu.s, k_blks, warp, lane,
+                                  pq, ps, csg, dg, csu, du, e, wrow, stride);
+    float u = pmx4_nar_dot_planar(sm_w[warp], x, x_base, bu.q, bu.s, nullptr, nullptr, k_blks, warp,
                                   lane, pq, ps, csu, du, csu, du, e, wrow, stride);
 #else
     u64 row_bytes = u64(k_blks) * 17ull;
@@ -316,19 +313,18 @@ extern "C" __global__ __launch_bounds__(PMX4_NAR_THREADS, PMX4_NAR_BLK) void ds4
         return;
     }
     u32 k_blks = k >> 5u, b0 = warp << 5u, wrow = offset + col;
-    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks), q_exp = u64(stride) * q_rb;
-    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
-    u64 q_off = exp_off + u64(wrow) * q_rb, s_off = exp_off + q_exp + u64(wrow) * s_rb;
+    Pmx4PlanarBase bg = pmx4_planar_base(wg, e, wrow, stride, k_blks);
+    Pmx4PlanarBase bu = pmx4_planar_base(wu, e, wrow, stride, k_blks);
     Pmx4CsView csg = pmx4_cs_view(PMX4_CS_G, count, stride, k_blks);
     Pmx4CsView csu = pmx4_cs_view(PMX4_CS_U, count, stride, k_blks);
     u32 dg = pmx4_cs_desc(csg, e, wrow, stride), du = pmx4_cs_desc(csu, e, wrow, stride);
-    uint4 pq = pmx4_ld4(wg + q_off + (u64(b0 + lane) << 4u));
-    u32 ps = pmx4_cs_ld32(csg, dg, wg + s_off, e, wrow, stride, b0, k_blks, lane);
+    uint4 pq = pmx4_ld4(bg.q + (u64(b0 + lane) << 4u));
+    u32 ps = pmx4_cs_ld32(csg, dg, bg.s, e, wrow, stride, b0, k_blks, lane);
     *reinterpret_cast<uint4*>(sm_w[warp] + (lane << 2u)) = pq;
     if (lane < 8u) sm_w[warp][128u + lane] = ps;
     __syncwarp();
-    pq = pmx4_ld4(wu + q_off + (u64(b0 + lane) << 4u));
-    ps = pmx4_cs_ld32(csu, du, wu + s_off, e, wrow, stride, b0, k_blks, lane);
+    pq = pmx4_ld4(bu.q + (u64(b0 + lane) << 4u));
+    ps = pmx4_cs_ld32(csu, du, bu.s, e, wrow, stride, b0, k_blks, lane);
     pmx4_grp_nar_rows(sm_w[warp], sm_red, sm_xoff, x, b0, 0u, nr, warp, lane);
     __syncwarp();
     *reinterpret_cast<uint4*>(sm_w[warp] + (lane << 2u)) = pq;
