@@ -264,6 +264,9 @@ fn speech_routes() {
     );
     let del = format!("{p_vc}/narrator");
     assert_eq!(sp(&clone).0, 200);
+    let many = vec![format!(r#"{{"text":"R","audio":"{b64}"}}"#); 8193].join(",");
+    let (st, why) = sp(&format!(r#"{{"input":"Hi","references":[{many}]}}"#));
+    assert!(st == 400 && String::from_utf8_lossy(&why).contains("prompt rows"));
     assert_eq!(go(&m, "DELETE", &del, "").0, 200);
     assert_eq!(go(&m, "DELETE", &del, "").0, 404);
     for (b, want) in [
