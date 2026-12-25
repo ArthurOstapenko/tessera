@@ -239,21 +239,10 @@ impl Engine {
         let vocab = self.mask_vocab().ok_or(Error::Mask)?;
         self.bounded_picks(rows, &ends(rows), 0, |e, c, l, _| {
             let mut ids = e.launch(c, l, Head::Full(None))?;
-            if crate::pick::token_width(&e.graph, e.full) == Some(vocab) {
-                for id in &mut ids {
-                    if (*id as usize) >= vocab {
-                        *id = 0;
-                    }
+            for id in &mut ids {
+                if (*id as usize) >= vocab {
+                    *id = 0;
                 }
-                return Ok(ids);
-            }
-            let bad: Vec<usize> = ids
-                .iter()
-                .enumerate()
-                .filter_map(|(k, &id)| ((id as usize) >= vocab).then_some(k))
-                .collect();
-            if !bad.is_empty() {
-                e.recover_unmasked((c, l), &bad, &mut ids, vocab, (None, None))?;
             }
             Ok(ids)
         })

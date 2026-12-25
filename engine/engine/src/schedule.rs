@@ -901,7 +901,6 @@ impl<'a> Batch<'a> {
             (false, false, Some(allowed)) => {
                 Picked::Ids(self.engine.guided(rows, &allowed, !any_s)?)
             }
-            (false, false, None) if any_s => Picked::Ids(self.engine.last_checked(rows)?),
             (false, false, None) => Picked::Ids(self.engine.last(rows)?),
         };
         if !need_logits {

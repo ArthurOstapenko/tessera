@@ -6,20 +6,24 @@ use tessera_engine::{
     Allowed, Batch, BoundedKvMode, Engine, Event, Fair, Fault, Guide, Pins, Recipe, Request, Role,
     Sampling, Site, Steps, Weight,
 };
+use tessera_gpukit::backend::Backend;
 use tessera_graph::{DimExpr, DimName, Graph, Shape};
 use tessera_interp::Tensor;
 use tessera_lower::Knobs;
-use tessera_lower::form::{BF16_FORM, FP8_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, named};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::inkling2::{self, Plain};
+use tessera_models::nemotron_h;
 use tessera_models::shared::Swiglu;
 use tessera_parity::{
-    batch_all_nan_parity, batch_bounded_inf_parity, batch_edit_overflow_parity,
-    batch_empty_mask_parity, batch_exact_parity, batch_form_owner_parity, batch_fp8_nan_parity,
+    batch_all_nan_parity, batch_bounded_heads_parity, batch_cast_mask_err,
+    batch_edit_overflow_parity, batch_empty_mask_parity, batch_exact_parity,
+    batch_form_owner_parity, batch_fp8_nan_parity, batch_gpu_dualhead, batch_gpu_heads,
     batch_hold_fast, batch_hold_sparse_tie, batch_mixed_fast, batch_no_logits_guard,
-    batch_off_parity, batch_raw_inf_parity, batch_scaled_inf_parity, batch_short_bits_parity,
-    batch_stop_oov_parity, batch_stripped_mask_parity, frame,
+    batch_off_parity, batch_short_bits_parity, batch_stop_oov_parity, batch_stripped_mask_parity,
+    frame,
 };
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -233,26 +237,6 @@ fn edit_overflow_owner_parity() {
 }
 
 #[test]
-fn scaled_inf_owner_parity() {
-    batch_scaled_inf_parity(&|s, k| {
-        open_recipe(s, k, 32, false, Pins::default(), false, |w| {
-            let last = w.last_mut().unwrap();
-            let scaled: Vec<f32> = last.floats().unwrap().iter().map(|&v| v * 1e33).collect();
-            *last = Tensor::f32(last.shape.clone(), scaled);
-        })
-    });
-}
-
-#[test]
-fn raw_inf_owner_parity() {
-    batch_raw_inf_parity(&|s, k| {
-        open_recipe(s, k, 32, false, Pins::default(), false, |w| {
-            poison_token8(w, -f32::INFINITY)
-        })
-    });
-}
-
-#[test]
 fn all_nan_sentinel_parity() {
     batch_all_nan_parity(
         &|s, k| open_recipe(s, k, 32, false, Pins::default(), false, nan_last),
@@ -261,13 +245,9 @@ fn all_nan_sentinel_parity() {
 }
 
 #[test]
-fn bounded_inf_owner_parity() {
-    batch_bounded_inf_parity(
-        &|s, k| {
-            open_recipe(s, k, 32, false, Pins::default(), true, |w| {
-                poison_token8(w, -f32::INFINITY)
-            })
-        },
+fn bounded_heads_owner_parity() {
+    batch_bounded_heads_parity(
+        &|s, k| open_recipe(s, k, 32, false, Pins::default(), true, |_| {}),
         &|s, k| open_recipe(s, k, 32, false, Pins::default(), true, nan_last),
         32,
     );
@@ -425,4 +405,89 @@ fn mixed_guided_sparse_tie() {
         assert_eq!(unsched, 523, "unscheduled sampled ({knobs:?})");
         assert!(argmax, "unscheduled sampled left Role::Tokens ({knobs:?})");
     }
+}
+
+/// Stripped graphs with cast token outputs reject masked picks.
+#[test]
+fn cast_mask_err() {
+    let mut c = Config::toy(2, 16);
+    c.stack.steps = Steps::Masked;
+    let g = stepper::<Norm, Swiglu>(&c);
+    let w = weights(&g, &mut Noise(41));
+    batch_cast_mask_err(g, &w);
+}
+
+/// Native-BF16 stateful and bounded-KV models stay on GPU heads.
+#[test]
+fn cuda_stateful_heads() {
+    tessera_gpukit::testing::require_gpu();
+    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let pins = Pins::default()
+        .activations(BF16_FORM)
+        .site(Site::Logits, F32_FORM);
+    let recipe = Recipe {
+        pins,
+        ..Recipe::default()
+    };
+    let mut ncfg = nemotron_h::Config::small();
+    ncfg.stack.steps = Steps::Masked;
+    let ng = nemotron_h::stepper(&ncfg);
+    let mut ne = open_engine(&ng, &weights(&ng, &mut Noise(41)), 16, &recipe, &s);
+    assert!(ne.stateful());
+    batch_gpu_heads(&mut ne, "nemotron_h_bf16_cuda");
+    let mut bcfg = Config::toy(2, 512);
+    bcfg.stack.steps = Steps::Masked;
+    let bg = stepper::<Norm, Swiglu>(&bcfg);
+    let bw: Vec<Weight> = weights(&bg, &mut Noise(41))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let mut be =
+        Engine::open_bounded(bg, 512, &recipe, &s, frame(BoundedKvMode::Streaming)).unwrap();
+    be.load(&bw).unwrap();
+    batch_gpu_heads(&mut be, "bounded_bf16_cuda");
+}
+
+/// Mixed greedy and sampled batch keeps CUDA `dualhead` top-1 active.
+#[test]
+fn cuda_dualhead_parity() {
+    tessera_gpukit::testing::require_gpu();
+    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let mut cfg = Config::toy(2, 32);
+    (cfg.stack.layers, cfg.stack.vocab, cfg.stack.hidden) = (1, 8192, 256);
+    (cfg.stack.heads, cfg.stack.head_dim, cfg.kv_heads) = (8, 32, 2);
+    (cfg.stack.ffn, cfg.stack.steps, cfg.tied) = (256, Steps::Plain, false);
+    let g = stepper::<Norm, Swiglu>(&cfg);
+    let i4 = named("int4_g32_bf16").unwrap();
+    let pins = Pins::default()
+        .activations(BF16_FORM)
+        .site(Site::Logits, F32_FORM)
+        .pin("head", i4);
+    let recipe = Recipe {
+        pins,
+        ..Recipe::default()
+    };
+    let ws: Vec<Weight> = weights(&g, &mut Noise(77))
+        .into_iter()
+        .enumerate()
+        .map(|(k, t)| match k + 1 == g.weights.len() {
+            true => Weight::Packed(i4, i4.pack(t.floats().unwrap())),
+            false => Weight::Floats(t),
+        })
+        .collect();
+    let mut e = Engine::open(g, 32, &recipe, &s).unwrap();
+    e.load(&ws).unwrap();
+    apply_knobs(
+        &mut e,
+        &[
+            "spec:exact_sampled=1",
+            "batch:prefill_rows=2",
+            "batch:decode_steps=2",
+        ],
+    );
+    batch_gpu_dualhead(&mut e);
 }

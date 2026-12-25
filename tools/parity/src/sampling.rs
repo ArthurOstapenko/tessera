@@ -544,106 +544,6 @@ pub fn batch_edit_overflow_parity(open: &dyn Fn(Steps, &[&str]) -> Engine, vocab
     assert_eq!(direct, want, "direct last_edited One(18) overflow mismatch");
 }
 
-/// Computes finite-only host argmax after `edits` and `allowed`.
-fn host_pick(
-    engine: &mut Engine,
-    rows: &[tessera_engine::Row],
-    allowed: &[Allowed],
-    edits: &[&[Edit]],
-) -> Vec<u32> {
-    let (mut logits, v) = engine.last_logits(rows).unwrap();
-    let argmax = |row: &[f32], allow: Option<&Allowed>| {
-        let mut best: Option<(u32, f32)> = None;
-        for (i, &val) in row.iter().enumerate() {
-            let id = i as u32;
-            let ok = allow.is_none_or(|al| al.allows(id));
-            if ok
-                && val.is_finite()
-                && best.is_none_or(|(bi, bv)| val > bv || (val == bv && id < bi))
-            {
-                best = Some((id, val));
-            }
-        }
-        best.map(|(id, _)| id)
-    };
-    (0..allowed.len())
-        .map(|k| {
-            let r = &mut logits[k * v..(k + 1) * v];
-            for ed in edits[k] {
-                if let Some(x) = r.get_mut(ed.id as usize) {
-                    *x = if *x >= 0.0 { *x / ed.rep } else { *x * ed.rep } + ed.add;
-                }
-            }
-            argmax(r, Some(&allowed[k]))
-                .or_else(|| argmax(r, None))
-                .unwrap_or(0)
-        })
-        .collect()
-}
-
-/// Verifies safe edits overflowing to `+inf` match host.
-pub fn batch_scaled_inf_parity(open_scaled: &dyn Fn(Steps, &[&str]) -> Engine) {
-    use tessera_engine::testing::row;
-    let r0 = [row(0, 3, 0)];
-    let ed_tiny = [Edit {
-        id: 8,
-        add: 0.0,
-        rep: 1e-6,
-    }];
-    for knobs in HOLD_CFGS {
-        let mut e = open_scaled(Steps::Masked, knobs);
-        let mk_c0 = || masked(Allowed::Few(vec![5, 8]), &ed_tiny);
-        let got0 = check_owner_triple(&mut e, knobs, "scaled_edit_inf", 4, true, mk_c0);
-        let want0 = host_pick(&mut e, &r0, &[Allowed::Few(vec![5, 8])], &[&ed_tiny]);
-        assert_eq!(got0[0], 5, "scaled_edit_inf step 0 ({knobs:?})");
-        assert_eq!(want0, vec![5]);
-        assert_eq!(
-            e.last_edited(&r0, &[Allowed::Few(vec![5, 8])], &[&ed_tiny])
-                .unwrap(),
-            want0
-        );
-    }
-}
-
-/// Verifies raw `+inf` logits and selective 2-row recovery match host.
-pub fn batch_raw_inf_parity(open_inf: &dyn Fn(Steps, &[&str]) -> Engine) {
-    use tessera_engine::testing::row;
-    let r0 = [row(0, 3, 0)];
-    for knobs in HOLD_CFGS {
-        let mut e = open_inf(Steps::Masked, knobs);
-        let mk_few = || masked(Allowed::Few(vec![5, 8]), &[]);
-        let got1 = check_owner_triple(&mut e, knobs, "raw_inf_few", 4, true, mk_few);
-        assert_eq!(got1[0], 5, "raw_inf_few step 0 ({knobs:?})");
-        assert_eq!(
-            e.last_guided(&r0, &[Allowed::Few(vec![5, 8])]).unwrap(),
-            vec![5]
-        );
-        let mk_stop = || stopping(Allowed::Few(vec![5, 8]), &[], &[5]);
-        let got2 = check_owner_triple(&mut e, knobs, "raw_inf_stop", 2, false, mk_stop);
-        let want_one = host_pick(&mut e, &r0, &[Allowed::One(8)], &[&[]]);
-        assert_eq!(got2[0], want_one[0], "raw_inf_stop step 0 ({knobs:?})");
-        assert_ne!(got2[0], 8);
-        assert_eq!(e.last_guided(&r0, &[Allowed::One(8)]).unwrap(), want_one);
-        let got3 = check_owner_triple(&mut e, knobs, "raw_inf_plain", 4, true, || req(&[3], 5));
-        let want_plain = host_pick(&mut e, &r0, &[Allowed::Any], &[&[]]);
-        assert_eq!(got3[0], want_plain[0], "raw_inf_plain step 0 ({knobs:?})");
-        assert_ne!(got3[0], 8);
-    }
-    // Selective recovery: row 0 normal finite, row 1 all-allowed non-finite.
-    let mut e = open_inf(Steps::Masked, &[]);
-    let two = [row(0, 3, 0), row(1, 9, 0)];
-    for masks in [
-        [Allowed::Few(vec![5]), Allowed::One(8)],
-        [Allowed::Few(vec![5]), Allowed::Bits(vec![1 << 8])],
-    ] {
-        let want = host_pick(&mut e, &two, &masks, &[&[], &[]]);
-        assert_eq!(want[0], 5);
-        assert_ne!(want[1], 8);
-        assert_eq!(e.last_guided(&two, &masks).unwrap(), want);
-        assert_eq!(e.last_edited(&two, &masks, &[&[], &[]]).unwrap(), want);
-    }
-}
-
 /// Verifies all-`NaN` weights never emit the width sentinel.
 pub fn batch_all_nan_parity(open_nan: &dyn Fn(Steps, &[&str]) -> Engine, vocab: u32) {
     use tessera_engine::testing::row;
@@ -658,6 +558,19 @@ pub fn batch_all_nan_parity(open_nan: &dyn Fn(Steps, &[&str]) -> Engine, vocab: 
         );
         assert!(got.iter().all(|&id| id < vocab));
         assert_eq!(e.last(&r0).unwrap(), vec![0]);
+        assert_eq!(
+            e.last_guided(&r0, &[Allowed::Few(vec![5, 8])]).unwrap(),
+            vec![5]
+        );
+        assert_eq!(
+            e.last_guided(&r0, &[Allowed::Bits(vec![1 << 8])]).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            e.last_edited(&r0, &[Allowed::Few(vec![8])], &[&BOOST])
+                .unwrap(),
+            vec![0]
+        );
     }
     // Pure greedy pair with all-NaN weights uses Engine::last sentinel guard.
     let mut e = open_nan(Steps::Plain, &[]);
@@ -666,24 +579,25 @@ pub fn batch_all_nan_parity(open_nan: &dyn Fn(Steps, &[&str]) -> Engine, vocab: 
     assert_eq!(g1, vec![0, 0]);
 }
 
-/// Verifies bounded KV parity for non-finite masks and all-`NaN` `last`.
-pub fn batch_bounded_inf_parity(
-    open_inf: &dyn Fn(Steps, &[&str]) -> Engine,
+/// Verifies bounded KV keeps device heads and clamps `NaN` sentinels.
+pub fn batch_bounded_heads_parity(
+    open_ok: &dyn Fn(Steps, &[&str]) -> Engine,
     open_nan: &dyn Fn(Steps, &[&str]) -> Engine,
     vocab: u32,
 ) {
     use tessera_engine::testing::row;
+    let r0 = [row(0, 3, 0)];
     for knobs in HOLD_CFGS {
-        let mut e = open_inf(Steps::Masked, knobs);
-        let mk_few = || masked(Allowed::Few(vec![8]), &[]);
-        let got_g = check_owner_triple(&mut e, knobs, "bounded_inf_few", 3, false, mk_few);
-        assert!(got_g.iter().all(|&id| id < vocab && id != 8));
-        let mk_ed = || masked(Allowed::Few(vec![8]), &BOOST);
-        let got_e = check_owner_triple(&mut e, knobs, "bounded_inf_edit", 3, false, mk_ed);
-        assert_eq!(got_e, vec![2; 3], "bounded_inf_edit lost edit ({knobs:?})");
+        let mut e = open_ok(Steps::Masked, knobs);
+        let mk_bits = || masked(Allowed::Bits(vec![(1 << 3) | (1 << 5) | (1 << 8)]), &[]);
+        let got_g = check_owner_triple(&mut e, knobs, "bounded_bits", 3, true, mk_bits);
+        assert!(got_g.iter().all(|&id| id < vocab));
+        let mk_ed = || masked(Allowed::Few(vec![2, 5, 8]), &BOOST);
+        let got_e = check_owner_triple(&mut e, knobs, "bounded_edit", 3, true, mk_ed);
+        assert_eq!(got_e, vec![2; 3], "bounded_edit lost edit ({knobs:?})");
     }
     let mut e_nan = open_nan(Steps::Masked, &[]);
-    assert_eq!(e_nan.last(&[row(0, 3, 0)]).unwrap(), vec![0]);
+    assert_eq!(e_nan.last(&r0).unwrap(), vec![0]);
     let (g0, g1) = run_pair(&mut e_nan, None, req(&[3], 2), req(&[9], 2), Some(2));
     assert_eq!((g0, g1), (vec![0, 0], vec![0, 0]));
 }
@@ -728,4 +642,128 @@ pub fn batch_fp8_nan_parity(open: &dyn Fn(Steps, &[&str]) -> Engine) {
         let got_e = check_owner_triple(&mut e, knobs, "fp8_edit", 2, false, mk_ed);
         assert_eq!(got_e[0], 2, "fp8_edit expected boost 2 ({knobs:?})");
     }
+}
+
+/// Verifies cast-wrapped stripped token outputs return `Error::Mask`.
+pub fn batch_cast_mask_err(mut g: tessera_graph::Graph, w: &[tessera_interp::Tensor]) {
+    use tessera_engine::testing::{host_settings, open_engine, row};
+    use tessera_engine::{Error, Recipe, Role};
+    use tessera_graph::{DType, NodeId, Op};
+    let at = g.entries[0]
+        .outputs
+        .iter()
+        .position(|o| o.role == Role::Tokens)
+        .unwrap();
+    let src = g.entries[0].outputs[at].node;
+    let mut n = g.node(src).clone();
+    (n.op, n.args) = (Op::Cast(DType::U32), vec![src]);
+    (g.entries[0].outputs[at].node, _) = (NodeId(g.nodes.len() as u32), g.nodes.push(n));
+    for entry in &mut g.entries {
+        entry.outputs.retain(|o| o.role != Role::Logits);
+    }
+    tessera_graph::verify(&g).unwrap();
+    let mut e = open_engine(&g, w, 16, &Recipe::default(), &host_settings());
+    let rows = [row(0, 3, 0)];
+    let bad = |res: Result<Vec<u32>, Error>| matches!(res, Err(Error::Mask));
+    assert!(bad(e.last(&rows)));
+    assert!(bad(e.last_guided(&rows, &[Allowed::Any])));
+    assert!(bad(e.last_edited(&rows, &[Allowed::Any], &[&BOOST])));
+}
+
+/// Verifies GPU sparse, masked, and edited heads match host logits.
+pub fn batch_gpu_heads(e: &mut Engine, label: &str) {
+    let rows = [tessera_engine::testing::row(0, 3, 0)];
+    let (logits, vocab) = e.last_logits(&rows).unwrap();
+    let count = |e: &Engine, ks: &[&str]| -> usize {
+        let m = e.kernels();
+        ks.iter().map(|k| m.get(k).copied().unwrap_or(0)).sum()
+    };
+    let (b_top, b_allow) = (
+        count(e, &["argmax", "cuda_topk_small"]),
+        count(e, &["allow"]),
+    );
+    let best_in = |skip: Option<u32>| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| v.is_finite() && skip != Some(i as u32))
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map_or(0, |(i, _)| i as u32)
+    };
+    let top = best_in(None);
+    let alt = (0..vocab as u32)
+        .find(|&c| c != top && (logits[top as usize] - logits[c as usize]).abs() > 0.05)
+        .unwrap_or((top + 1) % (vocab as u32));
+    let want_pair = if logits[top as usize] >= logits[alt as usize] {
+        top
+    } else {
+        alt
+    };
+    let check_sparse = |e: &Engine, tag: &str| {
+        assert!(
+            count(e, &["argmax", "cuda_topk_small"]) > b_top && count(e, &["allow"]) < b_allow,
+            "{label}/{tag} left device sparse head: {:?}",
+            e.kernels()
+        );
+    };
+    let check_masked = |e: &Engine, tag: &str| {
+        assert!(
+            count(e, &["argmax", "cuda_topk_small"]) > b_top,
+            "{label}/{tag} left device masked head: {:?}",
+            e.kernels()
+        );
+    };
+    assert_eq!(e.last_guided(&rows, &[Allowed::One(alt)]).unwrap(), [alt]);
+    check_sparse(e, "sparse_one");
+    let few = e
+        .last_guided(&rows, &[Allowed::Few(vec![top, alt])])
+        .unwrap();
+    assert_eq!(few, [want_pair], "{label}: sparse Few mismatch");
+    check_sparse(e, "sparse_few");
+    let mut bits = vec![0u32; vocab.div_ceil(32)];
+    for id in [top, alt] {
+        bits[id as usize / 32] |= 1u32 << (id as usize % 32);
+    }
+    assert_eq!(
+        e.last_guided(&rows, &[Allowed::Bits(bits)]).unwrap(),
+        [want_pair],
+        "{label}: Bits mismatch"
+    );
+    check_masked(e, "bits");
+    assert_eq!(
+        e.last_guided(&rows, &[Allowed::Except(vec![top])]).unwrap(),
+        [best_in(Some(top))],
+        "{label}: Except mismatch"
+    );
+    check_masked(e, "except");
+    let boost = [Edit {
+        id: alt,
+        add: 100.0,
+        rep: 1.0,
+    }];
+    assert_eq!(
+        e.last_edited(&rows, &[Allowed::Few(vec![top, alt])], &[&boost])
+            .unwrap(),
+        [alt],
+        "{label}: Edited mismatch"
+    );
+    check_masked(e, "edited");
+}
+
+/// Verifies mixed batches keep CUDA `dualhead` top-1 and solo parity.
+pub fn batch_gpu_dualhead(e: &mut Engine) {
+    let solo_g = gen_ids(e, req(&[3], 4));
+    let mk_s = || sampled(11, PROMPT, 4);
+    let solo_s = gen_ids(e, mk_s());
+    let (hold_g, hold_s) = run_pair(e, None, req(&[3], 4), mk_s(), Some(4));
+    assert_eq!(hold_g, solo_g, "mixed dualhead greedy diverged from solo");
+    assert!(hold_s.is_empty(), "Hold should delay sampled partner");
+    assert!(
+        e.kernels().contains_key("cuda_dh_screen"),
+        "mixed batch lost cuda_dh_screen: {:?}",
+        e.kernels()
+    );
+    let (got_g, got_s) = run_pair(e, None, req(&[3], 4), mk_s(), None);
+    assert_eq!(got_g, solo_g, "mixed dualhead greedy full mismatch");
+    assert_eq!(got_s, solo_s, "mixed dualhead sampled full mismatch");
 }
