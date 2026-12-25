@@ -204,7 +204,7 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
     Ok(config)
 }
 
-fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
+pub(crate) fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
     let tokens = gguf
         .strs("tokenizer.ggml.tokens")
         .ok_or("missing tokenizer tokens")?;
@@ -219,16 +219,14 @@ fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
     }
     let mut vocab = Map::new();
     let mut added = Vec::new();
+    // Every token enters the vocab and keeps its id.
     for (id, (token, ty)) in tokens.iter().zip(types).enumerate() {
-        match ty {
-            1 => {
-                vocab.insert((*token).into(), json!(id));
-            }
-            3 | 4 => added.push(json!({
+        vocab.insert((*token).into(), json!(id));
+        if matches!(ty, 3 | 4) {
+            added.push(json!({
                 "id": id, "content": token, "special": ty == 3,
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false,
-            })),
-            _ => {}
+            }));
         }
     }
     let raw = gguf
@@ -241,20 +239,41 @@ fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
             Ok::<_, Failure>(json!([a, b]))
         })
         .collect::<Result<Vec<Value>, _>>()?;
-    let byte = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-    let pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let (normalizer, pre, ignore_merges) = splits(gguf.str("tokenizer.ggml.pre"));
+    let byte = byte_level(false);
     let data = json!({
         "version": "1.0", "truncation": null, "padding": null,
-        "added_tokens": added, "normalizer": {"type": "NFC"},
-        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false}, byte.clone()
-        ]},
+        "added_tokens": added, "normalizer": normalizer, "pre_tokenizer": pre,
         "post_processor": byte.clone(), "decoder": byte,
         "model": {"type": "BPE", "dropout": null, "unk_token": null,
             "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false,
-            "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": merges}
+            "byte_fallback": false, "ignore_merges": ignore_merges, "vocab": vocab, "merges": merges}
     });
     Hf::from_json(&serde_json::to_vec(&data)?)
+}
+
+/// Llama 3's split pattern, from its `tokenizer.json`.
+const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Qwen2's split pattern, from its `tokenizer.json`.
+const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+fn byte_level(regex: bool) -> Value {
+    json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": regex})
+}
+
+/// Normalizer, pre-tokenizer and `ignore_merges` for `tokenizer.ggml.pre`.
+fn splits(pre: Option<&str>) -> (Value, Value, bool) {
+    let split = |pattern: &str| json!({"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false});
+    let seq = |first: Value, regex| json!({"type": "Sequence", "pretokenizers": [first, byte_level(regex)]});
+    match pre {
+        Some("llama-bpe") => (Value::Null, seq(split(LLAMA3), false), true),
+        Some("smollm") => {
+            let digits = json!({"type": "Digits", "individual_digits": true});
+            (Value::Null, seq(digits, true), false)
+        }
+        // Qwen2, and any value not listed above.
+        _ => (json!({"type": "NFC"}), seq(split(QWEN2), false), false),
+    }
 }
 
 /// True if the file starts with the GGUF magic.
