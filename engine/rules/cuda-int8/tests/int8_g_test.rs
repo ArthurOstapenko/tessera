@@ -11,6 +11,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{ActDtype, BF16_FORM, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Source, lower};
+use tessera_lower::{Shape, Step};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
 
@@ -40,8 +41,9 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
             (24, false),
             (48, true),
             (64, true),
-            (130, true),
-            (140, false),
+            (100, true),
+            (200, false),
+            (400, false),
         ]
     } else {
         &[
@@ -57,7 +59,11 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         ]
     };
     for &(r, bf16) in cases {
-        let xr: Vec<f32> = (0..r * k).map(|_| rng.draw()).collect();
+        // At 200 rows, blocks of x jump in scale.
+        let step = |i: usize| [1.0, 1e-9, 0.0, 1e-3][i % k / 128 % 4];
+        let xr: Vec<f32> = (0..r * k)
+            .map(|i| rng.draw() * if r == 200 { step(i) } else { 1.0 })
+            .collect();
         let x = Tensor::f32(vec![r, k], BF16_FORM.roundtrip(&xr));
         let want = run(&graph(k, n, false), from_ref(&w), 0, from_ref(&x)).unwrap();
         let mut pins = Pins::default().pin("w", form);
@@ -104,6 +110,11 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         };
         assert!(diff <= limit, "{name} a8={a8} r={r} diff={diff:.4}");
     }
+}
+
+fn gpu() -> Option<Settings> {
+    let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
+    runs().into_iter().find(cuda)
 }
 
 #[test]
@@ -165,8 +176,10 @@ fn int8_g_parity() {
         (7, 3072, "tessera_i8g_sm16", "#define I8G_SM_WARPS 2"),
         (7, 7168, "tessera_i8g_sm16", "#define I8G_SM_WARPS 4"),
         (48, 7168, "tessera_i8g_sm48", "#define I8G_SW 8"),
-        (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_HALF_X 1"),
-        (64, 3072, "tessera_i8g_sm64_sk", "#define I8G_SM_CS 2"),
+        (12, 7168, "tessera_i8g_sm16", "#define I8G_PREFETCH 2"),
+        (12, 7168, "tessera_i8g_sm16", "#define I8G_EARLY 1"),
+        (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_BLK 2"),
+        (64, 3072, "tessera_i8g_sm64_sk", "#define I8G_SM_CS 1"),
         (512, 3072, "tessera_i8g_mm", "#define I8G_SW 4"),
     ];
     for &(r, n, entry, def) in cases {
@@ -183,8 +196,8 @@ fn int8_g_parity() {
         assert!(src.contains(def), "r={r} n={n} missing {def}");
     }
     check_a8_lower(&p121);
-    let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
-    let Some(set) = runs().into_iter().find(cuda) else {
+    check_picks(&p121);
+    let Some(set) = gpu() else {
         return;
     };
     let mut rng = Noise(0);
@@ -195,14 +208,91 @@ fn int8_g_parity() {
     }
     check(&set, &mut rng, 736, 704, "q8_0", 32, false);
     check(&set, &mut rng, 2432, 7168, "q8_0", 32, false);
+}
+
+#[test]
+fn int8_a8_parity() {
+    let Some(set) = gpu() else {
+        return;
+    };
+    let mut rng = Noise(1);
     for (name, g, k, n) in [
         ("q8_0", 32, 2048, 3072),
         ("q8_0", 32, 736, 704),
         ("q8_0", 32, 2432, 7168),
+        ("q8_0", 32, 512, 7172),
         ("int8_g64", 64, 2048, 3072),
         ("int8_g64", 64, 1152, 132),
     ] {
         check(&set, &mut rng, k, n, name, g, true);
+    }
+}
+
+/// Tile, splits, width, and discard per shape on Blackwell chips.
+fn check_picks(plat: &Platform) {
+    let mut pins = Pins::default();
+    pins.act_dtypes.dense = ActDtype::Int8;
+    let pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
+    // Group 64 cannot stream, so its splits differ.
+    let whole = [
+        (true, [64, 1024, 4096], "sm64_sk", [16 * 6, 1, 256], true),
+        (false, [64, 1024, 4096], "sm64_sk", [16 * 8, 1, 256], false),
+        (false, [128, 1024, 4096], "sm64_sk", [16 * 8, 2, 256], false),
+        (false, [512, 1024, 4096], "sm64_sk", [16 * 2, 8, 256], true),
+        (false, [256, 4096, 1024], "sm64", [64, 4, 256], false),
+    ];
+    let streamed = [
+        (true, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128], true),
+        (true, [12, 2048, 2048], "sm16_sk", [32 * 4, 1, 256], true),
+        (true, [12, 8192, 2048], "sm16", [128, 1, 256], false),
+        (true, [64, 2048, 4096], "sm64_sk", [32 * 3, 1, 256], true),
+        (true, [64, 512, 2048], "sm64_sk", [8 * 8, 1, 256], true),
+        (true, [192, 256, 8192], "sm64_sk", [4 * 8, 3, 256], true),
+        (true, [512, 256, 8192], "ahead_sk", [2 * 6, 4, 256], true),
+        (true, [128, 2048, 2048], "ahead_sk", [16 * 3, 1, 256], true),
+        (true, [100, 3072, 2048], "ahead_sk", [24 * 2, 1, 256], true),
+        (true, [512, 2048, 2048], "ahead", [16, 4, 256], false),
+        (false, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128], false),
+        (false, [12, 2048, 2048], "sm16_sk", [32 * 8, 1, 256], false),
+        (false, [12, 248320, 2048], "sm16", [3880, 1, 256], false),
+        (false, [64, 2048, 4096], "sm64_sk", [32 * 4, 1, 256], true),
+        (false, [128, 640, 2048], "sm64_sk", [20 * 4, 2, 128], true),
+        (false, [256, 2048, 2048], "sm64", [32, 4, 256], false),
+        (false, [256, 3072, 2048], "ahead_sk", [24 * 3, 2, 256], true),
+        (false, [1024, 2048, 2048], "ahead", [16, 8, 256], false),
+        (false, [72, 8192, 2048], "ahead_sk", [64 * 2, 1, 256], true),
+        (
+            false,
+            [2048, 256, 8192],
+            "ahead_sk",
+            [2 * 5, 16, 256],
+            false,
+        ),
+        (false, [4096, 256, 8192], "ahead_sk", [2 * 2, 32, 256], true),
+    ];
+    let cases = (streamed.into_iter().map(|c| ("q8_0", c)))
+        .chain(whole.into_iter().map(|c| ("int8_g64", c)));
+    for (form, (spark, [m, n, k], tile, [across, down, threads], drops)) in cases {
+        let mut p = plat.clone();
+        if !spark {
+            (p.arch, p.units) = ("sm_120".into(), 188);
+        }
+        let dev = Device::default()
+            .on(p)
+            .pinned(pins.clone().pin("w", named(form).unwrap()))
+            .with_compute(Compute::Bf16);
+        let p = lower(&graph(k, n, true), 0, &[(Rows, m as u64)], &dev).unwrap();
+        let find = |s: &&Step| s.kernel.name() == "cuda_int8_g";
+        let kernel = &p.steps.iter().find(find).unwrap().kernel;
+        let Source::Fixed { entry, text, .. } = kernel.source() else {
+            panic!("expected fixed source");
+        };
+        let at = format!("spark={spark} {form} {m}x{n}x{k}");
+        let src = text.0[Backend::Cuda as usize];
+        assert_eq!(src.contains("#define I8G_DISCARD 1"), drops, "{at}");
+        assert_eq!(entry, format!("tessera_i8g_{tile}"), "{at}");
+        let grid = Shape::grid((across, down), threads);
+        assert_eq!(kernel.shape(), Some(grid), "{at}");
     }
 }
 
@@ -231,12 +321,27 @@ fn check_a8_lower(plat: &Platform) {
         ("q8_0", [24, 2048, 2048], [1, 1, 0, 0], [1, 1], "sm32_sk", 3),
         ("q8_0", [24, 2048, 736], [1, 1, 0, 0], [1, 1], "sm32_sk", 2),
         ("q8_0", [48, 2048, 2048], [1, 1, 0, 0], [1, 1], "sm64_sk", 2),
-        ("q8_0", [512, 512, 2048], [1, 1, 0, 0], [1, 1], "", 0),
+        (
+            "q8_0",
+            [512, 512, 2048],
+            [1, 1, 0, 0],
+            [1, 1],
+            "ahead_sk",
+            0,
+        ),
+        ("q8_0", [512, 512, 2176], [1, 1, 0, 0], [1, 1], "mm", 0),
         ("int8_g64", [64, 512, 2048], [1, 1, 0, 0], [1, 1], "", 0),
         ("int8_g16", [512, 512, 2048], [1, 1, 0, 0], [1, 0], "", 0),
         ("int8_g128", [512, 512, 2048], [1, 1, 0, 0], [0, 0], "", 0),
         ("q8_0", [1024, 256, 8192], [1, 1, 0, 0], [1, 0], "", 0),
-        ("q8_0", [1024, 256, 8192], [1, 1, 0, 1], [1, 1], "", 0),
+        (
+            "q8_0",
+            [1024, 256, 8192],
+            [1, 1, 0, 1],
+            [1, 1],
+            "ahead_sk",
+            0,
+        ),
         ("q8_0", [1024, 8192, 256], [1, 1, 0, 0], [1, 0], "", 0),
         ("q8_0", [512, 512, 2048], [1, 0, 0, 0], [1, 0], "", 0),
         ("q8_0", [1024, 256, 8192], [0, 0, 1, 0], [0, 0], "", 0),
@@ -269,8 +374,9 @@ fn check_a8_lower(plat: &Platform) {
             };
             let src = text.0[Backend::Cuda as usize];
             assert!(src.contains("#define I8G_A8 1"));
+            assert!(entry.ends_with(es), "{name} {m}x{n}x{k}: {entry}");
             if blk != 0 {
-                assert!(entry.ends_with(es) && src.contains(&format!("#define I8G_SM_BLK {blk}")));
+                assert!(src.contains(&format!("#define I8G_SM_BLK {blk}")));
             }
         }
     }
