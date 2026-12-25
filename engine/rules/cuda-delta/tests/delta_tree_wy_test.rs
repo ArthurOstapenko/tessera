@@ -15,7 +15,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Arg, Backend, COMMIT, Device, GUESS, PEEK, Pins, Settings};
 use tessera_lower::{knob_faults, lower, module::bare_bounds};
 use tessera_rule_cases::testing::cuda::{cuda_plat, step_entry, step_text};
-use tessera_rule_cases::testing::{close, gpu_runs, retyped, to_f32, tuned};
+use tessera_rule_cases::testing::{close, gpu_runs, grid, retyped, to_f32, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, graphs::ragged_delta};
 use tessera_tree_kda as _;
@@ -25,8 +25,7 @@ const TWY: &str = "cuda_delta_tree_wy_128";
 const TWY_CM: &str = "cuda_delta_tree_wy_128_commit";
 const TWY_VD: &str = "cuda_delta_tree_wy_128_vd";
 const TWY_VD_CM: &str = "cuda_delta_tree_wy_128_vd_commit";
-const TWY_PREP: &str = "cuda_delta_tree_wy_128_prep";
-const TWY_REC: &str = "cuda_delta_tree_wy_128_rec";
+const TWY_ST: &str = "cuda_delta_tree_wy_128_stream";
 fn dev(arch: &str, kb: usize, c: Compute, pins: Pins) -> Device {
     let mut p = Platform::preset("cuda", arch).unwrap();
     p.limits.group_bytes = kb * 1024;
@@ -118,11 +117,11 @@ fn rok(r: &mut dyn Run, gr: &Graph, st: &mut Store, xy: &(T7, T7), t: &str) {
 #[test]
 fn twy_cuda_parity() {
     let cu = include_str!("../src/delta_tree_wy.cu");
-    let cu_sp = include_str!("../src/delta_tree_wy_split.cu");
+    let cu_st = include_str!("../src/delta_tree_wy_stream.cu");
     assert!(
         knob_faults().is_empty()
             && bare_bounds(cu, Backend::Cuda) == 0
-            && bare_bounds(cu_sp, Backend::Cuda) == 0
+            && bare_bounds(cu_st, Backend::Cuda) == 0
     );
     let pin = |f, o| Pins::all(f).activations(f).outputs(o);
     let (p_bf, q4) = (pin(BF16_FORM, BF16_FORM), dg(1, [32, 16, 128, 128], Bf, Bf));
@@ -139,11 +138,7 @@ fn twy_cuda_parity() {
     for r in [128u64, 4096] {
         for d in [&s1, &s0] {
             let p = lo(&q4, &[(Rows, r)], d).unwrap();
-            assert!(
-                p.steps.len() == 2
-                    && step_entry(&p.steps[0]) == TWY_PREP
-                    && step_entry(&p.steps[1]) == TWY_REC
-            );
+            assert!(p.steps.len() == 1 && step_entry(&p.steps[0]) == TWY_ST);
         }
     }
     assert!(hit(
@@ -260,11 +255,7 @@ fn twy_cuda_parity() {
         );
         let chip_sw0 = tuned(&chip_dev, &["fast_delta_rows:scalar_wy=0"]);
         let p4k = lo(&q4, &[(Rows, 4096)], &chip_sw0).unwrap();
-        assert!(
-            p4k.steps.len() == 2
-                && step_entry(&p4k.steps[0]) == TWY_PREP
-                && step_entry(&p4k.steps[1]) == TWY_REC
-        );
+        assert!(p4k.steps.len() == 1 && step_entry(&p4k.steps[0]) == TWY_ST);
         let chip_only = chip_dev.without("fast_delta_rows");
         assert_eq!(
             step_entry(&lo(&gvd, &[(Rows, 16)], &chip_only).unwrap().steps[0]),
@@ -279,8 +270,8 @@ fn twy_cuda_parity() {
     assert!(txt(&s1).contains("TWY_GROUPS 3\n"));
     assert!(txt(&td(&s1, "delta_tree_wy:twy_groups=1")).contains("TWY_GROUPS 1\n"));
     let ptxt = |d| step_text(&lo(&q4, &[(Rows, 128)], d).unwrap().steps[0]);
-    assert!(ptxt(&s1).contains("TWY_PREP_GROUPS 4\n"));
-    assert!(ptxt(&td(&s1, "cuda_delta_tree_wy:prep_groups=2")).contains("TWY_PREP_GROUPS 2\n"));
+    assert!(ptxt(&s1).contains("TWY_WIDE 1\n") && ptxt(&s0).contains("TWY_WIDE 0\n"));
+    assert!(ptxt(&td(&s1, "delta_tree_wy:twy_wide=0")).contains("TWY_WIDE 0\n"));
     let gvwr = vd_g(ragged_delta(1, [1, 1, 128, 128], 128), Some(1.0));
     let (gvw, d_fb0) = (
         retyped(gvwr.clone(), F32, Bf),
@@ -383,7 +374,7 @@ fn twy_cuda_parity() {
         let mut r = open(p, &set).unwrap();
         rok(&mut *r, &gr, &mut Store::default(), &xy, tag);
     }
-    // Two-pass prep+rec parity across skip, tail, fallback, continuation.
+    // One-pass parity across skip, tail, fallback, continuation.
     let (g_sp, g_spr) = (
         retyped(ragged_delta(4, d4, 256), Bf, Bf),
         ragged_delta(4, d4, 256),
@@ -394,7 +385,7 @@ fn twy_cuda_parity() {
     ] {
         let dw = td(&d_bf, w_kn);
         let p128 = lo(&g_sp, &[(Rows, 128)], &dw).unwrap();
-        assert!(step_entry(&p128.steps[0]) == TWY_PREP && step_entry(&p128.steps[1]) == TWY_REC);
+        assert_eq!(step_entry(&p128.steps[0]), TWY_ST);
         let (mut sp_st, mut sp_run) = (Store::default(), open(p128.clone(), &set).unwrap());
         let sl_2s: Vec<u32> = (0..128).map(|r| u32::from(r >= 64)).collect();
         let po_2s: Vec<u32> = (0..128).map(|r| (r % 64) as u32).collect();
@@ -406,7 +397,7 @@ fn twy_cuda_parity() {
             &format!("{tag}_2s"),
         );
         let p131 = lo(&g_sp, &[(Rows, 131)], &dw).unwrap();
-        assert!(step_entry(&p131.steps[0]) == TWY_PREP && step_entry(&p131.steps[1]) == TWY_REC);
+        assert_eq!(step_entry(&p131.steps[0]), TWY_ST);
         sp_run.replan(&p131).unwrap();
         rok(
             sp_run.as_mut(),
@@ -448,6 +439,24 @@ fn twy_cuda_parity() {
             &batch(dm, &[0; 4], &seq(4, 500), Bf, 704),
             &format!("{tag}_cont"),
         );
+    }
+    // One-pass formats, partial panels, and two scan windows.
+    for (tag, d_u, dt, odt, d4, n) in [
+        ("sp_f16_w24", &d_f16, Fh, Bf, [4u64, 2, 128, 24], 160usize),
+        ("sp_mx_w136", &d_mx, Bf, F32, [4, 2, 128, 136], 141),
+        ("sp_win_w40", &d_bf, Bf, Bf, [2, 1, 128, 40], 4177),
+    ] {
+        let gr = ragged_delta(2, d4, 4224);
+        let gi = retyped(gr.clone(), dt, odt);
+        let sl: Vec<u32> = (0..n).map(|r| u32::from(r >= n - 70)).collect();
+        let po: Vec<u32> = (0..n).map(|r| (r % (n - 70)) as u32).collect();
+        let xy = batch(d4.map(|x| x as usize), &sl, &po, dt, 801);
+        for (_, kn) in wkn {
+            let p = lo(&gi, &[(Rows, n as u64)], &td(d_u, kn)).unwrap();
+            assert_eq!(step_entry(&p.steps[0]), TWY_ST);
+            let mut r = open(p, &set).unwrap();
+            rok(&mut *r, &gr, &mut Store::default(), &xy, tag);
+        }
     }
     // Vector-decay WY device parity across cutoff, commit, special decays.
     let gvr = vd_g(ragged_delta(2, d4, 128), None);
@@ -621,6 +630,36 @@ fn twy_cuda_parity() {
             p.extend([(4, r0, 1.0), (4, r1, 1.0), (4, r2, 0.5), (4, r3, 1.0)]);
             let (xb, rd) = (mk_w(n, 0, &p), mk_w(1, n as u32, &[(0, 2, 1.0)]));
             let _ = [false, true].map(|cm| chk_w(&dw, n, &xb, &rd, 0, -0.5, cm));
+        }
+    }
+}
+
+#[test]
+fn twy_stream_default_prefill() {
+    let g = dg(16, [32, 16, 128, 128], Bf, Bf);
+    let pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    for (arch, units, bw, wide, cols) in [
+        ("sm_121", 48, 273e9, 1, 128),
+        ("sm_120", 188, 1792e9, 0, 32),
+    ] {
+        let plat = cuda_plat(arch, units, bw, 99 * 1024);
+        let d = Device::default()
+            .on(plat)
+            .with_compute(Cbf)
+            .pinned(pins.clone());
+        let low = |r: u64, d: &Device| lower(&g, 0, &[(Rows, r)], d).unwrap().steps;
+        assert_ne!(step_entry(&low(127, &d)[0]), TWY_ST);
+        for r in [128, 256, 512, 1024, 2048, 4096] {
+            let (st, flip) = (low(r, &d), format!("delta_tree_wy:twy_wide={}", 1 - wide));
+            assert!(st.len() == 1 && step_entry(&st[0]) == TWY_ST, "{arch} {r}");
+            assert!(step_text(&st[0]).contains(&format!("TWY_WIDE {wide}\n")));
+            assert!(step_text(&st[0]).contains("TWY_IO 1365\n"));
+            let (blocks, per) = (16 * 32 * 128 / cols, [256, 384][wide]);
+            assert_eq!(grid(&st[0]), (blocks, 1, per));
+            let other = low(r, &tuned(&d, &[&flip]));
+            assert_ne!(st[0].kernel.load_key(), other[0].kernel.load_key());
         }
     }
 }
