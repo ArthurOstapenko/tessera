@@ -156,11 +156,20 @@ TESSERA_FN void gab_emit(bool is_b, u8* rate_out, u8* decay_out, const u8* dt_bi
     }
 }
 
+#if defined(GAB_ROW_TILED)
+#define GAB_M_PARAM , u32 m
+#define GAB_M_ARG , m
+#else
+#define GAB_M_PARAM
+#define GAB_M_ARG
+#endif
+
 template <bool X_BF16, bool W_MXFP8>
 TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
                         const u8* __restrict__ wb, const u8* __restrict__ dt_bias,
                         const u8* __restrict__ a_log, u8* __restrict__ rate_out,
-                        u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
+                        u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale,
+                        u32 flags GAB_M_PARAM) {
     __shared__ float sm[GAB_WARPS * GAB_ROWS];
     u32 bid = blockIdx.x;
 #ifdef GAB_RATE
@@ -215,6 +224,12 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
             }
         }
     } else {
+#if defined(GAB_ROW_TILED)
+        u32 r0 = blockIdx.y * GAB_ROWS;
+        if (r0 >= m) return;
+#else
+        constexpr u32 r0 = 0u;
+#endif
         float acc[GAB_ROWS];
 #pragma unroll
         for (u32 r = 0u; r < GAB_ROWS; r++) acc[r] = 0.0f;
@@ -229,18 +244,28 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
 #endif
 #pragma unroll
                 for (u32 r = 0u; r < GAB_ROWS; r++) {
-                    float xv[8];
-                    gab_load_x8<X_BF16>(x, u64(r) * u64(k) + i, xv);
-                    acc[r] += gab_dot8_f(xv, w0, w1);
+#if defined(GAB_ROW_TILED)
+                    if (r0 + r < m)
+#endif
+                    {
+                        float xv[8];
+                        gab_load_x8<X_BF16>(x, u64(r0 + r) * u64(k) + i, xv);
+                        acc[r] += gab_dot8_f(xv, w0, w1);
+                    }
                 }
             } else {
                 const u16* w = reinterpret_cast<const u16*>(w_raw);
                 uint4 wv = *reinterpret_cast<const uint4*>(w + wbase + i);
 #pragma unroll
                 for (u32 r = 0u; r < GAB_ROWS; r++) {
-                    float xv[8];
-                    gab_load_x8<X_BF16>(x, u64(r) * u64(k) + i, xv);
-                    acc[r] += gab_dot8(xv, wv);
+#if defined(GAB_ROW_TILED)
+                    if (r0 + r < m)
+#endif
+                    {
+                        float xv[8];
+                        gab_load_x8<X_BF16>(x, u64(r0 + r) * u64(k) + i, xv);
+                        acc[r] += gab_dot8(xv, wv);
+                    }
                 }
             }
         }
@@ -252,11 +277,16 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
         __syncthreads();
         if (threadIdx.x < GAB_ROWS) {
             u32 r = threadIdx.x;
-            float s = 0.0f;
+#if defined(GAB_ROW_TILED)
+            if (r0 + r < m)
+#endif
+            {
+                float s = 0.0f;
 #pragma unroll
-            for (u32 wi = 0u; wi < GAB_WARPS; wi++) s += sm[wi * GAB_ROWS + r];
-            gab_emit(is_b, rate_out, decay_out, dt_bias, a_log, row, u64(r) * (is_b ? rate_n : n) + row, s,
-                     decay_scale, flags);
+                for (u32 wi = 0u; wi < GAB_WARPS; wi++) s += sm[wi * GAB_ROWS + r];
+                gab_emit(is_b, rate_out, decay_out, dt_bias, a_log, row,
+                         u64(r0 + r) * (is_b ? rate_n : n) + row, s, decay_scale, flags);
+            }
         }
     }
 }
@@ -342,17 +372,17 @@ using tessera::u8;
 extern "C" __global__ GAB_BOUNDS void cuda_gdn_ab_f32(
     const u8* __restrict__ x, const u16* __restrict__ wa, const u16* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
-    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
+    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags GAB_M_PARAM) {
     gab_run<false, false>(x, reinterpret_cast<const u8*>(wa), reinterpret_cast<const u8*>(wb),
-                          dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
+                          dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags GAB_M_ARG);
 }
 
 extern "C" __global__ GAB_BOUNDS void cuda_gdn_ab_bf16(
     const u8* __restrict__ x, const u16* __restrict__ wa, const u16* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
-    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
+    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags GAB_M_PARAM) {
     gab_run<true, false>(x, reinterpret_cast<const u8*>(wa), reinterpret_cast<const u8*>(wb),
-                         dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
+                         dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags GAB_M_ARG);
 }
 
 #if defined(GAB_PLANAR)
@@ -363,20 +393,32 @@ extern "C" __global__ GAB_BOUNDS void cuda_gdn_ab_bf16(
 #define GAB_MX8_BF16 gdn_ab_mxfp8_bf16
 #endif
 
-extern "C" __global__ GAB_BOUNDS void GAB_MX8_F32(
+#if !defined(TESSERA_HIP) && !defined(GAB_PLANAR) && (GAB_ROWS == 10u || GAB_ROWS == 16u) && \
+    (GAB_WARPS * 32u * GAB_BLK > 512u)
+#define GAB_MX8_F32_BOUNDS __launch_bounds__(GAB_THREADS, (GAB_BLK > 1 ? GAB_BLK / 2 : 1))
+#else
+#define GAB_MX8_F32_BOUNDS GAB_BOUNDS
+#endif
+
+extern "C" __global__ GAB_MX8_F32_BOUNDS void GAB_MX8_F32(
     const u8* __restrict__ x, const u8* __restrict__ wa, const u8* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
-    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
-    gab_run<false, true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
+    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags GAB_M_PARAM) {
+    gab_run<false, true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale,
+                         flags GAB_M_ARG);
 }
 
 extern "C" __global__ GAB_BOUNDS void GAB_MX8_BF16(
     const u8* __restrict__ x, const u8* __restrict__ wa, const u8* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
-    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
-    gab_run<true, true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
+    u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags GAB_M_PARAM) {
+    gab_run<true, true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale,
+                        flags GAB_M_ARG);
 }
 
+#undef GAB_MX8_F32_BOUNDS
+#undef GAB_M_PARAM
+#undef GAB_M_ARG
 #undef GAB_BOUNDS
 #undef gab_ldg
 #undef gab_fshr

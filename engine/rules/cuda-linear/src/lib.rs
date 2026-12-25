@@ -7,6 +7,7 @@ mod mxfp8_k32;
 mod mxfp8_narrow;
 pub mod mxfp8_prefill;
 mod nvfp4;
+mod q8_narrow;
 
 pub use mxfp8_decode::{dec_mid_bf16, decode_launches};
 pub(crate) use tessera_device::{

@@ -1,5 +1,6 @@
 //! CUDA LM head picks, screened by an INT4 copy.
 
+mod dot_gate;
 mod dualhead;
 mod ec_mxfp8;
 mod fp8_g128_mma;

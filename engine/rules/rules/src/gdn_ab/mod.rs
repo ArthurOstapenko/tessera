@@ -11,7 +11,9 @@ use tessera_lower::{
 
 const SRC: &str = include_str!("gdn_ab.cu");
 const MAX_N: usize = 256;
-const MAX_ROWS: usize = 16;
+const UNROLLED_ROWS: usize = 16;
+const ROW_TILE: usize = 8;
+const MAX_GRID_Y: usize = 65_535;
 
 tessera_device::device_module!(
     gdn_ab_text,
@@ -26,6 +28,8 @@ tessera_lower::knob_table! {
     warps = 8, chip "sm_121";
     min_blocks = 4, knob 1..=16;
     min_blocks = 2, chip "sm_120";
+    max_rows = 32, knob 0..=u32::MAX as u64;
+    max_rows = 128, chip "sm_120";
 }
 
 tessera_lower::knob_table! {
@@ -82,14 +86,34 @@ impl GdnAb {
         use_wmma(self.rows, self.n, self.rate)
     }
 
+    fn row_tiled(&self) -> bool {
+        !self.rocm && self.rows > UNROLLED_ROWS
+    }
+
+    fn tile_rows(&self) -> usize {
+        if self.row_tiled() {
+            ROW_TILE
+        } else {
+            self.rows
+        }
+    }
+
     fn shared(&self) -> usize {
-        self.warps * if self.tiled() { 16 * 16 } else { self.rows } * 4
+        self.warps
+            * if self.tiled() {
+                16 * 16
+            } else {
+                self.tile_rows()
+            }
+            * 4
     }
 
     fn grid(&self) -> (usize, usize) {
         let cols = self.n + self.rate;
         if self.tiled() {
             (cols.div_ceil(16), self.rows.div_ceil(16))
+        } else if self.row_tiled() {
+            (cols, self.rows.div_ceil(ROW_TILE))
         } else {
             (cols, 1)
         }
@@ -142,7 +166,7 @@ fn gab_source(k: &GdnAb) -> Source {
         (false, _, false) => "cuda_gdn_ab_f32",
     };
     let blk = (!k.rocm).then_some(("GAB_BLK", k.min_blocks));
-    let rows = (k.rows > 1 && !k.tiled()).then_some(("GAB_ROWS", k.rows));
+    let rows = (k.tile_rows() > 1 && !k.tiled()).then_some(("GAB_ROWS", k.tile_rows()));
     let rate = (k.rate != k.n).then_some(("GAB_RATE", k.rate));
     let waves = k
         .rocm
@@ -155,6 +179,7 @@ fn gab_source(k: &GdnAb) -> Source {
         .chain(rows)
         .chain(rate)
         .chain(k.tiled().then_some(("GAB_TILED", 1)))
+        .chain(k.row_tiled().then_some(("GAB_ROW_TILED", 1)))
         .chain(waves)
         .chain(planar.then_some(("GAB_PLANAR", 1)))
         .chain(mx8_code(k.w_form));
@@ -193,7 +218,7 @@ fn gab_launches(k: &GdnAb, step: &Step) -> Vec<Launch> {
         Arg::value(&k.decay_scale),
         Arg::count(k.flags as usize),
     ];
-    if k.tiled() {
+    if k.tiled() || k.row_tiled() {
         args.push(Arg::count(k.rows));
     }
     vec![Launch {
@@ -226,7 +251,7 @@ fn gab_load(k: &GdnAb, _: usize) -> Option<Load> {
         4
     };
     let (gx, gy) = k.grid();
-    let r = k.rows as f64;
+    let r = k.tile_rows() as f64;
     Some(Load {
         threads: gx * gy * threads,
         group: threads,
@@ -392,12 +417,21 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     };
     let k_align = if is_mx8_or_planar(w_form) { 32 } else { 8 };
     let rows = tree.elements(x).checked_div(k)?;
+    let rows_ok = if rocm {
+        rows <= UNROLLED_ROWS
+    } else {
+        let tune = GdnAbTune::at(&tree.knobs, crate::plan_target(tree, rows));
+        rows <= tune.max_rows()
+            && rows.div_ceil(ROW_TILE) <= MAX_GRID_Y
+            && u32::try_from(rows).is_ok()
+            && rows.checked_mul(k).and_then(|v| v.checked_mul(4)).is_some()
+    };
     if n == 0
         || n > MAX_N
         || k == 0
         || !k.is_multiple_of(k_align)
         || rows == 0
-        || rows > MAX_ROWS
+        || !rows_ok
         || tree.elements(x) != rows * k
         || tree.elements(at) != rows * n
     {
@@ -464,7 +498,12 @@ fn make_draft(tree: &Tree, rate: T, wb: T, decay: DecayMatch, rocm: bool) -> Opt
         (warps, 0, rt.waves_per_eu())
     } else {
         let tune = GdnAbTune::at(&tree.knobs, target);
-        (tune.warps(), tune.min_blocks(), None)
+        let warps = if rows > UNROLLED_ROWS {
+            tune.warps().min(k.div_ceil(256)).max(1)
+        } else {
+            tune.warps()
+        };
+        (warps, tune.min_blocks(), None)
     };
     let kernel = GdnAb {
         rows,

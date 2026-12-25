@@ -285,7 +285,6 @@ fn mxfp8_narrow_parity() {
 
 #[test]
 fn hc_down_inject_parity() {
-    use tessera_interp::run;
     use tessera_testkit::graphs::named_down_inject;
     let mx8 = named("mxfp8").unwrap();
     let plat = narrow_plat("sm_120", Some("NVIDIA RTX PRO 6000"), 188, 1792e9);
@@ -295,44 +294,29 @@ fn hc_down_inject_parity() {
         (true, false, 576u64, 32u64, 4u64),
         (false, true, 512u64, 64u64, 4u64),
     ] {
-        let mk_g = |bf16| named_down_inject([hidden, rank, inject], inject_first, bf16, 1);
-        let g = mk_g(bf16_io);
+        let g = named_down_inject([hidden, rank, inject], inject_first, bf16_io, 1);
         let act = if bf16_io { BF16_FORM } else { F32_FORM };
         let mut pins = Pins::all(act);
         pins.weights = BF16_FORM;
         let pins = pins.pin("down", mx8);
         let dev = Device::guess(&Settings::default())
             .on(plat.clone())
-            .pinned(pins.clone());
+            .pinned(pins);
         let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
         let ns_got = names(&plan);
         assert!(ns_got.contains(&"cuda_hc_down_inject_mxfp8"), "{ns_got:?}");
-        let Some(s) = cuda_settings() else { continue };
-        let dev = Device::guess(&s).pinned(pins);
-        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        let st = plan
-            .steps
-            .iter()
-            .find(|s| s.rule == "cuda_hc_down_inject_mxfp8")
-            .unwrap();
-        assert_eq!(step_text(st).contains("#define X_BF16 1"), bf16_io);
-        assert!(!step_text(st).contains("#define DN_BF16 1"));
-        let k = (4 * hidden) as usize;
-        let w_dn = rand_tensor(&mut rng, vec![rank as usize, k], 0.25, mx8);
-        let w_inj = rand_tensor(&mut rng, vec![inject as usize, k], 0.25, BF16_FORM);
-        let x_f32 = rand_tensor(&mut rng, vec![1, k], 0.5, act);
-        let x_gpu = act_in(vec![1, k], x_f32.floats().unwrap(), bf16_io);
-        let ws = [w_dn.clone(), w_inj.clone()];
-        let want = run(&mk_g(false), &ws, 0, std::slice::from_ref(&x_f32)).unwrap();
-        let mut rt = tessera_run::open(plan, &s).unwrap();
-        rt.load(0, w_dn.view()).unwrap();
-        rt.load(1, w_inj.view()).unwrap();
-        let got = rt.run(&[x_gpu.view()]).unwrap();
-        let tol = if bf16_io { 5e-2 } else { 2e-3 };
-        for (i, (g_t, w_t)) in got.iter().zip(&want).enumerate() {
-            let (wf, gf) = (w_t.view().to_f32().unwrap(), g_t.view().to_f32().unwrap());
-            let label = format!("hc_di if={inject_first} bf16={bf16_io} out={i}");
-            assert_close(&wf, &gf, 0.9999, tol, &label);
+        let case = common::HcDiCase {
+            rule: "cuda_hc_down_inject_mxfp8",
+            down_form: mx8,
+            m: 1,
+            dims: [hidden, rank, inject],
+            inject_first,
+            bf16_io,
+            compute: tessera_lower::Compute::Exact,
+            check_spills: false,
+        };
+        if let Some(text) = common::run_hc_di_cuda(&mut rng, &case) {
+            assert!(!text.contains("#define DN_BF16 1"));
         }
     }
 }

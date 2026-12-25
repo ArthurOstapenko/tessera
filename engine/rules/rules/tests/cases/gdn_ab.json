@@ -309,5 +309,27 @@
     "gain": {"inputs": 0.5, "weights": 0.25},
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_f32"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
+  },
+  {
+    "name": "r29_bf16",
+    "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 64}},
+    "sizes": {"Rows": 29},
+    "platform": "gb10",
+    "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_bf16"}},
+    "tol": {"abs": 0.04, "peak": 0.0}
+  },
+  {
+    "name": "r48_bf16",
+    "graph": {"gdn_ab": {"k": 2048, "n": 32, "max_rows": 64}},
+    "sizes": {"Rows": 48},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX PRO 6000", "units": 188, "bandwidth": 1792000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_bf16"}},
+    "tol": {"abs": 0.04, "peak": 0.0}
   }
 ]

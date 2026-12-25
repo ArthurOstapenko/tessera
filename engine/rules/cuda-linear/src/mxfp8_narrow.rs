@@ -195,7 +195,7 @@ fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
     })
 }
 
-fn narrow_mid_bf16(tree: &Tree, at: T, mat: T, mode: u32) -> Option<u8> {
+pub(crate) fn narrow_mid_bf16(tree: &Tree, at: T, mat: T, mode: u32) -> Option<u8> {
     if mode == 0 {
         return Some(0);
     }
@@ -565,7 +565,42 @@ tessera_composites::want! {
     }
 }
 
-fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+/// Matched `hc_down_inject` site shared across narrow weight formats.
+pub(crate) struct HcDiSite {
+    pub x: T,
+    pub w_dn: T,
+    pub w_inj: T,
+    pub m: usize,
+    pub n_dn: usize,
+    pub n_inj: usize,
+    pub k: usize,
+    pub s1_dn: f32,
+    pub s1_inj: f32,
+    pub s2_inj: f32,
+    pub x_bf16: bool,
+    pub dn_bf16: bool,
+    pub inj_bf16: bool,
+    pub down_main: bool,
+    pub main: usize,
+    pub other: (T, usize),
+    pub form: &'static dyn Stored,
+}
+
+impl HcDiSite {
+    /// Wraps `kernel` in a dual-output draft for this site.
+    pub(crate) fn draft(self, kernel: impl Kernel + 'static) -> Draft {
+        Draft::new(kernel, [self.x, self.w_dn, self.w_inj], self.main)
+            .also(self.other.0, self.other.1)
+    }
+}
+
+/// Matches `hc_down_inject` when `w_ok` accepts the down weight.
+pub(crate) fn match_hc_di(
+    tree: &Tree,
+    at: T,
+    want: &tessera_composites::Want,
+    w_ok: impl FnOnce(&dyn Stored) -> bool,
+) -> Option<HcDiSite> {
     let tessera_composites::Named {
         inputs: [x, w_dn, w_inj],
         outputs: [down, inject],
@@ -574,59 +609,57 @@ fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         taps: [],
         compute: _,
         body: _,
-    } = tessera_composites::Named::find(tree, at, &DOWN_INJECT)?;
+    } = tessera_composites::Named::find(tree, at, want)?;
     let (w_dn_node, w_inj_node) = (tree.node(w_dn), tree.node(w_inj));
     if !tree.leaf(w_dn)
         || !tree.leaf(w_inj)
-        || !mx8_weight(w_dn_node.form)
+        || !w_ok(w_dn_node.form)
         || w_inj_node.form.name() != BF16_FORM.name()
     {
         return None;
     }
-    let ([n_dn, k], [n_inj, k_inj]) = (w_dn_node.shape.as_slice(), w_inj_node.shape.as_slice())
+    let (&[n_dn, k], &[n_inj, k_inj]) = (w_dn_node.shape.as_slice(), w_inj_node.shape.as_slice())
     else {
         return None;
     };
-    let (n_dn, k, n_inj, k_inj) = (*n_dn, *k, *n_inj, *k_inj);
-    if n_dn == 0
-        || n_inj == 0
-        || k < 256
-        || !k.is_multiple_of(256)
-        || k != k_inj
-        || tree.node(x).shape.last() != Some(&k)
-        || tree.elements(x) != k
-        || tree.elements(down) != n_dn
-        || tree.elements(inject) != n_inj
+    if n_dn == 0 || n_inj == 0 || k == 0 || k != k_inj || tree.node(x).shape.last() != Some(&k) {
+        return None;
+    }
+    let x_el = tree.elements(x);
+    let m = x_el.checked_div(k)?;
+    if m == 0
+        || x_el != m.checked_mul(k)?
+        || tree.elements(down) != m.checked_mul(n_dn)?
+        || tree.elements(inject) != m.checked_mul(n_inj)?
     {
         return None;
     }
-    let total_n = n_dn.checked_add(n_inj)?;
-    if total_n > i32::MAX as usize {
-        return None;
-    }
-    check_bounds(1, n_dn, k)?;
+    n_dn.checked_add(n_inj)?;
     n_inj.checked_mul(k)?.checked_mul(2)?;
     let x_bf16 = plain_bf16(tree.node(x).form)?;
     let dn_bf16 = plain_bf16(writable(tree.node(down).form))?;
     let inj_bf16 = plain_bf16(writable(tree.node(inject).form))?;
     let down_main = down == at;
     let (main, other) = if down_main {
-        (n_dn, (inject, n_inj))
+        (m * n_dn, (inject, m * n_inj))
     } else {
-        (n_inj, (down, n_dn))
+        (m * n_inj, (down, m * n_dn))
     };
-    if tree.outputs.iter().any(|(o, _)| *o == other.0) {
+    if tree.outputs.iter().any(|&(o, _)| o == other.0) {
         return None;
     }
-    let tgt = Target {
-        rows: 1,
-        chip: &tree.chip,
-    };
-    let tune = NarrowTune::at(&tree.knobs, tgt);
-    if n_dn > tune.max_narrow_n().min(i32::MAX as usize) || k < tune.min_narrow_k() {
+    if other.0.0 < at.0
+        && ((other.0.0 + 1)..at.0)
+            .map(T)
+            .any(|u| tree.node(u).args.contains(&other.0))
+    {
         return None;
     }
-    let kernel = HcDownInjectMx8 {
+    Some(HcDiSite {
+        x,
+        w_dn,
+        w_inj,
+        m,
         n_dn,
         n_inj,
         k,
@@ -637,12 +670,41 @@ fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         dn_bf16,
         inj_bf16,
         down_main,
-        cfg: narrow_cfg(&tune, k, &tree.chip),
+        main,
+        other,
         form: w_dn_node.form,
+    })
+}
+
+fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let s = match_hc_di(tree, at, &DOWN_INJECT, mx8_weight)?;
+    if s.m != 1 || s.k < 256 || !s.k.is_multiple_of(256) || s.n_dn + s.n_inj > i32::MAX as usize {
+        return None;
+    }
+    check_bounds(1, s.n_dn, s.k)?;
+    let tgt = Target {
+        rows: 1,
+        chip: &tree.chip,
     };
-    Some(vec![
-        Draft::new(kernel, [x, w_dn, w_inj], main).also(other.0, other.1),
-    ])
+    let tune = NarrowTune::at(&tree.knobs, tgt);
+    if s.n_dn > tune.max_narrow_n().min(i32::MAX as usize) || s.k < tune.min_narrow_k() {
+        return None;
+    }
+    let kernel = HcDownInjectMx8 {
+        n_dn: s.n_dn,
+        n_inj: s.n_inj,
+        k: s.k,
+        s1_dn: s.s1_dn,
+        s1_inj: s.s1_inj,
+        s2_inj: s.s2_inj,
+        x_bf16: s.x_bf16,
+        dn_bf16: s.dn_bf16,
+        inj_bf16: s.inj_bf16,
+        down_main: s.down_main,
+        cfg: narrow_cfg(&tune, s.k, &tree.chip),
+        form: s.form,
+    };
+    Some(vec![s.draft(kernel)])
 }
 
 cuda_rule!("cuda_hc_down_inject_mxfp8", propose_hc_down_inject);
