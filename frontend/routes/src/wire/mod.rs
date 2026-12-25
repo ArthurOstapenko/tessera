@@ -12,7 +12,7 @@ pub(crate) use embed::parse_embeddings;
 use serde::Deserialize;
 use serde::de::{self, DeserializeOwned};
 use serde_json::{Map, Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::hash::{BuildHasher, RandomState};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_chat::{FunctionCall, Message, ToolCall};
 use tessera_engine::Penalties;
@@ -68,11 +68,11 @@ pub(crate) fn now() -> u64 {
     since.map_or(0, |d| d.as_secs())
 }
 
-/// A process-unique id that starts with `prefix`.
+/// An id that starts with `prefix`, then 128 random bits.
 pub(crate) fn next_id(prefix: &str) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_{:x}{n:x}", now())
+    let keys = RandomState::new();
+    let [a, b] = [0u8, 1].map(|half| keys.hash_one(half));
+    format!("{prefix}_{a:016x}{b:016x}")
 }
 
 /// Whether `value` changes nothing. `None`: an unknown field.
