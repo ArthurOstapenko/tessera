@@ -10,8 +10,8 @@ use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{
-    Composite, DType, DimExpr, Graph, NodeId, Op, PathSeg, Region, Row, Shape, Stage, TensorType,
-    View,
+    Composite, DType, DimExpr, Graph, NodeId, Op, Output, PathSeg, Region, Role, Row, Shape, Stage,
+    TensorType, View, Weight,
 };
 use tessera_interp::{Tensor, run};
 use tessera_linear as _;
@@ -21,7 +21,7 @@ use tessera_lower::{
     Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, Source, knob_faults, lower,
 };
 use tessera_rocm_kernels as _;
-use tessera_rule_cases::testing::names;
+use tessera_rule_cases::testing::{cuda::cuda_gb10, names};
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
 use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart};
 use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, push_node, wide_top_k};
@@ -401,6 +401,43 @@ fn hc_mix_exact_rejects() {
     for (which, rule) in [inject, inject, "cuda_hc_up_mix"].into_iter().enumerate() {
         let plan = lower(&scoped(pre.clone(), which), 0, &[(Rows, 2048)], &dev).unwrap();
         assert!(plan.steps.iter().all(|s| s.rule != rule), "matmul {which}");
+    }
+}
+/// Few rows fuse, except one FP32 row.
+#[test]
+fn up_mix_wins_gb10() {
+    for [bf16_down, bf16_hn] in [[false; 2], [true, false], [true; 2]] {
+        let q8 = Pins::all(named("q8_0").unwrap());
+        let dev = Device::default()
+            .on(cuda_gb10("sm_121"))
+            .pinned(if bf16_down { bf16_io(q8) } else { q8 })
+            .with_compute(Compute::Bf16);
+        let mut g = hc_mix(&HcMix {
+            part: HcPart::UpMix,
+            hidden: 2048,
+            rank: 256,
+            inject: 0,
+            batch: 0,
+            bf16_down,
+            bf16_hn,
+            bf16_weights: false,
+            max_rows: 128,
+            inject_first: false,
+        });
+        // Past the cache, so each launch reads its weights cold.
+        let ty = TensorType::new(vec![8192u64.into(); 2], DType::F32);
+        g.weights.push(Weight {
+            path: Vec::new(),
+            ty: ty.clone(),
+        });
+        let node = push_node(&mut g, Op::Weight(1), Vec::new(), ty);
+        let role = Role::Logits;
+        g.entries[0].outputs.push(Output { role, node });
+        for rows in [1, 2, 4, 8, 16] {
+            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            let fused = names(&plan) == ["cuda_hc_up_mix"];
+            assert_eq!(fused, bf16_down || rows > 1, "{rows} rows, {bf16_down}");
+        }
     }
 }
 type TopCase<'a> = (usize, usize, u64, &'a [&'a str], &'a str);

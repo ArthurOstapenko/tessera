@@ -32,7 +32,7 @@
     "compute": "bf16",
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_bf16"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
@@ -77,7 +77,7 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "kept": "f32", "named": []},
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_bf16"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
@@ -155,7 +155,7 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "compute": "bf16",
     "gain": {"inputs": 0.4, "weights": 0.2},
-    "want": {"all": [{"pick": {"kernel": "cuda_hc_down_inject", "entry": "cuda_hc_down_inject_bf16"}}, {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_f32"}}]},
+    "want": {"all": [{"pick": {"kernel": "cuda_hc_down_inject", "entry": "cuda_hc_down_inject_bf16"}}, {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}}]},
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
@@ -165,7 +165,7 @@
     "platform": "gb10",
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "gain": {"inputs": 0.4, "weights": 0.2},
-    "want": {"all": [{"pick": {"kernel": "cuda_hc_down_inject", "entry": "cuda_hc_down_inject_bf16"}}, {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_bf16"}}]},
+    "want": {"all": [{"pick": {"kernel": "cuda_hc_down_inject", "entry": "cuda_hc_down_inject_bf16"}}, {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}}]},
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
@@ -187,7 +187,7 @@
     "platform": "gb10",
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "kept": "f32", "named": []},
     "gain": {"inputs": 0.4, "weights": 0.2},
-    "want": {"all": [{"pick": {"kernel": "cuda_hc_down_inject", "entry": "cuda_hc_down_inject_bf16"}}, {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_bf16"}}]},
+    "want": {"all": [{"pick": {"kernel": "cuda_hc_down_inject", "entry": "cuda_hc_down_inject_bf16"}}, {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}}]},
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
@@ -374,7 +374,7 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "bf16", "kept": "f32", "named": []},
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_bf16"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
@@ -397,7 +397,19 @@
     "compute": "bf16",
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_f32"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "up_128_320_r200_ff_bf16",
+    "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 320, "inject": 0, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": true, "max_rows": 2048}},
+    "sizes": {"Rows": 200},
+    "platform": "rtx5090",
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.2},
+    "spread": [["input:0", 0.0, 0.25]],
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
@@ -489,7 +501,7 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_bf16"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
@@ -512,7 +524,7 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_bf16"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
@@ -539,7 +551,6 @@
   },
   {
     "name": "up_q8_128_256_r130_bb_out16_exact",
-    "reason": "rows 130 checks multi-tile partial row tail across 64-row blocks",
     "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 256, "inject": 0, "batch": 0, "bf16_down": true, "bf16_hn": true, "bf16_weights": false, "max_rows": 2048}},
     "sizes": {"Rows": 130},
     "platform": "gb10",
@@ -562,26 +573,75 @@
   },
   {
     "name": "up_q8_128_256_r16_bb_exact",
-    "reason": "rows 16 verifies small-batch fused Q8 selection above q8_min_rows",
     "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 256, "inject": 0, "batch": 0, "bf16_down": true, "bf16_hn": true, "bf16_weights": false, "max_rows": 2048}},
     "sizes": {"Rows": 16},
     "platform": "gb10",
     "pins": {"weights": "q8_0", "activations": null, "outputs": "bf16", "kept": "f32", "named": []},
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_q8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_q8_dec"}},
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "up_q8_128_256_r1_ff_declines",
-    "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 256, "inject": 0, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": false, "max_rows": 2048}},
+    "name": "up_q8_128_256_r1_bb_exact",
+    "reason": "one row takes the Q8_0 decode entry only with BF16 down",
+    "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 256, "inject": 0, "batch": 0, "bf16_down": true, "bf16_hn": true, "bf16_weights": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
+    "platform": "gb10",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "bf16", "kept": "f32", "named": []},
+    "gain": {"inputs": 0.5, "weights": 0.2},
+    "spread": [["input:0", 0.0, 0.25]],
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_q8_dec"}},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "up_q8_128_256_r2_ff_bf16",
+    "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 256, "inject": 0, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": false, "max_rows": 2048}},
+    "sizes": {"Rows": 2},
     "platform": "gb10",
     "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "compute": "bf16",
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"decline": "cuda_hc_up_mix"}
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_q8_dec"}},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "up_q8_128_256_r33_ff_bf16",
+    "reason": "rows 33 fills a 32-row group and starts a second one in the Q8_0 decode entry",
+    "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 256, "inject": 0, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": false, "max_rows": 2048}},
+    "sizes": {"Rows": 33},
+    "platform": "gb10",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.2},
+    "spread": [["input:0", 0.0, 0.25]],
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_q8_dec"}},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "up_q8_128_256_r600_ff_bf16",
+    "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 256, "inject": 0, "batch": 0, "bf16_down": false, "bf16_hn": false, "bf16_weights": false, "max_rows": 2048}},
+    "sizes": {"Rows": 600},
+    "platform": "rtx5090",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.2},
+    "spread": [["input:0", 0.0, 0.25]],
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
+    "tol": {"abs": 0.02, "peak": 0.0}
+  },
+  {
+    "name": "up_q8_128_512_r9_fb_bf16",
+    "graph": {"hc_mix": {"part": "up_mix", "hidden": 128, "rank": 512, "inject": 0, "batch": 0, "bf16_down": false, "bf16_hn": true, "bf16_weights": false, "max_rows": 2048}},
+    "sizes": {"Rows": 9},
+    "platform": "gb10",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.2},
+    "spread": [["input:0", 0.0, 0.25]],
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_q8_dec"}},
+    "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
     "name": "up_q8_2048_256_r2048_bb_out16_exact",
@@ -591,7 +651,7 @@
     "pins": {"weights": "q8_0", "activations": null, "outputs": "bf16", "kept": "f32", "named": []},
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_q8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
     "tol": {"abs": 0.025, "peak": 0.0}
   },
   {
@@ -629,6 +689,16 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
+    "name": "up_q8_96_96_r7_bb_exact_declines",
+    "graph": {"hc_mix": {"part": "up_mix", "hidden": 96, "rank": 96, "inject": 0, "batch": 0, "bf16_down": true, "bf16_hn": true, "bf16_weights": false, "max_rows": 2048}},
+    "sizes": {"Rows": 7},
+    "platform": "gb10",
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "gain": {"inputs": 0.5, "weights": 0.2},
+    "spread": [["input:0", 0.0, 0.25]],
+    "want": {"decline": "cuda_hc_up_mix"}
+  },
+  {
     "name": "up_q8_96_96_r8_bb_out16_exact",
     "reason": "rows 8 and rank 96 check CUDA Q8_0 minimum tall rows and odd-block tail",
     "graph": {"hc_mix": {"part": "up_mix", "hidden": 96, "rank": 96, "inject": 0, "batch": 0, "bf16_down": true, "bf16_hn": true, "bf16_weights": false, "max_rows": 2048}},
@@ -648,7 +718,7 @@
     "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "gain": {"inputs": 0.5, "weights": 0.2},
     "spread": [["input:0", 0.0, 0.25]],
-    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_q8_bf16"}},
+    "want": {"pick": {"kernel": "cuda_hc_up_mix", "entry": "cuda_hc_up_mix_tile"}},
     "tol": {"abs": 0.025, "peak": 0.0}
   }
 ]

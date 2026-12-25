@@ -10,6 +10,9 @@ use tessera_lower::{
 
 mod up_mix;
 
+tessera_lower::kernel_header!("cuda-kernels", "hc_mix/up_mix_tile.cuh");
+tessera_lower::kernel_header!("cuda-kernels", "hc_mix/up_mix_dec.cuh");
+
 const THREADS: usize = 256;
 const DOWN_INJ_SMEM: usize = 3 * (128 + 128) * 32 * 2;
 const UP_MIX_SMEM: usize = 2 * (128 + 64) * 32 * 4;

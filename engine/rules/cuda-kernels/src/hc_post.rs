@@ -102,6 +102,12 @@ impl RocmTune<'_> {
 }
 
 tessera_lower::knob_table! {
+    kernel "cuda_hc_post_norm" as CudaNormTune;
+    gain_ahead = 0, knob 0..=1;
+    gain_ahead = 1, rows 1..=16, chip "sm_120";
+}
+
+tessera_lower::knob_table! {
     kernel "hc_post_slots" as HcSlotsTune;
     fast_slots = 1, knob 0..=1;
     max_slots = 4, knob 1..=4;
@@ -609,7 +615,7 @@ fn check_post_plain(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     source = hc_pn_source(self),
     launches = hc_pn_launches,
     load = hc_pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, (self.rocm, self.rocm_waves, self.rocm_tune, self.slots, self.fold))),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, (self.rocm, self.rocm_waves, self.rocm_tune, self.slots, self.fold, self.gain_ahead))),
     row_slice = (rows, 1, if self.fold { self.rows + 1 } else { 1 }, 0b11_0111, 0, 0),
     stream_io = (if self.fold { 0 } else { norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, false) * 0b01_0011 }, if self.fold { 0 } else { norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, false) * 2 }),
     pdl,
@@ -629,6 +635,8 @@ struct HcPostNorm {
     slots: usize,
     /// Whether output 0 is the next matmul's MXFP8 prep.
     fold: bool,
+    /// Whether the gain loads before the norm.
+    gain_ahead: bool,
 }
 
 fn hc_pn_source(k: &HcPostNorm) -> Source {
@@ -649,6 +657,9 @@ fn hc_pn_source(k: &HcPostNorm) -> Source {
     );
     if k.fold {
         s = with_cuda_define(s, "HCP_FOLD", 1);
+    }
+    if k.gain_ahead {
+        s = with_cuda_define(s, "HCP_GAIN_AHEAD", 1);
     }
     s
 }
@@ -791,6 +802,7 @@ fn pn_draft(tree: &Tree, at: T, rocm: bool, peel: bool, fold: Option<usize>) -> 
     }
     let (tune, rocm_waves, rocm_tune, slots) =
         norm_setup(tree, m.pm.rows, m.pm.hidden, rocm, false);
+    let knobs = CudaNormTune::at(&tree.knobs, plan_target(tree, m.pm.rows));
     let kernel = HcPostNorm {
         rows: m.pm.rows,
         hc: m.pm.hc,
@@ -804,6 +816,7 @@ fn pn_draft(tree: &Tree, at: T, rocm: bool, peel: bool, fold: Option<usize>) -> 
         rocm_tune,
         slots,
         fold: fold.is_some(),
+        gain_ahead: !rocm && fold.is_none() && knobs.gain_ahead() != 0,
     };
     let mut draft = Draft::new(kernel, reads, fold.unwrap_or(m.pm.total));
     draft.also.extend(fold.map(|_| (at, m.pm.total)));

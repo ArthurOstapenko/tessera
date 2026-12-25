@@ -4,6 +4,8 @@
 #include <tessera/1/matmul>
 #include <tessera/1/mma>
 #include "hc_mix/up_mix_q8.cuh"
+#include "hc_mix/up_mix_dec.cuh"
+#include "hc_mix/up_mix_tile.cuh"
 
 using namespace tessera;
 
@@ -30,20 +32,6 @@ TESSERA_FN void hc_cp_wait2() {
 #endif
 }
 #endif
-
-TESSERA_FN float hc_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
-
-TESSERA_FN void hc_store1(void* dst, u64 idx, float v, bool bf16) {
-    if (bf16) {
-#if defined(TESSERA_CUDA)
-        reinterpret_cast<u16*>(dst)[idx] = mma::f32_to_bf16(v);
-#else
-        reinterpret_cast<u16*>(dst)[idx] = prim::to_bf16(v);
-#endif
-    } else {
-        reinterpret_cast<float*>(dst)[idx] = v;
-    }
-}
 
 TESSERA_FN float4 hc_ld_f4_cs(const float* p) {
 #if defined(__CUDA_ARCH__)
@@ -913,6 +901,17 @@ HC_UP_DEF(cuda_hc_up_mix_f32, false, false)
 HC_UP_DEF(cuda_hc_up_mix_bf16, true, false)
 HC_UP_DEF(cuda_hc_up_mix_q8_f32, false, true)
 HC_UP_DEF(cuda_hc_up_mix_q8_bf16, true, true)
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up_mix_tile(
+    const void* __restrict__ down_p, const void* __restrict__ w_up, const void* __restrict__ hn_p,
+    void* __restrict__ out_p, u32 m, u32 hidden, u32 k, u32 flags) {
+    static_assert(HCM_THREADS == 256, "cuda_hc_up_mix_tile assumes 256 threads");
+    __shared__ hut_stage sm[2];
+    if (HCM_UNPACK && (flags & 8u)) hut_unpack(static_cast<const u8*>(w_up), out_p, (hidden >> 3u) * k);
+    else hut_body(down_p, w_up, hn_p, out_p, m, hidden, k, sm);
+}
+#endif
 
 #ifndef HCM_DEC_GROUPS
 #define HCM_DEC_GROUPS HCM_GROUPS

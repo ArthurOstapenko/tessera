@@ -22,6 +22,35 @@ TESSERA_FN uint4 hc_pack_mma8(float4 v0, float4 v1) {
 #endif
 }
 
+TESSERA_FN float hc_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+TESSERA_FN void hc_store1(void* dst, tessera::u64 idx, float v, bool bf16) {
+    if (bf16) {
+#if defined(TESSERA_CUDA)
+        reinterpret_cast<tessera::u16*>(dst)[idx] = tessera::mma::f32_to_bf16(v);
+#else
+        reinterpret_cast<tessera::u16*>(dst)[idx] = tessera::prim::to_bf16(v);
+#endif
+    } else {
+        reinterpret_cast<float*>(dst)[idx] = v;
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Loads the column fragments of one or two 8-row blocks.
+template <tessera::u32 NB>
+TESSERA_FN void hc_ld_rows(tessera::u32 (&b)[NB][2], const void* p) {
+    if constexpr (NB == 1u) {
+        tessera::mma::ldmatrix_x2(b[0], p);
+    } else {
+        tessera::u32 f[4];
+        tessera::mma::ldmatrix_x4(f, p);
+        b[0][0] = f[0]; b[0][1] = f[1];
+        b[1][0] = f[2]; b[1][1] = f[3];
+    }
+}
+#endif
+
 }  // namespace
 
 #endif  // defined(TESSERA_CUDA) || defined(TESSERA_HIP)

@@ -41,6 +41,9 @@
 #ifndef HCP_NORM_INJ_MIN_BLOCKS
 #define HCP_NORM_INJ_MIN_BLOCKS 3
 #endif
+#ifndef HCP_GAIN_AHEAD
+#define HCP_GAIN_AHEAD 0
+#endif
 #define HCP_INJ_BLK ((HCP_SLOTS > 2u) ? 1 : ((HCP_SLOTS > 1u && HCP_NORM_INJ_MIN_BLOCKS > 2) ? 2 : HCP_NORM_INJ_MIN_BLOCKS))
 #if defined(TESSERA_HIP) && defined(HCP_NORM_INJ_WAVES)
 #define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS) __attribute__((amdgpu_waves_per_eu(HCP_NORM_INJ_WAVES, 16)))
@@ -198,6 +201,7 @@ TESSERA_FN float hc_dot8_bf16(float4 n0, float4 n1, uint4 wv) {
     return fmaf(wb.x, n1.x, fmaf(wb.y, n1.y, fmaf(wb.z, n1.z, fmaf(wb.w, n1.w, s))));
 }
 
+template <bool DIRECT = false>
 TESSERA_FN float hc_block_sum(float v, float* ws, u32 warp, u32 lane) {
 #if defined(TESSERA_CUDA)
 #pragma unroll
@@ -207,6 +211,11 @@ TESSERA_FN float hc_block_sum(float v, float* ws, u32 warp, u32 lane) {
 #endif
     if (lane == 0u) ws[warp] = v;
     prim::block_sync();
+    if constexpr (DIRECT) {
+        // The order of the shuffles below.
+        float4 a = reinterpret_cast<const float4*>(ws)[0], b = reinterpret_cast<const float4*>(ws)[1];
+        return ((a.x + b.x) + (a.z + b.z)) + ((a.y + b.y) + (a.w + b.w));
+    }
     float tot = (lane < HCP_NORM_WARPS) ? ws[lane] : 0.0f;
 #if defined(TESSERA_CUDA)
 #pragma unroll
@@ -239,10 +248,11 @@ TESSERA_FN float hc_block_max(float v, float* ws, u32 warp, u32 lane) {
     return mx;
 }
 
+template <bool DIRECT = false>
 TESSERA_FN float hc_rms_inv_fast(
     float s, const float4 (&o0)[HCP_SLOTS], const float4 (&o1)[HCP_SLOTS], u32 tid, u32 hidden,
     float eps, float* ws, u32 warp, u32 lane) {
-    float tot = hc_block_sum(s, ws, warp, lane);
+    float tot = hc_block_sum<DIRECT>(s, ws, warp, lane);
     if (isfinite(tot)) return rsqrtf(tot / float(hidden) + eps);
     prim::block_sync();
     float am = 0.0f;
@@ -440,7 +450,9 @@ TESSERA_FN void hc_norm_body(
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     constexpr u32 WS_COLS = INJECT ? 4u : 1u;
-    __shared__ float ws[HCP_NORM_WARPS * WS_COLS];
+    constexpr bool AHEAD = HCP_GAIN_AHEAD != 0 && !INJECT;
+    __shared__ alignas(AHEAD ? 16 : 4) float ws[HCP_NORM_WARPS * WS_COLS];
+    float4 g0[HCP_SLOTS], g1[HCP_SLOTS];
     float sg = 0.0f;
     if constexpr (GATED) sg = hc_sigmoid(hc_ld1(gate, r, (flags & 128u) != 0u));
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -513,6 +525,7 @@ TESSERA_FN void hc_norm_body(
                     if (c < hidden) {
                         float4 hp0, hp1;
                         hc_ld8<HCP_NT_LD>(hyper, off_h + c, (flags & 1u) != 0u, hp0, hp1);
+                        if constexpr (AHEAD) hc_ld8(gain, u64(h) * hidden + c, (flags & 8u) != 0u, g0[sl], g1[sl]);
                         o0[sl] = hc_axpy4(hp0, y0[sl], iv);
                         o1[sl] = hc_axpy4(hp1, y1[sl], iv);
                         hc_st8_round<HCP_NT_HYP>(hyper_next, off_h + c, (flags & 32u) != 0u, o0[sl], o1[sl]);
@@ -521,16 +534,15 @@ TESSERA_FN void hc_norm_body(
                     }
                 }
                 float* rws = INJECT ? (ws + (hi & 1u) * HCP_NORM_WARPS) : ws;
-                float inv = hc_rms_inv_fast(s, o0, o1, tid, hidden, eps, rws, warp, lane);
+                float inv = hc_rms_inv_fast<AHEAD && HCP_NORM_WARPS == 8u>(s, o0, o1, tid, hidden, eps, rws, warp, lane);
 #pragma unroll
                 for (u32 sl = 0u; sl < HCP_SLOTS; ++sl) {
                     u32 c = (tid + sl * HCP_NORM_THREADS) << 3u;
                     if (c < hidden) {
                         u64 col = u64(h) * hidden + c;
-                        float4 ga, gb;
-                        hc_ld8(gain, col, (flags & 8u) != 0u, ga, gb);
-                        o0[sl] = hc_gain4(o0[sl], ga, inv);
-                        o1[sl] = hc_gain4(o1[sl], gb, inv);
+                        if constexpr (!AHEAD) hc_ld8(gain, col, (flags & 8u) != 0u, g0[sl], g1[sl]);
+                        o0[sl] = hc_gain4(o0[sl], g0[sl], inv);
+                        o1[sl] = hc_gain4(o1[sl], g1[sl], inv);
                         if constexpr (!INJECT) {
 #if defined(HCP_FOLD)
                             hc_st8_round<HCP_NT_HN>(hn, off_h + c, (flags & 16u) != 0u, o0[sl], o1[sl]);
