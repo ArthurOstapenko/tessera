@@ -608,11 +608,18 @@ impl RemoteStore {
             return Ok(0);
         }
         let mut plan: Vec<(usize, PageKey, u64)> = Vec::with_capacity(keys.len());
+        let mut held = 0u64;
         for (i, &key) in keys.iter().enumerate() {
             if self.entries.contains_key(&key) {
                 self.lru.touch(key);
+                held += 1;
                 continue;
             }
+            // Past the lease, a new page would evict this batch.
+            if held >= self.max_slots {
+                break;
+            }
+            held += 1;
             let Some(slot) = self.alloc_slot() else {
                 break;
             };

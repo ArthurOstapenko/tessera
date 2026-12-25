@@ -505,7 +505,8 @@ fn serve_conn(mut s: TcpStream, seg_bytes: usize, max_bytes: usize) {
                 let (off, len) = (a as usize, b as usize);
                 assert!(off / span == (off + len - 1) / span);
                 s.read_exact(&mut mem[off..off + len]).unwrap();
-                write_hdr(&mut s, 0, 0, 0, 0);
+                // A page that starts with 0xEE fails to write.
+                write_hdr(&mut s, if mem[off] == 0xEE { 4 } else { 0 }, 0, 0, 0);
             }
             4 => {
                 let (off, len) = (a as usize, b as usize);
@@ -529,6 +530,20 @@ fn serve_conn(mut s: TcpStream, seg_bytes: usize, max_bytes: usize) {
             _ => break,
         }
     }
+}
+
+/// A failed batch frees each of its slots once.
+#[test]
+fn remote_failed_batch() {
+    let addr = spawn_mock(1 << 20, 1 << 20);
+    let mut store = remote::RemoteStore::open(&addr.to_string(), 32, None, 0, 1, Some(16)).unwrap();
+    let keys = page_keys([3, 5], &[1, 2, 3, 4, 5, 6], 1);
+    let pages = |b: [u8; 3]| b.iter().flat_map(|&x| [x; 16]).collect::<Vec<u8>>();
+    assert!(store.save_many(&keys[..3], &pages([1, 0xEE, 3]), 16).is_err());
+    store.save_many(&keys[3..], &pages([4, 5, 6]), 16).unwrap();
+    let mut got = [0u8; 16];
+    assert!(store.load(keys[3], &mut got).unwrap());
+    assert_eq!(got, [4; 16]);
 }
 
 #[test]
