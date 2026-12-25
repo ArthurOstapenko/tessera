@@ -1,10 +1,11 @@
 //! Adaptive suffix-match drafting for speculative decoding.
 
+mod sam;
 #[cfg(test)]
 mod suffix_test;
 
 use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, SkipEvent, SpecLen, SpecStats};
-use std::collections::HashMap;
+use sam::SuffixSam;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Hooks, TapsBuf};
 use tessera_run::Run;
@@ -12,11 +13,8 @@ use tessera_run::Run;
 /// Initial cold-start suffix extension length.
 const PROBE_K: usize = 3;
 
-/// Maximum backward match window checked per candidate.
+/// Tie-break window cap for default suffix mode (`max_k <= 15`).
 const MAX_NEEDLE: usize = 16;
-
-/// Extended backward match window for high-M suffix mode.
-const HIGH_M_NEEDLE_MAX: usize = 32;
 
 /// Match length unlocking high-M proposals above default cap.
 const HIGH_M_NEEDLE: usize = 8;
@@ -24,14 +22,8 @@ const HIGH_M_NEEDLE: usize = 8;
 /// Intermediate cap while warming up high-M suffix runs.
 const WARM_HIGH_CAP: usize = 32;
 
-/// Recent occurrence slots stored per n-gram hash.
-const SLOTS: usize = 4;
-
 /// Local edit-recovery window around the copy cursor.
 const CURSOR_WINDOW: usize = 64;
-
-/// Bounded L3-resident table cap (`12.5 MiB` retained, `<= 19 MiB` peak).
-const MAX_ENTRIES: usize = 262_144;
 
 /// Runtime suffix-matching thresholds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,31 +245,12 @@ impl Default for SuffixCfg {
     }
 }
 
-/// FNV-1a hash of `len` tokens ending at `end`.
-fn hash_at(history: &[u32], extra: &[u32], end: usize, len: usize) -> u64 {
-    let start = end - len;
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for idx in start..end {
-        let tok = if idx < history.len() {
-            history[idx]
-        } else {
-            extra[idx - history.len()]
-        };
-        for b in tok.to_le_bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    h
-}
-
-/// Per-sequence n-gram index and adaptive suffix controller.
+/// Per-sequence suffix automaton index and adaptive controller.
 #[derive(Clone, Debug, Default)]
 pub struct SuffixState {
     cfg: SuffixCfg,
-    key_len: usize,
     prompt_len: usize,
-    max_entries: usize,
-    table: HashMap<u64, [u32; SLOTS]>,
+    sam: SuffixSam,
     indexed: usize,
     k_cap: usize,
     streak: u16,
@@ -295,9 +268,8 @@ impl SuffixState {
     pub fn new(cfg: SuffixCfg, history: &[u32]) -> Self {
         let mut st = Self {
             cfg,
-            key_len: cfg.min_len.clamp(1, 4),
             prompt_len: history.len(),
-            max_entries: MAX_ENTRIES,
+            sam: SuffixSam::new(),
             k_cap: PROBE_K.min(cfg.max_k),
             acc_ema: 0.85,
             ..Self::default()
@@ -306,15 +278,9 @@ impl SuffixState {
         st
     }
 
-    /// Overrides table entry cap for bounded-memory tests.
-    pub fn with_cap(mut self, cap: usize) -> Self {
-        self.max_entries = cap.max(16);
-        self
-    }
-
-    /// Current number of n-gram hash entries stored.
+    /// Current number of automaton states stored.
     pub fn table_len(&self) -> usize {
-        self.table.len()
+        self.sam.len()
     }
 
     /// Whether the sequence is in a hot copy streak.
@@ -328,55 +294,21 @@ impl SuffixState {
         (self.k_cap, self.acc_ema, self.streak, self.cooldown)
     }
 
-    fn push_slot(&mut self, history: &[u32], pos: usize, compact: bool) {
-        let h = hash_at(&history[..=pos], &[], pos + 1, self.key_len);
-        let Ok(val) = u32::try_from(pos + 1) else {
-            return;
-        };
-        if let Some(entry) = self.table.get_mut(&h) {
-            entry.rotate_left(1);
-            entry[SLOTS - 1] = val;
-            return;
-        }
-        if self.table.len() >= self.max_entries {
-            if !compact {
-                return;
-            }
-            self.compact(history, pos);
-        }
-        let mut slot = [0u32; SLOTS];
-        slot[SLOTS - 1] = val;
-        self.table.insert(h, slot);
-    }
-
-    /// Deterministically compacts table to prompt prefix and recent tail.
-    fn compact(&mut self, history: &[u32], up_to: usize) {
-        self.table.clear();
-        let start_k = self.key_len.saturating_sub(1);
-        let p_end = self.prompt_len.min(up_to).min(self.max_entries / 4);
-        let t_start = up_to
-            .saturating_sub((self.max_entries / 4).max(16))
-            .max(p_end)
-            .max(start_k);
-        for pos in (start_k..p_end).chain(t_start..up_to) {
-            self.push_slot(history, pos, false);
-        }
-    }
-
-    /// Indexes newly appended tokens in `history`.
+    /// Indexes newly appended tokens in `history` in O(1) amortized time.
     fn sync(&mut self, history: &[u32]) {
         if !self.cfg.on() {
             return;
         }
         if history.len() < self.indexed {
-            self.table.clear();
+            self.sam.clear();
             self.indexed = 0;
             self.cursor_offset = None;
             self.pending_offset = None;
         }
-        let first = self.indexed.max(self.key_len.saturating_sub(1));
-        for pos in first..history.len() {
-            self.push_slot(history, pos, true);
+        for (pos, &tok) in history.iter().enumerate().skip(self.indexed) {
+            if let Ok(p) = u32::try_from(pos) {
+                self.sam.extend(tok, p);
+            }
         }
         self.indexed = history.len();
     }
@@ -423,16 +355,13 @@ impl SuffixState {
         if nt <= min_len {
             return None;
         }
-        let max_needle = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
-            HIGH_M_NEEDLE_MAX
-        } else {
-            MAX_NEEDLE
-        };
+        let tie_cap = (self.cfg.max_k <= SuffixCfg::DEFAULT_MAX).then_some(MAX_NEEDLE.max(min_len));
+        let cursor_cap = tie_cap.unwrap_or(nt - 1);
         let (mut best_len, mut best_pos) = (0usize, 0usize);
         if let Some(off) = self.cursor_offset
             && let Some(exp) = (nt - 1).checked_sub(off)
         {
-            let m = self.match_at(history, extra, exp, min_len, max_needle);
+            let m = self.match_at(history, extra, exp, min_len, cursor_cap);
             if m > 0 {
                 (best_len, best_pos) = (m, exp);
             } else if nh > 0 {
@@ -441,7 +370,7 @@ impl SuffixState {
                 let hi = exp.saturating_add(CURSOR_WINDOW).min(nh - 1);
                 for pos in lo..=hi {
                     if pos != exp && history[pos] == last {
-                        let m = self.match_at(history, extra, pos, min_len, max_needle);
+                        let m = self.match_at(history, extra, pos, min_len, cursor_cap);
                         if m > best_len {
                             (best_len, best_pos) = (m, pos);
                         }
@@ -449,28 +378,13 @@ impl SuffixState {
                 }
             }
         }
-        if best_len < max_needle {
-            for shift in [0usize, 4, 8] {
-                if shift > 0 && (nt < shift + self.key_len || best_len >= max_needle) {
-                    break;
-                }
-                let h = hash_at(history, extra, nt - shift, self.key_len);
-                if let Some(cands) = self.table.get(&h) {
-                    for &raw in cands.iter().rev() {
-                        if raw == 0 {
-                            continue;
-                        }
-                        let pos = (raw - 1) as usize + shift;
-                        let m = self.match_at(history, extra, pos, min_len, max_needle);
-                        if m > best_len {
-                            (best_len, best_pos) = (m, pos);
-                            if best_len >= max_needle {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+        if tie_cap.is_none_or(|cap| best_len < cap)
+            && let Some((m, pos)) =
+                self.sam
+                    .find_match(nh, extra, self.prompt_len, min_len, tie_cap)
+            && m > best_len
+        {
+            (best_len, best_pos) = (m, pos);
         }
         (best_len >= min_len).then_some((best_len, best_pos))
     }
@@ -575,12 +489,13 @@ impl SuffixState {
                 false,
                 f64::from(self.acc_ema).clamp(0.55, p_hi),
             )
-        } else if self.cfg.bypass_min > 0 && self.misses == 0 {
-            (
-                self.cfg.min_len.max(self.cfg.bypass_min),
-                true,
-                f64::from(self.acc_ema).clamp(0.50, 0.85),
-            )
+        } else if self.cfg.bypass_min > 0 {
+            let need = self
+                .cfg
+                .min_len
+                .max(self.cfg.bypass_min)
+                .saturating_add(usize::from(self.misses).saturating_mul(2));
+            (need, true, f64::from(self.acc_ema).clamp(0.50, 0.85))
         } else {
             return None;
         };
@@ -881,7 +796,7 @@ impl SuffixState {
     }
 }
 
-/// Solo DFlash state paired with L3-bounded suffix bypass and stitching.
+/// Solo DFlash state paired with suffix automaton bypass and stitching.
 pub struct DFlashSuffix {
     pub state: DFlashState,
     pub history: Vec<u32>,

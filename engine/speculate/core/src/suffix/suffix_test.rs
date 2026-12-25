@@ -61,25 +61,6 @@ fn suffix_self_stricter() {
 }
 
 #[test]
-fn suffix_l3_cap() {
-    let prompt: Vec<u32> = (1..=60).collect();
-    let mut hist = prompt.clone();
-    let mut st = SuffixState::new(SuffixCfg::default(), &hist).with_cap(64);
-    for t in 100..400u32 {
-        hist.push(t);
-    }
-    let _ = st.peek_direct(&hist, 8);
-    assert!(st.table_len() <= 64, "len={}", st.table_len());
-    // Prompt prefix remains matchable after deterministic compaction.
-    hist.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
-    let spec = SpecLen::fixed(6).with_cost(CostModel::dflash());
-    let bypass = st
-        .peek_bypass(&hist, &[], &spec, 12)
-        .expect("prompt match survives compaction");
-    assert_eq!(&bypass[..4], &[7, 8, 9, 10]);
-}
-
-#[test]
 fn suffix_dflash_modes() {
     let custom = SuffixCfg::from_knob(|k, n| match (k, n) {
         ("spec", "suffix_min") => Some(3),
@@ -205,4 +186,107 @@ fn suffix_cursor_boilerplate() {
         st.peek_bypass(&hist, &[], &flat, 64).unwrap()[0],
         prompt[36]
     );
+}
+
+#[test]
+fn sam_long_recovery() {
+    // Repeated 4-grams never evict earlier SAM matches.
+    let mut prompt: Vec<u32> = (500..512).collect();
+    prompt.extend_from_slice(&[1, 2, 3, 4, 777, 778, 779, 780]);
+    for i in 0..20u32 {
+        prompt.extend_from_slice(&[2000 + i, 1, 2, 3, 4, 3000 + i]);
+    }
+    let mut hist = prompt.clone();
+    hist.extend(500..512u32);
+    hist.extend_from_slice(&[1, 2, 3, 4]);
+    let flat = SpecLen::fixed(6).with_cost(CostModel::default());
+    let mut st = SuffixState::new(SuffixCfg::default(), &hist);
+    let hit = st
+        .peek_bypass(&hist, &[], &flat, 15)
+        .expect("sam finds match");
+    assert_eq!(&hit[..4], &[777, 778, 779, 780]);
+
+    // High-M SAM prefers 48-token over 36-token matches.
+    let shared: Vec<u32> = (100..136).collect();
+    let mut long_p: Vec<u32> = (600..612).collect();
+    long_p.extend_from_slice(&shared);
+    long_p.extend(900..910u32);
+    long_p.extend(700..712u32);
+    long_p.extend_from_slice(&shared);
+    long_p.extend(800..810u32);
+    let mut long_h = long_p.clone();
+    long_h.extend(600..612u32);
+    long_h.extend_from_slice(&shared);
+    let cfg64 = SuffixCfg {
+        min_len: 4,
+        max_k: 64,
+        bypass_min: 6,
+    };
+    let mut st64 = SuffixState::new(cfg64, &long_h);
+    let r = st64.peek_bypass(&long_h, &[], &flat, 64).expect("48>36");
+    assert_eq!(&r[..4], &[900, 901, 902, 903]);
+
+    // After one miss + cooldown, weak 6-tok stays blocked, 10-tok recovers.
+    let mut rec_h: Vec<u32> = (10..50).collect();
+    rec_h.extend_from_slice(&[10, 11, 12, 13, 14, 15]);
+    let mut st_r = SuffixState::new(SuffixCfg::default(), &rec_h);
+    let fp = st_r.peek_bypass(&rec_h, &[], &flat, 15).expect("cold hit");
+    st_r.set_direct(fp.len());
+    assert_eq!(st_r.observe(fp.len(), 0), (0, 0));
+    let mut dummy = vec![9999];
+    assert!(!st_r.stitch((&rec_h, &[]), &mut dummy, (&flat, None, 15)));
+    assert!(st_r.peek_bypass(&rec_h, &[], &flat, 15).is_none());
+    rec_h.extend_from_slice(&[16, 17, 18, 19]);
+    let rec = st_r
+        .peek_bypass(&rec_h, &[], &flat, 15)
+        .expect("strong match recovers bypass");
+    assert_eq!(&rec[..2], &[20, 21]);
+
+    // Unbounded long history scales linearly in states.
+    let mut big: Vec<u32> = (0..4096u32).collect();
+    big.extend(20..32u32);
+    let mut st_big = SuffixState::new(cfg64, &big);
+    assert!(st_big.table_len() <= 2 * big.len());
+    let b = st_big.peek_bypass(&big, &[], &flat, 64).expect("4k match");
+    assert_eq!(&b[..3], &[32, 33, 34]);
+}
+
+#[test]
+fn sam_long_min_len() {
+    let flat = SpecLen::fixed(6).with_cost(CostModel::default());
+    // Cold `suffix_min >= 17` match in default `max_k <= 15` mode.
+    let cfg = SuffixCfg {
+        min_len: 18,
+        max_k: SuffixCfg::DEFAULT_MAX,
+        bypass_min: 6,
+    };
+    let mut h: Vec<u32> = (100..140).collect();
+    let mut st = SuffixState::new(cfg, &h);
+    h.extend(100..117u32);
+    assert!(st.peek_bypass(&h, &[], &flat, 15).is_none());
+    let mut d = vec![117u32];
+    assert!(st.extend(&h, &mut d, 15) && d[1..4] == [118, 119, 120]);
+    st.reset_round();
+    h.push(117);
+    let hit = st.peek_bypass(&h, &[], &flat, 15).expect("min_len=18");
+    assert_eq!(&hit[..4], &[118, 119, 120, 121]);
+    // Bypass recovers after 6 misses (need = 18 > 16).
+    let mut h2: Vec<u32> = (200..260).collect();
+    let mut st2 = SuffixState::new(SuffixCfg::default(), &h2);
+    for m in 0..6usize {
+        h2.push(90_000 + m as u32);
+        h2.extend(200..(200 + (6 + 2 * m) as u32));
+        let prop = st2.peek_bypass(&h2, &[], &flat, 15).expect("bypass");
+        st2.set_direct(prop.len());
+        assert_eq!(st2.observe(prop.len(), 0), (0, 0));
+        for _ in 0..8 {
+            let _ = st2.stitch((&h2, &[]), &mut vec![99_999], (&flat, None, 15));
+        }
+    }
+    h2.push(95_000);
+    h2.extend(200..217u32);
+    assert!(st2.peek_bypass(&h2, &[], &flat, 15).is_none());
+    h2.push(217);
+    let rec = st2.peek_bypass(&h2, &[], &flat, 15).expect("6-miss rec");
+    assert!(rec.len() >= 2 && rec[..2] == [218, 219]);
 }

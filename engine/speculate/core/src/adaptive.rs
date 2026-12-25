@@ -74,10 +74,26 @@ impl StepCost {
 
     /// Predicted step latency in milliseconds, with or without drafter overhead.
     pub fn cost_for(&self, raw_rows: usize, any_draft: bool) -> f64 {
+        let r = raw_rows as f64;
         let t = row_bucket(raw_rows) as f64;
         let [base, pe, pt, d] = self.x;
         let jump = if any_draft { self.draft_jump } else { 0.0 };
-        (base + jump + pe * self.experts(d * t) + pt * t).max(1.0)
+        (base + jump + pe * self.experts(d * r) + pt * t).max(1.0)
+    }
+
+    /// Marginal MoE expert latency of one extra distinct row.
+    pub fn marginal_moe_ms(&self, raw_rows: usize) -> f64 {
+        let [_, pe, _, d] = self.x;
+        if pe <= 0.0 || self.experts <= 0.0 || self.top_k <= 0.0 {
+            return 0.0;
+        }
+        let r = raw_rows as f64;
+        pe * (self.experts(d * (r + 1.0)) - self.experts(d * r)).max(0.0)
+    }
+
+    /// Smooth marginal latency of one extra row at `raw_rows`.
+    pub fn marginal_row_ms(&self, raw_rows: usize) -> f64 {
+        self.marginal_moe_ms(raw_rows) + self.x[2]
     }
 
     /// Number of accepted timing observations.
@@ -131,20 +147,21 @@ impl StepCost {
             return;
         }
         self.n += 1;
+        let r = raw_rows as f64;
         let t = row_bucket(raw_rows) as f64;
         let moe = self.experts > 0.0 && self.top_k > 0.0;
-        let touched = self.experts(self.x[3] * t);
+        let touched = self.experts(self.x[3] * r);
         let slope = if moe {
             let q = (self.top_k / self.experts).min(1.0);
-            (self.experts - touched) * t * -(-q).ln_1p()
+            (self.experts - touched) * r * -(-q).ln_1p()
         } else {
             0.0
         };
         let h = [1.0, touched, t, self.x[1] * slope];
         let drift = if moe {
-            [0.5, 0.0, 0.0, 2e-3]
+            [0.5, 1e-4, 1e-4, 2e-3]
         } else {
-            [0.5, 0.0, 0.0, 0.0]
+            [0.5, 0.0, 1e-3, 0.0]
         };
         let mut p = self.p;
         for i in 0..4 {
@@ -352,6 +369,7 @@ pub struct BatchAdaptive {
     tool_global: [f64; MAX_K],
     tokens: ModeTokens,
     last_rows: usize,
+    rate_obs: u64,
 }
 
 impl BatchAdaptive {
@@ -365,6 +383,7 @@ impl BatchAdaptive {
             tool_global: [PRIOR; MAX_K],
             tokens: ModeTokens::default(),
             last_rows: 0,
+            rate_obs: 0,
         }
     }
 
@@ -423,6 +442,7 @@ impl BatchAdaptive {
         if d == 0 {
             return;
         }
+        self.rate_obs = self.rate_obs.saturating_add(1);
         update_rates(&mut slot.prose, &mut self.global, d, accepted, self.max_k);
         match slot.state.mode() {
             Mode::Prose => {}
@@ -435,6 +455,14 @@ impl BatchAdaptive {
                 update_rates(c, &mut self.tool_global, d, accepted, self.max_k);
             }
         }
+    }
+
+    /// Mode-specific acceptance baseline for 1-based position `j` once warmed.
+    pub fn mode_rate(&self, slot: &SlotRates, j: usize) -> Option<f64> {
+        if self.rate_obs < 4 || j == 0 || j > MAX_K {
+            return None;
+        }
+        Some(slot.active(&self.code_global, &self.tool_global)[j - 1])
     }
 
     /// Allocates per-slot draft counts maximizing aggregate tokens per ms.
@@ -488,24 +516,39 @@ impl BatchAdaptive {
         let mut cur_ks: Option<Vec<usize>> = (rows == self.last_rows).then(|| ks.clone());
         let mut cur_score = best_score;
         let rem_total: usize = (0..n).map(|i| caps[i].saturating_sub(ks[i])).sum();
+        let moe_active = self.cost.marginal_moe_ms(rows) > 0.0;
         for step in 1..=rem_total {
-            let mut pick = None;
-            let mut best_gain = -1.0f64;
+            let cur_rate = exp_sum / self.cost.cost_for(rows, rows > min_rows);
+            let full_tau = cur_rate * self.cost.marginal_row_ms(rows);
+            let moe_floor = cur_rate * self.cost.marginal_moe_ms(rows);
+            let mut pick_pos: Option<(usize, f64, f64)> = None;
+            let mut pick_raw: Option<(usize, f64, f64)> = None;
             for i in 0..n {
                 if ks[i] >= caps[i] {
                     continue;
                 }
-                let gain = next_surv[i] / slot_exp[i].sqrt();
-                if gain > best_gain {
-                    best_gain = gain;
-                    pick = Some(i);
+                let s = next_surv[i];
+                if s <= 0.0 {
+                    continue;
+                }
+                let fair = s / slot_exp[i].sqrt();
+                if (s >= full_tau || (ks[i] >= 1 && s >= moe_floor))
+                    && pick_pos.is_none_or(|(_, g, _)| fair > g)
+                {
+                    pick_pos = Some((i, fair, s));
+                }
+                if pick_raw.is_none_or(|(_, g, _)| s > g) {
+                    pick_raw = Some((i, s, fair));
                 }
             }
-            let Some(si) = pick else {
-                break;
+            let chosen = match (pick_pos, pick_raw) {
+                (Some((_, pf, ps)), Some((ri, rs, rf))) if rs > ps && rf > pf => Some(ri),
+                (Some((pi, _, _)), _) => Some(pi),
+                (None, Some((ri, _, _))) => Some(ri),
+                (None, None) => None,
             };
-            if best_gain <= 0.0 {
-                if !compact_row(rows) {
+            let Some(si) = chosen else {
+                if !moe_active && !compact_row(rows) {
                     let any_draft = rows > min_rows;
                     let score = exp_sum / self.cost.cost_for(rows, any_draft);
                     if rows == self.last_rows {
@@ -519,7 +562,7 @@ impl BatchAdaptive {
                     }
                 }
                 break;
-            }
+            };
             let add = next_surv[si];
             slot_exp[si] += add;
             exp_sum += add;
@@ -531,7 +574,7 @@ impl BatchAdaptive {
                 0.0
             };
             rows += 1;
-            if step < rem_total && !compact_row(rows) {
+            if step < rem_total && !moe_active && !compact_row(rows) {
                 continue;
             }
             let any_draft = rows > min_rows;
@@ -615,11 +658,14 @@ pub fn alloc_batch_drafts(
 ) -> Vec<usize> {
     let conds: Vec<Option<Vec<f64>>> = items
         .iter()
-        .map(|&(_, spec, avail, lp)| {
+        .map(|&(rates, spec, avail, lp)| {
             let lps = lp?;
             Some(
                 (1..=avail)
-                    .map(|j| spec.cond(j, lps.get(j - 1).copied()))
+                    .map(|j| {
+                        let mr = adaptive.mode_rate(rates, j);
+                        spec.cond_seeded(j, lps.get(j - 1).copied(), mr)
+                    })
                     .collect(),
             )
         })

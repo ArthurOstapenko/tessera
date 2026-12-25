@@ -4,9 +4,10 @@ pub use batch::{BatchSkip, pad_tail, row_lp, take_cols};
 pub use depth::{
     LoadDepth, ProbeHold, batch_should_chain, is_single_timing_tag, prune_batch_depths,
 };
-use length::{ADAPTIVE, FIXED, LENGTHS, VERIFY_SLOTS, verify_slot};
+use length::{ADAPTIVE, FIXED, LENGTHS, pow2_levels, row_bucket_levels};
 use serde::{Deserialize, Serialize};
 use tessera_engine_comm::{Reader, Writer};
+use timing::{VERIFY_SLOTS, verify_slot};
 
 mod batch;
 #[cfg(test)]
@@ -18,13 +19,12 @@ mod length;
 #[cfg(test)]
 mod length_test;
 mod taps;
+mod timing;
 mod tuned;
 
-pub use length::{
-    DFlashState, DFlashTiming, DraftAction, SkipCooldown, SkipEvent, SkipState, StepTiming,
-};
-use length::{pow2_levels, row_bucket_levels};
+pub use length::{DFlashState, DFlashTiming, DraftAction, SkipCooldown, SkipEvent, SkipState};
 pub use taps::{StagedTaps, TapAccum};
+pub use timing::StepTiming;
 pub use tuned::{SkipCfg, batch_cap, is_live_spec};
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
@@ -220,6 +220,9 @@ impl SpecStats {
 /// Maximum draft tokens tracked per speculative round.
 pub(crate) const MAX_K: usize = 15;
 
+/// Residual MTP sync fraction of one step when skipping.
+const MTP_ZERO_DRAFT_FRAC: f64 = 0.45;
+
 /// Number of confidence buckets for optional draft log-probabilities.
 const BUCKETS: usize = 8;
 
@@ -337,6 +340,7 @@ pub struct SpecLen {
     pub pos_decay: f64,
     pub bucket_decay: f64,
     pub prior: f64,
+    obs_steps: u32,
     /// Seed cold-start bucket priors from draft softmax `exp(lp)`.
     pub(super) conf_prior: bool,
     /// Allow adaptive `choose` to pick `k = 0` drafts.
@@ -375,6 +379,7 @@ impl SpecLen {
             pos_decay: 0.9,
             bucket_decay: 0.998,
             prior: 4.0,
+            obs_steps: 0,
             conf_prior: false,
             allow_zero: false,
             block_draft: false,
@@ -529,6 +534,35 @@ impl SpecLen {
         self.cost.draft_ms(drafted)
     }
 
+    /// Residual drafter sync latency when skipping drafting (`k = 0`).
+    pub(super) fn zero_draft_ms(&self) -> f64 {
+        if self.block_draft {
+            0.0
+        } else {
+            MTP_ZERO_DRAFT_FRAC * self.draft_ms(1)
+        }
+    }
+
+    /// Baseline zero-draft tokens per ms for `drafted` already-run drafts.
+    pub(super) fn zero_rate(&self, drafted: usize) -> f64 {
+        let d0 = if drafted == 0 {
+            self.zero_draft_ms()
+        } else {
+            self.draft_ms(drafted)
+        };
+        1.0 / (self.verify_ms(1) + d0).max(1e-6)
+    }
+
+    /// Whether a multi-token probe strictly outperformed zero-draft decode.
+    pub(super) fn probe_beats_zero(&self, verified_k: usize, accepted: usize) -> bool {
+        if accepted < 2 || verified_k == 0 {
+            return false;
+        }
+        let ms0 = (self.verify_ms(1) + self.zero_draft_ms()).max(1e-6);
+        let ms_k = (self.verify_ms(1 + verified_k) + self.draft_ms(verified_k)).max(1e-6);
+        (1 + accepted) as f64 / ms_k > 1.0 / ms0
+    }
+
     /// Records a verify duration for `rows` and refits `cost`.
     pub fn observe_verify(&mut self, rows: usize, ms: f64) -> bool {
         if self.timing.observe_verify(rows, ms) {
@@ -612,6 +646,7 @@ impl SpecLen {
             pk: [0.0; MAX_K + 1],
             bn: [[0.0; BUCKETS]; MAX_K + 1],
             bk: [[0.0; BUCKETS]; MAX_K + 1],
+            obs_steps: 0,
             ..self.clone()
         }
     }
@@ -663,13 +698,48 @@ impl SpecLen {
     /// Smoothed acceptance rate for 1-based draft position `j`.
     pub fn rate(&self, j: usize) -> f64 {
         let j = j.clamp(1, MAX_K);
-        (self.pk[j] + self.prior * self.seed[j]) / (self.pn[j] + self.prior)
+        let eff_prior = self.prior * self.pos_decay.powi(self.obs_steps.min(64) as i32);
+        let d1 = self.pn[1] + eff_prior;
+        let mut r = if d1 > 0.0 {
+            (self.pk[1] + eff_prior * self.seed[1]) / d1
+        } else {
+            self.seed[1]
+        };
+        let hier_w = eff_prior.max(self.prior.min(2.0));
+        for i in 2..=j {
+            let raw_scale = if self.seed[i - 1] > 1e-6 {
+                (self.seed[i] / self.seed[i - 1]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let emp = (self.pn[i - 1] / (self.pn[i - 1] + self.prior)).clamp(0.0, 1.0);
+            let scale = raw_scale + (1.0 - raw_scale) * (emp * r);
+            let parent = r * scale;
+            let di = self.pn[i] + hier_w;
+            r = if di > 0.0 {
+                (self.pk[i] + hier_w * parent) / di
+            } else {
+                parent
+            };
+        }
+        r.clamp(0.0, 1.0)
     }
 
     /// Conditional acceptance probability for position `j` and optional `lp`.
     pub fn cond(&self, j: usize, lp: Option<f32>) -> f64 {
+        self.cond_seeded(j, lp, None)
+    }
+
+    /// Conditional acceptance probability with optional cold-start mode rate.
+    pub fn cond_seeded(&self, j: usize, lp: Option<f32>, mode_rate: Option<f64>) -> f64 {
         let j = j.clamp(1, MAX_K);
-        let r = self.rate(j);
+        let mut r = self.rate(j);
+        if let Some(mr) = mode_rate
+            && self.obs_steps < 4
+        {
+            let w = (4 - self.obs_steps) as f64 / 4.0;
+            r = (1.0 - w) * r + w * mr.clamp(0.0, 1.0);
+        }
         let Some(lp) = lp else {
             return r;
         };
@@ -741,6 +811,7 @@ impl SpecLen {
         if k == 0 {
             return;
         }
+        self.obs_steps = self.obs_steps.saturating_add(1);
         let decayed = if hold { k } else { MAX_K };
         for j in 1..=decayed {
             self.pn[j] *= self.pos_decay;

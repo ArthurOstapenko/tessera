@@ -19,7 +19,7 @@ use tessera_lower::Wants;
 use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
-use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
+use tessera_speculate_core::spec_len::{LoadDepth, SkipEvent, SkipState, StepTiming};
 use tessera_speculate_draft::MtpDrafter;
 
 pub(crate) mod admit;
@@ -309,6 +309,8 @@ pub struct MtpSlot {
     pub(crate) draft_lps: Vec<f32>,
     /// Adaptive draft vocab prefix tracker.
     pub(crate) draft_vocab: DraftVocabState,
+    /// Solo zero-draft skip cooldown state.
+    pub(crate) skip: SkipState,
 }
 
 pub(crate) type MtpSeq = Slot<MtpSlot>;
@@ -556,6 +558,7 @@ impl MtpSlot {
             mtp_valid,
             draft_lps: Vec::new(),
             draft_vocab: DraftVocabState::default(),
+            skip: SkipState::default(),
         }
     }
 }
@@ -817,11 +820,17 @@ impl BatchMtp<'_> {
             let ctx = (self.core.max_ctx, &mut self.core.hash);
             let v = seq.verified((off, k), &mut out, ctx, rule);
             let live_slot = seq.live.is_some().then_some(seq.slot);
+            let next_avail = self.draft.depth.min(seq.room(self.core.max_ctx));
             if k > 0 {
                 let (mk, ma) = seq.suffix.observe(k, v.accepted);
                 let lp = (mk > 0 && !d.draft_lps.is_empty()).then_some(d.draft_lps.as_slice());
                 spec.observe_held(mk, ma, lp, held);
                 d.draft_lps.clear();
+                d.skip.step(SkipEvent::Verified(spec, next_avail, mk, ma));
+            } else {
+                seq.suffix.reset_round();
+                d.draft_lps.clear();
+                d.skip.step(SkipEvent::Verified(spec, next_avail, 0, 0));
             }
             if let Some(slot) = live_slot {
                 let tap = (v.keep_n > 0).then_some((

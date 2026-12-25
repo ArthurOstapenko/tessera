@@ -682,6 +682,7 @@ impl BatchMtp<'_> {
             mtp_valid,
             draft_lps: Vec::new(),
             draft_vocab,
+            skip: tessera_speculate_core::spec_len::SkipState::default(),
         };
         self.active
             .push(self.seat(act, self.cfg.spec_len.fresh(), d));

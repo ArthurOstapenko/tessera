@@ -152,3 +152,73 @@ fn adaptive_c4_alloc() {
         "moderate slots starved: {ks_mix:?}"
     );
 }
+
+#[test]
+fn auction_wide_drift() {
+    let (hi, med, lo) = ([0.92; 8], [0.62; 8], [0.18; 8]);
+    let ask = |r, c| SlotAsk {
+        rates: r,
+        avail: 8,
+        cond: Some(c),
+    };
+
+    // High-confidence slots win C=16 rows, uncertain prose stays zero.
+    let mut c16 = BatchAdaptive::new(6, (14.0, 2.5, 2.9), Some((256, 8)));
+    let s16 = c16.new_slot();
+    let mut asks16 = Vec::with_capacity(16);
+    for i in 0..16 {
+        asks16.push(SlotAsk {
+            rates: &s16,
+            avail: 6,
+            cond: Some(if i < 8 { &hi[..6] } else { &lo[..6] }),
+        });
+    }
+    let k16 = c16.alloc_drafts((0, 0, 0.0), &asks16);
+    assert!(k16[..8].iter().all(|&k| k >= 4), "hi={:?}", &k16[..8]);
+    assert!(k16[8..].iter().all(|&k| k == 0), "lo={:?}", &k16[8..]);
+
+    // C=64 mixed: code deep, moderate non-starved, uncertain prose zero.
+    let mut c64 = BatchAdaptive::new(8, (14.0, 1.5, 2.9), Some((256, 8)));
+    let s64 = c64.new_slot();
+    let mut asks64 = Vec::with_capacity(64);
+    for i in 0..64 {
+        let p = if i < 16 {
+            &hi
+        } else if i < 32 {
+            &med
+        } else {
+            &lo
+        };
+        asks64.push(ask(&s64, p));
+    }
+    let k64 = c64.alloc_drafts((0, 0, 0.0), &asks64);
+    assert!(k64[..16].iter().all(|&k| k >= 3), "code={:?}", &k64[..16]);
+    assert!(
+        k64[16..32].iter().all(|&k| k >= 1),
+        "med={:?}",
+        &k64[16..32]
+    );
+    assert!(k64[32..].iter().all(|&k| k == 0), "lo={:?}", &k64[32..]);
+
+    // EKF adapts to higher per-token slope after long short-context warmup.
+    let mut cost = StepCost::new((15.0, 2.5, 2.9), Some((256, 8)));
+    for _ in 0..200 {
+        for r in [4, 8, 12, 16] {
+            let e = 256.0 * (1.0 - (1.0 - 8.0 / 256.0f64).powf(r as f64));
+            cost.observe(r, 15.0 + 2.9 + 0.25 * e + 0.2 * r as f64);
+        }
+    }
+    for _ in 0..80 {
+        for r in [64, 96, 128] {
+            let e = 256.0 * (1.0 - (1.0 - 8.0 / 256.0f64).powf(r as f64));
+            cost.observe(r, 15.0 + 2.9 + 0.25 * e + 0.8 * r as f64);
+        }
+    }
+    let e128 = 256.0 * (1.0 - (1.0 - 8.0 / 256.0f64).powf(128.0));
+    let want = 15.0 + 2.9 + 0.25 * e128 + 0.8 * 128.0;
+    assert!(
+        (cost.cost(128) - want).abs() < 15.0,
+        "got={} want={want}",
+        cost.cost(128)
+    );
+}

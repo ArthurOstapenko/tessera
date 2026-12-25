@@ -96,3 +96,46 @@ fn auto_depth_pick() {
     assert!(!m.observe_draft_steps(3, d3 * 2.0) && m.observe_draft_steps(3, d3 * 2.0));
     assert!((m.draft_ms(3) - d3 * 2.0).abs() < 1e-6);
 }
+
+#[test]
+fn prose_skip_recovery() {
+    use super::SkipCooldown;
+
+    let mut spec = SpecLen::adaptive(7, CostModel::dflash())
+        .with_block_draft()
+        .with_fine_levels()
+        .with_allow_zero();
+    for r in 1..=8 {
+        let ms = 15.0 + 3.2 * (r - 1) as f64;
+        spec.observe_verify(r, ms);
+        spec.observe_verify(r, ms);
+    }
+    spec.observe_draft(2.9);
+    spec.observe_draft(2.9);
+
+    // High-entropy prose (~28% accept) converges unbiased and skips K=0.
+    for i in 0..24 {
+        let acc = usize::from(i % 4 == 0);
+        spec.observe(4, acc, None);
+    }
+    assert!(spec.rate(1) < 0.35, "r1={}", spec.rate(1));
+    assert!(spec.rate(4) < 0.35, "censored r4={}", spec.rate(4));
+    assert_eq!(spec.choose(None, 7, 0), 0);
+    let mut cd = SkipCooldown::default();
+    assert_eq!(cd.decide(&spec, 7), DraftAction::Skip);
+    for _ in 0..3 {
+        assert_eq!(cd.decide(&spec, 7), DraftAction::Skip);
+    }
+    assert_eq!(cd.decide(&spec, 7), DraftAction::Probe);
+
+    // Multi-token positive-EV probe wakes drafting immediately.
+    spec.observe(5, 5, None);
+    cd.on_step_result(&spec, 7, DraftAction::Probe, 5, 5);
+    assert_eq!(cd.decide(&spec, 7), DraftAction::Run);
+
+    // Code regime converges above 0.90 without downward prior drag.
+    for _ in 0..20 {
+        spec.observe(7, 7, None);
+    }
+    assert!(spec.rate(1) > 0.90 && spec.choose(None, 7, 0) == 7);
+}

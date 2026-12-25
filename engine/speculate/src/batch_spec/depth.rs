@@ -4,7 +4,9 @@ use super::mode::Mode;
 use super::{BatchMtp, DraftJob, SpecLen};
 use crate::spec_len::SpecStats;
 use std::time::Instant;
-use tessera_speculate_core::spec_len::{ProbeHold, StepTiming, batch_cap, is_single_timing_tag};
+use tessera_speculate_core::spec_len::{
+    DraftAction, ProbeHold, SkipEvent, StepTiming, batch_cap, is_single_timing_tag,
+};
 
 /// A round's start, paused count, and target cold-event count.
 pub(crate) type Mark = (Instant, usize, u64);
@@ -44,6 +46,14 @@ impl BatchMtp<'_> {
     pub(crate) fn depths_for(&mut self, jobs: &[DraftJob]) -> (Vec<usize>, ProbeHold) {
         let avails: Vec<usize> = jobs.iter().map(|j| j.avail).collect();
         if jobs.len() == 1 && self.cfg.spec_len.is_adaptive() {
+            let item = &mut self.active[jobs[0].active_idx];
+            if self.draft.dual.is_none() && item.spec.allow_zero() && avails[0] > 0 {
+                return match item.d.skip.step(SkipEvent::Ready(&item.spec, avails[0])) {
+                    DraftAction::Skip => (vec![0], ProbeHold::None),
+                    DraftAction::Probe => (avails, ProbeHold::Slot(0)),
+                    DraftAction::Run => (avails, ProbeHold::None),
+                };
+            }
             return (avails, ProbeHold::None);
         }
         let Some(load) = &mut self.draft.load else {
@@ -54,7 +64,15 @@ impl BatchMtp<'_> {
             .iter()
             .map(|j| &self.active[j.active_idx].spec)
             .collect();
-        load.pick_hetero(&slots, &specs, &avails, self.draft.drafter.has_head())
+        let (depths, hold) =
+            load.pick_hetero(&slots, &specs, &avails, self.draft.drafter.has_head());
+        for (job, &d) in jobs.iter().zip(&depths) {
+            self.active[job.active_idx]
+                .d
+                .skip
+                .step(SkipEvent::Throttle(d == 0));
+        }
+        (depths, hold)
     }
 
     /// Times split verify and draft phases for rank broadcast.
@@ -147,6 +165,9 @@ impl BatchMtp<'_> {
         let dms = d0.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(&*self.core.target) {
             SpecStats::record_draft_ms(dms);
+            if jobs.len() == 1 && depths.first() == Some(&0) && kept.first() == Some(&0) {
+                SpecStats::record_skip();
+            }
         }
         if let Some(load) = self.draft.load.as_mut().filter(|l| l.on()) {
             let slots: Vec<u32> = jobs.iter().map(|j| j.slot).collect();

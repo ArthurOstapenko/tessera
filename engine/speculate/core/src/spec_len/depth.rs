@@ -41,13 +41,17 @@ pub fn is_single_timing_tag(tag: u32) -> bool {
 const BATCH_VERIFY_TAG: u32 = 1 << 29;
 /// Wire tag bit for split multi-slot batch timing.
 const BATCH_SPLIT_TAG: u32 = 1 << 28;
+/// Wire tag bit for wide (`256..=4095` rows) split batch timing.
+const BATCH_WIDE_TAG: u32 = 1 << 27;
 const MAX_BATCH_DRAFT_US: u32 = (1 << 20) - 1;
+const WIDE_DRAFT_TICK_US: f64 = 16.0;
+const MAX_WIDE_TICKS: u32 = (1 << 15) - 1;
 
 impl StepTiming {
     /// Packs a multi-slot batch timing sample for `BatchAdaptive`.
     pub fn pack_batch(any_draft: bool, rows: usize, verify_ms: f64, draft_ms: f64) -> (u32, f64) {
         if !any_draft {
-            return (BATCH_VERIFY_TAG | (rows as u32 & 0x0FFF_FFFF), verify_ms);
+            return (BATCH_VERIFY_TAG | (rows as u32 & 0x07FF_FFFF), verify_ms);
         }
         let us = (draft_ms * 1000.0).round();
         if rows <= 0xFF && (1.0..=MAX_BATCH_DRAFT_US as f64).contains(&us) {
@@ -56,7 +60,14 @@ impl StepTiming {
                 verify_ms,
             );
         }
-        (rows as u32 & 0x0FFF_FFFF, verify_ms + draft_ms)
+        let ticks = (us / WIDE_DRAFT_TICK_US).round();
+        if rows <= 0xFFF && (1.0..=MAX_WIDE_TICKS as f64).contains(&ticks) {
+            return (
+                BATCH_WIDE_TAG | ((ticks as u32) << 12) | rows as u32,
+                verify_ms,
+            );
+        }
+        (rows as u32 & 0x07FF_FFFF, verify_ms + draft_ms)
     }
 
     /// Decodes a multi-slot batch timing tag without mutating single-slot curves.
@@ -70,6 +81,12 @@ impl StepTiming {
         if (tag & BATCH_SPLIT_TAG) != 0 {
             let raw = tag & !BATCH_SPLIT_TAG;
             let (rows, dm) = ((raw & 0xFF) as usize, (raw >> 8) as f64 / 1000.0);
+            return Some((rows, ms + dm, Some(dm), true));
+        }
+        if (tag & BATCH_WIDE_TAG) != 0 {
+            let raw = tag & !BATCH_WIDE_TAG;
+            let rows = (raw & 0xFFF) as usize;
+            let dm = ((raw >> 12) as f64 * WIDE_DRAFT_TICK_US) / 1000.0;
             return Some((rows, ms + dm, Some(dm), true));
         }
         Some((tag as usize, ms, None, true))
@@ -588,12 +605,19 @@ impl LoadDepth {
         }
 
         let mut chosen = buckets[best_pos].3.clone();
-        let drops_eligible = chosen.iter().zip(avails).any(|(&d, &a)| a >= 1 && d == 0);
-        if drops_eligible
+        let dropped = chosen
+            .iter()
+            .zip(avails)
+            .filter(|&(&d, &a)| a >= 1 && d == 0)
+            .count();
+        if dropped > 0
             && let Some((act_rate, ref act_k)) = best_all_active
-            && best_rate < act_rate * ZERO_HYSTERESIS
         {
-            chosen = act_k.clone();
+            let frac = dropped as f64 / eligible_n.max(1) as f64;
+            let hyst = 1.0 + ((ZERO_HYSTERESIS - 1.0) * frac).max(0.002);
+            if best_rate < act_rate * hyst {
+                chosen = act_k.clone();
+            }
         }
         let mut verify_probe = false;
         let mut zero_probe = false;
@@ -725,6 +749,22 @@ impl LoadDepth {
     }
 }
 
+fn prev_bucket(vb: usize) -> usize {
+    if vb <= 9 {
+        vb
+    } else if vb == 12 {
+        9
+    } else if vb == 16 {
+        12
+    } else if vb <= 64 {
+        vb - 8
+    } else if vb <= 256 {
+        vb - 32
+    } else {
+        vb.saturating_sub(256)
+    }
+}
+
 fn best_prefix_rate(
     specs: &[SpecLen],
     depths: &[usize],
@@ -752,12 +792,25 @@ fn best_prefix_rate(
     });
     let cost = specs[0].cost;
     let v_ctx = load.map(|l| (l, l.verify_pts(n)));
-    let verify_ms = |rows: usize, has_d: bool| {
-        let vb = row_bucket(rows);
+    let raw_verify_ms = |vb: usize, has_d: bool| {
         v_ctx.as_ref().map_or_else(
             || cost.verify_ms(vb),
             |(l, (pts, z))| l.pred_verify_vk(n, verify_key(vb, has_d), pts, *z),
         )
+    };
+    let verify_ms = |rows: usize, has_d: bool| {
+        let vb = row_bucket(rows);
+        let v_hi = raw_verify_ms(vb, has_d);
+        if !has_d || rows >= vb || vb <= 9 {
+            return v_hi;
+        }
+        let prev = prev_bucket(vb);
+        if prev >= vb {
+            return v_hi;
+        }
+        let v_lo = raw_verify_ms(prev.max(n), prev > n);
+        let frac = (rows.saturating_sub(prev)) as f64 / (vb - prev) as f64;
+        v_lo + (v_hi - v_lo).max(0.0) * (0.5 + 0.5 * frac)
     };
     let base_draft_ms = load.map_or_else(|| cost.draft_ms(max_d), |l| l.pred_draft_ms(depths));
     let mut best_m = 0usize;
@@ -794,7 +847,12 @@ pub fn prune_batch_depths(
     }
     if n == 1 {
         let lp = (!lps[0].is_empty()).then_some(lps[0].as_slice());
-        return vec![specs[0].choose(lp, depths[0], depths[0])];
+        let act = if hold == ProbeHold::Slot(0) {
+            super::DraftAction::Probe
+        } else {
+            super::DraftAction::Run
+        };
+        return vec![specs[0].choose_for(act, lp, depths[0], depths[0])];
     }
     let mut keep = best_prefix_rate(specs, depths, lps, load).0;
     if let ProbeHold::Slot(idx) = hold
