@@ -771,3 +771,230 @@ fn cuda_hc_fold_parity() {
         assert_eq!(a.bytes(), b.bytes(), "fold changes an output");
     }
 }
+
+fn ws128_epi_graph(epi_k: usize, n: u64, k: u64, dt: DType) -> Graph {
+    match epi_k {
+        2 => lin_graph(8192, n, k, dt, Epi::Sigmoid),
+        3 => {
+            let md = Model::new(vec![Dim::bounded(Rows, 8192)]);
+            let wt = |sh| TensorType::new(sh, dt);
+            let w =
+                Linear::of(md.weight(&[PathSeg::Field("w".into())], wt(vec![n.into(), k.into()])));
+            let b = Vector::of(md.weight(&[PathSeg::Field("b".into())], wt(vec![n.into()])));
+            let [x] = md.entry(
+                EntryKind::Forward,
+                [logits(wt(vec![Rows.into(), k.into()]))],
+            );
+            md.finish([(Role::Logits, &x.matmul(&w).add_vector(&b))])
+        }
+        _ => mm_graph(n, k, epi_k == 1, dt),
+    }
+}
+
+#[test]
+fn mxfp8_ws128_parity() {
+    let mxp = named("mxfp8p").expect("mxfp8p form");
+    let kn = |d, kv: &[&str]| with_knobs(d, "cuda_mm_mxfp8_prefill", kv);
+    let p_dev = |act| {
+        let mut pins = Pins::all(act).pin("w", mxp);
+        (pins.activations, pins.outputs) = (act, act);
+        dev_on(cuda_gb10("sm_121"), pins, Compute::Bf16)
+    };
+    let (dev, f32_dev) = (p_dev(BF16_FORM), p_dev(F32_FORM));
+    let kvs: [&[&str]; 2] = [
+        &["min_groups_128=1", "inline_max_n=0"],
+        &[
+            "min_groups_128=96",
+            "target_sk_groups=128",
+            "inline_max_n=0",
+        ],
+    ];
+    let unaligned_sk = |p: &Plan, m: usize, n: usize, k: usize| {
+        let mm = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.source().entry().contains("_ws128_"))
+            .unwrap();
+        let ks = mm.write.len / (m * n);
+        ks > 1 && (0..ks).any(|sp| !((sp * (k / 128)) / ks).is_multiple_of(4))
+    };
+    let p_plain = low(&mm_graph(5120, 5120, false, DType::Bf16), 512, &dev);
+    assert!(has_entry(&p_plain, "cuda_mxfp8p_ws128_plain"));
+    assert_eq!(
+        p_plain.steps[1].kernel.shape(),
+        Some(Shape::grid((48, 1), 288))
+    );
+    for &(kv, m) in &[("tma_ws=0", 512u64), ("ws_min_rows=512", 256)] {
+        let p = low(
+            &mm_graph(5120, 5120, false, DType::Bf16),
+            m,
+            &kn(dev.clone(), &[kv]),
+        );
+        assert!(has_entry(&p, "cuda_mxfp8p_128_plain"));
+    }
+    for ek in [1, 2, 3] {
+        let p = low(&ws128_epi_graph(ek, 1536, 1536, DType::F32), 512, &f32_dev);
+        assert!(has_entry(&p, "cuda_mxfp8p_ws128_epi"));
+    }
+    let sk_d = dev.clone().favoring(K128);
+    assert!(has_entry(
+        &low(&mm_graph(1536, 2048, false, DType::Bf16), 256, &sk_d),
+        "cuda_mxfp8p_ws128_sk"
+    ));
+    for &(m, n) in &[
+        (512u64, 1536u64),
+        (512, 5120),
+        (2048, 4096),
+        (8192, 6144),
+        (8192, 8192),
+    ] {
+        assert!(has_entry(
+            &low(&mm_graph(n, 5120, false, DType::Bf16), m, &dev),
+            "cuda_mxfp8p_ws128_plain"
+        ));
+    }
+    let m2d = multi_dev(&["w0", "w1"], "mxfp8p");
+    let m3d = multi_dev(&["w0", "w1", "w2"], "mxfp8p");
+    let p_m2 = low(
+        &multi_graph(1536, &[("w0", 1024), ("w1", 656)], DType::Bf16, true),
+        512,
+        &m2d,
+    );
+    let p_m3 = low(
+        &multi_graph(
+            1024,
+            &[("w0", 256), ("w1", 128), ("w2", 144)],
+            DType::Bf16,
+            true,
+        ),
+        256,
+        &m3d,
+    );
+    assert!(
+        has_entry(&p_m2, "cuda_mxfp8p_ws128_m2") && has_entry(&p_m3, "cuda_mxfp8p_ws128_m3_sk")
+    );
+    let p_usk = low(
+        &mm_graph(1024, 5120, false, DType::Bf16),
+        512,
+        &kn(sk_d, kvs[1]),
+    );
+    let p_musk = low(
+        &multi_graph(4608, &[("w0", 256), ("w1", 144)], DType::Bf16, true),
+        257,
+        &kn(m2d, kvs[1]),
+    );
+    assert!(unaligned_sk(&p_usk, 512, 1024, 5120) && unaligned_sk(&p_musk, 257, 400, 4608));
+
+    let Some(s) = cuda_settings().filter(|s| Device::guess(s).platform.mxfp8_tile().is_some())
+    else {
+        return;
+    };
+    let entries = [
+        "cuda_mxfp8p_ws128_plain",
+        "cuda_mxfp8p_ws128_epi",
+        "cuda_mxfp8p_ws128_sk",
+    ];
+    // (bf16, epi, m, n, k, kv, entry)
+    let cases = [
+        1usize, 0, 256, 256, 512, 0, 0, 1, 0, 257, 144, 512, 0, 0, 1, 0, 256, 16, 512, 0, 0, 1, 0,
+        513, 656, 1536, 0, 0, 1, 0, 512, 1536, 5120, 0, 0, 0, 1, 300, 272, 1024, 0, 1, 0, 2, 300,
+        272, 1024, 0, 1, 0, 3, 300, 272, 1024, 0, 1, 0, 0, 257, 272, 1536, 0, 0, 1, 0, 256, 256,
+        2048, 1, 2, 1, 0, 512, 1024, 5120, 1, 2, 1, 0, 257, 656, 4608, 1, 2,
+    ];
+    for v in cases.chunks(7) {
+        let (bf16, epi_k, m, n, k) = (v[0] != 0, v[1], v[2], v[3], v[4]);
+        let (act, dt) = act_form(bf16);
+        let mut pins = Pins::all(act).pin("w", mxp);
+        (pins.activations, pins.outputs) = (act, act);
+        let base = Device::guess(&s)
+            .pinned(pins)
+            .with_compute(Compute::Bf16)
+            .favoring(K128);
+        let ws_d = kn(base, kvs[v[5]]);
+        let off_d = kn(ws_d.clone(), &["tma_ws=0"]);
+        let g = ws128_epi_graph(epi_k, n as u64, k as u64, dt);
+        let (pw, pb) = (low(&g, m as u64, &ws_d), low(&g, m as u64, &off_d));
+        assert!(
+            has_entry(&pw, entries[v[6]]),
+            "{m}x{n}x{k}: {:?}",
+            names(&pw)
+        );
+        assert!(v[6] != 2 || k <= 2048 || unaligned_sk(&pw, m, n, k));
+        let mut rng = Noise(0x2C00_0000 ^ (m as u64 * 17) ^ (n as u64 * 31) ^ k as u64);
+        let w_t = rand_tensor(&mut rng, vec![n, k], 0.25, mxp);
+        let b_t = Tensor::f32(vec![n], (0..n).map(|_| rng.draw() * 0.2).collect());
+        let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
+        let r_raw: Vec<f32> = (0..m * n).map(|_| rng.draw() * 0.5).collect();
+        let mut ins = vec![act_in(vec![m, k], &x_raw, bf16)];
+        if epi_k == 1 {
+            ins.push(act_in(vec![m, n], &r_raw, bf16));
+        }
+        let ws: Vec<&Tensor> = if epi_k == 3 {
+            vec![&w_t, &b_t]
+        } else {
+            vec![&w_t]
+        };
+        assert_eq!(
+            bits(&gpu_out(pw, &s, &ws, &ins)),
+            bits(&gpu_out(pb, &s, &ws, &ins)),
+            "ws128 {m}x{n}x{k} epi={epi_k}"
+        );
+    }
+    let m_entries = [
+        "cuda_mxfp8p_ws128_m2",
+        "cuda_mxfp8p_ws128_m3",
+        "cuda_mxfp8p_ws128_m2_sk",
+        "cuda_mxfp8p_ws128_m3_sk",
+    ];
+    let mcases = [
+        300usize, 2, 256, 144, 0, 1024, 0, 0, 257, 3, 256, 128, 144, 1536, 0, 1, 257, 2, 256, 144,
+        0, 2048, 1, 2, 256, 3, 256, 128, 144, 2048, 1, 3, 257, 2, 256, 144, 0, 4608, 1, 2, 512, 3,
+        256, 256, 144, 4608, 1, 3,
+    ];
+    for v in mcases.chunks(8) {
+        let (m, ns, k) = (v[0], &v[2..2 + v[1]], v[5]);
+        let specs: Vec<_> = ["w0", "w1", "w2"]
+            .into_iter()
+            .zip(ns.iter().map(|&n| n as u64))
+            .collect();
+        let g = multi_graph(k as u64, &specs, DType::Bf16, true);
+        let pins = specs
+            .iter()
+            .fold(Pins::all(BF16_FORM), |p, &(nm, _)| p.pin(nm, mxp));
+        let ws_d = kn(
+            Device::guess(&s).pinned(pins).with_compute(Compute::Bf16),
+            kvs[v[6]],
+        );
+        let off_d = kn(ws_d.clone(), &["tma_ws=0"]);
+        let (pw, pb) = (low(&g, m as u64, &ws_d), low(&g, m as u64, &off_d));
+        assert!(
+            has_entry(&pw, m_entries[v[7]]),
+            "{}: {:?}",
+            m_entries[v[7]],
+            names(&pw)
+        );
+        assert!(v[7] < 2 || k <= 2048 || unaligned_sk(&pw, m, ns.iter().sum(), k));
+        let mut rng = Noise(0x2C55_0001 ^ (m as u64) ^ (k as u64 * 13));
+        let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.4).collect();
+        let ws: Vec<_> = ns
+            .iter()
+            .map(|&n| rand_tensor(&mut rng, vec![n, k], 0.25, mxp))
+            .collect();
+        let x_in = act_in(vec![m, k], &BF16_FORM.roundtrip(&x_raw), true);
+        let run_p = |p: Plan| {
+            let mut rt = open(p, &s).expect("open");
+            for (i, w) in ws.iter().enumerate() {
+                rt.load(i as u32, w.view()).expect("load w");
+            }
+            rt.run(&[x_in.view()]).expect("run")
+        };
+        for (i, (a, b)) in run_p(pw).iter().zip(&run_p(pb)).enumerate() {
+            assert_eq!(
+                a.bytes(),
+                b.bytes(),
+                "ws128 multi {} out={i}",
+                m_entries[v[7]]
+            );
+        }
+    }
+}

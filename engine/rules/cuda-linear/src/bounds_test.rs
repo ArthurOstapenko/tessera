@@ -35,6 +35,7 @@ fn knobs_and_bounds() {
         crate::mxfp8_decode::SRC,
         crate::mxfp8_k32::SRC,
         crate::mxfp8_prefill::SRC,
+        crate::mxfp8_prefill::WS128_SRC,
         crate::mxfp8_narrow::SRC,
     ];
     assert!(srcs.into_iter().all(|s| bare_bounds(s, Backend::Cuda) == 0));

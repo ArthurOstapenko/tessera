@@ -372,6 +372,156 @@ pub(crate) fn vmm_table() -> Option<&'static VmmTable> {
     VMM.get_or_init(|| vmm_dl::open().ok()).as_ref()
 }
 
+/// Optional CUDA TMA descriptor encoder for WS128 planar kernels.
+pub(super) mod tma {
+    use super::{CUresult, Driver};
+    use crate::Error;
+    use crate::launch::KernelArgs;
+    use std::ffi::{c_int, c_void};
+    use std::sync::OnceLock;
+
+    const DATA_TYPE_U8: c_int = 0;
+    const INTERLEAVE_NONE: c_int = 0;
+    const SWIZZLE_NONE: c_int = 0;
+    const SWIZZLE_128B: c_int = 3;
+    const L2_PROMOTE_128B: c_int = 2;
+    const OOB_FILL_NONE: c_int = 0;
+
+    /// Hardware 128-byte TMA descriptor in driver layout.
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct TensorMap {
+        opaque: [u64; 16],
+    }
+
+    type CuTensorMapEncodeTiled = unsafe extern "C" fn(
+        *mut TensorMap,
+        c_int,
+        u32,
+        *mut c_void,
+        *const u64,
+        *const u64,
+        *const u32,
+        *const u32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+    ) -> CUresult;
+
+    tessera_dl::library! {
+        /// Optional CUDA TMA symbols available on Hopper and Blackwell.
+        pub(super) struct TmaTable as "CUDA TMA" in [if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" }] {
+            encode_tiled: CuTensorMapEncodeTiled = "cuTensorMapEncodeTiled",
+        }
+    }
+
+    fn table() -> Option<&'static TmaTable> {
+        static TMA: OnceLock<Option<TmaTable>> = OnceLock::new();
+        TMA.get_or_init(|| TmaTable::open(&[]).ok()).as_ref()
+    }
+
+    /// Encodes a tiled `RANK`-D `u8` hardware TMA descriptor.
+    pub(crate) fn encode_u8<const RANK: usize>(
+        driver: &Driver,
+        addr: u64,
+        dims: [u64; RANK],
+        strides: [u64; RANK],
+        box_dim: [u32; RANK],
+        swizzle: c_int,
+    ) -> Result<TensorMap, Error> {
+        let tma = table().ok_or_else(|| Error::Cuda("CUDA TMA driver API unavailable".into()))?;
+        let mut map = TensorMap::default();
+        let elem_strides = [1u32; RANK];
+        let code = unsafe {
+            (tma.encode_tiled)(
+                &mut map,
+                DATA_TYPE_U8,
+                RANK as u32,
+                addr as *mut c_void,
+                dims.as_ptr(),
+                strides.as_ptr(),
+                box_dim.as_ptr(),
+                elem_strides.as_ptr(),
+                INTERLEAVE_NONE,
+                swizzle,
+                L2_PROMOTE_128B,
+                OOB_FILL_NONE,
+            )
+        };
+        driver.check(code, "cuTensorMapEncodeTiled")?;
+        Ok(map)
+    }
+
+    fn encode_mxfp8p(driver: &Driver, w_ptr: u64, n: u32, k: u32) -> Result<[TensorMap; 2], Error> {
+        let (nu, ku) = (n as u64, k as u64);
+        let code_map = encode_u8(
+            driver,
+            w_ptr + 128,
+            [ku, nu],
+            [ku, 0],
+            [128, 128],
+            SWIZZLE_128B,
+        )?;
+        let ks = ku >> 5;
+        let scale_map = encode_u8(
+            driver,
+            w_ptr + 128 + nu * ku,
+            [ks, nu],
+            [ks, 0],
+            [16, 128],
+            SWIZZLE_NONE,
+        )?;
+        Ok([code_map, scale_map])
+    }
+
+    fn arg_ptr(args: &KernelArgs, idx: usize) -> Result<u64, Error> {
+        args.ptr_at(idx)
+            .ok_or_else(|| Error::Cuda(format!("TMA launch missing pointer arg {idx}")))
+    }
+
+    fn arg_u32(args: &KernelArgs, idx: usize) -> Result<u32, Error> {
+        args.u32_at(idx)
+            .ok_or_else(|| Error::Cuda(format!("TMA launch missing u32 arg {idx}")))
+    }
+
+    pub(crate) fn ws128_layout(name: &str) -> Result<Option<(usize, usize, usize)>, Error> {
+        let Some(sfx) = name.strip_prefix("cuda_mxfp8p_ws128_") else {
+            return Ok(None);
+        };
+        match sfx {
+            "plain" | "sk" => Ok(Some((1, 5, 4))),
+            "epi" => Ok(Some((1, 7, 6))),
+            "m2" => Ok(Some((2, 8, 6))),
+            "m3" => Ok(Some((3, 11, 8))),
+            "m2_sk" => Ok(Some((2, 7, 5))),
+            "m3_sk" => Ok(Some((3, 9, 6))),
+            _ => Err(Error::Cuda(format!("unknown WS128 TMA kernel {name}"))),
+        }
+    }
+
+    /// Encodes `CUtensorMap` parameters for WS128 planar TMA kernels.
+    pub(crate) fn encode_maps(
+        driver: &Driver,
+        name: &str,
+        args: &KernelArgs,
+        maps: &mut [TensorMap; 6],
+    ) -> Result<usize, Error> {
+        let Some((count, k_idx, n_base)) = ws128_layout(name)? else {
+            return Ok(0);
+        };
+        let k = arg_u32(args, k_idx)?;
+        for i in 0..count {
+            let w_ptr = arg_ptr(args, 1 + i)?;
+            let n = arg_u32(args, n_base + i)?;
+            let pair = encode_mxfp8p(driver, w_ptr, n, k)?;
+            maps[2 * i] = pair[0];
+            maps[2 * i + 1] = pair[1];
+        }
+        Ok(2 * count)
+    }
+}
+
 /// CUDA VMM adapter bound to one active device context.
 pub(crate) struct CudaVmm<'a> {
     pub(crate) driver: &'a Driver,

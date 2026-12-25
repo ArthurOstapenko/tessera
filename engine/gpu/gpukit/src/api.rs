@@ -958,12 +958,13 @@ pub struct Kernel<A: Api> {
     shared: Arc<AtomicU32>,
 }
 
-#[cfg(feature = "rocm")]
 impl<A: Api> Kernel<A> {
+    #[cfg(feature = "rocm")]
     pub(crate) fn module_raw(&self) -> Handle {
         self._module.raw
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }

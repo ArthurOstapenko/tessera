@@ -373,3 +373,21 @@ fn opt_in_counts_static() {
     assert!(needs_opt_in(27_056, 24_640));
     assert!(!needs_opt_in(27_056, 22_096));
 }
+
+#[test]
+fn ws128_layout_rejects_unknown() {
+    use super::driver::tma::ws128_layout;
+    assert_eq!(ws128_layout("cuda_mxfp8p_128_plain").unwrap(), None);
+    for (name, want) in [
+        ("cuda_mxfp8p_ws128_plain", (1, 5, 4)),
+        ("cuda_mxfp8p_ws128_epi", (1, 7, 6)),
+        ("cuda_mxfp8p_ws128_sk", (1, 5, 4)),
+        ("cuda_mxfp8p_ws128_m2", (2, 8, 6)),
+        ("cuda_mxfp8p_ws128_m3", (3, 11, 8)),
+        ("cuda_mxfp8p_ws128_m2_sk", (2, 7, 5)),
+        ("cuda_mxfp8p_ws128_m3_sk", (3, 9, 6)),
+    ] {
+        assert_eq!(ws128_layout(name).unwrap(), Some(want));
+    }
+    assert!(ws128_layout("cuda_mxfp8p_ws128_bogus").is_err());
+}

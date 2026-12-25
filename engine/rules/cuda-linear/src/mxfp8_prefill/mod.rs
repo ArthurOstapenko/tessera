@@ -2,9 +2,12 @@
 
 mod multi;
 mod prep;
+mod ws128;
 
 pub use multi::flat_gather_drafts;
 pub use prep::fused_prep_mm;
+#[cfg(test)]
+pub(crate) use ws128::WS128_SRC;
 
 #[cfg(test)]
 pub(crate) use multi::check_multi_bounds;
@@ -40,6 +43,9 @@ struct PrefillSite {
     red_blk: Option<u32>,
     fold: bool,
     swiglu_prep: bool,
+    tma_ws: bool,
+    ws_min_rows: usize,
+    units: usize,
 }
 
 impl MmDims for PrefillSite {
@@ -281,6 +287,8 @@ tessera_kernel_registry::knob_table! {
     flat_prep = 0, knob 0..=2;
     swiglu_prep = 1, knob 0..=1;
     planar_min_rows = 32, knob 16..=4096;
+    tma_ws = 1, knob 0..=1;
+    ws_min_rows = 256, knob 128..=4096;
 }
 
 #[derive(Clone, Copy)]
@@ -324,6 +332,8 @@ pub struct PrefillKnobs {
     pub mm_blk: Option<u32>,
     pub red_blk: Option<u32>,
     pub flat_prep: u8,
+    pub tma_ws: bool,
+    pub ws_min_rows: usize,
 }
 
 pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
@@ -339,6 +349,8 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
         mm_blk: tune.mm_block(),
         red_blk: opt(tune.red_min_blocks()),
         flat_prep: tune.flat_prep() as u8,
+        tma_ws: tune.tma_ws() != 0,
+        ws_min_rows: tune.ws_min_rows(),
     }
 }
 
@@ -598,7 +610,7 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     emits = x_accepts(self.y_bf16, form),
     needs = Needs { mxfp8_tile: true, dynamic_shared: if self.big { smem_256(self.k) } else { 0 }, ..needs(Backend::Cuda, if self.big { 0 } else { smem_128(self.k) }, if self.big { 512 } else { 256 }) },
     order = Order::PerConfig,
-    source = mm128_source(mm_entry(self), self.k, [self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.form.name() == "mxfp8p", false, self.big], self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
+    source = mm128_source(ws128::mm_entry(self), self.k, [self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.form.name() == "mxfp8p", false, self.big], self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
     launches = mm_prefill_launches(step, self.shape().expect("a grid"), self.m, self.n, self.k, self.ks, self.mode),
     shape = Shape::grid((self.n.div_ceil(128) * self.ks, self.m.div_ceil(if self.big { 256 } else { 128 })), if self.big { 512 } else { 256 }),
     load = mm_load,
@@ -644,29 +656,6 @@ pub(crate) fn mm128_source(
         entry,
         io_defs(defs.into_iter().flatten(), x_bf16, y_bf16, o_bf16),
     )
-}
-
-fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
-    let planar = k.form.name() == "mxfp8p";
-    macro_rules! pick {
-        ($s:literal) => {
-            if planar {
-                concat!("cuda_mxfp8p_", $s)
-            } else {
-                concat!("cuda_mxfp8_", $s)
-            }
-        };
-    }
-    match (k.big, k.inline_x, k.ks > 1, k.mode == 0) {
-        (true, _, _, true) => pick!("256x128_plain"),
-        (true, _, _, false) => pick!("256x128_epi"),
-        (false, true, true, _) => pick!("128_in_sk"),
-        (false, true, false, true) => pick!("128_in_plain"),
-        (false, true, false, false) => pick!("128_in_epi"),
-        (false, false, true, _) => pick!("128_sk"),
-        (false, false, false, true) => pick!("128_plain"),
-        (false, false, false, false) => pick!("128_epi"),
-    }
 }
 
 /// Prefill matmul load over `groups` groups of `group` threads.
@@ -818,6 +807,9 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         red_blk: (ks > 1).then(|| opt(tune.red_min_blocks())).flatten(),
         fold: tune.fold() == 1,
         swiglu_prep,
+        tma_ws: tune.tma_ws() != 0,
+        ws_min_rows: tune.ws_min_rows(),
+        units: tree.units,
     })
 }
 
@@ -932,7 +924,7 @@ fn direct_draft(tree: &Tree, s: &PrefillSite, epi: &Epi, big: bool) -> Vec<Draft
         .into_iter()
         .chain(epi.other.map(Read::Node))
         .chain(epi.bias2.map(Read::Node));
-    let mm = Draft::new(mm_kernel(s, big, 1, Some(epi)), reads, s.b.m * s.b.n);
+    let mm = ws128::mm_draft(s, big, 1, Some(epi), reads);
     if inline {
         vec![mm]
     } else {
@@ -973,11 +965,7 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             Read::Draft(0)
         };
-        let mm = Draft::new(
-            mm_kernel(&s, false, s.ks, None),
-            [x_read, Read::Node(s.b.w)],
-            s.ks * s.b.m * s.b.n,
-        );
+        let mm = ws128::mm_draft(&s, false, s.ks, None, [x_read, Read::Node(s.b.w)]);
         let pd = usize::from(!s.inline_x);
         let red = split_red_draft(true, s.b.m, s.b.n, [s.ks, s.strip[1]], &epi, pd, s.red_blk);
         return Some(if s.inline_x {

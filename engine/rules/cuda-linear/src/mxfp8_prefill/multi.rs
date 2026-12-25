@@ -3,7 +3,7 @@
 use super::{
     FlatGather, MAX_N, PrepBlock, SMEM_128_FLAT, check_bounds, flat_gather_info, flat_prep_len,
     flat_row_words, make_prep_draft, mm128_source, mxfp8_prefill_source_with, pick_split_k,
-    pre_len, prefill_base_load, prefill_knobs, smem_128, y_bytes,
+    pre_len, prefill_base_load, prefill_knobs, smem_128, ws128, y_bytes,
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Select};
@@ -28,20 +28,22 @@ pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
     accepts = if input == 0 { form.name() == if self.flat == 1 { "u32" } else { "f32" } } else { form.name() == self.form.name() },
     emits = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
     emits_at = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
-    needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, if self.flat != 0 { SMEM_128_FLAT } else { smem_128(self.k) }, 256) },
+    needs = self.multi_needs(),
     order = Order::PerConfig,
-    source = mm128_source(self.entry(), self.k, [false, self.y_bf16, false, self.form.name() == "mxfp8p", self.flat == 2, false], self.min_blocks, None),
+    source = self.multi_source(),
     launches = multi_launches,
     shape = self.grid_shape(),
     load = multi_load,
     load_key = load_key((
-        self.count, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat, self.form.name(),
-        self.min_blocks,
+        self.count, self.ws, self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
+        self.form.name(), self.min_blocks,
     )),
     unproven,
 )]
 struct CudaMxfp8Multi {
     count: u8,
+    ws: bool,
+    units: usize,
     m: usize,
     ns: [usize; 3],
     k: usize,
@@ -75,7 +77,52 @@ impl CudaMxfp8Multi {
         };
         entries[offset + usize::from(self.count - 2)]
     }
+    fn multi_needs(self) -> Needs {
+        if self.ws {
+            return Needs {
+                mxfp8_tile: true,
+                dynamic_shared: ws128::SMEM_WS128,
+                ..needs(Backend::Cuda, 0, ws128::THREADS_WS128)
+            };
+        }
+        let sm = if self.flat != 0 {
+            SMEM_128_FLAT
+        } else {
+            smem_128(self.k)
+        };
+        Needs {
+            mxfp8_tile: true,
+            ..needs(Backend::Cuda, sm, 256)
+        }
+    }
+    fn multi_source(self) -> Source {
+        if self.ws {
+            return ws128::ws128_source(
+                ws128::multi_entry(self.count, self.ks),
+                self.y_bf16,
+                false,
+            );
+        }
+        mm128_source(
+            self.entry(),
+            self.k,
+            [
+                false,
+                self.y_bf16,
+                false,
+                self.form.name() == "mxfp8p",
+                self.flat == 2,
+                false,
+            ],
+            self.min_blocks,
+            None,
+        )
+    }
     fn grid_shape(self) -> Shape {
+        if self.ws {
+            let tiles = self.total_nb() * self.m.div_ceil(128) * self.ks;
+            return ws128::ws128_grid(tiles, self.units);
+        }
         Shape::grid((self.total_nb() * self.ks, self.m.div_ceil(128)), 256)
     }
 }
@@ -119,19 +166,34 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
             );
         }
     }
+    let (group, bk, trips, smem) = if k.ws {
+        (
+            ws128::THREADS_WS128,
+            128usize,
+            (k.k / 128) as f64 / k.ks as f64,
+            ws128::SMEM_WS128,
+        )
+    } else {
+        (
+            256usize,
+            64usize,
+            (k.k / 32) as f64 * 0.5 / k.ks as f64,
+            if k.flat != 0 {
+                SMEM_128_FLAT
+            } else {
+                smem_128(k.k)
+            },
+        )
+    };
     let stats = (
-        (k.k / 32) as f64 * 0.5 / k.ks as f64,
+        trips,
         (y_elem * k.m * total_n) as f64,
         112.0,
-        10_240.0 / (256.0 * 16.0),
+        10_240.0 / (group as f64 * 16.0),
     );
-    let mut load = prefill_base_load(k.total_nb() * k.ks * m_tiles, 256, reads, stats);
-    load.group_bytes = if k.flat != 0 {
-        SMEM_128_FLAT
-    } else {
-        smem_128(k.k)
-    } as f64;
-    load.trip.fp8_flops = (2 * 128 * 128 * 64 / 256) as f64;
+    let mut load = prefill_base_load(k.total_nb() * k.ks * m_tiles, group, reads, stats);
+    load.group_bytes = smem as f64;
+    load.trip.fp8_flops = (2 * 128 * 128 * bk / group) as f64;
     Some(load)
 }
 
@@ -314,8 +376,11 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if flat == 2 {
         reads[0] = Read::Draft(1);
     }
+    let ws = tune.tma_ws && ws128::can_ws128(planar, k, m, false, flat, tune.ws_min_rows);
     let mm = CudaMxfp8Multi {
         count: count as u8,
+        ws,
+        units: tree.units,
         m,
         ns,
         k,

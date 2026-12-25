@@ -1,7 +1,7 @@
 //! Fused TMA-swizzled MXFP8 prefill prep: SwiGLU and prep chains.
 
 use super::{
-    CudaMxfp8Prep, PrefillSite, epi_supported, mm_kernel, pick_site, pre_len, split_red_draft,
+    CudaMxfp8Prep, PrefillSite, epi_supported, pick_site, pre_len, split_red_draft, ws128,
 };
 use tessera_device::form_bf16;
 use tessera_graph::{Act, Stage};
@@ -104,7 +104,7 @@ pub fn fused_prep_mm(
         if s.ks == 1 {
             rd.extend(epi.other.into_iter().chain(epi.bias2).map(Read::Node));
         }
-        let mm = Draft::new(mm_kernel(&s, big, s.ks, eo), rd, s.ks * s.b.m * s.b.n);
+        let mm = ws128::mm_draft(&s, big, s.ks, eo, rd);
         out.extend(preps.into_iter().chain([mm]).map(|d| d.choice(c)));
         if s.ks > 1 {
             let st = [s.ks, s.strip[1]];
