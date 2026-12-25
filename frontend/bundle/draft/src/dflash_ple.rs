@@ -473,6 +473,7 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
         } else if !embed
             && is_embed(&s.name)
             && (stem.ends_with(".embed")
+                || (stem.ends_with(".embed_tokens") && stem != "model.embed_tokens")
                 || stem == "tok_embeddings"
                 || stem.ends_with(".tok_embeddings")
                 || stem == "word_embeddings"
@@ -502,11 +503,17 @@ pub(crate) fn target_spec(dir: &Path, overrides: &Overrides) -> Result<TargetSpe
         });
     }
     let at = At::top_or_text();
-    overrides.config(dir, |k| TargetSpec {
-        vocab: k.read(&at, VOCAB),
-        hidden: k.read(&at, HIDDEN),
-        layers: k.read(&at, LAYERS),
-        tied: k.read_or(&at, TIED, false),
+    overrides.config(dir, |k| {
+        let base = k.read(&at, LAYERS);
+        let lp_layers: u64 = k.or(&["loop_layers", "text_config.loop_layers"], 0);
+        let lp_cycles: u64 = k.or(&["loop_cycles", "text_config.loop_cycles"], 0);
+        let layers = base + lp_layers * lp_cycles.saturating_sub(1);
+        TargetSpec {
+            vocab: k.read(&at, VOCAB),
+            hidden: k.read(&at, HIDDEN),
+            layers,
+            tied: k.read_or(&at, TIED, false),
+        }
     })
 }
 

@@ -35,6 +35,11 @@ impl LoopConfig {
 }
 
 impl Config {
+    /// Executed layer count, expanding looped middle cycles.
+    pub fn executed_layers(&self) -> u64 {
+        self.stack.layers + self.looped.map_or(0, LoopConfig::extra_caches)
+    }
+
     /// GLM-5.4 looped decoder at its released sizes.
     pub fn glm54(max_seqs: u64, max_context: u64) -> Self {
         Self {
@@ -180,8 +185,8 @@ pub(crate) fn next_read<'a>(
     }
 }
 
-/// Callback recording layer residual taps.
-pub(crate) type TapRec<'a> = &'a dyn Fn(usize, &Tensor, &mut dyn FnMut(u64, &Tensor));
+/// Callback recording layer residual taps by executed and stored index.
+pub(crate) type TapRec<'a> = &'a dyn Fn(usize, usize, &Tensor, &mut dyn FnMut(u64, &Tensor));
 
 impl Pass<'_> {
     /// Wraps `body` in a region with optional outputs.
@@ -248,15 +253,17 @@ impl Pass<'_> {
             let (out, picked, _) = self.region(Composite::Layer, picks, false, layer);
             x = out;
             keys = picked.or(keys);
-            record_tap(l, &x, tap);
+            record_tap(l, l, &x, tap);
         }
         let mut c0_kv = Vec::with_capacity(lp.layers as usize);
         let mut c0_keys = Vec::with_capacity(lp.layers as usize);
+        let lp_len = lp.layers as usize;
         for cycle in 0..lp.cycles as usize {
             let cycle_in = x.clone();
             let beta = gate_beta(&cycle_in, &w.loop_gates[cycle]);
-            for offset in 0..lp.layers as usize {
+            for offset in 0..lp_len {
                 let l = lp.prelude as usize + offset;
+                let exec_l = lp.prelude as usize + cycle * lp_len + offset;
                 if cycle == 0 {
                     let read = next_read(c, l, &keys, indexers);
                     let picks = matches!(read, Keys::Pick(_));
@@ -267,7 +274,7 @@ impl Pass<'_> {
                     c0_kv.push(kv.expect("cycle-0 kv bank"));
                     c0_keys.push(keys.clone().expect("cycle-0 picked keys"));
                 } else {
-                    let slot = c.stack.layers as usize + (cycle - 1) * lp.layers as usize + offset;
+                    let slot = c.stack.layers as usize + (cycle - 1) * lp_len + offset;
                     let read = Keys::Dual {
                         prefix: c0_kv[offset].clone(),
                         picked: c0_keys[offset].clone(),
@@ -277,17 +284,24 @@ impl Pass<'_> {
                     let (out, _, _) = self.region(Composite::Layer, false, false, layer);
                     x = out;
                 }
+                if offset + 1 < lp_len {
+                    record_tap(exec_l, l, &x, tap);
+                }
             }
             x = gate_mix(&cycle_in, &x, &beta, axis);
+            let last_exec = lp.prelude as usize + (cycle + 1) * lp_len - 1;
+            record_tap(last_exec, lp.loop_end() as usize - 1, &x, tap);
         }
+        let coda_exec0 = lp.prelude as usize + lp.cycles as usize * lp_len;
         for l in lp.loop_end() as usize..w.attn.len() {
+            let exec_l = coda_exec0 + (l - lp.loop_end() as usize);
             let read = next_read(c, l, &keys, indexers);
             let picks = matches!(read, Keys::Pick(_));
             let layer = || self.layer(w, l, l, &x, read, false);
             let (out, picked, _) = self.region(Composite::Layer, picks, false, layer);
             x = out;
             keys = picked.or(keys);
-            record_tap(l, &x, tap);
+            record_tap(exec_l, l, &x, tap);
         }
         x
     }

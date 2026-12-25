@@ -70,7 +70,9 @@ const BRIDGE: &str = "dflash_config.selected_prefix_code_bridge";
 
 impl ConvConfig {
     fn read(k: &mut Keys, hidden: u64) -> Option<Self> {
-        let [taps, group_size] = k.group(DF, ["conv_kernel_size", "conv_group_size"])?;
+        let [taps, group_size] = k
+            .group(DF, ["conv_kernel_size", "conv_group_size"])
+            .or_else(|| k.group("", ["conv_kernel_size", "conv_group_size"]))?;
         if taps == 0 || group_size == 0 || !hidden.is_multiple_of(group_size) {
             k.misfit("conv_group_size", "conv_group_size must divide hidden_size");
         }
@@ -80,8 +82,13 @@ impl ConvConfig {
 
 impl SelectorConfig {
     fn read(k: &mut Keys) -> Option<Self> {
-        let svd_rank = k.or(&["dflash_config.selector_svd_rank"], None);
-        let [rank, top_k] = k.group(DF, ["selector_rank", "selector_top_k"])?;
+        let svd_rank = k.or(
+            &["dflash_config.selector_svd_rank", "selector_svd_rank"],
+            None,
+        );
+        let [rank, top_k] = k
+            .group(DF, ["selector_rank", "selector_top_k"])
+            .or_else(|| k.group("", ["selector_rank", "selector_top_k"]))?;
         if rank == 0 || top_k == 0 {
             k.misfit("selector_top_k", "selector rank and top_k must be positive");
         }
@@ -578,10 +585,11 @@ impl Config {
                 full_causal.unwrap_or(false)
             }
         });
-        if sliding_window.is_some() && swa_non_causal == Some(true) {
+        if sliding_window.is_some() && swa_non_causal == Some(true) && explicit_causal == Some(true)
+        {
             k.misfit(
                 "sliding_window_non_causal",
-                "non-causal sliding window is unsupported",
+                "sliding_window_non_causal conflicts with is_causal=true",
             );
         }
         let output_multiplier = k.or(&["dflash_config.output_multiplier"], 1.0f32);

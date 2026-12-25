@@ -438,9 +438,11 @@ fn glm54_loop_parity() {
         assert!((a - b).abs() < 1e-4, "idx {i}: fwd {a} != step {b}");
     }
 
-    let full = Config::glm54(4, 512);
+    let mut full = Config::glm54(4, 512);
+    assert_eq!(full.executed_layers(), 106);
+    full.stack.taps = vec![6, 62, 82, 94, 106];
     let g = stepper::<Moe>(&full);
-    verify(&g).expect("glm54 stepper verifies");
+    verify(&g).expect("glm54 tapped stepper verifies");
     let parts = Parts::even(4);
     for mode in [MoeShard::Tp, MoeShard::EpBal(8)] {
         let sharded = shard_mode(&g, &parts, &|_, _, _, _| true, mode).expect("glm54 shards tp=4");

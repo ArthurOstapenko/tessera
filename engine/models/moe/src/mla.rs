@@ -386,7 +386,7 @@ impl Pass<'_> {
             let mut sink = TapSink::new(layers);
             let x = self.trunk(w, embed, tokens, layers, |at, row| sink.record(at, row));
             let h = x.rms_norm(&w.norm, self.c.eps);
-            sink.record(self.c.stack.layers + 1, &h);
+            sink.record(self.c.executed_layers() + 1, &h);
             let logits = h.matmul(&w.head);
             [logits, sink.join().expect("tap layers")]
         });
@@ -414,23 +414,24 @@ impl Pass<'_> {
         };
         let mut indexers = w.indexers.iter();
         let mut keys: Option<Tensor> = None;
-        let record_tap = |l: usize, x: &Tensor, tap: &mut dyn FnMut(u64, &Tensor)| {
-            if layers.is_empty() {
-                return;
-            }
-            let plain_id = l as u64 + 1;
-            let gauge_id = 1000 + plain_id;
-            if layers.contains(&plain_id) {
-                tap(plain_id, x);
-            }
-            if layers.contains(&gauge_id) {
-                let row = match l.checked_sub(w.dense.len()) {
-                    Some(i) => w.moe[i].tap_gauge(x),
-                    None => x.clone(),
-                };
-                tap(gauge_id, &row);
-            }
-        };
+        let record_tap =
+            |exec_l: usize, l: usize, x: &Tensor, tap: &mut dyn FnMut(u64, &Tensor)| {
+                if layers.is_empty() {
+                    return;
+                }
+                let plain_id = exec_l as u64 + 1;
+                let gauge_id = 1000 + plain_id;
+                if layers.contains(&plain_id) {
+                    tap(plain_id, x);
+                }
+                if layers.contains(&gauge_id) {
+                    let row = match l.checked_sub(w.dense.len()) {
+                        Some(i) => w.moe[i].tap_gauge(x),
+                        None => x.clone(),
+                    };
+                    tap(gauge_id, &row);
+                }
+            };
         let Some(lp) = c.looped else {
             for l in 0..w.attn.len() {
                 let read = next_read(c, l, &keys, &mut indexers);
@@ -439,7 +440,7 @@ impl Pass<'_> {
                 let (out, picked, _) = self.region(Composite::Layer, picks, false, layer);
                 x = out;
                 keys = picked.or(keys);
-                record_tap(l, &x, &mut tap);
+                record_tap(l, l, &x, &mut tap);
             }
             return x;
         };

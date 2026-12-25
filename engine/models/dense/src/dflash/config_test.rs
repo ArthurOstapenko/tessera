@@ -114,10 +114,6 @@ fn speculators_dspark() {
             "\"aux_hidden_state_layer_ids\":[76,80,84,88,92]",
             "\"num_target_layers\":95,\"aux_hidden_state_layer_ids\":[95]",
         ),
-        KIMI_DSPARK.replace(
-            "\"sliding_window_non_causal\":false",
-            "\"sliding_window_non_causal\":true",
-        ),
         KIMI_DSPARK
             .replace(
                 "\"sliding_window_non_causal\":false",
@@ -141,25 +137,27 @@ fn speculators_dspark() {
     ] {
         assert!(parse(&bad, &kimi).is_err(), "{bad}");
     }
-    let mixed = parse(
+    let nc_add = "\"sliding_window_non_causal\":true,\"conv_kernel_size\":2,\"conv_group_size\":16,\"selector_rank\":256,\"selector_top_k\":16";
+    let nc = parse(
         &KIMI_DSPARK
-            .replacen("\"sliding_attention\"", "\"full_attention\"", 1)
-            .replace(
-                "\"block_size\":7,",
-                "\"block_size\":7,\"no_rope_layers\":[0],",
-            ),
+            .replace("\"sliding_window_non_causal\":false", nc_add)
+            .replace("\"markov_head_type\":\"vanilla\",\"markov_rank\":512,", ""),
         &kimi,
     )
     .unwrap();
-    assert_eq!(
-        (
-            mixed.layer_window(0),
-            mixed.layer_window(1),
-            mixed.all_sliding_window()
-        ),
-        (None, Some(2048), None)
-    );
-    assert!(mixed.has_sliding_window() && mixed.layer_no_rope(0) && !mixed.layer_no_rope(1));
+    assert!(!nc.causal && nc.sliding_window == Some(2048));
+    assert!(nc.conv.is_some_and(|c| (c.taps, c.group_size) == (2, 16)));
+    assert!(nc.selector.is_some_and(|s| (s.rank, s.top_k) == (256, 16)));
+    let m_json = KIMI_DSPARK
+        .replacen("\"sliding_attention\"", "\"full_attention\"", 1)
+        .replace(
+            "\"block_size\":7,",
+            "\"block_size\":7,\"no_rope_layers\":[0],",
+        );
+    let mixed = parse(&m_json, &kimi).unwrap();
+    assert!(mixed.layer_window(0).is_none() && mixed.layer_window(1) == Some(2048));
+    assert!(mixed.all_sliding_window().is_none() && mixed.has_sliding_window());
+    assert!(mixed.layer_no_rope(0) && !mixed.layer_no_rope(1));
 
     assert_eq!(cfg.active_shortlist(), Some(256));
 

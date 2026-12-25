@@ -184,14 +184,18 @@ fn mistral5_target_spec() {
         (262_144, 3072, 40, false)
     );
     assert!(!crate::dflash_ple::target_mixes(&dir, &Overrides::default()).unwrap());
-    let rules = crate::dflash_ple::shared_rules(&[
-        slice(
-            "mm_embeddings.tok_embeddings.weight",
-            [262_144, 3072],
-            Stored::BF16,
-        ),
-        slice("output.weight", [262_144, 3072], Stored::BF16),
-    ]);
+    use crate::dflash_ple::{shared_rules, target_spec};
+    let s = |n| slice(n, [262_144, 3072], Stored::BF16);
+    let rules = shared_rules(&[s("mm_embeddings.tok_embeddings.weight"), s("output.weight")]);
     assert!(rules.contains(&("embed".into(), "mm_embeddings.tok_embeddings".into())));
     assert!(rules.contains(&("head".into(), "output".into())));
+    let ldir = tessera_testkit::Scratch::new("dflash-loop-spec");
+    let lcfg = r#"{"text_config":{"vocab_size":154880,"hidden_size":6144,"num_hidden_layers":78,"loop_layers":28,"loop_cycles":2}}"#;
+    std::fs::write(ldir.join("config.json"), lcfg).unwrap();
+    assert_eq!(
+        target_spec(&ldir, &Overrides::default()).unwrap().layers,
+        106
+    );
+    let em = "model.language_model.embed_tokens";
+    assert!(shared_rules(&[s(&format!("{em}.weight"))]).contains(&("embed".into(), em.into())));
 }
