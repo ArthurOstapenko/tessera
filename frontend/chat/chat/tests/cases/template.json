@@ -1098,6 +1098,35 @@
     },
     {
       "kind": "render",
+      "name": "multimodal_sentinel_underscore_run",
+      "template_ref": "glm_sentinel_minimal",
+      "messages": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "image_url"
+            },
+            {
+              "type": "text",
+              "text": "keep [[tessera_img_slot___0]] as typed"
+            }
+          ]
+        }
+      ],
+      "multimodal": {
+        "mark": "<|image|>",
+        "wrap": "<|begin_of_image|><|image|><|end_of_image|>"
+      },
+      "want": {
+        "text": "<|user|><|begin_of_image|><|image|><|end_of_image|>keep [[tessera_img_slot___0]] as typed<|assistant|>",
+        "order": [
+          0
+        ]
+      }
+    },
+    {
+      "kind": "render",
       "name": "parts_deepseek_flattens_text",
       "hf_fixture": "deepseek",
       "messages": [
