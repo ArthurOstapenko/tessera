@@ -43,15 +43,16 @@ fn idx_graph(cap: u64, max_rows: u64, ratio: u32, topk: u32, ctopk: u32, has_can
     let ut = |d: Vec<DimExpr>| TensorType::new(d, DType::U32);
     let mut g = Graph::new(vec![Dim::bounded(Seqs, 2), Dim::bounded(Rows, max_rows), Dim::bounded(Context, cap)]);
     let mut ins = Vec::new();
+    let kd = 128u64 / u64::from(ratio);
     let iq = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 32u64.into(), 128u64.into()]), Role::Tokens);
     let iw = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 32u64.into()]), Role::Tokens);
-    let ik = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 128u64.into()]), Role::Tokens);
+    let ik = push_in(&mut g, &mut ins, ft(vec![Rows.into(), kd.into()]), Role::Tokens);
     let sk = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::Slots);
     let pk = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::FramePositions);
     let sq = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::Slots);
     let pq = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::FramePositions);
     let cand_in = has_cand.then(|| push_in(&mut g, &mut ins, ut(vec![Rows.into(), cand_len.into()]), Role::Candidates));
-    let k0 = ft(vec![Seqs.into(), Context.into(), 128u64.into()]);
+    let k0 = ft(vec![Seqs.into(), Context.into(), kd.into()]);
     g.kept = vec![k0.clone()];
     let kc = push_node(&mut g, Op::Append(0), vec![ik, sk, pk], k0);
     let si = Op::SparseIndex(SparseIndex { ratio, topk, cand_topk: ctopk, has_cand, cand_off: 0, block_size: 8, ragged: true });
@@ -111,26 +112,28 @@ fn ds41_fused_streamk_parity() {
     let (cap, nr, live) = (20_480u64, 1024usize, 200usize);
     let (g_r1, g_r2) = (idx_graph(cap, nr as u64, 1, 64, 128, false, 0), idx_graph(cap, nr as u64, 2, 64, 0, false, 0));
     run_cuda(&g_r1, &[(Rows, 1), (Seqs, 2), (Context, cap)], |plat, base_dev, launch| {
-        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 29_248 { return; }
+        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 37_376 { return; }
         let (mut rng, pins) = (Noise(0x3E57_2026), Pins::default().kept(NVFP4_FORM).activations(BF16_FORM));
         let (zq, zw) = (fill_bf16(vec![nr, 32, 128], &mut rng, 0.2), fill_bf16(vec![nr, 32], &mut rng, 0.2));
         let (sq_off, pz) = (Tensor::u32(vec![nr], vec![99; nr]), Tensor::u32(vec![nr], vec![0; nr]));
-        let mut fills: Vec<Vec<Tensor>> = (0..20u32).map(|c| {
-            let pos = Tensor::u32(vec![nr], (c * nr as u32..(c + 1) * nr as u32).collect());
-            vec![zq.clone(), zw.clone(), fill_bf16(vec![nr, 128], &mut rng, if c == 7 { 0.8 } else { 0.25 }),
-                 Tensor::u32(vec![nr], vec![0; nr]), pos, sq_off.clone(), pz.clone()]
-        }).collect();
-        fills.push(vec![zq, zw, fill_bf16(vec![nr, 128], &mut rng, 0.3), Tensor::u32(vec![nr], vec![1; nr]),
-                        Tensor::u32(vec![nr], (0..nr as u32).collect()), sq_off, pz]);
+        let (qq, qw) = (fill_bf16(vec![nr, 32, 128], &mut rng, 0.3), fill_bf16(vec![nr, 32], &mut rng, 0.4));
         // Exercise Stream-K tail with runtime live_rows < nm.
         let (mut qs, mut qp) = (vec![0u32; nr], vec![20_479u32; nr]);
         for (i, &p) in [0u32, 31, 63, 64, 127, 1023, 8192, 20_478].iter().enumerate() { qp[i] = p; }
         for i in 16..32 { qs[i] = (i & 1) as u32; qp[i] = if qs[i] == 0 { 20_000 + i as u32 } else { 900 + i as u32 }; }
-        let query = [fill_bf16(vec![nr, 32, 128], &mut rng, 0.3), fill_bf16(vec![nr, 32], &mut rng, 0.4),
-                     fill_bf16(vec![nr, 128], &mut rng, 0.2), Tensor::u32(vec![nr], vec![1; nr]),
-                     Tensor::u32(vec![nr], vec![0; nr]), Tensor::u32(vec![nr], qs), Tensor::u32(vec![nr], qp)];
-        for (tag, g, layout, out_w) in [("r1_paged16", &g_r1, &kept::PAGED16 as &'static dyn Layout, 192usize),
-                                        ("r2_dense", &g_r2, kept::DENSE as &'static dyn Layout, 64usize)] {
+        let (qs_t, qp_t) = (Tensor::u32(vec![nr], qs), Tensor::u32(vec![nr], qp));
+        for (tag, g, kd, layout, out_w) in [("r1_paged16", &g_r1, 128usize, &kept::PAGED16 as &'static dyn Layout, 192usize),
+                                            ("r2_paged16", &g_r2, 64usize, &kept::PAGED16 as &'static dyn Layout, 64usize),
+                                            ("r2_dense", &g_r2, 64usize, kept::DENSE as &'static dyn Layout, 64usize)] {
+            let mut fills: Vec<Vec<Tensor>> = (0..20u32).map(|c| {
+                let pos = Tensor::u32(vec![nr], (c * nr as u32..(c + 1) * nr as u32).collect());
+                vec![zq.clone(), zw.clone(), fill_bf16(vec![nr, kd], &mut rng, if c == 7 { 0.8 } else { 0.25 }),
+                     Tensor::u32(vec![nr], vec![0; nr]), pos, sq_off.clone(), pz.clone()]
+            }).collect();
+            fills.push(vec![zq.clone(), zw.clone(), fill_bf16(vec![nr, kd], &mut rng, 0.3), Tensor::u32(vec![nr], vec![1; nr]),
+                            Tensor::u32(vec![nr], (0..nr as u32).collect()), sq_off.clone(), pz.clone()]);
+            let query = [qq.clone(), qw.clone(), fill_bf16(vec![nr, kd], &mut rng, 0.2), Tensor::u32(vec![nr], vec![1; nr]),
+                         Tensor::u32(vec![nr], vec![0; nr]), qs_t.clone(), qp_t.clone()];
             let eval = |fused: u32, s_ctas: u32| {
                 let mut dev = base_dev.clone().pinned(pins.clone());
                 dev.kept = layout;
@@ -166,11 +169,13 @@ fn ds41_fused_cand_parity() {
         let (zq, zw) = (fill_bf16(vec![nr, 32, 128], &mut rng, 0.2), fill_bf16(vec![nr, 32], &mut rng, 0.2));
         let zc = Tensor::u32(vec![nr, cand_len], vec![0xFFFFFFFF; nr * cand_len]);
         let k_chunks: Vec<Tensor> = (0..32).map(|_| fill_bf16(vec![nr, 128], &mut rng, 0.3)).collect();
-        let k_s1 = fill_bf16(vec![nr, 128], &mut rng, 0.3);
+        let k_chunks_r2: Vec<Tensor> = (0..32).map(|_| fill_bf16(vec![nr, 64], &mut rng, 0.3)).collect();
+        let (k_s1, k_s1_r2) = (fill_bf16(vec![nr, 128], &mut rng, 0.3), fill_bf16(vec![nr, 64], &mut rng, 0.3));
         let mut q_raw: Vec<f32> = (0..nr * 4096).map(|_| rng.draw() * 0.3).collect();
         let mut w_raw: Vec<f32> = (0..nr * 32).map(|_| rng.draw() * 0.4).collect();
         for r in [0usize, 4] { q_raw[r * 4096..(r + 1) * 4096].fill(0.0); w_raw[r * 32..(r + 1) * 32].fill(0.0); }
-        let (qq, qw, qk) = (x_pair_of(vec![nr, 32, 128], q_raw, true).0, x_pair_of(vec![nr, 32], w_raw, true).0, fill_bf16(vec![nr, 128], &mut rng, 0.2));
+        let (qq, qw) = (x_pair_of(vec![nr, 32, 128], q_raw, true).0, x_pair_of(vec![nr, 32], w_raw, true).0);
+        let (qk, qk_r2) = (fill_bf16(vec![nr, 128], &mut rng, 0.2), fill_bf16(vec![nr, 64], &mut rng, 0.2));
         let (mut qs, mut qp) = (vec![0u32; nr], vec![4095u32; nr]);
         let (mut cand_id, mut cand_mix) = (vec![0xFFFFFFFFu32; nr * cand_len], vec![0xFFFFFFFFu32; nr * cand_len]);
         for r in 0..nr {
@@ -193,7 +198,7 @@ fn ds41_fused_cand_parity() {
                 for c in 0..cand_len { cand_mix[r * cand_len + c] = (c * 2) as u32; }
             }
         }
-        let run_case = |g: &Graph, has_cand: bool, layout: &'static dyn Layout, kvs: &[&str], q_sl: &[u32], q_pos: &[u32], cand_v: &[u32]| {
+        let run_case = |g: &Graph, has_cand: bool, r2: bool, layout: &'static dyn Layout, kvs: &[&str], q_sl: &[u32], q_pos: &[u32], cand_v: &[u32]| {
             let mut dev = base_dev.clone().pinned(pins.clone());
             dev.kept = layout;
             for kv in kvs { dev.knobs.parse(&format!("fast_ds41_index:{kv}")).unwrap(); }
@@ -209,20 +214,20 @@ fn ds41_fused_cand_parity() {
                 exe.run(&ins.iter().map(Tensor::view).collect::<Vec<_>>()).unwrap()
             };
             let zc_opt = has_cand.then_some(&zc);
-            for (c, kc) in k_chunks.iter().enumerate() {
+            for (c, kc) in (if r2 { &k_chunks_r2 } else { &k_chunks }).iter().enumerate() {
                 push_step(&mut exe, &zq, &zw, kc, vec![0; nr], ((c * nr) as u32..((c + 1) * nr) as u32).collect(), vec![99; nr], vec![0; nr], zc_opt);
             }
-            push_step(&mut exe, &zq, &zw, &k_s1, vec![1; nr], (0..nr as u32).collect(), vec![99; nr], vec![0; nr], zc_opt);
+            push_step(&mut exe, &zq, &zw, if r2 { &k_s1_r2 } else { &k_s1 }, vec![1; nr], (0..nr as u32).collect(), vec![99; nr], vec![0; nr], zc_opt);
             let q_cand = has_cand.then(|| Tensor::u32(vec![nr, cand_len], cand_v.to_vec()));
-            push_step(&mut exe, &qq, &qw, &qk, vec![1; nr], vec![0; nr], q_sl.to_vec(), q_pos.to_vec(), q_cand.as_ref()).remove(0).indices().unwrap().to_vec()
+            push_step(&mut exe, &qq, &qw, if r2 { &qk_r2 } else { &qk }, vec![1; nr], vec![0; nr], q_sl.to_vec(), q_pos.to_vec(), q_cand.as_ref()).remove(0).indices().unwrap().to_vec()
         };
         let (qs_id, qp_id) = (vec![0u32; nr], vec![2047u32; nr]);
-        let ref_full = run_case(&g_full, false, &kept::PAGED16, &["mx8=2", "stream_tile=0"], &qs_id, &qp_id, &[]);
-        assert_eq!(run_case(&g_cand, true, &kept::PAGED16, &["mx8=2", "fused=1"], &qs_id, &qp_id, &cand_id), ref_full, "id p16");
-        assert_eq!(run_case(&g_cand, true, kept::DENSE, &["mx8=2", "fused=1"], &qs_id, &qp_id, &cand_id), ref_full, "id dense");
-        let got_p16 = run_case(&g_cand, true, &kept::PAGED16, &["mx8=2", "fused=1"], &qs, &qp, &cand_mix);
-        assert_eq!(got_p16, run_case(&g_cand, true, kept::DENSE, &["mx8=2", "fused=1"], &qs, &qp, &cand_mix), "mix p16 vs dense");
-        let ref_mx8 = run_case(&g_cand, true, &kept::PAGED16, &["mx8=1", "fused=0"], &qs, &qp, &cand_mix);
+        let ref_full = run_case(&g_full, false, false, &kept::PAGED16, &["mx8=2", "stream_tile=0"], &qs_id, &qp_id, &[]);
+        assert_eq!(run_case(&g_cand, true, false, &kept::PAGED16, &["mx8=2", "fused=1"], &qs_id, &qp_id, &cand_id), ref_full, "id p16");
+        assert_eq!(run_case(&g_cand, true, false, kept::DENSE, &["mx8=2", "fused=1"], &qs_id, &qp_id, &cand_id), ref_full, "id dense");
+        let got_p16 = run_case(&g_cand, true, false, &kept::PAGED16, &["mx8=2", "fused=1"], &qs, &qp, &cand_mix);
+        assert_eq!(got_p16, run_case(&g_cand, true, false, kept::DENSE, &["mx8=2", "fused=1"], &qs, &qp, &cand_mix), "mix p16 vs dense");
+        let ref_mx8 = run_case(&g_cand, true, false, &kept::PAGED16, &["mx8=1", "fused=0"], &qs, &qp, &cand_mix);
         for r in [0usize, 1, 2, 3] { assert_eq!(&got_p16[r * topk..(r + 1) * topk], &ref_mx8[r * topk..(r + 1) * topk], "edge {r}"); }
         assert!(got_p16[2 * topk..3 * topk].iter().all(|&v| v == u32::MAX as usize));
         let mut r4_want: Vec<usize> = cand_mix[4 * cand_len..5 * cand_len].iter().filter(|&&b| b != 0xFFFFFFFF)
@@ -230,9 +235,9 @@ fn ds41_fused_cand_parity() {
         r4_want.sort_unstable(); r4_want.truncate(topk);
         assert_eq!(&got_p16[4 * topk..5 * topk], &r4_want, "unsorted tie row 4");
         for r in 5..nr { assert!(row_overlap(&ref_mx8[r * topk..(r + 1) * topk], &got_p16[r * topk..(r + 1) * topk]) >= 0.80, "r={r}"); }
-        // Exercise ratio=2 generic scan_gen fallback path.
-        let got_r2 = run_case(&g_r2, true, &kept::PAGED16, &["mx8=2", "fused=1"], &qs, &qp, &cand_mix);
-        let ref_r2 = run_case(&g_r2, true, &kept::PAGED16, &["mx8=1", "fused=0"], &qs, &qp, &cand_mix);
+        // Exercise ratio=2 (kd=64) generic scan_gen fallback path.
+        let got_r2 = run_case(&g_r2, true, true, &kept::PAGED16, &["mx8=2", "fused=1"], &qs, &qp, &cand_mix);
+        let ref_r2 = run_case(&g_r2, true, true, &kept::PAGED16, &["mx8=1", "fused=0"], &qs, &qp, &cand_mix);
         for r in [0usize, 1, 2] { assert_eq!(&got_r2[r * topk..(r + 1) * topk], &ref_r2[r * topk..(r + 1) * topk], "r2 edge {r}"); }
         for r in 5..nr { assert!(row_overlap(&ref_r2[r * topk..(r + 1) * topk], &got_r2[r * topk..(r + 1) * topk]) >= 0.80, "r2 r={r}"); }
     });
