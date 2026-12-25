@@ -26,6 +26,17 @@ pub(crate) fn flag_value(flags: &[String], name: &str) -> Option<String> {
     flags.get(idx + 1).cloned()
 }
 
+/// Reads `--manifest <name>` for the first model in `flags`.
+pub(crate) fn manifest_flag(flags: &[String]) -> Option<&str> {
+    let end = flags
+        .iter()
+        .position(|f| f == "--also" || f == "--")
+        .unwrap_or(flags.len());
+    let head = &flags[..end];
+    let idx = head.iter().rposition(|f| f == "--manifest")?;
+    head.get(idx + 1).map(String::as_str)
+}
+
 /// Reads cluster interconnect fabric from serve flags, if given.
 pub(crate) fn fabric_flag(flags: &[String]) -> Option<String> {
     if let Some(shape) = flag_value(flags, "--mentat-shape") {

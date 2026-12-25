@@ -144,7 +144,9 @@ pub(crate) trait Target<T: Task> {
     /// Opens the source for `origin`, then runs.
     fn call(task: T, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Stop> {
         let origin = origin.or_else(|| crate::source::default_origin(T::NAME));
-        let source = Source::open_or_kind(origin, T::KIND, sink.progress())?;
+        let flags = task.load_flags();
+        let manifest = crate::machine::manifest_flag(&flags);
+        let source = Source::open_or_kind(origin, T::KIND, sink.progress(), manifest)?;
         Self::run(task, source, sink).map_err(stop)
     }
 }

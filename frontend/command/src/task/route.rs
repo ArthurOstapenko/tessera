@@ -425,7 +425,7 @@ impl Session {
         let origin = tessera_frontend_settings::router_model()
             .map(|value| source::router_origin(&value))
             .transpose()?;
-        let source = Source::open_or_kind(origin, None, progress.clone())?;
+        let source = Source::open_or_kind(origin, None, progress.clone(), None)?;
         let switches: &[String] = if GUIDED { &["--guided".into()] } else { &[] };
         let mut options = source.options(switches)?;
         options.slots = 1;

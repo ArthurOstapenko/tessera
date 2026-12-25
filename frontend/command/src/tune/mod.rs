@@ -479,7 +479,8 @@ impl Run<Option<Origin>> for Tune {
             }
             None => {
                 let progress = sink.progress();
-                let src = Source::open_or_kind(origin, Some("generate"), progress)?;
+                let manifest = crate::machine::manifest_flag(&args.serve);
+                let src = Source::open_or_kind(origin, Some("generate"), progress, manifest)?;
                 overlay_target(&mut save, &src, &args.serve)?;
                 let mut options = src.options(&args.serve)?;
                 enable_tune(&mut options, required_streams(&args))?;

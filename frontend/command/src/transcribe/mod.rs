@@ -798,8 +798,7 @@ impl Run<Option<Origin>> for Transcribe {
         let bytes =
             std::fs::read(&self.audio).map_err(|e| format!("{}: {e}", self.audio.display()))?;
         let origin = origin.or_else(|| crate::source::default_origin(Self::NAME));
-        let at = self.flags.iter().position(|f| f == "--manifest");
-        let manifest = at.and_then(|i| self.flags.get(i + 1)).map(String::as_str);
+        let manifest = crate::machine::manifest_flag(&self.flags);
         let source = Source::open_as(origin, sink.progress(), (Files::Whole, manifest))?;
         let mut options = source.options(&self.flags)?;
         if !self.flags.iter().any(|f| f == "--task")

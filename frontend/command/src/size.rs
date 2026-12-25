@@ -40,8 +40,7 @@ impl Run<Option<Origin>> for Size {
             true => Files::Whole,
             false => Files::Headers,
         };
-        let at = flags.iter().position(|f| f == "--manifest");
-        let manifest = at.and_then(|at| flags.get(at + 1)).map(String::as_str);
+        let manifest = crate::machine::manifest_flag(&flags);
         let source = Source::open_as(origin, sink.progress(), (files, manifest))?;
         let options = source.options(&flags)?;
         let settings = sizing_settings(&options);

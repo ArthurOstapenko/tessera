@@ -1,6 +1,6 @@
 //! Where the model comes from, and the options it gives.
 
-use crate::machine::{fabric_flag, flag_value, peers_count, v2_ask};
+use crate::machine::{fabric_flag, manifest_flag, peers_count, v2_ask};
 use include_dir::{Dir, include_dir};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -577,29 +577,27 @@ pub struct Source {
 }
 
 impl Source {
-    /// Opens the recipe, if the origin is one.
-    pub fn open(origin: Option<Origin>, progress: Progress) -> Result<Source, Stop> {
-        Self::open_as(origin, progress, (Files::Whole, None))
-    }
-
-    /// As `open`, fetching `files` of remote weights for `manifest`.
+    /// Opens `origin`, fetching `files` of remote weights for `manifest`.
     pub fn open_as(
         origin: Option<Origin>,
         progress: Progress,
+        target: (Files, Option<&str>),
+    ) -> Result<Source, Stop> {
+        let cache = tessera_frontend_settings::read().recipes;
+        Self::open_in(origin, progress, target, cache)
+    }
+
+    /// Like `open_as`, using `cache` instead of the default folder.
+    pub(crate) fn open_in(
+        origin: Option<Origin>,
+        progress: Progress,
         (files, manifest): (Files, Option<&str>),
+        cache: Option<PathBuf>,
     ) -> Result<Source, Stop> {
         let origin = origin.ok_or(Stop::Usage)?;
         let settings = tessera_frontend_settings::read();
-        let (cache, token, dump_sites) = (settings.recipes, settings.hf_token, settings.dump_sites);
+        let (token, dump_sites) = (settings.hf_token, settings.dump_sites);
         let side = recipe_side(&origin);
-        let hub_spec = match &origin {
-            Origin::Paired(_, m) => match m.as_ref() {
-                Origin::Hub(s) => Some(s.clone()),
-                _ => None,
-            },
-            Origin::Hub(s) => Some(s.clone()),
-            _ => None,
-        };
         let (recipe, profile, v2_state) = match open_side(side, cache.as_deref())? {
             Some(OpenedRecipe::V1 { recipe, profile }) => {
                 let resolved = match profile.as_deref() {
@@ -626,27 +624,10 @@ impl Source {
             progress,
             files,
         };
-        if let Some(spec) = hub_spec
-            && source.v2.is_none()
+        if source.v2.is_none()
+            && let Some(spec) = hub_of(&source.origin)
         {
-            let picked = manifest.or_else(|| {
-                source
-                    .recipe
-                    .as_ref()
-                    .and_then(|r| r.serve.get("manifest"))
-                    .and_then(|v| v.as_str())
-            });
-            let dir = source
-                .cache
-                .as_deref()
-                .ok_or(tessera_recipe::Error::NoCache)?;
-            source.fetched = Some(tessera_recipe::fetch_hf(
-                &spec,
-                dir,
-                source.token.as_deref(),
-                &source.progress,
-                (files, picked),
-            )?);
+            source.fetched = Some(source.fetch_hub(spec, source.recipe.as_ref(), &[])?);
         }
         Ok(source)
     }
@@ -700,21 +681,23 @@ impl Source {
         origin: Option<Origin>,
         of: Option<&str>,
         progress: Progress,
+        manifest: Option<&str>,
     ) -> Result<Source, Stop> {
+        let target = (Files::Whole, manifest);
         if origin.is_some() {
-            return Self::open(origin, progress);
+            return Self::open_as(origin, progress, target);
         }
         for (name, _) in builtins() {
-            let Some(Ok(recipe)) = builtin(name) else {
-                continue;
-            };
-            if of.is_none_or(|k| k == kind(&recipe)) {
-                return Self::open(Some(Origin::Builtin(name)), progress);
+            if let Some(Ok(recipe)) = builtin(name)
+                && of.is_none_or(|k| k == kind(&recipe))
+            {
+                return Self::open_as(Some(Origin::Builtin(name)), progress, target);
             }
         }
         let of = of.unwrap_or_default();
-        let none = format!("no built-in model does {of}: give --recipe or --model");
-        Err(Stop::Failed(none))
+        Err(Stop::Failed(format!(
+            "no built-in model does {of}: give --recipe or --model"
+        )))
     }
 
     /// Attaches an additional progress sink before fetching.
@@ -829,7 +812,8 @@ impl Source {
         let mut options = self.one(&rest[..at])?;
         let (origin, p2p, flags) = split_flags(&rest[at + 1..])?;
         tessera_frontend_settings::apply_p2p(p2p.no_p2p, p2p.p2p_seed);
-        let more = Source::open(origin, self.progress.clone())?;
+        let target = (self.files, manifest_flag(&flags));
+        let more = Source::open_in(origin, self.progress.clone(), target, self.cache.clone())?;
         let mut more = more.options(&flags)?;
         let further = std::mem::take(&mut more.also);
         options.also.push(more);
@@ -854,7 +838,8 @@ impl Source {
 
     /// Manifest for a paired Hub fetch from flags or recipe.
     pub(crate) fn hub_manifest(&self, recipe: Option<&Recipe>, rest: &[String]) -> Option<String> {
-        flag_value(rest, "--manifest")
+        manifest_flag(rest)
+            .map(String::from)
             .or_else(|| self.manifest.clone())
             .or_else(|| {
                 recipe
@@ -862,6 +847,27 @@ impl Source {
                     .and_then(|v| v.as_str())
                     .map(String::from)
             })
+    }
+
+    fn fetch_hub(
+        &self,
+        spec: &str,
+        recipe: Option<&Recipe>,
+        rest: &[String],
+    ) -> Result<PathBuf, Stop> {
+        let picked = self.hub_manifest(recipe, rest);
+        let dir = self
+            .cache
+            .as_deref()
+            .ok_or(tessera_recipe::Error::NoCache)?;
+        let target = (self.files, picked.as_deref());
+        Ok(tessera_recipe::fetch_hf(
+            spec,
+            dir,
+            self.token.as_deref(),
+            &self.progress,
+            target,
+        )?)
     }
 
     /// Resolves `--model` weights, fetching deferred paired Hub weights.
@@ -873,24 +879,10 @@ impl Source {
         if let Some(dir) = self.override_weights() {
             return Ok(Some(dir));
         }
-        let Origin::Paired(_, m) = &self.origin else {
+        let Some(spec) = hub_of(&self.origin) else {
             return Ok(None);
         };
-        let Origin::Hub(spec) = m.as_ref() else {
-            return Ok(None);
-        };
-        let picked = self.hub_manifest(recipe, rest);
-        let dir = self
-            .cache
-            .as_deref()
-            .ok_or(tessera_recipe::Error::NoCache)?;
-        Ok(Some(tessera_recipe::fetch_hf(
-            spec,
-            dir,
-            self.token.as_deref(),
-            &self.progress,
-            (self.files, picked.as_deref()),
-        )?))
+        Ok(Some(self.fetch_hub(spec, recipe, rest)?))
     }
 
     /// Serve options for this model alone.
@@ -918,6 +910,9 @@ impl Source {
         let resolved = resolved.map(|mut r| {
             if rest.windows(2).any(|w| w[0] == "--draft" && w[1] == "auto") {
                 r.serve.insert("draft".into(), "auto".into());
+            }
+            if let Some(m) = manifest_flag(rest).or(self.manifest.as_deref()) {
+                r.serve.insert("manifest".into(), m.into());
             }
             // A given manifest picks the companion files to fetch.
             for w in rest.windows(2) {
@@ -974,6 +969,14 @@ impl Source {
             options.model = dir;
         }
         Ok(options)
+    }
+}
+
+fn hub_of(origin: &Origin) -> Option<&str> {
+    match origin {
+        Origin::Hub(s) => Some(s),
+        Origin::Paired(_, m) => hub_of(m),
+        _ => None,
     }
 }
 

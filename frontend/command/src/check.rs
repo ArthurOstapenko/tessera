@@ -106,8 +106,7 @@ fn run_plan(
 ) -> Result<CheckReport, Stop> {
     let session = check::start(parsed.arch_name()).map_err(|e| Stop::Failed(e.to_string()))?;
     let serve = parsed.serve_flags();
-    let at = serve.iter().position(|f| f == "--manifest");
-    let manifest = at.and_then(|i| serve.get(i + 1)).map(String::as_str);
+    let manifest = crate::machine::manifest_flag(&serve);
     let source = Source::open_as(origin, sink.progress(), (Files::Headers, manifest))?;
     let options = source.options(&serve)?;
     let settings = tessera_frontend_settings::read();

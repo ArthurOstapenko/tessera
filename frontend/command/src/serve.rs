@@ -40,7 +40,7 @@ impl Run<Source> for Serve {
     }
 }
 
-struct OnServe;
+pub(crate) struct OnServe;
 
 impl crate::task::Target<Serve> for OnServe {
     fn takes(flag: &str) -> Option<bool> {
