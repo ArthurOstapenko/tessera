@@ -40,6 +40,7 @@ using namespace tessera;
 #define MHC_POST_BOUNDS __launch_bounds__(MHC_POST_THREADS)
 #define MHC_PRE_BOUNDS __launch_bounds__(MHC_PRE_THREADS)
 #endif
+#define MHC_OCC_2 2u
 
 // 16 lanes per row, optional strided slice.
 extern "C" __global__ MHC_SINKHORN_BOUNDS void tessera_mhc_sinkhorn(
@@ -384,25 +385,27 @@ extern "C" __global__ __launch_bounds__(MHC_MIX_THREADS) void tessera_mhc_rms_pr
 }
 
 static __device__ __forceinline__ void mhc_rms_wide_load(
-    u32 (&sx)[3][64][36], u32 (&sw)[3][24][36], const u16* xp, const void* wp,
+    u32 (&sx)[3][64][32], u32 (&sw)[3][24][32], const u16* xp, const void* wp,
     u32 st, u32 r0, u32 rows, u32 k, u32 kb, u32 tid, u64 xpol) {
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
         u32 idx = tid + (i << 7u), r = idx >> 3u, c4 = idx & 7u, gr = r0 + r;
-        matmul::cp16_evict(&sx[st][r][c4 << 2u], xp + u64(gr) * u64(k) + u64(kb + (c4 << 3u)), gr < rows, xpol);
+        u32 swz = (c4 ^ (r & 7u)) << 2u;
+        matmul::cp16_evict(&sx[st][r][swz], xp + u64(gr) * u64(k) + u64(kb + (c4 << 3u)), gr < rows, xpol);
     }
 #pragma unroll
     for (u32 i = 0u; i < 2u; i++) {
         u32 idx = tid + (i << 7u);
         if (idx < 192u) {
             u32 r = idx >> 3u, c4 = idx & 7u;
+            u32 swz = (c4 ^ (r & 7u)) << 2u;
 #if defined(MHC_W_F32)
             const float* fp = static_cast<const float*>(wp) + u64(r) * u64(k) + u64(kb + (c4 << 3u));
-            uint2 lo = mhc_f4_u2(*reinterpret_cast<const float4*>(fp));
-            uint2 hi = mhc_f4_u2(*reinterpret_cast<const float4*>(fp + 4u));
-            *reinterpret_cast<uint4*>(&sw[st][r][c4 << 2u]) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            uint2 lo = mhc_f4_u2(mhc_ld_nc4(fp));
+            uint2 hi = mhc_f4_u2(mhc_ld_nc4(fp + 4u));
+            *reinterpret_cast<uint4*>(&sw[st][r][swz]) = make_uint4(lo.x, lo.y, hi.x, hi.y);
 #else
-            matmul::cp16(&sw[st][r][c4 << 2u], static_cast<const u16*>(wp) + u64(r) * u64(k) + u64(kb + (c4 << 3u)), true);
+            matmul::cp16(&sw[st][r][swz], static_cast<const u16*>(wp) + u64(r) * u64(k) + u64(kb + (c4 << 3u)), true);
 #endif
         }
     }
@@ -415,8 +418,8 @@ static __device__ __forceinline__ void mhc_rms_wide_body(
     float* part, u32* cnt, u32 rows, u32 k, u32 ks, float eps, u32 mask) {
     u32 r_tile = blockIdx.x, sp = SK ? blockIdx.y : 0u, r0 = r_tile << 6u;
     if (r0 >= rows || (SK && sp >= ks)) return;
-    __shared__ alignas(16) u32 sx[3][64][36];
-    __shared__ alignas(16) u32 sw[3][24][36];
+    __shared__ alignas(16) u32 sx[3][64][32];
+    __shared__ alignas(16) u32 sw[3][24][32];
     __shared__ u32 is_last;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = lane >> 2u, tg = lane & 3u;
@@ -440,7 +443,7 @@ static __device__ __forceinline__ void mhc_rms_wide_body(
             mhc_rms_wide_load(sx, sw, xp, w, load_st, r0, rows, k, (c0 + c + 2u) << 6u, tid, xpol);
             load_st = (load_st == 2u) ? 0u : (load_st + 1u);
         }
-        mhc_rms_mma_k64(sx[cur], sw[cur], r_lo, r_hi, g, tg, acc, sq_lo, sq_hi);
+        mhc_mma_ldm<true>(sx[cur], warp << 4u, sw[cur], lane, acc, &sq_lo, &sq_hi);
         cur = (cur == 2u) ? 0u : (cur + 1u);
     }
     if constexpr (SK) {
@@ -465,21 +468,38 @@ static __device__ __forceinline__ void mhc_rms_wide_body(
 #pragma unroll
             for (u32 j = 0u; j < 4u; j++) acc[nt][j] = 0.0f;
         sq_lo = 0.0f; sq_hi = 0.0f;
-        for (u32 s = 0u; s < ks; s++) {
-            u64 sp_b = (u64(r_tile) * u64(ks) + u64(s)) * 1792ull;
+        u64 r_base = u64(r_tile) * u64(ks) * 1792ull + u64(tid);
+        u32 s = 0u;
+        for (; s + 3u < ks; s += 4u) {
+            u64 b0 = r_base + u64(s) * 1792ull;
 #pragma unroll
             for (u32 nt = 0u; nt < 3u; nt++)
 #pragma unroll
-                for (u32 j = 0u; j < 4u; j++) acc[nt][j] += __ldcg(part + sp_b + u64((nt * 4u + j) << 7u) + tid);
-            sq_lo += __ldcg(part + sp_b + 1536ull + tid);
-            sq_hi += __ldcg(part + sp_b + 1664ull + tid);
+                for (u32 j = 0u; j < 4u; j++) {
+                    u64 o = u64((nt * 4u + j) << 7u);
+                    acc[nt][j] += (__ldcg(part + b0 + o) + __ldcg(part + b0 + 1792ull + o))
+                                + (__ldcg(part + b0 + 3584ull + o) + __ldcg(part + b0 + 5376ull + o));
+                }
+            sq_lo += (__ldcg(part + b0 + 1536ull) + __ldcg(part + b0 + 1792ull + 1536ull))
+                   + (__ldcg(part + b0 + 3584ull + 1536ull) + __ldcg(part + b0 + 5376ull + 1536ull));
+            sq_hi += (__ldcg(part + b0 + 1664ull) + __ldcg(part + b0 + 1792ull + 1664ull))
+                   + (__ldcg(part + b0 + 3584ull + 1664ull) + __ldcg(part + b0 + 5376ull + 1664ull));
+        }
+        for (; s < ks; s++) {
+            u64 b0 = r_base + u64(s) * 1792ull;
+#pragma unroll
+            for (u32 nt = 0u; nt < 3u; nt++)
+#pragma unroll
+                for (u32 j = 0u; j < 4u; j++) acc[nt][j] += __ldcg(part + b0 + u64((nt * 4u + j) << 7u));
+            sq_lo += __ldcg(part + b0 + 1536ull);
+            sq_hi += __ldcg(part + b0 + 1664ull);
         }
     }
     mhc_rms_epilogue(acc, sq_lo, sq_hi, k, eps, r0 + r_lo, r0 + r_hi, rows, tg, scale, base, out, sc_b, bs_b, ob);
 }
 
 // Single-pass BF16 tensor-core RMSNorm, 24-col projection, scale, and bias.
-extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS) void tessera_mhc_rms_wide(
+extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS, MHC_OCC_2) void tessera_mhc_rms_wide(
     const void* x, const void* w, const void* scale, const void* base, void* out,
     u32 rows, u32 k, float eps, u32 mask) {
     TESSERA_PDL();
@@ -487,7 +507,7 @@ extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS) void tessera_mhc_r
 }
 
 // Split-K BF16 tensor-core RMSNorm, 24-col projection, scale, and bias.
-extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS) void tessera_mhc_wide_sk(
+extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS, MHC_OCC_2) void tessera_mhc_wide_sk(
     const void* x, const void* w, const void* scale, const void* base, void* out,
     float* part, u32* cnt, u32 rows, u32 k, u32 ks, float eps, u32 mask) {
     TESSERA_PDL();

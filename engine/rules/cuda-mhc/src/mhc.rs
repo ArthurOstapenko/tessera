@@ -197,7 +197,7 @@ impl Mhc {
 
     fn smem(&self) -> usize {
         match self.kind {
-            MhcKind::Rms(.., true, _) => 3 * (64 + 24) * 36 * 4,
+            MhcKind::Rms(.., true, ks) => 3 * (64 + 24) * 32 * 4 + if ks > 1 { 4 } else { 0 },
             _ => 0,
         }
     }

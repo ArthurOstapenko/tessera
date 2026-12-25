@@ -190,58 +190,151 @@ fn mhc_rms_proj_lowers() {
         let st = lower(g, 0, &[], d).unwrap().steps;
         st.iter().any(|s| s.kernel.source().entry() == w)
     };
-    let (g0, g1) = (
+    let (g0, g1, g_p64) = (
         mhc_graph(256, 5120, Some(true), 1, None),
         mhc_graph(512, 5120, None, 0, None),
+        mhc_graph(256, 576, Some(true), 1, None),
     );
     let (g4, mut dk) = (mhc_graph(4, 1024, None, 0, None), dm.clone());
     dk.knobs.parse("mhc:rms_split_k=1").unwrap();
-    assert!(has(&g0, &dm, "tessera_mhc_prms_sk") && has(&g1, &dm, "tessera_mhc_wide_sk"));
+    assert!(has(&g0, &dm, "tessera_mhc_p128_sk") && has(&g_p64, &dm, "tessera_mhc_prms_sk"));
+    assert!(has(&g1, &dm, "tessera_mhc_wide_sk"));
     assert!(has(&g4, &dm, "tessera_mhc_rms_proj_sk") && has(&g4, &dk, "tessera_mhc_rms_proj"));
+    assert!(has(&g4, &d120, "tessera_mhc_rms_proj_sk"));
+    for d in [&d120, &dm] {
+        assert!(has(
+            &mhc_graph(8, 128, Some(true), 0, None),
+            d,
+            "tessera_mhc_p128"
+        ));
+    }
+    assert!(!names(&mhc_graph(7, 128, Some(true), 0, None), &d120).contains(&KPR));
+    let dm90 = Device::guess(&Settings::default())
+        .on(Platform::preset("cuda", "sm_90").unwrap())
+        .pinned(Pins::all(F32_FORM).activations(BF16_FORM));
+    for r in [1u64, 8] {
+        assert!(!names(&mhc_graph(r, 5120, Some(true), 0, None), &d90).contains(&KPR));
+        assert!(!names(&mhc_graph(r, 5120, Some(true), 0, None), &dm90).contains(&KPR));
+    }
+    for r in [16u64, 128] {
+        assert!(!names(&mhc_graph(r, 5120, Some(true), 1, None), &dm90).contains(&KPR));
+        assert!(!has(
+            &mhc_graph(r, 5120, Some(true), 0, None),
+            &d90,
+            "tessera_mhc_p128_sk"
+        ));
+    }
+    assert!(has(
+        &mhc_graph(256, 5120, Some(true), 0, None),
+        &d90,
+        "tessera_mhc_prms_sk"
+    ));
     let mut dp = dm.clone();
     dp.knobs.parse("mhc_post_rms_pre:enable=1").unwrap();
-    assert!(!names(&mhc_graph(128, 64, Some(true), 5, None), &dp).contains(&KPRP));
-    let check_prp = |pl: &tessera_lower::Plan, gx, thr, smem| {
+    dp.knobs.parse("mhc_post_rms_pre:rows16=0").unwrap();
+    let mut dp_off = dm.clone();
+    dp_off.knobs.parse("mhc_post_rms_pre:enable=0").unwrap();
+    for (r, h, d) in [
+        (128, 64, &dm),
+        (256, 64, &dm),
+        (256, 576, &d120),
+        (1, 5120, &d90),
+        (256, 5120, &d90),
+    ] {
+        assert!(!names(&mhc_graph(r, h, Some(true), 5, None), d).contains(&KPRP));
+    }
+    let mut d90_en = d90.clone();
+    d90_en.knobs.parse("mhc_post_rms_pre:enable=1").unwrap();
+    d90_en.knobs.parse("mhc_post_rms_pre:min_rows=1").unwrap();
+    assert!(!names(&mhc_graph(8, 5120, Some(true), 5, None), &d90_en).contains(&KPRP));
+    let mut d90_r2 = d90_en.clone();
+    d90_r2.knobs.parse("mhc_post_rms_pre:rows16=2").unwrap();
+    let check_prp = |pl: &tessera_lower::Plan, gx, gy, thr, smem, nl| {
         let st = pl.steps.iter().find(|s| s.kernel.name() == KPRP).unwrap();
-        assert_eq!(st.kernel.launches(st)[0].shape, LShape::grid((gx, 1), thr));
+        let ls = st.kernel.launches(st);
+        assert_eq!(ls.len(), nl);
+        assert_eq!(ls[0].shape, LShape::grid((gx, gy), thr));
         assert_eq!(st.kernel.needs().group_bytes, smem);
     };
+    check_prp(
+        &lower(&mhc_graph(4096, 5120, Some(true), 5, None), 0, &[], &d90_r2).unwrap(),
+        256,
+        1,
+        128,
+        22_016,
+        1,
+    );
     for (r, h, sl, gx) in [
         (256, 64, None, 8),
         (4096, 5120, None, 128),
         (4096, 5120, Some((1024, 3072)), 96),
     ] {
         let gp = mhc_graph(r, h, Some(true), 5, sl);
-        assert!(names(&gp, &dm).contains(&KPR) && !names(&gp, &dm).contains(&KPRP));
+        assert!(names(&gp, &dp_off).contains(&KPR) && !names(&gp, &dp_off).contains(&KPRP));
         let pl = lower(&gp, 0, &[], &dp).unwrap();
         let ksp: Vec<_> = pl.steps.iter().map(|s| s.kernel.name()).collect();
         assert!(
             ksp.contains(&KPRP) && !ksp.contains(&KPR) && !ksp.contains(&"cuda_mhc_pre_norm"),
             "r={r} h={h} sl={sl:?} ksp={ksp:?}"
         );
-        check_prp(&pl, gx, 128, 31_744);
+        check_prp(&pl, gx, 1, 128, 31_744, 1);
     }
     let g4k = mhc_graph(4096, 5120, Some(true), 5, None);
-    for (cfg, gx, thr, smem) in [
-        (&["max_ctas=48"][..], 48, 128, 31_744),
-        (&["rows16=1"], 256, 128, 22_016),
-        (&["rows16=1", "max_ctas=48"], 48, 128, 22_016),
-        (&["rows16=2"], 256, 256, 42_496),
-        (&["rows16=2", "max_ctas=48"], 48, 256, 42_496),
+    for (cfg, gx, gy, thr, smem, nl) in [
+        (
+            &["enable=1", "rows16=0", "max_ctas=48"][..],
+            48,
+            1,
+            128,
+            31_744,
+            1,
+        ),
+        (&["enable=1", "rows16=1"], 256, 1, 128, 22_016, 1),
+        (
+            &["enable=1", "rows16=1", "max_ctas=48"],
+            48,
+            1,
+            128,
+            22_016,
+            1,
+        ),
+        (&["rows16=2"], 8, 256, 256, 42_628, 1),
+        (&["rows16=2", "max_ctas=48"], 48, 1, 256, 42_628, 1),
+        (&["rows16=2", "split_k=1"], 256, 1, 256, 42_628, 1),
     ] {
-        let mut d = dp.clone();
+        let mut d = dm.clone();
         for k in cfg {
             d.knobs.parse(&format!("{PRP}:{k}")).unwrap();
         }
-        check_prp(&lower(&g4k, 0, &[], &d).unwrap(), gx, thr, smem);
+        check_prp(&lower(&g4k, 0, &[], &d).unwrap(), gx, gy, thr, smem, nl);
     }
-    let mut dp2 = dp.clone();
-    dp2.knobs.parse("mhc_post_rms_pre:rows16=2").unwrap();
+    for (r, d, gx, gy, nl) in [
+        (1u64, &d120, 40, 1, 2),
+        (1, &dm, 40, 1, 2),
+        (64, &d120, 40, 4, 2),
+        (64, &dm, 12, 4, 2),
+        (256, &dm, 16, 1, 1),
+        (2048, &d120, 6, 128, 1),
+        (2048, &dm, 8, 128, 1),
+    ] {
+        check_prp(
+            &lower(&mhc_graph(r, 5120, Some(true), 5, None), 0, &[], d).unwrap(),
+            gx,
+            gy,
+            256,
+            42_628,
+            nl,
+        );
+    }
+    let mut dm_en = dm.clone();
+    dm_en.knobs.parse("mhc_post_rms_pre:enable=1").unwrap();
     check_prp(
-        &lower(&mhc_graph(256, 64, Some(true), 5, None), 0, &[], &dp2).unwrap(),
+        &lower(&mhc_graph(256, 64, Some(true), 5, None), 0, &[], &dm_en).unwrap(),
         16,
+        1,
         128,
         22_016,
+        1,
     );
 }
 
@@ -271,12 +364,15 @@ fn mhc_rms_proj_parity() {
         assert!(saw_p && (af.name() != "bf16" || saw_w));
     }
     let dev_sk = Device::guess(&s).pinned(Pins::all(f32f).activations(bf16));
+    let dev_wb = Device::guess(&s).pinned(Pins::all(bf16).activations(bf16));
     for (r, h, dev, want) in [
         (1, 1024, dev_sk.clone(), KP),
         (6, 1024, dev_sk.clone(), KP),
         (12, 1024, dev_sk.clone(), KP),
         (16, 1024, dev_sk.clone(), KP),
         (128, 512, dev_sk.without(KP), KW),
+        (4, 512, dev_wb.clone(), KP),
+        (128, 256, dev_wb.without(KP), KW),
     ] {
         let (w, xs) = (mhc_w(&mut rng, h), [draw(&mut rng, &[r, 4, h], 0.5)]);
         let g = mhc_graph(r as u64, h as u64, None, 0, None);
@@ -289,6 +385,7 @@ fn mhc_rms_proj_parity() {
             (false, 16, 64, None, KPR),
             (true, 33, 128, None, KPR),
             (true, 256, 512, None, KPR),
+            (true, 17, 256, None, KPR),
             (true, 64, 64, Some((16u64, 16u64)), "cuda_mhc_post_mix"),
             (true, 128, 64, Some((32, 32)), KPR),
         ] {
@@ -304,18 +401,22 @@ fn mhc_rms_proj_parity() {
             assert!(par(&g, &d, &w, &xs, lim_b).contains(&want));
         }
     }
-    for (wf, r, h, sl, mc, r16) in [
-        (bf16, 33, 128, None, 0u32, 0u32),
-        (f32f, 256, 512, None, 0, 0),
-        (f32f, 256, 512, None, 3, 0),
-        (bf16, 128, 128, Some((32, 32)), 0, 0),
-        (bf16, 160, 128, None, 2, 0),
-        (bf16, 17, 128, None, 0, 1),
-        (f32f, 256, 512, None, 3, 1),
-        (bf16, 128, 128, Some((32, 32)), 2, 1),
-        (bf16, 17, 128, None, 0, 2),
-        (f32f, 256, 512, None, 3, 2),
-        (bf16, 128, 256, Some((32, 32)), 2, 2),
+    for (wf, r, h, sl, mc, r16, sk, p2) in [
+        (bf16, 33, 128, None, 0u32, 0u32, 0u32, 2u32),
+        (f32f, 256, 512, None, 0, 0, 0, 2),
+        (f32f, 256, 512, None, 3, 0, 0, 2),
+        (bf16, 128, 128, Some((32, 32)), 0, 0, 0, 2),
+        (bf16, 160, 128, None, 2, 0, 0, 2),
+        (bf16, 17, 128, None, 0, 1, 0, 2),
+        (f32f, 256, 512, None, 3, 1, 0, 2),
+        (bf16, 128, 128, Some((32, 32)), 2, 1, 0, 2),
+        (bf16, 1, 512, None, 0, 2, 4, 1),
+        (f32f, 7, 512, None, 0, 2, 4, 1),
+        (bf16, 17, 512, None, 0, 2, 4, 1),
+        (f32f, 63, 512, None, 0, 2, 4, 1),
+        (bf16, 63, 512, None, 0, 2, 4, 0),
+        (f32f, 256, 512, None, 3, 2, 0, 2),
+        (bf16, 128, 512, Some((32, 32)), 0, 2, 4, 1),
     ] {
         let mut dp = Device::guess(&s).pinned(Pins::all(wf).activations(bf16));
         for (k, v) in [
@@ -325,6 +426,12 @@ fn mhc_rms_proj_parity() {
             ("rows16", r16),
         ] {
             dp.knobs.parse(&format!("{PRP}:{k}={v}")).unwrap();
+        }
+        if sk > 0 {
+            dp.knobs.parse(&format!("{PRP}:split_k={sk}")).unwrap();
+        }
+        if p2 < 2 {
+            dp.knobs.parse(&format!("{PRP}:split_p2={p2}")).unwrap();
         }
         for k in [KPR, KP, KW, "cuda_mhc_post_mix", "cuda_mhc_pre_norm"] {
             dp = dp.without(k);

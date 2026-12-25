@@ -30,14 +30,14 @@ TESSERA_FN float4 mhc_load4(const void* p, u64 idx, u32 bf16) {
     return mhc_u2_f4(v.x, v.y);
 }
 TESSERA_FN uint4 mhc_ld_u4(const void* p) {
-#if defined(MHC_STREAM)
+#if defined(MHC_STREAM) && MHC_STREAM > 0
     return __ldcs(reinterpret_cast<const uint4*>(p));
 #else
     return *reinterpret_cast<const uint4*>(p);
 #endif
 }
 TESSERA_FN void mhc_st_keep(void* p, uint4 v) {
-#if defined(MHC_STREAM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(MHC_STREAM) && MHC_STREAM > 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u64 pol;
     asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
     asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
@@ -46,17 +46,8 @@ TESSERA_FN void mhc_st_keep(void* p, uint4 v) {
     *reinterpret_cast<uint4*>(p) = v;
 #endif
 }
-TESSERA_FN void mhc_st_keep_pol(void* p, uint4 v, u64 pol) {
-#if defined(MHC_STREAM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
-#else
-    (void)pol;
-    *reinterpret_cast<uint4*>(p) = v;
-#endif
-}
 TESSERA_FN void mhc_st_u4(void* p, uint4 v) {
-#if defined(MHC_STREAM)
+#if defined(MHC_STREAM) && MHC_STREAM > 0
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 #else
@@ -64,7 +55,7 @@ TESSERA_FN void mhc_st_u4(void* p, uint4 v) {
 #endif
 }
 TESSERA_FN float4 mhc_ld_s4(const void* p, u64 idx, u32 bf16) {
-#if defined(MHC_STREAM)
+#if defined(MHC_STREAM) && MHC_STREAM > 0
     if (bf16 == 0u) return __ldcs(reinterpret_cast<const float4*>(static_cast<const float*>(p) + idx));
     uint2 v = __ldcs(reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + idx));
     return mhc_u2_f4(v.x, v.y);
@@ -84,10 +75,10 @@ TESSERA_FN float4 mhc_lin4(float4 h0, float4 h1, float4 h2, float4 h3, float p0,
 TESSERA_FN float4 mhc_mix4(const void* hyper, u64 hb, u64 dim, u32 h_b, float p0, float p1, float p2, float p3) {
     return mhc_lin4(mhc_load4(hyper, hb, h_b), mhc_load4(hyper, hb + dim, h_b), mhc_load4(hyper, hb + 2ull * dim, h_b), mhc_load4(hyper, hb + 3ull * dim, h_b), p0, p1, p2, p3);
 }
-template <bool StreamSt, bool PreMix = false, bool HasPol = false>
+template <bool StreamSt, bool PreMix = false>
 TESSERA_FN float mhc_mix8(
     const u16* hp, const u16* yp, u16* op, u64 dim, const float* sc, const float* sp,
-    u32* sx_slot, u32 sx_stride, const float* sp_pre = nullptr, u16* opp = nullptr, u64 keep_pol = 0ull) {
+    u32* sx_slot, u32 sx_stride, const float* sp_pre = nullptr, u16* opp = nullptr) {
     uint4 yu = mhc_ld_u4(yp);
     uint4 h0 = mhc_ld_u4(hp), h1 = mhc_ld_u4(hp + dim);
     uint4 h2 = mhc_ld_u4(hp + 2ull * dim), h3 = mhc_ld_u4(hp + 3ull * dim);
@@ -119,8 +110,7 @@ TESSERA_FN float mhc_mix8(
     }
     if constexpr (PreMix) {
         uint2 plo = mhc_f4_u2(pl), phi = mhc_f4_u2(ph);
-        if constexpr (HasPol) mhc_st_keep_pol(opp, make_uint4(plo.x, plo.y, phi.x, phi.y), keep_pol);
-        else mhc_st_keep(opp, make_uint4(plo.x, plo.y, phi.x, phi.y));
+        mhc_st_keep(opp, make_uint4(plo.x, plo.y, phi.x, phi.y));
         return fmaf(pl.x, pl.x, fmaf(pl.y, pl.y, fmaf(pl.z, pl.z, fmaf(pl.w, pl.w,
                fmaf(ph.x, ph.x, fmaf(ph.y, ph.y, fmaf(ph.z, ph.z, ph.w * ph.w)))))));
     }
@@ -262,6 +252,97 @@ TESSERA_FN void pr_init_tables(
         u64 p_base = (fused != 0u) ? (u64(gr) * 24ull + 4ull) : (u64(gr) * 4ull);
         float pv = (gr < rows) ? mhc_load_f(post, p_base + pi, pb) : 0.0f;
         sm_p[rl][pi] = (fused != 0u) ? (scale_post * mhc_sig(pv)) : pv;
+    }
+}
+TESSERA_FN float4 mhc_ld_nc4(const float* p) {
+    float4 v;
+    asm("ld.global.nc.v4.f32 {%0,%1,%2,%3}, [%4];"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+TESSERA_FN float4 mhc_ld_cg4(const float4* p) {
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+template <bool Sq = false, u32 Rows = 16u>
+TESSERA_FN void mhc_mma_ldm(
+    const u32 (&sx)[Rows][32], u32 row_base, const u32 (&sw)[24][32], u32 lane,
+    float (&acc)[3][4], float* sq_lo = nullptr, float* sq_hi = nullptr) {
+    u32 lar = lane & 15u, lah = lane >> 4u;
+    u32 lbr = ((lane >> 4u) << 3u) | (lane & 7u), lbh = (lane >> 3u) & 1u;
+    u32 r2 = 16u + (lane & 7u);
+    u32 sw_a = lar & 7u, sw_b = lbr & 7u, sw_b2 = r2 & 7u;
+#pragma unroll
+    for (u32 k16 = 0u; k16 < 4u; k16++) {
+        u32 a[4], b01[4], b2[2];
+        mma::ldmatrix_x4(a, &sx[row_base + lar][(((k16 << 1u) | lah) ^ sw_a) << 2u]);
+        mma::ldmatrix_x4(b01, &sw[lbr][(((k16 << 1u) | lbh) ^ sw_b) << 2u]);
+        mma::ldmatrix_x2(b2, &sw[r2][(((k16 << 1u) | lbh) ^ sw_b2) << 2u]);
+        if constexpr (Sq) {
+            float4 flo = mhc_u2_f4(a[0], a[2]), fhi = mhc_u2_f4(a[1], a[3]);
+            *sq_lo = fmaf(flo.x, flo.x, fmaf(flo.y, flo.y, fmaf(flo.z, flo.z, fmaf(flo.w, flo.w, *sq_lo))));
+            *sq_hi = fmaf(fhi.x, fhi.x, fmaf(fhi.y, fhi.y, fmaf(fhi.z, fhi.z, fmaf(fhi.w, fhi.w, *sq_hi))));
+        }
+        u32 b0[2] = {b01[0], b01[1]}, b1[2] = {b01[2], b01[3]};
+        mma::mma_staged_m16n8k16(acc[0], a, b0);
+        mma::mma_staged_m16n8k16(acc[1], a, b1);
+        mma::mma_staged_m16n8k16(acc[2], a, b2);
+    }
+}
+TESSERA_FN void mhc_stash_a12(float* rb, u32 lane, const float (&acc)[3][4]) {
+#pragma unroll
+    for (u32 nt = 0u; nt < 3u; nt++)
+#pragma unroll
+        for (u32 j = 0u; j < 4u; j++) rb[(nt * 4u + j) * 32u + lane] = acc[nt][j];
+}
+TESSERA_FN void mhc_add_a12(const float* rw, u32 lane, float (&acc)[3][4]) {
+#pragma unroll
+    for (u32 nt = 0u; nt < 3u; nt++)
+#pragma unroll
+        for (u32 j = 0u; j < 4u; j++) acc[nt][j] += rw[(nt * 4u + j) * 32u + lane];
+}
+template <u32 THREADS>
+TESSERA_FN void mhc_red_f4(
+    const float* part_tile, u32 ks, u32 stride_v4, u32 nv4, u32 tid, float4* sm_red) {
+    u32 s_par = (nv4 <= (THREADS >> 5u)) ? 32u
+              : ((nv4 <= (THREADS >> 4u)) ? 16u
+              : ((nv4 <= (THREADS >> 3u)) ? 8u
+              : ((nv4 <= (THREADS >> 2u)) ? 4u
+              : ((nv4 <= (THREADS >> 1u)) ? 2u : 1u))));
+    u32 sg = tid / nv4, v4 = tid - sg * nv4;
+    if (sg < s_par) {
+        const float4* pv = reinterpret_cast<const float4*>(part_tile);
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        u32 s = sg;
+        for (; s + 3u * s_par < ks; s += 4u * s_par) {
+            float4 a0 = mhc_ld_cg4(pv + u64(s) * u64(stride_v4) + u64(v4));
+            float4 a1 = mhc_ld_cg4(pv + u64(s + s_par) * u64(stride_v4) + u64(v4));
+            float4 a2 = mhc_ld_cg4(pv + u64(s + 2u * s_par) * u64(stride_v4) + u64(v4));
+            float4 a3 = mhc_ld_cg4(pv + u64(s + 3u * s_par) * u64(stride_v4) + u64(v4));
+            acc.x += (a0.x + a1.x) + (a2.x + a3.x);
+            acc.y += (a0.y + a1.y) + (a2.y + a3.y);
+            acc.z += (a0.z + a1.z) + (a2.z + a3.z);
+            acc.w += (a0.w + a1.w) + (a2.w + a3.w);
+        }
+        for (; s < ks; s += s_par) {
+            float4 a0 = mhc_ld_cg4(pv + u64(s) * u64(stride_v4) + u64(v4));
+            acc.x += a0.x; acc.y += a0.y; acc.z += a0.z; acc.w += a0.w;
+        }
+        sm_red[sg * nv4 + v4] = acc;
+    }
+    __syncthreads();
+    if (s_par > 1u) {
+        if (tid < nv4) {
+            float4 tot = sm_red[tid];
+            for (u32 gi = 1u; gi < s_par; gi++) {
+                float4 q = sm_red[gi * nv4 + tid];
+                tot.x += q.x; tot.y += q.y; tot.z += q.z; tot.w += q.w;
+            }
+            sm_red[tid] = tot;
+        }
+        __syncthreads();
     }
 }
 }  // namespace

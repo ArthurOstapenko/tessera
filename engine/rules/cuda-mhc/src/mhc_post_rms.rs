@@ -15,7 +15,9 @@ const THREADS_BK128: usize = 256;
 const SMEM: usize = (32 * 16 + 32 * 4 + 4 * 32 * 32 + 4 * 24 * 32) * 4;
 const PRE_SMEM: usize = SMEM + 32 * 4 * 4;
 const PRE_SMEM_16: usize = (16 * 16 + 16 * 4 + 16 * 4 + 4 * 16 * 32 + 4 * 24 * 32) * 4;
-const PRE_SMEM_16_BK128: usize = (16 * 16 + 16 * 4 + 16 * 4 + 8 * 16 * 32 + 8 * 24 * 32) * 4;
+const PRE_SMEM_16_BK128: usize =
+    (16 * 16 + 16 * 4 + 16 * 4 + 16 + 16 + 8 * 16 * 32 + 8 * 24 * 32 + 1) * 4;
+const POST_SMEM_16_BK128: usize = (16 * 16 + 16 * 4 + 16 + 8 * 16 * 32 + 8 * 24 * 32 + 1) * 4;
 const BK128_SRC: &str = include_str!("mhc_pre_bk128.cu");
 const BK128_LOCAL: &[(&str, &str)] = &[("mhc_common.cuh", include_str!("mhc_common.cuh"))];
 
@@ -26,22 +28,34 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "mhc_post_rms" as PostRmsTune;
     enable = 1, knob 0..=1;
-    enable = 0, rows 1..=1024, chip "sm_120";
-    enable = 0, rows 1..=128, chip "sm_121";
+    enable = 0, rows 1..=7, chip "sm_120";
+    enable = 0, rows 1..=7, chip "sm_121";
     min_blocks, knob 1..=3, unset;
-    stream = 0, knob 0..=1;
-    stream = 1, rows 256..=u64::MAX, chip "sm_121";
-    split_k, knob 1..=16, unset;
+    stream = 0, knob 0..=2;
+    stream = 1, rows 128..=u64::MAX, chip "sm_121";
+    stream = 1, rows 256..=u64::MAX, chip "sm_120";
+    split_k, knob 1..=48, unset;
 }
 
 tessera_lower::knob_table! {
     kernel "mhc_post_rms_pre" as PostRmsPreTune;
     enable = 0, knob 0..=1;
+    enable = 1, chip "sm_120";
+    enable = 1, chip "sm_121";
     min_rows = 129, knob 1..=4096;
+    min_rows = 1, chip "sm_120";
+    min_rows = 1, chip "sm_121";
     min_blocks = 1, knob 1..=3;
-    stream = 1, knob 0..=1;
+    stream = 1, knob 0..=2;
+    stream = 0, rows 1..=1024, chip "sm_120";
+    stream = 0, rows 8193..=u64::MAX, chip "sm_120";
+    stream = 0, rows 1..=128, chip "sm_121";
     max_ctas = 0, knob 0..=256;
     rows16 = 0, knob 0..=2;
+    rows16 = 2, chip "sm_120";
+    rows16 = 2, chip "sm_121";
+    split_k, knob 1..=48, unset;
+    split_p2, knob 0..=1, unset;
 }
 
 /// Picks split-K factor so row tiles saturate device SMs cleanly.
@@ -54,6 +68,64 @@ pub(crate) fn auto_split_k(rtiles: usize, chunks: usize) -> usize {
     GOAL.div_ceil(rtiles).clamp(1, max_ks)
 }
 
+fn bk128_ks(rows: usize, chunks: usize, sm120: bool, pre: bool, max_ctas: usize) -> usize {
+    if max_ctas > 0 || chunks <= 1 {
+        return 1;
+    }
+    let want = if sm120 {
+        match rows {
+            0..=64 => 40,
+            65..=128 => 12,
+            129..=256 => 6,
+            257..=512 => 3,
+            513..=1024 => 2,
+            1025..=2560 => 6,
+            _ => 8,
+        }
+    } else {
+        match rows {
+            0..=16 => 40,
+            17..=32 => 24,
+            33..=48 => 16,
+            49..=64 => 12,
+            65..=128 => 6,
+            129..=256 => {
+                if pre {
+                    1
+                } else {
+                    3
+                }
+            }
+            257..=512 => {
+                if pre {
+                    1
+                } else {
+                    2
+                }
+            }
+            513..=1024 => {
+                if pre {
+                    4
+                } else {
+                    2
+                }
+            }
+            _ => {
+                if pre {
+                    8
+                } else {
+                    4
+                }
+            }
+        }
+    };
+    want.clamp(1, chunks)
+}
+
+fn bk128_p2(rows: usize, ks: usize, sm120: bool) -> bool {
+    ks > 1 && rows <= if sm120 { 1024 } else { 128 }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PreCfg {
     row_off: usize,
@@ -62,30 +134,26 @@ struct PreCfg {
     norm_eps: f32,
     max_ctas: usize,
     rows16: bool,
-    bk128: bool,
     /// Bitmask: 0=pre_scaled, 1=pre_gain.
     bf16: u8,
 }
 
-fn post_rms_threads(pre: Option<PreCfg>) -> usize {
-    if pre.is_some_and(|p| p.bk128) {
-        THREADS_BK128
-    } else {
-        THREADS
+fn post_rms_threads(bk128: bool) -> usize {
+    if bk128 { THREADS_BK128 } else { THREADS }
+}
+
+fn post_rms_smem(pre: Option<PreCfg>, bk128: bool) -> usize {
+    match (pre, bk128) {
+        (Some(_), true) => PRE_SMEM_16_BK128,
+        (None, true) => POST_SMEM_16_BK128,
+        (Some(p), false) if p.rows16 => PRE_SMEM_16,
+        (Some(_), false) => PRE_SMEM,
+        (None, false) => SMEM,
     }
 }
 
-fn post_rms_smem(pre: Option<PreCfg>) -> usize {
-    match pre {
-        Some(p) if p.bk128 => PRE_SMEM_16_BK128,
-        Some(p) if p.rows16 => PRE_SMEM_16,
-        Some(_) => PRE_SMEM,
-        None => SMEM,
-    }
-}
-
-fn post_rms_grid_x(rows: usize, pre: Option<PreCfg>) -> (usize, usize) {
-    let row_tile = if pre.is_some_and(|p| p.rows16) {
+fn post_rms_grid_x(rows: usize, pre: Option<PreCfg>, bk128: bool) -> (usize, usize) {
+    let row_tile = if bk128 || pre.is_some_and(|p| p.rows16) {
         16
     } else {
         32
@@ -113,7 +181,7 @@ fn post_rms_grid_x(rows: usize, pre: Option<PreCfg>) -> (usize, usize) {
     emits_at = post_rms_emits_at,
     needs = Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, post_rms_smem(self.pre), post_rms_threads(self.pre))
+        ..needs(Backend::Cuda, post_rms_smem(self.pre, self.bk128), post_rms_threads(self.bk128))
     },
     source = post_rms_source(self),
     launches = post_rms_launches,
@@ -135,7 +203,9 @@ fn post_rms_grid_x(rows: usize, pre: Option<PreCfg>) -> (usize, usize) {
             self.min_blocks,
             self.stream,
             self.split_k,
-            self.pre.map(|p| (p.max_ctas, p.rows16, p.bk128)),
+            self.bk128,
+            self.split_p2,
+            self.pre.map(|p| (p.max_ctas, p.rows16)),
         ),
     )),
     pdl,
@@ -157,14 +227,23 @@ struct MhcPostRms {
     port: &'static MhcPort,
     tune: MhcPortTune,
     min_blocks: Option<usize>,
-    stream: bool,
+    stream: u8,
     split_k: usize,
+    bk128: bool,
+    split_p2: bool,
     pre: Option<PreCfg>,
 }
 
 fn post_rms_source(k: &MhcPostRms) -> Source {
-    let mut src = if k.pre.is_some_and(|p| p.bk128) {
-        Source::cuda(mhc_pre_bk128_mod(), "tessera_mhc_prms_pre")
+    let mut src = if k.bk128 {
+        let entry = match (k.pre.is_some(), k.split_k > 1, k.split_p2) {
+            (true, true, true) => "tessera_mhc_pre_2l",
+            (true, true, false) => "tessera_mhc_pre_sk",
+            (true, false, _) => "tessera_mhc_prms_pre",
+            (false, true, _) => "tessera_mhc_p128_sk",
+            (false, false, _) => "tessera_mhc_p128",
+        };
+        Source::cuda(mhc_pre_bk128_mod(), entry)
     } else {
         let entry = if k.pre.is_some() {
             "tessera_mhc_prms_pre"
@@ -186,8 +265,8 @@ fn post_rms_source(k: &MhcPostRms) -> Source {
     if !k.w_bf16 {
         src = with_cuda_define(src, "MHC_W_F32", 1);
     }
-    if k.stream {
-        src = with_cuda_define(src, "MHC_STREAM", 1);
+    if k.stream > 0 {
+        src = with_cuda_define(src, "MHC_STREAM", usize::from(k.stream));
     }
     if let Some(mb) = k.min_blocks {
         src = with_cuda_define(src, "MHC_POST_RMS_MIN_BLOCKS", mb);
@@ -289,10 +368,9 @@ pub(crate) fn post_read_args(
     ]
 }
 
-fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
-    let c = Arg::count;
-    let v = Arg::value::<f32>;
-    let mut args = Vec::with_capacity(23);
+fn build_args(k: &MhcPostRms, step: &Step, ks: usize, part_off: Option<usize>) -> Vec<Arg> {
+    let (c, v) = (Arg::count, Arg::value::<f32>);
+    let mut args = Vec::with_capacity(28);
     args.extend(post_read_args(
         step,
         k.dim,
@@ -315,6 +393,13 @@ fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
             step.out_at(1),
             step.out_at(2),
         ]);
+        if k.split_k > 1 {
+            let part = match part_off {
+                Some(off) => Arg::at(step.also[2], off),
+                None => step.out_at(3),
+            };
+            args.extend([part, step.out_at(4)]);
+        }
     } else {
         args.extend([step.out_at(0), step.out_at(1)]);
         if k.split_k > 1 {
@@ -322,8 +407,8 @@ fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
         }
     }
     args.extend([c(k.rows), c(k.dim)]);
-    if k.pre.is_none() && k.split_k > 1 {
-        args.push(c(k.split_k));
+    if k.split_k > 1 {
+        args.push(c(ks));
     }
     let mask = usize::from(k.bf16) | k.pre.map_or(0, |p| usize::from(p.bf16) << 7);
     args.extend([
@@ -338,19 +423,43 @@ fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
     if let Some(p) = k.pre {
         args.extend([v(&p.hc_eps), v(&p.norm_eps), c(p.stride)]);
     }
-    let (_, grid_x) = post_rms_grid_x(k.rows, k.pre);
     args.push(c(mask));
-    vec![Launch {
-        args,
-        shape: Shape::grid((grid_x, k.split_k), post_rms_threads(k.pre)),
-    }]
+    args
+}
+
+fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
+    let (n_tiles, grid_x) = post_rms_grid_x(k.rows, k.pre, k.bk128);
+    let thr = post_rms_threads(k.bk128);
+    let grid = if k.bk128 && k.split_k > 1 {
+        (k.split_k, n_tiles)
+    } else {
+        (grid_x, k.split_k)
+    };
+    let main = Launch {
+        args: build_args(k, step, k.split_k, None),
+        shape: Shape::grid(grid, thr),
+    };
+    if !(k.bk128 && k.split_k > 1 && k.split_p2 && k.pre.is_some()) {
+        return vec![main];
+    }
+    let inv_off = n_tiles * k.split_k * 448;
+    let p2_blks = (k.rows * (k.dim >> 3)).div_ceil(THREADS_BK128).max(1);
+    let p2 = Launch {
+        args: build_args(k, step, 0, Some(inv_off)),
+        shape: Shape::grid((p2_blks, 1), THREADS_BK128),
+    };
+    vec![main, p2]
 }
 
 fn post_rms_load(k: &MhcPostRms, _: usize) -> Option<Load> {
     let (r, dim, depth, ks) = (k.rows, k.dim, k.dim * 4, k.split_k);
-    let (n_tiles, grid_x) = post_rms_grid_x(r, k.pre);
-    let threads = post_rms_threads(k.pre);
-    let loops = n_tiles.div_ceil(grid_x);
+    let (n_tiles, grid_x) = post_rms_grid_x(r, k.pre, k.bk128);
+    let threads = post_rms_threads(k.bk128);
+    let loops = if k.bk128 && ks > 1 {
+        1
+    } else {
+        n_tiles.div_ceil(grid_x)
+    };
     let mut trip = Ops::default();
     (
         trip.loads,
@@ -360,24 +469,43 @@ fn post_rms_load(k: &MhcPostRms, _: usize) -> Option<Load> {
         trip.width,
     ) = (4.5, 1.0, 1536.0, 16.0, 8.0);
     let wb = if k.w_bf16 { 2 } else { 4 };
-    let pre_rd = k.pre.map_or(0, |p| flag_bytes(p.bf16, 1, dim) as usize);
     let pre_wr = k.pre.map_or(0, |_| 2 * r * dim);
-    let rd = (2 * r * depth + 2 * r * dim + wb * 24 * depth + pre_rd) as f64;
     let wr = (2 * r * depth + pre_wr) as f64 + flag_bytes(k.bf16, 6, r * 24);
-    let bk = if k.pre.is_some_and(|p| p.bk128) {
-        128
+    let (reads, trips, blks, flight) = if k.bk128 {
+        let mut rds = vec![
+            (2 * r * depth) as f64,
+            (2 * r * dim) as f64,
+            (wb * 24 * depth) as f64,
+        ];
+        if let Some(p) = k.pre {
+            rds.push(flag_bytes(p.bf16, 1, dim));
+        }
+        let b = if ks > 1 { n_tiles * ks } else { grid_x * ks };
+        (
+            rds,
+            ((dim / 128).div_ceil(ks).max(1) * loops) as f64,
+            b,
+            80.0,
+        )
     } else {
-        64
+        let pre_rd = k.pre.map_or(0, |p| flag_bytes(p.bf16, 1, dim) as usize);
+        let rd = (2 * r * depth + 2 * r * dim + wb * 24 * depth + pre_rd) as f64;
+        (
+            vec![rd],
+            ((depth / 64).div_ceil(ks).max(1) * loops) as f64,
+            grid_x * ks,
+            24.0,
+        )
     };
     Some(Load {
-        threads: grid_x * ks * threads,
+        threads: blks * threads,
         group: threads,
-        trips: ((depth / bk).div_ceil(ks).max(1) * loops) as f64,
+        trips,
         trip,
-        reads: vec![rd],
+        reads,
         written: wr,
-        flight: 24.0,
-        group_bytes: post_rms_smem(k.pre) as f64,
+        flight,
+        group_bytes: post_rms_smem(k.pre, k.bk128) as f64,
     })
 }
 
@@ -477,7 +605,7 @@ struct PostRmsSite {
 
 fn match_post_rms_site(tree: &Tree, at: T, want_post: Option<T>) -> Option<PostRmsSite> {
     let (proj, scale, base, rows) = match_scale_bias_site(tree, at)?;
-    if rows < 16 || u32::try_from(rows).is_err() || tree.root(proj) {
+    if rows == 0 || u32::try_from(rows).is_err() || tree.root(proj) {
         return None;
     }
     let mm = tree.node(proj);
@@ -538,14 +666,21 @@ fn match_post_rms_site(tree: &Tree, at: T, want_post: Option<T>) -> Option<PostR
     })
 }
 
+#[derive(Clone, Copy)]
+struct BuildOpts {
+    min_blocks: Option<usize>,
+    stream: u8,
+    split_k: usize,
+    bk128: bool,
+    split_p2: bool,
+    pre: Option<PreCfg>,
+}
+
 fn build_kernel(
     s: &PostRmsSite,
     port: &'static MhcPort,
     tune: MhcPortTune,
-    min_blocks: Option<usize>,
-    stream: bool,
-    split_k: usize,
-    pre: Option<PreCfg>,
+    o: BuildOpts,
 ) -> MhcPostRms {
     MhcPostRms {
         rows: s.rows,
@@ -562,10 +697,12 @@ fn build_kernel(
         w_bf16: s.w_bf16,
         port,
         tune,
-        min_blocks,
-        stream,
-        split_k,
-        pre,
+        min_blocks: o.min_blocks,
+        stream: o.stream,
+        split_k: o.split_k,
+        bk128: o.bk128,
+        split_p2: o.split_p2,
+        pre: o.pre,
     }
 }
 
@@ -576,20 +713,46 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
     if tune_k.enable() == 0 {
         return None;
     }
-    let (rtiles, chunks) = (s.rows.div_ceil(32).max(1), s.pm.dim / 64);
+    let sm120 = tree.chip == "sm_120";
+    let sm121 = tree.chip == "sm_121";
+    let blackwell = sm120 || sm121;
+    if !blackwell && s.rows < 16 {
+        return None;
+    }
+    let bk128 = blackwell && s.pm.dim.is_multiple_of(128);
+    let legacy_off = (sm120 && s.rows <= 1024) || (sm121 && s.rows <= 128);
+    if !bk128 && legacy_off && tree.knobs.at("mhc_post_rms", "enable", &tgt).is_none() {
+        return None;
+    }
+    let (rtiles, chunks) = if bk128 {
+        (s.rows.div_ceil(16).max(1), s.pm.dim / 128)
+    } else {
+        (s.rows.div_ceil(32).max(1), s.pm.dim / 64)
+    };
     let split_k = tune_k.split_k().map_or_else(
-        || auto_split_k(rtiles, chunks),
+        || {
+            if bk128 {
+                bk128_ks(s.rows, chunks, sm120, false, 0)
+            } else {
+                auto_split_k(rtiles, chunks)
+            }
+        },
         |v| v.clamp(1, chunks.max(1)),
     );
-    let kernel = build_kernel(
-        &s,
-        port,
-        port.tune(&tree.knobs, &tgt),
-        tune_k.min_blocks(),
-        tune_k.stream() != 0,
+    let stream = if !bk128 && tree.knobs.at("mhc_post_rms", "stream", &tgt).is_none() {
+        u8::from(sm121 && s.rows >= 256)
+    } else {
+        tune_k.stream() as u8
+    };
+    let opts = BuildOpts {
+        min_blocks: tune_k.min_blocks(),
+        stream,
         split_k,
-        None,
-    );
+        bk128,
+        split_p2: false,
+        pre: None,
+    };
+    let kernel = build_kernel(&s, port, port.tune(&tree.knobs, &tgt), opts);
     let reads = [
         s.pm.hyper,
         s.pm.y,
@@ -603,7 +766,8 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
         .also(s.post_id, s.rows * s.depth)
         .choice(2);
     if split_k > 1 {
-        draft = draft.scratch(rtiles * split_k * 896).counters(rtiles);
+        let per = if bk128 { 448 } else { 896 };
+        draft = draft.scratch(rtiles * split_k * per).counters(rtiles);
     }
     Some(vec![draft])
 }
@@ -620,7 +784,7 @@ fn match_pre_sliced(tree: &Tree, mix_t: T) -> Option<(T, T, usize, usize, usize,
         return None;
     }
     let (dim, rows): (usize, usize) = (hs[rank - 1], hs[..rank - 2].iter().product());
-    if rows < 16 || !dim.is_multiple_of(64) {
+    if rows == 0 || !dim.is_multiple_of(64) {
         return None;
     }
     let (pre_in, mut row_off, mut whole) =
@@ -679,9 +843,30 @@ pub(crate) fn propose_post_rms_pre(
     if tree.node(gain).shape != [dim] {
         return None;
     }
+    let sm120 = tree.chip == "sm_120";
+    let sm121 = tree.chip == "sm_121";
+    let blackwell = sm120 || sm121;
+    if !blackwell && rows < 16 {
+        return None;
+    }
     let tgt = plan_target(tree, rows);
     let tune_k = PostRmsPreTune::at(&tree.knobs, tgt);
-    if tune_k.enable() == 0 || rows < tune_k.min_rows() {
+    let r16_mode = tune_k.rows16();
+    let bk128 = blackwell && r16_mode >= 2 && dim.is_multiple_of(128);
+    if !bk128 && tree.knobs.at("mhc_post_rms_pre", "enable", &tgt).is_none() {
+        return None;
+    }
+    let min_rows = if !bk128
+        && tree
+            .knobs
+            .at("mhc_post_rms_pre", "min_rows", &tgt)
+            .is_none()
+    {
+        129
+    } else {
+        tune_k.min_rows()
+    };
+    if tune_k.enable() == 0 || rows < min_rows {
         return None;
     }
     let pre_bf16 = bf16_mask(&[
@@ -700,27 +885,46 @@ pub(crate) fn propose_post_rms_pre(
         }
     }
     let (proj_id, s) = found?;
-    let r16_mode = tune_k.rows16();
-    let bk128 = r16_mode >= 2 && dim.is_multiple_of(128);
+    let max_ctas = tune_k.max_ctas();
+    let chunks = (dim / 128).max(1);
+    let split_k = if bk128 {
+        tune_k.split_k().map_or_else(
+            || bk128_ks(rows, chunks, sm120, true, max_ctas),
+            |v| v.clamp(1, chunks),
+        )
+    } else {
+        1
+    };
+    let split_p2 = if bk128 && split_k > 1 {
+        tune_k
+            .split_p2()
+            .map_or_else(|| bk128_p2(rows, split_k, sm120), |v| v != 0)
+    } else {
+        false
+    };
+    let stream = if !bk128 && tree.knobs.at("mhc_post_rms_pre", "stream", &tgt).is_none() {
+        1
+    } else {
+        tune_k.stream() as u8
+    };
     let pre = PreCfg {
         row_off: pre_off,
         stride,
         hc_eps,
         norm_eps,
-        max_ctas: tune_k.max_ctas(),
+        max_ctas,
         rows16: r16_mode != 0,
-        bk128,
         bf16: pre_bf16,
     };
-    let kernel = build_kernel(
-        &s,
-        port,
-        port.tune(&tree.knobs, &tgt),
-        Some(tune_k.min_blocks()),
-        tune_k.stream() != 0,
-        1,
-        Some(pre),
-    );
+    let opts = BuildOpts {
+        min_blocks: Some(tune_k.min_blocks()),
+        stream,
+        split_k,
+        bk128,
+        split_p2,
+        pre: Some(pre),
+    };
+    let kernel = build_kernel(&s, port, port.tune(&tree.knobs, &tgt), opts);
     let reads = [
         s.pm.hyper,
         s.pm.y,
@@ -732,9 +936,14 @@ pub(crate) fn propose_post_rms_pre(
         pre_sc,
         gain,
     ];
-    let draft = Draft::new(kernel, reads, rows * dim)
+    let mut draft = Draft::new(kernel, reads, rows * dim)
         .also(proj_id, rows * 24)
         .also(s.post_id, rows * s.depth)
         .choice(3);
+    if split_k > 1 {
+        let n_tiles = rows.div_ceil(16).max(1);
+        let sc = n_tiles * split_k * 448 + if split_p2 { rows } else { 0 };
+        draft = draft.scratch(sc).counters(n_tiles);
+    }
     Some(vec![draft])
 }
