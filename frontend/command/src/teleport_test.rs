@@ -1,6 +1,6 @@
 use crate::source::Stop;
 use crate::source_test::{fresh, ws};
-use crate::teleport::{Mode, PathArg, classify_arg, parse, platform, quote, run_with_sink};
+use crate::teleport::{Mode, PathArg, classify_arg, inside, parse, platform, quote, run_with_sink};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -65,8 +65,8 @@ fn classifies_paths() {
     ] {
         assert_eq!(classify_arg(&arg).unwrap(), want, "{arg}");
     }
-    assert!(classify_arg("local:").is_err());
-    assert!(classify_arg("remote:").is_err());
+    assert!(classify_arg("local:").is_err() && classify_arg("remote:").is_err());
+    assert!(inside("a") && inside("d/e") && !inside("/etc/x") && !inside("../x"));
     let _ = fs::remove_dir_all(&dir);
 }
 
