@@ -2,7 +2,9 @@
 
 use crate::add_frame_dim;
 use crate::recipe::ring_chunk;
-use crate::variants::{Buckets, Variant, Variants, buckets, graph_row_cap, pick_graph};
+use crate::variants::{
+    Buckets, Variant, Variants, buckets, graph_row_cap, pick_graph, resolve_variant, variant_tag,
+};
 use serde::Deserialize;
 use tessera_engine_hooks::{DraftProbe, Error, Row, context_bucket, resolve_engine};
 use tessera_graph::DimName::{self, Context, EditWords, Picks, Rows, Segments, Seqs};
@@ -166,18 +168,18 @@ impl Lowering<'_> {
         let mut report = plans.explain(graph, self.full, wants, &sizes, upto, device)?;
         let plan = plans.wanting(graph, self.full, wants, &sizes, upto, device)?;
         report.label = format!("{}rows={filled}", if prefill { "prefill " } else { "" });
-        let (_, owned, split, split_owned) = self.graphs;
-        let is = |v: &Variant| v.as_ref().is_some_and(|(g, _)| std::ptr::eq(g, graph));
-        let picked = match (is(owned), is(split), is(split_owned)) {
-            (true, ..) => Picked::Owned,
-            (_, true, _) => Picked::Split,
-            (.., true) => Picked::SplitOwned,
+        let (kind, rep_router) = variant_tag(self.graphs, graph);
+        let picked = match kind {
+            1 => Picked::Owned,
+            2 => Picked::Split,
+            3 => Picked::SplitOwned,
             _ => Picked::Base,
         };
         Ok(Lowered {
             report,
             plan: plan.0.clone(),
             picked,
+            rep_router,
         })
     }
 }
@@ -187,6 +189,8 @@ pub struct Lowered {
     pub report: Report,
     pub plan: Plan,
     pub picked: Picked,
+    /// Whether `picked` used the replicated-router owned twin.
+    pub rep_router: bool,
 }
 
 /// The graph a lowered plan's nodes belong to.
@@ -318,6 +322,7 @@ impl Probe {
             report,
             plan: plan.0.clone(),
             picked: Picked::Base,
+            rep_router: false,
         })
     }
 
@@ -344,13 +349,17 @@ impl Probe {
 
     /// The graph `lowered`'s plan nodes belong to.
     pub fn graph_of(&self, lowered: &Lowered) -> &Graph {
-        let variant = match lowered.picked {
-            Picked::Base => &None,
-            Picked::Owned => &self.owned,
-            Picked::Split => &self.split,
-            Picked::SplitOwned => &self.split_owned,
+        let kind = match lowered.picked {
+            Picked::Base => 0,
+            Picked::Owned => 1,
+            Picked::Split => 2,
+            Picked::SplitOwned => 3,
         };
-        variant.as_ref().map_or(&self.graph, |(g, _)| g)
+        resolve_variant(
+            (&self.graph, &self.owned, &self.split, &self.split_owned),
+            kind,
+            lowered.rep_router,
+        )
     }
 }
 

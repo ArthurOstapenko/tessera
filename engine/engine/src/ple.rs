@@ -107,12 +107,12 @@ impl crate::Engine {
         ple_feeds: &[usize],
         nf: usize,
     ) -> Option<(usize, usize)> {
-        let (og, own_min) = self.owned.as_ref()?;
+        let ov = self.owned.as_ref()?;
         if self.device.ranks() <= 1
-            || *own_min == 0
-            || nf < *own_min
+            || ov.min == 0
+            || nf < ov.min
             || ple_feeds.is_empty()
-            || !ple_feeds.iter().all(|&p| ple_is_owned(og, entry, p))
+            || !ple_feeds.iter().all(|&p| ple_is_owned(&ov.graph, entry, p))
         {
             return None;
         }
@@ -150,10 +150,11 @@ impl crate::Engine {
         }
         let buckets = self.row_bucket_ctx();
         let hint_owned = self.device.ranks() > 1
-            && self.owned.as_ref().is_some_and(|(og, _)| {
-                !ple_feeds.is_empty() && ple_feeds.iter().all(|&p| ple_is_owned(og, entry, p))
+            && self.owned.as_ref().is_some_and(|ov| {
+                !ple_feeds.is_empty()
+                    && ple_feeds.iter().all(|&p| ple_is_owned(&ov.graph, entry, p))
             });
-        let own_min = self.owned.as_ref().map_or(usize::MAX, |&(_, m)| m);
+        let own_min = self.owned.as_ref().map_or(usize::MAX, |ov| ov.min);
         let allow_split = entry == self.full && !peek;
         let can_zz = self.can_zigzag() && !peek;
         let zz_ratio = self.zigzag_ratio;
@@ -170,22 +171,12 @@ impl crate::Engine {
                         .flatten();
                     let inv = if can_zz && nf == rows.len() && ranks::pool_aligned(rows, zz_ratio) {
                         let mut dummy = Vec::new();
-                        let g = ranks::pick_graph(
-                            (base, owned, split, split_owned),
-                            dev,
-                            allow_split,
-                            nf,
-                            &mut dummy,
-                        );
-                        let chunks = if split_owned
-                            .as_ref()
-                            .is_some_and(|(sg, _)| std::ptr::eq(g, sg))
-                        {
-                            2
-                        } else if owned.as_ref().is_some_and(|(og, _)| std::ptr::eq(g, og)) {
-                            1
-                        } else {
-                            0
+                        let variants = (base, owned, split, split_owned);
+                        let g = ranks::pick_graph(variants, dev, allow_split, nf, &mut dummy);
+                        let chunks = match ranks::variant_tag(variants, g).0 {
+                            3 => 2,
+                            1 => 1,
+                            _ => 0,
                         };
                         if chunks > 0 && (discard_outputs || ranks::order_free(g, entry, wants)) {
                             ranks::zigzag_order(nf, chunks, dev.division().ranks(), page, zz_ratio)

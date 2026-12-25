@@ -15,7 +15,8 @@ use hooks::rank_wire::{decode_visual, encode_visual, exchange_or_abort};
 pub use variants::ParkedProfile;
 pub(crate) use variants::{
     Buckets, ProfileCarry, ProfileMode, Variant, bucket_ranks, graph_row_cap, has_owned_causal,
-    order_free, pick_graph, pool_aligned, zigzag_order, zigzag_pool_ratio,
+    order_free, pick_graph, pool_aligned, resolve_variant, variant_tag, zigzag_order,
+    zigzag_pool_ratio,
 };
 use variants::{decode_profile_mode, encode_periodic_on, merge_ranks, single_rank};
 
@@ -220,18 +221,18 @@ impl Engine {
 
     /// Sets the minimum row count for split-batch overlap.
     pub fn set_split_rows(&mut self, rows: usize) {
-        if let Some((_, min)) = &mut self.split {
-            *min = rows;
+        if let Some(v) = &mut self.split {
+            v.min = rows;
         }
-        if let Some((_, min)) = &mut self.split_owned {
-            *min = rows;
+        if let Some(v) = &mut self.split_owned {
+            v.min = rows;
         }
     }
 
     /// Sets the minimum row count for row ownership across ranks.
     pub fn set_own_rows(&mut self, rows: usize) {
-        if let Some((_, min)) = &mut self.owned {
-            *min = rows;
+        if let Some(v) = &mut self.owned {
+            v.min = rows;
         }
     }
 

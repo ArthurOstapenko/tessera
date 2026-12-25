@@ -34,6 +34,7 @@ impl Engine {
         let (old, new) = (&self.device.knobs, &next_device.knobs);
         let owned_bucket_changed = owned_attn
             && ((new_own, new_split) != (old_own, old_split)
+                || old.own_router_rows() != new.own_router_rows()
                 || knobs_differ(old, new, |k| k == "batch"));
         let sums_changed = ranked
             && (self.sums != settled.sums
@@ -110,8 +111,8 @@ impl Engine {
             || has_resident(active)
             || self.require_synced().is_err());
         let (knob_own, knob_split) = self.device.knobs.rank_thresholds();
-        let old_own = self.owned.as_ref().map_or(knob_own, |(_, r)| *r);
-        let old_split = self.split.as_ref().map_or(knob_split, |(_, r)| *r);
+        let old_own = self.owned.as_ref().map_or(knob_own, |v| v.min);
+        let old_split = self.split.as_ref().map_or(knob_split, |v| v.min);
         let tried = if local_ready {
             self.plan_retune(&settled, ranked, active, (old_own, old_split))
         } else {

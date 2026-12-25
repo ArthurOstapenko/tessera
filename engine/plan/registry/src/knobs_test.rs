@@ -196,13 +196,33 @@ fn own_part8_knob() {
 #[test]
 fn phase_knobs() {
     let mut k = Knobs::default();
-    assert_eq!((k.eager_rows(), k.phase_heavy(), k.phase_lane()), (0, 0, 3));
-    for set in ["eager_rows=2048", "phase_heavy=2", "phase_lane=1"] {
+    assert_eq!(
+        (
+            k.own_router_rows(),
+            k.eager_rows(),
+            k.phase_heavy(),
+            k.phase_lane()
+        ),
+        (1024, 0, 0, 3)
+    );
+    for set in [
+        "own_router_rows=2048",
+        "eager_rows=2048",
+        "phase_heavy=2",
+        "phase_lane=1",
+    ] {
         k.parse(&format!("ranks:{set}")).unwrap();
     }
     assert_eq!(
-        (k.eager_rows(), k.phase_heavy(), k.phase_lane()),
-        (2048, 2, 1)
+        (
+            k.own_router_rows(),
+            k.eager_rows(),
+            k.phase_heavy(),
+            k.phase_lane()
+        ),
+        (2048, 2048, 2, 1)
     );
+    k.parse("ranks:own_router_rows=0").unwrap();
+    assert_eq!(k.own_router_rows(), 0);
     assert!(k.parse("ranks:phase_lane=0").is_err());
 }

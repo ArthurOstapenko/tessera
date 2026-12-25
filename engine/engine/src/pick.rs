@@ -15,6 +15,7 @@ use tessera_lower::{PEEK, Slot, Wants};
 pub(crate) struct SlicedFeeds {
     pub(crate) entry: usize,
     pub(crate) graph: u8,
+    pub(crate) rep_router: bool,
     pub(crate) sizes: Vec<(DimName, u64)>,
     pub(crate) verified: Option<target::Verified>,
     pub(crate) feeds: Vec<Tensor>,
@@ -850,24 +851,15 @@ impl Engine {
             sizes.push((PEEK, 1));
         }
         let allow = entry == self.full && !peek;
-        let graph = ranks::pick_graph(
-            (&self.graph, &self.owned, &self.split, &self.split_owned),
-            &self.device,
-            allow,
-            filled,
-            &mut sizes,
-        );
-        let is_g =
-            |o: &Option<(Graph, usize)>| o.as_ref().is_some_and(|(g, _)| std::ptr::eq(graph, g));
-        let chunks = match (!self.can_zigzag() || peek, is_g(&self.split_owned)) {
+        let variants = (&self.graph, &self.owned, &self.split, &self.split_owned);
+        let graph = ranks::pick_graph(variants, &self.device, allow, filled, &mut sizes);
+        let (graph_kind, rep_router) = ranks::variant_tag(variants, graph);
+        let chunks = match (!self.can_zigzag() || peek, graph_kind) {
             (true, _) => 0,
-            (false, true) => 2,
-            (false, false) => usize::from(is_g(&self.owned)),
+            (false, 3) => 2,
+            (false, 1) => 1,
+            _ => 0,
         };
-        let graph_kind = [&self.owned, &self.split, &self.split_owned]
-            .iter()
-            .rposition(|o| is_g(o))
-            .map_or(0, |i| (i + 1) as u8);
         let page = self.lanes.as_ref().map_or(8, |l| l.page);
         let order = if chunks > 0
             && filled == rows.len()
@@ -981,6 +973,7 @@ impl Engine {
             SlicedFeeds {
                 entry,
                 graph: graph_kind,
+                rep_router,
                 sizes,
                 verified,
                 feeds,

@@ -303,6 +303,43 @@ fn own_moe_router_local() {
         let exact = n.ty.dtype == DType::U32 || n.ty.shape.0.last() == Some(&DimExpr::Dim(TopK));
         !exact || n.numerics.and_then(|u| u.wire) == Some(DType::F32)
     }));
+    // Replicated router: runs on already-gathered x_ar, drops ids/gates GatherRows.
+    let rep = tessera_graph_passes::own_rows_opts(
+        &g,
+        tessera_graph_passes::OwnOpts {
+            own_router: false,
+            ..tessera_graph_passes::OwnOpts::PLAIN
+        },
+    )
+    .unwrap();
+    assert!(tessera_graph_passes::has_owned_router(&ow));
+    assert!(!tessera_graph_passes::has_owned_router(&rep));
+    assert!(
+        !rep.nodes
+            .iter()
+            .any(|n| matches!(n.op, Op::Select(Select::TopK { .. })) && n.ty.placement == owned)
+    );
+    assert!(
+        !rep.nodes
+            .iter()
+            .any(|n| n.op == Op::Select(Select::Take) && n.ty.placement == owned)
+    );
+    assert!(
+        !rep.nodes
+            .iter()
+            .any(|n| n.op == Op::Row(Row(vec![Stage::OwnRows])))
+    );
+    let ow_gr = ow.nodes.iter().filter(|n| n.op == gr).count();
+    let rep_gr = rep.nodes.iter().filter(|n| n.op == gr).count();
+    assert_eq!(ow_gr, rep_gr + 2);
+    let mix_rep = rep.regions.iter().find(|r| r.named.is_some()).unwrap();
+    assert_eq!(tessera_graph::body_hash(&rep, mix_rep), want_body);
+    assert!(
+        rep.weights
+            .iter()
+            .zip(&ow.weights)
+            .all(|(a, b)| a.ty.placement == b.ty.placement)
+    );
     // Sketch on: the router runs on gathered rows.
     tessera_graph_passes::set_own_sketch(8, false);
     let sk = own_rows(&g).unwrap();

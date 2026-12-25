@@ -744,6 +744,11 @@ impl Knobs {
         (tune.own_rows(), tune.split_rows())
     }
 
+    /// Minimum launch rows for owned-row MoE routing (`0` always replicates).
+    pub fn own_router_rows(&self) -> usize {
+        RankKnobs::of(self).own_router_rows()
+    }
+
     /// Block width of `ranks:own_sketch` pick norms. Zero is off.
     pub fn own_sketch(&self) -> u32 {
         RankKnobs::of(self).own_sketch() as u32
@@ -783,6 +788,7 @@ knob_table! {
     kernel "ranks" as RankKnobs;
     split_rows = 4096, knob 0..=(u32::MAX as u64), env "TESSERA_SPLIT_ROWS";
     own_rows = 64, knob 0..=(u32::MAX as u64), env "TESSERA_OWN_ROWS";
+    own_router_rows = 1024, knob 0..=(u32::MAX as u64);
     own_sketch = 0, knob 0..=32;
     own_sketch_bare = 0, knob 0..=1;
     own_part8 = 0, knob 0..=1;

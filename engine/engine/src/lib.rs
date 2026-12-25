@@ -156,9 +156,9 @@ pub(crate) fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
 /// Rows in, picked rows' likeliest ids out, on one runner.
 pub struct Engine {
     graph: Graph,
-    pub(crate) owned: Option<(Graph, usize)>,
-    pub(crate) split: Option<(Graph, usize)>,
-    pub(crate) split_owned: Option<(Graph, usize)>,
+    pub(crate) owned: ranks::Variant,
+    pub(crate) split: ranks::Variant,
+    pub(crate) split_owned: ranks::Variant,
     owned_sync: Option<(ranks::Variant, ranks::Variant, Option<Plan>, u64)>,
     used_attn: bool,
     runner: Box<dyn Run>,
@@ -853,12 +853,11 @@ impl Engine {
         let built = self.build_sliced_feeds(rows, picks, head, wants, (peek, discard));
         let (mut s, filled) = self.agree_prep(built)?;
         self.verified = s.verified.take();
-        let graph = match s.graph {
-            1 => &self.owned.as_ref().expect("owned").0,
-            2 => &self.split.as_ref().expect("split").0,
-            3 => &self.split_owned.as_ref().expect("split_owned").0,
-            _ => &self.graph,
-        };
+        let graph = ranks::resolve_variant(
+            (&self.graph, &self.owned, &self.split, &self.split_owned),
+            s.graph,
+            s.rep_router,
+        );
         let ple_own = ple::owned_slice(&self.device, graph, s.entry, &s.ple_feeds, filled);
         let inv = s.order.as_ref().map(|(_, i)| i.as_slice());
         if !s.ple_feeds.is_empty()

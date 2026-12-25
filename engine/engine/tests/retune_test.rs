@@ -104,6 +104,7 @@ fn check_ranked_retune() {
         knob("shard:own_unshard_elems=16000000"),
         knob("ranks:own_rows=0"),
         knob("ranks:own_rows=2"),
+        knob("ranks:own_router_rows=0"),
         knob("ranks:split_rows=0"),
         knob("batch:rows=8"),
         bad_sum,

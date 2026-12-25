@@ -83,7 +83,7 @@ impl Engine {
         let Some(control) = self.control.as_mut() else {
             return Ok(());
         };
-        let min = self.owned.as_ref().map_or(0, |(_, m)| *m);
+        let min = self.owned.as_ref().map_or(0, |v| v.min);
         let host = sizer::host_id();
         let msg = encode_owned_vote(self.used_attn, min, host, host_need);
         let votes = exchange_or_abort(&mut **control, &msg)?;
@@ -140,10 +140,10 @@ impl Engine {
         } else if let Some(err) = drop_err {
             return Err(err);
         }
-        if let Some((_, m)) = &mut self.owned
-            && *m != agreed_min
+        if let Some(v) = &mut self.owned
+            && v.min != agreed_min
         {
-            *m = agreed_min;
+            v.min = agreed_min;
             self.plans.clear();
         }
         Ok(())

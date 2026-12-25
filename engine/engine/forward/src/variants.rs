@@ -6,18 +6,58 @@ use tessera_graph::Graph;
 use tessera_lower::{Device, Wants};
 use tessera_run::Ranks;
 
-/// Builds the two-microbatch overlap graph and its row threshold.
-pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
-    crate::split_batch(graph, entry).ok().map(|g| (g, min))
+/// A transformed graph variant, optional replicated-router twin, and row floor.
+#[derive(Clone)]
+pub struct GraphVariant {
+    pub graph: Graph,
+    /// Owned-row twin with replicated MoE routers, used below `ranks:own_router_rows`.
+    pub rep_router: Option<Graph>,
+    pub min: usize,
 }
 
-/// Builds the row-owned graph and its minimum row threshold.
+impl GraphVariant {
+    /// Creates a variant without a replicated-router twin.
+    pub fn new(graph: Graph, min: usize) -> Self {
+        Self {
+            graph,
+            rep_router: None,
+            min,
+        }
+    }
+
+    /// Selects the replicated-router twin when `rep` is set and available.
+    pub fn select(&self, rep: bool) -> &Graph {
+        match &self.rep_router {
+            Some(g) if rep => g,
+            _ => &self.graph,
+        }
+    }
+
+    /// Whether `g` points to this variant's replicated-router twin.
+    pub fn is_rep(&self, g: &Graph) -> bool {
+        self.rep_router.as_ref().is_some_and(|r| std::ptr::eq(g, r))
+    }
+
+    /// Whether `g` points to either graph held by this variant.
+    pub fn contains(&self, g: &Graph) -> bool {
+        std::ptr::eq(g, &self.graph) || self.is_rep(g)
+    }
+}
+
+/// Builds the two-microbatch overlap graph and its row threshold.
+pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Variant {
+    crate::split_batch(graph, entry)
+        .ok()
+        .map(|g| GraphVariant::new(g, min))
+}
+
+/// Builds the row-owned graph and replicated-router twin.
 pub(crate) fn build_owned(
     graph: &Graph,
     min: usize,
     attn: bool,
     (max_unshard, pairs): (usize, bool),
-) -> Option<(Graph, usize)> {
+) -> Variant {
     let has_sum = graph.nodes.iter().any(|n| {
         matches!(
             &n.op,
@@ -27,16 +67,37 @@ pub(crate) fn build_owned(
     if !has_sum {
         return None;
     }
-    let out = if attn {
-        tessera_graph_passes::own_rows_attn_with(graph, max_unshard, pairs)
+    let opts = if attn {
+        tessera_graph_passes::OwnOpts::attn(max_unshard, pairs)
     } else {
-        tessera_graph_passes::own_rows(graph)
+        tessera_graph_passes::OwnOpts::PLAIN
     };
-    out.ok().map(|g| (g, min))
+    let owned = tessera_graph_passes::own_rows_opts(graph, opts).ok()?;
+    let rep_router = tessera_graph_passes::has_owned_router(&owned)
+        .then(|| {
+            let rep_opts = tessera_graph_passes::OwnOpts {
+                own_router: false,
+                ..opts
+            };
+            tessera_graph_passes::own_rows_opts(graph, rep_opts)
+                .ok()
+                .filter(|rep| {
+                    rep.weights
+                        .iter()
+                        .zip(&owned.weights)
+                        .all(|(a, b)| a.ty.placement == b.ty.placement)
+                })
+        })
+        .flatten();
+    Some(GraphVariant {
+        graph: owned,
+        rep_router,
+        min,
+    })
 }
 
 /// Optional transformed graph paired with its minimum row count.
-pub type Variant = Option<(Graph, usize)>;
+pub type Variant = Option<GraphVariant>;
 
 /// Graph variants selected per launch: base, owned, split, split-owned.
 pub type Variants<'a> = (&'a Graph, &'a Variant, &'a Variant, &'a Variant);
@@ -203,6 +264,11 @@ fn even_rows(device: &Device, rows: usize) -> bool {
     ranks > 1 && each > 0 && (1..ranks).all(|r| parts.rows(rows, r).1 == each)
 }
 
+fn pick_owned<'a>(v: &'a GraphVariant, device: &Device, rows: usize) -> &'a Graph {
+    let cut = device.knobs.own_router_rows();
+    v.select(cut == 0 || rows < cut)
+}
+
 /// Picks split-owned, split, owned, or base graph for `filled` rows.
 pub fn pick_graph<'a>(
     (base, owned, split, split_owned): Variants<'a>,
@@ -211,30 +277,69 @@ pub fn pick_graph<'a>(
     filled: usize,
     sizes: &mut Vec<(tessera_graph::DimName, u64)>,
 ) -> &'a Graph {
-    if let Some((g, min)) = split
+    if let Some(sv) = split
         && allow_split
-        && *min > 0
-        && filled >= *min
+        && sv.min > 0
+        && filled >= sv.min
         && filled.is_multiple_of(2)
     {
         let half = filled / 2;
         sizes.push((crate::HALF_ROWS, half as u64));
-        if let Some((sg, _)) = split_owned
-            && owned.as_ref().is_some_and(|(_, om)| *om > 0 && half >= *om)
+        if let Some(sg) = split_owned
+            && owned
+                .as_ref()
+                .is_some_and(|ov| ov.min > 0 && half >= ov.min)
             && even_rows(device, half)
         {
-            return sg;
+            return pick_owned(sg, device, half);
         }
-        return g;
+        return &sv.graph;
     }
-    if let Some((g, min)) = owned
-        && *min > 0
-        && filled >= *min
+    if let Some(ov) = owned
+        && ov.min > 0
+        && filled >= ov.min
         && even_rows(device, filled)
     {
-        return g;
+        return pick_owned(ov, device, filled);
     }
     base
+}
+
+/// Resolves `(kind, rep_router)` for a graph returned by `pick_graph`.
+pub fn variant_tag((_, owned, split, split_owned): Variants<'_>, graph: &Graph) -> (u8, bool) {
+    if let Some(v) = split_owned
+        && v.contains(graph)
+    {
+        return (3, v.is_rep(graph));
+    }
+    if let Some(v) = split
+        && v.contains(graph)
+    {
+        return (2, false);
+    }
+    if let Some(v) = owned
+        && v.contains(graph)
+    {
+        return (1, v.is_rep(graph));
+    }
+    (0, false)
+}
+
+/// Looks up a graph by `(kind, rep_router)` from `variant_tag`.
+pub fn resolve_variant<'a>(
+    (base, owned, split, split_owned): Variants<'a>,
+    kind: u8,
+    rep_router: bool,
+) -> &'a Graph {
+    match kind {
+        1 => owned.as_ref().expect("owned").select(rep_router),
+        2 => &split.as_ref().expect("split").graph,
+        3 => split_owned
+            .as_ref()
+            .expect("split_owned")
+            .select(rep_router),
+        _ => base,
+    }
 }
 
 /// Whether every wanted output of `entry` is indexed by `Picks`.
@@ -267,8 +372,8 @@ pub fn zigzag_pool_ratio(graph: &Graph) -> usize {
 
 /// Whether `owned` shards causal indexer or dual-attention work across ranks.
 pub fn has_owned_causal(owned: &Variant) -> bool {
-    owned.as_ref().is_some_and(|(g, _)| {
-        g.nodes.iter().any(|n| {
+    owned.as_ref().is_some_and(|v| {
+        v.graph.nodes.iter().any(|n| {
             matches!(
                 &n.op,
                 tessera_graph::Op::SparseIndex(_) | tessera_graph::Op::DualAttend(_)

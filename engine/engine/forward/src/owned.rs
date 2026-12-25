@@ -94,24 +94,26 @@ fn stage_owned(
     if min == 0 || !is_even(r0) {
         return fb();
     }
-    let Some((g, min)) = build_owned(base, min, true, max_unshard) else {
+    let Some(v) = build_owned(base, min, true, max_unshard) else {
         return fb();
     };
-    if !g
+    if !v
+        .graph
         .weights
         .iter()
         .zip(&base.weights)
         .any(|(w, b)| w.ty.placement != b.ty.placement)
     {
-        return Ok((Some((g, min)), false, None, 0));
+        return Ok((Some(v), false, None, 0));
     }
     let split_own = split
         .as_ref()
-        .and_then(|(sg, smin)| build_owned(sg, *smin, true, max_unshard));
+        .and_then(|sv| build_owned(&sv.graph, sv.min, true, max_unshard));
     // Probe full KV capacity without initial dynamic-pool capping.
     let probe_dev = device.clone().with_kept_alloc(None);
-    let stateful = g.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk(&g, &device.knobs) > 0;
-    let ((prefill, verify), reserve) = probe_shapes(&g, full, (slots, context), device);
+    let stateful =
+        v.graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk(&v.graph, &device.knobs) > 0;
+    let ((prefill, verify), reserve) = probe_shapes(&v.graph, full, (slots, context), device);
     let hi = prefill.max(verify);
     if hi < r0 {
         return fb();
@@ -130,7 +132,12 @@ fn stage_owned(
     let upto = &[Context, Segments];
     let bctx = buckets(
         device,
-        graph_row_cap(&g, slots, context, ring_chunk(&g, &device.knobs)),
+        graph_row_cap(
+            &v.graph,
+            slots,
+            context,
+            ring_chunk(&v.graph, &device.knobs),
+        ),
     );
     let sizes_for = |rows: &[Row], picks: &[u32]| {
         let (mut sizes, _) = launch_of(rows, picks, slots, context, bctx);
@@ -144,7 +151,7 @@ fn stage_owned(
         _ => {}
     });
     let Ok(plan) = Cache::default()
-        .wanting(&g, full, Wants::ALL, &seed_sz, upto, &probe_dev)
+        .wanting(&v.graph, full, Wants::ALL, &seed_sz, upto, &probe_dev)
         .map(|(p, _)| p.clone())
     else {
         return fb();
@@ -171,7 +178,7 @@ fn stage_owned(
     if !admit(&plan) {
         return fb();
     }
-    let owned_var = Some((g, min));
+    let owned_var = Some(v);
     let variants = (runtime_base, &owned_var, split, &split_own);
     let fb_variants = (runtime_base, &None, split, &None);
     let mut check = |gr: &Graph, sz: &[(DimName, u64)]| {
@@ -228,13 +235,13 @@ fn fallback_pair(
     pending: Option<Plan>,
     host_need: u64,
 ) -> Option<(Variant, Variant, Option<Plan>, u64)> {
-    let has_extra =
-        build_owned(own_src, own_rows.max(1), true, max_unshard).is_some_and(|(g, _)| {
-            g.weights
-                .iter()
-                .zip(&own_src.weights)
-                .any(|(w, b)| w.ty.placement != b.ty.placement)
-        });
+    let has_extra = build_owned(own_src, own_rows.max(1), true, max_unshard).is_some_and(|v| {
+        v.graph
+            .weights
+            .iter()
+            .zip(&own_src.weights)
+            .any(|(w, b)| w.ty.placement != b.ty.placement)
+    });
     if !has_extra {
         return None;
     }
@@ -244,7 +251,7 @@ fn fallback_pair(
     let sfb = split
         .as_ref()
         .zip(ofb.as_ref())
-        .and_then(|((sg, smin), _)| build_owned(sg, *smin, false, (0, false)));
+        .and_then(|(sv, _)| build_owned(&sv.graph, sv.min, false, (0, false)));
     Some((ofb, sfb, pending, host_need))
 }
 
@@ -285,7 +292,7 @@ pub fn stage_ranked(
     let split_owned = split
         .as_ref()
         .zip(owned.as_ref())
-        .and_then(|((sg, smin), _)| build_owned(sg, *smin, used_attn, max_unshard));
+        .and_then(|(sv, _)| build_owned(&sv.graph, sv.min, used_attn, max_unshard));
     let rows = (own_rows, max_unshard);
     let owned_sync = fallback_pair(own_src, &split, rows, used_attn, pending, host_need);
     Ok(Ranked {
