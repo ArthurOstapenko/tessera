@@ -106,6 +106,8 @@ fn decode_audio(
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("audio codec unsupported: {e}"))?;
 
+    // Files with no stated length stop at the limit.
+    let cap = max_secs.map(|limit| (limit, ((limit + 1e-6) * f64::from(sample_rate)) as usize));
     let mut samples = Vec::new();
     let mut buf: Option<SampleBuffer<f32>> = None;
     loop {
@@ -147,6 +149,11 @@ fn decode_audio(
                 }
                 samples.push(sum * inv);
             }
+        }
+        if let Some((limit, most)) = cap
+            && samples.len() > most
+        {
+            return Err(format!("audio duration exceeds maximum of {limit:.0}s").into());
         }
     }
     if samples.is_empty() {

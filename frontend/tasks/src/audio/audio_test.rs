@@ -112,3 +112,50 @@ fn transcribe_dispatch() {
     let dt = parsed(handle_transcribe(&ok, Some(&d_ct), &d_body));
     assert_eq!(dt["segments"][0]["id"], "seg_001");
 }
+
+/// MSB-first CRC of `data`, as FLAC frames use.
+fn crc(data: &[u8], poly: u16, bits: u32) -> u16 {
+    let (top, mask) = (1u16 << (bits - 1), u16::MAX >> (16 - bits));
+    let mut c = 0u16;
+    for &b in data {
+        c ^= u16::from(b) << (bits - 8);
+        for _ in 0..8 {
+            c = if c & top != 0 {
+                (c << 1) ^ poly
+            } else {
+                c << 1
+            } & mask;
+        }
+    }
+    c
+}
+
+/// A mono FLAC of constant blocks with zero total samples.
+fn make_flac(sr: u32, frames: u8) -> Vec<u8> {
+    let block = u16::MAX;
+    let mut out = b"fLaC\x80\0\0\x22".to_vec();
+    out.extend(block.to_be_bytes());
+    out.extend(block.to_be_bytes());
+    out.extend([0; 6]);
+    out.extend(((u64::from(sr) << 44) | (15 << 36)).to_be_bytes());
+    out.extend([0; 16]);
+    for n in 0..frames {
+        let mut frame = vec![0xFF, 0xF8, 0x70, 0x08, n];
+        frame.extend((block - 1).to_be_bytes());
+        frame.push(crc(&frame, 0x07, 8) as u8);
+        frame.extend([0x00, 0x01, 0x00]);
+        frame.extend(crc(&frame, 0x8005, 16).to_be_bytes());
+        out.extend(frame);
+    }
+    out
+}
+
+/// Decoding stops at the limit when the length is hidden.
+#[test]
+fn unsized_flac_stops() {
+    let short = decode_audio(&make_flac(8_000, 2), Some("flac"), Some(60.0)).unwrap();
+    assert_eq!(short.samples.len(), 2 * 65_535);
+    let long = decode_audio(&make_flac(8_000, 100), Some("flac"), Some(60.0));
+    let err = long.map(|c| c.samples.len()).unwrap_err().to_string();
+    assert!(err.contains("exceeds maximum"), "{err}");
+}
