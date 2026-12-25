@@ -111,6 +111,8 @@ pub struct Prefixes {
     path: Vec<(usize, usize)>,
     stack: Vec<usize>,
     probe: usize,
+    /// Entries the last prune kept.
+    live: usize,
 }
 
 /// Fast 64-bit hash of one `grid`-token chunk.
@@ -159,7 +161,13 @@ impl Prefixes {
             path: Vec::new(),
             stack: Vec::new(),
             probe: 0,
+            live: 0,
         }
+    }
+
+    /// Retained runs the index holds, stale ones included.
+    pub fn entries(&self) -> usize {
+        self.kept.len()
     }
 
     /// Records the tokens behind a retained run's `valid` rows.
@@ -192,7 +200,9 @@ impl Prefixes {
         // Sample one retained run per query to reclaim quiet evictions.
         let check = self.probe % self.kept.len();
         self.probe = self.probe.wrapping_add(1);
-        if pool.rows(self.kept[check].run).is_err() {
+        // Adopted runs leave stale entries the sample may never meet.
+        let doubled = self.kept.len() >= 2 * self.live.max(1);
+        if doubled || pool.rows(self.kept[check].run).is_err() {
             self.prune(pool);
             if self.kept.is_empty() {
                 return None;
@@ -239,6 +249,7 @@ impl Prefixes {
     /// Drops evicted runs and rebuilds the compressed trie.
     fn prune(&mut self, pool: &Pool) {
         self.kept.retain(|e| pool.rows(e.run).is_ok());
+        self.live = self.kept.len();
         self.nodes.clear();
         self.nodes.push(empty_node(0, 0, 0, 0));
         self.probe = 0;
