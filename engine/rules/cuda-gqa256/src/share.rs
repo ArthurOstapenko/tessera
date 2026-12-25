@@ -1,6 +1,6 @@
 //! Shared-KV FP8 listed GQA-256 prep and attend lowering.
 
-use super::{GQA256_THREADS, GQA256_WIDTH, LOCAL};
+use super::{FastGqa256Reduce, GQA256_STRIDE, GQA256_THREADS, GQA256_WIDTH, LOCAL};
 use tessera_cuda_attention::{io_match, page_shift};
 use tessera_device::{Backend, cuda_prefixed, io_defs, needs};
 use tessera_graph::Order;
@@ -135,7 +135,7 @@ fn prep_launches(k: &FastGqa256SharePrep, step: &Step) -> Vec<Launch> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_gqa256_attend",
-    sizes = [self.rows.most(), self.heads, self.kv_heads, self.keys.most(), self.picks, 1usize],
+    sizes = [self.rows.most(), self.heads, self.kv_heads, self.keys.most(), self.picks, self.splits],
     work = self.rows.most() * self.heads * self.picks * GQA256_WIDTH,
     accepts = attend_accepts,
     emits = attend_emits,
@@ -144,7 +144,7 @@ fn prep_launches(k: &FastGqa256SharePrep, step: &Step) -> Vec<Launch> {
     source = attend_source(self),
     launches = attend_launches,
     load = attend_load,
-    load_key = load_key(((self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.scale.to_bits()), (self.share_rows, self.entries_off, self.group_cap, self.min_blocks, self.x_bf16, self.y_bf16, self.entry))),
+    load_key = load_key(((self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.scale.to_bits()), (self.share_rows, self.splits, self.entries_off, self.group_cap, self.min_blocks, self.x_bf16, self.y_bf16, self.entry))),
     unproven,
 )]
 struct FastGqa256ShareAttend {
@@ -160,6 +160,7 @@ struct FastGqa256ShareAttend {
     ragged: bool,
     scale: f32,
     share_rows: usize,
+    splits: usize,
     entries_off: usize,
     group_cap: usize,
     min_blocks: Option<u32>,
@@ -223,17 +224,21 @@ fn attend_source(k: &FastGqa256ShareAttend) -> Source {
 
 fn attend_load(k: &FastGqa256ShareAttend, _: usize) -> Option<Load> {
     let rows = k.rows.most();
-    let groups = rows.div_ceil(k.share_rows) * k.hgroups();
+    let groups = rows.div_ceil(k.share_rows) * k.hgroups() * k.splits;
     let seen = k.picks.min(k.keys.most()).max(1);
     let q_elem = if k.x_bf16 { 2 } else { 4 };
     let y_elem = if k.y_bf16 { 2 } else { 4 };
     let q_bytes = (q_elem * rows * k.heads * GQA256_WIDTH) as f64;
-    let kv_bytes = (2 * groups * seen * GQA256_WIDTH) as f64;
-    let out_bytes = (y_elem * rows * k.heads * GQA256_WIDTH) as f64;
+    let kv_bytes = (2 * rows.div_ceil(k.share_rows) * k.hgroups() * seen * GQA256_WIDTH) as f64;
+    let out_stride = match k.splits {
+        1 => GQA256_WIDTH,
+        s => s * GQA256_STRIDE,
+    };
+    let out_bytes = (y_elem * rows * k.heads * out_stride) as f64;
     Some(Load {
         threads: groups * GQA256_THREADS,
         group: GQA256_THREADS,
-        trips: seen.div_ceil(32) as f64,
+        trips: seen.div_ceil(32 * k.splits) as f64,
         reads: vec![kv_bytes, q_bytes],
         written: out_bytes,
         flight: 1024.0,
@@ -260,6 +265,7 @@ fn attend_launches(k: &FastGqa256ShareAttend, step: &Step) -> Vec<Launch> {
         Arg::count(k.heads),
         Arg::count(k.kv_heads),
         Arg::count(usize::from(k.ragged)),
+        Arg::count(k.splits),
         Arg::count(k.entries_off),
         Arg::count(k.group_cap),
         table,
@@ -270,7 +276,7 @@ fn attend_launches(k: &FastGqa256ShareAttend, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
-            across: 1,
+            across: k.splits,
             down: max_groups * k.hgroups(),
             threads: GQA256_THREADS,
         },
@@ -293,19 +299,26 @@ pub(super) struct SharePlan {
     pub(super) kept: &'static dyn Layout,
     pub(super) is_index: bool,
     pub(super) picks: usize,
+    pub(super) max_blks_per_row: usize,
     pub(super) ragged: bool,
     pub(super) scale: f32,
     pub(super) window: (usize, usize),
     pub(super) share_rows: usize,
+    pub(super) splits: usize,
     pub(super) min_blocks: Option<u32>,
+    pub(super) reduce_min_blocks: Option<u32>,
     pub(super) x_bf16: bool,
     pub(super) y_bf16: bool,
 }
 
-/// Builds `[prep, attend]` drafts when shared-KV FP8 attend applies.
+/// Plans shared-KV prep, attend, and optional split-K reduce.
 pub(super) fn plan_share(p: SharePlan) -> Option<Vec<Draft>> {
+    if p.splits == 0 {
+        return None;
+    }
     let prep_entry = share_prep_entry(p.share_rows)?;
-    let attend_entry = share_attend_entry(p.share_rows, p.x_bf16, p.y_bf16)?;
+    let attend_y_bf16 = p.splits == 1 && p.y_bf16;
+    let attend_entry = share_attend_entry(p.share_rows, p.x_bf16, attend_y_bf16)?;
     let rows = p.rows.most();
     if rows < p.share_rows {
         return None;
@@ -316,7 +329,9 @@ pub(super) fn plan_share(p: SharePlan) -> Option<Vec<Draft>> {
     if p.kept.name() == "ring" && !p.context.is_multiple_of(4) {
         return None;
     }
-    let max_blks_per_row = p.picks.min(p.keys.most().div_ceil(4));
+    let max_blks_per_row = p
+        .max_blks_per_row
+        .min(p.picks.min(p.keys.most().div_ceil(4)));
     if max_blks_per_row == 0 {
         return None;
     }
@@ -329,9 +344,14 @@ pub(super) fn plan_share(p: SharePlan) -> Option<Vec<Draft>> {
     let grid_down = max_groups.checked_mul(hgroups)?;
     let lists = rows.checked_mul(p.heads)?;
     let u32_max = u32::MAX as usize;
-    if grid_down > u32_max || entries_off > u32_max || group_cap > u32_max {
+    if grid_down > u32_max || entries_off > u32_max || group_cap > u32_max || p.splits > u32_max {
         return None;
     }
+    let attend_out = if p.splits == 1 {
+        lists.checked_mul(GQA256_WIDTH)?
+    } else {
+        lists.checked_mul(p.splits)?.checked_mul(GQA256_STRIDE)?
+    };
 
     let prep = FastGqa256SharePrep {
         rows: p.rows,
@@ -358,14 +378,15 @@ pub(super) fn plan_share(p: SharePlan) -> Option<Vec<Draft>> {
         ragged: p.ragged,
         scale: p.scale,
         share_rows: p.share_rows,
+        splits: p.splits,
         entries_off,
         group_cap,
         min_blocks: p.min_blocks,
         x_bf16: p.x_bf16,
-        y_bf16: p.y_bf16,
+        y_bf16: attend_y_bf16,
         entry: attend_entry,
     };
-    Some(vec![
+    let mut drafts = vec![
         Draft::new(
             prep,
             [
@@ -384,7 +405,21 @@ pub(super) fn plan_share(p: SharePlan) -> Option<Vec<Draft>> {
                 Read::Draft(0),
                 Read::Node(p.slots),
             ],
-            lists * GQA256_WIDTH,
+            attend_out,
         ),
-    ])
+    ];
+    if p.splits > 1 {
+        let reduce = FastGqa256Reduce {
+            lists: p.rows.times(p.heads),
+            splits: p.splits,
+            min_blocks: p.reduce_min_blocks,
+            y_bf16: p.y_bf16,
+        };
+        drafts.push(Draft::new(
+            reduce,
+            [Read::Draft(1)],
+            lists.checked_mul(GQA256_WIDTH)?,
+        ));
+    }
+    Some(drafts)
 }

@@ -69,6 +69,8 @@ tessera_lower::knob_table! {
     bf16_kv_l1 = 1, chip "sm_121";
     fp8_mma = 1, rows 64..=u64::MAX, chip "sm_120";
     fp8_mma = 1, rows 64..=u64::MAX, chip "sm_121";
+    share_mode = 1, rows 64..=u64::MAX, chip "sm_120";
+    share_mode = 1, rows 64..=u64::MAX, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
@@ -403,11 +405,11 @@ fn gqa256_launches(k: &FastGqa256, step: &Step) -> Vec<Launch> {
     load_key = tessera_lower::load_key((self.lists, self.splits, self.min_blocks, self.y_bf16)),
     unproven,
 )]
-struct FastGqa256Reduce {
-    lists: Extent,
-    splits: usize,
-    min_blocks: Option<u32>,
-    y_bf16: bool,
+pub(crate) struct FastGqa256Reduce {
+    pub(crate) lists: Extent,
+    pub(crate) splits: usize,
+    pub(crate) min_blocks: Option<u32>,
+    pub(crate) y_bf16: bool,
 }
 
 fn gqa256_red_accepts(_: &FastGqa256Reduce, _: usize, form: &dyn Stored) -> bool {
@@ -463,6 +465,20 @@ fn gqa256_red_launches(r: &FastGqa256Reduce, step: &Step) -> Vec<Launch> {
             threads: GQA256_REDUCE_THREADS,
         },
     }]
+}
+
+fn qsa_row_blk_cap(tree: &Tree, ids: T, picks: usize, keys_most: usize) -> usize {
+    let cap = picks.min(keys_most.div_ceil(4));
+    let Term::Op(Op::Qsa(op)) = tree.node(ids).term else {
+        return cap;
+    };
+    let r = op.compress as usize;
+    if r == 0 || !r.is_multiple_of(4) {
+        return cap;
+    }
+    let block_topk = (op.budget / op.compress) as usize;
+    let bound = block_topk.saturating_add(1).saturating_mul(r / 4);
+    cap.min(bound)
 }
 
 /// Lowers listed `Op::Attend` (`D=256`) to CUDA GQA.
@@ -601,36 +617,47 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
     if !exact
         && kv_form.name() == "fp8"
         && !a.sinks
-        && splits == 1
         && a.ragged
         && qsa_unique_ids(tree, ids, span.slots, span.positions)
         && matches!(tune.share_rows, 2 | 4)
-        && let Some(drafts) = share::plan_share(share::SharePlan {
-            q,
-            k,
-            v,
-            ids,
-            slots: span.slots,
-            positions: span.positions,
-            rows: rows_ext,
-            queries: span.queries,
-            heads: span.heads,
-            kv_heads,
-            keys: span.keys,
-            context: span.context,
-            kept: span.kept,
-            is_index,
-            picks,
-            ragged: a.ragged,
-            scale: a.scale,
-            window,
-            share_rows: tune.share_rows,
-            min_blocks: tune.min_blocks.map(|v| v as u32),
-            x_bf16,
-            y_bf16,
-        })
     {
-        return Some(Ok(drafts));
+        let share_hgroups = kv_heads * gqa.div_ceil(8);
+        if tune.share_rows * hgroups >= 2 * share_hgroups {
+            let share_groups = span
+                .rows
+                .div_ceil(tune.share_rows)
+                .saturating_mul(share_hgroups);
+            let share_splits = gqa256_splits(share_groups, picks, tile, tune);
+            if let Some(drafts) = share::plan_share(share::SharePlan {
+                q,
+                k,
+                v,
+                ids,
+                slots: span.slots,
+                positions: span.positions,
+                rows: rows_ext,
+                queries: span.queries,
+                heads: span.heads,
+                kv_heads,
+                keys: span.keys,
+                context: span.context,
+                kept: span.kept,
+                is_index,
+                picks,
+                max_blks_per_row: qsa_row_blk_cap(tree, ids, picks, span.keys.most()),
+                ragged: a.ragged,
+                scale: a.scale,
+                window,
+                share_rows: tune.share_rows,
+                splits: share_splits,
+                min_blocks: tune.min_blocks.map(|v| v as u32),
+                reduce_min_blocks: tune.reduce_min_blocks.map(|v| v as u32),
+                x_bf16,
+                y_bf16,
+            }) {
+                return Some(Ok(drafts));
+            }
+        }
     }
     let attend = FastGqa256 {
         exact,

@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod qsa;
+
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Graph, Mask, Op};
 use tessera_interp::{Store, Tensor, run_kept};

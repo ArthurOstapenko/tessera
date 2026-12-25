@@ -902,16 +902,17 @@ extern "C" __global__ __launch_bounds__(GQA256_REDUCE_THREADS, GQA256_REDUCE_MIN
     const float* base = part + u64(list) * splits * 260ull;
     float my_m = (lane < splits) ? base[u64(lane) * 260ull + 256ull] : attn_neg_inf();
     float my_l = (lane < splits) ? base[u64(lane) * 260ull + 257ull] : 0.0f;
+    bool bad = (lane < splits) && (isnan(my_m) || isnan(my_l));
     float best = (my_l > 0.0f) ? my_m : attn_neg_inf();
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u)
         best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
     float my_w = (lane < splits && my_l > 0.0f) ? __expf(my_m - best) : 0.0f;
-    float denom = my_l * my_w;
+    float denom = bad ? (my_m + my_l) : (my_l * my_w);
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u)
         denom += __shfl_xor_sync(0xFFFFFFFFu, denom, off);
-    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    float inv = isnan(denom) ? denom : ((denom > 0.0f) ? (1.0f / denom) : 0.0f);
     float4 s0 = make_float4(0.f, 0.f, 0.f, 0.f), s1 = make_float4(0.f, 0.f, 0.f, 0.f);
     u32 d0 = lane << 2u, d1 = d0 + 128u;
     for (u32 s = 0u; s < splits; s++) {
