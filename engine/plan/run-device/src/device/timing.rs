@@ -192,7 +192,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.open();
         let base_shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
-        for launch in &launches {
+        for (idx, launch) in launches.iter().enumerate() {
             self.ctx.zero(ptr, marks::COUNTS)?;
             if state.stamped {
                 self.ctx.stamp()?;
@@ -203,6 +203,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 overrides::apply_launch(launch.shape, base_shared, self.override_launch(step));
             let mut args = self.bound(&launch.args, None)?;
             self.ctx.programmatic(false);
+            self.ctx.launch_l2(self.step_l2(step, idx));
             self.fire(kernel, shape, shared, &mut args).map_err(|e| {
                 let name = self.base.plan.steps[step].kernel.name().to_string();
                 Error::Launch(step, name, Box::new(e))
@@ -251,8 +252,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.walk_marked(i, seq, mark, ptr, &mut state)?;
                 continue;
             }
-            for launch in self.base.launches(i)? {
-                self.launch(i, &launch)?;
+            for (idx, launch) in self.base.launches(i)?.iter().enumerate() {
+                self.launch(i, idx, launch)?;
             }
             self.clock(start, seq, &mut state)?;
         }

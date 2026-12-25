@@ -10,6 +10,7 @@ use tessera_lower::{
 
 pub(crate) const KERNEL: &str = include_str!("grouped_mx4.cu");
 const RES_CUH: &str = include_str!("grouped_mx4_res.cuh");
+const SLAB_CUH: &str = include_str!("grouped_mx4_slab.cuh");
 const DM256_CUH: &str = include_str!("grouped_mx4_dm256.cuh");
 const WIDE_CUH: &str = include_str!("grouped_mx4_wide.cuh");
 const PLANAR_CUH: &str = include_str!("grouped_mx4_planar.cuh");
@@ -17,6 +18,7 @@ const BN128_CUH: &str = include_str!("grouped_mx4_bn128.cuh");
 const T3_RES_CUH: &str = include_str!("grouped_mx4_t3_res.cuh");
 const MX4_LOCAL: &[(&str, &str)] = &[
     ("grouped_mx4_res.cuh", RES_CUH),
+    ("grouped_mx4_slab.cuh", SLAB_CUH),
     ("grouped_mx4_dm256.cuh", DM256_CUH),
     ("grouped_mx4_planar.cuh", PLANAR_CUH),
     ("grouped_mx4_bn128.cuh", BN128_CUH),

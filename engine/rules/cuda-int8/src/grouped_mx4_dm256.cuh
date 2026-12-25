@@ -723,6 +723,10 @@ static __device__ __forceinline__ void mx4_dmr_body(
     const u32* perm, const u32* tile_meta, void* out_ptr, u32 n, u32 k, u32 stride, u32 w_off,
     u32 repeat, u32 g_bf16, u32 top_k, const void* bias, u32 bias_mode, mx4_smem_dmr<BN>& sm) {
     if (repeat == 0u) { mx4_init_out<OUT_F32>(out_ptr, bias, bias_mode, k, n); return; }
+    if (repeat >= 2u) {
+        mx4_flush_slab<OUT_F32>(const_cast<u8*>(x_q), out_ptr, bias, bias_mode, k, n, stride, w_off, repeat == 2u);
+        return;
+    }
     u32 total_m = tile_meta[0];
     if (blockIdx.y >= total_m) return;
     u32 n_tiles = gridDim.x, linear = blockIdx.y * n_tiles + blockIdx.x;

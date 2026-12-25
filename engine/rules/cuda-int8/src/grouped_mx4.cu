@@ -2,6 +2,7 @@
 #include <tessera/1/matmul>
 #include <tessera/1/core>
 #include "grouped_mx4_res.cuh"
+#include "grouped_mx4_slab.cuh"
 #include "grouped_mx4_dm256.cuh"
 #include "grouped_mx4_planar.cuh"
 #include "grouped_mx4_bn128.cuh"

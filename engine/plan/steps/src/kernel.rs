@@ -2,7 +2,7 @@
 
 use crate::abi::{Arg, Launch, Shape, Source};
 use crate::extent::Extent;
-use crate::plan::Step;
+use crate::plan::{Slot, Step};
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -249,6 +249,23 @@ pub trait Kernel: fmt::Debug + Send + Sync {
         let _ = rows;
         None
     }
+    /// Per-launch L2 access window `(slot, bytes, policy)`.
+    fn l2_window(&self, _step: &Step, _launch: usize) -> Option<(Slot, usize, L2Policy)> {
+        None
+    }
+    /// Peak persisting L2 bytes needed across this step's launches.
+    fn l2_bytes(&self, _step: &Step) -> usize {
+        0
+    }
+}
+
+/// L2 cache access policy for a single launch window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L2Policy {
+    /// Pin the window in persisting L2.
+    Persist,
+    /// Access the window as streaming, demoting prior persisting lines.
+    Streaming,
 }
 
 /// Row-stripping metadata for a row-independent kernel.

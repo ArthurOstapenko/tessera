@@ -6,21 +6,21 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::driver::{
-    self, AccessPolicyWindow, CU_ACCESS_PROPERTY_NORMAL, CU_ACCESS_PROPERTY_PERSISTING,
-    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-    CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
-    CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM, CU_DEVICE_ATTRIBUTE_INTEGRATED,
-    CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+    self, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH,
+    CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM,
+    CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
     CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
     CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_VMM_SUPPORTED,
     CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+    CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
     CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
     CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, CU_STREAM_CAPTURE_MODE_RELAXED,
-    CU_STREAM_NON_BLOCKING, CUcontext, Driver, HostNuma, LaunchAttribute, LaunchConfig,
-    StreamAttrValue,
+    CU_STREAM_NON_BLOCKING, CUcontext, Driver, HostNuma, L2PersistState, L2Window, LaunchAttrValue,
+    LaunchAttribute, LaunchConfig, l2_policy_win, l2_stream_attr,
 };
 use super::{HostNumaVmm, has_stranded, retain_stranded, retry_global_stranded};
 use crate::api::{self, Api, Call, Handle};
@@ -34,79 +34,6 @@ pub use crate::api::ContextConfig;
 /// A CUDA context plus a cache of loaded modules.
 pub type Context = api::Context<Driver>;
 pub type Kernel = api::Kernel<Driver>;
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(super) struct L2Window {
-    pub(super) base_ptr: u64,
-    pub(super) window_bytes: usize,
-    pub(super) persist_bytes: usize,
-}
-
-impl L2Window {
-    pub(super) const fn new(base_ptr: u64, window_bytes: usize, persist_bytes: usize) -> Self {
-        Self {
-            base_ptr,
-            window_bytes,
-            persist_bytes,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct L2PersistState {
-    limit_bytes: Option<usize>,
-    window: L2Window,
-    lines_active: bool,
-}
-
-impl L2PersistState {
-    /// Returns `(set_limit, reset_lines)` needed before applying `want`.
-    pub(super) fn transition(&self, want: L2Window) -> (bool, bool) {
-        (
-            self.limit_bytes != Some(want.persist_bytes),
-            self.lines_active && want.persist_bytes == 0,
-        )
-    }
-
-    pub(super) fn unchanged(&self, want: L2Window) -> bool {
-        self.limit_bytes == Some(want.persist_bytes)
-            && self.window == want
-            && (want.persist_bytes != 0 || !self.lines_active)
-    }
-
-    pub(super) fn commit(&mut self, want: L2Window) {
-        self.limit_bytes = Some(want.persist_bytes);
-        self.window = want;
-        self.lines_active = want.persist_bytes > 0;
-    }
-}
-
-fn l2_stream_attr(w: L2Window) -> StreamAttrValue {
-    let window = if w.persist_bytes == 0 || w.window_bytes == 0 || w.base_ptr == 0 {
-        AccessPolicyWindow {
-            base_ptr: std::ptr::null_mut(),
-            num_bytes: 0,
-            hit_ratio: 0.0,
-            hit_prop: CU_ACCESS_PROPERTY_NORMAL,
-            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
-            pad: 0,
-        }
-    } else {
-        let ratio = (w.persist_bytes as f64 / w.window_bytes as f64).clamp(0.0, 1.0) as f32;
-        AccessPolicyWindow {
-            base_ptr: w.base_ptr as *mut std::ffi::c_void,
-            num_bytes: w.window_bytes,
-            hit_ratio: ratio,
-            hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
-            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
-            pad: 0,
-        }
-    };
-    StreamAttrValue {
-        window,
-        pad: [0; 4],
-    }
-}
 
 /// Driver context, capabilities and carveout state.
 pub struct Own {
@@ -257,6 +184,8 @@ impl Context {
 thread_local! {
     /// Whether this thread's next launch may overlap the last.
     static PROGRAMMATIC: Cell<bool> = const { Cell::new(false) };
+    /// Per-launch L2 access window `(ptr, window, persist, streaming)`.
+    static LAUNCH_L2: Cell<(u64, usize, usize, bool)> = const { Cell::new((0, 0, 0, false)) };
 }
 
 impl Driver {
@@ -324,21 +253,20 @@ impl Driver {
         }
     }
 
-    /// A launch that may overlap the kernel before it.
-    fn overlap(&self, call: &Call) -> Result<(), Error> {
-        let mut attr = LaunchAttribute {
-            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-            pad: 0,
-            value: [1, 0, 0, 0, 0, 0, 0, 0],
-        };
+    /// Launches `call` with `attrs`, falling back to `cuLaunchKernel`.
+    fn launch_attrs(&self, call: &Call, attrs: &mut [LaunchAttribute]) -> Result<(), Error> {
+        if attrs.is_empty() {
+            let code = unsafe { api::plain(self.cu_launch_kernel, call) };
+            return self.check(code, "cuLaunchKernel");
+        }
         let config = LaunchConfig {
             grid: call.grid,
             block: call.block,
             shared_bytes: call.shared_bytes,
             pad: 0,
             stream: call.stream,
-            attrs: &mut attr,
-            attr_count: 1,
+            attrs: attrs.as_mut_ptr(),
+            attr_count: attrs.len() as u32,
             pad2: 0,
         };
         let null = std::ptr::null_mut();
@@ -347,19 +275,14 @@ impl Driver {
     }
 
     fn clamp_l2(&self, own: &Own, l2: (u64, usize, usize)) -> L2Window {
-        if own.max_persisting_l2 == 0
-            || own.max_access_window == 0
-            || l2.0 == 0
-            || l2.1 == 0
-            || l2.2 == 0
-        {
+        if own.max_persisting_l2 == 0 || own.max_access_window == 0 || l2.2 == 0 {
             return L2Window::default();
         }
-        L2Window::new(
-            l2.0,
-            l2.1.min(own.max_access_window),
-            l2.2.min(own.max_persisting_l2),
-        )
+        let persist = l2.2.min(own.max_persisting_l2);
+        if l2.0 == 0 || l2.1 == 0 {
+            return L2Window::new(0, 0, persist);
+        }
+        L2Window::new(l2.0, l2.1.min(own.max_access_window), persist)
     }
 
     fn sync_l2_limit(&self, cur: &mut L2PersistState, want: L2Window) -> Result<(), Error> {
@@ -431,6 +354,10 @@ impl Api for Driver {
 
     fn programmatic(on: bool) {
         PROGRAMMATIC.with(|p| p.set(on));
+    }
+
+    fn launch_l2(l2: (u64, usize, usize, bool)) {
+        LAUNCH_L2.with(|w| w.set(l2));
     }
 
     fn attic_bytes(&self, own: &Own, ptr: u64) -> u64 {
@@ -712,7 +639,7 @@ impl Api for Driver {
             return Ok(());
         }
         let want = self.clamp_l2(own, l2);
-        if want.persist_bytes == 0 {
+        if want.persist_bytes == 0 || want.base_ptr == 0 || want.window_bytes == 0 {
             return Ok(());
         }
         let val = l2_stream_attr(want);
@@ -746,11 +673,69 @@ impl Api for Driver {
     }
 
     fn launch(&self, call: &Call) -> Result<(), Error> {
+        LAUNCH_L2.with(|w| w.set((0, 0, 0, false)));
         if PROGRAMMATIC.with(|p| p.replace(false)) {
-            return self.overlap(call);
+            let mut attr = [LaunchAttribute {
+                id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                pad: 0,
+                value: LaunchAttrValue {
+                    raw: [1, 0, 0, 0, 0, 0, 0, 0],
+                },
+            }];
+            return self.launch_attrs(call, &mut attr);
         }
-        let code = unsafe { api::plain(self.cu_launch_kernel, call) };
-        self.check(code, "cuLaunchKernel")
+        self.launch_attrs(call, &mut [])
+    }
+
+    fn launch_with(
+        &self,
+        own: &Own,
+        kernel: &Kernel,
+        spec: crate::launch::LaunchSpec,
+        args: &mut crate::launch::KernelArgs,
+    ) -> Result<(), Error> {
+        let pdl = PROGRAMMATIC.with(|p| p.replace(false));
+        let l2 = LAUNCH_L2.with(|w| w.replace((0, 0, 0, false)));
+        let mut params = args.pointers();
+        let call = Call {
+            kernel: kernel.raw,
+            grid: spec.grid,
+            block: spec.block,
+            shared_bytes: spec.shared_bytes,
+            stream: spec.stream,
+            params: params.as_mut_ptr(),
+        };
+        let empty = LaunchAttribute {
+            id: 0,
+            pad: 0,
+            value: LaunchAttrValue { raw: [0; 8] },
+        };
+        let mut attrs = [empty; 2];
+        let mut n = 0usize;
+        if pdl {
+            attrs[n] = LaunchAttribute {
+                id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                pad: 0,
+                value: LaunchAttrValue {
+                    raw: [1, 0, 0, 0, 0, 0, 0, 0],
+                },
+            };
+            n += 1;
+        }
+        if l2.0 != 0 && l2.1 != 0 && (l2.2 > 0 || l2.3) && self.l2_persist_supported(own) {
+            let win = l2.1.min(own.max_access_window);
+            let persist = l2.2.min(own.max_persisting_l2);
+            if l2.3 || persist > 0 {
+                let stream = l2_policy_win(l2.0, win, persist, l2.3);
+                attrs[n] = LaunchAttribute {
+                    id: CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                    pad: 0,
+                    value: LaunchAttrValue { stream },
+                };
+                n += 1;
+            }
+        }
+        self.launch_attrs(&call, &mut attrs[..n])
     }
 
     fn allow_shared(&self, kernel: Handle, shared: u32) -> Result<(), Error> {

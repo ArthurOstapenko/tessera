@@ -74,6 +74,8 @@ pub struct MockState {
     pub in_flight: Vec<(u64, usize)>,
     pub observed: Vec<Vec<u8>>,
     pub l2: Vec<(u64, usize, usize)>,
+    pub launch_l2: Vec<(u64, usize, usize, bool)>,
+    pub next_l2: (u64, usize, usize, bool),
     pub pins: usize,
     pub unpins: usize,
     pub peak_pins: usize,
@@ -228,6 +230,10 @@ impl Launch for TinyDevice {
         let mut s = self.state();
         assert!(s.modules.contains(&kernel.0.1), "launched unloaded module");
         s.launched.push((grid.0, grid.1, block.0, shared));
+        let l2 = std::mem::take(&mut s.next_l2);
+        if l2.0 != 0 || l2.1 != 0 || l2.2 != 0 || l2.3 {
+            s.launch_l2.push(l2);
+        }
         if s.lanes {
             let lane = s.lane;
             s.events.push(format!("launch:{lane}"));
@@ -554,6 +560,9 @@ impl Device for TinyDevice {
     ) -> Result<T, E> {
         self.state().l2.push(l2);
         f()
+    }
+    fn launch_l2(&self, l2: (u64, usize, usize, bool)) {
+        self.state().next_l2 = l2;
     }
     fn platform(&self) -> Platform {
         Platform::assumed(Limits::assumed())

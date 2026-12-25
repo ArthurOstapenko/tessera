@@ -252,7 +252,7 @@ pub(super) fn run_step<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         let subst = direct.write_subst(at);
         for (k, launch) in runner.base.launches(i)?.iter().enumerate() {
             bar(k > 0 && waves.reset(at))?;
-            runner.launch_with(i, launch, subst)?;
+            runner.launch_with(i, k, launch, subst)?;
         }
     }
     Ok((sp, fused_next, false))

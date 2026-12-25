@@ -11,7 +11,7 @@ use syn::{
 };
 
 /// Keys that take `= expr`.
-const VALUES: [&str; 29] = [
+const VALUES: [&str; 31] = [
     "name",
     "body",
     "entry",
@@ -41,6 +41,8 @@ const VALUES: [&str; 29] = [
     "row_plan",
     "slice_rows",
     "side_route",
+    "l2_window",
+    "l2_bytes",
 ];
 
 /// Keys that stand alone.
@@ -360,6 +362,14 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
         quote!(fn emits_at(&self, output: usize, form: &dyn #krate::form::Load) -> bool { #call })
     });
     let (row_plan, slice_rows) = row_slicing(&line, &krate)?;
+    let l2_window = line.expr("l2_window").map(|e| {
+        let call = applied(e, &[quote!(self), quote!(step), quote!(launch)]);
+        quote!(fn l2_window(&self, step: &#krate::Step, launch: usize) -> Option<(#krate::Slot, usize, #krate::L2Policy)> { #call })
+    });
+    let l2_bytes = line.expr("l2_bytes").map(|e| {
+        let call = applied(e, &[quote!(self), quote!(step)]);
+        quote!(fn l2_bytes(&self, step: &#krate::Step) -> usize { #call })
+    });
     Ok(quote! {
         #[allow(clippy::all, unused_variables)]
         impl #krate::Kernel for #ty {
@@ -393,6 +403,8 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
             #side_route
             #row_plan
             #slice_rows
+            #l2_window
+            #l2_bytes
         }
     })
 }

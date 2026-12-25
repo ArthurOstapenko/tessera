@@ -7,7 +7,7 @@ use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::Device;
 use tessera_lower::{
-    Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Plan, Shape, Slot, Source, Step,
+    Arg, ByBackend, Kernel, KernelRef, Knobs, L2Policy, Launch, Plan, Shape, Slot, Source, Step,
 };
 use tessera_mem::DType;
 use tessera_run::{
@@ -46,6 +46,8 @@ fn arm(ctx: &TinyDevice, fail_launch: usize, fail_finish: usize) {
     s.in_flight.clear();
     s.observed.clear();
     s.l2.clear();
+    s.launch_l2.clear();
+    s.next_l2 = (0, 0, 0, false);
 }
 
 fn finishes(ctx: &TinyDevice) -> usize {
@@ -238,7 +240,12 @@ fn l2_persist_knobs() {
     let mut on = Knobs::default();
     on.parse("cuda_l2_persist:mib=4").unwrap();
     assert_eq!(l2_persist_bytes_for(&on, "sm_121", 16), 4 * mib);
-    assert_eq!(l2_persist_bytes_for(&on, "sm_121", 17), 0);
+    assert_eq!(l2_persist_bytes_for(&on, "sm_121", 17), 4 * mib);
+    assert_eq!(l2_persist_bytes_for(&on, "sm_121", 32768), 4 * mib);
+
+    let mut wide = Knobs::default();
+    wide.parse("cuda_l2_persist:mib=80").unwrap();
+    assert_eq!(l2_persist_bytes_for(&wide, "sm_120", 1024), 80 * mib);
 
     let mut custom = Knobs::default();
     custom.parse("cuda_l2_persist:mib=8").unwrap();
@@ -273,8 +280,51 @@ fn l2_persist_knobs() {
     r.replan(&small).unwrap();
     assert_eq!(windows(&mut r), [(ptr, 64, 4 * mib)]);
 
+    r.knobs(&custom, "sm_121");
     r.replan(&batch(32)).unwrap();
     assert_eq!(windows(&mut r), [(0, 0, 0)]);
+
+    // Per-step L2 window drives context budget and per-launch policy.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SlabStep(usize);
+    impl Kernel for SlabStep {
+        fn name(&self) -> &'static str {
+            "slab"
+        }
+        fn source(&self) -> Source {
+            OneLaunch("slab").source()
+        }
+        fn launches(&self, step: &Step) -> Vec<Launch> {
+            let l = OneLaunch("slab").launches(step).pop().unwrap();
+            vec![l.clone(), l]
+        }
+        fn l2_bytes(&self, _: &Step) -> usize {
+            self.0
+        }
+        fn l2_window(&self, step: &Step, launch: usize) -> Option<(Slot, usize, L2Policy)> {
+            let pol = if launch == 1 {
+                L2Policy::Streaming
+            } else {
+                L2Policy::Persist
+            };
+            Some((step.write, self.0, pol))
+        }
+    }
+    let slab_slot = Slot::floats(0, 16);
+    let sp = make_plan(
+        vec![64],
+        vec![step_of(0, KernelRef::new(SlabStep(64)), vec![], slab_slot)],
+    );
+    let mut sr = Runner::<TinyDevice>::new(sp, &Settings::default()).unwrap();
+    sr.knobs(&empty, "sm_121");
+    arm(ctx, 0, 0);
+    sr.submit(0..1).unwrap();
+    assert_eq!(ctx.state().l2, [(0, 0, 64)]);
+    let sp_ptr = sr.address(slab_slot).unwrap();
+    assert_eq!(
+        ctx.state().launch_l2,
+        [(sp_ptr, 64, 64, false), (sp_ptr, 64, 0, true)]
+    );
 }
 
 #[test]

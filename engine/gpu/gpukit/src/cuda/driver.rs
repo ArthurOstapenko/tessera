@@ -39,6 +39,7 @@ pub(crate) const CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM: c_int = 141;
 pub(crate) const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 6;
 pub(crate) const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: c_int = 1;
 pub(crate) const CU_ACCESS_PROPERTY_NORMAL: c_int = 0;
+pub(crate) const CU_ACCESS_PROPERTY_STREAMING: c_int = 1;
 pub(crate) const CU_ACCESS_PROPERTY_PERSISTING: c_int = 2;
 pub(crate) const CU_STREAM_NON_BLOCKING: u32 = 1;
 pub(crate) const CU_STREAM_CAPTURE_STATUS_NONE: c_int = 0;
@@ -46,15 +47,25 @@ pub(crate) const CU_EVENT_DISABLE_TIMING: u32 = 2;
 pub(crate) const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2;
 pub(crate) const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 2;
 pub(crate) const CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: u32 = 1;
+pub(crate) const CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW: u32 = 1;
 pub(crate) const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
 pub(crate) const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
+/// `CUlaunchAttributeValue`, 64 bytes in the driver layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) union LaunchAttrValue {
+    pub raw: [u64; 8],
+    pub stream: StreamAttrValue,
+}
+
 /// `CUlaunchAttribute`: an id, then a 64-byte value.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct LaunchAttribute {
     pub id: u32,
     pub pad: u32,
-    pub value: [u64; 8],
+    pub value: LaunchAttrValue,
 }
 
 /// `CUlaunchConfig`, in the driver's layout.
@@ -476,6 +487,98 @@ impl crate::attic::Vmm for CudaVmm<'_> {
 }
 
 pub(crate) use crate::numa::host_vmm::*;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct L2Window {
+    pub(super) base_ptr: u64,
+    pub(super) window_bytes: usize,
+    pub(super) persist_bytes: usize,
+}
+
+impl L2Window {
+    pub(super) const fn new(base_ptr: u64, window_bytes: usize, persist_bytes: usize) -> Self {
+        Self {
+            base_ptr,
+            window_bytes,
+            persist_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct L2PersistState {
+    pub(super) limit_bytes: Option<usize>,
+    window: L2Window,
+    pub(super) lines_active: bool,
+}
+
+impl L2PersistState {
+    /// Returns `(set_limit, reset_lines)` needed before applying `want`.
+    pub(super) fn transition(&self, want: L2Window) -> (bool, bool) {
+        (
+            self.limit_bytes != Some(want.persist_bytes),
+            self.lines_active && want.persist_bytes == 0,
+        )
+    }
+
+    pub(super) fn unchanged(&self, want: L2Window) -> bool {
+        self.limit_bytes == Some(want.persist_bytes)
+            && self.window == want
+            && (want.persist_bytes != 0 || !self.lines_active)
+    }
+
+    pub(super) fn commit(&mut self, want: L2Window) {
+        self.limit_bytes = Some(want.persist_bytes);
+        self.window = want;
+        self.lines_active = want.persist_bytes > 0;
+    }
+}
+
+/// Builds a 64-byte access policy attribute value.
+pub(super) fn l2_policy_win(
+    base_ptr: u64,
+    window_bytes: usize,
+    persist_bytes: usize,
+    stream: bool,
+) -> StreamAttrValue {
+    let window = if base_ptr == 0 || window_bytes == 0 || (!stream && persist_bytes == 0) {
+        AccessPolicyWindow {
+            base_ptr: std::ptr::null_mut(),
+            num_bytes: 0,
+            hit_ratio: 0.0,
+            hit_prop: CU_ACCESS_PROPERTY_NORMAL,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        }
+    } else if stream {
+        AccessPolicyWindow {
+            base_ptr: base_ptr as *mut c_void,
+            num_bytes: window_bytes,
+            hit_ratio: 1.0,
+            hit_prop: CU_ACCESS_PROPERTY_STREAMING,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        }
+    } else {
+        let ratio = (persist_bytes as f64 / window_bytes as f64).clamp(0.0, 1.0) as f32;
+        AccessPolicyWindow {
+            base_ptr: base_ptr as *mut c_void,
+            num_bytes: window_bytes,
+            hit_ratio: ratio,
+            hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        }
+    };
+    StreamAttrValue {
+        window,
+        pad: [0; 4],
+    }
+}
+
+pub(super) fn l2_stream_attr(w: L2Window) -> StreamAttrValue {
+    l2_policy_win(w.base_ptr, w.window_bytes, w.persist_bytes, false)
+}
 
 /// Other processes on a CUDA device, from NVML.
 pub mod nvml {

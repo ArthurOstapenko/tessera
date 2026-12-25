@@ -362,6 +362,10 @@ impl<A: Api> Device for Context<A> {
         A::programmatic(on);
     }
 
+    fn launch_l2(&self, l2: (u64, usize, usize, bool)) {
+        A::launch_l2(l2);
+    }
+
     fn with_l2_persist<T, E: From<Error>>(
         &self,
         l2: (u64, usize, usize),

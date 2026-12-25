@@ -149,6 +149,9 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Lets this thread's launches overlap the one before.
     fn programmatic(&self, _on: bool) {}
 
+    /// Sets this thread's next launch L2 access window.
+    fn launch_l2(&self, _l2: (u64, usize, usize, bool)) {}
+
     /// Runs `f` with a persisting L2 window, when supported.
     fn with_l2_persist<T, E: From<Error>>(
         &self,

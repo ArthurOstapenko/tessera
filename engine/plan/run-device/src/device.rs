@@ -263,13 +263,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Passes each argument by position, then enqueues.
-    fn launch(&self, step: usize, launch: &Call) -> Result<(), Error> {
-        self.launch_with(step, launch, None)
+    fn launch(&self, step: usize, idx: usize, launch: &Call) -> Result<(), Error> {
+        self.launch_with(step, idx, launch, None)
     }
 
     fn launch_with(
         &self,
         step: usize,
+        idx: usize,
         launch: &Call,
         sub: Option<(Slot, u64)>,
     ) -> Result<(), Error> {
@@ -281,6 +282,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let fired = match self.resident[step] {
             true => {
                 self.ctx.programmatic(false);
+                self.ctx.launch_l2((0, 0, 0, false));
                 if self.override_launch(step).is_some_and(|o| !o.is_empty()) {
                     Err(Error::Grid(
                         "launch.toml overrides are unsupported on resident kernels".into(),
@@ -304,10 +306,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 impl<D: Device> Drop for Clear<'_, D> {
                     fn drop(&mut self) {
                         self.0.programmatic(false);
+                        self.0.launch_l2((0, 0, 0, false));
                     }
                 }
                 let _clear = Clear(self.ctx);
                 self.ctx.programmatic(overlap);
+                self.ctx.launch_l2(self.step_l2(step, idx));
                 self.fire(&self.kernels[step], shape, shared, &mut args)
             }
         };
@@ -418,7 +422,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.base.plan.batch_rows.unwrap_or_else(|| {
                 self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
             });
-        let l2 = self.resolve_l2_persist(rows);
+        let l2 = self.resolve_l2_persist(rows, &steps);
         if cross && !profiled && self.eager(rows, &steps) {
             return self.run_eager(l2, steps, timed, maintain, sums);
         }
@@ -780,13 +784,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         }
         let start = Instant::now();
         let launches = self.base.launches(step)?;
+        let l2 = self.resolve_l2_persist(0, &(step..step + 1));
         let res = self.waited(true, true, |r| {
-            for _ in 0..times {
-                for launch in &launches {
-                    r.launch(step, launch)?;
+            r.ctx.with_l2_persist(l2, || {
+                for _ in 0..times {
+                    for (idx, launch) in launches.iter().enumerate() {
+                        r.launch(step, idx, launch)?;
+                    }
                 }
-            }
-            Ok(())
+                Ok(())
+            })
         });
         let clocked = self.settle_run(true, res)?;
         self.note_pager_sync(true);

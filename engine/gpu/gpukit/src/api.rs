@@ -142,6 +142,8 @@ pub trait Api: Sync + Sized + 'static {
     fn active_lane() -> &'static LocalKey<Cell<u8>>;
     /// Lets this thread's launches overlap the one before.
     fn programmatic(_on: bool) {}
+    /// Sets this thread's next launch L2 window.
+    fn launch_l2(_l2: (u64, usize, usize, bool)) {}
     /// Runs after the modules unload.
     fn close(&self, _own: &Self::Own) {}
     /// Turns a failed return code into an error naming `what`.
@@ -839,6 +841,7 @@ struct ClearPdl<A: Api>(std::marker::PhantomData<A>);
 impl<A: Api> Drop for ClearPdl<A> {
     fn drop(&mut self) {
         A::programmatic(false);
+        A::launch_l2((0, 0, 0, false));
     }
 }
 
@@ -879,6 +882,7 @@ impl<A: Api> Launch for Context<A> {
         args: &mut KernelArgs,
     ) -> Result<Box<dyn launch::Apart>, Error> {
         A::programmatic(false);
+        A::launch_l2((0, 0, 0, false));
         self.locked(|api| {
             self.drain_if_retired(api);
             let stream = shared::Stream::new(api, api.stream()?);
