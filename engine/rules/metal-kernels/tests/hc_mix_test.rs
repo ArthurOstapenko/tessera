@@ -7,8 +7,8 @@ use tessera_metal_kernels as _;
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Limits, Pins, Platform, Source, lower};
+use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{NormGate, norm_gate};
@@ -47,7 +47,7 @@ fn fill(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
 /// The up-mix over `Rows`, or over `Rows` by `pairs`.
 fn up_mix_graph(hidden: u64, k: u64, pairs: Option<u64>) -> Graph {
     let m = Model::new(vec![
-        Dim::bounded(Rows, 16),
+        Dim::bounded(Rows, 1024),
         Dim::fixed(HC, 4),
         Dim::fixed(Hidden, hidden),
         Dim::fixed(RANK, k),
@@ -78,7 +78,7 @@ fn up_mix_graph(hidden: u64, k: u64, pairs: Option<u64>) -> Graph {
 
 fn down_inj_graph(hidden: u64, rank: u64, inj_first: bool) -> Graph {
     let m = Model::new(vec![
-        Dim::bounded(Rows, 16),
+        Dim::bounded(Rows, 1024),
         Dim::fixed(HC, 4),
         Dim::fixed(Hidden, hidden),
         Dim::fixed(RANK, rank),
@@ -137,74 +137,157 @@ fn bf16_rt(t: &Tensor) -> Tensor {
     Tensor::f32(t.shape.clone(), BF16_FORM.roundtrip(t.floats().unwrap()))
 }
 
+fn check_up(
+    ctx: (&Settings, &Device, &'static dyn tessera_lower::form::Load),
+    (rows, hidden, k, pairs): (usize, usize, usize, Option<u64>),
+    want_entries: &[&str],
+    tol: f32,
+    rng: &mut Noise,
+) {
+    let (settings, dev, form) = ctx;
+    let g = up_mix_graph(hidden as u64, k as u64, pairs);
+    let shaped = |w: usize| [vec![rows], vec![2; pairs.iter().len()], vec![w]].concat();
+    let plan = lower(&g, 0, &[(Rows, rows as u64)], dev).unwrap();
+    assert_eq!(plan_entries(&plan), want_entries, "{rows}x{hidden}x{k}");
+    let w_raw = fill(vec![4 * hidden, k], rng);
+    let w_rt = Tensor::f32(w_raw.shape.clone(), form.roundtrip(w_raw.floats().unwrap()));
+    let (down, hn) = (fill(shaped(k), rng), fill(shaped(4 * hidden), rng));
+    let want = run(
+        &g,
+        std::slice::from_ref(&w_rt),
+        0,
+        &[down.clone(), hn.clone()],
+    )
+    .unwrap();
+    let mut runner = open(plan, settings).unwrap();
+    runner.load(0, w_rt.view()).unwrap();
+    let got = runner.run(&[down.view(), hn.view()]).unwrap().remove(0);
+    let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+    assert!(off < tol, "{rows}x{hidden}x{k}: off {off:e}");
+}
+
+fn check_di(
+    ctx: (&Settings, &Device, &'static dyn tessera_lower::form::Load),
+    (rows, hidden, rank, inj_first): (usize, usize, usize, bool),
+    want_entry: &str,
+    tol: f32,
+    rng: &mut Noise,
+) {
+    let (settings, dev, dn_form) = ctx;
+    let g = down_inj_graph(hidden as u64, rank as u64, inj_first);
+    let plan = lower(&g, 0, &[(Rows, rows as u64)], dev).unwrap();
+    assert_eq!(plan_entries(&plan), [want_entry], "{rows}x{hidden}x{rank}");
+    let wd = fill(vec![rank, 4 * hidden], rng);
+    let ws = [
+        Tensor::f32(wd.shape.clone(), dn_form.roundtrip(wd.floats().unwrap())),
+        bf16_rt(&fill(vec![4, 4 * hidden], rng)),
+    ];
+    let hn = fill(vec![rows, 4 * hidden], rng);
+    let want = run(&g, &ws, 0, std::slice::from_ref(&hn)).unwrap();
+    let mut runner = open(plan, settings).unwrap();
+    runner.load(0, ws[0].view()).unwrap();
+    runner.load(1, ws[1].view()).unwrap();
+    for (i, (g_t, w_t)) in runner
+        .run(&[hn.view()])
+        .unwrap()
+        .iter()
+        .zip(&want)
+        .enumerate()
+    {
+        let off = max_abs_diff(g_t.floats().unwrap(), w_t.floats().unwrap());
+        assert!(off < tol, "out[{i}] {rows}x{hidden}x{rank}: off {off:e}");
+    }
+}
+
 #[test]
 fn hc_mix_parity() {
-    let Some(settings) = runs()
+    let q8 = named("q8_0").unwrap();
+    let g14 = Platform::preset("metal", "applegpu_g14").unwrap_or(Platform {
+        backend: "metal".into(),
+        arch: "applegpu_g14".into(),
+        ..Platform::assumed(Limits::assumed())
+    });
+    let dev_m2 = Device::guess(&host())
+        .on(g14)
+        .pinned(Pins::all(q8))
+        .with_compute(Compute::Bf16)
+        .favoring("metal_hc_up_mix");
+    assert_eq!(
+        plan_entries(&lower(&up_mix_graph(2048, 256, None), 0, &[(Rows, 64)], &dev_m2).unwrap()),
+        ["mhcm_up_q8_m4"]
+    );
+    let Some(s) = runs()
         .into_iter()
         .find(|s| Device::guess(s).platform.backend == "metal")
     else {
         return;
     };
-    let dev = Device::guess(&settings)
+    let dev = Device::guess(&s)
         .pinned(Pins::all(BF16_FORM))
         .favoring("metal_hc_up_mix");
     let mut rng = Noise(0x1122_3344);
-    for &(rows, hidden, k, pairs, want_entry) in &[
-        (1usize, 2048usize, 256usize, None, "mhcm_up_mix_m1"),
+    for &(r, h, k, p, w) in &[
+        (1, 2048, 256, None, "mhcm_up_mix_m1"),
         (2, 2048, 256, None, "mhcm_up_mix_m2"),
         (4, 2048, 256, None, "mhcm_up_mix_m4"),
         (3, 130, 64, None, "mhcm_up_mix_gen"),
         (6, 256, 320, None, "mhcm_up_mix_gen"),
         (2, 256, 64, Some(2), "mhcm_up_mix_m4"),
     ] {
-        let g = up_mix_graph(hidden as u64, k as u64, pairs);
-        let shaped = |w: usize| [vec![rows], vec![2; pairs.iter().len()], vec![w]].concat();
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        assert_eq!(plan_entries(&plan), [want_entry], "{rows}x{hidden}x{k}");
-        let w_rt = bf16_rt(&fill(vec![4 * hidden, k], &mut rng));
-        let down = fill(shaped(k), &mut rng);
-        let hn = fill(shaped(4 * hidden), &mut rng);
-        let want = run(
-            &g,
-            std::slice::from_ref(&w_rt),
-            0,
-            &[down.clone(), hn.clone()],
-        )
-        .unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, w_rt.view()).unwrap();
-        let got = runner.run(&[down.view(), hn.view()]).unwrap().remove(0);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 5e-4, "{rows}x{hidden}x{k}: off {off:e}");
+        check_up((&s, &dev, BF16_FORM), (r, h, k, p), &[w], 5e-4, &mut rng);
+    }
+    let dev_q8 = Device::guess(&s)
+        .pinned(Pins::all(q8))
+        .favoring("metal_hc_up_mix");
+    for &(r, h, k, w) in &[
+        (1, 2048, 256, "mhcm_up_q8_m1"),
+        (16, 2048, 256, "mhcm_up_q8_m4"),
+        (17, 130, 64, "mhcm_up_q8_gen"),
+        (6, 256, 320, "mhcm_up_q8_gen"),
+    ] {
+        check_up((&s, &dev_q8, q8), (r, h, k, None), &[w], 5e-4, &mut rng);
+    }
+    if Device::guess(&s).platform.arch.starts_with("applegpu_g17") {
+        let dn = dev_q8.clone().with_compute(Compute::Bf16);
+        let db = dev.clone().with_compute(Compute::Bf16);
+        let e16 = &["mhcm_deq_q8_bf16", "mhcm_up_nax_16x64"];
+        let e64 = &["mhcm_cast_bf16", "mhcm_deq_q8_bf16", "mhcm_up_nax_64x64"];
+        for &(r, h, k) in &[
+            (24, 2048, 256),
+            (33, 130, 64),
+            (64, 2048, 256),
+            (512, 2048, 256),
+        ] {
+            check_up((&s, &dn, q8), (r, h, k, None), e16, 2e-2, &mut rng);
+        }
+        check_up(
+            (&s, &db, BF16_FORM),
+            (24, 2048, 256, None),
+            &["mhcm_up_nax_16x64"],
+            2e-2,
+            &mut rng,
+        );
+        check_up((&s, &dn, q8), (640, 2048, 256, None), e64, 2e-2, &mut rng);
     }
     let mut rng = Noise(0x5566_7788);
-    for &(rows, hidden, rank, inj_first, want_entry) in &[
-        (1usize, 2048usize, 256usize, true, "mhcm_down_inj_m1"),
+    for &(r, h, k, inf, w) in &[
+        (1, 2048, 256, true, "mhcm_down_inj_m1"),
         (1, 2048, 256, false, "mhcm_down_inj_m1"),
         (4, 2048, 256, true, "mhcm_down_inj_m4"),
         (3, 128, 32, false, "mhcm_down_inj_gen"),
+        (17, 128, 33, true, "mhcm_down_inj_2c4"),
     ] {
-        let g = down_inj_graph(hidden as u64, rank as u64, inj_first);
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        assert_eq!(
-            plan_entries(&plan),
-            [want_entry],
-            "{rows}x{hidden}x{rank} if={inj_first}"
-        );
-        let ws = [
-            bf16_rt(&fill(vec![rank, 4 * hidden], &mut rng)),
-            bf16_rt(&fill(vec![4, 4 * hidden], &mut rng)),
-        ];
-        let hn = fill(vec![rows, 4 * hidden], &mut rng);
-        let want = run(&g, &ws, 0, std::slice::from_ref(&hn)).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, ws[0].view()).unwrap();
-        runner.load(1, ws[1].view()).unwrap();
-        let got = runner.run(&[hn.view()]).unwrap();
-        for (i, (g_t, w_t)) in got.iter().zip(&want).enumerate() {
-            let off = max_abs_diff(g_t.floats().unwrap(), w_t.floats().unwrap());
-            assert!(off < 5e-4, "out[{i}] {rows}x{hidden}x{rank}: off {off:e}");
-        }
+        check_di((&s, &dev, BF16_FORM), (r, h, k, inf), w, 5e-4, &mut rng);
+    }
+    let dev_di = Device::guess(&s).pinned(Pins::all(BF16_FORM).pin("down", q8));
+    for &(r, w) in &[
+        (1, "mhcm_down_inj_m1"),
+        (13, "mhcm_down_inj_gen"),
+        (16, "mhcm_down_inj_2c4"),
+        (24, "mhcm_down_inj_2c4"),
+        (32, "mhcm_down_inj_2c4"),
+    ] {
+        check_di((&s, &dev_di, q8), (r, 2048, 256, true), w, 1e-3, &mut rng);
     }
 }
 
@@ -608,15 +691,11 @@ fn gate_norm_parity() {
         let form = if bf16 { BF16_FORM } else { F32_FORM };
         let dev = Device::guess(&settings).pinned(Pins::all(form));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        let entries: Vec<_> = plan
-            .steps
-            .iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
-            })
-            .collect();
-        assert_eq!(entries, [want_entry], "{rows}x{groups}x{width} d={has_d}");
+        assert_eq!(
+            plan_entries(&plan),
+            [want_entry],
+            "{rows}x{groups}x{width} d={has_d}"
+        );
         let d_raw = fill_scaled(vec![heads], &mut rng, 0.5);
         let d_w = Tensor::f32(d_raw.shape.clone(), form.roundtrip(d_raw.floats().unwrap()));
         let n_raw = fill_scaled(vec![total], &mut rng, 0.5);
@@ -666,15 +745,11 @@ fn norm_gate_parity() {
         let form = if bf16_w { BF16_FORM } else { F32_FORM };
         let dev = Device::guess(&settings).pinned(Pins::all(form));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        let entries: Vec<_> = plan
-            .steps
-            .iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
-            })
-            .collect();
-        assert_eq!(entries, [want_entry], "{rows}x{width} silu={silu}");
+        assert_eq!(
+            plan_entries(&plan),
+            [want_entry],
+            "{rows}x{width} silu={silu}"
+        );
         let w_raw = fill_scaled(vec![width], &mut rng, 0.5);
         let w = Tensor::f32(w_raw.shape.clone(), form.roundtrip(w_raw.floats().unwrap()));
         let x = fill_scaled(vec![rows, 1, width], &mut rng, 0.5);
@@ -772,16 +847,8 @@ fn norm_post_metal_parity() {
         let dev = Device::guess(settings).pinned(Pins::all(form));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        let entries: Vec<_> = plan
-            .steps
-            .iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
-            })
-            .collect();
         assert_eq!(names, [want_name], "{rows}x{width}");
-        assert_eq!(entries, [want_entry], "{rows}x{width}");
+        assert_eq!(plan_entries(&plan), [want_entry], "{rows}x{width}");
         let w_raw = fill_scaled(vec![width], &mut rng, 0.5);
         let w = Tensor::f32(w_raw.shape.clone(), form.roundtrip(w_raw.floats().unwrap()));
         let s = Tensor::f32(vec![], form.roundtrip(&[0.75]));
