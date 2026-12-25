@@ -11,7 +11,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Device, Pins, Settings, lower};
+use tessera_lower::{Device, Pins, Plan, Settings, lower};
 use tessera_run::Run;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, fill, max_abs_diff};
@@ -38,7 +38,7 @@ fn cfg(budget: u32) -> Qsa {
 fn graph(cached: bool, budget: u32) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Seqs, 2),
-        Dim::bounded(Context, 1024),
+        Dim::bounded(Context, 4096),
         Dim::bounded(Rows, 1024),
         Dim::fixed(Heads, 4),
         Dim::fixed(KvHeads, 2),
@@ -109,6 +109,12 @@ fn qsa_metal_selects() {
     }
 }
 
+fn score_entry(plan: &Plan) -> String {
+    let mut steps = plan.steps.iter();
+    let s = steps.find(|s| s.kernel.name() == "qsa_metal_score");
+    s.unwrap().kernel.source().entry().to_owned()
+}
+
 /// One runner per device, kept rows carried across chunks.
 struct Lane {
     device: Device,
@@ -145,12 +151,17 @@ fn qsa_metal_matches() {
             &[(0, 49, 4), (1, 34, 3)],
         ],
     );
+    // The context ends inside a tile of blocks.
+    check(&settings, 16, 90, &[&[(0, 0, 90), (1, 0, 33)]]);
     check(
         &settings,
         600,
         1024,
         &[&[(0, 0, 700), (1, 0, 300)], &[(0, 700, 2), (1, 300, 311)]],
     );
+    // More blocks than selection stores, so it cuts first.
+    let long = [(0, 0, 1024), (0, 1024, 1024), (0, 2048, 1000)].map(|s| [s]);
+    check(&settings, 16, 4096, &long.each_ref().map(|s| &s[..]));
 }
 
 /// Picked ids against the generic path and the interpreter.
@@ -165,8 +176,14 @@ fn check(settings: &Settings, budget: u32, ctx: u64, chunks: &[&[(u32, u32, u32)
                 let pins = kept_form.map_or_else(Pins::default, |f| Pins::default().kept(f));
                 let mut device = Device::guess(settings).pinned(pins);
                 device.kept = layout;
+                // Pages of 16 rows are too short for tensor tiles.
+                let whole = layout.page() != Some(16);
+                let tensor =
+                    device.platform.limits.tensor_ops && cached && kept_form.is_some() && whole;
+                let mut tiled = device.clone();
+                tiled.platform.limits.tensor_ops = false;
                 let generic = device.clone().without("qsa_metal_score");
-                let mut lanes = [device, generic].map(|device| Lane {
+                let mut lanes = [device, tiled, generic].map(|device| Lane {
                     device,
                     runner: None,
                 });
@@ -178,21 +195,25 @@ fn check(settings: &Settings, budget: u32, ctx: u64, chunks: &[&[(u32, u32, u32)
                     let (slots, positions) = rows(segs);
                     let n = slots.len();
                     let row_sizes = [(Seqs, 2), (Rows, n as u64), (Context, ctx)];
-                    let plan = lower(&g, 0, &row_sizes, &lanes[0].device).unwrap();
-                    assert!(
-                        kernels(&plan).contains(&"qsa_metal_score"),
-                        "{}",
-                        layout.name()
-                    );
+                    let plain = if n > 8 { "qs_score_t" } else { "qs_score_w" };
+                    let mine = if tensor { "qs_score_m" } else { plain };
+                    for (lane, want) in lanes.iter().zip([mine, plain]) {
+                        let plan = lower(&g, 0, &row_sizes, &lane.device).unwrap();
+                        assert_eq!(score_entry(&plan), want, "{}", layout.name());
+                    }
                     let mut feeds: Vec<Tensor> = g.entries[0].inputs[..5]
                         .iter()
                         .map(|p| fill(&g, &p.ty, &row_sizes, &mut rng).unwrap())
                         .collect();
+                    // A zero query ties all blocks.
+                    let mut qi = feeds[0].floats().unwrap().to_vec();
+                    qi.chunks_mut(4 * 32).step_by(5).for_each(|q| q.fill(0.0));
+                    feeds[0] = Tensor::f32(vec![n, 4, 32], qi);
                     feeds.push(Tensor::u32(vec![n], slots));
                     feeds.push(Tensor::u32(vec![n], positions));
                     let want =
                         run_kept(&g, std::slice::from_ref(&w), &mut store, 0, &feeds).unwrap();
-                    let [mine, base] = lanes
+                    let [mine, tiled, base] = lanes
                         .each_mut()
                         .map(|l| l.run(&g, settings, &row_sizes, &w, &feeds));
                     let form = kept_form.map_or("f32", |f| f.name());
@@ -202,6 +223,7 @@ fn check(settings: &Settings, budget: u32, ctx: u64, chunks: &[&[(u32, u32, u32)
                     );
                     let ids = mine[1].indices().unwrap();
                     assert_eq!(ids, base[1].indices().unwrap(), "{tag}: ids vs generic");
+                    assert_eq!(ids, tiled[1].indices().unwrap(), "{tag}: ids vs tiles");
                     if kept_form.is_none() {
                         assert_eq!(ids, want[1].indices().unwrap(), "{tag}: ids vs interp");
                     }
@@ -228,11 +250,6 @@ fn qsa_plan_rows_scope() {
         let mut dev = base.clone();
         dev.knobs.parse(spec).unwrap();
         let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 16), (Context, 128)], &dev).unwrap();
-        let s = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "qsa_metal_score")
-            .unwrap();
-        assert_eq!(s.kernel.source().entry(), want, "{spec}");
+        assert_eq!(score_entry(&plan), want, "{spec}");
     }
 }

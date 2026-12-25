@@ -1,6 +1,5 @@
 // QSA block scores in generic order, then stable top-k.
-#include <metal_stdlib>
-using namespace metal;
+
 // Sums keep the printed order, as in generated kernels.
 #pragma clang fp reassociate(off)
 
@@ -8,11 +7,8 @@ constant uint QS_THREADS = 256u;
 constant uint QS_SKIP = 0xFFFFFFFFu;
 
 struct QsCtx {
-    device const uchar *q_buf;
-    device const uchar *bk_buf;
-    device const uint *slots;
-    device const uint *positions;
-    device const uint *page_table;
+    device const uchar *q_buf, *bk_buf;
+    device const uint *slots, *positions, *page_table;
     device float *scores;
     uint rows, queries, blocks, heads, dim, compress, block_topk;
     uint kept_param, page_shift, page_mask, flags;
@@ -22,12 +18,21 @@ struct QsRow {
     uint slot, complete;
 };
 
+// A row's slot and visible blocks, none when unscored.
 static inline QsRow qs_row(thread const QsCtx &c, uint row) {
-    uint ragged = (c.flags >> 4u) & 1u;
-    uint slot = (ragged != 0u) ? c.slots[row] : (row / c.queries);
-    uint pos = (ragged != 0u) ? c.positions[row] : (row % c.queries);
-    QsRow r = {slot, min((pos + 1u) / c.compress, c.blocks)};
-    return r;
+    if (row >= c.rows) return QsRow{QS_SKIP, 0u};
+    bool ragged = ((c.flags >> 4u) & 1u) != 0u;
+    uint slot = ragged ? c.slots[row] : (row / c.queries), pos = ragged ? c.positions[row] : (row % c.queries);
+    uint complete = min((pos + 1u) / c.compress, c.blocks);
+    return QsRow{slot, complete > c.block_topk ? complete : 0u};
+}
+
+// Finds row `i`'s slot and most blocks. Lanes hold rows.
+static inline QsRow qs_next_slot(QsRow row, uint i, uint lane, thread uint &held, thread uint &done) {
+    uint slot = simd_shuffle(row.slot, i);
+    held = row.slot == slot ? row.complete : 0u;
+    done |= simd_or(uint(row.slot == slot) << lane);
+    return QsRow{slot, simd_max(held)};
 }
 
 static inline float qs_load(device const uchar *base, ulong idx, uint bf16) {
@@ -39,17 +44,8 @@ static inline float qs_load(device const uchar *base, ulong idx, uint bf16) {
 
 // First key element of block `b`: scratch or kept rows.
 static inline ulong qs_block_base(thread const QsCtx &c, uint slot, uint b) {
-    uint cached = (c.flags >> 5u) & 1u;
-    if (cached == 0u) {
-        return (ulong(slot) * c.blocks + b) * c.dim;
-    }
-    uint pos = b * c.compress;
-    uint mode = c.flags & 3u;
-    uint row = slot * c.kept_param + ((mode == 2u) ? (pos % c.kept_param) : pos);
-    if (mode == 1u) {
-        uint page = c.page_table[slot * c.kept_param + (pos >> c.page_shift)];
-        row = (page << c.page_shift) | (pos & c.page_mask);
-    }
+    if (((c.flags >> 5u) & 1u) == 0u) return (ulong(slot) * c.blocks + b) * c.dim;
+    uint row = kv_kept_row(slot, b * c.compress, c.flags & 3u, c.kept_param, c.page_shift, c.page_mask, c.page_table);
     return ulong(row) * (c.dim / c.compress);
 }
 
@@ -101,335 +97,110 @@ struct QsTileSmem {
     float q[32][4][17];
     float k[64][17];
     ulong base[64];
-    uint slot[32];
-    uint comp[32];
-    uint lead;
 };
 
 // 32 rows by 64 blocks share their slot's block keys.
-static inline void qs_score_tile(
-    thread const QsCtx &c, uint3 tg, uint tid, threadgroup QsTileSmem &sm) {
-    uint r0 = tg.y * 32u;
-    uint b0 = tg.x * 64u;
+static inline void qs_score_tile(thread const QsCtx &c, uint3 tg, uint tid, threadgroup QsTileSmem &sm) {
+    uint r0 = tg.y * 32u, b0 = tg.x * 64u, ty = tid >> 3u, tx = tid & 7u, done = 0u, held;
     if (r0 >= c.rows) return;
-    uint nr = min(32u, c.rows - r0);
-    uint q_bf16 = (c.flags >> 2u) & 1u;
-    uint b_bf16 = (c.flags >> 3u) & 1u;
-    if (tid < 32u) {
-        QsRow r = (tid < nr) ? qs_row(c, r0 + tid) : QsRow{0xFFFFFFFFu, 0u};
-        sm.slot[tid] = r.slot;
-        sm.comp[tid] = r.complete;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint ty = tid >> 3u;
-    uint tx = tid & 7u;
-    uint my_slot = sm.slot[ty];
-    uint my_comp = sm.comp[ty];
-    bool mine = (ty < nr) && (my_comp > c.block_topk) && (b0 < my_comp);
+    uint q_bf16 = (c.flags >> 2u) & 1u, b_bf16 = (c.flags >> 3u) & 1u;
+    QsRow row = qs_row(c, r0 + (tid & 31u));
     // Each pass serves one slot: the first open row's.
-    uint done = 0u;
-    while (true) {
-        if (tid == 0u) {
-            uint lead = 0xFFFFFFFFu;
-            for (uint i = 0u; i < nr; i++) {
-                bool open = ((done >> i) & 1u) == 0u;
-                if (open && sm.comp[i] > c.block_topk && b0 < sm.comp[i]) {
-                    lead = i;
-                    break;
-                }
-            }
-            sm.lead = lead;
-        }
+    for (uint i = 0u; i < 32u; i = ctz(~done)) {
+        QsRow cur = qs_next_slot(row, i, tid & 31u, held, done);
+        if (cur.complete <= b0) continue;
+        uint seen = simd_shuffle(held, ty), most = cur.complete;
+        bool active = b0 < seen;
+        if (tid < 64u) sm.base[tid] = (b0 + tid < most) ? qs_block_base(c, cur.slot, b0 + tid) : 0ul;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint lead = sm.lead;
-        if (lead == 0xFFFFFFFFu) return;
-        uint cur = sm.slot[lead];
-        uint cur_max = 0u;
-        for (uint i = 0u; i < nr; i++) {
-            if (sm.slot[i] == cur) {
-                done |= 1u << i;
-                cur_max = max(cur_max, sm.comp[i]);
-            }
-        }
-        bool active = mine && (my_slot == cur);
-        if (tid < 64u) {
-            sm.base[tid] = (b0 + tid < cur_max) ? qs_block_base(c, cur, b0 + tid) : 0ul;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float tot[8] = {};
         for (uint h0 = 0u; h0 < c.heads; h0 += 4u) {
-            float acc[4][8];
-            for (uint hi = 0u; hi < 4u; hi++) {
-                for (uint bi = 0u; bi < 8u; bi++) acc[hi][bi] = 0.0f;
-            }
+            float4 acc[8] = {};
             for (uint d0 = 0u; d0 < c.dim; d0 += 16u) {
-                for (uint p = 0u; p < 8u; p++) {
-                    uint idx = p * QS_THREADS + tid;
-                    uint ri = idx >> 6u;
-                    uint hi = (idx >> 4u) & 3u;
-                    uint di = idx & 15u;
-                    float v = 0.0f;
-                    if (ri < nr && h0 + hi < c.heads && d0 + di < c.dim) {
-                        ulong qo = (ulong(r0 + ri) * c.heads + h0 + hi) * c.dim + d0 + di;
-                        v = qs_load(c.q_buf, qo, q_bf16);
-                    }
-                    sm.q[ri][hi][di] = v;
+                for (uint idx = tid; idx < 2048u; idx += QS_THREADS) {
+                    uint ri = idx >> 6u, hi = (idx >> 4u) & 3u, di = idx & 15u;
+                    bool ok = r0 + ri < c.rows && h0 + hi < c.heads && d0 + di < c.dim;
+                    ulong at = (ulong(r0 + ri) * c.heads + h0 + hi) * c.dim + d0 + di;
+                    sm.q[ri][hi][di] = ok ? qs_load(c.q_buf, at, q_bf16) : 0.0f;
                 }
-                for (uint p = 0u; p < 4u; p++) {
-                    uint idx = p * QS_THREADS + tid;
-                    uint kb = idx >> 4u;
-                    uint kd = idx & 15u;
-                    float v = 0.0f;
-                    if (b0 + kb < cur_max && d0 + kd < c.dim) {
-                        v = qs_load(c.bk_buf, sm.base[kb] + d0 + kd, b_bf16);
-                    }
-                    sm.k[kb][kd] = v;
+                for (uint idx = tid; idx < 1024u; idx += QS_THREADS) {
+                    uint kb = idx >> 4u, kd = idx & 15u;
+                    bool ok = b0 + kb < most && d0 + kd < c.dim;
+                    sm.k[kb][kd] = ok ? qs_load(c.bk_buf, sm.base[kb] + d0 + kd, b_bf16) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (active) {
-                    for (uint kk = 0u; kk < 16u; kk++) {
-                        float q0 = sm.q[ty][0][kk];
-                        float q1 = sm.q[ty][1][kk];
-                        float q2 = sm.q[ty][2][kk];
-                        float q3 = sm.q[ty][3][kk];
-                        for (uint bi = 0u; bi < 8u; bi++) {
-                            float kv = sm.k[bi * 8u + tx][kk];
-                            acc[0][bi] += q0 * kv;
-                            acc[1][bi] += q1 * kv;
-                            acc[2][bi] += q2 * kv;
-                            acc[3][bi] += q3 * kv;
-                        }
-                    }
+                for (uint kk = 0u; kk < 16u && active; kk++) {
+                    float4 qv = float4(sm.q[ty][0][kk], sm.q[ty][1][kk], sm.q[ty][2][kk], sm.q[ty][3][kk]);
+                    for (uint bi = 0u; bi < 8u; bi++) acc[bi] += qv * sm.k[bi * 8u + tx][kk];
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (active) {
-                for (uint bi = 0u; bi < 8u; bi++) {
-                    float t = tot[bi];
-                    if (acc[0][bi] > 0.0f) t += acc[0][bi];
-                    if (acc[1][bi] > 0.0f) t += acc[1][bi];
-                    if (acc[2][bi] > 0.0f) t += acc[2][bi];
-                    if (acc[3][bi] > 0.0f) t += acc[3][bi];
-                    tot[bi] = t;
-                }
-            }
-        }
-        if (active) {
-            device float *dst = c.scores + ulong(r0 + ty) * c.blocks;
             for (uint bi = 0u; bi < 8u; bi++) {
-                uint b = b0 + bi * 8u + tx;
-                if (b < my_comp) dst[b] = tot[bi];
+                for (uint hi = 0u; hi < 4u; hi++) tot[bi] += (acc[bi][hi] > 0.0f) ? acc[bi][hi] : 0.0f;
             }
+        }
+        device float *dst = c.scores + ulong(r0 + ty) * c.blocks + b0 + tx;
+        for (uint bi = 0u; bi < 8u && active; bi++) {
+            if (b0 + bi * 8u + tx < seen) dst[bi * 8u] = tot[bi];
         }
     }
 }
 
-// Order-preserving key of a score: 0 marks NaN and -inf.
-static inline uint qs_order(float v) {
-    uint b = as_type<uint>(v);
-    uint mag = b & 0x7FFFFFFFu;
-    bool valid = (mag <= 0x7F800000u) && (b != 0xFF800000u);
-    uint ord = (mag == 0u) ? 0x80000000u : (((b & 0x80000000u) != 0u) ? ~b : (b ^ 0x80000000u));
-    return valid ? ord : 0u;
-}
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
-static inline bool qs_better(uint k0, uint i0, uint k1, uint i1) {
-    return (k0 > k1) || ((k0 == k1) && (i0 < i1));
-}
-
-template <uint CAP>
-struct QsSelectSmem {
-    atomic_uint hist[256];
-    uint scan[32];
-    uint keys[CAP];
-    uint idxs[CAP];
-    uint prefix;
-    uint rem;
-    uint total;
-};
-
-// Appends hits above, or equal to, `thr` in index order.
-template <uint CAP, bool EQ>
-static inline uint qs_gather(
-    device const float *sc,
-    uint complete,
-    uint thr,
-    uint block_topk,
-    uint cnt,
-    uint tid,
-    uint warp,
-    uint warps,
-    threadgroup QsSelectSmem<CAP> &sm) {
-    for (ulong g0 = 0ul; g0 < complete && (!EQ || cnt < block_topk); g0 += QS_THREADS) {
-        uint g = uint(g0) + tid;
-        uint k = (g < complete) ? qs_order(sc[g]) : 0u;
-        bool hit = EQ ? (k != 0u && k == thr) : (k > thr);
-        uint off = simd_prefix_exclusive_sum(hit ? 1u : 0u);
-        uint wsum = simd_sum(hit ? 1u : 0u);
-        if (simd_is_first()) sm.scan[warp] = wsum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint base = 0u;
-        uint tile = 0u;
-        for (uint w = 0u; w < warps; w++) {
-            base += (w < warp) ? sm.scan[w] : 0u;
-            tile += sm.scan[w];
-        }
-        if (hit && cnt + base + off < block_topk) {
-            sm.keys[cnt + base + off] = k;
-            sm.idxs[cnt + base + off] = g;
-        }
-        cnt += tile;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    return cnt;
-}
-
-// Per row: radix select, then a bitonic sort.
-template <uint CAP>
-static inline void qs_select_body(
-    device const float *scores,
-    device const uint *slots,
-    device const uint *positions,
-    device uint *out,
-    uint rows,
-    uint queries,
-    uint blocks,
-    uint picks,
-    uint block_topk,
-    uint compress,
-    uint ragged,
-    uint row,
-    uint tid,
-    uint warp,
-    uint warps,
-    threadgroup QsSelectSmem<CAP> &sm) {
-    if (row >= rows) return;
-    uint pos = (ragged != 0u) ? positions[row] : (row % queries);
-    uint complete = min((pos + 1u) / compress, blocks);
-    device uint *dst = out + ulong(row) * picks;
-    if (complete <= block_topk) {
-        for (uint i = tid; i < picks; i += QS_THREADS) {
-            dst[i] = (i <= pos) ? i : QS_SKIP;
-        }
-        return;
-    }
-    device const float *sc = scores + ulong(row) * blocks;
-    if (tid == 0u) {
-        sm.prefix = 0u;
-        sm.rem = block_topk;
-        sm.total = 0u;
-    }
-    for (uint pass = 0u; pass < 4u; pass++) {
-        uint shift = 24u - pass * 8u;
-        uint mask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
-        atomic_store_explicit(&sm.hist[tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint pref = sm.prefix;
-        for (ulong g = tid; g < complete; g += QS_THREADS) {
-            uint k = qs_order(sc[g]);
-            if (k != 0u && (k & mask) == pref) {
-                atomic_fetch_add_explicit(&sm.hist[(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+// A SIMD group multiplies 8 four-head rows by 16 blocks.
+static inline void qs_score_tensor(thread const QsCtx &c, uint3 tg, uint lane, threadgroup float (&s)[32][16]) {
+    using namespace mpp::tensor_ops;
+    using Dyn = dextents<int32_t, 2>;
+    using Tile = extents<int32_t, 16, 32>;
+    uint parts = (c.flags >> 8u) & 255u, span = c.flags >> 16u, r0 = tg.y / parts * 8u, done = 0u, held;
+    if (r0 >= c.rows) return;
+    QsRow row = qs_row(c, r0 + (lane & 7u));
+    // Strict precision returns the bits of the ordered sum.
+    constexpr auto desc = matmul2d_descriptor(32, 16, dynamic_extent, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> op;
+    int lists = int(min(8u, c.rows - r0) * 4u);
+    tensor<device float, Dyn, tensor_inline> tq((device float *)c.q_buf + ulong(r0) * 4u * c.dim, Dyn(int(c.dim), lists));
+    tensor<threadgroup float, Tile, tensor_inline> ts(&s[0][0], Tile());
+    // A tile's threadgroups take turns at its slots.
+    for (uint i = 0u, pass = 0u; i < 8u; i = ctz(~done), pass++) {
+        QsRow cur = qs_next_slot(row, i, lane & 7u, held, done);
+        if (pass % parts != tg.y % parts) continue;
+        uint seen = simd_shuffle(held, lane >> 2u);
+        for (uint b0 = tg.x * span; b0 < min((tg.x + 1u) * span, cur.complete); b0 += 16u) {
+            // The keys of 16 blocks lie together in device memory.
+            device bfloat *k = (device bfloat *)c.bk_buf + qs_block_base(c, cur.slot, b0);
+            tensor<device bfloat, Dyn, tensor_inline> tk(k, Dyn(int(c.dim), int(min(16u, cur.complete - b0))));
+            op.run(tq, tk, ts);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint b = b0 + (lane & 3u) * 4u;
+            float4 sum = 0.0f;
+            for (uint h = 0u; h < 4u; h++) {
+                float4 v = *(threadgroup float4 *)(&s[(lane & 28u) + h][b - b0]);
+                sum = select(sum, sum + v, v > 0.0f);
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            if (pass == 0u) {
-                uint tot = 0u;
-                for (uint b = 0u; b < 256u; b++) {
-                    tot += atomic_load_explicit(&sm.hist[b], memory_order_relaxed);
-                }
-                sm.total = tot;
-            }
-            if (sm.total >= block_topk) {
-                uint rem = sm.rem;
-                for (int b = 255; b >= 0; b--) {
-                    uint n = atomic_load_explicit(&sm.hist[b], memory_order_relaxed);
-                    if (rem <= n) {
-                        sm.prefix = pref | (uint(b) << shift);
-                        sm.rem = rem;
-                        break;
-                    }
-                    rem -= n;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sm.total < block_topk) break;
-    }
-    bool full = sm.total >= block_topk;
-    uint thr = full ? sm.prefix : 0u;
-    uint cnt = qs_gather<CAP, false>(sc, complete, thr, block_topk, 0u, tid, warp, warps, sm);
-    if (full && cnt < block_topk) {
-        cnt = qs_gather<CAP, true>(sc, complete, thr, block_topk, cnt, tid, warp, warps, sm);
-    }
-    cnt = min(cnt, block_topk);
-    for (uint i = tid; i < CAP; i += QS_THREADS) {
-        if (i >= cnt) {
-            sm.keys[i] = 0u;
-            sm.idxs[i] = (i < block_topk) ? blocks : QS_SKIP;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stage = 2u; stage <= CAP; stage <<= 1u) {
-        for (uint step = stage >> 1u; step > 0u; step >>= 1u) {
-            for (uint p = tid; p < CAP / 2u; p += QS_THREADS) {
-                uint i = (p / step) * (step << 1u) + (p % step);
-                uint j = i + step;
-                uint ki = sm.keys[i];
-                uint ii = sm.idxs[i];
-                uint kj = sm.keys[j];
-                uint ij = sm.idxs[j];
-                bool asc = (i & stage) == 0u;
-                bool swap = asc ? qs_better(kj, ij, ki, ii) : qs_better(ki, ii, kj, ij);
-                if (swap) {
-                    sm.keys[i] = kj;
-                    sm.idxs[i] = ij;
-                    sm.keys[j] = ki;
-                    sm.idxs[j] = ii;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-    uint block_tokens = block_topk * compress;
-    uint tail = (pos + 1u) % compress;
-    for (uint i = tid; i < picks; i += QS_THREADS) {
-        if (i < block_tokens) {
-            dst[i] = sm.idxs[i / compress] * compress + (i % compress);
-        } else if (i < block_tokens + tail) {
-            dst[i] = complete * compress + (i - block_tokens);
-        } else {
-            dst[i] = QS_SKIP;
+            device float *dst = c.scores + ulong(r0 + (lane >> 2u)) * c.blocks + b;
+            for (uint n = 0u; n < 4u; n++) if (b + n < seen) dst[n] = sum[n];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }
+#endif
 
-#define QS_SCORE_ARGS                                                                        \
-    device const uchar *q_buf [[buffer(0)]],                                                 \
-    device const uchar *bk_buf [[buffer(1)]],                                                \
-    device const uint *slots [[buffer(2)]],                                                  \
-    device const uint *positions [[buffer(3)]],                                              \
-    device const uint *page_table [[buffer(4)]],                                             \
-    device float *scores [[buffer(5)]],                                                      \
-    constant uint &rows [[buffer(6)]],                                                       \
-    constant uint &queries [[buffer(7)]],                                                    \
-    constant uint &blocks [[buffer(8)]],                                                     \
-    constant uint &heads [[buffer(9)]],                                                      \
-    constant uint &dim [[buffer(10)]],                                                       \
-    constant uint &compress [[buffer(11)]],                                                  \
-    constant uint &block_topk [[buffer(12)]],                                                \
-    constant uint &kept_param [[buffer(13)]],                                                \
-    constant uint &page_shift [[buffer(14)]],                                                \
-    constant uint &page_mask [[buffer(15)]],                                                 \
-    constant uint &flags [[buffer(16)]],                                                     \
-    uint3 tg [[threadgroup_position_in_grid]],                                               \
-    uint tid [[thread_index_in_threadgroup]]
-
-#define QS_CTX                                                                               \
-    QsCtx c = {                                                                              \
-        q_buf, bk_buf, slots, positions, page_table, scores, rows, queries, blocks, heads,   \
-        dim, compress, block_topk, kept_param, page_shift, page_mask, flags                  \
-    }
+#define QS_SCORE_ARGS \
+    device const uchar *q_buf [[buffer(0)]], device const uchar *bk_buf [[buffer(1)]], \
+    device const uint *slots [[buffer(2)]], device const uint *positions [[buffer(3)]], \
+    device const uint *page_table [[buffer(4)]], device float *scores [[buffer(5)]], constant uint &rows [[buffer(6)]], \
+    constant uint &queries [[buffer(7)]], constant uint &blocks [[buffer(8)]], constant uint &heads [[buffer(9)]], \
+    constant uint &dim [[buffer(10)]], constant uint &compress [[buffer(11)]], constant uint &block_topk [[buffer(12)]], \
+    constant uint &kept_param [[buffer(13)]], constant uint &page_shift [[buffer(14)]], \
+    constant uint &page_mask [[buffer(15)]], constant uint &flags [[buffer(16)]], \
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+#define QS_CTX QsCtx c = { \
+    q_buf, bk_buf, slots, positions, page_table, scores, rows, queries, blocks, heads, \
+    dim, compress, block_topk, kept_param, page_shift, page_mask, flags}
 
 kernel void qs_score_w(QS_SCORE_ARGS) {
     QS_CTX;
@@ -442,30 +213,246 @@ kernel void qs_score_t(QS_SCORE_ARGS) {
     qs_score_tile(c, tg, tid, sm);
 }
 
-#define QS_SELECT_ENTRY(NAME, CAP)                                                           \
-    kernel void NAME(                                                                        \
-        device const float *scores [[buffer(0)]],                                            \
-        device const uint *slots [[buffer(1)]],                                              \
-        device const uint *positions [[buffer(2)]],                                          \
-        device uint *out [[buffer(3)]],                                                      \
-        constant uint &rows [[buffer(4)]],                                                   \
-        constant uint &queries [[buffer(5)]],                                                \
-        constant uint &blocks [[buffer(6)]],                                                 \
-        constant uint &picks [[buffer(7)]],                                                  \
-        constant uint &block_topk [[buffer(8)]],                                             \
-        constant uint &compress [[buffer(9)]],                                               \
-        constant uint &ragged [[buffer(10)]],                                                \
-        uint3 tg [[threadgroup_position_in_grid]],                                           \
-        uint tid [[thread_index_in_threadgroup]],                                            \
-        uint warp [[simdgroup_index_in_threadgroup]],                                        \
-        uint width [[threads_per_simdgroup]]) {                                              \
-        threadgroup QsSelectSmem<CAP> sm;                                                    \
-        qs_select_body<CAP>(                                                                 \
-            scores, slots, positions, out, rows, queries, blocks, picks, block_topk,         \
-            compress, ragged, tg.x, tid, warp, (QS_THREADS + width - 1u) / width, sm);       \
+#if __METAL_VERSION__ >= 400
+kernel void qs_score_m(QS_SCORE_ARGS) {
+    QS_CTX;
+    threadgroup float s[32][16];
+    qs_score_tensor(c, tg, tid, s);
+}
+#endif
+
+// Order-preserving keys of scores: 0 marks NaN and -inf.
+template <typename V, typename F>
+static inline V qs_order(F v) {
+    V b = as_type<V>(v), mag = b & 0x7FFFFFFFu;
+    V ord = select(select(b ^ 0x80000000u, ~b, (b >> 31u) != 0u), V(0x80000000u), mag == 0u);
+    return select(V(0u), ord, mag <= 0x7F800000u && b != 0xFF800000u);
+}
+
+// Ranks of keys, or of the ties of one key.
+template <typename V>
+static inline V qs_rank(V k, V at, uint blocks, uint tie) {
+    return tie == 0u ? k : select(select(V(0u), blocks - at, k == tie), V(QS_SKIP), k > tie);
+}
+
+constant uint QS_BINS = 1024u;
+
+template <uint CAP>
+struct QsSelectSmem {
+    uint keys[CAP], idxs[CAP];
+    ushort order[CAP];
+    atomic_uint bins[QS_BINS], count;
+    uint2 part[8];
+    uint sums[8];
+};
+
+// Ranks from `lo` pass. Too few reach `above`.
+struct QsCut {
+    uint lo, above, tie;
+};
+
+// Guesses the cut `want` scores pass, from 1,024 samples.
+template <uint CAP>
+static inline uint2 qs_guess_cut(device const float *sc, uint n, uint want, uint tid, threadgroup QsSelectSmem<CAP> &sm) {
+    uint simd = tid >> 5u, lane = tid & 31u, rank = max((128u * want + n / 2u) / n, 1u);
+    uint4 i = uint4((ulong4((lane * 4u + uint4(0u, 1u, 2u, 3u)) * 8u + simd) * n) >> 10ul);
+    float4 s = float4(sc[i.x], sc[i.y], sc[i.z], sc[i.w]);
+    float lo = simd_min(min(min(s.x, s.y), min(s.z, s.w))), top = simd_max(max(max(s.x, s.y), max(s.z, s.w))), hi = top;
+    // Each SIMD group halves its range to its own quantile.
+    for (uint t = 0u; t < 10u; t++) {
+        float mid = 0.5f * (lo + hi);
+        uint4 c = select(uint4(0u), uint4(1u), s >= mid);
+        bool up = simd_sum(c.x + c.y + c.z + c.w) >= rank;
+        lo = up ? mid : lo;
+        hi = up ? hi : mid;
+    }
+    if (lane == 0u) sm.part[simd] = as_type<uint2>(float2(lo, top));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    for (uint g = 0u; g < 8u; g++) {
+        float2 p = as_type<float2>(sm.part[g]);
+        sum += p.x;
+        top = max(top, p.y);
+    }
+    return max(qs_order<uint2>(float2(sum * 0.125f, top)), 1u);
+}
+
+template <uint CAP>
+static inline void qs_clear(uint tid, threadgroup QsSelectSmem<CAP> &sm) {
+    for (uint i = tid; i < QS_BINS; i += QS_THREADS) atomic_store_explicit(&sm.bins[i], 0u, memory_order_relaxed);
+    if (tid == 0u) atomic_store_explicit(&sm.count, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Stores entries past the cut unordered, and counts them.
+template <uint CAP>
+static inline uint qs_gather(
+    device const float *sc, uint n, uint blocks, thread const QsCut &cut, uint tid, threadgroup QsSelectSmem<CAP> &sm) {
+    qs_clear<CAP>(tid, sm);
+    for (uint g = tid * 4u; g < n; g += 4u * QS_THREADS) {
+        uint4 at = g + uint4(0u, 1u, 2u, 3u), i = min(at, n - 1u);
+        uint4 k = qs_order<uint4>(float4(sc[i.x], sc[i.y], sc[i.z], sc[i.w]));
+        uint4 hit = select(uint4(0u), uint4(1u), qs_rank(k, at, blocks, cut.tie) >= cut.lo && at < n);
+        uint mine = hit.x + hit.y + hit.z + hit.w, all = simd_sum(mine);
+        if (all == 0u) continue;
+        uint off = simd_prefix_exclusive_sum(mine);
+        off += simd_broadcast_first(simd_is_first() ? atomic_fetch_add_explicit(&sm.count, all, memory_order_relaxed) : 0u);
+        for (uint j = 0u; j < 4u; j++) {
+            if (hit[j] != 0u && off < CAP) {
+                sm.keys[off] = k[j];
+                sm.idxs[off] = at[j];
+            }
+            off += hit[j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return atomic_load_explicit(&sm.count, memory_order_relaxed);
+}
+
+// Shift that spreads `span` ranks over the buckets.
+static inline uint qs_spread(uint span) {
+    return 32u - clz((span - 1u) / (QS_BINS - 1u));
+}
+
+// Bucket of a rank, best first.
+static inline uint qs_bucket(uint v, uint above, uint shift) {
+    return v < above ? min((above - 1u - v) >> shift, QS_BINS - 1u) : 0u;
+}
+
+// Counts become starts. Returns buckets before `topk` and their most.
+template <uint CAP>
+static inline uint2 qs_scan(uint topk, uint tid, threadgroup QsSelectSmem<CAP> &sm) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint held[4], simd = tid >> 5u, sum = 0u;
+    for (uint j = 0u; j < 4u; j++) {
+        held[j] = atomic_load_explicit(&sm.bins[tid * 4u + j], memory_order_relaxed);
+        sum += held[j];
+    }
+    uint at = simd_prefix_exclusive_sum(sum);
+    sum = simd_sum(sum);
+    if ((tid & 31u) == 0u) sm.sums[simd] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = 0u; g < simd; g++) at += sm.sums[g];
+    uint2 got = 0u;
+    for (uint j = 0u; j < 4u; j++) {
+        atomic_store_explicit(&sm.bins[tid * 4u + j], at, memory_order_relaxed);
+        if (at < topk) got = uint2(got.x + 1u, max(got.y, held[j]));
+        at += held[j];
+    }
+    got = uint2(simd_sum(got.x), simd_max(got.y));
+    if ((tid & 31u) == 0u) sm.part[simd] = got;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    got = 0u;
+    for (uint g = 0u; g < 8u; g++) got = uint2(got.x + sm.part[g].x, max(got.y, sm.part[g].y));
+    return got;
+}
+
+// Bitonic sort of `total` entries, each swap toward the front.
+template <uint CAP>
+static inline void qs_sort(uint total, uint tid, threadgroup QsSelectSmem<CAP> &sm) {
+    uint pairs = 1u << (31u - clz(total - 1u));
+    for (uint span = 2u; span <= 2u * pairs; span <<= 1u) {
+        for (uint step = span >> 1u; step > 0u; step >>= 1u) {
+            for (uint p = tid; p < pairs; p += QS_THREADS) {
+                uint i = 2u * p - (p & (step - 1u)), j = (2u * step == span) ? (i ^ (span - 1u)) : i + step;
+                if (j >= total) continue;
+                uint2 a = uint2(sm.keys[i], sm.idxs[i]), b = uint2(sm.keys[j], sm.idxs[j]);
+                if (a.x > b.x || (a.x == b.x && a.y < b.y)) continue;
+                sm.keys[i] = b.x;
+                sm.idxs[i] = b.y;
+                sm.keys[j] = a.x;
+                sm.idxs[j] = a.y;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Cuts at the bucket holding `topk`. Returns how many pass.
+template <uint CAP>
+static inline uint qs_narrow(
+    device const float *sc, uint n, uint blocks, uint topk, thread QsCut &cut, uint tid, threadgroup QsSelectSmem<CAP> &sm) {
+    uint span = cut.above - cut.lo, shift = qs_spread(span);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qs_clear<CAP>(tid, sm);
+    for (uint g = tid; g < n; g += QS_THREADS) {
+        uint v = qs_rank(qs_order<uint>(sc[g]), g, blocks, cut.tie);
+        if (v >= cut.lo) atomic_fetch_add_explicit(&sm.bins[qs_bucket(v, cut.above, shift)], 1u, memory_order_relaxed);
+    }
+    uint next = qs_scan<CAP>(topk, tid, sm).x;
+    uint pass = next < QS_BINS ? atomic_load_explicit(&sm.bins[next], memory_order_relaxed) : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    cut.lo = next <= ((span - 1u) >> shift) ? cut.above - (next << shift) : cut.lo;
+    cut.above -= (next - 1u) << shift;
+    return pass;
+}
+
+// Per row: gather past a guessed cut, then bucket sort.
+template <uint CAP>
+static inline void qs_select_body(
+    device const float *scores, device const uint *positions, device uint *out, uint rows, uint queries, uint blocks,
+    uint picks, uint block_topk, uint compress, uint ragged, uint row, uint tid, threadgroup QsSelectSmem<CAP> &sm) {
+    if (row >= rows) return;
+    uint pos = (ragged != 0u) ? positions[row] : (row % queries);
+    uint n = min((pos + 1u) / compress, blocks), block_tokens = block_topk * compress, tail = (pos + 1u) % compress;
+    device uint *dst = out + ulong(row) * picks;
+    if (n <= block_topk) {
+        for (uint i = tid; i < picks; i += QS_THREADS) dst[i] = (i <= pos) ? i : QS_SKIP;
+        return;
+    }
+    device const float *sc = scores + ulong(row) * blocks;
+    uint want = min(uint(sqrt(float(block_topk) * float(CAP))), (n + block_topk) >> 1u), total;
+    uint2 guess = qs_guess_cut<CAP>(sc, n, want, tid, sm);
+    // All scores of a small row fit the store.
+    QsCut cut = {n <= CAP ? 1u : guess.x, max(guess.x, guess.y) + 1u, 0u};
+    uint least = guess.x;
+    while (true) {
+        total = qs_gather<CAP>(sc, n, blocks, cut, tid, sm);
+        bool few = total < block_topk && cut.lo > 1u;
+        if (!few && total <= CAP) break;
+        cut.above = few ? cut.lo : QS_SKIP;
+        cut.lo = few ? 1u : cut.lo;
+        do {
+            // One key overfills the store: its ties go by index.
+            if (cut.above - cut.lo == 1u) cut = QsCut{1u, blocks + 1u, cut.lo};
+        } while (qs_narrow<CAP>(sc, n, blocks, block_topk, cut, tid, sm) > CAP);
+        least = max(cut.lo, cut.tie);
     }
 
-QS_SELECT_ENTRY(qs_select_256, 256u)
-QS_SELECT_ENTRY(qs_select_512, 512u)
-QS_SELECT_ENTRY(qs_select_1024, 1024u)
-QS_SELECT_ENTRY(qs_select_2048, 2048u)
+    // `bins` counts, then holds bucket starts, then ends.
+    uint above = max(guess.y, least) + 1u, shift = qs_spread(above - least);
+#define QS_BIN(I) sm.bins[qs_bucket(sm.keys[I], above, shift)]
+    for (uint i = tid; i < total; i += QS_THREADS) atomic_fetch_add_explicit(&QS_BIN(i), 1u, memory_order_relaxed);
+    bool even = qs_scan<CAP>(block_topk, tid, sm).y <= QS_THREADS;
+    if (!even) qs_sort<CAP>(total, tid, sm);
+    for (uint i = tid; i < total && even; i += QS_THREADS)
+        sm.order[atomic_fetch_add_explicit(&QS_BIN(i), 1u, memory_order_relaxed)] = ushort(i);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < max(total, block_topk); i += QS_THREADS) {
+        uint rank = i, idx = i < total ? sm.idxs[i] : blocks;
+        if (i < total && even) {
+            uint k = sm.keys[i], b = qs_bucket(k, above, shift), end = atomic_load_explicit(&sm.bins[b], memory_order_relaxed);
+            rank = b > 0u ? atomic_load_explicit(&sm.bins[b - 1u], memory_order_relaxed) : 0u;
+            for (uint q = rank; q < end && rank < block_topk; q++) {
+                uint o = sm.order[q], ko = sm.keys[o];
+                rank += uint(ko > k || (ko == k && sm.idxs[o] < idx));
+            }
+        }
+        for (uint j = 0u; j < compress && rank < block_topk; j++) dst[rank * compress + j] = idx * compress + j;
+    }
+    for (uint i = block_tokens + tid; i < picks; i += QS_THREADS)
+        dst[i] = (i < block_tokens + tail) ? n * compress + (i - block_tokens) : QS_SKIP;
+}
+
+#define QS_SELECT_ENTRY(NAME, CAP) kernel void NAME( \
+    device const float *scores [[buffer(0)]], device const uint *slots [[buffer(1)]], \
+    device const uint *positions [[buffer(2)]], device uint *out [[buffer(3)]], constant uint &rows [[buffer(4)]], \
+    constant uint &queries [[buffer(5)]], constant uint &blocks [[buffer(6)]], constant uint &picks [[buffer(7)]], \
+    constant uint &block_topk [[buffer(8)]], constant uint &compress [[buffer(9)]], constant uint &ragged [[buffer(10)]], \
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup QsSelectSmem<CAP> sm; \
+    qs_select_body<CAP>( \
+        scores, positions, out, rows, queries, blocks, picks, block_topk, compress, ragged, tg.x, tid, sm); }
+QS_SELECT_ENTRY(qs_select_512, 1024u)
+QS_SELECT_ENTRY(qs_select_1024, 2048u)
+QS_SELECT_ENTRY(qs_select_2048, 2560u)

@@ -439,7 +439,7 @@ fn listed_share_parity() {
     }
 }
 
-/// Masked non-finite V values never leak across paired rows.
+/// Masked non-finite V never leaks. Constant V comes back.
 #[test]
 fn listed_share_nan_isolation() {
     let Some(settings) = metal() else { return };
@@ -476,7 +476,7 @@ fn listed_share_nan_isolation() {
         let mut bad_s1 = 0usize;
         for (r, (r0, r2)) in s0.chunks(4096).zip(s2.chunks(4096)).enumerate() {
             let bad = r0.iter().any(|x| !x.is_finite());
-            assert!(r >= 401 || (!bad && r2.iter().all(|x| x.is_finite())));
+            assert!(r >= 401 || (!bad && r2.iter().all(|x| (x - 0.5).abs() < 2e-5)));
             bad_s1 += usize::from(r >= 401 && bad);
             for (&a, &b) in r0.iter().zip(r2) {
                 assert!(a.is_finite() == b.is_finite() && (!a.is_finite() || (a - b).abs() < 3e-2));

@@ -26,7 +26,10 @@ const TILE: usize = 8;
 const TX_TILE: usize = 32;
 const GROUP: usize = 8;
 const TX_GROUP: usize = 16;
-const PREP_SMEM: usize = 16_496;
+/// Rows that share K/V, and keys in one shared block.
+const SHARE: usize = 4;
+/// Bytes of `LmPrepSmem` in listed_metal.metal.
+const PREP_SMEM: usize = 16_464;
 const SOURCE: &str = concat!(
     include_str!("kv.metal"),
     include_str!("mla_metal.metal"),
@@ -107,29 +110,26 @@ struct Spec {
     out_form: &'static dyn Stored,
     entry: &'static str,
     tensor: bool,
-    /// Two-row shared-KV prep layout `(entries_off, group_cap)`.
-    share: Option<(usize, usize)>,
+    /// Most K/V blocks one group of rows shares.
+    share: Option<usize>,
 }
 
 impl Spec {
     fn groups(&self) -> usize {
         if self.share.is_some() {
-            self.rows.div_ceil(2) * self.kv_heads
+            self.rows.div_ceil(SHARE) * self.kv_heads
         } else {
             self.rows * self.kv_heads * (self.heads / self.kv_heads).div_ceil(self.group_heads)
         }
     }
 
-    /// Picks walked per group (4/3 approximates adjacent-row QSA block-union overlap).
+    /// Keys walked per group. Four rows' QSA blocks overlap.
     fn seen(&self) -> usize {
-        let base = self.picks.max(1);
-        if self.share.is_some() {
-            base.saturating_mul(4)
-                .div_ceil(3)
-                .min(self.keys.most().max(1))
-                .max(base)
-        } else {
-            base
+        let picks = self.picks.max(1);
+        let union = picks.saturating_mul(3).div_ceil(2);
+        match self.share {
+            Some(_) => union.min(self.keys.most()).max(picks),
+            None => picks,
         }
     }
 
@@ -143,6 +143,35 @@ impl Spec {
 
     fn set_splits(&mut self, tree: &Tree) {
         self.splits = split_keys(tree, self.rows, self.groups(), self.seen(), self.tile);
+    }
+
+    fn out_fmt(&self) -> usize {
+        match self.splits {
+            1 => plain_fmt(self.out_form).expect("verified out_form"),
+            _ => 0,
+        }
+    }
+
+    /// The page table, or a stand-in for unpaged layouts.
+    fn pages(&self, step: &Step) -> Arg {
+        step.kept_for(self.kept, self.index_pool)
+            .unwrap_or_else(|| step.read(0))
+    }
+
+    /// Scalars for picks and kept rows, around `own` counts.
+    fn scalars(&self, own: &[usize]) -> Vec<Arg> {
+        let (mode, param, shift, mask) =
+            kept_params(self.kept, self.context).expect("verified layout");
+        let [before, after] = [self.window.0, self.window.1].map(|w| w.min(u32::MAX as usize));
+        let q_fmt = plain_fmt(self.q_form).expect("verified q_form");
+        let flags = mode | (1 << 2) | (q_fmt << 4) | (self.out_fmt() << 6);
+        let lead = [self.heads, self.kv_heads, self.picks, before, after];
+        let counts = [&lead[..], own, &[param, shift, mask, flags]].concat();
+        let sizes = [Arg::size(self.rows_ext), Arg::size(self.keys)];
+        sizes
+            .into_iter()
+            .chain(counts.into_iter().map(Arg::count))
+            .collect()
     }
 
     /// Partials are f32. One split writes the output form.
@@ -172,37 +201,34 @@ fn attend_needs(tensor: bool, threads: usize, group_bytes: usize) -> Needs {
     load = listed_load,
     order = Order::PerConfig,
     needs = attend_needs(self.0.tensor, self.0.threads, self.0.smem),
-    accepts = [self.0.q_form, self.0.kv_form, self.0.kv_form]
-        .get(input)
-        .map_or(!form.narrow(), |w| form.name() == w.name()),
+    accepts = match input {
+        0 if self.0.share.is_none() => form.name() == self.0.q_form.name(),
+        1 | 2 => form.name() == self.0.kv_form.name(),
+        _ => !form.narrow(),
+    },
     emits = form.name() == self.0.written().name(),
     guess = GUESS,
     work = self.0.picks.max(1) * self.0.rows * self.0.heads * self.0.width,
-    sizes = [self.0.rows, self.0.heads, self.0.kv_heads, self.0.width, self.0.keys.most(), self.0.picks, self.0.splits, if self.0.share.is_some() { 2 } else { self.0.group_heads }],
+    sizes = [self.0.rows, self.0.heads, self.0.kv_heads, self.0.width, self.0.keys.most(), self.0.picks, self.0.splits, self.0.group_heads],
 )]
 struct MetalListed(Spec);
 
 fn listed_load(k: &MetalListed, _: usize) -> Option<Load> {
     let (s, lists) = (&k.0, k.0.rows * k.0.heads);
     let (groups, seen) = (s.groups(), s.seen());
-    let m_heads = if s.share.is_some() {
-        TX_GROUP
-    } else {
-        s.group_heads
-    };
     let parts = if s.splits > 1 {
         s.splits * (s.width + 2)
     } else {
         s.width
     };
-    let tile_flops = (4 * m_heads * s.tile * s.width) as f64 / s.threads as f64;
+    let tile_flops = (4 * s.group_heads * s.tile * s.width) as f64 / s.threads as f64;
     let mut trip = Ops::default();
     if s.tensor {
         trip.tensor_flops = tile_flops;
     } else {
         trip.tile_flops = tile_flops;
-        trip.shared =
-            (2 * s.tile * s.width + (s.threads / 32) * m_heads * s.tile) as f64 / s.threads as f64;
+        trip.shared = (2 * s.tile * s.width + (s.threads / 32) * s.group_heads * s.tile) as f64
+            / s.threads as f64;
     }
     Some(Load {
         reads: vec![
@@ -221,34 +247,22 @@ fn listed_load(k: &MetalListed, _: usize) -> Option<Load> {
 
 fn listed_launches(k: &MetalListed, step: &Step) -> Vec<Launch> {
     let s = &k.0;
-    let (kept_mode, kept_param, page_shift, page_mask) =
-        kept_params(s.kept, s.context).expect("verified layout");
-    let page_table = step
-        .kept_for(s.kept, s.index_pool)
-        .unwrap_or_else(|| step.read(3));
-    let q_fmt = plain_fmt(s.q_form).expect("verified q_form");
-    let out_fmt = if s.splits == 1 {
-        plain_fmt(s.out_form).expect("verified out_form")
+    let mut args: Vec<Arg> = (0..step.reads.len()).map(|i| step.read(i)).collect();
+    if let Some(group_cap) = s.share {
+        args.extend([step.out(), Arg::value(&s.scale), Arg::size(s.rows_ext)]);
+        let counts = [
+            s.heads,
+            s.kv_heads,
+            s.picks,
+            s.splits,
+            group_cap,
+            s.out_fmt(),
+        ];
+        args.extend(counts.map(Arg::count));
     } else {
-        0
-    };
-    let flags = kept_mode | (1 << 2) | (q_fmt << 4) | (out_fmt << 6);
-    let n_reads = if s.share.is_some() { 5 } else { 6 };
-    let mut args: Vec<Arg> = (0..n_reads).map(|i| step.read(i)).collect();
-    args.extend([
-        page_table,
-        step.out(),
-        Arg::value(&s.scale),
-        Arg::size(s.rows_ext),
-    ]);
-    if let Some((e_off, g_cap)) = s.share {
-        args.extend([s.heads, s.kv_heads, s.picks, s.splits, e_off, g_cap].map(Arg::count));
-    } else {
-        let [before, after] = [s.window.0, s.window.1].map(|w| w.min(u32::MAX as usize));
-        args.push(Arg::size(s.keys));
-        args.extend([s.heads, s.kv_heads, s.picks, before, after, s.splits].map(Arg::count));
+        args.extend([s.pages(step), step.out(), Arg::value(&s.scale)]);
+        args.extend(s.scalars(&[s.splits]));
     }
-    args.extend([kept_param, page_shift, page_mask, flags].map(Arg::count));
     vec![Launch {
         args,
         shape: Shape::Grid {
@@ -259,57 +273,48 @@ fn listed_launches(k: &MetalListed, step: &Step) -> Vec<Launch> {
     }]
 }
 
-/// Builds 4-token block unions across row pairs.
+/// Unions four rows' blocks and stores their Q as bf16.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "listed_metal_prep",
-    source = Source::metal(SOURCE_M4, "lm_prep_r2"),
+    source = Source::metal(SOURCE_M4, "lm_prep"),
     launches = prep_launches,
     load = prep_load,
     order = Order::PerConfig,
     needs = attend_needs(true, THREADS, PREP_SMEM),
-    accepts = !form.narrow(),
+    accepts = if input == 3 { form.name() == self.0.q_form.name() } else { !form.narrow() },
     emits = form.name() == "f32",
     guess = GUESS,
-    work = self.rows * self.picks,
-    sizes = [self.rows, self.picks, self.group_cap],
+    work = self.0.rows * self.0.picks,
+    sizes = [self.0.rows, self.0.picks, self.0.heads, self.0.width],
 )]
-struct MetalListedPrep {
-    rows: usize,
-    rows_ext: Extent,
-    keys: Extent,
-    picks: usize,
-    window: (usize, usize),
-    entries_off: usize,
-    group_cap: usize,
-}
+struct MetalListedPrep(Spec);
 
 fn prep_load(k: &MetalListedPrep, _: usize) -> Option<Load> {
-    let groups = k.rows.div_ceil(2);
+    let (s, groups) = (&k.0, k.0.rows.div_ceil(SHARE));
+    let q_len = s.rows * s.heads * s.width;
     Some(Load {
-        threads: groups * THREADS,
+        threads: 2 * groups * THREADS,
         group: THREADS,
-        trips: k.picks.div_ceil(THREADS).max(1) as f64,
-        reads: vec![(4 * k.rows * k.picks) as f64],
-        written: (8 * groups * (k.picks / 2).max(1)) as f64,
+        trips: s.picks.div_ceil(THREADS).max(1) as f64,
+        reads: vec![(4 * s.rows * s.picks) as f64, s.q_form.bytes(q_len) as f64],
+        written: (2 * groups * s.seen() + BF16_FORM.bytes(q_len)) as f64,
         flight: 512.0,
         ..Load::default()
     })
 }
 
 fn prep_launches(k: &MetalListedPrep, step: &Step) -> Vec<Launch> {
-    let [before, after] = [k.window.0, k.window.1].map(|w| w.min(u32::MAX as usize));
-    let mut args: Vec<Arg> = (0..3).map(|i| step.read(i)).collect();
-    args.extend([step.out(), Arg::size(k.rows_ext), Arg::size(k.keys)]);
-    args.extend([k.picks, before, after, k.entries_off, k.group_cap].map(Arg::count));
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across: k.rows.div_ceil(2),
-            down: 1,
-            threads: THREADS,
-        },
-    }]
+    let s = &k.0;
+    let mut args: Vec<Arg> = (0..step.reads.len()).map(|i| step.read(i)).collect();
+    args.extend([s.pages(step), step.out()]);
+    args.extend(s.scalars(&[s.width, s.share.expect("prep serves shared K/V")]));
+    let shape = Shape::Grid {
+        across: s.rows.div_ceil(SHARE),
+        down: 2,
+        threads: THREADS,
+    };
+    vec![Launch { args, shape }]
 }
 
 fn split_keys(tree: &Tree, rows: usize, groups: usize, seen: usize, tile: usize) -> usize {
@@ -320,7 +325,7 @@ fn split_keys(tree: &Tree, rows: usize, groups: usize, seen: usize, tile: usize)
         return s.clamp(1, tiles.min(GRID_DOWN));
     }
     // Keep splits coarse enough that combine stays cheap.
-    let min_tiles = if tile >= TX_TILE { 2 } else { 8 };
+    let min_tiles = (64 / tile).max(1);
     let goal = tune.split_goal(|| if tile >= TX_TILE { 256 } else { 512 });
     let splits = goal
         .div_ceil(groups.max(1))
@@ -376,60 +381,56 @@ fn max_qsa_blks(tree: &Tree, ids: T, picks: usize, keys_most: usize) -> usize {
     }
 }
 
-fn emit_share(
-    tree: &Tree,
-    drafts: &mut Vec<Draft>,
-    spec: Spec,
-    [q, k, v, ids, slots, positions]: [T; 6],
-    out_len: usize,
-    choice: usize,
-) {
-    let Some(s_entry) = entry(&S2_ENTRIES, spec.width, spec.kv_form, 1) else {
-        return;
-    };
-    let max_blks = max_qsa_blks(tree, ids, spec.picks, spec.keys.most());
-    let max_groups = spec.rows.div_ceil(2);
-    let entries_off = max_groups.next_multiple_of(4);
-    let Some((group_cap, prep_words)) = 2usize.checked_mul(max_blks).and_then(|cap| {
-        let words = max_groups.checked_mul(cap)?.checked_mul(2)?;
-        Some((cap, entries_off.checked_add(words)?))
-    }) else {
-        return;
-    };
-    let max_u32 = u32::MAX as usize;
-    let oob = [entries_off, group_cap, max_groups * spec.kv_heads]
-        .into_iter()
-        .any(|v| v > max_u32);
-    if max_blks == 0 || spec.keys.most().div_ceil(4) > (1usize << 31) || oob {
-        return;
+/// Prep, attention and reduce of four-row groups sharing K/V.
+fn share_drafts(tree: &Tree, spec: Spec, raw: [T; 6], out_len: usize) -> Option<Vec<Draft>> {
+    let [q, k, v, ids, slots, positions] = raw;
+    let (keys, groups) = (spec.keys.most(), spec.rows.div_ceil(SHARE));
+    let group_cap = SHARE * max_qsa_blks(tree, ids, spec.picks, keys);
+    let wide = |n: usize| n > u32::MAX as usize;
+    // A block's keys must sit in consecutive kept rows.
+    let whole = kept_params(spec.kept, spec.context)?.0 == 0
+        || spec.kept.run(spec.context).is_multiple_of(SHARE);
+    if group_cap == 0 || !whole || wide(group_cap) || wide(groups * spec.kv_heads) || wide(2 * keys)
+    {
+        return None;
     }
-    let prep = MetalListedPrep {
-        rows: spec.rows,
-        rows_ext: spec.rows_ext,
-        keys: spec.keys,
-        picks: spec.picks,
-        window: spec.window,
-        entries_off,
-        group_cap,
-    };
-    let mut sh = Spec {
-        group_heads: GROUP,
-        tile: TX_TILE,
-        threads: THREADS,
-        smem: tx_smem(spec.width, TX_GROUP, true),
-        entry: s_entry,
+    let mut spec = Spec {
+        group_heads: SHARE * GROUP,
+        tile: spec.width / 2,
+        threads: spec.width / 2,
+        smem: 38 * spec.width + 512,
+        entry: entry(&S2_ENTRIES, spec.width, spec.kv_form, 1)?,
         tensor: true,
-        share: Some((entries_off, group_cap)),
+        share: Some(group_cap),
         ..spec
     };
-    sh.set_splits(tree);
-    drafts.push(Draft::new(prep, [ids, slots, positions], prep_words).choice(choice));
-    use Read::{Draft as D, Node as N};
-    let s_reads = [N(q), N(k), N(v), D(0), N(slots)];
-    drafts.push(Draft::new(MetalListed(sh), s_reads, sh.step_len(out_len)).choice(choice));
-    if sh.splits > 1 {
-        push_reduce(drafts, sh, 1, out_len, choice);
+    spec.set_splits(tree);
+    // Block counts, then blocks, then Q as bf16.
+    let q_words = spec.kv_heads * SHARE * GROUP * spec.width / 2;
+    let words = groups.checked_mul(2 * group_cap + q_words)?;
+    let prep = MetalListedPrep(spec);
+    let attend = MetalListed(Spec {
+        q_form: BF16_FORM,
+        ..spec
+    });
+    let mut drafts = vec![
+        Draft::new(
+            prep,
+            [ids, slots, positions, q],
+            groups.next_multiple_of(2) + words,
+        )
+        .choice(2),
+        Draft::new(
+            attend,
+            [Read::Draft(0), Read::Node(k), Read::Node(v)],
+            spec.step_len(out_len),
+        )
+        .choice(2),
+    ];
+    if spec.splits > 1 {
+        push_reduce(&mut drafts, spec, 1, out_len, 2);
     }
+    Some(drafts)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -523,7 +524,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             && spec.rows >= tune.share_min_rows()
             && qsa_unique_ids(tree, ids, slots, positions)
         {
-            emit_share(tree, &mut drafts, spec, raw, s.len, 2);
+            drafts.extend(share_drafts(tree, spec, raw, s.len).unwrap_or_default());
         }
     } else if let Some(te) = entry(&TX_ENTRIES, s.width, s.k_form, 1)
         && matches!(s.q_form.name(), "f32" | "bf16")

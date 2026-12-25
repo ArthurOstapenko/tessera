@@ -135,41 +135,33 @@ fn keys_launches(k: &MetalQsaKeysInc, step: &Step) -> Vec<Launch> {
         step.read(2)
     };
     let ([s0, s1, s2], _, axes, mrope_stride) = s.mrope.unwrap_or(([0, 0, 0], false, 0, 0));
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
+    let mut args: Vec<Arg> = (0..5).map(|i| step.read(i)).collect();
+    args.extend([
         mrope,
         table,
         step.out(),
         Arg::value(&s.theta),
         Arg::value(&s.eps),
-        Arg::size(s.rows_ext),
-        Arg::size(s.keys),
-    ];
-    let counts = [
-        s.dim,
-        s.compress,
-        s.rotary,
-        param,
-        shift,
-        mask,
-        s.flags(mode),
-        axes,
-        s0,
-        s1,
-        s2,
-        mrope_stride,
-    ];
-    args.extend(counts.map(Arg::count));
+    ]);
+    args.extend([Arg::size(s.rows_ext), Arg::size(s.keys)]);
+    args.extend([s.dim, s.compress, s.rotary, param, shift, mask].map(Arg::count));
+    args.extend([s.flags(mode), axes, s0, s1, s2, mrope_stride].map(Arg::count));
     let shape = Shape::Grid {
         across: s.rows.max(1),
         down: 1,
         threads: THREADS,
     };
     vec![Launch { args, shape }]
+}
+
+/// Whether the shaders map rows as this built-in layout does.
+pub(crate) fn known_layout(layout: &dyn Layout) -> bool {
+    match layout.name() {
+        "dense" | "ring" => layout.page().is_none(),
+        "paged" => layout.page() == Some(64),
+        "paged16" => layout.page() == Some(16),
+        _ => false,
+    }
 }
 
 /// Replaces a cached incremental `qsa_keys` draft with `qsa_keys_metal` when supported.
@@ -196,13 +188,7 @@ pub(crate) fn keys_draft(tree: &Tree, at: T, generic: &Draft) -> Option<Draft> {
         return None;
     }
     let (_, layout, context) = tree.kept_layout(*bk)?;
-    let known = match layout.name() {
-        "dense" | "ring" => layout.page().is_none(),
-        "paged" => layout.page() == Some(64),
-        "paged16" => layout.page() == Some(16),
-        _ => false,
-    };
-    if !known || layout.run(context) < compress {
+    if !known_layout(layout) || layout.run(context) < compress {
         return None;
     }
     kept_params(layout, context)?;

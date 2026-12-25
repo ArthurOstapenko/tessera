@@ -14,57 +14,18 @@ static inline float qk_load_k(device const uchar *base, ulong idx, uint k_fmt) {
     return ((device const float *)base)[idx];
 }
 
-static inline float qk_load_f(device const uchar *base, ulong idx, uint bf16) {
-    if (bf16 != 0u) {
-        return as_type<float>(uint(((device const ushort *)base)[idx]) << 16u);
-    }
-    return ((device const float *)base)[idx];
-}
-
-static inline ushort qk_f32_to_bf16(float v) {
-    uint u = as_type<uint>(v);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return ushort((u >> 16u) | 0x0040u);
-    }
-    u += 0x7FFFu + ((u >> 16u) & 1u);
-    return ushort(u >> 16u);
-}
-
-static inline void qk_store_bk(device uchar *base, ulong idx, float v, uint bf16) {
-    if (bf16 != 0u) {
-        ((device ushort *)base)[idx] = qk_f32_to_bf16(v);
-    } else {
-        ((device float *)base)[idx] = v;
-    }
-}
-
 kernel void qs_keys_inc(
-    device const uchar *k_buf [[buffer(0)]],
-    device const uchar *kn_buf [[buffer(1)]],
-    device const uint *slots [[buffer(2)]],
-    device const uint *positions [[buffer(3)]],
-    device uchar *bk_buf [[buffer(4)]],
-    device const uint *mrope [[buffer(5)]],
-    device const uint *page_table [[buffer(6)]],
-    device float *dummy_out [[buffer(7)]],
-    constant float &theta [[buffer(8)]],
-    constant float &eps [[buffer(9)]],
-    constant uint &live_rows [[buffer(10)]],
-    constant uint &live_keys [[buffer(11)]],
-    constant uint &dim [[buffer(12)]],
-    constant uint &compress [[buffer(13)]],
-    constant uint &rotary [[buffer(14)]],
-    constant uint &kept_param [[buffer(15)]],
-    constant uint &page_shift [[buffer(16)]],
-    constant uint &page_mask [[buffer(17)]],
-    constant uint &flags [[buffer(18)]],
-    constant uint &axes [[buffer(19)]],
-    constant uint &s0 [[buffer(20)]],
-    constant uint &s1 [[buffer(21)]],
-    constant uint &s2 [[buffer(22)]],
-    constant uint &mrope_stride [[buffer(23)]],
-    uint tg_x [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    device const uchar *k_buf [[buffer(0)]], device const uchar *kn_buf [[buffer(1)]],
+    device const uint *slots [[buffer(2)]], device const uint *positions [[buffer(3)]],
+    device uchar *bk_buf [[buffer(4)]], device const uint *mrope [[buffer(5)]],
+    device const uint *page_table [[buffer(6)]], device float *dummy_out [[buffer(7)]],
+    constant float &theta [[buffer(8)]], constant float &eps [[buffer(9)]], constant uint &live_rows [[buffer(10)]],
+    constant uint &live_keys [[buffer(11)]], constant uint &dim [[buffer(12)]], constant uint &compress [[buffer(13)]],
+    constant uint &rotary [[buffer(14)]], constant uint &kept_param [[buffer(15)]],
+    constant uint &page_shift [[buffer(16)]], constant uint &page_mask [[buffer(17)]],
+    constant uint &flags [[buffer(18)]], constant uint &axes [[buffer(19)]], constant uint &s0 [[buffer(20)]],
+    constant uint &s1 [[buffer(21)]], constant uint &s2 [[buffer(22)]], constant uint &mrope_stride [[buffer(23)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     (void)dummy_out;
     uint g = tg_x;
     if (g >= live_rows || dim > QK_MAX_DIM) return;
@@ -158,7 +119,7 @@ kernel void qs_keys_inc(
     float inv = sm_inv;
 
     for (uint d = tid; d < dim; d += QK_THREADS) {
-        pool[d] = (pool[d] / norm_sc) * inv * (1.0f + qk_load_f(kn_buf, d, kn_bf16));
+        pool[d] = (pool[d] / norm_sc) * inv * (1.0f + qk_load_k(kn_buf, d, kn_bf16));
     }
 
     if (has_mrope != 0u && tid < 3u && tid < axes) {
@@ -204,10 +165,10 @@ kernel void qs_keys_inc(
         }
         float cs = precise::cos(ang);
         float sn = precise::sin(ang);
-        qk_store_bk(bk_buf, dst_base + j, a * cs - c * sn, bk_bf16);
-        qk_store_bk(bk_buf, dst_base + j2, a * sn + c * cs, bk_bf16);
+        kv_store1(bk_buf, dst_base + j, a * cs - c * sn, bk_bf16);
+        kv_store1(bk_buf, dst_base + j2, a * sn + c * cs, bk_bf16);
     }
     for (uint d = rotary + tid; d < dim; d += QK_THREADS) {
-        qk_store_bk(bk_buf, dst_base + d, pool[d], bk_bf16);
+        kv_store1(bk_buf, dst_base + d, pool[d], bk_bf16);
     }
 }

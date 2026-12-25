@@ -1,13 +1,13 @@
 //! Native Metal QSA block scores and stable top-k selection.
 
 use crate::indexer_metal::kept_params;
-use crate::qsa_keys_metal::keys_draft;
-use tessera_attention::qsa::score_site;
+use crate::qsa_keys_metal::{keys_draft, known_layout};
+use tessera_attention::qsa::{ScoreSite, score_site};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
+    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
 };
 
 tessera_lower::knob_table! {
@@ -16,68 +16,73 @@ tessera_lower::knob_table! {
 }
 
 const THREADS: usize = 256;
-const SOURCE: &str = include_str!("qsa_metal.metal");
-/// Bytes of `QsTileSmem` in qsa_metal.metal.
-const TILE_SMEM: usize = 13_840;
-/// Bytes of `QsSelectSmem` before its key and index arrays.
-const SELECT_SMEM: usize = 1_168;
+const SOURCE: &str = concat!(include_str!("kv.metal"), include_str!("qsa_metal.metal"));
+const SOURCE_M4: &str = concat!(
+    "// tessera:safe_math\n// tessera:metal4\n",
+    include_str!("kv.metal"),
+    include_str!("qsa_metal.metal")
+);
+/// Bytes of `QsSelectSmem` besides ten per stored entry.
+const SELECT_SMEM: usize = 4_208;
 /// Low default guess so Metal prefers native QSA selection.
 const GUESS: f64 = 1.0e-12;
-/// Selection capacities: `qs_select_<cap>` sorts this many entries.
-const CAPS: [(usize, &str); 4] = [
-    (256, "qs_select_256"),
-    (512, "qs_select_512"),
-    (1024, "qs_select_1024"),
-    (2048, "qs_select_2048"),
+/// Selection entries: most blocks picked, and scores stored.
+const CAPS: [(usize, usize, &str); 3] = [
+    (512, 1024, "qs_select_512"),
+    (1024, 2048, "qs_select_1024"),
+    (2048, 2560, "qs_select_2048"),
 ];
+
+/// How a threadgroup scores its rows and blocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Path {
+    Wide,
+    Tile,
+    /// Threadgroups that split a tile's slots, then blocks each.
+    Tensor(usize, usize),
+}
+
+impl Path {
+    /// Entry, tile rows and blocks, threads, memory, tile parts.
+    fn shape(self) -> (&'static str, [usize; 5]) {
+        match self {
+            Path::Wide => ("qs_score_w", [1, THREADS, THREADS, 0, 1]),
+            Path::Tile => ("qs_score_t", [32, 64, THREADS, 13_568, 1]),
+            Path::Tensor(parts, span) => ("qs_score_m", [8, span, 32, 2_048, parts]),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Site {
-    rows: usize,
-    /// Live rows, read at launch.
-    rows_ext: Extent,
-    queries: usize,
-    blocks: usize,
-    heads: usize,
-    dim: usize,
-    compress: usize,
-    block_topk: usize,
-    picks: usize,
-    ragged: bool,
-    q_bf16: bool,
-    /// Kept block keys: layout, context and bf16.
-    cache: Option<(&'static dyn Layout, usize, bool)>,
-    wide: bool,
+    base: ScoreSite,
+    /// Layout and context of kept block keys.
+    cache: Option<(&'static dyn Layout, usize)>,
+    path: Path,
 }
 
 impl Site {
-    fn flags(&self) -> usize {
-        let (mode, b_bf16) = match self.cache {
-            Some((layout, context, bf16)) => {
-                let (mode, ..) = kept_params(layout, context).expect("verified layout");
-                (mode, bf16)
-            }
-            None => (0, false),
-        };
-        mode | (usize::from(self.q_bf16) << 2)
-            | (usize::from(b_bf16) << 3)
-            | (usize::from(self.ragged) << 4)
-            | (usize::from(self.cache.is_some()) << 5)
+    /// Whether the scored block keys are bf16.
+    fn keys_bf16(&self) -> bool {
+        self.cache.is_some() && self.base.k_bf16
     }
 
-    fn key_bytes(&self) -> usize {
-        match self.cache {
-            Some((_, _, true)) => 2,
-            _ => 4,
-        }
-    }
-
-    /// The smallest selection capacity holding `block_topk`.
-    fn cap(&self) -> (usize, &'static str) {
+    /// The smallest selection entry holding `block_topk`.
+    fn cap(&self) -> (usize, usize, &'static str) {
         *CAPS
             .iter()
-            .find(|(cap, _)| *cap >= self.block_topk)
+            .find(|(most, ..)| *most >= self.base.block_topk)
             .expect("verified block_topk")
+    }
+
+    fn score_needs(&self) -> Needs {
+        let (_, [_, _, threads, smem, _]) = self.path.shape();
+        let tensor = matches!(self.path, Path::Tensor(..));
+        Needs {
+            msl_bfloat: tensor,
+            tensor_ops: tensor,
+            ..Needs::metal(threads, smem)
+        }
     }
 }
 
@@ -85,14 +90,14 @@ impl Site {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "qsa_metal_score",
-    sizes = [self.0.rows, self.0.blocks, self.0.heads, self.0.dim],
-    work = self.0.rows * self.0.blocks * self.0.heads * self.0.dim,
+    sizes = [self.0.base.rows, self.0.base.blocks, self.0.base.heads, self.0.base.dim],
+    work = self.0.base.rows * self.0.base.blocks * self.0.base.heads * self.0.base.dim,
     guess = GUESS,
     accepts = score_accepts,
     emits = f32_out,
-    needs = Needs::metal(THREADS, if self.0.wide { 0 } else { TILE_SMEM }),
+    needs = self.0.score_needs(),
     order = Order::PerConfig,
-    source = Source::metal(SOURCE, if self.0.wide { "qs_score_w" } else { "qs_score_t" }),
+    source = Source::metal(if self.0.score_needs().tensor_ops { SOURCE_M4 } else { SOURCE }, self.0.path.shape().0),
     launches = score_launches,
     load = score_load,
 )]
@@ -100,10 +105,10 @@ struct MetalQsaScore(Site);
 
 fn score_accepts(k: &MetalQsaScore, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => (form.name() == "bf16") == k.0.q_bf16 && matches!(form.name(), "f32" | "bf16"),
+        0 => form.name() == if k.0.base.q_bf16 { "bf16" } else { "f32" },
         // Whole sequences pass the query again for slots and positions.
-        2 | 3 if !k.0.ragged => true,
-        1 => form.name() == if k.0.key_bytes() == 2 { "bf16" } else { "f32" },
+        2 | 3 if !k.0.base.ragged => true,
+        1 => form.name() == if k.0.keys_bf16() { "bf16" } else { "f32" },
         _ => !form.narrow(),
     }
 }
@@ -113,23 +118,22 @@ fn f32_out<K>(_: &K, form: &dyn Stored) -> bool {
 }
 
 fn score_load(k: &MetalQsaScore, _: usize) -> Option<Load> {
-    let s = &k.0;
+    let (site, s) = (&k.0, &k.0.base);
     let seen = s.blocks.div_ceil(2).max(1);
-    let keys = (s.key_bytes() * seen * s.dim) as f64;
-    let (threads, key_reads) = if s.wide {
-        (
-            s.rows * s.blocks.div_ceil(THREADS) * THREADS,
-            keys * s.rows as f64,
-        )
-    } else {
-        let tiles = s.rows.div_ceil(32) * s.blocks.div_ceil(64);
-        (tiles * THREADS, keys * s.rows.div_ceil(32) as f64)
-    };
+    let keys = (if site.keys_bf16() { 2 } else { 4 } * seen * s.dim) as f64;
+    let (_, [rows, blocks, threads, ..]) = site.path.shape();
+    let (down, across) = (s.rows.div_ceil(rows), s.blocks.div_ceil(blocks));
+    let mut trip = Ops::default();
+    if site.score_needs().tensor_ops {
+        // 32-bit queries take four times the 16-bit work.
+        trip.tensor_flops = (4 * 2 * rows * blocks) as f64 / threads as f64;
+    }
     Some(Load {
-        threads,
-        group: THREADS,
+        threads: down * across * threads,
+        group: threads,
         trips: (s.heads * s.dim) as f64,
-        reads: vec![key_reads, (4 * s.rows * s.heads * s.dim) as f64],
+        trip,
+        reads: vec![keys * down as f64, (4 * s.rows * s.heads * s.dim) as f64],
         written: (4 * s.rows * seen) as f64,
         flight: 512.0,
         ..Load::default()
@@ -137,49 +141,28 @@ fn score_load(k: &MetalQsaScore, _: usize) -> Option<Load> {
 }
 
 fn score_launches(k: &MetalQsaScore, step: &Step) -> Vec<Launch> {
-    let s = &k.0;
-    let (kept_param, page_shift, page_mask, table) = match s.cache {
-        Some((layout, context, _)) => {
-            let (_, param, shift, mask) = kept_params(layout, context).expect("verified layout");
-            let table = step.kept_for(layout, true).unwrap_or_else(|| step.read(0));
-            (param, shift, mask, table)
-        }
-        None => (0, 0, 0, step.read(0)),
-    };
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        table,
-    ];
-    args.push(step.out());
-    args.push(Arg::size(s.rows_ext));
-    let counts = [
-        s.queries,
-        s.blocks,
-        s.heads,
-        s.dim,
-        s.compress,
-        s.block_topk,
-        kept_param,
-        page_shift,
-        page_mask,
-        s.flags(),
-    ];
-    args.extend(counts.map(Arg::count));
-    let shape = if s.wide {
-        Shape::Grid {
-            across: s.blocks.div_ceil(THREADS),
-            down: s.rows,
-            threads: THREADS,
-        }
-    } else {
-        Shape::Grid {
-            across: s.blocks.div_ceil(64),
-            down: s.rows.div_ceil(32),
-            threads: THREADS,
-        }
+    let (site, s) = (&k.0, &k.0.base);
+    let table = site.cache.and_then(|(l, _)| step.kept_for(l, true));
+    let (mode, param, shift, mask) = site.cache.map_or((0, 0, 0, 0), |(l, context)| {
+        kept_params(l, context).expect("verified layout")
+    });
+    let (_, [rows, blocks, threads, _, parts]) = site.path.shape();
+    let flags = mode
+        | (usize::from(s.q_bf16) << 2)
+        | (usize::from(site.keys_bf16()) << 3)
+        | (usize::from(s.ragged) << 4)
+        | (usize::from(site.cache.is_some()) << 5)
+        | (parts << 8)
+        | (blocks << 16);
+    let mut args: Vec<Arg> = (0..4).map(|i| step.read(i)).collect();
+    args.push(table.unwrap_or_else(|| step.read(0)));
+    args.extend([step.out(), Arg::size(s.rows_ext)]);
+    args.extend([s.queries, s.blocks, s.heads, s.dim, s.compress].map(Arg::count));
+    args.extend([s.block_topk, param, shift, mask, flags].map(Arg::count));
+    let shape = Shape::Grid {
+        across: s.blocks.div_ceil(blocks),
+        down: s.rows.div_ceil(rows) * parts,
+        threads,
     };
     vec![Launch { args, shape }]
 }
@@ -188,14 +171,14 @@ fn score_launches(k: &MetalQsaScore, step: &Step) -> Vec<Launch> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "qsa_metal_select",
-    sizes = [self.0.rows, self.0.blocks, self.0.block_topk],
-    work = self.0.rows * self.0.blocks,
+    sizes = [self.0.base.rows, self.0.base.blocks, self.0.base.block_topk],
+    work = self.0.base.rows * self.0.base.blocks,
     guess = GUESS,
     accepts = select_accepts,
     emits = u32_out,
-    needs = Needs::metal(THREADS, SELECT_SMEM + 8 * self.0.cap().0),
+    needs = Needs::metal(THREADS, SELECT_SMEM + 10 * self.0.cap().1),
     order = Order::PerConfig,
-    source = Source::metal(SOURCE, self.0.cap().1),
+    source = Source::metal(SOURCE, self.0.cap().2),
     launches = select_launches,
     load = select_load,
 )]
@@ -204,7 +187,7 @@ struct MetalQsaSelect(Site);
 fn select_accepts(k: &MetalQsaSelect, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == "f32",
-        1 | 2 if !k.0.ragged => true,
+        1 | 2 if !k.0.base.ragged => true,
         _ => !form.narrow(),
     }
 }
@@ -214,13 +197,13 @@ fn u32_out<K>(_: &K, form: &dyn Stored) -> bool {
 }
 
 fn select_load(k: &MetalQsaSelect, _: usize) -> Option<Load> {
-    let s = &k.0;
+    let s = &k.0.base;
     let seen = s.blocks.div_ceil(2).max(1);
     Some(Load {
         threads: s.rows * THREADS,
         group: THREADS,
-        trips: 6.0 * seen.div_ceil(THREADS) as f64,
-        reads: vec![(6 * 4 * s.rows * seen) as f64],
+        trips: seen.div_ceil(THREADS) as f64,
+        reads: vec![(4 * s.rows * seen) as f64],
         written: (4 * s.rows * s.picks) as f64,
         flight: 256.0,
         ..Load::default()
@@ -228,7 +211,7 @@ fn select_load(k: &MetalQsaSelect, _: usize) -> Option<Load> {
 }
 
 fn select_launches(k: &MetalQsaSelect, step: &Step) -> Vec<Launch> {
-    let s = &k.0;
+    let s = &k.0.base;
     let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
     args.push(Arg::size(s.rows_ext));
     let counts = [
@@ -254,42 +237,38 @@ fn site(tree: &Tree, at: T, score: &Draft) -> Option<Site> {
     let cache = match score.reads.get(1) {
         Some(Read::Kept(bk)) => {
             let (_, layout, context) = tree.kept_layout(*bk)?;
-            // The shader maps rows as the built-in layouts do.
-            let known = match layout.name() {
-                "dense" | "ring" => layout.page().is_none(),
-                "paged" => layout.page() == Some(64),
-                "paged16" => layout.page() == Some(16),
-                _ => false,
-            };
-            if !known {
-                return None;
-            }
             kept_params(layout, context)?;
-            if layout.run(context) < base.compress || !base.dim.is_multiple_of(base.compress) {
+            if !known_layout(layout)
+                || layout.run(context) < base.compress
+                || !base.dim.is_multiple_of(base.compress)
+            {
                 return None;
             }
-            Some((layout, context, base.k_bf16))
+            Some((layout, context))
         }
         Some(Read::Draft(0)) => None,
         _ => return None,
     };
     let wide_rows = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, base.rows)).wide_rows();
-    let wide = base.rows <= wide_rows * base.seqs && base.quads(cache.is_some());
-    Some(Site {
-        rows: base.rows,
-        rows_ext: base.rows_ext,
-        queries: base.queries,
-        blocks: base.blocks,
-        heads: base.heads,
-        dim: base.dim,
-        compress: base.compress,
-        block_topk: base.block_topk,
-        picks: base.picks,
-        ragged: base.ragged,
-        q_bf16: base.q_bf16,
-        cache,
-        wide,
-    })
+    // Tensor tiles read 16 blocks of bf16 keys in place.
+    let whole = |(layout, context): (&dyn Layout, usize)| {
+        let run = layout.run(context);
+        run >= context || run.is_multiple_of(16 * base.compress)
+    };
+    let tensor = tree.tensor_ops
+        && (base.heads, base.q_bf16, base.k_bf16) == (4, false, true)
+        && cache.is_some_and(whole);
+    let tiles = base.rows.div_ceil(8);
+    let path = if tensor {
+        // Few rows take a threadgroup a slot and tile.
+        let parts = base.rows.min(base.seqs).div_ceil(tiles);
+        Path::Tensor(parts, if tiles > base.seqs { 64 } else { 16 })
+    } else if base.rows <= wide_rows * base.seqs && base.quads(cache.is_some()) {
+        Path::Wide
+    } else {
+        Path::Tile
+    };
+    Some(Site { base, cache, path })
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -314,12 +293,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(fast) = fast_keys {
         drafts[0] = fast;
     }
-    drafts.push(Draft::new(MetalQsaScore(s), score_reads, s.rows * s.blocks));
-    drafts.push(Draft::new(
-        MetalQsaSelect(s),
-        [Read::Draft(1), Read::Node(slots), Read::Node(positions)],
-        s.rows * s.picks,
-    ));
+    let [scores, picks] = [s.base.blocks, s.base.picks].map(|n| s.base.rows * n);
+    drafts.push(Draft::new(MetalQsaScore(s), score_reads, scores));
+    let reads = [Read::Draft(1), Read::Node(slots), Read::Node(positions)];
+    drafts.push(Draft::new(MetalQsaSelect(s), reads, picks));
     Some(drafts)
 }
 
