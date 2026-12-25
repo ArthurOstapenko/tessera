@@ -1,7 +1,7 @@
 //! One batch round over a pluggable slot drafter.
 
 use super::interleave::Work;
-use super::{DualCfg, PackedSlice, hint_prefill_ple, observe_verified, pack_prefill_capped};
+use super::{DualCfg, PackedSlice, observe_verified, pack_prefill_capped};
 use crate::batch_spec::mode::Lone;
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, KeepRule, Verified, retire_finished, verify_rows,
@@ -13,8 +13,8 @@ use tessera_engine_hooks::sample::{
     DEFAULT_PROMPT_LP_MIB, PromptLpPlan, Sampler, emit_prompt_lps, prompt_lp_chunk, send_done,
 };
 use tessera_engine_hooks::{
-    Error, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prompt_tail_split,
-    split_len, yoco_tail_split,
+    Error, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prefill_len,
+    prompt_tail_split, split_len, yoco_tail_split,
 };
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
 use tessera_speculate_core::dflash_ttt::TttState;
@@ -170,6 +170,10 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
     fn yoco_tail(_r: &Round<'a, Self>, _s: &Prefill<Self::Pre>) -> usize {
         0
+    }
+    /// Whether a prefill chunk ending at `end` requests target taps.
+    fn taps_at(_r: &Round<'a, Self>, _s: &Prefill<Self::Pre>, _end: usize) -> bool {
+        true
     }
     /// Grows KV pages for `rows`.
     fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()>;
@@ -407,16 +411,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             }
             return Err(err);
         }
-        hint_prefill_ple(
-            self.core.target,
-            (&packed, !self.prefilling.is_empty()),
-            chunk,
-            |s, next_pos| {
-                let cfg = (chunk, yocos[s.slot as usize], tail);
-                yoco_tail_split(s.request.tokens.len(), s.start_pos, next_pos, cfg)
-            },
-            |s| (s.slot, &s.request.tokens),
-        );
+        self.hint_next_prefill(&packed, chunk, &split_for);
         let launched = D::launch(self, &rows, &packed);
         let launched = match tessera_speculate_core::follow::sync_adopt(self.core.target, launched)
         {
@@ -498,6 +493,87 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             D::draft(self, jobs, &mut taps, host)?;
         }
         Ok(rows.len())
+    }
+
+    fn hint_next_prefill(
+        &mut self,
+        packed: &[Packed<D::Pre>],
+        chunk: usize,
+        split_for: &impl Fn(u32, usize, usize, usize) -> usize,
+    ) {
+        if !self.core.target.has_ple()
+            || !self.active.is_empty()
+            || packed
+                .iter()
+                .any(|s| s.pos0 + s.len >= s.seq.request.tokens.len())
+        {
+            return;
+        }
+        let mut cands: Vec<(usize, u32, &Prefill<D::Pre>, usize)> =
+            Vec::with_capacity(self.prefilling.len() + packed.len());
+        for s in &self.prefilling {
+            if s.request.prompt_logprobs.is_some() {
+                return;
+            }
+            cands.push((
+                s.request.tokens.len().saturating_sub(s.pos),
+                s.slot,
+                s,
+                s.pos,
+            ));
+        }
+        for s in packed {
+            if s.seq.request.prompt_logprobs.is_some() {
+                return;
+            }
+            let end = s.pos0 + s.len;
+            cands.push((
+                s.seq.request.tokens.len().saturating_sub(end),
+                s.seq.slot,
+                &s.seq,
+                end,
+            ));
+        }
+        if cands.len() > 1 && cands.iter().any(|&(rem, _, s, _)| rem == 1 && !D::fast(s)) {
+            return;
+        }
+        cands.sort_by_key(|&(rem, slot, _, _)| (rem, slot));
+        let (mut budget, mut next_rows, mut next_taps) = (chunk, Vec::new(), false);
+        for (_, slot, s, pos0) in cands {
+            if budget == 0 {
+                break;
+            }
+            let n = s.request.tokens.len();
+            if pos0 >= n {
+                continue;
+            }
+            let cap = budget.min(
+                self.core
+                    .target
+                    .bounded_chunk_cap(slot)
+                    .unwrap_or(usize::MAX),
+            );
+            let raw = prefill_len(n, pos0, cap, D::fast(s));
+            let take = split_len(n, pos0, raw, split_for(slot, n, s.start_pos, pos0));
+            if take == 0 {
+                continue;
+            }
+            crate::spec_loop::span(
+                &mut next_rows,
+                slot,
+                pos0,
+                s.request.tokens[pos0..pos0 + take].iter().copied(),
+            );
+            next_taps |= D::taps_at(self, s, pos0 + take);
+            budget -= take;
+        }
+        if !next_rows.is_empty() {
+            if next_taps {
+                self.core.target.hint_ple_linear(next_rows);
+            } else {
+                self.core.target.hint_ple_discard(next_rows);
+            }
+        }
     }
 
     /// Runs one bounded prompt-logprobs chunk for a prefilling prompt.

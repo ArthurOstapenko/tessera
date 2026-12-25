@@ -27,7 +27,7 @@ mod guided;
 #[cfg(test)]
 mod guided_test;
 mod tree;
-use guided::{DFlashTaps, spill_stages};
+use guided::{DFlashTaps, is_sampled_final, spill_stages};
 /// DFlash state of one prefilling prompt.
 pub struct DFlashPre {
     d_base: usize,
@@ -35,9 +35,6 @@ pub struct DFlashPre {
     guided: Option<GuidedSeq>,
     emitted: usize,
     cancelled: bool,
-}
-fn is_sampled_final(s: &Prefill<DFlashPre>) -> bool {
-    (!s.request.fast_greedy() || s.d.guided.is_some()) && s.rem() == 1
 }
 /// DFlash state of one decoding answer.
 pub struct DFlashSlot {
@@ -638,15 +635,17 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()> {
         r.ensure_pages(rows)
     }
+    fn taps_at(r: &Round<'a, Self>, s: &Prefill<DFlashPre>, end: usize) -> bool {
+        end == s.request.tokens.len() || r.ingests(s, end)
+    }
     fn launch(
         r: &mut Round<'a, Self>,
         rows: &[Row],
         packed: &[Packed<DFlashPre>],
     ) -> Res<Option<Launched>> {
-        let need_taps = packed.iter().any(|s| {
-            let end = s.pos0 + s.len;
-            end == s.seq.request.tokens.len() || r.ingests(&s.seq, end)
-        });
+        let need_taps = packed
+            .iter()
+            .any(|s| Self::taps_at(r, &s.seq, s.pos0 + s.len));
         if !need_taps {
             let tail = r.core.target.yoco_tail();
             let early = tail > 0

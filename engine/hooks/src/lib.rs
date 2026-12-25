@@ -716,6 +716,14 @@ pub trait Hooks {
     }
     /// Hints the next prefill chunk for background PLE prefetch.
     fn hint_next_ple(&mut self, _rows: Vec<Row>) {}
+    /// Hints the next linear (tapped) prefill chunk for PLE.
+    fn hint_ple_linear(&mut self, rows: Vec<Row>) {
+        self.hint_next_ple(rows);
+    }
+    /// Hints the next order-free prefill chunk for PLE.
+    fn hint_ple_discard(&mut self, rows: Vec<Row>) {
+        self.hint_next_ple(rows);
+    }
     /// Warms the PLE cache for upcoming rows in background.
     fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.

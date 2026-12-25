@@ -705,6 +705,12 @@ impl Hooks for Engine {
     fn hint_next_ple(&mut self, rows: Vec<Row>) {
         self.hint_next_ple_at(rows, false);
     }
+    fn hint_ple_linear(&mut self, rows: Vec<Row>) {
+        Engine::hint_ple_linear(self, rows);
+    }
+    fn hint_ple_discard(&mut self, rows: Vec<Row>) {
+        Engine::hint_ple_discard(self, rows);
+    }
     fn warm_ple(&mut self, rows: Vec<Row>) {
         Engine::warm_ple(self, rows)
     }

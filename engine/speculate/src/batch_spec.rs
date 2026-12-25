@@ -667,6 +667,33 @@ impl BatchMtp<'_> {
                     return Ok(());
                 }
             }
+            if self.core.target.has_ple()
+                && self.active.is_empty()
+                && !self
+                    .prefilling
+                    .iter()
+                    .any(|s| s.request.prompt_logprobs.is_some())
+            {
+                let next_pos = pos0 + len;
+                let nlen = prefill_len(n, next_pos, chunk, fast);
+                let nlen = split_len(n, next_pos, nlen, split);
+                let nlen =
+                    coalesce_len(&self.draft.coalesce_cuts[seq.slot as usize], next_pos, nlen);
+                let nlen = mark_len(&seq.d.marks, next_pos, nlen);
+                let nlen = if pad_cut_on { pad_cut(nlen) } else { nlen };
+                if nlen > 0 {
+                    let mut next = Vec::with_capacity(nlen);
+                    span(
+                        &mut next,
+                        seq.slot,
+                        next_pos,
+                        seq.request.tokens[next_pos..next_pos + nlen]
+                            .iter()
+                            .copied(),
+                    );
+                    self.core.target.hint_ple_linear(next);
+                }
+            }
             let taps = self.core.target.step_taps_only(&rows);
             let taps = sync_adopt(self.core.target, taps)?;
             let shifted = &seq.request.tokens[pos0 + 1..pos0 + len + 1];

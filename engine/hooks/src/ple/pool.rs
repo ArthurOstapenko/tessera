@@ -16,6 +16,68 @@ pub(crate) struct Span {
     pub(crate) end: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HintMode {
+    Auto,
+    Linear,
+    Discard,
+}
+
+const MAX_SAVE_REWIND: usize = 256;
+
+struct SavedTokens {
+    slots: usize,
+    tails: Vec<(usize, usize, Vec<i32>)>,
+}
+
+impl SavedTokens {
+    fn capture(tokens: &[Vec<i32>], rows: &[crate::Row]) -> Option<Self> {
+        let mut touched: Vec<(usize, usize, bool)> = Vec::new();
+        for r in rows {
+            let s = r.slot as usize;
+            if s >= tokens.len() {
+                continue;
+            }
+            let pos = r.position as usize;
+            let zero = pos == 0;
+            if let Some(e) = touched.iter_mut().find(|e| e.0 == s) {
+                e.1 = e.1.min(pos);
+                e.2 |= zero;
+            } else {
+                touched.push((s, pos, zero));
+            }
+        }
+        let mut tails = Vec::with_capacity(touched.len());
+        for (s, min_pos, has_zero) in touched {
+            let old = &tokens[s];
+            let cut = if has_zero { 0 } else { min_pos.min(old.len()) };
+            if old.len() - cut > MAX_SAVE_REWIND {
+                return None;
+            }
+            let saved = if cut < old.len() {
+                old[cut..].to_vec()
+            } else {
+                Vec::new()
+            };
+            tails.push((s, cut, saved));
+        }
+        Some(Self {
+            slots: tokens.len(),
+            tails,
+        })
+    }
+
+    fn restore(self, inner: &mut super::PleInner) {
+        inner.tokens.truncate(self.slots);
+        for (s, cut, saved) in self.tails {
+            inner.tokens[s].truncate(cut);
+            inner.tokens[s].extend_from_slice(&saved);
+        }
+        inner.prev_pos.truncate(self.slots);
+        inner.prev_pos.fill(u32::MAX);
+    }
+}
+
 enum BgJob {
     Prefetch {
         inner: Box<super::PleInner>,
@@ -23,7 +85,8 @@ enum BgJob {
         filled: usize,
         own: Option<(usize, usize)>,
         inv: Option<Vec<u32>>,
-        saved_lens: Vec<usize>,
+        shard: Option<(usize, usize)>,
+        saved: SavedTokens,
     },
     Warm(Box<super::PleInner>),
 }
@@ -39,17 +102,14 @@ pub(super) struct PrefetchDone {
     filled: usize,
     own: Option<(usize, usize)>,
     inv: Option<Vec<u32>>,
-    saved_lens: Vec<usize>,
+    shard: Option<(usize, usize)>,
+    saved: SavedTokens,
     result: io::Result<Vec<f32>>,
 }
 
 impl PrefetchDone {
     fn rollback(mut self) -> Box<super::PleInner> {
-        self.inner.tokens.truncate(self.saved_lens.len());
-        for (toks, len) in self.inner.tokens.iter_mut().zip(self.saved_lens) {
-            toks.truncate(len);
-        }
-        self.inner.prev_pos.fill(u32::MAX);
+        self.saved.restore(&mut self.inner);
         self.inner
     }
 }
@@ -103,16 +163,18 @@ fn run_bg_job(job: BgJob) -> BgDone {
             filled,
             own,
             inv,
-            saved_lens,
+            shard,
+            saved,
         } => {
-            let result = inner.fill_vec(&rows, filled, own, inv.as_deref(), None);
+            let result = inner.fill_vec(&rows, filled, own, inv.as_deref(), shard);
             BgDone::Prefetch(Box::new(PrefetchDone {
                 inner,
                 rows,
                 filled,
                 own,
                 inv,
-                saved_lens,
+                shard,
+                saved,
                 result,
             }))
         }
@@ -301,14 +363,15 @@ impl StoreState {
         inner
     }
 
-    pub(super) fn take_prefetch(
+    pub(super) fn take_prefetch_vec(
         &mut self,
         bg: Option<&BgWorker>,
         rows: &[crate::Row],
         filled: usize,
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
-    ) -> Option<io::Result<tessera_interp::Tensor>> {
+        shard: Option<(usize, usize)>,
+    ) -> Option<io::Result<Vec<f32>>> {
         let done = match std::mem::replace(self, Self::Empty) {
             Self::Prefetch => match bg.expect("ple bg worker").take() {
                 BgDone::Prefetch(done) => done,
@@ -326,17 +389,30 @@ impl StoreState {
         if done.filled == filled
             && done.own == own
             && done.inv.as_deref() == inv
+            && done.shard == shard
             && done.rows == rows
         {
-            let (width, out_rows) = (done.inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
             *self = Self::Idle(done.inner);
-            return Some(
-                done.result
-                    .map(|out| tessera_interp::Tensor::f32(vec![out_rows, width], out)),
-            );
+            return Some(done.result);
         }
         *self = Self::Idle(done.rollback());
         None
+    }
+
+    pub(super) fn take_prefetch(
+        &mut self,
+        bg: Option<&BgWorker>,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+    ) -> Option<io::Result<tessera_interp::Tensor>> {
+        let res = self.take_prefetch_vec(bg, rows, filled, own, inv, None)?;
+        let Self::Idle(inner) = self else {
+            unreachable!();
+        };
+        let (width, out_rows) = (inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
+        Some(res.map(|out| tessera_interp::Tensor::f32(vec![out_rows, width], out)))
     }
 
     pub(super) fn finish(&mut self, bg: Option<&BgWorker>) {
@@ -395,16 +471,30 @@ impl super::TableReader {
     }
 }
 
-fn distinct_decode_rows(rows: &[crate::Row]) -> bool {
-    if rows.len() > 32 {
-        return false;
-    }
-    for (i, r) in rows.iter().enumerate() {
-        if r.position == 0 {
-            return false;
-        }
-        if rows[..i].iter().any(|prev| prev.slot == r.slot) {
-            return false;
+fn contiguous_slot_runs(rows: &[crate::Row]) -> bool {
+    let mut seen = [0u64; 4];
+    let mut cur_slot = u32::MAX;
+    let mut next_pos = 0u32;
+    for r in rows {
+        if r.slot == cur_slot {
+            if r.position != next_pos {
+                return false;
+            }
+            let Some(p) = next_pos.checked_add(1) else {
+                return false;
+            };
+            next_pos = p;
+        } else {
+            let s = r.slot as usize;
+            if s >= 256 || (seen[s / 64] & (1u64 << (s % 64))) != 0 {
+                return false;
+            }
+            seen[s / 64] |= 1u64 << (s % 64);
+            cur_slot = r.slot;
+            let Some(p) = r.position.checked_add(1) else {
+                return false;
+            };
+            next_pos = p;
         }
     }
     true
@@ -443,26 +533,35 @@ impl super::PleInner {
             let dst = inv.map_or(r, |v| v[r] as usize);
             own.is_none_or(|(lo, hi)| (lo..hi).contains(&dst) || (need_last && r == last_r))
         };
-        if distinct_decode_rows(rows) {
+        if contiguous_slot_runs(rows) {
+            let mut cur_slot = u32::MAX;
+            let mut run_start = 0usize;
+            let mut pos0 = 0usize;
             for (r, row) in rows.iter().enumerate() {
+                if row.slot != cur_slot {
+                    cur_slot = row.slot;
+                    run_start = r;
+                    pos0 = row.position as usize;
+                }
                 if !is_mine(r) {
                     continue;
                 }
                 let s = row.slot as usize;
                 let pos = row.position as usize;
-                let tok = row.token as i32;
                 let win = (pos + 1).min(max_ctx);
                 let start = pos + 1 - win;
                 self.warm_hist.clear();
                 let base = self.tokens.get(s);
-                for p in start..pos {
-                    let t = base
-                        .and_then(|v| v.get(p))
-                        .copied()
-                        .unwrap_or(self.pad_token);
+                for p in start..=pos {
+                    let t = if p >= pos0 {
+                        rows[run_start + (p - pos0)].token as i32
+                    } else {
+                        base.and_then(|v| v.get(p))
+                            .copied()
+                            .unwrap_or(self.pad_token)
+                    };
                     self.warm_hist.push(t);
                 }
-                self.warm_hist.push(tok);
                 super::hash_all_tables(
                     self.tables.iter().map(|t| &t.cfg),
                     &self.warm_hist,
@@ -544,6 +643,26 @@ impl super::PleStore {
         self.bg.as_ref()
     }
 
+    /// Queues the next prefill chunk for background prefetch.
+    pub fn set_hint(&mut self, rows: Vec<crate::Row>) {
+        self.hint = Some((rows, HintMode::Auto));
+    }
+
+    /// Queues a linear (unpermuted) prefill chunk for prefetch.
+    pub fn set_hint_linear(&mut self, rows: Vec<crate::Row>) {
+        self.hint = Some((rows, HintMode::Linear));
+    }
+
+    /// Queues an order-free prefill chunk for background prefetch.
+    pub fn set_hint_discard(&mut self, rows: Vec<crate::Row>) {
+        self.hint = Some((rows, HintMode::Discard));
+    }
+
+    /// Launches background prefetch for any queued prefill chunk.
+    pub fn start_hint(&mut self, bucket: impl FnOnce(usize) -> usize) {
+        self.start_hint_owned(bucket, |_| None);
+    }
+
     /// Prefetches an owned slice of the next chunk.
     pub fn start_hint_owned(
         &mut self,
@@ -559,44 +678,93 @@ impl super::PleStore {
         bucket: impl FnOnce(usize) -> usize,
         plan: impl FnOnce(&[crate::Row], usize) -> (Option<(usize, usize)>, Option<Vec<u32>>),
     ) {
-        if let Some(rows) = self.hint.take() {
+        self.start_hint_plan(bucket, |rows, nf, _, _| plan(rows, nf));
+    }
+
+    /// Prefetches the next chunk, passing `(allow_zz, force_zz)` flags.
+    pub fn start_hint_plan(
+        &mut self,
+        bucket: impl FnOnce(usize) -> usize,
+        plan: impl FnOnce(
+            &[crate::Row],
+            usize,
+            bool,
+            bool,
+        ) -> (Option<(usize, usize)>, Option<Vec<u32>>),
+    ) {
+        if let Some((rows, mode)) = self.hint.take() {
             let filled = bucket(rows.len());
-            let (own, inv) = plan(&rows, filled);
+            let (allow_zz, force_zz) = match mode {
+                HintMode::Auto => (true, false),
+                HintMode::Linear => (false, false),
+                HintMode::Discard => (true, true),
+            };
+            let (own, inv) = plan(&rows, filled, allow_zz, force_zz);
             if !super::valid_inv(rows.len(), Some(filled), inv.as_deref()) {
                 return;
             }
-            self.prefetch_next_inv(rows, filled, own, inv);
+            self.prefetch_next_inv(rows, filled, own, inv, None);
         }
     }
 
-    pub(super) fn prefetch_next_inv(
+    /// Prefetches this rank's head shard in background for decode.
+    pub fn prefetch_head_shard(&mut self, rows: Vec<crate::Row>, rank: usize, world: usize) {
+        if rows.is_empty() || self.last_warm == rows {
+            return;
+        }
+        self.last_warm.clear();
+        self.last_warm.extend_from_slice(&rows);
+        let filled = rows.len();
+        if !self.launch_prefetch(rows.clone(), filled, None, None, Some((rank, world))) {
+            let warm_ok = self
+                .state
+                .reclaim(self.bg.as_ref())
+                .prepare_warm_rows(&rows, None, None);
+            if warm_ok {
+                self.submit_warm();
+            }
+        }
+    }
+
+    fn submit_warm(&mut self) {
+        let inner = self.state.take_idle(self.bg.as_ref());
+        let ka = self.bg.is_none().then(|| first_direct(&inner)).flatten();
+        if let Some(bg) = self.ensure_bg(ka) {
+            bg.submit(BgJob::Warm(inner));
+            self.state = StoreState::Warm;
+        } else {
+            let BgDone::Warm(inner) = run_bg_job(BgJob::Warm(inner)) else {
+                unreachable!();
+            };
+            self.state = StoreState::Idle(inner);
+        }
+    }
+
+    fn launch_prefetch(
         &mut self,
         rows: Vec<crate::Row>,
         filled: usize,
         own: Option<(usize, usize)>,
         inv: Option<Vec<u32>>,
-    ) {
+        shard: Option<(usize, usize)>,
+    ) -> bool {
         if rows.is_empty() {
-            return;
+            return false;
         }
-        self.last_warm.clear();
         let inner = self.state.reclaim(self.bg.as_ref());
-        if rows.iter().any(|r| {
-            r.position == 0
-                || (r.position as usize) < inner.tokens.get(r.slot as usize).map_or(0, Vec::len)
-        }) {
-            return;
-        }
+        let Some(saved) = SavedTokens::capture(&inner.tokens, &rows) else {
+            return false;
+        };
         let inner = self.state.take_idle(self.bg.as_ref());
         let ka = self.bg.is_none().then(|| first_direct(&inner)).flatten();
-        let saved_lens: Vec<usize> = inner.tokens.iter().map(Vec::len).collect();
         let job = BgJob::Prefetch {
             inner,
             rows,
             filled,
             own,
             inv,
-            saved_lens,
+            shard,
+            saved,
         };
         self.state = if let Some(bg) = self.ensure_bg(ka) {
             bg.submit(job);
@@ -607,6 +775,19 @@ impl super::PleStore {
                 BgDone::Warm(inner) => StoreState::Idle(inner),
             }
         };
+        true
+    }
+
+    pub(super) fn prefetch_next_inv(
+        &mut self,
+        rows: Vec<crate::Row>,
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<Vec<u32>>,
+        shard: Option<(usize, usize)>,
+    ) {
+        self.last_warm.clear();
+        let _ = self.launch_prefetch(rows, filled, own, inv, shard);
     }
 
     /// Whether a background prefetch or warm task is in flight.
@@ -643,17 +824,7 @@ impl super::PleStore {
         {
             return;
         }
-        let inner = self.state.take_idle(self.bg.as_ref());
-        let ka = self.bg.is_none().then(|| first_direct(&inner)).flatten();
-        if let Some(bg) = self.ensure_bg(ka) {
-            bg.submit(BgJob::Warm(inner));
-            self.state = StoreState::Warm;
-        } else {
-            let BgDone::Warm(inner) = run_bg_job(BgJob::Warm(inner)) else {
-                unreachable!();
-            };
-            self.state = StoreState::Idle(inner);
-        }
+        self.submit_warm();
     }
 
     /// Fills owned (or full) embeddings, padding the tail.

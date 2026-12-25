@@ -150,6 +150,16 @@ impl<'a> Round<'a, DFlash<'a>> {
                 }
             }
         }
+        if let Some(tree) = &self.active[job.active_idx].d.pending_tree
+            && self.core.target.has_ple()
+        {
+            let s = &self.active[job.active_idx].seq;
+            let mut rows = Vec::with_capacity(tree.len());
+            span(&mut rows, s.slot, s.start, tree.tokens().iter().copied());
+            self.core.target.warm_ple(rows);
+        } else {
+            self.warm_ple(finished);
+        }
         let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(&*self.core.target) {
             SpecStats::record_draft_ms(draft_ms);

@@ -2,7 +2,7 @@
 
 use crate::{PleStore, Row, ranks};
 pub(crate) use tessera_engine_hooks::ple::owned_slice;
-use tessera_engine_hooks::ple::{pack_f32_bytes, ple_is_owned, scatter_head_shards};
+use tessera_engine_hooks::ple::{f32_ne_bytes, ple_is_owned, scatter_head_shards};
 use tessera_graph::{DType, Role};
 use tessera_mem::Tensor;
 
@@ -101,6 +101,18 @@ impl crate::Engine {
         self.hint_next_ple_at(rows, true);
     }
 
+    pub(crate) fn hint_ple_linear(&mut self, rows: Vec<Row>) {
+        if let Some(ple) = &mut self.ple {
+            ple.set_hint_linear(rows);
+        }
+    }
+
+    pub(crate) fn hint_ple_discard(&mut self, rows: Vec<Row>) {
+        if let Some(ple) = &mut self.ple {
+            ple.set_hint_discard(rows);
+        }
+    }
+
     fn owned_ple_range(
         &self,
         entry: usize,
@@ -119,7 +131,7 @@ impl crate::Engine {
         even_own_range(&self.device, nf)
     }
 
-    /// Warms the attached PLE cache for upcoming rows in background.
+    /// Warms or prefetches the attached PLE store in background.
     pub fn warm_ple(&mut self, rows: Vec<crate::Row>) {
         if self.ple.is_none() || rows.is_empty() {
             return;
@@ -132,8 +144,18 @@ impl crate::Engine {
             .filter_map(|(i, p)| (p.role == Role::Ple).then_some(i))
             .collect();
         let own = self.owned_ple_range(self.full, &ple_ports, filled);
+        let world = self.device.ranks();
+        let rank = self.device.rank as usize;
+        let use_shard = own.is_none()
+            && self.control.is_some()
+            && filled <= tessera_engine_hooks::ple::HEAD_SHARD_MAX_ROWS
+            && self.ple.as_ref().is_some_and(|p| p.can_head_shard(world));
         if let Some(ple) = &mut self.ple {
-            ple.warm_rows_owned(&rows, own);
+            if use_shard {
+                ple.prefetch_head_shard(rows, rank, world);
+            } else {
+                ple.warm_rows_owned(&rows, own);
+            }
         }
     }
 
@@ -163,13 +185,17 @@ impl crate::Engine {
             (&self.graph, &self.owned, &self.split, &self.split_owned);
         let dev = &self.device;
         if let Some(ple) = &mut self.ple {
-            ple.start_hint_inv(
+            ple.start_hint_plan(
                 |n| buckets.prompt(n),
-                |rows, nf| {
+                |rows, nf, allow_zz, force_zz| {
                     let own = (hint_owned && own_min != 0 && nf >= own_min)
                         .then(|| even_own_range(dev, nf))
                         .flatten();
-                    let inv = if can_zz && nf == rows.len() && ranks::pool_aligned(rows, zz_ratio) {
+                    let inv = if allow_zz
+                        && can_zz
+                        && nf == rows.len()
+                        && ranks::pool_aligned(rows, zz_ratio)
+                    {
                         let mut dummy = Vec::new();
                         let variants = (base, owned, split, split_owned);
                         let g = ranks::pick_graph(variants, dev, allow_split, nf, &mut dummy);
@@ -178,7 +204,9 @@ impl crate::Engine {
                             1 => 1,
                             _ => 0,
                         };
-                        if chunks > 0 && (discard_outputs || ranks::order_free(g, entry, wants)) {
+                        if chunks > 0
+                            && (force_zz || discard_outputs || ranks::order_free(g, entry, wants))
+                        {
                             ranks::zigzag_order(nf, chunks, dev.division().ranks(), page, zz_ratio)
                                 .map(|(_, inv)| inv)
                         } else {
@@ -271,20 +299,33 @@ impl crate::Engine {
             && self.ple.as_ref().is_some_and(|p| p.can_head_shard(world));
         let t0 = std::time::Instant::now();
         let out = if use_shard {
+            let used = rows.len();
             let ple = self.ple.as_mut().expect("ple store checked");
-            match ple.fill_head_shard(rows, filled, rank, world) {
+            match ple.fill_head_shard(rows, used, rank, world) {
                 Ok(mine) => {
-                    let bytes = pack_f32_bytes(&mine);
-                    let parts = self.exchange(&bytes)?;
+                    let parts = self.exchange(f32_ne_bytes(&mine))?;
                     let (meta, embed_dim) =
                         self.ple.as_ref().expect("ple store checked").shard_layout();
-                    scatter_head_shards(meta, &parts, filled, embed_dim, world)?
+                    scatter_head_shards(meta, &parts, (used, filled), embed_dim, world)?
                 }
                 Err(e) => {
                     let _ = self.exchange(&[]);
                     return Err(e.into());
                 }
             }
+        } else if slice_own.is_some()
+            && self.control.is_some()
+            && self
+                .ple
+                .as_ref()
+                .is_some_and(|p| p.has_sharded_scales(world))
+            && let Some(mut ple) = self.ple.take()
+        {
+            let res = ple.fill_owned_synced(rows, filled, slice_own, inv, (rank, world), |b| {
+                self.exchange(b)
+            });
+            self.ple = Some(ple);
+            res?
         } else {
             let ple = self.ple.as_mut().expect("ple store checked");
             ple.fill_owned_inv(rows, filled, slice_own, inv)?

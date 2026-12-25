@@ -57,7 +57,7 @@ fn batch_multi_round_fidelity() {
     let direct = open_direct(&path, raw.len() as u64, 0);
     let mut pool = None;
     let mut cold = Vec::new();
-    for (round, count) in [(0, 4usize), (1, 600), (2, 2560), (3, 2560)] {
+    for (round, count) in [(0, 4usize), (1, 192), (2, 600), (3, 2560), (4, 2560)] {
         let mut buf = vec![0u8; count * ROW_BYTES];
         let spans = make_spans(&file, direct.as_deref(), &mut buf, count, round * 13);
         read_multi(&mut pool, &spans, &mut cold).unwrap();
@@ -116,6 +116,15 @@ fn linux_check(file: &Arc<File>, direct: Option<&File>, raw: &[u8]) {
     let Some(mut ring) = DirectRing::try_new() else {
         return;
     };
+    if direct.is_some() {
+        for (count, shift) in [(4usize, 1), (320, 7)] {
+            let mut dbuf = vec![0u8; count * ROW_BYTES];
+            let dspans = make_spans(file, direct, &mut dbuf, count, shift);
+            ring.read_all(&dspans).unwrap();
+            check_rows(raw, &dbuf, count, shift);
+        }
+        let _ = ring.is_buf_registered();
+    }
     let mut pbuf = vec![0u8; 32 * ROW_BYTES];
     let pspans = make_spans(file, None, &mut pbuf, 32, 3);
     let h0 = spawn_helper_with(|| (), |_, _| panic!("injected uring worker panic")).unwrap();

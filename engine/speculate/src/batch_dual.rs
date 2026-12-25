@@ -916,36 +916,6 @@ pub(crate) fn pack_prefill_capped<P>(
     (rows, packed)
 }
 
-/// Hints the next chunk of a lone prompt to PLE.
-pub(crate) fn hint_prefill_ple<P>(
-    target: &mut dyn Hooks,
-    (packed, more): (&[PackedSlice<P>], bool),
-    chunk: usize,
-    next_split: impl FnOnce(&P, usize) -> usize,
-    seq_of: impl Fn(&P) -> (u32, &[u32]),
-) {
-    let [s] = packed else {
-        return;
-    };
-    if more || !target.has_ple() {
-        return;
-    }
-    let (slot, tokens) = seq_of(&s.seq);
-    let end = s.pos0 + s.len;
-    let raw = tokens.len().saturating_sub(end).min(chunk);
-    let take = split_len(tokens.len(), end, raw, next_split(&s.seq, end));
-    if take > 0 {
-        let mut next = Vec::with_capacity(take);
-        span(
-            &mut next,
-            slot,
-            end,
-            tokens[end..end + take].iter().copied(),
-        );
-        target.hint_next_ple(next);
-    }
-}
-
 /// Runs target prefill with taps, sampling finals when present.
 pub(crate) fn run_prefill_taps<P>(
     target: &mut dyn Hooks,

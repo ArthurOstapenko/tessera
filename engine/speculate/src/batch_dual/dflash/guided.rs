@@ -1,6 +1,6 @@
 //! Guided prefill, fast-forwarding verify, and DFlash tap sync.
 
-use super::{DFlash, DFlashJob, DFlashPre, DFlashSeq, is_sampled_final};
+use super::{DFlash, DFlashJob, DFlashPre, DFlashSeq};
 use crate::batch_dual::round::{Prefill, Round, RoundEnd};
 use crate::batch_dual::{ChunkTaps, observe_verified, taps_slice};
 use crate::batch_spec::guided::{long_queue_rows, settle_batch, sync_batch_plan};
@@ -16,6 +16,10 @@ use tessera_engine_hooks::{Allowed, Error, Hooks, Row, TapsBuf, TapsIn, TokenLog
 use tessera_lower::Wants;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_draft::{Drafter, TapJob};
+
+pub(super) fn is_sampled_final(s: &Prefill<DFlashPre>) -> bool {
+    (!s.request.fast_greedy() || s.d.guided.is_some()) && s.rem() == 1
+}
 
 /// Moves device-staged taps to the host. True when any moved.
 pub(super) fn spill_stages(
@@ -606,6 +610,28 @@ impl<'a> Round<'a, DFlash<'a>> {
                 .collect();
             if picks.is_empty() {
                 break;
+            }
+            if self.core.target.has_ple() {
+                let mut rows = Vec::new();
+                for (job, (toks, _)) in jobs.iter().zip(raw.iter()) {
+                    let s = &self.active[job.active_idx].seq;
+                    let room = s.room(self.core.max_ctx);
+                    rows.push(Row {
+                        slot: s.slot,
+                        position: s.start as u32,
+                        token: s.anchor,
+                    });
+                    for (k, &token) in toks.iter().take(room).enumerate() {
+                        rows.push(Row {
+                            slot: s.slot,
+                            position: (s.start + 1 + k) as u32,
+                            token,
+                        });
+                    }
+                }
+                if !rows.is_empty() {
+                    self.core.target.warm_ple(rows);
+                }
             }
             if refill {
                 let mut ref_seeds: Vec<Vec<u32>> = Vec::with_capacity(picks.len());

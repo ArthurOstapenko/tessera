@@ -64,6 +64,14 @@ impl Hooks for Shaped<'_> {
         Hooks::hint_next_ple(self.inner, rows);
     }
 
+    fn hint_ple_linear(&mut self, rows: Vec<Row>) {
+        Hooks::hint_ple_linear(self.inner, rows);
+    }
+
+    fn hint_ple_discard(&mut self, rows: Vec<Row>) {
+        Hooks::hint_ple_discard(self.inner, rows);
+    }
+
     fn step_verify_rows(
         &mut self,
         rows: &[Row],

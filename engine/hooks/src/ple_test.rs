@@ -411,7 +411,7 @@ fn ple_sharded_tables() {
 
 #[test]
 fn ple_shard_and_inv() {
-    use crate::ple::{pack_f32_bytes, scatter_head_shards};
+    use crate::ple::{f32_ne_bytes, scatter_head_shards};
     let dir = Scratch::new("ple-shard-inv");
     let (n_rows, dim) = (64usize, 32usize);
     let mut raw = vec![0u8; n_rows * (dim + 1)];
@@ -444,10 +444,10 @@ fn ple_shard_and_inv() {
     let parts: Vec<_> = stores
         .iter_mut()
         .enumerate()
-        .map(|(rk, s)| pack_f32_bytes(&s.fill_head_shard(&rows, 8, rk, 4).unwrap()))
+        .map(|(rk, s)| f32_ne_bytes(&s.fill_head_shard(&rows, 8, rk, 4).unwrap()).to_vec())
         .collect();
     let (meta, edim) = stores[0].shard_layout();
-    let got = scatter_head_shards(meta, &parts, 8, edim, 4).unwrap();
+    let got = scatter_head_shards(meta, &parts, (8, 8), edim, 4).unwrap();
     let wf = want.floats().unwrap();
     assert_eq!(got.floats().unwrap(), wf);
     let (perm, inv) = ([0, 1, 6, 7, 2, 3, 4, 5], [0, 1, 4, 5, 6, 7, 2, 3]);

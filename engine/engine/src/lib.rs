@@ -853,15 +853,19 @@ impl Engine {
         );
         let ple_own = ple::owned_slice(&self.device, graph, s.entry, &s.ple_feeds, filled);
         let inv = s.order.as_ref().map(|(_, i)| i.as_slice());
-        if !s.ple_feeds.is_empty()
-            && (rows.len() > 1 || self.plans.len() == 0)
-            && let Some(ple) = &mut self.ple
-            && !ple.is_busy()
-        {
-            ple.warm_rows_inv(rows, ple_own, inv);
-        }
         Self::maybe_trim_pressure(&mut self.pressure_steps, &mut self.plans, &mut *self.runner)?;
-        let (start, v, hits0) = (Instant::now(), &[Context, Segments], self.plans.hits);
+        let v = &[Context, Segments];
+        if !s.ple_feeds.is_empty() && self.ple.as_ref().is_some_and(|p| !p.is_busy()) {
+            let key = self
+                .plans
+                .plan_key(graph, s.entry, wants, &s.sizes, v, &self.device);
+            if self.plans.peek_plan(&key).is_none()
+                && let Some(ple) = &mut self.ple
+            {
+                ple.warm_rows_inv(rows, ple_own, inv);
+            }
+        }
+        let (start, hits0) = (Instant::now(), self.plans.hits);
         let p = self
             .plans
             .wanting_shared(graph, s.entry, wants, &s.sizes, v, &self.device);

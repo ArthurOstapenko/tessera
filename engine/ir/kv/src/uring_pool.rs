@@ -58,7 +58,8 @@ pub(crate) mod linux {
     const EINVAL: i32 = -22;
     const RING_DEPTH: u32 = 256;
     const REAP_BATCH: u32 = 32;
-    const PAR_MIN_SPANS: usize = 2048;
+    const PAR_MIN_SPANS: usize = 512;
+    const SPANS_PER_WORKER: usize = 256;
     const MAX_WORKERS: usize = 8;
     const SLAB_ALIGN: usize = 4096;
     const MIN_DIRECT_ALIGN: usize = 512;
@@ -134,11 +135,22 @@ pub(crate) mod linux {
     pub(crate) struct DirectRing {
         ring: RawRing,
         slab: Slab,
+        buf_reg: bool,
+        reg_failed: bool,
         align: usize,
         slots: Vec<Slot>,
         free_slots: Vec<u16>,
         fallbacks: Vec<usize>,
         _not_send: PhantomData<*const ()>,
+    }
+
+    impl Drop for DirectRing {
+        fn drop(&mut self) {
+            if self.buf_reg {
+                self.ring.unregister_buffers();
+                self.buf_reg = false;
+            }
+        }
     }
 
     impl DirectRing {
@@ -152,6 +164,8 @@ pub(crate) mod linux {
             Some(Self {
                 ring,
                 slab: Slab::new(),
+                buf_reg: false,
+                reg_failed: false,
                 align: MIN_DIRECT_ALIGN,
                 slots: Vec::with_capacity(cap),
                 free_slots: Vec::with_capacity(cap),
@@ -160,7 +174,32 @@ pub(crate) mod linux {
             })
         }
 
-        fn read_all(&mut self, spans: &[SpanIo]) -> io::Result<()> {
+        fn ensure_slab(&mut self, total: usize) -> *mut u8 {
+            if total == 0 {
+                return ptr::null_mut();
+            }
+            if total > self.slab.cap {
+                if self.buf_reg {
+                    self.ring.unregister_buffers();
+                    self.buf_reg = false;
+                }
+                self.slab.ensure(total);
+                self.reg_failed = false;
+            }
+            if !self.buf_reg && !self.reg_failed && self.slab.cap > 0 {
+                // SAFETY: Ring is idle and slab stays live until unregistered.
+                self.buf_reg = unsafe { self.ring.register_buffer(self.slab.ptr, self.slab.cap) };
+                self.reg_failed = !self.buf_reg;
+            }
+            self.slab.ptr
+        }
+
+        #[cfg(test)]
+        pub(crate) fn is_buf_registered(&self) -> bool {
+            self.buf_reg
+        }
+
+        pub(crate) fn read_all(&mut self, spans: &[SpanIo]) -> io::Result<()> {
             if spans.is_empty() {
                 return Ok(());
             }
@@ -206,11 +245,8 @@ pub(crate) mod linux {
             let pad_slab_off = slot_count * slot_stride;
             let pad_align = self.align;
             let total_slab = pad_slab_off + pad_count * pad_align;
-            let slab_ptr = if total_slab > 0 {
-                self.slab.ensure(total_slab)
-            } else {
-                ptr::null_mut()
-            };
+            let slab_ptr = self.ensure_slab(total_slab);
+            let buf_reg = self.buf_reg;
             self.slots.clear();
             self.slots.resize(slot_count, Slot::default());
             self.free_slots.clear();
@@ -286,7 +322,11 @@ pub(crate) mod linux {
                                 direct,
                                 active: true,
                             };
-                            g.0.stage_read(fd, off, addr, len, slot_id as u64);
+                            if direct && buf_reg {
+                                g.0.stage_read_fixed(fd, off, addr, len, slot_id as u64);
+                            } else {
+                                g.0.stage_read(fd, off, addr, len, slot_id as u64);
+                            }
                         }
                         if !padded && pad_count > 0 {
                             padded = true;
@@ -298,7 +338,17 @@ pub(crate) mod linux {
                                     let addr = unsafe {
                                         slab_ptr.add(pad_slab_off + p * pad_align) as u64
                                     };
-                                    g.0.stage_read(pfd, off, addr, pad_align as u32, u64::MAX);
+                                    if buf_reg {
+                                        g.0.stage_read_fixed(
+                                            pfd,
+                                            off,
+                                            addr,
+                                            pad_align as u32,
+                                            u64::MAX,
+                                        );
+                                    } else {
+                                        g.0.stage_read(pfd, off, addr, pad_align as u32, u64::MAX);
+                                    }
                                 }
                             }
                         }
@@ -542,7 +592,7 @@ pub(crate) mod linux {
             std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .min(MAX_WORKERS)
-                .min(spans.len() / 512)
+                .min(1 + spans.len() / SPANS_PER_WORKER)
                 .max(1)
         } else {
             1

@@ -391,6 +391,16 @@ impl super::PleStore {
         world: usize,
     ) -> io::Result<Vec<f32>> {
         self.last_warm.clear();
+        if let Some(res) = self.state.take_prefetch_vec(
+            self.bg.as_ref(),
+            rows,
+            filled,
+            None,
+            None,
+            Some((rank, world)),
+        ) {
+            return res;
+        }
         self.state
             .reclaim(self.bg.as_ref())
             .fill_vec(rows, filled, None, None, Some((rank, world)))

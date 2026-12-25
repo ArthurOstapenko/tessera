@@ -181,3 +181,138 @@ fn fill_owned_matches_full() {
         }
     }
 }
+
+#[test]
+fn shard_prefetch_and_pad() {
+    use super::{f32_ne_bytes, scatter_head_shards};
+    let dir = Scratch::new("ple-shard-pref");
+    let (_, mut cfg) = super::ple_table_in(&dir);
+    (cfg.stop_at_eos, cfg.cache_rows) = (false, 256);
+    let mut full = crate::PleStore::open(cfg.clone()).unwrap();
+    let p0 = [r(0, 1, 0), r(0, 2, 1), r(0, 3, 2), r(0, 4, 3), r(1, 5, 0)];
+    let wrong = vec![r(0, 9, 2), r(0, 10, 3), r(1, 11, 1)];
+    let actual = vec![r(0, 12, 2), r(0, 13, 3), r(0, 14, 4), r(1, 8, 1)];
+    full.fill(&p0, 8).unwrap();
+    let mut layout = None;
+    let parts: Vec<_> = (0..4)
+        .map(|rk| {
+            let mut s = crate::PleStore::open(cfg.clone()).unwrap();
+            s.set_rank_shard(rk, 4);
+            s.fill_head_shard(&p0, p0.len(), rk, 4).unwrap();
+            s.prefetch_head_shard(wrong.clone(), rk, 4);
+            s.prefetch_head_shard(actual.clone(), rk, 4);
+            assert!(s.is_busy());
+            let v = s.fill_head_shard(&actual, actual.len(), rk, 4).unwrap();
+            let (m, d) = s.shard_layout();
+            layout = Some((m.to_vec(), d));
+            f32_ne_bytes(&v).to_vec()
+        })
+        .collect();
+    let (meta, edim) = layout.unwrap();
+    let got = scatter_head_shards(&meta, &parts, (actual.len(), 8), edim, 4).unwrap();
+    assert_eq!(
+        got.floats().unwrap(),
+        full.fill(&actual, 8).unwrap().floats().unwrap()
+    );
+    let mut seen = Vec::new();
+    for m in 0..3 {
+        match m {
+            0 => full.set_hint(actual.clone()),
+            1 => full.set_hint_linear(actual.clone()),
+            _ => full.set_hint_discard(actual.clone()),
+        }
+        full.start_hint_plan(
+            |n| n,
+            |_, _, a, f| {
+                seen.push((a, f));
+                (None, None)
+            },
+        );
+    }
+    assert_eq!(seen, [(true, false), (false, false), (true, true)]);
+}
+
+#[test]
+fn synced_owned_peer_scales() {
+    use std::sync::{Arc, Barrier, Mutex};
+    let dir = Scratch::new("ple-peer-scales");
+    let (dim, heads, per_h) = (64usize, 8usize, 11usize);
+    let total_rows = heads * per_h;
+    let (data_len, scale_len) = (total_rows * dim, total_rows * (dim / 32));
+    let mut raw = vec![0u8; data_len + scale_len];
+    for (i, b) in raw[..data_len].iter_mut().enumerate() {
+        *b = ((i * 37 + 13) % 120) as u8;
+    }
+    for (i, b) in raw[data_len..].iter_mut().enumerate() {
+        *b = 120 + (i % 15) as u8;
+    }
+    let path = dir.join("e8m0.bin");
+    std::fs::write(&path, &raw).unwrap();
+    let tbl = crate::PleTable {
+        shards: vec![
+            crate::PleShard::new(path, 0, total_rows as u64).with_scale_offset(data_len as u64),
+        ],
+        format: crate::PleRowFormat::Fp8E8m0Group32,
+        multipliers: vec![101, 211, 307],
+        offsets: (0..heads as i64).map(|h| h * per_h as i64).collect(),
+        vocab_sizes: vec![per_h as i64; heads],
+        token_map: None,
+        row_dim: None,
+        cache_rows: None,
+        trellis: None,
+    };
+    let cfg = crate::PleConfig::single(tbl, 0, dim, 8);
+    let rows: Vec<_> = (0..16u32).map(|p| r(0, (p * 5 + 3) % 31, p)).collect();
+    let rows2: Vec<_> = (16..28u32).map(|p| r(0, (p * 7 + 1) % 31, p)).collect();
+    let mut ref_store = crate::PleStore::open(cfg.clone()).unwrap();
+    let want1 = ref_store.fill(&rows, 16).unwrap();
+    let want2 = ref_store.fill(&rows2, 16).unwrap();
+    let (w, w1, w2) = (
+        want1.shape[1],
+        want1.floats().unwrap(),
+        want2.floats().unwrap(),
+    );
+    let b1 = Arc::new(Barrier::new(4));
+    let b2 = Arc::new(Barrier::new(4));
+    let slots = Arc::new(Mutex::new(vec![Vec::<u8>::new(); 4]));
+    let xchg = |rk: usize, b1: &Barrier, b2: &Barrier, slots: &Mutex<Vec<Vec<u8>>>, m: &[u8]| {
+        slots.lock().unwrap()[rk] = m.to_vec();
+        b1.wait();
+        let out = slots.lock().unwrap().clone();
+        b2.wait();
+        Ok::<_, std::io::Error>(out)
+    };
+    std::thread::scope(|sc| {
+        for rk in 0..4usize {
+            let (cfg, rows, rows2) = (cfg.clone(), &rows, &rows2);
+            let (b1, b2, slots) = (Arc::clone(&b1), Arc::clone(&b2), Arc::clone(&slots));
+            sc.spawn(move || {
+                let mut st = crate::PleStore::open(cfg).unwrap();
+                st.set_rank_shard(rk, 4);
+                let own = (rk * 4, (rk + 1) * 4);
+                let got1 = st
+                    .fill_owned_synced(rows, 16, Some(own), None, (rk, 4), |m| {
+                        xchg(rk, &b1, &b2, &slots, m)
+                    })
+                    .unwrap();
+                assert_eq!(got1.floats().unwrap(), &w1[own.0 * w..own.1 * w]);
+                let (rem, disk) = st.remote_scale_counts();
+                assert!(rem > 0 && disk == 0, "rk={rk} rem={rem} disk={disk}");
+                // Rank 0 prefetches rows2 while rank 3 drops scales.
+                if rk == 0 {
+                    st.set_hint(rows2.clone());
+                    st.start_hint_owned(|_| 16, |_| Some(own));
+                }
+                if rk == 3 {
+                    st.drop_scale_caches();
+                }
+                let got2 = st
+                    .fill_owned_synced(rows2, 16, Some(own), None, (rk, 4), |m| {
+                        xchg(rk, &b1, &b2, &slots, m)
+                    })
+                    .unwrap();
+                assert_eq!(got2.floats().unwrap(), &w2[own.0 * w..own.1 * w]);
+            });
+        }
+    });
+}

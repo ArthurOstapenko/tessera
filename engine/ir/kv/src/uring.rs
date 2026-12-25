@@ -97,14 +97,18 @@ pub(crate) mod raw {
     const SYS_IO_URING_ENTER: c_long = 426;
     const SYS_IO_URING_REGISTER: c_long = 427;
 
+    const IORING_OP_READ_FIXED: u8 = 4;
     const IORING_OP_READ: u8 = 22;
     const IORING_ENTER_GETEVENTS: u32 = 1;
     const IORING_FEAT_SINGLE_MMAP: u32 = 1;
     const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
     const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
     const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+    const IORING_REGISTER_BUFFERS: u32 = 0;
+    const IORING_UNREGISTER_BUFFERS: u32 = 1;
     const IORING_REGISTER_PROBE: u32 = 8;
     const IO_URING_OP_SUPPORTED: u16 = 1;
+    const MAX_REG_BUF_LEN: usize = 1 << 30;
 
     const IORING_OFF_SQ_RING: i64 = 0;
     const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
@@ -184,7 +188,17 @@ pub(crate) mod raw {
         len: u32,
         rw_flags: i32,
         user_data: u64,
-        pad: [u64; 3],
+        buf_index: u16,
+        personality: u16,
+        splice_fd_in: i32,
+        pad: [u64; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoVec {
+        base: *mut c_void,
+        len: usize,
     }
 
     #[repr(C)]
@@ -215,6 +229,8 @@ pub(crate) mod raw {
 
     const _: () = assert!(
         size_of::<Sqe>() == 64
+            && std::mem::offset_of!(Sqe, buf_index) == 40
+            && size_of::<IoVec>() == 16
             && size_of::<Cqe>() == 16
             && size_of::<Params>() == 120
             && size_of::<Probe>() == 16 + 32 * 8
@@ -485,6 +501,67 @@ pub(crate) mod raw {
             self.sq_tail = head;
         }
 
+        /// Registers one fixed slab buffer while idle.
+        pub(crate) unsafe fn register_buffer(&mut self, ptr: *mut u8, len: usize) -> bool {
+            if self.live() != 0 || ptr.is_null() || len == 0 || len > MAX_REG_BUF_LEN {
+                return false;
+            }
+            let iov = IoVec {
+                base: ptr.cast::<c_void>(),
+                len,
+            };
+            for _ in 0..4 {
+                // SAFETY: `iov` stays valid until unregistered or ring closes.
+                let r = unsafe {
+                    syscall(
+                        SYS_IO_URING_REGISTER,
+                        self.fd.0 as c_uint,
+                        IORING_REGISTER_BUFFERS as c_uint,
+                        (&raw const iov).cast::<c_void>(),
+                        1 as c_uint,
+                    )
+                };
+                if r == 0 {
+                    return true;
+                }
+                if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+                    return false;
+                }
+            }
+            false
+        }
+
+        /// Unregisters the fixed slab buffer while idle.
+        pub(crate) fn unregister_buffers(&mut self) {
+            debug_assert_eq!(self.live(), 0);
+            for _ in 0..4 {
+                // SAFETY: Valid ring fd with zero inflight operations.
+                let r = unsafe {
+                    syscall(
+                        SYS_IO_URING_REGISTER,
+                        self.fd.0 as c_uint,
+                        IORING_UNREGISTER_BUFFERS as c_uint,
+                        std::ptr::null::<c_void>(),
+                        0 as c_uint,
+                    )
+                };
+                if r == 0 || io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+                    break;
+                }
+            }
+        }
+
+        fn push_sqe(&mut self, sqe: Sqe) {
+            let sq_idx = self.sq_tail & self.sq_mask;
+            // SAFETY: `sq_idx` is unowned by kernel while `pending < sq_entries`.
+            unsafe {
+                self.sqes.add(sq_idx as usize).write(sqe);
+                self.sq_array.add(sq_idx as usize).write(sq_idx);
+            }
+            self.sq_tail = self.sq_tail.wrapping_add(1);
+            self.pending += 1;
+        }
+
         pub(crate) fn stage_read(
             &mut self,
             fd: c_int,
@@ -493,26 +570,35 @@ pub(crate) mod raw {
             len: u32,
             user_data: u64,
         ) {
-            let sq_idx = self.sq_tail & self.sq_mask;
-            let sqe = Sqe {
+            self.push_sqe(Sqe {
                 opcode: IORING_OP_READ,
-                flags: 0,
-                ioprio: 0,
                 fd,
                 off,
                 addr,
                 len,
-                rw_flags: 0,
                 user_data,
-                pad: [0; 3],
-            };
-            // SAFETY: `sq_idx` is unowned by kernel while `pending < sq_entries`.
-            unsafe {
-                self.sqes.add(sq_idx as usize).write(sqe);
-                self.sq_array.add(sq_idx as usize).write(sq_idx);
-            }
-            self.sq_tail = self.sq_tail.wrapping_add(1);
-            self.pending += 1;
+                ..Sqe::default()
+            });
+        }
+
+        pub(crate) fn stage_read_fixed(
+            &mut self,
+            fd: c_int,
+            off: u64,
+            addr: u64,
+            len: u32,
+            user_data: u64,
+        ) {
+            self.push_sqe(Sqe {
+                opcode: IORING_OP_READ_FIXED,
+                fd,
+                off,
+                addr,
+                len,
+                user_data,
+                buf_index: 0,
+                ..Sqe::default()
+            });
         }
 
         fn enter(&self, to_submit: u32, min_complete: u32) -> io::Result<u32> {
