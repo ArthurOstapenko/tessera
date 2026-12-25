@@ -11,7 +11,8 @@ pub(crate) fn once<T>(
 }
 
 /// FNV-1a: unlike `DefaultHasher`, stable across runs.
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
 pub(crate) fn image_hash(image: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in image {

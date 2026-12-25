@@ -3,7 +3,7 @@
 use super::{Runner, device_buf};
 use crate::kv::Pinned;
 use crate::{Grid, pause_grid};
-use tessera_gpukit::device::Device;
+use tessera_gpukit::device::{Device, OVERLAP_LANE};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Slot;
 use tessera_mem::{Backing, Tensor, View, copy};
@@ -22,6 +22,7 @@ pub(crate) struct IoStage<D: Device> {
     ctx: &'static D,
     pin: Option<Pinned<D>>,
     used: usize,
+    used_overlap: bool,
     failed: bool,
 }
 
@@ -31,6 +32,7 @@ impl<D: Device> IoStage<D> {
             ctx,
             pin: None,
             used: 0,
+            used_overlap: false,
             failed: false,
         }
     }
@@ -48,16 +50,38 @@ impl<D: Device> IoStage<D> {
         self.pin.is_some()
     }
 
-    /// Marks previously queued async uploads complete after a stream sync.
+    /// Marks queued async transfers complete after full sync.
     pub(crate) fn note_synced(&mut self) {
         self.used = 0;
+        self.used_overlap = false;
     }
 
-    /// Waits for any queued uploads reading from the staging buffer.
+    /// Marks non-overlap transfers complete after work-lane sync.
+    pub(crate) fn note_work_synced(&mut self) {
+        if !self.used_overlap {
+            self.used = 0;
+        }
+    }
+
+    /// Marks transfers complete for the active lane's sync scope.
+    pub(crate) fn note_active_synced(&mut self) {
+        if self.ctx.active_lane() < OVERLAP_LANE {
+            self.note_work_synced();
+        } else {
+            self.note_synced();
+        }
+    }
+
+    /// Waits for any queued transfers using the staging buffer.
     pub(crate) fn drain(&mut self) -> Result<(), Error> {
         if self.used > 0 {
-            self.ctx.finish()?;
+            if self.used_overlap {
+                self.ctx.finish()?;
+            } else {
+                self.ctx.finish_work()?;
+            }
             self.used = 0;
+            self.used_overlap = false;
         }
         Ok(())
     }
@@ -100,6 +124,7 @@ impl<D: Device> IoStage<D> {
             self.slice_mut(at, len)
                 .copy_from_slice(&src[off..off + len]);
             self.used = (at + len).next_multiple_of(ALIGN);
+            self.used_overlap |= self.ctx.active_lane() >= OVERLAP_LANE;
             self.ctx
                 .queue_upload(dev_ptr + off as u64, self.slice(at, len))?;
             off += len;
@@ -112,6 +137,7 @@ impl<D: Device> IoStage<D> {
         // Callers bound `off + len` by stage capacity.
         let end = off + len;
         self.used = self.used.max(end.next_multiple_of(ALIGN));
+        self.used_overlap |= self.ctx.active_lane() >= OVERLAP_LANE;
         self.ctx.queue_download(dev_ptr, self.slice_mut(off, len))?;
         Ok(())
     }
@@ -275,6 +301,15 @@ impl<D: Device> Drop for IoStage<D> {
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
+    /// Waits on work lanes unless the active lane is overlap.
+    pub(crate) fn finish_active(&self) -> Result<Option<f64>, Error> {
+        if self.ctx.active_lane() < OVERLAP_LANE {
+            Ok(self.ctx.finish_work()?)
+        } else {
+            Ok(self.ctx.finish()?)
+        }
+    }
+
     pub(crate) fn write_staged(
         &mut self,
         slot: Slot,

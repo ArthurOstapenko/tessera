@@ -259,3 +259,77 @@ fn alloc_oom_matches() {
         assert!(!tessera_gpukit::is_oom_message(msg), "{msg}");
     }
 }
+
+#[test]
+fn fence_lane_split() {
+    use std::sync::Mutex;
+    use tessera_gpukit::device::{COPY_LANE, OVERLAP_LANE, QueueFence};
+    #[derive(Default)]
+    struct St(u8, u64, u64, u64, usize, usize, bool);
+    #[derive(Clone, Default)]
+    struct Dev(Arc<Mutex<St>>);
+    macro_rules! dev_stubs {
+        ($(fn $n:ident($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => { $(fn $n($($a)*) $(-> $r)? { $b })* };
+    }
+    impl Device for Dev {
+        type Kernel = ();
+        type Graph = ();
+        const BACKEND: Backend = Backend::Cuda;
+        dev_stubs! {
+            fn open() -> Result<Self, Error> = Ok(Self::default()); fn error(_: String) -> Error = Error::Gpu("fence"); fn caches() -> &'static Caches<Self> = unimplemented!();
+            fn name(&self) -> String = "fence".into(); fn platform(&self) -> Platform = unimplemented!(); fn alloc(&self, _: usize) -> Result<u64, Error> = Ok(0); fn free(&self, _: u64) = ();
+            fn upload(&self, _: u64, _: &[u8]) -> Result<(), Error> = Ok(()); fn download(&self, _: u64, _: &mut [u8]) -> Result<(), Error> = Ok(()); fn zero(&self, _: u64, _: usize) -> Result<(), Error> = Ok(());
+            fn compile(&self, _: &str, _: &str) -> Result<(), Error> = Ok(()); fn active_lane(&self) -> u8 = self.0.lock().unwrap().0; fn set_lane(&self, lane: u8) = { self.0.lock().unwrap().0 = lane; };
+            fn note_queued(&self) -> u64 = { let mut s = self.0.lock().unwrap(); s.1 += 1; s.1 }; fn finished_ticket(&self) -> u64 = self.0.lock().unwrap().2; fn finished_work_ticket(&self) -> u64 = self.0.lock().unwrap().3;
+            fn finish(&self) -> Result<Option<f64>, Error> = { let mut s = self.0.lock().unwrap(); s.4 += 1; if !s.6 { (s.2, s.3) = (s.1, s.1); } Ok(None) };
+            fn finish_work(&self) -> Result<Option<f64>, Error> = { let mut s = self.0.lock().unwrap(); s.5 += 1; if !s.6 { s.3 = s.1; } Ok(None) };
+        }
+    }
+    let (d, f) = (Dev::default(), QueueFence::new());
+    let cnt = || {
+        let s = d.0.lock().unwrap();
+        (s.4, s.5)
+    };
+    let mark = |l| {
+        d.set_lane(l);
+        f.mark(&d, d.note_queued());
+    };
+    assert!(!f.is_pending());
+    for lane in [0, 1, COPY_LANE, OVERLAP_LANE - 1] {
+        mark(lane);
+        assert!(f.is_pending());
+        f.sync(&d).unwrap();
+    }
+    assert_eq!(cnt(), (0, 4));
+    mark(0);
+    d.finish_work().unwrap();
+    f.sync(&d).unwrap();
+    assert!(cnt() == (0, 5) && !f.is_pending());
+    mark(OVERLAP_LANE);
+    d.finish_work().unwrap();
+    f.clear_work();
+    assert!(f.is_pending());
+    f.sync(&d).unwrap();
+    assert!(cnt() == (1, 6) && !f.is_pending());
+    mark(0);
+    mark(OVERLAP_LANE);
+    f.clear_work();
+    assert!(f.is_pending());
+    f.sync(&d).unwrap();
+    assert_eq!(cnt(), (2, 6));
+    mark(OVERLAP_LANE);
+    d.finish().unwrap();
+    mark(0);
+    f.sync(&d).unwrap();
+    assert_eq!(cnt(), (3, 7));
+    for lane in [0, OVERLAP_LANE] {
+        d.0.lock().unwrap().6 = true;
+        mark(lane);
+        assert!(f.sync(&d).is_err() && f.is_poisoned());
+        f.clear_work();
+        assert!(f.is_poisoned() && f.check_access(&d).is_err() && f.sync(&d).is_err());
+        d.0.lock().unwrap().6 = false;
+        f.clear();
+        assert!(!f.is_poisoned() && f.check_access(&d).is_ok());
+    }
+}

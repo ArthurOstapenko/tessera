@@ -1,7 +1,7 @@
 //! The device sampler and rows it shares with the host.
 
 use tessera_gpukit::Error as GpuError;
-use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
+use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_mem::Backing;
 
@@ -350,7 +350,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         let mut args = sample_args(logits_ptr, pbuf.device_ptr(), obuf.device_ptr(), vocab);
         let kernel = self.kernels[idx].as_ref().expect("compiled above");
         launch_grid(ctx, kernel, rows, 1, THREADS, 0, &mut args)?;
-        ctx.finish()?;
+        if ctx.active_lane() < OVERLAP_LANE {
+            ctx.finish_work()?;
+        } else {
+            ctx.finish()?;
+        }
         read_io(obuf, obytes)
     }
 }

@@ -387,6 +387,8 @@ struct Inner<A: Api> {
     queued: AtomicU64,
     /// Highest queued ticket known complete after `synchronize()`.
     finished: AtomicU64,
+    /// Highest queued ticket known complete on work lanes.
+    work_finished: AtomicU64,
     /// Failed stream drains observed on this context.
     drain_failures: AtomicU64,
 }
@@ -445,6 +447,7 @@ impl<A: Api> Context<A> {
             gate: Mutex::new(None),
             queued: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            work_finished: AtomicU64::new(0),
             drain_failures: AtomicU64::new(0),
         }))
     }

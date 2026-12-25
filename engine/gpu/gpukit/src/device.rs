@@ -33,6 +33,9 @@ pub struct IpcHandle(pub [u8; 64]);
 /// The lane host copies queue on, below compute priority.
 pub const COPY_LANE: u8 = 2;
 
+/// Side lane past plan lanes `0..=3`, skipped by `finish_work`.
+pub const OVERLAP_LANE: u8 = 4;
+
 static ORDINAL: AtomicUsize = AtomicUsize::new(0);
 
 /// Sets the GPU ordinal opened on first context use.
@@ -121,6 +124,11 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Waits for every launch. Returns the device's own seconds.
     fn finish(&self) -> Result<Option<f64>, Error>;
 
+    /// Waits for stream 0 and work lanes, skipping overlap lanes.
+    fn finish_work(&self) -> Result<Option<f64>, Error> {
+        self.finish()
+    }
+
     /// Issues a non-zero ticket for newly queued async work.
     fn note_queued(&self) -> u64 {
         u64::MAX
@@ -129,6 +137,11 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Highest ticket guaranteed complete after `finish()`.
     fn finished_ticket(&self) -> u64 {
         0
+    }
+
+    /// Highest ticket guaranteed complete on work lanes.
+    fn finished_work_ticket(&self) -> u64 {
+        self.finished_ticket()
     }
 
     /// Count of failed stream drains observed on this context.
@@ -473,12 +486,19 @@ fn host_thread_id() -> u64 {
     ID.with(|&id| id)
 }
 
+#[derive(Default)]
+struct FenceState {
+    work_need: u64,
+    all_need: u64,
+    who: u64,
+}
+
 /// Synchronizes host-mapped buffer access after queued device work.
 #[derive(Default)]
 pub struct QueueFence {
     pending: AtomicU64,
     poisoned: AtomicBool,
-    state: Mutex<(u64, u64)>,
+    state: Mutex<FenceState>,
 }
 
 impl QueueFence {
@@ -494,26 +514,40 @@ impl QueueFence {
         } else {
             0
         };
+        let overlap = ctx.active_lane() >= OVERLAP_LANE;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.poisoned.load(Ordering::Acquire) {
             return;
         }
-        if who != 0 && st.0 != 0 && st.1 != 0 && st.1 != who {
-            *st = (u64::MAX, 0);
+        let has_pending = st.work_need != 0 || st.all_need != 0;
+        if who != 0 && has_pending && st.who != 0 && st.who != who {
+            *st = FenceState {
+                work_need: u64::MAX,
+                all_need: u64::MAX,
+                who: 0,
+            };
             self.poisoned.store(true, Ordering::Release);
             self.pending.store(u64::MAX, Ordering::Release);
             return;
         }
-        st.0 = st.0.max(ticket);
-        st.1 = who;
-        self.pending.store(st.0, Ordering::Release);
+        if overlap {
+            st.all_need = st.all_need.max(ticket);
+        } else {
+            st.work_need = st.work_need.max(ticket);
+        }
+        st.who = who;
+        self.pending
+            .store(st.work_need.max(st.all_need), Ordering::Release);
     }
 
     /// Blocks direct buffer access after an incomplete drain.
     pub fn poison(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.0 = u64::MAX;
-        st.1 = 0;
+        *st = FenceState {
+            work_need: u64::MAX,
+            all_need: u64::MAX,
+            who: 0,
+        };
         self.poisoned.store(true, Ordering::Release);
         self.pending.store(u64::MAX, Ordering::Release);
     }
@@ -521,6 +555,11 @@ impl QueueFence {
     /// True while a prior drain failed.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// True while queued work may still be in flight.
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) != 0
     }
 
     /// Fails when a prior drain left detached work running.
@@ -541,7 +580,7 @@ impl QueueFence {
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.check_poison(ctx)?;
-        if st.0 != 0 && st.1 != 0 && st.1 != host_thread_id() {
+        if (st.work_need != 0 || st.all_need != 0) && st.who != 0 && st.who != host_thread_id() {
             return Err(D::error(
                 "queued device work belongs to another host thread".into(),
             ));
@@ -549,12 +588,35 @@ impl QueueFence {
         Ok(())
     }
 
-    /// Clears the fence after the runner drained the stream.
+    /// Clears the fence after the runner drained all streams.
     pub fn clear(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        *st = (0, 0);
+        *st = FenceState::default();
         self.poisoned.store(false, Ordering::Release);
         self.pending.store(0, Ordering::Release);
+    }
+
+    /// Clears work-lane tickets while keeping overlap tickets and poison.
+    pub fn clear_work(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.poisoned.load(Ordering::Acquire) {
+            return;
+        }
+        st.work_need = 0;
+        if st.all_need == 0 {
+            st.who = 0;
+        }
+        self.pending.store(st.all_need, Ordering::Release);
+    }
+
+    fn poison_locked(&self, st: &mut FenceState) {
+        *st = FenceState {
+            work_need: u64::MAX,
+            all_need: u64::MAX,
+            who: 0,
+        };
+        self.poisoned.store(true, Ordering::Release);
+        self.pending.store(u64::MAX, Ordering::Release);
     }
 
     /// Drains `ctx` when queued work has not finished yet.
@@ -565,30 +627,50 @@ impl QueueFence {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.check_poison(ctx)?;
-        let (need, who) = *st;
-        if need == 0 {
+        if st.work_need == 0 && st.all_need == 0 {
             return Ok(());
         }
-        if who != 0 && who != host_thread_id() {
+        if st.who != 0 && st.who != host_thread_id() {
             return Err(D::error(
                 "queued device work belongs to another host thread".into(),
             ));
         }
-        if need != u64::MAX && ctx.finished_ticket() >= need {
-            *st = (0, 0);
+        if st.all_need != 0 {
+            if st.all_need != u64::MAX && ctx.finished_ticket() >= st.all_need {
+                st.all_need = 0;
+                self.pending.store(st.work_need, Ordering::Release);
+            } else {
+                ctx.finish()?;
+                let all_ok = st.all_need == u64::MAX || ctx.finished_ticket() >= st.all_need;
+                let work_ok = st.work_need == 0
+                    || st.work_need == u64::MAX
+                    || ctx.finished_work_ticket() >= st.work_need;
+                if !all_ok || !work_ok {
+                    self.poison_locked(&mut st);
+                    return Err(D::error(
+                        "queued device work failed before fence drain".into(),
+                    ));
+                }
+                *st = FenceState::default();
+                self.pending.store(0, Ordering::Release);
+                return Ok(());
+            }
+        }
+        if st.work_need == 0
+            || (st.work_need != u64::MAX && ctx.finished_work_ticket() >= st.work_need)
+        {
+            *st = FenceState::default();
             self.pending.store(0, Ordering::Release);
             return Ok(());
         }
-        ctx.finish()?;
-        if need != u64::MAX && ctx.finished_ticket() < need {
-            *st = (u64::MAX, 0);
-            self.poisoned.store(true, Ordering::Release);
-            self.pending.store(u64::MAX, Ordering::Release);
+        ctx.finish_work()?;
+        if st.work_need != u64::MAX && ctx.finished_work_ticket() < st.work_need {
+            self.poison_locked(&mut st);
             return Err(D::error(
                 "queued device work failed before fence drain".into(),
             ));
         }
-        *st = (0, 0);
+        *st = FenceState::default();
         self.pending.store(0, Ordering::Release);
         Ok(())
     }

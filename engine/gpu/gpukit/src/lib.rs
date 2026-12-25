@@ -29,11 +29,16 @@ mod pending;
 #[cfg(test)]
 mod pending_test;
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "rocm")),
+    allow(dead_code, unused_macros, unused_imports)
+)]
 mod api;
 pub mod device;
 mod dl;
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
 mod gate;
 pub mod launch;
 #[cfg_attr(

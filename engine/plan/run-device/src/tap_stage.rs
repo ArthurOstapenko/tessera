@@ -249,7 +249,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Err(Error::Sizing);
         }
         if !dst.is_empty() {
-            self.ctx.finish()?;
+            self.finish_active()?;
             ent.buf.read_bytes(dst)?;
         }
         Ok(TapStageOut::Done)

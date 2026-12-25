@@ -5,7 +5,7 @@ use crate::tiny_test::{
 use crate::{lanes::LaneSync, paged::Pager};
 use std::sync::Arc;
 use tessera_engine_settings::Memory;
-use tessera_gpukit::device::{Device, DeviceBuffer};
+use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE};
 use tessera_lower::kernels::{AllGather, AllReduce, Batches, Map, Ring, place};
 use tessera_lower::{KernelRef, Plan, Slot, Step, form::named};
 use tessera_mem::{Buffer, DType};
@@ -76,6 +76,9 @@ pub(crate) fn pos(e: &[String], s: &str) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, x)| x.starts_with(s).then_some(i))
         .collect()
+}
+fn no_sync(e: &[String]) -> bool {
+    pos(e, "finish_ok").is_empty() && pos(e, "work_ok").is_empty()
 }
 pub(crate) fn fail(d: &TinyDevice, q: bool, n: usize) {
     let mut s = d.state();
@@ -427,9 +430,8 @@ fn pager_rank_drain_faults() {
     assert!(ctx.state().queued_uploads > q0);
     ctx.state().events.clear();
     let u0 = ctx.state().uploads;
-    r.queue(5..6).unwrap();
-    r.queue(0..5).unwrap();
-    assert!(ctx.state().uploads == u0 && pos(&ev_obs(ctx).0, "finish_ok").is_empty());
+    assert!(r.queue(5..6).is_ok() && r.queue(0..5).is_ok());
+    assert!(ctx.state().uploads == u0 && no_sync(&ev_obs(ctx).0));
     // Failed drains across profile, read, sample, marks, peer runner.
     for mode in 0..5u8 {
         ctx.reset();
@@ -446,8 +448,7 @@ fn pager_rank_drain_faults() {
         let _ = (mode == 3).then(|| r.set_resident_grid(0, Some(Box::new(FinishGrid(ctx)))));
         let dst = if mode == 2 { ctx.alloc(16).unwrap() } else { 0 };
         let peer_p = make_plan(vec![64], vec![step(vec![], Slot::floats(0, 4))]);
-        let mut peer =
-            (mode == 4).then(|| Runner::<TinyDevice>::new(peer_p, &settings(None)).unwrap());
+        let mut peer = (mode == 4).then(|| Dev::new(peer_p, &settings(None)).unwrap());
         ctx.state().fail_finish = 1;
         let (row, s16) = (SampleRow::new(1.0, 1.0, 0.0, 0.5, 0), Slot::floats(1, 16));
         let ok = match mode {
@@ -482,10 +483,7 @@ fn pager_rank_drain_faults() {
     ctx.reset();
     let mut r = runner(1, true, 64, 1500);
     let (d0, h0) = dh(ctx, &r);
-    for (i, hs) in [&[10; 8][..], &[10, 0, 0, 0, 0, 0, 0, 0]]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, hs) in [[10; 8], [10, 0, 0, 0, 0, 0, 0, 0]].iter().enumerate() {
         hits(ctx, h0, hs);
         r.submit(0..2).unwrap();
         assert_eq!(r.pager.as_ref().unwrap().stages(r.base.plan.id), i == 0);
@@ -541,4 +539,25 @@ fn pager_rank_drain_faults() {
     assert!(at_host(ctx, d0, hb0, 0..3) && r.base.beside == r.pager.as_ref().unwrap().vram_bytes());
     r.submit(1..2).unwrap();
     host_all(ctx, d0, hb0);
+}
+fn check_pager_overlap_maintain() {
+    let (_g, ctx) = lock_ctx();
+    let mut r = runner(1, false, 64, 1000);
+    r.load_packed(0, &pay(1)).unwrap();
+    let (_, h) = dh(ctx, &r);
+    ctx.state().lanes = true;
+    r.set_lane(OVERLAP_LANE);
+    r.queue(0..2).unwrap();
+    r.set_lane(0);
+    hits(ctx, h, &[0, 0, 0, 0, 0, 0, 1000, 500]);
+    ctx.state().events.clear();
+    r.submit(0..2).unwrap();
+    ctx.state().lanes = false;
+    let ev = ev_obs(ctx).0;
+    let (fin, ups) = (pos(&ev, "finish_ok"), pos(&ev, "upload:"));
+    assert!(!fin.is_empty() && !ups.is_empty() && fin[0] < ups[0]);
+}
+#[test]
+fn pager_overlap_maintain() {
+    check_pager_overlap_maintain();
 }

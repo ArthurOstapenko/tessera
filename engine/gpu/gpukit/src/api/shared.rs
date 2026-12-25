@@ -281,7 +281,7 @@ pub(crate) use shared_api;
 use super::{Api, Context, Kernel};
 use crate::Error;
 use crate::backend::Backend;
-use crate::device::{Caches, Device, IpcHandle, KernelStats};
+use crate::device::{Caches, Device, IpcHandle, KernelStats, OVERLAP_LANE};
 use crate::platform::Platform;
 use std::cell::Cell;
 
@@ -316,6 +316,11 @@ impl<A: Api> Device for Context<A> {
         Ok(None)
     }
 
+    fn finish_work(&self) -> Result<Option<f64>, Error> {
+        self.synchronize_work()?;
+        Ok(None)
+    }
+
     fn note_queued(&self) -> u64 {
         use std::sync::atomic::Ordering;
         self.0
@@ -328,6 +333,12 @@ impl<A: Api> Device for Context<A> {
 
     fn finished_ticket(&self) -> u64 {
         self.0.finished.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn finished_work_ticket(&self) -> u64 {
+        self.0
+            .work_finished
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn drain_failures(&self) -> u64 {
@@ -619,6 +630,32 @@ impl<A: Api> Context<A> {
         self.0.drain_failures.load(Ordering::Acquire)
     }
 
+    fn work_lane_handles(&self) -> Vec<usize> {
+        let lanes = self.0.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        lanes[..lanes.len().min((OVERLAP_LANE - 1) as usize)].to_vec()
+    }
+
+    /// Waits for stream 0 and work lanes, skipping overlap lanes.
+    pub fn synchronize_work(&self) -> Result<(), Error> {
+        use std::sync::atomic::Ordering;
+        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
+        self.locked(|a| {
+            let res = (|| {
+                a.synchronize()?;
+                for s in self.work_lane_handles() {
+                    a.wait(s as super::Handle)?;
+                }
+                Ok(())
+            })();
+            if res.is_err() {
+                self.note_drain_failure();
+            }
+            res
+        })?;
+        self.0.work_finished.fetch_max(target, Ordering::Release);
+        Ok(())
+    }
+
     /// Waits for the default stream and active lane streams.
     pub fn synchronize(&self) -> Result<(), Error> {
         use std::sync::atomic::Ordering;
@@ -643,6 +680,7 @@ impl<A: Api> Context<A> {
             res
         })?;
         self.0.finished.fetch_max(target, Ordering::Release);
+        self.0.work_finished.fetch_max(target, Ordering::Release);
         Ok(())
     }
 

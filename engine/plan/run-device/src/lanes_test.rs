@@ -175,7 +175,12 @@ fn lending_edges() {
     l.fill(c, vec![(0, 1), (0, 0)], src).unwrap();
     assert!(l.loans()[0].expert == 1 && l.loans()[0].at == 4032);
     l.fill(c, vec![(0, 2)], src).unwrap();
-    assert!(!c.state().events.iter().any(|e| e == "finish_ok"));
+    assert!(
+        !c.state()
+            .events
+            .iter()
+            .any(|e| e == "finish_ok" || e == "work_ok")
+    );
     for x in l.land() {
         Lending::point(c, &x, src(0), s + x.at as u64).unwrap();
     }

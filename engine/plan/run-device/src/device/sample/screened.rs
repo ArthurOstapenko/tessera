@@ -2,7 +2,7 @@
 
 use tessera_gpukit::Error;
 use tessera_gpukit::backend::Backend;
-use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
+use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_run::sample::{read_io, unpack_drawn, words, write_io};
 use tessera_run::{DeviceSampler, Drawn, NO_DRAFT, SampleRow, VerifyRow};
@@ -327,7 +327,11 @@ fn run_screened<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             .bytes(&scr_tiles_u32.to_ne_bytes());
         launch_grid(ctx, &s.finish, n_req, 1, THREADS, 0, &mut a3)?;
 
-        ctx.finish()?;
+        if ctx.active_lane() < OVERLAP_LANE {
+            ctx.finish_work()?;
+        } else {
+            ctx.finish()?;
+        }
         (
             read_io(&s.overflow, n_req * 4)?,
             read_io(&s.out, n_req * size_of::<Drawn>())?,

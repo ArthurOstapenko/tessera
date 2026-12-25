@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::time::Instant;
-use tessera_gpukit::device::Device;
+use tessera_gpukit::device::{Device, OVERLAP_LANE};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Dialect;
 use tessera_lower::Step;
@@ -365,7 +365,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<Option<f64>, Error> {
         if !wait || !timed {
             work(self)?;
-            return Ok(if wait { self.ctx.finish()? } else { None });
+            return if wait { self.finish_active() } else { Ok(None) };
         }
         self.close()?;
         let stamped = self.ctx.stamp().map_err(Error::from).and_then(|stamped| {
@@ -377,7 +377,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         });
         match self.opened(stamped)? {
             (true, stamps) => Ok(stamps.first().copied()),
-            (false, _) => Ok(self.ctx.finish()?),
+            (false, _) => self.finish_active(),
         }
     }
 
@@ -444,7 +444,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<Option<f64>, Error> {
         match res {
             Ok(secs) => {
-                if wait {
+                if wait && self.ctx.active_lane() < OVERLAP_LANE {
+                    self.fence.clear_work();
+                } else if wait {
                     self.fence.clear();
                 } else {
                     self.fence.mark(self.ctx, self.ctx.note_queued());
@@ -749,7 +751,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let secs = self.settle_run(true, self.waited(true, timed, eager))?;
         self.note_pager_sync(true);
-        self.io_stage.borrow_mut().note_synced();
+        self.io_stage.borrow_mut().note_active_synced();
         self.maintain_pager(maintain, &steps, sums)?;
         Ok((secs, None))
     }

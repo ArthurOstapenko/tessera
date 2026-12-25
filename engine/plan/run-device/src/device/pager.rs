@@ -131,7 +131,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Updates queued-copy host-read busy tracking after a launch.
     pub(super) fn note_pager_sync(&self, synced: bool) {
         if let Some(pager) = &self.pager {
-            match synced {
+            match synced && !self.fence.is_pending() {
                 true => pager.clear_busy(),
                 false => pager.mark_busy(),
             }

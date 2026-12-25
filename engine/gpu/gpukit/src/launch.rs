@@ -116,7 +116,7 @@ enum Arg {
     Value { words: Box<[u64]>, len: usize },
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(test, feature = "cuda", feature = "rocm"))]
 impl Arg {
     fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
         match self {
@@ -178,7 +178,7 @@ impl KernelArgs {
     }
 
     // Call only on a complete list, so slots stay put.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(test, feature = "cuda", feature = "rocm"))]
     pub(crate) fn pointers(&mut self) -> Vec<*mut std::ffi::c_void> {
         self.args.iter_mut().map(Arg::as_mut_ptr).collect()
     }

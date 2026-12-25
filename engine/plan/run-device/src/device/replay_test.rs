@@ -38,9 +38,10 @@ pub(crate) fn lanes_ctx() -> (MutexGuard<'static, ()>, &'static TinyDevice) {
 }
 
 /// Clears launches and logs, then arms launch and finish faults.
-fn arm(ctx: &TinyDevice, fail_launch: usize, fail_finish: usize) {
+pub(super) fn arm(ctx: &TinyDevice, fail_launch: usize, fail_finish: usize) {
     let mut s = ctx.state();
     (s.lane, s.fail_launch, s.fail_finish) = (0, fail_launch, fail_finish);
+    (s.finishes, s.work_finishes) = (0, 0);
     s.launched.clear();
     s.events.clear();
     s.in_flight.clear();
@@ -51,8 +52,8 @@ fn arm(ctx: &TinyDevice, fail_launch: usize, fail_finish: usize) {
 }
 
 fn finishes(ctx: &TinyDevice) -> usize {
-    let s = ctx.state();
-    s.events.iter().filter(|e| e.starts_with("finish_")).count()
+    let ok = |e: &&String| e.starts_with("finish_") || e.starts_with("work_");
+    ctx.state().events.iter().filter(ok).count()
 }
 
 fn launches(ctx: &TinyDevice) -> usize {
@@ -70,6 +71,13 @@ impl Kernel for OneLaunch {
         Source::Fixed {
             entry: self.0,
             text: ByBackend::only(Backend::Cuda, "mock"),
+        }
+    }
+    fn sizes(&self) -> Vec<usize> {
+        if self.0 == "cuda_dh_screen_ab" {
+            vec![1, 256, 256]
+        } else {
+            Vec::new()
         }
     }
     fn launches(&self, step: &Step) -> Vec<Launch> {
@@ -93,7 +101,7 @@ impl Kernel for OneLaunch {
     }
 }
 
-fn mk_step(lane: u8, reads: Vec<Slot>, write: Slot, table: Option<Slot>) -> Step {
+pub(super) fn mk_step(lane: u8, reads: Vec<Slot>, write: Slot, table: Option<Slot>) -> Step {
     Step {
         table,
         ..step_of(lane, KernelRef::new(OneLaunch("step")), reads, write)
@@ -658,7 +666,7 @@ fn mx4_kn_bind_budget() {
     }
 }
 
-fn tap_seed(r: &mut Runner<TinyDevice>) {
+pub(super) fn tap_seed(r: &mut Runner<TinyDevice>) {
     use tessera_run::{TapStageOp, TapStageOut};
     let alloc_op = TapStageOp::Alloc { slot: 0, bytes: 8 };
     let alloc = r.tap_stage(alloc_op).unwrap();

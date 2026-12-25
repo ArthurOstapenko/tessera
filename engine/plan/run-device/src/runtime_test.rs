@@ -790,7 +790,9 @@ fn pager_runner_coherence() {
     for (span, n) in [(2..3, 1), (0..0, 2)] {
         assert!(r.submit(span).is_ok());
         ctx.state().events.clear();
-        assert!(r.submit(0..1).is_ok() && pos(&ctx.state().events, "finish_ok").len() == n);
+        assert!(r.submit(0..1).is_ok());
+        let ev = &ctx.state().events;
+        assert_eq!(pos(ev, "finish_ok").len() + pos(ev, "work_ok").len(), n);
     }
     let mut r = staged();
     assert!(r.submit(0..1).is_ok());

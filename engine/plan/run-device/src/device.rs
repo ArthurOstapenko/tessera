@@ -33,6 +33,8 @@ pub(crate) mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
 pub(crate) mod io_stage;
+#[cfg(test)]
+mod io_stage_test;
 mod kv_shift;
 mod l2;
 mod pager;
@@ -449,7 +451,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let secs = self.settle_run(drain, self.waited(drain, timed, plain))?;
             if drain {
                 self.note_pager_sync(true);
-                self.io_stage.borrow_mut().note_synced();
+                self.io_stage.borrow_mut().note_active_synced();
             }
             self.maintain_pager(maintain, &steps, sums)?;
             return Ok((secs, None));
@@ -524,7 +526,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let secs = self.settle_run(wait, self.waited(wait, timed, replay))?;
         self.note_pager_sync(wait);
         if wait {
-            self.io_stage.borrow_mut().note_synced();
+            self.io_stage.borrow_mut().note_active_synced();
         }
         if profiled && let Some(stamps) = &mut self.stamps {
             stamps.record(self.base.plan.id, steps.start, steps.end);

@@ -409,7 +409,8 @@ pub fn next_slice(
 }
 
 /// Side lane for overlapped drafter context precomputation.
-pub const OVERLAP_LANE: u8 = 3;
+pub const OVERLAP_LANE: u8 = 4;
+const _: () = assert!(OVERLAP_LANE == tessera_gpukit::device::OVERLAP_LANE);
 /// Event slot recorded once target taps are written.
 pub const OVERLAP_EV_TAPS: usize = 0;
 /// Event slot recorded once drafter `ctx_pre` finishes.

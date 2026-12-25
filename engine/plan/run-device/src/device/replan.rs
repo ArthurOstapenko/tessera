@@ -360,8 +360,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.poisoned {
             // Require a full context drain before clearing late-failure poison.
             self.ctx.finish()?;
-            self.note_pager_sync(true);
             (self.poisoned, _) = (false, self.fence.clear());
+            self.note_pager_sync(true);
         }
         self.fence.check_access(self.ctx)?;
         let pending = self.dirty || !self.retired.is_empty() || !self.evicted.is_empty();
