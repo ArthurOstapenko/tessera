@@ -107,6 +107,8 @@ pub struct Held {
     pub(crate) bound: Vec<usize>,
     /// Bumped whenever `all` allocates, replaces, or compacts a buffer.
     pub(crate) generation: u64,
+    /// Bumped on direct `mxfp4` or `mxfp4p` slot uploads.
+    mx4_gen: u64,
     /// True once any weight bytes have been uploaded into `all`.
     weights_loaded: bool,
 }
@@ -276,6 +278,11 @@ impl Held {
         self.upload_at(slot, 0, bytes)
     }
 
+    /// Upload epoch for `mxfp4` and `mxfp4p` weight slots.
+    pub fn mx4_gen(&self) -> u64 {
+        self.mx4_gen
+    }
+
     /// `bytes` into `slot` starting at byte `offset`.
     pub fn upload_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         let span = self.span(slot);
@@ -283,6 +290,9 @@ impl Held {
         assert!(ok, "upload_at past slot");
         let at = self.bound[slot.buffer as usize];
         self.mark_if_weight(at);
+        if matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
+            self.mx4_gen = self.mx4_gen.wrapping_add(1);
+        }
         let back = self.all[at].backing_mut();
         Ok(back.upload(slot.start() + offset, bytes)?)
     }

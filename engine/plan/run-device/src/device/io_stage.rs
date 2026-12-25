@@ -317,7 +317,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sum: Grid<'_>,
     ) -> Result<(), Error> {
         self.check_ready()?;
-        if !self.mx4_kn.entries.is_empty() && slot.form.name() == "mxfp4" {
+        if !self.mx4_kn.entries.is_empty() && matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
             let ptr = self.buffer(slot).device_ptr() + slot.start() as u64;
             let span = self.base.held.span(slot);
             self.invalidate_mx4_kn(Some((ptr, span)), &mut sum)?;

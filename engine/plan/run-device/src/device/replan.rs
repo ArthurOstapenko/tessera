@@ -104,7 +104,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             crate::pause_grid(&mut sum)?;
             sum = None;
         }
-        if slot.form.name() == "mxfp4" {
+        if matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
             self.invalidate_mx4_kn(None, &mut sum)?;
         }
         self.base.held.mark_weights_loaded();

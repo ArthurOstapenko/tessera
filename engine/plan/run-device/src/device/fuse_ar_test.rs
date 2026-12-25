@@ -30,13 +30,17 @@ fn direct_binds() {
         Arg::Buffer(other, zero),
         Arg::Buffer(target, Extent::Fixed(16)),
         Arg::Mx4Kn(other),
+        Arg::Mx4Cs(other),
     ];
     let face = Some((target, 0x8000_0000));
     let scale = |s: Slot| (s.buffer as u64 + 1) * 0x1000;
     let base = |s: Slot| s.buffer as u64;
-    let kn = |s: Slot| (s.buffer as u64 + 1) * 0x9000;
+    let kn = |kind, s: Slot| match kind {
+        tessera_steps::mx4_kn::Mx4Kind::Kn => (s.buffer as u64 + 1) * 0x9000,
+        tessera_steps::mx4_kn::Mx4Kind::Cs => 0,
+    };
     let bound = bind_args(&args, face, scale, base, kn).unwrap();
     let ptrs: Vec<u64> = bound.bound().map(ptr).collect();
-    assert_eq!(ptrs, vec![0x3000, 0x8000_0000 + 32, 0x1_b000]);
-    assert!(bind_args(&[Arg::Mx4Kn(other)], None, scale, base, |_| 0).is_err());
+    assert_eq!(ptrs, vec![0x3000, 0x8000_0000 + 32, 0x1_b000, 0]);
+    assert!(bind_args(&[Arg::Mx4Kn(other)], None, scale, base, |_, _| 0).is_err());
 }

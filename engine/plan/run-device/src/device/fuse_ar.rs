@@ -148,7 +148,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             sub,
             |s| self.buffer(s).device_ptr(),
             |k| self.kv.host_ptr(k),
-            |s| self.mx4_kn_ptr(s),
+            |kind, s| self.mx4_ptr(kind, s),
         )
     }
 }
@@ -159,7 +159,7 @@ pub(super) fn bind_args(
     subst: Option<(Slot, u64)>,
     dev_ptr: impl Fn(Slot) -> u64,
     host_ptr: impl Fn(Slot) -> u64,
-    mx4_kn_ptr: impl Fn(Slot) -> u64,
+    mx4_ptr: impl Fn(tessera_steps::mx4_kn::Mx4Kind, Slot) -> u64,
 ) -> Result<KernelArgs, Error> {
     let mut bound = KernelArgs::new();
     for arg in args {
@@ -175,10 +175,14 @@ pub(super) fn bind_args(
             }
             Arg::KeptHost(slot) => bound.device_ptr(host_ptr(*slot)),
             Arg::Mx4Kn(slot) => {
-                let ptr = mx4_kn_ptr(*slot);
+                let ptr = mx4_ptr(tessera_steps::mx4_kn::Mx4Kind::Kn, *slot);
                 if ptr == 0 {
                     return Err(tessera_gpukit::Error::Gpu("missing mxfp4_kn weight buffer").into());
                 }
+                bound.device_ptr(ptr)
+            }
+            Arg::Mx4Cs(slot) => {
+                let ptr = mx4_ptr(tessera_steps::mx4_kn::Mx4Kind::Cs, *slot);
                 bound.device_ptr(ptr)
             }
             Arg::Value(bytes) => bound.bytes(bytes),

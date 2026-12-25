@@ -615,6 +615,10 @@ fn hash_arg(h: &mut Digest, arg: &Arg) {
             4u8.hash(h);
             hash_slot(h, slot);
         }
+        Arg::Mx4Cs(slot) => {
+            5u8.hash(h);
+            hash_slot(h, slot);
+        }
     }
 }
 

@@ -20,6 +20,8 @@ pub enum Arg {
     KeptHost(Slot),
     /// Repacked MXFP4 weight pointer for `Slot`.
     Mx4Kn(Slot),
+    /// Compact UE8M0 scale table pointer for `Slot`.
+    Mx4Cs(Slot),
     /// A plain value by its bytes, any `repr(C)` type.
     Value(Vec<u8>),
     /// A u32 read from a dimension at launch.
