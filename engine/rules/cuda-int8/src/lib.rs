@@ -696,17 +696,32 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let mm_fits =
             site.k.is_multiple_of(group) && site.n.is_multiple_of(4) && stage_aligned(group);
         let [sm120, sm121] = ["sm_120", "sm_121"].map(|c| tree.chip.starts_with(c));
+        let tiled = site.m >= tune.min_rows() && mm_fits;
         let a8_want = tune
             .a8()
             .unwrap_or(usize::from(tree.act_dtypes.dense == ActDtype::Int8));
+        // Skip a8 on skinny-N (sm_121 default), shallow-K, bf16->f32 pin.
+        let a8_min_n = tune.a8_min_n().unwrap_or(if sm121 { 257 } else { 0 });
+        let skinny_n = tiled
+            && site.n < a8_min_n
+            && tune.a8_max_aspect() > 0
+            && site.m >= tune.a8_max_aspect() * site.n;
         let shallow_k = site.k < tune.a8_min_k();
         let f32_out_pin = site.x_bf16 && !site.y_bf16;
-        let a8_fits = a8_want != 0
+        let a8_base = a8_want != 0
+            && tiled
             && !shallow_k
             && !f32_out_pin
             && site.m >= tune.a8_min_rows()
             && matches!(group, 32 | 64);
-        let ahead_fits = a8_fits
+        let prep_len = prep_a8_len(site.m, site.k);
+        let fold_draft = if a8_base {
+            hc_inject_i8g_fold(tree, site.x_t, at, (site.m, site.k, prep_len))
+        } else {
+            None
+        };
+        let a8 = a8_base && (!skinny_n || fold_draft.is_some());
+        let ahead_fits = a8
             && group == 32
             && site.k.is_multiple_of(2 * STAGE)
             && (sm120 || sm121)
@@ -720,28 +735,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             _ if ahead_fits => blocks <= tune.small_max_blocks() * tree.units,
             _ => site.m <= tune.small_max_rows() && !tall_enough,
         };
-        let mode = match site.m >= tune.min_rows() && mm_fits {
+        // Exact compute takes Mv: the tiles round f32 x.
+        let exact_x = !site.x_bf16 && !a8 && tree.compute_at(at) != Compute::Bf16;
+        let mode = match tiled && !exact_x {
             true if small => Mode::Small,
             true => Mode::Tall,
             false => Mode::Mv,
         };
-        // Skip a8 on skinny-N (sm_121 default), shallow-K, bf16->f32 pin.
-        let a8_min_n = tune.a8_min_n().unwrap_or(if sm121 { 257 } else { 0 });
-        let skinny_n = mode == Mode::Tall
-            && site.n < a8_min_n
-            && tune.a8_max_aspect() > 0
-            && site.m >= tune.a8_max_aspect() * site.n;
-        let a8_base = a8_fits && mode != Mode::Mv;
-        let prep_len = prep_a8_len(site.m, site.k);
-        let fold_draft = if a8_base {
-            hc_inject_i8g_fold(tree, site.x_t, at, (site.m, site.k, prep_len))
-        } else {
-            None
-        };
-        let a8 = a8_base && (!skinny_n || fold_draft.is_some());
-        // Exact compute takes Mv: the tiles round f32 x.
-        let exact_x = !site.x_bf16 && !a8 && tree.compute_at(at) != Compute::Bf16;
-        let mode = if exact_x { Mode::Mv } else { mode };
         let fits = match mode {
             Mode::Tall | Mode::Small => mm_fits,
             Mode::Mv => site.k.is_multiple_of(group) && (1..=8).contains(&site.m),
@@ -789,7 +789,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             tune.small_blk()
         };
-        let ahead = ahead_fits && a8 && mode == Mode::Tall;
+        let ahead = ahead_fits && mode == Mode::Tall;
         let ks = match mode {
             Mode::Small => {
                 pick_small_splits([site.m, site.n, site.k], warps, sm_cs, mt, small_blk, tune)

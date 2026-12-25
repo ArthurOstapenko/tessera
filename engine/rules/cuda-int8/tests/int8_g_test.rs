@@ -334,6 +334,8 @@ fn check_a8_lower(plat: &Platform) {
         ("int8_g16", [512, 512, 2048], [1, 1, 0, 0], [1, 0], "", 0),
         ("int8_g128", [512, 512, 2048], [1, 1, 0, 0], [0, 0], "", 0),
         ("q8_0", [1024, 256, 8192], [1, 1, 0, 0], [1, 0], "", 0),
+        ("q8_0", [1024, 256, 1024], [1, 1, 0, 0], [1, 0], "mm", 0),
+        ("q8_0", [64, 16, 1024], [1, 1, 0, 0], [1, 0], "sm64_sk", 0),
         (
             "q8_0",
             [1024, 256, 8192],
@@ -345,6 +347,7 @@ fn check_a8_lower(plat: &Platform) {
         ("q8_0", [1024, 8192, 256], [1, 1, 0, 0], [1, 0], "", 0),
         ("q8_0", [512, 512, 2048], [1, 0, 0, 0], [1, 0], "", 0),
         ("q8_0", [1024, 256, 8192], [0, 0, 1, 0], [0, 0], "", 0),
+        ("q8_0", [1024, 256, 1024], [0, 0, 1, 0], [0, 0], "", 0),
         ("q8_0", [1024, 8192, 256], [0, 0, 1, 0], [0, 0], "", 0),
         ("q8_0", [512, 512, 2048], [0, 0, 1, 0], [1, 1], "", 0),
     ] {
@@ -363,7 +366,7 @@ fn check_a8_lower(plat: &Platform) {
             .iter()
             .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8");
         assert_eq!((has_rule, has_a8), (wr != 0, wa != 0), "{name} {m}x{n}x{k}");
-        if wa != 0 {
+        if wa != 0 || !es.is_empty() {
             let s = p
                 .steps
                 .iter()
@@ -373,7 +376,7 @@ fn check_a8_lower(plat: &Platform) {
                 panic!()
             };
             let src = text.0[Backend::Cuda as usize];
-            assert!(src.contains("#define I8G_A8 1"));
+            assert_eq!(src.contains("#define I8G_A8 1"), wa != 0);
             assert!(entry.ends_with(es), "{name} {m}x{n}x{k}: {entry}");
             if blk != 0 {
                 assert!(src.contains(&format!("#define I8G_SM_BLK {blk}")));
