@@ -1,5 +1,5 @@
 use crate::hub::{
-    Files, Get, choose, components, exlr8_files, has_weights, header_only, part_of, read_manifest,
+    Files, Get, choose, get_range, components, exlr8_files, has_weights, header_only, part_of, read_manifest,
     refused, safe_path, small_spans, sole_manifest, wanted, wanted_file,
 };
 use crate::manifest::{
@@ -606,4 +606,27 @@ fn dense_only_overlay_repo() {
         let got = choose(&names, None, manifest, &Manifest::default(), (None, true));
         assert_eq!(got, want);
     }
+}
+
+/// A redirect on the same host keeps the token.
+#[test]
+fn redirect_keeps_token() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for (i, conn) in listener.incoming().take(2).enumerate() {
+            let mut conn = conn.unwrap();
+            let lines = BufReader::new(&conn).lines().map_while(Result::ok);
+            let head: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+            let authed = head.iter().any(|l| l.to_ascii_lowercase() == "authorization: bearer t");
+            let reply = match (i, authed) {
+                (0, _) => "307 Temporary Redirect\r\nLocation: /b",
+                (_, true) => "200 OK",
+                _ => "401 Unauthorized",
+            };
+            write!(conn, "HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+    });
+    assert_eq!(get_range(&url, Some("t"), None).unwrap().status(), 200);
 }
