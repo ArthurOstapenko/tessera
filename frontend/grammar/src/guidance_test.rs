@@ -15,7 +15,7 @@ fn byte_char(b: u8) -> char {
     char::from_u32(256 + skipped).unwrap_or_default()
 }
 
-/// A byte-level BPE file: one token per byte, then `<eos>`.
+/// Byte-level BPE with NFC: one token per byte, then `<eos>`.
 fn tokenizer() -> Vec<u8> {
     let vocab: serde_json::Map<_, _> = (0..=255u8)
         .map(|b| (byte_char(b).to_string(), json!(b)))
@@ -26,7 +26,7 @@ fn tokenizer() -> Vec<u8> {
         "lstrip": false, "rstrip": false, "normalized": false, "special": true });
     let file = json!({
         "version": "1.0", "truncation": null, "padding": null,
-        "added_tokens": [eos], "normalizer": null, "post_processor": null,
+        "added_tokens": [eos], "normalizer": { "type": "NFC" }, "post_processor": null,
         "pre_tokenizer": level, "decoder": level,
         "model": { "type": "BPE", "vocab": vocab, "merges": [] },
     });
@@ -59,6 +59,9 @@ fn schema_steps() {
     step(&mut m, br#"{"a":12}"#);
     assert_eq!(allowed_ids(&mut m), [EOS]);
     assert!(m.accepting());
+    let mut k = vocab.schema(json!({ "properties": { "e\u{301}": {} }, "required": ["e\u{301}"], "additionalProperties": false })).unwrap();
+    step(&mut k, b"{\"");
+    assert_eq!(k.forced(), b"e\xcc\x81\"".map(u32::from));
 }
 
 #[test]
