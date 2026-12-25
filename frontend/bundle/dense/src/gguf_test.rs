@@ -1,4 +1,5 @@
-use crate::gguf::unweave;
+use crate::gguf::{config, unweave};
+use tessera_checkpoint::{Gguf, Meta, write_gguf};
 
 /// The rows of `hf` in the order llama.cpp `permute` stores.
 fn permute(hf: &[u32], width: usize, heads: usize) -> Vec<u32> {
@@ -22,4 +23,28 @@ fn unweave_undoes_permute() {
         assert_ne!(stored, hf);
         assert_eq!(unweave(&stored, hf.len() / width, heads), hf);
     }
+}
+
+/// Granite's multipliers become the decoder's scales.
+#[test]
+fn granite_scales() {
+    let u = |k: &str, v| (format!("granite.{k}"), Meta::U32(v));
+    let f = |k: &str, v| (format!("granite.{k}"), Meta::F32(v));
+    let meta = vec![
+        u("embedding_length", 64),
+        u("attention.head_count", 4),
+        u("attention.head_count_kv", 4),
+        u("block_count", 1),
+        u("feed_forward_length", 128),
+        u("vocab_size", 32),
+        f("rope.freq_base", 1e4),
+        f("attention.layer_norm_rms_epsilon", 1e-5),
+        f("embedding_scale", 12.0),
+        f("attention.scale", 0.015625),
+        f("residual_scale", 0.25),
+        f("logit_scale", 8.0),
+    ];
+    let path = tessera_testkit::stage("granite.gguf", &write_gguf(&meta, &[]));
+    let s = config(&Gguf::open(&path).unwrap(), "granite", 1, 64).unwrap().scales;
+    assert_eq!((s.embed, s.attention, s.residual, s.logits), (12.0, Some(0.015625), 0.25, 0.125));
 }
