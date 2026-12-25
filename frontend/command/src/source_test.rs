@@ -220,6 +220,8 @@ fn serve_names_profile() {
     let text = "name=\"base-name\"\n[weights]\npath=\"w\"\n[profile.auto]\nfilter={gpus=2}\n[profile.auto.serve]\nserved_model_name=\"profile-served\"\n";
     std::fs::write(dir.join("recipe.toml"), text).unwrap();
     let flags = ws("--mentat 127.0.0.1:1 --ranks 2 --join-timeout 1");
+    let probe = open_dir(&dir).serve_probe(&flags).unwrap();
+    assert_eq!(probe.name.as_deref(), Some("profile-served"));
     let got = open_dir(&dir).serve_options_ranked(&flags, Default::default(), None);
     let e = got.err().unwrap().to_string();
     assert!(e.contains("profile-served") && !e.contains("base-name"));
