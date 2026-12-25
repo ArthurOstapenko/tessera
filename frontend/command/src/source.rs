@@ -729,6 +729,11 @@ impl Source {
             .position(|f| f == "--also")
             .unwrap_or(flags.len());
         let head = &flags[..end];
+        let server = tessera_serve::start::SERVER_WIDE;
+        if let Some(late) = flags[end..].iter().find(|f| server.contains(&f.as_str())) {
+            let why = format!("{late} sets the server: give it before the first --also");
+            return Err(Stop::Failed(why));
+        }
         let peers = peers_count(head);
         if let Some(state) = &self.v2 {
             crate::machine::check_spec_count(&state.bundle, peers)?;
