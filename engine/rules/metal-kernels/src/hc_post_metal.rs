@@ -5,14 +5,21 @@ use tessera_lower::form::bf16_flag;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::sites::{gain_shape_ok, match_post_norm, peel_reshape};
 use tessera_lower::{
-    Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree, load_key,
-    plan_target,
+    Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
+    define_prefix, load_key, plan_target, prefixed,
 };
 
 const THREADS: usize = 256;
-const NORM_SMEM: usize = 32;
-const MAX_HC: usize = 16;
+const DEFAULT_WARPS: usize = 8;
+const WIDE_WARPS: usize = 16;
+const DEFAULT_WIDE_MAX_ROWS: usize = 32;
 const LACKS: &[Backend] = Backend::Metal.others();
+
+tessera_lower::knob_table! {
+    kernel "metal_hc_post_norm" as NormTune;
+    warps = 0, knob 0..=32;
+    wide_max_rows = DEFAULT_WIDE_MAX_ROWS, knob 0..=1024;
+}
 
 crate::metal_module! {
     kernel = "hc_post_metal",
@@ -24,6 +31,27 @@ crate::metal_module! {
 
 fn is_f32(f: &dyn Stored) -> bool {
     f.name() == F32_FORM.name()
+}
+
+fn norm_threads(ntune: NormTune, rows: usize, hidden: usize) -> usize {
+    let warps = if ntune.warps() > 0 {
+        ntune.warps()
+    } else {
+        let items = if hidden.is_multiple_of(8) {
+            hidden / 8
+        } else if hidden.is_multiple_of(4) {
+            hidden / 4
+        } else {
+            hidden
+        };
+        let cap = if hidden > 2048 && rows <= ntune.wide_max_rows() {
+            WIDE_WARPS
+        } else {
+            DEFAULT_WARPS
+        };
+        items.div_ceil(32).clamp(1, cap)
+    };
+    warps * 32
 }
 
 fn expand_src(tree: &Tree, id: T, axis_want: u32, target: &[usize]) -> Option<T> {
@@ -128,7 +156,8 @@ fn find_post(tree: &Tree, at: T) -> Option<PostSite> {
         let rank = hn.shape.len();
         let (hc, hidden, total) = (hn.shape[rank - 2], hn.shape[rank - 1], tree.elements(hyper));
         let stride = hc.checked_mul(hidden)?;
-        if !(2..=MAX_HC).contains(&hc)
+        if hc < 2
+            || u32::try_from(hc).is_err()
             || hidden == 0
             || total == 0
             || total != tree.elements(at)
@@ -259,11 +288,11 @@ fn gated_load(k: &MetalHcPostGated, _: usize) -> Option<Load> {
     accepts = pn_accepts,
     emits = is_f32(form),
     emits_at = is_f32(form),
-    needs = Needs::metal(THREADS, NORM_SMEM),
-    source = PORT.source(self.tune, if self.gated { "mhcp_post_norm_gated" } else { "mhcp_post_norm_plain" }),
+    needs = Needs::metal(self.threads, self.smem_bytes()),
+    source = pn_source(self),
     launches = pn_launches,
     load = pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.gated, self.gain_bf16, self.tune)),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.gated, self.gain_bf16, self.threads, self.tune)),
 )]
 struct MetalHcPostNorm {
     rows: usize,
@@ -272,7 +301,46 @@ struct MetalHcPostNorm {
     eps: f32,
     gated: bool,
     gain_bf16: bool,
+    threads: usize,
     tune: base::Tune,
+}
+
+impl MetalHcPostNorm {
+    fn smem_bytes(&self) -> usize {
+        (self.threads / 32) * 4
+    }
+
+    fn is_fast(&self) -> bool {
+        self.hidden.is_multiple_of(8) && self.hidden <= self.threads * 8
+    }
+
+    fn entry(&self) -> &'static str {
+        match (self.is_fast(), self.hidden.is_multiple_of(4), self.gated) {
+            (true, _, true) => "mhcp_post_norm_gated",
+            (true, _, false) => "mhcp_post_norm_plain",
+            (false, true, true) => "mhcp_post_norm_vec4_gated",
+            (false, true, false) => "mhcp_post_norm_vec4_plain",
+            (false, false, true) => "mhcp_post_norm_scalar_gated",
+            (false, false, false) => "mhcp_post_norm_scalar_plain",
+        }
+    }
+}
+
+fn pn_source(k: &MetalHcPostNorm) -> Source {
+    let entry = k.entry();
+    let Source::Fixed { text, .. } = PORT.source(k.tune, entry) else {
+        unreachable!("metal module source is fixed");
+    };
+    if k.threads == THREADS {
+        return Source::Fixed { text, entry };
+    }
+    let th = format!("{}u", k.threads);
+    let prefix = define_prefix([("MHCP_NORM_THREADS", th.as_str())]).expect("valid define");
+    Source::only(
+        Backend::Metal,
+        prefixed(&prefix, text[Backend::Metal]),
+        entry,
+    )
 }
 
 fn pn_accepts(k: &MetalHcPostNorm, i: usize, f: &dyn Stored) -> bool {
@@ -302,7 +370,7 @@ fn pn_launches(k: &MetalHcPostNorm, step: &Step) -> Vec<Launch> {
         shape: Shape::Grid {
             across: k.rows * k.hc,
             down: 1,
-            threads: THREADS,
+            threads: k.threads,
         },
     }]
 }
@@ -321,14 +389,21 @@ fn pn_load(k: &MetalHcPostNorm, _: usize) -> Option<Load> {
         reads.push((4 * y) as f64);
         reads.push((4 * k.rows) as f64);
     }
+    let trips = if k.is_fast() {
+        1
+    } else if k.hidden.is_multiple_of(4) {
+        k.hidden.div_ceil(k.threads * 4)
+    } else {
+        k.hidden.div_ceil(k.threads)
+    };
     Some(Load {
-        threads: k.rows * k.hc * THREADS,
-        group: THREADS,
-        trips: k.hidden.div_ceil(THREADS * 8) as f64,
+        threads: k.rows * k.hc * k.threads,
+        group: k.threads,
+        trips: trips as f64,
         reads,
         written: (8 * h) as f64,
-        flight: THREADS as f64,
-        group_bytes: NORM_SMEM as f64,
+        flight: k.threads as f64,
+        group_bytes: k.smem_bytes() as f64,
         ..Load::default()
     })
 }
@@ -367,6 +442,9 @@ fn propose_post_norm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 .is_some();
         ok.then_some(site)
     })?;
+    let target = plan_target(tree, site.rows);
+    let ntune = NormTune::at(&tree.knobs, target);
+    let threads = norm_threads(ntune, site.rows, site.hidden);
     let (reads, gated) = match site.gated {
         Some((y2, gate)) => (
             vec![site.hyper, site.y, site.inj, norm.gain_id, y2, gate],
@@ -381,7 +459,8 @@ fn propose_post_norm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         eps: norm.eps,
         gated,
         gain_bf16: norm.gain_bf16,
-        tune: PORT.tune(&tree.knobs, &plan_target(tree, site.rows)),
+        threads,
+        tune: PORT.tune(&tree.knobs, &target),
     };
     Some(vec![
         Draft::new(k, reads, site.total).also(norm.post_id, site.total),

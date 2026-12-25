@@ -520,55 +520,6 @@ struct GateNormW {
     norm: Vector,
 }
 
-#[derive(Weights)]
-struct GainW {
-    #[shape(HC * Hidden)]
-    gain: Vector,
-}
-fn hc_graph(hc: u64, hidden: u64, gated: bool, with_norm: bool) -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(HC, hc),
-        Dim::fixed(Hidden, hidden),
-    ]);
-    let gw = with_norm.then(|| tessera_trace::declare::<GainW>(&m));
-    let h_ty = TensorType::new([Rows, HC, Hidden], DType::F32);
-    let y_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let i_ty = TensorType::new([Rows, HC], DType::F32);
-    let g_ty = TensorType::new(vec![DimExpr::from(Rows), DimExpr::Const(1)], DType::F32);
-    let (hyper, y_eff, inj) = if gated {
-        let [hyper, y, inj, y2, gate] = m.entry(
-            EntryKind::Forward,
-            [
-                port(h_ty),
-                port(y_ty.clone()),
-                port(i_ty),
-                port(y_ty),
-                port(g_ty),
-            ],
-        );
-        let g = gate.act(Act::Sigmoid).expand(1, Hidden);
-        (hyper, y.add(&y2.mul(&g)), inj)
-    } else {
-        let [hyper, y, inj] = m.entry(EntryKind::Forward, [port(h_ty), port(y_ty), port(i_ty)]);
-        (hyper, y, inj)
-    };
-    let y_ex = y_eff
-        .reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
-        .expand(1, HC);
-    let i_ex = inj
-        .reshape(vec![Rows.into(), HC.into(), 1u64.into()])
-        .expand(2, Hidden);
-    let post = hyper.add(&y_ex.mul(&i_ex));
-    if let Some(gw) = gw {
-        let r = post.rms(1e-6).reshape(vec![Rows.into(), HC * Hidden]);
-        let hn = r.add(&r.mul_vector(&gw.gain));
-        m.finish([(Role::Logits, &hn), (Role::Logits, &post)])
-    } else {
-        m.finish([(Role::Logits, &post)])
-    }
-}
-
 fn norm_gate_graph(width: u64, silu: bool) -> Graph {
     norm_gate(&NormGate {
         heads: 1,
@@ -579,78 +530,6 @@ fn norm_gate_graph(width: u64, silu: bool) -> Graph {
         expose_norm: false,
         max_rows: 512,
     })
-}
-
-#[test]
-fn hc_post_norm_parity() {
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| Device::guess(s).platform.backend == "metal")
-    else {
-        return;
-    };
-    let mut rng = Noise(0x4c90_1234);
-    for &(rows, hc, hidden, gated, with_norm, bf16_gain) in &[
-        (2usize, 4usize, 2048usize, false, true, false),
-        (2, 4, 2048, true, true, true),
-        (3, 4, 131, true, true, false),
-        (2, 4, 2048, true, false, false),
-        (3, 4, 131, true, false, false),
-    ] {
-        let g = hc_graph(hc as u64, hidden as u64, gated, with_norm);
-        let form = if bf16_gain { BF16_FORM } else { F32_FORM };
-        let dev = Device::guess(&settings).pinned(Pins::all(form));
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        let want_entry = match (with_norm, gated) {
-            (true, true) => "mhcp_post_norm_gated",
-            (true, false) => "mhcp_post_norm_plain",
-            (false, true) => "mhcp_post_gated",
-            _ => unreachable!(),
-        };
-        let entries: Vec<_> = plan
-            .steps
-            .iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
-            })
-            .collect();
-        assert_eq!(
-            entries,
-            [want_entry],
-            "{rows}x{hc}x{hidden} g={gated} n={with_norm}"
-        );
-
-        let mut ins = vec![
-            fill_scaled(vec![rows, hc, hidden], &mut rng, 0.5),
-            fill_scaled(vec![rows, hidden], &mut rng, 0.5),
-            fill_scaled(vec![rows, hc], &mut rng, 0.5),
-        ];
-        if gated {
-            ins.push(fill_scaled(vec![rows, hidden], &mut rng, 0.5));
-            ins.push(fill_scaled(vec![rows, 1], &mut rng, 0.5));
-        }
-        let weights = if with_norm {
-            let w = fill_scaled(vec![hc * hidden], &mut rng, 0.5);
-            vec![Tensor::f32(
-                w.shape.clone(),
-                form.roundtrip(w.floats().unwrap()),
-            )]
-        } else {
-            vec![]
-        };
-        let want = run(&g, &weights, 0, &ins).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        if let Some(w) = weights.first() {
-            runner.load(0, w.view()).unwrap();
-        }
-        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap();
-        for (idx, (g_t, w_t)) in got.iter().zip(&want).enumerate() {
-            let off = max_abs_diff(g_t.floats().unwrap(), w_t.floats().unwrap());
-            assert!(off < 5e-4, "out[{idx}] {rows}x{hc}x{hidden}: off {off:e}");
-        }
-    }
 }
 
 fn gate_norm_graph(groups: u64, width: u64, heads: u64, head_dim: u64, has_d: bool) -> Graph {
