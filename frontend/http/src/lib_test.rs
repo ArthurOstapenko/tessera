@@ -220,12 +220,16 @@ fn large_body_reads() {
     );
     stream.write_all(head.as_bytes()).unwrap();
     stream.write_all(&payload).unwrap();
+    let chunk = b"POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n80000\r\n";
+    stream.write_all(chunk).unwrap();
+    stream.write_all(&payload).unwrap();
+    stream.write_all(b"\r\n0\r\n\r\n").unwrap();
     stream
         .write_all(b"POST /echo HTTP/1.1\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi")
         .unwrap();
     let mut out = String::new();
     stream.read_to_string(&mut out).unwrap();
-    assert!(out.contains(r#"{"len":524288}"#), "{out}");
+    assert_eq!(out.matches(r#"{"len":524288}"#).count(), 2, "{out}");
     assert!(out.contains(r#"{"len":2}"#), "{out}");
 }
 
