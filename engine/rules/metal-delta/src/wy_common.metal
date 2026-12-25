@@ -52,8 +52,48 @@ template <uint MAX_C>
 struct WyScanSmem {
     atomic_uint total;
     atomic_uint overflow;
+    atomic_uint mixed;
     uint rows[8][MAX_C];
 };
+
+// Parallel descriptors for one slot without repeated positions.
+template <uint MAX_C>
+static inline bool wy_scan_run(
+    device const uint *slots,
+    device const uint *positions,
+    device uint *scan_buf,
+    uint seqs,
+    uint rows,
+    uint max_toks,
+    uint max_chunks,
+    uint tid,
+    threadgroup atomic_uint &mixed) {
+    uint chunks = (rows + max_toks - 1u) / max_toks;
+    uint slot = (rows > 0u) ? slots[0] : seqs;
+    bool odd = slot >= seqs || chunks > max_chunks;
+    for (uint r = tid; r < rows; r += WY_SCAN_THREADS) {
+        uint po = positions[r];
+        odd |= slots[r] != slot || (r > 0u && (po == 0u || po == positions[r - 1u]));
+    }
+    if (odd) atomic_store_explicit(&mixed, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&mixed, memory_order_relaxed) != 0u) return false;
+
+    device WyChunkDescT<MAX_C> *descs =
+        (device WyChunkDescT<MAX_C> *)(scan_buf + wy_descs_off(seqs));
+    for (uint r = tid; r < rows; r += WY_SCAN_THREADS) descs[r / max_toks].row_idx[r % max_toks] = r;
+    for (uint c = tid; c < chunks; c += WY_SCAN_THREADS) {
+        descs[c].cnt = min(max_toks, rows - c * max_toks);
+        descs[c].action = (c > 0u) ? 0u : ((positions[0] == 0u) ? 2u : 1u);
+        descs[c].dup_r = 0xFFFFFFFFu;
+        descs[c].next_cid = (c + 1u < chunks) ? c + 1u : 0xFFFFFFFFu;
+    }
+    for (uint s = tid; s < seqs; s += WY_SCAN_THREADS) {
+        scan_buf[4u + s] = (s == slot) ? 0u : 0xFFFFFFFFu;
+    }
+    if (tid < 4u) scan_buf[tid] = (tid == 0u) ? chunks : 0u;
+    return true;
+}
 
 // Single-TG chunk scan emitting descriptors and overflow flag.
 template <uint MAX_C>
@@ -71,8 +111,13 @@ static inline void wy_scan_body(
     if (tid == 0u) {
         atomic_store_explicit(&sm.total, 0u, memory_order_relaxed);
         atomic_store_explicit(&sm.overflow, 0u, memory_order_relaxed);
+        atomic_store_explicit(&sm.mixed, 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wy_scan_run<MAX_C>(
+            slots, positions, scan_buf, seqs, rows, max_toks, max_chunks, tid, sm.mixed)) {
+        return;
+    }
 
     device uint *seq_head = scan_buf + 4u;
     device WyChunkDescT<MAX_C> *descs =

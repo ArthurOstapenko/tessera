@@ -24,6 +24,8 @@ const SCAN_SMEM_C64: usize = 2_560;
 const SCAN_SMEM_C32: usize = 2_048;
 const DESC_WORDS_C64: usize = 68;
 const DESC_WORDS_C32: usize = 36;
+const REC_THREADS: usize = 128;
+const REC_SMEM: usize = 5_120;
 /// Minimum work so 3-step WY beats portable delta_rows.
 const WY_MIN_WORK: usize = 250_000_000;
 
@@ -79,12 +81,9 @@ impl WyCfg {
 
     fn prep_words(self, width: usize) -> Option<usize> {
         let dv_pad = width.checked_add(31)? & !31;
-        let bfloats = self
-            .chunk
-            .checked_mul(self.dk)?
-            .checked_mul(3)?
-            .checked_add(self.chunk.checked_mul(self.chunk)?)?
-            .checked_add(self.chunk.checked_mul(dv_pad)?)?
+        let rows = self.dk.checked_add(self.chunk)?;
+        let bfloats = rows
+            .checked_mul(self.dk.checked_add(dv_pad)?)?
             .checked_add(8)?;
         Some(bfloats / 2)
     }
@@ -100,9 +99,9 @@ impl WyCfg {
 
     fn prep_smem(self) -> usize {
         match (self.chunk, self.dk) {
-            (64, 128) => 26_624,
+            (64, 128) => 25_856,
             (32, 128) => 17_408,
-            (64, _) => 18_432,
+            (64, _) => 17_664,
             _ => 9_216,
         }
     }
@@ -115,20 +114,6 @@ impl WyCfg {
             (32, 128, _) => "dm_wy_rec_c32_128_v32",
             (64, _, _) => "dm_wy_rec_c64_64_v32",
             _ => "dm_wy_rec_c32_64_v32",
-        }
-    }
-
-    fn rec_threads(self) -> usize {
-        if self.vtile == 16 { 128 } else { 256 }
-    }
-
-    fn rec_smem(self) -> usize {
-        match (self.chunk, self.dk, self.vtile) {
-            (64, 128, 32) => 13_312,
-            (32, 128, 32) => 11_264,
-            (64, 64, 32) => 9_216,
-            (64, 128, 16) | (32, 64, 32) => 7_168,
-            _ => 6_144,
         }
     }
 }
@@ -201,7 +186,7 @@ fn dm_prep_launches(k: &MetalDeltaWyPrep, step: &Step) -> Vec<Launch> {
     guess = GUESS * 0.25,
     accepts = dm_rec_accepts,
     emits = dm_rec_emits,
-    needs = wy_needs(self.cfg.rec_threads(), self.cfg.rec_smem()),
+    needs = wy_needs(REC_THREADS, REC_SMEM),
     order = Order::PerConfig,
     source = Source::metal(DM_WY_SOURCE, self.cfg.rec_entry()),
     launches = dm_rec_launches,
@@ -234,7 +219,7 @@ fn dm_rec_launches(k: &MetalDeltaWyRec, step: &Step) -> Vec<Launch> {
     wy_rec_launches(
         &k.site,
         k.cfg.vtile,
-        k.cfg.rec_threads(),
+        REC_THREADS,
         usize::from(k.io_flags),
         step,
     )
