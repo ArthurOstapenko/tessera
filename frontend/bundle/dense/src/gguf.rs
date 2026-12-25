@@ -333,7 +333,7 @@ fn load(
     };
     let chat = template.map(|s| ChatConfig {
         dir: path.parent().unwrap_or(path).to_owned(),
-        text: json!({ "chat_template": s }).to_string(),
+        text: chat_text(&gguf, s),
     });
     let mut stop = Vec::new();
     for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
@@ -369,6 +369,21 @@ fn load(
         vision: None,
         audio: None,
     })
+}
+
+/// Chat config for `template`, with the file's BOS and EOS.
+pub(crate) fn chat_text(gguf: &Gguf, template: &str) -> String {
+    let tokens = gguf.strs("tokenizer.ggml.tokens").unwrap_or_default();
+    let named = |key: &str| {
+        let id = usize::try_from(gguf.u64(key)?).ok()?;
+        tokens.get(id).copied()
+    };
+    json!({
+        "chat_template": template,
+        "bos_token": named("tokenizer.ggml.bos_token_id"),
+        "eos_token": named("tokenizer.ggml.eos_token_id"),
+    })
+    .to_string()
 }
 
 /// A head's width, where a file leaves it out.
