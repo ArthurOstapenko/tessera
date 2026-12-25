@@ -32,7 +32,7 @@ const ACTIVE_ADMIT_BURST: usize = 8;
 /// Builds a Qwen3-TTS `TextSpeechReq` from JSON fields and resolved references.
 pub(crate) fn parse_text_req(
     body: &serde_json::Map<String, serde_json::Value>,
-    input: &str,
+    (input, tokens): (&str, &dyn Tokens),
     context: usize,
     params: SpeechParams,
     refs: &[crate::prompt::ReferenceItem],
@@ -47,6 +47,13 @@ pub(crate) fn parse_text_req(
                 params.max_frames
             ),
         ));
+    }
+    // Each input token takes a prefill or trail row.
+    let ids = tokens.encode(input).map_err(|e| ("input", e.to_string()))?;
+    let rows = ids.len();
+    if context > 0 && rows >= context {
+        let why = format!("`input` ({rows} tokens) must be below max_model_len ({context})");
+        return Err(("input", why));
     }
     let language = match body.get("language") {
         None | Some(Value::Null) => None,
