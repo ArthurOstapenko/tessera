@@ -12,8 +12,8 @@ use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
 use tessera_lower::{Cache, Device as LowerDevice, Draft, Knobs, Plan, Slot, Step, T, Tree, Wants};
-use tessera_mem::Tensor;
-use tessera_run::{Error as RunError, Rank, Run, testing::host};
+use tessera_mem::{DType, Tensor};
+use tessera_run::{Error as RunError, Rank, Run, SharedSum, testing::host};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
@@ -594,4 +594,33 @@ fn eager_rows_skip_graph() {
         rank.read(plan.steps[5].write).unwrap().floats().unwrap(),
         [4.0, 8.0, 12.0, 16.0, 4.0, 8.0, 12.0, 16.0]
     );
+}
+
+#[test]
+fn write_staged_fence() {
+    use crate::device::{Runner, io_stage::MIN_STAGE_BYTES as M, replay_test::lanes_ctx};
+    let (_g, ctx) = lanes_ctx();
+    let (sl, p1, p2) = (Slot::floats(0, M / 4), [0x11u8; 256], [0x22u8; 256]);
+    let snap = || {
+        let s = ctx.state();
+        (s.queued_uploads, s.pins, s.finishes + s.work_finishes)
+    };
+    ctx.state().unified = true;
+    let mut r = Runner::<TinyDevice>::new(make_plan(vec![M], vec![]), &settings(None)).unwrap();
+    assert!(r.write_at(sl, 64, &p1).is_ok() && r.held().bytes(sl).unwrap()[64..320] == p1);
+    ctx.state().unified = false;
+    assert!(r.write_at(sl, 64, &p1).is_ok() && snap() == (1, 1, 0) && r.fence.sync(ctx).is_ok());
+    let z = Tensor::zeros(vec![M / 4], DType::F32);
+    assert!(r.write(sl, z.view()).is_ok() && snap() == (2, 1, 2) && r.fence.sync(ctx).is_ok());
+    let [grid, mut rs] = SharedSum::share::<2>(Box::new(MockSum::new(ctx, false, false).0));
+    let mut p = make_plan(vec![M], vec![]);
+    p.ranks = 2;
+    let (mut rank, _) = rank_on(p, None, Some(grid));
+    for (i, (o, on)) in [(64, false), (320, true)].into_iter().enumerate() {
+        assert!(rs.sum(0, 0, 0, DType::F32).is_ok() && rank.write_at(sl, o, &p1).is_ok());
+        assert!(snap() == (3 + i, 2, 3) && ctx.state().grid_running == on);
+    }
+    ctx.state().mapped = true;
+    assert!(rank.write_at(sl, 64, &p2).is_ok() && !ctx.state().grid_running && snap().2 == 5);
+    assert!(rank.read(sl).unwrap().bytes()[64..576] == [p2, p1].concat() && snap().2 == 5);
 }

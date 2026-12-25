@@ -340,6 +340,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     sum.as_deref_mut(),
                 )? {
                     self.base.held.mark_slot_written(slot);
+                    self.fence.mark(self.ctx, self.ctx.note_queued());
                     return Ok(());
                 }
             }
@@ -354,6 +355,47 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return self.upload_weight_impl(l.weight, slot, &packed, sum);
         }
         self.base.held.upload(slot, &packed)
+    }
+
+    /// Uploads raw bytes into `slot`, stream-ordered on discrete GPUs.
+    pub(crate) fn write_at_staged(
+        &mut self,
+        slot: Slot,
+        offset: usize,
+        bytes: &[u8],
+        mut sum: Grid<'_>,
+    ) -> Result<(), Error> {
+        self.check_ready()?;
+        let span = self.base.held.span(slot);
+        assert!(
+            offset.checked_add(bytes.len()).is_some_and(|e| e <= span),
+            "write_at past slot"
+        );
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if !self.mx4_kn.entries.is_empty() && slot.form.name() == "mxfp4" {
+            let ptr = self.buffer(slot).device_ptr() + (slot.start() + offset) as u64;
+            self.invalidate_mx4_kn(Some((ptr, bytes.len())), &mut sum)?;
+        }
+        if !self.ctx.unified()
+            && !self.ctx.capturing()
+            && self.io_stage.borrow_mut().upload_spans(
+                &self.base.held,
+                &[(slot, offset, bytes)],
+                sum.as_deref_mut(),
+            )?
+        {
+            self.base.held.mark_slot_written(slot);
+            self.fence.mark(self.ctx, self.ctx.note_queued());
+            return Ok(());
+        }
+        if !self.ctx.unified() && !self.ctx.capturing() {
+            pause_grid(&mut sum)?;
+            self.io_stage.borrow_mut().drain()?;
+            self.fence.sync(self.ctx)?;
+        }
+        self.base.held.upload_at(slot, offset, bytes)
     }
 
     /// Reads a slot, draining staging on a cache miss.

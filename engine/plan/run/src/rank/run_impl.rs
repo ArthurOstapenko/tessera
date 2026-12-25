@@ -316,6 +316,17 @@ impl<T: Transport> Run for Rank<T> {
             Inner::Plain(r) => r.write(slot, src),
         }
     }
+    fn write_at(
+        &mut self,
+        slot: tessera_lower::Slot,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        match &mut self.runner {
+            Inner::Device(dev) => dev.write_at_with(slot, offset, bytes, grid_mut(&mut self.grid)),
+            Inner::Plain(r) => r.write_at(slot, offset, bytes),
+        }
+    }
     fn read(&self, slot: tessera_lower::Slot) -> Result<Tensor, Error> {
         match &self.runner {
             Inner::Device(dev) => {

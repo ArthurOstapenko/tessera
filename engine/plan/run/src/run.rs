@@ -1,20 +1,20 @@
 //! Work every backend's plan runner does.
-use crate::held::Held;
-use crate::kernels::Pending;
-use crate::slice::filed;
 use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
-use crate::{Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
+use crate::{
+    Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut, held::Held,
+    kernels::Pending, slice::filed,
+};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use std::{ops::Range, path::PathBuf};
+use std::{ops::Range, path::PathBuf, sync::Arc, sync::OnceLock};
 use tessera_engine_settings::{Lease, Reads, progress::Progress};
 use tessera_gpukit::Platform;
 mod budget;
 pub use budget::{device_budget, device_reserve, reserve_charge};
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
-use tessera_lower::Precision;
-use tessera_lower::{Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight};
+use tessera_lower::{
+    Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Precision, Shape, Slot, Weight,
+};
 use tessera_mem::{DType, Tensor, View, copy};
 use tessera_profile::Profile;
 pub use tessera_profile::overrides::{Outcome, Reload};
@@ -253,20 +253,16 @@ fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
 }
 /// Whether `slot` holds `dtype` values as they are.
 fn plain(slot: Slot, dtype: DType) -> bool {
-    let form = slot.form;
-    form.block() == 1 && dtype == form.dtype() && form.bytes(1) == dtype.bytes()
+    slot.form.block() == 1 && dtype == slot.form.dtype() && slot.form.bytes(1) == dtype.bytes()
 }
 /// `data` packed into `l`'s slot, failing past its bytes.
 fn pack_checked(weight: u32, l: &Loaded, data: &View) -> Result<Vec<u8>, Error> {
     let (axes, dims) = l.slot.axes();
     let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
-    match packed.len() > l.bytes() {
-        true => Err(Error::WeightSize {
-            weight,
-            form: l.slot.form.name(),
-        }),
-        false => Ok(packed),
-    }
+    let form = l.slot.form.name();
+    (packed.len() <= l.bytes())
+        .then_some(packed)
+        .ok_or(Error::WeightSize { weight, form })
 }
 /// Float data for a weight split into file parts.
 fn split_floats(weight: u32) -> Error {
@@ -898,6 +894,11 @@ pub trait Run {
         }
         self.held_mut().upload(slot, &packed)
     }
+    /// Uploads raw `bytes` into `slot` at byte `offset`.
+    fn write_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        self.check_ready()?;
+        self.held_mut().upload_at(slot, offset, bytes)
+    }
     /// The slot's values on the host, as one row.
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {
         self.check_ready()?;
@@ -961,12 +962,11 @@ pub trait Run {
         let n_ok = inputs.len() == slots.len();
         n_ok.then_some(()).ok_or(Error::InputCount)?;
         for (at, (slot, input)) in slots.into_iter().zip(inputs).enumerate() {
-            if skip.get(at).copied().unwrap_or(false) {
-                continue;
+            if !skip.get(at).copied().unwrap_or(false) {
+                let ok = input.len() == slot.len && input.dtype() == slot.form.dtype();
+                ok.then_some(()).ok_or(Error::InputShape(at))?;
+                self.write(slot, input.clone())?;
             }
-            let ok = input.len() == slot.len && input.dtype() == slot.form.dtype();
-            ok.then_some(()).ok_or(Error::InputShape(at))?;
-            self.write(slot, input.clone())?;
         }
         Ok(())
     }

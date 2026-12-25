@@ -704,6 +704,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.write_staged(slot, src, None)
     }
 
+    fn write_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        self.write_at_staged(slot, offset, bytes, None)
+    }
+
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {
         self.read_staged(slot, None)
     }

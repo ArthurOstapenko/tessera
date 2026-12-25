@@ -385,7 +385,7 @@ impl Engine {
                 let off = s * stride_bytes;
                 let slice = &bytes[off..off + stride_bytes];
                 for &(_, slot) in &slots {
-                    self.runner.held_mut().upload_at(slot, off, slice)?;
+                    self.runner.write_at(slot, off, slice)?;
                 }
             }
         } else {
@@ -395,7 +395,7 @@ impl Engine {
             let mut packed = None;
             for &(_, slot) in &slots {
                 if plain_f32(slot) {
-                    self.runner.held_mut().upload_at(slot, 0, bytes)?;
+                    self.runner.write_at(slot, 0, bytes)?;
                 } else {
                     let tensor = match &packed {
                         Some(t) => t,

@@ -225,6 +225,7 @@ fn bounded_bias_bit_exact() {
 struct BiasSpy {
     uploads: std::sync::Mutex<Vec<(usize, usize)>>,
     skipped: std::sync::atomic::AtomicUsize,
+    write_at: std::sync::atomic::AtomicUsize,
     fail_upload: std::sync::Mutex<Option<(usize, usize)>>,
     fail_copy: std::sync::atomic::AtomicBool,
 }
@@ -330,6 +331,17 @@ impl tessera_run::Run for BiasSpyRun {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.0.feed_skip(ins, skip)
+    }
+    fn write_at(
+        &mut self,
+        slot: tessera_engine::Slot,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), tessera_run::Error> {
+        self.1
+            .write_at
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.write_at(slot, offset, bytes)
     }
     fn copy_from(
         &mut self,
@@ -507,7 +519,7 @@ fn bounded_bias_dirty_upload() {
     for p in 1..4u32 {
         chk(&mut eng, &[row(0, p + 1, p)], &[]);
     }
-    assert!(spy.skipped.load(Relaxed) >= 4);
+    assert!(spy.skipped.load(Relaxed) >= 4 && spy.write_at.load(Relaxed) >= 1);
 
     // Compacting slot 0 uploads only slot 0, then zero bytes.
     eng.fill(&bias_seq(0, 4..256)).unwrap();

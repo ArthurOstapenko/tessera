@@ -938,6 +938,7 @@ impl<F: FnMut(&Plan) + Send> Run for Passive<F> {
         load_weight(&mut self, _: u32, _: &Weight) -> Result<(), Error> = Ok(());
         load_packed(&mut self, _: u32, _: &[u8]) -> Result<(), Error> = Ok(());
         write(&mut self, _: Slot, _: View) -> Result<(), Error> = Err(Error::Sizing);
+        write_at(&mut self, _: Slot, _: usize, _: &[u8]) -> Result<(), Error> = Err(Error::Sizing);
         read(&self, _: Slot) -> Result<Tensor, Error> = Err(Error::Sizing);
         ids(&self, _: Slot) -> Result<Vec<u32>, Error> = Err(Error::Sizing);
         load(&mut self, _: u32, _: View) -> Result<(), Error> = Ok(());
