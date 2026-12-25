@@ -198,6 +198,25 @@ fn mtp_shifted_adopt() {
     assert_eq!((m.skip, m.restored), (0, None));
 }
 
+/// After a truncate, a slot's table names only its pages.
+#[test]
+fn truncate_then_grow_rewrites() {
+    let mut k = Kept::paged(2, 64, 8, 16);
+    let (a, _) = k.admit(&[1], 64).unwrap();
+    let (b, _) = k.admit(&[2], 64).unwrap();
+    let mut table = k.grow(a, 32).unwrap().0.unwrap().to_vec();
+    k.truncate(a, 16).unwrap();
+    k.grow(b, 32).unwrap();
+    if let Some(pages) = k.grow(a, 32).unwrap().0 {
+        table = pages.to_vec();
+    }
+    let theirs = k.pages(b).unwrap();
+    assert!(
+        table.iter().all(|p| !theirs.contains(p)),
+        "{table:?} vs {theirs:?}"
+    );
+}
+
 /// Host landmarks one slot keeps after `turns` growing agent turns.
 fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
     use crate::SnapTrack;
