@@ -4,11 +4,11 @@ use crate::Error;
 use crate::Unsupported;
 use crate::form::{self, Load};
 use crate::kept;
-use crate::kernels::{Move, Narrow, Scatter, Widen};
+use crate::kernels::{Move, Narrow, Scatter, SwaBounds, SwaCopy, Widen};
 use crate::rule::Draft;
 use crate::select::cover::{EDGE, graph_site};
 use crate::select::{Home, Op, Selected, Val, Value};
-use crate::tree::{T, Tree};
+use crate::tree::{SwaRing, T, Tree};
 use crate::{KeptInfo, pack_shape};
 use crate::{Kernel, KernelRef};
 use std::collections::HashMap;
@@ -17,6 +17,19 @@ use tessera_steps::QSA_SCREEN_TAG;
 
 /// Extra output `(len, form, packed_shape, target)` for `Emit::op`.
 pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]), Option<Val>);
+
+/// Pending commit from working ring to persistent kept storage.
+pub(crate) struct SwaCommit {
+    app: T,
+    swa: SwaRing,
+    work: Val,
+    persist: Val,
+    bounds: Val,
+    slots: usize,
+    row_bytes: usize,
+    form: &'static dyn Load,
+    zone: u32,
+}
 
 /// The ops written, and the values they use.
 #[derive(Default)]
@@ -33,6 +46,8 @@ pub(crate) struct Emit<'a> {
     narrowed: HashMap<(Val, &'static str), Val>,
     /// Each kept index's rows, once made.
     kept: HashMap<u32, Val>,
+    /// Per-launch SWA slot bounds, once per `(slots, positions, zone, slot_count)`.
+    swa_bounds: HashMap<(Val, Val, u32, usize), Val>,
 }
 
 impl<'a> Emit<'a> {
@@ -262,7 +277,7 @@ impl<'a> Emit<'a> {
         }
         let screen_base = (index & QSA_SCREEN_TAG != 0).then_some(index & !QSA_SCREEN_TAG);
         let lookup = screen_base.unwrap_or(index);
-        let (len, room, info, form, packed) = match tree.kept_layout(lookup) {
+        let (len, room, info, form, packed) = match tree.persist_kept_layout(lookup) {
             Some((t, layout, context)) => {
                 let node = tree.node(t);
                 let (all, kept_form) = if let Some(bk) = screen_base {
@@ -360,6 +375,161 @@ impl<'a> Emit<'a> {
         Ok(val)
     }
 
+    /// Computes `[min_pos, max_pos]` per slot once per launch inputs.
+    fn swa_bounds(
+        &mut self,
+        slots: Val,
+        positions: Val,
+        rows: usize,
+        slot_count: usize,
+        zone: u32,
+    ) -> Val {
+        if let Some(&v) = self.swa_bounds.get(&(slots, positions, zone, slot_count)) {
+            return v;
+        }
+        let len = slot_count * 2;
+        let write = self.value(
+            len,
+            Home::Temp,
+            zone,
+            form::U32_FORM,
+            pack_shape(&[slot_count, 2], len),
+        );
+        self.out.ops.push(Op {
+            kernel: KernelRef::new(SwaBounds {
+                rows,
+                slots: slot_count,
+            }),
+            rule: "swa_bounds",
+            site: None,
+            reads: vec![slots, positions],
+            write,
+            also: Vec::new(),
+            counters: 0,
+            covers: Vec::new(),
+            zone,
+        });
+        self.swa_bounds
+            .insert((slots, positions, zone, slot_count), write);
+        write
+    }
+
+    /// Allocates a working ring and stages prior SWA rows.
+    pub(crate) fn swa_begin(
+        &mut self,
+        tree: &Tree,
+        app: T,
+        index: u32,
+        swa: SwaRing,
+        by: [Val; 2],
+        zone: u32,
+    ) -> Result<SwaCommit, Error> {
+        let persist = self.kept(tree, index)?;
+        let node = tree.node(app);
+        let slots = node.shape[0];
+        let width: usize = node.shape[2..].iter().product();
+        let form = node.form;
+        let row_bytes = form.bytes(width);
+        if row_bytes == 0 || form.offset(width) != row_bytes {
+            return Err(Unsupported::RingRowAlign {
+                form: form.name(),
+                width,
+            }
+            .into());
+        }
+        let rows = tree.elements(node.args[1]);
+        let slots_v = self.bring(by[0], zone);
+        let pos_v = self.bring(by[1], zone);
+        let bounds = self.swa_bounds(slots_v, pos_v, rows, slots, zone);
+        let work_len = slots * swa.work * width;
+        let work = self.value(
+            work_len,
+            Home::Temp,
+            zone,
+            form,
+            pack_shape(&[slots, swa.work, width], work_len),
+        );
+        if swa.back > 0 {
+            let load = SwaCopy {
+                save: false,
+                slots,
+                span: swa.back,
+                src_ring: swa.persist,
+                dst_ring: swa.work,
+                row_bytes,
+                form,
+            };
+            self.out.ops.push(Op {
+                kernel: KernelRef::new(load),
+                rule: tessera_steps::SWA_LOAD_RULE,
+                site: Some(graph_site(tree, self.labels, app)),
+                reads: vec![persist, bounds],
+                write: work,
+                also: Vec::new(),
+                counters: 0,
+                covers: Vec::new(),
+                zone,
+            });
+        }
+        Ok(SwaCommit {
+            app,
+            swa,
+            work,
+            persist,
+            bounds,
+            slots,
+            row_bytes,
+            form,
+            zone,
+        })
+    }
+
+    /// Commits newest SWA rows back to persistent kept storage.
+    pub(crate) fn swa_finish(&mut self, tree: &Tree, c: SwaCommit) {
+        let save = SwaCopy {
+            save: true,
+            slots: c.slots,
+            span: c.swa.persist,
+            src_ring: c.swa.work,
+            dst_ring: c.swa.persist,
+            row_bytes: c.row_bytes,
+            form: c.form,
+        };
+        self.out.ops.push(Op {
+            kernel: KernelRef::new(save),
+            rule: tessera_steps::SWA_SAVE_RULE,
+            site: Some(graph_site(tree, self.labels, c.app)),
+            reads: vec![c.work, c.bounds],
+            write: c.persist,
+            also: Vec::new(),
+            counters: 0,
+            covers: Vec::new(),
+            zone: c.zone,
+        });
+    }
+
+    /// Resolves the write target for `Op::Append(index)`, staging if needed.
+    pub(crate) fn append_target(
+        &mut self,
+        tree: &Tree,
+        app: T,
+        index: u32,
+        zone: u32,
+        vals: &[Option<Val>],
+        commits: &mut Vec<SwaCommit>,
+    ) -> Result<Val, Error> {
+        let Some(swa) = tree.swa_ring(index).filter(|r| r.staged()) else {
+            return self.kept(tree, index);
+        };
+        let n = tree.node(app);
+        let slots = vals[n.args[1].0 as usize].expect("append slots come first");
+        let positions = vals[n.args[2].0 as usize].expect("append positions come first");
+        let commit = self.swa_begin(tree, app, index, swa, [slots, positions], zone)?;
+        let work = commit.work;
+        commits.push(commit);
+        Ok(work)
+    }
+
     /// Writes new rows into kept rows by slot and position.
     pub(crate) fn append(
         &mut self,
@@ -368,9 +538,15 @@ impl<'a> Emit<'a> {
         index: u32,
         args: [Val; 3],
     ) -> Result<Val, Error> {
-        let write = self.kept(tree, index)?;
-        let kernel = Scatter::at(tree, t, index).ok_or(Unsupported::KeptRows)?;
         let [rows, slots, positions] = args.map(|v| self.bring(v, EDGE));
+        let (write, commit) = match tree.swa_ring(index).filter(|r| r.staged()) {
+            Some(swa) => {
+                let c = self.swa_begin(tree, t, index, swa, [slots, positions], EDGE)?;
+                (c.work, Some(c))
+            }
+            None => (self.kept(tree, index)?, None),
+        };
+        let kernel = Scatter::at(tree, t, index).ok_or(Unsupported::KeptRows)?;
         let rows = self.widen(rows, 0, &kernel);
         self.out.ops.push(Op {
             kernel: KernelRef::new(kernel),
@@ -383,6 +559,9 @@ impl<'a> Emit<'a> {
             covers: vec![tree.node(t).from],
             zone: EDGE,
         });
+        if let Some(c) = commit {
+            self.swa_finish(tree, c);
+        }
         Ok(write)
     }
 }

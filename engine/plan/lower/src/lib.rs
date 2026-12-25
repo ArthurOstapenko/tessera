@@ -55,6 +55,9 @@ pub use tree::{
     RING_CHUNK, T, Term, Tree, Wants, sliding_ring, sliding_ring_slack, yoco_tail, yoco_tap_back,
 };
 
+/// Default persistent rollback slack rows per sliding-window ring.
+pub const RING_SLACK: usize = 2048;
+
 /// Pins: registered storage forms for a lowered graph.
 pub mod form {
     pub(crate) use tessera_codegen::form::U8_FORM;
@@ -105,16 +108,26 @@ pub fn ring_chunk_cap(knobs: &Knobs) -> usize {
     knobs.get("kv", "ring_chunk").unwrap_or(RING_CHUNK).max(1)
 }
 
-/// Ring capacity for sliding-window kept `index` under `cap`.
-pub fn sliding_ring_with(g: &Graph, index: u32, cap: usize) -> Option<usize> {
-    tree::sliding_ring_window(g, index, cap).map(|(ring, _)| ring)
+/// Persistent sliding-ring slack from `kv:ring_slack`, defaulting to
+/// `min(RING_SLACK, ring_chunk_cap(knobs))`.
+pub(crate) fn ring_slack_cap(knobs: &Knobs) -> usize {
+    knobs
+        .get("kv", "ring_slack")
+        .unwrap_or_else(|| RING_SLACK.min(ring_chunk_cap(knobs)))
+        .max(1)
+}
+
+/// Ring capacity for sliding-window kept `index` under `knobs`.
+pub fn sliding_ring_with(g: &Graph, index: u32, knobs: &Knobs) -> Option<usize> {
+    let slack = ring_slack_cap(knobs);
+    tree::sliding_ring_window(g, index, slack).map(|(ring, _)| ring)
 }
 
 /// Max tokens before sliding rings wrap under `knobs`.
 pub fn sliding_ring_slack_with(g: &Graph, knobs: &Knobs) -> usize {
-    let cap = ring_chunk_cap(knobs);
+    let slack = ring_slack_cap(knobs);
     (0..g.kept.len() as u32)
-        .filter_map(|i| tree::sliding_ring_window(g, i, cap))
+        .filter_map(|i| tree::sliding_ring_window(g, i, slack))
         .map(|(ring, win)| ring.saturating_sub(win))
         .min()
         .unwrap_or(usize::MAX)
@@ -206,6 +219,12 @@ fn pack(
 knob_table! {
     kernel "l2_strip" as L2StripTune;
     budget_mib, knob 0..=256, unset;
+}
+
+knob_table! {
+    kernel "kv" as KvSlackTune;
+    // Persistent rollback slack rows reserved by each sliding KV ring.
+    ring_slack = RING_SLACK, knob 64..=65_536;
 }
 
 /// The same, with `upto` dimensions read at launch.
@@ -373,7 +392,7 @@ mod qsa_cert {
 
     /// Sparse KV and dense index kept row widths.
     pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
-        let (sparse, rings) = kept_flags(g, crate::RING_CHUNK);
+        let (sparse, rings) = kept_flags(g, crate::RING_SLACK);
         let dim_max = |e: &DimExpr| {
             let f = |n| g.dims.iter().find(|d| d.name == n).map(|d| d.size.max());
             e.value(&g.dims, &f).unwrap_or(0) as usize

@@ -4,14 +4,28 @@ use crate::Extent;
 use crate::Share;
 use crate::form::{BF16_FORM, F32_FORM, Load, writable};
 use crate::select::Home;
-use crate::tree::{Node, RING_CHUNK, T, Term, Tree};
-use crate::{Error, Size, Unsupported};
+use crate::tree::{Node, T, Term, Tree};
+use crate::{Error, RING_SLACK, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{
     DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Select, Stage, View,
 };
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
+
+/// Persistent and working ring geometry for a sliding-window cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SwaRing {
+    pub persist: usize,
+    pub work: usize,
+    pub back: usize,
+}
+
+impl SwaRing {
+    pub(crate) fn staged(self) -> bool {
+        self.work > self.persist
+    }
+}
 
 /// Ring capacity and window size for sliding-window kept `index`.
 pub(super) fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
@@ -26,18 +40,22 @@ pub(super) fn ring_read_back(op: &Op, pos: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn sliding_ring_window(g: &Graph, index: u32, cap: usize) -> Option<(usize, usize)> {
-    kept_flags(g, cap).1.get(index as usize).copied().flatten()
+pub(crate) fn sliding_ring_window(g: &Graph, index: u32, slack: usize) -> Option<(usize, usize)> {
+    kept_flags(g, slack)
+        .1
+        .get(index as usize)
+        .copied()
+        .flatten()
 }
 
 /// Ring capacity for sliding-window kept `index`, if smaller than context.
 pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
-    sliding_ring_window(g, index, RING_CHUNK).map(|(ring, _)| ring)
+    sliding_ring_window(g, index, RING_SLACK).map(|(ring, _)| ring)
 }
 
 /// Max tokens written past a boundary before sliding rings wrap.
 pub fn sliding_ring_slack(g: &Graph) -> usize {
-    let rings = kept_flags(g, RING_CHUNK).1.into_iter().flatten();
+    let rings = kept_flags(g, RING_SLACK).1.into_iter().flatten();
     let slack = rings.map(|(ring, window)| ring.saturating_sub(window));
     slack.min().unwrap_or(usize::MAX)
 }
@@ -289,7 +307,7 @@ fn split_last(tree: &mut Tree<'_>, t: T, groups: u32) -> T {
 }
 
 /// Sparse-kept flags and each sliding ring's capacity and window.
-pub(crate) fn kept_flags(g: &Graph, cap: usize) -> (Vec<bool>, Vec<Option<(usize, usize)>>) {
+pub(crate) fn kept_flags(g: &Graph, slack: usize) -> (Vec<bool>, Vec<Option<(usize, usize)>>) {
     let n_kept = g.kept.len();
     if n_kept == 0 {
         return (Vec::new(), Vec::new());
@@ -335,8 +353,8 @@ pub(crate) fn kept_flags(g: &Graph, cap: usize) -> (Vec<bool>, Vec<Option<(usize
         .dims
         .iter()
         .find(|d| d.name == DimName::Rows)
-        .map_or(cap, |d| d.size.max() as usize);
-    let chunk = rows_max.min(cap);
+        .map_or(slack, |d| d.size.max() as usize);
+    let persist_slack = rows_max.min(slack);
     let kept_rings = (0..n_kept)
         .map(|index| {
             if ring_bad[index] {
@@ -347,7 +365,7 @@ pub(crate) fn kept_flags(g: &Graph, cap: usize) -> (Vec<bool>, Vec<Option<(usize
                 return None;
             };
             let context = g.dims.iter().find(|d| d.name == *axis)?.size.max() as usize;
-            let raw = back + 1 + chunk;
+            let raw = back + 1 + persist_slack;
             let ring = if rows_max < 64 {
                 raw
             } else {
@@ -387,14 +405,48 @@ impl<'a> Tree<'a> {
             }
         }
         self.kept_appends = kept_appends;
-        self.index_rings(crate::ring_chunk_cap(&self.knobs));
+        self.index_rings(crate::ring_slack_cap(&self.knobs));
     }
 
-    /// Recomputes sparse-kept flags and sliding rings for `cap`.
-    pub(crate) fn index_rings(&mut self, cap: usize) {
-        let (sparse, rings) = kept_flags(self.g, cap);
+    /// Recomputes sparse-kept flags and sliding rings for `slack`.
+    pub(crate) fn index_rings(&mut self, slack: usize) {
+        let (sparse, rings) = kept_flags(self.g, slack);
         self.sparse_kept = sparse;
-        self.kept_rings = rings.into_iter().map(|r| r.map(|(ring, _)| ring)).collect();
+        self.kept_rings = rings
+            .into_iter()
+            .enumerate()
+            .map(|(index, r)| {
+                let (persist, window) = r?;
+                let (back, slack) = (window.saturating_sub(1), persist.saturating_sub(window));
+                let append_rows = self
+                    .kept_appends
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .and_then(|t| self.node(t).args.get(1).copied())
+                    .map_or(0, |s| self.elements(s));
+                let work = if append_rows <= slack {
+                    persist
+                } else {
+                    let DimExpr::Dim(axis) = self.g.kept[index].shape.0.get(1)? else {
+                        return None;
+                    };
+                    let ctx = self.g.dims.iter().find(|d| d.name == *axis)?.size.max() as usize;
+                    let raw = (window + append_rows).min(ctx);
+                    let r = if append_rows < 64 {
+                        raw
+                    } else {
+                        raw.next_multiple_of(64)
+                    };
+                    r.max(persist)
+                };
+                Some(SwaRing {
+                    persist,
+                    work,
+                    back,
+                })
+            })
+            .collect();
     }
 
     /// A screened weight's leaves: BF16 rows, then INT4 records.
@@ -533,13 +585,30 @@ impl<'a> Tree<'a> {
         Some((t, most.map_or(0, |d| d.size.max() as usize)))
     }
 
-    /// Append node, layout, and rows per slot for kept `index`.
-    pub fn kept_layout(&self, index: u32) -> Option<(T, &'static dyn Layout, usize)> {
+    fn ring_layout(&self, index: u32, persist: bool) -> Option<(T, &'static dyn Layout, usize)> {
         let (t, context) = self.kept_rows(index)?;
-        match self.kept_rings.get(index as usize).copied().flatten() {
-            Some(ring) => Some((t, kept::RING, ring)),
+        match self.swa_ring(index) {
+            Some(r) => Some((t, kept::RING, if persist { r.persist } else { r.work })),
             None => Some((t, self.kept, context)),
         }
+    }
+
+    /// Append node, working layout, and rows per slot.
+    pub fn kept_layout(&self, index: u32) -> Option<(T, &'static dyn Layout, usize)> {
+        self.ring_layout(index, false)
+    }
+
+    /// Append node, persistent layout, and rows per slot.
+    pub(crate) fn persist_kept_layout(
+        &self,
+        index: u32,
+    ) -> Option<(T, &'static dyn Layout, usize)> {
+        self.ring_layout(index, true)
+    }
+
+    /// Persistent and working sliding-window ring geometry.
+    pub(crate) fn swa_ring(&self, index: u32) -> Option<SwaRing> {
+        self.kept_rings.get(index as usize).copied().flatten()
     }
 
     /// Storage form for `Op::Compact` on kept cache `index`.

@@ -11,6 +11,10 @@ pub enum Unsupported {
     EntryInput,
     #[error("kept rows along a computed axis has no lowering rule")]
     KeptRows,
+    #[error("staged sliding ring {0} must be read through its append node")]
+    StagedRing(u32),
+    #[error("staged sliding ring in {form} needs row-aligned width, got {width}")]
+    RingRowAlign { form: &'static str, width: usize },
     #[error("node {node} reads an unsupported node has no lowering rule")]
     Unread { node: usize },
     #[error("node {node} reads a rotated weight other than as a matmul has no lowering rule")]

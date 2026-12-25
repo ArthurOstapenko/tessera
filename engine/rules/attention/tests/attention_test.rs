@@ -358,18 +358,22 @@ tessera_lower::knob_table! {
 #[test]
 fn sliding_ring_chunk() {
     let g = ragged_scaled([1, 4096, 8192], (Mask::Back(127), 0.25), [1, 1, 16], false);
-    let ring = |dev: &Device, r| {
-        lower(&g, 0, &[(Seqs, 1), (Rows, r), (Context, 8192)], dev)
-            .unwrap()
-            .kept_info[0]
-            .context
+    let at = |d: &Device, r| {
+        let p = lower(&g, 0, &[(Seqs, 1), (Rows, r), (Context, 8192)], d).unwrap();
+        let st = p.steps.iter().any(|s| s.rule == "swa_save");
+        (p.kept_info[0].context, st)
     };
-    let mut dev = Device::guess(&host());
-    assert_eq!(ring(&dev, 4096), 2176);
-    dev.knobs.parse("kv:ring_chunk=1024,rows=1..1").unwrap();
-    assert_eq!(ring(&dev, 1), 2176);
-    dev.knobs.parse("kv:ring_chunk=4096").unwrap();
-    assert_eq!((ring(&dev, 4096), ring(&dev, 1)), (4224, 4224));
+    let mut d = Device::guess(&host());
+    assert_eq!(at(&d, 4096), (2176, true));
+    assert_eq!((at(&d, 2048), at(&d, 1)), ((2176, false), (2176, false)));
+    d.knobs.parse("kv:ring_chunk=1024,rows=1..1").unwrap();
+    d.knobs.parse("kv:ring_slack=128,rows=1..1").unwrap();
+    assert_eq!(at(&d, 1), (2176, false));
+    d.knobs.parse("kv:ring_chunk=24576").unwrap();
+    assert_eq!((at(&d, 4096), at(&d, 1)), ((2176, true), (2176, false)));
+    d.knobs.parse("kv:ring_slack=64").unwrap();
+    assert_eq!(at(&d, 4096), (192, true));
+    assert_eq!((at(&d, 64), at(&d, 1)), ((192, false), (192, false)));
 }
 
 #[test]

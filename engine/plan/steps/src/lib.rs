@@ -39,5 +39,7 @@ pub use order::{peak, schedule, schedule_phased, schedule_waves, strip_l2};
 pub use plan::{
     KeptInfo, Loaded, Output, Plan, Scratch, Share, Slot, Step, WeightShare, pack_shape, slot_span,
 };
-pub use selected::{Home, Op, QSA_SCREEN_TAG, Selected, Val, Value, qsa_screen_kept};
+pub use selected::{
+    Home, Op, QSA_SCREEN_TAG, SWA_LOAD_RULE, SWA_SAVE_RULE, Selected, Val, Value, qsa_screen_kept,
+};
 pub use tessera_codegen::{form, guards, prelude};

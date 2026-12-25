@@ -224,8 +224,7 @@ fn mark_slices(
         let mut runs = vec![(slot as usize * width, width)];
         if context > 1 {
             // A ring holds the last window, wrapped at `context`.
-            let cap = tessera_lower::ring_chunk_cap(&device.knobs);
-            let slack = match tessera_lower::sliding_ring_with(graph, index, cap) {
+            let slack = match tessera_lower::sliding_ring_with(graph, index, &device.knobs) {
                 Some(_) => Some(ring_slack?),
                 None => None,
             };

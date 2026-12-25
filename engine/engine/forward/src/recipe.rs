@@ -198,7 +198,7 @@ pub(crate) fn keep_bf16_kept(recipe: &mut Recipe) {
 pub fn ring_chunk(graph: &Graph, knobs: &Knobs) -> usize {
     let cap = tessera_lower::ring_chunk_cap(knobs);
     let any = (0..graph.kept.len() as u32)
-        .any(|i| tessera_lower::sliding_ring_with(graph, i, cap).is_some());
+        .any(|i| tessera_lower::sliding_ring_with(graph, i, knobs).is_some());
     if !any {
         return 0;
     }

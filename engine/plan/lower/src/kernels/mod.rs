@@ -13,7 +13,7 @@ pub use collective::{AllGather, AllReduce, GatherRows, ReduceScatter};
 pub use map::{
     Map, MapStage, add_operand_forms, add_operands, finish, hash_stages, operands, write_stages,
 };
-pub(crate) use scatter::Scatter;
+pub(crate) use scatter::{Scatter, SwaBounds, SwaCopy};
 pub use stage::{Batches, Ring, Stage, place};
 pub use tessera_kernel_registry::join::Join;
 pub(crate) use widen::Narrow;

@@ -36,8 +36,10 @@ fn prefill_respects_target_ring() {
             knobs.set("kv:ring_chunk", cap).unwrap();
             knobs.set("batch:rows", 256).unwrap();
             core.apply_knobs(&knobs, None);
-            let cap = (cap as usize).min(core.target.exact_tail_slack());
-            assert_eq!(core.prefill_cap(false), if ring { cap } else { 256 });
+            assert_eq!(
+                core.prefill_cap(false),
+                if ring { cap as usize } else { 256 }
+            );
         }
     }
 }

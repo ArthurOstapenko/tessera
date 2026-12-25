@@ -590,3 +590,143 @@ fn biased_topk_f32() {
     let got = [sc, NodeId(0), a0, a1, a2, a3].map(f);
     assert_eq!(got, ["bf16", "f32", "f32", "bf16", "bf16", "bf16"]);
 }
+
+tessera_lower::knob_table! {
+    kernel "kv" as KvRingTest;
+    ring_chunk = tessera_lower::RING_CHUNK, knob 64..=65_536;
+}
+
+/// Decoupled SWA rings reuse one staging slot across layers.
+#[test]
+fn swa_ring_reuse() {
+    use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads};
+    use tessera_graph::{Attend, Mask, verify};
+    use tessera_lower::{
+        Knobs, RING_SLACK, knob_faults, sliding_ring_slack_with, sliding_ring_with,
+    };
+    #[derive(Clone, Copy, Debug, Kernel)]
+    #[launch(
+        name = "mock_swa_attn",
+        source = Source::Fixed {
+            text: ByBackend::default(),
+            entry: "mock_swa_attn",
+        },
+        launches = Vec::new(),
+        needs = Needs::text(),
+        guess = 1e-9,
+    )]
+    struct MockAttn;
+    fn propose_swa(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+        let n = tree.node(at);
+        matches!(n.term, Term::Op(Op::Attend(_))).then(|| {
+            vec![Draft::new(
+                MockAttn,
+                n.args.iter().copied(),
+                tree.elements(at),
+            )]
+        })
+    }
+    assert!(knob_faults().is_empty(), "{:?}", knob_faults());
+    let mut g = Graph::new(vec![
+        Dim::fixed(Seqs, 32),
+        Dim::bounded(Context, 131_072),
+        Dim::fixed(Heads, 4),
+        Dim::fixed(KvHeads, 1),
+        Dim::fixed(HeadDim, 16),
+        Dim::bounded(Rows, 24_576),
+    ]);
+    let qt = f32t(vec![Rows.into(), Heads.into(), HeadDim.into()]);
+    let kvt = f32t(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
+    let kept = f32t(vec![
+        Seqs.into(),
+        Context.into(),
+        KvHeads.into(),
+        HeadDim.into(),
+    ]);
+    let u = TensorType::new(vec![Rows.into()], DType::U32);
+    let q = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], qt.clone());
+    let kv = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], kvt.clone());
+    let sl = push_node(&mut g, Op::Input { entry: 0, port: 2 }, vec![], u.clone());
+    let po = push_node(&mut g, Op::Input { entry: 0, port: 3 }, vec![], u.clone());
+    let mut cur = q;
+    let att = Attend {
+        mask: Mask::Back(127),
+        scale: 0.25,
+        picked: false,
+        ragged: true,
+        sinks: false,
+        rel_bias: false,
+        tree: false,
+        slot_bias: false,
+    };
+    for i in 0..40u32 {
+        g.kept.push(kept.clone());
+        let app = push_node(&mut g, Op::Append(i), vec![kv, sl, po], kept.clone());
+        cur = push_node(
+            &mut g,
+            Op::Attend(att.clone()),
+            vec![cur, app, app, sl, po],
+            qt.clone(),
+        );
+        g.nodes[cur.0 as usize].numerics = Some(tessera_graph::Numerics::default());
+    }
+    push_entry(
+        &mut g,
+        EntryKind::Step,
+        &[
+            (Role::Tokens, &qt),
+            (Role::Tokens, &kvt),
+            (Role::Slots, &u),
+            (Role::Positions, &u),
+        ],
+        &[cur],
+    );
+    verify(&g).unwrap();
+    for (slack, want_ring, want_slack) in [(None, 2176usize, RING_SLACK), (Some(64u64), 192, 64)] {
+        for cap in [2048u64, 24_576] {
+            let mut k = Knobs::default();
+            k.set("kv:ring_chunk", cap).unwrap();
+            if let Some(s) = slack {
+                k.set("kv:ring_slack", s).unwrap();
+            }
+            let rs: Vec<_> = (0..40u32)
+                .filter_map(|i| sliding_ring_with(&g, i, &k))
+                .collect();
+            assert_eq!(rs, vec![want_ring; 40]);
+            assert_eq!(sliding_ring_slack_with(&g, &k), want_slack);
+        }
+    }
+    for gpu in [false, true] {
+        for (slack, rows, rc, want) in [
+            (None, 128u64, 24_576u64, (0usize, 0usize, 0usize)),
+            (None, 2048, 2048, (0, 0, 0)),
+            (None, 24_576, 24_576, (40, 0, 1)),
+            (Some(64u64), 2048, 2048, (40, 0, 1)),
+            (Some(64), 24_576, 24_576, (40, 0, 1)),
+        ] {
+            let mut dev = if gpu {
+                Device::guess(&tessera_lower::Settings::default()).on(gb10_platform())
+            } else {
+                Device::default()
+            }
+            .adding(mk_rule("mock_swa_attn", propose_swa));
+            let mut k = Knobs::default();
+            k.set("kv:ring_chunk", rc).unwrap();
+            if let Some(s) = slack {
+                k.set("kv:ring_slack", s).unwrap();
+            }
+            dev.set_knobs(&k);
+            let sz = [(Seqs, 32), (Context, 131_072), (Rows, rows)];
+            let plan = lower(&g, 0, &sz, &dev).unwrap();
+            let (mut live, mut peak, mut loads) = (0, 0, 0);
+            for st in &plan.steps {
+                if st.rule == "swa_load" {
+                    (live, loads, peak) = (live + 1, loads + 1, peak.max(live + 1));
+                } else if st.rule == "swa_save" {
+                    live -= 1;
+                }
+            }
+            assert_eq!((loads, live, peak), want);
+        }
+    }
+}

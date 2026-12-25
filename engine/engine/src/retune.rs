@@ -52,6 +52,8 @@ impl Engine {
             tessera_engine_hooks::resolve_engine(&next_device, &self.graph, self.full, &sizes)?;
         if self.device.pins.kept.name() != next_device.pins.kept.name()
             || self.ring_chunk != crate::schedule::ring_chunk(&self.graph, &next_device.knobs)
+            || self.ring_slack
+                != tessera_lower::sliding_ring_slack_with(&self.graph, &next_device.knobs)
         {
             return Ok(None);
         }

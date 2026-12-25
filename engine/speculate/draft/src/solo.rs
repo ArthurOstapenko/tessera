@@ -38,17 +38,16 @@ use tessera_speculate_core::follow::{
     agree_target_prep, bad_markers, clamp_ranked_req, decode_told, fnv_u32, solo_local_bad,
     solo_max_ctx, solo_target_unmanaged, span, take_one,
 };
-/// Limits a prefill launch to the target's allocated sliding-ring slack.
+/// Limits prefill rows to the sliding-ring chunk cap.
 pub fn prefill_chunk(target: &dyn Hooks, rows: usize) -> usize {
-    let slack = target.exact_tail_slack();
-    if slack == usize::MAX {
+    if target.exact_tail_slack() == usize::MAX {
         return rows;
     }
     let cap = target
         .knob("kv", "ring_chunk")
         .unwrap_or(tessera_lower::RING_CHUNK)
         .max(1);
-    rows.min(cap).min(slack)
+    rows.min(cap)
 }
 
 /// Speculative request with chunk limit, coupling, cap, and tree config.

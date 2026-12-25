@@ -2,9 +2,9 @@
 
 use crate::Kernel;
 use crate::Step;
-use crate::form::{Load as Stored, plain, plan_entry, writable};
+use crate::form::{Load as Stored, U8_FORM, U32_FORM, plain, plan_entry, writable};
 use crate::tree::{T, Tree};
-use crate::{Arg, Launch, Shape, Source};
+use crate::{Arg, Launch, Load, Needs, Ops, Shape, Source};
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
 
@@ -325,4 +325,267 @@ fn scatter_launches(k: &Scatter, step: &Step) -> Vec<Launch> {
         args: args.collect(),
         shape: Shape::Line(k.rows * per_row),
     }]
+}
+
+/// Threads per slot workgroup in `swa_bounds`.
+const BOUNDS_THREADS: u32 = 64;
+
+/// Threads per copied row in `swa_copy`.
+const COPY_THREADS: u32 = 64;
+
+/// Per-slot `[min_pos, max_pos]`, or `[u32::MAX, 0]` if absent.
+#[kernel]
+fn swa_bounds(slots: Buf<U32>, positions: Buf<U32>, mut out: BufMut<U32>, rows: u32, seqs: u32) {
+    let slot = gid() / BOUNDS_THREADS;
+    if slot >= seqs {
+        return;
+    }
+    let l = lid();
+    let mut mn = 0xffff_ffffu32;
+    let mut mx = 0u32;
+    for r in (l..rows).by(BOUNDS_THREADS) {
+        if slots[r as u64] == slot {
+            let p = positions[r as u64];
+            if p < mn {
+                mn = p;
+            }
+            if p > mx {
+                mx = p;
+            }
+        }
+    }
+    let mut min_s = shared::<u32>(BOUNDS_THREADS);
+    let mut max_s = shared::<u32>(BOUNDS_THREADS);
+    min_s[l] = mn;
+    max_s[l] = mx;
+    barrier();
+    for shift in 0..6u32 {
+        let half = 32u32 >> shift;
+        if l < half {
+            let o_mn = min_s[l + half];
+            let o_mx = max_s[l + half];
+            if o_mn < min_s[l] {
+                min_s[l] = o_mn;
+            }
+            if o_mx > max_s[l] {
+                max_s[l] = o_mx;
+            }
+        }
+        barrier();
+    }
+    if l == 0 {
+        out[(slot * 2u32) as u64] = min_s[0];
+        out[(slot * 2u32 + 1u32) as u64] = max_s[0];
+    }
+}
+
+/// Copies active SWA rows between persistent and working rings.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn swa_copy(
+    #[form(elem)] src: Buf<Dyn>,
+    bounds: Buf<U32>,
+    #[form(elem)] mut dst: BufMut<Dyn>,
+    seqs: u32,
+    span: u32,
+    src_ring: u32,
+    dst_ring: u32,
+    units: u32,
+    #[build] elem: &'static dyn Stored,
+    #[build] save: bool,
+) {
+    let idx = gid() / COPY_THREADS;
+    if idx >= seqs * span {
+        return;
+    }
+    let s = idx / span;
+    let k = idx % span;
+    let p_min = bounds[(s * 2u32) as u64];
+    if p_min == 0xffff_ffffu32 {
+        return;
+    }
+    let mut lo = 0u32;
+    let mut count = 0u32;
+    if save {
+        let p_max = bounds[(s * 2u32 + 1u32) as u64];
+        let tail = if p_max >= span {
+            p_max - span + 1u32
+        } else {
+            0u32
+        };
+        lo = if p_min > tail { p_min } else { tail };
+        count = p_max - lo + 1u32;
+    } else {
+        lo = if p_min > span { p_min - span } else { 0u32 };
+        count = p_min - lo;
+    }
+    if k >= count {
+        return;
+    }
+    let pos = lo + k;
+    let src_base = (s as u64 * src_ring as u64 + (pos % src_ring) as u64) * units as u64;
+    let dst_base = (s as u64 * dst_ring as u64 + (pos % dst_ring) as u64) * units as u64;
+    let l = lid();
+    for u in (l..units).by(COPY_THREADS) {
+        dst[dst_base + u as u64] = src[src_base + u as u64];
+    }
+}
+
+/// Per-slot `[min_pos, max_pos]` bounds for staged SWA rings.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    crate = crate,
+    name = "swa_bounds",
+    sizes = [self.rows, self.slots],
+    work = self.rows.saturating_mul(self.slots),
+    needs = bounds_needs(),
+    accepts = bounds_accepts,
+    emits = form.name() == "u32",
+    source = bounds_source,
+    source_key = crate::source_key("plan_swa_bounds"),
+    launches = bounds_launches,
+    load = bounds_load,
+    load_key = crate::load_key((self.rows, self.slots)),
+)]
+pub(crate) struct SwaBounds {
+    pub rows: usize,
+    pub slots: usize,
+}
+
+fn bounds_needs() -> Needs {
+    Needs {
+        group_bytes: (BOUNDS_THREADS as usize) * 8,
+        group_threads: BOUNDS_THREADS as usize,
+        ..Needs::default()
+    }
+}
+
+fn bounds_accepts(_: &SwaBounds, input: usize, form: &dyn Stored) -> bool {
+    matches!(input, 0 | 1) && form.name() == "u32"
+}
+
+fn bounds_source(_: &SwaBounds) -> Source {
+    Source::named(swa_bounds_ir(), "plan_swa_bounds")
+}
+
+fn bounds_launches(k: &SwaBounds, step: &Step) -> Vec<Launch> {
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.out(),
+            Arg::count(k.rows),
+            Arg::count(k.slots),
+        ],
+        shape: Shape::grid((k.slots.max(1), 1), BOUNDS_THREADS as usize),
+    }]
+}
+
+fn bounds_load(k: &SwaBounds, _: usize) -> Option<Load> {
+    let bytes = (k.slots.max(1) as f64) * (k.rows as f64) * 8.0;
+    Some(Load {
+        threads: k.slots.max(1) * BOUNDS_THREADS as usize,
+        group: BOUNDS_THREADS as usize,
+        trips: (k.rows.div_ceil(BOUNDS_THREADS as usize)).max(1) as f64,
+        trip: Ops {
+            loads: 2.0,
+            int: 4.0,
+            width: 8.0,
+            ..Ops::default()
+        },
+        reads: vec![bytes],
+        written: (k.slots * 8) as f64,
+        ..Load::default()
+    })
+}
+
+/// Copies staged SWA ring rows to or from persistence.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    crate = crate,
+    name = "swa_copy",
+    sizes = [self.slots, self.span, self.row_bytes],
+    work = self.slots.saturating_mul(self.span).saturating_mul(self.row_bytes),
+    needs = copy_needs(),
+    accepts = copy_accepts,
+    emits = form.name() == self.form.name(),
+    source = copy_source,
+    source_key = crate::source_key(("plan_swa_copy", self.save, self.row_bytes.is_multiple_of(4))),
+    launches = copy_launches,
+    load = copy_load,
+    load_key = crate::load_key((self.save, self.slots, self.span, self.src_ring, self.dst_ring, self.row_bytes)),
+)]
+pub(crate) struct SwaCopy {
+    pub save: bool,
+    pub slots: usize,
+    pub span: usize,
+    pub src_ring: usize,
+    pub dst_ring: usize,
+    pub row_bytes: usize,
+    pub form: &'static dyn Stored,
+}
+
+fn copy_needs() -> Needs {
+    Needs {
+        group_threads: COPY_THREADS as usize,
+        ..Needs::default()
+    }
+}
+
+fn copy_accepts(k: &SwaCopy, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => form.name() == k.form.name(),
+        1 => form.name() == "u32",
+        _ => false,
+    }
+}
+
+fn copy_source(k: &SwaCopy) -> Source {
+    let elem = if k.row_bytes.is_multiple_of(4) {
+        U32_FORM
+    } else {
+        U8_FORM
+    };
+    let dir = if k.save { "save" } else { "load" };
+    Source::named(
+        swa_copy_ir(elem, k.save),
+        format!("plan_swa_{dir}_{}", elem.name()),
+    )
+}
+
+fn copy_launches(k: &SwaCopy, step: &Step) -> Vec<Launch> {
+    let wide = k.row_bytes.is_multiple_of(4);
+    let units = if wide { k.row_bytes / 4 } else { k.row_bytes };
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.out(),
+            Arg::count(k.slots),
+            Arg::count(k.span),
+            Arg::count(k.src_ring),
+            Arg::count(k.dst_ring),
+            Arg::count(units),
+        ],
+        shape: Shape::grid(((k.slots * k.span).max(1), 1), COPY_THREADS as usize),
+    }]
+}
+
+fn copy_load(k: &SwaCopy, _: usize) -> Option<Load> {
+    let bytes = (k.slots * k.span * k.row_bytes) as f64;
+    let wide = k.row_bytes.is_multiple_of(4);
+    let units = if wide { k.row_bytes / 4 } else { k.row_bytes };
+    Some(Load {
+        threads: (k.slots * k.span).max(1) * COPY_THREADS as usize,
+        group: COPY_THREADS as usize,
+        trips: units.div_ceil(COPY_THREADS as usize).max(1) as f64,
+        trip: Ops {
+            loads: 1.0,
+            width: if wide { 4.0 } else { 1.0 },
+            ..Ops::default()
+        },
+        reads: vec![bytes],
+        written: bytes,
+        ..Load::default()
+    })
 }

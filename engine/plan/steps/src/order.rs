@@ -308,16 +308,18 @@ fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
     for w in comms.windows(2) {
         link(&mut after, &mut waiting, w[0], w[1]);
     }
-    let weight_only: Vec<bool> =
-        s.ops
-            .iter()
-            .map(|op| {
-                !op.reads.is_empty()
+    // Defer weight unpacks and SWA ring loads until needed.
+    let weight_only: Vec<bool> = s
+        .ops
+        .iter()
+        .map(|op| {
+            op.rule == crate::SWA_LOAD_RULE
+                || (!op.reads.is_empty()
                     && op.reads.iter().all(|v| {
                         matches!(s.values[s.base_val(*v).0 as usize].home, Home::Weight(_))
-                    })
-            })
-            .collect();
+                    }))
+        })
+        .collect();
     let meta = op_meta(s);
     if let Some((a, w)) = &phased {
         let (c, e) = (&is_comm, &early);

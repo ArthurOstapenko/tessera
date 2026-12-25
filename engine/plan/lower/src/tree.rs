@@ -14,7 +14,7 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
-pub(crate) use own::{kept_flags, sliding_ring_window};
+pub(crate) use own::{SwaRing, kept_flags, sliding_ring_window};
 pub use own::{sliding_ring, sliding_ring_slack};
 pub use pin::{yoco_tail, yoco_tap_back};
 use std::collections::{BTreeMap, HashMap};
@@ -25,7 +25,7 @@ use tessera_graph::{
     Stage, View,
 };
 
-/// Max rows per launch a sliding ring reserves.
+/// Default max rows per launch for a sliding-window graph.
 pub const RING_CHUNK: usize = 2048;
 
 /// Entry outputs a launch reads, and whether logits screen.
@@ -168,8 +168,8 @@ pub struct Tree<'a> {
     kept_appends: Vec<Option<T>>,
     /// Whether each kept tensor feeds only picked attention.
     sparse_kept: Vec<bool>,
-    /// Sliding-window ring capacity for each kept tensor, if smaller.
-    kept_rings: Vec<Option<usize>>,
+    /// Sliding-window persistent and working ring geometry per kept tensor.
+    kept_rings: Vec<Option<SwaRing>>,
     /// Each screened weight's BF16 rows leaf and INT4 records leaf.
     screens: Vec<(T, T)>,
     /// Sole logits matmul node lowered to screened bounds.

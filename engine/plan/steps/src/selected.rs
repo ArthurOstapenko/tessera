@@ -7,6 +7,12 @@ use tessera_graph::NodeId;
 
 pub const QSA_SCREEN_TAG: u32 = 0x4000_0000;
 
+/// Rule staging prior SWA rows into temporary storage.
+pub const SWA_LOAD_RULE: &str = "swa_load";
+
+/// Rule committing staged SWA rows back to persistence.
+pub const SWA_SAVE_RULE: &str = "swa_save";
+
 /// Companion screen kept index for QSA `block_cache` slot `bk`.
 pub fn qsa_screen_kept(bk: u32) -> u32 {
     debug_assert!(bk & QSA_SCREEN_TAG == 0);
