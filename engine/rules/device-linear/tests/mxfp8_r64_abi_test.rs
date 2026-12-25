@@ -57,7 +57,14 @@ fn r64_smem_override_contract() {
     let p_bf16 = plan(&with_bf16_x(lin(768, 10240)), 49, &sm121_bf16);
     let shape = p_bf16.steps[0].kernel.shape();
     assert_eq!(shape, Some(Shape::grid((10, 1), 256)));
+    let k256_r32 = "tessera_mm_mxfp8_r32_mx8_k256";
     check(&p121_k256.steps[1], k256, 0, 50_688);
+    check(
+        &plan(&lin(768, 10240), 24, &sm121_bf16).steps[1],
+        k256_r32,
+        0,
+        42_240,
+    );
     let mut k128_dev = sm121_bf16.clone();
     k128_dev
         .knobs
@@ -69,6 +76,26 @@ fn r64_smem_override_contract() {
         0,
         35_328,
     );
+    check(
+        &plan(&lin(768, 10240), 24, &k128_dev).steps[1],
+        k256_r32,
+        0,
+        26_880,
+    );
+    // Favored wide split-K remains admissible on sm_121.
+    let sm121_wide = sm121_bf16.clone().favoring("fast_mm_mx8_r64_wide");
+    for (k, n, m, want, smem) in [
+        (
+            2304u64,
+            3072u64,
+            48u64,
+            "tessera_mm_mxfp8_r64_mx8_k256_sk",
+            50_688,
+        ),
+        (3072, 2560, 32, "tessera_mm_mxfp8_r32_mx8_k256_sk", 42_240),
+    ] {
+        check(&plan(&lin(k, n), m, &sm121_wide).steps[1], want, 0, smem);
+    }
     // Exact compute rejects lossy prep r64_mx8 lowering.
     for favor in [None, Some("fast_mm_mx8_r64"), Some("fast_mm_mx8_r64_wide")] {
         let dev_ex = favor.map_or(sm121.clone(), |r| sm121.clone().favoring(r));

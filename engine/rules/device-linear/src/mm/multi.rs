@@ -1,9 +1,7 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
-use super::mx8::{
-    MX8_R64_K256_SMEM, MX8_R64_SMEM, MxIo, Mxfp8Prep, R64_KS, R64_WIDE_KS, mx8_defs, mxfp8_pre_len,
-    r64_is_k512,
-};
+use super::mx8::{MxIo, Mxfp8Prep, mx8_defs, mxfp8_pre_len};
+use super::mx8_r64::{R64_KS, R64_WIDE_KS, r64_is_k512, r64_smem};
 use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
@@ -35,7 +33,14 @@ use tessera_lower::{
         self.k,
         self.ks,
         self.tier,
-        [self.dbuf, self.w8a16, self.x_bf16, self.y_bf16],
+        [
+            self.dbuf,
+            self.w8a16,
+            self.x_bf16,
+            self.y_bf16,
+            self.r64_s512_odd,
+            self.r64_smem_epi,
+        ],
         self.min_blocks,
         self.evict,
         self.form.name(),
@@ -54,6 +59,8 @@ struct FastMmMulti {
     w8a16: bool,
     x_bf16: bool,
     y_bf16: bool,
+    r64_s512_odd: bool,
+    r64_smem_epi: bool,
     min_blocks: Option<u32>,
     evict: Option<u32>,
     form: &'static dyn Stored,
@@ -67,8 +74,9 @@ impl FastMmMulti {
     fn entry(self) -> &'static str {
         let tile = match (self.tier, self.dbuf) {
             (3, true) => 4,
-            (4, _) if r64_is_k512(self.k, self.ks) => 5,
-            (4, _) => 6,
+            (4, _) => {
+                5 + usize::from(self.m <= 32) * 2 + usize::from(!r64_is_k512(self.k, self.ks))
+            }
             (t, _) => usize::from(t),
         };
         let (c, sk) = (usize::from(self.count) - 2, usize::from(self.ks > 1));
@@ -88,8 +96,9 @@ macro_rules! multi_entries {
 }
 
 /// Entries by tile, then 2 or 3 outputs, then split.
-const MULTI_ENTRIES: [[[&str; 2]; 2]; 7] = multi_entries!(
-    "tessera_mm_mxfp8_r"; "8", "16", "32", "64", "64_dbuf", "64_mx8", "64_mx8_k256"
+const MULTI_ENTRIES: [[[&str; 2]; 2]; 9] = multi_entries!(
+    "tessera_mm_mxfp8_r";
+    "8", "16", "32", "64", "64_dbuf", "64_mx8", "64_mx8_k256", "32_mx8", "32_mx8_k256"
 );
 
 /// Planar entries for non-mx8 tiles.
@@ -99,13 +108,9 @@ const MULTI_PLANAR: [[[&str; 2]; 2]; 5] =
 fn multi_needs(k: &FastMmMulti) -> Needs {
     let split_pad = if k.ks > 1 { 16 } else { 0 };
     if k.tier == 4 {
-        let dynamic_shared = if !r64_is_k512(k.k, k.ks) {
-            MX8_R64_K256_SMEM
-        } else {
-            MX8_R64_SMEM
-        };
+        let use_k128 = !r64_is_k512(k.k, k.ks) && !k.r64_s512_odd;
         return Needs {
-            dynamic_shared,
+            dynamic_shared: r64_smem(k.m, use_k128),
             mxfp8_tile: true,
             ..needs(Backend::Cuda, split_pad, 256)
         };
@@ -140,16 +145,20 @@ fn multi_accepts(k: &FastMmMulti, input: usize, form: &dyn Stored) -> bool {
 
 fn multi_source(k: &FastMmMulti) -> Source {
     if k.tier == 4 {
-        return mx8_source_with(
-            k.entry(),
-            mx8_defs(
-                k.min_blocks.map(|v| ("MM_MX8_R64_BLK", v)),
-                k.evict,
-                MxIo::F32,
-                MxIo::from_flags(k.y_bf16, false),
-                MxIo::F32,
-            ),
+        let mut defs = mx8_defs(
+            k.min_blocks.map(|v| ("MM_MX8_R64_BLK", v)),
+            k.evict,
+            MxIo::F32,
+            MxIo::from_flags(k.y_bf16, false),
+            MxIo::F32,
         );
+        if k.r64_s512_odd && !r64_is_k512(k.k, k.ks) {
+            defs.push(("MM_MX8_R64_S512_ODD", 1));
+        }
+        if !k.r64_smem_epi && k.ks == 1 {
+            defs.push(("MM_MX8_R64_SMEM_EPI", 0));
+        }
+        return mx8_source_with(k.entry(), defs);
     }
     let dp = match (k.tier, k.dbuf) {
         (0, _) => ("MM_MX_R8_BLK", "MM_MX_R8_SK_BLK"),
@@ -201,7 +210,7 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         reads.push(sk_bytes);
         written += sk_bytes;
     }
-    let k512 = k.tier == 4 && r64_is_k512(k.k, k.ks);
+    let k512 = k.tier == 4 && (r64_is_k512(k.k, k.ks) || k.r64_s512_odd);
     let k_step = match (k.tier == 4, k512) {
         (true, true) => 512.0,
         (true, false) => 128.0,
@@ -304,6 +313,8 @@ fn multi_kernel(
         w8a16: false,
         x_bf16: first.x_bf16,
         y_bf16,
+        r64_s512_odd: false,
+        r64_smem_epi: false,
         min_blocks: None,
         evict: None,
         form: first.form,
@@ -445,6 +456,9 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         x_bf16: first.x_bf16,
     });
     let kernel = FastMmMulti {
+        r64_s512_odd: mx_tune.r64_s512_odd() != 0,
+        r64_smem_epi: mx_tune.r64_smem_epi() != 0,
+        min_blocks: mx_tune.r64_min_blocks().map(|v| v as u32),
         evict,
         ..multi_kernel(&first, ns, group.len(), ks, y_bf16)
     };

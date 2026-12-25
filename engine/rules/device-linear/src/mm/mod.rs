@@ -13,6 +13,7 @@ use tessera_linear::{
 };
 mod multi;
 mod mx8;
+mod mx8_r64;
 mod norm;
 mod reduce;
 mod site;
@@ -27,7 +28,9 @@ use tune::{
 pub(crate) use multi::propose_mm_multi_mx8;
 pub(crate) use mx8::propose_mm_mx8;
 #[cfg(test)]
-pub(crate) use mx8::{propose_mm_mxfp8_wide, propose_r64_mx8};
+pub(crate) use mx8::propose_mm_mxfp8_wide;
+#[cfg(test)]
+pub(crate) use mx8_r64::propose_r64_mx8;
 pub use reduce::mm_draft;
 use site::MmSite;
 use tessera_graph::Order;
@@ -866,5 +869,5 @@ crate::cuda_rule!("fast_mm_multi_mx8_wide", multi::propose_multi_mx8_wide);
 crate::cuda_rule!("fast_mm_bf128", propose_mm_bf128);
 crate::cuda_rule!("fast_mm_mx8", propose_mm_mx8);
 crate::cuda_rule!("fast_mm_mx8_wide", mx8::propose_mm_mx8_wide);
-crate::cuda_rule!("fast_mm_mx8_r64", mx8::propose_r64_mx8);
-crate::cuda_rule!("fast_mm_mx8_r64_wide", mx8::propose_r64_mx8_wide);
+crate::cuda_rule!("fast_mm_mx8_r64", mx8_r64::propose_r64_mx8);
+crate::cuda_rule!("fast_mm_mx8_r64_wide", mx8_r64::propose_r64_mx8_wide);
