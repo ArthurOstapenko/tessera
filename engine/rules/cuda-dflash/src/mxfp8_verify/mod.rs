@@ -22,8 +22,10 @@ pub use hc_down_inject::SRC as HC_DI_SRC;
 pub use swiglu::SRC as SWIGLU_SRC;
 pub const SRC: &str = include_str!("verify.cu");
 pub(super) const FMA_SRC: &str = include_str!("fma.cuh");
-const FMA_INC: &[(&str, &str)] = &[("fma.cuh", FMA_SRC)];
+pub(super) const BN32_SRC: &str = include_str!("bn32.cuh");
+const VERIFY_INC: &[(&str, &str)] = &[("fma.cuh", FMA_SRC), ("bn32.cuh", BN32_SRC)];
 pub(super) const BN: usize = 16;
+pub(super) const BN32: usize = 32;
 pub(super) const THREADS: usize = 128;
 pub const MIN_M: usize = 5;
 pub const MAX_M: usize = 16;
@@ -32,16 +34,23 @@ pub const MAX_K: usize = (u32::MAX as usize) - 512;
 
 tessera_device::device_module!(
     verify_source,
-    verify_source_with = Cuda("mxfp8_verify.kernel", SRC, FMA_INC)
+    verify_source_with = Cuda("mxfp8_verify.kernel", SRC, VERIFY_INC)
 );
 
 tessera_lower::knob_table! {
     kernel "cuda_mxfp8_verify" as VerifyTune;
-    evict, knob 0..=3, unset;
+    evict, knob 0..=4, unset;
     short_k = 0, knob 0..=1;
     short_k = 1, chip "sm_121";
     pre_x = 0, knob 0..=1;
     pre_x = 1, chip "sm_121";
+    k512_carry = 0, knob 0..=1;
+    k512_carry = 1, chip "sm_121";
+    bn32 = 0, knob 0..=1;
+    bn32 = 1, chip "sm_120";
+    bn32_cpa = 0, knob 0..=1;
+    bn32_cpa = 1, chip "sm_120";
+    bn32_min_blocks, knob 1..=6, unset;
     fma_max_rows = 0, knob 0..=8;
     fma_max_rows = 8, chip "sm_121";
     fma_warps, knob 4..=7, dynamic;
@@ -53,7 +62,7 @@ tessera_lower::knob_table! {
     min_groups, knob 1..=2048, dynamic;
     fixed_splits = 0, knob 0..=1;
     target_groups, knob 1..=2048, dynamic;
-    min_chunks = 1, knob 1..=4;
+    min_chunks, knob 1..=4, dynamic;
     m8_min_blocks, knob 1..=6, unset;
     m8_min_blocks = 4, chip "sm_120";
     m8_min_blocks = 4, chip "sm_121";
@@ -137,6 +146,48 @@ pub(super) fn is_k256(k: usize, planar: bool) -> bool {
     !planar && k.is_multiple_of(256) && !k.is_multiple_of(512)
 }
 
+fn bn32_mode(
+    m: usize,
+    n: usize,
+    k: usize,
+    planar: bool,
+    fma_warps: usize,
+    tune: &VerifyTune<'_>,
+) -> (bool, bool) {
+    if planar || fma_warps > 0 || !k.is_multiple_of(256) || tune.bn32() == 0 {
+        return (false, false);
+    }
+    if k >= 4096 && (n >= 3072 || (m > 8 && n >= 2048)) {
+        return (true, tune.bn32_cpa() != 0);
+    }
+    if is_k256(k, false) && n >= 4096 {
+        return (true, false);
+    }
+    (false, false)
+}
+
+fn pick_bn32_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
+    let nchunks = k / 256;
+    if nchunks <= 1 {
+        return 1;
+    }
+    if let Some(s) = tune.splits() {
+        return s.min(nchunks).max(1);
+    }
+    let nb = n.div_ceil(BN32);
+    let long_k = k >= 4096;
+    let min_groups = tune.min_groups(|| if long_k { 384 } else { 192 });
+    let min_nch = if long_k { 8 } else { 4 };
+    if nb == 0 || nb >= min_groups || nchunks < min_nch {
+        return 1;
+    }
+    let min_ch = tune.min_chunks(|| if long_k && nb >= 96 { 4 } else { 2 });
+    let cap = (nchunks / min_ch).clamp(1, 16);
+    let want = tune.target_groups(|| 600).div_ceil(nb).clamp(1, cap);
+    let max_chunks = nchunks.div_ceil(want);
+    nchunks.div_ceil(max_chunks)
+}
+
 pub(super) fn smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
     if one_half(k, ks, planar) {
         return 16 * 68 * 4 + 16;
@@ -183,6 +234,9 @@ pub(super) fn pick_ks_for(
         return s.min(hi).max(1);
     }
     let nb = n.div_ceil(BN);
+    let sm121 = tune.target.is_some_and(|t| t.chip == "sm_121");
+    let sm121_wave =
+        sm121 && m > 8 && !planar && k.is_multiple_of(512) && nchunks >= 10 && nb >= 145;
     let (min_groups, target_groups) = match tune.target {
         Some(t) if t.chip == "sm_120" && (5..=8).contains(&t.rows) => {
             // One 512-element chunk per split through 256 output groups.
@@ -193,6 +247,7 @@ pub(super) fn pick_ks_for(
             }
         }
         Some(t) if t.chip == "sm_120" => (192, 512),
+        Some(t) if t.chip == "sm_121" && sm121_wave => (401, 1280),
         Some(t) if t.chip == "sm_121" => (145, 1440),
         _ => (128, 192),
     };
@@ -209,7 +264,8 @@ pub(super) fn pick_ks_for(
     {
         return k / 256;
     }
-    let cap = (nchunks / tune.min_chunks()).clamp(1, 16);
+    let min_ch = tune.min_chunks(|| if sm121_wave { 3 } else { 1 });
+    let cap = (nchunks / min_ch).clamp(1, 16);
     let want = tune
         .target_groups(|| target_groups)
         .div_ceil(nb)
@@ -220,16 +276,28 @@ pub(super) fn pick_ks_for(
 
 /// Validates dimensions and 32-bit index bounds for `cuda_mxfp8_verify`.
 pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
+    check_bounds_bn(m, n, k, ks, BN)
+}
+
+fn check_bounds_bn(m: usize, n: usize, k: usize, ks: usize, bn: usize) -> Option<()> {
+    let max_n = (u32::MAX as usize) - bn;
     let ok = (MIN_M..=MAX_M).contains(&m)
-        && (1..=MAX_N).contains(&n)
+        && (1..=max_n).contains(&n)
         && (32..=MAX_K).contains(&k)
         && k.is_multiple_of(32);
     if !ok {
         return None;
     }
     let nblk = k / 32;
-    let nchunks = nblk.div_ceil(16);
-    let max_ks = if k.is_multiple_of(512) {
+    let nchunks = if bn == BN32 {
+        if !k.is_multiple_of(256) {
+            return None;
+        }
+        k / 256
+    } else {
+        nblk.div_ceil(16)
+    };
+    let max_ks = if bn == BN && k.is_multiple_of(512) {
         k / 256
     } else {
         nchunks
@@ -237,7 +305,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     if ks == 0 || ks > max_ks {
         return None;
     }
-    let nb = n.div_ceil(BN);
+    let nb = n.div_ceil(bn);
     m.checked_mul(n)?.checked_mul(k)?;
     n.checked_mul(nblk.checked_mul(33)?)?.checked_add(128)?;
     m.checked_mul(k)?.checked_mul(4)?;
@@ -247,7 +315,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
         u32::try_from(ks.checked_mul(nchunks)?).ok()?;
         ks.checked_mul(m)?
             .checked_mul(nb)?
-            .checked_mul(BN)?
+            .checked_mul(bn)?
             .checked_mul(4)?;
     }
     for v in [m, n, k, ks] {
@@ -285,6 +353,9 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
             self.pre_x,
             self.fixed_splits,
             self.fma_warps,
+            self.bn32,
+            self.bn32_cpa,
+            self.k512_carry,
         ),
     )),
     pdl,
@@ -304,6 +375,9 @@ struct CudaMxfp8Verify {
     pre_x: bool,
     fixed_splits: bool,
     fma_warps: usize,
+    bn32: bool,
+    bn32_cpa: bool,
+    k512_carry: bool,
 }
 
 fn ver_threads(k: &CudaMxfp8Verify) -> usize {
@@ -318,7 +392,8 @@ fn ver_groups(k: &CudaMxfp8Verify) -> usize {
     if k.fma_warps > 0 {
         k.dims[1]
     } else {
-        k.dims[1].div_ceil(BN) * k.ks
+        let bn = if k.bn32 { BN32 } else { BN };
+        k.dims[1].div_ceil(bn) * k.ks
     }
 }
 
@@ -326,6 +401,8 @@ fn ver_smem(k: &CudaMxfp8Verify) -> usize {
     let planar = k.form.name() == "mxfp8p";
     if k.fma_warps > 0 {
         fma_smem_bytes(k.dims[0], k.fma_warps, planar)
+    } else if k.bn32 {
+        2 * 32 * 68 * 4 + if k.ks > 1 { 16 } else { 0 }
     } else if k.short_k {
         16 * 156 * 4 + 16
     } else {
@@ -377,12 +454,18 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
     for (on, name) in [
         (k.mode == 0, "MV_PLAIN"),
         (k.mid_bf16, "MV_MID_BF16"),
-        (k.dims[2].is_multiple_of(512), "MV_K512"),
-        (!k.short_k && is_k256(k.dims[2], planar), "MV_K256"),
-        (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
-        (one_half(k.dims[2], k.ks, planar), "MV_ONE_HALF"),
-        (k.pre_x && one_chunk(k.dims[2], k.ks), "MV_PRE_X"),
-        (k.short_k, "MV_SHORT_K"),
+        (k.bn32, "MV_BN32"),
+        (k.bn32 && k.bn32_cpa, "MV_BN32_CPA"),
+        (!k.bn32 && k.dims[2].is_multiple_of(512), "MV_K512"),
+        (!k.bn32 && k.k512_carry, "MV_K512_CO"),
+        (
+            !k.bn32 && !k.short_k && is_k256(k.dims[2], planar),
+            "MV_K256",
+        ),
+        (!k.bn32 && one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
+        (!k.bn32 && one_half(k.dims[2], k.ks, planar), "MV_ONE_HALF"),
+        (!k.bn32 && k.pre_x && one_chunk(k.dims[2], k.ks), "MV_PRE_X"),
+        (!k.bn32 && k.short_k, "MV_SHORT_K"),
         (k.early, "MV_EARLY"),
         (planar, "MV_PLANAR"),
     ] {
@@ -500,14 +583,15 @@ pub(super) fn mv_load(
 fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
     let (m, n, kk) = (k.dims[0], k.dims[1], k.dims[2]);
     let (x_bf16, y_bf16, o_bf16) = (k.bf16[0], k.bf16[1], k.bf16[2]);
-    let nb = n.div_ceil(BN);
+    let bn = if k.bn32 { BN32 } else { BN };
+    let nb = n.div_ceil(bn);
     let (x_e, y_e) = (if x_bf16 { 2 } else { 4 }, if y_bf16 { 2 } else { 4 });
     let mut reads = vec![k.form.bytes(n * kk) as f64, (x_e * m * kk) as f64];
     push_epi_reads(&mut reads, k.mode, o_bf16, m, n);
     let written = (y_e * m * n) as f64;
     if k.ks > 1 {
         // Fused split-K partials stay transient in L2.
-        reads.push((4 * k.ks * m * nb * BN) as f64);
+        reads.push((4 * k.ks * m * nb * bn) as f64);
     }
     let planar = k.form.name() == "mxfp8p";
     if k.fma_warps > 0 {
@@ -537,9 +621,25 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
             group_bytes: ver_smem(k) as f64,
         });
     }
-    let mut load = mv_load(m, kk, k.ks, nb * k.ks, [x_bf16, planar], reads, written)?;
+    // Share mv_load scaling so sub-L2 BN32 preserves SwiGLU fusion.
+    let ks_512 = if k.bn32 {
+        k.ks.div_ceil(2).clamp(1, (kk / 512).max(1))
+    } else {
+        k.ks
+    };
+    let mut load = mv_load(
+        m,
+        kk,
+        ks_512,
+        n.div_ceil(BN) * ks_512,
+        [x_bf16, planar],
+        reads,
+        written,
+    )?;
     load.group_bytes = ver_smem(k) as f64;
-    if k.short_k {
+    if k.bn32 {
+        load.trip.held = if k.bn32_cpa { 88.0 } else { 116.0 };
+    } else if k.short_k {
         load.trip.held = if m <= 8 { 53.0 } else { 69.0 };
     }
     Some(load)
@@ -673,16 +773,32 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = VerifyTune::at(&tree.knobs, plan_target(tree, site.m));
     let planar = site.form.name() == "mxfp8p";
     let fma_warps = pick_fma_warps(site.m, site.n, site.k, planar, &tune);
+    let (bn32, bn32_cpa) = bn32_mode(site.m, site.n, site.k, planar, fma_warps, &tune);
     let ks = if fma_warps > 0 {
         1
+    } else if bn32 {
+        pick_bn32_ks(site.n, site.k, &tune)
     } else {
         pick_ks_for(site.m, site.n, site.k, planar, &tune)
     };
-    check_bounds(site.m, site.n, site.k, ks)?;
+    let bn = if bn32 { BN32 } else { BN };
+    check_bounds_bn(site.m, site.n, site.k, ks, bn)?;
     let w_bytes = site.form.bytes(site.n * site.k);
-    let short_k = fma_warps == 0 && tune.short_k() != 0 && short_k_ok(site.k, ks, planar);
+    let short_k = !bn32 && fma_warps == 0 && tune.short_k() != 0 && short_k_ok(site.k, ks, planar);
+    let k512_carry = !bn32
+        && !planar
+        && fma_warps == 0
+        && site.m > 8
+        && tune.k512_carry() != 0
+        && site.k.is_multiple_of(512)
+        && !one_chunk(site.k, ks)
+        && !one_half(site.k, ks, planar);
     let min_blocks = if fma_warps > 0 {
         None
+    } else if bn32 {
+        tune.bn32_min_blocks()
+            .map(|v| v as u32)
+            .or(Some(if bn32_cpa { 5 } else { 4 }))
     } else if ks == 1 && !short_k && is_k256(site.k, planar) {
         tune.k256_min_blocks()
             .map(|v| v as u32)
@@ -690,10 +806,12 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         pick_min_blocks(&tune, site.m, site.k, ks, w_bytes)
     };
+    let sm120 = tune.target.is_some_and(|t| t.chip == "sm_120");
     let evict = tune
         .evict()
         .map(|v| v as u32)
-        .or_else(|| (fma_warps > 0).then_some(2));
+        .or_else(|| (fma_warps > 0).then_some(2))
+        .or_else(|| sm120.then_some(4));
     let kernel = CudaMxfp8Verify {
         dims: [site.m, site.n, site.k],
         ks,
@@ -705,15 +823,18 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         min_blocks,
         early: tree.weighed(site.w_t),
         short_k,
-        pre_x: fma_warps == 0 && tune.pre_x() != 0,
-        fixed_splits: ks > 1 && site.m <= 8 && tune.fixed_splits() != 0,
+        pre_x: !bn32 && fma_warps == 0 && tune.pre_x() != 0,
+        fixed_splits: !bn32 && ks > 1 && site.m <= 8 && tune.fixed_splits() != 0,
         fma_warps,
+        bn32,
+        bn32_cpa,
+        k512_carry,
     };
     let reads = [site.x_t, site.w_t].into_iter().chain(epi.other);
     let mut draft = Draft::new(kernel, reads, site.m * site.n);
     if ks > 1 {
-        let nb = site.n.div_ceil(BN);
-        draft = draft.scratch(ks * site.m * nb * BN).counters(nb);
+        let nb = site.n.div_ceil(bn);
+        draft = draft.scratch(ks * site.m * nb * bn).counters(nb);
     }
     Some(vec![draft])
 }

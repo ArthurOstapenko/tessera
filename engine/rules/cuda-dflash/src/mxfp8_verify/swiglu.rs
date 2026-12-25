@@ -15,7 +15,11 @@ use tessera_lower::{
 };
 
 pub const SRC: &str = include_str!("swiglu.cu");
-const VERIFY_INC: &[(&str, &str)] = &[("verify.cu", super::SRC), ("fma.cuh", super::FMA_SRC)];
+const VERIFY_INC: &[(&str, &str)] = &[
+    ("verify.cu", super::SRC),
+    ("fma.cuh", super::FMA_SRC),
+    ("bn32.cuh", super::BN32_SRC),
+];
 
 tessera_device::device_module!(
     swiglu_source,

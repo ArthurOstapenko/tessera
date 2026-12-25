@@ -3,6 +3,7 @@
 #include <tessera/1/epilogue>
 #include <tessera/1/mma>
 #include "fma.cuh"
+#include "bn32.cuh"
 #define MV_THREADS 128
 #ifndef MV_M8_BLK
 #define MV_M8_BLK 5
@@ -18,7 +19,7 @@
 #endif
 #if defined(TESSERA_CUDA)
 namespace {
-#if MV_BLACKWELL && MV_FMA_M == 0
+#if MV_BLACKWELL && MV_FMA_M == 0 && !MV_BN32
 constexpr u32 MV_BN = 16u;
 #if !MV_K512 && !MV_PLANAR && !MV_K256
 TESSERA_FN uint4 mv_safe_tail4(const u8* w, u64 ptr_off, u64 w_total) {
@@ -33,36 +34,6 @@ TESSERA_FN uint4 mv_safe_tail4(const u8* w, u64 ptr_off, u64 w_total) {
 }
 TESSERA_FN uint4 mv_safe_evict4(const u8* w, u64 ptr_off, u64 w_total, u64 pol) {
     return (ptr_off + 16ull <= w_total) ? mv_ld_evict4(w + ptr_off, pol) : mv_safe_tail4(w, ptr_off, w_total);
-}
-#endif
-TESSERA_FN u32 mv_mx_scale(u32 uam, float& inv) {
-    u32 u = __float_as_uint(__fmul_rn(__uint_as_float(uam), 0.002232142857f));
-    u32 sc = (u >> 23u) + ((u & 0x7FFFFFu) != 0u ? 1u : 0u);
-    bool is_sub = (u <= 0x00400000u);
-    bool is_big = (sc >= 254u);
-    sc = is_sub ? 0u : (is_big ? 254u : sc);
-    u32 inv_bits = is_sub ? (254u << 23u) : (is_big ? 0x00400000u : ((254u - sc) << 23u));
-    bool is_z = (uam == 0u);
-    bool is_nan = (uam > 0x7F800000u);
-    sc = is_nan ? 0xFFu : (is_z ? 127u : sc);
-    inv = __uint_as_float((is_nan || is_z) ? 0x3F800000u : inv_bits);
-    return sc;
-}
-#if defined(X_BF16)
-TESSERA_FN u32 mv_bmax_nan(u32 a, u32 b) { u32 r; asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
-TESSERA_FN u32 mv_bf4_e4m3(u32 a, u32 b, float inv) {
-    u16 q0 = mma::f2_e4m3x2(__fmul_rn(__uint_as_float(a << 16u), inv), __fmul_rn(__uint_as_float(a & 0xFFFF0000u), inv));
-    u16 q1 = mma::f2_e4m3x2(__fmul_rn(__uint_as_float(b << 16u), inv), __fmul_rn(__uint_as_float(b & 0xFFFF0000u), inv));
-    return u32(q0) | (u32(q1) << 16u);
-}
-#else
-TESSERA_FN u32 mv_f4_umax(float4 v) {
-    return max(max(__float_as_uint(v.x) & 0x7FFFFFFFu, __float_as_uint(v.y) & 0x7FFFFFFFu),
-               max(__float_as_uint(v.z) & 0x7FFFFFFFu, __float_as_uint(v.w) & 0x7FFFFFFFu));
-}
-TESSERA_FN u32 mv_f4_e4m3(float4 v, float inv) {
-    return u32(mma::f2_e4m3x2(__fmul_rn(v.x, inv), __fmul_rn(v.y, inv))) |
-           (u32(mma::f2_e4m3x2(__fmul_rn(v.z, inv), __fmul_rn(v.w, inv))) << 16u);
 }
 #endif
 template <u32 M_PAD, bool ONE_CH>
@@ -157,50 +128,7 @@ TESSERA_FN void mv_load_w(const u8* __restrict__ w, u32 n0, u32 r_base, u32 n, u
         }
     }
 #else
-    bool full = (ch + 1u < nchunks);
-    if (full && n0 + 16u <= n) {
-#pragma unroll
-        for (u32 r = 0u; r < 4u; r++) {
-            u64 base = u64(n0 + r_base + r) * row_bytes + off;
-            cur[r] = mv_ld_evict4(w + (base & ~15ull) + l16, pol);
-        }
-        if (lane < 8u) {
-            u32 r = lane & 3u, tc = 32u + (lane >> 2u);
-            u64 base = u64(n0 + r_base + r) * row_bytes + off;
-            cur[4] = (tc == 32u || (r & 1u) != 0u)
-                ? mv_ld_evict4(w + (base & ~15ull) + (u64(tc) << 4u), pol)
-                : make_uint4(0u, 0u, 0u, 0u);
-        }
-    } else {
-#pragma unroll
-        for (u32 r = 0u; r < 4u; r++) {
-            u32 gr = n0 + r_base + r;
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (gr < n && (full || lane < 16u)) {
-                u64 base = u64(gr) * row_bytes + off;
-                v = mv_ld_evict4(w + (base & ~15ull) + l16, pol);
-            }
-            cur[r] = v;
-        }
-        uint4 tv = make_uint4(0u, 0u, 0u, 0u);
-        if (lane < 8u) {
-            u32 r = lane & 3u, gr = n0 + r_base + r, tc = 32u + (lane >> 2u);
-            if (gr < n) {
-                u64 base = u64(gr) * row_bytes + off;
-                if (full) {
-                    if (tc == 32u || (r & 1u) != 0u) tv = mv_ld_evict4(w + (base & ~15ull) + (u64(tc) << 4u), pol);
-                } else if (tc == 32u) {
-                    if ((r & 1u) != 0u) {
-                        tv = mv_ld_evict4(w + (base & ~15ull) + 256ull, pol);
-                    } else {
-                        uint2 lo = __ldg(reinterpret_cast<const uint2*>(w + base + 256ull));
-                        tv = make_uint4(lo.x, lo.y, 0u, 0u);
-                    }
-                }
-            }
-        }
-        cur[4] = tv;
-    }
+    (void)nchunks;
 #endif
 #else
 #if MV_SHORT_K
@@ -264,139 +192,6 @@ TESSERA_FN void mv_load_w(const u8* __restrict__ w, u32 n0, u32 r_base, u32 n, u
 #endif
 }
 #endif
-#if (MV_K512 || MV_K256) && !MV_PLANAR
-template <u32 SH>
-TESSERA_FN void mv_load_fa512(const u32* sw0, const u32* sw1, u32 w0, u32 (&fa)[4]) {
-    if constexpr (SH == 0u) { fa[0] = sw0[w0]; fa[1] = sw1[w0]; fa[2] = sw0[w0 + 4u]; fa[3] = sw1[w0 + 4u]; }
-    else {
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[0]) : "r"(sw0[w0]), "r"(sw0[w0 + 1u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[1]) : "r"(sw1[w0]), "r"(sw1[w0 + 1u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[2]) : "r"(sw0[w0 + 4u]), "r"(sw0[w0 + 5u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[3]) : "r"(sw1[w0 + 4u]), "r"(sw1[w0 + 5u]), "n"(SH));
-    }
-}
-#endif
-TESSERA_FN float4 mv_inf_delta(u32 fa0, u32 fa1, u32 fa2, u32 fa3, u32 sa,
-                               const mma::x_t* __restrict__ x, u32 m, u32 k,
-                               u32 k0, u32 m0, u32 g, u32 t) {
-    float sc0 = mv_e8m0_f32(__shfl_sync(0xFFFFFFFFu, sa, g << 2u));
-    float sc1 = mv_e8m0_f32(__shfl_sync(0xFFFFFFFFu, sa, (g << 2u) | 1u));
-    u32 r0 = m0 + (t << 1u);
-    float4 d = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll 1
-    for (u32 ro = 0u; ro < 2u; ro++) {
-        u32 mr = r0 + ro;
-        float s0 = 0.0f, s1 = 0.0f;
-#pragma unroll 1
-        for (u32 st = 0u; st < 4u; st++) {
-            u32 src = (g << 2u) | st;
-            u32 w0l = __shfl_sync(0xFFFFFFFFu, fa0, src), w1l = __shfl_sync(0xFFFFFFFFu, fa1, src);
-            u32 w0h = __shfl_sync(0xFFFFFFFFu, fa2, src), w1h = __shfl_sync(0xFFFFFFFFu, fa3, src);
-            if (mr < m) {
-                u64 xb = u64(mr) * u64(k) + u64(k0 + (st << 2u));
-#pragma unroll 1
-                for (u32 j = 0u; j < 4u; j++) {
-                    float xl = mv_load_x1(x, xb + j), xh = mv_load_x1(x, xb + 16ull + j);
-                    s0 += xl * (mma::e4m3_to_f32((w0l >> (j << 3u)) & 0xFFu) * sc0)
-                        + xh * (mma::e4m3_to_f32((w0h >> (j << 3u)) & 0xFFu) * sc0);
-                    s1 += xl * (mma::e4m3_to_f32((w1l >> (j << 3u)) & 0xFFu) * sc1)
-                        + xh * (mma::e4m3_to_f32((w1h >> (j << 3u)) & 0xFFu) * sc1);
-                }
-            }
-        }
-        if (mr < m) {
-            if (ro == 0u) { d.x = s0; d.z = s1; }
-            else { d.y = s0; d.w = s1; }
-        }
-    }
-    return d;
-}
-template <u32 NT>
-TESSERA_FN void mv_quant_x(const mma::x_t* const x_row[NT], u32 m, u32 k_blk, u32 g,
-                           u32 fb[NT][2], u32 sb[NT], u32 uam32[NT], bool& any_inf) {
-#if defined(X_BF16)
-    uint2 h0[NT], h1[NT];
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        u32 mr = (ti << 3u) + g;
-        if (mr < m) {
-            const u16* xp = x_row[ti] + k_blk;
-            h0[ti] = __ldg(reinterpret_cast<const uint2*>(xp));
-            h1[ti] = __ldg(reinterpret_cast<const uint2*>(xp + 16u));
-        } else {
-            h0[ti] = make_uint2(0u, 0u);
-            h1[ti] = make_uint2(0u, 0u);
-        }
-    }
-    any_inf = false;
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        u32 mx = mv_bmax_nan(mv_bmax_nan(h0[ti].x & 0x7FFF7FFFu, h0[ti].y & 0x7FFF7FFFu),
-                             mv_bmax_nan(h1[ti].x & 0x7FFF7FFFu, h1[ti].y & 0x7FFF7FFFu));
-        u32 uam = max(mx & 0xFFFFu, mx >> 16u);
-        uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u, 4));
-        uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 2u, 4));
-        uam32[ti] = uam << 16u;
-        any_inf = any_inf || (uam32[ti] == 0x7F800000u);
-    }
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        float inv = 1.0f;
-        sb[ti] = mv_mx_scale(uam32[ti], inv);
-        fb[ti][0] = mv_bf4_e4m3(h0[ti].x, h0[ti].y, inv);
-        fb[ti][1] = mv_bf4_e4m3(h1[ti].x, h1[ti].y, inv);
-    }
-#else
-    float4 v0[NT], v1[NT];
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        u32 mr = (ti << 3u) + g;
-        if (mr < m) {
-            const float* xp = x_row[ti] + k_blk;
-            v0[ti] = __ldg(reinterpret_cast<const float4*>(xp));
-            v1[ti] = __ldg(reinterpret_cast<const float4*>(xp + 16u));
-        } else {
-            v0[ti] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            v1[ti] = v0[ti];
-        }
-    }
-    any_inf = false;
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        u32 u = max(mv_f4_umax(v0[ti]), mv_f4_umax(v1[ti]));
-        u = max(u, __shfl_xor_sync(0xFFFFFFFFu, u, 1u, 4));
-        u = max(u, __shfl_xor_sync(0xFFFFFFFFu, u, 2u, 4));
-        uam32[ti] = u;
-        any_inf = any_inf || (u == 0x7F800000u);
-    }
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        float inv = 1.0f;
-        sb[ti] = mv_mx_scale(uam32[ti], inv);
-        fb[ti][0] = mv_f4_e4m3(v0[ti], inv);
-        fb[ti][1] = mv_f4_e4m3(v1[ti], inv);
-    }
-#endif
-}
-template <u32 NT>
-TESSERA_FN void mv_mma_issue(const u32 fa[4], u32 sa, const u32 fb[NT][2], const u32 sb[NT],
-                             const u32 uam32[NT], bool any_inf, const mma::x_t* __restrict__ x,
-                             u32 m, u32 k, u32 k_blk, u32 g, u32 t, float acc[NT][4]) {
-    if (__any_sync(0xFFFFFFFFu, any_inf)) {
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            if (__any_sync(0xFFFFFFFFu, uam32[ti] == 0x7F800000u)) {
-                float4 d = mv_inf_delta(fa[0], fa[1], fa[2], fa[3], sa, x, m, k, k_blk, ti << 3u, g, t);
-                acc[ti][0] += d.x; acc[ti][1] += d.y; acc[ti][2] += d.z; acc[ti][3] += d.w;
-            } else {
-                mma::mma_mx8(acc[ti], fa, fb[ti], sa, sb[ti]);
-            }
-        }
-    } else {
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) mma::mma_mx8(acc[ti], fa, fb[ti], sa, sb[ti]);
-    }
-}
 template <u32 NT>
 TESSERA_FN void mv_mma_core(const u32 fa[4], u32 sa, const mma::x_t* __restrict__ x,
                             const mma::x_t* const x_row[NT], u32 m, u32 k, u32 k_blk, u32 g, u32 t,
@@ -436,6 +231,40 @@ TESSERA_FN void mv_mma_blk(const u32* sw0, const u32* sw1, u32 warp, u32 ph0, u3
 #endif
     mv_mma_core<NT>(fa, sa, x, x_row, m, k, (ch_blk + bidx) << 5u, g, t, acc);
 }
+template <u32 S>
+TESSERA_FN void mv_stage4(u32 (*sw)[S], u32 r_base, u32 col, const uint4 cur[5]) {
+#pragma unroll
+    for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sw[r_base + r][col]) = cur[r];
+}
+template <u32 NT, typename F>
+TESSERA_FN void mv_pipe4(const u32* sw0, const u32* sw1, u32 warp, u32 ph0, u32 ph1, u32 nb,
+                         const mma::x_t* __restrict__ x, const mma::x_t* const x_row[NT], u32 m, u32 k,
+                         u32 ch_blk, u32 g, u32 t, float acc[NT][4], F&& pref) {
+    pref(0u);
+    mv_mma_blk<NT, 0u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
+    pref(1u);
+    mv_mma_blk<NT, 1u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
+    pref(2u);
+    mv_mma_blk<NT, 2u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
+    pref(3u);
+    mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
+}
+template <u32 S>
+TESSERA_FN void mv_half_stage(u32 (*sw)[S], u32 r_base, u32 lane, uint4 v0, uint4 v1, uint4 v2) {
+    u32 sub = lane >> 4u, col = (lane & 15u) << 2u;
+    *reinterpret_cast<uint4*>(&sw[r_base + sub][col]) = v0;
+    *reinterpret_cast<uint4*>(&sw[r_base + 2u + sub][col]) = v1;
+    if (lane < 4u) *reinterpret_cast<uint4*>(&sw[r_base + lane][64u]) = v2;
+    prim::block_sync();
+}
+#if (MV_K512 || MV_K256) && !MV_PLANAR
+TESSERA_FN void mv_half_fa(const u32* sw0, const u32* sw1, u32 warp, u32 blk, u32 ph_w, u32 t,
+                           u32 (&fa)[4], u32& sa) {
+    u32 off = ((warp << 1u) + blk) * 33u;
+    sa = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[off + (ph_w << 2u)]);
+    mv_load_fa256(sw0, sw1, warp, blk, ((off + 1u) >> 2u) + ph_w + t, fa);
+}
+#endif
 template <u32 NT, bool ONE_CH>
 TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __restrict__ x,
                               const u8* __restrict__ w, u32 n0, u32 n, u32 m, u32 k,
@@ -480,23 +309,12 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
     for (u32 blk = 0u; blk < 2u; blk++) {
         mv_quant_x<NT>(x_row, m, (ch_blk + (warp << 1u) + blk) << 5u, g, xfb[blk], xsb[blk], xuam[blk], xinf[blk]);
     }
-    *reinterpret_cast<uint4*>(&sm.sw[r_base + sub][(lane & 15u) << 2u]) = hc[0];
-    *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u + sub][(lane & 15u) << 2u]) = hc[1];
-    if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[r_base + lane][64u]) = hc[2];
-    prim::block_sync();
+    mv_half_stage(sm.sw, r_base, lane, hc[0], hc[1], hc[2]);
     const u32 *sw0 = sm.sw[g], *sw1 = sm.sw[g + 8u];
 #pragma unroll
     for (u32 blk = 0u; blk < 2u; blk++) {
-        u32 bidx = (warp << 1u) + blk, off = bidx * 33u;
-        u32 sa = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[off + (ph_w << 2u)]);
-        u32 w0 = ((off + 1u) >> 2u) + ph_w + t, fa[4];
-        if (blk == 0u) {
-            if ((warp & 1u) == 0u) mv_load_fa512<8u>(sw0, sw1, w0, fa);
-            else mv_load_fa512<24u>(sw0, sw1, w0, fa);
-        } else {
-            if ((warp & 1u) == 0u) mv_load_fa512<16u>(sw0, sw1, w0, fa);
-            else mv_load_fa512<0u>(sw0, sw1, w0, fa);
-        }
+        u32 fa[4], sa, bidx = (warp << 1u) + blk;
+        mv_half_fa(sw0, sw1, warp, blk, ph_w, t, fa, sa);
         mv_mma_issue<NT>(fa, sa, xfb[blk], xsb[blk], xuam[blk], xinf[blk], x, m, k, (ch_blk + bidx) << 5u, g, t, acc);
     }
 #elif !MV_K512 && MV_SHORT_K && !MV_PLANAR
@@ -573,6 +391,155 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #endif
 #endif
     } else {
+#if MV_K512_CO && MV_K512 && !MV_PLANAR
+    u64 l16 = u64(lane) << 4u;
+    bool full_n = (n0 + 16u <= n);
+    auto load_co = [&](u32 ch, bool first_odd) {
+        u32 odd = ch & 1u;
+        u64 off = u64(ch) * 528ull + (odd ? 16ull : 0ull);
+#pragma unroll
+        for (u32 r = 0u; r < 4u; r++) {
+            u32 gr = n0 + r_base + r;
+            cur[r] = (full_n || gr < n) ? mv_ld_evict4(w + u64(gr) * row_bytes + off + l16, pol)
+                                        : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (!odd) {
+            if (lane < 8u && ((lane & 1u) == 0u || ch + 1u < ch1)) {
+                u32 gr = n0 + r_base + (lane >> 1u);
+                cur[4] = (full_n || gr < n)
+                    ? mv_ld_evict4(w + u64(gr) * row_bytes + off + 512ull + (u64(lane & 1u) << 4u), pol)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else if (first_odd && lane < 4u) {
+            u32 gr = n0 + r_base + lane;
+            cur[4] = (full_n || gr < n) ? mv_ld_evict4(w + u64(gr) * row_bytes + off - 16ull, pol)
+                                        : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    if (!MV_EARLY) TESSERA_PDL();
+    if (ch0 < ch1) load_co(ch0, true);
+    if (MV_EARLY) TESSERA_PDL();
+#pragma unroll 1
+    for (u32 ch = ch0; ch < ch1; ch++) {
+        u32 buf = (ch - ch0) & 1u, odd = ch & 1u;
+        mv_stage4(sm.sw[buf], r_base, (lane + odd) << 2u, cur);
+        if (!odd) {
+            if (lane < 8u && (lane & 1u) == 0u)
+                *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + (lane >> 1u)][128u]) = cur[4];
+        } else if (ch == ch0 && lane < 4u) {
+            *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + lane][0u]) = cur[4];
+        }
+        prim::block_sync();
+        if (!odd && ch + 1u < ch1 && lane < 8u && (lane & 1u) == 1u)
+            *reinterpret_cast<uint4*>(&sm.sw[buf ^ 1u][r_base + (lane >> 1u)][0u]) = cur[4];
+        bool has_n = (ch + 1u < ch1), fast_n = has_n && full_n;
+        u32 odd_n = (ch + 1u) & 1u;
+        const u8* wb_n = w + u64(n0 + r_base) * row_bytes + u64(ch + 1u) * 528ull + (odd_n ? 16ull : 0ull);
+        mv_pipe4<NT>(sm.sw[buf][g], sm.sw[buf][g + 8u], warp, 0u, 0u, 16u, x, x_row, m, k, ch << 4u, g, t, acc,
+                     [&](u32 st) {
+                         if (st < 3u) {
+                             if (fast_n) cur[st] = mv_ld_evict4(wb_n + u64(st) * row_bytes + l16, pol);
+                         } else if (has_n) {
+                             if (fast_n) {
+                                 cur[3] = mv_ld_evict4(wb_n + 3ull * row_bytes + l16, pol);
+                                 if (!odd_n && lane < 8u && ((lane & 1u) == 0u || ch + 2u < ch1))
+                                     cur[4] = mv_ld_evict4(wb_n + u64(lane >> 1u) * row_bytes + 512ull + (u64(lane & 1u) << 4u), pol);
+                             } else {
+                                 load_co(ch + 1u, false);
+                             }
+                         }
+                     });
+    }
+#elif MV_K256 && !MV_PLANAR
+    u64 l16 = u64(lane) << 4u;
+    u32 sub = lane >> 4u, l16_h = (lane & 15u) << 4u;
+    bool full_n = (n0 + 16u <= n);
+    bool has_half = (ch0 < ch1) && (ch1 == nchunks);
+    u32 full_end = has_half ? (ch1 - 1u) : ch1;
+    auto ld_full = [&](u32 ch) {
+        u64 off = u64(ch) * 528ull;
+#pragma unroll
+        for (u32 r = 0u; r < 4u; r++) {
+            u32 gr = n0 + r_base + r;
+            u64 base = u64(gr) * row_bytes + off;
+            cur[r] = (full_n || gr < n) ? mv_ld_evict4(w + (base & ~15ull) + l16, pol) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (lane < 8u) {
+            u32 r = lane & 3u, gr = n0 + r_base + r, tc = 32u + (lane >> 2u);
+            u64 base = u64(gr) * row_bytes + off;
+            cur[4] = ((full_n || gr < n) && (tc == 32u || (r & 1u) != 0u))
+                ? mv_ld_evict4(w + (base & ~15ull) + (u64(tc) << 4u), pol)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto ld_half = [&](u32 ch, u32 st) {
+        u64 off = u64(ch) * 528ull;
+        if (st < 2u) {
+            u32 gr = n0 + r_base + (st << 1u) + sub;
+            u64 base = u64(gr) * row_bytes + off;
+            cur[st] = (full_n || gr < n) ? mv_ld_evict4(w + (base & ~15ull) + l16_h, pol) : make_uint4(0u, 0u, 0u, 0u);
+        } else if (lane < 4u) {
+            u32 gr = n0 + r_base + lane;
+            if (full_n || gr < n) {
+                u64 base = u64(gr) * row_bytes + off;
+                if ((lane & 1u) != 0u || gr + 1u < n) cur[4] = mv_ld_evict4(w + (base & ~15ull) + 256ull, pol);
+                else {
+                    uint2 lo = __ldg(reinterpret_cast<const uint2*>(w + base + 256ull));
+                    cur[4] = make_uint4(lo.x, lo.y, 0u, 0u);
+                }
+            } else {
+                cur[4] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    if (!MV_EARLY) TESSERA_PDL();
+    if (ch0 < full_end) ld_full(ch0);
+    else if (has_half) { ld_half(ch0, 0u); ld_half(ch0, 1u); ld_half(ch0, 2u); }
+    if (MV_EARLY) TESSERA_PDL();
+#pragma unroll 1
+    for (u32 ch = ch0; ch < full_end; ch++) {
+        u32 buf = (ch - ch0) & 1u;
+        mv_stage4(sm.sw[buf], r_base, lane << 2u, cur);
+        if (lane < 8u && (lane < 4u || (lane & 1u) != 0u))
+            *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + (lane & 3u)][(32u + (lane >> 2u)) << 2u]) = cur[4];
+        prim::block_sync();
+        bool n_full = (ch + 1u < full_end), n_half = (ch + 1u == full_end) && has_half;
+        u64 off_n = u64(ch + 1u) * 528ull;
+        auto ld_r = [&](u32 r) -> uint4 {
+            u32 gr = n0 + r_base + r;
+            u64 base = u64(gr) * row_bytes + off_n;
+            return (full_n || gr < n) ? mv_ld_evict4(w + (base & ~15ull) + l16, pol) : make_uint4(0u, 0u, 0u, 0u);
+        };
+        mv_pipe4<NT>(sm.sw[buf][g], sm.sw[buf][g + 8u], warp, 0u, 0u, 16u, x, x_row, m, k, ch << 4u, g, t, acc,
+                     [&](u32 st) {
+                         if (st < 3u) {
+                             if (n_full) cur[st] = ld_r(st);
+                             else if (n_half) ld_half(ch + 1u, st);
+                         } else if (n_full) {
+                             cur[3] = ld_r(3u);
+                             if (lane < 8u) {
+                                 u32 r = lane & 3u, gr = n0 + r_base + r, tc = 32u + (lane >> 2u);
+                                 if ((full_n || gr < n) && (tc == 32u || (r & 1u) != 0u)) {
+                                     u64 base = u64(gr) * row_bytes + off_n;
+                                     cur[4] = mv_ld_evict4(w + (base & ~15ull) + (u64(tc) << 4u), pol);
+                                 }
+                             }
+                         }
+                     });
+    }
+    if (has_half) {
+        u32 ch = full_end, buf = (ch - ch0) & 1u;
+        mv_half_stage(sm.sw[buf], r_base, lane, cur[0], cur[1], cur[4]);
+        const u32 *sw0 = sm.sw[buf][g], *sw1 = sm.sw[buf][g + 8u];
+        u32 ch_blk = ch << 4u, ph_w = (g & 1u) << 1u;
+#pragma unroll
+        for (u32 blk = 0u; blk < 2u; blk++) {
+            u32 fa[4], sa, bidx = (warp << 1u) + blk;
+            mv_half_fa(sw0, sw1, warp, blk, ph_w, t, fa, sa);
+            mv_mma_core<NT>(fa, sa, x, x_row, m, k, (ch_blk + bidx) << 5u, g, t, acc);
+        }
+    }
+#else
     if (!MV_EARLY) TESSERA_PDL();
     if (ch0 < ch1) {
 #if MV_PLANAR
@@ -589,14 +556,6 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #pragma unroll
         for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + r][lane << 2u]) = cur[r];
         if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + lane][128u]) = cur[4];
-#elif MV_K256
-#pragma unroll
-        for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + r][lane << 2u]) = cur[r];
-        if (lane < 8u) {
-            u32 col = (ch + 1u < nchunks) ? (32u + (lane >> 2u)) : 16u;
-            if (ch + 1u < nchunks || lane < 4u)
-                *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + (lane & 3u)][col << 2u]) = cur[4];
-        }
 #else
         if (lane < 4u) sm.k.w_ph[buf][r_base + lane] = cur_ph;
 #pragma unroll
@@ -605,7 +564,7 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #endif
         prim::block_sync();
         u32 nb = min(16u, nblk - (ch << 4u)), ch_blk = ch << 4u;
-#if MV_PLANAR || MV_K512 || MV_K256
+#if MV_PLANAR || MV_K512
         const u32 *sw0 = sm.sw[buf][g], *sw1 = sm.sw[buf][g + 8u];
         u32 ph0 = 0u, ph1 = 0u;
 #else
@@ -628,7 +587,7 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
             return mv_ld_evict4(w + (base & ~15ull) + l16, pol);
         };
         if (fast_n) {
-            if constexpr (MV_K512 == 0 && MV_K256 == 0) {
+            if constexpr (MV_K512 == 0) {
                 if (lane < 4u) cur_ph = u8((u64(n0 + r_base + lane) * row_bytes + b_off_n) & 15ull);
             }
             cur[0] = ld_row(0u);
@@ -663,6 +622,7 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
         }
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
     }
+#endif
     }
 #endif
     prim::block_sync();
@@ -690,23 +650,6 @@ TESSERA_FN float mv_part_sum(const float* pb, u32 ks, u64 tile_elems) {
     float s = (s0 + s1) + (s2 + s3);
     for (; sp < ks; sp++) s += __ldcg(pb + u64(sp) * tile_elems);
     return s;
-}
-TESSERA_FN float4 mv_ld_cg4(const float* p) {
-    float4 v;
-    asm("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
-        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
-    return v;
-}
-// Counts a finished split. True in the last block.
-TESSERA_FN bool mv_split_done(u32* __restrict__ cnt, u32 ob, u32 total, u32 tid, u32& is_last) {
-    prim::block_sync();
-    if (tid == 0u) {
-        u32 done = prim::fetch_add_gpu(cnt + ob, 1u) + 1u;
-        is_last = (done == total) ? 1u : 0u;
-        if (is_last) prim::store_relaxed_gpu(cnt + ob, 0u);
-    }
-    prim::block_sync();
-    return is_last != 0u;
 }
 // Writes this split's tile partials, then counts the split.
 template <u32 NT, typename SM>
@@ -811,14 +754,20 @@ extern "C" __global__ __launch_bounds__(MV_FMA_THREADS, MV_FMA_BLK) void MV_NAME
             ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode));
 }
 #else
-#define MV_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) { MV_BODY((mv_run<NT, false>(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode)); }
-#define MV_SK_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks, float* __restrict__ part, u32* __restrict__ cnt) { MV_BODY((mv_run<NT, true>(x, w, other, out, part, cnt, m, n, k, mode, ks)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode, (void)ks, (void)part, (void)cnt)); }
+#if MV_BN32 && !MV_PLANAR
+#define MV_RUN mv_bn32_run
+#else
+#define MV_RUN mv_run
+#endif
+#define MV_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) { MV_BODY((MV_RUN<NT, false>(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode)); }
+#define MV_SK_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks, float* __restrict__ part, u32* __restrict__ cnt) { MV_BODY((MV_RUN<NT, true>(x, w, other, out, part, cnt, m, n, k, mode, ks)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode, (void)ks, (void)part, (void)cnt)); }
 MV_DEF(MV_NAME(verify_m8), 1u, MV_M8_BLK)
 MV_DEF(MV_NAME(verify_m16), 2u, MV_M16_BLK)
 MV_SK_DEF(MV_NAME(verify_m8_sk), 1u, MV_SK_M8_BLK)
 MV_SK_DEF(MV_NAME(verify_m16_sk), 2u, MV_SK_M16_BLK)
 #undef MV_DEF
 #undef MV_SK_DEF
+#undef MV_RUN
 #endif
 #undef MV_BODY
 #endif
