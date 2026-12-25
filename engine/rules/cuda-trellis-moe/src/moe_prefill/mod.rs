@@ -5,7 +5,7 @@ mod wg2;
 
 use self::wg2::{
     COMMON_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS, S8_CUH,
-    WG2_CUH, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
+    S8_TOK_CUH, WG2_CUH, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
 };
 pub(crate) use self::wg2::{pf_pick_for, push_pf_prune};
 use super::{
@@ -49,6 +49,7 @@ tessera_device::device_module!(
             ),
             ("moe_prefill_common.cuh", COMMON_CUH),
             ("moe_prefill_s8.cuh", S8_CUH),
+            ("moe_prefill_s8_tok.cuh", S8_TOK_CUH),
             ("moe_prefill_wg2.cuh", WG2_CUH),
         ]
     )
@@ -261,6 +262,66 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
     })
 }
 
+/// Rotates unrouted prefill tokens once into L2-resident INT8 B-fragment blocks.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "picked_trellis_pf_prept_s8",
+    order = Order::PerConfig,
+    source = pf_source(1, Pick::new("pf_prept_s8", 0, 0, None), &[], self.b, 3, None),
+    launches = prept_launches,
+    load = prept_load,
+    load_key = tessera_lower::load_key((self.b.key(), self.tokens, self.hidden)),
+    needs = pre_needs(0),
+    accepts = prept_accepts,
+    emits = f32_only,
+    sizes = [self.tokens, self.hidden],
+    work = self.tokens * self.hidden,
+    shared,
+    unproven,
+)]
+struct PfPrepTok {
+    b: PfBase,
+    tokens: usize,
+    hidden: usize,
+}
+fn prept_accepts(p: &PfPrepTok, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => x_accepts(p.b.has(PF_X_BF16), form),
+        1 if p.b.has(PF_HAS_SIGNS_IN) => x_accepts(p.b.has(PF_SIGNS_IN_BF16), form),
+        _ => false,
+    }
+}
+fn prept_launches(p: &PfPrepTok, step: &Step) -> Vec<Launch> {
+    let args = vec![
+        step.read(0),
+        step.read(usize::from(p.b.has(PF_HAS_SIGNS_IN))),
+        step.out(),
+        Arg::count(p.tokens),
+        Arg::count(p.hidden),
+        Arg::value(&p.b.flags),
+    ];
+    crate::one_launch(
+        args,
+        Shape::grid((p.hidden / BLOCK, p.tokens.div_ceil(8)), THREADS),
+    )
+}
+fn prept_load(p: &PfPrepTok, _: usize) -> Option<Load> {
+    let mut reads = vec![(elem(p.b.has(PF_X_BF16)) * p.tokens * p.hidden) as f64];
+    if p.b.has(PF_HAS_SIGNS_IN) {
+        reads.push((elem(p.b.has(PF_SIGNS_IN_BF16)) * p.hidden) as f64);
+    }
+    Some(Load {
+        reads,
+        written: (p.tokens * (p.hidden / BLOCK) * 33 * 4) as f64,
+        threads: (p.hidden / BLOCK) * p.tokens.div_ceil(8) * THREADS,
+        group: THREADS,
+        trips: 1.0,
+        flight: 512.0,
+        group_bytes: 0.0,
+        ..Load::default()
+    })
+}
+
 fn pf_source(
     kind: usize,
     p: Pick,
@@ -285,9 +346,10 @@ fn pf_source(
     );
     add(b.bm != PF_BM_DEFAULT, "PF_BM", b.bm);
     add(b.wg2() && kind >= 2, "PF_THREADS", PF_WG2_THREADS);
-    add(extra != 0 && kind == 2, "PF_FUSE_PREP", 1);
-    add(extra >= 2 && kind == 2, "PF_FC1_DUAL", 1);
-    add(extra != 0 && kind != 2, "PF_DOWN_SWIZZLE", extra as usize);
+    add(extra == 3 && (kind == 1 || kind == 2), "PF_TOK_PREP", 1);
+    add(extra != 0 && extra != 3 && kind == 2, "PF_FUSE_PREP", 1);
+    add(extra == 2 && kind == 2, "PF_FC1_DUAL", 1);
+    add(extra != 0 && kind > 2, "PF_DOWN_SWIZZLE", extra as usize);
     let (o, m) = (b.down_opts, b.mx8);
     add(o & 1 != 0 && m && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
     add(o & 2 != 0 && m && kind >= 3, "PF_BTAB_CA", 1);
@@ -321,8 +383,9 @@ fn pf_source(
     moe_prefill_source_with(p.entry, defs)
 }
 fn fc1_entry(k: &PfFc1) -> Pick {
+    let slot = if k.tok_prep { 5 } else { k.fuse_prep as usize };
     pf_pick_for(
-        k.fuse_prep as usize,
+        slot,
         &k.codes,
         k.b.mx8,
         k.b.int8,
@@ -334,7 +397,7 @@ fn fc1_key(k: &PfFc1) -> u64 {
     tessera_lower::load_key((
         k.b.key(),
         [k.hidden, k.ffn, k.ep_total, k.repeat],
-        (k.fp8_cost, k.fuse_prep, k.prep_flags),
+        (k.fp8_cost, k.fuse_prep, k.tok_prep, k.prep_flags),
         (k.forms.0.name(), k.forms.1.name()),
     ))
 }
@@ -355,7 +418,7 @@ fn fc1_needs(k: &PfFc1) -> Needs {
 #[launch(
     name = "picked_trellis_pf_fc1",
     order = Order::PerConfig,
-    source = pf_source(2, fc1_entry(self), &self.codes, self.b, self.fuse_prep as u32, None),
+    source = pf_source(2, fc1_entry(self), &self.codes, self.b, if self.tok_prep { 3 } else { self.fuse_prep as u32 }, None),
     launches = fc1_launches,
     load = fc1_load,
     load_key = fc1_key(self),
@@ -373,6 +436,7 @@ struct PfFc1 {
     caps: (f32, f32),
     fp8_cost: bool,
     fuse_prep: u8,
+    tok_prep: bool,
     prep_flags: u32,
     hidden: usize,
     ffn: usize,
@@ -392,8 +456,8 @@ fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
         4 => f == k.forms.1.name(),
         5 => scale_accepts(k.b.flags, PF_USV_SHIFT, form),
         6 => scale_accepts(k.b.flags, PF_DSU_SHIFT, form),
-        7 if k.fuse_prep != 0 => scale_accepts(k.prep_flags, PF_GSU_SHIFT, form),
-        8 if k.fuse_prep != 0 => scale_accepts(k.prep_flags, PF_USU_SHIFT, form),
+        7 if k.fuse_prep != 0 || k.tok_prep => scale_accepts(k.prep_flags, PF_GSU_SHIFT, form),
+        8 if k.fuse_prep != 0 || k.tok_prep => scale_accepts(k.prep_flags, PF_USU_SHIFT, form),
         9 if k.fuse_prep != 0 && (k.prep_flags & PF_HAS_SIGNS_IN) != 0 => {
             x_accepts((k.prep_flags & PF_SIGNS_IN_BF16) != 0, form)
         }
@@ -428,6 +492,12 @@ fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
             Arg::count(k.repeat),
             Arg::value(&k.prep_flags),
         ]);
+    } else if k.tok_prep {
+        args.extend([
+            Arg::at(step.reads[7], k.su_firsts[0] * k.hidden),
+            Arg::at(step.reads[8], k.su_firsts[1] * k.hidden),
+            Arg::count(k.repeat),
+        ]);
     }
     let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
     let down = max_tiles(k.b.rows, k.b.count, k.b.bm);
@@ -438,6 +508,8 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     let (bpe, fused) = (if k.b.mx8 { 1 } else { 2 }, k.fuse_prep != 0);
     let x_read = if fused {
         elem((k.prep_flags & PF_X_BF16) != 0) * (k.b.rows / k.repeat) * k.hidden
+    } else if k.tok_prep {
+        (k.b.rows / k.repeat) * (k.hidden / BLOCK) * 33 * 4
     } else {
         2 * bpe * packed_rows * k.hidden
     };
@@ -450,12 +522,12 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
         scale_elem_bytes(k.b.flags, PF_USV_SHIFT) * (tiles * k.ffn) as f64,
         scale_elem_bytes(k.b.flags, PF_DSU_SHIFT) * (tiles * k.ffn) as f64,
     ];
-    if fused {
+    if fused || k.tok_prep {
         reads.extend([
             scale_elem_bytes(k.prep_flags, PF_GSU_SHIFT) * (k.b.count * k.hidden) as f64,
             scale_elem_bytes(k.prep_flags, PF_USU_SHIFT) * (k.b.count * k.hidden) as f64,
         ]);
-        if (k.prep_flags & PF_HAS_SIGNS_IN) != 0 {
+        if fused && (k.prep_flags & PF_HAS_SIGNS_IN) != 0 {
             reads.push((elem((k.prep_flags & PF_SIGNS_IN_BF16) != 0) * k.hidden) as f64);
         }
     }

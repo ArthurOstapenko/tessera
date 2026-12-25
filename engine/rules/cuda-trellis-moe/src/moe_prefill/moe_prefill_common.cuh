@@ -296,9 +296,41 @@ static __device__ __forceinline__ void pf_scale_rot(const float xv[4], const flo
 }
 #endif
 #if defined(PF_FUSE_PREP)
+static __device__ __forceinline__ void pf_prep_blk(
+    const void* x, const void* gate_su, const void* up_su, const void* signs_in, const u32* rids,
+    u32 raw, u32 hidden, u32 blk, u32 nr, u32 active_ti, u32 pflags, u32 j, u32 lane, u32* btab0, u32* btab1,
+    float sm_su[2][128]) {
+    bool x_bf16 = (pflags & PF_X_BF16) != 0u, has_sg = (pflags & PF_HAS_SIGNS_IN) != 0u, x_rnd = has_sg && ((pflags & PF_X_ROUND_BF16) != 0u);
+    u32 col = (blk << 7u) + (lane << 2u);
+    if (j == 0u) {
+        float gsu[4], usu[4]; pf_load_su(gate_su, up_su, signs_in, raw, hidden, col, pflags, has_sg, x_rnd, gsu, usu);
+        *reinterpret_cast<float4*>(&sm_su[0][lane << 2u]) = make_float4(gsu[0], gsu[1], gsu[2], gsu[3]);
+        *reinterpret_cast<float4*>(&sm_su[1][lane << 2u]) = make_float4(usu[0], usu[1], usu[2], usu[3]);
+    }
+    prim::block_sync();
+    u32 tot_ti = (PF_S8 && PF_NT == 4u) ? ((active_ti + 1u) & ~1u)
+        : ((PF_S8 && PF_NT > 4u) ? ((active_ti + 3u) & ~3u)
+        : ((PF_MX8 && PF_NT > 4u) ? ((active_ti + 1u) & ~1u) : active_ti));
+    for (u32 ti = 0u; ti < tot_ti; ti++) {
+        u32 lr = (ti << 3u) + j; float xv[4] = {}, v[4] = {};
+        if (lr < nr) {
+            pf_load_x(x, signs_in, rids[lr], hidden, col, pflags, x_bf16, x_rnd, xv);
+            float su[4]; trellis::load4(&sm_su[0][lane << 2u], su); pf_scale_rot(xv, su, v);
+        }
+        pf_store_frag(btab0 + ti * PF_TILE, j, lane, lr < nr, v);
+        if (lr < nr) {
+            float su[4]; trellis::load4(&sm_su[1][lane << 2u], su); pf_scale_rot(xv, su, v);
+        }
+        pf_store_frag(btab1 + ti * PF_TILE, j, lane, lr < nr, v);
+    }
+}
 #define PF_FP_P , const void* x_in, const void* gate_su, const void* up_su, const void* signs_in, u32 repeat, u32 pflags
 #define PF_FP_A , xpre_f, gate_su, up_su, signs_in, repeat, pflags
 #define PF_FP_G , const void* gate_su, const void* up_su, const void* signs_in, u32 repeat, u32 pflags
+#elif defined(PF_TOK_PREP)
+#define PF_FP_P , const void* x_tok, const void* gate_su, const void* up_su, u32 tokens, u32 repeat
+#define PF_FP_A , xpre_f, gate_su, up_su, rows / repeat, repeat
+#define PF_FP_G , const void* gate_su, const void* up_su, u32 repeat
 #else
 #define PF_FP_P
 #define PF_FP_A

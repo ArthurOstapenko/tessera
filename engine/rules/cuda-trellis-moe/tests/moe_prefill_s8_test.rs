@@ -1,0 +1,233 @@
+//! Selection, override isolation, and parity tests for token-level INT8 prep.
+
+use tessera_cuda_rocm_trellis as _;
+use tessera_cuda_trellis_moe as _;
+use tessera_device_linear as _;
+use tessera_gpukit::backend::Backend;
+use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
+use tessera_linear as _;
+use tessera_lower::form::{B128_F16_FORM, F16_FORM};
+use tessera_lower::{Compute, Device, Platform, Weight};
+use tessera_rule_cases::testing::trellis::{
+    MoeFix, MoeSpec, assert_entries, assert_parity, entries, fill_f32, gb10, has_def,
+    live_fp16_cuda, low, moe_dev, moe_graph, set_knobs as apply_knobs, sm120,
+};
+use tessera_rule_cases::testing::{check_compact_parity, compact_scale_pins};
+use tessera_run::open;
+use tessera_run::overrides::{Overrides, Pending};
+use tessera_testkit::{Noise, Scratch};
+
+const MOE_PF: &str = "picked_trellis_moe_prefill";
+
+fn spec_dims(experts: usize, top_k: usize, hidden: usize, ffn: usize, out_dim: usize) -> MoeSpec {
+    let mut s = MoeSpec::default();
+    (s.experts, s.top_k, s.hidden, s.ffn, s.out_dim) = (experts, top_k, hidden, ffn, out_dim);
+    s
+}
+
+fn compact_dev(plat: &Platform, fname: &str, bf16: bool, ks: &[&str]) -> Device {
+    let mut d = Device::default()
+        .on(plat.clone())
+        .with_compute(Compute::Bf16)
+        .pinned(compact_scale_pins(fname, bf16));
+    apply_knobs(&mut d, MOE_PF, ks.iter().copied());
+    d
+}
+
+#[test]
+fn pf_s8_tok_select() {
+    let g = moe_graph(spec_dims(16, 4, 512, 512, 512), None);
+    let plats = [gb10(), sm120("NVIDIA RTX PRO 6000", 188, 1792e9)];
+    for plat in &plats {
+        for (fname, fc1t, fc1) in [
+            (
+                "trellis_k6_mul1_f16",
+                "pf_fc1t_k6_mul1f_s8",
+                "pf_fc1_k6_mul1f_s8",
+            ),
+            (
+                "trellis_k4_pmul1x_f16",
+                "pf_fc1t_k4_pmul1xf_s8",
+                "pf_fc1_k4_pmul1xf_s8",
+            ),
+            (
+                "trellis_k1p5_pmul1x_f16",
+                "pf_fc1t_k1p5_pmul1xf_s8",
+                "pf_fc1_k1p5_pmul1xf_s8",
+            ),
+        ] {
+            // Compact b128_f16 su scales pick token-level prep for bm=16/32/64/128.
+            for (bm, rows) in [
+                ("bm=16", 256),
+                ("bm=32", 256),
+                ("bm=64", 256),
+                ("bm=128", 512),
+            ] {
+                let d = compact_dev(plat, fname, true, &["int8_f16=1", bm]);
+                let p = low(&g, rows, &d);
+                assert_entries("tok_prep", &p, &["pf_prept_s8", fc1t]);
+                assert!(has_def(&p, "pf_prept_s8", "#define PF_TOK_PREP 1"));
+                assert!(has_def(&p, fc1t, "#define PF_TOK_PREP 1"));
+                assert!(!has_def(&p, fc1t, "#define PF_FUSE_PREP 1"));
+                assert!(p.steps.iter().all(|s| s.kernel.name() != "widen"));
+            }
+            // Expanded F32 su scales stay on pf_prep2_s8 + pf_fc1_*_s8 (including bm=128).
+            for (bm, rows) in [("bm=64", 256), ("bm=128", 512)] {
+                let mut d_f32 = moe_dev(plat, Compute::Bf16, fname, true);
+                apply_knobs(&mut d_f32, MOE_PF, ["int8_f16=1", bm]);
+                let p_f32 = low(&g, rows, &d_f32);
+                assert_entries("f32_scales", &p_f32, &["pf_prep2_s8", fc1]);
+                assert!(!has_def(&p_f32, fc1, "#define PF_TOK_PREP 1"));
+            }
+            // Explicit fuse_prep=1 overrides token-level prep.
+            let d_fp1 = compact_dev(plat, fname, true, &["int8_f16=1", "bm=32", "fuse_prep=1"]);
+            let p_fp1 = low(&g, 256, &d_fp1);
+            let f1_ent = fc1.replace("pf_fc1_", "pf_fc1f1_");
+            assert_entries("explicit_fuse1", &p_fp1, &[&f1_ent]);
+            assert!(!entries(&p_fp1, |_| true).contains(&"pf_prept_s8"));
+        }
+    }
+    // sm_120 selects bm=128 at rpe>=64, sm_121 stays bm=64.
+    let p120 = &plats[1];
+    let g_lo = low(
+        &g,
+        128,
+        &compact_dev(p120, "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
+    );
+    let g_hi = low(
+        &g,
+        256,
+        &compact_dev(p120, "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
+    );
+    let g_off = low(
+        &g,
+        256,
+        &compact_dev(
+            p120,
+            "trellis_k6_mul1_f16",
+            true,
+            &["int8_f16=1", "bm128_min_rpe=0"],
+        ),
+    );
+    let g_sp = low(
+        &g,
+        512,
+        &compact_dev(&plats[0], "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
+    );
+    assert!(!has_def(&g_lo, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
+    assert!(has_def(&g_hi, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
+    assert!(has_def(
+        &g_hi,
+        "pf_fc1t_k6_mul1f_s8",
+        "#define PF_THREADS 512"
+    ));
+    assert!(!has_def(&g_off, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
+    assert!(!has_def(&g_sp, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
+    // Versioned entry names isolate override files between pf_fc1_*_s8 and pf_fc1t_*_s8.
+    let dir = Scratch::new("moe-pf-s8-tok-abi");
+    let ov = Overrides::<()>::new(dir.to_path_buf(), Backend::Cuda);
+    let keys = ["pf_fc1_k6_mul1f_s8", "pf_fc1t_k6_mul1f_s8", "pf_prept_s8"];
+    for &k in &keys {
+        let path = dir.join(format!("{k}.cu"));
+        std::fs::write(&path, "INVALID;").unwrap();
+        assert!(matches!(
+            ov.scan(k, false, String::new),
+            Some(Pending::Compile { .. })
+        ));
+        assert!(
+            keys.iter()
+                .all(|&o| o == k || ov.scan(o, false, String::new).is_none())
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn pf_s8_tok_parity() {
+    let ok = |c: &(tessera_lower::Settings, Platform)| {
+        c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some())
+    };
+    let Some(ctx) = live_fp16_cuda().filter(ok) else {
+        return;
+    };
+    // Exact compact-vs-expanded F32 scale parity across narrow/wide formats and bm=16/32/64.
+    let spec = spec_dims(8, 4, 256, 256, 384);
+    for fname in [
+        "trellis_k1p5_pmul1x_f16",
+        "trellis_k3_pmul1x_f16",
+        "trellis_k4_pmul1x_f16",
+        "trellis_k4p5_pmul1x_f16",
+        "trellis_k4_mul1_f16",
+        "trellis_k5_mul1_f16",
+        "trellis_k6_mul1_f16",
+    ] {
+        let cases: &[(_, _, &[&str])] = &[
+            (263, MOE_PF, &["int8_f16=1", "bm=128", "ordered=1"]),
+            (263, MOE_PF, &["int8_f16=1", "bm=128", "ordered=0"]),
+            (131, MOE_PF, &["int8_f16=1", "bm=64", "ordered=1"]),
+            (131, MOE_PF, &["int8_f16=1", "bm=32", "ordered=1"]),
+            (73, MOE_PF, &["int8_f16=1", "bm=16", "ordered=1"]),
+            (131, MOE_PF, &["int8_f16=1", "bm=64", "ordered=0"]),
+        ];
+        check_compact_parity(&ctx, spec, fname, cases);
+    }
+    // Skewed routing, odd tails, and negative/zero block scales.
+    for (idx, (signs_in, bf16_io, fname)) in [
+        (true, true, "trellis_k6_mul1_f16"),
+        (false, true, "trellis_k6_mul1_f16"),
+        (true, false, "trellis_k4_pmul1x_f16"),
+        (false, false, "trellis_k4_mul1_f16"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sp = spec_dims(6, 3, 256, 256, 384);
+        (sp.signs_in, sp.signs_out, sp.bf16_io, sp.bf16_w) = (signs_in, signs_in, bf16_io, false);
+        let g = moe_graph(sp, None);
+        let mut rng = Noise(0x5870_0001 + idx as u64);
+        let mut fix = MoeFix::make(sp, fname, 1, true, [1.0, 0.25, 1.0], &mut rng);
+        // Inject negative and zero scales in gate_su and up_su.
+        for slot in [1usize, 4] {
+            let mut vals = fix.ref_w[slot].floats().unwrap().to_vec();
+            for (e, chunk) in vals.chunks_exact_mut(sp.hidden).enumerate() {
+                for (b, blk) in chunk.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+                    let s = match (e + b) % 4 {
+                        0 => -0.75f32,
+                        1 => 0.0f32,
+                        2 => 1.25f32,
+                        _ => -0.5f32,
+                    };
+                    blk.fill(s);
+                }
+            }
+            let b = B128_F16_FORM.pack(&vals);
+            fix.ref_w[slot] =
+                Tensor::f32(fix.ref_w[slot].shape.clone(), B128_F16_FORM.unpack_all(&b));
+            fix.loads[slot] = Weight::Packed(B128_F16_FORM, b);
+        }
+        for slot in [2usize, 5, 7, 8] {
+            let form = if slot == 8 { B128_F16_FORM } else { F16_FORM };
+            let b = form.pack(fix.ref_w[slot].floats().unwrap());
+            fix.ref_w[slot] = Tensor::f32(fix.ref_w[slot].shape.clone(), form.unpack_all(&b));
+            fix.loads[slot] = Weight::Packed(form, b);
+        }
+        let rows = 73usize;
+        let picks: Vec<u32> = (0..rows)
+            .flat_map(|r| [0u32, (1 + (r % 3)) as u32, if r % 11 == 0 { 5 } else { 2 }])
+            .collect();
+        let wts: Vec<f32> = (0..rows * 3).map(|i| 0.2 + 0.1 * (i % 5) as f32).collect();
+        let x_t = fill_f32(vec![rows, sp.hidden], 0.5, &mut rng);
+        let p_t = Tensor::u32(vec![rows, sp.top_k], picks);
+        let w_t = Tensor::f32(vec![rows, sp.top_k], wts);
+        let take = |mut v: Vec<Tensor>| v.remove(0).floats().unwrap().to_vec();
+        let want = take(run(&g, &fix.ref_w, 0, &[x_t.clone(), p_t.clone(), w_t.clone()]).unwrap());
+        let dev = compact_dev(&ctx.1, fname, bf16_io, &["int8_f16=1", "bm=64"]);
+        let plan = low(&g, rows as u64, &dev);
+        assert_entries("tok_neg_zero", &plan, &["pf_prept_s8"]);
+        let mut runner = open(plan, &ctx.0).unwrap();
+        fix.load_into(&mut *runner);
+        let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
+        assert_parity(&format!("tok_neg_zero_{idx}_{fname}"), &got, &want, 0.998);
+    }
+}

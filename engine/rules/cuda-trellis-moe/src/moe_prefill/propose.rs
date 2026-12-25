@@ -144,11 +144,16 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         ],
     );
     // Non-MX8 layers cap bm=128 at 64.
+    let bm128_rpe = if int8 && !is_set("bm128_min_rpe") && sm_arch(&tree.chip) == Some(120) {
+        64
+    } else {
+        tune.bm128_min_rpe()
+    };
     let want_bm128 = tune.bm() == Some(PF_WG2_BM)
         || (tune.bm().is_none()
             && !is_batched(tree)
-            && tune.bm128_min_rpe() > 0
-            && m.total_rows >= ex.saturating_mul(tune.bm128_min_rpe()));
+            && bm128_rpe > 0
+            && m.total_rows >= ex.saturating_mul(bm128_rpe));
     let bm = if mx8 && want_bm128 {
         PF_WG2_BM
     } else {
@@ -257,6 +262,13 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         f16_hi.is_none_or(|v| m.total_rows <= ex.saturating_mul(v))
     };
     let auto_f = u8::from(fuse_ok && rpe_ok) * auto_ways;
+    let gsu_mode = scale_mode(tree.node(m.gate_reads[3]).form.name());
+    let usu_mode = scale_mode(tree.node(m.up_reads[3]).form.name());
+    let tok_prep_ok = int8
+        && gsu_mode == 2
+        && usu_mode == 2
+        && m.gate.repeat >= 1
+        && m.total_rows.is_multiple_of(m.gate.repeat);
     let set = tune.fuse_prep().filter(|_| can_fuse && !wg2);
     if let Some(v) = set
         && v > usize::from(max_fuse)
@@ -265,7 +277,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             "fuse_prep={v} (this layer fuses at most {max_fuse} ways)"
         )));
     }
-    let fuse_prep = if wg2 {
+    let tok_prep = tok_prep_ok && !set.is_some_and(|v| v != 0);
+    let fuse_prep = if wg2 || tok_prep {
         0
     } else {
         u8::from(can_fuse) * set.map_or(auto_f, |v| v as u8)
@@ -301,10 +314,27 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     ];
     if fused {
         fc1_reads.extend_from_slice(&prep_reads[2..]);
+    } else if tok_prep {
+        fc1_reads.extend_from_slice(&prep_reads[2..4]);
     }
     down_step_reads[0] = Read::Draft(if fused { 1 } else { 2 });
     let mut drafts = vec![group_draft(tree, &m.down, m.down_reads[2], bm)];
-    if !fused {
+    if tok_prep {
+        let tokens = m.total_rows / m.gate.repeat;
+        let mut tok_reads = vec![Read::Node(m.x_in)];
+        if let Some((vec, _)) = m.signs_in {
+            tok_reads.push(Read::Node(vec));
+        }
+        drafts.push(Draft::new(
+            PfPrepTok {
+                b: base(prep_flags, tune.prep_min_blocks().map(|v| v as u32), None),
+                tokens,
+                hidden: m.gate.k,
+            },
+            tok_reads,
+            tokens * (m.gate.k / BLOCK) * 33,
+        ));
+    } else if !fused {
         drafts.push(Draft::new(
             PfPrep2 {
                 b: base(prep_flags, tune.prep_min_blocks().map(|v| v as u32), None),
@@ -328,6 +358,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
                 caps: (m.up.cap, m.gate.cap),
                 fp8_cost,
                 fuse_prep,
+                tok_prep,
                 prep_flags,
                 hidden: m.gate.k,
                 ffn: m.gate.n,

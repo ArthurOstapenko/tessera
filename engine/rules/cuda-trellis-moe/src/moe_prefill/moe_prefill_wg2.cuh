@@ -210,10 +210,55 @@ template <u32 WW> union alignas(16) pf_fc1_wg2_smem {
     struct { u32 prep_out[PF_STRIDE]; float g[16][132], u[16][132]; } ep;
 };
 template <> union alignas(16) pf_fc1_wg2_smem<0u> {
+#if defined(PF_TOK_PREP)
+    struct { u32 btab[2][PF_NT * 256u]; float sc[2][2][PF_BM]; u32 rids[PF_BM]; } k;
+#else
     struct { u32 btab[2][2][PF_STRIDE]; } k;
+#endif
     struct { u32 prep_out[PF_STRIDE]; float g[16][132], u[16][132]; } ep;
 };
 
+#if defined(PF_TOK_PREP)
+template <u32 K2, u32 BOOK>
+static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
+    const pf_fc1_tile& pt, const u8* w, const u8* mat, const void* x_tok, const void* gate_su,
+    const void* up_su, u32 tokens, u32 hidden, u32 ffn, u32 tid, u32 wg, u32 j, u32 lane,
+    pf_fc1_wg2_smem<0u>& sm, float acc[PF_NT][4]) {
+    constexpr u32 TB = trellis::tile_bytes_b<K2, BOOK>;
+    u32 nblk = hidden >> 7u;
+    bool in_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
+    u64 stride = (in_side ? u64(ffn >> 1u) : 64ull) * u64(TB);
+    const u8* base = mat + (in_side ? (u64(pt.c) * 64u) : (u64(pt.c) * (hidden >> 1u))) * TB;
+    const u8* wg_p = pf_s8::warp_w_ptr<K2>(base, j, lane);
+    trellis::word_map wm = trellis::book_map<K2, BOOK, false>(lane);
+    const u32* xt = reinterpret_cast<const u32*>(x_tok);
+    const u16* gs = reinterpret_cast<const u16*>(gate_su);
+    const u16* us = reinterpret_cast<const u16*>(up_su);
+    bool keep_l2 = pf_keep_l2(pt.keep_l2);
+    pf_s8::cp_btab_tok<PF_NT, PF_BM, 64u>(
+        sm.k.btab[0], sm.k.sc[0][0], sm.k.sc[0][1], xt, gs, us, sm.k.rids,
+        pt.raw, tokens, nblk, 0u, tid, pt.nr, pt.active_ti);
+    pf_s8::w_reg<K2> raw0[4], raw1[4];
+    pf_s8::load_w_blk<K2>(wg_p, lane, pf_s8::wpol_of(keep_l2), raw0, raw1);
+    for (u32 blk = 0u; blk < nblk; blk++) {
+        u32 cur = blk & 1u;
+        bool more = blk + 1u < nblk;
+        matmul::cp_wait0();
+        prim::block_sync();
+        if (more) {
+            pf_s8::cp_btab_tok<PF_NT, PF_BM, 64u>(
+                sm.k.btab[cur ^ 1u], sm.k.sc[cur ^ 1u][0], sm.k.sc[cur ^ 1u][1], xt, gs, us,
+                sm.k.rids, pt.raw, tokens, nblk, blk + 1u, tid, pt.nr, pt.active_ti);
+            wg_p += stride;
+        }
+        pf_s8::run_mma_blk4_fn<K2, BOOK, PF_NT, false, 256u, 8u>(
+            [&]() { return wg_p; }, more, keep_l2, sm.k.btab[cur], sm.k.sc[cur][wg],
+            lane, pt.active_ti, wm, raw0, raw1, acc);
+    }
+}
+#endif
+
+#if !defined(PF_TOK_PREP)
 // One warp-group runs gate or up with independent barriers.
 template <u32 K2, u32 BOOK, u32 WW>
 static __device__ __forceinline__ void pf_fc1_wg2_half(
@@ -254,6 +299,7 @@ static __device__ __forceinline__ void pf_fc1_wg2_bits(u32 ek, PF_WG2_HP) {
         else __trap();
     }
 }
+#endif
 
 template <u32 WW>
 static __device__ __forceinline__ void pf_fc1_wg2_epilogue(
@@ -336,15 +382,22 @@ template <u32 K2, u32 BOOK, u32 WW>
 static __device__ __forceinline__ void pf_fc1_wg2_fast(
     const u8* gate_w, const u8* up_w, const void* gate_sv, const void* up_sv,
     const void* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap,
-    float gate_cap, const pf_fc1_tile& pt, pf_fc1_wg2_smem<WW>& sm) {
+    float gate_cap, const pf_fc1_tile& pt, pf_fc1_wg2_smem<WW>& sm PF_FP_P) {
     u32 tid = threadIdx.x, wg = tid >> 8u, wtid = tid & 255u, j = wtid >> 5u, lane = wtid & 31u;
     float acc[PF_NT][4] = {};
     const u8* w = (wg == 0u) ? gate_w : up_w;
     const u8* mat = (wg == 0u) ? pt.g_mat : pt.u_mat;
+#if defined(PF_TOK_PREP)
+    if (tid < pt.nr) sm.k.rids[tid] = pt.xslot[tid] / repeat;
+    prim::block_sync();
+    pf_fc1_wg2_tok_half<K2, BOOK>(pt, w, mat, x_tok, gate_su, up_su, tokens, hidden, ffn, tid, wg, j, lane, sm, acc);
+#else
     pf_fc1_wg2_half<K2, BOOK, WW>(pt, w, mat, hidden, ffn, wg, wtid, j, lane, sm, acc);
+#endif
     pf_fc1_wg2_epilogue(acc, gate_sv, up_sv, down_su, down_pre, pt, pt.c, ffn, flags, up_cap, gate_cap, tid, wg, j, lane, sm);
 }
 
+#if !defined(PF_TOK_PREP)
 template <u32 BOOK>
 static __device__ __forceinline__ void pf_fc1_wg2_same_book(
     const u8* gate_w, const u8* up_w, const void* gate_sv, const void* up_sv,
@@ -374,6 +427,7 @@ static __device__ __forceinline__ void pf_fc1_wg2_gen(
 #undef PF_WG2_GB
     pf_fc1_wg2_epilogue(acc, gate_sv, up_sv, down_su, down_pre, pt, pt.c, ffn, flags, up_cap, gate_cap, tid, wg, j, lane, sm);
 }
+#endif
 
 #endif
 
