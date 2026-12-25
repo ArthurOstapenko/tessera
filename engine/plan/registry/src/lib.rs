@@ -21,19 +21,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 use table::{acts, tabled, value};
 use tessera_graph::same_text;
 
-/// Knob names that trade numerical precision or determinism for speed.
+/// Knob names trading precision or determinism for speed.
 const LOSSY_KNOBS: &[&str] = &[
+    "a4",
     "a8",
     "a8_scale",
     "atomic_mix",
     "down_acc",
+    "fast_exp",
     "fast_exp2",
     "fast_math",
+    "fast_sig",
     "fast_tanh",
     "fp8_mma",
     "fp8_q",
     "fp8_score",
     "gqa_mx8",
+    "int8_f16",
+    "int8_min_rpe",
     "mla_mx8",
     "mx8",
     "mx8_dual_ob",
@@ -41,9 +46,13 @@ const LOSSY_KNOBS: &[&str] = &[
     "mx8_tc",
     "mx8_tc_min_rpe",
     "mxint8_bf16_x",
+    "pf_atomic_mix",
+    "prefill_fp8",
+    "prefill_fp8_min_rows",
     "qt_mx8",
     "tc_mx8",
     "w8a16_rows",
+    "x_mx8",
 ];
 
 /// Whether `name` trades precision or determinism for speed.

@@ -115,23 +115,60 @@ fn scoped_plain_knobs() {
 
 #[test]
 fn lossy_knobs() {
+    let list = crate::LOSSY_KNOBS;
+    assert!(
+        list.windows(2).all(|w| w[0] < w[1]),
+        "LOSSY_KNOBS must be strictly sorted and deduplicated"
+    );
     for name in [
-        "fp8_q",
-        "mla_mx8",
-        "gqa_mx8",
+        "a4",
+        "a8",
+        "fast_exp",
         "fast_exp2",
-        "qt_mx8",
+        "fast_sig",
         "fast_tanh",
-        "mxint8_bf16_x",
+        "fp8_q",
+        "gqa_mx8",
+        "int8_f16",
+        "int8_min_rpe",
+        "mla_mx8",
+        "mx8_dual_ob",
         "mx8_tc",
         "mx8_tc_min_rpe",
-        "mx8_dual_ob",
+        "mxint8_bf16_x",
+        "pf_atomic_mix",
+        "prefill_fp8",
+        "prefill_fp8_min_rows",
+        "qt_mx8",
+        "x_mx8",
     ] {
         assert!(crate::is_lossy_knob(name), "expected {name} to be lossy");
     }
     for name in ["tile", "min_rows_per_expert", "router", "two_shot_bytes"] {
         assert!(!crate::is_lossy_knob(name), "expected {name} lossless");
     }
+    let js_src = include_str!("../../../../frontend/command/src/tune/tune.js");
+    let block = js_src
+        .split_once("const LOSSY_KNOBS = new Set([")
+        .expect("LOSSY_KNOBS in tune.js")
+        .1
+        .split_once("]);")
+        .expect("LOSSY_KNOBS end in tune.js")
+        .0;
+    let js: Vec<&str> = block
+        .lines()
+        .filter_map(|l| {
+            l.trim()
+                .trim_end_matches(',')
+                .strip_prefix('"')?
+                .strip_suffix('"')
+        })
+        .collect();
+    assert_eq!(
+        js.as_slice(),
+        list,
+        "tune.js LOSSY_KNOBS drifted from registry"
+    );
 }
 
 #[test]
