@@ -391,6 +391,14 @@ fn closes_at(closes: &[Close], recent: &[u32], head: usize, token: u32) -> bool 
 }
 
 enum ToolState {
+    /// The model may open thinking first, or start the call.
+    MaybeThink {
+        open: u32,
+        closes: Vec<Close>,
+        ring: usize,
+        prefix: Vec<u32>,
+        body: Option<Box<dyn Subspan>>,
+    },
     WaitThinkClose {
         closes: Vec<Close>,
         recent: Vec<u32>,
@@ -410,6 +418,19 @@ enum ToolState {
 impl Clone for ToolState {
     fn clone(&self) -> Self {
         match self {
+            Self::MaybeThink {
+                open,
+                closes,
+                ring,
+                prefix,
+                body,
+            } => Self::MaybeThink {
+                open: *open,
+                closes: closes.clone(),
+                ring: *ring,
+                prefix: prefix.clone(),
+                body: body.as_deref().map(Subspan::fork),
+            },
             Self::WaitThinkClose {
                 closes,
                 recent,
@@ -445,12 +466,21 @@ impl ToolGuide {
         ring: usize,
         prefix: Vec<u32>,
         body: Option<Box<dyn Subspan>>,
+        open: Option<u32>,
     ) -> Self {
         let mut guide = Self {
             state: ToolState::AfterCall,
         };
         if closes.is_empty() {
             guide.enter_prefix(prefix, body);
+        } else if let Some(open) = open.filter(|&o| o != prefix[0]) {
+            guide.state = ToolState::MaybeThink {
+                open,
+                closes,
+                ring,
+                prefix,
+                body,
+            };
         } else {
             guide.state = ToolState::WaitThinkClose {
                 closes,
@@ -491,6 +521,7 @@ impl ToolGuide {
 impl Guide for ToolGuide {
     fn allowed(&mut self) -> Result<Allowed, Fault> {
         match &mut self.state {
+            ToolState::MaybeThink { open, prefix, .. } => Ok(Allowed::Few(vec![*open, prefix[0]])),
             ToolState::WaitThinkClose { .. } | ToolState::AfterCall => Ok(Allowed::Any),
             ToolState::ForcePrefix { prefix, pos, .. } => Ok(Allowed::One(prefix[*pos])),
             ToolState::ConstrainBody(sub) => sub.allowed(),
@@ -507,6 +538,37 @@ impl Guide for ToolGuide {
     }
 
     fn accept(&mut self, token: u32) -> Result<(), Fault> {
+        if let ToolState::MaybeThink { open, .. } = &self.state {
+            let thinks = token == *open;
+            let prev = std::mem::replace(&mut self.state, ToolState::AfterCall);
+            if let ToolState::MaybeThink {
+                closes,
+                ring,
+                prefix,
+                body,
+                ..
+            } = prev
+            {
+                self.state = match thinks {
+                    true => ToolState::WaitThinkClose {
+                        closes,
+                        recent: vec![0; ring],
+                        head: 0,
+                        prefix,
+                        body,
+                    },
+                    false => ToolState::ForcePrefix {
+                        prefix,
+                        pos: 0,
+                        body,
+                    },
+                };
+            }
+            if !thinks {
+                return self.accept(token);
+            }
+            return Ok(());
+        }
         match &mut self.state {
             ToolState::WaitThinkClose {
                 closes,
@@ -540,7 +602,7 @@ impl Guide for ToolGuide {
                 self.maybe_finish();
                 Ok(())
             }
-            ToolState::AfterCall => Ok(()),
+            ToolState::MaybeThink { .. } | ToolState::AfterCall => Ok(()),
         }
     }
 
@@ -580,7 +642,19 @@ pub(crate) fn tool_guide(
             "tool_choice",
         ));
     }
-    let closes: Vec<Close> = if params.starts_thinking {
+    // A model that opens thinking itself thinks first, then calls.
+    let free = !params.starts_thinking && !params.starts_content;
+    let open = match parser.markers().think_open[..] {
+        [m] if free => tokenizer
+            .encode(m)
+            .ok()
+            .and_then(|ids| ids.first().copied()),
+        _ => None,
+    };
+    // Its first token must be a special token.
+    let added = tokenizer.added();
+    let open = open.filter(|&id| tokenizer.piece(id).is_some_and(|p| added.contains(&p)));
+    let closes: Vec<Close> = if params.starts_thinking || open.is_some() {
         parser
             .markers()
             .think_close
@@ -617,6 +691,6 @@ pub(crate) fn tool_guide(
         }
     }
     let enforced = body.is_some();
-    let guide = ToolGuide::new(closes, ring, prefix, body);
+    let guide = ToolGuide::new(closes, ring, prefix, body, open);
     Ok((Some(Box::new(guide)), enforced))
 }
