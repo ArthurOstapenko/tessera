@@ -41,8 +41,8 @@ tessera_lower::knob_table! {
     gu_bn96 = 1, chip "sm_121";
     gu_bn128 = 0, knob 0..=2;
     gu_bn128 = 1, chip "sm_121";
-    gu_bm64_rpe = 65, knob 0..=4096;
-    gu_bm64_rpe = 49, chip "sm_121";
+    gu_bm64_rpe = 49, knob 0..=4096;
+    gu_bm64_rpe = 0, chip "sm_121";
     dmix_bn256 = 0, knob 0..=2;
     dmix_bn256 = 1, chip "sm_121";
     dmix_res = 0, knob 0..=3;
