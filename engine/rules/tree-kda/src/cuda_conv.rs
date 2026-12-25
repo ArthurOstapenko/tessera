@@ -14,7 +14,7 @@ const TCONV_THREADS: usize = 128;
 
 tessera_lower::knob_table! {
     kernel "cuda_tree_conv" as TreeConvTune;
-    fast_math = 1, knob 0..=1;
+    fast_math = 0, knob 0..=1;
 }
 
 tessera_device::device_module!(conv_text = Cuda("tree_conv.cu", include_str!("tree_conv.cu"), &[]));

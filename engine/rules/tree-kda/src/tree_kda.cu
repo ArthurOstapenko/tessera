@@ -65,7 +65,7 @@ TESSERA_FN float tkda_sum4(float v, u32 kh_q, u32 v_sub, float red[4][TKDA_V_TIL
         (void)kh_q;
         (void)red;
         return (__shfl_sync(0xFFFFFFFFu, v, v_sub) + __shfl_sync(0xFFFFFFFFu, v, v_sub + 8u)) +
-            __shfl_sync(0xFFFFFFFFu, v, v_sub + 16u) + __shfl_sync(0xFFFFFFFFu, v, v_sub + 24u);
+            (__shfl_sync(0xFFFFFFFFu, v, v_sub + 16u) + __shfl_sync(0xFFFFFFFFu, v, v_sub + 24u));
     } else {
         red[kh_q][v_sub] = v;
         prim::block_sync();

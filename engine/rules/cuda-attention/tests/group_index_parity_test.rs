@@ -101,11 +101,16 @@ fn group_index_cuda_parity() {
         (HEADS, FP8_FORM, 0.95),
         (32, FP8_FORM, 0.95),
     ] {
-        check_group_index_parity(heads, kept_form, min_overlap);
+        check_group_index_parity(heads, kept_form, min_overlap, 1e-6);
     }
 }
 
-fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overlap: f64) {
+#[test]
+fn group_pool_nonorm() {
+    check_group_index_parity(HEADS, BF16_FORM, 0.99, -1.0);
+}
+
+fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overlap: f64, eps: f32) {
     if picked() != Some(Backend::Cuda) {
         return;
     }
@@ -113,7 +118,14 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
         return;
     };
     let (seqs, ctx, group_topk, cand_topk) = (2u64, 256u64, 6u64, 24usize);
-    let g = index_graph_heads(heads, seqs, ctx, group_topk, cand_topk as u64);
+    let mut g = index_graph_heads(heads, seqs, ctx, group_topk, cand_topk as u64);
+    if eps < 0.0 {
+        for n in &mut g.nodes {
+            if let tessera_graph::Op::GroupIndex(c) = &mut n.op {
+                c.eps = eps;
+            }
+        }
+    }
     let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
 
     let probe = lower(&g, 0, &sizes(1), &Device::guess(&settings)).unwrap();
@@ -176,6 +188,13 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
         let inputs = feeds(vec![0u32; rows], (base..base + rows as u32).collect());
         let tag = format!("boundary_step_{step_i}");
         check(r.as_mut(), &mut store, &inputs, &tag);
+    }
+    if eps < 0.0 {
+        r.replan(&lower(&g, 0, &sizes(1), &dev).unwrap()).unwrap();
+        for p in 66..70u32 {
+            let inputs = feeds(vec![0], vec![p]);
+            check(r.as_mut(), &mut store, &inputs, &format!("decode_{p}"));
+        }
     }
 }
 

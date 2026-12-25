@@ -1,9 +1,7 @@
 //! Tree KDA and conv parity, commit rollback, and CUDA tests.
-use tessera_graph::DimName::{
-    HeadDim as D, Heads as H, Hidden as V, KvHeads as K, Rows as R, Seqs as S,
-};
+use tessera_graph::DimName::{HeadDim as D, Heads as H, Hidden as V, KvHeads as K, Rows as R};
 use tessera_graph::{DType, DType::*, Dim, DimName, EntryKind::Step, Graph, Math, Numerics, Order};
-use tessera_graph::{Port, Role::*, TensorType};
+use tessera_graph::{DimName::Seqs as S, Port, Role::*, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Backend::Cuda, COMMIT, Compute, Device, Knobs, PEEK, Pick, Pins, Scoped};
@@ -215,11 +213,10 @@ fn tree_kda_and_conv() {
         let (tw, f) = (st.kernel.commit().unwrap(), u32::from(fm) << 1);
         let fl = |ls: Vec<Launch>| ls[0].args.last().unwrap().u32().unwrap();
         let info = |s: &PlanStep| (s.kernel.name(), s.kernel.order(), fl(s.launches()) & 3);
-        let tf = fl(tw.launches(cm));
         assert_eq!((info(st), info(cm)), ((nm, o, f), (nm, o, 1 | f)));
-        assert_eq!((tw.order(), tf, p.order()), (o, fl(cm.launches()), o));
+        assert!((tw.order(), fl(tw.launches(cm)), p.order()) == (o, fl(cm.launches()), o));
     };
-    let off = ["cuda_tree_kda:fast_math=0", "cuda_tree_conv:fast_math=0"];
+    let flg = ["cuda_tree_kda:fast_math=0", "cuda_tree_conv:fast_math=1"];
     for (g_k, g_c, c, sc, kfm, cfm) in [
         (&gk, &gc, Bf, None, true, true),
         (&gk, &gc, Ex, None, false, false),
@@ -228,49 +225,52 @@ fn tree_kda_and_conv() {
         (&gk, &gc, Bf, Some(Ex), false, false),
         (&gk, &gc, Ex, Some(Bf), true, true),
     ] {
-        for no in [false, true] {
+        for alt in [false, true] {
             let mut r = cbase.clone().with_compute(c).recipe();
-            let n = usize::from(no) * 2;
-            off[..n].iter().for_each(|k| r.shape.parse(k).unwrap());
+            let n = usize::from(alt) * 2;
+            flg[..n].iter().for_each(|k| r.shape.parse(k).unwrap());
             let mut x = Scoped::default();
             (x.at, x.compute) = ("tail".into(), sc);
             r.scoped.extend(sc.map(|_| x));
-            let (dev, kf, cf) = (cbase.clone().with(&r), kfm && !no, cfm && !no);
+            let (dev, kf, cf) = (cbase.clone().with(&r), kfm && !alt, cfm && alt);
             chk(g_k, &dev, ck, kf, if kf { Pc } else { Fx });
             chk(g_c, &dev, cc, cf, Fx);
         }
     }
     chk(&gk, &cdev, ck, true, Pc);
-    chk(&gc, &cdev, cc, true, Fx);
+    chk(&gc, &cdev, cc, false, Fx);
     if let Some(s) = runs().into_iter().find(|s| s.backend == Pick::Gpu(Cuda)) {
-        let (gw, gdev) = (kda_g(2, 128, 128, 1), Device::guess(&s));
-        let bdev = gdev.clone().pinned(pins).with_compute(Bf);
+        let (gw, f) = (kda_g(2, 128, 128, 1), Device::guess(&s).with_compute(Bf));
+        let (g, b) = (Device::guess(&s), f.clone().pinned(pins));
+        let cf = [(&g, 1, 1e-5), (&f, 1, 1e-5), (&b, 0, 2e-4), (&b, 1, 2e-4)];
         for (pa, seed) in [(PA.to_vec(), 700), (CPA.to_vec(), 800)] {
             let ins = kins_w(16, 2, 128, DP.to_vec(), pa, seed);
-            let rf = rk0(&gw, &[], &ins);
+            let (rf, mut fm0) = (rk0(&gw, &[], &ins), None);
             let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
-            for (vt, cs) in [(32, 2), (16, 3), (8, 5)] {
-                for (base, fm, tol) in [(&gdev, 1, 1e-5), (&bdev, 0, 2e-4), (&bdev, 1, 2e-4)] {
+            for (vt, sw) in [(32, 2), (16, 3), (8, 5)] {
+                for (i, (base, fm, tol)) in cf.into_iter().enumerate() {
                     let mut d = base.clone();
-                    for (k, v) in [("v_tile", vt), ("cow_slots", cs), ("fast_math", fm)] {
+                    for (k, v) in [("v_tile", vt), ("cow_slots", sw), ("fast_math", fm)] {
                         d.knobs.parse(&format!("cuda_tree_kda:{k}={v}")).unwrap();
                     }
                     let p = lower(&gw, 0, &sz[..2], &d).unwrap();
-                    let out = open(p, &s).unwrap().run(&vs).unwrap();
+                    let (ord, out) = (p.order(), open(p, &s).unwrap().run(&vs).unwrap());
+                    let (raw, ok_fm) = (out[0].bytes(), ord == Pc && out[0].dtype() == F32);
                     assert!(oqt(&out[0], &rf, 4096, tol));
+                    assert!(i != 1 || (ok_fm && fm0.get_or_insert(raw.to_vec()) == raw));
                 }
             }
         }
         let cvs: Vec<_> = ci.iter().map(Tensor::view).collect();
         for k in ["cuda_tree_conv:fast_math=0", "cuda_tree_conv:fast_math=1"] {
-            let mut d = bdev.clone();
+            let mut d = b.clone();
             d.knobs.parse(k).unwrap();
             let mut r = open(lower(&gc, 0, &sz[..2], &d).unwrap(), &s).unwrap();
             r.load(0, ws[0].view()).unwrap();
             assert!(oqt(&r.run(&cvs).unwrap()[0], &cr, 512, 1e-3));
         }
-        let [ko1, ko2] = rp(&s, &bdev, &gk, ck, &[], [&ki, &knx]);
-        let [co1, co2] = rp(&s, &bdev, &gc, cc, &ws, [&ci, &cnx]);
+        let [ko1, ko2] = rp(&s, &b, &gk, ck, &[], [&ki, &knx]);
+        let [co1, co2] = rp(&s, &b, &gc, cc, &ws, [&ci, &cnx]);
         assert!(oqt(&ko1, &kr, 1024, 2e-4) && oqt(&ko2, &kr2, 64, 2e-4));
         assert!(oqt(&co1, &cr, 512, 1e-3) && oqt(&co2, &cr2, 32, 1e-3));
     }

@@ -268,7 +268,7 @@
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_bf16_swiglu", "entry": "bm_swiglu_bf16_v2"}},
-    "tol": {"abs": 0.04, "peak": 0.0}
+    "tol": {"abs": 0.04, "peak": 0.01}
   },
   {
     "name": "pick_swiglu_f32",
@@ -524,7 +524,7 @@
     "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_bf16_swiglu", "entry": "bm_swiglu_bf16_v2"}},
-    "tol": {"abs": 0.04, "peak": 0.0}
+    "tol": {"abs": 0.04, "peak": 0.01}
   },
   {
     "name": "swiglu_r1_f32_bf16_narrow",

@@ -26,6 +26,8 @@ static __device__ __forceinline__ void gi_norm_rope_group(
         if ((tid & 31u) == 0u) s_sum[tid >> 5u] = local_sq;
         prim::block_sync();
         inv = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / float(dim) + eps);
+    } else {
+        prim::block_sync();
     }
     for (u32 d = tid; d < start; d += 128u) {
         float base_v = (dim <= 128u) ? s_pool[d] : gi_load_f(grp, dst + d, g_bf16);
