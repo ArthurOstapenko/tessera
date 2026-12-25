@@ -629,6 +629,9 @@ impl Kept {
         if self.laned.is_none() {
             let adopted = hit.and_then(|(run, found)| {
                 let skip = found.saturating_sub(drop);
+                if skip == 0 {
+                    return None;
+                }
                 let run = self.pool.adopt(run, skip, worst).ok()?;
                 Some((run, skip))
             });

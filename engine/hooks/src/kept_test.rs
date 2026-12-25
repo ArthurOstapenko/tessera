@@ -198,6 +198,15 @@ fn mtp_shifted_adopt() {
     assert_eq!((m.skip, m.restored), (0, None));
 }
 
+/// A one-token match under shifted MTP starts at row zero.
+#[test]
+fn mtp_shifted_one_token() {
+    let mut k = Kept::new(2, 32);
+    let (slot, _) = k.admit(&[1, 2, 3], 32).unwrap();
+    k.finish(slot, vec![1, 2, 3]);
+    assert_eq!(k.admit_any(&[1, 9, 9], 32, (false, 1)).unwrap().skip, 0);
+}
+
 /// Host landmarks one slot keeps after `turns` growing agent turns.
 fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
     use crate::SnapTrack;
