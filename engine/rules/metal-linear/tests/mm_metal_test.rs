@@ -203,25 +203,33 @@ fn mm_metal_matches() {
                 [want, "bm_reduce"]
             );
         }
-        for (fname, epi, m, n, k, want_tmm) in [
-            ("mxfp8", 0u8, 2048, 512, 1024, "tmm_bf16_64x64"),
-            ("mxfp4", 0, 2048, 512, 1024, "tmm_bf16_64x64"),
-            ("fp8", 0, 2048, 512, 1024, "tmm_bf16_64x64"),
-            ("q8_0", 0, 2065, 577, 2048, "tmm_bf16_64x64"),
-            ("mxfp8", 0, 2065, 64, 1024, "tmm_bf16_32x64"),
-            ("q8_0", 8, 2065, 577, 256, "tmm_bf16_64x64"),
-            ("q8_0", 9, 2065, 257, 1024, "tmm_bf16_64x64"),
+        for (fname, epi, m, n, k, want_cast, want_tmm) in [
+            ("mxfp8", 0u8, 2048, 512, 1024, false, "tmm_f32x_64x128"),
+            ("mxfp4", 0, 2048, 512, 1024, false, "tmm_f32x_64x128"),
+            ("fp8", 0, 2048, 512, 1024, false, "tmm_f32x_64x128"),
+            ("q8_0", 0, 2065, 577, 2048, false, "tmm_f32x_64x128"),
+            ("mxfp8", 0, 2065, 64, 1024, false, "tmm_f32x_32x64"),
+            ("q8_0", 8, 2065, 577, 256, true, "tmm_bf16_32x64"),
+            ("q8_0", 9, 2065, 257, 1024, false, "tmm_f32x_64x128"),
+            ("q8_0", 8, 2048, 2048, 256, true, "tmm_bf16_32x64"),
+            ("mxfp8", 0, 2048, 2048, 1024, true, "tmm_bf16_64x64"),
+            ("bf16", 6, 129, 133, 136, false, "tmm_f32x_32x64"),
+            ("bf16", 7, 129, 133, 136, false, "tmm_f32x_32x64"),
+            ("bf16", 4, 513, 515, 640, false, "tmm_f32x_64x64"),
+            ("bf16", 0, 3073, 1025, 1536, true, "tmm_bf16_64x128"),
+            ("bf16", 4, 3073, 1025, 1536, true, "tmm_bf16_64x128"),
         ] {
             let g = vocab(m as u64, k as u64, n as u64, epi);
             let mut xs = vec![fill(vec![m, k], &mut draws)];
-            if epi == 8 {
+            if matches!(epi, 4 | 8) {
                 xs.push(fill(vec![m, n], &mut draws));
             }
             let ws = [fill(vec![n, k], &mut draws)];
-            let base = if epi == 0 {
+            let d_base = Device::guess(&settings).pinned(pins(fname));
+            let base = if epi == 0 && fname != "bf16" {
                 check(&g, m, pins(fname), &ws, &xs)
             } else {
-                let d = Device::guess(&settings).pinned(pins(fname));
+                let d = d_base.clone().without("tensor_mm_metal");
                 run_floats(
                     lower(&g, 0, &[(Rows, m as u64)], &d).unwrap(),
                     &settings,
@@ -229,10 +237,61 @@ fn mm_metal_matches() {
                     &xs,
                 )
             };
-            let deq = format!("mm_dequant_{}_bf16", fname.trim_end_matches("_0"));
+            let mut want: Vec<String> = want_cast
+                .then(|| "tmm_cast_bf16".into())
+                .into_iter()
+                .collect();
+            if fname != "bf16" {
+                want.push(format!("mm_dequant_{}_bf16", fname.trim_end_matches("_0")));
+            }
+            want.push(want_tmm.into());
+            let d_tx = d_base
+                .with_compute(Compute::Bf16)
+                .favoring("tensor_mm_metal");
+            let p_tx = lower(&g, 0, &[(Rows, m as u64)], &d_tx).unwrap();
             assert_eq!(
-                check_tx(&g, m, fname, &ws, &xs, &base),
-                ["tmm_cast_bf16".into(), deq, want_tmm.into()]
+                entries(&p_tx),
+                want.iter().map(String::as_str).collect::<Vec<_>>()
+            );
+            let gf = run_floats(p_tx, &settings, &ws, &xs);
+            assert!(
+                gf.floats().unwrap().iter().all(|v| v.is_finite())
+                    && max_abs_diff(gf.floats().unwrap(), base.floats().unwrap()) < 0.15
+            );
+        }
+        // Batch invariance (m=64 vs m=129) on f32x and cast+bf16.
+        let tmm_dev = Device::guess(&settings)
+            .pinned(pins("bf16"))
+            .with_compute(Compute::Bf16)
+            .favoring("tensor_mm_metal");
+        let ws = [fill(vec![133, 136], &mut draws)];
+        for epi in [9u8, 8] {
+            let g = vocab(256, 136, 133, epi);
+            let mut x2 = vec![fill(vec![129, 136], &mut draws)];
+            if epi == 8 {
+                x2.push(fill(vec![129, 133], &mut draws));
+            }
+            let x1: Vec<_> = x2
+                .iter()
+                .map(|t| {
+                    Tensor::f32(
+                        vec![64, t.shape[1]],
+                        t.floats().unwrap()[..64 * t.shape[1]].to_vec(),
+                    )
+                })
+                .collect();
+            let run_m = |m, xs: &[Tensor]| {
+                run_floats(
+                    lower(&g, 0, &[(Rows, m)], &tmm_dev).unwrap(),
+                    &settings,
+                    &ws,
+                    xs,
+                )
+            };
+            let (y1, y2) = (run_m(64, &x1), run_m(129, &x2));
+            assert_eq!(
+                max_abs_diff(&y2.floats().unwrap()[..64 * 133], y1.floats().unwrap()),
+                0.0
             );
         }
     }
@@ -370,7 +429,7 @@ fn small_tile_select() {
         if m == 2048 {
             assert_eq!(
                 entries(&p),
-                ["tmm_cast_bf16", "mm_dequant_mxfp8_bf16", "tmm_bf16_64x128"]
+                ["tmm_cast_bf16", "mm_dequant_mxfp8_bf16", "tmm_bf16_64x64"]
             );
         }
     }
@@ -394,64 +453,98 @@ fn small_tile_select() {
     }
 }
 
+fn g17d_plat(base: &Platform) -> Platform {
+    Platform {
+        arch: "applegpu_g17d".into(),
+        name: "Apple M5 Ultra".into(),
+        units: 80,
+        bandwidth: 1228e9,
+        ..base.clone()
+    }
+}
+
 #[test]
 fn tmm_shared_cast_tiles() {
     let mut tx_p = m5_max();
     tx_p.limits.msl_bfloat = true;
     let dev = on_metal(&tx_p, "bf16", true);
-    // Sibling BF16 projections sharing `x` reuse one `tmm_cast_bf16` step.
-    let model = Model::new(vec![
-        Dim::bounded(Rows, 2048),
-        Dim::fixed(Hidden, 3072),
-        Dim::fixed(Vocab, 1536),
-    ]);
-    let port = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let x = model.entry(EntryKind::Step, [port])[0].clone();
-    let w = |n: &str| {
-        let mut path = vec![PathSeg::Field(n.into())];
-        Linear::declare(&model, &mut path, &[Hidden.into(), Vocab.into()])
-    };
-    let out = x.matmul(&w("w0")).add(&x.matmul(&w("w1")));
-    let g = model.finish([(Role::Logits, &out)]);
-    let plan = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
-    let casts: Vec<_> = plan
-        .steps
-        .iter()
-        .filter(|s| s.kernel.source().entry() == "tmm_cast_bf16")
-        .collect();
-    assert_eq!(
-        (casts.len(), casts[0].kernel.load(0).unwrap().threads),
-        (1, 256 * 128)
-    );
-    let tmms: Vec<_> = plan
-        .steps
-        .iter()
-        .filter(|s| s.rule == "tensor_mm_metal" && s.kernel.source().entry() != "tmm_cast_bf16")
-        .collect();
-    assert_eq!(tmms.len(), 2);
-    assert!(
-        tmms.iter()
-            .all(|s| s.reads[0] == casts[0].write && s.kernel.source().entry() == "tmm_bf16_64x64")
-    );
-    // Tile selection covers 64x128, 64x64, and 32x64 tiers.
-    for (m, n, k, favor, want) in [
-        (2048u64, 1536u64, 64u64, false, "tmm_bf16_64x128"),
-        (1024, 1024, 256, false, "tmm_bf16_64x64"),
-        (2048, 768, 256, true, "tmm_bf16_64x64"),
-        (512, 1536, 256, true, "tmm_bf16_64x64"),
-        (512, 256, 256, true, "tmm_bf16_32x64"),
-    ] {
-        let d = if favor {
-            dev.clone().favoring("tensor_mm_metal")
-        } else {
-            dev.clone()
+    let shared_g = |max_r, k, n0, n1| {
+        let sm = tessera_graph::DimName::named("Small");
+        let dims = vec![
+            Dim::bounded(Rows, max_r),
+            Dim::fixed(Hidden, k),
+            Dim::fixed(Vocab, n0),
+            Dim::fixed(sm, n1),
+        ];
+        let m = Model::new(dims);
+        let p = Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
         };
+        let x = m.entry(EntryKind::Step, [p])[0].clone();
+        let mm = |s: &str, d: tessera_graph::DimName| {
+            x.matmul(&Linear::declare(
+                &m,
+                &mut vec![PathSeg::Field(s.into())],
+                &[Hidden.into(), d.into()],
+            ))
+        };
+        let (y0, y1) = if n1 != n0 {
+            (
+                mm("w0", Vocab).add(&mm("w1", Vocab)),
+                mm("w2", sm).add(&mm("w3", sm)),
+            )
+        } else {
+            (mm("w0", Vocab), mm("w1", Vocab))
+        };
+        m.finish([(Role::Logits, &y0), (Role::Tokens, &y1)])
+    };
+    // Sibling BF16 projections sharing `x` reuse one `tmm_cast_bf16` step.
+    let plan = lower(&shared_g(2048, 3072, 1536, 1536), 0, &[(Rows, 512)], &dev).unwrap();
+    let c0 = plan.steps[0].write;
+    assert_eq!(
+        (entries(&plan), grid(&plan.steps[0])),
+        (
+            vec!["tmm_cast_bf16", "tmm_bf16_32x64", "tmm_bf16_32x64"],
+            (384, 1, 128)
+        )
+    );
+    assert_eq!((plan.steps[1].reads[0], plan.steps[2].reads[0]), (c0, c0));
+    // Narrow N=32 sibling shares the cast.
+    let np = lower(
+        &shared_g(8192, 2048, 2048, 32),
+        0,
+        &[(Rows, 8192)],
+        &on_metal(&g17d_plat(&tx_p), "bf16", true),
+    )
+    .unwrap();
+    let ne = entries(&np);
+    assert!(
+        ne.iter().filter(|&&e| e == "tmm_cast_bf16").count() == 1
+            && !rules(&np).contains(&"tiled_metal"),
+        "{ne:?}"
+    );
+    // Tile selection covers 64x128, 64x64, and 32x64.
+    let fav_dev = dev.clone().favoring("tensor_mm_metal");
+    for (m, n, k, fav, want) in [
+        (
+            8192u64,
+            2048u64,
+            4096u64,
+            false,
+            &["tmm_cast_bf16", "tmm_bf16_64x128"][..],
+        ),
+        (2048, 2048, 256, false, &["tmm_cast_bf16", "tmm_bf16_64x64"]),
+        (2048, 1536, 64, false, &["tmm_f32x_64x128"]),
+        (512, 2048, 2048, false, &["tmm_cast_bf16", "tmm_bf16_32x64"]),
+        (2048, 256, 2048, false, &["tmm_f32x_64x128"]),
+        (512, 512, 2048, true, &["tmm_f32x_64x64"]),
+        (512, 256, 256, true, &["tmm_f32x_32x64"]),
+    ] {
         assert_eq!(
-            lower_v(&d, 0, m, n, k).steps[1].kernel.source().entry(),
-            want
+            entries(&lower_v(if fav { &fav_dev } else { &dev }, 0, m, n, k)),
+            want,
+            "{m}x{n}x{k}"
         );
     }
 }
@@ -460,13 +553,7 @@ fn tmm_shared_cast_tiles() {
 fn tx_g17d_split_schedule() {
     let mut non_g17d = m5_max();
     non_g17d.limits.msl_bfloat = true;
-    let g17d = Platform {
-        arch: "applegpu_g17d".into(),
-        name: "Apple M5 Ultra".into(),
-        units: 80,
-        bandwidth: 1228e9,
-        ..non_g17d.clone()
-    };
+    let g17d = g17d_plat(&non_g17d);
     let ls = |plat: &Platform, m: u64, n: u64, k: u64, specs: &[&str]| {
         let p = lower_v(&tuned(&on_metal(plat, "mxfp8", true), specs), 0, m, n, k);
         let (a, d, th) = grid(&p.steps[0]);
@@ -528,7 +615,7 @@ fn tx_g17d_split_schedule() {
         (16, 5632, 1536, "mm_tx16_q8_0", 176, 1, 1),
         (16, 2048, 2048, "mm_tx16_q8_0", 64, 4, 2),
         (48, 7680, 5632, "mm_tx32_q8_0", 240, 1, 1),
-        (8192, 128, 8192, "mm_tx64_q8_0", 128, 1, 1),
+        (64, 4096, 2048, "mm_tx64_q8_0", 32, 4, 2),
     ] {
         let p = lower_v(&q8, 0, m, n, k);
         let (ga, gd, _) = grid(&p.steps[0]);
@@ -537,14 +624,16 @@ fn tx_g17d_split_schedule() {
             (e, a, d, s)
         );
     }
-    let cases = [
-        (0u8, 8192, 8192, 2048, "tmm_bf16_64x128"),
-        (0, 4096, 256, 8192, "tmm_bf16_64x64"),
-        (0, 8192, 256, 8192, "tmm_bf16_64x64"),
-        (0, 8192, 256, 2048, "tmm_bf16_64x64"),
-        (8, 8192, 8192, 256, "tmm_bf16_64x128"),
-        (9, 2048, 256, 8192, "tmm_bf16_64x64"),
-        (9, 8192, 256, 8192, "tmm_bf16_64x64"),
+    let cases: &[(u8, u64, u64, u64, bool, &str)] = &[
+        (0, 8192, 8192, 2048, true, "tmm_bf16_64x64"),
+        (0, 8192, 2048, 4096, true, "tmm_bf16_64x128"),
+        (0, 4096, 256, 8192, false, "tmm_f32x_64x128"),
+        (0, 8192, 256, 8192, false, "tmm_f32x_64x128"),
+        (0, 8192, 256, 2048, false, "tmm_f32x_64x128"),
+        (8, 8192, 8192, 256, true, "tmm_bf16_32x64"),
+        (8, 8192, 2048, 512, true, "tmm_bf16_32x64"),
+        (9, 2048, 256, 8192, false, "tmm_f32x_64x128"),
+        (9, 8192, 256, 8192, false, "tmm_f32x_64x128"),
     ];
     for plat in [&g17d, &non_g17d] {
         for (form, deq) in [
@@ -552,11 +641,13 @@ fn tx_g17d_split_schedule() {
             ("mxfp8", "mm_dequant_mxfp8_bf16"),
         ] {
             let dev = on_metal(plat, form, true);
-            for (epi, m, n, k, want) in cases {
-                assert_eq!(
-                    entries(&lower_v(&dev, epi, m, n, k)),
-                    ["tmm_cast_bf16", deq, want]
-                );
+            for &(epi, m, n, k, cast, want) in cases {
+                let expected: Vec<&str> = if cast {
+                    vec!["tmm_cast_bf16", deq, want]
+                } else {
+                    vec![deq, want]
+                };
+                assert_eq!(entries(&lower_v(&dev, epi, m, n, k)), expected);
             }
             for m in [1, 4, 8] {
                 let rs = rules(&lower_v(&dev, 8, m, 8192, 256));
