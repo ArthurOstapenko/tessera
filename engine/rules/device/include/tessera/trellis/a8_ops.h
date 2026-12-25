@@ -676,6 +676,12 @@ TESSERA_FN int quant_i8_block(
         local_sum += pack_i8x4(fv.x, fv.y, fv.z, fv.w, scale, packed);
         out4[j] = packed;
     }
+    // Leftover values past whole quads go one by one.
+    for (u32 j = (len4 << 2u) + tid; j < len; j += nt) {
+        int q = clamp127(smem[j] * scale);
+        a_out[j] = static_cast<signed char>(q);
+        local_sum += q;
+    }
     return local_sum;
 }
 
