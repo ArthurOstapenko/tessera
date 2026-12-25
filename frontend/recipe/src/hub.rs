@@ -192,9 +192,12 @@ fn get_from(url: &str, token: Option<&str>, from: u64) -> Result<ureq::Response,
     get_range(url, token, range.as_deref())
 }
 
-/// Shared HTTP client reusing TLS roots and keep-alive pools.
-static AGENT: LazyLock<ureq::Agent> =
-    LazyLock::new(|| tessera_http::client::builder().timeout_read(STALL).build());
+/// Shared HTTP client. Same-host redirects keep the token.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let same = ureq::RedirectAuthHeaders::SameHost;
+    let agent = tessera_http::client::builder().redirect_auth_headers(same);
+    agent.timeout_read(STALL).build()
+});
 
 /// `url`, or a `range` of its bytes, timing out stalls.
 pub(crate) fn get_range(
