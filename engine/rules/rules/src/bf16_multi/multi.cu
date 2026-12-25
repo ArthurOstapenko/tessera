@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "act.cuh"
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
@@ -60,29 +61,38 @@ TESSERA_FN float bm_warp_sum(float v) {
 #endif
 }
 
+TESSERA_FN float bm_dot4_f(float acc, float w0, float w1, float w2, float w3, float4 xv) {
+    float s0 = fmaf(w0, xv.x, fmaf(w1, xv.y, acc));
+    return fmaf(w2, xv.z, fmaf(w3, xv.w, s0));
+}
+
 TESSERA_FN float bm_dot4(float acc, u32 h0, u32 h1, float4 xv) {
-    return fmaf(__uint_as_float(h0 << 16u), xv.x,
-                fmaf(__uint_as_float(h0 & 0xFFFF0000u), xv.y,
-                     fmaf(__uint_as_float(h1 << 16u), xv.z,
-                          fmaf(__uint_as_float(h1 & 0xFFFF0000u), xv.w, acc))));
+    return bm_dot4_f(acc, __uint_as_float(h0 << 16u), __uint_as_float(h0 & 0xFFFF0000u),
+                     __uint_as_float(h1 << 16u), __uint_as_float(h1 & 0xFFFF0000u), xv);
 }
 
 template <bool X_BF16>
-TESSERA_FN float4 bm_load_x4(const void* xp, u64 off) {
+TESSERA_FN void bm_load_x8(const void* xp, u64 off, float4& x0, float4& x1) {
     if constexpr (X_BF16) {
 #if defined(TESSERA_CUDA)
-        uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const u16*>(xp) + off));
+        uint4 u = __ldg(reinterpret_cast<const uint4*>(static_cast<const u16*>(xp) + off));
 #else
-        uint2 u = *reinterpret_cast<const uint2*>(static_cast<const u16*>(xp) + off);
+        uint4 u = *reinterpret_cast<const uint4*>(static_cast<const u16*>(xp) + off);
 #endif
-        return make_float4(
+        x0 = make_float4(
             __uint_as_float(u.x << 16u), __uint_as_float(u.x & 0xFFFF0000u),
             __uint_as_float(u.y << 16u), __uint_as_float(u.y & 0xFFFF0000u));
+        x1 = make_float4(
+            __uint_as_float(u.z << 16u), __uint_as_float(u.z & 0xFFFF0000u),
+            __uint_as_float(u.w << 16u), __uint_as_float(u.w & 0xFFFF0000u));
     } else {
+        const float* p = static_cast<const float*>(xp) + off;
 #if defined(TESSERA_CUDA)
-        return __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(xp) + off));
+        x0 = __ldg(reinterpret_cast<const float4*>(p));
+        x1 = __ldg(reinterpret_cast<const float4*>(p + 4u));
 #else
-        return *reinterpret_cast<const float4*>(static_cast<const float*>(xp) + off);
+        x0 = *reinterpret_cast<const float4*>(p);
+        x1 = *reinterpret_cast<const float4*>(p + 4u);
 #endif
     }
 }
@@ -90,33 +100,26 @@ TESSERA_FN float4 bm_load_x4(const void* xp, u64 off) {
 template <bool X_BF16>
 TESSERA_FN float bm_dot8_step(float acc, const void* xp, const u16* wr, u32 i) {
     uint4 h = bm_ld_nc4(wr + i);
-    acc = bm_dot4(acc, h.x, h.y, bm_load_x4<X_BF16>(xp, i));
-    return bm_dot4(acc, h.z, h.w, bm_load_x4<X_BF16>(xp, i + 4u));
+    float4 x0, x1;
+    bm_load_x8<X_BF16>(xp, i, x0, x1);
+    acc = bm_dot4(acc, h.x, h.y, x0);
+    return bm_dot4(acc, h.z, h.w, x1);
 }
 
 template <bool X_BF16>
-TESSERA_FN float bm_dot8_pair(float acc, const void* xp, const u16* wr, u32 i0, u32 i1) {
+TESSERA_FN void bm_dot8_pair_split(
+    float& acc0, float& acc1, const void* xp, const u16* wr, u32 i0, u32 i1) {
     uint4 h0 = bm_ld_nc4(wr + i0);
     uint4 h1 = bm_ld_nc4(wr + i1);
-    acc = bm_dot4(acc, h0.x, h0.y, bm_load_x4<X_BF16>(xp, i0));
-    acc = bm_dot4(acc, h0.z, h0.w, bm_load_x4<X_BF16>(xp, i0 + 4u));
-    acc = bm_dot4(acc, h1.x, h1.y, bm_load_x4<X_BF16>(xp, i1));
-    return bm_dot4(acc, h1.z, h1.w, bm_load_x4<X_BF16>(xp, i1 + 4u));
+    float4 x0, x1;
+    bm_load_x8<X_BF16>(xp, i0, x0, x1);
+    acc0 = bm_dot4(acc0, h0.x, h0.y, x0);
+    acc0 = bm_dot4(acc0, h0.z, h0.w, x1);
+    bm_load_x8<X_BF16>(xp, i1, x0, x1);
+    acc1 = bm_dot4(acc1, h1.x, h1.y, x0);
+    acc1 = bm_dot4(acc1, h1.z, h1.w, x1);
 }
 
-TESSERA_FN float bm_act(float s, u32 mode, float a, float b) {
-    u32 op = mode & 3u;
-    if (op == 0u) return s;
-    if ((mode & 4u) != 0u) s = prim::round_bf16(s);
-    float x = s * a;
-    if ((mode & 8u) != 0u) x = prim::round_bf16(x);
-    if (op == 1u) return x / (1.0f + expf(-x));
-    if (op == 2u) {
-        if ((mode & 16u) != 0u) return b * prim::round_bf16(1.0f / (1.0f + expf(-x)));
-        return b / (1.0f + expf(-x));
-    }
-    return s;
-}
 
 TESSERA_FN void bm_store(void* yp, u64 idx, float v, bool y_bf16) {
     if (y_bf16) {
@@ -130,8 +133,7 @@ TESSERA_FN void bm_store(void* yp, u64 idx, float v, bool y_bf16) {
     }
 }
 
-struct BmSlot {
-    const u16* w;
+struct BmOut {
     void* y;
     u32 local;
     u32 n;
@@ -141,160 +143,10 @@ struct BmSlot {
     bool y_bf16;
 };
 
-template <bool X_BF16>
-TESSERA_FN void bm_accum_rows(float (&acc)[BM_ROWS], const void* xp, uint4 h, u32 i, u32 k) {
-#pragma unroll
-    for (u32 r = 0u; r < BM_ROWS; r++) {
-        u64 xoff = u64(r) * u64(k) + i;
-        acc[r] = bm_dot4(acc[r], h.x, h.y, bm_load_x4<X_BF16>(xp, xoff));
-        acc[r] = bm_dot4(acc[r], h.z, h.w, bm_load_x4<X_BF16>(xp, xoff + 4u));
-    }
-}
-
-template <bool X_BF16>
-TESSERA_FN void bm_run_wide(const void* xp, BmSlot s, u32 k) {
-    u32 lane = threadIdx.x & 31u;
-    const u16* wr = s.w + u64(s.local) * u64(k);
-    if constexpr (BM_ROWS == 1u) {
-        float acc = 0.0f;
-        u32 i = lane << 3u;
-        for (; i + 256u < k; i += 512u) {
-            acc = bm_dot8_pair<X_BF16>(acc, xp, wr, i, i + 256u);
-        }
-        if (i < k) {
-            acc = bm_dot8_step<X_BF16>(acc, xp, wr, i);
-        }
-        float v = bm_warp_sum(acc);
-        if (lane == 0u) {
-            bm_store(s.y, s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
-        }
-    } else {
-        float acc[BM_ROWS];
-#pragma unroll
-        for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
-        u32 i = lane << 3u;
-#if BM_UNROLL2
-        for (; i + 256u < k; i += 512u) {
-            uint4 h0 = bm_ld_nc4(wr + i);
-            uint4 h1 = bm_ld_nc4(wr + i + 256u);
-            bm_accum_rows<X_BF16>(acc, xp, h0, i, k);
-            bm_accum_rows<X_BF16>(acc, xp, h1, i + 256u, k);
-        }
-#endif
-        for (; i < k; i += 256u) {
-            bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
-        }
-#pragma unroll
-        for (u32 r = 0u; r < BM_ROWS; r++) {
-            float v = bm_warp_sum(acc[r]);
-            if (lane == 0u) {
-                bm_store(s.y, u64(r) * u64(s.n) + s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
-            }
-        }
-    }
-}
-
-TESSERA_FN void bm_stage_warps(float* part, u32 warp, u32 lane, const float (&acc)[BM_ROWS]) {
-#pragma unroll
-    for (u32 r = 0u; r < BM_ROWS; r++) {
-        float ws = bm_warp_sum(acc[r]);
-        if (lane == 0u) part[warp * BM_ROWS + r] = ws;
-    }
-}
-
-TESSERA_FN void bm_reduce_store(const float* part, u32 r, BmSlot s) {
-    float v = 0.0f;
-#pragma unroll
-    for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi * BM_ROWS + r];
-    bm_store(s.y, u64(r) * u64(s.n) + s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
-}
-
-template <bool X_BF16>
-TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
-    __shared__ float part[BM_NARROW_WARPS * BM_ROWS];
-    u32 tid = threadIdx.x;
-    const u16* wr = s.w + u64(s.local) * u64(k);
-    if constexpr (BM_ROWS == 1u) {
-        float s0 = 0.0f, s1 = 0.0f;
-        u32 i = tid << 3u;
-        for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u) {
-            uint4 h0 = bm_ld_nc4(wr + i);
-            uint4 h1 = bm_ld_nc4(wr + i + BM_NARROW_STEP);
-            s0 = bm_dot4(s0, h0.x, h0.y, bm_load_x4<X_BF16>(xp, i));
-            s0 = bm_dot4(s0, h0.z, h0.w, bm_load_x4<X_BF16>(xp, i + 4u));
-            s1 = bm_dot4(s1, h1.x, h1.y, bm_load_x4<X_BF16>(xp, i + BM_NARROW_STEP));
-            s1 = bm_dot4(s1, h1.z, h1.w, bm_load_x4<X_BF16>(xp, i + BM_NARROW_STEP + 4u));
-        }
-        if (i < k) {
-            s0 = bm_dot8_step<X_BF16>(s0, xp, wr, i);
-        }
-        float ws = bm_warp_sum(s0 + s1);
-        if ((tid & 31u) == 0u) part[tid >> 5u] = ws;
-        prim::block_sync();
-        if (tid == 0u) {
-            float v = 0.0f;
-#pragma unroll
-            for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi];
-            bm_store(s.y, s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
-        }
-    } else {
-        float acc[BM_ROWS];
-#pragma unroll
-        for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
-        u32 i = tid << 3u;
-#if BM_UNROLL2
-        for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u) {
-            uint4 h0 = bm_ld_nc4(wr + i);
-            uint4 h1 = bm_ld_nc4(wr + i + BM_NARROW_STEP);
-            bm_accum_rows<X_BF16>(acc, xp, h0, i, k);
-            bm_accum_rows<X_BF16>(acc, xp, h1, i + BM_NARROW_STEP, k);
-        }
-#endif
-        for (; i < k; i += BM_NARROW_STEP) {
-            bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
-        }
-        bm_stage_warps(part, tid >> 5u, tid & 31u, acc);
-        prim::block_sync();
-        if (tid < BM_ROWS) bm_reduce_store(part, tid, s);
-    }
-}
-
-#if BM_NARROW_COLS == 2
-template <bool X_BF16>
-TESSERA_FN void bm_run_narrow2(const void* xp, BmSlot s0, BmSlot s1, bool has1, u32 k) {
-    __shared__ float part[2u * BM_NARROW_WARPS * BM_ROWS];
-    u32 tid = threadIdx.x;
-    const u16* wr0 = s0.w + u64(s0.local) * u64(k);
-    const u16* wr1 = has1 ? (s1.w + u64(s1.local) * u64(k)) : wr0;
-    float acc0[BM_ROWS], acc1[BM_ROWS];
-#pragma unroll
-    for (u32 r = 0u; r < BM_ROWS; r++) {
-        acc0[r] = 0.0f;
-        acc1[r] = 0.0f;
-    }
-    for (u32 i = tid << 3u; i < k; i += BM_NARROW_STEP) {
-        uint4 h0 = bm_ld_nc4(wr0 + i);
-        uint4 h1 = has1 ? bm_ld_nc4(wr1 + i) : make_uint4(0u, 0u, 0u, 0u);
-#pragma unroll
-        for (u32 r = 0u; r < BM_ROWS; r++) {
-            u64 xoff = u64(r) * u64(k) + i;
-            float4 x0 = bm_load_x4<X_BF16>(xp, xoff);
-            float4 x1 = bm_load_x4<X_BF16>(xp, xoff + 4u);
-            acc0[r] = bm_dot4(acc0[r], h0.x, h0.y, x0);
-            acc0[r] = bm_dot4(acc0[r], h0.z, h0.w, x1);
-            acc1[r] = bm_dot4(acc1[r], h1.x, h1.y, x0);
-            acc1[r] = bm_dot4(acc1[r], h1.z, h1.w, x1);
-        }
-    }
-    u32 warp = tid >> 5u, lane = tid & 31u;
-    float* part1 = part + BM_NARROW_WARPS * BM_ROWS;
-    bm_stage_warps(part, warp, lane, acc0);
-    if (has1) bm_stage_warps(part1, warp, lane, acc1);
-    prim::block_sync();
-    if (tid < BM_ROWS) bm_reduce_store(part, tid, s0);
-    else if (has1 && tid < 2u * BM_ROWS) bm_reduce_store(part1, tid - BM_ROWS, s1);
-}
-#endif
+struct BmSlot {
+    const u16* w;
+    BmOut out;
+};
 
 #define BM_SLOTS_PARMS                                                                             \
     const u16* w0, const u16* w1, const u16* w2, const u16* w3, const u16* w4, const u16* w5,     \
@@ -307,60 +159,286 @@ TESSERA_FN void bm_run_narrow2(const void* xp, BmSlot s0, BmSlot s1, bool has1, 
     w0, w1, w2, w3, w4, w5, y0, y1, y2, y3, y4, y5, n0, n1, n2, n3, n4, n5, k, m0, a0, b0, m1,    \
         a1, b1, m2, a2, b2, m3, a3, b3, m4, a4, b4, m5, a5, b5, y_mask
 
+TESSERA_FN const u16* bm_pick_w(
+    u32 row, u32 k, const u16* w0, const u16* w1, const u16* w2, const u16* w3, const u16* w4,
+    const u16* w5, u32 n0, u32 n1, u32 n2, u32 n3, u32 n4, u32 n5) {
+    if (row < n0) return w0 + u64(row) * u64(k);
+    if ((row -= n0) < n1) return w1 + u64(row) * u64(k);
+    if ((row -= n1) < n2) return w2 + u64(row) * u64(k);
+    if ((row -= n2) < n3) return w3 + u64(row) * u64(k);
+    if ((row -= n3) < n4) return w4 + u64(row) * u64(k);
+    if ((row -= n4) < n5) return w5 + u64(row) * u64(k);
+    return nullptr;
+}
+
+TESSERA_FN BmOut bm_pick_out(u32 row, BM_SLOTS_PARMS) {
+    (void)w0; (void)w1; (void)w2; (void)w3; (void)w4; (void)w5; (void)k;
+    if (row < n0) return {y0, row, n0, m0, a0, b0, (y_mask & 1u) != 0u};
+    if ((row -= n0) < n1) return {y1, row, n1, m1, a1, b1, (y_mask & 2u) != 0u};
+    if ((row -= n1) < n2) return {y2, row, n2, m2, a2, b2, (y_mask & 4u) != 0u};
+    if ((row -= n2) < n3) return {y3, row, n3, m3, a3, b3, (y_mask & 8u) != 0u};
+    if ((row -= n3) < n4) return {y4, row, n4, m4, a4, b4, (y_mask & 16u) != 0u};
+    row -= n4;
+    return {y5, row, n5, m5, a5, b5, (y_mask & 32u) != 0u};
+}
+
 TESSERA_FN bool bm_pick_slot(u32 row, BmSlot& s, BM_SLOTS_PARMS) {
     (void)k;
-    if (row < n0) {
-        s = {w0, y0, row, n0, m0, a0, b0, (y_mask & 1u) != 0u};
-    } else if ((row -= n0) < n1) {
-        s = {w1, y1, row, n1, m1, a1, b1, (y_mask & 2u) != 0u};
-    } else if ((row -= n1) < n2) {
-        s = {w2, y2, row, n2, m2, a2, b2, (y_mask & 4u) != 0u};
-    } else if ((row -= n2) < n3) {
-        s = {w3, y3, row, n3, m3, a3, b3, (y_mask & 8u) != 0u};
-    } else if ((row -= n3) < n4) {
-        s = {w4, y4, row, n4, m4, a4, b4, (y_mask & 16u) != 0u};
-    } else if ((row -= n4) < n5) {
-        s = {w5, y5, row, n5, m5, a5, b5, (y_mask & 32u) != 0u};
-    } else {
-        return false;
-    }
+    if (row < n0) s = {w0, {y0, row, n0, m0, a0, b0, (y_mask & 1u) != 0u}};
+    else if ((row -= n0) < n1) s = {w1, {y1, row, n1, m1, a1, b1, (y_mask & 2u) != 0u}};
+    else if ((row -= n1) < n2) s = {w2, {y2, row, n2, m2, a2, b2, (y_mask & 4u) != 0u}};
+    else if ((row -= n2) < n3) s = {w3, {y3, row, n3, m3, a3, b3, (y_mask & 8u) != 0u}};
+    else if ((row -= n3) < n4) s = {w4, {y4, row, n4, m4, a4, b4, (y_mask & 16u) != 0u}};
+    else if ((row -= n4) < n5) s = {w5, {y5, row, n5, m5, a5, b5, (y_mask & 32u) != 0u}};
+    else return false;
     return true;
 }
+
+template <bool X_BF16>
+TESSERA_FN void bm_accum_rows(float (&acc)[BM_ROWS], const void* xp, uint4 h, u32 i, u32 k) {
+    u64 xoff = u64(i);
+    if constexpr (!X_BF16 && BM_ROWS > 8u) {
+        const float* xr = static_cast<const float*>(xp) + xoff;
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+#if defined(TESSERA_CUDA)
+            float4 x0 = __ldg(reinterpret_cast<const float4*>(xr));
+            float4 x1 = __ldg(reinterpret_cast<const float4*>(xr + 4u));
+#else
+            float4 x0 = *reinterpret_cast<const float4*>(xr);
+            float4 x1 = *reinterpret_cast<const float4*>(xr + 4u);
+#endif
+            acc[r] = bm_dot4(acc[r], h.x, h.y, x0);
+            acc[r] = bm_dot4(acc[r], h.z, h.w, x1);
+            xr += k;
+#if defined(TESSERA_CUDA)
+            if ((r & 3u) == 3u) asm volatile("" : "+l"(xr));
+#endif
+        }
+        return;
+    }
+    if constexpr ((X_BF16 && BM_ROWS >= 2u) || (!X_BF16 && BM_ROWS >= 4u && BM_ROWS <= 8u)) {
+        float w0 = __uint_as_float(h.x << 16u), w1 = __uint_as_float(h.x & 0xFFFF0000u);
+        float w2 = __uint_as_float(h.y << 16u), w3 = __uint_as_float(h.y & 0xFFFF0000u);
+        float w4 = __uint_as_float(h.z << 16u), w5 = __uint_as_float(h.z & 0xFFFF0000u);
+        float w6 = __uint_as_float(h.w << 16u), w7 = __uint_as_float(h.w & 0xFFFF0000u);
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+            float4 x0, x1;
+            bm_load_x8<X_BF16>(xp, xoff, x0, x1);
+            acc[r] = bm_dot4_f(acc[r], w0, w1, w2, w3, x0);
+            acc[r] = bm_dot4_f(acc[r], w4, w5, w6, w7, x1);
+            xoff += u64(k);
+        }
+        return;
+    }
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        float4 x0, x1;
+        bm_load_x8<X_BF16>(xp, xoff, x0, x1);
+        acc[r] = bm_dot4(acc[r], h.x, h.y, x0);
+        acc[r] = bm_dot4(acc[r], h.z, h.w, x1);
+        xoff += u64(k);
+    }
+}
+
+template <bool X_BF16>
+TESSERA_FN void bm_run_wide(const void* xp, BmSlot s, u32 k) {
+    u32 lane = threadIdx.x & 31u;
+    const u16* wr = s.w + u64(s.out.local) * u64(k);
+    if constexpr (BM_ROWS == 1u) {
+        float s0 = 0.0f, s1 = 0.0f;
+        u32 i = lane << 3u;
+        for (; i + 256u < k; i += 512u) bm_dot8_pair_split<X_BF16>(s0, s1, xp, wr, i, i + 256u);
+        if (i < k) s0 = bm_dot8_step<X_BF16>(s0, xp, wr, i);
+        float v = bm_warp_sum(s0 + s1);
+        if (lane == 0u) bm_store(s.out.y, s.out.local, bm_act(v, s.out.mode, s.out.a, s.out.b), s.out.y_bf16);
+    } else {
+        float acc[BM_ROWS];
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
+        u32 i = lane << 3u;
+#if BM_UNROLL2
+        for (; i + 256u < k; i += 512u) {
+            uint4 h0 = bm_ld_nc4(wr + i), h1 = bm_ld_nc4(wr + i + 256u);
+            bm_accum_rows<X_BF16>(acc, xp, h0, i, k);
+            bm_accum_rows<X_BF16>(acc, xp, h1, i + 256u, k);
+        }
+#endif
+        for (; i < k; i += 256u) bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+            float v = bm_warp_sum(acc[r]);
+            if (lane == 0u)
+                bm_store(s.out.y, u64(r) * u64(s.out.n) + s.out.local,
+                         bm_act(v, s.out.mode, s.out.a, s.out.b), s.out.y_bf16);
+        }
+    }
+}
+
+TESSERA_FN void bm_stage_warps(float* part, u32 warp, u32 lane, const float (&acc)[BM_ROWS]) {
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        float ws = bm_warp_sum(acc[r]);
+        if (lane == 0u) part[warp * BM_ROWS + r] = ws;
+    }
+}
+
+TESSERA_FN void bm_reduce_store(const float* part, u32 r, BmOut s) {
+    float v = 0.0f;
+#pragma unroll
+    for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) v += part[wi * BM_ROWS + r];
+    bm_store(s.y, u64(r) * u64(s.n) + s.local, bm_act(v, s.mode, s.a, s.b), s.y_bf16);
+}
+
+template <bool X_BF16>
+TESSERA_FN void bm_narrow_body(float* part, const void* xp, const u16* wr, u32 k, u32 tid) {
+    float acc[BM_ROWS];
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
+    u32 i = tid << 3u;
+#if BM_UNROLL2
+    for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u) {
+        uint4 h0 = bm_ld_nc4(wr + i), h1 = bm_ld_nc4(wr + i + BM_NARROW_STEP);
+        bm_accum_rows<X_BF16>(acc, xp, h0, i, k);
+        bm_accum_rows<X_BF16>(acc, xp, h1, i + BM_NARROW_STEP, k);
+    }
+#endif
+    for (; i < k; i += BM_NARROW_STEP) bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
+    bm_stage_warps(part, tid >> 5u, tid & 31u, acc);
+}
+
+template <bool X_BF16>
+TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
+    __shared__ float part[BM_NARROW_WARPS * BM_ROWS];
+    u32 tid = threadIdx.x;
+    const u16* wr = s.w + u64(s.out.local) * u64(k);
+    if constexpr (BM_ROWS == 1u) {
+        float s0 = 0.0f, s1 = 0.0f;
+        u32 i = tid << 3u;
+        for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u)
+            bm_dot8_pair_split<X_BF16>(s0, s1, xp, wr, i, i + BM_NARROW_STEP);
+        if (i < k) s0 = bm_dot8_step<X_BF16>(s0, xp, wr, i);
+        float ws = bm_warp_sum(s0 + s1);
+        if ((tid & 31u) == 0u) part[tid >> 5u] = ws;
+        prim::block_sync();
+        if (tid == 0u) bm_reduce_store(part, 0u, s.out);
+    } else {
+        bm_narrow_body<X_BF16>(part, xp, wr, k, tid);
+        prim::block_sync();
+        if (tid < BM_ROWS) bm_reduce_store(part, tid, s.out);
+    }
+}
+
+template <bool X_BF16>
+TESSERA_FN void bm_run_narrow_hi(const void* xp, const u16* wr, u32 row, BM_SLOTS_PARMS) {
+    __shared__ float part[BM_NARROW_WARPS * BM_ROWS];
+    __shared__ BmOut s_out;
+    u32 tid = threadIdx.x;
+    bm_narrow_body<X_BF16>(part, xp, wr, k, tid);
+    if (tid == 0u) s_out = bm_pick_out(row, BM_SLOTS_ARGS);
+    prim::block_sync();
+    if (tid < BM_ROWS) bm_reduce_store(part, tid, s_out);
+}
+
+#if BM_NARROW_COLS == 2
+template <bool X_BF16>
+TESSERA_FN void bm_run_narrow2(
+    const void* xp, const u16* wr0, const u16* wr1, u32 row0, BM_SLOTS_PARMS) {
+    __shared__ float part[2u * BM_NARROW_WARPS * BM_ROWS];
+    u32 tid = threadIdx.x;
+    bool has1 = wr1 != nullptr;
+    float acc0[BM_ROWS], acc1[BM_ROWS];
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+    }
+    for (u32 i = tid << 3u; i < k; i += BM_NARROW_STEP) {
+        uint4 h0 = bm_ld_nc4(wr0 + i);
+        uint4 h1 = has1 ? bm_ld_nc4(wr1 + i) : make_uint4(0u, 0u, 0u, 0u);
+        u64 xoff = u64(i);
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+            float4 x0, x1;
+            bm_load_x8<X_BF16>(xp, xoff, x0, x1);
+            acc0[r] = bm_dot4(acc0[r], h0.x, h0.y, x0);
+            acc0[r] = bm_dot4(acc0[r], h0.z, h0.w, x1);
+            acc1[r] = bm_dot4(acc1[r], h1.x, h1.y, x0);
+            acc1[r] = bm_dot4(acc1[r], h1.z, h1.w, x1);
+            xoff += u64(k);
+        }
+    }
+    u32 warp = tid >> 5u, lane = tid & 31u;
+    float* part1 = part + BM_NARROW_WARPS * BM_ROWS;
+    bm_stage_warps(part, warp, lane, acc0);
+    if (has1) bm_stage_warps(part1, warp, lane, acc1);
+    prim::block_sync();
+    if (tid < BM_ROWS) bm_reduce_store(part, tid, bm_pick_out(row0, BM_SLOTS_ARGS));
+    else if (has1 && tid < 2u * BM_ROWS)
+        bm_reduce_store(part1, tid - BM_ROWS, bm_pick_out(row0 + 1u, BM_SLOTS_ARGS));
+}
+#endif
 
 template <bool NARROW, bool X_BF16>
 TESSERA_FN void bm_dispatch(const void* xp, BM_SLOTS_PARMS) {
 #if BM_NARROW_COLS == 2
     if constexpr (NARROW) {
         u32 row0 = blockIdx.x * 2u;
-        BmSlot s0, s1;
-        if (!bm_pick_slot(row0, s0, BM_SLOTS_ARGS)) return;
-        bool has1 = bm_pick_slot(row0 + 1u, s1, BM_SLOTS_ARGS);
-        bm_run_narrow2<X_BF16>(xp, s0, s1, has1, k);
+        const u16* wr0 = bm_pick_w(row0, k, w0, w1, w2, w3, w4, w5, n0, n1, n2, n3, n4, n5);
+        if (wr0 == nullptr) return;
+        const u16* wr1 = bm_pick_w(row0 + 1u, k, w0, w1, w2, w3, w4, w5, n0, n1, n2, n3, n4, n5);
+        bm_run_narrow2<X_BF16>(xp, wr0, wr1, row0, BM_SLOTS_ARGS);
         return;
     }
 #endif
     u32 row = NARROW ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));
-    BmSlot s;
-    if (!bm_pick_slot(row, s, BM_SLOTS_ARGS)) return;
-    if constexpr (NARROW) {
-        bm_run_narrow<X_BF16>(xp, s, k);
+    if constexpr (NARROW && BM_ROWS > 8u) {
+        const u16* wr = bm_pick_w(row, k, w0, w1, w2, w3, w4, w5, n0, n1, n2, n3, n4, n5);
+        if (wr == nullptr) return;
+        bm_run_narrow_hi<X_BF16>(xp, wr, row, BM_SLOTS_ARGS);
     } else {
-        bm_run_wide<X_BF16>(xp, s, k);
+        BmSlot s;
+        if (!bm_pick_slot(row, s, BM_SLOTS_ARGS)) return;
+        if constexpr (NARROW) bm_run_narrow<X_BF16>(xp, s, k);
+        else bm_run_wide<X_BF16>(xp, s, k);
     }
 }
 
 template <bool X_BF16>
 TESSERA_FN void bm_swiglu_accum(
     float (&ag)[BM_ROWS], float (&au)[BM_ROWS], const void* xp, uint4 hg, uint4 hu, u32 i, u32 k) {
+    u64 xoff = u64(i);
+    if constexpr (X_BF16 && BM_ROWS <= 8u) {
+        float g0 = __uint_as_float(hg.x << 16u), g1 = __uint_as_float(hg.x & 0xFFFF0000u);
+        float g2 = __uint_as_float(hg.y << 16u), g3 = __uint_as_float(hg.y & 0xFFFF0000u);
+        float g4 = __uint_as_float(hg.z << 16u), g5 = __uint_as_float(hg.z & 0xFFFF0000u);
+        float g6 = __uint_as_float(hg.w << 16u), g7 = __uint_as_float(hg.w & 0xFFFF0000u);
+        float u0 = __uint_as_float(hu.x << 16u), u1 = __uint_as_float(hu.x & 0xFFFF0000u);
+        float u2 = __uint_as_float(hu.y << 16u), u3 = __uint_as_float(hu.y & 0xFFFF0000u);
+        float u4 = __uint_as_float(hu.z << 16u), u5 = __uint_as_float(hu.z & 0xFFFF0000u);
+        float u6 = __uint_as_float(hu.w << 16u), u7 = __uint_as_float(hu.w & 0xFFFF0000u);
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) {
+            float4 x0, x1;
+            bm_load_x8<true>(xp, xoff, x0, x1);
+            ag[r] = bm_dot4_f(ag[r], g0, g1, g2, g3, x0);
+            ag[r] = bm_dot4_f(ag[r], g4, g5, g6, g7, x1);
+            au[r] = bm_dot4_f(au[r], u0, u1, u2, u3, x0);
+            au[r] = bm_dot4_f(au[r], u4, u5, u6, u7, x1);
+            xoff += u64(k);
+        }
+        return;
+    }
 #pragma unroll
     for (u32 r = 0u; r < BM_ROWS; r++) {
-        u64 xoff = u64(r) * u64(k) + i;
-        float4 x0 = bm_load_x4<X_BF16>(xp, xoff);
-        float4 x1 = bm_load_x4<X_BF16>(xp, xoff + 4u);
+        float4 x0, x1;
+        bm_load_x8<X_BF16>(xp, xoff, x0, x1);
         ag[r] = bm_dot4(ag[r], hg.x, hg.y, x0);
         ag[r] = bm_dot4(ag[r], hg.z, hg.w, x1);
         au[r] = bm_dot4(au[r], hu.x, hu.y, x0);
         au[r] = bm_dot4(au[r], hu.z, hu.w, x1);
+        xoff += u64(k);
     }
 }
 
@@ -372,31 +450,62 @@ TESSERA_FN float bm_swiglu_eval(float g, float u, u32 flags) {
     return s * u;
 }
 
+template <bool X_BF16, u32 STEP>
+TESSERA_FN void bm_swiglu_kloop(
+    float (&ag)[BM_ROWS], float (&au)[BM_ROWS], const void* xp, const u16* wrg, const u16* wru,
+    u32 i, u32 k) {
+    if constexpr (BM_ROWS == 1u) {
+        float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+        for (; i + STEP < k; i += STEP << 1u) {
+            uint4 hg0 = bm_ld_nc4(wrg + i), hu0 = bm_ld_nc4(wru + i);
+            uint4 hg1 = bm_ld_nc4(wrg + i + STEP), hu1 = bm_ld_nc4(wru + i + STEP);
+            float4 x00, x01, x10, x11;
+            bm_load_x8<X_BF16>(xp, i, x00, x01);
+            bm_load_x8<X_BF16>(xp, i + STEP, x10, x11);
+            ag0 = bm_dot4(bm_dot4(ag0, hg0.x, hg0.y, x00), hg0.z, hg0.w, x01);
+            au0 = bm_dot4(bm_dot4(au0, hu0.x, hu0.y, x00), hu0.z, hu0.w, x01);
+            ag1 = bm_dot4(bm_dot4(ag1, hg1.x, hg1.y, x10), hg1.z, hg1.w, x11);
+            au1 = bm_dot4(bm_dot4(au1, hu1.x, hu1.y, x10), hu1.z, hu1.w, x11);
+        }
+        if (i < k) {
+            uint4 hg = bm_ld_nc4(wrg + i), hu = bm_ld_nc4(wru + i);
+            float4 x0, x1;
+            bm_load_x8<X_BF16>(xp, i, x0, x1);
+            ag0 = bm_dot4(bm_dot4(ag0, hg.x, hg.y, x0), hg.z, hg.w, x1);
+            au0 = bm_dot4(bm_dot4(au0, hu.x, hu.y, x0), hu.z, hu.w, x1);
+        }
+        ag[0] = ag0 + ag1;
+        au[0] = au0 + au1;
+    } else {
+#pragma unroll
+        for (u32 r = 0u; r < BM_ROWS; r++) ag[r] = au[r] = 0.0f;
+#if BM_UNROLL2
+        for (; i + STEP < k; i += STEP << 1u) {
+            uint4 hg0 = bm_ld_nc4(wrg + i), hu0 = bm_ld_nc4(wru + i);
+            uint4 hg1 = bm_ld_nc4(wrg + i + STEP), hu1 = bm_ld_nc4(wru + i + STEP);
+            bm_swiglu_accum<X_BF16>(ag, au, xp, hg0, hu0, i, k);
+            bm_swiglu_accum<X_BF16>(ag, au, xp, hg1, hu1, i + STEP, k);
+        }
+#endif
+        for (; i < k; i += STEP)
+            bm_swiglu_accum<X_BF16>(ag, au, xp, bm_ld_nc4(wrg + i), bm_ld_nc4(wru + i), i, k);
+    }
+}
+
 template <bool X_BF16>
 TESSERA_FN void bm_swiglu_run(const void* xp, const u16* wg, const u16* wu, void* y, u32 n, u32 k,
                               u32 y_bf16) {
     u32 row = blockIdx.x * BM_WARPS + (threadIdx.x >> 5u);
     if (row >= n) return;
     u32 lane = threadIdx.x & 31u;
-    const u16* wrg = wg + u64(row) * u64(k);
-    const u16* wru = wu + u64(row) * u64(k);
-    float ag[BM_ROWS];
-    float au[BM_ROWS];
+    float ag[BM_ROWS], au[BM_ROWS];
+    bm_swiglu_kloop<X_BF16, 256u>(
+        ag, au, xp, wg + u64(row) * u64(k), wu + u64(row) * u64(k), lane << 3u, k);
 #pragma unroll
     for (u32 r = 0u; r < BM_ROWS; r++) {
-        ag[r] = 0.0f;
-        au[r] = 0.0f;
-    }
-    for (u32 i = lane << 3u; i < k; i += 256u) {
-        bm_swiglu_accum<X_BF16>(ag, au, xp, bm_ld_nc4(wrg + i), bm_ld_nc4(wru + i), i, k);
-    }
-#pragma unroll
-    for (u32 r = 0u; r < BM_ROWS; r++) {
-        float g = bm_warp_sum(ag[r]);
-        float u = bm_warp_sum(au[r]);
-        if (lane == 0u) {
+        float g = bm_warp_sum(ag[r]), u = bm_warp_sum(au[r]);
+        if (lane == 0u)
             bm_store(y, u64(r) * u64(n) + row, bm_swiglu_eval(g, u, y_bf16), (y_bf16 & 1u) != 0u);
-        }
     }
 }
 
@@ -408,28 +517,14 @@ TESSERA_FN void bm_swiglu_narrow(
     u32 row = blockIdx.x;
     if (row >= n) return;
     u32 tid = threadIdx.x;
-    const u16* wrg = wg + u64(row) * u64(k);
-    const u16* wru = wu + u64(row) * u64(k);
-    float ag[BM_ROWS];
-    float au[BM_ROWS];
+    float ag[BM_ROWS], au[BM_ROWS];
+    bm_swiglu_kloop<X_BF16, BM_NARROW_STEP>(
+        ag, au, xp, wg + u64(row) * u64(k), wu + u64(row) * u64(k), tid << 3u, k);
+    u32 warp = tid >> 5u, lane = tid & 31u;
 #pragma unroll
     for (u32 r = 0u; r < BM_ROWS; r++) {
-        ag[r] = 0.0f;
-        au[r] = 0.0f;
-    }
-    for (u32 i = tid << 3u; i < k; i += BM_NARROW_STEP) {
-        bm_swiglu_accum<X_BF16>(ag, au, xp, bm_ld_nc4(wrg + i), bm_ld_nc4(wru + i), i, k);
-    }
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-#pragma unroll
-    for (u32 r = 0u; r < BM_ROWS; r++) {
-        float gs = bm_warp_sum(ag[r]);
-        float us = bm_warp_sum(au[r]);
-        if (lane == 0u) {
-            pg[warp * BM_ROWS + r] = gs;
-            pu[warp * BM_ROWS + r] = us;
-        }
+        float gs = bm_warp_sum(ag[r]), us = bm_warp_sum(au[r]);
+        if (lane == 0u) { pg[warp * BM_ROWS + r] = gs; pu[warp * BM_ROWS + r] = us; }
     }
     prim::block_sync();
     if (tid < BM_ROWS) {
@@ -451,19 +546,12 @@ TESSERA_FN void bm_run_coop(const void* xp, BM_SLOTS_PARMS) {
     u32 total = n0 + n1 + n2 + n3 + n4 + n5;
     __shared__ float sm[2][4];
     for (u32 base = blockIdx.x * 2u; base < total; base += gridDim.x * 2u) {
-        BmSlot s;
-        bool ok = bm_pick_slot(base + g, s, BM_SLOTS_ARGS);
-        if (ok) {
-            const u16* wr = s.w + u64(s.local) * u64(k);
+        const u16* wr = bm_pick_w(base + g, k, w0, w1, w2, w3, w4, w5, n0, n1, n2, n3, n4, n5);
+        if (wr != nullptr) {
             float s0 = 0.0f, s1 = 0.0f;
             u32 kk = (w_in * 32u + lane) << 3u;
             for (; kk + 1024u < k; kk += 2048u) {
-                uint4 h0 = bm_ld_nc4(wr + kk);
-                uint4 h1 = bm_ld_nc4(wr + kk + 1024u);
-                s0 = bm_dot4(s0, h0.x, h0.y, bm_load_x4<X_BF16>(xp, kk));
-                s0 = bm_dot4(s0, h0.z, h0.w, bm_load_x4<X_BF16>(xp, kk + 4u));
-                s1 = bm_dot4(s1, h1.x, h1.y, bm_load_x4<X_BF16>(xp, kk + 1024u));
-                s1 = bm_dot4(s1, h1.z, h1.w, bm_load_x4<X_BF16>(xp, kk + 1028u));
+                bm_dot8_pair_split<X_BF16>(s0, s1, xp, wr, kk, kk + 1024u);
             }
             if (kk < k) {
                 s0 = bm_dot8_step<X_BF16>(s0, xp, wr, kk);
@@ -472,7 +560,8 @@ TESSERA_FN void bm_run_coop(const void* xp, BM_SLOTS_PARMS) {
             if (lane == 0u) sm[g][w_in] = v;
         }
         prim::block_sync();
-        if (ok && w_in == 0u && lane == 0u) {
+        if (wr != nullptr && w_in == 0u && lane == 0u) {
+            BmOut s = bm_pick_out(base + g, BM_SLOTS_ARGS);
             float tot = sm[g][0] + sm[g][1] + sm[g][2] + sm[g][3];
             bm_store(s.y, s.local, bm_act(tot, s.mode, s.a, s.b), s.y_bf16);
         }
@@ -499,10 +588,9 @@ TESSERA_FN void bm_swiglu_coop(
                 uint4 hu0 = bm_ld_nc4(wru + kk);
                 uint4 hg1 = bm_ld_nc4(wrg + kk + 1024u);
                 uint4 hu1 = bm_ld_nc4(wru + kk + 1024u);
-                float4 x0 = bm_load_x4<X_BF16>(xp, kk);
-                float4 x1 = bm_load_x4<X_BF16>(xp, kk + 4u);
-                float4 x2 = bm_load_x4<X_BF16>(xp, kk + 1024u);
-                float4 x3 = bm_load_x4<X_BF16>(xp, kk + 1028u);
+                float4 x0, x1, x2, x3;
+                bm_load_x8<X_BF16>(xp, kk, x0, x1);
+                bm_load_x8<X_BF16>(xp, kk + 1024u, x2, x3);
                 ag0 = bm_dot4(ag0, hg0.x, hg0.y, x0);
                 ag0 = bm_dot4(ag0, hg0.z, hg0.w, x1);
                 au0 = bm_dot4(au0, hu0.x, hu0.y, x0);
@@ -515,8 +603,8 @@ TESSERA_FN void bm_swiglu_coop(
             if (kk < k) {
                 uint4 hg = bm_ld_nc4(wrg + kk);
                 uint4 hu = bm_ld_nc4(wru + kk);
-                float4 x0 = bm_load_x4<X_BF16>(xp, kk);
-                float4 x1 = bm_load_x4<X_BF16>(xp, kk + 4u);
+                float4 x0, x1;
+                bm_load_x8<X_BF16>(xp, kk, x0, x1);
                 ag0 = bm_dot4(ag0, hg.x, hg.y, x0);
                 ag0 = bm_dot4(ag0, hg.z, hg.w, x1);
                 au0 = bm_dot4(au0, hu.x, hu.y, x0);
@@ -542,11 +630,10 @@ template <bool X_BF16>
 TESSERA_FN void bm_run_narrow_sk(
     const void* xp, BM_SLOTS_PARMS, float* scratch, u32* cnt, u32 ks) {
     u32 col = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x;
-    BmSlot s;
-    if (!bm_pick_slot(col, s, BM_SLOTS_ARGS)) return;
+    const u16* wr = bm_pick_w(col, k, w0, w1, w2, w3, w4, w5, n0, n1, n2, n3, n4, n5);
+    if (wr == nullptr) return;
     __shared__ float part[BM_NARROW_WARPS * BM_ROWS];
     __shared__ u32 done;
-    const u16* wr = s.w + u64(s.local) * u64(k);
     u64 units = u64(k >> 3u);
     u32 k0 = u32((u64(sp) * units) / ks) << 3u;
     u32 k1 = u32((u64(sp + 1u) * units) / ks) << 3u;
@@ -575,6 +662,7 @@ TESSERA_FN void bm_run_narrow_sk(
     if (done == 0u) return;
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
     if (tid < BM_ROWS) {
+        BmOut s = bm_pick_out(col, BM_SLOTS_ARGS);
         float tot = 0.0f;
         for (u32 si = 0u; si < ks; si++) tot += scratch[(u64(col) * ks + si) * BM_ROWS + tid];
         bm_store(s.y, u64(tid) * u64(s.n) + s.local, bm_act(tot, s.mode, s.a, s.b), s.y_bf16);

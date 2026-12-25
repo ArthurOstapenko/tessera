@@ -70,8 +70,10 @@ fn cuda_epi_selection() {
     check_ent(256, 256, 2048, None, false, true, &dev, wide);
     check_ent(512, 4304, 192, None, false, true, &dev, wide);
     check_ent(512, 256, 4096, None, false, true, &sdev, tall);
+    let dev_big48 = tuned(dev.clone(), &["fast_mm_bf16:bf128x128_min_ctas=48"]);
     for n in [256, 336, 480] {
-        check_ent(256, n, 4096, None, false, true, &dev, big);
+        check_ent(256, n, 4096, None, false, true, &dev, wide);
+        check_ent(256, n, 4096, None, false, true, &dev_big48, big);
         check_ent(256, n, 4096, None, false, false, &dev, tall);
     }
     for (k, n) in [(2048, 8192), (2048, 4096), (4096, 2048), (2048, 512)] {
@@ -120,7 +122,13 @@ fn cuda_epi_gpu_parity() {
         if yb {
             pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
         }
-        let dev = Device::default().on(plat.clone()).pinned(pins);
+        let mut dev = Device::default().on(plat.clone()).pinned(pins);
+        if we == big {
+            dev = tuned(
+                dev.favoring("fast_mm"),
+                &["fast_mm_bf16:bf128x128_min_ctas=48"],
+            );
+        }
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         if let Some(w) = we {
             assert_eq!(plan.steps[0].kernel.source().entry(), w, "{k}x{n}x{m}");
@@ -164,7 +172,10 @@ fn cuda_epi_gpu_parity() {
         .pin("w", BF16_FORM)
         .site(Site::Matmul, BF16_FORM)
         .outputs(BF16_FORM);
-    let sdev = Device::default().on(plat).pinned(sp);
+    let sdev = tuned(
+        Device::default().on(plat).pinned(sp),
+        &["fast_mm_bf16:bf128x128_min_ctas=48"],
+    );
     for (k, n, m) in [(6144usize, 1152usize, 1157usize), (6144, 1168, 1152)] {
         let g = with_bf16_x(gated_graph(k as u64, n as u64, None, false));
         let plan = lower(&g, 0, &[(Rows, m as u64)], &sdev).unwrap();

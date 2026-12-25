@@ -604,12 +604,12 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "bf16" if k.is_multiple_of(16) => {
             let (sk, s) = (Bf16SkTune::at(&tree.knobs, target), k.div_ceil(32));
             let ks = fit_splits(sk.splits(), s)
-                .unwrap_or_else(|| r64_ks(m, n, s, sk.bf64_narrow_splits()));
+                .unwrap_or_else(|| r64_ks(m, n, s, sk.bf64_narrow_splits(), sk.bf64_sk_target()));
             let big = x_bf16
                 && n.is_multiple_of(16)
                 && m >= 256
                 && n >= bf16_tune.bf128x128_min_n()
-                && m.div_ceil(128) * n.div_ceil(128) >= 48;
+                && m.div_ceil(128) * n.div_ceil(128) >= bf16_tune.bf128x128_min_ctas();
             let knd = match (ks > 1, big) {
                 (true, _) => MmKind::Bf16TallSplit,
                 (_, true) => MmKind::Bf16Big,
@@ -807,8 +807,15 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             let sk = Bf16SkTune::at(&tree.knobs, crate::plan_target(tree, site.m));
             let s = site.k.div_ceil(32);
-            fit_splits(sk.splits(), s)
-                .unwrap_or_else(|| r64_ks(site.m, site.n, s, sk.bf64_narrow_splits()))
+            fit_splits(sk.splits(), s).unwrap_or_else(|| {
+                r64_ks(
+                    site.m,
+                    site.n,
+                    s,
+                    sk.bf64_narrow_splits(),
+                    sk.bf64_sk_target(),
+                )
+            })
         };
         let kind = if ks > 1 { Bf16TallSplit } else { Bf16Tall };
         kind.takes_x(site.x_bf16 || site.x_f16, tree.compute_at(at))

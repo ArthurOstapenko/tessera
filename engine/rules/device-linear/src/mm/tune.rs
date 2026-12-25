@@ -39,6 +39,9 @@ tessera_lower::knob_table! {
     bf128_min_n = 128, chip "sm_121";
     bf128x128_min_n = 256, knob 128..=4096;
     bf128x128_min_n = 384, chip "sm_121";
+    bf128x128_min_ctas = 48, knob 1..=8192;
+    bf128x128_min_ctas = 188, chip "sm_120";
+    bf128x128_min_ctas = 96, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
@@ -46,6 +49,8 @@ tessera_lower::knob_table! {
     splits, knob 1..=32, unset;
     bf64_narrow_splits = 8, knob 1..=32;
     bf64_narrow_splits = 16, chip "sm_121";
+    bf64_sk_target = 96, knob 1..=2048;
+    bf64_sk_target = 256, chip "sm_120";
     min_blocks, knob 1..=16, unset;
     bf64_min_blocks, knob 1..=3, unset;
     reduce_min_blocks, knob 1..=16, unset;

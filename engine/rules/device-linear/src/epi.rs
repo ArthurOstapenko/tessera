@@ -56,10 +56,10 @@ impl SplitK {
     }
 }
 
-pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize, cap: usize) -> usize {
+pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize, cap: usize, target: usize) -> usize {
     let base = n.div_ceil(64) * m.div_ceil(64);
     let hi = if base <= 2 { cap } else { 8 };
-    SplitK::new(96, 32, [4, hi], 96)
+    SplitK::new(96, 32, [4, hi], target)
         .halved(true)
         .ks(chunks, base)
 }

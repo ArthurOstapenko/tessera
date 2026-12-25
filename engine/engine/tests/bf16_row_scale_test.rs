@@ -142,12 +142,17 @@ fn row_scale_add_selection() {
     let g = |d, b, c, o| rs_graph(320, 2560, b, d, c, o);
     let def = "#define MM_ROW_SCALE_ADD";
     let rsa = |s| matches!(s, Source::Fixed { text, .. } if text.0.iter().any(|t| t.contains(def)));
-    for (m, com, we) in [(2048, false, E128), (1024, true, E128), (128, false, E_W)] {
+    for (m, com, we) in [
+        (2048, false, E128),
+        (1280, true, E128),
+        (1024, false, E_W),
+        (128, false, E_W),
+    ] {
         let p = low(&g([bf; 4], 0, com, ""), m, &d_bf);
         assert_eq!((p.steps.len(), p.steps[0].kernel.source().entry()), (1, we));
         assert!(rsa(p.steps[0].kernel.source()));
     }
-    let p_plain = low(&g([bf; 4], 0, false, "mat"), 512, &d_bf);
+    let p_plain = low(&g([bf; 4], 0, false, "mat"), 1280, &d_bf);
     let hit = p_plain
         .steps
         .iter()
@@ -232,7 +237,7 @@ fn row_scale_add_parity() {
     let (mut rng, bf, f32) = (Noise(0x5CA1_EADD), DType::Bf16, DType::F32);
     for &c in &[
         ([320, 2560, 2048, 0], [bf; 4], false, E128),
-        ([320, 2560, 1024, 0], [bf, bf, f32, bf], true, E128),
+        ([320, 2560, 1280, 0], [bf, bf, f32, bf], true, E128),
         ([320, 2560, 1280, 0], [bf, f32, bf, f32], false, E128),
         ([320, 2560, 128, 0], [bf; 4], false, E_W),
         ([320, 2560, 512, 0], [f32; 4], true, ""),

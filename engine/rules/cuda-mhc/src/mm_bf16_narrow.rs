@@ -20,6 +20,8 @@ tessera_lower::knob_table! {
     kernel "mm_bf16_narrow" as DispatchTune;
     small_m_max = SMALL_M_MAX, knob 0..=256;
     small_m_max = 72, chip "sm_121";
+    warp_row_min_m = 1024, knob 1..=(u32::MAX as u64);
+    warp_row_min_m = 512, chip "sm_121";
 }
 
 /// One launch tier. Entries index by input and output form.
@@ -56,8 +58,18 @@ fn pick_tier(m: usize, n: usize, small_m_max: usize) -> &'static Tier {
     }
 }
 
-fn nm_grid(m: usize, n: usize, small_m_max: usize) -> (usize, usize) {
-    if m <= small_m_max { (n, m) } else { (m, 1) }
+fn is_warp_row(m: usize, n: usize, small_m_max: usize, warp_row_min_m: usize) -> bool {
+    m > small_m_max && n == 1 && m >= warp_row_min_m
+}
+
+fn nm_grid(m: usize, n: usize, small_m_max: usize, warp_row_min_m: usize) -> (usize, usize) {
+    if m <= small_m_max {
+        (n, m)
+    } else if is_warp_row(m, n, small_m_max, warp_row_min_m) {
+        (m.div_ceil(8), 1)
+    } else {
+        (m, 1)
+    }
 }
 
 /// Multi-row streaming narrow BF16 matmul with fused epilogues.
@@ -72,7 +84,10 @@ fn nm_grid(m: usize, n: usize, small_m_max: usize) -> (usize, usize) {
     order = Order::PerConfig,
     source = nm_source(self),
     launches = nm_launches,
-    shape = Shape::grid(nm_grid(self.m, self.n, self.small_m_max), THREADS),
+    shape = Shape::grid(
+        nm_grid(self.m, self.n, self.small_m_max, self.warp_row_min_m),
+        THREADS,
+    ),
     load = nm_load,
     load_key = load_key((
         self.m,
@@ -85,6 +100,7 @@ fn nm_grid(m: usize, n: usize, small_m_max: usize) -> (usize, usize) {
         self.y_bf16,
         self.flags,
         self.small_m_max,
+        self.warp_row_min_m,
         self.tune,
     )),
     unproven,
@@ -101,6 +117,7 @@ struct NarrowMm {
     y_bf16: bool,
     flags: u32,
     small_m_max: usize,
+    warp_row_min_m: usize,
     tune: base::Tune,
 }
 
@@ -128,34 +145,35 @@ fn nm_source(k: &NarrowMm) -> Source {
 }
 
 fn nm_load(k: &NarrowMm, _: usize) -> Option<Load> {
-    let (across, down) = nm_grid(k.m, k.n, k.small_m_max);
-    let groups = across * down;
-    let x_elem = if k.x_bf16 { 2 } else { 4 };
-    let y_elem = if k.y_bf16 { 2 } else { 4 };
-    let o_elem = if (k.flags & 1) != 0 { 2 } else { 4 };
-    let mut reads = vec![(2 * k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
-    if k.mode == 5 {
-        reads.push((o_elem * k.n) as f64);
-    } else if k.mode == 6 {
-        reads.push((o_elem * k.m * k.n) as f64);
-    }
-    let cols = if k.m <= k.small_m_max { 1 } else { k.n };
-    let x_loads = if k.x_bf16 { 1 } else { 2 };
-    let trip = Ops {
-        float: (8 * cols) as f64,
-        int: (4 * cols) as f64,
-        loads: (x_loads + cols) as f64,
-        width: 16.0,
-        fresh: 1.0,
-        ..Ops::default()
+    let elem = |bf16: bool| if bf16 { 2usize } else { 4 };
+    let warp_row = is_warp_row(k.m, k.n, k.small_m_max, k.warp_row_min_m);
+    let (across, down) = nm_grid(k.m, k.n, k.small_m_max, k.warp_row_min_m);
+    let extra = match k.mode {
+        5 => Some(elem((k.flags & 1) != 0) * k.n),
+        6 => Some(elem((k.flags & 1) != 0) * k.m * k.n),
+        _ => None,
     };
+    let reads = [(2 * k.n * k.k), (elem(k.x_bf16) * k.m * k.k)]
+        .into_iter()
+        .chain(extra)
+        .map(|b| b as f64)
+        .collect();
+    let cols = if k.m <= k.small_m_max { 1 } else { k.n };
+    let step_k = if warp_row { 256.0 } else { 2048.0 };
     Some(Load {
-        threads: groups * THREADS,
+        threads: across * down * THREADS,
         group: THREADS,
-        trips: k.k as f64 / 2048.0,
-        trip,
+        trips: k.k as f64 / step_k,
+        trip: Ops {
+            float: (8 * cols) as f64,
+            int: (4 * cols) as f64,
+            loads: (usize::from(!k.x_bf16) + 1 + cols) as f64,
+            width: 16.0,
+            fresh: 1.0,
+            ..Ops::default()
+        },
         reads,
-        written: (y_elem * k.m * k.n) as f64,
+        written: (elem(k.y_bf16) * k.m * k.n) as f64,
         flight: 1024.0,
         ..Load::default()
     })
@@ -254,7 +272,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         .unwrap_or(false);
     let flags = u32::from(o_bf16) | site.round_flags;
     let target = plan_target(tree, m);
-    let small_m_max = DispatchTune::at(&tree.knobs, target).small_m_max();
+    let dispatch = DispatchTune::at(&tree.knobs, target);
     let kernel = NarrowMm {
         m,
         n,
@@ -265,7 +283,8 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         x_bf16,
         y_bf16,
         flags,
-        small_m_max,
+        small_m_max: dispatch.small_m_max(),
+        warp_row_min_m: dispatch.warp_row_min_m(),
         tune: port.tune(&tree.knobs, &target),
     };
     let reads = [x, w].into_iter().chain(site.other);

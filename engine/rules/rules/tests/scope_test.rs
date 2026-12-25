@@ -71,7 +71,7 @@ fn rules_knob_scope() {
     );
     assert_eq!(
         (chk(&l2, 4, &m1), chk(&l6, 4, &m1), chk(&l6, 8, &m1)),
-        ((128, false), (256, true), (128, false))
+        ((64, true), (256, true), (128, false))
     );
     let sw = swiglu(&Swiglu { k: 6144, ..s });
     assert_eq!((chk(&sw, 8, &m1).0, chk(&sw, 8, &g1).0), (128, 256));

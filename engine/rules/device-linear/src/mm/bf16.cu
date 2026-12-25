@@ -54,6 +54,89 @@ static __device__ __forceinline__ void bf_cp16_evict(void* dst, const void* src,
     (void)wp; *reinterpret_cast<uint4*>(dst) = ok ? dl_bf16_u4(matmul::ld_nc4(src)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
+static __device__ __forceinline__ void bf_cp16_z(
+    void* dst, const void* src, const void* safe, bool ok, bool full) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 sdst = static_cast<u32>(__cvta_generic_to_shared(dst));
+    if (full) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sdst), "l"(src));
+    } else {
+        u32 sz = ok ? 16u : 0u;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                     :: "r"(sdst), "l"(ok ? src : safe), "r"(sz));
+    }
+#else
+    (void)safe; bf_cp16(dst, src, full || ok);
+#endif
+}
+static __device__ __forceinline__ void bf_cp16_evict_z(
+    void* dst, const void* src, const void* safe, bool ok, bool full, u64 wp) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    (void)wp; bf_cp16_z(dst, src, safe, ok, full);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 sdst = static_cast<u32>(__cvta_generic_to_shared(dst));
+    if (full) {
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                     :: "r"(sdst), "l"(src), "l"(wp));
+    } else {
+        u32 sz = ok ? 16u : 0u;
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+                     :: "r"(sdst), "l"(ok ? src : safe), "r"(sz), "l"(wp));
+    }
+#else
+    (void)safe; bf_cp16_evict(dst, src, full || ok, wp);
+#endif
+}
+template <u32 KS>
+static __device__ __forceinline__ void bf_ld_b(
+    const u32 (*sx)[KS], u32 mb, u32 lbr, u32 lbh, u32 k, u32 b[4][2]) {
+#pragma unroll
+    for (u32 q = 0u; q < 2u; q++) {
+        u32 br = mb + (q << 4u) + lbr, t[4];
+        mma::ldmatrix_x4(t, &sx[br][matmul::swiz<KS>(br, (k << 1u) | lbh)]);
+        b[q << 1u][0] = t[0]; b[q << 1u][1] = t[1];
+        b[(q << 1u) + 1u][0] = t[2]; b[(q << 1u) + 1u][1] = t[3];
+    }
+}
+template <u32 KS_N, u32 NI, u32 KS, typename Acc>
+static __device__ __forceinline__ void bf_mma_stage(
+    const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, Acc& acc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 lar = lane & 15u, lah = lane >> 4u, lbr = (lah << 3u) | (lane & 7u), lbh = (lane >> 3u) & 1u;
+    if constexpr (NI == 1u) {
+        u32 b[2][4][2], a[2][4], ar = nb + lar;
+        mma::ldmatrix_x4(a[0], &sw[ar][matmul::swiz<KS>(ar, lah)]);
+        bf_ld_b<KS>(sx, mb, lbr, lbh, 0u, b[0]);
+#pragma unroll
+        for (u32 k = 0u; k < KS_N; k++) {
+            if (k + 1u < KS_N) {
+                mma::ldmatrix_x4(a[(k + 1u) & 1u], &sw[ar][matmul::swiz<KS>(ar, ((k + 1u) << 1u) | lah)]);
+                bf_ld_b<KS>(sx, mb, lbr, lbh, k + 1u, b[(k + 1u) & 1u]);
+            }
+#pragma unroll
+            for (u32 mi = 0u; mi < 4u; mi++) matmul::mma_half(acc[0][mi], a[k & 1u], b[k & 1u][mi]);
+        }
+    } else {
+#pragma unroll
+        for (u32 k = 0u; k < KS_N; k++) {
+            u32 b[4][2], a[2][4], ar0 = nb + lar;
+            bf_ld_b<KS>(sx, mb, lbr, lbh, k, b);
+            mma::ldmatrix_x4(a[0], &sw[ar0][matmul::swiz<KS>(ar0, (k << 1u) | lah)]);
+#pragma unroll
+            for (u32 ni = 0u; ni < NI; ni++) {
+                if (ni + 1u < NI) {
+                    u32 arn = nb + ((ni + 1u) << 4u) + lar;
+                    mma::ldmatrix_x4(a[(ni + 1u) & 1u], &sw[arn][matmul::swiz<KS>(arn, (k << 1u) | lah)]);
+                }
+#pragma unroll
+                for (u32 mi = 0u; mi < 4u; mi++) matmul::mma_half(acc[ni][mi], a[ni & 1u], b[mi]);
+            }
+        }
+    }
+#else
+    matmul::mma_stage<KS_N, NI, KS>(sx, sw, mb, nb, lane, acc);
+#endif
+}
 #if !defined(X_BF16) && !defined(X_F16)
 template <bool NC> static __device__ __forceinline__ float4 bf_ld4(const float* p) {
     if constexpr (NC) { uint4 u = matmul::ld_nc4(p); return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w)); }
@@ -117,14 +200,22 @@ static __device__ __forceinline__ void fg_bf16_tile(
 #else
     bool w_ok[4] = {n0 + tr < n, n0 + tr + 32u < n, BN == 128u && n0 + tr + 64u < n, BN == 128u && n0 + tr + 96u < n};
     bool x0 = r0 + tr < m, x1 = r0 + tr + 32u < m; u64 wp = matmul::evict_pol();
+    bool full = (n0 + BN <= n) && (r0 + 64u <= m) && ((k & 63u) == 0u);
+    u64 k32 = u64(k) << 5u;
+    const u16* wp0 = w + u64(n0 + tr) * k + (tc << 3u);
+#if defined(X_BF16) || defined(X_F16)
+    const u16* xp0 = x + u64(r0 + tr) * k + (tc << 3u);
+#endif
     auto issue = [&](u32 st, u32 si) {
-        u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
+        u32 off = si << 6u; bool kok = off + (tc << 3u) < k;
+        const u16* wpi = wp0 + off;
 #pragma unroll
         for (u32 q = 0u; q < (BN >> 5u); q++)
-            bf_cp16_evict(&sm.k.sw[st][tr + (q << 5u)][tsw], w + u64(n0 + tr + (q << 5u)) * k + kk, w_ok[q] && kok, wp);
+            bf_cp16_evict_z(&sm.k.sw[st][tr + (q << 5u)][tsw], wpi + u64(q) * k32, w, w_ok[q] && kok, full, wp);
 #if defined(X_BF16) || defined(X_F16)
-        bf_cp16(&sm.k.sx[st][tr][tsw], x + u64(r0 + tr) * k + kk, x0 && kok);
-        bf_cp16(&sm.k.sx[st][tr + 32u][tsw], x + u64(r0 + tr + 32u) * k + kk, x1 && kok);
+        const u16* xpi = xp0 + off;
+        bf_cp16_z(&sm.k.sx[st][tr][tsw], xpi, x, x0 && kok, full);
+        bf_cp16_z(&sm.k.sx[st][tr + 32u][tsw], xpi + k32, x, x1 && kok, full);
 #endif
         matmul::cp_commit();
     };
@@ -134,17 +225,32 @@ static __device__ __forceinline__ void fg_bf16_tile(
         bf_pk_pair<false, 32u, 32u>(sm.k.sx[0], tr, tsw, tsw, x, r0, k, (s0 << 6u) + (tc << 3u), x0, x1);
 #endif
     }
+#if defined(X_BF16) || defined(X_F16)
+    u32 s = s0;
+#pragma unroll 1
+    for (; s + 1u < s1; s += 2u) {
+        issue(1u, s + 1u); matmul::cp_wait1(); prim::block_sync();
+        bf_mma_stage<4u, NI, 32u>(sm.k.sx[0], sm.k.sw[0], m_base, n_base, lane, acc);
+        prim::block_sync();
+        bool hn = s + 2u < s1;
+        if (hn) { issue(0u, s + 2u); matmul::cp_wait1(); } else { matmul::cp_wait0(); }
+        prim::block_sync();
+        bf_mma_stage<4u, NI, 32u>(sm.k.sx[1], sm.k.sw[1], m_base, n_base, lane, acc);
+        if (hn) prim::block_sync();
+    }
+    if (s < s1) {
+        matmul::cp_wait0(); prim::block_sync();
+        bf_mma_stage<4u, NI, 32u>(sm.k.sx[0], sm.k.sw[0], m_base, n_base, lane, acc);
+    }
+#else
     for (u32 s = s0; s < s1; s++) {
         u32 st = (s - s0) & 1u, nxt = st ^ 1u; bool hn = s + 1u < s1;
         if (hn) { issue(nxt, s + 1u); matmul::cp_wait1(); } else { matmul::cp_wait0(); }
         prim::block_sync();
-#if !defined(X_BF16) && !defined(X_F16)
         bf_mma_step<false, 4u, NI, 32u, 32u>(sm.k.sx[st], sm.k.sx[nxt], sm.k.sw[st], x, r0, k, ((s + 1u) << 6u) + (tc << 3u), tr, tsw, tsw, x0, x1, hn, m_base, n_base, lane, acc);
-#else
-        matmul::mma_stage<4u, NI, 32u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
-#endif
         if (hn) prim::block_sync();
     }
+#endif
 #endif
     prim::block_sync(); matmul::stage_out<NI, BN + 4u>(sm.out, acc, m_base, n_base, lane); prim::block_sync();
     matmul::drain_out<(BN == 128u) ? 5u : 4u, BN + 4u, SPLIT>(sm.out, other, bias_p, out, r0, n0, m, n, mode, p, tid);
@@ -179,22 +285,25 @@ static __device__ __forceinline__ void fg_bf16_128x128(
     u32 tr = tid >> 2u, tc = tid & 3u, tsw = matmul::swiz<16u>(tr, tc);
     u32 okm = u32(n0 + tr < n) | (u32(n0 + tr + 64u < n) << 1u) | (u32(r0 + tr < m) << 2u) | (u32(r0 + tr + 64u < m) << 3u);
     float acc[4][4][4] = {}; u64 wp = matmul::evict_pol();
+    bool full = (n0 + 128u <= n) && (r0 + 128u <= m) && ((k & 31u) == 0u);
+    const u16* wp0 = w + u64(n0 + tr) * k + (tc << 3u); u64 k64 = u64(k) << 6u;
 #if defined(X_BF16) || defined(X_F16)
-    const u16 *wp0 = w + u64(n0 + tr) * k + (tc << 3u), *xp0 = x + u64(r0 + tr) * k + (tc << 3u);
+    const u16* xp0 = x + u64(r0 + tr) * k + (tc << 3u);
     auto issue = [&](u32 st, u32 si) {
-        u32 off = si << 5u; bool kok = off + (tc << 3u) < k; u64 k64 = u64(k) << 6u;
+        u32 off = si << 5u; bool kok = off + (tc << 3u) < k;
         const u16 *wpi = wp0 + off, *xpi = xp0 + off;
-        bf_cp16_evict(&sm.k.sw[st][tr][tsw], wpi, (okm & 1u) && kok, wp);
-        bf_cp16_evict(&sm.k.sw[st][tr + 64u][tsw], wpi + k64, (okm & 2u) && kok, wp);
-        bf_cp16(&sm.k.sx[st][tr][tsw], xpi, (okm & 4u) && kok);
-        bf_cp16(&sm.k.sx[st][tr + 64u][tsw], xpi + k64, (okm & 8u) && kok);
+        bf_cp16_evict_z(&sm.k.sw[st][tr][tsw], wpi, w, (okm & 1u) && kok, full, wp);
+        bf_cp16_evict_z(&sm.k.sw[st][tr + 64u][tsw], wpi + k64, w, (okm & 2u) && kok, full, wp);
+        bf_cp16_z(&sm.k.sx[st][tr][tsw], xpi, x, (okm & 4u) && kok, full);
+        bf_cp16_z(&sm.k.sx[st][tr + 64u][tsw], xpi + k64, x, (okm & 8u) && kok, full);
         matmul::cp_commit();
     };
 #else
     auto issue = [&](u32 st, u32 si) {
-        u32 kk = (si << 5u) + (tc << 3u); bool kok = kk < k;
-        bf_cp16_evict(&sm.k.sw[st][tr][tsw], w + u64(n0 + tr) * k + kk, (okm & 1u) && kok, wp);
-        bf_cp16_evict(&sm.k.sw[st][tr + 64u][tsw], w + u64(n0 + tr + 64u) * k + kk, (okm & 2u) && kok, wp);
+        u32 off = si << 5u; bool kok = off + (tc << 3u) < k;
+        const u16* wpi = wp0 + off;
+        bf_cp16_evict_z(&sm.k.sw[st][tr][tsw], wpi, w, (okm & 1u) && kok, full, wp);
+        bf_cp16_evict_z(&sm.k.sw[st][tr + 64u][tsw], wpi + k64, w, (okm & 2u) && kok, full, wp);
         matmul::cp_commit();
     };
 #endif
@@ -213,7 +322,7 @@ static __device__ __forceinline__ void fg_bf16_128x128(
 #if !defined(X_BF16) && !defined(X_F16)
         bf_mma_step<true, 2u, 4u, 16u, 64u>(sm.k.sx[st], sm.k.sx[ns], sm.k.sw[st], x, r0, k, (nxt << 5u) + (tc << 3u), tr, tsw, tsw, (okm & 4u) != 0u, (okm & 8u) != 0u, hn, m_base, n_base, lane, acc);
 #else
-        matmul::mma_stage<2u, 4u, 16u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
+        bf_mma_stage<2u, 4u, 16u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
 #endif
     };
 #if defined(X_BF16) || defined(X_F16)
