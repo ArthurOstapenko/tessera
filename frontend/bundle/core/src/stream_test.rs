@@ -1,5 +1,7 @@
-use crate::{Failure, Pager, Stream, Weights, stream::Loaded, stream::each_parallel};
-use std::sync::{Arc, atomic::AtomicU8, atomic::Ordering::Relaxed};
+use crate::stream::{Loaded, claim_host_bytes, each_parallel_budget};
+use crate::{Failure, Pager, Stream, Weights};
+use std::sync::{Arc, Barrier, atomic::AtomicU8, atomic::Ordering::Relaxed};
+use tessera_checkpoint::{File, Offer};
 use tessera_engine::progress::{Event, Progress, Report, State};
 use tessera_engine::{Weight, WeightShare, form::BF16_FORM};
 struct Dummy;
@@ -21,17 +23,67 @@ impl Report for Log {
     }
 }
 #[test]
-fn parallel_order_and_pager() {
-    let mk = |v| Ok(Loaded::from_weight(Weight::Packed(BF16_FORM, vec![v; 4])));
-    let mut got = Vec::new();
+fn parallel_budget() {
+    for (size, limit) in [(32, 2), (48, 1), (128, 1)] {
+        let (full, finished, mut got) = (Barrier::new(limit + 1), AtomicU8::new(0), Vec::new());
+        let estimate = |i| {
+            (i == limit).then(|| full.wait());
+            size
+        };
+        let load = |i: usize| {
+            (i < limit || i > 7 - limit).then(|| full.wait());
+            assert!(i < limit || finished.load(Relaxed) & (1 << (i - limit)) != 0);
+            let w = Loaded(Weight::Packed(BF16_FORM, vec![i as u8; size]));
+            finished.fetch_or(1 << i, Relaxed);
+            Ok(w)
+        };
+        let take = |i, w: Loaded| {
+            (i == 7 - limit).then(|| full.wait());
+            assert!(matches!(w.0, Weight::Packed(_, b) if b == vec![i as u8; size]));
+            got.push(i);
+            Ok(())
+        };
+        each_parallel_budget(8, 4, 64, estimate, load, take).unwrap();
+        assert_eq!(got, (0..8).collect::<Vec<_>>());
+    }
+    let ok = || Ok(Loaded(Weight::Packed(BF16_FORM, vec![0; 4])));
+    let fail = |i| if i == 3 { Err("boom".into()) } else { ok() };
+    assert!(each_parallel_budget(64, 4, 64, |_| 48, fail, |_, _| Ok(())).is_err());
+}
+#[test]
+fn claim_sizes() {
+    use tessera_engine::{Norm, decoder, shared::Swiglu};
+    let g = decoder::stepper::<Norm, Swiglu>(&decoder::Config::toy(1, 8));
+    let shape = &crate::testing::shape_of(&g, &g.weights[0].ty.shape);
+    let dir = tessera_testkit::Scratch::new("claim_sizes");
+    let path = dir.join("test.safetensors");
+    let mut st = crate::testing::St::default();
+    st.zeros("p", "BF16", shape).zeros("f", "F32", shape);
+    st.write(&path);
+    let file = File::from_memory(std::fs::read(&path).unwrap()).unwrap();
+    let (slices, share) = (file.slices(), Some(WeightShare::axis(0, 1, 2)));
+    let map = slices.iter().map(|s| (s.name.as_str(), s)).collect();
+    for name in ["p", "f"] {
+        let mut c = crate::testing::claims(name, &[&[]]).pop().unwrap();
+        for (rows, cut) in [(None, None), (Some((0, 3)), None), (None, share)] {
+            c.rows = rows;
+            let w = crate::load_claim(&g, &file, &map, &c, 0, cut).unwrap();
+            assert_eq!(claim_host_bytes(&g, &map, &c, 0, cut), w.host_bytes());
+        }
+    }
+    let span = File::open(&path).unwrap().filed("p").unwrap();
+    let load = |i| match i {
+        0 => Ok(Loaded(Weight::Filed(BF16_FORM, span.clone()))),
+        _ => Ok(Loaded(Weight::Packed(BF16_FORM, vec![0; 64]))),
+    };
     let take = |i, w: Loaded| {
-        got.push((i, w.into_weight()));
+        assert_eq!(w.host_bytes(), if i == 0 { 0 } else { 64 });
         Ok(())
     };
-    each_parallel(8, 4, |i| mk(i as u8), take).unwrap();
-    assert!(got.len() == 8 && got.into_iter().enumerate().all(|(i, (a, w))| a == i && matches!(w, Weight::Packed(_, b) if b == [i as u8; 4])));
-    let fail = |i| if i == 3 { Err("boom".into()) } else { mk(0) };
-    assert!(each_parallel(8, 4, fail, |_, _| Ok(())).is_err());
+    each_parallel_budget(8, 4, 64, |_| 16, load, take).unwrap();
+}
+#[test]
+fn pager() {
     let log = Arc::new(Log(AtomicU8::new(0)));
     let progress = Progress::new(log.clone());
     let weights = Weights::Streamed(Box::new(Dummy));

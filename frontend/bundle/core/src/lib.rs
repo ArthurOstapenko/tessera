@@ -715,6 +715,7 @@ pub fn each(
     stream::each_parallel(
         claims.len(),
         workers,
+        |at| stream::claim_host_bytes(graph, &by_name, &claims[at], at, wanted[at]),
         |at| load_claim(graph, offer, &by_name, &claims[at], at, wanted[at]),
         |_, item| {
             let f = item.form();

@@ -4,7 +4,7 @@ use crate::{Map, evict_cache, evict_range, page_size};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::progress::{self, Step};
 use tessera_engine::{Filed, Reads};
@@ -48,7 +48,71 @@ pub fn dir_max_readers(dir: &Path) -> usize {
     reader_cap(local, tessera_frontend_settings::read_threads())
 }
 
-/// Maximum direct-read staging buffers retained across all open files.
+/// Per-read demand and shared budget for this mount class.
+pub(crate) fn read_plan(total_len: usize, limit: usize, max_readers: usize) -> (usize, usize) {
+    let budget = max_readers.max(1);
+    let want = (total_len / SHARE).clamp(1, limit.max(1)).min(budget);
+    (want, budget)
+}
+
+/// Concurrent fills across local or remote files.
+pub(crate) struct ReaderGate {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+pub(crate) struct ReadPermit<'a>(&'a ReaderGate);
+
+impl ReaderGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            available: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn shared(local: bool) -> &'static Self {
+        static LOCAL: ReaderGate = ReaderGate::new();
+        static REMOTE: ReaderGate = ReaderGate::new();
+        if local { &LOCAL } else { &REMOTE }
+    }
+
+    pub(crate) fn active(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait only for the caller, never for helpers.
+    pub(crate) fn acquire(
+        &self,
+        want: usize,
+        budget: usize,
+    ) -> (ReadPermit<'_>, Vec<ReadPermit<'_>>) {
+        let mut active = self.active();
+        while *active >= budget {
+            active = self
+                .available
+                .wait(active)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        let extra = (want - 1).min(budget.saturating_sub(*active));
+        *active += extra;
+        drop(active);
+        (
+            ReadPermit(self),
+            (0..extra).map(|_| ReadPermit(self)).collect(),
+        )
+    }
+}
+
+impl Drop for ReadPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.active() -= 1;
+        self.0.available.notify_all();
+    }
+}
+
+/// Default direct-read staging capacity across all open files.
 pub(crate) const MAX_POOLED_STAGES: usize = READERS * 2;
 
 static GLOBAL_STAGES: Mutex<Weak<StagePool>> = Mutex::new(Weak::new());
@@ -77,8 +141,9 @@ impl StagePool {
     }
 
     pub(crate) fn put(&self, buf: Vec<u8>) {
+        let cap = MAX_POOLED_STAGES.max(tessera_frontend_settings::read_threads().unwrap_or(0));
         let mut free = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if free.len() < MAX_POOLED_STAGES {
+        if free.len() < cap {
             free.push(buf);
         }
     }
@@ -253,11 +318,8 @@ impl Disk {
         self.read_with(at, into, reads, 1)
     }
 
-    fn read_with(&self, at: u64, into: &mut [u8], reads: Reads, limit: usize) -> io::Result<()> {
-        if into.is_empty() {
-            return Ok(());
-        }
-        let mode = match reads {
+    fn backing(&self, reads: Reads) -> io::Result<Backing<'_>> {
+        Ok(match reads {
             Reads::Cached => Backing::Buffered,
             Reads::Direct => match self
                 .direct
@@ -268,50 +330,104 @@ impl Disk {
                 None => Backing::Buffered,
             },
             Reads::Mmap => Backing::Mapped(self.map()?),
-        };
+        })
+    }
+
+    /// Expert paging already limits its own readers.
+    fn read_ungated(&self, at: u64, into: &mut [u8], reads: Reads) -> io::Result<()> {
+        if into.is_empty() {
+            return Ok(());
+        }
+        let mode = self.backing(reads)?;
+        let track = progress::read_step();
+        if self.fill(at, into, mode, track.as_deref())? {
+            evict_range(&self.cached, at, into.len());
+        }
+        Ok(())
+    }
+
+    fn read_with(&self, at: u64, into: &mut [u8], reads: Reads, limit: usize) -> io::Result<()> {
+        if into.is_empty() {
+            return Ok(());
+        }
+        let mode = self.backing(reads)?;
         let total_len = into.len();
         let track = progress::read_step();
-        let threads = (total_len / SHARE).clamp(1, limit.max(1));
-        let buffered = if threads == 1 {
-            self.fill(at, into, mode, track.as_deref())?
+        let (want, budget) = read_plan(total_len, limit, self.max_readers());
+        let (primary, helpers) = ReaderGate::shared(self.local).acquire(want, budget);
+        let buffered = if helpers.is_empty() {
+            let done = self.fill(at, into, mode, track.as_deref());
+            drop(primary);
+            done?
         } else {
-            let page = page_size();
-            let step = total_len.div_ceil(threads).next_multiple_of(page);
-            let total_end = at + total_len as u64;
-            let track_ref = track.as_deref();
-            std::thread::scope(|s| {
-                let mut readers = Vec::with_capacity(threads);
-                let mut rest = into;
-                let mut from = at;
-                while !rest.is_empty() {
-                    let end = match from.checked_add(step as u64) {
-                        Some(next) if next < total_end => {
-                            next.next_multiple_of(page as u64).min(total_end)
-                        }
-                        _ => total_end,
-                    };
-                    let take = (end - from) as usize;
-                    let (part, tail) = rest.split_at_mut(take);
-                    readers.push(s.spawn(move || self.fill(from, part, mode, track_ref)));
-                    from = end;
-                    rest = tail;
-                }
-                let mut buffered = false;
-                let mut done = Ok(());
-                for r in readers {
-                    match r.join().expect("a reader thread") {
-                        Ok(used_cache) => buffered |= used_cache,
-                        Err(e) if done.is_ok() => done = Err(e),
-                        Err(_) => {}
-                    }
-                }
-                done.map(|()| buffered)
-            })?
+            self.fill_parallel(at, into, mode, track.as_deref(), primary, helpers)?
         };
         if buffered {
             evict_range(&self.cached, at, total_len);
         }
         Ok(())
+    }
+
+    /// Split at page boundaries and keep the first chunk.
+    fn fill_parallel(
+        &self,
+        at: u64,
+        into: &mut [u8],
+        mode: Backing<'_>,
+        track: Option<&Step>,
+        primary: ReadPermit<'_>,
+        mut helpers: Vec<ReadPermit<'_>>,
+    ) -> io::Result<bool> {
+        let total_len = into.len();
+        at.checked_add(total_len as u64)
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        let page = page_size();
+        let step = total_len.div_ceil(1 + helpers.len()).next_multiple_of(page);
+        let offset = (at % page as u64) as usize;
+        let padding = offset.next_multiple_of(page) - offset;
+        let (first, rest) = into.split_at_mut((step + padding).min(total_len));
+        let start = at + first.len() as u64;
+        // Keep failed spawns' chunks accessible to the caller.
+        let chunks: Vec<_> = rest.chunks_mut(step).map(Mutex::new).collect();
+        helpers.truncate(chunks.len());
+        let run = |i: usize| {
+            let from = start + (i * step) as u64;
+            let mut part = chunks[i].lock().unwrap_or_else(|e| e.into_inner());
+            self.fill(from, &mut part, mode, track)
+        };
+        std::thread::scope(|scope| {
+            let mut readers = Vec::with_capacity(helpers.len());
+            for (i, permit) in helpers.into_iter().enumerate() {
+                readers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _permit = permit;
+                    run(i)
+                }));
+            }
+            let mut done = self.fill(at, first, mode, track);
+            let readers: Vec<_> = readers
+                .into_iter()
+                .enumerate()
+                .map(|(i, reader)| reader.map_err(|_| run(i)))
+                .collect();
+            drop(primary);
+            let mut panic = None;
+            for reader in readers {
+                let result = match reader {
+                    Ok(handle) => handle.join(),
+                    Err(fallback) => Ok(fallback),
+                };
+                match result {
+                    Ok(Ok(used)) => done = done.map(|cached| cached || used),
+                    Ok(Err(e)) if done.is_ok() => done = Err(e),
+                    Err(p) if panic.is_none() => panic = Some(p),
+                    _ => {}
+                }
+            }
+            if let Some(p) = panic {
+                std::panic::resume_unwind(p);
+            }
+            done
+        })
     }
 
     /// Reads `into` through the OS cache, ticking `track` per chunk.
@@ -424,6 +540,6 @@ impl Filed for Span {
 
     fn read_at(&self, at: usize, into: &mut [u8], reads: Reads) -> io::Result<()> {
         assert!(at + into.len() <= self.bytes, "read past a tensor");
-        self.disk.read_one(self.at + at as u64, into, reads)
+        self.disk.read_ungated(self.at + at as u64, into, reads)
     }
 }
