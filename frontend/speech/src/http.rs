@@ -14,7 +14,7 @@ use std::time::Instant;
 use tessera_engine::Knobs;
 use tessera_engine::metrics::{RunningGuard, enter_request};
 use tessera_http::base64_decode_any;
-use tessera_http::{Body, Request, Response, decode_pct};
+use tessera_http::{Body, Peer, Request, Response, decode_pct};
 use tessera_tasks::api::{
     Model, Speech, SpeechInfo, SpeechParams, SpeechStep, TextSpeechReq, Tokens,
 };
@@ -807,12 +807,12 @@ fn run_speech(p: Prepared, mut on_pcm: impl FnMut(Vec<u8>) -> bool) -> Result<()
     Ok(())
 }
 
-fn run_buffered(p: Prepared) -> Response {
+fn run_buffered(p: Prepared, peer: &Peer) -> Response {
     let (as_wav, rate) = (p.as_wav, p.info.sample_rate);
     let mut all_pcm = Vec::new();
     match run_speech(p, |pcm| {
         all_pcm.extend_from_slice(&pcm);
-        true
+        !peer.disconnected()
     }) {
         Ok(()) => finish_audio(all_pcm, as_wav, rate),
         Err(resp) => resp,
@@ -856,13 +856,13 @@ fn run_streamed(p: Prepared) -> Response {
 
 fn handle_speech(
     model: &Model,
-    bytes: &[u8],
+    req: &Request,
     voices_dir: &Path,
     query_model: Option<&str>,
 ) -> Response {
-    match prepare_speech(model, bytes, voices_dir, query_model) {
+    match prepare_speech(model, &req.body, voices_dir, query_model) {
         Ok(p) if p.stream => run_streamed(p),
-        Ok(p) => run_buffered(p),
+        Ok(p) => run_buffered(p, &req.peer),
         Err(resp) => resp,
     }
 }
@@ -973,7 +973,7 @@ pub(crate) fn route_with(model: &Model, req: &Request, voices_dir: &Path) -> Res
     };
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v1/audio/speech") => {
-            handle_speech(model, &req.body, voices_dir, query_model.as_deref())
+            handle_speech(model, req, voices_dir, query_model.as_deref())
         }
         ("POST", "/v1/audio/voices") => {
             voices_create(model, &req.body, voices_dir, query_model.as_deref())
