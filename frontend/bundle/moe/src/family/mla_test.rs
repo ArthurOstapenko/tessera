@@ -310,3 +310,18 @@ fn glm_loop_rules() {
             .any(|s| s.name == "model.language_model.embed_tokens.weight")
     );
 }
+
+/// `n_group` and `topk_group` reach the router. Bad pairs fail.
+#[test]
+fn group_routing_keys() {
+    let with = |extra: &str| CONFIG.replacen('{', &format!("{{{extra},"), 1);
+    let c = config(&with(r#""n_group": 2, "topk_group": 1"#), 1, 8).unwrap();
+    assert_eq!((c.groups, c.keep_groups), (2, 1));
+    for bad in [
+        r#""n_group": 2"#,
+        r#""n_group": 2, "topk_group": 3"#,
+        r#""n_group": 4, "topk_group": 1"#,
+    ] {
+        assert!(config(&with(bad), 1, 8).is_err(), "{bad}");
+    }
+}

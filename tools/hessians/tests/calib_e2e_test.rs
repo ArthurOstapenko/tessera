@@ -22,6 +22,8 @@ fn toy_mla() -> mla::Config {
         dense_ffn: 16,
         experts: 4,
         top_k: 2,
+        groups: 1,
+        keep_groups: 1,
         route_scale: 2.5,
         index: None,
         eps: 1e-6,
