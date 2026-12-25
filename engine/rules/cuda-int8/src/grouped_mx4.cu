@@ -5,6 +5,7 @@
 #include "grouped_mx4_slab.cuh"
 #include "grouped_mx4_dm256.cuh"
 #include "grouped_mx4_planar.cuh"
+#include "grouped_mx4_tma.cuh"
 #include "grouped_mx4_bn128.cuh"
 #include "grouped_mx4_wide.cuh"
 #include "grouped_mx4_t3_res.cuh"
@@ -69,7 +70,7 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_PREFIX_BLK) v
     prim::block_sync();
     if (warp == 0u) {
         u32 tot = mx4_warp_scan_smem(off_s, experts, lane);
-        if (lane == 0u) offsets[experts] = tot;
+        if (lane == 0u) { offsets[experts] = tot; offsets[experts + 1u] = 0u; }
     } else if (warp == 1u) {
         u32 tot = mx4_warp_scan_smem(tm_s, experts, lane);
         if (lane == 0u) tile_meta[0] = tot;
@@ -937,7 +938,7 @@ extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
     DS41_MX4_DMR_DEF(STEM##p##S0, BN, THR, MB, false, true, OF)                                    \
     DS41_MX4_DMR_DEF(STEM##p##S1, BN, THR, MB, true, true, OF)
 
-#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32)
+#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32) && !defined(DS41_MX4_ONLY_TMA)
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bf16, false, DS41_MX4_TILE)
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_f32, true, DS41_MX4_TILE)
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bm64_bf16, false, 64u)

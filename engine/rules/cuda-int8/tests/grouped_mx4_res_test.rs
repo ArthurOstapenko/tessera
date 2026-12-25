@@ -404,3 +404,38 @@ fn dmr_slab_l2_parity() {
         }
     });
 }
+
+#[test]
+#[rustfmt::skip]
+fn guq_tma_parity() {
+    let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    mx4::with_cuda(|cp, run_p| {
+        let (mut rng, pins) = (Noise(0x746D_6133), mx4::io_pins(mx4p, true));
+        let ks = ["cuda_grouped_mx4:gu_tma=1", "cuda_grouped_mx4:gu_tma_rows=0", "cuda_grouped_mx4:gu_tma_rpe=0", "cuda_grouped_mx4:gu_bm64_rpe=0"];
+        for (r, h, lim, hot, graphs) in [(52u64, 512u64, 10.0f32, false, false), (193, 1536, 10.0, true, false), (512, 1024, 0.0, true, true)] {
+            let tk = if graphs { 1u64 } else { 6 };
+            let g = mx4::moe_down_graph(r, [8, tk, h, 576], lim);
+            let plan = lower(&g, 0, &[(Rows, r)], &mx4::mx4_dev(&cp, pins.clone(), &ks)).unwrap();
+            assert!(has_entry(&plan, "ds41_mx4_guq_tma") && has_def(&plan, "DS41_MX4_GM 6"));
+            let mut exe = run_p(plan);
+            exe.launching(Launching { graphs, pdl: false });
+            if graphs {
+                let ws = [[8, 576, h as usize], [8, 576, h as usize], [8, h as usize, 576]].map(|s| pack_wt(mx4, s.into(), &mut rng).1);
+                for (i, w) in ws.iter().enumerate() { exe.load_weight(i as u32, w).unwrap(); }
+                let p_ref = lower(&g, 0, &[(Rows, r)], &mx4::mx4_dev(&cp, pins.clone(), &["cuda_grouped_mx4:gu_tma=0", "cuda_grouped_mx4:gu_bm64_rpe=0"])).unwrap();
+                let mut ref_exe = run_p(p_ref);
+                for (i, w) in ws.iter().enumerate() { ref_exe.load_weight(i as u32, w).unwrap(); }
+                for rep in 0..3u32 {
+                    let x: Vec<f32> = (0..r as usize * h as usize).map(|_| rng.draw() * 0.25).collect();
+                    let ids: Vec<u32> = (0..r as usize).map(|i| ((i * 5 + rep as usize) % 3) as u32).collect();
+                    let gs: Vec<f32> = (0..r as usize).map(|i| 0.1 + 0.03 * ((i + rep as usize) % 7) as f32).collect();
+                    let ins = [Tensor::f32(vec![r as usize, h as usize], BF16_FORM.roundtrip(&x)), Tensor::u32(vec![r as usize, 1], ids), Tensor::f32(vec![r as usize, 1], gs)];
+                    let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+                    assert_eq!(exe.run(&vs).unwrap()[0].bytes(), ref_exe.run(&vs).unwrap()[0].bytes(), "tma graph replay={rep}");
+                }
+            } else {
+                mx4::check_moe_parity(&g, exe, mx4, &mut rng, moe_cfg([r as usize, 8, 6, h as usize, 576], false, hot), &format!("tma r={r} h={h}"));
+            }
+        }
+    });
+}

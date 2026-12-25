@@ -2,9 +2,74 @@
 
 use crate::grouped_mx4::{GroupedMx4, Mx4Tune, gemm_n_tile, gemm_threads};
 use crate::grouped_mx4_prep::{
-    BN_WIDE, DMR_MAX_M, PickSite, THREADS, TILE, dmix_evict_eff, dmix_gn_eff, use_dmix_bn256_raw,
+    BK, BN_GU96, BN_WIDE, DMR_MAX_M, PickSite, THREADS, TILE, use_dmix_bn256_raw,
 };
 use tessera_lower::{Arg, L2Policy, Launch, Shape, Slot, Step};
+
+const DMIX_GN_AUTO: u32 = 5;
+pub(crate) const THREADS_TMA: usize = 416;
+pub(crate) const SMEM_GU_TMA: usize = 93_184;
+
+fn dmix_gn_eff(
+    req: Option<usize>,
+    site: &PickSite,
+    sm121: bool,
+    res: u8,
+    x_rows: u64,
+    max_rpe: usize,
+) -> u32 {
+    if let Some(v) = req {
+        return v as u32;
+    }
+    if sm121 && matches!(res, 2 | 3) && x_rows <= 4096 {
+        1
+    } else if site.planar
+        && res == 2
+        && max_rpe != 0
+        && site.rows <= site.count().saturating_mul(max_rpe)
+    {
+        DMIX_GN_AUTO
+    } else {
+        0
+    }
+}
+
+fn dmix_evict_eff(req: Option<usize>, _planar: bool, sm121: bool, res: u8, x_rows: u64) -> u32 {
+    if let Some(v) = req {
+        return v as u32;
+    }
+    if !sm121 {
+        0
+    } else if matches!(res, 2 | 3) {
+        u32::from(x_rows >= 6144)
+    } else {
+        1 + u32::from(x_rows <= 1024)
+    }
+}
+
+/// Whether a planar gate+up site uses 3D TMA.
+pub(crate) fn gu_tma_ok(
+    tune: &Mx4Tune,
+    site: &PickSite,
+    x_rows: usize,
+    is_swiglu: bool,
+    tile_m: usize,
+    x_mode: u8,
+) -> bool {
+    tune.gu_tma() != 0
+        && site.planar
+        && is_swiglu
+        && tile_m == TILE
+        && x_mode != 1
+        && x_rows > 0
+        && site.count() > 0
+        && site.n() > 0
+        && site.k() > 0
+        && site.n().is_multiple_of(BN_GU96)
+        && site.k().is_multiple_of(512)
+        && x_rows >= tune.gu_tma_rows()
+        && site.rows >= site.count().saturating_mul(tune.gu_tma_rpe())
+}
 
 impl GroupedMx4 {
     /// Applies down-mix and persisting-L2 N-slab settings to `self`.
@@ -271,9 +336,9 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
         _ => in_rows * (k.k / 4),
     };
     let meta_off = if need_cap {
-        off_start + k.count + 2 + 2 * k.max_tiles
+        off_start + k.count + 3 + 2 * k.max_tiles
     } else {
-        off_start + k.count + 1
+        off_start + k.count + 2
     };
     let th = gemm_threads(k);
     if k.dmix_slab > 0 {
@@ -311,6 +376,14 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
         args.push(Arg::count(repeat_arg));
         if k.fused {
             args.push(Arg::value(&lim));
+            if k.gu_bn96 == 4 {
+                let x_stride = if k.x_mode == 2 { k.k + k.k / BK } else { k.k };
+                args.extend([
+                    Arg::count(k.count),
+                    Arg::count(in_rows),
+                    Arg::count(x_stride),
+                ]);
+            }
         } else if k.relu2 {
             args.push(Arg::value(&lim));
             args.push(Arg::count(k.relu2_flags as usize));
@@ -326,9 +399,20 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
         }
         args
     };
+    let shape = if k.gu_bn96 == 4 {
+        let total = k.n.div_ceil(n_tile) * y_tiles;
+        let ctas = if k.units > 0 {
+            k.units.min(total)
+        } else {
+            total
+        };
+        Shape::grid((ctas.max(1), 1), th)
+    } else {
+        Shape::grid((k.n.div_ceil(n_tile), y_tiles), th)
+    };
     let main = Launch {
         args: make_args(k.k, k.repeat),
-        shape: Shape::grid((k.n.div_ceil(n_tile), y_tiles), th),
+        shape,
     };
     if in_place || k.gu_q || (!k.shared && k.dmix_topk == 0) {
         return vec![main];

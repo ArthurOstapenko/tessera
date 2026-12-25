@@ -381,10 +381,12 @@ pub(super) mod tma {
     use std::sync::OnceLock;
 
     const DATA_TYPE_U8: c_int = 0;
+    const DATA_TYPE_16U4_ALIGN16B: c_int = 14;
     const INTERLEAVE_NONE: c_int = 0;
     const SWIZZLE_NONE: c_int = 0;
     const SWIZZLE_128B: c_int = 3;
     const L2_PROMOTE_128B: c_int = 2;
+    const L2_PROMOTE_256B: c_int = 3;
     const OOB_FILL_NONE: c_int = 0;
 
     /// Hardware 128-byte TMA descriptor in driver layout.
@@ -421,14 +423,14 @@ pub(super) mod tma {
         TMA.get_or_init(|| TmaTable::open(&[]).ok()).as_ref()
     }
 
-    /// Encodes a tiled `RANK`-D `u8` hardware TMA descriptor.
-    pub(crate) fn encode_u8<const RANK: usize>(
+    /// Encodes a tiled `RANK`-D hardware TMA descriptor.
+    pub(crate) fn encode_tiled<const RANK: usize>(
         driver: &Driver,
         addr: u64,
         dims: [u64; RANK],
         strides: [u64; RANK],
         box_dim: [u32; RANK],
-        swizzle: c_int,
+        fmt: [c_int; 3],
     ) -> Result<TensorMap, Error> {
         let tma = table().ok_or_else(|| Error::Cuda("CUDA TMA driver API unavailable".into()))?;
         let mut map = TensorMap::default();
@@ -436,7 +438,7 @@ pub(super) mod tma {
         let code = unsafe {
             (tma.encode_tiled)(
                 &mut map,
-                DATA_TYPE_U8,
+                fmt[0],
                 RANK as u32,
                 addr as *mut c_void,
                 dims.as_ptr(),
@@ -444,8 +446,8 @@ pub(super) mod tma {
                 box_dim.as_ptr(),
                 elem_strides.as_ptr(),
                 INTERLEAVE_NONE,
-                swizzle,
-                L2_PROMOTE_128B,
+                fmt[1],
+                fmt[2],
                 OOB_FILL_NONE,
             )
         };
@@ -455,24 +457,76 @@ pub(super) mod tma {
 
     fn encode_mxfp8p(driver: &Driver, w_ptr: u64, n: u32, k: u32) -> Result<[TensorMap; 2], Error> {
         let (nu, ku) = (n as u64, k as u64);
-        let code_map = encode_u8(
+        let code_map = encode_tiled(
             driver,
             w_ptr + 128,
             [ku, nu],
             [ku, 0],
             [128, 128],
-            SWIZZLE_128B,
+            [DATA_TYPE_U8, SWIZZLE_128B, L2_PROMOTE_128B],
         )?;
         let ks = ku >> 5;
-        let scale_map = encode_u8(
+        let scale_map = encode_tiled(
             driver,
             w_ptr + 128 + nu * ku,
             [ks, nu],
             [ks, 0],
             [16, 128],
-            SWIZZLE_NONE,
+            [DATA_TYPE_U8, SWIZZLE_NONE, L2_PROMOTE_128B],
         )?;
         Ok([code_map, scale_map])
+    }
+
+    /// Whether `name` expects MXFP4 3D TMA descriptors.
+    pub(crate) fn mx4_tma_layout(name: &str) -> bool {
+        name == "ds41_mx4_guq_tma"
+    }
+
+    fn encode_mx4_tma(
+        driver: &Driver,
+        args: &KernelArgs,
+        maps: &mut [TensorMap; 6],
+    ) -> Result<usize, Error> {
+        let (xq, wg, wu) = (arg_ptr(args, 0)?, arg_ptr(args, 2)?, arg_ptr(args, 3)?);
+        let (n, k, stride) = (
+            arg_u32(args, 9)? as u64,
+            arg_u32(args, 10)? as u64,
+            arg_u32(args, 11)? as u64,
+        );
+        let (count, in_rows, x_stride) = (
+            arg_u32(args, 14)? as u64,
+            arg_u32(args, 15)? as u64,
+            arg_u32(args, 16)? as u64,
+        );
+        let (q_rb, s_rb) = (k >> 1, k >> 5);
+        let (exp_q, exp_b) = (stride * q_rb, stride * (q_rb + s_rb));
+        for (i, w) in [wg, wu].into_iter().enumerate() {
+            maps[2 * i] = encode_tiled(
+                driver,
+                w,
+                [k, n, count],
+                [q_rb, exp_b, 0],
+                [128, 96, 1],
+                [DATA_TYPE_16U4_ALIGN16B, SWIZZLE_128B, L2_PROMOTE_256B],
+            )?;
+            maps[2 * i + 1] = encode_tiled(
+                driver,
+                w + exp_q,
+                [s_rb, n, count],
+                [s_rb, exp_b, 0],
+                [16, 96, 1],
+                [DATA_TYPE_U8, SWIZZLE_NONE, L2_PROMOTE_128B],
+            )?;
+        }
+        maps[4] = encode_tiled(
+            driver,
+            xq,
+            [k, in_rows],
+            [x_stride, 0],
+            [128, 1],
+            [DATA_TYPE_U8, SWIZZLE_128B, L2_PROMOTE_128B],
+        )?;
+        Ok(5)
     }
 
     fn arg_ptr(args: &KernelArgs, idx: usize) -> Result<u64, Error> {
@@ -500,13 +554,16 @@ pub(super) mod tma {
         }
     }
 
-    /// Encodes `CUtensorMap` parameters for WS128 planar TMA kernels.
+    /// Encodes `CUtensorMap` parameters for CUDA TMA kernels.
     pub(crate) fn encode_maps(
         driver: &Driver,
         name: &str,
         args: &KernelArgs,
         maps: &mut [TensorMap; 6],
     ) -> Result<usize, Error> {
+        if mx4_tma_layout(name) {
+            return encode_mx4_tma(driver, args, maps);
+        }
         let Some((count, k_idx, n_base)) = ws128_layout(name)? else {
             return Ok(0);
         };

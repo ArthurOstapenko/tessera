@@ -945,7 +945,7 @@ static __device__ __forceinline__ void mx4_gu_q_bn96_s3_k(
                                 sm);                                                               \
     }
 
-#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32)
+#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32) && !defined(DS41_MX4_ONLY_TMA)
 DS41_MX4_GUQ_DEF(ds41_mx4_guq_bm256, DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS, 256u, 32u, 64u, 36u,
                  1u, __shared__ mx4_smem_gu256 sm, mx4_gu_q_bm256_k)
 DS41_MX4_GUQ_DEF(ds41_mx4_guq_bn96, DS41_MX4_THREADS_96, DS41_MX4_MIN_BLK_96, 128u, 96u, 32u, 100u,
@@ -975,7 +975,7 @@ extern "C" __global__ void ds41_mx4_guq_bn96s3(
     u32, u32, u32, u32, float) {}
 #endif
 
-#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32)
+#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32) && !defined(DS41_MX4_ONLY_TMA)
 DS41_MX4_DMRES_DEF(ds41_mx4_dmres_bf16, false, false)
 DS41_MX4_DMRES_DEF(ds41_mx4_dmres_f32, true, false)
 DS41_MX4_DMRES_DEF(ds41_mx4_dmres_sq_bf16, false, true)

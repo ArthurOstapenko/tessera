@@ -376,7 +376,11 @@ fn opt_in_counts_static() {
 
 #[test]
 fn ws128_layout_rejects_unknown() {
-    use super::driver::tma::ws128_layout;
+    use super::driver::tma::{TensorMap, mx4_tma_layout, ws128_layout};
+    assert_eq!(std::mem::size_of::<TensorMap>(), 128);
+    assert_eq!(std::mem::align_of::<TensorMap>(), 64);
+    assert!(mx4_tma_layout("ds41_mx4_guq_tma"));
+    assert!(!mx4_tma_layout("ds41_mx4_guq_bn96p"));
     assert_eq!(ws128_layout("cuda_mxfp8p_128_plain").unwrap(), None);
     for (name, want) in [
         ("cuda_mxfp8p_ws128_plain", (1, 5, 4)),
