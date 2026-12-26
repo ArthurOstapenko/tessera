@@ -117,7 +117,7 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
     let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
         return;
     };
-    let (seqs, ctx, group_topk, cand_topk) = (2u64, 256u64, 6u64, 24usize);
+    let (seqs, ctx, group_topk, cand_topk) = (2u64, 384u64, 6u64, 24usize);
     let mut g = index_graph_heads(heads, seqs, ctx, group_topk, cand_topk as u64);
     if eps < 0.0 {
         for n in &mut g.nodes {
@@ -161,9 +161,10 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
         check_candidates(&want, &got, inputs[6].len(), cand_topk, tag, min_overlap);
     };
 
-    // Single-slot and mixed-slot prefill parity.
+    // Single-slot, multi-chunk, and mixed-slot prefill parity.
     let cases: Vec<(&str, Vec<u32>, Vec<u32>)> = vec![
         ("single_slot_48", vec![0u32; 48], (0u32..48).collect()),
+        ("single_slot_300", vec![0u32; 300], (0u32..300).collect()),
         (
             "mixed_2slot_64",
             (0..64).map(|i| (i % 2) as u32).collect(),

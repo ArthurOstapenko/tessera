@@ -198,21 +198,41 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
             prim::block_sync();
         }
         if (ratio <= 64u) {
+            __shared__ u32 s_hit[4];
             u64 seen = 0ull;
             u32 left = ratio;
-            for (int r = int(rows) - 1; r >= 0 && left > 0u; r--) {
-                if (slots[r] != s) continue;
-                if (u32(r) + 1u < rows && slots[r + 1] == s && positions[r + 1] == positions[r]) continue;
-                u32 sub = positions[r] % ratio;
-                u64 bit = 1ull << sub;
-                if ((seen & bit) != 0ull) continue;
-                seen |= bit;
-                left--;
-                u64 rbase = raw_slot + u64(sub) * 2ull * u64(dim);
-                u64 src = u64(r) * u64(dim);
-                for (u32 d = tid; d < dim; d += 128u) {
-                    raw_out[rbase + d] = gi_load_f(kv, src + d, kv_bf16);
-                    raw_out[rbase + dim + d] = gi_load_f(kg, src + d, kg_bf16);
+            u32 warp = tid >> 5u;
+            u32 lane = tid & 31u;
+            for (int end = int(rows); end > 0 && left > 0u; end -= 128) {
+                int r = end - 1 - int(tid);
+                bool hit = false;
+                if (r >= 0 && slots[r] == s) {
+                    hit = !(u32(r) + 1u < rows && slots[r + 1] == s && positions[r + 1] == positions[r]);
+                }
+                u32 wm = __ballot_sync(0xFFFFFFFFu, hit);
+                if (lane == 0u) s_hit[warp] = wm;
+                prim::block_sync();
+                u32 masks[4] = {s_hit[0], s_hit[1], s_hit[2], s_hit[3]};
+                prim::block_sync();
+                if ((masks[0] | masks[1] | masks[2] | masks[3]) == 0u) continue;
+                for (u32 w = 0u; w < 4u && left > 0u; w++) {
+                    u32 m = masks[w];
+                    while (m != 0u && left > 0u) {
+                        u32 bit_i = __ffs(m) - 1u;
+                        m &= m - 1u;
+                        u32 rr = u32(end - 1) - ((w << 5u) | bit_i);
+                        u32 sub = positions[rr] % ratio;
+                        u64 bit = 1ull << sub;
+                        if ((seen & bit) != 0ull) continue;
+                        seen |= bit;
+                        left--;
+                        u64 rbase = raw_slot + u64(sub) * 2ull * u64(dim);
+                        u64 src = u64(rr) * u64(dim);
+                        for (u32 d = tid; d < dim; d += 128u) {
+                            raw_out[rbase + d] = gi_load_f(kv, src + d, kv_bf16);
+                            raw_out[rbase + dim + d] = gi_load_f(kg, src + d, kg_bf16);
+                        }
+                    }
                 }
             }
         } else {

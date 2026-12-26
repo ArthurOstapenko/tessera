@@ -111,6 +111,13 @@ static __device__ __forceinline__ bool gi_qt_init(
     u32 j_end = min(j_begin + tile_groups, max_groups);
     if (r0 >= nm || j_begin >= j_end) return false;
     u32 nr = min(nm - r0, 8u);
+    u32 lane8 = tid & 7u;
+    u32 max_cg = (lane8 < nr) ? min(positions[m0 + r0 + lane8] / ratio, max_groups) : 0u;
+#pragma unroll
+    for (u32 o = 1u; o < 8u; o <<= 1u) {
+        max_cg = max(max_cg, __shfl_xor_sync(0xFFFFFFFFu, max_cg, o));
+    }
+    if ((!TREE && max_cg < group_topk) || j_begin >= max_cg) return false;
     if (tid < 8u) {
         u32 ok = tid < nr;
         u32 m = m0 + r0 + tid;
@@ -177,12 +184,26 @@ static __device__ __forceinline__ void gi_qt_load_k_fp8(
     u32 kr = tid >> 3u;
     u32 c = tid & 7u;
     u32 g = j0 + kr;
-    uint4 val = make_uint4(0u, 0u, 0u, 0u);
+    u64 tok0 = u64(j0) * u64(ratio);
+    u32 span = 32u * ratio;
+    u32 pg_sz = (page_shift > 0u && page_shift < 32u) ? (1u << page_shift) : 0u;
+    bool one_page = (pg_sz != 0u) && (span <= pg_sz) && ((u32(tok0) & (pg_sz - 1u)) + span <= pg_sz);
+    u32 page0 = (one_page && j0 < lim)
+        ? (__ldg(page_table + u64(slot) * u64(ctx_param) + (tok0 >> page_shift)) & 0x3FFFFFFFu)
+        : 0u;
+    u32 bytes = (g < lim) ? 16u : 0u;
+    const u8* gp = static_cast<const u8*>(grp);
+    const u8* src = gp;
     if (g < lim) {
-        u64 off = kv_row_at(page_table, slot, g * ratio, ctx_param, page_shift) * (128ull / u64(ratio));
-        val = __ldg(reinterpret_cast<const uint4*>(static_cast<const u8*>(grp) + off + u64(c) * 16ull));
+        u64 tok = u64(g) * u64(ratio);
+        u64 row_idx = one_page
+            ? ((u64(page0) << page_shift) | (tok & u64(pg_sz - 1u)))
+            : kv_row_at(page_table, slot, u32(tok), ctx_param, page_shift);
+        u64 off = row_idx * (128ull / u64(ratio));
+        src = gp + off + (u64(c) << 4u);
     }
-    *reinterpret_cast<uint4*>(&dst[kr][(c ^ (kr & 7u)) << 4u]) = val;
+    attn_cp_async16(&dst[kr][(c ^ (kr & 7u)) << 4u], src, bytes);
+    attn_cp_commit();
 }
 
 static __device__ __forceinline__ void gi_qt_load_k(
@@ -232,6 +253,20 @@ static __device__ __forceinline__ void gi_relu_pair(
     out[1] = fmaxf(s[1], 0.0f) * w0 + fmaxf(s[3], 0.0f) * w8;
 }
 
+static __device__ __forceinline__ void gi_qt_store_pair(
+    float* scores, u64 out_off, u32 j0, u32 j_end, u32 my_comp, u32 rg, u32 t, float q0, float q1) {
+    if (rg >= 4u) return;
+    u32 c = ((rg & 1u) << 1u) | (rg >> 1u);
+    u32 k0 = j0 + (c << 3u) + (t << 1u);
+    u32 lim = (my_comp < j_end) ? my_comp : j_end;
+    if (k0 + 1u < lim && ((out_off + k0) & 1ull) == 0ull) {
+        *reinterpret_cast<float2*>(scores + out_off + k0) = make_float2(q0, q1);
+    } else {
+        if (k0 < lim) scores[out_off + k0] = q0;
+        if (k0 + 1u < lim) scores[out_off + k0 + 1u] = q1;
+    }
+}
+
 static __device__ __forceinline__ void gi_qt_reduce_store(
     const float acc[8], float* scores, u64 out_off, u32 j0, u32 j_end, u32 my_comp, u32 rg, u32 t) {
     bool hi1 = (rg & 1u) != 0u;
@@ -244,16 +279,7 @@ static __device__ __forceinline__ void gi_qt_reduce_store(
     float q1 = (hi2 ? p3 : p1) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p1 : p3, 8u);
     q0 += __shfl_xor_sync(0xFFFFFFFFu, q0, 16u);
     q1 += __shfl_xor_sync(0xFFFFFFFFu, q1, 16u);
-    if (rg >= 4u) return;
-    u32 c = ((rg & 1u) << 1u) | (rg >> 1u);
-    u32 k0 = j0 + (c << 3u) + (t << 1u);
-    u32 lim = (my_comp < j_end) ? my_comp : j_end;
-    if (k0 + 1u < lim && ((out_off + k0) & 1ull) == 0ull) {
-        *reinterpret_cast<float2*>(scores + out_off + k0) = make_float2(q0, q1);
-    } else {
-        if (k0 < lim) scores[out_off + k0] = q0;
-        if (k0 + 1u < lim) scores[out_off + k0 + 1u] = q1;
-    }
+    gi_qt_store_pair(scores, out_off, j0, j_end, my_comp, rg, t, q0, q1);
 }
 
 template <typename SM, bool TREE, typename LoadQ, typename LoadK, typename ScoreTile>
@@ -394,10 +420,11 @@ static __device__ __forceinline__ void gi_score_tc_body(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 static __device__ __forceinline__ void gi_load_q_mx8(
     const void* q, const void* hw, u32 m, u32 heads, u32 h0, u32 rg, u32 t, u32 lane,
-    u32 q_bf16, u32 hw_bf16, u32 qr[4][4], u32 qsc[4], float& w0, float& w8) {
+    u32 q_bf16, u32 hw_bf16, u32 qr[4][4], u32& q_sa, float& w0, float& w8) {
     u64 qb = u64(m) * u64(heads) * 128ull + u64(h0) * 128ull;
     u64 qr0 = qb + u64(rg) * 128ull;
     u64 qr8 = qb + u64(rg + 8u) * 128ull;
+    u32 sa_pack = 0u;
 #pragma unroll
     for (u32 ds = 0u; ds < 4u; ds++) {
         u32 k0 = (ds << 5u) + (t << 2u);
@@ -408,30 +435,32 @@ static __device__ __forceinline__ void gi_load_q_mx8(
         float inv0, inv1;
         u32 sc0 = mla_max4_scale(a0, b0, inv0);
         u32 sc1 = mla_max4_scale(a1, b1, inv1);
-        qsc[ds] = (lane & 1u) ? sc1 : sc0;
+        sa_pack |= (((lane & 1u) ? sc1 : sc0) & 0xFFu) << (ds << 3u);
         qr[ds][0] = mla_pack4_fp8(a0, inv0);
         qr[ds][1] = mla_pack4_fp8(a1, inv1);
         qr[ds][2] = mla_pack4_fp8(b0, inv0);
         qr[ds][3] = mla_pack4_fp8(b1, inv1);
     }
+    q_sa = sa_pack;
     w0 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg, hw_bf16);
     w8 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg + 8u, hw_bf16);
 }
 
 static __device__ __forceinline__ void gi_mma_mx8_16h(
-    const u8 k_smem[32][128], const u32 qr[4][4], const u32 qsc[4], float w0, float w8,
+    const u8 k_smem[32][128], const u32 qr[4][4], u32 q_sa, float w0, float w8,
     u32 krow0, u32 k_ch_bit, u32 l_row7, float acc[8], bool first) {
     float s0[4] = {}, s1[4] = {}, s2[4] = {}, s3[4] = {};
 #pragma unroll
     for (u32 ds = 0u; ds < 4u; ds++) {
         u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
+        u32 sa = q_sa >> (ds << 3u);
         u32 kb[4];
         attn_ldm_x4(kb, &k_smem[krow0][k_sw]);
-        mma::mma_mx8(s0, qr[ds], kb, qsc[ds], 0x7F7F7F7Fu);
-        mma::mma_mx8(s1, qr[ds], kb + 2u, qsc[ds], 0x7F7F7F7Fu);
+        mma::mma_mx8(s0, qr[ds], kb, sa, 0x7F7F7F7Fu);
+        mma::mma_mx8(s1, qr[ds], kb + 2u, sa, 0x7F7F7F7Fu);
         attn_ldm_x4(kb, &k_smem[krow0 + 16u][k_sw]);
-        mma::mma_mx8(s2, qr[ds], kb, qsc[ds], 0x7F7F7F7Fu);
-        mma::mma_mx8(s3, qr[ds], kb + 2u, qsc[ds], 0x7F7F7F7Fu);
+        mma::mma_mx8(s2, qr[ds], kb, sa, 0x7F7F7F7Fu);
+        mma::mma_mx8(s3, qr[ds], kb + 2u, sa, 0x7F7F7F7Fu);
     }
     float part[8];
     gi_relu_pair(part + 0u, s0, w0, w8);
@@ -442,6 +471,84 @@ static __device__ __forceinline__ void gi_mma_mx8_16h(
     for (u32 u = 0u; u < 8u; u++) acc[u] = first ? part[u] : (acc[u] + part[u]);
 }
 
+static __device__ __forceinline__ void gi_relu_add(
+    float out[2], const float s[4], float w0, float w8) {
+    out[0] += fmaxf(s[0], 0.0f) * w0 + fmaxf(s[2], 0.0f) * w8;
+    out[1] += fmaxf(s[1], 0.0f) * w0 + fmaxf(s[3], 0.0f) * w8;
+}
+
+template <bool FLUSH_PREV>
+static __device__ __forceinline__ void gi_mma_mx8_32h_pipe(
+    const u8 k_smem[32][128], const u32 qr[2][4][4], const u32 q_sa[2], const float w0[2],
+    const float w8[2], u32 krow0, u32 k_ch_bit, u32 l_row7, float acc[8], float* scores,
+    u64 out_off, u32 prev_j0, u32 j_end, u32 my_comp, u32 rg, u32 t) {
+    u32 krow1 = krow0 + 16u;
+    u32 kb[4];
+    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, q0 = 0.0f, q1 = 0.0f;
+    {
+        float s0[2][4] = {}, s1[2][4] = {};
+        attn_ldm_x4(kb, &k_smem[krow0][(k_ch_bit ^ l_row7) << 4u]);
+#pragma unroll
+        for (u32 ds = 0u; ds < 4u; ds++) {
+            u32 sa0 = q_sa[0] >> (ds << 3u), sa1 = q_sa[1] >> (ds << 3u);
+            mma::mma_mx8(s0[0], qr[0][ds], kb, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[0], qr[1][ds], kb, sa1, 0x7F7F7F7Fu);
+            if constexpr (FLUSH_PREV) {
+                if (ds == 0u) {
+                    bool hi1 = (rg & 1u) != 0u;
+                    p0 = (hi1 ? acc[4] : acc[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[0] : acc[4], 4u);
+                    p1 = (hi1 ? acc[5] : acc[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[1] : acc[5], 4u);
+                } else if (ds == 1u) {
+                    bool hi2 = (rg & 2u) != 0u;
+                    q0 = (hi2 ? p2 : p0) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p0 : p2, 8u);
+                    q1 = (hi2 ? p3 : p1) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? p1 : p3, 8u);
+                } else if (ds == 2u) {
+                    gi_qt_store_pair(scores, out_off, prev_j0, j_end, my_comp, rg, t, q0, q1);
+                }
+            }
+            mma::mma_mx8(s0[1], qr[0][ds], kb + 2u, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[1], qr[1][ds], kb + 2u, sa1, 0x7F7F7F7Fu);
+            if (ds < 3u) {
+                attn_ldm_x4(kb, &k_smem[krow0][((((ds + 1u) << 1u) | k_ch_bit) ^ l_row7) << 4u]);
+            } else {
+                attn_ldm_x4(kb, &k_smem[krow1][(k_ch_bit ^ l_row7) << 4u]);
+            }
+            if constexpr (FLUSH_PREV) {
+                if (ds == 0u) {
+                    bool hi1 = (rg & 1u) != 0u;
+                    p2 = (hi1 ? acc[6] : acc[2]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[2] : acc[6], 4u);
+                    p3 = (hi1 ? acc[7] : acc[3]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? acc[3] : acc[7], 4u);
+                } else if (ds == 1u) {
+                    q0 += __shfl_xor_sync(0xFFFFFFFFu, q0, 16u);
+                    q1 += __shfl_xor_sync(0xFFFFFFFFu, q1, 16u);
+                }
+            }
+        }
+        gi_relu_pair(acc + 0u, s0[0], w0[0], w8[0]);
+        gi_relu_add(acc + 0u, s1[0], w0[1], w8[1]);
+        gi_relu_pair(acc + 2u, s0[1], w0[0], w8[0]);
+        gi_relu_add(acc + 2u, s1[1], w0[1], w8[1]);
+    }
+    {
+        float s0[2][4] = {}, s1[2][4] = {};
+#pragma unroll
+        for (u32 ds = 0u; ds < 4u; ds++) {
+            u32 sa0 = q_sa[0] >> (ds << 3u), sa1 = q_sa[1] >> (ds << 3u);
+            mma::mma_mx8(s0[0], qr[0][ds], kb, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[0], qr[1][ds], kb, sa1, 0x7F7F7F7Fu);
+            mma::mma_mx8(s0[1], qr[0][ds], kb + 2u, sa0, 0x7F7F7F7Fu);
+            mma::mma_mx8(s1[1], qr[1][ds], kb + 2u, sa1, 0x7F7F7F7Fu);
+            if (ds < 3u) {
+                attn_ldm_x4(kb, &k_smem[krow1][((((ds + 1u) << 1u) | k_ch_bit) ^ l_row7) << 4u]);
+            }
+        }
+        gi_relu_pair(acc + 4u, s0[0], w0[0], w8[0]);
+        gi_relu_add(acc + 4u, s1[0], w0[1], w8[1]);
+        gi_relu_pair(acc + 6u, s0[1], w0[0], w8[0]);
+        gi_relu_add(acc + 6u, s1[1], w0[1], w8[1]);
+    }
+}
+
 template <bool TREE>
 static __device__ __forceinline__ void gi_score_mx8_body(
     gi_qt_mx8_smem& sm, const void* q, const void* hw, const void* grp,
@@ -449,46 +556,109 @@ static __device__ __forceinline__ void gi_score_mx8_body(
     const u32* page_table, u32 m0, u32 nm, u32 seqs, u32 max_groups,
     u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
     u32 q_bf16, u32 hw_bf16) {
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 r0 = 0u;
+    if (!gi_qt_init<gi_qt_mx8_smem, TREE>(
+            sm, slots, positions, parents, m0, nm, seqs, max_groups, ratio, group_topk,
+            tile_groups, tid, r0))
+        return;
+    u32 lm = r0 + warp;
+    u32 rg = lane >> 2u;
+    u32 t = lane & 3u;
+    u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
+    bool q_active = TREE ? (sm.j_begin < my_comp) : (my_comp >= group_topk && sm.j_begin < my_comp);
     u32 qr[2][4][4];
-    u32 qsc[2][4];
+    u32 q_sa[2] = {0u, 0u};
     float w0[2] = {}, w8[2] = {};
-    gi_qt_run<gi_qt_mx8_smem, TREE>(
-        sm, slots, positions, parents, scores, m0, nm, seqs, max_groups, ratio, group_topk,
-        tile_groups,
-        [&](u32 m, u32 rg, u32 t, u32 lane) {
+    if (q_active) {
+        gi_load_q_mx8(
+            q, hw, m0 + lm, heads, 0u, rg, t, lane, q_bf16, hw_bf16, qr[0], q_sa[0], w0[0], w8[0]);
+        if (heads >= 32u) {
             gi_load_q_mx8(
-                q, hw, m, heads, 0u, rg, t, lane, q_bf16, hw_bf16, qr[0], qsc[0], w0[0], w8[0]);
-            if (heads >= 32u) {
-                gi_load_q_mx8(
-                    q, hw, m, heads, 16u, rg, t, lane, q_bf16, hw_bf16, qr[1], qsc[1], w0[1],
-                    w8[1]);
-            }
-        },
-        [&](u32 st, u32 j, u32 tid) {
+                q, hw, m0 + lm, heads, 16u, rg, t, lane, q_bf16, hw_bf16, qr[1], q_sa[1], w0[1],
+                w8[1]);
+        }
+    }
+    u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
+    u32 k_ch_bit = (lane >> 3u) & 1u;
+    u32 l_row7 = lane & 7u;
+    u64 out_off = u64(lm) * u64(max_groups);
+    u32 passes = sm.same_slot ? 1u : sm.nr;
+    for (u32 pass = 0u; pass < passes; pass++) {
+        gi_qt_pass_begin(sm, slots, m0, pass, tid);
+        u32 st = 0u;
+        u32 j0 = sm.j_begin;
+        if (j0 < sm.j_lim) {
             gi_qt_load_k_fp8(
-                grp, sm.k[st], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j, sm.lim,
+                grp, sm.k[0], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0, sm.lim,
                 tid);
-        },
-        [&](u32 st, u32 m, u32 rg, u32 t, u32 lane, u32 krow0, float acc[8]) {
-            u32 k_ch_bit = (lane >> 3u) & 1u;
-            u32 l_row7 = lane & 7u;
-            gi_mma_mx8_16h(
-                sm.k[st], qr[0], qsc[0], w0[0], w8[0], krow0, k_ch_bit, l_row7, acc, true);
-            if (heads >= 32u) {
-                gi_mma_mx8_16h(
-                    sm.k[st], qr[1], qsc[1], w0[1], w8[1], krow0, k_ch_bit, l_row7, acc, false);
-            }
-            if (heads > 32u) {
-                for (u32 h0 = 32u; h0 < heads; h0 += 16u) {
-                    u32 qh[4][4], hsc[4];
-                    float hw0, hw8;
-                    gi_load_q_mx8(
-                        q, hw, m, heads, h0, rg, t, lane, q_bf16, hw_bf16, qh, hsc, hw0, hw8);
+        }
+        if (j0 + 32u < sm.j_lim) {
+            gi_qt_load_k_fp8(
+                grp, sm.k[1], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 32u,
+                sm.lim, tid);
+        }
+        bool has_prev = false;
+        u32 prev_j0 = 0u;
+        float acc[8];
+        for (; j0 < sm.j_lim; j0 += 32u) {
+            bool has_next = (j0 + 32u < sm.j_lim);
+            if (has_next) attn_cp_wait1();
+            else attn_cp_wait0();
+            prim::block_sync();
+            if (gi_qt_active<gi_qt_mx8_smem, TREE>(sm, warp, pass, my_comp, group_topk, j0)) {
+                if (heads == 32u) {
+                    if (has_prev) {
+                        gi_mma_mx8_32h_pipe<true>(
+                            sm.k[st], qr, q_sa, w0, w8, krow0, k_ch_bit, l_row7, acc, scores,
+                            out_off, prev_j0, sm.j_end, my_comp, rg, t);
+                    } else {
+                        gi_mma_mx8_32h_pipe<false>(
+                            sm.k[st], qr, q_sa, w0, w8, krow0, k_ch_bit, l_row7, acc, scores,
+                            out_off, 0u, sm.j_end, my_comp, rg, t);
+                    }
+                    prev_j0 = j0;
+                    has_prev = true;
+                } else {
                     gi_mma_mx8_16h(
-                        sm.k[st], qh, hsc, hw0, hw8, krow0, k_ch_bit, l_row7, acc, false);
+                        sm.k[st], qr[0], q_sa[0], w0[0], w8[0], krow0, k_ch_bit, l_row7, acc, true);
+                    if (heads >= 32u) {
+                        gi_mma_mx8_16h(
+                            sm.k[st], qr[1], q_sa[1], w0[1], w8[1], krow0, k_ch_bit, l_row7, acc,
+                            false);
+                    }
+                    if (heads > 32u) {
+                        for (u32 h0 = 32u; h0 < heads; h0 += 16u) {
+                            u32 qh[4][4], hsc;
+                            float hw0, hw8;
+                            gi_load_q_mx8(
+                                q, hw, m0 + lm, heads, h0, rg, t, lane, q_bf16, hw_bf16, qh, hsc,
+                                hw0, hw8);
+                            gi_mma_mx8_16h(
+                                sm.k[st], qh, hsc, hw0, hw8, krow0, k_ch_bit, l_row7, acc, false);
+                        }
+                    }
+                    gi_qt_reduce_store(acc, scores, out_off, j0, sm.j_end, my_comp, rg, t);
                 }
+            } else if (has_prev) {
+                gi_qt_reduce_store(acc, scores, out_off, prev_j0, sm.j_end, my_comp, rg, t);
+                has_prev = false;
             }
-        });
+            if (j0 + 64u < sm.j_lim) {
+                prim::block_sync();
+                gi_qt_load_k_fp8(
+                    grp, sm.k[st], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 64u,
+                    sm.lim, tid);
+            }
+            st ^= 1u;
+        }
+        if (has_prev) {
+            gi_qt_reduce_store(acc, scores, out_off, prev_j0, sm.j_end, my_comp, rg, t);
+        }
+        if (pass + 1u < passes) prim::block_sync();
+    }
 }
 #endif
 
@@ -541,6 +711,26 @@ struct alignas(16) gi_topk_smem {
     u32 s_scan[8];
 };
 
+static __device__ __forceinline__ void gi_radix_accum(
+    gi_topk_smem& sm, float v, u32 mask, u32 pref, u32 shift, u32 lane, bool valid) {
+    bool ok = false;
+    u32 bkt = 0u;
+    if (valid) {
+        u32 k = gi_f32_order(v);
+        if ((k & mask) == pref) {
+            ok = true;
+            bkt = (k >> shift) & 0xFFu;
+        }
+    }
+    u32 active = __ballot_sync(0xFFFFFFFFu, ok);
+    if (ok) {
+        u32 eq = __match_any_sync(active, bkt);
+        if (lane == (__ffs(eq) - 1u)) {
+            atomicAdd(&sm.hist[bkt], __popc(eq));
+        }
+    }
+}
+
 static __device__ __forceinline__ void gi_radix_select(
     gi_topk_smem& sm, const float* sc, u32 complete, u32 take, u32 tid, u32 warp, u32 lane,
     u32& thr) {
@@ -549,30 +739,27 @@ static __device__ __forceinline__ void gi_radix_select(
         sm.s_rem = take;
     }
     prim::block_sync();
+    bool vec4 = (reinterpret_cast<u64>(sc) & 15ull) == 0ull;
+    u32 complete4 = vec4 ? (complete & ~3u) : 0u;
     for (u32 pass = 0u; pass < 4u; pass++) {
         u32 shift = 24u - pass * 8u;
         u32 mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
         sm.hist[tid] = 0u;
         prim::block_sync();
         u32 pref = sm.s_prefix;
-        for (u32 g0 = 0u; g0 < complete; g0 += 256u) {
+        for (u32 g0 = 0u; g0 < complete4; g0 += 1024u) {
+            u32 g = g0 + (tid << 2u);
+            bool in = g < complete4;
+            float4 fv = in ? *reinterpret_cast<const float4*>(sc + g) : make_float4(0.f, 0.f, 0.f, 0.f);
+            gi_radix_accum(sm, fv.x, mask, pref, shift, lane, in);
+            gi_radix_accum(sm, fv.y, mask, pref, shift, lane, in);
+            gi_radix_accum(sm, fv.z, mask, pref, shift, lane, in);
+            gi_radix_accum(sm, fv.w, mask, pref, shift, lane, in);
+        }
+        for (u32 g0 = complete4; g0 < complete; g0 += 256u) {
             u32 g = g0 + tid;
-            bool ok = false;
-            u32 bkt = 0u;
-            if (g < complete) {
-                u32 k = gi_f32_order(sc[g]);
-                if ((k & mask) == pref) {
-                    ok = true;
-                    bkt = (k >> shift) & 0xFFu;
-                }
-            }
-            u32 active = __ballot_sync(0xFFFFFFFFu, ok);
-            if (ok) {
-                u32 eq = __match_any_sync(active, bkt);
-                if (lane == (__ffs(eq) - 1u)) {
-                    atomicAdd(&sm.hist[bkt], __popc(eq));
-                }
-            }
+            bool in = g < complete;
+            gi_radix_accum(sm, in ? sc[g] : 0.f, mask, pref, shift, lane, in);
         }
         prim::block_sync();
         u32 c = sm.hist[255u - tid];
@@ -601,38 +788,75 @@ static __device__ __forceinline__ void gi_radix_select(
     thr = sm.s_prefix;
 }
 
+static __device__ __forceinline__ void gi_block_scan2(
+    u32 s_scan[8], u32 w_pack, u32 warp, u32 lane, u32& p_base, u32& p_tot) {
+    if (lane == 31u) s_scan[warp] = w_pack;
+    prim::block_sync();
+    p_base = 0u;
+    p_tot = 0u;
+#pragma unroll
+    for (u32 w = 0u; w < 8u; w++) {
+        u32 v = s_scan[w];
+        if (w < warp) p_base += v;
+        p_tot += v;
+    }
+    prim::block_sync();
+}
+
 template <typename Emit>
 static __device__ __forceinline__ void gi_radix_emit(
     gi_topk_smem& sm, const float* sc, u32 complete, u32 cur_g, u32 take, u32 tid, Emit emit) {
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
+    u32 lane_mask = (1u << lane) - 1u;
     u32 thr = 0u;
     gi_radix_select(sm, sc, complete, take, tid, warp, lane, thr);
     u32 cnt = 0u;
-    for (int pass = 0; pass < 2 && cnt < take; pass++) {
-        for (u32 g0 = 0u; g0 < complete && cnt < take; g0 += 256u) {
-            u32 g = g0 + tid;
-            u32 ord = (g < complete) ? gi_f32_order(sc[g]) : 0u;
-            u32 hit = (g < complete && (pass == 0 ? ord > thr : ord == thr)) ? 1u : 0u;
-            u32 bmask = __ballot_sync(0xFFFFFFFFu, hit != 0u);
-            u32 w_off = __popc(bmask & ((1u << lane) - 1u));
-            if (lane == 31u) sm.s_scan[warp] = __popc(bmask);
+    u32 tie_cnt = 0u;
+    for (u32 g0 = 0u; g0 < complete && cnt < take; g0 += 256u) {
+        u32 g = g0 + tid;
+        u32 ord = (g < complete) ? gi_f32_order(sc[g]) : 0u;
+        bool gt = g < complete && ord > thr;
+        bool eq = g < complete && ord == thr;
+        u32 gmask = __ballot_sync(0xFFFFFFFFu, gt);
+        u32 emask = __ballot_sync(0xFFFFFFFFu, eq);
+        u32 p_base = 0u, p_tot = 0u;
+        gi_block_scan2(sm.s_scan, (__popc(gmask) << 16u) | __popc(emask), warp, lane, p_base, p_tot);
+        if (gt) {
+            u32 slot_i = cnt + (p_base >> 16u) + __popc(gmask & lane_mask);
+            if (slot_i < take) emit(slot_i, g);
+        }
+        if (eq) {
+            u32 ti = tie_cnt + (p_base & 0xFFFFu) + __popc(emask & lane_mask);
+            if (ti < 256u) sm.hist[ti] = g;
+        }
+        cnt += p_tot >> 16u;
+        tie_cnt += p_tot & 0xFFFFu;
+    }
+    if (cnt < take) {
+        u32 need = take - cnt;
+        if (tie_cnt <= 256u) {
             prim::block_sync();
-            u32 w_base = 0u;
-            for (u32 w = 0u; w < warp; w++) w_base += sm.s_scan[w];
-            u32 tile_tot = 0u;
-            for (u32 w = 0u; w < 8u; w++) tile_tot += sm.s_scan[w];
-            if (hit != 0u) {
-                u32 slot_i = cnt + w_base + w_off;
-                if (slot_i < take) emit(slot_i, g);
+            u32 n_emit = (tie_cnt < need) ? tie_cnt : need;
+            if (tid < n_emit) emit(cnt + tid, sm.hist[tid]);
+            cnt += n_emit;
+        } else {
+            for (u32 g0 = 0u; g0 < complete && cnt < take; g0 += 256u) {
+                u32 g = g0 + tid;
+                bool hit = g < complete && gi_f32_order(sc[g]) == thr;
+                u32 bmask = __ballot_sync(0xFFFFFFFFu, hit);
+                u32 base = 0u, tot = 0u;
+                gi_block_scan2(sm.s_scan, __popc(bmask), warp, lane, base, tot);
+                if (hit) {
+                    u32 slot_i = cnt + base + __popc(bmask & lane_mask);
+                    if (slot_i < take) emit(slot_i, g);
+                }
+                cnt += tot;
             }
-            cnt += tile_tot;
-            prim::block_sync();
         }
     }
-    if (tid == 0u) {
-        emit((cnt < take) ? cnt : take, cur_g);
-    }
+    prim::block_sync();
+    if (tid == 0u) emit((cnt < take) ? cnt : take, cur_g);
 }
 
 #endif
