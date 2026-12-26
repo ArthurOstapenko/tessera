@@ -632,7 +632,11 @@ fn append_trellis_drafts(
     let pre_blk = resolve_blk(tune, tile, d, cfg.rocm.is_some());
     let svh = d.turn.map(|[_, v]| Read::Node(v));
     let out_len = if rot_out.is_some() {
-        pre_len(m, n)
+        if cfg.a8 == 2 {
+            tessera_cuda_trellis_a8::xpre_len(m, n, 2, false)
+        } else {
+            pre_len(m, n)
+        }
     } else {
         m * n
     };
@@ -684,6 +688,11 @@ fn append_trellis_drafts(
             y_bf16: rot_out.is_none() && epi.y_bf16,
             o_bf16: epi.o_bf16,
             clamp_bits: epi.clamp_bits,
+            a8: if rot_out.is_some() && cfg.a8 == 2 {
+                2
+            } else {
+                0
+            },
             rocm: cfg.rocm,
         };
         let red_idx = drafts.len();
@@ -763,8 +772,17 @@ fn try_fuse_chain(
         .or_else(|| match_cuda_site(tree, d.x, pick).map(|(p, e)| (p, e, 0)))?;
     let mx8_f16 = DtrTune::at(&tree.knobs, plan_target(tree, d.m), "trellis_turned").mx8_f16() != 0;
     let bf16 = tree.compute_at(at) == Compute::Bf16;
-    let mx8_ok =
-        |s: &Dense| rocm || (bf16 && crate::dense_mx8_ok(s.k2, s.book, mx8_f16)) == cfg.mx8;
+    let mode_ok = |s: &Dense| {
+        if rocm {
+            return true;
+        }
+        let s_mx8 = bf16 && crate::dense_mx8_ok(s.k2, s.book, mx8_f16);
+        if cfg.a8 != 0 {
+            tessera_cuda_trellis_a8::dense_mode(tree, d.x, s, s_mx8) == cfg.a8
+        } else {
+            s_mx8 == cfg.mx8
+        }
+    };
     let same = (p.k2, p.book) == (d.k2, d.book);
     let pair = allow_geglu && p.book == 3 && p.k2 <= 8 && same;
     let mul1 = matches!(p.book, 1 | 2) && matches!(p.bits, 2..=4) && (!rocm || same);
@@ -773,14 +791,16 @@ fn try_fuse_chain(
         || (p.bits == 4 && p.book == 0 && (!rocm || same))
         || (!rocm && is_k2_form(p.k2, p.book));
     let sr2_owned = !rocm
+        && cfg.a8 == 0
         && (p.book, p.bits, d.book, d.bits) == (1, 4, 1, 4)
         && epilogue::code(p_epi.mode) == EPI_RELU2
         && d_epi.mode == 0
         && bf16;
     if p_epi.bias2.is_some()
+        || (cfg.a8 == 1 && p_epi.mode == 0)
         || !p.turned()
         || !ok
-        || !mx8_ok(&p)
+        || !mode_ok(&p)
         || sr2_owned
         || (rocm && !pair && is_k2_form(d.k2, d.book))
         || (p.m, p.n) != (d.m, d.k)
@@ -795,23 +815,34 @@ fn try_fuse_chain(
         && !tree.root(up_t)
         && tree.compute_at(up_t) == tree.compute_at(at)
         && let Some(up) = pick(tree, up_t)
-        && mx8_ok(&up)
+        && mode_ok(&up)
         && (!rocm || pair || !is_k2_form(up.k2, up.book))
         && (!rocm || (up.k2, up.book) == (p.k2, p.book))
         && (up.x, up.m, up.n, up.k) == (p.x, p.m, p.n, p.k)
         && let Some([up_suh, _]) = up.turn
     {
-        let (prep_d, up_slot, gate_slot) = if let Some((pd, suhs)) =
-            shared_prep_plan(tree, d.x, p.x, [p.m, p.k], cfg, true, None)
-        {
+        let allow_pair = cfg.a8 == 0
+            || (tessera_cuda_trellis_a8::fuse_cfg(tree, p.m).0
+                && (cfg.a8 != 1 || p.k / BLOCK <= tessera_cuda_trellis_a8::MAX_SINGLE_NBLK));
+        let (prep_d, up_slot, gate_slot) = if let Some((pd, suhs)) = shared_prep_plan(
+            tree,
+            d.x,
+            p.x,
+            [p.m, p.k],
+            cfg,
+            cfg.a8 == 0 || !tree.root(p.x),
+            None,
+        ) {
             (pd, slot_of(&suhs, up_suh)?, slot_of(&suhs, p_suh)?)
         } else if up_suh == p_suh {
             (plain_prep_draft(&up, cfg), 0, 0)
-        } else {
+        } else if allow_pair {
             let mut suhs = [up_suh, p_suh];
             suhs.sort_by_key(|t| t.0);
             let pd = build_fused_prep(tree, p.x, None, &suhs, [p.m, p.k], cfg, 0);
             (pd, slot_of(&suhs, up_suh)?, slot_of(&suhs, p_suh)?)
+        } else {
+            return None;
         };
         (prep_d, gate_slot, Some((up, up_slot)))
     } else if let Some((pd, suhs)) =
@@ -842,6 +873,7 @@ fn try_fuse_chain(
                 mode: p_epi.mode,
                 other: Some(Read::Draft(up_idx)),
                 o_bf16: up_bf16,
+                y_bf16: d.x_bf16,
                 ..EpiRead::default()
             }
         } else {
@@ -849,20 +881,35 @@ fn try_fuse_chain(
                 mode: p_epi.mode,
                 other: p_epi.other.map(Read::Node),
                 o_bf16: p_epi.o_bf16,
+                y_bf16: d.x_bf16,
                 clamp_bits,
                 ..EpiRead::default()
             }
         };
-        let xpre_next = append_trellis_drafts(
+        let p_rot = (cfg.a8 != 1).then_some(d_suh);
+        let p_idx = append_trellis_drafts(
             &mut drafts,
             tree,
             &p,
             Read::Draft(0),
             p_slot,
             p_read,
-            Some(d_suh),
+            p_rot,
             cfg,
         )?;
+        let xpre_next = if cfg.a8 == 1 {
+            let prep2 = tessera_cuda_trellis_a8::prep_or(
+                d,
+                cfg.a8,
+                cfg.prep_blk,
+                vec![Read::Draft(p_idx), Read::Node(d_suh)],
+                |_| unreachable!(),
+            );
+            drafts.push(prep2);
+            drafts.len() - 1
+        } else {
+            p_idx
+        };
         let epi = EpiRead::from_epi(d_epi);
         append_trellis_drafts(
             &mut drafts,
@@ -888,7 +935,7 @@ pub(crate) fn plan_trellis_pre(
     cfg: PrepCfg,
 ) -> Result<Vec<Draft>, String> {
     if !d.pre_rotated
-        && cfg.a8 == 0
+        && (cfg.a8 == 0 || tessera_cuda_trellis_a8::chain_enabled(tree, d.m))
         && let Some(fused) = try_fuse_chain(tree, at, d, epi, cfg)
     {
         return fused;

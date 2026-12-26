@@ -44,7 +44,13 @@ pub(crate) fn reduce_load_for(
     needs = if self.rocm.is_some() {
         rocm_needs(if rot_out(self.mode) { 2048 } else { 0 }, THREADS, false)
     } else {
-        dtr_needs(if rot_out(self.mode) { 2048 } else { 0 })
+        dtr_needs(if !rot_out(self.mode) {
+            0
+        } else if self.a8 == 2 {
+            1056
+        } else {
+            2048
+        })
     },
     order = Order::PerConfig,
     source = if let Some(src) = self.rocm.0 {
@@ -63,13 +69,16 @@ pub(crate) fn reduce_load_for(
         if self.clamp_bits != 0 {
             defs.push(("DTR_CLAMP_BITS", self.clamp_bits as usize));
         }
+        if self.a8 != 0 {
+            defs.extend([("PRE_ONLY_DTR_GEN", 1), ("DTR_A8", self.a8 as usize)]);
+        }
         prefill_source_with("dtr_reduce_epi", defs)
     },
     launches = cred_launches,
     load = cred_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.ks, self.turned, self.mode, self.mx8, self.min_blocks,
-        self.y_bf16, self.o_bf16, self.clamp_bits, self.rocm.is_some(),
+        self.y_bf16, self.o_bf16, self.clamp_bits, self.a8, self.rocm.is_some(),
     )),
     unproven,
 )]
@@ -84,6 +93,7 @@ pub(crate) struct TrellisRedEpi {
     pub(crate) y_bf16: bool,
     pub(crate) o_bf16: bool,
     pub(crate) clamp_bits: u32,
+    pub(crate) a8: u32,
     pub(crate) rocm: RocmSource,
 }
 
@@ -104,7 +114,7 @@ fn cred_load(r: &TrellisRedEpi, _: usize) -> Option<Load> {
     push_epi_reads(&mut load.reads, r.mode, r.o_bf16, r.m, r.n);
     if rot_out(r.mode) {
         load.reads.push((4 * r.n) as f64);
-        load.written = (if r.mx8 { 1 } else { 2 } * r.m * r.n) as f64;
+        load.written = (if r.mx8 || r.a8 == 2 { 1 } else { 2 } * r.m * r.n) as f64;
     }
     Some(load)
 }

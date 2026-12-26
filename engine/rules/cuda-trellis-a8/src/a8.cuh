@@ -286,6 +286,34 @@ static __device__ __forceinline__ void flush_token(
     }
 }
 
+// Writes `n_ti` block-scaled rotated tiles and their scales.
+static __device__ __forceinline__ void store_rot_block(
+    u32* out_u, const u32* rot, const float* sxs, u32 m, u32 nblk, u32 ob, u32 r0, u32 h, u32 n_ti,
+    u32 tid) {
+    u32 mt = (m + 63u) >> 6u, mpad = mt << 6u;
+    u32 g = (r0 >> 3u) + h, rt = g >> 3u, sub_ti = g & 7u;
+    uint4* dst = reinterpret_cast<uint4*>(out_u + (u64(rt) * nblk + ob) * 2048u + (sub_ti << 8u));
+    const uint4* src = reinterpret_cast<const uint4*>(rot);
+    for (u32 i = tid; i < n_ti * 64u; i += 256u) trellis::store_cs_v4(dst + i, src[i]);
+    if (tid < 2u * n_ti) {
+        float* sx = reinterpret_cast<float*>(out_u + u64(mt) * nblk * 2048u);
+        reinterpret_cast<uint4*>(sx + u64(ob) * mpad + r0 + (h << 3u))[tid] =
+            reinterpret_cast<const uint4*>(sxs)[tid];
+    }
+}
+
+// Quantizes and writes one block-scaled tile from split-K reduce.
+static __device__ __forceinline__ void reduce_rot_block(
+    const float v[4], u32* out_u, u32 m, u32 nblk, u32 ob, u32 by, u32 tid, u32 j, u32 lane) {
+    __shared__ alignas(16) u32 sm_rot[TILE];
+    __shared__ alignas(16) float sm_sxs[8];
+    quant_row(sm_rot, sm_sxs, j, lane, v);
+    prim::block_sync();
+    u32 mt = (m + 63u) >> 6u, mpad = mt << 6u;
+    float* sx = reinterpret_cast<float*>(out_u + u64(mt) * nblk * 2048u);
+    flush_block<1u>(sm_rot, sm_sxs, out_u, sx, u64(by >> 3u) * nblk + ob, ob, mpad, by << 3u, by & 7u, tid);
+}
+
 template <u32 NT, u32 K2, bool TOKEN>
 union alignas(16) smem {
     static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
@@ -293,7 +321,9 @@ union alignas(16) smem {
     static constexpr u32 K_BYTES = (2u * SLOT + WS * W) * 4u;
     static constexpr u32 EP_STEP = (NT % 8u == 0u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
+    static constexpr u32 ROT_STEP = (NT >= 4u && K_BYTES >= 20608u) ? 4u : ((NT < 2u) ? NT : 2u);
     struct { u32 btab[2][SLOT]; u32 wtiles[WS][W]; } k;
+    struct { float out[ROT_STEP * 8u][128]; u32 rot[ROT_STEP * TILE]; float sxs[ROT_STEP * 8u]; } e;
     float ep[EP_STEP * 8u][EP_STRIDE];
 };
 
@@ -337,7 +367,7 @@ static __device__ __forceinline__ void dense(
             if (active_ti == NT) stream_book<Book, NT, false>(wt, sm.k.btab[b] + (lane << 1u), j, NT, wm, ia);
             else stream_book<Book, NT, true>(wt, sm.k.btab[b] + (lane << 1u), j, active_ti, wm, ia);
         } else {
-            block_book<Book, NT, (NT <= 8u), 2u>(wt, sm.k.btab[b], j, lane, active_ti, wm, acc);
+            block_book<Book, NT, (NT < 8u || (NT == 8u && K2 <= 8u)), 2u>(wt, sm.k.btab[b], j, lane, active_ti, wm, acc);
         }
     };
     if constexpr (S::WS == 2u) {

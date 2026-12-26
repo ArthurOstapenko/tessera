@@ -284,7 +284,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
     trellis::load4(svh + base, sc);
     dtr_load_bias4(other, bias_p, base, mode, ROT_OUT, bias);
     if constexpr (ROT_OUT) trellis::load4(reinterpret_cast<const float*>(bias_p) + base, suh_n);
-    constexpr u32 E_STEP = ROT_OUT ? ((NT < 4u) ? NT : 4u) : S::EP_STEP;
+    constexpr u32 E_STEP = ROT_OUT ? S::ROT_STEP : S::EP_STEP;
     bool cs_out = !ROT_OUT && (DTR_OUT_STREAM_MB > 0u) &&
         ((u64(m) * n * sizeof(trellis::y_t)) >> 20u) >= DTR_OUT_STREAM_MB;
 #pragma unroll
@@ -317,13 +317,16 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
                     v[0] *= suh_n[0]; v[1] *= suh_n[1]; v[2] *= suh_n[2]; v[3] *= suh_n[3];
                     trellis::wht128(v, trellis::INV_SQRT128);
                 }
-                trellis::store_frag<DTR_MX8>(sm.e.rot + ti * DTR_TILE, j, lane, r < nr, v);
+                if constexpr (DTR_A8 == 2) a8::quant_row(sm.e.rot + ti * a8::TILE, sm.e.sxs + (ti << 3u), j, lane, v);
+                else trellis::store_frag<DTR_MX8>(sm.e.rot + ti * DTR_TILE, j, lane, r < nr, v);
             }
             prim::block_sync();
-            u32 g = (r0 >> 3u) + h, rt = g >> 3u, sub_ti = g & 7u, n_v4 = n_ti * (DTR_TILE >> 2u);
-            uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * nblk + ob) * DTR_STRIDE + sub_ti * DTR_TILE);
-            const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot);
-            for (u32 i = tid; i < n_v4; i += 256u) trellis::store_cs_v4(dst + i, src[i]);
+            if constexpr (DTR_A8 == 2) a8::store_rot_block(reinterpret_cast<u32*>(out), sm.e.rot, sm.e.sxs, m, n >> 7u, ob, r0, h, n_ti, tid);
+            else {
+                u32 g = (r0 >> 3u) + h, rt = g >> 3u, sub_ti = g & 7u, n_v4 = n_ti * (DTR_TILE >> 2u);
+                uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * (n >> 7u) + ob) * DTR_STRIDE + sub_ti * DTR_TILE);
+                for (u32 i = tid; i < n_v4; i += 256u) trellis::store_cs_v4(dst + i, reinterpret_cast<const uint4*>(sm.e.rot)[i]);
+            }
         } else {
             u32 eb = epi::code(mode);
 #pragma unroll 1
@@ -507,16 +510,17 @@ extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_RED_BLK) void dtr_reduc
         v[0] *= suh_n[0]; v[1] *= suh_n[1]; v[2] *= suh_n[2]; v[3] *= suh_n[3];
         trellis::wht128(v, trellis::INV_SQRT128);
     }
+#if DTR_A8 == 2
+    a8::reduce_rot_block(v, reinterpret_cast<u32*>(out), m, nblk, ob, blockIdx.y, tid, j, lane);
+#else
     __shared__ u32 sm_rot[DTR_TILE];
     trellis::store_frag<DTR_MX8>(sm_rot, j, lane, r < m, v);
     prim::block_sync();
-    constexpr u32 NV4 = DTR_TILE >> 2u;
-    if (tid < NV4) {
+    if (tid < (DTR_TILE >> 2u)) {
         u32 rt = blockIdx.y >> 3u, ti = blockIdx.y & 7u;
-        uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) +
-                                              (u64(rt) * nblk + ob) * DTR_STRIDE + ti * DTR_TILE);
-        dst[tid] = reinterpret_cast<const uint4*>(sm_rot)[tid];
+        reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * nblk + ob) * DTR_STRIDE + ti * DTR_TILE)[tid] = reinterpret_cast<const uint4*>(sm_rot)[tid];
     }
+#endif
 }
 #elif defined(PTR_CAST_ONLY)
 // Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.

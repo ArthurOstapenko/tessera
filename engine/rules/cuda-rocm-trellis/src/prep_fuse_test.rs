@@ -64,11 +64,14 @@ fn prep_a8_fuse() {
         p.steps.iter().map(|s| s.kernel.name()).collect::<Vec<_>>()
     };
     let (pair, ln) = (fuse_test_graph(0, 512, 512), fuse_test_graph(1, 512, 512));
+    let wide = fuse_test_graph(0, 4096, 512);
     let on = ["trellis_turned:a8_scale=1"];
     let off = ["trellis_turned:a8_scale=1", "trellis_turned:a8_fuse=0"];
     for (g, m, arch, ks, name, want) in [
         (&pair, 128, "sm_121", &on[..], "trellis_prep_a8_pair", true),
         (&ln, 128, "sm_121", &on[..], "trellis_prep_a8_ln", true),
+        (&wide, 128, "sm_121", &[][..], "trellis_prep_a8_pair", false),
+        (&wide, 128, "sm_121", &on[..], "trellis_prep_a8_pair", true),
         (
             &pair,
             128,

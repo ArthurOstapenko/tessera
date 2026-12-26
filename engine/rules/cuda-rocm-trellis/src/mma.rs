@@ -476,7 +476,7 @@ macro_rules! pre_k2_entry {
         let si = usize::from($t.ks > 1) + 2 * usize::from($t.ks <= 1 && $t.rot_out);
         match ($t.book, $t.bits) {
             (3 | 5, k2) if $t.a8 != 0 => {
-                tessera_cuda_trellis_a8::pre_entry($nt, $t.book, k2, $t.ks > 1)
+                tessera_cuda_trellis_a8::pre_entry($nt, $t.book, k2, $t.ks > 1, $t.ks <= 1 && $t.rot_out)
             }
             (5, _) => pre_k2_entry!(@tri "dtr_pre_m1f_", $nt, si),
             (3, 3) => pre_k2_entry!(@tri "dtr_pre_pmul_k3_", $nt, si),

@@ -89,6 +89,7 @@ union alignas(16) dtr_pre_smem {
     static constexpr u32 K_BYTES = (BS * BW + WS * WW) * 4u;
     static constexpr u32 EP_STEP = (NT % 8u == 0u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
+    static constexpr u32 ROT_STEP = (NT < 4u) ? NT : 4u;
     struct { u32 btab[BS][BW]; u32 wtiles[WS][WW]; } k;
     struct { float out[32][128]; u32 rot[4 * DTR_TILE]; } e;
     float ep[EP_STEP * 8u][EP_STRIDE];
@@ -263,6 +264,10 @@ static __device__ __forceinline__ void dtr_epi_rot4(
 // Applies epilogue with optional streaming load for per-output residual.
 static __device__ __forceinline__ void dtr_apply_epi4(
     const mma::o_t* other, u64 off, const float b[4], float v[4], u32 mode, bool cs) {
+#if defined(DTR_CLAMP_BITS)
+    (void)cs;
+    dtr_epi_rot4(other, off, b, v, mode);
+#else
     u32 code = epi::code(mode);
     float o[4] = {b[0], b[1], b[2], b[3]};
     if (epi::per_out(code)) {
@@ -275,6 +280,7 @@ static __device__ __forceinline__ void dtr_apply_epi4(
     }
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) v[i] = epi::apply(v[i], code, o[i]);
+#endif
 }
 
 // Streaming store of four output elements.

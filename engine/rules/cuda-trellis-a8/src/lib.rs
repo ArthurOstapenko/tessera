@@ -39,6 +39,7 @@ macro_rules! a8_knobs {
         tessera_lower::knob_table! {
             kernel $kernel as $name;
             a8_scale = 0, knob 0..=1;
+            a8_chain = 1, knob 0..=1;
             a8_fuse = 1, knob 0..=1;
             a8_fuse = 0, rows 513..=u64::MAX, chip "sm_121";
             a8_norm_min_rows = 128, knob 1..=65536;
@@ -51,26 +52,28 @@ a8_knobs! {
     "trellis_turned" as TurnedA8;
 }
 
-/// Prefill entry names by tile rows, `k2` and split.
+/// Prefill entry names by tile rows, `k2`, split and `rot_out`.
 macro_rules! pre_names {
     ($pfx:literal; $($k2:literal),*) => {[$(pre_names!(@nt $pfx, $k2; 4, 8, 12, 16)),*]};
     (@nt $pfx:literal, $k2:literal; $($nt:literal),*) => {[$([
         concat!($pfx, $k2, "_", $nt),
         concat!($pfx, $k2, "_", $nt, "s"),
+        concat!($pfx, $k2, "_", $nt, "r"),
     ]),*]};
 }
 
 /// The int8 prefill entry for `nt` tile rows.
-pub fn pre_entry(nt: usize, book: u32, k2: u32, split: bool) -> &'static str {
-    const PMUL: [[[&str; 2]; 4]; 5] = pre_names!("dtr_pre_pmul_i8_k"; 3, 4, 5, 6, 8);
-    const MUL1: [[[&str; 2]; 4]; 5] = pre_names!("dtr_pre_m1f_i8_k"; 4, 6, 8, 10, 12);
-    let (table, widths): (&[[[&str; 2]; 4]; 5], &[u32; 5]) = match book {
+pub fn pre_entry(nt: usize, book: u32, k2: u32, split: bool, rot_out: bool) -> &'static str {
+    const PMUL: [[[&str; 3]; 4]; 5] = pre_names!("dtr_pre_pmul_i8_k"; 3, 4, 5, 6, 8);
+    const MUL1: [[[&str; 3]; 4]; 5] = pre_names!("dtr_pre_m1f_i8_k"; 4, 6, 8, 10, 12);
+    let (table, widths): (&[[[&str; 3]; 4]; 5], &[u32; 5]) = match book {
         PMUL1X_F16 => (&PMUL, &[3, 4, 5, 6, 8]),
         MUL1_F16 => (&MUL1, &[4, 6, 8, 10, 12]),
         _ => panic!("unsupported A8 book {book}"),
     };
     let ki = widths.iter().position(|&v| v == k2).expect("A8 width");
-    table[ki][nt / 4 - 1][usize::from(split)]
+    let si = usize::from(split) + 2 * usize::from(!split && rot_out);
+    table[ki][nt / 4 - 1][si]
 }
 
 /// A8 mode of a dense prefill site, 0 under MXFP8.
@@ -98,6 +101,20 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
 
 /// Largest `k / 128` handled in one register-buffered token-scale pass.
 pub const MAX_SINGLE_NBLK: usize = 16;
+
+/// Whether A8 epilogue and chain fusion is enabled.
+pub fn chain_enabled(tree: &Tree, m: usize) -> bool {
+    let rows = tree.size(DimName::Rows).unwrap_or(m as u64);
+    TurnedA8::at(
+        &tree.knobs,
+        Target {
+            rows,
+            chip: &tree.chip,
+        },
+    )
+    .a8_chain()
+        != 0
+}
 
 /// Fused A8 prep toggle and minimum rows for norm absorption.
 pub fn fuse_cfg(tree: &Tree, m: usize) -> (bool, usize) {
@@ -174,7 +191,7 @@ fn int8_mma(chip: &str) -> bool {
 }
 
 /// Prep output words: tiles, scales, and two-pass maxima.
-fn xpre_len(m: usize, k: usize, mode: u32, single: bool) -> usize {
+pub fn xpre_len(m: usize, k: usize, mode: u32, single: bool) -> usize {
     let (tiles, blocks) = (m.div_ceil(64), k / BLOCK);
     let data = tiles * blocks * 8 * TILE_WORDS;
     match (mode, single) {
