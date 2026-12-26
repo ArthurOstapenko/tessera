@@ -231,3 +231,74 @@ fn pf_s8_tok_parity() {
         assert_parity(&format!("tok_neg_zero_{idx}_{fname}"), &got, &want, 0.998);
     }
 }
+
+#[test]
+fn mixed_f16_prefill() {
+    let g = moe_graph(spec_dims(16, 4, 512, 512, 512), None);
+    for (gate, up, gk, uk, mx_bytes) in [
+        ("k2p5", "k3", 5, 6, 29_760),
+        ("k3", "k2p5", 6, 5, 29_760),
+        ("k2", "k2p5", 4, 5, 27_712),
+        ("k2p5", "k2", 5, 4, 27_712),
+    ] {
+        let u = format!("trellis_{up}_pmul1x_f16");
+        let w = format!("trellis_{gate}_pmul1x_f16");
+        let pair = format!("{u}+{w}");
+        for (knob, suffix, bytes) in [("mx8_f16=1", "", mx_bytes), ("int8_f16=1", "_s8", 25_408)] {
+            let mut dev = moe_dev(&gb10(), Compute::Bf16, &pair, true);
+            apply_knobs(
+                &mut dev,
+                MOE_PF,
+                [knob, "bm=64", "ordered=1", "fuse_prep=0"],
+            );
+            let p = low(&g, 256, &dev);
+            let fc = format!("pf_fc1_{gate}_{up}_pmul1xf{suffix}");
+            let down = format!("pf_dn1_{up}_pmul1xf{suffix}");
+            assert_entries(&pair, &p, &[&format!("pf_prep2{suffix}"), &fc, &down]);
+            for (key, val) in [("BOOK", 3), ("K2", gk), ("UK2", uk)] {
+                assert!(has_def(&p, &fc, &format!("#define PF_ONLY_{key} {val}")));
+            }
+            let step = p
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "picked_trellis_pf_fc1")
+                .unwrap();
+            assert_eq!(step.kernel.needs().group_bytes, bytes);
+            for (fuse, prefix) in [("fuse_prep=1", "pf_fc1f1"), ("fuse_prep=2", "pf_fc1f2")] {
+                let mut fused = moe_dev(&gb10(), Compute::Bf16, &pair, true);
+                apply_knobs(&mut fused, MOE_PF, [knob, "bm=32", fuse]);
+                let p = low(&g, 256, &fused);
+                let name = format!("{prefix}_{gate}_{up}_pmul1xf{suffix}");
+                assert_entries(&pair, &p, &[&name]);
+                assert!(has_def(&p, &name, "#define PF_FUSE_PREP 1"));
+                assert_eq!(
+                    has_def(&p, &name, "#define PF_FC1_DUAL 1"),
+                    prefix == "pf_fc1f2"
+                );
+            }
+            let mut wg2 = moe_dev(&gb10(), Compute::Bf16, &pair, true);
+            apply_knobs(&mut wg2, MOE_PF, [knob, "bm=128"]);
+            let p = low(&g, 512, &wg2);
+            assert_entries(&pair, &p, &[&format!("pf_prep2{suffix}"), &fc]);
+            assert!(has_def(&p, &fc, "#define PF_THREADS 512"));
+            assert!(!has_def(&p, &fc, "#define PF_TOK_PREP 1"));
+            apply_knobs(&mut dev, MOE_PF, ["mixed_f16=0"]);
+            assert_entries(
+                &pair,
+                &low(&g, 256, &dev),
+                &["pf_prep2_f16", "pf_fc1_k2", "pf_dn1_k2"],
+            );
+        }
+        let pins =
+            compact_scale_pins(&u, true).pin("w.gate", tessera_lower::form::named(&w).unwrap());
+        let mut dev = Device::default()
+            .on(gb10())
+            .with_compute(Compute::Bf16)
+            .pinned(pins);
+        apply_knobs(&mut dev, MOE_PF, ["int8_f16=1", "bm=128", "mixed_f16=1"]);
+        let p = low(&g, 512, &dev);
+        let tok = format!("pf_fc1t_{gate}_{up}_pmul1xf_s8");
+        assert_entries(&pair, &p, &["pf_prept_s8", &tok]);
+        assert!(has_def(&p, &tok, "#define PF_THREADS 512"));
+    }
+}

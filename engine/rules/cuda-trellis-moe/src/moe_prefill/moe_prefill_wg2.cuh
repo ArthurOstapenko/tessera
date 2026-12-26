@@ -157,7 +157,12 @@ static __device__ __forceinline__ void pf_wg2_s8_loop(
     trellis::word_map wm = trellis::book_map<K2, BOOK, false>(lane);
     constexpr u32 G = (K2 == 8u) ? 2u : 1u;
     constexpr bool HOIST = (K2 == 8u);
-    if constexpr (K2 > 8u || (K2 == 8u && IS_DOWN)) {
+#ifdef PF_ONLY_UK2
+    constexpr bool mixed = true;
+#else
+    constexpr bool mixed = false;
+#endif
+    if constexpr (mixed || K2 > 8u || (K2 == 8u && IS_DOWN)) {
         pf_s8::w_reg<K2> raw0[4], raw1[4];
         pf_wg2_direct_loop<IS_DOWN>(btab, xslot, wg_p, stride, nblk, active_ti, wg, tid, wtid, active_wg,
             [&](const u8* p) { pf_s8::load_w_blk<K2>(p, lane, pf_s8::wpol_of(keep_l2), raw0, raw1); },
@@ -219,18 +224,18 @@ template <> union alignas(16) pf_fc1_wg2_smem<0u> {
 };
 
 #if defined(PF_TOK_PREP)
-template <u32 K2, u32 BOOK>
+template <u32 K2, u32 BOOK, u32 UK2>
 static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
     const pf_fc1_tile& pt, const u8* w, const u8* mat, const void* x_tok, const void* gate_su,
     const void* up_su, u32 tokens, u32 hidden, u32 ffn, u32 tid, u32 wg, u32 j, u32 lane,
     pf_fc1_wg2_smem<0u>& sm, float acc[PF_NT][4]) {
-    constexpr u32 TB = trellis::tile_bytes_b<K2, BOOK>;
+    u32 TB = wg == 0u ? trellis::tile_bytes_b<K2, BOOK> : trellis::tile_bytes_b<UK2, BOOK>;
     u32 nblk = hidden >> 7u;
     bool in_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 stride = (in_side ? u64(ffn >> 1u) : 64ull) * u64(TB);
     const u8* base = mat + (in_side ? (u64(pt.c) * 64u) : (u64(pt.c) * (hidden >> 1u))) * TB;
-    const u8* wg_p = pf_s8::warp_w_ptr<K2>(base, j, lane);
-    trellis::word_map wm = trellis::book_map<K2, BOOK, false>(lane);
+    const u8* wg_p = wg == 0u ? pf_s8::warp_w_ptr<K2>(base, j, lane) : pf_s8::warp_w_ptr<UK2>(base, j, lane);
+    trellis::word_map wm = wg == 0u ? trellis::book_map<K2, BOOK, false>(lane) : trellis::book_map<UK2, BOOK, false>(lane);
     const u32* xt = reinterpret_cast<const u32*>(x_tok);
     const u16* gs = reinterpret_cast<const u16*>(gate_su);
     const u16* us = reinterpret_cast<const u16*>(up_su);
@@ -238,8 +243,11 @@ static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
     pf_s8::cp_btab_tok<PF_NT, PF_BM, 64u>(
         sm.k.btab[0], sm.k.sc[0][0], sm.k.sc[0][1], xt, gs, us, sm.k.rids,
         pt.raw, tokens, nblk, 0u, tid, pt.nr, pt.active_ti);
-    pf_s8::w_reg<K2> raw0[4], raw1[4];
-    pf_s8::load_w_blk<K2>(wg_p, lane, pf_s8::wpol_of(keep_l2), raw0, raw1);
+    pf_s8::w_reg<(K2 > UK2 ? K2 : UK2)> raw0[4], raw1[4];
+    bool gate = true;
+    if constexpr (K2 != UK2) gate = wg == 0u;
+    if (gate) pf_s8::load_w_blk<K2>(wg_p, lane, pf_s8::wpol_of(keep_l2), raw0, raw1);
+    else pf_s8::load_w_blk<UK2>(wg_p, lane, pf_s8::wpol_of(keep_l2), raw0, raw1);
     for (u32 blk = 0u; blk < nblk; blk++) {
         u32 cur = blk & 1u;
         bool more = blk + 1u < nblk;
@@ -251,7 +259,11 @@ static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
                 sm.k.rids, pt.raw, tokens, nblk, blk + 1u, tid, pt.nr, pt.active_ti);
             wg_p += stride;
         }
-        pf_s8::run_mma_blk4_fn<K2, BOOK, PF_NT, false, 256u, 8u>(
+        if (!gate) {
+            pf_s8::run_mma_blk4_fn<UK2, BOOK, PF_NT, false, 256u, 8u>(
+                [&]() { return wg_p; }, more, keep_l2, sm.k.btab[cur], sm.k.sc[cur][wg],
+                lane, pt.active_ti, wm, raw0, raw1, acc);
+        } else pf_s8::run_mma_blk4_fn<K2, BOOK, PF_NT, false, 256u, 8u>(
             [&]() { return wg_p; }, more, keep_l2, sm.k.btab[cur], sm.k.sc[cur][wg],
             lane, pt.active_ti, wm, raw0, raw1, acc);
     }
@@ -378,7 +390,7 @@ static __device__ __forceinline__ void pf_fc1_wg2_epilogue(
     for (u32 i = tid; i < pt.active_ti * (PF_TILE >> 2u); i += 512u) dst[i] = src[i];
 }
 
-template <u32 K2, u32 BOOK, u32 WW>
+template <u32 K2, u32 BOOK, u32 WW, u32 UK2>
 static __device__ __forceinline__ void pf_fc1_wg2_fast(
     const u8* gate_w, const u8* up_w, const void* gate_sv, const void* up_sv,
     const void* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap,
@@ -390,9 +402,10 @@ static __device__ __forceinline__ void pf_fc1_wg2_fast(
 #if defined(PF_TOK_PREP)
     if (tid < pt.nr) sm.k.rids[tid] = pt.xslot[tid] / repeat;
     prim::block_sync();
-    pf_fc1_wg2_tok_half<K2, BOOK>(pt, w, mat, x_tok, gate_su, up_su, tokens, hidden, ffn, tid, wg, j, lane, sm, acc);
+    pf_fc1_wg2_tok_half<K2, BOOK, UK2>(pt, w, mat, x_tok, gate_su, up_su, tokens, hidden, ffn, tid, wg, j, lane, sm, acc);
 #else
-    pf_fc1_wg2_half<K2, BOOK, WW>(pt, w, mat, hidden, ffn, wg, wtid, j, lane, sm, acc);
+    if (K2 == UK2 || wg == 0u) pf_fc1_wg2_half<K2, BOOK, WW>(pt, w, mat, hidden, ffn, wg, wtid, j, lane, sm, acc);
+    else pf_fc1_wg2_half<UK2, BOOK, WW>(pt, w, mat, hidden, ffn, wg, wtid, j, lane, sm, acc);
 #endif
     pf_fc1_wg2_epilogue(acc, gate_sv, up_sv, down_su, down_pre, pt, pt.c, ffn, flags, up_cap, gate_cap, tid, wg, j, lane, sm);
 }

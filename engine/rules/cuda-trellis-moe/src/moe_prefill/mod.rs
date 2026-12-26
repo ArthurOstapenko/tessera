@@ -71,6 +71,7 @@ tessera_lower::knob_table! {
     min_rows_per_expert_f16, knob 0..=1024, dynamic;
     down_swizzle = 0, knob 0..=16;
     swizzle_wide_mb = 20, knob 0..=64;
+    mixed_f16 = 1, knob 0..=1;
     mx8_f16 = 0, knob 0..=1;
     int8_f16 = 0, knob 0..=1;
     int8_min_rpe = 64, knob 0..=1024;

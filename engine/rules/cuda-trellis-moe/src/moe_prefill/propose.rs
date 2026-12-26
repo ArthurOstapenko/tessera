@@ -30,6 +30,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         sm_arch(&tree.chip).is_some_and(|v| v >= 120) && act != tessera_lower::form::ActDtype::Fp16;
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
+    let mixed = tune.mixed_f16() != 0 && wg2::mixed_entries(&codes[..2]).is_some();
+    let compatible = codes[0] == codes[1] || mixed;
     let int8_want = tune.int8_f16() != 0
         || (act == tessera_lower::form::ActDtype::Int8
             && m.total_rows >= ex.saturating_mul(tune.int8_min_rpe()));
@@ -39,10 +41,9 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             (b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
                 || (b == 5 && matches!(k2, 4 | 6 | 8 | 10 | 12))
         })
-        && (m.gk2, m.gbook) == (m.uk2, m.ubook);
+        && compatible;
     let allow_f16 = (tune.mx8_f16() != 0 || int8)
-        && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5)
-            || (m.gk2, m.gbook) == (m.uk2, m.ubook));
+        && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5) || compatible);
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
     let q7x_act = if mx8 && codes.iter().all(|&(_, b)| is_q7x(b)) {
         match act {
@@ -100,8 +101,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
     let has_fast =
         !mx8_codes(&[(m.gk2, m.gbook)]) || PF_FAST.iter().any(|f| f.0 == (m.gbook, m.gk2));
-    let can_fuse =
-        has_fast && m.gk2 != 0 && (m.gk2 <= 8 || mx8) && m.gk2 == m.uk2 && m.gbook == m.ubook;
+    let can_fuse = (mixed && mx8)
+        || has_fast && m.gk2 != 0 && (m.gk2 <= 8 || mx8) && m.gk2 == m.uk2 && m.gbook == m.ubook;
     let ffn_ok = (tune.f2_ffn_min()..=tune.f2_ffn_max()).contains(&m.gate.n);
     let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
     let f2_ok = can_fuse && ffn_ok;

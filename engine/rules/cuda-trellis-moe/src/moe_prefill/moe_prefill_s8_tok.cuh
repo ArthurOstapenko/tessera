@@ -64,64 +64,30 @@ static __device__ __forceinline__ void cp_btab_tok(
     matmul::cp_commit();
 }
 
-template <u32 K2, u32 BOOK, u32 NT, u32 BM, class WPol>
-static __device__ __forceinline__ void fc1_tok_loop(
-    const u8* g_base, const u8* u_base, u32 g_stride, u32 u_stride, const u32* x_tok,
-    const u16* gsu, const u16* usu, u32 raw, u32 tokens, u32 nblk, u32 tid, u32 j, u32 lane,
-    u32 nr, u32 active_ti, WPol wpol_or_l2, const trellis::word_map& wm,
-    u32 btab[2][NT * 256u], float sc[2][2][BM], const u32 rids[BM],
-    float ag[NT][4], float au[NT][4]) {
-    const u8* wg_g = warp_w_ptr<K2>(g_base, j, lane);
-    const u8* wg_u = warp_w_ptr<K2>(u_base, j, lane);
-    cp_btab_tok<NT, BM>(btab[0], sc[0][0], sc[0][1], x_tok, gsu, usu, rids, raw, tokens, nblk, 0u, tid, nr, active_ti);
-    w_reg<K2> raw0[4], raw1[4];
-    load_w_blk<K2>(wg_g, lane, resolve_wpol(wpol_or_l2), raw0, raw1);
-    auto step = [&](const u8* nxt, bool more, const u32* bt, const float* sc_p, float acc[NT][4]) {
-        if constexpr (NT >= 8u) {
-            run_mma_blk4_fn<K2, BOOK, NT, false, 256u, 8u>(
-                [&]() { return nxt; }, more, wpol_or_l2, bt, sc_p, lane, active_ti, wm, raw0, raw1, acc);
-        } else {
-            run_mma_direct<K2, BOOK, NT, (K2 == 8u) ? 2u : 1u, K2 == 8u, false, false, 256u, 8u>(
-                nxt, more, resolve_wpol(wpol_or_l2), bt, sc_p, lane, active_ti, wm, raw0, raw1, acc);
-        }
-    };
-    for (u32 blk = 0u; blk < nblk; blk++) {
-        u32 cur = blk & 1u;
-        bool more = blk + 1u < nblk;
-        matmul::cp_wait0();
-        prim::block_sync();
-        if (more) {
-            cp_btab_tok<NT, BM>(
-                btab[cur ^ 1u], sc[cur ^ 1u][0], sc[cur ^ 1u][1], x_tok, gsu, usu, rids,
-                raw, tokens, nblk, blk + 1u, tid, nr, active_ti);
-        }
-        step(wg_u, true, btab[cur], sc[cur][0], ag);
-        if (more) { wg_g += g_stride; wg_u += u_stride; }
-        step(wg_g, more, btab[cur], sc[cur][1], au);
-    }
-}
-
-template <u32 K2, u32 BOOK, u32 NT, u32 BM>
+template <u32 K2, u32 UK2, u32 BOOK, u32 NT, u32 BM>
 static __device__ __forceinline__ void fc1_tok_dispatch(
     const u8* g_base, const u8* u_base, u32 g_stride, u32 u_stride, const void* x_tok,
     const void* gate_su, const void* up_su, const u32* xslot, u32 raw, u32 tokens, u32 repeat,
     u32 nblk, u32 tid, u32 j, u32 lane, u32 nr, u32 active_ti, bool keep_l2, u64 wpol,
-    const trellis::word_map& wm, u32 btab[2][NT * 256u], float sc[2][2][BM], u32 rids[BM],
+    const trellis::word_map& wm, const trellis::word_map& wmu, u32 btab[2][NT * 256u], float sc[2][2][BM], u32 rids[BM],
     float ag[NT][4], float au[NT][4]) {
     if (tid < nr) rids[tid] = xslot[tid] / repeat;
     prim::block_sync();
     const u32* xt = reinterpret_cast<const u32*>(x_tok);
     const u16* gs = reinterpret_cast<const u16*>(gate_su);
     const u16* us = reinterpret_cast<const u16*>(up_su);
+    auto stage = [&](u32 slot, u32 blk) {
+        cp_btab_tok<NT, BM>(btab[slot], sc[slot][0], sc[slot][1], xt, gs, us, rids, raw, tokens, nblk, blk, tid, nr, active_ti);
+    };
+    auto sc_of = [&](u32 slot, u32 proj) { return sc[slot][proj]; };
+    stage(0u, 0u);
     if constexpr (K2 > 8u || NT >= 8u) {
         (void)wpol;
-        fc1_tok_loop<K2, BOOK, NT, BM>(
-            g_base, u_base, g_stride, u_stride, xt, gs, us, raw, tokens, nblk,
-            tid, j, lane, nr, active_ti, keep_l2, wm, btab, sc, rids, ag, au);
+        fc1_loop<K2, UK2, BOOK, NT, NT * 256u, true>(
+            g_base, u_base, g_stride, u_stride, nblk, j, lane, active_ti, keep_l2, wm, wmu, btab, ag, au, stage, sc_of);
     } else {
-        fc1_tok_loop<K2, BOOK, NT, BM>(
-            g_base, u_base, g_stride, u_stride, xt, gs, us, raw, tokens, nblk,
-            tid, j, lane, nr, active_ti, wpol, wm, btab, sc, rids, ag, au);
+        fc1_loop<K2, UK2, BOOK, NT, NT * 256u, true>(
+            g_base, u_base, g_stride, u_stride, nblk, j, lane, active_ti, wpol, wm, wmu, btab, ag, au, stage, sc_of);
     }
 }
 

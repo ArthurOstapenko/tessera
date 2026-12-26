@@ -218,6 +218,28 @@ const PF_S8_TOK: [((u32, u32), &str); 11] = [
     ((5, 12), "pf_fc1t_k6_mul1f_s8"),
 ];
 
+macro_rules! mixed_entries {
+    ($(($g:literal, $u:literal, $tag:literal)),*) => {
+        [$(((($g, 3), ($u, 3)), [
+            concat!("pf_fc1_", $tag, "_pmul1xf"),
+            concat!("pf_fc1f1_", $tag, "_pmul1xf"),
+            concat!("pf_fc1f2_", $tag, "_pmul1xf"),
+            concat!("pf_fc1_", $tag, "_pmul1xf_s8"),
+            concat!("pf_fc1f1_", $tag, "_pmul1xf_s8"),
+            concat!("pf_fc1f2_", $tag, "_pmul1xf_s8"),
+            concat!("pf_fc1t_", $tag, "_pmul1xf_s8"),
+        ])),*]
+    };
+}
+
+pub(super) fn mixed_entries(codes: &[(u32, u32)]) -> Option<[&'static str; 7]> {
+    let &[g, u] = codes else { return None };
+    crate::mixed_f16_pairs!(mixed_entries)
+        .into_iter()
+        .find(|e| e.0 == (g, u))
+        .map(|e| e.1)
+}
+
 /// Fallback entries with the one book each runs.
 const PF_FALLBACK: [(u32, [[&str; 2]; 5]); 4] = [
     (0, pf_fast!(@row two "gen")),
@@ -244,6 +266,24 @@ pub(crate) fn pf_pick_for(
     let pick = |pair: [&'static str; 2]| pair[usize::from(!mx8)];
     let (k2, book) = codes[0];
     let uniform = codes.iter().all(|&c| c == (k2, book));
+    if mx8 && let Some(entries) = mixed_entries(codes) {
+        let uk2 = codes[1].0;
+        let ww = if int8 { 0 } else { 256 * k2.max(uk2) as usize };
+        let idx = if slot == 5 {
+            6
+        } else {
+            slot + 3 * usize::from(int8)
+        };
+        return Pick {
+            uk2: Some(uk2 as usize),
+            ..Pick::new(
+                entries[idx],
+                pf_smem(slot, true, int8, bm, ww),
+                book,
+                Some(k2),
+            )
+        };
+    }
     if int8 && uniform {
         if slot == 5
             && let Some((_, entry)) = PF_S8_TOK.iter().find(|f| f.0 == (book, k2))
@@ -296,7 +336,9 @@ pub(crate) fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, p: Pick) {
     defs.push(("PF_ONLY_BOOK", p.book));
     if let Some(k2) = p.k2 {
         defs.push(("PF_ONLY_K2", k2));
-        if p.book != 6 {
+        if let Some(uk2) = p.uk2 {
+            defs.push(("PF_ONLY_UK2", uk2));
+        } else if p.book != 6 {
             defs.push(("PF_ONLY_K", k2 / 2));
         }
     }
