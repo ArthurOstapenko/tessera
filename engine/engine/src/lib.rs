@@ -822,6 +822,22 @@ impl Engine {
         self.run_local(rows, picks, head, wants, false)
     }
 
+    fn agree_or_clear<T>(&mut self, res: Result<T, Error>) -> Result<T, Error> {
+        self.agree_prep(res)
+            .inspect_err(|_| self.invalidate_bias_upload())
+    }
+
+    fn feed_sliced(
+        &mut self,
+        s: &mut pick::SlicedFeeds,
+        (rows, filled, prev, own): (&[Row], usize, u64, Option<(usize, usize)>),
+    ) -> Result<(std::time::Duration, Instant), Error> {
+        let inv = s.order.as_ref().map(|(_, i)| i.as_slice());
+        let (pf, bf) = (&s.ple_feeds, &s.bias_feeds);
+        let dt = self.feed_with_ple(pf, bf, prev, rows, filled, own, inv, &mut s.feeds)?;
+        Ok((dt, Instant::now()))
+    }
+
     /// Runs `rows` locally, slicing forward steps when `slices > 1`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_sliced(
@@ -837,96 +853,95 @@ impl Engine {
         debug_assert!(!discard_outputs || on_taps.is_none());
         let discard = discard_outputs && on_taps.is_none();
         self.require_synced()?;
-        let checked = self.check_launch(rows, picks, &head);
-        self.agree_prep(checked)?;
-        self.pending_copies.clear();
-        self.grow_solo_pool(rows)?;
-        // A stateful verify leaves its state for `commit`.
-        let peek = self.stateful && peek;
-        let built = self.build_sliced_feeds(rows, picks, head, wants, (peek, discard));
-        let (mut s, filled) = self.agree_prep(built)?;
-        self.verified = s.verified.take();
-        let graph = ranks::resolve_variant(
-            (&self.graph, &self.owned, &self.split, &self.split_owned),
-            s.graph,
-            s.rep_router,
-        );
-        let ple_own = ple::owned_slice(&self.device, graph, s.entry, &s.ple_feeds, filled);
-        let inv = s.order.as_ref().map(|(_, i)| i.as_slice());
-        Self::maybe_trim_pressure(&mut self.pressure_steps, &mut self.plans, &mut *self.runner)?;
-        let v = &[Context, Segments];
-        if !s.ple_feeds.is_empty() && self.ple.as_ref().is_some_and(|p| !p.is_busy()) {
-            let key = self
-                .plans
-                .plan_key(graph, s.entry, wants, &s.sizes, v, &self.device);
-            if self.plans.peek_plan(&key).is_none()
-                && let Some(ple) = &mut self.ple
-            {
-                ple.warm_rows_inv(rows, ple_own, inv);
+        let (solo, due) = self.pre_sync_flags();
+        if solo || due {
+            let checked = self.check_launch(rows, picks, &head);
+            self.agree_prep(checked)?;
+            self.pending_copies.clear();
+            if solo {
+                self.grow_solo_pool(rows)?;
+            }
+            if due {
+                self.trim_pressure()?;
             }
         }
-        let (start, hits0) = (Instant::now(), self.plans.hits);
-        let p = self
-            .plans
-            .wanting_shared(graph, s.entry, wants, &s.sizes, v, &self.device);
-        let (plan, bound) = self.agree_prep(p.map_err(Error::from))?;
-        if self.plans.hits == hits0 {
-            self.runner.note_cold_event();
-        }
-        let (lowered, outputs, tables) = (
-            Instant::now(),
-            plan.outputs.iter().map(|o| o.slot).collect::<Vec<_>>(),
-            (plan.table, plan.index_table),
-        );
-        let prev_plan_id = self.runner.plan().id;
+        // A stateful verify leaves its state for `commit`.
+        let (peek, start, prev) = (self.stateful && peek, Instant::now(), self.runner.plan().id);
+        let (v, mut replanned) = (&[Context, Segments], false);
         let prep = (|| -> Result<_, Error> {
+            if !(solo || due) {
+                self.check_launch(rows, picks, &head)?;
+            }
+            let (mut s, filled) =
+                self.build_sliced_feeds(rows, picks, head, wants, (peek, discard))?;
+            let variants = (&self.graph, &self.owned, &self.split, &self.split_owned);
+            let g = ranks::resolve_variant(variants, s.graph, s.rep_router);
+            let own = ple::owned_slice(&self.device, g, s.entry, &s.ple_feeds, filled);
+            if !s.ple_feeds.is_empty()
+                && let Some(ple) = self.ple.as_mut().filter(|p| !p.is_busy())
+            {
+                let k = self
+                    .plans
+                    .plan_key(g, s.entry, wants, &s.sizes, v, &self.device);
+                if self.plans.peek_plan(&k).is_none() {
+                    ple.warm_rows_inv(rows, own, s.order.as_ref().map(|(_, i)| i.as_slice()));
+                }
+            }
+            let hits0 = self.plans.hits;
+            let (plan, bound) =
+                self.plans
+                    .wanting_shared(g, s.entry, wants, &s.sizes, v, &self.device)?;
+            if self.plans.hits == hits0 {
+                self.runner.note_cold_event();
+            }
+            let (lowered, tables) = (Instant::now(), (plan.table, plan.index_table));
+            let outputs: Vec<_> = plan.outputs.iter().map(|o| o.slot).collect();
+            replanned = true;
             self.runner.replan_shared(plan)?;
             let planned = Instant::now();
             if let Some((idx, _)) = &on_taps {
-                let s = *outputs.get(*idx).ok_or(Error::Rows)?;
+                let slot = *outputs.get(*idx).ok_or(Error::Rows)?;
                 let w = self.taps.ok_or(Error::Taps)?;
-                let (_, dev_ok) = target::tap_fits(s, rows.len(), w)?;
-                if s.form.name() == "f32" && !dev_ok {
+                if !target::tap_fits(slot, rows.len(), w)?.1 && slot.form.name() == "f32" {
                     return Err(Error::Rows);
                 }
             }
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let ple_dt = self.feed_with_ple(
-                &s.ple_feeds,
-                &s.bias_feeds,
-                prev_plan_id,
-                rows,
-                filled,
-                ple_own,
-                inv,
-                &mut s.feeds,
-            )?;
-            Ok((planned, ple_dt, Instant::now()))
+            let fed = self
+                .ple
+                .is_none()
+                .then(|| self.feed_sliced(&mut s, (rows, filled, prev, None)))
+                .transpose()?;
+            Ok((s, filled, own, bound, (lowered, planned), outputs, fed))
         })();
-        let (planned, ple_dt, fed) = match self.agree_prep(prep) {
-            Ok(v) => v,
-            Err(e) => {
-                self.invalidate_bias_upload();
-                return Err(e);
+        if prep.is_err() && !replanned {
+            let _ = self.runner.abort_replan();
+        }
+        let (mut s, filled, own, bound, (lowered, planned), outputs, fed) =
+            self.agree_or_clear(prep)?;
+        self.pending_copies.clear();
+        if !due {
+            self.pressure_steps = self.pressure_steps.wrapping_add(1);
+        }
+        let (ple_dt, fed) = match fed {
+            Some(v) => v,
+            None => {
+                let r = self.feed_sliced(&mut s, (rows, filled, prev, own));
+                self.agree_or_clear(r)?
             }
         };
+        self.verified = s.verified.take();
         self.start_ple_hint(s.entry, &s.ple_feeds, wants, (peek, discard));
+        use tessera_run::{SliceOut, slice};
         let ran = match on_taps {
-            Some((idx, cb)) => {
-                tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)
-                    .map(|()| tessera_run::SliceOut::Done(outputs))
-            }
-            None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)
-                .map_err(Error::from),
-        };
-        let out = match self.agree_prep(ran) {
-            Ok(v) => v,
-            Err(e) => {
-                self.invalidate_bias_upload();
-                return Err(e);
+            Some((idx, cb)) => slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)
+                .map(|()| SliceOut::Done(outputs)),
+            None => {
+                slice::start_slice(&mut *self.runner, bound, outputs, slices).map_err(Error::from)
             }
         };
+        let out = self.agree_or_clear(ran)?;
         let ran = Instant::now();
         for (name, dt) in [
             ("engine: plan", planned - start),
@@ -941,25 +956,19 @@ impl Engine {
     }
 
     /// Checks unified host memory periodically and evicts caches across ranks.
-    fn maybe_trim_pressure(
-        steps: &mut u32,
-        plans: &mut Cache,
-        runner: &mut dyn Run,
-    ) -> Result<(), Error> {
-        *steps = steps.wrapping_add(1);
-        if !steps.is_multiple_of(PRESSURE_CHECK_STEPS) {
-            return Ok(());
-        }
-        match runner.check_memory_pressure(plans.len(), plans.total_steps())? {
+    fn trim_pressure(&mut self) -> Result<(), Error> {
+        self.pressure_steps = self.pressure_steps.wrapping_add(1);
+        let (n, steps) = (self.plans.len(), self.plans.total_steps());
+        match self.runner.check_memory_pressure(n, steps)? {
             CacheTrim::None => {}
             CacheTrim::Partial => {
-                if plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0 {
+                if self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0 {
                     trim_heap();
                 }
             }
             CacheTrim::Full => {
-                plans.clear();
-                plans.set_unified(runner.platform().integrated);
+                self.plans.clear();
+                self.plans.set_unified(self.runner.platform().integrated);
                 trim_heap();
             }
         }

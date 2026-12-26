@@ -181,7 +181,13 @@ fn ranks_park_profile_carries() {
 type PosLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<u32>>>>;
 type ReadCount = std::sync::Arc<std::sync::atomic::AtomicUsize>;
 
-struct ReadSpy(Box<dyn tessera_run::Run>, ReadCount, usize, PosLog);
+struct ReadSpy(
+    Box<dyn tessera_run::Run>,
+    ReadCount,
+    usize,
+    PosLog,
+    ReadCount,
+);
 
 macro_rules! fwd_run {
     ($(ref $f:ident($($a:ident: $t:ty),*) -> $r:ty;)* $(mut $mf:ident($($ma:ident: $mt:ty),*) -> $mr:ty;)*) => {
@@ -198,9 +204,14 @@ impl tessera_run::Run for ReadSpy {
         mut replan_shared(p: std::sync::Arc<tessera_lower::Plan>) -> Result<(), tessera_run::Error>;
         mut submit(s: std::ops::Range<usize>) -> Result<(), tessera_run::Error>;
         mut repeat(s: usize, n: usize) -> Result<f64, tessera_run::Error>;
-        mut agree_prep(r: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error>;
         mut agree_range(v: u64) -> Result<(u64, u64), tessera_run::Error>;
         mut agree_bytes(b: &[u8]) -> Result<bool, tessera_run::Error>;
+        mut abort_replan() -> Result<(), tessera_run::Error>;
+        mut require_replan_vote() -> ();
+    }
+    fn agree_prep(&mut self, r: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error> {
+        self.4.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.agree_prep(r)
     }
     fn write(
         &mut self,
@@ -294,7 +305,9 @@ fn fill_local_zigzag() {
     let ins = &e0.graph.entries[e0.full].inputs;
     let pos_port = ins.iter().position(|p| p.role == Role::Positions).unwrap();
     let (spy, pl) = (reads.clone(), pos_log.clone());
-    wrap_runner(&mut e0, |r| Box::new(ReadSpy(r, spy, pos_port, pl)));
+    wrap_runner(&mut e0, |r| {
+        Box::new(ReadSpy(r, spy, pos_port, pl, ReadCount::default()))
+    });
     for (rows, last, kind) in [(&ch[0], &[3u32][..], 1u8), (&ch[3], &[7u32][..], 3)] {
         for (picks, wants) in [(&[][..], e0.fill_wants()), (last, e0.wants_full())] {
             let feed = |d| {
@@ -323,4 +336,52 @@ fn fill_local_zigzag() {
     for (a, b) in [(&got.0, &want.0), (&got.2, &want.2)] {
         assert!(a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5));
     }
+}
+
+fn run_one(e: &mut Engine, tok: u32, pos: u32) -> Result<(), crate::Error> {
+    let w = e.wants_full();
+    e.run_local(&[row(0, tok, pos)], &[0], crate::Head::Full(None), w, false)
+        .map(drop)
+}
+
+#[test]
+fn run_sliced_barriers() {
+    use crate::Error;
+    use crate::testing::{open_ready, wrap_runner};
+    use std::sync::atomic::Ordering::Relaxed;
+    use tessera_run::Error as RunError;
+    let mut cfg = Config::hy4_small();
+    cfg.stack.max_seqs = 4;
+    let g = stepper::<PlainLatent>(&cfg);
+    let ([[s0, s1], [c0, c1]], set, rec) = (loopback_links(), host_settings(), Recipe::default());
+    let g1 = g.clone();
+    let f = std::thread::spawn(move || {
+        let (r, s) = (Recipe::default(), host_settings());
+        let mut e = open_ready(g1, [s1, c1], (32, &r, &s), (19, true));
+        run_one(&mut e, 1, 0).unwrap();
+        let bad = run_one(&mut e, 1, 999);
+        run_one(&mut e, 2, 1).unwrap();
+        e.runner.require_replan_vote();
+        e.context = 1;
+        (bad, e.follow())
+    });
+    let mut e0 = open_ready(g, [s0, c0], (32, &rec, &set), (19, true));
+    let agrees = ReadCount::default();
+    let ag = agrees.clone();
+    wrap_runner(&mut e0, |r| {
+        let (rc, pl) = (ReadCount::default(), PosLog::default());
+        Box::new(ReadSpy(r, rc, usize::MAX, pl, ag))
+    });
+    run_one(&mut e0, 1, 0).unwrap();
+    assert_eq!(agrees.load(Relaxed), 2);
+    let e0_bad = run_one(&mut e0, 1, 1);
+    assert_eq!(agrees.load(Relaxed), 3);
+    run_one(&mut e0, 2, 1).unwrap();
+    assert_eq!(agrees.load(Relaxed), 5);
+    e0.runner.require_replan_vote();
+    let h0_err = e0.step(&[row(0, 1, 2)]).map(drop);
+    let (f_bad, f_heed) = f.join().unwrap();
+    let ro = |r: &Result<_, Error>| matches!(r, Err(Error::Run(RunError::RankOrder)));
+    assert!(ro(&e0_bad) && matches!(f_bad, Err(Error::RowPlace)));
+    assert!(ro(&h0_err) && matches!(f_heed, Err(Error::RowPlace)));
 }

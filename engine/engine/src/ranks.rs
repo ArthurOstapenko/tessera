@@ -137,6 +137,10 @@ impl Engine {
                     if let Some(b) = &mut self.bounded {
                         b.active_frame_pos.clear();
                     }
+                    let (solo, due) = self.pre_sync_flags();
+                    if !(solo || due) {
+                        let _ = self.runner.abort_replan();
+                    }
                     return self.agree_prep(Err(e));
                 }
             };
@@ -179,6 +183,16 @@ impl Engine {
             self.pending_state_ops = Some(Vec::new());
         }
         Ok(())
+    }
+
+    pub(crate) fn pre_sync_flags(&self) -> (bool, bool) {
+        let l = self.lanes.as_ref();
+        let solo = self.slots == 1 && l.is_some_and(|l| !(l.split() || l.tiered()));
+        let due = self
+            .pressure_steps
+            .wrapping_add(1)
+            .is_multiple_of(crate::PRESSURE_CHECK_STEPS);
+        (solo, due)
     }
 
     /// Checks rows, entry, picks, and head before launching.

@@ -252,35 +252,52 @@ pub fn split_tail_prefill(
     Ok(((pos + prefix) as u32, vec![anchor], last_taps))
 }
 
+type OutputSlots = (Slot, Slot, usize, usize, Option<u64>, bool);
+
 /// Unembeds the last headless MTP row on target.
 fn prep_output_slots(
     target: &mut dyn Hooks,
     drafter: &MtpDrafter,
-    outputs: &[Slot],
+    outputs: Result<&[Slot], Error>,
     need_s: Result<usize, Error>,
     need_c: Result<usize, Error>,
     keep_chain: bool,
-) -> Result<(Slot, Slot, usize, usize, Option<u64>), Error> {
-    let prep = (|| -> Result<(Slot, Slot, usize, usize), Error> {
+) -> Result<OutputSlots, Error> {
+    let prep = (|| -> Result<OutputSlots, Error> {
+        let outputs = outputs?;
         let sample_slot = *outputs.first().ok_or(Error::Rows)?;
         let chain_slot = outputs.get(1).copied().unwrap_or(sample_slot);
         let (ns, nc) = (need_s?, if keep_chain { need_c? } else { 0 });
         if sample_slot.len < ns || (keep_chain && chain_slot.len < nc) {
             return Err(Error::Rows);
         }
-        Ok((sample_slot, chain_slot, ns, nc))
+        let base = drafter
+            .address(sample_slot)
+            .filter(|_| slot_fits_elems(sample_slot, "f32", ns));
+        Ok((sample_slot, chain_slot, ns, nc, base, outputs.len() == 1))
     })();
-    let (sample_slot, chain_slot, need_s, need_c) = sync_adopt(target, prep)?;
-    let base = drafter
-        .address(sample_slot)
-        .filter(|_| slot_fits_elems(sample_slot, "f32", need_s));
-    Ok((sample_slot, chain_slot, need_s, need_c, base))
+    if target.rank().is_none() {
+        return prep;
+    }
+    let code = match &prep {
+        Err(_) => 0usize,
+        Ok((_, _, _, _, None, _)) => 1,
+        Ok((_, _, _, _, Some(_), _)) => 2,
+    };
+    let agreed = target.sync_min(code)?;
+    match (agreed, prep) {
+        (0, Err(e)) => Err(e),
+        (0, Ok(_)) => Err(Error::RowPlace),
+        (_, Err(e)) => Err(e),
+        (1, Ok((s, c, ns, nc, _, same))) => Ok((s, c, ns, nc, None, same)),
+        (_, Ok(v)) => Ok(v),
+    }
 }
 
 pub(crate) fn read_last_ext(
     target: &mut dyn Hooks,
     drafter: &MtpDrafter,
-    outputs: &[Slot],
+    outputs: Result<Vec<Slot>, Error>,
     rows: usize,
     keep_hidden: bool,
     vocab: Option<usize>,
@@ -292,65 +309,66 @@ pub(crate) fn read_last_ext(
         .flatten()
         .ok_or(Error::Rows);
     let need_c = rows.checked_mul(chain_w).ok_or(Error::Rows);
-    let (sample_slot, chain_slot, need_s, need_c, base) =
-        prep_output_slots(target, drafter, outputs, need_s, need_c, keep_hidden)?;
-    let same = outputs.len() == 1;
-    let mut host_sample = None;
-    let (ids, lps) = if all_ranks(target, base.is_some())? {
-        let addr = base.expect("device address") + ((rows - 1) * sample_w * 4) as u64;
-        let res = target
-            .pick_hidden_ext(Some(addr), None, 1, vocab, want_lp)
-            .and_then(|(ids, lps)| (!ids.is_empty()).then_some((ids, lps)).ok_or(Error::Rows));
-        sync_adopt(target, res)?
-    } else {
-        let floats = sync_adopt(
-            target,
-            drafter
-                .read_floats(sample_slot)
-                .and_then(|f| (f.len() >= need_s).then_some(f).ok_or(Error::Rows)),
-        )?;
-        let from = (rows - 1) * sample_w;
-        let res = target
-            .pick_hidden_ext(
-                None,
-                Some(&floats[from..from + sample_w]),
-                1,
-                vocab,
-                want_lp,
-            )
-            .and_then(|(ids, lps)| (!ids.is_empty()).then_some((ids, lps)).ok_or(Error::Rows));
-        let res = sync_adopt(target, res)?;
-        if same && keep_hidden {
-            host_sample = Some(floats);
-        }
-        res
+    let (sample_slot, chain_slot, need_s, need_c, base, same) = match outputs {
+        Ok(ref v) => prep_output_slots(target, drafter, Ok(v), need_s, need_c, keep_hidden)?,
+        Err(e) => prep_output_slots(target, drafter, Err(e), need_s, need_c, keep_hidden)?,
     };
-    let lp = lps.and_then(|v| v.first().copied());
-    let taps: Result<TapsBuf, Error> = if !keep_hidden {
-        Ok(TapsBuf::Host(Vec::new()))
-    } else if slot_fits_elems(chain_slot, "f32", need_c)
-        && let Some(base) = drafter.address(chain_slot)
-    {
-        Ok(TapsBuf::Device {
-            slot: chain_slot,
-            addr: base + ((rows - 1) * chain_w * 4) as u64,
-            rows: 1,
-        })
-    } else {
+    let read_taps = |host_sample: Option<Vec<f32>>| -> Result<TapsBuf, Error> {
+        if !keep_hidden {
+            return Ok(TapsBuf::Host(Vec::new()));
+        }
+        if slot_fits_elems(chain_slot, "f32", need_c)
+            && let Some(addr) = drafter.address(chain_slot)
+        {
+            return Ok(TapsBuf::Device {
+                slot: chain_slot,
+                addr: addr + ((rows - 1) * chain_w * 4) as u64,
+                rows: 1,
+            });
+        }
         let floats = match host_sample {
-            Some(f) => Ok(f),
-            None => drafter.read_floats(chain_slot),
+            Some(f) => f,
+            None => drafter.read_floats(chain_slot)?,
         };
         let from = (rows - 1) * chain_w;
-        floats.and_then(|f| {
-            if f.len() < need_c {
-                return Err(Error::Rows);
-            }
-            Ok(TapsBuf::Host(f[from..from + chain_w].to_vec()))
-        })
+        if floats.len() < need_c {
+            return Err(Error::Rows);
+        }
+        Ok(TapsBuf::Host(floats[from..from + chain_w].to_vec()))
     };
-    let taps = sync_adopt(target, taps)?;
-    Ok((ids[0], lp, taps))
+    if let Some(base) = base {
+        let addr = base + ((rows - 1) * sample_w * 4) as u64;
+        let res = target
+            .pick_hidden_ext(Some(addr), None, 1, vocab, want_lp)
+            .and_then(|(ids, lps)| {
+                let tok = *ids.first().ok_or(Error::Rows)?;
+                let lp = lps.and_then(|v| v.first().copied());
+                Ok((tok, lp, read_taps(None)?))
+            });
+        return sync_adopt(target, res);
+    }
+    let floats = sync_adopt(
+        target,
+        drafter
+            .read_floats(sample_slot)
+            .and_then(|f| (f.len() >= need_s).then_some(f).ok_or(Error::Rows)),
+    )?;
+    let from = (rows - 1) * sample_w;
+    let res = target
+        .pick_hidden_ext(
+            None,
+            Some(&floats[from..from + sample_w]),
+            1,
+            vocab,
+            want_lp,
+        )
+        .and_then(|(ids, lps)| {
+            let tok = *ids.first().ok_or(Error::Rows)?;
+            let lp = lps.and_then(|v| v.first().copied());
+            let reuse = (same && keep_hidden).then_some(floats);
+            Ok((tok, lp, read_taps(reuse)?))
+        });
+    sync_adopt(target, res)
 }
 
 /// Runs solo headless MTP drafting with optional confidence-gated early stop.
@@ -382,11 +400,10 @@ pub(crate) fn draft_mtp_headless(
         wants,
         !gpu,
     );
-    let outs = sync_adopt(target, outs)?;
     let (tok0, lp0, mut hid) = read_last_ext(
         target,
         drafter,
-        &outs,
+        outs,
         tokens.len(),
         chain_n > 1,
         vocab,
@@ -414,10 +431,9 @@ pub(crate) fn draft_mtp_headless(
         let tok = [prev_tok];
         let pos = (start - 1 + drafts.len()) as u32;
         let step_out = drafter.run_taps(target, (slot, pos), &tok, hid.as_in(), wants, !gpu);
-        let step_out = sync_adopt(target, step_out)?;
         let keep = drafts.len() + 1 < chain_n;
         let (next_tok, next_lp, next_hid) =
-            read_last_ext(target, drafter, &step_out, 1, keep, vocab, adaptive)?;
+            read_last_ext(target, drafter, step_out, 1, keep, vocab, adaptive)?;
         prev_tok = next_tok;
         drafts.push(prev_tok);
         if let Some(lp) = next_lp {
@@ -446,7 +462,7 @@ type BatchStepOut = (Vec<u32>, Option<Vec<f32>>, Option<ChainHid>);
 fn step_batch_ext(
     target: &mut dyn Hooks,
     drafter: &MtpDrafter,
-    outputs: &[Slot],
+    outputs: Result<Vec<Slot>, Error>,
     rows: &[usize],
     (keep_chain, contiguous, vocab, adaptive): (bool, bool, Option<usize>, bool),
 ) -> Result<BatchStepOut, Error> {
@@ -458,12 +474,27 @@ fn step_batch_ext(
         rows_need(rows, sample_w)
     };
     let need_c = rows_need(rows, chain_w);
-    let (sample_slot, chain_slot, need_s, need_c, base) =
-        prep_output_slots(target, drafter, outputs, need_s, need_c, keep_chain)?;
-    let same = outputs.len() == 1;
-    let mut host_sample = None;
-    let (ids, lps) = if all_ranks(target, base.is_some())? {
-        let base = base.expect("device address");
+    let (sample_slot, chain_slot, need_s, need_c, base, same) = match outputs {
+        Ok(ref v) => prep_output_slots(target, drafter, Ok(v), need_s, need_c, keep_chain)?,
+        Err(e) => prep_output_slots(target, drafter, Err(e), need_s, need_c, keep_chain)?,
+    };
+    let read_chain = |host_sample: Option<Vec<f32>>| -> Result<Option<ChainHid>, Error> {
+        if !keep_chain {
+            return Ok(None);
+        }
+        if let Some(floats) = host_sample {
+            if floats.len() < need_c {
+                return Err(Error::Rows);
+            }
+            return Ok(Some(ChainHid::Host(
+                rows.iter()
+                    .map(|&r| floats[r * chain_w..(r + 1) * chain_w].to_vec())
+                    .collect(),
+            )));
+        }
+        ChainHid::read(drafter, chain_slot, rows, chain_w).map(Some)
+    };
+    if let Some(base) = base {
         let res = if contiguous {
             target.pick_hidden_ext(Some(base), None, n, vocab, adaptive)
         } else {
@@ -477,69 +508,52 @@ fn step_batch_ext(
             if ids.len() < n || lps.as_ref().is_some_and(|v| v.len() < n) {
                 return Err(Error::Rows);
             }
-            Ok((ids, lps))
+            Ok((ids, lps, read_chain(None)?))
         });
-        sync_adopt(target, res)?
-    } else {
-        let floats = sync_adopt(
-            target,
-            drafter
-                .read_floats(sample_slot)
-                .and_then(|f| (f.len() >= need_s).then_some(f).ok_or(Error::Rows)),
-        )?;
-        let res = if contiguous {
-            let r = target
-                .pick_hidden_ext(None, Some(&floats[..n * sample_w]), n, vocab, adaptive)
-                .and_then(|(ids, lps)| {
-                    if ids.len() < n || lps.as_ref().is_some_and(|v| v.len() < n) {
-                        return Err(Error::Rows);
-                    }
-                    Ok((ids, lps))
-                });
-            sync_adopt(target, r)?
-        } else {
-            let mut ids = Vec::with_capacity(n);
-            let mut lps = adaptive.then(|| Vec::with_capacity(n));
-            for &r in rows {
-                let row = &floats[r * sample_w..(r + 1) * sample_w];
-                let p = target
-                    .pick_hidden_ext(None, Some(row), 1, vocab, adaptive)
-                    .and_then(|(id, lp)| {
-                        if id.is_empty() || lp.as_ref().is_some_and(Vec::is_empty) {
-                            return Err(Error::Rows);
-                        }
-                        Ok((id, lp))
-                    });
-                let (id, lp) = sync_adopt(target, p)?;
-                ids.push(id[0]);
-                match (&mut lps, lp) {
-                    (Some(dst), Some(src)) => dst.push(src[0]),
-                    _ => lps = None,
+        return sync_adopt(target, res);
+    }
+    let floats = sync_adopt(
+        target,
+        drafter
+            .read_floats(sample_slot)
+            .and_then(|f| (f.len() >= need_s).then_some(f).ok_or(Error::Rows)),
+    )?;
+    if contiguous {
+        let res = target
+            .pick_hidden_ext(None, Some(&floats[..n * sample_w]), n, vocab, adaptive)
+            .and_then(|(ids, lps)| {
+                if ids.len() < n || lps.as_ref().is_some_and(|v| v.len() < n) {
+                    return Err(Error::Rows);
                 }
-            }
-            (ids, lps)
-        };
-        if same && keep_chain {
-            host_sample = Some(floats);
+                let reuse = (same && keep_chain).then_some(floats);
+                Ok((ids, lps, read_chain(reuse)?))
+            });
+        return sync_adopt(target, res);
+    }
+    let mut ids = Vec::with_capacity(n);
+    let mut lps = adaptive.then(|| Vec::with_capacity(n));
+    for &r in rows {
+        let row = &floats[r * sample_w..(r + 1) * sample_w];
+        let p = target
+            .pick_hidden_ext(None, Some(row), 1, vocab, adaptive)
+            .and_then(|(id, lp)| {
+                if id.is_empty() || lp.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(Error::Rows);
+                }
+                Ok((id, lp))
+            });
+        let (id, lp) = sync_adopt(target, p)?;
+        ids.push(id[0]);
+        match (&mut lps, lp) {
+            (Some(dst), Some(src)) => dst.push(src[0]),
+            _ => lps = None,
         }
-        res
-    };
-    let chain: Result<Option<ChainHid>, Error> = if !keep_chain {
-        Ok(None)
-    } else if let Some(floats) = host_sample {
-        if floats.len() < need_c {
-            Err(Error::Rows)
-        } else {
-            Ok(Some(ChainHid::Host(
-                rows.iter()
-                    .map(|&r| floats[r * chain_w..(r + 1) * chain_w].to_vec())
-                    .collect(),
-            )))
-        }
+    }
+    let chain = if keep_chain {
+        sync_adopt(target, read_chain(same.then_some(floats)))?
     } else {
-        ChainHid::read(drafter, chain_slot, rows, chain_w).map(Some)
+        None
     };
-    let chain = sync_adopt(target, chain)?;
     Ok((ids, lps, chain))
 }
 
@@ -566,17 +580,25 @@ pub fn draft_batch_headless(
     let wants = drafter.wants();
     let adaptive = specs.len() == n && specs.iter().all(SpecLen::is_adaptive);
     warm_batch_ple(target, jobs, None);
-    let first = run_first_batch(target, drafter, jobs, taps, dual_stride, wants, !gpu);
-    let (first_out, end_rows) = sync_adopt(target, first)?;
+    let first_out =
+        run_first_batch(target, drafter, jobs, taps, dual_stride, wants, !gpu).map(|(o, _)| o);
     let mut out: Vec<Vec<u32>> = (0..n).map(|i| Vec::with_capacity(caps[i])).collect();
     let mut lps: Vec<Vec<f32>> = (0..n).map(|i| Vec::with_capacity(caps[i])).collect();
-    let mut active: Vec<usize> = (0..n).filter(|&i| caps[i] >= 1).collect();
-    let active_rows: Vec<usize> = active.iter().map(|&i| end_rows[i]).collect();
+    let mut active = Vec::with_capacity(n);
+    let mut active_rows = Vec::with_capacity(n);
+    let mut off = 0usize;
+    for (i, j) in jobs.iter().enumerate() {
+        off += j.tokens.len();
+        if caps[i] >= 1 {
+            active.push(i);
+            active_rows.push(off.saturating_sub(1));
+        }
+    }
     let need_chain = active.iter().any(|&i| caps[i] >= 2);
     let (ids, lp_opt, mut cur_hid) = step_batch_ext(
         target,
         drafter,
-        &first_out,
+        first_out,
         &active_rows,
         (need_chain, false, vocab, adaptive),
     )?;
@@ -634,13 +656,12 @@ pub fn draft_batch_headless(
             })
             .collect();
         let outs = drafter.run_batch(target, &step_spans, wants, !gpu);
-        let outs = sync_adopt(target, outs)?;
         let seq_rows: Vec<usize> = (0..next.len()).collect();
         let need_more = next.iter().any(|&(_, i)| step + 1 < caps[i]);
         let (ids, lp_opt, next_hid) = step_batch_ext(
             target,
             drafter,
-            &outs,
+            outs,
             &seq_rows,
             (need_more, true, vocab, adaptive),
         )?;
@@ -702,9 +723,9 @@ pub fn flush_mtp(
             if last { wants } else { Wants::NONE },
             true,
         );
-        let outs = sync_adopt(target, outs)?;
         if want_tok && last {
             last_tok = Some(if drafter.has_head() {
+                let outs = sync_adopt(target, outs)?;
                 let ids = sync_adopt(
                     target,
                     outs.first()
@@ -715,8 +736,10 @@ pub fn flush_mtp(
                 )?;
                 ids[0]
             } else {
-                read_last_ext(target, drafter, &outs, len, false, None, false)?.0
+                read_last_ext(target, drafter, outs, len, false, None, false)?.0
             });
+        } else {
+            sync_adopt(target, outs)?;
         }
         pos0 += len as u32;
         off += len;

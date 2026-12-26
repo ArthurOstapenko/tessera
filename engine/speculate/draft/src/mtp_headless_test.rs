@@ -149,8 +149,16 @@ fn mla_draft_parity_tp1() {
         ) < 1e-4
     );
     let ft0 = dr_full.ids(fo[0]).unwrap()[0];
-    let (ht0, _, _) =
-        read_last_ext(&mut t_host, &dr_head, &ho, toks.len(), false, None, false).unwrap();
+    let (ht0, _, _) = read_last_ext(
+        &mut t_host,
+        &dr_head,
+        Ok(ho),
+        toks.len(),
+        false,
+        None,
+        false,
+    )
+    .unwrap();
     assert_eq!(ht0, ft0);
     let (spec, tb) = (SpecLen::fixed(2), TapsBuf::Host(taps));
     let (fd, _) = run_draft(&mut t_full, &mut dr_full, &spec, 1, &toks, &tb, 2);
@@ -251,8 +259,16 @@ fn check_qwen4_case(
             )
             .unwrap();
         assert_eq!(outs.len(), 2);
-        let (tok0, _, kept) =
-            read_last_ext(&mut target, &drafter, &outs, toks.len(), true, None, false).unwrap();
+        let (tok0, _, kept) = read_last_ext(
+            &mut target,
+            &drafter,
+            Ok(outs.clone()),
+            toks.len(),
+            true,
+            None,
+            false,
+        )
+        .unwrap();
         let sample_all = drafter.read_floats(outs[0]).unwrap();
         let (direct_ids, _) = target
             .pick_hidden_ext(

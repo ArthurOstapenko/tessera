@@ -786,9 +786,13 @@ impl DraftCore {
                 trimmed?;
             }
         }
-        let planned = self.plan_entry(entry, sizes, wants);
-        let (plan, bound) = agree_entry(&mut *self.runner, &mut sync, planned)?;
-        let prep = self.load_entry(plan, &bound, feeds, d2d);
+        let prep = match self.plan_entry(entry, sizes, wants) {
+            Ok((plan, bound)) => self.load_entry(plan, &bound, feeds, d2d),
+            Err(e) => {
+                let _ = self.runner.abort_replan();
+                Err(e)
+            }
+        };
         let outputs = agree_entry(&mut *self.runner, &mut sync, prep)?;
         let range = 0..self.runner.plan().steps.len();
         let ran = if wait {
@@ -796,11 +800,12 @@ impl DraftCore {
         } else {
             self.runner.queue(range)
         };
-        let ran = match sync.is_some() {
-            true => agree_runner_prep(&mut *self.runner, ran.map_err(Error::from)),
-            false => ran.map_err(Error::from),
-        };
-        agree_entry(&mut *self.runner, &mut sync, ran)?;
+        let ran = ran.map_err(Error::from);
+        if self.runner.plan().ranks > 1 {
+            agree_runner_prep(&mut *self.runner, ran)?;
+        } else {
+            agree_entry(&mut *self.runner, &mut sync, ran)?;
+        }
         self.launches += 1;
         if let Some(every) = self.profile
             && every > 0
