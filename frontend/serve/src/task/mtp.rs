@@ -301,7 +301,10 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         "{dev}: loaded target + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
     let own = own_rows(&recipe, s);
-    check_lowering(o, &mut engine, Some((slots * (depth + 1)).min(own)))?;
+    let cap = engine
+        .chunk(o.max_batch_rows)
+        .min(engine.context().min(256));
+    check_lowering(o, &mut engine, Some(mtp_warm_rows(slots, depth, own, cap)))?;
     let (served, _) = serving(
         load,
         b.mode,
@@ -603,6 +606,12 @@ fn serve_mtp(
     Ok(())
 }
 
+/// Caps MTP warm rows at `own` when enabled.
+pub(crate) fn mtp_warm_rows(slots: usize, depth: usize, own: usize, cap: usize) -> usize {
+    let limit = if own > 0 { own } else { cap };
+    slots.saturating_mul(depth.saturating_add(1)).min(limit)
+}
+
 /// Warms MTP drafter plans up to `max_rows` at startup.
 fn warm_mtp(o: &Options, mtp: &mut MtpDrafter, max_rows: usize) -> Result<(), String> {
     if o.warm || tessera_engine::check::active() {
@@ -734,7 +743,10 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         "{dev}: loaded target + mtp (layer {lyr}, depth {depth}, slots {slots}) in {secs:.1} s"
     );
     let own = own_rows(&recipe, &settings);
-    let max_mtp = (slots * (depth + 1)).min(own);
+    let cap = engine
+        .chunk(o.max_batch_rows)
+        .min(engine.context().min(256));
+    let max_mtp = mtp_warm_rows(slots, depth, own, cap);
     let max_decode = warm_spec_cap(o, &engine, depth, own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_mtp)?;
@@ -870,7 +882,10 @@ pub(super) fn open_dual_at(
         o.slots,
     );
     let own = own_rows(&recipe, &settings);
-    let max_mtp = (o.slots * (drafter.draft_k() + 1)).min(own);
+    let cap = engine
+        .chunk(o.max_batch_rows)
+        .min(engine.context().min(256));
+    let max_mtp = mtp_warm_rows(o.slots, drafter.draft_k(), own, cap);
     let max_decode = warm_spec_cap(o, &engine, drafter.draft_k(), own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;

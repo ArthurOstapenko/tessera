@@ -275,29 +275,46 @@ impl MtpDrafter {
         let c = &mut self.core;
         for filled in mtp_buckets(cap).into_iter().rev() {
             for &wants in &want_list {
-                let cap_p = match self.has_head && wants != Wants::NONE {
-                    true => mtp_row_bucket(c.slots.min(filled)).min(filled),
-                    false => 1,
+                let headed = self.has_head && wants != Wants::NONE;
+                let cap_p = if headed {
+                    mtp_row_bucket(c.slots.min(filled)).min(filled)
+                } else {
+                    1
                 };
+                let max_s = c.slots.min(filled).next_power_of_two().min(c.slots);
                 for picks in mtp_buckets(cap_p) {
-                    let sizes = [
-                        (Seqs, c.slots as u64),
-                        (Rows, filled as u64),
-                        (Context, context_bucket(filled, c.context)),
-                        (Segments, 1),
-                        (Picks, picks as u64),
-                    ];
-                    let sz = &sizes[..if self.has_head { 5 } else { 4 }];
-                    let (p, _) = c.plans.wanting_shared(
-                        &c.graph,
-                        0,
-                        wants,
-                        sz,
-                        &[Context, Segments],
-                        &c.device,
-                    )?;
-                    c.runner.gather(&p, &mut jobs);
-                    plans.push(p);
+                    let mut segs = if headed {
+                        picks.next_power_of_two().min(c.slots)
+                    } else {
+                        1
+                    };
+                    let seg_hi = if headed { segs } else { max_s };
+                    loop {
+                        let sizes = [
+                            (Seqs, c.slots as u64),
+                            (Rows, filled as u64),
+                            (Context, context_bucket(filled, c.context)),
+                            (Segments, segs as u64),
+                            (Picks, picks as u64),
+                        ];
+                        let sz = &sizes[..if self.has_head { 5 } else { 4 }];
+                        let (p, _) = c.plans.wanting_shared(
+                            &c.graph,
+                            0,
+                            wants,
+                            sz,
+                            &[Context, Segments],
+                            &c.device,
+                        )?;
+                        if plans.last().is_none_or(|q| !std::sync::Arc::ptr_eq(q, &p)) {
+                            c.runner.gather(&p, &mut jobs);
+                            plans.push(p);
+                        }
+                        if segs >= seg_hi {
+                            break;
+                        }
+                        segs = segs.saturating_mul(2).min(seg_hi);
+                    }
                 }
             }
         }

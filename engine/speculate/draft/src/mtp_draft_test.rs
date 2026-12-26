@@ -171,6 +171,8 @@ fn tp_mtp_noncontig_lp() {
         .collect();
     let mut drafter = MtpDrafter::open(hg, 24, &r, &st).unwrap();
     drafter.load(&mw).unwrap();
+    drafter.warm(4).unwrap();
+    let cold0 = drafter.cold_events();
     let hidden = cfg.stack.hidden as usize;
     let taps = TapsBuf::Host(vec![0.1f32; 4 * hidden]);
     let jobs = [
@@ -204,4 +206,5 @@ fn tp_mtp_noncontig_lp() {
     .unwrap();
     assert_eq!((drafts[0].len(), drafts[1].len()), (2, 2));
     assert!(lps[0].is_empty() && lps[1].is_empty());
+    assert_eq!(drafter.cold_events(), cold0);
 }

@@ -90,6 +90,9 @@ fn warm_rows_buckets() {
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 256), 129);
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 64), 64);
     assert_eq!(crate::task::spec_warm_rows(16, 12, 64, 128, 256), 208);
+    assert_eq!(crate::task::mtp_warm_rows(16, 3, 64, 256), 64);
+    assert_eq!(crate::task::mtp_warm_rows(16, 3, 0, 256), 64);
+    assert_eq!(crate::task::mtp_warm_rows(128, 3, 0, 256), 256);
 }
 /// A plain batch for a speculative one. Fails once stopped.
 struct Plain<'a>(Batch<'a>, &'a AtomicBool, bool);

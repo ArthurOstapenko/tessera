@@ -575,6 +575,8 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 pub(crate) use generate::lowering;
 #[cfg(test)]
 pub(crate) use generate::{spec_warm_rows, warm_prefill_rows};
+#[cfg(test)]
+pub(crate) use mtp::mtp_warm_rows;
 
 /// Distinct decode row buckets to warm at boot.
 #[cfg(test)]

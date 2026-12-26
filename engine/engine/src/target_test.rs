@@ -107,6 +107,16 @@ fn warm_stateful_verify() {
     let ptr0 = e.kept_plan.as_ref().unwrap().steps.as_ptr();
     e.pick_hidden_ext(None, Some(&hid), 1, None, false).unwrap();
     assert_ne!(e.kept_plan.as_ref().unwrap().steps.as_ptr(), ptr0);
+    // Prebuild caches unembed plans across 1..=slots without touching kept_plan.
+    e.ensure_kept_plan().unwrap();
+    e.prebuild([(1, false, 1), (10, false, 1)]).unwrap();
+    let pre = e.plans.len();
+    for rows in [1usize, 4, 9, 10] {
+        let h = vec![0.1f32; rows * cfg.stack.hidden as usize];
+        e.pick_hidden_ext(None, Some(&h), rows, None, false)
+            .unwrap();
+    }
+    assert_eq!(e.plans.len(), pre);
 }
 
 #[test]

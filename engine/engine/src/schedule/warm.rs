@@ -5,8 +5,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use tessera_engine_forward::probe::{sample_at, sample_segmented};
 use tessera_engine_forward::recipe;
-use tessera_engine_hooks::EXACT_TAIL_SPLIT;
-use tessera_graph::DimName::{self, Context, Segments};
+use tessera_engine_hooks::{EXACT_TAIL_SPLIT, entries::conf_k, row_bucket};
+use tessera_graph::DimName::{self, Context, Rows, Segments};
+use tessera_graph::Role;
 use tessera_lower::{Plan, Wants};
 use tessera_run::{PlanSpec, wanting_batch};
 
@@ -102,7 +103,9 @@ impl Engine {
             entries.clear();
             checks.clear();
         };
+        let mut has_decode = false;
         for (rows, prefill, context) in warms {
+            has_decode |= !prefill;
             for ctx in self.warm_contexts(rows, prefill, context) {
                 if !entries.is_empty() && entries.len() >= PREBUILD_BATCH {
                     flush(self, &mut entries, &mut checks, &mut buckets);
@@ -116,9 +119,51 @@ impl Engine {
             }
         }
         flush(self, &mut entries, &mut checks, &mut buckets);
+        if has_decode {
+            for plan in self.prebuild_unembed() {
+                self.runner.gather(&plan, &mut jobs);
+            }
+        }
         let res = self.runner.build(jobs);
         crate::trim_heap();
         Ok(res?)
+    }
+
+    /// Lowers shared unembed plans across decode buckets up to `slots`.
+    fn prebuild_unembed(&mut self) -> Vec<Arc<Plan>> {
+        let Some(entry) = self.unembed else {
+            return Vec::new();
+        };
+        let mut wants = vec![Wants::roles(&self.graph, entry, &[Role::Tokens])];
+        if conf_k(&self.graph, entry).is_some_and(|k| self.draft_vocab_cap.is_none_or(|v| v >= k)) {
+            wants.push(Wants::roles(
+                &self.graph,
+                entry,
+                &[Role::Candidates, Role::Picks],
+            ));
+        }
+        let (mut specs, cap, mut r) = (Vec::new(), row_bucket(self.slots.max(1)), 1usize);
+        while r <= cap {
+            let filled = row_bucket(r);
+            let mut sizes = vec![(Rows, filled as u64)];
+            if let Some(v) = self.draft_vocab_cap {
+                sizes.push((DimName::named("DraftVocab"), v as u64));
+            }
+            for &w in &wants {
+                specs.push(PlanSpec {
+                    graph: &self.graph,
+                    entry,
+                    wants: w,
+                    sizes: sizes.clone(),
+                    upto: &[],
+                });
+            }
+            r = filled.saturating_add(1);
+        }
+        wanting_batch(&mut self.plans, &specs, &self.device)
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Lowers and compiles plans for `rows` rows.
