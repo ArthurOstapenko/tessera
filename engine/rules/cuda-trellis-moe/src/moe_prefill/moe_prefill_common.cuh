@@ -430,4 +430,49 @@ static __device__ __forceinline__ void pf_q7x_dual_loop(
     }
 }
 
+#if defined(PF_W_TMA) && PF_S8 && PF_ONLY_KIND == 3
+// One activation stage preserves three CTAs for wide DN1.
+constexpr u32 PF_B_STAGES = PF_ONLY_K2 >= 8 ? 1u : 2u;
+#define PF_DOWN_K struct { u32 btab[PF_B_STAGES][PF_STRIDE]; pf_s8::weight_ring<PF_ONLY_K2> ring; } k;
+
+template <u32 K2, u32 BOOK, class Pipe>
+static __device__ __forceinline__ void pf_down_bulk(
+    Pipe& pipe, const u8* base, u64 stride, const u32* dslot, u32 chunks, u32 tid, u32 j, u32 lane,
+    u32 active, u64 pol, const trellis::word_map& wm, float acc[PF_NT][4]) {
+    auto& ring = pipe.ring;
+    ring.init();
+    ring.template issue<K2>(0, base, pol);
+    for (u32 c = 0; c < chunks; ++c) {
+        u32 cur = c & 1u;
+        bool more = c + 1u < chunks;
+        matmul::cp_wait0();
+        prim::block_sync();
+        if (more) {
+            ring.template issue<K2>(cur ^ 1u, base + u64(c + 1u) * stride, pol);
+            if constexpr (PF_B_STAGES == 2)
+                pf_cp_btab(pipe.btab[cur ^ 1u], dslot + u64(c + 1u) * PF_STRIDE, tid, active);
+        }
+        ring.wait(cur, (c >> 1u) & 1u);
+        const u32* bt = pipe.btab[c % PF_B_STAGES];
+        pf_s8::weight_mma<K2, BOOK, PF_NT, false>(ring.data[cur], bt,
+            reinterpret_cast<const float*>(bt + 256u), j, lane, active, wm, acc);
+        if constexpr (PF_B_STAGES == 1) {
+            if (more) {
+                prim::block_sync();
+                pf_cp_btab(pipe.btab[0], dslot + u64(c + 1u) * PF_STRIDE, tid, active);
+            }
+        }
+    }
+    ring.finish();
+}
+#else
+#define PF_DOWN_K struct { u32 btab[2][PF_STRIDE]; } k;
+#endif
+#if !PF_WG2
+constexpr u32 PF_DOWN_EP_ROWS = (PF_BM < 32u) ? PF_BM : 32u, PF_DOWN_EP_TI = PF_DOWN_EP_ROWS >> 3u;
+template <u32 WW, bool DUAL = true>
+constexpr bool pf_dn_wt_db = (PF_MX8 != 0 && !DUAL && (2u * PF_STRIDE + 2u * WW) * 4u > 32768u) ? false : pf_wt_db<WW>;
+template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[2][PF_STRIDE]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
+template <bool DUAL> union alignas(16) pf_down_smem<0u, DUAL> { PF_DOWN_K struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
+#endif
 #endif  // TESSERA_CUDA

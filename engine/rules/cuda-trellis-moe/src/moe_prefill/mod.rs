@@ -99,6 +99,7 @@ tessera_lower::knob_table! {
     batch_bm16_max_rpe = 8, knob 0..=32;
     batch_bm32_max_rpe = 16, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
+    w_tma = 0, knob 0..=1;
     down_pipe_w = 0, knob 0..=1;
     down_btab_l1 = 0, knob 0..=1;
     down_acc = 0, knob 0..=2;
@@ -339,6 +340,7 @@ fn pf_source(
     };
     add(!b.mx8, "PF_FORCE_FP16", 1);
     add(b.int8, "PF_INT8_F16", 1);
+    add(b.down_opts & PF_W_TMA != 0, "PF_W_TMA", 1);
     add(b.q7x_act != 0, "PF_Q7X_ACT", b.q7x_act as usize);
     add(
         (b.down_opts & 8) != 0 && b.mx8 && kind >= 2 && !b.wg2(),
@@ -383,16 +385,41 @@ fn pf_source(
     }
     moe_prefill_source_with(p.entry, defs)
 }
+const PF_W_TMA: u8 = 16;
+
+fn weight_tma(enabled: bool, int8: bool, bm: usize, book: u32, eligible: bool) -> u8 {
+    if enabled && int8 && bm == PF_BM_DEFAULT && book == 3 && eligible {
+        PF_W_TMA
+    } else {
+        0
+    }
+}
+
+fn weight_smem(mut p: Pick, opts: u8, down: bool) -> Pick {
+    if opts & PF_W_TMA != 0 {
+        let k = p.k2.expect("fixed PMUL1X width");
+        let ring = 2 * 1024 * k.max(p.uk2.unwrap_or(k)) + 16;
+        if down {
+            let stages = if k >= 8 { 1 } else { 2 };
+            p.smem = stages * 8 * 264 * 4 + ring + 96 + 2 * PF_BM_DEFAULT * 4;
+        } else {
+            p.smem += ring;
+        }
+    }
+    p
+}
+
 fn fc1_entry(k: &PfFc1) -> Pick {
     let slot = if k.tok_prep { 5 } else { k.fuse_prep as usize };
-    pf_pick_for(
+    let p = pf_pick_for(
         slot,
         &k.codes,
         k.b.mx8,
         k.b.int8,
         k.b.bm,
         (k.b.down_opts & 8) != 0,
-    )
+    );
+    weight_smem(p, k.b.down_opts, false)
 }
 fn fc1_key(k: &PfFc1) -> u64 {
     tessera_lower::load_key((
@@ -554,14 +581,15 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     )
 }
 fn down_entry(k: &PfDown) -> Pick {
-    pf_pick_for(
+    let p = pf_pick_for(
         3 + usize::from(k.dual_ob),
         &[k.code],
         k.b.mx8,
         k.b.int8,
         k.b.bm,
         (k.b.down_opts & 8) != 0,
-    )
+    );
+    weight_smem(p, k.b.down_opts, true)
 }
 fn down_key(k: &PfDown) -> u64 {
     tessera_lower::load_key((

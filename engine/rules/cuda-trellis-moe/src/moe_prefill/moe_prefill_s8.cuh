@@ -803,6 +803,89 @@ static __device__ __forceinline__ void scatter_ep(
     }
 }
 
+#if defined(PF_W_TMA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Four steps, two halves, eight warps, 16*K2 bytes each.
+template <u32 K2> struct alignas(16) weight_ring {
+    u8 data[2][1024u * K2];
+    u64 bar[2];
+
+    __device__ void init() {
+        if (threadIdx.x == 0u) {
+#pragma unroll
+            for (u32 s = 0; s < 2; ++s)
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"
+                    :: "r"(u32(__cvta_generic_to_shared(bar + s))) : "memory");
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        }
+    }
+    template <u32 W>
+    __device__ void issue(u32 s, const u8* src, u64 pol) {
+        static_assert(W <= K2);
+        // Paged weights can lack 16-byte alignment.
+        if (reinterpret_cast<u64>(src) & 15u) {
+            for (u32 i = threadIdx.x; i < W * 256u; i += 256u)
+                reinterpret_cast<u32*>(data[s])[i] = ld_w_256(src + i * 4u, pol);
+            prim::block_sync();
+            if (threadIdx.x == 0u)
+                asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
+                    :: "r"(u32(__cvta_generic_to_shared(bar + s))) : "memory");
+            return;
+        }
+        if (threadIdx.x == 0u) {
+            u32 b = u32(__cvta_generic_to_shared(bar + s));
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                :: "r"(b), "r"(1024u * W) : "memory");
+            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+                "[%0], [%1], %2, [%3], %4;"
+                :: "r"(u32(__cvta_generic_to_shared(data[s]))), "l"(src),
+                   "r"(1024u * W), "r"(b), "l"(pol) : "memory");
+        }
+    }
+    __device__ void wait(u32 s, u32 phase) {
+        asm volatile("{.reg .pred p; W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 0x989680; @!p bra W;}"
+            :: "r"(u32(__cvta_generic_to_shared(bar + s))), "r"(phase) : "memory");
+    }
+    __device__ void finish() {
+        prim::block_sync();
+        if (threadIdx.x == 0u) {
+#pragma unroll
+            for (u32 s = 0; s < 2; ++s)
+                asm volatile("mbarrier.inval.shared::cta.b64 [%0];"
+                    :: "r"(u32(__cvta_generic_to_shared(bar + s))) : "memory");
+        }
+    }
+};
+
+template <u32 K2, u32 BOOK, u32 NT, bool TOK>
+static __device__ __forceinline__ void weight_mma(
+    const u8* data, const u32* bt, const float* sc, u32 j, u32 lane, u32 active,
+    const trellis::word_map& wm, float acc[NT][4]) {
+    const u8* ptr = warp_w_ptr<K2>(data, j, lane);
+    auto read = [&](u32 half) {
+        return w_lane_ok<K2>(lane) ? *reinterpret_cast<const w_reg<K2>*>(ptr + half * 128u * K2)
+                                    : zero_w_raw<K2>();
+    };
+    if constexpr (!TOK && K2 == 9u) {
+        // Wide DN1 scales each pair separately.
+#pragma unroll 1
+        for (u32 p = 0; p < 4; p += 2) {
+            u32 h = 2u * p;
+            uint2 a = read(h), b = read(h + 1), c = read(h + 2), d = read(h + 3);
+            mma_pair_step<K2, BOOK, NT>(p, data, false, false, bt, sc, lane, active, wm, a, b, c, d, acc);
+        }
+    } else {
+        w_reg<K2> lo[4], hi[4];
+#pragma unroll
+        for (u32 p = 0; p < 4; ++p) {
+            lo[p] = read(2u * p);
+            hi[p] = read(2u * p + 1u);
+        }
+        run_mma_blk4_fn<K2, BOOK, NT, false, TOK ? 256u : TILE, TOK ? 8u : TILE>(
+            [&]() { return data; }, false, false, bt, sc, lane, active, wm, lo, hi, acc);
+    }
+}
+#endif
+
 }  // namespace pf_s8
 
 #endif  // TESSERA_CUDA && PF_INT8_F16

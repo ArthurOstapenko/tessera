@@ -405,3 +405,53 @@ fn mixed_f16_prefill() {
         );
     }
 }
+
+#[test]
+fn prefill_weight_tma() {
+    let g = moe_graph(spec_dims(16, 4, 512, 512, 512), None);
+    let pair = "trellis_k3_pmul1x_f16+trellis_k2p5_pmul1x_f16";
+    let fc = "pf_fc1t_k2p5_k3_pmul1xf_s8";
+    let dn = "pf_dn1_k3_pmul1xf_s8";
+    for (bm, knob, enabled) in [
+        ("bm=64", None, false),
+        ("bm=64", Some("w_tma=0"), false),
+        ("bm=64", Some("w_tma=1"), true),
+        ("bm=32", Some("w_tma=1"), false),
+    ] {
+        let mut ks = vec!["int8_f16=1", "ordered=1", bm];
+        ks.extend(knob);
+        let p = low(&g, 256, &compact_dev(&gb10(), pair, true, &ks));
+        assert_entries(pair, &p, &["pf_prept_s8", fc, dn]);
+        for name in [fc, dn] {
+            assert_eq!(has_def(&p, name, "#define PF_W_TMA 1"), enabled);
+        }
+        assert!(!has_def(&p, "pf_prept_s8", "#define PF_W_TMA 1"));
+        if bm == "bm=64" {
+            let bytes = |name| {
+                let step = p.steps.iter().find(|s| s.kernel.name() == name).unwrap();
+                step.kernel.needs().group_bytes
+            };
+            assert_eq!(
+                bytes("picked_trellis_pf_fc1"),
+                if enabled { 37_712 } else { 25_408 }
+            );
+            assert_eq!(
+                bytes("picked_trellis_pf_down"),
+                if enabled { 29_808 } else { 18_016 }
+            );
+        }
+    }
+    let wide = "trellis_k4p5_pmul1x_f16";
+    let mul = "trellis_k6_mul1_f16";
+    for (form, opt, entry) in [
+        (pair, "dual_ob=1", "pf_dn2_k3_pmul1xf_s8"),
+        (wide, "dn1_min_blocks=2", "pf_dn1_k4p5_pmul1xf_s8"),
+        (mul, "dual_ob=0", "pf_dn1_k6_mul1f_s8"),
+        (mul, "dual_ob=0", "pf_fc1t_k6_mul1f_s8"),
+    ] {
+        let ks = ["int8_f16=1", "ordered=1", "bm=64", "w_tma=1", opt];
+        let p = low(&g, 256, &compact_dev(&gb10(), form, true, &ks));
+        assert_entries(form, &p, &[entry]);
+        assert!(!has_def(&p, entry, "#define PF_W_TMA 1"));
+    }
+}

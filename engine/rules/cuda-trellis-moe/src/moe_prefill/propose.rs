@@ -347,11 +347,16 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8),
         ));
     }
+    let tma = |book, eligible| weight_tma(tune.w_tma() != 0, int8, bm, book, eligible);
+    // K4.5 DN1 uses pairwise scaling only with the three-block launch.
+    let dn_tma = !dual_ob && (m.dk2 != 9 || dn1_blk.or(down_min_blocks).is_none_or(|v| v >= 3));
     drafts.extend([
         Draft::new(
             PfFc1 {
                 b: PfBase {
-                    down_opts: (u8::from(tune.fast_math() != 0) << 2) | (u8::from(q7x_smem) << 3),
+                    down_opts: (u8::from(tune.fast_math() != 0) << 2)
+                        | (u8::from(q7x_smem) << 3)
+                        | tma(m.gbook, tok_prep),
                     ..base(fc1_flags, fc1_min_blocks, evict)
                 },
                 forms: (m.gate.form, m.up.form),
@@ -376,7 +381,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
                 b: PfBase {
                     down_opts: u8::from(tune.down_pipe_w() != 0)
                         | (u8::from(tune.down_btab_l1() != 0) << 1)
-                        | (u8::from(q7x_smem) << 3),
+                        | (u8::from(q7x_smem) << 3)
+                        | tma(m.dbook, dn_tma),
                     ..base(down_flags, down_min_blocks, evict)
                 },
                 down_form: m.down.form,

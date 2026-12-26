@@ -81,6 +81,25 @@ static __device__ __forceinline__ void fc1_tok_dispatch(
     };
     auto sc_of = [&](u32 slot, u32 proj) { return sc[slot][proj]; };
     stage(0u, 0u);
+#if defined(PF_W_TMA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __shared__ weight_ring<(K2 > UK2 ? K2 : UK2)> ring;
+    ring.init();
+    ring.template issue<K2>(0, g_base, wpol);
+    for (u32 b = 0; b < nblk; ++b) {
+        u32 cur = b & 1u;
+        matmul::cp_wait0();
+        prim::block_sync();
+        ring.template issue<UK2>(1, u_base + u64(b) * u_stride, wpol);
+        if (b + 1u < nblk) stage(cur ^ 1u, b + 1u);
+        ring.wait(0, cur);
+        weight_mma<K2, BOOK, NT, true>(ring.data[0], btab[cur], sc_of(cur, 0), j, lane, active_ti, wm, ag);
+        prim::block_sync();
+        if (b + 1u < nblk) ring.template issue<K2>(0, g_base + u64(b + 1u) * g_stride, wpol);
+        ring.wait(1, cur);
+        weight_mma<UK2, BOOK, NT, true>(ring.data[1], btab[cur], sc_of(cur, 1), j, lane, active_ti, wmu, au);
+    }
+    ring.finish();
+#else
     if constexpr (K2 > 8u || NT >= 8u) {
         (void)wpol;
         fc1_loop<K2, UK2, BOOK, NT, NT * 256u, true>(
@@ -89,6 +108,7 @@ static __device__ __forceinline__ void fc1_tok_dispatch(
         fc1_loop<K2, UK2, BOOK, NT, NT * 256u, true>(
             g_base, u_base, g_stride, u_stride, nblk, j, lane, active_ti, wpol, wm, wmu, btab, ag, au, stage, sc_of);
     }
+#endif
 }
 
 #endif  // PF_ONLY_KIND == 2

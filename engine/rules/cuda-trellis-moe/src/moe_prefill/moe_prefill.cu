@@ -705,11 +705,6 @@ template <bool DUAL> static __device__ __forceinline__ bool pf_down_start(
     return true;
 }
 #if !PF_WG2
-constexpr u32 PF_DOWN_EP_ROWS = (PF_BM < 32u) ? PF_BM : 32u, PF_DOWN_EP_TI = PF_DOWN_EP_ROWS >> 3u;
-template <u32 WW, bool DUAL = true>
-constexpr bool pf_dn_wt_db = (PF_MX8 != 0 && !DUAL && (2u * PF_STRIDE + 2u * WW) * 4u > 32768u) ? false : pf_wt_db<WW>;
-template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[2][PF_STRIDE]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
-template <bool DUAL> union alignas(16) pf_down_smem<0u, DUAL> { struct { u32 btab[2][PF_STRIDE]; } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
 template <u32 WW, bool DUAL> static __device__ __forceinline__ void pf_down_epilogue(
     const float acc[PF_NT][4], const void* down_sv, const void* signs_out, float* out, u32 ob,
     u32 nr, u32 raw, u32 n, u32 flags, u32 j, u32 lane, pf_down_smem<WW, DUAL>& sm, const pf_order& o,
@@ -787,6 +782,9 @@ static __device__ __forceinline__ void pf_down_body(
 #if PF_S8
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
         (void)aln;
+#if defined(PF_W_TMA) && PF_ONLY_KIND == 3
+        pf_down_bulk<K2, BOOK>(sm.k, base0, stride, dslot, chunks, tid, j, lane, pt.active_ti, wpol, wm, acc0);
+#else
         auto cp = [](u32* d, const u32* s, u32 t, u32 a) { pf_cp_btab(d, s, t, a); };
         if constexpr (K2 > 8u || DUAL || (K2 < 8u && PF_NT >= 8u)) {
             (void)wpol;
@@ -794,6 +792,7 @@ static __device__ __forceinline__ void pf_down_body(
         } else {
             pf_s8::down_loop<K2, BOOK, DUAL, PF_NT, PF_STRIDE>(base0, stride, ob_step, dslot, chunks, two, tid, j, lane, pt.active_ti, wpol, wm, sm.k.btab, acc0, acc1, cp);
         }
+#endif
     } else
 #endif
     if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
