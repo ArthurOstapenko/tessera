@@ -64,9 +64,11 @@ using namespace tessera;
 #define PF_PMUL_BK trellis::BOOK_MUL1_F16
 #endif
 #ifdef PF_ONLY_UK2
+#define PF_WIDTH_3 k1p5
 #define PF_WIDTH_4 k2
 #define PF_WIDTH_5 k2p5
 #define PF_WIDTH_6 k3
+#define PF_WIDTH_8 k4
 #define PF_K_TAG PF_NAME3(PF_NAME2(PF_WIDTH_, PF_ONLY_K2), _, PF_NAME2(PF_WIDTH_, PF_ONLY_UK2))
 #define PF_UP(K) PF_ONLY_UK2
 #define PF_PAIR_WW PF_PMUL_WW((PF_ONLY_K2 > PF_ONLY_UK2 ? PF_ONLY_K2 : PF_ONLY_UK2))

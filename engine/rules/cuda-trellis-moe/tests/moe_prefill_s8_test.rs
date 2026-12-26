@@ -26,13 +26,65 @@ fn spec_dims(experts: usize, top_k: usize, hidden: usize, ffn: usize, out_dim: u
     s
 }
 
+fn compact_pins(fname: &str, bf16: bool) -> tessera_lower::Pins {
+    let (up, gate) = fname.split_once('+').unwrap_or((fname, fname));
+    let pins = compact_scale_pins(up, bf16);
+    if gate != up {
+        pins.pin("w.gate", tessera_lower::form::named(gate).unwrap())
+    } else {
+        pins
+    }
+}
+
 fn compact_dev(plat: &Platform, fname: &str, bf16: bool, ks: &[&str]) -> Device {
     let mut d = Device::default()
         .on(plat.clone())
         .with_compute(Compute::Bf16)
-        .pinned(compact_scale_pins(fname, bf16));
+        .pinned(compact_pins(fname, bf16));
     apply_knobs(&mut d, MOE_PF, ks.iter().copied());
     d
+}
+
+fn live_mxfp8_cuda() -> Option<(tessera_lower::Settings, Platform)> {
+    live_fp16_cuda().filter(|c| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some()))
+}
+
+fn pack_compact_scales(fix: &mut MoeFix, pack_su: bool) {
+    let b128: &[usize] = if pack_su { &[1, 4, 8] } else { &[8] };
+    for &slot in b128 {
+        let b = B128_F16_FORM.pack(fix.ref_w[slot].floats().unwrap());
+        fix.ref_w[slot] = Tensor::f32(fix.ref_w[slot].shape.clone(), B128_F16_FORM.unpack_all(&b));
+        fix.loads[slot] = Weight::Packed(B128_F16_FORM, b);
+    }
+    for slot in [2usize, 5, 7] {
+        let b = F16_FORM.pack(fix.ref_w[slot].floats().unwrap());
+        fix.ref_w[slot] = Tensor::f32(fix.ref_w[slot].shape.clone(), F16_FORM.unpack_all(&b));
+        fix.loads[slot] = Weight::Packed(F16_FORM, b);
+    }
+}
+
+fn check_tok_parity(
+    ctx: &(tessera_lower::Settings, Platform),
+    sp: MoeSpec,
+    fix: &MoeFix,
+    inputs: &[Tensor; 3],
+    fname: &str,
+    cases: &[(&str, &[&str], &[&str])],
+) {
+    let g = moe_graph(sp, None);
+    let take = |mut v: Vec<Tensor>| v.remove(0).floats().unwrap().to_vec();
+    let want = take(run(&g, &fix.ref_w, 0, inputs).unwrap());
+    let views = [inputs[0].view(), inputs[1].view(), inputs[2].view()];
+    let rows = inputs[0].shape[0] as u64;
+    for &(tag, knobs, want_ents) in cases {
+        let dev = compact_dev(&ctx.1, fname, sp.bf16_io, knobs);
+        let plan = low(&g, rows, &dev);
+        assert_entries(tag, &plan, want_ents);
+        let mut runner = open(plan, &ctx.0).unwrap();
+        fix.load_into(&mut *runner);
+        let got = take(runner.run(&views).unwrap());
+        assert_parity(tag, &got, &want, 0.998);
+    }
 }
 
 #[test]
@@ -145,10 +197,7 @@ fn pf_s8_tok_select() {
 
 #[test]
 fn pf_s8_tok_parity() {
-    let ok = |c: &(tessera_lower::Settings, Platform)| {
-        c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some())
-    };
-    let Some(ctx) = live_fp16_cuda().filter(ok) else {
+    let Some(ctx) = live_mxfp8_cuda() else {
         return;
     };
     // Exact compact-vs-expanded F32 scale parity across narrow/wide formats and bm=16/32/64.
@@ -184,7 +233,6 @@ fn pf_s8_tok_parity() {
     {
         let mut sp = spec_dims(6, 3, 256, 256, 384);
         (sp.signs_in, sp.signs_out, sp.bf16_io, sp.bf16_w) = (signs_in, signs_in, bf16_io, false);
-        let g = moe_graph(sp, None);
         let mut rng = Noise(0x5870_0001 + idx as u64);
         let mut fix = MoeFix::make(sp, fname, 1, true, [1.0, 0.25, 1.0], &mut rng);
         // Inject negative and zero scales in gate_su and up_su.
@@ -206,29 +254,26 @@ fn pf_s8_tok_parity() {
                 Tensor::f32(fix.ref_w[slot].shape.clone(), B128_F16_FORM.unpack_all(&b));
             fix.loads[slot] = Weight::Packed(B128_F16_FORM, b);
         }
-        for slot in [2usize, 5, 7, 8] {
-            let form = if slot == 8 { B128_F16_FORM } else { F16_FORM };
-            let b = form.pack(fix.ref_w[slot].floats().unwrap());
-            fix.ref_w[slot] = Tensor::f32(fix.ref_w[slot].shape.clone(), form.unpack_all(&b));
-            fix.loads[slot] = Weight::Packed(form, b);
-        }
+        pack_compact_scales(&mut fix, false);
         let rows = 73usize;
         let picks: Vec<u32> = (0..rows)
             .flat_map(|r| [0u32, (1 + (r % 3)) as u32, if r % 11 == 0 { 5 } else { 2 }])
             .collect();
         let wts: Vec<f32> = (0..rows * 3).map(|i| 0.2 + 0.1 * (i % 5) as f32).collect();
-        let x_t = fill_f32(vec![rows, sp.hidden], 0.5, &mut rng);
-        let p_t = Tensor::u32(vec![rows, sp.top_k], picks);
-        let w_t = Tensor::f32(vec![rows, sp.top_k], wts);
-        let take = |mut v: Vec<Tensor>| v.remove(0).floats().unwrap().to_vec();
-        let want = take(run(&g, &fix.ref_w, 0, &[x_t.clone(), p_t.clone(), w_t.clone()]).unwrap());
-        let dev = compact_dev(&ctx.1, fname, bf16_io, &["int8_f16=1", "bm=64"]);
-        let plan = low(&g, rows as u64, &dev);
-        assert_entries("tok_neg_zero", &plan, &["pf_prept_s8"]);
-        let mut runner = open(plan, &ctx.0).unwrap();
-        fix.load_into(&mut *runner);
-        let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
-        assert_parity(&format!("tok_neg_zero_{idx}_{fname}"), &got, &want, 0.998);
+        let inputs = [
+            fill_f32(vec![rows, sp.hidden], 0.5, &mut rng),
+            Tensor::u32(vec![rows, sp.top_k], picks),
+            Tensor::f32(vec![rows, sp.top_k], wts),
+        ];
+        let tag = format!("tok_neg_zero_{idx}_{fname}");
+        check_tok_parity(
+            &ctx,
+            sp,
+            &fix,
+            &inputs,
+            fname,
+            &[(&tag, &["int8_f16=1", "bm=64"], &["pf_prept_s8"])],
+        );
     }
 }
 
@@ -236,10 +281,16 @@ fn pf_s8_tok_parity() {
 fn mixed_f16_prefill() {
     let g = moe_graph(spec_dims(16, 4, 512, 512, 512), None);
     for (gate, up, gk, uk, mx_bytes) in [
+        ("k1p5", "k3", 3, 6, 29_760),
+        ("k3", "k1p5", 6, 3, 29_760),
+        ("k2", "k4", 4, 8, 33_856),
+        ("k4", "k2", 8, 4, 33_856),
         ("k2p5", "k3", 5, 6, 29_760),
         ("k3", "k2p5", 6, 5, 29_760),
         ("k2", "k2p5", 4, 5, 27_712),
         ("k2p5", "k2", 5, 4, 27_712),
+        ("k3", "k4", 6, 8, 33_856),
+        ("k4", "k3", 8, 6, 33_856),
     ] {
         let u = format!("trellis_{up}_pmul1x_f16");
         let w = format!("trellis_{gate}_pmul1x_f16");
@@ -289,16 +340,68 @@ fn mixed_f16_prefill() {
                 &["pf_prep2_f16", "pf_fc1_k2", "pf_dn1_k2"],
             );
         }
-        let pins =
-            compact_scale_pins(&u, true).pin("w.gate", tessera_lower::form::named(&w).unwrap());
-        let mut dev = Device::default()
-            .on(gb10())
-            .with_compute(Compute::Bf16)
-            .pinned(pins);
-        apply_knobs(&mut dev, MOE_PF, ["int8_f16=1", "bm=128", "mixed_f16=1"]);
+        let dev = compact_dev(
+            &gb10(),
+            &pair,
+            true,
+            &["int8_f16=1", "bm=128", "mixed_f16=1"],
+        );
         let p = low(&g, 512, &dev);
         let tok = format!("pf_fc1t_{gate}_{up}_pmul1xf_s8");
         assert_entries(&pair, &p, &["pf_prept_s8", &tok]);
         assert!(has_def(&p, &tok, "#define PF_THREADS 512"));
+    }
+    // Excluded pairs fall back to the generic kernel.
+    for pair in [
+        "trellis_k4_pmul1x_f16+trellis_k1p5_pmul1x_f16",
+        "trellis_k1p5_pmul1x_f16+trellis_k4_pmul1x_f16",
+    ] {
+        let mut dev = moe_dev(&gb10(), Compute::Bf16, pair, true);
+        apply_knobs(&mut dev, MOE_PF, ["int8_f16=1", "bm=64", "mixed_f16=1"]);
+        assert_entries(pair, &low(&g, 256, &dev), &["pf_prep2_f16", "pf_fc1_k2"]);
+    }
+    let Some(ctx) = live_mxfp8_cuda() else {
+        return;
+    };
+    let spec = spec_dims(8, 4, 256, 256, 384);
+    for (gate, up) in [("k4", "k3"), ("k3", "k4"), ("k1p5", "k3"), ("k3", "k1p5")] {
+        let pair = format!("trellis_{up}_pmul1x_f16+trellis_{gate}_pmul1x_f16");
+        let mut rng = Noise(0x5871_0000 ^ (gate.len() as u64) << 8 ^ up.len() as u64);
+        let mut fix = MoeFix::make(spec, &pair, 1, true, [1.0, 0.25, 1.0], &mut rng);
+        pack_compact_scales(&mut fix, true);
+        let rows = 263usize;
+        let picks: Vec<u32> = (0..rows * spec.top_k)
+            .map(|i| ((i * 5 + 1) % spec.experts) as u32)
+            .collect();
+        let wts: Vec<f32> = (0..rows * spec.top_k)
+            .map(|i| 0.15 + 0.1 * (i % 5) as f32)
+            .collect();
+        let inputs = [
+            fill_f32(vec![rows, spec.hidden], 0.5, &mut rng),
+            Tensor::u32(vec![rows, spec.top_k], picks),
+            Tensor::f32(vec![rows, spec.top_k], wts),
+        ];
+        let ent = format!("pf_fc1t_{gate}_{up}_pmul1xf_s8");
+        let t64 = format!("mixed_{gate}_{up}_bm=64");
+        let t128 = format!("mixed_{gate}_{up}_bm=128");
+        check_tok_parity(
+            &ctx,
+            spec,
+            &fix,
+            &inputs,
+            &pair,
+            &[
+                (
+                    &t64,
+                    &["int8_f16=1", "bm=64", "mixed_f16=1"],
+                    &["pf_prept_s8", &ent],
+                ),
+                (
+                    &t128,
+                    &["int8_f16=1", "bm=128", "mixed_f16=1"],
+                    &["pf_prept_s8", &ent],
+                ),
+            ],
+        );
     }
 }
