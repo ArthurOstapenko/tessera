@@ -391,19 +391,15 @@ fn dec_cuda_parity() {
     run_dec_parity("trellis_k2p5_pmul1x_f16", 5, 0.0, &[true], &p_c);
     let cap_c: [ParityCase; 3] = [(1, false, &[]), (4, true, &[]), (8, true, &[])];
     run_dec_parity("trellis_k2p5_pmul1x_f16", 5, 16.0, &[false, true], &cap_c);
-    let k3_c: [ParityCase; 3] = [
+    let k3_c: [ParityCase; 4] = [
         (1, false, &[(R_SK, 1)]),
         (1, false, &[(R_SK, 2)]),
+        (4, true, &[(R_DU, 0)]),
         (8, true, &[(R_DU, 0)]),
     ];
-    run_dec_parity(K3_HALF, 6, 16.0, &[false, true], &k3_c);
-    run_dec_parity(
-        "trellis_k2_pmul1x_f16",
-        4,
-        16.0,
-        &[true],
-        &[(1, false, &[(R_SK, 1)])],
-    );
+    for (f, k2) in [(K3_HALF, 6), ("trellis_k2_pmul1x_f16", 4)] {
+        run_dec_parity(f, k2, 16.0, &[false, true], &k3_c);
+    }
     let dual: &[_] = &[(R_DU, 1), (R_DO, 1)];
     for (f, k2) in [
         ("trellis_k2_mul1_f16", 4),
@@ -553,10 +549,14 @@ fn dec_softcap_k2_sm120() {
     };
     let cm = (7 << 5) | (3 << 9);
     let want = ["r2c_dec_up_k2_gen", "r2c_dec_dn1_k2_gen"];
+    let gb_dev = r2_device(&gb10(), [B3_FS[1]; 2], true, Compute::Bf16, 4, 0);
     for r in [1u64, 4, 8] {
         let (plan, tag) = (low(&tp, r, &dev), format!("sm120/cap/r={r}"));
         assert_dec_picked(&plan, Some(r > 1), &tag);
         assert_entries(&plan, want);
+        if r <= 4 {
+            assert_entries(&low(&tp, r, &gb_dev), want);
+        }
         check(&plan, (r <= 4).then_some("1"), "3", &tag);
         assert_eq!(step_flags(&plan, UP) & cm, cm, "{tag}/flags");
     }

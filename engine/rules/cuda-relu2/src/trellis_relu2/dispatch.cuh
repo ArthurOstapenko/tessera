@@ -83,7 +83,6 @@ static __device__ __forceinline__ void r2_sm70_split_v(
 #define R2_DN_MMA(K2, BOOK, WT, BTAB, J, LANE, BM, WM, ACC) \
     r2_sm70_mma1<K2, BOOK>(WT, r2_sm70_bptr((BTAB), (LANE), (BM)), J, (BM) << 3u, WM, ACC)
 #define R2_SPLIT_STEP(ACC, FA, V, U, LANE) r2_sm70_split_v(ACC, FA, V, U, LANE)
-#define R2_UP1_K2_OK(K2) ((K2) <= 6u)
 #else
 #define R2_Q_DECL(Q)
 #define R2_Q_DECL_IF(Q, COND)
@@ -108,8 +107,8 @@ static __device__ __forceinline__ void r2_sm70_split_v(
                       __shfl_sync(0xffffffffu, (V).y, _src)};                                    \
         trellis::mma_m16n8k16((ACC)[0], FA, _fb);                                                \
     } while (0)
-#define R2_UP1_K2_OK(K2) ((K2) == 6u)
 #endif
+#define R2_UP1_K2_OK(K2) ((K2) <= 6u)
 
 #if defined(R2_DN_SPLIT_N)
 #if R2_ONLY_K2 == 4
