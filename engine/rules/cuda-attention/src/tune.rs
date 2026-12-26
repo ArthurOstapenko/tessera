@@ -99,6 +99,7 @@ tessera_lower::knob_table! {
     qt_wave = 376, chip "sm_120";
     store_cs = 1, rows 4..=65536, chip "sm_120";
     qt_bf16_min_rows = 1, chip "sm_121";
+    qt_small_heads = 1, chip "sm_121";
     qt_wave = 96, chip "sm_121";
     qt_wave = 48, rows 9..=32, chip "sm_121";
     qt_mid_tile = 4096, rows 1024..=65536, chip "sm_121";

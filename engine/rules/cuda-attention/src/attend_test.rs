@@ -347,18 +347,23 @@ fn indexer_graph_for(heads: u64, dim: u64) -> Graph {
     let rd = f32_ty(&[Rows, HeadDim]);
     let rkh = f32_ty(&[Rows, KvHeads, Heads]);
     let specs = [
-        (Role::Tokens, rhd),
+        (Role::Tokens, rhd.clone()),
         (Role::Tokens, rd),
-        (Role::Tokens, rkh),
+        (Role::Tokens, rkh.clone()),
         (Role::Slots, ids.clone()),
         (Role::Positions, ids),
     ];
     let ins = add_inputs(&mut g, &specs);
+    let sc = || Op::Row(tessera_graph::Row(vec![Stage::Scale(1.0)]));
+    let (q, w) = (
+        push(&mut g, sc(), vec![ins[0]], rhd),
+        push(&mut g, sc(), vec![ins[2]], rkh),
+    );
     g.kept.push(kept_ty.clone());
     let k_app = push(&mut g, Op::Append(0), vec![ins[1], ins[3], ins[4]], kept_ty);
     let rcd = f32_ty(&[Rows, Context, HeadDim]);
     let k_gath = push(&mut g, Op::Select(Select::Gather), vec![k_app, ins[3]], rcd);
-    let hits = push(&mut g, Op::Matmul, vec![ins[0], k_gath], hc.clone());
+    let hits = push(&mut g, Op::Matmul, vec![q, k_gath], hc.clone());
     let rop = Op::Row(tessera_graph::Row(vec![Stage::Act(Act::Relu)]));
     let relu = push(&mut g, rop, vec![hits], hc);
     let rch = f32_ty(&[Rows, Context, Heads]);
@@ -369,7 +374,7 @@ fn indexer_graph_for(heads: u64, dim: u64) -> Graph {
         rch,
     );
     let rck = f32_ty(&[Rows, Context, KvHeads]);
-    let scored = push(&mut g, Op::Matmul, vec![perm, ins[2]], rck);
+    let scored = push(&mut g, Op::Matmul, vec![perm, w], rck);
     let rs = Op::View(View::Reshape(rc.shape.clone()));
     let flat = push(&mut g, rs, vec![scored], rc.clone());
     let cop = Op::Row(tessera_graph::Row(vec![Stage::Causal]));
@@ -656,15 +661,14 @@ fn sm121_indexer_qt_plan() {
 #[test]
 fn indexer_qt_small_plan() {
     assert!(tessera_lower::knob_faults().is_empty());
-    assert_eq!(
-        tessera_lower::module::bare_bounds(super::small_indexer_source(), Backend::Cuda),
-        0
-    );
+    let bare = tessera_lower::module::bare_bounds(super::small_indexer_source(), Backend::Cuda);
+    assert_eq!(bare, 0);
     let dev_for = |arch: &str, form| {
         let mut d = kept_dev(form);
         d.platform.arch = arch.into();
         d
     };
+    let idx = |g: &Graph, d: &Device, r| entry_of(&ring_tree(g, d, r), check_indexer);
     for bad in [
         "fast_indexer:qt_small_heads=2",
         "fast_indexer:qt_small_min_rows=0",
@@ -675,82 +679,82 @@ fn indexer_qt_small_plan() {
         assert_eq!(tune::idx_qt_rows(heads as usize), cta_rows);
         let mut g = indexer_graph_for(heads, 128);
         g.dims[1] = Dim::bounded(Rows, 2048);
-        for (kv, def_e, qt_e, smem) in [
-            (
-                FP8_FORM,
-                "tessera_indexer_mx8",
-                format!("tessera_indexer_{tag}_mx8"),
-                25_104usize,
-            ),
-            (
-                BF16_FORM,
-                "tessera_indexer_bf16",
-                format!("tessera_indexer_{tag}_bf16"),
-                33_296,
-            ),
-            (
-                F32_FORM,
-                "tessera_indexer_f32",
-                format!("tessera_indexer_{tag}_f32"),
-                17_936,
-            ),
+        for (kv, def_e, suf, smem) in [
+            (FP8_FORM, "tessera_indexer_mx8", "mx8", 25_104usize),
+            (BF16_FORM, "tessera_indexer_bf16", "bf16", 33_296),
+            (F32_FORM, "tessera_indexer_f32", "f32", 17_936),
         ] {
-            let base = dev_for("sm_121", kv);
-            let opt = with_knob(base.clone(), "fast_indexer:qt_small_heads=1");
-            assert_eq!(entry_of(&ring_tree(&g, &base, 2048), check_indexer), def_e);
-            assert_eq!(entry_of(&ring_tree(&g, &base, 1), check_indexer), def_e);
-            let d_def = draft_out(&ring_tree(&g, &base, 37), check_indexer);
-            let d_opt = draft_out(&ring_tree(&g, &opt, 37), check_indexer);
-            assert_eq!(d_opt[0].kernel.source().entry(), qt_e.as_str());
-            assert_eq!(d_opt[0].kernel.needs().group_bytes, smem);
-            assert_ne!(d_def[0].kernel.load_key(), d_opt[0].kernel.load_key());
-            let l_def = d_def[0].kernel.load(d_def[0].len).unwrap();
-            let l_opt = d_opt[0].kernel.load(d_opt[0].len).unwrap();
-            assert!(l_opt.reads[0] < l_def.reads[0]);
-            let Shape::Grid { down, threads, .. } = gqa_step(&d_opt[0]).launches()[0].shape else {
+            let qt_e = format!("tessera_indexer_{tag}_{suf}");
+            let (sm121, sm120) = (dev_for("sm_121", kv), dev_for("sm_120", kv));
+            let off = with_knob(sm121.clone(), "fast_indexer:qt_small_heads=0");
+            let opt = with_knob(sm120.clone(), "fast_indexer:qt_small_heads=1");
+            assert_eq!(idx(&g, &sm121, 2048), qt_e);
+            assert_eq!(idx(&g, &sm121, 1), def_e);
+            assert_eq!(idx(&g, &off, 2048), def_e);
+            assert_eq!(idx(&g, &sm120, 2048), def_e);
+            assert_eq!(idx(&g, &opt, 2048), qt_e);
+            let d_off = draft_out(&ring_tree(&g, &off, 37), check_indexer);
+            let d_on = draft_out(&ring_tree(&g, &sm121, 37), check_indexer);
+            let (k_off, k_on) = (&d_off[0].kernel, &d_on[0].kernel);
+            assert_eq!(k_on.source().entry(), qt_e.as_str());
+            assert_eq!(k_on.needs().group_bytes, smem);
+            assert_ne!(k_off.load_key(), k_on.load_key());
+            assert!(
+                k_on.load(d_on[0].len).unwrap().reads[0]
+                    < k_off.load(d_off[0].len).unwrap().reads[0]
+            );
+            let Shape::Grid { down, threads, .. } = gqa_step(&d_on[0]).launches()[0].shape else {
                 panic!()
             };
             assert_eq!((down, threads), (37usize.div_ceil(cta_rows), 256));
         }
-        let fp8_opt = with_knob(dev_for("sm_121", FP8_FORM), "fast_indexer:qt_small_heads=1");
-        let fp8_no_q = with_knob(fp8_opt.clone(), "fast_indexer:fp8_q=0");
+        let fp8_sm = dev_for("sm_121", FP8_FORM);
+        let fp8_no_q = with_knob(fp8_sm.clone(), "fast_indexer:fp8_q=0");
         assert_eq!(
-            entry_of(&ring_tree(&g, &fp8_no_q, 2048), check_indexer),
+            idx(&g, &fp8_no_q, 2048),
             format!("tessera_indexer_{tag}_fp8")
         );
         // Short decode rows stay on non-qt kernels.
         for r in [1u64, 4] {
-            assert_eq!(
-                entry_of(&ring_tree(&g, &fp8_opt, r), check_indexer),
-                "tessera_indexer_mx8"
-            );
+            assert_eq!(idx(&g, &fp8_sm, r), "tessera_indexer_mx8");
         }
-        let low_min = with_knob(fp8_opt, "fast_indexer:qt_small_min_rows=1");
-        assert_eq!(
-            entry_of(&ring_tree(&g, &low_min, 1), check_indexer),
-            format!("tessera_indexer_{tag}_mx8")
-        );
+        let low_min = with_knob(fp8_sm, "fast_indexer:qt_small_min_rows=1");
+        assert_eq!(idx(&g, &low_min, 1), format!("tessera_indexer_{tag}_mx8"));
     }
-    let g64 = indexer_graph_for(4, 64);
-    let d64 = with_knob(
-        dev_for("sm_121", BF16_FORM),
-        "fast_indexer:qt_small_heads=1",
-    );
+    let (mut g8, b) = (indexer_graph_for(8, 128), Dim::bounded);
+    (g8.dims[0], g8.dims[1], g8.dims[2]) = (b(Seqs, 4), b(Rows, 64), b(Context, 515));
+    let plat = tessera_lower::Platform::preset("cuda", "sm_121").unwrap();
+    let sz = [(Rows, 37), (Seqs, 4), (Context, 515)];
+    let low_idx = |d: &Device| {
+        let p = tessera_lower::lower(&g8, 0, &sz, d).unwrap();
+        p.steps
+            .into_iter()
+            .find(|s| s.rule == "fast_indexer")
+            .unwrap()
+    };
+    for (io, want_bf16) in [(F32_FORM, false), (BF16_FORM, true)] {
+        let pins = Pins::default().kept(FP8_FORM).activations(io).outputs(io);
+        let dev = Device::default().on(plat.clone()).pinned(pins);
+        let st = low_idx(&dev);
+        assert_eq!(st.kernel.source().entry(), "tessera_indexer_qt8_mx8");
+        let Source::Fixed { text, .. } = st.kernel.source() else {
+            panic!()
+        };
+        for def in ["#define X_BF16 1", "#define Y_BF16 1", "#define O_BF16 1"] {
+            assert_eq!(text[Backend::Cuda].contains(def), want_bf16);
+        }
+        let off = with_knob(dev, "fast_indexer:qt_small_heads=0");
+        assert_eq!(low_idx(&off).kernel.source().entry(), "tessera_indexer_mx8");
+    }
+    let (bf121, mut g4) = (dev_for("sm_121", BF16_FORM), indexer_graph_for(4, 128));
     assert_eq!(
-        entry_of(&ring_tree(&g64, &d64, 8), check_indexer),
+        idx(&indexer_graph_for(4, 64), &bf121, 8),
         "tessera_indexer_bf16"
     );
-    let g_sm = indexer_graph_for(4, 128);
-    let t_sm = ring_tree(&g_sm, &dev_for("sm_121", BF16_FORM), 8);
-    let tune = tune::indexer(&t_sm, 8);
-    assert_eq!(tune::indexer_qt_tile(8, 8192, 4, tune), 192);
-    let mut g2k = indexer_graph_for(4, 128);
-    g2k.dims[1] = Dim::bounded(Rows, 2048);
-    let t2k = ring_tree(&g2k, &dev_for("sm_121", BF16_FORM), 2048);
-    assert_eq!(
-        tune::indexer_qt_tile(2048, 8192, 4, tune::indexer(&t2k, 2048)),
-        2048
-    );
+    g4.dims[1] = b(Rows, 2048);
+    let (t8, t2k) = (ring_tree(&g4, &bf121, 8), ring_tree(&g4, &bf121, 2048));
+    let qt = |r, t: &Tree| tune::indexer_qt_tile(r, 8192, 4, tune::indexer(t, r));
+    assert_eq!((qt(8, &t8), qt(2048, &t2k)), (192, 2048));
 }
 
 #[test]
@@ -914,59 +918,44 @@ fn indexer_qt_small_parity() {
             .collect()
     };
     let s_mix: Vec<u32> = (0..37u32).map(|i| (i * 3 + (i >> 2)) & 3).collect();
-    let p_mix = next_pos(&s_mix);
     let s_int: Vec<u32> = (0..19u32)
         .map(|i| [0, 1, 2, 1, 3, 0][(i % 6) as usize])
         .collect();
-    let p_int = next_pos(&s_int);
-    let s_same = [2u32; 16];
+    let (p_mix, p_int, s_same) = (next_pos(&s_mix), next_pos(&s_int), [2u32; 16]);
     let p_same = next_pos(&s_same);
-    let knobs = [
+    let k_on = [
         "fast_indexer:qt_small_heads=1",
         "fast_indexer:qt_tile_keys=64",
     ];
+    let k_off = [
+        "fast_indexer:qt_small_heads=0",
+        "fast_indexer:qt_tile_keys=64",
+    ];
     for (heads, tag) in [(4u64, "qt4"), (8, "qt8")] {
-        let mut g = indexer_graph_for(heads, 128);
-        let b = Dim::bounded;
-        (g.dims[0], g.dims[1], g.dims[2]) = (b(Seqs, 4), b(Rows, 40), b(Context, 512));
+        let (mut g, b) = (indexer_graph_for(heads, 128), Dim::bounded);
+        (g.dims[0], g.dims[1], g.dims[2]) = (b(Seqs, 4), b(Rows, 40), b(Context, 515));
         for (kv, suf, tol) in [
             (FP8_FORM, "mx8", 0.35f32),
             (BF16_FORM, "bf16", 0.08),
             (F32_FORM, "f32", 0.08),
         ] {
-            let want = format!("tessera_indexer_{tag}_{suf}");
-            let pins = Pins::default().kept(kv).activations(BF16_FORM);
-            let cases = [
-                (
-                    "mix_37",
-                    s_mix.as_slice(),
-                    p_mix.as_slice(),
-                    want.as_str(),
-                    tol,
-                ),
-                (
-                    "inter_19",
-                    s_int.as_slice(),
-                    p_int.as_slice(),
-                    want.as_str(),
-                    tol,
-                ),
-                (
-                    "same_16",
-                    s_same.as_slice(),
-                    p_same.as_slice(),
-                    want.as_str(),
-                    tol,
-                ),
-            ];
-            indexer_parity(
-                &g,
-                (Backend::Cuda, "fast_indexer", &knobs),
-                (heads, 512),
-                pins,
-                &warmup,
-                &cases,
-            );
+            let qt_e = format!("tessera_indexer_{tag}_{suf}");
+            for io in [F32_FORM, BF16_FORM] {
+                let pins = Pins::default().kept(kv).activations(io).outputs(io);
+                let run = |knobs: &[&str], want: &str| {
+                    let cases = [
+                        ("mix_37", s_mix.as_slice(), p_mix.as_slice(), want, tol),
+                        ("inter_19", s_int.as_slice(), p_int.as_slice(), want, tol),
+                        ("same_16", s_same.as_slice(), p_same.as_slice(), want, tol),
+                    ];
+                    let tgt = (Backend::Cuda, "fast_indexer", knobs);
+                    indexer_parity(&g, tgt, (heads, 515), pins.clone(), &warmup, &cases);
+                };
+                run(&k_on, &qt_e);
+                if heads == 8 && suf == "mx8" {
+                    run(&k_off, "tessera_indexer_mx8");
+                }
+            }
         }
     }
 }
