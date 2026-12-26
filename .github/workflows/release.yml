@@ -123,10 +123,23 @@ jobs:
             echo "cli=$cli"
           } >> "$GITHUB_OUTPUT"
 
+  pick-mac:
+    # Picks one of our own Macs when one is idle, else the RUNNERS_MAC label.
+    needs: release
+    if: needs.release.outputs.run == 'true'
+    uses: kindlingai/tessera-stickler/.github/workflows/pick-runner.yml@17ff592b6f487d131a8bdc451860446fd7049db7 # main
+    with:
+      runner-prefix: gha-orchard-macos-arm64-
+      preferred: '{"group": "build-pool", "labels": ["macos", "arm64"]}'
+      fallback: ${{ fromJSON(vars.RUNNERS_MAC)['release-build'] || fromJSON(vars.RUNNERS_MAC).default }}
+    secrets:
+      CI_GATE_APP_ID: ${{ secrets.CI_GATE_APP_ID }}
+      CI_GATE_APP_PRIVATE_KEY: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
+
   build:
     # One leg per release binary, built with cargo. Linux links against glibc
     # 2.28 with cargo zigbuild. A failed leg stops the candidate.
-    needs: release
+    needs: [release, pick-mac]
     if: needs.release.outputs.run == 'true'
     strategy:
       fail-fast: false
@@ -136,7 +149,7 @@ jobs:
           - { runners: ARM, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm,intel" }
           - { runners: MAC, target: aarch64-apple-darwin, npm: darwin-arm64, features: "" }
           - { runners: WIN, target: x86_64-pc-windows-msvc, npm: windows-x64, features: "cuda" }
-    runs-on: ${{ matrix.runners == 'WIN' && 'windows-latest' || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
+    runs-on: ${{ matrix.runners == 'WIN' && 'windows-latest' || matrix.runners == 'MAC' && fromJSON(needs.pick-mac.outputs.runs-on) || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     timeout-minutes: 60
     environment: release
     permissions:
