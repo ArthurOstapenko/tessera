@@ -55,9 +55,11 @@ fn mhc_graph(r: u64, h: u64, post: Option<bool>, fl: u8, sl: Option<(u64, u64)>)
     let p0 = port([Rows, hc, Hidden].into());
     let p1 = port([out_r, Hidden].into());
     let [hyper, y, sc] = m.entry(EntryKind::Forward, [p0, p1, port([Rows, proj].into())]);
-    let psh = vec![Rows.into(), hc.into(), 1u64.into()];
     let mut pw = sc.slice(1, 4u64, 4u64).act(Act::Sigmoid).scale(2.0);
-    pw = pw.reshape(psh).expand(2, Hidden);
+    pw = pw.reshape(vec![Rows.into(), hc.into(), 1u64.into()]);
+    if fl & 8 == 0 {
+        pw = pw.expand(2, Hidden);
+    }
     let csh = vec![Rows.into(), hc.into(), hc.into()];
     let mut comb = sc.slice(1, 8u64, 16u64).reshape(csh).softmax().shift(1e-6);
     for _ in 0..usize::from(fused) * 7 {
@@ -72,6 +74,9 @@ fn mhc_graph(r: u64, h: u64, post: Option<bool>, fl: u8, sl: Option<(u64, u64)>)
     let mut mixed = comb.matmul_rows(&hyper.scale(1.0).permute(&[0, 2, 1]));
     if let Some((off, _)) = sl {
         (pw, mixed) = (pw.slice(0, off, sub), mixed.slice(0, off, sub));
+    }
+    if fl & 8 != 0 {
+        pw = pw.expand(2, Hidden);
     }
     let ysh = vec![out_r.into(), 1u64.into(), Hidden.into()];
     let h_next = mixed.add(&y.scale(1.0).reshape(ysh).expand(1, hc).mul(&pw));
@@ -176,12 +181,13 @@ fn mhc_rms_proj_lowers() {
             }
         }
     }
-    for (w, off, tk, want) in [
-        (64, 0, 16, "cuda_mhc_post_mix"),
-        (64, 32, 16, "cuda_mhc_post_mix"),
-        (1024, 256, 256, KPR),
+    for (w, off, tk, fl, want) in [
+        (64, 0, 16, 1, "cuda_mhc_post_mix"),
+        (64, 32, 16, 9, "cuda_mhc_post_mix"),
+        (1024, 256, 256, 1, KPR),
+        (1024, 256, 256, 9, KPR),
     ] {
-        let ks = names(&mhc_graph(w, 64, Some(true), 1, Some((off, tk))), &dm);
+        let ks = names(&mhc_graph(w, 64, Some(true), fl, Some((off, tk))), &dm);
         assert!(ks.contains(&want) && !ks.contains(&"cuda_batched") && !ks.contains(&"unit_sum"));
     }
     let lk = names(&mhc_graph(256, 64, Some(true), 3, None), &dm);
@@ -249,21 +255,16 @@ fn mhc_rms_proj_lowers() {
     assert!(!names(&mhc_graph(8, 5120, Some(true), 5, None), &d90_en).contains(&KPRP));
     let mut d90_r2 = d90_en.clone();
     d90_r2.knobs.parse("mhc_post_rms_pre:rows16=2").unwrap();
-    let check_prp = |pl: &tessera_lower::Plan, gx, gy, thr, smem, nl| {
+    let check_prp = |pl: &tessera_lower::Plan, (gx, gy, thr, smem, nl)| {
         let st = pl.steps.iter().find(|s| s.kernel.name() == KPRP).unwrap();
         let ls = st.kernel.launches(st);
-        assert_eq!(ls.len(), nl);
-        assert_eq!(ls[0].shape, LShape::grid((gx, gy), thr));
-        assert_eq!(st.kernel.needs().group_bytes, smem);
+        assert_eq!(
+            (ls.len(), ls[0].shape, st.kernel.needs().group_bytes),
+            (nl, LShape::grid((gx, gy), thr), smem)
+        );
     };
-    check_prp(
-        &lower(&mhc_graph(4096, 5120, Some(true), 5, None), 0, &[], &d90_r2).unwrap(),
-        256,
-        1,
-        128,
-        22_016,
-        1,
-    );
+    let lp = |r, h, sl, d| lower(&mhc_graph(r, h, Some(true), 5, sl), 0, &[], d).unwrap();
+    check_prp(&lp(4096, 5120, None, &d90_r2), (256, 1, 128, 22_016, 1));
     for (r, h, sl, gx) in [
         (256, 64, None, 8),
         (4096, 5120, None, 128),
@@ -272,41 +273,33 @@ fn mhc_rms_proj_lowers() {
         let gp = mhc_graph(r, h, Some(true), 5, sl);
         assert!(names(&gp, &dp_off).contains(&KPR) && !names(&gp, &dp_off).contains(&KPRP));
         let pl = lower(&gp, 0, &[], &dp).unwrap();
-        let ksp: Vec<_> = pl.steps.iter().map(|s| s.kernel.name()).collect();
+        let ksp = kns(&pl);
         assert!(
             ksp.contains(&KPRP) && !ksp.contains(&KPR) && !ksp.contains(&"cuda_mhc_pre_norm"),
             "r={r} h={h} sl={sl:?} ksp={ksp:?}"
         );
-        check_prp(&pl, gx, 1, 128, 31_744, 1);
+        check_prp(&pl, (gx, 1, 128, 31_744, 1));
     }
     let g4k = mhc_graph(4096, 5120, Some(true), 5, None);
-    for (cfg, gx, gy, thr, smem, nl) in [
+    for (cfg, want) in [
         (
             &["enable=1", "rows16=0", "max_ctas=48"][..],
-            48,
-            1,
-            128,
-            31_744,
-            1,
+            (48, 1, 128, 31_744, 1),
         ),
-        (&["enable=1", "rows16=1"], 256, 1, 128, 22_016, 1),
+        (&["enable=1", "rows16=1"], (256, 1, 128, 22_016, 1)),
         (
             &["enable=1", "rows16=1", "max_ctas=48"],
-            48,
-            1,
-            128,
-            22_016,
-            1,
+            (48, 1, 128, 22_016, 1),
         ),
-        (&["rows16=2"], 8, 256, 256, 42_628, 1),
-        (&["rows16=2", "max_ctas=48"], 48, 1, 256, 42_628, 1),
-        (&["rows16=2", "split_k=1"], 256, 1, 256, 42_628, 1),
+        (&["rows16=2"], (8, 256, 256, 42_628, 1)),
+        (&["rows16=2", "max_ctas=48"], (48, 1, 256, 42_628, 1)),
+        (&["rows16=2", "split_k=1"], (256, 1, 256, 42_628, 1)),
     ] {
         let mut d = dm.clone();
         for k in cfg {
             d.knobs.parse(&format!("{PRP}:{k}")).unwrap();
         }
-        check_prp(&lower(&g4k, 0, &[], &d).unwrap(), gx, gy, thr, smem, nl);
+        check_prp(&lower(&g4k, 0, &[], &d).unwrap(), want);
     }
     for (r, d, gx, gy, nl) in [
         (1u64, &d120, 40, 1, 2),
@@ -317,25 +310,11 @@ fn mhc_rms_proj_lowers() {
         (2048, &d120, 6, 128, 1),
         (2048, &dm, 8, 128, 1),
     ] {
-        check_prp(
-            &lower(&mhc_graph(r, 5120, Some(true), 5, None), 0, &[], d).unwrap(),
-            gx,
-            gy,
-            256,
-            42_628,
-            nl,
-        );
+        check_prp(&lp(r, 5120, None, d), (gx, gy, 256, 42_628, nl));
     }
     let mut dm_en = dm.clone();
     dm_en.knobs.parse("mhc_post_rms_pre:enable=1").unwrap();
-    check_prp(
-        &lower(&mhc_graph(256, 64, Some(true), 5, None), 0, &[], &dm_en).unwrap(),
-        16,
-        1,
-        128,
-        22_016,
-        1,
-    );
+    check_prp(&lp(256, 64, None, &dm_en), (16, 1, 128, 22_016, 1));
 }
 
 #[test]
@@ -381,13 +360,14 @@ fn mhc_rms_proj_parity() {
     for (wf, pad) in [(bf16, false), (f32f, true)] {
         let mut dev = Device::guess(&s).pinned(Pins::all(wf).activations(bf16));
         dev.knobs.parse("mhc_post_rms:enable=1").unwrap();
-        for (fused, r, h, sl, want) in [
-            (false, 16, 64, None, KPR),
-            (true, 33, 128, None, KPR),
-            (true, 256, 512, None, KPR),
-            (true, 17, 256, None, KPR),
-            (true, 64, 64, Some((16u64, 16u64)), "cuda_mhc_post_mix"),
-            (true, 128, 64, Some((32, 32)), KPR),
+        for (fused, r, h, sl, extra, want) in [
+            (false, 16, 64, None, 0u8, KPR),
+            (true, 33, 128, None, 0, KPR),
+            (true, 256, 512, None, 0, KPR),
+            (true, 17, 256, None, 0, KPR),
+            (true, 64, 64, Some((16u64, 16u64)), 8, "cuda_mhc_post_mix"),
+            (true, 128, 64, Some((32, 32)), 0, KPR),
+            (true, 128, 64, Some((32, 32)), 8, KPR),
         ] {
             let mut d = dev.clone();
             if want != KPR {
@@ -397,7 +377,7 @@ fn mhc_rms_proj_parity() {
             }
             let (yr, w) = (sl.map_or(r, |(_, t)| t as usize), mhc_w(&mut rng, h));
             let xs = post_xs(&mut rng, r, yr, h);
-            let g = mhc_graph(r as u64, h as u64, Some(fused), u8::from(pad), sl);
+            let g = mhc_graph(r as u64, h as u64, Some(fused), u8::from(pad) | extra, sl);
             assert!(par(&g, &d, &w, &xs, lim_b).contains(&want));
         }
     }

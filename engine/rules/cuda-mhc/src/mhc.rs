@@ -595,20 +595,27 @@ fn match_scaled_y(
         Term::Op(Op::View(View::Expand { axis, .. }))
             if !tree.root(id) && axis as usize == want =>
         {
-            Some(tree.strip_reshapes(tree.node(id).args[0]))
+            Some(tree.node(id).args[0])
         }
         _ => None,
     };
     let (whole, want_off) = slice.map_or((rows, None), |(o, w)| (w, Some(o)));
     let try_pair = |yc: T, pc: T| -> Option<(T, T)> {
-        let pc = match want_off {
+        let y = tree.strip_reshapes(peel_exp(yc, rank - 2)?);
+        let p_in = match want_off {
             Some(wo) => {
-                let (inner, o, w) = crate::mhc_post_rms::peel_row_slice(tree, pc, rows, rank)?;
-                (o == wo && w == whole).then_some(inner)?
+                let peel = |id| {
+                    let (inner, o, w) = crate::mhc_post_rms::peel_row_slice(tree, id, rows, rank)?;
+                    (o == wo && w == whole).then_some(inner)
+                };
+                match peel(pc) {
+                    Some(inner) => peel_exp(inner, rank - 1)?,
+                    None => peel(peel_exp(pc, rank - 1)?)?,
+                }
             }
-            None => pc,
+            None => peel_exp(pc, rank - 1)?,
         };
-        let (y, p) = (peel_exp(yc, rank - 2)?, peel_exp(pc, rank - 1)?);
+        let p = tree.strip_reshapes(p_in);
         (tree.elements(y) == rows * dim && tree.elements(p) == whole * 4).then_some((y, p))
     };
     try_pair(n.args[0], n.args[1]).or_else(|| try_pair(n.args[1], n.args[0]))
