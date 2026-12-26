@@ -28,6 +28,11 @@ use tessera_graph::{
 /// Default max rows per launch for a sliding-window graph.
 pub const RING_CHUNK: usize = 2048;
 
+/// True when `term` mutates persistent slot state across launches.
+pub(super) fn is_append(term: &Term) -> bool {
+    matches!(term, Term::Op(op) if op.keeps() || matches!(op, Op::Qsa(q) if q.block_cache.is_some()))
+}
+
 /// Entry outputs a launch reads, and whether logits screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Wants(pub u32, pub bool);
@@ -593,12 +598,6 @@ impl<'a> Tree<'a> {
         let len = tree.nodes.len();
         (tree.ends, tree.readers, tree.is_output) =
             (vec![false; len], vec![0; len], vec![false; len]);
-        for n in &tree.nodes {
-            for a in &n.args {
-                tree.readers[a.0 as usize] += 1;
-            }
-        }
-        (tree.use_off, tree.use_dst) = pin::build_users(&tree.nodes, &tree.readers);
         tree.index_kept();
         for (_, out) in wanted {
             let o = out.node.0 as usize;
@@ -616,6 +615,8 @@ impl<'a> Tree<'a> {
         if tree.outputs.len() <= 1 {
             tree.early_outputs.clear();
         }
+        (tree.use_off, tree.use_dst) =
+            pin::build_users(&tree.nodes, &mut tree.readers, &tree.is_output);
         tree.roots = (0..len)
             .map(|i| {
                 let t = T(i as u32);
@@ -770,19 +771,8 @@ impl<'a> Tree<'a> {
 
     /// Nodes that read `t`, in order.
     pub fn readers_of(&self, t: T) -> Vec<T> {
-        let i = t.0 as usize;
-        let mut left = self.readers[i] - u32::from(self.is_output[i]);
-        let mut found = Vec::new();
-        for u in (t.0 + 1)..self.len() as u32 {
-            if left == 0 {
-                break;
-            }
-            let reads = self.node(T(u)).args.iter().filter(|&&a| a == t).count();
-            if reads > 0 {
-                found.push(T(u));
-                left -= reads as u32;
-            }
-        }
+        let mut found = self.users(t).to_vec();
+        found.dedup();
         found
     }
 
@@ -854,10 +844,7 @@ impl<'a> Tree<'a> {
     }
     /// Whether `t` mutates kept rows or fixed state.
     pub fn appends(&self, t: T) -> bool {
-        matches!(
-            &self.node(t).term,
-            Term::Op(op) if op.keeps() || matches!(op, Op::Qsa(q) if q.block_cache.is_some())
-        )
+        is_append(&self.node(t).term)
     }
     pub fn output(&self, t: T) -> bool {
         self.is_output[t.0 as usize]

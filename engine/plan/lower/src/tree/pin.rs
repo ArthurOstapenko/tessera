@@ -5,8 +5,8 @@ use crate::tree::{Node as TreeNode, T, Term, Tree, own};
 use crate::{Error, Pins, Site, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_graph::{
-    Act, Graph, Lower, Node, NodeId, Op, Output, Parts, Pin, Placement, Role, Row, Select, Stage,
-    Takes, View,
+    Act, DimExpr, Graph, Lower, Node, NodeId, Op, Output, Parts, Pin, Placement, Role, Row, Select,
+    Stage, Takes, View,
 };
 use tessera_steps::Extent;
 
@@ -871,15 +871,83 @@ pub(super) fn absorbs_shares(
     Some(absorbed)
 }
 
-/// Builds CSR offsets and targets mapping nodes to direct consumers.
-pub(super) fn build_users(nodes: &[super::Node], counts: &[u32]) -> (Vec<u32>, Vec<T>) {
+/// True when `t` expands from axis 0.
+fn axis0_expand(tree: &Tree<'_>, mut t: T) -> bool {
+    while let Term::Op(Op::View(View::Expand { axis, .. })) = tree.node(t).term {
+        if axis == 0 {
+            return true;
+        }
+        t = tree.node(t).args[0];
+    }
+    false
+}
+
+/// Builds the sliced term and args for `slice_axis0`.
+pub(super) fn slice_term(
+    tree: &mut Tree<'_>,
+    src: &super::Node,
+    slot: T,
+    [whole, first, count]: [usize; 3],
+    sliced: &mut HashMap<(T, usize, usize), T>,
+) -> (Term, Vec<T>) {
+    let lead = |t: T| tree.node(t).shape.first().copied();
+    match &src.term {
+        Term::Op(Op::Select(Select::Gather)) if lead(src.args[1]) == Some(whole) => (
+            src.term.clone(),
+            vec![src.args[0], own::slice_axis0(tree, src.args[1], sliced)],
+        ),
+        Term::Op(Op::View(View::Expand { axis: 0, .. })) if lead(src.args[0]) == Some(1) => (
+            Term::Op(Op::View(View::Expand {
+                axis: 0,
+                to: DimExpr::Const(count as u64),
+            })),
+            src.args.clone(),
+        ),
+        Term::Op(Op::View(View::Expand { axis, .. }))
+            if *axis > 0 && lead(src.args[0]) == Some(whole) =>
+        {
+            (
+                src.term.clone(),
+                vec![own::slice_axis0(tree, src.args[0], sliced)],
+            )
+        }
+        Term::Stage(Stage::Mul)
+            if src.args.len() == 2
+                && src.args.iter().all(|&a| tree.node(a).shape == src.shape)
+                && src.args.iter().any(|&a| axis0_expand(tree, a)) =>
+        {
+            let a = own::slice_axis0(tree, src.args[0], sliced);
+            let b = own::slice_axis0(tree, src.args[1], sliced);
+            (src.term.clone(), vec![a, b])
+        }
+        _ => (own::slice_view(0, first, count), vec![slot]),
+    }
+}
+
+/// Builds CSR consumer lists over live nodes.
+pub(super) fn build_users(
+    nodes: &[super::Node],
+    readers: &mut [u32],
+    is_output: &[bool],
+) -> (Vec<u32>, Vec<T>) {
+    let (mut live, mut counts) = (vec![false; nodes.len()], vec![0u32; nodes.len()]);
+    for i in (0..nodes.len()).rev() {
+        live[i] |= is_output[i] || super::is_append(&nodes[i].term);
+        if live[i] {
+            for a in &nodes[i].args {
+                live[a.0 as usize] = true;
+                counts[a.0 as usize] += 1;
+                readers[a.0 as usize] += 1;
+            }
+        }
+    }
     let mut off = Vec::with_capacity(nodes.len() + 1);
     off.push(0);
-    for &c in counts {
+    for &c in &counts {
         off.push(off[off.len() - 1] + c);
     }
     let (mut cur, mut dst) = (off.clone(), vec![T(0); *off.last().unwrap() as usize]);
-    for (i, n) in nodes.iter().enumerate() {
+    for (i, n) in nodes.iter().enumerate().filter(|&(i, _)| live[i]) {
         for a in &n.args {
             let s = &mut cur[a.0 as usize];
             (dst[*s as usize], *s) = (T(i as u32), *s + 1);

@@ -2,7 +2,7 @@
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Parts};
-use tessera_graph_passes::{MoeShard, coalesce_moe_sums, shard_mode};
+use tessera_graph_passes::{MoeShard, coalesce_moe_sums, own_rows, shard_mode};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
     Cluster, Compute, Device, Pins, Platform, Recipe, Settings, Source, ZoneKind, lower,
@@ -70,6 +70,41 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
     let want_sums = want_gdp + want_dsa + 4 + 2 * want_moe;
     assert_eq!(sums(&sh), want_sums, "ranks={ranks}");
     assert_eq!(sums(&coal), want_sums, "ranks={ranks}");
+}
+
+#[test]
+fn sp_wide_residual_plan() {
+    let g = stepper::<Moe>(&Config::flash(1, 4096));
+    let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Tp)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    let ow = own_rows(&sh).unwrap();
+    let platform = Platform::preset("cuda", "sm_121").expect("sm_121 preset");
+    let recipe = Recipe {
+        pins: Pins::all(BF16_FORM),
+        compute: Compute::Bf16,
+        ..Recipe::default()
+    };
+    let base = Device::guess(&Settings::default())
+        .on(platform)
+        .with(&recipe)
+        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
+        .ranked(vec![0, 1]);
+    for rank in [0u32, 1] {
+        let dev = base.clone().as_rank(rank);
+        let plan = lower(&ow, 0, &[(Seqs, 1), (Rows, 2048), (Context, 4096)], &dev).unwrap();
+        let by_rule = |r: &str| plan.steps.iter().filter(|s| s.rule == r).count();
+        let by_name = |n: &str| plan.steps.iter().filter(|s| s.kernel.name() == n).count();
+        assert_eq!(by_rule("cuda_wide_residual"), 129, "rank={rank}");
+        assert_eq!(by_name("cuda_wide_write_read_norm"), 92, "rank={rank}");
+        assert_eq!(by_name("cuda_wide_read_norm"), 37, "rank={rank}");
+        assert!(
+            by_rule("view") <= 45,
+            "rank={rank} views={}",
+            by_rule("view")
+        );
+    }
 }
 
 #[test]

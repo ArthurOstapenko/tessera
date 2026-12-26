@@ -8,9 +8,7 @@ use crate::tree::{Node, T, Term, Tree};
 use crate::{Error, RING_SLACK, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
-use tessera_graph::{
-    DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Select, Stage, View,
-};
+use tessera_graph::{DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Stage, View};
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
 /// Persistent and working ring geometry for a sliding-window cache.
@@ -178,7 +176,7 @@ pub(crate) fn own_extents(
     Ok(())
 }
 
-/// Slices `slot` to this rank's rows, through rank-1 row gathers.
+/// Slices `slot` to this rank's rows, shrinking broadcasts in place.
 pub(crate) fn slice_axis0(
     tree: &mut Tree<'_>,
     slot: T,
@@ -194,21 +192,14 @@ pub(crate) fn slice_axis0(
     if let Some(&t) = sliced.get(&key) {
         return t;
     }
-    let (term, args) = if src.term == Term::Op(Op::Select(Select::Gather))
-        && tree.node(src.args[1]).shape.first() == Some(&whole)
-    {
-        let cut_ids = slice_axis0(tree, src.args[1], sliced);
-        (src.term.clone(), vec![src.args[0], cut_ids])
-    } else {
-        (slice_view(0, first, count), vec![slot])
-    };
+    let (term, args) = super::pin::slice_term(tree, &src, slot, [whole, first, count], sliced);
     let t = tree.add(cut(src, 0, count, term, args), None);
     sliced.insert(key, t);
     t
 }
 
 /// A view slicing `axis` to `count` entries from `first`.
-fn slice_view(axis: usize, first: usize, count: usize) -> Term {
+pub(super) fn slice_view(axis: usize, first: usize, count: usize) -> Term {
     Term::Op(Op::View(View::Slice {
         axis: axis as u32,
         start: DimExpr::Const(first as u64),
