@@ -108,9 +108,13 @@ impl Servers {
 
 /// A fresh directory under `temp`, closed to other users.
 fn private_dir(temp: &Path, stem: &str) -> std::io::Result<std::path::PathBuf> {
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut b = builder;
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
     let mut n = 0;
     loop {
         let dir = temp.join(format!("{stem}-{n}"));
