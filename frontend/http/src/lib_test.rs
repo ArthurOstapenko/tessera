@@ -180,7 +180,9 @@ fn chunked_request_body() {
 #[test]
 fn cors_preflight() {
     let mut stream = server(Some("https://app.example"));
-    let req = "OPTIONS /stream HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
+    let req = "OPTIONS /stream HTTP/1.1\r\n\r\n\
+        OPTIONS /stream HTTP/1.1\r\nAccess-Control-Request-Headers: x-stainless-os, authorization\r\n\r\n\
+        GET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
     stream.write_all(req.as_bytes()).unwrap();
     let mut out = String::new();
     stream.read_to_string(&mut out).unwrap();
@@ -188,6 +190,8 @@ fn cors_preflight() {
     assert!(out.contains("Access-Control-Allow-Origin: https://app.example\r\n"));
     assert!(out.contains("Vary: Origin\r\n"));
     assert!(out.contains("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"));
+    assert!(out.contains("Authorization, x-api-key, anthropic-version\r\n"));
+    assert!(out.contains("Access-Control-Allow-Headers: x-stainless-os, authorization\r\n"));
     assert!(out.contains("HTTP/1.1 200 OK\r\n"));
 }
 
