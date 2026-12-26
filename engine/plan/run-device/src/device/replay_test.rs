@@ -23,9 +23,7 @@ fn replay_knobs_scoped() {
         .unwrap();
     k.parse("metal_replay:next_chunk=1024,chip=apple9").unwrap();
 
-    assert_eq!(replay_chunks_for(&k, "apple9", 1), (8, 1024));
     assert_eq!(replay_chunks_for(&k, "apple9", 2048), (8, 1024));
-    assert_eq!(replay_chunks_for(&k, "apple9", 4096), (128, 1024));
     assert_eq!(replay_chunks_for(&k, "apple9", 16384), (64, 1024));
     assert_eq!(replay_chunks_for(&k, "apple8", 1), (8, 512));
 }

@@ -10,7 +10,7 @@ use tessera_engine_settings::Settings;
 use tessera_lower::Precision;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::AllReduce;
-use tessera_lower::{Home, KernelRef, Loaded, Op, Plan, Slot, Step, Val, Value};
+use tessera_lower::{Home, KeptInfo, KernelRef, Loaded, Op, Plan, Slot, Step, Val, Value};
 use tessera_mem::Tensor;
 
 /// Rank 0 of one rank per packet. Peers send `packets`.
@@ -95,18 +95,15 @@ pub fn host() -> Settings {
 
 /// A zone-0 step of rule `test` on lane 0.
 pub fn step(kernel: KernelRef, reads: Vec<Slot>, write: Slot) -> Step {
+    Step::new(kernel, "test", reads, write)
+}
+
+/// A [`step`] at graph site `site`.
+pub fn sited(kernel: KernelRef, site: &str, reads: Vec<Slot>, write: Slot) -> Step {
+    let site = Some(site.into());
     Step {
-        kernel,
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
+        site,
+        ..step(kernel, reads, write)
     }
 }
 
@@ -136,6 +133,28 @@ pub fn loaded(weight: u32, slot: Slot) -> Loaded {
     }
 }
 
+/// Weight `weight` in `len` floats at `offset` of `buffer`.
+pub fn loaded_at(weight: u32, buffer: u32, offset: usize, len: usize) -> Loaded {
+    let slot = Slot {
+        offset,
+        ..Slot::floats(buffer, len)
+    };
+    loaded(weight, slot)
+}
+
+/// Kept-row geometry with every flag off.
+pub fn kept_info(slots: u32, context: u32, width: u32, page_rows: u32) -> KeptInfo {
+    KeptInfo {
+        slots,
+        context,
+        width,
+        page_rows,
+        interleaved: false,
+        sparse: false,
+        replicated: false,
+    }
+}
+
 /// An all-reduce of `len` floats over an F32 wire.
 pub fn all_reduce(len: usize) -> KernelRef {
     let wire = tessera_mem::DType::F32;
@@ -158,6 +177,16 @@ pub fn value(len: usize, home: Home) -> Value {
         shape: [len as u32, 0, 0, 0],
         bytes: None,
     }
+}
+
+/// Step kernel names of `plan`, in order.
+pub fn names(plan: &Plan) -> Vec<&'static str> {
+    plan.steps.iter().map(|s| s.kernel.name()).collect()
+}
+
+/// Whether `r` failed on rank disagreement.
+pub fn disordered<T>(r: Result<T, Error>) -> bool {
+    matches!(r, Err(Error::RankOrder))
 }
 
 /// Checks sliced `plan` runs against one run, with `other` between.
@@ -214,10 +243,7 @@ pub fn layered_plan(layers: usize, len: usize, scale: f32) -> Plan {
     let s_a = Slot::floats(1, len);
     let mut s_b = Slot::floats(1, len);
     s_b.offset = bytes;
-    let mk = |site: &str, k: Map, reads: Vec<Slot>, write: Slot| Step {
-        site: Some(site.to_owned()),
-        ..step(KernelRef::new(k), reads, write)
-    };
+    let mk = |site: &str, k: Map, reads, write| sited(KernelRef::new(k), site, reads, write);
     for l in 0..layers {
         let inp = if l == 0 { Slot::floats(0, len) } else { s_a };
         let out = if l + 1 == layers {

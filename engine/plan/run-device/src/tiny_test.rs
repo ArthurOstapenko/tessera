@@ -9,8 +9,9 @@ use tessera_engine_settings::{Backend, Memory, Settings};
 use tessera_gpukit::device::{Caches, Device, KernelStats, OVERLAP_LANE, cached_context};
 use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
-use tessera_lower::{KeptInfo, KernelRef, Launching, Loaded, Plan, Resident, Slot, Step};
+use tessera_lower::{KernelRef, Launching, Plan, Resident, Slot, Step};
 use tessera_mem::DType;
+pub use tessera_run::testing::{kept_info, loaded};
 use tessera_run::{Error as RunError, Rank, Run, Sum, marks};
 
 #[derive(Clone, Copy)]
@@ -773,16 +774,6 @@ pub fn make_plan(buffers: Vec<usize>, steps: Vec<Step>) -> Plan {
     (p.id, p.zones, p.buffers, p.steps) = (Plan::fresh(), vec![0; buffers.len()], buffers, steps);
     p
 }
-/// Weight `weight`, loaded whole into `slot`.
-pub fn loaded(weight: u32, slot: Slot) -> Loaded {
-    Loaded {
-        weight,
-        slot,
-        share: None,
-        part: None,
-        bytes: None,
-    }
-}
 /// A resident kernel without scratch or lanes.
 pub fn resident(threads: u32, shared: u32) -> Resident {
     Resident {
@@ -790,17 +781,6 @@ pub fn resident(threads: u32, shared: u32) -> Resident {
         shared,
         scratch: 0,
         lanes: vec![],
-    }
-}
-pub fn kept_info(slots: u32, context: u32, width: u32, page_rows: u32) -> KeptInfo {
-    KeptInfo {
-        slots,
-        context,
-        width,
-        page_rows,
-        interleaved: false,
-        sparse: false,
-        replicated: false,
     }
 }
 pub fn rank_on(

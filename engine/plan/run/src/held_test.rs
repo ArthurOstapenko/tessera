@@ -1,6 +1,6 @@
 use crate::held::{Held, scratch_size};
 use crate::slice_test::sizing;
-use crate::testing::loaded;
+use crate::testing::{host, loaded, loaded_at as wt};
 use tessera_lower::{Plan, Slot};
 use tessera_mem::{Buffer, Host};
 
@@ -70,15 +70,6 @@ fn drop_scratch_before_grow() {
 fn release_subset_weights() {
     use crate::sizer::stage_plan_delta;
 
-    let wt = |weight, buffer, offset, len| {
-        loaded(
-            weight,
-            Slot {
-                offset,
-                ..Slot::floats(buffer, len)
-            },
-        )
-    };
     let base = Plan {
         buffers: vec![4096, 8192],
         zones: vec![0, 0],
@@ -128,10 +119,7 @@ fn release_subset_weights() {
     assert!(retired.is_empty());
 
     // Direct upload preserves bytes and OverBudget keeps bindings intact.
-    let s = tessera_lower::Settings {
-        backend: tessera_lower::Pick::Host,
-        ..Default::default()
-    };
+    let s = host();
     let mut runner = crate::open(base.clone(), &s).unwrap();
     let raw = vec![0x4bu8; 4096];
     runner

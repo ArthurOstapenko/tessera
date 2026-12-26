@@ -1,9 +1,9 @@
 use crate::sizer;
-use crate::testing::{host, loaded};
+use crate::testing::{host, kept_info, loaded};
 use std::marker::PhantomData;
 use tessera_engine_settings::Memory::Device;
 use tessera_engine_settings::{Backend, Pick, Settings};
-use tessera_lower::{KeptInfo, Plan, Slot};
+use tessera_lower::{Plan, Slot};
 
 /// A plan of `buffers` with no steps.
 fn bare(buffers: Vec<usize>) -> Plan {
@@ -58,15 +58,7 @@ fn sizer_stage_gpu_only() {
     let kept = |s: &Settings| {
         let mut plan = bare(vec![256, 512]);
         plan.kept = vec![(0, Slot::floats(1, 128))];
-        plan.kept_info = vec![KeptInfo {
-            slots: 2,
-            context: 1,
-            width: 64,
-            page_rows: 0,
-            interleaved: false,
-            sparse: false,
-            replicated: false,
-        }];
+        plan.kept_info = vec![kept_info(2, 1, 64, 0)];
         let g = sizer::sizing();
         assert!(crate::open(plan, s).is_ok());
         g.sized().kept

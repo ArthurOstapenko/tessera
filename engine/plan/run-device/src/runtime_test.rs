@@ -13,12 +13,11 @@ use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{self, Context};
 use tessera_kv::Move;
 use tessera_lower::ir::Body;
-use tessera_lower::kernels::AllReduce;
 use tessera_lower::{
     Arg, COMMIT, Extent, KeptInfo, Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape,
     Slot, Source, Step,
 };
-use tessera_mem::DType;
+use tessera_run::testing::all_reduce;
 use tessera_run::{
     Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,
 };
@@ -151,12 +150,8 @@ fn ranked_plan(buffers: Vec<usize>, entry: &'static str, made: bool) -> Plan {
         made,
         ..plain_kernel(name, entry, None)
     };
-    let ar = KernelRef::new(AllReduce {
-        len: 16,
-        wire: DType::F32,
-        bf16: false,
-    });
-    let s1 = step_of(1, ar, vec![Slot::floats(0, 16)], Slot::floats(1, 16));
+    let (r, w) = (Slot::floats(0, 16), Slot::floats(1, 16));
+    let s1 = step_of(1, all_reduce(16), vec![r], w);
     let mut plan = make_plan(buffers, vec![make_step(k, 0, 16), s1]);
     (plan.rank, plan.ranks) = (0, 2);
     plan
@@ -245,21 +240,15 @@ fn prebuild_skips_compile() {
     }
     assert_eq!(ctx.counts().2, before + 2);
 }
-fn pos(events: &[String], needle: &str) -> usize {
-    let f = |e: &String| e == needle || e.starts_with(needle);
-    events
-        .iter()
-        .position(f)
-        .unwrap_or_else(|| panic!("missing `{needle}` in {events:?}"))
-}
 fn assert_retained(ev: &[String]) {
     let ps = ["drop_graph:", "free:", "drop_module:"];
     assert!(!ev.iter().any(|e| ps.iter().any(|p| e.starts_with(p))));
 }
 fn assert_retired_order(ctx: &TinyDevice, ev: &[String], ptr: u64) {
-    let (d, f) = (pos(ev, "drop_graph:"), pos(ev, &format!("free:{ptr:#x}")));
-    assert!(pos(ev, "pause_ok") < pos(ev, "finish_ok") && !ctx.state().mem.contains_key(&ptr));
-    assert!(pos(ev, "finish_ok") < d && d < f);
+    let at = |s: &str| crate::paged_test::pos(ev, s)[0];
+    let (d, f) = (at("drop_graph:"), at(&format!("free:{ptr:#x}")));
+    assert!(at("pause_ok") < at("finish_ok") && !ctx.state().mem.contains_key(&ptr));
+    assert!(at("finish_ok") < d && d < f);
 }
 #[test]
 fn retire_pause_error() {

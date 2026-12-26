@@ -6,10 +6,11 @@ use crate::{lanes::LaneSync, paged::Pager};
 use std::sync::Arc;
 use tessera_engine_settings::Memory;
 use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE};
-use tessera_lower::kernels::{AllGather, AllReduce, Batches, Map, Ring, place};
+use tessera_lower::kernels::{AllGather, Batches, Map, Ring, place};
 use tessera_lower::{KernelRef, Plan, Slot, Step, form::named};
 use tessera_mem::{Buffer, DType};
 use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
+use tessera_run::testing::all_reduce;
 use tessera_run::{Error, Rank, Run, SampleRow, held::Held};
 use tessera_steps::paging::{Dense, Forecast, HEAD, TABLE, Unknown};
 
@@ -30,12 +31,7 @@ pub(crate) fn ag_step(r: Slot, w: Slot) -> Step {
     Step::new(KernelRef::new(k), "cross", vec![r], w)
 }
 pub(crate) fn ar_step(r: Slot, w: Slot) -> Step {
-    let k = AllReduce {
-        len: 4,
-        wire: DType::F32,
-        bf16: false,
-    };
-    Step::new(KernelRef::new(k), "cross", vec![r], w)
+    Step::new(all_reduce(4), "cross", vec![r], w)
 }
 pub(crate) fn mk_rk(dev: Runner<TinyDevice>, sum: MockSum) -> Rank<CountTransport> {
     let rk = Rank::with_runner(Box::new(dev), CountTransport(Arc::default())).unwrap();

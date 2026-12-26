@@ -10,7 +10,9 @@ use tessera_lower::{
     Home, KernelRef, Op, Plan, Selected, Slot, Val, Value, assign, schedule, schedule_waves,
 };
 use tessera_mem::DType;
-use tessera_run::testing::{Pair, Scripted, all_reduce, host, op as base_op, pair, value};
+use tessera_run::testing::{
+    Pair, Scripted, all_reduce, disordered, host, op as base_op, pair, value,
+};
 use tessera_run::{
     Base, Drawn, Error as RunError, Loopback, Rank, RankRun, Run, SampleRow, Sum, VerifyRow,
 };
@@ -79,24 +81,6 @@ fn fed(input: usize, temps: &[usize]) -> Vec<Value> {
     vals
 }
 
-/// A selection reading input `Val(0)` over `ranks` ranks.
-fn selected(
-    values: Vec<Value>,
-    ops: Vec<Op>,
-    outputs: Vec<(Val, Vec<usize>)>,
-    ranks: u32,
-) -> Selected {
-    let inputs = vec![Val(0)];
-    Selected {
-        values,
-        ops,
-        inputs,
-        outputs,
-        ranks,
-        ..Selected::default()
-    }
-}
-
 /// An F32 all-gather of `len` floats over `rows` rows.
 fn ag(len: usize, rows: usize) -> KernelRef {
     let widths = Vec::new();
@@ -130,11 +114,6 @@ fn looped(plans: [Plan; 2], inputs: &[&[f32]]) -> Result<Vec<f32>, RunError> {
     Ok(lb.run(&views)?[0].floats().unwrap().to_vec())
 }
 
-/// Whether `r` failed on rank disagreement.
-fn disordered<T>(r: Result<T, RunError>) -> bool {
-    matches!(r, Err(RunError::RankOrder))
-}
-
 fn parallel_branches(a_len: usize, b_len: usize) -> Selected {
     let ar = || all_reduce(64);
     // Two independent branches ending in crossing ops.
@@ -148,7 +127,14 @@ fn parallel_branches(a_len: usize, b_len: usize) -> Selected {
         op(ar(), vec![Val(5)], Val(6), 10),
         op(map(), vec![Val(3), Val(6)], Val(7), 21),
     ];
-    selected(values, ops, vec![(Val(7), vec![64])], 6)
+    Selected {
+        values,
+        ops,
+        inputs: vec![Val(0)],
+        outputs: vec![(Val(7), vec![64])],
+        ranks: 6,
+        ..Selected::default()
+    }
 }
 
 #[test]

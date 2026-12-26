@@ -1,5 +1,23 @@
-use crate::{Profile, Spent};
+use crate::{Profile, Ranks, Spent};
 use tessera_gpukit::device::KernelAttrs;
+use tessera_lower::{ByBackend, Kernel, KernelRef, Launch, Slot, Source, Step};
+
+/// Kernel `fast_mm` with entry `.0`.
+#[derive(Debug)]
+struct Tag(&'static str);
+
+impl Kernel for Tag {
+    fn name(&self) -> &'static str {
+        "fast_mm"
+    }
+    fn source(&self) -> Source {
+        let (entry, text) = (self.0, ByBackend::default());
+        Source::Fixed { entry, text }
+    }
+    fn launches(&self, _: &Step) -> Vec<Launch> {
+        Vec::new()
+    }
+}
 
 #[test]
 fn rates_round_trip() {
@@ -136,4 +154,53 @@ fn attrs_flag_spills() {
     );
     let bytes = profile.to_bytes();
     assert_eq!(Profile::from_bytes(&bytes), Some(profile));
+}
+
+#[test]
+fn key_and_ranks_attrs() {
+    let mk = |entry, rule, site: &str| {
+        let kernel = KernelRef::new(Tag(entry));
+        Step {
+            site: Some(site.into()),
+            ..Step::new(kernel, rule, Vec::new(), Slot::floats(0, 8))
+        }
+    };
+    let k0 = Profile::key(&mk("mm_r8", "fast", "matmul [8]"));
+    let k1 = Profile::key(&mk("mm_r16", "fast", "matmul [8]"));
+    let k2 = Profile::key(&mk("mm_r8", "alt", "matmul [8]"));
+    let k3 = Profile::key(&mk("mm_r8", "fast", "matmul [16]"));
+    assert_eq!(k0.split(' ').next(), Some("fast_mm"));
+    assert!(k0 != k1 && k0 != k2 && k0 != k3);
+    assert!(k0.contains("mm_r8 | fast | matmul [8]"), "{k0}");
+    let mut r0 = Profile::default();
+    let mut r1 = Profile::default();
+    let spill = KernelAttrs {
+        regs: 96,
+        local_bytes: 32,
+        shared_bytes: 4096,
+        ctas_per_sm: 3,
+    };
+    let s = |sec, attrs| Spent {
+        seconds: sec,
+        count: 4,
+        work: 4e8,
+        bytes: 8e8,
+        attrs,
+    };
+    r0.spent.insert(k0.clone(), s(0.2, None));
+    r1.spent.insert(k0.clone(), s(0.2, Some(spill)));
+    let text = Ranks {
+        launches: 2,
+        profiles: vec![Some(r0), Some(r1)],
+    }
+    .to_string();
+    assert!(
+        text.contains("count    us each      G/s     GB/s regs   smem   lmem cta"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2.0    50000.0      2.0      4.0   96     4K    32B   3"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("  {k0}  SPILL")), "{text}");
 }

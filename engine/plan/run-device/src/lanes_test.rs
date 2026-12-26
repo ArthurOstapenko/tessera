@@ -2,12 +2,13 @@ use crate::lanes::{LaneSync, Lending, Source as LaneSource};
 use crate::paged_test::{ar_step, dl};
 use crate::tiny_test::{kept_info, lock_ctx, step_of};
 use tessera_gpukit::device::Device;
-use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::{Map, Stage};
 use tessera_lower::{
     ByBackend, Home, Keeping, Kernel, KernelRef, Launch, Op, Selected, Slot, Source, Step, Val,
     Value, assign,
 };
+use tessera_run::testing::op;
+pub(crate) use tessera_run::testing::value as val;
 use tessera_steps::paging::TABLE;
 
 fn dummy(lane: u8, reads: Vec<Slot>, write: Slot) -> Step {
@@ -79,18 +80,6 @@ impl Kernel for StubCommit {
         self.no_spare
     }
 }
-pub(crate) fn val(len: usize, home: Home) -> Value {
-    Value {
-        len,
-        home,
-        zone: 0,
-        form: F32_FORM,
-        share: None,
-        dims: 1,
-        shape: [len as u32, 0, 0, 0],
-        bytes: None,
-    }
-}
 fn kept(index: u32, len: usize) -> Value {
     let info = kept_info(1, 1, len as u32, 0);
     let h = Home::Kept {
@@ -108,15 +97,8 @@ pub(crate) fn peek(name: &'static str, no_spare: bool, reads: Vec<Val>, write: V
         side_route: false,
     });
     Op {
-        kernel,
         rule: name,
-        site: None,
-        reads,
-        write,
-        also: vec![],
-        counters: 0,
-        covers: vec![],
-        zone: 0,
+        ..op(kernel, reads, write)
     }
 }
 #[test]

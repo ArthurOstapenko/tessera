@@ -4,14 +4,16 @@ use tessera_graph::DimName::{self, Context, Hidden, Rows, Seqs};
 use tessera_graph::{Act, Composite, DType, Dim, Graph, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, named};
-use tessera_lower::kernels::{Map, MapStage, Widen};
+use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::sites;
 use tessera_lower::{
     Arg, Buffer, Compute, Device, Dialect, Draft, Error, Fit, Kernel, KernelRef, Pins, Plan,
     Recipe, Site, Slot, Source, Step, T, Term, Tree, Wants,
 };
 use tessera_lower::{Home, Value, assign, lower, peak, rules, schedule, select};
-use tessera_run::testing::{all_reduce, host, loaded, op as base_op, step as base_step, value};
+use tessera_run::testing::{
+    all_reduce, host, kept_info, loaded_at, names, op as base_op, step as base_step, value,
+};
 use tessera_run::{Held, open};
 use tessera_sim::Chip;
 use tessera_testkit::graphs::floats;
@@ -83,10 +85,6 @@ fn appended() -> Graph {
 fn count(plan: &Plan, kernel: &str) -> usize {
     let named = |s: &&tessera_lower::Step| s.kernel.name() == kernel;
     plan.steps.iter().filter(named).count()
-}
-
-fn names(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 
 /// Weights and entry-0 inputs of `g`, drawn from `Noise(seed)`.
@@ -165,18 +163,6 @@ fn buffers_are_shared() {
     );
     let unsized_rows = lower(&g, 0, &[(Seqs, 2)], &Device::guess(&host()));
     assert!(matches!(unsized_rows, Err(Error::Size(_))));
-}
-
-#[test]
-fn sources_differ() {
-    let hash = |stages: Vec<MapStage>| Map::plain(stages).source().hash();
-    assert_eq!(hash(vec![MapStage::Add]), hash(vec![MapStage::Add]));
-    assert_ne!(hash(vec![MapStage::Add]), hash(vec![MapStage::Mul]));
-    let widen = Widen {
-        len: 4,
-        form: BF16_FORM,
-    };
-    assert_ne!(hash(Vec::new()), widen.source().hash());
 }
 
 #[test]
@@ -374,29 +360,6 @@ fn trees_cut_shared() {
 }
 
 #[test]
-fn pins_match_paths() {
-    use tessera_graph::PathSeg::{Field, Index};
-    let path = |s: &str| -> Vec<tessera_graph::PathSeg> {
-        let seg = |p: &str| p.parse().map_or(Field(p.into()), Index);
-        s.split('.').map(seg).collect()
-    };
-    let pins = Pins::all(BF16_FORM)
-        .pin("embed", F32_FORM)
-        .pin("layers.*.ln*", F32_FORM)
-        .pin("layers.1.*", BF16_FORM);
-    let form = |p: &str| pins.form(&path(p)).name();
-    assert_eq!(form("embed"), "f32");
-    assert_eq!(form("layers.0.ln1"), "f32");
-    assert_eq!(form("layers.0.q"), "bf16");
-    assert_eq!(form("layers.1.ln1"), "bf16", "the last pin wins");
-    assert_eq!(form("norm"), "bf16");
-    assert_eq!(Pins::default().form(&path("layers.0.q")).name(), "f32");
-    // Pins round trip through their names.
-    let text = serde_json::to_string(&pins).unwrap();
-    assert_eq!(serde_json::from_str::<Pins>(&text).unwrap(), pins);
-}
-
-#[test]
 fn pinned_weights_narrow() {
     let g = ladder();
     let pinned = |pins| lower(&g, 0, &SIZES, &Device::guess(&host()).pinned(pins)).unwrap();
@@ -576,15 +539,7 @@ fn subset_weights_stay() {
         buffers: vec![bytes],
         zones: vec![0],
         weights: (weights.iter())
-            .map(|&(w, offset)| {
-                loaded(
-                    w,
-                    Slot {
-                        offset,
-                        ..Slot::floats(0, 4)
-                    },
-                )
-            })
+            .map(|&(w, offset)| loaded_at(w, 0, offset, 4))
             .collect(),
         ..Plan::default()
     };
@@ -778,15 +733,7 @@ fn comm_overlaps_compute() {
 
 /// One slot of kept rows, 16 deep and `width` wide.
 fn kept(index: u32, room: usize, width: u32, page_rows: u32) -> Home {
-    let info = tessera_lower::KeptInfo {
-        slots: 1,
-        context: 16,
-        width,
-        page_rows,
-        interleaved: false,
-        sparse: false,
-        replicated: false,
-    };
+    let info = kept_info(1, 16, width, page_rows);
     Home::Kept { index, room, info }
 }
 
@@ -800,11 +747,7 @@ fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value
 
 #[test]
 fn reuse_split_weights() {
-    let wt = |(w, b, o)| {
-        let mut s = Slot::floats(b, 128);
-        s.offset = o;
-        loaded(w, s)
-    };
+    let wt = |(w, b, o)| loaded_at(w, b, o, 128);
     let mk = |buffers, ws: &[_]| Plan {
         buffers,
         zones: vec![0, 0],

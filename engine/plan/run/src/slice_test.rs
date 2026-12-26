@@ -1,16 +1,8 @@
 use crate::Error;
 use crate::slice::{SliceOut, layer_tag, next_slice, plan_slices, start_slice, validate_spans};
-use crate::testing::{host, layered_plan, lockstep, slice_parity, step};
-use tessera_lower::{KernelRef, Output, Plan, Slot, Step};
+use crate::testing::{host, layered_plan, lockstep, sited, slice_parity};
+use tessera_lower::{Output, Plan, Slot};
 use tessera_mem::Tensor;
-
-fn mk_step(k: KernelRef, site: &str, reads: Vec<Slot>, write: Slot) -> Step {
-    let site = Some(site.into());
-    Step {
-        site,
-        ..step(k, reads, write)
-    }
-}
 
 #[test]
 fn cuts_hit_layers() {
@@ -98,10 +90,10 @@ fn partial_alias_live() {
             shape: vec![4],
         }],
         steps: vec![
-            mk_step(k.clone(), "layer.0@n0", vec![Slot::floats(0, 8)], full),
-            mk_step(k.clone(), "layer.0@n1", vec![full], lo),
-            mk_step(k.clone(), "layer.1@n2", vec![Slot::floats(0, 4)], full),
-            mk_step(k, "layer.1@n3", vec![hi], out),
+            sited(k.clone(), "layer.0@n0", vec![Slot::floats(0, 8)], full),
+            sited(k.clone(), "layer.0@n1", vec![full], lo),
+            sited(k.clone(), "layer.1@n2", vec![Slot::floats(0, 4)], full),
+            sited(k, "layer.1@n3", vec![hi], out),
         ],
         ..Plan::default()
     };

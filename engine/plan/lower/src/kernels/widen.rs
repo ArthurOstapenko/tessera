@@ -56,7 +56,7 @@ fn cast_x4(
     load_key = crate::load_key((self.len, self.form.name())),
     accepts = widen_accepts,
 )]
-pub struct Widen {
+pub(crate) struct Widen {
     pub len: usize,
     pub form: &'static dyn Stored,
 }

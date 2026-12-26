@@ -9,7 +9,7 @@ use tessera_engine_comm::Transport;
 use tessera_gpukit::Platform;
 use tessera_lower::Plan;
 use tessera_mem::DType;
-use tessera_run::testing::{Scripted, pair};
+use tessera_run::testing::{Scripted, disordered, pair};
 use tessera_run::{Base, CacheTrim, Error as RunError, Rank, RankRun, Run, SharedSum, Sum};
 
 const PRESSURED: u8 = 1;
@@ -130,11 +130,6 @@ impl RankRun for MockDev {
     fn apply_unified_excess(&mut self, excess: u64) -> Option<usize> {
         self.platform.integrated.then_some(excess as usize)
     }
-}
-
-/// Whether `r` failed on rank disagreement.
-fn disordered<T>(r: Result<T, RunError>) -> bool {
-    matches!(r, Err(RunError::RankOrder))
 }
 
 fn mk_rank<T: Transport>(

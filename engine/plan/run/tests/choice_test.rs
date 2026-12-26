@@ -9,7 +9,7 @@ use tessera_lower::{
     Tree, explain, lower, select,
 };
 use tessera_lower::{Pins, Term, sites};
-use tessera_run::testing::{host, step};
+use tessera_run::testing::{host, names, step};
 use tessera_testkit::graphs::{floats, push_node};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role, Vector, Weights, declare, each};
 
@@ -124,10 +124,6 @@ fn chain() -> Graph {
 
 fn plan(device: &Device) -> Plan {
     lower(&chain(), 0, &SIZES, device).unwrap()
-}
-
-fn names(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 
 /// A device where only `cheap` and `dear` apply.
@@ -274,51 +270,6 @@ fn tagged(entry: &'static str, made: bool, rule: &'static str, site: &str) -> St
         site: Some(site.into()),
         ..step(kernel, Vec::new(), Slot::floats(0, 8))
     }
-}
-
-#[test]
-fn key_and_ranks_attrs() {
-    use tessera_gpukit::device::KernelAttrs;
-    use tessera_run::{Profile, Ranks, Spent};
-    let mk = |entry, rule, site| tagged(entry, false, rule, site);
-    let k0 = Profile::key(&mk("mm_r8", "fast", "matmul [8]"));
-    let k1 = Profile::key(&mk("mm_r16", "fast", "matmul [8]"));
-    let k2 = Profile::key(&mk("mm_r8", "alt", "matmul [8]"));
-    let k3 = Profile::key(&mk("mm_r8", "fast", "matmul [16]"));
-    assert_eq!(k0.split(' ').next(), Some("fast_mm"));
-    assert!(k0 != k1 && k0 != k2 && k0 != k3);
-    assert!(k0.contains("mm_r8 | fast | matmul [8]"), "{k0}");
-    let mut r0 = Profile::default();
-    let mut r1 = Profile::default();
-    let spill = KernelAttrs {
-        regs: 96,
-        local_bytes: 32,
-        shared_bytes: 4096,
-        ctas_per_sm: 3,
-    };
-    let s = |sec, attrs| Spent {
-        seconds: sec,
-        count: 4,
-        work: 4e8,
-        bytes: 8e8,
-        attrs,
-    };
-    r0.spent.insert(k0.clone(), s(0.2, None));
-    r1.spent.insert(k0.clone(), s(0.2, Some(spill)));
-    let text = Ranks {
-        launches: 2,
-        profiles: vec![Some(r0), Some(r1)],
-    }
-    .to_string();
-    assert!(
-        text.contains("count    us each      G/s     GB/s regs   smem   lmem cta"),
-        "{text}"
-    );
-    assert!(
-        text.contains("2.0    50000.0      2.0      4.0   96     4K    32B   3"),
-        "{text}"
-    );
-    assert!(text.contains(&format!("  {k0}  SPILL")), "{text}");
 }
 
 #[derive(Weights)]

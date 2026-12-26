@@ -17,7 +17,7 @@ pub(crate) use scatter::{Scatter, SwaBounds, SwaCopy};
 pub use stage::{Batches, Ring, Stage, place};
 pub use tessera_kernel_registry::join::Join;
 pub(crate) use widen::Narrow;
-pub use widen::Widen;
+pub(crate) use widen::Widen;
 
 /// Copies a value into the step's zone.
 #[derive(Clone, Copy, Debug, Kernel)]

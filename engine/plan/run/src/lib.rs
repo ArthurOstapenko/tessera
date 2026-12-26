@@ -87,7 +87,7 @@ pub use tessera_gpukit::Error as GpuError;
 pub use tessera_gpukit::Platform;
 pub use tessera_gpukit::device::KernelAttrs;
 pub use tessera_lower::Precision;
-pub use tessera_profile::{Marks, Profile, Ranks, Spent};
+pub use tessera_profile::{Marks, Profile, Ranks};
 /// On-device KV shift and delta-RoPE descriptor.
 pub type KvShiftOp<'a> = (
     tessera_lower::Slot,
