@@ -305,7 +305,7 @@ fn complete(
                 parsing.thinking = parser.is_some_and(|p| p.starts_thinking(text));
                 let ids = model
                     .tokens
-                    .encode(text)
+                    .encode_prompt(text)
                     .map_err(|e| bad(e.to_string(), "prompt"))?;
                 (ids, echo_on.then(|| text.to_string()))
             }

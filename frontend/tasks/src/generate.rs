@@ -155,6 +155,10 @@ impl Tokens for Generate {
             None => self.tokenizer.encode_marked(text),
         }
     }
+
+    fn encode_prompt(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.tokenizer.encode_special(text)
+    }
 }
 
 impl Chat for Generate {
