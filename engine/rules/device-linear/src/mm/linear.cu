@@ -729,6 +729,16 @@ static __device__ __forceinline__ void fg_mxfp8_m3(
                                              pk.ob_base, pk.ob_l);
 }
 
+template <u32 NT, bool SPLIT, bool R64 = false, bool DBUF = false>
+static __device__ __forceinline__ void fg_mxfp8_m4(
+    const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, const u8* w3, mma::y_t* y0,
+    mma::y_t* y1, mma::y_t* y2, mma::y_t* y3, float* part, u32* cnt, u32 m, u32 n0, u32 n1,
+    u32 n2, u32 n3, u32 k, u32 ks) {
+    fg_mx_pick pk = fg_mx_pick_m4<R64 ? 6u : 4u, SPLIT>(w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3);
+    fg_mxfp8_multi_run<NT, SPLIT, R64, DBUF>(x, pk.w, pk.y, part, cnt, m, pk.n, k, ks, pk.p,
+                                             pk.ob_base, pk.ob_l);
+}
+
 #define FG_MX_M2_DEF(NAME, TH, BLK, RUN)                                                           \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
         const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,                 \
@@ -738,6 +748,11 @@ static __device__ __forceinline__ void fg_mxfp8_m3(
         const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1,   \
         mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {                                      \
         RUN(x, w0, w1, w2, y0, y1, y2, nullptr, nullptr, m, n0, n1, n2, k, 1u); }
+#define FG_MX_M4_DEF(NAME, TH, BLK, RUN)                                                           \
+    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
+        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, const u8* w3, mma::y_t* y0,   \
+        mma::y_t* y1, mma::y_t* y2, mma::y_t* y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k) {  \
+        RUN(x, w0, w1, w2, w3, y0, y1, y2, y3, nullptr, nullptr, m, n0, n1, n2, n3, k, 1u); }
 #define FG_MX_M2_SK_DEF(NAME, TH, BLK, RUN)                                                        \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
         const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,                 \
@@ -748,6 +763,12 @@ static __device__ __forceinline__ void fg_mxfp8_m3(
         const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1,   \
         mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks, float* part, u32* cnt) {       \
         RUN(x, w0, w1, w2, y0, y1, y2, part, cnt, m, n0, n1, n2, k, ks); }
+#define FG_MX_M4_SK_DEF(NAME, TH, BLK, RUN)                                                        \
+    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
+        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, const u8* w3, mma::y_t* y0,   \
+        mma::y_t* y1, mma::y_t* y2, mma::y_t* y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k,    \
+        u32 ks, float* part, u32* cnt) {                                                           \
+        RUN(x, w0, w1, w2, w3, y0, y1, y2, y3, part, cnt, m, n0, n1, n2, n3, k, ks); }
 
 #define FG_CAT2(a, b) a##b
 #define FG_CAT(a, b) FG_CAT2(a, b)
@@ -765,24 +786,26 @@ FG_MX_FSK_DEF(FG_MX_NAME(r16_sk), 128, MM_MX_R16_SK_BLK, fg_mx_smem, (fg_mxfp8_m
 FG_MX_R_DEF(FG_MX_NAME(r32), 128, MM_MX_R32_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, false>))
 FG_MX_FSK_DEF(FG_MX_NAME(r32_sk), 128, MM_MX_R32_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, true>))
 // Multi-output streaming and split-K MXFP8 matmuls.
-#define FG_MX_M23(S, TH, BLK, ...) \
+#define FG_MX_M234(S, TH, BLK, ...) \
     FG_MX_M2_DEF(FG_MX_NAME(S##_m2), TH, BLK, (fg_mxfp8_m2<__VA_ARGS__>)) \
-    FG_MX_M3_DEF(FG_MX_NAME(S##_m3), TH, BLK, (fg_mxfp8_m3<__VA_ARGS__>))
-#define FG_MX_M23_SK(S, TH, BLK, ...) \
+    FG_MX_M3_DEF(FG_MX_NAME(S##_m3), TH, BLK, (fg_mxfp8_m3<__VA_ARGS__>)) \
+    FG_MX_M4_DEF(FG_MX_NAME(S##_m4), TH, BLK, (fg_mxfp8_m4<__VA_ARGS__>))
+#define FG_MX_M234_SK(S, TH, BLK, ...) \
     FG_MX_M2_SK_DEF(FG_MX_NAME(S##_m2_sk), TH, BLK, (fg_mxfp8_m2<__VA_ARGS__>)) \
-    FG_MX_M3_SK_DEF(FG_MX_NAME(S##_m3_sk), TH, BLK, (fg_mxfp8_m3<__VA_ARGS__>))
-FG_MX_M23(r8, 128, MM_MX_R8_BLK, 1u, false)
-FG_MX_M23(r16, 128, MM_MX_R16_BLK, 2u, false)
-FG_MX_M23(r32, 128, MM_MX_R32_BLK, 4u, false)
-FG_MX_M23(r64, 256, MM_MX_R64_BLK, 1u, false, true, false)
-FG_MX_M23(r64_dbuf, 256, MM_MX_R64_DBUF_BLK, 1u, false, true, true)
-FG_MX_M23_SK(r8, 128, MM_MX_R8_SK_BLK, 1u, true)
-FG_MX_M23_SK(r16, 128, MM_MX_R16_SK_BLK, 2u, true)
-FG_MX_M23_SK(r32, 128, MM_MX_R32_SK_BLK, 4u, true)
-FG_MX_M23_SK(r64, 256, MM_MX_R64_SK_BLK, 1u, true, true, false)
-FG_MX_M23_SK(r64_dbuf, 256, MM_MX_R64_DBUF_SK_BLK, 1u, true, true, true)
-#undef FG_MX_M23
-#undef FG_MX_M23_SK
+    FG_MX_M3_SK_DEF(FG_MX_NAME(S##_m3_sk), TH, BLK, (fg_mxfp8_m3<__VA_ARGS__>)) \
+    FG_MX_M4_SK_DEF(FG_MX_NAME(S##_m4_sk), TH, BLK, (fg_mxfp8_m4<__VA_ARGS__>))
+FG_MX_M234(r8, 128, MM_MX_R8_BLK, 1u, false)
+FG_MX_M234(r16, 128, MM_MX_R16_BLK, 2u, false)
+FG_MX_M234(r32, 128, MM_MX_R32_BLK, 4u, false)
+FG_MX_M234(r64, 256, MM_MX_R64_BLK, 1u, false, true, false)
+FG_MX_M234(r64_dbuf, 256, MM_MX_R64_DBUF_BLK, 1u, false, true, true)
+FG_MX_M234_SK(r8, 128, MM_MX_R8_SK_BLK, 1u, true)
+FG_MX_M234_SK(r16, 128, MM_MX_R16_SK_BLK, 2u, true)
+FG_MX_M234_SK(r32, 128, MM_MX_R32_SK_BLK, 4u, true)
+FG_MX_M234_SK(r64, 256, MM_MX_R64_SK_BLK, 1u, true, true, false)
+FG_MX_M234_SK(r64_dbuf, 256, MM_MX_R64_DBUF_SK_BLK, 1u, true, true, true)
+#undef FG_MX_M234
+#undef FG_MX_M234_SK
 // Staged-X and double-buffered 64x64 MXFP8 matmuls.
 FG_MX_DEF(FG_MX_NAME(r64), 256, MM_MX_R64_BLK, fg_mx64_smem, (fg_mxfp8_r64<false>))
 FG_MX_SK_DEF(FG_MX_NAME(r64_sk), 256, MM_MX_R64_SK_BLK, fg_mx64_smem, (fg_mxfp8_r64<true>))
@@ -800,8 +823,10 @@ FG_MX_DBUF_SK_DEF(FG_MX_NAME(r64_dbuf_sk), 256, MM_MX_R64_DBUF_SK_BLK)
 #undef FG_MX_DBUF_SK_DEF
 #undef FG_MX_M2_DEF
 #undef FG_MX_M3_DEF
+#undef FG_MX_M4_DEF
 #undef FG_MX_M2_SK_DEF
 #undef FG_MX_M3_SK_DEF
+#undef FG_MX_M4_SK_DEF
 
 // Sums strided warp partials and stores out[row, col].
 template <u32 STRIDE>

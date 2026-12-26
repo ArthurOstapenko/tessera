@@ -125,8 +125,8 @@ fn r64_smem_override_contract() {
         dbuf_keys.push(want.to_string());
     }
     for (count, n, split_pad, sfx) in cases![
-        (2usize, 2048u64, 0usize, "m2"); (3, 2048, 0, "m3"); (2, 1024, 16, "m2_sk");
-        (3, 512, 16, "m3_sk")
+        (2usize, 2048u64, 0usize, "m2"); (3, 2048, 0, "m3"); (4, 2048, 0, "m4");
+        (2, 1024, 16, "m2_sk"); (3, 512, 16, "m3_sk"); (4, 512, 16, "m4_sk")
     ] {
         let want_dbuf = format!("tessera_mm_mxfp8_r64_dbuf_{sfx}");
         let want_legacy = format!("tessera_mm_mxfp8_r64_{sfx}");
@@ -144,10 +144,14 @@ fn r64_smem_override_contract() {
     }
     // Small split multi reserves 16-byte padded static smem.
     for (k, smem) in [(2304u64, 2 * 16 * 72 * 4), (2560u64, 2 * 16 * 140 * 4)] {
-        let g_sm = multi_graph(&rows, k, &[512; 3], None, false);
-        let p_sm = plan(&g_sm, 8, &sm121.clone().favoring("fast_mm_multi"));
-        let s_sm = find_multi(&p_sm).unwrap();
-        check(s_sm, "tessera_mm_mxfp8_r8_m3_sk", smem + 16, 0);
+        for (ns, want) in [
+            (&[512u64; 3][..], "tessera_mm_mxfp8_r8_m3_sk"),
+            (&[384u64; 4][..], "tessera_mm_mxfp8_r8_m4_sk"),
+        ] {
+            let g_sm = multi_graph(&rows, k, ns, None, false);
+            let p_sm = plan(&g_sm, 8, &sm121.clone().favoring("fast_mm_multi"));
+            check(find_multi(&p_sm).unwrap(), want, smem + 16, 0);
+        }
     }
     // Legacy override file does not match dynamic dbuf key.
     let dir = tessera_testkit::scratch(&format!("r64-dbuf-abi-{}", std::process::id()));

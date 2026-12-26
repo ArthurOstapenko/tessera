@@ -459,34 +459,80 @@ fn mxfp8_multi_siblings() {
         .with_compute(Compute::Bf16)
         .favoring("fast_mm_multi_mx8");
     let build = |k, ns: &[u64], early, silu| multi_graph(&rows, k, ns, early, silu);
-    // Four siblings fuse the two closest preceding projections.
+    let info = |g: &Graph, r: u64, d: &Device| {
+        let p = lower(g, 0, &[(Rows, r)], d).unwrap();
+        let k = &find_multi(&p).unwrap().kernel;
+        (k.sizes(), k.source().entry().to_owned())
+    };
+    // Four siblings fuse together, max_multi=3 caps to three.
     let g4 = build(k, &[256, 512, 640, 1024], None, false);
-    let p4 = lower(&g4, 0, &[(Rows, m)], &dev).unwrap();
-    let s4 = find_multi(&p4).unwrap();
-    assert_eq!(s4.kernel.sizes(), vec![8, 512 + 640 + 1024, 2304]);
-    // Pre-quantized mx8 multi picks the two closest siblings.
+    assert_eq!(
+        info(&g4, m, &dev),
+        (vec![8, 2432, 2304], "tessera_mm_mxfp8_r8_m4".into())
+    );
+    let dev3 = tuned(dev.clone(), &["fast_mm_mxfp8:max_multi=3"]);
+    assert_eq!(
+        info(&g4, m, &dev3),
+        (vec![8, 2176, 2304], "tessera_mm_mxfp8_r8_m3".into())
+    );
+    // Five balanced siblings partition as 3+2 with zero stranded singles.
+    let p5 = lower(&build(k, &[1024; 5], None, false), 0, &[(Rows, m)], &dev).unwrap();
+    let m5: Vec<_> = p5
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
+        .map(|s| s.kernel.source().entry().to_owned())
+        .collect();
+    assert_eq!(m5, ["tessera_mm_mxfp8_r8_m2", "tessera_mm_mxfp8_r8_m3"]);
+    // Pre-quantized mx8 multi fuses all four siblings.
     let g4_mx8 = build(2560, &[256, 512, 640, 1024], None, false);
-    let p4_mx8 = lower(&g4_mx8, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 4 siblings");
-    let names: Vec<_> = p4_mx8.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(names.contains(&"fast_mm_mxfp8_prep"), "{names:?}");
+    let p4_mx8 = lower(&g4_mx8, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 4");
+    assert!(
+        p4_mx8
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "fast_mm_mxfp8_prep")
+    );
     let s4_mx8 = find_multi(&p4_mx8).expect("mx8-4");
-    assert_eq!(s4_mx8.kernel.sizes(), vec![16, 512 + 640 + 1024, 2560]);
-    let m3 = "tessera_mm_mxfp8_r32_mx8_m3";
-    assert_eq!(s4_mx8.kernel.source().entry(), m3);
+    assert_eq!(s4_mx8.kernel.sizes(), vec![16, 2432, 2560]);
+    assert_eq!(
+        s4_mx8.kernel.source().entry(),
+        "tessera_mm_mxfp8_r32_mx8_m4"
+    );
     // Odd chunk splits select k256 multi and static smem.
-    assert_eq!(s4_mx8.kernel.needs().group_bytes, 0);
-    assert_eq!(s4_mx8.kernel.needs().dynamic_shared, 42_240);
-    for &(mk, ns, want_entry, want_static) in &[
-        (2304u64, &[256u64, 512, 640, 1024][..], "m3", 0usize),
+    let nd = s4_mx8.kernel.needs();
+    assert_eq!((nd.group_bytes, nd.dynamic_shared), (0, 42_240));
+    for (mk, ns, want, sm) in [
+        (2304u64, &[256u64, 512, 640, 1024][..], "m4", 0usize),
         (2560, &[768, 768], "m2_sk", 16),
     ] {
-        let gm = build(mk, ns, None, false);
-        let pm = lower(&gm, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 k256 multi");
-        let sm = find_multi(&pm).unwrap();
-        let want_entry = format!("tessera_mm_mxfp8_r32_mx8_k256_{want_entry}");
-        assert_eq!(sm.kernel.source().entry(), want_entry);
-        assert_eq!(sm.kernel.needs().group_bytes, want_static);
-        assert_eq!(sm.kernel.needs().dynamic_shared, 26_880);
+        let pm = lower(&build(mk, ns, None, false), 0, &[(Rows, 16)], &dev_mx8).unwrap();
+        let sk = &find_multi(&pm).unwrap().kernel;
+        assert_eq!(
+            sk.source().entry(),
+            format!("tessera_mm_mxfp8_r32_mx8_k256_{want}")
+        );
+        assert_eq!(
+            (sk.needs().group_bytes, sk.needs().dynamic_shared),
+            (sm, 26_880)
+        );
+    }
+    // Four-way GDP and MQA shapes fuse on sm_121.
+    let sp = cuda_plat("sm_121", 48, 273e9, 99 * 1024);
+    for wf in ["mxfp8", "mxfp8p"] {
+        let p = Pins::all(named(wf).unwrap())
+            .site(Site::Matmul, BF16_FORM)
+            .outputs(BF16_FORM);
+        let sd = Device::default()
+            .on(sp.clone())
+            .pinned(p)
+            .with_compute(Compute::Bf16);
+        for ns in [&[2560u64, 7680, 3840, 1280][..], &[4096, 256, 256, 128][..]] {
+            let gm = with_bf16_x(build(5632, ns, None, false));
+            for (rm, tier) in cases![(5, "r8_m4"); (8, "r8_m4"); (12, "r16_m4"); (16, "r16_m4")] {
+                assert_eq!(info(&gm, rm, &sd).1, format!("tessera_mm_{wf}_{tier}"));
+            }
+        }
     }
     let early = build(k, &[1024, 768, 1280], Some(1), false);
     let pe = lower(&early, 0, &[(Rows, m)], &dev).unwrap();
@@ -623,5 +669,58 @@ fn planar_multi_bits() {
         let ws = [0, 1, 2].map(|_| Tensor::f32(vec![ns, ks], draw(ns * ks, 0.5, &mut rng)));
         let x = Tensor::f32(vec![ms, ks], draw(ms * ks, 0.5, &mut rng));
         check_planar(&ctx, &g, (m, false, 0, None), &[&ws[0], &ws[1], &ws[2]], &x);
+    }
+    // Four-way parity across GDP, split-K, odd widths, and BF16.
+    let form = named("mxfp8").unwrap();
+    let (gdp, sk4, odd) = (
+        &[2560u64, 7680, 3840, 1280][..],
+        &[512u64, 384, 256, 512][..],
+        &[272u64, 528, 656, 1040][..],
+    );
+    for (m, ns, k, yb, bf) in cases![
+        (5u64, gdp, 5632u64, false, 0u8); (12, gdp, 5632, true, 1);
+        (7, sk4, 4096, true, 1); (13, sk4, 4096, false, 0);
+        (24, odd, 2560, true, 1); (40, sk4, 4096, false, 0)
+    ] {
+        let g = multi_graph(&mr, k, ns, None, false);
+        let fw: Vec<_> = ns
+            .iter()
+            .map(|&n| floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng))
+            .collect();
+        let wr: Vec<_> = fw.iter().map(|(t, _)| t).collect();
+        let ins = [same(vec![m as usize, k as usize], 0.5, &mut rng)];
+        check_planar(&ctx, &g, (m, yb, bf, Some("fast_mm_multi")), &wr, &ins[0].1);
+        let mut dev = mx_dev(&ctx.1, yb).favoring("fast_mm_multi");
+        if bf > 0 {
+            dev = dev.with_compute(Compute::Bf16);
+        }
+        let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let en = find_multi(&pl).unwrap().kernel.source().entry().to_owned();
+        assert!(en.contains("_m4"), "got {en}");
+        let (cos, _) = parity(&ctx.0, pl, &g, &fw, &ins, yb);
+        assert!(cos >= 0.995, "m4 m={m} k={k} yb={yb}: cos={cos}");
+    }
+    if ctx.1.mxfp8_tile().is_some() {
+        let (mx_ns, mx_eq) = (&[256u64, 512, 640, 1024][..], &[512u64; 4][..]);
+        for (m, k, ns, rule) in cases![
+            (16u64, 2560u64, mx_ns, "fast_mm_multi_mx8");
+            (32, 2304, mx_eq, "fast_mm_multi_mx8_wide");
+            (40, 2560, mx_eq, "fast_mm_multi_mx8")
+        ] {
+            let g = multi_graph(&mr, k, ns, None, false);
+            let fw: Vec<_> = ns
+                .iter()
+                .map(|&n| floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng))
+                .collect();
+            let dev = mx_dev(&ctx.1, true)
+                .with_compute(Compute::Bf16)
+                .favoring(rule);
+            let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let en = find_multi(&pl).unwrap().kernel.source().entry().to_owned();
+            assert!(en.contains("_m4"), "got {en}");
+            let ins = [same(vec![m as usize, k as usize], 0.5, &mut rng)];
+            let (cos, _) = parity(&ctx.0, pl, &g, &fw, &ins, true);
+            assert!(cos >= 0.995, "mx8 m4 m={m} k={k}: cos={cos}");
+        }
     }
 }

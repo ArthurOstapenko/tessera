@@ -80,6 +80,17 @@ pub fn find_mxfp8_siblings(
     min_n: usize,
     k_align: usize,
 ) -> Option<SiblingGroup> {
+    mxfp8_siblings(tree, at, min_n, k_align, 3)
+}
+
+/// Collects up to `cap` (`0` unbounded) sibling MXFP8 matmuls.
+pub fn mxfp8_siblings(
+    tree: &tessera_lower::Tree,
+    at: tessera_lower::T,
+    min_n: usize,
+    k_align: usize,
+    cap: usize,
+) -> Option<SiblingGroup> {
     let first = check_mm_base_with(tree, at, true, false)?.ok()?;
     let planar = first.form.name() == "mxfp8p";
     if (!planar && !io::mx8_weight(first.form))
@@ -98,7 +109,7 @@ pub fn find_mxfp8_siblings(
         return None;
     }
     let want_c = tree.compute_at(at);
-    let mut group = Vec::with_capacity(3);
+    let mut group = Vec::with_capacity(if cap == 0 { 4 } else { cap });
     group.push((at, first.w, first.n));
     let mut prev = None;
     for &t in tree.users(first.x).iter().rev() {
@@ -124,7 +135,7 @@ pub fn find_mxfp8_siblings(
             && !has_fused_reader(tree, t)
         {
             group.push((t, s.w, s.n));
-            if group.len() == 3 {
+            if cap > 0 && group.len() == cap {
                 break;
             }
         }

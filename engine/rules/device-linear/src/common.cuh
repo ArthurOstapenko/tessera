@@ -709,6 +709,19 @@ static __device__ __forceinline__ fg_mx_pick fg_mx_pick_m3(const u8* w0, const u
     return {(bx < nb0) ? w0 : (bx < nb01 ? w1 : w2), (bx < nb0) ? y0 : (bx < nb01 ? y1 : y2), (bx < nb0) ? n0 : (bx < nb01 ? n1 : n2), ob_base, p, bx - ob_base};
 }
 
+template <u32 SH, bool SPLIT>
+static __device__ __forceinline__ fg_mx_pick fg_mx_pick_m4(
+    const u8* w0, const u8* w1, const u8* w2, const u8* w3, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2,
+    mma::y_t* y3, u32 n0, u32 n1, u32 n2, u32 n3) {
+    u32 nb0 = n0 >> SH, nb01 = nb0 + (n1 >> SH), nb012 = nb01 + (n2 >> SH), tot = nb012 + (n3 >> SH);
+    u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
+    u32 ob_base = (bx < nb0) ? 0u : (bx < nb01 ? nb0 : (bx < nb012 ? nb01 : nb012));
+    return {(bx < nb0) ? w0 : (bx < nb01 ? w1 : (bx < nb012 ? w2 : w3)),
+            (bx < nb0) ? y0 : (bx < nb01 ? y1 : (bx < nb012 ? y2 : y3)),
+            (bx < nb0) ? n0 : (bx < nb01 ? n1 : (bx < nb012 ? n2 : n3)),
+            ob_base, p, bx - ob_base};
+}
+
 template <bool EVICT>
 static __device__ __forceinline__ void fg_mx64_load_s512(const u8* w, u32 n0, u32 n, u64 row_bytes, u64 off, u32 tid, u32 warp, u32 lane, u64 pol, uint4 (&cur)[8], uint4& tail) {
     u64 l16 = u64(lane) << 4u;

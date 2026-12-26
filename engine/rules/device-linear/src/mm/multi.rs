@@ -7,13 +7,13 @@ use crate::{io_defs, needs};
 use tessera_device::Backend;
 use tessera_graph::Order;
 use tessera_linear::io::{mx8_code, pick_divisor, x_accepts};
-use tessera_linear::{MatmulBase, find_mxfp8_siblings};
+use tessera_linear::{MatmulBase, mxfp8_siblings};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 
-/// Two or three sibling MXFP8 projections launched on one grid.
+/// Two to four sibling MXFP8 projections launched on one grid.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_mm_mxfp8_multi",
@@ -51,7 +51,7 @@ use tessera_lower::{
 struct FastMmMulti {
     count: u8,
     m: usize,
-    ns: [usize; 3],
+    ns: [usize; 4],
     k: usize,
     ks: usize,
     tier: u8,
@@ -92,17 +92,18 @@ macro_rules! multi_entries {
     ($pfx:literal; $($tile:literal),+) => {[$([
         [concat!($pfx, $tile, "_m2"), concat!($pfx, $tile, "_m2_sk")],
         [concat!($pfx, $tile, "_m3"), concat!($pfx, $tile, "_m3_sk")],
+        [concat!($pfx, $tile, "_m4"), concat!($pfx, $tile, "_m4_sk")],
     ]),+]};
 }
 
-/// Entries by tile, then 2 or 3 outputs, then split.
-const MULTI_ENTRIES: [[[&str; 2]; 2]; 9] = multi_entries!(
+/// Entries by tile, then 2 to 4 outputs, then split.
+const MULTI_ENTRIES: [[[&str; 2]; 3]; 9] = multi_entries!(
     "tessera_mm_mxfp8_r";
     "8", "16", "32", "64", "64_dbuf", "64_mx8", "64_mx8_k256", "32_mx8", "32_mx8_k256"
 );
 
 /// Planar entries for non-mx8 tiles.
-const MULTI_PLANAR: [[[&str; 2]; 2]; 5] =
+const MULTI_PLANAR: [[[&str; 2]; 3]; 5] =
     multi_entries!("tessera_mm_mxfp8p_r"; "8", "16", "32", "64", "64_dbuf");
 
 fn multi_needs(k: &FastMmMulti) -> Needs {
@@ -273,19 +274,27 @@ fn multi_launches(k: &FastMmMulti, step: &Step) -> Vec<Launch> {
 type MultiGroup = (MatmulBase, Vec<(T, T, usize)>, usize, bool);
 
 fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<MultiGroup> {
-    let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, k_align)?;
+    let (first, mut group, y_bf16) = mxfp8_siblings(tree, at, 16, k_align, 0)?;
     if first.m < min_m || first.m > 64 {
         return None;
     }
+    let cap = super::tune::Mxfp8Tune::at(&tree.knobs, crate::plan_target(tree, first.m))
+        .max_multi()
+        .min(4);
+    let split_32 = cap == 4
+        && group.len() >= 5
+        && group.len() % 4 == 1
+        && group[3..].iter().map(|&(_, _, n)| n / 16).sum::<usize>() >= 96;
+    group.truncate(if split_32 { 3 } else { cap });
     let total_nb: usize = group.iter().map(|&(_, _, n)| n / 16).sum();
-    if total_nb < 96 {
+    if group.len() < 2 || total_nb < 96 {
         return None;
     }
     Some((first, group, total_nb, y_bf16))
 }
 
-fn pack_group(x: Read, group: &[(T, T, usize)]) -> ([usize; 3], Vec<Read>) {
-    let mut ns = [0; 3];
+fn pack_group(x: Read, group: &[(T, T, usize)]) -> ([usize; 4], Vec<Read>) {
+    let mut ns = [0; 4];
     let mut reads = Vec::with_capacity(1 + group.len());
     reads.push(x);
     for (i, &(_, w, n)) in group.iter().enumerate() {
@@ -297,7 +306,7 @@ fn pack_group(x: Read, group: &[(T, T, usize)]) -> ([usize; 3], Vec<Read>) {
 
 fn multi_kernel(
     first: &MatmulBase,
-    ns: [usize; 3],
+    ns: [usize; 4],
     count: usize,
     ks: usize,
     y_bf16: bool,

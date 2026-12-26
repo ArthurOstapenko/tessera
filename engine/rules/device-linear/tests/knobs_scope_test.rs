@@ -122,6 +122,14 @@ fn mm_multi_mx8_scope() {
     let (r6, r8, r16, cs) = ([(Rows, 6)], [(Rows, 8)], [(Rows, 16)], ["sm_120", "sm_121"]);
     let sp = "fast_mm_mxfp8:min_blocks=2,rows=6..6,chip=sm_120";
     wm.check(&r6, &r8, cs, sp, "#define MM_MX_R8_SK_BLK 2");
+    let mg4 = multi_graph(&[Dim::bounded(Rows, 64)], 2304, &[512; 4], None, false);
+    Case(&mg4, "mxfp8", "fast_mm_multi", "fast_mm_mxfp8_multi").check(
+        &r6,
+        &r8,
+        cs,
+        "fast_mm_mxfp8:max_multi=3,rows=6..6,chip=sm_120",
+        "",
+    );
     let w8a16 = |chip, sp, c| wm.info_c(&r8, chip, sp, c).2.contains("MM_MX_W8A16");
     assert!(w8a16("sm_121", "", Compute::Bf16) && !w8a16("sm_120", "", Compute::Bf16));
     let sp = "fast_mm_mxfp8:w8a16_rows=16,rows=8..8,chip=sm_120";
