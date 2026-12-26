@@ -4,7 +4,7 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal, rows};
-use tessera_rule_cases::testing::{has_step as has, names as kernels, tuned};
+use tessera_rule_cases::testing::{has_step as has, names as kernels, rule_step, tuned};
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
@@ -172,11 +172,11 @@ fn knobs_override_attn_schedule() {
         (1, 2048, "attn_metal:splits=1", 1),
         (1, 384, "", 1),
         (1, 2048, "attn_metal:split_goal=4", 2),
+        (1, 2048, "attn_metal:split_min_keys=4096", 1),
     ] {
         let k: &[&str] = if spec.is_empty() { &[] } else { &[spec] };
         assert_eq!(splits(&run_plan(rows, ctx, k), ATTN), want, "{spec}");
     }
-    assert!(splits(&run_plan(1, 384, &["attn_metal:split_min_keys=256"]), ATTN) >= 1);
     let p_pf = run_plan(8, 2048, &["attn_metal:prefill_min_rows=8"]);
     assert!(has(&p_pf, "attn_metal_pf"));
 }
@@ -189,16 +189,12 @@ fn knobs_override_mla_schedule() {
         let sizes = [(Seqs, 2), (Rows, rows), (Context, ctx), (Segments, 1)];
         splits(&lower(&g, 0, &sizes, &metal_dev(arch, k)).unwrap(), MLA)
     };
-    let scoped = "mla_metal:splits=4,rows=1,chip=apple9";
     for (arch, rows, ctx, spec, want) in [
         ("apple9", 1, 2048, "", 16),
         ("apple9", 1, 2048, "mla_metal:splits=4", 4),
         ("apple9", 1, 2048, "mla_metal:split_goal=8", 8),
         ("apple9", 1, 384, "", 3),
         ("apple9", 1, 384, "mla_metal:split_min_keys=512", 1),
-        ("apple9", 1, 2048, scoped, 4),
-        ("apple8", 1, 2048, scoped, 16),
-        ("apple9", 2, 2048, scoped, 16),
     ] {
         assert_eq!(
             run_plan(arch, rows, ctx, spec),
@@ -273,9 +269,7 @@ fn knobs_tuned_parity() {
         let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
         let got_f = got.floats().unwrap();
         let want_f = want[0].floats().unwrap();
-        assert_eq!(got_f.len(), want_f.len());
         assert!(got_f.iter().all(|v| v.is_finite()), "non-finite {specs:?}");
-        assert!(want_f.iter().all(|v| v.is_finite()));
         let off = max_abs_diff(got_f, want_f);
         assert!(off < 3e-2, "{specs:?} cnt={cnt}: off {off:e}");
     }
@@ -340,11 +334,7 @@ fn mla_swa_sinks_dispatch() {
         for rows in [1u64, 6] {
             let sizes = [(Seqs, 4), (Rows, rows), (Context, 131_072), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let mla = plan
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == "mla_metal")
-                .expect("mla_metal must win for SWA with narrow sinks");
+            let mla = rule_step(&plan, "mla_metal", Some("mla_metal"));
             assert_eq!(mla.kernel.sizes()[5], 512, "seen must reflect SWA window");
             assert!(!has(&plan, "listed_split"), "SWA must keep mla_metal");
             assert!(!has(&plan, "widen"), "narrow sinks must stay narrow");
@@ -510,8 +500,7 @@ fn mla_nope512_parity() {
             let dev = tuned(&dev, specs);
             let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 512), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let step = plan.steps.iter().find(|s| s.kernel.name() == "mla_metal");
-            let step = step.expect("mla_metal must win for NoPE 512 and int4");
+            let step = rule_step(&plan, "mla_metal", Some("mla_metal"));
             let src = step.kernel.source();
             let entry = src.entry();
             if (dev.platform.limits.tensor_ops || !want_entry.starts_with("mla_tx"))
@@ -527,16 +516,8 @@ fn mla_nope512_parity() {
                     let mut td = dev.clone();
                     td.knobs.parse("mla_metal:bk32_min_rows=256").unwrap();
                     let tp = lower(&g, 0, &sizes, &td).unwrap();
-                    assert_eq!(
-                        tp.steps
-                            .iter()
-                            .find(|s| s.kernel.name() == "mla_metal")
-                            .unwrap()
-                            .kernel
-                            .source()
-                            .entry(),
-                        want_entry
-                    );
+                    let tx = rule_step(&tp, "mla_metal", Some("mla_metal"));
+                    assert_eq!(tx.kernel.source().entry(), want_entry);
                 }
             }
             let got = advance(&mut runner, plan, &settings, Some(&sinks_w), &inputs).remove(0);

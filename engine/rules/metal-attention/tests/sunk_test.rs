@@ -4,7 +4,7 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 use tessera_rule_cases::testing::metal::{advance, metal_bf16, rows, sink_logits};
-use tessera_rule_cases::testing::{m4_pro, names as kernels};
+use tessera_rule_cases::testing::{m4_pro, names as kernels, rule_step};
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};
@@ -310,13 +310,7 @@ fn sunk_metal_is_picked() {
     for (c, kept) in [(CASES[2], "ring"), (CASES[5], "dense")] {
         let g = graph(c);
         let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &apple).unwrap();
-        assert!(kernels(&plan).contains(&METAL), "{kept}: {c:?}");
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == METAL)
-            .unwrap();
-        assert_eq!(step.rule, METAL);
+        let step = rule_step(&plan, METAL, Some(METAL));
         let Source::Fixed { entry, .. } = step.kernel.source() else {
             panic!("a fixed kernel");
         };
@@ -595,35 +589,21 @@ fn barred_key_drops() {
     }
 }
 
-/// The largest query component times zero keys stays zero.
+/// A huge query or key beside zeros stays finite.
 #[test]
-fn huge_query_stays_finite() {
+fn huge_input_stays_finite() {
     let n = 64usize;
-    for width in [64usize, 128] {
-        let c = case(Mask::Causal, [2, 1, width, 1, 0]);
-        let mut inputs = flat(c, n, 1.0, -30.0, 0.0);
-        let mut q = vec![0.0f32; n * 2 * width];
-        q[5 * 2 * width] = f32::MAX;
-        inputs[0] = Tensor::f32(vec![n, 2, width], q);
-        let expected = vec![1.0f32; n * 2 * width];
-        near(c, n, &inputs, &expected, &format!("w={width}"));
-    }
-}
-
-/// Finite keys overflowing bf16 must clamp instead of becoming Inf.
-#[test]
-fn huge_key_stays_finite() {
-    let n = 64usize;
-    for width in [64usize, 128] {
-        let c = case(Mask::Causal, [2, 1, width, 1, 0]);
-        let mut inputs = flat(c, n, 1.0, -30.0, 0.0);
-        let q = vec![0.0f32; n * 2 * width];
-        let mut k = vec![0.0f32; n * width];
-        k[0] = f32::MAX;
-        inputs[0] = Tensor::f32(vec![n, 2, width], q);
-        inputs[1] = Tensor::f32(vec![n, 1, width], k);
-        let expected = vec![1.0f32; n * 2 * width];
-        near(c, n, &inputs, &expected, &format!("key w={width}"));
+    for (port, heads, at) in [(0usize, 2usize, 5usize), (1, 1, 0)] {
+        for width in [64usize, 128] {
+            let c = case(Mask::Causal, [2, 1, width, 1, 0]);
+            let mut inputs = flat(c, n, 1.0, -30.0, 0.0);
+            inputs[0] = Tensor::f32(vec![n, 2, width], vec![0.0; n * 2 * width]);
+            let mut x = vec![0.0f32; n * heads * width];
+            x[at * heads * width] = f32::MAX;
+            inputs[port] = Tensor::f32(vec![n, heads, width], x);
+            let expected = vec![1.0f32; n * 2 * width];
+            near(c, n, &inputs, &expected, &format!("port={port} w={width}"));
+        }
     }
 }
 

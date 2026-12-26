@@ -4,7 +4,7 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 use tessera_rule_cases::testing::metal::{advance, metal, rows};
-use tessera_rule_cases::testing::{has_step as has, m4_pro};
+use tessera_rule_cases::testing::{has_step as has, m4_pro, rule_step};
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};
@@ -205,14 +205,8 @@ fn listed_plan_rows_scope() {
 }
 
 fn listed_entry(plan: &tessera_lower::Plan) -> String {
-    plan.steps
-        .iter()
-        .find(|s| s.kernel.name() == "listed_metal")
-        .expect("listed_metal selected")
-        .kernel
-        .source()
-        .entry()
-        .to_owned()
+    let step = rule_step(plan, "listed_metal", Some("listed_metal"));
+    step.kernel.source().entry().to_owned()
 }
 
 fn plan_dev(plat: tessera_lower::Platform, pins: Pins) -> Device {

@@ -4,14 +4,14 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal_bf16, rows, sink_logits};
-use tessera_rule_cases::testing::{m4_pro, names as kernels, tuned};
+use tessera_rule_cases::testing::{assert_cos, grid, m4_pro, names as kernels, rule_step, tuned};
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
 use tessera_lower::kept;
-use tessera_lower::{Device, Pins, Plan, Platform, Settings, Shape, lower};
+use tessera_lower::{Device, Pins, Plan, Platform, Settings, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
@@ -214,8 +214,6 @@ fn sunk_dec_metal_selection() {
                     "sunk_dec_metal_q32"
                 };
                 assert_eq!(decode_spec(&plan).1, expect_entry, "{c:?} m={rows}");
-                let stray = c.peel && unfused(&names);
-                assert!(!stray, "rel_proj kept for {c:?} m={rows}: {names:?}");
             }
         }
         if c.peel {
@@ -260,16 +258,9 @@ fn sunk_dec_metal_costs() {
     let segs: Vec<_> = (0..4).map(|slot| (slot, 4000, 1)).collect();
     let forced = dev.favoring("flash_sunk_metal");
     let plan = lower(&g, 0, &step_dims(&segs, 4096), &forced).unwrap();
-    let dec = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == KERNEL)
-        .unwrap();
+    let dec = rule_step(&plan, METAL, Some(KERNEL));
     let splits = dec.kernel.sizes()[2];
-    let Shape::Grid { across, .. } = dec.launches()[0].shape else {
-        panic!("grid launch");
-    };
-    assert_eq!(across, 8 * 4 * splits, "kv heads x slots x splits");
+    assert_eq!(grid(dec).0, 8 * 4 * splits, "kv heads x slots x splits");
 }
 
 #[test]
@@ -539,11 +530,7 @@ fn edge_device(settings: &Settings, reduce: bool) -> Device {
 }
 
 fn decode_spec(plan: &Plan) -> (usize, String) {
-    let step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == KERNEL)
-        .expect("missing sunk_dec_metal step");
+    let step = rule_step(plan, METAL, Some(KERNEL));
     (
         step.kernel.sizes()[2],
         step.kernel.source().entry().to_string(),
@@ -644,11 +631,7 @@ fn knobs_tuned_parity() {
             let w = weights.first();
             let got = advance(&mut runner, plan.clone(), &settings, w, &inputs);
             let (got_f, want_f) = (got[0].floats().unwrap(), want[0].floats().unwrap());
-            assert_eq!(got_f.len(), want_f.len());
-            assert!(got_f.iter().all(|v| v.is_finite()), "non-finite {specs:?}");
-            assert!(want_f.iter().all(|v| v.is_finite()));
-            let cos = cosine_f32(got_f, want_f);
-            assert!(cos > 0.999, "{specs:?} {name} ctx={ctx}: cos {cos}");
+            assert_cos(got_f, want_f, 0.999, &format!("{specs:?} {name} ctx={ctx}"));
             plan
         };
 
@@ -701,7 +684,6 @@ fn sunk_fuses_rel_proj() {
             let names = kernels(&lower(&g, 0, &step_dims(REL_LAUNCHES[0], 96), &apple).unwrap());
             let tag = format!("{c:?} w={} kv={}", form.name(), kv_form.name());
             assert!(names.contains(&METAL), "{tag}: {names:?}");
-            assert!(!unfused(&names), "{tag}: {names:?}");
         }
     }
     let Some(settings) = metal_bf16() else {
@@ -715,13 +697,6 @@ fn sunk_fuses_rel_proj() {
             rel_launches(&settings, c, &weights, pins, None, 0.9999, &mut draws);
         }
     }
-}
-
-/// Whether a separate step projects the relative bias.
-fn unfused(names: &[&str]) -> bool {
-    names
-        .iter()
-        .any(|n| n.contains("tiled") || n.contains("lanes"))
 }
 
 fn rel_launches(

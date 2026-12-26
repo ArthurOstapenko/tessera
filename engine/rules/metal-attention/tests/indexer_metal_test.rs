@@ -3,8 +3,8 @@
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
-use tessera_rule_cases::testing::has_step as has;
 use tessera_rule_cases::testing::metal::{advance, apple, metal, rows};
+use tessera_rule_cases::testing::{grid, has_step as has, rule_step, tuned};
 
 use std::collections::BTreeSet;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};
@@ -12,7 +12,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Device, Knobs, Pins, Shape, View, lower};
+use tessera_lower::{Device, Pins, View, lower};
 use tessera_run::open;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
@@ -239,29 +239,16 @@ fn indexer_metal_whole_matches() {
 }
 
 fn metal_dev(arch: &str, specs: &[&str]) -> Device {
-    let mut knobs = Knobs::default();
-    for spec in specs {
-        knobs.parse(spec).unwrap();
-    }
-    let mut dev = Device::guess(&host())
+    let dev = Device::guess(&host())
         .on(apple(arch, &format!("Apple {arch}"), 20, 273e9))
         .favoring("indexer_metal");
-    dev.knobs = knobs;
-    dev
+    tuned(&dev, specs)
 }
 
 fn indexer_across_on(g: &Graph, rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
     let sizes = [(Seqs, 4), (Rows, rows), (Context, ctx)];
     let plan = lower(g, 0, &sizes, &metal_dev(arch, specs)).unwrap();
-    let step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "indexer_metal")
-        .expect("indexer_metal step");
-    let Shape::Grid { across, .. } = step.kernel.launches(step).remove(0).shape else {
-        panic!("expected grid launch");
-    };
-    across
+    grid(rule_step(&plan, "indexer_metal", Some("indexer_metal"))).0
 }
 
 fn indexer_across(rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
@@ -283,11 +270,7 @@ fn small_heads_dispatch() {
         ] {
             let sizes = [(Seqs, 4), (Rows, rows), (Context, ctx)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let step = plan
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == "indexer_metal")
-                .expect("indexer_metal chosen without favoring");
+            let step = rule_step(&plan, "indexer_metal", Some("indexer_metal"));
             assert_eq!(step.kernel.source().entry(), want_entry);
             assert!(!has(&plan, "kept_gather"));
             let fb = lower(&g, 0, &sizes, &dev.clone().without("indexer_metal")).unwrap();
@@ -611,10 +594,7 @@ fn tx_dispatch_on_metal4() {
     let sizes = [(Seqs, 4), (Rows, 512), (Context, 131_072)];
     let entry = |dev: &Device, gr: &Graph, sz: &[(tessera_graph::DimName, u64)], k: &str| {
         let p = lower(gr, 0, sz, dev).unwrap();
-        p.steps
-            .iter()
-            .find(|s| s.kernel.name() == k)
-            .unwrap()
+        rule_step(&p, k, Some(k))
             .kernel
             .source()
             .entry()
@@ -704,11 +684,7 @@ fn indexer_metal_tx_parity() {
                 &dev,
             )
             .unwrap();
-            let st = plan
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == "indexer_metal")
-                .unwrap();
+            let st = rule_step(&plan, "indexer_metal", Some("indexer_metal"));
             if dev.platform.limits.tensor_ops {
                 assert!(st.kernel.source().entry().starts_with("idx_tx"));
             }
