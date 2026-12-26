@@ -32,7 +32,7 @@ pub fn config(target: &Config, indexed: bool) -> Config {
 
 /// 1-based tap index capturing the post-final-norm hidden state.
 pub fn tap_layer(target: &Config) -> u64 {
-    target.stack.layers + 1
+    target.executed_layers() + 1
 }
 
 /// Weights for one MLA MTP draft layer.

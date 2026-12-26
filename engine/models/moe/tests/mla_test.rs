@@ -446,7 +446,8 @@ fn glm54_loop_parity() {
 
     let mut full = Config::glm54(4, 512);
     assert_eq!(full.executed_layers(), 106);
-    full.stack.taps = vec![6, 62, 82, 94, 106];
+    assert_eq!(tessera_models_moe::mtp::tap_layer(&full), 107);
+    full.stack.taps = vec![6, 62, 82, 94, 106, 107];
     let g = stepper::<Moe>(&full);
     verify(&g).expect("glm54 tapped stepper verifies");
     let parts = Parts::even(4);
