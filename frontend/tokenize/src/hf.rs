@@ -27,7 +27,14 @@ pub struct Hf(
 
 impl Hf {
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let tok = tokenizers::Tokenizer::from_file(path)?;
+        Self::wrap(tokenizers::Tokenizer::from_file(path)?)
+    }
+
+    /// `tok` without the truncation and padding a file may store.
+    fn wrap(mut tok: tokenizers::Tokenizer) -> Result<Self, Error> {
+        // transformers sets both per call and ignores the stored values.
+        tok.with_truncation(None)?;
+        tok.with_padding(None);
         let cache = PrefixCache::new(&tok);
         Ok(Self(tok, None, cache))
     }
@@ -136,9 +143,7 @@ impl Hf {
 
     /// A `tokenizer.json` held in memory.
     pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
-        let tok = tokenizers::Tokenizer::from_bytes(bytes)?;
-        let cache = PrefixCache::new(&tok);
-        Ok(Self(tok, None, cache))
+        Self::wrap(tokenizers::Tokenizer::from_bytes(bytes)?)
     }
 
     /// Ids of `text`: added tokens match, none are added.
