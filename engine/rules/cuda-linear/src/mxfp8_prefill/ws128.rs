@@ -87,8 +87,34 @@ pub(crate) fn multi_entry(count: u8, ks: usize) -> &'static str {
     }
 }
 
-pub(crate) fn ws128_source(entry: &'static str, y_bf16: bool, o_bf16: bool) -> Source {
-    mxfp8_ws128_source_with(entry, io_defs(std::iter::empty(), false, y_bf16, o_bf16))
+pub(super) fn ws_smem(stages: usize, plain_bf16: bool) -> usize {
+    let rings = match stages {
+        3 => 89_216,
+        4 => 90_240,
+        _ => return SMEM_WS128,
+    };
+    rings + if plain_bf16 { 4096 } else { 9216 }
+}
+
+pub(super) fn group_width(swiz: usize) -> usize {
+    if swiz == 0 { 1024 } else { swiz * 128 }
+}
+
+pub(super) fn ws128_source(
+    entry: &'static str,
+    y_bf16: bool,
+    o_bf16: bool,
+    stages: usize,
+    swiz: usize,
+) -> Source {
+    let defs = [
+        (stages > 2).then_some(("WS128_W_STAGES", stages)),
+        (swiz > 0).then_some(("WS128_SWIZ", swiz)),
+    ];
+    mxfp8_ws128_source_with(
+        entry,
+        io_defs(defs.into_iter().flatten(), false, y_bf16, o_bf16),
+    )
 }
 
 /// Warp-specialized 2D TMA planar MXFP8 prefill matmul (`128x128x128`).
@@ -105,17 +131,17 @@ pub(crate) fn ws128_source(entry: &'static str, y_bf16: bool, o_bf16: bool) -> S
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         mxfp8_tile: true,
-        dynamic_shared: SMEM_WS128,
+        dynamic_shared: self.smem(),
         ..needs(Backend::Cuda, 0, THREADS_WS128)
     },
     order = Order::PerConfig,
-    source = ws128_source(single_entry(self.ks, self.mode == 0), self.y_bf16, self.o_bf16),
+    source = ws128_source(single_entry(self.ks, self.mode == 0), self.y_bf16, self.o_bf16, self.ws_w_stages, self.ws_swiz),
     launches = mm_prefill_launches(step, self.grid(), self.m, self.n, self.k, self.ks, self.mode),
     shape = self.grid(),
     load = ws_load,
     load_key = load_key((
         "ws128", self.units, self.m, self.n, self.k, self.ks, self.mode,
-        [self.y_bf16, self.o_bf16], self.form.name(),
+        [self.y_bf16, self.o_bf16], self.form.name(), self.ws_w_stages, self.ws_swiz,
     )),
     row_plan = Some(RowPlan {
         rows: self.m,
@@ -142,10 +168,19 @@ pub(super) struct CudaMxfp8Ws128 {
     form: &'static dyn Stored,
     units: usize,
     ws_min_rows: usize,
+    ws_w_stages: usize,
+    ws_swiz: usize,
     mm_blk: Option<u32>,
 }
 
 impl CudaMxfp8Ws128 {
+    fn smem(self) -> usize {
+        ws_smem(
+            self.ws_w_stages,
+            self.y_bf16 && self.ks == 1 && self.mode == 0,
+        )
+    }
+
     fn grid(self) -> Shape {
         ws128_grid(
             self.n.div_ceil(128) * self.m.div_ceil(128) * self.ks,
@@ -198,8 +233,9 @@ fn ws_load(k: &CudaMxfp8Ws128, _: usize) -> Option<Load> {
         (4 * pre_len(k.m, k.k)) as f64,
     ];
     if k.ks == 1 && m_tiles > 1 {
-        let w_grp = k.form.bytes(k.n.min(1024) * k.k) as f64;
-        reads.resize(reads.len() + k.n.div_ceil(1024) * (m_tiles / 2), w_grp);
+        let width = group_width(k.ws_swiz);
+        let w_grp = k.form.bytes(k.n.min(width) * k.k) as f64;
+        reads.resize(reads.len() + k.n.div_ceil(width) * (m_tiles / 2), w_grp);
     }
     if k.ks == 1 {
         push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
@@ -211,7 +247,7 @@ fn ws_load(k: &CudaMxfp8Ws128, _: usize) -> Option<Load> {
         10_240.0 / (THREADS_WS128 as f64 * 16.0),
     );
     let mut load = prefill_base_load(groups, THREADS_WS128, reads, stats);
-    load.group_bytes = SMEM_WS128 as f64;
+    load.group_bytes = k.smem() as f64;
     load.trip.fp8_flops = (2 * 128 * 128 * 128 / THREADS_WS128) as f64;
     Some(load)
 }
@@ -241,6 +277,8 @@ pub(super) fn mm_draft(
             form: s.b.form,
             units: s.units,
             ws_min_rows: s.ws_min_rows,
+            ws_w_stages: s.ws_w_stages,
+            ws_swiz: s.ws_swiz,
             mm_blk: s.mm_blk,
         };
         return Draft::new(k, reads, len);

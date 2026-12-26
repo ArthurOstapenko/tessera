@@ -7,6 +7,7 @@ mod flash512;
 mod gqa512;
 mod mxfp8_gemv;
 mod mxint8_soa;
+mod nvfp4;
 mod share;
 mod shared_relu2;
 
@@ -14,7 +15,7 @@ use tessera_cuda_attention::{
     MLA_COMMON_CUH, io_forms, io_match, page_shift, parse_span, plain_io,
 };
 
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
+use tessera_device::{Backend, cuda_rule, io_defs, module_text as kernel_text, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;

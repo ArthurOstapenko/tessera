@@ -17,11 +17,9 @@ fn mxfp8_k32_rejects_wrap() {
     assert!(check_bounds(1, 0x4000_0000, 32, 4).is_none());
     assert!(check_bounds(1, 2560, 320, 4).is_some());
     assert!(check_bounds(2048, 2560, 320, 1).is_some());
-    assert!(crate::mxfp8_k32::check_grid(tessera_lower::Shape::grid((1, 65535), 256)).is_some());
-    assert!(crate::mxfp8_k32::check_grid(tessera_lower::Shape::grid((1, 65536), 256)).is_none());
-    assert!(
-        crate::mxfp8_k32::check_grid(tessera_lower::Shape::grid((65538, 65535), 256)).is_none()
-    );
+    assert!(crate::check_grid(tessera_lower::Shape::grid((1, 65535), 256)).is_some());
+    assert!(crate::check_grid(tessera_lower::Shape::grid((1, 65536), 256)).is_none());
+    assert!(crate::check_grid(tessera_lower::Shape::grid((65538, 65535), 256)).is_none());
 }
 
 #[test]

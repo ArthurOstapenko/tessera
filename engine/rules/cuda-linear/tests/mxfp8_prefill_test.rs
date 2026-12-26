@@ -1,7 +1,8 @@
 //! Lowering, guard and fold parity tests for prefill matmul rules.
-
 mod common;
-
+mod mxfp8_prefill_test {
+    mod ws128_test;
+}
 use common::*;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
@@ -16,7 +17,6 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Role, Vector};
-
 const K128: &str = "cuda_mm_mxfp8_128";
 const K256: &str = "cuda_mm_mxfp8_256x128";
 const KPREP: &str = "cuda_mm_mxfp8_prep";

@@ -35,7 +35,7 @@ pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
     shape = self.grid_shape(),
     load = multi_load,
     load_key = load_key((
-        self.count, self.ws, self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
+        self.count, (self.ws, self.ws_w_stages, self.ws_swiz), self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
         self.form.name(), self.min_blocks,
     )),
     unproven,
@@ -43,6 +43,8 @@ pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
 struct CudaMxfp8Multi {
     count: u8,
     ws: bool,
+    ws_w_stages: usize,
+    ws_swiz: usize,
     units: usize,
     m: usize,
     ns: [usize; 3],
@@ -81,7 +83,7 @@ impl CudaMxfp8Multi {
         if self.ws {
             return Needs {
                 mxfp8_tile: true,
-                dynamic_shared: ws128::SMEM_WS128,
+                dynamic_shared: ws128::ws_smem(self.ws_w_stages, self.y_bf16 && self.ks == 1),
                 ..needs(Backend::Cuda, 0, ws128::THREADS_WS128)
             };
         }
@@ -101,6 +103,8 @@ impl CudaMxfp8Multi {
                 ws128::multi_entry(self.count, self.ks),
                 self.y_bf16,
                 false,
+                self.ws_w_stages,
+                self.ws_swiz,
             );
         }
         mm128_source(
@@ -159,10 +163,11 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
     reads.push((4 * x_words) as f64);
     reads.extend(k.ns[..c].iter().map(|&n| k.form.bytes(n * k.k) as f64));
     if k.ks == 1 && m_tiles > 1 {
+        let width = ws128::group_width(k.ws_swiz);
         for &n in &k.ns[..c] {
             reads.resize(
-                reads.len() + n.div_ceil(1024) * (m_tiles / 2),
-                k.form.bytes(n.min(1024) * k.k) as f64,
+                reads.len() + n.div_ceil(width) * (m_tiles / 2),
+                k.form.bytes(n.min(width) * k.k) as f64,
             );
         }
     }
@@ -171,7 +176,7 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
             ws128::THREADS_WS128,
             128usize,
             (k.k / 128) as f64 / k.ks as f64,
-            ws128::SMEM_WS128,
+            ws128::ws_smem(k.ws_w_stages, k.y_bf16 && k.ks == 1),
         )
     } else {
         (
@@ -380,6 +385,8 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mm = CudaMxfp8Multi {
         count: count as u8,
         ws,
+        ws_w_stages: if ws { tune.ws_w_stages } else { 0 },
+        ws_swiz: if ws { tune.ws_swiz } else { 0 },
         units: tree.units,
         m,
         ns,

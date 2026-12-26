@@ -6,16 +6,14 @@ mod mxfp8_decode;
 mod mxfp8_k32;
 mod mxfp8_narrow;
 pub mod mxfp8_prefill;
-mod nvfp4;
 mod q8_narrow;
 
 pub use mxfp8_decode::{dec_mid_bf16, decode_launches};
 pub(crate) use tessera_device::{
-    MatmulSite, flag, form_bf16 as plain_bf16, match_matmul, match_matmul_with,
-    module_text as kernel_text,
+    MatmulSite, flag, form_bf16 as plain_bf16, match_matmul_with, module_text as kernel_text,
 };
 use tessera_graph::{Act, Op, Stage};
-use tessera_lower::{T, Term, Tree};
+use tessera_lower::{Shape, T, Term, Tree};
 
 tessera_kernel_registry::kernel_header!("cuda-linear", "mxfp8_k32_tc.cuh");
 tessera_kernel_registry::kernel_header!("cuda-linear", "linear_util.cuh");
@@ -27,6 +25,17 @@ pub(crate) const PREFILL_UTIL: &[(&str, &str)] = &[
     LINEAR_UTIL[0],
     ("prefill_util.cuh", include_str!("prefill_util.cuh")),
 ];
+
+/// Checks the CUDA grid dimensions and the flattened block count.
+pub fn check_grid(grid: Shape) -> Option<()> {
+    let Shape::Grid { across, down, .. } = grid else {
+        return None;
+    };
+    i32::try_from(across).ok()?;
+    u16::try_from(down).ok()?;
+    u32::try_from(across.checked_mul(down)?).ok()?;
+    Some(())
+}
 
 /// Matches `ReLU^2` or `ReLU(cap * tanh(x / cap))^2` over an unshared matmul.
 pub fn match_clamped_relu2(tree: &Tree, at: T) -> Option<(T, bool, u32)> {

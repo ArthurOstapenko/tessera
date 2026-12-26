@@ -12,6 +12,9 @@ using namespace tessera;
 #define WS128_THREADS 288
 #define WS128_MIN_BLK 1
 #define WS128_STAGES 2u
+#ifndef WS128_W_STAGES
+#define WS128_W_STAGES 2
+#endif
 
 struct alignas(64) WsTmaDesc {
     unsigned long long opaque[16];
@@ -63,6 +66,40 @@ TESSERA_FN void ws_tma_2d(void* smem, const WsTmaDesc* desc, u32 c0, u32 c1, u64
         :: "r"(ws_smem(smem)), "l"(desc), "r"(c0), "r"(c1), "r"(ws_smem(bar)) : "memory");
 }
 
+#if WS128_W_STAGES > 2
+constexpr u32 WDepth = WS128_W_STAGES;
+constexpr u32 XHalves = WDepth == 4 ? 2u : 1u;
+
+// Rings span tiles. Full starts at zero, empty at one.
+template <u32 Depth>
+struct WsRing {
+    u32 slot = 0u, phase = 0u;
+    TESSERA_FN void next() {
+        if (++slot == Depth) {
+            slot = 0u;
+            phase ^= 1u;
+        }
+    }
+};
+
+TESSERA_FN bool ws_ready(u64* bar, u32 phase) {
+    u32 ready;
+    asm volatile("{.reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, 1;"
+                 " selp.u32 %0, 1, 0, p;}\n"
+                 : "=r"(ready) : "r"(ws_smem(bar)), "r"(phase) : "memory");
+    return ready != 0u;
+}
+
+struct alignas(128) WsSmem {
+    u32 sw[WDepth][128][32];
+    u32 sx[2][2 / XHalves][128][16];
+    u32 sxs[WDepth == 4 ? 4 : 2][128];
+    u32 sws[3][512];
+    u64 w_full[WDepth], w_empty[WDepth], x_full[2], x_empty[2], sws_empty[3];
+};
+// Epilogue follows: 4096 bytes for plain BF16, otherwise 9216.
+static_assert(sizeof(WsSmem) == (WDepth == 4 ? 90240u : 89216u), "WsSmem ring size");
+#else
 struct alignas(128) WsSmem {
     u32 sw[WS128_STAGES][128][32];
     u32 sx[WS128_STAGES][2][128][16];
@@ -77,6 +114,7 @@ struct alignas(128) WsSmem {
     } epi;
 };
 static_assert(sizeof(WsSmem) == 80000u, "WsSmem size mismatch");
+#endif
 
 struct WsTile {
     const WsTmaDesc* w_map;
@@ -91,9 +129,15 @@ TESSERA_FN void ws_swizzle(u32 nb, u32 mb, u32 lin, bool do_swiz, u32& bx, u32& 
         bx = lin - by * nb;
         return;
     }
+#ifdef WS128_SWIZ
+    constexpr u32 sw = WS128_SWIZ;
+    u32 grp = mb * sw, gid = lin / grp, rem = lin - gid * grp;
+    u32 first_n = gid * sw, width = min(sw, nb - first_n);
+#else
     constexpr u32 sw = 8u;
     u32 grp = mb << 3u, gid = lin / grp, rem = lin - gid * grp;
     u32 first_n = gid << 3u, width = min(sw, nb - first_n);
+#endif
     by = rem / width;
     bx = first_n + (rem - by * width);
 }
@@ -113,7 +157,11 @@ TESSERA_FN WsTile ws_decode_tile(
     u32 sp = SPLIT ? (tile / per_p) : 0u;
     u32 lin = SPLIT ? (tile - sp * per_p) : tile;
     u32 bx = 0u, by = 0u;
+#ifdef WS128_SWIZ
+    ws_swizzle(nb, mb, lin, mb > 1u && nb > WS128_SWIZ, bx, by);
+#else
     ws_swizzle(nb, mb, lin, mb > 1u && nb > ((COUNT == 1u) ? 8u : 16u), bx, by);
+#endif
     u32 pair0 = 0u, pair1 = 0u;
     if constexpr (PROD) {
         pair0 = SPLIT ? ((sp * pairs) / ks) : 0u;
@@ -139,7 +187,11 @@ TESSERA_FN void ws_mma_k32(
     u32 sw_k = sw_base ^ (u32(KS) << 5u);
     prefill_ldm4_off(fa0, sw_k);
     prefill_ldm4_off(fa1, sw_k + 2048u);
+#if WS128_W_STAGES == 4
+    u32 sx_k = sx_base ^ ((u32(KS) & 1u) << 5u);
+#else
     u32 sx_k = (sx_base + ((u32(KS) & 2u) << 12u)) ^ ((u32(KS) & 1u) << 5u);
+#endif
     u32 fb[4];
 #pragma unroll
     for (u32 q = 0u; q < 4u; q++) {
@@ -153,20 +205,41 @@ TESSERA_FN void ws_mma_k32(
 }
 
 TESSERA_FN void ws_compute_k128(
+#if WS128_W_STAGES > 2
+    WsSmem& sm, u32 st, u32 sws_slot, u32 sp_in4, WsRing<2>& x, u32 lane,
+#else
     const WsSmem& sm, u32 st, u32 sws_slot, u32 sp_in4,
+#endif
     u32 sw_off, u32 sx_off, u32 sa_r0, u32 sb_r0, float acc[2][8][4]) {
     u32 sa0 = sm.sws[sws_slot][(sa_r0 << 2u) + sp_in4];
     u32 sa1 = sm.sws[sws_slot][((sa_r0 + 16u) << 2u) + sp_in4];
+#if WS128_W_STAGES > 2
+    ws_mbar_wait(&sm.x_full[x.slot], x.phase);
+    u32 xs = WDepth == 4 ? st : x.slot;
+#else
+    u32 xs = st;
+#endif
     u32 sb[8];
 #pragma unroll
     for (u32 q = 0u; q < 4u; q++) {
-        sb[q << 1u] = sm.sxs[st][sb_r0 + (q << 4u)];
-        sb[(q << 1u) + 1u] = sm.sxs[st][sb_r0 + (q << 4u) + 8u];
+        sb[q << 1u] = sm.sxs[xs][sb_r0 + (q << 4u)];
+        sb[(q << 1u) + 1u] = sm.sxs[xs][sb_r0 + (q << 4u) + 8u];
     }
     u32 sw_base = ws_smem(&sm.sw[st][0][0]) + sw_off;
+#if WS128_W_STAGES > 2
+    u32 sx_base = ws_smem(&sm.sx[x.slot][0][0][0]) + sx_off;
+#else
     u32 sx_base = ws_smem(&sm.sx[st][0][0][0]) + sx_off;
+#endif
     ws_mma_k32<0u>(sw_base, sx_base, sa0, sa1, sb, acc);
     ws_mma_k32<1u>(sw_base, sx_base, sa0, sa1, sb, acc);
+#if WS128_W_STAGES == 4
+    __syncwarp();
+    if (lane == 0u) ws_mbar_arrive(&sm.x_empty[x.slot]);
+    x.next();
+    ws_mbar_wait(&sm.x_full[x.slot], x.phase);
+    sx_base = ws_smem(&sm.sx[x.slot][0][0][0]) + sx_off;
+#endif
     ws_mma_k32<2u>(sw_base, sx_base, sa0, sa1, sb, acc);
     ws_mma_k32<3u>(sw_base, sx_base, sa0, sa1, sb, acc);
 }
@@ -207,7 +280,11 @@ TESSERA_FN void ws_epilogue(
     mma::y_t* out = tile.out;
 #if defined(Y_BF16)
     if constexpr (!EPI && !SPLIT) {
+#if WS128_W_STAGES > 2
+        auto bbuf = reinterpret_cast<u32 (*)[16]>(&sm + 1) + warp * 8u;
+#else
         u32 (*bbuf)[16] = sm.epi.bf16[warp];
+#endif
         u32 odd = g & 1u, sel = odd ? 0x7632u : 0x5410u;
         u32 gh = g >> 1u, lr = (t << 1u) + odd;
         u32 c0 = (t << 2u) + gh;
@@ -240,7 +317,11 @@ TESSERA_FN void ws_epilogue(
         return;
     }
 #endif
+#if WS128_W_STAGES > 2
+    auto fbuf = reinterpret_cast<float (*)[36]>(&sm + 1) + warp * 8u;
+#else
     float (*fbuf)[36] = sm.epi.f32[warp];
+#endif
     u32 sr = lane >> 3u, sc4 = (lane & 7u) << 2u;
     u32 col = n0 + (wn << 5u) + sc4, r_warp = r0 + (wm << 6u), lr = t << 1u;
     float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -310,11 +391,26 @@ TESSERA_FN void ws128_run(
     WsSmem& sm = *reinterpret_cast<WsSmem*>(raw_smem);
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     if (tid == 0u) {
+#if WS128_W_STAGES > 2
+#pragma unroll
+        for (u32 s = 0; s < WDepth; ++s) {
+            ws_mbar_init(&sm.w_full[s], 1u);
+            ws_mbar_init(&sm.w_empty[s], 8u);
+        }
+#pragma unroll
+        for (u32 s = 0; s < 2; ++s) {
+            ws_mbar_init(&sm.x_full[s], 1u);
+            ws_mbar_init(&sm.x_empty[s], 8u);
+        }
+#pragma unroll
+        for (u32 s = 0; s < 3; ++s) ws_mbar_init(&sm.sws_empty[s], 8u);
+#else
 #pragma unroll
         for (u32 s = 0u; s < WS128_STAGES; s++) {
             ws_mbar_init(&sm.full[s], 1u);
             ws_mbar_init(&sm.empty[s], 8u);
         }
+#endif
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     }
     prim::block_sync();
@@ -332,6 +428,57 @@ TESSERA_FN void ws128_run(
         if (lane != 0u) return;
         const u8* xq = reinterpret_cast<const u8*>(xpre);
         const u8* xs = xq + u64((m + 127u) & ~127u) * u64(k);
+#if WS128_W_STAGES > 2
+        WsRing<WDepth> w;
+        WsRing<2> x;
+        WsRing<3> scales;
+        // Independent cursors let W cross tiles before X.
+        auto decode = [&](u32 id) {
+            return ws_decode_tile<COUNT, SPLIT, true>(
+                id, m, n0, n1, n2, pairs, ks, nullptr, nullptr, nullptr,
+                w0m, ws0m, w1m, ws1m, w2m, ws2m);
+        };
+        u32 wi = cta_id, xi = cta_id, half = 0u;
+        WsTile wt = decode(wi), xt = wt;
+        u32 wp = wt.pair0, xp = xt.pair0;
+#pragma unroll 1
+        while (wi < total_tiles || xi < total_tiles) {
+            if (wi < total_tiles && wp == wt.pair1) {
+                wi += cta_stride;
+                if (wi < total_tiles) { wt = decode(wi); wp = wt.pair0; }
+            }
+            bool group = wp == wt.pair0 || (wp & 3u) == 0u;
+            if (wi < total_tiles && wp < wt.pair1 && ws_ready(&sm.w_empty[w.slot], w.phase ^ 1u)
+                && (!group || ws_ready(&sm.sws_empty[scales.slot], scales.phase ^ 1u))) {
+                u64* bar = &sm.w_full[w.slot];
+                ws_mbar_expect_tx(bar, 16384u + (group ? 2048u : 0u) + (WDepth == 4 ? 512u : 0u));
+                ws_tma_2d(sm.sw[w.slot], wt.w_map, wp << 7u, wt.n0, bar);
+                if (group) {
+                    ws_tma_2d(sm.sws[scales.slot], wt.ws_map, (wp & ~3u) << 2u, wt.n0, bar);
+                    scales.next();
+                }
+                if constexpr (WDepth == 4) {
+                    u64 idx = u64(wt.r0 >> 7u) * pairs + wp;
+                    ws_tma_1d(sm.sxs[w.slot], xs + (idx << 9u), 512u, bar);
+                }
+                ++wp;
+                w.next();
+            }
+            if (xi < total_tiles && xp == xt.pair1) {
+                xi += cta_stride;
+                if (xi < total_tiles) { xt = decode(xi); xp = xt.pair0; }
+            }
+            if (xi < total_tiles && xp < xt.pair1 && ws_ready(&sm.x_empty[x.slot], x.phase ^ 1u)) {
+                u64 idx = u64(xt.r0 >> 7u) * pairs + xp;
+                u64* bar = &sm.x_full[x.slot];
+                ws_mbar_expect_tx(bar, WDepth == 4 ? 8192u : 16896u);
+                ws_tma_1d(sm.sx[x.slot], xq + (idx << 14u) + half * 8192u, 16384u / XHalves, bar);
+                if constexpr (WDepth == 3) ws_tma_1d(sm.sxs[x.slot], xs + (idx << 9u), 512u, bar);
+                if (++half == XHalves) { half = 0u; ++xp; }
+                x.next();
+            }
+        }
+#else
         u32 p_state = 2u, p_sws = 1u;
         for (u32 tile_id = cta_id; tile_id < total_tiles; tile_id += cta_stride) {
             WsTile tile = ws_decode_tile<COUNT, SPLIT, true>(
@@ -355,6 +502,7 @@ TESSERA_FN void ws128_run(
                 p_state++;
             }
         }
+#endif
         return;
     }
 
@@ -366,18 +514,41 @@ TESSERA_FN void ws128_run(
                | ((((m_base + lb_row) << 6u) + (lu_swiz16(lb_row, lb_half) << 2u)) << 16u);
     u32 sc_idx = (n_base + g + ((t & 1u) << 3u)) | ((m_base + g) << 8u);
 
+#if WS128_W_STAGES > 2
+    WsRing<WDepth> w;
+    WsRing<2> x;
+    WsRing<3> scales;
+#else
     u32 c_state = 4u;
+#endif
     for (u32 tile_id = cta_id; tile_id < total_tiles; tile_id += cta_stride) {
         u32 pair = 0u, pair1 = pairs;
         if constexpr (SPLIT) {
             u32 sp = tile_id / (nb * mb);
             pair = (sp * pairs) / ks;
             pair1 = ((sp + 1u) * pairs) / ks;
+#if WS128_W_STAGES == 2
             if (pair < pair1 && (pair & 3u) != 0u) c_state ^= 4u;
+#endif
         }
         float acc[2][8][4] = {};
 #pragma unroll 1
         for (; pair < pair1; pair++) {
+#if WS128_W_STAGES > 2
+            ws_mbar_wait(&sm.w_full[w.slot], w.phase);
+            ws_compute_k128(sm, w.slot, scales.slot, pair & 3u, x, lane,
+                sm_off & 0xFFFFu, sm_off >> 16u, sc_idx & 0xFFu, sc_idx >> 8u, acc);
+            __syncwarp();
+            bool last = (pair & 3u) == 3u || pair + 1u == pair1;
+            if (lane == 0u) {
+                ws_mbar_arrive(&sm.x_empty[x.slot]);
+                ws_mbar_arrive(&sm.w_empty[w.slot]);
+                if (last) ws_mbar_arrive(&sm.sws_empty[scales.slot]);
+            }
+            if (last) scales.next();
+            w.next();
+            x.next();
+#else
             if ((pair & 3u) == 0u) c_state ^= 4u;
             u32 c_st = c_state & 1u, c_ph = (c_state >> 1u) & 1u;
             ws_mbar_wait(&sm.full[c_st], c_ph);
@@ -387,6 +558,7 @@ TESSERA_FN void ws128_run(
             __syncwarp();
             if (lane == 0u) ws_mbar_arrive(&sm.empty[c_st]);
             c_state = (c_state & 4u) | ((c_state + 1u) & 3u);
+#endif
         }
         WsTile tile = ws_decode_tile<COUNT, SPLIT, false>(
             tile_id, m, n0, n1, n2, 0u, ks, y0, y1, y2,

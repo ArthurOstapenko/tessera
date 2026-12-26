@@ -1,17 +1,18 @@
 //! Packed NVFP4 group and row tails.
-mod common;
 
-use common::{prefix_def, rand_tensor};
-use tessera_cuda_linear as _;
+use tessera_cuda_gqa256 as _;
 use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_interp::Tensor;
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_rule_cases::testing::cuda::{
     assert_close, cuda_gb10, cuda_settings_strict, gpu_out, opt_bf16_x, ref_out, step_text,
     with_knobs,
 };
+use tessera_rule_cases::testing::linear::{prefix_def, rand_tensor};
 use tessera_rule_cases::testing::picked::act_in;
 use tessera_testkit::{Noise, graphs::linear};
 
@@ -104,8 +105,8 @@ fn exercise(n: usize, k: usize, scale: Option<f32>, first: &str) {
 
 #[test]
 fn grouped_projections() {
-    use common::{pin_projs, proj_graph};
     use tessera_lower::form::F32_FORM;
+    use tessera_rule_cases::testing::linear::{pin_projs, proj_graph};
     let nv = named("nvfp4").unwrap();
     let mut rng = Noise(79);
     let live = live_cuda(true);

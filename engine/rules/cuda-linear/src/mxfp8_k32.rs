@@ -1,6 +1,6 @@
 //! Fused MXFP8 HyperConn up-mix and K%32 linear CUDA rules.
 
-use crate::{flag, match_matmul_with, plain_bf16};
+use crate::{check_grid, flag, match_matmul_with, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{DimName, Order};
 use tessera_linear::io::{mx8_code, mx8_weight, weight_x_accepts, x_accepts};
@@ -293,16 +293,6 @@ fn check_bounds_align(m: usize, out_cols: usize, k: usize, hc: usize, align16: b
 
 pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Option<()> {
     check_bounds_align(m, out_cols, k, hc, true)
-}
-
-pub(crate) fn check_grid(grid: Shape) -> Option<()> {
-    let Shape::Grid { across, down, .. } = grid else {
-        return None;
-    };
-    i32::try_from(across).ok()?;
-    u16::try_from(down).ok()?;
-    u32::try_from(across.checked_mul(down)?).ok()?;
-    Some(())
 }
 
 /// Fused MXFP8 HyperConn up-projection, sigmoid gate, and stream mean.

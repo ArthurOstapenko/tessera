@@ -1,7 +1,7 @@
 //! Dense NVFP4 weights with a shared FP32 scale.
 
-use crate::{flag, match_matmul};
-use tessera_device::{Backend, needs};
+use tessera_cuda_linear::check_grid;
+use tessera_device::{Backend, MatmulSite, flag, match_matmul, needs};
 use tessera_graph::Order;
 use tessera_linear::Projections;
 use tessera_linear::io::{weight_x_accepts, x_accepts};
@@ -10,6 +10,15 @@ use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, T, Tree, load_key,
 };
+
+tessera_lower::rule::register! {
+    [tessera_lower::module::HEADERS]: ByName<tessera_lower::module::Header>,
+    "cuda-gqa256/linear_util.cuh" => tessera_lower::module::Header {
+        krate: tessera_lower::module::home(file!()),
+        file: "linear_util.cuh",
+        raw: tessera_cuda_linear::LINEAR_UTIL[0].1,
+    }
+}
 
 const SK_MAX_SPLITS: usize = 8;
 const SK_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -137,7 +146,7 @@ mod base {
             flags,
             tune,
         };
-        crate::mxfp8_k32::check_grid(kernel.grid())?;
+        check_grid(kernel.grid())?;
         if let Some(scale) = scale {
             let groups = m * k / 16;
             u32::try_from(groups).ok()?;
@@ -163,7 +172,7 @@ fn try_sk(
     k: usize,
     sk: usize,
     flags: u32,
-    site: &crate::MatmulSite,
+    site: &MatmulSite,
     tune: base::Tune,
 ) -> Option<Vec<Draft>> {
     let mn = m.checked_mul(n)?;
@@ -187,8 +196,8 @@ fn try_sk(
         form: site.form,
         tune,
     };
-    crate::mxfp8_k32::check_grid(stage.grid())?;
-    crate::mxfp8_k32::check_grid(red.grid())?;
+    check_grid(stage.grid())?;
+    check_grid(red.grid())?;
     Some(vec![
         Draft::new(stage, [site.x_t, site.w_t], part),
         Draft::new(red, [Read::Draft(0), Read::Node(site.w_t)], mn),
