@@ -13,22 +13,48 @@ fn p2p_ce_flatten() {
         assert!(max_e > 0 && max_e.is_multiple_of(codec.align()));
         assert!(codec.ring_bytes(max_e) <= MAX_BYTES);
     }
-    assert_eq!(WireCodec::from_dtype(DType::Fp8, true), Some(WireCodec::I8));
     assert_eq!(
-        WireCodec::from_dtype(DType::Fp8, false),
+        WireCodec::from_dtype(DType::Fp8, true, 0),
+        Some(WireCodec::I8)
+    );
+    assert_eq!(
+        WireCodec::from_dtype(DType::Fp8, false, 0),
         Some(WireCodec::Fp8)
     );
+    assert_eq!(
+        WireCodec::from_dtype(DType::Fp8, true, 1),
+        Some(WireCodec::Fp4)
+    );
+    assert_eq!(
+        WireCodec::from_dtype(DType::Fp8, false, 2),
+        Some(WireCodec::Rfp4)
+    );
     assert_eq!(WireCodec::I8.ring_bytes(I8_GROUP * 8), 1024 + 16);
+    assert_eq!(WireCodec::Rfp4.ring_bytes(128), 64 + 16);
     assert_eq!(
-        eligible(5, 5 * 512 * 128, 2, DType::Fp8, true, DEFAULT_MIN_BYTES),
+        eligible(
+            5,
+            5 * 512 * 128,
+            2,
+            DType::Fp8,
+            (true, 0),
+            DEFAULT_MIN_BYTES
+        ),
         Some((WireCodec::I8, 512 * 128))
     );
     assert_eq!(
-        eligible(2, 2 * 512 * 128, 2, DType::Fp8, true, DEFAULT_MIN_BYTES),
-        Some((WireCodec::I8, 512 * 128))
+        eligible(
+            2,
+            2 * 512 * 128,
+            2,
+            DType::Fp8,
+            (false, 2),
+            DEFAULT_MIN_BYTES
+        ),
+        Some((WireCodec::Rfp4, 512 * 128))
     );
     assert_eq!(
-        eligible(5, 5 * 128, 2, DType::Fp8, true, DEFAULT_MIN_BYTES),
+        eligible(5, 5 * 128, 2, DType::Fp8, (true, 0), DEFAULT_MIN_BYTES),
         None
     );
     for backend in [Backend::Cuda, Backend::Rocm] {
@@ -46,6 +72,8 @@ fn p2p_ce_flatten() {
             "P2P_CE_KERNELS(F16, f16)",
             "P2P_CE_KERNELS(Fp8, fp8)",
             "P2P_CE_KERNELS(I8, i8)",
+            "P2P_CE_KERNELS(Fp4, fp4)",
+            "P2P_CE_KERNELS(Rfp4, rfp4)",
         ] {
             assert!(flat.text.contains(sym), "missing {sym}");
         }
@@ -81,7 +109,7 @@ fn lossy_rank_parity() {
         buf
     });
     let timeout = (5.0 * ctx.ticks()) as u64;
-    for prefer_i8 in [false, true] {
+    for (prefer_i8, wire_fp4) in [(false, 0u8), (true, 0), (false, 1), (false, 2)] {
         let inbox = [alloc(6144), alloc(6144)];
         let mut table = [0; 8];
         table[..2].copy_from_slice(&[inbox[0].device_ptr(), inbox[1].device_ptr()]);
@@ -105,6 +133,7 @@ fn lossy_rank_parity() {
                     grid: 1,
                     min_bytes: 0,
                     prefer_i8,
+                    wire_fp4,
                     ring_mode: false,
                     shm: true,
                 },
@@ -169,7 +198,10 @@ fn lossy_rank_parity() {
                     }
                 }
             } else {
-                assert_eq!(a, b, "gather={gather}, prefer_i8={prefer_i8}");
+                assert_eq!(
+                    a, b,
+                    "gather={gather}, prefer_i8={prefer_i8}, fp4={wire_fp4}"
+                );
                 if gather {
                     decoded = a;
                 }

@@ -6,7 +6,42 @@ static constexpr u32 TIMEOUT = 1u;
 static constexpr u32 MAX_RANKS = 8u;
 static constexpr u64 WAR_ACK_OFF = 1024ull;
 
-enum class Wire : u32 { F32 = 0u, Bf16 = 1u, F16 = 2u, Fp8 = 3u, I8 = 4u };
+enum class Wire : u32 { F32 = 0u, Bf16 = 1u, F16 = 2u, Fp8 = 3u, I8 = 4u, Fp4 = 5u, Rfp4 = 6u };
+
+template <Wire W>
+static constexpr bool IS_BLK16 = (W == Wire::Fp8 || W == Wire::Fp4 || W == Wire::Rfp4);
+
+template <Wire W>
+TESSERA_FN void store_blk16(
+    u64 buf, u32 m, u32 b, float4& v0, float4& v1, float4& v2, float4& v3, bool decode) {
+    if constexpr (W == Wire::Fp8) {
+        prim::Fp8Blk blk = prim::pack_fp8_blk(v0, v1, v2, v3);
+        reinterpret_cast<uint4*>(buf)[b] = blk.q;
+        reinterpret_cast<u16*>(buf + m)[b] = blk.s;
+        if (decode) prim::unpack_fp8_blk(blk, v0, v1, v2, v3);
+    } else {
+        constexpr bool FWHT = (W == Wire::Rfp4);
+        p2p_fp4::Blk blk = p2p_fp4::pack_blk<FWHT>(v0, v1, v2, v3);
+        reinterpret_cast<uint2*>(buf)[b] = blk.q;
+        reinterpret_cast<u16*>(buf + (m >> 1u))[b] = blk.s;
+        if (decode) p2p_fp4::unpack_blk<FWHT>(blk, v0, v1, v2, v3);
+    }
+}
+
+template <Wire W>
+TESSERA_FN void load_blk16(
+    u64 buf, u32 m, u32 b, float4& v0, float4& v1, float4& v2, float4& v3) {
+    if constexpr (W == Wire::Fp8) {
+        prim::Fp8Blk blk{reinterpret_cast<const uint4*>(buf)[b],
+                         reinterpret_cast<const u16*>(buf + m)[b]};
+        prim::unpack_fp8_blk(blk, v0, v1, v2, v3);
+    } else {
+        constexpr bool FWHT = (W == Wire::Rfp4);
+        p2p_fp4::Blk blk{reinterpret_cast<const uint2*>(buf)[b],
+                         reinterpret_cast<const u16*>(buf + (m >> 1u))[b]};
+        p2p_fp4::unpack_blk<FWHT>(blk, v0, v1, v2, v3);
+    }
+}
 
 TESSERA_FN void spin_flag(const u64* flag, u64 want, u32* fault, u64 timeout) {
     u64 deadline = timeout ? (prim::clock_ticks() + timeout) : 0ull;
@@ -76,7 +111,7 @@ TESSERA_FN void pack_one_body(u64 src, u64 dst_buf, u32 elem_off, u32 m, u32 io_
             u32 idx = (w << 7u) | (lane << 2u);
             store_i8_group(dst_buf, m, w, lane, load_io4(src, elem_off + idx, io_bf16));
         }
-    } else if constexpr (W == Wire::Fp8) {
+    } else if constexpr (IS_BLK16<W>) {
         u32 n_blks = m >> 4u;
         for (u32 b = tid; b < n_blks; b += stride) {
             u32 idx = b << 4u;
@@ -84,9 +119,7 @@ TESSERA_FN void pack_one_body(u64 src, u64 dst_buf, u32 elem_off, u32 m, u32 io_
             float4 v1 = load_io4(src, elem_off + idx + 4u, io_bf16);
             float4 v2 = load_io4(src, elem_off + idx + 8u, io_bf16);
             float4 v3 = load_io4(src, elem_off + idx + 12u, io_bf16);
-            prim::Fp8Blk blk = prim::pack_fp8_blk(v0, v1, v2, v3);
-            reinterpret_cast<uint4*>(dst_buf)[b] = blk.q;
-            reinterpret_cast<u16*>(dst_buf + m)[b] = blk.s;
+            store_blk16<W>(dst_buf, m, b, v0, v1, v2, v3, false);
         }
     } else {
         u32 n4 = m >> 2u;
@@ -113,7 +146,7 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u32 n_peers = MULTI ? nr : 1u;
-    if constexpr (W == Wire::Fp8) {
+    if constexpr (IS_BLK16<W>) {
         u32 n_blks = m >> 4u;
         for (u32 b = tid; b < n_blks; b += stride) {
             u32 idx = b << 4u;
@@ -124,20 +157,15 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
             for (u32 p = 0u; p < n_peers; p++) {
                 if (MULTI && p == me) continue;
                 u64 rb = MULTI ? (recv_base + u64(p) * slot_bytes) : recv_base;
-                prim::Fp8Blk blk{reinterpret_cast<const uint4*>(rb)[b],
-                                 reinterpret_cast<const u16*>(rb + m)[b]};
                 float4 a0, a1, a2, a3;
-                prim::unpack_fp8_blk(blk, a0, a1, a2, a3);
+                load_blk16<W>(rb, m, b, a0, a1, a2, a3);
                 s0 = prim::add4(s0, a0);
                 s1 = prim::add4(s1, a1);
                 s2 = prim::add4(s2, a2);
                 s3 = prim::add4(s3, a3);
             }
             if (write_send != 0u) {
-                prim::Fp8Blk out_blk = prim::pack_fp8_blk(s0, s1, s2, s3);
-                reinterpret_cast<uint4*>(send_buf)[b] = out_blk.q;
-                reinterpret_cast<u16*>(send_buf + m)[b] = out_blk.s;
-                if (write_dst != 0u) prim::unpack_fp8_blk(out_blk, s0, s1, s2, s3);
+                store_blk16<W>(send_buf, m, b, s0, s1, s2, s3, write_dst != 0u);
             }
             if (write_dst != 0u) {
                 store_io4(dst, dst_off + idx, s0, io_bf16);
@@ -193,14 +221,12 @@ TESSERA_FN void unpack_one_body(u64 recv_buf, u64 dst, u32 dst_off, u32 m, u32 i
             u32 packed = reinterpret_cast<const u32*>(recv_buf)[(w << 5u) | lane];
             store_io4(dst, dst_off + idx, unpack_i8x4(packed, scale), io_bf16);
         }
-    } else if constexpr (W == Wire::Fp8) {
+    } else if constexpr (IS_BLK16<W>) {
         u32 n_blks = m >> 4u;
         for (u32 b = tid; b < n_blks; b += stride) {
             u32 idx = b << 4u;
-            prim::Fp8Blk blk{reinterpret_cast<const uint4*>(recv_buf)[b],
-                             reinterpret_cast<const u16*>(recv_buf + m)[b]};
             float4 v0, v1, v2, v3;
-            prim::unpack_fp8_blk(blk, v0, v1, v2, v3);
+            load_blk16<W>(recv_buf, m, b, v0, v1, v2, v3);
             store_io4(dst, dst_off + idx, v0, io_bf16);
             store_io4(dst, dst_off + idx + 4u, v1, io_bf16);
             store_io4(dst, dst_off + idx + 8u, v2, io_bf16);
@@ -341,3 +367,10 @@ P2P_CE_KERNELS(Bf16, bf16)
 P2P_CE_KERNELS(F16, f16)
 P2P_CE_KERNELS(Fp8, fp8)
 P2P_CE_KERNELS(I8, i8)
+#ifdef P2P_CE_FP4
+#if P2P_CE_FP4 == 1
+P2P_CE_KERNELS(Fp4, fp4)
+#elif P2P_CE_FP4 == 2
+P2P_CE_KERNELS(Rfp4, rfp4)
+#endif
+#endif

@@ -10,6 +10,7 @@ use tessera_mem::DType;
 
 const SOURCE: &str = concat!(
     include_str!("i8_codec.kernel"),
+    include_str!("fp4_codec.kernel"),
     include_str!("p2p_ce.kernel")
 );
 
@@ -46,6 +47,7 @@ pub struct CeConfig {
     pub grid: u32,
     pub min_bytes: usize,
     pub prefer_i8: bool,
+    pub wire_fp4: u8,
     pub ring_mode: bool,
     pub shm: bool,
 }
@@ -56,7 +58,7 @@ pub fn eligible(
     total: usize,
     elem_bytes: usize,
     wire: DType,
-    prefer_i8: bool,
+    (prefer_i8, wire_fp4): (bool, u8),
     min_bytes: usize,
 ) -> Option<(WireCodec, usize)> {
     let nr = ranks as usize;
@@ -66,7 +68,7 @@ pub fn eligible(
     if total * elem_bytes < min_bytes {
         return None;
     }
-    let codec = WireCodec::from_dtype(wire, prefer_i8)?;
+    let codec = WireCodec::from_dtype(wire, prefer_i8, wire_fp4)?;
     let slice = total / nr;
     if !slice.is_multiple_of(codec.align()) {
         return None;
@@ -104,11 +106,16 @@ where
         cfg.grid = cfg.grid.clamp(1, 128);
         cfg.ring_mode = cfg.ring_mode && !cfg.shm && cfg.ranks >= 3;
         let options = Options::plain(backend::<D>()?);
-        let flat = flatten("p2p_ce.kernel", SOURCE, &|_| None, &options)?.text;
+        let base = flatten("p2p_ce.kernel", SOURCE, &|_| None, &options)?.text;
+        let flat = match cfg.wire_fp4 {
+            1 | 2 => format!("#define P2P_CE_FP4 {}\n{base}", cfg.wire_fp4),
+            _ => base,
+        };
         let compile = |entry: &str| ctx.compile(&flat, entry);
+        let codecs = WireCodec::compiled(cfg.wire_fp4);
         let compile_all = |kind: &str| -> Result<[<D as Device>::Kernel; 5], Error> {
             let mut out = Vec::with_capacity(5);
-            for codec in WireCodec::ALL {
+            for codec in codecs {
                 out.push(compile(&format!(
                     "tessera_p2p_ce_{kind}_{}",
                     codec.suffix()
@@ -156,7 +163,7 @@ where
 
     /// Resolved codec for a successful collective.
     pub fn wire_name(&self, wire: DType) -> &'static str {
-        WireCodec::from_dtype(wire, self.cfg.prefer_i8)
+        WireCodec::from_dtype(wire, self.cfg.prefer_i8, self.cfg.wire_fp4)
             .expect("eligible CE wire")
             .suffix()
     }
@@ -270,7 +277,7 @@ where
             total,
             if bf16 { 2 } else { 4 },
             wire,
-            self.cfg.prefer_i8,
+            (self.cfg.prefer_i8, self.cfg.wire_fp4),
             self.cfg.min_bytes,
         )
     }
@@ -578,7 +585,7 @@ where
             total,
             if bf16 { 2 } else { 4 },
             wire,
-            self.cfg.prefer_i8,
+            (self.cfg.prefer_i8, self.cfg.wire_fp4),
             self.cfg.min_bytes,
         ) else {
             return Ok(false);
@@ -673,9 +680,7 @@ where
             self.launch_pack(ctx, codec, from, off as u32, m as u32, bf16)?;
             let my_dst = (self.cfg.rank as usize * slice + off) * elem_bytes;
             let my_src = off * elem_bytes;
-            if matches!(codec, WireCodec::Fp8 | WireCodec::I8 | WireCodec::F16)
-                || (!bf16 && codec == WireCodec::Bf16)
-            {
+            if codec != WireCodec::F32 && !(bf16 && codec == WireCodec::Bf16) {
                 self.unpack_peer(
                     ctx,
                     codec,

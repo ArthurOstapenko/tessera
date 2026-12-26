@@ -20,7 +20,10 @@ const NORM: &str = include_str!("norm.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{RFP4}\n{OPS}\n{SCATTER}\n{COLLECT}\n{GATHER}")
+    format!(
+        "{KERNEL}\n{}\n{RFP4}\n{OPS}\n{SCATTER}\n{COLLECT}\n{GATHER}",
+        tessera_p2p_ce::FP4_CODEC
+    )
 }
 
 /// Prepends compile-time defines for P2P kernels.
@@ -299,6 +302,7 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             grid: ce_grid.map_or(collect_grid, |g| g as u32),
             min_bytes,
             prefer_i8,
+            wire_fp4: resolved.wire_fp4,
             ring_mode,
             shm,
         },
