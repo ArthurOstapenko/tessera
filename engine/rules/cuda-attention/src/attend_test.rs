@@ -840,31 +840,52 @@ fn mla64_kv3_plan() {
 
 #[test]
 fn mla_wht128_fused() {
-    let chk = |w: usize, r: u64, sp: usize, fq: bool| {
-        let mut g = ring_graph(32, 1, w as u64, true);
+    let chk = |w: usize, h: u64, r: u64, sp: usize, fq: bool, f: Check, rule: &str| {
+        let mut g = ring_graph(h, 1, w as u64, true);
         g.dims[1] = Dim::bounded(Rows, 64);
         if w == MLA_WIDTH {
             slice_latent(&mut g);
         }
-        let mut dev = with_knob(kept_dev(INT4_FORM), &format!("fast_mla_attend:splits={sp}"));
+        let mut dev = with_knob(kept_dev(INT4_FORM), &format!("{rule}:splits={sp}"));
         if fq {
-            dev = with_knob(dev, "fast_mla_attend:fp8_q=1");
+            dev = with_knob(dev, &format!("{rule}:fp8_q=1"));
         }
-        let d = draft_out(&ring_tree(&g, &dev, r), check_mla);
+        let d = draft_out(&ring_tree(&g, &dev, r), f);
         assert_eq!(d.len(), if sp == 1 { 1 } else { 2 });
         let ta = draft_cuda_text(&d[0]);
-        assert!(ta.contains("#define MLA_ROT_Q 1"));
-        assert_eq!(ta.contains("#define MLA_ROT_OUT 1"), sp == 1);
-        if sp > 1 {
-            assert!(draft_cuda_text(&d[1]).contains("#define MLA_ROT_OUT 1"));
-        }
+        assert!(
+            ta.contains("#define MLA_ROT_Q 1") && ta.contains("#define MLA_ROT_OUT 1") == (sp == 1)
+        );
+        assert!(sp == 1 || draft_cuda_text(&d[1]).contains("#define MLA_ROT_OUT 1"));
+        d
     };
-    chk(MLA_WIDTH, 4, 1, false);
-    chk(MLA_WIDTH, 4, 2, false);
-    chk(MLA_WIDTH, 16, 1, true);
-    chk(MLA_LATENT, 4, 1, false);
-    chk(MLA_LATENT, 4, 2, false);
-    chk(MLA_LATENT, 16, 1, true);
+    let (m, m64): (Check, Check) = (check_mla, check_mla64);
+    for (w, r, sp, fq) in [
+        (MLA_WIDTH, 4, 1, false),
+        (MLA_WIDTH, 4, 2, false),
+        (MLA_WIDTH, 16, 1, true),
+        (MLA_LATENT, 4, 1, false),
+        (MLA_LATENT, 4, 2, false),
+        (MLA_LATENT, 16, 1, true),
+    ] {
+        chk(w, 32, r, sp, fq, m, "fast_mla_attend");
+    }
+    for (w, want) in [
+        (MLA_WIDTH, "tessera_mla_attend_64_int4_v512"),
+        (MLA_LATENT, "tessera_mla_attend_64_nope_int4_v512"),
+    ] {
+        for sp in [1usize, 2] {
+            let d = chk(w, 64, 16, sp, true, m64, "fast_mla_attend_64");
+            assert_eq!(
+                (
+                    d[0].kernel.source().entry(),
+                    d[0].kernel.needs().dynamic_shared
+                ),
+                (want, MLA64_I4_SMEM)
+            );
+            assert!(d[0].kernel.needs().mxfp8_tile);
+        }
+    }
 }
 
 #[test]

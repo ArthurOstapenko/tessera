@@ -100,15 +100,25 @@ static __device__ __forceinline__ void stage_rope_mx8(
     }
 }
 
-static __device__ __forceinline__ float mla_i4_tile_scale(
-    u32* nope_max, u8* nope_sc, u32 r16, u32 l16, u32 lane, u32 amax16) {
+static __device__ __forceinline__ void mla_i4_reduce_max(
+    u32* nope_max, u32 l16, u32 lane, u32 amax16) {
     amax16 = max(amax16, __shfl_xor_sync(0xFFFFFFFFu, amax16, 16u));
     if (lane < 16u) atomicMax(&nope_max[l16], amax16);
-    prim::block_sync();
+}
+
+static __device__ __forceinline__ float mla_i4_scale_from_max(
+    const u32* nope_max, u8* nope_sc, u32 r16, u32 l16) {
     float inv;
     u32 sc = mma::mx_scale(8.0f * attn_f16_to_f32(u16(nope_max[l16])), inv);
     if (r16 == 0u) nope_sc[l16] = u8(sc);
     return inv;
+}
+
+static __device__ __forceinline__ float mla_i4_tile_scale(
+    u32* nope_max, u8* nope_sc, u32 r16, u32 l16, u32 lane, u32 amax16) {
+    mla_i4_reduce_max(nope_max, l16, lane, amax16);
+    prim::block_sync();
+    return mla_i4_scale_from_max(nope_max, nope_sc, r16, l16);
 }
 
 template <u32 K_DIM = 576u>
@@ -129,6 +139,47 @@ static __device__ __forceinline__ void mla_i4_unpack_row(
     u8 (*nope_dst)[512], u8 (*rope_dst)[64], u8 (*rope_sc)[2], u32 r, u32 l16,
     const mla_pref_state& pf, float inv) {
     mla_i4_unpack_vals<K_DIM>(nope_dst, rope_dst, rope_sc, r, l16, pf.p[0], pf.p[1], pf.scale, inv);
+}
+
+// Single-buffer INT4 tile stage for 576-wide K_DIM.
+template <u32 K_DIM>
+static __device__ __forceinline__ void mla_i4_stage_single(
+    const u8* kv, const u8* kv_host, const void* st_kv, const u32* page_table, u32 slot, u32 j,
+    u32 context, u32 page_shift, u8 (*nope_dst)[512], u8 (*rope_dst)[64], u8 (*rope_sc)[2],
+    u32* nope_max0, u8* nope_sc_b, u32 tid, u32 r32, u32 l16, u32 lane) {
+    mla_i4_pref pfs;
+    mla_prefetch_i4_row<K_DIM>(kv, kv_host, st_kv, page_table, slot, j, context, page_shift, l16, pfs);
+    float inv = mla_i4_tile_scale(nope_max0, nope_sc_b, r32, l16, lane, u32(pfs.scale & 0x7FFFu));
+    mla_i4_unpack_vals<K_DIM>(nope_dst, rope_dst, rope_sc, r32, l16, pfs.p0, pfs.p1, pfs.scale, inv);
+    prim::block_sync();
+    if (tid < 16u) nope_max0[tid] = 0u;
+}
+
+// Primes buffer 0 and prefetches tile 1 for NoPE INT4.
+static __device__ __forceinline__ void mla_i4_db_prime_nope(
+    const u8* kv, const u8* kv_host, const void* st_kv, const u32* page_table, u32 slot,
+    u32 j0, bool has1, u32 j1, u32 context, u32 page_shift, u8 (*nope0)[512], u8 (*rope0)[64],
+    u8 (*rope_sc0)[2], u32* nope_max0, u8* nope_sc0, u32 r32, u32 l16, u32 lane, mla_i4_pref& pf) {
+    mla_prefetch_i4_row<512u>(kv, kv_host, st_kv, page_table, slot, j0, context, page_shift, l16, pf);
+    prim::block_sync();
+    mla_i4_reduce_max(nope_max0, l16, lane, u32(pf.scale & 0x7FFFu));
+    prim::block_sync();
+    float inv0 = mla_i4_scale_from_max(nope_max0, nope_sc0, r32, l16);
+    mla_i4_unpack_vals<512u>(nope0, rope0, rope_sc0, r32, l16, pf.p0, pf.p1, pf.scale, inv0);
+    if (has1) mla_prefetch_i4_row<512u>(kv, kv_host, st_kv, page_table, slot, j1, context, page_shift, l16, pf);
+    prim::block_sync();
+}
+
+// Unpacks prefetched NoPE tile into `nb`, clears `b` max.
+static __device__ __forceinline__ void mla_i4_db_unpack_nope(
+    bool next, u8 (*nope_nb)[512], u8 (*rope_nb)[64], u8 (*rope_sc_nb)[2],
+    u32* nope_max_b, const u32* nope_max_nb, u8* nope_sc_nb,
+    u32 tid, u32 r32, u32 l16, const mla_i4_pref& pf) {
+    if (next) {
+        float inv = mla_i4_scale_from_max(nope_max_nb, nope_sc_nb, r32, l16);
+        mla_i4_unpack_vals<512u>(nope_nb, rope_nb, rope_sc_nb, r32, l16, pf.p0, pf.p1, pf.scale, inv);
+    }
+    if (tid < 16u) nope_max_b[tid] = 0u;
 }
 
 template <u32 K_DIM = 576u>

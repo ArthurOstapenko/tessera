@@ -35,7 +35,7 @@ fn slice_src(tree: &Tree, t: T, want_start: u64, want_len: usize) -> Option<T> {
 
 /// Picks the MLA variant, looking past optional output WHT-128.
 pub(super) fn mla_kind(tree: &Tree, at: T, wide: bool) -> AttendKind {
-    let at = if !wide && tree.node(at).term == WHT128 {
+    let at = if tree.node(at).term == WHT128 {
         tree.node(at).args[0]
     } else {
         at
