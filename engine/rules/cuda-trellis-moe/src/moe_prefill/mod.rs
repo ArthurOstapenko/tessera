@@ -100,6 +100,7 @@ tessera_lower::knob_table! {
     batch_bm32_max_rpe = 16, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
     w_tma = 0, knob 0..=1;
+    down_w_tma, knob 0..=1, unset;
     down_pipe_w = 0, knob 0..=1;
     down_btab_l1 = 0, knob 0..=1;
     down_acc = 0, knob 0..=2;

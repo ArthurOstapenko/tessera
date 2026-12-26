@@ -568,10 +568,7 @@ fn bm128_dn1_s8() {
         "#define PF_THREADS 512"
     ));
 
-    let ok = |c: &(tessera_lower::Settings, Platform)| {
-        c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some())
-    };
-    let Some(ctx) = live_fp16_cuda().filter(ok) else {
+    let Some(ctx) = live_mx8_cuda() else {
         return;
     };
     let spec = spec_dims(4, 2, 256, 256, 384);
@@ -609,6 +606,10 @@ fn bm128_dn1_s8() {
         ),
     ];
     check_compact_parity(&ctx, spec, "trellis_k3_pmul1x_f16", cases);
+}
+
+fn live_mx8_cuda() -> Option<(tessera_lower::Settings, Platform)> {
+    live_fp16_cuda().filter(|c| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some()))
 }
 
 #[test]
@@ -663,4 +664,31 @@ fn prefill_weight_tma() {
         assert_entries(form, &p, &[entry]);
         assert!(has_def(&p, entry, "#define PF_W_TMA 1"));
     }
+    for (w_tma, down_w_tma, want_fc, want_dn) in [
+        ("w_tma=0", "down_w_tma=1", false, true),
+        ("w_tma=1", "down_w_tma=0", true, false),
+    ] {
+        let ks = ["int8_f16=1", "ordered=1", "bm=64", w_tma, down_w_tma];
+        let p = low(&g, 256, &compact_dev(&p120, pair, true, &ks));
+        assert_entries(pair, &p, &["pf_prept_s8", fc, dn]);
+        assert_eq!(has_def(&p, fc, "#define PF_W_TMA 1"), want_fc);
+        assert_eq!(has_def(&p, dn, "#define PF_W_TMA 1"), want_dn);
+    }
+    let Some(ctx) = live_mx8_cuda() else {
+        return;
+    };
+    let spec = spec_dims(4, 2, 256, 256, 384);
+    let live: &[(_, _, &[&str])] = &[(
+        263,
+        MOE_PF,
+        &[
+            "int8_f16=1",
+            "bm=128",
+            "ordered=1",
+            "w_tma=0",
+            "down_w_tma=1",
+            "dual_ob=1",
+        ],
+    )];
+    check_compact_parity(&ctx, spec, "trellis_k4_pmul1x_f16", live);
 }
