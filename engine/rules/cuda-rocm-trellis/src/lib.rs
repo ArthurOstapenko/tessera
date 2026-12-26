@@ -41,11 +41,16 @@ use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Ste
 pub use tune::{DtrTune, any_knob_set, plan_target, pre_sk_splits};
 
 const TRELLIS: &str = include_str!("mma.cu");
+const PTR_GROUP: &str = include_str!("prep_fuse.cu");
 const PREFILL: &str = include_str!("prefill.cu");
 const DTR_SMEM: usize = 4096 * 4;
 /// Shared bytes of mul1-f16 kernels: K6 needs 3072 words.
 const DTR_WIDE_SMEM: usize = (2048 + 3072) * 4;
 
+tessera_device::device_module!(
+    pub(crate) ptr_group_source,
+    pub(crate) ptr_group_source_with = Cuda("ptr_group.kernel", PTR_GROUP)
+);
 tessera_device::device_module!(
     pub(crate) trellis_source,
     pub(crate) trellis_source_with = Cuda(

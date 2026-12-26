@@ -12,7 +12,7 @@ use tessera_lower::{Compute, Device, Pins, Recipe, Source};
 use tessera_mem::trellis;
 use tessera_rule_cases::testing::trellis::{
     CancelFix, MoeSpec, PickedCase, cuda_runs, entries, low, moe_graph, pinned, probe_platform,
-    sm120,
+    set_knobs, sm120,
 };
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, picked_trellis};
@@ -211,5 +211,79 @@ fn cuda_mix_bf16_cancel() {
         let got = run_graph(&cancel_graph(bf_w, true), true, &sv_cancel, true);
         let max_err = active.iter().map(|&j| got[j].abs()).fold(0.0f32, f32::max);
         assert!(max_err < 1e-6, "bf_w={bf_w}: max_err={max_err}");
+    }
+}
+
+#[test]
+fn ptr_group_par_parity() {
+    let plat = sm120("NVIDIA sm_120", 188, 1792e9);
+    let dev = pinned(&plat, Compute::Bf16, "trellis_k3_pmcgx");
+    let group_step = |g: &Graph, m: u64, d: &Device| -> (String, usize) {
+        let p = low(g, m, d);
+        let s = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_group")
+            .unwrap();
+        (
+            s.kernel.source().entry().to_string(),
+            s.kernel.launches(s).len(),
+        )
+    };
+    let g_small = picked_trellis([288, 16, 256, 256], true, true, 0);
+    assert_eq!(group_step(&g_small, 1024, &dev), ("ptr_group".into(), 1));
+    assert_eq!(
+        group_step(&g_small, 2048, &dev),
+        ("ptr_group_par".into(), 3)
+    );
+    let mut dev_1 = dev.clone();
+    set_knobs(&mut dev_1, "picked_trellis", ["group_par_blocks=1"]);
+    assert_eq!(group_step(&g_small, 2048, &dev_1), ("ptr_group".into(), 1));
+    let g_big = picked_trellis([1024, 16, 256, 256], true, true, 0);
+    assert_eq!(group_step(&g_big, 2048, &dev), ("ptr_group".into(), 1));
+
+    let (Some(settings), Some(platform)) =
+        (cuda_runs(), cuda_runs().and_then(|s| probe_platform(&s)))
+    else {
+        return;
+    };
+    let mut rng = Noise(0x6B01_9A77);
+    for m in [513usize, 1024] {
+        let case = PickedCase::plain([288, 8, 128, 128], "trellis_k3_pmcgx");
+        let (g, fix) = (case.graph(), case.fixture(&mut rng));
+        let ids: Vec<u32> = (0..m * 8)
+            .map(|i| match i % 7 {
+                0 => 0,
+                1 => 287,
+                2 => 127,
+                _ => ((i * 73 + 19) % 288) as u32,
+            })
+            .collect();
+        let inputs = case.inputs(m, Some(ids), &mut rng);
+        let base = Device::default()
+            .on(platform.clone())
+            .with_compute(Compute::Exact)
+            .pinned(Pins::default().pin("w", fix.form));
+        let mut ref_d = base.clone();
+        set_knobs(&mut ref_d, "picked_trellis", ["group_par_blocks=1"]);
+        let p_ref = low(&g, m as u64, &ref_d);
+        assert!(entries(&p_ref, |_| true).contains(&"ptr_group"));
+        let want = fix.run(p_ref, &settings, &inputs);
+        for nblk in [16usize, 64] {
+            let mut par_d = base.clone();
+            let k = format!("group_par_blocks={nblk}");
+            set_knobs(
+                &mut par_d,
+                "picked_trellis",
+                ["group_par_min_rows=4096", k.as_str()],
+            );
+            let p_par = low(&g, m as u64, &par_d);
+            assert!(entries(&p_par, |_| true).contains(&"ptr_group_par"));
+            let got = fix.run(p_par, &settings, &inputs);
+            assert_eq!(got.len(), want.len());
+            for (idx, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "m={m} nblk={nblk} idx={idx}");
+            }
+        }
     }
 }

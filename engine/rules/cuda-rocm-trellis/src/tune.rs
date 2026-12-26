@@ -150,6 +150,8 @@ tessera_lower::knob_table! {
     pf_min_blocks, knob 1..=4, unset;
     one_slot = 0, knob 0..=1;
     group_min_blocks, knob 1..=8, unset;
+    group_par_min_rows = 32_768, knob 256..=1048576;
+    group_par_blocks = 0, knob 0..=256;
     cast_min_blocks, knob 1..=8, unset;
     group_min_rows = 12, chip "sm_121";
 }
@@ -209,6 +211,17 @@ pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
         16
     } else {
         8
+    }
+}
+
+/// Multi-CTA block count for `ptr_group_par` (`1` selects single-CTA `ptr_group`).
+pub(crate) fn group_par_blocks(tune: PickedTune<'_>, rows: usize, count: usize) -> usize {
+    if count + 1 > 1024 || rows < tune.group_par_min_rows() {
+        1
+    } else if tune.group_par_blocks() > 0 {
+        tune.group_par_blocks()
+    } else {
+        (rows / 4096).clamp(2, 64)
     }
 }
 

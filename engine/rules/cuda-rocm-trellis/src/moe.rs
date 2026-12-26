@@ -7,11 +7,11 @@ use super::moe_split::{
     single_book_only, wide_k2_def,
 };
 pub use super::tune::prefill_min_rows;
-pub(crate) use super::tune::{group_bm, prefill_bm, prefill_bm_with};
+pub(crate) use super::tune::{group_bm, group_par_blocks, prefill_bm, prefill_bm_with};
 use super::{
     DTR_SMEM, arg_bits, cast_kernel, elem, find_matmul, is_k2_form, is_q7x, k2_l2_ok, max_tiles,
     meta_len, mx8_codes, pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with,
-    prep_entry, sm_arch, trellis_source_with,
+    prep_entry, ptr_group_source_with, sm_arch, trellis_source_with,
 };
 use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::Order;
@@ -31,6 +31,7 @@ const PREP2_SMEM: usize = 2 * DTR_SMEM + 512;
 const PREP_MX8_SMEM: usize = 1024;
 const PREP2_MX8_SMEM: usize = 1536;
 const GROUP_SMEM: usize = (2064 + 8 * 1024) * 4;
+const GROUP_PAR_SMEM: usize = (16 + 8 * 1024) * 4;
 
 fn prep_smem(dual: bool, mx8: bool) -> usize {
     match (dual, mx8) {
@@ -260,12 +261,17 @@ fn u32_in(g: &PickGroup, _: usize, form: &dyn Stored) -> bool {
     work = self.rows + self.count,
     accepts = u32_in,
     emits = u32_form,
-    needs = needs(Backend::Cuda, GROUP_SMEM, THREADS),
+    needs = needs(Backend::Cuda, if self.nblk > 1 { GROUP_PAR_SMEM } else { GROUP_SMEM }, THREADS),
     order = Order::PerConfig,
-    source = trellis_source_with("ptr_group", std::iter::once(("MMA_ONLY_KIND", 4)).chain(self.min_blocks.map(|v| ("PTR_GROUP_BLK", v)))),
+    source = ptr_group_source_with(
+        if self.nblk > 1 { "ptr_group_par" } else { "ptr_group" },
+        [("PTR_GROUP_ONLY", 1)]
+            .into_iter()
+            .chain(self.min_blocks.map(|v| ("PTR_GROUP_BLK", v))),
+    ),
     launches = group_launches,
     load = group_load,
-    load_key = tessera_lower::load_key((self.rows, self.count, self.first, self.bm, self.min_blocks)),
+    load_key = tessera_lower::load_key((self.rows, self.count, self.first, self.bm, self.nblk, self.min_blocks)),
     shared,
     unproven,
 )]
@@ -274,38 +280,55 @@ struct PickGroup {
     count: usize,
     first: usize,
     bm: usize,
+    nblk: usize,
     min_blocks: Option<usize>,
+}
+
+fn group_meta_len(rows: usize, count: usize, bm: usize, nblk: usize) -> usize {
+    meta_len(rows, count, bm) + if nblk > 1 { nblk * (count + 1) } else { 0 }
 }
 
 /// Sorts `site`'s picks at `ids` into `bm`-row tiles.
 pub fn group_draft(tree: &Tree, site: &Coded, ids: T, bm: usize) -> Draft {
-    let min_blocks =
-        PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows)).group_min_blocks();
+    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
+    let nblk = group_par_blocks(tune, site.rows, site.count);
     let group = PickGroup {
         rows: site.rows,
         count: site.count,
         first: site.first,
         bm,
-        min_blocks,
+        nblk,
+        min_blocks: tune.group_min_blocks(),
     };
-    let len = meta_len(site.rows, site.count, bm);
+    let len = group_meta_len(site.rows, site.count, bm, nblk);
     Draft::new(group, [Read::Node(ids)], len)
 }
 
 fn group_load(g: &PickGroup, _: usize) -> Option<Load> {
     Some(Load {
-        threads: THREADS,
+        threads: g.nblk * THREADS,
         group: THREADS,
-        trips: g.rows.div_ceil(THREADS) as f64,
+        trips: g.rows.div_ceil(g.nblk * THREADS) as f64,
         reads: vec![(4 * g.rows) as f64],
-        written: (4 * meta_len(g.rows, g.count, g.bm)) as f64,
+        written: (4 * group_meta_len(g.rows, g.count, g.bm, g.nblk)) as f64,
         flight: 64.0,
         ..Load::default()
     })
 }
 
 fn group_launches(g: &PickGroup, step: &Step) -> Vec<Launch> {
-    group_launch(step, [g.rows, g.count, g.first, g.bm], THREADS)
+    if g.nblk <= 1 {
+        return group_launch(step, [g.rows, g.count, g.first, g.bm], THREADS);
+    }
+    let mk = |across: usize, phase: usize| {
+        let mut args = vec![step.read(0), step.out()];
+        args.extend([g.rows, g.count, g.first, g.bm, g.nblk, phase].map(Arg::count));
+        Launch {
+            args,
+            shape: Shape::grid((across, 1), THREADS),
+        }
+    };
+    vec![mk(g.nblk, 0), mk(1, 1), mk(g.nblk, 2)]
 }
 
 /// Rotates and quantizes routed inputs per tile block.
