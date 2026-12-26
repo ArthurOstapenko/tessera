@@ -2,9 +2,9 @@ use super::attend_test::*;
 use super::indexer_topk::check_indexer_topk;
 use super::*;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{Attend, DType, Dim, DimExpr, Graph, Mask, Op, Role, Select, TensorType, View};
+use tessera_graph::{DType, Dim, DimExpr, Graph, NodeId, Op, Role, Select, TensorType, View};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, INT4_FORM};
-use tessera_lower::{Device, Pins, Tree, Wants};
+use tessera_lower::{Device, Pins};
 
 fn t3(b: DimExpr, w: DimExpr, dt: DType) -> TensorType {
     TensorType::new(vec![Rows.into(), b, w], dt)
@@ -49,16 +49,8 @@ fn indexer_dynamic_swap_streaming() {
 
     // Runtime Context enables IDX_SKIP_TAIL and streaming topk.
     let g_tk = indexer_topk_graph(64, 4096, 2048);
-    let mut sm121 = kept_dev(FP8_FORM);
-    sm121.platform.arch = "sm_121".into();
-    let rt_tree = |r: u64| {
-        let dims = [(Rows, r), (Seqs, 2), (Context, 4096)];
-        let (p, k, d) = (&sm121.pins, sm121.kept, sm121.division());
-        let mut t = Tree::upto(&g_tk, 0, Wants::ALL, &dims, &[Context], p, k, &d, 0).unwrap();
-        t.knobs = sm121.knobs.clone();
-        t.chip.clone_from(&sm121.platform.arch);
-        t
-    };
+    let sm121 = arch_dev("sm_121", FP8_FORM);
+    let rt_tree = |r: u64| ctx_tree(&g_tk, &sm121, r, 4096, &[Context]);
     let t_tk4 = rt_tree(4);
     let causal_t = t_tk4.node(t_tk4.outputs[0].0).args[0];
     let d_idx4 = check_indexer(&t_tk4, causal_t).unwrap().unwrap();
@@ -207,17 +199,34 @@ fn indexer_topk_stream_parity() {
     );
 }
 
-fn mla_att() -> Attend {
-    Attend {
-        mask: Mask::Back(511),
-        scale: 0.125,
-        picked: false,
-        ragged: true,
-        sinks: false,
-        rel_bias: false,
-        tree: false,
-        slot_bias: false,
+fn check_cos(got: &[f32], want: &[f32], min_cos: f64, label: &str) {
+    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&a, &b) in got.iter().zip(want) {
+        let (af, bf) = (a as f64, b as f64);
+        (ab, aa, bb) = (ab + af * bf, aa + af * af, bb + bf * bf);
     }
+    let cos = ab / (aa.sqrt() * bb.sqrt());
+    assert!(
+        got.iter().all(|v| v.is_finite()) && cos > min_cos,
+        "{label} cos={cos}"
+    );
+}
+
+fn prep_kv(g: &mut Graph, src: NodeId, nw: NodeId, eps: f32) -> NodeId {
+    let (f, kvh) = (DType::F32, DimExpr::from(KvHeads));
+    let kn_ty = t3(kvh.clone(), 512u64.into(), f);
+    let kn = push(g, sl2(0, 512), vec![src], kn_ty.clone());
+    let rms = Op::Row(tessera_graph::Row(vec![tessera_graph::Stage::RmsNorm {
+        eps,
+    }]));
+    let kn = push(g, rms, vec![kn, nw], kn_ty);
+    let kr = push(g, sl2(512, 64), vec![src], t3(kvh, 64u64.into(), f));
+    push(
+        g,
+        Op::View(View::Concat),
+        vec![kn, kr],
+        f32_ty(&[Rows, KvHeads, HeadDim]),
+    )
 }
 
 #[test]
@@ -269,7 +278,7 @@ fn mla_int4_split_slice() {
         g.kept.push(kty.clone());
         let k = push(&mut g, Op::Append(0), vec![ins[2], ins[3], ins[4]], kty);
         let att_in = vec![q_cat, k, k, ins[3], ins[4]];
-        let out = push(&mut g, Op::Attend(mla_att()), att_in, q_cat_ty);
+        let out = push(&mut g, Op::Attend(mla_att(false)), att_in, q_cat_ty);
         set_out(&mut g, out);
         slice_latent(&mut g);
         let p = Pins::default()
@@ -329,9 +338,12 @@ fn indexer_topk_cuda_parity() {
     use tessera_interp::{Store, Tensor, run_kept};
     use tessera_lower::lower;
     use tessera_run::open;
-    use tessera_run_device::testing::runs;
     let Some(set) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
+        .then(|| {
+            tessera_run_device::testing::runs()
+                .into_iter()
+                .find(|s| s.gpu() == Some(Backend::Cuda))
+        })
         .flatten()
     else {
         return;
@@ -387,41 +399,33 @@ fn indexer_topk_cuda_parity() {
     }
     // Live GB10 parity for 32-head INT4 MLA (tessera_mla_attend_32_512_int4).
     let mut g24 = base_graph(2, 24, 1, MLA_WIDTH as u64);
-    let f = DType::F32;
-    let q_ty = t3(Heads.into(), HeadDim.into(), f);
-    let kv_ty = t3(KvHeads.into(), HeadDim.into(), f);
-    let kty = kept_ty(f);
-    let ids = TensorType::new([Rows], DType::U32);
+    let (q_ty, kv_ty) = (
+        f32_ty(&[Rows, Heads, HeadDim]),
+        f32_ty(&[Rows, KvHeads, HeadDim]),
+    );
+    let (kty, ids) = (kept_ty(DType::F32), TensorType::new([Rows], DType::U32));
     let ports = [
         (Role::Tokens, q_ty.clone()),
-        (Role::Tokens, kv_ty.clone()),
+        (Role::Tokens, kv_ty),
         (Role::Slots, ids.clone()),
         (Role::Positions, ids),
     ];
     let ins = add_inputs(&mut g24, &ports);
-    let wt_ty = TensorType::new(vec![512u64.into()], f);
+    let wt_ty = TensorType::new(vec![512u64.into()], DType::F32);
     g24.weights.push(tessera_graph::Weight {
         path: vec![],
         ty: wt_ty.clone(),
     });
     let nw_node = push(&mut g24, Op::Weight(0), vec![], wt_ty);
-    let kn_ty = t3(KvHeads.into(), 512u64.into(), f);
-    let kn = push(&mut g24, sl2(0, 512), vec![ins[1]], kn_ty.clone());
-    let rms = Op::Row(tessera_graph::Row(vec![tessera_graph::Stage::RmsNorm {
-        eps: 1e-6,
-    }]));
-    let kn = push(&mut g24, rms, vec![kn, nw_node], kn_ty);
-    let kr = push(
-        &mut g24,
-        sl2(512, 64),
-        vec![ins[1]],
-        t3(KvHeads.into(), 64u64.into(), f),
-    );
-    let kc = push(&mut g24, Op::View(View::Concat), vec![kn, kr], kv_ty);
+    let kc = prep_kv(&mut g24, ins[1], nw_node, 1e-6);
     g24.kept.push(kty.clone());
     let k_app = push(&mut g24, Op::Append(0), vec![kc, ins[2], ins[3]], kty);
-    let att_in = vec![ins[0], k_app, k_app, ins[2], ins[3]];
-    let out = push(&mut g24, Op::Attend(mla_att()), att_in, q_ty);
+    let out = push(
+        &mut g24,
+        Op::Attend(mla_att(false)),
+        vec![ins[0], k_app, k_app, ins[2], ins[3]],
+        q_ty,
+    );
     set_out(&mut g24, out);
     slice_latent(&mut g24);
     let mdev = Device::default()
@@ -461,16 +465,11 @@ fn indexer_topk_cuda_parity() {
         )
         .unwrap();
         if pos == 47 {
-            let (gv, wv) = (mg[0].floats().unwrap(), mw[0].floats().unwrap());
-            let mut acc = (0.0f64, 0.0f64, 0.0f64);
-            for (&a, &b) in gv.iter().zip(wv) {
-                let (af, bf) = (a as f64, b as f64);
-                acc = (acc.0 + af * bf, acc.1 + af * af, acc.2 + bf * bf);
-            }
-            let cos = acc.0 / (acc.1.sqrt() * acc.2.sqrt());
-            assert!(
-                gv.iter().all(|v| v.is_finite()) && cos > 0.99,
-                "mla32 int4 cos={cos}"
+            check_cos(
+                mg[0].floats().unwrap(),
+                mw[0].floats().unwrap(),
+                0.99,
+                "mla32 int4",
             );
         }
     }
@@ -478,86 +477,51 @@ fn indexer_topk_cuda_parity() {
 
 #[test]
 fn dual_mla_parity() {
-    use tessera_gpukit::backend::picked;
-    use tessera_graph::{DualAttend, NodeId, Output, Stage};
+    use tessera_graph::DualAttend;
     use tessera_interp::{Store, Tensor, run_kept};
     use tessera_lower::lower;
     use tessera_run::open;
-    use tessera_run_device::testing::runs;
 
-    let (b, f) = (Dim::bounded, Dim::fixed);
-    let mut g = Graph::new(vec![
-        b(Seqs, 2),
-        b(Rows, 8),
-        b(Context, 128),
-        f(Heads, 16),
-        f(KvHeads, 1),
-        f(HeadDim, MLA_WIDTH as u64),
-    ]);
-    let ty = |dims: &[tessera_graph::DimName], dt| {
-        let shape: Vec<DimExpr> = dims.iter().copied().map(Into::into).collect();
-        TensorType::new(shape, dt)
-    };
-    let kv_ty = TensorType::new(
-        vec![Seqs.into(), Context.into(), 1u64.into(), HeadDim.into()],
-        DType::F32,
+    let mut g = base_graph(8, 16, 1, MLA_WIDTH as u64);
+    g.dims[2] = Dim::bounded(Context, 128);
+    let (q_ty, k_ty, kty) = (
+        f32_ty(&[Rows, Heads, HeadDim]),
+        f32_ty(&[Rows, KvHeads, HeadDim]),
+        kept_ty(DType::F32),
     );
-    let (k_swa, k_comp) = (g.kept.len() as u32, (g.kept.len() + 1) as u32);
-    g.kept.push(kv_ty.clone());
-    g.kept.push(kv_ty.clone());
+    g.kept.extend([kty.clone(), kty.clone()]);
     let nw_ty = TensorType::new(vec![(MLA_LATENT as u64).into()], DType::F32);
     let nw = push(&mut g, Op::Weight(0), vec![], nw_ty.clone());
     g.weights.push(tessera_graph::Weight {
         path: vec![tessera_graph::PathSeg::Field("kn".into())],
         ty: nw_ty,
     });
-    let ids_ty = TensorType::new(vec![Rows.into(), 32u64.into()], DType::U32);
+    let ids = TensorType::new([Rows], DType::U32);
     let ins = add_inputs(
         &mut g,
         &[
-            (Role::Tokens, ty(&[Rows, Heads, HeadDim], DType::F32)),
-            (Role::Tokens, ty(&[Rows, KvHeads, HeadDim], DType::F32)),
-            (Role::Tokens, ty(&[Rows, KvHeads, HeadDim], DType::F32)),
-            (Role::Tokens, ids_ty),
-            (Role::Slots, ty(&[Rows], DType::U32)),
-            (Role::Positions, ty(&[Rows], DType::U32)),
+            (Role::Tokens, q_ty.clone()),
+            (Role::Tokens, k_ty.clone()),
+            (Role::Tokens, k_ty),
+            (
+                Role::Tokens,
+                TensorType::new(vec![Rows.into(), 32u64.into()], DType::U32),
+            ),
+            (Role::Slots, ids.clone()),
+            (Role::Positions, ids),
         ],
     );
-    let prep = |g: &mut Graph, src: NodeId| {
-        let kn_ty = TensorType::new(vec![Rows.into(), KvHeads.into(), 512u64.into()], DType::F32);
-        let kr_ty = TensorType::new(vec![Rows.into(), KvHeads.into(), 64u64.into()], DType::F32);
-        let sl = |st: u64, ln: u64| {
-            Op::View(View::Slice {
-                axis: 2,
-                start: st.into(),
-                len: ln.into(),
-            })
-        };
-        let kn = push(g, sl(0, 512), vec![src], kn_ty.clone());
-        let rms = Op::Row(tessera_graph::Row(vec![Stage::RmsNorm { eps: 1e-5 }]));
-        let kn = push(g, rms, vec![kn, nw], kn_ty);
-        let kr = push(g, sl(512, 64), vec![src], kr_ty);
-        push(
-            g,
-            Op::View(View::Concat),
-            vec![kn, kr],
-            ty(&[Rows, KvHeads, HeadDim], DType::F32),
-        )
-    };
-    let k1_c = prep(&mut g, ins[1]);
-    let k0_c = prep(&mut g, ins[2]);
+    let (k1_c, k0_c) = (
+        prep_kv(&mut g, ins[1], nw, 1e-5),
+        prep_kv(&mut g, ins[2], nw, 1e-5),
+    );
     let swa = push(
         &mut g,
-        Op::Append(k_swa),
+        Op::Append(0),
         vec![k1_c, ins[4], ins[5]],
-        kv_ty.clone(),
+        kty.clone(),
     );
-    let comp = push(
-        &mut g,
-        Op::Append(k_comp),
-        vec![k0_c, ins[4], ins[5]],
-        kv_ty,
-    );
+    let comp = push(&mut g, Op::Append(1), vec![k0_c, ins[4], ins[5]], kty);
     let da = push(
         &mut g,
         Op::DualAttend(DualAttend {
@@ -569,31 +533,12 @@ fn dual_mla_parity() {
             no_sinks: true,
         }),
         vec![ins[0], swa, comp, ins[3], ins[4], ins[5]],
-        ty(&[Rows, Heads, HeadDim], DType::F32),
+        q_ty,
     );
-    let out = push(
-        &mut g,
-        Op::View(View::Slice {
-            axis: 2,
-            start: 0u64.into(),
-            len: (MLA_LATENT as u64).into(),
-        }),
-        vec![da],
-        TensorType::new(
-            vec![Rows.into(), Heads.into(), (MLA_LATENT as u64).into()],
-            DType::F32,
-        ),
-    );
-    g.entries[0].outputs.push(Output {
-        role: Role::Logits,
-        node: out,
-    });
+    set_out(&mut g, da);
+    slice_latent(&mut g);
     let sz = [(Rows, 1), (Seqs, 2), (Context, 128)];
-    let mut lim = tessera_lower::Limits::assumed();
-    (lim.lanes, lim.group_bytes, lim.group_threads, lim.compiler) = (32, 48 * 1024, 1024, true);
-    let mut sim_plat = tessera_lower::LowerPlatform::host(lim);
-    (sim_plat.name, sim_plat.backend, sim_plat.arch) =
-        ("NVIDIA GB10".into(), "cuda".into(), "sm_121".into());
+    let mut sim_plat = gb10_plat();
     sim_plat.row.get_or_insert_with(Default::default).fp16_tile = Some([16, 8, 16]);
     for kv in [FP8_FORM, INT4_FORM, BF16_FORM] {
         let mut dev = Device::default()
@@ -612,8 +557,12 @@ fn dual_mla_parity() {
                 .any(|s| s.rule == "fast_dual_mla" && s.kernel.name() == "fast_mla_reduce")
         );
     }
-    let Some(set) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
+    let Some(set) = (tessera_gpukit::backend::picked() == Some(Backend::Cuda))
+        .then(|| {
+            tessera_run_device::testing::runs()
+                .into_iter()
+                .find(|s| s.gpu() == Some(Backend::Cuda))
+        })
         .flatten()
     else {
         return;
@@ -640,22 +589,20 @@ fn dual_mla_parity() {
             let wt = Tensor::f32(vec![512], vec![1.0; 512]);
             exe.load_weight(0, &tessera_lower::Weight::Floats(wt.clone()))
                 .unwrap();
-            let mut store = Store::default();
-            let mut rng = tessera_testkit::Noise(0xDA54);
+            let (mut store, mut rng) = (Store::default(), tessera_testkit::Noise(0xDA54));
             for pos in 0..48u32 {
                 let mut draw = |n: usize| (0..n).map(|_| rng.draw() * 0.4).collect::<Vec<f32>>();
                 let q = Tensor::f32(vec![1, 16, MLA_WIDTH], draw(16 * MLA_WIDTH));
                 let k1 = Tensor::f32(vec![1, 1, MLA_WIDTH], draw(MLA_WIDTH));
                 let k0 = Tensor::f32(vec![1, 1, MLA_WIDTH], draw(MLA_WIDTH));
-                let mut idv = vec![999u32; 32];
-                for j in 0..32u32 {
-                    if j <= pos {
-                        idv[j as usize] = (pos - j) % (pos + 1);
-                    }
-                }
-                let ids = Tensor::u32(vec![1, 32], idv);
-                let sl = Tensor::u32(vec![1], vec![0]);
-                let ps = Tensor::u32(vec![1], vec![pos]);
+                let idv = (0..32u32)
+                    .map(|j| if j <= pos { (pos - j) % (pos + 1) } else { 999 })
+                    .collect();
+                let (ids, sl, ps) = (
+                    Tensor::u32(vec![1, 32], idv),
+                    Tensor::u32(vec![1], vec![0]),
+                    Tensor::u32(vec![1], vec![pos]),
+                );
                 let got = exe
                     .run(&[
                         q.view(),
@@ -675,17 +622,12 @@ fn dual_mla_parity() {
                 )
                 .unwrap();
                 if pos == 47 {
-                    let (gv, wv) = (got[0].floats().unwrap(), want[0].floats().unwrap());
-                    let mut acc = (0.0f64, 0.0f64, 0.0f64);
-                    for (&a, &b) in gv.iter().zip(wv) {
-                        let (af, bf) = (a as f64, b as f64);
-                        acc = (acc.0 + af * bf, acc.1 + af * af, acc.2 + bf * bf);
-                    }
-                    let cos = acc.0 / (acc.1.sqrt() * acc.2.sqrt());
-                    assert!(
-                        gv.iter().all(|v| v.is_finite()) && cos > min_cos,
-                        "kv={} splits={splits} cos={cos}",
-                        kv.name()
+                    let lbl = format!("kv={} splits={splits}", kv.name());
+                    check_cos(
+                        got[0].floats().unwrap(),
+                        want[0].floats().unwrap(),
+                        min_cos,
+                        &lbl,
                     );
                 }
             }

@@ -21,7 +21,7 @@ pub(super) fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> 
     id
 }
 
-fn f32_ty(s: &[tessera_graph::DimName]) -> TensorType {
+pub(super) fn f32_ty(s: &[tessera_graph::DimName]) -> TensorType {
     let dims: Vec<_> = s.iter().copied().map(Into::into).collect();
     TensorType::new(dims, DType::F32)
 }
@@ -30,6 +30,49 @@ pub(super) fn kept_dev(f: &'static dyn Load) -> Device {
     let mut d = Device::default().pinned(Pins::default().kept(f));
     d.compute = [Compute::Exact, Compute::Bf16][usize::from(f.name() == "f32")];
     d
+}
+
+pub(super) fn arch_dev(arch: &str, f: &'static dyn Load) -> Device {
+    let mut d = kept_dev(f);
+    d.platform.arch = arch.into();
+    d
+}
+
+pub(super) fn gb10_plat() -> tessera_lower::LowerPlatform {
+    let mut lim = tessera_lower::Limits::assumed();
+    (lim.lanes, lim.group_bytes, lim.group_threads, lim.compiler) = (32, 48 * 1024, 1024, true);
+    let mut p = tessera_lower::LowerPlatform::host(lim);
+    (p.name, p.backend, p.arch) = ("NVIDIA GB10".into(), "cuda".into(), "sm_121".into());
+    (p.units, p.bandwidth) = (48, 273e9);
+    p
+}
+
+pub(super) fn mla_att(sinks: bool) -> Attend {
+    Attend {
+        mask: Mask::Back(511),
+        scale: 0.125,
+        picked: false,
+        ragged: true,
+        sinks,
+        rel_bias: false,
+        tree: false,
+        slot_bias: false,
+    }
+}
+
+pub(super) fn ctx_tree<'a>(
+    g: &'a Graph,
+    dev: &Device,
+    rows: u64,
+    ctx: u64,
+    rt: &[tessera_graph::DimName],
+) -> Tree<'a> {
+    let dims = [(Rows, rows), (Seqs, 2), (Context, ctx)];
+    let (p, k, d) = (&dev.pins, dev.kept, dev.division());
+    let mut t = Tree::upto(g, 0, tessera_lower::Wants::ALL, &dims, rt, p, k, &d, 0).unwrap();
+    t.knobs = dev.knobs.clone();
+    t.chip.clone_from(&dev.platform.arch);
+    t
 }
 
 fn with_knob(mut dev: Device, spec: &str) -> Device {
@@ -132,17 +175,7 @@ fn ring_graph_sinks(heads: u64, kv_heads: u64, width: u64, mla: bool, sinks: boo
         });
         args.push(push(&mut g, Op::Weight(si), vec![], sink_ty));
     }
-    let att = Attend {
-        mask: Mask::Back(511),
-        scale: 0.125,
-        picked: false,
-        ragged: true,
-        sinks,
-        rel_bias: false,
-        tree: false,
-        slot_bias: false,
-    };
-    let out = push(&mut g, Op::Attend(att), args, q_ty);
+    let out = push(&mut g, Op::Attend(mla_att(sinks)), args, q_ty);
     set_out(&mut g, out);
     g
 }
@@ -412,11 +445,7 @@ fn mla64_wins() {
     let (d16, d64) = (draft_out(&tree, check_mla), draft_out(&tree, check_mla64));
     assert_eq!(d64[0].kernel.name(), "fast_mla_attend_64");
     assert_eq!(d64[0].kernel.needs().dynamic_shared, MLA64_SMEM);
-    let mut lim = tessera_lower::Limits::assumed();
-    (lim.lanes, lim.group_bytes, lim.group_threads, lim.compiler) = (32, 48 * 1024, 1024, true);
-    let mut plat = tessera_lower::LowerPlatform::host(lim);
-    (plat.name, plat.backend, plat.arch) = ("NVIDIA GB10".into(), "cuda".into(), "sm_121".into());
-    (plat.units, plat.bandwidth) = (48, 273e9);
+    let mut plat = gb10_plat();
     assert!(!d64[0].kernel.needs().fits(&plat));
     plat.limits.dynamic_group_bytes = 99 * 1024;
     assert!(d64[0].kernel.needs().fits(&plat));
@@ -594,14 +623,11 @@ fn plan_rows_scoping() {
 fn sm121_mla_wave_splits() {
     let mut g = ring_graph(16, 1, MLA_WIDTH as u64, true);
     g.dims[1] = Dim::bounded(Rows, 256);
-    let (mut sm121, mut sm120, mut sm90) = (
-        kept_dev(BF16_FORM),
-        kept_dev(BF16_FORM),
-        kept_dev(BF16_FORM),
+    let (sm121, sm120, sm90) = (
+        arch_dev("sm_121", BF16_FORM),
+        arch_dev("sm_120", BF16_FORM),
+        arch_dev("sm_90", BF16_FORM),
     );
-    sm121.platform.arch = "sm_121".into();
-    sm120.platform.arch = "sm_120".into();
-    sm90.platform.arch = "sm_90".into();
     let sp = |d, r| draft_out(&ring_tree(&g, d, r), check_mla)[0].kernel.sizes()[5];
     let rs = [1, 2, 4, 8, 16, 64, 256];
     let w1 = [24, 12, 6, 4, 3, 3, 1];
@@ -636,19 +662,16 @@ fn sm121_mla_wave_splits() {
 #[test]
 fn sm121_indexer_qt_plan() {
     let g = indexer_graph();
-    let dev_for = |arch: &str, form| {
-        let mut d = kept_dev(form);
-        d.platform.arch = arch.into();
-        d
-    };
     let chk = |a: &str, f: &'static dyn Load, want: &str| {
-        let got = entry_of(&ring_tree(&g, &dev_for(a, f), 1), check_indexer);
-        assert_eq!(got, want);
+        assert_eq!(
+            entry_of(&ring_tree(&g, &arch_dev(a, f), 1), check_indexer),
+            want
+        );
     };
     chk("sm_121", BF16_FORM, "tessera_indexer_qt_bf16");
     chk("sm_121", FP8_FORM, "tessera_indexer_mx8");
     chk("sm_120", BF16_FORM, "tessera_indexer_bf16");
-    let t_sm = ring_tree(&g, &dev_for("sm_121", BF16_FORM), 1);
+    let t_sm = ring_tree(&g, &arch_dev("sm_121", BF16_FORM), 1);
     let tune = tune::indexer(&t_sm, 1);
     let rs = [1, 1, 1, 8, 8, 16, 64, 128, 512, 2048, 2048];
     let cs = [2, 8, 32, 8, 32, 8, 8, 8, 2, 8, 32];
@@ -663,11 +686,6 @@ fn indexer_qt_small_plan() {
     assert!(tessera_lower::knob_faults().is_empty());
     let bare = tessera_lower::module::bare_bounds(super::small_indexer_source(), Backend::Cuda);
     assert_eq!(bare, 0);
-    let dev_for = |arch: &str, form| {
-        let mut d = kept_dev(form);
-        d.platform.arch = arch.into();
-        d
-    };
     let idx = |g: &Graph, d: &Device, r| entry_of(&ring_tree(g, d, r), check_indexer);
     for bad in [
         "fast_indexer:qt_small_heads=2",
@@ -685,7 +703,7 @@ fn indexer_qt_small_plan() {
             (F32_FORM, "tessera_indexer_f32", "f32", 17_936),
         ] {
             let qt_e = format!("tessera_indexer_{tag}_{suf}");
-            let (sm121, sm120) = (dev_for("sm_121", kv), dev_for("sm_120", kv));
+            let (sm121, sm120) = (arch_dev("sm_121", kv), arch_dev("sm_120", kv));
             let off = with_knob(sm121.clone(), "fast_indexer:qt_small_heads=0");
             let opt = with_knob(sm120.clone(), "fast_indexer:qt_small_heads=1");
             assert_eq!(idx(&g, &sm121, 2048), qt_e);
@@ -708,7 +726,7 @@ fn indexer_qt_small_plan() {
             };
             assert_eq!((down, threads), (37usize.div_ceil(cta_rows), 256));
         }
-        let fp8_sm = dev_for("sm_121", FP8_FORM);
+        let fp8_sm = arch_dev("sm_121", FP8_FORM);
         let fp8_no_q = with_knob(fp8_sm.clone(), "fast_indexer:fp8_q=0");
         assert_eq!(
             idx(&g, &fp8_no_q, 2048),
@@ -746,7 +764,7 @@ fn indexer_qt_small_plan() {
         let off = with_knob(dev, "fast_indexer:qt_small_heads=0");
         assert_eq!(low_idx(&off).kernel.source().entry(), "tessera_indexer_mx8");
     }
-    let (bf121, mut g4) = (dev_for("sm_121", BF16_FORM), indexer_graph_for(4, 128));
+    let (bf121, mut g4) = (arch_dev("sm_121", BF16_FORM), indexer_graph_for(4, 128));
     assert_eq!(
         idx(&indexer_graph_for(4, 64), &bf121, 8),
         "tessera_indexer_bf16"
@@ -777,8 +795,7 @@ fn mla64_multi_row_plan() {
     let sg = super::stage_test::sparse_mla(16, 2048);
     let ts = super::stage_test::paged_tree(&sg, &ovr, 128);
     assert!(check_mla64(&ts, ts.outputs[0].0).unwrap().is_err());
-    let mut sm = kept_dev(FP8_FORM);
-    sm.platform.arch = "sm_121".into();
+    let sm = arch_dev("sm_121", FP8_FORM);
     let mut g2k = ring_graph(16, 1, MLA_WIDTH as u64, true);
     g2k.dims[1] = Dim::bounded(Rows, 512);
     let t_sm = ring_tree(&g2k, &sm, 512);
@@ -804,20 +821,7 @@ fn mla64_multi_row_plan() {
             a.mask = Mask::Causal;
         }
         slice_latent(&mut gf);
-        let mut tf = Tree::upto(
-            &gf,
-            0,
-            tessera_lower::Wants::ALL,
-            &[(Rows, 4096), (Seqs, 2), (Context, ctx)],
-            &[],
-            &sm_fp8.pins,
-            sm_fp8.kept,
-            &sm_fp8.division(),
-            0,
-        )
-        .unwrap();
-        tf.knobs = sm_fp8.knobs.clone();
-        tf.chip.clone_from(&sm_fp8.platform.arch);
+        let tf = ctx_tree(&gf, &sm_fp8, 4096, ctx, &[]);
         assert_eq!(check_mla64(&tf, tf.outputs[0].0).unwrap().is_ok(), want_ok);
     }
 }
