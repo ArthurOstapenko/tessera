@@ -465,24 +465,30 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
 
 /// K2-form entry names in `prefill.cu` for `$nt` tile rows.
 macro_rules! pre_k2_entry {
-    (@pair $name:literal, $nt:literal, $split:expr) => {
-        [concat!($name, $nt), concat!($name, $nt, "s")][usize::from($split)]
+    (@tri $name:literal, $nt:literal, $si:expr) => {
+        [
+            concat!($name, $nt),
+            concat!($name, $nt, "s"),
+            concat!($name, $nt, "r"),
+        ][$si]
     };
     ($nt:literal, $t:expr) => {{
-        let s = $t.ks > 1;
+        let si = usize::from($t.ks > 1) + 2 * usize::from($t.ks <= 1 && $t.rot_out);
         match ($t.book, $t.bits) {
-            (3 | 5, k2) if $t.a8 != 0 => tessera_cuda_trellis_a8::pre_entry($nt, $t.book, k2, s),
-            (5, _) => pre_k2_entry!(@pair "dtr_pre_m1f_", $nt, s),
-            (3, 3) => pre_k2_entry!(@pair "dtr_pre_pmul_k3_", $nt, s),
-            (3, 4) => pre_k2_entry!(@pair "dtr_pre_pmul_k4_", $nt, s),
-            (3, 5) => pre_k2_entry!(@pair "dtr_pre_pmul_k5_", $nt, s),
-            (3, 6) => pre_k2_entry!(@pair "dtr_pre_pmul_k6_", $nt, s),
-            (3, 9) => pre_k2_entry!(@pair "dtr_pre_pmul_k9_", $nt, s),
-            (3, _) => pre_k2_entry!(@pair "dtr_pre_pmul_k8_", $nt, s),
-            (4, 3) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k3_", $nt, s),
-            (4, _) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k5_", $nt, s),
-            (_, 3) => pre_k2_entry!(@pair "dtr_pre_pmcgx_k3_", $nt, s),
-            (_, _) => pre_k2_entry!(@pair "dtr_pre_pmcgx_k5_", $nt, s),
+            (3 | 5, k2) if $t.a8 != 0 => {
+                tessera_cuda_trellis_a8::pre_entry($nt, $t.book, k2, $t.ks > 1)
+            }
+            (5, _) => pre_k2_entry!(@tri "dtr_pre_m1f_", $nt, si),
+            (3, 3) => pre_k2_entry!(@tri "dtr_pre_pmul_k3_", $nt, si),
+            (3, 4) => pre_k2_entry!(@tri "dtr_pre_pmul_k4_", $nt, si),
+            (3, 5) => pre_k2_entry!(@tri "dtr_pre_pmul_k5_", $nt, si),
+            (3, 6) => pre_k2_entry!(@tri "dtr_pre_pmul_k6_", $nt, si),
+            (3, 9) => pre_k2_entry!(@tri "dtr_pre_pmul_k9_", $nt, si),
+            (3, _) => pre_k2_entry!(@tri "dtr_pre_pmul_k8_", $nt, si),
+            (4, 3) => pre_k2_entry!(@tri "dtr_pre_pmul1x_k3_", $nt, si),
+            (4, _) => pre_k2_entry!(@tri "dtr_pre_pmul1x_k5_", $nt, si),
+            (_, 3) => pre_k2_entry!(@tri "dtr_pre_pmcgx_k3_", $nt, si),
+            (_, _) => pre_k2_entry!(@tri "dtr_pre_pmcgx_k5_", $nt, si),
         }
     }};
 }
@@ -608,6 +614,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     defs.extend((t.out_stream_mb != 8).then_some(("DTR_OUT_STREAM_MB", t.out_stream_mb)));
     defs.extend((t.w_keep_l2 != 0).then_some(("DTR_W_KEEP_L2", t.w_keep_l2)));
     defs.extend((t.a8 != 0).then_some(("DTR_A8", t.a8 as usize)));
+    defs.extend((t.clamp_bits != 0).then_some(("DTR_CLAMP_BITS", t.clamp_bits as usize)));
     if !only_k4 {
         let (bits, book) = if k2 { (t.bits, t.book) } else { pgen_branch(t) };
         defs.extend([
@@ -699,6 +706,7 @@ dtr_mma_kernel! {
             a8: u32,
             out_stream_mb: usize,
             w_keep_l2: usize,
+            clamp_bits: u32,
         }
     }
 }

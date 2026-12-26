@@ -233,6 +233,33 @@ static __device__ __forceinline__ void dtr_load_o4_cs(const mma::o_t* p, float o
 #endif
 }
 
+// Loads per-column or bias-add epilogue terms unless clamped ReLU^2 runs.
+static __device__ __forceinline__ void dtr_load_bias4(
+    const mma::o_t* other, const u8* bias_p, u32 base, u32 mode, bool rot_out, float bias[4]) {
+#if defined(DTR_CLAMP_BITS)
+    (void)other; (void)bias_p; (void)base; (void)mode; (void)rot_out; (void)bias;
+#else
+    u32 eb = epi::code(mode);
+    if (epi::per_col(eb)) trellis::load_o4(other + base, bias);
+    else if (!rot_out && eb == EPI_BIAS_ADD) matmul::load_b4(bias_p, base, epi::bias_bf16(mode), bias);
+#endif
+}
+
+// Applies epilogue, or softcap-clamped ReLU^2 when `DTR_CLAMP_BITS` is set.
+static __device__ __forceinline__ void dtr_epi_rot4(
+    const mma::o_t* other, u64 off, const float b[4], float v[4], u32 mode) {
+#if defined(DTR_CLAMP_BITS)
+    (void)other; (void)off; (void)b; (void)mode;
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        float r = fmaxf(prim::softcap_bits(v[i], u32(DTR_CLAMP_BITS)), 0.0f);
+        v[i] = r * r;
+    }
+#else
+    matmul::apply_epi4(other, off, b, v, mode);
+#endif
+}
+
 // Applies epilogue with optional streaming load for per-output residual.
 static __device__ __forceinline__ void dtr_apply_epi4(
     const mma::o_t* other, u64 off, const float b[4], float v[4], u32 mode, bool cs) {

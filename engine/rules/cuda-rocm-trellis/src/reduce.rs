@@ -53,22 +53,23 @@ pub(crate) fn reduce_load_for(
             "rocm_dtr_reduce_epi",
         )
     } else {
-        prefill_source_with(
-            "dtr_reduce_epi",
-            prefill_defs(
-                false,
-                self.mx8,
-                true,
-                self.min_blocks.map(|v| ("DTR_RED_BLK", v)),
-                [false, self.y_bf16, self.o_bf16],
-            ),
-        )
+        let mut defs = prefill_defs(
+            false,
+            self.mx8,
+            true,
+            self.min_blocks.map(|v| ("DTR_RED_BLK", v)),
+            [false, self.y_bf16, self.o_bf16],
+        );
+        if self.clamp_bits != 0 {
+            defs.push(("DTR_CLAMP_BITS", self.clamp_bits as usize));
+        }
+        prefill_source_with("dtr_reduce_epi", defs)
     },
     launches = cred_launches,
     load = cred_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.ks, self.turned, self.mode, self.mx8, self.min_blocks,
-        self.y_bf16, self.o_bf16, self.rocm.is_some(),
+        self.y_bf16, self.o_bf16, self.clamp_bits, self.rocm.is_some(),
     )),
     unproven,
 )]
@@ -82,6 +83,7 @@ pub(crate) struct TrellisRedEpi {
     pub(crate) min_blocks: Option<u32>,
     pub(crate) y_bf16: bool,
     pub(crate) o_bf16: bool,
+    pub(crate) clamp_bits: u32,
     pub(crate) rocm: RocmSource,
 }
 
@@ -102,6 +104,7 @@ fn cred_load(r: &TrellisRedEpi, _: usize) -> Option<Load> {
     push_epi_reads(&mut load.reads, r.mode, r.o_bf16, r.m, r.n);
     if rot_out(r.mode) {
         load.reads.push((4 * r.n) as f64);
+        load.written = (if r.mx8 { 1 } else { 2 } * r.m * r.n) as f64;
     }
     Some(load)
 }

@@ -279,13 +279,10 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
         }
         return;
     }
-    u32 base = (ob << 7u) + (lane << 2u), eb = epi::code(mode);
+    u32 base = (ob << 7u) + (lane << 2u);
     float sc[4], bias[4] = {}, suh_n[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     trellis::load4(svh + base, sc);
-    if (epi::per_col(eb)) trellis::load_o4(other + base, bias);
-    else if constexpr (!ROT_OUT) {
-        if (eb == EPI_BIAS_ADD) matmul::load_b4(bias_p, base, epi::bias_bf16(mode), bias);
-    }
+    dtr_load_bias4(other, bias_p, base, mode, ROT_OUT, bias);
     if constexpr (ROT_OUT) trellis::load4(reinterpret_cast<const float*>(bias_p) + base, suh_n);
     constexpr u32 E_STEP = ROT_OUT ? ((NT < 4u) ? NT : 4u) : S::EP_STEP;
     bool cs_out = !ROT_OUT && (DTR_OUT_STREAM_MB > 0u) &&
@@ -308,7 +305,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
         prim::block_sync();
         if constexpr (ROT_OUT) {
             u32 n_ti = min(E_STEP, active_ti - h);
-#pragma unroll
+#pragma unroll 1
             for (u32 ti = 0u; ti < E_STEP; ti++) {
                 if (ti >= n_ti) break;
                 u32 r = ((h + ti) << 3u) + j;
@@ -316,7 +313,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
                 if (r < nr) {
                     trellis::load4(&sm.e.out[(ti << 3u) + j][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128);
                     v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-                    matmul::apply_epi4(other, u64(r0 + r) * n + base, bias, v, mode);
+                    dtr_epi_rot4(other, u64(r0 + r) * n + base, bias, v, mode);
                     v[0] *= suh_n[0]; v[1] *= suh_n[1]; v[2] *= suh_n[2]; v[3] *= suh_n[3];
                     trellis::wht128(v, trellis::INV_SQRT128);
                 }
@@ -328,6 +325,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
             const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot);
             for (u32 i = tid; i < n_v4; i += 256u) trellis::store_cs_v4(dst + i, src[i]);
         } else {
+            u32 eb = epi::code(mode);
 #pragma unroll 1
             for (u32 ti = 0u; ti < E_STEP; ti++) {
                 u32 r = ((h + ti) << 3u) + j;
@@ -412,7 +410,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #elif PRE_ONLY_NT == 12
 #define DTR_PK2_BLK DTR_GEN12_BLK
 #elif PRE_ONLY_NT == 8
-#if defined(DTR_GEN8_DEFAULT) && !DTR_MX8 && !DTR_A8 && DTR_PK2_W > 2048u && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(DTR_GEN8_DEFAULT) && !DTR_MX8 && !DTR_A8 && !defined(PRE_ONLY_ROT) && DTR_PK2_W > 2048u && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define DTR_PK2_BLK 3
 #elif defined(DTR_GEN8_DEFAULT) && DTR_PMCGX_PRE
 #define DTR_PK2_BLK 4
@@ -483,13 +481,12 @@ extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_RED_BLK) void dtr_reduc
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, r = (blockIdx.y << 3u) + j;
     bool rot_out = epi::rot_out(mode);
     if (!rot_out && r >= m) return;
-    u32 base = (ob << 7u) + (lane << 2u), eb = epi::code(mode);
+    u32 base = (ob << 7u) + (lane << 2u);
     float v[4] = {};
     if (r < m) {
         float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f}, bias[4] = {};
         if (turned != 0u) trellis::load4(svh + base, sc);
-        if (epi::per_col(eb)) trellis::load_o4(other + base, bias);
-        else if (!rot_out && eb == EPI_BIAS_ADD) matmul::load_b4(bias_p, base, epi::bias_bf16(mode), bias);
+        dtr_load_bias4(other, bias_p, base, mode, rot_out, bias);
         const float* pb = part + u64(ob) * ks * m * 128u + u64(r) * 128u + (lane << 2u);
         for (u32 p = 0u; p < ks; p++) {
             float4 w = trellis::ld_cg_f4(pb + u64(p) * m * 128u);
@@ -500,7 +497,7 @@ extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_RED_BLK) void dtr_reduc
             v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
         }
         u64 off = u64(r) * n + base;
-        matmul::apply_epi4(other, off, bias, v, mode);
+        dtr_epi_rot4(other, off, bias, v, mode);
         if (!rot_out) {
             trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
             return;

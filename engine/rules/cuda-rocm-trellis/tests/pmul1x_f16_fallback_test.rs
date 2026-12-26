@@ -755,3 +755,238 @@ fn k6_buffer_parity() {
         }
     }
 }
+
+/// Builds a shared-expert clamped ReLU^2 chain graph.
+fn shared_chain_graph(d: [u64; 2], clamp: Option<f32>, f: [bool; 3]) -> tessera_graph::Graph {
+    use tessera_graph::DimName::{Ffn, Hidden};
+    use tessera_graph::{DType, EntryKind, PathSeg, Port, Role, TensorType};
+    use tessera_trace::{Act, Linear, Model, Norm};
+    let [res, rms, bf] = f;
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 2048),
+        Dim::fixed(Hidden, d[0]),
+        Dim::fixed(Ffn, d[1]),
+    ]);
+    let wt = |n: &str, ty| m.weight(&[PathSeg::Field(n.into())], ty);
+    let w1 = Linear::of(wt("w1", TensorType::new([Ffn, Hidden], DType::F32)));
+    let w2 = Linear::of(wt("w2", TensorType::new([Hidden, Ffn], DType::F32)));
+    let nw = rms.then(|| Norm::of(wt("nw", TensorType::new([Hidden], DType::F32))));
+    let ty = TensorType::new([Rows, Hidden], DType::F32);
+    let ins = m.entry_many(
+        EntryKind::Forward,
+        &vec![
+            Port {
+                role: Role::Logits,
+                ty
+            };
+            1 + usize::from(res)
+        ],
+    );
+    let h = nw
+        .as_ref()
+        .map_or_else(|| ins[0].clone(), |v| ins[0].rms_norm(v, 1e-5));
+    let mut u = h.matmul(&w1);
+    if let Some(c) = clamp {
+        u = u.scale(c.recip()).act(Act::Tanh).scale(c);
+    }
+    let r = u.act(Act::Relu);
+    let y = r.mul(&r).matmul(&w2);
+    let out = if res { ins[1].add(&y) } else { y };
+    let mut g = m.finish([(Role::Logits, &out)]);
+    if bf {
+        for p in &mut g.entries[0].inputs {
+            p.ty.dtype = DType::Bf16;
+        }
+        for n in &mut g.nodes {
+            if matches!(n.op, Op::Input { entry: 0, .. }) {
+                n.ty.dtype = DType::Bf16;
+            }
+        }
+    }
+    g
+}
+
+#[test]
+fn k6_chain_select() {
+    use tessera_lower::form::{ActDtype, BF16_FORM};
+    use tessera_rule_cases::testing::trellis::{assert_entries, gb10, has_def};
+
+    let k6 = named("trellis_k6_mul1_f16_rot").unwrap();
+    let clamp_def = format!("#define DTR_CLAMP_BITS {}\n", 16.0f32.to_bits());
+    let g_rms = shared_chain_graph([5632, 3584], Some(16.0), [true, true, false]);
+    let g_bf = shared_chain_graph([5632, 3584], Some(16.0), [true, true, true]);
+    let mut pins = Pins::all(k6).pin("nw", BF16_FORM);
+    (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
+    let (sm121, sm120_gpu) = (gb10(), cuda_sm120());
+    let check = |tag: &str, p: &tessera_lower::Plan, want: &[&str], mx8: bool| {
+        assert_entries(tag, p, want);
+        let ns: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
+        let preps = ns.iter().filter(|n| n.starts_with("trellis_prep")).count();
+        assert_eq!(preps, 1, "{tag}");
+        assert!(!ns.iter().any(|n| n.contains("tanh") || n.contains("relu")));
+        assert!(has_def(p, want[0], &clamp_def) && has_def(p, want[0], FORCE_FP16) == !mx8);
+    };
+    type Ks<'a> = &'a [(&'a str, u64)];
+    let (no, s1): (Ks, Ks) = (&[], &[("trellis_turned:splits", 1)]);
+    let (rms1, mx1): (Ks, Ks) = (
+        &[("trellis_turned:prep_rms", 1)],
+        &[("trellis_turned:mx8_f16", 1)],
+    );
+    for (m, ks, w0, w1, mx8) in [
+        (64, no, "dtr_reduce_epi", "dtr_pre_m1f_8s", false),
+        (128, no, "dtr_reduce_epi", "dtr_pre_m1f_16s", false),
+        (192, no, "dtr_pre_m1f_8r", "dtr_pre_m1f_8", false),
+        (256, no, "dtr_pre_m1f_12r", "dtr_pre_m1f_16", false),
+        (2048, no, "dtr_pre_m1f_16r", "dtr_prep_fused_f16", false),
+        (2048, rms1, "dtr_pre_m1f_16r", "dtr_prep_rms_f16", false),
+        (2048, mx1, "dtr_pre_m1f_16r", "dtr_pre_m1f_16", true),
+    ] {
+        let p = low(&g_bf, m, &bf16_dev(&sm121, pins.clone(), ks));
+        check(&format!("m{m}"), &p, &[w0, w1], mx8);
+        if m == 2048 && ks.is_empty() {
+            assert!(has_def(&p, "dtr_pre_m1f_16", "#define Y_BF16 1\n"));
+            assert!(has_def(&p, "dtr_pre_m1f_16", "#define O_BF16 1\n"));
+        }
+    }
+    for (tag, ks, want) in [
+        ("sm120", no, ["dtr_reduce_epi", "dtr_pre_m1f_16s"]),
+        ("sm120_s1", s1, ["dtr_pre_m1f_16r", "dtr_pre_m1f_16"]),
+    ] {
+        let p = low(&g_rms, 256, &bf16_dev(&sm120_gpu, pins.clone(), ks));
+        check(tag, &p, &want, false);
+    }
+    // Unclamped ReLU^2, int8, mixed ABI, and Compute::Exact guards.
+    let g_un = shared_chain_graph([5632, 3584], None, [false, false, false]);
+    let p_un = low(&g_un, 256, &bf16_dev(&sm121, Pins::all(k6), no));
+    assert_entries("unclamped", &p_un, &["dtr_pre_m1f_12r", "dtr_pre_m1f_16"]);
+    assert!(!has_def(&p_un, "dtr_pre_m1f_12r", "#define DTR_CLAMP_BITS"));
+    let mut a8 = bf16_dev(&sm121, Pins::all(k6), no);
+    a8.pins.act_dtypes.dense = ActDtype::Int8;
+    let a8_es = entries(&low(&g_un, 256, &a8), |_| true);
+    assert!(a8_es.iter().any(|e| e.starts_with("dtr_pre_m1f_i8_k12_")));
+    assert!(!a8_es.iter().any(|e| e.ends_with('r')));
+    let mix = Pins::default()
+        .pin("w1", k6)
+        .pin("w2", named("trellis_k4_mul1_rot").unwrap());
+    let mix_es = entries(&low(&g_un, 256, &bf16_dev(&sm121, mix, no)), |_| true);
+    assert!(
+        !mix_es
+            .iter()
+            .any(|e| e.starts_with("dtr_pre_m1f_") && e.ends_with('r'))
+    );
+    let exact = Device::default()
+        .on(sm121)
+        .with_compute(Compute::Exact)
+        .pinned(Pins::all(k6));
+    assert_declined(
+        "k6 exact",
+        &low(&g_un, 256, &exact),
+        &["trellis_mma"],
+        "dtr_",
+    );
+}
+
+#[test]
+fn k6_chain_parity() {
+    use tessera_lower::form::{BF16_FORM, F32_FORM};
+    use tessera_rule_cases::testing::trellis::{assert_parity, live_fp16_cuda};
+    use tessera_testkit::x_pair;
+
+    let Some((settings, plat)) = live_fp16_cuda() else {
+        return;
+    };
+    let k6 = named("trellis_k6_mul1_f16_rot").unwrap();
+    let has_mx8 = plat.row.as_ref().and_then(|r| r.mxfp8_tile).is_some();
+    let mut rng = Noise(0x5EED_C616);
+    let pack = |inp, out, side, r: &mut Noise| {
+        let mut b = tessera_mem::trellis::drawn(24, [1, out, inp], side, &mut || r.word());
+        b.extend(tessera_mem::trellis::turn_scales(inp, out));
+        let w = Tensor::f32(vec![out, inp], k6.unpack_all(&b));
+        (Weight::Packed(k6, b), w)
+    };
+    type Ks<'a> = &'a [(&'a str, u64)];
+    let mut run_set = |[k, h]: [usize; 2],
+                       clamp: Option<f32>,
+                       cases: &[(usize, bool, Ks)],
+                       gpu_ref: bool| {
+        let g_ref = shared_chain_graph([k as u64, h as u64], clamp, [true, false, false]);
+        let g_bf = shared_chain_graph([k as u64, h as u64], clamp, [true, false, true]);
+        let ((pw0, w0), (pw1, w1)) = (pack(k, h, 1, &mut rng), pack(h, k, INPUT_SIDE, &mut rng));
+        for &(m, bf16, ks) in cases {
+            let ((xr, xg), (rr, rg)) = (x_pair(m, k, bf16, &mut rng), x_pair(m, k, bf16, &mut rng));
+            let want = if gpu_ref {
+                let dev = Device::default()
+                    .on(plat.clone())
+                    .pinned(Pins::all(F32_FORM));
+                let mut r = open(low(&g_ref, m as u64, &dev), &settings).unwrap();
+                r.load_weight(0, &Weight::Floats(w0.clone())).unwrap();
+                r.load_weight(1, &Weight::Floats(w1.clone())).unwrap();
+                first_out(&mut *r, &[xr, rr])
+            } else {
+                let ws = [w0.clone(), w1.clone()];
+                tessera_interp::run(&g_ref, &ws, 0, &[xr, rr]).unwrap()[0]
+                    .floats()
+                    .unwrap()
+                    .to_vec()
+            };
+            let mut pins = Pins::all(k6);
+            if bf16 {
+                (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
+            }
+            let g = if bf16 { &g_bf } else { &g_ref };
+            let plan = low(g, m as u64, &bf16_dev(&plat, pins, ks));
+            let preps = plan
+                .steps
+                .iter()
+                .filter(|s| s.kernel.name().starts_with("trellis_prep"))
+                .count();
+            assert_eq!(preps, 1);
+            if let Some(c) = clamp {
+                let def = format!("#define DTR_CLAMP_BITS {}\n", c.to_bits());
+                assert!(cuda_texts(&plan).iter().any(|(_, _, t)| t.contains(&def)));
+            }
+            let mut r = open(plan, &settings).unwrap();
+            r.load_weight(0, &pw0).unwrap();
+            r.load_weight(1, &pw1).unwrap();
+            let got = first_out(&mut *r, &[xg, rg]);
+            let is_mx = ks.iter().any(|&(n, v)| n.ends_with("mx8_f16") && v == 1);
+            assert_parity(
+                &format!("{k}x{h} m={m} bf16={bf16}"),
+                &got,
+                &want,
+                if is_mx { 0.995 } else { 0.9995 },
+            );
+        }
+    };
+    let (no, s1): (Ks, Ks) = (&[], &[("trellis_turned:splits", 1)]);
+    let t96: Ks = &[
+        ("trellis_turned:splits", 1),
+        ("trellis_turned:prefill_tile", 96),
+    ];
+    let (mx, mx_s1): (Ks, Ks) = (
+        &[("trellis_turned:mx8_f16", 1)],
+        &[("trellis_turned:mx8_f16", 1), ("trellis_turned:splits", 1)],
+    );
+    let mut small = Vec::new();
+    for bf in [false, true] {
+        small.extend([
+            (37, bf, no),
+            (37, bf, s1),
+            (65, bf, s1),
+            (130, bf, s1),
+            (211, bf, t96),
+        ]);
+        if has_mx8 {
+            small.extend([(65, bf, mx), (130, bf, mx_s1)]);
+        }
+    }
+    run_set([512, 256], Some(16.0), &small, false);
+    run_set([512, 256], None, &[(65, false, s1)], false);
+    let tp2 = [
+        (64, false, no),
+        (256, false, no),
+        (64, true, no),
+        (256, true, no),
+    ];
+    run_set([5632, 3584], Some(16.0), &tp2, true);
+}
