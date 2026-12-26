@@ -18,7 +18,7 @@ fn marks_restore_prefixes() {
     let head: Vec<u32> = (0..8).map(|i| (i * 7 + 3) % 50 + 1).collect();
     let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
     let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
+    let mut batch = marked(&mut engine, Some(1 << 30));
     answer(&mut batch, ask([4, 9, 2]));
     let (tx, rx) = std::sync::mpsc::channel();
     batch.submit(
@@ -44,7 +44,7 @@ fn marks_restore_prefixes() {
 fn marks_keep_tails() {
     let open = small_inkling(2, 32, 47, "");
     let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
+    let mut batch = marked(&mut engine, Some(1 << 30));
     let firsts: Vec<Vec<u32>> = (0..3)
         .map(|k| collect_ids(&answer(&mut batch, talk(k))))
         .collect();
@@ -62,14 +62,14 @@ fn marks_keep_tails() {
 fn marks_tight_budget() {
     let open = small_inkling(1, 32, 61, "");
     let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
+    let mut batch = marked(&mut engine, Some(1 << 30));
     answer(&mut batch, talk(0));
     answer(&mut batch, talk(1));
     // Room for exactly one tail.
     let room = batch.marks_held();
     assert!(room > 0);
     let mut engine = open();
-    let mut batch = marked(&mut engine, room);
+    let mut batch = marked(&mut engine, Some(room));
     let first = collect_ids(&answer(&mut batch, talk(0)));
     answer(&mut batch, talk(1));
     let more = [&talk(0)[..], &first[..], &[9]].concat();
@@ -86,7 +86,7 @@ fn marks_save_last() {
     let head: Vec<u32> = (0..8).map(|i| (i * 3 + 5) % 50 + 1).collect();
     let held = |most| {
         let mut engine = open();
-        let mut batch = marked(&mut engine, 1 << 30);
+        let mut batch = marked(&mut engine, Some(1 << 30));
         for most in [1, most] {
             batch.submit(req(&head, most), Box::new(|_| true));
             while batch.step().unwrap() {}
@@ -106,7 +106,7 @@ fn marks_skip_images() {
     let head: Vec<u32> = (0..8).map(|i| (i * 7 + 3) % 50 + 1).collect();
     let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
     let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
+    let mut batch = marked(&mut engine, Some(1 << 30));
     for tail in [[4, 9, 2], [5, 1, 7]] {
         let mut r = req(&ask(tail), 3);
         r.visual = Some(image());
@@ -128,19 +128,26 @@ fn small_inkling(seqs: u64, context: u64, seed: u64, shape: &str) -> impl Fn() -
     let mut c = inkling2::Config::small();
     (c.stack.max_seqs, c.stack.max_context) = (seqs, context);
     let g = inkling2::stepper::<Plain>(&c);
+    opener(g, seed, context as usize, shape)
+}
+
+/// Host engines of `g` with knobs `shape`.
+fn opener(g: Graph, seed: u64, context: usize, shape: &str) -> impl Fn() -> Engine + use<> {
     let w = weights(&g, &mut Noise(seed));
     let mut recipe = Recipe::default();
     if !shape.is_empty() {
         recipe.shape.parse(shape).unwrap();
     }
-    move || open_engine(&g, &w, context as usize, &recipe, &host_settings())
+    move || open_engine(&g, &w, context, &recipe, &host_settings())
 }
 
-/// A reusing batch on `engine` with `budget` bytes of marks.
-fn marked(engine: &mut Engine, budget: usize) -> Batch<'_> {
+/// A reusing batch on `engine`, with `budget` mark bytes.
+fn marked(engine: &mut Engine, budget: Option<usize>) -> Batch<'_> {
     let mut batch = Batch::new(engine, Box::new(Fair));
     batch.reuse();
-    assert!(batch.mark_prefixes(budget));
+    if let Some(budget) = budget {
+        assert!(batch.mark_prefixes(budget));
+    }
     batch
 }
 
@@ -160,19 +167,9 @@ fn talk(k: u32) -> Vec<u32> {
 #[test]
 fn snap_floor_waits() {
     use tessera_models::qwen4_exp::{Config as Q4, Moe, stepper as q4};
-    let open = |g: &Graph, w: &[tessera_interp::Tensor], floor: u32| {
-        let mut shape = tessera_lower::Knobs::default();
-        shape.parse(&format!("kv:snap_floor_mib={floor}")).unwrap();
-        let recipe = Recipe {
-            shape,
-            ..Recipe::default()
-        };
-        tessera_engine::testing::open_engine(g, w, 16, &recipe, &host_settings())
-    };
-    let g = q4::<Moe>(&Q4::tiny());
-    let w = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(3));
-    for (floor, saved) in [(0, true), (u32::MAX, false)] {
-        let mut e = open(&g, &w, floor);
+    let floor = |f: u32| format!("kv:snap_floor_mib={f}");
+    for (f, saved) in [(0, true), (u32::MAX, false)] {
+        let mut e = opener(q4::<Moe>(&Q4::tiny()), 3, 16, &floor(f))();
         let got = [
             e.copy_state(0, 4, true),
             e.copy_state(0, 4, false),
@@ -181,8 +178,9 @@ fn snap_floor_waits() {
         assert_eq!(got.map(Result::unwrap), [saved, saved, true]);
     }
     // Zero-byte snapshots pass under any floor.
-    let (g, w) = tessera_engine::testing::toy_decoder(4, 64, 5);
-    assert!(open(&g, &w, u32::MAX).copy_state(0, 4, true).unwrap());
+    let (g, _) = tessera_engine::testing::toy_decoder(4, 64, 5);
+    let mut e = opener(g, 5, 16, &floor(u32::MAX))();
+    assert!(e.copy_state(0, 4, true).unwrap());
 }
 
 /// Bounded engines of `g`, plain when no config.
@@ -209,14 +207,7 @@ fn band_case(open: &impl Fn(Option<BoundedKvConfig>) -> Engine, marks: bool, hit
     };
     let mut engine = open(Some(cfg));
     assert!(engine.bounded_plan().is_some());
-    let mut batch = match marks {
-        true => marked(&mut engine, 1 << 30),
-        false => {
-            let mut batch = Batch::new(&mut engine, Box::new(Fair));
-            batch.reuse();
-            batch
-        }
-    };
+    let mut batch = marked(&mut engine, marks.then_some(1 << 30));
     answer(&mut batch, ask(3));
     answer(&mut batch, ask(5));
     let events = answer(&mut batch, ask(7));

@@ -8,29 +8,37 @@ use tessera_lower::{Compute, Pins, Recipe, Settings, kept};
 use tessera_rules as _;
 use tessera_testkit::Scratch;
 
+/// Ids, kept rows and store stats of one reusing run.
 fn ssd_run(
     (g, w, prompt): (&Graph, &[Tensor], &[u32]),
     recipe: &Recipe,
     store: &KvConfig,
-) -> (Vec<u32>, StoreStats) {
+) -> (Vec<u32>, Option<usize>, StoreStats) {
     let cpu = Settings {
         backend: Pick::Cpu,
         ..Settings::default()
     };
     let mut e = open_engine(g, w, 64, recipe, &cpu);
     e.set_kv_store(store).unwrap();
-    let (toks, _) = run_reuse(&mut e, prompt, 3);
-    let st = e.kv_store_stats().unwrap();
-    (toks, st)
+    let (toks, kept) = run_reuse(&mut e, prompt, 3);
+    (toks, kept, e.kv_store_stats().unwrap())
+}
+
+/// A paged recipe and an SSD store in scratch.
+fn paged_ssd(name: &str, size: &str) -> (Recipe, KvConfig, Scratch) {
+    let dir = Scratch::new(name);
+    let spec = format!("ssd:{},size={size},persist=on,keep=all", dir.display());
+    let recipe = Recipe {
+        kept: &kept::PAGED16,
+        ..Recipe::default()
+    };
+    (recipe, KvConfig::parse(&spec).unwrap(), dir)
 }
 
 #[test]
 fn disk_recipe_isolation() {
     let (g, w) = toy_decoder(2, 64, 71);
-    let base = Recipe {
-        kept: &kept::PAGED16,
-        ..Recipe::default()
-    };
+    let (base, store, _dir) = paged_ssd("disk-recipe", "16M");
     let prompt: Vec<u32> = (0..35).map(|i| 1 + i % 7).collect();
     let bf16 = Recipe {
         compute: Compute::Bf16,
@@ -43,81 +51,51 @@ fn disk_recipe_isolation() {
         },
         ..base.clone()
     };
-    let mut mixed_a = base.clone();
-    mixed_a.pins.mixed.insert("w0".into(), vec![2, 4]);
-    let mut mixed_b = base.clone();
-    mixed_b.pins.mixed.insert("w0".into(), vec![4, 2]);
-    let dir = Scratch::new("disk-recipe");
-    let spec = format!("ssd:{},size=16M,persist=on,keep=all", dir.display());
-    let store = KvConfig::parse(&spec).unwrap();
+    let mixed = |split: Vec<u32>| {
+        let mut r = base.clone();
+        r.pins.mixed.insert("w0".into(), split);
+        r
+    };
+    let scaled = |scale: f32| {
+        let mut r = base.clone();
+        std::sync::Arc::make_mut(&mut r.pins.input_scales).insert("w0".into(), scale);
+        r
+    };
+    let (mixed_a, mixed_b) = (mixed(vec![2, 4]), mixed(vec![4, 2]));
+    let (cal_a, cal_b) = (scaled(0.125), scaled(0.25));
     let case = (&g, w.as_slice(), prompt.as_slice());
-    let (bf16_toks, s1) = ssd_run(case, &bf16, &store);
-    assert!(s1.saves > 0 && s1.hits == 0);
-    let (exact_toks, s2) = ssd_run(case, &base, &store);
-    assert!(s2.hits == 0 && s2.saves > 0);
-    for (recipe, want) in [(&base, &exact_toks), (&bf16, &bf16_toks)] {
-        let (toks, st) = ssd_run(case, recipe, &store);
-        assert!(st.hits > 0 && st.saves == 0 && &toks == want);
-    }
-    let (_, s3) = ssd_run(case, &act, &store);
-    assert!(s3.hits == 0 && s3.saves > 0);
-    let (ma_toks, s4) = ssd_run(case, &mixed_a, &store);
-    assert!(s4.hits == 0 && s4.saves > 0);
-    let (ma_hit, s5) = ssd_run(case, &mixed_a, &store);
-    assert!(s5.hits > 0 && s5.saves == 0 && ma_hit == ma_toks);
-    let (_, s6) = ssd_run(case, &mixed_b, &store);
-    assert!(s6.hits == 0 && s6.saves > 0);
-    let mut calibrated = base;
-    for (scale, hit) in [(0.125, false), (0.25, false), (0.125, true)] {
-        std::sync::Arc::make_mut(&mut calibrated.pins.input_scales).insert("w0".into(), scale);
-        let (_, stats) = ssd_run(case, &calibrated, &store);
-        assert_eq!(stats.hits > 0, hit);
-        assert_eq!(stats.saves == 0, hit);
+    // A recipe hits the store from its second run.
+    let runs = [&bf16, &base, &base, &bf16, &act, &mixed_a, &mixed_a];
+    let mut first: Vec<(&Recipe, Vec<u32>)> = Vec::new();
+    for recipe in runs.into_iter().chain([&mixed_b, &cal_a, &cal_b, &cal_a]) {
+        let (toks, _, st) = ssd_run(case, recipe, &store);
+        let seen = first.iter().position(|(r, _)| std::ptr::eq(*r, recipe));
+        let hit = seen.is_some();
+        assert_eq!((st.hits > 0, st.saves == 0), (hit, hit));
+        match seen {
+            Some(i) => assert_eq!(toks, first[i].1),
+            None => first.push((recipe, toks)),
+        }
     }
 }
 
 #[test]
 fn stateful_kv_spill_restore() {
-    use tessera_engine::Weight;
-    use tessera_engine::testing::float_weights;
     use tessera_models::qwen4_exp::{Config as Q4, Moe, stepper as q4};
+    use tessera_testkit::{Noise, weights};
     let mut cfg = Q4::tiny();
     cfg.ple = None;
     (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 64);
     let g = q4::<Moe>(&cfg);
-    let w: Vec<Tensor> = float_weights(&g, 7)
-        .into_iter()
-        .map(|w| match w {
-            Weight::Floats(t) => t,
-            _ => unreachable!(),
-        })
-        .collect();
-    let recipe = Recipe {
-        kept: &kept::PAGED16,
-        ..Recipe::default()
-    };
+    let w = weights(&g, &mut Noise(7));
+    let (recipe, store, _dir) = paged_ssd("stateful-kv-store", "32M");
     let prompt: Vec<u32> = (0..35).map(|i| 1 + i % 7).collect();
-    let dir = Scratch::new("stateful-kv-store");
-    let spec = format!("ssd:{},size=32M,persist=on,keep=all", dir.display());
-    let store = KvConfig::parse(&spec).unwrap();
-    let cpu = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut cold = open_engine(&g, &w, 64, &recipe, &cpu);
-    cold.set_kv_store(&store).unwrap();
-    let (toks_cold, kept_cold) = run_reuse(&mut cold, &prompt, 4);
-    let st_cold = cold.kv_store_stats().unwrap();
-    assert!(st_cold.saves > 0 && st_cold.hits == 0);
-    assert_eq!(kept_cold, None);
-
-    let mut warm = open_engine(&g, &w, 64, &recipe, &cpu);
-    warm.set_kv_store(&store).unwrap();
-    let (toks_warm, kept_warm) = run_reuse(&mut warm, &prompt, 4);
-    let st_warm = warm.kv_store_stats().unwrap();
+    let case = (&g, w.as_slice(), prompt.as_slice());
+    let (toks_cold, kept_cold, st_cold) = ssd_run(case, &recipe, &store);
+    assert!(st_cold.saves > 0 && st_cold.hits == 0 && kept_cold.is_none());
+    let (toks_warm, kept_warm, st_warm) = ssd_run(case, &recipe, &store);
     assert!(st_warm.hits > 0 && st_warm.saves == 0);
-    assert_eq!(kept_warm, Some(32));
-    assert_eq!(toks_warm, toks_cold);
+    assert_eq!((kept_warm, toks_warm), (Some(32), toks_cold));
 }
 
 #[test]

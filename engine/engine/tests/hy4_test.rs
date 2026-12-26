@@ -2,7 +2,7 @@
 
 use tessera_engine::hy4::{Config, Engram, PlainLatent, program, stepper};
 use tessera_engine::testing::{argmax_rows, engram_tables, host_settings, open_target, row};
-use tessera_engine::{PleStore, Row, Tensor};
+use tessera_engine::{Engine, PleStore, Row, Tensor};
 use tessera_testkit::{Noise, Scratch, weights};
 
 #[test]
@@ -28,9 +28,18 @@ fn step_matches_forward_engram() {
     let want = fwd_argmax(&cfg, &w, &seq, Some(ple_fwd));
     let mut eng = open_target(&step, &w, 16, &host_settings());
     eng.set_ple(PleStore::open(ple_cfg).unwrap());
-    assert_eq!(eng.step(&all_rows[..4]).unwrap(), want[..4]);
-    for t in 4..ctx {
-        assert_eq!(eng.step(&all_rows[t..t + 1]).unwrap()[0], want[t]);
+    check_steps(&mut eng, &all_rows, &[4], &want);
+}
+
+/// Steps `chunks` of `rows`, then single rows, against `want`.
+fn check_steps(eng: &mut Engine, rows: &[Row], chunks: &[usize], want: &[u32]) {
+    let mut at = 0;
+    for n in chunks.iter().copied().chain(std::iter::repeat(1)) {
+        if at == rows.len() {
+            break;
+        }
+        assert_eq!(eng.step(&rows[at..at + n]).unwrap(), want[at..at + n]);
+        at += n;
     }
 }
 
@@ -68,14 +77,7 @@ fn sparse_step_matches_forward() {
         } else {
             open_target(&step, &w, 16, &host_settings())
         };
-        let mut at = 0;
-        for &n in chunks {
-            assert_eq!(eng.step(&rows[at..at + n]).unwrap(), want[at..at + n]);
-            at += n;
-        }
-        for t in at..ctx {
-            assert_eq!(eng.step(&rows[t..t + 1]).unwrap()[0], want[t]);
-        }
+        check_steps(&mut eng, &rows, chunks, &want);
     }
 }
 
@@ -83,25 +85,10 @@ fn sparse_step_matches_forward() {
 fn hy4_vision_runs() {
     use tessera_engine::hy4::{VisionConfig, vision_program};
     use tessera_engine::progress::Progress;
-    use tessera_engine::{Linear, Model, Recipe, Weight};
+    use tessera_engine::{Linear, Model, Recipe};
     let vc = VisionConfig::small();
     let g = vision_program::<Linear>(&vc);
-    let ws: Vec<Weight> = g
-        .weights
-        .iter()
-        .map(|w| {
-            let shape: Vec<usize> =
-                w.ty.shape
-                    .0
-                    .iter()
-                    .map(|d| d.value(&g.dims, &|_| None).unwrap() as usize)
-                    .collect();
-            Weight::Floats(Tensor::f32(
-                shape.clone(),
-                vec![0.01f32; shape.iter().product()],
-            ))
-        })
-        .collect();
+    let ws = tessera_engine::testing::float_weights(&g, 5);
     let host = host_settings();
     let mut model =
         Model::open_loaded(g, &Recipe::default(), &host, &ws, &Progress::default()).unwrap();

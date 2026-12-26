@@ -29,11 +29,8 @@ fn exact_tail_reuses() {
         };
         let open = || open_engine(&g, &w, 16, &recipe, &settings);
         let fresh = |t: Vec<u32>| {
-            collect_ids(&batch_events(
-                &mut Batch::new(&mut open(), Box::new(Fair)),
-                &t,
-                3,
-            ))
+            let (mut e, b) = (open(), Box::new(Fair));
+            collect_ids(&batch_events(&mut Batch::new(&mut e, b), &t, 3))
         };
         let mut engine = open();
         assert!(engine.stateful());
@@ -152,17 +149,12 @@ fn dense_qsa_matches_forward() {
     );
     let toks = [seq0, seq1].concat();
     let pos: Vec<u32> = (0..2).flat_map(|_| 0..ctx as u32).collect();
-    let plain_out = tessera_interp::run(
-        &fwd,
-        &w,
-        0,
-        &[
-            Tensor::u32(vec![2, ctx], toks.clone()),
-            Tensor::u32(vec![2, ctx], pos.clone()),
-        ],
-    )
-    .unwrap();
-    let plain_logits = plain_out[0].floats().unwrap();
+    let logits = |g: &tessera_graph::Graph, ins: &[Tensor]| -> Vec<f32> {
+        let out = tessera_interp::run(g, &w, 0, ins).unwrap();
+        out[0].floats().unwrap().to_vec()
+    };
+    let ids2 = |t: Vec<u32>| Tensor::u32(vec![2, ctx], t);
+    let plain_logits = &logits(&fwd, &[ids2(toks.clone()), ids2(pos.clone())]);
     for settings in runs() {
         let mut engine = open_target(&step, &w, 16, &settings);
         check_chunked(&mut engine, [&seq0, &seq1], plain_logits, vocab);
@@ -170,22 +162,10 @@ fn dense_qsa_matches_forward() {
     // Diagonal 1D M-RoPE with mask=1 matches text-only forward.
     let diag_mr: Vec<u32> = pos.iter().flat_map(|&p| [p, p, p]).collect();
     let run_mm = |tok_in: Vec<u32>, mr_in: Vec<u32>, emb: Vec<f32>, mk: Vec<f32>| {
-        tessera_interp::run(
-            &mm_fwd,
-            &w,
-            0,
-            &[
-                Tensor::u32(vec![2, ctx], tok_in),
-                Tensor::u32(vec![2, ctx], pos.clone()),
-                Tensor::u32(vec![2, ctx, 3], mr_in),
-                Tensor::f32(vec![2, ctx, hidden], emb),
-                Tensor::f32(vec![2, ctx, 1], mk),
-            ],
-        )
-        .unwrap()[0]
-            .floats()
-            .unwrap()
-            .to_vec()
+        let mr = Tensor::u32(vec![2, ctx, 3], mr_in);
+        let emb = Tensor::f32(vec![2, ctx, hidden], emb);
+        let mk = Tensor::f32(vec![2, ctx, 1], mk);
+        logits(&mm_fwd, &[ids2(tok_in), ids2(pos.clone()), mr, emb, mk])
     };
     let diag = run_mm(
         toks.clone(),
@@ -359,16 +339,7 @@ fn metal_lower() {
         ["int4_g32", "q4_0", "bf16", "fp8", "trellis_k2_mul1"].map(|s| named(s).unwrap());
     let mut pins = Pins::all(bf16).kept(fp8);
     for w in &graph.weights {
-        let mut name = String::new();
-        for s in &w.path {
-            if !name.is_empty() {
-                name.push('.');
-            }
-            match s {
-                PathSeg::Field(f) => name.push_str(f),
-                PathSeg::Index(i) => name.push_str(&i.to_string()),
-            }
-        }
+        let name = PathSeg::dotted(&w.path);
         let dim = |i: usize| w.ty.shape.0[i].value(&graph.dims, &|_| None).unwrap_or(0);
         let form = match () {
             _ if name.contains(".moe.")

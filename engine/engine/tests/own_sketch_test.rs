@@ -1,39 +1,55 @@
 //! Two-rank `ranks:own_sketch` parity against one rank.
 
 use tessera_engine::Engine;
+use tessera_engine::comm::Sockets;
 use tessera_engine::testing::{float_weights, host_settings, loopback_links, row, two_place};
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings};
 
-#[test]
-fn own_sketch_parity() {
-    let ergo = || {
-        let mut c = tessera_models::ergo::Config::ergo_small();
-        (c.stack.hidden, c.stack.head_dim, c.stack.ffn) = (128, 32, 512);
-        (c.dense_ffn, c.shared_ffn, c.experts) = (128, 128, 4);
-        tessera_models::ergo::stepper_rotated(&c)
-    };
-    let cfg = || Settings {
+fn ergo() -> Graph {
+    let mut c = tessera_models::ergo::Config::ergo_small();
+    (c.stack.hidden, c.stack.head_dim, c.stack.ffn) = (128, 32, 512);
+    (c.dense_ffn, c.shared_ffn, c.experts) = (128, 128, 4);
+    tessera_models::ergo::stepper_rotated(&c)
+}
+
+fn cfg() -> Settings {
+    Settings {
         profile: Some(1),
         ..host_settings()
-    };
-    // Sign weights hold units, the stored pack form.
-    let stored = |g: &Graph| {
-        let mut all = float_weights(g, 3);
-        for (w, of) in all.iter_mut().zip(&g.weights) {
-            let signs = tessera_graph::PathSeg::dotted(&of.path).ends_with("signs_out");
-            if let (true, tessera_lower::Weight::Floats(t)) = (signs, w) {
-                let unit: Vec<f32> = t
-                    .floats()
-                    .unwrap()
-                    .iter()
-                    .map(|v| 1f32.copysign(*v))
-                    .collect();
-                *t = tessera_engine::Tensor::f32(t.shape.clone(), unit);
-            }
+    }
+}
+
+/// Sign weights hold units, the stored pack form.
+fn stored(g: &Graph) -> Vec<tessera_lower::Weight> {
+    let mut all = float_weights(g, 3);
+    for (w, of) in all.iter_mut().zip(&g.weights) {
+        let signs = tessera_graph::PathSeg::dotted(&of.path).ends_with("signs_out");
+        if let (true, tessera_lower::Weight::Floats(t)) = (signs, w) {
+            let unit: Vec<f32> = t
+                .floats()
+                .unwrap()
+                .iter()
+                .map(|v| 1f32.copysign(*v))
+                .collect();
+            *t = tessera_engine::Tensor::f32(t.shape.clone(), unit);
         }
-        all
-    };
+    }
+    all
+}
+
+/// A ready rank of the stored Ergo graph over `links`.
+fn ranked(r: &Recipe, [s, c]: [Sockets; 2]) -> Engine {
+    let (g, place) = (ergo(), two_place(true));
+    let w = stored(&g);
+    let mut e = Engine::open_ranked(g, 16, (r, &cfg()), place, s, Box::new(c)).unwrap();
+    e.ready().unwrap();
+    e.load(&w).unwrap();
+    e
+}
+
+#[test]
+fn own_sketch_parity() {
     let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
     let phase = std::cell::Cell::new(0u64);
     // Logit error and sum count. `split` takes two halves.
@@ -51,22 +67,9 @@ fn own_sketch_parity() {
         if phase.get() > 0 {
             r.shape.set("ranks:phase_heavy", phase.get()).unwrap();
         }
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let theirs = r.clone();
-        let peer = std::thread::spawn(move || {
-            let (g, place) = (ergo(), two_place(true));
-            let w = stored(&g);
-            let mut e =
-                Engine::open_ranked(g, 16, (&theirs, &cfg()), place, s1, Box::new(c1)).unwrap();
-            e.ready().unwrap();
-            e.load(&w).unwrap();
-            e.follow().unwrap();
-        });
-        let (g, place) = (ergo(), two_place(true));
-        let w = stored(&g);
-        let mut lead = Engine::open_ranked(g, 16, (&r, &cfg()), place, s0, Box::new(c0)).unwrap();
-        lead.ready().unwrap();
-        lead.load(&w).unwrap();
+        let ([[s0, s1], [c0, c1]], theirs) = (loopback_links(), r.clone());
+        let peer = std::thread::spawn(move || ranked(&theirs, [s1, c1]).follow().unwrap());
+        let mut lead = ranked(&r, [s0, c0]);
         let g = ergo();
         let w = stored(&g);
         let mut alone = Engine::open(g, 16, &r, &cfg()).unwrap();

@@ -1,10 +1,9 @@
 //! Recipe retuning, rank checks and live prefix coalescing tests.
 
-use tessera_engine::comm::Transport;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, open_engine,
-    open_ready, req, row, run_reuse, toy_decoder, two_place,
+    collect_ids, gen_ids, host_settings, kept_k, loopback_links, open_engine, open_on, open_ready,
+    req, row, run_reuse, toy_decoder, two_place,
 };
 use tessera_engine::{Batch, Engine, Event, Fair, Knobs, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
@@ -115,13 +114,7 @@ fn check_ranked_retune() {
     let [[s0, s1], [c0, c1]] = loopback_links();
     let prefill = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
     let decode = [row(0, 4, 4)];
-    let open = |s, c| {
-        let (ctl, cfg): (Box<dyn Transport>, _) = (Box::new(c), (&base, &settings));
-        let mut e = Engine::open_ranked(graph.clone(), 16, cfg, two_place(false), s, ctl).unwrap();
-        e.ready().unwrap();
-        e.load(&float_weights(&graph, 3)).unwrap();
-        e
-    };
+    let open = |s, c| open_ready(graph.clone(), [s, c], (16, &base, &settings), (3, false));
     std::thread::scope(|sc| {
         let follower = sc.spawn(|| {
             let mut e = open(s1, c1);
@@ -134,8 +127,7 @@ fn check_ranked_retune() {
             assert_eq!(idx, cases.len());
         });
         let match_fresh = |lead: &mut Engine| {
-            let mut alone = Engine::open(graph.clone(), 16, &fast, &settings).unwrap();
-            alone.load(&float_weights(&graph, 3)).unwrap();
+            let mut alone = open_on(graph.clone(), None, (16, &fast, &settings), (3, false));
             for rows in [&prefill[..], &decode] {
                 assert_eq!(lead.step(rows).unwrap(), alone.step(rows).unwrap());
             }

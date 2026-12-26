@@ -124,16 +124,12 @@ fn min_tokens_holds() {
         // Zero output head so greedy argmax picks stop token 0.
         zero_last(&mut w);
         let mut engine = open_target(&g, &w, 16, &settings);
-        let mut run = |min_tokens| {
-            gen_ids(
-                &mut engine,
-                Request {
-                    min_tokens,
-                    stop: vec![0],
-                    ..req(&[2, 3], 4)
-                },
-            )
+        let stopped = |min_tokens| Request {
+            min_tokens,
+            stop: vec![0],
+            ..req(&[2, 3], 4)
         };
+        let mut run = |min_tokens| gen_ids(&mut engine, stopped(min_tokens));
         assert!(run(0).is_empty(), "steps={steps:?}");
         let held = run(3);
         assert_eq!(held.len(), 3, "steps={steps:?}");

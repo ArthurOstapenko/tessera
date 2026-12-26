@@ -2,7 +2,8 @@
 
 use tessera_engine::testing::{host_settings, loopback_links, open_on, row};
 use tessera_engine_comm::Sockets;
-use tessera_engine_forward::probe::{Launch, Lowered, Picked};
+use tessera_engine_forward::probe::Launch::{Decode, Prefill};
+use tessera_engine_forward::probe::{Lowered, Picked::Owned};
 use tessera_graph::{DType, DimName, Graph, Op, Parts, PathSeg, Stage, trim};
 use tessera_graph_passes::{
     DEFAULT_MIN_GATHER_ELEMS as MIN_G, MoeShard, OwnOpts, has_owned_router, own_rows_opts,
@@ -30,30 +31,35 @@ fn count_gr(g: &Graph, k: u64) -> [usize; 3] {
     c
 }
 
+fn tp4(g: &Graph, dt: DType) -> Graph {
+    let any = |_: u32, _: &[usize], _: usize, _: usize| true;
+    let sh = shard_with(g, &Parts::even(4), &any, MoeShard::Tp, MIN_G);
+    sh.unwrap().graph.wired(dt)
+}
+
+fn own_rep(sh: &Graph, opts: OwnOpts) -> (Graph, Graph) {
+    let own_router = false;
+    let rep = own_rows_opts(sh, OwnOpts { own_router, ..opts }).unwrap();
+    (own_rows_opts(sh, opts).unwrap(), rep)
+}
+
+fn router_rows(n: u64) -> Recipe {
+    let mut r = Recipe::default();
+    r.shape.set("ranks:own_router_rows", n).unwrap();
+    r
+}
+
 #[test]
 fn tp4_router_rep() {
-    let parts = Parts::even(4);
-    let any = |_: u32, _: &[usize], _: usize, _: usize| true;
     let mut cfg = Config::ds41_flash(16, 1_048_576);
     (cfg.non_bos_guard, cfg.multimodal) = (Some(NonBosGuard::ds41_1214(0)), true);
     let fl = stepper::<Moe>(&cfg);
     let fl_trim = trim(&fl, 0).unwrap();
     let layers = cfg.stack.layers as usize;
     for (g, n) in [(&fl, layers), (&fl_trim, layers - 1)] {
-        let sh = shard_with(g, &parts, &any, MoeShard::Tp, MIN_G)
-            .unwrap()
-            .graph
-            .wired(DType::Fp8);
+        let sh = tp4(g, DType::Fp8);
         for opts in [OwnOpts::attn(0, false), OwnOpts::attn(16_000_000, false)] {
-            let ow = own_rows_opts(&sh, opts).unwrap();
-            let rep = own_rows_opts(
-                &sh,
-                OwnOpts {
-                    own_router: false,
-                    ..opts
-                },
-            )
-            .unwrap();
+            let (ow, rep) = own_rep(&sh, opts);
             assert!(has_owned_router(&ow) && !has_owned_router(&rep));
             assert!(
                 rep.weights
@@ -79,7 +85,6 @@ fn gr_steps(l: &Lowered) -> usize {
 #[test]
 fn tp4_router_parity() {
     let parts = Parts::even(4);
-    let any = |_: u32, _: &[usize], _: usize, _: usize| true;
     let mut sm = Config::ds41_small();
     sm.stack.ffn = 1024;
     sm.non_bos_guard = Some(NonBosGuard {
@@ -87,20 +92,7 @@ fn tp4_router_parity() {
         layers: vec![(1, vec![2, 5]), (3, vec![0])],
     });
     let stp = stepper::<Moe>(&sm);
-    let sh = shard_with(&stp, &parts, &any, MoeShard::Tp, MIN_G)
-        .unwrap()
-        .graph
-        .wired(DType::F32);
-    let opts = OwnOpts::attn(0, false);
-    let ow = own_rows_opts(&sh, opts).unwrap();
-    let rep = own_rows_opts(
-        &sh,
-        OwnOpts {
-            own_router: false,
-            ..opts
-        },
-    )
-    .unwrap();
+    let (ow, rep) = own_rep(&tp4(&stp, DType::F32), OwnOpts::attn(0, false));
     let sizes = [
         (DimName::Seqs, 2),
         (DimName::Context, 16),
@@ -166,55 +158,37 @@ fn ds41_router_switch() {
     // Trimmed final YOCO layer runs on Picks, not Rows.
     let drop = 2 * (layers - 1);
     let probe = lead.probe();
-    let mut cut8 = Recipe::default();
-    cut8.shape.parse("ranks:own_router_rows=8").unwrap();
-    let d4 = probe.explain(&cut8, Launch::Decode(4)).unwrap();
-    let p8 = probe.explain(&cut8, Launch::Prefill(8)).unwrap();
-    assert_eq!((d4.picked, d4.rep_router), (Picked::Owned, true));
-    assert_eq!((p8.picked, p8.rep_router), (Picked::Owned, false));
+    let ex = |r: &Recipe, l| probe.explain(r, l).unwrap();
+    let pick = |l: &Lowered| (l.picked, l.rep_router);
+    let cut8 = |l| ex(&router_rows(8), l);
+    let (d4, p8) = (cut8(Decode(4)), cut8(Prefill(8)));
+    assert_eq!([pick(&d4), pick(&p8)], [(Owned, true), (Owned, false)]);
     assert_eq!(gr_steps(&p8) - gr_steps(&d4), drop);
     assert!(!std::ptr::eq(probe.graph_of(&d4), probe.graph_of(&p8)));
 
-    // Default `ranks:own_router_rows=1024` replicates below 1024.
-    let p8_def = probe
-        .explain(&Recipe::default(), Launch::Prefill(8))
-        .unwrap();
-    assert_eq!((p8_def.picked, p8_def.rep_router), (Picked::Owned, true));
-    assert_eq!(gr_steps(&p8) - gr_steps(&p8_def), drop);
-
-    let mut always_rep = Recipe::default();
-    always_rep.shape.parse("ranks:own_router_rows=0").unwrap();
-    let p8_rep = probe.explain(&always_rep, Launch::Prefill(8)).unwrap();
-    assert_eq!((p8_rep.picked, p8_rep.rep_router), (Picked::Owned, true));
-    assert_eq!(gr_steps(&p8) - gr_steps(&p8_rep), drop);
-
-    let mut always_own = Recipe::default();
-    always_own.shape.parse("ranks:own_router_rows=1").unwrap();
-    let d4_own = probe.explain(&always_own, Launch::Decode(4)).unwrap();
-    assert_eq!((d4_own.picked, d4_own.rep_router), (Picked::Owned, false));
-    assert_eq!(gr_steps(&d4_own) - gr_steps(&d4), drop);
+    // Default `ranks:own_router_rows=1024` and 0 replicate below 1024.
+    for r in [Recipe::default(), router_rows(0)] {
+        let p = ex(&r, Prefill(8));
+        assert_eq!(
+            (pick(&p), gr_steps(&p8) - gr_steps(&p)),
+            ((Owned, true), drop)
+        );
+    }
+    let own = ex(&router_rows(1), Decode(4));
+    assert_eq!(
+        (pick(&own), gr_steps(&own) - gr_steps(&d4)),
+        ((Owned, false), drop)
+    );
 
     // Live 2-rank parity on replicated (M=4) and owned (M=8) routers.
     let rows4: Vec<_> = (0..4u32).map(|p| row(0, (p * 5 + 3) % 32, p)).collect();
     let rows8: Vec<_> = (0..8u32).map(|p| row(1, (p * 7 + 1) % 32, p)).collect();
     for rows in [&rows4[..], &rows8[..]] {
-        let (got, want) = (
-            lead.last_logits(rows).unwrap().0,
-            alone.last_logits(rows).unwrap().0,
-        );
-        let norm = want.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let diff = got
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).powi(2))
-            .sum::<f32>()
-            .sqrt();
-        assert!(
-            diff / norm < 1e-4,
-            "rows={} rel diff {}",
-            rows.len(),
-            diff / norm
-        );
+        let (got, want) = (lead.last_logits(rows), alone.last_logits(rows));
+        let (got, want) = (got.unwrap().0, want.unwrap().0);
+        let sq = |f: &dyn Fn(usize) -> f32| (0..want.len()).map(|i| f(i).powi(2)).sum::<f32>();
+        let rel = (sq(&|i| got[i] - want[i]) / sq(&|i| want[i])).sqrt();
+        assert!(rel < 1e-4, "rows={} rel diff {rel}", rows.len());
     }
     assert_eq!(
         lead.step(&[row(0, 9, 4)]).unwrap(),

@@ -210,7 +210,7 @@ fn sparse_vocab_width_guard() {
 
 #[test]
 fn bias_sync_guards() {
-    use crate::{BoundedKvConfig, BoundedKvMode, Engine, Error, Slot, Weight};
+    use crate::{BoundedKvConfig, BoundedKvMode, Engine, Error, Slot};
     use std::sync::Arc;
     use tessera_mem::Buffer;
     use tessera_run::Error as RunError;
@@ -223,10 +223,7 @@ fn bias_sync_guards() {
         (BoundedKvMode::Merge, 64, 64, 64, 64);
     let mut eng =
         Engine::open_bounded(g.clone(), 512, &Recipe::default(), &host_settings(), bcfg).unwrap();
-    let ws: Vec<_> = weights(&g, &mut Noise(77))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let ws = crate::testing::float_weights(&g, 77);
     eng.load(&ws).unwrap();
     eng.step(&[row(0, 1, 0)]).unwrap();
     let bi = eng.graph.entries[eng.full]
