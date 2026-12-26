@@ -912,7 +912,7 @@ static __device__ __forceinline__ void topk_row_body(
             u32 bmin = 0xffffffffu, bmax = 0u;
             topk_hist_masked<TH>(xr, scan_w, aligned, sm.hist0, sm.prefix, sm.mask, shift, bmask, tid, bmin, bmax);
             prim::block_sync();
-            if (pass == 1u) { topk_minmax_block<WARPS>(bmin, bmax, tid, sm.find.w_sum, sm.w_aux, g_min, g_max); prim::block_sync(); }
+            if (pass == 1u && !TOPK_BF16) { topk_minmax_block<WARPS>(bmin, bmax, tid, sm.find.w_sum, sm.w_aux, g_min, g_max); prim::block_sync(); }
         }
 
         u32 fin = 0u, b = 0u, cnt = 0u, rem = 0u, above = 0u;
@@ -923,8 +923,9 @@ static __device__ __forceinline__ void topk_row_body(
                 sm.prefix |= (b << shift); sm.mask |= (bmask << shift); sm.gt_count += above; sm.need = rem;
                 if (cnt == rem) { sm.mode = 2u; sm.strict_min = (sm.prefix > 0u) ? sm.prefix : 1u; sm.need_eq = 0u; }
                 else if (pass == 2u) { sm.mode = 4u; sm.strict_min = sm.prefix + 1u; sm.thresh = sm.prefix; sm.need_eq = rem; }
-                else if (pass == 1u && g_min == g_max && g_min != 0xffffffffu) {
-                    sm.mode = 4u; sm.strict_min = g_min + 1u; sm.thresh = g_min; sm.need_eq = rem;
+                else if (pass == 1u && (TOPK_BF16 || (g_min == g_max && g_min != 0xffffffffu))) {
+                    u32 th = TOPK_BF16 ? (sm.prefix | ((sm.prefix & 0x80000000u) ? 0u : 0x3ffu)) : g_min;
+                    sm.mode = 4u; sm.strict_min = th + 1u; sm.thresh = th; sm.need_eq = rem;
                 } else {
                     u32 gt_cap = 0u;
                     if (sm.gt_count > 0u) { gt_cap = 32u; while (gt_cap < sm.gt_count) gt_cap <<= 1u; }

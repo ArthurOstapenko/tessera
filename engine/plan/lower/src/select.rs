@@ -189,24 +189,28 @@ pub(crate) fn select_with(
             }
         }
     }
-    let winners: Vec<Option<(&'static str, u32)>> = own
+    let winners: Vec<_> = own
         .iter()
         .enumerate()
         .map(|(i, z)| {
-            let z = (*z)?;
-            let c = cover.get_best(T(i as u32), z)?;
-            c.builtin.then_some((c.rule, z))
+            let c = cover.get_best(T(i as u32), (*z)?)?;
+            let pf = c.drafts.iter().find_map(|d| {
+                let s = d.if_chosen.as_ref()?;
+                s.3.map(|(f, w)| (s.0, s.1, f.name(), w))
+            });
+            c.builtin.then_some((c.rule, (*z)?, pf))
         })
         .collect();
     for (i, &z) in own.iter().enumerate() {
         let Some(zone) = z else { continue };
-        let idx = i * cover.zone_count + zone as usize;
-        if let Some(Some(choice)) = &mut cover.best[idx] {
-            for d in &mut choice.drafts {
-                if let Some((at, rule, fast)) = d.if_chosen.take()
-                    && winners[at.0 as usize] == Some((rule, zone))
+        if let Some(Some(c)) = &mut cover.best[i * cover.zone_count + zone as usize] {
+            for d in &mut c.drafts {
+                if let Some((at, rule, fast, form)) = d.if_chosen.take()
+                    && let Some((wr, wz, pf)) = winners[at.0 as usize]
+                    && (wr, wz) == (rule, zone)
+                    && form.is_none_or(|(f, w)| pf == Some((T(i as u32), c.rule, f.name(), !w)))
                 {
-                    d.kernel = fast;
+                    (d.kernel, d.write_form) = (fast, form.and_then(|(f, w)| w.then_some(f)));
                 }
             }
         }
@@ -349,14 +353,12 @@ fn emit_choice(
             });
         }
         // The last launch writes the node's own type.
-        let (form, shape) = match d.writes {
-            Some(w) => {
-                let node = tree.node(w);
-                (node.form, pack_shape(&node.shape, d.len))
-            }
+        let (f, shape) = match d.writes {
+            Some(w) => (tree.node(w).form, pack_shape(&tree.node(w).shape, d.len)),
             None if i == last => (n.form, pack_shape(&n.shape, d.len)),
             None => (form::F32_FORM, pack_shape(&[d.len], d.len)),
         };
+        let form = d.write_form.unwrap_or(f);
         let mut swa_commits = Vec::new();
         let target = match append {
             Some(index) if i == last => {

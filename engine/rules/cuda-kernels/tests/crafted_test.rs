@@ -666,6 +666,16 @@ fn run_topk(s: &Settings, dev: &Device, rng: &mut Noise, c: TopCase<'_>, b: Back
     ][usize::from(rocm)];
     x[..6].copy_from_slice(&h);
     x[w - 1] = f32::NEG_INFINITY;
+    if r >= 2 && bf16 {
+        for v in &mut x[w..2 * w] {
+            *v = -1.0 - (*v).abs() * 0.125;
+        }
+    }
+    if r >= 3 && bf16 {
+        for (i, v) in x[2 * w..3 * w].iter_mut().enumerate() {
+            *v = [0.0, -0.0, -1.0, 0.5][(i % 7).min(3)];
+        }
+    }
     if rocm && r >= 4 {
         x[3 * w..4 * w].fill(f32::NEG_INFINITY);
         x[3 * w + 7] = 1.5;
@@ -722,6 +732,11 @@ fn cuda_topk_bf16() {
     let f16 = Pins::all(F16_FORM).activations(F16_FORM).outputs(F16_FORM);
     let ns = names(&lp(128, 4096, &base.pinned(f16)));
     assert!(ns.iter().all(|n| !n.starts_with("fast_top_k")));
+}
+#[test]
+fn indexer_bf16_parity() {
+    use tessera_cuda_attention as _;
+    tessera_rule_cases::testing::indexer::indexer_bf16_parity();
 }
 #[test]
 fn rocm_top_k_plans() {

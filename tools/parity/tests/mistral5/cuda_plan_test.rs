@@ -176,3 +176,14 @@ fn k6_wide_plan() {
     assert_eq!(wide_wr(&p_dec), 92);
     assert_eq!(by_name(&p_dec, "trellis_prep_rms"), 0);
 }
+
+#[test]
+fn indexer_bf16_scores() {
+    let g = stepper::<Moe>(&Config::flash(1, 131_072));
+    let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Tp)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    let ow = own_rows(&sh).unwrap();
+    tessera_parity::check_indexer_bf16(&sh, &ow);
+}

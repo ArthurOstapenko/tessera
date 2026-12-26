@@ -54,7 +54,8 @@ static __device__ __forceinline__ bool idx_qt_init_small(
     idx_qt_small_hdr& h, const idx_qt_args& a, u32 tid, u32 row_base, u32 lane) {
     constexpr u32 RPW = 16u / H, CTA_ROWS = 8u * RPW;
     u32 r0 = blockIdx.y * CTA_ROWS;
-    u32 j_begin = blockIdx.x * a.tile_keys, j_end = min(j_begin + a.tile_keys, a.out_keys);
+    u32 lim_keys = idx_eff_out_keys(a.out_keys, a.live_keys);
+    u32 j_begin = blockIdx.x * a.tile_keys, j_end = min(j_begin + a.tile_keys, lim_keys);
     if (r0 >= a.rows || j_begin >= j_end) return false;
     u32 nr = min(a.rows - r0, CTA_ROWS);
     if (tid == 0u) {

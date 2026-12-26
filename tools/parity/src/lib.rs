@@ -32,8 +32,8 @@ pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
 pub use hoist::{
     assert_bit_exact, check_bf16_mxfp8, check_dflash_entry1, check_dflash_lower, check_dflash_tp2,
-    check_dfly_lower, check_entry1_parity, check_kda_multi, check_mistral5_lower,
-    check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
+    check_dfly_lower, check_entry1_parity, check_indexer_bf16, check_kda_multi,
+    check_mistral5_lower, check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
 };
 pub use live::{
     check_dflash_live, check_dfly_live, check_dual_live, check_mtp_live, check_mtp_recurrent,

@@ -1,11 +1,11 @@
 //! Split-width radix top-k for wide rows on CUDA and ROCm.
 
 use tessera_device::Backend;
-use tessera_graph::Order;
-use tessera_lower::form::Load as Stored;
+use tessera_graph::{Order, Stage};
+use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
-    module::LANES, sites,
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    load_key, module::LANES, sites,
 };
 
 const MAX_SPLITS: usize = 64;
@@ -453,6 +453,7 @@ macro_rules! plan_params {
 
 fn plan_drafts(
     tree: &Tree,
+    at: T,
     site: sites::Top,
     mut text: Text,
     plan: &PlanParams,
@@ -509,8 +510,11 @@ fn plan_drafts(
     } else {
         Extent::Fixed(width)
     };
-    let stage = |stage, splits| Topk {
-        text: text.clone(),
+    let stage = |stage, splits, bf16| Topk {
+        text: Text {
+            bf16,
+            ..text.clone()
+        },
         stage,
         rows,
         width,
@@ -519,6 +523,23 @@ fn plan_drafts(
         splits,
         first,
         whole,
+    };
+    let src = match &tree.node(x).term {
+        Term::Stage(Stage::Causal) => tree.node(x).args[0],
+        _ => x,
+    };
+    let can_bf16 = matches!(text.target, Target::Cuda(..))
+        && !text.bf16
+        && first == 0
+        && !tree.output(x)
+        && tree.readers_of(x) == [at]
+        && tree.site::<sites::Hits>(src).is_some();
+    let wrap = |st, sp, d: Draft| {
+        if can_bf16 {
+            d.when_chosen_form((x, "fast_indexer", BF16_FORM, false), stage(st, sp, true))
+        } else {
+            d
+        }
     };
     if splits < 2 {
         if rows < plan.min_row_rows || width < plan.min_row_width {
@@ -533,25 +554,34 @@ fn plan_drafts(
         } else {
             ROW
         };
-        return Some(Ok(vec![Draft::new(
-            stage(kind, 1),
-            [Read::Node(x)],
-            rows * k,
-        )]));
+        let d = Draft::new(stage(kind, 1, text.bf16), [Read::Node(x)], rows * k);
+        return Some(Ok(vec![wrap(kind, 1, d)]));
     }
     let hist_len = text.hist_words(rows, splits);
     let cand_len = rows * text.cand_stride(k);
     Some(Ok(vec![
-        Draft::new(stage(HIST, splits), [Read::Node(x)], hist_len),
-        Draft::new(
-            stage(FILTER, splits),
-            [Read::Node(x), Read::Draft(0)],
-            cand_len,
+        wrap(
+            HIST,
+            splits,
+            Draft::new(stage(HIST, splits, text.bf16), [Read::Node(x)], hist_len),
         ),
-        Draft::new(
-            stage(FINISH, splits),
-            [Read::Node(x), Read::Draft(1)],
-            rows * k,
+        wrap(
+            FILTER,
+            splits,
+            Draft::new(
+                stage(FILTER, splits, text.bf16),
+                [Read::Node(x), Read::Draft(0)],
+                cand_len,
+            ),
+        ),
+        wrap(
+            FINISH,
+            splits,
+            Draft::new(
+                stage(FINISH, splits, text.bf16),
+                [Read::Node(x), Read::Draft(1)],
+                rows * k,
+            ),
         ),
     ]))
 }
@@ -566,7 +596,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     };
     let plan = PlanTune::at(&tree.knobs, target);
     let params = plan_params!(plan, plan.small_target_ctas());
-    plan_drafts(tree, site, text, &params, |d| plan.splits(|| d))
+    plan_drafts(tree, at, site, text, &params, |d| plan.splits(|| d))
 }
 
 fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -578,7 +608,7 @@ fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         bf16: false,
     };
     let params = plan_params!(plan, Some(plan.small_target_ctas()));
-    plan_drafts(tree, site, text, &params, |d| plan.splits(|| d))
+    plan_drafts(tree, at, site, text, &params, |d| plan.splits(|| d))
 }
 
 tessera_device::rocm_rule!("rocm_top_k", check = check_rocm);

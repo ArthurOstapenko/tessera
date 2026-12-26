@@ -163,6 +163,9 @@ pub enum Read {
     Kept(u32),
 }
 
+pub type SwapPeer = (T, &'static str, &'static dyn Load, bool);
+pub(crate) type FormTag = (&'static dyn Load, bool);
+
 /// One launch a rule proposes, writing `len` elements.
 #[derive(Clone, Debug)]
 pub struct Draft {
@@ -179,8 +182,9 @@ pub struct Draft {
     pub scratch: usize,
     /// Zeroed `u32` counter elements needed by this launch.
     pub counters: usize,
+    pub(crate) write_form: Option<&'static dyn Load>,
     /// Alternate kernel used when `rule` wins `at`.
-    pub(crate) if_chosen: Option<(T, &'static str, KernelRef)>,
+    pub(crate) if_chosen: Option<(T, &'static str, KernelRef, Option<FormTag>)>,
 }
 
 impl Draft {
@@ -198,6 +202,7 @@ impl Draft {
             also: Vec::new(),
             scratch: 0,
             counters: 0,
+            write_form: None,
             if_chosen: None,
         }
     }
@@ -228,7 +233,13 @@ impl Draft {
 
     /// Uses `kernel` when `rule` wins `at`.
     pub fn when_chosen(mut self, at: T, rule: &'static str, kernel: impl Kernel + 'static) -> Self {
-        self.if_chosen = Some((at, rule, KernelRef::new(kernel)));
+        self.if_chosen = Some((at, rule, KernelRef::new(kernel), None));
+        self
+    }
+
+    /// Uses `k` when peer `(at, rule)` agrees on `(form, writes)`.
+    pub fn when_chosen_form(mut self, to: SwapPeer, k: impl Kernel + 'static) -> Self {
+        self.if_chosen = Some((to.0, to.1, KernelRef::new(k), Some((to.2, to.3))));
         self
     }
 }

@@ -3,7 +3,7 @@
 use crate::{attend_entry, kept_stride, page_shift, plain_io, tune};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Stage};
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::sites::TiledIndexer;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key, sites,
@@ -310,6 +310,23 @@ pub fn indexer_site(tree: &Tree, at: T) -> Option<Result<IndexerSite, String>> {
     }))
 }
 
+fn sole_topk_reader(tree: &Tree, at: T, out_keys: usize) -> Option<T> {
+    if tree.output(at) || out_keys < 4096 {
+        return None;
+    }
+    let readers = tree.readers_of(at);
+    let &[r] = readers.as_slice() else {
+        return None;
+    };
+    let top = tree.site::<sites::Top>(r)?;
+    (top.x == at
+        && top.first == 0
+        && top.width == out_keys
+        && (33..=2048).contains(&top.k)
+        && top.width > top.k)
+        .then_some(r)
+}
+
 pub(crate) fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let site = match indexer_site(tree, at)? {
         Ok(site) => site,
@@ -366,7 +383,30 @@ pub(crate) fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         skip_tail,
         entry,
     };
-    Some(site.draft((tk, qt), entry, make))
+    let mut drafts = match site.draft((tk, qt), entry, make) {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    if tune.bf16_scores() != 0
+        && !site.idx.y_bf16
+        && let Some(top_node) = sole_topk_reader(tree, at, out_keys)
+    {
+        let bf16_idx = TiledIndexer {
+            tile_keys: tk,
+            y_bf16: true,
+            ..site.idx
+        };
+        let bf16_skip =
+            site.idx.keys.runtime() && tree.node(at).extents.last() == Some(&site.idx.keys);
+        let bf16_k = FastIndexer {
+            skip_tail: skip_tail || bf16_skip,
+            ..make(bf16_idx, entry.expect("draft checked entry"))
+        };
+        drafts[0] = drafts[0]
+            .clone()
+            .when_chosen_form((top_node, "fast_top_k", BF16_FORM, true), bf16_k);
+    }
+    Some(Ok(drafts))
 }
 
 cuda_rule!("fast_indexer", check = check_indexer);

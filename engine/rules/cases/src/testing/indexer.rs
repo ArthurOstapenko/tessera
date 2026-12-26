@@ -96,3 +96,224 @@ pub fn indexer_parity(
         );
     }
 }
+
+/// Checks CUDA BF16 indexer score and top-k parity.
+pub fn indexer_bf16_parity() {
+    use std::collections::HashSet;
+    use tessera_gpukit::platform::Platform;
+    use tessera_graph::DimName::{HeadDim, Heads};
+    use tessera_graph::{Act, DType, Dim, EntryKind::Step, Port, Role::*, TensorType as T};
+    use tessera_lower::Cache;
+    use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+    use tessera_trace::Model;
+
+    let (cap, live, kt) = (4352u64, 2400u32, 2048usize);
+    let mk_g = |tk| {
+        let (b, f) = (Dim::bounded, Dim::fixed);
+        let dims = vec![
+            b(Seqs, 4),
+            b(Rows, 64),
+            b(Context, cap),
+            f(Heads, 8),
+            f(HeadDim, 128),
+        ];
+        let (m, u1) = (Model::new(dims), T::new([Rows], DType::U32));
+        let ft = |ds: &[tessera_graph::DimName]| {
+            let dims: Vec<tessera_graph::DimExpr> = ds.iter().copied().map(Into::into).collect();
+            T::new(dims, DType::F32)
+        };
+        let p = |role, ty| Port { role, ty };
+        let kept = m.kept(ft(&[Seqs, Context, HeadDim]));
+        let wt = T::new(vec![Rows.into(), 1u64.into(), Heads.into()], DType::F32);
+        let ins = [
+            p(Tokens, ft(&[Rows, Heads, HeadDim])),
+            p(Tokens, ft(&[Rows, HeadDim])),
+            p(Tokens, wt),
+            p(Slots, u1.clone()),
+            p(Positions, u1),
+        ];
+        let [q, k, w, sl, pos] = m.entry(Step, ins);
+        let h = q
+            .matmul_rows(&k.append(&kept, [&sl, &pos]).gather(&sl))
+            .act(Act::Relu);
+        let sc = h
+            .permute(&[0, 2, 1])
+            .matmul_rows(&w)
+            .reshape(vec![Rows.into(), Context.into()])
+            .causal(&pos);
+        m.finish([(Logits, &if tk { sc.top_k(kt as u64) } else { sc })])
+    };
+    let (g_tk, g_sc) = (mk_g(true), mk_g(false));
+    let kp = Pins::default().kept(FP8_FORM).activations(BF16_FORM);
+    let sz_m = [(Seqs, 4), (Rows, 37), (Context, cap)];
+    let hd = tuned(
+        &Device::default()
+            .on(Platform::preset("cuda", "sm_121").unwrap())
+            .pinned(kp.clone()),
+        &[
+            "fast_indexer:bf16_scores=1",
+            "fast_indexer:qt_small_heads=1",
+            "fast_top_k:splits=4",
+        ],
+    );
+    let hp = Cache::default()
+        .upto(&g_tk, 0, &sz_m, &[Context], &hd)
+        .unwrap()
+        .0
+        .clone();
+    assert!(
+        hp.steps
+            .iter()
+            .any(|s| s.rule == "fast_indexer" && s.write.form.name() == "bf16")
+    );
+    for e in [
+        "tessera_topk_bf16_hist",
+        "tessera_topk_bf16_filter",
+        "tessera_topk_bf16_finish",
+    ] {
+        assert!(
+            hp.steps.iter().any(|s| s.kernel.source().entry() == e),
+            "{e}"
+        );
+    }
+    let s = tessera_run_device::testing::runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Cuda))
+        .filter(|_| picked() == Some(Backend::Cuda));
+    let Some(set) = s else { return };
+    let mut c0 = Cache::default();
+    let p0 = c0
+        .upto(
+            &g_sc,
+            0,
+            &[(Seqs, 4), (Rows, 1), (Context, cap)],
+            &[Context],
+            &Device::guess(&set),
+        )
+        .unwrap()
+        .0
+        .clone();
+    let d0 = Device::guess(&set).on(open(p0, &set).unwrap().platform());
+    if d0.platform.fp16_tile().is_none() {
+        return;
+    }
+    let (mut rng, warm) = (Noise(9012), [2112u32, 2048, 2240, 2176]);
+    let mut dr = |n, sc| (0..n).map(|_| rng.draw() * sc).collect::<Vec<f32>>();
+    let (wq, ww, wk) = (
+        dr(64 * 8 * 128, 0.5),
+        dr(64 * 8, 0.25),
+        warm.map(|n| dr(n as usize * 128, 0.5)),
+    );
+    let (qm, km, wm) = (dr(37 * 8 * 128, 0.5), dr(37 * 128, 0.5), dr(37 * 8, 0.25));
+    let sm: Vec<u32> = (0..37).map(|i| (i * 3 + (i >> 2)) & 3).collect();
+    let mut cur = warm;
+    let pm: Vec<u32> = sm
+        .iter()
+        .map(|&s| {
+            let p = cur[s as usize];
+            cur[s as usize] += 1;
+            p
+        })
+        .collect();
+    let run_g = |g: &Graph, obf, want_bf: Option<bool>, ks: &[&str]| {
+        let out_f = if obf { BF16_FORM } else { F32_FORM };
+        let d = tuned(&d0.clone().pinned(kp.clone().outputs(out_f)), ks);
+        let (mut c, sz_w) = (Cache::default(), [(Seqs, 4), (Rows, 64), (Context, cap)]);
+        let (pw, bw) = c.upto(g, 0, &sz_w, &[Context], &d).unwrap();
+        let mut r = open(pw.clone(), &set).unwrap();
+        let go = |r: &mut Box<dyn tessera_run::Run>, n, (q, k, w), (sl, ps)| {
+            let t = [
+                Tensor::f32(vec![n, 8, 128], q),
+                Tensor::f32(vec![n, 128], k),
+                Tensor::f32(vec![n, 1, 8], w),
+                Tensor::u32(vec![n], sl),
+                Tensor::u32(vec![n], ps),
+            ];
+            r.run(&t.iter().map(Tensor::view).collect::<Vec<_>>())
+                .unwrap()
+                .remove(0)
+        };
+        for (slot, &len) in warm.iter().enumerate() {
+            for off in (0..len as usize).step_by(64) {
+                r.bind_all(&bw);
+                r.bind(Context, (off + 64) as u32);
+                let kb = wk[slot][off * 128..(off + 64) * 128].to_vec();
+                let ps: Vec<u32> = (off as u32..off as u32 + 64).collect();
+                go(
+                    &mut r,
+                    64,
+                    (wq.clone(), kb, ww.clone()),
+                    (vec![slot as u32; 64], ps),
+                );
+            }
+        }
+        let (pp, bm) = c.upto(g, 0, &sz_m, &[Context], &d).unwrap();
+        if let Some(bf) = want_bf {
+            let wf = if bf { "bf16" } else { "f32" };
+            let ix = pp.steps.iter().find(|s| s.rule == "fast_indexer").unwrap();
+            let tk = pp.steps.iter().find(|s| s.rule == "fast_top_k").unwrap();
+            assert_eq!((ix.write.form.name(), tk.reads[0].form.name()), (wf, wf));
+            assert_eq!(
+                tk.kernel.source().entry().starts_with("tessera_topk_bf16_"),
+                bf
+            );
+        }
+        r.replan(pp).unwrap();
+        r.bind_all(&bm);
+        r.bind(Context, live);
+        go(
+            &mut r,
+            37,
+            (qm.clone(), km.clone(), wm.clone()),
+            (sm.clone(), pm.clone()),
+        )
+    };
+    let rtk = |sc: &[f32]| -> Vec<usize> {
+        (0..37)
+            .flat_map(|r| {
+                let row = &sc[r * cap as usize..r * cap as usize + live as usize];
+                let mut it: Vec<_> = row
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &v)| {
+                        (v.is_finite() || v == f32::INFINITY)
+                            .then_some((if v == 0.0 { 0.0 } else { v }, i))
+                    })
+                    .collect();
+                it.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                (0..kt).map(move |j| it.get(j).map_or(cap as usize, |x| x.1))
+            })
+            .collect()
+    };
+    let bk = [
+        "fast_indexer:qt_small_heads=1",
+        "fast_indexer:qt_tile_keys=64",
+        "fast_top_k:min_row_rows=1",
+        "fast_top_k:min_row_width=2048",
+    ];
+    let (w_bf, w_f32) = (
+        rtk(run_g(&g_sc, true, None, &bk[..2]).floats().unwrap()),
+        rtk(run_g(&g_sc, false, None, &bk[..2]).floats().unwrap()),
+    );
+    for (bf, sp, want) in [(true, "1", &w_bf), (true, "4", &w_bf), (false, "1", &w_f32)] {
+        let (kb, ks) = (
+            format!("fast_indexer:bf16_scores={}", usize::from(bf)),
+            format!("fast_top_k:splits={sp}"),
+        );
+        let ks_all = [bk[0], bk[1], bk[2], bk[3], &kb, &ks];
+        assert_eq!(
+            run_g(&g_tk, false, Some(bf), &ks_all).indices().unwrap(),
+            want.as_slice()
+        );
+    }
+    let hits: usize = (0..37)
+        .map(|r| {
+            let s: HashSet<usize> = w_f32[r * kt..(r + 1) * kt].iter().copied().collect();
+            w_bf[r * kt..(r + 1) * kt]
+                .iter()
+                .filter(|x| s.contains(x))
+                .count()
+        })
+        .sum();
+    assert!(hits as f64 / (37 * kt) as f64 >= 0.995);
+}
