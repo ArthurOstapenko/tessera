@@ -122,3 +122,57 @@ fn sliced_k_shard() {
     sliced_k_head(&stepper::<Moe>(&base), base.stack.hidden as usize);
     sliced_k_rules();
 }
+
+#[test]
+fn k6_wide_plan() {
+    use tessera_lower::form::named;
+    use tessera_models::mistral5::RotatedMoe;
+
+    let g = stepper::<RotatedMoe>(&Config::flash(1, 4096));
+    let k6 = named("trellis_k6_mul1_f16_rot").unwrap();
+    let k2 = named("trellis_k2_mul1_f16").unwrap();
+    let mx8 = named("mxfp8").unwrap();
+    let mut pins = Pins::all(BF16_FORM)
+        .pin("*.wq", mx8)
+        .pin("*.wk", mx8)
+        .pin("*.wv", mx8)
+        .pin("*.wo", mx8)
+        .pin("*.wo_gate", mx8)
+        .pin("*.dense.w*", mx8)
+        .pin("*.down_proj", mx8)
+        .pin("*.up_proj", mx8)
+        .pin("*shared.w*", k6)
+        .pin("*experts.up", k2)
+        .pin("*experts.down", k2)
+        .pin("head", named("int4_g32").unwrap());
+    (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
+    let sh = shard_mode(&g, &Parts::even(2), &pins.shares(&g), MoeShard::Tp)
+        .unwrap()
+        .graph
+        .wired(DType::Fp8);
+    let dev = Device::guess(&Settings::default())
+        .on(Platform::preset("cuda", "sm_121").expect("sm_121 preset"))
+        .with(&Recipe {
+            pins,
+            compute: Compute::Bf16,
+            ..Recipe::default()
+        })
+        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
+        .ranked(vec![0, 1])
+        .as_rank(0);
+    let p_pf = lower(&sh, 0, &[(Seqs, 1), (Rows, 2048), (Context, 4096)], &dev).unwrap();
+    let by_name =
+        |p: &tessera_lower::Plan, n: &str| p.steps.iter().filter(|s| s.kernel.name() == n).count();
+    let wide_wr = |p: &tessera_lower::Plan| {
+        by_name(p, "cuda_wide_write_read_norm") + by_name(p, "cuda_wide_wr2_norm")
+    };
+    assert_eq!(wide_wr(&p_pf), 92);
+    assert_eq!(by_name(&p_pf, "cuda_wide_write"), 0);
+    assert!(by_name(&p_pf, "mix") <= 36);
+    assert_eq!(by_name(&p_pf, "trellis_prep_rms"), 0);
+    assert_eq!(by_name(&p_pf, "trellis_prep_f16"), 36);
+    assert_eq!(entry_count(&p_pf, "dtr_pre_m1f_16r"), 36);
+    let p_dec = lower(&sh, 0, &[(Seqs, 1), (Rows, 1), (Context, 4096)], &dev).unwrap();
+    assert_eq!(wide_wr(&p_dec), 92);
+    assert_eq!(by_name(&p_dec, "trellis_prep_rms"), 0);
+}

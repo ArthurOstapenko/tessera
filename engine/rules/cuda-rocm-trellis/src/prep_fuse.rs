@@ -12,7 +12,7 @@ use tessera_device::cuda_prefixed;
 use tessera_device::epilogue::{
     self, EPI_MUL, EPI_RELU2, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT,
 };
-use tessera_graph::{Order, Stage};
+use tessera_graph::{Op, Order, Stage};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs};
 use tessera_linear::{Epi, is_io, match_cuda_site};
@@ -279,6 +279,15 @@ fn match_norm_input(tree: &Tree, h: T, m: usize, k: usize, allow_bf16: bool) -> 
     } else {
         (src, false)
     };
+    // Keep Mix + RmsNorm intact for fused residual-stream kernels.
+    if !center
+        && w.is_some()
+        && b.is_none()
+        && !tree.root(x)
+        && matches!(tree.node(x).term, Term::Op(Op::Mix(_)))
+    {
+        return None;
+    }
     if tree.elements(x) != len
         || tree.node(x).shape.last() != Some(&k)
         || !is_io(tree.node(x).form, allow_bf16)
