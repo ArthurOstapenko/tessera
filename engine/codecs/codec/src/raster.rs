@@ -47,11 +47,22 @@ pub fn parallel_chunks<T: Send>(
     });
 }
 
+/// Decodes image bytes, turned upright by their EXIF orientation.
+pub fn load_upright(bytes: &[u8]) -> Result<image::DynamicImage, Error> {
+    use image::ImageDecoder as _;
+    let failed = |e: image::ImageError| format!("failed to decode image: {e}");
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    let reader = reader.with_guessed_format().map_err(|e| failed(e.into()))?;
+    let mut decoder = reader.into_decoder().map_err(failed)?;
+    let orientation = decoder.orientation().map_err(failed)?;
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(failed)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 /// Decodes PNG, JPEG, WebP, or GIF bytes into packed RGB.
 pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, Error> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("failed to decode image: {e}"))?
-        .into_rgb8();
+    let img = load_upright(bytes)?.into_rgb8();
     let (width, height) = (img.width() as usize, img.height() as usize);
     if width == 0 || height == 0 {
         return Err("image has zero dimension".into());
