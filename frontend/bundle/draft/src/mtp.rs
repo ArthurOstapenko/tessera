@@ -199,9 +199,21 @@ pub fn load(
     let hint = format!(
         "checkpoint lacks complete MTP layer {layer} weights. Drop --mtp to serve the target model alone."
     );
-    let pins = repack::pins(&g, off.as_ref(), 1, &[&rules], |_, _| None)
+    let pins = mla_mtp_pins(&g, off.as_ref(), &[&rules])
         .map_err(|e| tessera_bundle_core::names::context(e, &label, Some(&hint)))?;
     args.finish((mtp_model::tap_layer(&cfg), layer), (g, off, rules, pins))
+}
+
+pub(crate) fn mla_mtp_pins(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]) -> Result<Pins> {
+    let quant = [Repack::body("mxfp8").map(Repack::with_sets)];
+    repack::pins(graph, offer, 1, rules, |path, dims| {
+        let keep = matches!(path, [PathSeg::Field(f)] if f == "embed")
+            || matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
+            || path
+                .iter()
+                .any(|s| matches!(s, PathSeg::Field(f) if f == "indexers"));
+        (!keep).then(|| Repack::first_fit(&quant, dims)).flatten()
+    })
 }
 
 fn load_qwen35(args: &LoadArgs<'_>) -> Result<Mtp> {
