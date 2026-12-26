@@ -14,15 +14,26 @@ use tessera_lower::{
 const KERNEL: &str = include_str!("wide_residual.cu");
 const MAX_STREAMS: usize = 8;
 const THREADS: usize = 256;
+const WIDE_THREADS: usize = 512;
 const CACHE_SLOTS: usize = 3;
+const MAX_CACHE_SLOTS: usize = 8;
 
 tessera_device::device_module!(rocm_wr_source = Rocm("wide_residual.kernel", KERNEL));
+
+knob_table! {
+    kernel "wide_residual" as CudaTune;
+    wide_threads = WIDE_THREADS, knob 32..=992;
+}
 
 knob_table! {
     kernel "rocm_wide_residual" as RocmTune;
     waves64 = 4, knob 1..=16;
     cache_slots = CACHE_SLOTS, knob 1..=8;
     waves_per_eu, knob 1..=16, unset;
+}
+
+fn tu_smem_for(threads: usize, cache_slots: usize) -> usize {
+    (threads / 32 + MAX_STREAMS * 3 + cache_slots * 4 * threads) * 4
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,13 +116,15 @@ impl WideSpec {
     }
 
     fn tu_smem(&self) -> usize {
-        (self.threads / 32 + MAX_STREAMS * 3 + self.cache_slots * 4 * self.threads) * 4
+        tu_smem_for(self.threads, self.cache_slots)
     }
 
     fn smem(&self) -> usize {
         match self.kind {
             WideKind::Read => MAX_STREAMS * 4,
-            WideKind::ReadNorm(_) => (self.threads / 32 + MAX_STREAMS) * 4,
+            WideKind::ReadNorm(_) => {
+                (self.threads / 32 + MAX_STREAMS + self.cache_slots * 4 * self.threads) * 4
+            }
             WideKind::Write { .. } => MAX_STREAMS * 2 * 4,
             WideKind::WriteReadNorm { .. } => self.tu_smem(),
         }
@@ -322,7 +335,7 @@ fn spec_load<K: HasWideSpec>(k: &K, _: usize) -> Option<Load> {
     emits = spec_emits,
     emits_at = spec_emits_at,
     needs = needs(Backend::Cuda, self.0.spec.smem(), self.0.spec.threads),
-    source = self.0.port.source(self.0.tune, WideResidual::META[self.0.spec.kind_idx()].1),
+    source = self.source(),
     launches = spec_launches,
     load = spec_load,
     load_key = self.key(),
@@ -345,7 +358,20 @@ impl WideResidual {
     ];
 
     fn key(&self) -> u64 {
-        load_key((self.0.spec.base_key(), self.0.tune))
+        load_key(self.0.spec.base_key())
+    }
+
+    fn source(&self) -> Source {
+        let entry = Self::META[self.0.spec.kind_idx()].1;
+        let spec = self.0.spec;
+        if spec.threads == self.0.tune.threads() && spec.cache_slots == self.0.tune.cache_slots() {
+            return self.0.port.source(self.0.tune, entry);
+        }
+        let defs = [
+            ("WR_THREADS", spec.threads),
+            ("WR_CACHE_SLOTS", spec.cache_slots),
+        ];
+        Source::cuda(cuda_prefixed(self.0.port.module.text(), defs), entry)
     }
 }
 
@@ -746,19 +772,52 @@ fn propose_with<K: Kernel + 'static>(
     propose_wide_read(tree, at, &mk).or_else(|| propose_wide_write(tree, at, &mk))
 }
 
+fn cuda_cfg(tree: &Tree, port: &'static base::Port, spec: WideSpec) -> (base::Tune, usize, usize) {
+    let target = plan_target(tree, spec.rows);
+    let tune = port.tune(&tree.knobs, &target);
+    let d4 = spec.dim / 4;
+    let user_t = tree.knobs.lookup_at("wide_residual", "threads", &target);
+    let user_s = tree
+        .knobs
+        .lookup_at("wide_residual", "cache_slots", &target);
+    let base_t = tune.threads();
+    let threads = match user_t {
+        Some(t) => t,
+        None if d4 > base_t * CACHE_SLOTS => {
+            CudaTune::at(&tree.knobs, target).wide_threads().max(base_t)
+        }
+        None => base_t,
+    };
+    let cache_slots = match user_s {
+        Some(s) => s,
+        None => {
+            let need = d4.div_ceil(threads.max(1));
+            if need <= MAX_CACHE_SLOTS && tu_smem_for(threads, need) <= tree.group_bytes {
+                need
+            } else {
+                0
+            }
+        }
+    };
+    (tune, threads, cache_slots)
+}
+
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
-    let bad = std::cell::Cell::new(None);
+    let bad = std::cell::RefCell::new(None);
     let drafts = propose_with(tree, at, |mut spec| {
-        let tune = port.tune(&tree.knobs, &plan_target(tree, spec.rows));
-        let threads = tune.threads();
+        let (tune, threads, cache_slots) = cuda_cfg(tree, port, spec);
+        let tu = tu_smem_for(threads, cache_slots);
         if !threads.is_multiple_of(32) {
-            bad.set(Some(threads));
+            *bad.borrow_mut() = Some(format!("threads={threads} (requires a multiple of 32)"));
+        } else if tu > tree.group_bytes {
+            *bad.borrow_mut() = Some(format!("smem={tu} exceeds {}", tree.group_bytes));
         }
         spec.threads = threads;
+        spec.cache_slots = cache_slots;
         WideResidual(Ported::new(spec, port, tune))
     })?;
-    Some(match bad.get() {
-        Some(t) => Err(format!("threads={t} (requires a multiple of 32)")),
+    Some(match bad.into_inner() {
+        Some(err) => Err(err),
         None => Ok(drafts),
     })
 }
@@ -782,6 +841,7 @@ kernel_file! {
     check = check,
     concrete {
         threads: WR_THREADS = 256, knob 32..=992;
+        cache_slots: WR_CACHE_SLOTS = 3, knob 0..=8;
     }
     entries {
         threads = 768, rows 1..=16, chip "sm_70";

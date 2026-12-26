@@ -156,12 +156,67 @@ fn check_plans(dev: &Device, ks: [&str; 4]) {
     }
 }
 
+fn check_cuda(g: &Graph, dev: &Device, want: &str, t: usize, cs: usize, sm: usize) -> Option<u64> {
+    let plan = lower(g, 0, &[], dev).expect("lower");
+    let st = plan.steps.iter().find(|s| s.kernel.name() == want).unwrap();
+    let Source::Fixed { text, .. } = st.kernel.source() else {
+        panic!("fixed source")
+    };
+    let s = text[Backend::Cuda];
+    assert!(s.contains(&format!(
+        "#define WR_THREADS {t}\n#define WR_CACHE_SLOTS {cs}\n"
+    )));
+    assert_eq!(
+        (
+            st.kernel.needs().group_bytes,
+            st.kernel.load(0).unwrap().group_bytes
+        ),
+        (sm, sm as f64)
+    );
+    st.kernel.load_key()
+}
+
 #[test]
 fn wide_residual_plans() {
-    let dev = Device::guess(&Settings::default())
-        .on(Platform::preset("cuda", "sm_121").expect("sm_121"))
-        .pinned(Pins::all(BF16_FORM));
+    let cu = include_str!("../src/wide_residual.cu");
+    assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Cuda) == 0);
+    let cuda = |a| {
+        Device::guess(&Settings::default())
+            .on(Platform::preset("cuda", a).expect(a))
+            .pinned(full_pins(BF16_FORM))
+    };
+    let (dev, v100) = (cuda("sm_121"), cuda("sm_70"));
+    let (d768, d0) = (
+        tuned(&dev, &["wide_residual:threads=768"]),
+        tuned(&dev, &["wide_residual:cache_slots=0"]),
+    );
     check_plans(&dev, CUDA_KS);
+    let mut keys = Vec::new();
+    for (r, d, m, dv, k, t, c, sm) in [
+        (4, 3072, Mode::FusedMulti, &dev, CUDA_KS[3], 256, 3, 12_416),
+        (1, 5632, Mode::FusedMulti, &dev, CUDA_KS[3], 512, 3, 24_736),
+        (1, 5632, Mode::ReadNorm, &dev, CUDA_KS[1], 512, 3, 24_672),
+        (4, 12_288, Mode::ReadNorm, &dev, CUDA_KS[1], 512, 0, 96),
+        (4, 8192, Mode::FusedMulti, &dev, CUDA_KS[3], 512, 4, 32_928),
+        (4, 12_288, Mode::FusedMulti, &dev, CUDA_KS[3], 512, 0, 160),
+        (1, 5632, Mode::FusedMulti, &d768, CUDA_KS[3], 768, 2, 24_768),
+        (4, 3072, Mode::FusedMulti, &d0, CUDA_KS[3], 256, 0, 128),
+        (4, 3072, Mode::FusedMulti, &v100, CUDA_KS[3], 768, 1, 12_480),
+    ] {
+        keys.push(check_cuda(&wide_graph(r, 3, d, m), dv, k, t, c, sm));
+    }
+    assert_ne!(keys[1], keys[6]);
+    let g5 = wide_graph(1, 3, 5632, Mode::FusedMulti);
+    for bad in [
+        &["wide_residual:threads=512", "wide_residual:cache_slots=8"][..],
+        &["wide_residual:threads=300"][..],
+    ] {
+        assert!(
+            !planned_kernels(&g5, &tuned(&dev, bad))
+                .iter()
+                .any(|k| k.starts_with("cuda_wide"))
+        );
+    }
 }
 
 fn eval_gpu(
@@ -224,19 +279,41 @@ fn tune_wr(dev: &Device, w: u8, cs: u8) -> Device {
 #[test]
 fn wide_residual_parity() {
     let Some(s) = cuda_settings() else { return };
-    let mut rng = Noise(0x51A0_0777);
+    let (mut rng, f32v) = (Noise(0x51A0_0777), |t: &Tensor| t.view().to_f32().unwrap());
     for (form, tol) in [(F32_FORM, (5e-5, 0.999999)), (BF16_FORM, (3e-2, 0.9998))] {
-        let dev = Device::guess(&s).pinned(Pins::all(form));
-        for case in [
-            (Mode::Read, 1usize, 128usize, CUDA_KS[0]),
-            (Mode::ReadNorm, 4, 3072, CUDA_KS[1]),
-            (Mode::Write, 4, 3072, CUDA_KS[2]),
-            (Mode::FusedSingle, 1, 3072, CUDA_KS[3]),
-            (Mode::FusedMulti, 4, 3072, CUDA_KS[3]),
-            (Mode::FusedMulti, 2, 5632, CUDA_KS[3]),
-            (Mode::FusedMulti, 2, 8192, CUDA_KS[3]),
+        let dev = Device::guess(&s).pinned(full_pins(form));
+        let t768 = tuned(&dev, &["wide_residual:threads=768"]);
+        let unc = tuned(&dev, &["wide_residual:cache_slots=0"]);
+        let u256 = tuned(&unc, &["wide_residual:threads=256"]);
+        for (m, r, d, dv, k) in [
+            (Mode::Read, 1usize, 128usize, &dev, CUDA_KS[0]),
+            (Mode::ReadNorm, 1, 5632, &dev, CUDA_KS[1]),
+            (Mode::ReadNorm, 4, 3072, &dev, CUDA_KS[1]),
+            (Mode::ReadNorm, 3, 5636, &dev, CUDA_KS[1]),
+            (Mode::Write, 4, 3072, &dev, CUDA_KS[2]),
+            (Mode::FusedSingle, 1, 3072, &dev, CUDA_KS[3]),
+            (Mode::FusedMulti, 4, 3072, &dev, CUDA_KS[3]),
+            (Mode::FusedMulti, 1, 5632, &dev, CUDA_KS[3]),
+            (Mode::FusedMulti, 64, 5632, &dev, CUDA_KS[3]),
+            (Mode::FusedMulti, 3, 5636, &dev, CUDA_KS[3]),
+            (Mode::FusedMulti, 2, 8192, &dev, CUDA_KS[3]),
+            (Mode::FusedMulti, 2, 12_288, &dev, CUDA_KS[3]),
+            (Mode::FusedMulti, 5, 5632, &t768, CUDA_KS[3]),
+            (Mode::FusedMulti, 3, 5632, &u256, CUDA_KS[3]),
         ] {
-            run_case(&mut rng, &s, &dev, case, tol);
+            run_case(&mut rng, &s, dv, (m, r, d, k), tol);
+        }
+        for mode in [Mode::ReadNorm, Mode::FusedMulti] {
+            let g = wide_graph(3, 3, 5632, mode);
+            let w = wide_weights(&mut rng, 3, 5632);
+            let mut xs = vec![draw(&mut rng, &[3, 3, 5632], 0.5)];
+            if matches!(mode, Mode::FusedMulti) {
+                xs.push(draw(&mut rng, &[3, 5632], 0.5));
+            }
+            let [(_, a), (_, b)] = [&dev, &unc].map(|d| eval_gpu(&g, d, &s, &w, &xs));
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!(max_abs_diff(&f32v(x), &f32v(y)), 0.0);
+            }
         }
     }
 }
