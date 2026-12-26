@@ -51,59 +51,6 @@ static __device__ __forceinline__ bool mx4_local_expert(
     return local < experts;
 }
 
-// Per-block expert histogram body.
-static __device__ __forceinline__ void mx4_sort_hist_body(
-    u32* sm, const u32* ids, u32* block_hist, u32 total_picks, u32 experts, u32 first,
-    u32 num_blocks) {
-    u32 tid = threadIdx.x;
-    for (u32 e = tid; e < experts; e += blockDim.x) sm[e] = 0u;
-    prim::block_sync();
-    u32 b = blockIdx.x;
-    if (b >= num_blocks) return;
-    u32 lo = 0u, hi = 0u;
-    mx4_pick_span(total_picks, b, num_blocks, lo, hi);
-    for (u32 i = lo + tid; i < hi; i += blockDim.x) {
-        u32 e = 0u;
-        if (mx4_local_expert(ids[i], first, experts, e)) atomicAdd(&sm[e], 1u);
-    }
-    prim::block_sync();
-    u32* dst = block_hist + u64(b) * experts;
-    for (u32 e = tid; e < experts; e += blockDim.x) dst[e] = sm[e];
-}
-
-// Stable per-block scatter body.
-static __device__ __forceinline__ void mx4_sort_scatter_body(
-    u32* cur, const u32* ids, const u32* block_off, const u32* offsets, u32* perm,
-    u32 total_picks, u32 experts, u32 first, u32 num_blocks) {
-    u32 b = blockIdx.x;
-    if (b >= num_blocks) return;
-    u32 tid = threadIdx.x;
-    const u32* bo = block_off + u64(b) * experts;
-    for (u32 e = tid; e < experts; e += blockDim.x) cur[e] = offsets[e] + bo[e];
-    prim::block_sync();
-    if (tid != 0u) return;
-    u32 lo = 0u, hi = 0u;
-    mx4_pick_span(total_picks, b, num_blocks, lo, hi);
-    for (u32 i = lo; i < hi; i++) {
-        u32 e = 0u;
-        if (mx4_local_expert(ids[i], first, experts, e)) perm[cur[e]++] = i;
-    }
-}
-
-// Prefix-scans per-block histograms into `block_off` and `ec`.
-static __device__ __forceinline__ void mx4_scan_expert_blocks(
-    const u32* block_hist, u32* block_off, u32* ec, u32 experts, u32 num_blocks) {
-    for (u32 e = threadIdx.x; e < experts; e += blockDim.x) {
-        u32 total = 0u;
-        for (u32 b = 0u; b < num_blocks; b++) {
-            u64 at = u64(b) * experts + e;
-            block_off[at] = total;
-            total += block_hist[at];
-        }
-        ec[e] = total;
-    }
-}
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
 struct Mx4Epi {
@@ -499,6 +446,13 @@ struct Mx4GuTile {
     u32 e, n0, m0, n_tok, rem_pack;
 };
 
+static __device__ __forceinline__ u32 mx4_div_tk(u32 p, u32 top_k) {
+    if (top_k > 0u && (top_k & (top_k - 1u)) == 0u) return p >> (__ffs(top_k) - 1);
+    if (top_k == 10u) return static_cast<u32>((u64(p) * 0xCCCCCCCDull) >> 35u);
+    if (top_k == 6u) return static_cast<u32>((u64(p) * 0xAAAAAAABull) >> 34u);
+    return p / top_k;
+}
+
 // Swizzles CTA tile, sets epilogue state, maps rows.
 template <u32 BM, u32 BN>
 static __device__ __forceinline__ bool mx4_gu_q_setup(
@@ -516,18 +470,12 @@ static __device__ __forceinline__ bool mx4_gu_q_setup(
     u64 rb = u64(k >> 5u) * u64(DS41_MX4_BLK_B), w_shift = (u64(e) * stride + n0) * rb;
     const u8 *wb0 = wg + w_shift, *wb1 = wu + w_shift;
     u32 tid = threadIdx.x;
-    u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u)
-        ? static_cast<u32>(__ffs(repeat) - 1) : 32u;
     if (tid == 0u) {
         epi = {out_ptr, out_s_ptr, nullptr, perm, start, n_tok, m0, n0, n, 1u, 0u, swiglu_lim};
     }
     if (tid < BM) {
-        u32 t_r = m0 + tid, sr = 0xFFFFFFFFu;
-        if (t_r < n_tok) {
-            u32 p = perm[start + t_r];
-            sr = (shift < 32u) ? (p >> shift) : (p / repeat);
-        }
-        rows[tid] = sr;
+        u32 t_r = m0 + tid;
+        rows[tid] = (t_r < n_tok) ? mx4_div_tk(__ldg(perm + start + t_r), repeat) : 0xFFFFFFFFu;
     }
     prim::block_sync();
     u32 rem_pack = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull)

@@ -56,13 +56,15 @@ pub(crate) fn planar_dmix_ok(
     hq: usize,
     hq_max_rpe: usize,
 ) -> bool {
-    let (res, stripe) = planar_dmix_cfg(s, req, hq, hq_max_rpe);
+    let bf16_out = out.name() == "bf16";
+    let (res, stripe) = planar_dmix_cfg(s, bf16_out, req, hq, hq_max_rpe);
     let align = if res == 2 { stripe } else { TILE };
-    let out_ok = out.name() == "bf16" || (matches!(res, 2 | 3) && out.name() == "f32");
+    let out_ok = bf16_out || (matches!(res, 2 | 3) && out.name() == "f32");
     out_ok && s.n().is_multiple_of(align) && s.k().is_multiple_of(64) && s.k() <= RES_MAX_K
 }
 pub(crate) fn planar_dmix_cfg(
     s: &PickSite,
+    bf16_out: bool,
     req: usize,
     hq: usize,
     hq_max_rpe: usize,
@@ -70,7 +72,8 @@ pub(crate) fn planar_dmix_cfg(
     if req == 3 {
         return (3, TILE);
     }
-    if hq != 0
+    if bf16_out
+        && hq != 0
         && req != 2
         && (!s.n().is_multiple_of(BN_WIDE) || s.rows <= s.count().saturating_mul(hq_max_rpe))
         && s.n().is_multiple_of(TILE)

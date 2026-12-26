@@ -961,19 +961,16 @@ fn planar_guq_parity() {
     let no_dmr = |d: &Device, h: u64| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lo_h(d, h).map(|p| !mx4::has_entry(&p, "ds41_mx4_dmr256p_bf16") && !mx4::has_entry(&p, "ds41_mx4_dmhq64p_bf16")))).unwrap_or(Ok(true)).unwrap_or(true);
     for h in [384u64, 640] { assert!(mx4::has_entry(&lo_h(&d_wd, h).unwrap(), "ds41_mx4_dmhq64p_bf16") && no_dmr(&d_res2, h), "h={h}"); }
     assert!(mx4::has_entry(&lo_h(&d_res2, 512).unwrap(), "ds41_mx4_dmr256p_bf16"), "dmix_res=2 h=512 lowers to dmr256p");
-    for (d, r, tma, m64) in [(&d120, 3072, false, true), (&d120, 4096, true, false), (&d120, 8192, true, false), (&d120, 16_384, true, false), (&d_notma, 8192, false, false), (&d121, 384, false, false), (&d121, 3072, false, false), (&d121, 4096, false, false), (&d121, 8192, true, false), (&d_off, 3072, true, false), (&d_64, 16_384, false, true)] { assert_eq!(gu_cfg(&lo(d, r)), want(tma, m64)); }
+    for (d, r, tma, m64) in [(&d120, 3072, false, true), (&d120, 4096, true, false), (&d120, 8192, true, false), (&d120, 16_384, true, false), (&d_notma, 8192, false, false), (&d121, 384, false, false), (&d121, 3072, false, false), (&d121, 4096, false, false), (&d121, 8192, false, false), (&d121, 16_384, false, false), (&d121, 24_576, true, false), (&d_off, 3072, true, false), (&d_64, 16_384, false, true)] { assert_eq!(gu_cfg(&lo(d, r)), want(tma, m64)); }
     let has_ovr = |p: &Plan, k: &str| p.steps.iter().any(|s| matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].lines().any(|l| l.starts_with(k) && !l.ends_with("0u"))));
     let (p_2k, p_121_8k) = (lo(&d121, 2048), lo(&d121, 8192));
     assert!(mx4::has_entry(&p_2k, "ds41_mx4_dmr256p_sq") && has_def(&p_2k, "DS41_MX4_DMR_BM 64") && has_def(&p_2k, "#define DS41_MX4_DMIX_GN 1") && !has_ovr(&p_2k, "#define DS41_MX4_DMIX_EVICT"));
-    assert!(mx4::has_entry(&p_121_8k, "ds41_mx4_dmr256p_sq") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_GN 2") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_EVICT 1"));
+    assert!(mx4::has_entry(&p_121_8k, "ds41_mx4_dmr256p_sq") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_GN 3") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_EVICT 1"));
     let p_121_8k_off = lo(&mx4::with_knobs(d121.clone(), &["cuda_grouped_mx4:dmix_l2_mib=0"]), 8192);
     assert!(mx4::has_entry(&p_121_8k_off, "ds41_mx4_dmr256p_sq") && !has_ovr(&p_121_8k_off, "#define DS41_MX4_DMIX_GN") && has_def(&p_121_8k_off, "#define DS41_MX4_DMIX_EVICT 1"));
     let d_wd121 = cuda::mx_dev("sm_121", mx4, Compute::Bf16).pinned(mx4::io_pins(mx4, true).pin("wd", mx4p));
     let (d_wd121_off, d_np121) = (mx4::with_knobs(d_wd121.clone(), &["cuda_grouped_mx4:routed_ffn=0"]), sm121_dev(mx4, BF16_FORM));
-    for (h, r) in [(384u64, 128u64), (384, 192), (640, 128), (640, 192), (1408, 128), (1408, 192)] {
-        let gh = mx4::moe_down_graph(r, [16, 6, h, 576], 10.0);
-        assert!(mx4::has_entry(&lower(&gh, 0, &[(Rows, r)], &d_wd121).unwrap(), "ds41_mx4_dmhq64p_sq") && mx4::has_entry(&lower(&gh, 0, &[(Rows, r)], &d_wd121_off).unwrap(), "ds41_mx4_dmhq64p_bf16"));
-    }
+    for (h, r) in [(384u64, 128u64), (384, 192), (640, 128), (640, 192), (1408, 128), (1408, 192)] { let gh = mx4::moe_down_graph(r, [16, 6, h, 576], 10.0); assert!(mx4::has_entry(&lower(&gh, 0, &[(Rows, r)], &d_wd121).unwrap(), "ds41_mx4_dmhq64p_sq") && mx4::has_entry(&lower(&gh, 0, &[(Rows, r)], &d_wd121_off).unwrap(), "ds41_mx4_dmhq64p_bf16")); }
     for r in [1024u64, 2048, 4096, 8192] { let p = lo(&d_np121, r); assert!(!has_ovr(&p, "#define DS41_MX4_DMIX_GN") && has_def(&p, "#define DS41_MX4_DMIX_EVICT 2") == (r <= 1024) && has_def(&p, "#define DS41_MX4_DMIX_EVICT 1") == (r > 1024)); }
     mx4::with_cuda(|cp, run_p| {
         let (mut rng, pins) = (Noise(0x9664_1280), mx4::io_pins(mx4p, true));
@@ -982,12 +979,10 @@ fn planar_guq_parity() {
             (12, 512, 10.0, false, false, 0, false), (32, 512, 0.0, false, false, 0, false), (52, 512, 10.0, false, false, 0, false), (76, 512, 10.0, false, false, 0, false),
             (96, 512, 0.0, false, false, 0, false), (120, 512, 10.0, false, true, 0, false), (140, 512, 10.0, false, false, 0, false), (251, 512, 10.0, true, true, 0, false), (193, 1024, 0.0, false, false, 0, false),
         ] {
-            let b = mx4::moe_down_graph(r, [8, 6, h, 576], lim);
-            let gx = if ab { mx4::with_bias_out(b, h) } else { b };
+            let b = mx4::moe_down_graph(r, [8, 6, h, 576], lim); let gx = if ab { mx4::with_bias_out(b, h) } else { b };
             let kr = format!("cuda_grouped_mx4:gu_bm64_rpe={rpe}");
             let plan = lower(&gx, 0, &[(Rows, r)], &mx4::mx4_dev(&cp, pins.clone(), &[&kr])).unwrap();
-            assert_eq!(gu_cfg(&plan), want(false, m64));
-            assert_eq!(mx4::has_entry(&plan, "ds41_mx4_dmhq64p_sq"), r * 6 <= 8 * 96);
+            assert_eq!(gu_cfg(&plan), want(false, m64)); assert_eq!(mx4::has_entry(&plan, "ds41_mx4_dmhq64p_sq"), r * 6 <= 8 * 96);
             mx4::check_moe_parity(&gx, run_p(plan), mx4, &mut rng, moe_cfg([r as usize, 8, 6, h as usize, 576], true, ab, hot), &format!("pgu r={r} m64={m64}"));
         }
     });

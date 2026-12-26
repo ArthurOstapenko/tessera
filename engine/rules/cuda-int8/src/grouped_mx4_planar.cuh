@@ -444,7 +444,7 @@ static __device__ __forceinline__ void mx4_pl128_epi_1pass(
         }
     }
     prim::block_sync();
-    u32 r0 = tid / 6u, u = tid - r0 * 6u, blk = u >> 1u, sub = u & 1u;
+    u32 r0 = mx4_div_tk(tid, 6u), u = tid - r0 * 6u, blk = u >> 1u, sub = u & 1u;
     u32 col_sm = blk * 36u + (sub << 4u);
     u32 col_gl = (blk << 5u) + (sub << 4u);
     u32 t_r0 = e_m0 + r0;

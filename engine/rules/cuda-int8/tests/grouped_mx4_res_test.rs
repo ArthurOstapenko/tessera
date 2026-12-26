@@ -308,6 +308,10 @@ fn guq_bn128_m64_parity() {
 #[test]
 fn dmr_f32_parity() {
     let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    let g_lo = mx4::moe_down_graph(64, [8, 6, 512, 576], 10.0);
+    let d120_f32 = mx_dev("sm_120", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, false));
+    let p120_f32 = lower(&g_lo, 0, &[(Rows, 64)], &d120_f32).unwrap();
+    assert!(has_entry(&p120_f32, "ds41_mx4_dmr256p_sq_f32"));
     let g = mx4::moe_down_graph(128, [8, 8, 512, 256], 10.0);
     mx4::with_cuda(|cp, run_p| {
         let mut rng = Noise(0xD256_F320);
@@ -342,23 +346,38 @@ fn dmr_f32_parity() {
 fn dmr_slab_l2_parity() {
     let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
     let g_big = mx4::moe_down_graph(8192, [8, 6, 5120, 576], 10.0);
-    let p_121 = lower(&g_big, 0, &[(Rows, 8192)], &mx_dev("sm_121", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, true))).unwrap();
+    let d_121 = mx_dev("sm_121", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, true));
+    let p_121 = lower(&g_big, 0, &[(Rows, 8192)], &d_121).unwrap();
     let s_121 = p_121.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_dmr256p_sq").unwrap();
     let ls_121 = s_121.launches();
     assert!(s_121.kernel.l2_bytes(s_121) > 0 && ls_121.len() > 2);
     assert_eq!(s_121.kernel.l2_window(s_121, 0).unwrap().2, L2Policy::Persist);
     assert_eq!(s_121.kernel.l2_window(s_121, ls_121.len() - 1).unwrap().2, L2Policy::Streaming);
+    // 2D sub-chunking keeps L2 <= 12 MiB on sm_121.
+    let d_f32 = mx_dev("sm_121", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, false));
+    for (m, bf16, want_l) in [(8192u64, true, 15usize), (16_384, true, 21), (24_576, false, 81), (32_768, true, 41), (32_768, false, 121)] {
+        let gm = mx4::moe_down_graph(m, [384, 6, 5120, 576], 10.0);
+        let pm = lower(&gm, 0, &[(Rows, m)], if bf16 { &d_121 } else { &d_f32 }).unwrap();
+        let entry = if bf16 { "ds41_mx4_dmr256p_sq" } else { "ds41_mx4_dmr256p_sq_f32" };
+        let sm = pm.steps.iter().find(|s| s.kernel.source().entry() == entry).unwrap();
+        assert!(sm.kernel.l2_bytes(sm) <= 12 * 1024 * 1024 && sm.launches().len() == want_l, "m={m} bf16={bf16} l={}", sm.launches().len());
+    }
+    let g_e1 = mx4::moe_down_graph(10_000, [1, 1, 5120, 576], 10.0);
+    let p_e1 = lower(&g_e1, 0, &[(Rows, 10_000)], &mx4::with_knobs(d_f32, &["cuda_grouped_mx4:dmix_l2_mib=8"])).unwrap();
+    let s_e1 = p_e1.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_dmr256p_sq_f32").unwrap();
+    assert_eq!(s_e1.launches().len(), 57);
     let p_120 = lower(&g_big, 0, &[(Rows, 8192)], &mx_dev("sm_120", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, true))).unwrap();
     let s_120 = p_120.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_dmr256p_sq").unwrap();
     assert!(s_120.kernel.l2_bytes(s_120) == 0 && s_120.launches().len() == 2);
     let cases = [
-        (512u64, 256u32, 2u32, true, false, 1u32, 1u32, false),
-        (1536, 1024, 2, true, true, 1, 1, true),
-        (512, 256, 2, true, true, 2, 1, true),
-        (512, 256, 2, false, true, 1, 1, true),
-        (512, 128, 3, true, false, 1, 0, false),
+        (512u64, 256u32, 0u32, 2u32, true, false, 1u32, 1u32, false),
+        (1536, 1024, 0, 2, true, true, 1, 1, true),
+        (2048, 768, 64, 2, true, true, 1, 1, true),
+        (512, 256, 64, 2, true, true, 2, 1, true),
+        (512, 256, 64, 2, false, true, 1, 1, true),
+        (512, 128, 0, 3, true, false, 1, 0, false),
     ];
-    let make_case = |(h, slab, res, bf16, ab, fa, rt, _): (u64, u32, u32, bool, bool, u32, u32, bool)| {
+    let make_case = |(h, slab, cm, res, bf16, ab, fa, rt, _): (u64, u32, u32, u32, bool, bool, u32, u32, bool)| {
         let base = mx4::moe_down_graph(128, [8, 6, h, 576], 10.0);
         let gx = if ab {
             let mut gb = mx4::with_bias_out(base, h);
@@ -375,7 +394,8 @@ fn dmr_slab_l2_parity() {
         let ks = [
             format!("cuda_grouped_mx4:routed_ffn={rt}"), "cuda_grouped_mx4:dmhq_max_rpe=0".into(),
             format!("cuda_grouped_mx4:dmix_res={res}"), format!("cuda_grouped_mx4:dmix_slab_n={slab}"),
-            "cuda_grouped_mx4:dmix_l2_mib=16".into(), format!("cuda_grouped_mx4:fuse_add={fa}"),
+            format!("cuda_grouped_mx4:dmix_chunk_m={cm}"),
+            "cuda_grouped_mx4:dmix_l2_mib=12".into(), format!("cuda_grouped_mx4:fuse_add={fa}"),
         ];
         (gx, pins, ks)
     };
@@ -385,12 +405,12 @@ fn dmr_slab_l2_parity() {
         let dev = mx4::with_knobs(mx_dev("sm_121", mx4p, Compute::Bf16).pinned(pins), &refs);
         let plan = lower(&gx, 0, &[(Rows, 128)], &dev).unwrap();
         let st = plan.steps.iter().find(|s| s.kernel.l2_bytes(s) > 0).expect("slab step");
-        assert_eq!(st.kernel.overwrites(), c.4 && c.5 == 2);
+        assert_eq!(st.kernel.overwrites(), c.5 && c.6 == 2);
     }
     mx4::with_cuda(|cp, run_p| {
         let mut rng = Noise(0x51AB_1210);
         for c in cases {
-            let (h, slab, _, bf16, ab, fa, _, graphs) = c;
+            let (h, slab, cm, _, bf16, ab, fa, _, graphs) = c;
             let (gx, pins, ks) = make_case(c);
             let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
             let plan = lower(&gx, 0, &[(Rows, 128)], &mx4::mx4_dev(&cp, pins, &refs)).unwrap();
@@ -400,7 +420,7 @@ fn dmr_slab_l2_parity() {
             exe.launching(Launching { graphs, pdl: false });
             let mut cfg = moe_cfg([128, 8, 6, h as usize, 576], ab, true);
             cfg.bf16 = bf16;
-            mx4::check_moe_parity(&gx, exe, mx4, &mut rng, cfg, &format!("slab h={h} s={slab} f={fa}"));
+            mx4::check_moe_parity(&gx, exe, mx4, &mut rng, cfg, &format!("slab h={h} s={slab} cm={cm} f={fa}"));
         }
     });
 }

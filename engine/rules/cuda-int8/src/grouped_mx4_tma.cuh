@@ -243,7 +243,7 @@ static __device__ __forceinline__ void tma_produce(
     u32 total_m = tile_meta[0], k_blks = k >> 5u, k_steps = k >> 7u;
     u32 n_tiles = n / 96u, total_tiles = total_m * n_tiles;
     u64 xs_str = mx4_xs_stride(k_blks);
-    u64 pol_ev = mx4_evict_pol(), pol_norm = mx4_norm_pol(), pol_last = mx4_evict_last_pol();
+    u64 pol_ev = mx4_evict_pol(), pol_norm = mx4_norm_pol();
     u32 p_sc = 1u, p_t = 0u;
     for (;;) {
         u32 tile_id = 0xFFFFFFFFu;
@@ -272,15 +272,21 @@ static __device__ __forceinline__ void tma_produce(
             tma_pf_3d(wu_map, 0u, n0, e);
         }
         int my_r[4];
+        uint4 sv_cur[4];
 #pragma unroll
         for (u32 j = 0u; j < 4u; j++) {
             u32 r = (j << 5u) + lane;
-            int sr = (r < rem_tok) ? static_cast<int>(perm[start + m0 + r] / repeat) : -1;
+            int sr = (r < rem_tok)
+                ? static_cast<int>(mx4_div_tk(__ldg(perm + start + m0 + r), repeat))
+                : -1;
             my_r[j] = sr;
             sm.rows[r] = sr;
+            sv_cur[j] = (sr >= 0 && k_steps > 0u)
+                ? mx4_ld_ev256_4(x_s + u64(sr) * xs_str, pol_norm)
+                : make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
         }
         __syncwarp();
-        u64 a_pol = (n_tok <= (n_tiles << 6u)) ? pol_last : pol_norm;
+        u64 a_pol = (n0 + 96u < n) ? pol_norm : pol_ev;
 #pragma unroll 1
         for (u32 ks = 0u; ks < k_steps; ks++) {
             u32 st = ks & 1u, eph = ((ks >> 1u) & 1u) ^ 1u;
@@ -302,8 +308,8 @@ static __device__ __forceinline__ void tma_produce(
                 }
                 for (u32 g = 0u; g < g4_cnt; g++) {
                     u32 r = g << 2u;
-                    tma_cp_g4h(&sm.sa[st][r][0], xq_map, k_elem,
-                               sm.rows[r], sm.rows[r + 1u], sm.rows[r + 2u], sm.rows[r + 3u],
+                    int4 rv = *reinterpret_cast<const int4*>(&sm.rows[r]);
+                    tma_cp_g4h(&sm.sa[st][r][0], xq_map, k_elem, rv.x, rv.y, rv.z, rv.w,
                                &sm.full[st], a_pol);
                 }
                 if (m0 == 0u && load_sc && ks + 4u < k_steps) {
@@ -313,19 +319,23 @@ static __device__ __forceinline__ void tma_produce(
                 }
             }
             if (load_sc) {
-                u32 ks_off = ks << 2u;
 #pragma unroll
                 for (u32 j = 0u; j < 4u; j++) {
-                    u32 r = (j << 5u) + lane;
-                    int sr = my_r[j];
-                    uint4 sv = (sr >= 0)
-                        ? __ldg(reinterpret_cast<const uint4*>(x_s + u64(sr) * xs_str + ks_off))
-                        : make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
-                    *reinterpret_cast<uint4*>(&sm.sxs[p_sc][r][0]) = sv;
+                    *reinterpret_cast<uint4*>(&sm.sxs[p_sc][(j << 5u) + lane][0]) = sv_cur[j];
                 }
             }
             __syncwarp();
             if (lane == 0u) tma_mbar_arr(&sm.full[st]);
+            if ((ks & 3u) == 1u && ks + 3u < k_steps) {
+                u32 ks_off = (ks + 3u) << 2u;
+#pragma unroll
+                for (u32 j = 0u; j < 4u; j++) {
+                    int sr = my_r[j];
+                    sv_cur[j] = (sr >= 0)
+                        ? __ldg(reinterpret_cast<const uint4*>(x_s + u64(sr) * xs_str + ks_off))
+                        : make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+                }
+            }
         }
         p_t++;
     }
