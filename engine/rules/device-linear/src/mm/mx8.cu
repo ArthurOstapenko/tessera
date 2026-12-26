@@ -651,24 +651,21 @@ extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_NORM_BLK) void tesser
         TESSERA_PDL(); MX8_BODY((mx8_r64_s512<BM, true, K512, true>(xpre, w, other, out, part, cnt, m, n, k, mode, ks)), \
             ((void)xpre, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode, (void)ks, (void)part, (void)cnt)); }
 // Pre-quantized 32x64 and 64x64 MXFP8 matmul for small batches.
+#define MX8_CAT2(a, b) a##b
+#define MX8_CAT(a, b) MX8_CAT2(a, b)
 #if defined(MM_MX8_PLANAR)
-MX8_R64_DEF(tessera_mm_mxfp8p_r64_mx8, 64u, true)
-MX8_R64_DEF(tessera_mm_mxfp8p_r64_mx8_k256, 64u, false)
-MX8_R64_SK_DEF(tessera_mm_mxfp8p_r64_mx8_sk, 64u, true)
-MX8_R64_SK_DEF(tessera_mm_mxfp8p_r64_mx8_k256_sk, 64u, false)
-MX8_R64_DEF(tessera_mm_mxfp8p_r32_mx8, 32u, true)
-MX8_R64_DEF(tessera_mm_mxfp8p_r32_mx8_k256, 32u, false)
-MX8_R64_SK_DEF(tessera_mm_mxfp8p_r32_mx8_sk, 32u, true)
-MX8_R64_SK_DEF(tessera_mm_mxfp8p_r32_mx8_k256_sk, 32u, false)
+#define MX8_R64_NM(s) MX8_CAT(tessera_mm_mxfp8p_, s)
 #else
-MX8_R64_DEF(tessera_mm_mxfp8_r64_mx8, 64u, true)
-MX8_R64_DEF(tessera_mm_mxfp8_r64_mx8_k256, 64u, false)
-MX8_R64_SK_DEF(tessera_mm_mxfp8_r64_mx8_sk, 64u, true)
-MX8_R64_SK_DEF(tessera_mm_mxfp8_r64_mx8_k256_sk, 64u, false)
-MX8_R64_DEF(tessera_mm_mxfp8_r32_mx8, 32u, true)
-MX8_R64_DEF(tessera_mm_mxfp8_r32_mx8_k256, 32u, false)
-MX8_R64_SK_DEF(tessera_mm_mxfp8_r32_mx8_sk, 32u, true)
-MX8_R64_SK_DEF(tessera_mm_mxfp8_r32_mx8_k256_sk, 32u, false)
+#define MX8_R64_NM(s) MX8_CAT(tessera_mm_mxfp8_, s)
+#endif
+MX8_R64_DEF(MX8_R64_NM(r64_mx8), 64u, true)
+MX8_R64_DEF(MX8_R64_NM(r64_mx8_k256), 64u, false)
+MX8_R64_SK_DEF(MX8_R64_NM(r64_mx8_sk), 64u, true)
+MX8_R64_SK_DEF(MX8_R64_NM(r64_mx8_k256_sk), 64u, false)
+MX8_R64_DEF(MX8_R64_NM(r32_mx8), 32u, true)
+MX8_R64_DEF(MX8_R64_NM(r32_mx8_k256), 32u, false)
+MX8_R64_SK_DEF(MX8_R64_NM(r32_mx8_sk), 32u, true)
+MX8_R64_SK_DEF(MX8_R64_NM(r32_mx8_k256_sk), 32u, false)
 #define MX8_R64_M2_DEF(NAME, BM, SPLIT, K512, EP, PART, CNT, KS, EU) \
     extern "C" __global__ __launch_bounds__(MM_MX8_THREADS, MM_MX8_R64_BLK) void NAME( \
         const float* xpre, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1, u32 m, u32 n0, u32 n1, u32 k EP) { \
@@ -689,13 +686,13 @@ MX8_R64_SK_DEF(tessera_mm_mxfp8_r32_mx8_k256_sk, 32u, false)
 #define MX8_R64_SK_P , u32 ks, float* part, u32* cnt
 #define MX8_R64_SK_U , (void)ks, (void)part, (void)cnt
 #define MX8_R64_M234(S, BM, SPLIT, K512, EP, PART, CNT, KS, EU) \
-    MX8_R64_M2_DEF(tessera_mm_mxfp8_##S##_m2, BM, SPLIT, K512, EP, PART, CNT, KS, EU) \
-    MX8_R64_M3_DEF(tessera_mm_mxfp8_##S##_m3, BM, SPLIT, K512, EP, PART, CNT, KS, EU) \
-    MX8_R64_M4_DEF(tessera_mm_mxfp8_##S##_m4, BM, SPLIT, K512, EP, PART, CNT, KS, EU)
+    MX8_R64_M2_DEF(MX8_R64_NM(S##_m2), BM, SPLIT, K512, EP, PART, CNT, KS, EU) \
+    MX8_R64_M3_DEF(MX8_R64_NM(S##_m3), BM, SPLIT, K512, EP, PART, CNT, KS, EU) \
+    MX8_R64_M4_DEF(MX8_R64_NM(S##_m4), BM, SPLIT, K512, EP, PART, CNT, KS, EU)
 #define MX8_R64_M234_SK(S, BM, K512) \
-    MX8_R64_M2_DEF(tessera_mm_mxfp8_##S##_m2_sk, BM, true, K512, MX8_R64_SK_P, part, cnt, ks, MX8_R64_SK_U) \
-    MX8_R64_M3_DEF(tessera_mm_mxfp8_##S##_m3_sk, BM, true, K512, MX8_R64_SK_P, part, cnt, ks, MX8_R64_SK_U) \
-    MX8_R64_M4_DEF(tessera_mm_mxfp8_##S##_m4_sk, BM, true, K512, MX8_R64_SK_P, part, cnt, ks, MX8_R64_SK_U)
+    MX8_R64_M2_DEF(MX8_R64_NM(S##_m2_sk), BM, true, K512, MX8_R64_SK_P, part, cnt, ks, MX8_R64_SK_U) \
+    MX8_R64_M3_DEF(MX8_R64_NM(S##_m3_sk), BM, true, K512, MX8_R64_SK_P, part, cnt, ks, MX8_R64_SK_U) \
+    MX8_R64_M4_DEF(MX8_R64_NM(S##_m4_sk), BM, true, K512, MX8_R64_SK_P, part, cnt, ks, MX8_R64_SK_U)
 MX8_R64_M234(r64_mx8, 64u, false, true, , nullptr, nullptr, 1u, )
 MX8_R64_M234(r64_mx8_k256, 64u, false, false, , nullptr, nullptr, 1u, )
 MX8_R64_M234_SK(r64_mx8, 64u, true)
@@ -711,7 +708,9 @@ MX8_R64_M234_SK(r32_mx8_k256, 32u, false)
 #undef MX8_R64_M4_DEF
 #undef MX8_R64_M3_DEF
 #undef MX8_R64_M2_DEF
-#endif
+#undef MX8_R64_NM
+#undef MX8_CAT
+#undef MX8_CAT2
 #undef MX8_R64_SK_DEF
 #undef MX8_R64_DEF
 #undef MX8_BODY

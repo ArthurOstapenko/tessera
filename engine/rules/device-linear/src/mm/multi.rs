@@ -102,14 +102,17 @@ const MULTI_ENTRIES: [[[&str; 2]; 3]; 9] = multi_entries!(
     "8", "16", "32", "64", "64_dbuf", "64_mx8", "64_mx8_k256", "32_mx8", "32_mx8_k256"
 );
 
-/// Planar entries for non-mx8 tiles.
-const MULTI_PLANAR: [[[&str; 2]; 3]; 5] =
-    multi_entries!("tessera_mm_mxfp8p_r"; "8", "16", "32", "64", "64_dbuf");
+/// Planar entries by tile, output count, and split.
+const MULTI_PLANAR: [[[&str; 2]; 3]; 9] = multi_entries!(
+    "tessera_mm_mxfp8p_r";
+    "8", "16", "32", "64", "64_dbuf", "64_mx8", "64_mx8_k256", "32_mx8", "32_mx8_k256"
+);
 
 fn multi_needs(k: &FastMmMulti) -> Needs {
     let split_pad = if k.ks > 1 { 16 } else { 0 };
     if k.tier == 4 {
-        let use_k128 = !r64_is_k512(k.k, k.ks) && !k.r64_s512_odd;
+        let planar = k.form.name() == "mxfp8p";
+        let use_k128 = !r64_is_k512(k.k, k.ks) && if planar { k.ks > 1 } else { !k.r64_s512_odd };
         return Needs {
             dynamic_shared: r64_smem(k.m, use_k128),
             mxfp8_tile: true,
@@ -146,6 +149,7 @@ fn multi_accepts(k: &FastMmMulti, input: usize, form: &dyn Stored) -> bool {
 
 fn multi_source(k: &FastMmMulti) -> Source {
     if k.tier == 4 {
+        let planar = k.form.name() == "mxfp8p";
         let mut defs = mx8_defs(
             k.min_blocks.map(|v| ("MM_MX8_R64_BLK", v)),
             k.evict,
@@ -153,7 +157,10 @@ fn multi_source(k: &FastMmMulti) -> Source {
             MxIo::from_flags(k.y_bf16, false),
             MxIo::F32,
         );
-        if k.r64_s512_odd && !r64_is_k512(k.k, k.ks) {
+        if planar {
+            defs.push(("MM_MX8_PLANAR", 1));
+        }
+        if k.r64_s512_odd && !planar && !r64_is_k512(k.k, k.ks) {
             defs.push(("MM_MX8_R64_S512_ODD", 1));
         }
         if !k.r64_smem_epi && k.ks == 1 {
@@ -211,7 +218,9 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         reads.push(sk_bytes);
         written += sk_bytes;
     }
-    let k512 = k.tier == 4 && (r64_is_k512(k.k, k.ks) || k.r64_s512_odd);
+    let planar = k.form.name() == "mxfp8p";
+    let k512 = k.tier == 4
+        && (r64_is_k512(k.k, k.ks) || (planar && k.ks == 1) || (!planar && k.r64_s512_odd));
     let k_step = match (k.tier == 4, k512) {
         (true, true) => 512.0,
         (true, false) => 128.0,
@@ -439,7 +448,7 @@ pub(super) fn propose_mm_multi_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>
 
 fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 9, 256)?;
-    if first.form.name() != "mxfp8"
+    if !matches!(first.form.name(), "mxfp8" | "mxfp8p")
         || !group
             .iter()
             .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
