@@ -280,7 +280,7 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     resolved: &P2pKnobs,
     table: [u64; super::MAX_RANKS],
     (areas, p2p_seq): (u64, u64),
-    (rank, ranks, collect_grid): (u32, u32, u32),
+    (rank, ranks): (u32, u32),
     shm: bool,
 ) -> Result<Option<tessera_p2p_ce::P2pCe<D>>, Error> {
     let (ce_on, min_bytes, prefer_i8, ring_mode, ce_grid) = resolved.ce;
@@ -299,7 +299,7 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             ack_off: ack_offset(ranks) as u64,
             rank,
             ranks,
-            grid: ce_grid.map_or(collect_grid, |g| g as u32),
+            grid: ce_grid.map_or(ctx.platform().units as u32, |g| g as u32),
             min_bytes,
             prefer_i8,
             wire_fp4: resolved.wire_fp4,

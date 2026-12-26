@@ -100,42 +100,78 @@ TESSERA_FN void store_wire4(Wire w, u64 buf, u32 idx, float4 v) {
     }
 }
 
+TESSERA_FN void load_blk16_io(u64 base, u32 off, u32 io_bf16,
+                              float4& v0, float4& v1, float4& v2, float4& v3) {
+    u64 addr = base + (u64(off) << 1u);
+    if (io_bf16 != 0u && (addr & 15ull) == 0ull) {
+        const uint4* q = reinterpret_cast<const uint4*>(addr);
+        prim::unpack_bf16x8(q[0], v0, v1);
+        prim::unpack_bf16x8(q[1], v2, v3);
+        return;
+    }
+    v0 = load_io4(base, off, io_bf16);
+    v1 = load_io4(base, off + 4u, io_bf16);
+    v2 = load_io4(base, off + 8u, io_bf16);
+    v3 = load_io4(base, off + 12u, io_bf16);
+}
+
+TESSERA_FN void store_blk16_io(u64 base, u32 off, u32 io_bf16,
+                               float4 v0, float4 v1, float4 v2, float4 v3) {
+    u64 addr = base + (u64(off) << 1u);
+    if (io_bf16 != 0u && (addr & 15ull) == 0ull) {
+        uint4* q = reinterpret_cast<uint4*>(addr);
+        q[0] = prim::pack_bf16x8(v0, v1);
+        q[1] = prim::pack_bf16x8(v2, v3);
+        return;
+    }
+    store_io4(base, off, v0, io_bf16);
+    store_io4(base, off + 4u, v1, io_bf16);
+    store_io4(base, off + 8u, v2, io_bf16);
+    store_io4(base, off + 12u, v3, io_bf16);
+}
+
 template <Wire W>
-TESSERA_FN void pack_one_body(u64 src, u64 dst_buf, u32 elem_off, u32 m, u32 io_bf16) {
+TESSERA_FN float4 round_wire4(float4 v, u32 io_bf16) {
+    if (W == Wire::F16 || (W == Wire::Bf16 && !io_bf16)) {
+        auto r = [](float x) {
+            return W == Wire::Bf16 ? prim::round_bf16(x) : prim::round_fp16(x);
+        };
+        return make_float4(r(v.x), r(v.y), r(v.z), r(v.w));
+    }
+    return v;
+}
+
+template <Wire W>
+TESSERA_FN void pack_one_body(
+    u64 src, u64 dst_buf, u64 local_dst, u32 elem_off, u32 dst_off, u32 m, u32 io_bf16) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
+    bool write_local = local_dst != 0ull;
     if constexpr (W == Wire::I8) {
         u32 wid = tid >> 5u, lane = tid & 31u;
         u32 total_warps = m >> 7u, stride_warps = stride >> 5u;
         for (u32 w = wid; w < total_warps; w += stride_warps) {
             u32 idx = (w << 7u) | (lane << 2u);
-            store_i8_group(dst_buf, m, w, lane, load_io4(src, elem_off + idx, io_bf16));
+            float4 dec = store_i8_group(dst_buf, m, w, lane, load_io4(src, elem_off + idx, io_bf16));
+            if (write_local) store_io4(local_dst, dst_off + idx, dec, io_bf16);
         }
     } else if constexpr (IS_BLK16<W>) {
         u32 n_blks = m >> 4u;
         for (u32 b = tid; b < n_blks; b += stride) {
             u32 idx = b << 4u;
-            float4 v0 = load_io4(src, elem_off + idx, io_bf16);
-            float4 v1 = load_io4(src, elem_off + idx + 4u, io_bf16);
-            float4 v2 = load_io4(src, elem_off + idx + 8u, io_bf16);
-            float4 v3 = load_io4(src, elem_off + idx + 12u, io_bf16);
-            store_blk16<W>(dst_buf, m, b, v0, v1, v2, v3, false);
+            float4 v0, v1, v2, v3;
+            load_blk16_io(src, elem_off + idx, io_bf16, v0, v1, v2, v3);
+            store_blk16<W>(dst_buf, m, b, v0, v1, v2, v3, write_local);
+            if (write_local) store_blk16_io(local_dst, dst_off + idx, io_bf16, v0, v1, v2, v3);
         }
     } else {
         u32 n4 = m >> 2u;
         for (u32 i = tid; i < n4; i += stride) {
             u32 idx = i << 2u;
-            store_wire4(W, dst_buf, idx, load_io4(src, elem_off + idx, io_bf16));
+            float4 v = load_io4(src, elem_off + idx, io_bf16);
+            store_wire4(W, dst_buf, idx, v);
+            if (write_local) store_io4(local_dst, dst_off + idx, round_wire4<W>(v, io_bf16), io_bf16);
         }
-    }
-}
-
-template <Wire W>
-TESSERA_FN void pack_scatter_body(u64 src, u64 send_base, u64 slot_bytes, u32 slice, u32 chunk_off,
-                                  u32 m, u32 me, u32 nr, u32 io_bf16) {
-    for (u32 p = 0u; p < nr; p++) {
-        if (p == me) continue;
-        pack_one_body<W>(src, send_base + u64(p) * slot_bytes, p * slice + chunk_off, m, io_bf16);
     }
 }
 
@@ -150,10 +186,8 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
         u32 n_blks = m >> 4u;
         for (u32 b = tid; b < n_blks; b += stride) {
             u32 idx = b << 4u;
-            float4 s0 = load_io4(src, elem_off + idx, io_bf16);
-            float4 s1 = load_io4(src, elem_off + idx + 4u, io_bf16);
-            float4 s2 = load_io4(src, elem_off + idx + 8u, io_bf16);
-            float4 s3 = load_io4(src, elem_off + idx + 12u, io_bf16);
+            float4 s0, s1, s2, s3;
+            load_blk16_io(src, elem_off + idx, io_bf16, s0, s1, s2, s3);
             for (u32 p = 0u; p < n_peers; p++) {
                 if (MULTI && p == me) continue;
                 u64 rb = MULTI ? (recv_base + u64(p) * slot_bytes) : recv_base;
@@ -168,10 +202,7 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
                 store_blk16<W>(send_buf, m, b, s0, s1, s2, s3, write_dst != 0u);
             }
             if (write_dst != 0u) {
-                store_io4(dst, dst_off + idx, s0, io_bf16);
-                store_io4(dst, dst_off + idx + 4u, s1, io_bf16);
-                store_io4(dst, dst_off + idx + 8u, s2, io_bf16);
-                store_io4(dst, dst_off + idx + 12u, s3, io_bf16);
+                store_blk16_io(dst, dst_off + idx, io_bf16, s0, s1, s2, s3);
             }
         }
     } else {
@@ -196,12 +227,7 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
                 store_wire4(W, send_buf, idx, acc);
             }
             if (write_dst != 0u) {
-                if (write_send != 0u && (W == Wire::F16 || (W == Wire::Bf16 && !io_bf16))) {
-                    auto round = [](float x) {
-                        return W == Wire::Bf16 ? prim::round_bf16(x) : prim::round_fp16(x);
-                    };
-                    acc = make_float4(round(acc.x), round(acc.y), round(acc.z), round(acc.w));
-                }
+                if (write_send != 0u) acc = round_wire4<W>(acc, io_bf16);
                 store_io4(dst, dst_off + idx, acc, io_bf16);
             }
         }
@@ -227,10 +253,7 @@ TESSERA_FN void unpack_one_body(u64 recv_buf, u64 dst, u32 dst_off, u32 m, u32 i
             u32 idx = b << 4u;
             float4 v0, v1, v2, v3;
             load_blk16<W>(recv_buf, m, b, v0, v1, v2, v3);
-            store_io4(dst, dst_off + idx, v0, io_bf16);
-            store_io4(dst, dst_off + idx + 4u, v1, io_bf16);
-            store_io4(dst, dst_off + idx + 8u, v2, io_bf16);
-            store_io4(dst, dst_off + idx + 12u, v3, io_bf16);
+            store_blk16_io(dst, dst_off + idx, io_bf16, v0, v1, v2, v3);
         }
     } else {
         u32 n4 = m >> 2u;
@@ -328,14 +351,9 @@ extern "C" __global__ void tessera_p2p_ce_sync(
 
 #define P2P_CE_KERNELS(W, SUFFIX)                                                                  \
     extern "C" __global__ void tessera_p2p_ce_pack_one_##SUFFIX(                                   \
-        u64 src, u64 dst_buf, u32 elem_off, u32 m, u32 io_bf16) {                                  \
-        p2p_ce::pack_one_body<p2p_ce::Wire::W>(src, dst_buf, elem_off, m, io_bf16);                \
-    }                                                                                              \
-    extern "C" __global__ void tessera_p2p_ce_pack_scatter_##SUFFIX(                               \
-        u64 src, u64 send_base, u64 slot_bytes, u32 slice, u32 chunk_off, u32 m, u32 me, u32 nr,   \
-        u32 io_bf16) {                                                                             \
-        p2p_ce::pack_scatter_body<p2p_ce::Wire::W>(                                                \
-            src, send_base, slot_bytes, slice, chunk_off, m, me, nr, io_bf16);                     \
+        u64 src, u64 dst_buf, u64 local_dst, u32 elem_off, u32 dst_off, u32 m, u32 io_bf16) {      \
+        p2p_ce::pack_one_body<p2p_ce::Wire::W>(                                                    \
+            src, dst_buf, local_dst, elem_off, dst_off, m, io_bf16);                               \
     }                                                                                              \
     extern "C" __global__ void tessera_p2p_ce_reduce_##SUFFIX(                                     \
         u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf, u64 dst, u32 elem_off, u32 dst_off,  \

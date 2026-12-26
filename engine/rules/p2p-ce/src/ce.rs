@@ -103,7 +103,7 @@ where
         if D::BACKEND != Gpu::Cuda || cfg.ranks < 2 {
             return Ok(None);
         }
-        cfg.grid = cfg.grid.clamp(1, 128);
+        cfg.grid = cfg.grid.max(1);
         cfg.ring_mode = cfg.ring_mode && !cfg.shm && cfg.ranks >= 3;
         let options = Options::plain(backend::<D>()?);
         let base = flatten("p2p_ce.kernel", SOURCE, &|_| None, &options)?.text;
@@ -296,14 +296,16 @@ where
         ctx: &D,
         codec: WireCodec,
         src: u64,
-        elem_off: u32,
-        m: u32,
+        (local_dst, dst_off): (u64, u32),
+        (elem_off, m): (u32, u32),
         bf16: bool,
     ) -> Result<(), Error> {
         let mut a = KernelArgs::new();
         a.u64(src)
             .u64(self.send_buf.device_ptr())
+            .u64(local_dst)
             .u32(elem_off)
+            .u32(dst_off)
             .u32(m)
             .u32(u32::from(bf16));
         self.launch_grid(ctx, &self.pack_one[codec.slot()], &mut a)
@@ -366,8 +368,8 @@ where
             ctx,
             codec,
             from,
-            (s0 as usize * slice + off) as u32,
-            m as u32,
+            (0, 0),
+            ((s0 as usize * slice + off) as u32, m as u32),
             bf16,
         )?;
         ctx.copy_d2d(self.slot_ptr(self.next_area(), 0), send_ptr, wbytes)?;
@@ -455,27 +457,32 @@ where
         let send_ptr = self.send_buf.device_ptr();
         self.send_peers(ctx, par, codec.ring_bytes(m), |peer| {
             let elem_off = (peer as usize * slice + off) as u32;
-            self.launch_pack(ctx, codec, from, elem_off, m as u32, bf16)
+            self.launch_pack(ctx, codec, from, (0, 0), (elem_off, m as u32), bf16)
         })?;
         self.sync_all(ctx, RS_FLAG_OFF, fault, timeout)?;
         let elem_off = (me as usize * slice + off) as u32;
         let dst_off = if dst_in_slice { off as u32 } else { elem_off };
         let mut recv_base = self.slot_ptr(self.my_area(), par * nr);
         let mut stride = self.cfg.slot_bytes as u64;
+        if nr == 2 {
+            let src = self.slot_ptr(self.my_area(), par * nr + (1 - me));
+            let recv_ptr = if let Some(recv) = &self.recv_buf {
+                ctx.copy_d2d(recv.device_ptr(), src, codec.ring_bytes(m))?;
+                recv.device_ptr()
+            } else {
+                src
+            };
+            self.reduce_one(
+                ctx,
+                codec,
+                (from, recv_ptr, to),
+                (elem_off, dst_off, m),
+                (bf16, true, keep_send),
+            )?;
+            return self.post_ack(ctx);
+        }
         if let Some(recv) = &self.recv_buf {
             let bytes = codec.ring_bytes(m);
-            if nr == 2 {
-                let src = self.slot_ptr(self.my_area(), par * nr + (1 - me));
-                ctx.copy_d2d(recv.device_ptr(), src, bytes)?;
-                self.reduce_one(
-                    ctx,
-                    codec,
-                    (from, recv.device_ptr(), to),
-                    (elem_off, dst_off, m),
-                    (bf16, true, keep_send),
-                )?;
-                return self.post_ack(ctx);
-            }
             // Preserve rank order and round once after reduction.
             recv_base = recv.device_ptr();
             stride = bytes as u64;
@@ -515,6 +522,19 @@ where
         let (nr, me) = (self.cfg.ranks, self.cfg.rank);
         self.send_peers(ctx, par, codec.ring_bytes(m), |_| Ok(()))?;
         self.sync_all(ctx, AG_FLAG_OFF, fault, timeout)?;
+        if nr == 2 {
+            let peer = 1 - me;
+            let src = self.slot_ptr(self.my_area(), par * nr + peer);
+            let recv_ptr = if let Some(recv) = &self.recv_buf {
+                ctx.copy_d2d(recv.device_ptr(), src, codec.ring_bytes(m))?;
+                recv.device_ptr()
+            } else {
+                src
+            };
+            let dst_off = (peer as usize * slice + off) as u32;
+            self.unpack_peer(ctx, codec, (recv_ptr, to), dst_off, m, bf16)?;
+            return self.post_ack(ctx);
+        }
         if let Some(recv) = &self.recv_buf {
             for s in 1..nr {
                 let peer = (me + s) % nr;
@@ -677,21 +697,16 @@ where
         let elem_bytes = if bf16 { 2 } else { 4 };
         self.for_chunks(codec, slice, |off, m| {
             self.begin_op(ctx, fault, timeout)?;
-            self.launch_pack(ctx, codec, from, off as u32, m as u32, bf16)?;
-            let my_dst = (self.cfg.rank as usize * slice + off) * elem_bytes;
+            let my_off = self.cfg.rank as usize * slice + off;
+            let my_dst = my_off * elem_bytes;
             let my_src = off * elem_bytes;
-            if codec != WireCodec::F32 && !(bf16 && codec == WireCodec::Bf16) {
-                self.unpack_peer(
-                    ctx,
-                    codec,
-                    (self.send_buf.device_ptr(), to + my_dst as u64),
-                    0,
-                    m,
-                    bf16,
-                )?;
-            } else if to + my_dst as u64 != from + my_src as u64 {
-                ctx.copy_d2d(to + my_dst as u64, from + my_src as u64, m * elem_bytes)?;
-            }
+            let lossy = codec != WireCodec::F32 && !(bf16 && codec == WireCodec::Bf16);
+            let local = if lossy || to + my_dst as u64 != from + my_src as u64 {
+                (to, my_off as u32)
+            } else {
+                (0, 0)
+            };
+            self.launch_pack(ctx, codec, from, local, (off as u32, m as u32), bf16)?;
             if self.cfg.ring_mode {
                 self.run_ag_ring(ctx, codec, to, (slice, off, m), bf16, (fault, timeout))
             } else {

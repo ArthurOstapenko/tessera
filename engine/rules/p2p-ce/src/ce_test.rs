@@ -108,8 +108,30 @@ fn lossy_rank_parity() {
         buf.write_bytes(&data).unwrap();
         buf
     });
+    let to_bf16 = |x: f32| {
+        let b = x.to_bits();
+        ((b.wrapping_add(0x7FFF + ((b >> 16) & 1))) >> 16) as u16
+    };
+    let from_bf16 = |h: u16| f32::from_bits(u32::from(h) << 16);
+    let make_bf16 = |pad: u64| {
+        [0, 1].map(|r| {
+            let buf = alloc(520);
+            let data: Vec<_> = (0..256)
+                .flat_map(|i| to_bf16(input(r, i)).to_ne_bytes())
+                .collect();
+            ctx.upload(buf.device_ptr() + pad, &data).unwrap();
+            buf
+        })
+    };
+    let (src_bf16, src_bf16_pad) = (make_bf16(0), make_bf16(8));
     let timeout = (5.0 * ctx.ticks()) as u64;
-    for (prefer_i8, wire_fp4) in [(false, 0u8), (true, 0), (false, 1), (false, 2)] {
+    for (prefer_i8, wire_fp4, shm) in [
+        (false, 0u8, true),
+        (true, 0, true),
+        (false, 1, true),
+        (false, 2, true),
+        (false, 2, false),
+    ] {
         let inbox = [alloc(6144), alloc(6144)];
         let mut table = [0; 8];
         table[..2].copy_from_slice(&[inbox[0].device_ptr(), inbox[1].device_ptr()]);
@@ -118,92 +140,97 @@ fn lossy_rank_parity() {
             .write_bytes(&table.map(u64::to_ne_bytes).concat())
             .unwrap();
         let ce = [0, 1].map(|rank| {
-            P2pCe::open(
-                ctx,
-                CeConfig {
-                    table,
-                    areas: areas.device_ptr(),
-                    p2p_seq: seq.device_ptr(),
-                    base_seq: 0,
-                    max_bytes: 1024,
-                    slot_bytes: 1024,
-                    ack_off: 4096,
-                    rank,
-                    ranks: 2,
-                    grid: 1,
-                    min_bytes: 0,
-                    prefer_i8,
-                    wire_fp4,
-                    ring_mode: false,
-                    shm: true,
-                },
-            )
-            .unwrap()
-            .unwrap()
+            let cfg = CeConfig {
+                table,
+                areas: areas.device_ptr(),
+                p2p_seq: seq.device_ptr(),
+                base_seq: 0,
+                max_bytes: 1024,
+                slot_bytes: 1024,
+                ack_off: 4096,
+                rank,
+                ranks: 2,
+                grid: 1,
+                min_bytes: 0,
+                prefer_i8,
+                wire_fp4,
+                ring_mode: false,
+                shm,
+            };
+            P2pCe::open(ctx, cfg).unwrap().unwrap()
         });
-        let mut decoded = [0; 1024];
-        for (gather, scatter) in [(false, false), (true, false), (false, true)] {
-            let dst = [alloc(1024), alloc(1024)];
-            ctx.finish().unwrap();
-            for r in 0..2 {
-                ctx.set_lane(1 + r as u8);
-                let (from, to, f) = (src[r].device_ptr(), dst[r].device_ptr(), fault.device_ptr());
-                let hit = if scatter {
-                    ce[r].try_reduce_scatter(
-                        ctx,
-                        from,
-                        to,
-                        (128 * r, 128, 256),
-                        DType::Fp8,
-                        false,
-                        f,
-                        timeout,
-                    )
-                } else if gather {
-                    // Gather the slices each rank sends during reduce-scatter.
-                    ce[r].try_gather_rows(
-                        ctx,
-                        from + (1 - r as u64) * 512,
-                        to,
-                        (128 * r, 128, 256),
-                        DType::Fp8,
-                        false,
-                        f,
-                        timeout,
-                    )
-                } else {
-                    ce[r].try_all_reduce(ctx, from, to, 256, DType::Fp8, false, f, timeout)
-                };
-                assert!(hit.unwrap());
-                ce[r].drain_war(ctx, f, timeout).unwrap();
-            }
-            ctx.set_lane(0);
-            ctx.synchronize().unwrap();
-            let mut status = [0; 4];
-            fault.read_bytes(&mut status).unwrap();
-            assert_eq!(status, [0; 4]);
-            let [a, b] = dst.map(|buf| {
-                let mut bytes = [0; 1024];
-                buf.read_bytes(&mut bytes).unwrap();
-                bytes
-            });
-            assert_ne!(a, [0; 1024]);
-            if scatter {
-                for (r, out) in [a, b].iter().enumerate() {
-                    for i in 0..128 {
-                        let j = (1 - r) * 512 + i * 4;
-                        let peer = f32::from_ne_bytes(decoded[j..j + 4].try_into().unwrap());
-                        let sum = input(r, r * 128 + i) + peer;
-                        assert_eq!(out[i * 4..i * 4 + 4], sum.to_ne_bytes());
-                    }
+        for (bf16, byte_pad) in [(false, 0u64), (true, 0), (true, 8)] {
+            let (elem_b, total_b) = if bf16 { (2usize, 512usize) } else { (4, 1024) };
+            let mut decoded = vec![0u8; total_b];
+            for (gather, scatter) in [(false, false), (true, false), (false, true)] {
+                let dst = [
+                    alloc(total_b + byte_pad as usize),
+                    alloc(total_b + byte_pad as usize),
+                ];
+                ctx.finish().unwrap();
+                for r in 0..2 {
+                    ctx.set_lane(1 + r as u8);
+                    let s_ptr = match (bf16, byte_pad) {
+                        (false, _) => src[r].device_ptr(),
+                        (true, 0) => src_bf16[r].device_ptr(),
+                        (true, p) => src_bf16_pad[r].device_ptr() + p,
+                    };
+                    let (from, to, f) = (s_ptr, dst[r].device_ptr() + byte_pad, fault.device_ptr());
+                    let s = (128 * r, 128, 256);
+                    let hit = if scatter {
+                        ce[r].try_reduce_scatter(ctx, from, to, s, DType::Fp8, bf16, f, timeout)
+                    } else if gather {
+                        let g_from = from + (1 - r as u64) * (128 * elem_b as u64);
+                        ce[r].try_gather_rows(ctx, g_from, to, s, DType::Fp8, bf16, f, timeout)
+                    } else {
+                        ce[r].try_all_reduce(ctx, from, to, 256, DType::Fp8, bf16, f, timeout)
+                    };
+                    assert!(hit.unwrap());
+                    ce[r].drain_war(ctx, f, timeout).unwrap();
                 }
-            } else {
-                assert_eq!(
-                    a, b,
-                    "gather={gather}, prefer_i8={prefer_i8}, fp4={wire_fp4}"
-                );
-                if gather {
-                    decoded = a;
+                ctx.set_lane(0);
+                ctx.synchronize().unwrap();
+                let mut status = [0; 4];
+                fault.read_bytes(&mut status).unwrap();
+                assert_eq!(status, [0; 4]);
+                let [a, b] = dst.map(|buf| {
+                    let mut bytes = vec![0u8; total_b + byte_pad as usize];
+                    buf.read_bytes(&mut bytes).unwrap();
+                    bytes[byte_pad as usize..].to_vec()
+                });
+                assert!(a.iter().any(|&x| x != 0));
+                if scatter {
+                    for (r, out) in [a, b].iter().enumerate() {
+                        for i in 0..128 {
+                            let j = (1 - r) * 128 * elem_b + i * elem_b;
+                            if bf16 {
+                                let p = from_bf16(u16::from_ne_bytes(
+                                    decoded[j..j + 2].try_into().unwrap(),
+                                ));
+                                let want = to_bf16(from_bf16(to_bf16(input(r, r * 128 + i))) + p);
+                                let got =
+                                    u16::from_ne_bytes(out[i * 2..i * 2 + 2].try_into().unwrap());
+                                assert!(
+                                    got.abs_diff(want) <= 1,
+                                    "r={r} i={i} got={got:#x} want={want:#x}"
+                                );
+                            } else {
+                                let p = f32::from_ne_bytes(decoded[j..j + 4].try_into().unwrap());
+                                assert_eq!(
+                                    &out[i * 4..i * 4 + 4],
+                                    &(input(r, r * 128 + i) + p).to_ne_bytes()
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    assert_eq!(
+                        a, b,
+                        "g={gather} bf16={bf16} pad={byte_pad} shm={shm} fp4={wire_fp4}"
+                    );
+                    if gather {
+                        decoded = a;
+                    }
                 }
             }
         }

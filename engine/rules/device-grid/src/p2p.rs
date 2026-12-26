@@ -114,7 +114,7 @@ tessera_lower::knob_table! {
     p2p_ce_bytes = CE_MIN_BYTES, knob 0..=MAX_BYTES as u64;
     p2p_ce_i8 = 1, knob 0..=1;
     p2p_ce_ring = 1, knob 0..=1;
-    p2p_ce_grid, knob 1..=128, unset;
+    p2p_ce_grid, knob 1..=(u32::MAX / 256) as u64, unset;
     gather_wire = 2, knob 0..=2;
     wire_fp4 = 0, knob 0..=2;
     wire_i8 = 0, knob 0..=1;
@@ -384,7 +384,7 @@ where
             &resolved,
             table,
             (areas.device_ptr(), seq.device_ptr()),
-            (rank, ranks, collect_grid),
+            (rank, ranks),
             shm,
         )?;
         let sm_i8 = fused::open_sm_i8(ctx, &resolved, rank, ranks, threads, collect_grid)?;
