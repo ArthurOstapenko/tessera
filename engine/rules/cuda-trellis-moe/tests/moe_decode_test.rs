@@ -972,7 +972,7 @@ fn ling_sm121_dispatch() {
         );
         assert!([33u64, 40, 64, 127].into_iter().all(|m| {
             let p = low(&g, m, &dev);
-            !has(&p, pf) && !has(&p, dec)
+            has(&p, dec) && !has(&p, pf)
         }));
         let p128 = low(&g, 128, &dev);
         assert!(has(&p128, pf) && !has(&p128, dec) && p128.steps.iter().any(|s| s.kernel.name() == "picked_trellis_group" && s.kernel.sizes()[2] == 16));

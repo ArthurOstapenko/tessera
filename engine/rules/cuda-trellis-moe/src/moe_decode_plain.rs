@@ -7,7 +7,7 @@ use super::moe_decode_pick::{
     DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
     DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16,
     DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecKnobs,
-    DecodeMoeTune, btab_chunk_words, decode_slots, fused_gu_pick,
+    DecodeMoeTune, btab_chunk_words, decode_slots, fused_gu_ready,
 };
 use super::{
     BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode,
@@ -157,17 +157,12 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         let exp_gu_ctas = chunks * exp_active_tiles(local_rows, d.count, DEC_BM);
         let fused_gu = !plain
             && sk == 1
-            && fused_gu_pick(
-                c.gk2,
-                c.gbook,
-                c.uk2,
-                c.ubook,
-                knobs.q7x_smem,
-                knobs.fused_gu_all,
-            )
-            .is_some()
-            && tune.fused_gu_min_rows().is_some_and(|v| c.rows >= v)
-            && exp_gu_ctas >= tune.fused_gu_min_ctas();
+            && fused_gu_ready(
+                tune,
+                [(c.gk2, c.gbook), (c.uk2, c.ubook)],
+                c.rows,
+                exp_gu_ctas,
+            );
         let fc1 = DecFc1 {
             rows: c.rows,
             total_rows: c.total_rows,

@@ -11,6 +11,7 @@ const PF_UP_CLAMP: u32 = 1 << 4;
 const PF_GATE_CLAMP: u32 = 1 << 5;
 const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_F16_PICK: u32 = 1 << 9;
+const PF_STREAM_OUT: u32 = 1 << 12;
 
 fn bit(cond: bool, mask: u32) -> u32 {
     if cond { mask } else { 0 }
@@ -84,7 +85,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             PF_HAS_SIGNS_IN | bit(sg_bf16, PF_SIGNS_IN_BF16) | bit(m.gate.x_bf16, PF_X_ROUND_BF16);
         prep_reads.push(Read::Node(vec));
     }
-    let fc1_flags = match m.up.post {
+    let mut fc1_flags = match m.up.post {
         3 => PF_UP_SOFTCAP,
         6 => PF_UP_CLAMP,
         _ => 0,
@@ -115,8 +116,17 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let bm_lim = f16_hi.map_or(base_lim, |v| base_lim.min(v));
     // q7x two-way fc1 spills, so it stays on fc1f1.
     let q7x_ok = !is_q7x(m.gbook);
+    let gsu_mode = scale_mode(tree.node(m.gate_reads[3]).form.name());
+    let usu_mode = scale_mode(tree.node(m.up_reads[3]).form.name());
+    let tok_prep_ok = int8
+        && gsu_mode == 2
+        && usu_mode == 2
+        && m.gate.repeat >= 1
+        && m.total_rows.is_multiple_of(m.gate.repeat);
+    let tok_prep_want = tok_prep_ok && !(can_fuse && tune.fuse_prep().is_some_and(|v| v != 0));
     let hi = ex.saturating_mul(tune.fuse_max_rpe());
     let mx8_f2 = mx8
+        && !tok_prep_want
         && f2_ok
         && q7x_ok
         && x_bytes <= (tune.f2_x_max_mb() << 20)
@@ -128,10 +138,15 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     {
         return Some(Err(format!("bm={v} (requires 16, 32, 64 or {PF_WG2_BM})")));
     }
-    let bm16_lim = if !bm16_u && mx8_f2 {
+    let bm16_lim = if !bm16_u && (mx8_f2 || int8) {
         tune.bm16_max_rpe().min(3)
     } else {
         tune.bm16_max_rpe()
+    };
+    let bm32_lim = if !bm32_u && int8 {
+        tune.bm32_max_rpe().min(15)
+    } else {
+        tune.bm32_max_rpe()
     };
     let bm_base = pick_pf_bm(
         [m.total_rows, ex, bm_lim],
@@ -139,14 +154,18 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         tune.bm(),
         [
             bm16_lim,
-            tune.bm32_max_rpe(),
+            bm32_lim,
             tune.batch_bm16_max_rpe(),
             tune.batch_bm32_max_rpe(),
         ],
     );
     // Non-MX8 layers cap bm=128 at 64.
-    let bm128_rpe = if int8 && !is_set("bm128_min_rpe") && sm_arch(&tree.chip) == Some(120) {
-        64
+    let bm128_rpe = if int8 && !is_set("bm128_min_rpe") {
+        match sm_arch(&tree.chip) {
+            Some(120) => 64,
+            Some(121) => 32,
+            _ => tune.bm128_min_rpe(),
+        }
     } else {
         tune.bm128_min_rpe()
     };
@@ -205,7 +224,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let single_ob_l2 = tune.single_ob_max_mb() > 0 && down_pre <= (tune.single_ob_max_mb() << 20);
     let single_ob_ok = if int8 { !order } else { can_fcast };
     let single_ob = single_ob_ok && mx8 && (single_ob_k || single_ob_l2) && tune.down_swizzle() > 0;
-    let dual_ob = wg2 || tune.dual_ob().map_or(!order && !single_ob, |v| v != 0);
+    let dual_ob = (wg2 && !int8) || tune.dual_ob().map_or(!order && !single_ob, |v| v != 0);
     let d3 = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
     let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);
     let dn1_blk = tune.dn1_min_blocks().filter(|_| !dual_ob).map(|v| v as u32);
@@ -222,7 +241,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             let want = tune.single_ob_swizzle();
             let pick_cap = ((tune.single_ob_pick_mb() << 20) / ob_bytes.max(1)).max(1);
             let l2_bytes = tune.single_ob_l2_mb() << 20;
-            let l2_cap = if l2_bytes > 0 && down_pre < l2_bytes {
+            let l2_cap = if l2_bytes > 0 && down_pre * 3 <= l2_bytes * 2 {
                 ((l2_bytes - down_pre) / ob_bytes.max(1)).max(2)
             } else {
                 want
@@ -263,13 +282,6 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         f16_hi.is_none_or(|v| m.total_rows <= ex.saturating_mul(v))
     };
     let auto_f = u8::from(fuse_ok && rpe_ok) * auto_ways;
-    let gsu_mode = scale_mode(tree.node(m.gate_reads[3]).form.name());
-    let usu_mode = scale_mode(tree.node(m.up_reads[3]).form.name());
-    let tok_prep_ok = int8
-        && gsu_mode == 2
-        && usu_mode == 2
-        && m.gate.repeat >= 1
-        && m.total_rows.is_multiple_of(m.gate.repeat);
     let set = tune.fuse_prep().filter(|_| can_fuse && !wg2);
     if let Some(v) = set
         && v > usize::from(max_fuse)
@@ -279,6 +291,12 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         )));
     }
     let tok_prep = tok_prep_ok && !set.is_some_and(|v| v != 0);
+    if wg2 && tok_prep && tune.single_ob_l2_mb() > 0 {
+        let x_tok_bytes = (m.total_rows / m.gate.repeat) * (m.gate.k / BLOCK) * 33 * 4;
+        if down_pre + x_tok_bytes > (tune.single_ob_l2_mb() << 20) {
+            fc1_flags |= PF_STREAM_OUT;
+        }
+    }
     let fuse_prep = if wg2 || tok_prep {
         0
     } else {
@@ -347,16 +365,14 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8),
         ));
     }
-    let tma = |book, eligible| weight_tma(tune.w_tma() != 0, int8, bm, book, eligible);
-    // K4.5 DN1 uses pairwise scaling only with the three-block launch.
-    let dn_tma = !dual_ob && (m.dk2 != 9 || dn1_blk.or(down_min_blocks).is_none_or(|v| v >= 3));
+    let pf_tma = int8 && tune.w_tma() != 0;
     drafts.extend([
         Draft::new(
             PfFc1 {
                 b: PfBase {
                     down_opts: (u8::from(tune.fast_math() != 0) << 2)
                         | (u8::from(q7x_smem) << 3)
-                        | tma(m.gbook, tok_prep),
+                        | (u8::from(pf_tma && !fused && (!wg2 || tok_prep)) << 4),
                     ..base(fc1_flags, fc1_min_blocks, evict)
                 },
                 forms: (m.gate.form, m.up.form),
@@ -382,7 +398,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
                     down_opts: u8::from(tune.down_pipe_w() != 0)
                         | (u8::from(tune.down_btab_l1() != 0) << 1)
                         | (u8::from(q7x_smem) << 3)
-                        | tma(m.dbook, dn_tma),
+                        | (u8::from(pf_tma) << 4),
                     ..base(down_flags, down_min_blocks, evict)
                 },
                 down_form: m.down.form,

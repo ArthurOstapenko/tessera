@@ -104,7 +104,7 @@ tessera_lower::knob_table! {
     reg_down_min_rows = 1, knob 1..=U32_MOST;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
-    fused_gu_books = 0, knob 0..=1;
+    fused_gu_books = 0, knob 0..=U32_MOST;
     fc1_gu_min_blocks, knob 1..=16, unset;
     evict, knob 0..=1, unset;
     batch_sk_lo = 768, knob 0..=16384;
@@ -131,7 +131,7 @@ tessera_lower::knob_table! {
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
     fused_gu_min_ctas = 1100, chip "sm_120";
-    max_rows = 32, chip "sm_121";
+    max_rows = U32_MOST as usize, chip "sm_121";
     relu2_max_rows = 0, chip "sm_121";
     max_rows_per_expert = 2, chip "sm_121";
     group_min_rows = 2, chip "sm_121";
@@ -141,8 +141,9 @@ tessera_lower::knob_table! {
     wide_min_blocks = 2, chip "sm_121";
     q7x_smem = 1, chip "sm_121";
     fast_math = 1, chip "sm_121";
+    fused_gu_books = 16, chip "sm_121";
     fused_gu_min_rows = 2, chip "sm_121";
-    fc1_gu_min_blocks = 3, chip "sm_121";
+    fused_gu_min_ctas = 1500, chip "sm_121";
     gu_par = 1, chip "sm_121";
     down_par = 1, chip "sm_121";
     fc1_par = 1, chip "sm_121";
@@ -583,4 +584,20 @@ pub(crate) fn fused_gu_pick(
         .iter()
         .find(|&&(b, _)| b == gbook)
         .map(|&(_, entry)| Pick::new(entry, (2048 + 2 * 2048) * 4, gbook, None))
+}
+
+pub(crate) fn fused_gu_ready(
+    tune: &DecodeMoeTune<'_>,
+    codes: [(u32, u32); 2],
+    rows: usize,
+    exp_gu_ctas: usize,
+) -> bool {
+    let [(gk2, gbook), (uk2, ubook)] = codes;
+    let book_min = tune.fused_gu_books();
+    let row_ok = tune.fused_gu_min_rows().is_some_and(|v| rows >= v)
+        && (gbook == 6 || (book_min > 0 && rows >= book_min));
+    let cta_ok = gbook == 6 || exp_gu_ctas >= tune.fused_gu_min_ctas();
+    row_ok
+        && cta_ok
+        && fused_gu_pick(gk2, gbook, uk2, ubook, tune.q7x_smem() != 0, book_min > 0).is_some()
 }

@@ -21,11 +21,12 @@ static __device__ __forceinline__ void cp16_tok(void* dst, const void* src, bool
 
 template <u32 NT, u32 BM, u32 RSTEP = 32u>
 static __device__ __forceinline__ void cp_btab_tok(
-    u32* dst, float sc_g[BM], float sc_u[BM], const u32* x_tok, const u16* gsu, const u16* usu,
-    const u32* rids, u32 raw, u32 tokens, u32 nblk, u32 blk, u32 tid, u32 nr, u32 active_ti) {
+    u32* dst, float sc_g[BM], float sc_u[BM], const u32* x_tok, const float* sc_base,
+    const u16* gsu_row, const u16* usu_row, const u32* rids, u32 tokens, u32 blk,
+    u32 tid, u32 nr, u32 active_ti) {
+    (void)NT;
     const u32* q_blk = x_tok + u64(blk) * tokens * 32ull;
-    const float* sc_blk = reinterpret_cast<const float*>(x_tok + u64(nblk) * tokens * 32ull)
-        + u64(blk) * tokens;
+    const float* sc_blk = sc_base + u64(blk) * tokens;
     u32 v = tid & 7u, r0 = tid >> 3u;
     u32 ks32_off = (v >> 1u) * 64u + ((v & 1u) << 2u);
     if (nr == BM) {
@@ -37,15 +38,12 @@ static __device__ __forceinline__ void cp_btab_tok(
             cp16_tok(d, q_blk + u64(rids[r]) * 32ull + (v << 2u), true);
         }
         if (tid < BM) {
-            u64 su_off = u64(raw) * nblk + blk;
-            float sc = sc_blk[rids[tid]];
-            sc_g[tid] = sc * prim::from_fp16(gsu[su_off]);
-            sc_u[tid] = sc * prim::from_fp16(usu[su_off]);
+            float s = __ldg(sc_blk + rids[tid]);
+            sc_g[tid] = s * prim::from_fp16(__ldg(gsu_row + blk));
+            sc_u[tid] = s * prim::from_fp16(__ldg(usu_row + blk));
         }
     } else {
-        u32 tot_ti = (NT <= 2u) ? active_ti
-            : ((NT == 4u) ? ((active_ti + 1u) & ~1u) : ((active_ti + 3u) & ~3u));
-        u32 tot_rows = tot_ti << 3u;
+        u32 tot_rows = active_ti << 3u;
         for (u32 base_r = 0u; base_r < tot_rows; base_r += RSTEP) {
             u32 r = base_r + r0;
             if (r >= tot_rows) break;
@@ -55,60 +53,117 @@ static __device__ __forceinline__ void cp_btab_tok(
             cp16_tok(d, s, valid);
         }
         if (tid < tot_rows) {
-            u64 su_off = u64(raw) * nblk + blk;
-            float sc = (tid < nr) ? sc_blk[rids[tid]] : 0.0f;
-            sc_g[tid] = sc * prim::from_fp16(gsu[su_off]);
-            sc_u[tid] = sc * prim::from_fp16(usu[su_off]);
+            float s = (tid < nr) ? __ldg(sc_blk + rids[tid]) : 0.0f;
+            sc_g[tid] = s * prim::from_fp16(__ldg(gsu_row + blk));
+            sc_u[tid] = s * prim::from_fp16(__ldg(usu_row + blk));
         }
     }
     matmul::cp_commit();
 }
 
 template <u32 K2, u32 UK2, u32 BOOK, u32 NT, u32 BM>
-static __device__ __forceinline__ void fc1_tok_dispatch(
-    const u8* g_base, const u8* u_base, u32 g_stride, u32 u_stride, const void* x_tok,
-    const void* gate_su, const void* up_su, const u32* xslot, u32 raw, u32 tokens, u32 repeat,
-    u32 nblk, u32 tid, u32 j, u32 lane, u32 nr, u32 active_ti, bool keep_l2, u64 wpol,
-    const trellis::word_map& wm, const trellis::word_map& wmu, u32 btab[2][NT * 256u], float sc[2][2][BM], u32 rids[BM],
+static __device__ __forceinline__ void fc1_tok_loop_ld(
+    const u8* g_base, const u8* u_base, u32 g_stride, u32 u_stride, bool g_aln, bool u_aln,
+    const u32* x_tok, const float* sc_base, const u16* gsu_row, const u16* usu_row, u32 tokens,
+    u32 nblk, u32 tid, u32 j, u32 lane, u32 nr, u32 active_ti, bool keep_l2, u64 wpol, u32 wm_pk, u32 wmu_pk,
+    u32 btab[2][NT * 256u], float sc[2][2][BM], const u32 rids[BM], u32* wt0, u32* wt1,
     float ag[NT][4], float au[NT][4]) {
-    if (tid < nr) rids[tid] = xslot[tid] / repeat;
+    constexpr u32 MAX_K2 = K2 > UK2 ? K2 : UK2;
+    u32 pref[trellis::blk_regs_b<MAX_K2, BOOK>];
+    cp_btab_tok<NT, BM>(
+        btab[0], sc[0][0], sc[0][1], x_tok, sc_base, gsu_row, usu_row, rids, tokens, 0u, tid, nr, active_ti);
+    pf_ld_w<K2, BOOK>(g_base, tid, g_aln, keep_l2, wpol, pref);
+    trellis::blk_store_b<K2, BOOK>(pref, tid, wt0);
+    matmul::cp_wait0();
     prim::block_sync();
-    const u32* xt = reinterpret_cast<const u32*>(x_tok);
-    const u16* gs = reinterpret_cast<const u16*>(gate_su);
-    const u16* us = reinterpret_cast<const u16*>(up_su);
-    auto stage = [&](u32 slot, u32 blk) {
-        cp_btab_tok<NT, BM>(btab[slot], sc[slot][0], sc[slot][1], xt, gs, us, rids, raw, tokens, nblk, blk, tid, nr, active_ti);
-    };
-    auto sc_of = [&](u32 slot, u32 proj) { return sc[slot][proj]; };
-    stage(0u, 0u);
-#if defined(PF_W_TMA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    __shared__ weight_ring<(K2 > UK2 ? K2 : UK2)> ring;
-    ring.init();
-    ring.template issue<K2>(0, g_base, wpol);
-    for (u32 b = 0; b < nblk; ++b) {
-        u32 cur = b & 1u;
+    for (u32 blk = 0u; blk < nblk; blk++) {
+        u32 cur = blk & 1u, nxt = cur ^ 1u;
+        bool more = blk + 1u < nblk;
+        if (more) {
+            cp_btab_tok<NT, BM>(
+                btab[nxt], sc[nxt][0], sc[nxt][1], x_tok, sc_base, gsu_row, usu_row, rids,
+                tokens, blk + 1u, tid, nr, active_ti);
+        }
+        pf_ld_w<UK2, BOOK>(u_base, tid, u_aln, keep_l2, wpol, pref);
+        blk_mma_smem<K2, BOOK, NT, false, 256u, 8u>(
+            wt0, btab[cur], sc[cur][0], j, lane, active_ti, wm_pk, ag);
+        trellis::blk_store_b<UK2, BOOK>(pref, tid, wt1);
+        prim::block_sync();
+        if (more) {
+            g_base += g_stride;
+            u_base += u_stride;
+            pf_ld_w<K2, BOOK>(g_base, tid, g_aln, keep_l2, wpol, pref);
+        }
+        blk_mma_smem<UK2, BOOK, NT, false, 256u, 8u>(
+            wt1, btab[cur], sc[cur][1], j, lane, active_ti, wmu_pk, au);
+        if (more) {
+            trellis::blk_store_b<K2, BOOK>(pref, tid, wt0);
+            matmul::cp_wait0();
+            prim::block_sync();
+        }
+    }
+}
+
+template <u32 K2, u32 UK2, u32 BOOK, u32 NT, u32 BM>
+static __device__ __forceinline__ void fc1_tok_loop(
+    const u8* g_base, const u8* u_base, u32 g_stride, u32 u_stride, bool g_aln, bool u_aln,
+    const u32* x_tok, const float* sc_base, const u16* gsu_row, const u16* usu_row, u32 tokens,
+    u32 nblk, u32 tid, u32 j, u32 lane, u32 nr, u32 active_ti, bool keep_l2, u32 wm_pk, u32 wmu_pk,
+    u64* mbar, u32 btab[2][NT * 256u], float sc[2][2][BM], const u32 rids[BM], u32* wt0, u32* wt1,
+    float ag[NT][4], float au[NT][4]) {
+    u64 wpol = pf_wpol(keep_l2);
+#if PF_USE_TMA
+    constexpr u32 G_BYTES = 64u * trellis::tile_bytes_b<K2, BOOK>;
+    constexpr u32 U_BYTES = 64u * trellis::tile_bytes_b<UK2, BOOK>;
+    if (g_aln && u_aln && ((u64(g_stride) | u64(u_stride)) & 15ull) == 0ull && nblk > 0u) {
+        auto stage = [&](u32 slot, u32 blk) {
+            cp_btab_tok<NT, BM>(
+                btab[slot], sc[slot][0], sc[slot][1], x_tok, sc_base, gsu_row, usu_row, rids,
+                tokens, blk, tid, nr, active_ti);
+        };
+        stage(0u, 0u);
+        tma_pipe pipe;
+        pipe.start(wt0, wt1, mbar, wpol, tid == 0u, g_base, G_BYTES, u_base, U_BYTES);
         matmul::cp_wait0();
         prim::block_sync();
-        ring.template issue<UK2>(1, u_base + u64(b) * u_stride, wpol);
-        if (b + 1u < nblk) stage(cur ^ 1u, b + 1u);
-        ring.wait(0, cur);
-        weight_mma<K2, BOOK, NT, true>(ring.data[0], btab[cur], sc_of(cur, 0), j, lane, active_ti, wm, ag);
-        prim::block_sync();
-        if (b + 1u < nblk) ring.template issue<K2>(0, g_base + u64(b + 1u) * g_stride, wpol);
-        ring.wait(1, cur);
-        weight_mma<UK2, BOOK, NT, true>(ring.data[1], btab[cur], sc_of(cur, 1), j, lane, active_ti, wmu, au);
+        tma_pair_loop(
+            pipe, g_base, u_base, g_stride, u_stride, G_BYTES, U_BYTES, nblk, tid == 0u, stage,
+            [&](const u32* w, u32 cur) {
+                blk_mma_smem<K2, BOOK, NT, false, 256u, 8u>(
+                    w, btab[cur], sc[cur][0], j, lane, active_ti, wm_pk, ag);
+            },
+            [&](const u32* w, u32 cur) {
+                blk_mma_smem<UK2, BOOK, NT, false, 256u, 8u>(
+                    w, btab[cur], sc[cur][1], j, lane, active_ti, wmu_pk, au);
+            });
+        return;
     }
-    ring.finish();
 #else
-    if constexpr (K2 > 8u || NT >= 8u) {
-        (void)wpol;
-        fc1_loop<K2, UK2, BOOK, NT, NT * 256u, true>(
-            g_base, u_base, g_stride, u_stride, nblk, j, lane, active_ti, keep_l2, wm, wmu, btab, ag, au, stage, sc_of);
-    } else {
-        fc1_loop<K2, UK2, BOOK, NT, NT * 256u, true>(
-            g_base, u_base, g_stride, u_stride, nblk, j, lane, active_ti, wpol, wm, wmu, btab, ag, au, stage, sc_of);
-    }
+    (void)mbar;
 #endif
+    fc1_tok_loop_ld<K2, UK2, BOOK, NT, BM>(
+        g_base, u_base, g_stride, u_stride, g_aln, u_aln, x_tok, sc_base, gsu_row, usu_row, tokens,
+        nblk, tid, j, lane, nr, active_ti, keep_l2, wpol, wm_pk, wmu_pk, btab, sc, rids, wt0, wt1, ag, au);
+}
+
+template <u32 K2, u32 UK2, u32 BOOK, u32 NT, u32 BM>
+static __device__ __forceinline__ void fc1_tok_dispatch(
+    const u8* g_base, const u8* u_base, u32 g_stride, u32 u_stride, bool g_aln, bool u_aln,
+    const void* x_tok, const void* gate_su, const void* up_su, const u32* xslot, u32 raw,
+    u32 tokens, u32 repeat, u32 nblk, u32 tid, u32 j, u32 lane, u32 nr, u32 active_ti,
+    bool keep_l2, u64* mbar, u32 btab[2][NT * 256u],
+    float sc[2][2][BM], u32 rids[BM], u32* wt0, u32* wt1, float ag[NT][4], float au[NT][4]) {
+    if (tid < nr) rids[tid] = xslot[tid] / repeat;
+    prim::block_sync();
+    u32 wm_pk = pack_wm<K2, BOOK>(lane), wmu_pk = wm_pk;
+    if constexpr (K2 != UK2) wmu_pk = pack_wm<UK2, BOOK>(lane);
+    const u32* xt = reinterpret_cast<const u32*>(x_tok);
+    const float* sc_base = reinterpret_cast<const float*>(xt + u64(nblk) * tokens * 32ull);
+    const u16* gsu_row = reinterpret_cast<const u16*>(gate_su) + u64(raw) * nblk;
+    const u16* usu_row = reinterpret_cast<const u16*>(up_su) + u64(raw) * nblk;
+    fc1_tok_loop<K2, UK2, BOOK, NT, BM>(
+        g_base, u_base, g_stride, u_stride, g_aln, u_aln, xt, sc_base, gsu_row, usu_row, tokens,
+        nblk, tid, j, lane, nr, active_ti, keep_l2, wm_pk, wmu_pk, mbar, btab, sc, rids, wt0, wt1, ag, au);
 }
 
 #endif  // PF_ONLY_KIND == 2
@@ -116,6 +171,34 @@ static __device__ __forceinline__ void fc1_tok_dispatch(
 }  // namespace pf_s8
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 1
+static __device__ __forceinline__ void pf_load_x_stream(
+    const void* x, u64 off, bool x_bf16, float v[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if ((reinterpret_cast<u64>(x) & 15ull) == 0ull) {
+        u64 pol;
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+        if (x_bf16) {
+            uint2 b2;
+            asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                         : "=r"(b2.x), "=r"(b2.y)
+                         : "l"(reinterpret_cast<const u16*>(x) + off), "l"(pol));
+            v[0] = tessera::prim::from_bf16(u16(b2.x));
+            v[1] = tessera::prim::from_bf16(u16(b2.x >> 16u));
+            v[2] = tessera::prim::from_bf16(u16(b2.y));
+            v[3] = tessera::prim::from_bf16(u16(b2.y >> 16u));
+            return;
+        }
+        float4 f4;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=f"(f4.x), "=f"(f4.y), "=f"(f4.z), "=f"(f4.w)
+                     : "l"(reinterpret_cast<const float*>(x) + off), "l"(pol));
+        v[0] = f4.x; v[1] = f4.y; v[2] = f4.z; v[3] = f4.w;
+        return;
+    }
+#endif
+    tessera::trellis::load_e4_as(x, off, x_bf16, v);
+}
+
 // Rotates unrouted tokens once into L2-resident INT8 B-fragment blocks.
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void pf_prept_s8(
     const void* x, const void* signs_in, float* out, u32 tokens, u32 hidden, u32 flags) {
@@ -127,7 +210,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void pf_prept_s
     bool has_sg = (flags & PF_HAS_SIGNS_IN) != 0u;
     bool x_rnd = has_sg && ((flags & PF_X_ROUND_BF16) != 0u);
     float v[4];
-    tessera::trellis::load_e4_as(x, u64(tok) * hidden + col, x_bf16, v);
+    pf_load_x_stream(x, u64(tok) * hidden + col, x_bf16, v);
     if (has_sg) {
         float sg[4];
         tessera::trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);

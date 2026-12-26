@@ -532,14 +532,14 @@ fn pf_one_slot() {
             &["pf_prep2", &fc1, &dn2],
         );
     }
-    for (f, ent, f16_ent) in [
-        ("trellis_k4_pmul1x_f16", "pf_fc1_k4_pmul1xf_s8", "pf_fc1_k2"),
-        ("trellis_k4_mul1_f16", "pf_fc1_k4_mul1f_s8", "pf_fc1_k2"),
-        ("trellis_k5_mul1_f16", "pf_fc1_k5_mul1f_s8", "pf_fc1_k5"),
+    for (f, ent) in [
+        ("trellis_k4_pmul1x_f16", "pf_fc1_k4_pmul1xf_s8"),
+        ("trellis_k4_mul1_f16", "pf_fc1_k4_mul1f_s8"),
+        ("trellis_k5_mul1_f16", "pf_fc1_k5_mul1f_s8"),
     ] {
         let mut d = moe_dev(&gb10(), Compute::Bf16, f, true);
         d.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
-        assert_entries(f, &low(&g, 16, &d), &[f16_ent]);
+        assert_entries(f, &low(&g, 12, &d), &["pf_prep2_s8", ent]);
         assert_entries(f, &low(&g, 256, &d), &["pf_prep2_s8", ent]);
     }
     let ok_mx8 = |c: &GpuCtx| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some());

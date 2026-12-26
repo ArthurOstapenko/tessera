@@ -142,7 +142,7 @@ static __device__ __forceinline__ void dec_gu_kstep(
     u32 gek, u32 uek, const u8*& gb, const u8*& ub, u32 gsG, u32 usG, u32 c0, u32 nb, u32 blk_per,
     u32 tid, u32 j, u32 lane, bool aln, const trellis::word_map& wmg, const trellis::word_map& wmu,
     u32* nw, dec_fc1_smem<WT_WORDS>& sm, float acc_g[1][4], float acc_u[1][4]) {
-    constexpr bool EVICT = DEC_EVICT != 0;
+    constexpr bool EVICT = DEC_EVICT_CONST;
     constexpr u32 STEP = C_ONE ? 64u : 512u;
     for (u32 g = 0u; g < nb; g++) {
         dec_gu_store<K2, BOOK>(gek, nw, tid, sm.k.wtiles[0]);
@@ -227,7 +227,7 @@ static __device__ __forceinline__ u32 dec_gu_kstep_par2(
     const u8*& wb, u32 wsG, u32 c0, u32 nb, u32 blk_per, u32 ltid, u32 u_off, u32 j, u32 lane,
     bool aln, const trellis::word_map& wm, u32* nw0, u32* nw1, u32 wbuf,
     dec_fc1_smem<WT_WORDS>& sm, float acc_g[1][4], float acc_u[1][4]) {
-    constexpr bool EVICT = DEC_EVICT != 0;
+    constexpr bool EVICT = DEC_EVICT_CONST;
     constexpr u32 STEP = C_ONE ? 64u : 512u;
     u32* wt_base = &sm.k.wtiles[0][0];
     u32 g = 0u;
@@ -281,7 +281,7 @@ static __device__ __forceinline__ u32 dec_gu_kstep_par(
     const u8*& wb, u32 wsG, u32 c0, u32 nb, u32 blk_per, u32 ltid, u32 u_off, u32 j, u32 lane,
     bool aln, const trellis::word_map& wm, u32* nw, u32 wbuf, dec_fc1_smem<WT_WORDS>& sm,
     float acc_g[1][4], float acc_u[1][4]) {
-    constexpr bool EVICT = DEC_EVICT != 0;
+    constexpr bool EVICT = DEC_EVICT_CONST;
     constexpr u32 STEP = C_ONE ? 64u : 512u;
     u32* wt_base = &sm.k.wtiles[0][0];
 #pragma unroll 1
@@ -323,9 +323,8 @@ template <u32 K2, u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_gu_body(
     u32 gek, u32 uek, const void* x, const void* signs_in, const u8* gate_w, const u8* gate_mat,
     const void* gate_su, const u8* up_w, const u8* up_mat, const void* up_su, u32 hidden, u32 ffn,
-    u32 repeat, u32 flags, u32 c, u32 slot, u32 raw, u32 nr, u32 my_rid,
+    u32 repeat, u32 flags, u32 c, u32 slot, u32 raw, u32 nr, bool keep_l2, u32 my_rid,
     dec_fc1_smem<WT_WORDS>& sm) {
-    constexpr bool EVICT = DEC_EVICT != 0;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool c_one = (flags & DEC_COMPACT_ONE) != 0u && nr == 1u;
     u32 blk_per = hidden >> 7u;
@@ -345,7 +344,7 @@ static __device__ __forceinline__ void dec_gu_body(
 #if !DEC_GU_PAR && DEC_USE_TMA
     u32 g_bytes = 64u * g_tb, u_bytes = 64u * u_tb;
     if (aln) {
-        u64 pol = dec_tma_pol(EVICT);
+        u64 pol = dec_tma_pol(!dec_keep_l2(keep_l2));
         if (tid == 0u) {
             dec_tma_init2(sm.k.mbar);
             dec_tma_issue(sm.k.wtiles[0], gb, g_bytes, &sm.k.mbar[0], pol);
@@ -395,6 +394,8 @@ static __device__ __forceinline__ void dec_gu_body(
         }
     }
 #else
+    (void)keep_l2;
+    constexpr bool EVICT = DEC_EVICT_CONST;
     constexpr u32 REGS = (K2 == 0u) ? trellis::blk_regs_b<8u, BOOK> : trellis::blk_regs_b<K2, BOOK>;
     u32 nw[REGS];
 #if DEC_GU_PAR && DEC_WIDE_PAR
@@ -481,8 +482,9 @@ static __device__ __forceinline__ void dec_gu_body(
         __shared__ dec_fc1_smem<WT_WORDS> sm;                                                    \
         u32 c = blockIdx.x, slot = blockIdx.y; dec_slot dsg;                                     \
         bool grouped = (flags & DEC_GROUPED) != 0u;                                              \
-        if (!dec_resolve_slot(gate_w, meta, slot, c == 0u, total_rows, ffn, hidden, count,       \
-                              first, K2, BOOK, grouped, dsg))                                    \
+        if (!dec_resolve_slot<DEC_AUTO_L2 && !DEC_GU_PAR && (DEC_USE_TMA != 0)>(                 \
+                gate_w, meta, slot, c == 0u, total_rows, ffn, hidden, count, first, K2, BOOK,    \
+                grouped, dsg))                                                                   \
             return;                                                                              \
         u32 lane = threadIdx.x & 31u;                                                            \
         u32 my_rid = dec_load_my_rid(meta, total_rows, count, grouped, dsg.row0, dsg.nr, lane);  \
@@ -493,7 +495,7 @@ static __device__ __forceinline__ void dec_gu_body(
         }                                                                                        \
         dec_gu_body<K2, BOOK, WT_WORDS>(                                                         \
             dsg.ek, uek, x, signs_in, gate_w, dsg.mat, gate_su, up_w, umat, up_su, hidden, ffn,  \
-            repeat, flags, c, slot, dsg.raw, dsg.nr, my_rid, sm);                                \
+            repeat, flags, c, slot, dsg.raw, dsg.nr, dsg.keep_l2, my_rid, sm);                   \
         dec_gu_prep* sm_pa = reinterpret_cast<dec_gu_prep*>(sm.k.wtiles);                        \
         if (threadIdx.x == 0u) {                                                                 \
             *sm_pa = {gate_sv, up_sv, down_su, down_btab, ffn, flags, c, slot, dsg.raw, dsg.nr,  \

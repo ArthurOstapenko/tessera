@@ -5,7 +5,7 @@ mod wg2;
 
 use self::wg2::{
     COMMON_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS, S8_CUH,
-    S8_TOK_CUH, WG2_CUH, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
+    S8_TOK_CUH, WG2_CUH, pf_dyn_needs, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
 };
 pub(crate) use self::wg2::{pf_pick_for, push_pf_prune};
 use super::{
@@ -115,6 +115,7 @@ tessera_lower::knob_table! {
     bm32_max_rpe = 6, chip "sm_120";
     fuse_f16_max_rpe = 24, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
+    int8_min_rpe = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     swizzle_wide_mb = 10, chip "sm_121";
     fused_cast = 1, chip "sm_121";
@@ -127,6 +128,7 @@ tessera_lower::knob_table! {
     fuse_wide_max_rpe = 24, chip "sm_121";
     down_pipe_w = 1, chip "sm_121";
     down_btab_l1 = 1, chip "sm_121";
+    w_tma = 1, chip "sm_121";
     fuse_q7x = 0, chip "sm_121";
     q7x_smem_max_bm = 32, chip "sm_121";
     q7x_fc1_blocks = 3, chip "sm_121";
@@ -340,7 +342,6 @@ fn pf_source(
     };
     add(!b.mx8, "PF_FORCE_FP16", 1);
     add(b.int8, "PF_INT8_F16", 1);
-    add(b.down_opts & PF_W_TMA != 0, "PF_W_TMA", 1);
     add(b.q7x_act != 0, "PF_Q7X_ACT", b.q7x_act as usize);
     add(
         (b.down_opts & 8) != 0 && b.mx8 && kind >= 2 && !b.wg2(),
@@ -348,7 +349,11 @@ fn pf_source(
         1,
     );
     add(b.bm != PF_BM_DEFAULT, "PF_BM", b.bm);
-    add(b.wg2() && kind >= 2, "PF_THREADS", PF_WG2_THREADS);
+    add(
+        b.wg2() && (kind == 2 || (kind > 2 && (!b.int8 || kind == 4))),
+        "PF_THREADS",
+        PF_WG2_THREADS,
+    );
     add(extra == 3 && (kind == 1 || kind == 2), "PF_TOK_PREP", 1);
     add(extra != 0 && extra != 3 && kind == 2, "PF_FUSE_PREP", 1);
     add(extra == 2 && kind == 2, "PF_FC1_DUAL", 1);
@@ -356,6 +361,7 @@ fn pf_source(
     let (o, m) = (b.down_opts, b.mx8);
     add(o & 1 != 0 && m && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
     add(o & 2 != 0 && m && kind >= 3, "PF_BTAB_CA", 1);
+    add(o & 16 != 0 && b.int8 && kind >= 2, "PF_W_TMA", 1);
     if kind > 1 && p.k2_gen {
         let (k2, book) = codes[0];
         let same_b = codes.iter().all(|&(_, b)| b == book);
@@ -385,41 +391,16 @@ fn pf_source(
     }
     moe_prefill_source_with(p.entry, defs)
 }
-const PF_W_TMA: u8 = 16;
-
-fn weight_tma(enabled: bool, int8: bool, bm: usize, book: u32, eligible: bool) -> u8 {
-    if enabled && int8 && bm == PF_BM_DEFAULT && book == 3 && eligible {
-        PF_W_TMA
-    } else {
-        0
-    }
-}
-
-fn weight_smem(mut p: Pick, opts: u8, down: bool) -> Pick {
-    if opts & PF_W_TMA != 0 {
-        let k = p.k2.expect("fixed PMUL1X width");
-        let ring = 2 * 1024 * k.max(p.uk2.unwrap_or(k)) + 16;
-        if down {
-            let stages = if k >= 8 { 1 } else { 2 };
-            p.smem = stages * 8 * 264 * 4 + ring + 96 + 2 * PF_BM_DEFAULT * 4;
-        } else {
-            p.smem += ring;
-        }
-    }
-    p
-}
-
 fn fc1_entry(k: &PfFc1) -> Pick {
     let slot = if k.tok_prep { 5 } else { k.fuse_prep as usize };
-    let p = pf_pick_for(
+    pf_pick_for(
         slot,
         &k.codes,
         k.b.mx8,
         k.b.int8,
         k.b.bm,
         (k.b.down_opts & 8) != 0,
-    );
-    weight_smem(p, k.b.down_opts, false)
+    )
 }
 fn fc1_key(k: &PfFc1) -> u64 {
     tessera_lower::load_key((
@@ -430,7 +411,12 @@ fn fc1_key(k: &PfFc1) -> u64 {
     ))
 }
 fn fc1_needs(k: &PfFc1) -> Needs {
-    let bytes = fc1_entry(k).smem;
+    let tma_pad = if k.b.wg2() && k.b.int8 && k.tok_prep && (k.b.down_opts & 16) != 0 {
+        32
+    } else {
+        0
+    };
+    let bytes = fc1_entry(k).smem + tma_pad;
     if k.b.wg2() {
         pf_wg2_needs(PF_WG2_FC1_STATIC, bytes)
     } else {
@@ -581,15 +567,14 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     )
 }
 fn down_entry(k: &PfDown) -> Pick {
-    let p = pf_pick_for(
+    pf_pick_for(
         3 + usize::from(k.dual_ob),
         &[k.code],
         k.b.mx8,
         k.b.int8,
         k.b.bm,
         (k.b.down_opts & 8) != 0,
-    );
-    weight_smem(p, k.b.down_opts, true)
+    )
 }
 fn down_key(k: &PfDown) -> u64 {
     tessera_lower::load_key((
@@ -604,10 +589,25 @@ fn down_key(k: &PfDown) -> u64 {
         ),
     ))
 }
+fn down_is_wg2(k: &PfDown) -> bool {
+    k.b.wg2() && (k.dual_ob || !k.b.int8)
+}
+fn down_threads(k: &PfDown) -> usize {
+    if down_is_wg2(k) {
+        PF_WG2_THREADS
+    } else {
+        THREADS
+    }
+}
 fn down_needs(k: &PfDown) -> Needs {
-    let bytes = down_entry(k).smem;
+    let tma_pad = if k.b.int8 && (k.b.down_opts & 16) != 0 {
+        if down_is_wg2(k) { 32 } else { 16 }
+    } else {
+        0
+    };
+    let bytes = down_entry(k).smem + tma_pad;
     if k.b.wg2() {
-        pf_wg2_needs(PF_WG2_DOWN_STATIC, bytes)
+        pf_dyn_needs(down_threads(k), PF_WG2_DOWN_STATIC, bytes)
     } else {
         pf_needs(k.b.mx8, bytes)
     }
@@ -692,7 +692,7 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
         args_with(k.b.flags | PF_ZERO_PHASE),
         args_with(k.b.flags),
     );
-    if k.b.wg2() {
+    if down_is_wg2(k) {
         if let Shape::Grid {
             across, threads, ..
         } = &mut launches[0].shape
@@ -735,7 +735,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
     } else {
         bpe(PF_OUT_BF16) * (k.b.rows / k.k_top) * k.out_dim
     };
-    let th = k.b.threads();
+    let th = down_threads(k);
     pf_load(
         reads,
         out_bytes as f64,

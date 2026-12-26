@@ -172,9 +172,6 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #else
 #define DEC_WIDE_BLK DEC_GEN_BLK
 #endif
-#ifndef DEC_EVICT
-#define DEC_EVICT 1
-#endif
 #ifndef DEC_Q7X_SMEM
 #define DEC_Q7X_SMEM 0
 #endif
@@ -288,25 +285,43 @@ union alignas(16) dec_down_smem<0u> {
 
 static __device__ __forceinline__ u32 dec_btab_words(bool grouped) { return grouped ? 512u : 64u; }
 
-struct dec_slot { u32 b, raw, row0, nr, ek; const u8* mat; };
+// Weight L2 evict: unset auto, 0 normal, 1 first.
+#ifdef DEC_EVICT
+constexpr bool DEC_EVICT_CONST = DEC_EVICT != 0;
+constexpr bool DEC_AUTO_L2 = false;
+static __device__ __forceinline__ bool dec_keep_l2(bool) { return DEC_EVICT == 0; }
+#else
+constexpr bool DEC_EVICT_CONST = true;
+constexpr bool DEC_AUTO_L2 = true;
+static __device__ __forceinline__ bool dec_keep_l2(bool keep_l2) { return keep_l2; }
+#endif
 
+struct dec_slot { u32 b, raw, row0, nr, ek; bool keep_l2; const u8* mat; };
+
+template <bool TRACK_L2>
 static __device__ __forceinline__ bool dec_resolve_slot(
     const u8* w, const u32* meta, u32 slot, bool mark_hit, u32 total_rows, u32 n, u32 k, u32 count,
     u32 first, u32 k2, u32 book, bool grouped, dec_slot& ds) {
     u32 tid = threadIdx.x;
     if (grouped) {
-        if (slot >= meta[0]) return false;
+        u32 num_t = meta[0];
+        if (slot >= num_t) return false;
         const u32* td = meta + 1u + 3u * slot;
         u32 b = td[0], off = td[1], nr = td[2];
         if (b >= count) return false;
         ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
+        if constexpr (TRACK_L2) {
+            ds.keep_l2 = (slot + 1u < num_t) && (td[3] == b);
+        } else {
+            ds.keep_l2 = false;
+        }
         if (k2 != 0u && mark_hit && tid == 0u && (slot == 0u || td[-3] != b)) trellis::note_hit(w, b);
     } else {
         if (slot >= total_rows) return false;
         u32 raw = meta[slot];
         if (raw < first || raw - first >= count) return false;
         u32 b = raw - first;
-        ds.b = b; ds.raw = b; ds.row0 = slot; ds.nr = 1u;
+        ds.b = b; ds.raw = b; ds.row0 = slot; ds.nr = 1u; ds.keep_l2 = false;
         if (k2 != 0u && mark_hit && tid == 0u) trellis::note_hit(w, b);
     }
     ds.mat = trellis::expert_mat_b(w, n, k, k2, book, ds.b, ds.ek);
@@ -504,10 +519,10 @@ static __device__ __forceinline__ void dec_reg8_chunk(
 }
 template <u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_reg8(
-    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact,
+    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact, bool keep_l2,
     u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
     const u8* wp = base0 + ((j << 5u) + lane) * 4u;
-    u64 pol = dec_reg_pol(DEC_EVICT != 0);
+    u64 pol = dec_reg_pol(!dec_keep_l2(keep_l2));
     u32 raw_w[4];
     if (n_c > 0u) dec_reg8_load4(wp, pol, raw_w);
     dec_down_reg_loop(bbase, bstride, n_c, compact, tid, sm, [&](bool more, const u32* bt) {
@@ -589,10 +604,10 @@ static __device__ __forceinline__ void dec_reg12_chunk(
 // K2=12 base0 is 16B-aligned. Offset j*192+lane*8 stays 8B-aligned.
 template <u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_reg12(
-    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact,
+    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact, bool keep_l2,
     u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
     const u8* wp = base0 + j * 192u + lane * 8u;
-    u64 pol = dec_reg_pol(DEC_EVICT != 0);
+    u64 pol = dec_reg_pol(!dec_keep_l2(keep_l2));
     dec_reg12_map rm = make_reg12_map(lane);
     uint2 raw_w[3];
     if (n_c > 0u) dec_reg12_load3(wp, lane, pol, raw_w);
@@ -633,13 +648,12 @@ static __device__ __forceinline__ void dec_down_mma(
 template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_tma(
     const u8* base0, const u8* base1, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u32 n_v4,
-    bool has1, bool compact, u32 tid, u32 j, u32 lane, const trellis::word_map& wm,
+    bool has1, bool compact, bool keep_l2, u32 tid, u32 j, u32 lane, const trellis::word_map& wm,
     dec_down_smem<WT_WORDS>& sm, float acc0[1][4], float acc1[1][4]) {
     constexpr u32 TILE_BYTES = 64u * trellis::tile_bytes_b<K2, BOOK>;
-    constexpr bool EVICT = DEC_EVICT != 0;
     bool aln = ((reinterpret_cast<u64>(base0) | sG) & 15ull) == 0ull &&
                (!(DUAL && has1) || (reinterpret_cast<u64>(base1) & 15ull) == 0ull);
-    u64 pol = dec_tma_pol(EVICT);
+    u64 pol = dec_tma_pol(!dec_keep_l2(keep_l2));
     if (aln && n_c > 0u && tid == 0u) {
         dec_tma_init2(sm.k.mbar);
         dec_tma_issue(sm.k.wtiles[0], base0, TILE_BYTES, &sm.k.mbar[0], pol);
@@ -868,10 +882,10 @@ static __device__ __forceinline__ void dec_zero_off(
 template <u32 K2, u32 BOOK, u32 WT_WORDS, bool PRELOAD>
 static __device__ __forceinline__ void dec_down_par(
     const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 blk_chunks, u32 chunks, u32 n_v4,
-    bool hi, u32 ltid, bool aln_p, bool compact, u32 j, u32 lane, const trellis::word_map& wm,
-    dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
+    bool hi, u32 ltid, bool aln_p, bool compact, u32 j, u32 lane,
+    const trellis::word_map& wm, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
     constexpr u32 S = DEC_WIDE_PAR ? 2u : 1u, STEP = 2u * S;
-    constexpr bool EVICT = DEC_EVICT != 0;
+    constexpr bool EVICT = DEC_EVICT_CONST;
     u32 nw[S][trellis::blk_regs_b<K2, BOOK>];
     uint4 bv[PRELOAD ? 1u : S];
     if constexpr (PRELOAD) {

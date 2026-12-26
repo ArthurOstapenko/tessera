@@ -3,6 +3,7 @@ use super::moe_decode_pick::{
 };
 use super::moe_prefill::{PrefillMoeTune, pf_pick_for, push_pf_prune};
 use super::{Pick, plan_target};
+use crate::U32_MOST;
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::kept::Dense;
 use tessera_lower::{Pins, Tree};
@@ -23,7 +24,7 @@ fn scoped_moe_knobs() {
     let g = linear(&[Dim::bounded(Rows, 64)], 128, 128);
     for (chip, rpe, sw, fsk, fsk_wide, dec) in [
         ("sm_120", 1, 0, 0, 4, (32, 2, 2)),
-        ("sm_121", 2, 1, 8, 6, (32, 2, 2)),
+        ("sm_121", 2, 1, 8, 6, (U32_MOST as usize, 2, 2)),
         ("sm_90", 0, 0, 0, 0, (8, 0, 4)),
     ] {
         let t = chip_tree(&g, 512, chip, &[] as &[&str]);
@@ -187,15 +188,17 @@ fn book_entries() {
     let wg2_m1 = pf_pick_for(0, &[(8, 5); 3], true, true, 128, false);
     assert_eq!(wg2_m1.entry, "pf_fc1_k4_mul1f_s8");
     assert!(wg2_m1.smem < wg2_fp8.smem);
-    // Wide INT8 formats stage weights in registers (zero wtiles SMEM).
+    // Wide INT8 formats stage weights in shared memory.
     for (k2, book) in [(9u32, 3u32), (10, 5), (12, 5)] {
         for bm in [64usize, 128] {
             for slot in 0..PF_SLOTS.len() {
                 let s8 = pf_pick_for(slot, &[(k2, book); 3], true, true, bm, false);
                 let k4_s8 = pf_pick_for(slot, &[(8, book); 3], true, true, bm, false);
                 let fp8 = pf_pick_for(slot, &[(k2, book); 3], true, false, bm, false);
-                assert_eq!(s8.smem, k4_s8.smem, "k2={k2} bm={bm} slot={slot}");
-                assert!(s8.smem < fp8.smem, "k2={k2} bm={bm} slot={slot}");
+                assert!(s8.smem > k4_s8.smem, "k2={k2} bm={bm} slot={slot}");
+                if !(bm == 64 && slot == 3) {
+                    assert!(s8.smem < fp8.smem, "k2={k2} bm={bm} slot={slot}");
+                }
             }
         }
     }

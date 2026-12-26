@@ -28,19 +28,22 @@ pub(super) const PF_WG2_FC1_STATIC: usize = 128;
 /// Static shared memory bytes for WG2 down kernels.
 pub(super) const PF_WG2_DOWN_STATIC: usize = 1280;
 
-// Mirrors `pf_fc1_wg2_smem` and `pf_down_wg2_smem` in `moe_prefill_wg2.cuh`.
+// Mirrors `pf_fc1_wg2_smem`, `pf_down_smem` (bm=128), and `pf_down_wg2_smem`.
 const MX8_TILE_WORDS: usize = 272;
 const S8_TILE_WORDS: usize = 264;
+const BM128_DN1_EP_WORDS: usize = 32 * 132 + 2 * PF_WG2_BM;
 const WG2_DOWN_EP_WORDS: usize = 2 * 64 * 132 + 2 * PF_WG2_BM;
 
-/// Dynamic shared memory bytes for WG2 BM=128 kernels.
+/// Dynamic shared memory bytes for BM=128 kernels.
 pub(super) fn wg2_dyn_smem(slot: usize, int8: bool, ww: usize) -> usize {
     let tile = if int8 { S8_TILE_WORDS } else { MX8_TILE_WORDS };
     let stride = (PF_WG2_BM / 8) * tile;
     let words = if slot == 5 {
-        (2 * (PF_WG2_BM / 8) * 256 + 5 * PF_WG2_BM).max(stride + 2 * 16 * 132)
+        (2 * (PF_WG2_BM / 8) * 256 + 4 * ww + 5 * PF_WG2_BM).max(stride + 2 * 16 * 132)
     } else if slot < 3 {
         (2 * 2 * stride + 2 * ww).max(stride + 2 * 16 * 132)
+    } else if slot == 3 && int8 {
+        (2 * stride + 2 * ww).max(BM128_DN1_EP_WORDS)
     } else {
         (2 * stride + 4 * ww).max(WG2_DOWN_EP_WORDS)
     };
@@ -74,8 +77,13 @@ pub(super) fn pf_smem(slot: usize, mx8: bool, int8: bool, bm: usize, ww: usize) 
     };
     let nt = bm / 8;
     let wt_db = mx8 || nt <= 4 || (2 * nt * tile + 2 * ww) * 4 + 1024 <= 40960;
-    let db = !(slot == 3 && mx8 && (2 * nt * tile + 2 * ww) * 4 > 32768) && wt_db;
-    let k_bytes = (2 * nt * tile + (1 + usize::from(db)) * ww) * 4;
+    let dn1_blk3 = !(int8 && bm >= 64 && ww > 2048);
+    let db = !(slot == 3 && mx8 && dn1_blk3 && (2 * nt * tile + 2 * ww) * 4 > 32768) && wt_db;
+    let k_bytes = if slot == 5 {
+        (2 * nt * 256 + (1 + usize::from(db)) * ww + 5 * bm) * 4
+    } else {
+        (2 * nt * tile + (1 + usize::from(db)) * ww) * 4
+    };
     if slot < 3 || slot == 5 {
         k_bytes.max(nt * tile * 4 + 2 * (8 * (1 + usize::from(nt > 2))) * 132 * 4) + 64
     } else {
@@ -83,14 +91,19 @@ pub(super) fn pf_smem(slot: usize, mx8: bool, int8: bool, bm: usize, ww: usize) 
     }
 }
 
-/// Hardware requirements for 512-thread WG2 BM=128 kernels.
-pub(super) fn pf_wg2_needs(static_bytes: usize, dyn_bytes: usize) -> Needs {
+/// Hardware requirements for dynamic-SMEM BM=128 kernels.
+pub(super) fn pf_dyn_needs(threads: usize, static_bytes: usize, dyn_bytes: usize) -> Needs {
     Needs {
         mxfp8_tile: true,
         fp16_tile: true,
         dynamic_shared: dyn_bytes,
-        ..needs(Backend::Cuda, static_bytes, PF_WG2_THREADS)
+        ..needs(Backend::Cuda, static_bytes, threads)
     }
+}
+
+/// Hardware requirements for 512-thread WG2 BM=128 kernels.
+pub(super) fn pf_wg2_needs(static_bytes: usize, dyn_bytes: usize) -> Needs {
+    pf_dyn_needs(PF_WG2_THREADS, static_bytes, dyn_bytes)
 }
 
 /// Builds a prefill MoE `Load` estimate.
@@ -190,17 +203,17 @@ const PF_MX8: [PfFast<&str>; 14] = pf_fast![one;
 
 /// INT8 hand entries for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
 const PF_S8: [PfFast<&str>; 11] = pf_fast![one;
-    (3, 3, "k1p5_pmul1xf_s8", 0),
-    (3, 4, "k2_pmul1xf_s8", 0),
-    (3, 5, "k2p5_pmul1xf_s8", 0),
-    (3, 6, "k3_pmul1xf_s8", 0),
-    (3, 8, "k4_pmul1xf_s8", 0),
-    (3, 9, "k4p5_pmul1xf_s8", 0),
-    (5, 4, "k2_mul1f_s8", 0),
-    (5, 6, "k3_mul1f_s8", 0),
-    (5, 8, "k4_mul1f_s8", 0),
-    (5, 10, "k5_mul1f_s8", 0),
-    (5, 12, "k6_mul1f_s8", 0)
+    (3, 3, "k1p5_pmul1xf_s8", 768),
+    (3, 4, "k2_pmul1xf_s8", 1024),
+    (3, 5, "k2p5_pmul1xf_s8", 1280),
+    (3, 6, "k3_pmul1xf_s8", 1536),
+    (3, 8, "k4_pmul1xf_s8", 2048),
+    (3, 9, "k4p5_pmul1xf_s8", 2304),
+    (5, 4, "k2_mul1f_s8", 1024),
+    (5, 6, "k3_mul1f_s8", 1536),
+    (5, 8, "k4_mul1f_s8", 2048),
+    (5, 10, "k5_mul1f_s8", 2560),
+    (5, 12, "k6_mul1f_s8", 3072)
 ];
 
 /// Token-prep INT8 FC1 entries for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
@@ -268,7 +281,7 @@ pub(crate) fn pf_pick_for(
     let uniform = codes.iter().all(|&c| c == (k2, book));
     if mx8 && let Some(entries) = mixed_entries(codes) {
         let uk2 = codes[1].0;
-        let ww = if int8 { 0 } else { 256 * k2.max(uk2) as usize };
+        let ww = 256 * k2.max(uk2) as usize;
         let idx = if slot == 5 {
             6
         } else {
@@ -288,7 +301,12 @@ pub(crate) fn pf_pick_for(
         if slot == 5
             && let Some((_, entry)) = PF_S8_TOK.iter().find(|f| f.0 == (book, k2))
         {
-            return Pick::new(entry, pf_smem(5, true, true, bm, 0), book, Some(k2));
+            return Pick::new(
+                entry,
+                pf_smem(5, true, true, bm, 256 * k2 as usize),
+                book,
+                Some(k2),
+            );
         }
         if slot < 5
             && let Some((_, entry, ww)) = PF_S8.iter().find(|f| f.0 == (book, k2))

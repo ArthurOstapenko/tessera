@@ -136,10 +136,11 @@ template <u32 K2, u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_fc1_body(
     const void* x, const void* signs_in, const u8* w, const u8* mat, const void* su,
     float* mid_part, u32 total_rows, u32 hidden, u32 ffn, u32 repeat, u32 sk, u32 flags, u32 c,
-    u32 mat_id, u32 sk_idx, u32 slot, u32 raw, u32 row0, u32 nr, u32 my_rid,
+    u32 mat_id, u32 sk_idx, u32 slot, u32 raw, u32 row0, u32 nr, bool keep_l2, u32 my_rid,
     dec_fc1_smem<WT_WORDS>& sm) {
     constexpr u32 TB = trellis::tile_bytes_b<K2, BOOK>, CHUNK = DEC_CHUNK;
-    constexpr bool EVICT = DEC_EVICT != 0;
+    constexpr bool EVICT = DEC_EVICT_CONST;
+    (void)keep_l2;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool grouped = (flags & DEC_GROUPED) != 0u;
     bool x_bf16 = (flags & DEC_X_BF16) != 0u;
@@ -176,14 +177,14 @@ static __device__ __forceinline__ void dec_fc1_body(
         u32 f_pairs = ((step_k & 1u) == 0u) ? ((k_end - k_start) & ~1u) : 0u;
         const u8* fgb = gb + (fhi ? sG : 0ull);
         if constexpr (Q7X) {
-            wg = trellis::q7x_warp_ptr<K2>(gb, j, lane); pol = trellis::q7x_wpol(!EVICT);
+            wg = trellis::q7x_warp_ptr<K2>(gb, j, lane); pol = trellis::q7x_wpol(dec_keep_l2(keep_l2));
             trellis::q7x_load_blk<K2>(wg, lane, pol, raw_w);
         } else if constexpr (FC1_PAR) {
             if (f_pairs > 0u) trellis::blk_load_b<K2, BOOK, EVICT>(fgb, fltid, aligned, nw);
 #if DEC_USE_TMA
         } else if constexpr (TMA_W) {
             if (aligned && tid == 0u) {
-                pol = dec_tma_pol(EVICT);
+                pol = dec_tma_pol(!dec_keep_l2(keep_l2));
                 dec_tma_init2(sm.k.mbar);
                 dec_tma_issue(sm.k.wtiles[0], gb, 64u * TB, &sm.k.mbar[0], pol);
                 if (k_start + 1u < k_end) {
@@ -323,11 +324,11 @@ struct dec_fc1_run {
     static __device__ __noinline__ void run(
         const void* x, const void* signs_in, const u8* w, const u8* mat, const void* su,
         float* mid_part, u32 total_rows, u32 hidden, u32 ffn, u32 repeat, u32 sk, u32 flags, u32 c,
-        u32 mat_id, u32 sk_idx, u32 slot, u32 raw, u32 row0, u32 nr, u32 my_rid,
+        u32 mat_id, u32 sk_idx, u32 slot, u32 raw, u32 row0, u32 nr, bool keep_l2, u32 my_rid,
         dec_fc1_smem<trellis::runtime_words>& sm) {
         dec_fc1_body<K2, BOOK, trellis::runtime_words>(x, signs_in, w, mat, su, mid_part, total_rows, hidden, ffn,
                                       repeat, sk, flags, c, mat_id, sk_idx, slot, raw, row0, nr,
-                                      my_rid, sm);
+                                      keep_l2, my_rid, sm);
     }
 };
 
@@ -338,6 +339,7 @@ struct dec_fc1_run {
     u32 ffn, u32 count, u32 repeat, u32 first, u32 sk, u32 gk2, u32 gbook, u32 uk2, u32 ubook,   \
     u32 flags, float up_cap, float gate_cap
 
+template <bool MAT_OUTER, bool TRACK_L2>
 static __device__ __forceinline__ bool dec_fc1_setup(
     const u32* meta, const u8* gate_w, const void* gate_su, const u8* up_w, const void* up_su,
     u32 total_rows, u32 hidden, u32 ffn, u32 count, u32 first, u32 sk, u32 gk2, u32 gbook, u32 uk2,
@@ -345,6 +347,25 @@ static __device__ __forceinline__ bool dec_fc1_setup(
     const void*& su, dec_slot& ds) {
     u32 chunks = ffn >> 7u;
     bool plain = (flags & DEC_PLAIN_RELU2) != 0u;
+    bool grouped = (flags & DEC_GROUPED) != 0u;
+    if constexpr (MAT_OUTER) {
+        if (!plain && sk == 1u) {
+            u32 num_t = grouped ? min(meta[0], gridDim.y) : min(total_rows, gridDim.y);
+            if (blockIdx.y >= num_t) return false;
+            u32 hi = (blockIdx.x >= chunks) ? 1u : 0u;
+            u32 s = (blockIdx.y << 1u) + hi;
+            mat_id = (s >= num_t) ? 1u : 0u;
+            slot = mat_id ? (s - num_t) : s;
+            c = hi ? (blockIdx.x - chunks) : blockIdx.x;
+            sk_idx = 0u;
+            w = mat_id ? up_w : gate_w;
+            su = mat_id ? up_su : gate_su;
+            book = mat_id ? ubook : gbook;
+            return dec_resolve_slot<TRACK_L2>(
+                w, meta, slot, c == 0u, total_rows, ffn, hidden, count, first,
+                mat_id ? uk2 : gk2, book, grouped, ds);
+        }
+    }
     u32 n_cm = plain ? chunks : (chunks * 2u);
     sk_idx = blockIdx.x / n_cm;
     if (sk_idx >= sk) return false;
@@ -356,19 +377,18 @@ static __device__ __forceinline__ bool dec_fc1_setup(
     su = mat_id ? up_su : gate_su;
     u32 k2 = mat_id ? uk2 : gk2;
     book = mat_id ? ubook : gbook;
-    bool grouped = (flags & DEC_GROUPED) != 0u;
-    return dec_resolve_slot(w, meta, slot, c == 0u && sk_idx == 0u, total_rows, ffn, hidden, count,
-                            first, k2, book, grouped, ds);
+    return dec_resolve_slot<TRACK_L2>(w, meta, slot, c == 0u && sk_idx == 0u, total_rows, ffn,
+                                      hidden, count, first, k2, book, grouped, ds);
 }
 
-#define DEC_FC1_KERNEL(NAME, BLK, WW, GK2, GBOOK, UK2, UBOOK, CALL)                             \
+#define DEC_FC1_KERNEL(NAME, BLK, WW, GK2, GBOOK, UK2, UBOOK, TRACK_L2, CALL)                   \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_FC1_ARGS) {          \
         TESSERA_PDL(); (void)gk2; (void)gbook; (void)uk2; (void)ubook;                           \
         __shared__ dec_fc1_smem<WW> sm;                                                          \
         u32 c, mat_id, sk_idx, slot, book; const u8* w; const void* su; dec_slot ds;             \
-        if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count,   \
-                           first, sk, GK2, GBOOK, UK2, UBOOK, flags, c, mat_id, sk_idx, slot,    \
-                           book, w, su, ds)) return;                                             \
+        if (!dec_fc1_setup<((WW) != 0u) && (DEC_USE_TMA != 0), (TRACK_L2)>(                      \
+                meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count, first, sk,   \
+                GK2, GBOOK, UK2, UBOOK, flags, c, mat_id, sk_idx, slot, book, w, su, ds)) return;\
         u32 my_rid = dec_load_my_rid(meta, total_rows, count, (flags & DEC_GROUPED) != 0u,       \
                                      ds.row0, ds.nr, threadIdx.x & 31u);                         \
         CALL;                                                                                    \
@@ -377,14 +397,16 @@ static __device__ __forceinline__ bool dec_fc1_setup(
                        flags, up_cap, gate_cap, c, mat_id, slot, ds.raw, ds.row0, ds.nr,         \
                        sm.k.btab, sm.out, sm_last);                                              \
     }
-#define DEC_FC1_DISPATCH(NAME, BLK, GBOOK, UBOOK, CALL)                                          \
-    DEC_FC1_KERNEL(NAME, BLK, trellis::runtime_words, gk2, GBOOK, uk2, UBOOK, CALL)
+#define DEC_FC1_DISPATCH(NAME, BLK, GBOOK, UBOOK, HAS_Q7X, CALL)                                 \
+    DEC_FC1_KERNEL(NAME, BLK, trellis::runtime_words, gk2, GBOOK, uk2, UBOOK,                    \
+                   DEC_AUTO_L2 && ((DEC_USE_TMA != 0) || (HAS_Q7X)), CALL)
 #define DEC_FC1_CALL_ARGS                                                                        \
     x, signs_in, w, ds.mat, su, mid_part, total_rows, hidden, ffn, repeat, sk, flags, c, mat_id, \
-    sk_idx, slot, ds.raw, ds.row0, ds.nr, my_rid, sm
+    sk_idx, slot, ds.raw, ds.row0, ds.nr, ds.keep_l2, my_rid, sm
 #if !defined(DEC_ONLY_K2_GEN)
 #define DEC_FC1_FAST(NAME, K2, BOOK, WT_WORDS, BLK)                                              \
     DEC_FC1_KERNEL(NAME, BLK, WT_WORDS, K2, BOOK, K2, BOOK,                                      \
+                   DEC_AUTO_L2 && ((DEC_USE_TMA != 0) || ((BOOK) == trellis::BOOK_Q7X)),         \
                    (dec_fc1_body<K2, BOOK, WT_WORDS>(DEC_FC1_CALL_ARGS)))
 
 // Fused decode split-K gate, up, and activation prep.
@@ -421,7 +443,7 @@ DEC_FC1_FAST(DEC_NAME3(dec_fc1_, DEC_Q7X_TAG, _q7x_v3), DEC_ONLY_K2, trellis::BO
 #endif
 #undef DEC_FC1_FAST
 
-#define DEC_FC1_BOOK(NAME, BLK, B) DEC_FC1_DISPATCH(NAME, BLK, B, B, (trellis::by_width<dec_fc1_run, B>(ds.ek, DEC_FC1_CALL_ARGS)))
+#define DEC_FC1_BOOK(NAME, BLK, B) DEC_FC1_DISPATCH(NAME, BLK, B, B, false, (trellis::by_width<dec_fc1_run, B>(ds.ek, DEC_FC1_CALL_ARGS)))
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && !defined(DEC_ONLY_K2))
 DEC_FC1_BOOK(dec_fc1_mul1_v3, (__CUDA_ARCH__ >= 1200 && DEC_PMUL1X_BLK > 2 ? 2 : DEC_PMUL1X_BLK), trellis::BOOK_MUL1)
 #endif
@@ -433,16 +455,16 @@ DEC_FC1_BOOK(dec_fc1_pmul1x_v3, (__CUDA_ARCH__ >= 1200 && DEC_PMUL1X_BLK > 2 ? 2
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 6 && !defined(DEC_ONLY_K2))
 DEC_FC1_DISPATCH(dec_fc1_q7x_v3, (__CUDA_ARCH__ >= 1200 && DEC_PMUL1X_BLK > 2 ? 2 : DEC_PMUL1X_BLK),
-                 trellis::BOOK_Q7X, trellis::BOOK_Q7X, (trellis::by_q7x<dec_fc1_run>(ds.ek, DEC_FC1_CALL_ARGS)))
+                 trellis::BOOK_Q7X, trellis::BOOK_Q7X, true, (trellis::by_q7x<dec_fc1_run>(ds.ek, DEC_FC1_CALL_ARGS)))
 #endif
 #undef DEC_FC1_BOOK
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 0 && !defined(DEC_ONLY_K2))
-DEC_FC1_DISPATCH(dec_fc1_gen_v3, DEC_GEN_BLK, gbook, ubook,
+DEC_FC1_DISPATCH(dec_fc1_gen_v3, DEC_GEN_BLK, gbook, ubook, true,
                  (book == trellis::BOOK_Q7X ? trellis::by_q7x<dec_fc1_run>(ds.ek, DEC_FC1_CALL_ARGS)
                                             : trellis::by_book<dec_fc1_run>(ds.ek, book, DEC_FC1_CALL_ARGS)))
 #endif
 #else
-DEC_FC1_DISPATCH(dec_fc1_k2_gen_v3, DEC_GEN_BLK, gbook, ubook,
+DEC_FC1_DISPATCH(dec_fc1_k2_gen_v3, DEC_GEN_BLK, gbook, ubook, true,
                  (book == trellis::BOOK_Q7X ? trellis::by_q7x<dec_fc1_run>(ds.ek, DEC_FC1_CALL_ARGS)
                                             : trellis::by_book<dec_fc1_run, true>(ds.ek, book, DEC_FC1_CALL_ARGS)))
 #endif
@@ -521,10 +543,11 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_body(
     const u32* down_btab, const u8* down_w, const u8* mat, const void* down_sv, const void* wts,
     const void* signs_out, float* out, void* pick_buf, u32* cnt, u32 out_dim, u32 ffn, u32 k_top,
-    u32 flags, u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, u32 my_rid,
+    u32 flags, u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, bool keep_l2, u32 my_rid,
     dec_down_smem<WT_WORDS>& sm) {
     constexpr u32 TB = trellis::tile_bytes_b<K2, BOOK>;
-    constexpr bool EVICT = DEC_EVICT != 0;
+    constexpr bool EVICT = DEC_EVICT_CONST;
+    (void)keep_l2;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u32 chunks = ffn >> 7u;
     bool grouped = (flags & DEC_GROUPED) != 0u;
@@ -556,7 +579,7 @@ static __device__ __forceinline__ void dec_down_body(
         (void)aln0;
         const u8* wg0 = trellis::q7x_warp_ptr<K2>(gb0, j, lane);
         const u8* wg1 = trellis::q7x_warp_ptr<K2>(gb1, j, lane);
-        u64 pol = trellis::q7x_wpol(!EVICT);
+        u64 pol = trellis::q7x_wpol(dec_keep_l2(keep_l2));
         u32 raw_w[trellis::q7x_reg_count<K2>];
         if (chunks > 0u) trellis::q7x_load_blk<K2>(wg0, lane, pol, raw_w);
         uint4 b4 = (chunks > 0u && tid < n_v4)
@@ -621,19 +644,19 @@ static __device__ __forceinline__ void dec_down_body(
     } else if constexpr (REG8) {
         (void)aln0; (void)bbuf; (void)n_v4;
         dec_down_reg8<BOOK, WT_WORDS>(
-            base0, bbase, sG, bstride, chunks, compact, tid, j, lane, sm, acc0);
+            base0, bbase, sG, bstride, chunks, compact, keep_l2, tid, j, lane, sm, acc0);
 #endif
 #if DEC_USE_REG12
     } else if constexpr (REG12) {
         (void)aln0; (void)bbuf; (void)n_v4;
         dec_down_reg12<BOOK, WT_WORDS>(
-            base0, bbase, sG, bstride, chunks, compact, tid, j, lane, sm, acc0);
+            base0, bbase, sG, bstride, chunks, compact, keep_l2, tid, j, lane, sm, acc0);
 #endif
 #if DEC_USE_TMA
     } else if constexpr (TMA_W) {
         (void)aln0; (void)bbuf;
         dec_down_tma<K2, BOOK, DUAL, WT_WORDS>(
-            base0, gb1, bbase, sG, bstride, chunks, n_v4, has1, compact, tid, j, lane, wm,
+            base0, gb1, bbase, sG, bstride, chunks, n_v4, has1, compact, keep_l2, tid, j, lane, wm,
             sm, acc0, acc1);
 #endif
     } else {
@@ -695,10 +718,10 @@ struct dec_down_run {
             const u32* down_btab, const u8* down_w, const u8* mat, const void* down_sv,
             const void* wts, const void* signs_out, float* out, void* pick_buf, u32* cnt,
             u32 out_dim, u32 ffn, u32 k_top, u32 flags, u32 ob0, bool has1, u32 slot, u32 raw,
-            u32 nr, u32 my_rid, dec_down_smem<trellis::runtime_words>& sm) {
+            u32 nr, bool keep_l2, u32 my_rid, dec_down_smem<trellis::runtime_words>& sm) {
             dec_down_body<K2, BOOK, DUAL, trellis::runtime_words>(
                 down_btab, down_w, mat, down_sv, wts, signs_out, out, pick_buf, cnt, out_dim, ffn,
-                k_top, flags, ob0, has1, slot, raw, nr, my_rid, sm);
+                k_top, flags, ob0, has1, slot, raw, nr, keep_l2, my_rid, sm);
         }
     };
 };
@@ -709,16 +732,16 @@ struct dec_down_run {
     u32 total_rows, u32 out_dim, u32 ffn, u32 count, u32 k_top, u32 first, u32 k2, u32 book,     \
     u32 flags
 
-template <bool DUAL>
+template <bool DUAL, bool TRACK_L2>
 static __device__ __forceinline__ bool dec_down_setup(
     const u32* meta, const u8* down_w, u32 total_rows, u32 out_dim, u32 ffn, u32 count, u32 first,
     u32 k2, u32 book, u32 flags, u32 ob0, u32& slot, dec_slot& ds) {
     slot = blockIdx.y;
-    return dec_resolve_slot(down_w, meta, slot, ob0 == 0u, total_rows, out_dim, ffn, count, first,
-                            k2, book, (flags & DEC_GROUPED) != 0u, ds);
+    return dec_resolve_slot<TRACK_L2>(down_w, meta, slot, ob0 == 0u, total_rows, out_dim, ffn,
+                                      count, first, k2, book, (flags & DEC_GROUPED) != 0u, ds);
 }
 
-#define DEC_DOWN_KERNEL(NAME, DUAL, K2ARG, BOOKARG, WW, BLK, CALL)                              \
+#define DEC_DOWN_KERNEL(NAME, DUAL, K2ARG, BOOKARG, WW, BLK, TRACK_L2, CALL)                    \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_DOWN_ARGS) {         \
         TESSERA_PDL(); (void)k2; (void)book;                                                     \
         if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                      \
@@ -728,8 +751,8 @@ static __device__ __forceinline__ bool dec_down_setup(
         if (ob0 >= n_ob) return;                                                                 \
         __shared__ dec_down_smem<WW> sm;                                                         \
         u32 slot; dec_slot ds;                                                                   \
-        if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, K2ARG,   \
-                                  BOOKARG, flags, ob0, slot, ds)) {                              \
+        if (!dec_down_setup<DUAL, (TRACK_L2)>(meta, down_w, total_rows, out_dim, ffn, count,     \
+                                              first, K2ARG, BOOKARG, flags, ob0, slot, ds)) {    \
             dec_zero_off<DUAL>(meta, wts, out, pick_buf, cnt, total_rows, out_dim, count,        \
                                k_top, first, flags);                                             \
             return;                                                                              \
@@ -740,24 +763,40 @@ static __device__ __forceinline__ bool dec_down_setup(
     }
 #define DEC_DOWN_CALL_ARGS                                                                       \
     down_btab, down_w, ds.mat, down_sv, wts, signs_out, out, pick_buf, cnt, out_dim, ffn, k_top, \
-    flags, ob0, has1, slot, ds.raw, ds.nr, my_rid, sm
+    flags, ob0, has1, slot, ds.raw, ds.nr, ds.keep_l2, my_rid, sm
 #define DEC_DOWN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS)                                            \
     DEC_DOWN_KERNEL(NAME, DUAL, K2, BOOK, WT_WORDS,                                              \
                     ((((K2) == 8u && (BOOK) != trellis::BOOK_Q7X && !(DUAL) && DEC_REG8) ||      \
                       ((K2) == 12u && (BOOK) == trellis::BOOK_MUL1_F16 && !(DUAL) && DEC_REG12)) \
                          ? DEC_REG_DOWN_BLK                                                      \
                          : ((K2) >= 10u ? DEC_WIDE_BLK : DEC_K3_BLK)),                           \
+                    DEC_AUTO_L2 && ((DEC_USE_TMA != 0) || ((BOOK) == trellis::BOOK_Q7X) ||       \
+                                    ((K2) == 8u && !(DUAL) && (DEC_USE_REG8 != 0)) ||            \
+                                    ((K2) == 12u && (BOOK) == trellis::BOOK_MUL1_F16 &&          \
+                                     !(DUAL) && (DEC_USE_REG12 != 0))),                          \
                     (dec_down_body<K2, BOOK, DUAL, WT_WORDS>(DEC_DOWN_CALL_ARGS)))
-#define DEC_DOWN_WRAP(NAME, DUAL, BOOKARG, BLK, CALL)                                            \
-    DEC_DOWN_KERNEL(NAME, DUAL, k2, BOOKARG, trellis::runtime_words, BLK, CALL)
+#define DEC_DOWN_WRAP(NAME, DUAL, BOOKARG, BLK, TRACK_L2, CALL)                                  \
+    DEC_DOWN_KERNEL(NAME, DUAL, k2, BOOKARG, trellis::runtime_words, BLK, TRACK_L2, CALL)
 #define DEC_DOWN_BOOK(NAME, BOOK, DUAL, BLK)                                                     \
-    DEC_DOWN_WRAP(NAME, DUAL, BOOK, BLK, (trellis::by_width<dec_down_run<DUAL>::at, BOOK>(ds.ek, DEC_DOWN_CALL_ARGS)))
+    DEC_DOWN_WRAP(NAME, DUAL, BOOK, BLK,                                                         \
+                  DEC_AUTO_L2 && ((DEC_USE_TMA != 0) || (!(DUAL) && (DEC_USE_REG8 != 0)) ||      \
+                                  ((BOOK) == trellis::BOOK_MUL1_F16 && !(DUAL) &&                \
+                                   (DEC_USE_REG12 != 0))),                                       \
+                  (trellis::by_width<dec_down_run<DUAL>::at, BOOK>(ds.ek, DEC_DOWN_CALL_ARGS)))
 #define DEC_DOWN_Q7X(NAME, DUAL, BLK)                                                            \
-    DEC_DOWN_WRAP(NAME, DUAL, trellis::BOOK_Q7X, BLK, (trellis::by_q7x<dec_down_run<DUAL>::at>(ds.ek, DEC_DOWN_CALL_ARGS)))
+    DEC_DOWN_WRAP(NAME, DUAL, trellis::BOOK_Q7X, BLK, DEC_AUTO_L2,                               \
+                  (trellis::by_q7x<dec_down_run<DUAL>::at>(ds.ek, DEC_DOWN_CALL_ARGS)))
 #define DEC_DOWN_GEN(NAME, DUAL)                                                                 \
-    DEC_DOWN_WRAP(NAME, DUAL, book, DEC_GEN_BLK, (book == trellis::BOOK_Q7X ? trellis::by_q7x<dec_down_run<DUAL>::at>(ds.ek, DEC_DOWN_CALL_ARGS) : trellis::by_book<dec_down_run<DUAL>::at>(ds.ek, book, DEC_DOWN_CALL_ARGS)))
+    DEC_DOWN_WRAP(NAME, DUAL, book, DEC_GEN_BLK, DEC_AUTO_L2,                                    \
+                  (book == trellis::BOOK_Q7X                                                     \
+                       ? trellis::by_q7x<dec_down_run<DUAL>::at>(ds.ek, DEC_DOWN_CALL_ARGS)      \
+                       : trellis::by_book<dec_down_run<DUAL>::at>(ds.ek, book, DEC_DOWN_CALL_ARGS)))
 #define DEC_DOWN_K2_GEN(NAME, DUAL)                                                              \
-    DEC_DOWN_WRAP(NAME, DUAL, book, DEC_GEN_BLK, (book == trellis::BOOK_Q7X ? trellis::by_q7x<dec_down_run<DUAL>::at>(ds.ek, DEC_DOWN_CALL_ARGS) : trellis::by_book<dec_down_run<DUAL>::at, true>(ds.ek, book, DEC_DOWN_CALL_ARGS)))
+    DEC_DOWN_WRAP(NAME, DUAL, book, DEC_GEN_BLK, DEC_AUTO_L2,                                    \
+                  (book == trellis::BOOK_Q7X                                                     \
+                       ? trellis::by_q7x<dec_down_run<DUAL>::at>(ds.ek, DEC_DOWN_CALL_ARGS)      \
+                       : trellis::by_book<dec_down_run<DUAL>::at, true>(ds.ek, book,             \
+                                                                        DEC_DOWN_CALL_ARGS)))
 
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2
 #define DEC_DN_S(...) __VA_ARGS__

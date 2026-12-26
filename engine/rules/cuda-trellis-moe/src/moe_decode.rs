@@ -5,7 +5,7 @@ use super::moe_decode_pick::{
     DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
     DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16,
     DEC_ZERO_PHASE, DecKnobs, DecodeMoeTune, btab_chunk_words, dec_pick, dec_smem_for, dec_source,
-    decode_knob_sk, decode_slots, fused_gu_pick, pick_split_k, pick_wt_words,
+    decode_knob_sk, decode_slots, fused_gu_pick, fused_gu_ready, pick_split_k, pick_wt_words,
 };
 use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
 use super::{
@@ -526,17 +526,13 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let exp_gu_ctas = (m.gate.n / BLOCK) * exp_active_tiles(local_rows, m.down.count, DEC_BM);
     let auto_gu = !u
         && tune.fused_gu_min_ctas() > 0
-        && tune.fused_gu_min_rows().is_some_and(|v| m.rows >= v)
         && exp_gu_ctas >= tune.fused_gu_min_ctas()
-        && fused_gu_pick(
-            m.gk2,
-            m.gbook,
-            m.uk2,
-            m.ubook,
-            tune.q7x_smem() != 0,
-            tune.fused_gu_books() != 0,
-        )
-        .is_some();
+        && fused_gu_ready(
+            &tune,
+            [(m.gk2, m.gbook), (m.uk2, m.ubook)],
+            m.rows,
+            exp_gu_ctas,
+        );
     let split_k = if auto_gu {
         1
     } else {
