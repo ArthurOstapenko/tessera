@@ -1,7 +1,7 @@
 //! Lowering, guard and fold parity tests for prefill matmul rules.
 mod common;
 mod mxfp8_prefill_test {
-    mod ws128_test;
+    pub(crate) mod ws128_test;
 }
 use common::*;
 use tessera_cuda_linear as _;
@@ -61,7 +61,7 @@ fn sigmoid_mul_graph(n: u64, k: u64) -> Graph {
 }
 
 fn multi_graph(k: u64, ns: &[(&str, u64)], dtype: DType, reshape: bool) -> Graph {
-    let (m, rows): (_, DimExpr) = (Model::new(vec![Dim::bounded(Rows, 4096)]), Rows.into());
+    let (m, rows): (_, DimExpr) = (Model::new(vec![Dim::bounded(Rows, 32_768)]), Rows.into());
     let mut ws = Vec::new();
     for &(nm, n) in ns {
         let ty = TensorType::new(vec![n.into(), k.into()], dtype);
@@ -772,27 +772,9 @@ fn cuda_hc_fold_parity() {
     }
 }
 
-fn ws128_epi_graph(epi_k: usize, n: u64, k: u64, dt: DType) -> Graph {
-    match epi_k {
-        2 => lin_graph(8192, n, k, dt, Epi::Sigmoid),
-        3 => {
-            let md = Model::new(vec![Dim::bounded(Rows, 8192)]);
-            let wt = |sh| TensorType::new(sh, dt);
-            let w =
-                Linear::of(md.weight(&[PathSeg::Field("w".into())], wt(vec![n.into(), k.into()])));
-            let b = Vector::of(md.weight(&[PathSeg::Field("b".into())], wt(vec![n.into()])));
-            let [x] = md.entry(
-                EntryKind::Forward,
-                [logits(wt(vec![Rows.into(), k.into()]))],
-            );
-            md.finish([(Role::Logits, &x.matmul(&w).add_vector(&b))])
-        }
-        _ => mm_graph(n, k, epi_k == 1, dt),
-    }
-}
-
 #[test]
 fn mxfp8_ws128_parity() {
+    use mxfp8_prefill_test::ws128_test::ws128_epi_graph;
     let mxp = named("mxfp8p").expect("mxfp8p form");
     let kn = |d, kv: &[&str]| with_knobs(d, "cuda_mm_mxfp8_prefill", kv);
     let p_dev = |act| {
@@ -801,13 +783,14 @@ fn mxfp8_ws128_parity() {
         dev_on(cuda_gb10("sm_121"), pins, Compute::Bf16)
     };
     let (dev, f32_dev) = (p_dev(BF16_FORM), p_dev(F32_FORM));
-    let kvs: [&[&str]; 2] = [
+    let kvs: [&[&str]; 3] = [
         &["min_groups_128=1", "inline_max_n=0"],
         &[
             "min_groups_128=96",
             "target_sk_groups=128",
             "inline_max_n=0",
         ],
+        &["min_groups_128=1", "inline_max_n=0", "ws_band=128"],
     ];
     let unaligned_sk = |p: &Plan, m: usize, n: usize, k: usize| {
         let mm = p
@@ -897,9 +880,10 @@ fn mxfp8_ws128_parity() {
     // (bf16, epi, m, n, k, kv, entry)
     let cases = [
         1usize, 0, 256, 256, 512, 0, 0, 1, 0, 257, 144, 512, 0, 0, 1, 0, 256, 16, 512, 0, 0, 1, 0,
-        513, 656, 1536, 0, 0, 1, 0, 512, 1536, 5120, 0, 0, 0, 1, 300, 272, 1024, 0, 1, 0, 2, 300,
-        272, 1024, 0, 1, 0, 3, 300, 272, 1024, 0, 1, 0, 0, 257, 272, 1536, 0, 0, 1, 0, 256, 256,
-        2048, 1, 2, 1, 0, 512, 1024, 5120, 1, 2, 1, 0, 257, 656, 4608, 1, 2,
+        513, 656, 1536, 0, 0, 1, 0, 512, 1536, 5120, 0, 0, 1, 0, 16513, 1168, 512, 2, 0, 0, 1, 300,
+        272, 1024, 0, 1, 0, 2, 300, 272, 1024, 0, 1, 0, 3, 300, 272, 1024, 0, 1, 0, 0, 257, 272,
+        1536, 0, 0, 1, 0, 256, 256, 2048, 1, 2, 1, 0, 512, 1024, 5120, 1, 2, 1, 0, 257, 656, 4608,
+        1, 2,
     ];
     for v in cases.chunks(7) {
         let (bf16, epi_k, m, n, k) = (v[0] != 0, v[1], v[2], v[3], v[4]);
@@ -947,9 +931,9 @@ fn mxfp8_ws128_parity() {
         "cuda_mxfp8p_ws128_m3_sk",
     ];
     let mcases = [
-        300usize, 2, 256, 144, 0, 1024, 0, 0, 257, 3, 256, 128, 144, 1536, 0, 1, 257, 2, 256, 144,
-        0, 2048, 1, 2, 256, 3, 256, 128, 144, 2048, 1, 3, 257, 2, 256, 144, 0, 4608, 1, 2, 512, 3,
-        256, 256, 144, 4608, 1, 3,
+        300usize, 2, 256, 144, 0, 1024, 0, 0, 257, 3, 256, 128, 144, 1536, 0, 1, 16513, 3, 768,
+        768, 784, 512, 2, 1, 257, 2, 256, 144, 0, 2048, 1, 2, 256, 3, 256, 128, 144, 2048, 1, 3,
+        257, 2, 256, 144, 0, 4608, 1, 2, 512, 3, 256, 256, 144, 4608, 1, 3,
     ];
     for v in mcases.chunks(8) {
         let (m, ns, k) = (v[0], &v[2..2 + v[1]], v[5]);

@@ -35,7 +35,7 @@ pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
     shape = self.grid_shape(),
     load = multi_load,
     load_key = load_key((
-        self.count, (self.ws, self.ws_w_stages, self.ws_swiz), self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
+        self.count, (self.ws, self.ws_w_stages, self.ws_swiz, self.ws_band), self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
         self.form.name(), self.min_blocks,
     )),
     unproven,
@@ -45,6 +45,7 @@ struct CudaMxfp8Multi {
     ws: bool,
     ws_w_stages: usize,
     ws_swiz: usize,
+    ws_band: usize,
     units: usize,
     m: usize,
     ns: [usize; 3],
@@ -105,6 +106,7 @@ impl CudaMxfp8Multi {
                 false,
                 self.ws_w_stages,
                 self.ws_swiz,
+                self.ws_band,
             );
         }
         mm128_source(
@@ -387,6 +389,7 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ws,
         ws_w_stages: if ws { tune.ws_w_stages } else { 0 },
         ws_swiz: if ws { tune.ws_swiz } else { 0 },
+        ws_band: if ws { tune.ws_band } else { 0 },
         units: tree.units,
         m,
         ns,

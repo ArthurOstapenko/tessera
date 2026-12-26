@@ -47,6 +47,7 @@ struct PrefillSite {
     ws_min_rows: usize,
     ws_w_stages: usize,
     ws_swiz: usize,
+    ws_band: usize,
     units: usize,
 }
 
@@ -293,6 +294,8 @@ tessera_kernel_registry::knob_table! {
     ws_min_rows = 256, knob 128..=4096;
     ws_w_stages = 0, knob 0..=4;
     ws_swiz = 0, knob 0..=16;
+    ws_band = 0, knob 0..=1024;
+    ws_band = 128, chip "sm_120";
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +343,7 @@ pub struct PrefillKnobs {
     pub ws_min_rows: usize,
     pub ws_w_stages: usize,
     pub ws_swiz: usize,
+    pub ws_band: usize,
 }
 
 pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
@@ -359,6 +363,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
         ws_min_rows: tune.ws_min_rows(),
         ws_w_stages: tune.ws_w_stages(),
         ws_swiz: tune.ws_swiz(),
+        ws_band: tune.ws_band(),
     }
 }
 
@@ -819,6 +824,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         ws_min_rows: tune.ws_min_rows(),
         ws_w_stages: tune.ws_w_stages(),
         ws_swiz: tune.ws_swiz(),
+        ws_band: tune.ws_band(),
         units: tree.units,
     })
 }

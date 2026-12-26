@@ -3,6 +3,31 @@
 use super::super::*;
 use tessera_cuda_linear as _;
 
+pub(crate) fn ws128_epi_graph(epi_k: usize, n: u64, k: u64, dt: DType) -> Graph {
+    match epi_k {
+        2 => lin_graph(8192, n, k, dt, Epi::Sigmoid),
+        3 => {
+            let md = Model::new(vec![Dim::bounded(Rows, 8192)]);
+            let wt = |sh| TensorType::new(sh, dt);
+            let w =
+                Linear::of(md.weight(&[PathSeg::Field("w".into())], wt(vec![n.into(), k.into()])));
+            let b = Vector::of(md.weight(&[PathSeg::Field("b".into())], wt(vec![n.into()])));
+            let [x] = md.entry(
+                EntryKind::Forward,
+                [logits(wt(vec![Rows.into(), k.into()]))],
+            );
+            md.finish([(Role::Logits, &x.matmul(&w).add_vector(&b))])
+        }
+        _ => lin_graph(
+            32_768,
+            n,
+            k,
+            dt,
+            if epi_k == 1 { Epi::Add } else { Epi::Plain },
+        ),
+    }
+}
+
 #[test]
 fn ws128_knobs() {
     let single = mm_graph(5120, 5120, false, DType::Bf16);
@@ -18,11 +43,15 @@ fn ws128_knobs() {
     ] {
         let mut keys = std::collections::HashSet::new();
         for (depth, rings) in [(0, 0), (1, 0), (2, 0), (3, 89_216), (4, 90_240)] {
-            for sw in [0, 4] {
+            for (sw, band) in [(0, 0), (4, 0), (0, 128), (4, 128)] {
                 let d = with_knobs(
                     dev.clone(),
                     "cuda_mm_mxfp8_prefill",
-                    &[&format!("ws_w_stages={depth}"), &format!("ws_swiz={sw}")],
+                    &[
+                        &format!("ws_w_stages={depth}"),
+                        &format!("ws_swiz={sw}"),
+                        &format!("ws_band={band}"),
+                    ],
                 );
                 let plan = low(g, rows, &d);
                 let step = plan
@@ -39,6 +68,10 @@ fn ws128_knobs() {
                 assert_eq!(prefix.contains("WS128_SWIZ"), sw == 4);
                 if sw == 4 {
                     assert!(prefix.contains("#define WS128_SWIZ 4"));
+                }
+                assert_eq!(prefix.contains("WS128_BAND"), band == 128);
+                if band == 128 {
+                    assert!(prefix.contains("#define WS128_BAND 128"));
                 }
                 let epi = if prefix.contains("#define Y_BF16")
                     && !step.kernel.source().entry().ends_with("_epi")
@@ -58,21 +91,61 @@ fn ws128_knobs() {
             }
         }
     }
+    let sm120 = dev_on(
+        cuda_gb10("sm_120"),
+        Pins::all(BF16_FORM).pin("w", named("mxfp8p").unwrap()),
+        Compute::Bf16,
+    );
+    let sm121 = multi_dev(&["w"], "mxfp8p");
+    for (dev, want_band) in [(&sm120, true), (&sm121, false)] {
+        let p = low(&single, 512, dev);
+        let st = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.source().entry().contains("_ws128_"))
+            .unwrap();
+        let prefix = step_text(st).split_once("using ").unwrap().0;
+        assert_eq!(prefix.contains("#define WS128_BAND 128"), want_band);
+    }
 }
 
 #[test]
 fn ws128_swizzle() {
-    for sw in [1, 2, 4, 6, 8, 16] {
-        for (mb, nb) in [(1, 17), (4, 48), (3, 19), (7, 5)] {
-            let mut seen = vec![false; mb * nb];
-            for lin in 0..mb * nb {
-                let width = if mb > 1 && nb > sw { sw } else { nb };
-                let first = lin / (mb * width) * width;
-                let rem = lin % (mb * width);
-                let tail = width.min(nb - first);
-                let (x, y) = (first + rem % tail, rem / tail);
-                assert!(x < nb && y < mb && !seen[y * nb + x]);
-                seen[y * nb + x] = true;
+    for band in [0usize, 128] {
+        for sw in [1, 2, 4, 6, 8, 16] {
+            for (mb, nb) in [
+                (1, 17),
+                (4, 48),
+                (3, 19),
+                (7, 5),
+                (128, 17),
+                (129, 10),
+                (130, 19),
+                (257, 17),
+            ] {
+                let mut seen = vec![false; mb * nb];
+                for mut lin in 0..mb * nb {
+                    let do_swiz = mb > 1 && nb > sw;
+                    let (x, y) = if !do_swiz {
+                        (lin % nb, lin / nb)
+                    } else {
+                        let (by0, bmb) = if band > 0 && mb > band {
+                            let bt = band * nb;
+                            let bid = lin / bt;
+                            lin -= bid * bt;
+                            (bid * band, band.min(mb - bid * band))
+                        } else {
+                            (0, mb)
+                        };
+                        let grp = bmb * sw;
+                        let (gid, rem) = (lin / grp, lin % grp);
+                        let first = gid * sw;
+                        let width = sw.min(nb - first);
+                        (first + rem % width, by0 + rem / width)
+                    };
+                    assert!(x < nb && y < mb && !seen[y * nb + x]);
+                    seen[y * nb + x] = true;
+                }
             }
         }
     }

@@ -129,17 +129,27 @@ TESSERA_FN void ws_swizzle(u32 nb, u32 mb, u32 lin, bool do_swiz, u32& bx, u32& 
         bx = lin - by * nb;
         return;
     }
+    u32 band_by0 = 0u;
+    u32 band_mb = mb;
+#ifdef WS128_BAND
+    if (mb > WS128_BAND) {
+        u32 band_tiles = u32(WS128_BAND) * nb;
+        u32 bid = lin / band_tiles;
+        lin -= bid * band_tiles;
+        band_by0 = bid * u32(WS128_BAND);
+        band_mb = min(u32(WS128_BAND), mb - band_by0);
+    }
+#endif
 #ifdef WS128_SWIZ
     constexpr u32 sw = WS128_SWIZ;
-    u32 grp = mb * sw, gid = lin / grp, rem = lin - gid * grp;
-    u32 first_n = gid * sw, width = min(sw, nb - first_n);
 #else
     constexpr u32 sw = 8u;
-    u32 grp = mb << 3u, gid = lin / grp, rem = lin - gid * grp;
-    u32 first_n = gid << 3u, width = min(sw, nb - first_n);
 #endif
-    by = rem / width;
-    bx = first_n + (rem - by * width);
+    u32 grp = band_mb * sw, gid = lin / grp, rem = lin - gid * grp;
+    u32 first_n = gid * sw, width = min(sw, nb - first_n);
+    u32 local_by = rem / width;
+    by = band_by0 + local_by;
+    bx = first_n + (rem - local_by * width);
 }
 
 template <u32 COUNT, bool SPLIT, bool PROD>

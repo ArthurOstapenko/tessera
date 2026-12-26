@@ -106,10 +106,12 @@ pub(super) fn ws128_source(
     o_bf16: bool,
     stages: usize,
     swiz: usize,
+    band: usize,
 ) -> Source {
     let defs = [
         (stages > 2).then_some(("WS128_W_STAGES", stages)),
         (swiz > 0).then_some(("WS128_SWIZ", swiz)),
+        (band > 0).then_some(("WS128_BAND", band)),
     ];
     mxfp8_ws128_source_with(
         entry,
@@ -135,13 +137,13 @@ pub(super) fn ws128_source(
         ..needs(Backend::Cuda, 0, THREADS_WS128)
     },
     order = Order::PerConfig,
-    source = ws128_source(single_entry(self.ks, self.mode == 0), self.y_bf16, self.o_bf16, self.ws_w_stages, self.ws_swiz),
+    source = ws128_source(single_entry(self.ks, self.mode == 0), self.y_bf16, self.o_bf16, self.ws_w_stages, self.ws_swiz, self.ws_band),
     launches = mm_prefill_launches(step, self.grid(), self.m, self.n, self.k, self.ks, self.mode),
     shape = self.grid(),
     load = ws_load,
     load_key = load_key((
         "ws128", self.units, self.m, self.n, self.k, self.ks, self.mode,
-        [self.y_bf16, self.o_bf16], self.form.name(), self.ws_w_stages, self.ws_swiz,
+        [self.y_bf16, self.o_bf16], self.form.name(), self.ws_w_stages, self.ws_swiz, self.ws_band,
     )),
     row_plan = Some(RowPlan {
         rows: self.m,
@@ -170,6 +172,7 @@ pub(super) struct CudaMxfp8Ws128 {
     ws_min_rows: usize,
     ws_w_stages: usize,
     ws_swiz: usize,
+    ws_band: usize,
     mm_blk: Option<u32>,
 }
 
@@ -279,6 +282,7 @@ pub(super) fn mm_draft(
             ws_min_rows: s.ws_min_rows,
             ws_w_stages: s.ws_w_stages,
             ws_swiz: s.ws_swiz,
+            ws_band: s.ws_band,
             mm_blk: s.mm_blk,
         };
         return Draft::new(k, reads, len);
