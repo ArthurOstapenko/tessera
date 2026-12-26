@@ -111,7 +111,7 @@ fn propose_runs(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         "f32" => false,
         _ => return None,
     };
-    if !last || !sized || part == split {
+    if !last || !sized || part == split || matches!(tree.node(part).term, Term::Op(Op::Mix(_))) {
         return None;
     }
     let mut drafts = propose_relu2_prefill(tree, part)?;
