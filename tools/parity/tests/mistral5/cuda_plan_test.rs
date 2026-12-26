@@ -96,9 +96,10 @@ fn sp_wide_residual_plan() {
         let plan = lower(&ow, 0, &[(Seqs, 1), (Rows, 2048), (Context, 4096)], &dev).unwrap();
         let by_rule = |r: &str| plan.steps.iter().filter(|s| s.rule == r).count();
         let by_name = |n: &str| plan.steps.iter().filter(|s| s.kernel.name() == n).count();
-        assert_eq!(by_rule("cuda_wide_residual"), 129, "rank={rank}");
-        assert_eq!(by_name("cuda_wide_write_read_norm"), 92, "rank={rank}");
-        assert_eq!(by_name("cuda_wide_read_norm"), 37, "rank={rank}");
+        assert_eq!(by_rule("cuda_wide_residual"), 93, "rank={rank}");
+        assert_eq!(by_name("cuda_wide_write_read_norm"), 56, "rank={rank}");
+        assert_eq!(by_name("cuda_wide_wr2_norm"), 36, "rank={rank}");
+        assert_eq!(by_name("cuda_wide_read_norm"), 1, "rank={rank}");
         assert!(
             by_rule("view") <= 45,
             "rank={rank} views={}",
