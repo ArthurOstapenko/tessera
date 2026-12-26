@@ -860,3 +860,26 @@ fn exlr8_mtp_splits_3d() {
     let e1 = off.packed_axes(&gw, (1, 1), (1, 1, 1)).unwrap();
     assert_eq!(e1, bf16_bytes(&[11.0, 12.0]));
 }
+
+#[test]
+fn uncoded_mtp_experts() {
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-mtp-layer", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let emb = [bf16t(
+        "model.language_model.embed_tokens.weight",
+        &[1.0, 2.0],
+    )];
+    write(&dir.join("dense/exlr8-vocab.safetensors"), &emb);
+    let ln = [bf16t(
+        "model.language_model.layers.0.input_layernorm.weight",
+        &[0.5, 1.5],
+    )];
+    write(&dir.join("dense/exlr8-dense.safetensors"), &ln);
+    let gate = [1.0f32, 2.0, 3.0, 4.0];
+    let mtp_name = "model.language_model.layers.78.mlp.experts.0.gate_proj.weight";
+    let mtp = [(mtp_name, "BF16", vec![2, 2], bf16_bytes(&gate))];
+    write(&dir.join("dense/exlr8-mtp.safetensors"), &mtp);
+    let rel = exlr8::open_manifest(&dir, None).unwrap();
+    assert_eq!(rel.floats(mtp_name).unwrap(), gate);
+    assert_eq!(Offer::packed(&rel, mtp_name).unwrap(), bf16_bytes(&gate));
+}
