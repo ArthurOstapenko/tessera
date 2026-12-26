@@ -16,6 +16,8 @@ use tessera_rule_cases::testing::{
 use tessera_testkit::Noise;
 
 type Plat = (&'static str, &'static str, usize, f64);
+const SM120: Plat = ("sm_120", "RTX PRO 6000", 188, 1792e9);
+const GB10: Plat = ("sm_121", "GB10", 48, 273e9);
 
 fn narrow_plat(arch: &str, name: Option<&str>, units: usize, bw: f64) -> Platform {
     let mut p = Platform::host(Limits {
@@ -30,24 +32,45 @@ fn narrow_plat(arch: &str, name: Option<&str>, units: usize, bw: f64) -> Platfor
     p
 }
 
-fn lower_plan(p: Plat, m: u64, ns: &[u64], k: u64, bf16: bool, epi: u8) -> tessera_lower::Plan {
+fn dev_on(p: Plat, n: usize, bf16: bool, wf: &str) -> Device {
     let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
-    let dev = Device::guess(&Settings::default())
+    Device::guess(&Settings::default())
         .on(narrow_plat(p.0, Some(p.1), p.2, p.3))
-        .pinned(pin_projs(ns.len(), act, named("mxfp8").unwrap()))
-        .with_compute(if bf16 { Compute::Bf16 } else { Compute::Exact });
-    lower(&proj_graph(ns, k, epi), 0, &[(Rows, m)], &dev).expect("lower plan")
+        .pinned(pin_projs(n, act, named(wf).unwrap()))
+        .with_compute([Compute::Exact, Compute::Bf16][usize::from(bf16)])
 }
-
+fn lower_wf(
+    p: Plat,
+    (m, k, b, e): (u64, u64, bool, u8),
+    ns: &[u64],
+    wf: &str,
+) -> tessera_lower::Plan {
+    let d = dev_on(p, ns.len(), b, wf);
+    lower(&proj_graph(ns, k, e), 0, &[(Rows, m)], &d).expect("lower plan")
+}
+fn lower_plan(p: Plat, m: u64, ns: &[u64], k: u64, b: bool, e: u8) -> tessera_lower::Plan {
+    lower_wf(p, (m, k, b, e), ns, "mxfp8")
+}
 fn lower_names(p: Plat, m: u64, ns: &[u64], k: u64, b: bool, e: u8) -> Vec<&'static str> {
     names(&lower_plan(p, m, ns, k, b, e))
+}
+fn check_multi(p: Plat, (m, k, b): (u64, u64, bool), ns: &[u64], rule: &str, tag: &str) {
+    for wf in ["mxfp8", "mxfp8p"] {
+        let pl = lower_wf(p, (m, k, b, 0), ns, wf);
+        let st = pl.steps.iter().find(|s| s.kernel.name() == rule);
+        let st = st.unwrap_or_else(|| panic!("{wf} m={m} {ns:?}x{k} -> {:?}", names(&pl)));
+        let want = if m == 1 {
+            format!("tessera_{wf}_multi{}", ns.len())
+        } else {
+            format!("cuda_{wf}_dec_{tag}m{m}_c{}", ns.len())
+        };
+        assert_eq!(step_entry(st), want);
+    }
 }
 
 #[test]
 fn mxfp8_narrow_lower() {
-    let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9);
-    let gb10 = ("sm_121", "GB10", 48usize, 273e9);
-    let plats = [sm120, gb10];
+    let plats = [SM120, GB10];
     let cases = [
         0usize, 256, 8192, 1, 0, 0, 256, 8192, 0, 0, 0, 256, 8192, 1, 1, 0, 256, 8192, 0, 1, 0,
         256, 8192, 0, 2, 0, 512, 8192, 1, 0, 0, 128, 4096, 1, 0, 0, 128, 3584, 1, 0, 1, 64, 8192,
@@ -58,11 +81,11 @@ fn mxfp8_narrow_lower() {
         assert!(lower_names(p, 1, &[n], k, bf16, epi).contains(&"cuda_gemv_mxfp8_narrow"));
     }
     for epi in [0u8, 1] {
-        assert!(!lower_names(gb10, 1, &[256], 8192, epi == 0, epi).contains(&"lanes_mxfp8"));
+        assert!(!lower_names(GB10, 1, &[256], 8192, epi == 0, epi).contains(&"lanes_mxfp8"));
     }
     for (p, want, is_narrow) in [
-        (sm120, "fast_gemv_mxfp8", false),
-        (gb10, "cuda_gemv_mxfp8_narrow", true),
+        (SM120, "fast_gemv_mxfp8", false),
+        (GB10, "cuda_gemv_mxfp8_narrow", true),
     ] {
         let wide = lower_names(p, 1, &[2048], 8192, true, 0);
         assert!(wide.contains(&want) && wide.contains(&"cuda_gemv_mxfp8_narrow") == is_narrow);
@@ -70,35 +93,36 @@ fn mxfp8_narrow_lower() {
         for (ns, k, bf16) in [
             (&[2048u64, 256, 256][..], 8192, true),
             (&[2048, 256, 256], 8192, false),
+            (&[2560, 7680, 3840, 1280], 5632, true),
+            (&[2560, 7680, 3840, 1280], 5632, false),
+            (&[4096, 256, 256, 128], 5632, true),
             (&[1024, 1024], 4096, true),
             (&[1024, 1024], 1536, true),
             (&[192, 192, 192], 1536, true),
         ] {
-            assert!(lower_names(p, 1, ns, k, bf16, 0).contains(&"cuda_gemv_mxfp8_multi"));
+            check_multi(p, (1, k, bf16), ns, "cuda_gemv_mxfp8_multi", "");
         }
         let four = lower_names(p, 1, &[1024; 4], 1536, true, 0);
         let cnt = |k| four.iter().filter(|&&n| n == k).count();
         assert_eq!(
             (cnt("cuda_gemv_mxfp8_multi"), cnt("fast_gemv_mxfp8")),
-            (1, 1)
+            (1, 0)
         );
-        // Five siblings emit two disjoint multi groups (3 + 2).
-        let (mut seen, mut multi) = (std::collections::HashSet::new(), 0usize);
-        for st in lower_plan(p, 1, &[1024; 5], 1536, true, 0).steps {
-            if st.kernel.name() == "cuda_gemv_mxfp8_multi" {
-                multi += 1;
-                assert!(st.covers.iter().all(|c| seen.insert(*c)));
+        // Five (3 + 2) and six (4 + 2) siblings stay disjoint.
+        for total in [5usize, 6] {
+            let (mut seen, mut multi) = (std::collections::HashSet::new(), 0usize);
+            for st in lower_plan(p, 1, &vec![1024; total], 1536, true, 0).steps {
+                if st.kernel.name() == "cuda_gemv_mxfp8_multi" {
+                    multi += 1;
+                    assert!(st.covers.iter().all(|c| seen.insert(*c)));
+                }
             }
+            assert_eq!((multi, seen.len()), (2, total));
         }
-        assert_eq!((multi, seen.len()), (2, 5));
         assert!(!lower_names(p, 1, &[128, 128], 8192, true, 0).contains(&"cuda_gemv_mxfp8_multi"));
     }
     // Barring multi keeps direct decode eligible instead of falling back.
-    let dev = Device::guess(&Settings::default())
-        .on(narrow_plat(gb10.0, Some(gb10.1), gb10.2, gb10.3))
-        .pinned(pin_projs(2, BF16_FORM, named("mxfp8").unwrap()))
-        .with_compute(Compute::Bf16)
-        .without("cuda_gemv_mxfp8_multi");
+    let dev = dev_on(GB10, 2, true, "mxfp8").without("cuda_gemv_mxfp8_multi");
     for (k, want) in [(256u64, "cuda_mxfp8_decode"), (3584, "fast_gemv_mxfp8")] {
         let p = lower(&proj_graph(&[2048, 2048], k, 0), 0, &[(Rows, 1)], &dev).unwrap();
         assert_eq!(names(&p).iter().filter(|&&n| n == want).count(), 2);
@@ -157,11 +181,7 @@ fn check_parity(
 
 #[test]
 fn narrow_knobs() {
-    let dev = Device::guess(&Settings::default())
-        .on(narrow_plat("sm_120", None, 188, 1792e9))
-        .pinned(pin_projs(1, BF16_FORM, named("mxfp8").unwrap()))
-        .with_compute(Compute::Bf16)
-        .favoring("cuda_gemv_mxfp8_narrow");
+    let dev = dev_on(SM120, 1, true, "mxfp8").favoring("cuda_gemv_mxfp8_narrow");
     for (n, k, kv, want) in [
         (768, 8192, None, false),
         (768, 8192, Some(("mxfp8_narrow:max_narrow_n", 1024)), true),
@@ -175,7 +195,7 @@ fn narrow_knobs() {
         let p = lower(&proj_graph(&[n], k, 0), 0, &[(Rows, 1)], &d).unwrap();
         assert_eq!(names(&p).contains(&"cuda_gemv_mxfp8_narrow"), want);
     }
-    let gb10 = dev.clone().on(narrow_plat("sm_121", None, 48, 273e9));
+    let gb10 = dev_on(GB10, 1, true, "mxfp8").favoring("cuda_gemv_mxfp8_narrow");
     let p121 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &gb10).unwrap();
     let p120 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &dev).unwrap();
     assert!(step_text(&p121.steps[0]).contains("#define MN_LOAD 1\n"));
@@ -199,16 +219,19 @@ fn mxfp8_narrow_parity() {
     }
     let (mw, ml) = ("mxfp8_multi:warps", "mxfp8_multi:load_hint");
     let cases = [
-        3usize, 2048, 256, 256, 8192, 1, 0, 0, 3, 2048, 256, 256, 8192, 0, 0, 0, 3, 512, 256, 256,
-        1536, 1, 0, 0, 2, 512, 512, 0, 4096, 1, 0, 0, 2, 512, 512, 0, 1536, 1, 0, 0, 2, 512, 512,
-        0, 2816, 1, 0, 0, 2, 512, 512, 0, 2304, 0, 0, 0, 2, 512, 512, 0, 2816, 1, 1, 1, 2, 512,
-        512, 0, 2816, 1, 1, 2, 2, 513, 513, 0, 768, 1, 2, 3, 2, 512, 512, 0, 768, 1, 2, 1,
+        3usize, 2048, 256, 256, 0, 8192, 1, 0, 0, 3, 2048, 256, 256, 0, 8192, 0, 0, 0, 3, 512, 256,
+        256, 0, 1536, 1, 0, 0, 2, 512, 512, 0, 0, 4096, 1, 0, 0, 2, 512, 512, 0, 0, 1536, 1, 0, 0,
+        2, 512, 512, 0, 0, 2816, 1, 0, 0, 2, 512, 512, 0, 0, 2304, 0, 0, 0, 2, 512, 512, 0, 0,
+        2816, 1, 1, 1, 2, 512, 512, 0, 0, 2816, 1, 1, 2, 2, 513, 513, 0, 0, 768, 1, 2, 3, 2, 512,
+        512, 0, 0, 768, 1, 2, 1, 4, 2560, 7680, 3840, 1280, 5632, 1, 0, 0, 4, 2560, 7680, 3840,
+        1280, 5632, 0, 0, 0, 4, 513, 513, 513, 513, 768, 1, 2, 3, 4, 512, 256, 256, 512, 2816, 1,
+        1, 1, 4, 512, 256, 256, 512, 2816, 0, 1, 2,
     ];
-    for v in cases.chunks(8) {
+    for v in cases.chunks(9) {
         let ns = v[1..1 + v[0]].to_vec();
-        let kv = [None, Some((ml, v[7] as u64)), Some((mw, v[7] as u64))][v[6]];
-        let b = v[5] != 0;
-        check_parity(&s, &ns, v[4], (b, b), 0, "cuda_gemv_mxfp8_multi", kv);
+        let kv = [None, Some((ml, v[8] as u64)), Some((mw, v[8] as u64))][v[7]];
+        let b = v[6] != 0;
+        check_parity(&s, &ns, v[5], (b, b), 0, "cuda_gemv_mxfp8_multi", kv);
     }
     let mx8 = named("mxfp8").unwrap();
     let pt_plan = |ns: &[usize], kk, epi, kn| {
@@ -259,6 +282,7 @@ fn mxfp8_narrow_parity() {
     let targets = [
         (&[64][..], "cuda_gemv_mxfp8_narrow"),
         (&[512, 512], "cuda_gemv_mxfp8_multi"),
+        (&[512, 512, 512, 512], "cuda_gemv_mxfp8_multi"),
     ];
     for (ns, kn) in targets {
         assert_eq!(run_pt(ns, 2304, 0, kn, &cpts), 0.0);
@@ -323,38 +347,59 @@ fn hc_down_inject_parity() {
 
 #[test]
 fn decode_multi_lower() {
-    let gb10 = ("sm_121", "GB10", 48usize, 273e9);
-    let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9);
+    let gdp = &[2560u64, 7680, 3840, 1280][..];
     for m in [2u64, 3, 4] {
         for (ns, k, bf16) in [
-            (&[576u64, 576][..], 5120, true),
+            (&[576u64, 576][..], 5120u64, true),
             (&[1536, 576], 5120, true),
             (&[512, 512, 512], 1536, false),
             (&[512, 512], 2560, true),
+            (gdp, 5632, true),
+            (gdp, 5632, false),
+            (&[4096, 256, 256, 128], 5632, true),
         ] {
-            let ns_got = lower_names(gb10, m, ns, k, bf16, 0);
-            let ok = ns_got.contains(&"cuda_mxfp8_decode_multi");
-            assert!(ok, "m={m} ns={ns:?} k={k} bf16={bf16} -> {ns_got:?}");
+            let tag = ["", "nar4_"][usize::from(k >= 2560 && k.is_multiple_of(512))];
+            check_multi(GB10, (m, k, bf16), ns, "cuda_mxfp8_decode_multi", tag);
         }
     }
-    assert!(lower_names(sm120, 2, &[576, 576], 5120, true, 0).contains(&"cuda_mxfp8_decode_multi"));
-    let n3 = lower_names(sm120, 3, &[576, 576], 5120, true, 0);
-    assert!(!n3.contains(&"cuda_mxfp8_decode_multi"));
-    assert!(!lower_names(gb10, 1, &[576, 576], 5120, true, 0).contains(&"cuda_mxfp8_decode_multi"));
+    for m in [8u64, 16] {
+        assert!(!lower_names(GB10, m, gdp, 5632, true, 0).contains(&"cuda_mxfp8_decode_multi"));
+    }
+    let m3_cases = [
+        (
+            1u64,
+            "mxfp8_multi",
+            "cuda_gemv_mxfp8_multi",
+            "tessera_mxfp8_multi3",
+        ),
+        (
+            4,
+            "cuda_mxfp8_decode",
+            "cuda_mxfp8_decode_multi",
+            "cuda_mxfp8_dec_nar4_m4_c3",
+        ),
+    ];
+    for (m, kn, r, want) in m3_cases {
+        let d = with_knobs(dev_on(GB10, 4, true, "mxfp8"), kn, &["max_multi=3"]);
+        let pl = lower(&proj_graph(gdp, 5632, 0), 0, &[(Rows, m)], &d).unwrap();
+        let st = pl.steps.iter().find(|s| s.kernel.name() == r).unwrap();
+        assert_eq!(step_entry(st), want);
+    }
+    assert!(lower_names(SM120, 2, &[576, 576], 5120, true, 0).contains(&"cuda_mxfp8_decode_multi"));
+    assert!(
+        !lower_names(SM120, 3, &[576, 576], 5120, true, 0).contains(&"cuda_mxfp8_decode_multi")
+    );
+    assert!(!lower_names(GB10, 1, &[576, 576], 5120, true, 0).contains(&"cuda_mxfp8_decode_multi"));
 }
 
 #[test]
 fn planar_multi_sm120_lower() {
-    let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9);
     let dev_for = |ns: &[u64], bf16: bool, rule: &str, kvs: &[&str]| {
-        let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
-        let cm = [Compute::Exact, Compute::Bf16][usize::from(bf16)];
-        let dev = Device::guess(&Settings::default())
-            .on(narrow_plat(sm120.0, Some(sm120.1), sm120.2, sm120.3))
-            .pinned(pin_projs(ns.len(), act, named("mxfp8p").unwrap()))
-            .with_compute(cm)
-            .favoring(rule);
-        with_knobs(dev, "cuda_mxfp8_decode", kvs)
+        with_knobs(
+            dev_on(SM120, ns.len(), bf16, "mxfp8p").favoring(rule),
+            "cuda_mxfp8_decode",
+            kvs,
+        )
     };
     let (mul, sng, nar) = (
         "cuda_mxfp8_decode_multi",
@@ -375,6 +420,7 @@ fn planar_multi_sm120_lower() {
             (&[576u64, 576][..], 5120, true),
             (&[1536, 576], 5120, true),
             (&[512, 512, 512], 1536, false),
+            (&[2560, 7680, 3840, 1280], 5632, true),
             (&[512, 512], 256, true),
         ] {
             let p = plan_for(m, ns, k, bf16, &[]);
@@ -436,7 +482,7 @@ fn planar_multi_parity_slice(s: &Settings, bf16: bool, evict: u64) {
     let (mul, want_bf) = ("cuda_mxfp8_decode_multi", bf16.then_some("1"));
     let ek = format!("evict={evict}");
     for m in [2usize, 3, 4] {
-        for c in [2usize, 3] {
+        for c in [2usize, 3, 4] {
             let ns = vec![512usize; c];
             for k in [256usize, 512, 768, 1024, 2048, 3584] {
                 let ns64: Vec<_> = ns.iter().map(|&n| n as u64).collect();
@@ -450,9 +496,11 @@ fn planar_multi_parity_slice(s: &Settings, bf16: bool, evict: u64) {
                 let st = plan.steps.iter().find(|st| st.kernel.name() == mul);
                 let st = st.unwrap_or_else(|| panic!("{label} -> {:?}", names(&plan)));
                 let txt = step_text(st);
+                let nar = dev.platform.arch == "sm_121" && k >= 2560 && k.is_multiple_of(512);
+                let tag = ["", "nar4_"][usize::from(nar)];
                 assert_eq!(
                     step_entry(st),
-                    format!("cuda_mxfp8p_dec_m{m}_c{c}"),
+                    format!("cuda_mxfp8p_dec_{tag}m{m}_c{c}"),
                     "{label}"
                 );
                 let (ev, xb, yb) = (
@@ -467,9 +515,8 @@ fn planar_multi_parity_slice(s: &Settings, bf16: bool, evict: u64) {
                     "{label}"
                 );
                 let mut rng = Noise(8200 + (m * 1000 + k + c * 13 + evict as usize) as u64);
-                let ws: Vec<_> = (0..c)
-                    .map(|_| rand_tensor(&mut rng, vec![512, k], 0.25, mx8))
-                    .collect();
+                let mut mk_w = |_| rand_tensor(&mut rng, vec![512, k], 0.25, mx8);
+                let ws: Vec<_> = (0..c).map(&mut mk_w).collect();
                 let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
                 let x_ref = Tensor::f32(vec![m, k], af.roundtrip(&x_raw));
                 let x_gpu = act_in(vec![m, k], &x_raw, bf16);
@@ -503,11 +550,13 @@ fn decode_multi_parity() {
     let Some(s) = cuda_settings() else { return };
     let mx8 = named("mxfp8").unwrap();
     let cases = [
-        2usize, 2, 576, 576, 0, 5120, 1, 3, 2, 1536, 576, 0, 5120, 1, 4, 3, 512, 512, 512, 768, 1,
-        3, 2, 512, 512, 0, 1536, 0, 4, 3, 512, 256, 256, 2048, 0,
+        2usize, 2, 576, 576, 0, 0, 5120, 1, 3, 2, 1536, 576, 0, 0, 5120, 1, 4, 3, 512, 512, 512, 0,
+        768, 1, 3, 2, 512, 512, 0, 0, 1536, 0, 4, 3, 512, 256, 256, 0, 2048, 0, 2, 4, 512, 256,
+        256, 512, 2816, 1, 3, 4, 512, 256, 256, 512, 768, 0, 4, 4, 2560, 7680, 3840, 1280, 5632, 1,
+        4, 4, 2560, 7680, 3840, 1280, 5632, 0,
     ];
-    for v in cases.chunks(7) {
-        let (m, ns, k, bf16) = (v[0], v[2..2 + v[1]].to_vec(), v[5], v[6] != 0);
+    for v in cases.chunks(8) {
+        let (m, ns, k, bf16) = (v[0], v[2..2 + v[1]].to_vec(), v[6], v[7] != 0);
         let ns64: Vec<_> = ns.iter().map(|&n| n as u64).collect();
         let g = proj_graph(&ns64, k as u64, 0);
         let af: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
@@ -520,10 +569,9 @@ fn decode_multi_parity() {
             lower(&g, 0, &[(Rows, m as u64)], &fav).unwrap()
         };
         let plan = mk(mx8);
-        let ns_got = names(&plan);
         assert!(
-            ns_got.contains(&"cuda_mxfp8_decode_multi"),
-            "{m}x{ns:?}->{ns_got:?}"
+            names(&plan).contains(&"cuda_mxfp8_decode_multi"),
+            "{m}x{ns:?}"
         );
         let mut rng = Noise(4200 + (m + ns[0] + k + ns.len()) as u64);
         let mut mk_w = |&n| rand_tensor(&mut rng, vec![n, k], 0.25, mx8);
@@ -538,7 +586,7 @@ fn decode_multi_parity() {
             let p_ok = pplan
                 .steps
                 .iter()
-                .any(|st| step_entry(st).starts_with("cuda_mxfp8p_dec_m"));
+                .any(|st| step_entry(st).starts_with("cuda_mxfp8p_dec_"));
             assert!(p_ok, "planar entry missing for {m}x{ns:?}x{k}");
             let pgot = gpu_out(pplan, &s, &wrefs, std::slice::from_ref(&x));
             let tag = format!("dm planar {m}x{ns:?}x{k} {bf16}");

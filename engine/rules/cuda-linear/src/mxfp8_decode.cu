@@ -320,17 +320,17 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
 #endif
 // MXD_WIDE_WARPS-warp direct-L1 MXFP8 decode (zero K-loop block_sync).
 template <u32 M>
-TESSERA_FN void mxd_wide_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) {
+TESSERA_FN void mxd_wide_row(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 row, u32 n, u32 k, u32 mode) {
 #if !defined(MXD_PLANAR)
     __shared__ __align__(16) u32 sm_buf[MXD_WIDE_WARPS][136];
 #endif
-    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, row = blockIdx.x * MXD_WIDE_WARPS + warp;
+    u32 lane = threadIdx.x & 31u;
     if (row >= n) return;
     float acc[M];
 #if defined(MXD_PLANAR)
     mxd_row_accum<M, 1u, true>(acc, nullptr, x, w, row, n, k, 0u, lane, true);
 #else
-    mxd_row_accum<M, 1u, true>(acc, sm_buf[warp], x, w, row, n, k, 0u, lane, true);
+    mxd_row_accum<M, 1u, true>(acc, sm_buf[threadIdx.x >> 5], x, w, row, n, k, 0u, lane, true);
 #endif
 #pragma unroll
     for (u32 r = 0u; r < M; r++) { float s = lu_warp_sum(acc[r]); if (lane == 0u) mma::store_y(out, u64(r) * u64(n) + u64(row), mxd_epi(s, mode, other, r, row, n)); }
@@ -375,12 +375,12 @@ static __device__ __noinline__ float mxd_row_dot_f64(const mma::x_t* __restrict_
 }
 // 1-row/CTA, W_WARPS K-split MXFP8 narrow decode (zero global atomics).
 template <u32 M, u32 W_WARPS>
-TESSERA_FN void mxd_nar_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) {
+TESSERA_FN void mxd_nar_row(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 row, u32 n, u32 k, u32 mode) {
 #if !defined(MXD_PLANAR)
     __shared__ __align__(16) u32 sm_buf[W_WARPS][136];
 #endif
     __shared__ float part[M][W_WARPS];
-    u32 row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31u; if (row >= n) return;
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u; if (row >= n) return;
     constexpr bool PREFETCH = W_WARPS >= 4u && W_WARPS <= 7u;
     float acc[M];
 #if defined(MXD_PLANAR)
@@ -398,41 +398,27 @@ TESSERA_FN void mxd_nar_run(const mma::x_t* __restrict__ x, const u8* __restrict
     if (!isfinite(s)) s = mxd_row_dot_f64(x, w, r, row, k);
     mma::store_y(out, u64(r) * u64(n) + u64(row), mxd_epi(s, mode, other, r, row, n));
 }
-template <u32 M, u32 C>
-TESSERA_FN void mxd_wide_multi_run(
-    const mma::x_t* __restrict__ x, const u8* __restrict__ w0, const u8* __restrict__ w1,
-    const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1,
-    mma::y_t* __restrict__ y2, u32 n0, u32 n1, u32 n2, u32 k) {
-#if !defined(MXD_PLANAR)
-    __shared__ __align__(16) u32 sm_buf[MXD_WIDE_WARPS][136];
-#endif
-    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, idx = blockIdx.x * MXD_WIDE_WARPS + warp;
-    const u8* w = w0; mma::y_t* out = y0; u32 row = idx, n = n0;
-    if (idx >= n0) {
-        if constexpr (C == 3u) {
-            if (idx >= n0 + n1) { w = w2; out = y2; row = idx - n0 - n1; n = n2; }
-            else { w = w1; out = y1; row = idx - n0; n = n1; }
-        } else {
-            w = w1; out = y1; row = idx - n0; n = n1;
-        }
-    }
-    if (row >= n) return;
-    float acc[M];
-#if defined(MXD_PLANAR)
-    mxd_row_accum<M, 1u, true>(acc, nullptr, x, w, row, n, k, 0u, lane, true);
-#else
-    mxd_row_accum<M, 1u, true>(acc, sm_buf[warp], x, w, row, n, k, 0u, lane, true);
-#endif
-#pragma unroll
-    for (u32 r = 0u; r < M; r++) {
-        float s = lu_warp_sum(acc[r]);
-        if (lane == 0u) mma::store_y(out, u64(r) * u64(n) + u64(row), s);
+template <u32 C>
+TESSERA_FN void mxd_pick_multi(
+    u32 row0, const u8* w0, const u8* w1, const u8* w2, const u8* w3,
+    mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, mma::y_t* y3,
+    u32 n0, u32 n1, u32 n2, u32 n3, const u8*& w, mma::y_t*& out, u32& row, u32& n) {
+    w = w0; out = y0; row = row0; n = n0;
+    if (row0 >= n0) {
+        u32 r = row0 - n0;
+        if constexpr (C == 2u) { w = w1; out = y1; row = r; n = n1; }
+        else if (r < n1) { w = w1; out = y1; row = r; n = n1; }
+        else if constexpr (C == 3u) { w = w2; out = y2; row = r - n1; n = n2; }
+        else if (r - n1 < n2) { w = w2; out = y2; row = r - n1; n = n2; }
+        else { w = w3; out = y3; row = r - n1 - n2; n = n3; }
     }
 }
 }  // namespace
-#define MXD_WIDE_DEF(NAME, M, BLK) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_wide_run<M>(x, w, other, out, n, k, mode); }
-#define MXD_NAR_DEF(NAME, M, W, THREADS, BLK) extern "C" __global__ __launch_bounds__(THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_nar_run<M, W>(x, w, other, out, n, k, mode); }
-#define MXD_MULTI_DEF(NAME, M, C) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, MXD_WIDE_MN_BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 n0, u32 n1, u32 n2, u32 k) { mxd_wide_multi_run<M, C>(x, w0, w1, w2, y0, y1, y2, n0, n1, n2, k); }
+#define MXD_MPARAMS const mma::x_t* __restrict__ x, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, const u8* __restrict__ w3, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, mma::y_t* __restrict__ y3, u32 n0, u32 n1, u32 n2, u32 n3, u32 k
+#define MXD_WIDE_DEF(NAME, M, BLK) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_wide_row<M>(x, w, other, out, blockIdx.x * MXD_WIDE_WARPS + (threadIdx.x >> 5), n, k, mode); }
+#define MXD_NAR_DEF(NAME, M, W, THREADS, BLK) extern "C" __global__ __launch_bounds__(THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_nar_row<M, W>(x, w, other, out, blockIdx.x, n, k, mode); }
+#define MXD_MULTI_DEF(NAME, M, C) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, MXD_WIDE_MN_BLK) void NAME(MXD_MPARAMS) { const u8* w; mma::y_t* out; u32 row, n; mxd_pick_multi<C>(blockIdx.x * MXD_WIDE_WARPS, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, w, out, row, n); mxd_wide_row<M>(x, w, nullptr, out, row + (threadIdx.x >> 5), n, k, 0u); }
+#define MXD_NAR_MULTI_DEF(NAME, M, C) extern "C" __global__ __launch_bounds__(MXD_NAR4_THREADS, MXD_NAR4_BLK) void NAME(MXD_MPARAMS) { const u8* w; mma::y_t* out; u32 row, n; mxd_pick_multi<C>(blockIdx.x, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, w, out, row, n); mxd_nar_row<M, MXD_NAR4_WARPS>(x, w, nullptr, out, row, n, k, 0u); }
 #define MXD_CAT2(a, b) a##b
 #define MXD_CAT(a, b) MXD_CAT2(a, b)
 #if defined(MXD_PLANAR)
@@ -440,20 +426,20 @@ TESSERA_FN void mxd_wide_multi_run(
 #else
 #define MXD_NAME(s) MXD_CAT(cuda_mxfp8_, s)
 #endif
+#define MXD_M234(D, P, C) D(MXD_NAME(P##m2_c##C), 2u, C##u) D(MXD_NAME(P##m3_c##C), 3u, C##u) D(MXD_NAME(P##m4_c##C), 4u, C##u)
+#define MXD_N234(P, W, T, B) MXD_NAR_DEF(MXD_NAME(P##m2), 2u, W, T, B) MXD_NAR_DEF(MXD_NAME(P##m3), 3u, W, T, B) MXD_NAR_DEF(MXD_NAME(P##m4), 4u, W, T, B)
 MXD_WIDE_DEF(MXD_NAME(dec_wide_m1), 1u, MXD_WIDE_M1_BLK)
 MXD_WIDE_DEF(MXD_NAME(dec_wide_m2), 2u, MXD_WIDE_MN_BLK)
 MXD_WIDE_DEF(MXD_NAME(dec_wide_m3), 3u, MXD_WIDE_MN_BLK)
 MXD_WIDE_DEF(MXD_NAME(dec_wide_m4), 4u, MXD_WIDE_MN_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar4_m2), 2u, MXD_NAR4_WARPS, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar4_m3), 3u, MXD_NAR4_WARPS, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar4_m4), 4u, MXD_NAR4_WARPS, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar8_m2), 2u, MXD_NAR8_WARPS, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar8_m3), 3u, MXD_NAR8_WARPS, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_NAR_DEF(MXD_NAME(dec_nar8_m4), 4u, MXD_NAR8_WARPS, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_MULTI_DEF(MXD_NAME(dec_m2_c2), 2u, 2u)
-MXD_MULTI_DEF(MXD_NAME(dec_m3_c2), 3u, 2u)
-MXD_MULTI_DEF(MXD_NAME(dec_m4_c2), 4u, 2u)
-MXD_MULTI_DEF(MXD_NAME(dec_m2_c3), 2u, 3u)
-MXD_MULTI_DEF(MXD_NAME(dec_m3_c3), 3u, 3u)
-MXD_MULTI_DEF(MXD_NAME(dec_m4_c3), 4u, 3u)
+MXD_N234(dec_nar4_, MXD_NAR4_WARPS, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_N234(dec_nar8_, MXD_NAR8_WARPS, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_M234(MXD_MULTI_DEF, dec_, 2)
+MXD_M234(MXD_MULTI_DEF, dec_, 3)
+MXD_M234(MXD_MULTI_DEF, dec_, 4)
+#if defined(MXD_PLAIN) && defined(MXD_NO_T256)
+MXD_M234(MXD_NAR_MULTI_DEF, dec_nar4_, 2)
+MXD_M234(MXD_NAR_MULTI_DEF, dec_nar4_, 3)
+MXD_M234(MXD_NAR_MULTI_DEF, dec_nar4_, 4)
+#endif
 #endif

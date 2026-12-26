@@ -320,15 +320,11 @@ TESSERA_FN void store_elem(void* p, u32 idx, float v) {
 }
 }  // namespace mn
 #if defined(MN_PLANAR)
-#define MN_NARROW_ENTRY tessera_mxfp8p_narrow
-#define MN_MULTI2_ENTRY tessera_mxfp8p_multi2
-#define MN_MULTI3_ENTRY tessera_mxfp8p_multi3
+#define MN_NAME(s) tessera_mxfp8p_##s
 #else
-#define MN_NARROW_ENTRY tessera_mxfp8_narrow
-#define MN_MULTI2_ENTRY tessera_mxfp8_multi2
-#define MN_MULTI3_ENTRY tessera_mxfp8_multi3
+#define MN_NAME(s) tessera_mxfp8_##s
 #endif
-extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void MN_NARROW_ENTRY(
+extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void MN_NAME(narrow)(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 n, u32 k
 #if MN_EPI != 0
     , float ep_a, float ep_b
@@ -372,15 +368,24 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void MN_NARROW_E
 #endif
     mma::store_y(out, row, s);
 }
-extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void MN_MULTI2_ENTRY(
+extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void MN_NAME(multi2)(
     const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1, u32 n0, u32 n1, u32 k) {
     TESSERA_PDL(); u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0;
     mn::multi_run<MM_WARPS>(x, a ? w0 : w1, a ? y0 : y1, (a ? row0 : row0 - n0) + warp, a ? n0 : n1, k);
 }
-extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void MN_MULTI3_ENTRY(
+extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void MN_NAME(multi3)(
     const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, u32 n0, u32 n1, u32 n2, u32 k) {
     TESSERA_PDL(); u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0, b = !a && row0 < n0 + n1;
     mn::multi_run<MM_WARPS>(x, a ? w0 : (b ? w1 : w2), a ? y0 : (b ? y1 : y2), (a ? row0 : (b ? row0 - n0 : row0 - n0 - n1)) + warp, a ? n0 : (b ? n1 : n2), k);
+}
+extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void MN_NAME(multi4)(
+    const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, const u8* w3,
+    mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, mma::y_t* y3, u32 n0, u32 n1, u32 n2, u32 n3, u32 k) {
+    TESSERA_PDL(); u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u;
+    bool a = row0 < n0, b = !a && row0 - n0 < n1, c = !a && !b && row0 - n0 - n1 < n2;
+    mn::multi_run<MM_WARPS>(x, a ? w0 : (b ? w1 : (c ? w2 : w3)), a ? y0 : (b ? y1 : (c ? y2 : y3)),
+        (a ? row0 : (b ? row0 - n0 : (c ? row0 - n0 - n1 : row0 - n0 - n1 - n2))) + warp,
+        a ? n0 : (b ? n1 : (c ? n2 : n3)), k);
 }
 
 #ifndef DN_BF16

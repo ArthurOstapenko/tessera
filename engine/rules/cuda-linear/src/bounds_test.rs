@@ -41,6 +41,8 @@ fn knobs_and_bounds() {
     let mut kn = tessera_lower::Knobs::default();
     let bad = [
         ("cuda_mxfp8_decode:evict", 3),
+        ("cuda_mxfp8_decode:max_multi", 1),
+        ("mxfp8_multi:max_multi", 5),
         ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
         ("mxfp8_narrow:min_narrow_k", 128),
         ("mxfp8_k32:str_min", 10),
