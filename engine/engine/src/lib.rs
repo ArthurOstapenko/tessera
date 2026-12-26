@@ -123,7 +123,7 @@ pub use tessera_lower::{
     knobs, labels, rules,
 };
 pub use tessera_mem::{
-    block, ec_mxfp8, fitq, form as storage, mxfp8, mxint8_soa, rocmfpx, trellis,
+    block, ec_mxfp8, fitq, form as storage, mxfp8, mxint8_soa, rocmfpx, screen, trellis,
 };
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.

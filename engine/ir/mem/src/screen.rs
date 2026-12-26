@@ -38,6 +38,75 @@ pub const RECORD_BYTES: usize = RECORD / 2 + RECORD / GROUP * 3;
 pub struct Int4Bf16;
 
 impl Int4Bf16 {
+    /// Packs one row into `rec_out` and `bf16_out`, returning max.
+    fn pack_row(row: &[f32], rec_out: &mut [u8], bf16_out: &mut [u8]) -> f32 {
+        assert!(row.len().is_multiple_of(RECORD));
+        assert_eq!(rec_out.len(), (row.len() / RECORD) * RECORD_BYTES);
+        assert_eq!(bf16_out.len(), row.len() * 2);
+        Screen::fill(row, 0, rec_out);
+        let mut wmax = 0.0f32;
+        for (&x, dst) in row.iter().zip(bf16_out.as_chunks_mut::<2>().0) {
+            let b = Bf16::from(x);
+            wmax = wmax.max(f32::from(b).abs());
+            *dst = b.0.to_le_bytes();
+        }
+        wmax
+    }
+
+    /// Packs `[rows, cols]` in parallel without a matrix buffer.
+    pub fn pack_rows(
+        rows: usize,
+        cols: usize,
+        read_row: impl Fn(usize, &mut [f32]) + Sync,
+    ) -> Vec<u8> {
+        assert!(cols.is_multiple_of(RECORD));
+        if rows == 0 || cols == 0 {
+            return Vec::new();
+        }
+        let total = rows * cols;
+        let (rec_row, bf_row) = ((cols / RECORD) * RECORD_BYTES, cols * 2);
+        let rec_bytes = rows * rec_row;
+        let mut out = vec![0u8; HEAD + rec_bytes + rows * bf_row];
+        out[..8].copy_from_slice(&(total as u64).to_le_bytes());
+        let (rec_all, bf_all) = out[HEAD..].split_at_mut(rec_bytes);
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(rows);
+        let tile = (rows / (threads * 4)).clamp(1, 64);
+        let queue = std::sync::Mutex::new(
+            rec_all
+                .chunks_mut(tile * rec_row)
+                .zip(bf_all.chunks_mut(tile * bf_row))
+                .enumerate(),
+        );
+        let max_bits = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let (queue, max_bits, read_row) = (&queue, &max_bits, &read_row);
+                scope.spawn(move || {
+                    let mut buf = vec![0.0f32; cols];
+                    let mut local_max = 0.0f32;
+                    while let Some((ci, (rc, bc))) =
+                        queue.lock().unwrap_or_else(|e| e.into_inner()).next()
+                    {
+                        let start_r = ci * tile;
+                        for (dr, (r_dst, b_dst)) in rc
+                            .chunks_exact_mut(rec_row)
+                            .zip(bc.chunks_exact_mut(bf_row))
+                            .enumerate()
+                        {
+                            read_row(start_r + dr, &mut buf);
+                            local_max = local_max.max(Self::pack_row(&buf, r_dst, b_dst));
+                        }
+                    }
+                    max_bits.fetch_max(local_max.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+        });
+        out[8..12].copy_from_slice(&max_bits.into_inner().to_le_bytes());
+        out
+    }
+
     /// Checked byte size for `elements` records plus BF16 rows.
     fn checked_bytes(elements: usize) -> Option<usize> {
         elements

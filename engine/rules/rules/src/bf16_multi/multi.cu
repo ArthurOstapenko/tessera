@@ -62,8 +62,8 @@ TESSERA_FN float bm_warp_sum(float v) {
 }
 
 TESSERA_FN float bm_dot4_f(float acc, float w0, float w1, float w2, float w3, float4 xv) {
-    float s0 = fmaf(w0, xv.x, fmaf(w1, xv.y, acc));
-    return fmaf(w2, xv.z, fmaf(w3, xv.w, s0));
+    float s0 = fmaf(w2, xv.z, fmaf(w3, xv.w, acc));
+    return fmaf(w0, xv.x, fmaf(w1, xv.y, s0));
 }
 
 TESSERA_FN float bm_dot4(float acc, u32 h0, u32 h1, float4 xv) {

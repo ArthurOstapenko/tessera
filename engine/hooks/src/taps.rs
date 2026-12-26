@@ -70,13 +70,11 @@ impl Pick {
 
     /// Verify rows for all device picks when screened-eligible.
     pub fn all_verify(picks: &[Pick]) -> Option<Vec<VerifyRow>> {
-        if picks.len() > 32
-            || picks.iter().any(|p| match p {
-                Pick::Top => false,
-                Pick::Draw(v) => !v.sample.temp.is_finite(),
-                Pick::Host => true,
-            })
-        {
+        if picks.iter().any(|p| match p {
+            Pick::Top => false,
+            Pick::Draw(v) => !v.sample.temp.is_finite(),
+            Pick::Host => true,
+        }) {
             return None;
         }
         let greedy = SampleRow::new(0.0, 1.0, 0.0, 0.0, 0);

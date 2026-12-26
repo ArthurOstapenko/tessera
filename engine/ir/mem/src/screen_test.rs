@@ -77,3 +77,16 @@ fn share_tp4_slice() {
     assert!(ib.share(&z, [usize::MAX, 0, 1], [0, 0]) == Some(z.clone()));
     assert!(S.share(&z, [usize::MAX, 0, 1], [0, 0]) == Some(z));
 }
+
+#[test]
+fn pack_rows_matches_pack() {
+    let (rows, cols) = (96usize, 512usize);
+    let data: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32 * 0.213).sin()) * 1.75)
+        .collect();
+    let expected = Int4Bf16.pack(&data);
+    let got = Int4Bf16::pack_rows(rows, cols, |r, dst| {
+        dst.copy_from_slice(&data[r * cols..(r + 1) * cols]);
+    });
+    assert_eq!(got, expected);
+}

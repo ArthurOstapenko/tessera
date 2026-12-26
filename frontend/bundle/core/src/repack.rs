@@ -862,6 +862,13 @@ fn repack_2d(
             .unwrap_or_else(|| std::borrow::Cow::Owned(repack_2d(src, stride, win, mx)));
         return to_planar(&raw, r_cnt * c_cnt);
     }
+    if target.name() == tessera_engine::screen::NAME
+        && c_cnt.is_multiple_of(tessera_engine::screen::RECORD)
+    {
+        return tessera_engine::screen::Int4Bf16::pack_rows(r_cnt, c_cnt, |dr, dst| {
+            src.row(r0 + dr, c0, stride, dst);
+        });
+    }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         let mut all = vec![0.0f32; r_cnt * c_cnt];
         for r in 0..r_cnt {
