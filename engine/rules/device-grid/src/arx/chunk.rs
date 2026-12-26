@@ -91,6 +91,21 @@ pub(super) fn send_fit(wire: DType, ranks: usize) -> usize {
     wire_elems(wire, ArxLink::SEND_BYTES).min(wire_elems(wire, ArxLink::SLOT_BYTES) * ranks)
 }
 
+/// Bytes `elems` floats take on FP4/RFP4 wire.
+pub(crate) fn fp4_bytes(elems: usize) -> usize {
+    (elems / 1024) * 640 + (elems % 1024) * 4
+}
+
+/// Whole floats that `bytes` hold on FP4/RFP4 wire.
+pub(crate) fn fp4_elems(bytes: usize) -> usize {
+    (bytes / 640) * 1024
+}
+
+/// Floats fitting send buffer and `ranks` slots on FP4.
+pub(crate) fn fp4_send_fit(ranks: usize) -> usize {
+    fp4_elems(ArxLink::SEND_BYTES).min(fp4_elems(ArxLink::SLOT_BYTES) * ranks)
+}
+
 /// Whether `rem` elements prefer two-shot over one-shot.
 pub(crate) fn prefers_two_shot(
     rem: usize,
@@ -129,6 +144,18 @@ pub(crate) fn sum_chunk(
     two_shot: bool,
     two_shot_bytes: usize,
 ) -> (usize, bool) {
+    sum_chunk_fit(rem, wire, ranks, two_shot, two_shot_bytes, false)
+}
+
+/// Computes `(step_elems, use_two_shot)` with optional FP4 two-shot sizing.
+pub(crate) fn sum_chunk_fit(
+    rem: usize,
+    wire: DType,
+    ranks: usize,
+    two_shot: bool,
+    two_shot_bytes: usize,
+    fp4_two: bool,
+) -> (usize, bool) {
     let align = match wire {
         DType::Fp8 => ranks * 1024,
         _ => ranks * 8,
@@ -140,7 +167,12 @@ pub(crate) fn sum_chunk(
     if !two_shot {
         return (rem.min(one_max), false);
     }
-    let two_max = (send_fit(wire, ranks) / align) * align;
+    let fit = if fp4_two && wire == DType::Fp8 {
+        fp4_send_fit(ranks)
+    } else {
+        send_fit(wire, ranks)
+    };
+    let two_max = (fit / align) * align;
     let span = rem.min(two_max);
     let body = (span / align) * align;
     let use_two = body > 0 && prefers_two_shot(span, wire, ranks, two_shot_bytes);

@@ -1,4 +1,5 @@
 #include <tessera/1/core>
+#include "fp4_codec.kernel"
 #include "self_copy.cuh"
 #include "arx_wire.cuh"
 #include "split.cuh"
@@ -364,7 +365,12 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
             for (u32 j = b_lo + tid; j < b_hi; j += stride) {
                 float4 v0, v1, v2, v3;
                 load_local16<LOCAL_BF16>(src, j, true, v0, v1, v2, v3);
-                store_fp8_blk(send, j, pack_fp8_16(v0, v1, v2, v3));
+                WireBlk blk = pack_fp8_16(v0, v1, v2, v3);
+                store_fp8_blk(send, j, blk, direct_self);
+                if (direct_self) {
+                    unpack_fp8_16(blk, v0, v1, v2, v3);
+                    store_local16<LOCAL_BF16>(dst_me, j, true, v0, v1, v2, v3);
+                }
             }
         } else {
             piece_bounds(slice, p, lo, hi);
@@ -394,8 +400,10 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
         publish_piece(c, blocks, state, p, MODE_GATHER_PIECE, seq, p, slice, lo, hi);
     }
 
-    if (direct_self) {
-        unpack_self_pieces<W, LOCAL_BF16>(send, dst_me, slice, slice_chunks, false, true);
+    if constexpr (W != Wire::Fp8) {
+        if (direct_self) {
+            unpack_self_pieces<W, LOCAL_BF16>(send, dst_me, slice, slice_chunks, false, true);
+        }
     }
 
     finish_gather<W, LOCAL_BF16>(c, flag, state, blocks, send, recv, dst, seq, par, slice,

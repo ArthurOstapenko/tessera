@@ -290,6 +290,65 @@ fn arx_cuda_parity() {
             .collect();
         run_ag2(k, rows, w, grid, elem, lanes, aliased, uneven, &b0, &b1);
     }
+    // FP4/RFP4 gather_rows (BF16/F32, disjoint/aliased), RS, and two-shot AR.
+    let cos = |a: &[f32], b: &[f32]| {
+        let d = |u: &[f32], v: &[f32]| u.iter().zip(v).fold(0.0, |s, (x, y)| s + (*x * *y) as f64);
+        (d(a, b) / (d(a, a) * d(b, b)).sqrt().max(1e-12)) as f32
+    };
+    let p = 524_288usize;
+    let f32s = |v: &[u16]| v.iter().map(|&b| bf16_to_f32(b)).collect::<Vec<_>>();
+    let mk = |r: usize| -> Vec<u16> {
+        let nz = |i: usize| f32::from(u8::from(r > 0 || !(i >> 4).is_multiple_of(17)));
+        let s = |i: usize| (((i * (7 + 4 * r)) % 31) as f32 - 15.0) * 0.125;
+        (0..p * 2)
+            .map(|i| f32_to_bf16(nz(i) * s(i) + r as f32 * 0.25))
+            .collect()
+    };
+    let (v0, v1) = (mk(0), mk(1));
+    let (f0, f1) = (f32s(&v0), f32s(&v1));
+    let gr_w: Vec<f32> = f0[..p].iter().chain(&f1[..p]).copied().collect();
+    let sum_w: Vec<f32> = f0.iter().zip(&f1).map(|(a, b)| a + b).collect();
+    let ib = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
+    let if32 = [upload_f32(ctx, &f0[..p]), upload_f32(ctx, &f1[..p])];
+    let bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let mut ob = alloc_n::<2>(ctx, p * 8);
+    let pt = |b: &[DeviceBuffer<Context>; 2]| [b[0].device_ptr(), b[1].device_ptr()];
+    let go = |k: &_, src: [u64; 2], dst: [u64; 2], xs: &[u32], g: u32| {
+        run_ranks(ctx, 2, &|r| {
+            let mut a = base_args(r);
+            a.u64(src[r]).u64(dst[r]);
+            for &x in xs {
+                a.u32(x);
+            }
+            let tail = a.u32(r as u32).u32(2).u32(1).u64(timeout);
+            ctx.launch(k, (g, 1, 1), (256, 1, 1), 0, tail).unwrap();
+        });
+    };
+    for mode in [1u8, 2u8] {
+        let src = format!("#define ARX_FP4_WIRE {mode}\n{text}");
+        let [kg, kgf, kr, kt] = ["gr_bf16io", "gr", "rs_bf16io", "two_bf16io"]
+            .map(|n| ctx.compile(&src, &format!("tessera_arx_{n}_fp8")).unwrap());
+        for al in [false, true] {
+            if al {
+                ob[0].upload(0, &bytes(&v0[..p])).unwrap();
+                ob[1].upload(0, &bytes(&v1[..p])).unwrap();
+            }
+            let (sp, g) = if al { (pt(&ob), 1) } else { (pt(&ib), 4) };
+            go(&kg, sp, pt(&ob), &[p as u32; 2], g);
+            let (g0, g1) = (download_bf16(&ob[0], p * 2), download_bf16(&ob[1], p * 2));
+            assert!(g0 == g1 && cos(&f32s(&g0), &gr_w) > 0.99);
+        }
+        go(&kgf, pt(&if32), pt(&ob), &[p as u32; 2], 4);
+        let (o0, o1) = (download_f32(&ob[0], p * 2), download_f32(&ob[1], p * 2));
+        assert!(o0 == o1 && cos(&o0, &gr_w) > 0.99);
+        go(&kr, pt(&ib), pt(&ob), &[p as u32, 174_080], 4);
+        for (r, o) in ob.iter().enumerate() {
+            assert!(cos(&f32s(&download_bf16(o, p)), &sum_w[r * p..(r + 1) * p]) > 0.99);
+        }
+        go(&kt, pt(&ib), pt(&ob), &[(p * 2) as u32], 4);
+        let (t0, t1) = (download_bf16(&ob[0], p * 2), download_bf16(&ob[1], p * 2));
+        assert!(t0 == t1 && cos(&f32s(&t0), &sum_w) > 0.985);
+    }
     drop(guard);
 }
 

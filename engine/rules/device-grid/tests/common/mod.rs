@@ -210,21 +210,10 @@ pub fn download_f32(buf: &DeviceBuffer<Context>, n: usize) -> Vec<f32> {
 }
 
 pub fn flatten_arx(file: &str, src: &str) -> String {
-    let (_, self_copy, wire, split) = arx::source();
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    tessera_device::flatten(
-        file,
-        src,
-        &|name| match name {
-            "self_copy.cuh" => Some(self_copy.to_string()),
-            "arx_wire.cuh" => Some(wire.to_string()),
-            "split.cuh" => Some(split.to_string()),
-            _ => None,
-        },
-        &options,
-    )
-    .unwrap()
-    .text
+    tessera_device::flatten(file, src, &arx::include, &options)
+        .unwrap()
+        .text
 }
 
 pub fn open_loopback2(ctx: &Context) -> LoopbackGuard<'_, 2> {

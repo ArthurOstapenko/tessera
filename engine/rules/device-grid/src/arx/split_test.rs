@@ -68,7 +68,11 @@ fn split_phase_eligibility() {
     assert_eq!(one_norm_grid(3 * 4096 * 2, SINGLE_CTA_BYTES, 3, 48), 1);
     assert_eq!(one_norm_grid(4 * 4096 * 2, SINGLE_CTA_BYTES, 4, 48), 1);
     assert_eq!(one_norm_grid(8 * 4096 * 2, SINGLE_CTA_BYTES, 8, 48), 8);
-    assert_eq!((kernel_count(false), kernel_count(true)), (53, 71));
+    assert_eq!(
+        (kernel_count(false, None), kernel_count(true, Some(2))),
+        (53, 77)
+    );
+    assert_eq!(kernel_count(true, None), 71);
     assert_eq!(balanced_part(31_457_280, 14_909_440, 1024), 10_485_760);
     assert_eq!(balanced_part(8_110_080, 4_194_304, 16), 4_055_040);
     assert_eq!(balanced_part(1_048_576, 4_194_304, 16), 4_194_304);

@@ -15,8 +15,8 @@ use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
 
 mod chunk;
 use chunk::{
-    LANES_RING_BIT, LANES_SINGLE_BIT, MAX_RANKS, THREADS, pipe_align, pipe_step, send_fit, slot,
-    use_single_cta, wire_bytes, wire_elems,
+    LANES_RING_BIT, LANES_SINGLE_BIT, MAX_RANKS, THREADS, fp4_bytes, fp4_elems, fp4_send_fit,
+    pipe_align, pipe_step, send_fit, slot, sum_chunk_fit, use_single_cta, wire_bytes, wire_elems,
 };
 pub(crate) use chunk::{
     MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SINGLE_CTA_BYTES, TWO_RANK_BYTES, default_single_lane,
@@ -25,13 +25,29 @@ pub(crate) use chunk::{
 #[cfg(test)]
 pub(crate) use chunk::{SINGLE_LANE_BYTES, TWO_SHOT_BYTES};
 mod split;
-use split::{NormKernels, SplitKernels, balanced_part, compile_tail, compile_wired, kernel_count};
+use split::{
+    Fp4Kernels, NormKernels, SplitKernels, balanced_part, compile_tail, compile_wired, kernel_count,
+};
 
 const KERNEL: &str = include_str!("arx.cu");
 const SPLIT_KERNEL: &str = include_str!("arx_split.cu");
 const SELF_COPY: &str = include_str!("self_copy.cuh");
 const WIRE: &str = include_str!("arx_wire.cuh");
 const SPLIT: &str = include_str!("split.cuh");
+
+/// Resolves an `#include` name for the ARX CUDA kernels.
+pub fn include(name: &str) -> Option<String> {
+    match name {
+        "fp4_codec.kernel" => Some(format!(
+            "#if defined(ARX_FP4_WIRE)\nusing namespace tessera;\n{}\n#endif",
+            tessera_p2p_ce::FP4_CODEC
+        )),
+        "self_copy.cuh" => Some(SELF_COPY.to_string()),
+        "arx_wire.cuh" => Some(WIRE.to_string()),
+        "split.cuh" => Some(SPLIT.to_string()),
+        _ => None,
+    }
+}
 
 /// Returns the ARX kernel source and its included headers.
 #[cfg(feature = "cuda")]
@@ -60,6 +76,8 @@ tessera_lower::knob_table! {
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     direct_stage, knob 0..=1, dynamic;
     split_phase = 1, knob 0..=1;
+    wire_fp4 = 0, knob 0..=2;
+    wire_fp4_ops = 0, knob 0..=2;
     min_blocks, knob 1..=16, unset;
 }
 
@@ -74,6 +92,8 @@ pub(crate) struct ArxKnobs {
     pub pipe_gather_bytes: usize,
     pub direct_stage: bool,
     pub split_phase: bool,
+    pub wire_fp4: u8,
+    pub wire_fp4_ops: u8,
 }
 
 /// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
@@ -98,6 +118,8 @@ pub(crate) fn resolve_knobs(
         pipe_gather_bytes: group.pipe_gather_bytes(),
         direct_stage: group.direct_stage(|| 0) != 0,
         split_phase: group.split_phase() != 0,
+        wire_fp4: group.wire_fp4() as u8,
+        wire_fp4_ops: group.wire_fp4_ops() as u8,
     }
 }
 
@@ -123,6 +145,7 @@ pub struct Arx<D: Device> {
     allgather_uneven_bf16: D::Kernel,
     move_fwd: D::Kernel,
     split: Option<SplitKernels<D>>,
+    fp4: Option<Fp4Kernels<D>>,
     state: DeviceBuffer<D>,
     blocks: DeviceBuffer<D>,
     max_grid_cap: u32,
@@ -158,13 +181,7 @@ where
             remote_kv: false,
             marks: false,
         };
-        let includes = |name: &str| match name {
-            "self_copy.cuh" => Some(SELF_COPY.to_string()),
-            "arx_wire.cuh" => Some(WIRE.to_string()),
-            "split.cuh" => Some(SPLIT.to_string()),
-            _ => None,
-        };
-        let mut text = flatten("arx.cu", KERNEL, &includes, &options)?.text;
+        let mut text = flatten("arx.cu", KERNEL, &include, &options)?.text;
         let mem = link.mem();
         let ring_rs = !mem.mesh && mem.ranks == 4;
         let default_grid = (ctx.platform().units as u32).clamp(16, 48);
@@ -190,10 +207,11 @@ where
         }
         let direct_stage =
             resolved.direct_stage && (mem.ranks as usize).saturating_mul(mem.lanes as usize) <= 128;
+        let fp4_ops = (resolved.wire_fp4 > 0).then_some(resolved.wire_fp4_ops);
         let step = progress.step(
             "compiling kernels",
             Unit::Items,
-            Some(kernel_count(resolved.split_phase)),
+            Some(kernel_count(resolved.split_phase, fp4_ops)),
         );
         let wired = |b: &str| compile_wired(ctx, &text, b, &step);
         let one = wired("one")?;
@@ -215,11 +233,22 @@ where
             move_fwd,
         ] = compile_tail(ctx, &text, &step)?;
         let split = if resolved.split_phase {
-            let mut split_text = flatten("arx_split.cu", SPLIT_KERNEL, &includes, &options)?.text;
+            let mut split_text = flatten("arx_split.cu", SPLIT_KERNEL, &include, &options)?.text;
             if !prefix.is_empty() {
                 split_text = format!("{prefix}{split_text}");
             }
             Some(SplitKernels::compile(ctx, &split_text, &step)?)
+        } else {
+            None
+        };
+        let fp4 = if resolved.wire_fp4 > 0 {
+            let fp4_text = format!("#define ARX_FP4_WIRE {}\n{text}", resolved.wire_fp4);
+            Some(Fp4Kernels::compile(
+                ctx,
+                &fp4_text,
+                resolved.wire_fp4_ops,
+                &step,
+            )?)
         } else {
             None
         };
@@ -251,6 +280,7 @@ where
             allgather_uneven_bf16,
             move_fwd,
             split,
+            fp4,
             state,
             blocks,
             max_grid_cap: resolved.max_grid_cap,
@@ -326,6 +356,11 @@ where
             self.grid(n.div_ceil(pipe_step(op.wire)), cap)
         };
         let kernel = match (wait_only, two, op.bf16) {
+            (false, true, _)
+                if op.wire == DType::Fp8 && self.fp4.as_ref().is_some_and(|k| k.two.is_some()) =>
+            {
+                &self.fp4.as_ref().expect("fp4").two.as_ref().expect("two")[usize::from(op.bf16)]
+            }
             (false, true, true) => &self.two_bf16[slot(op.wire)],
             (false, true, false) => &self.two[slot(op.wire)],
             (false, false, true) => &self.one_bf16[slot(op.wire)],
@@ -363,11 +398,12 @@ where
     ) -> Result<(), Error> {
         let ranks = self.mem.ranks as usize;
         let two_shot = self.mem.mesh || ranks == 4;
+        let fp4_two = wire == DType::Fp8 && self.fp4.as_ref().is_some_and(|k| k.two.is_some());
         let elem_bytes = if bf16 { 2 } else { 4 };
         let total_bytes = len
             .checked_mul(elem_bytes)
             .ok_or_else(|| Error::Plan("arx sum byte size overflow".into()))?;
-        let first = sum_chunk(len, wire, ranks, two_shot, self.two_shot_bytes);
+        let first = sum_chunk_fit(len, wire, ranks, two_shot, self.two_shot_bytes, fp4_two);
         let src_base = if first.0 < len && forward_overlap(from, to, total_bytes as u64) {
             self.launch_move_fwd(from, to, total_bytes as u64)?;
             to
@@ -379,7 +415,14 @@ where
             let (step, use_two) = if off == 0 {
                 first
             } else {
-                sum_chunk(len - off, wire, ranks, two_shot, self.two_shot_bytes)
+                sum_chunk_fit(
+                    len - off,
+                    wire,
+                    ranks,
+                    two_shot,
+                    self.two_shot_bytes,
+                    fp4_two,
+                )
             };
             let off_b = (off * elem_bytes) as u64;
             let chunk = SplitSum {
@@ -556,7 +599,13 @@ where
         let Ok(len_u32) = u32::try_from(len) else {
             return Ok(false);
         };
-        let max_part = ((send_fit(wire, ranks) / ranks) / part_align) * part_align;
+        let fp4 = wire == DType::Fp8 && self.fp4.as_ref().is_some_and(|k| k.rs.is_some());
+        let fit = if fp4 {
+            fp4_send_fit(ranks)
+        } else {
+            send_fit(wire, ranks)
+        };
+        let max_part = ((fit / ranks) / part_align) * part_align;
         let step = balanced_part(len, max_part, part_align);
         let Ok(step_u32) = u32::try_from(step) else {
             return Ok(false);
@@ -569,7 +618,9 @@ where
         self.finish_args_with(&mut args, self.mem.lanes);
         let elems = (len.min(step) * ranks) as u32;
         let grid = self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap);
-        let kernel = if local_bf16 {
+        let kernel = if fp4 {
+            &self.fp4.as_ref().expect("fp4").rs.as_ref().expect("rs")[usize::from(local_bf16)]
+        } else if local_bf16 {
             &self.rs_bf16[slot(wire)]
         } else {
             &self.rs[slot(wire)]
@@ -600,20 +651,30 @@ where
             && aligned
             && part.is_multiple_of(part_align)
             && use_pipe_gather(wire, total, self.pipe_gather_bytes);
-        let max_part = match (pipelined, wire) {
-            (true, _) => (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align,
-            (false, DType::Fp8) => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
-            (false, _) => wire_elems(wire, ArxLink::SLOT_BYTES),
+        let fp4 = wire == DType::Fp8 && pipelined && self.fp4.is_some();
+        let max_part = match (pipelined, fp4, wire) {
+            (true, true, _) => (fp4_elems(ArxLink::SLOT_BYTES) / part_align) * part_align,
+            (true, false, _) => (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align,
+            (false, _, DType::Fp8) => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
+            (false, _, _) => wire_elems(wire, ArxLink::SLOT_BYTES),
         };
         let elem_bytes = if local_bf16 { 2usize } else { 4usize };
         let mut off = 0usize;
         while off < part {
-            let n = (part - off).min(max_part);
+            let mut n = (part - off).min(max_part);
             let off_bytes = (off * elem_bytes) as u64;
             let use_pipe = pipelined
                 && n.is_multiple_of(part_align)
                 && use_pipe_gather(wire, n * ranks, self.pipe_gather_bytes);
-            let wbytes = wire_bytes(wire, n);
+            if !use_pipe && fp4 {
+                n = n.min(wire_elems(DType::Fp8, ArxLink::SLOT_BYTES - 4096));
+            }
+            let use_fp4 = fp4 && use_pipe;
+            let wbytes = if use_fp4 {
+                fp4_bytes(n)
+            } else {
+                wire_bytes(wire, n)
+            };
             let single = !use_pipe && use_single_lane(wbytes, self.single_lane_bytes);
             let lanes = if single {
                 self.mem.lanes | LANES_SINGLE_BIT
@@ -632,11 +693,12 @@ where
                 (false, true) => 1,
                 (false, false) => self.grid(elems.div_ceil(pipe_step(wire)), self.gather_max_grid),
             };
-            let kernel = match (use_pipe, local_bf16) {
-                (true, true) => &self.gr_bf16[slot(wire)],
-                (true, false) => &self.gr[slot(wire)],
-                (false, true) => &self.gr1_bf16[slot(wire)],
-                (false, false) => &self.gr1[slot(wire)],
+            let kernel = match (use_pipe, use_fp4, local_bf16) {
+                (true, true, _) => &self.fp4.as_ref().expect("fp4").gr[usize::from(local_bf16)],
+                (true, false, true) => &self.gr_bf16[slot(wire)],
+                (true, false, false) => &self.gr[slot(wire)],
+                (false, _, true) => &self.gr1_bf16[slot(wire)],
+                (false, _, false) => &self.gr1[slot(wire)],
             };
             self.ctx.programmatic(self.pdl);
             self.ctx

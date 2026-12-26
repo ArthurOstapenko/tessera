@@ -271,7 +271,7 @@ TESSERA_FN void finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, 
                 auto* dst_r = dst + u64(r) * part_stride;
                 for (u32 j = b_lo + tid; j < b_hi; j += stride) {
                     float4 v0, v1, v2, v3;
-                    prim::unpack_fp8_blk(load_fp8_blk(rp, j, is_me), v0, v1, v2, v3);
+                    unpack_fp8_16(load_fp8_blk(rp, j, is_me), v0, v1, v2, v3);
                     store_local16<LOCAL_BF16>(dst_r, j, dst_al, v0, v1, v2, v3);
                 }
             }

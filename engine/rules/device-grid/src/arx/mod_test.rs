@@ -1,8 +1,7 @@
 use super::{
-    KERNEL, MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SELF_COPY, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES,
-    SPLIT, SPLIT_KERNEL, TWO_RANK_BYTES, TWO_SHOT_BYTES, Tune, WIRE, default_single_lane,
-    default_two_shot, pipe_align, resolve_knobs, send_fit, use_pipe_gather, use_single_cta,
-    use_single_lane,
+    KERNEL, MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES, SPLIT_KERNEL,
+    TWO_RANK_BYTES, TWO_SHOT_BYTES, Tune, default_single_lane, default_two_shot, include,
+    pipe_align, resolve_knobs, send_fit, use_pipe_gather, use_single_cta, use_single_lane,
 };
 use tessera_engine_comm::{ArxLink, Fabric, Port, single_lane_for};
 use tessera_lower::{Knobs, knob_faults};
@@ -11,13 +10,11 @@ use tessera_mem::DType;
 #[test]
 fn arx_kernel_flattens() {
     let options = tessera_device::Options::plain(tessera_device::Backend::Cuda);
-    let inc = |name: &str| match name {
-        "self_copy.cuh" => Some(SELF_COPY.to_string()),
-        "arx_wire.cuh" => Some(WIRE.to_string()),
-        "split.cuh" => Some(SPLIT.to_string()),
-        _ => None,
+    let flat = |n, k| {
+        tessera_device::flatten(n, k, &include, &options)
+            .unwrap()
+            .text
     };
-    let flat = |n, k| tessera_device::flatten(n, k, &inc, &options).unwrap().text;
     let (text, split_text) = (flat("arx.cu", KERNEL), flat("arx_split.cu", SPLIT_KERNEL));
     let d = "(norm_flags & NORM_PLUS_ONE) != 0u";
     let f = "fmaf(rx, w.x, plus_one ? rx : -0.0f)";
@@ -65,6 +62,8 @@ fn arx_kernel_flattens() {
             && text.contains("publish_work")
             && text.contains("for (u64 off = 0ull; off < u64(len);)")
             && text.contains("off += u64(chunk);")
+            && text.contains("ARX_FP4_WIRE")
+            && text.contains("FP8_CHUNK_BYTES = 640ull")
     );
     for wire in [DType::F32, DType::Bf16, DType::Fp8] {
         let align = pipe_align(wire);
@@ -291,4 +290,18 @@ fn single_lane_balance() {
     assert!(!resolve_knobs(&scoped, "sm_121a", 20, 6, 2).direct_stage);
     assert!(resolve_knobs(&on, "sm_121a", 20, 6, 2).direct_stage);
     assert!(resolve_knobs(&on, "sm_120a", 48, 4, 2).direct_stage);
+
+    let fp4 = |k: &Knobs| {
+        let r = resolve_knobs(k, "sm_121a", 48, 2, 2);
+        (r.wire_fp4, r.wire_fp4_ops)
+    };
+    let (mut c, mut g) = (Knobs::default(), Knobs::default());
+    c.parse("arx_sum:wire_fp4=2,chip=sm_121").unwrap();
+    g.parse("arx_sum:wire_fp4=2").unwrap();
+    g.parse("arx_sum:wire_fp4_ops=2").unwrap();
+    assert_eq!(
+        (fp4(&Knobs::default()), fp4(&c), fp4(&g)),
+        ((0, 0), (0, 0), (2, 2))
+    );
+    assert!(g.parse("arx_sum:wire_fp4=3").is_err() && g.parse("arx_sum:wire_fp4_ops=3").is_err());
 }

@@ -17,8 +17,35 @@ const ONE_PIECE_SLICE: usize = 256 << 10;
 const TWO_NORM_PIECES: usize = 16;
 
 /// Total ARX kernels compiled by `Arx::on`.
-pub(super) const fn kernel_count(split_phase: bool) -> u64 {
-    if split_phase { 71 } else { 53 }
+pub(crate) const fn kernel_count(split_phase: bool, fp4_ops: Option<u8>) -> u64 {
+    let base = if split_phase { 71 } else { 53 };
+    match fp4_ops {
+        Some(ops) => base + 2 * (ops as u64 + 1),
+        None => base,
+    }
+}
+
+/// Compiled pipelined FP4/RFP4 ARX kernels (`gr`, optional `rs` and `two`).
+pub(super) struct Fp4Kernels<D: Device> {
+    pub gr: [D::Kernel; 2],
+    pub rs: Option<[D::Kernel; 2]>,
+    pub two: Option<[D::Kernel; 2]>,
+}
+
+impl<D: Device> Fp4Kernels<D> {
+    pub(super) fn compile(ctx: &D, text: &str, ops: u8, step: &Step) -> Result<Self, Error> {
+        let pair = |b: &str| -> Result<[D::Kernel; 2], Error> {
+            Ok([
+                compile_one(ctx, text, &format!("tessera_arx_{b}_fp8"), step)?,
+                compile_one(ctx, text, &format!("tessera_arx_{b}_bf16io_fp8"), step)?,
+            ])
+        };
+        Ok(Self {
+            gr: pair("gr")?,
+            rs: (ops >= 1).then(|| pair("rs")).transpose()?,
+            two: (ops >= 2).then(|| pair("two")).transpose()?,
+        })
+    }
 }
 
 pub(super) fn compile_tail<D: Device>(

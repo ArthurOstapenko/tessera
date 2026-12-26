@@ -69,12 +69,59 @@ TESSERA_FN void store_cs4(void* p, uint4 v) {
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
+TESSERA_FN void store_cs2(void* p, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(v.x), "r"(v.y) : "memory");
+}
 TESSERA_FN void store_cs_u16(u16* p, u16 v) {
     asm volatile("st.global.cs.u16 [%0], %1;" :: "l"(p), "h"(v) : "memory");
 }
+TESSERA_FN uint4 load_cv4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+TESSERA_FN uint2 load_cv2(const void* p) {
+    uint2 v;
+    asm volatile("ld.global.cv.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+TESSERA_FN float rcp_f32(float x) {
+    float y;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 #else
 TESSERA_FN void store_cs4(void* p, uint4 v) { *reinterpret_cast<uint4*>(p) = v; }
+TESSERA_FN void store_cs2(void* p, uint2 v) { *reinterpret_cast<uint2*>(p) = v; }
 TESSERA_FN void store_cs_u16(u16* p, u16 v) { *p = v; }
+TESSERA_FN uint4 load_cv4(const void* p) {
+    const u16* q = reinterpret_cast<const u16*>(p);
+    uint2 a = prim::load_fresh4(q);
+    uint2 b = prim::load_fresh4(q + 4);
+    return make_uint4(a.x, a.y, b.x, b.y);
+}
+TESSERA_FN uint2 load_cv2(const void* p) {
+    return prim::load_fresh4(reinterpret_cast<const u16*>(p));
+}
+TESSERA_FN float rcp_f32(float x) { return 1.0f / x; }
+#endif
+
+#if defined(ARX_FP4_WIRE)
+constexpr u64 FP8_CHUNK_BYTES = 640ull;
+constexpr u64 FP8_SCALE_OFF = 512ull;
+using WireBlk = p2p_fp4::Blk;
+TESSERA_FN void unpack_fp8_16(WireBlk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
+    p2p_fp4::unpack_blk<ARX_FP4_WIRE == 2>(blk, v0, v1, v2, v3);
+}
+#else
+constexpr u64 FP8_CHUNK_BYTES = 1152ull;
+constexpr u64 FP8_SCALE_OFF = 1024ull;
+using WireBlk = prim::Fp8Blk;
+TESSERA_FN void unpack_fp8_16(WireBlk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
+    prim::unpack_fp8_blk(blk, v0, v1, v2, v3);
+}
 #endif
 
 struct work {
@@ -109,7 +156,7 @@ TESSERA_FN u64 flag_of(u64 seq, u32 piece) {
 template <Wire W>
 TESSERA_FN u64 wire_bytes_dev(u32 n) {
     if constexpr (W == Wire::Fp8) {
-        return u64(n >> 10) * 1152ull + u64(n & 1023u) * 4ull;
+        return u64(n >> 10) * FP8_CHUNK_BYTES + u64(n & 1023u) * 4ull;
     } else if constexpr (W == Wire::Bf16) {
         return u64(n) * 2ull;
     } else {
@@ -132,7 +179,6 @@ TESSERA_FN bool ranges_disjoint(u64 a, u64 a_len, u64 b, u64 b_len) {
     return (a <= b && a_len <= b - a) || (b <= a && b_len <= a - b);
 }
 
-TESSERA_FN uint4 load_cv4(const void* p);
 TESSERA_FN u64 recv_off(u64 par, u32 src, u32 nr);
 TESSERA_FN void piece_bounds(u64 slice, u32 p, u64& lo, u64& hi);
 using prim::pack_bf16x8;
@@ -146,7 +192,7 @@ TESSERA_FN void load_bf16x16(const u16* src, u64 blk, bool aligned, float4& v0, 
                              float4& v2, float4& v3);
 TESSERA_FN void store_bf16x16(u16* dst, u64 blk, bool aligned, float4 v0, float4 v1, float4 v2,
                               float4 v3);
-TESSERA_FN prim::Fp8Blk pack_fp8_16(float4 v0, float4 v1, float4 v2, float4 v3);
+TESSERA_FN WireBlk pack_fp8_16(float4 v0, float4 v1, float4 v2, float4 v3);
 
 template <bool LOCAL_BF16>
 TESSERA_FN void load_local16(const typename Local<LOCAL_BF16>::type* src, u64 blk, bool aligned,
@@ -236,7 +282,7 @@ TESSERA_FN void unpack_fp8_rank(typename Local<LOCAL_BF16>::type* dst_r, u32 n, 
     u32 n_blks = n_chunks << 6;
     for (u32 j = tid; j < n_blks; j += stride) {
         float4 v0, v1, v2, v3;
-        prim::unpack_fp8_blk(load_blk(j), v0, v1, v2, v3);
+        unpack_fp8_16(load_blk(j), v0, v1, v2, v3);
         store_local16<LOCAL_BF16>(dst_r, j, dst_aligned, v0, v1, v2, v3);
     }
     u32 base = n_chunks << 10;
