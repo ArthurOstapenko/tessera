@@ -912,6 +912,9 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
             return Some(Ok(drafts));
         }
     }
+    if let Some(drafts) = crate::delta_hh_co::propose_co(tree, site, io_flags, &reads, plan) {
+        return Some(Ok(drafts));
+    }
     let threads = if mode.narrow() {
         dec.cdh_n16_threads()
     } else {

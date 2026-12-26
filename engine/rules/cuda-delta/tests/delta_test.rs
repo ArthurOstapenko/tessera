@@ -907,14 +907,18 @@ fn cuda_hh_narrow_lowering() {
     chk(&g, 4, &sm90, "cuda_delta_hh_dec128", 128, 4);
     chk(&g, 32, &wide90, "cuda_delta_hh_wide128", 128, 4);
     let sm70 = sm90.clone().on(cuda_plat("sm_70", 96));
-    for dev in [&sm70, &sm120, &sm121] {
+    let sm121_n = tuned(&sm121, &["cuda_delta_hh_co:enabled=0"]);
+    for dev in [&sm70, &sm120, &sm121_n] {
         let wide = tuned(dev, &wide);
         chk(&g, 1, dev, "cuda_delta_hh_one128_n16", 64, 16);
         chk(&g, 4, dev, "cuda_delta_hh_dec128_n16", 64, 16);
         chk(&g, 32, &wide, "cuda_delta_hh_wide128_n16", 64, 16);
     }
     // Explicit knob overrides in both directions.
-    let off = ["cuda_delta_hh_dec:dec_narrow=0"];
+    let off = [
+        "cuda_delta_hh_dec:dec_narrow=0",
+        "cuda_delta_hh_co:enabled=0",
+    ];
     let standard = tuned(&sm121, &off);
     let narrow = tuned(&sm90, &narrow);
     chk(&g, 4, &standard, "cuda_delta_hh_dec128", 128, 4);
@@ -937,6 +941,7 @@ fn cuda_hh_n16_parity() {
     };
     let base = Device::guess(&settings);
     let knobs = [
+        "cuda_delta_hh_co:enabled=0",
         "cuda_delta_hh_dec:dec_narrow=1",
         "cuda_delta_rows:wide_rows=64",
     ];

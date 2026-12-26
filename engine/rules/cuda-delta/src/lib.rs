@@ -5,6 +5,7 @@ mod bounds_test;
 mod cuda_conv;
 mod delta;
 mod delta_hh;
+mod delta_hh_co;
 mod delta_tree_wy;
 mod fast_delta;
 mod kit;
