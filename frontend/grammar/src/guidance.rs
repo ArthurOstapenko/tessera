@@ -25,6 +25,10 @@ impl TokenizerEnv for Env {
         let (text, rest) = s.split_at(valid);
         let text = std::str::from_utf8(text).unwrap_or_default();
         let mut ids = self.hf.encode(text).unwrap_or_default();
+        // A normalizer may change the bytes.
+        if self.trie.decode(&ids) != text.as_bytes() {
+            ids = self.trie.greedy_tokenize(text.as_bytes());
+        }
         ids.extend(self.trie.greedy_tokenize(rest));
         ids
     }
