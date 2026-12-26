@@ -61,7 +61,7 @@ pub fn is_w_int4(flags: u8) -> bool {
     flag_bf16(flags, W_INT4_BIT)
 }
 
-fn is_w_fp8(flags: u8) -> bool {
+pub fn is_w_fp8(flags: u8) -> bool {
     flag_bf16(flags, W_FP8_BIT)
 }
 
@@ -275,10 +275,10 @@ impl BridgeCore {
         )
     }
 
-    pub fn accepts(&self, i: usize, f: &dyn Stored, is_metal: bool) -> bool {
+    pub fn accepts(&self, i: usize, f: &dyn Stored, allow_fp8: bool) -> bool {
         match (self.kind, i) {
             (Kind::GatherDot, 1) if is_w_int4(self.flags) => f.name() == "int4_g32",
-            (Kind::GatherDot, 1) if is_metal && is_w_fp8(self.flags) => f.name() == "fp8_g128",
+            (Kind::GatherDot, 1) if allow_fp8 && is_w_fp8(self.flags) => f.name() == "fp8_g128",
             (Kind::Codes | Kind::Rms | Kind::Dot | Kind::GatherDot, 0..=1) => {
                 form_bf16(f) == Some(flag_bf16(self.flags, i as u8))
             }

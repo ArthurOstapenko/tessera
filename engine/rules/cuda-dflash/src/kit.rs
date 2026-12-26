@@ -1,6 +1,6 @@
 //! Shared helpers and tensor-core gates for DFlash CUDA rules.
 
-use tessera_composites::dflash_bridge::{Kind, is_w_int4};
+use tessera_composites::dflash_bridge::{Kind, is_w_fp8, is_w_int4};
 pub(crate) use tessera_composites::dflash_bridge::{flag_bf16, flag_bytes, form_bf16};
 pub(crate) use tessera_lower::plan_target;
 
@@ -31,9 +31,10 @@ pub const ENTRIES: [&str; 9] = [
     "cuda_dflash_gather_dot",
 ];
 
-pub(crate) fn tc_entry(kind: Kind) -> &'static str {
+pub(crate) fn tc_entry(kind: Kind, flags: u8) -> &'static str {
     match kind {
         Kind::Dot => "cuda_dflash_dot_tc",
+        Kind::GatherDot if is_w_fp8(flags) => "cuda_dflash_gdot_f8tc",
         Kind::GatherDot => "cuda_dflash_gdot_tc",
         _ => ENTRIES[kind as usize],
     }
@@ -63,11 +64,12 @@ pub(crate) fn tc_eligible(kind: Kind, flags: u8, dims: [usize; 5], lim: TcLimits
             && n >= lim.min_n
             && b.saturating_mul(m).saturating_mul(n) >= lim.min_out
             && k.is_multiple_of(8)
-    } else if kind == Kind::GatherDot && is_w_int4(flags) {
+    } else if kind == Kind::GatherDot && (is_w_int4(flags) || is_w_fp8(flags)) {
         let ctas = b
             .saturating_mul(m.div_ceil(16))
             .saturating_mul(n.div_ceil(8));
-        m >= lim.i4_min_m && ctas >= lim.i4_min_ctas && k.is_multiple_of(32)
+        let k_align = if is_w_fp8(flags) { 128 } else { 32 };
+        m >= lim.i4_min_m && ctas >= lim.i4_min_ctas && k.is_multiple_of(k_align)
     } else {
         false
     }

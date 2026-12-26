@@ -220,7 +220,18 @@ TESSERA_FN uint4 db_int4_to_bf16x8(u32 p0, u32 p1, float sc) {
         mma::f32x2_to_bf16x2(f4, f5), mma::f32x2_to_bf16x2(f6, f7));
 }
 
-template <bool GATHER>
+TESSERA_FN uint4 db_fp8_to_bf16x8(u32 p0, u32 p1, float sc) {
+    float4 a = prim::from_e4m3x4(p0);
+    float4 b = prim::from_e4m3x4(p1);
+    return make_uint4(
+        mma::f32x2_to_bf16x2(a.x * sc, a.y * sc), mma::f32x2_to_bf16x2(a.z * sc, a.w * sc),
+        mma::f32x2_to_bf16x2(b.x * sc, b.y * sc), mma::f32x2_to_bf16x2(b.z * sc, b.w * sc));
+}
+
+template <bool C, typename A, typename B> struct db_sel { using type = B; };
+template <typename A, typename B> struct db_sel<true, A, B> { using type = A; };
+
+template <bool GATHER, bool FP8>
 TESSERA_FN void db_dot_tc_body(
     const void* x,
     const void* table,
@@ -244,7 +255,7 @@ TESSERA_FN void db_dot_tc_body(
     const u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     const u32 r = tid >> 4u, c8 = tid & 15u, sw_c8 = c8 ^ (r & 7u);
     const bool out_bf16 = (flags & 4u) != 0u;
-    const bool w_int4 = GATHER && ((flags & 8u) != 0u);
+    const bool w_quant = FP8 ? true : (GATHER && ((flags & 8u) != 0u));
 
     const bool x_ok0 = (mi0 + r) < m, x_ok1 = (mi0 + r + 8u) < m;
     const u64 x_off0 = x_ok0 ? (static_cast<u64>((b * m + mi0 + r) / x_div) * k) : 0ull;
@@ -266,9 +277,13 @@ TESSERA_FN void db_dot_tc_body(
     const u16* xp0 = static_cast<const u16*>(x) + x_off0;
     const u16* xp1 = static_cast<const u16*>(x) + x_off1;
     const u16* wp = static_cast<const u16*>(table) + static_cast<u64>(w_row) * k;
-    const u64 i4_rb = static_cast<u64>(k >> 5u) * 18ull;
-    const u8* i4_ptr = static_cast<const u8*>(table) + static_cast<u64>(w_row) * i4_rb;
-    const u32 i4_nib = 2u + ((c8 & 3u) << 2u);
+    const u64 q_rb = FP8 ? (static_cast<u64>(k >> 7u) * 132ull)
+                         : (static_cast<u64>(k >> 5u) * 18ull);
+    const u8* q_ptr = static_cast<const u8*>(table) + static_cast<u64>(w_row) * q_rb;
+    const u32 q_off = FP8 ? (4u + (c8 << 3u)) : (2u + ((c8 & 3u) << 2u));
+
+    using ScT = typename db_sel<FP8, float, u16>::type;
+    using PkT = typename db_sel<FP8, u32, u16>::type;
 
     auto stage_x = [&](u32 st, u32 k0) {
         const u32 kc = k0 + (c8 << 3u);
@@ -287,21 +302,32 @@ TESSERA_FN void db_dot_tc_body(
         else db_cp_zero16(wd, table);
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
-    auto load_i4 = [&](u32 k0, u16& sc_h, u16& p0, u16& p1) {
+    auto load_q = [&](u32 k0, ScT& sc, PkT& p0, PkT& p1) {
         const u32 kc = k0 + (c8 << 3u);
         if (w_ok && kc < k) {
-            const u8* gp = i4_ptr + static_cast<u64>(kc >> 5u) * 18ull;
-            sc_h = __ldg(reinterpret_cast<const u16*>(gp));
-            p0 = __ldg(reinterpret_cast<const u16*>(gp + i4_nib));
-            p1 = __ldg(reinterpret_cast<const u16*>(gp + i4_nib + 2u));
+            if constexpr (FP8) {
+                const u8* gp = q_ptr + static_cast<u64>(k0 >> 7u) * 132ull;
+                sc = __ldg(reinterpret_cast<const float*>(gp));
+                p0 = __ldg(reinterpret_cast<const u32*>(gp + q_off));
+                p1 = __ldg(reinterpret_cast<const u32*>(gp + q_off + 4u));
+            } else {
+                const u8* gp = q_ptr + static_cast<u64>(kc >> 5u) * 18ull;
+                sc = __ldg(reinterpret_cast<const u16*>(gp));
+                p0 = __ldg(reinterpret_cast<const u16*>(gp + q_off));
+                p1 = __ldg(reinterpret_cast<const u16*>(gp + q_off + 2u));
+            }
         } else {
-            sc_h = 0u; p0 = 0u; p1 = 0u;
+            sc = static_cast<ScT>(0); p0 = static_cast<PkT>(0); p1 = static_cast<PkT>(0);
         }
     };
-    auto store_i4 = [&](u32 st, u32 k0, u16 sc_h, u16 p0, u16 p1) {
+    auto store_q = [&](u32 st, u32 k0, ScT sc, PkT p0, PkT p1) {
         u16* wd = &sm.p.w[st][r][sw_c8 << 3u];
         if (w_ok && k0 + (c8 << 3u) < k) {
-            *reinterpret_cast<uint4*>(wd) = db_int4_to_bf16x8(p0, p1, prim::from_fp16(sc_h));
+            if constexpr (FP8) {
+                *reinterpret_cast<uint4*>(wd) = db_fp8_to_bf16x8(p0, p1, sc);
+            } else {
+                *reinterpret_cast<uint4*>(wd) = db_int4_to_bf16x8(p0, p1, prim::from_fp16(sc));
+            }
         } else {
             *reinterpret_cast<uint4*>(wd) = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -309,17 +335,19 @@ TESSERA_FN void db_dot_tc_body(
 
     const u32 n_steps = (k + 127u) >> 7u;
     const u32 prime = (n_steps < 3u) ? n_steps : 3u;
-    u16 i4_sc[2] = {}, i4_p0[2] = {}, i4_p1[2] = {};
-    if (w_int4) {
+    ScT q_sc[2] = {};
+    PkT q_p0[2] = {}, q_p1[2] = {};
+    if (w_quant) {
         for (u32 s = 0u; s < prime; s++) {
             stage_x(s, s << 7u);
             asm volatile("cp.async.commit_group;\n" ::: "memory");
         }
-        u16 s0, q0, q1;
-        load_i4(0u, s0, q0, q1);
-        if (n_steps > 1u) load_i4(128u, i4_sc[0], i4_p0[0], i4_p1[0]);
-        if (n_steps > 2u) load_i4(256u, i4_sc[1], i4_p0[1], i4_p1[1]);
-        store_i4(0u, 0u, s0, q0, q1);
+        ScT s0;
+        PkT p0, p1;
+        load_q(0u, s0, p0, p1);
+        if (n_steps > 1u) load_q(128u, q_sc[0], q_p0[0], q_p1[0]);
+        if (n_steps > 2u) load_q(256u, q_sc[1], q_p0[1], q_p1[1]);
+        store_q(0u, 0u, s0, p0, p1);
     } else {
         for (u32 s = 0u; s < prime; s++) stage_bf16(s, s << 7u);
     }
@@ -340,7 +368,7 @@ TESSERA_FN void db_dot_tc_body(
         else asm volatile("cp.async.wait_group 2;\n" ::: "memory");
         __syncthreads();
         if (s + 3u < n_steps) {
-            if (w_int4) {
+            if (w_quant) {
                 stage_x((s + 3u) & 3u, (s + 3u) << 7u);
                 asm volatile("cp.async.commit_group;\n" ::: "memory");
             } else {
@@ -354,10 +382,10 @@ TESSERA_FN void db_dot_tc_body(
         mma::ldmatrix_x4(qa, &sm.p.x[cur][qrow][qb1 << 3u]);
         db_ldm_x2(kb, &sm.p.w[cur][krow][kb1 << 3u]);
         mma::mma_staged_m16n8k16(acc, qa, kb);
-        if (w_int4 && (s + 1u < n_steps)) {
-            store_i4((s + 1u) & 3u, (s + 1u) << 7u, i4_sc[0], i4_p0[0], i4_p1[0]);
-            i4_sc[0] = i4_sc[1]; i4_p0[0] = i4_p0[1]; i4_p1[0] = i4_p1[1];
-            if (s + 3u < n_steps) load_i4((s + 3u) << 7u, i4_sc[1], i4_p0[1], i4_p1[1]);
+        if (w_quant && (s + 1u < n_steps)) {
+            store_q((s + 1u) & 3u, (s + 1u) << 7u, q_sc[0], q_p0[0], q_p1[0]);
+            q_sc[0] = q_sc[1]; q_p0[0] = q_p0[1]; q_p1[0] = q_p1[1];
+            if (s + 3u < n_steps) load_q((s + 3u) << 7u, q_sc[1], q_p0[1], q_p1[1]);
         }
     }
     __syncthreads();
@@ -682,7 +710,7 @@ extern "C" __global__ DB_BOUNDS void cuda_dflash_dot(
     }
 }
 
-// Warp-reduced BF16/F32/INT4_G32 batched dot with fused table gather.
+// Warp-reduced BF16/F32/INT4_G32/FP8_G128 batched dot with fused table gather.
 extern "C" __global__ DB_BOUNDS void cuda_dflash_gather_dot(
     const void* __restrict__ x,
     const void* __restrict__ table,
@@ -720,6 +748,7 @@ extern "C" __global__ DB_BOUNDS void cuda_dflash_gather_dot(
     const bool x_bf16 = (flags & 1u) != 0u;
     const bool w_bf16 = (flags & 2u) != 0u;
     const bool w_int4 = (flags & 8u) != 0u;
+    const bool w_fp8 = (flags & 16u) != 0u;
     const u64 x_base = static_cast<u64>(x_row) * static_cast<u64>(k);
 
     float acc = 0.0f;
@@ -733,6 +762,18 @@ extern "C" __global__ DB_BOUNDS void cuda_dflash_gather_dot(
             float sc = prim::from_fp16(__ldg(reinterpret_cast<const u16*>(gp)));
             u32 pk = __ldg(reinterpret_cast<const u16*>(gp + nib_off));
             acc = db_dot4_nibbles(acc, pk, sc, xv);
+        }
+    } else if (w_fp8) {
+        const u64 row_bytes = static_cast<u64>(k >> 7u) * 132ull;
+        const u8* w_ptr = static_cast<const u8*>(table) + static_cast<u64>(w_row) * row_bytes;
+        const u32 fp8_off = 4u + (lane << 2u);
+        for (u32 c = lane * 4u; c < k; c += 128u) {
+            float4 xv = db_ld4(x, x_base + c, x_bf16);
+            const u8* gp = w_ptr + static_cast<u64>(c >> 7u) * 132ull;
+            float sc = __ldg(reinterpret_cast<const float*>(gp));
+            float4 wv = prim::from_e4m3x4(__ldg(reinterpret_cast<const u32*>(gp + fp8_off)));
+            float d = fmaf(xv.x, wv.x, fmaf(xv.y, wv.y, fmaf(xv.z, wv.z, xv.w * wv.w)));
+            acc = fmaf(sc, d, acc);
         }
     } else {
         const u64 w_base = static_cast<u64>(w_row) * static_cast<u64>(k);
@@ -759,31 +800,30 @@ extern "C" __global__ DB_TC_BOUNDS void cuda_dflash_dot_tc(
     u32 x_div,
     u32 flags) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    db_dot_tc_body<false>(x, w, nullptr, out, batches, m, n, k, x_div, 0u, 0u, flags);
+    db_dot_tc_body<false, false>(x, w, nullptr, out, batches, m, n, k, x_div, 0u, 0u, flags);
 #else
     (void)x; (void)w; (void)out; (void)batches; (void)m; (void)n; (void)k; (void)x_div; (void)flags;
 #endif
 }
 
-extern "C" __global__ DB_TC_BOUNDS void cuda_dflash_gdot_tc(
-    const void* __restrict__ x,
-    const void* __restrict__ table,
-    const u32* __restrict__ ids,
-    void* __restrict__ out,
-    u32 batches,
-    u32 m,
-    u32 n,
-    u32 k,
-    u32 x_div,
-    u32 vocab,
-    u32 first,
-    u32 flags) {
+#define DB_GDOT_TC_ENTRY(NAME, FP8) \
+    extern "C" __global__ DB_TC_BOUNDS void NAME( \
+        const void* __restrict__ x, const void* __restrict__ table, const u32* __restrict__ ids, \
+        void* __restrict__ out, u32 batches, u32 m, u32 n, u32 k, u32 x_div, u32 vocab, u32 first, \
+        u32 flags) { \
+        DB_GDOT_TC_BODY(FP8); \
+    }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    db_dot_tc_body<true>(x, table, ids, out, batches, m, n, k, x_div, vocab, first, flags);
+#define DB_GDOT_TC_BODY(FP8) \
+    db_dot_tc_body<true, FP8>(x, table, ids, out, batches, m, n, k, x_div, vocab, first, flags)
 #else
-    (void)x; (void)table; (void)ids; (void)out; (void)batches; (void)m; (void)n; (void)k;
-    (void)x_div; (void)vocab; (void)first; (void)flags;
+#define DB_GDOT_TC_BODY(FP8) \
+    (void)x; (void)table; (void)ids; (void)out; (void)batches; (void)m; (void)n; (void)k; \
+    (void)x_div; (void)vocab; (void)first; (void)flags
 #endif
-}
+DB_GDOT_TC_ENTRY(cuda_dflash_gdot_tc, false)
+DB_GDOT_TC_ENTRY(cuda_dflash_gdot_f8tc, true)
+#undef DB_GDOT_TC_BODY
+#undef DB_GDOT_TC_ENTRY
 
 #endif  // defined(TESSERA_CUDA)

@@ -195,6 +195,68 @@ fn dflash_bridge_suite() {
         assert_eq!((pl.steps.len(), pl.steps[0].kernel.name()), (1, ge));
         gpu(&g8, &data[8], wf8, &p_i4, (ge, dt, rt, ut));
     }
+    let fp8 = named("fp8_g128").unwrap();
+    let fp8_graph = |pn: u64, m_: u64, n: u64, h: u64, v: u64, dt: DType| {
+        let m = Model::new(vec![Dim::fixed(Vocab, v), Dim::fixed(Hidden, h)]);
+        let [x, ca] = m.entry(
+            EntryKind::Forward,
+            [pt(&[pn, m_, h], dt), pt(&[pn * n], DType::U32)],
+        );
+        let y = x.matmul_rows(&rs(&wt(&m, "head", &[v, h], dt).gather(&ca), &[pn, n, h]));
+        m.finish([(Role::Logits, &y)])
+    };
+    let mut r8 = Noise(271828);
+    let (w_fp8, x_fp8) = (fv(&[12, 128], 0.5, &mut r8), fv(&[6, 4, 128], 0.5, &mut r8));
+    let rt_fp8 = IT::f32(w_fp8.shape.to_vec(), fp8.roundtrip(w_fp8.floats().unwrap()));
+    let fp8_in = (vec![w_fp8], vec![x_fp8, data[8].1[1].clone()]);
+    let want_fp8 = run(&fp8_graph(6, 4, 4, 128, 12, f3), &[rt_fp8], 0, &fp8_in.1).unwrap();
+    let wf_fp8 = want_fp8[0].floats().unwrap();
+    for (dt, act, rt, ut) in [(f3, F3, 1e-4, 1e-5), (bf, BF, 8e-2, 4e-2)] {
+        let (gf, p_f8) = (
+            fp8_graph(6, 4, 4, 128, 12, dt),
+            pins_all(act, act).pin("head", fp8),
+        );
+        let pl = lo(&gf, &cdev("sm_120", p_f8.clone()));
+        assert_eq!((pl.steps.len(), pl.steps[0].kernel.name()), (1, ge));
+        gpu(&gf, &fp8_in, wf_fp8, &p_f8, (ge, dt, rt, ut));
+    }
+    let (w_tc, x_tc) = (
+        fv(&[24, 640], 0.5, &mut r8),
+        fv(&[24, 16, 640], 0.5, &mut r8),
+    );
+    let ids_tc = IT::u32(
+        vec![24 * 16],
+        (0..24 * 16)
+            .map(|i| if i == 9 { 99 } else { (i % 24) as u32 })
+            .collect(),
+    );
+    let rt_tc = IT::f32(w_tc.shape.to_vec(), fp8.roundtrip(w_tc.floats().unwrap()));
+    let tc_in = (vec![w_tc], vec![x_tc, ids_tc]);
+    let want_tc = run(&fp8_graph(24, 16, 16, 640, 24, f3), &[rt_tc], 0, &tc_in.1).unwrap();
+    let wf_tc = want_tc[0].floats().unwrap();
+    let p_tc = pins_all(BF, BF).pin("head", fp8);
+    let pl_lo = lo(
+        &fp8_graph(15, 16, 16, 640, 24, bf),
+        &cdev("sm_120", p_tc.clone()),
+    );
+    assert!(matches!(
+        pl_lo.steps[0].kernel.source(),
+        Source::Fixed {
+            entry: "cuda_dflash_gather_dot",
+            ..
+        }
+    ));
+    let gf_tc = fp8_graph(24, 16, 16, 640, 24, bf);
+    let pl_tc = lo(&gf_tc, &cdev("sm_120", p_tc.clone()));
+    assert_eq!(pl_tc.steps.len(), 1);
+    assert!(matches!(
+        pl_tc.steps[0].kernel.source(),
+        Source::Fixed {
+            entry: "cuda_dflash_gdot_f8tc",
+            ..
+        }
+    ));
+    gpu(&gf_tc, &tc_in, wf_tc, &p_tc, (ge, bf, 1.5e-1, 6e-2));
     let rp = |a, r, o| Pins {
         sites: [(Site::Residual, r)].into(),
         ..pins_all(a, o)
