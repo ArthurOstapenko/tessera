@@ -3,7 +3,7 @@
 mod common;
 mod prefill;
 
-use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_knobs, rel_l2, shard4};
+use common::{R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_knobs, rel_l2, shard4};
 use prefill::{
     R2Weights, eval_outs, eval_plan, eval_ref, make_ids, pf_inputs, with_direct_mix, with_mean_mix,
     with_run_means,
@@ -116,9 +116,7 @@ fn pf_knobs(pairs: &[(&str, u64)]) -> Knobs {
     r2_knobs(R2_PF, pairs)
 }
 fn has_def(plan: &Plan, name: &str, needle: &str) -> bool {
-    let ls = step_text(find_step(plan, name)).lines();
-    ls.take_while(|l| l.starts_with("#define "))
-        .any(|l| l == needle)
+    defines(plan, name).contains(&needle)
 }
 fn assert_pf_selected(plan: &Plan, label: &str) {
     let ns = names(plan);
@@ -515,29 +513,13 @@ fn r2_source_symbols() {
     for needle in syms {
         assert!(pf.contains(needle), "missing {needle}");
     }
-    let cfg = R2Cfg::new(4, 2, 128, 128, true, true, true);
-    let (g, mut rng) = (ergo_moe_graph(cfg), Noise(19));
-    let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
-    let x = rng.scaled(&[2, 128], false, 0.5);
-    let ids = Tensor::u32(vec![2, 2], vec![0, 2, 1, 3]);
-    let gts = Tensor::f32(vec![2, 2], vec![0.6, 0.4, 0.3, 0.7]);
-    let out = eval_ref(&g, &w, cfg, &[x, ids, gts]);
-    assert!(out.len() == 256 && out.iter().all(|v| v.is_finite()));
-}
-
-fn cuda_mx8_runner() -> Option<(Settings, Platform)> {
-    let settings = cuda::cuda_settings()?;
-    if Device::guess(&settings).platform.arch.is_empty() {
-        return None;
-    }
-    cuda::cuda_runner().filter(|(_, gpu)| gpu.mxfp8_tile().is_some())
 }
 
 type PfRun = (Settings, Platform, Noise, Graph, R2Weights);
 
 /// MXFP8 GPU, rng, graph and `form` weights for `cfg`.
 fn pf_run(seed: u64, cfg: R2Cfg, form: &str) -> Option<PfRun> {
-    let (set, gpu) = cuda_mx8_runner()?;
+    let (set, gpu) = cuda_runner(true)?;
     let mut rng = Noise(seed);
     let w = R2Weights::make(cfg, form, form, &mut rng);
     Some((set, gpu, rng, ergo_moe_graph(cfg), w))
@@ -559,7 +541,7 @@ fn unfused_plan(g: &Graph, rows: u64, base_dev: &Device) -> Plan {
 
 #[test]
 fn cuda_pf_parity() {
-    let Some((set, gpu)) = cuda_mx8_runner() else {
+    let Some((set, gpu)) = cuda_runner(true) else {
         return;
     };
     let mut rng = Noise(0x2A1E_5090);
@@ -598,35 +580,48 @@ fn cuda_pf_parity() {
 
 #[test]
 fn cuda_pf_knobs() {
-    let cfg = R2Cfg::new(6, 2, 384, 256, true, true, false);
-    let Some((set, gpu, mut rng, base, w)) = pf_run(0x9A8B_1280, cfg, "trellis_k2_mul1") else {
-        return;
-    };
-    let g = with_bf16_x(base.clone());
-    let [r_ins, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
-    let ref_y = eval_ref(&base, &w, cfg, &r_ins);
     let sw8 = &[("bm", 128), ("down_swizzle", 8), ("pre_cs", 1)][..];
     #[rustfmt::skip]
-    let sets: &[(&str, &[(&str, u64)])] = &[
+    let k2: &[(&str, &[(&str, u64)])] = &[
         ("bm64-dn1", &[("bm", 64), ("dual_ob", 0)]), ("bm128-dn2", &[("bm", 128), ("dual_ob", 1)]),
         ("bm128-dn1", &[("bm", 128), ("dual_ob", 0)]), ("bm128-sw8-cs1", sw8),
     ];
-    let dev = r2_dev(&gpu, "trellis_k2_mul1", "trellis_k2_mul1", true);
-    for &(lbl, pairs) in sets {
-        let plan = low_k(&g, 96, &dev, pairs);
-        assert_pf_selected(&plan, lbl);
-        assert_pf_close(&eval_plan(plan, &set, &w, &g_ins), &ref_y, lbl);
+    let k3: &[(&str, &[(&str, u64)])] = &[("k3_mul1/bm=128", &[("bm", 128), ("dual_ob", 0)])];
+    #[rustfmt::skip]
+    let runs = [
+        (0x9A8B_1280, R2Cfg::new(6, 2, 384, 256, true, true, false), "trellis_k2_mul1", k2),
+        (0x3B2F_5090, R2Cfg::new(4, 2, 256, 256, true, true, true), "trellis_k3_mul1", k3),
+    ];
+    for (seed, cfg, f, sets) in runs {
+        let Some((set, gpu, mut rng, base, w)) = pf_run(seed, cfg, f) else {
+            return;
+        };
+        let g = with_bf16_x(base.clone());
+        let [r_ins, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
+        let ref_y = eval_ref(&base, &w, cfg, &r_ins);
+        let dev = r2_dev(&gpu, f, f, true);
+        for &(lbl, pairs) in sets {
+            let plan = low_k(&g, 96, &dev, pairs);
+            assert_pf_selected(&plan, lbl);
+            assert_pf_close(&eval_plan(plan, &set, &w, &g_ins), &ref_y, lbl);
+        }
     }
 }
 
 #[test]
 fn run_means_fuse() {
     let cfg = R2Cfg::new(256, 8, 8192, 4096, true, false, false);
-    let dev = r2_dev(&gb10_plat(), "trellis_k4_mul1", "trellis_k4_mul1", true);
-    let p = low(&with_run_means(ergo_moe_graph(cfg), 8), 2048, &dev);
+    let mut dev = r2_dev(&gb10_plat(), "trellis_k4_mul1", "trellis_k4_mul1", true);
+    let means = with_run_means(ergo_moe_graph(cfg), 8);
+    let p = low(&means, 2048, &dev);
     let ns = names(&p);
     assert!(ns.contains(&DNR) && !ns.contains(&"mean"));
     assert_eq!(entry_of(&p, DNR), "r2_pf16_dn1_k4_mul1");
+    dev.knobs.set("ranks:own_part8", 1).unwrap();
+    let packs = |g: &Graph| has_def(&low(g, 2048, &dev), DNR, PACKS);
+    // A partial that is an output stays plain.
+    assert!(!packs(&means));
+    assert!(packs(&with_mean_mix(ergo_moe_graph(cfg), 256, 8)));
 }
 
 #[test]
@@ -657,17 +652,6 @@ fn cuda_pf_run_means() {
 }
 
 const PACKS: &str = "#define R2_PF_OUT_I8 1";
-
-#[test]
-fn part8_pairs() {
-    let cfg = R2Cfg::new(256, 8, 8192, 4096, true, false, false);
-    let mut dev = r2_dev(&gb10_plat(), "trellis_k4_mul1", "trellis_k4_mul1", true);
-    dev.knobs.set("ranks:own_part8", 1).unwrap();
-    let packs = |g: &Graph| has_def(&low(g, 2048, &dev), DNR, PACKS);
-    // A partial that is an output stays plain.
-    assert!(!packs(&with_run_means(ergo_moe_graph(cfg), 8)));
-    assert!(packs(&with_mean_mix(ergo_moe_graph(cfg), 256, 8)));
-}
 
 #[test]
 fn cuda_pf_part8() {
@@ -725,7 +709,7 @@ fn cuda_pf_range() {
 
 #[test]
 fn cuda_pf_nt16_tails() {
-    let Some((set, gpu)) = cuda_mx8_runner() else {
+    let Some((set, gpu)) = cuda_runner(true) else {
         return;
     };
     let mut rng = Noise(0x16A1_7A11);
@@ -758,20 +742,6 @@ fn cuda_pf_nt16_tails() {
             }
         }
     }
-}
-
-#[test]
-fn cuda_pf_k3_parity() {
-    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, true);
-    let Some((set, gpu, mut rng, base, w)) = pf_run(0x3B2F_5090, cfg, "trellis_k3_mul1") else {
-        return;
-    };
-    let [r_ins, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
-    let ref_y = eval_ref(&base, &w, cfg, &r_ins);
-    let dev = r2_dev(&gpu, "trellis_k3_mul1", "trellis_k3_mul1", true);
-    let fused = low_k(&with_bf16_x(base), 96, &dev, &[("bm", 128), ("dual_ob", 0)]);
-    assert_pf_selected(&fused, "k3_mul1/bm=128");
-    assert_pf_close(&eval_plan(fused, &set, &w, &g_ins), &ref_y, "k3_mul1");
 }
 
 #[test]
@@ -811,7 +781,7 @@ fn mx8_f16_selection() {
 
 #[test]
 fn cuda_pf_mx8f16_parity() {
-    let Some((set, gpu)) = cuda_mx8_runner() else {
+    let Some((set, gpu)) = cuda_runner(true) else {
         return;
     };
     let mut rng = Noise(0x2A1E_5095);

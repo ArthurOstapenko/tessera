@@ -7,8 +7,8 @@ use tessera_graph::{
 };
 use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Cluster, Compute, Device, Knobs, Pins, Plan, Platform, ZoneKind};
-use tessera_rule_cases::testing::cuda::{find_step, push_f32_weight, step_entry};
+use tessera_lower::{Cluster, Compute, Device, Knobs, Pins, Plan, Platform, Settings, ZoneKind};
+use tessera_rule_cases::testing::cuda::{self, find_step, push_f32_weight, step_entry, step_text};
 use tessera_testkit::graphs::push_node;
 
 #[derive(Clone, Copy)]
@@ -57,6 +57,21 @@ pub fn r2_knobs(rule: &str, pairs: &[(&str, u64)]) -> Knobs {
 
 pub fn entry_of<'a>(plan: &'a Plan, name: &str) -> &'a str {
     step_entry(find_step(plan, name))
+}
+
+/// The leading `#define` lines of the `name` step text.
+pub fn defines(plan: &Plan, name: &str) -> Vec<&'static str> {
+    let lines = step_text(find_step(plan, name)).lines();
+    lines.take_while(|l| l.starts_with("#define ")).collect()
+}
+
+/// A CUDA runner. `mx8` also asks for an MXFP8 tile.
+pub fn cuda_runner(mx8: bool) -> Option<(Settings, Platform)> {
+    let settings = cuda::cuda_settings()?;
+    if Device::guess(&settings).platform.arch.is_empty() {
+        return None;
+    }
+    cuda::cuda_runner().filter(|(_, gpu)| !mx8 || gpu.mxfp8_tile().is_some())
 }
 
 fn add_row(g: &mut Graph, st: Stage, args: Vec<NodeId>, ty: TensorType) -> NodeId {

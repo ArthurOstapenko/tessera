@@ -1,9 +1,9 @@
-//! Lowering, CUDA parity, EP OOB, and microbench tests for `cuda_picked_mxfp4`.
+//! Lowering, CUDA parity, and EP OOB tests for `cuda_picked_mxfp4`.
 
 use tessera_cuda_relu2 as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Dim, NodeId, Op, Output, Role};
+use tessera_graph::{Dim, NodeId, Op, Output, Role};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Platform, Shape, lower};
@@ -14,7 +14,6 @@ use tessera_rule_cases::testing::picked::{
     PickSpec, act_in, picked_graph, picked_reference, picked_relu2_moe, run_cuda_picked,
 };
 use tessera_rule_cases::testing::{close, mx4::io_pins, rounded, run_floats, to_f32};
-use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 const WIDE: &str = "cuda_picked_mxfp4_dec_wide";
@@ -586,122 +585,5 @@ fn picked_mxfp4_codes_scale() {
                 );
             }
         }
-    }
-}
-
-#[test]
-#[ignore = "RTX 5090 summed isolated-step Run::repeat paired ABBA vs scalar picked_mxfp4"]
-fn picked_mxfp4_bench_rtx5090() {
-    let Some(settings) = cuda_settings() else {
-        return;
-    };
-    let up_tp = PickSpec::new(32, 8, 4096, 8192).fl(3);
-    let dn_tp = PickSpec::new(32, 8, 8192, 4096).fl(9);
-    let up_ep = PickSpec::new(256, 8, 4096, 8192).fl(7);
-    let dn_ep = PickSpec::new(256, 8, 8192, 4096).fl(13);
-    let e8 = Some((8usize, 2u32));
-    let cases = [
-        ("C1_up_TP_8x4096x8192", up_tp, 1, None, 8, 30),
-        ("C1_dn_TP_8x8192x4096", dn_tp, 1, None, 8, 30),
-        ("C1_up_EP8_0act", up_ep, 1, e8, 0, 30),
-        ("C1_up_EP8_1act", up_ep, 1, e8, 1, 30),
-        ("C1_up_EP8_2act", up_ep, 1, e8, 2, 30),
-        ("C16_up_EP8_128x4096x8192", up_ep, 16, e8, 16, 20),
-        ("C64_up_EP8_512x4096x8192", up_ep, 64, e8, 64, 15),
-        ("C64_dn_EP8_512x8192x4096", dn_ep, 64, e8, 64, 15),
-        ("C64_up_dense_512x4096x8192", up_tp, 64, None, 512, 10),
-    ];
-    // Reusable 32-expert MXFP4 packed buffer (570 MB).
-    let local_ex = 32usize;
-    let mut w_bytes = vec![0u8; ((local_ex * 4096 * 8192) / 32) * 17];
-    for (bi, blk) in w_bytes.as_chunks_mut::<17>().0.iter_mut().enumerate() {
-        blk[0] = 125;
-        let pat = ((bi as u8).wrapping_mul(37)) | 0x11;
-        blk[1..].fill(pat);
-    }
-    let time_rt = |rt: &mut dyn Run, x_in: &Tensor, ids_in: &Tensor, iters: usize| -> f64 {
-        rt.feed(&[x_in.view(), ids_in.view()]).expect("feed");
-        let nsteps = rt.plan().steps.len();
-        for i in 0..nsteps {
-            let _ = rt.repeat(i, 2).expect("warmup");
-        }
-        (0..nsteps)
-            .map(|i| rt.repeat(i, iters).expect("repeat") * 1e6)
-            .sum()
-    };
-    eprintln!(
-        "Note: summed isolated-step Run::repeat means; uniq_w_GB/s = unique active expert weight bytes / cuda_step_us (not measured DRAM traffic)."
-    );
-    eprintln!(
-        "{:<36} | {:>14} | {:>12} | {:>8} | {:>11}",
-        "case", "scalar_step_us", "cuda_step_us", "speedup", "uniq_w_GB/s"
-    );
-    for &(label, s, tok_rows, ep, active_rows, iters) in &cases {
-        let rows = tok_rows * s.top_k as usize;
-        let x_rows = if s.repeat { tok_rows } else { rows };
-        let first = ep.map_or(0, |(ranks, r)| (s.experts as usize / ranks) * r as usize);
-        let x_shape = if s.repeat {
-            vec![tok_rows, s.k as usize]
-        } else {
-            vec![tok_rows, s.top_k as usize, s.k as usize]
-        };
-        let x_raw: Vec<f32> = (0..x_rows * s.k as usize)
-            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
-            .collect();
-        let x_in = Tensor::from_bytes(x_shape, DType::Bf16, &BF16_FORM.pack(&x_raw));
-        let ids: Vec<u32> = (0..rows)
-            .map(|r| {
-                if r < active_rows {
-                    (first + (r % local_ex)) as u32
-                } else if first > 0 {
-                    0
-                } else {
-                    (local_ex + 1) as u32
-                }
-            })
-            .collect();
-        let ids_in = Tensor::u32(vec![tok_rows, s.top_k as usize], ids);
-        let g = picked_graph(s, None);
-        let mk_dev = |use_cuda: bool| {
-            let mut dev = Device::guess(&settings).pinned(mx4_pins(true));
-            if !use_cuda {
-                dev = dev
-                    .without("cuda_picked_mxfp4")
-                    .without("cuda_picked_mxfp4_grp")
-                    .without("cuda_picked_mxfp4_group");
-            }
-            if let Some((ranks, r)) = ep {
-                dev = dev.ranked(vec![0; ranks]).as_rank(r);
-            }
-            dev
-        };
-        let p_scalar = lower(&g, 0, &[(Rows, tok_rows as u64)], &mk_dev(false)).unwrap();
-        let p_cuda = lower(&g, 0, &[(Rows, tok_rows as u64)], &mk_dev(true)).unwrap();
-        assert!(
-            p_scalar
-                .steps
-                .iter()
-                .all(|st| st.rule != "cuda_picked_mxfp4")
-        );
-        assert!(p_cuda.steps.iter().any(|st| st.rule == "cuda_picked_mxfp4"));
-        let mut rt_scalar = open(p_scalar, &settings).unwrap();
-        let mut rt_cuda = open(p_cuda, &settings).unwrap();
-        rt_scalar.load_packed(0, &w_bytes).unwrap();
-        rt_cuda.load_packed(0, &w_bytes).unwrap();
-        let s1 = time_rt(&mut *rt_scalar, &x_in, &ids_in, iters.min(5));
-        let c1 = time_rt(&mut *rt_cuda, &x_in, &ids_in, iters);
-        let c2 = time_rt(&mut *rt_cuda, &x_in, &ids_in, iters);
-        let s2 = time_rt(&mut *rt_scalar, &x_in, &ids_in, iters.min(5));
-        let (scalar_us, cuda_us) = (0.5 * (s1 + s2), 0.5 * (c1 + c2));
-        let unique_ex = active_rows.min(local_ex);
-        let eff_bytes = (unique_ex as f64) * (s.n as f64) * (s.k as f64) * (17.0 / 32.0);
-        eprintln!(
-            "{:<36} | {:>14.1} | {:>12.1} | {:>7.1}x | {:>11.1}",
-            label,
-            scalar_us,
-            cuda_us,
-            scalar_us / cuda_us,
-            eff_bytes / (cuda_us * 1e3)
-        );
     }
 }

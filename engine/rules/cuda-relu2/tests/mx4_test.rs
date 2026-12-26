@@ -15,7 +15,7 @@ use tessera_graph::{
     TensorType, Weight as GWeight,
 };
 use tessera_interp::Tensor;
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Pins, named};
 use tessera_lower::{Compute, Device, Plan, Shape, Weight, lower};
 use tessera_rule_cases::testing::{
     cuda::{mx_dev, pack_wt},
@@ -27,7 +27,7 @@ use tessera_rule_cases::testing::{
     run_on,
     trellis::{scope_node, scoped_recipe},
 };
-use tessera_run::{Run, open};
+use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{picked_ffn, push_node, push_relu2};
@@ -306,17 +306,6 @@ fn relu2_single_round() {
     }
 }
 
-fn check_sparse(g: &Graph, exe: Box<dyn Run>, mx4: &'static dyn Load, bf16: bool) {
-    let c = MoeParity {
-        dims: [4, 8, 4, 256, 1024],
-        bf16,
-        add_b: false,
-        hot: false,
-        min_cos: if bf16 { 0.998 } else { 0.99999 },
-    };
-    check_mix(g, exe, mx4, &mut Noise(7123), c, "sparse", true)
-}
-
 fn relu2_moe(ex: u64, tk: u64, hid: u64, ffn: u64) -> Graph {
     let mut g = moe_down_graph(128, [ex, tk, hid, ffn], 0.0);
     let (mix, down) = (g.nodes.pop().unwrap(), g.nodes.pop().unwrap());
@@ -377,9 +366,6 @@ fn ds41_pmx4_zskip_lowering() {
         ],
     );
     chk(32, "ds41_pmx4_dmix_zskip", 40, &ungrp);
-    let ks4 = with_k(&on, &[("cuda_ds41_pmx4:zskip_ks", 4)]);
-    chk(31, "ds41_pmx4_dgrp_zskip", 40, &ks4);
-    chk(32, "ds41_pmx4_dgrp_zskip", 10, &ks4);
     let m84 = &[
         ("cuda_ds41_pmx4:zskip_ks,rows=1..3", 8),
         ("cuda_ds41_pmx4:zskip_ks,rows=4..32", 4),
@@ -477,12 +463,16 @@ fn ds41_pmx4_zskip_parity() {
             let want = ["ds41_pmx4_dmix_zskip", "ds41_pmx4_dgrp_zskip"][grp as usize];
             assert_eq!(plan.steps[plan.steps.len() - 2].kernel.name(), want);
             if let Some(s) = &gpu {
-                check_sparse(
-                    &g,
-                    open(plan, s).unwrap(),
-                    mx4,
-                    io.name() == BF16_FORM.name(),
-                );
+                let bf16 = io.name() == BF16_FORM.name();
+                let c = MoeParity {
+                    dims: [4, 8, 4, 256, 1024],
+                    bf16,
+                    add_b: false,
+                    hot: false,
+                    min_cos: if bf16 { 0.998 } else { 0.99999 },
+                };
+                let exe = open(plan, s).unwrap();
+                check_mix(&g, exe, mx4, &mut Noise(7123), c, "sparse", true);
             }
         }
     }

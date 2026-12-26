@@ -2,17 +2,18 @@
 
 mod common;
 
-use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs, rel_l2, shard4};
+use common::{R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs};
+use common::{rel_l2, shard4};
 use tessera_cuda_relu2::RELU2_COMMON;
 use tessera_device::{Backend, flatten_local};
-use tessera_graph::DimName::Rows;
 use tessera_graph::{Graph, Op, Stage};
 use tessera_graph_passes::MoeShard;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
-use tessera_lower::{Arg, Compute, Device, Limits, Plan, Platform, Settings, Weight, lower};
+use tessera_lower::{Arg, Compute, Device, Plan, Platform, Settings, Weight};
 use tessera_mem::trellis;
-use tessera_rule_cases::testing::cuda::{self, find_step, step_text};
+use tessera_rule_cases::testing::cuda::find_step;
+use tessera_rule_cases::testing::trellis::{gb10, gpu_platform, low, sm120};
 use tessera_rule_cases::testing::{names, scope};
 use tessera_rules as _;
 use tessera_run::open;
@@ -29,24 +30,10 @@ const PF_UP: &str = "picked_trellis_r2_pf_up";
 const GEN_BLK: &str = "R2_DEC_GEN_BLK";
 const EVICT: &str = "R2_DEC_EVICT";
 const B3_FS: [&str; 2] = ["trellis_k2p5_pmul1x_f16", "trellis_k2_pmul1x_f16"];
+const SMEM: [usize; 2] = [48 << 10, 99 << 10];
 
-fn gpu_plat(arch: &str, name: &str, units: usize, bw: f64, mx8: bool) -> Platform {
-    let lim = Limits {
-        group_bytes: 48 << 10,
-        dynamic_group_bytes: 99 << 10,
-        ..Limits::assumed()
-    };
-    let mut p = Platform::host(lim);
-    (p.backend, p.arch, p.name, p.units, p.bandwidth) =
-        ("cuda".into(), arch.into(), name.into(), units, bw);
-    p.row.as_mut().unwrap().mxfp8_tile = mx8.then_some([16, 8, 32]);
-    p
-}
-fn gb10() -> Platform {
-    gpu_plat("sm_121", "NVIDIA GB10", 48, 273e9, true)
-}
-fn sm120() -> Platform {
-    gpu_plat("sm_120", "NVIDIA RTX PRO 6000", 188, 1792e9, true)
+fn rtx6000() -> Platform {
+    sm120("NVIDIA RTX PRO 6000", 188, 1792e9)
 }
 fn k2_dev(p: &Platform, ranks: usize, rank: u32) -> Device {
     r2_device(p, [K2, K2], true, Compute::Bf16, ranks, rank)
@@ -58,9 +45,6 @@ fn dev_k(p: &Platform, f: [&str; 2], k: &[(&str, u64)]) -> Device {
     let mut d = r2d(p, f, true);
     d.knobs = r2_knobs(R2_DEC, k);
     d
-}
-fn low(g: &Graph, r: u64, d: &Device) -> Plan {
-    lower(g, 0, &[(Rows, r)], d).unwrap()
 }
 fn assert_dec_k2(plan: &Plan, sk: usize, [up, dn]: [&str; 2], tag: &str) {
     assert_eq!(find_step(plan, UP).kernel.sizes()[3], sk, "{tag}");
@@ -93,7 +77,7 @@ fn assert_over_prefill(g: &Graph, dev: &Device, rows_list: &[u64], tag: &str) {
 fn dec_ergo_shards() {
     let base = ergo_moe_graph(R2Cfg::ergo());
     let (tp, ep) = (shard4(&base, MoeShard::Tp), shard4(&base, MoeShard::Ep));
-    let s120 = gpu_plat("sm_120", "NVIDIA sm_120", 170, 1792e9, true);
+    let s120 = sm120("NVIDIA sm_120", 170, 1792e9);
     let tp_g: &[(u64, bool)] = &[(1, false), (4, true)];
     let tp_s: &[(u64, bool)] = &[(4, true), (8, true), (32, true), (72, true)];
     let specs = &[
@@ -179,7 +163,7 @@ fn dec_ergo_split_k() {
 }
 #[test]
 fn dec_format_guards() {
-    let sm89 = gpu_plat("sm_89", "NVIDIA sm_89", 128, 1008e9, false);
+    let sm89 = gpu_platform(["cuda", "sm_89", "NVIDIA sm_89"], 128, 1008e9, SMEM, false);
     let plats = [("gb10", gb10()), ("sm89", sm89)];
     let (k4, p3, p4) = ("trellis_k4_mul1", "trellis_k3_pmcgx", "trellis_k4_pmcgx");
     let mut forms: Vec<_> = [K2, K3, k4, p3, p4, "trellis_k1p5_pmcgx"]
@@ -229,7 +213,7 @@ fn dec_format_guards() {
 #[test]
 fn dec_k2_plain_handoff() {
     let g = ergo_moe_graph(R2Cfg::new(64, 2, 256, 256, true, true, true));
-    let sm120 = gpu_plat("sm_120", "NVIDIA sm_120", 170, 1792e9, true);
+    let sm120 = sm120("NVIDIA sm_120", 170, 1792e9);
     for (p, want) in [(sm120, "picked_trellis_decode"), (gb10(), R2_DEC)] {
         let dev = r2d(&p, ["trellis_k1p5_pmcgx"; 2], true);
         assert!(low(&g, 8, &dev).steps.iter().any(|s| s.rule == want));
@@ -256,10 +240,7 @@ type ParityCase = (usize, bool, &'static [(&'static str, u64)]);
 
 fn prefix_defs(plan: &Plan, name: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for line in step_text(find_step(plan, name))
-        .lines()
-        .take_while(|l| l.starts_with("#define "))
-    {
+    for line in defines(plan, name) {
         let p: Vec<_> = line.split_whitespace().collect();
         assert_eq!(p.len(), 3, "unexpected define: {line}");
         let (k, v) = (p[1].to_string(), p[2].to_string());
@@ -305,16 +286,8 @@ fn run_pair(
     (f(got), f(want))
 }
 
-fn cuda_runner() -> Option<(Settings, Platform)> {
-    let settings = cuda::cuda_settings()?;
-    if Device::guess(&settings).platform.arch.is_empty() {
-        return None;
-    }
-    cuda::cuda_runner()
-}
-
 fn run_dec_parity(form_name: &str, k2: usize, softcap: f32, bf16s: &[bool], cases: &[ParityCase]) {
-    let Some((settings, plat)) = cuda_runner() else {
+    let Some((settings, plat)) = cuda_runner(false) else {
         return;
     };
     let mut cfg = R2Cfg::new(4, 2, 256, 256, true, true, false);
@@ -521,7 +494,7 @@ fn dec_ergo_knobs() {
 #[test]
 fn dec_k2_defers_small() {
     let tp = shard4(&ergo_moe_graph(R2Cfg::ergo()), MoeShard::Tp);
-    let mut dev = r2_device(&sm120(), B3_FS, true, Compute::Bf16, 4, 0);
+    let mut dev = r2_device(&rtx6000(), B3_FS, true, Compute::Bf16, 4, 0);
     for r in [1, 4, 8] {
         let ns = names(&low(&tp, r, &dev));
         assert!(ns.contains(&"picked_trellis_dec_fc1") && ns.contains(&"picked_trellis_dec_down"));
@@ -536,7 +509,7 @@ fn dec_softcap_k2_sm120() {
     cfg.softcap = 16.0;
     let tp = shard4(&ergo_moe_graph(cfg), MoeShard::Tp);
     let plain = shard4(&ergo_moe_graph(R2Cfg::ergo()), MoeShard::Tp);
-    let dev = r2_device(&sm120(), B3_FS, true, Compute::Bf16, 4, 0);
+    let dev = r2_device(&rtx6000(), B3_FS, true, Compute::Bf16, 4, 0);
     let cap_s = 16.0f32.to_bits().to_string();
     let check = |plan: &Plan, ev: Option<&str>, blk: &str, tag: &str| {
         for s in [UP, DN] {
@@ -576,7 +549,7 @@ fn dec_softcap_k2_sm120() {
 }
 #[test]
 fn dec_softcap_bf16_parity() {
-    let Some((settings, plat)) = cuda_runner() else {
+    let Some((settings, plat)) = cuda_runner(false) else {
         return;
     };
     let (e, h, f, mut rng) = (4usize, 256usize, 256usize, Noise(91));
@@ -685,7 +658,7 @@ fn dec_softcap_noncanon_decline() {
     }
     assert_eq!(hit, 1);
     for (pf, rows, step) in [(false, 1, UP), (true, 64, PF_UP)] {
-        let mut dev = r2d(&sm120(), B3_FS, true);
+        let mut dev = r2d(&rtx6000(), B3_FS, true);
         if pf {
             dev = dev.without(UP).without(DN);
         }
@@ -728,7 +701,7 @@ fn k3_packed_scales() {
     let sm75 = Platform::preset("cuda", "sm_75").unwrap();
     for (h, f) in [(768, 4096), (4096, 768)] {
         let g = capped(h, f, 512, 10);
-        for pl in [sm120(), gb10(), sm75.clone()] {
+        for pl in [rtx6000(), gb10(), sm75.clone()] {
             let dev = packed_dev(&pl, true, PACKED);
             for rows in [1, 2, 4, 8, 96, 512, 2048] {
                 let p = low(&g, rows, &dev);
@@ -751,7 +724,7 @@ fn k3_packed_scales() {
 #[test]
 fn k3_decode_split_defaults() {
     let g = capped(768, 4096, 512, 10);
-    for (pl, rows, sp) in [(sm120(), 1, 8), (gb10(), 1, 1), (sm120(), 4, 1)] {
+    for (pl, rows, sp) in [(rtx6000(), 1, 8), (gb10(), 1, 1), (rtx6000(), 4, 1)] {
         let p = low(&g, rows, &packed_dev(&pl, false, MIXED));
         let tag = format!("{}/r={rows}", pl.arch);
         assert_dec_picked(&p, Some(rows == 4), &tag);
@@ -766,7 +739,7 @@ fn k3_decode_split_defaults() {
 fn k3_scale_knobs() {
     use tessera_lower::Shape;
     let g = capped(768, 4096, 512, 10);
-    let mut d = packed_dev(&sm120(), false, MIXED);
+    let mut d = packed_dev(&rtx6000(), false, MIXED);
     for (r, n, max) in [
         (R2_DEC, "group_warps", 32),
         (R2_DEC, "k2_gen_min_blocks", 3),
@@ -831,7 +804,7 @@ fn k3_scale_knobs() {
 #[test]
 fn k3_exact_matmul_declines() {
     use tessera_graph::{Composite, NodeId, Region};
-    let dev = packed_dev(&sm120(), false, PACKED);
+    let dev = packed_dev(&rtx6000(), false, PACKED);
     let (mut g, mut rec) = (capped(256, 256, 4, 2), dev.recipe());
     let sc = tessera_lower::Scoped {
         at: "layer.0".into(),
@@ -863,7 +836,7 @@ fn k3_exact_matmul_declines() {
 
 #[test]
 fn cuda_k3_packed_exact() {
-    let Some((settings, plat)) = cuda_runner() else {
+    let Some((settings, plat)) = cuda_runner(false) else {
         return;
     };
     let (e, h, f, mut rng) = (4, 256, 384, Noise(179));
