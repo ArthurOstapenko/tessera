@@ -237,3 +237,142 @@ fn simulate(depth: usize, work: &[(bool, bool)]) {
     }
     assert!(w.iter().chain(&x).chain(&s).all(|slot| slot.readers == 0));
 }
+
+fn flatr_multi_graph(k: u64, ns: &[(&str, u64)]) -> Graph {
+    use tessera_graph::{Node, NodeId, Numerics, Op, Row, Stage};
+    let mut g = multi_graph(k, ns, DType::Bf16, false);
+    let x_idx = g
+        .nodes
+        .iter()
+        .position(|n| matches!(n.op, Op::Input { .. }))
+        .unwrap();
+    let x_ty = g.nodes[x_idx].ty.clone();
+    let num = Some(Numerics {
+        wire: Some(DType::Bf16),
+        ..Numerics::default()
+    });
+    let mk = |s, a, ty, numerics| Node {
+        op: Op::Row(Row(vec![s])),
+        args: vec![NodeId(a)],
+        ty,
+        numerics,
+    };
+    let (xi, own, all) = (x_idx as u32, (x_idx + 1) as u32, (x_idx + 2) as u32);
+    let mut nodes: Vec<Node> = g.nodes[..=x_idx].to_vec();
+    nodes.push(mk(Stage::OwnRows, xi, x_ty.clone(), None));
+    nodes.push(mk(Stage::GatherRows, own, x_ty, num));
+    for mut n in g.nodes.into_iter().skip(x_idx + 1) {
+        for a in &mut n.args {
+            a.0 = if a.0 == xi {
+                all
+            } else if a.0 > xi {
+                a.0 + 2
+            } else {
+                a.0
+            };
+        }
+        nodes.push(n);
+    }
+    for o in &mut g.entries[0].outputs {
+        if o.node.0 > xi {
+            o.node = NodeId(o.node.0 + 2);
+        }
+        let ty = nodes[o.node.0 as usize].ty.clone();
+        let next = NodeId(nodes.len() as u32);
+        nodes.push(mk(Stage::Scale(0.75), o.node.0, ty, None));
+        o.node = next;
+    }
+    g.nodes = nodes;
+    g
+}
+
+#[test]
+fn ws128_flatr_parity() {
+    use tessera_lower::{Cluster, ZoneKind};
+    let mxp = named("mxfp8p").expect("mxfp8p form");
+    let mk_dev = |base: Device, specs: &[(&str, u64)], kvs: &[&str]| {
+        let mut c = Cluster::mesh(2, ZoneKind::Gpu);
+        c.links
+            .iter_mut()
+            .for_each(|l| (l.latency, l.rate) = (5e-6, 2.4e10));
+        let pins = specs.iter().fold(
+            Pins::all(BF16_FORM)
+                .activations(BF16_FORM)
+                .outputs(BF16_FORM),
+            |p, &(nm, _)| p.pin(nm, mxp),
+        );
+        let mut d = base
+            .zoned(c)
+            .pinned(pins)
+            .with_compute(Compute::Bf16)
+            .ranked(vec![0, 1]);
+        d = with_knobs(d, "cuda_mm_mxfp8_prefill", kvs);
+        d
+    };
+    let s2 = [("w0", 256u64), ("w1", 144)];
+    let s3 = [("w0", 256u64), ("w1", 128), ("w2", 144)];
+    for (specs, want) in [
+        (&s2[..], "cuda_mxfp8p_ws128_m2_flatr"),
+        (&s3[..], "cuda_mxfp8p_ws128_m3_flatr"),
+    ] {
+        let g = flatr_multi_graph(512, specs);
+        let d = mk_dev(
+            Device::default().on(cuda_gb10("sm_121")),
+            specs,
+            &["flat_prep=2", "ws_w_stages=3", "ws_band=2"],
+        );
+        let p = low(&g, 514, &d.as_rank(0));
+        let st = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.source().entry() == want)
+            .unwrap_or_else(|| panic!("missing {want}: {:?}", names(&p)));
+        let prefix = step_text(st).split_once("using ").unwrap().0;
+        assert!(!prefix.contains("WS128_W_STAGES"));
+        assert!(prefix.contains("#define WS128_BAND 2"));
+        assert_eq!(st.kernel.needs().dynamic_shared, 83_584);
+    }
+    let Some(s) = cuda_settings().filter(|s| Device::guess(s).platform.mxfp8_tile().is_some())
+    else {
+        return;
+    };
+    for (specs, m, k, band, want) in [
+        (
+            &s2[..],
+            514usize,
+            512usize,
+            2usize,
+            "cuda_mxfp8p_ws128_m2_flatr",
+        ),
+        (&s3[..], 514, 1024, 2, "cuda_mxfp8p_ws128_m3_flatr"),
+    ] {
+        let g = flatr_multi_graph(k as u64, specs);
+        let bk = format!("ws_band={band}");
+        let ws_d = mk_dev(Device::guess(&s), specs, &["flat_prep=2", &bk]);
+        let off_d = mk_dev(Device::guess(&s), specs, &["flat_prep=2", "tma_ws=0"]);
+        let plans = |d: &Device| -> Vec<Plan> {
+            (0..2u32)
+                .map(|rk| low(&g, m as u64, &d.clone().as_rank(rk)))
+                .collect()
+        };
+        let (pw, pb) = (plans(&ws_d), plans(&off_d));
+        assert!(has_entry(&pw[0], want));
+        let mut rng = Noise(0x2CF1_0001 ^ (m as u64) ^ (k as u64 * 17));
+        let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.4).collect();
+        let x_in = act_in(vec![m, k], &BF16_FORM.roundtrip(&x_raw), true);
+        let ws: Vec<_> = specs
+            .iter()
+            .map(|&(_, n)| rand_tensor(&mut rng, vec![n as usize, k], 0.25, mxp))
+            .collect();
+        let run_lb = |ps: Vec<Plan>| {
+            let mut lb = tessera_run::Loopback::open(&ps, &s).unwrap();
+            for (i, w) in ws.iter().enumerate() {
+                lb.load(i as u32, w.view()).unwrap();
+            }
+            lb.run(&[x_in.view()]).unwrap()
+        };
+        for (i, (a, b)) in run_lb(pw).iter().zip(&run_lb(pb)).enumerate() {
+            assert_eq!(a.bytes(), b.bytes(), "{want} out={i}");
+        }
+    }
+}

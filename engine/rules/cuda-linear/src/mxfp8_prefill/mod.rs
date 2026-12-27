@@ -4,13 +4,13 @@ mod multi;
 mod prep;
 mod ws128;
 
+#[cfg(test)]
+pub(crate) use multi::check_multi_bounds;
 pub use multi::flat_gather_drafts;
 pub use prep::fused_prep_mm;
 #[cfg(test)]
 pub(crate) use ws128::WS128_SRC;
-
-#[cfg(test)]
-pub(crate) use multi::check_multi_bounds;
+pub use ws128::{StackedWs, ws128_stacked_drafts};
 
 use tessera_cuda_kernels::hc_norm_fold;
 use tessera_device::epilogue::{
@@ -296,6 +296,7 @@ tessera_kernel_registry::knob_table! {
     ws_swiz = 0, knob 0..=16;
     ws_band = 0, knob 0..=1024;
     ws_band = 128, chip "sm_120";
+    ws_stk_x = 0, knob 0..=1;
 }
 
 #[derive(Clone, Copy)]
@@ -344,6 +345,7 @@ pub struct PrefillKnobs {
     pub ws_w_stages: usize,
     pub ws_swiz: usize,
     pub ws_band: usize,
+    pub ws_stk_x: u8,
 }
 
 pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
@@ -364,6 +366,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
         ws_w_stages: tune.ws_w_stages(),
         ws_swiz: tune.ws_swiz(),
         ws_band: tune.ws_band(),
+        ws_stk_x: tune.ws_stk_x() as u8,
     }
 }
 

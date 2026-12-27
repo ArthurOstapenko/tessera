@@ -383,13 +383,19 @@ fn ws128_layout_rejects_unknown() {
     assert!(!mx4_tma_layout("ds41_mx4_guq_bn96p"));
     assert_eq!(ws128_layout("cuda_mxfp8p_128_plain").unwrap(), None);
     for (name, want) in [
-        ("cuda_mxfp8p_ws128_plain", (1, 5, 4)),
-        ("cuda_mxfp8p_ws128_epi", (1, 7, 6)),
-        ("cuda_mxfp8p_ws128_sk", (1, 5, 4)),
-        ("cuda_mxfp8p_ws128_m2", (2, 8, 6)),
-        ("cuda_mxfp8p_ws128_m3", (3, 11, 8)),
-        ("cuda_mxfp8p_ws128_m2_sk", (2, 7, 5)),
-        ("cuda_mxfp8p_ws128_m3_sk", (3, 9, 6)),
+        ("cuda_mxfp8p_ws128_plain", (1, 5, 4, 0)),
+        ("cuda_mxfp8p_ws128_epi", (1, 7, 6, 0)),
+        ("cuda_mxfp8p_ws128_sk", (1, 5, 4, 0)),
+        ("cuda_mxfp8p_ws128_m2", (2, 8, 6, 0)),
+        ("cuda_mxfp8p_ws128_m3", (3, 11, 8, 0)),
+        ("cuda_mxfp8p_ws128_m2_sk", (2, 7, 5, 0)),
+        ("cuda_mxfp8p_ws128_m3_sk", (3, 9, 6, 0)),
+        ("cuda_mxfp8p_ws128_m2_flat", (2, 8, 6, 1)),
+        ("cuda_mxfp8p_ws128_m3_flat", (3, 11, 8, 1)),
+        ("cuda_mxfp8p_ws128_m2_flatr", (2, 8, 6, 2)),
+        ("cuda_mxfp8p_ws128_m3_flatr", (3, 11, 8, 2)),
+        ("cuda_mxfp8p_ws128_stk", (1, 6, 5, 3)),
+        ("cuda_mxfp8p_ws128_stk_prep", (1, 6, 5, 3)),
     ] {
         assert_eq!(ws128_layout(name).unwrap(), Some(want));
     }

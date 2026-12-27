@@ -731,6 +731,7 @@ fn dmix_res2_parity() {
 }
 
 #[test]
+#[rustfmt::skip]
 fn flat_gather_parity() {
     use tessera_lower::{Cluster, ZoneKind, kernels::GatherRows};
     let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
@@ -760,50 +761,24 @@ fn flat_gather_parity() {
     };
     let (row_words, fg) = (k / 4 + k / 128, mx4::flat_gather_graph(k, ns, false));
     let cnt = |p: &Plan, e| mx4::count_entry(p, e);
-    for (p, w_mm, w_gu) in [
-        (&pins_m, "cuda_mxfp8_128_m2_flat", "ds41_mx4_guq_bn96s3"),
-        (&pins_p, "cuda_mxfp8p_128_m2_flat", "ds41_mx4_guq_bn96p"),
+    for (p, w_mm2, w_mm1, w_gu) in [
+        (&pins_m, "cuda_mxfp8_128_m2_flat", "cuda_mxfp8_128_m2_flat", "ds41_mx4_guq_bn96s3"),
+        (&pins_p, "cuda_mxfp8p_ws128_m2_flatr", "cuda_mxfp8p_ws128_m2_flat", "ds41_mx4_guq_bn96p"),
     ] {
-        let base2 = mk_dev(sm121_dev(mx4, BF16_FORM), p, 2);
-        let base1 = mk_dev(sm121_dev(mx4, BF16_FORM), p, 1);
+        let (base2, base1) = (mk_dev(sm121_dev(mx4, BF16_FORM), p, 2), mk_dev(sm121_dev(mx4, BF16_FORM), p, 1));
         for rk in 0..ranks as u32 {
             let p2 = lower(&fg, 0, &[(Rows, rows as u64)], &base2.clone().as_rank(rk)).unwrap();
-            let es = [
-                "cuda_mxfp8_flat_row_prep",
-                "cuda_mxfp8_flat_prep",
-                "ds41_mx4_quant_bf16",
-                w_mm,
-                w_gu,
-            ];
+            let es = ["cuda_mxfp8_flat_row_prep", "cuda_mxfp8_flat_prep", "ds41_mx4_quant_bf16", w_mm2, w_gu];
             assert_eq!(es.map(|e| cnt(&p2, e)), [1, 0, 0, 1, 1]);
-            let grs: Vec<_> = p2
-                .steps
-                .iter()
-                .filter(|s| s.kernel.name() == GatherRows::NAME)
-                .collect();
-            let flat: Vec<_> = grs
-                .iter()
-                .filter(|s| s.write.len == rows * row_words)
-                .collect();
+            let grs: Vec<_> = p2.steps.iter().filter(|s| s.kernel.name() == GatherRows::NAME).collect();
+            let flat: Vec<_> = grs.iter().filter(|s| s.write.len == rows * row_words).collect();
             assert_eq!((grs.len(), flat.len()), (2, 1));
-            assert_eq!(
-                flat[0].kernel.sizes(),
-                vec![(rk as usize) * (rows / ranks) * row_words]
-            );
+            assert_eq!(flat[0].kernel.sizes(), vec![(rk as usize) * (rows / ranks) * row_words]);
             assert_eq!(flat[0].kernel.work(0), (rows * row_words) as f64);
             assert_eq!(flat[0].kernel.crossing().unwrap().len, rows * row_words);
         }
         let p1 = lower(&fg, 0, &[(Rows, rows as u64)], &base1.as_rank(0)).unwrap();
-        assert_eq!(
-            [
-                "cuda_mxfp8_flat_row_prep",
-                "cuda_mxfp8_flat_prep",
-                w_mm,
-                w_gu
-            ]
-            .map(|e| cnt(&p1, e)),
-            [0, 1, 1, 1]
-        );
+        assert_eq!(["cuda_mxfp8_flat_row_prep", "cuda_mxfp8_flat_prep", w_mm1, w_gu].map(|e| cnt(&p1, e)), [0, 1, 1, 1]);
     }
     let d_ex = mk_dev(
         sm121_dev(mx4, BF16_FORM),

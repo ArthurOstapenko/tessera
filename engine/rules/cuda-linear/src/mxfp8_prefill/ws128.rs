@@ -1,21 +1,24 @@
 //! Warp-specialized 2D TMA MXFP8 prefill kernel and helpers (128x128x128).
 
 use super::{
-    CudaMxfp8Mm, PrefillSite, check_bounds, mm_prefill_launches, pre_len, prefill_base_load,
-    y_bytes,
+    CudaMxfp8Mm, PrefillSite, check_bounds, flat_row_words, make_prep_draft, mm_prefill_launches,
+    pre_len, prefill_base_load, prefill_knobs, y_bytes,
 };
 use tessera_device::epilogue::{self, has_other};
-use tessera_device::{Backend, io_defs, needs};
+use tessera_device::{Backend, form_bf16, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::Epi;
 use tessera_linear::io::{epi_accepts, push_epi_reads, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Draft, Kernel, KernelRef, Load, Needs, Read, RowPlan, Shape, Source, load_key,
+    Arg, Draft, Kernel, KernelRef, Launch, Load, Needs, Read, RowPlan, Shape, Source, Step, T,
+    Tree, load_key,
 };
 
 /// Dynamic shared memory bytes for `WsSmem` (2-stage BK=128 plus epilogue).
 pub(crate) const SMEM_WS128: usize = 80_000;
+/// Dynamic shared memory bytes for `WsSmem2D`.
+pub(crate) const SMEM_WS128_X2D: usize = 83_584;
 pub(crate) const THREADS_WS128: usize = 288;
 pub(crate) const WS128_SRC: &str = include_str!("ws128.cu");
 
@@ -37,7 +40,7 @@ pub(crate) fn can_ws128(
     flat: u8,
     min_rows: usize,
 ) -> bool {
-    planar && !inline_x && flat == 0 && k.is_multiple_of(512) && m >= min_rows
+    planar && !inline_x && flat <= 2 && k.is_multiple_of(512) && m >= min_rows
 }
 
 /// Persistent CTA grid covering `tiles` across `units` SMs.
@@ -77,12 +80,16 @@ pub(crate) fn single_entry(ks: usize, plain: bool) -> &'static str {
     }
 }
 
-pub(crate) fn multi_entry(count: u8, ks: usize) -> &'static str {
-    match (ks > 1, count) {
-        (true, 2) => "cuda_mxfp8p_ws128_m2_sk",
-        (true, 3) => "cuda_mxfp8p_ws128_m3_sk",
-        (false, 2) => "cuda_mxfp8p_ws128_m2",
-        (false, 3) => "cuda_mxfp8p_ws128_m3",
+pub(crate) fn multi_entry(count: u8, ks: usize, flat: u8) -> &'static str {
+    match (ks > 1, flat, count) {
+        (true, _, 2) => "cuda_mxfp8p_ws128_m2_sk",
+        (true, _, 3) => "cuda_mxfp8p_ws128_m3_sk",
+        (false, 1, 2) => "cuda_mxfp8p_ws128_m2_flat",
+        (false, 1, 3) => "cuda_mxfp8p_ws128_m3_flat",
+        (false, 2, 2) => "cuda_mxfp8p_ws128_m2_flatr",
+        (false, 2, 3) => "cuda_mxfp8p_ws128_m3_flatr",
+        (false, _, 2) => "cuda_mxfp8p_ws128_m2",
+        (false, _, 3) => "cuda_mxfp8p_ws128_m3",
         _ => unreachable!("multi ws128 supports 2 or 3 outputs"),
     }
 }
@@ -288,4 +295,249 @@ pub(super) fn mm_draft(
         return Draft::new(k, reads, len);
     }
     Draft::new(super::mm_kernel(s, big, ks, epi), reads, len)
+}
+
+/// Descriptor for a stacked planar MXFP8 WS128 launch.
+#[derive(Clone, Copy)]
+pub struct StackedWs {
+    pub x: T,
+    pub leaf: T,
+    pub batches: usize,
+    pub rows: usize,
+    pub n: usize,
+    pub k: usize,
+    pub width: usize,
+    pub block: usize,
+    pub first: usize,
+    pub x_stride: [usize; 2],
+    pub o_stride: [usize; 2],
+    pub x_bf16: bool,
+    pub y_bf16: bool,
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if self.prep { "ds41_stacked_mx8_prep" } else { "ds41_stacked_mx8" },
+    sizes = [
+        self.batches, self.rows, self.n, self.k,
+        self.x_stride[0], self.x_stride[1], self.o_stride[0], self.o_stride[1],
+    ],
+    work = self.batches * self.rows * self.n * self.k,
+    accepts = match input {
+        0 => form.name() == "f32",
+        1 => form.name() == "mxfp8p",
+        _ => false,
+    },
+    emits = if self.prep { form.name() == "f32" } else { form_bf16(form) == Some(self.y_bf16) },
+    needs = Needs {
+        mxfp8_tile: true,
+        dynamic_shared: SMEM_WS128_X2D,
+        ..needs(Backend::Cuda, 0, THREADS_WS128)
+    },
+    order = Order::PerConfig,
+    source = self.ws_source(),
+    launches = ws_stk_launches,
+    shape = self.grid(),
+    load = ws_stk_load,
+    load_key = load_key((
+        "ws128_stk",
+        [self.units, self.batches, self.rows, self.n, self.k, self.block, self.first],
+        [self.x_stride, self.o_stride],
+        [self.x_peeled, self.y_bf16, self.prep],
+        [self.ws_swiz, self.ws_band],
+    )),
+    unproven,
+)]
+struct CudaMxfp8Ws128Stacked {
+    batches: usize,
+    rows: usize,
+    n: usize,
+    k: usize,
+    block: usize,
+    first: usize,
+    x_stride: [usize; 2],
+    o_stride: [usize; 2],
+    units: usize,
+    ws_swiz: usize,
+    ws_band: usize,
+    x_peeled: bool,
+    y_bf16: bool,
+    prep: bool,
+}
+
+impl CudaMxfp8Ws128Stacked {
+    fn grid(self) -> Shape {
+        ws128_grid(
+            self.batches * (self.n / 128) * self.rows.div_ceil(128),
+            self.units,
+        )
+    }
+
+    fn ws_source(self) -> Source {
+        let entry = if self.prep {
+            "cuda_mxfp8p_ws128_stk_prep"
+        } else {
+            "cuda_mxfp8p_ws128_stk"
+        };
+        ws128_source(
+            entry,
+            !self.prep && self.y_bf16,
+            false,
+            0,
+            self.ws_swiz,
+            self.ws_band,
+        )
+    }
+}
+
+fn ws_stk_launches(k: &CudaMxfp8Ws128Stacked, step: &Step) -> Vec<Launch> {
+    let counts = [
+        k.batches,
+        k.rows,
+        k.n,
+        k.k,
+        k.block,
+        k.first,
+        usize::from(k.x_peeled),
+        k.o_stride[0],
+        k.o_stride[1],
+    ];
+    let mut args = vec![step.read(0), step.read(1), step.out()];
+    args.extend(counts.into_iter().map(Arg::count));
+    vec![Launch {
+        args,
+        shape: k.grid(),
+    }]
+}
+
+fn ws_stk_load(k: &CudaMxfp8Ws128Stacked, _: usize) -> Option<Load> {
+    let m_tiles = k.rows.div_ceil(128);
+    let groups = k.batches * (k.n / 128) * m_tiles;
+    let elem = |bf| if bf { 2 } else { 4 };
+    let w_bytes = (k.batches * k.n * (k.k / 32) * 33) as f64;
+    let x_bytes = (4 * flat_row_words(k.rows, k.batches * k.k)) as f64;
+    let out_bytes = if k.prep {
+        (4 * pre_len(k.rows, k.batches * k.n)) as f64
+    } else {
+        (elem(k.y_bf16) * k.batches * k.rows * k.n) as f64
+    };
+    let mut reads = vec![w_bytes, x_bytes];
+    if m_tiles > 1 {
+        let width = group_width(k.ws_swiz);
+        let w_grp = (k.batches * k.n.min(width) * (k.k / 32) * 33) as f64;
+        reads.resize(reads.len() + k.n.div_ceil(width) * (m_tiles / 2), w_grp);
+    }
+    let stats = (
+        (k.k / 128) as f64,
+        out_bytes,
+        112.0,
+        10_240.0 / (THREADS_WS128 as f64 * 16.0),
+    );
+    let mut load = prefill_base_load(groups, THREADS_WS128, reads, stats);
+    load.group_bytes = SMEM_WS128_X2D as f64;
+    load.trip.fp8_flops = (2 * 128 * 128 * 128 / THREADS_WS128) as f64;
+    Some(load)
+}
+
+fn check_stk_bounds(s: &StackedWs, prep: bool) -> Option<bool> {
+    if s.batches == 0
+        || s.rows == 0
+        || s.block == 0
+        || s.n < 128
+        || !s.n.is_multiple_of(128)
+        || !s.k.is_multiple_of(512)
+        || s.k != s.width
+        || s.first.checked_add(s.n)? > s.block
+    {
+        return None;
+    }
+    let peeled = s.x_stride == [s.k, s.batches.checked_mul(s.k)?];
+    let unpeeled = s.x_stride == [s.rows.checked_mul(s.k)?, s.k];
+    if !peeled && !unpeeled {
+        return None;
+    }
+    if prep && s.o_stride != [s.n, s.batches.checked_mul(s.n)?] {
+        return None;
+    }
+    for v in [
+        s.batches,
+        s.rows,
+        s.n,
+        s.k,
+        s.block,
+        s.first,
+        s.x_stride[0],
+        s.x_stride[1],
+        s.o_stride[0],
+        s.o_stride[1],
+        s.batches.checked_mul(s.block)?,
+        s.batches.checked_mul(s.k)?,
+        s.batches.checked_mul(s.rows)?,
+        s.batches.checked_mul(s.n)?,
+        s.batches
+            .checked_mul(s.n / 128)?
+            .checked_mul(s.rows.div_ceil(128))?,
+    ] {
+        u32::try_from(v).ok()?;
+    }
+    Some(peeled)
+}
+
+/// Builds WS128 stacked MXFP8 drafts for planar prefill.
+pub fn ws128_stacked_drafts(
+    tree: &Tree,
+    s: &StackedWs,
+    prep: bool,
+    da: &mut Option<Draft>,
+) -> Option<Vec<Draft>> {
+    let kp = prefill_knobs(tree, s.rows);
+    if !kp.tma_ws || s.rows < kp.ws_min_rows {
+        return None;
+    }
+    let x_peeled = check_stk_bounds(s, prep)?;
+    let out_len = if prep {
+        pre_len(s.rows, s.batches.checked_mul(s.n)?)
+    } else {
+        s.batches.checked_mul(s.rows)?.checked_mul(s.n)?
+    };
+    let kern = CudaMxfp8Ws128Stacked {
+        batches: s.batches,
+        rows: s.rows,
+        n: s.n,
+        k: s.k,
+        block: s.block,
+        first: s.first,
+        x_stride: s.x_stride,
+        o_stride: s.o_stride,
+        units: tree.units,
+        ws_swiz: kp.ws_swiz,
+        ws_band: kp.ws_band,
+        x_peeled,
+        y_bf16: !prep && s.y_bf16,
+        prep,
+    };
+    if da.is_some() {
+        if !x_peeled {
+            return None;
+        }
+        let da_d = da.take()?;
+        return Some(vec![
+            da_d,
+            Draft::new(kern, [Read::Draft(0), Read::Node(s.leaf)], out_len),
+        ]);
+    }
+    if kp.ws_stk_x == 0 {
+        return None;
+    }
+    let (pm, pk) = if x_peeled {
+        (s.rows, s.batches.checked_mul(s.k)?)
+    } else {
+        (s.batches.checked_mul(s.rows)?, s.k)
+    };
+    check_bounds(pm, 16, pk, 1)?;
+    let prep = make_prep_draft(s.x, pm, pk, s.x_bf16, kp.evict, kp.prep_blk, 2);
+    Some(vec![
+        prep,
+        Draft::new(kern, [Read::Draft(0), Read::Node(s.leaf)], out_len),
+    ])
 }

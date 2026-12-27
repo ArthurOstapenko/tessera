@@ -384,8 +384,7 @@ fn ds41_stacked_mx8_lowering() {
             (&bf16, 24, "tc32"), (&bf16, 64, "tc64"), (&bf16, 128, "tc128"), (&bf16, 2048, "tc128"), (&exact, 64, "r8"),
         ] {
             let p = lo(&g, rows, d);
-            assert_eq!((p.steps.len(), p.steps[0].rule, p.steps[0].kernel.source().entry()),
-                       (1, "cuda_stacked_mx8", format!("{pref}{suf}").as_str()));
+            assert_eq!((p.steps.len(), p.steps[0].rule, p.steps[0].kernel.source().entry()), (1, "cuda_stacked_mx8", format!("{pref}{suf}").as_str()));
         }
         let gp = stacked_wo_graph(8, 1024, 4096, DType::Bf16, Some((5120, false)));
         for arch in ["sm_121", "sm_120"] {
@@ -394,6 +393,11 @@ fn ds41_stacked_mx8_lowering() {
                 let p = lo(&gp, rows, &dev);
                 assert_eq!((p.steps[0].rule, p.steps[0].kernel.source().entry()), ("cuda_stacked_mx8_prep", format!("{pref}tc128_prep").as_str()));
                 assert!(p.steps.iter().all(|s| s.kernel.name() != "cuda_mm_mxfp8_prep"));
+            }
+            if fname == "mxfp8p" {
+                let mut w = dev.clone(); w.knobs.parse("cuda_mm_mxfp8_prefill:ws_stk_x=1").unwrap();
+                let es = |p: &Plan| [p.steps[0].kernel.source().entry().to_string(), p.steps[1].kernel.source().entry().to_string()];
+                assert_eq!((es(&lo(&g, 256, &w)), es(&lo(&gp, 256, &w))), (["cuda_mxfp8_flat_row_prep".into(), "cuda_mxfp8p_ws128_stk".into()], ["cuda_mxfp8_flat_row_prep".into(), "cuda_mxfp8p_ws128_stk_prep".into()]));
             }
         }
         let mut off = bf16.clone(); off.knobs.parse("cuda_stacked_mx8:prep=0").unwrap();
@@ -440,7 +444,9 @@ fn ds41_stacked_mx8_parity() {
             kvs.iter().for_each(|kv| dev.knobs.parse(kv).unwrap());
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
             assert!(plan.steps.iter().any(|s| s.rule == nb.map_or("cuda_stacked_mx8", |_| "cuda_stacked_mx8_prep")));
-            if nb.is_some() {
+            if kvs.iter().any(|kv| kv.contains("ws_stk_x=1")) {
+                assert!(plan.steps.iter().any(|s| s.kernel.source().entry() == nb.map_or("cuda_mxfp8p_ws128_stk", |_| "cuda_mxfp8p_ws128_stk_prep")));
+            } else if nb.is_some() {
                 let want_e = if form.name() == "mxfp8p" { "ds41_stacked_mx8p_tc128_prep" } else { "ds41_stacked_mx8_tc128_prep" };
                 assert!(plan.steps.iter().any(|s| s.rule == "cuda_stacked_mx8_prep" && s.kernel.source().entry() == want_e));
                 if !kvs.is_empty() { assert!(plan.steps.iter().any(|s| s.kernel.source().entry().contains("256x128"))); }
@@ -454,40 +460,25 @@ fn ds41_stacked_mx8_parity() {
             let want = run(&g, &ws, 0, std::slice::from_ref(&x_t)).unwrap();
             let (nst, mut exe) = (plan.steps.len(), launch(plan));
             exe.load_weight(0, &w).unwrap();
-            if let Some((_, w1)) = &wb {
-                (0..nst).for_each(|i| assert_eq!(exe.step_attrs(i).expect("attrs").local_bytes, 0, "spill {i}"));
-                exe.load_weight(1, w1).unwrap();
-            }
-            let tc = comp == bf && rows >= 5 && plat.mxfp8_tile().is_some();
-            let tol = nb.map_or(if tc { 0.999 } else { 0.9999 }, |_| 0.998);
-            for _ in 0..reps {
-                let cos = cosine_f32(exe.run(&[x_t.view()]).unwrap().remove(0).floats().unwrap(), want[0].floats().unwrap());
-                assert!(cos > tol, "{} r={rows} k={k} nb={nb:?}: {cos}", form.name());
-            }
+            if let Some((_, w1)) = &wb { (0..nst).for_each(|i| assert_eq!(exe.step_attrs(i).expect("attrs").local_bytes, 0, "spill {i}")); exe.load_weight(1, w1).unwrap(); }
+            let tol = nb.map_or(if comp == bf && rows >= 5 && plat.mxfp8_tile().is_some() { 0.999 } else { 0.9999 }, |_| 0.998);
+            for _ in 0..reps { let cos = cosine_f32(exe.run(&[x_t.view()]).unwrap().remove(0).floats().unwrap(), want[0].floats().unwrap()); assert!(cos > tol, "{} r={rows} k={k} nb={nb:?}: {cos}", form.name()); }
         };
-        let b256 = ["cuda_mm_mxfp8_prefill:min_rows_256=256", "cuda_mm_mxfp8_prefill:min_groups_256=1",
-                    "cuda_mm_mxfp8_prefill:min_rows_128=512", "cuda_mm_mxfp8_prefill:planar_min_rows=512"];
+        let b256 = ["cuda_mm_mxfp8_prefill:min_rows_256=256", "cuda_mm_mxfp8_prefill:min_groups_256=1", "cuda_mm_mxfp8_prefill:min_rows_128=512", "cuda_mm_mxfp8_prefill:planar_min_rows=512"];
         let base_cases = [
-            (1u64, 512u64, true, bf), (1, 96, false, Compute::Exact), (1, 256, false, Compute::Exact),
-            (4, 512, true, bf), (7, 1024, true, bf), (12, 1024, true, bf), (29, 256, false, bf),
-            (24, 2048, true, bf), (48, 2048, true, bf), (64, 2048, true, bf), (64, 512, true, bf),
-            (64, 512, false, bf), (75, 256, true, bf), (140, 512, true, bf), (140, 256, false, bf), (140, 768, true, bf),
+            (1u64, 512u64, true, bf), (1, 96, false, Compute::Exact), (1, 256, false, Compute::Exact), (4, 512, true, bf), (7, 1024, true, bf), (12, 1024, true, bf), (29, 256, false, bf), (24, 2048, true, bf),
+            (48, 2048, true, bf), (64, 2048, true, bf), (64, 512, true, bf), (64, 512, false, bf), (75, 256, true, bf), (140, 512, true, bf), (140, 256, false, bf), (140, 768, true, bf),
         ];
         let prep_cases = [(128, true, &[][..]), (195, true, &[]), (195, false, &[]), (256, true, &b256[..])];
         let sk_cases = [(6, 4096, "4", 2), (6, 4096, "8", 2), (12, 4096, "4", 1), (12, 4096, "8", 1), (6, 1536, "2", 1), (6, 1024, "4", 1)];
         for fname in ["mxfp8", "mxfp8p"] {
             let form = named(fname).unwrap();
-            for (rows, k, bf16, comp) in base_cases {
-                if (k as usize).is_multiple_of(form.align()) { check(form, [8, 128, rows, k], bf16, comp, &[], 1, None); }
-            }
+            for (rows, k, bf16, comp) in base_cases { if (k as usize).is_multiple_of(form.align()) { check(form, [8, 128, rows, k], bf16, comp, &[], 1, None); } }
             if plat.mxfp8_tile().is_none() { continue; }
             for (r, is_bf, kvs) in prep_cases { check(form, [2, 128, r, 256], is_bf, bf, kvs, 1, Some(256)); }
-            for (rows, k, ks, reps) in sk_cases {
-                check(form, [2, 64, rows, k], true, bf, &[&format!("cuda_stacked_mx8:tc16_splits={ks}")], reps, None);
-            }
-            for rows in [24u64, 48] {
-                for kvs in [&[][..], &["cuda_stacked_mx8:tc16_splits=1"][..]] { check(form, [2, 64, rows, 4096], true, bf, kvs, 2, None); }
-            }
+            if fname == "mxfp8p" { let wk = ["cuda_mm_mxfp8_prefill:ws_stk_x=1", "cuda_mm_mxfp8_prefill:ws_band=2"]; for nb in [None, Some(256u64)] { check(form, [2, 128, 257, 512], true, bf, &wk, 1, nb); } }
+            for (rows, k, ks, reps) in sk_cases { check(form, [2, 64, rows, k], true, bf, &[&format!("cuda_stacked_mx8:tc16_splits={ks}")], reps, None); }
+            for rows in [24u64, 48] { for kvs in [&[][..], &["cuda_stacked_mx8:tc16_splits=1"][..]] { check(form, [2, 64, rows, 4096], true, bf, kvs, 2, None); } }
         }
     });
 }
@@ -658,26 +649,21 @@ fn da_stacked_xmx8_parity() {
         let pins = mk_p(fname);
         for (hg, da_e) in [(1u32, "tessera_ds41_da_mx8n64_mx8"), (2, "tessera_ds41_da_mx8n64_w16_mx8")] {
             for arch in ["sm_121", "sm_120"] {
-                let mut d = Device::default().on(Platform::preset("cuda", arch).unwrap())
-                    .pinned(pins.clone()).with_compute(Compute::Bf16);
+                let mut d = Device::default().on(Platform::preset("cuda", arch).unwrap()).pinned(pins.clone()).with_compute(Compute::Bf16);
                 set_k(&mut d, da, &["splits=1", &format!("hg64={hg}"), "fuse_rope=1"]);
                 let (p2, p3, pp) = (lo(&g2, 195, &d), lo(&g3, 195, &d), lo(&g_plain, 195, &d));
-                assert!(has(&p2, da_e) && has(&p2, &format!("{pref}tc128_xmx8")));
-                assert!(has(&p3, da_e) && has(&p3, &format!("{pref}tc128_xmx8_prep")));
-                assert!(p3.steps.iter().all(|s| s.kernel.name() != "cuda_mm_mxfp8_prep"));
-                assert!(has(&pp, da_e) && has(&pp, &format!("{pref}tc128_xmx8_prep")));
+                assert!(has(&p2, da_e) && has(&p2, &format!("{pref}tc128_xmx8")) && has(&p3, da_e) && has(&p3, &format!("{pref}tc128_xmx8_prep")));
+                assert!(p3.steps.iter().all(|s| s.kernel.name() != "cuda_mm_mxfp8_prep") && has(&pp, da_e) && has(&pp, &format!("{pref}tc128_xmx8_prep")));
                 let e256 = if fname == "mxfp8p" { "ds41_stacked_mx8p_tc256_xmx8_prep" } else { "ds41_stacked_mx8_tc128_xmx8_prep" };
                 let mut d130 = d.clone(); set_k(&mut d130, "cuda_mm_mxfp8_prefill", &["inline_max_n=0"]);
                 assert!(has(&lo(&g256, 195, &d), e256) && has(&lo(&g256, 130, &d130), e256));
+                if fname == "mxfp8p" { assert!(has(&lo(&g2, 256, &d), "cuda_mxfp8p_ws128_stk") && has(&lo(&g256, 256, &d), "cuda_mxfp8p_ws128_stk_prep")); }
                 if arch == "sm_121" {
                     let (mut no_x, mut no_p, mut no_r) = (d.clone(), d.clone(), d.clone());
                     set_k(&mut no_x, sm, &["x_mx8=0"]); set_k(&mut no_p, sm, &["prep=0"]); set_k(&mut no_r, da, &["fuse_rope=0"]);
-                    let px = lo(&g3, 195, &no_x);
-                    assert!(!has(&px, da_e) && has(&px, &format!("{pref}tc128_prep")));
-                    let np = lo(&g3, 195, &no_p);
-                    assert!(has(&np, da_e) && has(&np, &format!("{pref}tc128_xmx8")));
-                    assert!(!has(&lo(&g3, 195, &no_r), da_e));
-                    assert!(!has(&lo(&g_leak, 195, &d), da_e) && !has(&lo(&g3, 64, &d), da_e));
+                    let (px, np) = (lo(&g3, 195, &no_x), lo(&g3, 195, &no_p));
+                    assert!(!has(&px, da_e) && has(&px, &format!("{pref}tc128_prep")) && has(&np, da_e) && has(&np, &format!("{pref}tc128_xmx8")));
+                    assert!(!has(&lo(&g3, 195, &no_r), da_e) && !has(&lo(&g_leak, 195, &d), da_e) && !has(&lo(&g3, 64, &d), da_e));
                 }
             }
         }
@@ -686,21 +672,25 @@ fn da_stacked_xmx8_parity() {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 92 * 1024 { return; }
         let mut rng = Noise(0xF750_1214);
         let (norm, sinks) = (fill_bf16(vec![512], &mut rng, 0.5), fill_bf16(vec![64], &mut rng, 0.25));
-        let ins195 = pipe_step_rope([64, 512, 32, 128], (&norm, &sinks), (vec![0; 195], (0..195).collect()), &mut rng);
-        let ins130 = pipe_step_rope([64, 512, 32, 128], (&norm, &sinks), (vec![0; 130], (0..130).collect()), &mut rng);
-        let (vs195, vs130): (Vec<_>, Vec<_>) = (ins195.iter().map(Tensor::view).collect(), ins130.iter().map(Tensor::view).collect());
+        let mk_in = |r: usize, rng: &mut Noise| pipe_step_rope([64, 512, 32, 128], (&norm, &sinks), (vec![0; r], (0..r as u32).collect()), rng);
+        let (ins195, ins130, ins256) = (mk_in(195, &mut rng), mk_in(130, &mut rng), mk_in(256, &mut rng));
+        let (vs195, vs130, vs256): (Vec<_>, Vec<_>, Vec<_>) = (ins195.iter().map(Tensor::view).collect(), ins130.iter().map(Tensor::view).collect(), ins256.iter().map(Tensor::view).collect());
         for fname in ["mxfp8p", "mxfp8"] {
             let (wf, pins) = (named(fname).unwrap(), mk_p(fname));
             let ((_, wa), (_, wb)) = (pack_wt(wf, vec![1024, 4096], &mut rng), pack_wt(wf, vec![128, 1024], &mut rng));
             let ((_, wa2), (_, wb2)) = (pack_wt(wf, vec![2048, 4096], &mut rng), pack_wt(wf, vec![128, 2048], &mut rng));
-            for (gr, has_wb, w_a, w_b, n256, r, vs) in [(&g2, false, &wa, &wb, false, 195u64, &vs195), (&g3, true, &wa, &wb, false, 195, &vs195), (&g256, true, &wa2, &wb2, true, 130, &vs130)] {
+            let cases: Vec<_> = vec![(&g2, false, &wa, &wb, false, 195u64, &vs195), (&g3, true, &wa, &wb, false, 195, &vs195), (&g256, true, &wa2, &wb2, true, 130, &vs130)]
+                .into_iter().chain((fname == "mxfp8p").then_some([(&g2, false, &wa, &wb, false, 256, &vs256), (&g256, true, &wa2, &wb2, true, 256, &vs256)]).into_iter().flatten()).collect();
+            for (gr, has_wb, w_a, w_b, n256, r, vs) in cases {
                 let eval = |hg: u32, xm: u32, pr: u32| {
                     let mut dev = base_dev.clone().pinned(pins.clone()).with_compute(Compute::Bf16);
                     set_k(&mut dev, da, &["splits=1", &format!("hg64={hg}"), "fuse_rope=1"]);
                     set_k(&mut dev, sm, &[&format!("x_mx8={xm}"), &format!("prep={pr}")]);
                     if n256 { set_k(&mut dev, "cuda_mm_mxfp8_prefill", &["inline_max_n=0"]); }
                     let plan = lo(gr, r, &dev);
-                    if xm == 1 && pr == 1 && has_wb {
+                    if xm == 1 && r >= 256 && fname == "mxfp8p" {
+                        assert!(has(&plan, if has_wb && pr == 1 { "cuda_mxfp8p_ws128_stk_prep" } else { "cuda_mxfp8p_ws128_stk" }));
+                    } else if xm == 1 && pr == 1 && has_wb {
                         let e = if fname == "mxfp8p" && n256 { "ds41_stacked_mx8p_tc256_xmx8_prep" }
                             else if fname == "mxfp8p" { "ds41_stacked_mx8p_tc128_xmx8_prep" }
                             else { "ds41_stacked_mx8_tc128_xmx8_prep" };

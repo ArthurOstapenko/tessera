@@ -455,26 +455,39 @@ pub(super) mod tma {
         Ok(map)
     }
 
-    fn encode_mxfp8p(driver: &Driver, w_ptr: u64, n: u32, k: u32) -> Result<[TensorMap; 2], Error> {
-        let (nu, ku) = (n as u64, k as u64);
+    fn encode_pair(
+        driver: &Driver,
+        ptrs: [u64; 2],
+        dims: [u64; 2],
+        strides: [u64; 2],
+    ) -> Result<[TensorMap; 2], Error> {
         let code_map = encode_tiled(
             driver,
-            w_ptr + 128,
-            [ku, nu],
-            [ku, 0],
+            ptrs[0],
+            dims,
+            [strides[0], 0],
             [128, 128],
             [DATA_TYPE_U8, SWIZZLE_128B, L2_PROMOTE_128B],
         )?;
-        let ks = ku >> 5;
         let scale_map = encode_tiled(
             driver,
-            w_ptr + 128 + nu * ku,
-            [ks, nu],
-            [ks, 0],
+            ptrs[1],
+            [dims[0] >> 5, dims[1]],
+            [strides[1], 0],
             [16, 128],
             [DATA_TYPE_U8, SWIZZLE_NONE, L2_PROMOTE_128B],
         )?;
         Ok([code_map, scale_map])
+    }
+
+    fn encode_mxfp8p(driver: &Driver, w_ptr: u64, n: u32, k: u32) -> Result<[TensorMap; 2], Error> {
+        let (nu, ku) = (n as u64, k as u64);
+        encode_pair(
+            driver,
+            [w_ptr + 128, w_ptr + 128 + nu * ku],
+            [ku, nu],
+            [ku, ku >> 5],
+        )
     }
 
     /// Whether `name` expects MXFP4 3D TMA descriptors.
@@ -485,7 +498,7 @@ pub(super) mod tma {
     fn encode_mx4_tma(
         driver: &Driver,
         args: &KernelArgs,
-        maps: &mut [TensorMap; 6],
+        maps: &mut [TensorMap; 8],
     ) -> Result<usize, Error> {
         let (xq, wg, wu) = (arg_ptr(args, 0)?, arg_ptr(args, 2)?, arg_ptr(args, 3)?);
         let (n, k, stride) = (
@@ -539,17 +552,22 @@ pub(super) mod tma {
             .ok_or_else(|| Error::Cuda(format!("TMA launch missing u32 arg {idx}")))
     }
 
-    pub(crate) fn ws128_layout(name: &str) -> Result<Option<(usize, usize, usize)>, Error> {
+    pub(crate) fn ws128_layout(name: &str) -> Result<Option<(usize, usize, usize, u8)>, Error> {
         let Some(sfx) = name.strip_prefix("cuda_mxfp8p_ws128_") else {
             return Ok(None);
         };
         match sfx {
-            "plain" | "sk" => Ok(Some((1, 5, 4))),
-            "epi" => Ok(Some((1, 7, 6))),
-            "m2" => Ok(Some((2, 8, 6))),
-            "m3" => Ok(Some((3, 11, 8))),
-            "m2_sk" => Ok(Some((2, 7, 5))),
-            "m3_sk" => Ok(Some((3, 9, 6))),
+            "plain" | "sk" => Ok(Some((1, 5, 4, 0))),
+            "epi" => Ok(Some((1, 7, 6, 0))),
+            "m2" => Ok(Some((2, 8, 6, 0))),
+            "m3" => Ok(Some((3, 11, 8, 0))),
+            "m2_sk" => Ok(Some((2, 7, 5, 0))),
+            "m3_sk" => Ok(Some((3, 9, 6, 0))),
+            "m2_flat" => Ok(Some((2, 8, 6, 1))),
+            "m3_flat" => Ok(Some((3, 11, 8, 1))),
+            "m2_flatr" => Ok(Some((2, 8, 6, 2))),
+            "m3_flatr" => Ok(Some((3, 11, 8, 2))),
+            "stk" | "stk_prep" => Ok(Some((1, 6, 5, 3))),
             _ => Err(Error::Cuda(format!("unknown WS128 TMA kernel {name}"))),
         }
     }
@@ -559,15 +577,37 @@ pub(super) mod tma {
         driver: &Driver,
         name: &str,
         args: &KernelArgs,
-        maps: &mut [TensorMap; 6],
+        maps: &mut [TensorMap; 8],
     ) -> Result<usize, Error> {
         if mx4_tma_layout(name) {
             return encode_mx4_tma(driver, args, maps);
         }
-        let Some((count, k_idx, n_base)) = ws128_layout(name)? else {
+        let Some((count, k_idx, n_base, x_mode)) = ws128_layout(name)? else {
             return Ok(0);
         };
         let k = arg_u32(args, k_idx)?;
+        if x_mode == 3 {
+            let (batches, block) = (arg_u32(args, 3)?, arg_u32(args, 7)?);
+            let total = batches
+                .checked_mul(block)
+                .ok_or_else(|| Error::Cuda("stacked TMA row overflow".into()))?;
+            let wp = encode_mxfp8p(driver, arg_ptr(args, 1)?, total, k)?;
+            maps[0..2].copy_from_slice(&wp);
+            let (x_ptr, rows, peeled) = (
+                arg_ptr(args, 0)?,
+                arg_u32(args, 4)? as u64,
+                arg_u32(args, 9)? != 0,
+            );
+            let (cols, x_rows) = if peeled {
+                ((batches as u64) * (k as u64), rows)
+            } else {
+                (k as u64, (batches as u64) * rows)
+            };
+            let rb = cols + (cols >> 5);
+            let xp = encode_pair(driver, [x_ptr, x_ptr + cols], [cols, x_rows], [rb, rb])?;
+            maps[2..4].copy_from_slice(&xp);
+            return Ok(4);
+        }
         for i in 0..count {
             let w_ptr = arg_ptr(args, 1 + i)?;
             let n = arg_u32(args, n_base + i)?;
@@ -575,7 +615,20 @@ pub(super) mod tma {
             maps[2 * i] = pair[0];
             maps[2 * i + 1] = pair[1];
         }
-        Ok(2 * count)
+        let mut out = 2 * count;
+        if x_mode > 0 {
+            let x_ptr = arg_ptr(args, 0)?;
+            let (mu, ku) = (arg_u32(args, n_base - 1)? as u64, k as u64);
+            let xp = if x_mode == 1 {
+                encode_pair(driver, [x_ptr, x_ptr + mu * ku], [ku, mu], [ku, ku >> 5])?
+            } else {
+                let rb = ku + (ku >> 5);
+                encode_pair(driver, [x_ptr, x_ptr + ku], [ku, mu], [rb, rb])?
+            };
+            maps[out..out + 2].copy_from_slice(&xp);
+            out += 2;
+        }
+        Ok(out)
     }
 }
 

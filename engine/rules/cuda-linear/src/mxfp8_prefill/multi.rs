@@ -82,9 +82,14 @@ impl CudaMxfp8Multi {
     }
     fn multi_needs(self) -> Needs {
         if self.ws {
+            let sm = if self.flat != 0 {
+                ws128::SMEM_WS128_X2D
+            } else {
+                ws128::ws_smem(self.ws_w_stages, self.y_bf16 && self.ks == 1)
+            };
             return Needs {
                 mxfp8_tile: true,
-                dynamic_shared: ws128::ws_smem(self.ws_w_stages, self.y_bf16 && self.ks == 1),
+                dynamic_shared: sm,
                 ..needs(Backend::Cuda, 0, ws128::THREADS_WS128)
             };
         }
@@ -101,7 +106,7 @@ impl CudaMxfp8Multi {
     fn multi_source(self) -> Source {
         if self.ws {
             return ws128::ws128_source(
-                ws128::multi_entry(self.count, self.ks),
+                ws128::multi_entry(self.count, self.ks, self.flat),
                 self.y_bf16,
                 false,
                 self.ws_w_stages,
@@ -178,7 +183,11 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
             ws128::THREADS_WS128,
             128usize,
             (k.k / 128) as f64 / k.ks as f64,
-            ws128::ws_smem(k.ws_w_stages, k.y_bf16 && k.ks == 1),
+            if k.flat != 0 {
+                ws128::SMEM_WS128_X2D
+            } else {
+                ws128::ws_smem(k.ws_w_stages, k.y_bf16 && k.ks == 1)
+            },
         )
     } else {
         (
@@ -387,7 +396,7 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mm = CudaMxfp8Multi {
         count: count as u8,
         ws,
-        ws_w_stages: if ws { tune.ws_w_stages } else { 0 },
+        ws_w_stages: if ws && flat == 0 { tune.ws_w_stages } else { 0 },
         ws_swiz: if ws { tune.ws_swiz } else { 0 },
         ws_band: if ws { tune.ws_band } else { 0 },
         units: tree.units,

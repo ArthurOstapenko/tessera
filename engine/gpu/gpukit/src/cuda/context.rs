@@ -696,7 +696,7 @@ impl Api for Driver {
     ) -> Result<(), Error> {
         let pdl = PROGRAMMATIC.with(|p| p.replace(false));
         let l2 = LAUNCH_L2.with(|w| w.replace((0, 0, 0, false)));
-        let mut maps = [driver::tma::TensorMap::default(); 6];
+        let mut maps = [driver::tma::TensorMap::default(); 8];
         let n_maps = driver::tma::encode_maps(self, kernel.name(), args, &mut maps)?;
         let mut params = args.pointers();
         for map in &mut maps[..n_maps] {
