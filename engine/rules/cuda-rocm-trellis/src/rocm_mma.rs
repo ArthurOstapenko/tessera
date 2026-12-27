@@ -138,6 +138,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         tile: if m <= 16 { 16 } else { 32 },
         min_blocks: None,
         m1f_db: false,
+        k4p5_tma: 0,
         bits: d.k2,
         book: d.book,
         turned,

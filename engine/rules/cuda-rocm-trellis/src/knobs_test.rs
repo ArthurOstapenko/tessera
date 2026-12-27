@@ -496,3 +496,64 @@ fn rocm_small_m_schedule() {
     assert_entries("trellis_k4", &plan, &["rocm_dtr_k4_t1s"]);
     assert!(!has_def(&plan, "rocm_dtr_k4_t1s", sx));
 }
+
+#[test]
+fn k4p5_tma_knobs() {
+    use tessera_lower::Compute;
+    use tessera_rule_cases::testing::trellis::{assert_entries, gb10, has_def, low, pinned};
+    use tessera_testkit::graphs::{TurnPost, TurnedLinear, turned_linear};
+    assert!(Knobs::default().parse("trellis_turned:k4p5_tma=3").is_err());
+    assert!(Knobs::default().parse("trellis_mma:k4p5_tma=3").is_err());
+    let (plat, k4p5, k4) = (gb10(), "trellis_k4p5_pmul1x_f16", "trellis_k4_pmul1x_f16");
+    let tg = turned_linear(&TurnedLinear {
+        k: 1024,
+        n: 6144,
+        max_rows: 32,
+        post: TurnPost::Signs,
+    });
+    let pg = linear(&[Dim::bounded(Rows, 32)], 1024, 6144);
+    let base = "TRELLIS_K4P5 1;MMA_K2_BOOK 3;MMA_K2_BITS 9";
+    let t16 = "tile_rows=16,t16_min_blocks=3,splits=2";
+    let cases = [
+        "t||dtr_k4p5_gen1|TRELLIS_K4P5 1|MMA_K2_BITS ;TMA|17408",
+        "t|k4p5_tma=1,t8_min_blocks=3|dtr_k4p5_gen1|BASE;TN1;S0;DTR_T1_BLK 3|TMA|26624",
+        "t|k4p5_tma=1,T16|dtr_k4p5_gen2|BASE;TN1;S1;DTR_T2_BLK 3|TMA|26628",
+        "t|k4p5_tma=2,min_blocks=4|dtr_k4p5_gen1|BASE;TN1;S0;TMA;DTR_T1_BLK 4||26752",
+        "t|k4p5_tma=2,T16|dtr_k4p5_gen2|BASE;TN1;S1;TMA;DTR_T2_BLK 3||26756",
+        "t|k4p5_tma=2,tile_rows=32|dtr_k4p5_gen4|MMA_K2_BITS 9|TMA|17408",
+        "p|k4p5_tma=2,t8_min_blocks=3|dtr_k4p5_gen1|BASE;TN0;TMA;DTR_T1_BLK 3||26752",
+        "k|k4p5_tma=2|dtr_k2_gen1||TMA|24576",
+    ];
+    for row in cases {
+        let p: Vec<_> = row.split('|').collect();
+        let (g, rows, form, rule) = match p[0] {
+            "p" => (&pg, 8, k4p5, "trellis_mma"),
+            "k" => (&tg, 16, k4, "trellis_turned"),
+            _ => (&tg, 16, k4p5, "trellis_turned"),
+        };
+        let mut dev = pinned(&plat, Compute::Bf16, form);
+        let kvs = p[1].replace("T16", t16);
+        for kv in kvs.split(',').filter(|s| !s.is_empty()) {
+            dev.knobs.parse(&format!("{rule}:{kv}")).unwrap();
+        }
+        let plan = low(g, rows, &dev);
+        assert_entries(form, &plan, &[p[2]]);
+        for (i, want) in [(3, true), (4, false)] {
+            let ex = p[i]
+                .replace("BASE", base)
+                .replace("TN1", "MMA_K2_TURNED 1")
+                .replace("TN0", "MMA_K2_TURNED 0")
+                .replace("S0", "MMA_K2_SPLIT 0")
+                .replace("S1", "MMA_K2_SPLIT 1")
+                .replace("TMA", "DTR_K4P5_TMA 1");
+            let nl = if want { "\n" } else { "" };
+            for d in ex.split(';').filter(|s| !s.is_empty()) {
+                let pat = format!("#define {d}{nl}");
+                assert_eq!(has_def(&plan, p[2], &pat), want, "{d}");
+            }
+        }
+        let (name, smem): (_, usize) = (format!("{rule}_{form}"), p[5].parse().unwrap());
+        let step = plan.steps.iter().find(|s| s.kernel.name() == name).unwrap();
+        assert_eq!(step.kernel.needs().group_bytes, smem);
+    }
+}

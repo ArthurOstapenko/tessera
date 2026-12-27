@@ -310,14 +310,30 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         Some(v) => return Some(Err(format!("tile_rows={v} (requires 8, 16, or 32)"))),
         None => dtr_tile_for(tree, rule, m, (n / BLOCK) * ks),
     };
+    let k4p5_tma = if d.k2 == 9 && !is_mul1_f16(d.book) && !is_q7x(d.book) {
+        tune.k4p5_tma() as u8
+    } else {
+        0
+    };
+    let min_blocks = if k4p5_tma > 0 {
+        match tile {
+            8 => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
+            16 => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
+            _ => tune.min_blocks(),
+        }
+    } else {
+        tune.min_blocks()
+    }
+    .map(|v| v as u32);
     let mma = TrellisMma {
         m,
         n,
         k,
         ks,
         tile,
-        min_blocks: tune.min_blocks().map(|v| v as u32),
+        min_blocks,
         m1f_db: is_mul1_f16(d.book) && d.k2 == 12 && tile < 32 && tune.m1f_db() != 0,
+        k4p5_tma,
         bits: d.k2,
         book: d.book,
         turned,

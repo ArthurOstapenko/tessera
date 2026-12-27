@@ -89,7 +89,7 @@ fn dtr_pick(t: &TrellisMma) -> DtrPick {
         _ if is_mul1_f16(t.book) => (pr_tri!(pr, "dtr_m1f1", "dtr_m1f2", "dtr_m1f4"), true),
         (9, ..) => (
             pr_tri!(pr, "dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"),
-            false,
+            is_k4p5_spec(t),
         ),
         (8, 0, false) if t.tile == 8 => return one(["dtr_k4_p1", "dtr_k4_p1s"][s], true, k4),
         (8, 0 | 1, true) => return one(k4_tbl[t.book as usize][2 * ti + s], true, k4),
@@ -198,13 +198,21 @@ fn is_dtr_spec(bits: u32, book: u32) -> bool {
     !is_mul1_f16(book) && !is_q7x(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
 }
 
+fn is_k4p5_spec(t: &TrellisMma) -> bool {
+    t.bits == 9 && t.k4p5_tma > 0 && !is_mul1_f16(t.book) && !is_q7x(t.book)
+}
+
+fn is_dtr_spec_for(t: &TrellisMma) -> bool {
+    is_dtr_spec(t.bits, t.book) || is_k4p5_spec(t)
+}
+
 pub(crate) fn is_k2_spec(bits: u32, book: u32) -> bool {
     is_k2_form(bits, book) && is_dtr_spec(bits, book)
 }
 
 fn dtr_source(t: &TrellisMma) -> Source {
     let p = dtr_pick(t);
-    let spec_k2 = p.only.is_none() && is_dtr_spec(t.bits, t.book);
+    let spec_k2 = p.only.is_none() && is_dtr_spec_for(t);
     let def = if p.tiled {
         ["DTR_T1_BLK", "DTR_T2_BLK", "DTR_T4_BLK"]
             [usize::from(t.tile > 8) + usize::from(t.tile > 16)]
@@ -232,13 +240,17 @@ fn dtr_source(t: &TrellisMma) -> Source {
         defs.push(("MMA_ONLY_K2_GEN", 1));
         if t.bits == 9 {
             defs.push(("TRELLIS_K4P5", 1));
-        } else if spec_k2 {
+        }
+        if spec_k2 {
             defs.extend([
                 ("MMA_K2_BOOK", t.book as usize),
                 ("MMA_K2_BITS", t.bits as usize),
                 ("MMA_K2_TURNED", usize::from(t.turned)),
                 ("MMA_K2_SPLIT", usize::from(t.ks > 1)),
             ]);
+            if is_k4p5_spec(t) && t.k4p5_tma >= 2 && t.tile < 32 {
+                defs.push(("DTR_K4P5_TMA", 1));
+            }
         }
     }
     defs.extend((t.epi != 0).then_some(("DTR_EPI", (t.epi & 15) as usize)));
@@ -351,10 +363,16 @@ dtr_mma_kernel! {
                 DTR_WIDE_SMEM
             } else if is_q7x(t.book) && t.tile < 32 {
                 (2048 + 2 * 128 * t.bits as usize) * 4
+            } else if dtr_pick(t).only.is_none() && is_dtr_spec_for(t) && t.tile < 32 {
+                let db = (2048 + 2 * 256 * t.bits as usize) * 4;
+                if is_k4p5_spec(t) && t.k4p5_tma >= 2 {
+                    // Two u64 mbarriers plus 128-byte union alignment for TMA buffers.
+                    (db + 16).next_multiple_of(128)
+                } else {
+                    db
+                }
             } else if t.bits == 9 {
                 DTR_SMEM + 1024
-            } else if dtr_pick(t).only.is_none() && is_dtr_spec(t.bits, t.book) && t.tile < 32 {
-                (2048 + 2 * 256 * t.bits as usize) * 4
             } else {
                 DTR_SMEM
             };
@@ -369,6 +387,7 @@ dtr_mma_kernel! {
         extra: {
             x_bf16: bool,
             m1f_db: bool,
+            k4p5_tma: u8,
             epi: u32,
             o_bf16: bool,
             pre_rotated: bool,

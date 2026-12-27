@@ -74,6 +74,7 @@ dtr_knobs! {
     t8_min_blocks, knob 1..=16, unset;
     t16_min_blocks, knob 1..=16, unset;
     m1f_db = 0, knob 0..=1;
+    k4p5_tma = 0, knob 0..=2;
     prep_min_blocks, knob 1..=16, unset;
     prep_rms = 0, knob 0..=1;
     prep_rms_min_blocks, knob 1..=6, unset;
