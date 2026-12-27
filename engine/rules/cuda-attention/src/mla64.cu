@@ -215,7 +215,7 @@ struct mla64_probs {
     float tmax, nm;
 };
 
-template <typename SM>
+template <bool FULL_FAST, typename SM>
 static __device__ __forceinline__ mla64_probs mla64_softmax_core(
     SM& sm, u32 red_base, u32 vmask, float scale2, u32 tid) {
     u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u, c0 = sc_pair << 1u;
@@ -229,7 +229,7 @@ static __device__ __forceinline__ mla64_probs mla64_softmax_core(
         sum1.x += t1.x; sum1.y += t1.y;
     }
     float v0, v1, v2, v3;
-    if (vmask == 0xFFFFFFFFu) {
+    if (FULL_FAST && vmask == 0xFFFFFFFFu) {
         v0 = sum0.x * scale2; v1 = sum0.y * scale2; v2 = sum1.x * scale2; v3 = sum1.y * scale2;
     } else {
         v0 = ((vmask >> c0) & 1u) ? sum0.x * scale2 : attn_neg_inf();
@@ -243,7 +243,7 @@ static __device__ __forceinline__ mla64_probs mla64_softmax_core(
     float om = sm.m[sh], ol = sm.l[sh], nm = fmaxf(om, tmax);
     float cv = (ol > 0.0f) ? ((nm > om) ? attn_exp2(om - nm) : 1.0f) : 0.0f;
     float pv0, pv1, pv2, pv3;
-    if (vmask == 0xFFFFFFFFu) {
+    if (FULL_FAST && vmask == 0xFFFFFFFFu) {
         pv0 = attn_exp2(v0 - nm); pv1 = attn_exp2(v1 - nm); pv2 = attn_exp2(v2 - nm); pv3 = attn_exp2(v3 - nm);
     } else {
         pv0 = ((vmask >> c0) & 1u) ? attn_exp2(v0 - nm) : 0.0f;
@@ -258,12 +258,12 @@ static __device__ __forceinline__ mla64_probs mla64_softmax_core(
     return {make_float4(pv0, pv1, pv2, pv3), tmax, nm};
 }
 
-template <bool USE_BF16>
+template <bool USE_BF16, bool FULL_FAST = true>
 static __device__ __forceinline__ void mla64_softmax(
     mla64_smem& sm, u32 vmask, float scale2, u32 tid) {
     u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u;
     u32 red_base = u32(__cvta_generic_to_shared(&sm)) + u32(sizeof(mla64_smem::kv));
-    mla64_probs pr = mla64_softmax_core(sm, red_base, vmask, scale2, tid);
+    mla64_probs pr = mla64_softmax_core<FULL_FAST>(sm, red_base, vmask, scale2, tid);
     sm.p16[shg][shl][sc_pair] = attn_pack2<USE_BF16>(pr.p.x, pr.p.y);
     sm.p16[shg][shl][8u + sc_pair] = attn_pack2<USE_BF16>(pr.p.z, pr.p.w);
 }
@@ -430,7 +430,7 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
             u32 sh_rg = (tid >> 7u) / HG_PER_ROW;
             u32 vm_s = (sm.tile_ids[sh_rg] == sl)
                 ? mla64_range_mask(sm.tile_ids[4u + sh_rg], sm.tile_ids[8u + sh_rg], p0, pe) : 0u;
-            mla64_softmax<USE_BF16>(sm, vm_s, a.scale * LOG2E, tid);
+            mla64_softmax<USE_BF16, KV_FMT != 3u>(sm, vm_s, a.scale * LOG2E, tid);
             prim::block_sync();
             u32 d_base = wl * (NT * 8u);
             mla_rescale<NT>(o, sm.corr + (hg << 4u), g);
@@ -544,7 +544,7 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
                 );
             }
             if (has_next && a.from_list != 0u) mla_load_ids(a.ids, st.ids, win.row, a.picks, sm.from, sm.to, p0 + 32u, win.p_end, tid, sm.tile_ids, &sm.valid_mask);
-            prim::block_sync(); mla64_softmax<USE_BF16>(sm, vmask, a.scale * LOG2E, tid); prim::block_sync();
+            prim::block_sync(); mla64_softmax<USE_BF16, KV_FMT != 3u>(sm, vmask, a.scale * LOG2E, tid); prim::block_sync();
             if constexpr (KV_FMT == 0u) if (has_next) fp8_issue(p0 + 32u);
             mla_rescale<NT>(o, sm.corr + (hg << 4u), g);
             u32 d_base = wl * (NT * 8u);
@@ -685,7 +685,7 @@ static __device__ __forceinline__ void mla64_mx8_step(
     prim::block_sync();
     post_sync();
     u32 sh = tid >> 3u, sc_pair = tid & 7u, shg = sh >> 4u, shl = sh & 15u;
-    mla64_probs pr = mla64_softmax_core(sm, red_base, vmask, scale2, tid);
+    mla64_probs pr = mla64_softmax_core<true>(sm, red_base, vmask, scale2, tid);
     float pm = (vmask == 0u) ? 0.0f : ((pr.tmax >= pr.nm) ? 1.0f : attn_exp2(pr.tmax - pr.nm)), pinv;
     u32 psc = mma::mx_scale(pm, pinv) * 0x01010101u, pi = ((sc_pair & 3u) << 1u) | ((sc_pair >> 2u) & 1u);
     sm.p8[shg][shl][pi] = mma::f2_e4m3x2(pr.p.x * pinv, pr.p.y * pinv);
