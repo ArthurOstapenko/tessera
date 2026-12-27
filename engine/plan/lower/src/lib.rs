@@ -284,6 +284,9 @@ pub enum Error {
     /// A required favored rule did not cover any step.
     #[error("favored rule `{0}` did not cover any step in the plan")]
     FavoredUnused(String),
+    /// A chosen rule read an unemitted node.
+    #[error("rule `{0}` at node {1} (rows={3:?}) reads unemitted node {2}")]
+    MissingRead(&'static str, u32, u32, Option<u64>),
 }
 
 mod wants {

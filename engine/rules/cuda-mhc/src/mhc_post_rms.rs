@@ -822,6 +822,24 @@ fn match_pre_sliced(tree: &Tree, mix_t: T) -> Option<(T, T, usize, usize, usize,
     Some((hyper, scaled, rows, dim, row_off, hc_eps, stride))
 }
 
+/// Whether `from` reaches `target` along tree argument edges.
+fn depends_on(tree: &Tree, from: T, target: T) -> bool {
+    if from.0 < target.0 {
+        return false;
+    }
+    let (mut stack, mut seen) = (vec![from], Vec::new());
+    while let Some(n) = stack.pop() {
+        if n == target {
+            return true;
+        }
+        if n.0 > target.0 && !seen.contains(&n) {
+            seen.push(n);
+            stack.extend(tree.node(n).args.iter().copied());
+        }
+    }
+    false
+}
+
 pub(crate) fn propose_post_rms_pre(
     tree: &Tree,
     at: T,
@@ -836,11 +854,11 @@ pub(crate) fn propose_post_rms_pre(
     }
     let (post_id, pre_sc, rows, dim, pre_off, hc_eps, stride) =
         match_pre_sliced(tree, end.args[0])?;
-    if !tree.root(post_id) {
+    if !tree.root(post_id) || depends_on(tree, pre_sc, post_id) {
         return None;
     }
     let gain = strip_broadcast_views(tree, end.args[1]);
-    if tree.node(gain).shape != [dim] {
+    if tree.node(gain).shape != [dim] || depends_on(tree, gain, post_id) {
         return None;
     }
     let sm120 = tree.chip == "sm_120";

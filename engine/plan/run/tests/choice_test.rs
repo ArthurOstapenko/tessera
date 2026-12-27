@@ -655,3 +655,53 @@ fn shared_gather_mixed_forms() {
         assert_eq!(plan.outputs[1].slot, plan.outputs[2].slot);
     }
 }
+
+#[test]
+fn rejects_cyclic_also() {
+    struct Bad;
+    impl Propose for Bad {
+        fn at(&self, t: &Tree, at: T) -> Option<Vec<Draft>> {
+            let a = t.node(at).args.first().copied()?;
+            let p = t.node(a).args.first().copied()?;
+            let n = t.elements(at);
+            let k = Priced {
+                len: n,
+                guess: 1e-15,
+            };
+            Some(vec![
+                Draft::new(k, [a], n).also(a, n).also(p, n).choice(0),
+                Draft::new(k, [at], n).choice(1),
+            ])
+        }
+    }
+    static BAD: Rule = Rule {
+        name: "bad_cyclic",
+        propose: &Bad,
+        module: "test",
+    };
+    let mk = |keep_mid| {
+        let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 8)]);
+        let ty = TensorType::new([Rows, Hidden], DType::F32);
+        let [x] = m.entry(
+            EntryKind::Forward,
+            [Port {
+                role: Role::Logits,
+                ty,
+            }],
+        );
+        let y = x.scale(1.5).scale(2.0);
+        let z = y.scale(3.0);
+        if keep_mid {
+            m.finish([(Role::Logits, &y), (Role::Logits, &z)])
+        } else {
+            m.finish([(Role::Logits, &z)])
+        }
+    };
+    let dev = Device::guess(&host()).adding(&BAD);
+    for keep_mid in [false, true] {
+        let plan = lower(&mk(keep_mid), 0, &[], &dev).unwrap();
+        assert!(plan.steps.iter().all(|s| s.rule != "bad_cyclic"));
+    }
+    let err = tessera_lower::Error::MissingRead("r", 7, 3, Some(16)).to_string();
+    assert!(err.contains("r") && err.contains("7") && err.contains("3") && err.contains("16"));
+}

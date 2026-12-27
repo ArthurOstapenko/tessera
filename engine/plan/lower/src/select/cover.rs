@@ -604,11 +604,6 @@ impl<'a> Cover<'a> {
         let mut cost = seconds.ok_or(Why::Seconds)?;
         cost += self.widening(zone, drafts) + self.narrowing(zone, t, drafts);
         reads_into(drafts, read_buf);
-        let mut below = 0.0;
-        for &r in read_buf.iter() {
-            below += self.need(r, zone).ok_or(Why::Need(r.0))?;
-        }
-        cost += below;
         // Roots a cover absorbs no longer cost their own.
         writes_into(drafts, write_buf);
         let absorbed = self
@@ -618,6 +613,11 @@ impl<'a> Cover<'a> {
         if !rule.propose.regions() && absorbed.iter().any(|&(r, u, n)| u == n && self.tree.end(r)) {
             return Err(Why::EndAbsorbed);
         }
+        let mut below = 0.0;
+        for &r in read_buf.iter() {
+            below += self.need(r, zone).ok_or(Why::Need(r.0))?;
+        }
+        cost += below;
         // The zone must also cover each root the drafts absorb.
         let mut own = 0.0;
         for (r, u, n) in absorbed {

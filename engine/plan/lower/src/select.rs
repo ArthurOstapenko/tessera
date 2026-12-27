@@ -183,9 +183,10 @@ pub(crate) fn select_with(
             own[r.0 as usize] = None;
         }
         for (r, z) in cover.below(t, zone) {
-            match tree.root(r) {
-                true => cover.wanted[r.0 as usize].push(zone),
-                false => own[r.0 as usize] = Some(z),
+            if tree.root(r) {
+                cover.wanted[r.0 as usize].push(zone);
+            } else if !absorbed[r.0 as usize] {
+                own[r.0 as usize] = Some(z);
             }
         }
     }
@@ -342,7 +343,9 @@ fn emit_choice(
         let mut args = Vec::with_capacity(d.reads.len());
         for r in &d.reads {
             args.push(match r {
-                Read::Node(a) => vals[a.0 as usize].expect("arguments come first"),
+                Read::Node(a) => vals[a.0 as usize].ok_or_else(|| {
+                    Error::MissingRead(choice.rule, t.0, a.0, tree.size(DimName::Rows))
+                })?,
                 Read::Draft(at) => made[*at],
                 Read::Kept(index) => {
                     if tree.swa_ring(*index).is_some_and(|r| r.staged()) {

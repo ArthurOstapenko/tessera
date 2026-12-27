@@ -824,12 +824,14 @@ pub(super) fn absorbs_shares(
     reads: &[T],
     writes: &[T],
 ) -> Option<Vec<(T, usize, usize)>> {
+    if reads.iter().any(|r| r.0 >= t.0 || writes.contains(r))
+        || writes.iter().any(|w| *w != t && w.0 >= t.0)
+    {
+        return None;
+    }
     let args = &tree.node(t).args;
     if writes.is_empty() && args.iter().all(|a| tree.leaf(*a) || reads.contains(a)) {
         return Some(Vec::new());
-    }
-    if writes.iter().any(|w| *w != t && w.0 >= t.0) {
-        return None;
     }
     let inside = tree.inside_with(t, reads, writes);
     let (mut absorbed, mut kept) = (Vec::new(), Vec::new());
@@ -852,10 +854,8 @@ pub(super) fn absorbs_shares(
                 tree.node(n).term,
                 Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
             );
-        let (used, total) = (
-            us.iter().filter(ok).count(),
-            tree.readers[n.0 as usize] as usize,
-        );
+        let used = us.iter().filter(ok).count();
+        let total = tree.readers[n.0 as usize] as usize;
         if used == total {
             absorbed.extend(tree.root(n).then_some((n, 1, 1)));
         } else if !tree.output(n) && view {
