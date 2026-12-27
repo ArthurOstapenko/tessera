@@ -621,7 +621,7 @@ fn redirect_keeps_token() {
             let head: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
             let authed = head
                 .iter()
-                .any(|l| l.to_ascii_lowercase() == "authorization: bearer t");
+                .any(|l| l.eq_ignore_ascii_case("authorization: bearer t"));
             let reply = match (i, authed) {
                 (0, _) => "307 Temporary Redirect\r\nLocation: /b",
                 (_, true) => "200 OK",
