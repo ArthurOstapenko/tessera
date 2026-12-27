@@ -1,5 +1,6 @@
-use crate::gguf::{config, unweave};
+use crate::gguf::{config, tokenizer, unweave};
 use tessera_checkpoint::{Gguf, Meta, write_gguf};
+use tessera_tokenize::hf::Hf;
 
 /// The rows of `hf` in the order llama.cpp `permute` stores.
 fn permute(hf: &[u32], width: usize, heads: usize) -> Vec<u32> {
@@ -52,4 +53,31 @@ fn granite_scales() {
         (s.embed, s.attention, s.residual, s.logits),
         (12.0, Some(0.015625), 0.25, 0.125)
     );
+}
+
+/// A tiny GGUF tokenizer that splits text as `pre` says.
+fn tiny(pre: &str) -> Hf {
+    let strs = |v: &[&str]| Meta::Array(v.iter().map(|s| Meta::Str((*s).into())).collect());
+    let types = Meta::Array([3, 1, 1, 1, 1, 1, 1].map(Meta::U32).to_vec());
+    let meta = [
+        (
+            "tokenizer.ggml.tokens",
+            strs(&["<|im_start|>", "a", "b", "ab", "1", "2", "12"]),
+        ),
+        ("tokenizer.ggml.token_type", types),
+        ("tokenizer.ggml.merges", strs(&["a b", "1 2"])),
+        ("tokenizer.ggml.pre", Meta::Str(pre.into())),
+    ];
+    let meta: Vec<_> = meta.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    let path = tessera_testkit::stage("tokenizer.gguf", &write_gguf(&meta, &[]));
+    tokenizer(&Gguf::open(&path).unwrap()).unwrap()
+}
+
+/// Keeps control token ids and splits digits per `pre`.
+#[test]
+fn tokenizer_follows_pre() {
+    let text = "<|im_start|>ab12";
+    assert_eq!(tiny("llama-bpe").encode(text).unwrap(), [0, 3, 6]);
+    assert_eq!(tiny("smollm").encode(text).unwrap(), [0, 3, 4, 5]);
+    assert_eq!(tiny("qwen2").encode(text).unwrap(), [0, 3, 4, 5]);
 }
