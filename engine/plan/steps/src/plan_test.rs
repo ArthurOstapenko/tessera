@@ -67,3 +67,29 @@ fn fingerprint_tracks_changes() {
     assert_ne!(fp(3, "", 256, 0), base);
     assert_ne!(fp(4, "", 128, 4096), base);
 }
+
+#[test]
+fn schedule_declumps_comms() {
+    use crate::schedule::OpMeta;
+    let ops: [(&[u32], &[u32]); 6] = [
+        (&[0], &[1]),
+        (&[0], &[2, 3]),
+        (&[2], &[4]),
+        (&[3], &[5]),
+        (&[1], &[6]),
+        (&[4, 5, 6], &[7]),
+    ];
+    let fill = |i: usize, r: &mut Vec<u32>, w: &mut Vec<u32>, cw: &mut Vec<u32>| {
+        r.extend(ops[i].0);
+        w.extend(ops[i].1);
+        cw.extend(ops[i].1);
+    };
+    let meta = OpMeta::build(vec![10, 20, 4, 4, 8, 8, 10, 10], 6, fill, [7]);
+    let after = [vec![2, 4], vec![2, 3], vec![3, 5], vec![5], vec![5], vec![]];
+    let (w, f, ns) = ([0, 0, 2, 2, 1, 3], [false; 6], [usize::MAX; 6]);
+    let c = [true, false, true, true, false, false];
+    assert_eq!(
+        meta.greedy_order(false, &after, &w, &c, &f, &f, &ns, None),
+        [0, 1, 2, 4, 3, 5]
+    );
+}

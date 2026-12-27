@@ -546,6 +546,20 @@ impl Device for TinyDevice {
             s.events.push(format!("lane:{lane}"));
         }
     }
+    fn record_lane(&self, lane: u8, slot: usize) -> Result<(), GpuError> {
+        let mut s = self.state();
+        if s.lanes {
+            s.events.push(format!("record:{lane}:{slot}"));
+        }
+        Ok(())
+    }
+    fn wait_lane(&self, lane: u8, slot: usize) -> Result<(), GpuError> {
+        let mut s = self.state();
+        if s.lanes {
+            s.events.push(format!("wait:{lane}:{slot}"));
+        }
+        Ok(())
+    }
     fn active_lane(&self) -> u8 {
         self.state().lane
     }

@@ -145,32 +145,51 @@ impl OpMeta {
                 }
                 g
             };
+            let mut open_seq = 0u32;
+            for &i in &ready {
+                if is_comm[i] {
+                    continue;
+                }
+                let mut m = 0u32;
+                for &vi in self.reads_of(i) {
+                    m = m.max(comm_seq[vi as usize]);
+                }
+                if m > 0 && (open_seq == 0 || m < open_seq) {
+                    open_seq = m;
+                }
+            }
+            let prev_comm = prev < nops && is_comm[prev];
             let (mut best_at, mut best_op) = (0usize, usize::MAX);
             let mut best_prefix = (u8::MAX, u32::MAX, u8::MAX, u8::MAX, u8::MAX);
             let mut best_growth: Option<isize> = None;
+            let non_comm_tier = |i: usize| {
+                let mut m = 0u32;
+                for &vi in self.reads_of(i) {
+                    m = m.max(comm_seq[vi as usize]);
+                }
+                if m == 0 {
+                    1
+                } else if prev_comm && m == open_seq {
+                    2
+                } else {
+                    3 + m
+                }
+            };
             for (at, &i) in ready.iter().enumerate() {
                 let stick = u8::from(stick_target != i);
                 let mut g_cache = None;
                 let tier = if is_comm[i] {
-                    0
+                    if open_seq > 0 {
+                        if prev_comm { 3 } else { 2 }
+                    } else {
+                        0
+                    }
                 } else if weight_only[i] && !after[i].iter().any(|&c| act_waiting[c] == 0) {
                     let g = growth(i, &readers, &alloc);
                     g_cache = Some(g);
-                    if g > 0 {
-                        u32::MAX
-                    } else {
-                        let mut m = 0u32;
-                        for &vi in self.reads_of(i) {
-                            m = m.max(comm_seq[vi as usize]);
-                        }
-                        1 + m
-                    }
+                    if g > 0 { u32::MAX } else { non_comm_tier(i) }
                 } else {
-                    let mut m = 0u32;
-                    for &vi in self.reads_of(i) {
-                        m = m.max(comm_seq[vi as usize]);
-                    }
-                    1 + m
+                    non_comm_tier(i)
                 };
                 let wave = if waves {
                     u8::from(min_wave[i] == 0 || min_wave[i] > cur_wave)
