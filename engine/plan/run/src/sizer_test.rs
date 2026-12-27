@@ -122,4 +122,11 @@ fn sizes_starting_pool() {
     let seen =
         std::thread::spawn(|| worker.run(|| (sizer::counting(), sizer::counting_full_pool())));
     assert_eq!(seen.join().unwrap(), (true, false));
+
+    let mut tight = host();
+    tight.memory = tessera_engine_settings::Memory::Bytes(4096);
+    let mut r = crate::open(bare(vec![8192, 4096]), &tight).unwrap();
+    r.set_host_pool(2048).unwrap();
+    assert_eq!(r.base().host_pool, 2048);
+    assert_eq!(r.base().reserved_bytes(), 0);
 }

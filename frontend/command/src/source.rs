@@ -787,8 +787,15 @@ impl Source {
         } else {
             self.options(flags)?
         };
-        let do_size = early || first.live();
-        let (ranks, kept) = crate::size::preflight_ranked(first, ranks, do_size, &self.progress)?;
+        let do_size = early || first.live() || first.clamp_kv;
+        let build = |r: &tessera_serve::ranks::Ranks, kv: Option<usize>| {
+            let mut o = self.one(head)?;
+            o.ranks.copy_topology(r);
+            o.kv_cache_tokens = kv.or(o.kv_cache_tokens);
+            Ok(o)
+        };
+        let (agreed, ranks, kept) =
+            crate::size::preflight_ranked(first, ranks, do_size, &self.progress, build)?;
         if let Some((_, _, _, Some(tuned))) = &*self.v2_cache.lock().expect("v2 cache") {
             self.progress
                 .note(&format!("tesserax: {}", tuned_text(*tuned)));
@@ -796,10 +803,8 @@ impl Source {
         if early {
             self.files = Files::Whole;
         }
-        let mut options = match kept {
-            Some(o) => o,
-            None => self.options(flags)?,
-        };
+        let mut options = kept.map_or_else(|| self.options(flags), Ok)?;
+        options.kv_cache_tokens = agreed.or(options.kv_cache_tokens);
         options.ranks.adopt_prepared(ranks);
         Ok(options)
     }

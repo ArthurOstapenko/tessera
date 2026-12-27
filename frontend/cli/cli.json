@@ -195,6 +195,10 @@
           "takes": true
         },
         {
+          "flag": "--clamp-kv",
+          "takes": false
+        },
+        {
           "flag": "--kv-store",
           "takes": true
         },
@@ -643,6 +647,10 @@
         {
           "flag": "--kv-cache-tokens",
           "takes": true
+        },
+        {
+          "flag": "--clamp-kv",
+          "takes": false
         },
         {
           "flag": "--kv-store",
@@ -1181,6 +1189,10 @@
           "takes": true
         },
         {
+          "flag": "--clamp-kv",
+          "takes": false
+        },
+        {
           "flag": "--kv-store",
           "takes": true
         },
@@ -1707,6 +1719,10 @@
         {
           "flag": "--kv-cache-tokens",
           "takes": true
+        },
+        {
+          "flag": "--clamp-kv",
+          "takes": false
         },
         {
           "flag": "--kv-store",
@@ -2421,6 +2437,10 @@
               "takes": true
             },
             {
+              "flag": "--clamp-kv",
+              "takes": false
+            },
+            {
               "flag": "--kv-store",
               "takes": true
             },
@@ -2912,6 +2932,7 @@
       "bounded_kv",
       "bounded_kv_bias_scale",
       "bounded_kv_prefix",
+      "clamp_kv",
       "classes",
       "default_reasoning_effort",
       "default_thinking_budget",

@@ -471,6 +471,7 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "bounded_kv",
     "bounded_kv_bias_scale",
     "bounded_kv_prefix",
+    "clamp_kv",
     "classes",
     "default_reasoning_effort",
     "default_thinking_budget",

@@ -913,6 +913,16 @@ impl<F: FnMut(&Plan) + Send> Run for Passive<F> {
         Ok(())
     }
 
+    fn set_host_pool(&mut self, bytes: u64) -> Result<(), Error> {
+        let p = self.platform();
+        self.base.host_pool = if p.integrated || p.backend == "host" {
+            bytes
+        } else {
+            0
+        };
+        Ok(())
+    }
+
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
         if let Some(on_stage) = &mut self.on_stage {
             on_stage(&self.base.plan, plan);

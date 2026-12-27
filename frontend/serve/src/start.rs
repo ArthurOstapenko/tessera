@@ -78,6 +78,7 @@ pub(crate) const GENERATE_FLAGS: &[&str] = &[
     "[--kv-dtype <f32|bf16|fp8|int4|nvfp4>]",
     "[--act-dtype <auto|fp16|fp8|int8|fp4|moe=...,dense=...>]",
     "[--kv-cache-tokens <tokens>]",
+    "[--clamp-kv]",
     "[--kv-store <spec>]...",
     "[--kv-keep <system|sessions|all>]",
     "[--kv-system-after <n>]",
@@ -137,6 +138,8 @@ pub struct Options {
     pub overlays: Vec<String>,
     /// Optional shared paged KV row pool across all slots.
     pub kv_cache_tokens: Option<usize>,
+    /// Lower KV pool at launch to fit available memory.
+    pub clamp_kv: bool,
     /// Repeatable `--kv-store` tier specs, or `off`/`none`.
     pub kv_stores: Vec<String>,
     /// Default retention policy for tiers omitting `keep=`.
@@ -234,6 +237,7 @@ impl Default for Options {
             draft_shapes: Default::default(),
             overlays: Vec::new(),
             kv_cache_tokens: None,
+            clamp_kv: false,
             kv_stores: Vec::new(),
             kv_keep: None,
             kv_system_after: None,
@@ -346,6 +350,7 @@ impl Options {
             "--no-host-embed" => self.config.device_embed(),
             "--trust-chat-template" => self.config.trust_template(),
             "--attic" => self.attic = true,
+            "--clamp-kv" => self.clamp_kv = true,
             _ => match task::owned(flag) {
                 Some(owned) if owned.value.is_empty() => {
                     self.given.insert(owned.name, vec![String::new()]);

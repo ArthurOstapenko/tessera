@@ -146,16 +146,13 @@ fn sizes_ranks_offline() {
     let at = (&Recipe::default(), &settings);
     let _engine = ranks.open(links, toy(), 16, at).unwrap();
     assert!(guard.sized().weights > 0);
-    // Unequal --parts size differently per rank.
+    // Unequal --parts size differently per rank after copy_topology.
     let size_part = |rank| {
-        let mut sizing = Ranks::default();
-        [
-            ("--rank", rank),
-            ("--peers", "127.0.0.1:1,127.0.0.2:1"),
-            ("--parts", "1,3"),
-        ]
-        .iter()
-        .for_each(|(f, v)| sizing.flag(f, v).unwrap());
+        let (mut prep, mut sizing) = (Ranks::default(), Ranks::default());
+        prep.flag("--rank", rank).unwrap();
+        prep.flag("--peers", "127.0.0.1:1,127.0.0.2:1").unwrap();
+        sizing.flag("--parts", "1,3").unwrap();
+        sizing.copy_topology(&prep);
         let g = tessera_engine::sizer::sizing();
         let l = joined(&sizing, &settings);
         let _e = sizing.open(l, toy(), 16, at).unwrap();
@@ -309,38 +306,63 @@ fn syncs_memory_checks_config() {
         (e0, e1)
     };
     assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
-    // PeerLink rejects failed peers, mismatches, and dropped links.
+    // PeerLink keeps default KV and folds opt-in clamps.
     let cfg = crate::ranks::RankConfig::from_options(&base());
-    let agree = |m0: Option<&crate::ranks::RankConfig>, m1: Option<&crate::ranks::RankConfig>| {
+    let opt = crate::ranks::RankConfig {
+        clamp_kv: true,
+        ..cfg.clone()
+    };
+    let ex = |m0: Option<(&crate::ranks::RankConfig, Option<usize>)>,
+              m1: Option<(&crate::ranks::RankConfig, Option<usize>)>| {
         let [mut p0, mut p1] = pair();
         std::thread::scope(|sc| {
             let h = sc.spawn(|| {
                 p1.meet_peers(&Default::default())
                     .unwrap()
                     .unwrap()
-                    .agree(m1)
+                    .exchange_kv(m1)
             });
             (
                 p0.meet_peers(&Default::default())
                     .unwrap()
                     .unwrap()
-                    .agree(m0),
+                    .exchange_kv(m0),
                 h.join().unwrap(),
             )
         })
     };
-    assert_eq!(agree(Some(&cfg), Some(&cfg)), (Ok(()), Ok(())));
+    assert_eq!(
+        ex(Some((&cfg, None)), Some((&cfg, None))),
+        (Ok(None), Ok(None))
+    );
+    assert_eq!(
+        ex(Some((&opt, None)), Some((&opt, None))),
+        (Ok(None), Ok(None))
+    );
+    assert_eq!(
+        ex(Some((&opt, None)), Some((&opt, Some(1_966_080)))),
+        (Ok(Some(1_966_080)), Ok(Some(1_966_080)))
+    );
+    let below = ex(Some((&opt, None)), Some((&opt, Some(65_536))));
+    assert!(
+        below.0.unwrap_err().contains("max_model_len")
+            && below.1.unwrap_err().contains("max_model_len")
+    );
     for (theirs, want) in [
         (None, "rank 1"),
         (
-            Some(&crate::ranks::RankConfig {
-                kv_cache_tokens: Some(4046848),
-                ..cfg.clone()
-            }),
+            Some((
+                &crate::ranks::RankConfig {
+                    kv_cache_tokens: Some(4_046_848),
+                    ..cfg.clone()
+                },
+                None,
+            )),
             "kv_cache_tokens",
         ),
+        (Some((&opt, None)), "clamp_kv"),
     ] {
-        let (e0, e1) = agree(Some(&cfg), theirs);
+        let (e0, e1) = ex(Some((&cfg, None)), theirs);
         assert!(e0.unwrap_err().contains(want) && e1.unwrap_err().contains(want));
     }
     let [mut p0, mut p1] = pair();
@@ -349,7 +371,7 @@ fn syncs_memory_checks_config() {
         .meet_peers(&Default::default())
         .unwrap()
         .unwrap()
-        .agree(Some(&cfg))
+        .exchange_kv(Some((&cfg, None)))
         .unwrap_err();
     gone.join().unwrap();
     assert!(err.contains("preflight exchange"));
@@ -359,6 +381,7 @@ fn syncs_memory_checks_config() {
         ("max_model_len", |o| o.max_model_len = 65536),
         ("kv_cache_tokens", |o| o.kv_cache_tokens = Some(4046848)),
         ("kv_dtype", |o| o.kv_dtype = Some("bf16".into())),
+        ("clamp_kv", |o| o.clamp_kv = true),
     ] {
         let mut o1 = base();
         mutate(&mut o1);

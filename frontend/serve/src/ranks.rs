@@ -38,20 +38,55 @@ const REJOIN: Duration = Duration::from_secs(3600);
 pub struct PeerLink(Box<dyn Transport>);
 
 impl PeerLink {
-    /// Checks that every rank passed preflight with the same settings.
-    pub fn agree(mut self, mine: Option<&RankConfig>) -> Result<(), String> {
-        let encoded = serde_json::to_vec(&mine).map_err(|e| format!("encoding preflight: {e}"))?;
+    /// Exchanges requested config and optional KV clamp across peers.
+    pub fn exchange_kv(
+        mut self,
+        mine: Option<(&RankConfig, Option<usize>)>,
+    ) -> Result<Option<usize>, String> {
+        let msg = KvSync {
+            ok: mine.map(|(c, k)| (c.clone(), k)),
+        };
+        let encoded = serde_json::to_vec(&msg).map_err(|e| format!("encoding preflight: {e}"))?;
         let raw = self
             .0
             .exchange(&encoded)
             .map_err(|e| format!("preflight exchange: {e}"))?;
-        let mut configs = Vec::with_capacity(raw.len());
+        let mut msgs = Vec::with_capacity(raw.len());
         for (r, bytes) in raw.iter().enumerate() {
-            let theirs: Option<RankConfig> = serde_json::from_slice(bytes)
+            let m: KvSync = serde_json::from_slice(bytes)
                 .map_err(|e| format!("rank {r} sent invalid preflight: {e}"))?;
-            configs.push(theirs.ok_or_else(|| format!("rank {r} failed preflight"))?);
+            msgs.push(m);
         }
-        diff_configs(&configs)
+        if let Some((r, _)) = msgs.iter().enumerate().find(|(_, m)| m.ok.is_none()) {
+            return Err(format!("rank {r} failed preflight"));
+        }
+        let cfgs: Vec<_> = msgs
+            .iter()
+            .filter_map(|m| m.ok.as_ref().map(|(c, _)| c.clone()))
+            .collect();
+        diff_configs(&cfgs)?;
+        let Some((config, _)) = mine else {
+            return Err("preflight failed".into());
+        };
+        let any_clamped = msgs
+            .iter()
+            .any(|m| m.ok.as_ref().is_some_and(|(_, k)| k.is_some()));
+        if !config.clamp_kv || !any_clamped {
+            return Ok(None);
+        }
+        let folded = msgs
+            .iter()
+            .filter_map(|m| m.ok.as_ref().and_then(|(c, k)| (*k).or(c.kv_cache_tokens)))
+            .min();
+        if let Some(min_kv) = folded
+            && min_kv < config.max_model_len
+        {
+            return Err(format!(
+                "clamped kv_cache_tokens ({min_kv}) is below max_model_len ({})",
+                config.max_model_len
+            ));
+        }
+        Ok(folded)
     }
 }
 
@@ -327,11 +362,23 @@ impl Ranks {
     pub fn detach_prepared(&mut self) -> Ranks {
         Ranks {
             rank: self.rank,
+            rank_set: self.rank_set,
             peers: self.peers.clone(),
             fabric: self.fabric.clone(),
             listener: self.listener.take(),
+            mentat: self.mentat.clone(),
             session: self.session.take(),
             ..Ranks::default()
+        }
+    }
+
+    /// Copies rank layout from `prepared` for dry-run sizing.
+    pub fn copy_topology(&mut self, prepared: &Ranks) {
+        if !prepared.alone() {
+            self.rank = prepared.rank;
+            self.rank_set = prepared.rank_set;
+            self.peers = prepared.peers.clone();
+            self.mentat = prepared.mentat.clone();
         }
     }
 
@@ -735,6 +782,8 @@ pub struct RankConfig {
     pub max_model_len: usize,
     pub kv_cache_tokens: Option<usize>,
     pub kv_dtype: Option<String>,
+    #[serde(default)]
+    pub clamp_kv: bool,
 }
 
 impl RankConfig {
@@ -745,8 +794,15 @@ impl RankConfig {
             max_model_len: o.max_model_len,
             kv_cache_tokens: o.kv_cache_tokens,
             kv_dtype: o.kv_dtype.clone(),
+            clamp_kv: o.clamp_kv,
         }
     }
+}
+
+/// Requested config and optional local clamp exchanged before load.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct KvSync {
+    ok: Option<(RankConfig, Option<usize>)>,
 }
 
 /// Checks that every rank's `RankConfig` fields match.
@@ -785,6 +841,10 @@ fn diff_configs(configs: &[RankConfig]) -> Result<(), String> {
                 .iter()
                 .map(|c| c.kv_dtype.as_deref().unwrap_or("default").into())
                 .collect(),
+        ),
+        (
+            "clamp_kv",
+            configs.iter().map(|c| c.clamp_kv.to_string()).collect(),
         ),
     ];
     let mut diffs = Vec::new();
