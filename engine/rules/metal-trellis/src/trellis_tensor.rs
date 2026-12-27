@@ -56,6 +56,7 @@ fn tx_fixed_entry(bm: usize, book: u32, bits: u32) -> Option<&'static str> {
         (1, 6, fixed_tx_row!("mul1", "k3")),
         (1, 8, fixed_tx_row!("mul1", "k4")),
         (3, 4, fixed_tx_row!("pmul1xf16", "k2")),
+        (3, 5, fixed_tx_row!("pmul1xf16", "k2p5")),
         (3, 6, fixed_tx_row!("pmul1xf16", "k3")),
         (3, 8, fixed_tx_row!("pmul1xf16", "k4")),
         (MUL1_F16_BOOK, 12, fixed_tx_row!("mul1f16", "k6")),
@@ -136,6 +137,7 @@ fn dense_fixed_entry(book: u32, bits: u32, row: usize) -> Option<&'static str> {
         (5, 12, fixed_dense_row!("mul1f16", "k6")),
         (2, 8, fixed_dense_row!("pmcgx", "k4")),
         (3, 4, fixed_dense_row!("pmul1xf16", "k2")),
+        (3, 5, fixed_dense_row!("pmul1xf16", "k2p5")),
         (3, 6, fixed_dense_row!("pmul1xf16", "k3")),
         (3, 8, fixed_dense_row!("pmul1xf16", "k4")),
     ];
@@ -298,7 +300,7 @@ pub(crate) fn pick_turn_draft(site: Coded, su: ScaleForm, reads: &[Read], bm: us
 /// Rotated PMCGX picked prefill, multiplied on tensor ops.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.site.form.suffixed("picked_metal_tx_t"),
+    name = self.site.form.suffixed(if self.a8 != 0 { "picked_metal_a8_t" } else { "picked_metal_tx_t" }),
     // Timing keys take logarithms, so `post` counts from one.
     sizes = [
         self.site.rows,
@@ -312,9 +314,9 @@ pub(crate) fn pick_turn_draft(site: Coded, su: ScaleForm, reads: &[Read], bm: us
     guess = GUESS,
     accepts = tx_accepts,
     emits = tessera_linear::f32_only,
-    needs = tx_needs(self.bm, self.book),
+    needs = tx_needs(self.bm, self.book, self.a8),
     order = Order::PerConfig,
-    source = source(tx_entry(self.bm, self.book, self.bits)),
+    source = tx_source(self.bm, self.book, self.bits, self.a8),
     launches = tx_launches,
     load = tx_load,
 )]
@@ -323,20 +325,35 @@ struct PickedTrellisTx {
     bits: u32,
     book: u32,
     bm: usize,
+    a8: u32,
     scales: [ScaleForm; 2],
     /// The read holding the rotated rows.
     turned_at: usize,
+}
+
+fn tx_source(bm: usize, book: u32, bits: u32, a8: u32) -> Source {
+    if a8 != 0 {
+        return Source::metal(
+            a8_text(),
+            tessera_metal_trellis_a8::pick_entry(bm, bits, a8),
+        );
+    }
+    source(tx_entry(bm, book, bits))
 }
 
 fn tx_accepts(p: &PickedTrellisTx, input: usize, form: &dyn Stored) -> bool {
     grouped_accepts(&p.site, p.scales, Some(p.turned_at), input, form)
 }
 
-fn tx_needs(bm: usize, book: u32) -> Needs {
-    let lut = lut_smem(book);
+fn tx_needs(bm: usize, book: u32, a8: u32) -> Needs {
+    let smem = if a8 != 0 {
+        tessera_metal_trellis_a8::pick_smem(bm, a8)
+    } else {
+        DENSE_SMEM + bm * 4 + lut_smem(book)
+    };
     Needs {
         tensor_ops: true,
-        ..Needs::metal(THREADS, DENSE_SMEM + bm * 4 + lut)
+        ..Needs::metal(THREADS, smem)
     }
 }
 
@@ -372,6 +389,7 @@ pub(crate) fn tensor_way(
     reads: &[Read],
     (bits, book): (u32, u32),
     bm: usize,
+    a8: u32,
 ) -> Vec<Draft> {
     // Tensor offsets within a tile are 32-bit signed.
     if i32::try_from(bm * site.k).is_err() {
@@ -381,17 +399,39 @@ pub(crate) fn tensor_way(
     let mut tx_reads = reads.to_vec();
     tx_reads[2] = Read::Draft(0);
     tx_reads.push(Read::Draft(1));
+    let prep = if a8 != 0 {
+        let tiles = max_tiles(site.rows, site.count, bm);
+        let p = tessera_metal_trellis_a8::PickA8Prep {
+            rows: site.rows,
+            k: site.k,
+            count: site.count,
+            repeat: site.repeat,
+            bm,
+            tiles,
+            su_first: site.su_first,
+            su_code: scales[0].code(),
+            su_form: scales[0].name(),
+            su_bytes_per_elem: if scales[0] == ScaleForm::F16 { 2 } else { 4 },
+            mode: a8,
+            text: a8_text(),
+        };
+        let words = tessera_metal_trellis_a8::pick_prep_words(tiles, bm, site.k, a8);
+        Draft::new(p, [reads[0], Read::Draft(0), reads[3]], words).choice(1)
+    } else {
+        pick_turn_draft(site, scales[0], reads, bm).choice(1)
+    };
     let tx = PickedTrellisTx {
         site,
         bits,
         book,
         bm,
+        a8,
         scales,
         turned_at: tx_reads.len() - 1,
     };
     vec![
         group.choice(1),
-        pick_turn_draft(site, scales[0], reads, bm).choice(1),
+        prep,
         Draft::new(tx, tx_reads, site.rows * site.n).choice(1),
     ]
 }

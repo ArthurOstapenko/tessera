@@ -3,12 +3,14 @@
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::{Backend, Compute, form::Weight, form::named};
+use tessera_lower::form::{ActDtype, Weight, named};
+use tessera_lower::{Backend, Compute, Device, Pins, lower};
 use tessera_mem::trellis::INPUT_SIDE;
 use tessera_metal_linear as _;
 use tessera_metal_trellis_a8::entry;
 use tessera_rule_cases::testing::{gpu_runs, int8::int8_turned, trellis::*, tuned};
-use tessera_testkit::{Noise, graphs::turned};
+use tessera_testkit::Noise;
+use tessera_testkit::graphs::turned;
 
 /// Per-row k3, per-block k2p5 and per-row k4, each bit-exact.
 #[test]
@@ -21,17 +23,17 @@ fn a8_turned_parity() {
     for (fname, span, m) in [("k3", 512, 70), ("k2p5", 128, 130), ("k4", 512, 200)] {
         let fname = format!("trellis_{fname}_pmul1x_f16");
         let load = named(&fname).unwrap();
-        let a8 = |p: &_| entries(p, |_| true).contains(&entry(1 + u32::from(span < 512)));
-        let scale = format!("trellis_metal:a8_scale={}", usize::from(span < 512));
-        let knobs = [scale];
-        // Tensor ops also run on chips the gate declines.
+        let sc = usize::from(span < 512);
+        let a8 = |p: &_| entries(p, |_| true).contains(&entry(1 + sc as u32));
+        let knobs = [format!("trellis_metal:a8_scale={sc}")];
         let (mut plat, mut no_tx) = (live.clone(), live.clone());
         (plat.limits.tensor_ops, no_tx.limits.tensor_ops) = (true, false);
         let [on, gated, off] = [&plat, &live, &no_tx].map(|p| {
-            let mut dev = tuned(&pinned(p, Compute::Bf16, &fname), &knobs)
-                .without(load.suffixed("trellis_turned"));
-            dev.pins.act_dtypes.dense = tessera_lower::form::ActDtype::Int8;
-            dev
+            let mut d = tuned(&pinned(p, Compute::Bf16, &fname), &knobs)
+                .without(load.suffixed("trellis_turned"))
+                .without(load.suffixed("trellis_metal"));
+            d.pins.act_dtypes.dense = ActDtype::Int8;
+            d
         });
         assert!(!a8(&low(&g, m as u64, &off)), "{fname}");
         assert_eq!(a8(&low(&g, m as u64, &gated)), live.limits.tensor_ops);
@@ -43,5 +45,58 @@ fn a8_turned_parity() {
         let [suh, svh, x] = ts.map(|t| t.floats().unwrap().to_vec());
         let want = int8_turned(&x, [&suh, &load.unpack_all(&bytes), &svh], span);
         assert!(got == want, "{fname}");
+    }
+}
+
+/// Picked MoE k2p5, k3, and k4 A8 prefill, each bit-exact.
+#[test]
+fn a8_picked_parity() {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
+    if !Device::guess(&settings).platform.limits.tensor_ops {
+        return;
+    }
+    let mut rng = Noise(0xA891);
+    for (tag, k, n, c, rows, sc, want_tx) in [
+        ("k2p5", 512, 128, 4, 200, 0, "tm_picktx_a8tok_k2p5"),
+        ("k2p5", 512, 128, 4, 200, 1, "tm_picktx32_a8blk_k2p5"),
+        ("k3", 2048, 128, 4, 140, 0, "tm_picktx_a8tok_k3"),
+        ("k4", 4096, 128, 2, 100, 0, "tm_picktx_a8tok_k4"),
+    ] {
+        let fname = format!("trellis_{tag}_pmul1x_f16");
+        let mut case = PickedCase::plain([c, 1, k, n], &fname);
+        case.side = INPUT_SIDE;
+        let (g, fix) = (case.graph(), case.fixture(&mut rng));
+        let ids: Vec<u32> = (0..rows).map(|i| ((i * 3 + 1) % c) as u32).collect();
+        let inputs = case.inputs(rows, Some(ids.clone()), &mut rng);
+        let mut dev = Device::guess(&settings)
+            .pinned(Pins::default().pin("w", fix.form))
+            .without(fix.form.suffixed("picked_metal_pf_t"));
+        dev.pins.act_dtypes.moe = ActDtype::Int8;
+        let kb = format!("picked_trellis_metal:a8_scale={sc}");
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &tuned(&dev, &[&kb])).unwrap();
+        assert_eq!(entries(&plan, |r| r == "picked_trellis_metal")[2], want_tx);
+        let got = fix.run(plan, &settings, &inputs);
+        let [wa, suv, svv] =
+            [&fix.ref_w[0], &fix.ref_w[1], &fix.ref_w[2]].map(|t| t.floats().unwrap());
+        let (xv, sp, mut want) = (
+            inputs[0].floats().unwrap(),
+            if sc == 1 { 128 } else { k },
+            Vec::new(),
+        );
+        for (r, &e) in ids.iter().enumerate() {
+            let e = e as usize;
+            want.extend(int8_turned(
+                &xv[r * k..(r + 1) * k],
+                [
+                    &suv[e * k..(e + 1) * k],
+                    &wa[e * n * k..(e + 1) * n * k],
+                    &svv[e * n..(e + 1) * n],
+                ],
+                sp,
+            ));
+        }
+        assert_eq!(got, want, "{fname} k={k} sc={sc}");
     }
 }

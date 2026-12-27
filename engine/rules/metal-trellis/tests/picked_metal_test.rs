@@ -51,7 +51,6 @@ fn picked_graph_experts(count: usize, rotated: bool, post: u32, repeat: usize) -
 /// Picked experts graph with `[inputs, outputs]` per expert.
 fn picked_graph_sized(io: [usize; 2], c: usize, turned: bool, p: u32, r: usize) -> Graph {
     let [k, n, experts, top_k] = [io[0], io[1], c, r].map(|v| v as u64);
-    let post = POSTS[p as usize];
     trellis_pick(&TrellisPick {
         experts,
         top_k,
@@ -59,7 +58,7 @@ fn picked_graph_sized(io: [usize; 2], c: usize, turned: bool, p: u32, r: usize) 
         n,
         max_rows: 256,
         turned,
-        post,
+        post: POSTS[p as usize],
     })
 }
 
@@ -514,12 +513,7 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let pick = |k: &str| fixed_k.map_or_else(|| entry(k), |w| format!("tm_{k}_{book}_{w}_t"));
     let direct = fixed_k.map_or_else(|| entry("pickmix"), |w| format!("tm_pick_{book}_{w}_t"));
     let [split, grp, grp_sk] = ["pick_sk", "pickgrp", "pickgrp_sk"].map(pick);
-    let fixed_tx = match (book, form.split('_').nth(1)) {
-        ("mul1" | "pmul1xf16", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
-        ("mul1f16", Some(k @ "k6")) => Some(k),
-        ("q7x", Some(k @ ("k1" | "k1p25"))) => Some(k),
-        _ => None,
-    };
+    let fixed_tx = fixed_k.filter(|_| book != "pmcgx");
     let tx_entry = |kind: &str| match fixed_tx {
         Some(k) if book != "mul1" || kind == "picktx" => format!("tm_{kind}_{book}_{k}_t"),
         _ => entry(kind),
@@ -679,4 +673,28 @@ fn compact_scales() {
         plat.limits.tensor_ops = false;
         check_compact_parity(&(settings, plat), spec, fname, &cases[4..]);
     }
+}
+
+#[test]
+fn picked_a8_dispatch() {
+    let f = named("trellis_k2p5_pmul1x_f16").unwrap();
+    let (g, m5) = (picked_graph_sized([512, 128], 4, true, 0, 1), m5_max());
+    let base = Device::guess(&host())
+        .on(m5.clone())
+        .pinned(Pins::default().pin("codes", f))
+        .without(f.suffixed("picked_metal_pf_t"));
+    let mut a8 = base.clone();
+    a8.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+    let blk = tuned(&a8, &["picked_trellis_metal:a8_scale=1"]);
+    let pe = |d: &Device| entries(&lower(&g, 0, &[(Rows, 200)], d).unwrap());
+    for (d, w) in [
+        (&base, ["tm_pick_turn_x", "tm_picktx_pmul1xf16_k2p5_t"]),
+        (&a8, ["tm_picka8_prep_tok", "tm_picktx_a8tok_k2p5"]),
+        (&blk, ["tm_picka8_prep_blk", "tm_picktx32_a8blk_k2p5"]),
+    ] {
+        assert_eq!(pe(d)[1..], w);
+    }
+    let mut no_tx = m5;
+    no_tx.limits.tensor_ops = false;
+    assert!(!pe(&a8.on(no_tx)).iter().any(|e| e.contains("a8")));
 }

@@ -59,6 +59,165 @@ pub fn prep_words(m: usize, k: usize, mode: u32) -> usize {
     rows * k / 4 + scales
 }
 
+/// Group memory for picked A8 matmul of height `bm`.
+pub fn pick_smem(bm: usize, mode: u32) -> usize {
+    let rs = if mode == 2 { 2 * bm * 4 } else { bm * 4 };
+    2 * 128 * 72 + rs + bm * 4
+}
+
+/// Picked A8 prep words: tiled int8 rows, then scales.
+pub fn pick_prep_words(tiles: usize, bm: usize, k: usize, mode: u32) -> usize {
+    let rows = tiles * bm;
+    let scales = if mode == 2 { rows * (k / BLOCK) } else { rows };
+    rows * k / 4 + scales
+}
+
+/// Picked matmul entry for tile height, `bits`, and `mode`.
+pub fn pick_entry(bm: usize, bits: u32, mode: u32) -> &'static str {
+    let tier = match bm {
+        16 => 0,
+        32 => 1,
+        64 if mode == 1 => 2,
+        _ => panic!("unsupported picked A8 bm {bm} mode {mode}"),
+    };
+    const TOK_FIXED: &[(u32, [&str; 3])] = &[
+        (
+            4,
+            [
+                "tm_picktx16_a8tok_k2",
+                "tm_picktx32_a8tok_k2",
+                "tm_picktx_a8tok_k2",
+            ],
+        ),
+        (
+            5,
+            [
+                "tm_picktx16_a8tok_k2p5",
+                "tm_picktx32_a8tok_k2p5",
+                "tm_picktx_a8tok_k2p5",
+            ],
+        ),
+        (
+            6,
+            [
+                "tm_picktx16_a8tok_k3",
+                "tm_picktx32_a8tok_k3",
+                "tm_picktx_a8tok_k3",
+            ],
+        ),
+        (
+            8,
+            [
+                "tm_picktx16_a8tok_k4",
+                "tm_picktx32_a8tok_k4",
+                "tm_picktx_a8tok_k4",
+            ],
+        ),
+    ];
+    const BLK_FIXED: &[(u32, [&str; 2])] = &[
+        (4, ["tm_picktx16_a8blk_k2", "tm_picktx32_a8blk_k2"]),
+        (5, ["tm_picktx16_a8blk_k2p5", "tm_picktx32_a8blk_k2p5"]),
+        (6, ["tm_picktx16_a8blk_k3", "tm_picktx32_a8blk_k3"]),
+        (8, ["tm_picktx16_a8blk_k4", "tm_picktx32_a8blk_k4"]),
+    ];
+    if mode == 2 {
+        if let Some((_, row)) = BLK_FIXED.iter().find(|&&(b, _)| b == bits) {
+            return row[tier];
+        }
+        return ["tm_picktx16_a8_blk", "tm_picktx32_a8_blk"][tier];
+    }
+    if let Some((_, row)) = TOK_FIXED.iter().find(|&&(b, _)| b == bits) {
+        return row[tier];
+    }
+    [
+        "tm_picktx16_a8_tok",
+        "tm_picktx32_a8_tok",
+        "tm_picktx_a8_tok",
+    ][tier]
+}
+
+/// Rotates picked tile rows and quantizes them to int8.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "picked_metal_prep_a8",
+    sizes = [self.rows, self.k, self.count, self.repeat, self.bm, self.mode as usize],
+    work = self.rows * self.k,
+    accepts = pick_prep_accepts,
+    emits = f32_only,
+    needs = Needs::metal(THREADS, if self.mode == 2 { 0 } else { (THREADS / 32) * 4 }),
+    order = Order::PerConfig,
+    source = Source::metal(self.text, if self.mode == 2 { "tm_picka8_prep_blk" } else { "tm_picka8_prep_tok" }),
+    launches = pick_prep_launches,
+    load = pick_prep_load,
+    shared,
+)]
+pub struct PickA8Prep {
+    pub rows: usize,
+    pub k: usize,
+    pub count: usize,
+    pub repeat: usize,
+    pub bm: usize,
+    pub tiles: usize,
+    pub su_first: usize,
+    pub su_code: u32,
+    pub su_form: &'static str,
+    pub su_bytes_per_elem: usize,
+    pub mode: u32,
+    pub text: &'static str,
+}
+
+fn pick_prep_accepts(p: &PickA8Prep, input: usize, form: &dyn Stored) -> bool {
+    if input == 2 {
+        form.name() == p.su_form
+    } else {
+        form.name() == "f32"
+    }
+}
+
+fn pick_prep_load(p: &PickA8Prep, _: usize) -> Option<Load> {
+    let kb = p.k / BLOCK;
+    let passes = if p.mode == 1 && kb > 32 { 2.0 } else { 1.0 };
+    let across = if p.mode == 2 { kb } else { p.bm };
+    let su_bytes = if p.su_code == 2 {
+        (2 * p.count * kb) as f64
+    } else {
+        (p.su_bytes_per_elem * p.count * p.k) as f64
+    };
+    Some(Load {
+        threads: across * p.tiles * THREADS,
+        group: THREADS,
+        trips: if p.mode == 2 {
+            1.0
+        } else {
+            kb.div_ceil(THREADS / 32) as f64 * passes
+        },
+        reads: vec![
+            (4 * (p.rows / p.repeat) * p.k) as f64 * passes,
+            (4 * (1 + 3 * p.tiles + p.rows)) as f64,
+            su_bytes * passes,
+        ],
+        written: (4 * pick_prep_words(p.tiles, p.bm, p.k, p.mode)) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn pick_prep_launches(p: &PickA8Prep, step: &Step) -> Vec<Launch> {
+    let across = if p.mode == 2 { p.k / BLOCK } else { p.bm };
+    let mut args = vec![
+        step.read(0),
+        step.read(1),
+        Arg::at(step.reads[2], p.su_first * p.k),
+        step.out(),
+    ];
+    for c in [p.rows, p.k, p.count, p.repeat, p.bm] {
+        args.push(Arg::count(c));
+    }
+    args.push(Arg::value(&p.su_code));
+    let shape = Shape::grid((across, p.tiles), THREADS);
+    vec![Launch { args, shape }]
+}
+
 /// Rotates rows and quantizes them to int8 with their scales.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -87,7 +246,7 @@ fn f32_reads(_: &A8Prep, _: usize, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
-fn f32_only(_: &A8Prep, form: &dyn Stored) -> bool {
+fn f32_only<T>(_: &T, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
