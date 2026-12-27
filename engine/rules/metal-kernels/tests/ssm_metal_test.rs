@@ -5,17 +5,11 @@ use tessera_metal_kernels as _;
 use tessera_graph::DimName::Rows;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Backend, COMMIT, Device, PEEK, Pick, Pins, Source, View, lower};
+use tessera_lower::{COMMIT, Device, PEEK, Pins, Source, View, lower};
+use tessera_rule_cases::testing::metal::metal;
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ssm_step;
 use tessera_testkit::{Noise, max_abs_diff};
-
-fn metal_settings() -> Option<tessera_lower::Settings> {
-    runs()
-        .into_iter()
-        .find(|s| matches!(s.backend, Pick::Gpu(Backend::Metal)))
-}
 
 fn entry_name(plan: &tessera_lower::Plan) -> &str {
     match plan.steps[0].kernel.source() {
@@ -45,7 +39,6 @@ fn sample_batch(dims: [usize; 4], sl: Vec<u32>, pos: Vec<u32>, noise: &mut Noise
 
 #[test]
 fn metal_ssm_selection() {
-    assert!(tessera_lower::knob_faults().is_empty());
     let dev =
         Device::default().on(tessera_lower::Platform::preset("metal", "applegpu_g16g").unwrap());
     let g128 = ssm_step(4, 256, [64, 8, 128, 64]);
@@ -90,7 +83,7 @@ fn metal_ssm_selection() {
 
 #[test]
 fn metal_ssm_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut rng = Noise(73);

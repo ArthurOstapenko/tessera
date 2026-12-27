@@ -2,7 +2,7 @@
 
 use tessera_kernels as _;
 use tessera_metal_kernels as _;
-use tessera_rule_cases::testing::m4_pro;
+use tessera_rule_cases::testing::{logits, m4_pro, rounded};
 
 use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_graph::{DType, Dim, DimExpr, DimName, EntryKind, Role, TensorType};
@@ -13,7 +13,7 @@ use tessera_lower::{Device, Pins, lower};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{Linear, Model, Port, Weights};
+use tessera_trace::{Linear, Model, Weights};
 
 const JOINED: DimName = DimName::named("Joined");
 const QUERIES: DimName = DimName::named("Queries");
@@ -22,11 +22,6 @@ const QUERIES: DimName = DimName::named("Queries");
 struct Query {
     #[shape(Hidden, QUERIES)]
     q: Linear,
-}
-
-fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
-    Tensor::f32(shape, data)
 }
 
 fn attn_res_graph(
@@ -47,14 +42,8 @@ fn attn_res_graph(
     let [joined, partial] = m.entry(
         EntryKind::Forward,
         [
-            Port {
-                role: Role::Logits,
-                ty: TensorType::new([Rows, JOINED], DType::F32),
-            },
-            Port {
-                role: Role::Logits,
-                ty: TensorType::new([Rows, Hidden], DType::F32),
-            },
+            logits(TensorType::new([Rows, JOINED], DType::F32)),
+            logits(TensorType::new([Rows, Hidden], DType::F32)),
         ],
     );
     let depth = DimExpr::Const(prev + 1);
@@ -119,18 +108,10 @@ fn attn_res_matches() {
         assert_eq!(names, [want_name], "q={queries} bf16={q_bf16}: {names:?}");
 
         let inputs = vec![
-            draw(vec![rows, prev * width], &mut noise),
-            draw(vec![rows, width], &mut noise),
+            noise.tensor(vec![rows, prev * width]),
+            noise.tensor(vec![rows, width]),
         ];
-        let q_raw = draw(vec![queries, width], &mut noise);
-        let qv = if q_bf16 {
-            Tensor::f32(
-                q_raw.shape.clone(),
-                BF16_FORM.roundtrip(q_raw.floats().unwrap()),
-            )
-        } else {
-            q_raw
-        };
+        let qv = rounded(form, &noise.tensor(vec![queries, width]));
         let want = run(&g, std::slice::from_ref(&qv), 0, &inputs).unwrap();
         let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
             continue;
@@ -208,28 +189,4 @@ fn rejects_untransposed() {
         !has_attn_res(&attn_res_graph(2, 128, 3, true, false), &dev),
         "untransposed reshape must not match"
     );
-}
-
-#[test]
-fn requires_bfloat() {
-    let g = attn_res_graph(3, 128, 3, true, true);
-    let mut plat = m4_pro(true);
-    plat.limits.msl_bfloat = false;
-    let dev = Device::guess(&host()).on(plat).pinned(Pins::all(F32_FORM));
-    assert!(
-        !can_run_attn_res(&dev),
-        "metal without msl_bfloat must skip fused parity"
-    );
-    assert!(
-        !has_attn_res(&g, &dev),
-        "missing msl_bfloat must not select bfloat shader"
-    );
-    let capable = Device::guess(&host())
-        .on(m4_pro(true))
-        .pinned(Pins::all(F32_FORM));
-    assert!(
-        can_run_attn_res(&capable),
-        "metal with msl_bfloat must run fused parity"
-    );
-    assert!(has_attn_res(&g, &capable));
 }

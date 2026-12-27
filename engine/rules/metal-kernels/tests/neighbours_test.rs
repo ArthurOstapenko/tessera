@@ -8,7 +8,7 @@ use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{Act, DType, Graph, Op, PathSeg, Port, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, Load as Stored, Weight};
-use tessera_lower::{Backend, Device, Pins, Platform, Source, lower};
+use tessera_lower::{Backend, Device, Pins, Platform, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{Near, near, push_node};
@@ -36,14 +36,8 @@ fn neighbours_metal_matches_cpu() {
                 .map(|i| ((i / 9 + i % 9) % (pixels + 2)) as f32)
                 .collect(),
         );
-        let w = Tensor::f32(
-            vec![width, 9 * width],
-            (0..width * 9 * width).map(|_| noise.draw()).collect(),
-        );
-        let x = Tensor::f32(
-            vec![seqs, pixels, width],
-            (0..seqs * pixels * width).map(|_| noise.draw()).collect(),
-        );
+        let w = noise.tensor(vec![width, 9 * width]);
+        let x = noise.tensor(vec![seqs, pixels, width]);
         let weights = [ids.clone(), w.clone()];
         let want = run(&g, &weights, 0, &[x.clone(), x.clone()]).unwrap();
         let pins = if w_form.name() == "f32" {
@@ -222,10 +216,7 @@ fn near_metal_selection() {
             .iter()
             .find(|s| s.kernel.name() == rule)
             .unwrap_or_else(|| panic!("missing {rule} for {want_entry}: {names:?}"));
-        let Source::Fixed { entry, .. } = step.kernel.source() else {
-            panic!("expected fixed source for {rule}");
-        };
-        assert_eq!(entry, want_entry);
+        assert_eq!(step.kernel.source().entry(), want_entry);
         assert!(!names.contains(&"map"), "unfused bias: {names:?}");
         assert!(!names.contains(&"join"), "unpeeled concat: {names:?}");
     }
@@ -421,10 +412,11 @@ fn metal_yolo_parity() {
                 let ex = tessera_lower::explain(&g, 0, &[(Rows, 1)], &dev).unwrap();
                 panic!("missing near_metal_f16: {names:?}\n{ex:#?}");
             });
-        let Source::Fixed { entry, .. } = step.kernel.source() else {
-            panic!("expected fixed source");
-        };
-        assert_eq!(entry, want_entry, "pixels={pixels} width={width}");
+        assert_eq!(
+            step.kernel.source().entry(),
+            want_entry,
+            "pixels={pixels} width={width}"
+        );
         assert_eq!(
             names.contains(&"near_metal_reduce"),
             want_reduce,

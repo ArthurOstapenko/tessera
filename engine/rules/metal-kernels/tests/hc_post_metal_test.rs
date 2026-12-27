@@ -8,11 +8,12 @@ use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Knobs, Pins, Settings, Shape, Source, lower};
+use tessera_lower::{Device, Knobs, Pins, Settings, lower};
+use tessera_rule_cases::testing::metal::metal;
+use tessera_rule_cases::testing::{grid, logits, rounded};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{Linear, Model, Port, Vector, Weights};
+use tessera_trace::{Linear, Model, Vector, Weights};
 
 const HC: DimName = DimName::named("Hc");
 const INJ: DimName = DimName::named("Inj");
@@ -31,12 +32,6 @@ struct InjW {
     inj_w: Linear,
 }
 
-fn metal_settings() -> Option<Settings> {
-    runs()
-        .into_iter()
-        .find(|s| Device::guess(s).platform.backend == "metal")
-}
-
 fn build_graph(
     max_rows: u64,
     hc: u64,
@@ -45,10 +40,6 @@ fn build_graph(
     with_norm: bool,
     inj_cfg: Option<(u64, [f32; 2], bool)>,
 ) -> Graph {
-    let port = |ty| Port {
-        role: Role::Logits,
-        ty,
-    };
     let mut dims = vec![
         Dim::bounded(Rows, max_rows),
         Dim::fixed(HC, hc),
@@ -68,11 +59,11 @@ fn build_graph(
         let [hyper, y, inj, y2, gate] = m.entry(
             EntryKind::Forward,
             [
-                port(h_ty),
-                port(y_ty.clone()),
-                port(i_ty),
-                port(y_ty),
-                port(g_ty),
+                logits(h_ty),
+                logits(y_ty.clone()),
+                logits(i_ty),
+                logits(y_ty),
+                logits(g_ty),
             ],
         );
         (
@@ -81,7 +72,10 @@ fn build_graph(
             inj,
         )
     } else {
-        let [hyper, y, inj] = m.entry(EntryKind::Forward, [port(h_ty), port(y_ty), port(i_ty)]);
+        let [hyper, y, inj] = m.entry(
+            EntryKind::Forward,
+            [logits(h_ty), logits(y_ty), logits(i_ty)],
+        );
         (hyper, y, inj)
     };
     let y_ex = y_eff
@@ -126,20 +120,15 @@ fn post_graph(max_rows: u64, hc: u64, hidden: u64, gated: bool, with_norm: bool)
     build_graph(max_rows, hc, hidden, gated, with_norm, None)
 }
 
-fn rand_f32(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| rng.draw() * 0.5).collect())
-}
-
 fn make_inputs(rows: usize, hc: usize, hidden: usize, gated: bool, rng: &mut Noise) -> Vec<Tensor> {
     let mut ins = vec![
-        rand_f32(vec![rows, hc, hidden], rng),
-        rand_f32(vec![rows, hidden], rng),
-        rand_f32(vec![rows, hc], rng),
+        rng.scaled(&[rows, hc, hidden], false, 0.5),
+        rng.scaled(&[rows, hidden], false, 0.5),
+        rng.scaled(&[rows, hc], false, 0.5),
     ];
     if gated {
-        ins.push(rand_f32(vec![rows, hidden], rng));
-        ins.push(rand_f32(vec![rows, 1], rng));
+        ins.push(rng.scaled(&[rows, hidden], false, 0.5));
+        ins.push(rng.scaled(&[rows, 1], false, 0.5));
     }
     ins
 }
@@ -239,9 +228,7 @@ fn check_case(
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
     assert_eq!(plan.steps.len(), 1, "{dims:?} {flags:?}");
     let step = &plan.steps[0];
-    let Shape::Grid { threads, .. } = step.kernel.launches(step)[0].shape else {
-        panic!("grid");
-    };
+    let (_, _, threads) = grid(step);
     if let Some(wt) = want_threads {
         assert_eq!(threads, wt, "{dims:?} {flags:?}");
     }
@@ -256,17 +243,10 @@ fn check_case(
         (true, false, false, false) => "mhcp_post_norm_scalar_plain",
         (false, _, _, false) => unreachable!(),
     };
-    let Source::Fixed { entry, .. } = step.kernel.source() else {
-        panic!("fixed");
-    };
-    assert_eq!(entry, want, "{dims:?} {flags:?}");
+    assert_eq!(step.kernel.source().entry(), want, "{dims:?} {flags:?}");
     let ins = make_inputs(rows, hc, hidden, gated, rng);
     let weights = if with_norm {
-        let w = rand_f32(vec![hc * hidden], rng);
-        vec![Tensor::f32(
-            w.shape.clone(),
-            form.roundtrip(w.floats().unwrap()),
-        )]
+        vec![rounded(form, &rng.scaled(&[hc * hidden], false, 0.5))]
     } else {
         vec![]
     };
@@ -347,7 +327,7 @@ fn check_edge_case(settings: &Settings, rows: usize, hidden: usize, gated: bool,
 
 #[test]
 fn hc_post_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut rng = Noise(0x5a17_c0de);
@@ -398,7 +378,7 @@ fn hc_post_parity() {
 
 #[test]
 fn hc_post_large() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let (mut rng, rows, hc, hidden) = (Noise(0x8192_beef), 8192usize, 4usize, 2048usize);
@@ -406,8 +386,7 @@ fn hc_post_large() {
     for gated in [false, true] {
         let g = post_graph(rows as u64, hc as u64, hidden as u64, gated, true);
         let ins = make_inputs(rows, hc, hidden, gated, &mut rng);
-        let w = rand_f32(vec![hc * hidden], &mut rng);
-        let w = Tensor::f32(w.shape.clone(), BF16_FORM.roundtrip(w.floats().unwrap()));
+        let w = rounded(BF16_FORM, &rng.scaled(&[hc * hidden], false, 0.5));
         let exec = |n: usize, xs: &[Tensor]| {
             let plan = lower(&g, 0, &[(Rows, n as u64)], &dev).unwrap();
             let mut r = open(plan, &settings).unwrap();
@@ -442,7 +421,7 @@ fn hc_post_large() {
 
 #[test]
 fn hc_post_edges() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     for &(rows, hidden, gated, with_inj) in &[
@@ -466,7 +445,7 @@ fn hc_post_edges() {
 
 #[test]
 fn hc_post_inj_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut rng = Noise(0x9157_cafe);
@@ -498,17 +477,11 @@ fn hc_post_inj_parity() {
         let dev = Device::guess(&settings).pinned(Pins::all(form));
         let plan = lower(&g, 0, &[(Rows, r as u64)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1, "{r}x{h}x{n}");
-        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-            panic!("fixed")
-        };
-        assert_eq!(entry, want, "{r}x{h}x{n}");
+        assert_eq!(plan.steps[0].kernel.source().entry(), want, "{r}x{h}x{n}");
         let ins = make_inputs(r, 4, h, gated, &mut rng);
         let ws: Vec<_> = [vec![4 * h], vec![n, 4 * h]]
             .into_iter()
-            .map(|sh| {
-                let t = rand_f32(sh, &mut rng);
-                Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap()))
-            })
+            .map(|sh| rounded(form, &rng.scaled(&sh, false, 0.5)))
             .collect();
         eval_parity(&settings, &g, plan, &ws, &ins, &format!("{r}x{h}x{n}"));
     }

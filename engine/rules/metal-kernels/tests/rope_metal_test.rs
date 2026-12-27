@@ -7,17 +7,12 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimName, Graph, Mask, Pairs, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{
-    Backend, Compute, Device, Limits, Pins, Plan, Platform, Settings, explain, lower,
-};
+use tessera_lower::{Compute, Device, Limits, Pins, Plan, Platform, Settings, explain, lower};
+use tessera_rule_cases::testing::metal::metal;
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Model, Norm, Port, Role, Weights, declare};
-
-fn metal_settings() -> Option<Settings> {
-    runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal))
-}
 
 #[derive(Weights)]
 struct NormW {
@@ -163,7 +158,7 @@ fn assert_high_rows(
 #[test]
 fn rope_metal_matches_cpu() {
     assert!(include_str!("../src/rope.metal").contains("tessera:safe_math"));
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut noise = Noise(83);
@@ -280,7 +275,7 @@ fn norm_case(
 
 #[test]
 fn norm_rope_matches() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut noise = Noise(197);
@@ -444,10 +439,7 @@ fn norm_rope_fast_path() {
 fn rope_high_position_phase() {
     let mut noise = Noise(47);
     let (rows, heads, dim) = (3usize, 4usize, 128usize);
-    let x_val = Tensor::f32(
-        vec![rows, heads, dim],
-        (0..rows * heads * dim).map(|_| noise.draw()).collect(),
-    );
+    let x_val = noise.tensor(vec![rows, heads, dim]);
     let p_val = Tensor::u32(vec![rows], vec![0, 131_072, 1_000_001]);
     let views = [x_val.view(), p_val.view()];
     for pairs in [Pairs::Halves, Pairs::Adjacent] {
@@ -487,10 +479,7 @@ fn check_mrope_case(dim: usize, axes: usize, sec: [u32; 3], inter: bool, want_k:
         false,
         Some((axes, sec, inter)),
     );
-    let x_val = Tensor::f32(
-        vec![rows, 2, dim],
-        (0..rows * 2 * dim).map(|_| noise.draw()).collect(),
-    );
+    let x_val = noise.tensor(vec![rows, 2, dim]);
     let c_val = Tensor::u32(
         vec![rows, axes],
         raw.iter().flat_map(|r| &r[..axes]).copied().collect(),
@@ -604,7 +593,7 @@ fn check_flash_runs(
 
 #[test]
 fn flash_metal_matches() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(123);

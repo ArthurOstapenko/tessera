@@ -196,16 +196,7 @@ fn dflash_bridge_metal() {
     let mut metals = tessera_run_device::testing::runs();
     metals.retain(|s| s.gpu() == Some(Backend::Metal));
     let mut rng = Noise(13579);
-    let mut draw = |shape: &[usize], dt: DType| {
-        let vals: Vec<f32> = (0..shape.iter().product())
-            .map(|_| rng.draw() * 0.5)
-            .collect();
-        if dt == DType::Bf16 {
-            to_bf16(shape.to_vec(), &vals)
-        } else {
-            IT::f32(shape.to_vec(), vals)
-        }
-    };
+    let mut draw = |shape: &[usize], dt: DType| rng.scaled(shape, dt == DType::Bf16, 0.5);
     let tok = IT::u32(vec![8], vec![1, 3, 5, 7, 99, 2, 4, 6]);
     let mut cand_v: Vec<u32> = (0..24).map(|i| i % 12).collect();
     cand_v[3] = 77;
@@ -343,12 +334,7 @@ fn dflash_bridge_metal() {
     }
     // Verify max rn_warps on GPU.
     let mut r_rn = Noise(24680);
-    let mut draw_f32 = |shape: &[usize]| {
-        let vals: Vec<f32> = (0..shape.iter().product())
-            .map(|_| r_rn.draw() * 0.5)
-            .collect();
-        IT::f32(shape.to_vec(), vals)
-    };
+    let mut draw_f32 = |shape: &[usize]| r_rn.scaled(shape, false, 0.5);
     for cfg in &metals {
         let mut d = Device::guess(cfg)
             .pinned(Pins::all(F32_FORM).activations(F32_FORM).outputs(F32_FORM))

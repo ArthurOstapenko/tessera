@@ -7,8 +7,9 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::{Device, Pins, Settings, lower};
 use tessera_metal_kernels as _;
 use tessera_rule_cases::testing::m4_pro;
+use tessera_rule_cases::testing::metal::metal;
 use tessera_run::open;
-use tessera_run_device::testing::{host, runs};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Model, Norm, Port, Tensor as TrTensor, Vector, Weights};
 
@@ -137,11 +138,6 @@ fn build_graph(rows: u64, streams: u64, dim: u64, pat: Pattern) -> Graph {
     }
 }
 
-fn fill(rng: &mut Noise, sh: &[usize], scale: f32) -> Tensor {
-    let n: usize = sh.iter().product();
-    Tensor::f32(sh.to_vec(), (0..n).map(|_| rng.draw() * scale).collect())
-}
-
 fn all_pins(form: &'static dyn Load) -> Pins {
     Pins::all(form).activations(form).outputs(form)
 }
@@ -178,16 +174,16 @@ fn check_parity(
     (max_diff, min_cos): (f32, f32),
 ) {
     let wt = vec![
-        fill(rng, &[streams], 0.8),
-        fill(rng, &[streams], 0.8),
-        fill(rng, &[streams], 0.8),
-        fill(rng, &[dim], 0.5),
-        fill(rng, &[dim], 0.5),
+        rng.scaled(&[streams], false, 0.8),
+        rng.scaled(&[streams], false, 0.8),
+        rng.scaled(&[streams], false, 0.8),
+        rng.scaled(&[dim], false, 0.5),
+        rng.scaled(&[dim], false, 0.5),
     ];
-    let s_in = fill(rng, &[rows, streams, dim], 0.5);
+    let s_in = rng.scaled(&[rows, streams, dim], false, 0.5);
     let ins = match pat {
         Pattern::ReadOnly | Pattern::ReadAndNorm => vec![s_in],
-        _ => vec![s_in, fill(rng, &[rows, dim], 0.5)],
+        _ => vec![s_in, rng.scaled(&[rows, dim], false, 0.5)],
     };
     let g = build_graph(rows as u64, streams as u64, dim as u64, pat);
     let got = exec_metal(&g, dev, s, &wt, &ins, want);
@@ -236,13 +232,10 @@ fn wide_plans() {
 
 #[test]
 fn wide_parity() {
-    let Some(s) = runs().into_iter().find(|r| r.gpu().is_some()) else {
+    let Some(s) = metal() else {
         return;
     };
     let base = Device::guess(&s);
-    if base.platform.backend != "metal" {
-        return;
-    }
     let mut rng = Noise(0x51A0_0777);
     for (form, tol) in [(F32_FORM, (5e-5, 0.999999)), (BF16_FORM, (3e-2, 0.9998))] {
         let dev = base.clone().pinned(all_pins(form));
@@ -301,15 +294,15 @@ fn wide_parity() {
     let f32d = base.pinned(all_pins(F32_FORM));
     let g_hi = build_graph(2, 3, 128, Pattern::FusedKeepStreams);
     let wt_hi = [
-        fill(&mut rng, &[3], 0.5),
-        fill(&mut rng, &[3], 0.5),
-        fill(&mut rng, &[3], 0.5),
-        fill(&mut rng, &[128], 1.0),
-        fill(&mut rng, &[128], 1.0),
+        rng.scaled(&[3], false, 0.5),
+        rng.scaled(&[3], false, 0.5),
+        rng.scaled(&[3], false, 0.5),
+        rng.scaled(&[128], false, 1.0),
+        rng.scaled(&[128], false, 1.0),
     ];
     let ins_hi = [
-        fill(&mut rng, &[2, 3, 128], 1e20),
-        fill(&mut rng, &[2, 128], 1e20),
+        rng.scaled(&[2, 3, 128], false, 1e20),
+        rng.scaled(&[2, 128], false, 1e20),
     ];
     let got_hi = exec_metal(&g_hi, &f32d, &s, &wt_hi, &ins_hi, KS[3]);
     assert!(
@@ -328,14 +321,14 @@ fn wide_parity() {
     let g1 = build_graph(1, 3, 3072, Pattern::FusedKeepStreams);
     let g8 = build_graph(8, 3, 3072, Pattern::FusedKeepStreams);
     let wt_b = [
-        fill(&mut rng, &[3], 0.8),
-        fill(&mut rng, &[3], 0.8),
-        fill(&mut rng, &[3], 0.8),
-        fill(&mut rng, &[3072], 0.5),
-        fill(&mut rng, &[3072], 0.5),
+        rng.scaled(&[3], false, 0.8),
+        rng.scaled(&[3], false, 0.8),
+        rng.scaled(&[3], false, 0.8),
+        rng.scaled(&[3072], false, 0.5),
+        rng.scaled(&[3072], false, 0.5),
     ];
-    let s8 = fill(&mut rng, &[8, 3, 3072], 0.5);
-    let u8 = fill(&mut rng, &[8, 3072], 0.5);
+    let s8 = rng.scaled(&[8, 3, 3072], false, 0.5);
+    let u8 = rng.scaled(&[8, 3072], false, 0.5);
     let s1 = Tensor::f32(vec![1, 3, 3072], s8.floats().unwrap()[..3 * 3072].to_vec());
     let u1 = Tensor::f32(vec![1, 3072], u8.floats().unwrap()[..3072].to_vec());
     let o1 = exec_metal(&g1, &bf, &s, &wt_b, &[s1.clone(), u1.clone()], KS[3]);

@@ -8,16 +8,14 @@ use tessera_graph::{DType, Dim, DimName, Placement, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::module::module;
-use tessera_lower::{Backend, Device, Pins, Settings, Source, lower};
+use tessera_lower::{Backend, Device, Pins, lower};
+use tessera_rule_cases::testing::metal::metal;
+use tessera_rule_cases::testing::{as_f32, logits};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{Bias, Gates, Route, route};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
-
-fn metal_settings() -> Option<Settings> {
-    runs().into_iter().find(|s| s.gpu() == Some(Backend::Metal))
-}
 
 fn stress_data(rows: usize, width: usize) -> Vec<f32> {
     let mut noise = Noise(97);
@@ -58,7 +56,7 @@ fn stress_data(rows: usize, width: usize) -> Vec<f32> {
 
 #[test]
 fn argmax_metal_matches_cpu() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let cases: &[(usize, usize, usize, &str)] = &[
@@ -166,17 +164,9 @@ fn route_tensor(bf16: bool, shape: Vec<usize>, vals: Vec<f32>) -> Tensor {
     }
 }
 
-fn as_f32(t: &Tensor) -> Vec<f32> {
-    if let Ok(fs) = t.floats() {
-        return fs.to_vec();
-    }
-    let n: usize = t.shape.iter().product();
-    (0..n).map(|i| BF16_FORM.unpack(t.bytes(), i)).collect()
-}
-
 #[test]
 fn metal_route_parity() {
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut rng = Noise(0x2026_1206);
@@ -225,16 +215,10 @@ fn metal_route_parity() {
         };
         let dev = Device::guess(&settings).pinned(pins);
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        let entries: Vec<_> = plan
-            .steps
-            .iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
-            })
-            .collect();
+        let entry = |s: &tessera_lower::Step| s.kernel.source().entry().to_owned();
+        let entries: Vec<_> = plan.steps.iter().map(entry).collect();
         assert!(
-            entries.contains(&want_entry),
+            entries.iter().any(|e| e == want_entry),
             "{rows}x{width}x{top_k} bf16={bf16}: got {entries:?}"
         );
         let w = width as usize;
@@ -343,14 +327,8 @@ fn batched_graph(batches: u64, n: u64, k: u64, act_in: bool) -> tessera_trace::G
     let [x, w] = m.entry(
         EntryKind::Forward,
         [
-            Port {
-                role: Role::Logits,
-                ty: TensorType::new([Heads, Rows, Hidden], DType::F32),
-            },
-            Port {
-                role: Role::Logits,
-                ty: TensorType::new([Heads, OUT, Hidden], DType::F32),
-            },
+            logits(TensorType::new([Heads, Rows, Hidden], DType::F32)),
+            logits(TensorType::new([Heads, OUT, Hidden], DType::F32)),
         ],
     );
     let y = if act_in {
@@ -375,14 +353,8 @@ fn batched_metal_matches_cpu() {
     ];
     for (batches, rows, n, k) in cases {
         let g = batched_graph(batches as u64, n as u64, k as u64, false);
-        let x = Tensor::f32(
-            vec![batches, rows, k],
-            (0..batches * rows * k).map(|_| draws.draw()).collect(),
-        );
-        let w = Tensor::f32(
-            vec![batches, n, k],
-            (0..batches * n * k).map(|_| draws.draw()).collect(),
-        );
+        let x = draws.tensor(vec![batches, rows, k]);
+        let w = draws.tensor(vec![batches, n, k]);
         let want = run(&g, &[], 0, &[x.clone(), w.clone()]).unwrap();
         let file = module("kernels/batched", Backend::Metal).unwrap();
         let tunes = file.sweep();
@@ -418,22 +390,14 @@ fn batched_metal_matches_cpu() {
 #[test]
 fn batched_metal_f16_parity() {
     use tessera_lower::form::F16_FORM;
-    let Some(settings) = metal_settings() else {
+    let Some(settings) = metal() else {
         return;
     };
     let mut draws = Noise(197);
     for (batches, rows, n, k) in [(2usize, 64, 64, 64), (2, 37, 41, 50)] {
         let g = batched_graph(batches as u64, n as u64, k as u64, true);
-        let x = Tensor::f32(
-            vec![batches, rows, k],
-            (0..batches * rows * k)
-                .map(|_| draws.draw() * 0.5)
-                .collect(),
-        );
-        let w = Tensor::f32(
-            vec![batches, n, k],
-            (0..batches * n * k).map(|_| draws.draw() * 0.5).collect(),
-        );
+        let x = draws.scaled(&[batches, rows, k], false, 0.5);
+        let w = draws.scaled(&[batches, n, k], false, 0.5);
         let want = run(&g, &[], 0, &[x.clone(), w.clone()]).unwrap();
         let dev = Device::guess(&settings)
             .pinned(Pins::default().activations(F16_FORM).outputs(F16_FORM));
