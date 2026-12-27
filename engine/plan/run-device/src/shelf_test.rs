@@ -62,4 +62,7 @@ fn slots_follow_picks() {
     assert!(matches!(many, Err(Error::Streaming { .. })));
     shelf.fill(&d, &gates[0], (1..5).collect()).unwrap();
     assert!((1..5).all(held));
+    // Id 8, past the last expert, is the router's mark.
+    shelf.fill(&d, &gates[0], vec![6, 8]).unwrap();
+    assert!(held(6));
 }

@@ -294,6 +294,10 @@ impl<D: Device> Shelf<D> {
     pub fn fill(&mut self, ctx: &D, gate: &Gate, mut ids: Vec<u32>) -> Result<(), Error> {
         ids.sort_unstable();
         ids.dedup();
+        // Routers mark rows with invalid scores by the expert count.
+        let books = gate.weights.iter().map(|&w| self.books[w].slot_of.len());
+        let experts = books.min().unwrap_or(0);
+        ids.retain(|&id| (id as usize) < experts);
         let need = ids.len() * gate.weights.len();
         if need > self.owner.len() {
             return Err(Error::Streaming {
