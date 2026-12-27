@@ -313,6 +313,29 @@
       }
     },
     {
+      "kind": "parse",
+      "name": "deepseek_stream_split_name",
+      "parser": {
+        "format": "deepseek"
+      },
+      "chunks": [
+        "<｜tool▁calls▁begin｜>",
+        "<｜tool▁call▁begin｜>",
+        "function<｜tool▁sep｜>",
+        "fetch",
+        "_url\n```json\n{}\n```<｜tool▁call▁end｜>",
+        "<｜tool▁calls▁end｜>"
+      ],
+      "want": {
+        "tool_calls": [
+          {
+            "name": "fetch_url",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
       "kind": "parser",
       "name": "ergo_parser_meta",
       "parser": {
