@@ -6,14 +6,14 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::cuda_settings;
+use tessera_rule_cases::testing::names;
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_testkit::graphs::{mhc_block, mhc_cases, mhc_pre};
 use tessera_testkit::{cosine_f32, max_abs_diff};
 
-fn kernels(g: &Graph, dev: &Device) -> Vec<String> {
-    let plan = lower(g, 0, &[], dev).unwrap();
-    plan.steps.iter().map(|s| s.kernel.name().into()).collect()
+fn kernels(g: &Graph, dev: &Device) -> Vec<&'static str> {
+    names(&lower(g, 0, &[], dev).unwrap())
 }
 
 #[test]
@@ -38,7 +38,7 @@ fn mhc_block_lowers() {
         ] {
             let ks = kernels(&mhc_block(r, d, 20), dev);
             assert!(
-                ks.len() == 3 && want.iter().all(|k| ks.iter().any(|x| x == k)),
+                ks.len() == 3 && want.iter().all(|k| ks.contains(k)),
                 "r={r} d={d} got={ks:?}"
             );
         }
@@ -54,9 +54,7 @@ fn mhc_block_lowers() {
         );
     }
     let sh = kernels(&mhc_pre(8, 256, true, true, true), &df);
-    assert!(
-        sh.iter().any(|k| k == "cuda_mhc_pre_mix") && sh.iter().all(|k| k != "cuda_mhc_pre_norm")
-    );
+    assert!(sh.contains(&"cuda_mhc_pre_mix") && !sh.contains(&"cuda_mhc_pre_norm"));
     assert!(
         lower(&mhc_pre(4, 30, true, true, false), 0, &[], &df)
             .unwrap()

@@ -2,15 +2,14 @@
 
 use tessera_rules as _;
 
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Entry, EntryKind, Graph, Op, Output, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, Source, lower};
+use tessera_rule_cases::testing::rocm::rocm_gpu_setup;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::push_node;
 use tessera_testkit::{Noise, cosine_f32};
 
@@ -63,19 +62,9 @@ fn rocm_batched_selection() {
 
 #[test]
 fn rocm_batched_parity() {
-    let Some(settings) = (picked() == Some(Backend::Rocm))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-    else {
+    let Some((settings, plat)) = rocm_gpu_setup() else {
         return;
     };
-    let probe = batched_ir(2, 32, 32);
-    let plat = open(
-        lower(&probe, 0, &[(Rows, 32)], &Device::guess(&settings)).unwrap(),
-        &settings,
-    )
-    .unwrap()
-    .platform();
     let mut rng = Noise(0xB47C_4ED0);
     let mut fill = |n| (0..n).map(|_| rng.draw() * 0.4).collect::<Vec<_>>();
     for &(form, b, m, n, k) in &[

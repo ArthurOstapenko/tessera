@@ -5,7 +5,8 @@ use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Placement, Port, Role, Te
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Knobs, Pins, Recipe, Source, Weight, lower};
-use tessera_rule_cases::testing::cuda::cuda_runner;
+use tessera_rule_cases::testing::cuda::{cuda_runner, pack_wt};
+use tessera_rule_cases::testing::tuned;
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -140,7 +141,6 @@ fn grouped_mxfp8_cuda_parity() {
         assert!(plan.steps.iter().any(|s| s.rule == "picked_bf16"));
     }
 }
-
 #[test]
 fn picked_mx8_grp4_parity() {
     let Some((settings, plat)) = cuda_runner() else {
@@ -165,16 +165,8 @@ fn picked_mx8_grp4_parity() {
             ),
             (F32_FORM, Tensor::f32(vec![rows, k], x_raw), 1e-4f32),
         ];
-        let weights: Vec<(Vec<u8>, Tensor)> = (0..2)
-            .map(|_| {
-                let raw = mxfp8.pack(
-                    &(0..exps * n * k)
-                        .map(|_| rng.draw() * 0.25)
-                        .collect::<Vec<_>>(),
-                );
-                let t = Tensor::f32(vec![exps, n, k], mxfp8.unpack_all(&raw));
-                (raw, t)
-            })
+        let weights: Vec<(Tensor, Weight)> = (0..2)
+            .map(|_| pack_wt(mxfp8, vec![exps, n, k], &mut rng))
             .collect();
         for (fused, want, rns) in [
             (false, "cuda_picked_mxfp8_grp4", &[1usize, 4, 8][..]),
@@ -184,31 +176,22 @@ fn picked_mx8_grp4_parity() {
             let ref_w: Vec<Tensor> = weights
                 .iter()
                 .take(if fused { 2 } else { 1 })
-                .map(|(_, t)| t.clone())
+                .map(|(t, _)| t.clone())
                 .collect();
             for &rn in rns {
-                let mut knobs = Knobs::default();
-                knobs.parse("cuda_picked_bf16:grp_min_rows=16").unwrap();
-                knobs.parse("cuda_picked_bf16:grp_max_rpe=8").unwrap();
-                knobs
-                    .parse(&format!("cuda_picked_bf16:grp_rn={rn}"))
-                    .unwrap();
-                let recipe = Recipe {
-                    shape: knobs,
-                    ..Recipe::default()
-                };
+                let knobs = [
+                    "cuda_picked_bf16:grp_min_rows=16".into(),
+                    "cuda_picked_bf16:grp_max_rpe=8".into(),
+                    format!("cuda_picked_bf16:grp_rn={rn}"),
+                ];
                 for (form, x_t, tol) in &act_cases {
                     let pins = Pins::all(mxfp8).activations(*form).outputs(*form);
-                    let dev = Device::default()
-                        .on(plat.clone())
-                        .with(&recipe)
-                        .pinned(pins);
+                    let dev = tuned(&Device::default().on(plat.clone()).pinned(pins), &knobs);
                     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
                     assert!(plan.steps.iter().any(|s| s.kernel.name() == want));
                     let mut rt = open(plan, &settings).unwrap();
-                    for (slot, (raw, _)) in weights.iter().take(ref_w.len()).enumerate() {
-                        rt.load_weight(slot as u32, &Weight::Packed(mxfp8, raw.clone()))
-                            .unwrap();
+                    for (slot, (_, w)) in weights.iter().take(ref_w.len()).enumerate() {
+                        rt.load_weight(slot as u32, w).unwrap();
                     }
                     let ins = [x_t.clone(), ids.clone()];
                     let views: Vec<_> = ins.iter().map(Tensor::view).collect();

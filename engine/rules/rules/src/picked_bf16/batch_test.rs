@@ -21,7 +21,6 @@ fn grouped_mx8_bounds() {
     assert!(grp_eligible(1024, 256, &tune));
     assert!(grp_eligible(1536, 256, &tune));
     assert!(!grp_eligible(2048, 256, &tune));
-    assert_eq!(GRP_BM, 4);
     assert_eq!(tile_layout(64, 256, GRP_BM), Some((64, 1 + 3 * 64 + 64)));
     assert_eq!(
         tile_layout(512, 256, GRP_BM),

@@ -4,7 +4,7 @@ use tessera_graph::Graph;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Source, Weight, lower};
-use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_sized};
+use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_sized, pack_wt};
 use tessera_rule_cases::testing::{run_step, tuned};
 use tessera_rules as _;
 use tessera_run::open;
@@ -29,21 +29,6 @@ fn picked_dev(platform: Platform, [w, a, o]: Forms, specs: &[&str]) -> Device {
         .with_compute(Compute::Bf16)
         .pinned(Pins::all(w).activations(a).outputs(o));
     tuned(&d.favoring("picked_bf16"), specs)
-}
-/// Noise packed in `form`, with its widened reference.
-fn packed_weight(
-    form: &'static dyn Stored,
-    shape: Vec<usize>,
-    rng: &mut Noise,
-) -> (Tensor, Weight) {
-    let raw: Vec<f32> = (0..shape.iter().product())
-        .map(|_| rng.draw() * 0.25)
-        .collect();
-    let bytes = form.pack(&raw);
-    (
-        Tensor::f32(shape, form.unpack_all(&bytes)),
-        Weight::Packed(form, bytes),
-    )
 }
 fn plan_entry(plan: &Plan) -> Option<&'static str> {
     plan.steps
@@ -89,8 +74,8 @@ fn bm64_gpu_parity() {
     let x_f32: Vec<f32> = (0..rows * HID).map(|_| rng.draw() * 0.5).collect();
     let x_ref = Tensor::f32(vec![rows, HID], BF16_FORM.roundtrip(&x_f32));
     let ids = Tensor::u32(vec![rows, TOPK], uneven_picks());
-    let (wg_ref, wg) = packed_weight(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
-    let (wu_ref, wu) = packed_weight(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
+    let (wg_ref, wg) = pack_wt(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
+    let (wu_ref, wu) = pack_wt(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
     let run_bm = |g: &Graph, fs: Forms, ws: &[&Weight], ins: &[Tensor], bm: u32, e: &str| {
         let dev = picked_dev(plat.clone(), fs, &[&format!("picked_bf16:bm={bm}")]);
         let plan = lower(g, 0, &[(Rows, rows as u64)], &dev).unwrap();
@@ -142,7 +127,7 @@ fn bm64_gpu_parity() {
     let mxfp8 = named("mxfp8").unwrap();
     for (out_n, wf) in [(64usize, BF16_FORM), (192, BF16_FORM), (192, mxfp8)] {
         let g = moe_graph(false, out_n, 80);
-        let (wr, w) = packed_weight(wf, vec![EXPS, out_n, HID], &mut rng);
+        let (wr, w) = pack_wt(wf, vec![EXPS, out_n, HID], &mut rng);
         let want = run(&g, &[wr], 0, &[x_ref.clone(), ids.clone()]).unwrap();
         for (bm, e) in [
             (64, "pbf16_gemm_bm64_bf16_f32"),
