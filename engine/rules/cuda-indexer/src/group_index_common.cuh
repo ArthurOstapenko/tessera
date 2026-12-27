@@ -6,6 +6,11 @@
 
 #if defined(TESSERA_CUDA)
 
+static __device__ __forceinline__ u16 gi_bf16_order(float v) {
+    u16 b = isnan(v) ? u16(0xFF80u) : mma::f32_to_bf16(v);
+    return b ^ ((b & 0x8000u) ? u16(0xFFFFu) : u16(0x8000u));
+}
+
 static __device__ __forceinline__ float gi_load_f(const void* p, u64 idx, u32 fmt) {
     if (fmt == 2u) {
         return mma::e4m3_to_f32(static_cast<const u8*>(p)[idx]);
@@ -82,7 +87,7 @@ struct alignas(16) gi_qt_smem {
 };
 
 struct alignas(16) gi_qt_mx8_smem {
-    u8 k[2][32][128];
+    u8 k[3][2][32][128];
     u32 my_comp[8], max_comp, same_slot, r0, nr, j_begin, j_end, cur_slot, lim, j_lim;
 };
 
@@ -178,7 +183,7 @@ static __device__ __forceinline__ bool gi_qt_active(
     }
 }
 
-static __device__ __forceinline__ void gi_qt_load_k_fp8(
+static __device__ __forceinline__ void gi_load_fp8_32(
     const void* grp, u8 dst[32][128], u32 slot, u32 ratio, u32 ctx_param, u32 page_shift,
     const u32* page_table, u32 j0, u32 lim, u32 tid) {
     u32 kr = tid >> 3u;
@@ -203,6 +208,16 @@ static __device__ __forceinline__ void gi_qt_load_k_fp8(
         src = gp + off + (u64(c) << 4u);
     }
     attn_cp_async16(&dst[kr][(c ^ (kr & 7u)) << 4u], src, bytes);
+}
+
+static __device__ __forceinline__ void gi_load_fp8_64(
+    const void* grp, u8 dst[2][32][128], u32 slot, u32 ratio, u32 ctx_param, u32 page_shift,
+    const u32* page_table, u32 j0, u32 lim, u32 tid) {
+    gi_load_fp8_32(grp, dst[0], slot, ratio, ctx_param, page_shift, page_table, j0, lim, tid);
+    if (j0 + 32u < lim) {
+        gi_load_fp8_32(
+            grp, dst[1], slot, ratio, ctx_param, page_shift, page_table, j0 + 32u, lim, tid);
+    }
     attn_cp_commit();
 }
 
@@ -259,12 +274,23 @@ static __device__ __forceinline__ void gi_qt_store_pair(
     u32 c = ((rg & 1u) << 1u) | (rg >> 1u);
     u32 k0 = j0 + (c << 3u) + (t << 1u);
     u32 lim = (my_comp < j_end) ? my_comp : j_end;
+#if defined(GI_SCORES_BF16) && GI_SCORES_BF16
+    u16* dst = reinterpret_cast<u16*>(scores);
+    if (k0 + 1u < lim && ((out_off + k0) & 1ull) == 0ull) {
+        u32 packed = u32(gi_bf16_order(q0)) | (u32(gi_bf16_order(q1)) << 16u);
+        *reinterpret_cast<u32*>(dst + out_off + k0) = packed;
+    } else {
+        if (k0 < lim) dst[out_off + k0] = gi_bf16_order(q0);
+        if (k0 + 1u < lim) dst[out_off + k0 + 1u] = gi_bf16_order(q1);
+    }
+#else
     if (k0 + 1u < lim && ((out_off + k0) & 1ull) == 0ull) {
         *reinterpret_cast<float2*>(scores + out_off + k0) = make_float2(q0, q1);
     } else {
         if (k0 < lim) scores[out_off + k0] = q0;
         if (k0 + 1u < lim) scores[out_off + k0 + 1u] = q1;
     }
+#endif
 }
 
 static __device__ __forceinline__ void gi_qt_reduce_store(
@@ -548,118 +574,6 @@ static __device__ __forceinline__ void gi_mma_mx8_32h_pipe(
         gi_relu_add(acc + 6u, s1[1], w0[1], w8[1]);
     }
 }
-
-template <bool TREE>
-static __device__ __forceinline__ void gi_score_mx8_body(
-    gi_qt_mx8_smem& sm, const void* q, const void* hw, const void* grp,
-    const u32* slots, const u32* positions, const u32* parents, float* scores,
-    const u32* page_table, u32 m0, u32 nm, u32 seqs, u32 max_groups,
-    u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
-    u32 q_bf16, u32 hw_bf16) {
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 r0 = 0u;
-    if (!gi_qt_init<gi_qt_mx8_smem, TREE>(
-            sm, slots, positions, parents, m0, nm, seqs, max_groups, ratio, group_topk,
-            tile_groups, tid, r0))
-        return;
-    u32 lm = r0 + warp;
-    u32 rg = lane >> 2u;
-    u32 t = lane & 3u;
-    u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
-    bool q_active = TREE ? (sm.j_begin < my_comp) : (my_comp >= group_topk && sm.j_begin < my_comp);
-    u32 qr[2][4][4];
-    u32 q_sa[2] = {0u, 0u};
-    float w0[2] = {}, w8[2] = {};
-    if (q_active) {
-        gi_load_q_mx8(
-            q, hw, m0 + lm, heads, 0u, rg, t, lane, q_bf16, hw_bf16, qr[0], q_sa[0], w0[0], w8[0]);
-        if (heads >= 32u) {
-            gi_load_q_mx8(
-                q, hw, m0 + lm, heads, 16u, rg, t, lane, q_bf16, hw_bf16, qr[1], q_sa[1], w0[1],
-                w8[1]);
-        }
-    }
-    u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
-    u32 k_ch_bit = (lane >> 3u) & 1u;
-    u32 l_row7 = lane & 7u;
-    u64 out_off = u64(lm) * u64(max_groups);
-    u32 passes = sm.same_slot ? 1u : sm.nr;
-    for (u32 pass = 0u; pass < passes; pass++) {
-        gi_qt_pass_begin(sm, slots, m0, pass, tid);
-        u32 st = 0u;
-        u32 j0 = sm.j_begin;
-        if (j0 < sm.j_lim) {
-            gi_qt_load_k_fp8(
-                grp, sm.k[0], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0, sm.lim,
-                tid);
-        }
-        if (j0 + 32u < sm.j_lim) {
-            gi_qt_load_k_fp8(
-                grp, sm.k[1], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 32u,
-                sm.lim, tid);
-        }
-        bool has_prev = false;
-        u32 prev_j0 = 0u;
-        float acc[8];
-        for (; j0 < sm.j_lim; j0 += 32u) {
-            bool has_next = (j0 + 32u < sm.j_lim);
-            if (has_next) attn_cp_wait1();
-            else attn_cp_wait0();
-            prim::block_sync();
-            if (gi_qt_active<gi_qt_mx8_smem, TREE>(sm, warp, pass, my_comp, group_topk, j0)) {
-                if (heads == 32u) {
-                    if (has_prev) {
-                        gi_mma_mx8_32h_pipe<true>(
-                            sm.k[st], qr, q_sa, w0, w8, krow0, k_ch_bit, l_row7, acc, scores,
-                            out_off, prev_j0, sm.j_end, my_comp, rg, t);
-                    } else {
-                        gi_mma_mx8_32h_pipe<false>(
-                            sm.k[st], qr, q_sa, w0, w8, krow0, k_ch_bit, l_row7, acc, scores,
-                            out_off, 0u, sm.j_end, my_comp, rg, t);
-                    }
-                    prev_j0 = j0;
-                    has_prev = true;
-                } else {
-                    gi_mma_mx8_16h(
-                        sm.k[st], qr[0], q_sa[0], w0[0], w8[0], krow0, k_ch_bit, l_row7, acc, true);
-                    if (heads >= 32u) {
-                        gi_mma_mx8_16h(
-                            sm.k[st], qr[1], q_sa[1], w0[1], w8[1], krow0, k_ch_bit, l_row7, acc,
-                            false);
-                    }
-                    if (heads > 32u) {
-                        for (u32 h0 = 32u; h0 < heads; h0 += 16u) {
-                            u32 qh[4][4], hsc;
-                            float hw0, hw8;
-                            gi_load_q_mx8(
-                                q, hw, m0 + lm, heads, h0, rg, t, lane, q_bf16, hw_bf16, qh, hsc,
-                                hw0, hw8);
-                            gi_mma_mx8_16h(
-                                sm.k[st], qh, hsc, hw0, hw8, krow0, k_ch_bit, l_row7, acc, false);
-                        }
-                    }
-                    gi_qt_reduce_store(acc, scores, out_off, j0, sm.j_end, my_comp, rg, t);
-                }
-            } else if (has_prev) {
-                gi_qt_reduce_store(acc, scores, out_off, prev_j0, sm.j_end, my_comp, rg, t);
-                has_prev = false;
-            }
-            if (j0 + 64u < sm.j_lim) {
-                prim::block_sync();
-                gi_qt_load_k_fp8(
-                    grp, sm.k[st], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 64u,
-                    sm.lim, tid);
-            }
-            st ^= 1u;
-        }
-        if (has_prev) {
-            gi_qt_reduce_store(acc, scores, out_off, prev_j0, sm.j_end, my_comp, rg, t);
-        }
-        if (pass + 1u < passes) prim::block_sync();
-    }
-}
 #endif
 
 template <bool TREE>
@@ -701,7 +615,11 @@ static __device__ __forceinline__ void gi_score_gen_body(
         }
         if (dot > 0.0f) total += gi_load_f(hw, hwbase + h, hw_bf16) * dot;
     }
+#if defined(GI_SCORES_BF16) && GI_SCORES_BF16
+    reinterpret_cast<u16*>(scores)[u64(lm) * max_groups + g] = gi_bf16_order(total);
+#else
     scores[u64(lm) * max_groups + g] = total;
+#endif
 }
 
 struct alignas(16) gi_topk_smem {

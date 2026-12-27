@@ -1,4 +1,5 @@
 #include "group_index_common.cuh"
+#include "group_index_bf16.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -306,8 +307,14 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
     }
 }
 
+#if defined(GI_SCORES_BF16) && GI_SCORES_BF16
+#define GI_TOPK_SM_TY gi_topk_bf16_smem
+#else
+#define GI_TOPK_SM_TY gi_topk_smem
+#endif
+
 static __device__ __forceinline__ void gi_topk_body(
-    gi_topk_smem& sm, const float* scores, const u32* positions, u32* out,
+    GI_TOPK_SM_TY& sm, const float* scores, const u32* positions, u32* out,
     u32 m0, u32 nm, u32 max_groups, u32 ratio, u32 group_topk, u32 cand_topk) {
     u32 lm = blockIdx.x;
     if (lm >= nm) return;
@@ -316,10 +323,9 @@ static __device__ __forceinline__ void gi_topk_body(
     u32 cur_g = positions[m] / ratio;
     u32 complete = (cur_g < max_groups) ? cur_g : max_groups;
     u32* dst = out + u64(m) * u64(cand_topk);
-    for (u32 i = tid; i < cand_topk; i += 256u) dst[i] = 0xFFFFFFFFu;
-    prim::block_sync();
     if (complete < group_topk) {
         u32 total_g = complete + 1u;
+        u32 written = total_g * ratio;
         for (u32 i = tid; i < total_g; i += 256u) {
             u32 g = (i < complete) ? i : cur_g;
             u32 base = i * ratio;
@@ -327,16 +333,34 @@ static __device__ __forceinline__ void gi_topk_body(
                 if (base + sub < cand_topk) dst[base + sub] = g * ratio + sub;
             }
         }
+        for (u32 i = written + tid; i < cand_topk; i += 256u) dst[i] = 0xFFFFFFFFu;
         return;
     }
+    u32 valid_end = group_topk * ratio;
+    if (valid_end < cand_topk) {
+        for (u32 i = valid_end + tid; i < cand_topk; i += 256u) dst[i] = 0xFFFFFFFFu;
+        prim::block_sync();
+    }
     u32 take = (group_topk > 1u) ? (group_topk - 1u) : 0u;
-    const float* sc = scores + u64(lm) * u64(max_groups);
-    gi_radix_emit(sm, sc, complete, cur_g, take, tid, [&](u32 slot_i, u32 g) {
+    bool vec4_out = (ratio == 4u) && ((reinterpret_cast<u64>(dst) & 15ull) == 0ull);
+    auto emit = [&](u32 slot_i, u32 g) {
         u32 base = slot_i * ratio;
+        if (vec4_out && base + 4u <= cand_topk) {
+            u32 g4 = g << 2u;
+            *reinterpret_cast<uint4*>(dst + base) = make_uint4(g4, g4 + 1u, g4 + 2u, g4 + 3u);
+            return;
+        }
         for (u32 sub = 0u; sub < ratio; sub++) {
             if (base + sub < cand_topk) dst[base + sub] = g * ratio + sub;
         }
-    });
+    };
+#if defined(GI_SCORES_BF16) && GI_SCORES_BF16
+    const u16* sc = reinterpret_cast<const u16*>(scores) + u64(lm) * u64(max_groups);
+    gi_bf16_emit(sm, sc, complete, cur_g, take, tid, emit);
+#else
+    const float* sc = scores + u64(lm) * u64(max_groups);
+    gi_radix_emit(sm, sc, complete, cur_g, take, tid, emit);
+#endif
 }
 
 #define GI_BATCH_THREADS 256
@@ -353,7 +377,7 @@ static __device__ __forceinline__ void gi_topk_body(
         u32 ctx_param, u32 page_shift, u32 q_bf16, u32 hw_bf16, u32 g_bf16) {                      \
         __shared__ union {                                                                         \
             SM_TY score;                                                                           \
-            gi_topk_smem topk;                                                                     \
+            GI_TOPK_SM_TY topk;                                                                    \
         } sm;                                                                                      \
         if (mode == 0u) {                                                                          \
             SCORE_BODY;                                                                            \

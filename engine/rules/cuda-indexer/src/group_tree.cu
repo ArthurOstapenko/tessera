@@ -1,6 +1,7 @@
 // CUDA tree-verify compressed group DSA indexer kernels.
 
 #include "group_index_common.cuh"
+#include "group_index_bf16.cuh"
 
 #if defined(TESSERA_CUDA)
 

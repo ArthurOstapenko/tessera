@@ -13,33 +13,53 @@ use tessera_lower::{
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
 const GI_COMMON_CUH: &str = include_str!("group_index_common.cuh");
+const GI_BF16_CUH: &str = include_str!("group_index_bf16.cuh");
 pub(crate) const GI_LOCAL: &[(&str, &str)] = &[
     ("mla_common.cuh", MLA_COMMON_CUH),
     ("group_index_common.cuh", GI_COMMON_CUH),
+    ("group_index_bf16.cuh", GI_BF16_CUH),
 ];
 const THREADS: usize = 128;
 pub(crate) const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
-pub(crate) const QT_MX8_SMEM: usize = 2 * 32 * 128 + 128;
+pub(crate) const QT_MX8_SMEM: usize = 3 * 64 * 128 + 128;
+const TOPK_BF16_SMEM: usize = 20_736;
 
 tessera_lower::knob_table! {
     kernel "fast_group_index";
-    score_batch, knob 1..=2048, dynamic;
+    score_batch, knob 1..=8192, dynamic;
     tile_groups, knob 32..=8192, dynamic;
     pool_min_blocks, knob 1..=12, unset;
     pool_min_blocks = 10, chip "sm_120";
     pool_min_blocks = 10, chip "sm_121";
     batch_min_blocks, knob 1..=6, unset;
     mx8 = 1, knob 0..=1;
+    bf16_scores = 0, knob 0..=1;
+    bf16_scores = 1, rows 256..=u64::MAX, chip "sm_120";
+    bf16_scores = 1, rows 256..=u64::MAX, chip "sm_121";
 }
 
 tessera_device::device_module!(gi_text = Cuda("group_index.cu", KERNEL_GI, GI_LOCAL));
 
-pub(crate) fn gi_source(entry: &'static str, def: Option<(&'static str, usize)>) -> Source {
-    let text = tessera_device::cuda_prefixed(gi_text(), def);
+pub(crate) fn gi_source(
+    entry: &'static str,
+    defs: impl IntoIterator<Item = (&'static str, usize)>,
+) -> Source {
+    let text = tessera_device::cuda_prefixed(gi_text(), defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
         entry,
     }
+}
+
+fn gi_batch_defs(min_blocks: Option<u32>, bf16_scores: bool) -> Vec<(&'static str, usize)> {
+    let mut defs = Vec::with_capacity(2);
+    if let Some(v) = min_blocks {
+        defs.push(("GI_BATCH_MIN_BLOCKS", v as usize));
+    }
+    if bf16_scores {
+        defs.push(("GI_SCORES_BF16", 1));
+    }
+    defs
 }
 
 fn g_fmt_of(form: &dyn Stored) -> u8 {
@@ -168,11 +188,11 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     source = gi_source(
         if self.mx8 { "tessera_group_batch_mx8" } else { "tessera_group_batch" },
-        self.min_blocks.map(|v| ("GI_BATCH_MIN_BLOCKS", v as usize)),
+        gi_batch_defs(self.min_blocks, self.bf16_scores),
     ),
     launches = gbatch_launches,
     load = gbatch_load,
-    load_key = tessera_lower::load_key(((self.p.rows, self.p.max_groups, self.p.context, self.p.ratio, self.p.heads, self.p.dim, self.p.tile_groups), (self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.q_bf16, self.hw_bf16, self.g_fmt, self.tc, self.mx8, self.min_blocks))),
+    load_key = tessera_lower::load_key(((self.p.rows, self.p.max_groups, self.p.context, self.p.ratio, self.p.heads, self.p.dim, self.p.tile_groups), (self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.q_bf16, self.hw_bf16, self.g_fmt, self.tc, self.mx8, self.bf16_scores, self.min_blocks))),
     unproven,
 )]
 struct FastGroupBatch {
@@ -182,25 +202,30 @@ struct FastGroupBatch {
     g_fmt: u8,
     tc: bool,
     mx8: bool,
+    bf16_scores: bool,
     min_blocks: Option<u32>,
 }
 
-pub(crate) fn batch_needs(tc: bool, mx8: bool, fallback_smem: usize) -> Needs {
-    let smem = if mx8 {
+pub(crate) fn batch_needs(tc: bool, mx8: bool, min_smem: usize) -> Needs {
+    let base = if mx8 {
         QT_MX8_SMEM
     } else if tc {
         QT_SMEM
     } else {
-        fallback_smem
+        1088
     };
     Needs {
         fp16_tile: tc,
-        ..needs(Backend::Cuda, smem, 256)
+        ..needs(Backend::Cuda, base.max(min_smem), 256)
     }
 }
 
 fn gbatch_needs(k: &FastGroupBatch) -> Needs {
-    batch_needs(k.tc, k.mx8, 1088)
+    batch_needs(
+        k.tc,
+        k.mx8,
+        if k.bf16_scores { TOPK_BF16_SMEM } else { 1088 },
+    )
 }
 
 fn gbatch_emits(_: &FastGroupBatch, form: &dyn Stored) -> bool {
@@ -267,6 +292,7 @@ pub(super) struct GroupSetup {
     pub(super) g_fmt: u8,
     pub(super) tc: bool,
     pub(super) mx8: bool,
+    pub(super) bf16_scores: bool,
     pub(super) pool_min_blocks: Option<u32>,
     pub(super) batch_min_blocks: Option<u32>,
     pub(super) scratch_len: usize,
@@ -308,16 +334,24 @@ pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Opt
     let tile_groups = tune.tile_groups(|| auto_tg).next_multiple_of(32).max(32);
     let pool = GroupPool::of(site, tree.keeping(), context, kept);
     let pick = GroupPick::of(site, &pool, batch, tile_groups);
+    let mx8 = tc && g_fmt == 2 && tune.mx8() != 0;
+    let bf16_scores = !site.cfg.tree && tune.bf16_scores() != 0;
+    let scratch_len = if bf16_scores {
+        (batch * max_groups).div_ceil(2)
+    } else {
+        batch * max_groups
+    };
     Some(GroupSetup {
         pool,
         pick,
         bf16_flags,
         g_fmt,
         tc,
-        mx8: tc && g_fmt == 2 && tune.mx8() != 0,
+        mx8,
+        bf16_scores,
         pool_min_blocks: tune.pool_min_blocks().map(|v| v as u32),
         batch_min_blocks: tune.batch_min_blocks().map(|v| v as u32),
-        scratch_len: batch * max_groups,
+        scratch_len,
     })
 }
 
@@ -346,6 +380,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         g_fmt: s.g_fmt,
         tc: s.tc,
         mx8: s.mx8,
+        bf16_scores: s.bf16_scores,
         min_blocks: s.batch_min_blocks,
     };
     Some(Ok(group_drafts(&site, state, pool, sel, s.scratch_len)))

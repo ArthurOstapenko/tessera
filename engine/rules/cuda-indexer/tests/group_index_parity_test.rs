@@ -240,9 +240,19 @@ fn group_index_pool_knob() {
     for bad in [
         "fast_group_index:pool_min_blocks=0",
         "fast_group_index:pool_min_blocks=13",
+        "fast_group_index:bf16_scores=2",
     ] {
         assert!(dev.clone().knobs.parse(bad).is_err(), "{bad} should fail");
     }
+    let g = index_graph_heads(32, 1, 1_048_576, 512, 2048);
+    let sz = [(Rows, 256), (Seqs, 1), (Context, 8192)];
+    let p_b16 = lower(&g, 0, &sz, &dev).unwrap();
+    let mut d_f32 = dev.clone();
+    d_f32.knobs.parse("fast_group_index:bf16_scores=0").unwrap();
+    let p_f32 = lower(&g, 0, &sz, &d_f32).unwrap();
+    let b_b16 = find_step(&p_b16, "fast_group_index");
+    let b_f32 = find_step(&p_f32, "fast_group_index");
+    assert_eq!(b_b16.reads[5].bytes() * 2, b_f32.reads[5].bytes());
 }
 
 fn tree_index_graph(heads: u64, ctx: u64, group_topk: u64, cand_topk: u64) -> Graph {
