@@ -64,7 +64,7 @@ fn scoped_edits() {
 
 #[test]
 fn tool_guide_forces_prefix() {
-    let vocab = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0,"<think>":1,"</think>":2,"<tool_call>":3,"ping":4}},"pre_tokenizer":{"type":"WhitespaceSplit"}}"#;
+    let vocab = r#"{"added_tokens":[{"id":1,"content":"<think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0,"<think>":1,"</think>":2,"<tool_call>":3,"ping":4}},"pre_tokenizer":{"type":"WhitespaceSplit"}}"#;
     let cfg = r#"{"response_template":{"fields":{"thinking":{"open":"<think>","close":"</think>"},"tool_calls":{"open_pattern":"<tool_call>\\s*(?P<name>[^<\\s]+)","call_prefix":"<tool_call> {name}","close":"</tool_call>","content":"tags","content_args":{"pattern":"<arg_key>(?P<key>.*)</arg_key><arg_value>(?P<value>.*)</arg_value>"}}}}}"#;
     let tok = Hf::from_json(vocab.as_bytes()).unwrap();
     let p = ResponseParser::from_config(cfg).unwrap();
@@ -78,11 +78,17 @@ fn tool_guide_forces_prefix() {
         ..Params::default()
     };
     let mut g = mk(p.as_ref(), &direct);
-    for want in [3, 4] {
-        assert_eq!(g.allowed().unwrap(), Allowed::One(want));
+    for (want, allowed) in [(3, Allowed::Few(vec![1, 3])), (4, Allowed::One(4))] {
+        assert_eq!(g.allowed().unwrap(), allowed);
         g.accept(want).unwrap();
     }
     assert_eq!(g.allowed().unwrap(), Allowed::Any);
+    // Thinking first: the call waits for its close.
+    let mut g = mk(p.as_ref(), &direct);
+    for (tok_id, next) in [(1, Allowed::Any), (0, Allowed::Any), (2, Allowed::One(3))] {
+        g.accept(tok_id).unwrap();
+        assert_eq!(g.allowed().unwrap(), next);
+    }
     let mut think = Params::default();
     (think.starts_thinking, think.tool_choice) = (true, ToolChoice::Required);
     let mut g = mk(p.as_ref(), &think);
