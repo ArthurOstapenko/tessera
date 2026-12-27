@@ -1,10 +1,9 @@
 //! CUDA Tensor-Core compressed group DSA indexer rule.
 
-use super::stage::{kept_stride, page_shift};
-use super::{MLA_COMMON_CUH, io_match, plain_io};
 use tessera_attention::group_plan::{
     GroupPick, GroupPool, ScoreGrid, auto_batch, auto_tiles, group_drafts,
 };
+use tessera_cuda_attention::{MLA_COMMON_CUH, io_match, kept_stride, page_shift, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;

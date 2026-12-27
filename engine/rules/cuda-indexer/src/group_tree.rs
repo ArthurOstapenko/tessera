@@ -4,9 +4,8 @@ use super::group_index::{
     GI_LOCAL, QT_SMEM, batch_load, batch_needs, g_bytes, g_match, gi_source, gpool_needs,
     group_setup, pool_accepts, pool_launches,
 };
-use super::io_match;
-use super::stage::page_shift;
 use tessera_attention::group_plan::{GroupPick, GroupPool, tree_drafts};
+use tessera_cuda_attention::{io_match, page_shift};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{

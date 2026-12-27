@@ -112,6 +112,7 @@ tessera-cuda-stacked-trellis = { path = "engine/rules/cuda-stacked-trellis" }
 tessera-cuda-fitq = { path = "engine/rules/cuda-fitq" }
 tessera-cuda-gqa256 = { path = "engine/rules/cuda-gqa256" }
 tessera-cuda-head = { path = "engine/rules/cuda-head" }
+tessera-cuda-indexer = { path = "engine/rules/cuda-indexer" }
 tessera-cuda-int8 = { path = "engine/rules/cuda-int8" }
 tessera-cuda-kernels = { path = "engine/rules/cuda-kernels" }
 tessera-cuda-linear = { path = "engine/rules/cuda-linear" }

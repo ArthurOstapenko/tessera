@@ -7,12 +7,12 @@ publish.workspace = true
 description = "CUDA MLA, GQA, and indexer kernels, registered as lowering rules"
 
 [dependencies]
-tessera-attention = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
+tessera-attention = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }

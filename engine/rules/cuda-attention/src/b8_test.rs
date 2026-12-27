@@ -1,6 +1,7 @@
 use super::attend_test::*;
 use super::indexer_topk::check_indexer_topk;
 use super::*;
+use tessera_attention as _;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, NodeId, Op, Role, Select, TensorType, View};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, INT4_FORM};

@@ -10,6 +10,7 @@ use tessera_cuda_ds41_route as _;
 use tessera_cuda_fitq as _;
 use tessera_cuda_gqa256 as _;
 use tessera_cuda_head as _;
+use tessera_cuda_indexer as _;
 use tessera_cuda_int8 as _;
 use tessera_cuda_kernels as _;
 use tessera_cuda_linear as _;
