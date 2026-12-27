@@ -1,12 +1,14 @@
-use super::Pattern;
-use crate::form::Load;
-use crate::tree::{T, Term, Tree};
+//! The gather site the gather rule matches.
+
 use tessera_codegen::kept::Layout;
 use tessera_graph::{Op, Select};
+use tessera_lower::form::Load;
+use tessera_lower::sites::Pattern;
+use tessera_lower::{T, Term, Tree};
 
 /// Kept table layout for a gather.
 #[derive(Clone, Copy, Debug)]
-pub struct KeptGather {
+pub(crate) struct KeptGather {
     pub keys: usize,
     pub context: usize,
     pub layout: &'static dyn Layout,
@@ -14,7 +16,7 @@ pub struct KeptGather {
 
 /// Rows of `table` picked by `ids`, along its first axis.
 #[derive(Clone, Copy, Debug)]
-pub struct Gather {
+pub(crate) struct Gather {
     pub table: T,
     pub ids: T,
     pub rows: usize,

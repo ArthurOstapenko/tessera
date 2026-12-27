@@ -313,7 +313,7 @@ pub fn finish(after: &After, sum: Expr, at: Expr) -> Vec<Stmt> {
 }
 
 /// How many operands `stages` read, besides their input.
-pub fn operands(stages: &[MapStage]) -> usize {
+pub(crate) fn operands(stages: &[MapStage]) -> usize {
     let reads = |s: &&MapStage| matches!(s, MapStage::Add | MapStage::Mul | MapStage::MulClamp(_));
     stages.iter().filter(reads).count()
 }

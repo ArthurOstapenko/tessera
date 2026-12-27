@@ -422,39 +422,6 @@ macro_rules! rule {
     };
 }
 
-/// One row stage's rule, from a closure on its site.
-#[macro_export]
-macro_rules! stage_rule {
-    ($name:literal, $kernel:expr) => {
-        $crate::stage_rule!($name, $kernel, |site| site.reads());
-    };
-    ($name:literal, knobs: $kernel:expr) => {
-        fn propose(tree: &$crate::Tree, at: $crate::T) -> Option<Vec<$crate::Draft>> {
-            let site: $crate::sites::Stage = tree.site(at)?;
-            let kernel = $crate::rule::at_stage(tree, &site, $kernel)?;
-            Some(vec![$crate::Draft::new(kernel, site.reads(), site.len)])
-        }
-
-        $crate::rule!($name, propose);
-    };
-    // The third closure gives the reads, else the site's.
-    ($name:literal, $kernel:expr, $reads:expr) => {
-        fn propose(tree: &$crate::Tree, at: $crate::T) -> Option<Vec<$crate::Draft>> {
-            let site: $crate::sites::Stage = tree.site(at)?;
-            let kernel = $crate::rule::at_site(&site, $kernel)?;
-            let reads = $crate::rule::at_site(&site, $reads);
-            Some(vec![$crate::Draft::new(kernel, reads, site.len)])
-        }
-
-        $crate::rule!($name, propose);
-    };
-}
-
-/// `f` at `site`, typing the closure `stage_rule!` is given.
-pub fn at_site<R>(site: &crate::sites::Stage, f: impl FnOnce(&crate::sites::Stage) -> R) -> R {
-    f(site)
-}
-
 /// Knob target resolved against plan `Rows`, falling back to `fallback`.
 pub fn plan_target<'a>(tree: &'a crate::Tree<'_>, fallback: usize) -> crate::module::Target<'a> {
     crate::module::Target {
@@ -463,16 +430,6 @@ pub fn plan_target<'a>(tree: &'a crate::Tree<'_>, fallback: usize) -> crate::mod
             .unwrap_or(fallback as u64),
         chip: &tree.chip,
     }
-}
-
-/// Types `f` for stage `site`, `knobs`, and target.
-pub fn at_stage<R>(
-    tree: &crate::Tree,
-    site: &crate::sites::Stage,
-    f: impl FnOnce(&crate::sites::Stage, &crate::Knobs, crate::module::Target<'_>) -> R,
-) -> R {
-    let target = plan_target(tree, site.len / site.width.max(1));
-    f(site, &tree.knobs, target)
 }
 
 /// Every registered rule, in name order.

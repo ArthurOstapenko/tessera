@@ -30,9 +30,21 @@ mod softmax_lanes;
 pub use norm::rms_norm::RmsNorm;
 pub use norm::{RowCfg, slice_under};
 
-pub(crate) use tessera_lower::form::{WIDE, io_name, io_pair};
+pub(crate) use tessera_lower::form::{WIDE, io_name};
 pub(crate) use tessera_lower::plan_target;
-use tessera_lower::{Load, Ops};
+
+use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::module::Target;
+use tessera_lower::sites::Stage;
+use tessera_lower::{Knobs, Load, Ops, Tree};
+
+/// Coerces input and output forms to supported plain/writable float forms.
+pub(crate) fn io_pair(
+    in_form: &'static dyn Stored,
+    out_form: &'static dyn Stored,
+) -> (&'static dyn Stored, &'static dyn Stored) {
+    (plain(in_form), writable(out_form))
+}
 
 /// Trips unrolled, so a lane keeps several loads in flight.
 pub(crate) const AHEAD: u32 = 4;
@@ -71,4 +83,58 @@ pub(crate) fn per_row(rows: usize, width: usize, trip: Ops, shared: f64) -> Load
         flight: 4.0,
         ..Load::default()
     }
+}
+
+/// One row stage's rule, from a closure on its site.
+macro_rules! stage_rule {
+    ($name:literal, $kernel:expr) => {
+        $crate::stage_rule!($name, $kernel, |site| site.reads());
+    };
+    ($name:literal, knobs: $kernel:expr) => {
+        fn propose(
+            tree: &tessera_lower::Tree,
+            at: tessera_lower::T,
+        ) -> Option<Vec<tessera_lower::Draft>> {
+            let site: tessera_lower::sites::Stage = tree.site(at)?;
+            let kernel = $crate::at_stage(tree, &site, $kernel)?;
+            Some(vec![tessera_lower::Draft::new(
+                kernel,
+                site.reads(),
+                site.len,
+            )])
+        }
+
+        tessera_lower::rule!($name, propose);
+    };
+    // The third closure gives the reads, else the site's.
+    ($name:literal, $kernel:expr, $reads:expr) => {
+        fn propose(
+            tree: &tessera_lower::Tree,
+            at: tessera_lower::T,
+        ) -> Option<Vec<tessera_lower::Draft>> {
+            let site: tessera_lower::sites::Stage = tree.site(at)?;
+            let kernel = $crate::at_site(&site, $kernel)?;
+            let reads = $crate::at_site(&site, $reads);
+            Some(vec![tessera_lower::Draft::new(kernel, reads, site.len)])
+        }
+
+        tessera_lower::rule!($name, propose);
+    };
+}
+
+pub(crate) use stage_rule;
+
+/// `f` at `site`, typing the closure `stage_rule!` is given.
+pub(crate) fn at_site<R>(site: &Stage, f: impl FnOnce(&Stage) -> R) -> R {
+    f(site)
+}
+
+/// Types `f` for stage `site`, `knobs`, and target.
+pub(crate) fn at_stage<R>(
+    tree: &Tree,
+    site: &Stage,
+    f: impl FnOnce(&Stage, &Knobs, Target<'_>) -> R,
+) -> R {
+    let target = plan_target(tree, site.len / site.width.max(1));
+    f(site, &tree.knobs, target)
 }

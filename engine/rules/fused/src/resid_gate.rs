@@ -1,9 +1,8 @@
 //! Fused Ergo residual gate kernel and lowering rule.
 
 use tessera_codegen::prelude::*;
-use tessera_graph::{DType, Stage};
+use tessera_graph::{Act, DType, Stage};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::sites::match_pair;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
 };
@@ -506,18 +505,13 @@ fn build_nrg(
     if tree.lanes < 4 {
         return None;
     }
+    let reads = match_resid_gate(tree, gate_at)?;
     let node = tree.node(gate_at);
-    if node.term != Term::Stage(Stage::Add) || node.args.len() != 2 {
-        return None;
-    }
     let width = *node.shape.last()?;
     let len = tree.elements(gate_at);
     if len == 0 || !width.is_multiple_of(4) || !len.is_multiple_of(4) {
         return None;
     }
-    let [a, b] = [node.args[0], node.args[1]];
-    let reads = match_pair(tree, a, b, &node.shape, width)
-        .or_else(|| match_pair(tree, b, a, &node.shape, width))?;
     let forms = reads.map(|r| plain(tree.node(r).form));
     let out = writable(node.form);
     if !forms.iter().all(|f| float_form(*f)) || !float_form(out) {
@@ -610,18 +604,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(drafts) = propose_with_next_norm(tree, at) {
         return Some(drafts);
     }
+    let reads = match_resid_gate(tree, at)?;
     let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Add) || node.args.len() != 2 {
-        return None;
-    }
     let width = *node.shape.last()?;
     let len = tree.elements(at);
     if len == 0 || !width.is_multiple_of(4) || !len.is_multiple_of(4) {
         return None;
     }
-    let [a, b] = [node.args[0], node.args[1]];
-    let reads = match_pair(tree, a, b, &node.shape, width)
-        .or_else(|| match_pair(tree, b, a, &node.shape, width))?;
     let forms = reads.map(|r| plain(tree.node(r).form));
     let out = writable(node.form);
     if !forms.iter().all(|f| float_form(*f)) || !float_form(out) {
@@ -648,3 +637,61 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 tessera_lower::rule!("resid_gate", propose);
+
+fn unary(tree: &Tree, t: T, stage: Stage) -> Option<T> {
+    let n = tree.node(t);
+    (n.term == Term::Stage(stage) && n.args.len() == 1).then(|| n.args[0])
+}
+
+fn mul_vec(tree: &Tree, t: T, shape: &[usize], width: usize) -> Option<(T, T)> {
+    let n = tree.node(t);
+    if n.term != Term::Stage(Stage::Mul) || n.args.len() != 2 {
+        return None;
+    }
+    let [a, b] = [n.args[0], n.args[1]];
+    if tree.node(a).shape == shape && tree.node(b).shape == [width] {
+        Some((a, b))
+    } else if tree.node(b).shape == shape && tree.node(a).shape == [width] {
+        Some((b, a))
+    } else {
+        None
+    }
+}
+
+fn matches_r(tree: &Tree, r: T, b: T, w: T) -> bool {
+    let n = tree.node(r);
+    if n.term != Term::Stage(Stage::Mul) || n.args.len() != 2 {
+        return false;
+    }
+    let is_p = |t| {
+        unary(tree, t, Stage::Act(Act::SignedSqrt)).and_then(|s| unary(tree, s, Stage::Shift(1.0)))
+            == Some(b)
+    };
+    let is_q = |t| {
+        unary(tree, t, Stage::Act(Act::Exp))
+            .and_then(|s| unary(tree, s, Stage::Scale(-0.5)))
+            .and_then(|s| unary(tree, s, Stage::Act(Act::Softplus)))
+            == Some(w)
+    };
+    let [a, c] = [n.args[0], n.args[1]];
+    (is_p(a) && is_q(c)) || (is_p(c) && is_q(a))
+}
+
+fn match_pair(tree: &Tree, bmul: T, rmul: T, shape: &[usize], width: usize) -> Option<[T; 3]> {
+    let (branch, b) = mul_vec(tree, bmul, shape, width)?;
+    let w = unary(tree, b, Stage::Act(Act::Sigmoid))?;
+    let (resid, r) = mul_vec(tree, rmul, shape, width)?;
+    matches_r(tree, r, b, w).then_some([branch, resid, w])
+}
+
+/// Matches a residual gate, returning `[branch, resid, gate]`.
+pub fn match_resid_gate(tree: &Tree, at: T) -> Option<[T; 3]> {
+    let node = tree.node(at);
+    if node.term != Term::Stage(Stage::Add) || node.args.len() != 2 {
+        return None;
+    }
+    let width = *node.shape.last()?;
+    let [a, b] = [node.args[0], node.args[1]];
+    match_pair(tree, a, b, &node.shape, width)
+        .or_else(|| match_pair(tree, b, a, &node.shape, width))
+}

@@ -88,7 +88,7 @@ fn softmax_launches(k: &Softmax, step: &Step) -> Vec<Launch> {
     )]
 }
 
-tessera_lower::stage_rule!("softmax", knobs: |site, knobs, target| {
+crate::stage_rule!("softmax", knobs: |site, knobs, target| {
     let rows = site.len.checked_div(site.width)?;
     (site.stage == Stage::Softmax).then(|| Softmax {
         rows,

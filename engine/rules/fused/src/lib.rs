@@ -16,3 +16,4 @@ mod rms_scale_mix;
 mod split_glu;
 mod table_rope;
 pub use hc::{match_hc_head, match_hc_pre};
+pub use resid_gate::match_resid_gate;

@@ -1,8 +1,9 @@
 //! Rows scaled by the log of their position.
 
+use crate::stage_rule;
 use tessera_codegen::prelude::*;
 use tessera_graph::Stage;
-use tessera_lower::{Kernel, stage_rule};
+use tessera_lower::Kernel;
 
 /// One thread per row. `per` rows share a position.
 #[kernel]

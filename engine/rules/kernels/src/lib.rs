@@ -6,6 +6,7 @@ pub mod batched;
 pub mod gate;
 pub mod gate_down;
 pub mod gate_mm;
+pub mod hc_post;
 pub mod neighbours;
 mod radix;
 pub mod rope;

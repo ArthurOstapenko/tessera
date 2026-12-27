@@ -1,10 +1,10 @@
 //! Rows of a table at given indices.
 
+use crate::gather_site::Gather as Site;
 use crate::io_name;
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
 use tessera_lower::form::{Load as Stored, writable};
-use tessera_lower::sites;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Shape, Source, Step, T, Tree};
 
 tessera_lower::knob_table! {
@@ -172,7 +172,7 @@ fn gather_source(k: &Gather) -> Source {
     launches = kept_launches,
     shape = Shape::Line(self.rows * self.keys * (self.feat / self.vector as usize)),
 )]
-pub struct KeptGather {
+pub(crate) struct KeptGather {
     pub rows: usize,
     pub vector: u32,
     pub keys: usize,
@@ -214,7 +214,7 @@ fn kept_launches(k: &KeptGather, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let sites::Gather {
+    let Site {
         table,
         ids,
         rows,

@@ -1,8 +1,8 @@
 //! Shared matcher for HyperConn post-norm wrappers.
 
-use crate::form::bf16_flag;
-use crate::tree::{T, Term, Tree};
 use tessera_graph::{Op, Stage, View};
+use tessera_lower::form::bf16_flag;
+use tessera_lower::{T, Term, Tree};
 
 /// Matched `rms + rms * gain` wrapper above a post root.
 #[derive(Clone, Copy, Debug)]
