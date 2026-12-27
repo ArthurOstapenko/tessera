@@ -80,7 +80,8 @@ pub fn sample_at(
 ) -> (Vec<Row>, Vec<u32>) {
     let rows = match prefill {
         true => rows.clamp(1, max_context),
-        false => rows.max(1),
+        // A decode step holds at most every slot's context.
+        false => rows.clamp(1, slots.saturating_mul(max_context).max(1)),
     };
     let last = max_context.saturating_sub(1);
     let end = at_context.clamp(1, max_context);

@@ -1,6 +1,6 @@
 //! Row buckets and zigzag orders across ranks.
 
-use tessera_engine_forward::probe::launch_of;
+use tessera_engine_forward::probe::{launch_of, sample_at};
 use tessera_engine_forward::variants::{
     Buckets, bucket_ranks, row_bucket_capped, row_bucket_for, zigzag_order,
 };
@@ -121,4 +121,11 @@ fn launch_clamps_prefill_picks() {
     assert_eq!(p(&rows[..10], 10, 10), 10);
     assert_eq!(p(&rows[..10], 10, 1), 12);
     assert_eq!(p(&rows[..2], 2, 4), 2);
+}
+
+/// A decode sample holds at most every slot's context.
+#[test]
+fn decode_sample_bounded() {
+    let (rows, picks) = sample_at(1 << 50, false, 4, 16, 1);
+    assert_eq!((rows.len(), picks.len()), (64, 64));
 }
