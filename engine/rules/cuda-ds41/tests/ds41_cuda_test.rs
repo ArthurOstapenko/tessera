@@ -213,11 +213,9 @@ fn lowers_sm121() {
                 assert!(names.contains(&step_name), "kept={} rows={rows} ctx={ctx}: missing {step_name}; steps={names:?}", kept.name());
             }
             assert!(!names.iter().any(|n| n.contains("widen")), "kept={} rows={rows} ctx={ctx}: widen; steps={names:?}", kept.name());
-            if rows >= 4 {
-                let da = find_step(&plan, "fast_ds41_dual_attend");
-                let want_e = match kept.name() { "nvfp4" | "nvfp4_g16" => "tessera_ds41_da_mx8n", "fp8" => "tessera_ds41_da_mx8f", _ => "tessera_ds41_da_tc512" };
-                assert_eq!(da.kernel.source().entry(), want_e);
-            }
+            let da = find_step(&plan, "fast_ds41_dual_attend");
+            let want_e = match kept.name() { "nvfp4" | "nvfp4_g16" => "tessera_ds41_da_mx8n", "fp8" => "tessera_ds41_da_mx8f", _ => "tessera_ds41_da_tc512" };
+            assert_eq!(da.kernel.source().entry(), want_e);
         }
     }
     let idx_of = |cfgs: &[&str], sz: &[(DimName, u64)]| {

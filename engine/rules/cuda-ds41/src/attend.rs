@@ -39,7 +39,7 @@ tessera_lower::knob_table! {
     hg64_split_wave, knob 1..=512, unset;
     split_min_keys = 64, knob 16..=256;
     split_min_keys = 40, chip "sm_121";
-    tc_min_rows = 4, knob 1..=256;
+    tc_min_rows = 1, knob 1..=256;
     mx8 = 1, knob 0..=1;
     hg64 = 0, knob 0..=2;
     fuse_rope = 0, knob 0..=1;
