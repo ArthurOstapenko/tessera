@@ -153,7 +153,7 @@ pub(crate) fn unweave<T: Copy>(data: &[T], rows: usize, heads: usize) -> Vec<T> 
 }
 
 /// The stack's sizes, under the file's own architecture prefix.
-fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, Failure> {
+pub(crate) fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, Failure> {
     let integer = |key: &str| {
         gguf.u64(&format!("{arch}.{key}"))
             .filter(|n| *n > 0)
@@ -172,6 +172,8 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
     };
     let head_dim = head_dim(integer("attention.key_length").ok(), hidden, heads);
     let rope_theta = float("rope.freq_base")?;
+    // Granite's multipliers, under llama.cpp's key names.
+    let scale = |key: &str| float(key).ok();
     let config = Config {
         stack: Stack {
             vocab,
@@ -191,7 +193,12 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
         eps: float("attention.layer_norm_rms_epsilon")?,
         experts: 0,
         top_k: 0,
-        scales: Scales::default(),
+        scales: Scales {
+            embed: scale("embedding_scale").unwrap_or(1.0),
+            attention: scale("attention.scale"),
+            residual: scale("residual_scale").unwrap_or(1.0),
+            logits: 1.0 / scale("logit_scale").unwrap_or(1.0),
+        },
         tied: true,
     };
     if vocab == 0
