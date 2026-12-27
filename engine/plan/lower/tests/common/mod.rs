@@ -4,8 +4,8 @@
 use tessera_graph::{
     DType, DimExpr, Entry, EntryKind, Graph, NodeId, Output, Port, Role, TensorType,
 };
-use tessera_lower::Rule;
 use tessera_lower::rule::ProposeFn;
+use tessera_lower::{ByBackend, Draft, Kernel, Needs, Rule, Source, T, Tree};
 
 /// An f32 tensor of `shape`.
 pub fn f32t(shape: Vec<DimExpr>) -> TensorType {
@@ -34,4 +34,23 @@ pub fn push_entry(g: &mut Graph, kind: EntryKind, ins: &[(Role, &TensorType)], o
 /// A rule made at run time by a test.
 pub fn made(name: &'static str, f: ProposeFn) -> &'static Rule {
     Rule::made(name, module_path!(), f)
+}
+
+/// A text kernel named `.0` with guess `.1`.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.0,
+    source = Source::Fixed {
+        text: ByBackend::default(),
+        entry: self.0,
+    },
+    launches = Vec::new(),
+    needs = Needs::text(),
+    guess = self.1,
+)]
+pub struct MockOp(pub &'static str, pub f64);
+
+/// One `MockOp` draft at `at` reading `args`.
+pub fn mock(tree: &Tree, at: T, op: MockOp, args: Vec<T>) -> Option<Vec<Draft>> {
+    Some(vec![Draft::new(op, args, tree.elements(at))])
 }

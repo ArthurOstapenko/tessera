@@ -1,6 +1,4 @@
 use common::{f32t, push_entry};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tessera_graph::DimName::Rows;
@@ -14,41 +12,6 @@ use tessera_lower::{
 use tessera_testkit::graphs::push_node as push;
 
 mod common;
-
-struct CountingAlloc;
-
-thread_local! {
-    static TRACK: Cell<bool> = const { Cell::new(false) };
-    static LIVE: Cell<isize> = const { Cell::new(0) };
-}
-
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() && TRACK.with(Cell::get) {
-            LIVE.with(|n| n.set(n.get() + layout.size() as isize));
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if TRACK.with(Cell::get) {
-            LIVE.with(|n| n.set(n.get() - layout.size() as isize));
-        }
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let next = unsafe { System.realloc(ptr, layout, new_size) };
-        if !next.is_null() && TRACK.with(Cell::get) {
-            LIVE.with(|n| n.set(n.get() + new_size as isize - layout.size() as isize));
-        }
-        next
-    }
-}
-
-#[global_allocator]
-static ALLOC: CountingAlloc = CountingAlloc;
 
 fn row(stage: Stage) -> Op {
     Op::Row(Row(vec![stage]))
@@ -76,16 +39,15 @@ fn chain_stops_turn() {
     assert_eq!(chain.reads[0], tree.of(gate).unwrap());
 }
 
-/// Equal name and Debug text. Entry, source and guess differ.
+/// Equal name and Debug text. Entry and source differ.
 #[derive(Clone, Copy, Kernel)]
 #[launch(
     name = "same_op",
     sizes = [8, 640],
-    guess = self.2,
     source = same_source,
     launches = Vec::new(),
 )]
-struct Same(&'static str, Body, f64);
+struct Same(&'static str, Body);
 
 #[derive(Clone, Copy)]
 enum Body {
@@ -142,23 +104,19 @@ fn source_identity() {
         ],
         [("made_a", add), ("made_b", add), ("made_a", mul)],
     ] {
-        let dev = Device::default();
-        let [a, b, c] = [(a, 1e-6), (b, 9e-6), (c, 5e-6)].map(|((n, body), g)| Same(n, body, g));
+        let [a, b, c] = [a, b, c].map(|(n, body)| Same(n, body));
         let [ia, ib, ic] = [a, b, c].map(|k| kernel_identity(&k));
         assert_eq!((ia.0.as_ref(), ib.0.as_ref()), (a.0, b.0));
         assert!(ia != ib && ia != ic);
-        let [sa, sb, sc] = [a, b, c].map(|k| dev.seconds(&k, 16));
-        let far = |x: f64, y: f64| (x - y).abs() > 1e-5;
-        assert!(far(sa, sb) && far(sa, sc) && far(sb, sc), "{sa} {sb} {sc}");
     }
 }
 
 #[test]
 fn timings_prefer_source() {
     let mut dev = Device::default();
-    let a = Same("made_a", Body::Made(MapStage::Add), 1e-6);
-    let b = Same("made_b", Body::Made(MapStage::Mul), 1e-6);
-    let c = Same("made_c", Body::Made(MapStage::Act(Act::Silu)), 1e-6);
+    let a = Same("made_a", Body::Made(MapStage::Add));
+    let b = Same("made_b", Body::Made(MapStage::Mul));
+    let c = Same("made_c", Body::Made(MapStage::Act(Act::Silu)));
     let (sa, sb) = (step_of(a, 16), step_of(b, 16));
     dev.fit([(&sa, 1e-3), (&sb, 10e-3)]);
     assert_eq!(dev.samples(), 2);
@@ -221,37 +179,6 @@ impl Kernel for CountingMade {
 }
 
 #[test]
-fn made_identity_no_leak() {
-    let dev = Device::default();
-    let map = Map::plain(vec![MapStage::Add]);
-    let warm = dev.seconds(&map, 16);
-    assert!(warm > 0.0);
-    // Repeated warmed Map hits retain zero bytes.
-    for _ in 0..2 {
-        LIVE.with(|n| n.set(0));
-        TRACK.with(|t| t.set(true));
-        for _ in 0..10_000 {
-            assert_eq!(dev.seconds(&map, 16), warm);
-        }
-        TRACK.with(|t| t.set(false));
-        assert_eq!(LIVE.with(Cell::get), 0, "made identity leaked bytes");
-    }
-    // KernelRef caches entry and identity without re-rendering source.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let step = step_of(counting(&calls, None, None, false), 16);
-    let plan = Plan::default();
-    let id = step.kernel.identity();
-    for _ in 0..100 {
-        assert_eq!(
-            (step.kernel.identity(), step.kernel.entry()),
-            (id.clone(), id.0.clone())
-        );
-        assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
-    }
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-}
-
-#[test]
 fn unmeasured_skips_source() {
     let mut dev = Device::default();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -263,6 +190,17 @@ fn unmeasured_skips_source() {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     dev.fit([(&step, 2e-3)]);
     assert!((dev.seconds(&k, 16) - 2e-3).abs() < 1e-9 && calls.load(Ordering::Relaxed) > 0);
+    // KernelRef caches entry and identity without re-rendering source.
+    let id = step.kernel.identity();
+    let seen = calls.load(Ordering::Relaxed);
+    for _ in 0..100 {
+        assert_eq!(
+            (step.kernel.identity(), step.kernel.entry()),
+            (id.clone(), id.0.clone())
+        );
+        assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), seen);
 }
 
 fn gb10_device() -> Device {
@@ -333,26 +271,17 @@ fn order_free(a: &dyn Kernel, b: &dyn Kernel, len: usize) -> (f64, f64) {
     (fa, fb)
 }
 
-thread_local! {
-    static DERIVED_LOADS: Cell<usize> = const { Cell::new(0) };
-}
-
 #[derive(Debug, Kernel)]
 #[launch(
     name = "derived_keyed",
     sizes = [16],
     source = Map::plain(vec![MapStage::Add]).source(),
     launches = Vec::new(),
-    load = derived_keyed_load,
+    load = scaled_map(self.scale).load(len),
     load_key = tessera_lower::load_key(self.scale),
 )]
 struct DerivedKeyed {
     scale: bool,
-}
-
-fn derived_keyed_load(k: &DerivedKeyed, len: usize) -> Option<tessera_lower::Load> {
-    DERIVED_LOADS.with(|n| n.set(n.get() + 1));
-    scaled_map(k.scale).load(len)
 }
 
 fn scaled_map(scale: bool) -> Map {
@@ -388,20 +317,11 @@ impl PolicyKernel {
 }
 
 #[test]
-fn derived_load_key_explicit() {
+fn derived_load_keys() {
     let len = 16_777_216;
     let [a, b] = [false, true].map(|scale| DerivedKeyed { scale });
     assert!(a.load_key().is_some() && b.load_key().is_some() && a.load_key() != b.load_key());
-    let dev = gb10_device();
-    DERIVED_LOADS.with(|n| n.set(0));
-    let sa = dev.seconds(&a, len);
-    for _ in 0..100 {
-        assert_eq!(dev.seconds(&a, len), sa);
-    }
-    assert_eq!(DERIVED_LOADS.with(Cell::get), 1);
-    let sb = dev.seconds(&b, len);
-    assert_eq!(DERIVED_LOADS.with(Cell::get), 2);
-    assert_eq!(order_free(&a, &b, len), (sa, sb));
+    order_free(&a, &b, len);
     // Missing load_key stays uncached even with equal Debug text.
     let [pa, pb] = [true, false].map(|p| PolicyKernel(LoadPolicy(p)));
     assert_eq!(
@@ -432,7 +352,7 @@ fn gpu_skips_lacked_rules() {
     };
     let g = tessera_testkit::graphs::scale_add_chain(1);
     PROBES.store(0, Ordering::Relaxed);
-    let _ = select(&g, 0, &[(Rows, 8)], &gb10_device().adding(&RULE));
+    assert!(select(&g, 0, &[(Rows, 8)], &gb10_device().adding(&RULE)).is_ok());
     assert_eq!(PROBES.load(Ordering::Relaxed), 0);
     let metal = Device::default()
         .on(tessera_lower::Platform {

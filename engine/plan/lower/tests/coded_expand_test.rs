@@ -1,6 +1,6 @@
 //! Verifies `Coded` peels shared `Expand(Reshape(x))` views without strided copies.
 
-use common::{f32t, made as r, push_entry};
+use common::{MockOp, f32t, made as r, mock, push_entry};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, DimExpr, EntryKind, Graph, NodeId, Op, Output, Parts, Placement, Port, Role,
@@ -52,19 +52,6 @@ impl Kernel for MockCoded {
     }
 }
 
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = self.0,
-    source = Source::Fixed {
-        text: ByBackend::default(),
-        entry: self.0,
-    },
-    launches = Vec::new(),
-    needs = Needs::text(),
-    guess = self.1,
-)]
-struct MockOp(&'static str, f64);
-
 fn add_w(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
     let idx = g.weights.len() as u32;
     g.weights.push(Weight {
@@ -96,11 +83,6 @@ fn gather(g: &mut Graph, w: NodeId, ids: NodeId, ty: TensorType) -> NodeId {
 }
 fn mm(g: &mut Graph, a: NodeId, b: NodeId, ty: TensorType) -> NodeId {
     push_node(g, Op::Matmul, vec![a, b], ty)
-}
-
-/// One `MockOp` draft at `at` reading `args`.
-fn mock(tree: &Tree, at: T, op: MockOp, args: Vec<T>) -> Option<Vec<Draft>> {
-    Some(vec![Draft::new(op, args, tree.elements(at))])
 }
 
 fn propose_mock_view(tree: &Tree, at: T) -> Option<Vec<Draft>> {

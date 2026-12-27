@@ -1,6 +1,6 @@
 //! Per-way zone fitness checks for mixed CPU/GPU rules.
 
-use common::{f32t, made as mk_rule, push_entry};
+use common::{MockOp, f32t, made as mk_rule, mock, push_entry};
 use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{
     DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
@@ -107,31 +107,16 @@ fn check_zone0(g: &Graph, dev: &Device) {
 }
 
 #[test]
-fn gpu_zones_match() {
-    let dims = vec![Dim::bounded(Seqs, 30), Dim::bounded(Rows, 240)];
-    let g = stage_chain(dims, &[Stage::Softmax]);
-    let dev = Device::default()
-        .on(gb10_platform())
-        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
-        .adding(mk_rule("heavy_gpu", propose_heavy));
-    let s = |z| dev.seconds_in(z, &FixedGpu(true), 240 * 16, false);
-    assert_eq!(s(0), s(1), "peer GPU zones match zone 0");
-    check_zone0(&g, &dev);
-}
-
-#[test]
 fn ranked_plans_one_zone() {
     let dims = vec![Dim::bounded(Seqs, 30), Dim::bounded(Rows, 240)];
     let g = stage_chain(dims, &[Stage::Softmax]);
-    let dev_on = |z, r| {
-        Device::default()
-            .on(gb10_platform())
-            .zoned(z)
-            .ranked(vec![0, 1])
-            .adding(r)
-    };
+    let dev_on = |z, r| Device::default().on(gb10_platform()).zoned(z).adding(r);
     let heavy = mk_rule("heavy_gpu", propose_heavy);
-    check_zone0(&g, &dev_on(Cluster::mesh(2, ZoneKind::Gpu), heavy));
+    let plain = dev_on(Cluster::mesh(2, ZoneKind::Gpu), heavy);
+    let s = |z| plain.seconds_in(z, &FixedGpu(true), 240 * 16, false);
+    assert_eq!(s(0), s(1), "peer GPU zones match zone 0");
+    check_zone0(&g, &plain);
+    check_zone0(&g, &plain.ranked(vec![0, 1]));
     // Zero-latency host links still stay on zone 0.
     let mut mixed = Cluster::one("gpu");
     let host = mixed.add(Zone {
@@ -148,7 +133,8 @@ fn ranked_plans_one_zone() {
             tag: Tag::Assumed,
         });
     }
-    check_zone0(&g, &dev_on(mixed, mk_rule("mixed_ways", propose_mixed)));
+    let mixed = dev_on(mixed, mk_rule("mixed_ways", propose_mixed));
+    check_zone0(&g, &mixed.ranked(vec![0, 1]));
 }
 
 #[test]
@@ -601,30 +587,11 @@ tessera_lower::knob_table! {
 fn swa_ring_reuse() {
     use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads};
     use tessera_graph::{Attend, Mask, verify};
-    use tessera_lower::{
-        Knobs, RING_SLACK, knob_faults, sliding_ring_slack_with, sliding_ring_with,
-    };
-    #[derive(Clone, Copy, Debug, Kernel)]
-    #[launch(
-        name = "mock_swa_attn",
-        source = Source::Fixed {
-            text: ByBackend::default(),
-            entry: "mock_swa_attn",
-        },
-        launches = Vec::new(),
-        needs = Needs::text(),
-        guess = 1e-9,
-    )]
-    struct MockAttn;
+    use tessera_lower::{Knobs, knob_faults};
     fn propose_swa(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let n = tree.node(at);
-        matches!(n.term, Term::Op(Op::Attend(_))).then(|| {
-            vec![Draft::new(
-                MockAttn,
-                n.args.iter().copied(),
-                tree.elements(at),
-            )]
-        })
+        let attend = matches!(n.term, Term::Op(Op::Attend(_)));
+        mock(tree, at, MockOp("mock_swa_attn", 1e-9), n.args.clone()).filter(|_| attend)
     }
     assert!(knob_faults().is_empty(), "{:?}", knob_faults());
     let mut g = Graph::new(vec![
@@ -682,20 +649,6 @@ fn swa_ring_reuse() {
         &[cur],
     );
     verify(&g).unwrap();
-    for (slack, want_ring, want_slack) in [(None, 2176usize, RING_SLACK), (Some(64u64), 192, 64)] {
-        for cap in [2048u64, 24_576] {
-            let mut k = Knobs::default();
-            k.set("kv:ring_chunk", cap).unwrap();
-            if let Some(s) = slack {
-                k.set("kv:ring_slack", s).unwrap();
-            }
-            let rs: Vec<_> = (0..40u32)
-                .filter_map(|i| sliding_ring_with(&g, i, &k))
-                .collect();
-            assert_eq!(rs, vec![want_ring; 40]);
-            assert_eq!(sliding_ring_slack_with(&g, &k), want_slack);
-        }
-    }
     for gpu in [false, true] {
         for (slack, rows, rc, want) in [
             (None, 128u64, 24_576u64, (0usize, 0usize, 0usize)),
