@@ -76,6 +76,7 @@ pub struct Knob {
     pub most: u64,
     pub default: Option<u64>,
     pub legacy_env: Option<&'static str>,
+    pub names: &'static [&'static str],
 }
 
 tessera_registry::registry! {
@@ -151,6 +152,12 @@ pub fn knob_faults() -> Vec<String> {
     for k in KNOBS.iter() {
         if k.least > k.most {
             out.push(format!("{}:{} has an empty range", k.kernel, k.name));
+        }
+        if !k.names.is_empty() && (k.least != 0 || k.names.len() as u64 != k.most + 1) {
+            out.push(format!(
+                "{}:{} names do not match {}..={}",
+                k.kernel, k.name, k.least, k.most
+            ));
         }
         if let Some(val) = k.default
             && !(k.least..=k.most).contains(&val)
@@ -233,6 +240,9 @@ macro_rules! knob_table {
     (kernel $kernel:literal as $ty:ident; $($lines:tt)*) => {
         $crate::knob_table!(@split [$kernel, $ty] [] [] $($lines)*);
     };
+    (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident = $default:expr, knob [$($label:literal),+ $(,)?] $(, env $env:literal)?; $($rest:tt)*) => {
+        $crate::knob_table!(@split $head [$($decl)* $name { named $name = $default, [$($label),+], [$($env)?] }] $entries $($rest)*);
+    };
     (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident = $default:expr, knob $range:expr $(, env $env:literal)?; $($rest:tt)*) => {
         $crate::knob_table!(@split $head [$($decl)* $name { fixed $name = $default, $range, [$($env)?] }] $entries $($rest)*);
     };
@@ -265,6 +275,17 @@ macro_rules! knob_table {
     };
     (@env) => { None };
     (@env $env:literal) => { Some($env) };
+    (@knob_val $kernel:literal, { named $name:ident = $default:expr, [$($label:literal),+], [$($env:literal)?] }) => {
+        $crate::Knob {
+            kernel: $kernel,
+            name: stringify!($name),
+            least: 0,
+            most: (<[&str]>::len(&[$($label),+]) - 1) as u64,
+            default: Some($default as u64),
+            legacy_env: $crate::knob_table!(@env $($env)?),
+            names: &[$($label),+],
+        }
+    };
     (@knob_val $kernel:literal, { fixed $name:ident = $default:expr, $range:expr, [$($env:literal)?] }) => {
         $crate::Knob {
             kernel: $kernel,
@@ -273,6 +294,7 @@ macro_rules! knob_table {
             most: *$range.end(),
             default: Some($default as u64),
             legacy_env: $crate::knob_table!(@env $($env)?),
+            names: &[],
         }
     };
     (@knob_val $kernel:literal, { $kind:ident $name:ident, $range:expr, [$($env:literal)?] }) => {
@@ -283,6 +305,12 @@ macro_rules! knob_table {
             most: *$range.end(),
             default: None,
             legacy_env: $crate::knob_table!(@env $($env)?),
+            names: &[],
+        }
+    };
+    (@getter { named $name:ident = $default:expr, [$($label:literal),+], [$($env:literal)?] }) => {
+        pub(crate) fn $name(&self) -> usize {
+            self.knobs.read_default(Self::KERNEL, stringify!($name), self.target.as_ref(), Self::ENTRIES, $default)
         }
     };
     (@getter { fixed $name:ident = $default:expr, $range:expr, [$($env:literal)?] }) => {
@@ -404,13 +432,26 @@ impl Knobs {
         let Some((kernel, name)) = spot.split_once(':') else {
             return Err(format!("`{text}` is not kernel:knob=value"));
         };
-        let value = raw
-            .parse::<u64>()
-            .map_err(|_| format!("`{text}` is not kernel:knob=value"))?;
+        let value = Self::parse_value(kernel, name, raw, text)?;
         if let Some(tests) = tests {
             Self::entry(&format!("{spot},{tests}"), value)?;
         }
         Ok((kernel, name, value))
+    }
+
+    fn parse_value(kernel: &str, name: &str, raw: &str, text: &str) -> Result<u64, String> {
+        if let Some(k) = find_knob(kernel, name)
+            && !k.names.is_empty()
+        {
+            return k
+                .names
+                .iter()
+                .position(|label| *label == raw)
+                .map(|i| i as u64)
+                .ok_or_else(|| format!("`{kernel}:{name}` takes {}", k.names.join(", ")));
+        }
+        raw.parse::<u64>()
+            .map_err(|_| format!("`{text}` is not kernel:knob=value"))
     }
 
     /// The entry a `kernel:knob[,rows=4..8][,chip=name]` spot names.
@@ -488,11 +529,14 @@ impl Knobs {
             Some((head, tests)) => (head, format!(",{tests}")),
             None => (text, String::new()),
         };
-        let pair = head.rsplit_once('=');
-        match pair.and_then(|(spot, v)| Some((spot, v.parse().ok()?))) {
-            Some((spot, value)) => self.set(&format!("{spot}{tests}"), value),
-            None => Err(format!("`{text}` is not kernel:knob=value")),
-        }
+        let Some((spot, raw)) = head.rsplit_once('=') else {
+            return Err(format!("`{text}` is not kernel:knob=value"));
+        };
+        let Some((kernel, name)) = spot.split_once(':') else {
+            return Err(format!("`{text}` is not kernel:knob=value"));
+        };
+        let value = Self::parse_value(kernel, name, raw, text)?;
+        self.set(&format!("{spot}{tests}"), value)
     }
 
     /// Binds `rows` and `chip` for `get` lookups.

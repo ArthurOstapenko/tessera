@@ -76,7 +76,7 @@ tessera_lower::knob_table! {
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     direct_stage, knob 0..=1, dynamic;
     split_phase = 1, knob 0..=1;
-    wire_fp4 = 0, knob 0..=2;
+    wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4"];
     wire_fp4_ops = 0, knob 0..=2;
     min_blocks, knob 1..=16, unset;
 }

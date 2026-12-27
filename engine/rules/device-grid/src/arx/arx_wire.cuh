@@ -94,7 +94,7 @@ TESSERA_FN uint2 pack_bf16x4(float4 v) {
 
 TESSERA_FN WireBlk pack_fp8_16(float4 v0, float4 v1, float4 v2, float4 v3) {
 #if defined(ARX_FP4_WIRE)
-    return p2p_fp4::pack_blk<ARX_FP4_WIRE == 2>(v0, v1, v2, v3);
+    return p2p_fp4::pack_blk<ARX_FP4_WIRE>(v0, v1, v2, v3);
 #else
     float amax = fmaxf(fmaxf(prim::max4_abs(v0), prim::max4_abs(v1)),
                        fmaxf(prim::max4_abs(v2), prim::max4_abs(v3)));

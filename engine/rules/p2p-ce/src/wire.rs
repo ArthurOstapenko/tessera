@@ -21,12 +21,13 @@ pub enum WireCodec {
     I8,
     Fp4,
     Rfp4,
+    Lm4,
 }
 
 impl WireCodec {
     /// All supported wire codecs for tests.
     #[cfg(test)]
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::F32,
         Self::Bf16,
         Self::F16,
@@ -34,11 +35,13 @@ impl WireCodec {
         Self::I8,
         Self::Fp4,
         Self::Rfp4,
+        Self::Lm4,
     ];
 
     /// Five codecs compiled into one `P2pCe` instance.
     pub const fn compiled(wire_fp4: u8) -> [Self; 5] {
         let low = match wire_fp4 {
+            3 => Self::Lm4,
             2 => Self::Rfp4,
             1 => Self::Fp4,
             _ => Self::Fp8,
@@ -53,6 +56,7 @@ impl WireCodec {
             DType::Bf16 => Some(Self::Bf16),
             DType::F16 => Some(Self::F16),
             DType::Fp8 => Some(match wire_fp4 {
+                3 => Self::Lm4,
                 2 => Self::Rfp4,
                 1 => Self::Fp4,
                 _ if prefer_i8 => Self::I8,
@@ -68,7 +72,7 @@ impl WireCodec {
             Self::F32 => 0,
             Self::Bf16 => 1,
             Self::F16 => 2,
-            Self::Fp8 | Self::Fp4 | Self::Rfp4 => 3,
+            Self::Fp8 | Self::Fp4 | Self::Rfp4 | Self::Lm4 => 3,
             Self::I8 => 4,
         }
     }
@@ -83,6 +87,7 @@ impl WireCodec {
             Self::I8 => "i8",
             Self::Fp4 => "fp4",
             Self::Rfp4 => "rfp4",
+            Self::Lm4 => "lm4",
         }
     }
 
@@ -92,7 +97,7 @@ impl WireCodec {
             Self::F32 | Self::Bf16 | Self::F16 => 4,
             Self::Fp8 => FP8_GROUP,
             Self::I8 => I8_GROUP,
-            Self::Fp4 | Self::Rfp4 => FP4_GROUP * 2,
+            Self::Fp4 | Self::Rfp4 | Self::Lm4 => FP4_GROUP * 2,
         }
     }
 
@@ -103,7 +108,9 @@ impl WireCodec {
             Self::Bf16 | Self::F16 => elems * 2,
             Self::Fp8 => elems + ((elems / FP8_GROUP) * 2).next_multiple_of(16),
             Self::I8 => elems + ((elems / I8_GROUP) * 2).next_multiple_of(16),
-            Self::Fp4 | Self::Rfp4 => (elems / 2) + ((elems / FP4_GROUP) * 2).next_multiple_of(16),
+            Self::Fp4 | Self::Rfp4 | Self::Lm4 => {
+                (elems / 2) + ((elems / FP4_GROUP) * 2).next_multiple_of(16)
+            }
         }
     }
 
@@ -115,7 +122,7 @@ impl WireCodec {
             Self::Bf16 | Self::F16 => max_bytes / 2,
             Self::Fp8 => (max_bytes / (FP8_GROUP + 2)) * FP8_GROUP,
             Self::I8 => (max_bytes / (I8_GROUP + 2)) * I8_GROUP,
-            Self::Fp4 | Self::Rfp4 => (max_bytes / (FP4_GROUP / 2 + 2)) * FP4_GROUP,
+            Self::Fp4 | Self::Rfp4 | Self::Lm4 => (max_bytes / (FP4_GROUP / 2 + 2)) * FP4_GROUP,
         };
         let mut elems = (raw / a) * a;
         while elems > 0 && self.ring_bytes(elems) > max_bytes {

@@ -60,6 +60,7 @@ fn flags_take_tests() {
         most: 9,
         default: None,
         legacy_env: None,
+        names: &[],
     });
     let mut knobs = Knobs::default();
     knobs.parse("table_test:k=5").unwrap();

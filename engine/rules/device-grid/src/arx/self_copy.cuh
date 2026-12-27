@@ -113,7 +113,7 @@ constexpr u64 FP8_CHUNK_BYTES = 640ull;
 constexpr u64 FP8_SCALE_OFF = 512ull;
 using WireBlk = p2p_fp4::Blk;
 TESSERA_FN void unpack_fp8_16(WireBlk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
-    p2p_fp4::unpack_blk<ARX_FP4_WIRE == 2>(blk, v0, v1, v2, v3);
+    p2p_fp4::unpack_blk<ARX_FP4_WIRE>(blk, v0, v1, v2, v3);
 }
 #else
 constexpr u64 FP8_CHUNK_BYTES = 1152ull;

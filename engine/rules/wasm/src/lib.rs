@@ -391,6 +391,7 @@ impl Module {
                 most: k.most,
                 default: k.default,
                 legacy_env: None,
+                names: &[],
             });
         }
         let knobs = Arc::new(declared_knobs);

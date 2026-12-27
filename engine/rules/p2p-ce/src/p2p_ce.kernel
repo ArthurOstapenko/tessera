@@ -6,10 +6,14 @@ static constexpr u32 TIMEOUT = 1u;
 static constexpr u32 MAX_RANKS = 8u;
 static constexpr u64 WAR_ACK_OFF = 1024ull;
 
-enum class Wire : u32 { F32 = 0u, Bf16 = 1u, F16 = 2u, Fp8 = 3u, I8 = 4u, Fp4 = 5u, Rfp4 = 6u };
+enum class Wire : u32 { F32 = 0u, Bf16 = 1u, F16 = 2u, Fp8 = 3u, I8 = 4u, Fp4 = 5u, Rfp4 = 6u, Lm4 = 7u };
 
 template <Wire W>
-static constexpr bool IS_BLK16 = (W == Wire::Fp8 || W == Wire::Fp4 || W == Wire::Rfp4);
+static constexpr bool IS_BLK16 =
+    (W == Wire::Fp8 || W == Wire::Fp4 || W == Wire::Rfp4 || W == Wire::Lm4);
+
+template <Wire W>
+static constexpr int FP4_MODE = (W == Wire::Lm4) ? 3 : ((W == Wire::Rfp4) ? 2 : 1);
 
 template <Wire W>
 TESSERA_FN void store_blk16(
@@ -20,11 +24,10 @@ TESSERA_FN void store_blk16(
         reinterpret_cast<u16*>(buf + m)[b] = blk.s;
         if (decode) prim::unpack_fp8_blk(blk, v0, v1, v2, v3);
     } else {
-        constexpr bool FWHT = (W == Wire::Rfp4);
-        p2p_fp4::Blk blk = p2p_fp4::pack_blk<FWHT>(v0, v1, v2, v3);
+        p2p_fp4::Blk blk = p2p_fp4::pack_blk<FP4_MODE<W>>(v0, v1, v2, v3);
         reinterpret_cast<uint2*>(buf)[b] = blk.q;
         reinterpret_cast<u16*>(buf + (m >> 1u))[b] = blk.s;
-        if (decode) p2p_fp4::unpack_blk<FWHT>(blk, v0, v1, v2, v3);
+        if (decode) p2p_fp4::unpack_blk<FP4_MODE<W>>(blk, v0, v1, v2, v3);
     }
 }
 
@@ -36,10 +39,9 @@ TESSERA_FN void load_blk16(
                          reinterpret_cast<const u16*>(buf + m)[b]};
         prim::unpack_fp8_blk(blk, v0, v1, v2, v3);
     } else {
-        constexpr bool FWHT = (W == Wire::Rfp4);
         p2p_fp4::Blk blk{reinterpret_cast<const uint2*>(buf)[b],
                          reinterpret_cast<const u16*>(buf + (m >> 1u))[b]};
-        p2p_fp4::unpack_blk<FWHT>(blk, v0, v1, v2, v3);
+        p2p_fp4::unpack_blk<FP4_MODE<W>>(blk, v0, v1, v2, v3);
     }
 }
 
@@ -390,5 +392,7 @@ P2P_CE_KERNELS(I8, i8)
 P2P_CE_KERNELS(Fp4, fp4)
 #elif P2P_CE_FP4 == 2
 P2P_CE_KERNELS(Rfp4, rfp4)
+#elif P2P_CE_FP4 == 3
+P2P_CE_KERNELS(Lm4, lm4)
 #endif
 #endif

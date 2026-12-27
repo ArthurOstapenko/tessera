@@ -797,6 +797,7 @@ macro_rules! kernel_base {
                         false => Some($default as u64),
                     },
                     legacy_env: None,
+                    names: &[],
                 }
             }
         )?)*

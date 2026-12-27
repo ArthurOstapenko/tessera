@@ -96,25 +96,91 @@ TESSERA_FN void flip16(float4& a, float4& b, float4& c, float4& d) {
     d.z = -d.z;
 }
 
-template <bool FWHT>
+TESSERA_FN float sum_sq4(float4 v) {
+    return v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+}
+
+// Symmetric 16-level Gaussian Lloyd-Max codebook normalized to max=1.0.
+TESSERA_FN float lm4_val(u32 code) {
+    static constexpr float LUT[8] = {
+        0.04699f, 0.14203f, 0.24036f, 0.34487f,
+        0.45971f, 0.59211f, 0.75715f, 1.00000f
+    };
+    float v = LUT[code & 7u];
+    return (code & 8u) ? -v : v;
+}
+
+TESSERA_FN u8 enc_lm4(float x) {
+    u8 sign = (x < 0.0f) ? 8u : 0u;
+    float v = fabsf(x);
+    u8 mag = (v < 0.40229f)
+        ? ((v < 0.19119f) ? ((v < 0.09451f) ? 0u : 1u) : ((v < 0.29261f) ? 2u : 3u))
+        : ((v < 0.67463f) ? ((v < 0.52591f) ? 4u : 5u) : ((v < 0.87858f) ? 6u : 7u));
+    return sign | mag;
+}
+
+TESSERA_FN u32 pack_lm4x8(float4 a, float4 b, float inv) {
+    u32 b0 = enc_lm4(a.x * inv) | (u32(enc_lm4(a.y * inv)) << 4u);
+    u32 b1 = enc_lm4(a.z * inv) | (u32(enc_lm4(a.w * inv)) << 4u);
+    u32 b2 = enc_lm4(b.x * inv) | (u32(enc_lm4(b.y * inv)) << 4u);
+    u32 b3 = enc_lm4(b.z * inv) | (u32(enc_lm4(b.w * inv)) << 4u);
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+TESSERA_FN float4 unpack_lm4x4(u32 w, float sc) {
+    return make_float4(lm4_val(w & 0xFu) * sc, lm4_val((w >> 4u) & 0xFu) * sc,
+                       lm4_val((w >> 8u) & 0xFu) * sc, lm4_val((w >> 12u) & 0xFu) * sc);
+}
+
+TESSERA_FN float lm4_err4(float4 v, u32 w, float sc) {
+    float4 u = unpack_lm4x4(w, sc);
+    float d0 = v.x - u.x, d1 = v.y - u.y, d2 = v.z - u.z, d3 = v.w - u.w;
+    return d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+}
+
+template <int MODE>
 TESSERA_FN Blk pack_blk(float4 v0, float4 v1, float4 v2, float4 v3) {
-    if constexpr (FWHT) {
+    if constexpr (MODE >= 2) {
         flip16(v0, v1, v2, v3);
         fwht16(v0, v1, v2, v3);
     }
     float amax = fmaxf(fmaxf(max_abs4(v0), max_abs4(v1)), fmaxf(max_abs4(v2), max_abs4(v3)));
-    u16 s = prim::to_fp16(amax * (1.0f / 6.0f));
-    float sc = prim::from_fp16(s);
-    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    return {make_uint2(pack_e2m1x8(v0, v1, inv), pack_e2m1x8(v2, v3, inv)), s};
+    if constexpr (MODE == 3) {
+        float rms = sqrtf((sum_sq4(v0) + sum_sq4(v1) + sum_sq4(v2) + sum_sq4(v3)) * 0.0625f);
+        u16 sr = prim::to_fp16(rms * 2.7326f);
+        float scr = prim::from_fp16(sr);
+        float invr = (scr > 0.0f) ? (1.0f / scr) : 0.0f;
+        uint2 qr = make_uint2(pack_lm4x8(v0, v1, invr), pack_lm4x8(v2, v3, invr));
+        float er = lm4_err4(v0, qr.x, scr) + lm4_err4(v1, qr.x >> 16u, scr) +
+                   lm4_err4(v2, qr.y, scr) + lm4_err4(v3, qr.y >> 16u, scr);
+        u16 sa = prim::to_fp16(amax);
+        float sca = prim::from_fp16(sa);
+        float inva = (sca > 0.0f) ? (1.0f / sca) : 0.0f;
+        uint2 qa = make_uint2(pack_lm4x8(v0, v1, inva), pack_lm4x8(v2, v3, inva));
+        float ea = lm4_err4(v0, qa.x, sca) + lm4_err4(v1, qa.x >> 16u, sca) +
+                   lm4_err4(v2, qa.y, sca) + lm4_err4(v3, qa.y >> 16u, sca);
+        return (ea < er) ? Blk{qa, sa} : Blk{qr, sr};
+    } else {
+        u16 s = prim::to_fp16(amax * (1.0f / 6.0f));
+        float sc = prim::from_fp16(s);
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        return {make_uint2(pack_e2m1x8(v0, v1, inv), pack_e2m1x8(v2, v3, inv)), s};
+    }
 }
 
-template <bool FWHT>
+template <int MODE>
 TESSERA_FN void unpack_blk(Blk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
-    float sc = prim::from_fp16(blk.s) * (FWHT ? 0.0625f : 1.0f);
-    unpack_e2m1x8(blk.q.x, sc, v0, v1);
-    unpack_e2m1x8(blk.q.y, sc, v2, v3);
-    if constexpr (FWHT) {
+    float sc = prim::from_fp16(blk.s) * ((MODE >= 2) ? 0.0625f : 1.0f);
+    if constexpr (MODE == 3) {
+        v0 = unpack_lm4x4(blk.q.x, sc);
+        v1 = unpack_lm4x4(blk.q.x >> 16u, sc);
+        v2 = unpack_lm4x4(blk.q.y, sc);
+        v3 = unpack_lm4x4(blk.q.y >> 16u, sc);
+    } else {
+        unpack_e2m1x8(blk.q.x, sc, v0, v1);
+        unpack_e2m1x8(blk.q.y, sc, v2, v3);
+    }
+    if constexpr (MODE >= 2) {
         fwht16(v0, v1, v2, v3);
         flip16(v0, v1, v2, v3);
     }

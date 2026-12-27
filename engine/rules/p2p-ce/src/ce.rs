@@ -108,7 +108,7 @@ where
         let options = Options::plain(backend::<D>()?);
         let base = flatten("p2p_ce.kernel", SOURCE, &|_| None, &options)?.text;
         let flat = match cfg.wire_fp4 {
-            1 | 2 => format!("#define P2P_CE_FP4 {}\n{base}", cfg.wire_fp4),
+            1..=3 => format!("#define P2P_CE_FP4 {}\n{base}", cfg.wire_fp4),
             _ => base,
         };
         let compile = |entry: &str| ctx.compile(&flat, entry);

@@ -5,11 +5,11 @@
 using Fp8Blk = p2p_fp4::Blk;
 
 TESSERA_FN Fp8Blk pack_fp8_blk(float4 v0, float4 v1, float4 v2, float4 v3) {
-    return p2p_fp4::pack_blk<P2P_FP4_WIRE == 2>(v0, v1, v2, v3);
+    return p2p_fp4::pack_blk<P2P_FP4_WIRE>(v0, v1, v2, v3);
 }
 
 TESSERA_FN void unpack_fp8_blk(Fp8Blk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
-    p2p_fp4::unpack_blk<P2P_FP4_WIRE == 2>(blk, v0, v1, v2, v3);
+    p2p_fp4::unpack_blk<P2P_FP4_WIRE>(blk, v0, v1, v2, v3);
 }
 
 TESSERA_FN void unpack_fp8_ptr(Fp8Blk blk, float4* v0, float4* v1, float4* v2, float4* v3) {

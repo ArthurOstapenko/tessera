@@ -116,7 +116,7 @@ tessera_lower::knob_table! {
     p2p_ce_ring = 1, knob 0..=1;
     p2p_ce_grid, knob 1..=(u32::MAX / 256) as u64, unset;
     gather_wire = 2, knob 0..=2;
-    wire_fp4 = 0, knob 0..=2;
+    wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4"];
     wire_i8 = 0, knob 0..=1;
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {

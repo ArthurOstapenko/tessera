@@ -13,6 +13,7 @@ fn knobs_and_prefixes() {
         most: 64,
         default: Some(16),
         legacy_env: None,
+        names: &[],
     });
     assert!(find_knob("guest_test_k", "tile").is_some());
     let mut k = Knobs::default();
@@ -34,6 +35,25 @@ fn knobs_and_prefixes() {
     let base: &'static str = "void f() {}";
     assert!(std::ptr::eq(prefixed("", base), base));
     assert_ne!(prefixed(&def, base), base);
+
+    register_knob(Knob {
+        kernel: "named_test_k",
+        name: "mode",
+        least: 0,
+        most: 2,
+        default: Some(0),
+        legacy_env: None,
+        names: &["off", "fast", "best"],
+    });
+    let mut nk = Knobs::default();
+    nk.parse("named_test_k:mode=best").unwrap();
+    assert_eq!(nk.get("named_test_k", "mode"), Some(2));
+    assert_eq!(
+        Knobs::split_flag("named_test_k:mode=fast").unwrap(),
+        ("named_test_k", "mode", 1)
+    );
+    let err = nk.parse("named_test_k:mode=2").unwrap_err();
+    assert!(err.contains("takes off, fast, best"), "{err}");
 }
 
 #[test]
@@ -46,6 +66,7 @@ fn scoped_plain_knobs() {
             most: 64,
             default: None,
             legacy_env: None,
+            names: &[],
         });
     }
     let mut knobs = Knobs::default();
