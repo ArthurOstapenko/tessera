@@ -114,6 +114,34 @@ fn resolve_vectors() {
     assert!(
         out["chosen"]["variant"] == "k4" && out["chosen"]["components"]["spec"]["rung"] == "mtp3"
     );
+
+    // Larger machines inherit variant/rungs without smaller memory_gb KV caps.
+    let mem_ov: Value = serde_json::from_str(r#"{"schema":"2.0.1","kind":"overlays","model_id":"demo-tuned","overlays":{"metal":{"scoped":[{"for":{"memory_gb":256},"default_variant":"k4"},{"for":{"variant":"k4","memory_gb":256},"rungs":{"spec":"mtp3"},"serve":{"slots":8,"kv_cache_tokens":2097152,"max_model_len":1048576,"kv_dtype":"bf16"}},{"for":{"variant":"k2","memory_gb":256},"serve":{"slots":8,"kv_cache_tokens":2097152,"max_model_len":1048576,"kv_dtype":"bf16"}}]}}}"#).unwrap();
+    let mac512 = json!({"backend": "metal", "device_arch": "applegpu_g17d", "nodes": 1, "shares_host_memory": true, "device_memory_bytes": 512u64 << 30, "host_memory_bytes": 512u64 << 30, "tesserax": "0.8.24"});
+    let sized512 = s.call("resolve", &json!({"model": doc["models"]["demo-tuned"], "overlays": [&mem_ov], "machine": &mac512, "ask": {}}), &mut []).unwrap();
+    let c = &sized512["chosen"];
+    assert!(c["variant"] == "k4" && c["components"]["spec"]["rung"] == "mtp3");
+    assert!(c["tuned"] == false && c["slots"] == 16);
+    assert!(c["kv_cache_tokens"].as_u64().unwrap() > 2_097_152);
+
+    // k2 sizes from its required component rung's weights.
+    let sized512k2 = s.call("resolve", &json!({"model": doc["models"]["demo-tuned"], "overlays": [&mem_ov], "machine": &mac512, "ask": {"variant": "k2"}}), &mut []).unwrap();
+    let c = &sized512k2["chosen"];
+    assert!(c["variant"] == "k2" && c["slots"] == 16);
+    assert!(c["kv_cache_tokens"].as_u64().unwrap() > 2_097_152);
+
+    // Unsized demo-new falls back to the 256 GB stated KV.
+    let unsized_ov: Value = serde_json::from_str(r#"{"schema":"2.0.1","kind":"overlays","model_id":"demo-new","overlays":{"metal":{"scoped":[{"for":{"memory_gb":256},"serve":{"slots":8,"kv_cache_tokens":2097152,"max_model_len":262144,"kv_dtype":"bf16"}}]}}}"#).unwrap();
+    let unsized512 = s.call("resolve", &json!({"model": doc["models"]["demo-new"], "overlays": [&unsized_ov], "machine": &mac512, "ask": {}}), &mut []).unwrap();
+    let c = &unsized512["chosen"];
+    assert!(c["variant"] == "full" && c["slots"] == 8 && c["kv_cache_tokens"] == 2_097_152);
+
+    // Shared paged pools below 128K/slot work in tunedStop.
+    let shared_ov: Value = serde_json::from_str(r#"{"schema":"2.0.1","kind":"overlays","model_id":"demo-tuned","overlays":{"cuda":{"scoped":[{"for":{"variant":"k4","memory_gb":96},"serve":{"slots":16,"kv_cache_tokens":786432,"max_model_len":786432,"kv_dtype":"fp8"}}]}}}"#).unwrap();
+    let pro96 = json!({"backend": "cuda", "device_arch": "sm_120", "nodes": 1, "shares_host_memory": false, "device_memory_bytes": 96u64 << 30, "host_memory_bytes": 128u64 << 30, "tesserax": "0.8.24"});
+    let shared_out = s.call("resolve", &json!({"model": doc["models"]["demo-tuned"], "overlays": [&shared_ov], "machine": &pro96, "ask": {"slots": 12, "variant": "k4"}}), &mut []).unwrap();
+    let c = &shared_out["chosen"];
+    assert!(c["slots"] == 12 && c["kv_cache_tokens"] == 786_432 && c["max_model_len"] == 786_432);
 }
 
 #[test]

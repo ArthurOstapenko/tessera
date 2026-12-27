@@ -131,7 +131,7 @@ fn v2_tuned_text() {
     let [text, list] = show("demo-tuned", vec![v2::OverlayDoc { doc, remote: false }]);
     assert!(text.contains(r#""name": "k4""#) && text.contains("Tuned recipe."));
     assert!(list.contains("* k4 [quality] K4 (kv=fp8, slots=4) tuned\n"));
-    assert!(list.contains("K2 (kv=bf16, slots=1)\n"));
+    assert!(list.contains("K2 (kv=fp8, slots=8)\n"));
     let [text, _] = show("demo-tuned", vec![]);
     assert!(text.contains("Not tuned for this machine."));
     let [text, list] = show("demo-det", vec![]);

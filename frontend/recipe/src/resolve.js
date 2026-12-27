@@ -7,10 +7,12 @@ const SCHEMA_MINOR = 0;
 
 export const RAM_STEPS = [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512];
 export const KV_STEP = 131072;
+export const KV_POOL_STEP = 32768;
 export const SMALL_KV_STEPS = [98304, 65536, 32768];
 export const DEFAULT_MAX_SLOTS = 16;
 
-const GIB = 1024 * 1024 * 1024;
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
 // `module`, `script` and `names` are local file paths: the host refuses them from remote documents.
 const PATCH_KEYS = ["weights", "lower", "draft", "serve", "config", "module", "script", "names"];
 const UNIFIED_ARCHES = ["sm_121", "gfx1151"];
@@ -369,11 +371,21 @@ function collectOverlayPaths(overlayDocs, modelDoc, m, notes) {
   return paths;
 }
 
-// Rounds tokens down to an offered size, or the maximum.
+// Reserve bytes kept spare under Memory::Device (matches engine/plan/run/src/run/budget.rs).
+function deviceReserve(installedBytes, sharesHost) {
+  if (!(installedBytes > 0) || !Number.isFinite(installedBytes)) return 0;
+  const fivePct = Math.floor(installedBytes / 20);
+  if (sharesHost) {
+    const threePct = Math.floor((installedBytes * 3) / 100);
+    return Math.min(2 * GIB, Math.max(Math.min(512 * MIB, fivePct), threePct));
+  }
+  return Math.min(2560 * MIB, fivePct);
+}
+
+// Rounds tokens down to a 32K pool step, or the maximum.
 function stepDown(tokens, max) {
   if (tokens >= max) return max;
-  const step = tokens >= KV_STEP ? KV_STEP : KV_STEP / 4;
-  return Math.floor(tokens / step) * step;
+  return Math.floor(tokens / KV_POOL_STEP) * KV_POOL_STEP;
 }
 
 // Powers of two up to `limit`, the published count, and `limit`.
@@ -413,23 +425,63 @@ function tunedStop(slots, serve, longest, kvDtype) {
   if (slots === serve.slots) {
     return { slots, context, kv_dtype: kvDtype, kv_cache_tokens: pool, max_model_len: serve.max_model_len };
   }
-  if (slots > 1 && context < Math.min(KV_STEP, longest)) return null;
-  const tokens = slots * context;
+  const tokens = Math.min(pool, slots * longest);
   return { slots, context, kv_dtype: kvDtype, kv_cache_tokens: tokens, max_model_len: Math.min(longest, tokens) };
 }
 
-// 128K per session, or one session on a smaller step.
-function untunedStop(slots, longest, dtypes, memory) {
-  const full = Math.min(KV_STEP, longest);
-  const contexts = slots === 1 ? [full, ...SMALL_KV_STEPS.filter((c) => c < full)] : [full];
-  for (const context of contexts) {
+// Sizes an untuned stop from installed memory minus reserve, or falls back to 128K when unsized.
+function untunedStop(slots, longest, target, floor, dtypes, memory) {
+  const knownDtypes = dtypes.filter((d) => memory.poolFor(d) !== null);
+  if (knownDtypes.length === 0) {
+    const context = Math.min(KV_STEP, longest);
     const tokens = slots * context;
-    const kvDtype = dtypes.find((d) => memory.need(tokens, d) <= memory.installed);
-    if (kvDtype !== undefined) {
-      return { slots, context, kv_dtype: kvDtype, kv_cache_tokens: tokens, max_model_len: Math.min(longest, tokens) };
-    }
+    return { slots, context, kv_dtype: dtypes[0], kv_cache_tokens: tokens, max_model_len: Math.min(longest, tokens) };
   }
-  return null;
+
+  const poolAt = (d) => {
+    const raw = memory.poolFor(d);
+    if (raw === null || raw <= 0) return 0;
+    const cap = slots * longest;
+    let pool = raw >= cap ? cap : Math.floor(raw / KV_POOL_STEP) * KV_POOL_STEP;
+    while (pool > 0 && memory.need(pool, d) > memory.budget) {
+      pool = pool > KV_POOL_STEP ? Math.floor((pool - 1) / KV_POOL_STEP) * KV_POOL_STEP : 0;
+    }
+    return pool;
+  };
+
+  const lowest = knownDtypes.at(-1);
+  const bestPool = poolAt(lowest);
+  if (bestPool <= 0) return null;
+
+  const bestShare = Math.min(Math.floor(bestPool / slots), longest);
+  const bar = bestShare >= target ? target : bestShare >= floor ? floor : 0;
+
+  let kvDtype;
+  let tokens;
+  if (bar > 0) {
+    kvDtype = knownDtypes.find((d) => poolAt(d) >= slots * bar);
+    tokens = kvDtype !== undefined ? poolAt(kvDtype) : 0;
+  } else if (slots === 1) {
+    for (const step of SMALL_KV_STEPS.filter((c) => c < floor)) {
+      const hit = knownDtypes.find((d) => poolAt(d) >= step);
+      if (hit !== undefined) {
+        kvDtype = hit;
+        tokens = poolAt(hit);
+        break;
+      }
+    }
+  } else {
+    // Shared paged pool: one session still reaches `floor`, with at least one 32K step per slot.
+    const minPool = Math.max(floor, slots * KV_POOL_STEP);
+    if (bestPool < minPool) return null;
+    kvDtype = knownDtypes.find((d) => poolAt(d) >= bestPool);
+    tokens = kvDtype !== undefined ? poolAt(kvDtype) : 0;
+  }
+
+  if (kvDtype === undefined || !(tokens > 0)) return null;
+  const share = Math.min(Math.floor(tokens / slots), longest);
+  const context = stepDown(share, longest) || share;
+  return { slots, context, kv_dtype: kvDtype, kv_cache_tokens: tokens, max_model_len: Math.min(longest, tokens) };
 }
 
 // Lists the session stops and picks the one to serve.
@@ -446,13 +498,15 @@ function planKv(variant, serve, kv, model, ask, memory, notes) {
   if (!dtypes) return null;
 
   const longest = Math.min(model.native_max_model_len ?? Infinity, serve.max_model_len ?? Infinity);
+  const floor = Math.min(model.min_context ?? KV_STEP, longest);
+  const target = Math.max(floor, Math.min(model.target_context ?? 2 * KV_STEP, longest));
   const published = tuned ? serve.slots : 1;
   // Each spoken reply holds a speech slot. Without a free one, the reply fails.
   const untunedLimit = Math.min(model.max_slots ?? DEFAULT_MAX_SLOTS, serve.tts_slots ?? Infinity);
   const limit = tuned ? Math.max(published, kv.max_slots ?? 0) : untunedLimit;
   const stopAt = (slots) => tuned
     ? tunedStop(slots, serve, longest, dtypes[0])
-    : untunedStop(slots, longest, dtypes, memory);
+    : untunedStop(slots, longest, target, floor, dtypes, memory);
   const stops = sliderSlots(published, limit).map(stopAt).filter((s) => s !== null);
   if (stops.length === 0) {
     const least = Math.min(SMALL_KV_STEPS.at(-1), longest);
@@ -461,7 +515,15 @@ function planKv(variant, serve, kv, model, ask, memory, notes) {
   }
 
   const asked = ask.slots ?? null;
-  if (asked === null) return { tuned, stops, stop: stops.find((s) => s.slots === published) ?? stops[0] };
+  if (asked === null) {
+    if (tuned || !memory.sized || dtypes.every((d) => memory.poolFor(d) === null)) {
+      return { tuned, stops, stop: stops.find((s) => s.slots === published) ?? stops[0] };
+    }
+    const atTarget = stops.filter((s) => s.context >= target);
+    const atFloor = stops.filter((s) => s.context >= floor);
+    const stop = atTarget.at(-1) ?? atFloor.at(-1) ?? stops[0];
+    return { tuned, stops, stop };
+  }
   const stop = Number.isInteger(asked) && asked >= 1 && asked <= limit ? stopAt(asked) : null;
   if (stop) return { tuned, stops, stop };
   notes.push({ kind: "asked_slots_unavailable", variant: variant.name, slots: asked, offered: stops.map((s) => s.slots) });
@@ -493,7 +555,7 @@ function selectRungs(components, rungs, askInput, vName, notes) {
   return selection;
 }
 
-function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
+function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes, tierTuned) {
   const vName = variant.name;
   if (variant.status === "retired") return null;
 
@@ -516,6 +578,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     .map((c) => ({ ...c, ladder: (c.ladder ?? []).map((r) => deepClone(r)) }));
   const rungs = {};
   const patches = [];
+  const smallerMemEntries = [];
   const rungLayers = new Map();
   // Without per-rank numbers, the ranks share the whole.
   let [sizeRanks, kvRanks] = [m.nodes, m.nodes];
@@ -523,12 +586,19 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     for (const { patch, path } of entries) {
       if (!matchesNames(patch.for?.variant, vName)) continue;
       const origin = { doc, path, source };
-      kv = mergePatch(kv, patch.kv ?? {});
-      if (isObj(patch.components)) applyComponentOverrides(components, patch.components, origin, rungLayers);
       for (const [name, rung] of Object.entries(patch.rungs ?? {})) {
         const known = components.find((c) => c.name === name)?.ladder.some((r) => r.name === rung);
         if (known) rungs[name] = rung;
       }
+      const smallerMem = patch.for?.memory_gb !== undefined && patch.for.memory_gb < m.ram_step;
+      if (smallerMem) {
+        if (hasOwn(patch, "kv") || PATCH_KEYS.some((k) => hasOwn(patch, k) && patch[k] !== undefined)) {
+          smallerMemEntries.push({ ...origin, patch });
+        }
+        continue;
+      }
+      kv = mergePatch(kv, patch.kv ?? {});
+      if (isObj(patch.components)) applyComponentOverrides(components, patch.components, origin, rungLayers);
       size = applySizePatch(size, patch.size);
       if (patch.for?.nodes !== undefined) {
         if (patch.size?.device_bytes > 0) sizeRanks = kvRanks = 1;
@@ -539,16 +609,42 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   }
   kv = { ladder: [], opt_in: [], bytes_per_token: {}, ...kv };
   const selection = selectRungs(components, rungs, ask.components, vName, notes);
-  const { recipe, layers } = buildFlatRecipe(modelDoc, variant, components, selection, patches, rungLayers);
-
   const total = { ...size };
   for (const rung of selection.values()) {
     for (const k of SIZE_FIELDS) total[k] += sizeValue(rung?.size?.[k], `size.${k}`);
   }
   const weights = total.device_bytes + (m.shares_host_memory ? total.host_bytes : 0);
+  const sized = weights > 0 && m.installed_bytes > 0;
+  const hasKnownBpt = Object.values(kv.bytes_per_token).some((v) => typeof v === "number" && v > 0);
+  let { recipe, layers } = buildFlatRecipe(modelDoc, variant, components, selection, patches, rungLayers);
+  if (smallerMemEntries.some((e) => e.patch.serve?.kv_cache_tokens !== undefined)) {
+    tierTuned?.add(vName);
+  }
+  if (recipe.serve?.kv_cache_tokens === undefined && !(sized && hasKnownBpt) && smallerMemEntries.length > 0) {
+    // Without measured sizes to auto-size from, inherit the largest smaller memory_gb tier as a safe floor.
+    const bestMem = Math.max(...smallerMemEntries.map((e) => e.patch.for.memory_gb));
+    for (const entry of smallerMemEntries) {
+      if (entry.patch.for.memory_gb !== bestMem) continue;
+      kv = mergePatch(kv, entry.patch.kv ?? {});
+      if (PATCH_KEYS.some((k) => hasOwn(entry.patch, k) && entry.patch[k] !== undefined)) patches.push(entry);
+    }
+    ({ recipe, layers } = buildFlatRecipe(modelDoc, variant, components, selection, patches, rungLayers));
+  }
+
+  const reserve = sized ? deviceReserve(m.installed_bytes, m.shares_host_memory) : 0;
+  const budget = sized ? Math.max(0, m.installed_bytes - reserve) : Infinity;
   const memory = {
-    installed: (total.device_bytes + total.host_bytes > 0 && m.installed_bytes) || Infinity,
+    installed: sized ? m.installed_bytes : Infinity,
+    budget,
+    sized,
     need: (tokens, dtype) => Math.ceil(weights / sizeRanks + (tokens * (kv.bytes_per_token[dtype] ?? 0)) / kvRanks),
+    poolFor: (dtype) => {
+      if (!sized) return null;
+      const bpt = (kv.bytes_per_token[dtype] ?? 0) / kvRanks;
+      if (!(bpt > 0)) return null;
+      const room = budget - weights / sizeRanks;
+      return room > 0 ? Math.floor(room / bpt) : 0;
+    },
   };
   const hostNeed = m.shares_host_memory ? 0 : Math.ceil(total.host_bytes / sizeRanks);
   const hostShort = m.host_memory_bytes > 0 && hostNeed > m.host_memory_bytes;
@@ -648,8 +744,9 @@ function resolveImpl(modelDoc, overlaysInput, machine, askInput) {
   const overlayPaths = collectOverlayPaths(overlayDocs, modelDoc, m, notes);
 
   const offered = [];
+  const tierTuned = new Set();
   for (const variant of variants) {
-    const res = resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes);
+    const res = resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes, tierTuned);
     if (res) offered.push(res);
   }
   if (offered.length === 0) {
@@ -664,7 +761,7 @@ function resolveImpl(modelDoc, overlaysInput, machine, askInput) {
       picked = offered.find((v) => v.variant === patch.default_variant) ?? picked;
     }
   }
-  picked ??= offered.find((v) => v.tuned) ?? offered.find((v) => v.default) ?? offered[0];
+  picked ??= offered.find((v) => v.tuned) ?? offered.find((v) => tierTuned.has(v.variant)) ?? offered.find((v) => v.default) ?? offered[0];
   for (const v of offered) v.default = v === picked;
 
   const at = offered.indexOf(picked);

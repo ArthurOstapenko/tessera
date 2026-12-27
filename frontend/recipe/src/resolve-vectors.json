@@ -775,46 +775,46 @@
             "table": "full",
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 68643979264,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 5799936,
+          "max_model_len": 1048576,
+          "need_bytes": 135097483264,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
-            },
-            {
-              "slots": 2,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
-            },
-            {
-              "slots": 4,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
-            },
-            {
-              "slots": 8,
-              "context": 131072,
+              "context": 1048576,
               "kv_dtype": "bf16",
               "kv_cache_tokens": 1048576,
               "max_model_len": 1048576
             },
             {
-              "slots": 16,
-              "context": 131072,
+              "slots": 2,
+              "context": 1048576,
               "kv_dtype": "bf16",
               "kv_cache_tokens": 2097152,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 4,
+              "context": 720896,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 2883584,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 8,
+              "context": 360448,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 2883584,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 360448,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 5799936,
               "max_model_len": 1048576
             }
           ],
@@ -826,10 +826,10 @@
               "reuse_prefix": true,
               "manifest": "k4",
               "spec_adaptive": true,
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
-              "kv_dtype": "bf16"
+              "slots": 16,
+              "kv_cache_tokens": 5799936,
+              "max_model_len": 1048576,
+              "kv_dtype": "fp8"
             },
             "config": {
               "generation_config.json": {
@@ -905,40 +905,47 @@
             "table": "full",
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 24620564480,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 917504,
+          "max_model_len": 917504,
+          "need_bytes": 32484884480,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 458752,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 458752,
+              "max_model_len": 458752
             },
             {
               "slots": 2,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "context": 458752,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
             },
             {
               "slots": 4,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "context": 229376,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
             },
             {
               "slots": 8,
-              "context": 131072,
+              "context": 98304,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 1048576,
-              "max_model_len": 1048576
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
+            },
+            {
+              "slots": 16,
+              "context": 32768,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
             }
           ],
           "recipe": {
@@ -949,10 +956,10 @@
               "reuse_prefix": true,
               "manifest": "k4",
               "spec_adaptive": true,
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
-              "kv_dtype": "bf16"
+              "slots": 2,
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504,
+              "kv_dtype": "fp8"
             },
             "config": {
               "generation_config.json": {
@@ -1037,26 +1044,19 @@
             "table": "full",
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
+          "kv_dtype": "fp8",
           "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 68643979264,
+          "kv_cache_tokens": 65536,
+          "max_model_len": 65536,
+          "need_bytes": 66284683264,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
-            },
-            {
-              "slots": 2,
-              "context": 131072,
+              "context": 65536,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "kv_cache_tokens": 65536,
+              "max_model_len": 65536
             }
           ],
           "recipe": {
@@ -1068,9 +1068,9 @@
               "manifest": "k4",
               "spec_adaptive": true,
               "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
-              "kv_dtype": "bf16"
+              "kv_cache_tokens": 65536,
+              "max_model_len": 65536,
+              "kv_dtype": "fp8"
             },
             "config": {
               "generation_config.json": {
@@ -1152,45 +1152,45 @@
             "spec": "draft"
           },
           "kv_dtype": "fp8",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 56752078848,
+          "slots": 16,
+          "kv_cache_tokens": 11337728,
+          "max_model_len": 1048576,
+          "need_bytes": 135198670848,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
-              "kv_dtype": "fp8",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
-            },
-            {
-              "slots": 2,
-              "context": 131072,
-              "kv_dtype": "fp8",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
-            },
-            {
-              "slots": 4,
-              "context": 131072,
-              "kv_dtype": "fp8",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
-            },
-            {
-              "slots": 8,
-              "context": 131072,
+              "context": 1048576,
               "kv_dtype": "fp8",
               "kv_cache_tokens": 1048576,
               "max_model_len": 1048576
             },
             {
-              "slots": 16,
-              "context": 131072,
+              "slots": 2,
+              "context": 1048576,
               "kv_dtype": "fp8",
               "kv_cache_tokens": 2097152,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 4,
+              "context": 1048576,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 4194304,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 8,
+              "context": 1048576,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 8388608,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 688128,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 11337728,
               "max_model_len": 1048576
             }
           ],
@@ -1203,9 +1203,9 @@
               "manifest": "k4",
               "spec_adaptive": true,
               "moe": "tp",
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
+              "slots": 16,
+              "kv_cache_tokens": 11337728,
+              "max_model_len": 1048576,
               "kv_dtype": "fp8"
             },
             "config": {
@@ -1283,46 +1283,46 @@
             "table": "full",
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
+          "kv_dtype": "fp8",
+          "slots": 8,
+          "kv_cache_tokens": 2260992,
+          "max_model_len": 1048576,
           "need_bytes": null,
           "host_bytes": null,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 1048576,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 1048576,
+              "max_model_len": 1048576
             },
             {
               "slots": 2,
-              "context": 131072,
+              "context": 557056,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "kv_cache_tokens": 1114112,
+              "max_model_len": 1048576
             },
             {
               "slots": 4,
-              "context": 131072,
+              "context": 262144,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "kv_cache_tokens": 1114112,
+              "max_model_len": 1048576
             },
             {
               "slots": 8,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 1048576,
+              "context": 262144,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 2260992,
               "max_model_len": 1048576
             },
             {
               "slots": 16,
               "context": 131072,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 2097152,
+              "kv_cache_tokens": 2260992,
               "max_model_len": 1048576
             }
           ],
@@ -1334,10 +1334,10 @@
               "reuse_prefix": true,
               "manifest": "k4",
               "spec_adaptive": true,
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
-              "kv_dtype": "bf16"
+              "slots": 8,
+              "kv_cache_tokens": 2260992,
+              "max_model_len": 1048576,
+              "kv_dtype": "fp8"
             },
             "config": {
               "generation_config.json": {
@@ -1453,44 +1453,44 @@
           },
           "kv_dtype": "nvfp4",
           "slots": 8,
-          "kv_cache_tokens": 1048576,
+          "kv_cache_tokens": 7569408,
           "max_model_len": 1048576,
-          "need_bytes": 48117055488,
+          "need_bytes": 100283711488,
           "host_bytes": 0,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
-              "kv_dtype": "nvfp4",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
-            },
-            {
-              "slots": 2,
-              "context": 131072,
-              "kv_dtype": "nvfp4",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
-            },
-            {
-              "slots": 4,
-              "context": 131072,
-              "kv_dtype": "nvfp4",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
-            },
-            {
-              "slots": 8,
-              "context": 131072,
+              "context": 1048576,
               "kv_dtype": "nvfp4",
               "kv_cache_tokens": 1048576,
               "max_model_len": 1048576
             },
             {
-              "slots": 16,
-              "context": 131072,
+              "slots": 2,
+              "context": 1048576,
               "kv_dtype": "nvfp4",
               "kv_cache_tokens": 2097152,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 4,
+              "context": 1048576,
+              "kv_dtype": "nvfp4",
+              "kv_cache_tokens": 4194304,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 8,
+              "context": 917504,
+              "kv_dtype": "nvfp4",
+              "kv_cache_tokens": 7569408,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 458752,
+              "kv_dtype": "nvfp4",
+              "kv_cache_tokens": 7569408,
               "max_model_len": 1048576
             }
           ],
@@ -1503,7 +1503,7 @@
               "spec_adaptive": true,
               "weight_dtype": "mxfp8",
               "slots": 8,
-              "kv_cache_tokens": 1048576,
+              "kv_cache_tokens": 7569408,
               "max_model_len": 1048576,
               "kv_dtype": "nvfp4"
             },
@@ -1586,33 +1586,47 @@
             "table": "full",
             "spec": "mtp"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 25694306304,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 819200,
+          "max_model_len": 819200,
+          "need_bytes": 32378978304,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 393216,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 393216,
+              "max_model_len": 393216
             },
             {
               "slots": 2,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "context": 393216,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200
             },
             {
               "slots": 4,
-              "context": 131072,
+              "context": 196608,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200
+            },
+            {
+              "slots": 8,
+              "context": 98304,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200
+            },
+            {
+              "slots": 16,
+              "context": 32768,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200
             }
           ],
           "recipe": {
@@ -1624,10 +1638,10 @@
               "manifest": "k4",
               "mtp": 3,
               "spec_adaptive": true,
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
-              "kv_dtype": "bf16"
+              "slots": 2,
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200,
+              "kv_dtype": "fp8"
             },
             "config": {
               "generation_config.json": {
@@ -1712,40 +1726,47 @@
             "table": "full",
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 24620564480,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 917504,
+          "max_model_len": 917504,
+          "need_bytes": 32484884480,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 458752,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 458752,
+              "max_model_len": 458752
             },
             {
               "slots": 2,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "context": 458752,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
             },
             {
               "slots": 4,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "context": 229376,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
             },
             {
               "slots": 8,
-              "context": 131072,
+              "context": 98304,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 1048576,
-              "max_model_len": 1048576
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
+            },
+            {
+              "slots": 16,
+              "context": 32768,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
             }
           ],
           "recipe": {
@@ -1756,10 +1777,10 @@
               "reuse_prefix": true,
               "manifest": "k4",
               "spec_adaptive": true,
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
-              "kv_dtype": "bf16"
+              "slots": 2,
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504,
+              "kv_dtype": "fp8"
             },
             "config": {
               "generation_config.json": {
@@ -1903,46 +1924,46 @@
             "table": "full",
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 68643979264,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 5799936,
+          "max_model_len": 1048576,
+          "need_bytes": 135097483264,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
-            },
-            {
-              "slots": 2,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
-            },
-            {
-              "slots": 4,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
-            },
-            {
-              "slots": 8,
-              "context": 131072,
+              "context": 1048576,
               "kv_dtype": "bf16",
               "kv_cache_tokens": 1048576,
               "max_model_len": 1048576
             },
             {
-              "slots": 16,
-              "context": 131072,
+              "slots": 2,
+              "context": 1048576,
               "kv_dtype": "bf16",
               "kv_cache_tokens": 2097152,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 4,
+              "context": 720896,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 2883584,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 8,
+              "context": 360448,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 2883584,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 360448,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 5799936,
               "max_model_len": 1048576
             }
           ],
@@ -1954,10 +1975,10 @@
               "reuse_prefix": true,
               "manifest": "k4",
               "spec_adaptive": true,
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
-              "kv_dtype": "bf16"
+              "slots": 16,
+              "kv_cache_tokens": 5799936,
+              "max_model_len": 1048576,
+              "kv_dtype": "fp8"
             },
             "config": {
               "generation_config.json": {
@@ -2092,33 +2113,47 @@
             "table": "full",
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 25694306304,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 819200,
+          "max_model_len": 819200,
+          "need_bytes": 32378978304,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 393216,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 393216,
+              "max_model_len": 393216
             },
             {
               "slots": 2,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "context": 393216,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200
             },
             {
               "slots": 4,
-              "context": 131072,
+              "context": 196608,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200
+            },
+            {
+              "slots": 8,
+              "context": 98304,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200
+            },
+            {
+              "slots": 16,
+              "context": 32768,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200
             }
           ],
           "recipe": {
@@ -2129,10 +2164,10 @@
               "reuse_prefix": true,
               "manifest": "k4",
               "spec_adaptive": true,
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
-              "kv_dtype": "bf16"
+              "slots": 2,
+              "kv_cache_tokens": 819200,
+              "max_model_len": 819200,
+              "kv_dtype": "fp8"
             },
             "config": {
               "generation_config.json": {
@@ -2216,45 +2251,45 @@
             "spec": "draft"
           },
           "kv_dtype": "fp8",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 56215207936,
+          "slots": 16,
+          "kv_cache_tokens": 11403264,
+          "max_model_len": 1048576,
+          "need_bytes": 135120551936,
           "host_bytes": 42949672960,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
-              "kv_dtype": "fp8",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
-            },
-            {
-              "slots": 2,
-              "context": 131072,
-              "kv_dtype": "fp8",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
-            },
-            {
-              "slots": 4,
-              "context": 131072,
-              "kv_dtype": "fp8",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
-            },
-            {
-              "slots": 8,
-              "context": 131072,
+              "context": 1048576,
               "kv_dtype": "fp8",
               "kv_cache_tokens": 1048576,
               "max_model_len": 1048576
             },
             {
-              "slots": 16,
-              "context": 131072,
+              "slots": 2,
+              "context": 1048576,
               "kv_dtype": "fp8",
               "kv_cache_tokens": 2097152,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 4,
+              "context": 1048576,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 4194304,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 8,
+              "context": 1048576,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 8388608,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 688128,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 11403264,
               "max_model_len": 1048576
             }
           ],
@@ -2268,9 +2303,9 @@
               "spec_adaptive": true,
               "draft_tp": 2,
               "moe": "tp",
-              "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
+              "slots": 16,
+              "kv_cache_tokens": 11403264,
+              "max_model_len": 1048576,
               "kv_dtype": "fp8"
             },
             "config": {
@@ -2359,31 +2394,38 @@
           "components": {},
           "kv_dtype": "nvfp4",
           "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 22523412480,
+          "kv_cache_tokens": 360448,
+          "max_model_len": 360448,
+          "need_bytes": 24358420480,
           "host_bytes": 0,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 360448,
               "kv_dtype": "nvfp4",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448
             },
             {
               "slots": 2,
-              "context": 131072,
+              "context": 163840,
               "kv_dtype": "nvfp4",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448
             },
             {
               "slots": 4,
-              "context": 131072,
+              "context": 65536,
               "kv_dtype": "nvfp4",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448
+            },
+            {
+              "slots": 8,
+              "context": 32768,
+              "kv_dtype": "nvfp4",
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448
             }
           ],
           "recipe": {
@@ -2393,8 +2435,8 @@
             },
             "serve": {
               "slots": 1,
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072,
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448,
               "kv_dtype": "nvfp4"
             }
           }
@@ -2749,7 +2791,7 @@
       }
     },
     {
-      "id": "larger-mac-uses-256-gb-entry",
+      "id": "larger-mac-not-capped-by-256-gb-entry",
       "model_ref": "demo-tuned",
       "overlay_refs": [
         "demo-tuned"
@@ -2769,6 +2811,109 @@
       "expect": {
         "ram_step": 512,
         "class": "metal.applegpu_g17d.512g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "label": "BF16",
+            "tuned": false
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "label": "K4",
+            "tuned": false
+          }
+        ],
+        "all_options": [
+          {
+            "variant": "bf16",
+            "role": "quality"
+          },
+          {
+            "variant": "k4",
+            "role": "fast"
+          },
+          {
+            "variant": "k2",
+            "role": null
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "fast",
+          "default": false,
+          "tuned": false,
+          "components": {
+            "spec": "draft"
+          },
+          "kv_dtype": "bf16",
+          "slots": 16,
+          "kv_cache_tokens": 16777216,
+          "max_model_len": 1048576,
+          "need_bytes": 425201762304,
+          "host_bytes": 0,
+          "stops": [
+            {
+              "slots": 1,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 1048576,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 2,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 2097152,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 4,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 4194304,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 8,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 8388608,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 16777216,
+              "max_model_len": 1048576
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "exact-256-gb-mac-uses-256-gb-entry",
+      "model_ref": "demo-tuned",
+      "overlay_refs": [
+        "demo-tuned"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g17d",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 274877906944,
+        "host_memory_bytes": 274877906944,
+        "tesserax": "0.8.21"
+      },
+      "ask": {
+        "variant": "k4"
+      },
+      "expect": {
+        "ram_step": 256,
+        "class": "metal.applegpu_g17d.256g.1x",
         "options": [
           {
             "variant": "bf16",
@@ -2900,45 +3045,45 @@
             "spec": "draft"
           },
           "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
+          "slots": 16,
+          "kv_cache_tokens": 16777216,
+          "max_model_len": 1048576,
           "need_bytes": null,
           "host_bytes": null,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
-            },
-            {
-              "slots": 2,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
-            },
-            {
-              "slots": 4,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
-            },
-            {
-              "slots": 8,
-              "context": 131072,
+              "context": 1048576,
               "kv_dtype": "bf16",
               "kv_cache_tokens": 1048576,
               "max_model_len": 1048576
             },
             {
-              "slots": 16,
-              "context": 131072,
+              "slots": 2,
+              "context": 1048576,
               "kv_dtype": "bf16",
               "kv_cache_tokens": 2097152,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 4,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 4194304,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 8,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 8388608,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 16777216,
               "max_model_len": 1048576
             }
           ]
@@ -3001,45 +3146,45 @@
             "spec": "draft"
           },
           "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
+          "slots": 16,
+          "kv_cache_tokens": 16777216,
+          "max_model_len": 1048576,
           "need_bytes": null,
           "host_bytes": null,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
-            },
-            {
-              "slots": 2,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
-            },
-            {
-              "slots": 4,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
-            },
-            {
-              "slots": 8,
-              "context": 131072,
+              "context": 1048576,
               "kv_dtype": "bf16",
               "kv_cache_tokens": 1048576,
               "max_model_len": 1048576
             },
             {
-              "slots": 16,
-              "context": 131072,
+              "slots": 2,
+              "context": 1048576,
               "kv_dtype": "bf16",
               "kv_cache_tokens": 2097152,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 4,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 4194304,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 8,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 8388608,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 1048576,
+              "kv_dtype": "bf16",
+              "kv_cache_tokens": 16777216,
               "max_model_len": 1048576
             }
           ]
@@ -3101,39 +3246,46 @@
           "components": {
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
-          "need_bytes": 47169142784,
+          "kv_dtype": "fp8",
+          "slots": 4,
+          "kv_cache_tokens": 1867776,
+          "max_model_len": 1048576,
+          "need_bytes": 66436726784,
           "host_bytes": 0,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 917504,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
             },
             {
               "slots": 2,
-              "context": 131072,
+              "context": 458752,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "kv_cache_tokens": 917504,
+              "max_model_len": 917504
             },
             {
               "slots": 4,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "context": 458752,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 1867776,
+              "max_model_len": 1048576
             },
             {
               "slots": 8,
-              "context": 131072,
+              "context": 229376,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 1048576,
+              "kv_cache_tokens": 1867776,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 98304,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 1867776,
               "max_model_len": 1048576
             }
           ]
@@ -3225,7 +3377,7 @@
             },
             {
               "slots": 8,
-              "context": 393216,
+              "context": 458752,
               "kv_dtype": "fp8",
               "kv_cache_tokens": 3670016,
               "max_model_len": 1048576
@@ -3326,6 +3478,13 @@
               "kv_dtype": "fp8",
               "kv_cache_tokens": 524288,
               "max_model_len": 524288
+            },
+            {
+              "slots": 6,
+              "context": 65536,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 524288,
+              "max_model_len": 524288
             }
           ]
         },
@@ -3385,26 +3544,33 @@
           "components": {
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
+          "kv_dtype": "fp8",
           "slots": 1,
           "kv_cache_tokens": 131072,
           "max_model_len": 131072,
-          "need_bytes": 25694306304,
+          "need_bytes": 24121442304,
           "host_bytes": 0,
           "stops": [
             {
               "slots": 1,
               "context": 131072,
-              "kv_dtype": "bf16",
+              "kv_dtype": "fp8",
               "kv_cache_tokens": 131072,
               "max_model_len": 131072
             },
             {
               "slots": 2,
-              "context": 131072,
+              "context": 65536,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "kv_cache_tokens": 131072,
+              "max_model_len": 131072
+            },
+            {
+              "slots": 4,
+              "context": 32768,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 131072,
+              "max_model_len": 131072
             }
           ]
         },
@@ -3424,7 +3590,7 @@
         "device_arch": "sm_89",
         "nodes": 1,
         "shares_host_memory": false,
-        "device_memory_bytes": 23622320128,
+        "device_memory_bytes": 24696061952,
         "host_memory_bytes": 68719476736,
         "tesserax": "0.8.21"
       },
@@ -3526,39 +3692,46 @@
           "components": {
             "spec": "draft"
           },
-          "kv_dtype": "bf16",
-          "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
+          "kv_dtype": "fp8",
+          "slots": 4,
+          "kv_cache_tokens": 1277952,
+          "max_model_len": 1048576,
           "need_bytes": null,
           "host_bytes": null,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 622592,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 622592,
+              "max_model_len": 622592
             },
             {
               "slots": 2,
-              "context": 131072,
+              "context": 294912,
               "kv_dtype": "bf16",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "kv_cache_tokens": 622592,
+              "max_model_len": 622592
             },
             {
               "slots": 4,
-              "context": 131072,
-              "kv_dtype": "bf16",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "context": 294912,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 1277952,
+              "max_model_len": 1048576
             },
             {
               "slots": 8,
               "context": 131072,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 1048576,
+              "kv_cache_tokens": 1277952,
+              "max_model_len": 1048576
+            },
+            {
+              "slots": 16,
+              "context": 65536,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 1277952,
               "max_model_len": 1048576
             }
           ]
@@ -3703,7 +3876,7 @@
       }
     },
     {
-      "id": "ask-slots-below-128k-each",
+      "id": "ask-slots-shared-pool-below-128k-each",
       "model_ref": "demo-tuned",
       "overlay_refs": [
         "demo-tuned"
@@ -3719,6 +3892,102 @@
       },
       "ask": {
         "slots": 6,
+        "variant": "k4"
+      },
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "label": "K4",
+            "tuned": true
+          },
+          {
+            "variant": "k2",
+            "role": "fast",
+            "label": "K2",
+            "tuned": false
+          }
+        ],
+        "all_options": [
+          {
+            "variant": "k4",
+            "role": "quality"
+          },
+          {
+            "variant": "k2",
+            "role": "fast"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "default": true,
+          "tuned": true,
+          "components": {
+            "spec": "draft"
+          },
+          "kv_dtype": "fp8",
+          "slots": 6,
+          "kv_cache_tokens": 524288,
+          "max_model_len": 524288,
+          "need_bytes": 28840034304,
+          "host_bytes": 0,
+          "stops": [
+            {
+              "slots": 1,
+              "context": 524288,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 524288,
+              "max_model_len": 524288
+            },
+            {
+              "slots": 2,
+              "context": 262144,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 524288,
+              "max_model_len": 524288
+            },
+            {
+              "slots": 4,
+              "context": 131072,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 524288,
+              "max_model_len": 524288
+            },
+            {
+              "slots": 6,
+              "context": 65536,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 524288,
+              "max_model_len": 524288
+            }
+          ]
+        },
+        "note_kinds": [
+          "does_not_fit"
+        ]
+      }
+    },
+    {
+      "id": "ask-slots-above-max-slots",
+      "model_ref": "demo-tuned",
+      "overlay_refs": [
+        "demo-tuned"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 34359738368,
+        "host_memory_bytes": 68719476736,
+        "tesserax": "0.8.21"
+      },
+      "ask": {
+        "slots": 7,
         "variant": "k4"
       },
       "expect": {
@@ -4332,31 +4601,38 @@
           },
           "kv_dtype": "fp8",
           "slots": 1,
-          "kv_cache_tokens": 131072,
-          "max_model_len": 131072,
+          "kv_cache_tokens": 360448,
+          "max_model_len": 360448,
           "need_bytes": null,
           "host_bytes": null,
           "stops": [
             {
               "slots": 1,
-              "context": 131072,
+              "context": 360448,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 131072,
-              "max_model_len": 131072
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448
             },
             {
               "slots": 2,
-              "context": 131072,
+              "context": 163840,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 262144,
-              "max_model_len": 262144
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448
             },
             {
               "slots": 4,
-              "context": 131072,
+              "context": 65536,
               "kv_dtype": "fp8",
-              "kv_cache_tokens": 524288,
-              "max_model_len": 524288
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448
+            },
+            {
+              "slots": 8,
+              "context": 32768,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 360448,
+              "max_model_len": 360448
             }
           ]
         },
