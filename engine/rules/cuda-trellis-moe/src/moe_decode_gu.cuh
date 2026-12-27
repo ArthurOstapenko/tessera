@@ -520,6 +520,9 @@ DEC_FC1_GU_FAST(DEC_NAME3(dec_fc1_gu_k, DEC_ONLY_K, _pmcgx_v3), DEC_ONLY_K2, tre
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 3 && defined(DEC_ONLY_K2) && DEC_ONLY_K2 == 3
 DEC_FC1_GU_FAST(dec_fc1_gu_k1p5_pmul1x_f16_v3, 3u, trellis::BOOK_PMUL1X_F16, 768u, DEC_FC1_GU_BLK)
 #endif
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 3 && defined(DEC_ONLY_K2) && DEC_ONLY_K2 == 5
+DEC_FC1_GU_FAST(dec_fc1_gu_k2p5_pmul1x_f16_v3, 5u, trellis::BOOK_PMUL1X_F16, 1280u, DEC_FC1_GU_BLK)
+#endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 3 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
 DEC_FC1_GU_FAST(DEC_NAME3(dec_fc1_gu_k, DEC_ONLY_K, _pmul1x_f16_v3), DEC_ONLY_K2,
                 trellis::BOOK_PMUL1X_F16, 256u * DEC_ONLY_K2,

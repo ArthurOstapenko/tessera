@@ -422,6 +422,9 @@ DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmcgx_v3), DEC_ONLY_K2, trellis::
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 3))
 DEC_FC1_FAST(dec_fc1_k1p5_pmul1x_f16_v3, 3u, trellis::BOOK_PMUL1X_F16, 768u, DEC_FC1_K3_BLK)
 #endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 5))
+DEC_FC1_FAST(dec_fc1_k2p5_pmul1x_f16_v3, 5u, trellis::BOOK_PMUL1X_F16, 1280u, DEC_FC1_K3_BLK)
+#endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 3 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
 DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmul1x_f16_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X_F16,
              256u * DEC_ONLY_K2, DEC_FC1_K3_BLK)
@@ -822,6 +825,9 @@ DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmcgx_v3), DEC_ONLY_K2, trellis::BOOK_PMC
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 3))
 DEC_DN_EMIT(k1p5_pmul1x_f16_v3, 3u, trellis::BOOK_PMUL1X_F16, 768u)
+#endif
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 5))
+DEC_DN_EMIT(k2p5_pmul1x_f16_v3, 5u, trellis::BOOK_PMUL1X_F16, 1280u)
 #endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 3 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
 DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmul1x_f16_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X_F16, DEC_WT(DEC_ONLY_K2))

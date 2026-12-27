@@ -409,7 +409,7 @@ macro_rules! dec_fast {
     };
 }
 type DecFast = ((u32, u32), [&'static str; 3], [usize; 3]);
-const DEC_FAST: [DecFast; 24] = dec_fast![
+const DEC_FAST: [DecFast; 25] = dec_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -420,6 +420,7 @@ const DEC_FAST: [DecFast; 24] = dec_fast![
     (2, 8, "k4_pmcgx", 2048),
     (3, 3, "k1p5_pmul1x_f16", 768),
     (3, 4, "k2_pmul1x_f16", 1024),
+    (3, 5, "k2p5_pmul1x_f16", 1280),
     (3, 6, "k3_pmul1x_f16", 1536),
     (3, 8, "k4_pmul1x_f16", 2048),
     (3, 9, "k4p5_pmul1x_f16", 2304),
@@ -526,7 +527,7 @@ macro_rules! dec_gu_fast {
         [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), (2048 + 2 * $wt) * 4)),*]
     };
 }
-const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
+const DEC_GU_FAST: [((u32, u32), &str, usize); 23] = dec_gu_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -537,6 +538,7 @@ const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
     (2, 8, "k4_pmcgx", 2048),
     (3, 3, "k1p5_pmul1x_f16", 768),
     (3, 4, "k2_pmul1x_f16", 1024),
+    (3, 5, "k2p5_pmul1x_f16", 1280),
     (3, 6, "k3_pmul1x_f16", 1536),
     (3, 8, "k4_pmul1x_f16", 2048),
     (3, 9, "k4p5_pmul1x_f16", 2304),

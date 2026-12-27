@@ -1,5 +1,5 @@
 use super::moe_decode_pick::{
-    DecodeMoeTune, dec_pick, decode_slots, eff_split_k, pick_split_k, push_dec_prune,
+    DecodeMoeTune, dec_pick, decode_slots, eff_split_k, fused_gu_pick, pick_split_k, push_dec_prune,
 };
 use super::moe_prefill::{PrefillMoeTune, pf_pick_for, push_pf_prune};
 use super::{Pick, plan_target};
@@ -152,6 +152,17 @@ fn book_entries() {
         (8, "k4"),
         (9, "k4p5"),
     ] {
+        let dec_k = k2.is_multiple_of(2).then_some((k2 / 2) as usize);
+        chk_dec(3, k2, &format!("{tag}_pmul1x_f16"), dec_k);
+        let gu = fused_gu_pick(k2, 3, k2, 3, false, true).unwrap();
+        let want_gu = format!("dec_fc1_gu_{tag}_pmul1x_f16_v3");
+        chk_prune(gu, &want_gu, (push_dec_prune, "DEC"), [3, k2], dec_k);
+        assert_eq!(gu.smem, (2048 + 2 * 256 * k2 as usize) * 4);
+        if k2 == 5 {
+            assert_eq!(dec_pick(0, &[(5, 3); 3]).smem, 18_432);
+            assert_eq!(dec_pick(1, &[(5, 3); 3]).smem, 14_336);
+            assert_eq!(dec_pick(2, &[(5, 3); 3]).smem, 14_336);
+        }
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
             let p = pf_pick_for(slot, &[(k2, 3); 3], true, true, 64, false);
             let want = format!("{pfx}_{tag}_pmul1xf_s8");
