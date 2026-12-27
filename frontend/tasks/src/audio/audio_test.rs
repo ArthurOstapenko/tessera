@@ -159,3 +159,34 @@ fn unsized_flac_stops() {
     let err = long.map(|c| c.samples.len()).unwrap_err().to_string();
     assert!(err.contains("exceeds maximum"), "{err}");
 }
+
+fn mp4(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [&(body.len() as u32 + 8).to_be_bytes()[..], kind, body].concat()
+}
+
+/// The decoder config's 22050 Hz wins over the entry's 44100.
+#[test]
+fn m4a_decoded_rate() {
+    let be = |v: &[u32]| v.iter().flat_map(|c| c.to_be_bytes()).collect::<Vec<_>>();
+    let esds = b"\0\0\0\0\x03\x19\0\x01\0\x04\x11\x40\x15\0\0\0\0\0\0\0\0\0\0\0\x05\x02\x13\x88\x06\x01\x02";
+    let head = be(&[0, 1, 0, 0, (1 << 16) | 16, 0, 44_100 << 16]);
+    let mp4a = mp4(b"mp4a", &[head, mp4(b"esds", esds)].concat());
+    let ftyp = mp4(b"ftyp", b"M4A \0\0\0\0");
+    let stsd = mp4(b"stsd", &[be(&[0, 1]), mp4a].concat());
+    let stts = mp4(b"stts", &be(&[0, 1, 8, 1024]));
+    let stsc = mp4(b"stsc", &be(&[0, 1, 1, 8, 1]));
+    let stsz = mp4(b"stsz", &be(&[0, 4, 8]));
+    let stco = mp4(b"stco", &be(&[0, 1, ftyp.len() as u32 + 8]));
+    let stbl = mp4(b"stbl", &[stsd, stts, stsc, stsz, stco].concat());
+    let mdhd = mp4(b"mdhd", &be(&[0, 0, 0, 44_100, 0, 0]));
+    let hdlr = mp4(b"hdlr", &[&be(&[0, 0])[..], b"soun", &[0; 13]].concat());
+    let mdia = mp4(b"mdia", &[mdhd, hdlr, mp4(b"minf", &stbl)].concat());
+    let tkhd = mp4(b"tkhd", &[be(&[0, 0, 0, 1]), vec![0; 68]].concat());
+    let mvhd = mp4(b"mvhd", &[be(&[0, 0, 0, 44_100]), vec![0; 84]].concat());
+    let trak = mp4(b"trak", &[tkhd, mdia].concat());
+    let moov = mp4(b"moov", &[mvhd, trak].concat());
+    // Eight silent AAC-LC frames.
+    let mdat = mp4(b"mdat", &[1, 0x18, 0x20, 7].repeat(8));
+    let clip = decode_audio(&[ftyp, mdat, moov].concat(), Some("m4a"), None).unwrap();
+    assert_eq!((clip.sample_rate, clip.samples.len()), (22_050, 8 * 1024));
+}
