@@ -802,6 +802,7 @@ fn start(
         tessera_chat::choose_effort(None, asked, model.default_effort.as_deref());
     let guided = format.is_some();
     crate::unframe_guided(guided, &mut parser, &mut think, &mut effort);
+    crate::starve_think(model, req.thinking_budget, &mut think, &mut effort);
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());
     let (mut msgs, images) = to_messages(req.instructions.as_deref(), &input_items)?;
     if let Some(recall) = &model.recall {
