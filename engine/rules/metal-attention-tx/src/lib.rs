@@ -7,6 +7,7 @@ use tessera_lower::{Load, Needs, Ops, Source};
 /// Metal 4 tensor-op entry name for compressed group indexing.
 pub const GI_TX_ENTRY: &str = "gi_batch_metal_tx";
 const GI_TX_METAL: &str = include_str!("group_index_tx.metal");
+const MLA_SG_METAL: &str = include_str!("mla_sg.metal");
 const GI_TX_PER_DOWN: usize = 8;
 const GI_TX_BK: usize = 32;
 const GI_TX_SMEM: usize = 18_688;
@@ -116,5 +117,33 @@ pub fn gi_tx_load(p: &GroupPick, g_bytes: usize, pool_threads: usize) -> Load {
         written: (p.rows * p.cand_topk * 4) as f64,
         flight: 512.0,
         ..Load::default()
+    }
+}
+
+/// Combines `base` with single-simdgroup MLA tensor-op kernels.
+pub fn mla_source_m4(base: &'static str) -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| format!("{base}\n{MLA_SG_METAL}"))
+}
+
+/// NoPE-512 64-head tensor-op MLA kernel tuple.
+pub fn mla_nope_entry(
+    kv_name: &str,
+    bk32: bool,
+    sg: bool,
+) -> Option<(usize, usize, usize, &'static str)> {
+    match kv_name {
+        "bf16" if sg => Some((64, 512, 24_576, "mla_sg_nope_512_bf16")),
+        "f16" if sg => Some((64, 512, 24_576, "mla_sg_nope_512_f16")),
+        "fp8" if sg => Some((64, 512, 24_576, "mla_sg_nope_512_fp8")),
+        "bf16" if bk32 => Some((64, 512, 30_720, "mla_tx_nope_512_bk32_bf16")),
+        "f16" if bk32 => Some((64, 512, 30_720, "mla_tx_nope_512_bk32_f16")),
+        "fp8" if bk32 => Some((64, 512, 30_720, "mla_tx_nope_512_bk32_fp8")),
+        "int4_512" if bk32 => Some((64, 512, 30_720, "mla_tx_nope_512_bk32_int4")),
+        "bf16" => Some((64, 512, 24_576, "mla_tx_nope_512_bf16")),
+        "f16" => Some((64, 512, 24_576, "mla_tx_nope_512_f16")),
+        "fp8" => Some((64, 512, 24_576, "mla_tx_nope_512_fp8")),
+        "int4_512" => Some((64, 512, 24_576, "mla_tx_nope_512_int4")),
+        _ => None,
     }
 }

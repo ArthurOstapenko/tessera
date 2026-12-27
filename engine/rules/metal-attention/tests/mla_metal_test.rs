@@ -10,7 +10,7 @@ use tessera_rule_cases::testing::{has_step as has, rule_step, tuned};
 use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, named};
+use tessera_lower::form::{BF16_FORM, F16_FORM, FP8_FORM, Load, named};
 use tessera_lower::{Device, Pins, Plan, lower};
 
 use tessera_run_device::testing::host;
@@ -25,6 +25,14 @@ fn metal_dev(arch: &str, specs: &[&str]) -> Device {
 }
 
 const MLA: &str = "mla_metal_reduce";
+
+fn mla_entry(p: &Plan) -> String {
+    rule_step(p, "mla_metal", Some("mla_metal"))
+        .kernel
+        .source()
+        .entry()
+        .to_string()
+}
 
 /// The split count of the `reduce` step, or 1.
 fn splits(plan: &Plan, reduce: &str) -> usize {
@@ -107,12 +115,11 @@ fn mla_sunk_swa_graph(heads: u64, width: u64, out_width: u64, ctx: u64, back: u6
 #[test]
 fn mla_swa_sinks_dispatch() {
     let g = mla_sunk_swa_graph(64, 576, 512, 131_072, 511);
-    let f16_form = named("f16").expect("f16 form");
-    for sink_form in [BF16_FORM, f16_form] {
+    let mut m5 = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    for sink_form in [BF16_FORM, F16_FORM] {
         let mut pins = Pins::default().kept(BF16_FORM);
         pins.weights = sink_form;
-        let m5_ultra = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
-        let dev = Device::guess(&host()).on(m5_ultra).pinned(pins);
+        let dev = Device::guess(&host()).on(m5.clone()).pinned(pins);
         for rows in [1u64, 6] {
             let sizes = [(Seqs, 4), (Rows, rows), (Context, 131_072), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
@@ -122,6 +129,18 @@ fn mla_swa_sinks_dispatch() {
             assert!(!has(&plan, "widen"), "narrow sinks must stay narrow");
             assert!(splits(&plan, MLA) <= 4, "splits must be bounded by window");
         }
+    }
+    (m5.limits.tensor_ops, m5.limits.msl_bfloat) = (true, true);
+    let g_sg = mla_sunk_swa_graph(64, 512, 512, 4096, 4095);
+    let sz = [(Seqs, 4), (Rows, 256), (Context, 4096), (Segments, 1)];
+    for (kv, sfx) in [(BF16_FORM, "bf16"), (F16_FORM, "f16"), (FP8_FORM, "fp8")] {
+        let mut pins = Pins::default().kept(kv);
+        pins.activations = BF16_FORM;
+        let d = Device::guess(&host()).on(m5.clone()).pinned(pins);
+        let p0 = lower(&g_sg, 0, &sz, &d).unwrap();
+        let p1 = lower(&g_sg, 0, &sz, &tuned(&d, &["mla_metal:sg=1"])).unwrap();
+        assert_eq!(mla_entry(&p1), format!("mla_sg_nope_512_{sfx}"));
+        assert_eq!(mla_entry(&p0), format!("mla_tx_nope_512_bk32_{sfx}"));
     }
 }
 
@@ -174,13 +193,8 @@ fn mla_bf16_sinks_parity() {
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
             assert!(has(&plan, "mla_metal"), "h={heads} w={width}");
             let got = advance(&mut runner, plan, &settings, Some(&sinks_w), &inputs).remove(0);
-            let got_f = got.floats().unwrap();
-            let want_f = want[0].floats().unwrap();
-            let off = max_abs_diff(got_f, want_f);
-            assert!(
-                off < 5e-2,
-                "mla_metal bf16 sinks h={heads} w={width} n={n}: off={off:e}"
-            );
+            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(off < 5e-2, "mla bf16 h={heads} w={width} n={n}: {off:e}");
         }
     }
 }
@@ -196,10 +210,11 @@ fn mla_nope512_parity() {
     // Heads, width, KV form, query pin, tensor ops, entry, tolerance.
     type F = &'static dyn Load;
     type Case = (u64, u64, F, Option<F>, bool, &'static str, f32);
-    let cases: [Case; 8] = [
+    let cases: [Case; 9] = [
         (64, 512, f32_form, None, true, "mla_mma_nope_512_f32", 5e-3),
         (64, 512, BF16_FORM, None, true, "mla_tx_nope_512_bf16", 5e-2),
         (64, 512, BF16_FORM, q_bf, true, "mla_tx_nope_512_bf16", 5e-2),
+        (64, 512, F16_FORM, None, true, "mla_tx_nope_512_f16", 5e-2),
         (64, 512, FP8_FORM, None, true, "mla_tx_nope_512_fp8", 1e-1),
         (64, 512, int4, None, true, "mla_tx_nope_512_int4", 2e-1),
         (64, 512, int4, None, false, "mla_mma_nope_512_int4", 2e-1),
@@ -207,9 +222,17 @@ fn mla_nope512_parity() {
         (32, 512, int4, None, true, "mla_tx32_nope_512_int4", 2e-1),
     ];
     type StepCase<'a> = (&'a [(u32, u32, u32)], &'a [&'a str]);
+    let s1 = &["mla_metal:sg=1", "mla_metal:splits=1"][..];
+    let s2 = &[
+        "mla_metal:sg=1",
+        "mla_metal:bk32_min_rows=1",
+        "mla_metal:splits=2",
+    ][..];
     let steps: &[StepCase<'_>] = &[
         (&[(0, 0, 128), (1, 0, 64)], &["mla_metal:splits=1"]),
         (&[(0, 128, 1), (1, 64, 1)], &["mla_metal:split_min_keys=64"]),
+        (&[(0, 129, 128), (1, 65, 64)], s1),
+        (&[(0, 257, 4), (1, 129, 4)], s2),
     ];
     for (heads, width, kv_form, q_pin, want_tx, want_entry, tol) in cases {
         let g = mla_sunk_swa_graph(heads, width, 512, 512, 511);
@@ -221,7 +244,8 @@ fn mla_nope512_parity() {
         let sinks_w = Tensor::f32(vec![heads as usize], vec![-1e9; heads as usize]);
         let mut store = Store::default();
         let mut runner = None;
-        for &(segs, specs) in steps {
+        let has_sg = want_entry.starts_with("mla_tx_nope_512_") && kv_form.name() != "int4";
+        for &(segs, specs) in if has_sg { steps } else { &steps[..2] } {
             let (slots, positions) = rows(segs);
             let n = slots.len();
             let inputs = [
@@ -243,36 +267,29 @@ fn mla_nope512_parity() {
             let dev = tuned(&dev, specs);
             let sizes = [(Seqs, 4), (Rows, n as u64), (Context, 512), (Segments, 1)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let step = rule_step(&plan, "mla_metal", Some("mla_metal"));
-            let src = step.kernel.source();
-            let entry = src.entry();
+            let entry = mla_entry(&plan);
             if (dev.platform.limits.tensor_ops || !want_entry.starts_with("mla_tx"))
                 && (heads > 32 || splits(&plan, MLA) <= 2)
             {
-                let expect = if n >= 128 && want_entry.starts_with("mla_tx_nope_512_") {
-                    want_entry.replacen("mla_tx_nope_512_", "mla_tx_nope_512_bk32_", 1)
-                } else {
-                    want_entry.to_string()
+                let sg = specs.contains(&"mla_metal:sg=1") && kv_form.name() != "int4";
+                let bk = n >= 128 || specs.contains(&"mla_metal:bk32_min_rows=1");
+                let expect = match (want_entry.strip_prefix("mla_tx_nope_512_"), sg, bk) {
+                    (Some(s), true, _) => format!("mla_sg_nope_512_{s}"),
+                    (Some(s), false, true) => format!("mla_tx_nope_512_bk32_{s}"),
+                    _ => want_entry.to_string(),
                 };
                 assert_eq!(entry, expect, "w={} kv={}", width, kv_form.name());
                 if n >= 128 && want_entry == "mla_tx_nope_512_bf16" && q_pin.is_none() {
-                    let mut td = dev.clone();
-                    td.knobs.parse("mla_metal:bk32_min_rows=256").unwrap();
+                    let td = tuned(&dev, &["mla_metal:bk32_min_rows=256"]);
                     let tp = lower(&g, 0, &sizes, &td).unwrap();
-                    let tx = rule_step(&tp, "mla_metal", Some("mla_metal"));
-                    assert_eq!(tx.kernel.source().entry(), want_entry);
+                    assert_eq!(mla_entry(&tp), want_entry);
                 }
             }
             let got = advance(&mut runner, plan, &settings, Some(&sinks_w), &inputs).remove(0);
             let got_f = got.floats().unwrap();
             assert!(got_f.iter().all(|v| v.is_finite()), "non-finite {entry}");
             let off = max_abs_diff(got_f, want[0].floats().unwrap());
-            assert!(
-                off < tol,
-                "{entry} h={} w={} n={n}: off={off:e}",
-                heads,
-                width
-            );
+            assert!(off < tol, "{entry} h={heads} w={width} n={n}: off={off:e}");
         }
     }
 }
