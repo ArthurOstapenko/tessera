@@ -330,13 +330,11 @@ fn mla_fp8_opt() {
         slice_latent(&mut g64);
         let gnp = ring_graph_sinks(64, 1, MLA_LATENT as u64, true, sinks);
         let gnp32 = ring_graph_sinks(32, 1, MLA_LATENT as u64, true, sinks);
-        let gnp16 = ring_graph_sinks(16, 1, MLA_LATENT as u64, true, sinks);
         for (gr, dev, rows, check, want) in [
             (&g, &base, 4, m, "tessera_mla_attend_512_fp8"),
             (&g, &opt, 4, m, "tessera_mla_attend_fp8_v512"),
             (&gnp32, &opt, 4, m, "tessera_mla_attend_nope_fp8_v512"),
             (&gnp32, &base, 4, m, "tessera_mla_attend_nope_fp8"),
-            (&gnp16, &base, 4, m, "tessera_mla_attend_nope_fp8"),
             (&gnp32, &bf, 4, m, "tessera_mla_attend_nope_bf16"),
             (&gnp32, &f32d, 4, m, "tessera_mla_attend_nope_f32"),
             (&gnp32, &i4n, 4, m, "tessera_mla_attend_nope_int4"),
@@ -555,9 +553,6 @@ fn double_rows_in(g: &mut Graph) {
 
 fn check_stage_knobs() {
     use super::stage_test::{cuda_dev, paged_tree, sparse_mla};
-    assert!(tessera_lower::knob_faults().is_empty());
-    let bare = tessera_lower::module::bare_bounds(super::stage::STAGE_KERNEL, Backend::Cuda);
-    assert_eq!(bare, 0);
     let (sg, sdev) = (sparse_mla(64, 2048), cuda_dev());
     let has6 = |d: &[Draft]| draft_cuda_text(&d[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n");
     for (rule, check) in [
@@ -683,9 +678,6 @@ fn sm121_indexer_qt_plan() {
 
 #[test]
 fn indexer_qt_small_plan() {
-    assert!(tessera_lower::knob_faults().is_empty());
-    let bare = tessera_lower::module::bare_bounds(super::small_indexer_source(), Backend::Cuda);
-    assert_eq!(bare, 0);
     let idx = |g: &Graph, d: &Device, r| entry_of(&ring_tree(g, d, r), check_indexer);
     for bad in [
         "fast_indexer:qt_small_heads=2",

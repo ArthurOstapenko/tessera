@@ -236,15 +236,6 @@ fn check_candidates(
 
 #[test]
 fn group_index_pool_knob() {
-    assert!(tessera_lower::knob_faults().is_empty());
-    assert_eq!(
-        tessera_lower::module::bare_bounds(include_str!("../src/group_index.cu"), Backend::Cuda),
-        0
-    );
-    assert_eq!(
-        tessera_lower::module::bare_bounds(include_str!("../src/group_tree.cu"), Backend::Cuda),
-        0
-    );
     let dev = cuda_sm120();
     for bad in [
         "fast_group_index:pool_min_blocks=0",

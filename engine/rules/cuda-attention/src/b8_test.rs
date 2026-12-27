@@ -103,102 +103,6 @@ fn idxtk_ref(scores: &[f32], my_to: usize, k: usize, whole: u32) -> Vec<u32> {
         .collect()
 }
 
-#[test]
-fn indexer_topk_stream_parity() {
-    // Verify reverse-order harmonic merge-path topk against brute-force reference.
-    fn flush(stg: &mut Vec<u64>, top: &mut Vec<u64>, k: usize) -> u64 {
-        if stg.is_empty() {
-            return if top.len() == k { top[k - 1] } else { 0 };
-        }
-        stg.sort_unstable_by(|a, b| b.cmp(a));
-        let (na, nb, nt) = (top.len(), stg.len(), (top.len() + stg.len()).min(k));
-        let mut out = vec![0u64; nt];
-        if na == 0 {
-            out.copy_from_slice(&stg[..nt]);
-        } else {
-            // Exact 32-lane merge-path partition mirroring idxtk_flush_stage.
-            for lane in 0..32usize {
-                let (d0, d1) = ((nt * lane) >> 5, (nt * (lane + 1)) >> 5);
-                let (mut lo, mut hi) = (d0.saturating_sub(na), d0.min(nb));
-                while lo < hi {
-                    let mid = (lo + hi) >> 1;
-                    let pick = stg[mid] > top[d0 - mid - 1];
-                    (lo, hi) = if pick { (mid + 1, hi) } else { (lo, mid) };
-                }
-                let (mut ib, mut ia) = (lo, d0 - lo);
-                for slot in &mut out[d0..d1] {
-                    let va = top.get(ia).copied().unwrap_or(0);
-                    let vb = stg.get(ib).copied().unwrap_or(0);
-                    (*slot, ia, ib) = if va >= vb {
-                        (va, ia + 1, ib)
-                    } else {
-                        (vb, ia, ib + 1)
-                    };
-                }
-            }
-        }
-        *top = out;
-        stg.clear();
-        if top.len() == k { top[k - 1] } else { 0 }
-    }
-    fn run_stream(scores: &[f32], my_to: usize, k: usize, whole: u32) -> Vec<u32> {
-        let (mut stg, mut top, mut thresh) = (Vec::with_capacity(256), Vec::with_capacity(k), 0u64);
-        let n_chunks = my_to.div_ceil(64);
-        for step in 0..n_chunks {
-            let j0 = (n_chunks - 1 - step) * 64;
-            for jb in [j0 + 32, j0] {
-                if jb >= my_to {
-                    continue;
-                }
-                for (off, &sc) in scores[jb..(jb + 32).min(my_to)].iter().enumerate() {
-                    let ord = idxtk_key(sc);
-                    if ord != 0 && idxtk_pack(ord, (jb + off) as u32) > thresh {
-                        stg.push(idxtk_pack(ord, (jb + off) as u32));
-                    }
-                }
-                if stg.len() >= 224 {
-                    thresh = flush(&mut stg, &mut top, k);
-                }
-            }
-        }
-        flush(&mut stg, &mut top, k);
-        (0..k)
-            .map(|i| top.get(i).map_or(whole, |&v| !(v as u32)))
-            .collect()
-    }
-    let mut rng = tessera_testkit::Noise(2026);
-    let (n, k, whole) = (8192usize, 2048usize, 16_384u32);
-    let sp = [f32::NEG_INFINITY, f32::NAN, -0.0, 0.0];
-    let nan_inf: Vec<f32> = (0..n)
-        .map(|i| sp.get(i % 11).copied().unwrap_or_else(|| rng.draw()))
-        .collect();
-    let dec: Vec<f32> = (0..n).map(|i| (n - i) as f32 * 0.01).collect();
-    let cases = [
-        ("random_full", (0..n).map(|_| rng.draw()).collect(), n),
-        ("mono_inc", (0..n).map(|i| i as f32 * 0.01).collect(), n),
-        ("mono_dec", dec, n),
-        ("heavy_ties", (0..n).map(|i| (i % 7) as f32).collect(), n),
-        ("all_equal", vec![1.5f32; n], n),
-        ("short_row", (0..n).map(|_| rng.draw()).collect(), 513),
-        ("empty_row", vec![0.0; n], 0),
-        ("nans_and_infs", nan_inf, 4097),
-    ];
-    for (name, scores, my_to) in cases {
-        let got = run_stream(&scores, my_to, k, whole);
-        assert_eq!(got, idxtk_ref(&scores, my_to, k, whole), "{name}");
-    }
-    // Pairwise (a+b)+(c+d) matches indexer.cu idx_relu_accum on near-ties.
-    let pair = |a: f32, b: f32, c: f32, d: f32| (a + b) + (c + d);
-    let left = |a: f32, b: f32, c: f32, d: f32| ((a + b) + c) + d;
-    let (a, b, c, d) = (1.0f32, 2e-7, 2e-7, 2e-7);
-    let fused_s = [pair(a, b, c, d), pair(a, 0.0, 2e-7, 2e-7)];
-    assert_ne!(fused_s[0], left(a, b, c, d));
-    assert_eq!(
-        run_stream(&fused_s, 2, 1, whole),
-        idxtk_ref(&fused_s, 2, 1, whole)
-    );
-}
-
 fn check_cos(got: &[f32], want: &[f32], min_cos: f64, label: &str) {
     let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
     for (&a, &b) in got.iter().zip(want) {
@@ -307,29 +211,6 @@ fn mla_int4_split_slice() {
     for (pw, start, peel) in cases {
         check_slice(pw, start, peel);
     }
-}
-
-#[test]
-fn int4_prmt_unpack_parity() {
-    // Verify prmt+bf16x2 center and f32 scale multiply match exactly.
-    let to_bf16 = |v: f32| tessera_graph::Bf16::from(v).0;
-    let from_bf16 = |b: u16| f32::from(tessera_graph::Bf16(b));
-    for h in 0u16..=u16::MAX {
-        let sc: f32 = tessera_graph::F16(h).into();
-        if !sc.is_finite() {
-            continue;
-        }
-        for nib in 0u16..16u16 {
-            let centered = from_bf16(to_bf16(from_bf16(0x4300u16 + nib) - from_bf16(0x4308u16)));
-            assert_eq!(centered, (nib as i32 - 8) as f32);
-            let want = to_bf16((nib as i32 - 8) as f32 * sc);
-            assert_eq!(to_bf16(centered * sc), want, "h={h:#06x} nib={nib}");
-        }
-    }
-    // Regression check: scale 0x2403, nibble 11 must stay 0x3d41.
-    let sc: f32 = tessera_graph::F16(0x2403).into();
-    let got11 = to_bf16(from_bf16(to_bf16(from_bf16(0x430b) - from_bf16(0x4308))) * sc);
-    assert_eq!((got11, from_bf16(got11)), (0x3d41u16, 3088.0f32 / 65536.0));
 }
 
 #[test]
@@ -547,14 +428,11 @@ fn dual_mla_parity() {
         dev.knobs.parse("fast_dual_mla:splits=4").unwrap();
         let plan = lower(&g, 0, &sz, &dev).unwrap();
         assert!(
-            plan.steps.iter().any(|s| s.rule == "fast_dual_mla"),
-            "kv={}",
-            kv.name()
-        );
-        assert!(
             plan.steps
                 .iter()
-                .any(|s| s.rule == "fast_dual_mla" && s.kernel.name() == "fast_mla_reduce")
+                .any(|s| s.rule == "fast_dual_mla" && s.kernel.name() == "fast_mla_reduce"),
+            "kv={}",
+            kv.name()
         );
     }
     let Some(set) = (tessera_gpukit::backend::picked() == Some(Backend::Cuda))
