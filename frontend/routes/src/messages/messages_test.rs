@@ -63,7 +63,7 @@ fn messages_tools_and_stream() {
         "tool_choice": {"type": "tool", "name": "go"},
         "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]});
     let (status, whole) = json(&slot, "/v1/messages", Some(body.clone()));
-    let plan = json!({"type": "thinking", "thinking": "plan"});
+    let plan = json!({"type": "thinking", "thinking": "plan", "signature": ""});
     assert!(status == 200 && whole["stop_reason"] == "tool_use" && whole["content"][0] == plan);
     let c = &whole["content"][1];
     assert!(c["name"] == "go" && c["input"] == json!({"x": 1}));
@@ -71,6 +71,7 @@ fn messages_tools_and_stream() {
     assert_eq!(status, 200);
     for ev in [
         "event: message_start\n",
+        "\"signature\":\"\"",
         "\"type\":\"thinking_delta\"",
         "\"type\":\"input_json_delta\"",
         "\"stop_reason\":\"tool_use\"",
@@ -157,7 +158,8 @@ fn glm53_vision_messages() {
     // Length truncation mid-thought preserves the thinking block.
     let cut = glm53v(&["Reading bottom text..."], Some(Finish::Length));
     let (c_status, c_whole) = json(&cut, "/v1/messages", Some(enabled));
-    let thought = json!([{"type": "thinking", "thinking": "Reading bottom text..."}]);
+    let thought =
+        json!([{"type": "thinking", "thinking": "Reading bottom text...", "signature": ""}]);
     let cut_ok = c_status == 200 && c_whole["stop_reason"] == "max_tokens";
     assert!(cut_ok && c_whole["content"] == thought);
     // Text-only GLM-5.3 still emits thinking + text when </think> is present.
@@ -165,8 +167,7 @@ fn glm53_vision_messages() {
     let text_req =
         json!({"model": "m", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]});
     let (t_status, t_whole) = json(&text_gen, "/v1/messages", Some(text_req));
-    let want =
-        json!([{"type": "thinking", "thinking": "plan"}, {"type": "text", "text": "answer"}]);
+    let want = json!([{"type": "thinking", "thinking": "plan", "signature": ""}, {"type": "text", "text": "answer"}]);
     assert_eq!((t_status, &t_whole["content"]), (200, &want));
 }
 #[test]
