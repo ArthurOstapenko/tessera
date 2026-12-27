@@ -158,6 +158,12 @@ fn forced_tool_choice() {
     assert!(status == 200 && got["choices"][0]["finish_reason"] == "tool_calls");
     let tc = &got["choices"][0]["message"]["tool_calls"][0]["function"];
     assert_eq!(tc["name"], "ping");
+    // Calls after the forced one drop.
+    let extra = "{}<tool_call|><|tool_call>call:pong{}<tool_call|>";
+    let two = unguided_slot(extra, tool_parser());
+    let got = json(&two, "/v1/chat/completions", Some(req.clone())).1;
+    let calls = &got["choices"][0]["message"]["tool_calls"];
+    assert!(calls.as_array().map(Vec::len) == Some(1) && calls[0]["function"]["name"] == "ping");
     // Missing required tool call fails on whole and SSE.
     let miss_slot = unguided_slot("never mind", tool_parser());
     let mut req_req = req.clone();

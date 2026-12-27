@@ -2,7 +2,7 @@
 
 use super::{ResponseStore, Started, StoredResponse, next_id};
 use crate::answer::{
-    STOPPED, check_call_name, check_calls, collect_steps, format_args, insert_spec, missing_call,
+    STOPPED, check_calls, collect_steps, drop_call, format_args, insert_spec, missing_call,
     next_call_id, next_step, step_refusal,
 };
 use crate::http::{Peer, Response};
@@ -163,8 +163,13 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
         true => parsed.tool_calls.len(),
         false => 1.min(parsed.tool_calls.len()),
     };
-    let chosen = &parsed.tool_calls[..limit];
-    check_calls(&s.tool_choice, &s.allowed_tools, chosen)?;
+    let calls = &parsed.tool_calls[..limit];
+    let chosen = check_calls(
+        &s.tool_choice,
+        &s.allowed_tools,
+        calls,
+        finish == Finish::Length,
+    )?;
     let mut out = Vec::new();
     if !parsed.reasoning.is_empty() {
         out.push(done_item(true, &parsed.reasoning));
@@ -175,7 +180,7 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
     if !parsed.content.is_empty() || (chosen.is_empty() && out.is_empty()) {
         out.push(done_item(false, &parsed.content));
     }
-    for tc in chosen {
+    for tc in &chosen {
         out.push(call_item(tc));
     }
     Ok(out)
@@ -449,10 +454,15 @@ impl Emitter {
                 Ok(self.push_part(out, false, &s))
             }
             ResponseEvent::ToolCall(tc) => {
-                if !self.parallel_tools && self.calls > 0 {
+                let drop = drop_call(
+                    &self.tool_choice,
+                    &self.allowed_tools,
+                    &tc.function.name,
+                    self.calls,
+                )?;
+                if drop || (!self.parallel_tools && self.calls > 0) {
                     return Ok(true);
                 }
-                check_call_name(&self.tool_choice, &self.allowed_tools, &tc.function.name)?;
                 if self.calls == 0 && !self.flush_held(out) {
                     return Ok(false);
                 }
@@ -465,11 +475,11 @@ impl Emitter {
                 Ok(self.close(out))
             }
             ResponseEvent::ToolCallStart { id, name, .. } => {
-                if !self.parallel_tools && self.calls > 0 {
+                let drop = drop_call(&self.tool_choice, &self.allowed_tools, &name, self.calls)?;
+                if drop || (!self.parallel_tools && self.calls > 0) {
                     self.suppress_call = true;
                     return Ok(true);
                 }
-                check_call_name(&self.tool_choice, &self.allowed_tools, &name)?;
                 if self.calls == 0 && !self.flush_held(out) {
                     return Ok(false);
                 }
@@ -566,7 +576,8 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
             if !emit.close(out) {
                 return;
             }
-            if started.tool_choice != ToolChoice::Auto && emit.calls == 0 {
+            let cut = finish == Finish::Length;
+            if started.tool_choice != ToolChoice::Auto && emit.calls == 0 && !cut {
                 let err = missing_call(&started.tool_choice);
                 emit_fail(&started, &mut emit, out, None, &err.message);
                 return;
