@@ -279,11 +279,41 @@ TESSERA_FN const void* dm_pick16(
 
 struct DmStepArgs {
     const void* emb;
-    const u16* w2;
+    const void* w2;
     const void* base3;
     u32* out;
     u32 p0, p_cnt, part, from, to, width, rank, n_steps, step_idx, parts, flags;
 };
+
+TESSERA_FN u64 dm_w2_row_bytes(const DmStepArgs& a) {
+    const u64 rank = static_cast<u64>(a.rank);
+    return ((a.flags & 16u) != 0u) ? (rank >> 5u) * 18ull : rank * 2ull;
+}
+
+// Loads 8 BF16 values, or their int4 codes and scale.
+template <typename Ld16>
+TESSERA_FN uint4 dm_ld_w8(const DmStepArgs& a, u32 v, u32 c, Ld16 ld16) {
+    const u8* row = static_cast<const u8*>(a.w2) + static_cast<u64>(v) * dm_w2_row_bytes(a);
+    if ((a.flags & 16u) == 0u) return ld16(row + (static_cast<u64>(c) << 1u));
+    const u16* blk = reinterpret_cast<const u16*>(row + static_cast<u64>(c >> 5u) * 18ull);
+    const u32 at = 1u + ((c & 31u) >> 2u);
+    return make_uint4(blk[at], blk[at + 1u], blk[0], 0u);
+}
+
+// Unpacks `dm_ld_w8` to 8 BF16 values.
+TESSERA_FN uint4 dm_unpack_w8(const DmStepArgs& a, uint4 raw) {
+    if ((a.flags & 16u) == 0u) return raw;
+    const float sc = prim::from_fp16(u16(raw.z));
+    const u32 q = raw.x | (raw.y << 16u);
+    u32 out[4];
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        const u32 b = q >> (i << 3u);
+        out[i] = prim::to_bf16x2(static_cast<float>(static_cast<int>(b & 15u) - 8) * sc,
+                                 static_cast<float>(static_cast<int>((b >> 4u) & 15u) - 8) * sc);
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+}
 
 template <u32 PT>
 TESSERA_FN void dm_step_peaks_body(
@@ -305,45 +335,52 @@ TESSERA_FN void dm_step_peaks_body(
 #pragma unroll
     for (u32 ip = 0u; ip < PT; ip++) { best[ip] = DM_NEG_INF; arg[ip] = a.width; }
 
-    for (u32 v_base = a.from + warp * rows_per_warp; v_base < a.to; v_base += stride_v) {
-        const u32 v = v_base + row_in_warp;
-        const bool active = (v < a.to);
-        float acc[PT];
+    constexpr u32 AHEAD = 4u;
+    for (u32 v_base = a.from + warp * rows_per_warp; v_base < a.to; v_base += stride_v * AHEAD) {
+        const u32 v0 = v_base + row_in_warp;
+        float acc[AHEAD][PT] = {};
+        for (u32 c = c_init; c < a.rank; c += c_stride) {
+            uint4 raw[AHEAD];
 #pragma unroll
-        for (u32 ip = 0u; ip < PT; ip++) acc[ip] = 0.0f;
-        if (active) {
-            const u64 w_row = static_cast<u64>(v) * static_cast<u64>(a.rank);
-            for (u32 c = c_init; c < a.rank; c += c_stride) {
-                const uint4 raw = *reinterpret_cast<const uint4*>(a.w2 + w_row + c);
-                const float w0 = prim::from_bf16(u16(raw.x)), w1 = prim::from_bf16(u16(raw.x >> 16u));
-                const float w2v = prim::from_bf16(u16(raw.y)), w3 = prim::from_bf16(u16(raw.y >> 16u));
-                const float w4 = prim::from_bf16(u16(raw.z)), w5 = prim::from_bf16(u16(raw.z >> 16u));
-                const float w6 = prim::from_bf16(u16(raw.w)), w7 = prim::from_bf16(u16(raw.w >> 16u));
+            for (u32 j = 0u; j < AHEAD; j++) {
+                const u32 v = v0 + j * stride_v;
+                raw[j] = (v < a.to) ? dm_ld_w8(a, v, c, [](const u8* p) {
+                    return *reinterpret_cast<const uint4*>(p);
+                }) : make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (u32 j = 0u; j < AHEAD; j++) {
+                const uint4 w = dm_unpack_w8(a, raw[j]);
+                const float w0 = prim::from_bf16(u16(w.x)), w1 = prim::from_bf16(u16(w.x >> 16u));
+                const float w2 = prim::from_bf16(u16(w.y)), w3 = prim::from_bf16(u16(w.y >> 16u));
+                const float w4 = prim::from_bf16(u16(w.z)), w5 = prim::from_bf16(u16(w.z >> 16u));
+                const float w6 = prim::from_bf16(u16(w.w)), w7 = prim::from_bf16(u16(w.w >> 16u));
 #pragma unroll
                 for (u32 ip = 0u; ip < PT; ip++) if (ip < a.p_cnt) {
                     const uint4 xv = *reinterpret_cast<const uint4*>(
                         smem_x + static_cast<u64>(ip) * static_cast<u64>(a.rank) + c);
-                    acc[ip] = dm_dot_bf16x8_x(w0, w1, w2v, w3, w4, w5, w6, w7, xv, acc[ip]);
+                    acc[j][ip] = dm_dot_bf16x8_x(w0, w1, w2, w3, w4, w5, w6, w7, xv, acc[j][ip]);
                 }
             }
         }
-        for (u32 off = 1u; off < g; off <<= 1u) {
+#pragma unroll
+        for (u32 j = 0u; j < AHEAD; j++) {
+            const u32 v = v0 + j * stride_v;
 #pragma unroll
             for (u32 ip = 0u; ip < PT; ip++) {
+                float sum = acc[j][ip];
+                for (u32 off = 1u; off < g; off <<= 1u) {
 #if defined(TESSERA_CUDA)
-                acc[ip] += __shfl_down_sync(0xffffffffu, acc[ip], static_cast<int>(off));
+                    sum += __shfl_down_sync(0xffffffffu, sum, static_cast<int>(off));
 #else
-                acc[ip] += __shfl_xor(acc[ip], static_cast<int>(off));
+                    sum += __shfl_xor(sum, static_cast<int>(off));
 #endif
-            }
-        }
-        if (sub_lane == 0u && active) {
-#pragma unroll
-            for (u32 ip = 0u; ip < PT; ip++) if (ip < a.p_cnt) {
+                }
+                if (sub_lane != 0u || v >= a.to || ip >= a.p_cnt) continue;
                 const u64 b_off =
                     (static_cast<u64>(a.p0 + ip) * static_cast<u64>(a.n_steps) +
                      static_cast<u64>(a.step_idx)) * static_cast<u64>(a.width) + v;
-                const float val = dm_maybe_bf16(dm_ld1(a.base3, b_off, base_bf16) + acc[ip], out_bf16);
+                const float val = dm_maybe_bf16(dm_ld1(a.base3, b_off, base_bf16) + sum, out_bf16);
                 if (val > best[ip]) { best[ip] = val; arg[ip] = v; }
             }
         }
@@ -460,22 +497,20 @@ TESSERA_FN void dm_step_peaks_tc(
     u16* w_warp = sm_w + warp * 16u * W_STRIDE;
     const u64 pol = dm_evict_pol();
     const bool keep_l2 = (a.step_idx + 1u < a.n_steps) &&
-        (static_cast<u64>(a.width) * static_cast<u64>(a.rank) * 2ull <= (20ull << 20u));
+        (static_cast<u64>(a.width) * dm_w2_row_bytes(a) <= (20ull << 20u));
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
     auto load_w = [&](u32 vb, u32 k, uint4 cur[N_LD]) {
 #pragma unroll
         for (u32 i = 0u; i < N_LD; i++) {
             const u32 vr = vb + i * ROWS_PER_CP + cp_r0;
-            const u16* src =
-                a.w2 + static_cast<u64>(vr) * static_cast<u64>(a.rank) + k + (cp_c << 3u);
             if (vr >= a.to) {
                 cur[i] = z4;
-            } else if (keep_l2) {
-                cur[i] = *reinterpret_cast<const uint4*>(src);
-            } else {
-                cur[i] = dm_ld_evict4(src, pol);
+                continue;
             }
+            cur[i] = dm_ld_w8(a, vr, k + (cp_c << 3u), [&](const u8* p) {
+                return keep_l2 ? *reinterpret_cast<const uint4*>(p) : dm_ld_evict4(p, pol);
+            });
         }
     };
 
@@ -489,7 +524,7 @@ TESSERA_FN void dm_step_peaks_tc(
 #pragma unroll
             for (u32 i = 0u; i < N_LD; i++) {
                 const u32 r = i * ROWS_PER_CP + cp_r0, sc = dm_swz<KC>(r, cp_c);
-                *reinterpret_cast<uint4*>(w_warp + r * W_STRIDE + (sc << 3u)) = cur[i];
+                *reinterpret_cast<uint4*>(w_warp + r * W_STRIDE + (sc << 3u)) = dm_unpack_w8(a, cur[i]);
             }
             __syncwarp();
             if (k + KC < a.rank) load_w(v_base, k + KC, cur);
@@ -795,7 +830,7 @@ extern "C" __global__ DM_BOUNDS void DM_SYM(conf)(
     }
 }
 
-// Fused Markov BF16 GEMV, base add, and chunked peaks.
+// Fused Markov GEMV, base add, and chunked peaks.
 extern "C" __global__ DM_STEP_BOUNDS void DM_SYM(step_peaks)(
     const void* __restrict__ emb,
     const void* __restrict__ w2,
@@ -810,7 +845,7 @@ extern "C" __global__ DM_STEP_BOUNDS void DM_SYM(step_peaks)(
     extern __shared__ uint4 raw_smem[];
     u32 from, to;
     dm_span(width, parts, part, 0u, from, to);
-    DmStepArgs a{emb, static_cast<const u16*>(w2), base3, out, p0, p_cnt, part, from, to,
+    DmStepArgs a{emb, w2, base3, out, p0, p_cnt, part, from, to,
                  width, rank, n_steps, step_idx, parts, flags};
 
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

@@ -9,7 +9,7 @@ use tessera_cuda_dflash::{MARKOV_ENTRIES as ALL, MARKOV_RULE as RULE};
 use tessera_gpukit::backend::Backend;
 use tessera_graph::{Act, DType, Dim, DimName::*, Graph};
 use tessera_interp::{Tensor as IT, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device};
 use tessera_rules as _;
 use tessera_run_device::testing::runs;
@@ -161,15 +161,22 @@ fn dflash_markov_suite() {
         }
     }
     for cfg in &cudas {
-        let p = pins_all(BF16_FORM, F32_FORM);
-        let d = Device::guess(cfg).pinned(p).with_compute(Compute::Bf16);
-        for (np, rk) in [(1usize, 64usize), (10, 64), (4, 8)] {
+        for (np, rk, w2_form) in [
+            (1usize, 64usize, "bf16"),
+            (10, 64, "bf16"),
+            (4, 8, "bf16"),
+            (1, 64, "int4_g32"),
+            (10, 64, "int4_g32"),
+        ] {
             let (pu, ru, ef, f) = (np as u64, rk as u64, EntryKind::Forward, DType::F32);
             let m = Model::new(vec![Dim::fixed(Vocab, 600)]);
             let [emb, b3] = m.entry(ef, [pt(&[pu, ru], f), pt(&[pu, 3, 600], f)]);
             let w2 = Linear::of(wt(&m, "w2", &[600, ru]));
             let cur = rs(&b3.slice(1, 1u64, 1u64), &[pu, 600]).add(&emb.scale(1.0).matmul(&w2));
             let g = m.finish([(Role::Tokens, &cur.top_k(1u64))]);
+            let p = pins_all(BF16_FORM, F32_FORM).pin("w2", named(w2_form).unwrap());
+            let d = Device::guess(cfg).pinned(p).with_compute(Compute::Bf16);
+            assert!(w2_form == "bf16" || has(&lo(&g, &d), ALL[9]));
             let (mut rng, mut bv) = (Noise(13579 + pu + ru), vec![-2.0f32; np * 1800]);
             (0..np).for_each(|i| bv[(i * 3 + 1) * 600 + (i * 37 + 19) % 600] = 6.0);
             let ws = [fv(&[600, rk], 0.2, &mut rng)];

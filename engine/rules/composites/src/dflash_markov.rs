@@ -251,7 +251,8 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
         let [emb, w2] = mm.args[..] else {
             continue;
         };
-        if tree.node(w2).form.name() != "bf16"
+        let w2_int4 = tree.node(w2).form.name() == "int4_g32";
+        if !(w2_int4 || tree.node(w2).form.name() == "bf16")
             || tree.node(w2).shape.len() != 2
             || tree.node(w2).shape[0] != width
             || !all_fixed(tree, emb)
@@ -260,7 +261,10 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
             continue;
         }
         let rank = tree.node(w2).shape[1];
-        if rank == 0 || !rank.is_multiple_of(8) || tree.node(emb).shape != [picks, rank] {
+        if rank == 0
+            || !rank.is_multiple_of(if w2_int4 { 32 } else { 8 })
+            || tree.node(emb).shape != [picks, rank]
+        {
             continue;
         }
         let Some(emb_bf16) = form_bf16(tree.node(emb).form) else {
@@ -310,7 +314,7 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
         let Some(base_bf16) = form_bf16(tree.node(base_src).form) else {
             continue;
         };
-        let flags = pack_flags(&[emb_bf16, base_bf16, dot_bf16, out_bf16]);
+        let flags = pack_flags(&[emb_bf16, base_bf16, dot_bf16, out_bf16, w2_int4]);
         return Some(StepAdd {
             emb,
             w2,

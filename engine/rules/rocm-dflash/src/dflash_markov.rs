@@ -599,6 +599,7 @@ fn emit_argmax(m: ArgmaxMatch, ctx: &PlanCtx) -> Option<Vec<Draft>> {
     }
     if ctx.step_fuse
         && let Some(sa) = m.step_add
+        && !flag_bf16(sa.flags, 4)
     {
         let parts = m.width.div_ceil(128).min(ctx.step_parts).clamp(1, m.width);
         let tc_ok = ctx.step_tc && ctx.lanes == 32 && ctx.rdna_wmma && m.rows >= 2 && sa.rank >= 16;

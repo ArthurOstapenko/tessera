@@ -221,6 +221,7 @@ fn dm_accepts(k: &DSparkMarkov, i: usize, f: &dyn Stored) -> bool {
         },
         Kind::StepPeaks => match i {
             0 => form_bf16(f) == Some(flag_bf16(k.flags, 0)),
+            1 if flag_bf16(k.flags, 4) => f.name() == "int4_g32",
             1 => f.name() == "bf16",
             2 => form_bf16(f) == Some(flag_bf16(k.flags, 1)),
             _ => false,
@@ -383,6 +384,10 @@ fn dm_load(k: &DSparkMarkov, _: usize) -> Option<Load> {
         ),
         Kind::StepPeaks => {
             let p_blocks = d0.div_ceil(k.step_p_tile());
+            let w2_row = match flag_bf16(k.flags, 4) {
+                true => d2 / 32 * 18,
+                false => d2 * 2,
+            };
             let g = (d2 / 8).next_power_of_two().clamp(1, 32);
             let rows_per_warp = 32 / g;
             let rows_per_cta = (DM_THREADS / 32) * rows_per_warp;
@@ -390,7 +395,7 @@ fn dm_load(k: &DSparkMarkov, _: usize) -> Option<Load> {
             (
                 vec![
                     b(0, d0 * d2),
-                    (p_blocks * d1 * d2 * 2) as f64,
+                    (p_blocks * d1 * w2_row) as f64,
                     b(1, d0 * d1),
                 ],
                 (d0 * d3 * 8) as f64,

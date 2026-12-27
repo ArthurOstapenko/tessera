@@ -499,10 +499,10 @@ pub fn load(
         &dspark_offer,
         dcfg.stack.layers,
         &[&all_rules],
-        |p, d| {
-            matches!(p, [PathSeg::Field(f)] if f == "head")
-                .then(|| Repack::first_fit(&head_repack, d))
-                .flatten()
+        |p, d| match p {
+            [PathSeg::Field(f)] if f == "head" => Repack::first_fit(&head_repack, d),
+            [.., PathSeg::Field(f)] if f == "markov_w2" => Repack::first_fit(&head_repack[..1], d),
+            _ => None,
         },
     )
     .map(|p| p.kept(tessera_engine::form::BF16_FORM))
