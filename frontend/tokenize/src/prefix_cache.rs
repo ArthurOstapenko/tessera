@@ -1,8 +1,9 @@
 //! Incremental prefix cache for multi-turn chat tokenization.
 
 use super::Error;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use tokenizers::normalizers::NormalizerWrapper;
 
 const MIN_CACHE_BYTES: usize = 2048;
 const MIN_PREFIX_BYTES: usize = 512;
@@ -20,8 +21,8 @@ struct Entry {
     bytes: usize,
 }
 
-struct Hit {
-    cut: usize,
+pub(crate) struct Hit {
+    pub(crate) cut: usize,
     barrier_id: u32,
     lcp: usize,
     hit_len: usize,
@@ -31,38 +32,47 @@ struct Hit {
 
 /// Bounded LRU prefix cache shared across threads via `Hf`.
 pub(crate) struct PrefixCache {
-    safe_barriers: HashSet<u32>,
-    sample_barrier: Option<String>,
-    max_added_len: usize,
+    /// Byte length of each safe barrier token.
+    safe_barriers: HashMap<u32, usize>,
+    /// Shortest safe barrier matched in raw and normalized text.
+    sample_barriers: [Option<String>; 2],
     entries: Mutex<Vec<Entry>>,
 }
 
 impl PrefixCache {
     pub(crate) fn new(tokenizer: &tokenizers::Tokenizer) -> Self {
-        let mut safe_barriers = HashSet::new();
-        let mut sample_barrier: Option<String> = None;
-        let mut max_added_len = 0usize;
-        for (id, tok) in tokenizer.get_added_tokens_decoder() {
-            max_added_len = max_added_len.max(tok.content.len());
-            if !tok.normalized
+        let mut safe_barriers = HashMap::new();
+        let mut sample_barriers = [None::<String>, None];
+        let identity = tokenizer.get_normalizer().is_none_or(is_identity);
+        let added = tokenizer.get_added_tokens_decoder();
+        // A longer token around a barrier could cross the cut.
+        let text = || added.values().map(|t| t.content.as_str());
+        let firsts: HashSet<char> = text().filter_map(|s| s.chars().next()).collect();
+        let tails: Vec<&str> = text()
+            .flat_map(|s| s.char_indices().skip(1).map(move |(at, c)| (&s[at..], c)))
+            .filter_map(|(tail, c)| firsts.contains(&c).then_some(tail))
+            .collect();
+        for (&id, tok) in &added {
+            if (identity || !tok.normalized)
                 && !tok.lstrip
                 && !tok.rstrip
                 && !tok.single_word
                 && !tok.content.is_empty()
+                && !tails.iter().any(|tail| tail.starts_with(&tok.content))
             {
-                safe_barriers.insert(id);
-                if sample_barrier
+                safe_barriers.insert(id, tok.content.len());
+                let sample = &mut sample_barriers[usize::from(tok.normalized)];
+                if sample
                     .as_ref()
                     .is_none_or(|cur| tok.content.len() < cur.len())
                 {
-                    sample_barrier = Some(tok.content);
+                    *sample = Some(tok.content.clone());
                 }
             }
         }
         let mut cache = Self {
             safe_barriers,
-            sample_barrier,
-            max_added_len,
+            sample_barriers,
             entries: Mutex::new(Vec::new()),
         };
         cache.verify_tokenizer(tokenizer);
@@ -71,12 +81,9 @@ impl PrefixCache {
 
     /// Re-verifies barrier independence on a marked twin tokenizer.
     pub(crate) fn verify_tokenizer(&mut self, tokenizer: &tokenizers::Tokenizer) {
-        let Some(barrier) = self.sample_barrier.as_deref() else {
-            self.safe_barriers.clear();
-            return;
-        };
         let plain = probe_word(tokenizer);
-        for sep in ["", " "] {
+        let barriers = self.sample_barriers.iter().flatten();
+        for (barrier, sep) in barriers.flat_map(|b| [(b, ""), (b, " ")]) {
             let prefix = format!("{plain}{sep}");
             let tail = format!("{barrier}{sep}{plain}");
             let full = format!("{prefix}{tail}");
@@ -138,7 +145,7 @@ impl PrefixCache {
         Some(ids)
     }
 
-    fn lookup_prefix(&self, marked: bool, text: &str) -> Option<Hit> {
+    pub(crate) fn lookup_prefix(&self, marked: bool, text: &str) -> Option<Hit> {
         let entries = self.entries.lock().ok()?;
         let mut best: Option<(usize, usize)> = None;
         for (idx, e) in entries.iter().enumerate() {
@@ -152,11 +159,11 @@ impl PrefixCache {
         }
         let (idx, lcp) = best?;
         let e = &entries[idx];
-        let limit = lcp.saturating_sub(self.max_added_len);
-        let part = e.barriers.partition_point(|&(byte, _)| byte <= limit);
+        let part = e.barriers.partition_point(|&(byte, _)| byte < lcp);
         for bi in (0..part).rev() {
             let (b_byte, b_tok) = e.barriers[bi];
-            if b_tok > 0 && b_byte >= MIN_PREFIX_BYTES && text.is_char_boundary(b_byte) {
+            let whole = b_byte + self.safe_barriers[&e.ids[b_tok]] <= lcp;
+            if whole && b_tok > 0 && b_byte >= MIN_PREFIX_BYTES {
                 return Some(Hit {
                     cut: b_byte,
                     barrier_id: e.ids[b_tok],
@@ -205,7 +212,8 @@ impl PrefixCache {
             .zip(offsets.iter())
             .enumerate()
             .filter_map(|(i, (&id, &(s, e)))| {
-                (e > s && self.safe_barriers.contains(&id)).then_some((byte_base + s, tok_base + i))
+                (e > s && self.safe_barriers.contains_key(&id))
+                    .then_some((byte_base + s, tok_base + i))
             })
             .collect()
     }
@@ -252,6 +260,14 @@ impl PrefixCache {
                 total = total.saturating_sub(old.bytes);
             }
         }
+    }
+}
+
+/// Whether the normalizer leaves every text unchanged.
+fn is_identity(normalizer: &NormalizerWrapper) -> bool {
+    match normalizer {
+        NormalizerWrapper::Sequence(seq) => seq.as_ref().iter().all(is_identity),
+        _ => false,
     }
 }
 
