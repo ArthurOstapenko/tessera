@@ -57,7 +57,11 @@ impl Blocks {
                     _ => ("text", "text_delta", "text"),
                 };
                 let same = self.open.is_some_and(|(k, _)| k == kind);
-                if !same && !self.start(kind, json!({"type": kind, fk: ""}), send) {
+                let mut block = json!({"type": kind, fk: ""});
+                if kind == "thinking" {
+                    block["signature"] = json!("");
+                }
+                if !same && !self.start(kind, block, send) {
                     return false;
                 }
                 let Some((_, idx)) = self.open else {

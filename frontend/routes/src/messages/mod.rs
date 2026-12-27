@@ -700,7 +700,10 @@ impl Started {
                 Err(err) => return Fail::internal(err.message).response(),
             };
             if !parsed.reasoning.is_empty() {
-                content.push(json!({"type": "thinking", "thinking": parsed.reasoning}));
+                // SDKs require a signature, and Tessera signs nothing.
+                let block =
+                    json!({"type": "thinking", "thinking": parsed.reasoning, "signature": ""});
+                content.push(block);
             }
             if !parsed.commentary.is_empty() {
                 content.push(json!({"type": "text", "text": parsed.commentary}));
