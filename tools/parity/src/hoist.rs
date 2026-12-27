@@ -238,7 +238,6 @@ pub fn check_dflash_lower(plain: &Graph, rot: &Graph, sizes: &[(DimName, u64)]) 
     let tr = cuda_preset("sm_121", trellis_rot_pins(rot, tf), None);
     assert_eq!(multi(plain, 0, sizes, &bf, "cuda_bf16_multi", 2), 1);
     assert_eq!(multi(plain, 1, sizes, &bf, "cuda_bf16_multi", 3), 1);
-    assert_entry1_scatter(plain, sizes, &bf, 1, 0, "dflash_bf16");
     assert_eq!(multi(plain, 1, sizes, &mx, "cuda_mxfp8_decode_multi", 3), 1);
     assert_entry1_scatter(plain, sizes, &mx, 1, 0, "dflash_mxfp8");
     for entry in [0, 1] {

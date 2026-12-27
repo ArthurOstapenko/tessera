@@ -437,10 +437,7 @@ pub fn faux_rules(spec: &Spec) {
             let pins = Pins::all(named(form).unwrap());
             let device = Device::guess(settings).pinned(pins.clone());
             let offered = select(&g, 0, &FAUX, &device).unwrap().offered;
-            let plan = lower(&g, 0, &FAUX, &device).unwrap();
-            let mut seen: Vec<Plan> = vec![plan.clone()];
-            let label = format!("{} plain as {form}", spec.name);
-            faux_check(&label, &g, &data, settings, &device.pins, plan);
+            let mut seen: Vec<Plan> = vec![lower(&g, 0, &FAUX, &device).unwrap()];
             for rule in rules() {
                 if !offered.contains(rule.name) {
                     continue;
@@ -449,7 +446,7 @@ pub fn faux_rules(spec: &Spec) {
                     .favoring(rule.name)
                     .pinned(pins.clone());
                 let plan = lower(&g, 0, &FAUX, &device).unwrap();
-                // Equal plans run once.
+                // `faux` runs the plain plan. Equal plans run once.
                 if seen.contains(&plan) {
                     continue;
                 }

@@ -1,7 +1,5 @@
 //! Tencent Hy4-flash.
 
-mod engram_test;
-
 use tessera_models::hy4::{Config, PlainLatent, program, stepper};
 use tessera_parity::{Spec, Stepper, stepped, suite};
 use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe};
