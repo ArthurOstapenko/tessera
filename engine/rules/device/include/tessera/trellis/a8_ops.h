@@ -756,12 +756,16 @@ TESSERA_FN void prep_i8_row(
                 reinterpret_cast<u32*>(a_out)[tid] = packed;
             }
         } else {
-            for (u32 j = tid; j < k4; j += nt) {
-                float v0, v1, v2, v3;
-                load_x4_signed(x_row, x_bf16, rot_in, sign_in, j, v0, v1, v2, v3);
+            // Every lane shuffles on each pass, past k4 with zeros.
+            for (u32 base = 0u; base < k4; base += nt) {
+                u32 j = base + tid;
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                if (j < k4) load_x4_signed(x_row, x_bf16, rot_in, sign_in, j, v0, v1, v2, v3);
                 warp_had4(v0, v1, v2, v3, rot_in, lane);
-                reinterpret_cast<float4*>(smem)[j] = make_float4(v0, v1, v2, v3);
-                local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+                if (j < k4) {
+                    reinterpret_cast<float4*>(smem)[j] = make_float4(v0, v1, v2, v3);
+                    local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+                }
             }
             red = smem + k;
             amax = fmaxf(block_max(local_max, red, tid, nt) * inv, 1e-8f);

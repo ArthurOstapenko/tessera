@@ -100,6 +100,7 @@ fn fitq_cuda_parity() {
         (FitqCode::T6, 35, [256, 128, 128, 1]),
         (FitqCode::Plain8, 5, [128, 128, 128, 128]),
         (FitqCode::Plain8, 19, [128, 128, 128, 128]),
+        (FitqCode::T3p5, 4, [128, 1088, 64, 1]),
     ] {
         let [n, k, _, _] = dims;
         let model = Model::new(vec![
