@@ -373,7 +373,7 @@ struct GiTopkSmem {
     atomic_uint hist[256];
     uint s_prefix;
     uint s_rem;
-    uint s_scan[8];
+    uint s_scan[2][8];
 };
 
 static inline void gi_load_k_tile(
@@ -666,10 +666,20 @@ static inline void gi_topk_body(
         atomic_store_explicit(&sm.hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint pref = sm.s_prefix;
-        for (uint g = tid; g < complete; g += GI_TOPK_THREADS) {
-            uint k = gi_f32_order(sc[g]);
-            if ((k & mask) == pref) {
-                atomic_fetch_add_explicit(&sm.hist[(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+        for (uint g0 = 0u; g0 < complete; g0 += GI_TOPK_THREADS) {
+            uint g = g0 + tid;
+            bool in_b = false;
+            uint b = 0u;
+            if (g < complete) {
+                uint k = gi_f32_order(sc[g]);
+                in_b = ((k & mask) == pref);
+                b = (k >> shift) & 0xFFu;
+            }
+            uint b0 = simd_broadcast_first(b);
+            if (simd_all(in_b && b == b0)) {
+                if (lane == 0u) atomic_fetch_add_explicit(&sm.hist[b0], 32u, memory_order_relaxed);
+            } else if (in_b) {
+                atomic_fetch_add_explicit(&sm.hist[b], 1u, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -689,19 +699,22 @@ static inline void gi_topk_body(
     }
     uint thr = sm.s_prefix;
     uint cnt = 0u;
+    uint step = 0u;
     for (uint pass = 0u; pass < 2u && cnt < take; pass++) {
-        for (uint g0 = 0u; g0 < complete && cnt < take; g0 += GI_TOPK_THREADS) {
+        for (uint g0 = 0u; g0 < complete && cnt < take; g0 += GI_TOPK_THREADS, step++) {
+            uint buf = step & 1u;
             uint g = g0 + tid;
             uint ord = (g < complete) ? gi_f32_order(sc[g]) : 0u;
             uint hit = (g < complete && (pass == 0u ? ord > thr : ord == thr)) ? 1u : 0u;
             uint w_off = simd_prefix_exclusive_sum(hit);
             uint w_tot = simd_sum(hit);
-            if (lane == 0u) sm.s_scan[warp] = w_tot;
+            if (lane == 0u) sm.s_scan[buf][warp] = w_tot;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint w_base = 0u;
-            for (uint w = 0u; w < warp; w++) w_base += sm.s_scan[w];
             uint tile_tot = 0u;
-            for (uint w = 0u; w < 8u; w++) tile_tot += sm.s_scan[w];
+            for (uint w = 0u; w < 8u; w++) tile_tot += sm.s_scan[buf][w];
+            if (tile_tot == 0u) continue;
+            uint w_base = 0u;
+            for (uint w = 0u; w < warp; w++) w_base += sm.s_scan[buf][w];
             if (hit != 0u) {
                 uint slot_i = cnt + w_base + w_off;
                 if (slot_i < take) {
@@ -712,7 +725,6 @@ static inline void gi_topk_body(
                 }
             }
             cnt += tile_tot;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
     if (tid == 0u) {
