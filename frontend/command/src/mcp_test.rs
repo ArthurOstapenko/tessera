@@ -65,4 +65,12 @@ fn answers_the_protocol() {
         assert_eq!(call(name, args)["result"]["isError"], true, "{name}");
     }
     assert_eq!(call("chat", handle)["error"]["code"], -32602);
+    let dangling = json!({"prompt": "hi", "pipeline": ["--manifest"]});
+    let said = call("ask", dangling)["result"]["content"][0]["text"].clone();
+    assert!(
+        said.as_str()
+            .unwrap_or_default()
+            .contains("--manifest needs a value"),
+        "{said}"
+    );
 }

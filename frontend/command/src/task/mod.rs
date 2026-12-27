@@ -40,6 +40,8 @@ pub struct Entry {
     pub usage: fn() -> String,
     /// Whether the arguments parse. Commands read no stdin.
     pub accepts: fn(&[String]) -> bool,
+    /// Whether an extra flag takes a value, `None` if unknown.
+    pub takes: fn(&str) -> Option<bool>,
     /// Runs with output to the sink.
     pub call: Call,
     /// Whether it keeps running, as a server does.
@@ -71,6 +73,7 @@ pub(crate) const fn entry<T: Task, O: Target<T>>(group: &'static str, stays: boo
         tool_args: T::tool_args,
         usage: usage::<T, O>,
         accepts: accepts::<T, O>,
+        takes: O::takes,
         call: call_entry::<T, O>,
         stays,
         source: O::SOURCE,
