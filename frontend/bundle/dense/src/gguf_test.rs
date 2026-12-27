@@ -45,6 +45,11 @@ fn granite_scales() {
         f("logit_scale", 8.0),
     ];
     let path = tessera_testkit::stage("granite.gguf", &write_gguf(&meta, &[]));
-    let s = config(&Gguf::open(&path).unwrap(), "granite", 1, 64).unwrap().scales;
-    assert_eq!((s.embed, s.attention, s.residual, s.logits), (12.0, Some(0.015625), 0.25, 0.125));
+    let s = config(&Gguf::open(&path).unwrap(), "granite", 1, 64)
+        .unwrap()
+        .scales;
+    assert_eq!(
+        (s.embed, s.attention, s.residual, s.logits),
+        (12.0, Some(0.015625), 0.25, 0.125)
+    );
 }
