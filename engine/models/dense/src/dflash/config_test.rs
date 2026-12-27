@@ -258,7 +258,7 @@ fn kfly_reads_config() {
             .unwrap()
             .target_vocab
     );
-    assert_eq!(cfg.target_vocab.unwrap().file, f);
+    assert_eq!(cfg.target_vocab.unwrap().primary.file, f);
     for (a, b) in [
         (f, "../x"),
         (f, "/x"),
@@ -266,6 +266,29 @@ fn kfly_reads_config() {
         (&h2[..], "dead"),
     ] {
         assert!(parse(&top.replace(a, b), &spec).is_err());
+    }
+    let (h3, h4, f2) = ("c".repeat(64), "d".repeat(64), "dense/bf16/v.safetensors");
+    let vjson = format!(
+        r#"{head}}},"target_vocab":{{"file":"{f}","sha256":"{h1}","base_sha256":"{h2}","variants":[{{"file":"{f2}","sha256":"{h3}","base_sha256":"{h4}"}}]}}}}"#
+    );
+    let vcfg = parse(&vjson, &spec).unwrap().target_vocab.unwrap();
+    assert_eq!(vcfg.variants.len(), 1);
+    assert_eq!(vcfg.match_base(&h2).unwrap().file, f);
+    assert_eq!(vcfg.match_base(&h4).unwrap().file, f2);
+    assert_eq!(vcfg.match_file(f2).unwrap().sha256, h3);
+    assert_eq!(vcfg.base_hashes(), [h2.as_str(), h4.as_str()]);
+    for bad in [
+        vjson.replace(&h4, &h2),
+        vjson.replace(f2, "../escape.safetensors"),
+        vjson
+            .replace(r#""variants":["#, r#""variants":"#)
+            .replace("]}}", "}}"),
+        vjson.replace(
+            &format!(r#""base_sha256":"{h4}""#),
+            &format!(r#""base_sha256":"{h4}","variants":[]"#),
+        ),
+    ] {
+        assert!(parse(&bad, &spec).is_err(), "{bad}");
     }
     let fspec = TargetSpec {
         vocab: 128,

@@ -498,9 +498,27 @@ fn check_vocab_override(dir: &Path) {
     std::fs::write(&sc, format!("{got}  alt-vocab.safetensors\n")).unwrap();
     exlr8::verify_sha256(&ov_path, &got, Some(&sc)).unwrap();
     let bad = "0".repeat(64);
+    assert_eq!(
+        exlr8::match_sha256(&ov_path, &[&bad, &got], Some(&sc)).unwrap(),
+        got
+    );
+    let sc_bad = dir.join("alt-bad.sha256");
+    std::fs::write(&sc_bad, format!("{bad}  alt-vocab.safetensors\n")).unwrap();
+    assert!(exlr8::match_sha256(&ov_path, &[&bad, &got], Some(&sc_bad)).is_err());
     assert!(exlr8::verify_sha256(&ov_path, &bad, Some(&sc)).is_err());
     assert!(exlr8::verify_sha256(&ov_path, &bad, None).is_err());
     assert!(exlr8::verify_sha256(&dir.join("missing.safetensors"), &got, None).is_err());
+    let bf_rel = "dense/bf16/exlr8-vocab.safetensors";
+    write(&dir.join(bf_rel), &vt);
+    write_manifest(dir, "bf16m", r#"{"dense":["bf16"]}"#);
+    assert_eq!(
+        exlr8::vocab_file(dir, Some("bf16m")).unwrap().unwrap().0,
+        bf_rel
+    );
+    assert_eq!(
+        exlr8::vocab_file(dir, Some("layer0")).unwrap().unwrap().0,
+        "dense/exlr8-vocab.safetensors"
+    );
 }
 fn check_vocab_compose(dir: &Path) {
     let (fd, out, inp) = (dir.join("fp8_row"), 16usize, 256usize);

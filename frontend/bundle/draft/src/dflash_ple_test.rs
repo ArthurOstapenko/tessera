@@ -1,6 +1,6 @@
 use crate::dflash_ple::resolve_target_vocab as resolve;
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
-use tessera_engine::dflash::TargetVocab;
+use tessera_engine::dflash::{TargetVocab, TargetVocabVariant};
 
 struct Mem(Vec<(Slice, Vec<u8>)>);
 
@@ -45,43 +45,66 @@ fn target_vocab_resolution() {
         std::fs::write(&p, b).unwrap();
         p
     };
-    let base = put(tgt.join("dense/exlr8-vocab.safetensors"), b"stock-vocab");
+    let v0 = "dense/exlr8-vocab.safetensors";
+    let bf = "dense/bf16/exlr8-vocab.safetensors";
+    let base = put(tgt.join(v0), b"stock-vocab");
     let over = put(drf.join(f), b"override-vocab");
+    let obf = put(drf.join(bf), b"bf16-over");
     let hb = "8cdbbb887e6604579c05941332ebc06ccea9c25e1769ed663a3db2d28015ee31";
     let ho = "5e18054ddb1d27cab7a67ac326d1f29869915398aaed33f622bb960f6bef3447";
-    let sc = tgt.join("hashes/dense/exlr8-vocab.safetensors.sha256");
-    put(sc, hb.as_bytes());
-    let mk = |file: &str, sha256: &str, base_sha256: &str| TargetVocab {
-        file: file.into(),
-        sha256: sha256.into(),
-        base_sha256: base_sha256.into(),
+    let hbb = "2c4fff787e9798d33be125f06be0c238a5a7e283c1f3c07398a98626a8dfd3b3";
+    let hbo = "5fcc6ae9fc61d7923c636879533a3d610e9a7ea660bbd1db51c5d894ada5dc46";
+    put(tgt.join(format!("hashes/{v0}.sha256")), hb.as_bytes());
+    let mv = |a: [&str; 3]| TargetVocabVariant {
+        file: a[0].into(),
+        sha256: a[1].into(),
+        base_sha256: a[2].into(),
     };
-    assert_eq!(resolve(&tgt, &drf, &drf, &mk(f, ho, hb)).unwrap(), over);
-    assert_eq!(std::fs::read(&base).unwrap(), b"stock-vocab");
-    let (sub, z) = (drf.join("drafter"), "0".repeat(64));
-    put(sub.join(f), b"drafter-own-vocab");
-    assert_eq!(resolve(&tgt, &sub, &drf, &mk(f, ho, hb)).unwrap(), over);
-    for (tv, w) in [
-        (mk(f, ho, &z), "base"),
-        (mk(f, &z, hb), "override"),
-        (mk("x", ho, hb), "not found"),
-    ] {
-        let msg = resolve(&tgt, &drf, &drf, &tv).unwrap_err().to_string();
-        assert!(msg.contains(w), "{msg}");
-    }
+    let mk = |p, vs: &[[&str; 3]]| TargetVocab {
+        primary: mv(p),
+        variants: vs.iter().copied().map(mv).collect(),
+    };
+    let (sub, z, cold) = (drf.join("drafter"), "0".repeat(64), d.join("cold"));
     let (h, n, dr) = (d.join("hf-headers"), "exlr8-vocab.safetensors", "drafter");
-    let (v, a, b, c) = (put(h.join(n), b"h"), h.join("b"), h.join("r"), h.join("s"));
-    assert_eq!(resolve(&h, &h, &h, &mk(n, &z, &z)).unwrap(), v);
-    put(a.join(dr).join(f), b"d");
-    for (r, w) in [
-        (&a, put(a.join(f), b"r")),
-        (&b, put(b.join(f), b"r")),
-        (&c, put(c.join(dr).join(f), b"s")),
-    ] {
-        assert_eq!(resolve(&h, &r.join(dr), r, &mk(f, &z, &z)).unwrap(), w);
+    let (hbf, m4) = (h.join("bf16"), "manifests/exlr8-manifest-bit429.json");
+    let (dual, one) = (mk([f, ho, hb], &[[bf, hbo, hbb]]), mk([f, ho, hb], &[]));
+    put(sub.join(f), b"drafter-own-vocab");
+    for r in [&cold, &tgt, &hbf] {
+        put(r.join(bf), b"bf16-base");
+        put(r.join(format!("hashes/{bf}.sha256")), hbb.as_bytes());
+        put(r.join(m4), br#"{"dense":["bf16"]}"#);
     }
-    let e = resolve(&h, &h.join(dr), &h, &mk(n, &z, &z)).unwrap_err();
-    assert!(e.to_string().contains("not found"), "{e}");
+    put(tgt.join("manifests/exlr8-manifest-bit201.json"), b"{}");
+    let (m0, m1, td) = (Some("bit201"), Some("bit429"), [&tgt, &drf, &drf]);
+    let (v, a, b, c) = (put(h.join(n), b"h"), h.join("b"), h.join("r"), h.join("s"));
+    let (hn, hf) = (mk([n, &z, &z], &[]), mk([f, &z, &z], &[]));
+    let (ad, bd, cd) = (a.join(dr), b.join(dr), c.join(dr));
+    put(ad.join(f), b"d");
+    for (dirs, m, tv, want) in [
+        (td, m0, &one, over.clone()),
+        ([&tgt, &sub, &drf], m0, &one, over.clone()),
+        ([&cold, &sub, &drf], m1, &dual, obf.clone()),
+        ([&tgt, &sub, &drf], m0, &dual, over),
+        ([&tgt, &sub, &drf], m1, &dual, obf),
+        ([&h, &h, &h], None, &hn, v),
+        ([&h, &ad, &a], None, &hf, put(a.join(f), b"r")),
+        ([&h, &bd, &b], None, &hf, put(b.join(f), b"r")),
+        ([&h, &cd, &c], None, &hf, put(cd.join(f), b"s")),
+        ([&hbf, &bd, &b], m1, &dual, put(b.join(bf), b"r")),
+    ] {
+        assert_eq!(resolve(dirs.map(AsRef::as_ref), m, tv).unwrap(), want);
+    }
+    assert_eq!(std::fs::read(&base).unwrap(), b"stock-vocab");
+    for (dirs, m, tv, w) in [
+        (td, m0, mk([f, ho, &z], &[]), "base"),
+        (td, m0, mk([f, &z, hb], &[]), "override"),
+        (td, m0, mk(["x", ho, hb], &[]), "not found"),
+        ([&tgt, &sub, &drf], m1, one, "base"),
+        ([&h, &h.join(dr), &h], None, hn, "not found"),
+    ] {
+        let err = resolve(dirs.map(AsRef::as_ref), m, &tv).unwrap_err();
+        assert!(err.to_string().contains(w), "{err}");
+    }
 }
 
 #[test]
@@ -89,17 +112,12 @@ fn read_d2t_checks() {
     use crate::dflash_ple::read_d2t;
     let (d, empty) = (tessera_testkit::Scratch::new("d2t"), Mem(Vec::new()));
     let put = |dt: &str, raw: &[u8]| {
-        let s = format!(
-            r#"{{"d2t":{{"dtype":"{dt}","shape":[3],"data_offsets":[0,{}]}}}}"#,
-            raw.len()
-        );
-        let mut h = s.into_bytes();
+        let n = raw.len();
+        let mut h = format!(r#"{{"d2t":{{"dtype":"{dt}","shape":[3],"data_offsets":[0,{n}]}}}}"#)
+            .into_bytes();
         h.resize(h.len().next_multiple_of(8), b' ');
-        std::fs::write(
-            d.join("d2t.safetensors"),
-            [(h.len() as u64).to_le_bytes().as_slice(), &h, raw].concat(),
-        )
-        .unwrap();
+        let buf = [(h.len() as u64).to_le_bytes().as_slice(), &h, raw].concat();
+        std::fs::write(d.join("d2t.safetensors"), buf).unwrap();
     };
     let b = |xs: &[u32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
     let i = |xs: &[i32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
@@ -129,36 +147,22 @@ fn overlay_d2t_head() {
         (sl, (0..r * c).map(|i| k + i as u8).collect())
     };
     let (h, e) = ("lm_head.weight", "embed_tokens.weight");
-    let (tgt, drf) = (
-        Mem(vec![mk(e, 6, 4, 100), mk(h, 6, 4, 0)]),
-        Mem(vec![mk("norm.weight", 1, 4, 50)]),
-    );
+    let tgt = Mem(vec![mk(e, 6, 4, 100), mk(h, 6, 4, 0)]);
+    let drf = Mem(vec![mk("norm.weight", 1, 4, 50)]);
     let ov = Overlay::with_d2t(&drf, &tgt, Some(&[5, 1, 3]));
     let sh = |n: &str| ov.slices().into_iter().find(|s| s.name == n).unwrap().shape;
     assert_eq!((sh(h), sh(e)), (vec![3, 4], vec![6, 4]));
+    let f_all = [20., 21., 22., 23., 4., 5., 6., 7., 12., 13., 14., 15.];
+    let p_all = [20, 21, 22, 23, 4, 5, 6, 7, 12, 13, 14, 15];
+    assert_eq!(ov.floats(h).unwrap(), f_all);
+    assert_eq!(ov.float_rows(h, (1, 2)).unwrap(), &f_all[4..]);
+    assert_eq!(ov.packed(h).unwrap(), p_all);
+    assert_eq!(ov.packed_rows(h, (0, 2)).unwrap(), &p_all[..8]);
+    let ax = ov.packed_axis(h, 1, (1, 2)).unwrap();
+    let axes = ov.packed_axes(h, (1, 2), (1, 2, 2)).unwrap();
     assert_eq!(
-        ov.floats(h).unwrap(),
-        [20., 21., 22., 23., 4., 5., 6., 7., 12., 13., 14., 15.]
-    );
-    assert_eq!(
-        ov.float_rows(h, (1, 2)).unwrap(),
-        [4., 5., 6., 7., 12., 13., 14., 15.]
-    );
-    assert_eq!(
-        ov.packed(h).unwrap(),
-        [20, 21, 22, 23, 4, 5, 6, 7, 12, 13, 14, 15]
-    );
-    assert_eq!(
-        ov.packed_rows(h, (0, 2)).unwrap(),
-        [20, 21, 22, 23, 4, 5, 6, 7]
-    );
-    assert_eq!(
-        ov.packed_axis(h, 1, (1, 2)).unwrap(),
-        [21, 22, 5, 6, 13, 14]
-    );
-    assert_eq!(
-        ov.packed_axes(h, (1, 2), (1, 2, 2)).unwrap(),
-        [6, 7, 14, 15]
+        (&ax[..], &axes[..]),
+        (&[21, 22, 5, 6, 13, 14][..], &[6, 7, 14, 15][..])
     );
     assert!(ov.raw_span(h).unwrap().is_none());
     let own = Mem(vec![mk(h, 3, 4, 90)]);
@@ -168,23 +172,24 @@ fn overlay_d2t_head() {
             .unwrap()[0],
         90
     );
-    assert_eq!(ov.share_align(h), Some([1, 128]));
-    assert_eq!(ov.share_align(e), Some([64, 128]));
+    let align = (ov.share_align(h), ov.share_align(e));
+    assert_eq!(align, (Some([1, 128]), Some([64, 128])));
 }
 
 #[test]
 fn mistral5_target_spec() {
+    use crate::dflash_ple::{shared_rules, target_mixes, target_spec};
     use tessera_bundle_core::{Overrides, testing::slice};
     let dir = tessera_testkit::Scratch::new("dflash-mistral5-spec");
+    let ov = Overrides::default();
     let params = r#"{"dim":3072,"vocab_size":262144,"n_heads":16,"n_kv_heads":1,"head_dim":256,"hidden_dim":12288,"norm_eps":1e-5,"hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-","gdp":{"n_qk_heads":24,"n_v_heads":24,"qk_head_dim":128,"v_head_dim":64},"dsa":{"n_heads":4,"head_dim":128,"topk":2048},"moe":{"num_experts":512,"num_experts_per_tok":10,"expert_hidden_dim":4096,"expert_latent_dim":768},"residual":{"wide_residual":{"num_residuals":3}}}"#;
     std::fs::write(dir.join("params.json"), params).unwrap();
-    let spec = crate::dflash_ple::target_spec(&dir, &Overrides::default()).unwrap();
+    let sp = target_spec(&dir, &ov).unwrap();
     assert_eq!(
-        (spec.vocab, spec.hidden, spec.layers, spec.tied),
+        (sp.vocab, sp.hidden, sp.layers, sp.tied),
         (262_144, 3072, 40, false)
     );
-    assert!(!crate::dflash_ple::target_mixes(&dir, &Overrides::default()).unwrap());
-    use crate::dflash_ple::{shared_rules, target_spec};
+    assert!(!target_mixes(&dir, &ov).unwrap());
     let s = |n| slice(n, [262_144, 3072], Stored::BF16);
     let rules = shared_rules(&[s("mm_embeddings.tok_embeddings.weight"), s("output.weight")]);
     assert!(rules.contains(&("embed".into(), "mm_embeddings.tok_embeddings".into())));
@@ -192,10 +197,7 @@ fn mistral5_target_spec() {
     let ldir = tessera_testkit::Scratch::new("dflash-loop-spec");
     let lcfg = r#"{"text_config":{"vocab_size":154880,"hidden_size":6144,"num_hidden_layers":78,"loop_layers":28,"loop_cycles":2}}"#;
     std::fs::write(ldir.join("config.json"), lcfg).unwrap();
-    assert_eq!(
-        target_spec(&ldir, &Overrides::default()).unwrap().layers,
-        106
-    );
+    assert_eq!(target_spec(&ldir, &ov).unwrap().layers, 106);
     let em = "model.language_model.embed_tokens";
     assert!(shared_rules(&[s(&format!("{em}.weight"))]).contains(&("embed".into(), em.into())));
 }

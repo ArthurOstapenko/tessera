@@ -897,8 +897,8 @@ pub fn load(
     let mut target_overrides = overrides.clone();
     let target_vocab = match &config.target_vocab {
         Some(tv) => {
-            let path =
-                crate::dflash_ple::resolve_target_vocab(target_dir, draft_dir, raw_draft_dir, tv)?;
+            let dirs = [target_dir, draft_dir, raw_draft_dir];
+            let path = crate::dflash_ple::resolve_target_vocab(dirs, manifest, tv)?;
             target_overrides.set_target_vocab(path.clone());
             target_offer = offer_for(target_dir, manifest, &target_overrides)?;
             Some(path)

@@ -636,3 +636,21 @@ fn redirect_keeps_token() {
     });
     assert_eq!(get_range(&url, Some("t"), None).unwrap().status(), 200);
 }
+
+/// Companion drafter repositories keep every `dense/*/exlr8-vocab.safetensors` variant.
+#[test]
+fn draft_companion_vocab_variants() {
+    let v = "dense/exlr8-vocab.safetensors";
+    let bf = "dense/bf16/exlr8-vocab.safetensors";
+    let dc = "drafter/config.json";
+    let dv = "drafter/dense/exlr8-vocab.safetensors";
+    let mf = "manifests/exlr8-manifest-bit201.json";
+    let check = |raw: &[&str], m, want: &[&str]| {
+        let (xs, d) = (owned(raw), Manifest::default());
+        assert!(crate::hub::is_exlr8(&xs));
+        assert_eq!(choose(&xs, None, m, &d, (None, true)), want);
+    };
+    check(&["README.md", v, bf, dc, dv], None, &[v, bf, dc, dv]);
+    check(&[bf, dc, dv], None, &[bf, dc, dv]);
+    check(&[v, bf, dc, dv, mf], Some("bit201"), &[v, dc, dv, mf]);
+}

@@ -297,28 +297,35 @@ pub(crate) fn is_embed(name: &str) -> bool {
 
 /// Verifies a drafter's `target_vocab` override against `target_dir` and `draft_dir`.
 pub(crate) fn resolve_target_vocab(
-    target_dir: &std::path::Path,
-    draft_dir: &std::path::Path,
-    raw_draft_dir: &std::path::Path,
+    [target_dir, draft_dir, raw_draft_dir]: [&std::path::Path; 3],
+    manifest: Option<&str>,
     tv: &tessera_engine::dflash::TargetVocab,
 ) -> Result<std::path::PathBuf> {
     let hint = "refusing to load drafter against mismatched target vocab (drop --draft to serve the target model alone)";
-    let Some((rel, base_path)) = tessera_exlr8::vocab_file(target_dir) else {
+    let Some((rel, base_path)) = tessera_exlr8::vocab_file(target_dir, manifest)
+        .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?
+    else {
         return Err(format!(
             "target_vocab: target {} has no exlr8 vocabulary shard ({hint})",
             target_dir.display()
         )
         .into());
     };
-    // Header-only snapshots skip content hashes.
-    if !tessera_exlr8::is_headers(target_dir) {
-        let sidecar = target_dir.join("hashes").join(format!("{rel}.sha256"));
-        tessera_exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))
-            .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?;
-    }
+    // Header-only snapshots match by relative path and skip hashes.
+    let entry: &tessera_engine::dflash::TargetVocabVariant =
+        if tessera_exlr8::is_headers(target_dir) {
+            tv.match_file(&rel).unwrap_or(&tv.primary)
+        } else {
+            let sidecar = target_dir.join("hashes").join(format!("{rel}.sha256"));
+            let bases = tv.base_hashes();
+            let matched = tessera_exlr8::match_sha256(&base_path, &bases, Some(&sidecar))
+                .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?;
+            tv.match_base(matched)
+                .expect("matched hash came from base_hashes")
+        };
     let root_path = (raw_draft_dir != draft_dir && raw_draft_dir != target_dir)
-        .then(|| raw_draft_dir.join(&tv.file));
-    let override_path = draft_dir.join(&tv.file);
+        .then(|| raw_draft_dir.join(&entry.file));
+    let override_path = draft_dir.join(&entry.file);
     if tessera_exlr8::is_headers(draft_dir) {
         if let Some(root) = root_path.filter(|p| p.is_file()) {
             return Ok(root);
@@ -334,12 +341,12 @@ pub(crate) fn resolve_target_vocab(
     }
     let mut root_err = None;
     if let Some(root) = root_path.filter(|p| p.is_file()) {
-        match tessera_exlr8::verify_sha256(&root, &tv.sha256, None) {
+        match tessera_exlr8::verify_sha256(&root, &entry.sha256, None) {
             Ok(()) => return Ok(root),
             Err(e) => root_err = Some(e),
         }
     }
-    match tessera_exlr8::verify_sha256(&override_path, &tv.sha256, None) {
+    match tessera_exlr8::verify_sha256(&override_path, &entry.sha256, None) {
         Ok(()) => Ok(override_path),
         Err(e) => {
             let e = root_err.unwrap_or(e);

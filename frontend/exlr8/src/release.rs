@@ -50,7 +50,7 @@ pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
     open_with(dir, name, tessera_frontend_settings::current_reads())
 }
 
-fn pick_manifest(
+pub(crate) fn pick_manifest(
     name: Option<&str>,
     all: &[String],
     strict: bool,

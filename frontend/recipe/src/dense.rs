@@ -34,6 +34,32 @@ pub(crate) fn is_layer_shard(name: &str) -> bool {
     split_dense_file(name).is_some_and(|(_, file)| file.starts_with("exlr8-dense-"))
 }
 
+/// Whether `name` is a vocabulary shard under `dense/`.
+pub(crate) fn is_vocab_shard(name: &str) -> bool {
+    split_dense_file(name).is_some_and(|(_, file)| file == "exlr8-vocab.safetensors")
+}
+
+/// Dense shard paths selected by `overrides`, plus companion vocab variants.
+pub(crate) fn selected_for_repo<'a>(
+    names: &'a [String],
+    overrides: &[String],
+    manifest: Option<&str>,
+) -> HashSet<&'a str> {
+    let mut keep = selected_files(names, overrides);
+    let comp = manifest.is_none()
+        && !names.iter().any(|n| n.starts_with(crate::hub::MANIFESTS))
+        && names.iter().any(|n| crate::hub::drafter(n));
+    if comp {
+        keep.extend(
+            names
+                .iter()
+                .filter(|n| is_vocab_shard(n))
+                .map(String::as_str),
+        );
+    }
+    keep
+}
+
 fn validate_dirs(
     names: &[String],
     overrides: &[String],

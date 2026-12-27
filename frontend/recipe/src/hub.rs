@@ -374,9 +374,10 @@ pub(crate) fn drafter(name: &str) -> bool {
 
 /// Whether `names` is an exlr8 release.
 pub(crate) fn is_exlr8(names: &[String]) -> bool {
+    let shard = |n: &str| dense::is_layer_shard(n) || dense::is_vocab_shard(n);
     names
         .iter()
-        .any(|n| n == EXLR8 || n.starts_with(MANIFESTS) || dense::is_layer_shard(n))
+        .any(|n| n == EXLR8 || n.starts_with(MANIFESTS) || shard(n))
 }
 
 /// Files to fetch, leaving out the drafter unless `draft`.
@@ -824,7 +825,7 @@ pub(crate) fn exlr8_files<'a>(
     read: &Manifest,
 ) -> Vec<&'a str> {
     let picked = manifest.map(|m| format!("exlr8-manifest-{m}.safetensors"));
-    let keep_dense = dense::selected_files(names, read.dense_overrides());
+    let keep_dense = dense::selected_for_repo(names, read.dense_overrides(), manifest);
     let keep_ple = dense::selected_ple(names, read.ple_overrides());
     let mut out = Vec::new();
     for name in names {

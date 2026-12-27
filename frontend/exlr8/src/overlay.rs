@@ -836,15 +836,34 @@ fn sha256_file_cached(path: &Path) -> Result<String, Error> {
     Ok(hex)
 }
 
-/// Relative name and path of the vocabulary shard.
-pub fn vocab_file(dir: &Path) -> Option<(&'static str, PathBuf)> {
+/// Relative name and path of the active vocabulary shard.
+pub fn vocab_file(dir: &Path, manifest: Option<&str>) -> Result<Option<(String, PathBuf)>, Error> {
+    let all = list_manifests(dir);
+    let overrides = match crate::release::pick_manifest(manifest, &all, crate::is_release(dir))? {
+        Some(picked) => {
+            let opened = open_dir(dir, &picked, tessera_engine::Reads::Cached)?;
+            let (source, m, _) = decode_opened(opened)?;
+            let (ov, _) = super::shard::parse_dense_field(&m["dense"])
+                .map_err(|e| Error::DType(format!("{source}: {e}")))?;
+            super::shard::check_local_dense_overrides(dir, &ov, &source)?;
+            ov
+        }
+        None => Vec::new(),
+    };
+    for opt in overrides.iter().rev() {
+        let rel = format!("dense/{opt}/exlr8-vocab.safetensors");
+        let path = dir.join(&rel);
+        if path.is_file() {
+            return Ok(Some((rel, path)));
+        }
+    }
     for rel in ["dense/exlr8-vocab.safetensors", "exlr8-vocab.safetensors"] {
         let path = dir.join(rel);
         if path.is_file() {
-            return Some((rel, path));
+            return Ok(Some((rel.to_string(), path)));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Hub folder for snapshots that hold only tensor headers.
@@ -855,11 +874,16 @@ pub fn is_headers(dir: &Path) -> bool {
     dir.components().any(|c| c.as_os_str() == HEADERS_DIR)
 }
 
-/// Verifies `path` exists and matches lowercase hex `expected` SHA-256.
-pub fn verify_sha256(path: &Path, expected: &str, sidecar: Option<&Path>) -> Result<(), Error> {
+/// Matches `path` SHA-256 against `expected`, fast-failing on `sidecar`.
+pub fn match_sha256<'a>(
+    path: &Path,
+    expected: &[&'a str],
+    sidecar: Option<&Path>,
+) -> Result<&'a str, Error> {
     if !path.is_file() {
         return Err(Error::Format(format!("{}: file not found", path.display())));
     }
+    let mut want = None;
     if let Some(sc) = sidecar
         && sc.is_file()
         && let Ok(text) = std::fs::read_to_string(sc)
@@ -868,20 +892,37 @@ pub fn verify_sha256(path: &Path, expected: &str, sidecar: Option<&Path>) -> Res
         && tok.bytes().all(|b| b.is_ascii_hexdigit())
     {
         let recorded = tok.to_ascii_lowercase();
-        if recorded != expected {
+        let Some(&hit) = expected.iter().find(|&&h| h == recorded) else {
             return Err(Error::Format(format!(
-                "{} (recorded in {}): sha256 {recorded} does not match expected {expected}",
+                "{} (recorded in {}): sha256 {recorded} does not match expected {}",
                 path.display(),
-                sc.display()
+                sc.display(),
+                expected.join(" or ")
             )));
-        }
+        };
+        want = Some(hit);
     }
     let got = sha256_file_cached(path)?;
-    if got != expected {
+    if let Some(hit) = want {
+        if got == hit {
+            return Ok(hit);
+        }
         return Err(Error::Format(format!(
-            "{}: sha256 {got} does not match expected {expected}",
+            "{}: sha256 {got} does not match expected {hit}",
             path.display()
         )));
     }
-    Ok(())
+    if let Some(&hit) = expected.iter().find(|&&h| h == got) {
+        return Ok(hit);
+    }
+    Err(Error::Format(format!(
+        "{}: sha256 {got} does not match expected {}",
+        path.display(),
+        expected.join(" or ")
+    )))
+}
+
+/// Verifies `path` exists and matches lowercase hex `expected` SHA-256.
+pub fn verify_sha256(path: &Path, expected: &str, sidecar: Option<&Path>) -> Result<(), Error> {
+    match_sha256(path, &[expected], sidecar).map(|_| ())
 }

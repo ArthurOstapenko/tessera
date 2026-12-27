@@ -162,12 +162,19 @@ impl MarkovConfig {
     }
 }
 
-/// Target vocabulary file override paired with a drafter.
+/// One target-to-override vocabulary shard mapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TargetVocab {
+pub struct TargetVocabVariant {
     pub file: String,
     pub sha256: String,
     pub base_sha256: String,
+}
+
+/// Target vocabulary file override paired with a drafter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetVocab {
+    pub primary: TargetVocabVariant,
+    pub variants: Vec<TargetVocabVariant>,
 }
 
 fn valid_hex_sha256(s: &str) -> Option<String> {
@@ -181,7 +188,62 @@ fn safe_rel_path(p: &str) -> bool {
         && !p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
 }
 
+fn read_vocab_entry(
+    k: &mut Keys,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    scope: &str,
+) -> Option<TargetVocabVariant> {
+    let get = |name: &str| obj.get(name).and_then(serde_json::Value::as_str);
+    let Some(file) = get("file").filter(|p| safe_rel_path(p)) else {
+        k.misfit(
+            &format!("{scope}.file"),
+            format!("{scope}.file must be a safe relative path"),
+        );
+        return None;
+    };
+    let Some(sha256) = get("sha256").and_then(valid_hex_sha256) else {
+        k.misfit(
+            &format!("{scope}.sha256"),
+            format!("{scope}.sha256 must be 64 hex digits"),
+        );
+        return None;
+    };
+    let Some(base_sha256) = get("base_sha256").and_then(valid_hex_sha256) else {
+        k.misfit(
+            &format!("{scope}.base_sha256"),
+            format!("{scope}.base_sha256 must be 64 hex digits"),
+        );
+        return None;
+    };
+    Some(TargetVocabVariant {
+        file: file.to_string(),
+        sha256,
+        base_sha256,
+    })
+}
+
 impl TargetVocab {
+    /// Matching entry for `base_sha256` across primary and variants.
+    pub fn match_base(&self, base_sha256: &str) -> Option<&TargetVocabVariant> {
+        std::iter::once(&self.primary)
+            .chain(self.variants.iter())
+            .find(|v| v.base_sha256 == base_sha256)
+    }
+
+    /// Matching entry for relative path `rel` across primary and variants.
+    pub fn match_file(&self, rel: &str) -> Option<&TargetVocabVariant> {
+        std::iter::once(&self.primary)
+            .chain(self.variants.iter())
+            .find(|v| v.file == rel)
+    }
+
+    /// Every accepted base vocabulary SHA-256 across primary and variants.
+    pub fn base_hashes(&self) -> Vec<&str> {
+        std::iter::once(self.primary.base_sha256.as_str())
+            .chain(self.variants.iter().map(|v| v.base_sha256.as_str()))
+            .collect()
+    }
+
     fn read(k: &mut Keys) -> Option<Self> {
         let raw: serde_json::Value =
             k.prefer(&["target_vocab", "dflash_config.target_vocab"], None)?;
@@ -189,33 +251,39 @@ impl TargetVocab {
             k.misfit("target_vocab", "target_vocab must be a JSON object");
             return None;
         };
-        let get = |name: &str| obj.get(name).and_then(serde_json::Value::as_str);
-        let Some(file) = get("file").filter(|p| safe_rel_path(p)) else {
-            k.misfit(
-                "target_vocab.file",
-                "target_vocab.file must be a safe relative path",
-            );
-            return None;
-        };
-        let Some(sha256) = get("sha256").and_then(valid_hex_sha256) else {
-            k.misfit(
-                "target_vocab.sha256",
-                "target_vocab.sha256 must be 64 hex digits",
-            );
-            return None;
-        };
-        let Some(base_sha256) = get("base_sha256").and_then(valid_hex_sha256) else {
-            k.misfit(
-                "target_vocab.base_sha256",
-                "target_vocab.base_sha256 must be 64 hex digits",
-            );
-            return None;
-        };
-        Some(Self {
-            file: file.to_string(),
-            sha256,
-            base_sha256,
-        })
+        let primary = read_vocab_entry(k, obj, "target_vocab")?;
+        let mut variants = Vec::new();
+        if let Some(raw_variants) = obj.get("variants").filter(|v| !v.is_null()) {
+            let Some(arr) = raw_variants.as_array() else {
+                k.misfit(
+                    "target_vocab.variants",
+                    "target_vocab.variants must be a JSON array",
+                );
+                return None;
+            };
+            for (i, item) in arr.iter().enumerate() {
+                let scope = format!("target_vocab.variants[{i}]");
+                let Some(vobj) = item.as_object() else {
+                    k.misfit(&scope, format!("{scope} must be a JSON object"));
+                    return None;
+                };
+                if vobj.contains_key("variants") {
+                    k.misfit(&scope, "nested target_vocab.variants is unsupported");
+                    return None;
+                }
+                let entry = read_vocab_entry(k, vobj, &scope)?;
+                let dup = entry.base_sha256 == primary.base_sha256
+                    || variants
+                        .iter()
+                        .any(|v: &TargetVocabVariant| v.base_sha256 == entry.base_sha256);
+                if dup {
+                    k.misfit(&scope, "duplicate target_vocab base_sha256");
+                    return None;
+                }
+                variants.push(entry);
+            }
+        }
+        Some(Self { primary, variants })
     }
 }
 
