@@ -1,5 +1,7 @@
 //! Native Metal vector-decay KDA recurrence kernel.
 
+mod wy;
+
 use crate::{io_match, plain_bf16};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
@@ -19,6 +21,9 @@ const GUESS: f64 = 1.0e-13;
 tessera_lower::knob_table! {
     kernel "kda_metal";
     v_split, knob 1..=8, dynamic;
+    wy = 1, knob 0..=1;
+    wy_min_rows = 256, knob 2..=65536;
+    wy_vtile = 16, knob 16..=32;
 }
 
 fn default_v_split(d: &sites::Delta) -> usize {
@@ -139,7 +144,7 @@ fn kda_launches(k: &MetalKdaRows, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_rows(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
     if !site.vector_decay || site.householder != 1 {
         return None;
@@ -183,6 +188,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         j_tiles,
     };
     Some(vec![Draft::new(kernel, reads, site.out())])
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    wy::propose_wy(tree, at).or_else(|| propose_rows(tree, at))
 }
 
 tessera_lower::rule!("kda_metal", propose, lacks = LACKS);

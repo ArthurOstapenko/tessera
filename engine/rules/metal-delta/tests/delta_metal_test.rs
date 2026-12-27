@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{hh_graph, hh_inputs};
+use common::{hh_graph, hh_inputs, kda_graph};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_delta as _;
@@ -10,7 +10,7 @@ use tessera_rule_cases::testing::metal::{advance, apple, metal};
 use tessera_rule_cases::testing::{diff_cos, has_step as has, m4_pro, retyped, to_f32, tuned};
 
 use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role, Shape};
+use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::{COMMIT, Device, PEEK, Pins, Source, lower};
@@ -301,51 +301,10 @@ fn conv_sconv_modes() {
     }
 }
 
-fn step_model(seqs: u64, [h, kh, dk, dv]: [u64; 4], max_rows: u64) -> Model {
-    Model::new(vec![
-        Dim::bounded(Rows, max_rows),
-        Dim::fixed(Seqs, seqs),
-        Dim::fixed(Heads, h),
-        Dim::fixed(KvHeads, kh),
-        Dim::fixed(HeadDim, dk),
-        Dim::fixed(Hidden, dv),
-    ])
-}
-
-fn kda_graph(seqs: u64, dims: [u64; 4]) -> Graph {
-    let m = step_model(seqs, dims, 64);
-    let p = |role, dims: Shape, dtype| Port {
-        role,
-        ty: TensorType::new(dims, dtype),
-    };
-    let tok = |dims: Shape| p(Role::Tokens, dims, DType::F32);
-    let x = m.entry(
-        EntryKind::Step,
-        [
-            tok([Rows, KvHeads, HeadDim].into()),
-            tok([Rows, KvHeads, HeadDim].into()),
-            tok([Rows, Heads, Hidden].into()),
-            tok([Rows, Heads, HeadDim].into()),
-            tok([Rows, Heads].into()),
-            p(Role::Slots, [Rows].into(), DType::U32),
-            p(Role::Positions, [Rows].into(), DType::U32),
-        ],
-    );
-    let kept = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
-    let out = m.delta_rows(
-        (dims[2] as f32).recip(),
-        &kept,
-        [&x[0], &x[1], &x[2]],
-        [&x[3], &x[4]],
-        [&x[5], &x[6]],
-    );
-    m.finish([(Role::Logits, &out)])
-}
-
 #[test]
 fn kda_metal_matches() {
     let dev = Device::guess(&host()).on(apple("applegpu_g17d", "M5", 80, 1228e9));
-    let g_lg = kda_graph(8, [64, 64, 128, 128]);
+    let g_lg = kda_graph(8, [64, 64, 128, 128], 64);
     for r in [1u64, 2048] {
         let p = lower(&g_lg, 0, &[(Seqs, 8), (Rows, r)], &dev).unwrap();
         assert!(has(&p, "kda_metal_rows"));
@@ -362,7 +321,7 @@ fn kda_metal_matches() {
         (128, 128, Some(BF16_FORM), "", 5e-2),
     ];
     for &(dk, dv, act_pin, knob, tol) in cases {
-        let g = kda_graph(4, [4, 4, dk, dv]);
+        let g = kda_graph(4, [4, 4, dk, dv], 64);
         let (mut store, mut runner) = (Store::default(), None);
         let extra = [
             (
