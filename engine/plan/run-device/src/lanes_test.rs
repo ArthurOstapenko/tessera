@@ -134,6 +134,40 @@ fn commit_shared() {
     let g = check(g_vs, g_ops, Val(5));
     assert!(g[0].also == [g[0].reads[2], g[0].reads[1]]);
     assert!(g[1].also == [g[1].reads[2], g[1].reads[1]]);
+    let make = |n: usize| {
+        let mut vs = vec![val(64, Home::Input(0))];
+        let mut ops = Vec::new();
+        for i in 0..n {
+            let (k, o) = (Val(vs.len() as u32), Val(vs.len() as u32 + 1));
+            vs.extend([kept(i as u32, 64), val(64, Home::Temp)]);
+            ops.push(dc(vec![Val(0), k], o));
+        }
+        let sel = Selected {
+            values: vs,
+            ops,
+            inputs: vec![Val(0)],
+            outputs: vec![(Val((2 * n) as u32), vec![64])],
+            ..Selected::default()
+        };
+        let order: Vec<usize> = (0..n).collect();
+        let p = assign(&sel, &order);
+        assert_eq!(
+            tessera_steps::assign::scratch_bytes(&sel, &order),
+            p.scratch()
+        );
+        p
+    };
+    let (p4, p8) = (make(4), make(8));
+    assert_eq!(p8.scratch(), p4.scratch());
+    let c8 = &p8.steps[p8.commit()];
+    for i in 0..4 {
+        assert_eq!(c8[i].write.offset, c8[i + 4].write.offset);
+        assert!(c8[i].write.offset != p8.outputs[0].slot.offset);
+        for j in (i + 1)..4 {
+            assert_ne!(c8[i].write.offset, c8[j].write.offset);
+        }
+    }
+    assert!(LaneSync::plan(c8, false).waits.iter().all(Vec::is_empty));
 }
 #[test]
 fn lending_edges() {

@@ -38,8 +38,8 @@ struct Buffers<'a> {
     wave_freed: Vec<Slot>,
     /// Skip step construction and compute only peak scratch bytes.
     scratch_only: bool,
-    /// `(zone, write_bytes, spare_bytes)` for commits in `scratch_only` mode.
-    commit_sizes: Vec<(u32, usize, Option<usize>)>,
+    /// `(zone, name, write_bytes, spare_bytes)` for commits in `scratch_only` mode.
+    commit_sizes: Vec<(u32, &'static str, usize, Option<usize>)>,
     /// Largest single arena in bytes, if the backend caps it.
     max_buffer: Option<usize>,
     copy: CopyKernel,
@@ -503,32 +503,55 @@ impl Buffers<'_> {
     /// Gives each peeking step a spare, commit and promotion.
     fn commits(&mut self) {
         if self.scratch_only {
-            for &(zone, wb, spare) in &self.commit_sizes {
+            let (mut lane_by, mut lane_max) =
+                (BTreeMap::new(), BTreeMap::<(u32, u8), usize>::new());
+            let mut spares = Vec::new();
+            for &(zone, name, wb, spare) in &self.commit_sizes {
+                let lane = commit_lane(&mut lane_by, name);
+                let max = lane_max.entry((zone, lane)).or_insert(0);
+                *max = (*max).max(wb);
+                if let Some(sb) = spare {
+                    spares.push((zone, sb));
+                }
+            }
+            for ((zone, _), wb) in lane_max {
                 let arena = self.scratch.get_mut(&zone).expect("written in scratch");
                 arena.alloc(wb);
-                if let Some(sb) = spare {
-                    arena.fresh(sb);
-                }
+            }
+            for (zone, sb) in spares {
+                let arena = self.scratch.get_mut(&zone).expect("written in scratch");
+                arena.fresh(sb);
             }
             return;
         }
-        let (mut promotes, mut lane_by) = (Vec::new(), BTreeMap::<&'static str, usize>::new());
+        let (mut lane_by, mut lane_max) = (BTreeMap::new(), BTreeMap::<(u32, u8), usize>::new());
+        let mut items = Vec::new();
         for at in 0..self.plan.steps.len() {
             let Some(kernel) = self.plan.steps[at].kernel.commit() else {
                 continue;
             };
+            let zone = self.plan.zone(self.plan.steps[at].write.buffer);
+            let lane = commit_lane(&mut lane_by, kernel.name());
+            let max = lane_max.entry((zone, lane)).or_insert(0);
+            *max = (*max).max(self.plan.steps[at].write.bytes());
+            items.push((at, kernel, zone, lane));
+        }
+        let mut lane_off = BTreeMap::new();
+        for ((zone, lane), wb) in lane_max {
+            let arena = self.scratch.get_mut(&zone).expect("written in scratch");
+            lane_off.insert((zone, lane), arena.alloc(wb));
+        }
+        let mut promotes = Vec::new();
+        for (at, kernel, zone, lane) in items {
             let mut step = self.plan.steps[at].clone();
             let state = *step.reads.last().expect("a kept state");
-            let zone = self.plan.zone(step.write.buffer);
-            let arena = self.scratch.get_mut(&zone).expect("written in scratch");
-            step.write.offset = arena.alloc(step.write.bytes());
+            step.write.offset = lane_off[&(zone, lane)];
             step.kernel = kernel;
-            let next = lane_by.len();
-            let count = lane_by.entry(step.kernel.name()).or_insert(next);
-            (step.lane, *count) = ((*count % 4) as u8, *count + 1);
+            step.lane = lane;
             let head = if self.plan.steps[at].kernel.no_spare() {
                 state
             } else {
+                let arena = self.scratch.get_mut(&zone).expect("written in scratch");
                 let mut spare = state;
                 (spare.buffer, spare.offset) = (arena.buffer, arena.fresh(state.bytes()));
                 let kept = self.plan.kept.iter().position(|(_, s)| *s == state);
@@ -710,11 +733,12 @@ impl Buffers<'_> {
         };
         let mut also: Vec<Slot> = op.also.iter().map(|&v| self.write_slot(v)).collect();
         if self.scratch_only {
-            if op.kernel.commit().is_some() {
+            if let Some(commit) = op.kernel.commit() {
                 let zone = self.plan.zone(write.buffer);
                 let sp =
                     (!op.kernel.no_spare()).then(|| reads.last().expect("a kept state").bytes());
-                self.commit_sizes.push((zone, write.bytes(), sp));
+                self.commit_sizes
+                    .push((zone, commit.name(), write.bytes(), sp));
             }
         } else {
             if op.counters > 0 {
@@ -760,6 +784,15 @@ impl Buffers<'_> {
             }
         }
     }
+}
+
+/// Round-robin commit lane for `name` across four lanes.
+fn commit_lane(lane_by: &mut BTreeMap<&'static str, usize>, name: &'static str) -> u8 {
+    let next = lane_by.len();
+    let count = lane_by.entry(name).or_insert(next);
+    let lane = (*count % 4) as u8;
+    *count += 1;
+    lane
 }
 
 /// The lane the MoE router runs on beside compute.

@@ -146,6 +146,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             + base.stage
             + self.mx4_kn.bytes()
             + self.stash.alloc_bytes()
+            + self.snap_vram()
             + self.tap_stage.alloc_bytes().saturating_sub(old);
         if self
             .base

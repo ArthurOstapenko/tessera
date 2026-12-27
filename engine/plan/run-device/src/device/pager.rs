@@ -139,7 +139,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Drains the stream, invalidating pager moves and loans on error.
-    pub(super) fn drain_ctx(&mut self) -> Result<(), Error> {
+    pub(crate) fn drain_ctx(&mut self) -> Result<(), Error> {
         if let Err(e) = self.finish_ctx() {
             self.invalidate_pager();
             return Err(e);

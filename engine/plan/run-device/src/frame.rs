@@ -113,7 +113,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             + base.beside
             + base.stage
             + self.mx4_kn.bytes()
-            + self.tap_stage.alloc_bytes();
+            + self.tap_stage.alloc_bytes()
+            + self.snap_vram();
         let cur = self.stash.alloc_bytes();
         let target = if total == 0 {
             if cur > 0 && self.base.try_reserve(used.saturating_add(cur)).is_err() {
@@ -202,6 +203,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .bytes()
             .saturating_add(self.tap_stage.alloc_bytes())
             .saturating_add(self.stash.alloc_bytes())
+            .saturating_add(self.snap_vram())
     }
 
     pub(crate) fn sync_ledger(&self) {

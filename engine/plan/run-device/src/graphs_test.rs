@@ -384,6 +384,32 @@ fn discrete_state_snaps() {
     r.clear_state_snaps(0, &[]);
     assert!(ctx.state().frees == f0 && r.restore_state(0, 0, 0).unwrap());
     assert!(!r.restore_state(0, 0, 4).unwrap());
+    // Tight budget spills snapshots to host and demotes on replan.
+    let mut b = device::<TinyDevice>(stateful_plan(64), &settings(None)).unwrap();
+    let base = b.base().planned();
+    b.held_mut().upload_at(slot, 0, &v1).unwrap();
+    b.base_mut().budget = Some(base + 256 + 128);
+    let a0 = ctx.state().allocs;
+    assert!(b.copy_state(0, 0, true).unwrap() && ctx.state().allocs == a0 + 1);
+    b.held_mut().upload_at(slot, 0, &v2).unwrap();
+    assert!(b.copy_state(0, 1, true).unwrap() && ctx.state().allocs == a0 + 1);
+    assert!(b.copy_state(0, 4, true).unwrap());
+    b.clear_state_snaps(0, &[]);
+    assert!(!b.has_state_snap(0, 0, 4) && b.has_state_snap(0, 0, 1));
+    let mut big = stateful_plan(64);
+    big.buffers[0] = 512;
+    let f1 = ctx.state().frees;
+    b.base_mut().budget = Some(base + 256);
+    b.replan(&big).unwrap();
+    assert!(ctx.state().frees > f1 && b.restore_state(0, 0, 0).unwrap());
+    assert_eq!(held(&*b, slot, 0), v1);
+    assert!(b.restore_state(0, 0, 1).unwrap() && held(&*b, slot, 0) == v2);
+    // Alloc OOM falls back to host RAM without erroring.
+    b.base_mut().budget = None;
+    ctx.state().fail_alloc = true;
+    assert!(b.copy_state(0, 2, true).unwrap());
+    ctx.state().fail_alloc = false;
+    assert!(b.restore_state(0, 0, 2).unwrap() && held(&*b, slot, 0) == v2);
 }
 #[test]
 fn ranked_dev_state_snaps() {

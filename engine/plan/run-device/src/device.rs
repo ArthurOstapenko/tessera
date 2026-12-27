@@ -75,7 +75,7 @@ pub(crate) struct Runner<D: Device> {
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
-    graphs: Lru<GraphKey, GraphSet<D::Graph>>,
+    pub(crate) graphs: Lru<GraphKey, GraphSet<D::Graph>>,
     /// Drained graphs waiting on stream sync before drop.
     evicted: Vec<D::Graph>,
     /// Replaced buffers waiting on graph eviction and sync.
@@ -122,7 +122,7 @@ pub(crate) struct Runner<D: Device> {
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
     /// Per-slot device and host-landmark snapshots of recurrent kept state.
-    snaps: crate::kv::StateSnaps<D>,
+    pub(crate) snaps: crate::kv::StateSnaps<D>,
     /// Reusable device stash for suspended prefill slice spans.
     pub(crate) stash: crate::frame::FrameStash<D>,
     /// Reusable per-slot device buffers for skipped target taps.
@@ -901,12 +901,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.kv.copy(&self.base.held, &self.base.plan, kind, p)
     }
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        self.check_ready()?;
-        if !save {
-            return self.restore_state(slot, slot, snap);
-        }
-        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
-        crate::kv::save_dev_state(self.ctx, &self.base.plan, slot, snap, &mut self.snaps, ptr)
+        self.copy_state_dev(slot, snap, save)
     }
     fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.check_ready()?;

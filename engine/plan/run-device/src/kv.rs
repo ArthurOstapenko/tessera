@@ -1,12 +1,14 @@
 //! Device buffers for held state, and pinned KV page copies.
 
+use crate::device::{Runner, device_buf};
 use crate::paged::bound;
 use std::sync::Arc;
 use tessera_gpukit::device::{Device, DeviceBuffer, QueueFence};
+use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_lower::form::Load;
-use tessera_run::Error;
 use tessera_run::held::{Held, Holds};
+use tessera_run::{Error, Run};
 
 /// Allocates and zeroes a device buffer for `holds`.
 pub(crate) fn alloc_buf<D: Device>(
@@ -282,15 +284,30 @@ impl<D: Device> StateSnaps<D> {
     /// Snapshot `snap` of slot `src`, if it holds `total` bytes.
     fn held(&self, src: u32, snap: u32, total: usize) -> Option<SnapHeld<'_, D>> {
         let s_idx = snap as usize;
-        if s_idx < tessera_run::run::STATE_SNAPS {
-            let buf = self
+        if s_idx < tessera_run::run::STATE_SNAPS
+            && let Some(buf) = self
                 .device
                 .get(src as usize)
-                .and_then(|v| v[s_idx].as_ref());
-            return buf.filter(|b| b.size() == total).map(SnapHeld::Device);
+                .and_then(|v| v[s_idx].as_ref())
+                .filter(|b| b.size() == total)
+        {
+            return Some(SnapHeld::Device(buf));
         }
         let entry = self.host.get(&(src, snap));
         entry.filter(|b| b.len() == total).map(SnapHeld::Host)
+    }
+
+    pub(crate) fn device_bytes(&self) -> u64 {
+        self.device
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|b| b.size() as u64)
+            .sum()
+    }
+
+    pub(crate) fn vram_bytes(&self, unified: bool) -> u64 {
+        if unified { 0 } else { self.device_bytes() }
     }
 
     pub(crate) fn has_device_bufs(&self) -> bool {
@@ -362,6 +379,55 @@ fn retire_dev_bufs<D: Device>(ctx: &D, bufs: Vec<DeviceBuffer<D>>) {
     }
 }
 
+fn save_host_snap<D: Device>(
+    ctx: &D,
+    slices: &[(tessera_lower::Slot, usize, usize)],
+    total: usize,
+    (slot, snap): (u32, u32),
+    snaps: &mut StateSnaps<D>,
+    buf_of: impl Fn(tessera_lower::Slot) -> u64,
+) -> Result<bool, Error> {
+    let reuse = matches!(
+        snaps.host.get(&(slot, snap)),
+        Some(HostSnap::Bytes(b)) if b.len() == total
+    );
+    if reuse {
+        let Some(HostSnap::Bytes(bytes)) = snaps.host.get_mut(&(slot, snap)) else {
+            unreachable!("host bytes snap checked");
+        };
+        match snaps.stage.as_ref().filter(|b| b.size() >= total) {
+            Some(stage) => {
+                copy_dev_snap(ctx, slices, stage.device_ptr(), true, buf_of)?;
+                stage.read_bytes(bytes)?;
+            }
+            None => host_snap_io(slices, bytes.len(), buf_of, |live, r| {
+                ctx.download(live, &mut bytes[r])
+            })?,
+        }
+        return Ok(true);
+    }
+    let bytes = match snaps.stage.as_ref().filter(|b| b.size() >= total) {
+        Some(stage) => {
+            copy_dev_snap(ctx, slices, stage.device_ptr(), true, buf_of)?;
+            // A nonzero fill faults the pages in before the copy.
+            let mut bytes = vec![1u8; total];
+            stage.read_bytes(&mut bytes)?;
+            bytes
+        }
+        None => {
+            let mut bytes = vec![0u8; total];
+            host_snap_io(slices, total, buf_of, |live, r| {
+                ctx.download(live, &mut bytes[r])
+            })?;
+            bytes
+        }
+    };
+    if let Some(HostSnap::Unified(old)) = snaps.host.insert((slot, snap), HostSnap::Bytes(bytes)) {
+        retire_dev_bufs(ctx, vec![old]);
+    }
+    Ok(true)
+}
+
 pub(crate) fn save_dev_state<D: Device>(
     ctx: &D,
     plan: &tessera_lower::Plan,
@@ -369,6 +435,7 @@ pub(crate) fn save_dev_state<D: Device>(
     snap: u32,
     snaps: &mut StateSnaps<D>,
     buf_of: impl Fn(tessera_lower::Slot) -> u64,
+    allow_dev: impl FnOnce(usize) -> bool,
 ) -> Result<bool, Error> {
     if snap == u32::MAX {
         return Ok(false);
@@ -401,47 +468,7 @@ pub(crate) fn save_dev_state<D: Device>(
             copy_dev_snap(ctx, &slices, buf.device_ptr(), true, buf_of)?;
             return Ok(true);
         }
-        let reuse = matches!(
-            snaps.host.get(&(slot, snap)),
-            Some(HostSnap::Bytes(b)) if b.len() == total
-        );
-        if reuse {
-            let Some(HostSnap::Bytes(bytes)) = snaps.host.get_mut(&(slot, snap)) else {
-                unreachable!("host bytes snap checked");
-            };
-            match snaps.stage.as_ref().filter(|b| b.size() >= total) {
-                Some(stage) => {
-                    copy_dev_snap(ctx, &slices, stage.device_ptr(), true, buf_of)?;
-                    stage.read_bytes(bytes)?;
-                }
-                None => host_snap_io(&slices, bytes.len(), buf_of, |live, r| {
-                    ctx.download(live, &mut bytes[r])
-                })?,
-            }
-            return Ok(true);
-        }
-        let bytes = match snaps.stage.as_ref().filter(|b| b.size() >= total) {
-            Some(stage) => {
-                copy_dev_snap(ctx, &slices, stage.device_ptr(), true, buf_of)?;
-                // A nonzero fill faults the pages in before the copy.
-                let mut bytes = vec![1u8; total];
-                stage.read_bytes(&mut bytes)?;
-                bytes
-            }
-            None => {
-                let mut bytes = vec![0u8; total];
-                host_snap_io(&slices, total, buf_of, |live, r| {
-                    ctx.download(live, &mut bytes[r])
-                })?;
-                bytes
-            }
-        };
-        if let Some(HostSnap::Unified(old)) =
-            snaps.host.insert((slot, snap), HostSnap::Bytes(bytes))
-        {
-            retire_dev_bufs(ctx, vec![old]);
-        }
-        return Ok(true);
+        return save_host_snap(ctx, &slices, total, (slot, snap), snaps, buf_of);
     }
     let idx = slot as usize;
     if snaps.device.len() <= idx {
@@ -456,7 +483,25 @@ pub(crate) fn save_dev_state<D: Device>(
         if let Some(old) = snaps.device[idx][s_idx].take() {
             retire_dev_bufs(ctx, vec![old]);
         }
-        snaps.device[idx][s_idx] = Some(DeviceBuffer::alloc(ctx, total)?);
+        if !ctx.unified() {
+            if !allow_dev(total) {
+                return save_host_snap(ctx, &slices, total, (slot, snap), snaps, buf_of);
+            }
+            match DeviceBuffer::alloc(ctx, total) {
+                Ok(buf) => {
+                    snaps.host.remove(&(slot, snap));
+                    snaps.device[idx][s_idx] = Some(buf);
+                }
+                Err(e) if crate::tap_stage::is_alloc_oom(&e) => {
+                    return save_host_snap(ctx, &slices, total, (slot, snap), snaps, buf_of);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            snaps.device[idx][s_idx] = Some(DeviceBuffer::alloc(ctx, total)?);
+        }
+    } else {
+        snaps.host.remove(&(slot, snap));
     }
     let base = snaps.device[idx][s_idx]
         .as_ref()
@@ -512,7 +557,7 @@ pub(crate) fn clear_dev_snaps<D: Device>(
 ) {
     let mut drop_dev = Vec::new();
     snaps.host.retain(|&(s, id), v| {
-        if s != slot || keep.contains(&id) {
+        if s != slot || (id as usize) < tessera_run::run::STATE_SNAPS || keep.contains(&id) {
             return true;
         }
         if let HostSnap::Unified(buf) = std::mem::replace(v, HostSnap::Bytes(Vec::new())) {
@@ -590,4 +635,119 @@ pub(crate) fn upload_dev_state<D: Device>(
         })?,
     }
     Ok(true)
+}
+
+impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
+    /// Discrete VRAM held by `0..STATE_SNAPS` buffers.
+    pub(crate) fn snap_vram(&self) -> u64 {
+        self.snaps.vram_bytes(self.ctx.unified())
+    }
+
+    /// Saves or restores a recurrent snapshot, spilling under VRAM pressure.
+    pub(crate) fn copy_state_dev(
+        &mut self,
+        slot: u32,
+        snap: u32,
+        save: bool,
+    ) -> Result<bool, Error> {
+        Run::check_ready(self)?;
+        if !save {
+            return Run::restore_state(self, slot, slot, snap);
+        }
+        let (ctx, base, extra) = (self.ctx, &self.base, self.extra_bytes());
+        let paged = self.pager.is_some() || self.shelf.is_some();
+        let headroom = base.budget.map_or(0, |b| (b / 16).min(2 << 30));
+        let local = base.live_bytes(extra).saturating_sub(base.host_pool);
+        let allow = |need: usize| {
+            if paged {
+                return false;
+            }
+            let want = (need as u64).saturating_add(headroom);
+            if base.over_budget(local.saturating_add(want)).is_some() {
+                return false;
+            }
+            if ctx.free_memory().is_some_and(|free| free < want) {
+                return false;
+            }
+            base.try_reserve(local.saturating_add(need as u64)).is_ok()
+        };
+        let ptr = |s| device_buf::<D>(base.held.get(s)).device_ptr();
+        let res = save_dev_state(ctx, &base.plan, slot, snap, &mut self.snaps, ptr, allow);
+        self.sync_ledger();
+        res
+    }
+
+    /// Spills discrete device snapshots to host RAM until `need` frees.
+    pub(crate) fn demote_snaps(
+        &mut self,
+        need: u64,
+        mut sum: crate::Grid<'_>,
+    ) -> Result<u64, Error> {
+        if self.ctx.unified() || need == 0 || self.snaps.device_bytes() == 0 {
+            return Ok(0);
+        }
+        crate::pause_grid(&mut sum)?;
+        self.drain_ctx()?;
+        let mut freed = 0u64;
+        // Spill rolling chunks first to keep prompt boundaries hot.
+        'done: for s_idx in 0..tessera_run::run::STATE_SNAPS {
+            for (slot, row) in self.snaps.device.iter_mut().enumerate() {
+                let Some(buf) = row[s_idx].as_ref() else {
+                    continue;
+                };
+                let len = buf.size();
+                let mut bytes = vec![1u8; len];
+                buf.read_bytes(&mut bytes)?;
+                self.snaps
+                    .host
+                    .insert((slot as u32, s_idx as u32), HostSnap::Bytes(bytes));
+                row[s_idx] = None;
+                freed = freed.saturating_add(len as u64);
+                if freed >= need {
+                    break 'done;
+                }
+            }
+        }
+        self.sync_ledger();
+        Ok(freed)
+    }
+
+    /// Spills discrete device snapshots when `used` exceeds `limit`.
+    pub(crate) fn trim_snaps(
+        &mut self,
+        used: u64,
+        limit: Option<u64>,
+        sum: crate::Grid<'_>,
+    ) -> Result<u64, Error> {
+        match limit.filter(|&l| used > l) {
+            Some(l) => self.demote_snaps(used - l, sum),
+            None => Ok(0),
+        }
+    }
+
+    /// Whether caches or discrete snapshots can reclaim on OOM.
+    pub(crate) fn has_reclaimable(&self) -> bool {
+        !self.graphs.is_empty()
+            || !self.plans.is_empty()
+            || self.has_idle_kn()
+            || self.snap_vram() > 0
+    }
+
+    /// Drops idle tap/stash buffers and spills discrete snapshots past `limit`.
+    pub(crate) fn trim_extras(
+        &mut self,
+        used: u64,
+        limit: Option<u64>,
+        mut sum: crate::Grid<'_>,
+    ) -> Result<(), Error> {
+        let Some(l) = limit.filter(|&l| used > l) else {
+            return Ok(());
+        };
+        let before = self.stash.alloc_bytes() + self.tap_stage.alloc_bytes();
+        self.stash.drop_idle();
+        self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut())?;
+        let after = self.stash.alloc_bytes() + self.tap_stage.alloc_bytes();
+        self.trim_snaps(used.saturating_sub(before - after), Some(l), sum)?;
+        Ok(())
+    }
 }

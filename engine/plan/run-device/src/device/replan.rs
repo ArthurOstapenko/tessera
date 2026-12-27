@@ -158,11 +158,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let res = (|| -> Result<(), Error> {
             let mut non_pager = sum_non_pager(self);
-            if (self.tap_stage.alloc_bytes() > 0 || self.stash.alloc_bytes() > 0)
-                && non_pager.saturating_add(pager_cur) > budget
-            {
-                self.tap_stage.drop_idle(self.ctx, None)?;
-                self.stash.drop_idle();
+            let over = non_pager.saturating_add(pager_cur);
+            if over > budget {
+                self.trim_extras(over, Some(budget), None)?;
                 non_pager = sum_non_pager(self);
             }
             let pager_min = self
@@ -423,7 +421,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             (tessera_run::run::stage_bytes(min_plan.as_ref()) as u64).max(self.base.stage)
         };
         let stage = |r: &Self| stage_alloc + r.mx4_kn.bytes();
-        let reserve = |r: &Self| stage(r) + r.tap_stage.alloc_bytes() + r.stash.alloc_bytes();
+        let reserve =
+            |r: &Self| stage(r) + r.tap_stage.alloc_bytes() + r.stash.alloc_bytes() + r.snap_vram();
         let plan_bytes: u64 = min_plan.buffers.iter().map(|&b| b as u64).sum();
         let trigger_bytes: u64 = if self.base.streams {
             plan.buffers.iter().map(|&b| b as u64).sum()
@@ -433,8 +432,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let avail = self.base.avail_budget();
         if avail.is_some_and(|l| trigger_bytes + reserve(self) > l) {
             self.invalidate_mx4_kn(None, &mut sum)?;
-            self.stash.drop_idle();
-            self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut())?;
+            self.trim_extras(trigger_bytes + reserve(self), avail, sum.as_deref_mut())?;
         }
         let fixed = stage(self) + self.tap_stage.alloc_bytes();
 
@@ -511,12 +509,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.invalidate_mx4_kn(None, &mut sum)
                 .map_err(|e| undo(self, e))?;
         }
-        if (self.stash.alloc_bytes() > 0 || self.tap_stage.alloc_bytes() > 0)
-            && avail.is_some_and(|l| pre + pager_bytes + reserve(self) > l)
-        {
-            self.stash.drop_idle();
-            self.tap_stage
-                .drop_idle(self.ctx, sum.as_deref_mut())
+        if avail.is_some_and(|l| pre + pager_bytes + reserve(self) > l) {
+            self.trim_extras(pre + pager_bytes + reserve(self), avail, sum.as_deref_mut())
                 .map_err(|e| undo(self, e))?;
             pre = pre_of(self, expanded);
         }
@@ -611,6 +605,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !pending && plan.id != 0 && plan.id == self.base.plan.id {
             return Ok(());
         }
+        self.trim_snaps(expanded + extra + reserve(self), avail, sum.as_deref_mut())
+            .map_err(|e| undo(self, e))?;
         self.base
             .try_reserve(expanded + extra + reserve(self))
             .map_err(|e| undo(self, e))?;
@@ -670,6 +666,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             Err(e)
                 if self.stash.alloc_bytes() > 0
                     || self.tap_stage.alloc_bytes() > 0
+                    || self.snap_vram() > 0
                     || self.base.held.grows_large_scratch(plan)
                     || (is_alloc_oom(&e)
                         && !(self.graphs.is_empty()
@@ -694,6 +691,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.stash.clear();
                 self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut())?;
                 self.retire(sum.as_deref_mut(), true)?;
+                self.demote_snaps(u64::MAX, sum.as_deref_mut())?;
                 self.invalidate_mx4_kn(None, &mut sum)?;
                 bind_once(self, &mut sum)
             }
@@ -716,9 +714,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if !self.mx4_kn.entries.is_empty() && over(self) {
                 self.invalidate_mx4_kn(None, &mut sum)?;
             }
-            if (self.stash.alloc_bytes() > 0 || self.tap_stage.alloc_bytes() > 0) && over(self) {
+            if (self.stash.alloc_bytes() > 0
+                || self.tap_stage.alloc_bytes() > 0
+                || self.snap_vram() > 0)
+                && over(self)
+            {
                 self.stash.clear();
                 self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut())?;
+                let used = self.base.held.total() + extra + reserve(self);
+                self.trim_snaps(used, Some(limit), sum.as_deref_mut())?;
             }
         }
         if replaced && self.ctx.platform().integrated {
@@ -905,6 +909,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Stages alternate weight arenas, rolling back on alloc failure.
     pub(super) fn stage_weights_impl(&mut self, plan: &Plan) -> Result<(), Error> {
         let fatal = |e| Error::fatal("stage weights", e);
+        if self.snap_vram() > 0 && self.base.reserve_stage(plan, self.extra_bytes()).is_err() {
+            self.demote_snaps(u64::MAX, None)?;
+        }
         self.base.reserve_stage(plan, self.extra_bytes())?;
         if !self.base.held.weights_loaded() {
             self.dirty = true;

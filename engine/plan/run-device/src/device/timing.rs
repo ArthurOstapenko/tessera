@@ -779,15 +779,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.launch_all(steps.clone(), cap, profiled)
             });
             match captured {
-                Err(Capture::Err(e))
-                    if !freed
-                        && (!self.graphs.is_empty()
-                            || !self.plans.is_empty()
-                            || self.has_idle_kn())
-                        && is_alloc_oom(&e) =>
-                {
+                Err(Capture::Err(e)) if !freed && self.has_reclaimable() && is_alloc_oom(&e) => {
                     eprintln!("warning: graph capture out of memory, freeing cached graphs: {e}");
                     self.clear_graphs().map_err(Capture::Err)?;
+                    self.demote_snaps(u64::MAX, sums.as_deref_mut())
+                        .map_err(Capture::Err)?;
                     if let Some(grid) = sums.as_deref_mut() {
                         grid.reclaim_scratch().map_err(Capture::Err)?;
                     }
