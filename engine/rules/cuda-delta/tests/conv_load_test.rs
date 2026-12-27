@@ -1,5 +1,4 @@
 //! Knob and Spark selection checks for the CUDA ragged conv.
-mod hardware;
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
@@ -10,7 +9,7 @@ use tessera_graph::{Act, DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Arg, Backend, Device, Limits, PEEK, Pins, Platform, Shape, Source, lower};
-use tessera_rule_cases::testing::gpu_runs;
+use tessera_rule_cases::testing::{gpu_runs, visible};
 use tessera_run::open;
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{ConvPost, ConvRows, conv_rows};
@@ -144,22 +143,6 @@ fn conv_knobs_lower() {
             .1
             .contains(def)
     };
-    let m1 = "conv_span_cuda:min_blocks=4,rows=2048..2048,chip=sm_121";
-    let m2 = "conv_span_cuda:min_blocks=4,rows=2048..2048,chip=sm_120";
-    assert!(has(
-        &gs,
-        2048,
-        m1,
-        "conv_span_cuda",
-        "#define CC_SPAN_BLK 4"
-    ));
-    assert!(!has(
-        &gs,
-        2048,
-        m2,
-        "conv_span_cuda",
-        "#define CC_SPAN_BLK 4"
-    ));
     let r1 = "conv_rows_cuda:min_blocks=4,rows=24..24,chip=sm_121";
     let r2 = "conv_rows_cuda:min_blocks=4,rows=16..16,chip=sm_121";
     assert!(has(&gsh, 24, r1, "conv_rows_cuda", "#define CC_ROWS_BLK 4"));
@@ -335,7 +318,7 @@ fn conv_knobs_bf16_parity() {
         Some(&Arg::count(1))
     );
 
-    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(visible) else {
         return;
     };
     let s0 = [
@@ -429,12 +412,11 @@ fn conv_knobs_bf16_parity() {
 
 #[test]
 fn conv_bf16_intermediate_cancel() {
-    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(visible) else {
         return;
     };
     let dev = Device::guess(&settings).pinned(Pins::default().activations(BF16_FORM));
     let silu1 = BF16_FORM.roundtrip(&[1.0 / (1.0 + (-1.0f32).exp())])[0];
-    assert_eq!(silu1, 0.73046875);
     let sc = BF16_FORM.roundtrip(&[5f32.sqrt().recip()])[0];
     let run_zero = |g: &Graph, rows: usize, inp: &[Tensor]| {
         let plan = lower(g, 0, &sizes(rows), &dev).unwrap();

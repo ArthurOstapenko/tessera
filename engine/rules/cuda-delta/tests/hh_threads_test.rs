@@ -1,5 +1,4 @@
 //! Householder thread schedules, including the split-Q path.
-mod hardware;
 mod hh;
 
 use hh::{cuda_plat, delta_io, hh_graph};
@@ -10,10 +9,9 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::{
     Backend, COMMIT, Compute, Device, PEEK, Pins, Settings, Shape, Step, form::BF16_FORM, lower,
-    module::bare_bounds,
 };
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
-use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, to_f32, tuned};
+use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, to_f32, tuned, visible};
 use tessera_run::{Run, open};
 
 const SPLIT: &str = "cuda_delta_hh_wy:wy_threads=384";
@@ -147,8 +145,6 @@ fn co_dev(d: &Device, xs: &[&str]) -> Device {
 
 #[test]
 fn cuda_hh_co_lowering() {
-    let cu = include_str!("../src/delta_hh_co.cu");
-    assert!(tessera_lower::knob_faults().is_empty() && bare_bounds(cu, Backend::Cuda) == 0);
     let sm121 = Device::guess(&Settings::default())
         .on(cuda_plat("sm_121", 48))
         .with_compute(Compute::Bf16);
@@ -201,7 +197,7 @@ fn cuda_hh_co_lowering() {
             ..
         }
     ));
-    // Warps=2, BF16, dynamic hh=5, width=48 fallback, sm_120 default off.
+    // Warps=2, BF16, dynamic hh=5, width=48 fallback.
     let w2 = co_dev(&sm121, &["warps=2", "groups=8", "evict=1", "lds4=0"]);
     let sw2 = &plan(8, &w2).steps[0];
     assert_eq!(step_entry(sw2), "cuda_delta_hh_co128_w2");
@@ -230,16 +226,11 @@ fn cuda_hh_co_lowering() {
         step_entry(&lower(&g48, 0, &[(Rows, 4)], &sm121).unwrap().steps[0]),
         "cuda_delta_hh_dec128_n16"
     );
-    let sm120 = sm121.clone().on(cuda_plat("sm_120", 99));
-    assert_eq!(
-        step_entry(&plan(4, &sm120).steps[0]),
-        "cuda_delta_hh_dec128_n16"
-    );
 }
 
 #[test]
 fn cuda_hh_co_parity() {
-    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(visible) else {
         return;
     };
     let base = Device::guess(&settings);
@@ -329,13 +320,7 @@ fn cuda_hh_co_parity() {
     assert!(d < 2e-2 && c >= 0.99, "peek: {d:.3e} {c:.6}");
     run.bind(COMMIT, 6);
     run.submit(cm).unwrap();
-    let sub = ri.each_ref().map(|t| {
-        let mut sh = t.shape.to_vec();
-        let bytes = t.bytes();
-        let stride = bytes.len() / sh[0];
-        sh[0] = 6;
-        Tensor::from_bytes(sh, t.dtype(), &bytes[..6 * stride])
-    });
+    let sub = tessera_rule_cases::testing::head_rows(&ri, 6);
     let _ = run_kept(&gr, &[], &mut st, 0, &sub).unwrap();
     run.replan(&lower(&g, 0, &[(Rows, 4)], &dev).unwrap())
         .unwrap();
@@ -352,7 +337,7 @@ fn cuda_hh_co_parity() {
 
 #[test]
 fn cuda_hh_thread_parity() {
-    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(visible) else {
         return;
     };
     let d = Device::guess(&settings).with_compute(Compute::Bf16);

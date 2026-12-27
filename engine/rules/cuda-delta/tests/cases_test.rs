@@ -1,17 +1,16 @@
 //! The JSON lowering cases in `tests/cases`.
-mod hardware;
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
 use tessera_kernels as _;
 
 use tessera_lower::Backend;
-use tessera_rule_cases::testing::{cases_dir, check_dir, gpu_runs};
+use tessera_rule_cases::testing::{cases_dir, check_dir, gpu_runs, visible};
 
 #[test]
 fn cases_match() {
     // check_dir runs live parity whenever the driver loads.
-    if gpu_runs(Backend::Cuda).is_some_and(|s| !hardware::visible(&s)) {
+    if gpu_runs(Backend::Cuda).is_some_and(|s| !visible(&s)) {
         return;
     }
     check_dir(

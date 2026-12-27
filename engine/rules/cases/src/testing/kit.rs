@@ -24,6 +24,14 @@ pub fn gpu_runs(backend: Backend) -> Option<Settings> {
     runs().into_iter().find(|s| s.gpu() == Some(backend))
 }
 
+/// CUDA device visible to `s`. Panics if required and absent.
+pub fn visible(s: &Settings) -> bool {
+    let visible = !Device::guess(s).platform.arch.is_empty();
+    let required = tessera_gpukit::testing::gpu_required(Backend::Cuda);
+    assert!(visible || !required, "CUDA required but no device visible");
+    visible
+}
+
 /// The first GPU run of any backend, if any.
 pub fn any_gpu() -> Option<Settings> {
     runs().into_iter().find(|s| s.gpu().is_some())

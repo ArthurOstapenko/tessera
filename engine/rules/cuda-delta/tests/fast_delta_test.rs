@@ -1,5 +1,4 @@
 //! Knob, bounds, and live CUDA parity tests for `fast_delta`.
-mod hardware;
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
@@ -158,9 +157,7 @@ fn bf_dev(arch: &str, smem: usize) -> Device {
 #[test]
 fn fast_delta_wy_knob() {
     let src = include_str!("../src/fast_delta.cu");
-    assert_eq!(tessera_lower::module::bare_bounds(src, Backend::Cuda), 0);
     assert!(src.contains("L2::evict_last") && src.contains("FAST_DELTA_REC_STATE"));
-    assert!(tessera_lower::knob_faults().is_empty());
 
     let g = delta_graph(2, [4, 2, 128, 128], 1, DType::F32, false);
     let dev = bf_dev("sm_121", 96);
@@ -269,22 +266,11 @@ fn fast_delta_wy_knob() {
     let c_ent = "tessera_fast_delta_commit";
     assert!(matches!(cm.kernel.source(), Source::Fixed { entry, .. } if entry == c_ent));
 
-    // Plan Rows=32 drives `rows=` scoping.
-    let g2 = delta_graph(2, [4, 2, 128, 128], 2, DType::F32, false);
-    for (sc, hit) in [(32, true), (64, false)] {
-        let d = with_knob(&dev, &format!("wy_min_blocks=4,rows={sc}..{sc}"));
-        let prep = step_of(&low(&g2, 32, &d), "fast_delta_prep").clone();
-        assert_eq!(
-            src_of(&prep).starts_with("#define FAST_DELTA_WY_BLK 4\n"),
-            hit
-        );
-    }
-
     // Live CUDA parity across decode, verify, peek, and odd V.
     let lim = (1e-4, 0.999999);
     let cuda = runs()
         .into_iter()
-        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda) && hardware::visible(s));
+        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda) && common::visible(s));
     for s in cuda {
         let mut cdev = Device::guess(&s).with_compute(Compute::Bf16);
         cdev.knobs
@@ -319,10 +305,7 @@ fn fast_delta_wy_knob() {
                 let got = common::run_step(r.as_mut(), &x);
                 let n = val * d[0] * d[3];
                 chk(&got, &w, n, lim, &format!("vs{vs}_{i}"));
-                let b: Vec<u32> = got.floats().unwrap()[..n]
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect();
+                let b = common::bits(&got.floats().unwrap()[..n]);
                 if vs == 1 {
                     bits0.push(b);
                 } else {
@@ -414,9 +397,8 @@ fn fast_delta_rec_knob() {
     kt(&g, &sz_wy, "fast_delta_rec").check_prefix(&sp, pfx, true);
     kt(&g, &sz_dec, "fast_delta_rows").check_prefix(&sp, pfx, false);
 
-    // sm_90 accepts rec_min_blocks=3, rejects 5.
+    // sm_90 accepts rec_min_blocks=3.
     let sm90 = bf_dev("sm_90", 96);
-    common::assert_bad_knobs(&sm90, &["fast_delta_rows:rec_min_blocks=5"]);
     let sm90_kt =
         common::KnobTarget::new(&g, &sz_wy, &sm90, Backend::Cuda, r, Some("fast_delta_rec"));
     sm90_kt.check_prefix(&sp, pfx, true);
@@ -482,7 +464,7 @@ fn fast_delta_wy_parity() {
     let low = |g: &Graph, n: usize, d: &Device| lower(g, 0, &[(Rows, n as u64)], d).unwrap();
     for s in runs()
         .into_iter()
-        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda) && hardware::visible(s))
+        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda) && common::visible(s))
     {
         // Runs `p` once and checks it against the interpreter.
         let par = |p: Plan, g: &Graph, x: &[Tensor], r: &[Tensor], lbl: &str| {

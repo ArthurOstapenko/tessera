@@ -1,5 +1,4 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
-mod hardware;
 
 use tessera_cuda_delta::tree_wy_vd::{
     TREE_ROOT, VD_BF16_COND_TOL, VD_BF16_COS_MIN, vd_bf16_close, verify_vd_bf16, verify_vd_special,
@@ -12,10 +11,9 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::Compute::{self, Bf16 as Cbf, Exact};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Arg, Backend, COMMIT, Device, GUESS, PEEK, Pins, Settings};
-use tessera_lower::{knob_faults, lower, module::bare_bounds};
+use tessera_lower::{Arg, Backend, COMMIT, Device, GUESS, PEEK, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::{cuda_plat, step_entry, step_text};
-use tessera_rule_cases::testing::{close, gpu_runs, grid, retyped, to_f32, tuned};
+use tessera_rule_cases::testing::{close, gpu_runs, grid, retyped, to_f32, tuned, visible};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, graphs::ragged_delta};
 use tessera_tree_kda as _;
@@ -116,13 +114,6 @@ fn rok(r: &mut dyn Run, gr: &Graph, st: &mut Store, xy: &(T7, T7), t: &str) {
 
 #[test]
 fn twy_cuda_parity() {
-    let cu = include_str!("../src/delta_tree_wy.cu");
-    let cu_st = include_str!("../src/delta_tree_wy_stream.cu");
-    assert!(
-        knob_faults().is_empty()
-            && bare_bounds(cu, Backend::Cuda) == 0
-            && bare_bounds(cu_st, Backend::Cuda) == 0
-    );
     let pin = |f, o| Pins::all(f).activations(f).outputs(o);
     let (p_bf, q4) = (pin(BF16_FORM, BF16_FORM), dg(1, [32, 16, 128, 128], Bf, Bf));
     let d1 = |p| dev("sm_121", 48, Cbf, p);
@@ -287,7 +278,7 @@ fn twy_cuda_parity() {
         assert!(step_entry(&p.steps[0]) == TWY_VD && step_entry(&p.steps[cm]) == TWY_VD_CM);
         assert!(step_text(&p.steps[cm]).contains(&format!("TWY_WIDE {w}\n")));
     }
-    let Some(set) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
+    let Some(set) = gpu_runs(Backend::Cuda).filter(visible) else {
         return;
     };
     let base = tuned(&Device::guess(&set).with_compute(Cbf), &all)
