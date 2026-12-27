@@ -98,6 +98,22 @@ pub fn advise_random(file: &std::fs::File) {
 )))]
 pub fn advise_random(_file: &std::fs::File) {}
 
+/// A new file only this user may read or write.
+pub(crate) fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.write(true).create(true).truncate(true).open(path)
+}
+
+/// Creates `dir` and its parents, private to this user.
+pub(crate) fn private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(dir)
+}
+
 /// Reads a page-cache-resident span without blocking or waking workers.
 #[cfg(all(
     target_os = "linux",
