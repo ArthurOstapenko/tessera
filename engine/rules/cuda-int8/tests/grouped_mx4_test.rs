@@ -9,7 +9,7 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, NodeId, Op, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
-use tessera_lower::{Backend, Compute, Device, Plan, Weight, lower};
+use tessera_lower::{Backend, Compute, Device, Plan, Step, Weight, lower};
 use tessera_rule_cases::testing::{cuda, mx4};
 use tessera_run::open;
 use tessera_testkit::graphs::{picked_ffn, push_node};
@@ -18,6 +18,11 @@ use tessera_testkit::{Noise, cosine_f32};
 fn sm121_dev(form: &'static dyn Load, out: &'static dyn Load) -> Device {
     cuda::mx_dev("sm_121", form, Compute::Bf16)
         .pinned(Pins::all(form).activations(BF16_FORM).outputs(out))
+}
+
+fn entry_step<'a>(p: &'a Plan, e: &str) -> &'a Step {
+    let mut steps = p.steps.iter();
+    steps.find(|s| s.kernel.source().entry() == e).unwrap()
 }
 
 fn moe_cfg(dims: [usize; 5], bf16: bool, add_b: bool, hot: bool) -> mx4::MoeParity {
@@ -179,19 +184,11 @@ fn gu_bn96_parity() {
     let g_wide = mx4::moe_down_graph(320, [16, 6, 2048, 576], 10.0);
     let mut dev_bn96 = mx4::with_knobs(sm121_dev(mx4, BF16_FORM), &["cuda_grouped_mx4:dmix_res=0"]);
     let p_bn96 = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap();
-    let st_bn96 = p_bn96
-        .steps
-        .iter()
-        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96")
-        .unwrap();
+    let st_bn96 = entry_step(&p_bn96, "ds41_mx4_guq_bn96");
     assert_eq!(st_bn96.kernel.needs().dynamic_shared, 77_568);
     dev_bn96 = mx4::with_knobs(dev_bn96, &["cuda_grouped_mx4:gu_bn96=2"]);
     let p_s3 = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap();
-    let st_s3 = p_s3
-        .steps
-        .iter()
-        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96s3")
-        .unwrap();
+    let st_s3 = entry_step(&p_s3, "ds41_mx4_guq_bn96s3");
     assert_eq!(st_s3.kernel.needs().dynamic_shared, 97_536);
     assert!(mx4::has_entry(
         &lower(
@@ -293,8 +290,6 @@ fn moe_residual_bf16() {
 
 #[test]
 fn share_prep_parity() {
-    use tessera_graph::{PathSeg, Weight as GWeight};
-    use tessera_lower::Source;
     let (mx4, mx8) = (named("mxfp4").unwrap(), named("mxfp8").unwrap());
     let mut g = mx4::moe_down_graph(512, [16, 6, 512, 576], 10.0);
     let x = g
@@ -305,13 +300,7 @@ fn share_prep_parity() {
     let mut prev = g.entries[0].outputs[0].node;
     let ty = TensorType::new(vec![Rows.into(), 512u64.into()], DType::F32);
     for name in ["ws0", "ws1"] {
-        let wi = g.weights.len() as u32;
-        let wty = TensorType::new(vec![512u64.into(), 512u64.into()], DType::F32);
-        g.weights.push(GWeight {
-            path: vec![PathSeg::Field(name.into())],
-            ty: wty.clone(),
-        });
-        let w = push_node(&mut g, Op::Weight(wi), vec![], wty);
+        let w = cuda::push_f32_weight(&mut g, &[name], vec![512u64.into(), 512u64.into()]);
         let mm = push_node(&mut g, Op::Matmul, vec![x, w], ty.clone());
         prev = push_node(
             &mut g,
@@ -345,14 +334,8 @@ fn share_prep_parity() {
         ),
         (1, 0)
     );
-    let gu = p_on
-        .steps
-        .iter()
-        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96")
-        .unwrap();
-    assert!(
-        matches!(gu.kernel.source(), Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_TILED_X 1"))
-    );
+    let gu = entry_step(&p_on, "ds41_mx4_guq_bn96");
+    assert!(cuda::step_text(gu).contains("DS41_MX4_TILED_X 1"));
     let build_flat_g = |k: usize, ns: usize| {
         let mut fg = mx4::moe_down_graph(512, [16, 6, k as u64, 576], 10.0);
         let fx = fg
@@ -364,13 +347,8 @@ fn share_prep_parity() {
         let sty = TensorType::new(vec![Rows.into(), (ns as u64).into()], DType::F32);
         let mut mms = Vec::with_capacity(2);
         for name in ["ws0", "ws1"] {
-            let wi = fg.weights.len() as u32;
-            let wty = TensorType::new(vec![(ns as u64).into(), (k as u64).into()], DType::F32);
-            fg.weights.push(GWeight {
-                path: vec![PathSeg::Field(name.into())],
-                ty: wty.clone(),
-            });
-            let w = push_node(&mut fg, Op::Weight(wi), vec![], wty);
+            let wdims = vec![(ns as u64).into(), (k as u64).into()];
+            let w = cuda::push_f32_weight(&mut fg, &[name], wdims);
             mms.push(push_node(&mut fg, Op::Matmul, vec![fx, w], sty.clone()));
         }
         for mm in mms {
@@ -393,18 +371,13 @@ fn share_prep_parity() {
         "cuda_grouped_mx4:share_prep=0",
         "cuda_grouped_mx4:gu_bn96=2",
     ];
-    for (rows, k, ns, p, want) in [
-        (
-            256usize,
-            512usize,
-            512usize,
-            &pins,
-            "cuda_mxfp8_128_m2_flat",
-        ),
-        (251, 512, 144, &pins, "cuda_mxfp8_128_m2_flat"),
-        (251, 768, 144, &pins, "cuda_mxfp8_128_m2_flat"),
-        (251, 512, 144, &pins_p, "cuda_mxfp8p_128_m2_flat"),
-    ] {
+    let flat_cases = [
+        (256, 512, 512, mx8, &pins, "cuda_mxfp8_128_m2_flat"),
+        (251, 512, 144, mx8, &pins, "cuda_mxfp8_128_m2_flat"),
+        (251, 768, 144, mx8, &pins, "cuda_mxfp8_128_m2_flat"),
+        (251, 512, 144, mx8p, &pins_p, "cuda_mxfp8p_128_m2_flat"),
+    ];
+    for (rows, k, ns, _, p, want) in flat_cases {
         let d_flat = mx4::with_knobs(
             mx4::with_knobs(sm121_dev(mx4, BF16_FORM).pinned(p.clone()), &pf_ks),
             &flat_ks,
@@ -489,19 +462,7 @@ fn share_prep_parity() {
             check_case(&g, plan, rows, 512, 512, mx8, false, &tag);
         }
         // Flat prep parity: aligned, tail, and planar mxfp8p.
-        for (rows, k, ns, sf, p, want) in [
-            (
-                256usize,
-                512usize,
-                512usize,
-                mx8,
-                &pins,
-                "cuda_mxfp8_128_m2_flat",
-            ),
-            (251, 512, 144, mx8, &pins, "cuda_mxfp8_128_m2_flat"),
-            (251, 768, 144, mx8, &pins, "cuda_mxfp8_128_m2_flat"),
-            (251, 512, 144, mx8p, &pins_p, "cuda_mxfp8p_128_m2_flat"),
-        ] {
+        for (rows, k, ns, sf, p, want) in flat_cases {
             let fg = build_flat_g(k, ns);
             let dc = mx4::with_knobs(mx4::mx4_dev(&cplat, p.clone(), &pf_ks), &flat_ks);
             let plan = lower(&fg, 0, &[(Rows, rows as u64)], &dc).unwrap();
@@ -626,11 +587,7 @@ fn dmix_res2_parity() {
         (&d3, "ds41_mx4_dmr128_sq", (49_408, 256)),
     ] {
         let pl = lower(&g, 0, &[(Rows, 256)], d).unwrap();
-        let st = pl
-            .steps
-            .iter()
-            .find(|s| s.kernel.source().entry() == ent)
-            .unwrap();
+        let st = entry_step(&pl, ent);
         assert_eq!(
             (
                 st.kernel.needs().dynamic_shared,
@@ -660,11 +617,7 @@ fn dmix_res2_parity() {
     let g384 = mg(16_384, 384, 5120, 576);
     let is_bm64 = |r| {
         let p = lower(&g384, 0, &[(Rows, r)], &d120_dmr).unwrap();
-        let dm = p
-            .steps
-            .iter()
-            .find(|s| s.kernel.source().entry() == "ds41_mx4_dmr256p_sq")
-            .unwrap();
+        let dm = entry_step(&p, "ds41_mx4_dmr256p_sq");
         matches!(dm.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_DMR_BM 64"))
     };
     assert!(is_bm64(2048) && !is_bm64(4096) && !is_bm64(8192) && !is_bm64(16_384));
@@ -674,14 +627,8 @@ fn dmix_res2_parity() {
         "ds41_mx4_dmix_sq_bf16"
     ));
     let pre_len = |d: &Device| {
-        lower(&mg(512, 16, 2048, 576), 0, &[(Rows, 256)], d)
-            .unwrap()
-            .steps
-            .iter()
-            .find(|s| s.kernel.source().entry() == "ds41_mx4_sort_prefix")
-            .unwrap()
-            .write
-            .len
+        let p = lower(&mg(512, 16, 2048, 576), 0, &[(Rows, 256)], d).unwrap();
+        entry_step(&p, "ds41_mx4_sort_prefix").write.len
     };
     let d0 = mx4::with_knobs(sm121_dev(mx4, BF16_FORM), &["cuda_grouped_mx4:dmix_res=0"]);
     assert!(pre_len(&d0) < pre_len(&d2));
@@ -710,11 +657,7 @@ fn dmix_res2_parity() {
             let kb = format!("cuda_grouped_mx4:bm={bm}");
             let dc = mx4::mx4_dev(&cp, pins.clone(), &[&kms, &kr, &kg, &ke, &kb]);
             let plan = lower(&gx, 0, &[(Rows, r)], &dc).unwrap();
-            let st = plan
-                .steps
-                .iter()
-                .find(|s| s.kernel.source().entry() == ent)
-                .unwrap();
+            let st = entry_step(&plan, ent);
             let got_bm64 = matches!(st.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_DMR_BM 64"));
             assert_eq!(got_bm64, bm == 64, "bm mismatch {ent} r={r}");
             let c = moe_cfg([r as usize, 8, 6, h as usize, f as usize], true, add_b, hot);
@@ -891,14 +834,6 @@ fn flat_gather_parity() {
             );
             let (wf, gf) = (w.floats().unwrap(), g2.floats().unwrap());
             let cos = cosine_f32(gf, wf);
-            let max_abs = gf
-                .iter()
-                .zip(wf)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            eprintln!(
-                "flat_gather {tag} out={oi}: fp2==fp1 bitwise=exact cos={cos:.6} max_abs={max_abs:.6}"
-            );
             assert!(cos > 0.998, "flat_gather {tag} out={oi} cos={cos}");
         }
     }

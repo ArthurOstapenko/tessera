@@ -12,9 +12,11 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins, named};
 use tessera_lower::{Compute, Device, L2Policy, Launching, Plan, Weight, lower};
 use tessera_rule_cases::testing::{
+    close,
     cuda::{mx_dev, pack_wt},
+    fixed_src,
     mx4::{self, attach_down_mix, has_entry},
-    run_on,
+    run_on, tuned,
 };
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -25,26 +27,12 @@ fn relu2_moe_graph(max_rows: u64, dims: [u64; 4], clamp: f32) -> Graph {
     let mut g = picked_ffn(max_rows, dims, false, false);
     let up = g.entries[0].outputs[0].node;
     let ty = g.nodes[up.0 as usize].ty.clone();
+    let row = |g: &mut Graph, st, a| push_node(g, Op::Row(Row(vec![st])), vec![a], ty.clone());
     let mut act_in = up;
     if clamp > 0.0 {
-        let s0 = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Scale(clamp.recip())])),
-            vec![up],
-            ty.clone(),
-        );
-        let th = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Act(Act::Tanh)])),
-            vec![s0],
-            ty.clone(),
-        );
-        act_in = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Scale(clamp)])),
-            vec![th],
-            ty.clone(),
-        );
+        let s0 = row(&mut g, Stage::Scale(clamp.recip()), up);
+        let th = row(&mut g, Stage::Act(Act::Tanh), s0);
+        act_in = row(&mut g, Stage::Scale(clamp), th);
     }
     g.entries[0].outputs[0].node = push_relu2(&mut g, act_in, ty);
     attach_down_mix(g, dims)
@@ -92,9 +80,6 @@ fn dm256_tp_parity() {
         assert!(has_entry(&p0, "ds41_mx4_r2q_bm64") && !has_entry(&p0, "ds41_mx4_dm256_sqm64_f32"));
         assert!(has_entry(&p2, "ds41_mx4_r2q_bm64") && has_entry(&p2, "ds41_mx4_dm256_sqm64_f32"));
         let Some(s) = &gpu else { continue };
-        if plat.mxfp8_tile().is_none() {
-            continue;
-        }
         let ws = [
             [2, ffn as usize, hid as usize],
             [2, hid as usize, ffn as usize],
@@ -110,10 +95,7 @@ fn dm256_tp_parity() {
         ];
         let (a, b) = (run_on(p0, s, &ws, &ins), run_on(p2, s, &ws, &ins));
         let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
-        assert!(
-            tessera_testkit::cosine_f32(af, bf) > 0.99999
-                && tessera_testkit::max_abs_diff(af, bf) < 1e-2
-        );
+        close(af, bf, 1e-2, 0.99999, "tp");
         if hid == 768 {
             let db = mk_dev(0).pinned(Pins::all(mx4).activations(BF16_FORM).outputs(BF16_FORM));
             let pf = lower(&g, 0, &[(Rows, n_rows as u64)], &db).unwrap();
@@ -167,9 +149,6 @@ fn dm256_tp_parity() {
             let p = lower(&g, 0, &[(Rows, n_rows as u64)], &d2).unwrap();
             assert!(has_entry(&p, "ds41_mx4_dm256_sqm64_f32"));
             let Some(s) = &gpu else { continue };
-            if plat.mxfp8_tile().is_none() {
-                continue;
-            }
             let mut x = vec![0.0f32; n_rows * 512];
             for r in 0..n_rows {
                 x[r * 512] = 1.0;
@@ -193,12 +172,7 @@ fn dm256_tp_parity() {
 }
 
 fn has_def(p: &Plan, def: &str) -> bool {
-    p.steps.iter().any(|s| {
-        matches!(
-            s.kernel.source(),
-            tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains(def)
-        )
-    })
+    (p.steps.iter()).any(|s| fixed_src(s.kernel.source(), Backend::Cuda).contains(def))
 }
 
 fn moe_cfg(dims: [usize; 5], add_b: bool, hot: bool) -> mx4::MoeParity {
@@ -227,8 +201,7 @@ fn planar_dmhq_parity() {
             let b = mx4::moe_down_graph(r, [8, 6, h, 576], 10.0);
             let gx = if ab { mx4::with_bias_out(b, h) } else { b };
             let ks = [format!("cuda_grouped_mx4:routed_ffn={rt}"), format!("cuda_grouped_mx4:bm={bm}"), format!("cuda_grouped_mx4:dmix_gn={gn}"), format!("cuda_grouped_mx4:dmix_evict={ev}")];
-            let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
-            let plan = lower(&gx, 0, &[(Rows, r)], &mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &refs)).unwrap();
+            let plan = lower(&gx, 0, &[(Rows, r)], &tuned(&mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &[]), &ks)).unwrap();
             assert!(has_entry(&plan, ent) && has_def(&plan, "DS41_MX4_DMHQ_SPLIT 1") == (bm == 128), "dmhq {ent}");
             mx4::check_moe_parity(&gx, run_p(plan), mx4, &mut rng, moe_cfg([r as usize, 8, 6, h as usize, 576], ab, hot), &format!("hq {ent} r={r} bm={bm}"));
         }
@@ -248,8 +221,7 @@ fn planar_dmr_parity() {
         mx4::check_moe_parity(&g64, run_p(p64), mx4, &mut rng, moe_cfg([128, 24, 6, 512, 576], false, false), "dmr256p_bm64_gn1");
         for (res, rt, ent) in [(2u32, 1u32, "ds41_mx4_dmr256p_sq"), (3, 1, "ds41_mx4_dmr128p_sq"), (3, 0, "ds41_mx4_dmr128p_bf16")] {
             let ks = [format!("cuda_grouped_mx4:routed_ffn={rt}"), "cuda_grouped_mx4:dmhq_max_rpe=0".into(), format!("cuda_grouped_mx4:dmix_res={res}"), "cuda_grouped_mx4:bm=128".into(), "cuda_grouped_mx4:dmix_evict=1".into()];
-            let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
-            let pd = lower(&g64, 0, &[(Rows, 128)], &mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &refs)).unwrap();
+            let pd = lower(&g64, 0, &[(Rows, 128)], &tuned(&mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &[]), &ks)).unwrap();
             assert!(has_entry(&pd, ent) && !has_def(&pd, "DS41_MX4_DMR_BM 64") && has_def(&pd, "DS41_MX4_DMIX_EVICT 1"), "missing {ent}");
             mx4::check_moe_parity(&g64, run_p(pd), mx4, &mut rng, moe_cfg([128, 24, 6, 512, 576], false, true), ent);
         }
@@ -257,8 +229,7 @@ fn planar_dmr_parity() {
         let g_hi = mx4::moe_down_graph(200, [8, 6, 512, 576], 10.0);
         for (rt, ent) in [(1u32, "ds41_mx4_dmr256p_sq"), (0, "ds41_mx4_dmr256p_bf16")] {
             let ks = [format!("cuda_grouped_mx4:routed_ffn={rt}"), "cuda_grouped_mx4:dmhq_max_rpe=0".into(), "cuda_grouped_mx4:dmix_res=2".into(), "cuda_grouped_mx4:bm=128".into(), "cuda_grouped_mx4:dmix_evict=1".into()];
-            let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
-            let pd = lower(&g_hi, 0, &[(Rows, 200)], &mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &refs)).unwrap();
+            let pd = lower(&g_hi, 0, &[(Rows, 200)], &tuned(&mx4::mx4_dev(&cp, if rt == 0 { pins_wd.clone() } else { pins.clone() }, &[]), &ks)).unwrap();
             assert!(has_entry(&pd, ent) && !has_def(&pd, "DS41_MX4_DMR_BM 64") && has_def(&pd, "DS41_MX4_DMIX_EVICT 1"), "missing {ent} m300");
             mx4::check_moe_parity(&g_hi, run_p(pd), mx4, &mut rng, moe_cfg([200, 8, 6, 512, 576], false, true), &format!("{ent}_m300"));
         }
@@ -298,10 +269,6 @@ fn guq_bn128_parity() {
         "ds41_mx4_gu_q"
     ));
     check_guq_bn128(128);
-}
-
-#[test]
-fn guq_bn128_m64_parity() {
     check_guq_bn128(64);
 }
 
@@ -401,8 +368,7 @@ fn dmr_slab_l2_parity() {
     };
     for c in cases {
         let (gx, pins, ks) = make_case(c);
-        let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
-        let dev = mx4::with_knobs(mx_dev("sm_121", mx4p, Compute::Bf16).pinned(pins), &refs);
+        let dev = tuned(&mx_dev("sm_121", mx4p, Compute::Bf16).pinned(pins), &ks);
         let plan = lower(&gx, 0, &[(Rows, 128)], &dev).unwrap();
         let st = plan.steps.iter().find(|s| s.kernel.l2_bytes(s) > 0).expect("slab step");
         assert_eq!(st.kernel.overwrites(), c.5 && c.6 == 2);
@@ -412,8 +378,7 @@ fn dmr_slab_l2_parity() {
         for c in cases {
             let (h, slab, cm, _, bf16, ab, fa, _, graphs) = c;
             let (gx, pins, ks) = make_case(c);
-            let refs: Vec<&str> = ks.iter().map(String::as_str).collect();
-            let plan = lower(&gx, 0, &[(Rows, 128)], &mx4::mx4_dev(&cp, pins, &refs)).unwrap();
+            let plan = lower(&gx, 0, &[(Rows, 128)], &tuned(&mx4::mx4_dev(&cp, pins, &[]), &ks)).unwrap();
             let st = plan.steps.iter().find(|s| s.kernel.l2_bytes(s) > 0).expect("slab step");
             assert_eq!(st.kernel.overwrites(), ab && fa == 2);
             let mut exe = run_p(plan);

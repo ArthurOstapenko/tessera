@@ -4,28 +4,20 @@ use std::slice::from_ref;
 use tessera_cuda_int8 as _;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::{DType, Dim, DimName::Rows, Graph, Op};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{ActDtype, BF16_FORM, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Source, lower};
-use tessera_lower::{Shape, Step};
-use tessera_run_device::testing::runs;
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Shape, lower};
+use tessera_rule_cases::testing::cuda::{cuda_settings, find_step, gpu_out, opt_bf16_x};
+use tessera_rule_cases::testing::cuda::{step_entry, step_text};
+use tessera_rule_cases::testing::has_step;
 use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
 
 fn graph(k: usize, n: usize, bf16: bool) -> Graph {
-    let mut g = linear(&[Dim::bounded(Rows, 4096)], k as u64, n as u64);
-    if bf16 {
-        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-        for u in &mut g.nodes {
-            if matches!(u.op, Op::Input { port: 0, .. }) {
-                u.ty.dtype = DType::Bf16;
-            }
-        }
-    }
-    g
+    let g = linear(&[Dim::bounded(Rows, 4096)], k as u64, n as u64);
+    opt_bf16_x(g, bf16)
 }
 
 fn served(n: &str, g: usize, r: usize, k: usize) -> bool {
@@ -82,25 +74,13 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         let narrow = ours && r <= 8 && n < 16 * dev.platform.units as usize;
         assert!(hit == ours || narrow, "{name} r={r}");
         if a8 {
-            assert!(
-                plan.steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8")
-            );
+            assert!(has_step(&plan, "cuda_int8_g_prep_a8"));
         }
         let xin = match bf16 {
             true => Tensor::from_bytes(vec![r, k], DType::Bf16, &BF16_FORM.pack(&xr)),
             false => x,
         };
-        let mut rr = tessera_run::open(plan, set).unwrap();
-        rr.load(0, w.view()).unwrap();
-        let got = rr
-            .run(&[xin.view()])
-            .unwrap()
-            .remove(0)
-            .view()
-            .to_f32()
-            .unwrap();
+        let got = gpu_out(plan, set, &[&w], &[xin]);
         let ref_v = want[0].floats().unwrap();
         let diff = max_abs_diff(ref_v, &got);
         let limit = if a8 {
@@ -110,11 +90,6 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         };
         assert!(diff <= limit, "{name} a8={a8} r={r} diff={diff:.4}");
     }
-}
-
-fn gpu() -> Option<Settings> {
-    let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
-    runs().into_iter().find(cuda)
 }
 
 #[test]
@@ -158,11 +133,7 @@ fn int8_g_parity() {
         (2048, Some(0), None),
     ] {
         let p = lower(&graph(k, 512, false), 0, &[(Rows, 12)], &q8_dev(cs)).unwrap();
-        let step = p.steps.iter().find(|s| s.rule == "cuda_int8_g").unwrap();
-        let Source::Fixed { text, .. } = step.kernel.source() else {
-            panic!("expected fixed source");
-        };
-        let src = text.0[Backend::Cuda as usize];
+        let src = step_text(find_step(&p, "cuda_int8_g"));
         match want {
             Some(def) => assert!(src.contains(def), "k={k} cs={cs:?}"),
             None => assert!(
@@ -184,20 +155,14 @@ fn int8_g_parity() {
     ];
     for &(r, n, entry, def) in cases {
         let p = lower(&graph(3072, n, false), 0, &[(Rows, r)], &q8_dev(None)).unwrap();
-        let step = p.steps.iter().find(|s| s.rule == "cuda_int8_g").unwrap();
-        let Source::Fixed {
-            entry: got, text, ..
-        } = step.kernel.source()
-        else {
-            panic!("expected fixed source");
-        };
-        let src = text.0[Backend::Cuda as usize];
-        assert_eq!(got, entry, "r={r} n={n}");
+        let step = find_step(&p, "cuda_int8_g");
+        let src = step_text(step);
+        assert_eq!(step_entry(step), entry, "r={r} n={n}");
         assert!(src.contains(def), "r={r} n={n} missing {def}");
     }
     check_a8_lower(&p121);
     check_picks(&p121);
-    let Some(set) = gpu() else {
+    let Some(set) = cuda_settings() else {
         return;
     };
     let mut rng = Noise(0);
@@ -212,7 +177,7 @@ fn int8_g_parity() {
 
 #[test]
 fn int8_a8_parity() {
-    let Some(set) = gpu() else {
+    let Some(set) = cuda_settings() else {
         return;
     };
     let mut rng = Noise(1);
@@ -282,17 +247,13 @@ fn check_picks(plat: &Platform) {
             .pinned(pins.clone().pin("w", named(form).unwrap()))
             .with_compute(Compute::Bf16);
         let p = lower(&graph(k, n, true), 0, &[(Rows, m as u64)], &dev).unwrap();
-        let find = |s: &&Step| s.kernel.name() == "cuda_int8_g";
-        let kernel = &p.steps.iter().find(find).unwrap().kernel;
-        let Source::Fixed { entry, text, .. } = kernel.source() else {
-            panic!("expected fixed source");
-        };
+        let step = find_step(&p, "cuda_int8_g");
         let at = format!("spark={spark} {form} {m}x{n}x{k}");
-        let src = text.0[Backend::Cuda as usize];
+        let src = step_text(step);
         assert_eq!(src.contains("#define I8G_DISCARD 1"), drops, "{at}");
-        assert_eq!(entry, format!("tessera_i8g_{tile}"), "{at}");
+        assert_eq!(step_entry(step), format!("tessera_i8g_{tile}"), "{at}");
         let grid = Shape::grid((across, down), threads);
-        assert_eq!(kernel.shape(), Some(grid), "{at}");
+        assert_eq!(step.kernel.shape(), Some(grid), "{at}");
     }
 }
 
@@ -361,21 +322,11 @@ fn check_a8_lower(plat: &Platform) {
             .with_compute([Compute::Bf16, Compute::Exact][ex as usize]);
         let p = lower(&graph(k, n, xb != 0), 0, &[(Rows, m as u64)], &dev).unwrap();
         let has_rule = p.steps.iter().any(|s| s.rule == "cuda_int8_g");
-        let has_a8 = p
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8");
+        let has_a8 = has_step(&p, "cuda_int8_g_prep_a8");
         assert_eq!((has_rule, has_a8), (wr != 0, wa != 0), "{name} {m}x{n}x{k}");
         if wa != 0 || !es.is_empty() {
-            let s = p
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == "cuda_int8_g")
-                .unwrap();
-            let Source::Fixed { entry, text, .. } = s.kernel.source() else {
-                panic!()
-            };
-            let src = text.0[Backend::Cuda as usize];
+            let s = find_step(&p, "cuda_int8_g");
+            let (entry, src) = (step_entry(s), step_text(s));
             assert_eq!(src.contains("#define I8G_A8 1"), wa != 0);
             assert!(entry.ends_with(es), "{name} {m}x{n}x{k}: {entry}");
             if blk != 0 {
