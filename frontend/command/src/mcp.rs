@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::progress::Progress;
 use tessera_tasks::Error;
-use tessera_tasks::task::{Chat, Collect, Role, Run, Sink, Task};
+use tessera_tasks::task::{Chat, Cli, Collect, Role, Run, Sink, Task};
 
 /// Protocol versions it answers. The first is the default.
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -376,6 +376,12 @@ fn run_entry(
         return servers
             .start(flags, &words, out)
             .map_err(|e| Stop::Failed(e.to_string()));
+    }
+    // Extras alone, so a dangling value flag keeps the prompt.
+    if let Err(e) = Cli::split(extra, entry.fields, &entry.takes)
+        && !e.is_help()
+    {
+        return Err(Stop::Tasks(Some(format!("{}: {e}", entry.name))));
     }
     (entry.call)(origin, &words, out)
 }
