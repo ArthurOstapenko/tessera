@@ -20,6 +20,24 @@ fn longest_newest_wins() {
     assert_eq!(index.find(&pool, Tag(0), &prompt, 3), Some((runs[1], 2)));
 }
 
+/// Stale entries of adopted runs stay bounded.
+#[test]
+fn adopted_entries_bounded() {
+    let (mut pool, mut index) = (
+        Pool::new(8, 2, Box::new(Oldest::default())),
+        Prefixes::new(2),
+    );
+    for _ in 0..100 {
+        let run = match index.find(&pool, Tag(0), &[1, 2, 3, 4, 5], 4) {
+            Some((run, skip)) => pool.adopt(run, skip, 4).unwrap(),
+            None => pool.reserve(Tag(0), 4, 4).unwrap(),
+        };
+        pool.retain(run).unwrap();
+        index.keep(run, vec![1, 2, 3, 4], 4);
+    }
+    assert!(index.entries() <= 4, "{} entries", index.entries());
+}
+
 #[test]
 fn trie_matches_naive() {
     use tessera_kv::begin;
