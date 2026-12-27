@@ -1,6 +1,6 @@
 //! Lowering and CUDA parity tests for `cuda_ds41_route`.
 
-use tessera_cuda_ds41 as _;
+use tessera_cuda_ds41_route as _;
 use tessera_cuda_linear as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{Experts, Rows, TopK};

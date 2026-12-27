@@ -353,7 +353,7 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 fn match_da_rope(tree: &Tree, at: T) -> Option<(T, DaRopePlan)> {
-    let om = crate::rope_tail::match_rope_tail(tree, at)?;
+    let om = tessera_cuda_ds41_route::rope_tail::match_rope_tail(tree, at)?;
     if !om.inv || om.nope != 448 || om.half != 32 || !om.base_unshared {
         return None;
     }
@@ -368,7 +368,7 @@ fn match_da_rope(tree: &Tree, at: T) -> Option<(T, DaRopePlan)> {
     let q_t = da_node.args[0];
     let is_out = |t: T| tree.outputs.iter().any(|&(o, _)| o == t);
     let q_m = (!is_out(q_t) && tree.readers_of(q_t).len() == 1)
-        .then(|| crate::rope_tail::match_rope_tail(tree, q_t))
+        .then(|| tessera_cuda_ds41_route::rope_tail::match_rope_tail(tree, q_t))
         .flatten()
         .filter(|qm| {
             !qm.inv

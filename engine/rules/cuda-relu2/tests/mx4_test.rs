@@ -1,6 +1,7 @@
 //! Lowering and CUDA parity tests for picked MXFP4 MoE rules.
 
 use tessera_cuda_ds41 as _;
+use tessera_cuda_ds41_route as _;
 use tessera_cuda_int8 as _;
 use tessera_cuda_relu2 as _;
 use tessera_hca as _;

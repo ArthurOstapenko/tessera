@@ -51,9 +51,6 @@ pub(crate) fn resolve_cache(tree: &Tree, id: T) -> Option<KeptCache> {
 }
 
 mod attend;
-mod engram;
 mod index;
 mod pool;
-mod rope_tail;
-mod route;
 mod stacked_mx8;

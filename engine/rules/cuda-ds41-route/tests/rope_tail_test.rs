@@ -1,6 +1,6 @@
 //! Lowering and CUDA parity tests for `fast_ds41_rope_tail`.
 
-use tessera_cuda_ds41 as _;
+use tessera_cuda_ds41_route as _;
 use tessera_cuda_linear as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{HeadDim, Heads, Rows};

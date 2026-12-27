@@ -334,25 +334,25 @@ fn match_rot_add(tree: &Tree, add_t: T, primary: T, other: T) -> Option<(T, T, f
     Some((c_v, s_v, s_sc))
 }
 
-pub(crate) struct RopeTailMatch {
-    pub(crate) x_t: T,
-    pub(crate) base: T,
-    pub(crate) base_unshared: bool,
-    pub(crate) cos: T,
-    pub(crate) sin: T,
-    pub(crate) rows: Extent,
-    pub(crate) heads: usize,
-    pub(crate) nope: usize,
-    pub(crate) half: usize,
-    pub(crate) cos_off: usize,
-    pub(crate) inv: bool,
-    pub(crate) x_bf16: bool,
-    pub(crate) c_bf16: bool,
-    pub(crate) s_bf16: bool,
-    pub(crate) out_bf16: bool,
+pub struct RopeTailMatch {
+    pub x_t: T,
+    pub base: T,
+    pub base_unshared: bool,
+    pub cos: T,
+    pub sin: T,
+    pub rows: Extent,
+    pub heads: usize,
+    pub nope: usize,
+    pub half: usize,
+    pub cos_off: usize,
+    pub inv: bool,
+    pub x_bf16: bool,
+    pub c_bf16: bool,
+    pub s_bf16: bool,
+    pub out_bf16: bool,
 }
 
-pub(crate) fn match_rope_tail(tree: &Tree, at: T) -> Option<RopeTailMatch> {
+pub fn match_rope_tail(tree: &Tree, at: T) -> Option<RopeTailMatch> {
     let end = tree.node(at);
     let rank = end.shape.len();
     let (cat_t, has_heads) = match &end.term {
