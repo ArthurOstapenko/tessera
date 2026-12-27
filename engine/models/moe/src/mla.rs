@@ -2,7 +2,7 @@
 
 use crate::mla_loop::{LOOP_CYCLES, next_read};
 pub use crate::mla_loop::{LoopConfig, LoopGate};
-use crate::mla_route::{GROUP_SIZE, GROUPS, KEEP_GROUPS, route};
+use crate::mla_route::{group_dims, route};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::rope_scale::{
     ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, rope_by_table, table_dims,
@@ -218,13 +218,7 @@ impl Config {
             (INDEX_LAYERS, indexing as u64),
             (LOOP_CYCLES, self.looped.map_or(0, |l| l.cycles)),
         ];
-        if self.keep_groups < self.groups {
-            own.extend([
-                (GROUPS, self.groups),
-                (GROUP_SIZE, self.experts / self.groups),
-                (KEEP_GROUPS, self.keep_groups),
-            ]);
-        }
+        own.extend(group_dims(self));
         let scaled = self.rope_scale.is_some();
         own.extend(table_dims(scaled, self.rope, self.stack.max_context));
         if let Some(i) = &self.index {
