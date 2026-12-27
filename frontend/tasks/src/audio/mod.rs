@@ -111,8 +111,8 @@ fn decode_audio(
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("audio codec unsupported: {e}"))?;
 
-    // Files with no stated length stop at the limit.
-    let cap = max_secs.map(|limit| (limit, ((limit + 1e-6) * f64::from(sample_rate)) as usize));
+    // An HE-AAC sample entry can state twice the decoded rate.
+    let mut rate = sample_rate;
     let mut samples = Vec::new();
     let mut buf: Option<SampleBuffer<f32>> = None;
     loop {
@@ -134,6 +134,9 @@ fn decode_audio(
             Err(e) => return Err(format!("audio decode error: {e}").into()),
         };
         let spec = *decoded.spec();
+        if spec.rate > 0 {
+            rate = spec.rate;
+        }
         let channels = spec.channels.count().max(1);
         let frames = decoded.frames();
         let sb =
@@ -155,8 +158,9 @@ fn decode_audio(
                 samples.push(sum * inv);
             }
         }
-        if let Some((limit, most)) = cap
-            && samples.len() > most
+        // Files with no stated length stop at the limit.
+        if let Some(limit) = max_secs
+            && samples.len() as f64 > (limit + 1e-6) * f64::from(rate)
         {
             return Err(format!("audio duration exceeds maximum of {limit:.0}s").into());
         }
@@ -166,7 +170,7 @@ fn decode_audio(
     }
     Ok(AudioClip {
         samples,
-        sample_rate,
+        sample_rate: rate,
     })
 }
 
