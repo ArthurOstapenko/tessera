@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.8.25](https://github.com/kindlingai/tessera/compare/v0.8.24...v0.8.25) (2026-12-27)
+
+
+### Bug Fixes
+
+* **bundle:** read Granite's scale multipliers from GGUF files ([#4494](https://github.com/kindlingai/tessera/issues/4494)) ([b79ddfe](https://github.com/kindlingai/tessera/commit/b79ddfe69da1567791ebdac1f1a026755b944adb))
+* **chat:** keep nullable and enum string arguments as text ([#4415](https://github.com/kindlingai/tessera/issues/4415)) ([17ea65d](https://github.com/kindlingai/tessera/commit/17ea65de128f28a238c5bf4816a332e2ee4551ee))
+* **chat:** skip an empty content closer in bare reply text ([#4495](https://github.com/kindlingai/tessera/issues/4495)) ([64e67f6](https://github.com/kindlingai/tessera/commit/64e67f6f62bacf2e473dcbd3043d01a697cf629d))
+* **codec:** turn decoded images upright by their EXIF orientation ([#4421](https://github.com/kindlingai/tessera/issues/4421)) ([895276f](https://github.com/kindlingai/tessera/commit/895276f55f8dfe3cc508075de388c7c2da6a4660))
+* **command:** avoid unused mut on Windows in private_dir ([#4572](https://github.com/kindlingai/tessera/issues/4572)) ([bb6d411](https://github.com/kindlingai/tessera/commit/bb6d411b9a87c9e6d4ec9bb848f5ea75b5487dda))
+* **command:** keep teleport's remote file names inside the local folder ([#4505](https://github.com/kindlingai/tessera/issues/4505)) ([4e619e3](https://github.com/kindlingai/tessera/commit/4e619e336d6d50978c22402df00b50083e32d4b9))
+* **cuda-fitq:** run every lane's shuffles in the FITQ prep loop ([#4493](https://github.com/kindlingai/tessera/issues/4493)) ([a5edde4](https://github.com/kindlingai/tessera/commit/a5edde40a99fde99c6a7e9adb321514b611e8397))
+* **cuda-mhc,lower:** reject self-cyclic covers in mhc_post_rms_pre and absorbs_shares ([#4583](https://github.com/kindlingai/tessera/issues/4583)) ([f0ac5e5](https://github.com/kindlingai/tessera/commit/f0ac5e5652187cef4c4d8125b431fdfd72a06cbf))
+* **detect:** deduplicate YOLOE class labels in linear time ([#4418](https://github.com/kindlingai/tessera/issues/4418)) ([d7d7fda](https://github.com/kindlingai/tessera/commit/d7d7fda94ca1d645fffcfb9d9a99116726326de6))
+* **engine:** bound decode probe rows by the slots' context ([#4489](https://github.com/kindlingai/tessera/issues/4489)) ([00e8487](https://github.com/kindlingai/tessera/commit/00e8487f372c46d7e919b8a0ea5f190f8af85474))
+* **grammar:** keep forced bytes when the tokenizer would change them ([#4486](https://github.com/kindlingai/tessera/issues/4486)) ([e21df3e](https://github.com/kindlingai/tessera/commit/e21df3e93baa7a3999f4316bc881d9071a6515c7))
+* **hooks:** rewrite a slot's page table after a truncate ([#4484](https://github.com/kindlingai/tessera/issues/4484)) ([38d6c28](https://github.com/kindlingai/tessera/commit/38d6c28f9ff6304afe427a38dfa26fdb683ad297))
+* **kv:** create SSD KV store pages and folders private to the user ([#4481](https://github.com/kindlingai/tessera/issues/4481)) ([2ddd599](https://github.com/kindlingai/tessera/commit/2ddd599acf23adf2c750df030effdec1ea7ab838))
+* **recipe:** keep the Hub token on same-host redirects ([#4497](https://github.com/kindlingai/tessera/issues/4497)) ([3b3687b](https://github.com/kindlingai/tessera/commit/3b3687bf4a93d523676723f6e374d23bc96b1c4d))
+* **routes:** draw API object ids from 128 random bits ([#4479](https://github.com/kindlingai/tessera/issues/4479)) ([75a9afb](https://github.com/kindlingai/tessera/commit/75a9afb51e697b3bc67bf4c25cd9792b31c66270))
+* **routes:** turn thinking off when its budget is zero tokens ([#4431](https://github.com/kindlingai/tessera/issues/4431)) ([630acbd](https://github.com/kindlingai/tessera/commit/630acbd6bdca1c18ba8f203d87b07dabdecc5b56))
+* **run:** skip the router's sentinel expert id when filling the shelf ([#4496](https://github.com/kindlingai/tessera/issues/4496)) ([6ff48b1](https://github.com/kindlingai/tessera/commit/6ff48b12587b5b9d5bb053c04052a9892c51df22))
+* **speculate:** keep only computed prompt rows when batched DFlash retires ([#4483](https://github.com/kindlingai/tessera/issues/4483)) ([8449c07](https://github.com/kindlingai/tessera/commit/8449c07d8c691c1ace9c20acccd738abb11b98c9))
+* **speech:** encode only the references a speech prompt can use ([#4506](https://github.com/kindlingai/tessera/issues/4506)) ([4c101da](https://github.com/kindlingai/tessera/commit/4c101daa0adbd0236fddbe738f316408ad398400))
+* **speech:** stop a buffered speech request when its client leaves ([#4503](https://github.com/kindlingai/tessera/issues/4503)) ([401074c](https://github.com/kindlingai/tessera/commit/401074c10491c079eb17f019e4b964265063fc3c))
+* **tasks,routes:** add the tokenizer's special tokens to text prompts ([#4402](https://github.com/kindlingai/tessera/issues/4402)) ([2396530](https://github.com/kindlingai/tessera/commit/2396530a58ce74dee3e72b5d293b6efdeed9c6b9))
+* **tasks:** decode the first audio track of MP4 and MOV files ([#4408](https://github.com/kindlingai/tessera/issues/4408)) ([543ad64](https://github.com/kindlingai/tessera/commit/543ad64af0a59b3e92d0fc46aa7fd96e6c8a4b42))
+* **tasks:** let a model finish thinking before a forced tool call ([#4504](https://github.com/kindlingai/tessera/issues/4504)) ([f0818a0](https://github.com/kindlingai/tessera/commit/f0818a0f47590ab71ce8113e7f98fd653efd9212))
+
+
+### Performance
+
+* **bundle-draft:** repack unquantized MLA MTP weights to mxfp8 ([#4558](https://github.com/kindlingai/tessera/issues/4558)) ([cc0d0b4](https://github.com/kindlingai/tessera/commit/cc0d0b4387fc67b88899dcd920da57b51f2f9caa))
+* **cuda-attention:** parallelize group_pool tail scan and pipeline MXFP8 group indexer ([#4565](https://github.com/kindlingai/tessera/issues/4565)) ([1f306f4](https://github.com/kindlingai/tessera/commit/1f306f4127f42cf486b013d09a8927f12f143610))
+* **cuda-int8:** optimize prep sort/quant, slab flush, guq_tma prefetch, and 2D slab cost model ([#4557](https://github.com/kindlingai/tessera/issues/4557)) ([eb8a34d](https://github.com/kindlingai/tessera/commit/eb8a34dd964419d97bc6fe5216138f2ca16111d2))
+* **cuda-trellis-moe:** add down_w_tma knob for MoE down weight TMA ([#4564](https://github.com/kindlingai/tessera/issues/4564)) ([d9b0423](https://github.com/kindlingai/tessera/commit/d9b04230e8f2985c015fb5623c7d52fffe89f95a))
+* **registry:** share mixed widths across scoped pins ([#4547](https://github.com/kindlingai/tessera/issues/4547)) ([d127f29](https://github.com/kindlingai/tessera/commit/d127f298dd08c42a37d793a7a8f57c95a57fdb5e))
+* **tokenize:** reuse the prefix cache at normalized chat tags ([#4376](https://github.com/kindlingai/tessera/issues/4376)) ([3322e9c](https://github.com/kindlingai/tessera/commit/3322e9ce9d7c1447c8d6e6afa3450b88124ce967))
+
 ## [0.8.24](https://github.com/kindlingai/tessera/compare/v0.8.23...v0.8.24) (2026-12-26)
 
 
