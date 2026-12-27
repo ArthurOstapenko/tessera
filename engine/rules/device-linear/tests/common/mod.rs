@@ -1,43 +1,20 @@
 //! Shared CUDA test helpers for device-linear tests.
 #![allow(dead_code)]
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::{Device, Plan, Platform, Settings, Weight, lower};
+use tessera_lower::{Plan, Platform, Settings, Weight};
+pub(crate) use tessera_rule_cases::cases;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-/// Case tuples, several to a line.
-macro_rules! cases {
-    ($(($($x:expr),* $(,)?));* $(;)?) => { [$(($($x),*)),*] };
-}
-pub(crate) use cases;
 /// Returns `(settings, platform)` when CUDA is selected and available.
 pub fn cuda_platform() -> Option<(Settings, Platform)> {
-    tessera_gpukit::testing::require_gpu();
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))?;
-    let g = linear(&[Dim::bounded(Rows, 64)], 64, 64);
-    let probe = lower(&g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
-    Some((settings, plat))
+    tessera_rule_cases::testing::cuda::cuda_runner()
 }
 pub fn cuda_bf16() -> Option<(Settings, Platform)> {
     cuda_platform().filter(|(_, p)| p.bf16_tile().is_some())
-}
-/// `dev` with each `kernel:knob=value` of `knobs`.
-pub fn tuned(mut dev: Device, knobs: &[impl AsRef<str>]) -> Device {
-    for k in knobs {
-        dev.knobs.parse(k.as_ref()).unwrap();
-    }
-    dev
 }
 /// Sibling projections of widths `ns` sharing one input.
 pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu: bool) -> Graph {
@@ -145,16 +122,6 @@ pub fn floats_weight(
     let raw = draw(shape.iter().product(), scale, rng);
     let t = Tensor::f32(shape, form.roundtrip(&raw));
     (t.clone(), Weight::Floats(t))
-}
-/// Noise packed in `form`, with its widened reference.
-pub fn packed_weight(
-    form: &'static dyn Stored,
-    shape: Vec<usize>,
-    rng: &mut Noise,
-) -> (Tensor, Weight) {
-    let bytes = form.pack(&draw(shape.iter().product(), 0.25, rng));
-    let t = Tensor::f32(shape, form.unpack_all(&bytes));
-    (t, Weight::Packed(form, bytes))
 }
 /// Loads `weights` in order, runs `ins` and returns every output.
 pub fn device_run(set: &Settings, plan: Plan, weights: &[&Weight], ins: &[&Tensor]) -> Vec<Tensor> {

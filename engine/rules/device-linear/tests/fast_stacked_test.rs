@@ -1,6 +1,6 @@
 //! Live CUDA parity of fast_stacked over int8 group forms.
 mod common;
-use common::{cases, cuda_platform, packed_weight, parity, same};
+use common::{cases, cuda_platform, parity, same};
 use tessera_device_linear as _;
 use tessera_graph::DType::F32;
 use tessera_graph::DimName::Rows;
@@ -8,6 +8,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, lower};
+use tessera_rule_cases::testing::cuda::pack_wt as packed_weight;
 use tessera_rule_cases::testing::stacked::stacked_graph;
 use tessera_testkit::Noise;
 #[test]

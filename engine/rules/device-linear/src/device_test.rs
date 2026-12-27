@@ -6,7 +6,7 @@ use crate::mm::{
 use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, DType, Dim, Graph, Op, PathSeg, Port, Role, Row, Stage, TensorType};
+use tessera_graph::{Act, DType, Dim, Graph, Op, PathSeg, Role, Row, Stage, TensorType};
 use tessera_interp as _;
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -16,13 +16,12 @@ use tessera_lower::{
     Backend, Compute, Device, Draft, Kernel, Knobs, Limits, Pins, Platform, Shape, Site, Source,
     Tree, Wants, explain, lower,
 };
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{cuda_plat, push_weight};
+use tessera_rule_cases::testing::{logits, rows_times};
 use tessera_run as _;
 use tessera_run_device as _;
 use tessera_testkit::graphs::{linear, push_node, turned, with_bf16_x, with_epi, with_stage};
-/// Case tuples, several to a line.
-macro_rules! cases {
-    ($(($($x:expr),* $(,)?));* $(;)?) => { [$(($($x),*)),*] };
-}
 fn with_knobs(specs: &[&str]) -> Knobs {
     specs.iter().fold(Knobs::default(), |mut k, s| {
         k.parse(s).unwrap();
@@ -353,13 +352,8 @@ pub(crate) fn cuda_chip(arch: &str, name: &str, units: usize, bw: f64, limits: L
     }
 }
 fn sm121_platform() -> Platform {
-    let limits = Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    };
-    let mut sm121 = cuda_chip("sm_121", "NVIDIA GB10", 48, 273e9, limits);
-    sm121.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    let mut sm121 = cuda_plat("sm_121", 48, 273e9, 99 * 1024);
+    sm121.name = "NVIDIA GB10".into();
     sm121
 }
 #[test]
@@ -431,34 +425,22 @@ fn cuda_trellis_selection() {
     assert!(src(2).contains("#define DTR_RED_BLK 5"));
 }
 fn norm_mxfp8_graph(rows_max: u64) -> Graph {
-    use tessera_graph::{DimExpr, Output, Weight as GWeight};
+    use tessera_graph::{DimExpr, Output};
     let mut g = linear(&[Dim::bounded(Rows, rows_max)], 4096, 4096);
     let args = &g.nodes[g.entries[0].outputs[0].node.0 as usize].args;
     let (inp, w1) = (args[0], args[1]);
     let ty = g.nodes[inp.0 as usize].ty.clone();
     let port = g.entries[0].inputs.len() as u32;
-    g.entries[0].inputs.push(Port {
-        role: Role::Logits,
-        ty: ty.clone(),
-    });
+    g.entries[0].inputs.push(logits(ty.clone()));
     let res = push_node(&mut g, Op::Input { entry: 0, port }, vec![], ty.clone());
     let add = Op::Row(Row(vec![Stage::Add]));
     let sum = push_node(&mut g, add, vec![inp, res], ty.clone());
-    let push_w = |g: &mut Graph, name: &str, ty: TensorType| {
-        let idx = g.weights.len() as u32;
-        let path = vec![PathSeg::Field(name.into())];
-        g.weights.push(GWeight {
-            path,
-            ty: ty.clone(),
-        });
-        push_node(g, Op::Weight(idx), vec![], ty)
-    };
     let norm_ty = TensorType::new(vec![DimExpr::Const(4096)], DType::F32);
-    let nw = push_w(&mut g, "norm", norm_ty);
+    let nw = push_weight(&mut g, &["norm"], norm_ty);
     let rms = Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-5 }]));
     let norm = push_node(&mut g, rms, vec![sum, nw], ty.clone());
     let w2_ty = g.nodes[w1.0 as usize].ty.clone();
-    let w2 = push_w(&mut g, "w2", w2_ty);
+    let w2 = push_weight(&mut g, &["w2"], w2_ty);
     let h = push_node(&mut g, Op::Matmul, vec![norm, w1], ty.clone());
     let y = push_node(&mut g, Op::Matmul, vec![h, w2], ty);
     g.entries[0].outputs = [y, sum]
@@ -488,7 +470,6 @@ fn mxfp8_edges_skip_prep() {
 }
 #[test]
 fn bf16_norm_blk_knobs() {
-    use tessera_graph::DimExpr;
     for bad in [
         "fast_mm_bf16:bf64_min_blocks=4",
         "fast_mm_bf16_sk:bf64_min_blocks=4",
@@ -545,20 +526,7 @@ fn bf16_norm_blk_knobs() {
     let r8_sk = wide("fast_mm_mxfp8_sk:splits=1,rows=16..16").0;
     assert_eq!(r8_sk, "tessera_mm_mxfp8_r8_sk");
     // Verify plan-Rows scoping when tensor rows are 2*Rows.
-    let scale_rows = |mut g: Graph| -> Graph {
-        let r2 = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
-        let rw = |ty: &mut TensorType| {
-            for d in &mut ty.shape.0 {
-                if *d == Rows.into() {
-                    *d = r2.clone();
-                }
-            }
-        };
-        g.entries[0].inputs.iter_mut().for_each(|i| rw(&mut i.ty));
-        g.nodes.iter_mut().for_each(|n| rw(&mut n.ty));
-        g
-    };
-    let g_tall_2r = scale_rows(linear(&rows, 512, 4096));
+    let g_tall_2r = rows_times(linear(&rows, 512, 4096), 2);
     for (r, want) in [(64, true), (128, false)] {
         let sp = format!("fast_mm_bf16:bf64_min_blocks=3,rows={r}..{r}");
         let mut t = pinned_tree(&g_tall_2r, 64, bf16.clone(), with_knobs(&[&sp]));
@@ -581,7 +549,7 @@ fn bf16_norm_blk_knobs() {
     let (ns0, nk0) = norm_src(&g_norm, 64, Knobs::default());
     let (ns1, nk1) = norm_src(&g_norm, 64, with_knobs(&["fast_norm_mxfp8:min_blocks=6"]));
     assert!(ns0 == mx8_source() && ns1.starts_with("#define MM_NORM_BLK 6\n") && nk0 != nk1);
-    let g_norm_2r = scale_rows(norm_mxfp8_graph(128));
+    let g_norm_2r = rows_times(norm_mxfp8_graph(128), 2);
     for (r, want) in [(64, true), (128, false)] {
         let sp = format!("fast_norm_mxfp8:min_blocks=5,rows={r}..{r}");
         let got = norm_src(&g_norm_2r, 64, with_knobs(&[&sp])).0;

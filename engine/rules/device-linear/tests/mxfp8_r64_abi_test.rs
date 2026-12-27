@@ -154,10 +154,8 @@ fn r64_smem_override_contract() {
         }
     }
     // Legacy override file does not match dynamic dbuf key.
-    let dir = tessera_testkit::scratch(&format!("r64-dbuf-abi-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let files: Overrides<String> = Overrides::new(dir.clone(), Backend::Cuda);
+    let dir = tessera_testkit::Scratch::new("r64-dbuf-abi");
+    let files: Overrides<String> = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     let legacy_key = "tessera_mm_mxfp8_r64";
     std::fs::write(files.path(legacy_key), "// legacy static override").unwrap();
     for key in &dbuf_keys {
@@ -168,7 +166,6 @@ fn r64_smem_override_contract() {
     std::fs::write(files.path(dbuf), "// dynamic override").unwrap();
     let hit = files.scan(dbuf, false, || "planned".to_string());
     assert!(matches!(hit, Some(Pending::Compile { .. })));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
 fn mxfp8_exact_rejects_prep() {

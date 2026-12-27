@@ -3,11 +3,12 @@ use crate::stacked::{
     FastStacked, lanes_source, stacked_needs, stacked_source, stacked_source_for,
 };
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Dim, Op, Pairs, Port, Role, Row, Stage, TensorType, View};
+use tessera_graph::{DType, Dim, Op, Pairs, Row, Stage, TensorType, View};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Limits, Pins, Platform, lower};
+use tessera_rule_cases::testing::logits;
 use tessera_testkit::graphs::push_node;
 fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
     FastStacked {
@@ -68,10 +69,7 @@ fn stacked_fuses_join_rope() {
     for (port, ty) in [(2, rot_ty.clone()), (3, pos_ty)] {
         let input = Op::Input { entry: 0, port };
         ins.push(push_node(&mut g, input, vec![], ty.clone()));
-        g.entries[0].inputs.push(Port {
-            role: Role::Logits,
-            ty,
-        });
+        g.entries[0].inputs.push(logits(ty));
     }
     let keys = g.entries[0].outputs[0].node;
     let perm_ty = TensorType::new(vec![Rows.into(), heads.into(), latent.into()], DType::F32);

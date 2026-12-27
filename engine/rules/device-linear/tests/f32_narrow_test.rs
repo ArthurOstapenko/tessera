@@ -3,7 +3,7 @@ mod common;
 use common::{cases, cuda_platform, floats_weight, parity, same, with_rms_x};
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Dim, Graph};
+use tessera_graph::{Dim, Graph};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
@@ -12,16 +12,9 @@ use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::linear;
 type Cases<'a> = &'a [(usize, usize, usize, &'a str)];
-/// `linear`, all F32 if `f32`, then optional RMS of x.
-fn mm_graph(f32: bool, n: u64, k: u64, rms: Option<f32>) -> Graph {
-    let mut g = linear(&[Dim::bounded(Rows, 2048)], k, n);
-    if f32 {
-        for node in &mut g.nodes {
-            node.ty.dtype = DType::F32;
-        }
-        g.weights[0].ty.dtype = DType::F32;
-        g.entries[0].inputs[0].ty.dtype = DType::F32;
-    }
+/// `linear`, then optional RMS of x.
+fn mm_graph(n: u64, k: u64, rms: Option<f32>) -> Graph {
+    let g = linear(&[Dim::bounded(Rows, 2048)], k, n);
     match rms {
         Some(eps) => with_rms_x(g, eps),
         None => g,
@@ -44,7 +37,7 @@ fn narrow_selection() {
             .on(cuda_plat("sm_120", 188, 1792e9, 0))
             .pinned(Pins::all(form(f32)));
         let steps = |rms, rows| {
-            let g = mm_graph(f32, n, k, rms);
+            let g = mm_graph(n, k, rms);
             lower(&g, 0, &[(Rows, rows)], &dev).unwrap().steps
         };
         for &rms in rmss {
@@ -61,7 +54,7 @@ fn narrow_selection() {
         assert!(f32 || steps(rmss[0], 128).len() >= 2);
     }
     // BF16 k%128 GEMV picks on sm_121, skips sm_75.
-    let g_k128 = mm_graph(false, 2560, 640, None);
+    let g_k128 = mm_graph(2560, 640, None);
     let first = |plat, pins| {
         let dev = Device::default().on(plat).pinned(pins);
         let steps = lower(&g_k128, 0, &[(Rows, 1)], &dev).unwrap().steps;
@@ -80,7 +73,7 @@ fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases
     };
     let mut rng = Noise(seed);
     for &(rows, n, k, want) in cases {
-        let g = mm_graph(f32, n as u64, k as u64, rms);
+        let g = mm_graph(n as u64, k as u64, rms);
         let dev = Device::guess(&cfg)
             .on(plat.clone())
             .pinned(Pins::all(form(f32)));

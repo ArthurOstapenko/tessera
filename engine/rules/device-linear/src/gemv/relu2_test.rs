@@ -44,7 +44,6 @@ fn rocm_clamped_relu2() {
         }
         let want = form.roundtrip(&want);
         let (diff, cos) = (max_abs_diff(&got, &want), cosine_f32(&got, &want));
-        println!("{} max_abs={diff} cos={cos}", form.name());
         assert!(diff < 1e-4 && cos > 0.99999);
     }
 }

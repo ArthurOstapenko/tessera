@@ -1,8 +1,6 @@
 //! CUDA sigmoid/tanh, gated epilogue, and 128x128 BF16 matmul tests.
 mod common;
-use common::{
-    cases, cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same, tuned,
-};
+use common::{cases, cuda_platform, device_run, floats_weight, parity, same};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::{Act, Dim, DimName::Rows, F16, Graph, Stage};
@@ -12,7 +10,8 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Platform, Settings, Site, Weight, lower};
 use tessera_mem::trellis;
-use tessera_rule_cases::testing::cuda::cuda_plat;
+use tessera_rule_cases::testing::cuda::{cuda_plat, opt_bf16_x, pack_wt as packed_weight};
+use tessera_rule_cases::testing::tuned;
 use tessera_testkit::graphs::{linear, with_bf16_x, with_epi, with_stage};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 fn gated_graph(k: u64, n: u64, act: Option<Act>, gated: bool) -> Graph {
@@ -59,8 +58,7 @@ fn cuda_epi_selection() {
     let big = "tessera_mm_bf128x128";
     let (wide, tall) = ("tessera_mm_bf128", "tessera_mm_bf64");
     let check_ent = |k, n, m, act, g, xb, d, want| {
-        let b = gated_graph(k, n, act, g);
-        let gr = if xb { with_bf16_x(b) } else { b };
+        let gr = opt_bf16_x(gated_graph(k, n, act, g), xb);
         let plan = lower(&gr, 0, &[(Rows, m)], d).unwrap();
         assert_eq!(plan.steps[0].kernel.source().entry(), want);
     };
@@ -70,7 +68,7 @@ fn cuda_epi_selection() {
     check_ent(256, 256, 2048, None, false, true, &dev, wide);
     check_ent(512, 4304, 192, None, false, true, &dev, wide);
     check_ent(512, 256, 4096, None, false, true, &sdev, tall);
-    let dev_big48 = tuned(dev.clone(), &["fast_mm_bf16:bf128x128_min_ctas=48"]);
+    let dev_big48 = tuned(&dev, &["fast_mm_bf16:bf128x128_min_ctas=48"]);
     for n in [256, 336, 480] {
         check_ent(256, n, 4096, None, false, true, &dev, wide);
         check_ent(256, n, 4096, None, false, true, &dev_big48, big);
@@ -114,10 +112,7 @@ fn cuda_epi_gpu_parity() {
     let big = Some(bf128);
     let mut check = |k, n, m, act, gated, (xb, yb), we: Option<&str>| {
         let base = gated_graph(k, n, act, gated);
-        let g = match xb {
-            true => with_bf16_x(base.clone()),
-            false => base.clone(),
-        };
+        let g = opt_bf16_x(base.clone(), xb);
         let mut pins = Pins::default().pin("w", BF16_FORM);
         if yb {
             pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
@@ -125,7 +120,7 @@ fn cuda_epi_gpu_parity() {
         let mut dev = Device::default().on(plat.clone()).pinned(pins);
         if we == big {
             dev = tuned(
-                dev.favoring("fast_mm"),
+                &dev.favoring("fast_mm"),
                 &["fast_mm_bf16:bf128x128_min_ctas=48"],
             );
         }
@@ -173,7 +168,7 @@ fn cuda_epi_gpu_parity() {
         .site(Site::Matmul, BF16_FORM)
         .outputs(BF16_FORM);
     let sdev = tuned(
-        Device::default().on(plat).pinned(sp),
+        &Device::default().on(plat).pinned(sp),
         &["fast_mm_bf16:bf128x128_min_ctas=48"],
     );
     for (k, n, m) in [(6144usize, 1152usize, 1157usize), (6144, 1168, 1152)] {
@@ -208,10 +203,7 @@ fn dense_parity(
 ) {
     let (k, n, m, mode, x_bf16, y_bf16) = shape;
     let base_g = with_epi(linear(&[Dim::bounded(Rows, 2048)], k, n), mode);
-    let mut g = base_g.clone();
-    if x_bf16 {
-        g = with_bf16_x(g);
-    }
+    let g = opt_bf16_x(base_g.clone(), x_bf16);
     let mut pins = Pins::all(form);
     if (mode & 16) != 0 {
         pins = pins.pin("bias", BF16_FORM);
@@ -227,7 +219,7 @@ fn dense_parity(
     if form.name() == "int4_g32" || form.name().starts_with("rocmfp") {
         dev = dev.favoring("fast_mm").requiring_favored(true);
     }
-    let dev = tuned(dev, knobs);
+    let dev = tuned(&dev, knobs);
     let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
     let tag = format!("{} {m}x{n}x{k} m={mode} x={x_bf16} y={y_bf16}", form.name());
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -243,9 +235,7 @@ fn dense_parity(
     let (mut ins, mut ws) = (vec![x_pair(mu, k as usize, x_bf16, rng)], vec![w]);
     if matches!(mode & 15, 2 | 6 | 7 | 8) {
         if (mode & 16) != 0 {
-            let bias = BF16_FORM.roundtrip(&draw(nu, 0.25, rng));
-            let packed = Weight::Packed(BF16_FORM, BF16_FORM.pack(&bias));
-            ws.push((Tensor::f32(vec![nu], bias), packed));
+            ws.push(packed_weight(BF16_FORM, vec![nu], rng));
         } else {
             ins.push(same(vec![nu], 0.25, rng));
         }
@@ -305,7 +295,7 @@ fn cuda_dense_parity() {
     let tune_i4 = |dev, ks, tc| {
         let s = format!("fast_mm_int4_sk:splits={ks}");
         let kn = [s.as_str(), "fast_mm_int4:r8_tc=1"];
-        tuned(dev, &kn[..1 + tc as usize])
+        tuned(&dev, &kn[..1 + tc as usize])
     };
     for (k, n, m, mode, xb, ks, tc, want) in cases![
         (2816u64, 2048u64, 4u64, 0u8, true, 1u32, true, r8tc); (2816, 2048, 8, 8 | 16, true, 1, true, r8tc);
@@ -315,8 +305,7 @@ fn cuda_dense_parity() {
         (1280, 2048, 16, 0, false, 1, false, r16)
     ] {
         let base_g = with_epi(linear(&[Dim::bounded(Rows, 64)], k, n), mode);
-        let b = base_g.clone();
-        let g = if xb { with_bf16_x(b) } else { b };
+        let g = opt_bf16_x(base_g.clone(), xb);
         let mut pins = Pins::all(i4);
         if (mode & 16) != 0 {
             pins = pins.pin("bias", BF16_FORM);
@@ -329,9 +318,7 @@ fn cuda_dense_parity() {
         let mut ws = vec![floats_weight(i4, vec![nu, k as usize], 0.5, &mut rng)];
         let mut ins = vec![x_pair(mu, k as usize, xb, &mut rng)];
         if (mode & 16) != 0 {
-            let b = BF16_FORM.roundtrip(&draw(nu, 0.25, &mut rng));
-            let pk = Weight::Packed(BF16_FORM, BF16_FORM.pack(&b));
-            ws.push((Tensor::f32(vec![nu], b), pk));
+            ws.push(packed_weight(BF16_FORM, vec![nu], &mut rng));
         }
         if matches!(mode & 15, 1 | 8) {
             ins.push(same(vec![mu, nu], 0.5, &mut rng));
@@ -352,8 +339,7 @@ fn cuda_dense_parity() {
         (12, 1024, false, true, false, 2.0f32.powi(-26), 1.0, 1, r16)
     ] {
         let n = if ks > 1 { 512usize } else { 2048usize };
-        let base = linear(&[Dim::bounded(Rows, 64)], k as u64, n as u64);
-        let g = if xb { with_bf16_x(base) } else { base };
+        let g = opt_bf16_x(linear(&[Dim::bounded(Rows, 64)], k as u64, n as u64), xb);
         let dev = tune_i4(if use_bf16 { d_bf16.clone() } else { d0.clone() }, ks, tc);
         let pl = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         assert_eq!(pl.steps.len(), 1 + (ks > 1) as usize);

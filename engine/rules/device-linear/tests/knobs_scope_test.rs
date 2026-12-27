@@ -54,9 +54,6 @@ impl Case<'_> {
         let meta = fixed_meta(s).1.to_owned();
         (s.kernel.load_key(), s.launches()[0].shape, meta)
     }
-    fn info(&self, sz: &[(DimName, u64)], arch: &str, sp: &str) -> (Option<u64>, Shape, String) {
-        self.info_c(sz, arch, sp, Compute::Exact)
-    }
     fn check_c(
         &self,
         h: &[(DimName, u64)],
@@ -98,7 +95,7 @@ fn gemv_scope() {
         let sp =
             format!("{nm}:warps=4,rows=1..1,chip=sm_120;{nm}:min_blocks=2,rows=1..1,chip=sm_120");
         let tuned = c.check(&h, &m, cs, &sp, &format!("#define {blk} 2"));
-        assert_ne!(c.info(&h, cs[0], "").1, tuned);
+        assert_ne!(c.info_c(&h, cs[0], "", Compute::Exact).1, tuned);
     }
     let ent = |r, a, bw, sp: &str| {
         let p = lower(&g, 0, &[(Rows, r)], &dev(a, bw, "bf16", "fast_gemv", sp)).unwrap();
