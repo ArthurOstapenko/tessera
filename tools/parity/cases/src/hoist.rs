@@ -5,7 +5,8 @@ use tessera_graph::{DimName, Graph, PathSeg};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
 use tessera_lower::{
-    Cache, Compute, Device, Pins, Plan, Platform, Recipe, Settings, Step, View, Wants, lower,
+    Cache, Cluster, Compute, Device, Pins, Plan, Platform, Recipe, Settings, Step, View, Wants,
+    lower,
 };
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff, weights_with};
@@ -290,7 +291,7 @@ pub fn check_dflash_entry1(
 /// Checks TP=2 DFlash Entry 1 scatter fusion on rank zero.
 pub fn check_dflash_tp2(g: &Graph, sizes: &[(DimName, u64)], rope_layers: usize) {
     let dev = bf16_cuda("sm_121", None)
-        .zoned(crate::pair())
+        .zoned(Cluster::two("a", "b"))
         .ranked(vec![0, 1])
         .as_rank(0);
     assert_entry1_scatter(g, sizes, &dev, rope_layers, 0, "sm_121/tp2");
@@ -466,93 +467,4 @@ pub fn assert_bit_exact(cases: &[(&str, Graph, u64)]) {
         assert!(fs.iter().all(|v| v.is_finite()), "{name}: not finite");
         assert!(!exact_bits() || hash == *want, "{name}");
     }
-}
-
-/// Verifies Flash TP=2 SP BF16 indexer score lowering.
-pub fn check_indexer_bf16(sh: &Graph, ow: &Graph) {
-    use tessera_lower::{Backend::Cuda, Cluster, Source, ZoneKind::Gpu, form::FP8_FORM};
-
-    let pins = Pins::all(BF16_FORM).kept(FP8_FORM);
-    let tune = |mut d: Device, k: &str| {
-        d.knobs.parse(k).unwrap();
-        d
-    };
-    let mk = |a| {
-        let d = cuda_preset(a, pins.clone(), None);
-        d.zoned(Cluster::mesh(2, Gpu)).ranked(vec![0, 1]).as_rank(0)
-    };
-    let (dev, sm120) = (mk("sm_121"), mk("sm_120"));
-    assert!(
-        dev.knobs
-            .clone()
-            .parse("fast_indexer:bf16_scores=2")
-            .is_err()
-    );
-    let low = |g, r, d: &Device| {
-        let sz = [(Seqs, 1), (Rows, r), (Context, 131_072)];
-        Cache::default()
-            .upto(g, 0, &sz, &[Context], d)
-            .unwrap()
-            .0
-            .clone()
-    };
-    let src = |s: &Step| match s.kernel.source() {
-        Source::Fixed { text, .. } => text[Cuda],
-        Source::Made(_) => "",
-    };
-    let all_f = |p: &Plan, r, wr, f| {
-        p.steps.iter().all(|s| {
-            let sl = if wr { s.write } else { s.reads[0] };
-            s.rule != r || sl.form.name() == f
-        })
-    };
-    let chk = |p: &Plan, bf, tk: &str| {
-        let (wf, mut n, mut bytes) = (if bf { "bf16" } else { "f32" }, (0, 0), 0);
-        for s in &p.steps {
-            if s.rule == "fast_indexer" {
-                n.0 += 1;
-                bytes = s.write.form.bytes(s.write.len);
-                let t = src(s);
-                assert_eq!(
-                    (s.write.form.name(), t.contains("#define Y_BF16 1")),
-                    (wf, bf)
-                );
-                assert!(t.contains("#define IDX_SKIP_TAIL 1"));
-            } else if s.rule == "fast_top_k" {
-                n.1 += 1;
-                assert_eq!(
-                    (s.reads[0].form.name(), s.kernel.source().entry()),
-                    (wf, tk)
-                );
-                assert_eq!(src(s).contains("#define TOPK_BF16 1"), bf);
-            }
-        }
-        assert_eq!(n, (12, 12));
-        bytes
-    };
-    for (g, r) in [(sh, 1), (ow, 16)] {
-        let p = low(g, r, &dev);
-        assert!(all_f(&p, "fast_indexer", true, "f32") && all_f(&p, "fast_top_k", false, "f32"));
-    }
-    let pf = low(ow, 2048, &dev);
-    let q8 = pf
-        .steps
-        .iter()
-        .filter(|s| s.kernel.source().entry() == "tessera_indexer_qt8_mx8");
-    assert_eq!(q8.count(), 12);
-    let b_on = chk(&pf, true, "tessera_topk_bf16_row_full");
-    let off = tune(dev.clone(), "fast_indexer:bf16_scores=0");
-    let b_off = chk(&low(ow, 2048, &off), false, "tessera_topk_row_full");
-    assert_eq!((b_on, b_on * 2), (2048 * 131_072 * 2, b_off));
-    chk(&low(ow, 2048, &sm120), false, "tessera_topk_row");
-    let s_on = tune(sm120, "fast_indexer:bf16_scores=1");
-    chk(&low(ow, 2048, &s_on), true, "tessera_topk_bf16_row");
-    let no_tk = tune(dev.clone(), "fast_top_k:min_width=262144");
-    assert!(all_f(&low(ow, 2048, &no_tk), "fast_indexer", true, "f32"));
-    assert!(all_f(
-        &low(ow, 2048, &dev.without("fast_indexer")),
-        "fast_top_k",
-        false,
-        "f32"
-    ));
 }

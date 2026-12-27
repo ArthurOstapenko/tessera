@@ -34,6 +34,7 @@ members = [
     "tools/ling32_moonshots",
     "tools/load",
     "tools/parity",
+    "tools/parity/cases",
     "tools/publish",
     "tools/ranks",
     "tools/references",

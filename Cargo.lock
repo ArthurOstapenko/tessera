@@ -4235,6 +4235,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-parity-cases"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-engine",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-platform"
 version = "0.1.0"
 dependencies = [

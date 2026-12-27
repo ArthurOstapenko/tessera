@@ -324,6 +324,8 @@ for offline analysis.
 <tr><td>&emsp;<a href="tools/ling32_moonshots">ling32_moonshots/</a></td><td>tessera-ling32-moonshots</td><td>Exact Ling-3.2-Flash moonshot prototypes and randomized verification harnesses</td></tr>
 <tr><td>&emsp;<a href="tools/load">load/</a></td><td>tessera-load</td><td>Drives concurrent requests against tessera-serve and reports throughput</td></tr>
 <tr><td>&emsp;<a href="tools/parity">parity/</a></td><td>tessera-parity</td><td>Every model against its reference, the interpreter and the device</td></tr>
+<tr><td colspan="3">&emsp;<a href="tools/parity"><b>parity/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="tools/parity/cases">cases/</a></td><td>tessera-parity-cases</td><td>Engine and lowering cases that run across models</td></tr>
 <tr><td>&emsp;<a href="tools/publish">publish/</a></td><td>tessera-publish</td><td>Merges the workspace crates into the crates that go to crates.io</td></tr>
 <tr><td>&emsp;<a href="tools/ranks">ranks/</a></td><td>tessera-ranks</td><td>Runs one rank of a sharded Qwen3 forward pass, joined over TCP</td></tr>
 <tr><td>&emsp;<a href="tools/references">references/</a></td><td>tessera-references</td><td>Fetches the reference files the parity tests read</td></tr>

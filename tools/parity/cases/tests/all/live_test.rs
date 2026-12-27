@@ -8,7 +8,7 @@ use tessera_models::hy4::{self, PlainLatent, dfly};
 use tessera_models::keys::{Keys, Offered};
 use tessera_models::shared::Swiglu;
 use tessera_models::{mla, mtp};
-use tessera_parity::{
+use tessera_parity_cases::{
     check_dflash_live, check_dfly_live, check_dual_live, check_mtp_live, check_mtp_recurrent,
     check_mtp_visual, check_visual_live, live_sequences,
 };

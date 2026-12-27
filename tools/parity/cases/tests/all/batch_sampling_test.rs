@@ -15,7 +15,7 @@ use tessera_models::decoder::{Config, stepper};
 use tessera_models::inkling2::{self, Plain};
 use tessera_models::nemotron_h;
 use tessera_models::shared::Swiglu;
-use tessera_parity::{
+use tessera_parity_cases::{
     batch_all_nan_parity, batch_bounded_heads_parity, batch_cast_mask_err,
     batch_edit_overflow_parity, batch_empty_mask_parity, batch_exact_parity,
     batch_form_owner_parity, batch_fp8_nan_parity, batch_gpu_dualhead, batch_gpu_heads,

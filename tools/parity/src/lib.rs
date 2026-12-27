@@ -3,53 +3,27 @@
 // Linking these registers their lowering rules.
 use tessera_rules as _;
 
-mod bounded;
-mod bounded_guards;
-mod col_scale;
 mod composite;
 pub mod detect;
 pub mod ds41_vision;
 mod golden;
 mod gpu;
-mod hoist;
-mod live;
 pub mod plain;
 mod resident;
-mod sampling;
 mod shard;
 mod step;
 pub mod yolo26;
 
-pub use bounded::{
-    assert_logits_exact, bounded_bias_gate, bounded_bias_reupload, bounded_check_mla_plan,
-    bounded_check_presets, bounded_check_qsa_prune, bounded_check_rewrite_guards,
-    bounded_compact_batch, bounded_compact_nope, bounded_reuse_prefix, frame,
-};
-pub use col_scale::check_col_scale;
 pub use composite::{fused, fused_mxfp8, fused_rank, kda_gates_lower, steppers_fuse, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
-pub use hoist::{
-    assert_bit_exact, check_bf16_mxfp8, check_dflash_entry1, check_dflash_lower, check_dflash_tp2,
-    check_dfly_lower, check_entry1_parity, check_indexer_bf16, check_kda_multi,
-    check_mistral5_lower, check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
-};
-pub use live::{
-    check_dflash_live, check_dfly_live, check_dual_live, check_mtp_live, check_mtp_recurrent,
-    check_mtp_visual, check_visual_live, live_sequences,
-};
 pub use resident::{
     check_l2_strip, check_l2_strip_live, check_l2_strip_q8, launches, rank_plan, taken,
 };
-pub use sampling::{
-    batch_all_nan_parity, batch_bounded_heads_parity, batch_cast_mask_err,
-    batch_edit_overflow_parity, batch_empty_mask_parity, batch_exact_parity,
-    batch_form_owner_parity, batch_fp8_nan_parity, batch_gpu_dualhead, batch_gpu_heads,
-    batch_hold_fast, batch_hold_sparse_tie, batch_mixed_fast, batch_no_logits_guard,
-    batch_off_parity, batch_short_bits_parity, batch_stop_oov_parity, batch_stripped_mask_parity,
+pub use shard::{
+    check_indexer_bf16, pair, shards, sliced_k_head, sliced_k_rules, step_ranks, step_ranks_moe,
 };
-pub use shard::{pair, shards, sliced_k_head, sliced_k_rules, step_ranks, step_ranks_moe};
 pub use step::steps;
 
 use tessera_bundle::names::{repo, resolve};

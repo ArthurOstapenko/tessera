@@ -2,7 +2,7 @@
 
 use tessera_graph::DimName::{self, Context, Picks, Rows, Seqs};
 use tessera_models::{dflash, gemma4, glm53f, hy4, inkling2, kimi_k31, mistral5, qwen4_exp};
-use tessera_parity::{
+use tessera_parity_cases::{
     assert_bit_exact, check_bf16_mxfp8, check_dflash_entry1, check_dflash_lower, check_dflash_tp2,
     check_dfly_lower, check_entry1_parity, check_kda_multi, check_mistral5_lower,
     check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,

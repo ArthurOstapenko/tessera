@@ -1,6 +1,6 @@
 //! GPU parity tests for trellis `EPI_COL_SCALE` gated residual.
 
-use tessera_parity::check_col_scale;
+use tessera_parity_cases::check_col_scale;
 
 #[test]
 fn trellis_col_scale_parity() {

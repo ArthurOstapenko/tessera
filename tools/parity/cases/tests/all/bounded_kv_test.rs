@@ -8,7 +8,7 @@ use tessera_models::decoder::{self, Scales};
 use tessera_models::rope_scale::Scaled;
 use tessera_models::shared::{Stack, Swiglu};
 use tessera_models::{gemma4, glm53f, inkling2, mla, qwen4_exp};
-use tessera_parity::{
+use tessera_parity_cases::{
     assert_logits_exact, bounded_bias_gate, bounded_bias_reupload, bounded_check_mla_plan,
     bounded_check_presets, bounded_check_qsa_prune, bounded_check_rewrite_guards,
     bounded_compact_batch, bounded_compact_nope, bounded_reuse_prefix, frame,
