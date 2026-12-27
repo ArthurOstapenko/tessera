@@ -8,7 +8,7 @@ mod common;
 
 use common::{
     HOST_BIT, SKIP, assert_close, assert_out, find_entry, pack_feeds,
-    ragged_gqa256_graph as ragged_graph,
+    ragged_gqa256_graph as ragged_graph, snap_fp8,
 };
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{DType, Graph, Op};
@@ -116,12 +116,6 @@ fn gqa256_fp8_io_variants() {
             }
         }
     }
-}
-
-fn snap_fp8(t: Tensor) -> Tensor {
-    let vals = t.floats().unwrap().iter();
-    let snapped = vals.map(|&x| (x.clamp(-3.0, 3.0) * 4.0).round() * 0.25);
-    Tensor::f32(t.shape.clone(), snapped.collect())
 }
 
 fn snap_nvfp4(t: Tensor) -> Tensor {

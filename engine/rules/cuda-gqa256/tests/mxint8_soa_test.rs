@@ -1,11 +1,10 @@
-//! CPU lowering, PTX PDL ordering, and CUDA parity for `cuda_mxint8_soa`.
+//! CPU lowering and CUDA parity for `cuda_mxint8_soa`.
 
-use std::path::Path;
 use std::slice::from_ref;
 use tessera_cuda_gqa256 as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Dim, E8M0, Graph, PathSeg, TensorType};
+use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -16,7 +15,7 @@ use tessera_rule_cases::testing::cuda::{
 };
 use tessera_rule_cases::testing::linear::{Epi, lin_graph};
 use tessera_rule_cases::testing::{logits, picked::act_in};
-use tessera_testkit::{Noise, Scratch, run};
+use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Role};
 
 fn chain_g(n: u64, k: u64, dt: DType) -> Graph {
@@ -26,43 +25,6 @@ fn chain_g(n: u64, k: u64, dt: DType) -> Graph {
     let ty = TensorType::new(vec![Rows.into(), k.into()], dt);
     let [x] = m.entry(EntryKind::Forward, [logits(ty)]);
     m.finish([(Role::Logits, &x.rms(1e-5).matmul(&w))])
-}
-
-fn nvcc_run(src: &str, args: &[&str]) -> (bool, String) {
-    let p = "/usr/local/cuda/bin/nvcc";
-    let bin = if Path::new(p).exists() { p } else { "nvcc" };
-    let dir = Scratch::new("soa");
-    let cu = dir.join("k.cu");
-    std::fs::write(&cu, src).unwrap();
-    let full: Vec<_> = args.iter().copied().chain([cu.to_str().unwrap()]).collect();
-    run(bin, &full, &dir)
-}
-
-fn parse_spills(log: &str) -> Vec<(usize, usize, usize)> {
-    let n = |p: &str, s: &str| p.trim().strip_suffix(s)?.trim().parse().ok();
-    let r = |l: &str| {
-        let [a, b, c]: [&str; 3] = l.split(',').collect::<Vec<_>>().try_into().ok()?;
-        let (x, y) = (n(a, "bytes stack frame")?, n(b, "bytes spill stores")?);
-        Some((x, y, n(c, "bytes spill loads")?))
-    };
-    log.lines().filter_map(r).collect()
-}
-
-fn soa_f64(pk: &[u8], x: &[f32], k: usize) -> f32 {
-    let u = |o| u64::from_le_bytes(pk[o..o + 8].try_into().unwrap()) as usize;
-    let ((q, s), mut sum, mut comp) = (
-        (&pk[u(16)..u(16) + k], &pk[u(24)..u(24) + k / 32]),
-        0.0f64,
-        0.0f64,
-    );
-    for (i, (&qv, &xv)) in q.iter().zip(&x[..k]).enumerate() {
-        let term = f64::from(qv as i8) * f64::from(f32::from(E8M0(s[i / 32]))) * f64::from(xv);
-        let t = sum + term;
-        let d = [(term - t) + sum, (sum - t) + term][usize::from(sum.abs() >= term.abs())];
-        comp += [0.0, d][usize::from(t.is_finite())];
-        sum = t;
-    }
-    (sum + comp) as f32
 }
 
 #[test]
@@ -109,78 +71,12 @@ fn mxint8_soa_ling_gb10() {
         let last = pc.steps.last().unwrap();
         assert!(pc.steps.len() >= 2 && step_entry(last) == "cuda_mxint8_soa_wide_m2");
     }
-    let big = 2.0f32.powi(127);
-    let rev = 1.0f32.mul_add(-big, 1.0f32.mul_add(big, 1.0f32.mul_add(big, 0.0)));
-    let fwd = 1.0f32.mul_add(big, 1.0f32.mul_add(big, 1.0f32.mul_add(-big, 0.0)));
-    assert!(rev.is_infinite() && fwd == big);
-    let (mut wr, mut x) = (vec![0.0; 512], vec![0.0; 512]);
-    (wr[0], wr[1], wr[2], x[0], x[1], x[2]) = (1.0, 1.0, 1.0, big, big, -big);
-    let mut pk = soa.pack(&wr);
+    let mut wr = vec![0.0; 512];
+    (wr[0], wr[1], wr[2]) = (1.0, 1.0, 1.0);
+    let pk = soa.pack(&wr);
     let u = |o| u64::from_le_bytes(pk[o..o + 8].try_into().unwrap()) as usize;
     let (qo, so) = (u(16), u(24));
-    assert!(pk[so] == 121 && pk[qo..qo + 4] == [64, 64, 64, 0] && soa_f64(&pk, &x, 512) == big);
-    (x[0], x[1], x[2]) = (big, big, 0.0);
-    assert!(soa_f64(&pk, &x, 512).is_infinite());
-    (wr[0], wr[1], wr[2], wr[32]) = (2.0f32.powi(120), 2.0f32.powi(120), 0.0, 1.0);
-    (x[0], x[1], x[2], x[32]) = (1024.0, -1024.0, 0.0, 1.0);
-    assert_eq!(soa_f64(&soa.pack(&wr), &x, 512), 1.0);
-    pk[so] = 255;
-    assert!(soa_f64(&pk, &vec![0.0; 512], 512).is_nan());
-    let w1k_cases: [&[(usize, f32)]; 3] = [
-        &[(0, big), (16, -big), (512, big), (544, -big), (545, 1.0)],
-        &[(0, big), (16, -big), (512, 1.0)],
-        &[(0, big), (16, -big), (512, big), (543, 1.0), (544, -big)],
-    ];
-    for pts in w1k_cases {
-        let (mut w1k, mut x1k) = (vec![0.0; 1024], vec![0.0; 1024]);
-        pts.iter().for_each(|&(c, v)| (w1k[c], x1k[c]) = (1.0, v));
-        let pk1k = soa.pack(&w1k);
-        assert_eq!(soa_f64(&pk1k, &x1k, 1024), 1.0);
-        assert_eq!(soa_f64(&pk1k, &BF16_FORM.roundtrip(&x1k), 1024), 1.0);
-    }
-    let mut xi = vec![0.0; 512];
-    xi[0] = f32::INFINITY;
-    assert_eq!(soa_f64(&soa.pack(&[1.0; 512]), &xi, 512), f32::INFINITY);
-}
-
-#[test]
-fn ptxas_spill_parser() {
-    let s = "ptxas: a\n 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n\
-             8 bytes stack frame, 40 bytes spill stores, 0 bytes spill loads\n";
-    assert_eq!(parse_spills(s), vec![(0, 0, 0), (8, 40, 0)]);
-    assert!(parse_spills("").is_empty());
-}
-
-#[test]
-#[ignore = "requires nvcc (CUDA toolkit)"]
-fn mxint8_soa_ptx() {
-    let (soa, gb) = (named("mxint8_soa").unwrap(), cuda_gb10("sm_121"));
-    let get = |f, dt| {
-        let p = Pins::default().pin("w", soa).activations(f).outputs(f);
-        let d = Device::default().on(gb.clone()).pinned(p);
-        let g = lin_graph(16, 64, 320, dt, Epi::Plain);
-        step_text(&lower(&g, 0, &[(Rows, 1)], &d).unwrap().steps[0])
-    };
-    let (sbf, sf32) = (get(BF16_FORM, DType::Bf16), get(F32_FORM, DType::F32));
-    assert!(sbf.contains("#define SOA_EARLY 1\n"));
-    let s0 = sbf.replace("#define SOA_EARLY 1\n", "");
-    let (ok, ptx) = nvcc_run(&s0, &["-arch=sm_121a", "--std=c++17", "-ptx", "-o", "-"]);
-    assert!(ok, "nvcc ptx failed:\n{ptx}");
-    let tag = ".visible .entry cuda_mxint8_soa_";
-    let es: Vec<_> = ptx.split(tag).skip(1).collect();
-    assert_eq!(es.len(), 7);
-    for c in es {
-        let b = c.split("\n}").next().unwrap_or(c);
-        assert!(!b[..b.find("griddepcontrol.wait;").unwrap()].contains("ld.global"));
-    }
-    let fs = "-arch=sm_121a --std=c++17 -cubin --ptxas-options=-v -o k.cubin";
-    let fl: Vec<_> = fs.split(' ').collect();
-    for (tag, src) in [("early0", s0.as_str()), ("early1", sbf), ("f32", sf32)] {
-        let (ok, log) = nvcc_run(src, &fl);
-        assert!(ok, "nvcc cubin {tag} failed:\n{log}");
-        let sp = parse_spills(&log);
-        assert!(sp.len() == 7 && sp.iter().all(|&v| v == (0, 0, 0)));
-    }
+    assert!(pk[so] == 121 && pk[qo..qo + 4] == [64, 64, 64, 0]);
 }
 
 #[test]

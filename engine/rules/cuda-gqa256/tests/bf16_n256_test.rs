@@ -251,7 +251,6 @@ fn bf16_knobs() {
         .find(|s| s.kernel.name().starts_with(N256))
         .expect("bf16_n256 step");
     assert_eq!(step.kernel.needs().dynamic_shared, 43_008);
-    assert!(step.kernel.needs().dynamic_shared <= 49_152);
 }
 
 #[test]

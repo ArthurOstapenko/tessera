@@ -15,7 +15,7 @@ use tessera_lower::{
     form::{BF16_FORM, F32_FORM, FP8_FORM, Load},
     kept, lower,
 };
-use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, with_knobs};
 use tessera_run::{Backed, HostPool, open};
 
 use common::{
@@ -594,20 +594,9 @@ fn check_fp8_predecode(settings: &tessera_lower::Settings) {
     ];
     let ins = common::pack_feeds(qkv, ids, slots, pos, 32);
     let sizes = [(Seqs, 1), (Context, 32), (Rows, 20)];
-    let mut dev0 = exact_dev(settings, FP8_FORM);
-    dev0.knobs
-        .parse("fast_gqa256_f32_attend:min_groups=1")
-        .unwrap();
-    dev0.knobs
-        .parse("fast_gqa256_f32_attend:fp8_predecode=0")
-        .unwrap();
-    let mut dev1 = exact_dev(settings, FP8_FORM);
-    dev1.knobs
-        .parse("fast_gqa256_f32_attend:min_groups=1")
-        .unwrap();
-    dev1.knobs
-        .parse("fast_gqa256_f32_attend:fp8_predecode=1")
-        .unwrap();
+    let kn = |p: &[&str]| with_knobs(exact_dev(settings, FP8_FORM), "fast_gqa256_f32_attend", p);
+    let dev0 = kn(&["min_groups=1", "fp8_predecode=0"]);
+    let dev1 = kn(&["min_groups=1", "fp8_predecode=1"]);
     let want = run_f32(settings, &dev0, &g, &sizes, &ins);
     let got = run_f32(settings, &dev1, &g, &sizes, &ins);
     assert_out("fp8_predecode", &got, &want, 1.0e-6);

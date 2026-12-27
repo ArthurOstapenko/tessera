@@ -1,3 +1,4 @@
+use std::slice::from_ref;
 use tessera_cuda_gqa256 as _;
 use tessera_cuda_linear as _;
 use tessera_cuda_rocm_trellis as _;
@@ -11,14 +12,13 @@ use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
 use tessera_lower::{Cluster, Compute, Device, Pins, Plan, Site, Source, Weight, ZoneKind, lower};
 use tessera_mem::trellis;
 use tessera_rule_cases::testing::{
     cuda::cuda_asked, cuda::cuda_runner, cuda::opt_bf16_x, cuda::push_f32_weight, cuda::rule_steps,
-    cuda::step_entry, cuda::step_text, cuda::without_prefix, grid, names,
+    cuda::step_entry, cuda::step_text, cuda::without_prefix, grid, names, run_on,
 };
-use tessera_run::open;
 use tessera_testkit::graphs::{linear, moe_routed, push_node, push_relu2};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 
@@ -367,8 +367,13 @@ fn parity_plans(gpu: &Platform, (k, h): (u64, u64), dn: bool, m: u64, bf: bool) 
     [plan, uplan]
 }
 
-fn make_mul1(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, Tensor) {
-    let form = named("trellis_k4_mul1_rot").unwrap();
+fn make_mul1(
+    form: &'static dyn Load,
+    k: usize,
+    n: usize,
+    side: u32,
+    rng: &mut Noise,
+) -> (Vec<u8>, Tensor) {
     let codes: Vec<_> = (0..n * k / 2).map(|_| rng.word() as u8).collect();
     let mut b = trellis::packed(k, n, side, &codes);
     b.extend((0..k + n).flat_map(|i| F16::from(0.75 + (i % 7) as f32 / 8.0).0.to_le_bytes()));
@@ -378,22 +383,14 @@ fn make_mul1(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, Tensor
 /// Up and, with `dn`, down weights: f32 and packed.
 fn mul1_weights(k: usize, h: usize, dn: bool, rng: &mut Noise) -> (Vec<Tensor>, Vec<Weight>) {
     let mul1 = named("trellis_k4_mul1_rot").unwrap();
-    let (b0, w0) = make_mul1(k, h, 0, rng);
+    let (b0, w0) = make_mul1(mul1, k, h, 0, rng);
     let (mut ws, mut pk) = (vec![w0], vec![Weight::Packed(mul1, b0)]);
     if dn {
-        let (b1, w1) = make_mul1(h, k, 2, rng);
+        let (b1, w1) = make_mul1(mul1, h, k, 2, rng);
         ws.push(w1);
         pk.push(Weight::Packed(mul1, b1));
     }
     (ws, pk)
-}
-
-fn eval_packed(plan: Plan, set: &tessera_lower::Settings, pk: &[Weight], x: &Tensor) -> Tensor {
-    let mut r = open(plan, set).unwrap();
-    for (i, w) in pk.iter().enumerate() {
-        r.load_weight(i as u32, w).unwrap();
-    }
-    r.run(&[x.view()]).unwrap().remove(0)
 }
 
 #[test]
@@ -446,8 +443,8 @@ fn cuda_parity() {
             let ry = run(&r2_graph(k as u64, h as u64, dn), &ws, 0, &[xr])
                 .unwrap()
                 .remove(0);
-            let got = eval_packed(plan, &set, &pk, &xg);
-            let unf = eval_packed(uplan, &set, &pk, &xg);
+            let got = run_on(plan, &set, &pk, from_ref(&xg));
+            let unf = run_on(uplan, &set, &pk, from_ref(&xg));
             let (gf, uf) = (got.floats().unwrap(), unf.floats().unwrap());
             assert!(
                 gf.iter().all(|v| v.is_finite()),
@@ -479,7 +476,7 @@ fn cuda_parity() {
             let (xr, xg) = x_pair(m as usize, 512, false, &mut Noise(0x5A2E_1297));
             let mut out = run(&r2_graph(512, 256, dn), &ws, 0, &[xr]).unwrap();
             let ry = out.remove(0);
-            let got = eval_packed(plan, &set, &pk, &xg);
+            let got = run_on(plan, &set, &pk, from_ref(&xg));
             let (gf, rf) = (got.floats().unwrap(), ry.floats().unwrap());
             let scale = rf.iter().fold(0.0f32, |a, v| a.max(v.abs()));
             let diffs = gf.iter().zip(rf);
@@ -513,7 +510,7 @@ fn cuda_range() {
                 let ry = run(&r2_graph(512, 256, dn), &ws, 0, &[xr])
                     .unwrap()
                     .remove(0);
-                let got = eval_packed(plan, &set, &pk, &xg);
+                let got = run_on(plan, &set, &pk, from_ref(&xg));
                 let (gf, rf) = (got.floats().unwrap(), ry.floats().unwrap());
                 assert!(
                     gf.iter().all(|v| v.is_finite()),
@@ -620,14 +617,8 @@ fn sr2_pmul1x_f16() {
         return;
     }
     let mut rng = Noise(0x5A2E_2048);
-    let make = |k: usize, n: usize, side: u32, r: &mut Noise| -> (Vec<u8>, Tensor) {
-        let codes: Vec<_> = (0..n * k / 2).map(|_| r.word() as u8).collect();
-        let mut b = trellis::packed(k, n, side, &codes);
-        b.extend((0..k + n).flat_map(|i| F16::from(0.75 + (i % 7) as f32 / 8.0).0.to_le_bytes()));
-        (b.clone(), Tensor::f32(vec![n, k], f.unpack_all(&b)))
-    };
-    let (b0, w0) = make(256, 256, 0, &mut rng);
-    let (b1, w1) = make(256, 256, 2, &mut rng);
+    let (b0, w0) = make_mul1(f, 256, 256, 0, &mut rng);
+    let (b1, w1) = make_mul1(f, 256, 256, 2, &mut rng);
     let pk = [Weight::Packed(f, b0), Weight::Packed(f, b1)];
     let ws = [w0, w1];
     let mut dev = Device::default()
@@ -652,7 +643,7 @@ fn sr2_pmul1x_f16() {
         let ry = run(&r2_graph(256, 256, true), &ws, 0, &[xr])
             .unwrap()
             .remove(0);
-        let got = eval_packed(plan, &set, &pk, &xg);
+        let got = run_on(plan, &set, &pk, from_ref(&xg));
         let gf = got.floats().unwrap();
         let cos = cosine_f32(gf, ry.floats().unwrap());
         assert!(
