@@ -254,14 +254,19 @@ impl GroupPick {
     }
 }
 
-/// Rows per score batch, rounded down to `per_down`.
-pub fn auto_batch(rows: usize, max_groups: usize, per_down: usize) -> usize {
-    let b = (SCRATCH_FLOATS / max_groups).clamp(1, rows);
+/// Score batch rows for `budget`, aligned to `per_down`.
+pub fn auto_batch_for(rows: usize, max_groups: usize, per_down: usize, budget: usize) -> usize {
+    let b = (budget / max_groups).clamp(1, rows);
     if b >= per_down {
         (b / per_down) * per_down
     } else {
         b
     }
+}
+
+/// Rows per score batch, rounded down to `per_down`.
+pub fn auto_batch(rows: usize, max_groups: usize, per_down: usize) -> usize {
+    auto_batch_for(rows, max_groups, per_down, SCRATCH_FLOATS)
 }
 
 /// Groups per score tile, aiming for `blocks` score blocks.

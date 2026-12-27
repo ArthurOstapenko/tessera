@@ -723,46 +723,49 @@ static inline void gi_topk_body(
     }
 }
 
-kernel void gi_batch_metal(
-    device const uchar *q [[buffer(0)]],
-    device const uchar *hw [[buffer(1)]],
-    device const uchar *grp [[buffer(2)]],
-    device const uint *slots [[buffer(3)]],
-    device const uint *positions [[buffer(4)]],
-    device float *scores [[buffer(5)]],
-    device uint *out [[buffer(6)]],
-    device const uint *page_table [[buffer(7)]],
-    constant uint &mode [[buffer(8)]],
-    constant uint &m0 [[buffer(9)]],
-    constant uint &nm [[buffer(10)]],
-    constant uint &max_groups [[buffer(11)]],
-    constant uint &ratio [[buffer(12)]],
-    constant uint &heads [[buffer(13)]],
-    constant uint &dim [[buffer(14)]],
-    constant uint &group_topk [[buffer(15)]],
-    constant uint &cand_topk [[buffer(16)]],
-    constant uint &tile_groups [[buffer(17)]],
-    constant uint &kept_param [[buffer(18)]],
-    constant uint &page_shift [[buffer(19)]],
-    constant uint &page_mask [[buffer(20)]],
-    constant uint &flags [[buffer(21)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup union {
-        GiMmaSmem mma;
-        GiTopkSmem topk;
-    } sm;
-    GiBatchCfg cfg = {
-        m0, nm, max_groups, ratio, heads, dim, group_topk, cand_topk,
-        tile_groups, kept_param, page_shift, page_mask, flags
-    };
-    if (mode == 0u) {
-        gi_score_mma_body(q, hw, grp, slots, positions, scores, page_table, cfg, tg, tid, sm.mma);
-    } else if (mode == 1u) {
-        gi_score_gen_body(q, hw, grp, slots, positions, scores, page_table, cfg, tg, tid);
-    } else {
-        gi_topk_body(
-            scores, positions, out, m0, nm, max_groups, ratio, group_topk, cand_topk, tg, tid,
-            sm.topk);
+#define GI_BATCH_KERNEL(NAME, SM_TYPE, SCORE_FN)                                                   \
+    kernel void NAME(                                                                              \
+        device const uchar *q [[buffer(0)]],                                                       \
+        device const uchar *hw [[buffer(1)]],                                                      \
+        device const uchar *grp [[buffer(2)]],                                                     \
+        device const uint *slots [[buffer(3)]],                                                    \
+        device const uint *positions [[buffer(4)]],                                                \
+        device float *scores [[buffer(5)]],                                                        \
+        device uint *out [[buffer(6)]],                                                            \
+        device const uint *page_table [[buffer(7)]],                                               \
+        constant uint &mode [[buffer(8)]],                                                         \
+        constant uint &m0 [[buffer(9)]],                                                           \
+        constant uint &nm [[buffer(10)]],                                                          \
+        constant uint &max_groups [[buffer(11)]],                                                  \
+        constant uint &ratio [[buffer(12)]],                                                       \
+        constant uint &heads [[buffer(13)]],                                                       \
+        constant uint &dim [[buffer(14)]],                                                         \
+        constant uint &group_topk [[buffer(15)]],                                                  \
+        constant uint &cand_topk [[buffer(16)]],                                                   \
+        constant uint &tile_groups [[buffer(17)]],                                                 \
+        constant uint &kept_param [[buffer(18)]],                                                  \
+        constant uint &page_shift [[buffer(19)]],                                                  \
+        constant uint &page_mask [[buffer(20)]],                                                   \
+        constant uint &flags [[buffer(21)]],                                                       \
+        uint3 tg [[threadgroup_position_in_grid]],                                                 \
+        uint tid [[thread_index_in_threadgroup]]) {                                                \
+        threadgroup union {                                                                        \
+            SM_TYPE score;                                                                         \
+            GiTopkSmem topk;                                                                       \
+        } sm;                                                                                      \
+        GiBatchCfg cfg = {                                                                         \
+            m0, nm, max_groups, ratio, heads, dim, group_topk, cand_topk,                          \
+            tile_groups, kept_param, page_shift, page_mask, flags                                  \
+        };                                                                                         \
+        if (mode == 0u) {                                                                          \
+            SCORE_FN(q, hw, grp, slots, positions, scores, page_table, cfg, tg, tid, sm.score);    \
+        } else if (mode == 1u) {                                                                   \
+            gi_score_gen_body(q, hw, grp, slots, positions, scores, page_table, cfg, tg, tid);     \
+        } else {                                                                                   \
+            gi_topk_body(                                                                          \
+                scores, positions, out, m0, nm, max_groups, ratio, group_topk, cand_topk, tg, tid, \
+                sm.topk);                                                                          \
+        }                                                                                          \
     }
-}
+
+GI_BATCH_KERNEL(gi_batch_metal, GiMmaSmem, gi_score_mma_body)

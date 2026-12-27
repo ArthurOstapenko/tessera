@@ -1,13 +1,18 @@
 //! Live Lightning Indexer parity against the interpreter.
 
-use super::tuned;
+use super::metal::{advance, apple, metal, rows};
+use super::{has_step, tuned};
+use std::collections::BTreeSet;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run_kept};
+use tessera_lower::form::{BF16_FORM, Load as Stored};
+use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Device, Pins, lower};
 use tessera_run::open;
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::{GroupStep, group_step};
 
 /// Tag, slots, positions, entry part and tolerance.
 pub type IdxCase<'a> = (&'a str, &'a [u32], &'a [u32], &'a str, f32);
@@ -316,4 +321,180 @@ pub fn indexer_bf16_parity() {
         })
         .sum();
     assert!(hits as f64 / (37 * kt) as f64 >= 0.995);
+}
+
+fn group_inputs(
+    rng: &mut Noise,
+    heads: usize,
+    q: Option<Tensor>,
+    fixed: [&Tensor; 2],
+    idx: [Vec<u32>; 2],
+) -> [Tensor; 8] {
+    let [ape, kn] = fixed;
+    let [slots, pos] = idx;
+    let n = slots.len();
+    [
+        q.unwrap_or_else(|| rng.tensor(vec![n, heads, 128])),
+        rng.tensor(vec![n, heads]),
+        rng.tensor(vec![n, 128]),
+        rng.tensor(vec![n, 128]),
+        ape.clone(),
+        kn.clone(),
+        Tensor::u32(vec![n], slots),
+        Tensor::u32(vec![n], pos),
+    ]
+}
+
+fn pick_set(ids: &[usize], row: usize, width: usize) -> BTreeSet<usize> {
+    ids[row * width..(row + 1) * width]
+        .iter()
+        .copied()
+        .filter(|&v| v != u32::MAX as usize)
+        .collect()
+}
+
+/// Builds a compressed group-index graph for Metal tests.
+pub fn group_index_graph(heads: u64, seqs: u64, cap: u64, max_rows: u64, topk: [u64; 2]) -> Graph {
+    group_step(&GroupStep {
+        heads,
+        dim: 128,
+        seqs,
+        max_rows,
+        context: cap,
+        ratio: 4,
+        rope: 64,
+        group_topk: topk[0],
+        cand_topk: topk[1],
+    })
+}
+
+/// Checks Metal 4 compressed group-index dispatch and `tx=0` fallback.
+pub fn group_index_dispatch(
+    kernel: &str,
+    rule: &str,
+    base_entry: &str,
+    cases: &[(u64, &'static dyn Stored, &str)],
+) {
+    let mut m5 = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    (m5.limits.msl_bfloat, m5.limits.tensor_ops) = (true, true);
+    let sz = [(Seqs, 4), (Context, 2048), (Rows, 24)];
+    let host = tessera_run_device::testing::host();
+    for &(heads, form, want) in cases {
+        let g = group_index_graph(heads, 4, 2048, 256, [8, 32]);
+        let dev = Device::guess(&host)
+            .on(m5.clone())
+            .pinned(Pins::default().kept(form));
+        let entry = |d: &Device| {
+            let p = lower(&g, 0, &sz, d).unwrap();
+            let s = p.steps.iter().find(|s| s.kernel.name() == kernel).unwrap();
+            s.kernel.source().entry().to_string()
+        };
+        assert_eq!(entry(&dev), want);
+        let mut off = dev.clone();
+        off.knobs.parse(&format!("{rule}:tx=0")).unwrap();
+        assert_eq!(entry(&off), base_entry);
+    }
+}
+
+/// Ragged compressed group-index Metal parity against the interpreter.
+pub fn group_index_ragged(
+    kernel: &str,
+    want_entry: &str,
+    cases: &[(
+        u64,
+        &'static dyn Layout,
+        &'static dyn Stored,
+        &'static dyn Stored,
+    )],
+) {
+    let Some(settings) = metal() else { return };
+    let segs: [&[(u32, u32, u32)]; 5] = [
+        &[(0, 0, 45)],
+        &[(0, 45, 19), (1, 0, 46)],
+        &[(0, 64, 2), (1, 46, 2), (0, 66, 1), (1, 48, 1)],
+        &[(0, 67, 1), (1, 49, 1)],
+        &[(0, 68, 2)],
+    ];
+    for &(heads, layout, gform, aform) in cases {
+        let g = group_index_graph(heads, 2, 256, 256, [8, 32]);
+        let mut rng = Noise(911 + heads);
+        let (ape, kn) = (rng.tensor(vec![4, 128]), rng.tensor(vec![128]));
+        let (mut store, mut runner) = (Store::default(), None);
+        for spec in segs {
+            let (slots, pos) = rows(spec);
+            let n = slots.len();
+            let ins = group_inputs(&mut rng, heads as usize, None, [&ape, &kn], [slots, pos]);
+            let want = run_kept(&g, &[], &mut store, 0, &ins).unwrap();
+            let mut dev =
+                Device::guess(&settings).pinned(Pins::default().kept(gform).activations(aform));
+            dev.kept = layout;
+            let plan = lower(&g, 0, &[(Seqs, 2), (Context, 256), (Rows, n as u64)], &dev).unwrap();
+            let st = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == kernel)
+                .unwrap();
+            if dev.platform.limits.tensor_ops && dev.platform.limits.msl_bfloat {
+                assert_eq!(st.kernel.source().entry(), want_entry);
+            }
+            let got = advance(&mut runner, plan, &settings, None, &ins).remove(0);
+            let (gu, wu) = (got.indices().unwrap(), want[0].indices().unwrap());
+            for r in 0..n {
+                let (gs, ws) = (pick_set(&gu, r, 32), pick_set(&wu, r, 32));
+                assert!(gs.intersection(&ws).count() >= (ws.len() * 3) / 4 && gs.len() == ws.len());
+            }
+        }
+    }
+}
+
+/// Large 10K-context group-index parity and deterministic pick order.
+pub fn group_index_large(kernel: &str, want_entry: &str) {
+    let Some(settings) = metal() else { return };
+    let cap = 10_240u64;
+    let g = group_index_graph(32, 1, cap, 1024, [513, 2052]);
+    let mut rng = Noise(1973);
+    let (ape, kn) = (rng.tensor(vec![4, 128]), rng.tensor(vec![128]));
+    let mut dev =
+        Device::guess(&settings).pinned(Pins::default().kept(BF16_FORM).activations(BF16_FORM));
+    dev.kept = &kept::PAGED16;
+    let dev_ref = dev.clone().without(kernel);
+    let (mut run_tx, mut run_tx2, mut run_ref) = (None, None, None);
+    for step_i in 0..10u32 {
+        let (start, n) = (step_i * 1024, 1024usize);
+        let q = (step_i == 9).then(|| Tensor::f32(vec![n, 32, 128], vec![0.0; n * 32 * 128]));
+        let (slots, pos) = (vec![0; n], (start..start + n as u32).collect());
+        let ins = group_inputs(&mut rng, 32, q, [&ape, &kn], [slots, pos]);
+        let ctx = ((start + n as u32) as u64).next_power_of_two().min(cap);
+        let sz = [(Seqs, 1), (Context, ctx), (Rows, n as u64)];
+        let (pt, pt2, pr) = (
+            lower(&g, 0, &sz, &dev).unwrap(),
+            lower(&g, 0, &sz, &dev).unwrap(),
+            lower(&g, 0, &sz, &dev_ref).unwrap(),
+        );
+        let st = pt.steps.iter().find(|s| s.kernel.name() == kernel).unwrap();
+        if dev.platform.limits.tensor_ops && dev.platform.limits.msl_bfloat {
+            assert_eq!(st.kernel.source().entry(), want_entry);
+        }
+        assert!(!has_step(&pr, kernel) && has_step(&pr, "group_pick_rows"));
+        let tx = advance(&mut run_tx, pt, &settings, None, &ins).remove(0);
+        let tx2 = advance(&mut run_tx2, pt2, &settings, None, &ins).remove(0);
+        let rf = advance(&mut run_ref, pr, &settings, None, &ins).remove(0);
+        if step_i >= 8 {
+            let (tu, tu2, ru) = (
+                tx.indices().unwrap(),
+                tx2.indices().unwrap(),
+                rf.indices().unwrap(),
+            );
+            assert_eq!(tu, tu2, "step {step_i}: pick order differed across runs");
+            for r in [0usize, 1, 7, 13, 511, 1023] {
+                let (gs, ws) = (pick_set(&tu, r, 2052), pick_set(&ru, r, 2052));
+                let need = if step_i == 9 {
+                    ws.len()
+                } else {
+                    (ws.len() * 95) / 100
+                };
+                assert!(gs.intersection(&ws).count() >= need && gs.len() == ws.len());
+            }
+        }
+    }
 }

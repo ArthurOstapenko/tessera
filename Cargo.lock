@@ -3906,11 +3906,23 @@ dependencies = [
  "tessera-interp",
  "tessera-kernels",
  "tessera-lower",
+ "tessera-metal-attention-tx",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-metal-attention-tx"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-metal-attention",
+ "tessera-rule-cases",
 ]
 
 [[package]]
