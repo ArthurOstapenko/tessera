@@ -1,4 +1,4 @@
-use crate::store::{PageKey, PageStore, page_keys, shifted_page_keys};
+use crate::store::{page_keys, shifted_page_keys};
 
 #[test]
 fn shifted_keys_causal() {
@@ -33,6 +33,7 @@ fn shifted_keys_causal() {
     reason = "a scratch store in the OS temp dir"
 )]
 fn saved_pages_private() {
+    use crate::store::{PageKey, PageStore};
     use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("tessera-kv-store-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
