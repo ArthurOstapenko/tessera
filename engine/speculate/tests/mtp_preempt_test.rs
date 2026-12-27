@@ -3,18 +3,19 @@
 mod common;
 
 use common::{
-    asks, collect_ids, gen_events, gen_ids, greedy_answers, host_settings, ids_of, kept_count,
-    mla_cfg, open_drafter, open_engine, open_mtp_on, open_mtp_pair, open_target, req, run_all,
-    run_each, sink, ssd_stores, target_spec, tight_paged,
+    asks, collect_ids, gen_events, gen_ids, greedy_answers, host_settings, ids_of, image,
+    kept_count, mla_cfg, open_drafter, open_engine, open_mtp_on, open_mtp_pair, open_target, ranks,
+    req, run_all, run_each, ssd_stores, submit_all, target_spec, tight_paged,
 };
+use tessera_engine::comm::Sockets;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::{
-    Event, Penalties, Prefix, Recipe, Request, Sampling, Settings, Steps, VisualPrompt, VisualSpan,
+    Engine, Event, Penalties, Prefix, Recipe, Request, Sampling, Settings, Steps, VisualPrompt,
 };
 use tessera_graph::{Bf16, Graph};
 use tessera_models::dflash;
 use tessera_models::{mla, mtp};
-use tessera_speculate::{BatchMtp, CostModel, DualSelector, SpecLen};
+use tessera_speculate::{BatchMtp, CostModel, DualSelector, MtpDrafter, SpecLen};
 use tessera_testkit::{Noise, weights};
 
 /// `len` ids from `i * mul + add`, modulo 16.
@@ -43,13 +44,40 @@ fn masked_pair(ctx: usize, slots: u64) -> (Graph, Graph) {
     )
 }
 
+/// Answers that are neither done nor held in the batch.
+fn paused(batch: &BatchMtp<'_>, got: &[Vec<Event>]) -> usize {
+    let end = |e: &Event| matches!(e, Event::Done(_) | Event::Error { .. });
+    let done = got.iter().filter(|evs| evs.iter().any(end)).count();
+    let held = batch.core.waiting.len() + batch.prefilling.len() + batch.active.len();
+    got.len().saturating_sub(done + held)
+}
+
+/// Runs `reqs`. Gives answers and the peak paused count.
+fn run_paused(batch: &mut BatchMtp<'_>, reqs: Vec<Request>) -> (Vec<Vec<Event>>, usize) {
+    let rxs = submit_all(batch, reqs);
+    let (mut got, mut most) = (vec![Vec::new(); rxs.len()], 0);
+    while batch.step().unwrap() {
+        for (rx, out) in rxs.iter().zip(&mut got) {
+            out.extend(rx.try_iter());
+        }
+        most = most.max(paused(batch, &got));
+    }
+    for (rx, out) in rxs.iter().zip(&mut got) {
+        out.extend(rx.try_iter());
+    }
+    (got, most)
+}
+
+/// Checks the answers. Gives the most paused at once.
 fn run_and_check(
     batch: &mut BatchMtp<'_>,
     prompts: &[(Vec<u32>, usize)],
     expected: &[Vec<u32>],
     tag: &str,
-) {
-    assert_eq!(ids_of(&run_all(batch, asks(prompts))), expected, "{tag}");
+) -> usize {
+    let (got, most) = run_paused(batch, asks(prompts));
+    assert_eq!(ids_of(&got), expected, "{tag}");
+    most
 }
 
 #[test]
@@ -75,8 +103,9 @@ fn batch_mtp_preempts() {
             .with_admit_headroom(headroom);
         batch.reuse();
         let tag = format!("headroom={headroom}");
-        run_and_check(&mut batch, &prompts, &expected, &tag);
+        let most = run_and_check(&mut batch, &prompts, &expected, &tag);
         if headroom == 0 {
+            assert!(most > 0, "{tag}: expected a paused answer");
             let (mut sp, mut pen) = (Sampling::default(), Penalties::default());
             (sp.temperature, sp.top_p, sp.top_k, sp.seed, pen.presence) =
                 (0.7, 0.95, 8, Some(7), 3.0);
@@ -189,6 +218,18 @@ fn batch_mtp_ssd_restore() {
     );
 }
 
+/// A reusing `BatchMtp` over one rank's pair.
+fn tp_batch(r: &mut (Engine, MtpDrafter), chunk: usize, headroom: Option<usize>) -> BatchMtp<'_> {
+    let mut b = BatchMtp::new(&mut r.0, &mut r.1, 2)
+        .unwrap()
+        .with_prefill_chunk(chunk);
+    if let Some(rows) = headroom {
+        b = b.with_admit_headroom(rows);
+    }
+    b.reuse();
+    b
+}
+
 /// Runs `run_lead` on rank 0 as rank 1 follows.
 fn run_tp_preempt(
     (tg, mg, ctx, chunk): (Graph, Graph, usize, usize),
@@ -198,39 +239,24 @@ fn run_tp_preempt(
     headroom: Option<usize>,
     run_lead: impl FnOnce(&mut BatchMtp<'_>),
 ) {
-    let [[s0, s1], [c0, c1]] = common::loopback_links();
-    let (tg_f, mg_f, r_f, s_f) = (tg.clone(), mg.clone(), paged.clone(), settings.clone());
-    let follow_kv = lead_kv
-        .filter(|_| shared)
-        .map(|(t, m)| (t.clone(), m.clone()));
-    fn setup(b: BatchMtp<'_>, chunk: usize, headroom: Option<usize>) -> BatchMtp<'_> {
-        let mut b = b.with_prefill_chunk(chunk);
-        if let Some(rows) = headroom {
-            b = b.with_admit_headroom(rows);
-        }
-        b.reuse();
-        b
-    }
-    let follower = std::thread::spawn(move || {
-        let kv = follow_kv.as_ref().map(|(t, m)| (t, m));
-        let links = (Box::new(s1) as _, Box::new(c1) as _);
-        let (mut te, mut dr) = open_mtp_pair((tg_f, mg_f, ctx), (&r_f, &s_f), seeds, kv, links);
-        setup(BatchMtp::new(&mut te, &mut dr, 2).unwrap(), chunk, headroom)
-            .follow()
-            .unwrap();
+    let open = |rank: u32, s: Sockets, c: Sockets| {
+        let kv = lead_kv.filter(|_| rank == 0 || shared);
+        let links = (Box::new(s) as _, Box::new(c) as _);
+        open_mtp_pair(
+            (tg.clone(), mg.clone(), ctx),
+            (paged, settings),
+            seeds,
+            kv,
+            links,
+        )
+    };
+    let lead = |r: &mut (Engine, MtpDrafter)| {
+        run_lead(&mut tp_batch(r, chunk, headroom));
+        r.0.dismiss().unwrap();
+    };
+    ranks(open, lead, |r| {
+        tp_batch(r, chunk, headroom).follow().unwrap()
     });
-    let links = (Box::new(s0) as _, Box::new(c0) as _);
-    let (mut target, mut drafter) =
-        open_mtp_pair((tg, mg, ctx), (paged, settings), seeds, lead_kv, links);
-    let mut batch = setup(
-        BatchMtp::new(&mut target, &mut drafter, 2).unwrap(),
-        chunk,
-        headroom,
-    );
-    run_lead(&mut batch);
-    drop(batch);
-    target.dismiss().unwrap();
-    follower.join().unwrap();
 }
 
 #[test]
@@ -252,11 +278,11 @@ fn tp_asym_store_preempt() {
         (233, 239),
         (Some((&t_kv, &m_kv)), false),
         Some(0),
-        |batch| run_and_check(batch, &prompts, &expected, "tp asym preempt"),
+        |batch| assert!(run_and_check(batch, &prompts, &expected, "tp asym") > 0),
     );
 }
 
-type Check = fn(&mut BatchMtp<'_>, &[(Vec<u32>, usize)], &[Vec<u32>], &str);
+type Check = fn(&mut BatchMtp<'_>, &[(Vec<u32>, usize)], &[Vec<u32>], &str) -> usize;
 
 /// Steps `prompts` and checks drafts in rounds with two answers.
 fn step_shared(
@@ -264,9 +290,9 @@ fn step_shared(
     prompts: &[(Vec<u32>, usize)],
     expected: &[Vec<u32>],
     tag: &str,
-) {
+) -> usize {
     let rxs = submit_all(batch, asks(prompts));
-    let mut got = vec![Vec::new(); rxs.len()];
+    let (mut got, mut most) = (vec![Vec::new(); rxs.len()], 0);
     while batch.step().unwrap() {
         let (mut writers, mut drafted) = (0, 0);
         for (rx, out) in rxs.iter().zip(&mut got) {
@@ -281,6 +307,7 @@ fn step_shared(
             }
             writers += usize::from(wrote);
         }
+        most = most.max(paused(batch, &got));
         // A shared round drafts at most the MTP depth.
         assert!(
             writers < 2 || drafted <= 2,
@@ -288,6 +315,7 @@ fn step_shared(
         );
     }
     assert_eq!(ids_of(&got), expected, "{tag}");
+    most
 }
 
 fn run_dual_preempt(
@@ -337,7 +365,10 @@ fn run_dual_preempt(
         .with_prefill_chunk(page / 2 + 1)
         .with_admit_headroom(0);
     batch.reuse();
-    check(&mut batch, &prompts, &expected, tag);
+    assert!(
+        check(&mut batch, &prompts, &expected, tag) > 0,
+        "{tag}: expected a paused answer"
+    );
     dflash_dr.tap_stats()
 }
 
@@ -377,19 +408,15 @@ fn visual_fixture() -> (Recipe, usize, usize, Graph, Graph, Vec<u32>, VisualProm
     let emb: Vec<f32> = (0..2 * hidden)
         .map(|i| f32::from(Bf16::from(((i % 13) as f32 - 6.0) * 0.1)))
         .collect();
-    let vis = VisualPrompt {
-        spans: vec![VisualSpan {
-            pos: 2,
-            len: 2,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-        embeddings: emb,
-        hidden,
-    };
-    (paged, page, ctx, t_graph, m_graph, p_vis, vis)
+    (
+        paged,
+        page,
+        ctx,
+        t_graph,
+        m_graph,
+        p_vis,
+        image(2, [1, 2], emb),
+    )
 }
 
 /// An 8-token request for `p` with the image `vis`.
@@ -428,8 +455,8 @@ fn visual_skip_preempt() {
         (None, false),
         Some(0),
         |batch| {
-            let got = ids_of(&run_all(batch, vec![mk_vis(), req(&p_txt, 8)]));
-            assert_eq!(got, [want_vis, want_txt]);
+            let (got, most) = run_paused(batch, vec![mk_vis(), req(&p_txt, 8)]);
+            assert_eq!((ids_of(&got), most > 0), (vec![want_vis, want_txt], true));
         },
     );
 }
@@ -532,19 +559,6 @@ fn mtp_headless_spill() {
     let evs = run_each(&mut batch, vec![req(&evict, 2), req(&p0_ext, 6)]).remove(1);
     assert!(kept_count(&evs) >= page, "expected SSD restore for p0_ext");
     assert_eq!(collect_ids(&evs), want_ext);
-}
-
-fn submit_all(
-    batch: &mut BatchMtp<'_>,
-    reqs: Vec<Request>,
-) -> Vec<std::sync::mpsc::Receiver<Event>> {
-    let mut rxs = Vec::new();
-    for r in reqs {
-        let (s, rx) = sink();
-        batch.submit(r, s);
-        rxs.push(rx);
-    }
-    rxs
 }
 
 #[test]

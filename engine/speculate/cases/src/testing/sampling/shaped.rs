@@ -1,9 +1,10 @@
 //! Solo sampled answers on a target rounding by launch.
 
 use super::super::helpers::open_mtp;
+use super::seeded::card;
 use tessera_engine::qwen4_exp::{self, Moe};
 use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
-use tessera_engine::{Batch, Engine, Fair, PleStore, Request, Sampling};
+use tessera_engine::{Batch, Engine, Fair, PleStore, Request};
 use tessera_engine_hooks::{Error, Head, Hooks, Lanes, Pick, Row, TapsBuf, VerifyOut};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
@@ -114,17 +115,6 @@ impl Hooks for Shaped<'_> {
         let (mut logits, vocab, buf) = self.inner.logits_local(rows, picks, taps, peek)?;
         self.shift(&mut logits, vocab);
         Ok((logits, vocab, buf))
-    }
-}
-
-/// Card sampling with `seed`.
-fn card(seed: u64) -> Sampling {
-    Sampling {
-        temperature: 1.0,
-        top_k: 20,
-        top_p: 0.95,
-        seed: Some(seed),
-        ..Sampling::default()
     }
 }
 

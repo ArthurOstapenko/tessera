@@ -6,47 +6,15 @@ use tessera_engine::testing::{
     collect_ids, gen_ids, host_settings, open_target, ple_table, req, row, step_feeds,
 };
 use tessera_engine::{Event, PleStore, Reason, Request, Sampling};
-use tessera_graph::Graph;
 use tessera_interp::{Store, run_kept};
 use tessera_models::decoder::{Config as DecConfig, stepper as dec_stepper};
 use tessera_models::dflash;
+use tessera_models::mla;
 use tessera_models::shared::Swiglu;
-use tessera_models::{mla, mtp};
 use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchDFlash, BatchMtp, CostModel, DualSelector, SpecLen};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
-
-fn toy_dual_graphs(seqs: u64, ctx: u64) -> (Graph, Graph, Graph) {
-    let mut t_cfg = mla::Config::deepseek_small();
-    (t_cfg.stack.max_seqs, t_cfg.stack.max_context) = (seqs, ctx);
-    let spec = target_spec(
-        t_cfg.stack.vocab,
-        t_cfg.stack.hidden,
-        t_cfg.stack.layers,
-        false,
-    );
-    let d_cfg = dflash::Config::toy(&spec, 4, 0, 1, ctx);
-    t_cfg.stack.taps = d_cfg
-        .tap_layers()
-        .into_iter()
-        .chain([mtp::tap_layer(&t_cfg)])
-        .collect();
-    (
-        mla::stepper::<mla::Moe>(&t_cfg),
-        dflash::stepper::<()>(&d_cfg),
-        mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, false)),
-    )
-}
-
-fn dual_sel() -> DualSelector {
-    DualSelector::new(
-        SpecLen::adaptive(3, CostModel::dual_dflash()),
-        SpecLen::adaptive(2, CostModel::dual_mtp()).with_mtp_seeds(),
-    )
-    .with_dwell(2)
-    .with_probe(2)
-}
 
 /// Runs SpecLen policy and dual-drafter streaming checks.
 pub fn run_spec_len_checks() {
@@ -132,21 +100,9 @@ fn dual_selector_switching() {
     );
 }
 
-fn submit_req(batch: &mut BatchMtp<'_>, p: &[u32], max: usize) -> std::sync::mpsc::Receiver<Event> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-    rx
-}
-
-fn assert_done_len(rx: std::sync::mpsc::Receiver<Event>, want: &[u32]) {
-    let evs: Vec<_> = rx.try_iter().collect();
-    assert_eq!(collect_ids(&evs), want);
-    assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
-}
-
 fn batch_dual_prefill() {
     let settings = host_settings();
-    let (t_graph, d_graph, m_graph) = toy_dual_graphs(2, 32);
+    let (t_graph, d_graph, m_graph) = super::tp_kv_proto::dual_graphs(2, 1, 32);
     let t_w = weights(&t_graph, &mut Noise(67));
     let d_w = weights(&d_graph, &mut Noise(71));
     let m_w = weights(&m_graph, &mut Noise(73));
@@ -161,10 +117,16 @@ fn batch_dual_prefill() {
         open_mtp(&m_graph, &m_w, 32, &settings),
     );
     let _rx = {
-        let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
-            .unwrap()
-            .with_prefill_chunk(3);
-        let rx = submit_req(&mut batch, prompt, 4);
+        let mut batch = BatchMtp::new_dual(
+            &mut target,
+            &mut dr,
+            &mut mtp_dr,
+            2,
+            super::drive::selector(2),
+        )
+        .unwrap()
+        .with_prefill_chunk(3);
+        let rx = super::submit_all(&mut batch, vec![req(prompt, 4)]).remove(0);
         // Non-final chunks stream into DFlash before final prefill.
         assert!(batch.step().unwrap() && batch.step().unwrap());
         rx
@@ -175,12 +137,18 @@ fn batch_dual_prefill() {
         open_drafter(&d_graph, &d_w, 32, 4, 0, &settings),
         open_mtp(&m_graph, &m_w, 32, &settings),
     );
-    let mut batch = BatchMtp::new_dual(&mut target, &mut dr, &mut mtp_dr, 2, dual_sel())
-        .unwrap()
-        .with_prefill_chunk(3);
-    let rx2 = submit_req(&mut batch, prompt, 4);
-    while batch.step().unwrap() {}
-    assert_done_len(rx2, &want);
+    let mut batch = BatchMtp::new_dual(
+        &mut target,
+        &mut dr,
+        &mut mtp_dr,
+        2,
+        super::drive::selector(2),
+    )
+    .unwrap()
+    .with_prefill_chunk(3);
+    let evs = run_all(&mut batch, vec![req(prompt, 4)]).remove(0);
+    assert_eq!(collect_ids(&evs), want);
+    assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));
 }
 
 fn stateful_batch_sampled() {

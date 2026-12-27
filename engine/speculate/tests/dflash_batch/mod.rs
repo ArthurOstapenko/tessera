@@ -34,33 +34,28 @@ fn kept_steps(batch: &mut BatchDFlash<'_>, r: Request) -> (usize, usize) {
     (kept_count(&rx.try_iter().collect::<Vec<_>>()), steps)
 }
 
+/// A `BatchDFlash` over one rank's pair.
+fn tp_batch(r: &mut (Engine, Drafter), chunk: Option<usize>) -> BatchDFlash<'_> {
+    let batch = BatchDFlash::new(&mut r.0, &mut r.1).unwrap();
+    match chunk {
+        Some(c) => batch.with_prefill_chunk(c),
+        None => batch,
+    }
+}
+
 /// Runs `lead` on rank 0 with rank 1 following `BatchDFlash`.
 fn with_tp_batch<R>(
     toy: &Toy,
     chunk: Option<usize>,
     lead: impl FnOnce(&mut BatchDFlash<'_>) -> R,
 ) -> R {
-    fn setup(batch: BatchDFlash<'_>, chunk: Option<usize>) -> BatchDFlash<'_> {
-        match chunk {
-            Some(c) => batch.with_prefill_chunk(c),
-            None => batch,
-        }
-    }
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let toy_f = toy.clone();
-    let follower = std::thread::spawn(move || {
-        let (mut te, mut dr) = toy_f.tp((Box::new(s1), c1));
-        let batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-        setup(batch, chunk).follow().unwrap();
-    });
-    let (mut te, mut dr) = toy.tp((Box::new(s0), c0));
-    let out = lead(&mut setup(
-        BatchDFlash::new(&mut te, &mut dr).unwrap(),
-        chunk,
-    ));
-    te.dismiss().unwrap();
-    follower.join().unwrap();
-    out
+    let open = |_, s: Sockets, c: Sockets| toy.tp((Box::new(s), c));
+    let lead = |r: &mut (Engine, Drafter)| {
+        let out = lead(&mut tp_batch(r, chunk));
+        r.0.dismiss().unwrap();
+        out
+    };
+    ranks(open, lead, |r| tp_batch(r, chunk).follow().unwrap()).0
 }
 
 /// Runs `prompts`. Gives steps, first tokens and tokens.
@@ -68,12 +63,7 @@ fn stepped(
     batch: &mut BatchDFlash<'_>,
     prompts: &[(&[u32], usize)],
 ) -> (usize, Vec<Vec<u32>>, Vec<Vec<u32>>) {
-    let mut rxs = Vec::new();
-    for r in asks(prompts) {
-        let (s, rx) = sink();
-        batch.submit(r, s);
-        rxs.push(rx);
-    }
+    let rxs = submit_all(batch, asks(prompts));
     let take = || ids_of(&Vec::from_iter(rxs.iter().map(|r| r.try_iter().collect())));
     let (mut more, mut steps) = (batch.step().unwrap(), 1);
     let first = take();

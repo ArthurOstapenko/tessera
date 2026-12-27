@@ -5,8 +5,8 @@ use super::helpers::{open_drafter, open_mtp, open_tp_dflash, open_tp_dual, open_
 use super::ranks;
 use super::{kept_count, run_all, spec_events};
 use tessera_engine::comm::{Sockets, Transport};
-use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
-use tessera_engine::{Engine, Event, Request, VisualPrompt, VisualSpan};
+use tessera_engine::testing::{collect_ids, gen_ids, host_settings, image, open_target, req};
+use tessera_engine::{Engine, Event, Request, VisualPrompt};
 use tessera_graph::{Bf16, Graph};
 use tessera_interp::Tensor;
 use tessera_models::dflash::{self, TargetSpec};
@@ -82,18 +82,7 @@ fn vis_prompt(hidden: usize, pos: u32, len: u32, scale: f32) -> VisualPrompt {
     let embeddings = (0..total)
         .map(|i| f32::from(Bf16::from(scale * (((i % 7) as f32) - 3.0))))
         .collect();
-    VisualPrompt {
-        embeddings,
-        hidden,
-        spans: vec![VisualSpan {
-            pos,
-            len,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: len,
-            row_stride: len,
-        }],
-    }
+    image(pos, [1, len], embeddings)
 }
 
 type OpenPair<D> = fn(

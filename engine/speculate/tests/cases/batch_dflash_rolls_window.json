@@ -17,5 +17,24 @@
         "max_tokens": 12
       }
     ]
+  },
+  {
+    "name": "window_trim",
+    "model": {"family": "decoder", "context": {"rows": 64}, "taps": [1, 2], "seqs": 2, "tied": false},
+    "drafter": {"kind": "dflash", "context": {"rows": 20}, "window": 6},
+    "seeds": [107, 109],
+    "modes": ["batch"],
+    "host_only": true,
+    "side": {"chunk": {"rows": 5}},
+    "asks": [
+      {
+        "prompt": {"len": {"rows": 26}, "mul": 3, "add": 1, "modulo": 16},
+        "max_tokens": 8
+      },
+      {
+        "prompt": {"len": {"rows": 8}, "mul": 5, "add": 2, "modulo": 16},
+        "max_tokens": 18
+      }
+    ]
   }
 ]

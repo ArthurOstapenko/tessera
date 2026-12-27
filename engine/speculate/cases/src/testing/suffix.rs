@@ -3,20 +3,16 @@
 mod dirac;
 
 use super::ranks;
-use crate::testing::{open_dflash, spec_events, target_spec};
+use crate::testing::{open_dflash, spec_events, toy_dflash_pair};
 use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{
     collect_ids, gen_ids, host_settings, open_ranked_target, open_target, req, two_place, zero_last,
 };
-use tessera_engine::{Engine, Event, Recipe, Settings, Weight};
+use tessera_engine::{Engine, Recipe, Settings, Weight};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
-use tessera_models::decoder::{Config, stepper};
-use tessera_models::dflash;
-use tessera_models::shared::Swiglu;
 use tessera_speculate::{BatchDFlash, CostModel, Drafter, SpecLen, Speculate};
 use tessera_testkit::{Noise, weights};
-use tessera_trace::Norm;
 
 fn zero_weights(g: &Graph, seed: u64) -> Vec<Tensor> {
     let mut w = weights(g, &mut Noise(seed));
@@ -66,11 +62,7 @@ fn metric_val(name: &str) -> u64 {
 /// Verifies Mode A bypass, Mode B tail-stitching, and TP=2 lockstep.
 pub fn run_suffix_checks() {
     let settings = host_settings();
-    let mut cfg = Config::toy(2, 64);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec2 = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let d_graph = dflash::stepper::<Norm>(&dflash::Config::toy(&spec2, 4, 0, 2, 64));
+    let (t_graph, d_graph) = toy_dflash_pair(2, 64);
     let (tw, dw) = (zero_weights(&t_graph, 307), zero_weights(&d_graph, 311));
     // Prompt with repeated zero span matching target's deterministic output.
     let mut rep_prompt = vec![1u32, 2];
@@ -94,14 +86,7 @@ pub fn run_suffix_checks() {
                 })
                 .generate(req(&rep_prompt, 24), e)
         });
-        let peak_d = evs
-            .iter()
-            .filter_map(|e| match *e {
-                Event::Spec { drafted, .. } => Some(drafted),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
+        let peak_d = crate::testing::peak_drafted(&evs);
         (collect_ids(&evs), dr.launches(), peak_d)
     };
     let (d0, s0, b0) = (
@@ -153,26 +138,13 @@ pub fn run_suffix_checks() {
                 let mut batch = BatchDFlash::new(te, dr)
                     .unwrap()
                     .with_spec_len(flat_policy(3));
-                let (tx0, rx0) = std::sync::mpsc::channel();
-                let (tx1, rx1) = std::sync::mpsc::channel();
-                batch.submit(req(&rep_prompt, 24), Box::new(move |e| tx0.send(e).is_ok()));
-                batch.submit(
-                    req(&short_prompt, 12),
-                    Box::new(move |e| tx1.send(e).is_ok()),
+                let reqs = vec![req(&rep_prompt, 24), req(&short_prompt, 12)];
+                let evs = crate::testing::run_all(&mut batch, reqs);
+                assert_eq!(
+                    crate::testing::ids_of(&evs),
+                    [want.clone(), want_short.clone()]
                 );
-                while batch.step().unwrap() {}
-                let ev0: Vec<_> = rx0.try_iter().collect();
-                let ev1: Vec<_> = rx1.try_iter().collect();
-                assert_eq!(collect_ids(&ev0), want);
-                assert_eq!(collect_ids(&ev1), want_short);
-                let peak0 = ev0
-                    .iter()
-                    .filter_map(|e| match *e {
-                        Event::Spec { drafted, .. } => Some(drafted),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let peak0 = crate::testing::peak_drafted(&evs[0]);
                 assert!(peak0 > 3, "TP BatchDFlash suffix peak={peak0}");
             } else {
                 let (evs, _) = spec_events(|e| {

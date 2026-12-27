@@ -32,7 +32,7 @@ cases!(
     adaptive_and_dual_greedy: [dflash_fixed, dflash_adaptive, mtp_adaptive, dual],
     batch_dflash_matches_single: [apart, paged16],
     batch_dflash_reuses_prefix: [apart, paged16, ranked],
-    batch_dflash_rolls_window: [short_drafter],
+    batch_dflash_rolls_window: [short_drafter, window_trim],
     batch_dflash_tp: [adaptive],
     batch_dual_headless: [headless],
     batch_dual_matches_target: [one_dflash_slot, two_dflash_slots],

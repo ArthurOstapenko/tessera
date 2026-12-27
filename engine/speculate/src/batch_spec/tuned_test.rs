@@ -77,7 +77,7 @@ fn knobs_set_policies() {
     assert_eq!(sdec.mode_tokens(), mtoks);
 }
 
-/// Served `spec` knobs: recipe or env, then the chip table.
+/// Served `spec` knobs: recipe, then the chip table.
 #[test]
 fn served_spec_knobs() {
     fn at(k: &tessera_lower::Knobs, chip: &str, kernel: &str, name: &str) -> Option<usize> {
@@ -95,14 +95,7 @@ fn served_spec_knobs() {
     }
     let mut set = tessera_lower::Knobs::default();
     set.parse("batch:rows=7").unwrap();
-    let t = tessera_lower::module::Target {
-        rows: 0,
-        chip: "0xe223",
-    };
-    assert_eq!(
-        at(&set, "0xe223", "batch", "rows"),
-        set.at("batch", "rows", &t)
-    );
+    assert_eq!(at(&set, "0xe223", "batch", "rows"), Some(7));
     assert_eq!(at(&none, "0xe223", "batch", "decode_steps"), None);
     with_core(|core| {
         assert!(core.residual_verify);

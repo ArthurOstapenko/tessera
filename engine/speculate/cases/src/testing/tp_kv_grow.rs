@@ -1,6 +1,6 @@
 //! 2-rank collective speculative KV growth and shrink tests.
 use crate::testing::drive::Many;
-use crate::testing::{ids_of, ranks, run_all, run_each, sink, target_spec};
+use crate::testing::{ids_of, ranks, run_all, run_each, sink, toy_dflash_pair, toy_tapped};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tessera_engine::comm::{Sockets, Transport};
@@ -8,7 +8,7 @@ use tessera_engine::kv::Aged;
 use tessera_engine::testing::{float_weights, gen_ids, host_settings, req, two_place};
 use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings, Weight};
 use tessera_engine_hooks::{Error, Hooks, Lanes};
-use tessera_models::decoder::{Config, stepper};
+use tessera_models::decoder::stepper;
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::hy4::{self, PlainLatent, dfly};
 use tessera_models::shared::Swiglu;
@@ -22,7 +22,7 @@ pub(super) fn vocab_of(g: &Graph) -> u32 {
         .find(|d| d.name == tessera_graph::DimName::Vocab);
     d.unwrap().size.max() as u32
 }
-fn over_budget(p: usize) -> Error {
+pub(super) fn over_budget(p: usize) -> Error {
     Error::Run(tessera_run::Error::OverBudget {
         planned: p as u64,
         budget: 0,
@@ -261,7 +261,7 @@ pub fn paged_recipe() -> Recipe {
     recipe.shape.parse("kv:keep_percent=100").unwrap();
     recipe
 }
-pub(super) fn load_dfly(dr: &mut DflyDrafter, w: &[Weight]) {
+pub fn load_dfly(dr: &mut DflyDrafter, w: &[Weight]) {
     for (at, weight) in w.iter().enumerate() {
         dr.load_weight(at as u32, weight).unwrap();
     }
@@ -337,17 +337,14 @@ pub(super) fn dfly_rank(
 }
 /// Toy decoder target with taps 1 and 2.
 fn toy_target() -> (Graph, TargetSpec) {
-    let mut cfg = Config::toy(2, 64);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let (cfg, spec) = toy_tapped(2, 64);
     (stepper::<Norm, Swiglu>(&cfg), spec)
 }
 fn toy_dflash(spec: &TargetSpec, slots: u64) -> dflash::Config {
     dflash::Config::toy(spec, 4, 0, slots, 64)
 }
 pub fn dflash_pair() -> (Graph, Graph) {
-    let (tg, spec) = toy_target();
-    (tg, dflash::stepper::<Norm>(&toy_dflash(&spec, 2)))
+    toy_dflash_pair(2, 64)
 }
 /// Asserts `rs` reached `min` pages and ended at 1.
 pub fn grew(rs: &[usize], min: usize) {
@@ -461,17 +458,25 @@ pub(super) fn dfly_pair_ext(
     multimodal: bool,
 ) -> (Graph, Graph, Graph, dfly::DflyConfig) {
     let mut cfg = hy4::Config::hy4_small();
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (2, t_ctx);
     if multimodal {
         (cfg.mrope_section, cfg.multimodal) = ([1, 1, 0], true);
     }
+    dfly_pair(cfg, (t_ctx, d_ctx), (2048, 2))
+}
+/// Plain and tapped targets, DFly graph and DFly config.
+pub fn dfly_pair(
+    mut cfg: hy4::Config,
+    (t_ctx, d_ctx): (u64, u64),
+    (window, slots): (u64, u64),
+) -> (Graph, Graph, Graph, dfly::DflyConfig) {
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (slots, t_ctx);
     let st = &cfg.stack;
     let dcfg = dfly::DflyConfig {
         kfly_hid_ffn: 0,
         kfly_kv_ffn: 0,
-        window: 2048,
+        window,
         max_context: d_ctx,
-        slots: 2,
+        slots,
         draft_k: 3,
         target_kv_layers: vec![1],
         mask_token: (st.vocab - 1) as u32,

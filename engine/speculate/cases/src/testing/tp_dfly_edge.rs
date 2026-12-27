@@ -7,9 +7,11 @@ use super::tp_kv_grow::{
     tier,
 };
 use crate::testing::run_all;
-use tessera_engine::testing::{collect_ids, float_weights, gen_ids, host_settings, req, two_place};
+use tessera_engine::testing::{
+    collect_ids, float_weights, gen_ids, host_settings, image, req, two_place,
+};
 use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings};
-use tessera_engine_hooks::{Error, Hooks, TapsIn, VisualPrompt, VisualSpan};
+use tessera_engine_hooks::{Error, Hooks, TapsIn};
 use tessera_graph::DType;
 use tessera_run::{Error as RunError, Sum};
 use tessera_speculate::{
@@ -398,21 +400,8 @@ pub fn tp_submit_fail_sync() {
 /// Solo DFly TP visual request avoids duplicate SET_VISUAL broadcasts.
 pub fn tp_dfly_solo_visual() {
     let (plain_g, tg, dg, dcfg) = dfly_pair_ext(64, 64, true);
-    let hidden = dcfg.hidden as usize;
-    let vis = VisualPrompt {
-        embeddings: (0..2 * hidden)
-            .map(|i| if i % 2 == 0 { 2.5 } else { -1.5 })
-            .collect(),
-        hidden,
-        spans: vec![VisualSpan {
-            pos: 1,
-            len: 2,
-            embed_off: 0,
-            grid_h: 1,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-    };
+    let emb = (0..2 * dcfg.hidden).map(|i| if i % 2 == 0 { 2.5 } else { -1.5 });
+    let vis = image(1, [1, 2], emb.collect());
     let mk_vis = || {
         let mut r = req(&[2, 9, 9, 4, 1, 3], 4);
         r.visual = Some(vis.clone());

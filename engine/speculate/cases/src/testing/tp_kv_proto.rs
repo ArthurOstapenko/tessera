@@ -3,15 +3,15 @@ use super::ranks;
 use super::target_spec;
 use super::tp_kv_grow::{
     CollectiveKvHooks, DflyTp, ResizeGate, dflash_pair, dflash_rank, dfly_graphs, done_sink,
-    greedy, mtp_rank, paged_recipe, ramp, ranked_dflash, run_dfly_tp,
+    greedy, mtp_rank, over_budget, paged_recipe, ramp, ranked_dflash, run_dfly_tp,
 };
 use crate::testing::{ids_of, run_all};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use tessera_engine::kv::{Aged, Error as KvError, PageCopy};
-use tessera_engine::testing::{host_settings, req, two_place};
-use tessera_engine::{Engine, Graph, Recipe, VisualPrompt, VisualSpan};
+use tessera_engine::testing::{host_settings, image, req, two_place};
+use tessera_engine::{Engine, Graph, Recipe};
 use tessera_engine_hooks::{
     Allowed, Edit, Error, Head, Hooks, Kept, Lanes, Pick, Row, TapsBuf, VerifyOut, sample::Sampler,
 };
@@ -134,12 +134,6 @@ fn two_ranks<T: Send + 'static>(run: impl Fn(u32, Link) -> T + Send + Sync + 'st
     let f = std::thread::spawn(move || r1(1, l1));
     (run(0, l0), f.join().unwrap())
 }
-fn over_budget() -> Error {
-    Error::Run(tessera_run::Error::OverBudget {
-        planned: 1,
-        budget: 0,
-    })
-}
 fn hooks(rank: u32, link: Link, lanes: Lanes, on_resize: Option<ResizeFn>) -> StubHooks {
     StubHooks {
         rank: Some(rank),
@@ -176,7 +170,7 @@ pub fn tp_peer_rollback() {
             lanes: Lanes::new(16, 8, 2, 1),
             min: 1,
             max: 8,
-            on_resize: (rank == 1).then(|| Box::new(|_| Err(over_budget())) as ResizeFn),
+            on_resize: (rank == 1).then(|| Box::new(|_| Err(over_budget(1))) as ResizeFn),
         };
         let cap = dual_grow_kv_pool(&mut c, &mut p, 3, true).unwrap();
         let after_cap = (c.target.lanes().unwrap().pages(), p.lanes.pages());
@@ -192,7 +186,7 @@ pub fn tp_peer_rollback() {
 pub fn tp_rollback_inconsistent() {
     let (a, b) = two_ranks(|rank, link| {
         let on_t = (rank == 1).then(|| {
-            Box::new(|t: usize| if t == 4 { Err(over_budget()) } else { Ok(t) }) as ResizeFn
+            Box::new(|t: usize| if t == 4 { Err(over_budget(1)) } else { Ok(t) }) as ResizeFn
         });
         let mut h = hooks(rank, link, Lanes::new(16, 8, 2, 4), on_t);
         let mut c = BatchCore::new(&mut h, 2, 64, true);
@@ -201,7 +195,7 @@ pub fn tp_rollback_inconsistent() {
             lanes: Lanes::new(16, 8, 2, 4),
             min: 1,
             max: 8,
-            on_resize: (rank == 1).then(|| Box::new(|_| Err(over_budget())) as ResizeFn),
+            on_resize: (rank == 1).then(|| Box::new(|_| Err(over_budget(1))) as ResizeFn),
         };
         matches!(
             dual_shrink_pool(&mut c, &mut p),
@@ -296,7 +290,7 @@ pub fn tp_unranked_required_cap() {
         lanes: Some(Lanes::new(16, 8, 2, 1)),
         min: 1,
         max: 8,
-        on_resize: Some(Box::new(|_| Err(over_budget()))),
+        on_resize: Some(Box::new(|_| Err(over_budget(1)))),
     };
     let mut c = BatchCore::new(&mut h, 2, 64, true);
     assert!(!grow_admit_pool(&mut c, &mut (), 3, false).unwrap());
@@ -567,11 +561,11 @@ pub fn tp_mtp_paused_headroom() {
     assert_eq!(want, got);
     assert_eq!(l_dig, f_dig);
 }
-pub(super) fn dual_graphs(seqs: u64, df_slots: u64) -> (Graph, Graph, Graph) {
+pub(super) fn dual_graphs(seqs: u64, df_slots: u64, ctx: u64) -> (Graph, Graph, Graph) {
     let mut tc = mla::Config::deepseek_small();
-    (tc.stack.max_seqs, tc.stack.max_context) = (seqs, 64);
+    (tc.stack.max_seqs, tc.stack.max_context) = (seqs, ctx);
     let spec = target_spec(tc.stack.vocab, tc.stack.hidden, tc.stack.layers, false);
-    let dc = dflash::Config::toy(&spec, 4, 0, df_slots, 64);
+    let dc = dflash::Config::toy(&spec, 4, 0, df_slots, ctx);
     tc.stack.taps = dc
         .tap_layers()
         .into_iter()
@@ -591,7 +585,7 @@ fn check_dual_open_tp(
     want_ok: bool,
 ) {
     let (recipe, settings) = (paged_recipe(), host_settings());
-    let (tg, dg, mg) = dual_graphs(seqs, df_slots);
+    let (tg, dg, mg) = dual_graphs(seqs, df_slots, 64);
     let rs = (&recipe, &settings);
     let open = |_, s, c| {
         let [ts, ds] = Drafter::share_transport(Box::new(s));
@@ -655,19 +649,7 @@ pub fn tp_dfly_reuse_mismatch() {
 pub fn tp_dfly_visual_replay() {
     let (_, tg, dg, dcfg) = dfly_graphs();
     let prompt = ramp(12, 1);
-    let hidden = dcfg.hidden as usize;
-    let vis = VisualPrompt {
-        embeddings: vec![0.25; 4 * hidden],
-        hidden,
-        spans: vec![VisualSpan {
-            pos: 2,
-            len: 4,
-            embed_off: 0,
-            grid_h: 2,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-    };
+    let vis = image(2, [2, 2], vec![0.25; 4 * dcfg.hidden as usize]);
     let mut vreq = req(&prompt, 4);
     vreq.visual = Some(vis.clone());
     let want = greedy(&tg, 7, &host_settings(), [vreq]);

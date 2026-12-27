@@ -4,6 +4,7 @@ use tessera_engine::Prefix;
 use tessera_engine::testing::{
     collect_ids, gen_ids, host_settings, loopback_links, open_target, req,
 };
+use tessera_engine_hooks::{Error, Head, Row, TapsBuf};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
@@ -11,7 +12,7 @@ use tessera_speculate::{BatchDFlash, Speculate};
 use tessera_speculate_cases::testing::d2d::fast_skip_policy;
 use tessera_speculate_cases::testing::{
     asks, dflash2_cfg, ids_of, open_dflash as open_dr, open_tp_pair, run_all, spec_events,
-    target_spec,
+    target_spec, toy_dflash_pair, toy_tapped,
 };
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
@@ -86,9 +87,7 @@ fn dflash_skip_resume() {
 #[test]
 fn dflash_batch_skip() {
     let settings = host_settings();
-    let mut cfg = Config::toy(2, 48);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec2 = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let (cfg, spec2) = toy_tapped(2, 48);
     let t_graph = stepper::<Norm, Swiglu>(&cfg);
     let d_graph = dflash::stepper::<Norm>(&dflash::Config::toy(&spec2, 4, 0, 2, 48));
     let (t_w, d_w) = (
@@ -256,26 +255,9 @@ impl<'a> DynamicKvHooks<'a> {
 
 impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
     tessera_speculate_cases::fwd_hooks_common!();
-    fn logits_local(
-        &mut self,
-        rows: &[tessera_engine_hooks::Row],
-        p: &[u32],
-        t: bool,
-        pk: bool,
-    ) -> Result<(Vec<f32>, usize, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>
-    {
-        tessera_engine_hooks::Hooks::logits_local(self.inner, rows, p, t, pk)
-    }
-    fn launch_local(
-        &mut self,
-        rows: &[tessera_engine_hooks::Row],
-        p: &[u32],
-        hd: tessera_engine_hooks::Head,
-        t: bool,
-        pk: bool,
-    ) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>
-    {
-        tessera_engine_hooks::Hooks::launch_local(self.inner, rows, p, hd, t, pk)
+    tessera_speculate_cases::fwd_hooks_common! { @m
+        fn logits_local(&mut self, r: &[Row], p: &[u32], t: bool, pk: bool) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
+        fn launch_local(&mut self, r: &[Row], p: &[u32], h: Head, t: bool, pk: bool) -> Result<(Vec<u32>, Option<TapsBuf>), Error>;
     }
     fn lanes(&self) -> Option<&tessera_engine_hooks::Lanes> {
         Some(&self.view)
@@ -286,10 +268,7 @@ impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
     fn max_pool_pages(&self) -> usize {
         self.max_pages
     }
-    fn resize_kv_pool(
-        &mut self,
-        target_pages: usize,
-    ) -> Result<usize, tessera_engine_hooks::Error> {
+    fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
         let got = target_pages.clamp(self.min_pages, self.max_pages);
         self.view = tessera_engine_hooks::Lanes::new(
             self.view.page,
@@ -310,12 +289,7 @@ fn dflash_grows_kv_pool() {
     use tessera_speculate::SlotDraft;
     use tessera_speculate_cases::testing::{open_drafter, run_each};
 
-    let mut cfg = Config::toy(2, 64);
-    cfg.tied = false;
-    cfg.stack.taps = vec![1, 2];
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let d_graph = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 2, 64));
+    let (t_graph, d_graph) = toy_dflash_pair(2, 64);
     let (tw, dw) = (
         weights(&t_graph, &mut Noise(197)),
         weights(&d_graph, &mut Noise(199)),
@@ -438,8 +412,7 @@ macro_rules! resize_case {
     }};
 }
 
-fn no_room(e: &Result<(), tessera_engine_hooks::Error>) -> bool {
-    use tessera_engine_hooks::Error;
+fn no_room(e: &Result<(), Error>) -> bool {
     matches!(e, Err(Error::Kept(tessera_engine::kv::Error::NoRoom(_))))
 }
 

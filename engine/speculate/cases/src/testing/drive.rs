@@ -116,23 +116,19 @@ fn spec_len(len: Len, cost: CostModel) -> SpecLen {
     }
 }
 
-fn selector(case: &Case) -> DualSelector {
+pub(super) fn selector(dwell: usize) -> DualSelector {
     DualSelector::new(
         SpecLen::adaptive(3, CostModel::dual_dflash()),
         SpecLen::adaptive(2, CostModel::dual_mtp()).with_mtp_seeds(),
     )
-    .with_dwell(case.drafter.dwell.unwrap_or(2))
+    .with_dwell(dwell)
     .with_probe(2)
 }
 
 /// Panics on setup this speculator lacks.
-fn unsupported(side: &Side, knobs: bool, len: bool, headroom: bool) {
+fn unsupported(side: &Side, knobs: bool, len: bool) {
     assert!(knobs || side.knobs.is_empty(), "knobs unsupported here");
     assert!(len || side.spec_len.is_none(), "spec_len unsupported here");
-    assert!(
-        headroom || side.headroom.is_none(),
-        "headroom unsupported here"
-    );
 }
 
 fn solo<'a>(
@@ -149,7 +145,7 @@ fn solo<'a>(
     );
     match case.drafter.kind {
         Kind::Mtp => {
-            unsupported(side, true, true, false);
+            unsupported(side, true, true);
             let mut s = MtpSpeculate::new(target, d.mtp.as_mut().unwrap(), depth).unwrap();
             s = s.with_knobs(knob_fn(&side.knobs));
             if let Some(len) = side.spec_len {
@@ -161,7 +157,7 @@ fn solo<'a>(
             Box::new(s)
         }
         Kind::Dflash => {
-            unsupported(side, false, true, false);
+            unsupported(side, false, true);
             let mut s = Speculate::new(target, d.dflash.as_mut().unwrap()).unwrap();
             assert!(!case.reuse || s.reuse(), "{}: no reuse", case.name);
             if let Some(len) = side.spec_len {
@@ -173,10 +169,10 @@ fn solo<'a>(
             Box::new(s)
         }
         Kind::Dual => {
-            unsupported(side, false, false, false);
+            unsupported(side, false, false);
             let (dr, mtp) = (d.dflash.as_mut().unwrap(), d.mtp.as_mut().unwrap());
             let mut s = DualSpeculate::new(target, dr, mtp, depth).unwrap();
-            s = s.with_selector(selector(case));
+            s = s.with_selector(selector(case.drafter.dwell.unwrap_or(2)));
             if let Some(c) = chunk {
                 s = s.with_prefill_chunk(c);
             }
@@ -195,26 +191,30 @@ fn many<'a>(
     let chunk = side.chunk.map(|c| c.of(page));
     let mut b: Box<dyn Many + 'a> = match case.drafter.kind {
         Kind::Mtp | Kind::Dual => {
-            unsupported(side, true, false, true);
+            unsupported(side, true, false);
             let mtp = d.mtp.as_mut().unwrap();
             let mut b = match case.drafter.kind {
                 Kind::Dual => {
                     let dr = d.dflash.as_mut().unwrap();
-                    BatchMtp::new_dual(target, dr, mtp, depth, selector(case)).unwrap()
+                    BatchMtp::new_dual(
+                        target,
+                        dr,
+                        mtp,
+                        depth,
+                        selector(case.drafter.dwell.unwrap_or(2)),
+                    )
+                    .unwrap()
                 }
                 _ => BatchMtp::new(target, mtp, depth).unwrap(),
             };
             b = b.with_knobs(knob_fn(&side.knobs));
-            if let Some(rows) = side.headroom {
-                b = b.with_admit_headroom(rows);
-            }
             if let Some(c) = chunk {
                 b = b.with_prefill_chunk(c);
             }
             Box::new(b)
         }
         Kind::Dflash => {
-            unsupported(side, true, true, false);
+            unsupported(side, true, true);
             let mut b = BatchDFlash::new(target, d.dflash.as_mut().unwrap()).unwrap();
             b = b.with_knobs(knob_fn(&side.knobs));
             if let Some(len) = side.spec_len {
@@ -296,14 +296,20 @@ pub fn sink() -> (Sink, Receiver<Event>) {
     (Box::new(move |e| tx.send(e).is_ok()), rx)
 }
 
-/// Submits `reqs` together, steps until idle, and gives each answer.
-pub fn run_all(b: &mut dyn Many, reqs: Vec<Request>) -> Vec<Vec<Event>> {
+/// Submits `reqs` and gives a receiver for each.
+pub fn submit_all(b: &mut dyn Many, reqs: Vec<Request>) -> Vec<Receiver<Event>> {
     let mut rxs = Vec::new();
     for r in reqs {
         let (s, rx) = sink();
         b.put(r, s);
         rxs.push(rx);
     }
+    rxs
+}
+
+/// Submits `reqs` together, steps until idle, and gives each answer.
+pub fn run_all(b: &mut dyn Many, reqs: Vec<Request>) -> Vec<Vec<Event>> {
+    let rxs = submit_all(b, reqs);
     while b.round() {}
     rxs.into_iter().map(|rx| rx.try_iter().collect()).collect()
 }

@@ -12,12 +12,7 @@ use tessera_engine::Engine;
 use tessera_engine::comm::Sockets;
 use tessera_engine::kv::KvConfig;
 use tessera_engine_hooks::lanes::Lanes;
-use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{
-    Allowed, Edit, Error, Head, Hooks, Kept, Pick, Row, TapsBuf, VerifyOut, VisualPrompt,
-};
-use tessera_lower::Slot;
-use tessera_run::{Profile, Run};
+use tessera_engine_hooks::{Error, Head, Hooks, Kept, Pick, Row, TapsBuf, VerifyOut};
 use tessera_speculate::{BatchMtp, MtpDrafter};
 use tessera_testkit::{Noise, weights};
 
@@ -35,18 +30,6 @@ struct FaultHooks<'a> {
     hits: Arc<AtomicUsize>,
 }
 
-macro_rules! fwd_hooks {
-    () => {};
-    (fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty; $($rest:tt)*) => {
-        fn $name(&self $(, $arg: $ty)*) -> $ret { Hooks::$name(self.inner $(, $arg)*) }
-        fwd_hooks!($($rest)*);
-    };
-    (fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) -> $ret:ty; $($rest:tt)*) => {
-        fn $name(&mut self $(, $arg: $ty)*) -> $ret { Hooks::$name(self.inner $(, $arg)*) }
-        fwd_hooks!($($rest)*);
-    };
-}
-
 impl FaultHooks<'_> {
     /// Counts a hit if `on` is true while armed.
     fn trip(&self, on: bool) -> bool {
@@ -59,55 +42,18 @@ impl FaultHooks<'_> {
 }
 
 impl Hooks for FaultHooks<'_> {
-    fwd_hooks! {
-        fn context(&self) -> usize;
-        fn slots(&self) -> usize;
-        fn words(&self) -> Option<usize>;
-        fn edits_fit(&self, n: usize) -> bool;
-        fn stateful(&self) -> bool;
-        fn exact_tail_reusable(&self) -> bool;
-        fn exact_tail_slack(&self) -> usize;
-        fn tap_width(&self) -> Option<usize>;
-        fn draft_taps(&self) -> Result<usize, Error>;
-        fn draft_vocab_cap(&self) -> Option<usize>;
-        fn vocab_width(&self) -> Option<usize>;
-        fn moe_shape(&self) -> Option<(usize, usize)>;
-        fn has_ple(&self) -> bool;
-        fn has_tree_verify(&self) -> bool;
-        fn rank(&self) -> Option<u32>;
-        fn lanes(&self) -> Option<&Lanes>;
-        fn lanes_mut(&mut self) -> Option<&mut Lanes>;
-        fn min_pool_pages(&self) -> usize;
-        fn max_pool_pages(&self) -> usize;
-        fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error>;
-        fn runner(&self) -> &dyn Run;
-        fn copy_from(&mut self, dst: Slot, offset: usize, src: u64, bytes: usize) -> Result<(), Error>;
-        fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error>;
-        fn settle(&mut self) -> Result<(), Error>;
-        fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;
-        fn set_slot_visual(&mut self, slot: u32, visual: Option<VisualPrompt>) -> ();
-        fn set_slot_visual_local(&mut self, slot: u32, visual: Option<VisualPrompt>) -> ();
-        fn take_slot_visual_local(&mut self, slot: u32) -> Option<VisualPrompt>;
-        fn clear_slot_visual_local(&mut self, slot: u32) -> ();
-        fn has_slot_visual(&self, slot: u32) -> bool;
-        fn slot_visual_cut(&self, slot: u32, len: usize) -> usize;
-        fn take_held(&mut self) -> Option<Profile>;
-        fn sync(&mut self, stopped: bool, hash: u32) -> Result<bool, Error>;
-        fn commit(&mut self, rows: usize) -> Result<(), Error>;
+    tessera_speculate_cases::fwd_hooks_common!(@no_copy);
+    tessera_speculate_cases::fwd_hooks_common! { @m
         fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
-        fn restore_kv(&mut self, kept: Option<&mut Kept>, slot: u32, tokens: &[u32], skip: usize, lead: bool) -> Result<usize, Error>;
-        fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool) -> ();
-        fn sync_min(&mut self, value: usize) -> Result<usize, Error>;
-        fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)>;
         fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
         fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
         fn step_verify_rows(&mut self, rows: &[Row], picks: &[Pick]) -> Result<(VerifyOut, TapsBuf), Error>;
-        fn prefill_pick(&mut self, rows: &[Row], sampler: &mut Sampler) -> Result<(u32, TapsBuf), Error>;
+        fn lanes(&self) -> Option<&Lanes>;
+        fn min_pool_pages(&self) -> usize;
+        fn max_pool_pages(&self) -> usize;
+        fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error>;
         fn logits_local(&mut self, rows: &[Row], picks: &[u32], taps: bool, peek: bool) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
         fn launch_local(&mut self, rows: &[Row], picks: &[u32], head: Head, taps: bool, peek: bool) -> Result<(Vec<u32>, Option<TapsBuf>), Error>;
-        fn agree_sums_range(&mut self, v: u64) -> Result<(u64, u64), Error>;
-        fn agree_sums_bytes(&mut self, bytes: &[u8]) -> Result<bool, Error>;
-        fn agree_sums_prep(&mut self, res: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error>;
     }
     fn copy_kept_pages(
         &mut self,

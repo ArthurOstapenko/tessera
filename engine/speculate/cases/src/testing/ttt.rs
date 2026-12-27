@@ -3,12 +3,12 @@
 use super::helpers::{open_dflash_on as open_dr, open_tp_dflash_on};
 use super::ranks;
 use super::tp_kv_grow::open_rejects;
-use crate::testing::{asks, ids_of, open_mtp, run_all, spec_events, target_spec};
+use crate::testing::{asks, ids_of, open_mtp, run_all, spec_events, target_spec, toy_tapped};
 use tessera_engine::comm::Sockets;
 use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
 use tessera_engine::{Engine, Recipe, Sampling};
 use tessera_graph::PathSeg;
-use tessera_models::decoder::{Config, stepper};
+use tessera_models::decoder::stepper;
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
 use tessera_speculate::{BatchDFlash, CostModel, Drafter, DualSpeculate, SpecLen, Speculate};
@@ -32,18 +32,12 @@ pub fn run_ttt_checks() {
 
 fn check_solo_markov() {
     let settings = host_settings();
-    let mut t_cfg = Config::toy(1, 48);
-    (t_cfg.tied, t_cfg.stack.taps) = (false, vec![1, 2]);
+    let (t_cfg, spec) = toy_tapped(1, 48);
     let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
     let t_w = weights(&t_graph, &mut Noise(201));
-    let s = &t_cfg.stack;
-    let spec = target_spec(s.vocab, s.hidden, s.layers, false);
     let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 48);
     d_cfg.sample_from_anchor = true;
-    d_cfg.markov = Some(dflash::MarkovConfig {
-        rank: 8,
-        confidence: Some(true),
-    });
+    d_cfg.markov = crate::testing::markov(8);
     let d_graph = dflash::stepper::<Norm>(&d_cfg);
     let d_w = weights(&d_graph, &mut Noise(203));
 
@@ -52,26 +46,8 @@ fn check_solo_markov() {
         &mut open_target(&t_graph, &t_w, 48, &settings),
         req(&prompt, 24),
     );
-    let top1_req = || {
-        let mut r = req(&prompt, 20);
-        r.sampling = Sampling {
-            temperature: 0.9,
-            top_k: 1,
-            seed: Some(7),
-            ..Sampling::default()
-        };
-        r
-    };
-    let sampled_req = || {
-        let mut r = req(&prompt, 20);
-        r.sampling = Sampling {
-            temperature: 0.7,
-            top_p: 0.9,
-            seed: Some(42),
-            ..Sampling::default()
-        };
-        r
-    };
+    let top1_req = || super::beam::sample_req(&prompt, 0.9, 1, 1.0, 7);
+    let sampled_req = || super::beam::sample_req(&prompt, 0.7, 0, 0.9, 42);
     let want_top1 = gen_ids(&mut open_target(&t_graph, &t_w, 48, &settings), top1_req());
 
     // Default `ttt_lr = 0` disables fast weights with zero allocation.
@@ -143,17 +119,12 @@ fn check_solo_markov() {
 
 fn check_batch_tp2() {
     let settings = host_settings();
-    let mut cfg = Config::toy(2, 48);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec2 = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let (cfg, spec2) = toy_tapped(2, 48);
     let t_graph = stepper::<Norm, Swiglu>(&cfg);
     let t_w = weights(&t_graph, &mut Noise(211));
     let mut mk_cfg = dflash::Config::toy(&spec2, 4, 0, 2, 48);
     mk_cfg.sample_from_anchor = true;
-    mk_cfg.markov = Some(dflash::MarkovConfig {
-        rank: 8,
-        confidence: Some(true),
-    });
+    mk_cfg.markov = crate::testing::markov(8);
     let d_graph = dflash::stepper::<Norm>(&mk_cfg);
     let prompts: [(&[u32], usize); 2] = [(&[2, 6, 1, 4], 20), (&[7, 3, 5], 20)];
     let mut base = open_target(&t_graph, &t_w, 48, &settings);

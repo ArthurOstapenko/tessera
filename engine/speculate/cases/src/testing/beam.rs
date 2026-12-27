@@ -4,13 +4,13 @@ use super::drive::{asks, ids_of, run_all};
 use super::helpers::{open_dflash_on, open_tp_dflash_on};
 use super::ranks;
 use super::tp_kv_grow::open_rejects;
-use crate::testing::{spec_events, stored, target_spec};
+use crate::testing::{spec_events, stored, toy_tapped};
 use tessera_engine::comm::Sockets;
 use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_engine, open_target, req};
-use tessera_engine::{Event, Knobs, Recipe, Sampling, Settings};
+use tessera_engine::{Knobs, Recipe, Sampling, Settings};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
-use tessera_models::decoder::{Config, stepper};
+use tessera_models::decoder::stepper;
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
@@ -42,7 +42,7 @@ fn open_dr(g: &Graph, w: &[Tensor], ctx: usize, recipe: &Recipe, s: &Settings) -
     dr
 }
 
-fn sample_req(
+pub(super) fn sample_req(
     prompt: &[u32],
     temperature: f32,
     top_k: usize,
@@ -63,20 +63,14 @@ fn sample_req(
 /// Runs solo, sampling, chain, batched paged-KV, CUDA-plan, and TP=2 checks.
 pub fn run_beam_checks() {
     let settings = host_settings();
-    let mut t_cfg = Config::toy(1, 48);
-    (t_cfg.tied, t_cfg.stack.taps) = (false, vec![1, 2]);
+    let (t_cfg, spec) = toy_tapped(1, 48);
     let t_graph = stepper::<Norm, Swiglu>(&t_cfg);
     let t_w = weights(&t_graph, &mut Noise(301));
-    let s = &t_cfg.stack;
-    let spec = target_spec(s.vocab, s.hidden, s.layers, false);
 
     let mk_d = |slots: u64| {
         let mut c = dflash::Config::toy(&spec, 4, 0, slots, 48);
         (c.causal, c.sample_from_anchor, c.markov_shortlist) = (true, true, 16);
-        c.markov = Some(dflash::MarkovConfig {
-            rank: 8,
-            confidence: Some(true),
-        });
+        c.markov = crate::testing::markov(8);
         c
     };
     let d1_graph = dflash::stepper::<Norm>(&mk_d(1));
@@ -193,10 +187,7 @@ pub fn run_beam_checks() {
     let mut b2_cfg = dflash::Config::toy(&spec, 2, 0, 1, 48);
     b2_cfg.causal = true;
     b2_cfg.markov_shortlist = 16;
-    b2_cfg.markov = Some(dflash::MarkovConfig {
-        rank: 8,
-        confidence: Some(true),
-    });
+    b2_cfg.markov = crate::testing::markov(8);
     let b2_g = dflash::stepper::<Norm>(&b2_cfg);
     let b2_w = weights(&b2_g, &mut Noise(305));
     let mut dr_b2 = Drafter::open(b2_g, 48, 2, 0, &beam_recipe(2, 2, 1, false), &settings).unwrap();
@@ -277,22 +268,16 @@ pub fn run_beam_checks() {
 }
 
 fn run_batch_chain(settings: &Settings) {
-    let mut t_cfg = Config::toy(2, 64);
-    (t_cfg.tied, t_cfg.stack.taps) = (false, vec![1, 2]);
+    let (t_cfg, spec) = toy_tapped(2, 64);
     let tg = stepper::<Norm, Swiglu>(&t_cfg);
     let tw = weights(&tg, &mut Noise(331));
-    let s = &t_cfg.stack;
-    let spec = target_spec(s.vocab, s.hidden, s.layers, false);
     let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 2, 64);
     (
         d_cfg.causal,
         d_cfg.sample_from_anchor,
         d_cfg.markov_shortlist,
     ) = (true, true, 16);
-    d_cfg.markov = Some(dflash::MarkovConfig {
-        rank: 8,
-        confidence: Some(true),
-    });
+    d_cfg.markov = crate::testing::markov(8);
     let dg = dflash::stepper::<Norm>(&d_cfg);
     let dw = weights(&dg, &mut Noise(337));
     let prompts: &[(&[u32], usize)] = &[(&[1, 3, 2, 4, 1], 14), (&[4, 2, 1, 3, 2], 12)];
@@ -317,15 +302,7 @@ fn run_batch_chain(settings: &Settings) {
             .with_knobs(|k, n| r.shape.get(k, n));
         let ev = run_all(&mut batch, asks(prompts));
         assert_eq!(ids_of(&ev), want, "causal={causal} refill={refill}");
-        let hi = ev
-            .iter()
-            .flatten()
-            .filter_map(|e| match *e {
-                Event::Spec { drafted, .. } => Some(drafted),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
+        let hi = crate::testing::peak_drafted(ev.iter().flatten());
         assert!(hi > dr.draft_k(), "chained draft {hi} <= {}", dr.draft_k());
     }
     // Live knob toggle and TP=2 sync keep greedy output exact.

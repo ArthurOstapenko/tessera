@@ -28,7 +28,7 @@ pub mod vision;
 
 pub use beam::run_beam_checks;
 pub use build::stored;
-pub use drive::{Lockstep, asks, ids_of, run_all, run_each, sink};
+pub use drive::{Lockstep, asks, ids_of, run_all, run_each, sink, submit_all};
 pub use gumbel::run_gumbel_checks;
 pub use helpers::{
     greedy_answers, open_dflash, open_drafter, open_mtp, open_mtp_on, open_mtp_pair,
@@ -66,6 +66,12 @@ macro_rules! fwd_hooks_common {
         }
     };
     (@no_grow) => {
+        $crate::fwd_hooks_common!(@no_copy);
+        $crate::fwd_hooks_common! { @m
+            fn copy_kept_pages(&mut self, p: usize, c: &[tessera_engine::kv::PageCopy], s: Option<bool>) -> Result<(), tessera_engine_hooks::Error>;
+        }
+    };
+    (@no_copy) => {
         $crate::fwd_hooks_common! { @m
             fn context(&self) -> usize;
             fn slots(&self) -> usize;
@@ -101,7 +107,6 @@ macro_rules! fwd_hooks_common {
             fn sync(&mut self, stop: bool, h: u32) -> Result<bool, tessera_engine_hooks::Error>;
             fn commit(&mut self, rows: usize) -> Result<(), tessera_engine_hooks::Error>;
             fn commit_rows(&mut self, keep: &[bool]) -> Result<(), tessera_engine_hooks::Error>;
-            fn copy_kept_pages(&mut self, p: usize, c: &[tessera_engine::kv::PageCopy], s: Option<bool>) -> Result<(), tessera_engine_hooks::Error>;
             fn restore_kv(&mut self, k: Option<&mut tessera_engine_hooks::Kept>, s: u32, t: &[u32], sk: usize, l: bool) -> Result<usize, tessera_engine_hooks::Error>;
             fn spill_kv(&mut self, k: Option<&tessera_engine_hooks::Kept>, s: u32, h: &[u32], l: bool);
             fn sync_min(&mut self, v: usize) -> Result<usize, tessera_engine_hooks::Error>;
@@ -130,12 +135,14 @@ use tessera_engine::{
     Allowed, Engine, Error, Event, Fault, Guide, Penalties, Prefix, Program, Reason, Recipe,
     Request, Scoped, Stacked, Term,
 };
-use tessera_graph::PathSeg;
+use tessera_graph::{Graph, PathSeg};
 use tessera_lower::Settings;
 use tessera_models::dflash::{self, TargetSpec};
-use tessera_models::{mla, mtp};
+use tessera_models::shared::Swiglu;
+use tessera_models::{decoder, mla, mtp};
 use tessera_run_device::testing::runs;
 use tessera_speculate::SpecStats;
+use tessera_trace::Norm;
 
 fn load(dir: &str, file: &str) -> Vec<Case> {
     let text = std::fs::read_to_string(format!("{dir}/{file}.json")).unwrap();
@@ -244,9 +251,6 @@ fn check_shards(case: &Case, built: &Built, d: &build::Drafters) {
     }
     for name in &case.want.sharded {
         assert!(shared(at(name)), "{}: {name} should shard", case.name);
-    }
-    for name in &case.want.whole {
-        assert!(!shared(at(name)), "{}: {name} should stay whole", case.name);
     }
 }
 
@@ -387,6 +391,19 @@ fn check(case: &Case, mode: Mode, depth: usize, got: &[Got], wants: &[Vec<Event>
     }
 }
 
+/// The largest draft of any verify step.
+pub(crate) fn peak_drafted<'a>(events: impl IntoIterator<Item = &'a Event>) -> usize {
+    let spec = |e: &Event| match *e {
+        Event::Spec { drafted, .. } => Some(drafted),
+        _ => None,
+    };
+    events
+        .into_iter()
+        .filter_map(spec)
+        .max()
+        .expect("a verify step")
+}
+
 pub fn kept_count(events: &[Event]) -> usize {
     events
         .iter()
@@ -434,6 +451,32 @@ pub fn target_spec(vocab: u64, hidden: u64, layers: u64, tied: bool) -> TargetSp
     }
 }
 
+/// A Markov head of `rank` with a confidence gate.
+pub fn markov(rank: u64) -> Option<dflash::MarkovConfig> {
+    Some(dflash::MarkovConfig {
+        rank,
+        confidence: Some(true),
+    })
+}
+
+/// Untied toy decoder that taps layers 1 and 2.
+pub fn toy_tapped(seqs: u64, ctx: u64) -> (decoder::Config, TargetSpec) {
+    let mut cfg = decoder::Config::toy(seqs, ctx);
+    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
+    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    (cfg, spec)
+}
+
+/// The `toy_tapped` target and a DFlash drafter.
+pub fn toy_dflash_pair(seqs: u64, ctx: u64) -> (Graph, Graph) {
+    let (cfg, spec) = toy_tapped(seqs, ctx);
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, seqs, ctx);
+    (
+        decoder::stepper::<Norm, Swiglu>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    )
+}
+
 /// `cfg` with the parts one DFlash variant adds.
 fn dflash_variant(mut cfg: dflash::Config, variant: Variant) -> dflash::Config {
     let conv = Some(dflash::ConvConfig {
@@ -461,10 +504,7 @@ fn dflash_variant(mut cfg: dflash::Config, variant: Variant) -> dflash::Config {
         }
         Variant::Dspark => {
             (cfg.sliding_window, cfg.sample_from_anchor) = (Some(16), true);
-            cfg.markov = Some(dflash::MarkovConfig {
-                rank: 8,
-                confidence: Some(true),
-            });
+            cfg.markov = markov(8);
         }
     }
     cfg

@@ -1,14 +1,12 @@
 //! Stateful MTP batch reuse parity.
 
-use std::sync::mpsc::{Receiver, channel};
-
 use super::ranks;
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper};
 use tessera_engine::testing::{
     collect_ids, float_weights, gen_ids, host_settings, kept_k, ple_table, req, two_place,
 };
-use tessera_engine::{Engine, Event, PleStore, Recipe, qwen35};
+use tessera_engine::{Engine, PleStore, Recipe, qwen35};
 use tessera_speculate::{BatchMtp, Drafter, MtpDrafter};
 
 fn paged_recipe(paged: bool) -> Recipe {
@@ -59,19 +57,11 @@ fn batch<'a>(t: &'a mut Engine, d: &'a mut MtpDrafter, reuse: bool) -> BatchMtp<
     b.with_knobs(|k, n| (k == "spec" && n == "depth_probe").then_some(0))
 }
 
-fn submit(b: &mut BatchMtp<'_>, p: &[u32], max: usize) -> Receiver<Event> {
-    let (tx, rx) = channel();
-    b.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-    rx
-}
-
 /// Runs `asks` in order. Returns kept rows per request.
 fn run(b: &mut BatchMtp<'_>, asks: &[(Vec<u32>, usize)], want: &[Vec<u32>]) -> Vec<usize> {
     let mut out = Vec::new();
     for ((p, max), w) in asks.iter().zip(want) {
-        let rx = submit(b, p, *max);
-        while b.step().unwrap() {}
-        let evs: Vec<_> = rx.try_iter().collect();
+        let evs = super::run_all(b, vec![req(p, *max)]).remove(0);
         assert_eq!(&collect_ids(&evs), w, "{p:?}");
         out.push(kept_k(&evs).unwrap_or(0));
     }
@@ -183,10 +173,8 @@ pub fn mixed_mtp_keeps() {
         let digests = [false, true].map(|reuse| {
             let (mut t, mut d) = mtp_pair(&recipe, None);
             let mut bt = batch(&mut t, &mut d, reuse);
-            let (ra, rb) = (submit(&mut bt, &a, 16), submit(&mut bt, &b, 2));
-            while bt.step().unwrap() {}
-            assert_eq!(collect_ids(&ra.try_iter().collect::<Vec<_>>()), ia);
-            assert_eq!(collect_ids(&rb.try_iter().collect::<Vec<_>>()), ib);
+            let got = super::run_all(&mut bt, vec![req(&a, 16), req(&b, 2)]);
+            assert_eq!(super::ids_of(&got), [ia.clone(), ib.clone()]);
             // Sequential turns keep the digest order fixed.
             let k = run(&mut bt, &next, &want);
             assert_eq!(k, rows.map(|r| r * usize::from(reuse)), "paged={paged}");

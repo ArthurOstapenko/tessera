@@ -1,16 +1,39 @@
 //! Request metric tests. Counters are process-wide. Tests hold `LOCK`.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use tessera_engine::Engine;
 use tessera_engine::testing::{collect_ids, host_settings, open_target, req};
+use tessera_graph::Graph;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, Speculate};
-use tessera_speculate_cases::testing::{dflash2_cfg, open_dflash as open_dr, target_spec};
+use tessera_speculate::{BatchDFlash, Drafter, Speculate};
+use tessera_speculate_cases::testing::{
+    dflash2_cfg, open_dflash as open_dr, submit_all, target_spec,
+};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
 static LOCK: Mutex<()> = Mutex::new(());
+
+/// One-slot tied toy target and DFlash2 drafter with weight `seeds`.
+fn toy_pair((ts, ds): (u64, u64)) -> (Graph, Engine, Drafter) {
+    let mut cfg = Config::toy(1, 32);
+    cfg.stack.taps = vec![1, 2];
+    let t_graph = stepper::<Norm, Swiglu>(&cfg);
+    let s = &cfg.stack;
+    let spec = target_spec(s.vocab, s.hidden, s.layers, cfg.tied);
+    let d_graph = dflash::stepper::<Norm>(&dflash2_cfg(&spec, 32));
+    let t_w = weights(&t_graph, &mut Noise(ts));
+    let te = open_target(&t_graph, &t_w, 32, &host_settings());
+    let dr = open_dr(
+        &d_graph,
+        &weights(&d_graph, &mut Noise(ds)),
+        32,
+        &host_settings(),
+    );
+    (t_graph, te, dr)
+}
 
 /// Serializes these tests, also after a test panics.
 fn metrics_lock() -> MutexGuard<'static, ()> {
@@ -64,30 +87,16 @@ fn dflash_commit_metrics() {
 fn dflash_request_metrics() {
     let _lock = metrics_lock();
     use tessera_engine_settings::metrics::{MADE, PROMPT, RUNNING, WAITING};
-    let settings = host_settings();
-    let mut cfg = Config::toy(1, 32);
-    cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let t_w = weights(&t_graph, &mut Noise(307));
-    let s = &cfg.stack;
-    let spec = target_spec(s.vocab, s.hidden, s.layers, cfg.tied);
-    let d_cfg = dflash2_cfg(&spec, 32);
-    let d_graph = dflash::stepper::<Norm>(&d_cfg);
-    let d_w = weights(&d_graph, &mut Noise(311));
-    let mut te = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_dr(&d_graph, &d_w, 32, &settings);
+    let (_, mut te, mut dr) = toy_pair((307, 311));
     let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
     let (prompt_before, made_before) = (PROMPT.get(), MADE.get());
     let (p0, p1) = ([1u32, 2, 3, 4], [5u32, 6, 7]);
-    let (tx0, rx0) = std::sync::mpsc::channel();
-    let (tx1, rx1) = std::sync::mpsc::channel();
-    batch.submit(req(&p0, 6), Box::new(move |e| tx0.send(e).is_ok()));
-    batch.submit(req(&p1, 4), Box::new(move |e| tx1.send(e).is_ok()));
+    let rxs = submit_all(&mut batch, vec![req(&p0, 6), req(&p1, 4)]);
     assert!(batch.step().unwrap());
     assert_eq!((RUNNING.get(), WAITING.get()), (1, 1));
     while batch.step().unwrap() {}
-    let got0 = collect_ids(&rx0.try_iter().collect::<Vec<_>>());
-    let got1 = collect_ids(&rx1.try_iter().collect::<Vec<_>>());
+    let got0 = collect_ids(&rxs[0].try_iter().collect::<Vec<_>>());
+    let got1 = collect_ids(&rxs[1].try_iter().collect::<Vec<_>>());
     assert_eq!((got0.len(), got1.len()), (6, 4));
     assert_eq!(PROMPT.get() - prompt_before, (p0.len() + p1.len()) as u64);
     assert_eq!(MADE.get() - made_before, (got0.len() + got1.len()) as u64);
@@ -100,17 +109,7 @@ fn dflash_single_metrics() {
     let _lock = metrics_lock();
     use tessera_engine::Event;
     use tessera_engine_settings::metrics::{MADE, PROMPT, RUNNING, WAITING};
-    let settings = host_settings();
-    let mut cfg = Config::toy(1, 32);
-    cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let t_w = weights(&t_graph, &mut Noise(331));
-    let s = &cfg.stack;
-    let spec_t = target_spec(s.vocab, s.hidden, s.layers, cfg.tied);
-    let d_graph = dflash::stepper::<Norm>(&dflash2_cfg(&spec_t, 32));
-    let d_w = weights(&d_graph, &mut Noise(337));
-    let mut te = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_dr(&d_graph, &d_w, 32, &settings);
+    let (_, mut te, mut dr) = toy_pair((331, 337));
     let mut spec = Speculate::new(&mut te, &mut dr).unwrap();
     let (p0, m0) = (PROMPT.get(), MADE.get());
     let mut seen_gauges = Vec::new();
@@ -191,19 +190,14 @@ fn dflash_overlap_metrics() {
     let _lock = metrics_lock();
     use tessera_engine::{Batch, Event, Fair};
     use tessera_engine_settings::metrics::{RUNNING, WAITING};
-    let settings = host_settings();
-    let mut cfg = Config::toy(1, 32);
-    cfg.stack.taps = vec![1, 2];
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let t_w = weights(&t_graph, &mut Noise(307));
-    let s = &cfg.stack;
-    let spec_t = target_spec(s.vocab, s.hidden, s.layers, cfg.tied);
-    let d_graph = dflash::stepper::<Norm>(&dflash2_cfg(&spec_t, 32));
-    let d_w = weights(&d_graph, &mut Noise(311));
-    let mut te = open_target(&t_graph, &t_w, 32, &settings);
-    let mut dr = open_dr(&d_graph, &d_w, 32, &settings);
+    let (t_graph, mut te, mut dr) = toy_pair((307, 311));
     let mut spec = Speculate::new(&mut te, &mut dr).unwrap();
-    let mut other = open_target(&t_graph, &weights(&t_graph, &mut Noise(317)), 32, &settings);
+    let mut other = open_target(
+        &t_graph,
+        &weights(&t_graph, &mut Noise(317)),
+        32,
+        &host_settings(),
+    );
     let mut batch = Batch::new(&mut other, Box::new(Fair));
     let mut samples = Vec::new();
     let mut emit = |ev| {

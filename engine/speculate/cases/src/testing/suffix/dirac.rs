@@ -1,18 +1,14 @@
 //! Exact 0-TV Dirac suffix verification and high-M scaling tests.
 
 use crate::testing::helpers::{assert_chi2, prob};
-use crate::testing::{open_dflash, spec_events, target_spec};
+use crate::testing::{open_dflash, spec_events};
+use tessera_engine::Sampling;
 use tessera_engine::comm::{Reader, Writer};
 use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
-use tessera_engine::{Event, Sampling};
 use tessera_engine_hooks::sample::{Sampler, Target, Weights, accept};
-use tessera_models::decoder::{Config, stepper};
-use tessera_models::dflash;
-use tessera_models::shared::Swiglu;
 use tessera_speculate::{CostModel, SpecLen, Speculate};
 use tessera_speculate_core::suffix::{SuffixCfg, SuffixState};
 use tessera_testkit::{Noise, weights};
-use tessera_trace::Norm;
 
 /// Runs exact 0-TV Dirac, high-M scaling, and end-to-end suffix checks.
 pub(super) fn run_dirac_checks() {
@@ -31,15 +27,6 @@ pub(super) fn run_dirac_checks() {
     check_legacy_parity();
     check_high_m_scaling();
     check_high_m_e2e();
-}
-
-fn flat_spec(max_k: usize) -> SpecLen {
-    SpecLen::fixed(max_k).with_cost(CostModel {
-        base_ms: 40.0,
-        per_row_ms: 0.5,
-        draft_round_ms: 6.0,
-        draft_each_ms: 0.0,
-    })
 }
 
 fn check_dirac_analytical() {
@@ -294,7 +281,7 @@ fn check_multi_dirac(temp: f32, m: usize, seed: u64) {
 }
 
 fn check_legacy_parity() {
-    let spec = flat_spec(6);
+    let spec = super::flat_policy(6);
     // Needle-tie: older 24-token match vs newer 18-token match.
     let shared: Vec<u32> = (100..118).collect();
     let mut prompt = Vec::new();
@@ -369,7 +356,7 @@ fn check_legacy_parity() {
 
 fn check_high_m_scaling() {
     // Cached verify curve is monotonic across 1..=161 and roundtrips cleanly.
-    let spec = flat_spec(6);
+    let spec = super::flat_policy(6);
     let mut w = Writer::default();
     spec.encode(&mut w);
     let mut r = Reader(&w.0);
@@ -495,11 +482,7 @@ fn check_high_m_scaling() {
 fn check_high_m_e2e() {
     let settings = host_settings();
     let ctx = 192u64;
-    let mut cfg = Config::toy(1, ctx);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec_t = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let d_graph = dflash::stepper::<Norm>(&dflash::Config::toy(&spec_t, 4, 0, 1, ctx));
+    let (t_graph, d_graph) = crate::testing::toy_dflash_pair(1, ctx);
     let (tw, dw) = (
         super::zero_weights(&t_graph, 509),
         super::zero_weights(&d_graph, 521),
@@ -516,7 +499,7 @@ fn check_high_m_e2e() {
     let (evs, _) = spec_events(|e| {
         Speculate::new(&mut te, &mut dr)
             .unwrap()
-            .with_spec_len(flat_spec(3))
+            .with_spec_len(super::flat_policy(3))
             .with_knobs(|_, k| match k {
                 "suffix_max" => Some(64),
                 "suffix_bypass" => Some(6),
@@ -526,14 +509,7 @@ fn check_high_m_e2e() {
     });
     assert_eq!(collect_ids(&evs), want_greedy);
     assert_eq!(dr.launches(), 0);
-    let peak = evs
-        .iter()
-        .filter_map(|e| match *e {
-            Event::Spec { drafted, .. } => Some(drafted),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
+    let peak = crate::testing::peak_drafted(&evs);
     assert!(peak >= 32, "expected high-M verify peak >= 32, got {peak}");
 
     // Non-greedy T=0.6 and T=1.0: Gumbel parity and Drawn runs.
@@ -555,7 +531,7 @@ fn check_high_m_e2e() {
             let (evs, _) = spec_events(|e| {
                 Speculate::new(&mut te, &mut dr)
                     .unwrap()
-                    .with_spec_len(flat_spec(3))
+                    .with_spec_len(super::flat_policy(3))
                     .with_knobs(|_, k| match k {
                         "gumbel_coupled" => Some(1),
                         "suffix_max" => Some(suffix_max),
@@ -578,7 +554,7 @@ fn check_high_m_e2e() {
         let (evs, _) = spec_events(|e| {
             Speculate::new(&mut te, &mut dr)
                 .unwrap()
-                .with_spec_len(flat_spec(3))
+                .with_spec_len(super::flat_policy(3))
                 .with_knobs(|_, k| match k {
                     "gumbel_coupled" => Some(0),
                     "suffix_max" => Some(64),

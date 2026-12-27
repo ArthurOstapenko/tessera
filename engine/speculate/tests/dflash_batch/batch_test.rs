@@ -158,10 +158,7 @@ fn batch_dflash2_and_kfly() {
 
     let mut d4 = dflash::Config::toy(&spec, 4, 0, 2, 32);
     d4.sample_from_anchor = true;
-    d4.markov = Some(dflash::MarkovConfig {
-        rank: 4,
-        confidence: Some(true),
-    });
+    d4.markov = markov(4);
 
     for (label, d_cfg, seed) in [("dflash2", d2, 163), ("kfly", d3, 167), ("dspark", d4, 173)] {
         let graphs = (t_graph.clone(), dflash::stepper::<Norm>(&d_cfg));
@@ -220,11 +217,10 @@ fn stateful_exact_reuse() {
     let toy = Toy::new(stateful_pair(4, 32), 32, (173, 179));
     let plain_one = |p: &[u32], max: usize| {
         let mut e = toy.target();
-        let mut b = Batch::new(&mut e, Box::new(Fair));
-        let (tx, rx) = sink();
-        b.submit(req(p, max), tx);
-        while b.step().unwrap() {}
-        collect_ids(&rx.try_iter().collect::<Vec<_>>())
+        collect_ids(&answer(
+            &mut Batch::new(&mut e, Box::new(Fair)),
+            req(p, max),
+        ))
     };
     let prompts: &[(&[u32], usize)] = &[(&[1, 3, 5, 2], 7), (&[4, 9, 2, 6, 1], 9), (&[7, 2, 8], 6)];
     let want: Vec<Vec<u32>> = prompts.iter().map(|&(p, m)| plain_one(p, m)).collect();
@@ -736,9 +732,8 @@ fn cold_timing_guard() {
             let cold = b.core.target.runner().cold_events() != c0;
             if cold {
                 cold_v += 1;
-                if let Some((tag, _)) = b.cfg.pending_timing {
-                    assert!(StepTiming::is_draft_tag(tag), "cold verify tag={tag:#x}");
-                }
+                let t = b.cfg.pending_timing;
+                assert!(t.is_none_or(|(g, _)| StepTiming::is_draft_tag(g)), "{t:?}");
             } else {
                 warm_v += 1;
             }
@@ -753,12 +748,7 @@ fn cold_timing_guard() {
     let mut b2 = BatchDFlash::new(&mut te2, &mut dr2)
         .unwrap()
         .with_spec_len(adp_spec(3));
-    let mut _rxs = Vec::new();
-    for p in [&[2u32, 5][..], &[3, 4][..]] {
-        let (tx, rx) = sink();
-        _rxs.push(rx);
-        b2.submit(req(p, 20), tx);
-    }
+    let _rxs = submit_all(&mut b2, asks(&[([2u32, 5], 20), ([3, 4], 20)]));
     let mut multi_cold = 0usize;
     while {
         let c0 = b2.core.target.runner().cold_events();

@@ -4,12 +4,12 @@ mod common;
 mod dflash_batch;
 
 use common::{
-    asks, collect_ids, dflash2_cfg, gen_ids, host_settings, ids_of, kept_count, loopback_links,
-    open_drafter, open_engine, open_tp_dflash, req, run_all, run_each, sink, spec_events,
-    target_spec,
+    answer, asks, collect_ids, dflash2_cfg, gen_ids, host_settings, ids_of, kept_count, markov,
+    open_drafter, open_engine, open_tp_dflash, ranks, req, run_all, run_each, sink, spec_events,
+    submit_all, target_spec, toy_tapped,
 };
 use tessera_engine::Engine;
-use tessera_engine::comm::Transport;
+use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::{Event, Recipe, Request, ThinkLimit};
 use tessera_graph::Graph;
 use tessera_lower::Settings;
@@ -22,20 +22,14 @@ use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
 /// Untied toy target and DFlash graphs with `seqs` slots.
-fn toy_pair_ctx(seqs: u64, t_ctx: u64, d_ctx: u64, window: Option<u64>) -> (Graph, Graph) {
-    let mut cfg = Config::toy(seqs, t_ctx);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let mut d_cfg = dflash::Config::toy(&spec, 4, 0, seqs, d_ctx);
+fn toy_pair(seqs: u64, ctx: u64, window: Option<u64>) -> (Graph, Graph) {
+    let (cfg, spec) = toy_tapped(seqs, ctx);
+    let mut d_cfg = dflash::Config::toy(&spec, 4, 0, seqs, ctx);
     d_cfg.sliding_window = window;
     (
         stepper::<Norm, Swiglu>(&cfg),
         dflash::stepper::<Norm>(&d_cfg),
     )
-}
-
-fn toy_pair(seqs: u64, ctx: u64, window: Option<u64>) -> (Graph, Graph) {
-    toy_pair_ctx(seqs, ctx, ctx, window)
 }
 
 /// Target and drafter graphs with weight seeds.
@@ -107,26 +101,4 @@ impl Toy {
     fn run(&self, te: Engine, chunk: Option<usize>, reqs: Vec<Request>) -> Vec<Vec<u32>> {
         self.with_batch(te, chunk, |b| ids_of(&run_all(b, reqs))).0
     }
-}
-
-#[test]
-fn window_trim_batch() {
-    let toy = Toy::new(toy_pair_ctx(2, 64, 20, Some(6)), 20, (107, 109));
-    let (tw, r) = (weights(&toy.graphs.0, &mut Noise(107)), Recipe::default());
-    let p_over: Vec<u32> = (0..26).map(|i| (i * 3 + 1) % 16).collect();
-    let p_cross: Vec<u32> = (0..8).map(|i| (i * 5 + 2) % 16).collect();
-    let want: Vec<_> = [(&p_over, 8), (&p_cross, 18)]
-        .into_iter()
-        .map(|(p, m)| {
-            gen_ids(
-                &mut open_engine(&toy.graphs.0, &tw, 64, &r, &toy.s),
-                req(p, m),
-            )
-        })
-        .collect();
-    let te = open_engine(&toy.graphs.0, &tw, 64, &r, &toy.s);
-    assert_eq!(
-        toy.run(te, Some(5), asks(&[(&p_over, 8), (&p_cross, 18)])),
-        want
-    );
 }

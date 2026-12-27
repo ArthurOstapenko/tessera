@@ -2,69 +2,20 @@
 
 mod common;
 
+use common::tp_kv_grow::{dfly_pair, load_dfly};
 use common::{
-    collect_ids, float_weights, gen_ids, greedy_answers, host_settings, kept_count, loopback_links,
-    req, two_place,
+    answer, collect_ids, float_weights, gen_ids, greedy_answers, host_settings, kept_count,
+    loopback_links, open_on, req, run_all, two_place,
 };
-use std::sync::mpsc::channel;
 use tessera_engine::comm::Sockets;
-use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings, ThinkLimit, Weight};
+use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings, ThinkLimit};
 use tessera_engine_hooks::Hooks;
-use tessera_models::hy4::{self, PlainLatent, dfly};
+use tessera_models::hy4;
 use tessera_speculate::{BatchDfly, DflyDrafter, DflySpeculate, SlotDraft, SpecLen};
 
-fn dfly_pair_win(
-    mut cfg: hy4::Config,
-    max_context: u64,
-    (window, slots): (u64, u64),
-) -> (Graph, Graph, Graph, dfly::DflyConfig) {
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (slots, max_context);
-    let dcfg = dfly::DflyConfig {
-        layers: 1,
-        vocab: cfg.stack.vocab,
-        hidden: cfg.stack.hidden,
-        heads: cfg.stack.heads,
-        q_lora: cfg.q_latent,
-        kv_lora: cfg.latent,
-        nope: cfg.nope,
-        rope: cfg.rope,
-        v_head: cfg.stack.head_dim,
-        intermediate: 48,
-        hc_intermediate: cfg.stack.hidden,
-        rope_theta: cfg.rope_theta_dsa,
-        eps: cfg.eps,
-        mask_token: (cfg.stack.vocab - 1) as u32,
-        target_kv_layers: vec![1],
-        draft_k: 3,
-        slots,
-        max_context,
-        window,
-        post_proj_norm: cfg.post_proj_norm,
-        kfly_hid_ffn: 0,
-        kfly_kv_ffn: 0,
-    };
-    let mut plain_cfg = cfg.clone();
-    plain_cfg.stack.taps.clear();
-    let plain_g = hy4::stepper::<PlainLatent>(&plain_cfg);
-    cfg.stack.taps = dcfg.target_taps(cfg.stack.layers);
-    (
-        plain_g,
-        hy4::stepper::<PlainLatent>(&cfg),
-        dfly::stepper(&dcfg),
-        dcfg,
-    )
-}
-
-fn load_drafter(drafter: &mut DflyDrafter, weights: &[Weight]) {
-    for (at, w) in weights.iter().enumerate() {
-        drafter.load_weight(at as u32, w).unwrap();
-    }
-}
-
-fn open_loaded(g: Graph, ctx: usize, recipe: &Recipe, settings: &Settings, w: &[Weight]) -> Engine {
-    let mut e = Engine::open(g, ctx, recipe, settings).unwrap();
-    e.load(w).unwrap();
-    e
+/// A float-weight engine on one rank.
+fn open_loaded(g: Graph, ctx: usize, recipe: &Recipe, settings: &Settings, seed: u64) -> Engine {
+    open_on(g, None, (ctx, recipe, settings), (seed, false))
 }
 
 fn collect_spec(spec: &mut DflySpeculate<'_>, max_tokens: usize) -> Vec<u32> {
@@ -82,18 +33,19 @@ fn collect_spec(spec: &mut DflySpeculate<'_>, max_tokens: usize) -> Vec<u32> {
 
 #[test]
 fn dfly_matches_target() {
-    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 1));
-    let (target_w, dfly_w) = (float_weights(&plain_g, 7), float_weights(&dfly_g, 19));
+    let (plain_g, tapped_g, dfly_g, dcfg) =
+        dfly_pair(hy4::Config::hy4_small(), (32, 32), (2048, 1));
+    let dfly_w = float_weights(&dfly_g, 19);
     let (settings, recipe) = (Settings::default(), Recipe::default());
     let ref_toks = gen_ids(
-        &mut open_loaded(plain_g, 32, &recipe, &settings, &target_w),
+        &mut open_loaded(plain_g, 32, &recipe, &settings, 7),
         req(&[1, 3, 5, 7, 9, 11], 10),
     );
-    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, &target_w);
+    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, 7);
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
     assert_eq!(drafter.weight_count() as usize, dfly_w.len());
     assert!(drafter.share(0).is_none());
-    load_drafter(&mut drafter, &dfly_w);
+    load_dfly(&mut drafter, &dfly_w);
     let mut spec = DflySpeculate::new(&mut target, &mut drafter)
         .unwrap()
         .with_spec_len(SpecLen::fixed(dcfg.draft_k as usize))
@@ -112,7 +64,7 @@ fn open_ranked_dfly(
     let mut te = Engine::open_ranked(tg, 32, cfg, two_place(false), ts, Box::new(tc)).unwrap();
     te.load(&tw).unwrap();
     let mut dr = DflyDrafter::open_ranked(dg, 32, mask, cfg, two_place(false), ds).unwrap();
-    load_drafter(&mut dr, &dw);
+    load_dfly(&mut dr, &dw);
     (te, dr)
 }
 
@@ -145,20 +97,20 @@ fn with_tp_dfly<R>(
 fn dfly_self_ring_parity() {
     let steps = 20;
     let (plain_g, tapped_g, dfly_g, dcfg) =
-        dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, (8, 1));
+        dfly_pair(hy4::Config::hy4_small_sparse(), (4096, 4096), (8, 1));
     assert!(tessera_lower::sliding_ring(&dfly_g, 0).is_some());
-    let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 29));
+    let dfly_w = float_weights(&dfly_g, 29);
     let (settings, recipe) = (Settings::default(), Recipe::default());
-    let mut base = open_loaded(plain_g, 4096, &recipe, &settings, &target_w);
+    let mut base = open_loaded(plain_g, 4096, &recipe, &settings, 11);
     assert!(
         base.stateful(),
         "hy4_small at ctx=4096 must use a sliding ring"
     );
     let ref_toks = gen_ids(&mut base, req(&[1, 3, 5, 7, 9, 11], steps));
-    let mut target = open_loaded(tapped_g, 4096, &recipe, &settings, &target_w);
+    let mut target = open_loaded(tapped_g, 4096, &recipe, &settings, 11);
     assert!(target.stateful());
     let mut drafter = DflyDrafter::open(dfly_g, 4096, dcfg.mask_token, &recipe, &settings).unwrap();
-    load_drafter(&mut drafter, &dfly_w);
+    load_dfly(&mut drafter, &dfly_w);
     let mut spec = DflySpeculate::new(&mut target, &mut drafter)
         .unwrap()
         .with_spec_len(SpecLen::fixed(dcfg.draft_k as usize))
@@ -167,13 +119,7 @@ fn dfly_self_ring_parity() {
 }
 
 fn dfly_pair_evs(batch: &mut BatchDfly<'_>, requests: [Request; 2]) -> [Vec<Event>; 2] {
-    let rxs = requests.map(|request| {
-        let (tx, rx) = channel();
-        batch.submit(request, Box::new(move |ev| tx.send(ev).is_ok()));
-        rx
-    });
-    while batch.step().unwrap() {}
-    rxs.map(|rx| rx.try_iter().collect())
+    run_all(batch, requests.into()).try_into().unwrap()
 }
 
 fn open_batch_dfly<'a>(t: &'a mut Engine, d: &'a mut DflyDrafter, k: usize) -> BatchDfly<'a> {
@@ -185,10 +131,11 @@ fn open_batch_dfly<'a>(t: &'a mut Engine, d: &'a mut DflyDrafter, k: usize) -> B
 
 #[test]
 fn dfly_batch_matches_single() {
-    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 2));
-    let (target_w, dfly_w) = (float_weights(&plain_g, 7), float_weights(&dfly_g, 19));
+    let (plain_g, tapped_g, dfly_g, dcfg) =
+        dfly_pair(hy4::Config::hy4_small(), (32, 32), (2048, 2));
+    let dfly_w = float_weights(&dfly_g, 19);
     let (recipe, settings) = (paged(), Settings::default());
-    let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, &target_w);
+    let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, 7);
     let (p0, p1, p2) = ([1, 3, 5, 7, 9, 11], [2, 4, 6, 8], [7]);
     let [want0, want1] = [p0.as_slice(), p1.as_slice()].map(|p| gen_ids(&mut base, req(p, 8)));
     // A zero budget bans the first greedy id.
@@ -204,9 +151,9 @@ fn dfly_batch_matches_single() {
     };
     let limited = gen_ids(&mut base, ask());
     assert!(!limited.contains(&want0[0]), "{limited:?}");
-    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, &target_w);
+    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, 7);
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
-    load_drafter(&mut drafter, &dfly_w);
+    load_dfly(&mut drafter, &dfly_w);
     let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
     assert!(batch.reuse());
     let g = dfly_pair_evs(&mut batch, [req(&p0, 8), req(&p1, 8)]).map(|e| collect_ids(&e));
@@ -236,10 +183,10 @@ fn dfly_batch_matches_single() {
 #[test]
 fn dfly_batch_reuses() {
     let (plain_g, tapped_g, dfly_g, dcfg) =
-        dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, (8, 2));
-    let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 38));
+        dfly_pair(hy4::Config::hy4_small_sparse(), (4096, 4096), (8, 2));
+    let dfly_w = float_weights(&dfly_g, 38);
     let settings = Settings::default();
-    let mut base = open_loaded(plain_g, 4096, &Recipe::default(), &settings, &target_w);
+    let mut base = open_loaded(plain_g, 4096, &Recipe::default(), &settings, 11);
     let first = [1, 3, 5, 7, 9, 11];
     let ids = gen_ids(&mut base, req(&first, 12));
     let mut asks = vec![(first.to_vec(), 12), ([&first[..], &ids, &[9]].concat(), 4)];
@@ -249,10 +196,10 @@ fn dfly_batch_reuses() {
     want.extend([cut, gen_ids(&mut base, req(&next.0, 4))]);
     asks.extend([(first.to_vec(), 12), next]);
     for (is_paged, recipe) in [(false, Recipe::default()), (true, paged())] {
-        let mut target = open_loaded(tapped_g.clone(), 4096, &recipe, &settings, &target_w);
+        let mut target = open_loaded(tapped_g.clone(), 4096, &recipe, &settings, 11);
         let mut drafter =
             DflyDrafter::open(dfly_g.clone(), 4096, dcfg.mask_token, &recipe, &settings).unwrap();
-        load_drafter(&mut drafter, &dfly_w);
+        load_dfly(&mut drafter, &dfly_w);
         assert_eq!(target.lanes().is_some(), is_paged);
         assert!(drafter.lanes().is_none());
         assert!(tessera_speculate::dfly_ring_slack(&drafter) < usize::MAX);
@@ -260,15 +207,12 @@ fn dfly_batch_reuses() {
         assert!(batch.reuse());
         let mut kept_rows = Vec::new();
         for (n, ((p, max), w)) in asks.iter().zip(&want).enumerate() {
-            let (tx, rx) = channel();
             let stop = want[0][5..6].repeat(usize::from(n == 2));
             let ask = Request {
                 stop,
                 ..req(p, *max)
             };
-            batch.submit(ask, Box::new(move |e| tx.send(e).is_ok()));
-            while batch.step().unwrap() {}
-            let evs: Vec<_> = rx.try_iter().collect();
+            let evs = run_all(&mut batch, vec![ask]).remove(0);
             assert_eq!(&collect_ids(&evs), w);
             kept_rows.push(kept_count(&evs));
             if n == 2 {
@@ -294,10 +238,11 @@ fn dfly_batch_reuses() {
 
 #[test]
 fn dfly_batch_tp_matches() {
-    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 1));
-    let (target_w, recipe, settings) = (float_weights(&plain_g, 7), paged(), host_settings());
+    let (plain_g, tapped_g, dfly_g, dcfg) =
+        dfly_pair(hy4::Config::hy4_small(), (32, 32), (2048, 1));
+    let (recipe, settings) = (paged(), host_settings());
     let (p0, p1) = ([1, 3, 5, 7, 9, 11], [2, 4, 6, 8]);
-    let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, &target_w);
+    let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, 7);
     let [want0, want1] = [p0.as_slice(), p1.as_slice()].map(|p| gen_ids(&mut base, req(p, 6)));
     let k = dcfg.draft_k as usize;
     let got = with_tp_dfly(
@@ -317,10 +262,9 @@ fn dfly_batch_tp_matches() {
 /// A follower whose kept pool picks another slot fails.
 #[test]
 fn dfly_follower_slot_err() {
-    let (_, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 2));
+    let (_, tapped_g, dfly_g, dcfg) = dfly_pair(hy4::Config::hy4_small(), (32, 32), (2048, 2));
     let (recipe, settings) = (paged(), Settings::default());
-    let w = float_weights(&tapped_g, 7);
-    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, &w);
+    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, 7);
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
     let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
     batch.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
@@ -332,7 +276,7 @@ fn dfly_follower_slot_err() {
         "{res:?}"
     );
     // A dense drafter with a paged target refuses reuse.
-    let dense_g = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 2)).2;
+    let dense_g = dfly_pair(hy4::Config::hy4_small(), (32, 32), (2048, 2)).2;
     let dense = DflyDrafter::open(dense_g, 32, dcfg.mask_token, &Recipe::default(), &settings);
     let mut dense = dense.unwrap();
     assert!(!open_batch_dfly(&mut target, &mut dense, dcfg.draft_k as usize).reuse());
@@ -357,8 +301,9 @@ fn first_ev(evs: &[Event]) -> (u32, usize, Option<tessera_engine_hooks::TokenLog
 
 #[test]
 fn dfly_prompt_lp() {
-    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 2));
-    let (target_w, dfly_w) = (float_weights(&plain_g, 7), float_weights(&dfly_g, 19));
+    let (plain_g, tapped_g, dfly_g, dcfg) =
+        dfly_pair(hy4::Config::hy4_small(), (32, 32), (2048, 2));
+    let dfly_w = float_weights(&dfly_g, 19);
     let (recipe, settings) = (paged(), Settings::default());
     let prompt = [1, 3, 5, 7, 9, 11];
     let mk = |max_tokens| Request {
@@ -366,12 +311,7 @@ fn dfly_prompt_lp() {
         prompt_logprobs: Some(1),
         ..req(&prompt, max_tokens)
     };
-    let run = |batch: &mut BatchDfly<'_>, q: Request| {
-        let (tx, rx) = channel();
-        batch.submit(q, Box::new(move |e| tx.send(e).is_ok()));
-        while batch.step().unwrap() {}
-        rx.try_iter().collect::<Vec<_>>()
-    };
+    let run = |batch: &mut BatchDfly<'_>, q: Request| run_all(batch, vec![q]).remove(0);
     let plps = |evs: &[Event]| -> Vec<f32> {
         evs.iter()
             .filter_map(|e| match e {
@@ -381,20 +321,12 @@ fn dfly_prompt_lp() {
             .flatten()
             .collect()
     };
-    let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, &target_w);
+    let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, 7);
     let mut ref_batch = tessera_engine::Batch::new(&mut base, Box::new(tessera_engine::Fair));
-    let ref_evs: Vec<Vec<Event>> = [0, 1, 2]
-        .into_iter()
-        .map(|max| {
-            let (tx, rx) = channel();
-            ref_batch.submit(mk(max), Box::new(move |e| tx.send(e).is_ok()));
-            while ref_batch.step().unwrap() {}
-            rx.try_iter().collect()
-        })
-        .collect();
-    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, &target_w);
+    let ref_evs = [0, 1, 2].map(|max| answer(&mut ref_batch, mk(max)));
+    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, 7);
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
-    load_drafter(&mut drafter, &dfly_w);
+    load_dfly(&mut drafter, &dfly_w);
     let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
     assert!(batch.reuse());
     for (max, want) in [0, 1, 2].into_iter().zip(&ref_evs) {

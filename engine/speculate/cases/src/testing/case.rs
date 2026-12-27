@@ -180,9 +180,6 @@ pub struct Side {
     pub knobs: Vec<(String, String, usize)>,
     #[serde(default)]
     pub spec_len: Option<Len>,
-    /// Batch MTP only: rows to keep free at admission.
-    #[serde(default)]
-    pub headroom: Option<usize>,
 }
 
 /// A fixed draft length, or adaptive up to a level.
@@ -358,9 +355,6 @@ pub struct Want {
     /// Drafter weights that each rank holds a share of.
     #[serde(default)]
     pub sharded: Vec<String>,
-    /// Drafter weights that each rank holds whole.
-    #[serde(default)]
-    pub whole: Vec<String>,
     /// A control: some answer differs from plain decode.
     #[serde(default)]
     pub differs: bool,

@@ -2,7 +2,7 @@
 
 use super::helpers::{open_drafter, open_mtp, open_tp_dflash, open_tp_mtp};
 use super::ranks;
-use super::{mla_cfg, target_spec};
+use super::{mla_cfg, run_all, target_spec, toy_dflash_pair, toy_tapped};
 use tessera_engine::qwen4_exp::{self, Moe};
 use tessera_engine::testing::{
     collect_ids, gen_events, gen_ids, host_settings, open_engine, open_target, req,
@@ -11,7 +11,7 @@ use tessera_engine::{
     Allowed, Engine, Event, Fault, Graph, Guide, Penalties, Prefix, Recipe, Request, Sampling,
     Steps,
 };
-use tessera_models::decoder::{Config, stepper};
+use tessera_models::decoder::stepper;
 use tessera_models::shared::Swiglu;
 use tessera_models::{dflash, mla, mtp};
 use tessera_speculate::{BatchDFlash, BatchMtp, MtpSpeculate, Speculate};
@@ -97,19 +97,6 @@ impl Guide for ImmediateGuide {
     }
 }
 
-fn submit_rx(
-    reqs: Vec<Request>,
-    mut submit: impl FnMut(Request, tessera_engine::Sink),
-) -> Vec<std::sync::mpsc::Receiver<Event>> {
-    reqs.into_iter()
-        .map(|r| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            submit(r, Box::new(move |e| tx.send(e).is_ok()));
-            rx
-        })
-        .collect()
-}
-
 fn check_guided_batch(
     batch: &mut BatchDFlash<'_>,
     baseline: &mut Engine,
@@ -120,11 +107,9 @@ fn check_guided_batch(
         .into_iter()
         .map(|r| gen_events(baseline, r))
         .collect();
-    let rxs = submit_rx(reqs(), |r, s| batch.submit(r, s));
-    while batch.step().unwrap() {}
-    let keep = |e: &Event| !matches!(e, Event::Kept(_) | Event::Spec { .. });
-    for (i, (rx, want)) in rxs.into_iter().zip(wants).enumerate() {
-        let got: Vec<_> = rx.try_iter().filter(keep).collect();
+    let keep = |e: &&Event| !matches!(e, Event::Kept(_) | Event::Spec { .. });
+    for (i, (evs, want)) in run_all(batch, reqs()).into_iter().zip(wants).enumerate() {
+        let got: Vec<_> = evs.iter().filter(keep).cloned().collect();
         assert_eq!(
             (collect_ids(&got), got.len(), got.last()),
             (collect_ids(&want), want.len(), want.last()),
@@ -135,11 +120,8 @@ fn check_guided_batch(
 
 /// Guided `BatchDFlash` matches plain decoding across masks and penalties.
 pub fn batch_dflash_guided() {
-    let mut cfg = Config::toy(3, 48);
-    cfg.tied = false;
+    let (mut cfg, spec) = toy_tapped(3, 48);
     cfg.stack.steps = Steps::Masked;
-    cfg.stack.taps = vec![1, 2];
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
     let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
     let (t_graph, d_graph) = (
         stepper::<Norm, Swiglu>(&cfg),
@@ -304,14 +286,6 @@ pub fn unguided_host_penalties() {
     let (mut sp, mut pen) = (Sampling::default(), Penalties::default());
     (sp.temperature, sp.top_p, sp.seed, pen.presence) = (0.7, 0.95, Some(7), 2.0);
     let (p0, p1) = ([2u32, 5, 1, 4, 3], [4u32, 1, 6, 2, 7]);
-    let spec_drafted = |evs: &[Event]| -> usize {
-        evs.iter()
-            .filter_map(|e| match e {
-                Event::Spec { drafted, .. } => Some(*drafted),
-                _ => None,
-            })
-            .sum()
-    };
 
     // Single-seq MtpSpeculate and mixed BatchMtp without Steps::Masked.
     let mut m_cfg = mla_cfg(false, 16);
@@ -341,7 +315,7 @@ pub fn unguided_host_penalties() {
         .unwrap();
     assert_eq!(collect_ids(&evs), want_host, "mtp_spec host parity");
     assert!(
-        spec_drafted(&evs) > 0,
+        super::peak_drafted(&evs) > 0,
         "mtp_spec should draft host penalties"
     );
 
@@ -373,22 +347,12 @@ pub fn unguided_host_penalties() {
         vec![r0, req(&p0, 10), r2]
     };
     let wants: Vec<_> = mixed().into_iter().map(|r| gen_ids(&mut base, r)).collect();
-    let rxs = submit_rx(mixed(), |r, s| b_mtp.submit(r, s));
-    while b_mtp.step().unwrap() {}
-    for (i, (rx, want)) in rxs.into_iter().zip(wants).enumerate() {
-        let got: Vec<_> = rx.try_iter().collect();
-        assert_eq!(collect_ids(&got), want, "batch_mtp mixed req {i}");
+    for (i, (got, want)) in run_all(&mut b_mtp, mixed()).iter().zip(wants).enumerate() {
+        assert_eq!(collect_ids(got), want, "batch_mtp mixed req {i}");
     }
 
     // Mixed BatchDFlash without Steps::Masked also speculates host penalties.
-    let mut cfg = Config::toy(3, 48);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
-    let (dg_t, dg_d) = (
-        stepper::<Norm, Swiglu>(&cfg),
-        dflash::stepper::<Norm>(&d_cfg),
-    );
+    let (dg_t, dg_d) = toy_dflash_pair(3, 48);
     let (dtw, ddw) = (
         weights(&dg_t, &mut Noise(233)),
         weights(&dg_d, &mut Noise(239)),
@@ -411,14 +375,15 @@ pub fn unguided_host_penalties() {
         .into_iter()
         .map(|r| gen_ids(&mut d_base, r))
         .collect();
-    let d_rxs = submit_rx(d_reqs(), |r, s| batch.submit(r, s));
-    while batch.step().unwrap() {}
-    for (i, (rx, want)) in d_rxs.into_iter().zip(d_wants).enumerate() {
-        let got: Vec<_> = rx.try_iter().collect();
+    for (i, (got, want)) in run_all(&mut batch, d_reqs())
+        .into_iter()
+        .zip(d_wants)
+        .enumerate()
+    {
         assert_eq!(collect_ids(&got), want, "batch_dflash mixed req {i}");
         if i == 0 {
             assert!(
-                spec_drafted(&got) > 0,
+                super::peak_drafted(&got) > 0,
                 "batch_dflash should draft host penalties"
             );
         }
@@ -561,9 +526,8 @@ fn run_tp<D>(
 
 /// 2-rank TP `BatchDFlash` and solo `Speculate` match guided baseline.
 pub fn ranked_guided_dflash() {
-    let mut cfg = Config::toy(3, 48);
-    (cfg.tied, cfg.stack.steps, cfg.stack.taps) = (false, Steps::Masked, vec![1, 2]);
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let (mut cfg, spec) = toy_tapped(3, 48);
+    cfg.stack.steps = Steps::Masked;
     let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
     let (tg, dg) = (
         stepper::<Norm, Swiglu>(&cfg),
@@ -615,14 +579,10 @@ pub fn ranked_guided_dflash() {
             let mut solo_b = BatchDFlash::new(&mut te1, &mut dr1)
                 .unwrap()
                 .with_prefill_chunk(6);
-            let want_rxs = submit_rx(mixed_sampled(), |r, s| solo_b.submit(r, s));
-            while solo_b.step().unwrap() {}
-            let got_rxs = submit_rx(mixed_sampled(), |r, s| batch.submit(r, s));
-            while batch.step().unwrap() {}
-            for (i, (wrx, grx)) in want_rxs.into_iter().zip(got_rxs).enumerate() {
-                let w: Vec<_> = wrx.try_iter().collect();
-                let g: Vec<_> = grx.try_iter().collect();
-                check_solo_parity(&w, &g, &format!("tp_dflash_mixed_sampled req {i}"));
+            let ws = run_all(&mut solo_b, mixed_sampled());
+            let gs = run_all(&mut batch, mixed_sampled());
+            for (i, (w, g)) in ws.iter().zip(&gs).enumerate() {
+                check_solo_parity(w, g, &format!("tp_dflash_mixed_sampled req {i}"));
             }
         },
     );
@@ -711,11 +671,8 @@ pub fn ranked_guided_mtp() {
                     .into_iter()
                     .map(|r| gen_events(&mut baseline, r))
                     .collect();
-                let rxs = submit_rx(build(), |r, s| batch.submit(r, s));
-                while batch.step().unwrap() {}
-                for (i, (rx, want)) in rxs.into_iter().zip(wants).enumerate() {
-                    let got: Vec<_> = rx.try_iter().collect();
-                    check_solo_parity(&want, &got, &format!("{tag} req {i}"));
+                for (i, (got, want)) in run_all(&mut batch, build()).iter().zip(wants).enumerate() {
+                    check_solo_parity(&want, got, &format!("{tag} req {i}"));
                 }
             }
         },
@@ -821,11 +778,8 @@ pub fn bounded_dflash_parity() {
         .into_iter()
         .map(|r| gen_ids(&mut b_base, r))
         .collect();
-    let rxs = submit_rx(reqs(), |r, s| batch.submit(r, s));
-    while batch.step().unwrap() {}
-    for (i, (rx, want)) in rxs.into_iter().zip(wants).enumerate() {
-        let evs: Vec<_> = rx.try_iter().collect();
-        assert_eq!(collect_ids(&evs), want, "batch bounded dflash req {i}");
+    for (i, (evs, want)) in run_all(&mut batch, reqs()).iter().zip(wants).enumerate() {
+        assert_eq!(collect_ids(evs), want, "batch bounded dflash req {i}");
     }
     drop(batch);
     let s0 = b_te.bounded_stats(0).expect("slot 0 stats");

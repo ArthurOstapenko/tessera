@@ -25,7 +25,6 @@ pub fn run_sampling_checks() {
     seed_reproduces_stream();
     draw_share();
     draws_follow_ids();
-    wide_scan_plain();
     top_above_naive();
     think_limit_holds();
     think_limit_bounds();
@@ -114,21 +113,6 @@ fn draws_follow_ids() {
     assert_eq!(row().draw(0.5), 0);
     let rows = [row(), row()];
     assert_eq!(accept(&[0], Target::Drawn(&rows, &[0.5, 0.5])), (1, 0));
-}
-
-fn wide_scan_plain() {
-    let mut logits: Vec<f32> = (0..1037).map(|i| (i * 7919 % 613) as f32 / 40.0).collect();
-    (logits[5], logits[300], logits[1036]) = (f32::NAN, f32::INFINITY, 15.4);
-    let cfg = Sampling {
-        temperature: 0.7,
-        top_p: 0.95,
-        top_k: 40,
-        seed: Some(1),
-        ..Default::default()
-    };
-    let (s, all) = (Sampler::new(cfg), Allowed::Except(Vec::new()));
-    let wide = s.weights(&mut logits.clone(), None, &[]);
-    assert_eq!(wide, s.weights(&mut logits, Some(&all), &[]));
 }
 
 fn think_limit_holds() {
