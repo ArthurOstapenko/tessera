@@ -47,3 +47,15 @@ fn png_round_trip() {
     assert_eq!((dec.width, dec.height), (1, 2));
     assert_eq!(dec.pixels, [4, 5, 6, 1, 2, 3]);
 }
+
+#[test]
+fn room_refuses_overflow() {
+    let mut room = Room::new(8);
+    room.take(5).unwrap();
+    room.take(3).unwrap();
+    let err = room.take(1).unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "the images do not fit in the 8 context tokens the text leaves"
+    );
+}

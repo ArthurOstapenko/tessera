@@ -4,7 +4,7 @@
 mod glm53_test;
 
 use tessera_codec::{
-    EncodedBatch, Error, PatchGrid as Prepared, Tower, VisionCodec, decode_image, resize_bicubic,
+    Encoded, Error, PatchGrid as Prepared, Room, Tower, VisionCodec, decode_image, resize_bicubic,
     run_chunks,
 };
 use tessera_mem::Tensor;
@@ -241,10 +241,9 @@ impl VisionCodec for Glm53 {
         false
     }
 
-    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>], room: Room) -> Encoded {
         let max_merged = tower.params().max_merged;
-        let mut prepped = Vec::with_capacity(raw_images.len());
-        for bytes in raw_images {
+        let prepped = room.prepare(raw_images, |bytes| {
             let p = prepare_bytes(bytes)?;
             let merged = p.merged(MERGE);
             if merged > max_merged {
@@ -252,8 +251,8 @@ impl VisionCodec for Glm53 {
                     format!("image needs {merged} merged tokens (max {max_merged})").into(),
                 );
             }
-            prepped.push(p);
-        }
+            Ok((p, merged))
+        })?;
         run_chunks(
             tower,
             &prepped,

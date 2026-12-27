@@ -1,7 +1,7 @@
 //! Hy4 vision preprocessing and patch packing.
 
 use tessera_codec::{
-    EncodedBatch, Error, Fit, MakeInputs, PatchGrid, Tower, VisionCodec, decode_image,
+    Encoded, Error, Fit, MakeInputs, Params, PatchGrid, Room, Tower, VisionCodec, decode_image,
     resize_lanczos, run_chunks, smart_resize,
 };
 use tessera_mem::Tensor;
@@ -12,18 +12,15 @@ const FACTOR: usize = PATCH * MERGE;
 const MAX_RATIO: f64 = 200.0;
 const HY4_PATCH_DIM: usize = 3 * PATCH * PATCH;
 
-fn prepare_hy4(
-    bytes: &[u8],
-    min_pixels: usize,
-    max_pixels: usize,
-    max_merged: usize,
-) -> Result<PatchGrid, Error> {
+/// One image's patch grid and merged tokens.
+fn prepare_hy4(bytes: &[u8], params: &Params) -> Result<(PatchGrid, usize), Error> {
     let im = decode_image(bytes)?;
+    let max_merged = params.max_merged;
     let fit = Fit {
         factor: FACTOR,
         max_ratio: MAX_RATIO,
-        min_pixels,
-        max_pixels,
+        min_pixels: params.min_pixels,
+        max_pixels: params.max_pixels,
     };
     let (th, tw) = smart_resize(im.height, im.width, &fit)?;
     let rgb = resize_lanczos(&im.pixels, im.width, im.height, tw, th);
@@ -32,7 +29,7 @@ fn prepare_hy4(
     if merged > max_merged {
         return Err(format!("image needs {merged} merged tokens (max {max_merged})").into());
     }
-    Ok(PatchGrid { vit_h, vit_w, rgb })
+    Ok((PatchGrid { vit_h, vit_w, rgb }, merged))
 }
 
 /// Bilinear coordinate matching PyTorch `scale_factor=(n + 0.1) / g, align_corners=False`.
@@ -130,17 +127,9 @@ impl VisionCodec for Hy4 {
         false
     }
 
-    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>], room: Room) -> Encoded {
         let params = tower.params();
-        let mut prepped = Vec::with_capacity(raw_images.len());
-        for bytes in raw_images {
-            prepped.push(prepare_hy4(
-                bytes,
-                params.min_pixels,
-                params.max_pixels,
-                params.max_merged,
-            )?);
-        }
+        let prepped = room.prepare(raw_images, |bytes| prepare_hy4(bytes, params))?;
         run_chunks(
             tower,
             &prepped,
