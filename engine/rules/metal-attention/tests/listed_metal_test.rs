@@ -3,6 +3,7 @@
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_metal_flash as _;
 use tessera_rule_cases::testing::metal::{advance, metal, rows};
 use tessera_rule_cases::testing::{has_step as has, m4_pro, rule_step};
 

@@ -1,7 +1,7 @@
 //! Native Metal grouped-Q split-K MLA attention kernels.
 
-use crate::attn_metal::lead_args;
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
+use crate::lead_args;
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read, plain, writable};
 use tessera_lower::kept::{Dense, Layout};

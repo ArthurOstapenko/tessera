@@ -8,6 +8,7 @@ use tessera_lower::{
     Arg, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
     Term, Tree,
 };
+use tessera_metal_attention::lead_args;
 
 tessera_lower::knob_table! {
     kernel "attn_metal";
@@ -286,26 +287,6 @@ fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
             group_bytes: dec_smem(s.width, false) as f64,
         })
     }
-}
-
-/// Leading reads, page table, output, scale, rows and keys.
-pub(crate) fn lead_args(
-    step: &Step,
-    reads: usize,
-    table: Arg,
-    scale: &f32,
-    rows: usize,
-    keys: Extent,
-) -> Vec<Arg> {
-    let mut args: Vec<Arg> = (0..reads).map(|i| step.read(i)).collect();
-    args.extend([
-        table,
-        step.out(),
-        Arg::value(scale),
-        Arg::count(rows),
-        Arg::size(keys),
-    ]);
-    args
 }
 
 fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
