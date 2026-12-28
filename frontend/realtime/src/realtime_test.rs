@@ -151,7 +151,8 @@ pub(crate) struct Answers(
     pub Option<VisLog>,
 );
 impl Generator for Answers {
-    fn encode_image(&self, b: &[u8]) -> Result<EncodedImage, Error> {
+    fn encode_image(&self, b: &[u8], room: usize) -> Result<EncodedImage, Error> {
+        (room >= 2).then_some(()).ok_or("the image does not fit")?;
         self.2.as_ref().ok_or("no vision")?.lock().unwrap().0 += 1;
         Ok(EncodedImage {
             embeddings: vec![b[0] as f32; 4],
@@ -421,13 +422,15 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     let (fids, mut fsink) = r2.recv_timeout(timeout).unwrap();
     let mid = "user:QII\nassistant:a1\ntool:ok\nuser:QII\nuser:";
     assert!(prompt(sids).contains(mid) && prompt(fids).contains(mid));
-    let (n, seen) = &*vis.lock().unwrap();
+    let (n, seen) = vis.lock().unwrap().clone();
     let v2 = seen.last().unwrap();
-    assert!(*n == 2 && v2.spans.len() == 2 && v2.embeddings[0] == 1.0 && v2.embeddings[4] == 4.0);
+    assert!(n == 2 && v2.spans.len() == 2 && v2.embeddings[0] == 1.0 && v2.embeddings[4] == 4.0);
     assert!(seen[1..].iter().all(|v| Arc::ptr_eq(v, v2)));
     fsink(done_step("saw"));
     let end = until(&mut ls, &["response.done"]);
     assert_eq!(end.last().unwrap()["response"]["status"], "completed");
+    let many = Value::Array(vec![json!({"type":"input_image","image_url":PNG}); 600]);
+    assert_eq!(ask(&mut ls, &message("user", many))["type"], "error");
     let mut cm = crate::realtime_test::model(stub.clone());
     cm.info.name = "q-live".into();
     cm.stream_asr = Some(stub);

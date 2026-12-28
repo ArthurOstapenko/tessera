@@ -79,11 +79,20 @@ pub(crate) struct Images {
 }
 
 impl Images {
-    /// Encodes and keeps all of `images`, or none.
-    pub fn encode(&mut self, tower: &dyn Generator, images: &[Vec<u8>]) -> Result<(), Error> {
+    /// Encodes and keeps all of `images` within `context`, or none.
+    pub fn encode(
+        &mut self,
+        tower: &dyn Generator,
+        images: &[Vec<u8>],
+        context: usize,
+    ) -> Result<(), Error> {
+        let kept: usize = self.encoded.iter().map(|e| e.len as usize).sum();
+        let mut left = context.saturating_sub(kept);
         let mut encoded = Vec::with_capacity(images.len());
         for image in images {
-            encoded.push(tower.encode_image(image)?);
+            let image = tower.encode_image(image, left)?;
+            left = left.saturating_sub(image.len as usize);
+            encoded.push(image);
         }
         self.encoded.append(&mut encoded);
         Ok(())

@@ -537,7 +537,11 @@ fn prepare(backend: &Backend, spec: &RunSpec) -> Result<Prepared, String> {
         .map_err(|e| e.to_string())?;
     let mut images = hold(&spec.context.images);
     let (ids, visual) = images
-        .encode(backend.generator.as_ref(), &spec.context.fresh)
+        .encode(
+            backend.generator.as_ref(),
+            &spec.context.fresh,
+            backend.context,
+        )
         .and_then(|()| images.expand(ids, &order))
         .map_err(|e| e.to_string())?;
     if ids.is_empty() {

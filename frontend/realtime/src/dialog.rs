@@ -406,7 +406,8 @@ impl Worker {
                 if self.history.len() >= self.context {
                     return Err("conversation exceeds model context".into());
                 }
-                if let Err(e) = self.images.encode(self.generator.as_ref(), &images) {
+                let tower = self.generator.as_ref();
+                if let Err(e) = self.images.encode(tower, &images, self.context) {
                     let why = e.to_string();
                     let err = ProtoError::invalid("invalid_value", why, Some("item"), event_id);
                     return self.emit(error_event("", &err));
