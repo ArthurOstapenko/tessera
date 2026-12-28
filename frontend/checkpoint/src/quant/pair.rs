@@ -224,7 +224,7 @@ fn gguf_split_pair(
     raw_name: &str,
     scheme: &Scheme,
 ) -> Option<(String, Recipe, Vec<String>)> {
-    if *scheme != Scheme::Mixed {
+    if !matches!(scheme, Scheme::Mixed { .. }) {
         return None;
     }
     let (stem, form, code_bytes): (_, &'static dyn Form, _) =

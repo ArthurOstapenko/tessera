@@ -61,7 +61,7 @@ pub(crate) enum Scheme {
     /// NVFP4: E2M1 nibbles with per-16 E4M3 and global scales.
     NvFp4,
     /// Mixed per-tensor quantization such as `compressed-tensors` or `modelopt`.
-    Mixed,
+    Mixed { block: Option<[usize; 2]> },
 }
 
 fn parse_algo(obj: &serde_json::Map<String, serde_json::Value>) -> Scheme {
@@ -72,7 +72,7 @@ fn parse_algo(obj: &serde_json::Map<String, serde_json::Value>) -> Scheme {
         Some(algo) if algo.to_ascii_lowercase().contains("fp8") => Scheme::Fp8 {
             block: parse_block(obj.get("weight_block_size")),
         },
-        _ => Scheme::Mixed,
+        _ => Scheme::Mixed { block: None },
     }
 }
 
@@ -84,7 +84,7 @@ struct Layout {
 impl Layout {
     fn mixed() -> Self {
         Self {
-            scheme: Scheme::Mixed,
+            scheme: Scheme::Mixed { block: None },
             modelopt: None,
         }
     }
@@ -119,7 +119,9 @@ impl Layout {
             "mxfp4" => Some(Scheme::MxFp4),
             "nvfp4" => Some(Scheme::NvFp4),
             "modelopt" => Some(parse_algo(obj)),
-            "compressed-tensors" => Some(Scheme::Mixed),
+            "compressed-tensors" => Some(Scheme::Mixed {
+                block: block_groups(obj),
+            }),
             _ => None,
         }?;
         Some(Self {
@@ -149,27 +151,53 @@ impl Scheme {
     pub(crate) fn allows_fp8(&self) -> bool {
         matches!(
             self,
-            Self::Fp8 { .. } | Self::MixedFp8 { .. } | Self::NvFp4 | Self::MxFp4 | Self::Mixed
+            Self::Fp8 { .. }
+                | Self::MixedFp8 { .. }
+                | Self::NvFp4
+                | Self::MxFp4
+                | Self::Mixed { .. }
         )
     }
 
     pub(crate) fn allows_mxfp8(&self) -> bool {
-        matches!(self, Self::MxFp8 | Self::MixedFp8 { .. } | Self::Mixed)
+        matches!(
+            self,
+            Self::MxFp8 | Self::MixedFp8 { .. } | Self::Mixed { .. }
+        )
     }
 
     pub(crate) fn allows_mxfp4(&self) -> bool {
-        matches!(self, Self::MxFp4 | Self::MixedFp8 { .. } | Self::Mixed)
+        matches!(
+            self,
+            Self::MxFp4 | Self::MixedFp8 { .. } | Self::Mixed { .. }
+        )
     }
 
     pub(crate) fn allows_nvfp4(&self) -> bool {
-        matches!(self, Self::NvFp4 | Self::Mixed)
+        matches!(self, Self::NvFp4 | Self::Mixed { .. })
     }
 
     pub(crate) fn fp8_block(&self) -> Option<[usize; 2]> {
         match *self {
-            Self::Fp8 { block } | Self::MixedFp8 { block } => block,
+            Self::Fp8 { block } | Self::MixedFp8 { block } | Self::Mixed { block } => block,
             _ => None,
         }
+    }
+}
+
+/// The `block_structure` all block-strategy weight groups share.
+fn block_groups(obj: &serde_json::Map<String, Value>) -> Option<[usize; 2]> {
+    let groups = obj.get("config_groups")?.as_object()?;
+    let mut sizes = Vec::new();
+    for weights in groups.values().filter_map(|g| g.get("weights")) {
+        if weights.get("strategy").and_then(Value::as_str) == Some("block") {
+            sizes.push(parse_block(weights.get("block_structure")));
+        }
+    }
+    // Groups that disagree keep the shape guess.
+    match sizes.as_slice() {
+        [first, rest @ ..] if rest.iter().all(|b| b == first) => *first,
+        _ => None,
     }
 }
 

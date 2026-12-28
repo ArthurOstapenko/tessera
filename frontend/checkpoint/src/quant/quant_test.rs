@@ -67,17 +67,37 @@ fn parses_quant_schemes() {
     assert_eq!(nv, Some(Scheme::NvFp4));
     assert_eq!(
         q(r#""quant_method":"compressed-tensors""#),
-        Some(Scheme::Mixed)
+        Some(Scheme::Mixed { block: None })
     );
     let hf = |algo: &str| {
         Layout::parse_hf_quant(&format!(r#"{{"quantization":{algo}}}"#)).map(|q| q.scheme)
     };
     assert_eq!(
         hf(r#"{"quant_algo":"MIXED_PRECISION"}"#),
-        Some(Scheme::Mixed)
+        Some(Scheme::Mixed { block: None })
     );
     assert_eq!(hf(r#"{"quant_algo":"NVFP4"}"#), Some(Scheme::NvFp4));
     assert_eq!(scheme(r#"{"hidden_size":64}"#), None);
+}
+
+/// Floats of codes under a `[128, 128]` compressed-tensors block.
+fn ct_block_floats() -> Vec<f32> {
+    let cfg = r#"{"quantization_config":{"quant_method":"compressed-tensors","config_groups":{"g":{"weights":{"strategy":"block","block_structure":[128,128]}}}}}"#;
+    let codes = spec("m.w.weight", "F8_E4M3", &[130, 32], vec![0x38; 130 * 32]);
+    let scales = spec("m.w.weight_scale", "F32", &[2, 1], floats(&[1.0, 2.0]));
+    let dir = stage_dir("ct_block", Some(cfg), &[codes, scales]);
+    crate::open(&dir, None)
+        .unwrap()
+        .floats("m.w.weight")
+        .unwrap()
+}
+
+/// compressed-tensors names its FP8 block in `config_groups`.
+#[test]
+fn ct_block_scales() {
+    let one = f32::from(E4M3(0x38));
+    let want = [vec![one; 128 * 32], vec![2.0 * one; 2 * 32]].concat();
+    assert_eq!(ct_block_floats(), want);
 }
 
 #[test]
