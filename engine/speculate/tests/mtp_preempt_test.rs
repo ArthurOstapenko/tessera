@@ -331,12 +331,8 @@ fn run_dual_preempt(
     let prompts = preempt_prompts(page, p2_len, lens);
     let mut t_cfg = mla_cfg(false, 16);
     (t_cfg.stack.max_seqs, t_cfg.stack.max_context) = (3, ctx as u64);
-    let spec = target_spec(
-        t_cfg.stack.vocab,
-        t_cfg.stack.hidden,
-        t_cfg.stack.layers,
-        false,
-    );
+    let st = &t_cfg.stack;
+    let spec = target_spec(st.vocab, st.hidden, st.layers, false);
     let mut d_cfg = dflash::Config::toy(&spec, 4, 0, d_seqs, ctx as u64);
     d_cfg.sliding_window = window;
     t_cfg.stack.taps = d_cfg

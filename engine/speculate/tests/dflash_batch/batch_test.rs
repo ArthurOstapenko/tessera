@@ -127,12 +127,8 @@ fn batch_dflash_packs_prefill() {
 fn batch_dflash2_and_kfly() {
     let mut cfg = Config::toy(2, 32);
     cfg.stack.taps = vec![1, 2];
-    let spec = target_spec(
-        cfg.stack.vocab,
-        cfg.stack.hidden,
-        cfg.stack.layers,
-        cfg.tied,
-    );
+    let st = &cfg.stack;
+    let spec = target_spec(st.vocab, st.hidden, st.layers, cfg.tied);
     let t_graph = stepper::<Norm, Swiglu>(&cfg);
     let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7], 8), (&[4, 2, 6, 3], 8)];
     let conv = Some(dflash::ConvConfig {
@@ -195,12 +191,8 @@ fn stateful_pair(seqs: u64, ctx: u64) -> (tessera_graph::Graph, tessera_graph::G
     let mut cfg = qwen4_exp::Config::tiny();
     cfg.ple = None;
     (cfg.stack.max_seqs, cfg.stack.max_context) = (seqs, ctx);
-    let spec = target_spec(
-        cfg.stack.vocab,
-        cfg.stack.hidden,
-        cfg.stack.layers,
-        cfg.tied,
-    );
+    let st = &cfg.stack;
+    let spec = target_spec(st.vocab, st.hidden, st.layers, cfg.tied);
     let d_cfg = dflash::Config::toy(&spec, 4, 0, seqs, ctx);
     cfg.stack.taps = d_cfg.tap_layers();
     (
@@ -335,18 +327,14 @@ fn batch_dflash_knobs() {
     toy.s = Settings::default();
     let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7, 3, 4, 6], 6), (&[4, 2, 6], 5)];
     let run = |shape: &[&str], chunk: Option<usize>| {
-        let mut recipe = paged_recipe(true);
-        for flag in shape {
-            recipe.shape.parse(flag).unwrap();
-        }
-        let (mut te, mut dr) = (toy.engine(&recipe), toy.drafter());
-        let knob = te.knob_reader();
-        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap().with_knobs(knob);
-        if let Some(rows) = chunk {
-            batch = batch.with_prefill_chunk(rows);
-        }
-        let (steps, _, ids) = stepped(&mut batch, prompts);
-        (steps, ids)
+        shaped(&toy, shape, |batch| {
+            let mut batch = match chunk {
+                Some(rows) => batch.with_prefill_chunk(rows),
+                None => batch,
+            };
+            let (steps, _, ids) = stepped(&mut batch, prompts);
+            (steps, ids)
+        })
     };
     let (steps, want) = run(&[], None);
     // Two prompt rows a step: more steps, the same tokens.
@@ -355,39 +343,25 @@ fn batch_dflash_knobs() {
     // `--max-batch-rows` goes after the knobs and wins.
     assert_eq!(run(&["batch:rows=2"], Some(2048)), (steps, want.clone()));
     // `batch:prefill_rows` leaves solo prefill uncapped, caps while decoding.
-    let solo = |shape: &[&str]| {
-        let mut recipe = paged_recipe(true);
-        for flag in shape {
-            recipe.shape.parse(flag).unwrap();
-        }
-        let (mut te, mut dr) = (toy.engine(&recipe), toy.drafter());
-        let knob = te.knob_reader();
-        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap().with_knobs(knob);
-        stepped(&mut batch, &[prompts[0]]).0
-    };
+    let solo = |shape: &[&str]| shaped(&toy, shape, |mut b| stepped(&mut b, &[prompts[0]]).0);
     assert_eq!(solo(&["batch:prefill_rows=2"]), solo(&[]));
     let staggered = |shape: &[&str]| {
-        let mut recipe = paged_recipe(true);
-        for flag in shape {
-            recipe.shape.parse(flag).unwrap();
-        }
-        let (mut te, mut dr) = (toy.engine(&recipe), toy.drafter());
-        let knob = te.knob_reader();
-        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap().with_knobs(knob);
-        let (tx1, rx1) = sink();
-        batch.submit(req(&[4, 2, 6], 6), tx1);
-        batch.step().unwrap();
-        let (tx2, rx2) = sink();
-        batch.submit(req(&[2, 5, 1, 7, 3, 4, 6], 4), tx2);
-        let mut n = 1;
-        while batch.step().unwrap() {
-            n += 1;
-        }
-        (
-            n,
-            collect_ids(&rx1.try_iter().collect::<Vec<_>>()),
-            collect_ids(&rx2.try_iter().collect::<Vec<_>>()),
-        )
+        shaped(&toy, shape, |mut batch| {
+            let (tx1, rx1) = sink();
+            batch.submit(req(&[4, 2, 6], 6), tx1);
+            batch.step().unwrap();
+            let (tx2, rx2) = sink();
+            batch.submit(req(&[2, 5, 1, 7, 3, 4, 6], 4), tx2);
+            let mut n = 1;
+            while batch.step().unwrap() {
+                n += 1;
+            }
+            (
+                n,
+                collect_ids(&rx1.try_iter().collect::<Vec<_>>()),
+                collect_ids(&rx2.try_iter().collect::<Vec<_>>()),
+            )
+        })
     };
     let (base_n, base_a, base_b) = staggered(&["spec:headroom_rows=0"]);
     let (cap_n, cap_a, cap_b) = staggered(&["spec:headroom_rows=0", "batch:prefill_rows=2"]);
@@ -471,12 +445,8 @@ fn dflash_qsa_sampling() {
 
     let mut cfg = qwen4_exp::Config::dense_tiny();
     (cfg.stack.max_seqs, cfg.stack.max_context) = (2, 24);
-    let spec = target_spec(
-        cfg.stack.vocab,
-        cfg.stack.hidden,
-        cfg.stack.layers,
-        cfg.tied,
-    );
+    let st = &cfg.stack;
+    let spec = target_spec(st.vocab, st.hidden, st.layers, cfg.tied);
     let mut d_cfg = dflash2_cfg(&spec, 24);
     d_cfg.stack.max_seqs = 2;
     d_cfg.target_layers = vec![0];

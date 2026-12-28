@@ -3,7 +3,7 @@ use super::ranks;
 use super::target_spec;
 use super::tp_kv_grow::{
     CollectiveKvHooks, DflyTp, ResizeGate, dflash_pair, dflash_rank, dfly_graphs, done_sink,
-    greedy, mtp_rank, over_budget, paged_recipe, ramp, ranked_dflash, run_dfly_tp,
+    greedy, kv_ranks, mtp_rank, over_budget, paged_recipe, ramp, ranked_dflash, run_dfly_tp,
 };
 use crate::testing::{ids_of, run_all};
 use std::sync::Arc;
@@ -346,7 +346,7 @@ fn run_dflash_spec_case(
     (lead_toks, fol_toks): (ModeTokens, ModeTokens),
     midrun: Midrun,
 ) -> SpecLen {
-    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
+    let (recipe, settings) = (paged_recipe(), host_settings());
     let opts = (&recipe, &Recipe::default(), &settings);
     let snap = |b: &BatchDFlash<'_>| {
         let a = &b.cfg.adaptive;
@@ -360,42 +360,34 @@ fn run_dflash_spec_case(
             cost,
         )
     };
-    let ((got, l_rs, l_snap), (f_res, f_rs, f_snap)) = ranks(
+    let (((got, l_snap), l_rs), ((f_res, f_snap), f_rs)) = kv_ranks(
         |_, s, c| dflash_rank((tg, dg), (197, Some(199)), opts, (s, c)),
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
-            let (got, l_snap) = {
-                let mut b = BatchDFlash::new(&mut h, dr)
-                    .unwrap()
-                    .with_spec_len(lead_sl)
-                    .with_mode_tokens(lead_toks);
-                if !matches!(midrun, Midrun::None) {
-                    b.submit(req(prompt, 4), Box::new(|_| true));
-                    while b.step().unwrap() {}
-                    b = match midrun {
-                        Midrun::None => b,
-                        Midrun::Tokens(t) => b.with_mode_tokens(t),
-                        Midrun::MaxK(k) => {
-                            b.with_knobs(move |c, n| (c == "spec" && n == "max_k").then_some(k))
-                        }
-                    };
-                }
-                let got = ids_of(&run_all(&mut b, vec![req(prompt, 6)])).remove(0);
-                (got, snap(&b))
-            };
-            let l_rs = h.resizes;
-            let _ = te.dismiss();
-            (got, l_rs, l_snap)
+        (1, true),
+        |h, dr| {
+            let mut b = BatchDFlash::new(h, dr)
+                .unwrap()
+                .with_spec_len(lead_sl)
+                .with_mode_tokens(lead_toks);
+            if !matches!(midrun, Midrun::None) {
+                b.submit(req(prompt, 4), Box::new(|_| true));
+                while b.step().unwrap() {}
+                b = match midrun {
+                    Midrun::None => b,
+                    Midrun::Tokens(t) => b.with_mode_tokens(t),
+                    Midrun::MaxK(k) => {
+                        b.with_knobs(move |c, n| (c == "spec" && n == "max_k").then_some(k))
+                    }
+                };
+            }
+            let got = ids_of(&run_all(&mut b, vec![req(prompt, 6)])).remove(0);
+            (got, snap(&b))
         },
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
-            let mut b = BatchDFlash::new(&mut h, dr)
+        |h, dr| {
+            let mut b = BatchDFlash::new(h, dr)
                 .unwrap()
                 .with_spec_len(fol_sl)
                 .with_mode_tokens(fol_toks);
-            let res = b.follow();
-            let f_snap = snap(&b);
-            (res, h.resizes, f_snap)
+            (b.follow(), snap(&b))
         },
     );
     assert!(f_res.is_ok(), "{f_res:?}");
@@ -508,52 +500,46 @@ pub fn tp_mtp_paused_headroom() {
     let dg = mtp::stepper::<mla::Moe>(&mtp::config(&mc, false));
     let (p_a, p_b, p_c) = (ramp(14, 1), ramp(14, 2), ramp(28, 3));
     let asks = || [req(&p_a, 24), req(&p_b, 4), req(&p_c, 6)];
-    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
+    let (recipe, settings) = (paged_recipe(), host_settings());
     let want = greedy(&tg, 211, &settings, asks());
     let open = |_, s, c| {
         let (te, mut dr) = mtp_rank((&tg, &dg), (211, 223), (&recipe, &settings), (s, c));
         dr.lanes_mut().unwrap().set_pool(4);
         (te, dr)
     };
-    let ((got, l_dig, paused_and_resumed), (f_res, f_dig)) = ranks(
+    let (((got, l_dig, paused_and_resumed), _), ((f_res, f_dig), _)) = kv_ranks(
         open,
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 4, Some(Arc::clone(&gate)));
+        (4, true),
+        |h, dr| {
             h.max_pages = 4;
-            let out = {
-                let mut b = BatchMtp::new(&mut h, dr, 2).unwrap().with_admit_headroom(0);
-                let outs = asks().map(|ask| {
-                    let (out, cb) = done_sink();
-                    b.submit(ask, cb);
-                    out
-                });
-                let (mut saw_pause, mut resumed_busy) = (false, false);
-                while b.step().unwrap() {
-                    let live = outs.iter().filter(|o| !o.lock().unwrap().1).count();
-                    let kept = b.core.kept.as_ref().unwrap();
-                    let seated = (0..3).filter(|&s| kept.pages(s).is_some()).count();
-                    if b.core.waiting.is_empty() && seated < live {
-                        saw_pause = true;
-                    }
-                    if saw_pause && !outs[0].lock().unwrap().1 && seated == live && live >= 2 {
-                        resumed_busy = true;
-                    }
+            let mut b = BatchMtp::new(h, dr, 2).unwrap().with_admit_headroom(0);
+            let outs = asks().map(|ask| {
+                let (out, cb) = done_sink();
+                b.submit(ask, cb);
+                out
+            });
+            let (mut saw_pause, mut resumed_busy) = (false, false);
+            while b.step().unwrap() {
+                let live = outs.iter().filter(|o| !o.lock().unwrap().1).count();
+                let kept = b.core.kept.as_ref().unwrap();
+                let seated = (0..3).filter(|&s| kept.pages(s).is_some()).count();
+                if b.core.waiting.is_empty() && seated < live {
+                    saw_pause = true;
                 }
-                (
-                    outs.map(|o| o.lock().unwrap().0.clone()),
-                    b.digest(),
-                    saw_pause && resumed_busy,
-                )
-            };
-            let _ = te.dismiss();
-            out
+                if saw_pause && !outs[0].lock().unwrap().1 && seated == live && live >= 2 {
+                    resumed_busy = true;
+                }
+            }
+            (
+                outs.map(|o| o.lock().unwrap().0.clone()),
+                b.digest(),
+                saw_pause && resumed_busy,
+            )
         },
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 4, Some(Arc::clone(&gate)));
+        |h, dr| {
             h.max_pages = 4;
-            let mut b = BatchMtp::new(&mut h, dr, 2).unwrap();
-            let res = b.follow();
-            (res, b.digest())
+            let mut b = BatchMtp::new(h, dr, 2).unwrap();
+            (b.follow(), b.digest())
         },
     );
     assert!(f_res.is_ok(), "{f_res:?}");

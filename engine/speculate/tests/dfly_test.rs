@@ -5,13 +5,12 @@ mod common;
 use common::tp_dfly_edge::{dfly_batch, dfly_open_pair, dfly_solo_ids, dfly_v21_pair};
 use common::tp_kv_grow::{dfly_pair, load_dfly, paged_recipe};
 use common::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_on, req, run_all,
-    two_place,
+    collect_ids, float_weights, gen_ids, host_settings, open_on, ranks, req, run_all, two_place,
 };
 use tessera_engine::comm::Sockets;
 use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings, ThinkLimit};
 use tessera_models::hy4;
-use tessera_speculate::{BatchDfly, DflyDrafter, DflySpeculate, SpecLen};
+use tessera_speculate::{BatchDfly, DflyDrafter, DflySpeculate, Drafter, SpecLen};
 
 fn open_loaded(g: Graph, ctx: usize, r: &Recipe, s: &Settings, seed: u64) -> Engine {
     open_on(g, None, (ctx, r, s), (seed, false))
@@ -44,40 +43,18 @@ fn dfly_matches_target() {
 }
 
 fn open_ranked_dfly(
-    (tg, dg): (Graph, Graph),
+    (tg, dg): (&Graph, &Graph),
     mask: u32,
     cfg: (&Recipe, &Settings),
-    [ts, tc, ds]: [Sockets; 3],
+    (sum, ctl): (Sockets, Sockets),
 ) -> (Engine, DflyDrafter) {
-    let (tw, dw) = (float_weights(&tg, 7), float_weights(&dg, 19));
-    let mut te = Engine::open_ranked(tg, 32, cfg, two_place(false), ts, Box::new(tc)).unwrap();
-    te.load(&tw).unwrap();
-    let mut dr = DflyDrafter::open_ranked(dg, 32, mask, cfg, two_place(false), ds).unwrap();
-    load_dfly(&mut dr, &dw);
+    let [ts, ds] = Drafter::share_transport(Box::new(sum));
+    let ctl = Box::new(ctl);
+    let mut te = Engine::open_ranked(tg.clone(), 32, cfg, two_place(false), ts, ctl).unwrap();
+    te.load(&float_weights(tg, 7)).unwrap();
+    let mut dr = DflyDrafter::open_ranked(dg.clone(), 32, mask, cfg, two_place(false), ds).unwrap();
+    load_dfly(&mut dr, &float_weights(dg, 19));
     (te, dr)
-}
-
-fn with_tp_dfly<R>(
-    graphs: (Graph, Graph),
-    mask: u32,
-    recipe: &Recipe,
-    settings: &Settings,
-    follow_fn: impl FnOnce(&mut Engine, &mut DflyDrafter) + Send + 'static,
-    lead_fn: impl FnOnce(&mut Engine, &mut DflyDrafter) -> R,
-) -> R {
-    let ([[ts0, ts1], [tc0, tc1]], [[ds0, ds1], _]) = (loopback_links(), loopback_links());
-    let (fg, s_f, r_f) = (graphs.clone(), settings.clone(), recipe.clone());
-    let follower = std::thread::spawn(move || {
-        let (mut te, mut dr) = open_ranked_dfly(fg, mask, (&r_f, &s_f), [ts1, tc1, ds1]);
-        follow_fn(&mut te, &mut dr);
-    });
-    let (mut target, mut drafter) =
-        open_ranked_dfly(graphs, mask, (recipe, settings), [ts0, tc0, ds0]);
-    assert!((0..drafter.weight_count()).any(|at| drafter.share(at).is_some()));
-    let res = lead_fn(&mut target, &mut drafter);
-    target.dismiss().unwrap();
-    follower.join().unwrap();
-    res
 }
 
 /// The target and the drafter both wrap sliding rings.
@@ -175,17 +152,15 @@ fn check_tp_pair((plain_g, tapped_g, dfly_g, dcfg): (Graph, Graph, Graph, hy4::d
     let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, 7);
     let [want0, want1] = [p0.as_slice(), p1.as_slice()].map(|p| gen_ids(&mut base, req(p, 6)));
     let k = dcfg.draft_k as usize;
-    let got = with_tp_dfly(
-        (tapped_g, dfly_g),
-        dcfg.mask_token,
-        &recipe,
-        &settings,
-        move |te, dr| dfly_batch(te, dr, k).follow().unwrap(),
-        move |t, d| {
-            dfly_pair_evs(&mut dfly_batch(t, d, k), [req(&p0, 6), req(&p1, 6)])
-                .map(|e| collect_ids(&e))
-        },
-    );
+    let (gs, rs) = ((&tapped_g, &dfly_g), (&recipe, &settings));
+    let lead = |(t, d): &mut (Engine, DflyDrafter)| {
+        assert!((0..d.weight_count()).any(|at| d.share(at).is_some()));
+        let got = dfly_pair_evs(&mut dfly_batch(t, d, k), [req(&p0, 6), req(&p1, 6)]);
+        t.dismiss().unwrap();
+        got.map(|e| collect_ids(&e))
+    };
+    let open = |_, s, c| open_ranked_dfly(gs, dcfg.mask_token, rs, (s, c));
+    let (got, ()) = ranks(open, lead, |(t, d)| dfly_batch(t, d, k).follow().unwrap());
     assert_eq!(got, [want0, want1]);
 }
 

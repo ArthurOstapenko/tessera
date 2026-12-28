@@ -232,12 +232,8 @@ fn check_batch_tp2() {
     let dual_tw = weights(&dual_t, &mut Noise(223));
     let mut te = open_target(&dual_t, &dual_tw, 48, &settings);
     let want_dual = gen_ids(&mut te, req(&[2, 6, 1, 4], 18));
-    let spec1 = target_spec(
-        dual_cfg.stack.vocab,
-        dual_cfg.stack.hidden,
-        dual_cfg.stack.layers,
-        false,
-    );
+    let st = &dual_cfg.stack;
+    let spec1 = target_spec(st.vocab, st.hidden, st.layers, false);
     let mut dg1_cfg = dflash::Config::toy(&spec1, 4, 0, 1, 48);
     dg1_cfg.target_layers = vec![1, 2];
     let dg1 = dflash::stepper::<Norm>(&dg1_cfg);

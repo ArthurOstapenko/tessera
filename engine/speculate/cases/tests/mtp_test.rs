@@ -16,7 +16,7 @@ use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchMtp, MtpSpeculate};
 use tessera_speculate_cases::testing::{
     asks, greedy_answers, ids_of, kept_count, mla_cfg, open_mtp, run_all, run_each, sink,
-    spec_events,
+    spec_events, submit_all,
 };
 use tessera_testkit::{Noise, weights};
 
@@ -379,12 +379,7 @@ fn qwen4_mtp_packs_prefill() {
         if each {
             return ids_of(&run_each(&mut batch, ask()));
         }
-        let mut rxs = Vec::new();
-        for r in ask() {
-            let (tx, rx) = sink();
-            batch.submit(r, tx);
-            rxs.push(rx);
-        }
+        let rxs = submit_all(&mut batch, ask());
         let take = || ids_of(&Vec::from_iter(rxs.iter().map(|r| r.try_iter().collect())));
         assert!(batch.step().unwrap());
         let first = take();

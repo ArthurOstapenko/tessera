@@ -115,7 +115,7 @@ crate_test_limits = [
     { path = "engine/rules/views/", max = 30, reason = "Measured 30 with tests moved from engine/rules/kernels. Target 10." },
     { path = "engine/rules/wasm/", max = 39, reason = "Measured 39 after automod removed mod lines. Target 10." },
     { path = "engine/settings/", max = 10, reason = "Frozen at measured 10. Target 15." },
-    { path = "engine/speculate/", max = 19, reason = "Measured 19. Target 15." },
+    { path = "engine/speculate/", max = 17, reason = "Measured 17. Target 15." },
     { path = "engine/speculate/draft/", max = 21, reason = "Measured 21. Target 15." },
     { path = "examples/recipes/glm53-moe/model/", max = 15, reason = "Frozen at measured 15. Target 15." },
     { path = "frontend/bundle/bundle/", max = 10, reason = "Frozen at measured 10. Target 15." },

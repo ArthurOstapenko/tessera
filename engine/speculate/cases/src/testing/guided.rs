@@ -220,12 +220,8 @@ pub fn stateful_guided_dflash() {
     cfg.ple = None;
     cfg.stack.steps = Steps::Masked;
     (cfg.stack.max_seqs, cfg.stack.max_context) = (3, 48);
-    let spec = target_spec(
-        cfg.stack.vocab,
-        cfg.stack.hidden,
-        cfg.stack.layers,
-        cfg.tied,
-    );
+    let st = &cfg.stack;
+    let spec = target_spec(st.vocab, st.hidden, st.layers, cfg.tied);
     let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
     cfg.stack.taps = d_cfg.tap_layers();
     let (t_graph, d_graph) = (

@@ -12,6 +12,17 @@ fn paged_recipe(paged: bool) -> Recipe {
     recipe
 }
 
+/// Runs `f` on a knobbed paged batch with `shape` flags.
+fn shaped<R>(toy: &Toy, shape: &[&str], f: impl FnOnce(BatchDFlash<'_>) -> R) -> R {
+    let mut recipe = paged_recipe(true);
+    for flag in shape {
+        recipe.shape.parse(flag).unwrap();
+    }
+    let (mut te, mut dr) = (toy.engine(&recipe), toy.drafter());
+    let knob = te.knob_reader();
+    f(BatchDFlash::new(&mut te, &mut dr).unwrap().with_knobs(knob))
+}
+
 fn run_reuse_seq(
     batch: &mut BatchDFlash<'_>,
     prompts: &[(&[u32], usize)],
