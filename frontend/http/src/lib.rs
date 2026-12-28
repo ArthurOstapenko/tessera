@@ -542,6 +542,9 @@ fn read_into(stream: &mut TcpStream, mut dst: &mut [u8], deadline: Instant) -> R
     Ok(())
 }
 
+/// Body bytes zeroed per step, few enough to stay cached.
+const BODY_STEP: usize = 256 << 10;
+
 /// Reads `length` body bytes from `buffer` and `stream` directly.
 fn read_body(
     stream: &mut TcpStream,
@@ -558,11 +561,16 @@ fn read_body(
         }
         return Ok(buffer.drain(..length).collect());
     }
-    let mut body = vec![0u8; length];
-    let have = buffer.len();
-    body[..have].copy_from_slice(buffer);
-    buffer.clear();
-    read_into(stream, &mut body[have..], deadline)?;
+    let mut body = Vec::new();
+    // Memory the host cannot give fails this request only.
+    body.try_reserve_exact(length)
+        .map_err(|_| Fail::Status(413))?;
+    body.append(buffer);
+    while body.len() < length {
+        let have = body.len();
+        body.resize(length.min(have + BODY_STEP), 0);
+        read_into(stream, &mut body[have..], deadline)?;
+    }
     Ok(body)
 }
 

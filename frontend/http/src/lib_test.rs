@@ -209,7 +209,7 @@ fn large_body_reads() {
     let listener = tcp_bind().unwrap();
     let address = listener.local_addr().unwrap();
     let limits = Limits {
-        max_body: 2 << 20,
+        max_body: usize::MAX,
         head_timeout: TCP_TIMEOUT,
         body_timeout: TCP_TIMEOUT,
         write_timeout: TCP_TIMEOUT,
@@ -229,12 +229,16 @@ fn large_body_reads() {
     stream.write_all(&payload).unwrap();
     stream.write_all(b"\r\n0\r\n\r\n").unwrap();
     stream
-        .write_all(b"POST /echo HTTP/1.1\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi")
+        .write_all(b"POST /echo HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi")
         .unwrap();
+    // A length the host cannot hold fails only its request.
+    let huge = b"POST /echo HTTP/1.1\r\nContent-Length: 1152921504606846976\r\n\r\n";
+    stream.write_all(huge).unwrap();
     let mut out = String::new();
     stream.read_to_string(&mut out).unwrap();
     assert_eq!(out.matches(r#"{"len":524288}"#).count(), 2, "{out}");
     assert!(out.contains(r#"{"len":2}"#), "{out}");
+    assert!(out.contains(" 413 "), "{out}");
 }
 
 #[test]
