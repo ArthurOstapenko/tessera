@@ -309,7 +309,8 @@ impl<'a> Load<'a> {
             Ok(m) if m.is_file() => m.len(),
             _ => {
                 let files = std::fs::read_dir(&self.options.model).into_iter().flatten();
-                let sizes = files.filter_map(|f| f.ok()?.metadata().ok());
+                // Sizes follow links into a Hugging Face snapshot's blobs.
+                let sizes = files.filter_map(|f| std::fs::metadata(f.ok()?.path()).ok());
                 sizes.filter(|m| m.is_file()).map(|m| m.len()).sum()
             }
         };
