@@ -119,8 +119,8 @@ impl StreamAsr for Prioritized {
         self.inner.open_diarizer()
     }
 
+    // Whole files run outside the gate, so text keeps stepping.
     fn transcribe(&self, pcm_16k: &[f32], config: &StreamAsrConfig) -> Result<String, Error> {
-        let _held = self.gate.hold();
         self.inner.transcribe(pcm_16k, config)
     }
 
@@ -129,7 +129,6 @@ impl StreamAsr for Prioritized {
         pcm_16k: &[f32],
         config: &StreamAsrConfig,
     ) -> Result<(String, Vec<WordTimestamp>), Error> {
-        let _held = self.gate.hold();
         self.inner.transcribe_words(pcm_16k, config)
     }
 }
