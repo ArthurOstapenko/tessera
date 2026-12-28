@@ -6,6 +6,8 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, NodeId, Op, Role, Select, TensorType, View};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::{Device, Pins};
+use tessera_rule_cases::testing::assert_cos;
+use tessera_rule_cases::testing::cuda::cuda_settings;
 
 fn t3(b: DimExpr, w: DimExpr, dt: DType) -> TensorType {
     TensorType::new(vec![Rows.into(), b, w], dt)
@@ -32,7 +34,7 @@ fn indexer_topk_graph(rows_max: u64, ctx: u64, k: u64) -> Graph {
     let causal = g.entries[0].outputs[0].node;
     let out_ty = TensorType::new(vec![Rows.into(), k.into()], DType::U32);
     let op = Op::Select(Select::TopK { k: k.into() });
-    g.entries[0].outputs[0].node = push(&mut g, op, vec![causal], out_ty);
+    g.entries[0].outputs[0].node = push_node(&mut g, op, vec![causal], out_ty);
     g
 }
 
@@ -42,20 +44,20 @@ fn indexer_dynamic_swap_streaming() {
     g_big.dims[1] = Dim::bounded(Rows, 64);
     let dev = kept_dev(FP8_FORM);
     // Direct output keeps tail, row_blocks >= 4 swaps grid.
-    let txt_big = draft_cuda_text(&draft_out(&ring_tree(&g_big, &dev, 64), check_indexer)[0]);
+    let txt_big = draft_text(&draft_out(&ring_tree(&g_big, &dev, 64), check_indexer)[0]);
     assert!(txt_big.contains("#define IDX_SWAP_GRID 1"));
     assert!(!txt_big.contains("#define IDX_SKIP_TAIL 1"));
     let d_sm = draft_out(&ring_tree(&g_idx, &dev, 4), check_indexer);
-    assert!(!draft_cuda_text(&d_sm[0]).contains("#define IDX_SWAP_GRID 1"));
+    assert!(!draft_text(&d_sm[0]).contains("#define IDX_SWAP_GRID 1"));
 
     // Runtime Context enables IDX_SKIP_TAIL and streaming topk.
     let g_tk = indexer_topk_graph(64, 4096, 2048);
     let sm121 = arch_dev("sm_121", FP8_FORM);
-    let rt_tree = |r: u64| ctx_tree(&g_tk, &sm121, r, 4096, &[Context]);
+    let rt_tree = |r: u64| sized_tree(&g_tk, &sm121, r, 4096, &[Context]);
     let t_tk4 = rt_tree(4);
     let causal_t = t_tk4.node(t_tk4.outputs[0].0).args[0];
     let d_idx4 = check_indexer(&t_tk4, causal_t).unwrap().unwrap();
-    assert!(draft_cuda_text(&d_idx4[0]).contains("#define IDX_SKIP_TAIL 1"));
+    assert!(draft_text(&d_idx4[0]).contains("#define IDX_SKIP_TAIL 1"));
     assert!(check_indexer_topk(&t_tk4, t_tk4.outputs[0].0).is_none());
 
     let t_tk32 = rt_tree(32);
@@ -104,29 +106,16 @@ fn idxtk_ref(scores: &[f32], my_to: usize, k: usize, whole: u32) -> Vec<u32> {
         .collect()
 }
 
-fn check_cos(got: &[f32], want: &[f32], min_cos: f64, label: &str) {
-    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
-    for (&a, &b) in got.iter().zip(want) {
-        let (af, bf) = (a as f64, b as f64);
-        (ab, aa, bb) = (ab + af * bf, aa + af * af, bb + bf * bf);
-    }
-    let cos = ab / (aa.sqrt() * bb.sqrt());
-    assert!(
-        got.iter().all(|v| v.is_finite()) && cos > min_cos,
-        "{label} cos={cos}"
-    );
-}
-
 fn prep_kv(g: &mut Graph, src: NodeId, nw: NodeId, eps: f32) -> NodeId {
     let (f, kvh) = (DType::F32, DimExpr::from(KvHeads));
     let kn_ty = t3(kvh.clone(), 512u64.into(), f);
-    let kn = push(g, sl2(0, 512), vec![src], kn_ty.clone());
+    let kn = push_node(g, sl2(0, 512), vec![src], kn_ty.clone());
     let rms = Op::Row(tessera_graph::Row(vec![tessera_graph::Stage::RmsNorm {
         eps,
     }]));
-    let kn = push(g, rms, vec![kn, nw], kn_ty);
-    let kr = push(g, sl2(512, 64), vec![src], t3(kvh, 64u64.into(), f));
-    push(
+    let kn = push_node(g, rms, vec![kn, nw], kn_ty);
+    let kr = push_node(g, sl2(512, 64), vec![src], t3(kvh, 64u64.into(), f));
+    push_node(
         g,
         Op::View(View::Concat),
         vec![kn, kr],
@@ -168,22 +157,22 @@ fn mla_int4_split_slice() {
                 (Role::Positions, ids),
             ],
         );
-        let q_pe = push(
+        let q_pe = push_node(
             &mut g,
             sl2(start, 64),
             vec![ins[1]],
             t3(h, 64u64.into(), bf),
         );
-        let q_cat = push(
+        let q_cat = push_node(
             &mut g,
             Op::View(View::Concat),
             vec![ins[0], q_pe],
             q_cat_ty.clone(),
         );
         g.kept.push(kty.clone());
-        let k = push(&mut g, Op::Append(0), vec![ins[2], ins[3], ins[4]], kty);
+        let k = push_node(&mut g, Op::Append(0), vec![ins[2], ins[3], ins[4]], kty);
         let att_in = vec![q_cat, k, k, ins[3], ins[4]];
-        let out = push(&mut g, Op::Attend(mla_att(false)), att_in, q_cat_ty);
+        let out = push_node(&mut g, Op::Attend(mla_att(false)), att_in, q_cat_ty);
         set_out(&mut g, out);
         slice_latent(&mut g);
         let p = Pins::default()
@@ -193,7 +182,7 @@ fn mla_int4_split_slice() {
         let d = draft_out(&ring_tree(&g, &Device::default().pinned(p), 4), check_mla);
         let want_n = if expect_peel { ins[1] } else { q_pe };
         assert_eq!(d[0].reads.last(), Some(&Read::Node(T(want_n.0))));
-        let args = &gqa_step(&d[0]).launches()[0].args;
+        let args = &draft_step(&d[0]).launches()[0].args;
         let (rw, roff) = if expect_peel {
             (pw as usize, start as usize)
         } else {
@@ -216,18 +205,10 @@ fn mla_int4_split_slice() {
 
 #[test]
 fn indexer_topk_cuda_parity() {
-    use tessera_gpukit::backend::picked;
     use tessera_interp::{Store, Tensor, run_kept};
     use tessera_lower::lower;
     use tessera_run::open;
-    let Some(set) = (picked() == Some(Backend::Cuda))
-        .then(|| {
-            tessera_run_device::testing::runs()
-                .into_iter()
-                .find(|s| s.gpu() == Some(Backend::Cuda))
-        })
-        .flatten()
-    else {
+    let Some(set) = cuda_settings() else {
         return;
     };
     let (rows, ctx, k) = (32usize, 512usize, 64usize);
@@ -298,11 +279,11 @@ fn indexer_topk_cuda_parity() {
         path: vec![],
         ty: wt_ty.clone(),
     });
-    let nw_node = push(&mut g24, Op::Weight(0), vec![], wt_ty);
+    let nw_node = push_node(&mut g24, Op::Weight(0), vec![], wt_ty);
     let kc = prep_kv(&mut g24, ins[1], nw_node, 1e-6);
     g24.kept.push(kty.clone());
-    let k_app = push(&mut g24, Op::Append(0), vec![kc, ins[2], ins[3]], kty);
-    let out = push(
+    let k_app = push_node(&mut g24, Op::Append(0), vec![kc, ins[2], ins[3]], kty);
+    let out = push_node(
         &mut g24,
         Op::Attend(mla_att(false)),
         vec![ins[0], k_app, k_app, ins[2], ins[3]],
@@ -347,7 +328,7 @@ fn indexer_topk_cuda_parity() {
         )
         .unwrap();
         if pos == 47 {
-            check_cos(
+            assert_cos(
                 mg[0].floats().unwrap(),
                 mw[0].floats().unwrap(),
                 0.99,
@@ -373,7 +354,7 @@ fn dual_mla_parity() {
     );
     g.kept.extend([kty.clone(), kty.clone()]);
     let nw_ty = TensorType::new(vec![(MLA_LATENT as u64).into()], DType::F32);
-    let nw = push(&mut g, Op::Weight(0), vec![], nw_ty.clone());
+    let nw = push_node(&mut g, Op::Weight(0), vec![], nw_ty.clone());
     g.weights.push(tessera_graph::Weight {
         path: vec![tessera_graph::PathSeg::Field("kn".into())],
         ty: nw_ty,
@@ -397,14 +378,14 @@ fn dual_mla_parity() {
         prep_kv(&mut g, ins[1], nw, 1e-5),
         prep_kv(&mut g, ins[2], nw, 1e-5),
     );
-    let swa = push(
+    let swa = push_node(
         &mut g,
         Op::Append(0),
         vec![k1_c, ins[4], ins[5]],
         kty.clone(),
     );
-    let comp = push(&mut g, Op::Append(1), vec![k0_c, ins[4], ins[5]], kty);
-    let da = push(
+    let comp = push_node(&mut g, Op::Append(1), vec![k0_c, ins[4], ins[5]], kty);
+    let da = push_node(
         &mut g,
         Op::DualAttend(DualAttend {
             window: 16,
@@ -436,14 +417,7 @@ fn dual_mla_parity() {
             kv.name()
         );
     }
-    let Some(set) = (tessera_gpukit::backend::picked() == Some(Backend::Cuda))
-        .then(|| {
-            tessera_run_device::testing::runs()
-                .into_iter()
-                .find(|s| s.gpu() == Some(Backend::Cuda))
-        })
-        .flatten()
-    else {
+    let Some(set) = cuda_settings() else {
         return;
     };
     let probe_dev = Device::guess(&set).pinned(Pins::default().kept(BF16_FORM));
@@ -451,7 +425,7 @@ fn dual_mla_parity() {
         .unwrap()
         .platform();
     for (kv, min_cos) in [
-        (BF16_FORM, 0.9999f64),
+        (BF16_FORM, 0.9999f32),
         (FP8_FORM, 0.995),
         (INT4_FORM, 0.985),
     ] {
@@ -502,7 +476,7 @@ fn dual_mla_parity() {
                 .unwrap();
                 if pos == 47 {
                     let lbl = format!("kv={} splits={splits}", kv.name());
-                    check_cos(
+                    assert_cos(
                         got[0].floats().unwrap(),
                         want[0].floats().unwrap(),
                         min_cos,

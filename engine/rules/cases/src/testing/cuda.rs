@@ -2,15 +2,65 @@
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::Rows;
+use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, NodeId, Op, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load, Pins};
-use tessera_lower::{Compute, Device, Limits, Plan, Settings, Source, Step, Weight, lower};
+use tessera_lower::{Compute, Device, Draft, Limits, Plan, Settings, Source, Step, T, Tree};
+use tessera_lower::{Slot, Wants, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+
+/// A rule check at one tree node.
+pub type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
+
+/// A device with `kept` caches. F32 caches compute in BF16.
+pub fn kept_dev(kept: &'static dyn Load) -> Device {
+    let mut d = Device::default().pinned(Pins::default().kept(kept));
+    d.compute = [Compute::Exact, Compute::Bf16][usize::from(kept.name() == "f32")];
+    d
+}
+
+/// `kept_dev` on `arch`.
+pub fn arch_dev(arch: &str, kept: &'static dyn Load) -> Device {
+    let mut d = kept_dev(kept);
+    d.platform.arch = arch.into();
+    d
+}
+
+/// Tree of `g` at `rows` and `ctx`, with `dev` settings.
+pub fn sized_tree<'a>(g: &'a Graph, dev: &Device, rows: u64, ctx: u64, rt: &[DimName]) -> Tree<'a> {
+    let dims = [(Rows, rows), (Seqs, 2), (Context, ctx)];
+    let (p, k, d) = (&dev.pins, dev.kept, dev.division());
+    let mut t = Tree::upto(g, 0, Wants::ALL, &dims, rt, p, k, &d, 0).unwrap();
+    (t.knobs, t.compute) = (dev.knobs.clone(), dev.compute);
+    t.chip.clone_from(&dev.platform.arch);
+    t
+}
+
+/// The drafts of `check` at the first output of `t`.
+pub fn draft_out(t: &Tree, check: Check) -> Vec<Draft> {
+    check(t, t.outputs[0].0).unwrap().unwrap()
+}
+
+/// The entry of the first draft of `check`.
+pub fn draft_entry(t: &Tree, check: Check) -> String {
+    draft_out(t, check)[0].kernel.source().entry().to_owned()
+}
+
+/// The CUDA text of `d`, or empty for made kernels.
+pub fn draft_text(d: &Draft) -> &'static str {
+    super::fixed_src(d.kernel.source(), Backend::Cuda)
+}
+
+/// A step of `d` with at least six 16-float reads.
+pub fn draft_step(d: &Draft) -> Step {
+    let n = d.reads.len().max(6) as u32;
+    let reads = (0..n).map(|i| Slot::floats(i, 16)).collect();
+    tessera_run::testing::step(d.kernel.clone(), reads, Slot::floats(n, 16))
+}
 
 pub fn cuda_host(
     arch: &str,

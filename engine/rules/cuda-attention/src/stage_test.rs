@@ -3,7 +3,8 @@ use super::{MLA_WIDTH, check_mla64};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs, TopK};
 use tessera_lower::form::FP8_FORM;
 use tessera_lower::kept;
-use tessera_lower::{Arg, Device, Limits, Pins, Platform, Read, Tree, Wants};
+use tessera_lower::{Arg, Device, Limits, Pins, Platform, Read, Tree};
+use tessera_rule_cases::testing::cuda::sized_tree;
 use tessera_trace::{DType, Dim, EntryKind, Graph, Mask, Model, Port, Role, TensorType};
 
 pub(super) fn sparse_mla(heads: u64, picks: u64) -> Graph {
@@ -43,21 +44,10 @@ pub(super) fn sparse_mla(heads: u64, picks: u64) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
+/// `sized_tree` with an empty chip name.
 pub(super) fn paged_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
-    let mut t = Tree::upto(
-        g,
-        0,
-        Wants::ALL,
-        &[(Rows, rows), (Seqs, 2), (Context, 4096)],
-        &[],
-        &dev.pins,
-        dev.kept,
-        &dev.division(),
-        0,
-    )
-    .unwrap();
-    t.knobs = dev.knobs.clone();
-    t.compute = dev.compute;
+    let mut t = sized_tree(g, dev, rows, 4096, &[]);
+    t.chip.clear();
     t
 }
 
