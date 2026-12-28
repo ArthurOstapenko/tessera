@@ -4786,6 +4786,7 @@ dependencies = [
  "tessera-engine",
  "tessera-engine-comm",
  "tessera-engine-hooks",
+ "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
  "tessera-kv",
