@@ -67,13 +67,8 @@ fn push_camel_parts(raw: &str, dst: &mut Vec<String>) {
 fn flush_cjk(run: &mut Vec<char>, dst: &mut Vec<String>) {
     if run.len() == 1 {
         dst.push(run[0].to_string());
-    } else if run.len() >= 2 {
-        for pair in run.windows(2) {
-            let mut s = String::with_capacity(6);
-            s.push(pair[0]);
-            s.push(pair[1]);
-            dst.push(s);
-        }
+    } else {
+        dst.extend(run.windows(2).map(|p| p.iter().collect()));
     }
     run.clear();
 }
@@ -99,17 +94,14 @@ pub(super) fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     if text.is_ascii() {
         let bytes = text.as_bytes();
+        let is_word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
         let mut i = 0usize;
         while i < bytes.len() {
-            while i < bytes.len()
-                && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
+            while i < bytes.len() && !is_word(bytes[i]) {
                 i += 1;
             }
             let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
+            while i < bytes.len() && is_word(bytes[i]) {
                 i += 1;
             }
             if i > start {
@@ -193,19 +185,23 @@ fn split_inline_enumerated(line: &str) -> Option<Vec<&str>> {
             i += 1;
         }
     }
-    if offsets.len() < 3 {
-        return None;
-    }
-    Some(
+    (offsets.len() >= 3).then(|| {
         offsets
             .iter()
             .enumerate()
-            .map(|(k, &start)| {
-                let end = offsets.get(k + 1).copied().unwrap_or(line.len());
-                line[start..end].trim()
+            .map(|(k, &s)| {
+                let e = offsets.get(k + 1).copied().unwrap_or(line.len());
+                line[s..e].trim()
             })
-            .collect(),
-    )
+            .collect()
+    })
+}
+
+fn push_sub<'a>(out: &mut Vec<&'a str>, whole: &str, s: &'a str) -> bool {
+    if s.len() >= 8 && s != whole && !out.contains(&s) {
+        out.push(s);
+    }
+    out.len() >= 6
 }
 
 /// Splits a multi-question prompt into distinct sub-queries.
@@ -214,22 +210,11 @@ pub(super) fn split_sub_queries(query: &str) -> Vec<&str> {
     let whole = query.trim();
     for seg in query.split(['?', '\n']) {
         if let Some(clauses) = split_inline_enumerated(seg) {
-            for cl in clauses {
-                if cl.len() >= 8 && cl != whole && !out.contains(&cl) {
-                    out.push(cl);
-                    if out.len() >= 6 {
-                        return out;
-                    }
-                }
+            if clauses.into_iter().any(|cl| push_sub(&mut out, whole, cl)) {
+                return out;
             }
-            continue;
-        }
-        let s = seg.trim();
-        if s.len() >= 8 && s != whole && !out.contains(&s) {
-            out.push(s);
-            if out.len() >= 6 {
-                break;
-            }
+        } else if push_sub(&mut out, whole, seg.trim()) {
+            break;
         }
     }
     out
@@ -291,56 +276,61 @@ impl Scope<'_> {
 
     /// Checks whether `doc_idx` is eligible under this scope.
     pub fn allows(self, doc_idx: usize, chain: u64, turn: u32) -> bool {
-        if !self.owns(chain, turn) {
-            return false;
-        }
-        if self.max_doc.is_some_and(|lim| doc_idx >= lim) {
-            return false;
-        }
-        !self
-            .exclude_turns
-            .is_some_and(|(lo, hi)| turn >= lo && turn < hi)
+        self.owns(chain, turn)
+            && !self.max_doc.is_some_and(|lim| doc_idx >= lim)
+            && !self
+                .exclude_turns
+                .is_some_and(|(lo, hi)| turn >= lo && turn < hi)
     }
+}
+
+/// Lexical and dense recall confidence diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RecallConfidence {
+    pub stem_terms: usize,
+    pub oov_stem_terms: usize,
+    pub rare_matched_stem_terms: usize,
+    pub peak_dense_cos: f32,
+    pub needs_query_expansion: bool,
+}
+
+#[derive(Default)]
+struct DocMeta {
+    terms: Vec<String>,
+    len: u32,
+    chain: u64,
+    turn: u32,
+    is_question: bool,
+    supersedes: Option<usize>,
+    superseded_by: Option<usize>,
 }
 
 /// Compact in-RAM Okapi BM25 inverted index.
 #[derive(Default)]
 pub(super) struct Bm25Index {
     postings: HashMap<String, Vec<(u32, u32)>>,
-    doc_terms: Vec<Vec<String>>,
-    doc_len: Vec<u32>,
-    doc_chain: Vec<u64>,
-    doc_turn: Vec<u32>,
-    is_question: Vec<bool>,
+    docs: Vec<DocMeta>,
     subject_latest: HashMap<(u64, String), usize>,
-    supersedes: Vec<Option<usize>>,
-    superseded_by: Vec<Option<usize>>,
 }
 
 impl Bm25Index {
     /// Indexes one record at `doc_idx`, `chain`, and `turn`.
     pub fn add(&mut self, doc_idx: usize, chain: u64, turn: u32, text: &str) {
-        if doc_idx >= self.doc_len.len() {
-            self.doc_terms.resize_with(doc_idx + 1, Vec::new);
-            self.doc_len.resize(doc_idx + 1, 0);
-            self.doc_chain.resize(doc_idx + 1, 0);
-            self.doc_turn.resize(doc_idx + 1, 0);
-            self.is_question.resize(doc_idx + 1, false);
-            self.supersedes.resize(doc_idx + 1, None);
-            self.superseded_by.resize(doc_idx + 1, None);
+        if doc_idx >= self.docs.len() {
+            self.docs.resize_with(doc_idx + 1, DocMeta::default);
         }
         let toks = tokenize(text);
-        let len = toks.len() as u32;
-        self.doc_len[doc_idx] = len;
-        self.doc_chain[doc_idx] = chain;
-        self.doc_turn[doc_idx] = turn;
-        self.is_question[doc_idx] = looks_question(text);
+        let doc = &mut self.docs[doc_idx];
+        doc.len = toks.len() as u32;
+        doc.chain = chain;
+        doc.turn = turn;
+        doc.is_question = looks_question(text);
         if let Some(key) = subject_key(text)
             && let Some(prev) = self.subject_latest.insert((chain, key), doc_idx)
             && prev != doc_idx
         {
-            self.supersedes[doc_idx] = Some(prev);
-            self.superseded_by[prev] = Some(doc_idx);
+            self.docs[doc_idx].supersedes = Some(prev);
+            self.docs[prev].superseded_by = Some(doc_idx);
         }
         let mut counts: HashMap<String, u32> = HashMap::new();
         for tok in toks {
@@ -354,25 +344,24 @@ impl Bm25Index {
                 .or_default()
                 .push((doc_idx as u32, tf));
         }
-        self.doc_terms[doc_idx] = terms;
+        self.docs[doc_idx].terms = terms;
     }
 
     /// Earliest doc index recorded for `(chain, turn)`.
     pub fn first_doc(&self, chain: u64, turn: u32) -> Option<usize> {
-        self.doc_chain
+        self.docs
             .iter()
-            .zip(&self.doc_turn)
-            .position(|(&c, &t)| c == chain && t == turn)
+            .position(|d| d.chain == chain && d.turn == turn)
     }
 
     /// Chain hash recorded for `doc_idx`.
     pub fn chain(&self, doc_idx: usize) -> u64 {
-        self.doc_chain.get(doc_idx).copied().unwrap_or(0)
+        self.docs.get(doc_idx).map_or(0, |d| d.chain)
     }
 
     /// Turn number recorded for `doc_idx`.
     pub fn turn(&self, doc_idx: usize) -> u32 {
-        self.doc_turn.get(doc_idx).copied().unwrap_or(u32::MAX)
+        self.docs.get(doc_idx).map_or(u32::MAX, |d| d.turn)
     }
 
     /// Approximate bytes used by inverted postings and metadata.
@@ -382,12 +371,57 @@ impl Bm25Index {
             .iter()
             .map(|(k, v)| k.len() + v.len() * 8 + 32)
             .sum();
-        let dt: usize = self
-            .doc_terms
+        let docs: usize = self
+            .docs
             .iter()
-            .map(|v| v.iter().map(|s| s.len() + 24).sum::<usize>() + 24)
+            .map(|d| d.terms.iter().map(|s| s.len() + 24).sum::<usize>() + 48)
             .sum();
-        post + dt + self.doc_len.len() * 17
+        post + docs
+    }
+
+    /// Assesses lexical and dense recall confidence for `query`.
+    pub fn assess_confidence(
+        &self,
+        query: &str,
+        scope: Scope,
+        peak_dense_cos: Option<f32>,
+    ) -> RecallConfidence {
+        let (n_docs, _) = self.owned_stats(scope);
+        if n_docs < 20 {
+            return RecallConfidence::default();
+        }
+        let stem = query
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(query);
+        let mut seen = HashSet::new();
+        let (mut stem_terms, mut oov_stem_terms, mut rare_matched_stem_terms) = (0, 0, 0);
+        for w in tokenize(stem) {
+            if w.len() < 4 || seen.contains(&w) {
+                continue;
+            }
+            stem_terms += 1;
+            let df = self.postings.get(&w).map_or(0, |l| {
+                l.iter()
+                    .filter(|&&(d, _)| self.allows(scope, d as usize))
+                    .count()
+            });
+            seen.insert(w);
+            if df == 0 {
+                oov_stem_terms += 1;
+            } else if (df as f32) / (n_docs as f32) <= 0.08 {
+                rare_matched_stem_terms += 1;
+            }
+        }
+        RecallConfidence {
+            stem_terms,
+            oov_stem_terms,
+            rare_matched_stem_terms,
+            peak_dense_cos: peak_dense_cos.map_or(0.0, |c| c.max(0.0)),
+            needs_query_expansion: oov_stem_terms > 0
+                && rare_matched_stem_terms < 2
+                && peak_dense_cos.is_none_or(|c| c < 0.55),
+        }
     }
 
     /// Scores `scope` records with 1-hop rare-term, supersede-chain, and continuity expansion.
@@ -412,7 +446,7 @@ impl Bm25Index {
         let mut seen_exp: HashSet<&str> = HashSet::new();
         let mut cands: Vec<(&str, f32)> = Vec::new();
         for &(d, _) in &seeds {
-            for term in &self.doc_terms[d] {
+            for term in &self.docs[d].terms {
                 if orig.contains(term) || !seen_exp.insert(term.as_str()) {
                     continue;
                 }
@@ -429,77 +463,56 @@ impl Bm25Index {
         if !cands.is_empty() {
             cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
             let exp_terms: Vec<String> = cands.into_iter().take(8).map(|(t, _)| t.into()).collect();
-            let exp = self.apply_weights(self.score_terms(&exp_terms, scope), scope, history);
-            for (d, s) in exp {
-                let ws = s * 0.55;
-                merged
-                    .entry(d)
-                    .and_modify(|cur| *cur = cur.max(ws))
-                    .or_insert(ws);
+            for (d, s) in self.apply_weights(self.score_terms(&exp_terms, scope), scope, history) {
+                merge_max(&mut merged, d, s * 0.55);
             }
         }
         // Follow bidirectional supersede links for top-2 primary seeds.
         for &(seed, seed_score) in &seeds {
-            for linked in [self.supersedes[seed], self.superseded_by[seed]]
-                .into_iter()
-                .flatten()
-            {
-                if scope.allows(linked, self.doc_chain[linked], self.doc_turn[linked]) {
-                    let boost = seed_score * 0.65;
-                    merged
-                        .entry(linked)
-                        .and_modify(|cur| *cur = cur.max(boost))
-                        .or_insert(boost);
+            let sd = &self.docs[seed];
+            for linked in [sd.supersedes, sd.superseded_by].into_iter().flatten() {
+                if self.allows(scope, linked) {
+                    merge_max(&mut merged, linked, seed_score * 0.65);
                 }
             }
         }
         let mut out: Vec<(usize, f32)> = merged.into_iter().collect();
-        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        sort_scored(&mut out);
         out
     }
 
     /// Adjacent same-turn records sharing lexical continuity with `seed`.
     pub fn adjacent_continuations(&self, seed: usize, scope: Scope) -> Vec<usize> {
-        let mut out = Vec::new();
-        let Some(seed_terms) = self.doc_terms.get(seed) else {
-            return out;
+        let Some(sd) = self.docs.get(seed) else {
+            return Vec::new();
         };
-        let seed_set: HashSet<&str> = seed_terms.iter().map(String::as_str).collect();
-        for nbr in [seed.wrapping_sub(1), seed + 1] {
-            if nbr >= self.doc_len.len()
-                || self.doc_chain[nbr] != self.doc_chain[seed]
-                || self.doc_turn[nbr] != self.doc_turn[seed]
-                || !scope.allows(nbr, self.doc_chain[nbr], self.doc_turn[nbr])
-            {
-                continue;
-            }
-            let shared = self.doc_terms[nbr]
-                .iter()
-                .filter(|t| seed_set.contains(t.as_str()))
-                .count();
-            if shared >= 2 {
-                out.push(nbr);
-            }
-        }
-        out
+        let set: HashSet<&str> = sd.terms.iter().map(String::as_str).collect();
+        [seed.wrapping_sub(1), seed + 1]
+            .into_iter()
+            .filter(|&nbr| {
+                self.docs.get(nbr).is_some_and(|nd| {
+                    nd.chain == sd.chain
+                        && nd.turn == sd.turn
+                        && self.allows(scope, nbr)
+                        && nd.terms.iter().filter(|t| set.contains(t.as_str())).count() >= 2
+                })
+            })
+            .collect()
     }
 
     /// Scores eligible records by Okapi BM25 with history-aware recency tie-breaking.
     pub fn score(&self, query: &str, scope: Scope) -> Vec<(usize, f32)> {
-        if self.doc_len.is_empty() {
+        if self.docs.is_empty() {
             return Vec::new();
         }
         let history = asks_history(query);
-        let sub_queries = split_sub_queries(query);
         let mut best: HashMap<usize, f32> = HashMap::new();
-        for sub in sub_queries {
+        for sub in split_sub_queries(query) {
             let mut terms = tokenize(sub);
             terms.sort();
             terms.dedup();
             for (d, s) in self.score_terms(&terms, scope) {
-                best.entry(d)
-                    .and_modify(|cur| *cur = cur.max(s))
-                    .or_insert(s);
+                merge_max(&mut best, d, s);
             }
         }
         let mut scored = self.apply_weights(best.into_iter().collect(), scope, history);
@@ -598,7 +611,7 @@ impl Bm25Index {
             }
         }
         if lifted {
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            sort_scored(scored);
         }
     }
 
@@ -609,9 +622,9 @@ impl Bm25Index {
         history: bool,
     ) -> Vec<(usize, f32)> {
         let (mut max_t, mut min_d, mut max_d) = (0u32, usize::MAX, 0usize);
-        for d in 0..self.doc_len.len() {
-            if scope.allows(d, self.doc_chain[d], self.doc_turn[d]) {
-                max_t = max_t.max(self.doc_turn[d]);
+        for (d, doc) in self.docs.iter().enumerate() {
+            if self.allows(scope, d) {
+                max_t = max_t.max(doc.turn);
                 min_d = min_d.min(d);
                 max_d = max_d.max(d);
             }
@@ -620,34 +633,31 @@ impl Bm25Index {
         let mut scored: Vec<(usize, f32)> = raw
             .into_iter()
             .map(|(d, mut s)| {
-                if self.is_question[d] {
+                let doc = &self.docs[d];
+                if doc.is_question {
                     s *= 0.5;
                 }
-                let rec = if history {
-                    1.0
+                let frac = if max_t > 0 {
+                    doc.turn as f32 / max_t as f32
+                } else if span > 0 {
+                    d.saturating_sub(min_d) as f32 / span as f32
                 } else {
-                    let frac = if max_t > 0 {
-                        self.doc_turn[d] as f32 / max_t as f32
-                    } else if span > 0 {
-                        d.saturating_sub(min_d) as f32 / span as f32
-                    } else {
-                        0.0
-                    };
-                    1.0 + 0.20 * frac
+                    0.0
                 };
+                let rec = if history { 1.0 } else { 1.0 + 0.20 * frac };
                 (d, s * rec)
             })
             .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        sort_scored(&mut scored);
         scored
     }
 
     fn owned(&self, scope: Scope, doc: usize) -> bool {
-        scope.owns(self.doc_chain[doc], self.doc_turn[doc])
+        scope.owns(self.docs[doc].chain, self.docs[doc].turn)
     }
 
     fn allows(&self, scope: Scope, doc: usize) -> bool {
-        scope.allows(doc, self.doc_chain[doc], self.doc_turn[doc])
+        scope.allows(doc, self.docs[doc].chain, self.docs[doc].turn)
     }
 
     fn scoped_df(&self, list: &[(u32, u32)], scope: Scope) -> usize {
@@ -657,14 +667,13 @@ impl Bm25Index {
     }
 
     fn owned_stats(&self, scope: Scope) -> (usize, usize) {
-        let (mut n_s, mut len_s) = (0usize, 0usize);
-        for (doc, &dl) in self.doc_len.iter().enumerate() {
-            if self.owned(scope, doc) {
-                n_s += 1;
-                len_s += dl as usize;
+        self.docs.iter().enumerate().fold((0, 0), |(n, l), (i, d)| {
+            if self.owned(scope, i) {
+                (n + 1, l + d.len as usize)
+            } else {
+                (n, l)
             }
-        }
-        (n_s, len_s)
+        })
     }
 
     fn score_terms(&self, q_terms: &[String], scope: Scope) -> Vec<(usize, f32)> {
@@ -675,8 +684,8 @@ impl Bm25Index {
         let n = n_s as f32;
         let avg_dl = (len_s as f32 / n).max(1.0);
         let (k1, b) = (1.5f32, 0.50f32);
-        let mut scores = vec![0.0f32; self.doc_len.len()];
-        let mut touched: Vec<u32> = Vec::with_capacity(self.doc_len.len().min(256));
+        let mut scores = vec![0.0f32; self.docs.len()];
+        let mut touched: Vec<u32> = Vec::with_capacity(self.docs.len().min(256));
         for term in q_terms {
             let Some(list) = self.postings.get(term) else {
                 continue;
@@ -686,21 +695,22 @@ impl Bm25Index {
                 continue;
             }
             let idf = bm25_idf(n, df);
-            let rare_code = is_opaque_code(term) && df / n <= 0.08;
-            let weight = if rare_code { idf * 2.0 } else { idf };
+            let weight = if is_opaque_code(term) && df / n <= 0.08 {
+                idf * 2.0
+            } else {
+                idf
+            };
             for &(doc_u32, tf_u32) in list {
                 let d = doc_u32 as usize;
-                if !scope.allows(d, self.doc_chain[d], self.doc_turn[d]) {
+                if !self.allows(scope, d) {
                     continue;
                 }
-                let tf = tf_u32 as f32;
-                let dl = self.doc_len[d] as f32;
-                let num = tf * (k1 + 1.0);
+                let (tf, dl) = (tf_u32 as f32, self.docs[d].len as f32);
                 let den = tf + k1 * (1.0 - b + b * (dl / avg_dl));
                 if scores[d] == 0.0 {
                     touched.push(doc_u32);
                 }
-                scores[d] += weight * (num / den);
+                scores[d] += weight * (tf * (k1 + 1.0) / den);
             }
         }
         touched
@@ -755,9 +765,7 @@ pub(super) fn unit_centroid(
             sum.resize(v.len(), 0.0);
         }
         if v.len() == sum.len() {
-            for (acc, &x) in sum.iter_mut().zip(v.iter()) {
-                *acc += x;
-            }
+            sum.iter_mut().zip(v).for_each(|(a, &x)| *a += x);
             count += 1;
         }
     }
@@ -819,7 +827,7 @@ pub(super) fn fuse_gated_mmr(
         }
     }
     let mut ranked: Vec<(usize, f32)> = rrf.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    sort_scored(&mut ranked);
     let has_dense = !dn_ok.is_empty() || !ctr_ok.is_empty();
     let mut out = Vec::with_capacity(top_k.min(ranked.len()));
     if !has_dense || ranked.len() <= 1 {
@@ -827,10 +835,7 @@ pub(super) fn fuse_gated_mmr(
             out.push(d);
         }
         for (d, _) in ranked {
-            if out.len() >= top_k {
-                break;
-            }
-            if !out.contains(&d) {
+            if out.len() < top_k && !out.contains(&d) {
                 out.push(d);
             }
         }
@@ -848,23 +853,21 @@ pub(super) fn fuse_gated_mmr(
             }
         }
         if lifted {
-            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            sort_scored(&mut ranked);
         }
     }
     let lambda = if top_k >= 8 { 0.85f32 } else { 0.78f32 };
     let mmr_beta = 0.90f32;
-    let cand_stats: Vec<Option<(&[f32], f32, f32)>> = ranked
+    let cand_stats: Vec<_> = ranked
         .iter()
         .map(|&(doc, _)| {
             let v = vecs.get(doc).filter(|v| !v.is_empty())?;
-            let (h, denom) = if let Some(c) = centroid
-                && c.len() == v.len()
-            {
-                let h = dot_unit(v, c).clamp(-1.0, 1.0);
-                (h, centroid_denom(h, mmr_beta))
-            } else {
-                (0.0, 1.0)
-            };
+            let (h, denom) = centroid
+                .filter(|c| c.len() == v.len())
+                .map_or((0.0, 1.0), |c| {
+                    let h = dot_unit(v, c).clamp(-1.0, 1.0);
+                    (h, centroid_denom(h, mmr_beta))
+                });
             Some((v.as_slice(), h, denom))
         })
         .collect();
@@ -877,15 +880,13 @@ pub(super) fn fuse_gated_mmr(
         let sid = ranked[pick].0;
         let use_ctr = centroid.is_some_and(|c| c.len() == sv.len());
         for (idx, &(doc, _)) in ranked.iter().enumerate() {
-            if used[idx] {
-                continue;
-            }
-            let Some((v, hc, dc)) = cand_stats[idx] else {
+            let Some((v, hc, dc)) = (!used[idx])
+                .then_some(cand_stats[idx])
+                .flatten()
+                .filter(|(v, _, _)| v.len() == sv.len())
+            else {
                 continue;
             };
-            if v.len() != sv.len() {
-                continue;
-            }
             let raw = dot_unit(v, sv).clamp(0.0, 1.0);
             let mut sim = if use_ctr {
                 centered_cos(raw, hc, dc, hs, ds, mmr_beta).max(0.0)
@@ -895,25 +896,15 @@ pub(super) fn fuse_gated_mmr(
             if raw < 0.94 && doc.abs_diff(sid) == 1 {
                 sim *= 0.55;
             }
-            if sim > max_sim[idx] {
-                max_sim[idx] = sim;
-            }
+            max_sim[idx] = max_sim[idx].max(sim);
         }
     };
     // Seed rank-1 from each active modality.
-    let mut initial = Vec::with_capacity(2);
-    if let Some(&d) = bm_ok.first() {
-        initial.push(d);
-    }
-    if let Some(&d) = dn_ok.first().or_else(|| ctr_ok.first())
-        && !initial.contains(&d)
+    for &doc in bm_ok
+        .first()
+        .into_iter()
+        .chain(dn_ok.first().or_else(|| ctr_ok.first()))
     {
-        initial.push(d);
-    }
-    if initial.is_empty() {
-        initial.push(ranked[0].0);
-    }
-    for doc in initial {
         if let Some(idx) = ranked.iter().position(|&(d, _)| d == doc)
             && !used[idx]
             && out.len() < top_k
@@ -985,15 +976,25 @@ fn stem_proper(stem: &str) -> HashSet<String> {
 }
 
 #[inline]
+fn merge_max(map: &mut HashMap<usize, f32>, doc: usize, score: f32) {
+    map.entry(doc)
+        .and_modify(|cur| *cur = cur.max(score))
+        .or_insert(score);
+}
+
+#[inline]
+fn sort_scored(scored: &mut [(usize, f32)]) {
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+}
+
+#[inline]
 fn bm25_idf(n: f32, df: f32) -> f32 {
     ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
 }
 
 fn is_opaque_code(term: &str) -> bool {
-    if term.len() < 4 || !term.is_ascii() {
-        return false;
-    }
-    let has_alpha = term.bytes().any(|b| b.is_ascii_alphabetic());
-    let has_digit = term.bytes().any(|b| b.is_ascii_digit());
-    (has_alpha && has_digit) || (term.contains('-') && term.len() >= 5 && has_alpha)
+    term.len() >= 4
+        && term.is_ascii()
+        && term.bytes().any(|b| b.is_ascii_alphabetic())
+        && (term.bytes().any(|b| b.is_ascii_digit()) || (term.contains('-') && term.len() >= 5))
 }

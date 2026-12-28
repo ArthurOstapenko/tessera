@@ -13,8 +13,8 @@ mod store;
 mod store_test;
 
 use bm25::{
-    Bm25Index, Scope, centered_cos, centroid_denom, dot_unit, fuse_gated_mmr, is_followup_only,
-    normalize_l2, split_sub_queries, tokenize, unit_centroid,
+    Bm25Index, RecallConfidence, Scope, centered_cos, centroid_denom, dot_unit, fuse_gated_mmr,
+    is_followup_only, normalize_l2, split_sub_queries, tokenize, unit_centroid,
 };
 use chunk::chunk_text;
 use std::borrow::Cow;
@@ -199,12 +199,8 @@ impl DiskRecall {
 
     /// Indexes overflow history and injects recalled excerpts into chat.
     pub fn augment_messages(&self, messages: &mut [Message]) {
-        let Some(last_u) = messages.iter().rposition(|m| m.role == "user") else {
+        let Some((last_u, query)) = last_user_query(messages) else {
             return;
-        };
-        let query = match messages[last_u].joined_text() {
-            Some(s) if !s.trim().is_empty() => strip_recall(&s).into_owned(),
-            _ => return,
         };
         let chains = message_chains(messages);
         let cutoff = last_u.saturating_sub(self.cfg.window_turns);
@@ -241,8 +237,8 @@ impl DiskRecall {
                     max_doc: Some(inner.store.len()),
                 };
                 let hits = inner.recall_with_fallback(&self.cfg, prefix, tail, scope, head_doc);
-                if let Some((block, n, pread_ms)) = hits {
-                    inner.log_recall(n, pread_ms);
+                if let Some((block, n, pread_ms, conf)) = hits {
+                    inner.log_recall(n, pread_ms, conf);
                     inject_recall(&mut messages[last_u], &query, &block, Some(split_at));
                 }
                 return;
@@ -257,8 +253,8 @@ impl DiskRecall {
             max_doc: None,
         };
         let hits = inner.recall(&self.cfg, &query, scope);
-        if let Some((block, n, pread_ms)) = hits {
-            inner.log_recall(n, pread_ms);
+        if let Some((block, n, pread_ms, conf)) = hits {
+            inner.log_recall(n, pread_ms, conf);
             inject_recall(&mut messages[last_u], &query, &block, None);
         }
     }
@@ -297,8 +293,8 @@ impl DiskRecall {
             exclude_turns: Some((last_u as u32, u32::MAX)),
             max_doc: None,
         };
-        let (block, n, pread_ms) = inner.recall(&self.cfg, query, scope)?;
-        inner.log_recall(n, pread_ms);
+        let (block, n, pread_ms, conf) = inner.recall(&self.cfg, query, scope)?;
+        inner.log_recall(n, pread_ms, conf);
         Some(block)
     }
 
@@ -320,9 +316,9 @@ impl DiskRecall {
             exclude_turns: None,
             max_doc: Some(inner.store.len()),
         };
-        let (block, n, pread_ms) =
+        let (block, n, pread_ms, conf) =
             inner.recall_with_fallback(&self.cfg, prefix, tail, scope, head_doc)?;
-        inner.log_recall(n, pread_ms);
+        inner.log_recall(n, pread_ms, conf);
         Some((split_at, block))
     }
 
@@ -437,12 +433,21 @@ impl RecallInner {
         out
     }
 
-    fn log_recall(&self, n: usize, pread_ms: f64) {
+    fn log_recall(&self, n: usize, pread_ms: f64, conf: RecallConfidence) {
         let st = self.store.stats();
         let ram = st.ram_index_bytes + self.bm25.ram_bytes();
         eprintln!(
-            "disk recall: indexed={} ({} B, ram {} B, lru {} B, reads {}) recalled={n} pread={pread_ms:.2}ms",
-            st.records, st.disk_bytes, ram, st.lru_bytes, st.disk_reads
+            "disk recall: indexed={} ({} B, ram {} B, lru {} B, reads {}) recalled={n} pread={pread_ms:.2}ms oov={}/{} rare={} cos={:.2} expand={}",
+            st.records,
+            st.disk_bytes,
+            ram,
+            st.lru_bytes,
+            st.disk_reads,
+            conf.oov_stem_terms,
+            conf.stem_terms,
+            conf.rare_matched_stem_terms,
+            conf.peak_dense_cos,
+            conf.needs_query_expansion,
         );
     }
 
@@ -453,7 +458,7 @@ impl RecallInner {
         tail: &str,
         scope: Scope,
         head_doc: Option<usize>,
-    ) -> Option<(String, usize, f64)> {
+    ) -> Option<(String, usize, f64, RecallConfidence)> {
         let tail_q = extract_query(tail);
         let head_q = extract_head(prefix);
         if has_head_cue(tail_q) {
@@ -479,7 +484,7 @@ impl RecallInner {
         cfg: &RecallConfig,
         query: &str,
         scope: Scope,
-    ) -> Option<(String, usize, f64)> {
+    ) -> Option<(String, usize, f64, RecallConfidence)> {
         self.recall_inner(cfg, query, scope, None)
     }
 
@@ -489,9 +494,11 @@ impl RecallInner {
         query: &str,
         scope: Scope,
         require_other: Option<usize>,
-    ) -> Option<(String, usize, f64)> {
+    ) -> Option<(String, usize, f64, RecallConfidence)> {
         let bm = self.bm25.score_expanded(query, scope, cfg.min_bm25);
         let dense = self.dense_scores(query, scope);
+        let peak_cos = dense.raw.first().map(|&(_, s)| s.max(0.0));
+        let conf = self.bm25.assess_confidence(query, scope, peak_cos);
         let picked = fuse_gated_mmr(
             &bm,
             &dense.raw,
@@ -580,7 +587,7 @@ impl RecallInner {
         }
         out.push('\n');
         out.push_str(RECALL_TAIL);
-        Some((out, count, pread_ms))
+        Some((out, count, pread_ms, conf))
     }
 
     fn dense_scores(&mut self, query: &str, scope: Scope) -> DenseRanking {
@@ -709,6 +716,14 @@ impl tessera_tasks::api::Recall for DiskRecall {
     fn augment_prompt<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
         DiskRecall::augment_prompt(self, prompt)
     }
+}
+
+fn last_user_query(messages: &[Message]) -> Option<(usize, String)> {
+    let last_u = messages.iter().rposition(|m| m.role == "user")?;
+    let text = messages[last_u]
+        .joined_text()
+        .filter(|s| !s.trim().is_empty())?;
+    Some((last_u, strip_recall(&text).into_owned()))
 }
 
 fn is_sys_role(role: &str) -> bool {

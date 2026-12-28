@@ -197,7 +197,6 @@ fn recall_tiers_gpu_scorer() {
     assert!(clauses[1].starts_with("(1) Alpha"));
     assert!(clauses[3].starts_with("(3) Gamma"));
 
-    // Starved rare stem concept under opaque-code spike and multi-entity lift.
     let mut idx = super::bm25::Bm25Index::default();
     let chains = [42u64];
     let scope = super::bm25::Scope {
@@ -236,4 +235,20 @@ fn recall_tiers_gpu_scorer() {
     assert!(p.contains(&10) && p.contains(&11));
     let (b2, c2): (Vec<_>, Vec<_>) = (0..10).enumerate().map(f).unzip();
     assert_eq!(g(&b2, &c2[..6], &c2, &v, None, 1.0, 0.2, 10).len(), 8);
+
+    let empty = super::bm25::Bm25Index::default();
+    assert!(
+        !empty
+            .assess_confidence("zephyr", scope, Some(0.1))
+            .needs_query_expansion
+    );
+    for (q, c, e) in [
+        ("helios backup\n\nunseen tail", Some(0.2), false),
+        ("helios zephyr zephyr ox", Some(0.42), true),
+        ("helios zephyr", Some(0.55), false),
+        ("helios backup zephyr", Some(0.2), false),
+        ("helios zephyr", None, true),
+    ] {
+        assert_eq!(idx.assess_confidence(q, scope, c).needs_query_expansion, e);
+    }
 }
