@@ -128,9 +128,8 @@ fn responses_delegation() {
     speak(&mic);
     let (_, mut intr_sink) = replies.recv_timeout(Duration::from_secs(20)).unwrap();
     intr_sink(done_step("Still working on it."));
-    back_sink(done_step(
-        r#"<call>{"name":"weather","arguments":{"city":"Tokyo"}}</call><call>{"name":"time","arguments":{"city":"Tokyo"}}</call>"#,
-    ));
+    let both = r#"<call>{"name":"weather","arguments":{"city":"Tokyo"}}</call><call>{"name":"time","arguments":{"city":"Tokyo"}}</call>"#;
+    back_sink(done_step(both));
     let call1 = wait_nested(&heard, "response.output_item.done");
     let call2 = wait_nested(&heard, "response.output_item.done");
     assert_eq!(call1["delegation_id"], del_id);
@@ -223,6 +222,14 @@ fn responses_delegation() {
     let (_, mut cont2) = replies.recv_timeout(Duration::from_secs(20)).unwrap();
     cont2(done_step("Booked."));
     wait_spoken(&heard, "Booked.");
+    // A forced run keeps its call and drops the others.
+    mic.emit(json!({"type":"session.update","session":{"delegation":{"type":"responses","responses":{"tools":[fn_tool("weather"),fn_tool("time")],"tool_choice":{"type":"function","name":"weather"},"parallel_tool_calls":true}}}}));
+    mic.emit(json!({"type":"response.create"}));
+    let (_, mut back3) = replies.recv_timeout(Duration::from_secs(20)).unwrap();
+    back3(done_step(both));
+    wait_nested(&heard, "response.output_item.done");
+    let end = wait(&heard, "response.event");
+    assert_eq!(end["event"]["type"], "response.completed");
 
     let hangup = format!("{PATH}/{}/close", session["id"].as_str().unwrap());
     assert_eq!(close(&post(&hangup, &json!({}))).status, 200);
