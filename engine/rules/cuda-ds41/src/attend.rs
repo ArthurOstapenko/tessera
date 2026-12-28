@@ -1,7 +1,7 @@
 //! CUDA Blackwell rules for DeepSeek-V4.1 `Op::DualAttend`.
 
-use crate::{fmt_code, resolve_cache};
 use tessera_cuda_attention::{io_match, kept_stride, page_shift, plain_io, wave_splits};
+use tessera_cuda_ds41_index::{fmt_code, resolve_cache};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{DimExpr, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, kv_read};

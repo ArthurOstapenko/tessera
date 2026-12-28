@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use tessera_cuda_ds41 as _;
+use tessera_cuda_ds41_index as _;
 use tessera_hca as _;
 use tessera_kernels as _;
 

@@ -18,6 +18,7 @@ tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-cuda-ds41 = { workspace = true }
+tessera-cuda-ds41-index = { workspace = true }
 tessera-cuda-ds41-route = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-gpukit = { workspace = true }

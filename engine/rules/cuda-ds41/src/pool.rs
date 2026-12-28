@@ -1,7 +1,8 @@
 //! CUDA rules for DeepSeek-V4.1 `Op::PoolKv` and `Op::CacheComp`.
 
-use crate::{LOCAL, fmt_code};
+use crate::LOCAL;
 use tessera_cuda_attention::{io_match, kept_stride, page_shift, plain_io};
+use tessera_cuda_ds41_index::fmt_code;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, kv_read};
