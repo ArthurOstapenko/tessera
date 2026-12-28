@@ -1,29 +1,16 @@
 //! High-batch sm_121 dispatch and multi-tile keep_l2 CUDA parity tests.
 
-use tessera_cuda_rocm_trellis as _;
+mod common;
+
+use common::{plan_entries, set_dec};
 use tessera_cuda_trellis_moe as _;
-use tessera_device_linear as _;
 use tessera_interp::{Tensor, run};
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_lower::{Compute, Device, Plan};
+use tessera_lower::{Compute, Plan};
 use tessera_rule_cases::testing::trellis::{
-    MoeFix, entries, fill_f32, first_out, gb10, live_cuda, low, moe_dev, moe_graph, moe_spec,
+    MoeFix, fill_f32, first_out, gb10, live_cuda, low, moe_dev, moe_graph, moe_spec,
 };
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32};
-
-fn plan_entries(plan: &Plan) -> Vec<&'static str> {
-    entries(plan, |rule| rule == "picked_trellis_decode")
-}
-
-fn set_dec(d: &mut Device, ks: &[(&str, u64)]) {
-    for &(k, v) in ks {
-        d.knobs
-            .set(&format!("picked_trellis_decode:{k}"), v)
-            .unwrap();
-    }
-}
 
 #[test]
 fn sm121_high_batch_dispatch() {

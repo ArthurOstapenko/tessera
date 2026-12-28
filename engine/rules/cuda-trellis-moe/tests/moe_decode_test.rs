@@ -1,20 +1,18 @@
 //! Selection and CUDA parity tests for decode trellis MoE.
 
-use tessera_cuda_rocm_trellis as _;
+mod common;
+
+use common::{plan_entries, set_dec};
 use tessera_cuda_trellis_moe as _;
-use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Graph, NodeId, Op, Order};
 use tessera_interp::{Tensor, run};
-use tessera_kernels as _;
-use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Plan, Platform, Source, Step, explain};
 use tessera_rule_cases::testing::trellis::{
-    CancelFix, MoeFix, MoeSpec, cuda_preamble, entries, entry_of, fill_f32, first_out, grid,
-    has_def, live_cuda, low, moe_dev, moe_graph, moe_pins, moe_spec, scope_node, scoped_recipe,
-    sm120,
+    CancelFix, MoeFix, MoeSpec, cuda_preamble, entry_of, fill_f32, first_out, grid, has_def,
+    live_cuda, low, moe_dev, moe_graph, moe_pins, moe_spec, scope_node, scoped_recipe, sm120,
 };
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
@@ -22,16 +20,6 @@ use tessera_testkit::{Noise, Scratch, cosine_f32, max_abs_diff};
 
 fn sm120_platform() -> Platform {
     sm120("NVIDIA sm_120", 170, 1792e9)
-}
-fn plan_entries(plan: &Plan) -> Vec<&'static str> {
-    entries(plan, |rule| rule == "picked_trellis_decode")
-}
-fn set_dec(d: &mut Device, ks: &[(&str, u64)]) {
-    for &(k, v) in ks {
-        d.knobs
-            .set(&format!("picked_trellis_decode:{k}"), v)
-            .unwrap();
-    }
 }
 fn dec_graph() -> Graph {
     moe_graph(
