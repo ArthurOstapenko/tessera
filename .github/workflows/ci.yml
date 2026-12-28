@@ -160,13 +160,18 @@ jobs:
     # CPU and CUDA host code. The CUDA driver loads at runtime.
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
-    # The org's build-pool runners for this org's branches (large tier: peaks at
-    # ~3.5 GiB). A fork's code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-linux'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
+    # The org's build-pool runners for scoped org-branch runs (large tier: 4.5 GiB).
+    # Workspace-wide runs (`--workspace`, e.g. main pushes and core/CI PRs) exceed
+    # 4.5 GiB even at j=2, so route them to ci-linux-workspace (if set) or hosted
+    # ubuntu-latest (16 GiB), same as fork PRs.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (needs.changes.outputs.test_crates != '' && needs.changes.outputs.test_crates != '--workspace' && (fromJSON(vars.RUNNERS_X64)['ci-linux'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64)['ci-linux-workspace']) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     env:
-      # The pod gets 4 CPUs (bursting to 6) and 4.5 GiB, but nproc shows the host's cores.
+      # The pod gets 4 CPUs (bursting to 6), but nproc shows the host's cores.
+      # Cap parallel rustc/lld jobs and test threads to the pod's CPU quota and
+      # flush jemalloc arenas promptly to keep resident memory low.
       CARGO_BUILD_JOBS: 4
       NEXTEST_TEST_THREADS: 4
+      _RJEM_MALLOC_CONF: dirty_decay_ms:0,muzzy_decay_ms:0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rustc needs a C toolchain to link build scripts.
