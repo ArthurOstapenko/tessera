@@ -357,7 +357,8 @@ pub fn host_embed_gpu_variants() {
         ),
     ];
     // Verify the ring case allocates a smaller physical sliding ring.
-    assert_eq!(tessera_lower::sliding_ring(&cases[4].3, 0), Some(2112));
+    let ring = tessera_lower::sliding_ring_with(&cases[4].3, 0, &Default::default());
+    assert_eq!(ring, Some(2112));
 
     let dir = tessera_testkit::Scratch::new("dflash-ple-variants");
     for settings in runs() {

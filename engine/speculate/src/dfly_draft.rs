@@ -50,7 +50,8 @@ impl<'a> DflySpeculate<'a> {
 
 /// Max tokens past a boundary before the drafter ring wraps.
 pub fn dfly_ring_slack(drafter: &DflyDrafter) -> usize {
-    tessera_lower::sliding_ring_slack(&drafter.core.graph)
+    let core = &drafter.core;
+    tessera_lower::sliding_ring_slack_with(&core.graph, &core.device.knobs)
 }
 
 spec_entry!(

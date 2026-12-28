@@ -51,9 +51,7 @@ pub use tessera_steps::{
 };
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};
-pub use tree::{
-    RING_CHUNK, T, Term, Tree, Wants, sliding_ring, sliding_ring_slack, yoco_tail, yoco_tap_back,
-};
+pub use tree::{RING_CHUNK, T, Term, Tree, Wants, yoco_tail, yoco_tap_back};
 
 /// Default persistent rollback slack rows per sliding-window ring.
 pub const RING_SLACK: usize = 2048;

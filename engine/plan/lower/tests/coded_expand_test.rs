@@ -331,7 +331,8 @@ fn sp_slice_axis0_expand() {
     let (e2a, e2b, u3) = (bc(&mut g), bc(&mut g), expand(&mut g, u, 3u64, r3d.clone()));
     let me = stage(&mut g, Stage::Mul, &[a, e2b], r3d.clone());
     let mr = stage(&mut g, Stage::Mul, &[a, b], r3d.clone());
-    let outs = [(xo, e2a), (xo, u3), (me, xo), (xo, mr)]
+    let x2 = stage(&mut g, Stage::Add, &[xo, xo], own.clone());
+    let outs = [(xo, e2a), (xo, u3), (me, xo), (x2, mr)]
         .map(|(l, r)| stage(&mut g, Stage::Add, &[l, r], own.clone()));
     let ins = [&own, &r3d, &r3d, &r3, &r14].map(|t| (Role::Tokens, t));
     push_entry(&mut g, EntryKind::Forward, &ins, &outs);
@@ -367,5 +368,6 @@ fn sp_slice_axis0_expand() {
         chk_bc(n2.args[1]);
         let r3n = tr.node(t3).args[1];
         assert!(sl(r3n) && tr.node(tr.node(r3n).args[0]).term == Term::Stage(Stage::Mul));
+        assert_eq!(tr.covered(t3, &[]), [mr, x2, outs[3]]);
     }
 }

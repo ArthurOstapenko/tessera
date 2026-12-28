@@ -40,7 +40,8 @@ fn sliding_window_resets() {
             d.size = tessera_graph::Size::Bounded(4);
         }
     }
-    assert_eq!(tessera_lower::sliding_ring_slack(&g), 4);
+    let slack = tessera_lower::sliding_ring_slack_with(&g, &Default::default());
+    assert_eq!(slack, 4);
     let w = weights(&g, &mut Noise(47));
     let open = || open_engine(&g, &w, 32, &Recipe::default(), &host_settings());
     let (mut e, mut f) = (open(), open());

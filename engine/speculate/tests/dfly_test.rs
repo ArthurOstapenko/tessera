@@ -62,7 +62,7 @@ fn open_ranked_dfly(
 fn dfly_self_ring_parity() {
     let (plain_g, tapped_g, dfly_g, dcfg) =
         dfly_pair(hy4::Config::hy4_small_sparse(), (4096, 4096), (8, 1));
-    assert!(tessera_lower::sliding_ring(&dfly_g, 0).is_some());
+    assert!(tessera_lower::sliding_ring_with(&dfly_g, 0, &Default::default()).is_some());
     let (settings, recipe, p) = (Settings::default(), Recipe::default(), [1, 3, 5, 7, 9, 11]);
     let mut base = open_loaded(plain_g, 4096, &recipe, &settings, 11);
     assert!(

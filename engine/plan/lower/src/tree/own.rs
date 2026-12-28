@@ -5,7 +5,7 @@ use crate::Share;
 use crate::form::{BF16_FORM, F32_FORM, Load, writable};
 use crate::select::Home;
 use crate::tree::{Node, T, Term, Tree};
-use crate::{Error, RING_SLACK, Size, Unsupported};
+use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{DimExpr, DimName, Graph, Mask, NodeId, Op, Parts, Placement, Stage, View};
@@ -44,18 +44,6 @@ pub(crate) fn sliding_ring_window(g: &Graph, index: u32, slack: usize) -> Option
         .get(index as usize)
         .copied()
         .flatten()
-}
-
-/// Ring capacity for sliding-window kept `index`, if smaller than context.
-pub fn sliding_ring(g: &Graph, index: u32) -> Option<usize> {
-    sliding_ring_window(g, index, RING_SLACK).map(|(ring, _)| ring)
-}
-
-/// Max tokens written past a boundary before sliding rings wrap.
-pub fn sliding_ring_slack(g: &Graph) -> usize {
-    let rings = kept_flags(g, RING_SLACK).1.into_iter().flatten();
-    let slack = rings.map(|(ring, window)| ring.saturating_sub(window));
-    slack.min().unwrap_or(usize::MAX)
 }
 
 /// Error when `parts` does not split axis `axis` of `n`.

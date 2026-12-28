@@ -332,7 +332,7 @@ impl<'a> Emit<'a> {
                     page_rows,
                     interleaved,
                     sparse,
-                    replicated: tree.kept_replicated(index),
+                    replicated: tree.kept_replicated(lookup),
                 };
                 (len, room, info, kept_form, pack_shape(&all, len))
             }

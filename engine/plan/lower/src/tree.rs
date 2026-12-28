@@ -15,7 +15,6 @@ use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
 pub(crate) use own::{SwaRing, kept_flags, sliding_ring_window};
-pub use own::{sliding_ring, sliding_ring_slack};
 pub use pin::{yoco_tail, yoco_tap_back};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -952,6 +951,7 @@ impl<'a> Tree<'a> {
     pub(crate) fn covered_with(&self, t: T, reads: &[T], writes: &[T]) -> Vec<NodeId> {
         let nodes = self.inside_with(t, reads, writes);
         let mut from: Vec<NodeId> = nodes.iter().map(|n| self.node(*n).from).collect();
+        from.sort_unstable();
         from.dedup();
         from
     }

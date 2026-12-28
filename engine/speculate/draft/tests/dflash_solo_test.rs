@@ -175,7 +175,7 @@ fn noncausal_window_bounds() {
     let mut g_cfg = dflash::Config::toy(&spec, 16, 0, 2, 65_536);
     (g_cfg.sliding_window, g_cfg.sample_from_anchor) = (Some(2048), true);
     let g65k = dflash::stepper::<Norm>(&g_cfg);
-    assert!(tessera_lower::sliding_ring(&g65k, 0).is_some());
+    assert!(tessera_lower::sliding_ring_with(&g65k, 0, &Default::default()).is_some());
     assert!(
         tessera_models::dflash_shard::shard(&g65k, &Parts::even(2), &|_, _, _, _| true).is_ok()
     );
