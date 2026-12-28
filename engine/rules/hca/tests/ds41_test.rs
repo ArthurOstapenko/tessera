@@ -213,6 +213,11 @@ fn ds41_ops_parity() {
         Tensor::f32(vec![seqs, ctx, id], ikd.clone()),
     ];
     let wv: Vec<_> = win.iter().map(Tensor::view).collect();
+    // Interleaved rows split a compressed row across slots.
+    let mut dev = Device::guess(&runs()[0]).pinned(Pins::all(F32_FORM));
+    dev.kept = tessera_lower::kept::named("interleaved").unwrap();
+    let sz = [(Context, ctx as u64), (Rows, 2)];
+    assert!(lower(&build(true, 2).0, 0, &sz, &dev).is_err());
     for ratio in [1usize, 2] {
         let ((gw, ws), (gs, _)) = (build(false, ratio), build(true, ratio));
         let want = tessera_interp::run(&gw, &ws, 0, &win).unwrap()[0]

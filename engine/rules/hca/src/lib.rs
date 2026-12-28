@@ -325,6 +325,12 @@ pub(crate) fn push_kept_vals(
     );
 }
 
+/// Whether a slot's `ratio` aligned rows sit together.
+pub(crate) fn rows_together(kept: &dyn Layout, ctx: usize, ratio: usize) -> bool {
+    let run = kept.run(ctx);
+    ratio <= 1 || run >= ctx || run.is_multiple_of(ratio)
+}
+
 pub(crate) fn kept_comp(
     tree: &Tree,
     id: T,

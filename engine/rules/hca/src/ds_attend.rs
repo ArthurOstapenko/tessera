@@ -261,6 +261,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let (ci, comp_read, dep, cf) = crate::kept_comp(tree, comp)?;
         let (_, comp_l, ctx) = tree.kept_layout(ci)?;
+        crate::rows_together(comp_l, ctx, cfg.ratio as usize).then_some(())?;
         let swa_mode = match swa_l.name() {
             "ring" | "dense" => 0,
             "interleaved" => 1,
