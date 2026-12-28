@@ -29,6 +29,7 @@ members = [
     "frontend/chat/formats",
     "frontend/chat/kimi",
     "tools/calibrate",
+    "tools/rowpack",
     "tools/hessians",
     "tools/inspect",
     "tools/ling32_moonshots",
