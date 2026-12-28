@@ -104,6 +104,7 @@ tessera-kv = { path = "engine/ir/kv" }
 tessera-composites = { path = "engine/rules/composites" }
 tessera-cpu = { path = "engine/rules/cpu" }
 tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
+tessera-cuda-conv = { path = "engine/rules/cuda-conv" }
 tessera-cuda-delta = { path = "engine/rules/cuda-delta" }
 tessera-cuda-dflash = { path = "engine/rules/cuda-dflash" }
 tessera-cuda-ds41 = { path = "engine/rules/cuda-ds41" }

@@ -1,7 +1,7 @@
 //! Knob and Spark selection checks for the CUDA ragged conv.
 
 use tessera_attention as _;
-use tessera_cuda_delta as _;
+use tessera_cuda_conv as _;
 use tessera_kernels as _;
 
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};

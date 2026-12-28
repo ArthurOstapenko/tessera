@@ -4,7 +4,7 @@
 mod common;
 
 use tessera_attention as _;
-use tessera_cuda_delta as _;
+use tessera_cuda_conv as _;
 use tessera_kernels as _;
 
 use common::{close, conv_graph, cuda_settings, dev, noise, run_of, run_step, run_step_w, sizes};

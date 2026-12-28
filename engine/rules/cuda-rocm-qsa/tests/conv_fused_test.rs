@@ -1,6 +1,6 @@
 //! Fused CUDA decode conv SiLU and per-head RMS tests.
 use tessera_attention as _;
-use tessera_cuda_delta as _;
+use tessera_cuda_conv as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_qsa as _;
 mod common;
