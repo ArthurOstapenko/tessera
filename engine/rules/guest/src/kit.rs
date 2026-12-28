@@ -69,6 +69,12 @@ impl Site {
         let &[tokens, picks] = &(0..inputs.len()).filter(ids).collect::<Vec<_>>()[..] else {
             return None;
         };
+        // Other inputs that are not weights, like images, are new.
+        let known = [tokens, positions, slots, picks];
+        let other = |i: usize| inputs[i].weight.is_none() && !known.contains(&i);
+        if (0..inputs.len()).any(other) {
+            return None;
+        }
         Some(Step {
             inputs,
             len,

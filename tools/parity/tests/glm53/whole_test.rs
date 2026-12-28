@@ -154,6 +154,11 @@ fn check_plans() {
     let plain = rank_plan(&graph_for(Steps::Plain), &choices(kept::DENSE), 2, 0);
     assert_eq!(taken(&plain), (vec![NAME], 0, false));
     assert!(plain.steps.iter().any(|s| s.kernel.name() == "all_gather"));
+    // Multimodal steps splice image rows the kernel never reads.
+    let mut c = tessera_models::mla::Config::glm53_small();
+    (c.stack.ffn, c.stack.steps, c.multimodal) = (256, Steps::Masked, true);
+    let image = rank_plan(&stepper::<RotatedMoe>(&c), &choices(kept::DENSE), 1, 0);
+    assert!(taken(&image).0.is_empty());
 }
 
 /// Host plans, then CUDA runs: the kernel is CUDA text.
