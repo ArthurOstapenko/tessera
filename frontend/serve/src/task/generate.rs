@@ -619,7 +619,6 @@ impl Source<'_> {
             self.weights
                 .load_engine(&mut engine, progress, count)
                 .map_err(|e| e.to_string())?;
-            ready_ranks(o, &mut engine, progress)?;
         }
         let reuse = o.given.contains_key("--reuse-prefix") || kv_on;
         if super::mtp::prefix_marks(o) > 0 && !(reuse && engine.marks_fit()) {
@@ -843,6 +842,10 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress, lazy)?;
     check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
     if o.ranks.follows() {
+        // Rank 0 syncs after warming, once paging ends.
+        if lazy {
+            ready_ranks(o, &mut engine, &o.progress)?;
+        }
         load.ready();
         return follow(&mut source, engine);
     }
