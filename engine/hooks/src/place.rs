@@ -17,6 +17,11 @@ tessera_lower::knob_table! {
     own_shared = 0, knob 0..=1;
 }
 
+/// Minimum element count for sharded `AllGather`.
+pub fn min_gather_elems(knobs: &Knobs) -> usize {
+    ShardKnobs::of(knobs).min_gather_elems()
+}
+
 /// Max elements unsharded in owned graphs (`0` disables).
 pub fn own_unshard_elems(knobs: &Knobs) -> usize {
     ShardKnobs::of(knobs).own_unshard_elems()

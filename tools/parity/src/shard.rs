@@ -10,7 +10,7 @@ use tessera_interp::{Tensor, run, run_parts, run_ranks};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cluster, Device, Link, Pins, Platform, Settings, View, Weight, lower};
 use tessera_run::Loopback;
-use tessera_testkit::{Noise, fill, max_abs_diff, weights};
+use tessera_testkit::{Noise, fill, max_abs_diff, weights, weights_with};
 use tessera_trace::DimName::{Context, Hidden, Rows, Seqs, Vocab};
 use tessera_trace::{DimName, TensorType};
 
@@ -410,4 +410,141 @@ pub fn check_indexer_bf16(sh: &Graph, ow: &Graph) {
         false,
         "f32"
     ));
+}
+
+/// Deterministic draft weights with RoPE tables substituted.
+pub fn draft_weights(g: &Graph, rope: &[Vec<f32>; 2]) -> Vec<Tensor> {
+    let mut ws = weights_with(g, &mut Noise(42), |w| {
+        let name = PathSeg::dotted(&w.path);
+        match name.as_str() {
+            "confidence_head.bias" => (0.0, 0.0),
+            _ if name.ends_with("_norm") || name == "norm" => (1.0, 0.0),
+            _ if name.ends_with(".scale") => (0.1, 0.0),
+            _ => (0.0, 0.25),
+        }
+    });
+    for (w, t) in g.weights.iter().zip(&mut ws) {
+        match PathSeg::dotted(&w.path).as_str() {
+            "plain_cos" => *t = Tensor::f32(t.shape.clone(), rope[0].clone()),
+            "plain_sin" => *t = Tensor::f32(t.shape.clone(), rope[1].clone()),
+            _ => {}
+        }
+    }
+    ws
+}
+
+/// Checks draft token picks, confidences, and logits against `want`.
+pub fn check_draft_out(want: &[Tensor], got: &[Tensor], tol: f32, tag: &str) {
+    assert_eq!(
+        want[0].indices().unwrap(),
+        got[0].indices().unwrap(),
+        "{tag}"
+    );
+    for (idx, label) in [(1, "conf"), (2, "logits")] {
+        let diff = max_abs_diff(want[idx].floats().unwrap(), got[idx].floats().unwrap());
+        assert!(diff < tol, "{tag} {label}={diff}");
+    }
+}
+
+/// Shapes and constants for shifted-shortlist draft parity checks.
+pub struct DraftShiftSpec {
+    pub vocab: usize,
+    pub tap_width: usize,
+    pub noise_token: u32,
+    pub rope: [Vec<f32>; 2],
+}
+
+fn shift_inputs(spec: &DraftShiftSpec, blk: usize, with_ctx: bool) -> Vec<Tensor> {
+    let u = |v: Vec<u32>| Tensor::u32(vec![v.len()], v);
+    let (picks, ctx) = (2usize, if with_ctx { 2 } else { 0 });
+    let mut toks = vec![spec.noise_token; picks * blk];
+    (toks[0], toks[blk]) = (5, 11);
+    let (mut bp, mut bs, mut kp, mut ks) = (vec![], vec![], vec![], vec![]);
+    for s in 0..picks as u32 {
+        kp.extend(0..ctx as u32);
+        ks.extend(vec![s; ctx]);
+        bp.extend(ctx as u32..(ctx + blk) as u32);
+        bs.extend(vec![s; blk]);
+    }
+    kp.extend(&bp);
+    ks.extend(&bs);
+    let mut x = vec![
+        u(toks),
+        u(bp),
+        u(bs),
+        u(vec![(ctx + blk - 1) as u32; picks * blk]),
+    ];
+    if with_ctx {
+        let vals = (0..picks * ctx * spec.tap_width)
+            .map(|i| ((i * 7 + 3) % 19) as f32 * 0.05)
+            .collect();
+        x.push(Tensor::f32(vec![picks * ctx, spec.tap_width], vals));
+    }
+    x.extend([u(kp), u(ks)]);
+    x
+}
+
+/// Checks shifted-shortlist draft parity across zero and nonzero biases.
+pub fn check_draft_shift(
+    spec: &DraftShiftSpec,
+    base: &Graph,
+    shifted: &Graph,
+    sharded: &Graph,
+    parts: &Parts,
+) {
+    let mut ws1 = draft_weights(shifted, &spec.rope);
+    let w0: Vec<_> = base
+        .weights
+        .iter()
+        .map(|w| {
+            let i = shifted
+                .weights
+                .iter()
+                .position(|x| x.path == w.path)
+                .unwrap();
+            ws1[i].clone()
+        })
+        .collect();
+    let bias_ids: Vec<_> = (0..shifted.weights.len())
+        .filter(|&i| {
+            matches!(
+                PathSeg::dotted(&shifted.weights[i].path).as_str(),
+                "markov_head.w2_bias" | "markov_head.w2_bias_rep"
+            )
+        })
+        .collect();
+    let mut changed = false;
+    for k in 0..2 {
+        let bias: Vec<f32> = (0..spec.vocab)
+            .map(|i| {
+                if k == 0 {
+                    0.0
+                } else if i % 2 == 0 {
+                    5.0
+                } else {
+                    -5.0
+                }
+            })
+            .collect();
+        for &i in &bias_ids {
+            ws1[i] = Tensor::f32(ws1[i].shape.clone(), bias.clone());
+        }
+        for (e, blk, ctx) in [(0, 3, true), (1, 3, false), (3, 5, true), (4, 5, false)] {
+            let x = shift_inputs(spec, blk, ctx);
+            let a = run(base, &w0, e, &x).unwrap();
+            let b = run(shifted, &ws1, e, &x).unwrap();
+            if k == 0 {
+                check_draft_out(&a, &b, 1e-5, "base");
+            }
+            let tp = run_parts(sharded, &ws1, e, &x, parts).unwrap();
+            check_draft_out(&b, &tp, 1e-4, "tp2");
+            if k == 1 && a[0].indices().unwrap() == b[0].indices().unwrap() {
+                let d = max_abs_diff(a[2].floats().unwrap(), b[2].floats().unwrap());
+                assert!(d < 1e-4, "logits diff={d}");
+            } else if k == 1 {
+                changed = true;
+            }
+        }
+    }
+    assert!(changed, "nonzero shift bias must alter screening");
 }

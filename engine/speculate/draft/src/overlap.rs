@@ -1,6 +1,6 @@
 //! Side-stream context KV overlap for solo DFlash speculative decoding.
 
-use crate::launch::{agree_draft_prep, agree_runner_prep, pack_tap_jobs_at};
+use crate::launch::{PackedTap, agree_draft_prep, agree_runner_prep, pack_tap_jobs_at};
 use crate::speculate::{D2dCopy, DraftCore, Drafter, TapJob, VARY};
 use tessera_engine_hooks::gumbel::GumbelKey;
 use tessera_engine_hooks::{Error, Hooks, TapsIn, context_bucket};
@@ -96,7 +96,8 @@ impl Drafter {
 
     /// Maximum verify rows accepted by overlapped Entry-2 `ctx_pre`.
     pub fn overlap_rows(&self) -> usize {
-        self.block.max(self.draft_k + 1)
+        self.max_block()
+            .max(self.wide_k.unwrap_or(self.draft_k) + 1)
     }
 
     #[cfg(test)]
@@ -225,7 +226,7 @@ impl Drafter {
             if slot as usize >= self.core.slots || start + self.block > self.core.context {
                 return Err(Error::RowPlace);
             }
-            let max_rows = self.core.context.max(self.core.slots * self.block);
+            let max_rows = self.core.context.max(self.core.slots * self.max_block());
             if n_new > max_rows {
                 return Err(Error::RowPlace);
             }
@@ -285,10 +286,11 @@ impl Drafter {
             return;
         }
         let slots = self.core.slots;
-        let max_rows = self.core.context.max(slots * self.block);
+        let max_rows = self.core.context.max(slots * self.max_block());
         let pre_cap = Self::tap_bucket(self.block, slots * cap, max_rows);
-        let end = cap.saturating_add(self.block).min(self.core.context);
+        let end = cap.saturating_add(self.max_block()).min(self.core.context);
         let contexts = crate::warm::warm_contexts(end, self.core.context, true);
+        let wide_wants = self.wide_cached.then(|| self.warm_wants_entry(4, false));
         for &ctx in &contexts {
             let mut r = cap;
             loop {
@@ -308,6 +310,17 @@ impl Drafter {
                     ];
                     items.push((1, wants, q_sizes));
                 }
+                if let Some(ref wlist) = wide_wants {
+                    for &wants in wlist {
+                        let q_sizes = vec![
+                            (Seqs, slots as u64),
+                            (Context, ctx),
+                            (Segments, picks as u64),
+                            (Picks, picks as u64),
+                        ];
+                        items.push((4, wants, q_sizes));
+                    }
+                }
             }
         }
     }
@@ -326,7 +339,7 @@ impl Drafter {
             total_rows += n_rows;
             max_end = max_end.max(d_start + n_rows);
         }
-        let max_rows = self.core.context.max(self.core.slots * self.block);
+        let max_rows = self.core.context.max(self.core.slots * self.max_block());
         if total_rows > max_rows {
             return Ok(false);
         }
@@ -458,7 +471,7 @@ impl Drafter {
         gumbel: Option<GumbelKey>,
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
-        self.run_cached_batch_coupled(&[(slot, anchor, d_start)], &[gumbel], wants)
+        self.run_cached_batch_wide(&[(slot, anchor, d_start)], &[gumbel], wants, false)
     }
 
     /// Runs Entry 1 for batched slots with optional device Gumbel.
@@ -468,27 +481,42 @@ impl Drafter {
         gumbels: &[Option<GumbelKey>],
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
+        self.run_cached_batch_wide(jobs, gumbels, wants, false)
+    }
+
+    /// Runs cached KV batch on narrow or wide entry.
+    pub fn run_cached_batch_wide(
+        &mut self,
+        jobs: &[(u32, u32, usize)],
+        gumbels: &[Option<GumbelKey>],
+        wants: Wants,
+        wide: bool,
+    ) -> Result<Vec<Slot>, Error> {
+        let (entry, blk, dk) = match (wide, self.wide_cached, self.wide_block, self.wide_k) {
+            (true, true, Some(wb), Some(wk)) => (4, wb, wk),
+            _ => (1, self.block, self.draft_k),
+        };
         let prep = (|| -> Result<_, Error> {
             if jobs.is_empty() || jobs.len() > self.core.slots {
                 return Err(Error::Rows);
             }
             let mut max_end = 0usize;
             for &(slot, _, d_start) in jobs {
-                if slot as usize >= self.core.slots || d_start + self.block > self.core.context {
+                if slot as usize >= self.core.slots || d_start + blk > self.core.context {
                     return Err(Error::RowPlace);
                 }
-                max_end = max_end.max(d_start + self.block);
+                max_end = max_end.max(d_start + blk);
             }
-            let total_blk = jobs.len() * self.block;
+            let total_blk = jobs.len() * blk;
             let (mut block_tokens, mut block_pos) =
                 (Vec::with_capacity(total_blk), Vec::with_capacity(total_blk));
             let (mut block_slots, mut attend_pos) =
                 (Vec::with_capacity(total_blk), Vec::with_capacity(total_blk));
             for &(slot, anchor, d_start) in jobs {
                 block_tokens.push(anchor);
-                block_tokens.extend(std::iter::repeat_n(self.mask_token, self.block - 1));
-                let end_p = (d_start + self.block - 1) as u32;
-                for p in d_start..d_start + self.block {
+                block_tokens.extend(std::iter::repeat_n(self.mask_token, blk - 1));
+                let end_p = (d_start + blk - 1) as u32;
+                for p in d_start..d_start + blk {
                     let pu = p as u32;
                     block_pos.push(pu);
                     block_slots.push(slot);
@@ -499,7 +527,7 @@ impl Drafter {
                 (block_tokens, block_pos, block_slots, attend_pos),
                 jobs.iter().map(|&(_, anchor, _)| anchor),
                 None,
-                (1, wants),
+                (entry, wants),
                 gumbels,
             )?;
             let picks = jobs.len() as u64;
@@ -514,10 +542,103 @@ impl Drafter {
         let (feeds, sizes) = agree_runner_prep(&mut *self.core.runner, prep)?;
         let slots = self
             .core
-            .exec_entry_with(None, 1, &feeds, &[], &sizes, wants, true)?;
-        self.last_entry = 1;
+            .exec_entry_with(None, entry, &feeds, &[], &sizes, wants, true)?;
+        self.last_entry = entry;
         self.last_wants = wants;
+        self.last_k = dk;
+        if entry == 4 {
+            self.wide_launches += 1;
+        }
         Ok(slots)
+    }
+
+    pub(crate) fn pack_taps_batch_wide(
+        &mut self,
+        jobs: &[TapJob<'_>],
+        wants: Wants,
+        wide: bool,
+    ) -> Result<PackedTap, Error> {
+        let (entry, blk, dk) = match (wide, self.wide_block, self.wide_k) {
+            (true, Some(wb), Some(wk)) => (3, wb, wk),
+            _ => (0, self.block, self.draft_k),
+        };
+        if jobs.is_empty() || jobs.len() > self.core.slots {
+            return Err(Error::Rows);
+        }
+        let (mut total_new, mut max_end, mut max_start) = (0usize, 0usize, 0usize);
+        for job in jobs {
+            let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
+            if n_new == 0 {
+                return Err(Error::Rows);
+            }
+            if job.slot as usize >= self.core.slots || job.start + blk > self.core.context {
+                return Err(Error::RowPlace);
+            }
+            (total_new, max_start, max_end) = (
+                total_new + n_new,
+                max_start.max(job.start),
+                max_end.max(job.start + blk),
+            );
+        }
+        let max_rows = self.core.context.max(self.core.slots * self.max_block());
+        if total_new > max_rows {
+            return Err(Error::RowPlace);
+        }
+        let filled = Self::tap_bucket(blk, total_new, max_rows);
+        let (total_blk, kv_len) = (jobs.len() * blk, filled + jobs.len() * blk);
+        let (mut kv_pos, mut kv_slots) = (Vec::with_capacity(kv_len), Vec::with_capacity(kv_len));
+        for job in jobs {
+            kv_pos.extend((job.ctx_pos..job.start).map(|p| p as u32));
+            kv_slots.extend(std::iter::repeat_n(job.slot, job.start - job.ctx_pos));
+        }
+        let last = jobs.last().expect("non-empty jobs");
+        kv_pos.resize(filled, (last.start - 1) as u32);
+        kv_slots.resize(filled, last.slot);
+        let (mut block_tokens, mut block_pos) =
+            (Vec::with_capacity(total_blk), Vec::with_capacity(total_blk));
+        let (mut block_slots, mut attend_pos) =
+            (Vec::with_capacity(total_blk), Vec::with_capacity(total_blk));
+        for job in jobs {
+            block_tokens.push(job.anchor);
+            block_tokens.extend(std::iter::repeat_n(self.mask_token, blk - 1));
+            let end_p = (job.start + blk - 1) as u32;
+            for p in job.start..job.start + blk {
+                let pu = p as u32;
+                block_pos.push(pu);
+                block_slots.push(job.slot);
+                kv_pos.push(pu);
+                kv_slots.push(job.slot);
+                attend_pos.push(if self.causal { pu } else { end_p });
+            }
+        }
+        let (tap_tensor, d2d) = crate::launch::pack_tap_jobs(jobs, filled, self.tap_width())?;
+        let keys: Vec<Option<GumbelKey>> = jobs.iter().map(|j| j.gumbel).collect();
+        let feeds = self.build_block_feeds(
+            (block_tokens, block_pos, block_slots, attend_pos),
+            jobs.iter().map(|j| j.anchor),
+            Some((tap_tensor, kv_pos, kv_slots)),
+            (entry, wants),
+            &keys,
+        )?;
+        let sizes = [
+            (Seqs, self.core.slots as u64),
+            (Rows, filled as u64),
+            (Context, context_bucket(max_end, self.core.context)),
+            (Segments, jobs.len() as u64),
+            (Picks, jobs.len() as u64),
+        ];
+        let pairs = jobs.iter().map(|j| (j.slot, j.anchor)).collect();
+        Ok(PackedTap {
+            entry,
+            draft_k: dk,
+            feeds,
+            d2d,
+            sizes,
+            wants,
+            pairs,
+            total_new: total_new as u64,
+            max_start,
+        })
     }
 
     pub(crate) fn build_block_feeds(
@@ -597,7 +718,17 @@ impl Drafter {
         jobs: &[TapJob<'_>],
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
-        let packed = self.pack_taps_batch(jobs, wants);
+        self.run_taps_batch_wide(jobs, wants, false)
+    }
+
+    /// Runs batched tap jobs on narrow or wide entry.
+    pub fn run_taps_batch_wide(
+        &mut self,
+        jobs: &[TapJob<'_>],
+        wants: Wants,
+        wide: bool,
+    ) -> Result<Vec<Slot>, Error> {
+        let packed = self.pack_taps_batch_wide(jobs, wants, wide);
         let packed = agree_runner_prep(&mut *self.core.runner, packed)?;
         self.exec_taps_batch(packed, None)
     }

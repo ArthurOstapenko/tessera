@@ -8,7 +8,8 @@ use std::rc::Rc;
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps, decode_lattice, decode_logits_mapped};
 use tessera_engine_hooks::{
-    Error, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine, stored_device,
+    Error, Lanes, Place, PleStore, TapsIn, context_bucket, min_gather_elems, open_rank,
+    resolve_engine, stored_device,
 };
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
@@ -19,7 +20,9 @@ use tessera_run::{Run, SharedTransport, Sum, TapStageOp, open};
 use tessera_speculate_core::dflash_beam::{
     BeamCfg, BeamState, attach_beam_outputs, has_cached_entry,
 };
-use tessera_speculate_core::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
+use tessera_speculate_core::dflash_ttt::{
+    TttCfg, TttState, attach_outputs, draft_outputs, wide_outputs,
+};
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
 use tessera_speculate_core::ple::{PleState, agree_ple_mode};
 
@@ -262,6 +265,11 @@ pub struct Drafter {
     pub(crate) core: DraftCore,
     pub(crate) block: usize,
     pub(crate) draft_k: usize,
+    pub(crate) wide_block: Option<usize>,
+    pub(crate) wide_k: Option<usize>,
+    pub(crate) wide_cached: bool,
+    pub(crate) wide_launches: u64,
+    pub(crate) last_k: usize,
     tap_width: usize,
     pub(crate) mask_token: u32,
     pub(crate) causal: bool,
@@ -417,6 +425,11 @@ impl Drafter {
         if draft_k == 0 {
             return Err(Error::Rows);
         }
+        let wide = wide_outputs(&graph, block, draft_k);
+        let (wide_block, wide_k, wide_cached) = match wide {
+            Some((wb, wk, wc)) if wb <= context => (Some(wb), Some(wk), wc),
+            _ => (None, None, false),
+        };
         let has_cached = has_cached_entry(&graph);
         let ttt_cfg = TttCfg::from_knob(|k, n| recipe.shape.get(k, n));
         let ttt_out = attach_outputs(&mut graph, ttt_cfg, place.map(|p| &p.parts));
@@ -427,10 +440,12 @@ impl Drafter {
             && attach_shortlist_gumbel(&mut graph, draft_k);
         let graph = match place {
             Some(place) => {
-                let sharded = tessera_models::dflash_shard::shard(
+                let sharded = tessera_models::dflash_shard::shard_with(
                     &graph,
                     &place.parts,
                     &recipe.pins.shares(&graph),
+                    place.moe,
+                    min_gather_elems(&recipe.shape),
                 )?;
                 place.log_whole(&graph, "drafter ", &sharded.whole);
                 place.resolve(sharded.graph, &recipe.sums)
@@ -516,6 +531,11 @@ impl Drafter {
             core,
             block,
             draft_k,
+            wide_block,
+            wide_k,
+            wide_cached,
+            wide_launches: 0,
+            last_k: draft_k,
             tap_width,
             mask_token,
             causal: false,
@@ -604,9 +624,10 @@ impl Drafter {
         self.draft_k
     }
 
-    /// Maximum draft tokens per step including beam chain.
+    /// Maximum draft tokens per step including wide or beam.
     pub fn max_draft_k(&self, batched: bool) -> usize {
-        self.draft_k + usize::from(!batched && self.has_conf && self.beam.chain_enabled())
+        let base = self.wide_k.unwrap_or(self.draft_k);
+        base + usize::from(!batched && self.has_conf && self.beam.chain_enabled())
     }
 
     pub fn tap_width(&self) -> usize {
@@ -688,7 +709,7 @@ impl Drafter {
 
     /// Peak bytes this drafter needs across solo and batched launches.
     pub fn peak_bytes(&self, max_prefill: Option<usize>) -> u64 {
-        let (w, b) = (self.draft_wants(), self.block);
+        let (w, b) = (self.draft_wants(), self.max_block());
         self.core.peak_bytes(w, b, max_prefill)
     }
 
@@ -726,7 +747,7 @@ impl Drafter {
         let Some(k) = self.selector_k else {
             return Ok(None);
         };
-        let n = self.draft_k;
+        let n = self.last_k;
         let c_slot = self
             .slot_by_role(outputs, Role::Candidates)
             .ok_or(Error::Rows)?;
@@ -749,7 +770,7 @@ impl Drafter {
         outputs: &[Slot],
         keys: &[Option<GumbelKey>],
     ) -> Result<Vec<DraftOut>, Error> {
-        let (n, count) = (self.draft_k, keys.len());
+        let (n, count) = (self.last_k, keys.len());
         if !keys.iter().any(Option::is_some)
             && let Some(res) = ttt_read_batch(
                 &mut self.ttt,
@@ -873,81 +894,7 @@ impl Drafter {
         jobs: &[TapJob<'_>],
         wants: Wants,
     ) -> Result<PackedTap, Error> {
-        if jobs.is_empty() || jobs.len() > self.core.slots {
-            return Err(Error::Rows);
-        }
-        let (mut total_new, mut max_end, mut max_start) = (0usize, 0usize, 0usize);
-        for job in jobs {
-            let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
-            if n_new == 0 {
-                return Err(Error::Rows);
-            }
-            if job.slot as usize >= self.core.slots || job.start + self.block > self.core.context {
-                return Err(Error::RowPlace);
-            }
-            (total_new, max_start, max_end) = (
-                total_new + n_new,
-                max_start.max(job.start),
-                max_end.max(job.start + self.block),
-            );
-        }
-        let max_rows = self.core.context.max(self.core.slots * self.block);
-        if total_new > max_rows {
-            return Err(Error::RowPlace);
-        }
-        let filled = Self::tap_bucket(self.block, total_new, max_rows);
-        let (total_blk, kv_len) = (jobs.len() * self.block, filled + jobs.len() * self.block);
-        let (mut kv_pos, mut kv_slots) = (Vec::with_capacity(kv_len), Vec::with_capacity(kv_len));
-        for job in jobs {
-            kv_pos.extend((job.ctx_pos..job.start).map(|p| p as u32));
-            kv_slots.extend(std::iter::repeat_n(job.slot, job.start - job.ctx_pos));
-        }
-        let last = jobs.last().expect("non-empty jobs");
-        kv_pos.resize(filled, (last.start - 1) as u32);
-        kv_slots.resize(filled, last.slot);
-        let (mut block_tokens, mut block_pos) =
-            (Vec::with_capacity(total_blk), Vec::with_capacity(total_blk));
-        let (mut block_slots, mut attend_pos) =
-            (Vec::with_capacity(total_blk), Vec::with_capacity(total_blk));
-        for job in jobs {
-            block_tokens.push(job.anchor);
-            block_tokens.extend(std::iter::repeat_n(self.mask_token, self.block - 1));
-            let end_p = (job.start + self.block - 1) as u32;
-            for p in job.start..job.start + self.block {
-                let pu = p as u32;
-                block_pos.push(pu);
-                block_slots.push(job.slot);
-                kv_pos.push(pu);
-                kv_slots.push(job.slot);
-                attend_pos.push(if self.causal { pu } else { end_p });
-            }
-        }
-        let (tap_tensor, d2d) = crate::launch::pack_tap_jobs(jobs, filled, self.tap_width)?;
-        let keys: Vec<Option<GumbelKey>> = jobs.iter().map(|j| j.gumbel).collect();
-        let feeds = self.build_block_feeds(
-            (block_tokens, block_pos, block_slots, attend_pos),
-            jobs.iter().map(|j| j.anchor),
-            Some((tap_tensor, kv_pos, kv_slots)),
-            (0, wants),
-            &keys,
-        )?;
-        let sizes = [
-            (Seqs, self.core.slots as u64),
-            (Rows, filled as u64),
-            (Context, context_bucket(max_end, self.core.context)),
-            (Segments, jobs.len() as u64),
-            (Picks, jobs.len() as u64),
-        ];
-        let pairs = jobs.iter().map(|j| (j.slot, j.anchor)).collect();
-        Ok(PackedTap {
-            feeds,
-            d2d,
-            sizes,
-            wants,
-            pairs,
-            total_new: total_new as u64,
-            max_start,
-        })
+        self.pack_taps_batch_wide(jobs, wants, false)
     }
 
     pub(crate) fn exec_taps_batch(
@@ -957,16 +904,20 @@ impl Drafter {
     ) -> Result<Vec<Slot>, Error> {
         let slots = self.core.exec_entry_with(
             sync,
-            0,
+            packed.entry,
             &packed.feeds,
             &packed.d2d,
             &packed.sizes,
             packed.wants,
             true,
         )?;
-        self.last_entry = 0;
+        self.last_entry = packed.entry;
         self.last_wants = packed.wants;
-        if self.ttt.active() {
+        self.last_k = packed.draft_k;
+        if packed.entry == 3 {
+            self.wide_launches += 1;
+        }
+        if self.ttt.active() && packed.entry == 0 {
             ttt_note_launch(&mut self.ttt, &self.core.graph, packed.wants, &packed.pairs);
         }
         self.tap_rows += packed.total_new;

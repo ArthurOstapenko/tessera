@@ -190,51 +190,6 @@ impl SuffixCfg {
     }
 }
 
-/// Solo MTP draft-length and suffix policy for rank broadcast.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MtpPolicy {
-    pub spec: SpecLen,
-    pub suffix: SuffixCfg,
-    pub draft_off: bool,
-    /// Verify redraws from residual weights, not plain draws.
-    pub residual: bool,
-}
-
-impl MtpPolicy {
-    /// Returns a fresh per-request policy clone.
-    pub fn fresh(&self) -> Self {
-        Self {
-            spec: self.spec.fresh(),
-            suffix: self.suffix,
-            draft_off: self.draft_off,
-            residual: self.residual,
-        }
-    }
-
-    /// Encodes `spec`, `suffix`, and optional flags for follower ranks.
-    pub fn encode(&self, w: &mut Writer) {
-        self.spec.encode(w);
-        self.suffix.encode(w);
-        let flags = u32::from(self.draft_off) | (u32::from(self.residual) << 1);
-        if flags != 0 {
-            w.u32(flags);
-        }
-    }
-
-    /// Decodes `spec`, optional `suffix`, and flags from rank 0.
-    pub fn decode(r: &mut Reader) -> Option<Self> {
-        let spec = SpecLen::decode(r)?;
-        let suffix = SuffixCfg::decode(r).unwrap_or(SuffixCfg::OFF);
-        let flags = r.u32().unwrap_or(0);
-        Some(Self {
-            spec,
-            suffix,
-            draft_off: flags & 1 != 0,
-            residual: flags & 2 != 0,
-        })
-    }
-}
-
 impl Default for SuffixCfg {
     fn default() -> Self {
         Self {
@@ -907,5 +862,67 @@ impl DFlashSuffix {
             block_taps,
             stats,
         )
+    }
+}
+
+/// Default confidence percent threshold for wide draft block selection.
+pub const DEFAULT_WIDE_CONF: usize = 50;
+
+/// Solo MTP draft-length and suffix policy for rank broadcast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MtpPolicy {
+    pub spec: SpecLen,
+    pub suffix: SuffixCfg,
+    pub draft_off: bool,
+    pub residual: bool,
+    pub wide_conf: usize,
+}
+
+impl MtpPolicy {
+    /// Returns a fresh per-request policy clone.
+    pub fn fresh(&self) -> Self {
+        Self {
+            spec: self.spec.fresh(),
+            ..self.clone()
+        }
+    }
+
+    /// Encodes `spec`, `suffix`, and optional flags for follower ranks.
+    pub fn encode(&self, w: &mut Writer) {
+        self.spec.encode(w);
+        self.suffix.encode(w);
+        let wc = self.wide_conf.min(100);
+        let wide = if wc != DEFAULT_WIDE_CONF {
+            4u32 | ((wc as u32) << 8)
+        } else {
+            0
+        };
+        let flags = u32::from(self.draft_off) | (u32::from(self.residual) << 1) | wide;
+        if flags != 0 {
+            w.u32(flags);
+        }
+    }
+
+    /// Decodes `spec`, optional `suffix`, and flags from rank 0.
+    pub fn decode(r: &mut Reader) -> Option<Self> {
+        let spec = SpecLen::decode(r)?;
+        let suffix = SuffixCfg::decode(r).unwrap_or(SuffixCfg::OFF);
+        let flags = r.u32().unwrap_or(0);
+        let wide_conf = if flags & 4 != 0 {
+            let v = ((flags >> 8) & 0xff) as usize;
+            if v > 100 {
+                return None;
+            }
+            v
+        } else {
+            DEFAULT_WIDE_CONF
+        };
+        Some(Self {
+            spec,
+            suffix,
+            draft_off: flags & 1 != 0,
+            residual: flags & 2 != 0,
+            wide_conf,
+        })
     }
 }

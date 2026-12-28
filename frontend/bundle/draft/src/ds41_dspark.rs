@@ -21,6 +21,8 @@ type Read<T> = std::result::Result<T, tessera_checkpoint::Error>;
 
 const PLAIN_COS: &str = "__ds41_dspark.plain_cos";
 const PLAIN_SIN: &str = "__ds41_dspark.plain_sin";
+const PLAIN_W2_BIAS: &str = "__ds41_dspark.w2_bias";
+const PLAIN_W2_BIAS_REP: &str = "__ds41_dspark.w2_bias_rep";
 
 fn model_type(v: &Value) -> Option<&str> {
     v.get("model_type").and_then(Value::as_str)
@@ -95,15 +97,25 @@ pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
         .get("dspark_num_experts_per_tok")
         .and_then(Value::as_u64)
         .unwrap_or(req_u64(h, "num_experts_per_tok")?);
+    let top_or = |key: &str| root.get(key).or_else(|| h.get(key)).and_then(Value::as_u64);
+    let wide_block_size = top_or("dspark_wide_block_size").filter(|&w| w > block_size);
+    let markov_shortlist = top_or("dspark_markov_shortlist").unwrap_or(DEFAULT_SHORTLIST);
+    let markov_shift = root
+        .get("dspark_markov_shift")
+        .or_else(|| h.get("dspark_markov_shift"))
+        .and_then(Value::as_bool)
+        .unwrap_or(markov_shortlist > 0);
     let sz = [vocab, hidden, n_mtp, heads, head_dim, ffn];
     Ok(Config {
         stack: Stack::sized(sz, seqs, context),
         target_hidden: hidden,
         target_layers,
         block_size,
+        wide_block_size,
         noise_token,
         markov_rank,
-        markov_shortlist: opt_u64(h, "dspark_markov_shortlist", DEFAULT_SHORTLIST),
+        markov_shortlist,
+        markov_shift,
         shared_ffn: opt_u64(h, "n_shared_experts", 1) * ffn,
         experts,
         top_k,
@@ -183,6 +195,10 @@ pub fn rules(c: &Config, rotated: bool, host_embed: bool) -> Vec<Rule> {
             format!("{last}.confidence_head.proj.bias"),
         ),
     ]);
+    if c.markov_shift && c.active_shortlist().is_some() {
+        out.push(("markov_head.w2_bias".into(), PLAIN_W2_BIAS.into()));
+        out.push(("markov_head.w2_bias_rep".into(), PLAIN_W2_BIAS_REP.into()));
+    }
     for l in 0..c.stack.layers as usize {
         let dst = format!("layers.{l}");
         let src = format!("mtp.{l}");
@@ -244,6 +260,40 @@ fn to_le_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+/// Computes `W2 @ mean(W1)` per-token Markov screening bias.
+fn markov_w2_mean(draft: &dyn Offer, cfg: &Config) -> Result<Vec<f32>> {
+    let (v, r) = (cfg.stack.vocab as usize, cfg.markov_rank as usize);
+    let last = cfg.stack.layers - 1;
+    let w1_key = format!("mtp.{last}.markov_head.embed.weight");
+    let w2_key = format!("mtp.{last}.markov_head.head.weight");
+    let w1 = draft
+        .floats(&w1_key)
+        .map_err(|e| format!("ds41 dspark markov head {w1_key}: {e}"))?;
+    let w2 = draft
+        .floats(&w2_key)
+        .map_err(|e| format!("ds41 dspark markov head {w2_key}: {e}"))?;
+    if v == 0 || r == 0 || w1.len() != v * r || w2.len() != v * r {
+        return Err(format!(
+            "ds41 dspark markov head shape mismatch: vocab={v} rank={r} w1={} w2={}",
+            w1.len(),
+            w2.len()
+        )
+        .into());
+    }
+    let mut m1 = vec![0.0f64; r];
+    for row in w1.chunks_exact(r) {
+        for (acc, &x) in m1.iter_mut().zip(row) {
+            *acc += f64::from(x);
+        }
+    }
+    let inv_v = 1.0 / (v as f64);
+    let m1f: Vec<f32> = m1.into_iter().map(|s| (s * inv_v) as f32).collect();
+    Ok(w2
+        .chunks_exact(r)
+        .map(|row| row.iter().zip(&m1f).map(|(&a, &b)| a * b).sum::<f32>())
+        .collect())
+}
+
 /// Virtual offer for plain RoPE and zero confidence bias.
 pub(crate) struct DsparkOffer {
     draft: Box<dyn Offer>,
@@ -253,7 +303,11 @@ pub(crate) struct DsparkOffer {
 }
 
 impl DsparkOffer {
-    pub fn new(draft: Box<dyn Offer>, target: Option<Box<dyn Offer>>, cfg: &Config) -> Self {
+    pub fn new(
+        draft: Box<dyn Offer>,
+        target: Option<Box<dyn Offer>>,
+        cfg: &Config,
+    ) -> Result<Self> {
         let [pc, ps] = cfg.plain_rope();
         let rshape = vec![cfg.stack.max_context as usize, (cfg.rope / 2) as usize];
         let mut synth = HashMap::from([
@@ -265,6 +319,12 @@ impl DsparkOffer {
         if !draft_slices.iter().any(|s| s.name == bias_key) {
             synth.insert(bias_key, (vec![1], vec![0.0f32]));
         }
+        if cfg.markov_shift && cfg.active_shortlist().is_some() {
+            let mu = markov_w2_mean(draft.as_ref(), cfg)?;
+            let v = cfg.stack.vocab as usize;
+            synth.insert(PLAIN_W2_BIAS.into(), (vec![v], mu.clone()));
+            synth.insert(PLAIN_W2_BIAS_REP.into(), (vec![v, 1], mu));
+        }
         let mut from_target = HashMap::new();
         if let Some(tgt) = &target {
             for want in ["embed.weight", "head.weight"] {
@@ -275,12 +335,12 @@ impl DsparkOffer {
                 }
             }
         }
-        Self {
+        Ok(Self {
             draft,
             target,
             from_target,
             synth,
-        }
+        })
     }
 
     fn backend(&self, name: &str) -> &dyn Offer {
@@ -328,13 +388,20 @@ impl Offer for DsparkOffer {
         self.backend(name).floats(name)
     }
 
-    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<f32>> {
-        if self.synth.contains_key(name) {
-            return Err(tessera_checkpoint::Error::DType(format!(
-                "{name}: row read unsupported"
-            )));
+    fn float_rows(&self, name: &str, (first, count): (usize, usize)) -> Read<Vec<f32>> {
+        if let Some((sh, v)) = self.synth.get(name) {
+            let cols = sh.get(1).copied().unwrap_or(1);
+            let lo = first.saturating_mul(cols);
+            let hi = first.saturating_add(count).saturating_mul(cols);
+            return if hi <= v.len() {
+                Ok(v[lo..hi].to_vec())
+            } else {
+                Err(tessera_checkpoint::Error::DType(format!(
+                    "{name}: row range out of bounds"
+                )))
+            };
         }
-        self.backend(name).float_rows(name, rows)
+        self.backend(name).float_rows(name, (first, count))
     }
 
     fn packed(&self, name: &str) -> Read<Vec<u8>> {
@@ -362,7 +429,7 @@ impl Offer for DsparkOffer {
 
     fn packed_share(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
         if self.is_virt(name) {
-            self.packed(name)
+            self.packed_rows(name, rows)
         } else {
             self.backend(name).packed_share(name, rows)
         }
@@ -370,7 +437,11 @@ impl Offer for DsparkOffer {
 
     fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Read<Vec<u8>> {
         if self.is_virt(name) {
-            self.packed(name)
+            if axis == 0 {
+                self.packed_rows(name, range)
+            } else {
+                self.packed(name)
+            }
         } else {
             self.backend(name).packed_axis(name, axis, range)
         }
@@ -475,7 +546,7 @@ pub fn load(
     let target_raw = (draft_dir != target_dir)
         .then(|| offer_for(target_dir, manifest, overrides))
         .transpose()?;
-    let dspark_offer = DsparkOffer::new(draft_raw, target_raw, &dcfg);
+    let dspark_offer = DsparkOffer::new(draft_raw, target_raw, &dcfg)?;
     let slices = dspark_offer.slices();
     let rotated = mtp_rotated(&slices);
     let ple = direct_embed_ple(
@@ -494,11 +565,12 @@ pub fn load(
         (true, true) => stepper_host_embed::<RotatedMoe>(&dcfg),
     };
     let head_repack = [Repack::int4_g32(), Repack::mxfp8()];
-    let pins = repack::pins(
+    let pins = crate::head_pins(
         &graph,
         &dspark_offer,
         dcfg.stack.layers,
         &[&all_rules],
+        overrides.draft_head(),
         |p, d| match p {
             [PathSeg::Field(f)] if f == "head" => Repack::first_fit(&head_repack, d),
             [.., PathSeg::Field(f)] if f == "markov_w2" => Repack::first_fit(&head_repack[..1], d),

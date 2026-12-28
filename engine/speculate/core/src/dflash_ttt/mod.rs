@@ -99,6 +99,52 @@ pub fn draft_outputs(graph: &Graph, block: usize) -> (usize, Option<usize>, bool
     (n, None, has_conf)
 }
 
+/// Resolves `(wide_block, wide_k, wide_cached)` from optional Entries 3 and 4.
+pub fn wide_outputs(graph: &Graph, block: usize, draft_k: usize) -> Option<(usize, usize, bool)> {
+    let e0 = graph.entries.first()?;
+    let e3 = graph.entries.get(3)?;
+    if e3.inputs.len() != e0.inputs.len()
+        || !e3.inputs.iter().any(|p| p.role == Role::Taps)
+        || e3.outputs.iter().any(|o| o.role == Role::Candidates)
+    {
+        return None;
+    }
+    let val = |d: &DimExpr| {
+        d.value(&graph.dims, &|n| (n == DimName::Picks).then_some(1))
+            .map(|v| v as usize)
+    };
+    let wb = e3
+        .inputs
+        .first()
+        .filter(|p| p.role == Role::Tokens)
+        .and_then(|p| val(p.ty.shape.0.first()?))?;
+    let wk = e3
+        .outputs
+        .iter()
+        .find(|o| o.role == Role::Tokens)
+        .and_then(|o| val(graph.nodes[o.node.0 as usize].ty.shape.0.first()?))?;
+    if wb <= block || wk <= draft_k || wk > wb {
+        return None;
+    }
+    let wide_cached = graph.entries.get(4).is_some_and(|e4| {
+        e4.inputs.len() >= 6
+            && !e4.inputs.iter().any(|p| p.role == Role::Taps)
+            && e4
+                .inputs
+                .first()
+                .filter(|p| p.role == Role::Tokens)
+                .and_then(|p| val(p.ty.shape.0.first()?))
+                == Some(wb)
+            && e4
+                .outputs
+                .iter()
+                .find(|o| o.role == Role::Tokens)
+                .and_then(|o| val(graph.nodes[o.node.0 as usize].ty.shape.0.first()?))
+                == Some(wk)
+    });
+    Some((wb, wk, wide_cached))
+}
+
 /// Attached graph output indices for top-K TTT candidate extraction.
 #[derive(Clone, Copy, Debug)]
 pub struct TttOutputs {

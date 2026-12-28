@@ -15,7 +15,9 @@ use tessera_speculate_draft::{
     BatchDrafts, Drafter, MtpDrafter, MtpJob, draft_batch_headless, draft_mtp_batch, flush_mtp,
     run_first_batch, split_tail_prefill, warm_batch_ple,
 };
-pub(crate) use tessera_speculate_draft::{ChunkTaps, initial_dflash_base, run_dflash_chunks};
+pub(crate) use tessera_speculate_draft::{
+    ChunkTaps, initial_dflash_base, run_dflash_chunks, run_dflash_chunks_wide,
+};
 
 mod dflash;
 mod live;

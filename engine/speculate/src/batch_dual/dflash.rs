@@ -5,14 +5,14 @@ use super::round::{
 };
 use super::{
     DualCfg, admit_kept_queue, alloc_batch_drafts, apply_round_timing, dual_shrink_pool,
-    dual_with_growth, finish_admit_grow, fixed_batch_stats, initial_dflash_base, pack_round_timing,
-    run_dflash_chunks, run_prefill_taps, sync_round_spec, taps_slice,
+    dual_with_growth, finish_admit_grow, initial_dflash_base, pack_round_timing,
+    run_dflash_chunks_wide, run_prefill_taps, sync_round_spec, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{
     BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, SpecStats, StepTiming,
 };
-use crate::suffix::SuffixState;
+use crate::suffix::{DEFAULT_WIDE_CONF, SuffixState};
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
@@ -67,10 +67,22 @@ pub struct DFlash<'a> {
     overlap: bool,
     overlapped: bool,
     chain_cfg: [usize; 3],
+    pub(crate) wide_conf: usize,
     snaps: SlotSnaps,
     pub(crate) slot_floor: Vec<usize>,
     pub(crate) live_df: Vec<tessera_engine_hooks::LiveDf>,
     tree: Option<TreeConfig>,
+}
+impl DFlash<'_> {
+    fn tune(&mut self, k: impl Fn(&str) -> Option<usize>) {
+        self.overlap = k("dflash_overlap").unwrap_or(1) != 0;
+        self.chain_cfg = [
+            k("draft_chain").unwrap_or(1).clamp(1, 3),
+            k("chain_conf").unwrap_or(50).min(100),
+            usize::from(k("chain_refill").unwrap_or(0) != 0),
+        ];
+        self.wide_conf = k("wide_conf").unwrap_or(DEFAULT_WIDE_CONF).min(100);
+    }
 }
 /// Multi-slot continuous-batching DFlash decoder.
 pub type BatchDFlash<'a> = Round<'a, DFlash<'a>>;
@@ -79,12 +91,7 @@ impl<'a> Round<'a, DFlash<'a>> {
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
         self.cfg.tune_spec_len(&knob);
-        self.draft.overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
-        self.draft.chain_cfg = [
-            knob("spec", "draft_chain").unwrap_or(1).clamp(1, 3),
-            knob("spec", "chain_conf").unwrap_or(50).min(100),
-            usize::from(knob("spec", "chain_refill").unwrap_or(0) != 0),
-        ];
+        self.draft.tune(|n| knob("spec", n));
         self.draft.timing = *self.cfg.spec_len.timing();
         self.draft.tree = TreeConfig::from_knobs(&knob);
         self
@@ -92,13 +99,7 @@ impl<'a> Round<'a, DFlash<'a>> {
     /// Swaps live knobs in place without dropping batch state.
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
         self.core.apply_knobs(knobs, chunk);
-        let k = |name| self.core.target.knob("spec", name);
-        self.draft.overlap = k("dflash_overlap").unwrap_or(1) != 0;
-        self.draft.chain_cfg = [
-            k("draft_chain").unwrap_or(1).clamp(1, 3),
-            k("chain_conf").unwrap_or(50).min(100),
-            usize::from(k("chain_refill").unwrap_or(0) != 0),
-        ];
+        self.draft.tune(|n| self.core.target.knob("spec", n));
         let mut next = self
             .cfg
             .boot_spec
@@ -315,13 +316,16 @@ impl<'a> Round<'a, DFlash<'a>> {
             return Ok(ms);
         }
         let t0 = Instant::now();
+        let use_wide = self.choose_wide(&jobs, finished);
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
         let mut raw = if jobs.iter().all(|j| j.d_old == j.d_new) {
             let res = (|| {
                 let gumbels: Vec<_> = jobs.iter().map(|j| j.gumbel).collect();
-                let wants = drafter.draft_wants_for_keys(&gumbels);
+                let wide_c = use_wide && drafter.wide_cached();
+                let entry = if wide_c { 4 } else { 1 };
+                let wants = drafter.draft_wants_keys_at(entry, &gumbels);
                 let q_jobs: Vec<_> = jobs.iter().map(|j| (j.slot, j.anchor, j.d_new)).collect();
-                let outs = drafter.run_cached_batch_coupled(&q_jobs, &gumbels, wants)?;
+                let outs = drafter.run_cached_batch_wide(&q_jobs, &gumbels, wants, wide_c)?;
                 drafter.read_draft_coupled(&outs, &gumbels)
             })();
             sync_adopt(self.core.target, res)?
@@ -366,7 +370,7 @@ impl<'a> Round<'a, DFlash<'a>> {
                 target: self.core.target,
             };
             let dims = (self.draft.draft_ctx, self.draft.block);
-            run_dflash_chunks(drafter, dims, &jobs, &mut taps)?
+            run_dflash_chunks_wide(drafter, dims, &jobs, &mut taps, use_wide)?
         };
         for job in &jobs {
             self.active[job.active_idx]
@@ -414,15 +418,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             }
             return;
         }
-        let mut in_jobs = vec![false; self.active.len()];
-        jobs.iter().for_each(|j| in_jobs[j.active_idx] = true);
-        let (fixed_rows, fixed_slots, fixed_exp) = fixed_batch_stats(
-            &self.cfg,
-            &self.active,
-            self.core.max_ctx,
-            &in_jobs,
-            finished,
-        );
+        let (fixed_rows, fixed_slots, fixed_exp) = self.fixed_slot_stats(jobs, finished);
         if jobs.len() == 1 && fixed_slots == 0 {
             let (job, (mut drafts, lp)) = jobs.iter().zip(raw).next().unwrap();
             let item = &mut self.active[job.active_idx];
@@ -479,6 +475,9 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
     fn chain(&mut self) -> Option<&mut [usize; 3]> {
         Some(&mut self.chain_cfg)
+    }
+    fn wide_conf(&mut self) -> Option<&mut usize> {
+        Some(&mut self.wide_conf)
     }
     fn grow_pool(r: &mut Round<'a, Self>, min_pages: usize, required: bool) -> Res<bool> {
         finish_admit_grow(&mut r.core, &mut (), min_pages, required)
@@ -573,7 +572,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             drafter.tap_width(),
             slots,
             None,
-            drafter.draft_k(),
+            drafter.max_draft_k(true),
             CostModel::dflash(),
         )?;
         crate::spec_loop::drop_all_stages(drafter);
@@ -587,6 +586,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             overlap: true,
             overlapped: false,
             chain_cfg: [1, 50, 0],
+            wide_conf: DEFAULT_WIDE_CONF,
             snaps: SlotSnaps::new(slots),
             slot_floor: vec![0; slots],
             live_df: vec![Default::default(); slots],
@@ -926,13 +926,14 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             finished,
             ..
         } = end;
-        let (s_count, block) = (r.active.len(), r.draft.block);
+        let (s_count, max_block) = (r.active.len(), r.draft.drafter.max_block());
         let (adaptive, any_fin) = (r.cfg.spec_len.is_adaptive(), finished.iter().any(|&f| f));
         let (any_draft, max_f) = (
             !jobs.is_empty(),
             jobs.iter().map(|j| j.d_new - j.d_old).max().unwrap_or(0),
         );
-        let steady_all = jobs.len() == s_count && !any_fin && max_f <= block * r.draft.chain_cfg[0];
+        let steady_all =
+            jobs.len() == s_count && !any_fin && max_f <= max_block * r.draft.chain_cfg[0];
         let d_cold0 = (
             r.draft.drafter.cold_events(),
             r.core.target.runner().cold_events(),
@@ -944,7 +945,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         ) != d_cold0;
         if (adaptive || r.core.suffix.on()) && !any_fin && crate::is_lead(&*r.core.target) {
             r.cfg.pending_timing = pack_round_timing(
-                (s_count, rows, max_f, block),
+                (s_count, rows, max_f, max_block),
                 (adaptive, any_draft, steady_all, verify_cold, draft_cold),
                 (verify_ms, draft_ms),
             );

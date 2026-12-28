@@ -3,7 +3,7 @@
 use crate::batch_spec::tuned::draft_temp_cap_of;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{run_dflash_req, spec_entry};
-use crate::suffix::{MtpPolicy, SuffixCfg};
+use crate::suffix::{DEFAULT_WIDE_CONF, MtpPolicy, SuffixCfg};
 use tessera_engine_hooks::{Error, Hooks};
 use tessera_speculate_core::follow::{SoloKept, check_solo_pair, solo_local_bad};
 use tessera_speculate_draft::Drafter;
@@ -44,6 +44,7 @@ impl<'a> Speculate<'a> {
                 suffix: SuffixCfg::default(),
                 draft_off: false,
                 residual: true,
+                wide_conf: DEFAULT_WIDE_CONF,
             },
             prefill_chunk: None,
             gumbel_coupled: false,
@@ -70,12 +71,13 @@ impl<'a> Speculate<'a> {
         self
     }
 
-    fn set_live(&mut self, (mut spec, suffix, gumbel, cap, off, residual): LiveSpec) {
+    fn set_live(&mut self, (mut spec, suffix, gumbel, cap, off, residual, wide_conf): LiveSpec) {
         spec.sync_timing(self.policy.spec.timing());
         self.policy.spec = spec;
         self.policy.suffix = suffix;
         self.policy.draft_off = off;
         self.policy.residual = residual;
+        self.policy.wide_conf = wide_conf;
         (self.gumbel_coupled, self.draft_temp_cap) = (gumbel, cap);
     }
 
@@ -98,7 +100,7 @@ impl<'a> Speculate<'a> {
     }
 }
 
-type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool, bool);
+type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool, bool, usize);
 
 fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> LiveSpec {
     (
@@ -108,6 +110,9 @@ fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> Liv
         draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0)),
         knob("spec", "draft_mode").unwrap_or(0) == 1,
         knob("spec", "exact_sampled").unwrap_or(0) == 0,
+        knob("spec", "wide_conf")
+            .unwrap_or(DEFAULT_WIDE_CONF)
+            .min(100),
     )
 }
 

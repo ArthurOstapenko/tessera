@@ -22,7 +22,8 @@ pub use resident::{
     check_l2_strip, check_l2_strip_live, check_l2_strip_q8, launches, rank_plan, taken,
 };
 pub use shard::{
-    check_indexer_bf16, pair, shards, sliced_k_head, sliced_k_rules, step_ranks, step_ranks_moe,
+    DraftShiftSpec, check_draft_out, check_draft_shift, check_indexer_bf16, draft_weights, pair,
+    shards, sliced_k_head, sliced_k_rules, step_ranks, step_ranks_moe,
 };
 pub use step::steps;
 

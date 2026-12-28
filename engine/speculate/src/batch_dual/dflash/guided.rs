@@ -14,6 +14,7 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Allowed, Error, Hooks, Row, TapsBuf, TapsIn, TokenLogprob};
 use tessera_lower::Wants;
+use tessera_speculate_core::adaptive::predict_batch_drafts;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_draft::{Drafter, TapJob};
 
@@ -94,6 +95,62 @@ impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
 }
 
 impl<'a> Round<'a, DFlash<'a>> {
+    pub(super) fn fixed_slot_stats(
+        &self,
+        jobs: &[DFlashJob],
+        finished: Option<&[bool]>,
+    ) -> (usize, usize, f64) {
+        let mut in_jobs = vec![false; self.active.len()];
+        jobs.iter().for_each(|j| in_jobs[j.active_idx] = true);
+        super::super::fixed_batch_stats(
+            &self.cfg,
+            &self.active,
+            self.core.max_ctx,
+            &in_jobs,
+            finished,
+        )
+    }
+
+    /// Picks wide vs narrow draft block for `jobs`.
+    pub(super) fn choose_wide(&self, jobs: &[DFlashJob], finished: Option<&[bool]>) -> bool {
+        let drafter = &*self.draft.drafter;
+        let (Some(wb), Some(wk)) = (drafter.wide_block(), drafter.wide_draft_k()) else {
+            return false;
+        };
+        let narrow_k = drafter.draft_k();
+        if self.draft.wide_conf >= 100
+            || drafter.ttt_enabled()
+            || drafter.beam_enabled()
+            || self.cfg.spec_len.max_k() <= narrow_k
+            || jobs.is_empty()
+            || jobs.iter().any(|j| j.d_new + wb > self.draft.draft_ctx)
+            || !jobs.iter().any(|j| j.avail > narrow_k)
+        {
+            return false;
+        }
+        if self.draft.wide_conf == 0 || !self.cfg.spec_len.is_adaptive() {
+            return true;
+        }
+        let thresh = self.draft.wide_conf as f64 / 100.0;
+        let fixed = self.fixed_slot_stats(jobs, finished);
+        if jobs.len() == 1 && fixed.1 == 0 {
+            let it = &self.active[jobs[0].active_idx];
+            return it.spec.choose(None, jobs[0].avail.min(wk), wk) > narrow_k
+                && it.spec.rate(narrow_k) >= thresh;
+        }
+        let items: Vec<_> = jobs
+            .iter()
+            .map(|j| {
+                let it = &self.active[j.active_idx];
+                (&it.rates, &it.spec, j.avail.min(wk), None)
+            })
+            .collect();
+        predict_batch_drafts(&self.cfg.adaptive, fixed, &items)
+            .into_iter()
+            .zip(jobs)
+            .any(|(k, j)| k > narrow_k && self.active[j.active_idx].spec.rate(narrow_k) >= thresh)
+    }
+
     pub(super) fn warm_ple(&mut self, finished: Option<&[bool]>) {
         if !self.core.target.has_ple() {
             return;

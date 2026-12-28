@@ -168,6 +168,7 @@ impl Drafter {
             .exec_entry_with(None, 1, &feeds, &[], &sizes, wants, true)?;
         self.last_entry = 1;
         self.last_wants = wants;
+        self.last_k = self.draft_k;
         if wants == Wants::NONE {
             return Ok(Vec::new());
         }

@@ -913,6 +913,24 @@ fn repack_2d(
     out
 }
 
+/// Repacks 3D `mxfp4` weights to planar `mxfp4p`.
+pub fn repack_mxfp4p(
+    graph: &Graph,
+    weights: crate::Weights,
+    pins: Pins,
+    parts: &Parts,
+    moe: MoeShard,
+) -> Result<(crate::Weights, Pins), Failure> {
+    repack_graph(
+        graph,
+        weights,
+        Some(pins),
+        (Some("mxfp4p"), None, None),
+        parts,
+        moe,
+    )
+}
+
 /// Applies overlays and optional weight dtype repacking.
 pub fn prepare_bundle(
     bundle: Bundle,

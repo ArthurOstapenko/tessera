@@ -4,7 +4,10 @@ use tessera_graph::{
     DType, DimExpr, Graph, Node, NodeId, Numerics, Op, Parts, PathSeg, Placement, Row as GraphRow,
     Select, Shape, Stage, TensorType, VerifyError, View, verify,
 };
-use tessera_graph_passes::{Sharded, Shares, adopt_split as fit_split, shard_mode};
+use tessera_graph_passes::{
+    DEFAULT_MIN_GATHER_ELEMS, MoeShard, Sharded, Shares, adopt_split as fit_split,
+    shard_with as pass_shard_with,
+};
 
 pub fn insert_stage(g: &mut Graph, at: NodeId, stage: Stage) {
     let new = NodeId(at.0 + 1);
@@ -433,14 +436,18 @@ fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId], from_head: &
     true
 }
 
-/// Splits vocab-sharded `head` (and `markov_w2` on exact walk) for DSpark.
-fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
-    let Some(w2_idx) = tried.weights.iter().position(|wt| {
+fn find_markov(g: &Graph, leaf: &str) -> Option<usize> {
+    g.weights.iter().position(|wt| {
         matches!(
             wt.path.as_slice(),
-            [PathSeg::Field(a), PathSeg::Field(b)] if a == "markov_head" && b == "markov_w2"
+            [PathSeg::Field(a), PathSeg::Field(b)] if a == "markov_head" && b == leaf
         )
-    }) else {
+    })
+}
+
+/// Splits vocab-sharded `head` (and `markov_w2` on exact walk) for DSpark.
+fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
+    let Some(w2_idx) = find_markov(tried, "markov_w2") else {
         return false;
     };
     if !split_weight(tried, head_w, 0) {
@@ -465,6 +472,12 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
         })
         .collect();
     if !w2_gathers.is_empty() {
+        if let Some(bias_idx) = find_markov(tried, "w2_bias") {
+            let b_ty = &mut tried.weights[bias_idx].ty;
+            if b_ty.rank() == 1 && b_ty.placement == Placement::Replicated {
+                b_ty.placement = Placement::split(0);
+            }
+        }
         return split_shortlist_markov(tried, &w2_gathers, &from_head);
     }
     tried.weights[w2_idx].ty.placement = Placement::split(0);
@@ -556,10 +569,21 @@ fn is_small_bridge_weight(path: &[PathSeg]) -> bool {
 
 /// Shards a DFlash/DFlash2/KFly graph across ranks in `parts`.
 pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, VerifyError> {
+    shard_with(g, parts, shares, MoeShard::Ep, DEFAULT_MIN_GATHER_ELEMS)
+}
+
+/// Shards a drafter graph with MoE mode and gather floor.
+pub fn shard_with(
+    g: &Graph,
+    parts: &Parts,
+    shares: &Shares,
+    moe: impl Into<MoeShard>,
+    min_gather: usize,
+) -> Result<Sharded, VerifyError> {
     let filtered = |w: u32, shape: &[usize], axis: usize, count: usize| {
         !is_small_bridge_weight(&g.weights[w as usize].path) && shares(w, shape, axis, count)
     };
-    let mut sharded = shard_mode(g, parts, &filtered, false)?;
+    let mut sharded = pass_shard_with(g, parts, &filtered, moe, min_gather)?;
     let out = &mut sharded.graph;
     // Shard `fc` (AllGather) and conv-wrapped `o`/`down` (AllReduce).
     let mut i = 0;

@@ -290,3 +290,27 @@ fn sam_long_min_len() {
     let rec = st2.peek_bypass(&h2, &[], &flat, 15).expect("6-miss rec");
     assert!(rec.len() >= 2 && rec[..2] == [218, 219]);
 }
+
+#[test]
+fn mtp_policy_wide_codec() {
+    use super::{DEFAULT_WIDE_CONF, MtpPolicy};
+    use tessera_engine_comm::{Reader, Writer};
+
+    for wc in [0usize, 25, DEFAULT_WIDE_CONF, 100] {
+        let pol = MtpPolicy {
+            spec: SpecLen::fixed(4),
+            suffix: SuffixCfg::default(),
+            draft_off: wc == 0,
+            residual: wc != 25,
+            wide_conf: wc,
+        };
+        let mut w = Writer(Vec::new());
+        pol.encode(&mut w);
+        assert_eq!(MtpPolicy::decode(&mut Reader(&w.0)), Some(pol));
+    }
+    let mut bad = Writer(Vec::new());
+    SpecLen::fixed(4).encode(&mut bad);
+    SuffixCfg::default().encode(&mut bad);
+    bad.u32(4u32 | (101u32 << 8));
+    assert_eq!(MtpPolicy::decode(&mut Reader(&bad.0)), None);
+}

@@ -34,6 +34,8 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "dspark_shortlist" as ShortlistTune;
     enabled = 1, knob 0..=1;
+    width = 0, knob 0..=usize::MAX as u64;
+    shift = 1, knob 0..=1;
     walk_min_blocks, knob 1..=3, unset;
     conf_min_blocks, knob 1..=3, unset;
     branch_min_blocks, knob 1..=3, unset;

@@ -414,6 +414,7 @@ fn open_drafter_at(
                     let gpu = settings.gpu().is_some();
                     let place = Place::mesh(sums.ranks() as usize, parts, gpu)
                         .with_link(link.latency, link.rate, link.tag)
+                        .with_moe(o.ranks.moe())
                         .with_wire(o.ranks.sum_wire());
                     Drafter::open_ranked(g, ctx, blk, mask, (recipe, settings), place, sums, grid)
                 }
@@ -598,6 +599,10 @@ pub(super) fn open_dflash(
     if let Some(q) = load.given("--draft-quant") {
         config.set("draft/config.json", "draft_quant", q.into());
     }
+    if let Some(wb) = o.knobs().get("spec", "wide_block").filter(|&w| w > 0) {
+        config.set("config.json", "dspark_wide_block_size", wb.into());
+    }
+    super::apply_draft_overrides(o, &mut config);
     if tree_budget > 1 {
         config.enable_tree_verify();
     }
@@ -614,7 +619,9 @@ pub(super) fn open_dflash(
             }
             .map_err(|e| e.to_string())
         })?;
-        let (bundle, target, spec_defaults) = DraftBundle::from_dflash(pair);
+        let (mut bundle, target, spec_defaults) = DraftBundle::from_dflash(pair);
+        (bundle.weights, bundle.pins) =
+            super::repack_draft_mxfp4p(load, &bundle.graph, bundle.weights, bundle.pins)?;
         let d_recipe = initial_draft_recipe(o, bundle.pins.clone());
         let d = open_drafter_at(o, draft_links, &bundle, &d_recipe, &settings)?;
         let chain = if d.has_cached() {

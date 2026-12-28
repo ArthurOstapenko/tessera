@@ -328,3 +328,77 @@ fn window_trim_solo() {
         assert_eq!(&collect_ids(&ev), want);
     }
 }
+
+/// TP=2 sharding parity for wide-block DSpark entries.
+#[test]
+fn dspark_wide_tp2() {
+    use tessera_graph::{DType, Parts, PathSeg, verify};
+    use tessera_interp::{Tensor, run, run_ranks};
+    use tessera_models::ds41::{self, Moe, dspark};
+    use tessera_models::shared::dflash_shard::shard as shard_dflash;
+    use tessera_testkit::max_abs_diff;
+
+    let mut tcfg = ds41::Config::ds41_small();
+    (tcfg.stack.max_seqs, tcfg.stack.max_context) = (2, 32);
+    for shortlist in [0u64, 16] {
+        let mut dcfg = dspark::Config::small(&tcfg);
+        (dcfg.wide_block_size, dcfg.markov_shortlist) = (Some(5), shortlist);
+        let g = dspark::stepper::<Moe>(&dcfg);
+        verify(&g).unwrap();
+        assert_eq!(g.entries.len(), 5);
+        let sh = shard_dflash(&g, &Parts::even(2), &|_, _, _, _| true)
+            .unwrap()
+            .graph
+            .wired(DType::F32);
+        verify(&sh).unwrap();
+        let [pc, ps] = dcfg.plain_rope();
+        let mut ws = weights(&g, &mut Noise(41 + shortlist));
+        for (w, t) in g.weights.iter().zip(&mut ws) {
+            let n = PathSeg::dotted(&w.path);
+            if n == "plain_cos" || n == "plain_sin" {
+                *t = Tensor::f32(
+                    t.shape.clone(),
+                    if n == "plain_cos" { &pc } else { &ps }.clone(),
+                );
+            } else if n.ends_with(".scale") {
+                *t = Tensor::f32(t.shape.clone(), vec![0.1; t.len()]);
+            }
+        }
+        let u = |v: Vec<u32>| Tensor::u32(vec![v.len()], v);
+        let (picks, tw) = (2usize, dcfg.tap_width() as usize);
+        let taps: Vec<f32> = (0..4 * tw)
+            .map(|i| ((i * 7 + 3) % 19) as f32 * 0.05)
+            .collect();
+        for (entry, blk, with_ctx) in [(0, 3, true), (1, 3, false), (3, 5, true), (4, 5, false)] {
+            let ctx = if with_ctx { 2usize } else { 0 };
+            let mut toks = vec![dcfg.noise_token; picks * blk];
+            (toks[0], toks[blk]) = (5, 11);
+            let [mut bpos, mut bslots, mut kvpos, mut kvslots]: [Vec<u32>; 4] = Default::default();
+            for s in 0..picks as u32 {
+                kvpos.extend(0..ctx as u32);
+                kvslots.extend(std::iter::repeat_n(s, ctx));
+                bpos.extend(ctx as u32..(ctx + blk) as u32);
+                bslots.extend(std::iter::repeat_n(s, blk));
+            }
+            kvpos.extend_from_slice(&bpos);
+            kvslots.extend_from_slice(&bslots);
+            let mut ins = vec![
+                u(toks),
+                u(bpos),
+                u(bslots),
+                u(vec![(ctx + blk - 1) as u32; picks * blk]),
+            ];
+            if with_ctx {
+                ins.push(Tensor::f32(vec![picks * ctx, tw], taps.clone()));
+            }
+            ins.extend([u(kvpos), u(kvslots)]);
+            let (want, got) = (
+                run(&g, &ws, entry, &ins).unwrap(),
+                run_ranks(&sh, &ws, entry, &ins, 2).unwrap(),
+            );
+            assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+            assert!(max_abs_diff(got[1].floats().unwrap(), want[1].floats().unwrap()) < 1e-4);
+            assert!(max_abs_diff(got[2].floats().unwrap(), want[2].floats().unwrap()) < 1e-4);
+        }
+    }
+}

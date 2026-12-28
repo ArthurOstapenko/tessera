@@ -312,6 +312,8 @@ pub struct Policy {
     pub headroom: usize,
     /// Multi-block cached-KV chaining config `[blocks, conf_pct, refill]`.
     pub chain_cfg: [usize; 3],
+    /// Confidence percent threshold for wide draft block selection.
+    pub wide_conf: usize,
 }
 
 impl Policy {
@@ -337,7 +339,8 @@ impl Policy {
         let [blocks, conf, refill] = self.chain_cfg;
         let packed = (blocks.clamp(1, 3) as u32)
             | ((conf.min(100) as u32) << 8)
-            | ((u32::from(refill != 0)) << 16);
+            | ((u32::from(refill != 0)) << 16)
+            | ((self.wide_conf.min(100) as u32) << 24);
         w.u32(packed);
     }
 
@@ -356,7 +359,8 @@ impl Policy {
         let blocks = (packed & 0xff) as usize;
         let conf = ((packed >> 8) & 0xff) as usize;
         let refill = ((packed >> 16) & 0xff) as usize;
-        if chunk == 0 || !(1..=3).contains(&blocks) || conf > 100 || refill > 1 {
+        let wide_conf = ((packed >> 24) & 0xff) as usize;
+        if chunk == 0 || !(1..=3).contains(&blocks) || conf > 100 || refill > 1 || wide_conf > 100 {
             return None;
         }
         Some(Self {
@@ -372,6 +376,7 @@ impl Policy {
             draft_off,
             headroom,
             chain_cfg: [blocks, conf, refill],
+            wide_conf,
         })
     }
 }

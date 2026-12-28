@@ -102,6 +102,10 @@ pub trait SlotDraft<'a>: Sized {
     fn chain(&mut self) -> Option<&mut [usize; 3]> {
         None
     }
+    /// Confidence percent threshold for wide draft block selection.
+    fn wide_conf(&mut self) -> Option<&mut usize> {
+        None
+    }
     /// The MTP depth policy of this batch.
     fn load(&mut self) -> Option<&mut LoadDepth> {
         None

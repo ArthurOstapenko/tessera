@@ -95,7 +95,12 @@ pub(crate) fn probe_draft_peak(
     }
     rows_list.sort_unstable();
     rows_list.dedup();
-    let mut probe = |rows: usize, j: usize| {
+    let has_wide = graph.entries.len() >= 4
+        && graph.entries[3]
+            .inputs
+            .iter()
+            .any(|p| p.role == tessera_graph::Role::Taps);
+    let mut probe = |entry: usize, rows: usize, j: usize| {
         let picks = j.next_power_of_two().min(rows).min(pick_cap).max(1);
         let segs = j.min(rows).min(seg_cap).max(1);
         let mut sizes = vec![
@@ -108,15 +113,23 @@ pub(crate) fn probe_draft_peak(
             sizes.push((Picks, picks as u64));
         }
         let mut cache = tessera_lower::Cache::default();
-        if let Ok((plan, _)) = cache.wanting(graph, 0, wants, &sizes, &[Context, Segments], &dev) {
+        if let Ok((plan, _)) =
+            cache.wanting(graph, entry, wants, &sizes, &[Context, Segments], &dev)
+        {
             let p = plan_parts(plan);
             max = std::array::from_fn(|i| max[i].max(p[i]));
         }
     };
     for rows in rows_list {
-        probe(rows, jobs);
+        probe(0, rows, jobs);
+        if has_wide {
+            probe(3, rows, jobs);
+        }
         if jobs > 1 && rows == solo {
-            probe(rows, 1);
+            probe(0, rows, 1);
+            if has_wide {
+                probe(3, rows, 1);
+            }
         }
     }
     // Non-zoned scratch drops before growing, avoiding overlap spikes.

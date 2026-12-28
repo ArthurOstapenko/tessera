@@ -698,6 +698,44 @@ pub(super) fn headed_draft_recipe(
     recipe
 }
 
+/// Applies shortlist knob overrides for drafters.
+pub(super) fn apply_draft_overrides(o: &Options, config: &mut tessera_bundle::Overrides) {
+    let dk = |name| {
+        o.draft_shapes
+            .get("dspark_shortlist", name)
+            .or_else(|| o.draft_lower.as_ref()?.shape.get("dspark_shortlist", name))
+            .or_else(|| o.knobs().get("dspark_shortlist", name))
+    };
+    if let Some(w) = dk("width") {
+        config.set("config.json", "dspark_markov_shortlist", (w as u64).into());
+    }
+    if let Some(s) = dk("shift") {
+        config.set("config.json", "dspark_markov_shift", (s != 0).into());
+    }
+}
+
+/// Repacks drafter 3D `mxfp4` weights to `mxfp4p` when requested.
+pub(super) fn repack_draft_mxfp4p(
+    load: &Load,
+    graph: &tessera_engine::Graph,
+    weights: tessera_bundle::Weights,
+    pins: tessera_engine::Pins,
+) -> Result<(tessera_bundle::Weights, tessera_engine::Pins), String> {
+    if !load
+        .given("--weight-dtype")
+        .is_some_and(|w| w.split(',').any(|p| p.trim() == "mxfp4p"))
+    {
+        return Ok((weights, pins));
+    }
+    let r = &load.options.ranks;
+    let parts = match (r.alone(), r.parts()) {
+        (true, _) => tessera_engine::Parts::even(1),
+        (false, []) => tessera_engine::Parts::even(r.count()),
+        (false, p) => tessera_engine::Parts(p.to_vec()),
+    };
+    tessera_bundle::repack_mxfp4p(graph, weights, pins, &parts, r.moe()).map_err(|e| e.to_string())
+}
+
 /// Applies overlays, then repacks target weights for dtype overrides.
 pub(super) fn repack_target(
     load: &Load,

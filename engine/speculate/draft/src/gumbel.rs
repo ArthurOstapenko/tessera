@@ -121,10 +121,18 @@ pub(crate) fn attach_shortlist_gumbel(graph: &mut Graph, draft_k: usize) -> bool
         let n4 = NodeId(base + 4);
         let n5 = NodeId(base + 5);
         let n6 = NodeId(base + 6);
+        let entry_k = graph
+            .node(tok_node)
+            .ty
+            .shape
+            .0
+            .first()
+            .and_then(|d| d.value(&graph.dims, &|n| (n == DimName::Picks).then_some(1)))
+            .unwrap_or(draft_k as u64);
         let f8 = TensorType::new(vec![DimName::Picks.into(), 8u64.into()], DType::F32);
         let f1 = TensorType::new(vec![DimName::Picks.into(), 1u64.into()], DType::F32);
         let fn_ty = TensorType::new(
-            vec![DimName::Picks.into(), DimExpr::from(draft_k as u64)],
+            vec![DimName::Picks.into(), DimExpr::from(entry_k)],
             DType::F32,
         );
         let new_nodes = [
@@ -162,7 +170,7 @@ pub(crate) fn attach_shortlist_gumbel(graph: &mut Graph, draft_k: usize) -> bool
             Node {
                 op: Op::View(View::Expand {
                     axis: 1,
-                    to: DimExpr::from(draft_k as u64),
+                    to: DimExpr::from(entry_k),
                 }),
                 args: vec![n3],
                 ty: fn_ty,
@@ -239,9 +247,14 @@ impl crate::Drafter {
     }
 
     pub fn draft_wants_for(&self, any_gumbel: bool, any_greedy: bool) -> Wants {
+        self.draft_wants_for_entry(0, any_gumbel, any_greedy)
+    }
+
+    /// Output roles for `entry` in greedy or Gumbel mode.
+    pub fn draft_wants_for_entry(&self, entry: usize, any_gumbel: bool, any_greedy: bool) -> Wants {
         let g = &self.core.graph;
         let base = if self.selector_k.is_some() {
-            Wants::roles(g, 0, &[Role::Candidates, Role::Taps])
+            Wants::roles(g, entry, &[Role::Candidates, Role::Taps])
         } else if any_gumbel && self.has_logits {
             let mut roles = Vec::with_capacity(3);
             if any_greedy || self.has_markov {
@@ -251,17 +264,19 @@ impl crate::Drafter {
                 roles.push(Role::Taps);
             }
             roles.push(Role::Logits);
-            Wants::roles(g, 0, &roles)
-        } else if let Some(bits) = self.ttt.wants_bits() {
+            Wants::roles(g, entry, &roles)
+        } else if entry == 0
+            && let Some(bits) = self.ttt.wants_bits()
+        {
             Wants(bits, false)
         } else if self.has_conf {
-            Wants::roles(g, 0, &[Role::Tokens, Role::Taps])
+            Wants::roles(g, entry, &[Role::Tokens, Role::Taps])
         } else {
-            Wants::role(g, 0, Role::Tokens)
+            Wants::role(g, entry, Role::Tokens)
         };
-        match self.beam.out {
-            Some(bo) => Wants(base.0 & !bo.extra_bits(), base.1),
-            None => base,
+        match (entry, self.beam.out) {
+            (0, Some(bo)) => Wants(base.0 & !bo.extra_bits(), base.1),
+            _ => base,
         }
     }
 
@@ -291,10 +306,16 @@ impl crate::Drafter {
 
     /// Output roles for `keys`, omitting logits under device shortlist Gumbel.
     pub fn draft_wants_for_keys(&self, keys: &[Option<GumbelKey>]) -> Wants {
+        self.draft_wants_keys_at(0, keys)
+    }
+
+    /// Output roles for `entry` and `keys` with device Gumbel.
+    pub fn draft_wants_keys_at(&self, entry: usize, keys: &[Option<GumbelKey>]) -> Wants {
         if self.device_gumbel_ok(keys) {
-            self.draft_wants_for(false, true)
+            self.draft_wants_for_entry(entry, false, true)
         } else {
-            self.draft_wants_for(
+            self.draft_wants_for_entry(
+                entry,
                 keys.iter().any(Option::is_some),
                 keys.iter().any(Option::is_none),
             )
@@ -367,7 +388,7 @@ impl crate::Drafter {
         let Some(l_slot) = self.slot_by_role(outputs, Role::Logits) else {
             return Ok(None);
         };
-        let n = self.draft_k;
+        let n = self.last_k;
         let logits = self
             .core
             .runner

@@ -3,7 +3,7 @@
 use crate::solo::run_mtp_req;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
-use crate::suffix::{MtpPolicy, SuffixCfg};
+use crate::suffix::{DEFAULT_WIDE_CONF, MtpPolicy, SuffixCfg};
 use tessera_engine_hooks::{Error, Hooks};
 use tessera_speculate_core::follow::{check_solo_pair, solo_local_bad};
 use tessera_speculate_draft::MtpDrafter;
@@ -42,6 +42,7 @@ impl<'a> MtpSpeculate<'a> {
                 suffix: SuffixCfg::default(),
                 draft_off: false,
                 residual: true,
+                wide_conf: DEFAULT_WIDE_CONF,
             },
             prefill_chunk: None,
         })

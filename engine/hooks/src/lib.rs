@@ -60,8 +60,8 @@ pub use lanes::{Lanes, LanesSnapshot};
 pub use live::{Live, LiveBatch, LiveDf, LiveId, LiveMark, check_live_input};
 pub use marks::{Marks, mark_len};
 pub use place::{
-    Place, open_rank, own_shared, own_unshard_elems, resolve_activations, resolve_engine,
-    stored_device,
+    Place, min_gather_elems, open_rank, own_shared, own_unshard_elems, resolve_activations,
+    resolve_engine, stored_device,
 };
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};

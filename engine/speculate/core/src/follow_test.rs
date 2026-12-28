@@ -94,6 +94,7 @@ fn grow_and_request_codec() {
         draft_off: false,
         headroom: 512,
         chain_cfg: [1, 50, 0],
+        wide_conf: 50,
     };
     let rt = |p: Policy| {
         let mut w = Writer(Vec::new());
@@ -147,6 +148,7 @@ fn round_wire_codec() {
         draft_off: false,
         headroom: 64,
         chain_cfg: [1, 50, 0],
+        wide_conf: 25,
     };
     let (spec, toks) = (SpecLen::fixed(2), ModeTokens::default());
     for frame in [

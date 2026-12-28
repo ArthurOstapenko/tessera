@@ -471,10 +471,27 @@ impl BatchAdaptive {
         fixed: (usize, usize, f64),
         slots: &[SlotAsk<'_>],
     ) -> Vec<usize> {
+        let (ks, best_rows) = self.alloc_drafts_inner(fixed, slots);
+        if fixed.0 == 0 {
+            self.last_rows = best_rows;
+        }
+        ks
+    }
+
+    /// Pure batch draft allocation without updating hysteresis state.
+    pub fn predict_drafts(&self, fixed: (usize, usize, f64), slots: &[SlotAsk<'_>]) -> Vec<usize> {
+        self.alloc_drafts_inner(fixed, slots).0
+    }
+
+    fn alloc_drafts_inner(
+        &self,
+        fixed: (usize, usize, f64),
+        slots: &[SlotAsk<'_>],
+    ) -> (Vec<usize>, usize) {
         let (fixed_rows, fixed_slots, fixed_exp) = fixed;
         let n = slots.len();
         if n == 0 {
-            return Vec::new();
+            return (Vec::new(), self.last_rows);
         }
         let mut ks = vec![0usize; n];
         let mut caps = vec![0usize; n];
@@ -593,12 +610,9 @@ impl BatchAdaptive {
             && let Some(ck) = cur_ks
             && best_score <= cur_score * (1.0 + MARGIN)
         {
-            return ck;
+            return (ck, self.last_rows);
         }
-        if fixed_rows == 0 {
-            self.last_rows = best_rows;
-        }
-        best_ks
+        (best_ks, best_rows)
     }
 
     /// Expected tokens committed by one slot verifying `k` drafts.
@@ -656,7 +670,27 @@ pub fn alloc_batch_drafts(
     fixed: (usize, usize, f64),
     items: &[(&SlotRates, &crate::spec_len::SpecLen, usize, Option<&[f32]>)],
 ) -> Vec<usize> {
-    let conds: Vec<Option<Vec<f64>>> = items
+    let conds = batch_conds(adaptive, items);
+    let asks = batch_asks(items, &conds);
+    adaptive.alloc_drafts(fixed, &asks)
+}
+
+/// Predicts per-slot draft lengths without mutating adaptive state.
+pub fn predict_batch_drafts(
+    adaptive: &BatchAdaptive,
+    fixed: (usize, usize, f64),
+    items: &[(&SlotRates, &crate::spec_len::SpecLen, usize, Option<&[f32]>)],
+) -> Vec<usize> {
+    let conds = batch_conds(adaptive, items);
+    let asks = batch_asks(items, &conds);
+    adaptive.predict_drafts(fixed, &asks)
+}
+
+fn batch_conds(
+    adaptive: &BatchAdaptive,
+    items: &[(&SlotRates, &crate::spec_len::SpecLen, usize, Option<&[f32]>)],
+) -> Vec<Option<Vec<f64>>> {
+    items
         .iter()
         .map(|&(rates, spec, avail, lp)| {
             let lps = lp?;
@@ -669,17 +703,27 @@ pub fn alloc_batch_drafts(
                     .collect(),
             )
         })
-        .collect();
-    let asks: Vec<SlotAsk<'_>> = items
+        .collect()
+}
+
+fn batch_asks<'a>(
+    items: &'a [(
+        &'a SlotRates,
+        &crate::spec_len::SpecLen,
+        usize,
+        Option<&[f32]>,
+    )],
+    conds: &'a [Option<Vec<f64>>],
+) -> Vec<SlotAsk<'a>> {
+    items
         .iter()
-        .zip(&conds)
+        .zip(conds)
         .map(|(&(rates, _, avail, _), cond)| SlotAsk {
             rates,
             avail,
             cond: cond.as_deref(),
         })
-        .collect();
-    adaptive.alloc_drafts(fixed, &asks)
+        .collect()
 }
 
 /// Builds a batch adaptive tracker from a `SpecLen` cost model.
