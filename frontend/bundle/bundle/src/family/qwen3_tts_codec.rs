@@ -314,10 +314,27 @@ pub struct Qwen3TtsSpeaker {
 }
 
 impl Qwen3TtsSpeaker {
-    /// Opens ECAPA-TDNN weights from a HF or EXLR8 checkpoint directory.
-    pub fn open(dir: &Path, manifest: Option<&str>, settings: &Settings) -> Result<Self, Error> {
+    /// Opens ECAPA-TDNN with `enc_dim` outputs when the checkpoint has it.
+    pub fn open(
+        dir: &Path,
+        manifest: Option<&str>,
+        enc_dim: u64,
+        settings: &Settings,
+    ) -> Result<Option<Self>, Error> {
         let offer = tessera_bundle_core::offer(dir, manifest)?;
-        Self::open_offer(offer.as_ref(), SpeakerConfig::release(), settings)
+        // CustomVoice and VoiceDesign checkpoints ship none.
+        if !offer
+            .slices()
+            .iter()
+            .any(|s| s.name.starts_with("speaker_encoder."))
+        {
+            return Ok(None);
+        }
+        let cfg = SpeakerConfig {
+            enc_dim,
+            ..SpeakerConfig::release()
+        };
+        Self::open_offer(offer.as_ref(), cfg, settings).map(Some)
     }
 
     /// Opens ECAPA-TDNN weights from an existing checkpoint `Offer`.
@@ -346,7 +363,7 @@ impl Qwen3TtsSpeaker {
         })
     }
 
-    /// Output speaker embedding dimension (`2048`).
+    /// Output speaker embedding dimension.
     pub fn enc_dim(&self) -> usize {
         self.cfg.enc_dim as usize
     }
