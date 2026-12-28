@@ -141,6 +141,29 @@ impl Prep {
         Ok(ids)
     }
 
+    /// Encodes one image and takes its tokens from `left`.
+    fn encode_one(
+        &self,
+        codec: &dyn PackedCodec,
+        bytes: &[u8],
+        at: usize,
+        left: &mut usize,
+    ) -> Result<Box<dyn PackedImage>, Refused> {
+        let rgb = decode_image(bytes).map_err(|e| Refused(e.to_string(), "messages"))?;
+        let image = codec
+            .encode_image(&rgb, self.min_pixels, self.max_pixels, self.pos_grid)
+            .map_err(|e| Refused(e.to_string(), "messages"))?;
+        // The first image past the limit fails the request.
+        *left = left.checked_sub(image.tokens()).ok_or_else(|| {
+            let most = self.max_merged;
+            Refused(
+                format!("item {at} has over {most} visual tokens"),
+                "messages",
+            )
+        })?;
+        Ok(image)
+    }
+
     /// Preprocesses texts and images off the GPU worker thread.
     fn prepare(&self, inputs: &[EmbedInput], options: EmbedOptions) -> Result<Prepared, Error> {
         if let Some(dim) = options.dimensions {
@@ -174,19 +197,9 @@ impl Prep {
                         let codec = self.codec.ok_or_else(|| {
                             Refused("this model has no vision tower".into(), "messages")
                         })?;
+                        let mut left = self.max_merged;
                         for bytes in &raw_imgs {
-                            let rgb = decode_image(bytes)
-                                .map_err(|e| Refused(e.to_string(), "messages"))?;
-                            encoded.push(
-                                codec
-                                    .encode_image(
-                                        &rgb,
-                                        self.min_pixels,
-                                        self.max_pixels,
-                                        self.pos_grid,
-                                    )
-                                    .map_err(|e| Refused(e.to_string(), "messages"))?,
-                            );
+                            encoded.push(self.encode_one(codec, bytes, at, &mut left)?);
                         }
                         let base = self.tokens(&prompt)?;
                         let refs: Vec<&dyn PackedImage> = encoded.iter().map(Box::as_ref).collect();
@@ -203,13 +216,6 @@ impl Prep {
                 return Err(Refused(format!("text {at} has {} tokens", seq.len()), "input").into());
             }
             let seq_merged: usize = im.iter().map(|p| p.tokens()).sum();
-            if self.codec.is_some() && seq_merged > self.max_merged {
-                return Err(Refused(
-                    format!("item {at} has {seq_merged} visual tokens"),
-                    "messages",
-                )
-                .into());
-            }
             tokens += seq.len();
             merged += seq_merged;
             ids.push(seq);
