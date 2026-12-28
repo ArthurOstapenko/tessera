@@ -611,6 +611,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
             };
             let (ki, k_read, dep, kf) = crate::kept_comp(tree, k_t)?;
             let (_, kl, ctx) = tree.kept_layout(ki)?;
+            crate::rows_together(kl, ctx, cfg.ratio as usize).then_some(())?;
             (
                 seqs,
                 tree.node(q).extents[0],

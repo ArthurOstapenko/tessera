@@ -502,6 +502,7 @@ fn propose_cc(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let (_, kept, context) = tree.kept_layout(cfg.kept)?;
+    crate::rows_together(kept, context, cfg.ratio as usize).then_some(())?;
     let sh = tree.fixed_kept(cfg.kept)?;
     let kept_form = writable(tree.kept_row_form(cfg.kept));
     let step = CacheCompStep {
