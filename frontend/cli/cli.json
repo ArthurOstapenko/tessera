@@ -119,6 +119,14 @@
           "takes": true
         },
         {
+          "flag": "--no-warm",
+          "takes": false
+        },
+        {
+          "flag": "--warm-buckets",
+          "takes": true
+        },
+        {
           "flag": "--layers",
           "takes": true
         },
@@ -570,6 +578,14 @@
         },
         {
           "flag": "--max-batch-rows",
+          "takes": true
+        },
+        {
+          "flag": "--no-warm",
+          "takes": false
+        },
+        {
+          "flag": "--warm-buckets",
           "takes": true
         },
         {
@@ -1113,6 +1129,14 @@
           "takes": true
         },
         {
+          "flag": "--no-warm",
+          "takes": false
+        },
+        {
+          "flag": "--warm-buckets",
+          "takes": true
+        },
+        {
           "flag": "--layers",
           "takes": true
         },
@@ -1642,6 +1666,14 @@
         },
         {
           "flag": "--max-batch-rows",
+          "takes": true
+        },
+        {
+          "flag": "--no-warm",
+          "takes": false
+        },
+        {
+          "flag": "--warm-buckets",
           "takes": true
         },
         {
@@ -2358,6 +2390,14 @@
             },
             {
               "flag": "--max-batch-rows",
+              "takes": true
+            },
+            {
+              "flag": "--no-warm",
+              "takes": false
+            },
+            {
+              "flag": "--warm-buckets",
               "takes": true
             },
             {

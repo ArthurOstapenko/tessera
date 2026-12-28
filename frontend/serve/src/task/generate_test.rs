@@ -186,6 +186,18 @@ fn dtypes_fold() {
     assert_eq!(dk(&opts, Pins::all(BF16_FORM), dl_f32), "f32");
 }
 #[test]
+fn warm_flags() {
+    let (mut o, flag) = (Options::default(), "--warm-buckets");
+    assert!(o.warm && o.warm_buckets.is_empty());
+    for bad in "|1,|1,,2|0|4,0|-1|a|18446744073709551616".split('|') {
+        assert!(o.flag(flag, bad.into()).is_none(), "{bad}");
+    }
+    o.flag(flag, "1,4,256".into()).unwrap();
+    assert!(o.warm_buckets == [1, 4, 256] && !o.switch("--no-warm") && o.warm);
+    let mut off = Options::default();
+    assert!(off.switch("--no-warm") && !off.warm && off.flag(flag, "1".into()).is_none());
+}
+#[test]
 fn deep_warm_fails_offline() {
     let mut cfg = mla::Config::glm53_small();
     (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 1024);
@@ -197,31 +209,27 @@ fn deep_warm_fails_offline() {
     .unwrap();
     // Ordinary serving skips deep warm and emits phase progress.
     let (open, spy) = (Arc::new(Open::default()), Arc::new(Spy::default()));
-    let opts = Options {
-        slots: 1,
-        max_batch_rows: Some(4),
-        progress: Progress::new(open.clone()).also(spy.clone()),
-        ..Options::default()
-    };
+    let mut opts = spec_opts(Ranks::default(), 1, Vec::new());
+    opts.max_batch_rows = Some(4);
+    opts.progress = Progress::new(open.clone()).also(spy.clone());
     let host = host_settings();
     let mut serving = Engine::open(g.clone(), 1024, &recipe, &host).unwrap();
+    let check = |decode: &str| {
+        assert!(open.steps().is_empty());
+        let seen = spy.take();
+        let starts = seen.iter().filter(|e| e.state == State::Start);
+        let got: Vec<_> = starts.map(|e| &*e.name).collect();
+        let expected = ["check lowering", "warm plans", "warm prefill 4", decode];
+        assert_eq!(got, expected);
+        let ends = |e: &&Event| e.state == State::Done && &*e.name == "warm plans";
+        let warm = seen.iter().rfind(ends).unwrap();
+        assert_eq!((warm.done, warm.total), (2, Some(2)));
+    };
     check_lowering(&opts, &mut serving, None).unwrap();
-    assert!(open.steps().is_empty());
-    let seen = spy.take();
-    let starts = seen.iter().filter(|e| e.state == State::Start);
-    let got: Vec<&str> = starts.map(|e| &*e.name).collect();
-    assert_eq!(
-        got,
-        [
-            "check lowering",
-            "warm plans",
-            "warm prefill 4",
-            "warm decode 1"
-        ]
-    );
-    let ends = |e: &&Event| e.state == State::Done && &*e.name == "warm plans";
-    let warm = seen.iter().rfind(ends).unwrap();
-    assert_eq!((warm.done, warm.total), (2, Some(2)));
+    check("warm decode 1");
+    opts.flag("--warm-buckets", "4,4,256".into()).unwrap();
+    super::tune::check_retune((&opts, &host), &mut serving, &recipe, (3, 0)).unwrap();
+    check("warm decode 4");
     // Shallow warm passes while deep warm fails offline checks.
     let _session = tessera_engine::check::start("sm_121").unwrap();
     let cuda = Settings {
@@ -297,6 +305,11 @@ fn warm_oom_policy() {
     let e = check_lowering(&o, &mut open(Memory::Bytes(min_d1)), None).unwrap_err();
     assert!(e.contains("startup") && e.contains("phase=prefill, rows=2"));
     check_lowering(&o, &mut open(Memory::Bytes(min_p2)), None).unwrap();
+    o.flag("--warm-buckets", "1".into()).unwrap();
+    check_lowering(&o, &mut open(Memory::Bytes(min_d1)), None).unwrap();
+    o.warm_buckets.clear();
+    assert!(o.switch("--no-warm") && o.switch("--explain-lowering"));
+    check_lowering(&o, &mut p, None).unwrap();
     let errs = both(pair(), |_, ranks| {
         let (s, mut o) = (host_settings(), spec_opts(ranks, 4, Vec::new()));
         let mut rf = Recipe::default();

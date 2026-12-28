@@ -343,14 +343,15 @@ pub(super) fn warm_drafter(
     engine: &Engine,
     drafter: &mut Drafter,
 ) -> Result<(), String> {
-    if !(o.warm || tessera_engine::check::active()) {
+    let Some(only) = super::generate::warm_selection(o) else {
         return Ok(());
-    }
+    };
     phase(&o.progress, "warm drafter", |_| {
         drafter
-            .warm(engine.chunk(o.max_batch_rows))
+            .warm_buckets(engine.chunk(o.max_batch_rows), only)
             .map_err(|e| e.to_string())?;
-        if o.knobs().get("spec", "draft_chain").unwrap_or(1) > 1 {
+        // Chain plans use picks rather than rows.
+        if only.is_empty() && o.knobs().get("spec", "draft_chain").unwrap_or(1) > 1 {
             let refill = o.knobs().get("spec", "chain_refill").unwrap_or(0) != 0;
             drafter
                 .warm_chain(o.slots, refill)

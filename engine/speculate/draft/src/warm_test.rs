@@ -9,8 +9,12 @@ fn warm_drafter_deep_sampled() {
     let sp = spec(16, 16, 2, true);
     let g = dflash::stepper::<()>(&dflash::Config::toy(&sp, 4, 0, 2, 32768));
     let mut dr = loaded(&g, 32768, 4, 43, &Settings::default());
+    let initial = dr.cached_plans();
+    dr.warm_buckets(1024, &[4]).unwrap();
+    let partial = dr.cached_plans();
     dr.warm(1024).unwrap();
     let warmed = dr.cached_plans();
+    assert!(initial < partial && partial < warmed);
     let w = dr.tap_width();
     let (w_gumbel, w_mixed) = (
         dr.draft_wants_for(true, false),

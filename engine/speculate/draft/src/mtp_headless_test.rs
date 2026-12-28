@@ -132,7 +132,11 @@ fn mla_draft_parity_tp1() {
     t_host.set_ple(PleStore::open(ple).unwrap());
     let mut dr_full = open_mtp(fg, 24, &ft, &s, None);
     let mut dr_head = open_mtp(mg, 24, &ht, &s, None);
+    let initial = dr_full.core.plans.len();
+    dr_full.warm_buckets(8, &[4]).unwrap();
+    let partial = dr_full.core.plans.len();
     dr_full.warm(8).unwrap();
+    assert!(initial < partial && partial < dr_full.core.plans.len());
     let toks = [3u32, 9, 4, 11];
     let taps = noise_taps(55, toks.len() * cfg.stack.hidden as usize);
     let (wf, wh) = (dr_full.wants(), dr_head.wants());

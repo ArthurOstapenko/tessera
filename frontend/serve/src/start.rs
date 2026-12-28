@@ -56,6 +56,7 @@ pub(crate) const ENGINE_FLAGS: &[&str] = &[
     "[--max-model-len <tokens>]",
     "[--slots <n>]",
     "[--max-batch-rows <n>]",
+    "[--no-warm | --warm-buckets <rows,...>]",
     "[--layers <n>]",
     "[--dtype <spot>=<dtype>]...",
     "[--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
@@ -169,6 +170,8 @@ pub struct Options {
     pub require_fast_path: bool,
     /// Warm plans and report lowering at load.
     pub warm: bool,
+    /// Row counts to warm. Empty selects all buckets.
+    pub warm_buckets: Vec<usize>,
     /// Weights may page from the host or load by stage.
     pub allow_weight_streaming: bool,
     /// Copy paged weights to VRAM ahead of their reader.
@@ -253,6 +256,7 @@ impl Default for Options {
             explain_lowering: false,
             require_fast_path: false,
             warm: true,
+            warm_buckets: Vec::new(),
             allow_weight_streaming: false,
             stage_weights: false,
             reads: None,
@@ -344,6 +348,7 @@ impl Options {
             "--reject-unknown-fields" => self.strict = true,
             "--require-favored" => self.require_favored = true,
             "--explain-lowering" => self.explain_lowering = true,
+            "--no-warm" if self.warm_buckets.is_empty() => self.warm = false,
             "--require-fast-path" => self.require_fast_path = true,
             "--allow-weight-streaming" => self.allow_weight_streaming = true,
             "--stage-weights" => self.stage_weights = true,
@@ -380,6 +385,10 @@ impl Options {
             "--slots" => self.slots = value.parse().ok()?,
             "--max-batch-rows" => {
                 self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
+            }
+            "--warm-buckets" if self.warm => {
+                let rows = value.split(',').map(|s| s.parse().ok().filter(|&n| n > 0));
+                self.warm_buckets = rows.collect::<Option<_>>()?;
             }
             "--kv-dtype" => {
                 self.kv_dtype = Some(form_name(&value, tessera_engine::form::kept_writable)?)

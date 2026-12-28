@@ -267,45 +267,45 @@ impl MtpDrafter {
 
     /// Warms MTP drafter plans across decode and catchup row buckets.
     pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
+        self.warm_buckets(max_rows, &[])
+    }
+
+    /// Warms selected rows. Empty selects all buckets.
+    pub fn warm_buckets(&mut self, max_rows: usize, only: &[usize]) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
         let mut want_list = vec![Wants::NONE, self.wants()];
         want_list.extend(self.wants_conf().map(|(w, _)| w));
         let (mut plans, mut jobs) = (Vec::new(), Vec::new());
         let c = &mut self.core;
+        let (slots, dyn_dims) = (c.slots, &[Context, Segments]);
         for filled in mtp_buckets(cap).into_iter().rev() {
+            if !only.is_empty() && !only.contains(&filled) {
+                continue;
+            }
+            let max_s = slots.min(filled).next_power_of_two().min(slots);
             for &wants in &want_list {
                 let headed = self.has_head && wants != Wants::NONE;
                 let cap_p = if headed {
-                    mtp_row_bucket(c.slots.min(filled)).min(filled)
+                    mtp_row_bucket(slots.min(filled)).min(filled)
                 } else {
                     1
                 };
-                let max_s = c.slots.min(filled).next_power_of_two().min(c.slots);
                 for picks in mtp_buckets(cap_p) {
-                    let mut segs = if headed {
-                        picks.next_power_of_two().min(c.slots)
-                    } else {
-                        1
-                    };
-                    let seg_hi = if headed { segs } else { max_s };
+                    let seg_h = picks.next_power_of_two().min(slots);
+                    let (mut segs, seg_hi) = if headed { (seg_h, seg_h) } else { (1, max_s) };
                     loop {
                         let sizes = [
-                            (Seqs, c.slots as u64),
+                            (Seqs, slots as u64),
                             (Rows, filled as u64),
                             (Context, context_bucket(filled, c.context)),
                             (Segments, segs as u64),
                             (Picks, picks as u64),
                         ];
                         let sz = &sizes[..if self.has_head { 5 } else { 4 }];
-                        let (p, _) = c.plans.wanting_shared(
-                            &c.graph,
-                            0,
-                            wants,
-                            sz,
-                            &[Context, Segments],
-                            &c.device,
-                        )?;
+                        let (p, _) = c
+                            .plans
+                            .wanting_shared(&c.graph, 0, wants, sz, dyn_dims, &c.device)?;
                         if plans.last().is_none_or(|q| !std::sync::Arc::ptr_eq(q, &p)) {
                             c.runner.gather(&p, &mut jobs);
                             plans.push(p);

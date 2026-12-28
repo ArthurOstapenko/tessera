@@ -73,6 +73,11 @@ impl Drafter {
 
     /// Warms drafter plans across solo, batched, sampled, and deep-context buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
+        self.warm_buckets(max_prefill, &[])
+    }
+
+    /// Warms selected rows. Empty selects all buckets.
+    pub fn warm_buckets(&mut self, max_prefill: usize, only: &[usize]) -> Result<(), Error> {
         if let Some(steps) = self.core.runner.sync_cache_budget()? {
             self.core.plans.set_max_steps(steps);
         }
@@ -133,6 +138,13 @@ impl Drafter {
         self.push_ctx_pre_items(&prefill_buckets, &mut items);
         self.push_cached_warm_items(&mut items);
         self.push_overlap_warm_items(&solo_wants, &mut items);
+        if !only.is_empty() {
+            items.retain(|(_, _, sizes)| {
+                sizes
+                    .iter()
+                    .any(|&(dim, n)| dim == Rows && only.contains(&(n as usize)))
+            });
+        }
 
         let graph = &self.core.graph;
         let specs: Vec<PlanSpec<'_>> = items
