@@ -163,6 +163,22 @@ fn spec_load(
     let load = Load::new(&options, INFO, &slot, step, None, &turns);
     check(&load, &mut engine, (&g, &recipe), &slot);
 }
+/// The sizing dry run leaves the recall store closed.
+#[test]
+fn sizing_store_unlocked() {
+    let dir = tessera_testkit::Scratch::new("sizing-recall");
+    let (mut options, rs) = (Options::default(), dir.join("rs").display().to_string());
+    options.given.insert("--recall-store", vec![rs]);
+    let (slot, open) = (Arc::new(OnceLock::new()), Arc::new(Open::default()));
+    let (step, turns) = (
+        Progress::new(open).step("m", Unit::Items, None),
+        Turns::new(RULES),
+    );
+    let load = Load::new(&options, INFO, &slot, step, None, &turns);
+    let _sizing = tessera_engine::sizer::sizing();
+    let got = crate::recall::open(&load, &host_settings()).unwrap();
+    assert!(got.is_some() && !dir.join("rs").exists());
+}
 /// Answers that each take three steps.
 #[derive(Default)]
 struct Answers {

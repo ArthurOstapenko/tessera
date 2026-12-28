@@ -63,9 +63,12 @@ pub(crate) fn open(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Re
     if load.options.ranks.follows() {
         return Ok(None);
     }
-    let mut cfg = match store_dir {
-        Some(dir) => RecallConfig::cold(dir),
-        None => RecallConfig::sysmem(),
+    // Sizing keeps records in memory, so the load can lock.
+    let sizing = tessera_engine::sizer::counting();
+    let (mut cfg, tier) = match store_dir {
+        Some(dir) if !sizing => (RecallConfig::cold(dir), tier),
+        Some(_) if tier == RecallTier::Nvme => (RecallConfig::sysmem(), RecallTier::Sysmem),
+        _ => (RecallConfig::sysmem(), tier),
     };
     cfg.tier = tier;
     cfg.lru_bytes = if tier == RecallTier::Nvme {
