@@ -17,7 +17,7 @@ impl Dialect {
         match backend {
             Backend::Metal => Dialect::Metal,
             Backend::Cuda | Backend::Rocm => Dialect::Cuda,
-            Backend::Intel => Dialect::OpenCl,
+            Backend::Intel | Backend::Ax8860 => Dialect::OpenCl,
         }
     }
 

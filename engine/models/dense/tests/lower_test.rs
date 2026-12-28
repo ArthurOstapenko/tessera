@@ -709,7 +709,9 @@ fn mla_int4_runs() {
             let mla = match b {
                 Backend::Metal => "mla_metal",
                 Backend::Cuda => "fast_mla_attend",
-                Backend::Rocm | Backend::Intel => panic!("no MLA kernel for {b:?}"),
+                Backend::Rocm | Backend::Intel | Backend::Ax8860 => {
+                    panic!("no MLA kernel for {b:?}")
+                }
             };
             assert_eq!(count(&plan, mla), 2, "{b:?}");
         }

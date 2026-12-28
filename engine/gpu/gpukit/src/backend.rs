@@ -49,6 +49,7 @@ pub fn ready(backend: Backend) -> bool {
         Backend::Cuda => cuda_ready(),
         Backend::Rocm => rocm_ready(),
         Backend::Intel => intel_ready(),
+        Backend::Ax8860 => false,
     }
 }
 
@@ -64,6 +65,7 @@ pub fn built(backend: Backend) -> bool {
         Backend::Cuda => cfg!(feature = "cuda"),
         Backend::Rocm => cfg!(feature = "rocm"),
         Backend::Intel => cfg!(feature = "intel"),
+        Backend::Ax8860 => false,
     }
 }
 
@@ -95,6 +97,7 @@ fn present(backend: Backend) -> bool {
         Backend::Rocm => any(&["/dev/kfd"]),
         // Common Intel display devices must not stop a CPU run.
         Backend::Intel => false,
+        Backend::Ax8860 => any(&["/opt/lib/libax_engine.so"]),
     }
 }
 

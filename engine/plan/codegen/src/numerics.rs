@@ -59,7 +59,7 @@ impl Precision {
             Backend::Metal => Self::METAL,
             Backend::Cuda => Self::CUDA,
             Backend::Rocm => Self::HIP,
-            Backend::Intel => Self::EXACT,
+            Backend::Intel | Backend::Ax8860 => Self::EXACT,
         }
     }
 

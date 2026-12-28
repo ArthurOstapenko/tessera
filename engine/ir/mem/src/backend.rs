@@ -8,6 +8,7 @@ pub enum Backend {
     Cuda,
     Rocm,
     Intel,
+    Ax8860,
 }
 
 impl std::fmt::Display for Backend {
@@ -86,6 +87,13 @@ const FACTS: ByBackend<Facts> = ByBackend([
         persistent: false,
         pins: false,
     },
+    Facts {
+        name: "ax8860",
+        extension: "axmodel",
+        define: "TESSERA_AX8860",
+        persistent: false,
+        pins: false,
+    },
 ]);
 
 /// Kernel files shared by Metal, CUDA and ROCm.
@@ -93,15 +101,21 @@ const SHARED: &str = "kernel";
 
 impl Backend {
     /// In the order `ByBackend` holds them.
-    pub const ALL: &'static [Backend] =
-        &[Backend::Metal, Backend::Cuda, Backend::Rocm, Backend::Intel];
+    pub const ALL: &'static [Backend] = &[
+        Backend::Metal,
+        Backend::Cuda,
+        Backend::Rocm,
+        Backend::Intel,
+        Backend::Ax8860,
+    ];
 
     pub const fn others(self) -> &'static [Self] {
         match self {
-            Self::Metal => &[Self::Cuda, Self::Rocm, Self::Intel],
-            Self::Cuda => &[Self::Metal, Self::Rocm, Self::Intel],
-            Self::Rocm => &[Self::Metal, Self::Cuda, Self::Intel],
-            Self::Intel => &[Self::Metal, Self::Cuda, Self::Rocm],
+            Self::Metal => &[Self::Cuda, Self::Rocm, Self::Intel, Self::Ax8860],
+            Self::Cuda => &[Self::Metal, Self::Rocm, Self::Intel, Self::Ax8860],
+            Self::Rocm => &[Self::Metal, Self::Cuda, Self::Intel, Self::Ax8860],
+            Self::Intel => &[Self::Metal, Self::Cuda, Self::Rocm, Self::Ax8860],
+            Self::Ax8860 => &[Self::Metal, Self::Cuda, Self::Rocm, Self::Intel],
         }
     }
 

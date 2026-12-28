@@ -2982,6 +2982,7 @@
     "cuda",
     "rocm",
     "intel",
+    "ax8860",
     "host"
   ],
   "recipe": {

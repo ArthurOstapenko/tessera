@@ -26,6 +26,7 @@ const BACKEND_METAL: u8 = 1;
 const BACKEND_CUDA: u8 = 2;
 const BACKEND_ROCM: u8 = 3;
 const BACKEND_INTEL: u8 = 4;
+const BACKEND_AX8860: u8 = 5;
 
 /// Physical transport and link speed resolved for a rank mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -296,6 +297,7 @@ fn encode_backend(gpu: Option<Backend>) -> u8 {
         Some(Backend::Cuda) => BACKEND_CUDA,
         Some(Backend::Rocm) => BACKEND_ROCM,
         Some(Backend::Intel) => BACKEND_INTEL,
+        Some(Backend::Ax8860) => BACKEND_AX8860,
     }
 }
 
