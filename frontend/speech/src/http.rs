@@ -668,7 +668,7 @@ fn prepare_speech(
     };
     let first_rows = chunk_rows(
         tokens.as_ref(),
-        model.info.context,
+        speech_ctx,
         info,
         &chunks[0],
         &refs,
@@ -682,7 +682,7 @@ fn prepare_speech(
         stream,
         mode: PreparedMode::Drama3 {
             tokens,
-            context: model.info.context,
+            context: speech_ctx,
             chunks,
             refs,
             history,
