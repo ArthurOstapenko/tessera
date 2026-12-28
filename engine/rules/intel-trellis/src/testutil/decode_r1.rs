@@ -1,7 +1,6 @@
 //! Parity harness for the rows=1 split-K decode kernel.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::process::Command;
 
 const BLOCK: usize = 128;
@@ -10,110 +9,6 @@ const K: usize = 1024;
 const K2: u32 = 8;
 const BOOK: u32 = 3;
 const SCALE: f64 = 1774.0 / 262144.0;
-
-// f32 to f16 bits, nearest even, inf on overflow.
-fn f32_to_f16(v: f32) -> u16 {
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let mag = b & 0x7FFF_FFFF;
-    if mag > 0x7F80_0000 {
-        return 0x7E00;
-    }
-    if mag >= 0x4780_0000 {
-        return sign | 0x7C00;
-    }
-    let e = (mag >> 23) as i32;
-    if e < 102 {
-        return sign;
-    }
-    if e >= 113 {
-        let mut mant = (mag & 0x7F_FFFF) >> 13;
-        let rem = mag & 0x1FFF;
-        if rem > 0x1000 || (rem == 0x1000 && mant & 1 != 0) {
-            mant += 1;
-            if mant == 0x400 {
-                return sign | (((e as u16) - 111) << 10);
-            }
-        }
-        return sign | (((e as u16) - 112) << 10) | mant as u16;
-    }
-    let m = (mag & 0x7F_FFFF) | 0x80_0000;
-    let sh = 126 - e;
-    let mut n = m >> sh;
-    let rem = m & ((1 << sh) - 1);
-    let hmid = 1 << (sh - 1);
-    if rem > hmid || (rem == hmid && n & 1 != 0) {
-        n += 1;
-    }
-    sign | n as u16
-}
-
-// f16 bits to f32, subnormals included.
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let ae = i32::from((h >> 10) & 0x1F);
-    let am = f32::from(h & 0x3FF);
-    let mag = match ae {
-        0 => am * 2.0f32.powi(-24),
-        0x1F => {
-            return if am != 0.0 {
-                f32::NAN
-            } else {
-                sign * f32::INFINITY
-            };
-        }
-        _ => (1024.0 + am) * 2.0f32.powi(ae - 25),
-    };
-    sign * mag
-}
-
-// The kernel's branchless e4m3-width narrow of one f16.
-fn te4m3_fast(h: u16) -> f32 {
-    let hh = u32::from(h);
-    let r = ((hh + 0x003F + ((hh >> 7) & 1)) & 0xFF80) as u16;
-    let x = f16_to_f32(h);
-    let t = f16_to_f32(f32_to_f16(f16_to_f32(f32_to_f16(x.abs() + 2.0)) - 2.0));
-    let s = if x.is_sign_negative() { -t } else { t };
-    if hh & 0x7C00 < 0x2400 {
-        s
-    } else {
-        f16_to_f32(r)
-    }
-}
-
-// The same narrow written as rounding, for parity.
-fn te4m3_ref(h: u16) -> f32 {
-    let ae = (h >> 10) & 0x1F;
-    let am = h & 0x3FF;
-    if ae == 0x1F {
-        return if am == 0 { f16_to_f32(h) } else { f32::NAN };
-    }
-    if ae >= 9 {
-        let mut mant = am >> 7;
-        let rem = am & 0x7F;
-        if rem > 0x40 || (rem == 0x40 && mant & 1 != 0) {
-            mant += 1;
-        }
-        let ae = ae + (mant >> 3);
-        if ae >= 0x1F {
-            return f16_to_f32((h & 0x8000) | 0x7C00);
-        }
-        return f16_to_f32((h & 0x8000) | (ae << 10) | ((mant & 7) << 7));
-    }
-    // Magnitudes under 2^-6 land on the 2^-9 grid.
-    let x = f64::from(f16_to_f32(h).abs());
-    let grid = x * 512.0;
-    let floor = grid.floor();
-    let frac = grid - floor;
-    let odd = (floor as i64) & 1 != 0;
-    let q = if frac > 0.5 || (frac == 0.5 && odd) {
-        floor + 1.0
-    } else {
-        floor
-    };
-    let s = (q / 512.0) as f32;
-    if h & 0x8000 != 0 { -s } else { s }
-}
 
 // Stream slot of tile element `(r, c)`.
 fn tslot(r: usize, c: usize) -> u32 {
@@ -329,39 +224,16 @@ pub fn wht_window_parity() {
     }
 }
 
-/// Checks the branchless e4m3 narrow against its rounding form.
-pub fn narrow_parity() {
-    let mut cases = Vec::new();
-    for ae in 0u16..=0x1E {
-        for am in [0u16, 1, 0x40, 0x7F, 0x1FF, 0x3FF] {
-            cases.push((ae << 10) | am);
-            cases.push(0x8000 | (ae << 10) | am);
-        }
-    }
-    for h in cases {
-        let got = te4m3_fast(h).to_bits();
-        let want = te4m3_ref(h).to_bits();
-        assert_eq!(got, want, "narrow {h:#06x}");
-    }
-    assert!(te4m3_fast(0x7E00).is_nan() && te4m3_fast(0xFE00).is_nan());
-    assert_eq!(te4m3_fast(0x7C00), f32::INFINITY);
-    assert_eq!(te4m3_fast(0xFC00), f32::NEG_INFINITY);
-    assert_eq!(te4m3_fast(0x0001).to_bits(), 0);
-    assert_eq!(te4m3_fast(0x8001).to_bits(), 0x8000_0000);
-    assert_eq!(te4m3_fast(0x3C7F).to_bits(), f16_to_f32(0x3C80).to_bits());
-    assert_eq!(te4m3_fast(0x3C01).to_bits(), f16_to_f32(0x3C00).to_bits());
-}
-
 /// Compiles split and red kernels and checks `.ze_info` counters.
 pub fn ocloc_ze_info_gates() {
     if Command::new("ocloc").arg("--version").output().is_err() {
         return;
     }
     let tag = std::process::id();
-    let src = Path::new("/tmp").join(format!("decode_r1_gate_{tag}.cl"));
-    let out = Path::new("/tmp").join(format!("decode_r1_gate_{tag}"));
-    let bin = Path::new("/tmp").join(format!("decode_r1_gate_{tag}_bmg.bin"));
-    std::fs::write(&src, crate::dense_meta(8, 0, 1, 8, 0, false).0).expect("write source");
+    let src = tessera_testkit::scratch(&format!("decode_r1_gate_{tag}.cl"));
+    let out = tessera_testkit::scratch(&format!("decode_r1_gate_{tag}"));
+    let bin = tessera_testkit::scratch(&format!("decode_r1_gate_{tag}_bmg.bin"));
+    std::fs::write(&src, crate::dense_meta(8, 0, 1, 8, 0, 1, false).0).expect("write source");
     let args = [
         "compile",
         "-file",
@@ -380,7 +252,7 @@ pub fn ocloc_ze_info_gates() {
             .expect("readelf");
         text = String::from_utf8_lossy(&dump.stdout).into_owned();
     }
-    let spv = Path::new("/tmp").join(format!("decode_r1_gate_{tag}_bmg.spv"));
+    let spv = tessera_testkit::scratch(&format!("decode_r1_gate_{tag}_bmg.spv"));
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&bin);
     let _ = std::fs::remove_file(&spv);

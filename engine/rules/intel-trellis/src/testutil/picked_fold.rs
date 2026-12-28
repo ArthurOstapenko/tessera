@@ -1,7 +1,6 @@
 //! Fold checks: plan gating, bit parity and the Xe2 gate.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 
 use tessera_graph::DimName::Rows;
@@ -92,7 +91,7 @@ pub fn fold_k3_narrow() {
 
 /// The Xe2 gate: no spill, scratch or private memory.
 pub fn fold_k3_fits() {
-    let root = PathBuf::from("/tmp").join(format!("tessera-picked-fold-{}", std::process::id()));
+    let root = tessera_testkit::scratch(&format!("tessera-picked-fold-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("gate dir");
     for stripes in [11usize, 5] {

@@ -399,7 +399,7 @@ pub fn route_order_stable() {
 
 /// Compiles the route source with `ocloc`.
 fn ocloc_route(pair: u32) -> Option<(String, PathBuf, PathBuf)> {
-    let dir = Path::new("/tmp").join(format!("tessera-route-{pair}-{}", std::process::id()));
+    let dir = tessera_testkit::scratch(&format!("tessera-route-{pair}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     let file = dir.join("kernel.cl");
     std::fs::write(&file, format!("#define PRE_PAIR {pair}\n{ROUTE}")).ok()?;

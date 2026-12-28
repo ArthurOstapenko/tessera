@@ -137,13 +137,13 @@ fn rows_round_up() {
 
 #[test]
 fn dense_sources_specialize() {
-    let (text, entry) = dense_meta(8, 1, 4, 1, 0, false);
+    let (text, entry) = dense_meta(8, 1, 4, 1, 0, 0, false);
     assert_eq!(entry, "intel_trellis_k8_b1_r4");
     assert!(text.contains("#define TRELLIS_K2 8u") && text.contains("#define TRELLIS_BOOK 1u"));
     assert!(text.contains("#define TRELLIS_ROWS 4u") && text.contains(entry));
     assert!(text.contains("kernel void INTEL_TRELLIS_ENTRY("));
-    assert_eq!(dense_meta(8, 1, 4, 1, 0, false).1, entry);
-    assert_ne!(dense_meta(8, 1, 8, 1, 0, false).1, entry);
+    assert_eq!(dense_meta(8, 1, 4, 1, 0, 0, false).1, entry);
+    assert_ne!(dense_meta(8, 1, 8, 1, 0, 0, false).1, entry);
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn kernels_stay_portable() {
     for text in [
         fc1_meta(4, 0, 4, 0),
         down_meta(4, 0),
-        dense_meta(4, 0, 1, 1, 0, false).0,
+        dense_meta(4, 0, 1, 1, 0, 0, false).0,
     ] {
         assert!(!text.contains("__global__") && !text.contains("hip") && !text.contains("__shfl"));
         assert!(text.contains("intel_reqd_sub_group_size(16)"));
@@ -394,7 +394,7 @@ fn dense_cap_reaches_sixteen() {
     let mut k = Knobs::default();
     assert_eq!((DenseTune::of(&k).max_rows(), MAX_ROWS), (16, 16));
     assert_eq!((rows_for(9), rows_for(16)), (16, 16));
-    let (t, e) = dense_meta(8, 1, 16, 1, 0, false);
+    let (t, e) = dense_meta(8, 1, 16, 1, 0, 0, false);
     assert!(e == "intel_trellis_k8_b1_r16" && t.contains("#define TRELLIS_ROWS 16u"));
     k.set("intel_trellis_mma:max_rows", 12).unwrap();
     assert_eq!(DenseTune::of(&k).max_rows(), 12);
@@ -419,22 +419,25 @@ fn dense_stripes_clamp() {
         ),
         (8, 4)
     );
-    let (txt, entry) = dense_meta(8, 0, 1, 4, 0, false);
+    let (txt, entry) = dense_meta(8, 0, 1, 4, 0, 0, false);
     assert_eq!(entry, "intel_trellis_k8_b0_r1_s4");
     assert!(txt.contains("#define TRELLIS_KSTRIPES 4u"));
     assert!(txt.contains("#define TRELLIS_SPLIT 1u"));
     assert!(txt.contains("#define INTEL_TRELLIS_ENTRY_RED intel_trellis_k8_b0_r1_s4_red"));
     assert!(
-        !dense_meta(8, 0, 1, 1, 0, false)
+        !dense_meta(8, 0, 1, 1, 0, 0, false)
             .0
             .contains("TRELLIS_SPLIT 1u")
     );
     assert_eq!(
-        dense_meta_red(8, 0, 1, 4, 0, false).1,
+        dense_meta_red(8, 0, 1, 4, 0, 0, false).1,
         "intel_trellis_k8_b0_r1_s4_red"
     );
-    assert_eq!(dense_meta(8, 0, 1, 1, 0, false).1, "intel_trellis_k8_b0_r1");
-    let (dt, de) = dense_meta(8, 0, 1, 4, 1, false);
+    assert_eq!(
+        dense_meta(8, 0, 1, 1, 0, 0, false).1,
+        "intel_trellis_k8_b0_r1"
+    );
+    let (dt, de) = dense_meta(8, 0, 1, 4, 1, 0, false);
     assert!(de == "intel_trellis_k8_b0_r1_s4_d2" && dt.contains("#define TRELLIS_TILE_READ 1u"));
 }
 
@@ -469,7 +472,7 @@ fn dense_tile_read_gates() {
 
 #[test]
 fn dense_split_keeps_registers() {
-    let (text, entry) = dense_meta(8, 0, 1, 8, 1, false);
+    let (text, entry) = dense_meta(8, 0, 1, 8, 1, 0, false);
     assert_eq!(entry, "intel_trellis_k8_b0_r1_s8_d2");
     assert!(text.contains("mix_wht128_reg("));
     assert!(text.contains("local float red[8][128];"));
@@ -668,7 +671,7 @@ fn multi_stripes_knob_zero() {
             );
             if entries[0] == format!("intel_trellis_k8_b2_r{rows}") {
                 assert_eq!(entries, vec![format!("intel_trellis_k8_b2_r{rows}")]);
-                assert_eq!(plan_text(&p), dense_meta(8, 2, rows, 1, 0, false).0);
+                assert_eq!(plan_text(&p), dense_meta(8, 2, rows, 1, 0, 1, false).0);
             } else {
                 assert!(entries[0].starts_with("linear_trellis"), "{entries:?}");
             }
@@ -766,4 +769,50 @@ fn multi_stripes_all_rows() {
             }
         }
     }
+}
+
+#[test]
+fn pair_decode_knob_chip() {
+    let mut k = Knobs::default();
+    let target = |chip: &'static str| tessera_lower::module::Target { rows: 1, chip };
+    assert_eq!(DenseTune::of(&k).pair_decode(), 0);
+    assert_eq!(DenseTune::at(&k, target("0xe223")).pair_decode(), 1);
+    assert_eq!(DenseTune::at(&k, target("0xe20b")).pair_decode(), 0);
+    k.set("intel_trellis_mma:pair_decode", 1).unwrap();
+    assert_eq!(DenseTune::at(&k, target("0xe20b")).pair_decode(), 1);
+    assert_eq!(DenseTune::at(&k, target("0xe223")).pair_decode(), 1);
+    k.set("intel_trellis_mma:pair_decode", 0).unwrap();
+    assert_eq!(DenseTune::at(&k, target("0xe223")).pair_decode(), 0);
+}
+
+#[test]
+fn pair_decode_plan_chip() {
+    let one = dense_plan_fav(1, 2560, 128, None, true);
+    assert!(plan_text(&one).contains("#define TRELLIS_PAIR_DECODE 1u"));
+    let off = dense_plan_fav(1, 2560, 128, Some("intel_trellis_mma:pair_decode=0"), true);
+    assert!(plan_text(&off).contains("#define TRELLIS_PAIR_DECODE 0u"));
+    let multi = dense_plan_fav(4, 2560, 128, None, true);
+    assert!(plan_text(&multi).contains("#define TRELLIS_PAIR_DECODE 1u"));
+    // Another chip keeps the per-row decode.
+    let form = named("trellis_k4_pmcgx").expect("a trellis form");
+    let pins = Pins::all(form).activations(F32_FORM).outputs(F32_FORM);
+    let dev = Device::default()
+        .on(crate::testutil::other_intel())
+        .pinned(pins)
+        .favoring("intel_trellis_mma");
+    let g = linear(&[Dim::bounded(Rows, 16)], 2560, 128);
+    let other = lower(&g, 0, &[(Rows, 1)], &dev).expect("a plan");
+    assert!(plan_text(&other).contains("#define TRELLIS_PAIR_DECODE 0u"));
+}
+
+#[test]
+fn pair_decode_kill() {
+    let off = dense_plan_fav(1, 2560, 128, Some("intel_trellis_mma:pair_decode=0"), true);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("TESSERA_DISABLE_TRELLIS_PAIR_DECODE", "1") };
+    let killed = dense_plan_fav(1, 2560, 128, None, true);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::remove_var("TESSERA_DISABLE_TRELLIS_PAIR_DECODE") };
+    assert_eq!(plan_entries(&killed), plan_entries(&off));
+    assert_eq!(plan_text(&killed), plan_text(&off));
 }

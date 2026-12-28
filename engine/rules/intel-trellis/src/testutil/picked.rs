@@ -1,6 +1,6 @@
 //! Picked decode checks: source gates, plan shapes and bit parity.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use tessera_graph::DimName::Rows;
@@ -99,7 +99,7 @@ fn picked_source(k2: u32, book: u32, stripes: usize) -> String {
 
 /// Every codebook, window and stripe count fits the register budget.
 pub fn picked_variant_fits() {
-    let root = PathBuf::from("/tmp").join(format!("tessera-picked75-{}", std::process::id()));
+    let root = tessera_testkit::scratch(&format!("tessera-picked75-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("temp dir");
     for k2 in [4u32, 6, 8] {
@@ -817,7 +817,7 @@ pub fn check_qwen4_split_fits(plan: &Plan) {
         panic!("the picked split is a fixed source");
     };
     let text = text[tessera_lower::Backend::Intel];
-    let root = PathBuf::from("/tmp").join(format!("tessera-picked-qwen4-{}", std::process::id()));
+    let root = tessera_testkit::scratch(&format!("tessera-picked-qwen4-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("case dir");
     let file = root.join("kernel.cl");

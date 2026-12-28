@@ -306,6 +306,18 @@ kernel void INTEL_TRELLIS_ENTRY(
             w1 = (lane + 16u) < wc ? tw[lane + 16u] : 0u;
 #endif
 #if TRELLIS_ROWS == 1u
+#if TRELLIS_PAIR_DECODE && TRELLIS_PAIR_FAST(TRELLIS_BOOK, TRELLIS_ROWS)
+#pragma unroll
+            for (uint r = 0u; r < 16u; r += 4u) {
+                float v0, v1, v2, v3;
+                TRELLIS_DEC2(TRELLIS_WORD, r, w0, w1, wc, st_sh, book, c, k2, v0, v1);
+                TRELLIS_DEC2(TRELLIS_WORD, r + 2u, w0, w1, wc, st_sh, book, c, k2, v2, v3);
+                a0 = fma(v0, sa[0][sg_k][(t << 4u) + r + 0u], a0);
+                a1 = fma(v1, sa[0][sg_k][(t << 4u) + r + 1u], a1);
+                a2 = fma(v2, sa[0][sg_k][(t << 4u) + r + 2u], a2);
+                a3 = fma(v3, sa[0][sg_k][(t << 4u) + r + 3u], a3);
+            }
+#else
 #pragma unroll
             for (uint r = 0u; r < 16u; r += 4u) {
                 float v0, v1, v2, v3;
@@ -318,6 +330,22 @@ kernel void INTEL_TRELLIS_ENTRY(
                 a2 = fma(v2, sa[0][sg_k][(t << 4u) + r + 2u], a2);
                 a3 = fma(v3, sa[0][sg_k][(t << 4u) + r + 3u], a3);
             }
+#endif
+#else
+#if TRELLIS_PAIR_DECODE && TRELLIS_PAIR_FAST(TRELLIS_BOOK, TRELLIS_ROWS)
+#pragma unroll 2
+            for (uint r = 0u; r < 16u; r += 2u) {
+                float v0, v1;
+                TRELLIS_DEC2(TRELLIS_WORD, r, w0, w1, wc, st_sh, book, c, k2, v0, v1);
+#pragma unroll
+                for (uint mm = 0u; mm < TRELLIS_ROWS; mm++) {
+                    acc[mm] = fma(v0, sa[mm][sg_k][(t << 4u) + r], acc[mm]);
+                }
+#pragma unroll
+                for (uint mm = 0u; mm < TRELLIS_ROWS; mm++) {
+                    acc[mm] = fma(v1, sa[mm][sg_k][(t << 4u) + r + 1u], acc[mm]);
+                }
+            }
 #else
 #pragma unroll 4
             for (uint r = 0u; r < 16u; r++) {
@@ -328,6 +356,7 @@ kernel void INTEL_TRELLIS_ENTRY(
                     acc[mm] = fma(v, sa[mm][sg_k][(t << 4u) + r], acc[mm]);
                 }
             }
+#endif
 #endif
         }
         barrier(CLK_LOCAL_MEM_FENCE);

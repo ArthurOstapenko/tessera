@@ -1,9 +1,16 @@
 //! Host parity harness for multi-row dense trellis decode.
 
-use std::path::PathBuf;
 use std::process::Command;
 
+use super::picked_fold_host::clang_ready;
 use crate::{COMMON, DECODE, DECODE_MULTI};
+
+/// Half ops round as on the device.
+const HALF_ROUNDS: &[&str] = if cfg!(target_arch = "x86_64") {
+    &["-fexcess-precision=16", "-mf16c"]
+} else {
+    &[]
+};
 
 /// The dense trellis form of a half-width and book.
 pub fn dense_form(k2: u32, book: u32) -> String {
@@ -145,7 +152,11 @@ const MULTI_ROWS: [usize; 4] = [2, 4, 8, 16];
 const MULTI_SUM: &str = "acc[row][0] + acc[row][1] + acc[row][2] + acc[row][3]";
 
 /// One kernel text, helpers renamed to `tag`, plus run wrappers.
-fn section(tag: &str, (k2, book, rows, stripes): (u32, u32, usize, usize), text: &str) -> String {
+fn section(
+    tag: &str,
+    (k2, book, rows, stripes, pair): (u32, u32, usize, usize, usize),
+    text: &str,
+) -> String {
     let split = usize::from(stripes > 1);
     let chunk = crate::multi_chunk(k2, book, rows);
     let mut s = format!(
@@ -153,6 +164,7 @@ fn section(tag: &str, (k2, book, rows, stripes): (u32, u32, usize, usize), text:
          #define TRELLIS_ROWS {rows}u\n#define TRELLIS_FOLD 2u\n\
          #define TRELLIS_M_CHUNK {chunk}u\n\
          #define TRELLIS_KSTRIPES {stripes}u\n#define TRELLIS_TILE_READ 0u\n\
+         #define TRELLIS_PAIR_DECODE {pair}u\n\
          #define TRELLIS_SPLIT {split}u\n\
          #define INTEL_TRELLIS_ENTRY e_{tag}\n#define INTEL_TRELLIS_ENTRY_RED r_{tag}\n"
     );
@@ -228,7 +240,7 @@ typedef struct {
     size_t need_w = 16u + (size_t)(s->k / 16u) * (s->n / 16u) * (16u * k2);
     for (size_t i = 0; i < need_w; i++) g_w[i] = (unsigned char)(rnd() >> 24);
     memset(g_w, 0, 8u); uint side = 2u; memcpy(g_w + 8u, &side, 4u);
-    size_t part_n = (size_t)20u * 16u * max_n; memset(g_part, 0, part_n * sizeof(float)); memset(g_ref, 0, (size_t)max_m * max_n * esz); memset(g_mul, 0, (size_t)max_m * max_n * esz); unsigned long long checks = 0; for (unsigned mi = 0; mi < 1u; mi++) {
+    size_t part_n = (size_t)20u * 16u * max_n; memset(g_part, 0, part_n * sizeof(float)); memset(g_ref, 0, (size_t)max_m * max_n * esz); memset(g_mul, 0, (size_t)max_m * max_n * esz); unsigned long long checks = 0; uint ref_hash = 0u; for (unsigned mi = 0; mi < 1u; mi++) {
         (void)mi; for (unsigned r = 0; r < max_m; r++) {
             float *dst = (float *)((unsigned char *)g_ref + (size_t)r * s->n * esz); const float *xr = (const float *)((const unsigned char *)g_x + (size_t)r * s->k * xsz); unsigned ngx = s->n / 128u; if (s->split) {
                 run_grid(s->ref, xr, g_w, g_suh, g_svh, g_part, dst, 1u, s->n, s->k,
@@ -239,6 +251,7 @@ typedef struct {
                          flags, ngx, 1u);
             }
         }
+        ref_hash = 2166136261u; for (size_t i = 0; i < (size_t)max_m * s->n * esz; i++) ref_hash = (ref_hash ^ ((const unsigned char *)g_ref)[i]) * 16777619u;
         // Split shapes keep six counts. Unsplit ones take all.
         static const unsigned ms_split[] = {2u, 3u, 4u, 5u, 8u, 16u}; unsigned nms = s->split ? 6u : 15u; for (unsigned mi2 = 0; mi2 < nms; mi2++) {
             unsigned m = s->split ? ms_split[mi2] : mi2 + 2u, ngx = s->n / 128u; unsigned ri = m <= 2u ? 0u : (m <= 4u ? 1u : (m <= 8u ? 2u : 3u));
@@ -273,7 +286,7 @@ typedef struct {
             checks += (unsigned long long)m * want * 128u;
         }
     }
-    printf("PASS k2=%u book=%u checks=%llu\n", k2, book, checks); return 0;
+    printf("PASS k2=%u book=%u flags=%u shape=%s checks=%llu ref=%08x\n", k2, book, flags, s->name, checks, ref_hash); return 0;
 }
 int main(void) {
     static const Shape shapes[] = { SHAPES_ROWS }; size_t xn = (size_t)16u * 2560u; g_x = (float *)calloc(xn, sizeof(float)); g_suh = (float *)calloc(2560u, sizeof(float)); g_svh = (float *)calloc(2560u, sizeof(float)); g_part = (float *)calloc((size_t)20u * 16u * 2560u, sizeof(float)); g_ref = (float *)calloc((size_t)16u * 2560u, sizeof(float)); g_mul = (float *)calloc((size_t)16u * 2560u, sizeof(float)); g_w = (unsigned char *)calloc(16u + (size_t)160u * 160u * 16u * TEST_K2, 1u); int rc = 0; for (unsigned i = 0; i < sizeof(shapes) / sizeof(shapes[0]) && rc == 0; i++)
@@ -290,6 +303,8 @@ fn build_source(k2: u32, book: u32, flag: u32, stripes: Stripes, kernel: &str) -
     let mut s = String::from(HOST_HEAD);
     s.push_str(super::FIBER_WALK);
     s.push_str(HOST_SHIM);
+    // Paired sections need the pair helper from the common header.
+    s.push_str("#define TRELLIS_PAIR_DECODE 1u\n");
     s.push_str(&host_c(COMMON));
     let mut uniq = stripes.clone();
     uniq.sort_unstable();
@@ -303,10 +318,11 @@ fn build_source(k2: u32, book: u32, flag: u32, stripes: Stripes, kernel: &str) -
         }
     };
     for &n in &uniq {
-        s.push_str(&section(&format!("ref{n}"), (k2, book, 1, n), DECODE));
+        // Reference keeps the per-row decode: pair decode off.
+        s.push_str(&section(&format!("ref{n}"), (k2, book, 1, n, 0), DECODE));
         for &rows in variants(n) {
             let tag = format!("mul{n}_r{rows}");
-            s.push_str(&section(&tag, (k2, book, rows, n), kernel));
+            s.push_str(&section(&tag, (k2, book, rows, n, 1), kernel));
         }
     }
     let mut rows = String::new();
@@ -333,21 +349,20 @@ fn build_source(k2: u32, book: u32, flag: u32, stripes: Stripes, kernel: &str) -
     s
 }
 
-/// Compiles and runs each combo, four at a time.
-pub fn run_host_parity(combos: &[(u32, u32, u32, Stripes)]) {
-    let mut fails = Vec::new();
-    for (ok, log) in run_combos(combos, DECODE_MULTI, "host") {
-        if ok {
-            eprint!("{log}");
-        } else {
-            fails.push(log);
-        }
-    }
+/// Runs each combo, four at a time, joining passing outputs.
+pub fn run_host_parity(combos: &[(u32, u32, u32, Stripes)]) -> String {
+    let runs = run_combos(combos, DECODE_MULTI, "host");
+    let (pass, fails): (Vec<_>, Vec<_>) = runs.into_iter().partition(|r| r.0);
+    let fails: Vec<_> = fails.into_iter().map(|r| r.1).collect();
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+    pass.into_iter().map(|r| r.1).collect()
 }
 
 /// Positive control: row five sums its four lanes reversed.
 pub fn run_host_control() {
+    if !clang_ready("the multi-row host control") {
+        return;
+    }
     assert_eq!(DECODE_MULTI.matches(MULTI_SUM).count(), 1, "sum moved");
     let flipped = "acc[row][3] + acc[row][2] + acc[row][1] + acc[row][0]";
     let mutated = DECODE_MULTI.replace(
@@ -367,76 +382,45 @@ pub fn run_host_control() {
 
 /// Per combo: whether it printed PASS, and its log.
 fn run_combos(combos: &[(u32, u32, u32, Stripes)], kernel: &str, tag: &str) -> Vec<(bool, String)> {
-    let ready = Command::new("clang")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ready {
-        eprintln!("skip: clang not found");
+    if !clang_ready(tag) {
         return Vec::new();
     }
-    let dir = PathBuf::from("/tmp").join(format!("tessera-multi-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let jobs: Vec<(String, PathBuf, PathBuf)> = combos
-        .iter()
-        .map(|&(k2, book, flag, stripes)| {
-            let name = format!("k{k2}_b{book}_f{flag}");
-            let cpath = dir.join(format!("{name}.c"));
-            let bin = dir.join(&name);
-            let src = build_source(k2, book, flag, stripes, kernel);
-            std::fs::write(&cpath, src).expect("write source");
-            (name, cpath, bin)
-        })
-        .collect();
+    let opts = "-O2 -fno-unroll-loops -ffp-contract=off -Wno-unknown-pragmas \
+        -Wno-unused-function -Wno-unused-variable -Wno-unused-value -pthread -std=gnu11";
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results = std::sync::Mutex::new(Vec::<(bool, String)>::new());
+    let results = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((name, cpath, bin)) = jobs.get(i) else {
-                        break;
+                let at = || next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                while let Some(&(k2, book, flag, stripes)) = combos.get(at()) {
+                    let name = format!("multi-{tag}-k{k2}_b{book}_f{flag}");
+                    let src = build_source(k2, book, flag, stripes, kernel);
+                    let Some(run) = clang_run(&name, &src, opts) else {
+                        return;
                     };
-                    let res = compile_run(name, cpath, bin);
-                    results.lock().unwrap().push(res);
+                    let (log, err) = (
+                        String::from_utf8_lossy(&run.stdout),
+                        String::from_utf8_lossy(&run.stderr),
+                    );
+                    let flip = flag & 8 != 0;
+                    let want = if flip { " r=1 " } else { "PASS" };
+                    let ok = run.status.success() != flip && log.contains(want);
+                    results
+                        .lock()
+                        .unwrap()
+                        .push((ok, format!("{name}:\n{log}{err}")));
                 }
             });
         }
     });
-    let _ = std::fs::remove_dir_all(&dir);
     results.into_inner().unwrap()
-}
-
-/// Builds and runs one host binary.
-fn compile_run(name: &str, cpath: &PathBuf, bin: &PathBuf) -> (bool, String) {
-    let flags = "-O2 -fno-unroll-loops -ffp-contract=off -Wno-unknown-pragmas \
-        -Wno-unused-function -Wno-unused-variable -Wno-unused-value -pthread -std=gnu11";
-    let out = Command::new("clang")
-        .args(flags.split_whitespace())
-        .arg(cpath)
-        .arg("-lm")
-        .arg("-o")
-        .arg(bin)
-        .output()
-        .expect("clang");
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return (false, format!("{name} compile failed:\n{err}"));
-    }
-    let run = Command::new(bin).output().expect("run host parity");
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let ok = run.status.success() && stdout.contains("PASS");
-    let err = String::from_utf8_lossy(&run.stderr);
-    (ok, format!("{name}:\n{stdout}{err}"))
 }
 
 /// Gate-module undefs beyond `UNDEF_MULTI`.
 const UNDEF_GATE: &str = "TRELLIS_FLAG_XBF16 TRELLIS_FLAG_YBF16 TRELLIS_FLAG_TURNED \
-    TRELLIS_FOLD TRELLIS_TILE_READ TRELLIS_K2 TRELLIS_BOOK TRELLIS_ROWS TRELLIS_KSTRIPES \
-    TRELLIS_SPLIT INTEL_TRELLIS_ENTRY INTEL_TRELLIS_ENTRY_RED";
+    TRELLIS_FOLD TRELLIS_TILE_READ TRELLIS_PAIR_DECODE TRELLIS_K2 TRELLIS_BOOK TRELLIS_ROWS \
+    TRELLIS_KSTRIPES TRELLIS_SPLIT INTEL_TRELLIS_ENTRY INTEL_TRELLIS_ENTRY_RED";
 
 /// Book 2 at every stripe count, other books unsplit.
 fn gate_cases() -> Vec<(u32, usize, usize, bool)> {
@@ -449,11 +433,12 @@ fn gate_cases() -> Vec<(u32, usize, usize, bool)> {
 
 /// Every gate case, renamed to share one module.
 fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
-    let mut out = String::from(COMMON);
+    let mut out = String::from("#define TRELLIS_PAIR_DECODE 1u\n");
+    out.push_str(COMMON);
     out.push('\n');
     let mut names = Vec::new();
     for (book, rows, stripes, split) in gate_cases() {
-        let (_, entry) = crate::dense_meta(k2, book, rows, stripes, 0, true);
+        let (_, entry) = crate::dense_meta(k2, book, rows, stripes, 0, 1, true);
         let chunk = crate::multi_chunk(k2, book, rows);
         let tag = format!("b{book}_r{rows}_s{stripes}");
         out.push_str(&format!(
@@ -462,6 +447,7 @@ fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
              #define TRELLIS_M_CHUNK {chunk}u\n\
              #define TRELLIS_KSTRIPES {stripes}u\n\
              #define TRELLIS_TILE_READ 0u\n\
+             #define TRELLIS_PAIR_DECODE 1u\n\
              #define TRELLIS_SPLIT {}\n\
              #define INTEL_TRELLIS_ENTRY {entry}\n\
              #define INTEL_TRELLIS_ENTRY_RED {entry}_red\n",
@@ -494,7 +480,7 @@ pub fn ocloc_multi_gate() {
         eprintln!("ocloc unavailable, skipping the multi-row gate");
         return;
     }
-    let root = PathBuf::from("/tmp").join(format!("tessera-multi-gate-{}", std::process::id()));
+    let root = tessera_testkit::scratch(&format!("multi-gate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("gate dir");
     let fails = std::sync::Mutex::new(Vec::<String>::new());
@@ -560,4 +546,126 @@ pub fn ocloc_multi_gate() {
     let _ = std::fs::remove_dir_all(&root);
     let fails = fails.into_inner().unwrap();
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Every state each unsplit decode reads, both decoders.
+const SWEEP_C: &str = r#"
+#include <pthread.h>
+static uint g_book, g_tw1[65536];
+static unsigned long long g_bad[4];
+// The control moves one weight by one f32 ulp.
+static inline uint flip(uint a, uint b) { return SWEEP_CONTROL && a == 4097u && b == 77u; }
+// Partner states; `SWEEP_FULL` takes all 65536.
+// One bit set, one clear, ends, control, spread.
+#define OTHERS 64u
+static inline uint other(uint i) {
+    if (i < 16u) return 1u << i;
+    if (i < 32u) return 0xFFFFu ^ (1u << (i - 16u));
+    if (i < 34u) return i == 32u ? 0u : 0xFFFFu;
+    return i == 34u ? 4097u : (i * 40503u) & 0xFFFFu;
+}
+static unsigned long long few_states(uint book) {
+    unsigned long long bad = 0;
+    for (uint i = 0u; i < OTHERS; i++)
+        for (uint a = 0u, o = other(i); a < 65536u; a++) {
+            bad += as_uint(tweight_pair(a, o, book).s0) != as_uint(tweight(a, 0u, book));
+            bad += (as_uint(tweight_pair(o, a, book).s1) ^ flip(o, a)) != as_uint(tweight(a, 1u, book));
+        }
+    return bad;
+}
+static void *two_states(void *arg) {
+    uint t = (uint)(unsigned long)arg; unsigned long long bad = 0;
+    for (uint a = t; a < 65536u; a += 4u) {
+        uint w0 = as_uint(tweight(a, 0u, g_book));
+        for (uint b = 0u; b < 65536u; b++) {
+            float2 p = tweight_pair(a, b, g_book);
+            bad += as_uint(p.s0) != w0 || (as_uint(p.s1) ^ flip(a, b)) != g_tw1[b];
+        }
+    }
+    g_bad[t] = bad; return NULL;
+}
+int main(void) {
+    for (uint book = 0u; book <= 4u; book++) {
+        unsigned long long bad = 0, seen = 0;
+        if ((book == BOOK_MCG || book == BOOK_MUL1) && !SWEEP_FULL) {
+            bad = few_states(book);
+            seen = 2ull * OTHERS * 65536u;
+        } else if (book == BOOK_MCG || book == BOOK_MUL1) {
+            g_book = book; pthread_t th[4];
+            for (uint b = 0u; b < 65536u; b++) g_tw1[b] = as_uint(tweight(b, 1u, book));
+            for (unsigned long t = 0; t < 4; t++) pthread_create(&th[t], NULL, two_states, (void *)t);
+            for (uint t = 0u; t < 4u; t++) { pthread_join(th[t], NULL); bad += g_bad[t]; }
+            seen = 1ull << 32;
+        } else {
+            for (uint st = 0u; st < (1u << 20u); st++, seen++) {
+                float2 p = tweight_pair(st, st ^ 0xFFFFFu, book);
+                bad += as_uint(p.s0) != as_uint(tweight(st, 0u, book)) ||
+                       (as_uint(p.s1) ^ flip(st, 77u)) != as_uint(tweight(st, 1u, book));
+            }
+        }
+        printf("book=%u inputs=%llu bad=%llu\n", book, seen, bad);
+    }
+    // Paired books: row 2i+1 starts on row 2i's state.
+    unsigned long long pairs = 0, moved = 0;
+    for (uint book = 2u; book <= 4u; book++)
+        for (uint k2 = 3u; k2 <= 9u; k2++)
+            for (uint c = 0u; c < 16u; c++)
+                for (uint r = 0u; r < 16u; r += 2u, pairs++) {
+                    uint s0 = tstart(tslot(r, c), k2, book);
+                    uint s1 = tstart(tslot(r + 1u, c), k2, book);
+                    // The control moves one odd start.
+                    if (SWEEP_CONTROL && book == 2u && k2 == 3u && c == 0u && r == 0u) s1 += 1u;
+                    moved += s0 != s1;
+                }
+    printf("pairs=%llu moved=%llu\n", pairs, moved);
+    // Every f16 up to 448 through all three narrows.
+    uint halves = 0u, nbad = 0u;
+    for (uint h = 0u; h < 65536u; h++) {
+        if ((h & 0x7FFFu) > 0x5F00u) continue;
+        float one = te4m3_fast_f16(h);
+        float2 two = te4m3_fast_f16x2((h << 16u) | h);
+        uint want = as_uint(te4m3(h)) ^ flip(h, 77u);
+        nbad += as_uint(one) != want || as_uint(two.s0) != want || as_uint(two.s1) != want;
+        halves++;
+    }
+    printf("halves=%u bad=%u\n", halves, nbad);
+    return 0;
+}
+"#;
+
+/// Runs the decoder sweep, `None` without clang.
+pub fn decoder_sweep(control: bool, full: bool) -> Option<String> {
+    let tag = format!("decoder-sweep-{}{}", u8::from(control), u8::from(full));
+    if !clang_ready(&tag) {
+        return None;
+    }
+    let text = format!(
+        "#define SWEEP_CONTROL {}u\n#define SWEEP_FULL {}u\n#define TRELLIS_PAIR_DECODE 1u\n{HOST_HEAD}{}{HOST_SHIM}{}{SWEEP_C}",
+        u8::from(control),
+        u8::from(full),
+        super::FIBER_WALK,
+        host_c(COMMON)
+    );
+    let opts =
+        "-O2 -ffp-contract=off -pthread -std=gnu11 -Wno-unknown-pragmas -Wno-unused-function";
+    let run = clang_run(&tag, &text, opts)?;
+    assert!(run.status.success(), "the sweep failed");
+    Some(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// Builds C `text` with clang, then runs it once.
+pub(crate) fn clang_run(tag: &str, text: &str, opts: &str) -> Option<std::process::Output> {
+    let dir = tessera_testkit::scratch(&format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("clang dir");
+    let (src, bin) = (dir.join("main.c"), dir.join("main"));
+    std::fs::write(&src, text).expect("write the program");
+    let mut cc = Command::new("clang");
+    let cc = cc.args(opts.split_whitespace()).args(HALF_ROUNDS);
+    let built = cc.arg("-o").args([&bin, &src]).arg("-lm").output().ok()?;
+    let err = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "{tag} build: {err}");
+    let run = Command::new(&bin).output().expect("run the program");
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(run)
 }

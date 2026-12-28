@@ -14,7 +14,7 @@ pub use picked_fold::*;
 use route::ze_field;
 pub use route::*;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use tessera_lower::{Arg, Launch, Limits, Platform};
@@ -453,7 +453,7 @@ pub fn prefill_te4m3_parity() {
 
 /// Compiles one prefill variant through `ocloc`.
 fn ocloc_prefill(k2: u32, book: u32, mix: u32) -> Option<(PathBuf, PathBuf)> {
-    let dir = Path::new("/tmp").join(format!(
+    let dir = tessera_testkit::scratch(&format!(
         "tessera-pre-{k2}-{book}-{mix}-{}",
         std::process::id()
     ));

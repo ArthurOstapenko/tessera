@@ -556,8 +556,7 @@ pub(super) fn run_cfg_dump(dir: &Path, cfg: &Cfg, m: usize) -> Vec<(String, Stri
 
 /// The scratch directory the host parity programs are built in.
 pub(super) fn host_dir() -> PathBuf {
-    let dir = PathBuf::from("/tmp")
-        .join(format!("tessera-picked-fold-cpu-{}", std::process::id()))
+    let dir = tessera_testkit::scratch(&format!("tessera-picked-fold-cpu-{}", std::process::id()))
         .join("bin");
     fs::create_dir_all(&dir).expect("host build dir");
     dir

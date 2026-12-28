@@ -5,6 +5,8 @@ mod mix;
 mod moe_decode;
 #[cfg(test)]
 mod narrow_test;
+#[cfg(test)]
+mod pair_decode_test;
 mod picked;
 #[cfg(test)]
 mod plan_test;
@@ -188,7 +190,7 @@ pub(crate) fn multi_chunk(k2: u32, book: u32, rows: usize) -> usize {
     rows.min(4 >> usize::from(wide))
 }
 
-type DenseCache = Leaked<(u32, u32, usize, usize, usize, bool), (String, String)>;
+type DenseCache = Leaked<(u32, u32, usize, usize, usize, usize, bool), (String, String)>;
 
 /// Dense source and entry, multi-row ones folded in pairs.
 pub(crate) fn dense_meta(
@@ -197,10 +199,11 @@ pub(crate) fn dense_meta(
     rows: usize,
     stripes: usize,
     tile_read: usize,
+    pair_decode: usize,
     multi: bool,
 ) -> (&'static str, &'static str) {
     static CACHE: DenseCache = std::sync::OnceLock::new();
-    let key = (k2, book, rows, stripes, tile_read, multi);
+    let key = (k2, book, rows, stripes, tile_read, pair_decode, multi);
     let (text, entry) = leak_cached(&CACHE, key, || {
         let s = if stripes > 1 {
             format!("_s{stripes}")
@@ -227,6 +230,7 @@ pub(crate) fn dense_meta(
             "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK {book}u\n\
              #define TRELLIS_ROWS {rows}u\n{fold}#define TRELLIS_KSTRIPES {stripes}u\n\
              #define TRELLIS_TILE_READ {tile_read}u\n\
+             #define TRELLIS_PAIR_DECODE {pair_decode}u\n\
              #define TRELLIS_SPLIT {split}u\n\
              #define INTEL_TRELLIS_ENTRY {entry}\n\
              #define INTEL_TRELLIS_ENTRY_RED {entry}_red\n{COMMON}{body}"
@@ -243,10 +247,11 @@ pub(crate) fn dense_meta_red(
     rows: usize,
     stripes: usize,
     tile_read: usize,
+    pair_decode: usize,
     multi: bool,
 ) -> (&'static str, &'static str) {
     static CACHE: Leaked<&'static str, str> = std::sync::OnceLock::new();
-    let (text, entry) = dense_meta(k2, book, rows, stripes, tile_read, multi);
+    let (text, entry) = dense_meta(k2, book, rows, stripes, tile_read, pair_decode, multi);
     (text, leak_cached(&CACHE, entry, || format!("{entry}_red")))
 }
 

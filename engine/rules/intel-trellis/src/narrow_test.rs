@@ -1,6 +1,5 @@
 use crate::testutil::{b70_preset, other_intel, picked_plan};
 use crate::{COMMON, PICKED_ENTRY};
-use std::process::Command;
 use tessera_lower::{Backend, Plan, Source};
 use tessera_testkit::graphs::picked_ffn;
 
@@ -84,29 +83,10 @@ fn program(narrow: u32) -> String {
 
 /// Builds and runs one sweep, `None` without clang.
 fn sweep(narrow: u32) -> Option<String> {
-    let dir = tessera_testkit::scratch(&format!("narrow{narrow}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    let (src, bin) = (dir.join("sweep.c"), dir.join("sweep"));
-    std::fs::write(&src, program(narrow)).expect("write the sweep");
-    let mut cc = Command::new("clang");
-    cc.args(["-O2", "-ffp-contract=off"]);
-    // AArch64 rounds each half op already and rejects this flag.
-    if cfg!(target_arch = "x86_64") {
-        cc.arg("-fexcess-precision=16");
-    }
-    let built = cc.arg("-o").args([&bin, &src]).output();
-    let Ok(built) = built else {
-        eprintln!("clang unavailable, skipping the narrow sweep");
-        return None;
-    };
-    assert!(
-        built.status.success(),
-        "narrow {narrow}: {}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let out = Command::new(&bin).output().expect("run the sweep");
+    let tag = format!("narrow{narrow}");
+    let out =
+        crate::testutil::multi_host::clang_run(&tag, &program(narrow), "-O2 -ffp-contract=off")?;
     assert!(out.status.success(), "narrow {narrow}: the sweep failed");
-    let _ = std::fs::remove_dir_all(&dir);
     Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 

@@ -310,6 +310,32 @@ static inline float tpmul1x_fast(uint st, uint odd) {
                                 TRELLIS_MUL1_OFFSET));
 }
 
+// Split-path weights of rows 2i and 2i+1.
+#if defined(TRELLIS_PAIR_DECODE) && TRELLIS_PAIR_DECODE
+static inline float2 tweight_pair(uint st0, uint st1, uint book) {
+    float v0, v1;
+    if (book == BOOK_PMUL1X_F16) {
+        v0 = tpmul1x_f16_fast(st0, 0u);
+        v1 = tpmul1x_f16_fast(st0, 1u);
+    } else if (book == BOOK_PMUL1X) {
+        v0 = tpmul1x_fast(st0, 0u);
+        v1 = tpmul1x_fast(st0, 1u);
+    } else if (book == BOOK_PMCGX) {
+        TRELLIS_TWO_PMCGX(v0, v1, st0, st0);
+    } else if (book == BOOK_MUL1) {
+        v0 = tmul1_fast(st0);
+        v1 = tmul1_fast(st1);
+    } else {
+        TRELLIS_TWO_MCG(v0, v1, st0, st1);
+    }
+    return (float2)(v0, v1);
+}
+#endif
+
+// Books whose paired decode wins without spills.
+#define TRELLIS_PAIR_FAST(BOOK, ROWS) \
+    ((BOOK) == BOOK_PMCGX || ((BOOK) == BOOK_MCG && (ROWS) == 1u))
+
 // Register butterflies over channel bits 4-6.
 static inline void twht_bfly(float v[8]) {
 #pragma unroll
@@ -475,6 +501,33 @@ static inline uint tword(uint q, uint w0, uint w1) {
         uint wb_ = TRELLIS_WORD(qn_, (W0), (W1));                            \
         uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));   \
         (OUT) = tweight(win_ >> (STSH), (ODD), (BOOK));                      \
+    } while (0)
+
+// Window of row `R`'s state, words fetched by `WORD`.
+#define TRELLIS_WIN(WORD, R, W0, W1, WC, BOOK, C, K2, OUT)             \
+    do {                                                               \
+        uint s_ = tstart(tslot((R), (C)), (K2), (BOOK));               \
+        uint q_ = s_ >> 5u, sh_ = s_ & 31u;                            \
+        uint qn_ = (q_ + 1u == (WC)) ? 0u : q_ + 1u;                   \
+        uint wa_ = WORD(q_, (W0), (W1)), wb_ = WORD(qn_, (W0), (W1));  \
+        (OUT) = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_)); \
+    } while (0)
+
+// Decodes rows `R` and `R + 1` together.
+#define TRELLIS_DEC2(WORD, R, W0, W1, WC, STSH, BOOK, C, K2, V0, V1)              \
+    do {                                                                          \
+        bool f_ = TRELLIS_PAIR_FAST((BOOK), TRELLIS_ROWS);                        \
+        uint e_ = 0u, o_ = 0u;                                                    \
+        TRELLIS_WIN(WORD, (R), (W0), (W1), (WC), (BOOK), (C), (K2), e_);          \
+        o_ = e_;                                                                  \
+        if ((BOOK) < BOOK_PMCGX || !f_) {                                         \
+            TRELLIS_WIN(WORD, (R) + 1u, (W0), (W1), (WC), (BOOK), (C), (K2), o_); \
+        }                                                                         \
+        float2 p_ = f_ ? tweight_pair(e_ >> (STSH), o_ >> (STSH), (BOOK))         \
+                       : (float2)(tweight(e_ >> (STSH), 0u, (BOOK)),              \
+                                  tweight(o_ >> (STSH), 1u, (BOOK)));             \
+        (V0) = p_.s0;                                                             \
+        (V1) = p_.s1;                                                             \
     } while (0)
 
 // Sums `kstripes` partials for one row block and writes output.

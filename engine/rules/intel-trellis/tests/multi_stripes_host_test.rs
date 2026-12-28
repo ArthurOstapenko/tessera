@@ -19,7 +19,7 @@ macro_rules! parity_test {
     };
 }
 
-parity_test!(wht_window_parity, narrow_parity, ocloc_ze_info_gates);
+parity_test!(wht_window_parity, ocloc_ze_info_gates);
 
 /// Each step's entry and `grid.y`, served bf16 activations.
 fn planned_entries(k2: u32, book: u32, m: usize, k: u64, n: u64) -> Vec<(String, usize)> {
@@ -97,6 +97,8 @@ host_test! {
     host_k8_mul1: 8, 1, 0;
     host_k8_served: 8, 2, 7;
     host_k6_mcg: 6, 0, 4;
+    host_k8_pmcgx_rot: 8, 2, 4;
+    host_k8_shared: 8, 2, 5;
 }
 
 fn host_parity(combos: &[(u32, u32, u32)]) {
@@ -104,8 +106,32 @@ fn host_parity(combos: &[(u32, u32, u32)]) {
         .iter()
         .map(|&(k2, book, flag)| (k2, book, flag, plan_stripes(k2, book)))
         .collect();
-    multi_host::run_host_parity(&jobs);
+    let out = multi_host::run_host_parity(&jobs);
+    eprint!("{out}");
+    // One-row unsplit outputs, compiled with the pair decode off.
+    for &(k2, book, flags, hash) in &PINS {
+        if out.is_empty() || !combos.contains(&(k2, book, flags)) {
+            continue;
+        }
+        let want = format!(
+            "PASS k2={k2} book={book} flags={flags} shape=k128_n2560 checks=69120 ref={hash}"
+        );
+        assert!(out.contains(&want), "{want}:\n{out}");
+    }
 }
+
+/// Reference hashes, pinned from the one-row decode with pair off.
+const PINS: [(u32, u32, u32, &str); 9] = [
+    (4, 2, 0, "082b7da1"),
+    (6, 2, 0, "788a40ac"),
+    (8, 2, 0, "99a3c14d"),
+    (8, 0, 0, "3ef73fd1"),
+    (8, 1, 0, "2f03c262"),
+    (8, 2, 4, "7b1359ab"),
+    (8, 2, 7, "8a1b113e"),
+    (6, 0, 4, "512db2bd"),
+    (8, 2, 5, "240ebb85"),
+];
 
 /// A reordered row five must fail the parity check.
 #[test]
@@ -116,4 +142,41 @@ fn multi_stripes_host_control() {
 #[test]
 fn multi_stripes_ocloc_gate() {
     ocloc_multi_gate();
+}
+
+/// Checks one sweep over `pairs` state pairs.
+fn check_sweep(full: bool, pairs: u64) {
+    let Some(out) = multi_host::decoder_sweep(false, full) else {
+        return;
+    };
+    for book in 0..=4u64 {
+        let n = if book < 2 { pairs } else { 1 << 20 };
+        let want = format!("book={book} inputs={n} bad=0");
+        assert!(out.contains(&want), "{want}:\n{out}");
+    }
+    assert!(out.contains("pairs=2688 moved=0"), "{out}");
+    assert!(out.contains("halves=48642 bad=0"), "{out}");
+}
+
+/// Fast and `tweight` decoders agree, 64 partners per state.
+#[test]
+fn decoder_pair_states() {
+    check_sweep(false, 1 << 23);
+}
+
+/// The same over all 2^32 state pairs.
+#[test]
+#[ignore = "over a minute of host CPU, selected separately"]
+fn decoder_pair_exhaustive() {
+    check_sweep(true, 1 << 32);
+}
+
+/// The sweep sees one weight moved by one ulp.
+#[test]
+fn decoder_pair_control() {
+    let Some(out) = multi_host::decoder_sweep(true, false) else {
+        return;
+    };
+    assert_eq!(out.matches(" bad=1\n").count(), 6, "{out}");
+    assert!(out.contains("pairs=2688 moved=1\n"), "{out}");
 }
