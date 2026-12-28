@@ -283,13 +283,103 @@ static inline void tm_q7x_block(
     }
 }
 
-template <uint K2, uint BOOK, uint M, typename Ptr>
+// Hoisted-offset subnormal f32 decode block for `pmul1x_f16`.
+template <uint K2, uint M, bool INLINE_IN, typename Ptr>
+static inline void tm_pmul1xf16_block(
+    device const uchar *gb, Ptr xb, uint simd, uint lane, TmWordMap wm,
+    uint rsh, uint lswap, uint pswap, thread float acc0[M], thread float acc1[M]) {
+    constexpr uint tb = 4u * tm_tile_words<K2, TM_BOOK_PMUL1X_F16>();
+    device const uint *tiles = (device const uint *)gb;
+    if constexpr (M == 1u) {
+        float2 h0 = float2(0.0f), h1 = float2(0.0f), sx = float2(0.0f);
+        auto step = [&](uint raw, uint u) {
+            half4 wa, wb;
+            tm_pmul1x_f16_tile_raw<K2>(gb + (u * 8u + simd) * tb, raw, wm, rsh, lswap, pswap, wa, wb);
+            float4 fx = float4(xb[u << 2u]);
+            sx += fx.xy + fx.zw;
+            h0 = fma(fx.xy, float2(wa.xy), fma(fx.zw, float2(wa.zw), h0));
+            h1 = fma(fx.xy, float2(wb.xy), fma(fx.zw, float2(wb.zw), h1));
+        };
+        if constexpr (K2 == 8u && !INLINE_IN) {
+            for (uint u = 0u; u < 8u; u += 4u) {
+                uint r0 = tiles[((u + 0u) * 8u + simd) * 32u + lane];
+                uint r1 = tiles[((u + 1u) * 8u + simd) * 32u + lane];
+                uint r2 = tiles[((u + 2u) * 8u + simd) * 32u + lane];
+                uint r3 = tiles[((u + 3u) * 8u + simd) * 32u + lane];
+                step(r0, u); step(r1, u + 1u); step(r2, u + 2u); step(r3, u + 3u);
+            }
+        } else {
+            for (uint u = 0u; u < 8u; u++) {
+                uint raw = (K2 == 8u) ? tiles[(u * 8u + simd) * 32u + lane] : 0u;
+                step(raw, u);
+            }
+        }
+        float off = (sx.x + sx.y) * 3.984375f;
+        acc0[0] += (h0.x + h0.y) * 0x1p17f - off;
+        acc1[0] += (h1.x + h1.y) * 0x1p17f - off;
+    } else if constexpr (M == 2u) {
+        float2 h00 = float2(0.0f), h10 = float2(0.0f), sx0 = float2(0.0f);
+        float2 h01 = float2(0.0f), h11 = float2(0.0f), sx1 = float2(0.0f);
+        auto step = [&](uint raw, uint u) {
+            half4 wa, wb;
+            tm_pmul1x_f16_tile_raw<K2>(gb + (u * 8u + simd) * tb, raw, wm, rsh, lswap, pswap, wa, wb);
+            float4 fa = float4(wa), fb = float4(wb);
+            float4 fx0 = float4(xb[u << 2u]), fx1 = float4(xb[32u + (u << 2u)]);
+            sx0 += fx0.xy + fx0.zw; sx1 += fx1.xy + fx1.zw;
+            h00 = fma(fx0.xy, fa.xy, fma(fx0.zw, fa.zw, h00));
+            h10 = fma(fx0.xy, fb.xy, fma(fx0.zw, fb.zw, h10));
+            h01 = fma(fx1.xy, fa.xy, fma(fx1.zw, fa.zw, h01));
+            h11 = fma(fx1.xy, fb.xy, fma(fx1.zw, fb.zw, h11));
+        };
+        if constexpr (K2 == 8u) {
+            for (uint u = 0u; u < 8u; u += 2u) {
+                uint r0 = tiles[(u * 8u + simd) * 32u + lane];
+                uint r1 = tiles[((u + 1u) * 8u + simd) * 32u + lane];
+                step(r0, u); step(r1, u + 1u);
+            }
+        } else {
+            for (uint u = 0u; u < 8u; u++) step(0u, u);
+        }
+        float off0 = (sx0.x + sx0.y) * 3.984375f, off1 = (sx1.x + sx1.y) * 3.984375f;
+        acc0[0] += (h00.x + h00.y) * 0x1p17f - off0; acc1[0] += (h10.x + h10.y) * 0x1p17f - off0;
+        acc0[1] += (h01.x + h01.y) * 0x1p17f - off1; acc1[1] += (h11.x + h11.y) * 0x1p17f - off1;
+    } else {
+        float2 h0[M], h1[M], sx[M];
+        #pragma unroll
+        for (uint r = 0u; r < M; r++) { h0[r] = float2(0.0f); h1[r] = float2(0.0f); sx[r] = float2(0.0f); }
+        for (uint u = 0u; u < 8u; u++) {
+            uint raw = (K2 == 8u) ? tiles[(u * 8u + simd) * 32u + lane] : 0u;
+            half4 wa, wb;
+            tm_pmul1x_f16_tile_raw<K2>(gb + (u * 8u + simd) * tb, raw, wm, rsh, lswap, pswap, wa, wb);
+            float4 fa = float4(wa), fb = float4(wb);
+            #pragma unroll
+            for (uint r = 0u; r < M; r++) {
+                float4 fx = float4(xb[r * 32u + (u << 2u)]);
+                sx[r] += fx.xy + fx.zw;
+                h0[r] = fma(fx.xy, fa.xy, fma(fx.zw, fa.zw, h0[r]));
+                h1[r] = fma(fx.xy, fb.xy, fma(fx.zw, fb.zw, h1[r]));
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < M; r++) {
+            float off = (sx[r].x + sx[r].y) * 3.984375f;
+            acc0[r] += (h0[r].x + h0[r].y) * 0x1p17f - off;
+            acc1[r] += (h1[r].x + h1[r].y) * 0x1p17f - off;
+        }
+    }
+}
+
+template <uint K2, uint BOOK, uint M, bool INLINE_IN = false, typename Ptr>
 static inline void tm_dec_block(
     device const uchar *gb, Ptr xb, uint simd, uint lane, TmWordMap wm,
     uint rsh, uint lswap, uint pswap, threadgroup ushort *mul1_lut,
     thread float acc0[M], thread float acc1[M]) {
     if constexpr (BOOK == TM_BOOK_Q7X) {
         tm_q7x_block<K2, M>(gb, xb, simd, lane, wm, rsh, acc0, acc1);
+        return;
+    }
+    if constexpr (BOOK == TM_BOOK_PMUL1X_F16 && M <= 4u) {
+        tm_pmul1xf16_block<K2, M, INLINE_IN>(gb, xb, simd, lane, wm, rsh, lswap, pswap, acc0, acc1);
         return;
     }
     constexpr uint tb = 4u * tm_tile_words<K2, BOOK>();
@@ -339,12 +429,12 @@ static inline void tm_dec_block(
 }
 
 // Low-register decode for M in 1..=8.
-template <uint K2, uint BOOK, uint M, bool INLINE_IN = false>
+template <uint K2, uint BOOK, uint M, bool INLINE_IN = false, bool SPLIT_ONLY = false>
 static inline void tm_decM_swiz_body(
     device const half4 *xh4, device const uchar *w, device const float *svh,
     device const float *bias, device float *out,
     uint n, uint k, uint ks, uint turned, uint tg_x, uint tid,
-    threadgroup float os[INLINE_IN ? 4u : (M < 4u ? M : 4u)][128],
+    threadgroup float (*os)[128],
     threadgroup ushort *mul1_lut = nullptr, device const float *suh = nullptr) {
     uint nblk = n >> 7u, ob = tg_x % nblk, p = tg_x / nblk;
     if (ob >= nblk || p >= ks) return;
@@ -376,13 +466,13 @@ static inline void tm_decM_swiz_body(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint db = 0u; db < nb; db++) {
-                tm_dec_block<K2, BOOK, M>(gb, xs + db * M * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
+                tm_dec_block<K2, BOOK, M, true>(gb, xs + db * M * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
                 gb += walk.stride;
             }
         }
     } else {
         for (uint b = 0u; b < walk.blocks; b++) {
-            tm_dec_block<K2, BOOK, M>(gb, xh4 + ulong((walk.first + b) * M) * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
+            tm_dec_block<K2, BOOK, M, false>(gb, xh4 + ulong((walk.first + b) * M) * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
             gb += walk.stride;
         }
     }
@@ -398,6 +488,18 @@ static inline void tm_decM_swiz_body(
     }
 
     uint lcol = (simd << 4u) + cc;
+    if constexpr (SPLIT_ONLY) {
+        (void)svh; (void)bias; (void)turn_out; (void)scale_out;
+        if (rr == 0u) {
+            device float *pp = out + (ulong(ob) * ks + p) * M * 128u;
+            #pragma unroll
+            for (uint r = 0u; r < M; r++) {
+                pp[ulong(r) * 128u + lcol] = acc0[r];
+                pp[ulong(r) * 128u + lcol + 8u] = acc1[r];
+            }
+        }
+        return;
+    }
     uint epi = (turned >> 4u) & 7u;
     bool y_bf16 = (turned & 512u) != 0u;
     bool bias_bf16 = (turned & 1024u) != 0u;
@@ -663,6 +765,30 @@ static inline void tm_pf_store(
         tm_decM_swiz_body<K, BOOK, M, true>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, os, \
             ((BOOK) == TM_BOOK_MUL1 && (M) == 8u) ? lut : nullptr, suh); \
     }
+
+#define TM_DEC_SK(NAME, K, BOOK, M) \
+    kernel void NAME(TM_ARGS) { \
+        (void)m; (void)bits; (void)book; (void)svh; (void)bias; \
+        threadgroup float os[4][128]; \
+        tm_decM_swiz_body<K, BOOK, M, true, true>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, os, nullptr, suh); \
+    }
+#define TM_DEC_NI(NAME, K, BOOK, M) \
+    kernel void NAME(TM_ARGS) { \
+        (void)m; (void)bits; (void)book; (void)svh; (void)bias; \
+        tm_decM_swiz_body<K, BOOK, M, false, true>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, nullptr, nullptr, suh); \
+    }
+#define TM_DEC_SK_SET(PFX, KN, K2, BOOK) \
+    TM_DEC_SK(tm_##PFX##_##KN##_d1_sk, K2, BOOK, 1u) \
+    TM_DEC_SK(tm_##PFX##_##KN##_d2_sk, K2, BOOK, 2u) \
+    TM_DEC_SK(tm_##PFX##_##KN##_d3_sk, K2, BOOK, 3u) \
+    TM_DEC_SK(tm_##PFX##_##KN##_d4_sk, K2, BOOK, 4u) \
+    TM_DEC_NI(tm_##PFX##_##KN##_d1_ni, K2, BOOK, 1u) \
+    TM_DEC_NI(tm_##PFX##_##KN##_d2_ni, K2, BOOK, 2u) \
+    TM_DEC_NI(tm_##PFX##_##KN##_d3_ni, K2, BOOK, 3u) \
+    TM_DEC_NI(tm_##PFX##_##KN##_d4_ni, K2, BOOK, 4u)
+
+TM_DEC_SK_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
+TM_DEC_SK_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
 
 #define TM_PF_SH(TM, HI) \
     constexpr uint xs_s = ((HI) && (TM) == 8u) ? 72u : TM_XS_STRIDE; \

@@ -288,6 +288,19 @@ fn knobs_tuned_parity() {
     check(m3, 1, 1, 640, &["splits=3"], &["tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &["tm_pmcgx_k3_d1", red]);
     check(p3, 1, 16, 512, &[], &["tm_pmcgx_k3_pf16", red]);
+    let (f3, f4p, s2) = (
+        "trellis_k3_pmul1x_f16",
+        "trellis_k4_pmul1x_f16",
+        ["splits=2"],
+    );
+    check(f4p, 1, 1, 512, &s2, &["tm_pmul1xf16_k4_d1_sk", red]);
+    check(f4p, 1, 2, 512, &s2, &["tm_pmul1xf16_k4_d2_sk", red]);
+    check(f4p, 1, 4, 512, &s2, &["tm_pmul1xf16_k4_d4_sk", red]);
+    check(f4p, 5, 1, 512, &s2, &["tm_pmul1xf16_k4_d1_sk", red]);
+    check(f4p, 1, 1, 512, &no_in, &[sw, "tm_pmul1xf16_k4_d1_ni", red]);
+    check(f3, 1, 1, 512, &s2, &["tm_pmul1xf16_k3_d1_sk", red]);
+    check(f3, 1, 3, 512, &s2, &["tm_pmul1xf16_k3_d3_sk", red]);
+    check(f3, 1, 2, 512, &no_in, &[sw, "tm_pmul1xf16_k3_d2_ni", red]);
     let geglu = ["tm_turn_in_geglu", "tm_pmcgx_k3_pf32"];
     check(p3, 8, 40, INP, &k64, &geglu);
     // Native bf16 inputs and outputs across decode and prefill.

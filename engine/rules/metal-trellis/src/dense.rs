@@ -126,6 +126,31 @@ const DENSE: &[(u32, u32, [&str; 11])] = dense_sets![
 ];
 const DENSE_GEN: [&str; 11] = dense_set!("gen", "any");
 const DENSE_M1F: [&str; 11] = dense_set!("m1f", "any");
+const PMUL_SK: &[(u32, [[&str; 4]; 2])] = &[
+    (
+        6,
+        [
+            names!(["tm_pmul1xf16_k3_"] "d1_sk" "d2_sk" "d3_sk" "d4_sk"),
+            names!(["tm_pmul1xf16_k3_"] "d1_ni" "d2_ni" "d3_ni" "d4_ni"),
+        ],
+    ),
+    (
+        8,
+        [
+            names!(["tm_pmul1xf16_k4_"] "d1_sk" "d2_sk" "d3_sk" "d4_sk"),
+            names!(["tm_pmul1xf16_k4_"] "d1_ni" "d2_ni" "d3_ni" "d4_ni"),
+        ],
+    ),
+];
+
+fn split_only_entry(t: &TrellisMetal) -> Option<&'static str> {
+    let m = t.shape[0];
+    if m == 0 || m > 4 || t.splits <= 1 || t.turned_out || t.epi != 0 || t.y_bf16 || t.book != 3 {
+        return None;
+    }
+    let (_, pair) = PMUL_SK.iter().find(|&&(k2, _)| k2 == t.bits)?;
+    Some(pair[usize::from(!t.inline_in)][m - 1])
+}
 
 fn uses_inline(t: &TrellisMetal) -> bool {
     t.shape[0] <= 8
@@ -151,6 +176,9 @@ fn entry(t: &TrellisMetal) -> &'static str {
             _ => 10,
         }
     };
+    if let Some(sk) = split_only_entry(t) {
+        return sk;
+    }
     if m <= 8 && !t.inline_in {
         return any[tier];
     }
@@ -171,20 +199,16 @@ fn entry(t: &TrellisMetal) -> &'static str {
         .map_or(any, |s| s.2)[tier]
 }
 
-fn smem_bytes(
-    m: usize,
-    n: usize,
-    book: u32,
-    mid_rows: usize,
-    pf32_max_rows: usize,
-    tile_goal: usize,
-    inline_in: bool,
-) -> usize {
+fn smem_bytes(t: &TrellisMetal) -> usize {
+    let [m, n, _] = t.shape;
     if m <= 8 {
-        let base = if inline_in { 4 } else { m.min(4) } * 128 * 4;
-        base + usize::from(book == 1 && m == 8) * 2048
+        if split_only_entry(t).is_some() && !t.inline_in {
+            return 0;
+        }
+        let base = if uses_inline(t) { 4 } else { m.min(4) } * 128 * 4;
+        base + usize::from(t.book == 1 && m == 8) * 2048
     } else {
-        let bm = tile_rows(m, n, mid_rows, pf32_max_rows, tile_goal);
+        let bm = tile_rows(m, n, t.mid_rows, t.pf32_max_rows, t.pf_tile_goal);
         let xs_stride = if bm == 64 { 72 } else { 132 };
         (bm * xs_stride + 8 * 16 * 18) * 2
     }
@@ -197,21 +221,9 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
             ..Needs::metal(TX_THREADS, tx_smem(t.book, t.bits, t.a8))
         };
     }
-    let [m, n, _] = t.shape;
     Needs {
-        tile: m > 8,
-        ..Needs::metal(
-            THREADS,
-            smem_bytes(
-                m,
-                n,
-                t.book,
-                t.mid_rows,
-                t.pf32_max_rows,
-                t.pf_tile_goal,
-                uses_inline(t),
-            ),
-        )
+        tile: t.shape[0] > 8,
+        ..Needs::metal(THREADS, smem_bytes(t))
     }
 }
 
