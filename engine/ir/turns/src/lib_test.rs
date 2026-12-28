@@ -79,7 +79,10 @@ fn busy_model_drains() {
     t.left(a, 42.0);
     load(&mut t, b, 0.0, 42.0);
     t.asked(a, 42.0);
-    step(&mut t, b, true, 1, 42.0);
+    t.settle(42.0);
+    assert_eq!(t.turn(b), Some(Turn::Step { admit: true }));
+    t.asked(b, 42.0); // b steps on busy without the table.
+    step(&mut t, b, false, 0, 42.0);
 }
 
 #[test]
@@ -129,10 +132,9 @@ fn idle_seat_returns() {
     assert_eq!(a.next(), Turn::Load);
     a.loaded(60, 1.0, 0);
     a.asker().asked();
-    let step = Turn::Step { admit: true };
-    assert_eq!(a.next(), step);
+    assert_eq!(a.next(), Turn::Step { admit: true });
     a.stepped((true, 1), 60);
-    assert_eq!(a.next(), step);
+    assert_eq!(a.next(), Turn::Step { admit: true });
     a.stepped((false, 0), 60);
     // An idle seat asks the table again.
     let _b = turns.seat("b", 0, 60);
