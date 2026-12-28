@@ -162,9 +162,14 @@ impl Config {
         });
         let ratio: u64 = k.read_or(&at, "compressed_indexer_compress_ratio", 0);
         let index = if ratio > 0 {
+            let dim: u64 = k.read_or(&at, "compressed_indexer_head_dim", 128);
+            if !dim.is_multiple_of(ratio) {
+                let why = format!("must divide compressed_indexer_head_dim {dim}");
+                k.misfit(&at.path("compressed_indexer_compress_ratio"), why);
+            }
             Some(IndexKind::Compressed(CompressedIndex {
                 heads: k.read_or(&at, "compressed_indexer_num_attention_heads", 16),
-                dim: k.read_or(&at, "compressed_indexer_head_dim", 128),
+                dim,
                 ratio,
                 group_topk: k.read_or(&at, "compressed_indexer_group_topk", 512),
                 candidate_topk: k.read_or(&at, "compressed_indexer_candidate_topk", 2048),

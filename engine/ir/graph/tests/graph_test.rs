@@ -259,6 +259,14 @@ fn group_index_owned() {
     let kv_own = f(vec![Rows.into(), HeadDim.into()], own);
     assert!(infer(&g, &op, &[&q, &hw_rep, &kv, &kv, &ape, &kn, &ids, &ids]).is_err());
     assert!(infer(&g, &op, &[&q, &hw, &kv_own, &kv, &ape, &kn, &ids, &ids]).is_err());
+    // Cache width times ratio is `D`, and rope fits `D`.
+    let (args, mut odd) = ([&q, &hw, &kv, &kv, &ape, &kn, &ids, &ids], g.clone());
+    odd.kept[1] = f(vec![Seqs.into(), Context.into(), 3u64.into()], rep);
+    let Op::GroupIndex(gi) = op else {
+        unreachable!()
+    };
+    let wide = Op::GroupIndex(GroupIndex { rope: 32, ..gi });
+    assert!(infer(&odd, &op, &args).is_err() && infer(&g, &wide, &args).is_err());
 }
 
 #[test]
