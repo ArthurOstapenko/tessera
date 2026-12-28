@@ -193,7 +193,7 @@ impl<'a> Round<'a, DFlash<'a>> {
     }
     pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
         dual_with_growth(&mut self.core, &mut (), |core, _| match &mut core.kept {
-            Some(kept) => core.target.grow_kept(kept, rows),
+            Some(kept) => core.target.grow_kept_local(kept, rows),
             None => Ok(()),
         })
     }
@@ -823,7 +823,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             }
         };
         if skip > adopt_skip {
-            r.core.target.seed_ple(slot, &tokens[..skip]);
+            r.core.target.seed_ple_local(slot, &tokens[..skip]);
         }
         if skip == 0 {
             r.core.target.reset_bounded(slot);

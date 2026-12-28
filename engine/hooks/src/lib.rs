@@ -478,19 +478,24 @@ pub trait Hooks {
         0
     }
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
-    fn copy_state(&mut self, _slot: u32, _snap: u32, _save: bool) -> Result<bool, Error> {
+    fn copy_state_local(&mut self, _slot: u32, _snap: u32, _save: bool) -> Result<bool, Error> {
         Ok(false)
     }
     /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
-    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+    fn restore_state_local(
+        &mut self,
+        dst_slot: u32,
+        src_slot: u32,
+        snap: u32,
+    ) -> Result<bool, Error> {
         if dst_slot == src_slot {
-            self.copy_state(dst_slot, snap, false)
+            self.copy_state_local(dst_slot, snap, false)
         } else {
             Ok(false)
         }
     }
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
-    fn clear_state_snaps(&mut self, _slot: u32, _keep: &[u32]) {}
+    fn clear_state_snaps_local(&mut self, _slot: u32, _keep: &[u32]) {}
     /// Whether host memory has room for `n` more state snapshots.
     fn snap_room(&self, _n: usize) -> bool {
         true
@@ -518,7 +523,7 @@ pub trait Hooks {
         Ok(false)
     }
     /// Seeds `slot`'s PLE token history after prefix adoption.
-    fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
+    fn seed_ple_local(&mut self, _slot: u32, _prefix: &[u32]) {}
     /// Floats per tapped row, if the full entry emits taps.
     fn tap_width(&self) -> Option<usize>;
     /// Floats per tapped row, if drafts may rewind slots.
@@ -641,7 +646,7 @@ pub trait Hooks {
         self.commit(rows)
     }
     /// Grows paged slots for `rows`, syncing host KV pages.
-    fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
+    fn grow_kept_local(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
     /// Copies leading rows of shared KV pages on this runner.
     fn copy_kept_pages(
         &mut self,
@@ -715,14 +720,14 @@ pub trait Hooks {
         false
     }
     /// Hints the next prefill chunk for background PLE prefetch.
-    fn hint_next_ple(&mut self, _rows: Vec<Row>) {}
+    fn hint_next_ple_local(&mut self, _rows: Vec<Row>) {}
     /// Hints the next linear (tapped) prefill chunk for PLE.
     fn hint_ple_linear(&mut self, rows: Vec<Row>) {
-        self.hint_next_ple(rows);
+        self.hint_next_ple_local(rows);
     }
     /// Hints the next order-free prefill chunk for PLE.
     fn hint_ple_discard(&mut self, rows: Vec<Row>) {
-        self.hint_next_ple(rows);
+        self.hint_next_ple_local(rows);
     }
     /// Warms the PLE cache for upcoming rows in background.
     fn warm_ple(&mut self, _rows: Vec<Row>) {}

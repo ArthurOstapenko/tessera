@@ -127,7 +127,7 @@ pub fn ranks_replay_snaps() {
         let mut e = open_pair(ink, Some([s1, c1]), &d);
         assert!(e.heed().unwrap().as_deref() == Some(b"1") && !e.retune(&d).unwrap());
         assert!(e.heed().unwrap().as_deref() == Some(b"2") && e.retune(&d).unwrap());
-        assert!(e.follow().is_ok() && Hooks::copy_state(&mut e, 0, 5, true).unwrap());
+        assert!(e.follow().is_ok() && Hooks::copy_state_local(&mut e, 0, 5, true).unwrap());
         assert!(peek(&mut e) && e.follow().is_ok() && e.commit(1).is_ok() && e.follow().is_ok());
     });
     let mut l = open_pair(ink, Some([s0, c0]), &r);
@@ -141,12 +141,12 @@ pub fn ranks_replay_snaps() {
     assert!(save(&mut l, &mut a, true) && !l.retune(&r).unwrap() && blocked(&mut l));
     assert!(
         is_wire(l.logits_local(&z, &[0], false, false))
-            && is_wire(Hooks::copy_state(&mut l, 0, 5, true))
+            && is_wire(Hooks::copy_state_local(&mut l, 0, 5, true))
     );
     assert!(is_wire(Hooks::told(&mut l, b"x")) && step_eq(&mut l, &mut a, &[row(0, 16, 2)]));
     assert!(save(&mut l, &mut a, false) && l.tune_ranks(b"2").is_ok());
     assert!(l.retune(&r).unwrap() && a.retune(&r).unwrap() && same_logits(&mut l, &mut a, 0, 2));
-    assert!(l.dismiss().is_ok() && Hooks::copy_state(&mut l, 0, 5, true).unwrap());
+    assert!(l.dismiss().is_ok() && Hooks::copy_state_local(&mut l, 0, 5, true).unwrap());
     assert!(peek(&mut l) && peek(&mut a) && save(&mut l, &mut a, true));
     assert!(
         is_wire(l.commit(1))
@@ -159,9 +159,11 @@ pub fn ranks_replay_snaps() {
     assert!(same_logits(&mut l, &mut a, 0, 1) && l.restore_state(0, 0, 4).unwrap());
     assert!(a.restore_state(0, 0, 4).unwrap() && same_logits(&mut l, &mut a, 0, 3));
     assert!(l.dismiss().is_ok() && follower.join().is_ok() && l.restore_state(1, 0, 4).unwrap());
-    Hooks::clear_state_snaps(&mut l, 0, &[]);
+    Hooks::clear_state_snaps_local(&mut l, 0, &[]);
     assert!(
-        is_wire(l.dismiss()) && is_wire(Hooks::restore_state(&mut l, 0, 0, 4)) && blocked(&mut l)
+        is_wire(l.dismiss())
+            && is_wire(Hooks::restore_state_local(&mut l, 0, 0, 4))
+            && blocked(&mut l)
     );
     assert!(is_wire(l.step(&z)) && is_wire(l.copy_state(0, 4, true)));
 }
@@ -229,7 +231,7 @@ pub fn ranks_replay_ple() {
     assert!(same_logits(&mut ql, &mut qa, 0, 3));
     ql.hint_next_ple(vec![row(0, 5, 1), row(0, 7, 2)]);
     assert!(same_logits(&mut ql, &mut qa, 0, 4));
-    Hooks::hint_next_ple(&mut ql, vec![row(0, 7, 2)]);
+    Hooks::hint_next_ple_local(&mut ql, vec![row(0, 7, 2)]);
     assert!(same_logits(&mut ql, &mut qa, 0, 5));
     ql.hint_next_ple(vec![row(0, 9, 3)]);
     assert!(ql.dismiss().is_ok());
@@ -257,7 +259,7 @@ pub fn ranks_replay_ple() {
     assert!(peek(&mut qa) && qa.pick_hidden_ext(None, Some(&hid), 1, None, false).is_ok());
     assert!(is_wire(qa.commit(1)));
     ql.seed_ple(0, &[1, 3, 4]);
-    Hooks::seed_ple(&mut ql, 0, &[1, 3, 5]);
+    Hooks::seed_ple_local(&mut ql, 0, &[1, 3, 5]);
     assert!(is_wire(ql.step(&z)) && std::fs::remove_file(ple_path).is_ok());
 }
 
@@ -271,8 +273,8 @@ pub fn ranks_replay_paged() {
     let mut pl = with_ranks(ink, &r, |_| {}, |l, a| check_reuse(l, a, 50));
     let mut k = Kept::paged(2, 16, 4, 16);
     assert!(pl.copy_state(0, 4, true).unwrap());
-    Hooks::clear_state_snaps(&mut pl, 0, &[]);
-    assert!(is_wire(pl.grow_kept(&mut k, &z)) && k.pages(0).is_none_or(<[u32]>::is_empty));
+    Hooks::clear_state_snaps_local(&mut pl, 0, &[]);
+    assert!(is_wire(pl.grow_kept_local(&mut k, &z)) && k.pages(0).is_none_or(<[u32]>::is_empty));
 
     let (n, c) = (Wants::NONE, StateOp::Clear(0, vec![]));
     let oob = StateOp::HintPle(0, 15, vec![1, 2]);
@@ -289,14 +291,14 @@ pub fn ranks_replay_paged() {
     ];
     let bad_f = std::thread::spawn(move || {
         let mut e = open_pair(ink, Some([s1, c1]), &Recipe::default());
-        assert!(Hooks::copy_state(&mut e, 0, 4, true).unwrap());
+        assert!(Hooks::copy_state_local(&mut e, 0, 4, true).unwrap());
         for i in 0..7 {
             let r = e.heed();
             assert!(match i {
                 5.. => matches!(r, Err(Error::RowPlace)),
                 _ => is_wire(r) == (i < 2),
             });
-            assert!(Hooks::restore_state(&mut e, 0, 0, 4).unwrap());
+            assert!(Hooks::restore_state_local(&mut e, 0, 0, 4).unwrap());
         }
     });
     let ack = [vec![1], vec![1]];

@@ -208,7 +208,7 @@ impl<'a, D: LiveDraft<'a>> Round<'a, D> {
             None => self.core.free.pop().map(|s| ExactAdopt::plain(s, 0)),
         };
         let ad = placed.ok_or(Error::Live("no free slot"))?;
-        self.core.target.clear_state_snaps(ad.slot, &[]);
+        self.core.target.clear_state_snaps_local(ad.slot, &[]);
         self.core.target.clear_slot_visual_local(ad.slot);
         D::live_reset(self, ad.slot);
         let live = Live::default();

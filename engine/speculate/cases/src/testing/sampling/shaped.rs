@@ -61,8 +61,8 @@ impl Hooks for Shaped<'_> {
         Hooks::warm_ple(self.inner, rows);
     }
 
-    fn hint_next_ple(&mut self, rows: Vec<Row>) {
-        Hooks::hint_next_ple(self.inner, rows);
+    fn hint_next_ple_local(&mut self, rows: Vec<Row>) {
+        Hooks::hint_next_ple_local(self.inner, rows);
     }
 
     fn hint_ple_linear(&mut self, rows: Vec<Row>) {

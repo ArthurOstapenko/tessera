@@ -62,7 +62,7 @@ macro_rules! fwd_hooks_common {
     (@base) => {
         $crate::fwd_hooks_common!(@no_grow);
         $crate::fwd_hooks_common! { @m
-            fn grow_kept(&mut self, k: &mut tessera_engine_hooks::Kept, r: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
+            fn grow_kept_local(&mut self, k: &mut tessera_engine_hooks::Kept, r: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
         }
     };
     (@no_grow) => {

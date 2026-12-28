@@ -182,13 +182,13 @@ pub fn snap_need(id: u32, slots: usize) -> usize {
 /// Once `slot` retires, clears host snapshots no kept tail reads.
 pub fn release_snaps(target: &mut dyn Hooks, kept: Option<&mut Kept>, slot: u32) {
     let Some(kept) = kept else {
-        return target.clear_state_snaps(slot, &[]);
+        return target.clear_state_snaps_local(slot, &[]);
     };
     kept.release(
         target,
         slot,
         |t, n| t.snap_room(n),
-        |t, s, keep| t.clear_state_snaps(s, keep),
+        |t, s, keep| t.clear_state_snaps_local(s, keep),
     );
 }
 
@@ -209,14 +209,14 @@ impl SlotSnaps {
         adopt: ExactAdopt,
         prefix: &[u32],
     ) -> Result<(), Error> {
-        target.clear_state_snaps(slot, &adopt.keep());
+        target.clear_state_snaps_local(slot, &adopt.keep());
         if let Some(snap) = adopt.restored
-            && !target.restore_state(slot, adopt.source_slot, snap)?
+            && !target.restore_state_local(slot, adopt.source_slot, snap)?
         {
             return Err(Error::RowPlace);
         }
         if !prefix.is_empty() {
-            target.seed_ple(slot, prefix);
+            target.seed_ple_local(slot, prefix);
         }
         self.0[slot as usize] = SnapTrack::adopted(adopt.snaps, adopt.restored);
         Ok(())
@@ -267,9 +267,9 @@ impl SlotSnaps {
         }
         let id = track.pick_or_force(end, n, forced);
         let saved = if forced {
-            target.copy_state(slot, id, true).unwrap_or(false)
+            target.copy_state_local(slot, id, true).unwrap_or(false)
         } else {
-            target.copy_state(slot, id, true)?
+            target.copy_state_local(slot, id, true)?
         };
         if saved {
             track.record(end, id);

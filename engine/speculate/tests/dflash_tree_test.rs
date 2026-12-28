@@ -63,7 +63,7 @@ impl Hooks for TreeHooks<'_> {
         self.spy.log.lock().unwrap().1.push(got);
         Ok(got)
     }
-    fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
+    fn grow_kept_local(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
         let cross = rows[0].position > 0 && rows.iter().any(|r| r.position >= 16);
         let hit = match self.fault {
             0 => false,
@@ -81,7 +81,7 @@ impl Hooks for TreeHooks<'_> {
                 _ => Error::Wire,
             });
         }
-        Hooks::grow_kept(self.inner, kept, rows)
+        Hooks::grow_kept_local(self.inner, kept, rows)
     }
     fn step_tree_verify(
         &mut self,

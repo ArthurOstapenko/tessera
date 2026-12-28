@@ -597,15 +597,15 @@ fn tp_hooks_grow_kept() {
         let (mut kept, vram) = kept_of(e);
         let need = vram * 16;
         let (slot, rows) = admit(&mut kept, 1, need + 32);
-        Hooks::grow_kept(e, &mut kept, &rows[..need]).unwrap();
-        Hooks::grow_kept(e, &mut kept, &rows[need..need + 16]).unwrap();
-        Hooks::grow_kept(e, &mut kept, &[rows[need + 16]]).unwrap();
+        Hooks::grow_kept_local(e, &mut kept, &rows[..need]).unwrap();
+        Hooks::grow_kept_local(e, &mut kept, &rows[need..need + 16]).unwrap();
+        Hooks::grow_kept_local(e, &mut kept, &[rows[need + 16]]).unwrap();
         kept.finish(slot, (0..need as u32 + 17).collect());
         let mut prompt: Vec<u32> = (0..20).collect();
         prompt.push(99);
         let (s1_id, skip) = kept.admit(&prompt, 20).unwrap();
         assert_eq!(skip, 20);
-        Hooks::grow_kept(e, &mut kept, &[row(s1_id, 99, 20)]).unwrap();
+        Hooks::grow_kept_local(e, &mut kept, &[row(s1_id, 99, 20)]).unwrap();
         assert!(copies_empty(e));
     };
     let sf = shared.clone();
@@ -633,11 +633,11 @@ fn tp_hooks_grow_kept() {
         );
     }
 
-    // Unsynced state ops reject Hooks::grow_kept with Wire.
+    // Unsynced state ops reject Hooks::grow_kept_local with Wire.
     let (mut kept, _) = kept_of(&lead);
     lead.clear_state_snaps(0, &[]);
     assert!(matches!(
-        Hooks::grow_kept(&mut lead, &mut kept, &[row(0, 1, 0)]),
+        Hooks::grow_kept_local(&mut lead, &mut kept, &[row(0, 1, 0)]),
         Err(Error::Wire)
     ));
 }

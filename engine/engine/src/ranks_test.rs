@@ -247,11 +247,11 @@ fn fill_local_zigzag() {
     let ch = [sp(0, 4), sp(4, 4), sp(8, 4), sp(12, 8), sp(20, 4)];
     let run = |e: &mut Engine, ch: &[Vec<Row>; 5], spy: Option<&AtomicUsize>| {
         let (hl, wh, w) = (e.fill_wants(), e.wants_full(), e.taps.unwrap());
-        Hooks::hint_next_ple(e, ch[1].clone());
+        Hooks::hint_next_ple_local(e, ch[1].clone());
         e.fill_local(&ch[0]).unwrap();
         assert!(e.ple.as_ref().unwrap().is_busy());
         let p0 = e.plans.len();
-        Hooks::hint_next_ple(e, ch[2].clone());
+        Hooks::hint_next_ple_local(e, ch[2].clone());
         e.fill_local(&ch[1]).unwrap();
         assert!(e.ple.as_ref().unwrap().is_busy());
         let t2 = e.step_taps_only(&ch[2]).unwrap();

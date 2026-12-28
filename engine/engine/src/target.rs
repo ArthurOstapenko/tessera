@@ -366,15 +366,20 @@ impl Hooks for Engine {
         usize::from(self.recurrent) * self.zigzag_ratio
     }
 
-    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+    fn copy_state_local(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         self.require_synced()?;
         self.state_copy(slot, snap, save, false)
     }
-    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+    fn restore_state_local(
+        &mut self,
+        dst_slot: u32,
+        src_slot: u32,
+        snap: u32,
+    ) -> Result<bool, Error> {
         self.require_synced()?;
         self.state_load(dst_slot, src_slot, snap, false)
     }
-    fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
+    fn clear_state_snaps_local(&mut self, slot: u32, keep: &[u32]) {
         match self.require_synced() {
             Ok(()) => self.clear_state_at(slot, keep, false),
             Err(_) => self.pending_state_ops = None,
@@ -402,7 +407,7 @@ impl Hooks for Engine {
         self.require_synced()?;
         Engine::copy_mark(self, slot, upto, bytes, save)
     }
-    fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
+    fn seed_ple_local(&mut self, slot: u32, prefix: &[u32]) {
         match self.require_synced() {
             Ok(()) => self.seed_ple_at(slot, prefix, false),
             Err(_) => self.pending_state_ops = None,
@@ -612,7 +617,7 @@ impl Hooks for Engine {
         Engine::commit_rows(self, keep)
     }
 
-    fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
+    fn grow_kept_local(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
         self.require_synced()?;
         self.grow_kept_at(kept, rows, false)
     }
@@ -702,7 +707,7 @@ impl Hooks for Engine {
     fn has_ple(&self) -> bool {
         Engine::has_ple(self)
     }
-    fn hint_next_ple(&mut self, rows: Vec<Row>) {
+    fn hint_next_ple_local(&mut self, rows: Vec<Row>) {
         self.hint_next_ple_at(rows, false);
     }
     fn hint_ple_linear(&mut self, rows: Vec<Row>) {

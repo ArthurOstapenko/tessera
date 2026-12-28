@@ -130,7 +130,7 @@ impl Hooks for DynHooks<'_> {
         fn take_held(&mut self) -> Option<Profile>;
         fn sync(&mut self, st: bool, h: u32) -> Result<bool, Error>;
         fn commit(&mut self, r: usize) -> Result<(), Error>;
-        fn grow_kept(&mut self, k: &mut Kept, r: &[Row]) -> Result<(), Error>;
+        fn grow_kept_local(&mut self, k: &mut Kept, r: &[Row]) -> Result<(), Error>;
         fn copy_kept_pages(&mut self, p: usize, c: &[PageCopy], s: Option<bool>) -> Result<(), Error>;
         fn restore_kv(&mut self, k: Option<&mut Kept>, s: u32, t: &[u32], sk: usize, l: bool) -> Result<usize, Error>;
         fn spill_kv(&mut self, k: Option<&Kept>, s: u32, h: &[u32], l: bool) -> ();

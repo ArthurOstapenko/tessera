@@ -89,7 +89,7 @@ impl Hooks for StubHooks {
     stub_todo!(fn take_held(&mut self) -> Option<Profile>);
     stub_todo!(fn sync(&mut self, _: bool, _: u32) -> Result<bool, Error>);
     stub_todo!(fn commit(&mut self, _: usize) -> Result<(), Error>);
-    stub_todo!(fn grow_kept(&mut self, _: &mut Kept, _: &[Row]) -> Result<(), Error>);
+    stub_todo!(fn grow_kept_local(&mut self, _: &mut Kept, _: &[Row]) -> Result<(), Error>);
     stub_todo!(fn copy_kept_pages(&mut self, _: usize, _: &[PageCopy], _: Option<bool>) -> Result<(), Error>);
     stub_todo!(fn restore_kv(&mut self, _: Option<&mut Kept>, _: u32, _: &[u32], _: usize, _: bool) -> Result<usize, Error>);
     stub_todo!(fn spill_kv(&mut self, _: Option<&Kept>, _: u32, _: &[u32], _: bool));

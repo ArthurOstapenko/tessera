@@ -238,10 +238,6 @@ impl Live {
         self.tap.take()
     }
 
-    pub fn set_tap(&mut self, tap: Option<Vec<f32>>) {
-        self.tap = tap;
-    }
-
     pub fn bump_peak(&mut self, peak: usize) {
         self.peak = self.peak.max(peak);
     }
@@ -384,7 +380,7 @@ impl Live {
         let next_visual = match from.map(|at| &self.marks[at]) {
             Some(m) => {
                 let state = MARK_SNAPS + m.id;
-                if m.snap && !target.restore_state(slot, slot, state)? {
+                if m.snap && !target.restore_state_local(slot, slot, state)? {
                     return Err(Error::Live("the state snapshot is gone"));
                 }
                 logits = m.logits.clone();
@@ -413,8 +409,8 @@ impl Live {
             self.visual = next_visual;
         }
         self.marks.retain(|m| m.len <= len);
-        target.clear_state_snaps(slot, &self.keep());
-        target.seed_ple(slot, &self.tokens);
+        target.clear_state_snaps_local(slot, &self.keep());
+        target.seed_ple_local(slot, &self.tokens);
         Ok(())
     }
 
@@ -423,7 +419,7 @@ impl Live {
         self.idle()?;
         let len = self.tokens.len();
         let snap = target.stateful() && len > 0;
-        if snap && !target.copy_state(slot, MARK_SNAPS + self.next, true)? {
+        if snap && !target.copy_state_local(slot, MARK_SNAPS + self.next, true)? {
             return Err(Error::Live("no room for the state snapshot"));
         }
         let id = self.next;
@@ -448,7 +444,7 @@ impl Live {
     ) -> Result<(), Error> {
         let at = self.find(mark)?;
         self.marks.remove(at);
-        target.clear_state_snaps(slot, &self.keep());
+        target.clear_state_snaps_local(slot, &self.keep());
         Ok(())
     }
 

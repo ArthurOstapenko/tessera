@@ -197,7 +197,7 @@ impl<'a> Round<'a, DFlash<'a>> {
                 span(&mut tree_rows, slot, start, tree.tokens().iter().copied());
                 // Reserve locally without nested pool-growth collectives before the vote.
                 let res = match &mut self.core.kept {
-                    Some(kept) => self.core.target.grow_kept(kept, &tree_rows),
+                    Some(kept) => self.core.target.grow_kept_local(kept, &tree_rows),
                     None => Ok(()),
                 };
                 match res {

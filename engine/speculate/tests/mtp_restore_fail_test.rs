@@ -44,7 +44,7 @@ impl FaultHooks<'_> {
 impl Hooks for FaultHooks<'_> {
     tessera_speculate_cases::fwd_hooks_common!(@no_copy);
     tessera_speculate_cases::fwd_hooks_common! { @m
-        fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
+        fn grow_kept_local(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
         fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
         fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
         fn step_verify_rows(&mut self, rows: &[Row], picks: &[Pick]) -> Result<(VerifyOut, TapsBuf), Error>;

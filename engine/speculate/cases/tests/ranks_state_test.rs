@@ -309,9 +309,9 @@ fn ranks_coalesce_and_snaps() {
             let g = qwen4_exp::stepper::<qwen4_exp::Moe>(&qwen4_exp::Config::tiny());
             let mut e = rank_eng(g, Some(links), &[&format!("kv:snap_floor_mib={f}")], 16);
             let flags = [
-                Hooks::copy_state(&mut e, 0, 4, true).unwrap(),
-                Hooks::copy_state(&mut e, 0, 4, false).unwrap(),
-                Hooks::copy_state(&mut e, 0, 2, true).unwrap(),
+                Hooks::copy_state_local(&mut e, 0, 4, true).unwrap(),
+                Hooks::copy_state_local(&mut e, 0, 4, false).unwrap(),
+                Hooks::copy_state_local(&mut e, 0, 2, true).unwrap(),
             ];
             let (mut snaps, mut kept) = (SlotSnaps::new(1), Kept::new(1, 16));
             snaps.save(true, &mut e, 0, (p.len(), p.len())).unwrap();
