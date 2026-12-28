@@ -2,12 +2,14 @@
 
 mod multi;
 mod prep;
+mod streamk;
 mod ws128;
 
 #[cfg(test)]
 pub(crate) use multi::check_multi_bounds;
 pub use multi::flat_gather_drafts;
 pub use prep::fused_prep_mm;
+pub use streamk::pick_split_k;
 #[cfg(test)]
 pub(crate) use ws128::WS128_SRC;
 pub use ws128::{StackedWs, ws128_stacked_drafts};
@@ -48,6 +50,7 @@ struct PrefillSite {
     ws_w_stages: usize,
     ws_swiz: usize,
     ws_band: usize,
+    stream_k: bool,
     units: usize,
 }
 
@@ -55,26 +58,6 @@ impl MmDims for PrefillSite {
     fn dims(&self) -> (usize, usize) {
         (self.b.m, self.b.n)
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn pick_split_k(
-    base: usize,
-    min_base: usize,
-    target: usize,
-    chunks: usize,
-    min_div: usize,
-    max_ks: usize,
-    m: usize,
-    n: usize,
-) -> usize {
-    if base == 0 || base >= min_base || chunks < 4 {
-        return 1;
-    }
-    let out_bytes = m.saturating_mul(n).saturating_mul(4).max(1);
-    let by_l2 = (8 * 1024 * 1024) / out_bytes;
-    let cap = (chunks / min_div).min(max_ks).min(by_l2).max(1);
-    (target / base).clamp(1, cap)
 }
 
 fn pick_sk(m: usize, n: usize, k: usize, min_groups: usize, target: usize) -> usize {
@@ -297,6 +280,7 @@ tessera_kernel_registry::knob_table! {
     ws_band = 0, knob 0..=1024;
     ws_band = 128, chip "sm_120";
     ws_stk_x = 0, knob 0..=1;
+    stream_k = 1, knob 0..=1;
 }
 
 #[derive(Clone, Copy)]
@@ -828,6 +812,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         ws_w_stages: tune.ws_w_stages(),
         ws_swiz: tune.ws_swiz(),
         ws_band: tune.ws_band(),
+        stream_k: tune.stream_k() != 0,
         units: tree.units,
     })
 }
@@ -939,6 +924,9 @@ fn direct_draft(tree: &Tree, s: &PrefillSite, epi: &Epi, big: bool) -> Vec<Draft
     } else {
         Read::Draft(0)
     };
+    if !big && let Some(sk) = streamk::maybe_streamk_draft(s, epi, x_read) {
+        return with_prep(tree, s, vec![sk]);
+    }
     let reads = [x_read, Read::Node(s.b.w)]
         .into_iter()
         .chain(epi.other.map(Read::Node))

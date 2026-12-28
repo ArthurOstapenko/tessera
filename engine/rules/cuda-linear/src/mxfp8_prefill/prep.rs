@@ -89,6 +89,7 @@ pub fn fused_prep_mm(
     make_prep: impl Fn(T, usize, usize) -> Option<Vec<Draft>>,
 ) -> Option<Vec<Draft>> {
     let mut out = Vec::new();
+    let mut choices = 0usize;
     let mut add = |big: bool, pick: fn(&Tree, T) -> Option<PrefillSite>| -> Option<()> {
         let Some((mut s, epi)) = match_mm_site(tree, at, pick) else {
             return Some(());
@@ -97,20 +98,28 @@ pub fn fused_prep_mm(
             return Some(());
         }
         let preps = make_prep(s.b.x, s.b.m, s.b.k)?;
-        let (p, c) = (preps.len().checked_sub(1)?, usize::from(!out.is_empty()));
+        let p = preps.len().checked_sub(1)?;
         s.inline_x = false;
-        let eo = (s.ks == 1).then_some(&epi);
-        let mut rd = vec![Read::Draft(p), Read::Node(s.b.w)];
-        if s.ks == 1 {
-            rd.extend(epi.other.into_iter().chain(epi.bias2).map(Read::Node));
-        }
-        let mm = ws128::mm_draft(&s, big, s.ks, eo, rd);
-        out.extend(preps.into_iter().chain([mm]).map(|d| d.choice(c)));
+        let mut emit = |ks: usize, preps: Vec<Draft>| {
+            let c = choices;
+            choices += 1;
+            let eo = (ks == 1).then_some(&epi);
+            let mut rd = vec![Read::Draft(p), Read::Node(s.b.w)];
+            if ks == 1 {
+                rd.extend(epi.other.into_iter().chain(epi.bias2).map(Read::Node));
+            }
+            let mm = ws128::mm_draft(&s, big, ks, eo, rd);
+            out.extend(preps.into_iter().chain([mm]).map(|d| d.choice(c)));
+            if ks > 1 {
+                let st = [ks, s.strip[1]];
+                let r = split_red_draft(true, s.b.m, s.b.n, st, &epi, p + 1, s.red_blk);
+                out.push(r.choice(c));
+            }
+        };
         if s.ks > 1 {
-            let st = [s.ks, s.strip[1]];
-            let r = split_red_draft(true, s.b.m, s.b.n, st, &epi, p + 1, s.red_blk);
-            out.push(r.choice(c));
+            emit(1, preps.clone());
         }
+        emit(s.ks, preps);
         Some(())
     };
     add(false, |tr, m| pick_site(tr, m, false))?;

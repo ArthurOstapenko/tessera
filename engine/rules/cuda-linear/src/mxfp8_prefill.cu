@@ -2,6 +2,7 @@
 #include <tessera/1/epilogue>
 #include <tessera/1/mma>
 #include <tessera/1/matmul>
+#include "mx8_128_ops.cuh"
 #include "prefill_util.cuh"
 #if defined(TESSERA_CUDA)
 using namespace tessera;
@@ -680,36 +681,7 @@ TESSERA_FN void cmx_128_epilogue(CmxSmem<2u, 128u, SXS_W>& sm, const volatile Cm
     u32 et = threadIdx.x, ew = et >> 5u, el = et & 31u;
 #if defined(Y_BF16)
     if constexpr (ONE_PASS_BF16 && !EPI && !SPLIT) {
-        prim::block_sync();
-        u32 odd = (et >> 2u) & 1u, sel = odd ? 0x7632u : 0x5410u;
-#pragma unroll
-        for (u32 ni = 0u; ni < 2u; ni++) {
-            u32 hc0 = ((et & 96u) >> 1u) + (ni << 3u) + ((et & 24u) >> 3u);
-#pragma unroll
-            for (u32 mi = 0u; mi < 8u; mi++) {
-                u32 lr = ((et & 128u) >> 1u) + (mi << 3u) + ((et & 3u) << 1u) + odd;
-                u32 p0 = mma::f32x2_to_bf16x2(acc[ni][mi][0], acc[ni][mi][1]);
-                u32 p1 = mma::f32x2_to_bf16x2(acc[ni][mi][2], acc[ni][mi][3]);
-                u32 q0 = __shfl_xor_sync(0xFFFFFFFFu, p0, 4u);
-                u32 q1 = __shfl_xor_sync(0xFFFFFFFFu, p1, 4u);
-                sm.out_u32[lr][hc0] = odd ? __byte_perm(q0, p0, sel) : __byte_perm(p0, q0, sel);
-                sm.out_u32[lr][hc0 + 4u] = odd ? __byte_perm(q1, p1, sel) : __byte_perm(p1, q1, sel);
-            }
-        }
-        prim::block_sync();
-        mma::y_t* eo = ep->out;
-        u32 em = ep->m, en = ep->n, er0 = ep->r0, en0 = ep->n0;
-        u32 sr = et >> 4u, sc4 = (et & 15u) << 2u, col = en0 + (sc4 << 1u);
-        if (col < en) {
-#pragma unroll 1
-            for (u32 dr = 0u; dr < 128u; dr += 16u) {
-                u32 row = er0 + sr + dr;
-                if (row < em) {
-                    uint4 v = *reinterpret_cast<const uint4*>(&sm.out_u32[sr + dr][sc4]);
-                    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(eo + u64(row) * en + col), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
-                }
-            }
-        }
+        matmul::store_1pass_bf16(sm.out_u32, acc, ep->out, ep->m, ep->n, ep->r0, ep->n0, et);
         return;
     }
 #endif
@@ -742,7 +714,7 @@ TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const void* __restrict__ xp,
         if (n0 + 128u <= n) cmx_128_loop<true>(sm, src, idx, pair0, pair1, acc);
         else cmx_128_loop<false>(sm, src, idx, pair0, pair1, acc);
     }
-    cmx_128_epilogue<EPI, SPLIT, 1u, CMX_K64 != 0>(sm, ep, acc);
+    cmx_128_epilogue<EPI, SPLIT, 1u, true>(sm, ep, acc);
 }
 template <bool EPI, bool SPLIT, bool INLINE = false, bool X_EVICT = true>
 TESSERA_FN void cmx_128_run(const void* __restrict__ xp, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
@@ -801,7 +773,7 @@ TESSERA_FN void cmx_128_multi_run(const float* __restrict__ xpre, const u8* __re
         if (en0 + 128u <= en) cmx_128_loop<true>(sm, src, idx, ep->pair0, ep->s_end >> 1u, acc);
         else cmx_128_loop<false>(sm, src, idx, ep->pair0, ep->s_end >> 1u, acc);
     }
-    cmx_128_epilogue<false, SPLIT, FLAT ? 4u : 1u, false>(sm, ep, acc);
+    cmx_128_epilogue<false, SPLIT, FLAT ? 4u : 1u, true>(sm, ep, acc);
 }
 template <u32 COUNT>
 TESSERA_FN void cmx_multi_reduce_run(const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 ks) {

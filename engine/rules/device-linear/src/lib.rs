@@ -14,6 +14,8 @@ pub(crate) use tessera_linear::plan_target;
 
 /// Files that kernels here and in ROCm crates include.
 pub const LOCAL: &[(&str, &str)] = &[("common.cuh", include_str!("common.cuh"))];
+/// Shared Blackwell 128x128 MXFP8 carry-over, MMA, and epilogue helpers.
+pub const MX8_128_OPS: (&str, &str) = ("mx8_128_ops.cuh", include_str!("mm/mx8_128_ops.cuh"));
 const WIDE_COLS: usize = 32;
 const WIDE_THREADS: usize = 128;
 const WARPS: usize = 8;

@@ -13,10 +13,18 @@
 #define MM_PREP_BLK 4
 #endif
 #ifndef MM_MX8_BLK
+#if !defined(X_MXFP8) && !defined(MM_MX8_PLANAR)
+#define MM_MX8_BLK 2
+#else
 #define MM_MX8_BLK 1
 #endif
+#endif
 #ifndef MM_MX8_SK_BLK
+#if !defined(X_MXFP8) && !defined(MM_MX8_PLANAR)
+#define MM_MX8_SK_BLK 2
+#else
 #define MM_MX8_SK_BLK 1
+#endif
 #endif
 #ifndef MM_MX8_R64_BLK
 #define MM_MX8_R64_BLK 1

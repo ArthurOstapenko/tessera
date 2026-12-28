@@ -23,6 +23,7 @@ pub const LINEAR_UTIL: &[(&str, &str)] = &[("linear_util.cuh", include_str!("lin
 /// Included texts for the prefill matmul files.
 pub(crate) const PREFILL_UTIL: &[(&str, &str)] = &[
     LINEAR_UTIL[0],
+    tessera_device_linear::MX8_128_OPS,
     ("prefill_util.cuh", include_str!("prefill_util.cuh")),
 ];
 

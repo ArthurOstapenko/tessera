@@ -53,6 +53,8 @@ tessera_device::device_module!(pub(crate) int4_source, int4_source_with = Cuda("
 const MX8_LOCAL: &[(&str, &str)] = &[
     ("common.cuh", include_str!("../common.cuh")),
     ("mx8_r64.cuh", include_str!("mx8_r64.cuh")),
+    crate::MX8_128_OPS,
+    ("mx8_128.cuh", include_str!("mx8_128.cuh")),
 ];
 tessera_device::device_module!(pub(crate) mx8_source, mx8_source_with = Cuda("mx8.kernel", MX8, MX8_LOCAL));
 

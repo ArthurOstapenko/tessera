@@ -1,6 +1,7 @@
 //! Lowering, guard and fold parity tests for prefill matmul rules.
 mod common;
 mod mxfp8_prefill_test {
+    pub(crate) mod streamk_test;
     pub(crate) mod ws128_test;
 }
 use common::*;
