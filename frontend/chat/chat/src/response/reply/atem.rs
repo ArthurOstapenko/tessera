@@ -162,7 +162,7 @@ fn invocation(name: &str, body: &str, types: &ArgTypes) -> Option<ToolCall> {
         .strip_suffix("</atem:function_calls>")?
         .trim();
     let (called, args) = attribute(inner.strip_prefix("<atem:invoke name=\"")?)?;
-    if name != called || body.contains("<|") {
+    if name != called {
         return None;
     }
     let mut args = args.strip_suffix("</atem:invoke>")?.trim();

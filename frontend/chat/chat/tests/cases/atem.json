@@ -96,6 +96,15 @@
       "want": {"commentary": "checking", "reasoning": "R", "tool_calls": [{"name": "lookup", "arguments": {"s": " 123 ", "n": 42, "b": true, "a": [false, null, {"key": "é"}]}}, {"name": "ping", "arguments": {}}]}
     },
     {
+      "kind": "parse",
+      "name": "atem_pipe",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "tools": [{"name": "write"}],
+      "raw": " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"s\">a <|> b</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+      "want": {"tool_calls": [{"name": "write", "arguments": {"s": "a <|> b"}}]}
+    },
+    {
       "kind": "parser",
       "name": "atem_prefix",
       "parser": {"format": "muse_glimmer"},
