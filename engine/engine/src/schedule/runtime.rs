@@ -51,6 +51,8 @@ tessera_lower::knob_table! {
     // Pool growth, then idle pool size, as percents.
     grow_percent = 200, knob 101..=1_000;
     keep_percent = 200, knob 100..=1_000;
+    // Initial physical paged KV rows on Metal before growing.
+    initial_rows = tessera_engine_hooks::lanes::INITIAL_DYNAMIC_KV_ROWS, knob 1_024..=usize::MAX as u64;
     // Host MiB snapshots keep free. Unset: min(8 GiB, total/4).
     snap_floor_mib, knob 0..=usize::MAX as u64, dynamic;
     // Max rows per launch a sliding KV ring reserves.

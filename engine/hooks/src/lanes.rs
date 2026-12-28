@@ -37,7 +37,7 @@ pub fn plan_lanes(plan: &Plan, page: Option<usize>, slots: usize) -> Option<Lane
 }
 
 /// Initial physical paged KV rows on Metal before growing.
-const INITIAL_DYNAMIC_KV_ROWS: usize = 32_768;
+pub const INITIAL_DYNAMIC_KV_ROWS: usize = 32_768;
 
 /// Computes `(initial_alloc_rows, min_pool_pages, max_pool_pages)` for paged layouts.
 pub fn dynamic_kv_bounds(
@@ -64,8 +64,13 @@ pub fn dynamic_kv_bounds(
         let min_pages = explicit.max(page).div_ceil(page).min(max_pages);
         return (Some(min_pages * page), min_pages, max_pages);
     }
-    if device.platform.backend == "metal" && max_pages > INITIAL_DYNAMIC_KV_ROWS / page {
-        let min_pages = INITIAL_DYNAMIC_KV_ROWS.div_ceil(page).min(max_pages);
+    let init_rows = recipe
+        .shape
+        .read_opt("kv", "initial_rows", None, &[])
+        .unwrap_or(INITIAL_DYNAMIC_KV_ROWS)
+        .max(page);
+    if device.platform.backend == "metal" && max_pages > init_rows / page {
+        let min_pages = init_rows.div_ceil(page).min(max_pages);
         return (Some(min_pages * page), min_pages, max_pages);
     }
     (None, max_pages, max_pages)
