@@ -60,7 +60,10 @@ fn config_and_prompts() {
     assert_eq!(cfg.encoder.sub_out_dim(), 4352);
 
     let dict = PromptDict::from_json(
-        Some(r#"{"prompt_dictionary":{"en":0,"auto":101,"fr-FR":8}}"#),
+        Some(concat!(
+            r#"{"prompt_dictionary":{"en":0,"auto":101,"fr-FR":8,"ja-JP":10,"ja-JA":10,"#,
+            r#""zh-CN":4,"zh-ZH":4,"zh-TW":5,"sr-RS":40,"sr-ME":41}}"#
+        )),
         101,
     )
     .unwrap();
@@ -68,6 +71,11 @@ fn config_and_prompts() {
     assert_eq!(dict.resolve(Some("en")).unwrap(), 0);
     assert_eq!(dict.resolve(Some("FR-fr")).unwrap(), 8);
     assert!(dict.resolve(Some("zz")).is_err());
+    let bare = ["ja", "fr", "zh"].map(|c| dict.resolve(Some(c)).unwrap());
+    assert_eq!(
+        (bare, dict.resolve(Some("sr")).is_err()),
+        ([10, 8, 4], true)
+    );
     assert_eq!(stable_prefix_len("hello\u{FFFD}", 0), 5);
 }
 

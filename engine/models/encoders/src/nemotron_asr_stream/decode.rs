@@ -346,10 +346,34 @@ impl PromptDict {
         if let Some(&id) = self.entries.get(raw) {
             return Ok(id);
         }
-        if let Some(&id) = self.lower.get(&raw.to_ascii_lowercase()) {
+        let code = raw.to_ascii_lowercase();
+        if let Some(&id) = self.lower.get(&code) {
             return Ok(id);
         }
-        Err(format!("unsupported language `{raw}`"))
+        if code.contains('-') {
+            return Err(format!("unsupported language `{raw}`"));
+        }
+        // A bare code takes its own region or agreeing regions.
+        if let Some(&id) = self.lower.get(&format!("{code}-{code}")) {
+            return Ok(id);
+        }
+        let at = format!("{code}-");
+        let regions: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.to_ascii_lowercase().starts_with(&at))
+            .collect();
+        match regions.as_slice() {
+            [] => Err(format!("unsupported language `{raw}`")),
+            [(_, id), rest @ ..] if rest.iter().all(|(_, r)| r == id) => Ok(**id),
+            many => {
+                let keys: Vec<_> = many.iter().map(|(k, _)| k.as_str()).collect();
+                Err(format!(
+                    "language `{raw}` has several regions: use one of {}",
+                    keys.join(", ")
+                ))
+            }
+        }
     }
 
     /// Default prompt name (usually `"auto"`).
