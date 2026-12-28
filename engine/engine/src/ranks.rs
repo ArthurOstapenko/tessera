@@ -105,8 +105,12 @@ impl Engine {
                 Heard::Tune(ask) => return Ok(Some(ask)),
             };
             if let Some(d) = decode_msg(&told) {
-                let _ = self.kv_exec(d, false)?;
-                continue;
+                // Saves are best effort, as on rank 0.
+                let save = matches!(d, KvMsg::Save(_) | KvMsg::SaveState(..));
+                match self.kv_exec(d, false) {
+                    Err(e) if !save => return Err(e),
+                    _ => continue,
+                }
             }
             if told.is_empty() {
                 return Ok(None);

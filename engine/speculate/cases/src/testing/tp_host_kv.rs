@@ -426,6 +426,34 @@ pub fn run_all() {
     tp_cow_retry();
     tp_host_kv_wire();
     tp_hooks_grow_kept();
+    tp_save_fails();
+}
+
+/// A follower whose saves fail keeps following.
+fn tp_save_fails() {
+    let tmp = tessera_testkit::Scratch::new("tp-save-fails");
+    let open = |rank: u32, s, c| {
+        let mut e = open_toy(&toy_model(), [s, c]);
+        let dir = tmp.join(format!("r{rank}"));
+        let spec = format!("ssd:{},size=16M,persist=off,keep=all", dir.display());
+        e.set_kv_store(&KvConfig::parse(&spec).unwrap()).unwrap();
+        if rank == 1 {
+            // A plain file where the store keeps its pages.
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::write(&dir, b"").unwrap();
+        }
+        e
+    };
+    let lead = |e: &mut Engine| {
+        let mut batch = Batch::new(e, Box::new(Fair));
+        batch.reuse();
+        batch.submit(req(&[3; 40], 1), Box::new(|_| true));
+        drain(&mut batch);
+        drop(batch);
+        e.dismiss()
+    };
+    let got = ranks(open, lead, |e: &mut Engine| e.follow());
+    assert!(matches!(got, (Ok(()), Ok(()))), "{got:?}");
 }
 
 fn tp_host_kv_replays() {
