@@ -173,6 +173,14 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
     if arr.is_empty() {
         return Err(bad(format!("`{param}` must not be empty"), param));
     }
+    let ints = |xs: &[Value]| -> Result<Vec<i32>, Response> {
+        let mut out = Vec::with_capacity(xs.len());
+        for x in xs {
+            let i = x.as_i64().and_then(|n| i32::try_from(n).ok());
+            out.push(i.ok_or_else(|| bad(format!("`{param}` must contain integers"), param))?);
+        }
+        Ok(out)
+    };
     let codes = if arr[0].is_array() {
         if arr.len() != codebooks {
             return Err(bad(
@@ -207,15 +215,7 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
                 ));
             }
             n_frames = Some(r.len());
-            let mut vals = Vec::with_capacity(r.len());
-            for x in r {
-                let i = x
-                    .as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or_else(|| bad(format!("`{param}` must contain integers"), param))?;
-                vals.push(i);
-            }
-            rows_2d.push(vals);
+            rows_2d.push(ints(r)?);
         }
         let frames = n_frames.unwrap_or(0);
         let mut flat = Vec::with_capacity(frames * codebooks);
@@ -226,15 +226,7 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
         }
         flat
     } else {
-        let mut flat = Vec::with_capacity(arr.len());
-        for x in arr {
-            let i = x
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or_else(|| bad(format!("`{param}` must contain integers"), param))?;
-            flat.push(i);
-        }
-        flat
+        ints(arr)?
     };
     prompt::check_codes(&codes, codebooks, param).map_err(|e| bad(e, param))?;
     Ok(codes)
@@ -390,13 +382,13 @@ fn parse_refs(
         });
     }
 
+    let mut frames = 0;
     if let Some(v) = body.get("references")
         && !v.is_null()
     {
         let arr = v
             .as_array()
             .ok_or_else(|| bad("`references` must be a list of objects", "references"))?;
-        let mut frames = 0;
         // Qwen3-TTS reads only the first reference.
         let one = usize::from(refs.is_empty());
         for item in arr.iter().take(if q3 { one } else { arr.len() }) {
@@ -452,6 +444,7 @@ fn parse_refs(
                     .get("codes")
                     .ok_or_else(|| bad("`vq_codes` item missing `codes`", "vq_codes"))?;
                 let codes = parse_codes(cval, codebooks, "vq_codes")?;
+                frames += codes.len() / codebooks.max(1);
                 refs.push(ReferenceItem {
                     text: text.to_string(),
                     codes,
@@ -469,10 +462,14 @@ fn parse_refs(
                 })?;
             prompt::validate_text(text, "reference_text").map_err(|e| bad(e, "reference_text"))?;
             let codes = parse_codes(v, codebooks, "vq_codes")?;
+            frames += codes.len() / codebooks.max(1);
             refs.push(ReferenceItem {
                 text: text.to_string(),
                 codes,
             });
+        }
+        if info.max_prompt_rows > 0 && frames > info.max_prompt_rows {
+            return Err(bad("`vq_codes` exceed the prompt rows", "vq_codes"));
         }
     }
 

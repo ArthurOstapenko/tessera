@@ -47,6 +47,19 @@ pub(crate) fn parse_text_req(
         ),
         _ => (None, None),
     };
+    // The reference text takes rows before the input.
+    if let Some(text) = &ref_text {
+        let ids = tokens
+            .encode(text)
+            .map_err(|e| ("references", e.to_string()))?;
+        let all = rows + ids.len();
+        if context > 0 && all >= context {
+            let why = format!(
+                "the reference text and `input` ({all} tokens) must be below max_model_len ({context})"
+            );
+            return Err(("references", why));
+        }
+    }
     Ok(TextSpeechReq {
         text: input.to_string(),
         language,
