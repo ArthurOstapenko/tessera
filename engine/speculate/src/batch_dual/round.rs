@@ -1,7 +1,7 @@
 //! One batch round over a pluggable slot drafter.
 
 use super::interleave::Work;
-use super::{DualCfg, PackedSlice, observe_verified, pack_prefill_capped};
+use super::{DualCfg, PackedSlice, observe_verified, pack_prefill_ordered, prefill_key};
 use crate::batch_spec::mode::Lone;
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, KeepRule, Verified, retire_finished, verify_rows,
@@ -255,10 +255,13 @@ pub struct Round<'a, D: SlotDraft<'a>> {
     pub reuse: bool,
     pub prefilling: VecDeque<Prefill<D::Pre>>,
     pub active: Vec<Slot<D::Slot>>,
+    next_arrival: u64,
+    slot_arrival: Vec<u64>,
 }
 
 impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     pub(crate) fn of((core, cfg, draft): (BatchCore<'a>, DualCfg, D)) -> Self {
+        let slots = draft.slots();
         Self {
             core,
             draft,
@@ -266,6 +269,8 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             reuse: false,
             prefilling: VecDeque::new(),
             active: Vec::new(),
+            next_arrival: 0,
+            slot_arrival: vec![0; slots],
         }
     }
 
@@ -395,9 +400,10 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             }
             base
         };
-        let (rows, packed) = pack_prefill_capped(
+        let order = target.knob("batch", "prefill_order").unwrap_or(0);
+        let (rows, packed) = pack_prefill_ordered(
             &mut self.prefilling,
-            chunk,
+            (chunk, order, &self.slot_arrival),
             |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
             |s| split_for(s.slot, s.request.tokens.len(), s.start_pos, s.pos),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
@@ -543,7 +549,11 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         if cands.len() > 1 && cands.iter().any(|&(rem, _, s, _)| rem == 1 && !D::fast(s)) {
             return;
         }
-        cands.sort_by_key(|&(rem, slot, _, _)| (rem, slot));
+        let order = self.core.target.knob("batch", "prefill_order").unwrap_or(0);
+        cands.sort_by_key(|&(rem, slot, _, _)| {
+            let arrival = self.slot_arrival.get(slot as usize).copied().unwrap_or(0);
+            prefill_key(order, rem, arrival, slot)
+        });
         let (mut budget, mut next_rows, mut next_taps) = (chunk, Vec::new(), false);
         for (_, slot, s, pos0) in cands {
             if budget == 0 {
@@ -595,7 +605,15 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         while let Some(item) = pending.next() {
             let slot = item.slot;
             match D::admit_one(self, item, follower) {
-                Ok(Some(p)) => self.prefilling.push_back(p),
+                Ok(Some(p)) => {
+                    let s = p.slot as usize;
+                    if s >= self.slot_arrival.len() {
+                        self.slot_arrival.resize(s + 1, 0);
+                    }
+                    self.slot_arrival[s] = self.next_arrival;
+                    self.next_arrival = self.next_arrival.wrapping_add(1);
+                    self.prefilling.push_back(p);
+                }
                 Ok(None) => done.push(slot),
                 Err(err) => {
                     for s in done {
