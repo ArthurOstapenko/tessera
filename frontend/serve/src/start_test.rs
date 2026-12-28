@@ -1,7 +1,6 @@
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
-use crate::task::SamplingSource;
-use crate::task::{Load, ready_line};
+use crate::task::{Load, SamplingSource, ready_line};
 use serde_json::json;
 use std::sync::{Arc, OnceLock, mpsc};
 use tessera_bundle::Overrides;
