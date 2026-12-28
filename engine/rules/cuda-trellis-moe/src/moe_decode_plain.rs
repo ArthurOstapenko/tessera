@@ -10,7 +10,8 @@ use super::moe_decode_pick::{
     DecodeMoeTune, btab_chunk_words, decode_slots, fused_gu_ready,
 };
 use super::{
-    BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode,
+    BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, plan_target,
+    scale_mode,
 };
 use tessera_device::trellis_form::{exp_active_tiles, global_experts};
 use tessera_lower::sites::Coded;
@@ -108,6 +109,21 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     }
 
     let knobs = DecKnobs::read(tune);
+    let mut fc1_knobs = knobs;
+    // Grouped TMA decode beats register-direct FC1.
+    if dc.grouped
+        && knobs.tma
+        && tree
+            .knobs
+            .at(
+                "picked_trellis_decode",
+                "reg_fc1",
+                &plan_target(tree, c.rows),
+            )
+            .is_none()
+    {
+        fc1_knobs.reg_fc1 = 0;
+    }
     let mut down_knobs = knobs;
     if c.rows < tune.reg_down_min_rows() {
         down_knobs.reg8 = false;
@@ -190,7 +206,7 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             gate_cap: if plain { 0.0 } else { c.gate.cap },
             gate_form: c.gate.form,
             up_form: c.up.form,
-            knobs,
+            knobs: fc1_knobs,
         };
         let mut fc1_draft = Draft::new(fc1, fc1_reads, btab_len);
         if !fused_gu {

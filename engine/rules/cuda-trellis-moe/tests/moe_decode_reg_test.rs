@@ -26,51 +26,55 @@ fn mix_pmul1x_selection() {
         moe_spec([512, 16, 1536, 1536], [true, true], None, true),
         None,
     );
+    let fc1 = "dec_fc1_pmul1x_f16_v3";
+    let chk_fc1 = |p: &Plan, reg: bool, smem: usize, tag: &str| {
+        assert_eq!(has_def(p, fc1, "#define DEC_REG_FC1 1"), reg, "{tag}");
+        assert_eq!(smem_of(p, fc1), Some(smem), "{tag}");
+    };
     let d_def = moe_dev(&p6000, Compute::Bf16, "trellis_mix_pmul1x_f16", true);
     for m in [1u64, 16, 32] {
         let p = low(&g, m, &d_def);
         let want: &[&str] = if m == 1 {
-            &["dec_fc1_pmul1x_f16_v3", "dec_down_s_pmul1x_f16_v3"]
+            &[fc1, "dec_down_s_pmul1x_f16_v3"]
         } else {
-            &[
-                "ptr_group",
-                "dec_fc1_pmul1x_f16_v3",
-                "dec_down_s_pmul1x_f16_v3",
-            ]
+            &["ptr_group", fc1, "dec_down_s_pmul1x_f16_v3"]
         };
         assert_eq!(plan_entries(&p), want, "m={m}");
-        assert!(has_def(
-            &p,
-            "dec_fc1_pmul1x_f16_v3",
-            "#define DEC_REG_FC1 1"
-        ));
-        assert_eq!(smem_of(&p, "dec_fc1_pmul1x_f16_v3"), Some(8_192));
+        chk_fc1(&p, true, 8_192, &format!("sm120 m={m}"));
         assert_eq!(smem_of(&p, "dec_down_s_pmul1x_f16_v3"), Some(20_480));
     }
     let mut d_off = d_def.clone();
     set_dec(&mut d_off, &[("reg_fc1", 0)]);
-    let p0 = low(&g, 1, &d_off);
-    assert!(!has_def(
-        &p0,
-        "dec_fc1_pmul1x_f16_v3",
-        "#define DEC_REG_FC1 1"
-    ));
-    assert_eq!(smem_of(&p0, "dec_fc1_pmul1x_f16_v3"), Some(24_576));
+    chk_fc1(&low(&g, 1, &d_off), false, 24_576, "sm120 off");
     let mut d121 = d_def.clone();
     d121.platform.arch = "sm_121".into();
-    let p121 = low(&g, 1, &d121);
-    assert!(!has_def(
-        &p121,
-        "dec_fc1_pmul1x_f16_v3",
-        "#define DEC_REG_FC1 1"
-    ));
-    assert_eq!(smem_of(&p121, "dec_fc1_pmul1x_f16_v3"), Some(24_592));
-    // Uniform k4 stays SMEM by default, opts in at reg_fc1=2.
+    chk_fc1(&low(&g, 1, &d121), true, 8_192, "sm121 m=1");
+    for m in [4u64, 8, 16] {
+        let p121 = low(&g, m, &d121);
+        chk_fc1(&p121, false, 24_592, &format!("sm121 grouped m={m}"));
+        assert!(has_def(&p121, fc1, "#define DEC_TMA 1"), "m={m}");
+    }
+    set_dec(&mut d121, &[("reg_fc1", 1)]);
+    chk_fc1(&low(&g, 4, &d121), true, 8_192, "sm121 override");
+    let mut d90 = d_def.clone();
+    d90.platform.arch = "sm_90".into();
+    chk_fc1(&low(&g, 1, &d90), false, 24_576, "sm90");
+    // Uniform k4: reg_fc1=2 opt-in, sm_121 reg8 down.
     let mut d_k4 = moe_dev(&p6000, Compute::Bf16, "trellis_k4_pmul1x_f16", true);
     assert_eq!(
         smem_of(&low(&g, 1, &d_k4), "dec_fc1_k4_pmul1x_f16_v3"),
         Some(24_576)
     );
+    let mut d_k4_121 = d_k4.clone();
+    d_k4_121.platform.arch = "sm_121".into();
+    for m in [1u64, 4, 8, 16] {
+        let pk4 = low(&g, m, &d_k4_121);
+        assert!(
+            has_def(&pk4, "dec_down_s_k4_pmul1x_f16_v3", "#define DEC_REG8 1"),
+            "sm_121 k4 reg8 m={m}"
+        );
+        assert_eq!(smem_of(&pk4, "dec_down_s_k4_pmul1x_f16_v3"), Some(8_192));
+    }
     set_dec(&mut d_k4, &[("reg_fc1", 2)]);
     assert_eq!(
         smem_of(&low(&g, 1, &d_k4), "dec_fc1_k4_pmul1x_f16_v3"),

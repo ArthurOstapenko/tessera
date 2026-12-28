@@ -151,6 +151,8 @@ tessera_lower::knob_table! {
     fc1_par = 1, chip "sm_121";
     wide_par = 1, chip "sm_121";
     tma = 1, chip "sm_121";
+    reg8 = 1, chip "sm_121";
+    reg_fc1 = 1, chip "sm_121";
     batch_sk_lo = 192, chip "sm_121";
     batch_sk_hi = 640, chip "sm_121";
 }

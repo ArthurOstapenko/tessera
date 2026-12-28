@@ -1,5 +1,7 @@
 //! CUDA fused trellis MoE rules. Linking registers them.
 
+#![recursion_limit = "256"]
+
 #[cfg(test)]
 mod knobs_test;
 mod moe_decode;
