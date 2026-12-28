@@ -106,9 +106,16 @@ impl Prompt<'_> {
     /// Splits a render at the user text's place.
     fn frame(&mut self) -> Result<Frame, Error> {
         let seen = serde_json::to_string(&(&*self.history, self.instructions, self.tools))?;
+        // Longer than each sentinel plus its `X` run.
         let mut slot = String::from(SENTINEL);
-        while seen.contains(&slot) {
-            slot.push('X');
+        // `contains` scans faster than `split`.
+        if seen.contains(SENTINEL) {
+            for after in seen.split(SENTINEL).skip(1) {
+                let run = after.bytes().take_while(|&b| b == b'X').count();
+                while slot.len() <= SENTINEL.len() + run {
+                    slot.push('X');
+                }
+            }
         }
         let data = self.chat.data(&slot)?;
         let (rendered, order) = self.render(&slot)?;
