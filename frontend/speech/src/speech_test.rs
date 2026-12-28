@@ -248,7 +248,8 @@ fn speech_routes() {
     let (p_sp, p_vc) = ("/v1/audio/speech", "/v1/audio/voices");
     assert_eq!(go(&off, "POST", p_sp, r#"{"input":"hi"}"#).0, 400);
     assert_eq!(go(&off, "GET", p_vc, "").0, 400);
-    let m = mock_model(Some(Arc::new(MockSpeech(None))));
+    let mut m = mock_model(Some(Arc::new(MockSpeech(None))));
+    m.info.context = 32_768;
     let sp = |b: &str| go(&m, "POST", p_sp, b);
     let (st, raw) = sp(r#"{"model":"drama-3","input":"Hi!","stream":true,"top_k":30}"#);
     let (stw, w) = sp(r#"{"model":"drama-3","input":"Hi!","response_format":"wav"}"#);
@@ -270,7 +271,7 @@ fn speech_routes() {
     assert_eq!(go(&m, "DELETE", &del, "").0, 200);
     assert_eq!(go(&m, "DELETE", &del, "").0, 404);
     for (b, want) in [
-        (r#"{"input":"hi","max_new_tokens":100000}"#, 400),
+        (r#"{"input":"hi","max_new_tokens":9000}"#, 400),
         (r#"{"model":"other","input":"hi"}"#, 404),
         (r#"{"input":"hi","speed":1.5}"#, 400),
         (r#"{"input":"hi","response_format":"mp3"}"#, 400),
