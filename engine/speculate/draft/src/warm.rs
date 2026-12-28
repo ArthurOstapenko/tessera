@@ -33,23 +33,22 @@ pub(crate) fn warm_contexts(base_end: usize, max_ctx: usize, deep: bool) -> Vec<
 impl Drafter {
     /// Max tap rows per slot warmed for concurrent suffix-bypass flushes.
     pub(crate) fn warm_per_slot(&self, max_rows: usize) -> usize {
-        let chip = self.core.device.platform.arch.as_str();
-        let knob = |name| {
-            self.core
-                .device
-                .knobs
-                .at("spec", name, &Target { rows: 0, chip })
+        let target = Target {
+            rows: 0,
+            chip: self.core.device.platform.arch.as_str(),
         };
-        let suf_max = if knob("suffix_min").unwrap_or(4) > 0 {
-            knob("suffix_max").unwrap_or(15)
+        let knob = |kernel, name| self.core.device.knobs.at(kernel, name, &target);
+        let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
+            knob("spec", "suffix_max").unwrap_or(15)
         } else {
             0
         };
-        suf_max
-            .max(15)
-            .saturating_add(1)
-            .max(self.block)
-            .min(max_rows)
+        let raw = suf_max.max(15).saturating_add(1);
+        let capped = match knob("warm", "per_slot_cap") {
+            Some(cap) => raw.min(cap.max(1)),
+            None => raw,
+        };
+        capped.max(self.block).min(max_rows)
     }
 
     /// Unique output-role masks needed for solo (`!multi`) or batched drafts.

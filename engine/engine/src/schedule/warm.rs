@@ -29,6 +29,12 @@ pub(super) struct HeadCheck {
 /// Maximum plans lowered per parallel prebuild chunk.
 const PREBUILD_BATCH: usize = 32;
 
+tessera_lower::knob_table! {
+    kernel "warm" as WarmKnobs;
+    // Max decode rows per slot warmed for suffix buckets.
+    per_slot_cap, knob 1..=usize::MAX as u64, unset;
+}
+
 impl Engine {
     /// Whether prompt rows use 128-row fine buckets above 256.
     pub fn fine_prompt_rows(&self) -> bool {
@@ -43,7 +49,12 @@ impl Engine {
         } else {
             0
         };
-        suf_max.max(15).saturating_add(1).min(self.context.max(16))
+        let raw = suf_max.max(15).saturating_add(1);
+        let capped = match knob("warm", "per_slot_cap") {
+            Some(cap) => raw.min(cap.max(1)),
+            None => raw,
+        };
+        capped.min(self.context.max(16))
     }
 
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
