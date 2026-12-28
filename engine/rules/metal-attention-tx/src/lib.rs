@@ -8,10 +8,10 @@ use tessera_lower::{Load, Needs, Ops, Source};
 pub const GI_TX_ENTRY: &str = "gi_batch_metal_tx";
 const GI_TX_METAL: &str = include_str!("group_index_tx.metal");
 const MLA_SG_METAL: &str = include_str!("mla_sg.metal");
-const GI_TX_PER_DOWN: usize = 16;
+const GI_TX_PER_DOWN: usize = 32;
 const GI_TX_BK: usize = 32;
 const GI_TX_THREADS: usize = 256;
-const GI_TX_SMEM: usize = 8_512;
+const GI_TX_SMEM: usize = 8_768;
 const GI_TX_FLOATS_PER_UNIT: usize = 128 * 1024;
 
 /// Compressed group-indexer scoring backend mode on Metal.

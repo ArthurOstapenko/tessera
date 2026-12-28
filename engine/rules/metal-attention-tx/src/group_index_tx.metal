@@ -6,7 +6,7 @@
 using namespace mpp::tensor_ops;
 using GiTgB32 = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>;
 
-constant uint GI_TX_BQ = 16u;
+constant uint GI_TX_BQ = 32u;
 constant uint GI_TX_BK = 32u;
 constant uint GI_TX_K_STRIDE = 128u;
 constant uint GI_TX_THREADS = 256u;
@@ -196,8 +196,8 @@ static inline void gi_tx_slow(
                 grp, sm.k_s, cur_slot, c.ratio, kept_mode, c.kept_param, c.page_shift,
                 c.page_mask, page_table, j0, j_lim, tid, g_fmt);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint sub = 0u; sub < 2u; sub++) {
-                uint qi = sg * 2u + sub;
+            for (uint sub = 0u; sub < 4u; sub++) {
+                uint qi = sg * 4u + sub;
                 if (qi >= nr || ((g_mask >> qi) & 1u) == 0u) continue;
                 uint qlim = min(j_lim, sm.h.q_comp[qi]);
                 uint g = j0 + lane;
@@ -247,42 +247,39 @@ static inline void gi_score_tx_typed(
         return;
     }
 
-    uint q0 = sg * 2u;
-    uint q1 = q0 + 1u;
-    float4 w0a = float4(0.0f), w0b = float4(0.0f);
-    float4 w1a = float4(0.0f), w1b = float4(0.0f);
+    uint q0 = sg * 4u;
+    float4 wa[4], wb[4];
+    #pragma unroll
+    for (uint u = 0u; u < 4u; u++) { wa[u] = float4(0.0f); wb[u] = float4(0.0f); }
     if (c.heads == 16u) {
-        if (q0 < nr) {
-            ulong wb0 = ulong(c.m0 + r0 + q0) * 16ull;
-            w0a.x = gi_load_f(hw, wb0 + h, hw_fmt);
-            w0a.y = gi_load_f(hw, wb0 + h + 8u, hw_fmt);
-        }
-        if (q1 < nr) {
-            ulong wb1 = ulong(c.m0 + r0 + q1) * 16ull;
-            w0a.z = gi_load_f(hw, wb1 + h, hw_fmt);
-            w0a.w = gi_load_f(hw, wb1 + h + 8u, hw_fmt);
-        }
-    } else {
-        if (q0 < nr) {
-            ulong wb0 = ulong(c.m0 + r0 + q0) * ulong(c.heads);
-            w0a = float4(
-                gi_load_f(hw, wb0 + h, hw_fmt), gi_load_f(hw, wb0 + h + 8u, hw_fmt),
-                gi_load_f(hw, wb0 + h + 16u, hw_fmt), gi_load_f(hw, wb0 + h + 24u, hw_fmt));
-            if (c.heads == 64u) {
-                w0b = float4(
-                    gi_load_f(hw, wb0 + h + 32u, hw_fmt), gi_load_f(hw, wb0 + h + 40u, hw_fmt),
-                    gi_load_f(hw, wb0 + h + 48u, hw_fmt), gi_load_f(hw, wb0 + h + 56u, hw_fmt));
+        #pragma unroll
+        for (uint p = 0u; p < 2u; p++) {
+            uint qa = q0 + p * 2u, qb = qa + 1u;
+            if (qa < nr) {
+                ulong wba = ulong(c.m0 + r0 + qa) * 16ull;
+                wa[p].x = gi_load_f(hw, wba + h, hw_fmt);
+                wa[p].y = gi_load_f(hw, wba + h + 8u, hw_fmt);
+            }
+            if (qb < nr) {
+                ulong wbb = ulong(c.m0 + r0 + qb) * 16ull;
+                wa[p].z = gi_load_f(hw, wbb + h, hw_fmt);
+                wa[p].w = gi_load_f(hw, wbb + h + 8u, hw_fmt);
             }
         }
-        if (q1 < nr) {
-            ulong wb1 = ulong(c.m0 + r0 + q1) * ulong(c.heads);
-            w1a = float4(
-                gi_load_f(hw, wb1 + h, hw_fmt), gi_load_f(hw, wb1 + h + 8u, hw_fmt),
-                gi_load_f(hw, wb1 + h + 16u, hw_fmt), gi_load_f(hw, wb1 + h + 24u, hw_fmt));
-            if (c.heads == 64u) {
-                w1b = float4(
-                    gi_load_f(hw, wb1 + h + 32u, hw_fmt), gi_load_f(hw, wb1 + h + 40u, hw_fmt),
-                    gi_load_f(hw, wb1 + h + 48u, hw_fmt), gi_load_f(hw, wb1 + h + 56u, hw_fmt));
+    } else {
+        #pragma unroll
+        for (uint u = 0u; u < 4u; u++) {
+            uint qi = q0 + u;
+            if (qi < nr) {
+                ulong wbi = ulong(c.m0 + r0 + qi) * ulong(c.heads);
+                wa[u] = float4(
+                    gi_load_f(hw, wbi + h, hw_fmt), gi_load_f(hw, wbi + h + 8u, hw_fmt),
+                    gi_load_f(hw, wbi + h + 16u, hw_fmt), gi_load_f(hw, wbi + h + 24u, hw_fmt));
+                if (c.heads == 64u) {
+                    wb[u] = float4(
+                        gi_load_f(hw, wbi + h + 32u, hw_fmt), gi_load_f(hw, wbi + h + 40u, hw_fmt),
+                        gi_load_f(hw, wbi + h + 48u, hw_fmt), gi_load_f(hw, wbi + h + 56u, hw_fmt));
+                }
             }
         }
     }
@@ -292,10 +289,14 @@ static inline void gi_score_tx_typed(
         uint cur_slot = sm.h.grp_slot[pass];
         uint g_mask = sm.h.grp_mask[pass];
         uint j_lim_pass = min(sm.h.grp_comp[pass], j_end);
-        bool p0_ok = (q0 < nr) && (((g_mask >> q0) & 1u) != 0u);
-        bool p1_ok = (q1 < nr) && (((g_mask >> q1) & 1u) != 0u);
-        uint c0 = p0_ok ? min(sm.h.q_comp[q0], j_end) : 0u;
-        uint c1 = p1_ok ? min(sm.h.q_comp[q1], j_end) : 0u;
+        bool pok[4];
+        uint comp[4];
+        #pragma unroll
+        for (uint u = 0u; u < 4u; u++) {
+            uint qi = q0 + u;
+            pok[u] = (qi < nr) && (((g_mask >> qi) & 1u) != 0u);
+            comp[u] = pok[u] ? min(sm.h.q_comp[qi], j_end) : 0u;
+        }
         for (uint j0 = j_begin; j0 < j_lim_pass; j0 += GI_TX_BK) {
             uint j_lim = min(j0 + GI_TX_BK, j_lim_pass);
             gi_tx_load_k(
@@ -303,33 +304,33 @@ static inline void gi_score_tx_typed(
                 c.page_mask, page_table, j0, j_lim, tid, g_fmt);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (c.heads == 16u) {
-                bool a_act = p0_ok && (j0 < c0);
-                bool b_act = p1_ok && (j0 < c1);
-                if (a_act || b_act) {
-                    ulong qe = ulong(c.m0 + r0 + q0) * 16ull * 128ull;
-                    device const QType *qp = (device const QType *)(q + (qe << Q_SHIFT));
-                    float4 a0 = float4(0.0f), a1 = float4(0.0f);
-                    float4 b0 = float4(0.0f), b1 = float4(0.0f);
-                    gi_tx_run_h16<QType>(op, qp, tk, (q1 < nr), w0a, a0, a1, b0, b1);
-                    if (a_act) gi_tx_reduce_and_store(a0, a1, scores, c.max_groups, r0 + q0, j0, min(j_lim, c0), x0, h);
-                    if (b_act) gi_tx_reduce_and_store(b0, b1, scores, c.max_groups, r0 + q1, j0, min(j_lim, c1), x0, h);
+                #pragma unroll
+                for (uint p = 0u; p < 2u; p++) {
+                    uint qa = q0 + p * 2u, qb = qa + 1u;
+                    bool a_act = pok[p * 2u] && (j0 < comp[p * 2u]);
+                    bool b_act = pok[p * 2u + 1u] && (j0 < comp[p * 2u + 1u]);
+                    if (a_act || b_act) {
+                        ulong qe = ulong(c.m0 + r0 + qa) * 16ull * 128ull;
+                        device const QType *qp = (device const QType *)(q + (qe << Q_SHIFT));
+                        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+                        float4 b0 = float4(0.0f), b1 = float4(0.0f);
+                        gi_tx_run_h16<QType>(op, qp, tk, (qb < nr), wa[p], a0, a1, b0, b1);
+                        if (a_act) gi_tx_reduce_and_store(a0, a1, scores, c.max_groups, r0 + qa, j0, min(j_lim, comp[p * 2u]), x0, h);
+                        if (b_act) gi_tx_reduce_and_store(b0, b1, scores, c.max_groups, r0 + qb, j0, min(j_lim, comp[p * 2u + 1u]), x0, h);
+                    }
                 }
             } else {
-                if (p0_ok && j0 < c0) {
-                    ulong qe = ulong(c.m0 + r0 + q0) * ulong(c.heads) * 128ull;
-                    device const QType *qp = (device const QType *)(q + (qe << Q_SHIFT));
-                    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
-                    gi_tx_accum32<QType>(op, qp, tk, w0a, acc0, acc1);
-                    if (c.heads == 64u) gi_tx_accum32<QType>(op, qp + 32u * 128u, tk, w0b, acc0, acc1);
-                    gi_tx_reduce_and_store(acc0, acc1, scores, c.max_groups, r0 + q0, j0, min(j_lim, c0), x0, h);
-                }
-                if (p1_ok && j0 < c1) {
-                    ulong qe = ulong(c.m0 + r0 + q1) * ulong(c.heads) * 128ull;
-                    device const QType *qp = (device const QType *)(q + (qe << Q_SHIFT));
-                    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
-                    gi_tx_accum32<QType>(op, qp, tk, w1a, acc0, acc1);
-                    if (c.heads == 64u) gi_tx_accum32<QType>(op, qp + 32u * 128u, tk, w1b, acc0, acc1);
-                    gi_tx_reduce_and_store(acc0, acc1, scores, c.max_groups, r0 + q1, j0, min(j_lim, c1), x0, h);
+                #pragma unroll
+                for (uint u = 0u; u < 4u; u++) {
+                    if (pok[u] && j0 < comp[u]) {
+                        uint qi = q0 + u;
+                        ulong qe = ulong(c.m0 + r0 + qi) * ulong(c.heads) * 128ull;
+                        device const QType *qp = (device const QType *)(q + (qe << Q_SHIFT));
+                        float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+                        gi_tx_accum32<QType>(op, qp, tk, wa[u], acc0, acc1);
+                        if (c.heads == 64u) gi_tx_accum32<QType>(op, qp + 32u * 128u, tk, wb[u], acc0, acc1);
+                        gi_tx_reduce_and_store(acc0, acc1, scores, c.max_groups, r0 + qi, j0, min(j_lim, comp[u]), x0, h);
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
