@@ -39,7 +39,9 @@ fn prop_type(prop: &Value) -> Option<ArgType> {
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = prop.get(key).and_then(Value::as_array) {
             let non_null: Vec<_> = branches.iter().filter(|b| !is_null_prop(b)).collect();
-            let all = |kind| non_null.iter().all(|b| prop_type(b) == Some(kind));
+            // Type each branch once, so nested branches stay linear.
+            let kinds: Vec<_> = non_null.iter().map(|&b| prop_type(b)).collect();
+            let all = |kind| kinds.iter().all(|k| *k == Some(kind));
             let nullable = non_null.len() < branches.len();
             if !non_null.is_empty() && all(ArgType::Boolean) {
                 return Some(ArgType::Boolean);
