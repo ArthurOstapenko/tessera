@@ -374,12 +374,13 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
 #endif
 template <u32 NT> struct r2p_k_smem<0u, NT> {
     static constexpr u32 BS = 2u; static constexpr u32 WS = 0u;
-    u32 btab[2][NT * R2_PF_TILE];
+    u32 btab[2][R2_PF_SLOT(NT)];
 };
 
 static __device__ __forceinline__ void r2p_frag(u32* tile, u32 j, u32 lane, bool ok, const float v[4], float* sx) {
 #if defined(R2_PF_A8)
-    float s = a8::store_row(tile, j, lane, v, a8::row_max(v)); (void)ok; if (lane == 0u) *sx = 4.0f * s;
+    float s = R2A_SM120 ? r2a_store_row(tile, j, lane, v, a8::row_max(v)) : a8::store_row(tile, j, lane, v, a8::row_max(v));
+    (void)ok; if (lane == 0u) *sx = 4.0f * s;
 #else
     (void)sx; trellis::store_frag<R2_PF_MX8>(tile, j, lane, ok, v);
 #endif
@@ -453,7 +454,7 @@ extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_PREP_BLK) void R2_PREP
 #if !defined(R2_PF_KIND) || R2_PF_KIND == 2 || R2_PF_KIND == 5
 template <u32 WW, u32 NT> union alignas(16) r2_pf_up_smem {
     r2p_k_smem<WW, NT> k;
-    struct { float u[32][132]; u32 rot[4u * R2_PF_TILE]; } ep;
+    struct { float u[32][132]; u32 rot[4u * R2_PF_TILE]; R2A_UP_SXS } ep;
 };
 struct r2_pf_up_tile {
     u32 c, t, b, raw, nr, active_ti, ek; bool keep_l2;
@@ -515,10 +516,13 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
     {
         trellis::word_map wm = trellis::book_map<K2, BOOK, R2_PF_MX8 != 0>(lane);
         const u32* xslot = pt.xslot;
+#if R2A_SM120
+        if (r2a_kloop<K2, BOOK, WW, NT>(sm.k, xslot, STRIDE, u_base, u_stride, nblk, pt.keep_l2, tid, j, lane, pt.active_ti, wm, acc)) goto up_done;
+#endif
 #if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (WS == 2u) { if (u_aln) { r2p_cp_loop_1<K2, BOOK, WW, NT>(sm.k, xslot, STRIDE, u_base, u_stride, nblk, tid, j, lane, pt.active_ti, wm, acc); goto up_done; } }
 #endif
-        {
+        if constexpr (WW > 0u) {
             u32 pref[trellis::blk_regs<K2>]; r2p_cp_btab<NT>(sm.k.btab[0], xslot, tid, pt.active_ti); r2p_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
             if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
             for (u32 blk = 0u, bs = 0u; blk < nblk; blk++) {
@@ -543,17 +547,11 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
     r2_scale4<1>(down_su, ev_off, dsu); u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
     u32* base_dst = reinterpret_cast<u32*>(down_pre) + (u64(pt.t) * chunks + pt.c) * STRIDE;
     const uint4* src = reinterpret_cast<const uint4*>(sm.ep.rot);
-#pragma unroll
+#pragma unroll 1
     for (u32 h = 0u; h < NT; h += 4u) {
         if (h >= pt.active_ti) break; u32 n_ti = min(4u, pt.active_ti - h);
-#pragma unroll
-        for (u32 dt = 0u; dt < 4u; dt++) {
-            u32 ti = h + dt;
-            if (ti < pt.active_ti) {
-                u32 lr = (dt << 3u) + rc; sm.ep.u[lr][col] = acc[ti][0]; sm.ep.u[lr][col + 8u] = acc[ti][2];
-                sm.ep.u[lr + 1u][col] = acc[ti][1]; sm.ep.u[lr + 1u][col + 8u] = acc[ti][3];
-            }
-        }
+        if (R2A_SM120 && h > 0u) prim::block_sync();
+        r2a_scatter<NT, 4u>(acc, sm.ep.u, h, pt.active_ti, col, rc);
         prim::block_sync();
 #pragma unroll 1
         for (u32 dt = 0u; dt < n_ti; dt++) {
@@ -566,11 +564,19 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
                 for (u32 i = 0u; i < 4u; i++) a[i] = r2_act(uv[i] * usv[i], flags) * dsu[i];
                 trellis::wht128(a, trellis::INV_SQRT128);
             }
-            r2p_frag(sm.ep.rot + dt * R2_PF_TILE, j, lane, r < pt.nr, a, reinterpret_cast<float*>(base_dst + STRIDE - R2_PF_SCALES * NT) + r);
+#if R2A_SM120
+            float* sxp = &sm.ep.sxs[lr];
+#else
+            float* sxp = reinterpret_cast<float*>(base_dst + STRIDE - R2_PF_SCALES * NT) + r;
+#endif
+            r2p_frag(sm.ep.rot + dt * R2_PF_TILE, j, lane, r < pt.nr, a, sxp);
         }
         prim::block_sync();
         u32 n_v4 = n_ti * (R2_PF_TILE >> 2u); uint4* dst = reinterpret_cast<uint4*>(base_dst + h * R2_PF_TILE);
         for (u32 i = tid; i < n_v4; i += 256u) r2p_st_v4(dst + i, src[i]);
+#if R2A_SM120
+        if (tid < (n_ti << 1u)) r2p_st_v4(reinterpret_cast<uint4*>(base_dst + STRIDE - 8u * NT + (h << 3u)) + tid, reinterpret_cast<const uint4*>(sm.ep.sxs)[tid]);
+#endif
     }
 }
 template <u32 NT> struct r2_pf_up_run {
@@ -638,7 +644,7 @@ R2_PF_UP_FAST(R2_PF_FN(r2_pf_up_k2), R2_PF_K2_BITS, R2_PF_K2_BOOK, 256u * R2_PF_
 #endif
 #endif
 #if defined(R2_PF_A8) && (!defined(R2_PF_KIND) || R2_PF_KIND == 5)
-R2_PF_UP_FAST(r2_pf16_up_k2_a8, R2_PF_K2_BITS, R2_PF_K2_BOOK, 256u * R2_PF_K2_BITS, 16u, R2_PF_UP_BLK)
+R2_PF_UP_FAST(r2_pf16_up_k2_a8, R2_PF_K2_BITS, R2_PF_K2_BOOK, r2a_ww(R2_PF_K2_BITS, R2_PF_K2_BOOK, false, 16u), 16u, R2_PF_UP_BLK)
 #endif
 #elif !defined(R2_PF_KIND) || R2_PF_KIND == 2
 R2_PF_UP_GEN(R2_PF_FN(r2_pf_up_k2), 8u)
@@ -650,8 +656,9 @@ R2_PF_UP_GEN(R2_PF_FN(r2_pf_up_k2), 8u)
 
 #if !defined(R2_PF_KIND) || R2_PF_KIND == 3 || R2_PF_KIND == 4 || R2_PF_KIND == 6
 template <u32 WW, u32 NT> union alignas(16) r2_pf_dn_smem {
+    static constexpr u32 EP_TI = (R2_PF_SCALES != 0u && NT == 16u) ? 8u : 4u;
     r2p_k_smem<WW, NT> k;
-    struct { float out[32][132]; u32 rids[NT * 8u]; R2P_MIX_SM(NT) } e;
+    struct { float out[EP_TI * 8u][132]; u32 rids[NT * 8u]; R2P_MIX_SM(NT) } e;
 };
 struct r2_pf_dn_tile {
     u32 ob0, t, half, b, raw, nr, active_ti, ek; bool has1, keep_l2;
@@ -718,14 +725,11 @@ template <u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_epi(
         trellis::load_e4_as(signs_out, base_col, (flags & R2_SIGNS_OUT_BF16) != 0u, sg);
         sc[0] *= sg[0]; sc[1] *= sg[1]; sc[2] *= sg[2]; sc[3] *= sg[3];
     }
-    for (u32 h = 0u; h < NT && (h << 3u) < nr; h += 4u) {
-        u32 r_off = h << 3u, cnt = min(32u, nr - r_off); if (sync0 || h > 0u) prim::block_sync();
-#pragma unroll
-        for (u32 dt = 0u; dt < 4u; dt++) {
-            u32 lr = (dt << 3u) + rc;
-            sm.e.out[lr][col] = acc[h + dt][0]; sm.e.out[lr][col + 8u] = acc[h + dt][2];
-            sm.e.out[lr + 1u][col] = acc[h + dt][1]; sm.e.out[lr + 1u][col + 8u] = acc[h + dt][3];
-        }
+    constexpr u32 EP_TI = r2_pf_dn_smem<WW, NT>::EP_TI;
+#pragma unroll 1
+    for (u32 h = 0u; h < NT && (h << 3u) < nr; h += EP_TI) {
+        u32 r_off = h << 3u, cnt = min(EP_TI * 8u, nr - r_off); if (sync0 || h > 0u) prim::block_sync();
+        r2a_scatter<NT, EP_TI>(acc, sm.e.out, h, (nr + 7u) >> 3u, col, rc);
         prim::block_sync();
 #pragma unroll 1
         for (u32 r = j; r < cnt; r += 8u) {
@@ -842,6 +846,9 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __force
     {
         trellis::word_map wm = trellis::book_map<K2, BOOK, R2_PF_MX8 != 0>(lane);
         float acc0[NT][4] = {}, acc1[DUAL ? NT : 1u][4] = {};
+#if R2A_SM120
+        if constexpr (!DUAL) if (r2a_kloop<K2, BOOK, WW, NT>(sm.k, dslot, c_step, base0, stride, chunks, pt.keep_l2, tid, j, lane, pt.active_ti, wm, acc0, sc_off)) goto dn_done;
+#endif
 #if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (WS == 2u) { if (aln) {
             if constexpr (!DUAL) r2p_cp_loop_1<K2, BOOK, WW, NT>(sm.k, dslot, c_step, base0, stride, chunks, tid, j, lane, pt.active_ti, wm, acc0, sc_off);
@@ -859,7 +866,7 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __force
             goto dn_done;
         } }
 #endif
-        {
+        if constexpr (WW > 0u) {
             u32 pref[trellis::blk_regs<K2>]; r2p_cp_btab<NT>(sm.k.btab[0], dslot, tid, pt.active_ti, sc_off); r2p_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
             if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]); u32 bs = 0u;
             for (u32 c = 0u; c < chunks; c++) {
@@ -947,7 +954,7 @@ template <bool DUAL, u32 NT> struct r2_pf_dn_run {
 #define R2_PF_DN_NAME(x) R2_PF_FN(x)
 #if defined(R2_PF_K2_BOOK) && defined(R2_PF_K2_BITS)
 #define R2_PF_DN_FAMILY(PRE, DUAL, NT) \
-    R2_PF_DN_FAST(R2_PF_DN_NAME(PRE##_k2), R2_PF_K2_BITS, R2_PF_K2_BOOK, DUAL, 256u * R2_PF_K2_BITS, NT)
+    R2_PF_DN_FAST(R2_PF_DN_NAME(PRE##_k2), R2_PF_K2_BITS, R2_PF_K2_BOOK, DUAL, r2a_ww(R2_PF_K2_BITS, R2_PF_K2_BOOK, DUAL, NT), NT)
 #else
 #define R2_PF_DN_FAMILY(PRE, DUAL, NT) R2_PF_DN_GEN(R2_PF_DN_NAME(PRE##_k2), DUAL, NT)
 #endif
