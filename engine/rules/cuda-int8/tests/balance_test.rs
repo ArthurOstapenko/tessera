@@ -1,6 +1,7 @@
 //! CUDA tier selection and parity checks for `cuda_balance_ids`.
 
 use tessera_cuda_int8 as _;
+use tessera_cuda_mx4 as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Dim, DimName, EntryKind, Graph, Node, NodeId, Op, Placement, Role, Select};
 use tessera_interp::Tensor;

@@ -3,6 +3,7 @@
 use std::slice::from_ref;
 use tessera_cuda_int8 as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_mx4 as _;
 use tessera_device_linear as _;
 use tessera_graph::{DType, Dim, DimName::Rows, Graph, Op};
 use tessera_interp::{Tensor, run};

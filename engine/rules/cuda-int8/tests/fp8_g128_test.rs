@@ -2,6 +2,7 @@
 
 use tessera_cuda_int8 as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_mx4 as _;
 
 #[test]
 fn fp8_g128_lowers() {

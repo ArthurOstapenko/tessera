@@ -2,6 +2,7 @@
 
 use tessera_cuda_int8 as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_mx4 as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
 use tessera_kernels as _;

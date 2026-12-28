@@ -4,6 +4,7 @@ use tessera_cuda_ds41 as _;
 use tessera_cuda_ds41_index as _;
 use tessera_cuda_ds41_route as _;
 use tessera_cuda_int8 as _;
+use tessera_cuda_mx4 as _;
 use tessera_cuda_relu2 as _;
 use tessera_hca as _;
 use tessera_kernels as _;

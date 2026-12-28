@@ -1,14 +1,8 @@
-//! CUDA int8/fp8 group and batched matmul, MXFP4 MoE, EP balance.
+//! CUDA int8/fp8 group and batched matmul, EP balance.
 
 mod balance;
 mod batched;
 mod fp8_g128;
-mod grouped_mx4;
-mod grouped_mx4_prep;
-mod grouped_mx4_slab;
-
-pub use grouped_mx4::match_swiglu_pair;
-pub use grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick_any};
 
 use tessera_cuda_kernels::hc_inject_i8g_fold;
 use tessera_device::{Backend, cuda_rule, f32_only, needs};

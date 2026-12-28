@@ -1,6 +1,5 @@
 //! Blackwell MXFP4 grouped MoE Tensor-Core rule with clamped SwiGLU.
 
-pub use crate::grouped_mx4_prep::match_swiglu_pair;
 use crate::grouped_mx4_prep::{
     BK, BM_LARGE, BM_SMALL, BN_GU96, BN_WIDE, BN_WIDE384, DMR_MAX_M, MAX_EXPERTS, Relu2Site,
     SMEM_GU96, SMEM_GU96_P, SMEM_GU96_P64, SMEM_GU96_S3, SMEM_GU128_64, SMEM_HQ64, SMEM_RES128,
@@ -9,7 +8,7 @@ use crate::grouped_mx4_prep::{
     plain_float, planar_dmix_cfg, planar_dmix_ok, prep_drafts_raw, use_dmix_res_raw, use_dmr_bm64,
     use_dmw, use_r2w, wide_smem,
 };
-use crate::grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick};
+use crate::grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick, match_swiglu_pair};
 use crate::grouped_mx4_slab::{
     SMEM_GU_TMA, THREADS_TMA, gu_tma_ok, mx4_launches, slab_scratch, slab_window,
 };
