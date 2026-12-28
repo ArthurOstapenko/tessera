@@ -351,6 +351,15 @@ impl<'a> Streamer<'a> {
         Ok(())
     }
 
+    /// True to drop a refused call after the forced one.
+    fn drop_call(&self, forced: bool, seen: usize, name: &str) -> Result<bool, String> {
+        match self.check_name(name) {
+            Ok(()) => Ok(false),
+            Err(_) if forced && seen > 0 => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
     fn flush_held(&mut self) -> bool {
         for chunk in std::mem::take(&mut self.held_text) {
             if !self.push_text(false, &chunk) {
@@ -374,10 +383,11 @@ impl<'a> Streamer<'a> {
                 Ok(self.push_text(false, &s))
             }
             ResponseEvent::ToolCall(tc) => {
-                if !cfg.parallel_tool_calls && seen > 0 {
+                if (!cfg.parallel_tool_calls && seen > 0)
+                    || self.drop_call(forced, seen, &tc.function.name)?
+                {
                     return Ok(true);
                 }
-                self.check_name(&tc.function.name)?;
                 if seen == 0 && !self.flush_held() {
                     return Ok(false);
                 }
@@ -391,11 +401,10 @@ impl<'a> Streamer<'a> {
                 Ok(self.close_open())
             }
             ResponseEvent::ToolCallStart { id, name, .. } => {
-                if !cfg.parallel_tool_calls && seen > 0 {
+                if (!cfg.parallel_tool_calls && seen > 0) || self.drop_call(forced, seen, &name)? {
                     self.suppress_call = true;
                     return Ok(true);
                 }
-                self.check_name(&name)?;
                 if seen == 0 && !self.flush_held() {
                     return Ok(false);
                 }
@@ -666,7 +675,9 @@ fn execute(backend: Backend, spec: RunSpec, inbox: Sender<Input>) {
             if !streamer.close_open() {
                 return;
             }
-            if spec.config.tool_choice != ToolChoice::Auto && streamer.calls.is_empty() {
+            // A cut answer may lack the forced call.
+            let cut = finish == Finish::Length;
+            if spec.config.tool_choice != ToolChoice::Auto && streamer.calls.is_empty() && !cut {
                 let msg = match &spec.config.tool_choice {
                     ToolChoice::Function(n) => format!("model did not call required tool `{n}`"),
                     _ => "model did not produce the required tool call".into(),
