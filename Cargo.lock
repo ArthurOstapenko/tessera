@@ -2927,6 +2927,7 @@ name = "tessera-cuda-delta"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-cuda-delta-hh",
  "tessera-cuda-rocm-qsa",
  "tessera-device",
  "tessera-gpukit",
@@ -2940,6 +2941,23 @@ dependencies = [
  "tessera-testkit",
  "tessera-trace",
  "tessera-tree-kda",
+]
+
+[[package]]
+name = "tessera-cuda-delta-hh"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-cuda-delta",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -4653,6 +4671,7 @@ dependencies = [
  "tessera-cuda-attention",
  "tessera-cuda-conv",
  "tessera-cuda-delta",
+ "tessera-cuda-delta-hh",
  "tessera-cuda-dflash",
  "tessera-cuda-ds41",
  "tessera-cuda-ds41-index",

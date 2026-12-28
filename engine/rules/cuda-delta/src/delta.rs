@@ -30,7 +30,7 @@ tessera_lower::knob_table! {
 }
 
 /// Shared row-threshold knobs for delta rules.
-pub(crate) fn row_knobs(tree: &Tree, rows: usize) -> [usize; 3] {
+pub fn row_knobs(tree: &Tree, rows: usize) -> [usize; 3] {
     let t = Tune::at(&tree.knobs, plan_target(tree, rows));
     let slot_rows = match tree.keeping() {
         Keeping::Stores => t.wide_rows(),
@@ -233,7 +233,7 @@ fn delta_commit(k: &CudaDelta) -> Option<KernelRef> {
     k.keeping.twin(|keeping| CudaDelta { keeping, ..*k })
 }
 
-pub(crate) fn check_site(
+pub fn check_site(
     tree: &Tree,
     at: T,
     site: sites::Delta,

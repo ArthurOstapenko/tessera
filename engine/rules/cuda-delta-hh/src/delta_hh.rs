@@ -1,15 +1,15 @@
 //! Native CUDA and ROCm multi-Householder Gated DeltaProduct rules.
 
-use crate::kit::{
-    Backend, accepts_io, delta_args, emits_io, flag_bf16, flag_bytes, form_bf16, kernel_file,
-    needs, plan_target,
+use tessera_cuda_delta::delta::{check_site, row_knobs};
+use tessera_cuda_delta::kit::{accepts_io, delta_args, emits_io};
+use tessera_device::{
+    Backend, cuda_prefixed, flag_bf16, flag_bytes, form_bf16, kernel_file, needs, rocm_rule,
 };
-use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Platform,
-    Read, Shape, Source, Step, T, Tree, load_key, sites,
+    Read, Shape, Source, Step, T, Tree, load_key, plan_target, sites,
 };
 
 const KERNEL: &str = include_str!("delta_hh.cu");
@@ -197,7 +197,7 @@ fn build_launches(
 fn match_site(tree: &Tree, at: T) -> Option<(sites::Delta, u8, Vec<Read>)> {
     let site: sites::Delta = tree.site(at)?;
     let hh_ok = site.householder > 1 && site.householder <= (u32::MAX >> 8) as usize;
-    let (site, reads, io_flags) = crate::delta::check_site(tree, at, site, true, hh_ok)?;
+    let (site, reads, io_flags) = check_site(tree, at, site, true, hh_ok)?;
     Some((site, io_flags, reads))
 }
 
@@ -882,7 +882,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     let (site, io_flags, reads) = match_site(tree, at)?;
     let rows = site.rows.most();
     let plan = plan_target(tree, rows);
-    let [dec_max, one_row, slot_rows] = crate::delta::row_knobs(tree, rows);
+    let [dec_max, one_row, slot_rows] = row_knobs(tree, rows);
     let wide = rows > DEC_MAX_ROWS
         && rows <= site.seqs.checked_mul(slot_rows)?
         && site.width.is_multiple_of(16);

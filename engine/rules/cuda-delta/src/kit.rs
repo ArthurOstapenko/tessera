@@ -25,12 +25,7 @@ pub(crate) fn ssm_to_delta(s: sites::Ssm) -> sites::Delta {
 }
 
 /// Builds the common 17-argument launch vector for CUDA delta/SSM kernels.
-pub(crate) fn delta_args(
-    site: &sites::Delta,
-    keeping: Keeping,
-    step: &Step,
-    store: usize,
-) -> Vec<Arg> {
+pub fn delta_args(site: &sites::Delta, keeping: Keeping, step: &Step, store: usize) -> Vec<Arg> {
     let mut args: Vec<_> = (0..8).map(|i| step.read(i)).collect();
     args.extend([step.out(), keeping.keep(step), Arg::value(&site.scale)]);
     args.extend([site.seqs, site.heads, site.kv_heads, site.width].map(Arg::count));
@@ -62,7 +57,7 @@ pub(crate) fn ssm_io_load(
 }
 
 /// Checks whether a CUDA delta input form matches `io_flags`.
-pub(crate) fn accepts_io(io_flags: u8, input: usize, form: &dyn Stored) -> bool {
+pub fn accepts_io(io_flags: u8, input: usize, form: &dyn Stored) -> bool {
     match input {
         0..=4 => form_bf16(form) == Some(flag_bf16(io_flags, input as u8)),
         5 | 6 => !form.narrow(),
@@ -71,6 +66,6 @@ pub(crate) fn accepts_io(io_flags: u8, input: usize, form: &dyn Stored) -> bool 
 }
 
 /// Checks whether a CUDA delta output form matches `io_flags`.
-pub(crate) fn emits_io(io_flags: u8, form: &dyn Stored) -> bool {
+pub fn emits_io(io_flags: u8, form: &dyn Stored) -> bool {
     form_bf16(form) == Some(flag_bf16(io_flags, 5))
 }

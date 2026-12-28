@@ -4,6 +4,7 @@ use tessera_cuda_delta::tree_wy_vd::{
     TREE_ROOT, VD_BF16_COND_TOL, VD_BF16_COS_MIN, vd_bf16_close, verify_vd_bf16, verify_vd_special,
     verify_vd_tree,
 };
+use tessera_cuda_delta_hh as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
 use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph, Op};

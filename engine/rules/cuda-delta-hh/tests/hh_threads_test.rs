@@ -1,9 +1,7 @@
 //! Householder thread schedules, including the split-Q path.
-mod hh;
-
-use hh::{cuda_plat, delta_io, hh_graph};
 use tessera_attention as _;
 use tessera_cuda_delta as _;
+use tessera_cuda_delta_hh as _;
 use tessera_graph::{DType::Bf16 as Bf, DimName::Rows};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
@@ -11,6 +9,7 @@ use tessera_lower::{
     Backend, COMMIT, Compute, Device, PEEK, Pins, Settings, Shape, Step, form::BF16_FORM, lower,
 };
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
+use tessera_rule_cases::testing::delta::{cuda_plat, delta_io, hh_graph};
 use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, to_f32, tuned, visible};
 use tessera_run::{Run, open};
 

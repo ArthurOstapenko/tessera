@@ -66,6 +66,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, and indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-conv">cuda-conv/</a></td><td>tessera-cuda-conv</td><td>CUDA ragged causal conv kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet and Mamba-2 SSM kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-delta-hh">cuda-delta-hh/</a></td><td>tessera-cuda-delta-hh</td><td>CUDA and ROCm multi-Householder delta kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-ds41">cuda-ds41/</a></td><td>tessera-cuda-ds41</td><td>CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooling</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-ds41-index">cuda-ds41-index/</a></td><td>tessera-cuda-ds41-index</td><td>CUDA Blackwell rule for DeepSeek-V4.1 sparse indexing</td></tr>

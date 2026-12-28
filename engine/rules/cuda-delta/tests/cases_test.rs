@@ -2,6 +2,7 @@
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
+use tessera_cuda_delta_hh as _;
 use tessera_kernels as _;
 
 use tessera_lower::Backend;

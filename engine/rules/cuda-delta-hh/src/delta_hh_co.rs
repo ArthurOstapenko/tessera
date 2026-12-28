@@ -1,7 +1,7 @@
 //! Coalesced CUDA multi-Householder Gated DeltaProduct decode kernel.
 
-use crate::kit::{Backend, accepts_io, delta_args, emits_io, needs};
-use tessera_device::cuda_prefixed;
+use tessera_cuda_delta::kit::{accepts_io, delta_args, emits_io};
+use tessera_device::{Backend, cuda_prefixed, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{

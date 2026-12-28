@@ -3,6 +3,7 @@
 mod case;
 mod check;
 pub mod cuda;
+pub mod delta;
 pub mod dense;
 pub mod indexer;
 pub mod int8;

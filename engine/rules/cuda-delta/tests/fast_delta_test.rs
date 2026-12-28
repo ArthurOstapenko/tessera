@@ -2,6 +2,7 @@
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
+use tessera_cuda_delta_hh as _;
 use tessera_cuda_rocm_qsa as _;
 
 use tessera_rule_cases::testing as common;

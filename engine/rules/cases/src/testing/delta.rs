@@ -1,10 +1,12 @@
-//! Shared Householder graph and input fixtures.
+//! Shared delta and Householder graph and input fixtures.
+use super::cuda::step_entry;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{Bf16 as Bf, F32, U32};
 use tessera_graph::DimName::{self, Rows};
 use tessera_graph::{Dim, DimExpr, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Device, lower};
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -59,4 +61,8 @@ pub fn hh_graph_bounded(s: u64, d: [u64; 4], hh: u32, max_rows: u64) -> Graph {
 }
 pub fn hh_graph(s: u64, d: [u64; 4], hh: u32) -> Graph {
     hh_graph_bounded(s, d, hh, 4096)
+}
+
+pub fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
+    step_entry(&lower(g, 0, &[(Rows, rows)], dev).unwrap().steps[0]).to_string()
 }
