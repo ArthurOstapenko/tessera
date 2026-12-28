@@ -30,12 +30,33 @@ pub struct Cooldown {
     wait: usize,
 }
 
+impl Cooldown {
+    /// Default near-end row threshold that skips cooldown wait.
+    pub const DEFAULT_QUICK: usize = 512;
+    /// Default prefill rows that earn one decode round.
+    pub const DEFAULT_ROWS: usize = 1024;
+    /// Default cap on decode rounds after one prefill chunk.
+    pub const DEFAULT_MOST: usize = 4;
+
+    /// Builds a cooldown policy from `batch:cooldown_*` knobs.
+    pub fn from_knobs(knob: &dyn Fn(&str, &str) -> Option<usize>) -> Self {
+        Self {
+            quick: knob("batch", "cooldown_quick").unwrap_or(Self::DEFAULT_QUICK),
+            rows: knob("batch", "cooldown_rows")
+                .unwrap_or(Self::DEFAULT_ROWS)
+                .max(1),
+            most: knob("batch", "cooldown_most").unwrap_or(Self::DEFAULT_MOST),
+            wait: 0,
+        }
+    }
+}
+
 impl Default for Cooldown {
     fn default() -> Self {
         Self {
-            quick: 512,
-            rows: 1024,
-            most: 4,
+            quick: Self::DEFAULT_QUICK,
+            rows: Self::DEFAULT_ROWS,
+            most: Self::DEFAULT_MOST,
             wait: 0,
         }
     }

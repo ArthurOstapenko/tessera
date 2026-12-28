@@ -14,6 +14,16 @@ use tessera_speculate_core::pool::{
 };
 use tessera_speculate_draft::{MtpDrafter, check_dflash_d2t, dflash_sig};
 
+tessera_lower::knob_table! {
+    kernel "batch" as CooldownKnobs;
+    // Prefill rows that earn one decode round.
+    cooldown_rows = Cooldown::DEFAULT_ROWS, knob 1..=usize::MAX as u64;
+    // Most decode rounds after one prefill chunk.
+    cooldown_most = Cooldown::DEFAULT_MOST, knob 0..=usize::MAX as u64;
+    // Remaining prompt rows that skip cooldown wait.
+    cooldown_quick = Cooldown::DEFAULT_QUICK, knob 0..=usize::MAX as u64;
+}
+
 pub(crate) fn dual_max_pool_pages(core: &BatchCore<'_>, peer: &impl KeptPeer) -> usize {
     dual_max_pages(&*core.target, peer)
 }
@@ -420,6 +430,7 @@ impl DualCfg {
         let spec_len = SpecLen::fixed(max_k).with_cost(cost);
         let mut cfg = Self::of(spec_len, target.moe_shape());
         cfg.tap_width = tap_width;
+        cfg.interleave = Box::new(Cooldown::from_knobs(&|k, n| target.knob(k, n)));
         Ok((BatchCore::new(target, slots, max_ctx, true), cfg))
     }
 
@@ -449,6 +460,7 @@ impl DualCfg {
         let mut next = self.boot_spec.tuned(knob);
         next.sync_timing(&timing);
         self.apply_spec_len(next);
+        self.interleave = Box::new(Cooldown::from_knobs(knob));
         self.spec_sync = true;
     }
 
