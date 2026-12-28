@@ -120,7 +120,7 @@ pub(crate) fn parse(rest: &[String]) -> Result<Args, Stop> {
         }
     }
     let mode = match host {
-        Some(host) if !command.is_empty() => Mode::Run { host, command },
+        Some(host) if !command.is_empty() && !host.starts_with('-') => Mode::Run { host, command },
         None if !hosts.is_empty() => Mode::Copy(hosts),
         _ => return Err(Stop::Usage),
     };

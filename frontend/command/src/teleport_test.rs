@@ -33,7 +33,11 @@ fn parses_modes() {
     assert_eq!(sep.from.as_deref(), Some(std::path::Path::new("d")));
     assert_eq!(sep.mode, run("--from x"));
 
-    for bad in ["--host a@h", "a@h --host b@h models"] {
+    for bad in [
+        "--host a@h",
+        "a@h --host b@h models",
+        "--host -oProxyCommand=x m",
+    ] {
         assert!(parse(&ws(bad)).is_err(), "{bad}");
     }
 }
