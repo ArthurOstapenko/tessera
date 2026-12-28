@@ -351,7 +351,7 @@ pub(super) fn kept_forms<'a>(
     base_pins: &Pins,
     labels: Option<&'a [String]>,
     spotted: &mut HashMap<&'a str, Pins>,
-    mla_int4: &super::own::MlaInt4Plan,
+    mla_int4: &super::mla::MlaInt4Plan,
 ) -> Vec<&'static dyn Load> {
     let mut forms = Vec::with_capacity(g.kept.len());
     for k in &g.kept {
@@ -389,7 +389,7 @@ pub(super) fn kept_forms<'a>(
 
 /// Resolves quantized kept cache form for `int4` or `nvfp4`.
 pub(super) fn kept_quant(
-    plan: &super::own::MlaInt4Plan,
+    plan: &super::mla::MlaInt4Plan,
     k: u32,
     kept: &'static dyn Load,
 ) -> &'static dyn Load {
