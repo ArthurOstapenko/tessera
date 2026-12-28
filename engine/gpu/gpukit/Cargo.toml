@@ -13,6 +13,8 @@ cuda = ["tessera-dl/cuda", "tessera-engine-settings/cuda"]
 # ROCm backend. The HIP runtime and hiprtc load at runtime, like CUDA.
 rocm = ["tessera-dl/rocm", "tessera-engine-settings/rocm"]
 intel = []
+# AX8860P NPU backend. libax_sys.so and libax_engine.so load at runtime.
+ax8860 = []
 
 [dependencies]
 thiserror = "2"

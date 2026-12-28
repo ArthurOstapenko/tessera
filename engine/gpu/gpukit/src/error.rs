@@ -19,6 +19,10 @@ pub enum Error {
     #[cfg(feature = "intel")]
     #[error("intel: {0}")]
     Intel(String),
+    /// An AX8860P runtime or engine error.
+    #[cfg(feature = "ax8860")]
+    #[error("ax8860: {0}")]
+    Ax8860(String),
     /// A Metal device, buffer or dispatch failure.
     #[cfg(target_os = "macos")]
     #[error("metal: {0}")]

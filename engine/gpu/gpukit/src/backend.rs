@@ -22,6 +22,8 @@ pub fn dispatch<W: OnGpu>(gpu: Option<Backend>, work: W) -> Result<W::Out, W> {
         Some(Backend::Rocm) => Ok(work.on::<crate::rocm::Context>()),
         #[cfg(feature = "intel")]
         Some(Backend::Intel) => Ok(work.on::<crate::intel::Context>()),
+        #[cfg(feature = "ax8860")]
+        Some(Backend::Ax8860) => Ok(work.on::<crate::ax8860::Context>()),
         _ => Err(work),
     }
 }
@@ -37,6 +39,7 @@ pub fn available() -> Option<Backend> {
         (true, _) => Some(Backend::Cuda),
         (false, true) => Some(Backend::Rocm),
         (false, false) if cfg!(feature = "intel") => Some(Backend::Intel),
+        (false, false) if cfg!(feature = "ax8860") => Some(Backend::Ax8860),
         (false, false) => None,
     }
 }
@@ -49,7 +52,7 @@ pub fn ready(backend: Backend) -> bool {
         Backend::Cuda => cuda_ready(),
         Backend::Rocm => rocm_ready(),
         Backend::Intel => intel_ready(),
-        Backend::Ax8860 => false,
+        Backend::Ax8860 => ax8860_ready(),
     }
 }
 
@@ -65,7 +68,7 @@ pub fn built(backend: Backend) -> bool {
         Backend::Cuda => cfg!(feature = "cuda"),
         Backend::Rocm => cfg!(feature = "rocm"),
         Backend::Intel => cfg!(feature = "intel"),
-        Backend::Ax8860 => false,
+        Backend::Ax8860 => cfg!(feature = "ax8860"),
     }
 }
 
@@ -116,6 +119,10 @@ pub fn missing() -> Option<String> {
     if let Err(e) = crate::rocm::cached_context() {
         why.push(e.to_string());
     }
+    #[cfg(feature = "ax8860")]
+    if let Err(e) = crate::ax8860::cached_context() {
+        why.push(e.to_string());
+    }
     (!why.is_empty()).then(|| why.join("; "))
 }
 
@@ -149,6 +156,13 @@ fn intel_ready() -> bool {
     #[cfg(feature = "intel")]
     return crate::intel::cached_context().is_ok();
     #[cfg(not(feature = "intel"))]
+    false
+}
+
+fn ax8860_ready() -> bool {
+    #[cfg(feature = "ax8860")]
+    return crate::ax8860::cached_context().is_ok();
+    #[cfg(not(feature = "ax8860"))]
     false
 }
 

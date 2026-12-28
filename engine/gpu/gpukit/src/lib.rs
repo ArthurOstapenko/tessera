@@ -63,3 +63,6 @@ pub mod rocm;
 
 #[cfg(feature = "intel")]
 pub mod intel;
+
+#[cfg(feature = "ax8860")]
+pub mod ax8860;
