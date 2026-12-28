@@ -243,6 +243,107 @@ fn dfly_shards() {
     verify(&sharded.graph).expect("sharded dfly verifies");
 }
 
+/// DFly v2.1 config parsing and TP=2 sharding.
+#[test]
+fn dfly_v21_shards() {
+    use tessera_graph::{Parts, PathSeg, Placement, Role, verify};
+    use tessera_models_core::keys::{Keys, Offered};
+    use tessera_models_moe::hy4::Config as Hy4Config;
+    use tessera_models_moe::hy4::dfly::{
+        DflyConfidence, DflyConfig, DflyCorrection, DflyFusion, shard, stepper,
+    };
+
+    let target = Hy4Config::hy4_small();
+    let json = r#"{
+        "dfly_num_hidden_layers": 5,
+        "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+        "dfly_target_index_layer": [25, 29, 33, 37, 41],
+        "dfly_target_index_topk": 2048,
+        "dfly_context_local_window": null,
+        "dfly_mask_token_id": 120009,
+        "dfly_intermediate_size": 9216,
+        "dfly_block_size": 8,
+        "dfly_rms_norm_eps": 1e-5,
+        "dfly_attn_post_proj_norm": true,
+        "dfly_attn_causal": true,
+        "dfly_enable_hidden_correction": false,
+        "dfly_hidden_correction_intermediate_size": null,
+        "dfly_enable_logit_correction": true,
+        "dfly_logit_correction_rank": 128,
+        "dfly_logit_correction_intermediate_size": 3072,
+        "dfly_logit_correction_num_slots": 7,
+        "dfly_enable_confidence_head": true,
+        "dfly_confidence_head_with_lc": true,
+        "dfly_mtp_fusion": "fuse012",
+        "dfly_use_mtp_fuse012": true,
+        "dfly_sample_from_anchor": true,
+        "dfly_has_own_lm_head": false
+    }"#;
+    let offered = [Offered::parse("config.json", json).unwrap()];
+    let mut keys = Keys::new(&offered);
+    let parsed = DflyConfig::read(&mut keys, &target, 7).expect("dfly v2.1 config");
+    keys.finish().expect("no misfits for valid dfly v2.1");
+    assert_eq!(parsed.fusion, DflyFusion::Fuse012);
+    assert_eq!(
+        parsed.correction,
+        DflyCorrection::Logit {
+            intermediate: 3072,
+            rank: 128,
+            num_slots: Some(7),
+        }
+    );
+    assert!(parsed.sample_from_anchor);
+    assert_eq!(parsed.block_width(), 7);
+    assert_eq!(parsed.slot_offset(), 0);
+    assert_eq!(parsed.confidence, Some(DflyConfidence { with_lc: true }));
+    assert!(parsed.post_proj_norm);
+    assert!(!parsed.has_own_lm_head);
+
+    // Requesting more draft tokens than logit_correction_num_slots is rejected.
+    let mut over_keys = Keys::new(&offered);
+    let _ = DflyConfig::read(&mut over_keys, &target, 8);
+    assert!(over_keys.finish().is_err());
+
+    let c = DflyConfig::small_v21();
+    assert_eq!(c.block_width(), c.draft_k);
+    let g = stepper(&c);
+    verify(&g).expect("dfly v2.1 stepper verifies");
+    let outs = &g.entries[0].outputs;
+    assert_eq!(
+        outs.iter().filter(|o| o.role == Role::Tokens).count(),
+        c.draft_k as usize
+    );
+    assert_eq!(outs.iter().filter(|o| o.role == Role::Taps).count(), 1);
+
+    // Block sizes 1 and 2 omit unused fuse012 gates cleanly.
+    for k in [1u64, 2, 3] {
+        let mut ck = DflyConfig::small_v21();
+        ck.draft_k = k;
+        verify(&stepper(&ck)).expect("dfly v2.1 stepper verifies at small k");
+    }
+
+    let parts = Parts::even(2);
+    let sharded = shard(&g, &parts, &|_, _, _, _| true, false).expect("dfly v2.1 shards tp=2");
+    verify(&sharded.graph).expect("sharded dfly v2.1 verifies");
+    let placed = |name: &str| {
+        sharded
+            .graph
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .ty
+            .placement
+    };
+    assert_eq!(placed("head"), Placement::split(0));
+    assert_eq!(placed("lc_out_proj"), Placement::split(0));
+    assert_eq!(placed("lc_gate"), Placement::split(0));
+    assert_eq!(placed("lc_up"), Placement::split(0));
+    assert_eq!(placed("lc_down"), Placement::split(1));
+    assert_eq!(placed("conf_proj"), Placement::Replicated);
+    assert_eq!(placed("lc_slot_scale"), Placement::Replicated);
+}
+
 #[test]
 fn glm53_tp3_ragged() {
     use tessera_graph::{Parts, PathSeg, Placement, verify};

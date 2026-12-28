@@ -314,8 +314,18 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         s,
         (batched, None),
     )?;
-    let adp = auto_batch_adaptive(slots, load.on("--spec-len"), engine.moe_shape());
-    let sl = spec_len(load, dk, CostModel::mtp(), false, adp);
+    let adp = auto_dflash_adaptive(
+        slots,
+        load.on("--spec-len"),
+        engine.moe_shape(),
+        drafter.has_conf(),
+    );
+    let cost = if drafter.has_conf() {
+        CostModel::dflash()
+    } else {
+        CostModel::mtp()
+    };
+    let sl = fine_conf(spec_len(load, dk, cost, false, adp));
     let err = |e: tessera_engine::Error| e.to_string();
     if batched {
         let mut batch = BatchDfly::new(&mut engine, &mut drafter)

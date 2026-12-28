@@ -113,7 +113,8 @@ fn hoist_moe_lower() {
 
     let mut dfc = hy4::dfly::DflyConfig::small();
     (dfc.hidden, dfc.q_lora, dfc.kv_lora, dfc.nope, dfc.rope) = (512, 256, 256, 64, 32);
-    (dfc.v_head, dfc.heads, dfc.intermediate, dfc.hc_intermediate) = (64, 8, 512, 512);
+    (dfc.v_head, dfc.heads, dfc.intermediate) = (64, 8, 512);
+    dfc.correction = hy4::dfly::DflyCorrection::Hidden { intermediate: 512 };
     check_dfly_lower(&hy4::dfly::stepper(&dfc), &DSZ);
 
     let mut ic = inkling2::Config::small();

@@ -345,3 +345,72 @@ fn dfly_prompt_lp() {
         }
     }
 }
+
+fn dfly_v21_pair(slots: u64) -> (Graph, Graph, Graph, hy4::dfly::DflyConfig) {
+    let (plain_g, tapped_g, _, mut dcfg) =
+        dfly_pair(hy4::Config::hy4_small(), (32, 32), (2048, slots));
+    dcfg.fusion = hy4::dfly::DflyFusion::Fuse012;
+    dcfg.correction = hy4::dfly::DflyCorrection::Logit {
+        intermediate: dcfg.hidden,
+        rank: 8,
+        num_slots: Some(3),
+    };
+    dcfg.sample_from_anchor = true;
+    dcfg.confidence = Some(hy4::dfly::DflyConfidence { with_lc: true });
+    let dfly_g = hy4::dfly::stepper(&dcfg);
+    (plain_g, tapped_g, dfly_g, dcfg)
+}
+
+#[test]
+fn dfly_v21_matches_target() {
+    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_v21_pair(1);
+    let dfly_w = float_weights(&dfly_g, 23);
+    let (settings, recipe) = (Settings::default(), Recipe::default());
+    let ref_toks = gen_ids(
+        &mut open_loaded(plain_g, 32, &recipe, &settings, 7),
+        req(&[1, 3, 5, 7, 9, 11], 10),
+    );
+    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, 7);
+    let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
+    assert_eq!(drafter.block(), dcfg.draft_k as usize);
+    assert_eq!(drafter.draft_k(), dcfg.draft_k as usize);
+    assert!(drafter.has_conf());
+    load_dfly(&mut drafter, &dfly_w);
+    let adaptive = SpecLen::adaptive(
+        dcfg.draft_k as usize,
+        tessera_speculate::CostModel::dflash(),
+    )
+    .with_block_draft()
+    .with_fine_levels()
+    .with_conf_prior()
+    .with_allow_zero();
+    for sl in [SpecLen::fixed(dcfg.draft_k as usize), adaptive] {
+        let mut spec = DflySpeculate::new(&mut target, &mut drafter)
+            .unwrap()
+            .with_spec_len(sl)
+            .with_prefill_chunk(4);
+        assert_eq!(collect_spec(&mut spec, 10), ref_toks);
+    }
+}
+
+#[test]
+fn dfly_v21_tp_matches() {
+    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_v21_pair(2);
+    let (recipe, settings) = (paged(), host_settings());
+    let (p0, p1) = ([1, 3, 5, 7, 9, 11], [2, 4, 6, 8]);
+    let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, 7);
+    let [want0, want1] = [p0.as_slice(), p1.as_slice()].map(|p| gen_ids(&mut base, req(p, 6)));
+    let k = dcfg.draft_k as usize;
+    let got = with_tp_dfly(
+        (tapped_g, dfly_g),
+        dcfg.mask_token,
+        &recipe,
+        &settings,
+        move |te, dr| open_batch_dfly(te, dr, k).follow().unwrap(),
+        move |target, drafter| {
+            let mut batch = open_batch_dfly(target, drafter, k);
+            dfly_pair_evs(&mut batch, [req(&p0, 6), req(&p1, 6)]).map(|e| collect_ids(&e))
+        },
+    );
+    assert_eq!(got, [want0, want1]);
+}

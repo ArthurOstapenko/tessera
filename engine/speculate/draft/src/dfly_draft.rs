@@ -1,8 +1,9 @@
-//! Hy4-flash built-in 0.85B DFly2 speculative drafter.
+//! Hy4-flash built-in DFly2 / DFly v2.1 speculative drafter.
 
 use crate::launch::sync_prep;
 use crate::speculate::{DraftCore, draft_methods};
 use tessera_engine_comm::Transport;
+use tessera_engine_hooks::gumbel::conf_lps;
 use tessera_engine_hooks::{Error, Hooks, Lanes, Place, open_rank};
 use tessera_graph::{DimName, Graph, Role};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
@@ -13,14 +14,16 @@ use tessera_speculate_core::dfly::{DflyBatchArgs, DflySeq, pack_step_batch};
 const BLOCK_DIM: DimName = DimName::named("Block");
 const CTX_KV_DIM: DimName = DimName::named("CtxKv");
 
-/// Validated DFly2 graph dimensions extracted at open time.
+/// Validated DFly2 / DFly v2.1 graph dimensions extracted at open time.
 struct DflyDims {
+    block: usize,
     draft_k: usize,
+    has_conf: bool,
     kv_width: usize,
     hidden: usize,
 }
 
-/// Shards (when placed) and validates DFly2 stepper dimensions.
+/// Shards (when placed) and validates DFly stepper dimensions.
 fn prepare_graph(
     graph: Graph,
     context: usize,
@@ -49,21 +52,32 @@ fn prepare_graph(
     let block = dim(BLOCK_DIM);
     let kv_width = dim(CTX_KV_DIM);
     let hidden = dim(DimName::Hidden);
-    if block < 2 || kv_width == 0 || hidden == 0 {
+    let outputs = graph
+        .entries
+        .first()
+        .map(|e| e.outputs.as_slice())
+        .unwrap_or(&[]);
+    let draft_k = outputs.iter().filter(|o| o.role == Role::Tokens).count();
+    let has_conf = outputs.iter().any(|o| o.role == Role::Taps);
+    if block == 0 || draft_k == 0 || draft_k > block || kv_width == 0 || hidden == 0 {
         return Err(Error::Rows);
     }
     let dims = DflyDims {
-        draft_k: block - 1,
+        block,
+        draft_k,
+        has_conf,
         kv_width,
         hidden,
     };
     Ok((graph, dims))
 }
 
-/// Runs Hy4-flash's 5-layer DFly2 drafter with kept KV.
+/// Runs Hy4-flash's 5-layer DFly2 / DFly v2.1 drafter with kept KV.
 pub struct DflyDrafter {
     pub core: DraftCore,
+    block: usize,
     draft_k: usize,
+    has_conf: bool,
     pub mask_token: u32,
     kv_width: usize,
     hidden: usize,
@@ -72,7 +86,7 @@ pub struct DflyDrafter {
 draft_methods!(DflyDrafter, solo);
 
 impl DflyDrafter {
-    /// Opens a single-rank Hy4 DFly2 stepper graph.
+    /// Opens a single-rank Hy4 DFly stepper graph.
     pub fn open(
         graph: Graph,
         context: usize,
@@ -85,7 +99,7 @@ impl DflyDrafter {
         })
     }
 
-    /// Opens one rank of a TP-sharded Hy4 DFly2 drafter.
+    /// Opens one rank of a TP-sharded Hy4 DFly stepper graph.
     pub fn open_ranked<T: Transport + 'static>(
         graph: Graph,
         context: usize,
@@ -105,10 +119,12 @@ impl DflyDrafter {
     }
 
     pub(crate) fn open_sig(&self) -> (&DraftCore, [u64; 4]) {
+        let shape =
+            ((self.block as u64) << 32) | ((self.draft_k as u64) << 1) | u64::from(self.has_conf);
         (
             &self.core,
             [
-                self.draft_k as u64,
+                shape,
                 self.kv_width as u64,
                 self.hidden as u64,
                 self.mask_token as u64,
@@ -137,17 +153,22 @@ impl DflyDrafter {
     ) -> Result<Self, Error> {
         tessera_run::configure(settings);
         let (graph, dims) = prepare_graph(graph, context, recipe, place)?;
-        let wants = Wants::roles(&graph, 0, &[Role::Tokens]);
+        let wants = if dims.has_conf {
+            Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps])
+        } else {
+            Wants::roles(&graph, 0, &[Role::Tokens])
+        };
         let core = DraftCore::open(
             graph, context, 1, wants, recipe, settings, place, "dfly", make,
         )?;
-        let (draft_k, kv_width, hidden) = (dims.draft_k, dims.kv_width, dims.hidden);
         Ok(Self {
             core,
-            draft_k,
+            block: dims.block,
+            draft_k: dims.draft_k,
+            has_conf: dims.has_conf,
             mask_token,
-            kv_width,
-            hidden,
+            kv_width: dims.kv_width,
+            hidden: dims.hidden,
         })
     }
 
@@ -184,23 +205,37 @@ impl DflyDrafter {
     }
 
     pub fn draft_wants(&self) -> Wants {
-        Wants::roles(&self.core.graph, 0, &[Role::Tokens])
+        if self.has_conf {
+            Wants::roles(&self.core.graph, 0, &[Role::Tokens, Role::Taps])
+        } else {
+            Wants::roles(&self.core.graph, 0, &[Role::Tokens])
+        }
     }
 
-    /// Peak bytes this DFly2 drafter needs across launches.
+    /// Peak bytes this DFly drafter needs across launches.
     pub fn peak_bytes(&self, max_prefill: Option<usize>) -> u64 {
         self.core
-            .peak_bytes(self.draft_wants(), self.draft_k + 1, max_prefill)
+            .peak_bytes(self.draft_wants(), self.block, max_prefill)
     }
 
-    /// Mask token id used to pad DFly2 draft blocks.
+    /// Mask token id used to pad DFly draft blocks.
     pub fn mask_token(&self) -> u32 {
         self.mask_token
     }
 
-    /// Draft tokens produced per DFly2 launch (`Block - 1`).
+    /// Query tokens per sequence (`draft_k` or `draft_k + 1`).
+    pub fn block(&self) -> usize {
+        self.block
+    }
+
+    /// Draft tokens produced per DFly launch.
     pub fn draft_k(&self) -> usize {
         self.draft_k
+    }
+
+    /// Whether the drafter emits per-slot acceptance confidence scores.
+    pub fn has_conf(&self) -> bool {
+        self.has_conf
     }
 
     /// KV tap width sliced out of target taps.
@@ -213,18 +248,18 @@ impl DflyDrafter {
         self.kv_width + self.hidden
     }
 
-    /// Runs one DFly2 batch step, voting on prep when ranked.
+    /// Runs one DFly batch step, voting on prep when ranked.
     pub fn step_batch_synced(
         &mut self,
         target: &mut dyn Hooks,
         seqs: &[DflySeq<'_>],
         wants: Wants,
         wait: bool,
-    ) -> Result<Vec<Vec<u32>>, Error> {
+    ) -> Result<crate::DraftBatch, Error> {
         let packed = pack_step_batch(DflyBatchArgs {
             slots: self.core.slots,
             context: self.core.effective_ctx(),
-            draft_k: self.draft_k,
+            block: self.block,
             mask_token: self.mask_token,
             kv_width: self.kv_width,
             hidden: self.hidden,
@@ -240,18 +275,50 @@ impl DflyDrafter {
             wait,
         )?;
         let n = seqs.len();
-        let read = (|| -> Result<Vec<Vec<u32>>, Error> {
-            let mut per_seq = vec![Vec::with_capacity(outs.len()); n];
-            for &s in &outs {
-                let ids = self.core.runner.ids(s)?;
-                if ids.len() < n {
-                    return Err(Error::Rows);
-                }
-                for (b, row) in per_seq.iter_mut().enumerate() {
-                    row.push(ids[b]);
+        let want_roles: Vec<Role> = self
+            .core
+            .graph
+            .entries
+            .first()
+            .map(|e| {
+                e.outputs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| wants.has(i))
+                    .map(|(_, o)| o.role)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let read = (|| -> Result<crate::DraftBatch, Error> {
+            let mut per_seq = vec![Vec::with_capacity(self.draft_k); n];
+            let mut probs: Option<Vec<f32>> = None;
+            for (&s, role) in outs.iter().zip(want_roles) {
+                match role {
+                    Role::Tokens => {
+                        let ids = self.core.runner.ids(s)?;
+                        if ids.len() < n {
+                            return Err(Error::Rows);
+                        }
+                        for (b, row) in per_seq.iter_mut().enumerate() {
+                            row.push(ids[b]);
+                        }
+                    }
+                    Role::Taps => {
+                        let raw = self.core.runner.read(s)?;
+                        let f = raw.floats().map_err(tessera_run::Error::from)?;
+                        if f.len() < n * self.draft_k {
+                            return Err(Error::Rows);
+                        }
+                        probs = Some(f[..n * self.draft_k].to_vec());
+                    }
+                    _ => {}
                 }
             }
-            Ok(per_seq)
+            Ok(per_seq
+                .into_iter()
+                .enumerate()
+                .map(|(i, ids)| (ids, conf_lps(probs.as_deref(), i, self.draft_k)))
+                .collect())
         })();
         sync_prep(&mut Some(&mut *target), read)
     }

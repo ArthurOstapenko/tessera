@@ -459,3 +459,95 @@ impl DualCfg {
         self.spec_len = spec_len;
     }
 }
+
+/// Syncs learned step timing across `cfg` and active slots.
+pub(crate) fn sync_round_spec<S>(
+    cfg: &mut DualCfg,
+    active: &mut [super::round::Slot<S>],
+    timing: &mut crate::spec_len::StepTiming,
+    spec: SpecLen,
+) {
+    *timing = *spec.timing();
+    active.iter_mut().for_each(|i| i.spec.sync_timing(timing));
+    cfg.apply_spec_len(spec);
+}
+
+/// Applies one tagged single- or multi-slot timing sample.
+pub(crate) fn apply_round_timing<S>(
+    cfg: &mut DualCfg,
+    active: &mut [super::round::Slot<S>],
+    timing: &mut crate::spec_len::StepTiming,
+    sample: Option<(u32, f64)>,
+) {
+    let Some((tag, ms)) = sample else { return };
+    if let Some((rows, step_ms, dm, any_draft)) = crate::spec_len::StepTiming::unpack_batch(tag, ms)
+    {
+        if let Some(dm) = dm {
+            cfg.adaptive.observe_draft_jump(dm);
+        }
+        cfg.adaptive.observe_step_for(rows, step_ms, any_draft);
+        return;
+    }
+    let (changed, step) = timing.apply_tagged(tag, ms);
+    if changed {
+        cfg.spec_len.sync_timing(timing);
+        active.iter_mut().for_each(|i| i.spec.sync_timing(timing));
+    }
+    if let Some(dm) = timing.draft_ms() {
+        cfg.adaptive.observe_draft_jump(dm);
+    }
+    if let Some((rows, step_ms)) = step {
+        cfg.adaptive.observe_step_for(rows, step_ms, true);
+    } else if let Some(rows) = crate::spec_len::StepTiming::unpack_verify_only(tag) {
+        cfg.adaptive.observe_step_for(rows, ms, false);
+    }
+}
+
+/// Counts fixed rows, slots, and expected tokens outside `in_jobs`.
+pub(crate) fn fixed_batch_stats<S>(
+    cfg: &DualCfg,
+    active: &[super::round::Slot<S>],
+    max_ctx: usize,
+    in_jobs: &[bool],
+    finished: Option<&[bool]>,
+) -> (usize, usize, f64) {
+    let (mut rows, mut slots, mut exp) = (0usize, 0usize, 0.0f64);
+    for (idx, item) in active.iter().enumerate() {
+        if in_jobs[idx] || finished.is_some_and(|f| f[idx]) {
+            continue;
+        }
+        let k = item.seq.drafts.len().min(item.seq.room(max_ctx));
+        (rows, slots) = (rows + 1 + k, slots + 1);
+        exp += cfg.adaptive.expected_slot(&item.rates, k).max(1.0);
+    }
+    (rows, slots, exp)
+}
+
+/// Packs one single-slot or batched verify/draft timing sample.
+pub(crate) fn pack_round_timing(
+    (s_count, rows, max_f, block): (usize, usize, usize, usize),
+    (adaptive, any_draft, steady_all, verify_cold, draft_cold): (bool, bool, bool, bool, bool),
+    (verify_ms, draft_ms): (f64, f64),
+) -> Option<(u32, f64)> {
+    use crate::spec_len::StepTiming;
+    if s_count == 1 {
+        if !verify_cold {
+            Some(StepTiming::pack_single(
+                any_draft && !draft_cold,
+                rows,
+                max_f,
+                block,
+                verify_ms,
+                draft_ms,
+            ))
+        } else if any_draft && !draft_cold && max_f <= block {
+            StepTiming::pack_draft(draft_ms)
+        } else {
+            None
+        }
+    } else if adaptive && (!any_draft || steady_all) && !verify_cold && !draft_cold {
+        Some(StepTiming::pack_batch(any_draft, rows, verify_ms, draft_ms))
+    } else {
+        None
+    }
+}

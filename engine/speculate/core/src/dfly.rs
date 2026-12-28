@@ -25,7 +25,7 @@ pub fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: DflyCopy) -> Result<(), E
 
 /// Prepared DFly2 step feeds, copies, and dim sizes.
 pub struct DflyStep {
-    pub feeds: [Option<Tensor>; 9],
+    pub feeds: [Option<Tensor>; 8],
     pub copies: Vec<DflyCopy>,
     pub sizes: [(DimName, u64); 4],
 }
@@ -46,7 +46,7 @@ pub struct DflySeq<'a> {
 pub struct DflyBatchArgs<'a> {
     pub slots: usize,
     pub context: usize,
-    pub draft_k: usize,
+    pub block: usize,
     pub mask_token: u32,
     pub kv_width: usize,
     pub hidden: usize,
@@ -55,11 +55,11 @@ pub struct DflyBatchArgs<'a> {
 
 /// Packs feeds, copies, and sizes for batched DFly2 steps.
 pub fn pack_step_batch(a: DflyBatchArgs<'_>) -> Result<DflyStep, Error> {
-    if a.seqs.is_empty() {
+    if a.seqs.is_empty() || a.block == 0 {
         return Err(Error::Rows);
     }
     let picks = a.seqs.len();
-    let block = a.draft_k + 1;
+    let block = a.block;
     let queries = picks * block;
     let total_ctx: usize = a.seqs.iter().map(|s| s.ctx_len).sum();
     if total_ctx == 0 || total_ctx > a.context {
@@ -71,7 +71,6 @@ pub fn pack_step_batch(a: DflyBatchArgs<'_>) -> Result<DflyStep, Error> {
     let mut block_pos = Vec::with_capacity(queries);
     let mut rope_pos = Vec::with_capacity(queries);
     let mut block_slots = Vec::with_capacity(queries);
-    let mut slot0_mask = vec![0.0f32; queries];
     let mut kv_pos = Vec::with_capacity(filled + queries);
     let mut kv_slots = Vec::with_capacity(filled + queries);
     let mut host_kv: Option<Vec<f32>> = None;
@@ -88,7 +87,6 @@ pub fn pack_step_batch(a: DflyBatchArgs<'_>) -> Result<DflyStep, Error> {
         max_pos = max_pos
             .max(seq.ctx_start as usize + seq.ctx_len)
             .max(seq.anchor_pos as usize + block);
-        slot0_mask[b * block] = 1.0;
         for i in 0..block {
             block_tokens.push(if i == 0 { seq.bonus_tok } else { a.mask_token });
             let p = ((seq.anchor_pos as usize + i).min(a.context - 1)) as u32;
@@ -180,7 +178,6 @@ pub fn pack_step_batch(a: DflyBatchArgs<'_>) -> Result<DflyStep, Error> {
         target_hid_t,
         Some(Tensor::u32(vec![filled + queries], kv_pos)),
         Some(Tensor::u32(vec![filled + queries], kv_slots)),
-        Some(Tensor::f32(vec![queries, 1], slot0_mask)),
     ];
     let sizes = [
         (Seqs, a.slots as u64),

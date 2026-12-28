@@ -6,7 +6,6 @@ use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
-use tessera_graph::Role;
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
 use tessera_speculate_core::follow::{
@@ -37,7 +36,14 @@ impl<'a> DflySpeculate<'a> {
                 return Err(Error::Rows);
             }
         }
-        let spec_len = SpecLen::fixed(drafter.draft_k()).with_cost(CostModel::mtp());
+        let cost = if drafter.has_conf() {
+            CostModel::dflash()
+        } else {
+            CostModel::mtp()
+        };
+        let spec_len = SpecLen::fixed(drafter.draft_k())
+            .with_cost(cost)
+            .with_block_draft();
         Ok(Self {
             target,
             drafter,
@@ -60,6 +66,7 @@ struct DflyState {
     pending_taps: TapsBuf,
     mrope_delta: i32,
     spec: SpecLen,
+    last_lp: Option<Vec<f32>>,
 }
 
 struct DflySolo<'a> {
@@ -99,7 +106,7 @@ fn run_dfly(
         .as_ref()
         .map_or(0, |v| v.mrope_at(p_len)[0] as i32 - p_len as i32);
     target.set_slot_visual_local(0, visual);
-    let wants = Wants::roles(&drafter.core.graph, 0, &[Role::Tokens]);
+    let wants = drafter.draft_wants();
     let mut solo = DflySolo {
         d: drafter,
         max_ctx,
@@ -139,7 +146,7 @@ impl SoloDraft for DflySolo<'_> {
         taps: TapsBuf,
     ) -> Result<(), Error> {
         let end = pos + len;
-        let need = end + self.d.draft_k() + 1;
+        let need = end + self.d.block();
         if prompt.len() <= self.max_ctx
             && len > 0
             && need <= self.max_ctx
@@ -168,6 +175,7 @@ impl SoloDraft for DflySolo<'_> {
             pending_taps: at.taps,
             mrope_delta: self.mrope_delta,
             spec: self.spec.take().expect("init runs once per request"),
+            last_lp: None,
         })
     }
 
@@ -178,7 +186,7 @@ impl SoloDraft for DflySolo<'_> {
         (start, bonus_tok, rem): (usize, u32, usize),
         _: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
-        let need = start + self.d.draft_k() + 1;
+        let need = start + self.d.block();
         if rem == 0 {
             let end = (st.pending_start as usize + st.pending_len).max(need);
             if st.pending_len > 0 && end <= self.max_ctx && self.ensure_draft(t, end)? {
@@ -195,6 +203,7 @@ impl SoloDraft for DflySolo<'_> {
                 };
                 d.step_batch_synced(t, &[seq], Wants::NONE, true)?;
             }
+            st.last_lp = None;
             return Ok(None);
         }
         let max_ctx = self.max_ctx;
@@ -205,6 +214,7 @@ impl SoloDraft for DflySolo<'_> {
             .min(rem.saturating_sub(1))
             .min(max_ctx.saturating_sub(start + 1));
         if avail == 0 || need > max_ctx || !self.ensure_draft(t, need)? {
+            st.last_lp = None;
             return Ok(None);
         }
         let d = &mut *self.d;
@@ -219,26 +229,39 @@ impl SoloDraft for DflySolo<'_> {
             bonus_tok,
         };
         let t0 = Instant::now();
-        let mut ids = d
+        let (mut ids, lps) = d
             .step_batch_synced(t, &[seq], self.wants, true)?
             .pop()
             .unwrap_or_default();
+        let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(t) {
-            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+            SpecStats::record_draft_ms(draft_ms);
         }
-        ids.truncate(avail);
+        if t.rank().is_none() {
+            st.spec.observe_draft(draft_ms);
+        }
+        let k = st.spec.choose(lps.as_deref(), avail, ids.len());
+        st.last_lp = lps;
+        ids.truncate(k);
         Ok(Some(ids))
     }
 
     fn advance(
         &mut self,
-        _: &mut dyn Hooks,
+        t: &mut dyn Hooks,
         st: &mut DflyState,
-        (start, _, commit, _): (usize, (usize, usize), usize, f64),
+        (start, (spec_n, spec_acc), commit, verify_ms): (usize, (usize, usize), usize, f64),
         (_, taps): (&[u32], TapsBuf),
         _: &mut SpecStats,
         _: Option<(&[f32], usize)>,
     ) -> Result<(), Error> {
+        if t.rank().is_none() && verify_ms > 0.0 {
+            st.spec.observe_verify(spec_n + 1, verify_ms);
+        }
+        if spec_n > 0 {
+            st.spec.observe(spec_n, spec_acc, st.last_lp.as_deref());
+        }
+        st.last_lp = None;
         st.pending_start = start as u32;
         st.pending_len = commit;
         st.pending_taps = taps;

@@ -295,4 +295,34 @@ fn dfly_needs_kv_layers() {
     sl[hi].stored = Stored::Form(named("mxfp8").unwrap());
     let nat = p(&sl, Some("native")).unwrap();
     assert!(p(&sl, Some("int4_g32")).is_err() && nat.form(&hd).name() == "mxfp8");
+
+    // DFly v2.1 rules and pins.
+    let mut c21 = tessera_engine::hy4::dfly::DflyConfig::small_v21();
+    (c21.layers, c21.hidden, c21.v_head, c21.target_kv_layers) = (1, 256, 64, vec![7]);
+    c21.vocab = 256;
+    c21.correction = tessera_engine::hy4::dfly::DflyCorrection::Logit {
+        intermediate: 256,
+        rank: 128,
+        num_slots: Some(3),
+    };
+    let g21 = tessera_engine::hy4::dfly::stepper(&c21);
+    let r21 = crate::hy4_dfly::rules_for(&c21);
+    let sl21 = rule_slices(&g21, &r21, Stored::BF16, |s| {
+        s.ends_with("sinks")
+            || s.ends_with("slot_scale")
+            || s.ends_with("gate")
+            || s.ends_with("gate1")
+            || s.ends_with("gate2")
+            || s.ends_with("bias")
+    });
+    let q21 = crate::hy4_dfly::draft_pins(&g21, &MockOffer(sl21), 1, &[&r21], None).unwrap();
+    assert_eq!(q21.form(&[f("head")]).name(), "mxfp8");
+    assert_eq!(q21.form(&[f("lc_gate")]).name(), "mxfp8");
+    assert_eq!(q21.form(&[f("lc_up")]).name(), "mxfp8");
+    assert_eq!(q21.form(&[f("lc_out_proj")]).name(), "bf16");
+    assert_eq!(q21.form(&[f("lc_down")]).name(), "bf16");
+    assert_eq!(q21.form(&[f("conf_proj")]).name(), "bf16");
+    assert_eq!(q21.form(&[f("conf_bias")]).name(), "bf16");
+    assert_eq!(q21.form(&[f("lc_slot_scale")]).name(), "f32");
+    assert_eq!(q21.form(&sk).name(), "f32");
 }

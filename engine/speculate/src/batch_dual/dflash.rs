@@ -4,8 +4,9 @@ use super::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
 use super::{
-    DualCfg, admit_kept_queue, alloc_batch_drafts, dual_shrink_pool, dual_with_growth,
-    finish_admit_grow, initial_dflash_base, run_dflash_chunks, run_prefill_taps, taps_slice,
+    DualCfg, admit_kept_queue, alloc_batch_drafts, apply_round_timing, dual_shrink_pool,
+    dual_with_growth, finish_admit_grow, fixed_batch_stats, initial_dflash_base, pack_round_timing,
+    run_dflash_chunks, run_prefill_taps, sync_round_spec, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{
@@ -415,15 +416,13 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
         let mut in_jobs = vec![false; self.active.len()];
         jobs.iter().for_each(|j| in_jobs[j.active_idx] = true);
-        let (mut fixed_rows, mut fixed_slots, mut fixed_exp) = (0usize, 0usize, 0.0f64);
-        for (idx, item) in self.active.iter().enumerate() {
-            if in_jobs[idx] || finished.is_some_and(|f| f[idx]) {
-                continue;
-            }
-            let k = item.seq.drafts.len().min(item.seq.room(self.core.max_ctx));
-            (fixed_rows, fixed_slots) = (fixed_rows + 1 + k, fixed_slots + 1);
-            fixed_exp += self.cfg.adaptive.expected_slot(&item.rates, k).max(1.0);
-        }
+        let (fixed_rows, fixed_slots, fixed_exp) = fixed_batch_stats(
+            &self.cfg,
+            &self.active,
+            self.core.max_ctx,
+            &in_jobs,
+            finished,
+        );
         if jobs.len() == 1 && fixed_slots == 0 {
             let (job, (mut drafts, lp)) = jobs.iter().zip(raw).next().unwrap();
             let item = &mut self.active[job.active_idx];
@@ -537,38 +536,10 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         }
     }
     fn sync_spec(r: &mut Round<'a, Self>, spec: SpecLen) {
-        r.draft.timing = *spec.timing();
-        for item in &mut r.active {
-            item.spec.sync_timing(&r.draft.timing);
-        }
-        r.cfg.apply_spec_len(spec);
+        sync_round_spec(&mut r.cfg, &mut r.active, &mut r.draft.timing, spec);
     }
     fn timing(r: &mut Round<'a, Self>, timing: Option<(u32, f64)>) {
-        let Some((tag, ms)) = timing else {
-            return;
-        };
-        if let Some((rows, step_ms, dm, any_draft)) = StepTiming::unpack_batch(tag, ms) {
-            if let Some(dm) = dm {
-                r.cfg.adaptive.observe_draft_jump(dm);
-            }
-            r.cfg.adaptive.observe_step_for(rows, step_ms, any_draft);
-            return;
-        }
-        let (changed, step) = r.draft.timing.apply_tagged(tag, ms);
-        if changed {
-            r.cfg.spec_len.sync_timing(&r.draft.timing);
-            for item in &mut r.active {
-                item.spec.sync_timing(&r.draft.timing);
-            }
-        }
-        if let Some(dm) = r.draft.timing.draft_ms() {
-            r.cfg.adaptive.observe_draft_jump(dm);
-        }
-        if let Some((rows, step_ms)) = step {
-            r.cfg.adaptive.observe_step_for(rows, step_ms, true);
-        } else if let Some(rows) = StepTiming::unpack_verify_only(tag) {
-            r.cfg.adaptive.observe_step_for(rows, ms, false);
-        }
+        apply_round_timing(&mut r.cfg, &mut r.active, &mut r.draft.timing, timing);
     }
 }
 impl<'a> RoundDraft<'a> for DFlash<'a> {
@@ -972,26 +943,11 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             r.core.target.runner().cold_events(),
         ) != d_cold0;
         if (adaptive || r.core.suffix.on()) && !any_fin && crate::is_lead(&*r.core.target) {
-            r.cfg.pending_timing = if s_count == 1 {
-                if !verify_cold {
-                    Some(StepTiming::pack_single(
-                        any_draft && !draft_cold,
-                        rows,
-                        max_f,
-                        block,
-                        verify_ms,
-                        draft_ms,
-                    ))
-                } else if any_draft && !draft_cold && max_f <= block {
-                    StepTiming::pack_draft(draft_ms)
-                } else {
-                    None
-                }
-            } else if adaptive && (!any_draft || steady_all) && !verify_cold && !draft_cold {
-                Some(StepTiming::pack_batch(any_draft, rows, verify_ms, draft_ms))
-            } else {
-                None
-            };
+            r.cfg.pending_timing = pack_round_timing(
+                (s_count, rows, max_f, block),
+                (adaptive, any_draft, steady_all, verify_cold, draft_cold),
+                (verify_ms, draft_ms),
+            );
         }
         Ok(())
     }

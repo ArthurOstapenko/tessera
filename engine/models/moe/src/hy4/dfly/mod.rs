@@ -1,177 +1,22 @@
-//! Hy4-flash built-in 0.85B DFly2 speculative drafter (`model.dfly_layers.*`).
+//! Hy4-flash built-in DFly2 / DFly v2.1 speculative drafter (`model.dfly_layers.*`).
 
-use crate::hy4::Config as TargetConfig;
-use tessera_graph::{Graph, Parts, Placement, VerifyError, verify};
-use tessera_graph_passes::{MoeShard, Sharded, Shares, shard_mode};
-use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::dflash_shard::shard_topk;
+mod config;
+mod shard;
+
+pub use config::{DflyConfidence, DflyConfig, DflyCorrection, DflyFusion};
+pub use shard::shard;
+
+use config::{
+    BLOCK, CONF_IN, CTX_KV, HC_FFN, KFLY_HID_FFN, KFLY_KV_FFN, LATENT, LC_FFN, LC_RANK, LC_SLOTS,
+    Q_LORA,
+};
+use tessera_graph::Graph;
 use tessera_models_core::shared::{NOPE, ROPE, Swiglu, join_rows, part};
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Kept, Linear, Mask, Model,
-    Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each,
+    Act, Composite, DType, DimExpr, Embed, EntryKind, Kept, Linear, Mask, Model, Norm, Pairs,
+    PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each,
 };
-
-const Q_LORA: DimName = DimName::named("QLora");
-const LATENT: DimName = DimName::named("Latent");
-const HC_FFN: DimName = DimName::named("HcFfn");
-const BLOCK: DimName = DimName::named("Block");
-const CTX_KV: DimName = DimName::named("CtxKv");
-const KFLY_HID_FFN: DimName = DimName::named("KflyHidFfn");
-const KFLY_KV_FFN: DimName = DimName::named("KflyKvFfn");
-
-/// Built-in Hy4-flash DFly2 drafter geometry.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DflyConfig {
-    pub layers: u64,
-    pub vocab: u64,
-    pub hidden: u64,
-    pub heads: u64,
-    pub q_lora: u64,
-    pub kv_lora: u64,
-    pub nope: u64,
-    pub rope: u64,
-    pub v_head: u64,
-    pub intermediate: u64,
-    pub hc_intermediate: u64,
-    pub rope_theta: f32,
-    pub eps: f32,
-    pub mask_token: u32,
-    pub target_kv_layers: Vec<u64>,
-    pub draft_k: u64,
-    pub slots: u64,
-    pub max_context: u64,
-    /// DFly2 KV ring window (`0` = causal).
-    pub window: u64,
-    /// Whether DFly attention layers include `post_proj_norm`.
-    pub post_proj_norm: bool,
-    /// Optional KFly nonlinear hidden adapter width (`0` = disabled).
-    pub kfly_hid_ffn: u64,
-    /// Optional KFly nonlinear KV adapter width (`0` = disabled).
-    pub kfly_kv_ffn: u64,
-}
-
-impl DflyConfig {
-    /// Parses DFly2 fields from a Hy4 `config.json`.
-    pub fn read(k: &mut Keys, target: &TargetConfig, draft_k: u64) -> Option<Self> {
-        let top = At::top();
-        let (layers, target_kv_layers) = Self::layers(k)?;
-        let mask_token: u32 = k.read_or(&top, "dfly_mask_token_id", 120_009u64) as u32;
-        let local: Option<u64> = k.read_or(&top, "dfly_context_local_window", None);
-        let window = local
-            .filter(|&w| w > 0)
-            .unwrap_or_else(|| k.read_or(&top, "dfly_target_index_topk", 2048));
-        Some(Self {
-            layers,
-            vocab: target.stack.vocab,
-            hidden: target.stack.hidden,
-            heads: target.stack.heads,
-            q_lora: target.q_latent,
-            kv_lora: target.latent,
-            nope: target.nope,
-            rope: target.rope,
-            v_head: target.stack.head_dim,
-            intermediate: k.read_or(&top, "dfly_intermediate_size", 3 * target.stack.hidden),
-            hc_intermediate: k.read_or(&top, "dfly_hc_intermediate_size", target.stack.hidden),
-            rope_theta: target.rope_theta_dsa,
-            eps: target.eps,
-            mask_token,
-            target_kv_layers,
-            draft_k: draft_k.max(1),
-            slots: target.stack.max_seqs,
-            max_context: target.stack.max_context,
-            window,
-            post_proj_norm: target.post_proj_norm,
-            kfly_hid_ffn: 0,
-            kfly_kv_ffn: 0,
-        })
-    }
-
-    /// The drafter layer count and target KV layers, if any.
-    pub fn layers(k: &mut Keys) -> Option<(u64, Vec<u64>)> {
-        let top = At::top();
-        let layers: u64 = k.read_or(&top, "dfly_num_hidden_layers", 0);
-        let target_kv_layers: Vec<u64> =
-            k.read_or(&top, "dfly_target_kv_layers", vec![25u64, 29, 33, 37, 41]);
-        (layers > 0 && target_kv_layers.len() == layers as usize)
-            .then_some((layers, target_kv_layers))
-    }
-
-    /// Small test configuration for interpreter and TP sharding parity.
-    pub fn small() -> Self {
-        Self {
-            layers: 2,
-            vocab: 64,
-            hidden: 32,
-            heads: 4,
-            q_lora: 16,
-            kv_lora: 16,
-            nope: 8,
-            rope: 8,
-            v_head: 8,
-            intermediate: 48,
-            hc_intermediate: 32,
-            rope_theta: 1e7,
-            eps: 1e-5,
-            mask_token: 63,
-            target_kv_layers: vec![0, 1],
-            draft_k: 3,
-            slots: 2,
-            max_context: 32,
-            window: 2048,
-            post_proj_norm: true,
-            kfly_hid_ffn: 0,
-            kfly_kv_ffn: 0,
-        }
-    }
-
-    /// Width of one layer's compressed MLA KV entry (`kv_lora + rope`).
-    pub fn kv_dim(&self) -> u64 {
-        self.kv_lora + self.rope
-    }
-
-    /// Target tap indices: KV layers then final hidden.
-    pub fn target_taps(&self, t: u64) -> Vec<u64> {
-        self.target_kv_layers
-            .iter()
-            .map(|&l| t + 2 + l)
-            .chain([t + 1])
-            .collect()
-    }
-
-    fn dims(&self) -> Vec<Dim> {
-        let mut dims: Vec<Dim> = [
-            (Vocab, self.vocab),
-            (Hidden, self.hidden),
-            (Heads, self.heads),
-            (HeadDim, self.v_head),
-            (Q_LORA, self.q_lora),
-            (LATENT, self.kv_lora),
-            (NOPE, self.nope),
-            (ROPE, self.rope),
-            (Ffn, self.intermediate),
-            (HC_FFN, self.hc_intermediate),
-            (Layers, self.layers),
-            (BLOCK, self.draft_k + 1),
-            (CTX_KV, self.layers * self.kv_dim()),
-            (Seqs, self.slots),
-        ]
-        .map(|(n, v)| Dim::fixed(n, v))
-        .into();
-        dims.extend([
-            Dim::bounded(Context, self.max_context),
-            Dim::bounded(Rows, self.max_context),
-            Dim::bounded(Picks, self.slots.max(1)),
-        ]);
-        if self.kfly_hid_ffn > 0 {
-            dims.push(Dim::fixed(KFLY_HID_FFN, self.kfly_hid_ffn));
-        }
-        if self.kfly_kv_ffn > 0 {
-            dims.push(Dim::fixed(KFLY_KV_FFN, self.kfly_kv_ffn));
-        }
-        dims
-    }
-}
 
 struct DflyLayer {
     attn: super::GatedMla<super::Dsa>,
@@ -238,19 +83,48 @@ impl KflyAdapter {
     }
 }
 
+struct HiddenCorrectionWeights {
+    hidden_norm: Norm,
+    embed_norm: Norm,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+}
+
+struct LogitCorrectionWeights {
+    hidden_norm: Norm,
+    embed_norm: Norm,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+    out_proj: Linear,
+    slot_scale: Option<Vector>,
+}
+
+enum CorrectionWeights {
+    None,
+    Hidden(HiddenCorrectionWeights),
+    Logit(LogitCorrectionWeights),
+}
+
+struct ConfidenceWeights {
+    proj: Linear,
+    bias: Vector,
+    with_lc: bool,
+}
+
 struct DflyWeights {
     embed: Embed,
     mtp_enorm: Norm,
     mtp_hnorm: Norm,
     mtp_eh_proj: Linear,
     mtp_gate: Vector,
+    mtp_gate1: Option<Vector>,
+    mtp_gate2: Option<Vector>,
     layers: Vec<DflyLayer>,
     final_norm: Norm,
-    hc_hidden_norm: Norm,
-    hc_embed_norm: Norm,
-    hc_gate: Linear,
-    hc_up: Linear,
-    hc_down: Linear,
+    correction: CorrectionWeights,
+    confidence: Option<ConfidenceWeights>,
     head: Linear,
     kfly_ad: Option<KflyAdapter>,
 }
@@ -258,36 +132,98 @@ struct DflyWeights {
 impl DflyWeights {
     fn declare(m: &Model, c: &DflyConfig, has_kfly_ad: bool) -> Self {
         let mut p = Vec::new();
-        let [hid, hid2, hc] = [Hidden.into(), Hidden * 2u64, HC_FFN.into()];
+        let [hid, hid2] = [Hidden.into(), Hidden * 2u64];
         let norm = |p: &mut Vec<PathSeg>, n| part(m, p, n, std::slice::from_ref(&hid));
         let layers =
             tessera_models_core::shared::each_part(&mut p, "layers", c.layers as usize, |p| {
                 DflyLayer::declare_mode(m, p, c.post_proj_norm)
             });
+        let block_w = c.block_width();
+        let fuse012 = c.fusion == DflyFusion::Fuse012;
+        let embed = part(m, &mut p, "embed", &[Vocab.into(), hid.clone()]);
+        let mtp_enorm = norm(&mut p, "mtp_enorm");
+        let mtp_hnorm = norm(&mut p, "mtp_hnorm");
+        let mtp_eh_proj = part(m, &mut p, "mtp_eh_proj", &[hid2.clone(), hid.clone()]);
+        let mtp_gate = part(m, &mut p, "mtp_gate", std::slice::from_ref(&hid));
+        let mtp_gate1 = (fuse012 && block_w > 1)
+            .then(|| part(m, &mut p, "mtp_gate1", std::slice::from_ref(&hid)));
+        let mtp_gate2 = (fuse012 && block_w > 2)
+            .then(|| part(m, &mut p, "mtp_gate2", std::slice::from_ref(&hid)));
+        let final_norm = norm(&mut p, "final_norm");
+        let correction = match c.correction {
+            DflyCorrection::None => CorrectionWeights::None,
+            DflyCorrection::Hidden { .. } => {
+                let hc: DimExpr = HC_FFN.into();
+                CorrectionWeights::Hidden(HiddenCorrectionWeights {
+                    hidden_norm: norm(&mut p, "hc_hidden_norm"),
+                    embed_norm: norm(&mut p, "hc_embed_norm"),
+                    gate: part(m, &mut p, "hc_gate", &[hid2.clone(), hc.clone()]),
+                    up: part(m, &mut p, "hc_up", &[hid2, hc.clone()]),
+                    down: part(m, &mut p, "hc_down", &[hc, hid.clone()]),
+                })
+            }
+            DflyCorrection::Logit { num_slots, .. } => {
+                let (lc, rank): (DimExpr, DimExpr) = (LC_FFN.into(), LC_RANK.into());
+                CorrectionWeights::Logit(LogitCorrectionWeights {
+                    hidden_norm: norm(&mut p, "lc_hidden_norm"),
+                    embed_norm: norm(&mut p, "lc_embed_norm"),
+                    gate: part(m, &mut p, "lc_gate", &[hid2.clone(), lc.clone()]),
+                    up: part(m, &mut p, "lc_up", &[hid2, lc.clone()]),
+                    down: part(m, &mut p, "lc_down", &[lc, rank.clone()]),
+                    out_proj: part(m, &mut p, "lc_out_proj", &[rank, Vocab.into()]),
+                    slot_scale: num_slots
+                        .map(|_| part(m, &mut p, "lc_slot_scale", &[LC_SLOTS.into()])),
+                })
+            }
+        };
+        let confidence = c.confidence.map(|cf| ConfidenceWeights {
+            proj: part(m, &mut p, "conf_proj", &[CONF_IN.into(), 1u64.into()]),
+            bias: part(m, &mut p, "conf_bias", &[1u64.into()]),
+            with_lc: cf.with_lc && matches!(c.correction, DflyCorrection::Logit { .. }),
+        });
         Self {
-            embed: part(m, &mut p, "embed", &[Vocab.into(), hid.clone()]),
-            mtp_enorm: norm(&mut p, "mtp_enorm"),
-            mtp_hnorm: norm(&mut p, "mtp_hnorm"),
-            mtp_eh_proj: part(m, &mut p, "mtp_eh_proj", &[hid2.clone(), hid.clone()]),
-            mtp_gate: part(m, &mut p, "mtp_gate", std::slice::from_ref(&hid)),
+            embed,
+            mtp_enorm,
+            mtp_hnorm,
+            mtp_eh_proj,
+            mtp_gate,
+            mtp_gate1,
+            mtp_gate2,
             layers,
-            final_norm: norm(&mut p, "final_norm"),
-            hc_hidden_norm: norm(&mut p, "hc_hidden_norm"),
-            hc_embed_norm: norm(&mut p, "hc_embed_norm"),
-            hc_gate: part(m, &mut p, "hc_gate", &[hid2.clone(), hc.clone()]),
-            hc_up: part(m, &mut p, "hc_up", &[hid2, hc.clone()]),
-            hc_down: part(m, &mut p, "hc_down", &[hc, hid.clone()]),
+            final_norm,
+            correction,
+            confidence,
             head: part(m, &mut p, "head", &[hid, Vocab.into()]),
             kfly_ad: has_kfly_ad.then(|| KflyAdapter::declare(m)),
         }
     }
 }
 
-/// Builds the DFly2 commit-and-draft step graph producing `draft_k` tokens.
+fn eval_confidence(conf: &ConfidenceWeights, h_s: &Tensor, lc_low: Option<&Tensor>) -> Tensor {
+    let x = match (conf.with_lc, lc_low) {
+        (true, Some(low)) => h_s.concat(low),
+        _ => h_s.clone(),
+    };
+    x.matmul(&conf.proj)
+        .add_vector(&conf.bias)
+        .act(Act::Sigmoid)
+}
+
+fn concat_cols(mut xs: Vec<Tensor>) -> Option<Tensor> {
+    let mut iter = xs.drain(..);
+    let mut acc = iter.next()?;
+    for x in iter {
+        acc = acc.concat(&x);
+    }
+    Some(acc)
+}
+
+/// Builds the DFly commit-and-draft step graph.
 pub fn stepper(c: &DflyConfig) -> Graph {
     let m = Model::new(c.dims());
     let has_kfly_ad = c.kfly_hid_ffn > 0 && c.kfly_kv_ffn > 0;
     let w = DflyWeights::declare(&m, c, has_kfly_ad);
+    let block_w = c.block_width();
     let queries: DimExpr = DimExpr::Dim(Picks) * DimExpr::Dim(BLOCK);
     let kv_rows: DimExpr = DimExpr::Dim(Rows) + queries.clone();
     let p = |role, s: Vec<DimExpr>, dt| Port {
@@ -304,7 +240,6 @@ pub fn stepper(c: &DflyConfig) -> Graph {
         target_hid,
         kv_pos,
         kv_slots,
-        slot0_mask,
     ] = m.entry(
         EntryKind::Step,
         [
@@ -316,7 +251,6 @@ pub fn stepper(c: &DflyConfig) -> Graph {
             p(Role::Taps, vec![Picks.into(), Hidden.into()], DType::F32),
             p(Role::Positions, vec![kv_rows.clone()], DType::U32),
             p(Role::Slots, vec![kv_rows], DType::U32),
-            p(Role::Taps, vec![queries.clone(), 1u64.into()], DType::F32),
         ],
     );
     let kv_sh = vec![Seqs.into(), Context.into(), 1u64.into(), LATENT + ROPE];
@@ -329,11 +263,13 @@ pub fn stepper(c: &DflyConfig) -> Graph {
         Mask::Causal
     };
     let ph = || vec![Picks.into(), Hidden.into()];
+    let p1h = || vec![Picks.into(), 1u64.into(), Hidden.into()];
     let pbh = || vec![Picks.into(), BLOCK.into(), Hidden.into()];
 
     let [h_draft, e0_emb] = m.composite(Composite::Model, || {
         let emb = m.embed(&block_tokens, &w.embed);
-        let e0_raw = emb.reshape(pbh()).slice(1, 0u64, 1u64).reshape(ph());
+        let emb_3d = emb.reshape(pbh());
+        let e0_raw = emb_3d.slice(1, 0u64, 1u64).reshape(ph());
         let target_hid = if let Some(ad) = &w.kfly_ad {
             let xn = target_hid.clone().rms_norm(&ad.hid_norm, c.eps);
             let g = xn
@@ -344,16 +280,53 @@ pub fn stepper(c: &DflyConfig) -> Graph {
         } else {
             target_hid
         };
-        let fused0 = e0_raw
+        let fused = e0_raw
             .clone()
             .rms_norm(&w.mtp_enorm, c.eps)
             .concat(&target_hid.rms_norm(&w.mtp_hnorm, c.eps))
-            .matmul(&w.mtp_eh_proj)
-            .mul_vector(&w.mtp_gate)
-            .reshape(vec![Picks.into(), 1u64.into(), Hidden.into()])
-            .expand(1, BLOCK)
-            .reshape(vec![queries.clone(), Hidden.into()]);
-        let mut h = emb.add(&fused0.mul(&slot0_mask.expand(1, Hidden)));
+            .matmul(&w.mtp_eh_proj);
+        let s0 = emb_3d
+            .slice(1, 0u64, 1u64)
+            .add(&fused.mul_vector(&w.mtp_gate).reshape(p1h()));
+        let mut pieces = vec![s0];
+        if let Some(g1) = &w.mtp_gate1 {
+            pieces.push(
+                emb_3d
+                    .slice(1, 1u64, 1u64)
+                    .add(&fused.mul_vector(g1).reshape(p1h())),
+            );
+        }
+        if let Some(g2) = &w.mtp_gate2 {
+            pieces.push(
+                emb_3d
+                    .slice(1, 2u64, 1u64)
+                    .add(&fused.mul_vector(g2).reshape(p1h())),
+            );
+        }
+        let fused_n = pieces.len() as u64;
+        if block_w > fused_n {
+            pieces.push(emb_3d.slice(1, fused_n, block_w - fused_n));
+        }
+        let mut h = if pieces.len() == 1 {
+            pieces
+                .into_iter()
+                .next()
+                .expect("at least one fused block slot")
+                .reshape(vec![queries.clone(), Hidden.into()])
+        } else {
+            let swap = [0, 2, 1];
+            let mut iter = pieces.into_iter();
+            let mut joined = iter
+                .next()
+                .expect("at least one fused block slot")
+                .permute(&swap);
+            for piece in iter {
+                joined = joined.concat(&piece.permute(&swap));
+            }
+            joined
+                .permute(&swap)
+                .reshape(vec![queries.clone(), Hidden.into()])
+        };
 
         for (l, layer) in w.layers.iter().enumerate() {
             let [a_out] = m.composite(Composite::Attention, || {
@@ -433,43 +406,108 @@ pub fn stepper(c: &DflyConfig) -> Graph {
         }
         [h.rms_norm(&w.final_norm, c.eps), e0_raw]
     });
+
     let h_draft_3d = h_draft.reshape(pbh());
+    let offset = c.slot_offset();
     let mut prev_emb = e0_emb;
     let mut drafted: Vec<Tensor> = Vec::with_capacity(c.draft_k as usize);
-    for s in 0..c.draft_k {
-        let h_s = h_draft_3d.slice(1, s + 1, 1u64).reshape(ph());
-        let comb = h_s
-            .rms_norm(&w.hc_hidden_norm, c.eps)
-            .concat(&prev_emb.rms_norm(&w.hc_embed_norm, c.eps));
-        let gated = comb
-            .matmul(&w.hc_gate)
-            .act(Act::Silu)
-            .mul(&comb.matmul(&w.hc_up));
-        let tok = h_s
-            .add(&gated.matmul(&w.hc_down))
-            .matmul(&w.head)
-            .top_k(1u64)
-            .reshape(vec![Picks.into()]);
-        if s + 1 < c.draft_k {
-            prev_emb = m.embed(&tok, &w.embed);
-        }
-        drafted.push(tok);
-    }
-    let out: Vec<(Role, &Tensor)> = drafted.iter().map(|t| (Role::Tokens, t)).collect();
-    m.finish_many(&out)
-}
+    let mut confs: Vec<Tensor> = Vec::with_capacity(c.draft_k as usize);
 
-/// Shards a DFly2 stepper graph across ranks.
-pub fn shard(
-    g: &Graph,
-    parts: &Parts,
-    shares: &Shares,
-    moe: impl Into<MoeShard>,
-) -> Result<Sharded, VerifyError> {
-    let mut s = shard_mode(g, parts, shares, moe)?;
-    shard_topk(&mut s.graph, parts, shares);
-    s.whole
-        .retain(|w| s.graph.weights[w.weight as usize].ty.placement == Placement::Replicated);
-    verify(&s.graph)?;
-    Ok(s)
+    match &w.correction {
+        CorrectionWeights::Hidden(hc) => {
+            for s in 0..c.draft_k {
+                let h_s = h_draft_3d.slice(1, offset + s, 1u64).reshape(ph());
+                let comb = h_s
+                    .rms_norm(&hc.hidden_norm, c.eps)
+                    .concat(&prev_emb.rms_norm(&hc.embed_norm, c.eps));
+                let (g_raw, u_raw) = (comb.matmul(&hc.gate), comb.matmul(&hc.up));
+                let corrected = h_s.add(&g_raw.act(Act::Silu).mul(&u_raw).matmul(&hc.down));
+                if let Some(cf) = &w.confidence {
+                    confs.push(eval_confidence(cf, &corrected, None));
+                }
+                let tok = corrected
+                    .matmul(&w.head)
+                    .top_k(1u64)
+                    .reshape(vec![Picks.into()]);
+                if s + 1 < c.draft_k {
+                    prev_emb = m.embed(&tok, &w.embed);
+                }
+                drafted.push(tok);
+            }
+        }
+        CorrectionWeights::Logit(lc) => {
+            let step_h = if offset == 0 && c.draft_k == block_w {
+                h_draft
+            } else {
+                h_draft_3d
+                    .slice(1, offset, c.draft_k)
+                    .reshape(vec![Picks * c.draft_k, Hidden.into()])
+            };
+            let base_logits =
+                step_h
+                    .matmul(&w.head)
+                    .reshape(vec![Picks.into(), c.draft_k.into(), Vocab.into()]);
+            for s in 0..c.draft_k {
+                let h_s = h_draft_3d.slice(1, offset + s, 1u64).reshape(ph());
+                let comb = h_s
+                    .rms_norm(&lc.hidden_norm, c.eps)
+                    .concat(&prev_emb.rms_norm(&lc.embed_norm, c.eps));
+                let (g_raw, u_raw) = (comb.matmul(&lc.gate), comb.matmul(&lc.up));
+                let mut low = g_raw.act(Act::Silu).mul(&u_raw).matmul(&lc.down);
+                if let Some(slot_scale) = &lc.slot_scale {
+                    let sc = slot_scale
+                        .stored()
+                        .reshape(vec![1u64.into(), LC_SLOTS.into()])
+                        .slice(1, s, 1u64)
+                        .expand(0, Picks)
+                        .expand(1, LC_RANK);
+                    low = low.mul(&sc);
+                }
+                let delta = low.matmul(&lc.out_proj);
+                let base_s = base_logits
+                    .slice(1, s, 1u64)
+                    .reshape(vec![Picks.into(), Vocab.into()]);
+                let tok = base_s.add(&delta).top_k(1u64).reshape(vec![Picks.into()]);
+                if let Some(cf) = &w.confidence {
+                    confs.push(eval_confidence(cf, &h_s, Some(&low)));
+                }
+                if s + 1 < c.draft_k {
+                    prev_emb = m.embed(&tok, &w.embed);
+                }
+                drafted.push(tok);
+            }
+        }
+        CorrectionWeights::None => {
+            let step_h = if offset == 0 && c.draft_k == block_w {
+                h_draft
+            } else {
+                h_draft_3d
+                    .slice(1, offset, c.draft_k)
+                    .reshape(vec![Picks * c.draft_k, Hidden.into()])
+            };
+            let base_logits =
+                step_h
+                    .matmul(&w.head)
+                    .reshape(vec![Picks.into(), c.draft_k.into(), Vocab.into()]);
+            for s in 0..c.draft_k {
+                if let Some(cf) = &w.confidence {
+                    let h_s = h_draft_3d.slice(1, offset + s, 1u64).reshape(ph());
+                    confs.push(eval_confidence(cf, &h_s, None));
+                }
+                let tok = base_logits
+                    .slice(1, s, 1u64)
+                    .reshape(vec![Picks.into(), Vocab.into()])
+                    .top_k(1u64)
+                    .reshape(vec![Picks.into()]);
+                drafted.push(tok);
+            }
+        }
+    }
+
+    let conf_all = concat_cols(confs);
+    let mut out: Vec<(Role, &Tensor)> = drafted.iter().map(|t| (Role::Tokens, t)).collect();
+    if let Some(ref c_t) = conf_all {
+        out.push((Role::Taps, c_t));
+    }
+    m.finish_many(&out)
 }
