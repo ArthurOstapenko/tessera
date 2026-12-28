@@ -1065,6 +1065,35 @@
     },
     {
       "kind": "render",
+      "name": "multimodal_sentinel_taken_count",
+      "template_ref": "glm_sentinel_minimal",
+      "messages": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "image_url"
+            },
+            {
+              "type": "text",
+              "text": "keep [[tessera_img_slot_0000000000000000_0]] and [[tessera_img_slot_0000000000000001_0]] as typed"
+            }
+          ]
+        }
+      ],
+      "multimodal": {
+        "mark": "<|image|>",
+        "wrap": "<|begin_of_image|><|image|><|end_of_image|>"
+      },
+      "want": {
+        "text": "<|user|><|begin_of_image|><|image|><|end_of_image|>keep [[tessera_img_slot_0000000000000000_0]] and [[tessera_img_slot_0000000000000001_0]] as typed<|assistant|>",
+        "order": [
+          0
+        ]
+      }
+    },
+    {
+      "kind": "render",
       "name": "multimodal_sentinel_two_images",
       "template_ref": "glm_sentinel_minimal",
       "messages": [
