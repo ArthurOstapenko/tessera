@@ -59,6 +59,7 @@ fn claim_sizes() {
     let path = dir.join("test.safetensors");
     let mut st = crate::testing::St::default();
     st.zeros("p", "BF16", shape).zeros("f", "F32", shape);
+    st.raw("e.1", "BF16", &[2, 4], &[7; 16]);
     st.write(&path);
     let file = File::from_memory(std::fs::read(&path).unwrap()).unwrap();
     let (slices, share) = (file.slices(), Some(WeightShare::axis(0, 1, 2)));
@@ -71,6 +72,12 @@ fn claim_sizes() {
             assert_eq!(claim_host_bytes(&g, &map, &c, 0, cut), w.host_bytes());
         }
     }
+    // Grid shares cut each expert on its inner axis.
+    let mut s = WeightShare::axis(2, 2, 2);
+    s.outer = Some((1, 1));
+    let (e, k) = (["e.0".into(), "e.1".into()], map["e.1"].stored);
+    let w = crate::parts::stacked_raw(&file, &map, k, BF16_FORM, &e, Some(vec![2, 2, 4]), Some(s));
+    assert!(matches!(w.unwrap(), Weight::Packed(_, b) if b == [7; 8]));
     let span = File::open(&path).unwrap().filed("p").unwrap();
     let load = |i| match i {
         0 => Ok(Loaded(Weight::Filed(BF16_FORM, span.clone()))),
