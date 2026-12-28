@@ -5,7 +5,7 @@ use crate::batch_dual::round::{PromptLpHost, run_prompt_lp};
 use crate::batch_dual::{PackedSlice, pack_prefill, run_prefill_taps, taps_slice};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Error, Request, Row, TapsBuf, prompt_tail_split};
+use tessera_engine_hooks::{Error, Request, Row, TapsBuf, exact_tail_split, prompt_tail_split};
 use tessera_lower::Wants;
 use tessera_speculate_core::follow::agree_sums_u32s;
 use tessera_speculate_core::spec_len::ProbeHold;
@@ -88,7 +88,7 @@ impl BatchMtp<'_> {
     /// One packed launch, its drafter writes and its checkpoints.
     fn pack_round(&mut self, ended: &mut Vec<u32>) -> Result<(), Error> {
         let (exact, width) = (self.exact(), self.draft.drafter.hidden());
-        let tail_split = usize::from(exact) * EXACT_TAIL_SPLIT;
+        let tail_split = usize::from(exact) * exact_tail_split(self.core.target);
         let split =
             |s: &PrefillSeq| prompt_tail_split(s.request.tokens.len(), s.start_pos, tail_split);
         let budget = self.core.prefill_cap(!self.active.is_empty());
@@ -238,7 +238,7 @@ struct MtpHost;
 
 impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
     fn tail_split(r: &BatchMtp<'a>) -> usize {
-        usize::from(r.exact()) * EXACT_TAIL_SPLIT
+        usize::from(r.exact()) * exact_tail_split(r.core.target)
     }
     fn need_taps(_req: &Request) -> bool {
         true

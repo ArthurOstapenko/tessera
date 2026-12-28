@@ -533,10 +533,21 @@ impl SnapTrack {
 
     /// Picks a checkpoint ID, forcing a host landmark when `forced`.
     pub fn pick_or_force(&mut self, end: usize, prompt_len: usize, forced: bool) -> u32 {
+        self.pick_or_force_with(end, prompt_len, crate::EXACT_TAIL_SPLIT, forced)
+    }
+
+    /// Picks a checkpoint ID with `split` or forced landmark.
+    pub fn pick_or_force_with(
+        &mut self,
+        end: usize,
+        prompt_len: usize,
+        split: usize,
+        forced: bool,
+    ) -> u32 {
         if forced {
             self.next_landmark_at(Some(end))
         } else {
-            self.pick_id(end, prompt_len)
+            self.pick_id_with(end, prompt_len, split)
         }
     }
 }

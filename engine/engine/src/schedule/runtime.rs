@@ -7,7 +7,7 @@ use crate::sample::Target as SampleTarget;
 use crate::{Engine, Error, Event, Reason, Row, TokenLogprob};
 use tessera_engine_hooks::sample::{PromptLpPlan, prompt_lp_chunk};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, pad_cut, state_ops_fit,
+    EXACT_SPLIT_MIN_PROMPT, Hooks, StateOp, exact_tail_split, pad_cut, state_ops_fit,
     yoco_tail_split,
 };
 use tessera_lower::module::Target;
@@ -323,7 +323,7 @@ impl Batch<'_> {
         } else {
             0
         };
-        let exact = usize::from(self.exact_reuse()) * EXACT_TAIL_SPLIT;
+        let exact = usize::from(self.exact_reuse()) * exact_tail_split(self.engine);
         if exact == 0 && yoco == 0 {
             return None;
         }
@@ -483,11 +483,10 @@ impl Batch<'_> {
         }
         let forced = tessera_engine_hooks::take_cut(&mut self.coalesce_cuts[slot as usize], fed)
             && !self.waiting.is_empty();
+        let (split, snaps) = (exact_tail_split(self.engine), &mut self.active[idx].snaps);
         let id = match band {
             Some(f) if fed == f => BAND_SNAP,
-            _ => self.active[idx]
-                .snaps
-                .pick_or_force(fed, prompt_len, forced),
+            _ => snaps.pick_or_force_with(fed, prompt_len, split, forced),
         };
         let saved = if forced {
             self.engine.copy_state(slot, id, true).unwrap_or(false)

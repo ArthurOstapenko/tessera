@@ -169,6 +169,14 @@ impl Kept {
     }
 }
 
+/// Configured near-end split offset for stateful prefix checkpoints.
+pub fn exact_tail_split(target: &dyn Hooks) -> usize {
+    target
+        .knob("kv", "exact_tail_split")
+        .unwrap_or(crate::EXACT_TAIL_SPLIT)
+        .max(1)
+}
+
 /// Host snapshots of room a save of `id` needs.
 pub fn snap_need(id: u32, slots: usize) -> usize {
     match id {
@@ -265,7 +273,8 @@ impl SlotSnaps {
         if !on || end == 0 {
             return Ok(());
         }
-        let id = track.pick_or_force(end, n, forced);
+        let tail_split = exact_tail_split(target);
+        let id = track.pick_or_force_with(end, n, tail_split, forced);
         let saved = if forced {
             target.copy_state_local(slot, id, true).unwrap_or(false)
         } else {

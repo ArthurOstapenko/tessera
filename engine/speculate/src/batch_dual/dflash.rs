@@ -16,8 +16,8 @@ use crate::suffix::{DEFAULT_WIDE_CONF, SuffixState};
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut,
-    VerifyRows,
+    Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut, VerifyRows,
+    exact_tail_split,
 };
 use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
@@ -595,10 +595,10 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         Ok((core, cfg, draft))
     }
     fn tail_split(r: &Round<'a, Self>) -> usize {
-        if r.core.target.state_period() > 0 {
+        if r.core.target.state_period() > 0 || !r.exact_reuse() {
             return 0;
         }
-        usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
+        exact_tail_split(r.core.target)
     }
     fn yoco_tail(r: &Round<'a, Self>, s: &Prefill<DFlashPre>) -> usize {
         r.yoco_tail_for(s)

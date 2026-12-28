@@ -67,7 +67,8 @@ pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScal
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 pub use slot_snaps::{
     SlotSnaps, StateOp, check_launch_head, decode_head, decode_launch, decode_state_frame,
-    encode_head, encode_launch, encode_state_frame, release_snaps, snap_need, state_ops_fit,
+    encode_head, encode_launch, encode_state_frame, exact_tail_split, release_snaps, snap_need,
+    state_ops_fit,
 };
 pub use taps::{
     Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_cols_at,

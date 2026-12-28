@@ -2,7 +2,7 @@
 
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut,
+    Error, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut, exact_tail_split,
 };
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
@@ -346,7 +346,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     }
 
     fn tail_split(r: &BatchDfly<'a>) -> usize {
-        usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
+        usize::from(r.exact_reuse()) * exact_tail_split(r.core.target)
     }
 
     fn grow(r: &mut BatchDfly<'a>, rows: &[Row]) -> Res<()> {

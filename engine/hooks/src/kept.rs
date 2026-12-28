@@ -45,6 +45,12 @@ pub const EXACT_TAIL_SPLIT: usize = 64;
 /// Minimum prompt length that triggers a near-end split checkpoint.
 pub const EXACT_SPLIT_MIN_PROMPT: usize = 512;
 
+tessera_lower::knob_table! {
+    kernel "kv" as KvTailKnobs;
+    // Tokens left before prompt end for stateful prefix checkpoints.
+    exact_tail_split = EXACT_TAIL_SPLIT, knob 1..=usize::MAX as u64;
+}
+
 /// Long prompt ends take this host ID or the next.
 pub(crate) const PROMPT_END: u32 = 4;
 /// Bucket landmarks take host IDs from here up.
@@ -117,31 +123,26 @@ impl SnapTrack {
 
     /// Snapshot ID for a near-end split boundary.
     pub fn tail_id(&mut self) -> u32 {
-        if self.pinned != Some(2) {
-            2
-        } else {
-            self.chunk_id()
+        match self.pinned {
+            Some(2) => self.chunk_id(),
+            _ => 2,
         }
     }
 
     /// Snapshot ID for the prompt-end boundary.
     pub fn prompt_id(&mut self) -> u32 {
-        if self.pinned != Some(3) {
-            3
-        } else {
-            self.chunk_id()
+        match self.pinned {
+            Some(3) => self.chunk_id(),
+            _ => 3,
         }
     }
 
     pub(crate) fn landmark_bucket(pos: usize) -> usize {
-        if pos < 4096 {
-            0
-        } else if pos < 16384 {
-            pos / 4096
-        } else if pos < 65536 {
-            2 + pos / 8192
-        } else {
-            6 + pos / 16384
+        match pos {
+            0..4096 => 0,
+            4096..16384 => pos / 4096,
+            16384..65536 => 2 + pos / 8192,
+            _ => 6 + pos / 16384,
         }
     }
 
@@ -181,31 +182,28 @@ impl SnapTrack {
 
     /// Picks a snapshot ID for `end` within `prompt_len`.
     pub fn pick_id(&mut self, end: usize, prompt_len: usize) -> u32 {
-        let is_tail = if prompt_len >= EXACT_SPLIT_MIN_PROMPT {
-            prompt_len.saturating_sub(end) == EXACT_TAIL_SPLIT
-        } else {
-            prompt_len.saturating_sub(end) == 1
-        };
-        if end >= prompt_len {
-            if prompt_len >= 4096 {
+        self.pick_id_with(end, prompt_len, EXACT_TAIL_SPLIT)
+    }
+
+    /// Picks a snapshot ID using `split` for long prompts.
+    pub(crate) fn pick_id_with(&mut self, end: usize, n: usize, split: usize) -> u32 {
+        if end >= n {
+            return if n >= 4096 {
                 self.prompt_landmark()
             } else {
                 self.prompt_id()
-            }
-        } else if is_tail {
-            self.tail_id()
+            };
+        }
+        let off = [1, split][usize::from(n >= EXACT_SPLIT_MIN_PROMPT)];
+        if off > 0 && n.saturating_sub(end) == off {
+            return self.tail_id();
+        }
+        let b = Self::landmark_bucket(end);
+        let has = |&(p, id): &(usize, u32)| id >= FIRST_BUCKET && Self::landmark_bucket(p) == b;
+        if b > 0 && !self.snaps.iter().any(has) {
+            self.next_landmark_at(Some(end))
         } else {
-            let bucket = Self::landmark_bucket(end);
-            if bucket > 0
-                && !self
-                    .snaps
-                    .iter()
-                    .any(|&(p, id)| id >= FIRST_BUCKET && Self::landmark_bucket(p) == bucket)
-            {
-                self.next_landmark_at(Some(end))
-            } else {
-                self.chunk_id()
-            }
+            self.chunk_id()
         }
     }
 

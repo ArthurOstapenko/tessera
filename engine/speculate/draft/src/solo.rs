@@ -395,7 +395,9 @@ fn run_solo_inner<D: SoloDraft>(
             None => raw_step.min(n).max(1),
         };
         let need_taps = request.max_tokens.saturating_sub(st.sim_emitted) > 1;
-        let (mut pos, split) = drafter.kept().map_or((0, 0), |k| (k.skip, k.split(n)));
+        let (mut pos, split) = drafter
+            .kept()
+            .map_or((0, 0), |k| (k.skip, k.split(target, n)));
         if pos == 0 {
             target.reset_bounded(0);
         }
@@ -490,7 +492,7 @@ fn run_solo_inner<D: SoloDraft>(
             } else {
                 eff_tail
             };
-            let exact = drafter.kept().map_or(0, |k| k.exact_split());
+            let exact = drafter.kept().map_or(0, |k| k.exact_split(target));
             loop {
                 let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
                 let take = prefill_len(n, pos, step, greedy).min(bcap);

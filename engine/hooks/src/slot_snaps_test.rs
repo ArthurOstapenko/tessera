@@ -243,3 +243,13 @@ fn yoco_exact_floor() {
         assert_eq!(k.admit_exact_snap(&br, br.len() - 1).unwrap().skip, 0);
     }
 }
+
+#[test]
+fn custom_tail_split() {
+    let mut tr = crate::SnapTrack::default();
+    assert_eq!(tr.pick_or_force_with(1023, 1024, 1, false), 2);
+    assert!(tr.pick_or_force_with(960, 1024, 1, false) < 2);
+    assert_eq!(tr.pick_or_force_with(960, 1024, 64, false), 2);
+    assert!(tr.pick_or_force_with(1023, 1024, 64, false) < 2);
+    assert!(tr.pick_or_force_with(1023, 1024, 1, true) >= 6);
+}

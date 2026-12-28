@@ -10,8 +10,8 @@ use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Marks, Reason, Request, Row, Sink,
-    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len, pad_cut, prompt_tail_split,
+    Error, Event, ExactAdopt, Hooks, Kept, Marks, Reason, Request, Row, Sink, SlotSnaps, TapsBuf,
+    TapsIn, TokenLogprob, coalesce_len, exact_tail_split, mark_len, pad_cut, prompt_tail_split,
     split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
@@ -622,7 +622,7 @@ impl BatchMtp<'_> {
         let split = prompt_tail_split(
             n,
             seq.start_pos,
-            usize::from(self.exact()) * EXACT_TAIL_SPLIT,
+            usize::from(self.exact()) * exact_tail_split(self.core.target),
         );
         let fast = Mtp::fast(&seq);
         let chunk = self.core.prefill_cap(!self.active.is_empty());
