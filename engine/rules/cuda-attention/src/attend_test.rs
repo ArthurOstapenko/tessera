@@ -866,20 +866,20 @@ fn mla_wht128_fused() {
     ] {
         chk(w, 32, r, sp, fq, m, "fast_mla_attend");
     }
-    for (w, want) in [
-        (MLA_WIDTH, "tessera_mla_attend_64_int4_v512"),
-        (MLA_LATENT, "tessera_mla_attend_64_nope_int4_v512"),
+    for (w, fq, sfx, smem) in [
+        (MLA_WIDTH, true, "int4_v512", MLA64_I4_SMEM),
+        (MLA_LATENT, true, "nope_int4_v512", MLA64_I4_SMEM),
+        (MLA_WIDTH, false, "512_int4", MLA64_SMEM),
+        (MLA_LATENT, false, "nope_int4", MLA64_SMEM),
     ] {
+        let want = format!("tessera_mla_attend_64_{sfx}");
         for sp in [1usize, 2] {
-            let d = chk(w, 64, 16, sp, true, m64, "fast_mla_attend_64");
+            let k = &chk(w, 64, 16, sp, fq, m64, "fast_mla_attend_64")[0].kernel;
+            let n = k.needs();
             assert_eq!(
-                (
-                    d[0].kernel.source().entry(),
-                    d[0].kernel.needs().dynamic_shared
-                ),
-                (want, MLA64_I4_SMEM)
+                (k.source().entry(), n.dynamic_shared, n.mxfp8_tile),
+                (&*want, smem, fq)
             );
-            assert!(d[0].kernel.needs().mxfp8_tile);
         }
     }
 }

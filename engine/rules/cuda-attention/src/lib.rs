@@ -556,14 +556,7 @@ macro_rules! require {
 }
 
 fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Draft>, String>> {
-    let allow_rot = matches!(kind, AttendKind::Mla | AttendKind::MlaNoPe)
-        || (kind.is_wide()
-            && !fb
-            && tree
-                .node(at)
-                .shape
-                .first()
-                .is_some_and(|&r| tune::AttendTune::at(tree, kind, r).fp8_q()));
+    let allow_rot = kind.is_mla();
     let (attend_t, out_width, rot_out) =
         split_q::out_width(tree, at, kind.is_mla(), allow_rot, kind.width());
     let node = tree.node(attend_t);
@@ -628,7 +621,10 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         kind.kv_entry(kv, out_width, fp8_q && !fb)
     };
     require!(entry.is_some(), "unsupported kv form {kv} for {kind:?}");
-    if kind.is_wide() && (rot_q || rot_out) && !is_i4_64_mx8(entry?) {
+    if kind.is_wide()
+        && (rot_q || rot_out)
+        && !(matches!(kv, "int4" | "int4_512") && out_width == MLA_LATENT)
+    {
         return None;
     }
     let want = kind.width();
@@ -685,7 +681,8 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         let multi_row = kind.is_wide()
             && !a.picked
             && (i4_mr
-                || (matches!(heads, 16 | 32)
+                || (!(rot_q || rot_out)
+                    && matches!(heads, 16 | 32)
                     && rows >= tune.multirow_min_rows()
                     && seen_k >= tune.multirow_min_keys(kv, fp8_q, heads)));
         let fits = if multi_row {

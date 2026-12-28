@@ -9,10 +9,10 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs}
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{
-    BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, NVFP4_FORM, NVFP4_G16_FORM,
+    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_FORM, NVFP4_G16_FORM,
 };
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
-use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry, step_text};
 use tessera_rule_cases::testing::{close, run_step, test_platform};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -479,6 +479,70 @@ fn norm_rope_cuda_parity() {
     }
 }
 
+#[derive(tessera_trace::Weights)]
+struct LatNormW {
+    #[shape(DimName::Hidden)]
+    w: tessera_trace::Norm,
+}
+
+fn mla_step_graph(
+    [ctx, max_rows, heads, w]: [u64; 4],
+    mask: Mask,
+    scale: f32,
+    sinks: bool,
+) -> Graph {
+    use tessera_graph::{Pairs, PathSeg};
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 2),
+        Dim::bounded(Context, ctx),
+        Dim::bounded(Rows, max_rows),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(KvHeads, 1),
+        Dim::fixed(HeadDim, w),
+        Dim::fixed(DimName::Hidden, 512),
+    ]);
+    let kv_k = m.kept(TensorType::new(
+        [Seqs, Context, KvHeads, HeadDim],
+        DType::F32,
+    ));
+    let [qi, kv, sl, pos] = m.entry(
+        EntryKind::Step,
+        [
+            tok_port([Rows, Heads, HeadDim]),
+            tok_port([Rows, KvHeads, HeadDim]),
+            id_port(Role::Slots),
+            id_port(Role::Positions),
+        ],
+    );
+    let sp = [&sl, &pos];
+    let k = if !sinks {
+        kv
+    } else {
+        let nw: LatNormW = tessera_trace::declare(&m);
+        if w > 512 {
+            let lat = kv.slice(2, 0u64, 512u64).rms_norm(&nw.w, 1e-6);
+            let rp = kv
+                .slice(2, 512u64, w - 512)
+                .rope(&pos, 1e4, Pairs::Adjacent);
+            lat.concat(&rp)
+        } else {
+            kv.rms_norm(&nw.w, 1e-6)
+        }
+    };
+    let ka = k.append(&kv_k, sp);
+    let mut o = if sinks {
+        let sn = [PathSeg::Field("sinks".into())];
+        let s = m.weight(&sn, TensorType::new([Heads], DType::F32));
+        m.attend_rows_sinks(mask, scale, [&qi, &ka, &ka], sp, None, &s)
+    } else {
+        m.attend_rows(mask, scale, [&qi, &ka, &ka], sp, None)
+    };
+    if w > 512 {
+        o = o.slice(2, 0u64, 512u64);
+    }
+    m.finish([(Role::Logits, &o)])
+}
+
 #[test]
 fn mla64_nope_multirow_parity() {
     let Some((settings, platform)) = cuda_live() else {
@@ -487,36 +551,12 @@ fn mla64_nope_multirow_parity() {
     let (rows, ctx) = (8usize, 128u64);
     let mut rng = Noise(20261222);
     for heads in [16u64, 32] {
-        let m = Model::new(vec![
-            Dim::fixed(Seqs, 2),
-            Dim::bounded(Context, ctx),
-            Dim::bounded(Rows, 16),
-            Dim::fixed(Heads, heads),
-            Dim::fixed(KvHeads, 1),
-            Dim::fixed(HeadDim, 512),
-        ]);
-        let kv_k = m.kept(TensorType::new(
-            [Seqs, Context, KvHeads, HeadDim],
-            DType::F32,
-        ));
-        let [q, kv, sl, pos] = m.entry(
-            EntryKind::Step,
-            [
-                tok_port([Rows, Heads, HeadDim]),
-                tok_port([Rows, KvHeads, HeadDim]),
-                id_port(Role::Slots),
-                id_port(Role::Positions),
-            ],
-        );
-        let ka = kv.append(&kv_k, [&sl, &pos]);
-        let out = m.attend_rows(
+        let g = mla_step_graph(
+            [ctx, 16, heads, 512],
             Mask::Causal,
             (512.0f32).sqrt().recip(),
-            [&q, &ka, &ka],
-            [&sl, &pos],
-            None,
+            false,
         );
-        let g = m.finish([(Role::Logits, &out)]);
         for (kv_form, want_entry) in [
             (BF16_FORM, "tessera_mla_attend_64_nope_bf16"),
             (FP8_FORM, "tessera_mla_attend_64_nope_fp8"),
@@ -556,6 +596,103 @@ fn mla64_nope_multirow_parity() {
                     check_run(runner.as_mut(), &inputs, &want, &label);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn mla64_wht128_bf16q_parity() {
+    let Some((settings, platform)) = cuda_live() else {
+        return;
+    };
+    let mut rng = Noise(20261227);
+    let mut sv: Vec<f32> = (0..64).map(|i| -2.0 + 0.1 * i as f32).collect();
+    sv[0] = f32::NEG_INFINITY;
+    let ws = [
+        Tensor::f32(vec![512], vec![1.0; 512]),
+        Tensor::f32(vec![64], sv),
+    ];
+    for (w, rows, sp, io) in [
+        (576u64, 1usize, 1usize, BF16_FORM),
+        (576, 33, 1, BF16_FORM),
+        (576, 33, 2, BF16_FORM),
+        (576, 8, 1, F32_FORM),
+        (512, 33, 1, BF16_FORM),
+        (512, 33, 2, BF16_FORM),
+    ] {
+        let (s64, sref) = if w == 576 {
+            ("64_512", "32_512")
+        } else {
+            ("64_nope", "nope")
+        };
+        let bf = io.name() == "bf16";
+        let g = mla_step_graph([192, 64, 64, w], Mask::Back(64), 0.125, true);
+        let lg = tessera_rule_cases::testing::cuda::opt_bf16_x(g.clone(), bf);
+        let plan = |rule: &str, sfx: &str| {
+            let pins = Pins::default().activations(io).outputs(io).kept(INT4_FORM);
+            let mut d = Device::guess(&settings)
+                .on(platform.clone())
+                .with_compute(Compute::Bf16)
+                .favoring(rule)
+                .pinned(pins);
+            d.kept = tessera_lower::kept::RING;
+            d.knobs.parse(&format!("{rule}:fp8_q=0")).unwrap();
+            d.knobs.parse(&format!("{rule}:splits={sp}")).unwrap();
+            let p = lower(&lg, 0, &[(Context, 192), (Rows, rows as u64)], &d).unwrap();
+            let st = find_step(&p, rule);
+            let txt = step_text(st);
+            let rt = if sp == 1 {
+                txt
+            } else {
+                step_text(find_step(&p, "fast_mla_reduce"))
+            };
+            let has = |t: &str, k| t.contains(&format!("#define {k} 1"));
+            assert_eq!(step_entry(st), format!("tessera_mla_attend_{sfx}_int4"));
+            assert!(
+                has(txt, "MLA_ROT_Q")
+                    && has(txt, "MLA_ROT_OUT") == (sp == 1)
+                    && has(rt, "MLA_ROT_OUT")
+            );
+            assert!(!bf || (has(txt, "X_BF16") && has(rt, "Y_BF16")));
+            let mut r = open(p, &settings).unwrap();
+            for (i, t) in ws.iter().enumerate() {
+                r.load(i as u32, t.view()).unwrap();
+            }
+            r
+        };
+        let mut r64 = plan("fast_mla_attend_64", s64);
+        let mut rref = plan("fast_mla_attend", sref);
+        let mut store = Store::default();
+        for st in 0..4u32 {
+            let mut ins = vec![
+                draw_quant(vec![rows, 64, w as usize], 0.4, io, &mut rng),
+                draw_quant(vec![rows, 1, w as usize], 0.4, io, &mut rng),
+                Tensor::u32(vec![rows], vec![0u32; rows]),
+                Tensor::u32(
+                    vec![rows],
+                    (0..rows as u32).map(|r| st * rows as u32 + r).collect(),
+                ),
+            ];
+            let cpu = run_kept(&g, &ws, &mut store, 0, &ins).unwrap();
+            if bf {
+                let q = BF16_FORM.pack(ins[0].floats().unwrap());
+                ins[0] = Tensor::from_bytes(vec![rows, 64, w as usize], DType::Bf16, &q);
+            }
+            let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+            let (g64, gref) = (r64.run(&vs).unwrap(), rref.run(&vs).unwrap());
+            let (a, b, c) = (
+                g64[0].floats().unwrap(),
+                gref[0].floats().unwrap(),
+                cpu[0].floats().unwrap(),
+            );
+            let (cr, dr, cc) = (cosine_f32(a, b), max_abs_diff(a, b), cosine_f32(a, c));
+            assert!(
+                a.iter().all(|v| v.is_finite())
+                    && cr > 0.99998
+                    && dr <= if w == 576 { 1e-6 } else { 5e-3 }
+                    && cc > 0.990,
+                "w={w} r={rows} sp={sp} st={st}: cr={cr:.6} dr={dr:.6} cc={cc:.6}"
+            );
         }
     }
 }

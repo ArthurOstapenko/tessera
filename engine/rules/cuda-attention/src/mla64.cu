@@ -156,7 +156,11 @@ static __device__ __forceinline__ void mla64_qk_half(
 #else
     u32 base = sm_base + KV_OFF + krow * 1152u;
 #endif
+#if defined(MLA_ROT_Q)
+    u32 q0 = (wl << 4u) + kcol8, r7 = krow & 7u;
+#else
     u32 q0 = wl * (K_STEPS << 1u) + kcol8, r7 = krow & 7u;
+#endif
     float s0[4] = {0.f, 0.f, 0.f, 0.f}, s1[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (u32 k = 0u; k < 4u; k++) {
@@ -184,7 +188,11 @@ static __device__ __forceinline__ void mla64_qk_half(
 #endif
         if constexpr (K_STEPS == 9u) {
             if (k == 0u) {
+#if defined(MLA_ROT_Q)
+                attn_ldm_x4_s<0u>(bk, base + 1024u + ((((threadIdx.x >> 4u) ^ threadIdx.x) & 7u) << 4u));
+#else
                 attn_ldm_x4_s<256u>(bk, addr);
+#endif
                 u32 c0[2] = {bk[0], bk[2]}, c1[2] = {bk[1], bk[3]};
 #if defined(MLA64_MULTI_ROW)
                 u32 q8r[4];
@@ -251,9 +259,9 @@ static __device__ __forceinline__ mla64_probs mla64_softmax_core(
         pv2 = ((vmask >> (c0 + 16u)) & 1u) ? attn_exp2(v2 - nm) : 0.0f;
         pv3 = ((vmask >> (c0 + 17u)) & 1u) ? attn_exp2(v3 - nm) : 0.0f;
     }
-    float ps = (pv0 + pv1) + (pv2 + pv3);
+    float ps = (pv0 + pv2) + (pv1 + pv3);
 #pragma unroll
-    for (u32 off = 4u; off > 0u; off >>= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, off, 8);
+    for (u32 off = 1u; off <= 4u; off <<= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, off, 8);
     if (sc_pair == 0u) { sm.m[sh] = nm; sm.l[sh] = ol * cv + ps; sm.corr[sh] = cv; }
     return {make_float4(pv0, pv1, pv2, pv3), tmax, nm};
 }
@@ -456,6 +464,10 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
     if (a.splits > 1u) prim::block_sync();
     u32 my_row = sm.tile_ids[28] + (hg / HG_PER_ROW);
     if (my_row < a.rows) {
+#if defined(MLA_ROT_OUT)
+        static_assert(OUT_W == 512u, "MLA_ROT_OUT requires OUT_W == 512");
+        if (a.splits == 1u) { mla64_wht_store_o(a, o, sm.l + (hg << 4u), my_row, (hg % HG_PER_ROW) << 4u, wl, g, t); return; }
+#endif
         attn_store_partials<NT, OUT_W, OUT_STRIDE>(
             a.part, o, sm.m + (hg << 4u), sm.l + (hg << 4u), my_row, a.heads, (hg % HG_PER_ROW) << 4u,
             16u, blockIdx.x, a.splits, wl * (NT * 8u), g, t, tid & 127u);
@@ -557,26 +569,33 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
     if (a.splits > 1u && tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2;
     if (a.splits > 1u) prim::block_sync();
     u32 h0 = (blockIdx.y % (a.heads >> 6u)) << 6u;
+#if defined(MLA_ROT_OUT)
+    static_assert(OUT_W == 512u, "MLA_ROT_OUT requires OUT_W == 512");
+    if (a.splits == 1u) { mla64_wht_store_o(a, o, sm.l + (hg << 4u), win.row, h0 + (hg << 4u), wl, g, t); return; }
+#endif
     attn_store_partials<NT, OUT_W, OUT_STRIDE>(
         a.part, o, sm.m + (hg << 4u), sm.l + (hg << 4u), win.row, a.heads, h0 + (hg << 4u),
         16u, blockIdx.x, a.splits, wl * (NT * 8u), g, t, tid & 127u);
 #endif
 }
 
-#define MLA64_DEF(NAME, NAME512, T, FMT) \
+#define MLA64_ENTRY(NAME, T, FMT, ...) \
     extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME(MLA_PARAMS(T)) { \
-        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 576u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); } \
-    extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME512(MLA_PARAMS(T)) { \
-        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); }
+        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, __VA_ARGS__>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); }
+#if defined(MLA_ROT_OUT)
+#define MLA64_DEF576(NAME, T, FMT)
+#else
+#define MLA64_DEF576(NAME, T, FMT) MLA64_ENTRY(NAME, T, FMT, 576u)
+#endif
+#define MLA64_DEF(NAME, NAME512, T, FMT) \
+    MLA64_DEF576(NAME, T, FMT) MLA64_ENTRY(NAME512, T, FMT, 512u)
 
 MLA64_DEF(tessera_mla_attend_64_fp8, tessera_mla_attend_64_512_fp8, u8, 0u)
 MLA64_DEF(tessera_mla_attend_64_bf16, tessera_mla_attend_64_512_bf16, u16, 1u)
 MLA64_DEF(tessera_mla_attend_64_f32, tessera_mla_attend_64_512_f32, float, 2u)
 MLA64_DEF(tessera_mla_attend_64_int4, tessera_mla_attend_64_512_int4, u8, 3u)
 
-#define MLA64_NOPE_DEF(NAME, T, FMT) \
-    extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME(MLA_PARAMS(T)) { \
-        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; mla64_attend_body<FMT, 512u, 512u>(MLA_PACK_ARGS, *reinterpret_cast<mla64_smem*>(raw_smem)); }
+#define MLA64_NOPE_DEF(NAME, T, FMT) MLA64_ENTRY(NAME, T, FMT, 512u, 512u)
 
 MLA64_NOPE_DEF(tessera_mla_attend_64_nope_fp8, u8, 0u)
 MLA64_NOPE_DEF(tessera_mla_attend_64_nope_bf16, u16, 1u)

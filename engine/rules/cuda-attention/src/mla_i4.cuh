@@ -57,6 +57,34 @@ static __device__ __forceinline__ void mla_prefetch_row(
     }
 }
 
+#if defined(MLA_ROT_OUT)
+static __device__ __forceinline__ void mla64_wht_store_o(
+    const mla_args& a, const float o[16][4], const float* l_ptr,
+    u32 row, u32 h0, u32 wl, u32 g, u32 t) {
+#pragma unroll
+    for (u32 hi = 0u; hi < 2u; hi++) {
+        u32 head = g + (hi << 3u);
+        float sc = (h0 + head < a.heads && l_ptr[head] > 0.0f) ? (1.0f / l_ptr[head]) : 0.0f;
+        float lo[8][2], hi_v[8][2];
+#pragma unroll
+        for (u32 nt = 0u; nt < 8u; nt++) {
+            lo[nt][0] = o[nt][hi * 2u]; lo[nt][1] = o[nt][hi * 2u + 1u];
+            hi_v[nt][0] = o[nt + 8u][hi * 2u]; hi_v[nt][1] = o[nt + 8u][hi * 2u + 1u];
+        }
+        mma::wht64_o2(lo, t, sc);
+        mma::wht64_o2(hi_v, t, sc);
+        if (h0 + head < a.heads) {
+            mma::y_t* pg = a.part + u64(row * a.heads + h0 + head) * 512ull + (wl << 7u);
+#pragma unroll
+            for (u32 nt = 0u; nt < 8u; nt++) {
+                mma::store_y2(pg + nt * 8u + (t << 1u), lo[nt][0] + hi_v[nt][0], lo[nt][1] + hi_v[nt][1]);
+                mma::store_y2(pg + (nt + 8u) * 8u + (t << 1u), lo[nt][0] - hi_v[nt][0], lo[nt][1] - hi_v[nt][1]);
+            }
+        }
+    }
+}
+#endif
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 static __device__ __forceinline__ u16 h2_e4m3x2(u32 h2) {
     u16 r;
