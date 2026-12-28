@@ -29,6 +29,8 @@ pub(crate) fn tools() -> Vec<Value> {
         props["url"] =
             json!({"type": "string", "description": "Base URL of a serve --tune server"});
         props["handle"] = json!({"type": "string", "description": "A handle that serve returned"});
+        props["api_key"] =
+            json!({"type": "string", "description": "API key of a server started with --api-key"});
         json!({"name": name, "description": about,
             "inputSchema": {"type": "object", "properties": props, "required": need}})
     };
@@ -85,7 +87,12 @@ pub(crate) fn owns(name: &str) -> bool {
 
 /// Runs tool `name` against the server at `url`.
 pub(crate) fn call(name: &str, url: &str, args: &Map<String, Value>) -> Result<Value, String> {
-    let backend = RemoteBackend::new(url);
+    let api_key = match args.get("api_key") {
+        Some(Value::String(key)) => Some(key.clone()),
+        None | Some(Value::Null) => None,
+        Some(_) => return Err("`api_key` must be a string".into()),
+    };
+    let backend = RemoteBackend::new(url).with_api_key(api_key);
     let need = |key: &str| args.get(key).cloned().ok_or(format!("`{key}` is required"));
     match name {
         "tune_schema" => backend.schema(),
