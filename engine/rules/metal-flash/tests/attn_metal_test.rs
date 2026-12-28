@@ -7,8 +7,8 @@ use tessera_metal_flash as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal, rows};
 use tessera_rule_cases::testing::{has_step as has, names as kernels, tuned};
 
-use tessera_graph::Dim;
 use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
+use tessera_graph::{Dim, Mask, Op};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, NVFP4_FORM};
 use tessera_lower::kept::{self, Layout};
@@ -112,6 +112,15 @@ fn attn_metal_matches() {
     }
 }
 
+fn swa(mut g: tessera_graph::Graph, back: u64) -> tessera_graph::Graph {
+    for n in &mut g.nodes {
+        if let Op::Attend(a) = &mut n.op {
+            a.mask = Mask::Back(back);
+        }
+    }
+    g
+}
+
 /// Inputs and sizes of one GQA step over `segs`.
 fn gqa_step(
     draws: &mut Noise,
@@ -179,6 +188,27 @@ fn knobs_override_attn_schedule() {
     }
     let p_pf = run_plan(8, 2048, &["attn_metal:prefill_min_rows=8"]);
     assert!(has(&p_pf, "attn_metal_pf"));
+    let g_swa = swa(
+        graphs::gqa_attend_rows(&[Dim::bounded(Rows, 2048)], [32, 2, 128], 8192, 2),
+        2047,
+    );
+    let mut plat_swa = apple("applegpu_g14s", "Apple M2 Max", 38, 400e9);
+    plat_swa.limits.msl_bfloat = true;
+    let dev_swa = Device::guess(&host())
+        .on(plat_swa)
+        .pinned(Pins::default().kept(FP8_FORM));
+    for (r, k) in [
+        (1u64, "attn_metal_dec"),
+        (2, "attn_metal_dec"),
+        (8, "attn_metal_dec"),
+        (16, "attn_metal_dec"),
+        (64, "attn_metal_pf"),
+        (2048, "attn_metal_pf"),
+    ] {
+        let s = [(Seqs, 2), (Rows, r), (Context, 131072), (Segments, 1)];
+        let plan = lower(&g_swa, 0, &s, &dev_swa).unwrap();
+        assert!(has(&plan, k), "r={r}: {:?}", kernels(&plan));
+    }
 }
 
 #[test]

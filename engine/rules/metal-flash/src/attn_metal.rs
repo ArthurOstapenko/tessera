@@ -137,6 +137,9 @@ pub(crate) fn kept_params(
     layout: &'static dyn Layout,
     context: usize,
 ) -> Option<(usize, usize, usize, usize)> {
+    if context == 0 {
+        return None;
+    }
     if let Some(page) = layout.page() {
         if !page.is_power_of_two() {
             return None;
@@ -145,6 +148,8 @@ pub(crate) fn kept_params(
         Some((1, pages, page.trailing_zeros() as usize, page - 1))
     } else if layout.name() == "dense" {
         Some((0, context, 0, 0))
+    } else if layout.name() == "ring" {
+        Some((2, context, 0, 0))
     } else {
         None
     }
@@ -153,9 +158,9 @@ pub(crate) fn kept_params(
 fn pf_smem(width: usize) -> usize {
     let stride = width + 8;
     if width <= 128 {
-        (2 * BK * stride + BQ64 * 36) * 2 + (8 * 64 + BQ64 * 2) * 4
+        (2 * BK * stride + BQ64 * 36) * 2 + (8 * 64 + BQ64 * 3) * 4
     } else {
-        (BQ * stride + BK * stride) * 2 + BQ * 36 * 6 + BQ * 16 + 128 * 4
+        (BQ * stride + BK * stride) * 2 + BQ * 36 * 6 + BQ * 20 + 128 * 4
     }
 }
 
@@ -173,6 +178,7 @@ struct Spec {
     rows: usize,
     keys: Extent,
     context: usize,
+    back: usize,
     heads: usize,
     kv_heads: usize,
     width: usize,
@@ -186,11 +192,17 @@ struct Spec {
     entry: &'static str,
 }
 
+impl Spec {
+    fn seen(&self) -> usize {
+        self.keys.most().min(self.back.saturating_add(1))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.0.prefill { "attn_metal_pf" } else { "attn_metal_dec" },
-    sizes = [self.0.rows, self.0.keys.most(), self.0.heads, self.0.width],
-    work = self.0.rows * self.0.heads * self.0.keys.most() * self.0.width,
+    sizes = [self.0.rows, self.0.seen(), self.0.heads, self.0.width],
+    work = self.0.rows * self.0.heads * self.0.seen() * self.0.width,
     guess = if self.0.prefill && self.0.width <= 128 { GUESS / 2.0 } else { GUESS },
     accepts = attn_accepts,
     emits = f32_only,
@@ -199,8 +211,26 @@ struct Spec {
     source = fixed(self.0.entry),
     launches = attn_launches,
     load = attn_load,
+    load_key = attn_load_key(&self.0),
 )]
 struct MetalAttn(Spec);
+
+fn attn_load_key(s: &Spec) -> u64 {
+    tessera_lower::load_key((
+        s.seqs,
+        s.rows,
+        s.keys.most(),
+        s.back,
+        s.heads,
+        s.kv_heads,
+        s.width,
+        s.splits,
+        s.prefill,
+        s.multi_g6,
+        s.kept.name(),
+        s.kv_form.name(),
+    ))
+}
 
 fn f32_only<K>(_: &K, form: &dyn Stored) -> bool {
     form.name() == "f32"
@@ -234,7 +264,7 @@ fn attn_needs(s: &Spec) -> Needs {
 
 fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
     let s = &k.0;
-    let keys = s.keys.most() as f64;
+    let keys = s.seen() as f64;
     let kv_eb = s.kv_form.element_bytes();
     if s.prefill {
         let blocks = s.rows.div_ceil(pf_bq(s.width));
@@ -318,6 +348,7 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         Arg::count(s.seqs),
         step.read(5),
         s.bias_stride.map_or(Arg::count(0), Arg::size),
+        Arg::count(s.back),
     ]);
     vec![Launch {
         args,
@@ -398,9 +429,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.ragged || a.tree || a.picked || a.sinks || a.rel_bias || a.mask != Mask::Causal {
+    if !a.ragged || a.tree || a.picked || a.sinks || a.rel_bias {
         return None;
     }
+    let back = match a.mask {
+        Mask::Causal => u32::MAX as usize,
+        Mask::Back(n) => n.min(u32::MAX as u64) as usize,
+        _ => return None,
+    };
     if node.form.name() != "f32" {
         return None;
     }
@@ -454,13 +490,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let prefill = rows >= tune.prefill_min_rows();
-    // Dense width-128 f32/bf16 prefill defers on Apple9+.
-    if prefill
+    let native_bf16 = tessera_lower::metal_native_bf16(&tree.chip);
+    // Width-128 f32/bf16 dense prefill and ring defer on Apple9+.
+    if native_bf16
         && bias_stride.is_none()
-        && kept.name() == "dense"
         && width == 128
         && matches!(kv_form.name(), "f32" | "bf16")
-        && tessera_lower::metal_native_bf16(&tree.chip)
+        && ((prefill && kept.name() == "dense") || kept.name() == "ring")
     {
         return None;
     }
@@ -475,19 +511,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let entry = find_entry(table, width, kv_form.name())?;
     let keys = tree.node(k).extents[1];
+    let seen = keys.most().min(back.saturating_add(1));
     let splits = if prefill {
         1
     } else if multi_g6 {
         let q_blocks = (rows * 6).div_ceil(BQ);
-        split_kv(tune, q_blocks, kv_heads, keys.most())
+        split_kv(tune, q_blocks, kv_heads, seen)
     } else {
-        split_kv(tune, rows, kv_heads, keys.most())
+        split_kv(tune, rows, kv_heads, seen)
     };
     let spec = Spec {
         seqs,
         rows,
         keys,
         context,
+        back,
         heads,
         kv_heads,
         width,

@@ -41,6 +41,7 @@ struct Spec {
     splits: usize,
     rel_mode: u32,
     kv_fmt: u32,
+    emu: bool,
 }
 
 /// Power-of-two row group aligned to whole rows.
@@ -152,7 +153,7 @@ fn tile_ops(s: &Spec) -> Ops {
     let flops = 2.0 * 8.0 * per_lane * (2 * score_steps + 8 * value_steps) as f64;
     // Each SIMD group: softmax of four rows, three special ops.
     let rows = 4.0;
-    Ops {
+    let mut ops = Ops {
         float: 22.0 * rows,
         special: 3.0 * rows,
         loads: (2 * staged) as f64,
@@ -160,9 +161,14 @@ fn tile_ops(s: &Spec) -> Ops {
         fresh: 1.0,
         width: per_load as f64 * s.sizes.k_form.element_bytes(),
         shared,
-        bf16_flops: flops,
         ..Ops::default()
+    };
+    if s.emu {
+        ops.float += 16.0 * flops;
+    } else {
+        ops.bf16_flops = flops;
     }
+    ops
 }
 
 fn dec_load(k: &SunkDecMetal, _: usize) -> Option<Load> {
@@ -375,6 +381,7 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             .take_while(|s| *s <= tiles)
             .collect(),
     };
+    let emu = !tessera_lower::metal_native_bf16(&tree.chip);
     let dec_reads = [q, k, v, slots, pos, sinks, rel_a, rel_b];
     let mut drafts = Vec::new();
     let mut choice = 0;
@@ -390,6 +397,7 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 splits,
                 rel_mode,
                 kv_fmt,
+                emu,
             };
             if splits == 1 {
                 let whole = Draft::new(SunkDecMetal(spec), dec_reads, sizes.len);
