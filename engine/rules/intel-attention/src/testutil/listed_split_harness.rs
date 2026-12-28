@@ -1,7 +1,9 @@
 //! Host CPU parity harness for Intel Xe2 listed_split kernels.
 
+use super::fibers::FIBER_C;
 use std::path::Path;
 use std::process::Command;
+use tessera_testkit::FIBER_C_HEAD;
 
 /// Kernel variant compiled by the host harness.
 #[derive(Clone, Copy, Debug)]
@@ -40,17 +42,9 @@ pub struct ListedStats {
 
 const SHIM_C: &str = r#"
 #include <float.h>
-#include <math.h>
-#include <pthread.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 typedef uint8_t uchar;
 typedef uint16_t ushort;
-typedef uint32_t uint;
 typedef uint64_t ulong;
 typedef struct { uint s0, s1, s2, s3, s4, s5, s6, s7; } uint8;
 
@@ -67,56 +61,10 @@ static inline float as_float(uint u) { float f; memcpy(&f, &u, 4); return f; }
 #define intel_reqd_sub_group_size(n)
 #define CLK_LOCAL_MEM_FENCE 0
 
-typedef struct {
-    pthread_mutex_t lock;
-    pthread_cond_t cv;
-    uint count, epoch, limit;
-} SyncBar;
-
-static void sync_init(SyncBar *b, uint limit) {
-    pthread_mutex_init(&b->lock, NULL);
-    pthread_cond_init(&b->cv, NULL);
-    b->count = 0u; b->epoch = 0u; b->limit = limit;
-}
-static void sync_drop(SyncBar *b) {
-    pthread_mutex_destroy(&b->lock);
-    pthread_cond_destroy(&b->cv);
-}
-static void sync_wait(SyncBar *b) {
-    pthread_mutex_lock(&b->lock);
-    uint ep = b->epoch;
-    if (++b->count == b->limit) {
-        b->count = 0u; b->epoch = ep + 1u;
-        pthread_cond_broadcast(&b->cv);
-    } else {
-        while (b->epoch == ep) pthread_cond_wait(&b->cv, &b->lock);
-    }
-    pthread_mutex_unlock(&b->lock);
-}
-
-static SyncBar g_wg_bar;
-static SyncBar g_sg_bar[16];
-static float g_sg_f[16][16];
-static __thread uint t_tid, t_gid;
-
-static inline uint get_local_id(uint d) { return d == 0u ? t_tid : 0u; }
-static inline uint get_group_id(uint d) { return d == 0u ? t_gid : 0u; }
-static inline uint get_sub_group_id(void) { return t_tid >> 4u; }
-static inline uint get_sub_group_local_id(void) { return t_tid & 15u; }
-static inline void barrier(int flags) { (void)flags; sync_wait(&g_wg_bar); }
-
-static float sub_group_reduce_add(float v) {
-    uint sg = t_tid >> 4u, l = t_tid & 15u;
-    g_sg_f[sg][l] = v;
-    sync_wait(&g_sg_bar[sg]);
-    float s = 0.0f;
-    for (uint i = 0u; i < 16u; i++) s += g_sg_f[sg][i];
-    sync_wait(&g_sg_bar[sg]);
-    return s;
-}
+#define sub_group_reduce_add sub_group_reduce_add_f
 
 static uint8 intel_sub_group_block_read8(const uint *p) {
-    uint l = t_tid & 15u;
+    uint l = g_tid & 15u;
     uint8 r = {
         p[0u * 16u + l], p[1u * 16u + l], p[2u * 16u + l], p[3u * 16u + l],
         p[4u * 16u + l], p[5u * 16u + l], p[6u * 16u + l], p[7u * 16u + l],
@@ -124,33 +72,8 @@ static uint8 intel_sub_group_block_read8(const uint *p) {
     return r;
 }
 
-typedef struct { void (*fn)(void); uint tid, groups; } LaneArg;
-
-static void *lane_entry(void *raw) {
-    LaneArg *a = (LaneArg *)raw;
-    t_tid = a->tid;
-    for (uint g = 0u; g < a->groups; g++) {
-        t_gid = g;
-        a->fn();
-        sync_wait(&g_wg_bar);
-    }
-    return NULL;
-}
-
 static void run_wgs(void (*fn)(void), uint wg_size, uint groups) {
-    if (groups == 0u) return;
-    sync_init(&g_wg_bar, wg_size);
-    uint nsg = wg_size / 16u;
-    for (uint s = 0u; s < nsg; s++) sync_init(&g_sg_bar[s], 16u);
-    pthread_t th[256];
-    LaneArg args[256];
-    for (uint t = 0u; t < wg_size; t++) {
-        args[t] = (LaneArg){ fn, t, groups };
-        if (pthread_create(&th[t], NULL, lane_entry, &args[t]) != 0) exit(4);
-    }
-    for (uint t = 0u; t < wg_size; t++) pthread_join(th[t], NULL);
-    for (uint s = 0u; s < nsg; s++) sync_drop(&g_sg_bar[s]);
-    sync_drop(&g_wg_bar);
+    for (uint g = 0u; g < groups; g++) run_wg(fn, wg_size, g, 0u, 0u);
 }
 "#;
 
@@ -495,7 +418,7 @@ fn cc_path() -> Option<&'static str> {
         .find(|c| Command::new(c).arg("--version").output().is_ok())
 }
 
-/// Compiles and runs `listed_split.kernel` on CPU threads.
+/// Compiles and runs `listed_split.kernel` on CPU fibers.
 pub fn run_listed(
     v: &ListedVariant,
     cases: &[ListedCase],
@@ -539,14 +462,18 @@ pub fn run_listed(
     std::fs::write(&kpath, format!("{prefix}{kernel}\n")).map_err(|e| e.to_string())?;
 
     let driver = dir.join("driver.c");
-    std::fs::write(&driver, format!("{SHIM_C}{DRIVER_C}")).map_err(|e| e.to_string())?;
+    std::fs::write(
+        &driver,
+        format!("{FIBER_C_HEAD}{FIBER_C}{SHIM_C}{DRIVER_C}"),
+    )
+    .map_err(|e| e.to_string())?;
     let bin = dir.join("run");
 
     let build = Command::new(cc)
-        .args(["-O2", "-I"])
+        .args(["-O2", "-U_FORTIFY_SOURCE", "-I"])
         .arg(&dir)
         .arg(&driver)
-        .args(["-lm", "-lpthread", "-o"])
+        .args(["-lm", "-o"])
         .arg(&bin)
         .output()
         .map_err(|e| e.to_string())?;

@@ -1,5 +1,6 @@
 //! Shared builders for Intel Xe2 attention rule tests.
 
+mod fibers;
 mod listed_split_gate;
 mod listed_split_harness;
 mod qsa_intel_gate;
