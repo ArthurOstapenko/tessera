@@ -470,11 +470,25 @@ fn mixed_f16_prefill() {
         apply_knobs(&mut dev, MOE_PF, ["int8_f16=1", "bm=64", "mixed_f16=1"]);
         assert_entries(pair, &low(&g, 256, &dev), &["pf_prep2_f16", "pf_fc1_k2"]);
     }
+    // Mixed wide k4p5 pairs fuse only under int8_f16 with TRELLIS_K4P5.
+    let wide_pair = "trellis_k2p5_pmul1x_f16+trellis_k4p5_pmul1x_f16";
+    let wide_s8 = compact_dev(&gb10(), wide_pair, true, &["int8_f16=1", "mixed_f16=1"]);
+    let p = low(&g, 256, &wide_s8);
+    assert_entries(wide_pair, &p, &["pf_prept_s8", "pf_fc1t_pmul1xf_s8"]);
+    assert!(has_def(&p, "pf_fc1t_pmul1xf_s8", "#define TRELLIS_K4P5 1"));
+    let wide_f16 = compact_dev(&gb10(), wide_pair, true, &["int8_f16=0", "mixed_f16=1"]);
+    assert!(entries(&low(&g, 256, &wide_f16), |e| e.starts_with("pf_fc1")).is_empty());
     let Some(ctx) = live_mxfp8_cuda() else {
         return;
     };
     let spec = spec_dims(8, 4, 256, 256, 384);
-    for (gate, up) in [("k4", "k3"), ("k3", "k4"), ("k1p5", "k3"), ("k3", "k1p5")] {
+    for (gate, up, ent) in [
+        ("k4", "k3", "pf_fc1t_k4_k3_pmul1xf_s8"),
+        ("k3", "k4", "pf_fc1t_k3_k4_pmul1xf_s8"),
+        ("k1p5", "k3", "pf_fc1t_k1p5_k3_pmul1xf_s8"),
+        ("k3", "k1p5", "pf_fc1t_k3_k1p5_pmul1xf_s8"),
+        ("k4p5", "k2p5", "pf_fc1t_pmul1xf_s8"),
+    ] {
         let pair = format!("trellis_{up}_pmul1x_f16+trellis_{gate}_pmul1x_f16");
         let mut rng = Noise(0x5871_0000 ^ (gate.len() as u64) << 8 ^ up.len() as u64);
         let mut fix = MoeFix::make(spec, &pair, 1, true, [1.0, 0.25, 1.0], &mut rng);
@@ -491,7 +505,6 @@ fn mixed_f16_prefill() {
             Tensor::u32(vec![rows, spec.top_k], picks),
             Tensor::f32(vec![rows, spec.top_k], wts),
         ];
-        let ent = format!("pf_fc1t_{gate}_{up}_pmul1xf_s8");
         let t64 = format!("mixed_{gate}_{up}_bm=64");
         let t128 = format!("mixed_{gate}_{up}_bm=128");
         check_tok_parity(
@@ -504,12 +517,12 @@ fn mixed_f16_prefill() {
                 (
                     &t64,
                     &["int8_f16=1", "bm=64", "mixed_f16=1"],
-                    &["pf_prept_s8", &ent],
+                    &["pf_prept_s8", ent],
                 ),
                 (
                     &t128,
                     &["int8_f16=1", "bm=128", "mixed_f16=1"],
-                    &["pf_prept_s8", &ent],
+                    &["pf_prept_s8", ent],
                 ),
             ],
         );

@@ -20,10 +20,6 @@ fn bit(cond: bool, mask: u32) -> u32 {
 /// Fuses prefill rotated trellis MoE with Mix.
 pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let m = crate::moe_decode::match_moe_chain(tree, at)?;
-    // Mixed wide FC1 needs local memory. Keep projections separate.
-    if (m.gk2 >= 9 || m.uk2 >= 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
-        return None;
-    }
     let tgt = crate::plan_target(tree, m.rows);
     let tune = PrefillMoeTune::at(&tree.knobs, tgt);
     let act = tree.act_dtypes.moe;
@@ -33,6 +29,10 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let mixed = tune.mixed_f16() != 0 && wg2::mixed_entries(&codes[..2]).is_some();
     let mix_f16_gu = m.gbook == m.ubook && matches!(m.gbook, 3 | 5) && (m.gk2 == 0 || m.uk2 == 0);
+    let s8_pair_gu = tune.mixed_f16() != 0
+        && (m.gk2 >= 9 || m.uk2 >= 9)
+        && m.gbook == m.ubook
+        && matches!(m.gbook, 3 | 5);
     let compatible = codes[0] == codes[1] || mixed || mix_f16_gu;
     let int8_want = tune.int8_f16() != 0
         || (act == tessera_lower::form::ActDtype::Int8
@@ -43,9 +43,13 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             (b == 3 && matches!(k2, 0 | 3 | 4 | 5 | 6 | 8 | 9))
                 || (b == 5 && matches!(k2, 0 | 4 | 6 | 8 | 10 | 12))
         })
-        && compatible;
+        && (compatible || s8_pair_gu);
+    // Mixed wide FC1 spills outside INT8. Keep projections separate.
+    if !int8 && (m.gk2 >= 9 || m.uk2 >= 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
+        return None;
+    }
     let allow_f16 = (tune.mx8_f16() != 0 || int8)
-        && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5) || compatible);
+        && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5) || compatible || int8);
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16, int8);
     let q7x_act = if mx8 && codes.iter().all(|&(_, b)| is_q7x(b)) {
         match act {
@@ -164,7 +168,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let bm128_rpe = if int8 && !is_set("bm128_min_rpe") {
         match sm_arch(&tree.chip) {
             Some(120) => 64,
-            Some(121) if m.gk2 != 0 && m.uk2 != 0 && m.dk2 != 0 => 32,
+            Some(121) if m.gk2 != 0 && m.uk2 != 0 && m.dk2 != 0 && m.gk2 == m.uk2 => 32,
             _ => tune.bm128_min_rpe(),
         }
     } else {

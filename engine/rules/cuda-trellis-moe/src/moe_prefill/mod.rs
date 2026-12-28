@@ -372,14 +372,17 @@ fn pf_source(
         1,
     );
     add(f16_tma && b.bm == 64, "PF_DYN_SMEM", 1);
+    if kind > 1
+        && (p.k2_gen || p.k2.is_none())
+        && let Some((def, _, _)) = wide_k2_def(codes)
+    {
+        add(true, def, 1);
+    }
     if kind > 1 && p.k2_gen {
         let (k2, book) = codes[0];
         let same_b = codes.iter().all(|&(_, b)| b == book);
         let same_k = k2 != 0 && codes.iter().all(|&(k, _)| k == k2);
         add(true, "PF_ONLY_K2_GEN", 1);
-        if let Some((def, _, _)) = wide_k2_def(codes) {
-            add(true, def, 1);
-        }
         add(same_b, "PF_K2_BOOK", book as usize);
         add(same_k, "PF_K2_BITS", k2 as usize);
     } else if kind > 1 {
