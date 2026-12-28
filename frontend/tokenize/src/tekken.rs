@@ -11,6 +11,8 @@ use std::path::Path;
 
 /// The Tekken tokenizer file name.
 pub(crate) const FILE: &str = "tekken.json";
+/// The token that starts every Tekken prompt.
+pub(crate) const START: &str = "<s>";
 
 #[derive(Deserialize)]
 struct TekkenFile {

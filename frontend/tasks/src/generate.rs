@@ -157,7 +157,7 @@ impl Tokens for Generate {
     }
 
     fn encode_prompt(&self, text: &str) -> Result<Vec<u32>, Error> {
-        self.tokenizer.encode_special(text)
+        self.tokenizer.encode_prompt(text)
     }
 }
 

@@ -18,11 +18,12 @@ const QWEN2_SPLIT: &str = concat!(
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 );
 
-/// Tokenizer, marked twin, and incremental prefix cache.
+/// Tokenizer, marked twin, prefix cache, and a Tekken start token.
 pub struct Hf(
     tokenizers::Tokenizer,
     Option<Box<tokenizers::Tokenizer>>,
     PrefixCache,
+    Option<u32>,
 );
 
 impl Hf {
@@ -36,7 +37,7 @@ impl Hf {
         tok.with_truncation(None)?;
         tok.with_padding(None);
         let cache = PrefixCache::new(&tok);
-        Ok(Self(tok, None, cache))
+        Ok(Self(tok, None, cache, None))
     }
 
     /// Loads a tokenizer, rank, or vocabulary file.
@@ -53,7 +54,9 @@ impl Hf {
             return Self::from_json(&serde_json::to_vec(&tiktoken::document(dir)?)?);
         }
         if dir.join(tekken::FILE).is_file() {
-            return Self::from_json(&serde_json::to_vec(&tekken::document(dir)?)?);
+            let mut hf = Self::from_json(&serde_json::to_vec(&tekken::document(dir)?)?)?;
+            hf.3 = hf.id(tekken::START);
+            return Ok(hf);
         }
         let vocab_path = dir.join("vocab.json");
         let merges_path = dir.join("merges.txt");
@@ -154,6 +157,17 @@ impl Hf {
     /// Ids of `text` with the special tokens the file adds.
     pub fn encode_special(&self, text: &str) -> Result<Vec<u32>, Error> {
         Ok(self.0.encode(text, true)?.get_ids().to_vec())
+    }
+
+    /// Ids of a raw prompt, with the file's special tokens.
+    pub fn encode_prompt(&self, text: &str) -> Result<Vec<u32>, Error> {
+        let mut ids = self.encode_special(text)?;
+        if let Some(start) = self.3
+            && ids.first() != Some(&start)
+        {
+            ids.insert(0, start);
+        }
+        Ok(ids)
     }
 
     /// Adds a twin reading prompt marks for `encode_marked`.

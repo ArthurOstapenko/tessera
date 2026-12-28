@@ -66,6 +66,9 @@ fn tekken_specials_and_merges() {
     assert_eq!(tok.encode("hello world").unwrap(), [10 + 259, 10 + 264]);
     assert_eq!(tok.encode("hellow").unwrap(), [10 + 259, 10 + 119]);
     assert_eq!(tok.encode("[INST]hello[/INST]").unwrap(), [3, 10 + 259, 4]);
+    for text in ["hello", "<s>hello"] {
+        assert_eq!(tok.encode_prompt(text).unwrap(), [1, 10 + 259]);
+    }
     // Control specials drop on decode while non-control specials stay.
     assert_eq!(tok.decode(&[1, 10 + 259, 10 + 264, 2]), "hello world");
     assert_eq!(tok.decode(&[5, 10 + 259, 6]), "[THINK]hello[/THINK]");
