@@ -153,7 +153,7 @@ fn tiered_ram_ssd_cascade() {
     assert_eq!(ev.len(), 1);
     assert_eq!(ev[0].0, keys[0]);
 
-    let cfg = KvConfig {
+    let mut cfg = KvConfig {
         tiers: vec![
             tessera_kv::TierSpec {
                 name: "ram".into(),
@@ -185,6 +185,14 @@ fn tiered_ram_ssd_cascade() {
     drop(tiered);
     let reopened = TieredStore::open(&cfg, 0, 1).unwrap();
     assert!(!reopened.has(keys[0]));
+    // A page saved again counts as reuse for keep=system.
+    cfg.tiers[1].keep = Some(Keep::System);
+    let mut system = TieredStore::open(&cfg, 0, 1).unwrap();
+    assert!(system.save(keys[0], &[10u8; 16]).unwrap());
+    assert!(!system.save(keys[0], &[10u8; 16]).unwrap());
+    assert!(system.save(keys[1], &[20u8; 16]).unwrap());
+    assert!(system.load(keys[0], &mut got).unwrap());
+    assert!(!system.has(keys[1]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

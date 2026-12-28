@@ -420,12 +420,12 @@ impl TieredStore {
 
     /// Records a touch and reports whether any tier saves it.
     pub fn should_save(&mut self, key: PageKey) -> bool {
-        if self.has(key) {
-            return false;
-        }
         let count = self.seen.entry(key).or_insert(0);
         *count = count.saturating_add(1);
         let hits = *count;
+        if self.has(key) {
+            return false;
+        }
         self.tiers
             .iter()
             .any(|t| accepts(t.keep, hits, self.system_after))
