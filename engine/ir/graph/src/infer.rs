@@ -844,6 +844,10 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
             q.shape, hw.shape, kv.shape, kg.shape, ape.shape, kn.shape
         )
     })?;
+    let wide = dim_max(&g.dims, &kv.shape.0[lead]).is_some_and(|d| u64::from(gi.rope) > d);
+    need(!wide, ErrorKind::Shape, || {
+        format!("group index rope {} passes kv {}", gi.rope, kv.shape)
+    })?;
     let want = if ragged && !gi.tree && q.placement == (Placement::Owned { axis: 0 }) {
         Placement::Owned { axis: 0 }
     } else {
@@ -867,6 +871,8 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         };
         let raw = g.kept.get(raw_i).ok_or_else(miss)?;
         let grp = g.kept.get(grp_i).ok_or_else(miss)?;
+        let grp_d = grp.shape.0.get(2).cloned().unwrap_or(DimExpr::Const(0));
+        let scaled = DimExpr::Mul(Box::new(grp_d), Box::new(DimExpr::Const(gi.ratio.into())));
         let cache_ok = raw.rank() == 3
             && grp.rank() == 3
             && raw.dtype == DType::F32
@@ -874,7 +880,8 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
             && raw.placement == Placement::Replicated
             && grp.placement == Placement::Replicated
             && same(&g.dims, &raw.shape.0[0], &grp.shape.0[0])?
-            && same(&g.dims, &raw.shape.0[1], &DimExpr::Const(gi.ratio as u64))?;
+            && same(&g.dims, &raw.shape.0[1], &DimExpr::Const(gi.ratio as u64))?
+            && same(&g.dims, &scaled, &kv.shape.0[lead])?;
         need(cache_ok, ErrorKind::Shape, || {
             format!(
                 "group index caches require [Seqs, R, 2*D] and [Seqs, Context, D/R], got {} and {}",

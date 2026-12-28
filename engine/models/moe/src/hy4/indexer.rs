@@ -200,7 +200,7 @@ impl CompressedIndexer {
         let kg = tk.matmul(&self.kg_proj);
         let cfg = GroupIndex {
             ratio: ix.ratio as u32,
-            rope: c.rope as u32,
+            rope: c.rope.min(ix.dim) as u32,
             theta: c.rope_theta_dsa,
             eps: c.eps,
             group_topk: ix.group_topk as u32,
