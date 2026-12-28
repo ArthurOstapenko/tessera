@@ -247,11 +247,13 @@ fn helpers_read_exact_bytes() {
         let mut helpers = Vec::new();
         tessera_codegen::ir::gather(&header, &mut helpers);
         let ec = form.name() == "ec_mxfp8";
+        let rows = form.name().starts_with("trellis_rows");
         // An entry spans 128 channels of its side.
-        let shapes: &[(usize, usize, u32)] = match (form.packs(), ec) {
-            (true, _) => &[(256, 4, 1)],
-            (false, true) => &[(512, 2, 0)],
-            (false, false) => &[(16, 128, 1), (128, 128, INPUT_SIDE)],
+        let shapes: &[(usize, usize, u32)] = match (form.packs(), ec, rows) {
+            (true, _, _) => &[(256, 4, 1)],
+            (false, true, _) => &[(512, 2, 0)],
+            (false, false, true) => &[(128, 256, 0), (128, 2048, 0)],
+            (false, false, false) => &[(16, 128, 1), (128, 128, INPUT_SIDE)],
         };
         for &(inp, out, side) in shapes {
             let n = inp * out;
@@ -268,14 +270,25 @@ fn helpers_read_exact_bytes() {
                 let (mut set, at) = alloc_mixed(inp, out, side, &[3, 2, 4]);
                 set[at[0]..].fill_with(|| draw() as u8);
                 set
+            } else if rows {
+                form.draw(&[2, out, inp], &mut draw).expect("row set")
             } else {
                 let entries: Vec<u8> = (form.bytes(0)..form.bytes(n))
                     .map(|_| draw() as u8)
                     .collect();
                 packed(inp, out, side, &entries)
             };
-            let n = if mixed { 3 * n } else { n };
-            assert!(bytes.len() == form.bytes(n) || mixed || ec, "{form:?}");
+            let n = if mixed {
+                3 * n
+            } else if rows {
+                2 * n
+            } else {
+                n
+            };
+            assert!(
+                bytes.len() == form.bytes(n) || mixed || rows || ec,
+                "{form:?}"
+            );
             let want: Vec<f32> = (0..n).map(|i| form.unpack(&bytes, i)).collect();
             // Large shapes: every eighth element, and the last four.
             let step = (n / 2048).max(1);
