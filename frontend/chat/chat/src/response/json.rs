@@ -790,7 +790,7 @@ impl ObjScan {
                 return false;
             }
         }
-        true
+        !self.in_str
     }
 
     /// First occurrence of `needle` outside a valid JSON string.

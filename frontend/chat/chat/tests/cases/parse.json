@@ -1171,6 +1171,66 @@
       }
     },
     {
+      "kind": "parse",
+      "name": "mistral5_cut_in_args",
+      "parser": {
+        "format": "mistral5"
+      },
+      "raw": "[TOOL_CALLS]write[ARGS]{\"text\": \"<s>x",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]write[ARGS]{\"text\": \"<s>x"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "mistral5_stop_in_args",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]write[ARGS]{\"text\": \"<s>x</",
+        "s>\"}[TOOL_CALLS]note[ARGS]{\"a\": 1}",
+        "</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write",
+            "arguments": {
+              "text": "<s>x</s>"
+            }
+          },
+          {
+            "name": "note",
+            "arguments": {
+              "a": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "mistral5_stop_in_args_no_eos",
+      "parser": {
+        "format": "mistral5"
+      },
+      "raw": "[TOOL_CALLS]write[ARGS]{\"text\": \"<s>x</s>\"}",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write",
+            "arguments": {
+              "text": "<s>x</s>"
+            }
+          }
+        ]
+      }
+    },
+    {
       "kind": "parser",
       "name": "own_template_inherits_thinking_off",
       "parser": {
