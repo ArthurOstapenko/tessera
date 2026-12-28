@@ -556,6 +556,20 @@ fn qwen35_mtp_marks_edges() {
         assert_eq!(kept_count(&ev), 8 + first.len() - 1);
         assert_eq!(collect_ids(&ev), fresh_mtp(&p2, &more, 3));
     }
+    // Live state stays out of the evicted answer's mark.
+    let (mut t, mut d) = p2();
+    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+    assert!(b.reuse() && b.mark_prefixes(1 << 30));
+    let f0 = collect_ids(&run_all(&mut b, vec![req(&talk(0), 3)]).remove(0));
+    let _ = run_all(&mut b, vec![req(&talk(1), 3)]);
+    let id = b.live_open().unwrap();
+    b.live_set_visual(id, &talk(5), None).unwrap();
+    b.live_close(id);
+    let _ = run_all(&mut b, vec![req(&talk(2), 3)]);
+    let more = [&talk(0)[..], &f0[..], &[9]].concat();
+    let ev = run_all(&mut b, vec![req(&more, 3)]).remove(0);
+    let ids = collect_ids(&ev);
+    assert_eq!((kept_count(&ev), ids), (0, fresh_mtp(&p2, &more, 3)));
     // Prompt-end boundary saves even when max_tokens == 1.
     let p_end = open(2, "marks:grain=8");
     let head: Vec<u32> = (0..8).map(|i| (i * 3 + 5) % 24 + 1).collect();
