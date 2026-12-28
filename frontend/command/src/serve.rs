@@ -1,6 +1,6 @@
 //! `serve`: answer OpenAI-shaped requests.
 
-use crate::source::Source;
+use crate::source::{Source, Stop};
 use std::sync::{Arc, Mutex};
 use tessera_tasks::Error;
 use tessera_tasks::api::watch::{self, End, Watch};
@@ -118,4 +118,15 @@ pub(crate) fn line(run: &watch::Run) -> String {
     };
     out.push_str(&format!(", {label}"));
     out
+}
+
+/// Refuses a server-wide flag given for an `--also` model.
+pub(crate) fn refuse_late<'a>(mut flags: impl Iterator<Item = &'a str>) -> Result<(), Stop> {
+    let server = tessera_serve::start::SERVER_WIDE;
+    match flags.find(|f| server.contains(f)) {
+        Some(late) => Err(Stop::Failed(format!(
+            "{late} sets the server: give it before the first --also"
+        ))),
+        None => Ok(()),
+    }
 }

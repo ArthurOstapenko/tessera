@@ -233,7 +233,8 @@ fn probe_keeps_http() {
     let sc = json!({"scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 1000000}}]});
     let ov = json!({"schema": "2.0.0", "kind": "overlays", "model": "probe-http", "overlays": {"host": sc, "cuda": sc, "metal": sc, "rocm": sc, "intel": sc}});
     let files = [("model.json", doc), ("overlays.json", ov)];
-    let src = open_dir(&recipe_dir("v2-probe-http", &files));
+    let dir = recipe_dir("v2-probe-http", &files);
+    let src = open_dir(&dir);
     for flags in ["", "--rank 0 --peers 127.0.0.1:1,127.0.0.1:2"] {
         let o = src.serve_probe(&ws(flags)).unwrap();
         assert!(o.max_connections == 512 && o.port == 9123, "{flags}");
@@ -241,6 +242,10 @@ fn probe_keeps_http() {
     }
     let late = src.serve_probe(&ws("--also --api-key k")).err();
     assert!(late.unwrap().to_string().starts_with("--api-key sets"));
+    let pair = format!("--recipe {} --model local/w", dir.display());
+    let two = open(split(&ws(&pair)).unwrap().0).options(&ws(&format!("--also {pair}")));
+    let e = two.err().unwrap().to_string();
+    assert!(e.ends_with("before the first --also"), "{e}");
 }
 /// Keeps the notes of a launch.
 struct Notes(std::sync::Mutex<Vec<String>>);
