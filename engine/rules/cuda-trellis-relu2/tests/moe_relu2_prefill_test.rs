@@ -9,7 +9,7 @@ use prefill::{
     with_run_means,
 };
 use tessera_cuda_linear as _;
-use tessera_cuda_relu2 as _;
+use tessera_cuda_trellis_relu2 as _;
 use tessera_device::{Backend, flatten_for, flatten_local};
 use tessera_graph::{DimName::Rows, Graph, Op, PathSeg, Placement};
 use tessera_graph_passes::MoeShard;
@@ -499,7 +499,7 @@ fn r2_source_symbols() {
     assert!(flatten_for(Backend::Cuda, "moe_relu2_group.kernel", gs).contains("r2_pf_group"));
     let deps = [
         ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH),
-        tessera_cuda_relu2::RELU2_COMMON,
+        tessera_cuda_trellis_relu2::RELU2_COMMON,
     ];
     let ps = include_str!("../src/relu2/prefill.cu");
     let pf = flatten_local(Backend::Cuda, "moe_relu2_pf.kernel", ps, &deps);

@@ -1,13 +1,11 @@
 //! Launch-bound and knob-range checks.
 
+use tessera_cuda_trellis_relu2 as _;
+
 #[test]
 fn knobs_and_bounds() {
-    use tessera_device::Backend;
-    use tessera_lower::module::bare_bounds;
-    assert_eq!(bare_bounds(crate::relu2::MOE_RELU2_PF, Backend::Cuda), 0);
     let mut kn = tessera_lower::Knobs::default();
     for (k, v) in [
-        ("picked_trellis_relu2_prefill:up_min_blocks", 4),
         ("cuda_picked_mxfp4:evict", 3),
         ("cuda_picked_mxfp4:bf16_narrow_n", 1025),
     ] {

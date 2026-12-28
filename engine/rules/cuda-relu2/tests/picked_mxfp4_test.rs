@@ -2,6 +2,7 @@
 
 use tessera_cuda_int8 as _;
 use tessera_cuda_relu2 as _;
+use tessera_cuda_trellis_relu2 as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, NodeId, Op, Output, Role};

@@ -39,6 +39,7 @@ tessera-cuda-rocm-bf16 = { workspace = true }
 tessera-cuda-rocm-qsa = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
 tessera-cuda-trellis-moe = { workspace = true }
+tessera-cuda-trellis-relu2 = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-fused = { workspace = true }
 tessera-hca = { workspace = true }

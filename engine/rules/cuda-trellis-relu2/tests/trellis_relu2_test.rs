@@ -4,7 +4,7 @@ mod common;
 
 use common::{R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs};
 use common::{rel_l2, shard4};
-use tessera_cuda_relu2::RELU2_COMMON;
+use tessera_cuda_trellis_relu2::RELU2_COMMON;
 use tessera_device::{Backend, flatten_local};
 use tessera_graph::{Graph, Op, Stage};
 use tessera_graph_passes::MoeShard;
