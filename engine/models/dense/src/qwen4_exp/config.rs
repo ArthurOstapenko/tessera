@@ -223,6 +223,10 @@ impl Config {
         ] {
             k.fix(&at, key, want);
         }
+        let rope = at.under(ROPE_PARAMETERS).or(at.under(ROPE_SCALING));
+        for key in [ROPE_TYPE.name, "type"] {
+            k.fix(&rope, key, json!("default"));
+        }
         let gate_name = k.read_or::<Option<String>>(&at, OUTPUT_GATE_TYPE.name, None);
         let gate_act = match gate_name.as_deref().unwrap_or("silu") {
             "sigmoid" => Act::Sigmoid,
