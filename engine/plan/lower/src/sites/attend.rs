@@ -402,8 +402,12 @@ pub struct GroupIndex {
     pub state: Option<([u32; 2], T)>,
     /// Tree-verify `[kv_positions, parents]` when `cfg.tree` is set.
     pub tree: Option<[T; 2]>,
+    /// Sliced `[slots, positions]` for owned-row scoring.
+    pub pick_ids: Option<[T; 2]>,
     pub seqs: usize,
     pub rows: Extent,
+    /// Full key rows written to group cache.
+    pub pool_rows: Extent,
     pub context: usize,
     pub heads: usize,
     pub dim: usize,
@@ -427,54 +431,53 @@ impl Pattern for GroupIndex {
             return None;
         };
         if let (Some(rk), Some(gk)) = (cfg.raw_state, cfg.group_cache) {
-            // Tree verify adds `[kv_positions, parents]`.
-            let (args, tree_ids) = match (cfg.tree, &node.args[..]) {
-                (true, [args @ .., kv_pos, parents]) => (args, Some([*kv_pos, *parents])),
-                (false, args) => (args, None),
+            // Tree adds `[kv_pos, parents]`. Owned adds `[pick_sl, pick_pos]`.
+            let (args, tree_ids, pick_ids) = match (cfg.tree, &node.args[..]) {
+                (true, [a @ .., kv_pos, parents]) => (a, Some([*kv_pos, *parents]), None),
+                (false, [a @ .., p_sl, p_pos]) if a.len() == 8 => (a, None, Some([*p_sl, *p_pos])),
+                (false, a) => (a, None, None),
                 _ => return None,
             };
-            let &[q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = args else {
+            let &[q, hw, kv, kg, ape, kn, slots, positions] = args else {
                 return None;
             };
-            let reads = [q_t, hw_t, kv_t, kg_t, ape_t, kn_t];
-            let q = tree.node(reads[0]);
-            let &[_, heads, dim] = &q.shape[..] else {
+            let (qn, kvn, fx) = (tree.node(q), tree.node(kv), tree.fixed_kept(gk)?);
+            let &[_, heads, dim] = &qn.shape[..] else {
                 return None;
             };
-            let fixed = tree.fixed_kept(gk)?;
-            let (seqs, context) = (fixed[0], fixed[1]);
             return Some(Self {
                 cfg: *cfg,
-                reads,
+                reads: [q, hw, kv, kg, ape, kn],
                 positions,
                 state: Some(([rk, gk], slots)),
                 tree: tree_ids,
-                seqs,
-                rows: q.extents[0],
-                context,
+                pick_ids,
+                seqs: fx[0],
+                rows: qn.extents[0],
+                pool_rows: kvn.extents[0],
+                context: fx[1],
                 heads,
                 dim,
             });
         }
-        let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, positions] = node.args[..] else {
+        let [q, hw, kv, kg, ape, kn, positions] = node.args[..] else {
             return None;
         };
-        let q = tree.node(q_t);
-        if q.extents[0].runtime() {
-            return None;
-        }
-        let &[seqs, ctx, heads, dim] = &q.shape[..] else {
+        let qn = tree.node(q);
+        let &[seqs, context, heads, dim] = &qn.shape[..] else {
             return None;
         };
-        Some(Self {
+        (!qn.extents[0].runtime()).then_some(Self {
             cfg: *cfg,
-            reads: [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
+            reads: [q, hw, kv, kg, ape, kn],
             positions,
             state: None,
             tree: None,
+            pick_ids: None,
             seqs,
-            rows: q.extents[1],
-            context: ctx,
+            rows: qn.extents[1],
+            pool_rows: qn.extents[1],
+            context,
             heads,
             dim,
         })

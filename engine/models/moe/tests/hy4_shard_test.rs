@@ -255,3 +255,56 @@ fn pcg64_multipliers_match_hy4() {
         assert_eq!(pcg64_odd_multipliers(10_007 * id, 3, 92_620), want);
     }
 }
+
+#[test]
+fn hy4_owned_group_index() {
+    use tessera_graph::{DType, DimName::*};
+    use tessera_lower::{Cluster, Device, Extent, Platform, T, Tree, Wants, ZoneKind, lower};
+    use tessera_rules as _;
+    let mut cfg = Config::hy4_small_sparse();
+    cfg.multimodal = false;
+    let (g, parts) = (stepper::<PlainLatent>(&cfg), Parts::even(2));
+    let sh = shard_mode(&g, &parts, &|_, _, _, _| true, MoeShard::Tp).unwrap();
+    let ow = tessera_graph_passes::own_rows_attn(&sh.graph.wired(DType::F32)).unwrap();
+    let (own, rep) = (Placement::Owned { axis: 0 }, Placement::Replicated);
+    let mut seen = false;
+    for n in &ow.nodes {
+        if matches!(n.op, Op::GroupIndex(c) if c.raw_state.is_some()) {
+            seen = true;
+            let p = |i: usize| ow.node(n.args[i]).ty.placement;
+            assert_eq!([n.ty.placement, p(0), p(1)], [own, own, own]);
+            assert_eq!([p(2), p(3)], [rep, rep]);
+        }
+    }
+    assert!(seen);
+    let (w, u) = (weights(&g, &mut Noise(5301)), |v| Tensor::u32(vec![12], v));
+    let ins = [
+        u((0..12).map(|x| x % 8).collect()),
+        u((0..12).collect()),
+        u(vec![0; 12]),
+    ];
+    let want = run(&g, &w, 0, &ins).unwrap();
+    let got = run_parts(&ow, &w, 0, &ins, &parts).unwrap();
+    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+    assert!(max_abs_diff(got[1].floats().unwrap(), want[1].floats().unwrap()) < 1e-4);
+    let plat = Platform::preset("cuda", "sm_120").unwrap();
+    let sz = [(Seqs, 2), (Rows, 12), (Context, 16)];
+    let base = Device::stored(plat, &Default::default()).unwrap();
+    let base = base.zoned(Cluster::mesh(2, ZoneKind::Gpu));
+    for r in 0..2u32 {
+        let dev = base.clone().ranked(vec![0, 1]).as_rank(r);
+        let tr = Tree::upto(&ow, 0, Wants::ALL, &sz, &[], &dev.pins, dev.kept, &parts, r).unwrap();
+        let s: tessera_lower::sites::GroupIndex =
+            (0..tr.len()).find_map(|i| tr.site(T(i as u32))).unwrap();
+        assert_eq!(
+            (s.rows, s.pool_rows, s.pick_ids.is_some()),
+            (Extent::Fixed(6), Extent::Fixed(12), true)
+        );
+        let st = lower(&ow, 0, &sz, &dev).unwrap().steps;
+        let ok = |k, ax, v| {
+            st.iter()
+                .any(|x| x.kernel.name().contains(k) && x.kernel.sizes()[ax] == v)
+        };
+        assert!(ok("group_pool", 1, 12) && (ok("group_index", 0, 6) || ok("group_pick", 0, 6)));
+    }
+}

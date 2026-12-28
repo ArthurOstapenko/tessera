@@ -300,7 +300,7 @@ pub(super) struct GroupSetup {
 
 /// Validates IO forms, tunes tiling, and builds pool/pick geometry.
 pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Option<GroupSetup> {
-    if site.rows.runtime() {
+    if site.rows.runtime() || site.pool_rows.runtime() {
         return None;
     }
     for t in site.reads {

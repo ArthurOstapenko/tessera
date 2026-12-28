@@ -190,21 +190,42 @@ pub(crate) fn group_index(gi: GroupIndex, a: [&Tensor; 7]) -> Result<Tensor, Err
     Ok(Tensor::u32(vec![seqs, ctx, c_keep], out))
 }
 
+/// Dispatches ragged linear or tree `Op::GroupIndex`.
+pub(crate) fn eval_ragged(
+    gi: GroupIndex,
+    args: &[&Tensor],
+    pick_ids: Option<[&Tensor; 2]>,
+    seqs: usize,
+    ctx: usize,
+    raw: &mut [f32],
+    grp_cache: &mut [f32],
+) -> Result<Tensor, Error> {
+    if gi.tree {
+        let a = std::array::from_fn(|i| args[i]);
+        group_index_tree(gi, a, seqs, ctx, raw, grp_cache)
+    } else {
+        let a = std::array::from_fn(|i| args[i]);
+        group_index_rows(gi, a, pick_ids, seqs, ctx, raw, grp_cache)
+    }
+}
+
 /// Ragged compressed group DSA indexer updating kept state and cache.
 pub(crate) fn group_index_rows(
     gi: GroupIndex,
     a: [&Tensor; 8],
+    pick_ids: Option<[&Tensor; 2]>,
     seqs: usize,
     ctx: usize,
     raw: &mut [f32],
     grp_cache: &mut [f32],
 ) -> Result<Tensor, Error> {
     let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots_t, pos_t] = a;
-    let [rows, heads, dim] = q_t.shape[..] else {
+    let [pick_rows, heads, dim] = q_t.shape[..] else {
         return Err(Error::Mismatch(
             "ragged group_index wants rank 3 queries".into(),
         ));
     };
+    let pool_rows = kv_t.shape[0];
     let ratio = gi.ratio as usize;
     let c_keep = gi.candidate_topk as usize;
     let (q, hw, kv, kg) = (
@@ -215,9 +236,17 @@ pub(crate) fn group_index_rows(
     );
     let (ape, kn) = (ape_t.floats()?, kn_t.floats()?);
     let (slots, pos) = (slots_t.indices()?, pos_t.indices()?);
+    let pick_owned = match pick_ids {
+        Some([ps, pp]) => Some((ps.indices()?, pp.indices()?)),
+        None => None,
+    };
+    let (pick_slots, pick_pos) = match &pick_owned {
+        Some((ps, pp)) => (ps.as_slice(), pp.as_slice()),
+        None => (slots.as_slice(), pos.as_slice()),
+    };
     let max_groups = ctx / ratio;
     let grp_slot = ctx * (dim / ratio);
-    let mut order: Vec<usize> = (0..rows).collect();
+    let mut order: Vec<usize> = (0..pool_rows).collect();
     order.sort_by_key(|&r| (slots[r], pos[r]));
     let mut kv_buf = vec![0.0f32; ratio * dim];
     let mut kg_buf = vec![0.0f32; ratio * dim];
@@ -236,9 +265,9 @@ pub(crate) fn group_index_rows(
             (&mut kv_buf, &mut kg_buf),
         );
     }
-    let mut out = vec![u32::MAX; rows * c_keep];
-    for r in 0..rows {
-        let s = slots[r];
+    let mut out = vec![u32::MAX; pick_rows * c_keep];
+    for r in 0..pick_rows {
+        let s = pick_slots[r];
         let grp = &grp_cache[s * grp_slot..s * grp_slot + max_groups * dim];
         pick_groups(
             [
@@ -247,11 +276,11 @@ pub(crate) fn group_index_rows(
                 grp,
             ],
             gi,
-            (heads, dim, pos[r], max_groups),
+            (heads, dim, pick_pos[r], max_groups),
             &mut out[r * c_keep..(r + 1) * c_keep],
         );
     }
-    Ok(Tensor::u32(vec![rows, c_keep], out))
+    Ok(Tensor::u32(vec![pick_rows, c_keep], out))
 }
 
 /// Tree-verify compressed group DSA indexer returning KV-indexed candidates.

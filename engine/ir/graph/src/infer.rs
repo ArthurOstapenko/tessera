@@ -844,11 +844,19 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
             q.shape, hw.shape, kv.shape, kg.shape, ape.shape, kn.shape
         )
     })?;
-    let floats = [q, hw, kv, kg, ape, kn]
+    let want = if ragged && !gi.tree && q.placement == (Placement::Owned { axis: 0 }) {
+        Placement::Owned { axis: 0 }
+    } else {
+        Placement::Replicated
+    };
+    let floats = [q, hw]
         .iter()
-        .all(|t| t.dtype.is_float() && t.placement == Placement::Replicated);
+        .all(|t| t.dtype.is_float() && t.placement == want)
+        && [kv, kg, ape, kn]
+            .iter()
+            .all(|t| t.dtype.is_float() && t.placement == Placement::Replicated);
     need(floats, ErrorKind::DType, || {
-        "group index requires replicated float inputs".into()
+        "group index requires replicated or owned float inputs".into()
     })?;
     if ragged {
         let raw_i = gi.raw_state.expect("checked") as usize;
@@ -898,7 +906,7 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
     Ok(TensorType {
         shape: Shape(out),
         dtype: DType::U32,
-        placement: Placement::Replicated,
+        placement: want,
     })
 }
 

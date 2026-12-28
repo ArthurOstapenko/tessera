@@ -589,7 +589,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ragged,
         keeping,
         seqs: site.seqs,
-        rows: site.rows,
+        rows: site.pool_rows,
         context,
         ratio,
         dim: site.dim,

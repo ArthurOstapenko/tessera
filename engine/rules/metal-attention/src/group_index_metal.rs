@@ -208,7 +208,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let state = site.state?;
     let ([_, gk], _) = state;
-    if site.rows.runtime() {
+    if site.rows.runtime() || site.pool_rows.runtime() {
         return None;
     }
     let [q, hw, kv, kg, ape, kn] = site.reads;

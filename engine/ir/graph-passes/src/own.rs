@@ -891,6 +891,7 @@ fn own_rows_with(g: &Graph, opts: OwnOpts) -> Result<Graph, VerifyError> {
         let retyped = retype_node(&mut out, at);
         let owned_u32 = out.nodes[at].ty.dtype == DType::U32
             && (matches!(out.nodes[at].op, Op::SparseIndex(s) if s.ragged)
+                || matches!(out.nodes[at].op, Op::GroupIndex(gi) if gi.raw_state.is_some() && !gi.tree)
                 || matches!(out.nodes[at].op, Op::Select(Select::TopK { .. }))
                 || matches!(out.nodes[at].op, Op::View(View::Slice { axis, .. }) if axis > 0));
         let bad_own = retyped.is_ok()
@@ -904,7 +905,16 @@ fn own_rows_with(g: &Graph, opts: OwnOpts) -> Result<Graph, VerifyError> {
             continue;
         }
         let args = out.nodes[at].args.clone();
-        let Some(from) = args.into_iter().find(|a| owned(&out, *a)) else {
+        let from = match out.nodes[at].op {
+            Op::GroupIndex(gi) if gi.raw_state.is_some() && !gi.tree => args
+                .iter()
+                .skip(2)
+                .copied()
+                .find(|a| owned(&out, *a))
+                .or_else(|| args.into_iter().find(|a| owned(&out, *a))),
+            _ => args.into_iter().find(|a| owned(&out, *a)),
+        };
+        let Some(from) = from else {
             return Err(failed(
                 at,
                 retyped.expect_err("non-float owned needs owned arg"),

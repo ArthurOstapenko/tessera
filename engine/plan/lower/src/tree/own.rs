@@ -220,10 +220,16 @@ pub(crate) fn slice_owned_args(
     tree: &mut Tree<'_>,
     g: &Graph,
     n: &tessera_graph::Node,
-    args: &mut [T],
+    args: &mut Vec<T>,
     sliced: &mut HashMap<(T, usize, usize), T>,
 ) {
     if tree.parts.ranks() <= 1 {
+        return;
+    }
+    if matches!(n.op, Op::GroupIndex(gi) if gi.raw_state.is_some() && !gi.tree) {
+        if g.node(n.args[0]).ty.placement == (Placement::Owned { axis: 0 }) {
+            args.extend([args[6], args[7]].map(|id| slice_axis0(tree, id, sliced)));
+        }
         return;
     }
     let owned = n.args.iter().find_map(|a| match g.node(*a).ty.placement {

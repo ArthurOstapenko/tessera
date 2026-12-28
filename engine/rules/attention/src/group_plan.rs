@@ -57,7 +57,7 @@ impl GroupPool {
         Self {
             seqs: site.seqs,
             keeping,
-            rows: site.rows,
+            rows: site.pool_rows,
             context,
             max_groups: (site.context / ratio).max(1),
             ratio,
@@ -305,12 +305,13 @@ pub fn group_drafts(
     scratch: usize,
 ) -> Vec<Draft> {
     let [q, hw, ..] = s.reads;
+    let [pick_sl, pick_pos] = s.pick_ids.unwrap_or([sl, s.positions]);
     let r1 = vec![
         Read::Node(q),
         Read::Node(hw),
         Read::Kept(gk),
-        Read::Node(sl),
-        Read::Node(s.positions),
+        Read::Node(pick_sl),
+        Read::Node(pick_pos),
         Read::Draft(0),
     ];
     vec![
