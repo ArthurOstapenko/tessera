@@ -71,12 +71,14 @@ fn tiny_cfg() -> Config {
     c
 }
 
-fn check_baidu_golden() -> (f32, f32) {
-    let cfg = tiny_cfg();
-    let g = program::<Moe>(&cfg);
-    let [cos, sin] = hca_rope_tables(&cfg);
-    let weights: Vec<HostTensor> = g
-        .weights
+/// Deterministic weights for `g`, `set` overrides some by name.
+fn tiny_weights(
+    cfg: &Config,
+    g: &Graph,
+    set: &dyn Fn(&str, usize) -> Option<Vec<f32>>,
+) -> Vec<HostTensor> {
+    let [cos, sin] = hca_rope_tables(cfg);
+    g.weights
         .iter()
         .enumerate()
         .map(|(idx, w)| {
@@ -87,21 +89,63 @@ fn check_baidu_golden() -> (f32, f32) {
                     .map(|d| d.poly(&g.dims).unwrap().eval(&|_| None).unwrap() as usize)
                     .collect();
             let key = PathSeg::dotted(&w.path);
-            let data = match key.as_str() {
-                "hca_cos" => cos.clone(),
-                "hca_sin" => sin.clone(),
-                "multimax.ranges" => vec![-0.1, 0.1, -0.15, 0.15],
-                "multimax.ts" => vec![0.2, -0.1, 0.05, -0.05],
-                _ => (0..shape.iter().product())
+            let len = shape.iter().product();
+            let data = match (set(&key, len), key.as_str()) {
+                (Some(data), _) => data,
+                (None, "hca_cos") => cos.clone(),
+                (None, "hca_sin") => sin.clone(),
+                (None, "multimax.ranges") => vec![-0.1, 0.1, -0.15, 0.15],
+                (None, "multimax.ts") => vec![0.2, -0.1, 0.05, -0.05],
+                (None, _) => (0..len)
                     .map(|i| (0.25 * ((idx + 1) as f64 * 1.37 + i as f64 * 0.17).sin()) as f32)
                     .collect(),
             };
             HostTensor::f32(shape, data)
         })
-        .collect();
+        .collect()
+}
+
+fn check_baidu_golden() -> (f32, f32) {
+    let cfg = tiny_cfg();
+    let g = program::<Moe>(&cfg);
+    let weights = tiny_weights(&cfg, &g, &|_, _| None);
     let got = interpreted(&g, &weights, 1, &[1, 5, 11, 3, 7, 2]);
     (
         cosine_f32(&got, &BAIDU_GOLDEN),
         max_abs_diff(&got, &BAIDU_GOLDEN),
     )
+}
+
+/// Stream 1 versus stream 2 after a cyclic MLP mix.
+fn check_mhc_shift() -> f32 {
+    let mut cfg = tiny_cfg();
+    cfg.hc_mult = 4;
+    let g = program::<Moe>(&cfg);
+    // Attention writes stream 1, layer 0's MLP mix shifts streams.
+    let run = |shift: usize, read: usize| {
+        let bias = |post: [f32; 4], shift: usize| {
+            let res = (0..16).map(|k| {
+                if k % 4 == (k / 4 + shift) % 4 {
+                    20.0
+                } else {
+                    0.0
+                }
+            });
+            [0.0; 4].into_iter().chain(post).chain(res).collect()
+        };
+        let set = |key: &str, len: usize| match key {
+            "layers.0.attn_hc.bias" => Some(bias([-20.0, 20.0, -20.0, -20.0], 0)),
+            "layers.0.mlp_hc.bias" => Some(bias([0.0; 4], shift)),
+            "hc_head.base" => Some(
+                (0..4)
+                    .map(|s| if s == read { 20.0 } else { -20.0 })
+                    .collect(),
+            ),
+            _ if key.ends_with("_hc.bias") => Some(bias([0.0; 4], 0)),
+            _ if key.ends_with("mapping_proj") || key == "hc_head.fn_w" => Some(vec![0.0; len]),
+            _ => None,
+        };
+        interpreted(&g, &tiny_weights(&cfg, &g, &set), 1, &[1, 5, 11, 3, 7, 2])
+    };
+    max_abs_diff(&run(0, 1), &run(1, 2))
 }

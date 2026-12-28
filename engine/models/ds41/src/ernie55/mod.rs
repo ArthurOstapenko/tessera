@@ -587,11 +587,12 @@ impl Pass<'_> {
             .reshape(cat(&lead, [HC.into(), HC.into()]))
             .softmax()
             .shift(c.hc_eps);
+        // Keeps `comb^T` for `mhc_post` (`comb^T @ state^T`), as ds41 does.
         let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-        comb = sinkhorn_row(&comb.permute(&swap), c.hc_eps).permute(&swap);
+        comb = sinkhorn_row(&comb.permute(&swap), c.hc_eps);
         for _ in 1..c.hc_sinkhorn_iters {
-            comb = sinkhorn_row(&comb, c.hc_eps);
-            comb = sinkhorn_row(&comb.permute(&swap), c.hc_eps).permute(&swap);
+            comb = sinkhorn_row(&comb.permute(&swap), c.hc_eps);
+            comb = sinkhorn_row(&comb.permute(&swap), c.hc_eps);
         }
         let x = state.mix(axis, &pre).rms_norm(norm, c.eps);
         [x, post, comb]
