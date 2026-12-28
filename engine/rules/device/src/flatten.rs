@@ -240,6 +240,8 @@ pub enum Problem {
     Operand,
     #[error("includes belong in the block at the top")]
     Late,
+    #[error("a block comment must not open or close on an include line")]
+    Comment,
     #[error("no file {0:?} in the recipe")]
     Missing(String),
     #[error("{0:?} includes itself")]
@@ -411,6 +413,7 @@ pub(crate) fn scan(file: &str, text: &str) -> Result<Scan, Error> {
     let mut open = false;
     let mut leading = true;
     for (n, line) in text.lines().enumerate() {
+        let was_open = open;
         let code = code(line, &mut open);
         let code = code.trim();
         if code.is_empty() {
@@ -420,6 +423,10 @@ pub(crate) fn scan(file: &str, text: &str) -> Result<Scan, Error> {
         let kind = directive(code);
         let named = |word: &str| kind.is_some_and(|d| d.starts_with(word));
         if leading && named("include") && !late {
+            // Blanking the line would drop the comment's edge.
+            if was_open || open {
+                return Err(at(n, Problem::Comment));
+            }
             let operand = &kind.unwrap_or_default()["include".len()..];
             scan.include(operand).map_err(|p| at(n, p))?;
             scan.includes.push(n);

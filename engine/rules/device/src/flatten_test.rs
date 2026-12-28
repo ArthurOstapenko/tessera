@@ -103,6 +103,12 @@ fn includes_at_top() {
     for text in late {
         assert_eq!(problem(text), Problem::Late, "{text}");
     }
+    for edge in [
+        "#include <tessera/1/llm> /*\n#include \"a.h\"\n//*/\n",
+        "/* a\n*/ #include <tessera/1/llm>\n",
+    ] {
+        assert_eq!(problem(edge), Problem::Comment, "{edge}");
+    }
     let quiet = "/* a\n b */\n#include <tessera/1/llm>\n/* #include <x>\n */ int x; // #include\n";
     assert_eq!(scan("k.cu", quiet).unwrap().includes, [2]);
     let trellis = scan("k.cu", "#include <tessera/1/trellis>\n").unwrap();
