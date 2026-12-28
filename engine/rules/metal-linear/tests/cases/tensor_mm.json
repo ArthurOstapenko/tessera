@@ -11,6 +11,66 @@
     "tol": {"abs": 0.15, "peak": 0.05}
   },
   {
+    "name": "tmm_i8_128x64_post0_512x512x1024",
+    "graph": {"dense": {"k": 1024, "n": 512, "post": 0, "max_rows": 4096}},
+    "sizes": {"Rows": 512},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": ["tensor_mm_metal:a8=1", "tensor_mm_metal:tile_mode=3"],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_quant_x_i8", "entry": "tmm_quant_x_i8"}}, {"pick": {"kernel": "tmm_deq_mxfp8_i8", "entry": "tmm_deq_mxfp8_i8"}}, {"pick": {"kernel": "tensor_mm_metal_i8_bf16", "entry": "tmm_i8_128x64"}}]},
+    "tol": {"abs": 0.5, "peak": 0.08}
+  },
+  {
+    "name": "tmm_i8_64x128_k8192_post0_256x256x8192",
+    "graph": {"dense": {"k": 8192, "n": 256, "post": 0, "max_rows": 4096}},
+    "sizes": {"Rows": 256},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": ["tensor_mm_metal:a8=1", "tensor_mm_metal:tile_mode=2"],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_quant_x_i8", "entry": "tmm_quant_x_i8"}}, {"pick": {"kernel": "tmm_deq_mxfp8_i8", "entry": "tmm_deq_mxfp8_i8"}}, {"pick": {"kernel": "tensor_mm_metal_i8_bf16", "entry": "tmm_i8_64x128"}}]},
+    "tol": {"abs": 1.0, "peak": 0.08}
+  },
+  {
+    "name": "tmm_i8_64x128_post3_260x300x1024",
+    "graph": {"dense": {"k": 1024, "n": 300, "post": 3, "max_rows": 4096}},
+    "sizes": {"Rows": 260},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": ["tensor_mm_metal:a8=1", "tensor_mm_metal:tile_mode=2"],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_quant_x_i8", "entry": "tmm_quant_x_i8"}}, {"pick": {"kernel": "tmm_quant_bf16_i8", "entry": "tmm_quant_bf16_i8"}}, {"pick": {"kernel": "tensor_mm_metal_i8_bf16", "entry": "tmm_i8_64x128"}}]},
+    "tol": {"abs": 0.5, "peak": 0.08}
+  },
+  {
+    "name": "tmm_i8_bf16_post3_2060x260x1024",
+    "graph": {"dense": {"k": 1024, "n": 260, "post": 3, "max_rows": 4096}},
+    "sizes": {"Rows": 2060},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": ["tensor_mm_metal:a8=1"],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_quant_x_i8", "entry": "tmm_quant_x_i8"}}, {"pick": {"kernel": "tmm_quant_bf16_i8", "entry": "tmm_quant_bf16_i8"}}, {"pick": {"kernel": "tensor_mm_metal_i8_bf16", "entry": "tmm_i8_64x64"}}]},
+    "tol": {"abs": 0.5, "peak": 0.08}
+  },
+  {
+    "name": "tmm_i8_mxfp8_post0_512x512x1024",
+    "graph": {"dense": {"k": 1024, "n": 512, "post": 0, "max_rows": 4096}},
+    "sizes": {"Rows": 512},
+    "platform": "m5_max_bfloat",
+    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": ["tensor_mm_metal:a8=1"],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_quant_x_i8", "entry": "tmm_quant_x_i8"}}, {"pick": {"kernel": "tmm_deq_mxfp8_i8", "entry": "tmm_deq_mxfp8_i8"}}, {"pick": {"kernel": "tensor_mm_metal_i8_bf16", "entry": "tmm_i8_64x64"}}]},
+    "tol": {"abs": 0.5, "peak": 0.08}
+  },
+  {
     "name": "tmm_mxfp4_post3_2048x512x256",
     "graph": {"dense": {"k": 256, "n": 512, "post": 3, "max_rows": 4096}},
     "sizes": {"Rows": 2048},

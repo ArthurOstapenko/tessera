@@ -678,3 +678,71 @@ fn tx_g17d_split_schedule() {
         }
     }
 }
+
+#[test]
+fn tmm_i8_select() {
+    let mut m5 = m5_max();
+    m5.limits.msl_bfloat = true;
+    let g17d = g17d_plat(&m5);
+    for plat in [&m5, &g17d] {
+        let d_bf = tuned(&on_metal(plat, "bf16", true), &["tensor_mm_metal:a8=1"]);
+        let d_mx = tuned(&on_metal(plat, "mxfp8", true), &["tensor_mm_metal:a8=1"]);
+        for (dev, epi, m, n, k, want) in [
+            (
+                &d_bf,
+                4u8,
+                2060u64,
+                260u64,
+                1024u64,
+                &["tmm_quant_x_i8", "tmm_quant_bf16_i8", "tmm_i8_64x64"][..],
+            ),
+            (
+                &d_mx,
+                0,
+                512,
+                512,
+                1024,
+                &["tmm_quant_x_i8", "tmm_deq_mxfp8_i8", "tmm_i8_64x64"],
+            ),
+            (
+                &d_mx,
+                0,
+                8192,
+                2048,
+                2048,
+                &["tmm_quant_x_i8", "tmm_deq_mxfp8_i8", "tmm_i8_128x64"],
+            ),
+            (
+                &d_bf,
+                0,
+                8192,
+                4096,
+                1536,
+                &["tmm_quant_x_i8", "tmm_quant_bf16_i8", "tmm_i8_128x64"],
+            ),
+            (
+                &d_bf,
+                0,
+                8192,
+                576,
+                2048,
+                &["tmm_quant_x_i8", "tmm_quant_bf16_i8", "tmm_i8_128x64"],
+            ),
+        ] {
+            assert_eq!(
+                entries(&lower_v(dev, epi, m, n, k)),
+                want,
+                "{} {m}x{n}x{k}",
+                plat.arch
+            );
+        }
+        let d_64 = tuned(&d_bf, &["tensor_mm_metal:tile_mode=1"]);
+        assert_eq!(
+            entries(&lower_v(&d_64, 0, 8192, 4096, 1536)),
+            ["tmm_quant_x_i8", "tmm_quant_bf16_i8", "tmm_i8_64x64"]
+        );
+        // Narrow N below a8_min_n skips int8 and stays on f32x/bf16.
+        let narrow = entries(&lower_v(&d_bf, 0, 8192, 16, 2048));
+        assert!(!narrow.contains(&"tmm_quant_x_i8"), "{narrow:?}");
+    }
+}
