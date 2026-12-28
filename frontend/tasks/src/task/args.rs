@@ -42,7 +42,7 @@ pub enum Role {
 }
 
 /// One field of a task, from the derive.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Field {
     /// The JSON key: the field's name.
     pub key: &'static str,
