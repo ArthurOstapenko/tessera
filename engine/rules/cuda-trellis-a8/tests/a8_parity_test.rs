@@ -49,41 +49,18 @@ fn reference(x: &[f32], [suh, w, svh]: [&[f32]; 3], k: usize, span: usize) -> Ve
     out
 }
 
-fn turned_k(k: usize) -> tessera_graph::Graph {
-    let mut g = turned(&[Dim::bounded(Rows, 256)]);
-    for d in &mut g.dims {
-        if d.name == tessera_graph::DimName::Hidden {
-            *d = Dim::fixed(tessera_graph::DimName::Hidden, k as u64);
-        }
-    }
-    g
-}
-
-/// Single-pass (K<=2048), two-pass (K>2048) token scales, and 8-row block scales.
-#[test]
-fn a8_turned_parity() {
+fn check_cases(cases: &[(&str, Codebook, usize, usize, usize, usize)], max_rows: u64, seed: u64) {
     let Some((target, live)) = live_cuda() else {
         return;
     };
-    let mut rng = Noise(0xA8A8);
-    let (p, u) = (Codebook::Pmul1xF16, Codebook::Mul1F16);
-    for (fname, book, k, block, m, tile) in [
-        ("trellis_k3_pmul1x_f16", p, K, 0, 37, 128),
-        ("trellis_k2p5_pmul1x_f16", p, K, 1, 130, 128),
-        ("trellis_k4_pmul1x_f16", p, K, 0, 200, 128),
-        ("trellis_k4_pmul1x_f16", p, K, 0, 200, 96),
-        ("trellis_k4_pmul1x_f16", p, 1024, 0, 129, 128),
-        ("trellis_k4_pmul1x_f16", p, 2048, 0, 73, 128),
-        ("trellis_k4_pmul1x_f16", p, 2048, 1, 73, 96),
-        ("trellis_k4_pmul1x_f16", p, 3072, 0, 65, 128),
-        ("trellis_k2_mul1_f16", u, K, 0, 37, 128),
-        ("trellis_k3_mul1_f16", u, K, 1, 130, 128),
-        ("trellis_k4_mul1_f16", u, K, 0, 200, 128),
-        ("trellis_k4_mul1_f16", u, 2048, 1, 73, 96),
-        ("trellis_k5_mul1_f16", u, K, 0, 65, 128),
-        ("trellis_k6_mul1_f16", u, K, 1, 65, 96),
-    ] {
-        let g = turned_k(k);
+    let mut rng = Noise(seed);
+    for &(fname, book, k, block, m, tile) in cases {
+        let mut g = turned(&[Dim::bounded(Rows, max_rows)]);
+        for d in &mut g.dims {
+            if d.name == tessera_graph::DimName::Hidden {
+                *d = Dim::fixed(tessera_graph::DimName::Hidden, k as u64);
+            }
+        }
         let k2 = parse_form_half(fname).unwrap().0;
         let bytes = pack_form([1, k, 128], fname, None, INPUT_SIDE, &mut rng);
         let w = form_for_half(k2, book).unwrap().unpack_all(&bytes);
@@ -104,11 +81,62 @@ fn a8_turned_parity() {
         let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
         let (off, cos) = (max_abs_diff(&got, &want) / top, cosine_f32(&got, &want));
         // One int8 code step on a tie is 6e-4.
-        assert!(off < 1e-3 && cos > 0.99999, "{fname} k={k} b={block}");
+        assert!(
+            off < 1e-3 && cos > 0.99999,
+            "{fname} k={k} b={block} m={m} t={tile}"
+        );
     }
 }
 
-/// Shared `mode()` stays pmul1x-f16 only so non-dense callers stay safe.
+/// Single-pass (K<=2048), two-pass (K>2048) token scales, and 8-row block scales.
+#[test]
+fn a8_turned_parity() {
+    let (p, u) = (Codebook::Pmul1xF16, Codebook::Mul1F16);
+    check_cases(
+        &[
+            ("trellis_k3_pmul1x_f16", p, K, 0, 37, 128),
+            ("trellis_k2p5_pmul1x_f16", p, K, 1, 130, 128),
+            ("trellis_k4_pmul1x_f16", p, K, 0, 200, 128),
+            ("trellis_k4_pmul1x_f16", p, K, 0, 200, 96),
+            ("trellis_k4_pmul1x_f16", p, 1024, 0, 129, 128),
+            ("trellis_k4_pmul1x_f16", p, 2048, 0, 73, 128),
+            ("trellis_k4_pmul1x_f16", p, 2048, 1, 73, 96),
+            ("trellis_k4_pmul1x_f16", p, 3072, 0, 65, 128),
+            ("trellis_k2_mul1_f16", u, K, 0, 37, 128),
+            ("trellis_k3_mul1_f16", u, K, 1, 130, 128),
+            ("trellis_k4_mul1_f16", u, K, 0, 200, 128),
+            ("trellis_k4_mul1_f16", u, 2048, 1, 73, 96),
+            ("trellis_k5_mul1_f16", u, K, 0, 65, 128),
+            ("trellis_k6_mul1_f16", u, K, 1, 65, 96),
+        ],
+        256,
+        0xA8A8,
+    );
+}
+
+/// Wide mul1-f16 A8 tiles, full and tail rows.
+#[test]
+fn a8_wide_parity() {
+    let u = Codebook::Mul1F16;
+    check_cases(
+        &[
+            ("trellis_k5_mul1_f16", u, 2048, 1, 512, 128),
+            ("trellis_k5_mul1_f16", u, 2048, 1, 517, 128),
+            ("trellis_k6_mul1_f16", u, 2048, 1, 512, 128),
+            ("trellis_k6_mul1_f16", u, 2048, 1, 211, 96),
+            ("trellis_k5_mul1_f16", u, 2048, 1, 192, 96),
+            ("trellis_k5_mul1_f16", u, 2048, 1, 211, 96),
+            ("trellis_k6_mul1_f16", u, K, 1, 64, 64),
+            ("trellis_k6_mul1_f16", u, K, 1, 65, 64),
+            ("trellis_k5_mul1_f16", u, K, 1, 37, 32),
+            ("trellis_k5_mul1_f16", u, 128, 1, 128, 128),
+            ("trellis_k5_mul1_f16", u, 256, 1, 128, 128),
+        ],
+        1024,
+        0xA851_7412,
+    );
+}
+
 #[test]
 fn mode_rejects_mul1() {
     for k2 in [4, 6, 8, 10, 12] {

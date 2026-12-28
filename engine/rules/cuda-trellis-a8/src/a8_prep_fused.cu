@@ -74,18 +74,26 @@ extern "C" __global__ __launch_bounds__(A8F_THREADS, A8_PREP_BLK) void a8_prep_f
     u32 c0 = blockIdx.x, col = (c0 << 7u) + (lane << 2u);
     float xn[4] = {};
     if (valid) trellis::load_x4(x + u64(r) * k + col, xn);
-    __shared__ alignas(16) u32 tile[a8::TILE];
-    __shared__ alignas(16) float sxs[8];
+    __shared__ alignas(16) u32 tile[A8_FUSED_COUNT][a8::TILE];
+    __shared__ alignas(16) float sxs[A8_FUSED_COUNT][8];
 #pragma unroll
     for (u32 s = 0u; s < A8_FUSED_COUNT; s++) {
-        if (s > 0u) prim::block_sync();
         float v[4];
         af_rot(v, xn, suhs[s], col, valid);
-        a8::quant_row(tile, sxs, j, lane, v);
-        prim::block_sync();
-        u32* dst_s = out + u64(s) * slot_words;
-        float* sx_s = reinterpret_cast<float*>(dst_s + data_words);
-        a8::flush_block<1u>(tile, sxs, dst_s, sx_s, u64(rt) * nblk + c0, c0, mpad, r0, sub, tid);
+        a8::quant_row(tile[s], sxs[s], j, lane, v);
+    }
+    prim::block_sync();
+    u32 s_out = tid >> 6u, idx = tid & 63u;
+    if (s_out < A8_FUSED_COUNT) {
+        u32* dst_s = out + u64(s_out) * slot_words;
+        uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * nblk + c0) * 2048u + (sub << 8u));
+        a8::store_v4(dst + idx, reinterpret_cast<const uint4*>(tile[s_out])[idx]);
+    }
+    if (tid < 2u * A8_FUSED_COUNT) {
+        u32 sb = tid >> 1u, half = tid & 1u;
+        float* sx_s = reinterpret_cast<float*>(out + u64(sb) * slot_words + data_words);
+        reinterpret_cast<uint4*>(sx_s + u64(c0) * mpad + r0)[half] =
+            reinterpret_cast<const uint4*>(sxs[sb])[half];
     }
 #else
     constexpr u32 NB = A8_FUSED_NBLK;

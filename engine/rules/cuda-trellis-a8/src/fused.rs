@@ -106,7 +106,7 @@ fn group_g(nb: usize) -> usize {
 fn fused_smem(p: &A8PrepFused) -> usize {
     let has_norm = (p.flags & 32) != 0;
     if p.mode == 2 && !has_norm {
-        TILE_WORDS * 4 + 32
+        p.count * (TILE_WORDS * 4 + 32)
     } else {
         let g = group_g(p.k / BLOCK);
         let sx = if p.mode == 1 { 32 } else { g * 32 };
