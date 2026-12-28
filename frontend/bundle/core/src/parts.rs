@@ -345,9 +345,9 @@ pub(crate) fn stacked_raw(
     if let tessera_checkpoint::Stored::Form(src) = stored
         && src.name() != "f32"
     {
-        let each = crate::parallel_map(sub.len(), 4, |at| match inner {
-            Some((ax, f, c)) => offer.packed_axis(&sub[at], ax, (f, c)),
-            None => offer.packed(&sub[at]),
+        let each = crate::parallel_map(sub.len(), 4, |at| match (inner, member) {
+            (Some(cut), Some(m)) => packed_cut(offer, form, &sub[at], m, cut),
+            _ => offer.packed(&sub[at]),
         })?;
         let bytes = if src.name() == "nvfp4" {
             tessera_engine::block::join_nvfp4(&each)
@@ -372,6 +372,26 @@ pub(crate) fn stacked_raw(
         dims[0] = read.len();
     }
     Ok(Weight::Floats((dims, floats)))
+}
+
+/// Part `name` cut on `ax`, on the host if whole.
+fn packed_cut(
+    offer: &dyn tessera_checkpoint::Offer,
+    form: &dyn tessera_engine::form::Load,
+    name: &str,
+    member: &[usize],
+    (ax, first, count): (u32, usize, usize),
+) -> std::result::Result<Vec<u8>, tessera_checkpoint::Error> {
+    let got = offer.packed_axis(name, ax, (first, count))?;
+    let ax = ax as usize;
+    if got.len() != form.bytes_shape(member) || count == member[ax] {
+        return Ok(got);
+    }
+    let outer = member[..ax].iter().product();
+    let dims = [outer, member[ax], member[ax + 1..].iter().product()];
+    form.share(&got, dims, [first, count]).ok_or_else(|| {
+        tessera_checkpoint::Error::DType(format!("{name} cannot be cut on axis {ax}"))
+    })
 }
 
 /// Reads a slice's floats, optionally cut to rows or share.
