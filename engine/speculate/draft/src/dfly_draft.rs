@@ -248,6 +248,23 @@ impl DflyDrafter {
         self.kv_width + self.hidden
     }
 
+    /// Ring capacity when every DFly cache uses a ring.
+    pub fn ring_cap(&self) -> Option<usize> {
+        let g = &self.core.graph;
+        if g.kept.is_empty() {
+            return None;
+        }
+        (0..g.kept.len()).try_fold(0usize, |cap, i| {
+            tessera_lower::sliding_ring(g, i as u32).map(|r| cap.max(r))
+        })
+    }
+
+    /// Attention window when every DFly cache uses a ring.
+    pub fn ring_window(&self) -> Option<usize> {
+        let cap = self.ring_cap()?;
+        Some(cap.saturating_sub(tessera_lower::sliding_ring_slack(&self.core.graph)))
+    }
+
     /// Runs one DFly batch step, voting on prep when ranked.
     pub fn step_batch_synced(
         &mut self,

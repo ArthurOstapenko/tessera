@@ -36,7 +36,7 @@ pub use mtp_headless::{
     BatchDrafts, draft_batch_headless, flush_mtp, run_first_batch, split_tail_prefill,
     warm_batch_ple,
 };
-pub use solo_pool::SoloPool;
+pub use solo_pool::{PagedPool, SoloPool};
 pub use speculate::{Drafter, TapJob};
 pub use tessera_engine_hooks::DraftProbe;
 use tessera_speculate_core::spec_len;
@@ -270,15 +270,35 @@ macro_rules! spec_entry {
     (
         $ty:ty,
         $policy:ty,
-        $field:ident $(=> $setter:ident)? $(, gumbel = $gumbel:ident $(, draft_temp_cap = $cap:ident $(, tree = $tree:ident)?)?)?,
+        $field:ident $(, boot = $boot:ident)? $(, gumbel = $gumbel:ident $(, draft_temp_cap = $cap:ident $(, tree = $tree:ident)?)?)?,
         |$this:ident, $target:ident, $req:ident, $p:ident, $emit:ident| $body:expr
     ) => {
         impl<'a> $ty {
             $(
                 /// Configures adaptive or truncated draft length selection.
-                pub fn $setter(mut self, $field: $policy) -> Self {
-                    self.$field = $field;
+                pub fn with_spec_len(
+                    mut self,
+                    spec_len: tessera_speculate_core::spec_len::SpecLen,
+                ) -> Self {
+                    self.$boot = spec_len.clone();
+                    self.$field.spec = spec_len;
                     self
+                }
+
+                /// Takes runtime speculation knobs.
+                pub fn with_knobs(
+                    mut self,
+                    knob: impl Fn(&str, &str) -> Option<usize>,
+                ) -> Self {
+                    self.$field.apply_knobs(&self.$boot, &knob);
+                    self
+                }
+
+                /// Swaps live knobs without dropping timing state.
+                pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs) {
+                    self.target.set_knobs(knobs);
+                    self.$field
+                        .apply_knobs(&self.$boot, &|k, n| self.target.knob(k, n));
                 }
             )?
 

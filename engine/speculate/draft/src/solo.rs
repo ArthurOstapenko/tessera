@@ -1,8 +1,8 @@
 //! Solo SPMD speculative loop and its request wire.
 
-use crate::SoloPool;
 use crate::solo_pool::map_solo_lanes;
 use crate::spec_len::SpecStats;
+use crate::{PagedPool, SoloPool};
 use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::lanes::Lanes;
@@ -254,16 +254,34 @@ pub trait SoloDraft {
         Ok(false)
     }
 
+    /// Single drafter, pool tracker, and cap backing this runner.
+    fn solo_pool(&mut self) -> Option<(&mut dyn PagedPool, &mut Option<SoloPool>, &mut usize)> {
+        None
+    }
+
     /// Lowers the drafter's context cap after target KV growth OOM.
-    fn set_max_ctx(&mut self, _max_ctx: usize) {}
+    fn set_max_ctx(&mut self, max_ctx: usize) {
+        if let Some((_, _, cap)) = self.solo_pool() {
+            *cap = (*cap).min(max_ctx);
+        }
+    }
 
     /// Binds dynamic paged KV pool state for the drafter.
-    fn init_pool(&mut self, _target: &mut dyn Hooks, _target_max_ctx: usize) -> Result<(), Error> {
+    fn init_pool(&mut self, _target: &mut dyn Hooks, target_max_ctx: usize) -> Result<(), Error> {
+        if let Some((drafter, slot, cap)) = self.solo_pool() {
+            let pool = SoloPool::bind_drafter(drafter);
+            *cap = (*cap).min(target_max_ctx).min(pool.max_ctx);
+            *slot = Some(pool);
+        }
         Ok(())
     }
 
     /// Toggles caller-managed dynamic pool mode on the drafter.
-    fn set_managed_pool(&mut self, _managed: bool) {}
+    fn set_managed_pool(&mut self, managed: bool) {
+        if let Some((drafter, _, _)) = self.solo_pool() {
+            drafter.pool_set_managed(managed);
+        }
+    }
 
     /// Takes `(tap_addr, elem_bytes)` when verify taps are ready.
     fn on_taps(&mut self, _addr: u64, _elem_bytes: usize) -> Result<(), Error> {

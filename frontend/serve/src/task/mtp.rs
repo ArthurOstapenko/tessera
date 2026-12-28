@@ -305,15 +305,18 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         .chunk(o.max_batch_rows)
         .min(engine.context().min(256));
     check_lowering(o, &mut engine, Some(mtp_warm_rows(slots, depth, own, cap)))?;
-    let (served, _) = serving(
+    let (served, tuner) = serving(
         load,
         b.mode,
         &mut engine,
         (target, &recipe),
         None,
         s,
-        (batched, None),
+        (batched, Some(ReloadMode::LiveOnly)),
     )?;
+    if let Some(t) = &tuner {
+        t.set_draft_k(load.count("--spec-len", dk).min(dk));
+    }
     let adp = auto_dflash_adaptive(
         slots,
         load.on("--spec-len"),
@@ -327,22 +330,46 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     };
     let sl = fine_conf(spec_len(load, dk, cost, false, adp));
     let err = |e: tessera_engine::Error| e.to_string();
+    let knob = engine.knob_reader();
+    let modes = mode_tokens(&served.generate);
     if batched {
         let mut batch = BatchDfly::new(&mut engine, &mut drafter)
             .map_err(err)?
             .with_spec_len(sl)
-            .with_mode_tokens(mode_tokens(&served.generate));
+            .with_knobs(knob)
+            .with_mode_tokens(modes);
         if let Some(rows) = o.max_batch_rows {
             batch = batch.with_prefill_chunk(rows);
         }
-        if load.on("--reuse-prefix") && !batch.reuse() {
+        if load.on("--reuse-prefix") && !batch.reuse() && !o.ranks.follows() {
             eprintln!("warning: prefix reuse is off for the dfly drafter");
         }
-        drive_batch(load, &mut batch, served)?;
+        if o.ranks.follows() {
+            load.ready();
+            return batch.follow().map_err(err);
+        }
+        let _abort = tuner.as_deref().map(Tuner::guard);
+        let mut jobs = served.queue(load);
+        while let Some(asked) = drive_tuned(
+            &mut batch,
+            &mut jobs,
+            tuner.as_deref(),
+            load.priority.as_ref(),
+        )? {
+            if !asked.live {
+                break;
+            }
+            let t0 = Instant::now();
+            batch.apply_knobs(&asked.recipe.shape, o.max_batch_rows);
+            if let Some(t) = &tuner {
+                t.loaded_live(&asked.recipe, t0.elapsed().as_secs_f64());
+            }
+        }
     } else {
         let mut spec = DflySpeculate::new(&mut engine, &mut drafter)
             .map_err(err)?
-            .with_spec_len(sl);
+            .with_spec_len(sl)
+            .with_knobs(knob);
         if let Some(rows) = o.max_batch_rows {
             spec = spec.with_prefill_chunk(rows);
         }
@@ -350,7 +377,19 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
             load.ready();
             return spec.follow().map_err(err);
         }
-        serve(load, &settings, served, "dfly", &mut spec)?;
+        let _abort = tuner.as_deref().map(Tuner::guard);
+        let mut jobs = served.queue(load);
+        let tag = ("dfly", o.ranks.alone());
+        while let Some(asked) = serve_tuned(s, &mut jobs, tuner.as_deref(), tag, &mut spec)? {
+            if !asked.live {
+                break;
+            }
+            let t0 = Instant::now();
+            spec.apply_knobs(&asked.recipe.shape);
+            if let Some(t) = &tuner {
+                t.loaded_live(&asked.recipe, t0.elapsed().as_secs_f64());
+            }
+        }
     }
     let _ = engine.dismiss();
     Ok(())

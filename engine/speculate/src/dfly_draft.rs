@@ -3,51 +3,46 @@
 use crate::SpecStats;
 use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::spec_entry;
+use crate::spec_loop::{check_solo_init, spec_entry};
+use crate::suffix::MtpPolicy;
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
-use tessera_speculate_core::follow::{
-    check_solo_pair, solo_local_bad, solo_max_ctx, solo_target_unmanaged,
-};
-use tessera_speculate_draft::{DflyDrafter, SoloPool};
+use tessera_speculate_core::follow::{check_solo_pair, solo_max_ctx, solo_target_unmanaged};
+use tessera_speculate_draft::{DflyDrafter, PagedPool, SoloPool};
 
 /// Built-in Hy4-flash DFly2 speculative decoding over a tapped target.
 pub struct DflySpeculate<'a> {
     target: &'a mut dyn Hooks,
     drafter: &'a mut DflyDrafter,
-    spec_len: SpecLen,
+    boot_spec: SpecLen,
+    policy: MtpPolicy,
     prefill_chunk: Option<usize>,
 }
 
 impl<'a> DflySpeculate<'a> {
     /// Pairs a tapped Hy4-flash target with its built-in DFly2 drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut DflyDrafter) -> Result<Self, Error> {
-        if target.rank().is_none() {
-            check_solo_pair(
-                target,
-                drafter.tap_width(),
-                None,
-                Some(drafter.draft_k()),
-                false,
-            )?;
-            if solo_local_bad(target, drafter.solo_unmanaged()) {
-                return Err(Error::Rows);
-            }
-        }
+        check_solo_init(
+            target,
+            drafter.tap_width(),
+            (None, Some(drafter.draft_k()), false),
+            drafter.solo_unmanaged(),
+        )?;
         let cost = if drafter.has_conf() {
             CostModel::dflash()
         } else {
             CostModel::mtp()
         };
-        let spec_len = SpecLen::fixed(drafter.draft_k())
+        let spec = SpecLen::fixed(drafter.draft_k())
             .with_cost(cost)
             .with_block_draft();
         Ok(Self {
             target,
             drafter,
-            spec_len,
+            boot_spec: spec.clone(),
+            policy: MtpPolicy::new(spec),
             prefill_chunk: None,
         })
     }
@@ -58,7 +53,13 @@ pub fn dfly_ring_slack(drafter: &DflyDrafter) -> usize {
     tessera_lower::sliding_ring_slack(&drafter.core.graph)
 }
 
-spec_entry!(DflySpeculate<'a>, SpecLen, spec_len => with_spec_len, |s, target, req, spec, emit| run_dfly(target, s.drafter, req, spec, emit));
+spec_entry!(
+    DflySpeculate<'a>,
+    MtpPolicy,
+    policy,
+    boot = boot_spec,
+    |s, target, req, pol, emit| run_dfly(target, s.drafter, req, pol, emit)
+);
 
 struct DflyState {
     pending_start: u32,
@@ -75,6 +76,8 @@ struct DflySolo<'a> {
     mrope_delta: i32,
     wants: Wants,
     spec: Option<SpecLen>,
+    draft_off: bool,
+    ring_window: Option<usize>,
     pool: Option<SoloPool>,
 }
 
@@ -87,10 +90,11 @@ impl DflySolo<'_> {
 fn run_dfly(
     target: &mut dyn Hooks,
     drafter: &mut DflyDrafter,
-    req: SpecReq,
-    spec: SpecLen,
+    mut req: SpecReq,
+    pol: MtpPolicy,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
+    req.residual = pol.residual;
     let (lim, bad) = (solo_max_ctx(target), solo_target_unmanaged(target));
     let max_ctx = drafter.map_solo_cap(target, lim, bad)?;
     check_solo_pair(
@@ -107,12 +111,15 @@ fn run_dfly(
         .map_or(0, |v| v.mrope_at(p_len)[0] as i32 - p_len as i32);
     target.set_slot_visual_local(0, visual);
     let wants = drafter.draft_wants();
+    let ring_window = drafter.ring_window();
     let mut solo = DflySolo {
         d: drafter,
         max_ctx,
         mrope_delta,
         wants,
-        spec: Some(spec),
+        spec: Some(pol.spec),
+        draft_off: pol.draft_off,
+        ring_window,
         pool: None,
     };
     run_solo(target, &mut solo, req, emit)
@@ -121,20 +128,16 @@ fn run_dfly(
 impl SoloDraft for DflySolo<'_> {
     type State = DflyState;
 
-    fn set_max_ctx(&mut self, max_ctx: usize) {
-        self.max_ctx = self.max_ctx.min(max_ctx);
+    fn needs_chunk_taps(&self, pos: usize, len: usize, prompt_len: usize) -> bool {
+        if self.draft_off {
+            return false;
+        }
+        self.ring_window
+            .is_none_or(|w| pos + len > prompt_len.saturating_sub(w))
     }
 
-    fn init_pool(&mut self, _t: &mut dyn Hooks, target_max_ctx: usize) -> Result<(), Error> {
-        self.set_max_ctx(target_max_ctx);
-        let pool = SoloPool::bind_drafter(self.d);
-        self.max_ctx = self.max_ctx.min(pool.max_ctx);
-        self.pool = Some(pool);
-        Ok(())
-    }
-
-    fn set_managed_pool(&mut self, managed: bool) {
-        self.d.set_managed_pool(managed);
+    fn solo_pool(&mut self) -> Option<(&mut dyn PagedPool, &mut Option<SoloPool>, &mut usize)> {
+        Some((self.d, &mut self.pool, &mut self.max_ctx))
     }
 
     fn on_chunk(
@@ -186,6 +189,10 @@ impl SoloDraft for DflySolo<'_> {
         (start, bonus_tok, rem): (usize, u32, usize),
         _: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
+        if self.draft_off {
+            st.last_lp = None;
+            return Ok(None);
+        }
         let need = start + self.d.block();
         if rem == 0 {
             let end = (st.pending_start as usize + st.pending_len).max(need);

@@ -2,10 +2,10 @@
 
 use crate::batch_spec::tuned::draft_temp_cap_of;
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::{run_dflash_req, spec_entry};
-use crate::suffix::{DEFAULT_WIDE_CONF, MtpPolicy, SuffixCfg};
+use crate::spec_loop::{check_solo_init, run_dflash_req, spec_entry};
+use crate::suffix::MtpPolicy;
 use tessera_engine_hooks::{Error, Hooks};
-use tessera_speculate_core::follow::{SoloKept, check_solo_pair, solo_local_bad};
+use tessera_speculate_core::follow::SoloKept;
 use tessera_speculate_draft::Drafter;
 use tessera_speculate_tree::TreeConfig;
 
@@ -26,12 +26,12 @@ pub struct Speculate<'a> {
 impl<'a> Speculate<'a> {
     /// Pairs a tapped target engine with its DFlash drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
-        if target.rank().is_none() {
-            check_solo_pair(target, drafter.tap_width(), None, None, false)?;
-            if solo_local_bad(target, drafter.paged_unmanaged()) {
-                return Err(Error::Rows);
-            }
-        }
+        check_solo_init(
+            target,
+            drafter.tap_width(),
+            (None, None, false),
+            drafter.paged_unmanaged(),
+        )?;
         let spec = SpecLen::fixed(drafter.max_draft_k(false))
             .with_cost(CostModel::dflash())
             .with_block_draft();
@@ -39,13 +39,7 @@ impl<'a> Speculate<'a> {
             target,
             drafter,
             boot_spec: spec.clone(),
-            policy: MtpPolicy {
-                spec,
-                suffix: SuffixCfg::default(),
-                draft_off: false,
-                residual: true,
-                wide_conf: DEFAULT_WIDE_CONF,
-            },
+            policy: MtpPolicy::new(spec),
             prefill_chunk: None,
             gumbel_coupled: false,
             draft_temp_cap: None,
@@ -64,28 +58,27 @@ impl<'a> Speculate<'a> {
 
     /// Takes runtime speculation knobs.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
-        let live = read_live(&self.boot_spec, &knob);
-        self.set_live(live);
+        apply_dflash_live(
+            &mut self.policy,
+            &self.boot_spec,
+            (&mut self.gumbel_coupled, &mut self.draft_temp_cap),
+            &knob,
+        );
         self.dflash_overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self.tree = TreeConfig::from_knobs(&knob).filter(|c| c.budget > 1);
         self
     }
 
-    fn set_live(&mut self, (mut spec, suffix, gumbel, cap, off, residual, wide_conf): LiveSpec) {
-        spec.sync_timing(self.policy.spec.timing());
-        self.policy.spec = spec;
-        self.policy.suffix = suffix;
-        self.policy.draft_off = off;
-        self.policy.residual = residual;
-        self.policy.wide_conf = wide_conf;
-        (self.gumbel_coupled, self.draft_temp_cap) = (gumbel, cap);
-    }
-
     /// Swaps live knobs in place without dropping timing state.
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs) {
         self.target.set_knobs(knobs);
-        let live = read_live(&self.boot_spec, &|k, n| self.target.knob(k, n));
-        self.set_live(live);
+        let knob = |k: &str, n: &str| self.target.knob(k, n);
+        apply_dflash_live(
+            &mut self.policy,
+            &self.boot_spec,
+            (&mut self.gumbel_coupled, &mut self.draft_temp_cap),
+            &knob,
+        );
     }
 
     /// Keeps rows for follow-up prompts. Gives whether reuse is on.
@@ -100,20 +93,15 @@ impl<'a> Speculate<'a> {
     }
 }
 
-type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool, bool, usize);
-
-fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> LiveSpec {
-    (
-        boot.tuned(knob),
-        SuffixCfg::from_knob(knob),
-        knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
-        draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0)),
-        knob("spec", "draft_mode").unwrap_or(0) == 1,
-        knob("spec", "exact_sampled").unwrap_or(0) == 0,
-        knob("spec", "wide_conf")
-            .unwrap_or(DEFAULT_WIDE_CONF)
-            .min(100),
-    )
+fn apply_dflash_live(
+    policy: &mut MtpPolicy,
+    boot: &SpecLen,
+    (gumbel, cap): (&mut bool, &mut Option<f32>),
+    knob: &impl Fn(&str, &str) -> Option<usize>,
+) {
+    policy.apply_knobs(boot, knob);
+    *gumbel = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
+    *cap = draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0));
 }
 
 spec_entry!(

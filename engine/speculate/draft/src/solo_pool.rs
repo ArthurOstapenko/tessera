@@ -35,6 +35,7 @@ pub trait PagedPool {
     fn pool_max_pages(&self) -> usize;
     fn pool_resize(&mut self, target_pages: usize) -> Result<usize, Error>;
     fn pool_set_bounds(&mut self, max_ctx: Option<usize>, cur_rows: Option<usize>);
+    fn pool_set_managed(&mut self, managed: bool);
 }
 
 macro_rules! impl_paged_pool {
@@ -61,6 +62,9 @@ macro_rules! impl_paged_pool {
                 }
                 fn pool_set_bounds(&mut self, max_ctx: Option<usize>, cur_rows: Option<usize>) {
                     self.set_solo_bounds(max_ctx, cur_rows);
+                }
+                fn pool_set_managed(&mut self, managed: bool) {
+                    self.set_managed_pool(managed);
                 }
             }
         )+
@@ -103,12 +107,12 @@ impl PoolOps for dyn Hooks + '_ {
     }
 }
 
-struct PeerOps<'a, P: PagedPool> {
+struct PeerOps<'a, P: PagedPool + ?Sized> {
     sync: &'a mut dyn Hooks,
     peer: &'a mut P,
 }
 
-impl<P: PagedPool> PoolOps for PeerOps<'_, P> {
+impl<P: PagedPool + ?Sized> PoolOps for PeerOps<'_, P> {
     fn lanes(&self) -> Option<&Lanes> {
         self.peer.pool_lanes()
     }
@@ -188,7 +192,7 @@ impl SoloPool {
     }
 
     /// Builds a solo drafter pool tracker.
-    pub fn from_pool<P: PagedPool>(pool: &P) -> Self {
+    pub fn from_pool<P: PagedPool + ?Sized>(pool: &P) -> Self {
         Self::from_parts(
             pool.pool_context(),
             pool.pool_lanes(),
@@ -197,7 +201,7 @@ impl SoloPool {
     }
 
     /// Maps slot zero on `drafter` and records its solo bounds.
-    pub fn bind_drafter<P: PagedPool>(drafter: &mut P) -> Self {
+    pub fn bind_drafter<P: PagedPool + ?Sized>(drafter: &mut P) -> Self {
         let slots = drafter.pool_slots();
         if let Some(lanes) = drafter.pool_lanes_mut() {
             map_lanes(lanes, slots);
@@ -268,7 +272,7 @@ impl SoloPool {
     }
 
     /// Grows a dynamic paged drafter pool across ranks.
-    pub fn ensure_drafter<P: PagedPool>(
+    pub fn ensure_drafter<P: PagedPool + ?Sized>(
         &mut self,
         target: &mut dyn Hooks,
         drafter: &mut P,
@@ -282,7 +286,7 @@ impl SoloPool {
     }
 
     /// Grows an optional drafter pool, capping `limit` on OOM.
-    pub fn ensure_capped<P: PagedPool>(
+    pub fn ensure_capped<P: PagedPool + ?Sized>(
         pool: &mut Option<Self>,
         target: &mut dyn Hooks,
         drafter: &mut P,

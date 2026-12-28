@@ -2,10 +2,9 @@
 
 use crate::solo::run_mtp_req;
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::spec_entry;
-use crate::suffix::{DEFAULT_WIDE_CONF, MtpPolicy, SuffixCfg};
+use crate::spec_loop::{check_solo_init, spec_entry};
+use crate::suffix::MtpPolicy;
 use tessera_engine_hooks::{Error, Hooks};
-use tessera_speculate_core::follow::{check_solo_pair, solo_local_bad};
 use tessera_speculate_draft::MtpDrafter;
 
 /// Native MTP speculative decoding over a target and MTP pair.
@@ -24,12 +23,12 @@ impl<'a> MtpSpeculate<'a> {
         drafter: &'a mut MtpDrafter,
         depth: usize,
     ) -> Result<Self, Error> {
-        if target.rank().is_none() {
-            check_solo_pair(target, drafter.hidden(), Some(depth), None, false)?;
-            if solo_local_bad(target, drafter.solo_unmanaged()) {
-                return Err(Error::Rows);
-            }
-        }
+        check_solo_init(
+            target,
+            drafter.hidden(),
+            (Some(depth), None, false),
+            drafter.solo_unmanaged(),
+        )?;
         let spec = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
             .with_mtp_seeds();
@@ -37,13 +36,7 @@ impl<'a> MtpSpeculate<'a> {
             target,
             drafter,
             depth,
-            policy: MtpPolicy {
-                spec,
-                suffix: SuffixCfg::default(),
-                draft_off: false,
-                residual: true,
-                wide_conf: DEFAULT_WIDE_CONF,
-            },
+            policy: MtpPolicy::new(spec),
             prefill_chunk: None,
         })
     }
@@ -56,10 +49,8 @@ impl<'a> MtpSpeculate<'a> {
 
     /// Takes runtime speculation knobs.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
-        self.policy.spec = self.policy.spec.tuned(&knob);
-        self.policy.suffix = SuffixCfg::from_knob(&knob);
-        self.policy.draft_off = knob("spec", "draft_mode").unwrap_or(0) == 1;
-        self.policy.residual = knob("spec", "exact_sampled").unwrap_or(0) == 0;
+        let boot = self.policy.spec.clone();
+        self.policy.apply_knobs(&boot, &knob);
         self
     }
 }

@@ -2,7 +2,9 @@
 
 use super::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::dual_state::{DualState, DualStep};
-use crate::{Drafter, MtpDrafter, SoloPool, draft_mtp, split_tail_prefill, warm_solo_ple};
+use crate::{
+    Drafter, MtpDrafter, PagedPool, SoloPool, draft_mtp, split_tail_prefill, warm_solo_ple,
+};
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf, TapsIn, split_taps};
 use tessera_lower::Wants;
@@ -203,20 +205,8 @@ impl SoloDraft for MtpSolo<'_> {
         st.suffix.split_counts(spec_n, spec_acc)
     }
 
-    fn set_max_ctx(&mut self, max_ctx: usize) {
-        self.max_ctx = self.max_ctx.min(max_ctx);
-    }
-
-    fn init_pool(&mut self, _target: &mut dyn Hooks, target_max_ctx: usize) -> Result<(), Error> {
-        self.set_max_ctx(target_max_ctx);
-        let pool = SoloPool::bind_drafter(self.drafter);
-        self.max_ctx = self.max_ctx.min(pool.max_ctx);
-        self.pool = Some(pool);
-        Ok(())
-    }
-
-    fn set_managed_pool(&mut self, managed: bool) {
-        self.drafter.set_managed_pool(managed);
+    fn solo_pool(&mut self) -> Option<(&mut dyn PagedPool, &mut Option<SoloPool>, &mut usize)> {
+        Some((self.drafter, &mut self.pool, &mut self.max_ctx))
     }
 
     fn on_chunk(

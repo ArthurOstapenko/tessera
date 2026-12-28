@@ -879,6 +879,30 @@ pub struct MtpPolicy {
 }
 
 impl MtpPolicy {
+    /// Builds the default policy for `spec`.
+    pub fn new(spec: SpecLen) -> Self {
+        Self {
+            spec,
+            suffix: SuffixCfg::default(),
+            draft_off: false,
+            residual: true,
+            wide_conf: DEFAULT_WIDE_CONF,
+        }
+    }
+
+    /// Applies runtime speculation knobs from `boot`, keeping timing.
+    pub fn apply_knobs(&mut self, boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) {
+        let mut spec = boot.tuned(knob);
+        spec.sync_timing(self.spec.timing());
+        self.spec = spec;
+        self.suffix = SuffixCfg::from_knob(knob);
+        self.draft_off = knob("spec", "draft_mode").unwrap_or(0) == 1;
+        self.residual = knob("spec", "exact_sampled").unwrap_or(0) == 0;
+        self.wide_conf = knob("spec", "wide_conf")
+            .unwrap_or(DEFAULT_WIDE_CONF)
+            .min(100);
+    }
+
     /// Returns a fresh per-request policy clone.
     pub fn fresh(&self) -> Self {
         Self {

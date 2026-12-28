@@ -19,6 +19,7 @@ use crate::batch_dual::{
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::StepTiming;
+use crate::suffix::SuffixState;
 use crate::{CostModel, DflyDrafter, SpecLen, SpecStats, dfly_ring_slack};
 use std::time::Instant;
 
@@ -51,17 +52,41 @@ pub struct DflyJob {
 pub struct Dfly<'a> {
     pub(crate) drafter: &'a mut DflyDrafter,
     snaps: SlotSnaps,
-    /// End of the rows each slot fed to the drafter.
     pub(crate) fed: Vec<usize>,
-    /// End of the drafter ring rows each slot wrote.
+    valid_from: Vec<usize>,
     pub(crate) peak: Vec<usize>,
-    /// Whether drafter rows follow kept rows on reuse.
+    ring_cap: Option<usize>,
+    ring_window: Option<usize>,
     follows: bool,
     timing: StepTiming,
 }
 
 /// Batched multi-slot Hy4 DFly2 speculative decoder.
 pub type BatchDfly<'a> = Round<'a, Dfly<'a>>;
+
+impl<'a> Round<'a, Dfly<'a>> {
+    /// Takes runtime knobs. `--max-batch-rows` goes after.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.core.tune(&knob);
+        self.cfg.tune_spec_len(&knob);
+        self.draft.timing = *self.cfg.spec_len.timing();
+        self
+    }
+
+    /// Swaps live knobs in place without dropping batch state.
+    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
+        self.core.apply_knobs(knobs, chunk);
+        let mut next = self
+            .cfg
+            .boot_spec
+            .tuned(&|k, n| self.core.target.knob(k, n));
+        next.sync_timing(&self.draft.timing);
+        if next != self.cfg.spec_len {
+            self.cfg.apply_spec_len(next);
+            self.cfg.spec_sync = true;
+        }
+    }
+}
 
 impl Dfly<'_> {
     pub(crate) fn step(
@@ -110,16 +135,36 @@ impl Dfly<'_> {
         })
     }
 
+    fn keep_window(r: &BatchDfly<'_>) -> Option<usize> {
+        if r.exact_reuse() {
+            r.draft.ring_cap
+        } else {
+            r.draft.ring_window
+        }
+    }
+
+    fn ingests(r: &BatchDfly<'_>, s: &Prefill<i32>, end: usize) -> bool {
+        let n = s.request.tokens.len();
+        !r.core.draft_off
+            && s.request.max_tokens > 1
+            && n <= r.core.max_ctx
+            && Self::keep_window(r).is_none_or(|keep| end > n.saturating_sub(keep))
+    }
+
     /// Keeps rows and snaps up to the drafter's fed end.
     fn free_slot(r: &mut BatchDfly<'_>, slot: u32, mut history: Vec<u32>) {
         let (len, fed) = (history.len(), r.draft.fed[slot as usize]);
         assert!(fed <= len, "drafter fed {fed} rows past history {len}");
+        let valid_from = r.draft.valid_from[slot as usize];
+        let need_from = Self::keep_window(r).map_or(0, |keep| len.saturating_sub(keep));
+        let ring_ok = fed == len && valid_from <= need_from;
         let written = r.draft.peak[slot as usize].max(len);
-        // Exact state is at the tail end. Lag keeps none.
+        // Exact state sits at the tail. Lag keeps none.
         let keep = match r.exact_reuse() {
-            true if fed == len => len,
+            true if ring_ok => len,
             true => 0,
-            false => fed,
+            false if valid_from == 0 => fed,
+            false => 0,
         };
         history.truncate(keep);
         let mut snaps = r.draft.snaps.take(slot);
@@ -285,11 +330,15 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         )?;
         core.cap_slack(slack);
         let slots = drafter.slots();
+        let (ring_cap, ring_window) = (drafter.ring_cap(), drafter.ring_window());
         let draft = Self {
             drafter,
             snaps: SlotSnaps::new(slots),
             fed: vec![0; slots],
+            valid_from: vec![0; slots],
             peak: vec![0; slots],
+            ring_cap,
+            ring_window,
             follows,
             timing: StepTiming::default(),
         };
@@ -304,11 +353,22 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         dual_ensure_pages(&mut r.core, r.draft.drafter, rows)
     }
 
+    fn taps_at(r: &BatchDfly<'a>, s: &Prefill<i32>, end: usize) -> bool {
+        end == s.request.tokens.len() || Self::ingests(r, s, end)
+    }
+
     fn launch(
         r: &mut BatchDfly<'a>,
         rows: &[Row],
         packed: &[Packed<i32>],
     ) -> Res<Option<Launched>> {
+        let need_taps = packed
+            .iter()
+            .any(|s| Self::taps_at(r, &s.seq, s.pos0 + s.len));
+        if !need_taps {
+            r.core.target.fill_local(rows)?;
+            return Ok(None);
+        }
         let finals = packed
             .iter()
             .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len());
@@ -330,14 +390,21 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     }
 
     fn feed(r: &mut BatchDfly<'a>, s: &Packed<i32>, taps: Option<&mut TapsBuf>) -> Res<()> {
+        let n = s.seq.request.tokens.len();
+        let end = s.pos0 + s.len;
+        Self::save_snap(r, s.seq.slot, (end, n))?;
+        let slot = s.seq.slot as usize;
+        if !Self::ingests(r, &s.seq, end) {
+            if r.draft.fed[slot] == s.pos0 {
+                r.draft.fed[slot] = end;
+                r.draft.valid_from[slot] = end;
+            }
+            return Ok(());
+        }
         let Some(taps) = taps else {
             return Ok(());
         };
-        let end = s.pos0 + s.len;
-        Self::save_snap(r, s.seq.slot, (end, s.seq.request.tokens.len()))?;
-        let slot = s.seq.slot as usize;
-        if r.draft.fed[slot] == s.pos0 && s.seq.request.tokens.len() <= r.core.max_ctx && s.len > 0
-        {
+        if r.draft.fed[slot] == s.pos0 && n <= r.core.max_ctx && s.len > 0 {
             let tap_w = r.cfg.tap_width;
             if Self::try_slot_pages(r, s.seq.slot, end, Some((taps, tap_w)))? {
                 let seq = DflySeq {
@@ -358,7 +425,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
 
     fn activate(
         r: &mut BatchDfly<'a>,
-        act: ActiveSeq,
+        mut act: ActiveSeq,
         mdelta: i32,
         (pos0, off, len): At,
         _taps: &TapsBuf,
@@ -367,13 +434,25 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         if act.live.is_none() {
             Self::save_snap(r, act.slot, (act.start, act.start))?;
         }
+        let suf_cfg = r
+            .core
+            .suffix
+            .when(act.guided.is_none() && act.request.min_tokens == 0);
+        act.suffix = SuffixState::new(suf_cfg, &act.history);
         let draft_k = r.draft.drafter.draft_k();
-        let avail = act.room(r.core.max_ctx).min(draft_k);
+        let avail = if r.core.draft_off {
+            0
+        } else {
+            act.room(r.core.max_ctx)
+                .min(draft_k)
+                .min(r.cfg.spec_len.max_k())
+        };
         let spec = r.cfg.spec_len.fresh();
         let mut rates = r.cfg.adaptive.new_slot();
         rates.scan(r.cfg.adaptive.tokens(), &[act.anchor]);
         let active_idx = r.active.len();
-        let job = (avail > 0
+        let job = (!r.core.draft_off
+            && avail > 0
             && r.draft.fed[act.slot as usize] == pos0
             && act.start + r.draft.drafter.block() <= r.core.max_ctx)
             .then_some(DflyJob {
@@ -400,6 +479,12 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         Ok(job)
     }
 
+    fn trim(r: &mut BatchDfly<'a>) -> bool {
+        r.active
+            .iter_mut()
+            .fold(false, |t, s| t | s.seq.suffix.trim(&mut s.seq.drafts))
+    }
+
     fn draft(
         r: &mut BatchDfly<'a>,
         jobs: Vec<DflyJob>,
@@ -414,6 +499,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
 
     fn drop_slot(r: &mut BatchDfly<'a>, slot: u32) {
         r.draft.fed[slot as usize] = 0;
+        r.draft.valid_from[slot as usize] = 0;
         r.draft.peak[slot as usize] = 0;
         let _ = r.draft.snaps.take(slot);
         r.core.retire(slot, Vec::new(), None);
@@ -456,6 +542,11 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             return Err(err);
         }
         r.draft.fed[item.slot as usize] = skip;
+        r.draft.valid_from[item.slot as usize] = if skip == 0 {
+            0
+        } else {
+            Self::keep_window(r).map_or(0, |keep| skip.saturating_sub(keep))
+        };
         r.draft.peak[item.slot as usize] = skip;
         notify_kept(&mut item.sink, skip);
         let d = item.mrope_delta;
@@ -492,8 +583,15 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         _taps: &TapsBuf,
         _host: &mut Host,
     ) -> Res<Option<DflyJob>> {
+        if r.core.draft_off {
+            return Ok(None);
+        }
         let (draft_k, item) = (r.draft.drafter.draft_k(), &r.active[i]);
-        let avail = item.seq.room(r.core.max_ctx).min(draft_k);
+        let avail = item
+            .seq
+            .room(r.core.max_ctx)
+            .min(draft_k)
+            .min(r.cfg.spec_len.max_k());
         if avail == 0 && !(r.reuse || item.seq.live.is_some()) {
             return Ok(None);
         }
@@ -501,6 +599,9 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     }
 
     fn ended(r: &BatchDfly<'a>, v: (usize, &Verified)) -> Res<Option<DflyJob>> {
+        if r.core.draft_off {
+            return Ok(None);
+        }
         Ok(Self::job(r, v, 0).filter(|_| r.reuse || r.active[v.0].seq.live.is_some()))
     }
 
@@ -589,6 +690,28 @@ impl<'a> Dfly<'a> {
             at = end;
         }
         Self::assign_drafts(r, &run, raw, finished);
+        let dead = finished.map_or(0, |f| f.iter().filter(|&&b| b).count());
+        let (live, cap) = (
+            r.active.len().saturating_sub(dead),
+            r.core
+                .slack
+                .min(r.draft.drafter.context())
+                .saturating_sub(1),
+        );
+        for job in run.iter().filter(|j| j.avail > 0) {
+            let slim = r
+                .core
+                .suffix_room(&r.active[job.active_idx].seq, live)
+                .min(cap);
+            let it = &mut r.active[job.active_idx];
+            let lp = (!it.d.draft_lps.is_empty()).then_some(it.d.draft_lps.as_slice());
+            let s = &mut it.seq;
+            s.suffix.stitch(
+                (&s.history, &[s.anchor]),
+                &mut s.drafts,
+                (&it.spec, lp, slim),
+            );
+        }
         Ok(draft_ms)
     }
 
@@ -617,7 +740,8 @@ impl<'a> Dfly<'a> {
             .zip(&raw)
             .map(|(job, (d, lp))| {
                 let it = &r.active[job.active_idx];
-                (&it.rates, &it.spec, d.len().min(job.avail), lp.as_deref())
+                let avail = d.len().min(job.avail).min(it.spec.max_k());
+                (&it.rates, &it.spec, avail, lp.as_deref())
             })
             .collect();
         let ks = alloc_batch_drafts(&mut r.cfg.adaptive, fixed, &items);

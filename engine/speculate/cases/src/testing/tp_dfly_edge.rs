@@ -2,21 +2,22 @@
 use super::drive::{Lockstep, Solo};
 use super::ranks;
 use super::tp_kv_grow::{
-    DflyTp, dflash_pair, dflash_rank, dfly_graphs, dfly_pair_ext, dfly_rank, done_sink, greedy,
-    load_dfly, lockstep, mtp_pair, mtp_rank, open_target, paged_recipe, ramp, rejects, run_dfly_tp,
-    tier,
+    DflyTp, dflash_pair, dflash_rank, dfly_graphs, dfly_pair, dfly_pair_ext, dfly_rank, done_sink,
+    greedy, load_dfly, lockstep, mtp_pair, mtp_rank, open_target, paged_recipe, ramp, rejects,
+    run_dfly_tp, tier,
 };
 use crate::testing::run_all;
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, image, req, two_place,
+    collect_ids, float_weights, gen_ids, host_settings, image, open_on, req, two_place,
 };
 use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings};
 use tessera_engine_hooks::{Error, Hooks, TapsIn};
 use tessera_graph::DType;
+use tessera_models::hy4::Config;
 use tessera_run::{Error as RunError, Sum};
 use tessera_speculate::{
     BatchDFlash, BatchDfly, BatchMtp, DflyDrafter, DflySpeculate, Drafter, MtpDrafter,
-    MtpSpeculate, Speculate,
+    MtpSpeculate, SlotDraft, SpecLen, SpecStats, Speculate,
 };
 /// Token ids of an answer and whether it finished.
 fn toks_done(evs: &[Event]) -> (Vec<u32>, bool) {
@@ -489,4 +490,282 @@ pub fn tp_solo_preflight() {
     // Equal-length permuted D2T tables reject in solo preflight.
     super::tp_solo_edge::assert_d2t_perm_rejected(true);
     assert!(t0.elapsed().as_secs() < 5);
+}
+
+pub fn dfly_open_pair(
+    g: (Graph, Graph),
+    c: (usize, u32, u64, u64),
+    o: (&Recipe, &Settings),
+) -> (Engine, DflyDrafter) {
+    let ((tg, dg), (ctx, mask, ts, ds), (r, s)) = (g, c, o);
+    let te = open_on(tg, None, (ctx, r, s), (ts, false));
+    let mut dr = DflyDrafter::open(dg.clone(), ctx, mask, r, s).unwrap();
+    load_dfly(&mut dr, &float_weights(&dg, ds));
+    (te, dr)
+}
+pub fn dfly_batch<'a>(t: &'a mut Engine, d: &'a mut DflyDrafter, k: usize) -> BatchDfly<'a> {
+    BatchDfly::new(t, d)
+        .unwrap()
+        .with_spec_len(SpecLen::fixed(k))
+        .with_prefill_chunk(4)
+}
+fn dfly_one(b: &mut BatchDfly<'_>, q: Request) -> Vec<Event> {
+    run_all(b, vec![q]).remove(0)
+}
+pub fn dfly_solo_ids(spec: &mut DflySpeculate<'_>, p: &[u32], max: usize) -> Vec<u32> {
+    let mut out = vec![];
+    spec.generate(req(p, max), &mut |ev| {
+        if let Event::Token(t) = ev {
+            out.push(t);
+        }
+        true
+    })
+    .unwrap();
+    spec.settle().unwrap();
+    out
+}
+pub fn dfly_v21_pair(slots: u64) -> (Graph, Graph, Graph, tessera_models::hy4::dfly::DflyConfig) {
+    use tessera_models::hy4::{Config, dfly};
+    let (p, t, _, mut c) = dfly_pair(Config::hy4_small(), (32, 32), (2048, slots));
+    c.fusion = dfly::DflyFusion::Fuse012;
+    c.correction = dfly::DflyCorrection::Logit {
+        intermediate: c.hidden,
+        rank: 8,
+        num_slots: Some(3),
+    };
+    (c.sample_from_anchor, c.confidence) = (true, Some(dfly::DflyConfidence { with_lc: true }));
+    (p, t, dfly::stepper(&c), c)
+}
+fn dfly_adp(k: usize) -> SpecLen {
+    SpecLen::adaptive(k, tessera_speculate::CostModel::dflash())
+        .with_block_draft()
+        .with_fine_levels()
+        .with_conf_prior()
+        .with_allow_zero()
+}
+/// Turns two and four reuse turns one and three.
+pub fn dfly_batch_reuses() {
+    let ((pg, tg, dg, dc), s, first) = (
+        dfly_pair(Config::hy4_small_sparse(), (4096, 4096), (8, 2)),
+        Settings::default(),
+        [1, 3, 5, 7, 9, 11],
+    );
+    let mut base = open_on(pg, None, (4096, &Recipe::default(), &s), (11, false));
+    let ids = gen_ids(&mut base, req(&first, 12));
+    let mut asks = vec![(first.to_vec(), 12), ([&first[..], &ids, &[9]].concat(), 4)];
+    let mut want = super::greedy_answers(&mut base, &asks);
+    let cut = want[0][..5].to_vec();
+    let next = ([&first[..], &cut, &[9]].concat(), 4);
+    want.extend([cut, gen_ids(&mut base, req(&next.0, 4))]);
+    asks.extend([(first.to_vec(), 12), next]);
+    for (is_paged, r) in [(false, Recipe::default()), (true, paged_recipe())] {
+        let (mut te, mut dr) = dfly_open_pair(
+            (tg.clone(), dg.clone()),
+            (4096, dc.mask_token, 11, 38),
+            (&r, &s),
+        );
+        assert_eq!(
+            (te.lanes().is_some(), dr.lanes().is_none()),
+            (is_paged, true)
+        );
+        assert!(tessera_speculate::dfly_ring_slack(&dr) < usize::MAX);
+        let mut b = dfly_batch(&mut te, &mut dr, dc.draft_k as usize);
+        assert!(b.reuse());
+        let mut kept = Vec::new();
+        for (n, ((p, max), w)) in asks.iter().zip(&want).enumerate() {
+            let stop = want[0][5..6].repeat(usize::from(n == 2));
+            let evs = dfly_one(
+                &mut b,
+                Request {
+                    stop,
+                    ..req(p, *max)
+                },
+            );
+            assert_eq!(&collect_ids(&evs), w);
+            kept.push(super::kept_count(&evs));
+            assert!(n != 2 || matches!(&evs[evs.len() - 2], Event::Spec { accepted: 1.., .. }));
+        }
+        assert_eq!(kept, [0, 17, 4, 11]);
+        if is_paged {
+            let other = [2, 4, 6, 8, 10, 12];
+            let oe = run_all(&mut b, vec![req(&other, 6), req(&asks[1].0, 4)]);
+            assert_eq!(
+                [collect_ids(&oe[0]), collect_ids(&oe[1])],
+                [gen_ids(&mut base, req(&other, 6)), want[1].clone()]
+            );
+            assert!(super::kept_count(&oe[1]) >= 4);
+        }
+    }
+}
+/// A follower whose kept pool picks another slot fails.
+pub fn dfly_follower_slot_err() {
+    let (_, tg, dg, dc) = dfly_pair(Config::hy4_small(), (32, 32), (2048, 2));
+    let (r, s) = (paged_recipe(), Settings::default());
+    let mut te = open_on(tg, None, (32, &r, &s), (7, false));
+    let mut dr = DflyDrafter::open(dg.clone(), 32, dc.mask_token, &r, &s).unwrap();
+    let mut b = dfly_batch(&mut te, &mut dr, dc.draft_k as usize);
+    b.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
+    let adm = SlotDraft::admit_local(&mut b, false).unwrap();
+    assert!(matches!(
+        SlotDraft::admit(&mut b, adm, true),
+        Err(Error::RowPlace)
+    ));
+    let mut dense = DflyDrafter::open(dg, 32, dc.mask_token, &Recipe::default(), &s).unwrap();
+    assert!(!dfly_batch(&mut te, &mut dense, dc.draft_k as usize).reuse());
+}
+/// Prompt logprobs match plain target across `max_tokens = 0, 1, 2`.
+pub fn dfly_prompt_lp() {
+    let (pg, tg, dg, dc) = dfly_pair(Config::hy4_small(), (32, 32), (2048, 2));
+    let (r, s, p) = (paged_recipe(), Settings::default(), [1, 3, 5, 7, 9, 11]);
+    let mk = |max| Request {
+        prompt_logprobs: Some(1),
+        ..req(&p, max)
+    };
+    let plps = |evs: &[Event]| -> Vec<f32> {
+        evs.iter()
+            .flat_map(|e| match e {
+                Event::PromptLogprobs(v) => v.iter().map(|x| x.logprob).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let mut base = open_on(pg, None, (32, &Recipe::default(), &s), (7, false));
+    let mut rb = tessera_engine::Batch::new(&mut base, Box::new(tessera_engine::Fair));
+    let refs = [0, 1, 2].map(|m| tessera_engine::testing::answer(&mut rb, mk(m)));
+    let (mut te, mut dr) = dfly_open_pair((tg, dg), (32, dc.mask_token, 7, 19), (&r, &s));
+    let mut b = dfly_batch(&mut te, &mut dr, dc.draft_k as usize);
+    assert!(b.reuse());
+    for (max, want) in [0, 1, 2].into_iter().zip(&refs) {
+        let got = dfly_one(&mut b, mk(max));
+        assert_eq!(
+            (collect_ids(&got), super::kept_count(&got)),
+            (collect_ids(want), 0)
+        );
+        let (gp, wp) = (plps(&got), plps(want));
+        assert!(gp.len() == p.len() - 1 && gp.iter().zip(&wp).all(|(g, w)| (g - w).abs() < 1e-4));
+        if max == 1 {
+            let after = dfly_one(&mut b, req(&p, 4));
+            assert_eq!(
+                (super::kept_count(&after), collect_ids(&after)),
+                (0, gen_ids(&mut base, req(&p, 4)))
+            );
+        }
+    }
+}
+/// DFly v2.1 matches target in fixed, adaptive, and solo-knob modes.
+pub fn dfly_v21_matches_target() {
+    let ((pg, tg, dg, dc), s, r, p) = (
+        dfly_v21_pair(1),
+        Settings::default(),
+        Recipe::default(),
+        [1, 3, 5, 7, 9, 11],
+    );
+    let want = gen_ids(
+        &mut open_on(pg, None, (32, &r, &s), (7, false)),
+        req(&p, 10),
+    );
+    let (mut te, mut dr) = dfly_open_pair((tg, dg), (32, dc.mask_token, 7, 23), (&r, &s));
+    assert_eq!(
+        (dr.block(), dr.draft_k(), dr.has_conf()),
+        (dc.draft_k as usize, dc.draft_k as usize, true)
+    );
+    let (mut off, def) = (
+        tessera_lower::Knobs::default(),
+        tessera_lower::Knobs::default(),
+    );
+    off.parse("spec:draft_mode=1").unwrap();
+    for sl in [
+        SpecLen::fixed(dc.draft_k as usize),
+        dfly_adp(dc.draft_k as usize),
+    ] {
+        let mut sp = DflySpeculate::new(&mut te, &mut dr)
+            .unwrap()
+            .with_spec_len(sl)
+            .with_knobs(|k, n| off.get(k, n))
+            .with_prefill_chunk(4);
+        assert_eq!(dfly_solo_ids(&mut sp, &p, 10), want);
+        sp.apply_knobs(&def);
+        assert_eq!(dfly_solo_ids(&mut sp, &p, 10), want);
+    }
+}
+/// Live knobs work on `BatchDfly` without dropping timing.
+pub fn dfly_live_knobs() {
+    let parse = |s: &str| {
+        let mut k = tessera_lower::Knobs::default();
+        s.split_whitespace().for_each(|x| k.parse(x).unwrap());
+        k
+    };
+    let ((pg, tg, dg, dc), (r, s, p)) = (
+        dfly_v21_pair(2),
+        (paged_recipe(), Settings::default(), [1, 3, 5, 7, 9, 11]),
+    );
+    let want = gen_ids(
+        &mut open_on(pg, None, (32, &Recipe::default(), &s), (7, false)),
+        req(&p, 8),
+    );
+    let (off, tuned, def) = (
+        parse("spec:draft_mode=1 spec:suffix_min=0"),
+        parse("spec:draft_mode=3 spec:max_k=2 spec:lp_scale=1450 spec:suffix_max=16"),
+        tessera_lower::Knobs::default(),
+    );
+    let (mut te, mut dr) = dfly_open_pair((tg, dg), (32, dc.mask_token, 7, 41), (&r, &s));
+    let mut adp = dfly_adp(dc.draft_k as usize);
+    for _ in 0..2 {
+        adp.observe_draft(2.5);
+    }
+    let mut b = BatchDfly::new(&mut te, &mut dr)
+        .unwrap()
+        .with_spec_len(adp)
+        .with_knobs(|k, n| off.get(k, n))
+        .with_prefill_chunk(4);
+    assert!(b.reuse());
+    let e0 = dfly_one(&mut b, req(&p, 8));
+    assert!(collect_ids(&e0) == want && SpecStats::from_events(&e0).drafted == 0);
+    b.apply_knobs(&tuned, Some(4));
+    let sl = &b.cfg.spec_len;
+    assert_eq!(
+        (sl.timing().draft_ms(), sl.max_k(), sl.lp_scale_milli()),
+        (Some(2.5), 2, 1450)
+    );
+    let e1 = dfly_one(&mut b, req(&p, 8));
+    assert!(collect_ids(&e1) == want && super::kept_count(&e1) == 0);
+    b.apply_knobs(&def, Some(4));
+    let e2 = dfly_one(&mut b, req(&p, 8));
+    assert!(collect_ids(&e2) == want && SpecStats::from_events(&e2).drafted > 0);
+}
+/// Pre-window prefill skip preserves ring parity and reuse.
+pub fn dfly_window_skip() {
+    let ((pg, tg, dg, dc), r, s) = (
+        dfly_pair(Config::hy4_small_sparse(), (4096, 4096), (8, 2)),
+        Recipe::default(),
+        Settings::default(),
+    );
+    let short_p: Vec<u32> = (0..24).map(|i| (i % 13) + 1).collect();
+    let mut base = open_on(pg, None, (4096, &r, &s), (17, false));
+    let (want_s, (mut te, mut dr)) = (
+        gen_ids(&mut base, req(&short_p, 8)),
+        dfly_open_pair((tg, dg), (4096, dc.mask_token, 17, 53), (&r, &s)),
+    );
+    let cap = dr
+        .ring_cap()
+        .filter(|_| dr.ring_window() == Some(8))
+        .unwrap();
+    let mut b = dfly_batch(&mut te, &mut dr, dc.draft_k as usize);
+    assert_eq!(collect_ids(&dfly_one(&mut b, req(&short_p, 8))), want_s);
+    let long_p: Vec<u32> = (0..(cap + 64)).map(|i| ((i % 13) + 1) as u32).collect();
+    let w1 = gen_ids(&mut base, req(&long_p, 6));
+    let turn2 = [&long_p[..], &w1, &[5]].concat();
+    let w2 = gen_ids(&mut base, req(&turn2, 4));
+    let mut b = b.with_prefill_chunk(512);
+    assert!(b.reuse());
+    assert_eq!(collect_ids(&dfly_one(&mut b, req(&long_p, 6))), w1);
+    let ev2 = dfly_one(&mut b, req(&turn2, 4));
+    assert!(collect_ids(&ev2) == w2 && super::kept_count(&ev2) >= long_p.len());
+    let (_, ts, ds, dcs) = dfly_pair(Config::hy4_small_sparse(), (4096, 4096), (8, 1));
+    let (mut tes, mut drs) = dfly_open_pair((ts, ds), (4096, dcs.mask_token, 17, 53), (&r, &s));
+    let mut sp = DflySpeculate::new(&mut tes, &mut drs)
+        .unwrap()
+        .with_spec_len(SpecLen::fixed(dcs.draft_k as usize))
+        .with_prefill_chunk(4);
+    assert_eq!(dfly_solo_ids(&mut sp, &short_p, 8), want_s);
 }
