@@ -407,6 +407,11 @@ impl Drama3History {
         }
     }
 
+    /// Whether pushing `n` takes here keeps take `i`.
+    pub fn keeps(&self, i: usize, n: usize) -> bool {
+        (i == 0 && self.pinned.is_none()) || i >= n.saturating_sub(self.max_recent)
+    }
+
     /// History candidates longest first, ending with empty.
     pub fn candidates(&self) -> Vec<Vec<HistoryTurn>> {
         let pinned: Vec<HistoryTurn> = self.pinned.iter().cloned().collect();

@@ -10,6 +10,7 @@ use crate::wav::{decode_wav_rate, encode_wav};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_http::{Body, Request, base64};
 use tessera_tasks::Error;
@@ -28,6 +29,7 @@ impl Tokens for ByteTokens {
     }
 }
 
+static ENCODES: AtomicUsize = AtomicUsize::new(0);
 struct MockSpeech(Option<(u16, &'static str)>);
 impl Speech for MockSpeech {
     fn info(&self) -> SpeechInfo {
@@ -71,6 +73,7 @@ impl Speech for MockSpeech {
     }
     fn encode_audio(&self, pcm: &[f32]) -> Result<Vec<i32>, Error> {
         assert!(!pcm.is_empty());
+        ENCODES.fetch_add(1, Relaxed);
         Ok((0..CB as i32).collect())
     }
 }
@@ -230,6 +233,7 @@ fn speech_routes() {
     }
     assert!(validate_text("<|speaker:15|> ok", "text").is_ok());
     let mut h = Drama3History::new(1);
+    assert!((0..3).map(|i| h.keeps(i, 3)).eq([true, false, true]));
     for (t, v) in [("c0", 0), ("c1", 1), ("c2", 2)] {
         h.push(t.into(), vec![v; CB]);
     }
@@ -268,6 +272,9 @@ fn speech_routes() {
     let many = vec![format!(r#"{{"text":"R","audio":"{b64}"}}"#); 8193].join(",");
     let (st, why) = sp(&format!(r#"{{"input":"Hi","references":[{many}]}}"#));
     assert!(st == 400 && String::from_utf8_lossy(&why).contains("prompt rows"));
+    ENCODES.store(0, Relaxed);
+    let st = sp(&format!(r#"{{"input":"Hi","previous_takes":[{many}]}}"#)).0;
+    assert_eq!((st, ENCODES.load(Relaxed)), (200, 2));
     assert_eq!(go(&m, "DELETE", &del, "").0, 200);
     assert_eq!(go(&m, "DELETE", &del, "").0, 404);
     for (b, want) in [
