@@ -2,13 +2,16 @@
 
 mod common;
 
-use common::{HcDiCase, pin_projs, proj_graph, proj_graph_batch, rand_tensor, run_hc_di_cuda};
+use common::{
+    HcDiCase, dev_on, hc_di_pins, pin_projs, proj_graph, proj_graph_batch, rand_tensor,
+    run_hc_di_cuda,
+};
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::{DType, DimName::Rows};
 use tessera_interp::run;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Compute, Device, Pins, Platform, Settings, lower};
+use tessera_lower::{Compute, Device, Platform, lower};
 use tessera_rule_cases::testing::{
     cuda::{assert_close, cuda_settings, step_text},
     names,
@@ -42,11 +45,9 @@ fn q8_narrow_parity() {
             |b| proj_graph_batch(&[n], k, None, epi, if b { DType::Bf16 } else { DType::F32 });
         let g = mk_g(bf16);
         let act = if bf16 { BF16_FORM } else { F32_FORM };
+        let compute = if bf16 { Compute::Bf16 } else { Compute::Exact };
         let pins = pin_projs(1, act, q8);
-        let mut dev = Device::guess(&Settings::default())
-            .on(plat.clone())
-            .pinned(pins.clone())
-            .with_compute(if bf16 { Compute::Bf16 } else { Compute::Exact });
+        let mut dev = dev_on(plat.clone(), pins.clone(), compute);
         if m > 4 {
             dev.knobs.set("q8_narrow:max_rows", m).unwrap();
         }
@@ -62,11 +63,7 @@ fn q8_narrow_parity() {
         assert_eq!(step_text(st).contains("#define X_BF16 1"), bf16);
 
         let Some(s) = cuda_settings() else { continue };
-        let mut dev = Device::guess(&s).pinned(pins).with_compute(if bf16 {
-            Compute::Bf16
-        } else {
-            Compute::Exact
-        });
+        let mut dev = Device::guess(&s).pinned(pins).with_compute(compute);
         if m > 4 {
             dev.knobs.set("q8_narrow:max_rows", m).unwrap();
         }
@@ -94,10 +91,7 @@ fn q8_narrow_parity() {
     }
     // Rows above default max_rows (4) fall back unless overridden.
     let g16 = proj_graph_batch(&[256], 8192, None, 1, DType::Bf16);
-    let dev16 = Device::guess(&Settings::default())
-        .on(plat.clone())
-        .pinned(pin_projs(1, BF16_FORM, q8))
-        .with_compute(Compute::Bf16);
+    let dev16 = dev_on(plat.clone(), pin_projs(1, BF16_FORM, q8), Compute::Bf16);
     assert!(names(&lower(&g16, 0, &[(Rows, 4)], &dev16).unwrap()).contains(&"cuda_q8_narrow"));
     assert!(!names(&lower(&g16, 0, &[(Rows, 8)], &dev16).unwrap()).contains(&"cuda_q8_narrow"));
     let mut dev16_hi = dev16.clone();
@@ -106,18 +100,12 @@ fn q8_narrow_parity() {
     let mut dev_off = dev16;
     dev_off.knobs.set("q8_narrow:max_rows", 0).unwrap();
     assert!(!names(&lower(&g16, 0, &[(Rows, 1)], &dev_off).unwrap()).contains(&"cuda_q8_narrow"));
-    let dev_gb = Device::guess(&Settings::default())
-        .on(sm121_plat())
-        .pinned(pin_projs(1, BF16_FORM, q8))
-        .with_compute(Compute::Bf16);
+    let dev_gb = dev_on(sm121_plat(), pin_projs(1, BF16_FORM, q8), Compute::Bf16);
     assert!(names(&lower(&g16, 0, &[(Rows, 4)], &dev_gb).unwrap()).contains(&"cuda_q8_narrow"));
     assert!(!names(&lower(&g16, 0, &[(Rows, 8)], &dev_gb).unwrap()).contains(&"cuda_q8_narrow"));
     // Bare matmul without epilogue must not match cuda_q8_narrow.
     let g0 = proj_graph(&[256], 8192, 0);
-    let dev = Device::guess(&Settings::default())
-        .on(plat)
-        .pinned(pin_projs(1, BF16_FORM, q8))
-        .with_compute(Compute::Bf16);
+    let dev = dev_on(plat, pin_projs(1, BF16_FORM, q8), Compute::Bf16);
     let ns = names(&lower(&g0, 0, &[(Rows, 1)], &dev).unwrap());
     assert!(!ns.contains(&"cuda_q8_narrow"), "{ns:?}");
 }
@@ -139,19 +127,9 @@ fn hc_di_q8_parity() {
     ] {
         let mk_g = |bf16| named_down_inject([hidden, rank, inject], inject_first, bf16, 32);
         let g = mk_g(bf16_io);
-        let act = if bf16_io { BF16_FORM } else { F32_FORM };
-        let mut pins = Pins::all(act);
-        pins.weights = BF16_FORM;
-        let pins = pins.pin("down", q8);
-        let compute = if bf16_io {
-            Compute::Bf16
-        } else {
-            Compute::Exact
-        };
-        let mut dev = Device::guess(&Settings::default())
-            .on(plat.clone())
-            .pinned(pins.clone())
-            .with_compute(compute);
+        let pins = hc_di_pins(if bf16_io { BF16_FORM } else { F32_FORM }, q8);
+        let compute = [Compute::Exact, Compute::Bf16][usize::from(bf16_io)];
+        let mut dev = dev_on(plat.clone(), pins.clone(), compute);
         if m > 4 {
             dev.knobs.set("q8_narrow:max_rows", m).unwrap();
         }
@@ -160,10 +138,7 @@ fn hc_di_q8_parity() {
         assert!(ns.contains(&"cuda_hc_down_inject_q8"), "m={m} {ns:?}");
         if matches!(m, 1 | 4 | 8) && hidden == 2048 {
             for p in [plat.clone(), sm121_plat()] {
-                let d = Device::guess(&Settings::default())
-                    .on(p)
-                    .pinned(pins.clone())
-                    .with_compute(Compute::Bf16);
+                let d = dev_on(p, pins.clone(), Compute::Bf16);
                 let gns = names(&lower(&g, 0, &[(Rows, m)], &d).unwrap());
                 assert_eq!(
                     gns.contains(&"cuda_hc_down_inject_q8"),

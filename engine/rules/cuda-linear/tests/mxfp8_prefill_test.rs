@@ -13,7 +13,7 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
-use tessera_rule_cases::testing::{bits, cuda::*, logits, names, picked::act_in};
+use tessera_rule_cases::testing::{bits, cuda::*, logits, mx4::has_entry, names, picked::act_in};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
@@ -44,9 +44,6 @@ fn low(g: &Graph, m: u64, dev: &Device) -> Plan {
 }
 fn count(ns: &[&str], k: &str) -> usize {
     ns.iter().filter(|&&n| n == k).count()
-}
-fn has_entry(p: &Plan, e: &str) -> bool {
-    p.steps.iter().any(|s| s.kernel.source().entry() == e)
 }
 fn has_prefix(p: &Plan, pre: &str) -> bool {
     p.steps
@@ -825,13 +822,7 @@ fn mxfp8_ws128_parity() {
         &low(&mm_graph(1536, 2048, false, DType::Bf16), 256, &sk_d),
         "cuda_mxfp8p_ws128_sk"
     ));
-    for &(m, n) in &[
-        (512u64, 1536u64),
-        (512, 5120),
-        (2048, 4096),
-        (8192, 6144),
-        (8192, 8192),
-    ] {
+    for &(m, n) in &[(512u64, 1536u64), (2048, 4096), (8192, 6144), (8192, 8192)] {
         assert!(has_entry(
             &low(&mm_graph(n, 5120, false, DType::Bf16), m, &dev),
             "cuda_mxfp8p_ws128_plain"

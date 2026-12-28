@@ -8,7 +8,7 @@ use tessera_device_linear as _;
 use tessera_graph::{DType, DimName::Rows};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Weight, lower};
+use tessera_lower::{Compute, Device, Limits, Platform, Settings, Weight, lower};
 use tessera_rule_cases::testing::{
     bits, cuda::assert_close, cuda::cuda_settings, cuda::gpu_out, cuda::ref_out, cuda::step_entry,
     cuda::step_text, cuda::with_knobs, cuda::without_prefix, names, picked::act_in,
@@ -34,10 +34,9 @@ fn narrow_plat(arch: &str, name: Option<&str>, units: usize, bw: f64) -> Platfor
 
 fn dev_on(p: Plat, n: usize, bf16: bool, wf: &str) -> Device {
     let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
-    Device::guess(&Settings::default())
-        .on(narrow_plat(p.0, Some(p.1), p.2, p.3))
-        .pinned(pin_projs(n, act, named(wf).unwrap()))
-        .with_compute([Compute::Exact, Compute::Bf16][usize::from(bf16)])
+    let pins = pin_projs(n, act, named(wf).unwrap());
+    let compute = [Compute::Exact, Compute::Bf16][usize::from(bf16)];
+    common::dev_on(narrow_plat(p.0, Some(p.1), p.2, p.3), pins, compute)
 }
 fn lower_wf(
     p: Plat,
@@ -319,13 +318,8 @@ fn hc_down_inject_parity() {
         (false, true, 512u64, 64u64, 4u64),
     ] {
         let g = named_down_inject([hidden, rank, inject], inject_first, bf16_io, 1);
-        let act = if bf16_io { BF16_FORM } else { F32_FORM };
-        let mut pins = Pins::all(act);
-        pins.weights = BF16_FORM;
-        let pins = pins.pin("down", mx8);
-        let dev = Device::guess(&Settings::default())
-            .on(plat.clone())
-            .pinned(pins);
+        let pins = common::hc_di_pins(if bf16_io { BF16_FORM } else { F32_FORM }, mx8);
+        let dev = common::dev_on(plat.clone(), pins, Compute::Exact);
         let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
         let ns_got = names(&plan);
         assert!(ns_got.contains(&"cuda_hc_down_inject_mxfp8"), "{ns_got:?}");

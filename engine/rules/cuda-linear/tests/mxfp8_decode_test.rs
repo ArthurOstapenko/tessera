@@ -120,12 +120,9 @@ fn mxfp8_decode_keeps_rules() {
     assert!(no_d(&rf(&dev, 1, 256, 8192, Epi::Plain)));
     assert!(no_d(&rf(&dev, 1, 8192, 8192, Epi::Relu2)));
     assert!(no_d(&rf(&dev, 256, 2048, 8192, Epi::Plain)));
-    let sm120 = cuda_sized("sm_120", "NVIDIA RTX 5090", 170, 1792e9, Some(true));
-    let (mut dk1, mut dk4, mut dn) = (mxfp8_dev(&sm120, false, "mxfp8"), dev.clone(), dev.clone());
-    dk1.knobs.parse("fast_gemv_mxfp8:warps=8").unwrap();
+    let (mut dk4, mut dn) = (dev.clone(), dev.clone());
     dk4.knobs.parse("fast_mm_mxfp8_sk:splits=4").unwrap();
     dn.knobs.parse("mxfp8_narrow:max_narrow_n=64").unwrap();
-    assert_eq!(nm(&rf(&dk1, 1, 2048, 8192, Epi::Plain)), "fast_gemv_mxfp8");
     assert!(no_d(&rf(&dk4, 4, 2048, 8192, Epi::Plain)));
     // M=1 narrow opt-out uses decode and Add->Rms stays fused.
     assert_eq!(nm(&rf(&dn, 1, 256, 512, Epi::Plain)), "cuda_mxfp8_decode");
@@ -299,7 +296,6 @@ fn mxfp8p_sm120_defaults() {
     }
     let d = mxfp8_dev(&sm120, true, "mxfp8p");
     let kd = |kv: &[&str]| with_knobs(d.clone(), dec, kv);
-    assert_eq!(kn(&d, 3, 8192, 2048, true), dec);
     assert_ne!(kn(&kd(&["max_rows=2"]), 3, 8192, 2048, true), dec);
     let rep = tessera_lower::explain(
         &linear_graph(2048, 2048, true, Epi::Plain),

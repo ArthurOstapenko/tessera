@@ -5,7 +5,7 @@ use tessera_graph::DimName::Rows;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::Pins;
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{BF16_FORM, Load as Stored};
 
 pub use tessera_rule_cases::testing::linear::*;
 
@@ -21,10 +21,17 @@ pub struct HcDiCase {
     pub check_spills: bool,
 }
 
+/// `hc_down_inject` pins: `act` I/O, BF16 weights, `down` form.
+pub fn hc_di_pins(act: &'static dyn Stored, down: &'static dyn Stored) -> Pins {
+    let mut pins = Pins::all(act);
+    pins.weights = BF16_FORM;
+    pins.pin("down", down)
+}
+
 /// Runs live CUDA parity for `hc_down_inject`.
 pub fn run_hc_di_cuda(rng: &mut tessera_testkit::Noise, c: &HcDiCase) -> Option<String> {
     use tessera_interp::run;
-    use tessera_lower::form::{BF16_FORM, F32_FORM};
+    use tessera_lower::form::F32_FORM;
     use tessera_lower::{Device, lower};
     use tessera_rule_cases::testing::{
         cuda::{assert_close, cuda_settings, step_text},
@@ -34,9 +41,7 @@ pub fn run_hc_di_cuda(rng: &mut tessera_testkit::Noise, c: &HcDiCase) -> Option<
     let s = cuda_settings()?;
     let [hidden, rank, inject] = c.dims;
     let act = if c.bf16_io { BF16_FORM } else { F32_FORM };
-    let mut pins = Pins::all(act);
-    pins.weights = BF16_FORM;
-    let pins = pins.pin("down", c.down_form);
+    let pins = hc_di_pins(act, c.down_form);
     let mut dev = Device::guess(&s).pinned(pins).with_compute(c.compute);
     if c.rule == "cuda_hc_down_inject_q8" && c.m > 4 {
         dev.knobs.set("q8_narrow:max_rows", c.m).unwrap();
