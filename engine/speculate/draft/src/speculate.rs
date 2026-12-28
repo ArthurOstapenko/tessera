@@ -92,7 +92,9 @@ impl DraftCore {
         let base_dev = Device::guess(settings).with(recipe);
         let placed = place.map_or(base_dev.clone(), |p| p.device(base_dev));
         let (alloc_rows, min_pool_pages, max_pool_pages) =
-            tessera_engine_hooks::lanes::dynamic_kv_bounds(recipe, slots, context, &placed);
+            tessera_engine_hooks::lanes::dynamic_kv_bounds(
+                recipe, slots, context, &placed, settings,
+            );
         let device = placed.with_kept_alloc(alloc_rows);
         let (mut plans, first) = (
             Cache::default(),

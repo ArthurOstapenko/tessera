@@ -907,6 +907,31 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))
     }
 
+    fn copy_from(
+        &mut self,
+        dst_at: usize,
+        src: &dyn tessera_mem::Backing,
+        src_at: usize,
+        len: usize,
+    ) -> Option<Result<(), tessera_mem::Error>> {
+        let src = src.as_any().downcast_ref::<Self>()?;
+        let _ = (self.checked_end(dst_at, len), src.checked_end(src_at, len));
+        if len == 0 {
+            return Some(Ok(()));
+        }
+        let map = |e: Error| tessera_mem::Error::Device(e.to_string());
+        let dst = self.ptr.checked_add(dst_at as u64).expect("dst overflow");
+        let src_ptr = src.ptr.checked_add(src_at as u64).expect("src overflow");
+        Some((|| {
+            self.check_sync().map_err(map)?;
+            src.check_sync().map_err(map)?;
+            self.ctx.finish().map_err(map)?;
+            self.ctx.copy_d2d(dst, src_ptr, len).map_err(map)?;
+            self.ctx.finish().map_err(map)?;
+            Ok(())
+        })())
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

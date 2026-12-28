@@ -57,20 +57,11 @@ fn tail_cow_adopt() {
     let prompt: Vec<u32> = (0..20).chain([99]).collect();
     let mut allow = |_: Move, _: &[(u32, u32)]| Ok(true);
     let dense = slots * (context / page);
-    for (mut lanes, idx_pages, want) in [
-        (
-            Lanes::new_split(page, dense, slots, kv_pages, 16),
-            16,
-            vec![(4, Some(true)), (4, Some(false))],
-        ),
-        // Non-split tiered COW emits one physical copy for all tensors.
-        (
-            Lanes::new(page, dense, slots, kv_pages),
-            dense,
-            vec![(4, None)],
-        ),
-    ] {
-        lanes.enable_tier(idx_pages, Box::new(tessera_kv::Aged::default()));
+    let s_want = vec![(4, Some(true)), (4, Some(false))];
+    let split = Lanes::new_split(page, dense, slots, kv_pages, 16);
+    let plain = Lanes::new(page, dense, slots, kv_pages);
+    for (mut lanes, idx, want) in [(split, 16, s_want), (plain, dense, vec![(4, None)])] {
+        lanes.enable_tier(idx, Box::new(tessera_kv::Aged::default()));
         assert!(lanes.tiered() && lanes.split() == (want.len() == 2));
         let mut kept = Kept::paged(slots, context, lanes.pages(), page);
         let (s0, _) = kept.admit(&[1; 20], 0).unwrap();
@@ -90,16 +81,10 @@ fn tail_cow_adopt() {
     let (t0, _) = tight.admit(&[1; 10], 0).unwrap();
     tight.grow_rows(&rows(t0, 0..10), &mut tight_lanes).unwrap();
     tight.finish(t0, (0..10).collect());
-    let (t1, tskip) = tight
-        .admit(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50], 10)
-        .unwrap();
-    assert_eq!(tskip, 10);
-    assert!(
-        tight
-            .grow_rows(&[row(t1, 10)], &mut tight_lanes)
-            .unwrap()
-            .is_empty()
-    );
+    let p = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50];
+    let (t1, tskip) = tight.admit(&p, 10).unwrap();
+    let tail_ops = tight.grow_rows(&[row(t1, 10)], &mut tight_lanes).unwrap();
+    assert!(tskip == 10 && tail_ops.is_empty());
 }
 
 #[test]
@@ -157,14 +142,11 @@ fn multi_snap_prefix_adopt() {
     let p0 = fk.admit_exact_snap(&doc, 15).unwrap();
     fk.grow_rows(&rows0, &mut fl).unwrap();
     fk.finish_exact_snaps(p0.slot, doc.clone(), vec![(8, 4)], 16);
-    let f1 = fk
-        .admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8, 99], 8)
-        .unwrap();
+    let q = [1, 2, 3, 4, 5, 6, 7, 8, 99];
+    let f1 = fk.admit_exact_snap(&q, 8).unwrap();
     assert_ne!(f1.slot, p0.slot);
-    assert_eq!(
-        (f1.source_slot, f1.skip, f1.restored),
-        (p0.slot, 8, Some(4))
-    );
+    let got = (f1.source_slot, f1.skip, f1.restored);
+    assert_eq!(got, (p0.slot, 8, Some(4)));
     // Sliding rings adopt in place instead of cross-slot forking.
     let mut rk = Kept::paged(2, 64, 16, 4).with_slack(16);
     let r0 = rk.admit_exact_snap(&doc, 15).unwrap().slot;
@@ -211,10 +193,8 @@ fn truncate_then_grow_rewrites() {
         table = pages.to_vec();
     }
     let theirs = k.pages(b).unwrap();
-    assert!(
-        table.iter().all(|p| !theirs.contains(p)),
-        "{table:?} vs {theirs:?}"
-    );
+    let ok = table.iter().all(|p| !theirs.contains(p));
+    assert!(ok, "{table:?} vs {theirs:?}");
 }
 
 /// A one-token match under shifted MTP starts at row zero.
@@ -299,10 +279,8 @@ fn failed_adopt_reports_gone() {
     assert!(held.iter().all(|&s| kept.snap_ids(s) == [6]));
     let c = kept.admit_exact_snap(&[9; 128], 0).unwrap();
     kept.grow(c.slot, 128).unwrap();
-    assert!(
-        kept.admit_exact_snap(&[&tail[..], &[7]].concat(), 40)
-            .is_none()
-    );
+    let miss = [&tail[..], &[7]].concat();
+    assert!(kept.admit_exact_snap(&miss, 40).is_none());
     kept.finish(c.slot, Vec::new());
     held.sort_unstable();
     assert_eq!(kept.take_gone(), held);
@@ -316,35 +294,57 @@ fn failed_adopt_reports_gone() {
     // One tail is gone. The other keeps its ID.
     let gone = kept.take_gone();
     let live = tails.iter().find(|s| !gone.contains(s));
-    assert_eq!(
-        (gone.len(), live.map(|&s| kept.snap_ids(s))),
-        (1, Some(vec![6]))
-    );
+    let got = (gone.len(), live.map(|&s| kept.snap_ids(s)));
+    assert_eq!(got, (1, Some(vec![6])));
 }
 
 #[test]
 fn atomic_batch_grow() {
+    use tessera_kv::Error::NoRoom;
     let mut kept = Kept::paged(2, 16, 3, 4);
     let (a, _) = kept.admit(&[1; 4], 0).unwrap();
     let (b, _) = kept.admit(&[2; 4], 0).unwrap();
     let mut lanes = vec![Vec::<u32>::new(); 2];
-    kept.grow_rows_with(&[row(a, 3), row(b, 3)], |s, p| {
-        lanes[s as usize] = p.to_vec();
-    })
-    .unwrap();
-    let err = kept
-        .grow_rows_with(&[row(a, 4), row(b, 4)], |s, p| {
-            lanes[s as usize] = p.to_vec();
-        })
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        crate::Error::Kept(tessera_kv::Error::NoRoom(_))
-    ));
+    let grow = |k: &mut Kept, rs: &[Row], l: &mut [Vec<u32>]| {
+        k.grow_rows_with(rs, |s, p| l[s as usize] = p.to_vec())
+    };
+    grow(&mut kept, &[row(a, 3), row(b, 3)], &mut lanes).unwrap();
+    let err = grow(&mut kept, &[row(a, 4), row(b, 4)], &mut lanes).unwrap_err();
+    assert!(matches!(err, crate::Error::Kept(NoRoom(_))));
     assert_eq!(kept.pages(a).unwrap(), lanes[a as usize].as_slice());
     kept.finish(b, vec![]);
-    kept.grow_rows_with(&[row(a, 4)], |s, p| lanes[s as usize] = p.to_vec())
-        .unwrap();
-    assert_eq!(kept.pages(a).unwrap().len(), 2);
-    assert_eq!(kept.pages(a).unwrap(), lanes[a as usize].as_slice());
+    grow(&mut kept, &[row(a, 4)], &mut lanes).unwrap();
+    let pa = kept.pages(a).unwrap();
+    assert!(pa.len() == 2 && pa == lanes[a as usize].as_slice());
+}
+
+#[test]
+fn dynamic_kv_backends() {
+    use tessera_engine_settings::{Attic, Settings};
+    let r = tessera_lower::Recipe {
+        kept: &tessera_codegen::kept::PAGED16,
+        ..Default::default()
+    };
+    let (s, db) = (Settings::default(), (Some(32_768), 2048, 16_384));
+    let fb = (None, 16_384, 16_384);
+    let check = |b: &str, cfg: &Settings, int: bool, want| {
+        let mut d = tessera_lower::Device::default();
+        d.platform.backend = b.into();
+        let got = crate::lanes::bounds_on(&r, 4, 65_536, &d, cfg, int);
+        assert_eq!(got, want, "{b}/{int}");
+    };
+    for b in ["metal", "cuda", "rocm", "host"] {
+        check(b, &s, true, db);
+    }
+    check("cuda", &s, false, db);
+    let (mut attic, mut st) = (s.clone(), s.clone());
+    attic.attic = Some(Attic::dispram("/tmp/a.sock".into()));
+    st.weight_streaming = true;
+    check("cuda", &attic, true, fb);
+    check("cuda", &st, false, fb);
+    check("cuda", &st, true, db);
+    let _full = tessera_run::sizer::sizing();
+    check("cuda", &s, true, fb);
+    let _boot = tessera_run::sizer::sizing().starting_pool();
+    check("cuda", &s, true, db);
 }

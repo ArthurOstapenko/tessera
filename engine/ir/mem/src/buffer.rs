@@ -20,6 +20,16 @@ pub trait Backing: Any {
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error>;
     /// Device to host, `at` bytes in. Synchronous.
     fn download(&self, at: usize, out: &mut [u8]) -> Result<(), Error>;
+    /// Copies `len` bytes from `src` on device, if supported.
+    fn copy_from(
+        &mut self,
+        _dst_at: usize,
+        _src: &dyn Backing,
+        _src_at: usize,
+        _len: usize,
+    ) -> Option<Result<(), Error>> {
+        None
+    }
     /// Moves owned `f32` host storage out without copying, when available.
     fn take_f32(&mut self) -> Option<Vec<f32>> {
         None

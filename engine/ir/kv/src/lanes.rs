@@ -534,15 +534,20 @@ impl Lanes {
         }
     }
 
-    /// Logical page capacity with `host_pages` pinned host pages.
-    pub fn tier_cap(&self, host_pages: usize) -> usize {
+    /// Logical page capacity with `vram_pages` and `host_pages`.
+    pub fn tier_cap_for(&self, vram_pages: usize, host_pages: usize) -> usize {
         let limit = self.tier_limit();
         if host_pages >= limit {
             limit
         } else {
             let slots = self.table.dirty.len();
-            limit.min(self.pool + host_pages.saturating_sub(slots))
+            limit.min(vram_pages + host_pages.saturating_sub(slots))
         }
+    }
+
+    /// Logical page capacity with `host_pages` pinned host pages.
+    pub fn tier_cap(&self, host_pages: usize) -> usize {
+        self.tier_cap_for(self.pool, host_pages)
     }
 
     /// Physical pages in the KV VRAM pool.

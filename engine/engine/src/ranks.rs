@@ -738,7 +738,11 @@ impl Engine {
             .sum();
         let max_host = bytes.checked_div(page_bytes as u64).unwrap_or(0) as usize;
         let host_pages = lanes.tier_limit().min(max_host);
-        let grows = split || lanes.tier_cap(host_pages) > lanes.kv_pages();
+        let vram_pages = match lanes.split() || lanes.tiered() {
+            true => lanes.kv_pages(),
+            false => lanes.kv_pages().max(self.max_pool_pages),
+        };
+        let grows = split || lanes.tier_cap_for(vram_pages, host_pages) > vram_pages;
         grows.then_some(host_pages)
     }
 
@@ -758,6 +762,13 @@ impl Engine {
             && let Some(host_pages) = self.pool_pages(cfg)
             && self.open_host_pool(host_pages, page)?
         {
+            if self
+                .lanes
+                .as_ref()
+                .is_some_and(|l| !l.split() && !l.tiered() && l.pages() < self.max_pool_pages)
+            {
+                self.resize_kv_pool(self.max_pool_pages)?;
+            }
             let lanes = self.lanes.as_mut().expect("lanes");
             lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
             self.kv_store = None;

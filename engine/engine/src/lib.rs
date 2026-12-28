@@ -368,7 +368,7 @@ impl Engine {
             .as_ref()
             .map_or(context, |p| context.min(p.config.c_max()));
         let (alloc_rows, min_pool_pages, max_pool_pages) =
-            lanes::dynamic_kv_bounds(recipe, slots, pool_ctx, &device);
+            lanes::dynamic_kv_bounds(recipe, slots, pool_ctx, &device, settings);
         let device = match alloc_rows {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,

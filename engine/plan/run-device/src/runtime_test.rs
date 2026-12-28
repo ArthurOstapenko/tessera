@@ -521,53 +521,53 @@ fn host_kv_share_policy() {
         }
         // Stashed shared pool is never reused for a sharded plan.
         let mut rep = kv_runner([(false, true); 2]);
-        assert!(matches!(
-            rep.open_host_kv(2, 16, Backed::Lead).unwrap(),
-            HostPool::Shared(_)
-        ));
+        let r = rep.open_host_kv(2, 16, Backed::Lead).unwrap();
+        assert!(matches!(r, HostPool::Shared(_)));
         let mut sharded = kv_runner([(false, false); 2]);
         sharded.stash_host_kv(rep.take_host_kv());
-        assert_eq!(
-            sharded.open_host_kv(2, 16, Backed::Lead).unwrap(),
-            HostPool::Own
-        );
+        let s = sharded.open_host_kv(2, 16, Backed::Lead).unwrap();
+        assert_eq!(s, HostPool::Own);
     }
 }
 #[test]
 fn mapped_kept_evicts() {
     let (_g, ctx) = lock_ctx();
-    ctx.state().mapped = true;
     let plan_of = |id, kept_bytes| {
         let mut plan = ranked_plan(vec![kept_bytes, 64], "mk_k", false);
         (plan.id, plan.kept) = (id, vec![(0, Slot::floats(0, kept_bytes / 4))]);
         plan
     };
-    let (mut rank, _, fails) = open_rank(ctx, plan_of(1, 4096), None);
     let prefix: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
     let (s1k, s256) = (Slot::floats(0, 1024), Slot::floats(0, 256));
-    rank.held_mut().upload_at(s1k, 0, &prefix).unwrap();
-    rank.submit(0..1).unwrap();
-    let old_ptr = rank.address(s1k).unwrap();
-    take_events(ctx);
-    // Pause error must keep both graph and kept buffer intact.
-    fails.lock().unwrap().push_back(true);
-    let small = plan_of(2, 1024);
-    assert!(rank.replan(&small).is_err());
-    let ev = take_events(ctx);
-    assert!(ev.iter().any(|e| e == "pause_err") && ctx.state().mem.contains_key(&old_ptr));
-    assert_retained(&ev);
-    // Shrink evicts the graph before dropping the old kept buffer.
-    rank.replan(&small).unwrap();
-    assert_retired_order(ctx, &take_events(ctx), old_ptr);
-    let mut got = vec![0u8; prefix.len()];
-    rank.held().download(s256, 0, &mut got).unwrap();
-    assert_eq!(got, prefix);
-    // Growth after a captured graph also evicts before dropping.
-    rank.submit(0..1).unwrap();
-    let mid_ptr = rank.address(s256).unwrap();
-    take_events(ctx);
-    rank.replan(&plan_of(3, 8192)).unwrap();
-    assert_retired_order(ctx, &take_events(ctx), mid_ptr);
+    let (s2k, mut got) = (Slot::floats(0, 2048), vec![0u8; 1024]);
+    for mapped in [true, false] {
+        ctx.state().mapped = mapped;
+        ctx.state().d2d_copies = 0;
+        let (mut rank, _, fails) = open_rank(ctx, plan_of(1, 4096), None);
+        rank.held_mut().upload_at(s1k, 0, &prefix).unwrap();
+        rank.submit(0..1).unwrap();
+        let old_ptr = rank.address(s1k).unwrap();
+        take_events(ctx);
+        fails.lock().unwrap().push_back(true);
+        let small = plan_of(2, 1024);
+        assert!(rank.replan(&small).is_err());
+        let ev = take_events(ctx);
+        assert!(ev.iter().any(|e| e == "pause_err") && ctx.state().mem.contains_key(&old_ptr));
+        assert_retained(&ev);
+        rank.replan(&small).unwrap();
+        assert_retired_order(ctx, &take_events(ctx), old_ptr);
+        rank.held().download(s256, 0, &mut got).unwrap();
+        assert_eq!(got, prefix);
+        rank.submit(0..1).unwrap();
+        let mid_ptr = rank.address(s256).unwrap();
+        take_events(ctx);
+        rank.replan(&plan_of(3, 8192)).unwrap();
+        assert_retired_order(ctx, &take_events(ctx), mid_ptr);
+        if !mapped {
+            rank.held().download(s2k, 0, &mut got).unwrap();
+            assert!(ctx.state().d2d_copies == 2 && got == prefix);
+        }
+    }
 }
 #[cfg(target_os = "macos")]
 #[test]

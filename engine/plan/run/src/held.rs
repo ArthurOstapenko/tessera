@@ -51,6 +51,12 @@ fn copy_span(
             .backing_mut()
             .upload(dst_at, &bytes[src_at..src_at + len])?);
     }
+    if let Some(res) = dst
+        .backing_mut()
+        .copy_from(dst_at, src.backing(), src_at, len)
+    {
+        return Ok(res?);
+    }
     const CHUNK: usize = 16 << 20;
     let chunk = len.min(CHUNK);
     let mut tmp = Vec::new();
@@ -813,11 +819,8 @@ impl Held {
                 copy_span(&self.all[old.buffer], old.offset, &mut buf, offset, len)?;
             }
         }
-        // Replace dedicated mapped buffers in place to avoid peak spikes.
-        let at = match self
-            .dedicated_kept(entries)
-            .filter(|old| self.all[old.buffer].backing().mapped().is_some())
-        {
+        // Replace dedicated kept buffers in place to avoid peak spikes.
+        let at = match self.dedicated_kept(entries) {
             Some(old) => {
                 self.all[old.buffer] = buf;
                 *replaced = true;
