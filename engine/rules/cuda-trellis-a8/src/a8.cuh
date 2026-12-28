@@ -16,13 +16,19 @@ using namespace tessera;
 constexpr u32 TILE = 256u;
 constexpr float W_SCALE = 4.0f * trellis::MUL1_SCALE;
 
-// Int8 weights of one state, ties toward zero.
-static __device__ __forceinline__ void pair(u32 w, int& q0, int& q1) {
+// Int8 weights in byte 1 (64x), ties toward zero.
+static __device__ __forceinline__ void pair_b1(u32 w, u32& q0, u32& q1) {
     u32 x1 = w * trellis::PMUL1X_1, x2 = w * trellis::PMUL1X_2;
     u32 b0 = trellis::prmt(x1, x2, 0x7610u), b1 = trellis::prmt(x1, x2, 0x5432u);
-    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(q0) : "r"(b0), "r"(0x01010101u), "r"(0xFFFFFE03u));
-    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(q1) : "r"(b1), "r"(0x01010101u), "r"(0xFFFFFE03u));
-    q0 = (q0 - (q0 >> 31)) >> 2; q1 = (q1 - (q1 >> 31)) >> 2;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(q0) : "r"(b0), "r"(0x40404040u), "r"(0xFFFF80C0u));
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(q1) : "r"(b1), "r"(0x40404040u), "r"(0xFFFF80C0u));
+    q0 += q0 >> 25u; q1 += q1 >> 25u;
+}
+
+// Packs byte 1 of four pre-scaled codes, low first.
+static __device__ __forceinline__ u32 pack4_b1(u32 v0, u32 v1, u32 v2, u32 v3) {
+    u32 lo = trellis::prmt(v0, v1, 0x0051u), hi = trellis::prmt(v2, v3, 0x0051u);
+    return trellis::prmt(lo, hi, 0x5410u);
 }
 
 // Packs the low bytes of four codes, low first.
@@ -31,30 +37,62 @@ static __device__ __forceinline__ u32 pack4(int v0, int v1, int v2, int v3) {
     return trellis::prmt(lo, hi, 0x5410u);
 }
 
-// Decodes one tile to int8 A words, two rows.
+// Decodes pair words to int8 A words, two rows.
 template <u32 K2>
-static __device__ __forceinline__ void tile(const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
-    u32 a = tw[wm.i0], b = tw[wm.i1];
-    u32 hi = trellis::shf_l(b, a, (K2 == 8u) ? 20u : wm.sh), lo = (K2 == 8u) ? 0u : (b << wm.sh);
+static __device__ __forceinline__ void tile_words(u32 a, u32 b, u32 sh, u32& lo8, u32& hi8) {
+    u32 hi = trellis::shf_l(b, a, (K2 == 8u) ? 20u : sh), lo = (K2 == 8u) ? 0u : (b << sh);
     auto st = [&](u32 n) {
-        if constexpr (K2 == 8u) {
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr bool DIRECT_REG_K8 = (K2 == 8u);
+#else
+    constexpr bool DIRECT_REG_K8 = false;
+#endif
+    if constexpr (DIRECT_REG_K8) {
             return (n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu)
                  : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu);
         }
         return trellis::word_at<12u>(hi, lo, n);
     };
-    int q[8];
-    pair(st(0u), q[0], q[1]);
-    pair(st(K2), q[2], q[3]);
-    pair(st(2u * K2), q[4], q[5]);
-    pair(st(3u * K2), q[6], q[7]);
-    lo8 = pack4(q[0], q[1], q[2], q[3]);
-    hi8 = pack4(q[4], q[5], q[6], q[7]);
+    u32 q[8];
+    pair_b1(st(0u), q[0], q[1]);
+    pair_b1(st(K2), q[2], q[3]);
+    pair_b1(st(2u * K2), q[4], q[5]);
+    pair_b1(st(3u * K2), q[6], q[7]);
+    lo8 = pack4_b1(q[0], q[1], q[2], q[3]);
+    hi8 = pack4_b1(q[4], q[5], q[6], q[7]);
+}
+
+// Decodes one tile to int8 A words, two rows.
+template <u32 K2>
+static __device__ __forceinline__ void tile(const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
+    tile_words<K2>(tw[wm.i0], tw[wm.i1], wm.sh, lo8, hi8);
 }
 
 template <bool UNSIGNED_A = false>
 static __device__ __forceinline__ void mma(int d[4], const u32 a[4], uint2 b) {
     tessera::trellis::mma_i8_m16n8k32<UNSIGNED_A>(d, a, b);
+}
+
+// Int8 m16n8k32 MMA with zero C accumulator.
+template <bool UNSIGNED_A = false>
+static __device__ __forceinline__ void mma_z(int d[4], const u32 a[4], uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 z = 0u;
+    if constexpr (UNSIGNED_A) {
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+            : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(z));
+    } else {
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+            : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(z));
+    }
+#else
+    d[0] = d[1] = d[2] = d[3] = 0;
+    mma<UNSIGNED_A>(d, a, b);
+#endif
 }
 
 // Int8 weight of one 16-bit mul1 state, ties toward zero.
@@ -75,7 +113,12 @@ struct Mul1F16Book {
         const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
         constexpr u32 K = K2 / 2u, TW = TILE_WORDS;
         u32 a = tw[wm.i0], b = tw[wm.i1];
-        if constexpr (K2 == 8u) {
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr bool DIRECT_REG_K8 = (K2 == 8u);
+#else
+    constexpr bool DIRECT_REG_K8 = false;
+#endif
+    if constexpr (DIRECT_REG_K8) {
             u32 hi = trellis::shf_l(b, a, 20u);
             lo8 = pack4(mul1_q(hi >> 16u), mul1_q((hi >> 12u) & 0xFFFFu),
                         mul1_q((hi >> 8u) & 0xFFFFu), mul1_q(b >> 16u));
@@ -91,6 +134,15 @@ struct Mul1F16Book {
             hi8 = pack4(mul1_q(s16(4u * K)), mul1_q(s16(5u * K)), mul1_q(s16(6u * K)), mul1_q(s16(7u * K)));
         }
     }
+    static __device__ __forceinline__ void decode_reg(u32 raw, u32 i0, u32& lo8, u32& hi8) {
+        static_assert(K2 == 8u, "decode_reg requires K2 == 8");
+        u32 a = __shfl_sync(0xFFFFFFFFu, raw, i0);
+        u32 hi = trellis::shf_l(raw, a, 20u);
+        lo8 = pack4(mul1_q(hi >> 16u), mul1_q((hi >> 12u) & 0xFFFFu),
+                    mul1_q((hi >> 8u) & 0xFFFFu), mul1_q(raw >> 16u));
+        hi8 = pack4(mul1_q((raw >> 12u) & 0xFFFFu), mul1_q((raw >> 8u) & 0xFFFFu),
+                    mul1_q((raw >> 4u) & 0xFFFFu), mul1_q(raw & 0xFFFFu));
+    }
 };
 
 // Staged-B codebook policy for PMUL1X int8 weights.
@@ -103,6 +155,12 @@ struct Pmul1xBook {
     static __device__ __forceinline__ void decode_pair(
         const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
         tile<K2>(tw, wm, lo8, hi8);
+    }
+
+    static __device__ __forceinline__ void decode_reg(u32 raw, u32 i0, u32& lo8, u32& hi8) {
+        static_assert(K2 == 8u, "decode_reg requires K2 == 8");
+        u32 a = __shfl_sync(0xFFFFFFFFu, raw, i0);
+        tile_words<8u>(a, raw, 20u, lo8, hi8);
     }
 };
 
@@ -314,6 +372,100 @@ static __device__ __forceinline__ void reduce_rot_block(
     flush_block<1u>(sm_rot, sm_sxs, out_u, sx, u64(by >> 3u) * nblk + ob, ob, mpad, by << 3u, by & 7u, tid);
 }
 
+// Direct-register K2=8 sums with decode and prefetch overlap.
+template <typename Book, u32 NT, bool CHECK = true, bool ZERO_INIT = false>
+static __device__ __forceinline__ void stream_reg_k8(
+    u32 raw0[4], u32 raw1[4], const u8* wg_nxt, bool nxt, const u32* xb, u32 active_ti,
+    u32 i0, int ia[NT][4]) {
+    u32 fa[4], fn[4];
+    Book::decode_reg(raw0[0], i0, fa[0], fa[1]);
+    Book::decode_reg(raw1[0], i0, fa[2], fa[3]);
+    if (nxt) {
+        raw0[0] = trellis::ld_nc_u32(wg_nxt);
+        raw1[0] = trellis::ld_nc_u32(wg_nxt + 1024u);
+    }
+#pragma unroll
+    for (u32 kk = 0u; kk < 4u; kk++) {
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            if (!CHECK || ti < active_ti) {
+                uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u));
+                if constexpr (ZERO_INIT) {
+                    if (kk == 0u) mma_z<Book::UNSIGNED_A>(ia[ti], fa, b2);
+                    else mma<Book::UNSIGNED_A>(ia[ti], fa, b2);
+                } else {
+                    mma<Book::UNSIGNED_A>(ia[ti], fa, b2);
+                }
+            }
+            if (kk < 3u && ti == 0u) {
+                Book::decode_reg(raw0[kk + 1u], i0, fn[0], fn[1]);
+                if (nxt) raw0[kk + 1u] = trellis::ld_nc_u32(wg_nxt + ((kk + 1u) << 11u));
+            }
+            if (kk < 3u && ti == NT / 2u) {
+                Book::decode_reg(raw1[kk + 1u], i0, fn[2], fn[3]);
+                if (nxt) raw1[kk + 1u] = trellis::ld_nc_u32(wg_nxt + ((kk + 1u) << 11u) + 1024u);
+            }
+        }
+        if (kk < 3u) { fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3]; }
+    }
+}
+
+// Direct-register K2=8 block-scaled step with chunked decode overlap.
+template <typename Book, u32 NT, bool STREAM = (NT <= 8u), u32 CHUNK = 2u, bool CHECK = true>
+static __device__ __forceinline__ void block_reg_k8(
+    u32 raw0[4], u32 raw1[4], const u8* wg_nxt, bool nxt, const u32* btab, u32 lane,
+    u32 active_ti, u32 i0, float acc[NT][4]) {
+    const float* sx = reinterpret_cast<const float*>(btab + NT * TILE);
+    const u32* xb = btab + (lane << 1u);
+    if constexpr (STREAM) {
+        int t[NT][4];
+        stream_reg_k8<Book, NT, CHECK, true>(raw0, raw1, wg_nxt, nxt, xb, active_ti, i0, t);
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            if (!CHECK || ti < active_ti) {
+                float2 s = *reinterpret_cast<const float2*>(sx + (ti << 3u) + ((lane & 3u) << 1u));
+                acc[ti][0] += float(t[ti][0]) * s.x; acc[ti][1] += float(t[ti][1]) * s.y;
+                acc[ti][2] += float(t[ti][2]) * s.x; acc[ti][3] += float(t[ti][3]) * s.y;
+            }
+        }
+    } else {
+        u32 fa[4][4];
+        constexpr u32 CH = NT < CHUNK ? NT : CHUNK;
+#pragma unroll
+        for (u32 t0 = 0u; t0 < NT; t0 += CH) {
+            if (CHECK && t0 > 0u && t0 >= active_ti) break;
+            int t[CH][4];
+#pragma unroll
+            for (u32 kk = 0u; kk < 4u; kk++) {
+                if (t0 == 0u) {
+                    Book::decode_reg(raw0[kk], i0, fa[kk][0], fa[kk][1]);
+                    Book::decode_reg(raw1[kk], i0, fa[kk][2], fa[kk][3]);
+                    if (nxt) {
+                        raw0[kk] = trellis::ld_nc_u32(wg_nxt + (kk << 11u));
+                        raw1[kk] = trellis::ld_nc_u32(wg_nxt + (kk << 11u) + 1024u);
+                    }
+                }
+#pragma unroll
+                for (u32 c = 0u; c < CH; c++) {
+                    if (!CHECK || t0 + c < active_ti) {
+                        uint2 b2 = *reinterpret_cast<const uint2*>(xb + (t0 + c) * TILE + (kk << 6u));
+                        if (kk == 0u) mma_z<Book::UNSIGNED_A>(t[c], fa[kk], b2);
+                        else mma<Book::UNSIGNED_A>(t[c], fa[kk], b2);
+                    }
+                }
+            }
+#pragma unroll
+            for (u32 c = 0u; c < CH; c++) {
+                if (!CHECK || t0 + c < active_ti) {
+                    float2 s = *reinterpret_cast<const float2*>(sx + ((t0 + c) << 3u) + ((lane & 3u) << 1u));
+                    acc[t0 + c][0] += float(t[c][0]) * s.x; acc[t0 + c][1] += float(t[c][1]) * s.y;
+                    acc[t0 + c][2] += float(t[c][2]) * s.x; acc[t0 + c][3] += float(t[c][3]) * s.y;
+                }
+            }
+        }
+    }
+}
+
 template <u32 NT, u32 K2, bool TOKEN>
 union alignas(16) smem {
     static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
@@ -326,6 +478,24 @@ union alignas(16) smem {
     struct { float out[ROT_STEP * 8u][128]; u32 rot[ROT_STEP * TILE]; float sxs[ROT_STEP * 8u]; } e;
     float ep[EP_STEP * 8u][EP_STRIDE];
 };
+
+// Direct-register K2=8 smem on sm_100+ omits wtiles.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+template <u32 NT, bool TOKEN>
+union alignas(16) smem<NT, 8u, TOKEN> {
+    static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W_ORIG = 2048u;
+    static constexpr u32 WS_ORIG = (TOKEN && (2u * SLOT + 2u * W_ORIG) * 4u <= 49152u) ? 2u : 1u;
+    static constexpr u32 BUDGET = (2u * SLOT + WS_ORIG * W_ORIG) * 4u;
+    static constexpr u32 WS = 1u;
+    static constexpr u32 K_BYTES = (2u * SLOT) * 4u;
+    static constexpr u32 EP_STEP = (NT % 8u == 0u && BUDGET >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
+    static constexpr u32 EP_STRIDE = (BUDGET >= 32u * 132u * 4u) ? 132u : 128u;
+    static constexpr u32 ROT_STEP = (NT >= 4u && BUDGET >= 20608u) ? 4u : ((NT < 2u) ? NT : 2u);
+    struct { u32 btab[2][SLOT]; } k;
+    struct { float out[ROT_STEP * 8u][128]; u32 rot[ROT_STEP * TILE]; float sxs[ROT_STEP * 8u]; } e;
+    float ep[EP_STEP * 8u][EP_STRIDE];
+};
+#endif
 
 // Dense int8 K loop with token or block scales.
 template <u32 K2, u32 NT, bool TOKEN, u32 BOOK = trellis::BOOK_PMUL1X_F16, typename S>
@@ -343,14 +513,72 @@ static __device__ __forceinline__ void dense(
         if constexpr (!TOKEN) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
         ia[ti][0] = ia[ti][1] = ia[ti][2] = ia[ti][3] = 0;
     }
+    const u32* x_p0 = xq + (u64(g0 >> 3u) * blk_total + ib0) * 2048u + (tid << 2u);
+    const u32* x_p1 = x_p0 + u64(blk_total) * 2048u;
+    const float* sx_p = sx + u64(ib0) * mpad + r0 + (tid << 2u);
     auto load_x = [&](u32 b, u32 c0) {
-        for (u32 i = tid; i < active_ti * 64u; i += 256u) {
-            u32 s = i >> 6u, off = (i & 63u) << 2u, g = g0 + s;
-            const u32* src = xq + (u64(g >> 3u) * blk_total + c0) * 2048u + ((g & 7u) << 8u) + off;
-            matmul::cp16(sm.k.btab[b] + (s << 8u) + off, src, true);
+        if constexpr (NT == 8u || NT == 16u) {
+            u32 t_ti = tid >> 6u;
+#pragma unroll
+            for (u32 c = 0u; c < NT / 4u; c++) {
+                if ((c << 2u) + t_ti < active_ti) {
+                    const u32* base = (c < 2u) ? x_p0 : x_p1;
+                    matmul::cp16(sm.k.btab[b] + (c << 10u) + (tid << 2u), base + ((c & 1u) << 10u), true);
+                }
+            }
+            if constexpr (!TOKEN) {
+                if (tid < 2u * active_ti) matmul::cp16(sm.k.btab[b] + NT * TILE + (tid << 2u), sx_p, true);
+            }
+        } else {
+            for (u32 i = tid; i < active_ti * 64u; i += 256u) {
+                u32 s = i >> 6u, off = (i & 63u) << 2u, g = g0 + s;
+                const u32* src = xq + (u64(g >> 3u) * blk_total + c0) * 2048u + ((g & 7u) << 8u) + off;
+                matmul::cp16(sm.k.btab[b] + (s << 8u) + off, src, true);
+            }
+            if (!TOKEN && tid < 2u * active_ti) matmul::cp16(sm.k.btab[b] + NT * TILE + (tid << 2u), sx + u64(c0) * mpad + r0 + (tid << 2u), true);
         }
-        if (!TOKEN && tid < 2u * active_ti) matmul::cp16(sm.k.btab[b] + NT * TILE + (tid << 2u), sx + u64(c0) * mpad + r0 + (tid << 2u), true);
     };
+    auto adv_x = [&]() {
+        if constexpr (NT == 8u || NT == 16u) {
+            x_p0 += 2048u;
+            if constexpr (NT == 16u) x_p1 += 2048u;
+            if constexpr (!TOKEN) sx_p += mpad;
+        }
+    };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr bool DIRECT_REG_K8 = (K2 == 8u);
+#else
+    constexpr bool DIRECT_REG_K8 = false;
+#endif
+    if constexpr (DIRECT_REG_K8) {
+        (void)aligned;
+        const u8* wg = gb + (j << 7u) + (lane << 2u);
+        u32 raw0[4], raw1[4];
+#pragma unroll
+        for (u32 kk = 0u; kk < 4u; kk++) {
+            raw0[kk] = trellis::ld_nc_u32(wg + (kk << 11u));
+            raw1[kk] = trellis::ld_nc_u32(wg + (kk << 11u) + 1024u);
+        }
+        load_x(0u, ib0);
+        matmul::cp_commit();
+        for (u32 c0 = 0u; c0 < blk_per; c0++) {
+            u32 b = c0 & 1u;
+            bool nxt = c0 + 1u < blk_per;
+            matmul::cp_wait0();
+            prim::block_sync();
+            if (nxt) {
+                adv_x();
+                load_x(b ^ 1u, ib0 + c0 + 1u);
+                matmul::cp_commit();
+                wg += sG;
+            }
+            if constexpr (TOKEN) {
+                stream_reg_k8<Book, NT, true>(raw0, raw1, wg, nxt, sm.k.btab[b] + (lane << 1u), active_ti, wm.i0, ia);
+            } else {
+                block_reg_k8<Book, NT, (NT <= 8u), 2u, true>(raw0, raw1, wg, nxt, sm.k.btab[b], lane, active_ti, wm.i0, acc);
+            }
+        }
+    } else {
     u64 pol = matmul::evict_pol();
     auto load_w = [&](u32* dst, const u8* src) {
 #pragma unroll
@@ -380,6 +608,7 @@ static __device__ __forceinline__ void dense(
             prim::block_sync();
             if (c0 + 1u < blk_per) {
                 gb += sG;
+                adv_x();
                 load_w(sm.k.wtiles[b ^ 1u], gb);
                 load_x(b ^ 1u, ib0 + c0 + 1u);
                 matmul::cp_commit();
@@ -397,6 +626,7 @@ static __device__ __forceinline__ void dense(
             trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[0]);
             if (nxt) {
                 gb += sG;
+                adv_x();
                 trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
                 load_x(b ^ 1u, ib0 + c0 + 1u);
                 matmul::cp_commit(); matmul::cp_wait1();
@@ -405,6 +635,7 @@ static __device__ __forceinline__ void dense(
             compute(sm.k.wtiles[0], b);
             if (nxt) prim::block_sync();
         }
+    }
     }
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
