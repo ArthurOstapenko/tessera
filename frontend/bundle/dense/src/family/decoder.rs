@@ -75,6 +75,7 @@ const QWEN2_REFS: &[&str] = &[
 ];
 const QWEN3_REFS: &[&str] = &[include_str!("../../templates/qwen3.txt")];
 const LLAMA_REFS: &[&str] = &[
+    include_str!("../../templates/llama32.txt"),
     include_str!("../../templates/llama31.txt"),
     include_str!("../../templates/llama3.txt"),
     include_str!("../../templates/smollm2.txt"),
