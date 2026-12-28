@@ -1,20 +1,14 @@
-//! Shared CUDA test helpers for device-linear tests.
-#![allow(dead_code)]
+//! Dense CUDA test graphs, noise and parity helpers.
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{Plan, Platform, Settings, Weight};
-pub(crate) use tessera_rule_cases::cases;
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-/// Returns `(settings, platform)` when CUDA is selected and available.
-pub fn cuda_platform() -> Option<(Settings, Platform)> {
-    tessera_rule_cases::testing::cuda::cuda_runner()
-}
 pub fn cuda_bf16() -> Option<(Settings, Platform)> {
-    cuda_platform().filter(|(_, p)| p.bf16_tile().is_some())
+    super::cuda::cuda_runner().filter(|(_, p)| p.bf16_tile().is_some())
 }
 /// Sibling projections of widths `ns` sharing one input.
 pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu: bool) -> Graph {

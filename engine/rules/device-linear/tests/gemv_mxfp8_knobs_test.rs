@@ -1,7 +1,4 @@
 //! Lowering and CUDA parity tests for fast_gemv_mxfp8 tunable decode knobs.
-mod common;
-use common::{cases, cuda_bf16, cuda_platform as live_cuda, device_run};
-use common::{fixed_meta, parity};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -11,7 +8,9 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
 use tessera_lower::{Device, Pins, Plan, Platform, Settings, Shape, Weight, lower};
-use tessera_rule_cases::testing::cuda::{cuda_plat, pack_wt as packed_weight};
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{cuda_plat, cuda_runner, pack_wt as packed_weight};
+use tessera_rule_cases::testing::dense::{cuda_bf16, device_run, fixed_meta, parity};
 use tessera_rule_cases::testing::tuned;
 use tessera_run::overrides::{Overrides, Pending, entry as override_entry};
 use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
@@ -248,7 +247,7 @@ fn int4_warps_parity() {
         let (_, p) = plan_of(&plat, int4, &w4, (k, 256, 1, false, false, false, true));
         assert_eq!(p.steps[0].kernel.name(), "fast_gemv_int4_g32");
     }
-    let Some((set, gpu)) = live_cuda() else {
+    let Some((set, gpu)) = cuda_runner() else {
         return;
     };
     let mut rng = Noise(0x1474_0A19);
@@ -295,7 +294,7 @@ fn int4_warps_parity() {
 }
 #[test]
 fn rocmfpx_cuda_parity() {
-    let Some((set, plat)) = live_cuda() else {
+    let Some((set, plat)) = cuda_runner() else {
         return;
     };
     let mut rng = Noise(0x524F_434D);

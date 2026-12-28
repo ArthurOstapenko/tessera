@@ -1,6 +1,4 @@
 //! CUDA sigmoid/tanh, gated epilogue, and 128x128 BF16 matmul tests.
-mod common;
-use common::{cases, cuda_platform, device_run, floats_weight, parity, same};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::{Act, Dim, DimName::Rows, F16, Graph, Stage};
@@ -10,7 +8,11 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Platform, Settings, Site, Weight, lower};
 use tessera_mem::trellis;
-use tessera_rule_cases::testing::cuda::{cuda_plat, opt_bf16_x, pack_wt as packed_weight};
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{
+    cuda_plat, cuda_runner, opt_bf16_x, pack_wt as packed_weight,
+};
+use tessera_rule_cases::testing::dense::{device_run, floats_weight, parity, same};
 use tessera_rule_cases::testing::tuned;
 use tessera_testkit::graphs::{linear, with_bf16_x, with_epi, with_stage};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
@@ -103,7 +105,7 @@ fn cuda_epi_selection() {
 }
 #[test]
 fn cuda_epi_gpu_parity() {
-    let Some((set, plat)) = cuda_platform() else {
+    let Some((set, plat)) = cuda_runner() else {
         return;
     };
     let mut rng = Noise(0xC0DA_E110);
@@ -248,7 +250,7 @@ fn dense_parity(
 }
 #[test]
 fn cuda_dense_parity() {
-    let Some((set, plat)) = cuda_platform() else {
+    let Some((set, plat)) = cuda_runner() else {
         return;
     };
     let mut rng = Noise(0xC0DA_4304);
@@ -359,7 +361,7 @@ fn cuda_dense_parity() {
 }
 #[test]
 fn cuda_trellis_parity() {
-    let Some((settings, platform)) = cuda_platform() else {
+    let Some((settings, platform)) = cuda_runner() else {
         return;
     };
     let mut rng = Noise(0xC0DA_7731);

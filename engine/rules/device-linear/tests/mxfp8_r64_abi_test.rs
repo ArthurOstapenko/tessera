@@ -1,6 +1,4 @@
 //! Admission, occupancy, and override ABI tests for MXFP8 r64.
-mod common;
-use common::{cases, find_multi, multi_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -9,7 +7,9 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Pins, Shape, lower};
+use tessera_rule_cases::cases;
 use tessera_rule_cases::testing::cuda::cuda_plat;
+use tessera_rule_cases::testing::dense::{find_multi, multi_graph};
 use tessera_run::overrides::{Overrides, Pending, apply_launch, entry as override_entry};
 use tessera_testkit::graphs::{linear, with_bf16_x, with_epi};
 #[test]
