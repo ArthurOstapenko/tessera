@@ -538,6 +538,7 @@ impl<'a> Batch<'a> {
             for s in self.active.iter() {
                 if on
                     && s.request.visual.is_none()
+                    && !self.engine.has_slot_visual(s.slot)
                     && s.request.reads.is_empty()
                     && (st || s.fed >= self.slot_floor[s.slot as usize])
                 {

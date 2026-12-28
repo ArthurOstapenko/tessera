@@ -1,12 +1,15 @@
-//! Multimodal visual prompt tests for speculative decoders.
+//! Multimodal visual prompt tests for the plain and speculative schedulers.
 
 use super::drive::Many;
 use super::helpers::{open_drafter, open_mtp, open_tp_dflash, open_tp_dual, open_tp_mtp};
 use super::ranks;
 use super::{kept_count, run_all, spec_events};
+use std::sync::Arc;
 use tessera_engine::comm::{Sockets, Transport};
-use tessera_engine::testing::{collect_ids, gen_ids, host_settings, image, open_target, req};
-use tessera_engine::{Engine, Event, Request, VisualPrompt};
+use tessera_engine::testing::{
+    answer, collect_ids, gen_ids, host_settings, image, kept_k, open_engine, open_target, req,
+};
+use tessera_engine::{Batch, Engine, Event, Fair, Recipe, Request, VisualPrompt};
 use tessera_graph::{Bf16, Graph};
 use tessera_interp::Tensor;
 use tessera_models::dflash::{self, TargetSpec};
@@ -384,4 +387,37 @@ pub fn dual_multimodal_tp() {
         },
         |(te, dr, mt)| DualSpeculate::new(te, dr, mt, 2).unwrap().follow().unwrap(),
     );
+}
+
+/// A text request never forks a live slot's image rows.
+pub fn live_visual_unshared() {
+    let mut cfg = tessera_models::hy4::Config::hy4_small();
+    (cfg.mrope_section, cfg.multimodal, cfg.swa_pattern) = ([1, 1, 0], true, vec![false; 2]);
+    cfg.stack.max_context = 64;
+    let hidden = cfg.stack.hidden as usize;
+    let step = tessera_models::hy4::stepper::<tessera_models::hy4::PlainLatent>(&cfg);
+    let w = weights(&step, &mut Noise(97));
+    let prompt: Vec<u32> = (0..40).map(|i| i % 9 + 1).collect();
+    let mut recipe = Recipe {
+        kept: &tessera_lower::kept::PAGED16,
+        kept_rows: Some(256),
+        ..Recipe::default()
+    };
+    recipe.shape.parse("coalesce:min_prefix=4").unwrap();
+    let open = || open_engine(&step, &w, 64, &recipe, &host_settings());
+    let want = collect_ids(&answer(
+        &mut Batch::new(&mut open(), Box::new(Fair)),
+        req(&prompt, 2),
+    ));
+    let mut eng = open();
+    let mut batch = Batch::new(&mut eng, Box::new(Fair));
+    batch.reuse();
+    let id = batch.live_open().unwrap();
+    let vis = Arc::new(image(2, [2, 4], vec![3.0; 8 * hidden]));
+    batch.live_set_visual(id, &prompt, Some(vis)).unwrap();
+    batch
+        .live_generate(id, req(&[], 8), Box::new(|_| true))
+        .unwrap();
+    let ev = answer(&mut batch, req(&prompt, 2));
+    assert_eq!((kept_k(&ev), collect_ids(&ev)), (None, want));
 }
