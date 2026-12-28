@@ -107,19 +107,3 @@ fn mm_multi_mx8_scope() {
         "#define MM_PREP_BLK 2",
     );
 }
-#[test]
-fn fast_stacked_scope() {
-    let g = graphs::blocks(&[Dim::bounded(Rows, 64)], [16, 128, 512]);
-    let cs = ["sm_120", "sm_121"];
-    for (nm, blk) in [
-        ("fast_stacked_wide", "ST_WIDE_BLK"),
-        ("fast_stacked_lanes", "ST_TC_BLK"),
-    ] {
-        let c = Case(&g, "bf16", "fast_stacked", nm);
-        let sp = format!("{nm}:min_blocks=2,rows=8..8,chip=sm_120");
-        let (r8, r4) = ([(Rows, 8)], [(Rows, 4)]);
-        c.check(&r8, &r4, cs, &sp, &format!("#define {blk} 2"));
-        let t64 = format!("{nm}:tiled64_min_rows=8,rows=16..16,chip=sm_120");
-        c.check(&[(Rows, 16)], &[(Rows, 12)], cs, &t64, "");
-    }
-}

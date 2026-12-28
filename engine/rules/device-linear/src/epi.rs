@@ -5,7 +5,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Launch, Load, Ops, Shape, Step};
 
 /// One thread's trip. Bf16 widens with one integer op.
-pub(crate) fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops {
+pub fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops {
     Ops {
         float: float as f64,
         int: int as f64,
@@ -85,7 +85,7 @@ pub fn gemv_load_for(
 }
 
 /// One launch of `args` over `shape`.
-pub(crate) fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
+pub fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 

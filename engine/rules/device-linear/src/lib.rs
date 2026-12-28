@@ -1,13 +1,13 @@
-//! CUDA and ROCm dense, GEMV and stacked matmul rules.
+//! CUDA and ROCm dense and GEMV matmul rules.
 
 #[cfg(test)]
 mod device_test;
 mod epi;
 pub mod gemv;
 pub(crate) mod mm;
-mod stacked;
 
-pub(crate) use epi::{io_defs, one_launch, trip};
+pub(crate) use epi::io_defs;
+pub use epi::{one_launch, trip};
 pub use mm::mm_draft;
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, needs, rocm_rule};
 pub(crate) use tessera_linear::plan_target;
@@ -16,8 +16,6 @@ pub(crate) use tessera_linear::plan_target;
 pub const LOCAL: &[(&str, &str)] = &[("common.cuh", include_str!("common.cuh"))];
 /// Shared Blackwell 128x128 MXFP8 carry-over, MMA, and epilogue helpers.
 pub const MX8_128_OPS: (&str, &str) = ("mx8_128_ops.cuh", include_str!("mm/mx8_128_ops.cuh"));
-const WIDE_COLS: usize = 32;
-const WIDE_THREADS: usize = 128;
 const WARPS: usize = 8;
 
 const ROCMFPX: [&str; 3] = ["rocmfp4", "rocmfp4_fast", "rocmfp2"];

@@ -1,4 +1,3 @@
-use crate::device_test::cuda_chip;
 use crate::stacked::{
     FastStacked, lanes_source, stacked_needs, stacked_source, stacked_source_for,
 };
@@ -10,6 +9,16 @@ use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Limits, Pins, Platform, lower};
 use tessera_rule_cases::testing::logits;
 use tessera_testkit::graphs::push_node;
+fn cuda_chip(arch: &str, name: &str, units: usize, bw: f64, limits: Limits) -> Platform {
+    Platform {
+        backend: "cuda".into(),
+        arch: arch.into(),
+        name: name.into(),
+        units,
+        bandwidth: bw,
+        ..Platform::host(limits)
+    }
+}
 fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
     FastStacked {
         len: 16 * rows * n,
@@ -111,7 +120,7 @@ fn stacked_fuses_join_rope() {
     }
 }
 #[test]
-fn sm121_i8g64_tiled64_thresholds() {
+fn sm121_tiled64_thresholds() {
     let i8 = tessera_lower::form::named("int8_g64").unwrap();
     let dev = |arch: &str, f| {
         let mut p = Platform::host(Limits::assumed());

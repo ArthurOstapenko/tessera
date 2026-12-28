@@ -3,9 +3,10 @@
 #[cfg(test)]
 mod test;
 
-use crate::{WARPS, WIDE_COLS, WIDE_THREADS, cuda_rule, io_defs, one_launch, trip};
+use tessera_device::io::{THREADS, cuda_needs, x_accepts};
+use tessera_device::{cuda_rule, io_defs};
+use tessera_device_linear::{LOCAL, one_launch, trip};
 use tessera_graph::{DType, DimExpr, Op, Order, Pairs, Stage, View};
-use tessera_linear::io::{THREADS, cuda_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
@@ -13,6 +14,9 @@ use tessera_lower::{
 
 const STACKED: &str = include_str!("stacked.cu");
 const LANES: &str = include_str!("lanes.cu");
+const WIDE_COLS: usize = 32;
+const WIDE_THREADS: usize = 128;
+const WARPS: usize = 8;
 
 tessera_lower::knob_table! {
     kernel "fast_stacked_wide" as WideTune;
@@ -40,8 +44,8 @@ tessera_lower::knob_table! {
     tiled128_min_rows = usize::MAX, rows 2048..=4096, chip "sm_121";
 }
 
-tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, crate::LOCAL));
-tessera_device::device_module!(pub(crate) lanes_source, lanes_source_with = Cuda("lanes.kernel", LANES, crate::LOCAL));
+tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, LOCAL));
+tessera_device::device_module!(pub(crate) lanes_source, lanes_source_with = Cuda("lanes.kernel", LANES, LOCAL));
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RopeTail {
