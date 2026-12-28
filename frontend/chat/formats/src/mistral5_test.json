@@ -1,0 +1,79 @@
+{
+  "results follow their calls": {
+    "messages": [
+      {"role": "user", "content": "A"},
+      {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": {"of": "a"}}}, {"id": "b", "function": {"name": "f", "arguments": {"of": "b"}}}]},
+      {"role": "tool", "parts": [{"type": "image_url"}, {"type": "text", "text": "of b"}], "tool_call_id": "b"},
+      {"role": "tool", "parts": [{"type": "image_url"}, {"type": "text", "text": "of a"}], "tool_call_id": "a"},
+      {"role": "assistant", "content": "", "tool_calls": [{"id": "b", "function": {"name": "f", "arguments": {"of": "b"}}}, {"id": "a", "function": {"name": "f", "arguments": {"of": "a"}}}]},
+      {"role": "tool", "content": "of a", "tool_call_id": "a"},
+      {"role": "tool", "content": "of b", "tool_call_id": "b"}
+    ],
+    "want": {"text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[/INST][TOOL_CALLS]f[ARGS]{\"of\": \"a\"}[TOOL_CALLS]f[ARGS]{\"of\": \"b\"}</s>[TOOL_RESULTS][IMG]of a[/TOOL_RESULTS][TOOL_RESULTS][IMG]of b[/TOOL_RESULTS][TOOL_CALLS]f[ARGS]{\"of\": \"b\"}[TOOL_CALLS]f[ARGS]{\"of\": \"a\"}</s>[TOOL_RESULTS]of b[/TOOL_RESULTS][TOOL_RESULTS]of a[/TOOL_RESULTS]", "images": [1, 0]}
+  },
+  "own: a result without its call comes last": {
+    "messages": [
+      {"role": "user", "content": "A"},
+      {"role": "assistant", "content": null, "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": {"of": "a"}}}]},
+      {"role": "tool", "content": "of x", "tool_call_id": "x"},
+      {"role": "tool", "content": "of a", "tool_call_id": "a"}
+    ],
+    "want": {"text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[/INST][TOOL_CALLS]f[ARGS]{\"of\": \"a\"}</s>[TOOL_RESULTS]of a[/TOOL_RESULTS][TOOL_RESULTS]of x[/TOOL_RESULTS]", "images": []}
+  },
+  "messages of one role join": {
+    "messages": [
+      {"role": "user", "content": "A"},
+      {"role": "user", "content": ""},
+      {"role": "user", "parts": [{"type": "text", "text": "B"}, {"type": "text", "text": "C"}]},
+      {"role": "assistant", "content": "D", "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": {"of": "a"}}}]},
+      {"role": "assistant", "content": "E"},
+      {"role": "assistant", "content": "F", "reasoning": "R", "tool_calls": [{"id": "b", "function": {"name": "f", "arguments": {"of": "b"}}}]},
+      {"role": "tool", "content": "of a", "tool_call_id": "a"},
+      {"role": "tool", "content": "of b", "tool_call_id": "b"}
+    ],
+    "want": {"text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A\n\nBC[/INST]D\n\nE[THINK]R[/THINK]F[TOOL_CALLS]f[ARGS]{\"of\": \"a\"}[TOOL_CALLS]f[ARGS]{\"of\": \"b\"}</s>[TOOL_RESULTS]of a[/TOOL_RESULTS][TOOL_RESULTS]of b[/TOOL_RESULTS]", "images": []}
+  },
+  "no blank line beside an image": {
+    "messages": [
+      {"role": "user", "content": "A"},
+      {"role": "user", "parts": [{"type": "text", "text": "B"}, {"type": "image_url"}]},
+      {"role": "user", "content": "C"}
+    ],
+    "want": {"text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A\n\nB[IMG]C[/INST]", "images": [0]}
+  },
+  "system messages stand where they are": {
+    "messages": [
+      {"role": "system", "content": "S"},
+      {"role": "developer", "content": ""},
+      {"role": "assistant", "content": "B"},
+      {"role": "user", "content": "A"},
+      {"role": "system", "content": "T"},
+      {"role": "assistant", "content": "C"},
+      {"role": "user", "content": "D"}
+    ],
+    "want": {"text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][SYSTEM_PROMPT][/SYSTEM_PROMPT]B</s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[/INST][SYSTEM_PROMPT]T[/SYSTEM_PROMPT]C</s>[INST]D[/INST]", "images": []}
+  },
+  "a system message alone": {
+    "messages": [
+      {"role": "system", "content": "S"}
+    ],
+    "want": {"text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]", "images": []}
+  },
+  "own: a system message after an answer moves to the top": {
+    "messages": [
+      {"role": "system", "content": "S"},
+      {"role": "user", "content": "A"},
+      {"role": "assistant", "content": "B"},
+      {"role": "system", "content": "T"},
+      {"role": "user", "content": "C"}
+    ],
+    "want": {"text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][SYSTEM_PROMPT]T[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[/INST]B</s>[INST]C[/INST]", "images": []}
+  },
+  "a tool has all its fields": {
+    "messages": [
+      {"role": "user", "content": "A"}
+    ],
+    "tools": [{"type": "function", "function": {"name": "f"}}, {"type": "function", "function": {"name": "g", "description": "G", "parameters": {"type": "object"}}}],
+    "want": {"text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"\", \"parameters\": {}}}, {\"type\": \"function\", \"function\": {\"name\": \"g\", \"description\": \"G\", \"parameters\": {\"type\": \"object\"}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[/INST]", "images": []}
+  }
+}

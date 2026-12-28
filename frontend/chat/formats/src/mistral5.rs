@@ -2,7 +2,7 @@
 
 use minijinja::{Error, ErrorKind};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -104,18 +104,38 @@ fn push_marked(out: &mut String, text: &str, marks: Option<&Marks>) -> Result<()
     Ok(())
 }
 
-fn push_body(out: &mut String, msg: &Message, marks: Option<&Marks>) -> Result<(), Error> {
-    if let Some(parts) = &msg.parts {
-        for part in parts {
-            match part {
-                MessagePart::Text { text } => push_marked(out, text, marks)?,
-                MessagePart::ImageUrl {} => out.push_str(IMG),
-            }
+/// The texts of `msg`, with `None` for an image.
+fn pieces(msg: &Message) -> impl Iterator<Item = Option<&str>> {
+    let parts = msg.parts.iter().flatten().map(|part| match part {
+        MessagePart::Text { text } => Some(text.as_str()),
+        MessagePart::ImageUrl {} => None,
+    });
+    let whole = msg.content.as_deref().filter(|_| msg.parts.is_none());
+    parts.chain(whole.map(Some))
+}
+
+/// Writes `turn` as one message, with blank lines between texts.
+fn push_turn(out: &mut String, turn: &[&Message], marks: Option<&Marks>) -> Result<(), Error> {
+    let mut after_text = false;
+    for msg in turn {
+        let thought = msg.reasoning.as_deref().filter(|t| !t.is_empty());
+        if let Some(thought) = thought.filter(|_| msg.role == "assistant") {
+            out.push_str(THINK_OPEN);
+            push_marked(out, thought, marks)?;
+            out.push_str(THINK_CLOSE);
+            after_text = false;
         }
-        return Ok(());
-    }
-    if let Some(text) = &msg.content {
-        push_marked(out, text, marks)?;
+        let mut gap = after_text;
+        for piece in pieces(msg).filter(|p| *p != Some("")) {
+            if gap && piece.is_some() {
+                out.push_str("\n\n");
+            }
+            match piece {
+                Some(text) => push_marked(out, text, marks)?,
+                None => out.push_str(IMG),
+            }
+            (after_text, gap) = (piece.is_some(), false);
+        }
     }
     Ok(())
 }
@@ -152,67 +172,110 @@ fn is_system(role: &str) -> bool {
     role == "system" || role == "developer"
 }
 
-fn render_v15(
-    messages: &[Message],
-    options: &RenderOptions<'_>,
-    marks: Option<&Marks>,
-) -> Result<String, Error> {
-    let effort = resolve_effort(options)?;
-    let mut out = String::from(BOS);
-
-    let mut sys = String::new();
-    for msg in messages.iter().filter(|m| is_system(&m.role)) {
-        let mut piece = String::new();
-        push_body(&mut piece, msg, marks)?;
-        if !piece.is_empty() {
-            if !sys.is_empty() {
-                sys.push_str("\n\n");
-            }
-            sys.push_str(&piece);
+/// Message indices in written order: results follow their calls.
+fn written_order(messages: &[Message]) -> Vec<usize> {
+    let (mut first, mut order) = (Vec::new(), Vec::new());
+    let mut before = "";
+    for (i, msg) in messages.iter().enumerate() {
+        let system = is_system(&msg.role);
+        if !system {
+            before = &msg.role;
+        }
+        // The format allows none after an answer.
+        let moves = system && before != "user";
+        if moves { &mut first } else { &mut order }.push(i);
+    }
+    let mut calls = Vec::new();
+    for run in order.chunk_by_mut(|&a, &b| messages[a].role == messages[b].role) {
+        for &i in run.iter() {
+            calls.extend(messages[i].tool_calls.iter().flatten().map(|c| &c.id));
+        }
+        if messages[run[0]].role == "tool" {
+            // Results without a known call come last.
+            run.sort_by_key(|&i| {
+                let call = calls.iter().position(|&c| *c == messages[i].tool_call_id);
+                call.unwrap_or(calls.len())
+            });
+            calls.clear();
         }
     }
-    if !sys.is_empty() {
-        out.push_str(SYS_OPEN);
-        out.push_str(&sys);
-        out.push_str(SYS_CLOSE);
-    }
+    first.extend(order);
+    first
+}
 
+/// `tool` with the fields the format always writes.
+fn whole_tool(tool: &Value) -> Value {
+    let function = &tool["function"];
+    let field = |key: &str, empty: Value| function.get(key).cloned().unwrap_or(empty);
+    json!({
+        "type": "function",
+        "function": {
+            "name": function["name"],
+            "description": field("description", json!("")),
+            "parameters": field("parameters", json!({})),
+        },
+    })
+}
+
+/// Tools and settings, written before the first user message.
+fn settings(options: &RenderOptions<'_>, marks: Option<&Marks>) -> Result<String, Error> {
+    let effort = resolve_effort(options)?;
+    let mut out = String::new();
     if !options.tools.is_empty() {
         out.push_str(TOOLS_OPEN);
-        push_json(&mut out, &Value::Array(options.tools.to_vec()), marks)?;
+        let tools = options.tools.iter().map(whole_tool).collect();
+        push_json(&mut out, &Value::Array(tools), marks)?;
         out.push_str(TOOLS_CLOSE);
     }
-
     out.push_str(CFG_OPEN);
     out.push_str(r#"{"reasoning_effort": ""#);
     out.push_str(effort);
     out.push_str(r#""}"#);
     out.push_str(CFG_CLOSE);
+    Ok(out)
+}
 
-    for msg in messages.iter().filter(|m| !is_system(&m.role)) {
-        match msg.role.as_str() {
+/// Writes each of `messages` as a block of its own.
+fn push_blocks(
+    out: &mut String,
+    [open, close]: [&str; 2],
+    messages: &[&Message],
+    marks: Option<&Marks>,
+) -> Result<(), Error> {
+    for msg in messages.chunks(1) {
+        out.push_str(open);
+        push_turn(out, msg, marks)?;
+        out.push_str(close);
+    }
+    Ok(())
+}
+
+fn render_v15(
+    messages: &[Message],
+    options: &RenderOptions<'_>,
+    marks: Option<&Marks>,
+) -> Result<String, Error> {
+    let mut settings = settings(options, marks)?;
+    let mut out = String::from(BOS);
+    let order = written_order(messages).into_iter();
+    let order: Vec<&Message> = order.map(|i| &messages[i]).collect();
+    for turn in order.chunk_by(|a, b| a.role == b.role) {
+        match turn[0].role.as_str() {
+            role if is_system(role) => push_blocks(&mut out, [SYS_OPEN, SYS_CLOSE], turn, marks)?,
             "user" => {
+                out.push_str(&std::mem::take(&mut settings));
                 out.push_str(INST_OPEN);
-                push_body(&mut out, msg, marks)?;
+                push_turn(&mut out, turn, marks)?;
                 out.push_str(INST_CLOSE);
             }
             "assistant" => {
-                if let Some(think) = msg.reasoning.as_deref().filter(|s| !s.is_empty()) {
-                    out.push_str(THINK_OPEN);
-                    push_marked(&mut out, think, marks)?;
-                    out.push_str(THINK_CLOSE);
-                }
-                push_body(&mut out, msg, marks)?;
-                for call in msg.tool_calls.iter().flatten() {
+                push_turn(&mut out, turn, marks)?;
+                for call in turn.iter().flat_map(|m| m.tool_calls.iter().flatten()) {
                     push_call(&mut out, call, marks)?;
                 }
                 out.push_str(EOS);
             }
-            "tool" => {
-                out.push_str(RES_OPEN);
-                push_body(&mut out, msg, marks)?;
-                out.push_str(RES_CLOSE);
-            }
+            "tool" => push_blocks(&mut out, [RES_OPEN, RES_CLOSE], turn, marks)?,
             other => return Err(bad(format!("unsupported message role {other:?}"))),
         }
     }
@@ -220,23 +283,15 @@ fn render_v15(
 }
 
 fn image_indices(messages: &[Message]) -> Vec<usize> {
-    let mut order = Vec::new();
-    let mut idx = 0usize;
+    let mut end = 0;
+    let mut images = Vec::with_capacity(messages.len());
     for msg in messages {
-        let count = msg
-            .parts
-            .iter()
-            .flatten()
-            .filter(|p| matches!(p, MessagePart::ImageUrl {}))
-            .count();
-        if !is_system(&msg.role) {
-            for j in 0..count {
-                order.push(idx + j);
-            }
-        }
-        idx += count;
+        let start = end;
+        end += pieces(msg).filter(Option::is_none).count();
+        images.push(start..end);
     }
-    order
+    let order = written_order(messages).into_iter();
+    order.flat_map(|i| images[i].clone()).collect()
 }
 
 impl Renderer for Mistral5 {

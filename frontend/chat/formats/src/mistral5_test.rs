@@ -1,7 +1,7 @@
 //! Checks Tekken v15 detection, rendering, and reply parsing.
 
 use crate::mistral5::Mistral5;
-use serde_json::{from_str, json};
+use serde_json::{Value, from_str, from_value, json};
 use std::fs;
 use tessera_chat::{Chat, Message, RenderOptions, Renderer, Signs};
 use tessera_testkit::Scratch;
@@ -49,4 +49,23 @@ fn mistral5_v15_chat() {
     let p = chat.response.unwrap().parse(raw, true, false);
     assert!(p.reasoning == "T" && p.content.is_empty() && p.tool_calls.len() == 2);
     assert_eq!(p.tool_calls[1].function.name, "g");
+}
+
+/// The reference encoder wrote all prompts except the `own` ones.
+#[test]
+fn reference_prompts() {
+    let cases: Value = from_str(include_str!("mistral5_test.json")).unwrap();
+    for (name, case) in cases.as_object().unwrap() {
+        let messages: Vec<Message> = from_value(case["messages"].clone()).unwrap();
+        let tools = case["tools"].as_array().cloned().unwrap_or_default();
+        let options = RenderOptions {
+            think: case["think"].as_bool(),
+            reasoning_effort: case["effort"].as_str(),
+            tools: &tools,
+            ..Default::default()
+        };
+        let text = Mistral5.render(&messages, &options, None).unwrap();
+        let got = json!({"text": text, "images": Mistral5.image_order(&messages)});
+        assert_eq!(got, case["want"], "{name}");
+    }
 }
