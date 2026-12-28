@@ -2,8 +2,10 @@
 #include <tessera/1/matmul>
 #include <tessera/1/trellis>
 #include "moe_prefill_order.cuh"
+#include "moe_prefill_tma.cuh"
 #include "moe_prefill_s8.cuh"
 #include "moe_prefill_common.cuh"
+#include "moe_prefill_f16.cuh"
 #include "moe_prefill_s8_tok.cuh"
 #include "moe_prefill_wg2.cuh"
 
@@ -420,6 +422,8 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
         auto ld_u = [&](const u8* p, u32* pr) { pf_ld_w<UK2, BOOK>(p, tid, u_aln, pt.keep_l2, s8_wpol, pr); };
         pf_s8::fc1_loop<K2, UK2, BOOK, PF_NT, PF_STRIDE>(g_base, u_base, g_stride, u_stride, pt.xslot, nblk, tid, j, lane, pt.active_ti, s8_wpol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[1], ag, au, ld_g, ld_u, cp);
     } else
+#elif PF_F16_TMA
+    if constexpr (pf_wt_db<WW> && BOOK != trellis::BOOK_Q7X) { (void)g_aln; (void)u_aln; pf_f16::fc1_tma_loop<K2, UK2, BOOK>(g_base, u_base, g_stride, u_stride, pt.xslot, nblk, tid, j, lane, pt.active_ti, wm, wmu, wpol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[1], ag, au); } else
 #endif
     if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
         (void)g_aln; (void)u_aln;
@@ -502,7 +506,10 @@ template <u32 K2, u32 BOOK, u32 WW> static __device__ __forceinline__ void pf_fc
     const u8* base = mat + (in_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u))) * TB;
     trellis::word_map wm = trellis::book_map_b<K2, BOOK, PF_MX8 != 0 && !PF_S8>(lane);
     u64 wpol = pf_wpol(keep_l2);
-    pf_cp_btab<false>(sm.k.btab[0], xslot + u64(slot_id) * PF_STRIDE, tid, active_ti);
+#if PF_F16_TMA
+    if constexpr (pf_wt_db<WW> && BOOK != trellis::BOOK_Q7X) { (void)aln; pf_f16::half_tma_loop<K2, BOOK>(base, stride, xslot, slot_id, nblk, tid, j, lane, active_ti, wm, wpol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[1], acc); } else
+#endif
+    { pf_cp_btab<false>(sm.k.btab[0], xslot + u64(slot_id) * PF_STRIDE, tid, active_ti);
     if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
         (void)aln;
         u32 raw_w[trellis::q7x_reg_count<K2>];
@@ -528,7 +535,7 @@ template <u32 K2, u32 BOOK, u32 WW> static __device__ __forceinline__ void pf_fc
             pf_run_mma<K2, BOOK, false>(wt, sm.k.btab[cur], j, lane, active_ti, wm, acc);
             if (blk + 1u < nblk) prim::block_sync();
         }
-    }
+    } }
     pf_scale_acc<BOOK, PF_NT>(acc);
 }
 #define PF_HALF_P const u32* xslot, const u8* w, const u8* mat, u32 hidden, u32 ffn, u32 c, u32 slot_id, u32 k2, u32 active_ti, bool keep_l2, u32 tid, u32 j, u32 lane, pf_fc1_smem<trellis::runtime_words>& sm, float acc[PF_NT][4]
@@ -603,7 +610,7 @@ template <bool K2> static __device__ __forceinline__ void pf_fc1_mixed(PF_PR_P, 
 #define PF_FC1_FAST_CALL(K2, BOOK, WW) pf_fc1_wg2_fast<K2, BOOK, WW, PF_UP(K2)>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm PF_FP_A);
 #define PF_FC1_BOOK_CALL(BOOK) pf_fc1_wg2_same_book<BOOK>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm);
 #else
-#define PF_FC1_SMEM(WW) __shared__ pf_fc1_smem<WW> sm;
+#define PF_FC1_SMEM(WW) PF_SMEM_BIND(pf_fc1_smem<WW>)
 #define PF_FC1_FAST_CALL(K2, BOOK, WW) pf_fc1_interleaved<K2, BOOK, WW, PF_UP(K2)>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm PF_FP_A);
 #define PF_FC1_BOOK_CALL(BOOK) pf_fc1_same_book<BOOK, false>(PF_PR_A);
 #endif
@@ -770,7 +777,10 @@ static __device__ __forceinline__ void pf_down_body(
     float acc0[PF_NT][4] = {}, acc1[PF_NT][4] = {};
     u64 wpol = PF_S8 ? 0ull : pf_wpol(pt.keep_l2);
     bool two = DUAL && pt.has1;
-    pf_cp_btab(sm.k.btab[0], dslot, tid, pt.active_ti);
+#if PF_F16_TMA
+    if constexpr (pf_dn_wt_db<WW, DUAL> && BOOK != trellis::BOOK_Q7X) { (void)aln; pf_f16::down_tma_loop<K2, BOOK>(base0, stride, ob_step, dslot, chunks, two, tid, j, lane, pt.active_ti, wm, wpol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[1], acc0, acc1); } else
+#endif
+    { pf_cp_btab(sm.k.btab[0], dslot, tid, pt.active_ti);
 #if PF_S8
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
         (void)wm; (void)wpol;
@@ -851,7 +861,7 @@ static __device__ __forceinline__ void pf_down_body(
                 if (more) prim::block_sync();
             }
         }
-    }
+    } }
     pf_scale_acc<BOOK, PF_NT>(acc0);
     if constexpr (DUAL) { if (pt.has1) pf_scale_acc<BOOK, PF_NT>(acc1); }
     prim::block_sync();
@@ -900,7 +910,7 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bi
 #if PF_BM == 128u
 #define PF_DN_SMEM(WW, DUAL) extern __shared__ uint4 pf_dyn_smem[]; auto& sm = *reinterpret_cast<pf_down_smem<WW, DUAL>*>(pf_dyn_smem);
 #else
-#define PF_DN_SMEM(WW, DUAL) __shared__ pf_down_smem<WW, DUAL> sm;
+#define PF_DN_SMEM(WW, DUAL) PF_SMEM_BIND(pf_down_smem<WW, DUAL>)
 #endif
 #define PF_DN_FAST_CALL(K2, BOOK, DUAL, WW) pf_down_body<K2, BOOK, DUAL, WW>(PF_DN_A)
 #define PF_DN_BITS_CALL(BOOK, DUAL) pf_down_bits<BOOK, DUAL>(PF_DN_A)
@@ -969,7 +979,7 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_k2
 }
 #define PF_DK_false(B) pf_down_k2<B, false>(PF_DN_A)
 #define PF_DK_true(B) pf_down_k2<B, true>(PF_DN_A)
-#define PF_DOWN_K2(NAME, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { PF_DOWN_PROLOGUE(DUAL, dk2, dbook) { __shared__ pf_down_smem<trellis::runtime_words, DUAL> sm; PF_DOWN_K2_BODY(DUAL) } PF_DOWN_FINISH(DUAL, false) }
+#define PF_DOWN_K2(NAME, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { PF_DOWN_PROLOGUE(DUAL, dk2, dbook) { PF_DN_SMEM(trellis::runtime_words, DUAL) PF_DOWN_K2_BODY(DUAL) } PF_DOWN_FINISH(DUAL, false) }
 #if defined(PF_K2_BOOK)
 #define PF_DOWN_K2_BODY(DUAL) (void)dbook; pf_down_k2<PF_K2_BOOK, DUAL>(PF_DN_A);
 #else

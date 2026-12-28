@@ -11,7 +11,7 @@ use tessera_lower::form::{B128_F16_FORM, F16_FORM};
 use tessera_lower::{Compute, Device, Platform, Weight};
 use tessera_rule_cases::testing::trellis::{
     MoeFix, MoeSpec, assert_entries, assert_parity, entries, fill_f32, gb10, has_def,
-    live_fp16_cuda, low, moe_dev, moe_graph, set_knobs as apply_knobs, sm120,
+    live_fp16_cuda, low, moe_dev, moe_graph, set_knobs as apply_knobs, sm86, sm120,
 };
 use tessera_rule_cases::testing::{check_compact_parity, compact_scale_pins};
 use tessera_run::open;
@@ -691,4 +691,64 @@ fn prefill_weight_tma() {
         ],
     )];
     check_compact_parity(&ctx, spec, "trellis_k4_pmul1x_f16", live);
+}
+
+#[test]
+fn prefill_f16_tma_select() {
+    let g = moe_graph(spec_dims(16, 4, 512, 512, 512), None);
+    let p120 = sm120("NVIDIA RTX PRO 6000", 188, 1792e9);
+    let (p121, p86) = (gb10(), sm86(&p120));
+    let (mix, wide) = ("trellis_mix_pmul1x_f16", "trellis_k4p5_pmul1x_f16");
+    let check = |plat,
+                 form,
+                 ks: &[&str],
+                 entries: (&str, &str),
+                 tma: (bool, bool),
+                 dyn_s: (usize, usize)| {
+        let p = low(&g, 256, &compact_dev(plat, form, false, ks));
+        assert_entries(form, &p, &["pf_prep2_f16", entries.0, entries.1]);
+        assert_eq!(has_def(&p, entries.0, "#define PF_W_TMA 1"), tma.0);
+        assert_eq!(has_def(&p, entries.1, "#define PF_W_TMA 1"), tma.1);
+        assert_eq!(has_def(&p, entries.0, "#define PF_DYN_SMEM 1"), dyn_s.0 > 0);
+        assert_eq!(has_def(&p, entries.1, "#define PF_DYN_SMEM 1"), dyn_s.1 > 0);
+        for (step, want_dyn, want_grp) in [
+            ("picked_trellis_pf_fc1", dyn_s.0, 256),
+            ("picked_trellis_pf_down", dyn_s.1, 640),
+        ] {
+            let needs = p
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == step)
+                .unwrap()
+                .kernel
+                .needs();
+            assert_eq!(needs.dynamic_shared, want_dyn);
+            if want_dyn > 0 {
+                assert_eq!(needs.group_bytes, want_grp);
+            }
+        }
+    };
+    let (k2, k45) = (("pf_fc1_k2", "pf_dn2_k2"), ("pf_fc1_k4p5", "pf_dn2_k4p5"));
+    check(&p120, mix, &["bm=64"], k2, (true, true), (49_168, 49_168));
+    check(&p121, mix, &["bm=64"], k2, (true, true), (49_168, 49_168));
+    check(&p120, mix, &["bm=32"], k2, (true, true), (0, 0));
+    check(&p120, wide, &["bm=64"], k45, (false, false), (0, 0));
+    check(&p120, wide, &["bm=32"], k45, (true, true), (0, 0));
+    check(
+        &p120,
+        mix,
+        &["bm=64", "w_tma=0"],
+        k2,
+        (false, false),
+        (0, 0),
+    );
+    check(
+        &p120,
+        mix,
+        &["bm=64", "down_w_tma=0"],
+        k2,
+        (true, false),
+        (49_168, 0),
+    );
+    check(&p86, mix, &["bm=64"], k2, (false, false), (0, 0));
 }

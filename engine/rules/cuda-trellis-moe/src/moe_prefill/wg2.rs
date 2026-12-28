@@ -7,6 +7,12 @@ use tessera_lower::{Load, Needs};
 /// Shared helpers included by `moe_prefill.cu`.
 pub(super) const COMMON_CUH: &str = include_str!("moe_prefill_common.cuh");
 
+/// Shared SMEM load and 1D TMA helpers for prefill MoE.
+pub(super) const TMA_CUH: &str = include_str!("moe_prefill_tma.cuh");
+
+/// Blackwell lossless FP16-in / FP32-acc pipelined MMA and 1D TMA helpers.
+pub(super) const F16_CUH: &str = include_str!("moe_prefill_f16.cuh");
+
 /// Blackwell INT8 prefill helpers for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
 pub(super) const S8_CUH: &str = include_str!("moe_prefill_s8.cuh");
 
@@ -104,6 +110,34 @@ pub(super) fn pf_dyn_needs(threads: usize, static_bytes: usize, dyn_bytes: usize
 /// Hardware requirements for 512-thread WG2 BM=128 kernels.
 pub(super) fn pf_wg2_needs(static_bytes: usize, dyn_bytes: usize) -> Needs {
     pf_dyn_needs(PF_WG2_THREADS, static_bytes, dyn_bytes)
+}
+
+/// Dynamic SMEM bytes for Blackwell non-MX8 TMA prefill (`bm=64`).
+pub(super) fn f16_tma_dyn_smem(slot: usize, codes: &[(u32, u32)], bm: usize) -> usize {
+    let uniform = codes.iter().all(|&c| c == codes[0]);
+    let (k2, _) = codes[0];
+    let ww = if uniform && k2 != 0 {
+        256 * k2 as usize
+    } else {
+        2048
+    };
+    let nt = bm / 8;
+    let k_bytes = (2 * nt * 512 + 2 * ww) * 4 + 16;
+    let ep_bytes = if slot < 3 {
+        nt * 512 * 4 + 2 * (8 * (1 + usize::from(nt > 2))) * 132 * 4
+    } else {
+        bm.min(32) * 132 * 4 + 2 * bm * 4
+    };
+    (k_bytes.max(ep_bytes) + 15) & !15
+}
+
+/// Hardware requirements for Blackwell non-MX8 dynamic-SMEM TMA prefill kernels.
+pub(super) fn f16_dyn_needs(static_bytes: usize, dyn_bytes: usize) -> Needs {
+    Needs {
+        fp16_tile: true,
+        dynamic_shared: dyn_bytes,
+        ..needs(Backend::Cuda, static_bytes, super::THREADS)
+    }
 }
 
 /// Builds a prefill MoE `Load` estimate.

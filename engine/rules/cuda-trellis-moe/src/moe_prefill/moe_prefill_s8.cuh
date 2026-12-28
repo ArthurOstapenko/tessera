@@ -160,143 +160,20 @@ static __device__ __forceinline__ void decode_tile_words(
     }
 }
 
-static __device__ __forceinline__ u32 smem_addr(const void* p) {
-    return static_cast<u32>(__cvta_generic_to_shared(p));
-}
-
-#if defined(PF_W_TMA) && PF_W_TMA != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define PF_USE_TMA 1
-static __device__ __forceinline__ void mbar_init(u64* bar, u32 n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n"
-                 :: "r"(smem_addr(bar)), "r"(n) : "memory");
-}
-static __device__ __forceinline__ void tma_init2(u64* mbar) {
-    mbar_init(&mbar[0], 1u);
-    mbar_init(&mbar[1], 1u);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-}
-static __device__ __forceinline__ void tma_inval2(u64* mbar) {
-    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(smem_addr(&mbar[0])) : "memory");
-    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(smem_addr(&mbar[1])) : "memory");
-}
-static __device__ __forceinline__ void mbar_wait(u64* bar, u32 phase) {
-    asm volatile(
-        "{.reg .pred p; W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 0x989680; @!p bra W;}\n"
-        :: "r"(smem_addr(bar)), "r"(phase) : "memory");
-}
-static __device__ __forceinline__ void tma_issue(
-    void* smem, const void* gmem, u32 bytes, u64* bar, u64 pol) {
-    u32 ba = smem_addr(bar);
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n"
-                 :: "r"(ba), "r"(bytes) : "memory");
-    asm volatile(
-        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-        "[%0], [%1], %2, [%3], %4;\n"
-        :: "r"(smem_addr(smem)), "l"(gmem), "r"(bytes), "r"(ba), "l"(pol)
-        : "memory");
-}
-struct tma_pipe {
-    u32* wt0;
-    u32* wt1;
-    u64* mbar;
-    u64 pol;
-    u32 ph;
-    __device__ __forceinline__ void start(
-        u32* w0, u32* w1, u64* mb, u64 p, bool lead,
-        const u8* s0, u32 b0, const u8* s1, u32 b1) {
-        wt0 = w0; wt1 = w1; mbar = mb; pol = p; ph = 0u;
-        if (lead) {
-            tma_init2(mb);
-            tma_issue(w0, s0, b0, &mb[0], p);
-            if (s1) tma_issue(w1, s1, b1, &mb[1], p);
-        }
-    }
-    __device__ __forceinline__ u32* wait(u32 slot) {
-        mbar_wait(mbar + slot, (ph >> slot) & 1u);
-        ph ^= (1u << slot);
-        return slot ? wt1 : wt0;
-    }
-    __device__ __forceinline__ void refill(u32 slot, bool lead, const u8* src, u32 bytes) {
-        if (lead) tma_issue(slot ? wt1 : wt0, src, bytes, mbar + slot, pol);
-    }
-    __device__ __forceinline__ void finish(bool lead) {
-        if (lead) tma_inval2(mbar);
-    }
-};
-template <class StageNext, class RunMma, class EndSync>
-static __device__ __forceinline__ void tma_single_loop(
-    tma_pipe& pipe, const u8* base, u64 stride, u32 bytes, u32 n, bool active, bool lead,
-    StageNext stage_next, RunMma run_mma, EndSync end_sync) {
-    for (u32 c = 0u; c < n; c++) {
-        u32 cur = c & 1u, nxt = cur ^ 1u;
-        bool more = c + 1u < n;
-        if (more) stage_next(nxt, c + 1u);
-        if (active) run_mma(pipe.wait(cur), cur);
-        if (more) {
-            matmul::cp_wait0();
-            prim::block_sync();
-            if (c + 2u < n) pipe.refill(cur, active && lead, base + u64(c + 2u) * stride, bytes);
-        }
-    }
-    end_sync();
-    pipe.finish(active && lead);
-}
-template <class StageNext, class Run0, class Run1>
-static __device__ __forceinline__ void tma_pair_loop(
-    tma_pipe& pipe, const u8* base0, const u8* base1, u64 stride0, u64 stride1,
-    u32 bytes0, u32 bytes1, u32 n, bool lead, StageNext stage_next, Run0 run0, Run1 run1) {
-    for (u32 c = 0u; c < n; c++) {
-        u32 cur = c & 1u, nxt = cur ^ 1u;
-        bool more = c + 1u < n;
-        if (more) stage_next(nxt, c + 1u);
-        run0(pipe.wait(0u), cur);
-        if (more) {
-            prim::block_sync();
-            pipe.refill(0u, lead, base0 + u64(c + 1u) * stride0, bytes0);
-        }
-        run1(pipe.wait(1u), cur);
-        if (more) {
-            matmul::cp_wait0();
-            prim::block_sync();
-            pipe.refill(1u, lead, base1 + u64(c + 1u) * stride1, bytes1);
-        }
-    }
-    prim::block_sync();
-    pipe.finish(lead);
-}
-#else
-#define PF_USE_TMA 0
+using pf_tma::lds_u32;
+using pf_tma::lds_v2_f32;
+using pf_tma::lds_v2_u32;
+using pf_tma::smem_addr;
+#if PF_USE_TMA
+using pf_tma::mbar_init;
+using pf_tma::mbar_wait;
+using pf_tma::tma_init2;
+using pf_tma::tma_inval2;
+using pf_tma::tma_issue;
+using pf_tma::tma_pair_loop;
+using pf_tma::tma_pipe;
+using pf_tma::tma_single_loop;
 #endif
-
-template <u32 OFF = 0u>
-static __device__ __forceinline__ u32 lds_u32(u32 a) {
-    u32 v;
-    if constexpr (OFF == 0u) asm("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
-    else asm("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF));
-    return v;
-}
-
-template <u32 OFF = 0u>
-static __device__ __forceinline__ uint2 lds_v2_u32(u32 a) {
-    uint2 v;
-    if constexpr (OFF == 0u) {
-        asm("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a));
-    } else {
-        asm("ld.shared.v2.u32 {%0,%1}, [%2 + %3];" : "=r"(v.x), "=r"(v.y) : "r"(a), "n"(OFF));
-    }
-    return v;
-}
-
-template <u32 OFF = 0u>
-static __device__ __forceinline__ float2 lds_v2_f32(u32 a) {
-    float2 v;
-    if constexpr (OFF == 0u) {
-        asm("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a));
-    } else {
-        asm("ld.shared.v2.f32 {%0,%1}, [%2 + %3];" : "=f"(v.x), "=f"(v.y) : "r"(a), "n"(OFF));
-    }
-    return v;
-}
 
 template <u32 K2, u32 BOOK>
 static __device__ __forceinline__ u32 pack_wm(u32 lane) {

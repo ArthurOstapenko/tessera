@@ -365,8 +365,23 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8),
         ));
     }
-    let fc1_tma = int8 && tune.w_tma() != 0;
-    let down_tma = int8 && tune.down_w_tma().unwrap_or(tune.w_tma()) != 0;
+    let sm120_plus = sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let fc1_f16_tma = !mx8
+        && sm120_plus
+        && fuse_prep == 0
+        && !tok_prep
+        && !is_q7x(m.gbook)
+        && !is_q7x(m.ubook)
+        && (bm <= 32 || wide_k2_def(&[(m.gk2, m.gbook), (m.uk2, m.ubook)]).is_none());
+    let down_f16_tma = !mx8
+        && sm120_plus
+        && !is_q7x(m.dbook)
+        && (bm <= 32 || wide_k2_def(&[(m.dk2, m.dbook)]).is_none());
+    let f16_w_tma = !is_set("w_tma") || tune.w_tma() != 0;
+    let f16_dn_tma = tune.down_w_tma().map_or(f16_w_tma, |v| v != 0);
+    let fc1_tma = (int8 && tune.w_tma() != 0) || (fc1_f16_tma && f16_w_tma);
+    let down_tma =
+        (int8 && tune.down_w_tma().unwrap_or(tune.w_tma()) != 0) || (down_f16_tma && f16_dn_tma);
     drafts.extend([
         Draft::new(
             PfFc1 {

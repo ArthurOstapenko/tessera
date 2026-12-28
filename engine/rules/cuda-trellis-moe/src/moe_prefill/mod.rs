@@ -4,8 +4,9 @@ mod propose;
 mod wg2;
 
 use self::wg2::{
-    COMMON_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS, S8_CUH,
-    S8_TOK_CUH, WG2_CUH, pf_dyn_needs, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
+    COMMON_CUH, F16_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS,
+    S8_CUH, S8_TOK_CUH, TMA_CUH, WG2_CUH, f16_dyn_needs, f16_tma_dyn_smem, pf_dyn_needs, pf_load,
+    pf_mx8_codes, pf_wg2_needs, prep_smem,
 };
 pub(crate) use self::wg2::{pf_pick_for, push_pf_prune};
 use super::{
@@ -47,6 +48,8 @@ tessera_device::device_module!(
                 "moe_prefill_order.cuh",
                 include_str!("moe_prefill_order.cuh")
             ),
+            ("moe_prefill_tma.cuh", TMA_CUH),
+            ("moe_prefill_f16.cuh", F16_CUH),
             ("moe_prefill_common.cuh", COMMON_CUH),
             ("moe_prefill_s8.cuh", S8_CUH),
             ("moe_prefill_s8_tok.cuh", S8_TOK_CUH),
@@ -362,7 +365,13 @@ fn pf_source(
     let (o, m) = (b.down_opts, b.mx8);
     add(o & 1 != 0 && m && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
     add(o & 2 != 0 && m && kind >= 3, "PF_BTAB_CA", 1);
-    add(o & 16 != 0 && b.int8 && kind >= 2, "PF_W_TMA", 1);
+    let f16_tma = !m && (o & 16) != 0 && kind >= 2 && !(kind == 2 && extra != 0);
+    add(
+        (o & 16 != 0 && b.int8 && kind >= 2) || f16_tma,
+        "PF_W_TMA",
+        1,
+    );
+    add(f16_tma && b.bm == 64, "PF_DYN_SMEM", 1);
     if kind > 1 && p.k2_gen {
         let (k2, book) = codes[0];
         let same_b = codes.iter().all(|&(_, b)| b == book);
@@ -411,9 +420,17 @@ fn fc1_key(k: &PfFc1) -> u64 {
         (k.forms.0.name(), k.forms.1.name()),
     ))
 }
+fn fc1_f16_tma(k: &PfFc1) -> bool {
+    !k.b.mx8 && !k.tok_prep && k.fuse_prep == 0 && (k.b.down_opts & 16) != 0
+}
 fn fc1_needs(k: &PfFc1) -> Needs {
+    if fc1_f16_tma(k) && k.b.bm == 64 {
+        return f16_dyn_needs(256, f16_tma_dyn_smem(0, &k.codes, k.b.bm));
+    }
     let tma_pad = if k.b.wg2() && k.b.int8 && k.tok_prep && (k.b.down_opts & 16) != 0 {
         32
+    } else if fc1_f16_tma(k) {
+        16
     } else {
         0
     };
@@ -548,12 +565,16 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     }
     let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
     let th = k.b.threads();
-    let smem = fc1_entry(k).smem
-        + if k.b.wg2() {
-            PF_WG2_FC1_STATIC
-        } else {
-            usize::from(fused) * (k.b.bm * 4 + 1024)
-        };
+    let smem = if fc1_f16_tma(k) && k.b.bm == 64 {
+        256 + f16_tma_dyn_smem(0, &k.codes, k.b.bm)
+    } else {
+        fc1_entry(k).smem
+            + if k.b.wg2() {
+                PF_WG2_FC1_STATIC
+            } else {
+                usize::from(fused) * (k.b.bm * 4 + 1024)
+            }
+    };
     pf_load(
         reads,
         (bpe * packed_rows * k.ffn) as f64,
@@ -600,8 +621,15 @@ fn down_threads(k: &PfDown) -> usize {
         THREADS
     }
 }
+fn down_f16_tma(k: &PfDown) -> bool {
+    !k.b.mx8 && (k.b.down_opts & 16) != 0
+}
 fn down_needs(k: &PfDown) -> Needs {
-    let tma_pad = if k.b.int8 && (k.b.down_opts & 16) != 0 {
+    if down_f16_tma(k) && k.b.bm == 64 {
+        let slot = 3 + usize::from(k.dual_ob);
+        return f16_dyn_needs(640, f16_tma_dyn_smem(slot, &[k.code], k.b.bm));
+    }
+    let tma_pad = if (k.b.int8 || !k.b.mx8) && (k.b.down_opts & 16) != 0 {
         if down_is_wg2(k) { 32 } else { 16 }
     } else {
         0
@@ -744,7 +772,11 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
             across * tiles * th,
             th,
             k.ffn / BLOCK,
-            down_entry(k).smem + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC,
+            if down_f16_tma(k) && k.b.bm == 64 {
+                640 + f16_tma_dyn_smem(3 + usize::from(k.dual_ob), &[k.code], k.b.bm)
+            } else {
+                down_entry(k).smem + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC
+            },
             if k.dual_ob { 4 } else { 2 } * k.b.bm * BLOCK * BLOCK / th,
         ],
         k.fp8_cost,

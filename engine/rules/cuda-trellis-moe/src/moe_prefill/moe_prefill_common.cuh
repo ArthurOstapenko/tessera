@@ -40,14 +40,26 @@ constexpr u32 PF_TILE = 512u;
 #define PF_PMUL_WW(K2) (256u * (K2))
 #define PF_WG2 (PF_MX8 && PF_BM == 128u && PF_THREADS == 512u)
 constexpr u32 PF_NT = PF_BM >> 3u, PF_STRIDE = PF_NT * PF_TILE;
+#if !PF_MX8 && defined(PF_W_TMA) && PF_W_TMA != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define PF_F16_TMA 1
+#else
+#define PF_F16_TMA 0
+#endif
 template <u32 WW>
-constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2u * WW) * 4u + 1024u <= 40960u);
+constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u)
+    || ((2u * PF_STRIDE + 2u * WW) * 4u + 1024u <= 40960u)
+    || ((PF_F16_TMA != 0) && PF_NT <= 8u && WW <= 2048u);
 #if defined(PF_W_TMA) && PF_W_TMA != 0
 #define PF_TMA_MBAR u64 mbar[2];
 #define PF_TMA_MBAR_P(sm) ((sm).k.mbar)
 #else
 #define PF_TMA_MBAR
 #define PF_TMA_MBAR_P(sm) nullptr
+#endif
+#if defined(PF_DYN_SMEM) && PF_DYN_SMEM != 0
+#define PF_SMEM_BIND(...) extern __shared__ uint4 pf_dyn_smem[]; auto& sm = *reinterpret_cast<__VA_ARGS__*>(pf_dyn_smem);
+#else
+#define PF_SMEM_BIND(...) __shared__ __VA_ARGS__ sm;
 #endif
 #define PF_K_SMEM(WW) struct { u32 btab[2][PF_STRIDE]; u32 wtiles[pf_wt_db<WW> ? 2u : 1u][WW]; PF_TMA_MBAR } k;
 #ifndef PF_PREP_BLK
@@ -178,6 +190,13 @@ template <bool SPLIT_TI = true> static __device__ __forceinline__ void pf_cp_bta
 #endif
     matmul::cp_commit();
 #else
+    if (active_ti == PF_NT) {
+        constexpr u32 FULL_V4 = PF_NT * (PF_TILE >> 2u);
+#pragma unroll
+        for (u32 i = tid; i < FULL_V4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), true);
+        matmul::cp_commit();
+        return;
+    }
     for (u32 i = tid; i < n_v4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), true);
     matmul::cp_commit();
     if constexpr (!SPLIT_TI) for (u32 i = n_v4 + tid; i < PF_NT * (PF_TILE >> 2u); i += 256u) reinterpret_cast<uint4*>(dst)[i] = make_uint4(0u, 0u, 0u, 0u);
