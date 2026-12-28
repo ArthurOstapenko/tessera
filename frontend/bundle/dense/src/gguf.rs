@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::{Bundle, ChatConfig, Overrides, rope};
-use tessera_checkpoint::{Error as Read, Gguf, Offer, Slice};
+use tessera_checkpoint::{Error as Read, Gguf, Meta, Offer, Slice};
 use tessera_engine::decoder::{Config, Scales};
 use tessera_engine::rope_scale::{Base, Params, Scaled, scale};
 use tessera_engine::{Stack, Steps};
@@ -248,15 +248,41 @@ pub(crate) fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
         .collect::<Result<Vec<Value>, _>>()?;
     let (normalizer, pre, ignore_merges) = splits(gguf.str("tokenizer.ggml.pre"));
     let byte = byte_level(false);
+    let post = match bos_id(gguf)? {
+        Some(id) => {
+            let bos = *tokens.get(id).ok_or("bos_token_id past the vocab")?;
+            let mut specials = Map::new();
+            specials.insert(bos.into(), json!({"id": bos, "ids": [id], "tokens": [bos]}));
+            let piece = |t: u32| json!({"SpecialToken": {"id": bos, "type_id": t}});
+            let seq = |s: &str, t: u32| json!({"Sequence": {"id": s, "type_id": t}});
+            json!({"type": "Sequence", "processors": [byte, {"type": "TemplateProcessing",
+                "single": [piece(0), seq("A", 0)],
+                "pair": [piece(0), seq("A", 0), piece(1), seq("B", 1)],
+                "special_tokens": specials}]})
+        }
+        None => byte.clone(),
+    };
     let data = json!({
         "version": "1.0", "truncation": null, "padding": null,
         "added_tokens": added, "normalizer": normalizer, "pre_tokenizer": pre,
-        "post_processor": byte.clone(), "decoder": byte,
+        "post_processor": post, "decoder": byte,
         "model": {"type": "BPE", "dropout": null, "unk_token": null,
             "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false,
             "byte_fallback": false, "ignore_merges": ignore_merges, "vocab": vocab, "merges": merges}
     });
     Hf::from_json(&serde_json::to_vec(&data)?)
+}
+
+/// The BOS id, when the file sets `add_bos_token`.
+fn bos_id(gguf: &Gguf) -> Result<Option<usize>, Failure> {
+    match gguf.meta("tokenizer.ggml.add_bos_token") {
+        None | Some(Meta::Bool(false)) => Ok(None),
+        Some(Meta::Bool(true)) => {
+            let id = gguf.u64("tokenizer.ggml.bos_token_id");
+            Ok(Some(usize::try_from(id.ok_or("missing bos_token_id")?)?))
+        }
+        Some(_) => Err("invalid add_bos_token".into()),
+    }
 }
 
 /// Llama 3's split pattern, from its `tokenizer.json`.
@@ -274,7 +300,7 @@ fn splits(pre: Option<&str>) -> (Value, Value, bool) {
     let seq = |first: Value, regex| json!({"type": "Sequence", "pretokenizers": [first, byte_level(regex)]});
     match pre {
         Some("llama-bpe") => (Value::Null, seq(split(LLAMA3), false), true),
-        Some("smollm") => {
+        Some("smollm" | "refact") => {
             let digits = json!({"type": "Digits", "individual_digits": true});
             (Value::Null, seq(digits, true), false)
         }
