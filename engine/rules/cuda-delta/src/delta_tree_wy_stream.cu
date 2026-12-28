@@ -182,7 +182,7 @@ TESSERA_FN bool sp_ops(SpSmem& sm, SpChunk& b, const SpIo& io, u32 r_base, u32 c
     return bad;
 }
 // One chunk for this warp's panels, `np` inside the width.
-TESSERA_FN void sp_apply(const SpChunk& b, const SpIo& io, float s[SP_NV][8][4], u32 np, u32 r_base, u32 cnt, u32 warp, u32 lane, u32 g, u32 t) {
+TESSERA_FN void sp_apply(SpChunk& b, const SpIo& io, float s[SP_NV][8][4], u32 np, u32 r_base, u32 cnt, u32 warp, u32 lane, u32 g, u32 t) {
     u32 l7 = lane & 7u, mb = (lane >> 3u) & 1u, kb = lane >> 4u, j4 = (mb | (kb << 1u)) << 2u, base = twy_smem_addr(&b.k[0][0]);
     u32 a0 = base + (((mb << 3u) + l7) << 8u) + ((kb ^ l7) << 4u), at0 = base + (((kb << 3u) + l7) << 8u) + ((mb ^ l7) << 4u), tr = twy_smem_addr(&b.tri[0][0]) + (l7 << 4u);
     u32 t00 = tr + (((0x2A10u >> j4) & 15u) << 7u), t10 = tr + (((0x7463u >> j4) & 15u) << 7u), t11 = tr + (((0x9A85u >> j4) & 15u) << 7u);
@@ -294,6 +294,10 @@ TESSERA_FN void sp_seq_row(SpSeq& sq, const SpIo& io, float s[SP_NV][8][4], u32 
 TESSERA_FN void sp_run(SpSmem& sm, const void* q, const void* k, const void* v, const void* decay, const void* rate, const u32* slots, const u32* positions, const float* state, void* out, float* keep, float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
     u32 tiles = (width + SP_COLS - 1u) / SP_COLS, sh = blockIdx.x / tiles, s = sh / heads, h = sh % heads, tid = threadIdx.x;
     if (s >= seqs || rows == 0u) return;
+    bool hit = false;
+    if ((reinterpret_cast<u64>(slots) & 15ull) == 0ull) { u32 vn = rows & ~3u; for (u32 i = tid << 2u; i < vn; i += SP_THREADS << 2u) { uint4 sv = *reinterpret_cast<const uint4*>(slots + i); if (sv.x == s || sv.y == s || sv.z == s || sv.w == s) { hit = true; break; } } if (!hit && vn + tid < rows && slots[vn + tid] == s) hit = true; }
+    else { for (u32 i = tid; i < rows; i += SP_THREADS) if (slots[i] == s) { hit = true; break; } }
+    if (!__syncthreads_or(hit ? 1 : 0)) return;
     u32 warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u, nch = (rows + TWY_CHUNK - 1u) / TWY_CHUNK, pt = tid - SP_APPLY; bool prep = tid >= SP_APPLY;
     // Wide copies need aligned tensors, others take exact rows.
     u64 odd = (SP_QK16 ? (reinterpret_cast<u64>(q) | reinterpret_cast<u64>(k)) & 15ull : 0ull) | (SP_V16 ? reinterpret_cast<u64>(v) & 15ull : 0ull) | (SP_OUT16 ? reinterpret_cast<u64>(out) & 3ull : 0ull);
@@ -315,9 +319,9 @@ TESSERA_FN void sp_run(SpSmem& sm, const void* q, const void* k, const void* v, 
             if (prep) {
                 u32 b1 = (b == 2u) ? 0u : b + 1u, b2 = (b1 == 2u) ? 0u : b1 + 1u, r1 = (win + n1) * TWY_CHUNK, r2 = (win + n2) * TWY_CHUNK;
                 asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-                if (n1 < SP_WIN) { bool bad = __any_sync(0xFFFFFFFFu, (h1.z & SP_FAST) == 0u || sp_ops(sm, sm.buf[b1], io, r1, count(r1), pt)); if (lane == 0u) sm.bad[b1][pt >> 5u] = bad; }
                 if (n2 < SP_WIN && (h2.z & SP_FAST) != 0u) sp_fetch(sm.buf[b2], io, r2, count(r2), pt);
                 asm volatile("cp.async.commit_group;\n" ::: "memory");
+                if (n1 < SP_WIN) { bool bad = __any_sync(0xFFFFFFFFu, (h1.z & SP_FAST) == 0u || sp_ops(sm, sm.buf[b1], io, r1, count(r1), pt)); if (lane == 0u) sm.bad[b1][pt >> 5u] = bad; }
             } else if (cur < SP_WIN) {
                 uint4 e = *reinterpret_cast<const uint4*>(&sm.bad[b][0]); u32 cnt = count(r_base);
                 bool fast = (loaded == 0u || now.x != prev_pos) && (e.x | e.y | e.z | e.w) == 0u;
@@ -371,7 +375,7 @@ extern "C" __global__ __launch_bounds__(SP_THREADS, SP_GROUPS) void cuda_delta_t
     const u32* slots, const u32* positions, const float* state, void* out, float* keep, float scale,
     u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    extern __shared__ char sp_raw[];
+    TESSERA_PDL(); extern __shared__ char sp_raw[];
     sp_run(*reinterpret_cast<SpSmem*>(sp_raw), q, k, v, decay, rate, slots, positions, state, out, keep, scale, seqs, heads, kv_heads, width, rows, store);
 #endif
 }

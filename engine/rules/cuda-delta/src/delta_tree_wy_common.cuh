@@ -59,7 +59,18 @@ TESSERA_FN void twy_ldm4(u32 (&r)[4], u32 addr) { asm volatile("ldmatrix.sync.al
 TESSERA_FN void twy_ldm2(u32 (&r)[2], u32 addr) { asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(addr)); }
 TESSERA_FN void twy_mma(float d[4], const u32 a[4], const u32 b[2]) { asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])); }
 TESSERA_FN float twy_reduce_g(float x) { x += __shfl_xor_sync(0xFFFFFFFFu, x, 4); x += __shfl_xor_sync(0xFFFFFFFFu, x, 8); return x + __shfl_xor_sync(0xFFFFFFFFu, x, 16); }
-TESSERA_FN bool twy_slot_hit(const u32* slots, u32 rows, u32 s, u32 tid) { bool hit = false; for (u32 r = tid; r < rows; r += TWY_THREADS) if (slots[r] == s) { hit = true; break; } return __syncthreads_or(hit ? 1 : 0) != 0; }
+TESSERA_FN u64 twy_evict_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
+#if __CUDA_ARCH__ >= 900
+TESSERA_FN float4 twy_ld_f4(const float* p, u64 pol) { float4 v; asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p), "l"(pol)); return v; }
+#else
+TESSERA_FN float4 twy_ld_f4(const float* p, u64 pol) { float4 v; asm("ld.global.L1::no_allocate.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p), "l"(pol)); return v; }
+#endif
+TESSERA_FN void twy_st_f4(float* p, float4 v, u64 pol) { asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;" :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol) : "memory"); }
+TESSERA_FN bool twy_slot_hit(const u32* slots, u32 rows, u32 s, u32 tid) {
+    u32 lane = tid & 31u; bool hit = false;
+    if ((reinterpret_cast<u64>(slots) & 15ull) == 0ull) { u32 vn = rows & ~3u; for (u32 r = lane << 2u; r < vn; r += 128u) { uint4 v = *reinterpret_cast<const uint4*>(slots + r); if (v.x == s || v.y == s || v.z == s || v.w == s) { hit = true; break; } } if (!hit && vn + lane < rows && slots[vn + lane] == s) hit = true; } else for (u32 r = lane; r < rows; r += 32u) if (slots[r] == s) { hit = true; break; }
+    return __any_sync(0xFFFFFFFFu, hit) != 0;
+}
 
 struct TwyDirectRow {
     u32 base;
@@ -125,25 +136,23 @@ template <u32 NT> TESSERA_FN void twy_zero_s(float s_reg[2][NT][4]) {
 template <u32 NT> TESSERA_FN void twy_scale_s(float s_reg[2][NT][4], float factor) {
     for (u32 mi = 0u; mi < 2u; mi++) for (u32 ni = 0u; ni < NT; ni++) { s_reg[mi][ni][0] *= factor; s_reg[mi][ni][1] *= factor; s_reg[mi][ni][2] *= factor; s_reg[mi][ni][3] *= factor; }
 }
-template <u32 NT> TESSERA_FN void twy_load_s(float s_reg[2][NT][4], const float* state, u64 state_base, u32 width, u32 v_base, u32 warp, u32 g, u32 t) {
-#pragma unroll
-    for (u32 mi = 0u; mi < 2u; mi++) for (u32 ni = 0u; ni < NT; ni++) {
-        u32 d0 = (warp << 5u) + (mi << 4u) + g, d1 = d0 + 8u, vl = (ni << 3u) + (t << 1u);
-        if (v_base + vl < width) {
-            float2 f0 = *reinterpret_cast<const float2*>(state + state_base + u64(d0) * u64(width) + u64(vl)), f1 = *reinterpret_cast<const float2*>(state + state_base + u64(d1) * u64(width) + u64(vl));
-            s_reg[mi][ni][0] = f0.x; s_reg[mi][ni][1] = f0.y; s_reg[mi][ni][2] = f1.x; s_reg[mi][ni][3] = f1.y;
-        } else { s_reg[mi][ni][0] = s_reg[mi][ni][1] = s_reg[mi][ni][2] = s_reg[mi][ni][3] = 0.0f; }
+template <u32 NT> TESSERA_FN void twy_load_s(float s_reg[2][NT][4], const float* state, u64 state_base, u32 width, u32 v_base, u32 warp, u32 g, u32 t, float* stage) {
+    if (v_base + (NT << 3u) <= width && (width & 3u) == 0u && (reinterpret_cast<u64>(state + state_base) & 15ull) == 0ull) {
+        constexpr u32 CS = (NT == 4u) ? 3u : 2u, CM = (NT << 1u) - 1u, RS = 5u - CS;
+        u32 lane = (g << 2u) | t, swg = (NT == 4u) ? ((g & 3u) << 1u) : (g & 2u); float* ws = stage + (warp << 9u); float4* ws4 = reinterpret_cast<float4*>(ws); u64 pol = twy_evict_pol();
+        for (u32 mi = 0u; mi < 2u; mi++) { u32 db = (warp << 5u) + (mi << 4u); for (u32 it = 0u; it < NT; it++) { u32 r = (it << RS) | (lane >> CS), c4 = lane & CM, sw = (NT == 4u) ? ((r & 3u) << 1u) : (r & 2u); ws4[(r << CS) | (c4 ^ sw)] = twy_ld_f4(state + state_base + u64(db + r) * u64(width) + u64(c4 << 2u), pol); } __syncwarp(); for (u32 ni = 0u; ni < NT; ni++) { u32 c4 = (ni << 1u) | (t >> 1u), sub = (t & 1u) << 1u; float2 f0 = *reinterpret_cast<const float2*>(ws + ((((g << CS) | (c4 ^ swg)) << 2u) | sub)), f1 = *reinterpret_cast<const float2*>(ws + (((((g + 8u) << CS) | (c4 ^ swg)) << 2u) | sub)); s_reg[mi][ni][0] = f0.x; s_reg[mi][ni][1] = f0.y; s_reg[mi][ni][2] = f1.x; s_reg[mi][ni][3] = f1.y; } __syncwarp(); }
+        __syncthreads(); return;
     }
+    for (u32 mi = 0u; mi < 2u; mi++) for (u32 ni = 0u; ni < NT; ni++) { u32 d0 = (warp << 5u) + (mi << 4u) + g, d1 = d0 + 8u, vl = (ni << 3u) + (t << 1u); if (v_base + vl < width) { float2 f0 = *reinterpret_cast<const float2*>(state + state_base + u64(d0) * u64(width) + u64(vl)), f1 = *reinterpret_cast<const float2*>(state + state_base + u64(d1) * u64(width) + u64(vl)); s_reg[mi][ni][0] = f0.x; s_reg[mi][ni][1] = f0.y; s_reg[mi][ni][2] = f1.x; s_reg[mi][ni][3] = f1.y; } else { s_reg[mi][ni][0] = s_reg[mi][ni][1] = s_reg[mi][ni][2] = s_reg[mi][ni][3] = 0.0f; } }
 }
-template <u32 NT> TESSERA_FN void twy_store_s(const float s_reg[2][NT][4], float* keep, u64 state_base, u32 width, u32 v_base, u32 warp, u32 g, u32 t) {
-#pragma unroll
-    for (u32 mi = 0u; mi < 2u; mi++) for (u32 ni = 0u; ni < NT; ni++) {
-        u32 d0 = (warp << 5u) + (mi << 4u) + g, d1 = d0 + 8u, vl = (ni << 3u) + (t << 1u);
-        if (v_base + vl < width) {
-            *reinterpret_cast<float2*>(keep + state_base + u64(d0) * u64(width) + u64(vl)) = make_float2(s_reg[mi][ni][0], s_reg[mi][ni][1]);
-            *reinterpret_cast<float2*>(keep + state_base + u64(d1) * u64(width) + u64(vl)) = make_float2(s_reg[mi][ni][2], s_reg[mi][ni][3]);
-        }
+template <u32 NT> TESSERA_FN void twy_store_s(const float s_reg[2][NT][4], float* keep, u64 state_base, u32 width, u32 v_base, u32 warp, u32 g, u32 t, float* stage) {
+    if (v_base + (NT << 3u) <= width && (width & 3u) == 0u && (reinterpret_cast<u64>(keep + state_base) & 15ull) == 0ull) {
+        constexpr u32 CS = (NT == 4u) ? 3u : 2u, CM = (NT << 1u) - 1u, RS = 5u - CS;
+        u32 lane = (g << 2u) | t, swg = (NT == 4u) ? ((g & 3u) << 1u) : (g & 2u); float* ws = stage + (warp << 9u); float4* ws4 = reinterpret_cast<float4*>(ws); u64 pol = twy_evict_pol();
+        for (u32 mi = 0u; mi < 2u; mi++) { u32 db = (warp << 5u) + (mi << 4u); for (u32 ni = 0u; ni < NT; ni++) { u32 c4 = (ni << 1u) | (t >> 1u), sub = (t & 1u) << 1u; *reinterpret_cast<float2*>(ws + ((((g << CS) | (c4 ^ swg)) << 2u) | sub)) = make_float2(s_reg[mi][ni][0], s_reg[mi][ni][1]); *reinterpret_cast<float2*>(ws + (((((g + 8u) << CS) | (c4 ^ swg)) << 2u) | sub)) = make_float2(s_reg[mi][ni][2], s_reg[mi][ni][3]); } __syncwarp(); for (u32 it = 0u; it < NT; it++) { u32 r = (it << RS) | (lane >> CS), c4 = lane & CM, sw = (NT == 4u) ? ((r & 3u) << 1u) : (r & 2u); twy_st_f4(keep + state_base + u64(db + r) * u64(width) + u64(c4 << 2u), ws4[(r << CS) | (c4 ^ sw)], pol); } __syncwarp(); }
+        return;
     }
+    for (u32 mi = 0u; mi < 2u; mi++) for (u32 ni = 0u; ni < NT; ni++) { u32 d0 = (warp << 5u) + (mi << 4u) + g, d1 = d0 + 8u, vl = (ni << 3u) + (t << 1u); if (v_base + vl < width) { *reinterpret_cast<float2*>(keep + state_base + u64(d0) * u64(width) + u64(vl)) = make_float2(s_reg[mi][ni][0], s_reg[mi][ni][1]); *reinterpret_cast<float2*>(keep + state_base + u64(d1) * u64(width) + u64(vl)) = make_float2(s_reg[mi][ni][2], s_reg[mi][ni][3]); } }
 }
 TESSERA_FN void twy_pack_s0_hilo(u32 dst[2][16][TWY_STRIDE_K], const float s_reg[2][TWY_NT][4], u32 n_off, u32 warp, u32 g, u32 t) {
 #pragma unroll

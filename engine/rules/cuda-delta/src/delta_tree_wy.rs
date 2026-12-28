@@ -133,7 +133,7 @@ pub(crate) fn check_twy_bounds(
     commit = twy_commit,
     load = twy_load,
     load_key = twy_load_key(self),
-    no_spare,
+    no_spare, pdl,
 )]
 struct CudaDeltaTreeWy {
     site: sites::Delta,
@@ -332,7 +332,7 @@ const TILE_FLOPS: usize = 2 * 16 * 8 * 16;
     launches = stream_launches,
     load = stream_load,
     load_key = load_key((self.site.rows, self.site.heads, self.site.kv_heads, self.site.width, self.io_mask, self.wide)),
-    no_spare,
+    no_spare, pdl,
 )]
 struct CudaDeltaTreeWyStream {
     site: sites::Delta,

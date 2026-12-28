@@ -301,6 +301,17 @@ fn twy_cuda_parity() {
         run.replan(&p).unwrap();
         rok(run.as_mut(), &g_ref, &mut st, &xy, &format!("ml_{i}_{n}"));
     }
+    let (s16, p16): (Vec<_>, Vec<_>) = (0..256u32).map(|r| (r / 16, r % 16)).unzip();
+    let gbi = retyped(ragged_delta(16, d4, 256), Bf, Bf);
+    let dbi = td(&d_bf, "cuda_delta_tree_wy:prep_min_rows=0");
+    let b16 = batch(dm, &s16, &p16, Bf, 901).0;
+    let bir = |n| {
+        let x = take(&b16, &(0..n).collect::<Vec<_>>());
+        let mut r = open(lo(&gbi, &[(Rows, n as u64)], &dbi).unwrap(), &set).unwrap();
+        to_f32(&r.run(&x.each_ref().map(Tensor::view)).unwrap()[0])
+    };
+    let y1 = bir(16);
+    assert!([64, 128, 256].iter().all(|&n| bir(n)[..y1.len()] == y1[..]));
     let (p4, b4) = (lp(4), |off, sd| batch(dm, &[0; 4], &seq(4, off), Bf, sd));
     let ok = |g: &[f32], w: &[f32], t| close(g, w, 8e-3, 0.999, t);
     let (p0, mut p1, p2) = (seq(16, 200), seq(24, 210), seq(16, 235));
