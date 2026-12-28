@@ -463,6 +463,7 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     };
     let blocks = site
         .seqs
+        .min(rows)
         .checked_mul(site.heads)?
         .checked_mul(site.width.div_ceil(vtile))?;
     let keeping = tree.keeping();
