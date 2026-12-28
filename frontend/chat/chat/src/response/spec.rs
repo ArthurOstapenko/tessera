@@ -807,6 +807,11 @@ pub(super) fn find_tags_close(
         delims, json_tag, ..
     } = &spec.body
     else {
+        let json = matches!(&spec.body, Body::Json(a) if a.string_delims.is_empty());
+        if json && spec.close.needs_buffer() {
+            let hit = json_closer(closers, buf.get(from..)?, eof);
+            return hit.map(|(at, len)| (from + at, len));
+        }
         return closers.find_from_for(buf, from, eof);
     };
     let tail = &buf[from..];
@@ -861,4 +866,17 @@ pub(super) fn find_tags_close(
         }
     }
     None
+}
+
+/// First closer outside JSON strings, plain when EOF cuts one.
+fn json_closer(closers: &Closers, text: &str, eof: bool) -> Option<(usize, usize)> {
+    let mut scan = ObjScan::default();
+    let hit = scan.find_closer(closers, text, eof);
+    if hit.is_some() || !eof {
+        return hit;
+    }
+    scan.feed(text);
+    scan.in_str()
+        .then(|| closers.find_from_for(text, 0, true))
+        .flatten()
 }
