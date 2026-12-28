@@ -372,3 +372,93 @@ fn check_a8_lower(plat: &Platform) {
     let count = |n| p.steps.iter().filter(|s| s.kernel.name() == n).count();
     assert_eq!((count("cuda_int8_g_prep_a8"), count("cuda_int8_g")), (1, 2));
 }
+
+/// 4-op HyperConn strips into L2 chunks with hoisted unpack.
+#[test]
+fn hc_l2_strip() {
+    use tessera_cuda_kernels as _;
+    use tessera_run::open;
+    use tessera_testkit::{cosine_f32, graphs::hc_strip_graph};
+    let (h, rk, pni) = (2048u64, 256u64, "cuda_hc_post_norm_inject");
+    let (i8k, umk) = ("cuda_int8_g", "cuda_hc_up_mix");
+    let (k, q8) = (4 * h as usize, named("q8_0").unwrap());
+    let g = hc_strip_graph(h, rk);
+    let mut pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
+    pins = pins.pin("w_inj", BF16_FORM).pin("w_dn", q8).pin("w_up", q8);
+    pins.act_dtypes.dense = ActDtype::Int8;
+    let mut lim = Limits::assumed();
+    (lim.group_bytes, lim.dynamic_group_bytes) = (48 << 10, 99 << 10);
+    let mut plat = Platform::host(lim);
+    (plat.backend, plat.arch, plat.name) = ("cuda".into(), "sm_121".into(), "NVIDIA GB10".into());
+    (plat.units, plat.bandwidth) = (48, 273e9);
+    let dev = Device::default().on(plat).pinned(pins.clone());
+    let dev = dev.with_compute(Compute::Bf16);
+    let low = |r, d: &Device| lower(&g, 0, &[(Rows, r)], d).unwrap();
+    let cnt = |p: &tessera_lower::Plan, n| p.steps.iter().filter(|s| s.kernel.name() == n).count();
+    let quad = |p: &_| [pni, i8k, "cuda_hc_up_mix_unpack", umk].map(|n| cnt(p, n));
+    let ent = |p, k| step_entry(find_step(p, k));
+    let has = |p, k, ds: &[&str]| ds.iter().all(|d| step_text(find_step(p, k)).contains(d));
+    let ps = low(4096, &dev);
+    assert_eq!(quad(&ps), [8, 8, 1, 8]);
+    assert_eq!(cnt(&ps, "cuda_int8_g_prep_a8"), 0);
+    let pd = ["HCP_SKIP_HN 1", "HCP_WRITE_INV_RMS 1", "HCP_CUDA_NT_HYP 0"];
+    assert!(has(&ps, pni, &pd) && has(&ps, pni, &["HCP_NORM_THREADS 256"]));
+    assert_eq!(ent(&ps, i8k), "tessera_i8g_ahead_part");
+    assert_eq!(ent(&ps, umk), "cuda_hc_up_mix_tile_rn");
+    assert!(has(&ps, i8k, &["I8G_AHEAD_PART 1", "I8G_DISCARD 1"]));
+    let ud = ["HCM_RECOMPUTE_HN 1", "HCM_HN_CACHE 0", "HCM_UNPACK 0"];
+    assert!(has(&ps, umk, &ud));
+    for r in [1920, 1792] {
+        assert_eq!(quad(&low(r, &dev)), [3, 3, 1, 3]);
+    }
+    let mut d0 = dev.clone();
+    d0.knobs.set("l2_strip:budget_mib", 0).unwrap();
+    let pb = low(4096, &d0.clone().without(umk));
+    assert!(!has(&pb, pni, &["HCP_SKIP_HN 1"]) && !has(&pb, pni, &["HCP_WRITE_INV_RMS 1"]));
+    let pf = low(4096, &d0);
+    assert_eq!(quad(&pf), [1, 1, 1, 1]);
+    assert_eq!(ent(&pf, i8k), "tessera_i8g_ahead");
+    assert_eq!(ent(&pf, umk), "cuda_hc_up_mix_tile_rn");
+    assert!(has(&pf, pni, &["HCP_WRITE_INV_RMS 1"]));
+    let Some(s) = cuda_settings() else { return };
+    let ldev = Device::guess(&s).pinned(pins).with_compute(Compute::Bf16);
+    if !ldev.platform.arch.starts_with("sm_121") {
+        return;
+    }
+    let mut l0 = ldev.clone();
+    l0.knobs.set("l2_strip:budget_mib", 0).unwrap();
+    let lp = [&ldev, &l0, &l0.clone().without(umk)].map(|d| low(4096, d));
+    assert_eq!((cnt(&lp[0], pni), cnt(&lp[1], pni)), (8, 1));
+    let mut rng = Noise(2026_0401);
+    let draw = |n, sc: f32, r: &mut Noise| (0..n).map(|_| r.draw() * sc).collect::<Vec<_>>();
+    let bf = |sh: &[usize], sc, r: &mut _| {
+        let b = BF16_FORM.pack(&draw(sh.iter().product(), sc, r));
+        Tensor::from_bytes(sh.into(), DType::Bf16, &b)
+    };
+    let q8t = |m, n, r: &mut Noise| Tensor::f32(vec![m, n], q8.roundtrip(&draw(m * n, 0.05, r)));
+    let (ru, hu) = (rk as usize, h as usize);
+    let w0 = bf(&[4, k], 0.05, &mut rng);
+    let (w1, w2) = (q8t(ru, k, &mut rng), q8t(k, ru, &mut rng));
+    let ws = [w0, w1, w2];
+    let ins = [
+        bf(&[4096, 4, hu], 0.5, &mut rng),
+        bf(&[4096, hu], 0.5, &mut rng),
+        bf(&[4096, 4], 0.5, &mut rng),
+        bf(&[k], 0.25, &mut rng),
+    ];
+    let iv: Vec<_> = ins.iter().map(Tensor::view).collect();
+    let run_p = |plan| {
+        let mut rt = open(plan, &s).unwrap();
+        for (i, w) in ws.iter().enumerate() {
+            rt.load(i as u32, w.view()).unwrap();
+        }
+        rt.run(&iv).unwrap()
+    };
+    let [os, of, ob] = lp.map(run_p);
+    let ok = |x: &[f32], y: &[f32], t| max_abs_diff(x, y) <= t && cosine_f32(x, y) >= 0.9999;
+    for (idx, tol) in [(0usize, 0.0f32), (2, 0.0), (1, 0.05)] {
+        let [a, b, c] = [&os[idx], &of[idx], &ob[idx]].map(|t| t.view().to_f32().unwrap());
+        let fin = a.iter().all(|v| v.is_finite());
+        assert!(fin && ok(&a, &b, tol) && ok(&b, &c, tol), "out {idx}");
+    }
+}

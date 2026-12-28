@@ -4,8 +4,8 @@ use crate::graphs::push_node;
 use serde::Deserialize;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role,
-    Row, Shape, Stage, TensorType, View, Weight,
+    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg,
+    Port, Region, Role, Row, Shape, Stage, TensorType, View, Weight, name_region,
 };
 
 /// Narrow inject projection after the flat RMS norm.
@@ -217,4 +217,122 @@ pub fn hc_post(spec: &HcPost) -> Graph {
         outputs,
     });
     b.g
+}
+
+/// HyperConn post-norm-inject chained into down matmul and up-mix.
+pub fn hc_strip_graph(h: u64, rk: u64) -> Graph {
+    let k = 4 * h;
+    let mut g = hc_post(&HcPost {
+        hc: 4,
+        hidden: h,
+        bf16: true,
+        swap_add: false,
+        swap_mul: false,
+        gated: false,
+        norm: true,
+        export_mul: false,
+        export_rms: false,
+        max_rows: u64::MAX,
+        inject: Some(HcInject {
+            n_inj: 4,
+            bf16_weight: true,
+            s1: Some(0.25),
+            s2: Some(2.0),
+            export_mid: false,
+            export_hn: false,
+        }),
+    });
+    let [inj, hn, post] = [0, 1, 2].map(|i| g.entries[0].outputs[i].node);
+    let [r, ch, ck, crk]: [DimExpr; 4] = [Rows.into(), h.into(), k.into(), rk.into()];
+    let push_w = |g: &mut Graph, name: &str, d: Vec<DimExpr>| {
+        let idx = g.weights.len() as u32;
+        let mut w = g.weights[0].clone();
+        (w.path, w.ty) = (
+            vec![PathSeg::Field(name.into())],
+            TensorType::new(d.clone(), DType::F32),
+        );
+        g.weights.push(w);
+        push_node(g, Op::Weight(idx), vec![], TensorType::new(d, DType::F32))
+    };
+    let w_dn = push_w(&mut g, "w_dn", vec![crk.clone(), ck.clone()]);
+    let w_up = push_w(&mut g, "w_up", vec![ck.clone(), crk.clone()]);
+    let add = |g: &mut Graph, op, a, d| push_node(g, op, a, TensorType::new(d, DType::Bf16));
+    let mm = add(
+        &mut g,
+        Op::Matmul,
+        vec![hn, w_dn],
+        vec![r.clone(), crk.clone()],
+    );
+    let sc = add(
+        &mut g,
+        Op::Row(Row(vec![Stage::Scale(0.25)])),
+        vec![mm],
+        vec![r.clone(), crk.clone()],
+    );
+    let dn = add(
+        &mut g,
+        Op::Row(Row(vec![Stage::Act(Act::Silu)])),
+        vec![sc],
+        vec![r.clone(), crk],
+    );
+    let u0 = NodeId(g.nodes.len() as u32);
+    let gate = add(
+        &mut g,
+        Op::Matmul,
+        vec![dn, w_up],
+        vec![r.clone(), ck.clone()],
+    );
+    let sig = add(
+        &mut g,
+        Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
+        vec![gate],
+        vec![r.clone(), ck.clone()],
+    );
+    let mul = add(
+        &mut g,
+        Op::Row(Row(vec![Stage::Mul])),
+        vec![hn, sig],
+        vec![r.clone(), ck],
+    );
+    let sp = vec![r.clone(), 4u64.into(), ch.clone()];
+    let rsh = add(
+        &mut g,
+        Op::View(View::Reshape(Shape(sp.clone()))),
+        vec![mul],
+        sp,
+    );
+    let mix = add(&mut g, Op::Mean(1), vec![rsh], vec![r, ch]);
+    let u1 = NodeId(g.nodes.len() as u32);
+    let mut reg = Region {
+        kind: Composite::Named,
+        start: u0,
+        end: u1,
+        inputs: g.reads(u0, u1),
+        outputs: vec![mix],
+        named: None,
+    };
+    name_region(
+        &g,
+        &mut reg,
+        "hc_up_mix",
+        &[("down", dn), ("up", w_up), ("x", hn)],
+        &["mix"],
+        &[],
+        &[
+            ("gate", gate),
+            ("mix_w", sig),
+            ("gated", mul),
+            ("streams", rsh),
+        ],
+    )
+    .unwrap();
+    g.regions.push(reg);
+    g.entries[0].outputs = [inj, mix, post]
+        .into_iter()
+        .map(|node| Output {
+            role: Role::Logits,
+            node,
+        })
+        .collect();
+    g
 }

@@ -149,7 +149,7 @@ pub(crate) fn find_strip_regions(
                 && !multi_w[v]
                 && vals[v].bytes >= budget / 2
                 && writer[v].is_some_and(|w| elig[w])
-                && !is_packed_w(v)
+                && (!is_packed_w(v) || writer[v].is_some_and(|w| ops[w].writes.len() > 1))
                 && !readers[v].is_empty()
                 && readers[v].iter().all(|&r| elig[r])
         })

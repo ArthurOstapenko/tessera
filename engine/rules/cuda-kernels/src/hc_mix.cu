@@ -903,13 +903,18 @@ HC_UP_DEF(cuda_hc_up_mix_q8_f32, false, true)
 HC_UP_DEF(cuda_hc_up_mix_q8_bf16, true, true)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+extern "C" __global__ __launch_bounds__(HCM_THREADS) void cuda_hc_up_mix_unpack(
+    const u8* __restrict__ w_up, void* __restrict__ out_p, u32 groups) {
+    hut_unpack(w_up, out_p, groups);
+}
+
 extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up_mix_tile(
     const void* __restrict__ down_p, const void* __restrict__ w_up, const void* __restrict__ hn_p,
     void* __restrict__ out_p, u32 m, u32 hidden, u32 k, u32 flags) {
     static_assert(HCM_THREADS == 256, "cuda_hc_up_mix_tile assumes 256 threads");
+    (void)flags;
     __shared__ hut_stage sm[2];
-    if (HCM_UNPACK && (flags & 8u)) hut_unpack(static_cast<const u8*>(w_up), out_p, (hidden >> 3u) * k);
-    else hut_body(down_p, w_up, hn_p, out_p, m, hidden, k, sm);
+    hut_body(down_p, w_up, hn_p, nullptr, nullptr, out_p, m, hidden, k, sm);
 }
 #endif
 

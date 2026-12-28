@@ -13,12 +13,8 @@ use tessera_lower::{
 
 const THREADS: usize = 256;
 pub(super) const NORM_THREADS: usize = 320;
-pub(super) fn norm_threads(hidden: usize, rocm: bool, rocm_256: bool, inject: bool) -> usize {
-    let ok = if inject {
-        rocm && rocm_256
-    } else {
-        !rocm || rocm_256
-    };
+pub(super) fn norm_threads(hidden: usize, rocm: bool, rocm_256: bool, _inject: bool) -> usize {
+    let ok = !rocm || rocm_256;
     if ok && hidden.is_multiple_of(8) && hidden <= THREADS * 8 {
         THREADS
     } else {
@@ -777,6 +773,31 @@ fn match_post_norm(tree: &Tree, at: T, peel: bool) -> Option<PostNormMatch> {
         eps: site.eps,
         flags,
         gated,
+    })
+}
+
+/// Upstream post-norm metadata for `hc_up_mix` recomputation.
+pub(crate) struct PostNormInfo {
+    pub post_id: T,
+    pub gain_id: T,
+    pub rows: usize,
+    pub hc: usize,
+    pub hidden: usize,
+    pub post_bf16: bool,
+    pub gain_bf16: bool,
+}
+
+/// Extracts `post_id` and `gain_id` when `at` is post-norm.
+pub(crate) fn post_norm_info(tree: &Tree, at: T) -> Option<PostNormInfo> {
+    let m = match_hc_post_norm(tree, at)?;
+    Some(PostNormInfo {
+        post_id: m.post_id,
+        gain_id: m.gain_id,
+        rows: m.pm.rows,
+        hc: m.pm.hc,
+        hidden: m.pm.hidden,
+        post_bf16: flag_bf16(m.flags, 5),
+        gain_bf16: flag_bf16(m.flags, 3),
     })
 }
 

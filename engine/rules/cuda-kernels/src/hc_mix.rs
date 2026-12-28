@@ -9,6 +9,7 @@ use tessera_lower::{
 };
 
 mod up_mix;
+pub(crate) use up_mix::find_up_mix;
 
 tessera_lower::kernel_header!("cuda-kernels", "hc_mix/up_mix_tile.cuh");
 tessera_lower::kernel_header!("cuda-kernels", "hc_mix/up_mix_dec.cuh");

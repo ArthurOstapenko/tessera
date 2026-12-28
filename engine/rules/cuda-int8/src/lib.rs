@@ -182,7 +182,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     pdl,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.mm_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead, self.early, self.discard))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.mm_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead, self.early, self.discard, self.part_sk, self.max_part_ks))),
     row_plan = int8g_row_plan(self),
     slice_rows = int8g_slice_rows(self, rows),
 )]
@@ -204,6 +204,10 @@ struct Int8G {
     mm_blk: usize,
     sm_cs: usize,
     sm_mt48: bool,
+    /// Uses two-launch zero-counter split-K for stripped slices.
+    part_sk: bool,
+    /// Reserved split-K scratch capacity for stripped slices.
+    max_part_ks: usize,
     /// Stages from the running one to the prefetched one.
     prefetch: usize,
     mv_stream: bool,
@@ -319,6 +323,9 @@ fn kernel_source(k: &Int8G) -> Source {
     if k.ahead {
         defs.push(("I8G_AHEAD", 1));
     }
+    if k.part_sk {
+        defs.push(("I8G_AHEAD_PART", 1));
+    }
     if k.early {
         defs.push(("I8G_EARLY", 1));
     }
@@ -337,10 +344,11 @@ fn kernel_source(k: &Int8G) -> Source {
     if k.io[1] {
         defs.push(("Y_BF16", 1));
     }
-    let entry = match (k.ahead, k.ks > 1) {
-        (true, false) => "tessera_i8g_ahead",
-        (true, true) => "tessera_i8g_ahead_sk",
-        (false, _) => entry_for(k.m, k.mode, k.ks, k.sm_mt48),
+    let entry = match (k.ahead, k.ks > 1, k.part_sk) {
+        (true, true, true) => "tessera_i8g_ahead_part",
+        (true, true, false) => "tessera_i8g_ahead_sk",
+        (true, false, _) => "tessera_i8g_ahead",
+        (false, _, _) => entry_for(k.m, k.mode, k.ks, k.sm_mt48),
     };
     cuda_source_with(entry, defs)
 }
@@ -367,6 +375,28 @@ fn kernel_shape(k: &Int8G) -> Shape {
 
 fn kernel_launches(k: &Int8G, step: &Step) -> Vec<Launch> {
     let counts = [k.m, k.n, k.k].map(Arg::count);
+    if k.part_sk && k.ks > 1 {
+        let mk = |mode| {
+            [step.read(0), step.read(1), step.out(), step.out_at(1)]
+                .into_iter()
+                .chain([k.m, k.n, k.k, k.ks, mode].map(Arg::count))
+                .collect()
+        };
+        let red = Shape::grid(
+            (((k.m * k.n) >> 2).div_ceil(256).min(k.units * 4).max(1), 1),
+            256,
+        );
+        return vec![
+            Launch {
+                args: mk(0),
+                shape: kernel_shape(k),
+            },
+            Launch {
+                args: mk(4 * prep_a8_len(k.m, k.k)),
+                shape: red,
+            },
+        ];
+    }
     let mut args: Vec<Arg> = [step.read(0), step.read(1), step.out()]
         .into_iter()
         .chain(counts)
@@ -555,13 +585,17 @@ fn int8g_row_plan(k: &Int8G) -> Option<tessera_lower::RowPlan> {
     if k.ks != 1 || k.m == 0 {
         return None;
     }
+    let part = k.ahead && k.max_part_ks > 1;
     let (bm, bn) = match k.mode {
         Mode::Tall => (TILE[0], TILE[1]),
         Mode::Small if small_mt(k.m, k.sm_mt48) == 64 => (64, k.warps * 16),
         Mode::Small | Mode::Mv => return None,
     };
-    let n_tiles = k.n.div_ceil(bn).max(1);
-    let min_rows = k.units.div_ceil(n_tiles).max(1) * bm;
+    let min_rows = if part {
+        512
+    } else {
+        k.units.div_ceil(k.n.div_ceil(bn).max(1)).max(1) * bm
+    };
     Some(tessera_lower::RowPlan {
         rows: k.m,
         align: if k.m.is_multiple_of(bm) { bm } else { 1 },
@@ -570,18 +604,30 @@ fn int8g_row_plan(k: &Int8G) -> Option<tessera_lower::RowPlan> {
         packed_reads: u16::from(k.a8),
         packed_writes: 0,
         stream_reads: 0,
-        stream_writes: 0,
+        stream_writes: if part { 2 } else { 0 },
     })
 }
 
 fn int8g_slice_rows(k: &Int8G, rows: usize) -> Option<(tessera_lower::KernelRef, Vec<usize>)> {
     let rp = int8g_row_plan(k)?;
-    (rows >= rp.min_rows).then(|| {
-        (
-            tessera_lower::KernelRef::new(Int8G { m: rows, ..*k }),
-            Vec::new(),
-        )
-    })
+    if rows < rp.min_rows {
+        return None;
+    }
+    let sliced = if k.ahead && k.max_part_ks > 1 && rows < k.m {
+        let tiles = rows.div_ceil(TILE[0]) * k.n.div_ceil(TILE[1]);
+        let pairs = k.k / (2 * STAGE);
+        let ks = (k.units / tiles).clamp(1, k.max_part_ks.min(pairs));
+        Int8G {
+            m: rows,
+            ks,
+            part_sk: ks > 1,
+            discard: ks > 1,
+            ..*k
+        }
+    } else {
+        Int8G { m: rows, ..*k }
+    };
+    Some((tessera_lower::KernelRef::new(sliced), Vec::new()))
 }
 
 /// Output `f32` elements for `I8gA8Prep` (codes plus per-128-col scales).
@@ -809,6 +855,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             p if p > 0 && site.k > 2 * STAGE => p + 1 + usize::from(ahead),
             _ => 0,
         };
+        let max_part_ks =
+            if ahead && ks == 1 && fold_draft.is_some() && site.n <= 512 && site.m > 512 {
+                let n_tiles = site.n.div_ceil(TILE[1]).max(1);
+                let pairs = site.k / (2 * STAGE);
+                (tree.units / (4 * n_tiles)).clamp(1, pairs.min(12))
+            } else {
+                0
+            };
         let kernel = Int8G {
             m: site.m,
             n: site.n,
@@ -835,6 +889,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             },
             sm_cs,
             sm_mt48,
+            part_sk: false,
+            max_part_ks,
             prefetch,
             mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
             a8,
@@ -866,6 +922,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 Mode::Mv => site.m * site.n,
             };
             draft = draft.scratch(ks * part).counters(tiles);
+        } else if max_part_ks > 1 {
+            draft = draft.scratch(max_part_ks * site.m * site.n);
         }
         if a8 {
             let prep = I8gA8Prep {

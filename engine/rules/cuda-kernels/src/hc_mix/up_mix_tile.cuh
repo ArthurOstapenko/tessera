@@ -21,6 +21,15 @@ using namespace tessera;
 #ifndef HCM_HN_FLIGHT
 #define HCM_HN_FLIGHT 2
 #endif
+#ifndef HCM_HN_CACHE
+#define HCM_HN_CACHE 0
+#endif
+#ifndef HCM_RECOMPUTE_HN
+#define HCM_RECOMPUTE_HN 0
+#endif
+#ifndef HCM_GAIN_BF16
+#define HCM_GAIN_BF16 1
+#endif
 
 namespace {
 
@@ -50,6 +59,16 @@ TESSERA_FN u32 hut_word(u32 r, u32 c) {
 
 template <u32 N>
 TESSERA_FN void hut_ld(const void* p, u32 (&v)[N]) {
+#if HCM_HN_CACHE
+    if constexpr (N == 1u) {
+        asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(v[0]) : "l"(p));
+    } else if constexpr (N == 2u) {
+        asm volatile("ld.global.ca.v2.u32 {%0,%1}, [%2];" : "=r"(v[0]), "=r"(v[1]) : "l"(p));
+    } else {
+        asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "l"(p));
+    }
+#else
     if constexpr (N == 1u) {
         asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v[0]) : "l"(p));
     } else if constexpr (N == 2u) {
@@ -58,6 +77,7 @@ TESSERA_FN void hut_ld(const void* p, u32 (&v)[N]) {
         asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "l"(p));
     }
+#endif
 }
 
 template <u32 N>
@@ -93,7 +113,12 @@ TESSERA_FN void hut_unpack(const u8* __restrict__ w_up, void* __restrict__ out_p
 // Eight warps. Stored weights load before the dependent-launch wait.
 TESSERA_FN void hut_body(
     const void* __restrict__ down_p, const void* __restrict__ w_up, const void* __restrict__ hn_p,
-    void* __restrict__ out_p, u32 m, u32 hidden, u32 k, hut_stage (&sm)[2]) {
+    const void* __restrict__ gain_p, const float* __restrict__ inv_p, void* __restrict__ out_p,
+    u32 m, u32 hidden, u32 k, hut_stage (&sm)[2]) {
+#if !HCM_RECOMPUTE_HN
+    (void)gain_p;
+    (void)inv_p;
+#endif
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 wm = warp >> 1u, wn = warp & 1u, steps = k / HUT_KS, bx, by;
     matmul::swizzle(hidden / HUT_N, (m + HUT_N - 1u) / HUT_N, blockIdx.x, blockIdx.y, bx, by);
@@ -199,17 +224,59 @@ TESSERA_FN void hut_body(
     for (u32 r = 0u; r < HUT_RT; r++) {
         u32 row = row_of(r);
         if (row < m) {
+#if HCM_RECOMPUTE_HN
+            float4 iv4 = *reinterpret_cast<const float4*>(inv_p + u64(row) * 4ull);
+            float ivs[4] = {iv4.x, iv4.y, iv4.z, iv4.w};
+#endif
             float v[HUT_CT];
 #pragma unroll
-            for (u32 j = 0u; j < HUT_CT; j++) {
-                v[j] = 0.0f;
+            for (u32 j = 0u; j < HUT_CT; j++) v[j] = 0.0f;
 #pragma unroll
-                for (u32 h = 0u; h < 4u; h++) {
-                    float z = acc[h * HUT_AC + (j >> 1u)][r >> 1u][((j & 1u) << 1u) + (r & 1u)];
-                    v[j] = fmaf(hut_at(hv[r][h], j), hc_sig(z), v[j]);
+            for (u32 h = 0u; h < 4u; h++) {
+#if HCM_RECOMPUTE_HN
+                constexpr u32 GW = HCM_GAIN_BF16 ? (HUT_CT / 2u) : HUT_CT;
+                u32 gv[GW];
+                u64 go = u64(h) * hidden + col;
+                if constexpr (HCM_GAIN_BF16) {
+                    const u16* gp = static_cast<const u16*>(gain_p) + go;
+                    if constexpr (HUT_CT == 4u) {
+                        uint2 u = __ldg(reinterpret_cast<const uint2*>(gp));
+                        gv[0] = u.x;
+                        gv[1] = u.y;
+                    } else {
+                        gv[0] = __ldg(reinterpret_cast<const u32*>(gp));
+                    }
+                } else {
+                    const float* gp = static_cast<const float*>(gain_p) + go;
+                    if constexpr (HUT_CT == 4u) {
+                        float4 u = __ldg(reinterpret_cast<const float4*>(gp));
+                        gv[0] = __float_as_uint(u.x);
+                        gv[1] = __float_as_uint(u.y);
+                        gv[2] = __float_as_uint(u.z);
+                        gv[3] = __float_as_uint(u.w);
+                    } else {
+                        float2 u = __ldg(reinterpret_cast<const float2*>(gp));
+                        gv[0] = __float_as_uint(u.x);
+                        gv[1] = __float_as_uint(u.y);
+                    }
                 }
-                v[j] *= 0.25f;
+#endif
+#pragma unroll
+                for (u32 j = 0u; j < HUT_CT; j++) {
+                    float z = acc[h * HUT_AC + (j >> 1u)][r >> 1u][((j & 1u) << 1u) + (r & 1u)];
+                    float o = hut_at(hv[r][h], j);
+#if HCM_RECOMPUTE_HN
+                    float gval = HCM_GAIN_BF16
+                        ? __uint_as_float((j & 1u) ? (gv[j >> 1u] & 0xFFFF0000u) : (gv[j >> 1u] << 16u))
+                        : __uint_as_float(gv[j]);
+                    float sc = o * ivs[h];
+                    o = prim::round_bf16(fmaf(sc, gval, sc));
+#endif
+                    v[j] = fmaf(o, hc_sig(z), v[j]);
+                }
             }
+#pragma unroll
+            for (u32 j = 0u; j < HUT_CT; j++) v[j] *= 0.25f;
             u32 w[HUT_OW];
 #pragma unroll
             for (u32 j = 0u; j < HUT_OW; j++) {
@@ -224,5 +291,18 @@ TESSERA_FN void hut_body(
 }
 
 }  // namespace
+
+#if HCM_RECOMPUTE_HN
+extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up_mix_tile_rn(
+    const void* __restrict__ down_p, const void* __restrict__ w_up,
+    const void* __restrict__ hyper_p, const void* __restrict__ gain_p,
+    const float* __restrict__ inv_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,
+    u32 flags) {
+    static_assert(HCM_THREADS == 256, "cuda_hc_up_mix_tile_rn assumes 256 threads");
+    (void)flags;
+    __shared__ hut_stage sm[2];
+    hut_body(down_p, w_up, hyper_p, gain_p, inv_p, out_p, m, hidden, k, sm);
+}
+#endif
 
 #endif  // __CUDA_ARCH__ >= 800

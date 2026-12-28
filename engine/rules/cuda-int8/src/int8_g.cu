@@ -932,6 +932,18 @@ extern "C" __global__ __launch_bounds__(I8G_MM_THREADS, I8G_MM_BLK) void tessera
     extern __shared__ __align__(16) u8 raw_smem[];
     i8g_ahead<true>(x, w, y, m, n, k, I8G_SW, raw_smem, ks, part, cnt);
 }
+#if I8G_AHEAD_PART
+extern "C" __global__ __launch_bounds__(I8G_MM_THREADS, I8G_MM_BLK) void tessera_i8g_ahead_part(
+    const mma::x_t* x, const u8* w, mma::y_t* y, float* part, u32 m, u32 n, u32 k, u32 ks,
+    u32 mode) {
+    if (mode != 0u) {
+        i8g_ahead_reduce_part(part, y, reinterpret_cast<const u8*>(x), m, n, ks, mode);
+        return;
+    }
+    extern __shared__ __align__(16) u8 raw_smem[];
+    i8g_ahead<true, true>(x, w, y, m, n, k, I8G_SW, raw_smem, ks, part, nullptr);
+}
+#endif
 #endif
 
 #endif

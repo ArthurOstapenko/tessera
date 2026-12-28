@@ -113,6 +113,9 @@ TESSERA_FN bool i8g_gather(float (&v)[P][4], const bool (&ok)[P], float* part, u
 #ifndef I8G_AHEAD
 #define I8G_AHEAD 0
 #endif
+#ifndef I8G_AHEAD_PART
+#define I8G_AHEAD_PART 0
+#endif
 #ifndef I8G_A8_PREP_THREADS
 #define I8G_A8_PREP_THREADS 256u
 #endif
@@ -389,8 +392,69 @@ TESSERA_FN float i8g_max(float a, float b) {
     return r;
 }
 
+// Stores one split-K partial tile into L2 as FP32.
+TESSERA_FN void i8g_ahead_store_part(
+    float (*out_sm)[132], const float acc[2][8][4], float* __restrict__ part, u32 m, u32 n, u32 r0,
+    u32 n0, u32 sp, u32 wm, u32 wn, u32 lane, u32 warp) {
+    u32 g = lane >> 2u, t = lane & 3u, col = n0 + (lane << 2u);
+    for (u32 pass = 0u; pass < 2u; pass++) {
+        prim::block_sync();
+        if (wm == pass) {
+            for (u32 ni = 0u; ni < 2u; ni++) {
+                u32 c0 = (wn << 5u) + (ni << 4u) + g, c1 = c0 + 8u;
+                for (u32 mi = 0u; mi < 8u; mi++) {
+                    u32 lr = (mi << 3u) + (t << 1u);
+                    out_sm[lr][c0] = acc[ni][mi][0]; out_sm[lr][c1] = acc[ni][mi][2];
+                    out_sm[lr + 1u][c0] = acc[ni][mi][1]; out_sm[lr + 1u][c1] = acc[ni][mi][3];
+                }
+            }
+        }
+        prim::block_sync();
+        for (u32 dr = 0u; dr < 64u; dr += 8u) {
+            u32 row = r0 + (pass << 6u) + warp + dr;
+            if (row < m && col < n) i8g_st_cg4(part + (u64(sp) * m + row) * n + col, *reinterpret_cast<const float4*>(&out_sm[warp + dr][lane << 2u]));
+        }
+    }
+}
+
+// Reduces split-K partials and discards dead L2 lines.
+TESSERA_FN void i8g_ahead_reduce_part(
+    const float* __restrict__ part, mma::y_t* __restrict__ y, const u8* __restrict__ xq, u32 m,
+    u32 n, u32 ks, u32 xq_bytes) {
+    TESSERA_PDL();
+    u64 mn4 = (u64(m) * n) >> 2u, gstr = u64(gridDim.x) * blockDim.x;
+    u64 base = u64(blockIdx.x) * blockDim.x + (threadIdx.x & ~31u);
+    u32 lane = threadIdx.x & 31u;
+    for (; base < mn4; base += gstr) {
+        u64 idx4 = base + lane;
+        if (idx4 < mn4) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 2
+            for (u32 sp = 0u; sp < ks; sp++) {
+                float4 s;
+                asm("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(s.x), "=f"(s.y), "=f"(s.z), "=f"(s.w) : "l"(part + ((u64(sp) * mn4 + idx4) << 2u)));
+                acc.x += s.x; acc.y += s.y; acc.z += s.z; acc.w += s.w;
+            }
+            prefill_st_l2_4(y + (idx4 << 2u), acc);
+        }
+#if I8G_DISCARD
+        asm volatile("" ::: "memory");
+        __syncwarp();
+        for (u32 sp = 0u; sp < ks && (lane & 7u) == 0u && idx4 + 8u <= mn4; sp++) {
+            const float* p = part + ((u64(sp) * mn4 + idx4) << 2u);
+            if ((reinterpret_cast<u64>(p) & 127ull) == 0ull) asm volatile("discard.global.L2 [%0], 128;" :: "l"(p) : "memory");
+        }
+#endif
+    }
+#if I8G_DISCARD
+    u64 gtid = u64(blockIdx.x) * blockDim.x + threadIdx.x;
+    u64 x_lo = (reinterpret_cast<u64>(xq) + 127ull) & ~127ull, x_hi = (reinterpret_cast<u64>(xq) + u64(xq_bytes)) & ~127ull;
+    for (u64 a = x_lo + gtid * 128ull; xq_bytes > 0u && a < x_hi; a += gstr * 128ull) asm volatile("discard.global.L2 [%0], 128;" :: "l"(a) : "memory");
+#endif
+}
+
 // Tall tile: 16 slots of four MMAs, loads run ahead.
-template <bool SPLIT>
+template <bool SPLIT, bool PART = false>
 TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k, u32 sw,
                           u8* raw_smem, u32 ks, float* part, u32* cnt) {
     I8G_EARLY_WAIT();
@@ -610,6 +674,11 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
         for (u32 i = 0u; i < 16u; i++) {
             acc[i >> 3u][2u * h + ((i >> 2u) & 1u)][i & 3u] *= r[h][2u * ((i >> 2u) & 1u) + (i & 1u)];
         }
+    }
+    if constexpr (PART) {
+        i8g_ahead_store_part(reinterpret_cast<float (*)[132]>(raw_smem), acc, part, m, n, r0, n0,
+                             sp, wm, wn, lane, warp);
+        return;
     }
     if constexpr (SPLIT) {
         u32 tile = by * nblk + bx;

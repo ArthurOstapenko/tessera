@@ -3,7 +3,7 @@
 use crate::kit::plan_target;
 use tessera_device::{cuda_rule, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage};
-use tessera_lower::form::{BF16_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
@@ -45,13 +45,10 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     load_key = load_key((
         self.rows, self.hc, self.hidden, self.n_inj, self.flags, self.inj_flags,
         self.gated, self.s1.to_bits(), self.s2.to_bits(),
-        (self.tune, self.rocm, self.rocm_waves, self.rocm_tune, self.slots, self.fold_i8g, self.skip_hn),
+        (self.tune, self.rocm, self.rocm_waves, self.rocm_tune, self.slots, self.fold_i8g, self.skip_hn, self.write_inv_rms, self.hyp_cache),
     )),
-    row_slice = (rows, 1, if self.fold_i8g { self.rows + 1 } else { 33 }, 0b110_0111, 0, 0),
-    stream_io = (
-        if self.fold_i8g { 0 } else { norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, true) * 0b010_0011 },
-        if self.fold_i8g { 0 } else { norm_stream(self.hidden, self.slots, self.rocm, self.rocm_tune.norm_256, true) * 4 },
-    ),
+    row_plan = pni_row_plan(self),
+    slice_rows = pni_slice_rows(self, rows),
     pdl,
 )]
 struct HcPostNormInject {
@@ -74,6 +71,67 @@ struct HcPostNormInject {
     fold_i8g: bool,
     /// Whether `hn` has no external readers.
     skip_hn: bool,
+    /// Stores per-row `inv_rms` into `hn` for `hc_up_mix`.
+    write_inv_rms: bool,
+    /// Keeps `hyper_next` L2-cached for stripped `hc_up_mix`.
+    hyp_cache: bool,
+}
+
+fn pni_prep_a8_len(rows: usize, k: usize) -> usize {
+    let k_pad = k.next_multiple_of(128);
+    rows * (k_pad / 4) + rows * (k_pad / 128)
+}
+
+fn pni_row_plan(k: &HcPostNormInject) -> Option<tessera_lower::RowPlan> {
+    if k.rows == 0 {
+        return None;
+    }
+    let ns = norm_stream(k.hidden, k.slots, k.rocm, k.rocm_tune.norm_256, true);
+    let stream_writes = if k.write_inv_rms {
+        0
+    } else {
+        ns * if k.fold_i8g { 8 } else { 4 }
+    };
+    let packed_writes =
+        u16::from(k.fold_i8g) | (u16::from(k.write_inv_rms) << (1 + usize::from(k.fold_i8g)));
+    Some(tessera_lower::RowPlan {
+        rows: k.rows,
+        align: 1,
+        min_rows: INJECT_MIN_ROWS,
+        row_reads: 0b110_0111,
+        packed_reads: 0,
+        packed_writes,
+        stream_reads: ns * 0b010_0011,
+        stream_writes,
+    })
+}
+
+fn pni_slice_rows(
+    k: &HcPostNormInject,
+    rows: usize,
+) -> Option<(tessera_lower::KernelRef, Vec<usize>)> {
+    (k.rows > 0 && rows >= INJECT_MIN_ROWS).then(|| {
+        let packed = if k.write_inv_rms {
+            let inv = rows * k.hc * if flag_bf16(k.flags, 4) { 2 } else { 1 };
+            if k.fold_i8g {
+                vec![pni_prep_a8_len(rows, k.hc * k.hidden), 0, inv]
+            } else {
+                vec![0, inv]
+            }
+        } else if k.fold_i8g {
+            vec![pni_prep_a8_len(rows, k.hc * k.hidden)]
+        } else {
+            Vec::new()
+        };
+        (
+            tessera_lower::KernelRef::new(HcPostNormInject {
+                rows,
+                hyp_cache: k.write_inv_rms,
+                ..*k
+            }),
+            packed,
+        )
+    })
 }
 
 fn pni_source(k: &HcPostNormInject) -> tessera_lower::Source {
@@ -95,6 +153,12 @@ fn pni_source(k: &HcPostNormInject) -> tessera_lower::Source {
     }
     if k.skip_hn {
         s = with_cuda_define(s, "HCP_SKIP_HN", 1);
+    }
+    if k.write_inv_rms {
+        s = with_cuda_define(s, "HCP_WRITE_INV_RMS", 1);
+    }
+    if k.hyp_cache {
+        s = with_cuda_define(s, "HCP_CUDA_NT_HYP", 0);
     }
     s
 }
@@ -301,6 +365,8 @@ fn match_pni_site(tree: &Tree, at: T, rocm: bool) -> Option<PniSite> {
         slots,
         fold_i8g: false,
         skip_hn: false,
+        write_inv_rms: false,
+        hyp_cache: false,
     };
     Some(PniSite {
         kernel,
@@ -398,12 +464,29 @@ pub fn hc_inject_i8g_fold(
                 .users(hn_id)
                 .iter()
                 .all(|&usr| usr == s.mat_id || usr == dn_branch);
-        return Some(
-            Draft::new(s.kernel, s.reads, len)
-                .also(inj_id, s.kernel.rows * s.kernel.n_inj)
-                .also(s.hn_id, s.total)
-                .also(s.post_id, s.total),
-        );
+        let mut draft = Draft::new(s.kernel, s.reads, len)
+            .also(inj_id, s.kernel.rows * s.kernel.n_inj)
+            .also(s.hn_id, s.total)
+            .also(s.post_id, s.total);
+        if !s.kernel.skip_hn
+            && s.kernel.n_inj <= 4
+            && branch_ok
+            && !tree.output(hn_id)
+            && flag_bf16(s.kernel.flags, 4)
+            && let Some(up_id) = crate::hc_mix::find_up_mix(
+                tree,
+                [hn_id, dn_at, s.mat_id, dn_branch],
+                [s.kernel.rows, s.kernel.hc, s.kernel.hidden],
+            )
+        {
+            let fast = HcPostNormInject {
+                skip_hn: true,
+                write_inv_rms: true,
+                ..s.kernel
+            };
+            draft = draft.when_chosen_form((up_id, "cuda_hc_up_mix", F32_FORM, true), fast);
+        }
+        return Some(draft);
     }
     None
 }

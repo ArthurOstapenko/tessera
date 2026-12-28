@@ -103,7 +103,10 @@ TESSERA_FN void hc_stcs(float4* p, float4 v) {
     __builtin_nontemporal_store(x, reinterpret_cast<hc_f32x4*>(p));
 }
 #else
-constexpr bool HCP_NT_HYP = true;
+#ifndef HCP_CUDA_NT_HYP
+#define HCP_CUDA_NT_HYP 1
+#endif
+constexpr bool HCP_NT_HYP = (HCP_CUDA_NT_HYP != 0);
 constexpr bool HCP_NT_HN = false;
 constexpr bool HCP_NT_LD = true;
 #define HCP_PIPE 0
@@ -496,6 +499,9 @@ TESSERA_FN void hc_norm_body(
                     hc_ld8(gain, col, (flags & 8u) != 0u, ga, gb);
                 }
                 float inv = hc_rms_inv_fast(s, o0, o1, tid, hidden, eps, ws + (hi & 1u) * HCP_NORM_WARPS, warp, lane);
+#if defined(HCP_WRITE_INV_RMS)
+                if (tid == 0u) static_cast<float*>(hn)[u64(r) * hc + hi] = inv;
+#endif
                 if (ok) {
                     if (hi + 1u < hc) hc_ld8<HCP_NT_LD>(hyper, off_h + hidden + c, (flags & 1u) != 0u, hp0, hp1);
                     o0[0] = hc_gain4(o0[0], ga, inv);
@@ -535,6 +541,9 @@ TESSERA_FN void hc_norm_body(
                 }
                 float* rws = INJECT ? (ws + (hi & 1u) * HCP_NORM_WARPS) : ws;
                 float inv = hc_rms_inv_fast<AHEAD && HCP_NORM_WARPS == 8u>(s, o0, o1, tid, hidden, eps, rws, warp, lane);
+#if defined(HCP_WRITE_INV_RMS)
+                if (tid == 0u) static_cast<float*>(hn)[u64(r) * hc + h] = inv;
+#endif
 #pragma unroll
                 for (u32 sl = 0u; sl < HCP_SLOTS; ++sl) {
                     u32 c = (tid + sl * HCP_NORM_THREADS) << 3u;
@@ -587,6 +596,9 @@ TESSERA_FN void hc_norm_body(
             float* rws = INJECT ? (ws + (hi & 1u) * HCP_NORM_WARPS) : ws;
             float inv = hc_rms_inv_slow(
                 s, hyper_next, off_h, (flags & 32u) != 0u, tid, hidden, eps, rws, warp, lane);
+#if defined(HCP_WRITE_INV_RMS)
+            if (tid == 0u) static_cast<float*>(hn)[u64(r) * hc + h] = inv;
+#endif
             for (u64 c = tid; c < hidden; c += HCP_NORM_THREADS) {
                 float rv = hc_ld1(hyper_next, off_h + c, (flags & 32u) != 0u) * inv;
                 float gv = hc_ld1(gain, off_g + c, (flags & 8u) != 0u);
