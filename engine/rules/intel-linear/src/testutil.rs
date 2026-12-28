@@ -956,6 +956,7 @@ mod gemv_mxfp8_v2;
 mod mm_harness;
 mod mm_splitk_harness;
 pub mod picked;
+pub mod top_k;
 pub use gemv_harness::{
     gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_gpu_parity, narrow_bf16_checks,
     parity, picked_size_gate, xe2_gemv_dispatch,

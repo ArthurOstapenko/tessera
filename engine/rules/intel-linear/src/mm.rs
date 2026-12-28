@@ -24,9 +24,9 @@ const SMALLK_KILL: &str = "TESSERA_DISABLE_MM_SMALLK";
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "runtime kill switches for BF16 matmul variants"
+    reason = "runtime kill switches for Intel kernels"
 )]
-fn env_on(kill: &str) -> bool {
+pub(crate) fn env_on(kill: &str) -> bool {
     std::env::var_os(kill).as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 

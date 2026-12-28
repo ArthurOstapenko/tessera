@@ -7,6 +7,7 @@ mod gemv;
 mod mm;
 mod mm_bf16_narrow;
 mod picked_mxfp8;
+mod top_k;
 
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;

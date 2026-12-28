@@ -1,0 +1,54 @@
+// Each row's largest entries in one SIMD32 thread.
+
+// Keys stay in registers: no shared memory, no barriers.
+#define TOP_LANES 32u
+#define TOP_SLOTS 16u
+
+// Integer order of the generic top-k. Zero marks unpickable entries.
+static inline uint top_key(uint b) {
+    uint mag = b & 0x7fffffffu;
+    if (mag > 0x7f800000u || b == 0xff800000u) return 0u;
+    if (mag == 0u) return 0x80000000u;
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+__attribute__((reqd_work_group_size(TOP_LANES, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(TOP_LANES)))
+__kernel void intel_top_k(
+    const global uchar *x, global uint *out,
+    uint rows, uint width, uint k, uint first, uint whole, uint bf16)
+{
+    uint row = get_group_id(0);
+    if (row >= rows) return;
+    uint lane = get_sub_group_local_id();
+    ulong at = (ulong)row * width;
+    uint key[TOP_SLOTS];
+    __attribute__((opencl_unroll_hint(TOP_SLOTS)))
+    for (uint j = 0u; j < TOP_SLOTS; j++) {
+        uint i = j * TOP_LANES + lane;
+        key[j] = 0u;
+        if (i < width) {
+            key[j] = top_key(bf16 != 0u ? (uint)((const global ushort *)x)[at + i] << 16
+                                        : ((const global uint *)x)[at + i]);
+        }
+    }
+
+    // Strictly greater within a lane, then the lowest index.
+    uint pick = whole;
+    for (uint t = 0u; t < k; t++) {
+        uint best = 0u, mine = lane;
+        __attribute__((opencl_unroll_hint(TOP_SLOTS)))
+        for (uint j = 0u; j < TOP_SLOTS; j++) {
+            mine = key[j] > best ? j * TOP_LANES + lane : mine;
+            best = max(best, key[j]);
+        }
+        uint top = sub_group_reduce_max(best);
+        uint win = sub_group_reduce_min(best == top ? mine : 0xffffffffu);
+        __attribute__((opencl_unroll_hint(TOP_SLOTS)))
+        for (uint j = 0u; j < TOP_SLOTS; j++) {
+            key[j] = j * TOP_LANES + lane == win ? 0u : key[j];
+        }
+        if (lane == t && top != 0u) pick = first + win;
+    }
+    if (lane < k) out[row * k + lane] = pick;
+}
