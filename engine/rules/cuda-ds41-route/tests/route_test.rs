@@ -2,33 +2,26 @@
 
 use tessera_cuda_ds41_route as _;
 use tessera_cuda_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{Experts, Rows, TopK};
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row,
-    Select, Stage, TensorType, View,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Role, Row, Select,
+    Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::{Device, Limits, LowerPlatform, lower};
+use tessera_rule_cases::testing::cuda::cuda_runner;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::{push_input, push_node};
 
 struct B(Graph);
 
 impl B {
     fn n(&mut self, op: Op, args: Vec<NodeId>, sh: &[DimExpr], dt: DType) -> NodeId {
-        let id = NodeId(self.0.nodes.len() as u32);
-        let ty = TensorType::new(sh.to_vec(), dt);
-        self.0.nodes.push(Node {
-            op,
-            args,
-            ty,
-            numerics: None,
-        });
-        id
+        push_node(&mut self.0, op, args, TensorType::new(sh.to_vec(), dt))
     }
     fn f(&mut self, op: Op, args: Vec<NodeId>, sh: &[DimExpr]) -> NodeId {
         self.n(op, args, sh, DType::F32)
@@ -64,12 +57,12 @@ fn route_graph(
     };
     let (t0, t1) = ([t_row.clone()], [t_row, 1u64.into()]);
     let mut port = |sh: &[DimExpr], dt: DType| {
-        let (p, ty) = (ins.len() as u32, TensorType::new(sh.to_vec(), dt));
-        ins.push(Port {
-            role: Role::Tokens,
-            ty,
-        });
-        b.n(Op::Input { entry: 0, port: p }, vec![], sh, dt)
+        push_input(
+            &mut b.0,
+            &mut ins,
+            TensorType::new(sh.to_vec(), dt),
+            Role::Tokens,
+        )
     };
     let (raw, bt) = (port(&re, DType::F32), port(&ev, DType::F32));
     let vl_in = vl.then(|| (port(&ev, DType::F32), port(&r1, DType::F32)));
@@ -194,15 +187,9 @@ fn route_lowers() {
 
 #[test]
 fn route_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(set) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((set, plat)) = cuda_runner() else {
         return;
     };
-    let g0 = route_graph((384, 6), (true, false, true), 1.0, None);
-    let p0 = lower(&g0, 0, &[(Rows, 3)], &Device::guess(&set)).unwrap();
-    let plat = open(p0, &set).unwrap().platform();
     let mut rng = Noise(0x524F_5554);
     for (e, k, vl, norm, temp, bf16, rows, bos) in [
         (384usize, 6usize, true, true, 1.0f32, false, 1usize, None),
@@ -352,12 +339,12 @@ fn route_side_lane() {
     ];
     let (mut b, mut ins) = (B(Graph::new(dims)), Vec::new());
     let mut port = |sh: &[DimExpr]| {
-        let (p, ty) = (ins.len() as u32, TensorType::new(sh.to_vec(), DType::F32));
-        ins.push(Port {
-            role: Role::Tokens,
-            ty,
-        });
-        b.n(Op::Input { entry: 0, port: p }, vec![], sh, DType::F32)
+        push_input(
+            &mut b.0,
+            &mut ins,
+            TensorType::new(sh.to_vec(), DType::F32),
+            Role::Tokens,
+        )
     };
     let (re, r1, rk) = (
         [Rows.into(), Experts.into()],

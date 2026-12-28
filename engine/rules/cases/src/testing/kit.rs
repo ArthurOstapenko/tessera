@@ -1,5 +1,6 @@
 //! Plan, tensor, platform and knob helpers that rule tests share.
 
+use std::collections::BTreeSet;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::{DType, DimExpr, DimName, Graph, Op, Port, Role, TensorType};
@@ -90,6 +91,13 @@ pub fn as_f32(t: &Tensor) -> Vec<f32> {
     } else {
         t.floats().unwrap().to_vec()
     }
+}
+
+/// Fraction of `want` ids found in `got`.
+pub fn overlap(want: &[usize], got: &[usize]) -> f64 {
+    let ws: BTreeSet<usize> = want.iter().copied().collect();
+    let gs: BTreeSet<usize> = got.iter().copied().collect();
+    ws.intersection(&gs).count() as f64 / ws.len().max(1) as f64
 }
 
 /// `(max_abs_diff, cosine)` between `got` and `want`.

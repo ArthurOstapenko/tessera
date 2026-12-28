@@ -13,11 +13,9 @@ tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
-tessera-gpukit = { workspace = true }
 tessera-hca = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
-tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }

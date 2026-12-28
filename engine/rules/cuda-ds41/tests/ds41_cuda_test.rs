@@ -6,8 +6,6 @@ use tessera_hca as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use std::collections::BTreeSet;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{
@@ -17,21 +15,10 @@ use tessera_graph::{
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, NVFP4_FORM, Pins, named};
 use tessera_lower::{Compute, Device, Plan, lower};
-use tessera_rule_cases::testing::cuda::{find_step, gb10_dev, mx_dev, pack_wt};
-use tessera_rule_cases::testing::diff_cos;
-use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::push_node;
-use tessera_testkit::{Noise, cosine_f32, x_pair_of};
-
-fn push_in(g: &mut Graph, ins: &mut Vec<Port>, ty: TensorType, role: Role) -> NodeId {
-    let port = ins.len() as u32;
-    ins.push(Port {
-        role,
-        ty: ty.clone(),
-    });
-    push_node(g, Op::Input { entry: 0, port }, Vec::new(), ty)
-}
+use tessera_rule_cases::testing::cuda::{find_step, gb10_dev, mx_dev, pack_wt, with_cuda};
+use tessera_rule_cases::testing::{diff_cos, overlap};
+use tessera_testkit::graphs::{push_input, push_node};
+use tessera_testkit::{Noise, cosine_f32, fill_bf16, x_pair_of};
 
 struct PipeCfg(u64, u64, u64, u64, u64, u64, u32, u32, u32, u32);
 
@@ -79,7 +66,7 @@ fn ds41_pipe_graph_opt(cfg: PipeCfg, with_rope: bool) -> Graph {
         Dim::fixed(Heads, heads), Dim::fixed(HeadDim, dim),
     ]);
     let mut ins = Vec::new();
-    let mut pin = |ty, role| push_in(&mut g, &mut ins, ty, role);
+    let mut pin = |ty, role| push_input(&mut g, &mut ins, ty, role);
     let q = pin(TensorType::new([Rows, Heads, HeadDim], DType::F32), Role::Tokens);
     let kv = pin(f32t(vec![rw(), c(dim)]), Role::Tokens);
     let gate = pin(f32t(vec![rw(), c(dim)]), Role::Tokens);
@@ -129,22 +116,9 @@ fn ds41_pipe_graph_opt(cfg: PipeCfg, with_rope: bool) -> Graph {
     g
 }
 
-fn fill_bf16(shape: Vec<usize>, rng: &mut Noise, scale: f32) -> Tensor {
-    let n: usize = shape.iter().product();
-    let raw = (0..n).map(|_| rng.draw() * scale).collect();
-    x_pair_of(shape, raw, true).0
-}
-
 fn idx_ov(want: &Tensor, got: &Tensor, off: usize, k: usize) -> f64 {
-    let ws: BTreeSet<usize> = want.indices().unwrap()[off..off + k]
-        .iter()
-        .copied()
-        .collect();
-    let gs: BTreeSet<usize> = got.indices().unwrap()[off..off + k]
-        .iter()
-        .copied()
-        .collect();
-    ws.intersection(&gs).count() as f64 / ws.len().max(1) as f64
+    let (w, g) = (want.indices().unwrap(), got.indices().unwrap());
+    overlap(&w[off..off + k], &g[off..off + k])
 }
 
 fn pipe_step(
@@ -180,25 +154,6 @@ fn pipe_step_rope(
     v.push(x_pair_of(vec![r, 32], ang.iter().map(|a| a.cos()).collect(), true).0);
     v.push(x_pair_of(vec![r, 32], ang.iter().map(|a| a.sin()).collect(), true).0);
     v
-}
-
-fn run_cuda_pipe(
-    g: &Graph,
-    sz: &[(DimName, u64)],
-    f: impl FnOnce(Platform, Device, &dyn Fn(Plan) -> Box<dyn Run>),
-) {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
-        return;
-    };
-    let plat = open(lower(g, 0, sz, &Device::guess(&s)).unwrap(), &s)
-        .unwrap()
-        .platform();
-    f(plat.clone(), Device::guess(&s).on(plat), &|p| {
-        open(p, &s).unwrap()
-    });
 }
 
 #[test]
@@ -249,7 +204,7 @@ fn ds41_cuda_parity() {
     let (seqs, ctx, heads, dim, ih, id) = (2u64, 128u64, 16u64, 512u64, 32u64, 128u64);
     let g = ds41_pipeline_graph(PipeCfg(seqs, ctx, heads, dim, ih, id, 16, 2, 16, 4));
     let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
-    run_cuda_pipe(&g, &sizes(1), |platform, base_dev, launch| {
+    with_cuda(false, |platform, base_dev, launch| {
         if platform.fp16_tile().is_none() {
             return;
         }
@@ -434,8 +389,7 @@ fn ds41_stacked_mx8_lowering() {
 #[test]
 #[rustfmt::skip]
 fn ds41_stacked_mx8_parity() {
-    let g0 = stacked_wo_graph(8, 128, 256, DType::F32, None);
-    run_cuda_pipe(&g0, &[(Rows, 1)], |plat, _, launch| {
+    with_cuda(false, |plat, _, launch| {
         let (mut rng, bf) = (Noise(0x8841_57AC), Compute::Bf16);
         let mut check = |form, [b, n, rows, k]: [u64; 4], bf16, comp, kvs: &[&str], reps, nb: Option<u64>| {
             let g = stacked_wo_graph(b, n, k, DType::F32, nb.map(|v| (v, false)));
@@ -555,7 +509,7 @@ fn da_hg64_parity() {
             (entry, want_rope, smem, thr)
         );
     }
-    run_cuda_pipe(&g64r, &sz(1), |plat, base_dev, launch| {
+    with_cuda(false, |plat, base_dev, launch| {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 92 * 1024 {
             return;
         }
@@ -668,7 +622,7 @@ fn da_stacked_xmx8_parity() {
             }
         }
     }
-    run_cuda_pipe(&g3, &sz(1), |plat, base_dev, launch| {
+    with_cuda(false, |plat, base_dev, launch| {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 92 * 1024 { return; }
         let mut rng = Noise(0xF750_1214);
         let (norm, sinks) = (fill_bf16(vec![512], &mut rng, 0.5), fill_bf16(vec![64], &mut rng, 0.25));
@@ -750,7 +704,7 @@ fn da_merge_parity() {
             }
         }
     }
-    run_cuda_pipe(&g16, &sz, |_, base_dev, launch| {
+    with_cuda(false, |_, base_dev, launch| {
         let mut rng = Noise(0xDA73_4242);
         let (norm, sinks) = (
             fill_bf16(vec![512], &mut rng, 0.5),
@@ -821,7 +775,7 @@ fn ds41_index_nvf4_parity() {
     // Large klen (2304), >1024-tie refine, ctopk=0/32, mixed slots.
     let sz = [(Rows, 256), (Seqs, 2), (Context, 4608)];
     let g_c = mk_g(4608, 64, 32);
-    run_cuda_pipe(&g_c, &sz, |plat, base_dev, launch| {
+    with_cuda(false, |plat, base_dev, launch| {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 29_248 {
             return;
         }
@@ -914,74 +868,6 @@ fn ds41_index_nvf4_parity() {
                 let ov = idx_ov(&r1[1], &r2[1], 0, 64);
                 let cov = idx_ov(&r1[1], &r2[1], 64, 32);
                 assert!(cos >= 0.96 && ov >= 0.80 && cov >= 0.80, "{cos} {ov} {cov}");
-            }
-        }
-    });
-}
-
-#[test]
-#[rustfmt::skip]
-fn ds41_index_l2tile_parity() {
-    let mk_g = |cap: u64, topk: u32, ctopk: u32, bs: u32| {
-        let ft = |d: Vec<DimExpr>| TensorType::new(d, DType::F32);
-        let ut = |d: Vec<DimExpr>| TensorType::new(d, DType::U32);
-        let mut g = Graph::new(vec![Dim::bounded(Seqs, 2), Dim::bounded(Rows, 2048), Dim::bounded(Context, cap)]);
-        let mut ins = Vec::new();
-        let iq = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 32u64.into(), 128u64.into()]), Role::Tokens);
-        let iw = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 32u64.into()]), Role::Tokens);
-        let ik = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 128u64.into()]), Role::Tokens);
-        let sk = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::Slots);
-        let pk = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::FramePositions);
-        let sq = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::Slots);
-        let pq = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::FramePositions);
-        let k0 = ft(vec![Seqs.into(), Context.into(), 128u64.into()]);
-        g.kept = vec![k0.clone()];
-        let kc = push_node(&mut g, Op::Append(0), vec![ik, sk, pk], k0);
-        let si = Op::SparseIndex(SparseIndex { ratio: 1, topk, cand_topk: ctopk, has_cand: false, cand_off: 0, block_size: bs, ragged: true });
-        let out = push_node(&mut g, si, vec![iq, iw, kc, sq, pq], ut(vec![Rows.into(), u64::from(topk + ctopk).into()]));
-        g.entries.push(Entry { kind: EntryKind::Step, inputs: ins, outputs: vec![Output { role: Role::Candidates, node: out }] });
-        g
-    };
-    let (cap, nr) = (20_000u64, 2000usize);
-    let sz = [(Rows, nr as u64), (Seqs, 2), (Context, cap)];
-    let g_c = mk_g(cap, 64, 128, 8);
-    let (g_pr, sz_pr) = (mk_g(256, 8, 0, 1), [(Rows, 1), (Seqs, 1), (Context, 256)]);
-    run_cuda_pipe(&g_pr, &sz_pr, |plat, base_dev, launch| {
-        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 29_248 { return; }
-        let (mut rng, pins) = (Noise(0x711E_2026), Pins::default().kept(NVFP4_FORM).activations(BF16_FORM));
-        let k_one = |rng: &mut Noise, sc: f32, dup: bool| {
-            let pat: Vec<f32> = (0..128).map(|_| rng.draw() * sc).collect();
-            let v: Vec<f32> = (0..nr * 128).map(|i| if dup && ((i >> 7) & 3) == 0 { pat[i & 127] } else { rng.draw() * sc }).collect();
-            x_pair_of(vec![nr, 128], v, true).0
-        };
-        let (zfq, zfw) = (fill_bf16(vec![nr, 32, 128], &mut rng, 0.2), fill_bf16(vec![nr, 32], &mut rng, 0.2));
-        let (sq_off, pz, sk_sink) = (Tensor::u32(vec![nr], vec![99; nr]), Tensor::u32(vec![nr], vec![0; nr]), Tensor::u32(vec![nr], vec![1; nr]));
-        let mut steps: Vec<Vec<Tensor>> = (0..10u32).map(|c| {
-            let pos = Tensor::u32(vec![nr], (c * nr as u32..(c + 1) * nr as u32).collect());
-            vec![zfq.clone(), zfw.clone(), k_one(&mut rng, if c == 5 { 0.9 } else { 0.25 }, true), Tensor::u32(vec![nr], vec![0; nr]), pos, sq_off.clone(), pz.clone()]
-        }).collect();
-        steps.push(vec![zfq, zfw, k_one(&mut rng, 0.3, false), sk_sink.clone(), Tensor::u32(vec![nr], (0..nr as u32).collect()), sq_off, pz.clone()]);
-        let (mut qr, mut wr) = ((0..nr * 4096).map(|_| rng.draw() * 0.3).collect::<Vec<_>>(), (0..nr * 32).map(|_| rng.draw() * 0.4).collect::<Vec<_>>());
-        qr[0..4096].fill(0.0); wr[0..32].fill(0.0);
-        let (mut qs, mut qp) = (vec![0u32; nr], vec![19_999u32; nr]);
-        for (i, &p) in [19_999u32, 0, 31, 63, 64, 8191, 8192, 16_384, 19_998].iter().enumerate() { qp[i] = p; }
-        for i in 16..24 { qs[i] = (i & 1) as u32; qp[i] = if qs[i] == 0 { 19_990 + i as u32 - 16 } else { 1500 + i as u32 }; }
-        steps.push(vec![x_pair_of(vec![nr, 32, 128], qr, true).0, x_pair_of(vec![nr, 32], wr, true).0, k_one(&mut rng, 0.2, false), sk_sink, pz, Tensor::u32(vec![nr], qs), Tensor::u32(vec![nr], qp)]);
-        for (ctopk, bs) in [(128u32, 8u32), (2048, 8), (0, 1)] {
-            let g2 = if ctopk == 128 { g_c.clone() } else { mk_g(cap, 64, ctopk, bs) };
-            for mx8 in [1u32, 2] {
-                let eval = |st: u32| {
-                    let mut d = base_dev.clone().pinned(pins.clone());
-                    for kv in [format!("mx8={mx8}"), format!("stream_tile={st}"), "scratch_mb=16".into(), "l2_mb=16".into()] {
-                        d.knobs.parse(&format!("fast_ds41_index:{kv}")).unwrap();
-                    }
-                    let mut exe = launch(lower(&g2, 0, &sz, &d).unwrap());
-                    let mut last = Vec::new();
-                    for s in &steps { last = exe.run(&s.iter().map(Tensor::view).collect::<Vec<_>>()).unwrap(); }
-                    last.remove(0).indices().unwrap().to_vec()
-                };
-                let want = eval(0);
-                for st in [8192u32, 16_384] { assert_eq!(eval(st), want, "l2tile ctopk={ctopk} mx8={mx8} st={st}"); }
             }
         }
     });

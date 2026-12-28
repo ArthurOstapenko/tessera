@@ -7,8 +7,8 @@ use tessera_kernels as _;
 
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row,
-    Stage, TensorType, View,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, Op, Output, Role, Row, Stage, TensorType,
+    View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
@@ -16,18 +16,8 @@ use tessera_lower::{Device, lower};
 use tessera_rule_cases::testing::cuda::{find_step, gb10_dev};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::{push_input, push_node};
 use tessera_testkit::{Noise, cosine_f32, x_pair_of};
-
-fn add_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    });
-    id
-}
 
 fn engram_graph(
     hc: u64,
@@ -40,14 +30,7 @@ fn engram_graph(
     let (c, r) = (DimExpr::Const, DimExpr::from(Rows));
     let (ft, wt) = (|ds| TensorType::new(ds, dt), |ds| TensorType::new(ds, w_dt));
     let (mut g, mut ins) = (Graph::new(vec![Dim::bounded(Rows, 6144)]), Vec::new());
-    let mut input = |ty: TensorType| {
-        let port = ins.len() as u32;
-        ins.push(Port {
-            role: Role::Tokens,
-            ty: ty.clone(),
-        });
-        add_node(&mut g, Op::Input { entry: 0, port }, vec![], ty)
-    };
+    let mut input = |ty: TensorType| push_input(&mut g, &mut ins, ty, Role::Tokens);
     let hch = vec![r.clone(), c(hc), c(hid)];
     let h = input(ft(hch.clone()));
     let kv = input(ft(vec![r.clone(), c((hc + 1) * hid)]));
@@ -56,7 +39,7 @@ fn engram_graph(
         input(wt(vec![c(hc), c(hid)])),
     );
     let mk = mask.then(|| input(wt(vec![msl.map_or_else(|| r.clone(), |(w, _)| c(w)), c(1)])));
-    let mut op = |o, a, s| add_node(&mut g, o, a, ft(s));
+    let mut op = |o, a, s| push_node(&mut g, o, a, ft(s));
     let sl = |axis, start, len| Op::View(View::Slice { axis, start, len });
     let rsh = |s: &[DimExpr]| Op::View(View::Reshape(s.to_vec().into()));
     let exp = |axis, to| Op::View(View::Expand { axis, to: c(to) });

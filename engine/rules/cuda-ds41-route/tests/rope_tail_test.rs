@@ -2,30 +2,22 @@
 
 use tessera_cuda_ds41_route as _;
 use tessera_cuda_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{HeadDim, Heads, Rows};
 use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
-    TensorType, View,
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Role, Row, Stage, TensorType,
+    View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::{Device, Limits, LowerPlatform, lower};
+use tessera_rule_cases::testing::cuda::cuda_runner;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::{push_input, push_node};
 
 fn add(g: &mut Graph, op: Op, args: Vec<NodeId>, shape: Vec<DimExpr>) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    let ty = TensorType::new(shape, DType::F32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    });
-    id
+    push_node(g, op, args, TensorType::new(shape, DType::F32))
 }
 
 fn rope_graph(
@@ -43,12 +35,12 @@ fn rope_graph(
     }
     let (mut g, mut ins) = (Graph::new(dims), Vec::new());
     let mut port = |sh: Vec<DimExpr>| {
-        let p = ins.len() as u32;
-        ins.push(Port {
-            role: Role::Tokens,
-            ty: TensorType::new(sh.clone(), DType::F32),
-        });
-        add(&mut g, Op::Input { entry: 0, port: p }, vec![], sh)
+        push_input(
+            &mut g,
+            &mut ins,
+            TensorType::new(sh, DType::F32),
+            Role::Tokens,
+        )
     };
     let x_sh = match heads {
         Some(_) => vec![Rows.into(), Heads.into(), HeadDim.into()],
@@ -256,15 +248,9 @@ fn rope_tail_lowers() {
 
 #[test]
 fn rope_tail_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((settings, plat)) = cuda_runner() else {
         return;
     };
-    let g0 = rope_graph(Some(16), 448, 64, false, false, None);
-    let p0 = lower(&g0, 0, &[(Rows, 4)], &Device::guess(&settings)).unwrap();
-    let plat = open(p0, &settings).unwrap().platform();
     let mut rng = Noise(0x524F_5045);
     for (heads, inv, shared, bf16, rows, sl) in [
         (Some(16u64), false, false, true, 5usize, None),

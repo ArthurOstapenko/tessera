@@ -156,6 +156,12 @@ pub fn x_pair_of(shape: Vec<usize>, vals: Vec<f32>, x_bf16: bool) -> (Tensor, Te
     )
 }
 
+/// Noise times `scale`, rounded to BF16 values.
+pub fn fill_bf16(shape: Vec<usize>, noise: &mut Noise, scale: f32) -> Tensor {
+    let n = shape.iter().product();
+    x_pair_of(shape, (0..n).map(|_| noise.draw() * scale).collect(), true).0
+}
+
 /// Noise rows of `width`, each scaled to unit length.
 pub fn unit_keys(shape: Vec<usize>, width: usize, noise: &mut Noise) -> Tensor {
     let len: usize = shape.iter().product();

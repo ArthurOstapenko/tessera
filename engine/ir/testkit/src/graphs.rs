@@ -731,6 +731,16 @@ pub fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> No
     id
 }
 
+/// Appends the next entry-0 input port with `ty` and `role`.
+pub fn push_input(g: &mut Graph, ins: &mut Vec<Port>, ty: TensorType, role: Role) -> NodeId {
+    let port = ins.len() as u32;
+    ins.push(Port {
+        role,
+        ty: ty.clone(),
+    });
+    push_node(g, Op::Input { entry: 0, port }, Vec::new(), ty)
+}
+
 /// Pushes `relu(x)^2` as two row nodes of type `ty`.
 pub fn push_relu2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
     let relu = Op::Row(Row(vec![Stage::Act(tessera_graph::Act::Relu)]));

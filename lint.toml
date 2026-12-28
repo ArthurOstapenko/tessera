@@ -84,7 +84,7 @@ crate_test_limits = [
     { path = "engine/rules/cuda-attention/", max = 20, reason = "Measured 20. Target 10." },
     { path = "engine/rules/cuda-conv/", max = 31, reason = "Measured 31 with tests moved from engine/rules/cuda-delta. Target 10." },
     { path = "engine/rules/cuda-delta/", max = 21, reason = "Measured 21. Target 10." },
-    { path = "engine/rules/cuda-ds41-route/", max = 30, reason = "Measured 30 with tests moved from engine/rules/cuda-ds41. Target 10." },
+    { path = "engine/rules/cuda-ds41-route/", max = 29, reason = "Measured 29. Target 10." },
     { path = "engine/rules/cuda-gqa256/", max = 42, reason = "Measured 42. Target 10." },
     { path = "engine/rules/cuda-indexer/", max = 22, reason = "Measured 22 with tests moved from engine/rules/cuda-attention. Target 10." },
     { path = "engine/rules/cuda-kernels/", max = 12, reason = "Measured 12. Target 10." },
