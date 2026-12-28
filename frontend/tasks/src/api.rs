@@ -276,8 +276,8 @@ pub type Sink = Box<dyn FnMut(Step) -> bool + Send>;
 pub trait Generator: Send + Sync {
     fn generate(&self, prompt: Vec<u32>, params: Params, sink: Sink) -> Result<(), Error>;
 
-    /// Encodes one image through the vision tower for reuse.
-    fn encode_image(&self, _image: &[u8]) -> Result<EncodedImage, Error> {
+    /// Encodes one image within `room` tokens for reuse.
+    fn encode_image(&self, _image: &[u8], _room: usize) -> Result<EncodedImage, Error> {
         Err("this model has no vision tower".into())
     }
 

@@ -271,10 +271,10 @@ impl Generator for Queued {
             .encode(prompt, pcm)
     }
 
-    fn encode_image(&self, image: &[u8]) -> Result<EncodedImage, Error> {
+    fn encode_image(&self, image: &[u8], room: usize) -> Result<EncodedImage, Error> {
         let vis = self.generate.vision.as_ref();
         vis.ok_or("this model has no vision tower")?
-            .encode_image(image)
+            .encode_image(image, room)
     }
 
     fn prepare_visual(

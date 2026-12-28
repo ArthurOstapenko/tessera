@@ -150,10 +150,10 @@ impl VisionTower {
         self.codec.image_marks()
     }
 
-    /// Encodes one image for reuse across turns.
-    pub fn encode_image(&self, raw_image: &[u8]) -> Result<EncodedImage, Error> {
-        // The codec checks one image against `max_merged`.
-        let room = Room::new(usize::MAX);
+    /// Encodes one image within `room` tokens for reuse across turns.
+    pub fn encode_image(&self, raw_image: &[u8], room: usize) -> Result<EncodedImage, Error> {
+        // The codec refuses images past `room` before the tower.
+        let room = Room::new(room);
         let (embeddings, hidden, raw_spans) =
             self.codec.encode(self, &[raw_image.to_vec()], room)?;
         let [(len, embed_off, grid_h, grid_w, row_stride)] = raw_spans.as_slice() else {
