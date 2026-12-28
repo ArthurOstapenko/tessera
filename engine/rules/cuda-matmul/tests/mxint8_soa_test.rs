@@ -1,7 +1,7 @@
 //! CPU lowering and CUDA parity for `cuda_mxint8_soa`.
 
 use std::slice::from_ref;
-use tessera_cuda_gqa256 as _;
+use tessera_cuda_matmul as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};

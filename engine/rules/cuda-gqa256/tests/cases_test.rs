@@ -3,6 +3,7 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_gqa256 as _;
+use tessera_cuda_matmul as _;
 
 tessera_rule_cases::cases_test!(
     cases_match,

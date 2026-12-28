@@ -1,6 +1,6 @@
 //! Packed NVFP4 group and row tails.
 
-use tessera_cuda_gqa256 as _;
+use tessera_cuda_matmul as _;
 use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_interp::Tensor;

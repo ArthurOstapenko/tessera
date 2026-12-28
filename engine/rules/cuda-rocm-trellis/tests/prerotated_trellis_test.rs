@@ -3,6 +3,7 @@
 use tessera_cpu as _;
 use tessera_cuda_gqa256 as _;
 use tessera_cuda_head as _;
+use tessera_cuda_matmul as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_kernels as _;

@@ -16,6 +16,7 @@ use tessera_cuda_indexer as _;
 use tessera_cuda_int8 as _;
 use tessera_cuda_kernels as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_matmul as _;
 use tessera_cuda_mhc as _;
 use tessera_cuda_mx4 as _;
 use tessera_cuda_relu2 as _;

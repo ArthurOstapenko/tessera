@@ -1,6 +1,6 @@
 //! Tests for ReLU^2-fused MXFP8 decode GEMV rule.
 
-use tessera_cuda_gqa256 as _;
+use tessera_cuda_matmul as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph, NodeId};

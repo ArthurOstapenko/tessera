@@ -1,6 +1,6 @@
 //! Lowering, guard, and CUDA parity tests for `cuda_mm_bf16_n256`.
 
-use tessera_cuda_gqa256 as _;
+use tessera_cuda_matmul as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Graph};

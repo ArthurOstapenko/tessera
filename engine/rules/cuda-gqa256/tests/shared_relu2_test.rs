@@ -1,6 +1,7 @@
 use std::slice::from_ref;
 use tessera_cuda_gqa256 as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_matmul as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;

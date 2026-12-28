@@ -13,7 +13,7 @@ use tessera_lower::{
 
 tessera_lower::rule::register! {
     [tessera_lower::module::HEADERS]: ByName<tessera_lower::module::Header>,
-    "cuda-gqa256/linear_util.cuh" => tessera_lower::module::Header {
+    "cuda-matmul/linear_util.cuh" => tessera_lower::module::Header {
         krate: tessera_lower::module::home(file!()),
         file: "linear_util.cuh",
         raw: tessera_cuda_linear::LINEAR_UTIL[0].1,

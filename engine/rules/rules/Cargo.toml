@@ -27,6 +27,7 @@ tessera-cuda-indexer = { workspace = true }
 tessera-cuda-int8 = { workspace = true }
 tessera-cuda-kernels = { workspace = true }
 tessera-cuda-linear = { workspace = true }
+tessera-cuda-matmul = { workspace = true }
 tessera-cuda-mhc = { workspace = true }
 tessera-cuda-mx4 = { workspace = true }
 tessera-cuda-relu2 = { workspace = true }
