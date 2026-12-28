@@ -20,6 +20,28 @@ const INTEL_VENDOR: u32 = 0x8086;
 const NO_EVENT: Handle = Handle(null_mut());
 const IN_ORDER_LIST: u32 = 8;
 const STAMP_SLAB: usize = 4096;
+/// Bytes of a large page.
+const PAGE: usize = 2 << 20;
+
+/// Whether two addresses of a buffer could share memory.
+pub fn shares_page(at: u64, size: usize) -> bool {
+    // Some kernels map an update's entry 511 like its first.
+    let shares = |pages: usize| {
+        let head = pages.min(512 - at as usize / PAGE % 512);
+        head == 511 || (pages - head) % 512 == 511
+    };
+    // A page used in part may not count as one.
+    let end = at as usize % PAGE + size;
+    shares(end / PAGE) || shares(end.div_ceil(PAGE))
+}
+
+/// Size to request from a table's start.
+pub fn unshared_size(size: usize) -> usize {
+    // There, only the last table can get 511 entries.
+    let size = size.next_multiple_of(PAGE);
+    let short = size / PAGE % 512 == 511;
+    size + if short { PAGE } else { 0 }
+}
 
 struct Capture {
     list: Handle,
@@ -327,6 +349,31 @@ impl Context {
         })
     }
 
+    /// Allocates by `ask`, again if two addresses share memory.
+    fn place(
+        &self,
+        (size, align, call): (usize, usize, &'static str),
+        ask: impl Fn(usize, usize, *mut *mut c_void) -> u32,
+    ) -> Result<u64, Error> {
+        let ask = |size, align| {
+            let mut ptr = null_mut();
+            check(ask(size, align, &mut ptr), call).map(|()| ptr as u64)
+        };
+        let at = ask(size, align)?;
+        if !shares_page(at, size) {
+            return Ok(at);
+        }
+        self.free(at);
+        let size = unshared_size(size);
+        let at = ask(size, 512 * PAGE)?;
+        if shares_page(at, size) {
+            self.free(at);
+            let why = format!("no safe place for {size} bytes on the device");
+            return Err(Error::Intel(why));
+        }
+        Ok(at)
+    }
+
     fn transfer(
         &self,
         dst: *mut c_void,
@@ -474,22 +521,11 @@ impl Device for Context {
     }
 
     fn alloc(&self, size: usize) -> Result<u64, Error> {
-        let state = &self.0;
-        let mut ptr = null_mut();
-        check(
-            unsafe {
-                (state.api.alloc)(
-                    state.context.raw(),
-                    &ze::AllocDesc::default(),
-                    size.max(1),
-                    0,
-                    state.device,
-                    &mut ptr,
-                )
-            },
-            "zeMemAllocDevice",
-        )?;
-        Ok(ptr as u64)
+        let (state, desc) = (&self.0, ze::AllocDesc::default());
+        let first = (size.max(1), 0, "zeMemAllocDevice");
+        self.place(first, |size, align, out| unsafe {
+            (state.api.alloc)(state.context.raw(), &desc, size, align, state.device, out)
+        })
     }
 
     fn free(&self, ptr: u64) {
@@ -677,20 +713,15 @@ impl Device for Context {
     }
 
     fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
-        let mut ptr = null_mut();
-        check(
-            unsafe {
-                (self.0.api.alloc_host)(
-                    self.0.context.raw(),
-                    &ze::HostDesc::default(),
-                    size.max(1),
-                    64,
-                    &mut ptr,
-                )
-            },
-            "zeMemAllocHost",
-        )?;
-        let addr = ptr as u64;
+        let (state, desc) = (&self.0, ze::HostDesc::default());
+        // Small pages have the same fault just below 2 MiB.
+        let size = match size.div_ceil(4096) {
+            511 => PAGE,
+            _ => size.max(1),
+        };
+        let addr = self.place((size, 64, "zeMemAllocHost"), |size, align, out| unsafe {
+            (state.api.alloc_host)(state.context.raw(), &desc, size, align, out)
+        })?;
         Ok((addr, addr))
     }
 

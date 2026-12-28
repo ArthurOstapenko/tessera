@@ -212,6 +212,29 @@ kernel void add(global uint *out, uint value) {
         }
         Ok(())
     }
+
+    /// Fills page tables as faulty kernels do, up to 2^64.
+    #[test]
+    fn shared_pages_show() {
+        let shared = |first: usize, pages: usize, part: usize| {
+            let mut mapped = std::collections::HashSet::new();
+            (first..first + pages).any(|entry| {
+                let from = first.max(entry / 512 * 512);
+                // A table covered whole is written at once.
+                let whole = from.is_multiple_of(512) && from + 512 + part <= first + pages;
+                !mapped.insert(from + (entry - from) % if whole { 512 } else { 510 })
+            })
+        };
+        for (first, pages) in (0..512).flat_map(|f| [511, 512, 1023, 1537].map(|n| (f, n))) {
+            // A last page used in part can have its entry.
+            let part = shared(first, pages, 1) || shared(first, pages - 1, 0);
+            let (size, whole) = (pages << 21, shared(first, pages, 0));
+            for (size, bad) in [(size, whole), (size - 4096, part)] {
+                assert_eq!(intel::shares_page((first as u64 | !2047) << 21, size), bad);
+                assert!(!intel::shares_page(1 << 30, intel::unshared_size(size)));
+            }
+        }
+    }
 }
 
 /// An Intel-only build offers Intel, not None.
