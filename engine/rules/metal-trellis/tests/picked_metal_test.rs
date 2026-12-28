@@ -686,15 +686,17 @@ fn picked_a8_dispatch() {
     let mut a8 = base.clone();
     a8.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
     let blk = tuned(&a8, &["picked_trellis_metal:a8_scale=1"]);
-    let pe = |d: &Device| entries(&lower(&g, 0, &[(Rows, 200)], d).unwrap());
-    for (d, w) in [
-        (&base, ["tm_pick_turn_x", "tm_picktx_pmul1xf16_k2p5_t"]),
-        (&a8, ["tm_picka8_prep_tok", "tm_picktx_a8tok_k2p5"]),
-        (&blk, ["tm_picka8_prep_blk", "tm_picktx32_a8blk_k2p5"]),
+    let pe = |gr: &Graph, d: &Device| entries(&lower(gr, 0, &[(Rows, 200)], d).unwrap());
+    let g2 = picked_graph_sized([512, 128], 2, true, 0, 1);
+    for (gr, d, w) in [
+        (&g, &base, ["tm_pick_turn_x", "tm_picktx_pmul1xf16_k2p5_t"]),
+        (&g, &a8, ["tm_picka8_prep_tok", "tm_picktx_a8tok_k2p5"]),
+        (&g2, &a8, ["tm_picka8_prep_tok", "tm_picktx128_a8tok_k2p5"]),
+        (&g, &blk, ["tm_picka8_prep_blk", "tm_picktx32_a8blk_k2p5"]),
     ] {
-        assert_eq!(pe(d)[1..], w);
+        assert_eq!(pe(gr, d)[1..], w);
     }
     let mut no_tx = m5;
     no_tx.limits.tensor_ops = false;
-    assert!(!pe(&a8.on(no_tx)).iter().any(|e| e.contains("a8")));
+    assert!(!pe(&g, &a8.on(no_tx)).iter().any(|e| e.contains("a8")));
 }

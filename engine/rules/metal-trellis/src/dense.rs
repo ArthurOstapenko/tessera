@@ -31,6 +31,7 @@ tessera_lower::knob_table! {
     tx_split_goal = 320, chip "applegpu_g17d";
     tx_split_max_rows = 32, knob 1..=256;
     tx_split_min_blocks = 2, knob 1..=16;
+    tx_bm128 = 128, knob 0..=4096;
     a8_scale = 0, knob 0..=1;
     geglu = 1, knob 0..=1;
     geglu_chain_tgs = 1024, knob 1..=8192;
@@ -193,7 +194,7 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
     if t.tx > 0 {
         return Needs {
             tensor_ops: true,
-            ..Needs::metal(TX_THREADS, tx_smem(t.a8))
+            ..Needs::metal(TX_THREADS, tx_smem(t.book, t.bits, t.a8))
         };
     }
     let [m, n, _] = t.shape;
@@ -585,7 +586,7 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
         tune.a8_scale(),
     ];
     let a8 = tessera_metal_trellis_a8::mode(on, [s.bits, s.book], turned, k);
-    let tx_bm = dense_tx_bm(m, n, tune, a8);
+    let tx_bm = dense_tx_bm(m, n, tune, a8, s.book, s.bits);
     let tx_splits = if a8 == 0 {
         tx_split_k(tune, m, n, k, tx_bm)
     } else {

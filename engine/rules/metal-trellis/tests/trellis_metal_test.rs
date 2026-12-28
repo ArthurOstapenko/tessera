@@ -33,7 +33,7 @@ fn dense_graph_shape(mode: u8, inp: usize, out: usize) -> Graph {
     turned_linear(&TurnedLinear {
         k,
         n,
-        max_rows: 128,
+        max_rows: 256,
         post: POSTS[mode as usize],
     })
 }
@@ -92,7 +92,12 @@ fn metal_trellis_matches_cpu() {
         ("trellis_k4p5_pmul1x_f16", 9, 1, &[1, 3, 8, 24, 64, 80]),
         ("trellis_k4_mul1_f16", 8, 1, &[1, 4, 24, 64]),
         ("trellis_k5_mul1_f16", 10, 1, &[1, 3, 8, 12, 40, 80]),
-        ("trellis_k6_mul1_f16", 12, 1, &[1, 2, 5, 8, 12, 24, 64, 80]),
+        (
+            "trellis_k6_mul1_f16",
+            12,
+            1,
+            &[1, 2, 5, 8, 12, 24, 64, 80, 135],
+        ),
         ("trellis_k6_mul1_f16", 12, 0, &[1, 4, 40, 64]),
         ("trellis_k4_pmcgx", 8, 3, &[1, 4, 12, 40]),
         ("trellis_k4_pmcgx", 8, 5, &[1, 4, 12, 40]),
@@ -133,6 +138,9 @@ fn metal_trellis_matches_cpu() {
                     assert_eq!(got[0], "tm_turn_in_pf");
                 }
                 assert!(!want_tx || got[1].starts_with("tm_densetx"), "{got:?}");
+                if want_tx && form_name == "trellis_k6_mul1_f16" && rows >= 128 {
+                    assert_eq!(got[1], "tm_densetx128_mul1f16_k6");
+                }
             }
             let (got, want) = outputs(&settings, plan, &g, (form, &raw, &su, &sv), x);
             let (got, want) = (got.floats().unwrap(), want.floats().unwrap());

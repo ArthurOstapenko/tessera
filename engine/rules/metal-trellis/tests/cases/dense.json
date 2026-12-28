@@ -255,7 +255,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
     "favor": "trellis_metal",
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx_mul1f16_k6"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx128_mul1f16_k6"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {

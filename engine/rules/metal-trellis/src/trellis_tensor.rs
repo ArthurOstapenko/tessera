@@ -28,6 +28,8 @@ const SOURCE: &str = concat!(
 pub(crate) const ROWS: usize = 64;
 /// Group memory for dense tensor-op prefill (weights/output union only).
 pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
+/// Group memory for pipelined `mul1f16_k6` dense tensor-op prefill.
+const DENSE_PIPE_SMEM: usize = 128 * 40 * 2;
 
 pub(crate) const TX_THREADS: usize = THREADS;
 /// Tensor-op picked entries by tile height and book.
@@ -87,10 +89,12 @@ fn tx_entry(bm: usize, book: u32, bits: u32) -> &'static str {
     TX_ENTRIES[tier][book_slot(book)]
 }
 
-/// Picked tile height (`16`, `32`, or `64`) from per-expert occupancy.
-pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize) -> usize {
+/// Picked tile height from per-expert occupancy.
+pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize, bm128: usize) -> usize {
     let per = |n: usize| count.saturating_mul(n);
-    if rows > per(bm64) {
+    if bm128 > 0 && rows > per(bm128) {
+        128
+    } else if rows > per(bm64) {
         ROWS
     } else if rows > per(bm32) {
         32
@@ -99,14 +103,27 @@ pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize) -> us
     }
 }
 
+fn is_pipe_k6(book: u32, bits: u32, a8: u32) -> bool {
+    a8 == 0 && book == MUL1_F16_BOOK && bits == 12
+}
+
 /// Dense tensor-op tile rows, or 0 when off.
-pub(crate) fn dense_tx_bm(m: usize, n: usize, tune: TrellisTune<'_>, a8: u32) -> usize {
+pub(crate) fn dense_tx_bm(
+    m: usize,
+    n: usize,
+    tune: TrellisTune<'_>,
+    a8: u32,
+    book: u32,
+    bits: u32,
+) -> usize {
     if m < tune.tx_min_rows() {
         return 0;
     }
     let (nb, goal) = (n / BLOCK, tune.tx_tile_goal());
     if a8 != 0 {
         tessera_metal_trellis_a8::tile_rows(a8)
+    } else if is_pipe_k6(book, bits, a8) && tune.tx_bm128() > 0 && m >= tune.tx_bm128() {
+        128
     } else if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
         16
     } else if m <= tune.pf32_max_rows() || (m <= ROWS && nb * m.div_ceil(ROWS) < goal) {
@@ -154,6 +171,9 @@ pub(crate) fn dense_source(book: u32, bits: u32, bm: usize, a8: u32) -> Source {
     ];
     if a8 != 0 {
         return Source::metal(a8_text(), tessera_metal_trellis_a8::entry(a8));
+    }
+    if bm == 128 && is_pipe_k6(book, bits, a8) {
+        return source("tm_densetx128_mul1f16_k6");
     }
     let row = match bm {
         16 => 0,
@@ -242,9 +262,11 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
 }
 
 /// Tensor-op matmul group memory.
-pub(crate) fn tx_smem(a8: u32) -> usize {
+pub(crate) fn tx_smem(book: u32, bits: u32, a8: u32) -> usize {
     if a8 != 0 {
         tessera_metal_trellis_a8::SMEM
+    } else if is_pipe_k6(book, bits, a8) {
+        DENSE_PIPE_SMEM
     } else {
         DENSE_SMEM
     }

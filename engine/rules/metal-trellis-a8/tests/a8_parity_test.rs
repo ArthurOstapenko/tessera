@@ -63,6 +63,10 @@ fn a8_picked_parity() {
         ("k2p5", 512, 128, 4, 200, 1, "tm_picktx32_a8blk_k2p5"),
         ("k3", 2048, 128, 4, 140, 0, "tm_picktx_a8tok_k3"),
         ("k4", 4096, 128, 2, 100, 0, "tm_picktx_a8tok_k4"),
+        ("k2p5", 512, 128, 2, 260, 0, "tm_picktx128_a8tok_k2p5"),
+        ("k2p5", 512, 128, 1, 230, 0, "tm_picktx128_a8tok_k2p5"),
+        ("k3", 2048, 128, 2, 260, 0, "tm_picktx128_a8tok_k3"),
+        ("k4", 512, 128, 1, 230, 0, "tm_picktx128_a8tok_k4"),
     ] {
         let fname = format!("trellis_{tag}_pmul1x_f16");
         let mut case = PickedCase::plain([c, 1, k, n], &fname);

@@ -13,13 +13,19 @@ constant constexpr uint TM_TX_OUT_ROWS = 32u;
 using TmTxDev = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
 using TmTxGroup = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
 
+// Stores two decoded quads into stride-WS scratch.
+template <uint WS, typename E>
+static inline void tm_tx_put_s(threadgroup E *d, vec<E, 4> wa, vec<E, 4> wb) {
+    *(threadgroup vec<E, 2> *)(d) = wa.xy;
+    *(threadgroup vec<E, 2> *)(d + 8u) = wa.zw;
+    *(threadgroup vec<E, 2> *)(d + 8u * WS) = wb.xy;
+    *(threadgroup vec<E, 2> *)(d + 8u * WS + 8u) = wb.zw;
+}
+
 // Stores two decoded quads into stride-72 scratch.
 template <typename E>
 static inline void tm_tx_put(threadgroup E *d, vec<E, 4> wa, vec<E, 4> wb) {
-    *(threadgroup vec<E, 2> *)(d) = wa.xy;
-    *(threadgroup vec<E, 2> *)(d + 8u) = wa.zw;
-    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS) = wb.xy;
-    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS + 8u) = wb.zw;
+    tm_tx_put_s<TM_TX_WS>(d, wa, wb);
 }
 
 // Decodes one chunk of 16 columns into shared weights.
@@ -44,13 +50,13 @@ static inline void tm_tx_decode(
     }
 }
 
-// Writes `vals` in 32-row slices, scaled and rotated.
-template <bool PICKED, typename A, typename V>
-static inline void tm_tx_store(
+// Writes `vals` in `OUT_ROWS`-row slices, scaled and rotated.
+template <bool PICKED, uint OUT_ROWS, typename A, typename V>
+static inline void tm_tx_store_ex(
     thread A &acc, thread V &vals, float scale, device const float *sv, ulong sv_off,
     device const float *extra, device float *out, uint n, uint post, float cap, uint turned,
-    uint ob, uint r0, uint nr, uint tid, threadgroup float *os, threadgroup const uint *row_ids,
-    uint m = 0u, uint ks = 1u, uint p = 0u) {
+    uint ob, uint r0, uint nr, uint tid, uint col_off, threadgroup float *os,
+    threadgroup const uint *row_ids, uint m = 0u, uint ks = 1u, uint p = 0u) {
     uint simd = tid >> 5u, lane = tid & 31u;
     uint base = (ob << 7u) + (lane << 2u);
     bool turn_out = PICKED || ((turned & 2u) != 0u);
@@ -58,20 +64,20 @@ static inline void tm_tx_store(
     float4 sv_sc = (PICKED || ((turned & 4u) != 0u))
         ? tm_load_scale4(sv, sv_off + base, sv_mode)
         : float4(1.0f);
-    for (uint r_off = 0u; r_off < nr; r_off += TM_TX_OUT_ROWS) {
+    for (uint r_off = 0u; r_off < nr; r_off += OUT_ROWS) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
             if (acc.is_valid_element(i)) {
                 auto at = acc.get_multidimensional_index(i);
-                uint col = uint(at[0]), row = uint(at[1]);
-                if (row >= r_off && row < r_off + TM_TX_OUT_ROWS) {
+                uint col = col_off + uint(at[0]), row = uint(at[1]);
+                if (row >= r_off && row < r_off + OUT_ROWS) {
                     os[(row - r_off) * 128u + col] = vals[i];
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint r_end = min(TM_TX_OUT_ROWS, nr - r_off);
+        uint r_end = min(OUT_ROWS, nr - r_off);
         for (uint r = simd; r < r_end; r += 8u) {
             uint rr_idx = PICKED ? row_ids[r_off + r] : (r0 + r_off + r);
             ulong off = (!PICKED && ks > 1u)
@@ -83,6 +89,18 @@ static inline void tm_tx_store(
             *(device float4 *)(out + off) = y;
         }
     }
+}
+
+// Writes `vals` in 32-row slices, scaled and rotated.
+template <bool PICKED, typename A, typename V>
+static inline void tm_tx_store(
+    thread A &acc, thread V &vals, float scale, device const float *sv, ulong sv_off,
+    device const float *extra, device float *out, uint n, uint post, float cap, uint turned,
+    uint ob, uint r0, uint nr, uint tid, threadgroup float *os, threadgroup const uint *row_ids,
+    uint m = 0u, uint ks = 1u, uint p = 0u) {
+    tm_tx_store_ex<PICKED, TM_TX_OUT_ROWS>(
+        acc, vals, scale, sv, sv_off, extra, out, n, post, cap, turned,
+        ob, r0, nr, tid, 0u, os, row_ids, m, ks, p);
 }
 
 // Eight groups decode 16 columns each, then one matmul2d.
@@ -238,7 +256,113 @@ TM_DENSETX_SET(mul1f16, TM_BOOK_MUL1_F16)
     TM_DENSETX_FIXED(tm_densetx32_##TAG##_##KN, K2, BOOK, 32u)                                   \
     TM_DENSETX_FIXED(tm_densetx_##TAG##_##KN, K2, BOOK, 64u)
 
-TM_DENSETX_FIXED_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
+// Pipelined sub-16KB static-extents single-simdgroup matmul2d K-loop (1x8).
+constant constexpr uint TM_TX32_KC = 32u;
+constant constexpr uint TM_TX32_WS = 40u;
+
+template <uint K2, uint BOOK, uint KC, uint WS, uint BM, bool DBUF, typename E, typename AccT>
+static inline auto tm_tx_fast_accum_pipe(
+    device const E *xrow, uint x_first, TmWalk walk, uint k, uint tid, threadgroup E *ws) {
+    constexpr uint BN_SG = 16u;
+    constexpr uint CHUNKS = 128u / KC;
+    constexpr uint LOG_CH = (CHUNKS == 8u) ? 3u : ((CHUNKS == 4u) ? 2u : 1u);
+    constexpr uint STEPS = KC / 16u;
+    constexpr uint tw = tm_tile_words<K2, BOOK>();
+    uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
+    TmWordMap wm = tm_word_map<K2, BOOK>(lane);
+    uint sh = (K2 == 8u) ? 20u : wm.sh;
+    uint rsh = 32u - sh, rsh3 = 26u - sh;
+    uint col_off = simd * BN_SG;
+    uint wrt0 = cc * WS + (rr << 1u);
+    using StatDev = tensor<device E, extents<int32_t, int(KC), int(BM)>, tensor_inline>;
+    using StatGrp = tensor<threadgroup E, extents<int32_t, int(KC), int(BN_SG)>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN_SG, KC, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto acc = op.template get_destination_cooperative_tensor<StatDev, StatGrp, AccT>();
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = AccT(0);
+    uint total = walk.blocks * CHUNKS;
+    if (total == 0u) return acc;
+
+    uint ra[STEPS], rb[STEPS];
+    uint rc[K2 > 8u ? STEPS : 1u];
+    device const uint *tp0 = (device const uint *)walk.at;
+    #pragma unroll
+    for (uint s = 0u; s < STEPS; ++s) {
+        tm_fetch_tile<K2>(tp0, (s * 8u + simd) * tw, lane, wm, ra[s], rb[s], rc[K2 > 8u ? s : 0u]);
+    }
+
+    for (uint idx = 0u; idx < total; ++idx) {
+        uint b = idx >> LOG_CH;
+        uint c = idx & (CHUNKS - 1u);
+        uint buf_i = DBUF ? (idx & 1u) : 0u;
+        threadgroup E *cur_ws = ws + (DBUF ? (buf_i * 128u * WS) : 0u);
+        threadgroup E *dst = cur_ws + col_off * WS;
+        #pragma unroll
+        for (uint s = 0u; s < STEPS; ++s) {
+            vec<E, 4> wa, wb;
+            tm_decode_fetched<K2, BOOK>(
+                ra[s], rb[s], rc[K2 > 8u ? s : 0u], wm, sh, rsh, rsh3, wa, wb);
+            tm_tx_put_s<WS>(dst + s * 16u + wrt0, wa, wb);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (idx + 1u < total) {
+            uint nb = (idx + 1u) >> LOG_CH;
+            uint nc = (idx + 1u) & (CHUNKS - 1u);
+            device const uint *tp = (device const uint *)(walk.at + ulong(nb) * walk.stride);
+            #pragma unroll
+            for (uint s = 0u; s < STEPS; ++s) {
+                uint at0 = ((nc * STEPS + s) * 8u + simd) * tw;
+                tm_fetch_tile<K2>(tp, at0, lane, wm, ra[s], rb[s], rc[K2 > 8u ? s : 0u]);
+            }
+        }
+
+        StatGrp tb(dst, extents<int32_t, int(KC), int(BN_SG)>(),
+                   array<int32_t, 2>({1, int(WS)}));
+        StatDev ta((device E *)(xrow + ((x_first + b) << 7u) + c * KC),
+                   extents<int32_t, int(KC), int(BM)>(),
+                   array<int32_t, 2>({1, int(k)}));
+        op.run(ta, tb, acc);
+        if constexpr (!DBUF) simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return acc;
+}
+
+template <uint K2, uint BOOK, uint BM>
+static inline void tm_tx_dense_pipe(
+    device const half *xt, TmWalk walk, device const float *sv, device float *out,
+    uint n, uint k, uint turned, uint ob, uint r0, uint nr, uint tid,
+    threadgroup half *ws, threadgroup float *os, uint m, uint ks, uint p) {
+    uint simd = tid >> 5u;
+    auto acc = tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, TM_TX32_WS, BM, false, half, float>(
+        xt, walk.first, walk, k, tid, ws);
+    tm_tx_store_ex<false, 16u>(
+        acc, acc, tm_book_scale<BOOK>(), sv, 0ull, nullptr, out, n, 0u, 0.0f,
+        turned, ob, r0, nr, tid, simd * 16u, os, nullptr, m, ks, p);
+}
+
+#define TM_DENSETX_PIPE(NAME, K2, BOOK, BM)                                                      \
+    kernel void NAME(TM_ARGS) {                                                                  \
+        (void)suh; (void)book; (void)bias; (void)bits;                                           \
+        uint nblk = n >> 7u, ob = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * uint(BM);            \
+        if (ob >= nblk || p >= ks || r0 >= m) return;                                            \
+        threadgroup union { half ws[128u * TM_TX32_WS]; float os[16u * 128u]; } scratch;         \
+        tm_tx_dense_pipe<K2, BOOK, BM>(                                                          \
+            (device const half *)x + ulong(r0) * k, tm_walk<K2, BOOK>(w, n, k, ks, ob, p),       \
+            svh, out, n, k, turned, ob, r0, min(uint(BM), m - r0), tid,                          \
+            scratch.ws, scratch.os, m, ks, p);                                                   \
+    }
+
+#define TM_DENSETX_PIPE_SET(TAG, KN, K2, BOOK)                                                   \
+    TM_DENSETX_PIPE(tm_densetx16_##TAG##_##KN, K2, BOOK, 16u)                                    \
+    TM_DENSETX_PIPE(tm_densetx32_##TAG##_##KN, K2, BOOK, 32u)                                    \
+    TM_DENSETX_PIPE(tm_densetx_##TAG##_##KN, K2, BOOK, 64u)                                      \
+    TM_DENSETX_PIPE(tm_densetx128_##TAG##_##KN, K2, BOOK, 128u)
+
+TM_DENSETX_PIPE_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
 TM_DENSETX_FIXED_SET(pmcgx, k4, 8u, TM_BOOK_PMCGX)
 TM_DENSETX_FIXED_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
 TM_DENSETX_FIXED_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)

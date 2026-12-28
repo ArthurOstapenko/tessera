@@ -54,6 +54,7 @@ tessera_lower::knob_table! {
     pf_bm64_per_expert = 32, knob 1..=1024;
     tx_bm32_per_expert = 16, knob 1..=1024;
     tx_bm64_per_expert = 32, knob 1..=1024;
+    tx_bm128_per_expert = 96, knob 0..=1024;
     dec_splits, knob 1..=16, unset;
     dec_split_goal = 128, knob 1..=1024;
     dec_split_goal = 320, chip "applegpu_g17d";
@@ -389,6 +390,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 site.count,
                 tune.pf_bm32_per_expert(),
                 tune.pf_bm64_per_expert(),
+                0,
             );
             if fast_pf { t } else { t.min(32) }
         };
@@ -426,9 +428,14 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 site.count,
                 tune.tx_bm32_per_expert(),
                 tune.tx_bm64_per_expert(),
+                if a8 != 0 {
+                    tune.tx_bm128_per_expert()
+                } else {
+                    0
+                },
             );
             if a8 != 0 {
-                tx_bm = tx_bm.min(tessera_metal_trellis_a8::tile_rows(a8));
+                tx_bm = tx_bm.min(tessera_metal_trellis_a8::pick_max_bm(a8));
             }
             drafts.extend(tensor_way(
                 site,

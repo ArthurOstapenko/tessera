@@ -59,8 +59,20 @@ pub fn prep_words(m: usize, k: usize, mode: u32) -> usize {
     rows * k / 4 + scales
 }
 
+/// Maximum picked A8 tile height for `mode`.
+pub fn pick_max_bm(mode: u32) -> usize {
+    match mode {
+        1 => 128,
+        2 => BLK_ROWS,
+        _ => ROWS,
+    }
+}
+
 /// Group memory for picked A8 matmul of height `bm`.
 pub fn pick_smem(bm: usize, mode: u32) -> usize {
+    if mode == 1 {
+        return 2 * 128 * 32 + bm * 4 + bm * 4;
+    }
     let rs = if mode == 2 { 2 * bm * 4 } else { bm * 4 };
     2 * 128 * 72 + rs + bm * 4
 }
@@ -78,15 +90,17 @@ pub fn pick_entry(bm: usize, bits: u32, mode: u32) -> &'static str {
         16 => 0,
         32 => 1,
         64 if mode == 1 => 2,
+        128 if mode == 1 => 3,
         _ => panic!("unsupported picked A8 bm {bm} mode {mode}"),
     };
-    const TOK_FIXED: &[(u32, [&str; 3])] = &[
+    const TOK_FIXED: &[(u32, [&str; 4])] = &[
         (
             4,
             [
                 "tm_picktx16_a8tok_k2",
                 "tm_picktx32_a8tok_k2",
                 "tm_picktx_a8tok_k2",
+                "tm_picktx128_a8tok_k2",
             ],
         ),
         (
@@ -95,6 +109,7 @@ pub fn pick_entry(bm: usize, bits: u32, mode: u32) -> &'static str {
                 "tm_picktx16_a8tok_k2p5",
                 "tm_picktx32_a8tok_k2p5",
                 "tm_picktx_a8tok_k2p5",
+                "tm_picktx128_a8tok_k2p5",
             ],
         ),
         (
@@ -103,6 +118,7 @@ pub fn pick_entry(bm: usize, bits: u32, mode: u32) -> &'static str {
                 "tm_picktx16_a8tok_k3",
                 "tm_picktx32_a8tok_k3",
                 "tm_picktx_a8tok_k3",
+                "tm_picktx128_a8tok_k3",
             ],
         ),
         (
@@ -111,6 +127,7 @@ pub fn pick_entry(bm: usize, bits: u32, mode: u32) -> &'static str {
                 "tm_picktx16_a8tok_k4",
                 "tm_picktx32_a8tok_k4",
                 "tm_picktx_a8tok_k4",
+                "tm_picktx128_a8tok_k4",
             ],
         ),
     ];
@@ -133,6 +150,7 @@ pub fn pick_entry(bm: usize, bits: u32, mode: u32) -> &'static str {
         "tm_picktx16_a8_tok",
         "tm_picktx32_a8_tok",
         "tm_picktx_a8_tok",
+        "tm_picktx128_a8_tok",
     ][tier]
 }
 
@@ -144,7 +162,7 @@ pub fn pick_entry(bm: usize, bits: u32, mode: u32) -> &'static str {
     work = self.rows * self.k,
     accepts = pick_prep_accepts,
     emits = f32_only,
-    needs = Needs::metal(THREADS, if self.mode == 2 { 0 } else { (THREADS / 32) * 4 }),
+    needs = Needs::metal(THREADS, if self.mode == 2 { 0 } else { 2 * (THREADS / 32) * 4 }),
     order = Order::PerConfig,
     source = Source::metal(self.text, if self.mode == 2 { "tm_picka8_prep_blk" } else { "tm_picka8_prep_tok" }),
     launches = pick_prep_launches,
@@ -177,7 +195,8 @@ fn pick_prep_accepts(p: &PickA8Prep, input: usize, form: &dyn Stored) -> bool {
 fn pick_prep_load(p: &PickA8Prep, _: usize) -> Option<Load> {
     let kb = p.k / BLOCK;
     let passes = if p.mode == 1 && kb > 32 { 2.0 } else { 1.0 };
-    let across = if p.mode == 2 { kb } else { p.bm };
+    let across = if p.mode == 2 { kb } else { 4 };
+    let rpt = (p.bm / 4).max(1);
     let su_bytes = if p.su_code == 2 {
         (2 * p.count * kb) as f64
     } else {
@@ -189,7 +208,7 @@ fn pick_prep_load(p: &PickA8Prep, _: usize) -> Option<Load> {
         trips: if p.mode == 2 {
             1.0
         } else {
-            kb.div_ceil(THREADS / 32) as f64 * passes
+            (rpt * kb.div_ceil(THREADS / 32)) as f64 * passes
         },
         reads: vec![
             (4 * (p.rows / p.repeat) * p.k) as f64 * passes,
@@ -203,7 +222,7 @@ fn pick_prep_load(p: &PickA8Prep, _: usize) -> Option<Load> {
 }
 
 fn pick_prep_launches(p: &PickA8Prep, step: &Step) -> Vec<Launch> {
-    let across = if p.mode == 2 { p.k / BLOCK } else { p.bm };
+    let across = if p.mode == 2 { p.k / BLOCK } else { 4 };
     let mut args = vec![
         step.read(0),
         step.read(1),
