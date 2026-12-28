@@ -13,7 +13,7 @@ use tessera_lower::{Compute, Device, Pins, kept, lower};
 use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step};
 use tessera_rule_cases::testing::{opened, qsa_spec};
 use tessera_run::{open, overrides::entry};
-use tessera_testkit::graphs::qsa_index;
+use tessera_testkit::graphs::{QsaIndex, qsa_index};
 use tessera_testkit::{Noise, fill, x_pair_of};
 
 const H: DimName = DimName::named("IndexHeads");
@@ -27,7 +27,13 @@ fn ragged_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32, block_cache: bool) ->
 
 /// A graph that can use the wide score form.
 fn wide_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32) -> Graph {
-    let mut g = ragged_qsa(seqs, ctx, rows, budget, true);
+    wide_of(qsa_spec(seqs, ctx, Some(rows), [4, budget, 64]))
+}
+
+/// `spec` with cached block keys and bf16 queries.
+fn wide_of(mut spec: QsaIndex) -> Graph {
+    spec.block_cache = true;
+    let mut g = qsa_index(&spec);
     let is_query = |n: &&mut Node| matches!(n.op, Op::Input { entry: 0, port: 0 });
     let query = g.nodes.iter_mut().find(is_query).unwrap();
     query.ty.dtype = DType::Bf16;
@@ -114,6 +120,22 @@ fn score_grid(p: &Plan) -> (usize, [usize; 3]) {
         panic!("expected a score grid");
     };
     (launches.len(), [across, down, threads])
+}
+
+/// Wide tiles need cached key rows on 16 bytes.
+#[test]
+fn qsa_wide_aligned_rows() {
+    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
+    let dev = cuda_dev("sm_121", Compute::Bf16)
+        .pinned(pins)
+        .without("fast_qsa_cert");
+    let threads = |ctx: u64| {
+        let g = wide_of(qsa_spec(2, ctx, Some(1024), [32, 512, 64]));
+        let sz = [(Seqs, 2), (Context, ctx), (Rows, 1024)];
+        score_grid(&lower(&g, 0, &sz, &dev).unwrap()).1[2]
+    };
+    // Slot 1 of 2049 rows starts 8 bytes off.
+    assert_eq!((threads(2048), threads(2049)), (512, 256));
 }
 
 #[test]

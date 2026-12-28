@@ -831,9 +831,20 @@ fn check_qsa_mode(
     // Wide tiles need four 128-wide bf16 heads and paired scores.
     let wide_shape =
         tc_bf16 && q_bf16 && span.heads == 4 && dim == 128 && max_blocks.is_multiple_of(2);
+    // Wide tiles load cached key rows in aligned 16-byte pieces.
+    let wide_rows = |cached: bool| {
+        !cached
+            || span.kept.page().is_some()
+            || span.context.is_multiple_of(compress)
+            || (dim / compress * 2).is_multiple_of(16)
+    };
     let mk_batch = |bk_bf16, cached, score_off| FastQsaBatch {
         batch,
-        wide_tiles: if wide_shape && bk_bf16 { wide_tiles } else { 0 },
+        wide_tiles: if wide_shape && bk_bf16 && wide_rows(cached) {
+            wide_tiles
+        } else {
+            0
+        },
         min_blocks,
         fast_topk,
         seqs,
