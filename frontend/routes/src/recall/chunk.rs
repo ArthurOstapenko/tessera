@@ -371,7 +371,7 @@ fn json_obj_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-const TOOL_TAGS: &[(&str, &str)] = &[
+const TOOL_TAGS: [(&str, &str); 5] = [
     ("<tools>", "</tools>"),
     ("<tool_definitions>", "</tool_definitions>"),
     ("<functions>", "</functions>"),
@@ -384,11 +384,19 @@ pub(super) fn has_tool_block(text: &str) -> bool {
     TOOL_TAGS.iter().any(|&(open, _)| text.contains(open))
 }
 
-fn next_tool_tag(text: &str, from: usize) -> Option<(usize, &'static str, &'static str)> {
-    TOOL_TAGS
+/// First tag at or after `from`, from cached next starts.
+fn next_tool_tag(text: &str, from: usize, next: &mut [Option<usize>; 5]) -> Option<(usize, usize)> {
+    for (at, (open, _)) in next.iter_mut().zip(TOOL_TAGS) {
+        // Search again only once passed: each byte at most once.
+        if at.is_some_and(|p| p < from) {
+            *at = text[from..].find(open).map(|rel| from + rel);
+        }
+    }
+    let found = next
         .iter()
-        .filter_map(|&(open, close)| text[from..].find(open).map(|rel| (from + rel, open, close)))
-        .min_by_key(|&(pos, _, _)| pos)
+        .enumerate()
+        .filter_map(|(tag, p)| Some(((*p)?, tag)));
+    found.min()
 }
 
 fn is_tool_json(raw: &str) -> bool {
@@ -401,7 +409,9 @@ fn is_tool_json(raw: &str) -> bool {
 /// Extracts atomic tool JSON objects from XML tool-definition blocks.
 fn extract_tools(text: &str) -> (Vec<String>, String) {
     let (mut tools, mut rest, mut pos) = (Vec::new(), String::with_capacity(text.len()), 0);
-    while let Some((open, open_tag, close_tag)) = next_tool_tag(text, pos) {
+    let mut next = TOOL_TAGS.map(|(open, _)| text.find(open));
+    while let Some((open, tag)) = next_tool_tag(text, pos, &mut next) {
+        let (open_tag, close_tag) = TOOL_TAGS[tag];
         let body = open + open_tag.len();
         rest.push_str(&text[pos..open]);
         rest.push('\n');
