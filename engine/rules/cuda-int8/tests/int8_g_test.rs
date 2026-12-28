@@ -152,6 +152,7 @@ fn int8_g_parity() {
         (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_BLK 2"),
         (64, 3072, "tessera_i8g_sm64_sk", "#define I8G_SM_CS 1"),
         (512, 3072, "tessera_i8g_mm", "#define I8G_SW 4"),
+        (512, 3072, "tessera_i8g_mm", "#define I8G_MM_BLK 2"),
     ];
     for &(r, n, entry, def) in cases {
         let p = lower(&graph(3072, n, false), 0, &[(Rows, r)], &q8_dev(None)).unwrap();
@@ -159,6 +160,9 @@ fn int8_g_parity() {
         let src = step_text(step);
         assert_eq!(step_entry(step), entry, "r={r} n={n}");
         assert!(src.contains(def), "r={r} n={n} missing {def}");
+        if entry == "tessera_i8g_mm" {
+            assert_eq!(step.kernel.needs().dynamic_shared, 43_008);
+        }
     }
     check_a8_lower(&p121);
     check_picks(&p121);
@@ -329,6 +333,17 @@ fn check_a8_lower(plat: &Platform) {
             let (entry, src) = (step_entry(s), step_text(s));
             assert_eq!(src.contains("#define I8G_A8 1"), wa != 0);
             assert!(entry.ends_with(es), "{name} {m}x{n}x{k}: {entry}");
+            if entry == "tessera_i8g_mm" && sm120 == 0 {
+                let want_mm2 = wa == 0 && m.div_ceil(128) * n.div_ceil(128) > plat.units;
+                assert_eq!(
+                    src.contains("#define I8G_MM_BLK 2"),
+                    want_mm2,
+                    "{name} {m}x{n}x{k}"
+                );
+                if want_mm2 {
+                    assert!(s.kernel.needs().dynamic_shared <= 49_152);
+                }
+            }
             if blk != 0 {
                 assert!(src.contains(&format!("#define I8G_SM_BLK {blk}")));
             }

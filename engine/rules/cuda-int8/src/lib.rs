@@ -91,6 +91,8 @@ tessera_lower::knob_table! {
     swizzle = 4, rows 65..=4096, chip "sm_121";
     swizzle = 16, chip "sm_120";
     fast_pipe = 1, knob 0..=1;
+    mm_blk = 1, knob 1..=2;
+    mm_blk = 2, chip "sm_121";
     pipe_min_rows = 129, knob 1..=4096;
     pipe_min_rows = 1, chip "sm_121";
     a8, knob 0..=1, unset;
@@ -186,7 +188,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     pdl,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead, self.early, self.discard))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.mm_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead, self.early, self.discard))),
     row_plan = int8g_row_plan(self),
     slice_rows = int8g_slice_rows(self, rows),
 )]
@@ -205,6 +207,7 @@ struct Int8G {
     fast_pipe: bool,
     ks: usize,
     small_blk: usize,
+    mm_blk: usize,
     sm_cs: usize,
     sm_mt48: bool,
     /// Stages from the running one to the prefetched one.
@@ -247,10 +250,15 @@ fn kernel_needs(k: &Int8G) -> Needs {
         Mode::Tall => {
             let row = k.stage_row();
             let stages = if k.fast_pipe { 2 } else { 1 };
+            let half_x = k.fast_pipe && !k.a8 && k.mm_blk >= 2;
             let x_bytes = if k.a8 {
                 TILE[0] * STAGE + TILE[0] * 4
             } else {
-                let sx_cols = if k.fast_pipe { STAGE / 2 } else { STAGE };
+                let sx_cols = match (k.fast_pipe, half_x) {
+                    (true, true) => STAGE / 4,
+                    (true, false) => STAGE / 2,
+                    _ => STAGE,
+                };
                 TILE[0] * sx_cols * 2
             };
             let stage = stages * TILE[1] * row + x_bytes;
@@ -295,7 +303,9 @@ fn kernel_source(k: &Int8G) -> Source {
         ("I8G_SW", k.swizzle),
         ("I8G_FAST_PIPE", usize::from(k.fast_pipe)),
     ];
-    if k.mode == Mode::Small {
+    if k.mode == Mode::Tall && !k.ahead && !k.a8 && k.mm_blk > 1 {
+        defs.push(("I8G_MM_BLK", k.mm_blk));
+    } else if k.mode == Mode::Small {
         defs.push(("I8G_SM_WARPS", k.warps));
         defs.push(("I8G_SM_BLK", k.small_blk));
         if k.sm_cs > 0 {
@@ -818,6 +828,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             fast_pipe,
             ks,
             small_blk,
+            mm_blk: if mode == Mode::Tall
+                && !ahead
+                && !a8
+                && fast_pipe
+                && (tall_ctas > tree.units
+                    || tree.knobs.at("cuda_int8_g", "mm_blk", &target).is_some())
+            {
+                tune.mm_blk()
+            } else {
+                1
+            },
             sm_cs,
             sm_mt48,
             prefetch,
