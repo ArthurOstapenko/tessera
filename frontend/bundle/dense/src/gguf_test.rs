@@ -57,6 +57,11 @@ fn granite_scales() {
 
 /// A tiny GGUF tokenizer that splits text as `pre` says.
 fn tiny(pre: &str) -> Hf {
+    tiny_with(pre, &[])
+}
+
+/// `tiny` with more metadata entries.
+fn tiny_with(pre: &str, more: &[(&str, Meta)]) -> Hf {
     let strs = |v: &[&str]| Meta::Array(v.iter().map(|s| Meta::Str((*s).into())).collect());
     let types = Meta::Array([3, 1, 1, 1, 1, 1, 1, 1, 1].map(Meta::U32).to_vec());
     let meta = [
@@ -68,7 +73,8 @@ fn tiny(pre: &str) -> Hf {
         ("tokenizer.ggml.merges", strs(&["a b", "1 2", "( a"])),
         ("tokenizer.ggml.pre", Meta::Str(pre.into())),
     ];
-    let meta: Vec<_> = meta.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    let meta = meta.into_iter().chain(more.iter().cloned());
+    let meta: Vec<_> = meta.map(|(k, v)| (k.to_owned(), v)).collect();
     let path = tessera_testkit::stage("tokenizer.gguf", &write_gguf(&meta, &[]));
     tokenizer(&Gguf::open(&path).unwrap()).unwrap()
 }
@@ -83,6 +89,30 @@ fn tokenizer_follows_pre() {
     // Granite's `refact` splits like smollm, not like Qwen2.
     assert_eq!(tiny("qwen2").encode("(a").unwrap(), [8]);
     assert_eq!(tiny("refact").encode("(a").unwrap(), [7, 1]);
+}
+
+/// Raw prompts start with BOS when the file asks.
+#[test]
+fn tokenizer_adds_bos() {
+    let bos = |add| {
+        [
+            ("tokenizer.ggml.add_bos_token", Meta::Bool(add)),
+            ("tokenizer.ggml.bos_token_id", Meta::U32(0)),
+        ]
+    };
+    assert_eq!(
+        tiny_with("llama-bpe", &bos(true))
+            .encode_special("ab")
+            .unwrap(),
+        [0, 3]
+    );
+    assert_eq!(
+        tiny_with("llama-bpe", &bos(false))
+            .encode_special("ab")
+            .unwrap(),
+        [3]
+    );
+    assert_eq!(tiny("llama-bpe").encode_special("ab").unwrap(), [3]);
 }
 
 /// The chat config names the file's BOS and EOS tokens.
