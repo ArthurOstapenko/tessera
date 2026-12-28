@@ -63,7 +63,7 @@ struct Seat {
     running: usize,
     /// The first load has not happened.
     prime: bool,
-    /// Loaded, and has not stepped since.
+    /// Loaded, and has not been granted an admitting step.
     fresh: bool,
     /// When it began to wait for its weights.
     since: f64,
@@ -312,7 +312,14 @@ impl Table {
             _ => return None,
         };
         match turn {
-            Turn::Step { .. } => self.seats[at].asked = false,
+            Turn::Step { admit } => {
+                let s = &mut self.seats[at];
+                s.asked = false;
+                // Busy steps skip the table, so the grant ends fresh.
+                if admit {
+                    s.fresh = false;
+                }
+            }
             _ if held => self.holder = None,
             _ => {}
         }
