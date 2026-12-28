@@ -58,14 +58,14 @@ fn granite_scales() {
 /// A tiny GGUF tokenizer that splits text as `pre` says.
 fn tiny(pre: &str) -> Hf {
     let strs = |v: &[&str]| Meta::Array(v.iter().map(|s| Meta::Str((*s).into())).collect());
-    let types = Meta::Array([3, 1, 1, 1, 1, 1, 1].map(Meta::U32).to_vec());
+    let types = Meta::Array([3, 1, 1, 1, 1, 1, 1, 1, 1].map(Meta::U32).to_vec());
     let meta = [
         (
             "tokenizer.ggml.tokens",
-            strs(&["<|im_start|>", "a", "b", "ab", "1", "2", "12"]),
+            strs(&["<|im_start|>", "a", "b", "ab", "1", "2", "12", "(", "(a"]),
         ),
         ("tokenizer.ggml.token_type", types),
-        ("tokenizer.ggml.merges", strs(&["a b", "1 2"])),
+        ("tokenizer.ggml.merges", strs(&["a b", "1 2", "( a"])),
         ("tokenizer.ggml.pre", Meta::Str(pre.into())),
     ];
     let meta: Vec<_> = meta.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
@@ -80,6 +80,9 @@ fn tokenizer_follows_pre() {
     assert_eq!(tiny("llama-bpe").encode(text).unwrap(), [0, 3, 6]);
     assert_eq!(tiny("smollm").encode(text).unwrap(), [0, 3, 4, 5]);
     assert_eq!(tiny("qwen2").encode(text).unwrap(), [0, 3, 4, 5]);
+    // Granite's `refact` splits like smollm, not like Qwen2.
+    assert_eq!(tiny("qwen2").encode("(a").unwrap(), [8]);
+    assert_eq!(tiny("refact").encode("(a").unwrap(), [7, 1]);
 }
 
 /// The chat config names the file's BOS and EOS tokens.

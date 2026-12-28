@@ -274,7 +274,7 @@ fn splits(pre: Option<&str>) -> (Value, Value, bool) {
     let seq = |first: Value, regex| json!({"type": "Sequence", "pretokenizers": [first, byte_level(regex)]});
     match pre {
         Some("llama-bpe") => (Value::Null, seq(split(LLAMA3), false), true),
-        Some("smollm") => {
+        Some("smollm" | "refact") => {
             let digits = json!({"type": "Digits", "individual_digits": true});
             (Value::Null, seq(digits, true), false)
         }
