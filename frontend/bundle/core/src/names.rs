@@ -1,6 +1,6 @@
 //! Pairs the graph's weights with the slices a checkpoint offers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::form::{F32_FORM, Load};
 use tessera_engine::keys::Unresolved;
@@ -216,6 +216,53 @@ fn holds(ending: Option<&str>, part: Option<&str>) -> bool {
     }
 }
 
+/// Slices by stem and by layer, each in offer order.
+struct Names<'a> {
+    slices: &'a [Slice],
+    parsed: Vec<Words<'a>>,
+    stems: HashMap<&'a str, Vec<usize>>,
+    layers: HashMap<Option<usize>, Vec<usize>>,
+}
+
+impl<'a> Names<'a> {
+    fn new(slices: &'a [Slice]) -> Self {
+        let parsed: Vec<Words> = slices.iter().map(|s| words(&s.name)).collect();
+        let mut stems: HashMap<&str, Vec<usize>> = HashMap::with_capacity(slices.len());
+        let mut layers: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+        for (at, (s, w)) in slices.iter().zip(&parsed).enumerate() {
+            stems
+                .entry(stem_of(&s.name, w.ending))
+                .or_default()
+                .push(at);
+            layers.entry(w.index).or_default().push(at);
+        }
+        Self {
+            slices,
+            parsed,
+            stems,
+            layers,
+        }
+    }
+
+    /// The slices of `list` that hold `part`.
+    fn held(
+        &self,
+        list: Option<&Vec<usize>>,
+        part: Option<&str>,
+    ) -> impl Iterator<Item = (&'a Slice, &Words<'a>)> {
+        list.into_iter()
+            .flatten()
+            .map(|&at| (&self.slices[at], &self.parsed[at]))
+            .filter(move |(_, w)| holds(w.ending, part))
+    }
+
+    /// Slices named `stem` that hold `part`.
+    fn named(&self, stem: &str, part: Option<&str>) -> Vec<&'a Slice> {
+        let found = self.held(self.stems.get(stem), part);
+        preferred(part, found.map(|(s, _)| s).collect())
+    }
+}
+
 /// The weight's shape, where every axis is a constant.
 fn wanted(g: &Graph, shape: &tessera_engine::Shape) -> Option<Vec<usize>> {
     let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).map(|n| n as usize);
@@ -362,7 +409,7 @@ fn probe(g: &Graph, claims: &[Claim], marks: &[usize], failed: &Unresolved) {
 /// The slice for every weight, in the graph's order.
 pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Claim>, Unresolved> {
     let roles: BTreeMap<&str, &[&[&str]]> = ROLES.iter().copied().collect();
-    let parsed: Vec<Words> = slices.iter().map(|s| words(&s.name)).collect();
+    let names = Names::new(slices);
     let mut out = Vec::with_capacity(g.weights.len());
     let mut failed = Unresolved::new("slice");
     let mut cursors: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -387,12 +434,7 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
                 Some(i) => stem.replace('*', &i.to_string()),
                 None => stem,
             };
-            let named = |stem: &str| -> Vec<&Slice> {
-                let found = (slices.iter().zip(&parsed))
-                    .filter(|(s, w)| holds(w.ending, r.part) && stem_of(&s.name, w.ending) == stem)
-                    .map(|(s, _)| s);
-                preferred(r.part, found.collect())
-            };
+            let named = |stem: &str| names.named(stem, r.part);
             // `{}` names a matrix set or one stacked tensor.
             if stem.contains("{}") {
                 let claim = parts(want.as_ref(), &stem, named).or_else(|| {
@@ -439,8 +481,8 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
         let own = [r.field];
         let fallback = [own.as_slice()];
         let spellings = roles.get(r.field).copied().unwrap_or(&fallback);
-        let found: Vec<&Slice> = (slices.iter().zip(&parsed))
-            .filter(|(_, w)| w.index == r.index && holds(w.ending, r.part))
+        let found: Vec<&Slice> = names
+            .held(names.layers.get(&r.index), r.part)
             .filter(|(s, w)| spellings.contains(&w.words.as_slice()) && shaped(want.as_ref(), s))
             .map(|(s, _)| s)
             .collect();
