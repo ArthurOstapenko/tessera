@@ -14,6 +14,7 @@ use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, Scratch};
 use tessera_trace::{EntryKind, Model, Role};
 
+use super::gemv_harness::HOST_RT;
 use super::gemv_mxfp8_v2::ze_compile_pair;
 use crate::top_k::KILL;
 
@@ -80,36 +81,30 @@ pub fn plan_gate() {
     unsafe { std::env::remove_var(KILL) };
 }
 
-/// Built-ins of both kernels. A pthread stands for a lane.
+/// Built-ins of both kernels. A fiber stands for a lane.
 const SHIM: &str = r#"
-#include <pthread.h>
 #include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-typedef uint32_t uint; typedef uint16_t ushort; typedef uint8_t uchar; typedef uint64_t ulong;
+typedef uint64_t ulong;
 typedef uint32_t u32; typedef uint64_t u64;
 #define __attribute__(x)
 #define global
 #define __global
 #define kernel
 #define __kernel
-static __thread uint t_id, t_group, t_lane;
-static pthread_barrier_t g_bar;
-static uint g_red[32];
+static uint t_id, g_red[32];
+static void meet(void) { g_state[g_tid] = 1; host_yield(); }
 #define get_global_id(d) t_id
-#define get_group_id(d) t_group
-#define get_sub_group_local_id() t_lane
+#define get_group_id(d) g_gid0
+#define get_sub_group_local_id() g_tid
 static uint as_uint(float f) { uint u; memcpy(&u, &f, 4); return u; }
 #define f_asbits(v) as_uint(v)
 #define get_local_id(d) 0u
 static uint max(uint a, uint b) { return a > b ? a : b; }
 static uint reduce(uint v, int high) {
-    g_red[t_lane] = v;
-    pthread_barrier_wait(&g_bar);
+    g_red[g_tid] = v;
+    meet();
     for (uint l = 0; l < 32; l++) v = (g_red[l] > v) == high ? g_red[l] : v;
-    pthread_barrier_wait(&g_bar);
+    meet();
     return v;
 }
 #define sub_group_reduce_max(v) reduce(v, 1)
@@ -138,11 +133,8 @@ static uint draw(uint row, uint i) {
 }
 static uint X32[ROWS * WIDTH], WANT[ROWS * K + 32], GOT[ROWS * K + 32];
 static ushort X16[ROWS * WIDTH];
-static void *lane_main(void *arg) {
-    t_lane = (uint)(uintptr_t)arg;
-    for (t_group = 0; t_group < ROWS; t_group++)
-        intel_top_k(BF16 ? (uchar *)X16 : (uchar *)X32, GOT, ACTIVE, WIDTH, K, 7u, 9999u, BF16);
-    return 0;
+static void lane_main(void) {
+    intel_top_k(BF16 ? (uchar *)X16 : (uchar *)X32, GOT, ACTIVE, WIDTH, K, 7u, 9999u, BF16);
 }
 int main(void) {
     for (uint i = 0; i < ROWS * WIDTH; i++) {
@@ -152,10 +144,7 @@ int main(void) {
     memset(WANT, 0xA5, sizeof WANT); memset(GOT, 0xA5, sizeof GOT);
     uint span = WIDTH > K ? WIDTH : K;
     for (t_id = 0; t_id < ROWS * span; t_id++) GENERIC((float *)X32, WANT, ACTIVE, WIDTH, K, 7u, 9999u);
-    pthread_t th[32];
-    pthread_barrier_init(&g_bar, 0, 32);
-    for (uintptr_t l = 0; l < 32; l++) pthread_create(&th[l], 0, lane_main, (void *)l);
-    for (int l = 0; l < 32; l++) pthread_join(th[l], 0);
+    run_grid(ROWS, 1u, 32, lane_main);
     uint bad = 0;
     for (uint i = 0; i < ROWS * K + 32; i++) bad += WANT[i] != GOT[i];
     printf("%u\n", bad);
@@ -180,7 +169,7 @@ fn wrong([rows, width, k]: [usize; 3], active: usize, bf16: bool, edit: [&str; 2
     let generic = body.text().render(Dialect::OpenCl);
     let from = generic.rfind("kernel void").expect("one kernel");
     let src = format!(
-        "{SHIM}{}\n{}\n#define ROWS {rows}u\n#define WIDTH {width}u\n#define K {k}u\n\
+        "{HOST_RT}{SHIM}{}\n{}\n#define ROWS {rows}u\n#define WIDTH {width}u\n#define K {k}u\n\
          #define ACTIVE {active}u\n#define BF16 {}u\n#define GENERIC {}\n{DRIVER}",
         &generic[from..],
         text.replace(edit[0], edit[1]),
@@ -191,8 +180,9 @@ fn wrong([rows, width, k]: [usize; 3], active: usize, bf16: bool, edit: [&str; 2
     let (file, bin) = (dir.join("host.c"), dir.join("host"));
     std::fs::write(&file, src).expect("host text");
     let out = Command::new("clang")
-        .args(["-O2", "-w", "-pthread", "-o"])
+        .args(["-O2", "-w", "-o"])
         .args([&bin, &file])
+        .arg("-lm")
         .output()
         .expect("clang");
     let log = String::from_utf8_lossy(&out.stderr);

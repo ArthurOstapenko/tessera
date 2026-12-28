@@ -29,12 +29,16 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
     let dev = Device::guess(&Settings::default())
         .on(platform)
         .with(&recipe);
-    for rows in [1u64, 32] {
+    // Both fuse a layer's three convolutions, SiLU and norms.
+    let (few, many) = ("conv_silu_tri_cuda_bf16", "conv_walk_tri_cuda_bf16");
+    for (rows, conv) in [(1u64, few), (16, few), (32, many)] {
         let sizes = [(Seqs, 1), (Rows, rows), (Context, 4096)];
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
         let count = |name: &str| plan.steps.iter().filter(|s| s.rule == name).count();
         assert_eq!(count("cuda_delta_hh"), want_gdp, "rows={rows}");
-        assert_eq!(count("conv_silu_rms_cuda"), want_gdp, "rows={rows}");
+        let convs = plan.steps.iter().filter(|s| s.rule.starts_with("conv_"));
+        let convs: Vec<_> = convs.map(|s| s.kernel.name()).collect();
+        assert_eq!(convs, vec![conv; want_gdp], "rows={rows}");
         assert_eq!(count("cuda_ssm_gate_norm"), want_gdp, "rows={rows}");
         assert_eq!(count("fast_indexer"), want_dsa, "rows={rows}");
         assert_eq!(count("fast_top_k"), want_dsa, "rows={rows}");

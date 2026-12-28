@@ -234,6 +234,10 @@ opt-level = 3
 [profile.dev.package.tessera-lower]
 opt-level = 3
 
+# Sampling checks draw hundreds of thousands of tokens here.
+[profile.dev.package.tessera-engine-hooks]
+opt-level = 3
+
 [profile.dev.package.cranelift-codegen]
 opt-level = 2
 
