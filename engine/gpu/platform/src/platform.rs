@@ -447,7 +447,7 @@ pub(crate) fn meminfo(field: &str) -> u64 {
 #[cfg(target_os = "linux")]
 pub fn host_memory() -> u64 {
     let total = meminfo("MemTotal:");
-    match cgroup_num("memory.max") {
+    match own_limits().iter().map(|l| l[0]).min() {
         Some(max) if total == 0 => max,
         Some(max) => total.min(max),
         None => total,
@@ -462,15 +462,32 @@ fn cgroup_dir() -> Option<std::path::PathBuf> {
     Some(std::path::Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/')))
 }
 
-/// A cgroup v2 file's text. `memory.max` reads `max` when unlimited.
+/// Each limit from `dir` up to `root`: max, used, cache.
 #[cfg(target_os = "linux")]
-fn cgroup_read(name: &str) -> Option<String> {
-    std::fs::read_to_string(cgroup_dir()?.join(name)).ok()
+pub fn cgroup_limits(root: &std::path::Path, mut dir: std::path::PathBuf) -> Vec<[u64; 3]> {
+    let mut out = Vec::new();
+    loop {
+        // `memory.max` reads `max` when unlimited, and then fails to parse.
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        let num = |name: &str| read(name)?.trim().parse::<u64>().ok();
+        if let (Some(max), Some(used)) = (num("memory.max"), num("memory.current")) {
+            // Inactive page cache is reclaimable, as in `MemAvailable`.
+            let stat = read("memory.stat").unwrap_or_default();
+            let cache = stat.lines().find_map(|l| l.strip_prefix("inactive_file "));
+            let cache = cache.and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            out.push([max, used, cache]);
+        }
+        if dir == root || !dir.pop() {
+            return out;
+        }
+    }
 }
 
+/// The limits on this process's cgroup and its ancestors.
 #[cfg(target_os = "linux")]
-fn cgroup_num(name: &str) -> Option<u64> {
-    cgroup_read(name)?.trim().parse().ok()
+fn own_limits() -> Vec<[u64; 3]> {
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    cgroup_dir().map_or_else(Vec::new, |dir| cgroup_limits(root, dir))
 }
 
 /// Combines host-available bytes with an optional cgroup limit.
@@ -487,23 +504,15 @@ pub(crate) fn combine_headroom(free: Option<u64>, cgroup: Option<(u64, u64, u64)
 /// Host memory free without swapping, or zero when unknown.
 #[cfg(target_os = "linux")]
 pub fn host_available() -> u64 {
-    meminfo("MemAvailable:")
+    host_headroom_opt().unwrap_or(0)
 }
 
+/// The limit with the least room on the cgroup chain.
 #[cfg(target_os = "linux")]
 fn linux_cgroup() -> Option<(u64, u64, u64)> {
-    cgroup_num("memory.max")
-        .zip(cgroup_num("memory.current"))
-        .map(|(max, used)| {
-            // Inactive page cache is reclaimable, as in `MemAvailable`.
-            let stat = cgroup_read("memory.stat").unwrap_or_default();
-            let cache = stat
-                .lines()
-                .find_map(|l| l.strip_prefix("inactive_file "))
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            (max, used, cache)
-        })
+    let room = |&[max, used, cache]: &[u64; 3]| max.saturating_sub(used.saturating_sub(cache));
+    let [max, used, cache] = own_limits().into_iter().min_by_key(room)?;
+    Some((max, used, cache))
 }
 
 #[cfg(not(target_os = "linux"))]

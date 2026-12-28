@@ -130,3 +130,17 @@ fn sizes_starting_pool() {
     assert_eq!(r.base().host_pool, 2048);
     assert_eq!(r.base().reserved_bytes(), 0);
 }
+
+/// A limit on a parent cgroup bounds its children.
+#[cfg(target_os = "linux")]
+#[test]
+fn cgroup_parent_limit() {
+    let root = tessera_testkit::Scratch::new("cgroup");
+    let own = root.join("parent/own");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(root.join("parent/memory.max"), "8589934592").unwrap();
+    std::fs::write(root.join("parent/memory.current"), "1073741824").unwrap();
+    std::fs::write(own.join("memory.max"), "max").unwrap();
+    let got = tessera_gpukit::platform::cgroup_limits(&root, own);
+    assert_eq!(got, [[8 << 30, 1 << 30, 0]]);
+}

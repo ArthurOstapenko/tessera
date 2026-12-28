@@ -412,43 +412,7 @@ pub fn host() -> [u64; 2] {
 
 /// Available host memory under any cgroup v2 ancestor limit.
 pub fn host_headroom() -> u64 {
-    #[cfg(not(target_os = "linux"))]
-    {
-        platform_headroom()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut best = platform_headroom();
-        if let Ok(own) = std::fs::read_to_string("/proc/self/cgroup")
-            && let Some(group) = own.lines().find_map(|l| l.strip_prefix("0::"))
-        {
-            let root = std::path::Path::new("/sys/fs/cgroup");
-            let mut dir = root.join(group.trim_start_matches('/'));
-            loop {
-                let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-                let num = |name: &str| read(name)?.trim().parse::<u64>().ok();
-                if let (Some(max), Some(used)) = (num("memory.max"), num("memory.current")) {
-                    let cache = read("memory.stat")
-                        .and_then(|s| {
-                            s.lines()
-                                .find_map(|l| l.strip_prefix("inactive_file "))
-                                .and_then(|v| v.trim().parse::<u64>().ok())
-                        })
-                        .unwrap_or(0);
-                    let left = max.saturating_sub(used.saturating_sub(cache));
-                    best = if best == 0 && host_available() == 0 {
-                        left
-                    } else {
-                        best.min(left)
-                    };
-                }
-                if dir == root || !dir.pop() {
-                    break;
-                }
-            }
-        }
-        best
-    }
+    platform_headroom()
 }
 
 /// Stable identifier for this physical host's memory domain.
