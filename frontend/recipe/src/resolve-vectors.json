@@ -361,6 +361,40 @@
           }
         }
       ]
+    },
+    "demo-untuned": {
+      "schema": "2.0.1",
+      "kind": "model",
+      "model": {
+        "id": "demo-untuned",
+        "title": "Demo Untuned",
+        "owner": 1,
+        "workload": "llm",
+        "default_model_name": "demo-untuned",
+        "native_max_model_len": 262144,
+        "max_slots": 16
+      },
+      "kv": {
+        "ladder": [
+          "fp8"
+        ],
+        "bytes_per_token": {
+          "fp8": 65536
+        }
+      },
+      "variants": [
+        {
+          "name": "k4",
+          "label": "K4",
+          "default": true,
+          "weights": {
+            "hf": "acme/untuned@6666666666666666666666666666666666666666"
+          },
+          "size": {
+            "device_bytes": 21474836480
+          }
+        }
+      ]
     }
   },
   "overlays": {
@@ -3577,6 +3611,82 @@
         "note_kinds": [
           "does_not_fit"
         ]
+      }
+    },
+    {
+      "id": "untuned-stops-fit-mac-working-set",
+      "model_ref": "demo-untuned",
+      "overlay_refs": [],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g15s",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 51539607552,
+        "host_memory_bytes": 68719476736,
+        "tesserax": "0.8.21"
+      },
+      "ask": {},
+      "expect": {
+        "ram_step": 64,
+        "class": "metal.applegpu_g15s.64g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": null,
+            "label": "K4",
+            "tuned": false
+          }
+        ],
+        "all_options": [
+          {
+            "variant": "k4",
+            "role": null
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": null,
+          "default": true,
+          "tuned": false,
+          "components": {},
+          "kv_dtype": "fp8",
+          "slots": 1,
+          "kv_cache_tokens": 262144,
+          "max_model_len": 262144,
+          "need_bytes": 38654705664,
+          "host_bytes": 0,
+          "stops": [
+            {
+              "slots": 1,
+              "context": 262144,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 262144,
+              "max_model_len": 262144
+            },
+            {
+              "slots": 2,
+              "context": 196608,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 425984,
+              "max_model_len": 262144
+            },
+            {
+              "slots": 4,
+              "context": 98304,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 425984,
+              "max_model_len": 262144
+            },
+            {
+              "slots": 8,
+              "context": 32768,
+              "kv_dtype": "fp8",
+              "kv_cache_tokens": 425984,
+              "max_model_len": 262144
+            }
+          ]
+        }
       }
     },
     {

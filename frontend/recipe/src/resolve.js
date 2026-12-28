@@ -631,10 +631,12 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes, tierTune
     ({ recipe, layers } = buildFlatRecipe(modelDoc, variant, components, selection, patches, rungLayers));
   }
 
-  const reserve = sized ? deviceReserve(m.installed_bytes, m.shares_host_memory) : 0;
-  const budget = sized ? Math.max(0, m.installed_bytes - reserve) : Infinity;
+  // The engine budgets device memory, the working set on Metal.
+  const base = Math.min(m.installed_bytes, m.device_memory_bytes || Infinity);
+  const reserve = sized ? deviceReserve(base, m.shares_host_memory) : 0;
+  const budget = sized ? Math.max(0, base - reserve) : Infinity;
   const memory = {
-    installed: sized ? m.installed_bytes : Infinity,
+    installed: sized ? base : Infinity,
     budget,
     sized,
     need: (tokens, dtype) => Math.ceil(weights / sizeRanks + (tokens * (kv.bytes_per_token[dtype] ?? 0)) / kvRanks),

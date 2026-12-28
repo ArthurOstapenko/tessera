@@ -260,7 +260,7 @@ fn v2_runtime() {
         .unwrap_err()
         .to_string();
     assert!(
-        msg.contains("it needs 76.2 GB and 68.7 GB is installed"),
+        msg.contains("it needs 76.2 GB and 19.3 GB is installed"),
         "{msg}"
     );
     small.host_memory_bytes = 18 << 30;
