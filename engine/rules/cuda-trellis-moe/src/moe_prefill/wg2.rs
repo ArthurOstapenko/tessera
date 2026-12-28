@@ -166,13 +166,14 @@ pub(super) fn pf_load(
     Some(load)
 }
 
-/// Whether all `(k2, book)` pairs support MXFP8 prefill.
-pub(super) fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
+/// Whether all `(k2, book)` pairs support MXFP8 or INT8 prefill.
+pub(super) fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool, int8: bool) -> bool {
     codes.iter().all(|&(k2, b)| {
         !is_k2_form(k2, b)
             || (f16
                 && ((b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
                     || (b == 5 && matches!(k2, 4 | 6 | 8 | 10 | 12))))
+            || (int8 && k2 == 0 && matches!(b, 3 | 5))
     })
 }
 
@@ -287,6 +288,32 @@ pub(super) fn mixed_entries(codes: &[(u32, u32)]) -> Option<[&'static str; 7]> {
         .map(|e| e.1)
 }
 
+/// Per-expert INT8 entries for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
+const PF_S8_MIX: [(u32, [&str; 6]); 2] = [
+    (
+        3,
+        [
+            "pf_fc1_pmul1xf_s8",
+            "pf_fc1_pmul1xf_s8",
+            "pf_fc1_pmul1xf_s8",
+            "pf_dn1_pmul1xf_s8",
+            "pf_dn2_pmul1xf_s8",
+            "pf_fc1t_pmul1xf_s8",
+        ],
+    ),
+    (
+        5,
+        [
+            "pf_fc1_mul1f_s8",
+            "pf_fc1_mul1f_s8",
+            "pf_fc1_mul1f_s8",
+            "pf_dn1_mul1f_s8",
+            "pf_dn2_mul1f_s8",
+            "pf_fc1t_mul1f_s8",
+        ],
+    ),
+];
+
 /// Fallback entries with the one book each runs.
 const PF_FALLBACK: [(u32, [[&str; 2]; 5]); 4] = [
     (0, pf_fast!(@row two "gen")),
@@ -353,7 +380,14 @@ pub(crate) fn pf_pick_for(
             );
         }
     }
-    if !pf_mx8_codes(codes, mx8) {
+    if int8
+        && codes.iter().all(|&(_, b)| b == book)
+        && let Some(&(_, names)) = PF_S8_MIX.iter().find(|f| f.0 == book)
+    {
+        let ww = wide_k2_def(codes).map_or(2048, |w| w.2);
+        return Pick::new(names[slot], pf_smem(slot, true, true, bm, ww), book, None);
+    }
+    if !pf_mx8_codes(codes, mx8, int8) {
         let wide = wide_k2_def(codes);
         let ww = if k2 != 0 && uniform {
             (if book == 6 { 128 } else { 256 }) * k2 as usize

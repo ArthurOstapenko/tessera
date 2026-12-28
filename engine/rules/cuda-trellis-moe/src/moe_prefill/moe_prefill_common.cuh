@@ -299,6 +299,16 @@ template <u32 K2, u32 BOOK> static __device__ __forceinline__ void pf_ld_w(const
 struct pf_fc1_tile { u32 c, t, b, raw, g_ek, u_ek; u16 nr; u8 active_ti; bool keep_l2; const u8 *g_mat, *u_mat; const u32* xslot; };
 struct pf_down_tile { u32 ob0, t, b, raw, nr, active_ti, ek, num_t; bool has1, keep_l2, off, in_grid; const u8* mat; const u32* rids; };
 
+template <u32 K2, u32 BOOK, u32 MAX_K2>
+static __device__ __forceinline__ void pf_ld_s8(
+    u32 ek, const u8* p, u32 tid, bool aln, bool keep_l2, u64 pol, u32* pref) {
+#if PF_S8
+    if constexpr (K2 == 0u) { pf_s8::ld_w_rt<MAX_K2>(ek, p, tid, aln, pol, pref); return; }
+#endif
+    (void)ek;
+    if constexpr (K2 != 0u) pf_ld_w<K2, BOOK>(p, tid, aln, keep_l2, pol, pref);
+}
+
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 1 || defined(PF_FUSE_PREP)
 static __device__ __forceinline__ void pf_load_su1(
     const void* su_p, const void* signs_in, u32 raw, u32 hidden, u32 col, u32 flags, u32 mode, bool has_sg, bool x_rnd, float su[4]) {
@@ -480,6 +490,46 @@ template <bool FRESH = false> static __device__ __forceinline__ u32 pf_fc1_c() {
 #else
     return cx;
 #endif
+}
+
+static __device__ __forceinline__ bool pf_fc1_start(
+    const void* xpre_f, const u32* meta, const u8* gate_w, const u8* up_w, u32 rows, u32 hidden, u32 ffn,
+    u32 count, u32 first, u32 gk2, u32 uk2, u32 gbook, u32 ubook, pf_fc1_tile& pt) {
+    u32 chunks = ffn >> 7u, num_t = meta[0]; pt.t = blockIdx.y; pt.c = pf_fc1_c();
+    if (pt.c >= chunks || pt.t >= num_t) return false;
+    const u32* td = meta + 1u + 3u * pt.t; u32 nr = td[2]; pt.b = td[0];
+    if (pt.b >= count || nr == 0u) return false;
+    (void)first; pt.raw = pt.b; pt.nr = u16(nr); pt.active_ti = u8((nr + 7u) >> 3u);
+    pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
+    if (threadIdx.x == 0u && pt.c == 0u && (pt.t == 0u || td[-3] != pt.b)) {
+        if (gk2 != 0u) trellis::note_hit(gate_w, pt.b);
+        if (uk2 != 0u) trellis::note_hit(up_w, pt.b);
+    }
+    pt.g_mat = pf_mat(gate_w, ffn, hidden, gk2, gbook, pt.b, pt.g_ek);
+    pt.u_mat = pf_mat(up_w, ffn, hidden, uk2, ubook, pt.b, pt.u_ek);
+#if defined(PF_FUSE_PREP) || defined(PF_TOK_PREP)
+    (void)xpre_f; pt.xslot = meta + 1u + 3u * min(rows, (rows / PF_BM) + count + 1u) + td[1];
+#else
+    (void)rows; pt.xslot = reinterpret_cast<const u32*>(xpre_f) + u64(pt.t) * (hidden >> 7u) * 2ull * PF_STRIDE;
+#endif
+    return true;
+}
+
+template <bool DUAL> static __device__ __forceinline__ bool pf_down_start(
+    const u32* meta, const u8* down_w, u32 rows, u32 n, u32 ffn, u32 count, u32 first, u32 dk2, u32 dbook, u32 flags, pf_down_tile& pt) {
+    u32 n_ob = n >> 7u, across = DUAL ? ((n_ob + 1u) >> 1u) : n_ob, num_t = meta[0], bx;
+    pt.off = false; pt.nr = 0u; pt.num_t = num_t; pt.in_grid = false;
+    if (!pf_order_tile(across, num_t, flags, bx, pt.t)) return false;
+    pt.in_grid = true;
+    pt.ob0 = DUAL ? (bx << 1u) : bx; pt.has1 = DUAL && ((pt.ob0 + 1u) < n_ob);
+    u32 max_t = min(rows, (rows / PF_BM) + count + 1u);
+    const u32* td = meta + 1u + 3u * pt.t;
+    pt.b = td[0]; pt.nr = td[2]; pt.rids = meta + 1u + 3u * max_t + td[1];
+    if ((pt.off = pt.b >= count) || pt.nr == 0u) return false;
+    (void)first; pt.raw = pt.b; pt.active_ti = (pt.nr + 7u) >> 3u; pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
+    if (dk2 != 0u && threadIdx.x == 0u && pt.ob0 == 0u && (pt.t == 0u || td[-3] != pt.b)) trellis::note_hit(down_w, pt.b);
+    pt.mat = pf_mat(down_w, n, ffn, dk2, dbook, pt.b, pt.ek);
+    return true;
 }
 
 template <u32 NT, u32 EP_TI>

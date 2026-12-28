@@ -11,7 +11,7 @@ use tessera_lower::form::{B128_F16_FORM, F16_FORM};
 use tessera_lower::{Compute, Device, Platform, Weight};
 use tessera_rule_cases::testing::trellis::{
     MoeFix, MoeSpec, assert_entries, assert_parity, entries, fill_f32, gb10, has_def,
-    live_fp16_cuda, low, moe_dev, moe_graph, set_knobs as apply_knobs, sm86, sm120,
+    live_fp16_cuda, low, moe_dev, moe_graph, pack_form, set_knobs as apply_knobs, sm86, sm120,
 };
 use tessera_rule_cases::testing::{check_compact_parity, compact_scale_pins};
 use tessera_run::open;
@@ -751,4 +751,214 @@ fn prefill_f16_tma_select() {
         (49_168, 0),
     );
     check(&p86, mix, &["bm=64"], k2, (false, false), (0, 0));
+}
+
+fn replace_mix_weights(fix: &mut MoeFix, sp: MoeSpec, side: u32, rng: &mut Noise) {
+    let form = tessera_lower::form::named("trellis_mix_pmul1x_f16").unwrap();
+    let specs: [(usize, usize, usize, [u32; 6]); 3] = [
+        (0, sp.hidden, sp.ffn, [2, 3, 2, 4, 3, 2]),
+        (3, sp.hidden, sp.ffn, [3, 2, 2, 2, 4, 3]),
+        (6, sp.ffn, sp.out_dim, [2, 3, 4, 2, 3, 4]),
+    ];
+    for (slot, inp, out, ws) in specs {
+        let buf = pack_form([sp.experts, inp, out], form.name(), Some(&ws), side, rng);
+        fix.ref_w[slot] = Tensor::f32(vec![sp.experts, out, inp], form.unpack_all(&buf));
+        fix.loads[slot] = Weight::Packed(form, buf);
+    }
+}
+
+#[test]
+fn per_expert_s8_prefill() {
+    let g = moe_graph(spec_dims(16, 4, 512, 512, 512), None);
+    let (p121, p120) = (gb10(), sm120("NVIDIA RTX PRO 6000", 188, 1792e9));
+    let mix = "trellis_mix_pmul1x_f16";
+    // Compact b128_f16 scales pick token-level INT8 across bm=16/32/64/128.
+    for (bm, rows, dual, dn) in [
+        ("bm=16", 12u64, "dual_ob=0", "pf_dn1_pmul1xf_s8"),
+        ("bm=32", 32, "dual_ob=0", "pf_dn1_pmul1xf_s8"),
+        ("bm=64", 64, "dual_ob=0", "pf_dn1_pmul1xf_s8"),
+        ("bm=128", 128, "dual_ob=0", "pf_dn1_pmul1xf_s8"),
+        ("bm=128", 128, "dual_ob=1", "pf_dn2_pmul1xf_s8"),
+    ] {
+        let mut d = compact_dev(&p121, mix, true, &[bm, dual]);
+        d.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+        let p = low(&g, rows, &d);
+        assert_entries(bm, &p, &["pf_prept_s8", "pf_fc1t_pmul1xf_s8", dn]);
+        assert!(has_def(&p, "pf_fc1t_pmul1xf_s8", "#define PF_ONLY_BOOK 3"));
+        assert!(!has_def(&p, "pf_fc1t_pmul1xf_s8", "#define PF_ONLY_K2"));
+        assert!(has_def(&p, "pf_fc1t_pmul1xf_s8", "#define PF_W_TMA 1"));
+        assert_eq!(
+            has_def(&p, "pf_fc1t_pmul1xf_s8", "#define PF_THREADS 512"),
+            bm == "bm=128"
+        );
+    }
+    // Expanded F32 scales use pf_prep2_s8 and pf_fc1_pmul1xf_s8.
+    for (bm, rows) in [("bm=64", 256u64), ("bm=128", 512)] {
+        let mut d = moe_dev(&p121, Compute::Bf16, mix, true);
+        apply_knobs(&mut d, MOE_PF, ["int8_f16=1", bm]);
+        let p = low(&g, rows, &d);
+        assert_entries(
+            bm,
+            &p,
+            &["pf_prep2_s8", "pf_fc1_pmul1xf_s8", "pf_dn1_pmul1xf_s8"],
+        );
+    }
+    // Mixed per-expert and fixed same-book pair uses per-expert INT8.
+    let pair = "trellis_mix_pmul1x_f16+trellis_k3_pmul1x_f16";
+    let p_pair = low(
+        &g,
+        512,
+        &compact_dev(&p121, pair, true, &["int8_f16=1", "bm=128"]),
+    );
+    assert_entries(
+        pair,
+        &p_pair,
+        &["pf_prept_s8", "pf_fc1t_pmul1xf_s8", "pf_dn1_pmul1xf_s8"],
+    );
+    // mx8_f16 without int8 keeps per-expert forms on FP16.
+    let d_mx = compact_dev(&p121, mix, true, &["mx8_f16=1", "bm=64"]);
+    assert_entries(
+        "mx8_stays_f16",
+        &low(&g, 256, &d_mx),
+        &["pf_prep2_f16", "pf_fc1_k2", "pf_dn2_k2"],
+    );
+    // sm_120 activates per-expert INT8 at rpe>=64.
+    let mut d120 = compact_dev(&p120, mix, true, &[]);
+    d120.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+    assert_entries("sm120_lo", &low(&g, 252, &d120), &["pf_fc1_k2"]);
+    assert_entries(
+        "sm120_hi",
+        &low(&g, 256, &d120),
+        &["pf_prept_s8", "pf_fc1t_pmul1xf_s8"],
+    );
+    // sm_121 defaults per-expert INT8 to bm=64 at high rpe.
+    let mut d121 = compact_dev(&p121, mix, true, &[]);
+    d121.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+    let p121_hi = low(&g, 256, &d121);
+    assert_entries(
+        "sm121_default_bm64",
+        &p121_hi,
+        &["pf_prept_s8", "pf_fc1t_pmul1xf_s8", "pf_dn1_pmul1xf_s8"],
+    );
+    assert!(has_def(&p121_hi, "pf_fc1t_pmul1xf_s8", "#define PF_BM 64"));
+    assert!(!has_def(
+        &p121_hi,
+        "pf_fc1t_pmul1xf_s8",
+        "#define PF_THREADS 512"
+    ));
+
+    let Some(ctx) = live_mxfp8_cuda() else {
+        return;
+    };
+    let sp = spec_dims(6, 3, 256, 256, 384);
+    let mut rng = Noise(0x5800_CAFE);
+    let mut fix = MoeFix::make(sp, mix, 1, true, [1.0, 0.25, 1.0], &mut rng);
+    replace_mix_weights(&mut fix, sp, 1, &mut rng);
+    let rows = 263usize;
+    let picks: Vec<u32> = (0..rows)
+        .flat_map(|r| [0u32, (1 + (r % 4)) as u32, if r % 7 == 0 { 5 } else { 2 }])
+        .collect();
+    let wts: Vec<f32> = (0..rows * 3).map(|i| 0.15 + 0.1 * (i % 5) as f32).collect();
+    let inputs = [
+        fill_f32(vec![rows, sp.hidden], 0.5, &mut rng),
+        Tensor::u32(vec![rows, sp.top_k], picks.clone()),
+        Tensor::f32(vec![rows, sp.top_k], wts.clone()),
+    ];
+    let g_live = moe_graph(sp, None);
+    let take = |mut v: Vec<Tensor>| v.remove(0).floats().unwrap().to_vec();
+    let want_f32 = take(run(&g_live, &fix.ref_w, 0, &inputs).unwrap());
+    let views = [inputs[0].view(), inputs[1].view(), inputs[2].view()];
+    // Expanded F32 scales path parity at bm=64 and bm=128.
+    for (tag, ks, dn) in [
+        (
+            "mix_f32_bm64",
+            &["int8_f16=1", "bm=64", "ordered=1"][..],
+            "pf_dn1_pmul1xf_s8",
+        ),
+        (
+            "mix_f32_bm128",
+            &["int8_f16=1", "bm=128", "dual_ob=1", "ordered=1"][..],
+            "pf_dn2_pmul1xf_s8",
+        ),
+    ] {
+        let mut d = moe_dev(&ctx.1, Compute::Bf16, mix, sp.bf16_io);
+        apply_knobs(&mut d, MOE_PF, ks.iter().copied());
+        let plan = low(&g_live, rows as u64, &d);
+        assert_entries(tag, &plan, &["pf_prep2_s8", "pf_fc1_pmul1xf_s8", dn]);
+        let mut runner = open(plan, &ctx.0).unwrap();
+        fix.load_into(&mut *runner);
+        let got = take(runner.run(&views).unwrap());
+        assert_parity(tag, &got, &want_f32, 0.998);
+    }
+
+    pack_compact_scales(&mut fix, true);
+    let e1 = &["pf_prept_s8", "pf_fc1t_pmul1xf_s8", "pf_dn1_pmul1xf_s8"][..];
+    let e2 = &["pf_prept_s8", "pf_fc1t_pmul1xf_s8", "pf_dn2_pmul1xf_s8"][..];
+    let spec_cases = [
+        ("bm16", "bm=16", None, true, true),
+        ("bm32", "bm=32", None, true, true),
+        ("bm64_dn1", "bm=64", Some("dual_ob=0"), true, true),
+        ("bm64_dn2", "bm=64", Some("dual_ob=1"), false, true),
+        ("bm64_notma", "bm=64", Some("dual_ob=1"), true, false),
+        ("bm128_dn1", "bm=128", Some("dual_ob=0"), false, true),
+        ("bm128_dn2", "bm=128", Some("dual_ob=1"), true, true),
+        ("bm128_notma", "bm=128", Some("dual_ob=1"), true, false),
+    ];
+    let built: Vec<(String, Vec<&str>, &[&str])> = spec_cases
+        .iter()
+        .map(|&(name, bm, dual, ord, tma)| {
+            let mut ks = vec!["int8_f16=1", bm];
+            if let Some(d) = dual {
+                ks.push(d);
+            }
+            if ord {
+                ks.push("ordered=1");
+            } else {
+                ks.extend(["ordered=0", "fused_cast=1"]);
+            }
+            ks.push(if tma { "w_tma=1" } else { "w_tma=0" });
+            let es = if dual == Some("dual_ob=1") { e2 } else { e1 };
+            (format!("mix_tok_{name}"), ks, es)
+        })
+        .collect();
+    let tok_cases: Vec<(&str, &[&str], &[&str])> = built
+        .iter()
+        .map(|(n, ks, es)| (n.as_str(), ks.as_slice(), *es))
+        .collect();
+    check_tok_parity(&ctx, sp, &fix, &inputs, mix, &tok_cases);
+
+    // Batch-invariance: row permutation matches bitwise under ordered=1.
+    let perm: Vec<usize> = (0..rows).map(|r| (r * 37 + 11) % rows).collect();
+    let perm_f = |src: &[f32], w: usize| -> Vec<f32> {
+        perm.iter()
+            .flat_map(|&r| &src[r * w..(r + 1) * w])
+            .copied()
+            .collect()
+    };
+    let perm_u = |src: &[u32], w: usize| -> Vec<u32> {
+        perm.iter()
+            .flat_map(|&r| &src[r * w..(r + 1) * w])
+            .copied()
+            .collect()
+    };
+    let p_inputs = [
+        Tensor::f32(
+            vec![rows, sp.hidden],
+            perm_f(inputs[0].floats().unwrap(), sp.hidden),
+        ),
+        Tensor::u32(vec![rows, sp.top_k], perm_u(&picks, sp.top_k)),
+        Tensor::f32(vec![rows, sp.top_k], perm_f(&wts, sp.top_k)),
+    ];
+    let p_views = [p_inputs[0].view(), p_inputs[1].view(), p_inputs[2].view()];
+    for bm in ["bm=64", "bm=128"] {
+        let dev = compact_dev(&ctx.1, mix, sp.bf16_io, &["int8_f16=1", bm, "ordered=1"]);
+        let plan = low(&g_live, rows as u64, &dev);
+        let mut runner = open(plan, &ctx.0).unwrap();
+        fix.load_into(&mut *runner);
+        let a = take(runner.run(&views).unwrap());
+        let b = take(runner.run(&views).unwrap());
+        let p = take(runner.run(&p_views).unwrap());
+        assert_eq!(a, b, "repeat {bm}");
+        assert_eq!(p, perm_f(&a, sp.out_dim), "perm {bm}");
+    }
 }
