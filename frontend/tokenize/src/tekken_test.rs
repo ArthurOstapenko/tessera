@@ -1,4 +1,5 @@
 use super::hf::Hf;
+use super::tekken::{LINEAR, V15};
 use base64::Engine as _;
 use serde_json::json;
 use tessera_testkit::Scratch;
@@ -36,12 +37,7 @@ fn open() -> Hf {
     ];
     let doc = json!({
         "config": {
-            "pattern": concat!(
-                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|",
-                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|",
-                r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|",
-                r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-            ),
+            "pattern": V15,
             "default_vocab_size": 10 + 265,
             "default_num_special_tokens": 10,
             "version": "v15",
@@ -73,4 +69,17 @@ fn tekken_specials_and_merges() {
     assert_eq!(tok.decode(&[1, 10 + 259, 10 + 264, 2]), "hello world");
     assert_eq!(tok.decode(&[5, 10 + 259, 6]), "[THINK]hello[/THINK]");
     assert_eq!(tok.decode_raw(&[1, 10 + 259, 2]), "<s>hello</s>");
+}
+
+#[test]
+fn digits_split_alike() {
+    let [file, linear] = [V15, LINEAR].map(|p| fancy_regex::Regex::new(p).unwrap());
+    for n in 1..100 {
+        let d: String = "7٣½0Ⅷ".chars().cycle().skip(n % 5).take(n).collect();
+        let t = format!("{d}a{d}b {d} 12é#{d}\n1{d}");
+        let [a, b] = [&file, &linear].map(|r| Vec::from_iter(r.find_iter(&t).map(Result::unwrap)));
+        assert_eq!(a, b);
+    }
+    // Quadratic time would take a minute here.
+    assert_eq!(open().encode(&"7".repeat(100_000)).unwrap().len(), 100_000);
 }

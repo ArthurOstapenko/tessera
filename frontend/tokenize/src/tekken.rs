@@ -14,6 +14,25 @@ pub(crate) const FILE: &str = "tekken.json";
 /// The token that starts every Tekken prompt.
 pub(crate) const START: &str = "<s>";
 
+/// Tekken v15's split of a text, around its `$digits` rule.
+macro_rules! v15 {
+    ($digits:literal) => {
+        concat!(
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|",
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|",
+            $digits,
+            r"|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        )
+    };
+}
+
+/// The pattern in files. Every piece of digits looks ahead.
+pub(crate) const V15: &str = v15!(r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))");
+
+/// `V15`'s pieces in linear time: a run looks ahead once.
+pub(crate) const LINEAR: &str =
+    v15!(r"(?<=\p{N})\p{N}{3}|\p{N}{1,3}(?=(?>(?:\p{N}{3})*)(?!\p{N}))");
+
 #[derive(Deserialize)]
 struct TekkenFile {
     config: TekkenConfig,
@@ -80,10 +99,9 @@ pub(crate) fn document(dir: &Path) -> Result<Value, Error> {
             "special": sp.is_control,
         }));
     }
-    Ok(bpe_document(
-        &ranks,
-        num_special,
-        &file.config.pattern,
-        added,
-    ))
+    let pattern = match file.config.pattern.as_str() {
+        V15 => LINEAR,
+        other => other,
+    };
+    Ok(bpe_document(&ranks, num_special, pattern, added))
 }
