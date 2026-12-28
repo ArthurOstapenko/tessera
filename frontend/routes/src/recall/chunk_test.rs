@@ -14,6 +14,7 @@ fn code_chunks() {
     assert_eq!(chunk::defs(&chunks[1]), ["open_gate"]);
     assert_eq!(chunk::defs(&chunks[2]), ["close"]);
     assert_eq!(chunk::refs(&chunks[1]), ["Reactor", "open_gate"]);
+    assert!(chunk_text(&"<tools></tools>".repeat(1 << 18), 120).is_empty());
     assert!(chunk::refs(&chunks[0]).contains(&"Reactor"));
     let body = "        let v = value_a + value_b + value_c;\n".repeat(10);
     let methods: String = (0..6)

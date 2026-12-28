@@ -374,7 +374,8 @@ impl RecallInner {
         self.bm25.add(idx, chain, turn, text);
         for name in chunk::defs(text) {
             let docs = self.defs.entry(name.to_string()).or_default();
-            if !docs.contains(&idx) {
+            // Indices only grow, so a repeat is the last entry.
+            if docs.last() != Some(&idx) {
                 docs.push(idx);
             }
         }
