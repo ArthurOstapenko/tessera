@@ -105,6 +105,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/metal-flash">metal-flash/</a></td><td>tessera-metal-flash</td><td>Metal flash attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, stacked and MoE kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/metal-mhc">metal-mhc/</a></td><td>tessera-metal-mhc</td><td>Metal HyperConn, mHC, norm-gate and wide-residual kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>
 <tr><td>&emsp;<a href="rules/p2p-ce">p2p-ce/</a></td><td>tessera-p2p-ce</td><td>Copy-Engine DMA collectives, pluggable wire codecs and grid sums</td></tr>

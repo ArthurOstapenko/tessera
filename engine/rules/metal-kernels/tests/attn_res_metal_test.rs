@@ -2,6 +2,7 @@
 
 use tessera_kernels as _;
 use tessera_metal_kernels as _;
+use tessera_metal_mhc as _;
 use tessera_rule_cases::testing::{logits, m4_pro, rounded};
 
 use tessera_graph::DimName::{Heads, Hidden, Rows};

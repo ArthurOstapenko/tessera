@@ -2,6 +2,7 @@
 
 use tessera_kernels as _;
 use tessera_metal_kernels as _;
+use tessera_metal_mhc as _;
 
 use tessera_graph::Dim;
 use tessera_graph::DimName::{Rows, Seqs};

@@ -542,3 +542,46 @@ macro_rules! kernel_module {
         $crate::kernel_module!(@opt [$file, [$($base)::+], $rule] [] [] $($rest)*);
     };
 }
+
+/// Registers a Metal kernel base and module with one define.
+#[macro_export]
+macro_rules! metal_module {
+    (
+        kernel = $kernel:literal,
+        file = $file:literal,
+        rule = $rule:literal,
+        check = $check:ident,
+        define = $name:ident : $define:ident = $value:expr $(, knob $range:expr)? $(, entries { $($entries:tt)* })? $(,)?
+    ) => {
+        mod base {
+            use $crate::{Draft, T, Tree};
+
+            $crate::kernel_base! {
+                kernel $kernel;
+                abstract {}
+                concrete {
+                    $name: $define = $value $(, knob $range)?;
+                    $($($entries)*)?
+                }
+            }
+
+            const fn required(_: &Port) -> &'static [&'static str] {
+                &[stringify!($name)]
+            }
+
+            pub fn check(
+                tree: &Tree,
+                at: T,
+                port: &'static Port,
+            ) -> Option<Result<Vec<Draft>, String>> {
+                super::$check(tree, at, port).map(Ok)
+            }
+        }
+
+        $crate::kernel_module! {
+            file = $file,
+            base = base,
+            rule = $rule,
+        }
+    };
+}

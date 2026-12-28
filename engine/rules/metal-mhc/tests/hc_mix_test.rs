@@ -3,6 +3,7 @@
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_metal_kernels as _;
+use tessera_metal_mhc as _;
 
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Role, TensorType};

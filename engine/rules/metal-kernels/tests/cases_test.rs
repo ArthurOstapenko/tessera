@@ -2,6 +2,7 @@
 
 use tessera_kernels as _;
 use tessera_metal_kernels as _;
+use tessera_metal_mhc as _;
 
 #[test]
 fn metal_kernels_cases_match() {

@@ -2,6 +2,7 @@
 
 use tessera_kernels as _;
 use tessera_metal_kernels as _;
+use tessera_metal_mhc as _;
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimName, Graph, Mask, Pairs, TensorType};

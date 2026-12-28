@@ -3,6 +3,7 @@
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_metal_kernels::{BRIDGE_ENTRIES as ENTRIES, BRIDGE_RULE as RULE};
+use tessera_metal_mhc as _;
 
 use tessera_graph::DimName::{Hidden, Vocab};
 use tessera_graph::{Act, Bf16, DType, Dim, DimExpr, Graph, PathSeg, TensorType};

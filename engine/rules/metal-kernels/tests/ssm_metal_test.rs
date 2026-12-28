@@ -1,6 +1,7 @@
 //! Selection and live Metal parity tests for Mamba-2 SSM kernels.
 
 use tessera_metal_kernels as _;
+use tessera_metal_mhc as _;
 
 use tessera_graph::DimName::Rows;
 use tessera_interp::{Store, Tensor, run_kept};

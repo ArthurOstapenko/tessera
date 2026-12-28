@@ -429,7 +429,7 @@ fn kernel_files_agree() {
         assert_eq!(k.keys[0], format!("{}:{}", k.kernel, k.name));
     }
     assert_eq!(tessera_codegen::guards::bare_bounds_in(&rules), none);
-    let split = ["cuda-kernels", "rocm-kernels", "metal-kernels"];
+    let split = ["cuda-kernels", "rocm-kernels", "metal-kernels", "metal-mhc"];
     assert_eq!(tessera_lower::module::orphans(&rules, &split), none);
     // Kernel texts go in backend crates.
     let family = ["kernels", "linear", "attention"];

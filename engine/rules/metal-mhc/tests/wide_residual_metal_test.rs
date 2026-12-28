@@ -6,6 +6,7 @@ use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::{Device, Pins, Settings, lower};
 use tessera_metal_kernels as _;
+use tessera_metal_mhc as _;
 use tessera_rule_cases::testing::m4_pro;
 use tessera_rule_cases::testing::metal::metal;
 use tessera_run::open;
