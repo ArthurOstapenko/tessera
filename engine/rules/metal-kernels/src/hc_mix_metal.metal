@@ -245,22 +245,31 @@ kernel void metal_mhc_rms_wide(
     }
 }
 
-// Fused sigmoid, shift, and 4-stream weighted sum collapse.
+// Fused sigmoid, shift, and 4-stream collapse.
 kernel void metal_mhc_pre_mix(
     device const uchar *hyper [[buffer(0)]], device const uchar *src [[buffer(1)]],
     device uchar *out [[buffer(2)]], constant uint &rows [[buffer(3)]], constant uint &dim [[buffer(4)]],
     constant uint &ss [[buffer(5)]], constant uint &so [[buffer(6)]], constant float &eps [[buffer(7)]],
-    constant uint &bm [[buffer(8)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    uint d4c = dim >> 2u; ulong idx = ulong(tg) * MHCM_DI_THREADS + tid;
-    if (idx >= ulong(rows) * d4c) return;
-    uint row = uint(idx / d4c), d4 = uint(idx - ulong(row) * d4c) << 2u;
+    constant uint &bm [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint row = tg.y;
+    if (row >= rows) return;
     bool hb = (bm & 1u) != 0u, sb = ((bm >> 1u) & 1u) != 0u;
-    ulong s0 = ulong(row) * ss + so, h0b = ulong(row) * 4ul * dim + d4;
-    float p0 = 1.0f / (1.0f + exp(-load1(src, s0, sb))) + eps, p1 = 1.0f / (1.0f + exp(-load1(src, s0 + 1ul, sb))) + eps;
-    float p2 = 1.0f / (1.0f + exp(-load1(src, s0 + 2ul, sb))) + eps, p3 = 1.0f / (1.0f + exp(-load1(src, s0 + 3ul, sb))) + eps;
-    float4 r = fma(float4(p0), load4(hyper, h0b, hb), fma(float4(p1), load4(hyper, h0b + dim, hb),
-        fma(float4(p2), load4(hyper, h0b + 2ul * dim, hb), float4(p3) * load4(hyper, h0b + 3ul * dim, hb))));
-    mhc_store4(out, ulong(row) * dim + d4, r, (bm >> 2u) & 1u);
+    uint ob = (bm >> 2u) & 1u;
+    threadgroup float sp[4];
+    if (tid < 4u) {
+        sp[tid] = 1.0f / (1.0f + exp(-load1(src, ulong(row) * ss + so + tid, sb))) + eps;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float p0 = sp[0], p1 = sp[1], p2 = sp[2], p3 = sp[3];
+    ulong hbase = ulong(row) * 4ul * dim, obase = ulong(row) * dim;
+    for (uint d4 = tid << 2u; d4 < dim; d4 += MHCM_DI_THREADS << 2u) {
+        ulong h0b = hbase + d4;
+        float4 r = fma(float4(p0), load4(hyper, h0b, hb),
+            fma(float4(p1), load4(hyper, h0b + dim, hb),
+            fma(float4(p2), load4(hyper, h0b + 2ul * dim, hb),
+                float4(p3) * load4(hyper, h0b + 3ul * dim, hb))));
+        mhc_store4(out, obase + d4, r, ob);
+    }
 }
 
 // 16 lanes per row, 8 rows per threadgroup.
@@ -281,28 +290,42 @@ kernel void metal_mhc_sinkhorn(
     if (row < rows) mhc_store1(dst, ulong(row) * 16ul + c * 4u + r, v, ob);
 }
 
-// Vectorized over four channels across four streams.
+// Four-stream vectorized post-mix (1 TG per row).
 kernel void metal_mhc_post_mix(
     device const uchar *hyper [[buffer(0)]], device const uchar *y [[buffer(1)]],
     device const uchar *post [[buffer(2)]], device const uchar *ct [[buffer(3)]], device uchar *out [[buffer(4)]],
     constant uint &rows [[buffer(5)]], constant uint &dim [[buffer(6)]], constant uint &bm [[buffer(7)]],
     constant uint &ps [[buffer(8)]], constant uint &po [[buffer(9)]], constant float &psc [[buffer(10)]],
-    constant uint &psig [[buffer(11)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    uint d4c = dim >> 2u; ulong idx = ulong(tg) * MHCM_DI_THREADS + tid;
-    if (idx >= ulong(rows) * d4c) return;
-    uint row = uint(idx / d4c), d4 = uint(idx - ulong(row) * d4c) << 2u;
+    constant uint &psig [[buffer(11)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint row = tg.y;
+    if (row >= rows) return;
     bool hb = (bm & 1u) != 0u, yb = ((bm >> 1u) & 1u) != 0u, pb = ((bm >> 2u) & 1u) != 0u, cb = ((bm >> 3u) & 1u) != 0u;
-    float4 yv = load4(y, ulong(row) * dim + d4, yb);
-    ulong hb0 = ulong(row) * 4ul * dim + d4, pb0 = ulong(row) * ps + po, cb0 = ulong(row) * 16ul;
-    float4 h0 = load4(hyper, hb0, hb), h1 = load4(hyper, hb0 + dim, hb);
-    float4 h2 = load4(hyper, hb0 + 2ul * dim, hb), h3 = load4(hyper, hb0 + 3ul * dim, hb);
-    for (uint i = 0u; i < 4u; i++) {
-        float pi = load1(post, pb0 + i, pb);
+    uint ob = (bm >> 4u) & 1u;
+    threadgroup float sp[4], sc[16];
+    if (tid < 4u) {
+        float pi = load1(post, ulong(row) * ps + po + tid, pb);
         if (psig != 0u) pi = (1.0f / (1.0f + exp(-pi))) * psc;
-        float c0 = load1(ct, cb0 + i * 4u, cb), c1 = load1(ct, cb0 + i * 4u + 1u, cb);
-        float c2 = load1(ct, cb0 + i * 4u + 2u, cb), c3 = load1(ct, cb0 + i * 4u + 3u, cb);
-        float4 o = fma(float4(pi), yv, fma(float4(c0), h0, fma(float4(c1), h1, fma(float4(c2), h2, float4(c3) * h3))));
-        mhc_store4(out, hb0 + ulong(i) * dim, o, (bm >> 4u) & 1u);
+        sp[tid] = pi;
+    }
+    if (tid < 16u) {
+        sc[tid] = load1(ct, ulong(row) * 16ul + tid, cb);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float p0 = sp[0], p1 = sp[1], p2 = sp[2], p3 = sp[3];
+    float c00 = sc[0], c01 = sc[1], c02 = sc[2], c03 = sc[3];
+    float c10 = sc[4], c11 = sc[5], c12 = sc[6], c13 = sc[7];
+    float c20 = sc[8], c21 = sc[9], c22 = sc[10], c23 = sc[11];
+    float c30 = sc[12], c31 = sc[13], c32 = sc[14], c33 = sc[15];
+    ulong ybase = ulong(row) * dim, hbase = ulong(row) * 4ul * dim;
+    for (uint d4 = tid << 2u; d4 < dim; d4 += MHCM_DI_THREADS << 2u) {
+        float4 yv = load4(y, ybase + d4, yb);
+        ulong hb0 = hbase + d4;
+        float4 h0 = load4(hyper, hb0, hb), h1 = load4(hyper, hb0 + dim, hb);
+        float4 h2 = load4(hyper, hb0 + 2ul * dim, hb), h3 = load4(hyper, hb0 + 3ul * dim, hb);
+        mhc_store4(out, hb0, fma(float4(p0), yv, fma(float4(c00), h0, fma(float4(c01), h1, fma(float4(c02), h2, float4(c03) * h3)))), ob);
+        mhc_store4(out, hb0 + dim, fma(float4(p1), yv, fma(float4(c10), h0, fma(float4(c11), h1, fma(float4(c12), h2, float4(c13) * h3)))), ob);
+        mhc_store4(out, hb0 + 2ul * dim, fma(float4(p2), yv, fma(float4(c20), h0, fma(float4(c21), h1, fma(float4(c22), h2, float4(c23) * h3)))), ob);
+        mhc_store4(out, hb0 + 3ul * dim, fma(float4(p3), yv, fma(float4(c30), h0, fma(float4(c31), h1, fma(float4(c32), h2, float4(c33) * h3)))), ob);
     }
 }
 
@@ -407,4 +430,89 @@ static inline void mhcm_up_nax_body(
     uint tg [[threadgroup_position_in_grid]]) { mhcm_up_nax_body<XT, BM, BN, NSG, BAND>(d, w, h, o, r, hd, k, tg); }
 MHCM_NAX_KERNEL(mhcm_up_nax_16x64, float, 16u, 64u, 2u, 1u)
 MHCM_NAX_KERNEL(mhcm_up_nax_64x64, bfloat, 64u, 64u, 8u, 8u)
+
+// Metal 4 NAX RMSNorm and 24-col bf16 projection.
+kernel void metal_mhc_rms_nax(
+    device const uchar *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],
+    device const uchar *scale [[buffer(2)]], device const uchar *base [[buffer(3)]],
+    device uchar *out [[buffer(4)]], constant uint &rows [[buffer(5)]], constant uint &k [[buffer(6)]],
+    constant float &eps [[buffer(7)]], constant uint &bm [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint row0 = tg.y * 32u;
+    if (row0 >= rows) return;
+    uint xb = bm & 1u, out_bf = (bm >> 3u) & 1u;
+    bool sc_bf = ((bm >> 1u) & 1u) != 0u, bs_bf = ((bm >> 2u) & 1u) != 0u;
+    uint lr = tid >> 3u, lc = (tid & 7u) * 8u;
+    uint r_a = row0 + lr, r_b = row0 + lr + 16u;
+    bool ok_a = r_a < rows, ok_b = r_b < rows;
+    ulong off_a = ulong(r_a) * k, off_b = ulong(r_b) * k;
+
+    threadgroup bfloat xs[2][32u * 72u];
+    threadgroup float s_ir[32u];
+
+    using TgA = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>;
+    using DevB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<TgA, DevB, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+    float sq_a = 0.0f, sq_b = 0.0f;
+    uint step = 0u;
+    for (uint k0 = 0u; k0 < k; k0 += 64u, ++step) {
+        threadgroup bfloat *xb_s = xs[step & 1u];
+        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+        if (ok_a) {
+            mhc_load8(x, off_a + k0 + lc, xb, a0, a1);
+            sq_a += dot(a0, a0) + dot(a1, a1);
+        }
+        *(threadgroup bfloat4 *)(xb_s + lr * 72u + lc) = bfloat4(a0);
+        *(threadgroup bfloat4 *)(xb_s + lr * 72u + lc + 4u) = bfloat4(a1);
+
+        float4 b0 = float4(0.0f), b1 = float4(0.0f);
+        if (ok_b) {
+            mhc_load8(x, off_b + k0 + lc, xb, b0, b1);
+            sq_b += dot(b0, b0) + dot(b1, b1);
+        }
+        *(threadgroup bfloat4 *)(xb_s + (lr + 16u) * 72u + lc) = bfloat4(b0);
+        *(threadgroup bfloat4 *)(xb_s + (lr + 16u) * 72u + lc + 4u) = bfloat4(b1);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        TgA ta(xb_s, extents<int32_t, 64, 32>(), array<int32_t, 2>({1, 72}));
+        DevB tb((device bfloat *)(w + k0), dextents<int32_t, 2>(64, 24),
+                array<int32_t, 2>({1, int(k)}));
+        op.run(ta, tb, acc);
+    }
+
+    sq_a += simd_shuffle_xor(sq_a, 1u);
+    sq_a += simd_shuffle_xor(sq_a, 2u);
+    sq_a += simd_shuffle_xor(sq_a, 4u);
+    sq_b += simd_shuffle_xor(sq_b, 1u);
+    sq_b += simd_shuffle_xor(sq_b, 2u);
+    sq_b += simd_shuffle_xor(sq_b, 4u);
+    if ((tid & 7u) == 0u) {
+        s_ir[lr] = rsqrt(sq_a / float(k) + eps);
+        s_ir[lr + 16u] = rsqrt(sq_b / float(k) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sc0 = load1(scale, 0ul, sc_bf);
+    float sc1 = load1(scale, 1ul, sc_bf);
+    float sc2 = load1(scale, 2ul, sc_bf);
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto at = acc.get_multidimensional_index(i);
+            uint col = uint(at[0]), row = uint(at[1]);
+            if (col < 24u && row0 + row < rows) {
+                float sv = (col < 4u) ? sc0 : ((col < 8u) ? sc1 : sc2);
+                float bv = load1(base, ulong(col), bs_bf);
+                mhc_store1(out, ulong(row0 + row) * 24ul + col,
+                           fma(acc[i] * s_ir[row], sv, bv), out_bf);
+            }
+        }
+    }
+}
 #endif

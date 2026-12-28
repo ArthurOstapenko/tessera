@@ -439,7 +439,7 @@ struct MhcParams {
 
 fn full_mhc_graph(dim: u64, iters: usize) -> Graph {
     let m = Model::new(vec![
-        Dim::bounded(Rows, 64),
+        Dim::bounded(Rows, 256),
         Dim::fixed(HC, 4),
         Dim::fixed(Hidden, dim),
         Dim::fixed(PROJ, 24),
@@ -539,8 +539,14 @@ fn mhc_full_fusion_parity() {
         rounded(BF16_FORM, &rng.scaled(&[24], false, 0.5)),
     ];
     let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
-    for rows in [1usize, 4, 20, 64] {
-        let want_proj = if rows <= 16 {
+    let mut cases = vec![1usize, 4, 20, 64];
+    if dev.platform.limits.tensor_ops {
+        cases.extend([128usize, 133usize]);
+    }
+    for rows in cases {
+        let want_proj = if rows >= 128 && dev.platform.limits.tensor_ops {
+            "metal_mhc_rms_nax"
+        } else if rows <= 16 {
             "metal_mhc_rms_proj"
         } else {
             "metal_mhc_rms_wide"

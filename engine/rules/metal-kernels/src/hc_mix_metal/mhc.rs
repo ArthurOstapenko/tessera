@@ -1,15 +1,17 @@
 //! Fused Metal 4-stream manifold Hyper-Connections (mHC) lowering.
 
-use super::{DI_THREADS, LACKS, PORT, THREADS, base, is_bf16, why};
+use super::{DI_THREADS, LACKS, PORT, THREADS, base, is_bf16, m4_source, why};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::bf16_flag;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree, load_key,
-    plan_target,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
+    load_key, plan_target,
 };
 
 const WIDE_RMS_PROJ_ROWS: usize = 16;
+const NAX_RMS_PROJ_ROWS: usize = 128;
+const NAX_RMS_SMEM: usize = 2 * 32 * 72 * 2 + 32 * 4;
 
 fn is_form(bf16: bool, f: &dyn Stored) -> bool {
     bf16_flag(f) == Some(bf16)
@@ -89,6 +91,7 @@ enum MhcOp {
     RmsProj {
         k: usize,
         eps: f32,
+        nax: bool,
     },
     PreMix {
         dim: usize,
@@ -122,7 +125,7 @@ enum MhcOp {
     accepts = mhc_accepts,
     emits = mhc_emits,
     needs = self.needs(),
-    source = PORT.source(self.tune, self.name()),
+    source = self.source(),
     launches = mhc_launches,
     load = mhc_load,
     load_key = load_key((self.rows, self.key_tag(), self.mask, self.tune)),
@@ -135,18 +138,31 @@ struct MetalMhc {
 }
 
 impl MetalMhc {
+    fn is_nax_rms(&self) -> bool {
+        matches!(self.op, MhcOp::RmsProj { nax: true, .. })
+    }
+
     fn is_wide_rms(&self) -> bool {
-        matches!(self.op, MhcOp::RmsProj { .. }) && self.rows > WIDE_RMS_PROJ_ROWS
+        matches!(self.op, MhcOp::RmsProj { nax: false, .. }) && self.rows > WIDE_RMS_PROJ_ROWS
     }
 
     fn name(&self) -> &'static str {
         match self.op {
+            MhcOp::RmsProj { nax: true, .. } => "metal_mhc_rms_nax",
             MhcOp::RmsProj { .. } if self.rows > WIDE_RMS_PROJ_ROWS => "metal_mhc_rms_wide",
             MhcOp::RmsProj { .. } => "metal_mhc_rms_proj",
             MhcOp::PreMix { .. } => "metal_mhc_pre_mix",
             MhcOp::Sinkhorn { .. } => "metal_mhc_sinkhorn",
             MhcOp::PostMix { .. } => "metal_mhc_post_mix",
             MhcOp::ScaleBias => "metal_mhc_scale_bias",
+        }
+    }
+
+    fn source(&self) -> Source {
+        if self.is_nax_rms() {
+            m4_source(self.tune, self.name())
+        } else {
+            PORT.source(self.tune, self.name())
         }
     }
 
@@ -170,23 +186,30 @@ impl MetalMhc {
 
     fn guess(&self) -> f64 {
         match self.op {
-            MhcOp::RmsProj { .. } => GUESS * 0.05,
+            MhcOp::RmsProj { .. } | MhcOp::PreMix { .. } => GUESS * 0.05,
             _ => GUESS * 0.1,
         }
     }
 
     fn needs(&self) -> Needs {
         match self.op {
+            MhcOp::RmsProj { nax: true, .. } => Needs {
+                msl_bfloat: true,
+                tensor_ops: true,
+                ..Needs::metal(THREADS, NAX_RMS_SMEM)
+            },
             MhcOp::RmsProj { .. } if self.is_wide_rms() => Needs::metal(THREADS, 0),
             MhcOp::RmsProj { .. } => Needs::metal(DI_THREADS, 64),
+            MhcOp::PreMix { .. } => Needs::metal(DI_THREADS, 16),
+            MhcOp::PostMix { .. } => Needs::metal(DI_THREADS, 80),
             MhcOp::Sinkhorn { .. } => Needs::metal(THREADS, 0),
-            _ => Needs::metal(DI_THREADS, 0),
+            MhcOp::ScaleBias => Needs::metal(DI_THREADS, 0),
         }
     }
 
     fn key_tag(&self) -> (u8, usize, usize, usize) {
         match self.op {
-            MhcOp::RmsProj { k, .. } => (0, k, 0, 0),
+            MhcOp::RmsProj { k, nax, .. } => (u8::from(nax) * 6, k, 0, 0),
             MhcOp::PreMix {
                 dim, stride, off, ..
             } => (1, dim, stride, off),
@@ -234,6 +257,24 @@ fn mhc_emits(k: &MetalMhc, f: &dyn Stored) -> bool {
 fn mhc_load(k: &MetalMhc, _: usize) -> Option<Load> {
     let b = |bit: u32| if ((k.mask >> bit) & 1) != 0 { 2.0 } else { 4.0 };
     Some(match k.op {
+        MhcOp::RmsProj {
+            k: depth,
+            nax: true,
+            ..
+        } => {
+            let mut load = Load {
+                threads: k.rows.div_ceil(32) * THREADS,
+                group: THREADS,
+                trips: depth.div_ceil(64) as f64,
+                reads: vec![(k.rows * depth) as f64 * b(0), (2 * 24 * depth) as f64],
+                written: (k.rows * 24) as f64 * b(3),
+                flight: 512.0,
+                group_bytes: NAX_RMS_SMEM as f64,
+                ..Load::default()
+            };
+            load.trip.tensor_flops = (2 * 32 * 24 * 64 / THREADS) as f64;
+            load
+        }
         MhcOp::RmsProj { k: depth, .. } if k.is_wide_rms() => Load {
             threads: 2 * k.rows * THREADS,
             group: THREADS,
@@ -254,18 +295,19 @@ fn mhc_load(k: &MetalMhc, _: usize) -> Option<Load> {
             ..Load::default()
         },
         MhcOp::PreMix { dim, .. } => Load {
-            threads: (k.rows * (dim / 4)).div_ceil(DI_THREADS) * DI_THREADS,
+            threads: k.rows * DI_THREADS,
             group: DI_THREADS,
-            trips: 4.0,
+            trips: (dim / 4).div_ceil(DI_THREADS).max(1) as f64,
             trip: Ops {
-                loads: 1.0,
-                float: 8.0,
-                width: 4.0,
+                loads: 4.0,
+                stores: 1.0,
+                float: 7.0,
+                width: 16.0,
                 ..Ops::default()
             },
             reads: vec![(k.rows * 4 * dim) as f64 * b(0)],
             written: (k.rows * dim) as f64 * b(2),
-            flight: 32.0,
+            flight: 512.0,
             ..Load::default()
         },
         MhcOp::Sinkhorn { iters, .. } => {
@@ -286,19 +328,19 @@ fn mhc_load(k: &MetalMhc, _: usize) -> Option<Load> {
             }
         }
         MhcOp::PostMix { dim, .. } => Load {
-            threads: (k.rows * (dim / 4)).div_ceil(DI_THREADS) * DI_THREADS,
+            threads: k.rows * DI_THREADS,
             group: DI_THREADS,
-            trips: 4.0,
+            trips: (dim / 4).div_ceil(DI_THREADS).max(1) as f64,
             trip: Ops {
-                loads: 2.0,
-                stores: 1.0,
-                float: 20.0,
-                width: 4.0,
+                loads: 5.0,
+                stores: 4.0,
+                float: 28.0,
+                width: 16.0,
                 ..Ops::default()
             },
             reads: vec![(k.rows * 4 * dim) as f64 * b(0) + (k.rows * dim) as f64 * b(1)],
             written: (k.rows * 4 * dim) as f64 * b(4),
-            flight: 32.0,
+            flight: 512.0,
             ..Load::default()
         },
         MhcOp::ScaleBias => {
@@ -323,7 +365,7 @@ fn mhc_load(k: &MetalMhc, _: usize) -> Option<Load> {
 
 fn mhc_launches(k: &MetalMhc, step: &Step) -> Vec<Launch> {
     let (args, shape) = match k.op {
-        MhcOp::RmsProj { k: depth, eps } => (
+        MhcOp::RmsProj { k: depth, eps, nax } => (
             vec![
                 step.read(0),
                 step.read(1),
@@ -335,7 +377,13 @@ fn mhc_launches(k: &MetalMhc, step: &Step) -> Vec<Launch> {
                 Arg::value(&eps),
                 Arg::count(k.mask as usize),
             ],
-            if k.is_wide_rms() {
+            if nax {
+                Shape::Grid {
+                    across: 1,
+                    down: k.rows.div_ceil(32).max(1),
+                    threads: THREADS,
+                }
+            } else if k.is_wide_rms() {
                 Shape::Grid {
                     across: 2,
                     down: k.rows,
@@ -367,8 +415,8 @@ fn mhc_launches(k: &MetalMhc, step: &Step) -> Vec<Launch> {
                 Arg::count(k.mask as usize),
             ],
             Shape::Grid {
-                across: (k.rows * (dim / 4)).div_ceil(DI_THREADS).max(1),
-                down: 1,
+                across: 1,
+                down: k.rows.max(1),
                 threads: DI_THREADS,
             },
         ),
@@ -417,8 +465,8 @@ fn mhc_launches(k: &MetalMhc, step: &Step) -> Vec<Launch> {
                 Arg::count(usize::from(sig)),
             ],
             Shape::Grid {
-                across: (k.rows * (dim / 4)).div_ceil(DI_THREADS).max(1),
-                down: 1,
+                across: 1,
+                down: k.rows.max(1),
                 threads: DI_THREADS,
             },
         ),
@@ -689,9 +737,13 @@ fn try_rms_proj(tree: &Tree, at: T, proj: T, scale: T, base: T, rows: usize) -> 
         return None;
     }
     let mask = pack_bf16(tree, &[x_id, scale, base], at)?;
+    let nax = rows >= NAX_RMS_PROJ_ROWS
+        && depth.is_multiple_of(64)
+        && i32::try_from(depth.saturating_mul(24)).is_ok()
+        && tree.tensor_ops;
     let kernel = MetalMhc {
         rows,
-        op: MhcOp::RmsProj { k: depth, eps },
+        op: MhcOp::RmsProj { k: depth, eps, nax },
         mask,
         tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
     };
