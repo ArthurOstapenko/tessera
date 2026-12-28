@@ -103,7 +103,11 @@ impl Batch<'_> {
             if tokens.len() > b.engine.context {
                 return Err(Error::Live("the rows pass the context"));
             }
-            let (keep, from) = live.plan(tokens, visual.as_deref(), b.engine.stateful())?;
+            let (mut keep, mut from) = live.plan(tokens, visual.as_deref(), b.engine.stateful())?;
+            // A cut past the sliding window feeds every row again.
+            if !live.reach(keep, b.engine.exact_tail_slack()) {
+                (keep, from) = (0, None);
+            }
             if keep < live.tokens().len() {
                 live.cut(&mut *b.engine, b.kept.as_mut(), slot, (keep, from))?;
             }

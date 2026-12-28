@@ -352,6 +352,11 @@ impl Live {
         Ok((at.map_or(0, |at| self.marks[at].len), at))
     }
 
+    /// Whether a cut to `keep` rows stays within ring `slack`.
+    pub fn reach(&self, keep: usize, slack: usize) -> bool {
+        keep == 0 || self.peak.saturating_sub(keep) <= slack
+    }
+
     /// Cuts the rows to `len`, restoring mark `from`.
     pub fn cut(
         &mut self,

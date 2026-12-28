@@ -58,6 +58,8 @@ fn sliding_window_resets() {
     // Non-zero rewind past the sliding window still fails.
     let err = b.live_rewind(id, mark).unwrap_err().to_string();
     assert!(err.contains("sliding window"), "{err}");
+    // Cutting back to that mark feeds every row again.
+    assert_eq!(b.live_set(id, &first[..3]).unwrap(), 0);
     // Disjoint prefix forces full reset and matches fresh engine.
     assert_eq!(b.live_set(id, &next).unwrap(), 0);
     bf.live_set(fid, &next).unwrap();
