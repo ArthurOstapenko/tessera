@@ -9,10 +9,13 @@ use crate::variants::{
 use tessera_engine_hooks::{Error, Row};
 use tessera_engine_settings::FAST_MAX_ROWS;
 use tessera_graph::DimName::{Context, Picks, Rows, Segments};
-use tessera_graph::{DimName, Graph, Role};
+use tessera_graph::{Graph, Role};
 use tessera_lower::module::Target;
 use tessera_lower::{Cache, Device, Plan, Wants};
-use tessera_run::{Run, sizer};
+use tessera_run::{PlanSpec, Run, sizer, wanting_batch};
+
+/// Maximum probe plans lowered at once.
+const PROBE_BATCH: usize = 32;
 
 /// Prefill/verify row bounds and reserve bytes for staging admission.
 fn probe_shapes(
@@ -181,11 +184,7 @@ fn stage_owned(
     let owned_var = Some(v);
     let variants = (runtime_base, &owned_var, split, &split_own);
     let fb_variants = (runtime_base, &None, split, &None);
-    let mut check = |gr: &Graph, sz: &[(DimName, u64)]| {
-        Cache::default()
-            .wanting(gr, full, Wants::ALL, sz, upto, &probe_dev)
-            .is_ok_and(|(p, _)| admit(p))
-    };
+    let mut probes = Vec::new();
     let mut r = 1usize;
     while r <= hi {
         let filled = bctx.rows(r);
@@ -201,15 +200,19 @@ fn stage_owned(
             };
             let mut sizes = sized();
             let gr = pick_graph(variants, device, !peek, filled, &mut sizes);
-            if !check(gr, &sizes) {
-                return fb();
-            }
             // Agreed threshold can rise, falling back to base or split.
             let mut fb_sz = sized();
             let fb_gr = pick_graph(fb_variants, device, !peek, filled, &mut fb_sz);
-            if !std::ptr::eq(fb_gr, gr) && !check(fb_gr, &fb_sz) {
-                return fb();
+            let fell = (!std::ptr::eq(fb_gr, gr)).then_some((fb_gr, fb_sz));
+            for (gr, sz) in [(gr, sizes)].into_iter().chain(fell) {
+                probes.push(PlanSpec::new(gr, full, Wants::ALL, sz, upto));
             }
+        }
+    }
+    for some in probes.chunks(PROBE_BATCH) {
+        let plans = wanting_batch(&mut Cache::default(), some, &probe_dev);
+        if !plans.iter().all(|p| p.as_ref().is_ok_and(|p| admit(p))) {
+            return fb();
         }
     }
     let staged = match defer {
