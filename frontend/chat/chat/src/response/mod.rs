@@ -12,6 +12,8 @@ mod reply;
 #[cfg(test)]
 mod reply_test;
 mod schema;
+#[cfg(test)]
+mod schema_test;
 mod spec;
 mod tool_stream;
 
