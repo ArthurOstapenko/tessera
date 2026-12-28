@@ -480,7 +480,7 @@ fn parse_refs(
         let arr = v
             .as_array()
             .ok_or_else(|| bad("`previous_takes` must be a list", "previous_takes"))?;
-        for item in arr {
+        for (i, item) in arr.iter().enumerate() {
             let obj = item
                 .as_object()
                 .ok_or_else(|| bad("each previous take must be an object", "previous_takes"))?;
@@ -495,15 +495,17 @@ fn parse_refs(
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("previous take missing `text`", "previous_takes"))?;
             prompt::validate_text(text, "previous_takes").map_err(|e| bad(e, "previous_takes"))?;
-            let codes = if let Some(cval) = obj.get("codes") {
-                parse_codes(cval, codebooks, "previous_takes")?
-            } else if let Some(ab64) = obj.get("audio").and_then(Value::as_str) {
-                encode_ref(speech, knobs, ab64, "previous_takes")?.0
-            } else {
-                return Err(bad(
-                    "previous take needs `codes` or base64 WAV `audio`",
-                    "previous_takes",
-                ));
+            let codes = match (obj.get("codes"), obj.get("audio").and_then(Value::as_str)) {
+                (None, None) => {
+                    return Err(bad(
+                        "previous take needs `codes` or base64 WAV `audio`",
+                        "previous_takes",
+                    ));
+                }
+                // Qwen3-TTS does not read the history.
+                _ if q3 || !history.keeps(i, arr.len()) => continue,
+                (Some(cval), _) => parse_codes(cval, codebooks, "previous_takes")?,
+                (None, Some(ab64)) => encode_ref(speech, knobs, ab64, "previous_takes")?.0,
             };
             history.push(text.to_string(), codes);
         }
