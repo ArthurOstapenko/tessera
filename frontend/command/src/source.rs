@@ -712,11 +712,7 @@ impl Source {
             .position(|f| f == "--also")
             .unwrap_or(flags.len());
         let head = &flags[..end];
-        let server = tessera_serve::start::SERVER_WIDE;
-        if let Some(late) = flags[end..].iter().find(|f| server.contains(&f.as_str())) {
-            let why = format!("{late} sets the server: give it before the first --also");
-            return Err(Stop::Failed(why));
-        }
+        crate::serve::refuse_late(flags[end..].iter().map(String::as_str))?;
         let peers = peers_count(head);
         if let Some(state) = &self.v2 {
             crate::machine::check_spec_count(&state.bundle, peers)?;
@@ -819,6 +815,9 @@ impl Source {
         tessera_frontend_settings::apply_p2p(p2p.no_p2p, p2p.p2p_seed);
         let target = (self.files, manifest_flag(&flags));
         let more = Source::open_in(origin, self.progress.clone(), target, self.cache.clone())?;
+        if let Some(r) = more.resolved(&flags)? {
+            crate::serve::refuse_late(r.flags().iter().map(|(f, _)| f.as_str()))?;
+        }
         let mut more = more.options(&flags)?;
         let further = std::mem::take(&mut more.also);
         options.also.push(more);
