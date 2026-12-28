@@ -1,6 +1,6 @@
 //! Graph nodes and the ops they run.
 
-use crate::dims::{Dim, DimExpr, Shape};
+use crate::dims::{Dim, DimExpr, DimName, Shape};
 use crate::json::VERSION;
 use crate::numerics::Numerics;
 pub use crate::ops::Op;
@@ -37,6 +37,30 @@ impl Graph {
 
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0 as usize]
+    }
+
+    /// Largest size of dimension `name`, if the graph declares it.
+    pub fn dim_max(&self, name: DimName) -> Option<u64> {
+        self.dims
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.size.max())
+    }
+
+    /// Which nodes `outputs` read, directly or through other nodes.
+    pub fn reachable(&self, outputs: impl IntoIterator<Item = usize>) -> Vec<bool> {
+        let mut seen = vec![false; self.nodes.len()];
+        for o in outputs {
+            seen[o] = true;
+        }
+        for i in (0..self.nodes.len()).rev() {
+            if seen[i] {
+                for a in &self.nodes[i].args {
+                    seen[a.0 as usize] = true;
+                }
+            }
+        }
+        seen
     }
 
     /// Outside arguments of nodes `start..end`, by first use.

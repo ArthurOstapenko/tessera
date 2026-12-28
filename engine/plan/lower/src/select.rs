@@ -121,11 +121,7 @@ pub(crate) fn select_with(
         .collect();
     tree.end_regions(&whole);
     let nodes = (0..tree.len() as u32).map(T);
-    let zone_count = if device.ranks.is_empty() {
-        device.zones()
-    } else {
-        1
-    };
+    let zone_count = cover::zones(device).len();
     let has = |r: &&'static Rule| backend.is_none_or(|b| !r.propose.lacks().contains(&b));
     let gpu_rules: Vec<&'static Rule> = rules.iter().copied().filter(has).collect();
     let mut cover = Cover {
@@ -134,10 +130,8 @@ pub(crate) fn select_with(
         favorite: rules.iter().copied().find(|r| device.favors(r.name)),
         rules,
         gpu_rules,
-        zone_count: zone_count as usize,
-        best: (0..tree.len() * zone_count as usize)
-            .map(|_| None)
-            .collect(),
+        zone_count,
+        best: (0..tree.len() * zone_count).map(|_| None).collect(),
         wanted: vec![Vec::new(); tree.len()],
         bare: Vec::new(),
         streams: device.streams(tree.weight_bytes(&device.pins)),
@@ -204,7 +198,7 @@ pub(crate) fn select_with(
         .collect();
     for (i, &z) in own.iter().enumerate() {
         let Some(zone) = z else { continue };
-        if let Some(Some(c)) = &mut cover.best[i * cover.zone_count + zone as usize] {
+        if let Some(c) = cover.best_mut(T(i as u32), zone) {
             for d in &mut c.drafts {
                 if let Some((at, rule, fast, form)) = d.if_chosen.take()
                     && let Some((wr, wz, pf)) = winners[at.0 as usize]
@@ -237,6 +231,11 @@ pub(crate) fn select_with(
         );
         e.out.inputs.push(val);
     }
+    let (best, zc) = (&mut cover.best, cover.zone_count);
+    let mut take_best = |t: T, zone: u32| {
+        let choice = best[t.0 as usize * zc + zone as usize].take();
+        choice.flatten().expect("solved above")
+    };
     // In traced order, so equal graphs give equal plans.
     let mut vals: Vec<Option<Val>> = vec![None; tree.len()];
     for t in nodes {
@@ -262,9 +261,7 @@ pub(crate) fn select_with(
             (_, None) => continue,
             _ if tree.alias(t) => val(n.args[0]),
             (Term::Op(tessera_graph::Op::Append(index)), Some(zone)) => {
-                let idx = t.0 as usize * cover.zone_count + zone as usize;
-                let choice = cover.best[idx].take().flatten();
-                let choice = choice.expect("solved above");
+                let choice = take_best(t, zone);
                 if choice.drafts.is_empty() {
                     if choice.offered.len() > 1 {
                         e.out.contested.extend(&choice.offered);
@@ -276,9 +273,7 @@ pub(crate) fn select_with(
                 }
             }
             (_, Some(zone)) => {
-                let idx = t.0 as usize * cover.zone_count + zone as usize;
-                let choice = cover.best[idx].take().flatten();
-                let choice = choice.expect("solved above");
+                let choice = take_best(t, zone);
                 emit_choice(&mut e, &tree, t, choice, zone, None, &mut vals)?
             }
         };

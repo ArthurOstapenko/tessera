@@ -89,10 +89,8 @@ fn casts_truncate() {
 fn store_keeps_rows() {
     let (g, s) = (kept(), &mut Store::default());
     let step = |s: &mut Store, rows: &[_]| firsts(run_kept(&g, &[], s, 0, &feeds(rows)));
-    close(
-        &step(s, &[(0, 0, 1.), (0, 1, 3.), (1, 0, 10.)]),
-        &[1., 2., 10.],
-    );
+    let out = step(s, &[(0, 0, 1.), (0, 1, 3.), (1, 0, 10.)]);
+    close(&out, &[1., 2., 10.]);
     // Without a store, the earlier positions stay unwritten.
     let once = run(&g, &[], 0, &feeds(&[(0, 2, 5.)]));
     assert!(matches!(once, Err(Error::Mismatch(m)) if m.contains("position 0")));
@@ -114,10 +112,8 @@ fn store_keeps_last() {
     let (g, s) = (kept(), &mut Store::default());
     let rows = [(0, 0, 1.), (0, 1, 3.), (0, 1, 7.), (0, 1, 9.)];
     // The last of repeated rows keeps the row.
-    close(
-        &firsts(run_kept(&g, &[], s, 0, &feeds(&rows))),
-        &[1., 5., 5., 5.],
-    );
+    let out = firsts(run_kept(&g, &[], s, 0, &feeds(&rows)));
+    close(&out, &[1., 5., 5., 5.]);
 }
 
 fn fill_seq(sh: Vec<usize>, bias: f32) -> Tensor {

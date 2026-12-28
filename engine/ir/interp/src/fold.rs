@@ -23,25 +23,10 @@ fn fixed(g: &Graph) -> Vec<bool> {
     fixed
 }
 
-/// Whether each node feeds some entry's output.
-fn live(g: &Graph) -> Vec<bool> {
-    let mut live = vec![false; g.nodes.len()];
-    for o in g.entries.iter().flat_map(|e| &e.outputs) {
-        live[o.node.0 as usize] = true;
-    }
-    for i in (0..g.nodes.len()).rev() {
-        if live[i] {
-            for a in &g.nodes[i].args {
-                live[a.0 as usize] = true;
-            }
-        }
-    }
-    live
-}
-
 /// Weight-only nodes that runtime nodes read, or outputs.
 pub(crate) fn frontier(g: &Graph) -> Vec<NodeId> {
-    let (fixed, live) = (fixed(g), live(g));
+    let outputs = g.entries.iter().flat_map(|e| &e.outputs);
+    let (fixed, live) = (fixed(g), g.reachable(outputs.map(|o| o.node.0 as usize)));
     let mut wanted = vec![false; g.nodes.len()];
     for (i, n) in g.nodes.iter().enumerate() {
         if live[i] && !fixed[i] {

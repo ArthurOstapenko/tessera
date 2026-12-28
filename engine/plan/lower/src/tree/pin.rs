@@ -1,8 +1,8 @@
 //! Output role pinning and f32 top-k score preservation.
 
 use crate::form::{F32_FORM, Load};
-use crate::tree::{Node as TreeNode, T, Term, Tree, own};
-use crate::{Error, Pins, Site, Size, Unsupported};
+use crate::tree::{Node as TreeNode, T, Term, Tree, map_stage, own};
+use crate::{Error, Pins, Site, Unsupported};
 use std::collections::HashMap;
 use tessera_graph::{
     Act, DimExpr, Graph, Lower, Node, NodeId, Op, Output, Parts, Pin, Placement, Role, Row, Select,
@@ -533,12 +533,7 @@ fn advance_stage(
         Stage::ReduceScatter => {
             let (_, cnt) = parts.rows(cur.0[0], rank as usize);
             if cur.1[0] != Extent::Fixed(cur.0[0]) || cnt == 0 {
-                return Err(Size::Split {
-                    axis: 0,
-                    shape: n.ty.shape.clone(),
-                    parts: parts.clone(),
-                }
-                .into());
+                return Err(own::bad_split(0, n, parts));
             }
             (cur.0[0], cur.1[0]) = (cnt, Extent::Fixed(cnt));
         }
@@ -744,10 +739,10 @@ fn yoco_masks(g: &Graph, entry: usize) -> Option<(Vec<bool>, Vec<bool>)> {
     let full = if all.is_empty() {
         entry_owned(g, entry)
     } else {
-        super::needed(g, &all)
+        g.reachable(all)
     };
     let roots = early_keeps(g, &full);
-    (!roots.is_empty()).then(|| (full, super::needed(g, &roots)))
+    (!roots.is_empty()).then(|| (full, g.reachable(roots)))
 }
 
 /// Sum of omitted sliding-ring lead tokens inside `scope`.
@@ -792,7 +787,7 @@ pub fn yoco_tap_back(g: &Graph, entry: usize) -> usize {
     if taps.is_empty() {
         return 0;
     }
-    let need = super::needed(g, &taps);
+    let need = g.reachable(taps);
     yoco_ring_span(g, &need, &early).map_or(0, |(span, _)| span)
 }
 
@@ -807,68 +802,72 @@ fn is_moe_mix(tree: &Tree, mut t: T) -> bool {
     }
 }
 
-/// Roots inside a cover at `t`. `None` if one leaks.
-pub(super) fn absorbs(tree: &Tree, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
-    Some(
-        absorbs_shares(tree, t, reads, writes)?
-            .into_iter()
-            .filter_map(|(r, u, n)| (u == n).then_some(r))
-            .collect(),
-    )
-}
+impl Tree<'_> {
+    /// Roots inside a cover at `t`. `None` if one leaks.
+    pub(crate) fn absorbs(&self, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
+        Some(
+            self.absorbs_shares(t, reads, writes)?
+                .into_iter()
+                .filter_map(|(r, u, n)| (u == n).then_some(r))
+                .collect(),
+        )
+    }
 
-/// Roots inside a cover with `(used, total)` shares.
-pub(super) fn absorbs_shares(
-    tree: &Tree,
-    t: T,
-    reads: &[T],
-    writes: &[T],
-) -> Option<Vec<(T, usize, usize)>> {
-    if reads.iter().any(|r| r.0 >= t.0 || writes.contains(r))
-        || writes.iter().any(|w| *w != t && w.0 >= t.0)
-    {
-        return None;
-    }
-    let args = &tree.node(t).args;
-    if writes.is_empty() && args.iter().all(|a| tree.leaf(*a) || reads.contains(a)) {
-        return Some(Vec::new());
-    }
-    let inside = tree.inside_with(t, reads, writes);
-    let (mut absorbed, mut kept) = (Vec::new(), Vec::new());
-    for n in inside.iter().copied().rev().filter(|&n| n != t) {
-        let us = tree.users(n);
-        if writes.contains(&n) {
-            let early = |u: &T| u.0 > n.0 && u.0 < t.0 && (!inside.contains(u) || kept.contains(u));
-            let is_map = |u: T| matches!(&tree.node(u).term, Term::Stage(s) if super::map_stage(s).is_some());
-            let ch = |&u: &T| u.0 > t.0 && tree.node(u).args.contains(&t) && is_map(u);
-            if us.iter().any(early) || (tree.joins(n) && us.iter().any(ch)) {
-                return None;
-            }
-            absorbed.push((n, 1, 1));
-            continue;
-        }
-        let ok = |m: &&T| !kept.contains(m) && inside.contains(m);
-        let is_gr = matches!(tree.node(n).term, Term::Stage(Stage::GatherRows));
-        let view = is_gr
-            || matches!(
-                tree.node(n).term,
-                Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
-            );
-        let used = us.iter().filter(ok).count();
-        let total = tree.readers[n.0 as usize] as usize;
-        if used == total {
-            absorbed.extend(tree.root(n).then_some((n, 1, 1)));
-        } else if !tree.output(n) && view {
-            kept.push(n);
-            if is_gr && tree.root(n) && used > 0 {
-                absorbed.push((n, used, total));
-            }
-        } else {
+    /// Roots inside a cover with `(used, total)` shares.
+    pub(crate) fn absorbs_shares(
+        &self,
+        t: T,
+        reads: &[T],
+        writes: &[T],
+    ) -> Option<Vec<(T, usize, usize)>> {
+        if reads.iter().any(|r| r.0 >= t.0 || writes.contains(r))
+            || writes.iter().any(|w| *w != t && w.0 >= t.0)
+        {
             return None;
         }
+        let args = &self.node(t).args;
+        if writes.is_empty() && args.iter().all(|a| self.leaf(*a) || reads.contains(a)) {
+            return Some(Vec::new());
+        }
+        let inside = self.inside_with(t, reads, writes);
+        let (mut absorbed, mut kept) = (Vec::new(), Vec::new());
+        for n in inside.iter().copied().rev().filter(|&n| n != t) {
+            let us = self.users(n);
+            if writes.contains(&n) {
+                let early =
+                    |u: &T| u.0 > n.0 && u.0 < t.0 && (!inside.contains(u) || kept.contains(u));
+                let is_map =
+                    |u: T| matches!(&self.node(u).term, Term::Stage(s) if map_stage(s).is_some());
+                let ch = |&u: &T| u.0 > t.0 && self.node(u).args.contains(&t) && is_map(u);
+                if us.iter().any(early) || (self.joins(n) && us.iter().any(ch)) {
+                    return None;
+                }
+                absorbed.push((n, 1, 1));
+                continue;
+            }
+            let ok = |m: &&T| !kept.contains(m) && inside.contains(m);
+            let is_gr = matches!(self.node(n).term, Term::Stage(Stage::GatherRows));
+            let view = is_gr
+                || matches!(
+                    self.node(n).term,
+                    Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+                );
+            let used = us.iter().filter(ok).count();
+            let total = self.readers[n.0 as usize] as usize;
+            if used == total {
+                absorbed.extend(self.root(n).then_some((n, 1, 1)));
+            } else if !self.output(n) && view {
+                kept.push(n);
+                if is_gr && self.root(n) && used > 0 {
+                    absorbed.push((n, used, total));
+                }
+            } else {
+                return None;
+            }
+        }
+        absorbed.reverse();
+        Some(absorbed)
     }
-    absorbed.reverse();
-    Some(absorbed)
 }
 
 /// True when `t` expands from axis 0.

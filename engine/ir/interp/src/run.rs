@@ -508,7 +508,7 @@ fn run_on(
             )));
         }
     }
-    let needed = reachable(g, e.outputs.iter().map(|o| o.node));
+    let needed = g.reachable(e.outputs.iter().map(|o| o.node.0 as usize));
     // The kept rows reach the furthest position this launch writes.
     for (n, _) in g.nodes.iter().zip(&needed).filter(|(_, k)| **k) {
         if let Op::Append(i) = n.op
@@ -862,22 +862,6 @@ fn reads<'a>(g: &'a Graph, picked: &'a [bool], n: &'a Node) -> impl Iterator<Ite
     n.args
         .iter()
         .flat_map(move |a| std::iter::once(*a).chain(inner(a)))
-}
-
-/// Which nodes the outputs depend on.
-fn reachable(g: &Graph, outputs: impl Iterator<Item = NodeId>) -> Vec<bool> {
-    let mut needed = vec![false; g.nodes.len()];
-    for o in outputs {
-        needed[o.0 as usize] = true;
-    }
-    for i in (0..g.nodes.len()).rev() {
-        if needed[i] {
-            for a in &g.nodes[i].args {
-                needed[a.0 as usize] = true;
-            }
-        }
-    }
-    needed
 }
 
 struct Context<'a> {

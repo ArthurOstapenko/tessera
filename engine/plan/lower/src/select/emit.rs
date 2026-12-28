@@ -103,17 +103,8 @@ impl<'a> Emit<'a> {
     ) -> Val {
         let val = self.out.values[v.0 as usize];
         let write = self.value(val.len, Home::Temp, zone, form, (val.dims, val.shape));
-        self.out.ops.push(Op {
-            kernel,
-            rule,
-            site: None,
-            reads: vec![v],
-            write,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone,
-        });
+        let op = plain(kernel, rule, None, vec![v], write, zone);
+        self.out.ops.push(op);
         write
     }
 
@@ -285,19 +276,11 @@ impl<'a> Emit<'a> {
                     sh.truncate(2);
                     sh.push(25);
                     (sh, form::U8_FORM)
+                } else if tree.kept_state(t) {
+                    let sh = tree.fixed_kept(lookup).ok_or(Unsupported::KeptRows)?;
+                    (sh, tree.kept_row_form(lookup))
                 } else {
-                    match &node.term {
-                        crate::Term::Op(
-                            tessera_graph::Op::GroupIndex(_)
-                            | tessera_graph::Op::Qsa(_)
-                            | tessera_graph::Op::Compact(_)
-                            | tessera_graph::Op::CacheComp(_),
-                        ) => {
-                            let sh = tree.fixed_kept(lookup).ok_or(Unsupported::KeptRows)?;
-                            (sh, tree.kept_row_form(lookup))
-                        }
-                        _ => (node.shape.clone(), node.form),
-                    }
+                    (node.shape.clone(), node.form)
                 };
                 let width: usize = all[2..].iter().product();
                 let sparse = tree.is_sparse_kept(lookup);
@@ -395,20 +378,13 @@ impl<'a> Emit<'a> {
             form::U32_FORM,
             pack_shape(&[slot_count, 2], len),
         );
-        self.out.ops.push(Op {
-            kernel: KernelRef::new(SwaBounds {
-                rows,
-                slots: slot_count,
-            }),
-            rule: "swa_bounds",
-            site: None,
-            reads: vec![slots, positions],
-            write,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone,
+        let kernel = KernelRef::new(SwaBounds {
+            rows,
+            slots: slot_count,
         });
+        let reads = vec![slots, positions];
+        let op = plain(kernel, "swa_bounds", None, reads, write, zone);
+        self.out.ops.push(op);
         self.swa_bounds
             .insert((slots, positions, zone, slot_count), write);
         write
@@ -459,17 +435,11 @@ impl<'a> Emit<'a> {
                 row_bytes,
                 form,
             };
-            self.out.ops.push(Op {
-                kernel: KernelRef::new(load),
-                rule: tessera_steps::SWA_LOAD_RULE,
-                site: Some(graph_site(tree, self.labels, app)),
-                reads: vec![persist, bounds],
-                write: work,
-                also: Vec::new(),
-                counters: 0,
-                covers: Vec::new(),
-                zone,
-            });
+            let site = Some(graph_site(tree, self.labels, app));
+            let rule = tessera_steps::SWA_LOAD_RULE;
+            let reads = vec![persist, bounds];
+            let op = plain(KernelRef::new(load), rule, site, reads, work, zone);
+            self.out.ops.push(op);
         }
         Ok(SwaCommit {
             app,
@@ -495,17 +465,10 @@ impl<'a> Emit<'a> {
             row_bytes: c.row_bytes,
             form: c.form,
         };
-        self.out.ops.push(Op {
-            kernel: KernelRef::new(save),
-            rule: tessera_steps::SWA_SAVE_RULE,
-            site: Some(graph_site(tree, self.labels, c.app)),
-            reads: vec![c.work, c.bounds],
-            write: c.persist,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone: c.zone,
-        });
+        let site = Some(graph_site(tree, self.labels, c.app));
+        let (rule, reads) = (tessera_steps::SWA_SAVE_RULE, vec![c.work, c.bounds]);
+        let op = plain(KernelRef::new(save), rule, site, reads, c.persist, c.zone);
+        self.out.ops.push(op);
     }
 
     /// Resolves the write target for `Op::Append(index)`, staging if needed.
@@ -548,20 +511,37 @@ impl<'a> Emit<'a> {
         };
         let kernel = Scatter::at(tree, t, index).ok_or(Unsupported::KeptRows)?;
         let rows = self.widen(rows, 0, &kernel);
+        let site = Some(graph_site(tree, self.labels, t));
+        let reads = vec![rows, slots, positions];
         self.out.ops.push(Op {
-            kernel: KernelRef::new(kernel),
-            rule: "append",
-            site: Some(graph_site(tree, self.labels, t)),
-            reads: vec![rows, slots, positions],
-            write,
-            also: Vec::new(),
-            counters: 0,
             covers: vec![tree.node(t).from],
-            zone: EDGE,
+            ..plain(KernelRef::new(kernel), "append", site, reads, write, EDGE)
         });
         if let Some(c) = commit {
             self.swa_finish(tree, c);
         }
         Ok(write)
+    }
+}
+
+/// An op with no extra outputs, counters or covered nodes.
+fn plain(
+    kernel: KernelRef,
+    rule: &'static str,
+    site: Option<String>,
+    reads: Vec<Val>,
+    write: Val,
+    zone: u32,
+) -> Op {
+    Op {
+        kernel,
+        rule,
+        site,
+        reads,
+        write,
+        also: Vec::new(),
+        counters: 0,
+        covers: Vec::new(),
+        zone,
     }
 }

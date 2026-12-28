@@ -388,10 +388,7 @@ mod qsa_cert {
     /// Sparse KV and dense index kept row widths.
     pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
         let (sparse, rings) = kept_flags(g, crate::RING_SLACK);
-        let dim_max = |e: &DimExpr| {
-            let f = |n| g.dims.iter().find(|d| d.name == n).map(|d| d.size.max());
-            e.value(&g.dims, &f).unwrap_or(0) as usize
-        };
+        let dim_max = |e: &DimExpr| e.value(&g.dims, &|n| g.dim_max(n)).unwrap_or(0) as usize;
         let mut cert_bk = vec![false; g.kept.len()];
         for n in &g.nodes {
             if let Op::Qsa(q) = &n.op

@@ -222,22 +222,6 @@ fn moe_nodes(g: &Graph) -> Vec<bool> {
     mask
 }
 
-/// Which nodes the outputs depend on.
-fn needed(g: &Graph, outputs: &[usize]) -> Vec<bool> {
-    let mut needed = vec![false; g.nodes.len()];
-    for &o in outputs {
-        needed[o] = true;
-    }
-    for i in (0..g.nodes.len()).rev() {
-        if needed[i] {
-            for a in &g.nodes[i].args {
-                needed[a.0 as usize] = true;
-            }
-        }
-    }
-    needed
-}
-
 /// Whether `ids` is a causal `top_k` covering every key.
 fn all_causal(tree: &Tree, args: &[T]) -> bool {
     let [_, k, _, _, positions, ids] = *args else {
@@ -352,7 +336,7 @@ impl<'a> Tree<'a> {
         let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
         let full = match all.is_empty() {
             true => pin::entry_owned(g, entry),
-            false => needed(g, &all),
+            false => g.reachable(all),
         };
         let mut roots = outputs.clone();
         if wants == Wants::EARLY {
@@ -367,7 +351,7 @@ impl<'a> Tree<'a> {
         }
         let needed = match wants.0 == u32::MAX {
             true => full.clone(),
-            false => needed(g, &roots),
+            false => g.reachable(roots),
         };
         let base_pins = pins;
         let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
@@ -870,6 +854,13 @@ impl<'a> Tree<'a> {
         }
         t
     }
+    /// Whether `t` writes fixed kept state, not appended rows.
+    pub(crate) fn kept_state(&self, t: T) -> bool {
+        matches!(
+            &self.node(t).term,
+            Term::Op(Op::GroupIndex(_) | Op::Qsa(_) | Op::Compact(_) | Op::CacheComp(_))
+        )
+    }
     /// Whether a region rule claims `t` as an output.
     pub(crate) fn end(&self, t: T) -> bool {
         self.ends[t.0 as usize]
@@ -928,21 +919,6 @@ impl<'a> Tree<'a> {
     /// This rank's `(first, count)` of `whole` along a split axis.
     pub(crate) fn split_part(&self, whole: usize, groups: u32) -> Option<(usize, usize)> {
         self.parts.split_part(whole, groups, self.rank as usize)
-    }
-
-    /// Roots inside a cover at `t`. `None` if one leaks.
-    pub(crate) fn absorbs(&self, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
-        pin::absorbs(self, t, reads, writes)
-    }
-
-    /// Roots inside a cover with `(used, total)` shares.
-    pub(crate) fn absorbs_shares(
-        &self,
-        t: T,
-        reads: &[T],
-        writes: &[T],
-    ) -> Option<Vec<(T, usize, usize)>> {
-        pin::absorbs_shares(self, t, reads, writes)
     }
 
     /// Tree nodes a cover computes, with extra writes.

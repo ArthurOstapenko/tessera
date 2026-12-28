@@ -58,6 +58,17 @@ pub fn sliding_ring_slack(g: &Graph) -> usize {
     slack.min().unwrap_or(usize::MAX)
 }
 
+/// Error when `parts` does not split axis `axis` of `n`.
+pub(crate) fn bad_split(axis: usize, n: &tessera_graph::Node, parts: &Parts) -> Error {
+    let shape = n.ty.shape.clone();
+    Size::Split {
+        axis,
+        shape,
+        parts: parts.clone(),
+    }
+    .into()
+}
+
 /// Restricts split or group axes of `extents` to this rank.
 pub(crate) fn split_extents(
     n: &tessera_graph::Node,
@@ -94,13 +105,7 @@ pub(crate) fn split_extents(
             outer_axis: None,
         }
     }
-    let bad = |ax| {
-        Error::from(Size::Split {
-            axis: ax,
-            shape: n.ty.shape.clone(),
-            parts: parts.clone(),
-        })
-    };
+    let bad = |ax| bad_split(ax, n, parts);
     let r = rank as usize;
     let fits = |&(f, c): &(usize, usize)| u32::try_from(f).is_ok() && u32::try_from(c).is_ok();
     let outer = |e: &mut [Extent], tp, x| {
@@ -165,12 +170,7 @@ pub(crate) fn own_extents(
     let fixed = extents[a] == Extent::Fixed(whole);
     let (_, count) = parts.rows(whole, rank as usize);
     if !fixed || count == 0 {
-        return Err(Size::Split {
-            axis: a,
-            shape: n.ty.shape.clone(),
-            parts: parts.clone(),
-        }
-        .into());
+        return Err(bad_split(a, n, parts));
     }
     extents[a] = Extent::Fixed(count);
     Ok(())
@@ -346,11 +346,7 @@ pub(crate) fn kept_flags(g: &Graph, slack: usize) -> (Vec<bool>, Vec<Option<(usi
         .zip(sparse_bad)
         .map(|(f, b)| f && !b)
         .collect();
-    let rows_max = g
-        .dims
-        .iter()
-        .find(|d| d.name == DimName::Rows)
-        .map_or(slack, |d| d.size.max() as usize);
+    let rows_max = g.dim_max(DimName::Rows).map_or(slack, |m| m as usize);
     let persist_slack = rows_max.min(slack);
     let kept_rings = (0..n_kept)
         .map(|index| {
@@ -361,7 +357,7 @@ pub(crate) fn kept_flags(g: &Graph, slack: usize) -> (Vec<bool>, Vec<Option<(usi
             let DimExpr::Dim(axis) = g.kept[index].shape.0.get(1)? else {
                 return None;
             };
-            let context = g.dims.iter().find(|d| d.name == *axis)?.size.max() as usize;
+            let context = g.dim_max(*axis)? as usize;
             let raw = back + 1 + persist_slack;
             let ring = if rows_max < 64 {
                 raw
@@ -428,7 +424,7 @@ impl<'a> Tree<'a> {
                     let DimExpr::Dim(axis) = self.g.kept[index].shape.0.get(1)? else {
                         return None;
                     };
-                    let ctx = self.g.dims.iter().find(|d| d.name == *axis)?.size.max() as usize;
+                    let ctx = self.g.dim_max(*axis)? as usize;
                     let raw = (window + append_rows).min(ctx);
                     let r = if append_rows < 64 {
                         raw
@@ -578,8 +574,7 @@ impl<'a> Tree<'a> {
             return None;
         };
         // A slot holds the axis's bound, whatever this launch sees.
-        let most = self.g.dims.iter().find(|d| d.name == *axis);
-        Some((t, most.map_or(0, |d| d.size.max() as usize)))
+        Some((t, self.g.dim_max(*axis).map_or(0, |m| m as usize)))
     }
 
     fn ring_layout(&self, index: u32, persist: bool) -> Option<(T, &'static dyn Layout, usize)> {
@@ -662,15 +657,7 @@ impl<'a> Tree<'a> {
     /// Fixed shape of kept state `index`, split for this rank.
     pub fn fixed_kept(&self, index: u32) -> Option<Vec<usize>> {
         let k = self.g.kept.get(index as usize)?;
-        let size = |name| {
-            self.size(name).or_else(|| {
-                self.g
-                    .dims
-                    .iter()
-                    .find(|d| d.name == name)
-                    .map(|d| d.size.max())
-            })
-        };
+        let size = |name| self.size(name).or_else(|| self.g.dim_max(name));
         let mut shape: Vec<usize> = k
             .shape
             .0
@@ -749,7 +736,7 @@ pub(crate) fn mla_int4_plan(
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, v)| *v)
-                .or_else(|| g.dims.iter().find(|d| d.name == name).map(|d| d.size.max()))
+                .or_else(|| g.dim_max(name))
         };
         expr.value(&g.dims, &size).map(|v| v as usize)
     };

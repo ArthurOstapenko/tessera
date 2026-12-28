@@ -99,6 +99,15 @@ pub(crate) fn writes(drafts: &[Draft]) -> Vec<T> {
 /// Leaves and outputs lie where the runner feeds and reads.
 pub(crate) const EDGE: u32 = 0;
 
+/// The zones a plan may place nodes in.
+pub(crate) fn zones(device: &Device) -> std::ops::Range<u32> {
+    // Ranked plans stay on zone 0.
+    if !device.ranks.is_empty() {
+        return 0..1;
+    }
+    0..device.zones()
+}
+
 pub(crate) struct Cover<'a> {
     pub(crate) tree: &'a Tree<'a>,
     pub(crate) device: &'a Device,
@@ -149,6 +158,11 @@ impl<'a> Cover<'a> {
         self.best[self.best_idx(t, zone)].as_ref()?.as_ref()
     }
 
+    pub(crate) fn best_mut(&mut self, t: T, zone: u32) -> Option<&mut Choice> {
+        let idx = self.best_idx(t, zone);
+        self.best[idx].as_mut()?.as_mut()
+    }
+
     /// The rule and kernel favored at `t`, and names barred.
     fn scope(&self, t: T) -> (Option<&'a str>, Option<&'a str>, Vec<&'a str>) {
         let (mut favor, mut pick, mut barred) = (None, None, Vec::new());
@@ -187,11 +201,7 @@ impl<'a> Cover<'a> {
     }
 
     pub(crate) fn zones(&self) -> std::ops::Range<u32> {
-        // Ranked plans stay on zone 0.
-        if !self.device.ranks.is_empty() {
-            return 0..1;
-        }
-        0..self.device.zones()
+        zones(self.device)
     }
 
     /// Seconds to have `t` in `zone`, within one tree.
@@ -766,19 +776,7 @@ impl<'a> Cover<'a> {
                 let (t, cold) = match r {
                     Read::Node(t) => (*t, true),
                     Read::Kept(index) => match self.tree.kept_rows(*index) {
-                        Some((t, _))
-                            if !matches!(
-                                self.tree.node(t).term,
-                                Term::Op(
-                                    tessera_graph::Op::GroupIndex(_)
-                                        | tessera_graph::Op::Qsa(_)
-                                        | tessera_graph::Op::Compact(_)
-                                        | tessera_graph::Op::CacheComp(_)
-                                )
-                            ) =>
-                        {
-                            (t, false)
-                        }
+                        Some((t, _)) if !self.tree.kept_state(t) => (t, false),
                         _ => continue,
                     },
                     Read::Draft(_) => continue,
