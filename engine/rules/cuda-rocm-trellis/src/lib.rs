@@ -310,12 +310,24 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         Some(v) => return Some(Err(format!("tile_rows={v} (requires 8, 16, or 32)"))),
         None => dtr_tile_for(tree, rule, m, (n / BLOCK) * ks),
     };
+    let target = plan_target(tree, m);
+    let m1f_db_off = tree
+        .knobs
+        .lookup_at(rule, "m1f_db", &target)
+        .is_some_and(|v| v == 0);
     let k4p5_tma = if d.k2 == 9 && !is_mul1_f16(d.book) && !is_q7x(d.book) {
         tune.k4p5_tma() as u8
     } else {
         0
     };
-    let min_blocks = if k4p5_tma > 0 {
+    let dec_tma = tile < 32
+        && tune.dec_tma() != 0
+        && ((d.k2 == 8 && !is_mul1_f16(d.book) && !is_q7x(d.book))
+            || (is_mul1_f16(d.book) && matches!(d.k2, 8 | 10 | 12) && !m1f_db_off));
+    let m1f_db = is_mul1_f16(d.book)
+        && tile < 32
+        && ((d.k2 == 12 && tune.m1f_db() != 0) || (dec_tma && matches!(d.k2, 8 | 10 | 12)));
+    let min_blocks = if k4p5_tma > 0 || dec_tma {
         match tile {
             8 => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
             16 => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
@@ -332,8 +344,9 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         ks,
         tile,
         min_blocks,
-        m1f_db: is_mul1_f16(d.book) && d.k2 == 12 && tile < 32 && tune.m1f_db() != 0,
+        m1f_db,
         k4p5_tma,
+        dec_tma,
         bits: d.k2,
         book: d.book,
         turned,

@@ -54,7 +54,10 @@ constexpr u32 PTR_RED_THREADS = 32u;
 #ifndef DTR_K4P5_TMA
 #define DTR_K4P5_TMA 0
 #endif
-#if DTR_K4P5_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#ifndef DTR_DEC_TMA
+#define DTR_DEC_TMA 0
+#endif
+#if (DTR_K4P5_TMA || DTR_DEC_TMA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 #define DTR_USE_TMA 1
 #else
 #define DTR_USE_TMA 0
@@ -133,7 +136,7 @@ extern "C" __global__ __launch_bounds__(PTR_RED_THREADS, PTR_RED_MIN_BLOCKS) voi
 using dtr_smem = trellis::stage_smem<float[32][128], trellis::runtime_words>;
 using dtr_wide_smem = trellis::stage_smem<float[32][128], 3072u>;
 using ptr_smem = trellis::stage_smem<float[128], trellis::runtime_words>;
-#if DTR_K4P5_TMA
+#if DTR_K4P5_TMA || DTR_DEC_TMA
 #define DTR_DB_ALIGN 128
 #else
 #define DTR_DB_ALIGN 16
@@ -143,7 +146,7 @@ union alignas(DTR_DB_ALIGN) stage_db_smem {
     struct {
         u32 btab[2048];
         u32 wtiles[2][W];
-#if DTR_K4P5_TMA
+#if DTR_K4P5_TMA || DTR_DEC_TMA
         u64 mbar[2];
 #endif
     } k;

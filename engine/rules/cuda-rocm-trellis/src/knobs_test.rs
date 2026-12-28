@@ -346,9 +346,11 @@ fn k6_decode_schedule() {
         });
         for (plat, splits) in [(&gpu, ks), (&gb10(), ks / 4)] {
             let mut dev = pinned(plat, Compute::Bf16, form);
-            assert_entries(form, &low(&graph, 1, &dev), &["dtr_m1f1"]);
-            dev.knobs.parse("trellis_turned:m1f_db=1").unwrap();
-            dev.knobs.parse("trellis_turned:min_blocks=4").unwrap();
+            let want = ["dtr_m1f1", entry][usize::from(plat.arch == "sm_121")];
+            assert_entries(form, &low(&graph, 1, &dev), &[want]);
+            for kv in ["dec_tma=0", "m1f_db=1", "min_blocks=4"] {
+                dev.knobs.parse(&format!("trellis_turned:{kv}")).unwrap();
+            }
             for m in 1..=4 {
                 let plan = low(&graph, m, &dev);
                 assert!(has_def(&plan, entry, "#define MMA_M1F_DB 1\n"));
@@ -522,13 +524,19 @@ fn k4p5_tma_knobs() {
         "t|k4p5_tma=2,T16|dtr_k4p5_gen2|BASE;TN1;S1;TMA;DTR_T2_BLK 3||26756",
         "t|k4p5_tma=2,tile_rows=32|dtr_k4p5_gen4|MMA_K2_BITS 9|TMA|17408",
         "p|k4p5_tma=2,t8_min_blocks=3|dtr_k4p5_gen1|BASE;TN0;TMA;DTR_T1_BLK 3||26752",
-        "k|k4p5_tma=2|dtr_k2_gen1||TMA|24576",
+        "k|dec_tma=0,k4p5_tma=2|dtr_k2_gen1||TMA;DEC|24576",
+        "k||dtr_k2_gen1|DEC|TMA|24704",
+        "5|tile_rows=16|dtr_m1f2_db|MMA_M1F_DB 1;DEC|TMA|28800",
+        "6||dtr_m1f1_db|MMA_M1F_DB 1;DEC|TMA|32896",
+        "6|m1f_db=0|dtr_m1f1||DEC|20480",
     ];
     for row in cases {
         let p: Vec<_> = row.split('|').collect();
         let (g, rows, form, rule) = match p[0] {
             "p" => (&pg, 8, k4p5, "trellis_mma"),
             "k" => (&tg, 16, k4, "trellis_turned"),
+            "5" => (&tg, 16, "trellis_k5_mul1_f16", "trellis_turned"),
+            "6" => (&tg, 16, "trellis_k6_mul1_f16", "trellis_turned"),
             _ => (&tg, 16, k4p5, "trellis_turned"),
         };
         let mut dev = pinned(&plat, Compute::Bf16, form);
@@ -545,7 +553,8 @@ fn k4p5_tma_knobs() {
                 .replace("TN0", "MMA_K2_TURNED 0")
                 .replace("S0", "MMA_K2_SPLIT 0")
                 .replace("S1", "MMA_K2_SPLIT 1")
-                .replace("TMA", "DTR_K4P5_TMA 1");
+                .replace("TMA", "DTR_K4P5_TMA 1")
+                .replace("DEC", "DTR_DEC_TMA 1");
             let nl = if want { "\n" } else { "" };
             for d in ex.split(';').filter(|s| !s.is_empty()) {
                 let pat = format!("#define {d}{nl}");

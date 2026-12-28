@@ -75,6 +75,7 @@ dtr_knobs! {
     t16_min_blocks, knob 1..=16, unset;
     m1f_db = 0, knob 0..=1;
     k4p5_tma = 0, knob 0..=2;
+    dec_tma = 0, knob 0..=1;
     prep_min_blocks, knob 1..=16, unset;
     prep_rms = 0, knob 0..=1;
     prep_rms_min_blocks, knob 1..=6, unset;
@@ -108,6 +109,7 @@ dtr_knobs! {
     prep_stream_mb = 20, chip "sm_121";
     tile8_min_groups = 64, chip "sm_121";
     out_stream_mb = 20, chip "sm_121";
+    dec_tma = 1, chip "sm_121";
 }
 
 tessera_lower::knob_table! {

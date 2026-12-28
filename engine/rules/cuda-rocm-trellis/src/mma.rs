@@ -234,6 +234,9 @@ fn dtr_source(t: &TrellisMma) -> Source {
             (t_def, usize::from(t.turned)),
             (s_def, usize::from(t.ks > 1)),
         ]);
+        if is_mul1_f16(t.book) && t.m1f_db && t.dec_tma && t.tile < 32 {
+            defs.push(("DTR_DEC_TMA", 1));
+        }
     } else if let Some(only) = p.only {
         defs.push((only, 1));
     } else if is_k2_form(t.bits, t.book) || spec_k2 {
@@ -250,6 +253,8 @@ fn dtr_source(t: &TrellisMma) -> Source {
             ]);
             if is_k4p5_spec(t) && t.k4p5_tma >= 2 && t.tile < 32 {
                 defs.push(("DTR_K4P5_TMA", 1));
+            } else if t.dec_tma && t.bits == 8 && t.tile < 32 {
+                defs.push(("DTR_DEC_TMA", 1));
             }
         }
     }
@@ -357,7 +362,12 @@ dtr_mma_kernel! {
         cuda_smem: |t: &TrellisMma| {
             if t.m1f_db {
                 // The split counter reuses btab[0].
-                return (2048 + 2 * 256 * t.bits as usize) * 4;
+                let db = (2048 + 2 * 256 * t.bits as usize) * 4;
+                return if t.dec_tma && t.tile < 32 {
+                    (db + 16).next_multiple_of(128)
+                } else {
+                    db
+                };
             }
             let base = if is_mul1_f16(t.book) {
                 DTR_WIDE_SMEM
@@ -365,7 +375,8 @@ dtr_mma_kernel! {
                 (2048 + 2 * 128 * t.bits as usize) * 4
             } else if dtr_pick(t).only.is_none() && is_dtr_spec_for(t) && t.tile < 32 {
                 let db = (2048 + 2 * 256 * t.bits as usize) * 4;
-                if is_k4p5_spec(t) && t.k4p5_tma >= 2 {
+                let tma = (is_k4p5_spec(t) && t.k4p5_tma >= 2) || (t.dec_tma && t.bits == 8);
+                if tma {
                     // Two u64 mbarriers plus 128-byte union alignment for TMA buffers.
                     (db + 16).next_multiple_of(128)
                 } else {
@@ -388,6 +399,7 @@ dtr_mma_kernel! {
             x_bf16: bool,
             m1f_db: bool,
             k4p5_tma: u8,
+            dec_tma: bool,
             epi: u32,
             o_bf16: bool,
             pre_rotated: bool,
