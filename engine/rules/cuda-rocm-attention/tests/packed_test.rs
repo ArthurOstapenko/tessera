@@ -169,6 +169,7 @@ fn packed_gpu_parity() {
     for &(seqs, q_len, h, d, causal) in &[
         (1usize, 128usize, 4usize, 128usize, false),
         (2, 128, 4, 128, false),
+        (2, 128, 4, 80, false),
         (2, 150, 8, 128, false),
         (2, 128, 4, 128, true),
     ] {
@@ -215,6 +216,7 @@ fn packed_gpu_parity() {
         ([32, 8, 128], &[37, 91], true),
         ([16, 16, 64], &[256, 73], false),
         ([16, 16, 72], &[196, 68], false),
+        ([16, 8, 80], &[64, 19, 130, 5], true),
         ([4, 2, 16], &[13, 21], true),
     ];
     for &([h, hk, d], lens, causal) in cases {

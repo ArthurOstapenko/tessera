@@ -377,18 +377,18 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 
     float o_acc[DT][4] = {};
     float m_max0 = FA2_NEG_INF, m_max1 = FA2_NEG_INF, l_sum0 = 0.0f, l_sum1 = 0.0f;
-    if (kv_start < kv_end) {
+    if (kv_start < (DBUF ? kv_end : s_meta[3])) {
         if constexpr (DBUF) {
             fa2_stage_kv<HPAD, NT>(s_k[0], s_v[0], k, v, kv_start, kv_end, k_stride, k_off,
                                    v_stride, v_off, s_meta[2], hd, tid);
         } else {
-            fa2_stage_tile<HPAD, NT>(s_k[0], k, kv_start, kv_end, k_stride, k_off, s_meta[2], hd, tid);
+            fa2_stage_tile<HPAD, NT>(s_k[0], k, kv_start, s_meta[3], k_stride, k_off, s_meta[2], hd, tid);
         }
         fa2_cp_commit();
     }
 
     u32 buf = 0u;
-    for (u32 k0 = kv_start; k0 < kv_end; k0 += 64u) {
+    for (u32 k0 = kv_start; k0 < (DBUF ? kv_end : s_meta[3]); k0 += 64u) {
         u32 next_k0 = k0 + 64u, hkv = s_meta[2], bi = DBUF ? buf : 0u;
         fa2_cp_wait0();
         prim::block_sync();
@@ -399,7 +399,7 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
                 fa2_cp_commit();
             }
         } else {
-            fa2_stage_tile<HPAD, NT>(s_v[0], v, k0, kv_end, v_stride, v_off, hkv, hd, tid);
+            fa2_stage_tile<HPAD, NT>(s_v[0], v, k0, s_meta[3], v_stride, v_off, hkv, hd, tid);
             fa2_cp_commit();
         }
 
@@ -443,8 +443,8 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
         if constexpr (!DBUF) {
             fa2_cp_wait0();
             prim::block_sync();
-            if (next_k0 < kv_end) {
-                fa2_stage_tile<HPAD, NT>(s_k[0], k, next_k0, kv_end, k_stride, k_off, hkv, hd, tid);
+            if (next_k0 < s_meta[3]) {
+                fa2_stage_tile<HPAD, NT>(s_k[0], k, next_k0, s_meta[3], k_stride, k_off, hkv, hd, tid);
                 fa2_cp_commit();
             }
         }
