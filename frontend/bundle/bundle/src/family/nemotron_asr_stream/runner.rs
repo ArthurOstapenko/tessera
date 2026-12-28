@@ -3,6 +3,7 @@
 use super::metrics::Clock;
 use super::words::{AsrDelta, OfflineOutput, TimedWord, words_from_tokens};
 use super::worker::{ChunkReply, ChunkReq, Job, OfflineReq, WorkerState, serve};
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -222,12 +223,12 @@ impl NemotronAsrStreamRunner {
         if total_mel > max_mels {
             // Fall back to streaming chunked pass for long utterances.
             let mut session = self.open_stream(cfg)?;
-            let mut text = String::new();
-            for d in session.push_pcm_16k(pcm_16k)? {
-                text.push_str(&d.text);
+            // Decode the text once at the flush, not per chunk.
+            session.buffer_pcm(pcm_16k);
+            while let Some((chunk, t_mel)) = session.pop_mel_chunk(false) {
+                session.run_mel_chunk(&chunk, t_mel)?;
             }
-            let tail = session.flush()?;
-            text.push_str(&tail.text);
+            let text = session.flush()?.text;
             let words = session.words(audio_dur);
             return Ok(OfflineOutput {
                 mel,
@@ -311,7 +312,7 @@ pub struct NemotronAsrSession {
     prompt_id: usize,
     lookahead: usize,
     stream_mel: StreamMel,
-    mel_queue: Vec<f32>,
+    mel_queue: VecDeque<f32>,
     is_first: bool,
     mel_cache: Vec<f32>,
     sub_c1: Vec<f32>,
@@ -349,7 +350,7 @@ impl NemotronAsrSession {
             prompt_id,
             lookahead,
             stream_mel: StreamMel::new(),
-            mel_queue: Vec::new(),
+            mel_queue: VecDeque::new(),
             is_first: true,
             mel_cache: Vec::new(),
             sub_c1: Vec::new(),
@@ -616,7 +617,7 @@ impl NemotronAsrSession {
         if !pad_tail {
             return None;
         }
-        let mut chunk = std::mem::take(&mut self.mel_queue);
+        let mut chunk = Vec::from(std::mem::take(&mut self.mel_queue));
         chunk.resize(need * n_mels, SILENCE_LOG_MEL);
         Some((chunk, need))
     }
@@ -624,7 +625,7 @@ impl NemotronAsrSession {
     /// Turns PCM into queued mel frames without running any chunk.
     pub(super) fn buffer_pcm(&mut self, pcm_16k: &[f32]) {
         let new_mels = self.stream_mel.push(&self.mel_ext, pcm_16k);
-        self.mel_queue.extend_from_slice(&new_mels);
+        self.mel_queue.extend(new_mels);
     }
 
     /// Feeds 16 kHz mono PCM and returns incremental deltas.
@@ -649,7 +650,7 @@ impl NemotronAsrSession {
     /// Flushes remaining buffered audio and returns only the unflushed tail.
     pub fn flush(&mut self) -> Result<AsrDelta, AsrStreamError> {
         let tail_mels = self.stream_mel.flush(&self.mel_ext);
-        self.mel_queue.extend_from_slice(&tail_mels);
+        self.mel_queue.extend(tail_mels);
         let mut token_ids = Vec::new();
         let mut token_frames = Vec::new();
         while let Some((chunk, t_mel)) = self.pop_mel_chunk(true) {
