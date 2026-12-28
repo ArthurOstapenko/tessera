@@ -1,0 +1,30 @@
+[package]
+name = "tessera-intel-relu2"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Intel Xe2 rules for picked MXFP4 experts"
+
+[features]
+testutil = [
+    "dep:tessera-mem",
+    "dep:tessera-run-device",
+    "dep:tessera-testkit",
+    "dep:tessera-trace",
+]
+
+[dependencies]
+tessera-device = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-linear = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-mem = { workspace = true, optional = true }
+tessera-run-device = { workspace = true, optional = true }
+tessera-testkit = { workspace = true, optional = true }
+tessera-trace = { workspace = true, optional = true }
+
+[dev-dependencies]
+tessera-gpukit = { workspace = true }
+tessera-intel-relu2 = { path = ".", features = ["testutil"] }
+tessera-rules = { workspace = true }

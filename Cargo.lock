@@ -3781,6 +3781,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-intel-relu2"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-intel-relu2",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rules",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-intel-trellis"
 version = "0.1.0"
 dependencies = [
@@ -4589,6 +4606,7 @@ dependencies = [
  "tessera-hca",
  "tessera-intel-attention",
  "tessera-intel-linear",
+ "tessera-intel-relu2",
  "tessera-intel-trellis",
  "tessera-interp",
  "tessera-kernels",

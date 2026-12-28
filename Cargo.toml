@@ -131,6 +131,7 @@ tessera-device-linear = { path = "engine/rules/device-linear" }
 tessera-fused = { path = "engine/rules/fused" }
 tessera-intel-attention = { path = "engine/rules/intel-attention" }
 tessera-intel-linear = { path = "engine/rules/intel-linear" }
+tessera-intel-relu2 = { path = "engine/rules/intel-relu2" }
 tessera-intel-trellis = { path = "engine/rules/intel-trellis" }
 tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
