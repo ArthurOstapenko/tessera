@@ -1,9 +1,9 @@
 use crate::family::decoder::family;
 use serde_json::json;
 use tessera_bundle_core::testing::{St, offered, written};
-use tessera_bundle_core::{Overrides, load_named, pull};
+use tessera_bundle_core::{Overrides, arch::parse_keys, load_named, pull};
 use tessera_checkpoint::Shards;
-use tessera_engine::{PathSeg, Steps, Weight};
+use tessera_engine::{PathSeg, Steps, Weight, decoder::Config};
 
 #[test]
 fn untied_head_loads() {
@@ -27,6 +27,16 @@ fn untied_head_loads() {
     };
     // lm_head's values, not the embedding's.
     assert!(t.floats().unwrap().iter().all(|v| *v == at as f32));
+}
+
+/// Older Llama configs omit `rope_theta` and `num_key_value_heads`.
+#[test]
+fn old_llama_defaults() {
+    let config = r#"{"model_type": "llama", "vocab_size": 32, "hidden_size": 16,
+        "num_hidden_layers": 1, "num_attention_heads": 4, "intermediate_size": 32,
+        "rms_norm_eps": 1e-6}"#;
+    let c = parse_keys(config, |k| Config::read(k, 1, 8)).unwrap();
+    assert_eq!((c.rope_theta, c.kv_heads), (1e4, 4));
 }
 
 #[test]
