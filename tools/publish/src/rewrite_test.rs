@@ -33,6 +33,13 @@ fn aliases_drop() {
 }
 
 #[test]
+fn recursion_limit_drops() {
+    let src = "#![recursion_limit = \"256\"]\nfn f() {}";
+    assert_eq!(moved(src, "moe", "").text, "\nfn f() {}");
+    assert_eq!(moved(src, "", "").text, src);
+}
+
+#[test]
 fn manifest_dirs_and_exports() {
     let src = "static T: Dir = include_dir!(\"$CARGO_MANIFEST_DIR/platforms\");\n#[macro_export]\nmacro_rules! rule { () => {} }";
     let got = moved(src, "platform", "src/gpu/platform");

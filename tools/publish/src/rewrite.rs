@@ -165,7 +165,7 @@ fn cfg_test(src: &str, t: &Cursor, i: usize, m: &Moves) -> Option<(usize, Option
     None
 }
 
-/// The last token of an alias of a merged crate.
+/// The last token of text that only a crate needs.
 fn alias(t: &Cursor, i: usize, m: &Moves) -> Option<usize> {
     let named = |j: usize| t.ident(j).is_some_and(|n| m.names.contains_key(n));
     if t.is(i, "extern") && t.is(i + 1, "crate") && t.is(i + 2, "self") {
@@ -180,6 +180,10 @@ fn alias(t: &Cursor, i: usize, m: &Moves) -> Option<usize> {
     }
     if t.is(i, "self") && t.is(i + 1, "as") && named(i + 2) {
         return Some(if t.punct(i + 3, ',') { i + 3 } else { i + 2 });
+    }
+    // The merged root sets its own `#![recursion_limit = ".."]`.
+    if t.punct(i, '#') && t.punct(i + 1, '!') && t.is(i + 3, "recursion_limit") {
+        return (!m.module.is_empty()).then_some(i + 6);
     }
     None
 }

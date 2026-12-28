@@ -915,7 +915,12 @@ pub(crate) fn mod_items(mods: &[Mod], under: &str) -> Result<Vec<TokenStream>> {
     Ok(items)
 }
 
-fn write_root(out: &Out, mods: &[Mod], at: &Path, keep: &mut BTreeSet<PathBuf>) -> Result<()> {
+pub(crate) fn write_root(
+    out: &Out,
+    mods: &[Mod],
+    at: &Path,
+    keep: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
     let doc = &out.description;
     let items = mod_items(mods, "")?;
     let crate_name = format_ident!("{}", out.name.replace('-', "_"));
@@ -923,8 +928,10 @@ fn write_root(out: &Out, mods: &[Mod], at: &Path, keep: &mut BTreeSet<PathBuf>) 
         let g = format_ident!("{g}");
         quote! { #[doc(inline)] pub use #g::*; }
     });
+    // Long knob tables need more than the default of 128.
     let root = quote! {
         #![doc = #doc]
+        #![recursion_limit = "256"]
         #![allow(clippy::module_inception)]
         extern crate self as #crate_name;
         #glob

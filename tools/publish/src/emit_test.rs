@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::emit::sync_copy;
 use crate::emit::{
     append_exports, clean, emit_members, is_package, prune, relative, resolve_mods, slash,
-    sync_file,
+    sync_file, write_root,
 };
 use crate::lint;
 use crate::meta::{Meta, Package, Target, load};
@@ -164,6 +164,10 @@ fn main() {
     };
 
     let res = emit_members(&meta, &out, &out_dir, None).unwrap();
+    let root = out_dir.join("src/lib.rs");
+    write_root(&out, &[], &root, &mut BTreeSet::new()).unwrap();
+    let root = fs::read_to_string(root).unwrap();
+    assert!(root.contains("#![recursion_limit = \"256\"]"));
     let lib_entry = res[0].entry.as_ref().unwrap();
     let bin_entry = res[1].entry.as_ref().unwrap();
     assert_eq!(lib_entry.path, Path::new("merged/demo/src/lib.rs"));

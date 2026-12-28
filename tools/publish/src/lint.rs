@@ -136,6 +136,7 @@ pub(crate) fn write(
         let items = mod_items(&kept, LIBS)?;
         // Overrides `-D warnings`. tools/scripts/merged-lint.sh decides.
         let root = quote! {
+            #![recursion_limit = "256"]
             #![warn(warnings)]
             mod #libs {
                 #(#items)*
