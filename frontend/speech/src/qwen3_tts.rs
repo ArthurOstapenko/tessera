@@ -923,8 +923,10 @@ pub(crate) fn open(
             &settings,
         )
         .map_err(|e| e.to_string())?;
-        let speaker = Qwen3TtsSpeaker::open(&model_dir, manifest.as_deref(), &settings).ok();
         let meta = runner.meta();
+        let speaker =
+            Qwen3TtsSpeaker::open(&model_dir, manifest.as_deref(), meta.speaker_dim, &settings)
+                .map_err(|e| e.to_string())?;
         let codec_cb = codec.num_codebooks();
         if meta.num_code_groups != codec_cb {
             return Err(format!(

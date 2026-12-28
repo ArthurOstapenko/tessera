@@ -34,6 +34,7 @@ pub struct Qwen3TtsMeta {
     pub codec_eos: u32,
     pub hidden: usize,
     pub sample_rate: u32,
+    pub speaker_dim: u64,
 }
 
 #[derive(Clone)]
@@ -348,6 +349,7 @@ impl Qwen3TtsRunner {
             codec_eos: sp.codec_eos,
             hidden,
             sample_rate: cfg.speaker_sample_rate,
+            speaker_dim: cfg.speaker_enc_dim,
         };
         let slots = vec![SlotState::empty(hidden, vocab); max_slots];
         Ok(Self {
