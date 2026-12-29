@@ -1,6 +1,5 @@
 use super::store::{MemoryStore, ResponseStore, StoredResponse};
 use serde_json::json;
-
 #[test]
 fn memory_store_bounds() {
     let rec = |id: &str, v: u64| StoredResponse {
@@ -29,9 +28,8 @@ fn memory_store_bounds() {
     for (id, v) in [("e", 8), ("b", 9)] {
         store.save(rec(id, v)).unwrap();
     }
-    assert!(
-        val(&store, "d").is_none() && val(&store, "e") == Some(8) && val(&store, "b") == Some(9)
-    );
+    assert!(val(&store, "d").is_none() && val(&store, "e") == Some(8));
+    assert_eq!(val(&store, "b"), Some(9));
     assert!(store.delete("e").unwrap() && store.delete("b").unwrap());
     assert!(store.state.read().unwrap().order.is_empty());
 }

@@ -17,26 +17,15 @@ fn questions_check() {
     let ids: Vec<&str> = got.iter().map(|q| q.id.as_str()).collect();
     assert_eq!(ids, ["b", "a", "s"]);
     assert_eq!(got[0].choices[0], ("yes".into(), Some("now".into())));
-    assert_eq!(
-        (got[1].kind, got[1].labels.clone()),
-        (Kind::Choice, vec!["A".into(), "B".into()])
-    );
-    assert_eq!(
-        (got[2].labels[2].as_str(), got[2].instructions.as_str()),
-        ("3", "{\"k\":1}")
-    );
+    assert!(got[1].kind == Kind::Choice && got[1].labels == ["A", "B"]);
+    assert!(got[2].labels[2] == "3" && got[2].instructions == "{\"k\":1}");
+    let one = |kind: &str, criteria| json!({"q": {"type": kind, "criteria": criteria}});
     let refused = [
         (json!({}), "questions: needs"),
         (json!({"a:b": {"type": "noul"}}), "must be non-empty"),
         (json!({"q": {"type": "maybe"}}), "unknown type \"maybe\""),
-        (
-            json!({"q": {"type": "choice", "criteria": ["x"]}}),
-            "choice criteria",
-        ),
-        (
-            json!({"q": {"type": "score", "criteria": ["one"]}}),
-            "at least two",
-        ),
+        (one("choice", json!(["x"])), "choice criteria"),
+        (one("score", json!(["one"])), "at least two"),
     ];
     for (value, want) in refused {
         let message = asked(value).unwrap_err();
@@ -57,10 +46,7 @@ fn layout_and_slots() {
     assert_eq!(answers(&qs, &[1, 1]), "go: no\npick: B");
     // One id per character: `no` is not one token.
     let message = template(&MockTokens, &qs).unwrap_err().message;
-    assert_eq!(
-        message,
-        "question \"go\": label \"no\" is not a single token"
-    );
+    assert!(message == "question \"go\": label \"no\" is not a single token");
     let (ids, places) = template(&MockTokens, &qs[1..]).unwrap();
     assert_eq!(places[0].at, ids.len() - 1);
     assert_eq!(places[0].ids, [u32::from('A'), u32::from('B')]);
@@ -101,10 +87,8 @@ impl tessera_tasks::api::Decide for Fixed {
             FieldKind::Choice => (vec!["a".into(), "b".into()], vec![0.0, 0.0]),
             FieldKind::Score => (vec!["0".into(), "1".into()], vec![0.0, 3f32.ln()]),
         };
-        let fields = record.fields.iter().map(given);
-        let fields = fields
-            .map(|(names, logits)| Scored { names, logits })
-            .collect();
+        let scored = |(names, logits)| Scored { names, logits };
+        let fields = record.fields.iter().map(given).map(scored).collect();
         Ok(Decided { fields, tokens: 7 })
     }
 }

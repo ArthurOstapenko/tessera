@@ -21,6 +21,10 @@ const GLM53_TEMPLATE: &str = concat!(
     "{%- endif -%}{%- endfor -%}",
     "{%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}"
 );
+/// Model `m` on `MockChat`, replaying `steps`.
+pub(crate) fn steps_slot(steps: Vec<Step>, guides: bool, parser: Option<ResponseParser>) -> Slot {
+    chat_slot(Arc::new(StepsMock { steps, guides }), parser)
+}
 /// Inkling-2's layout: the effort level, then each turn's text.
 const INKLING2_TEMPLATE: &str = r#"{%- set e = reasoning_effort if reasoning_effort is defined else 0.9 -%}
 {{ {"none": 0, "low": 0.2}[e] if e is string else e }}{% for m in messages %} {{ m.content }}{% endfor %}

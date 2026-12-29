@@ -1,7 +1,6 @@
 use crate::mocks::{MockGenerator, json, loaded};
 use serde_json::json;
 use std::sync::Arc;
-
 #[test]
 fn embeddings_mrl_and_multimodal() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
@@ -23,7 +22,6 @@ fn embeddings_mrl_and_multimodal() {
     let bad_fmt = json!({"input": "a", "encoding_format": "int8"});
     assert_eq!(json(&slot, "/v1/embeddings", Some(bad_fmt)).0, 400);
 }
-
 #[test]
 fn embeddings_error_codes() {
     use tessera_tasks::api::{Embed, Embedded, OverBudget, Refused};
@@ -40,13 +38,12 @@ fn embeddings_error_codes() {
     let slot = crate::mocks::loaded_as(&Arc::new(MockGenerator::default()), |m| {
         m.embed = Some(Arc::new(FailEmbed));
     });
-    let (s, g) = json(&slot, "/v1/embeddings", Some(json!({"input": "oom"})));
-    assert_eq!(s, 503);
-    assert_eq!(g["error"]["type"], "ServiceUnavailableError");
-    let (s, g) = json(&slot, "/v1/embeddings", Some(json!({"input": "bad"})));
-    assert_eq!(s, 400);
-    assert_eq!(g["error"]["param"], "input");
-    let (s, g) = json(&slot, "/v1/embeddings", Some(json!({"input": "err"})));
-    assert_eq!(s, 500);
-    assert_eq!(g["error"]["type"], "InternalServerError");
+    for (input, status, key, want) in [
+        ("oom", 503, "type", "ServiceUnavailableError"),
+        ("bad", 400, "param", "input"),
+        ("err", 500, "type", "InternalServerError"),
+    ] {
+        let (s, g) = json(&slot, "/v1/embeddings", Some(json!({"input": input})));
+        assert!(s == status && g["error"][key] == want, "{input}: {g}");
+    }
 }

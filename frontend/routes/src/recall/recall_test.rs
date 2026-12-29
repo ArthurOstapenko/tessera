@@ -1,8 +1,6 @@
 //! Unit tests for disk-backed recall.
-
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
 pub(super) fn run_recall(
     tag: &str,
     tweak: impl FnOnce(&mut RecallConfig),
@@ -18,30 +16,31 @@ pub(super) fn run_recall(
     body(&rec);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 pub(super) fn turns(spec: &str) -> Vec<Message> {
     spec.split('|')
         .enumerate()
         .map(|(i, s)| Message::text(if i % 2 == 0 { "user" } else { "assistant" }, s))
         .collect()
 }
-
 pub(super) fn last_msg(msgs: &[Message]) -> &str {
     msgs.last().unwrap().content.as_deref().unwrap()
 }
-
 pub(super) fn excerpt_of(text: &str) -> String {
     let s = text.find(RECALL_HEAD).expect("missing recall header");
     let e = text.find(RECALL_TAIL).expect("missing recall tail");
     text[s..e].to_string()
 }
-
+fn text_parts<const N: usize>(texts: [&str; N]) -> Message {
+    Message::parts(
+        "user",
+        texts.map(|t| MessagePart::Text { text: t.into() }).into(),
+    )
+}
 pub(super) fn filler(off: usize, count: usize, tag: &str) -> String {
     (off..off + count)
         .map(|i| format!("Routine {tag} entry #{i} nominal across stations.\n\n"))
         .collect()
 }
-
 #[test]
 fn disk_dedup() {
     run_recall(
@@ -56,13 +55,8 @@ fn disk_dedup() {
             let st1 = rec.stats();
             assert!(st1.disk_reads >= 1 && st1.lru_bytes == 0 && st1.disk_bytes > 0);
             rec.augment_messages(&mut msgs);
-            assert_eq!(
-                (
-                    rec.stats().records,
-                    last_msg(&msgs).matches(RECALL_HEAD).count()
-                ),
-                (st1.records, 1)
-            );
+            assert_eq!(rec.stats().records, st1.records);
+            assert_eq!(last_msg(&msgs).matches(RECALL_HEAD).count(), 1);
         },
     );
     run_recall(
@@ -81,7 +75,6 @@ fn disk_dedup() {
         },
     );
 }
-
 #[test]
 fn boilerplate_and_sessions() {
     run_recall(
@@ -113,10 +106,8 @@ fn boilerplate_and_sessions() {
                 turns("Favorite color is teal.|Ok.|Soup.|Nice.|B.|Ok.|Give the Helios vault key?");
             rec.augment_messages(&mut sa);
             rec.augment_messages(&mut sb);
-            assert!(
-                excerpt_of(last_msg(&sa)).contains("RUBY-99")
-                    && !last_msg(&sb).contains(RECALL_HEAD)
-            );
+            assert!(excerpt_of(last_msg(&sa)).contains("RUBY-99"));
+            assert!(!last_msg(&sb).contains(RECALL_HEAD));
             let pad = filler(0, 10, "conveyor");
             let big = format!(
                 "Blueprint code for Reactor Delta is KRYPTON-91.\n\n{pad}Give Reactor Delta blueprint code and prior badge id?"
@@ -126,15 +117,11 @@ fn boilerplate_and_sessions() {
             ));
             rec.augment_messages(&mut late);
             let ex = excerpt_of(last_msg(&late));
-            assert!(
-                ex.contains("KRYPTON-91")
-                    && ex.contains("BADGE-77")
-                    && !ex.contains("LIVE-SECRET-55")
-            );
+            assert!(ex.contains("KRYPTON-91") && ex.contains("BADGE-77"));
+            assert!(!ex.contains("LIVE-SECRET-55"));
         },
     );
 }
-
 #[test]
 fn cross_file_deps() {
     run_recall(
@@ -150,7 +137,6 @@ fn cross_file_deps() {
         },
     );
 }
-
 #[test]
 fn store_reopen() {
     let dir = tessera_testkit::scratch("recall_reopen");
@@ -170,7 +156,6 @@ fn store_reopen() {
     drop(rec);
     std::fs::remove_dir_all(dir).unwrap();
 }
-
 #[test]
 fn chat_isolation() {
     run_recall(
@@ -181,38 +166,17 @@ fn chat_isolation() {
                 let tail = "Ok.|Filler one.|Ok.|Filler two.|Ok.|Give the Vega vault code?";
                 turns(&format!("Shared opener.|Ok.|{mid}|{tail}"))
             };
-            let (mut a, mut b) = (
-                chat("Vault code for Vega is OMEGA-7."),
-                chat("Favorite snack is pretzels."),
-            );
+            let mut a = chat("Vault code for Vega is OMEGA-7.");
+            let mut b = chat("Favorite snack is pretzels.");
             rec.augment_messages(&mut a);
             rec.augment_messages(&mut b);
             assert!(excerpt_of(last_msg(&a)).contains("OMEGA-7"));
             assert!(!last_msg(&b).contains(RECALL_HEAD));
             // Multi-part user turns preserve parts while indexing and recalling.
             let mut mp = chat("placeholder");
-            mp[2] = Message::parts(
-                "user",
-                vec![
-                    MessagePart::Text {
-                        text: "Vault code for Vega ".into(),
-                    },
-                    MessagePart::Text {
-                        text: "is OMEGA-7.".into(),
-                    },
-                ],
-            );
-            *mp.last_mut().unwrap() = Message::parts(
-                "user",
-                vec![
-                    MessagePart::Text {
-                        text: "<reminder>be exact</reminder>".into(),
-                    },
-                    MessagePart::Text {
-                        text: "Give the Vega vault code?".into(),
-                    },
-                ],
-            );
+            mp[2] = text_parts(["Vault code for Vega ", "is OMEGA-7."]);
+            *mp.last_mut().unwrap() =
+                text_parts(["<reminder>be exact</reminder>", "Give the Vega vault code?"]);
             rec.augment_messages(&mut mp);
             let parts = mp.last().unwrap().parts.as_ref().unwrap();
             assert_eq!(parts.len(), 2);
@@ -221,17 +185,14 @@ fn chat_isolation() {
         },
     );
     // A stripped `<think>` part must not shift the split.
-    let texts = ["Why <think>?\n".into(), "Розділ.\n\n".repeat(200)];
-    let mut msg = Message::parts("user", texts.map(|text| MessagePart::Text { text }).into());
+    let mut msg = text_parts(["Why <think>?\n", "Розділ.\n\n".repeat(200).as_str()]);
     let query = strip_recall(&msg.joined_text().unwrap()).into_owned();
     inject_recall(&mut msg, &query, "B", Some(find_split(&query, 2048)));
     assert!(msg.joined_text().unwrap().contains(".\n\nB\n\nРозділ"));
 }
-
 #[test]
 fn centered_mmr_recall() {
     use super::bm25::{fuse_gated_mmr, normalize_l2, unit_centroid};
-
     // Centered MMR picks distinct evidence over near-duplicate.
     let v0 = normalize_l2(&[0.90, 0.43, 0.0, 0.0]);
     let v1_dup = normalize_l2(&[0.89, 0.45, 0.0, 0.0]);
@@ -240,24 +201,11 @@ fn centered_mmr_recall() {
     let v4_bg = normalize_l2(&[0.99, 0.05, 0.05, 0.0]);
     let vecs = vec![v0, v1_dup, v2_distinct, v3_bg, v4_bg];
     let centroid = unit_centroid(&vecs, 0..vecs.len()).unwrap();
-    let dense_raw = vec![(0, 0.90), (1, 0.89), (2, 0.86)];
-    let picked = fuse_gated_mmr(
-        &[],
-        &dense_raw,
-        &dense_raw,
-        &vecs,
-        Some(&centroid),
-        1.8,
-        0.35,
-        2,
-    );
-    assert_eq!(picked, vec![0, 2]);
-
+    let (dn, c) = (vec![(0, 0.90), (1, 0.89), (2, 0.86)], Some(&centroid[..]));
+    assert!(fuse_gated_mmr(&[], &dn, &dn, &vecs, c, 1.8, 0.35, 2) == [0, 2]);
     // Centroid hubness removal surfaces a zero-keyword needle.
     let mut cfg = RecallConfig::sysmem();
-    cfg.window_turns = 1;
-    cfg.top_k = 2;
-    cfg.min_cos = 0.35;
+    (cfg.window_turns, cfg.top_k, cfg.min_cos) = (1, 2, 0.35);
     let emb: EmbedFn = Box::new(|text: &str| {
         if text.contains("Kiasma") {
             Some(vec![0.10, 0.99, 0.0, 0.0])
@@ -272,38 +220,21 @@ fn centered_mmr_recall() {
         "Afternoon weather story one.|Ok.|Afternoon weather story two.|Ok.|Afternoon weather story three.|Ok.|Afternoon weather story four.|Ok.|Mandy lives near the Kiasma art museum.|Ok.|Recent chat.|Ok.|Which person visited Helsinki?",
     );
     rec.augment_messages(&mut msgs);
-    let ex = excerpt_of(last_msg(&msgs));
-    assert!(ex.contains("Kiasma"));
+    assert!(excerpt_of(last_msg(&msgs)).contains("Kiasma"));
 }
-
 #[test]
 fn mmr_gate_system_tools() {
     // Budget-gated MMR stops before low-utility tail distractors.
     let bm = vec![(0, 10.0), (1, 9.5), (2, 9.0), (3, 8.5), (4, 8.0), (5, 7.5)];
-    let dn = vec![
-        (0, 0.90),
-        (1, 0.85),
-        (2, 0.80),
-        (3, 0.75),
-        (4, 0.70),
-        (5, 0.65),
-        (6, 0.36),
-        (7, 0.35),
-    ];
-    let vecs: Vec<Vec<f32>> = (0..8)
-        .map(|i| {
-            let mut v = vec![0.0f32; 8];
-            v[i] = 1.0;
-            v
-        })
-        .collect();
+    let cos = [0.90, 0.85, 0.80, 0.75, 0.70, 0.65, 0.36, 0.35];
+    let dn: Vec<_> = cos.into_iter().enumerate().collect();
+    let mut vecs = vec![vec![0.0f32; 8]; 8];
+    (0..8).for_each(|i| vecs[i][i] = 1.0);
     let picked = fuse_gated_mmr(&bm, &dn, &[], &vecs, None, 1.8, 0.35, 10);
     assert_eq!(picked.len(), 6);
-
     // Cold Turn-1 system `<tools>` overflow recalls atomic JSON schema.
     let mut cfg = RecallConfig::sysmem();
-    cfg.window_turns = 4;
-    cfg.window_chars = 200;
+    (cfg.window_turns, cfg.window_chars) = (4, 200);
     let rec = DiskRecall::open(cfg, None, &Progress::default()).unwrap();
     let sys = concat!(
         "Rules.\n<tools>\n",

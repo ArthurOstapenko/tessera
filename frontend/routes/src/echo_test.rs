@@ -1,10 +1,8 @@
-use crate::fixtures::{StepsMock, chat_slot};
+use crate::fixtures::steps_slot;
 use crate::mocks::{done, json, stream, token};
 use serde_json::json;
-use std::sync::Arc;
 use tessera_chat::ResponseParser;
 use tessera_tasks::api::{Step, StepLogprob, TopLogprob};
-
 #[test]
 fn echo_and_prompt_logprobs() {
     let cfg = json!({"response_template": {"fields": {}}}).to_string();
@@ -28,35 +26,22 @@ fn echo_and_prompt_logprobs() {
         token(100, "d"),
         done("", 1),
     ];
-    let mock = |steps, p| {
-        chat_slot(
-            Arc::new(StepsMock {
-                steps,
-                guides: true,
-            }),
-            p,
-        )
-    };
+    let mock = |steps, p| steps_slot(steps, true, p);
     let slot = mock(steps.clone(), Some(parser.clone()));
     let req = json!({"prompt": "abc", "max_tokens": 1, "echo": true, "logprobs": 0});
     let (status, got) = json(&slot, "/v1/completions", Some(req.clone()));
     let c = &got["choices"][0];
     let lps = &c["logprobs"];
     assert!(status == 200 && c["text"] == "abcd" && c.get("prompt_logprobs").is_none());
-    assert!(
-        lps["tokens"] == json!(["a", "b", "c", "d"]) && lps["text_offset"] == json!([0, 1, 2, 3])
-    );
+    assert_eq!(lps["tokens"], json!(["a", "b", "c", "d"]));
+    assert_eq!(lps["text_offset"], json!([0, 1, 2, 3]));
     assert!(lps["token_logprobs"][0].is_null() && lps["top_logprobs"][0].is_null());
     assert_eq!(lps["token_logprobs"].as_array().unwrap().len(), 4);
     assert_eq!(lps["top_logprobs"][1].as_object().unwrap().len(), 1);
     let s_slot = mock(steps, Some(parser.clone()));
     let (s_status, sse) = stream(&s_slot, "/v1/completions", req);
-    assert!(
-        s_status == 200
-            && sse.contains("\"text\":\"abc\"")
-            && sse.contains("\"text\":\"d\"")
-            && sse.contains("\"text_offset\":[3]")
-    );
+    assert!(s_status == 200 && sse.contains("\"text\":\"abc\"") && sse.contains("\"text\":\"d\""));
+    assert!(sse.contains("\"text_offset\":[3]"));
     let (u_lp, _) = crate::echo::echo_logprobs("é", &[entry(98, "β", -0.4)], &[], 0);
     assert_eq!(u_lp["text_offset"], json!([0, 1]));
     let steps2 = vec![
@@ -70,31 +55,21 @@ fn echo_and_prompt_logprobs() {
     assert!(status2 == 200 && plp.len() == 3 && plp[0].is_null());
     assert!(plp[1].as_object().unwrap().len() == 1 && plp[1]["98"]["decoded_token"] == "b");
     let msgs = json!([{"role": "user", "content": "hi"}]);
+    let (text, chat) = ("/v1/completions", "/v1/chat/completions");
+    let echo_none = json!({"prompt": "abc", "max_tokens": 0, "echo": true});
     for (p, b) in [
-        (
-            "/v1/completions",
-            json!({"prompt": "abc", "prompt_logprobs": 25}),
-        ),
-        (
-            "/v1/completions",
-            json!({"prompt": "abc", "max_tokens": 0, "echo": true}),
-        ),
-        (
-            "/v1/chat/completions",
-            json!({"messages": msgs, "echo": true}),
-        ),
+        (text, json!({"prompt": "abc", "prompt_logprobs": 25})),
+        (text, echo_none),
+        (chat, json!({"messages": msgs, "echo": true})),
     ] {
         assert_eq!(json(&slot2, p, Some(b)).0, 400);
     }
+    let anthropic = json!({"max_tokens": 4, "messages": msgs});
     let cases = [
-        ("/v1/chat/completions", json!({"messages": msgs}), "[DONE]"),
-        ("/v1/completions", json!({"prompt": "hi"}), "[DONE]"),
+        (chat, json!({"messages": msgs}), "[DONE]"),
+        (text, json!({"prompt": "hi"}), "[DONE]"),
         ("/v1/responses", json!({"input": "hi"}), "response.failed"),
-        (
-            "/v1/messages",
-            json!({"max_tokens": 4, "messages": msgs}),
-            "event: error",
-        ),
+        ("/v1/messages", anthropic, "event: error"),
     ];
     for (retryable, want) in [(true, 503u16), (false, 413u16)] {
         let message = "needs 72256902400 over 60129542144".into();

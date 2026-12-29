@@ -28,6 +28,7 @@ fn pictures() {
         let b64 = got["data"][1]["b64_json"].as_str().unwrap();
         assert!(b64.starts_with("iVBORw0KGgo"));
     }
+    let gen_refused = |s, body, key| refused(s, "/v1/images/generations", body, key);
     for (k, v) in [
         ("size", json!("5x4")),
         ("size", json!("10x8")),
@@ -36,27 +37,12 @@ fn pictures() {
         ("n", json!(11)),
         ("response_format", json!("url")),
     ] {
-        refused(
-            &slot,
-            "/v1/images/generations",
-            json!({"prompt": "a", k: v}),
-            k,
-        );
+        gen_refused(&slot, json!({"prompt": "a", k: v}), k);
     }
     let bad = loaded_as(&Arc::new(MockGenerator::default()), |m| {
         m.image = Some(Arc::new(Refusing));
         m.strict = false;
     });
-    refused(
-        &bad,
-        "/v1/images/generations",
-        json!({"prompt": "x", "size": "4x2"}),
-        "size",
-    );
-    refused(
-        &bad,
-        "/v1/images/generations",
-        json!({"prompt": "x"}),
-        "prompt",
-    );
+    gen_refused(&bad, json!({"prompt": "x", "size": "4x2"}), "size");
+    gen_refused(&bad, json!({"prompt": "x"}), "prompt");
 }

@@ -53,8 +53,7 @@ fn messages_tools_and_stream() {
     ]))
     .unwrap();
     let (converted, images) = convert(Some(System::Text("s".into())), turns).unwrap();
-    assert!(images.is_empty());
-    assert_eq!(converted.len(), 3);
+    assert!(images.is_empty() && converted.len() == 3);
     let reasoning = converted[1].reasoning.as_deref();
     assert_eq!((reasoning, converted[2].role.as_str()), (Some("p"), "tool"));
     let parts = ["<think>plan</think>", "<call:go>{\"x\":1}</call>"];
@@ -196,15 +195,10 @@ fn messages_default_think_budget() {
 fn messages_prefill() {
     let mock = Arc::new(MockGenerator::saying(&["1}"]));
     let body = json!({"max_tokens": 9, "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "{\"a\":"}]});
-    assert_eq!(
-        call(&inkling(&mock, "none", None), "/v1/messages", Some(body)).0,
-        200
-    );
-    assert!(
-        MockTokens
-            .decode(&mock.prompt.lock().unwrap())
-            .ends_with("{\"a\":")
-    );
+    let slot = inkling(&mock, "none", None);
+    assert_eq!(call(&slot, "/v1/messages", Some(body)).0, 200);
+    let prompt = MockTokens.decode(&mock.prompt.lock().unwrap());
+    assert!(prompt.ends_with("{\"a\":"));
 }
 /// A `tool_choice` request body with `tools`.
 fn forced(tc: &Value, tools: Value) -> Value {
@@ -231,7 +225,7 @@ fn check_forced(pr: &ResponseParser, guides: bool, tc: &Value, list: &str, want:
         let (&last, head) = chunks.split_last().unwrap();
         let mut steps: Vec<_> = head.iter().map(|s| token(1, s)).collect();
         steps.push(done(last, usize::from(!last.is_empty())));
-        let s = chat_slot(Arc::new(StepsMock { steps, guides }), Some(pr.clone()));
+        let s = steps_slot(steps, guides, Some(pr.clone()));
         let ((st, got), (ss, sse)) = run(&s, tc);
         let Some(w) = want else {
             assert!(st == 500 && failed(&sse, "\"tool_use\"") && !sse.contains("free"));
@@ -286,7 +280,7 @@ fn messages_tool_choice() {
     check_forced(&wp, false, &go, qim, Some(&json!({"x": "<|im_end|>"})));
     let mk2 = |pr, guides, a, b| {
         let steps = vec![token(1, a), done(b, 1)];
-        chat_slot(Arc::new(StepsMock { steps, guides }), Some(pr))
+        steps_slot(steps, guides, Some(pr))
     };
     let m2 =
         "{}}</tool_call><tool_call>\n{\"name\":\"go\",\"arguments\":{\"x\":1}}</tool_call>Done";
@@ -333,16 +327,10 @@ fn messages_tool_choice() {
         for (n, ok) in [(123, true), (124, false), (2048, false)] {
             let (l, r) = ("[".repeat(n), "]".repeat(n));
             let raw = format!("{{name:\"go\",arguments:{{v:{l}{r}}}}}</t>");
-            let steps = vec![done(&raw, 1)];
-            let m = StepsMock {
-                steps,
-                guides: false,
-            };
-            let s = chat_slot(Arc::new(m), Some(cfg(u_cfg)));
+            let s = steps_slot(vec![done(&raw, 1)], false, Some(cfg(u_cfg)));
             let ((st, _), (_, sse)) = run(&s, &any);
-            assert!(
-                ok && st == 200 && hit(&sse) || !ok && st == 500 && failed(&sse, "\"tool_use\"")
-            );
+            let passed = ok && st == 200 && hit(&sse);
+            assert!(passed || !ok && st == 500 && failed(&sse, "\"tool_use\""));
         }
     });
     h.unwrap().join().unwrap();

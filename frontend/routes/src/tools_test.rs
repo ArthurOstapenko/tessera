@@ -2,12 +2,10 @@ use crate::mocks::{MockGenerator, json, loaded_with};
 use serde_json::json;
 use std::sync::Arc;
 use tessera_chat::ResponseParser;
-
 fn parser(format: &str) -> Option<ResponseParser> {
     let cfg = format!(r#"{{"response_template": {format}}}"#);
     ResponseParser::from_config(&cfg).unwrap()
 }
-
 #[test]
 fn chat_string_tool_args() {
     let parser = parser(include_str!("../../chat/formats/glm53.json"));
@@ -27,7 +25,6 @@ fn chat_string_tool_args() {
     let actual: serde_json::Value = serde_json::from_str(args).unwrap();
     assert_eq!(actual, json!({"content": "8443", "append": true}));
 }
-
 #[test]
 fn atem_stop() {
     use crate::mocks::{events, stream};
@@ -48,7 +45,6 @@ fn atem_stop() {
         assert_eq!(events(&sse).iter().any(called), finish == Finish::Stop);
     }
 }
-
 #[test]
 fn strict_tool_plumbing() {
     use tessera_tasks::api::ToolSpec;
@@ -61,47 +57,20 @@ fn strict_tool_plumbing() {
     let parser = parser(include_str!("../../chat/formats/glm53.json"));
     let mock = Arc::new(MockGenerator::saying(&["ok"]));
     let slot = loaded_with(&mock, true, parser);
-    let cases = [
-        (
-            "/v1/chat/completions",
-            json!({
-                "messages": [{"role": "user", "content": "a"}],
-                "parallel_tool_calls": false,
-                "tools": [{"type": "function", "function": {"name": "ping", "parameters": schema, "strict": true}}],
-            }),
-            false,
-        ),
-        (
-            "/v1/responses",
-            json!({
-                "model": "m",
-                "input": "a",
-                "parallel_tool_calls": false,
-                "tools": [{"type": "function", "name": "ping", "parameters": schema, "strict": true}],
-            }),
-            false,
-        ),
-        (
-            "/v1/messages",
-            json!({
-                "model": "m",
-                "max_tokens": 2,
-                "messages": [{"role": "user", "content": "a"}],
-                "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
-                "tools": [{"name": "ping", "input_schema": schema, "strict": true}],
-            }),
-            false,
-        ),
-    ];
-    for (path, body, parallel) in cases {
+    let a = json!([{"role": "user", "content": "a"}]);
+    let chat = json!({"messages": a, "parallel_tool_calls": false,
+        "tools": [{"type": "function", "function": {"name": "ping", "parameters": schema, "strict": true}}]});
+    let responses = json!({"model": "m", "input": "a", "parallel_tool_calls": false,
+        "tools": [{"type": "function", "name": "ping", "parameters": schema, "strict": true}]});
+    let messages = json!({"model": "m", "max_tokens": 2, "messages": a,
+        "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
+        "tools": [{"name": "ping", "input_schema": schema, "strict": true}]});
+    let paths = ["/v1/chat/completions", "/v1/responses", "/v1/messages"];
+    for (path, body) in paths.into_iter().zip([chat, responses, messages]) {
         let (status, got) = json(&slot, path, Some(body));
         assert_eq!(status, 200, "{path}: {got}");
         let params = mock.took();
-        assert_eq!(
-            (&params.tools, params.parallel_tool_calls),
-            (&want, parallel),
-            "{path}"
-        );
+        assert!(params.tools == want && !params.parallel_tool_calls);
         if path == "/v1/responses" {
             assert_eq!(got["tools"][0]["strict"], true);
         }

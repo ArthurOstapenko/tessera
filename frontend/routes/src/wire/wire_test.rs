@@ -10,13 +10,11 @@ use tessera_tasks::api::{Format, Tokens};
 fn formats_parse() {
     let schema = json!({"type": "object"});
     let named = json!({"name": "n", "strict": true, "schema": schema});
+    let schema_req = json!({"type": "json_schema", "json_schema": named});
     let cases = [
         (json!({"type": "text"}), None),
         (json!({"type": "json_object"}), Some(Format::Object)),
-        (
-            json!({"type": "json_schema", "json_schema": named}),
-            Some(Format::Schema(schema.clone())),
-        ),
+        (schema_req, Some(Format::Schema(schema.clone()))),
     ];
     for (given, want) in cases {
         let parsed: ResponseFormat = serde_json::from_value(given).unwrap();
@@ -35,22 +33,13 @@ fn tool_wire_checks() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
     let tool = json!({"type": "function", "function": {"name": "ping"}});
     let hi = json!([{"role": "user", "content": "hi"}]);
-    let cases = [
-        (json!({"messages": hi, "tools": [tool]}), "tools"),
-        (
-            json!({"messages": hi, "tool_choice": "required"}),
-            "tool_choice",
-        ),
-        (
-            json!({"messages": [{"role": "assistant", "tool_calls": [
-                {"id": "1", "function": {"name": "ping", "arguments": "bad"}}
-            ]}]}),
-            "messages",
-        ),
-    ];
-    for (body, want) in cases {
-        refused(&slot, "/v1/chat/completions", body, want);
+    let chat = "/v1/chat/completions";
+    for (key, value) in [("tools", json!([tool])), ("tool_choice", json!("required"))] {
+        refused(&slot, chat, json!({"messages": hi, key: value}), key);
     }
+    let bad_call = json!({"id": "1", "function": {"name": "ping", "arguments": "bad"}});
+    let turns = json!([{"role": "assistant", "tool_calls": [bad_call]}]);
+    refused(&slot, chat, json!({"messages": turns}), "messages");
     let none_body = json!({"messages": hi, "tool_choice": "none", "tools": [tool]});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(none_body)).0, 200);
     let history = json!({"messages": [
@@ -89,21 +78,21 @@ fn malformed_args_recover() {
         ("{\"a\":[1,2,", json!({"a": [1, 2]})),
         ("{\"a\":{\"b\":\"x", json!({"a": {"b": "x"}})),
         ("{\"a\":tru", json!({"_raw": "{\"a\":tru"})),
-        (
-            "{\"pattern\":\"foo\",\"\",\"path\":\".\"}",
-            json!({"_raw": "{\"pattern\":\"foo\",\"\",\"path\":\".\"}"}),
-        ),
-        (
-            "{\"path\":\"a.rs\",\"end_line\":1700\"}}",
-            json!({"_raw": "{\"path\":\"a.rs\",\"end_line\":1700\"}}"}),
-        ),
-        ("{\"a\":1} trailing", json!({"_raw": "{\"a\":1} trailing"})),
-        ("{\"a\":[1}", json!({"_raw": "{\"a\":[1}"})),
-        ("{\"a\":1,}", json!({"_raw": "{\"a\":1,}"})),
     ];
     for (raw, want) in cases {
         let got = parse_args(json!(raw)).expect(raw);
         assert_eq!(got, want, "{raw}");
+    }
+    let kept = [
+        "{\"pattern\":\"foo\",\"\",\"path\":\".\"}",
+        "{\"path\":\"a.rs\",\"end_line\":1700\"}}",
+        "{\"a\":1} trailing",
+        "{\"a\":[1}",
+        "{\"a\":1,}",
+    ];
+    for raw in kept {
+        let got = parse_args(json!(raw)).expect(raw);
+        assert_eq!(got, json!({"_raw": raw}), "{raw}");
     }
     for invalid in ["bad", "[1,2]", "[1,2"] {
         assert!(parse_args(json!(invalid)).is_err(), "{invalid}");
@@ -118,18 +107,15 @@ fn clear_thinking_forwards() {
             m.strict = strict;
         });
         let msg = json!([{"role": "user", "content": "hi"}]);
+        let (kept, cleared) = ("user:hi|clear=false", "user:hi|clear=true");
+        let both =
+            |clear, preserve| json!({"clear_thinking": clear, "preserve_thinking": preserve});
         for (kwargs, want) in [
-            (json!({"clear_thinking": false}), "user:hi|clear=false"),
-            (json!({"preserve_thinking": true}), "user:hi|clear=false"),
-            (json!({"preserve_thinking": false}), "user:hi|clear=true"),
-            (
-                json!({"clear_thinking": false, "preserve_thinking": true}),
-                "user:hi|clear=false",
-            ),
-            (
-                json!({"clear_thinking": true, "preserve_thinking": false}),
-                "user:hi|clear=true",
-            ),
+            (json!({"clear_thinking": false}), kept),
+            (json!({"preserve_thinking": true}), kept),
+            (json!({"preserve_thinking": false}), cleared),
+            (both(false, true), kept),
+            (both(true, false), cleared),
         ] {
             let body = json!({"messages": msg, "chat_template_kwargs": kwargs});
             let (status, got) = json(&slot, "/tokenize", Some(body.clone()));
@@ -137,10 +123,7 @@ fn clear_thinking_forwards() {
             assert_eq!(json(&slot, "/v1/chat/completions", Some(body)).0, 200);
             assert_eq!(MockTokens.decode(&mock.prompt.lock().unwrap()), want);
         }
-        for bad in [
-            json!({"clear_thinking": true, "preserve_thinking": true}),
-            json!({"clear_thinking": false, "preserve_thinking": false}),
-        ] {
+        for bad in [both(true, true), both(false, false)] {
             let body = json!({"messages": msg, "chat_template_kwargs": bad});
             for path in ["/tokenize", "/v1/chat/completions"] {
                 refused(&slot, path, body.clone(), "chat_template_kwargs");
@@ -205,10 +188,8 @@ fn caps_parallel_calls() {
         "parallel_tool_calls": false});
     let (status, got) = json(&slot, "/v1/chat/completions", Some(body.clone()));
     assert_eq!(status, 200);
-    let calls = got["choices"][0]["message"]["tool_calls"]
-        .as_array()
-        .unwrap();
-    assert_eq!(calls.len(), 1);
+    let calls = &got["choices"][0]["message"]["tool_calls"];
+    assert_eq!(calls.as_array().unwrap().len(), 1);
     assert_eq!(calls[0]["function"]["arguments"], "{\"a\":\"one\"}");
     let (s_status, sse) = stream(&slot, "/v1/chat/completions", body);
     assert_eq!(s_status, 200);
@@ -220,11 +201,8 @@ fn openai_neutral_fields() {
     let ok = json!({"messages": [{"role": "user", "content": "hi"}], "store": false, "metadata": {}, "service_tier": "auto", "prompt_cache_key": "session-1", "safety_identifier": "acct-1", "top_logprobs": null, "modalities": ["text"], "stream": null, "stream_options": {"include_usage": null}, "chat_template_kwargs": null});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(ok)).0, 200);
     let hi = json!([{"role": "user", "content": "hi"}]);
-    let default_tier = json!({"messages": hi, "service_tier": "default"});
-    assert_eq!(
-        json(&slot, "/v1/chat/completions", Some(default_tier)).0,
-        200
-    );
+    let tier = json!({"messages": hi, "service_tier": "default"});
+    assert_eq!(json(&slot, "/v1/chat/completions", Some(tier)).0, 200);
     let bad = [
         ("store", json!(true)),
         ("metadata", json!({"k": "v"})),

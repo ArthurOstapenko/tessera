@@ -1,5 +1,4 @@
 use super::chunk::{self, chunk_text};
-
 #[test]
 fn code_chunks() {
     let hdr = "--- SOURCE FILE: src/gate.rs ---";
@@ -22,11 +21,8 @@ fn code_chunks() {
         .collect();
     let long = chunk_text(&format!("```rust\nimpl Engine {{\n{methods}}}\n```"), 120);
     assert_eq!(long.len(), 6);
-    assert!(
-        long.iter()
-            .all(|c| c.starts_with("```rust\nimpl Engine {\n    pub fn step_"))
-    );
-
+    let head = "```rust\nimpl Engine {\n    pub fn step_";
+    assert!(long.iter().all(|c| c.starts_with(head)));
     let diff_and_tools = concat!(
         "<tool_definitions>\n",
         r#"{"name":"fetch_metrics","inputSchema":{"type":"object","properties":{"windowSec":{"type":"integer"}}}}"#,
@@ -36,11 +32,8 @@ fn code_chunks() {
     );
     let parsed = chunk_text(diff_and_tools, 120);
     assert!(parsed.iter().any(|c| c.contains("\"fetch_metrics\"")));
-    assert!(
-        parsed
-            .iter()
-            .any(|c| c.starts_with("diff --git a/src/net.rs"))
-    );
+    let diff = "diff --git a/src/net.rs";
+    assert!(parsed.iter().any(|c| c.starts_with(diff)));
     let s = chunk::sanitize_recalled_unicode;
     assert_eq!(s("ok").as_ptr(), "ok".as_ptr());
     let d = "A\u{00A0}b\u{200B} ca\u{00AD} pi\u{00AD}\ntal +1\u{202F}%\u{FEFF}";

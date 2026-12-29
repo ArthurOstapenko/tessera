@@ -49,26 +49,20 @@ fn multipart_text_routes() {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).unwrap();
     let cfg = std::fs::read_to_string(dir.join("tokenizer_config.json")).unwrap();
     let mock = Arc::new(MockGenerator::saying(&["ok<|end_message|>"]));
-    let chat = TemplateChat::new(
-        &src,
-        tessera_chat::ResponseParser::from_config(&cfg).unwrap(),
-    );
+    let parser = tessera_chat::ResponseParser::from_config(&cfg).unwrap();
+    let chat = TemplateChat::new(&src, parser);
     let mut m = on_chat(Arc::new(chat), mock.clone());
     m.info.context = 512;
     let slot = Arc::new(OnceLock::from(m));
     let (a, b) = ("<reminder>be careful</reminder>", "Fix the bug.");
     let u = |s: &str| format!("<|message_user|><|content_text|>{s}<|end_message|>");
+    let (ua, ub) = (u(a), u(b));
     let want = format!(
-        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>{}{}",
-        u(a),
-        u(b)
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>{ua}{ub}"
     );
     let ps = json!([{"type": "text", "text": a}, {"type": "text", "text": b}]);
-    let (ts, tok) = json(
-        &slot,
-        "/tokenize",
-        Some(json!({"messages": [{"role": "user", "content": ps}]})),
-    );
+    let one = json!({"messages": [{"role": "user", "content": ps}]});
+    let (ts, tok) = json(&slot, "/tokenize", Some(one));
     let ids: Vec<u32> = serde_json::from_value(tok["tokens"].clone()).unwrap();
     assert_eq!((ts, MockTokens.decode(&ids)), (200, want.clone()));
     let sys = format!(

@@ -9,6 +9,8 @@ use tessera_tasks::api::{
     SpeechSink, StreamAsr, StreamAsrConfig, StreamAsrInfo, TranscriptDelta, VadDetector,
 };
 const CHAT: &str = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+const LLM: &str = "qwen4-35b-a3b";
+const ASR: &str = "nemotron-3.5-asr-0.6b";
 const NAMED_CHAT: &str = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}"#;
 fn request(method: &str, path: &str, query: &str, body: &str) -> crate::http::Request {
     crate::http::Request {
@@ -142,10 +144,7 @@ fn small_routes() {
     assert!(first["chat"] == true && first["tools"] == false && first["reasoning"] == false);
     assert!(first["guided"] == true && first.get("default_sampling").is_none());
     let (_, tokens) = json(&slot, "/tokenize", Some(json!({"prompt": "ab"})));
-    assert_eq!(
-        tokens,
-        json!({"count": 2, "max_model_len": 16, "tokens": [97, 98]})
-    );
+    assert!(tokens == json!({"count": 2, "max_model_len": 16, "tokens": [97, 98]}));
     let (_, text) = json(&slot, "/detokenize", Some(json!({"tokens": [97, 98]})));
     assert_eq!(text["prompt"], "ab");
     let inputs = json!({"input": ["a", "bcd"]});
@@ -223,10 +222,8 @@ fn conversation_card() {
         m.stream_asr = Some(Arc::new(AsrOnly::new("asr", false)));
     });
     assert!(asr_only["realtime"] == true && asr_only["transcribe"] == true);
-    assert!(asr_only.get("conversation").is_none());
-    let text = card(|_| {});
-    assert!(text.get("conversation").is_none() && text.get("realtime").is_none());
-    assert!(text.get("transcribe").is_none());
+    assert!(absent(&asr_only, "conversation"));
+    assert!(absent(&card(|_| {}), "conversation realtime transcribe"));
 }
 fn live_slot(mock: &Arc<MockGenerator>, name: &str, asr: Arc<AsrOnly>) -> Slot {
     let n = name.to_string();
@@ -238,77 +235,51 @@ fn live_slot(mock: &Arc<MockGenerator>, name: &str, asr: Arc<AsrOnly>) -> Slot {
     })
 }
 fn transcribe_req(query: &str, model: Option<&str>) -> crate::http::Request {
-    let mut wav =
-        b"RIFF(\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80>\0\0\0}\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0"
-            .to_vec();
-    wav[4..8].copy_from_slice(&40u32.to_le_bytes());
-    let mut body =
-        b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n"
-            .to_vec();
-    body.extend_from_slice(&wav);
+    let wav =
+        b"RIFF(\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80>\0\0\0}\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0";
+    let part = |head: &str| format!("--B\r\nContent-Disposition: form-data; {head}\r\n\r\n");
+    let mut body = part("name=\"file\"; filename=\"a.wav\"").into_bytes();
+    body.extend_from_slice(wav);
     if let Some(name) = model {
-        body.extend_from_slice(
-            format!("\r\n--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{name}")
-                .as_bytes(),
-        );
+        body.extend(format!("\r\n{}{name}", part("name=\"model\"")).as_bytes());
     }
     body.extend_from_slice(b"\r\n--B--\r\n");
-    crate::http::Request {
-        method: "POST".into(),
-        path: "/v1/audio/transcriptions".into(),
-        query: query.into(),
-        headers: vec![(
-            "content-type".into(),
-            "multipart/form-data; boundary=B".into(),
-        )],
-        body,
-        ..Default::default()
-    }
+    let mut req = request("POST", "/v1/audio/transcriptions", query, "");
+    let kind = "multipart/form-data; boundary=B";
+    (req.headers, req.body) = (vec![("content-type".into(), kind.into())], body);
+    req
 }
 fn check_live_routes(slot: &Slot) {
     let msgs = json!([{"role": "user", "content": "hi"}]);
+    let anthropic = json!({"max_tokens": 4, "messages": msgs});
     for (p, mut b, echo) in [
         ("/v1/chat/completions", json!({"messages": msgs}), true),
         ("/v1/completions", json!({"prompt": "hi"}), true),
         ("/v1/responses", json!({"input": "hi"}), true),
-        (
-            "/v1/messages",
-            json!({"max_tokens": 4, "messages": msgs}),
-            true,
-        ),
+        ("/v1/messages", anthropic, true),
         ("/tokenize", json!({"prompt": "hi"}), false),
     ] {
-        b["model"] = json!("qwen4-35b-a3b");
+        b["model"] = json!(LLM);
         let (st, got) = json(slot, p, Some(b.clone()));
-        assert!(
-            st == 200 && (!echo || got["model"] == "qwen4-35b-a3b"),
-            "{p}"
-        );
-        for bad in ["nemotron-3.5-asr-0.6b", "drama-3"] {
+        assert!(st == 200 && (!echo || got["model"] == LLM), "{p}");
+        for bad in [ASR, "drama-3"] {
             b["model"] = json!(bad);
             assert_eq!(json(slot, p, Some(b.clone())).0, 404, "{p} {bad}");
         }
     }
     for (q, f, want) in [
         ("", Some("qwen4-35b-a3b-live"), 200),
-        ("", Some("nemotron-3.5-asr-0.6b"), 200),
-        ("", Some("qwen4-35b-a3b"), 404),
+        ("", Some(ASR), 200),
+        ("", Some(LLM), 404),
         ("", Some("drama-3"), 404),
         ("model=drama-3", None, 404),
         ("model=drama%2D3", None, 404),
         ("model=nemotron-3.5-asr-0.6b", None, 200),
         ("model=&model=drama-3", None, 400),
-        (
-            "model=qwen4-35b-a3b-live",
-            Some("nemotron-3.5-asr-0.6b"),
-            400,
-        ),
+        ("model=qwen4-35b-a3b-live", Some(ASR), 400),
     ] {
-        assert_eq!(
-            crate::route(slot, &transcribe_req(q, f)).status,
-            want,
-            "{q} {f:?}"
-        );
+        let got = crate::route(slot, &transcribe_req(q, f)).status;
+        assert_eq!(got, want, "{q} {f:?}");
     }
     for (q, want) in [
         ("intent=conversation&model=qwen4-35b-a3b-live", 426),
@@ -363,9 +334,13 @@ fn check_live_routes(slot: &Slot) {
                 panic!("expected full JSON body");
             };
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(v["model"], "qwen4-35b-a3b");
+            assert_eq!(v["model"], LLM);
         }
     }
+}
+/// True when `card` has none of the space-separated `keys`.
+fn absent(card: &serde_json::Value, keys: &str) -> bool {
+    keys.split(' ').all(|k| card.get(k).is_none())
 }
 /// The ids of a model list, in order.
 fn ids(list: &serde_json::Value) -> Vec<&str> {
@@ -386,27 +361,20 @@ fn check_multi_slot(mock: &Arc<MockGenerator>) {
         m.info.name = "foo".into();
         m.info.context = 64;
     });
-    let foo_live = live_slot(
-        mock,
-        "foo-live",
-        Arc::new(AsrOnly::new("nemotron_asr_stream", true)),
-    );
-    let bar_live = live_slot(
-        mock,
-        "bar-live",
-        Arc::new(AsrOnly::new("nemotron_asr_stream", true)),
-    );
-    let models = multi_models(vec![
+    let foo_live = live_slot(mock, "foo-live", nemotron_asr());
+    let bar_live = live_slot(mock, "bar-live", nemotron_asr());
+    let named = vec![
         ("foo-live", foo_live.clone()),
         ("foo", foo),
         ("bar-live", bar_live),
-    ]);
+    ];
+    let models = multi_models(named);
     let (_, ml) = models_call(&models, None, "/v1/models", None);
     let want = "foo-live nemotron-3.5-asr-0.6b drama-3 foo bar-live bar";
     assert_eq!(ids(&ml).join(" "), want);
     let (_, fc) = models_call(&models, None, "/v1/models/foo", None);
     assert!(fc["root"] == "foo" && fc["max_model_len"] == 64);
-    let (_, sc) = models_call(&models, None, "/v1/models/nemotron-3.5-asr-0.6b", None);
+    let (_, sc) = models_call(&models, None, &format!("/v1/models/{ASR}"), None);
     assert_eq!(sc["root"], "foo-live");
     let chat = json!({"model": "foo", "messages": [{"role": "user", "content": "hi"}]});
     let (st, cr) = models_call(&models, None, "/v1/chat/completions", Some(chat));
@@ -415,20 +383,18 @@ fn check_multi_slot(mock: &Arc<MockGenerator>) {
     let qclash = request("POST", "/v1/chat/completions", "model=foo-live", body);
     assert_eq!(models.route(None, &qclash).status, 400);
     let mp = multi_models(vec![("m", loaded(mock, false)), ("foo-live", foo_live)]);
-    assert_eq!(
-        mp.route(None, &transcribe_req("", Some("foo-live"))).status,
-        200
-    );
-    assert_eq!(
-        mp.route(None, &transcribe_req("", Some("nemotron-3.5-asr-0.6b")))
-            .status,
-        200
-    );
+    for name in ["foo-live", ASR] {
+        let req = transcribe_req("", Some(name));
+        assert_eq!(mp.route(None, &req).status, 200, "{name}");
+    }
+}
+fn nemotron_asr() -> Arc<AsrOnly> {
+    Arc::new(AsrOnly::new("nemotron_asr_stream", true))
 }
 #[test]
 fn live_companions() {
     let mock = Arc::new(MockGenerator::default());
-    let asr = Arc::new(AsrOnly::new("nemotron_asr_stream", true));
+    let asr = nemotron_asr();
     let slot = live_slot(&mock, "qwen4-35b-a3b-live", asr.clone());
     let (_, list) = json(&slot, "/v1/models", None);
     let data = list["data"].as_array().unwrap();
@@ -436,26 +402,16 @@ fn live_companions() {
     let want = "qwen4-35b-a3b-live qwen4-35b-a3b nemotron-3.5-asr-0.6b drama-3";
     assert_eq!(ids.join(" "), want);
     let (llm, stt, tts) = (&data[1], &data[2], &data[3]);
-    assert!(
-        llm["root"] == "qwen4-35b-a3b-live" && llm["chat"] == true && llm["max_model_len"] == 256
-    );
-    assert!(llm.get("realtime").is_none() && llm.get("speech").is_none());
+    assert!(llm["root"] == "qwen4-35b-a3b-live" && llm["chat"] == true);
+    assert!(llm["max_model_len"] == 256 && absent(llm, "realtime speech"));
     assert!(stt["realtime"] == true && stt["transcribe"] == true && stt["vad"] == "silero_vad");
-    assert!(
-        stt.get("chat").is_none()
-            && stt.get("conversation").is_none()
-            && stt.get("speech").is_none()
-    );
-    assert!(
-        tts["speech"] == true && tts["speech_model"] == "drama-3" && tts["sample_rate"] == 44_100
-    );
-    assert!(tts["codebooks"] == 10 && tts.get("chat").is_none() && tts.get("realtime").is_none());
+    assert!(absent(stt, "chat conversation speech") && absent(tts, "chat realtime"));
+    assert!(tts["speech"] == true && tts["speech_model"] == "drama-3" && tts["codebooks"] == 10);
+    assert_eq!(tts["sample_rate"], 44_100);
     asr.2.store(0, Ordering::Relaxed);
     for (i, id) in ids.iter().enumerate() {
-        assert_eq!(
-            json(&slot, &format!("/v1/models/{id}"), None),
-            (200, data[i].clone())
-        );
+        let card = json(&slot, &format!("/v1/models/{id}"), None);
+        assert_eq!(card, (200, data[i].clone()));
     }
     assert_eq!(asr.2.load(Ordering::Relaxed), 2);
     let fb = crate::mocks::loaded_as(&mock, |m| {
@@ -469,10 +425,8 @@ fn live_companions() {
         m.generator = None;
         m.stream_asr = Some(Arc::new(AsrOnly::new("asr", false)));
     });
-    assert_eq!(
-        crate::route(&non_live, &transcribe_req("", Some("whisper-1"))).status,
-        200
-    );
+    let whisper = transcribe_req("", Some("whisper-1"));
+    assert_eq!(crate::route(&non_live, &whisper).status, 200);
     check_multi_slot(&mock);
 }
 #[test]
@@ -501,20 +455,14 @@ fn card_metadata() {
     assert!(one["default_thinking_budget"] == 256 && one["slots"] == 8);
     assert!(one["kv_cache_tokens"] == 4096 && one["embed"] == true && one["vision"] == true);
     assert!(one["embedding_dimensions"] == 1024 && one["max_input_tokens"] == 8192);
-    assert_eq!(
-        one["default_sampling"],
-        json!({"temperature": 0.5, "top_p": 0.75})
-    );
-    assert_eq!(
-        one["image_sizes"],
-        json!({"step": 2, "largest": 8, "default": 2, "rectangular": true})
-    );
+    assert!(one["default_sampling"] == json!({"temperature": 0.5, "top_p": 0.75}));
+    let sizes = json!({"step": 2, "largest": 8, "default": 2, "rectangular": true});
+    assert_eq!(one["image_sizes"], sizes);
     let img_only = crate::mocks::loaded_as(&mock, |m| {
         (m.generator, m.embed, m.decide) = (None, None, None);
     });
     let (_, img) = json(&img_only, "/v1/models/m", None);
-    assert!(img["image"] == true && img.get("max_model_len").is_none());
-    assert!(img.get("context_length").is_none() && img.get("chat").is_none());
+    assert!(img["image"] == true && absent(&img, "max_model_len context_length chat"));
 }
 #[test]
 fn retrieve_model() {
@@ -522,22 +470,15 @@ fn retrieve_model() {
     assert_eq!(json(&empty, "/v1/models/m", None).0, 503);
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let (status, found) = json(&slot, "/v1/models/m", None);
-    assert_eq!(status, 200);
-    assert_eq!(found["id"], "m");
-    assert_eq!(found["object"], "model");
+    assert!(status == 200 && found["id"] == "m" && found["object"] == "model");
     assert_eq!(found["max_model_len"], 16);
     let (status, decoded) = json(&slot, "/v1/models/%6D", None);
-    assert_eq!(status, 200);
-    assert_eq!(decoded["id"], "m");
+    assert!(status == 200 && decoded["id"] == "m");
     let (status, missing) = json(&slot, "/v1/models/other", None);
-    assert_eq!(status, 404);
-    assert_eq!(missing["error"]["type"], "NotFoundError");
-    assert_eq!(missing["error"]["param"], "model");
+    let error = &missing["error"];
+    assert!(status == 404 && error["type"] == "NotFoundError" && error["param"] == "model");
     let (status, card) = json(&crate::fixtures::glm53v(&[], None), "/v1/models/m", None);
-    assert_eq!(
-        (status, &card["vision"], &card["vision_model"]),
-        (200, &json!(true), &json!("glm53v"))
-    );
+    assert!(status == 200 && card["vision"] == true && card["vision_model"] == "glm53v");
     let reordered = crate::reorder_images(vec![vec![1], vec![2]], &[1, 0]).unwrap();
     assert_eq!(reordered, vec![vec![2], vec![1]]);
 }
@@ -560,10 +501,8 @@ fn models_fault_routes() {
     assert_eq!(models_call(&models, None, "/version", None).0, 200);
     // Post-load crash flips `/health` from 200 to 500.
     let crashed = Fault::default();
-    let live = served(
-        loaded(&Arc::new(MockGenerator::default()), false),
-        crashed.clone(),
-    );
+    let up = loaded(&Arc::new(MockGenerator::default()), false);
+    let live = served(up, crashed.clone());
     assert_eq!(models_call(&live, None, "/health", None).0, 200);
     let _ = crashed.set(msg.into());
     let (status, body) = models_call(&live, None, "/health", None);

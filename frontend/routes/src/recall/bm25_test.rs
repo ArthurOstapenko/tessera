@@ -1,6 +1,5 @@
 use super::recall_test::{excerpt_of, filler, last_msg, run_recall, turns};
 use super::{RECALL_HEAD, RecallConfig, chunk_text};
-
 #[test]
 fn updates_and_expansion() {
     run_recall(
@@ -8,21 +7,13 @@ fn updates_and_expansion() {
         |c| (c.window_chars, c.top_k) = (120, 2),
         |rec| {
             let _ = rec.augment_prompt(&format!("{}Prior summary line?", filler(100, 40, "prior")));
-            let (p0, p1, p2) = (
-                filler(0, 6, "crate"),
-                filler(6, 6, "crate"),
-                filler(12, 6, "crate"),
-            );
+            let [p0, p1, p2] = [0, 6, 12].map(|off| filler(off, 6, "crate"));
             let p = format!(
                 "Policy quota for Meridian account is 100 units.\n\n{p0}Revised policy quota for Meridian account is 250 units.\n\n{p1}Final updated policy quota for Meridian account is 475 units.\n\n{p2}State the Meridian account policy quota?"
             );
             let ex = excerpt_of(&rec.augment_prompt(&p));
-            assert!(
-                ex.contains("475 units")
-                    && ex
-                        .find("250 units")
-                        .is_none_or(|i| i < ex.find("475 units").unwrap())
-            );
+            let last = ex.find("475 units").unwrap();
+            assert!(ex.find("250 units").is_none_or(|i| i < last));
             let (h0, h1) = (filler(20, 8, "harbor"), filler(30, 8, "harbor"));
             let qf = format!(
                 "Find the active callsign for Sector Omega.\n\n{h0}Dispatch confirms active callsign for Sector Omega is FALCON-9.\n\n{h1}Now answer the task requested at the very beginning."
@@ -40,12 +31,8 @@ fn updates_and_expansion() {
                 "--- SOURCE FILE: core/limits.py ---\n\n```python\n{pad_code}\nMAX_CHUNK = BASE_QUOTA_VAL * 2\n```"
             );
             let chunks = chunk_text(&big, 120);
-            assert!(
-                chunks.len() >= 2
-                    && chunks
-                        .iter()
-                        .all(|c| c.starts_with("--- SOURCE FILE: core/limits.py ---"))
-            );
+            let head = "--- SOURCE FILE: core/limits.py ---";
+            assert!(chunks.len() >= 2 && chunks.iter().all(|c| c.starts_with(head)));
             let pad = filler(0, 18, "daemon");
             let p = format!(
                 "Module core/limits.py defines constant QUOTA_LIM_X9 from BASE_SEED_K7.\n\nConstant BASE_SEED_K7 equals 64 in config table.\n\n{pad}Give the definition of QUOTA_LIM_X9 in core/limits.py?"
@@ -55,7 +42,6 @@ fn updates_and_expansion() {
         },
     );
 }
-
 #[test]
 fn recall_limits() {
     let tweaks: [fn(&mut RecallConfig); 2] = [|c| c.top_k = 1, |c| c.max_chars = 1];
@@ -80,7 +66,6 @@ fn recall_limits() {
         );
     }
 }
-
 #[test]
 fn think_and_history() {
     run_recall(
@@ -116,16 +101,12 @@ fn think_and_history() {
             rec.augment_messages(&mut msgs);
             let ex = excerpt_of(last_msg(&msgs));
             assert!(ex.contains("$1850") || ex.contains("$1425"));
-            assert!(super::bm25::asks_history(
-                "Give the orion_budget value originally?"
-            ));
-            assert!(!super::bm25::asks_history(
-                "Give the current orion_budget value?"
-            ));
+            use super::bm25::asks_history;
+            assert!(asks_history("Give the orion_budget value originally?"));
+            assert!(!asks_history("Give the current orion_budget value?"));
         },
     );
 }
-
 #[test]
 fn recall_tiers_gpu_scorer() {
     use super::{DiskRecall, RecallTier};
@@ -134,7 +115,6 @@ fn recall_tiers_gpu_scorer() {
     assert_eq!(RecallTier::parse("sysmem").unwrap(), RecallTier::Sysmem);
     assert_eq!(RecallTier::parse("gpu").unwrap(), RecallTier::Gpu);
     assert!(RecallTier::parse("tape").is_err());
-
     let mut cfg = RecallConfig::sysmem();
     cfg.window_turns = 2;
     let mem = DiskRecall::open(cfg.clone(), None, &Progress::default()).unwrap();
@@ -144,7 +124,6 @@ fn recall_tiers_gpu_scorer() {
     assert!(excerpt_of(last_msg(&m1)).contains("COBALT-7"));
     let st = mem.stats();
     assert_eq!((st.disk_bytes, st.disk_reads), (0, 0));
-
     cfg.tier = RecallTier::Gpu;
     let emb: super::EmbedFn = Box::new(|t| {
         Some(if t.contains("COBALT") || t.contains("secret") {
@@ -153,27 +132,20 @@ fn recall_tiers_gpu_scorer() {
             vec![0.0, 1.0, 0.0, 0.0]
         })
     });
-    let gpu = DiskRecall::open_with_settings(
-        cfg,
-        Some(emb),
-        Some(Settings::default()),
-        &Progress::default(),
-    )
-    .unwrap();
+    let (settings, progress) = (Some(Settings::default()), Progress::default());
+    let gpu = DiskRecall::open_with_settings(cfg, Some(emb), settings, &progress).unwrap();
     let mut m2 =
         turns("Primary vault code is COBALT-7.|Ok.|Mid.|Ok.|Recent.|Ok.|Share the secret?");
     gpu.augment_messages(&mut m2);
     assert!(excerpt_of(last_msg(&m2)).contains("COBALT-7"));
     assert!(gpu.inner.lock().unwrap().scorer.is_some());
-
     // Normalization, CJK bigrams, camelCase, and alternate tool tags.
     let toks = super::bm25::tokenize(
         "con\u{FB01}gure\u{00AD} getToolSchema \u{5546}\u{4E1A}\u{94F6}\u{884C}",
     );
-    assert!(toks.iter().any(|t| t == "configure"));
-    assert!(toks.iter().any(|t| t == "schema"));
-    assert!(toks.iter().any(|t| t == "\u{94F6}\u{884C}"));
-
+    for want in ["configure", "schema", "\u{94F6}\u{884C}"] {
+        assert!(toks.iter().any(|t| t == want), "{want}");
+    }
     let rec2 = DiskRecall::open(RecallConfig::sysmem(), None, &Progress::default()).unwrap();
     let alt_sys = concat!(
         "Rules.\n<available_tools>\n",
@@ -188,15 +160,12 @@ fn recall_tiers_gpu_scorer() {
     ];
     rec2.augment_messages(&mut m3);
     assert!(excerpt_of(last_msg(&m3)).contains("\"inspectCluster\""));
-
     // Inline parenthesized enumeration splitting.
     let clauses = super::bm25::split_sub_queries(
         "Check claims: (1) Alpha paper reports 25bps cut (2) Beta paper covers housing (3) Gamma paper tests spreads",
     );
     assert_eq!(clauses.len(), 4);
-    assert!(clauses[1].starts_with("(1) Alpha"));
-    assert!(clauses[3].starts_with("(3) Gamma"));
-
+    assert!(clauses[1].starts_with("(1) Alpha") && clauses[3].starts_with("(3) Gamma"));
     let mut idx = super::bm25::Bm25Index::default();
     let chains = [42u64];
     let scope = super::bm25::Scope {
@@ -235,13 +204,10 @@ fn recall_tiers_gpu_scorer() {
     assert!(p.contains(&10) && p.contains(&11));
     let (b2, c2): (Vec<_>, Vec<_>) = (0..10).enumerate().map(f).unzip();
     assert_eq!(g(&b2, &c2[..6], &c2, &v, None, 1.0, 0.2, 10).len(), 8);
-
     let empty = super::bm25::Bm25Index::default();
-    assert!(
-        !empty
-            .assess_confidence("zephyr", scope, Some(0.1))
-            .needs_query_expansion
-    );
+    let expands =
+        |i: &super::bm25::Bm25Index, q, c| i.assess_confidence(q, scope, c).needs_query_expansion;
+    assert!(!expands(&empty, "zephyr", Some(0.1)));
     for (q, c, e) in [
         ("helios backup\n\nunseen tail", Some(0.2), false),
         ("helios zephyr zephyr ox", Some(0.42), true),
@@ -249,6 +215,6 @@ fn recall_tiers_gpu_scorer() {
         ("helios backup zephyr", Some(0.2), false),
         ("helios zephyr", None, true),
     ] {
-        assert_eq!(idx.assess_confidence(q, scope, c).needs_query_expansion, e);
+        assert_eq!(expands(&idx, q, c), e, "{q}");
     }
 }

@@ -30,44 +30,28 @@ fn responses_crud_and_chain() {
     let (status, first) = post(req);
     assert_eq!(status, 200, "{first}");
     let id = first["id"].as_str().unwrap().to_string();
-    assert_eq!(
-        (first["object"].as_str(), first["status"].as_str()),
-        (Some("response"), Some("completed"))
-    );
+    assert!(first["object"] == "response" && first["status"] == "completed");
     assert!(id.starts_with("resp_") && first["output"][0]["content"][0]["text"] == "hello");
     assert_eq!(first["metadata"]["k"], "v");
     let (gs, got) = get(&format!("/v1/responses/{id}"));
     assert_eq!((gs, got["id"].as_str()), (200, Some(id.as_str())));
     let (cs, second) = post(json!({"model": "m", "previous_response_id": id, "input": "next"}));
     let id2 = second["id"].as_str().unwrap();
-    assert_eq!(
-        (cs, second["previous_response_id"].as_str()),
-        (200, Some(id.as_str()))
-    );
+    assert!(cs == 200 && second["previous_response_id"] == id.as_str());
     let (is, items) = get(&format!("/v1/responses/{id2}/input_items"));
-    assert_eq!(
-        (is, items["object"].as_str(), items["has_more"].as_bool()),
-        (200, Some("list"), Some(false))
-    );
+    assert!(is == 200 && items["object"] == "list" && items["has_more"] == false);
     assert_eq!(items["data"].as_array().unwrap().len(), 3);
     let (_, temp) = post(json!({"model": "m", "input": "ephemeral", "store": false}));
-    assert_eq!(
-        get(&format!("/v1/responses/{}", temp["id"].as_str().unwrap())).0,
-        404
-    );
+    let temp_id = temp["id"].as_str().unwrap();
+    assert_eq!(get(&format!("/v1/responses/{temp_id}")).0, 404);
     let del_path = format!("/v1/responses/{id}");
     let (ds, del) = send_json((&slot, &store), "DELETE", &del_path, None);
-    assert_eq!(
-        (ds, del["deleted"].as_bool(), del["object"].as_str()),
-        (200, Some(true), Some("response.deleted"))
-    );
+    assert!(ds == 200 && del["deleted"] == true && del["object"] == "response.deleted");
     assert_eq!(get(&del_path).0, 404);
+    let missing = json!({"model": "m", "previous_response_id": "missing", "input": "a"});
     for (bad_body, want) in [
         (json!({"model": "x", "input": "a"}), 404),
-        (
-            json!({"model": "m", "previous_response_id": "missing", "input": "a"}),
-            400,
-        ),
+        (missing, 400),
         (json!({"model": "m", "input": "a", "background": true}), 400),
     ] {
         assert_eq!(post(bad_body).0, want);
@@ -82,12 +66,8 @@ fn responses_tools_and_stream() {
         {"type": "function_call_output", "call_id": "c1", "output": "ok"}
     ]);
     let (msgs, imgs) = to_messages(None, history.as_array().unwrap()).unwrap();
-    let got = (
-        msgs.len(),
-        msgs[0].role.as_str(),
-        msgs[1].reasoning.as_deref(),
-    );
-    assert!(imgs.is_empty() && got == (3, "system", Some("plan")) && msgs[2].role == "tool");
+    assert!(imgs.is_empty() && msgs.len() == 3 && msgs[0].role == "system");
+    assert!(msgs[1].reasoning.as_deref() == Some("plan") && msgs[2].role == "tool");
     let pieces = [
         "<think>plan</think>",
         "<tool_call>save\n<arg_key>body</arg_key><arg_value>",
@@ -107,10 +87,7 @@ fn responses_tools_and_stream() {
     });
     let (status, whole) = send_json((&slot, &store), "POST", "/v1/responses", Some(body.clone()));
     let (o0, o1) = (&whole["output"][0], &whole["output"][1]);
-    assert_eq!(
-        (status, o0["type"].as_str(), o1["type"].as_str()),
-        (200, Some("reasoning"), Some("function_call"))
-    );
+    assert!(status == 200 && o0["type"] == "reasoning" && o1["type"] == "function_call");
     assert_eq!(o1["name"], "save");
     let mut streamed = body;
     streamed["stream"] = Value::Bool(true);
@@ -189,11 +166,8 @@ fn model_sampling_fills() {
     ];
     for (path, mut body) in routes {
         let s = heard(&slot, path, body.clone()).sampling;
-        assert_eq!(
-            (s.temperature, s.think_temperature, s.top_p),
-            (0.6, Some(0.9), 0.9)
-        );
-        assert_eq!((s.top_k, s.min_p), (20, 0.05));
+        assert!((s.temperature, s.think_temperature, s.top_p) == (0.6, Some(0.9), 0.9));
+        assert!((s.top_k, s.min_p) == (20, 0.05));
         body["temperature"] = Value::Null;
         if path == "/v1/chat/completions" {
             body["chat_template_kwargs"] = json!({"enable_thinking":false});
@@ -201,15 +175,10 @@ fn model_sampling_fills() {
         assert_eq!(heard(&slot, path, body.clone()).sampling, s);
         (body["temperature"], body["top_k"]) = (json!(0), json!(-1));
         let s = heard(&slot, path, body.clone()).sampling;
-        assert_eq!(
-            (s.temperature, s.think_temperature, s.top_k),
-            (0.0, None, 0)
-        );
+        assert!((s.temperature, s.think_temperature, s.top_k) == (0.0, None, 0));
         body["think_temperature"] = json!(1.0);
-        assert_eq!(
-            heard(&slot, path, body.clone()).sampling.think_temperature,
-            Some(1.0)
-        );
+        let s = heard(&slot, path, body.clone()).sampling;
+        assert_eq!(s.think_temperature, Some(1.0));
         body["think_temperature"] = json!(-0.1);
         assert_eq!(crate::mocks::call(&slot, path, Some(body)).0, 400, "{path}");
     }
@@ -293,15 +262,11 @@ fn responses_unclosed_thinking() {
     let sreq = json!({"model": "m", "input": "hi", "stream": true});
     let (ss, sse) = send((&stop, &store), "POST", "/v1/responses", Some(sreq));
     let evs = events(&sse);
-    let r = &evs
-        .iter()
-        .find(|v| v["type"] == "response.completed")
-        .unwrap()["response"];
-    assert!(ss == 200 && r["output"][0]["type"] == "reasoning");
-    assert_eq!(
-        (r["output"][0]["content"][0]["text"].as_str(), rtok(r)),
-        (Some("Direct answer."), Some(2))
-    );
+    let done = evs.iter().find(|v| v["type"] == "response.completed");
+    let r = &done.unwrap()["response"];
+    let out = &r["output"][0];
+    assert!(ss == 200 && out["type"] == "reasoning" && rtok(r) == Some(2));
+    assert_eq!(out["content"][0]["text"], "Direct answer.");
 }
 #[test]
 fn responses_input_image() {
