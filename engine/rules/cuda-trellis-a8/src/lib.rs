@@ -41,7 +41,7 @@ macro_rules! a8_knobs {
             a8_scale = 0, knob 0..=1;
             a8_chain = 1, knob 0..=1;
             a8_fuse = 1, knob 0..=1;
-            a8_fuse = 0, rows 513..=u64::MAX, chip "sm_121";
+            a8_fuse = 0, rows 513..=1024, chip "sm_121";
             a8_norm_min_rows = 128, knob 1..=65536;
         }
     )*};
@@ -119,18 +119,24 @@ pub fn chain_enabled(tree: &Tree, m: usize) -> bool {
 /// Fused A8 prep toggle and minimum rows for norm absorption.
 pub fn fuse_cfg(tree: &Tree, m: usize) -> (bool, usize) {
     let rows = tree.size(DimName::Rows).unwrap_or(m as u64);
-    let t = TurnedA8::at(
-        &tree.knobs,
-        Target {
-            rows,
-            chip: &tree.chip,
-        },
-    );
-    (t.a8_fuse() != 0, t.a8_norm_min_rows())
+    let target = Target {
+        rows,
+        chip: &tree.chip,
+    };
+    let t = TurnedA8::at(&tree.knobs, target);
+    let user_set = tree
+        .knobs
+        .lookup_at("trellis_turned", "a8_fuse", &target)
+        .is_some();
+    let token_big = !user_set && t.a8_scale() == 0 && rows > 512 && tree.chip.starts_with("sm_121");
+    (t.a8_fuse() != 0 && !token_big, t.a8_norm_min_rows())
 }
 
 /// Output byte threshold above which `a8_prep` streams stores past L2.
 pub(crate) const STREAM_BYTES: usize = 20 << 20;
+
+/// Input byte threshold for streaming `x` loads past L2.
+pub(crate) const EVICT_X_BYTES: usize = 12 << 20;
 
 /// Int8 prep draft, or `plain` when A8 is off.
 pub fn prep_or(
@@ -146,6 +152,10 @@ pub fn prep_or(
     let (m, k, x_bf16) = (d.m, d.k, d.x_bf16);
     let single = mode == 1 && (k / BLOCK) <= MAX_SINGLE_NBLK;
     let stream_out = m.saturating_mul(k) >= STREAM_BYTES;
+    let x_bytes = m
+        .saturating_mul(k)
+        .saturating_mul(if x_bf16 { 2 } else { 4 });
+    let evict_x = x_bytes >= EVICT_X_BYTES;
     let prep = A8Prep {
         m,
         k,
@@ -154,6 +164,7 @@ pub fn prep_or(
         min_blocks,
         single,
         stream_out,
+        evict_x,
     };
     Draft::new(prep, reads, xpre_len(m, k, mode, single))
 }
@@ -250,6 +261,9 @@ fn prep_defs(p: &A8Prep) -> Vec<(&'static str, usize)> {
     if p.stream_out {
         defs.push(("A8_PREP_STREAM", 1));
     }
+    if p.evict_x {
+        defs.push(("A8_PREP_EVICT_X", 1));
+    }
     if let Some(v) = p.min_blocks {
         defs.push(("A8_PREP_BLK", v as usize));
     }
@@ -269,7 +283,7 @@ fn prep_defs(p: &A8Prep) -> Vec<(&'static str, usize)> {
     source = a8_source_with("a8_prep", prep_defs(self)),
     launches = prep_launches,
     load = prep_load,
-    load_key = tessera_lower::load_key((self.m, self.k, self.mode, self.x_bf16, self.min_blocks, self.single, self.stream_out)),
+    load_key = tessera_lower::load_key((self.m, self.k, self.mode, self.x_bf16, self.min_blocks, self.single, self.stream_out, self.evict_x)),
     shared,
     unproven,
 )]
@@ -281,6 +295,7 @@ struct A8Prep {
     min_blocks: Option<u32>,
     single: bool,
     stream_out: bool,
+    evict_x: bool,
 }
 
 fn prep_accepts(p: &A8Prep, input: usize, form: &dyn Stored) -> bool {

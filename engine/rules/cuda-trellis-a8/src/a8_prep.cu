@@ -8,6 +8,8 @@ using namespace tessera;
 #ifndef A8_PREP_BLK
 #if defined(A8_SINGLE_NBLK) && A8_SINGLE_NBLK > 8
 #define A8_PREP_BLK 2
+#elif A8_GRAN == 2
+#define A8_PREP_BLK 6
 #else
 #define A8_PREP_BLK 4
 #endif
@@ -15,7 +17,7 @@ using namespace tessera;
 
 // Loads, scales and rotates four inputs of row `R`.
 #define A8_ROT_ROW(V, R)                                        \
-    trellis::load_x4(x + u64(R) * k + col, V);                  \
+    a8::load_x4_prep(x + u64(R) * k + col, V);                  \
     V[0] *= sc[0]; V[1] *= sc[1]; V[2] *= sc[2]; V[3] *= sc[3]; \
     trellis::wht128(V, trellis::INV_SQRT128)
 

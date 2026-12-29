@@ -1,6 +1,6 @@
 //! Fused norm and multi-suh int8 activation prep kernel.
 
-use crate::{A8_CUH, STREAM_BYTES, TILE_WORDS};
+use crate::{A8_CUH, EVICT_X_BYTES, STREAM_BYTES, TILE_WORDS};
 use tessera_device::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_device::{f32_only, io_defs};
 use tessera_graph::Order;
@@ -40,6 +40,11 @@ fn fused_slot_words(m: usize, k: usize, mode: u32) -> usize {
 pub fn fused_prep_draft(spec: FusedSpec, reads: Vec<Read>) -> Draft {
     let out_bytes = spec.count * spec.m.saturating_mul(spec.k);
     let stream_out = out_bytes >= STREAM_BYTES;
+    let x_bytes = spec
+        .m
+        .saturating_mul(spec.k)
+        .saturating_mul(if spec.x_bf16 { 2 } else { 4 });
+    let evict_x = x_bytes >= EVICT_X_BYTES;
     let kernel = A8PrepFused {
         m: spec.m,
         k: spec.k,
@@ -49,6 +54,7 @@ pub fn fused_prep_draft(spec: FusedSpec, reads: Vec<Read>) -> Draft {
         flags: spec.flags,
         x_bf16: spec.x_bf16,
         stream_out,
+        evict_x,
         min_blocks: spec.min_blocks,
     };
     Draft::new(
@@ -127,6 +133,9 @@ fn fused_defs(p: &A8PrepFused) -> Vec<(&'static str, usize)> {
     if p.stream_out {
         defs.push(("A8_PREP_STREAM", 1));
     }
+    if p.evict_x {
+        defs.push(("A8_PREP_EVICT_X", 1));
+    }
     if let Some(v) = p.min_blocks {
         defs.push(("A8_PREP_BLK", v as usize));
     }
@@ -148,7 +157,7 @@ fn fused_defs(p: &A8PrepFused) -> Vec<(&'static str, usize)> {
     load = fused_load,
     load_key = tessera_lower::load_key((
         self.m, self.k, self.mode, self.count, self.flags, self.x_bf16,
-        self.stream_out, self.min_blocks,
+        self.stream_out, self.evict_x, self.min_blocks,
     )),
     shared,
     unproven,
@@ -162,6 +171,7 @@ struct A8PrepFused {
     flags: u32,
     x_bf16: bool,
     stream_out: bool,
+    evict_x: bool,
     min_blocks: Option<u32>,
 }
 

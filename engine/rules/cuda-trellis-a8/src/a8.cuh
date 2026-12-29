@@ -355,13 +355,33 @@ static __device__ __forceinline__ u32 q2(float a, float b, float s) {
     return (u32(qa) & 0xFFu) | ((u32(qb) & 0xFFu) << 8u);
 }
 
+// Loads four prep inputs, streaming past L2 when large.
+static __device__ __forceinline__ void load_x4_prep(const trellis::x_t* p, float v[4]) {
+#if defined(A8_PREP_EVICT_X) && A8_PREP_EVICT_X && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(X_BF16)
+    uint2 w;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(w.x), "=r"(w.y) : "l"(p));
+    v[0] = __uint_as_float(w.x << 16u);
+    v[1] = __uint_as_float(w.x & 0xFFFF0000u);
+    v[2] = __uint_as_float(w.y << 16u);
+    v[3] = __uint_as_float(w.y & 0xFFFF0000u);
+#else
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]) : "l"(p));
+#endif
+#else
+    trellis::load_x4(p, v);
+#endif
+}
+
 // Quantizes one warp-held row into a tile row.
 static __device__ __forceinline__ float store_row(u32* tile, u32 row, u32 lane, const float v[4], float amax) {
     float s = amax > 0.0f ? 127.0f / amax : 0.0f;
-    u32 q = lane & 3u, c = (q & 1u) << 1u, w = ((((lane >> 3u) << 5u) + (row << 2u) + c) << 1u) + ((lane >> 2u) & 1u);
-    u16* t16 = reinterpret_cast<u16*>(tile);
-    t16[(w << 1u) + (q >> 1u)] = u16(q2(v[0], v[1], s));
-    t16[((w + 2u) << 1u) + (q >> 1u)] = u16(q2(v[2], v[3], s));
+    u32 p0 = q2(v[0], v[1], s), p1 = q2(v[2], v[3], s);
+    u32 p0m = trellis::shfl_xor(p0, 2), p1m = trellis::shfl_xor(p1, 2);
+    u32 q = lane & 3u, hi = q >> 1u;
+    u32 w = ((((lane >> 3u) << 5u) + (row << 2u) + ((q & 1u) << 1u)) << 1u) + ((lane >> 2u) & 1u);
+    tile[w + (hi << 1u)] = hi ? (p1m | (p1 << 16u)) : (p0 | (p0m << 16u));
     return amax / 127.0f;
 }
 
