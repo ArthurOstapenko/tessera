@@ -65,30 +65,17 @@ fn prep_a8_fuse() {
     };
     let (pair, ln) = (fuse_test_graph(0, 512, 512), fuse_test_graph(1, 512, 512));
     let wide = fuse_test_graph(0, 4096, 512);
-    let on = ["trellis_turned:a8_scale=1"];
-    let off = ["trellis_turned:a8_scale=1", "trellis_turned:a8_fuse=0"];
+    let on = &["trellis_turned:a8_scale=1"][..];
+    let off = &["trellis_turned:a8_scale=1", "trellis_turned:a8_fuse=0"][..];
+    let (a8_pair, a8_ln) = ("trellis_prep_a8_pair", "trellis_prep_a8_ln");
     for (g, m, arch, ks, name, want) in [
-        (&pair, 128, "sm_121", &on[..], "trellis_prep_a8_pair", true),
-        (&ln, 128, "sm_121", &on[..], "trellis_prep_a8_ln", true),
-        (&wide, 128, "sm_121", &[][..], "trellis_prep_a8_pair", false),
-        (&wide, 128, "sm_121", &on[..], "trellis_prep_a8_pair", true),
-        (
-            &pair,
-            128,
-            "sm_121",
-            &off[..],
-            "trellis_prep_a8_pair",
-            false,
-        ),
-        (
-            &pair,
-            1024,
-            "sm_121",
-            &on[..],
-            "trellis_prep_a8_pair",
-            false,
-        ),
-        (&pair, 1024, "sm_120", &on[..], "trellis_prep_a8_pair", true),
+        (&pair, 128, "sm_121", on, a8_pair, true),
+        (&ln, 128, "sm_121", on, a8_ln, true),
+        (&wide, 128, "sm_121", &[][..], a8_pair, false),
+        (&wide, 128, "sm_121", on, a8_pair, true),
+        (&pair, 128, "sm_121", off, a8_pair, false),
+        (&pair, 1024, "sm_121", on, a8_pair, false),
+        (&pair, 1024, "sm_120", on, a8_pair, true),
     ] {
         assert_eq!(run(g, m, arch, ks).contains(&name), want);
     }
@@ -145,14 +132,8 @@ fn rms_turned() -> Graph {
         Dim::fixed(Ffn, 4096),
     ];
     let m = tessera_trace::Model::new(dims);
-    let ty = TensorType::new([Rows, Hidden], F32);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty,
-        }],
-    );
+    let (role, ty) = (Role::Logits, TensorType::new([Rows, Hidden], F32));
+    let [x] = m.entry(EntryKind::Forward, [Port { role, ty }]);
     m.finish([(Role::Logits, &turn_mat(&m, &x.rms(1e-6)))])
 }
 
@@ -160,7 +141,6 @@ fn rms_turned() -> Graph {
 fn rms_launch_knobs() {
     use tessera_lower::{Compute, Knobs};
     use tessera_rule_cases::testing::trellis::{assert_entries, gb10, has_def, low, pinned};
-
     let bad = "prep_rms=2 prep_rms_min_blocks=0 prep_rms_min_blocks=7 \
         prep_rms_unroll=0 prep_rms_unroll=9 m1f_db=2";
     for s in bad.split(' ') {
@@ -203,7 +183,6 @@ fn rms_prep_exact() {
     use tessera_rule_cases::testing::trellis::{entry_of, live_fp16_cuda, low, pinned, set_knobs};
     use tessera_run::open;
     use tessera_testkit::Noise;
-
     let Some((settings, gpu)) = live_fp16_cuda() else {
         return;
     };
@@ -212,14 +191,10 @@ fn rms_prep_exact() {
         .clone()
         .with_compute(Compute::Exact)
         .pinned(bf16_pins("trellis_k4_rot"));
+    let g2 = fuse_test_graph(0, 512, 512);
     let cases = [
         (rms_turned(), single, "trellis_prep_rms", "dtr_prep_rms_f16"),
-        (
-            fuse_test_graph(0, 512, 512),
-            pair,
-            "trellis_prep_rms2",
-            "dtr_prep_rms2_f16",
-        ),
+        (g2, pair, "trellis_prep_rms2", "dtr_prep_rms2_f16"),
     ];
     for (g, dev, name, entry) in cases {
         let run = |knob, want| {
@@ -228,11 +203,8 @@ fn rms_prep_exact() {
             set_knobs(&mut d, "trellis_turned", ks);
             // Use 64 rows to avoid unwritten tile padding.
             let plan = low(&g, 64, &d);
-            let i = plan
-                .steps
-                .iter()
-                .position(|s| s.kernel.name() == name)
-                .unwrap();
+            let i = plan.steps.iter().position(|s| s.kernel.name() == name);
+            let i = i.unwrap();
             assert_eq!(entry_of(&plan.steps[i]), want);
             let (reads, out) = (plan.steps[i].reads.clone(), plan.steps[i].write);
             let (mut r, mut rng) = (open(plan, &settings).unwrap(), Noise(0xF05E_2B8B));
@@ -242,14 +214,10 @@ fn rms_prep_exact() {
             r.submit(i..i + 1).unwrap();
             r.read(out).unwrap()
         };
-        let (b, r) = (
-            run("prep_rms=0", "dtr_prep_fused_f16"),
-            run("prep_rms=1", entry),
-        );
-        assert!(
-            b.bytes().iter().any(|&v| v != 0) && b.bytes() == r.bytes(),
-            "{entry}"
-        );
+        let b = run("prep_rms=0", "dtr_prep_fused_f16");
+        let r = run("prep_rms=1", entry);
+        let same = b.bytes().iter().any(|&v| v != 0) && b.bytes() == r.bytes();
+        assert!(same, "{entry}");
     }
 }
 
@@ -259,7 +227,6 @@ fn mix_norm_skip() {
     use tessera_lower::{Compute, form::ActDtype};
     use tessera_rule_cases::testing::trellis::{gb10, gpu_platform, low, pinned};
     use tessera_trace::{Model, Norm, Vector};
-
     // Bits: 1 dual, 2 root mix, 4 centered.
     let build = |k, n, mode: u8| {
         let sd = tessera_graph::DimName::named("Streams");
@@ -303,13 +270,8 @@ fn mix_norm_skip() {
     let k6 = dev(gb10(), Compute::Bf16, "trellis_k6_mul1_f16");
     let k4 = dev(gb10(), Compute::Exact, "trellis_k4");
     let sm = k6.clone().on(sm120("sm_120", 170, 1502e9));
-    let rp = gpu_platform(
-        ["rocm", "gfx1151", "gfx1151"],
-        40,
-        256e9,
-        [64 << 10; 2],
-        false,
-    );
+    let ids = ["rocm", "gfx1151", "gfx1151"];
+    let rp = gpu_platform(ids, 40, 256e9, [64 << 10; 2], false);
     let rocm = k4.clone().on(rp);
     let mut a8 = dev(gb10(), Compute::Bf16, "trellis_k4_pmul1x_f16");
     a8.pins.act_dtypes.dense = ActDtype::Int8;

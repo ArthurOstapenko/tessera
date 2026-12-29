@@ -38,10 +38,9 @@ fn picked_group_default() {
 
 #[test]
 fn ptr_group_large_buckets() {
-    let Some(settings) = cuda_runs() else {
-        return;
-    };
-    let Some(platform) = probe_platform(&settings) else {
+    let (Some(settings), Some(platform)) =
+        (cuda_runs(), cuda_runs().and_then(|s| probe_platform(&s)))
+    else {
         return;
     };
     let mut rng = Noise(0x512E_A771);
@@ -50,20 +49,16 @@ fn ptr_group_large_buckets() {
     // Cover multi-chunk SMEM and global scratch bucket counts.
     for count in [256usize, 512, 1023, 1024] {
         let case = PickedCase::plain([count, TOP_K, 128, 128], "trellis_k3_pmcgx");
-        let g = case.graph();
-        let fix = case.fixture(&mut rng);
+        let (g, fix) = (case.graph(), case.fixture(&mut rng));
         // Spread ids across chunks, clustered experts, and boundary buckets.
-        let mut ids = Vec::with_capacity(M * TOP_K);
-        for i in 0..(M * TOP_K) {
-            let e = match i % 5 {
-                0 => 0u32,
-                1 => 255.min(count - 1) as u32,
-                2 => 256.min(count - 1) as u32,
-                3 => (count - 1) as u32,
-                _ => ((i * 73 + 17) % count) as u32,
-            };
-            ids.push(e);
-        }
+        let id = |i: usize| match i % 5 {
+            0 => 0,
+            1 => 255.min(count - 1),
+            2 => 256.min(count - 1),
+            3 => count - 1,
+            _ => (i * 73 + 17) % count,
+        };
+        let ids = (0..M * TOP_K).map(|i| id(i) as u32).collect();
         let inputs = case.inputs(M, Some(ids), &mut rng);
         let want = fix.want(&g, &inputs);
         let dev = Device::default()
@@ -71,10 +66,8 @@ fn ptr_group_large_buckets() {
             .with_compute(Compute::Exact)
             .pinned(Pins::default().pin("w", fix.form));
         let plan = low(&g, M as u64, &dev);
-        assert!(
-            entries(&plan, |_| true).contains(&"ptr_group"),
-            "count={count} expected ptr_group"
-        );
+        let grouped = entries(&plan, |_| true).contains(&"ptr_group");
+        assert!(grouped, "count={count} expected ptr_group");
         let got = fix.run(plan, &settings, &inputs);
         let (cos, diff) = (cosine_f32(&got, &want), max_abs_diff(&got, &want));
         assert!(cos >= 0.9999, "count={count}: cos={cos} max_abs={diff}");
@@ -137,13 +130,9 @@ extern "C" __global__ void check_sw(float* out) {
     step.reads.clear();
     plan.steps = vec![step];
     let mut runner = open(plan, &settings).unwrap();
-    runner
-        .load(0, Tensor::f32(vec![6, 1], vec![0.0; 6]).view())
-        .unwrap();
-    let out = runner
-        .run(&[Tensor::f32(vec![n, 1], vec![0.0; n]).view()])
-        .unwrap()
-        .remove(0);
+    let zeros = |rows: usize| Tensor::f32(vec![rows, 1], vec![0.0; rows]);
+    runner.load(0, zeros(6).view()).unwrap();
+    let out = runner.run(&[zeros(n).view()]).unwrap().remove(0);
     let got = out.floats().unwrap();
     assert_eq!(trellis::Codebook::Mul1.weight_at(167, 0), -2.0);
     for st in 0..n as u32 {
@@ -167,12 +156,8 @@ fn cuda_mix_bf16_cancel() {
         return;
     };
     let base_dev = Device::guess(&settings);
-    if base_dev
-        .platform
-        .row
-        .as_ref()
-        .is_none_or(|r| r.mxfp8_tile.is_none())
-    {
+    let row = base_dev.platform.row.as_ref();
+    if row.is_none_or(|r| r.mxfp8_tile.is_none()) {
         return;
     }
     let m = 24usize;
@@ -220,11 +205,8 @@ fn ptr_group_par_parity() {
     let dev = pinned(&plat, Compute::Bf16, "trellis_k3_pmcgx");
     let group_step = |g: &Graph, m: u64, d: &Device| -> (String, usize) {
         let p = low(g, m, d);
-        let s = p
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "picked_trellis_group")
-            .unwrap();
+        let group = |s: &&tessera_lower::Step| s.kernel.name() == "picked_trellis_group";
+        let s = p.steps.iter().find(group).unwrap();
         (
             s.kernel.source().entry().to_string(),
             s.kernel.launches(s).len(),
@@ -232,16 +214,13 @@ fn ptr_group_par_parity() {
     };
     let g_small = picked_trellis([288, 16, 256, 256], true, true, 0);
     assert_eq!(group_step(&g_small, 1024, &dev), ("ptr_group".into(), 1));
-    assert_eq!(
-        group_step(&g_small, 2048, &dev),
-        ("ptr_group_par".into(), 3)
-    );
+    let par = group_step(&g_small, 2048, &dev);
+    assert_eq!(par, ("ptr_group_par".into(), 3));
     let mut dev_1 = dev.clone();
     set_knobs(&mut dev_1, "picked_trellis", ["group_par_blocks=1"]);
     assert_eq!(group_step(&g_small, 2048, &dev_1), ("ptr_group".into(), 1));
     let g_big = picked_trellis([1024, 16, 256, 256], true, true, 0);
     assert_eq!(group_step(&g_big, 2048, &dev), ("ptr_group".into(), 1));
-
     let (Some(settings), Some(platform)) =
         (cuda_runs(), cuda_runs().and_then(|s| probe_platform(&s)))
     else {
@@ -272,11 +251,8 @@ fn ptr_group_par_parity() {
         for nblk in [16usize, 64] {
             let mut par_d = base.clone();
             let k = format!("group_par_blocks={nblk}");
-            set_knobs(
-                &mut par_d,
-                "picked_trellis",
-                ["group_par_min_rows=4096", k.as_str()],
-            );
+            let ks = ["group_par_min_rows=4096", k.as_str()];
+            set_knobs(&mut par_d, "picked_trellis", ks);
             let p_par = low(&g, m as u64, &par_d);
             assert!(entries(&p_par, |_| true).contains(&"ptr_group_par"));
             let got = fix.run(p_par, &settings, &inputs);

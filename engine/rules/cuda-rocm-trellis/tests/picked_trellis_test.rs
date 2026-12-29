@@ -12,7 +12,7 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Weight, explain};
 use tessera_rule_cases::testing::trellis::{
     MoeSpec, PickedCase, PickedFix, entries, entry_of, first_out, gpu_platform, live_cuda, low,
-    moe_dev, moe_graph, pack_form, pinned, scope_node, scoped_recipe, sm120,
+    moe_dev, moe_graph, moe_in, pack_form, pinned, scope_node, scoped_recipe, sm120,
 };
 use tessera_rule_cases::testing::trellis_graphs::picked_softcap_graph;
 use tessera_run::open;
@@ -78,15 +78,10 @@ fn cuda_picked_trellis_selection() {
         let (turned, repeat) = (flags != 2, flags != 0);
         let g = picked_trellis([128, 8, 2304, 1152], turned, repeat, post);
         let dev = pinned(&cuda, Compute::Exact, fname);
-        let step = low(&g, 1, &dev)
-            .steps
-            .into_iter()
-            .find(|s| s.rule == "picked_trellis");
-        assert_eq!(
-            entry_of(&step.unwrap()),
-            want_entry,
-            "{fname} {turned} {post}"
-        );
+        let plan = low(&g, 1, &dev);
+        let step = plan.steps.iter().find(|s| s.rule == "picked_trellis");
+        let got = entry_of(step.unwrap());
+        assert_eq!(got, want_entry, "{fname} {turned} {post}");
         let r = explain(&g, 0, &[(Rows, 1)], &dev).unwrap();
         assert!(!r.has_fallbacks(), "{fname}: {}", r.format(10));
     }
@@ -167,12 +162,8 @@ fn cuda_prefill_exact_override() {
     let cuda = cuda_platform();
     let form = named("trellis_mix_pmcgx").unwrap();
     let mut g = picked_softcap_graph([128, 8, 2304, 1152], true, 3, 25.0);
-    let mm_idx = g
-        .nodes
-        .iter()
-        .position(|n| n.op == Op::Matmul)
-        .expect("missing Matmul");
-    scope_node(&mut g, NodeId(mm_idx as u32));
+    let mm_idx = g.nodes.iter().position(|n| n.op == Op::Matmul);
+    scope_node(&mut g, NodeId(mm_idx.expect("missing Matmul") as u32));
     let recipe = scoped_recipe(Pins::default().pin("w", form), Compute::Exact);
     let dev = Device::default().on(cuda).with(&recipe);
     let plan = low(&g, 2048, &dev);
@@ -205,12 +196,12 @@ fn cuda_prefill_mix_axis0() {
     let dev_pf = dev.favoring("picked_trellis_prefill");
     // Positive Mix(1) fuses down+Mix and reports Order::Any.
     let plan1 = low(&moe_mix_graph(8, 4, 1, false, false), 512, &dev_pf);
-    assert_eq!(plan1.steps.last().unwrap().rule, "picked_trellis_prefill");
-    assert_eq!(
-        plan1.steps.last().unwrap().kernel.order(),
-        tessera_graph::Order::Any
-    );
     use tessera_graph::Order::{Any, PerConfig};
+    let last = plan1.steps.last().unwrap();
+    assert_eq!(
+        (last.rule, last.kernel.order()),
+        ("picked_trellis_prefill", Any)
+    );
     let orders: Vec<_> = plan1
         .steps
         .iter()
@@ -272,32 +263,23 @@ fn cuda_prefill_mix_axis0() {
     let dev_gpu = moe_dev(&platform, Compute::Bf16, "trellis_k3_pmcgx", true);
     let dev_gpu = dev_gpu.favoring("picked_trellis_prefill");
     let run_mix = |top_k: usize| -> Vec<f32> {
-        let plan = low(
-            &moe_mix_graph(experts, top_k, 1, true, true),
-            m as u64,
-            &dev_gpu,
-        );
+        let g = moe_mix_graph(experts, top_k, 1, true, true);
+        let plan = low(&g, m as u64, &dev_gpu);
         let entries = entries(&plan, |_| true);
         for pat in ["ptr_prep2_bf16", "_yb", "_ob", "_mwb", "ptr_cast_bf16"] {
-            assert!(
-                entries.iter().any(|e| e.ends_with(pat)),
-                "{pat} in {entries:?}"
-            );
+            let hit = entries.iter().any(|e| e.ends_with(pat));
+            assert!(hit, "{pat} in {entries:?}");
         }
         assert!(!plan.steps.iter().any(|s| s.rule == "mean"), "{entries:?}");
         let mut runner = open(plan, &settings).unwrap();
         for (i, w) in ws.iter().enumerate() {
-            runner
-                .load_weight((i * 3) as u32, &Weight::Packed(form_k3, w.clone()))
-                .unwrap();
+            let packed = Weight::Packed(form_k3, w.clone());
+            runner.load_weight((i * 3) as u32, &packed).unwrap();
             runner.load((i * 3 + 1) as u32, ones.view()).unwrap();
             runner.load((i * 3 + 2) as u32, ones.view()).unwrap();
         }
-        let inputs = [
-            x_in.clone(),
-            Tensor::u32(vec![m, top_k], vec![0u32; m * top_k]),
-            Tensor::f32(vec![m, top_k], vec![1.0 / top_k as f32; m * top_k]),
-        ];
+        let wts = vec![1.0 / top_k as f32; m * top_k];
+        let inputs = moe_in(x_in.clone(), top_k, vec![0; m * top_k], wts);
         first_out(&mut *runner, &inputs)
     };
     let (got_64, got_512) = (run_mix(64), run_mix(512));
@@ -307,17 +289,9 @@ fn cuda_prefill_mix_axis0() {
             && cosine_f32(&got_512, &got_64) >= 0.9999
             && max_abs_diff(&got_512, &got_64) < 0.015 * peak
     );
-    let want = run(
-        &moe_mix_graph(experts, 2, 1, true, true),
-        &ref_w,
-        0,
-        &[
-            x_in,
-            Tensor::u32(vec![m, 2], vec![0u32; m * 2]),
-            Tensor::f32(vec![m, 2], vec![0.5; m * 2]),
-        ],
-    )
-    .unwrap();
+    let ref_in = moe_in(x_in, 2, vec![0; m * 2], vec![0.5; m * 2]);
+    let g_ref = moe_mix_graph(experts, 2, 1, true, true);
+    let want = run(&g_ref, &ref_w, 0, &ref_in).unwrap();
     let want_v = want[0].floats().unwrap();
     let ratio = (got_512.iter().map(|v| v * v).sum::<f32>()
         / want_v.iter().map(|v| v * v).sum::<f32>())
@@ -357,24 +331,16 @@ fn cuda_picked_trellis_parity() {
         })
         .collect();
     let pf1_q = PickedCase::plain(pf1_dims, "trellis_k1_q7x");
-    let fix_q = pf1_q.fixture(&mut rng);
-    picked_plan(
-        &cpu_cuda,
-        Compute::Bf16,
-        &pf1_q.graph(),
-        &fix_q,
-        (8, false, Some("ptr_pf1_k1_q7x")),
-    );
+    let (fix_q, g_pf1) = (pf1_q.fixture(&mut rng), pf1_q.graph());
+    let q_shape = (8, false, Some("ptr_pf1_k1_q7x"));
+    picked_plan(&cpu_cuda, Compute::Bf16, &g_pf1, &fix_q, q_shape);
     let Some((settings, platform)) = live_cuda() else {
         return;
     };
     type Shape<'a> = (u64, bool, Option<&'a str>);
     let run_gpu = |compute, g: &Graph, fix: &PickedFix, inputs: &[Tensor], shape: Shape<'_>| {
-        fix.run(
-            picked_plan(&platform, compute, g, fix, shape),
-            &settings,
-            inputs,
-        )
+        let plan = picked_plan(&platform, compute, g, fix, shape);
+        fix.run(plan, &settings, inputs)
     };
     let check = |case: PickedCase<'_>, g: &Graph, m: u64, entry, rng: &mut Noise| {
         let fix = case.fixture(rng);
@@ -439,11 +405,8 @@ fn cuda_picked_trellis_parity() {
             case.fname
         );
         let got = fix.run(plan, &settings, &inputs);
-        assert!(
-            cosine_f32(&got, &fix.want(g, &inputs)) >= 0.995,
-            "{} m={m}",
-            case.fname
-        );
+        let cos = cosine_f32(&got, &fix.want(g, &inputs));
+        assert!(cos >= 0.995, "{} m={m}", case.fname);
     }
     let base = PickedCase {
         widths: Some(&mix_w[..]),
@@ -501,19 +464,11 @@ fn cuda_picked_trellis_parity() {
         };
         check(case, &g, 8, Some(want_entry), &mut rng);
     }
-    let (g_pf1, in_pf1) = (pf1_q.graph(), pf1_q.inputs(8, None, &mut rng));
-    let plan_pf1 = picked_plan(
-        &platform,
-        Compute::Bf16,
-        &g_pf1,
-        &fix_q,
-        (8, false, Some("ptr_pf1_k1_q7x")),
-    );
+    let in_pf1 = pf1_q.inputs(8, None, &mut rng);
+    let plan_pf1 = picked_plan(&platform, Compute::Bf16, &g_pf1, &fix_q, q_shape);
     let got_pf1 = fix_q.run(plan_pf1, &settings, &in_pf1);
-    assert!(
-        cosine_f32(&got_pf1, &fix_q.want(&g_pf1, &in_pf1)) >= 0.995,
-        "ptr_pf1_k1_q7x"
-    );
+    let cos = cosine_f32(&got_pf1, &fix_q.want(&g_pf1, &in_pf1));
+    assert!(cos >= 0.995, "ptr_pf1_k1_q7x");
 }
 #[test]
 fn cuda_picked_group_shared() {

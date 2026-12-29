@@ -17,13 +17,8 @@ use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair};
 
 fn rocm_plat() -> Platform {
-    gpu_platform(
-        ["rocm", "gfx1151", "gfx1151"],
-        40,
-        256e9,
-        [64 << 10; 2],
-        false,
-    )
+    let ids = ["rocm", "gfx1151", "gfx1151"];
+    gpu_platform(ids, 40, 256e9, [64 << 10; 2], false)
 }
 
 fn live_rocm() -> Option<(Settings, Platform)> {
@@ -48,33 +43,18 @@ fn geglu_graph(k: u64, n: u64, bf16: bool) -> Graph {
         g.entries[0].inputs[0].ty.dtype = DType::Bf16;
         g.nodes[gate.0 as usize].ty.dtype = DType::Bf16;
     }
-    let up_ty = TensorType::new(
-        x_ty.shape.0.clone(),
-        if bf16 { DType::Bf16 } else { DType::F32 },
-    );
+    let dtype = if bf16 { DType::Bf16 } else { DType::F32 };
+    let ty = TensorType::new(x_ty.shape.0.clone(), dtype);
     let role = g.entries[0].inputs[0].role;
-    g.entries[0].inputs.push(tessera_graph::Port {
-        role,
-        ty: up_ty.clone(),
-    });
-    let up = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 1 },
-        vec![],
-        up_ty.clone(),
-    );
-    let act = push_node(
-        &mut g,
-        Op::Row(tessera_graph::Row(vec![Stage::Act(Act::GeluTanh)])),
-        vec![gate],
-        up_ty.clone(),
-    );
-    let mul = push_node(
-        &mut g,
-        Op::Row(tessera_graph::Row(vec![Stage::Mul])),
-        vec![act, up],
-        up_ty,
-    );
+    let port = tessera_graph::Port { role, ty };
+    let ty = port.ty.clone();
+    g.entries[0].inputs.push(port);
+    let row = |s| Op::Row(tessera_graph::Row(vec![s]));
+    let input = Op::Input { entry: 0, port: 1 };
+    let up = push_node(&mut g, input, vec![], ty.clone());
+    let gelu = row(Stage::Act(Act::GeluTanh));
+    let act = push_node(&mut g, gelu, vec![gate], ty.clone());
+    let mul = push_node(&mut g, row(Stage::Mul), vec![act, up], ty);
     let out = push_node(&mut g, Op::Matmul, vec![mul, w], old_mm.ty);
     g.entries[0].outputs[0].node = out;
     g
@@ -96,10 +76,8 @@ fn rocm_prep_geglu_select() {
         dev.compute = Compute::Bf16;
         let plan = lower(&g, 0, &[(Rows, 64)], &dev).unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            names.contains(&"rocm_trellis_prep_geglu"),
-            "bf16={bf16} missed rocm_trellis_prep_geglu: {names:?}"
-        );
+        let hit = names.contains(&"rocm_trellis_prep_geglu");
+        assert!(hit, "bf16={bf16} missed rocm_trellis_prep_geglu: {names:?}");
         assert!(!names.iter().any(|n| n.starts_with("map")));
         dev.knobs.parse("rocm_trellis_mma:prep_geglu=0").unwrap();
         let off = lower(&g, 0, &[(Rows, 64)], &dev).unwrap();
@@ -115,7 +93,7 @@ fn rocm_prep_geglu_parity() {
     };
     let rot = named("trellis_k4_pmul1x_f16_rot").unwrap();
     let mut rng = Noise(0x6E67);
-    for &(k, n, m, bf16) in &[
+    for (k, n, m, bf16) in [
         (512usize, 256usize, 47usize, false),
         (512, 256, 47, true),
         (2048, 512, 128, true),
@@ -126,14 +104,12 @@ fn rocm_prep_geglu_parity() {
         let run_one = |on: u32| {
             let mut dev = Device::default().on(live.clone()).pinned(Pins::all(rot));
             dev.compute = Compute::Bf16;
-            dev.knobs
-                .parse(&format!("rocm_trellis_mma:prep_geglu={on}"))
-                .unwrap();
+            let knob = format!("rocm_trellis_mma:prep_geglu={on}");
+            dev.knobs.parse(&knob).unwrap();
             let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
             let mut runner = open(plan, &target).unwrap();
-            runner
-                .load_weight(0, &Weight::Packed(rot, w.clone()))
-                .unwrap();
+            let packed = Weight::Packed(rot, w.clone());
+            runner.load_weight(0, &packed).unwrap();
             first_out(&mut *runner, &[gate.clone(), up.clone()])
         };
         let (got, want) = (run_one(1), run_one(0));

@@ -10,8 +10,8 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Knobs, Pins, Plan, Platform, Settings, lower};
 use tessera_rule_cases::testing::trellis::{
-    PickedCase, cuda_preamble, entries, entry_of, live_cuda, low, moe_dev, moe_graph, moe_spec,
-    pre_step, set_knobs, sm120,
+    PickedCase, cuda_preamble as preamble, entries, entry_of, gated_moe, live_cuda, low, moe_dev,
+    moe_graph, moe_spec, pre_step, set_knobs, sm120,
 };
 use tessera_testkit::graphs::picked_trellis;
 use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
@@ -30,15 +30,9 @@ fn dev_with(platform: Platform, form_name: &str, bf16_out: bool, specs: &str) ->
         .on(platform)
         .with_compute(Compute::Exact)
         .pinned(pins);
-    set_knobs(
-        &mut dev,
-        "picked_trellis",
-        specs.split(',').filter(|s| !s.is_empty()),
-    );
+    let specs = specs.split(',').filter(|s| !s.is_empty());
+    set_knobs(&mut dev, "picked_trellis", specs);
     dev
-}
-fn preamble(step: &tessera_lower::Step) -> &str {
-    cuda_preamble(step)
 }
 fn ptr_steps(
     plat: &Platform,
@@ -84,11 +78,8 @@ fn picked_knobs_lower() {
     assert_eq!((cap.len(), entry_of(&cap[0])), (1, "ptr_k3_pmcgx_t"));
     assert!(preamble(&cap[0]).contains("#define PTR_EVICT 0"));
     // Grouped path takes pf_min_blocks up to the 0-spill cap.
-    assert!(
-        Knobs::default()
-            .parse("picked_trellis:pf_min_blocks=5")
-            .is_err()
-    );
+    let over = Knobs::default().parse("picked_trellis:pf_min_blocks=5");
+    assert!(over.is_err());
     for (gr, f, rows, entry, def) in [
         (&g, k3, 8, "ptr_pf1_t", "DTR_T1_BLK 4"),
         (&g, mx, 64, "ptr_pf2_pmcgx_t", "DTR_T2_BLK 3"),
@@ -163,10 +154,8 @@ fn check_one(plat: &Platform, settings: &Settings, spec: Spec, rng: &mut Noise) 
     } else {
         expected
     };
-    let (cos, diff) = (
-        cosine_f32(&got_f, &want_vec),
-        max_abs_diff(&got_f, &want_vec),
-    );
+    let cos = cosine_f32(&got_f, &want_vec);
+    let diff = max_abs_diff(&got_f, &want_vec);
     assert!(
         cos >= 0.9999 && diff <= if bf16_out { 0.25 } else { 0.05 },
         "{form} turned={turned} post={post} m={m} bf16={bf16_out} specs={specs}: cos={cos} max_abs={diff}"
@@ -234,10 +223,8 @@ fn picked_auto_split_lower() {
 fn picked_k2_smem_lower() {
     let plat = cuda_platform();
     let dims = DIMS.map(|d| d as u64);
-    let (g_t, g_u) = (
-        picked_trellis(dims, true, true, 0),
-        picked_trellis(dims, false, true, 0),
-    );
+    let g_t = picked_trellis(dims, true, true, 0);
+    let g_u = picked_trellis(dims, false, true, 0);
     let pre = |g, form, rows, specs| {
         let dev = dev_with(plat.clone(), form, false, specs)
             .with_compute(Compute::Bf16)
@@ -317,10 +304,8 @@ fn check_prefill(
             .with_compute(Compute::Bf16)
             .favoring("picked_trellis_prefill");
         let plan = low(&graph, m as u64, &dev);
-        assert_eq!(
-            entry_of(pre_step(&plan)),
-            format!("ptr_pre{nt}_{tag}_t{yb}")
-        );
+        let want_entry = format!("ptr_pre{nt}_{tag}_t{yb}");
+        assert_eq!(entry_of(pre_step(&plan)), want_entry);
         let got_f = fix.run(plan, settings, &args);
         assert!(
             cosine_f32(&got_f, &want) >= 0.995,
@@ -328,11 +313,8 @@ fn check_prefill(
         );
         runs_out.push(got_f);
     }
-    assert_eq!(
-        max_abs_diff(&runs_out[0], &runs_out[1]),
-        0.0,
-        "{tag} bm=64 vs 128"
-    );
+    let diff = max_abs_diff(&runs_out[0], &runs_out[1]);
+    assert_eq!(diff, 0.0, "{tag} bm=64 vs 128");
 }
 /// `key` at plan rows `rows` hits on `sm_120` alone.
 fn check_scope(
@@ -368,8 +350,7 @@ fn picked_scoped_knobs() {
     let blk = |p: &Plan| preamble(pre_step(p)).contains("#define DTR_T8_BLK 3");
     let key = "picked_trellis:pre_min_blocks=3";
     check_scope(&g_pf, &pf_base, [64, 512], key, &blk);
-    let spec = moe_spec([512, 10, 2560, 512], [true, true], None, false);
-    let g_dec = moe_graph(spec, None);
+    let g_dec = gated_moe([512, 10, 2560, 512], false);
     let dec_plat = sm120("NVIDIA sm_120", 170, 1792e9);
     let dec_base = moe_dev(&dec_plat, Compute::Bf16, "trellis_k3_pmcgx", false);
     let dual = |p: &Plan| {
@@ -421,15 +402,10 @@ fn picked_k2_pf_spec() {
         (mx, 8, "ptr_pf1_k2_gen", "DTR_GEN_BLK 2", 16_512),
     ] {
         let cap = blk.split(' ').next_back().unwrap();
-        let dev = dev_with(
-            cuda_platform(),
-            form,
-            false,
-            &format!("pf_min_blocks={cap}"),
-        )
-        .with_compute(Compute::Bf16)
-        .without("picked_trellis_prefill");
-        let plan = low(&g, rows, &dev);
+        let spec = format!("pf_min_blocks={cap}");
+        let dev = dev_with(cuda_platform(), form, false, &spec);
+        let dev = dev.with_compute(Compute::Bf16);
+        let plan = low(&g, rows, &dev.without("picked_trellis_prefill"));
         let pf = plan
             .steps
             .iter()

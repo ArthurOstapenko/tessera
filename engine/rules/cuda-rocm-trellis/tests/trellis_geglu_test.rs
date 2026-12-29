@@ -22,18 +22,10 @@ fn geglu_graph(m_max: u64, k: u64, n: u64) -> Graph {
     ]);
     let w = Rotated::declare_turned(&m, Hidden, Ffn);
     let ty = TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32);
+    let role = Role::Logits;
     let [gate, up] = m.entry(
         EntryKind::Forward,
-        [
-            Port {
-                role: Role::Logits,
-                ty: ty.clone(),
-            },
-            Port {
-                role: Role::Logits,
-                ty,
-            },
-        ],
+        [ty.clone(), ty].map(|ty| Port { role, ty }),
     );
     let h = gate.act(Act::GeluTanh).mul(&up);
     let y = h.mul_vector(&w.suh).hadamard(128).matmul(&w.w);
@@ -48,23 +40,14 @@ fn trellis_geglu_parity() {
     };
     let mut rng = Noise(0x6E61);
     let fname = "trellis_k4_pmul1x_f16";
+    let (mx8, a8_scale) = (["trellis_turned:mx8_f16=1"], ["trellis_turned:a8_scale=1"]);
     let cases: &[(&str, [usize; 3], bool, &[&str])] = &[
         ("f16_k512", [73, 512, 512], false, &[]),
-        (
-            "mx8_k512",
-            [130, 512, 512],
-            false,
-            &["trellis_turned:mx8_f16=1"],
-        ),
+        ("mx8_k512", [130, 512, 512], false, &mx8),
         ("a8_tok_k512", [73, 512, 512], true, &[]),
         ("a8_tok_k2048", [130, 2048, 512], true, &[]),
         ("a8_tok_2pass", [73, 3072, 512], true, &[]),
-        (
-            "a8_blk_k512",
-            [130, 512, 512],
-            true,
-            &["trellis_turned:a8_scale=1"],
-        ),
+        ("a8_blk_k512", [130, 512, 512], true, &a8_scale),
     ];
     for &(label, [m, k, n], a8, extra) in cases {
         let g = geglu_graph(m as u64, k as u64, n as u64);
@@ -74,34 +57,28 @@ fn trellis_geglu_parity() {
         let gate = fill_f32(vec![m, k], 1.0, &mut rng);
         let up = fill_f32(vec![m, k], 1.0, &mut rng);
         let load = named(fname).unwrap();
-
         let run_case = |enable: usize| {
             let mut dev = pinned(&live, Compute::Bf16, fname);
             if a8 {
                 dev.pins.act_dtypes.dense = tessera_lower::form::ActDtype::Int8;
             }
-            dev.knobs
-                .parse(&format!("trellis_geglu:enable={enable}"))
-                .unwrap();
+            let on = format!("trellis_geglu:enable={enable}");
+            dev.knobs.parse(&on).unwrap();
             dev.knobs.parse("trellis_geglu:min_base=1").unwrap();
             for kv in extra {
                 dev.knobs.parse(kv).unwrap();
             }
             let plan = low(&g, m as u64, &dev);
-            let has_geglu = plan
-                .steps
-                .iter()
-                .any(|s| s.kernel.name().starts_with("trellis_prep_geglu"));
+            let fused = |s: &tessera_lower::Step| s.kernel.name().starts_with("trellis_prep_geglu");
+            let has_geglu = plan.steps.iter().any(fused);
             assert_eq!(has_geglu, enable == 1, "{label}: fused={has_geglu}");
             let mut runner = tessera_run::open(plan, &target).unwrap();
+            let packed = Weight::Packed(load, bytes.clone());
             runner.load_weight(0, &Weight::Floats(suh.clone())).unwrap();
-            runner
-                .load_weight(1, &Weight::Packed(load, bytes.clone()))
-                .unwrap();
+            runner.load_weight(1, &packed).unwrap();
             runner.load_weight(2, &Weight::Floats(svh.clone())).unwrap();
             first_out(&mut *runner, &[gate.clone(), up.clone()])
         };
-
         let want = run_case(0);
         let got = run_case(1);
         let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
