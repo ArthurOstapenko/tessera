@@ -959,6 +959,7 @@ pub(crate) fn step_layer<R: Routed>(
     x: &Tensor,
     positions: &Tensor,
     slots: &Tensor,
+    tables: &[Embed],
 ) -> Tensor {
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
@@ -984,7 +985,7 @@ pub(crate) fn step_layer<R: Routed>(
     let [out] = m.composite(Composite::Layer, || {
         let h = x.rms_norm(&attn.norm, c.eps);
         let [a] = m.composite(Composite::Attention, || {
-            [pass.mla(0, 0, attn, &h, read, (None, &[]), false).0]
+            [pass.mla(0, 0, attn, &h, read, (None, tables), false).0]
         });
         let x = x.add(&a);
         let h = x.rms_norm(mlp_norm, c.eps);
