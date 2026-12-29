@@ -490,6 +490,18 @@ fn host_kv_opens() {
     }
 }
 #[test]
+fn grid_refuses_host_kv() {
+    let (_guard, _ctx) = lock_ctx();
+    let open = || kv_runner([(false, false); 2]);
+    let mut gridded = open();
+    gridded.persist(Box::new(NoopGrid::default())).unwrap();
+    let pool = gridded.open_host_kv(2, 16, Backed::Own).unwrap();
+    assert_eq!(pool, HostPool::None);
+    let mut hosted = open();
+    hosted.open_host_kv(2, 16, Backed::Own).unwrap();
+    assert!(hosted.persist(Box::new(NoopGrid::default())).is_err());
+}
+#[test]
 fn host_kv_share_policy() {
     let (_guard, _ctx) = lock_ctx();
     let k = kv_slots()[0];

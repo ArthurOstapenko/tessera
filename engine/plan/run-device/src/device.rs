@@ -760,6 +760,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn persist(&mut self, grid: Box<dyn Grid>) -> Result<(), Error> {
         self.check_ready()?;
+        if self.kv.host.is_some() {
+            return Err(Error::Grid(
+                "resident kernels cannot read host KV pages".into(),
+            ));
+        }
         *self.grid.get_mut() = Some(grid);
         self.grid_plan = None;
         self.sync_grid();
@@ -806,6 +811,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
         self.check_ready()?;
+        // Resident kernels read VRAM pages only.
+        if self.grid.get_mut().is_some() {
+            return Ok(HostPool::None);
+        }
         let ok = self.kv.open(self.ctx, &self.base.plan, pages, page, by);
         self.clear_graphs()?;
         Ok(ok)

@@ -95,7 +95,7 @@ pub(super) fn apply_host_tier(
     recipe: &mut Recipe,
     multi_plain: bool,
 ) {
-    if !wants_host_tier(o, settings, multi_plain) {
+    if o.ranks.whole || !wants_host_tier(o, settings, multi_plain) {
         return;
     }
     let Some(tokens) = o.kv_cache_tokens else {

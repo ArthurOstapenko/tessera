@@ -151,7 +151,7 @@ pub struct Ranks {
     /// The dtype unpinned sums' parts cross as. `None`: the transport's.
     sum_wire: Option<DType>,
     /// The recipe's resident grid runs each step, sums inside.
-    whole: bool,
+    pub(crate) whole: bool,
     /// How routed experts split across ranks.
     moe: MoeShard,
     /// A bound listener for this rank. `None`: bind at join.
