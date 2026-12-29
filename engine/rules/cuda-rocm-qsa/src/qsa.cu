@@ -12,6 +12,9 @@
 #else
 #define QSA_TC_DEF 4
 #endif
+#ifndef QSA_WIDE_ON
+#define QSA_WIDE_ON 1
+#endif
 #ifndef QSA_KEY_THREADS
 #define QSA_KEY_THREADS 128
 #endif
@@ -324,6 +327,7 @@ static __device__ __forceinline__ void qsa_pool_and_finish(
         else out_f[dst_base + d] = v;
     }
     prim::block_sync();
+    TESSERA_PDL_GO();
     for (u32 j = tid; j < pairs; j += QSA_KEY_THREADS) {
         u32 axis = axis0;
         float step = (j == tid) ? step0 : qsa_rot_step(j, rotary, theta, has_mrope, interleaved, s0, s1, s2, axis);
@@ -363,9 +367,11 @@ extern "C" __global__ QSA_KEY_BOUNDS void tessera_qsa_keys(
     u32 k_fmt, u32 kn_bf16, const u32* mrope, const u32* mrope_host, u32 has_mrope,
     u32 interleaved, u32 axes, u32 s0, u32 s1, u32 s2, u32 mrope_stride) {
     u32 b = blockIdx.x, s = blockIdx.y;
+    TESSERA_PDL_WAIT();
     if (s >= seqs || b >= max_blocks) return;
     u64 dst = (u64(s) * u64(max_blocks) + u64(b)) * u64(dim);
     if (b >= live_keys / compress) {
+        TESSERA_PDL_GO();
         for (u32 d = threadIdx.x; d < dim; d += QSA_KEY_THREADS) out[dst + d] = 0.0f;
         return;
     }
@@ -384,6 +390,7 @@ extern "C" __global__ QSA_KEY_BOUNDS void tessera_qsa_keys_inc(
     u32 has_mrope, u32 interleaved, u32 axes, u32 s0, u32 s1, u32 s2, u32 mrope_stride,
     u32* out, u32 picks) {
     u32 g = blockIdx.x;
+    TESSERA_PDL_WAIT();
     if (g >= live_rows) return;
     u32 pos = positions[g], s = slots[g];
     if (picks > 0u) {
@@ -427,8 +434,11 @@ union alignas(16) qsa_batch_smem {
 };
 
 union alignas(16) qsa_batch_tc_smem {
-    qsa_score_tc_smem sc;
+#if QSA_WIDE_ON
     qsa_wide_smem wd;
+#else
+    qsa_score_tc_smem sc;
+#endif
     qsa_topk_smem tk;
 };
 
@@ -532,6 +542,7 @@ static __device__ __forceinline__ void qsa_score_body(
                 }
             }
         }
+        if (sm.same_slot != 0u || sm.rem_mask == 0u) TESSERA_PDL_GO();
         if (active) {
             float* dst = scores + u64(r0 + ty) * u64(max_blocks);
             u32 mc = sm.comp[ty];
@@ -742,6 +753,7 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
     if (complete > max_blocks) complete = max_blocks;
     u32* dst = out + u64(m) * u64(picks);
     if (complete <= block_topk) {
+        TESSERA_PDL_GO();
         for (u32 i = tid; i < picks; i += 256u) {
             dst[i] = (i <= pos) ? i : QSA_SKIP;
         }
@@ -757,19 +769,30 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         idxs = qsa_run_topk(sc, complete, block_topk, tid, warp, lane, sm.buf, sm.hist, sm.scan, sm.peak);
 #endif
     if (idxs == nullptr) idxs = qsa_topk_general(sc, complete, block_topk, tid, warp, lane, sm);
+    TESSERA_PDL_GO();
     u32 block_tokens = block_topk * compress;
     u32 tail_len = (pos + 1u) % compress;
-    bool pow2_c = (compress & (compress - 1u)) == 0u;
-    u32 cshift = pow2_c ? u32(__ffs(compress) - 1) : 0u;
-    u32 cmask = compress - 1u;
-    for (u32 i = tid; i < picks; i += QSA_BATCH_THREADS) {
-        if (i < block_tokens) {
-            u32 b = pow2_c ? idxs[i >> cshift] : idxs[i / compress];
-            dst[i] = pow2_c ? ((b << cshift) + (i & cmask)) : (b * compress + (i % compress));
-        } else if (i < block_tokens + tail_len) {
-            dst[i] = complete * compress + (i - block_tokens);
-        } else {
-            dst[i] = QSA_SKIP;
+    if ((compress & (compress - 1u)) == 0u) {
+        u32 cshift = u32(__ffs(compress) - 1);
+        u32 cmask = compress - 1u;
+        for (u32 i = tid; i < picks; i += QSA_BATCH_THREADS) {
+            if (i < block_tokens) {
+                dst[i] = (idxs[i >> cshift] << cshift) + (i & cmask);
+            } else if (i < block_tokens + tail_len) {
+                dst[i] = complete * compress + (i - block_tokens);
+            } else {
+                dst[i] = QSA_SKIP;
+            }
+        }
+    } else {
+        for (u32 i = tid; i < picks; i += QSA_BATCH_THREADS) {
+            if (i < block_tokens) {
+                dst[i] = idxs[i / compress] * compress + (i % compress);
+            } else if (i < block_tokens + tail_len) {
+                dst[i] = complete * compress + (i - block_tokens);
+            } else {
+                dst[i] = QSA_SKIP;
+            }
         }
     }
 }
@@ -781,20 +804,18 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
         u32 live_rows, u32 seqs, u32 queries, u32 max_blocks, u32 heads, u32 dim, u32 picks,       \
         u32 block_topk, u32 compress, u32 ragged, u32 q_bf16, u32 bk_bf16, u32 cached,             \
         u32 ctx_param, u32 page_shift, u64 score_off) {                                            \
+        TESSERA_PDL_WAIT();                                                                        \
         __shared__ SMEM_T sm;                                                                      \
-        float* scores = scores_buf + score_off;                                                    \
         if (mode == 0u) {                                                                          \
             SCORE_FN(                                                                              \
-                q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs,     \
-                queries, max_blocks, heads, dim, compress, block_topk, ragged, q_bf16, bk_bf16,    \
-                cached, ctx_param, page_shift, sm);                                                \
-        } else {                                                                                   \
-            if (threadIdx.x == 0u) sm.tk.prefix = 0u;                                              \
-            prim::block_sync();                                                                    \
-            qsa_topk_expand_body(                                                                  \
-                scores, positions, out, m0, nm, live_rows, queries, max_blocks, picks, block_topk, \
-                compress, ragged, sm.tk);                                                          \
+                q, bk, slots, positions, scores_buf + score_off, page_table, bk_host, m0, nm,      \
+                live_rows, seqs, queries, max_blocks, heads, dim, compress, block_topk, ragged,    \
+                q_bf16, bk_bf16, cached, ctx_param, page_shift, sm);                               \
+            return;                                                                                \
         }                                                                                          \
+        qsa_topk_expand_body(                                                                      \
+            scores_buf + score_off, positions, out, m0, nm, live_rows, queries, max_blocks, picks, \
+            block_topk, compress, ragged, sm.tk);                                                  \
     }
 
 #if defined(TESSERA_HIP) && defined(QSA_BATCH_MIN_BLOCKS)
@@ -807,30 +828,44 @@ static __device__ __forceinline__ void qsa_topk_expand_body(
 QSA_BATCH_KERNEL(tessera_qsa_batch_v2, QSA_BATCH_BOUNDS, qsa_batch_smem, qsa_score_body)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if QSA_WIDE_ON
+#define QSA_TC_THREADS QSA_WIDE_THREADS
+#define QSA_TC_BLOCKS ((QSA_TC_MIN_BLOCKS > 1) ? (QSA_TC_MIN_BLOCKS / 2) : 1)
+#else
+#define QSA_TC_THREADS QSA_BATCH_THREADS
+#define QSA_TC_BLOCKS QSA_TC_MIN_BLOCKS
+#endif
+
 static __device__ __forceinline__ void qsa_score_tc_any(
     const void* q, const void* bk, const u32* slots, const u32* positions,
     float* scores, const u32* page_table, const void* bk_host, u32 m0, u32 nm,
     u32 live_rows, u32 seqs, u32 queries, u32 max_blocks, u32 heads, u32 dim,
     u32 compress, u32 block_topk, u32 ragged, u32 q_bf16, u32 bk_bf16,
     u32 cached, u32 ctx_param, u32 page_shift, qsa_batch_tc_smem& sm) {
-    if (blockDim.x == QSA_WIDE_THREADS) {
-        qsa_score_wide_body(
-            q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs, queries,
-            max_blocks, compress, block_topk, ragged, cached, ctx_param, page_shift, sm.wd);
-    } else {
-        if (threadIdx.x == 0u) sm.sc.max_comp = 0u;
-        prim::block_sync();
-        qsa_score_tc_body(
-            q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs, queries,
-            max_blocks, heads, dim, compress, block_topk, ragged, q_bf16, bk_bf16, cached, ctx_param,
-            page_shift, sm.sc);
-    }
+#if QSA_WIDE_ON
+    (void)heads;
+    (void)dim;
+    (void)q_bf16;
+    (void)bk_bf16;
+    qsa_score_wide_body(
+        q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs, queries,
+        max_blocks, compress, block_topk, ragged, cached, ctx_param, page_shift, sm.wd);
+#else
+    if (threadIdx.x == 0u) sm.sc.max_comp = 0u;
+    prim::block_sync();
+    qsa_score_tc_body(
+        q, bk, slots, positions, scores, page_table, bk_host, m0, nm, live_rows, seqs, queries,
+        max_blocks, heads, dim, compress, block_topk, ragged, q_bf16, bk_bf16, cached, ctx_param,
+        page_shift, sm.sc);
+#endif
 }
 
 QSA_BATCH_KERNEL(
     tessera_qsa_batch_tc_v2,
-    __launch_bounds__(QSA_WIDE_THREADS, (QSA_TC_MIN_BLOCKS > 1) ? QSA_TC_MIN_BLOCKS / 2 : 1),
+    __launch_bounds__(QSA_TC_THREADS, QSA_TC_BLOCKS),
     qsa_batch_tc_smem, qsa_score_tc_any)
+#undef QSA_TC_THREADS
+#undef QSA_TC_BLOCKS
 #endif
 #undef QSA_BATCH_KERNEL
 #endif

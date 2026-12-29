@@ -153,7 +153,9 @@ TESSERA_FN void row1_fused_impl(
         taps4.load(w, c);
         sum = taps4.sum(h0, h1, h2, cur);
         if constexpr (HAS_BIAS) sum = add_bias4(sum, bias, c, b_mode);
-        prim::store_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim, inv_rms));
+        float4 y = finish_post<POST_RMS>(sum, eps, scale, rms_dim, inv_rms);
+        TESSERA_PDL_GO();
+        prim::store_io4<IO_BF16>(out, u64(c), y);
         if constexpr (!PEEK) {
             if (dilation == 1u) {
                 st_f4(keep + base, h1); st_f4(keep + base + width, h2); st_f4(keep + base + 2ull * width, cur);
@@ -169,7 +171,9 @@ TESSERA_FN void row1_fused_impl(
     }
     sum = fma_tap4<W_BF16>(sum, cur, w, c, taps, taps - 1u);
     if constexpr (HAS_BIAS) sum = add_bias4(sum, bias, c, b_mode);
-    prim::store_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim, inv_rms));
+    float4 y = finish_post<POST_RMS>(sum, eps, scale, rms_dim, inv_rms);
+    TESSERA_PDL_GO();
+    prim::store_io4<IO_BF16>(out, u64(c), y);
     if constexpr (!PEEK) {
         shift_history(state, keep, base, width, hist, pos, cur);
     }
@@ -228,6 +232,7 @@ TESSERA_FN void dense_tile(
         prim::store_io4<IO_BF16>(out, off, y);
         h0 = h1; h1 = h2; h2 = cur;
     }
+    TESSERA_PDL_GO();
     if (end == count) {
         for (u64 r = end; r < rows; ++r) prim::store_io4<IO_BF16>(out, r * width + c, y);
     }
@@ -285,6 +290,7 @@ TESSERA_FN void commit_fused_impl(
         return prim::load_io4<IO_BF16>(x, k * width + c);
     };
     float4 h0 = load_k(k0), h1 = load_k(k1), h2 = load_k(k2);
+    TESSERA_PDL_GO();
     st_f4(keep + base, h0);
     st_f4(keep + base + width, h1);
     st_f4(keep + base + 2ull * width, h2);
@@ -365,6 +371,7 @@ TESSERA_FN void rows_fused_impl(
             h0 = h1; h1 = h2; h2 = cur; prev = pos; seen = true;
         }
     }
+    TESSERA_PDL_GO();
     if constexpr (!PEEK) {
         if (!seen || !on) return;
         st_f4(keep + base, h0); st_f4(keep + base + width, h1); st_f4(keep + base + 2ull * width, h2);
@@ -394,7 +401,7 @@ TESSERA_FN void fused_body(
 extern "C" __global__ CF_BOUNDS void NAME(                                                         \
     const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions, \
     const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 hist) {                    \
-    TESSERA_PDL();                                                                                 \
+    TESSERA_PDL_WAIT();                                                                            \
     if constexpr (ROWS) {                                                                          \
         (void)hist;                                                                                \
         commit_fused_impl<IO_BF16>(                                                                \
@@ -403,8 +410,10 @@ extern "C" __global__ CF_BOUNDS void NAME(                                      
         if (rows == 0u) return;                                                                    \
         u32 s = slots[0], c = (blockIdx.x * WARP_SZ + threadIdx.x) << 2u;                          \
         if (s >= seqs || c >= width) return;                                                       \
-        shift_history(state, keep, (u64(s) * hist) * width + c, width, hist, positions[0],         \
-                      prim::load_io4<IO_BF16>(x, u64(c)));                                                 \
+        u32 pos = positions[0];                                                                    \
+        float4 cur = prim::load_io4<IO_BF16>(x, u64(c));                                           \
+        TESSERA_PDL_GO();                                                                          \
+        shift_history(state, keep, (u64(s) * hist) * width + c, width, hist, pos, cur);            \
     }                                                                                              \
 }
 #define CF_COMMIT_PAIR(B, R) CF_COMMIT_ENTRY(B, R, false) CF_COMMIT_ENTRY(B##_io, R, true)
@@ -417,7 +426,7 @@ extern "C" __global__ CF_BOUNDS void NAME(                                      
     const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots,          \
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,   \
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim) {  \
-    TESSERA_PDL();                                                                                 \
+    TESSERA_PDL_WAIT();                                                                            \
     fused_body<W_BF16, POST_RMS, ROWS, IO_BF16, false, PEEK>(                                      \
         x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation,   \
         rms_dim, blockIdx.x);                                                                      \
@@ -441,7 +450,7 @@ extern "C" __global__ CF_BOUNDS void NAME(                                      
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,   \
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dilation, u32 rms_dim,    \
     const u8* __restrict__ bias, u32 b_mode) {                                                     \
-    TESSERA_PDL();                                                                                 \
+    TESSERA_PDL_WAIT();                                                                            \
     fused_body<W_BF16, false, ROWS, IO_BF16, true, PEEK>(                                          \
         x, w, slots, positions, state, out, keep, eps, scale, rows, seqs, width, taps, dilation,   \
         rms_dim, blockIdx.x, bias, b_mode);                                                        \
@@ -500,8 +509,10 @@ TESSERA_FN void tri_commit_impl(
         if (rows == 0u) return;
         u32 s = slots[0], c = (lb * WARP_SZ + threadIdx.x) << 2u;
         if (s >= seqs || c >= wid) return;
-        shift_history(st, st, (u64(s) * hist) * wid + c, wid, hist, positions[0],
-                      prim::load_io4<IO_BF16>(x, u64(c)));
+        u32 pos = positions[0];
+        float4 cur = prim::load_io4<IO_BF16>(x, u64(c));
+        TESSERA_PDL_GO();
+        shift_history(st, st, (u64(s) * hist) * wid + c, wid, hist, pos, cur);
     }
 }
 
@@ -513,7 +524,7 @@ extern "C" __global__ CF_BOUNDS void NAME(                                      
     const float* __restrict__ x2, float* st2,                                                      \
     u32 rows, u32 seqs, u32 hist,                                                                  \
     u32 w_0, u32 w_1, u32 w_2, u32 b0, u32 b1) {                                                   \
-    TESSERA_PDL();                                                                                 \
+    TESSERA_PDL_WAIT();                                                                            \
     tri_commit_impl<ROWS, IO_BF16>(                                                                \
         slots, positions, x0, st0, x1, st1, x2, st2, rows, seqs, hist, w_0, w_1, w_2, b0, b1);     \
 }
@@ -539,7 +550,7 @@ CF_TRI_COMMIT_PAIR(cf_rows_tri_commit, true)
 
 #define CF_TRI_ENTRY(NAME, W_BF16, ROWS, IO_BF16, PEEK)                                            \
 extern "C" __global__ CF_BOUNDS void NAME(CF_TRI_PARAMS) {                                         \
-    TESSERA_PDL();                                                                                 \
+    TESSERA_PDL_WAIT();                                                                            \
     tri_impl<W_BF16, ROWS, IO_BF16, false, PEEK>(CF_TRI_ARGS);                                     \
 }
 #define CF_TRI_PAIR(B, W, R)                                                                       \
@@ -555,7 +566,7 @@ CF_TRI_PAIR(cf_rows_tri_bf16, true, true)
 extern "C" __global__ CF_BOUNDS void NAME(                                                         \
     CF_TRI_PARAMS, const u8* __restrict__ bias0, const u8* __restrict__ bias1,                     \
     const u8* __restrict__ bias2, u32 b_modes) {                                                   \
-    TESSERA_PDL();                                                                                 \
+    TESSERA_PDL_WAIT();                                                                            \
     tri_impl<W_BF16, ROWS, IO_BF16, true, PEEK>(CF_TRI_ARGS, bias0, bias1, bias2, b_modes);        \
 }
 #define CF_BTRI_PAIR(B, W, R)                                                                      \

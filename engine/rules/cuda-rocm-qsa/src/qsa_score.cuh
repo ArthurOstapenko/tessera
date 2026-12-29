@@ -12,6 +12,7 @@ struct alignas(16) qsa_wide_smem {
     u8 tile[2][32][256];
     u32 slot[32], comp[32], max_comp, same_slot, rem_mask, cur_slot, cur_max;
 };
+static_assert(sizeof(qsa_wide_smem) == 16672u, "qsa_wide_smem");
 
 static __device__ __forceinline__ u16 qsa_f32_to_bf16_rn(float v) {
     u32 bits = __float_as_uint(v);
@@ -114,7 +115,8 @@ static __device__ __forceinline__ const void* qsa_bk_row_ptr(
         u64 r = kv_row_tier(page_table, cur_slot, b * compress, ctx_param, page_shift, is_host);
         const u8* base = static_cast<const u8*>(is_host ? bk_host : bk);
         u64 eb = (bk_bf16 != 0u) ? 2ull : 4ull;
-        return base + r * u64(dim / compress) * eb;
+        u32 stride = (compress == 4u && dim == 128u) ? 32u : (dim / compress);
+        return base + r * u64(stride) * eb;
     }
     return static_cast<const float*>(bk) + (u64(cur_slot) * u64(max_blocks) + u64(b)) * u64(dim);
 }
@@ -232,9 +234,11 @@ static __device__ __forceinline__ void qsa_score_tc_body(
                 }
                 prim::block_sync();
             }
+            bool last_h = (h0 + 4u >= heads);
+            if (last_h && (sm.same_slot != 0u || sm.rem_mask == 0u)) TESSERA_PDL_GO();
             if (warp_active) {
                 u32 hl = (lane >> 2u) & 3u, t = lane & 3u;
-                bool h_ok = (h0 + hl) < heads, first_h = (h0 == 0u), last_h = (h0 + 4u >= heads);
+                bool h_ok = (h0 + hl) < heads, first_h = (h0 == 0u);
                 float* dst0 = scores + u64(r0 + rl0) * u64(max_blocks);
                 float* dst1 = scores + u64(r0 + rl1) * u64(max_blocks);
                 u32 mc0 = active0 ? sm.comp[rl0] : 0u, mc1 = active1 ? sm.comp[rl1] : 0u;
@@ -323,9 +327,10 @@ static __device__ __forceinline__ void qsa_score_wide_body(
             u32 me = qsa_wide_tid();
             *reinterpret_cast<uint4*>(&sm.tile[tile & 1u][me >> 4u][((me ^ (me >> 4u)) & 7u) << 4u | (me & 8u) << 4u]) = v;
         };
-        uint4 k0 = fetch(first), k1 = fetch(first + 1u);
+        uint4 k0 = fetch(first);
+        uint4 k1 = (first + 1u < end) ? fetch(first + 1u) : make_uint4(0u, 0u, 0u, 0u);
         put(first, k0);
-        put(first + 1u, k1);
+        if (first + 1u < end) put(first + 1u, k1);
         prim::block_sync();
 #pragma unroll 1
         for (u32 i = first;; i++, left -= 32) {
@@ -356,13 +361,15 @@ static __device__ __forceinline__ void qsa_score_wide_body(
                 if (left > 1) *reinterpret_cast<float2*>(dst) = sum;
                 else if (left == 1) *dst = sum.x;
             }
-            uint4 ahead = fetch(i + 2u);
+            uint4 ahead = (i + 2u < end) ? fetch(i + 2u) : make_uint4(0u, 0u, 0u, 0u);
             prim::block_sync();
             if (i + 1u >= end) break;
-            put(i, ahead);
+            if (i + 2u < end) put(i, ahead);
         }
         if (sm.same_slot != 0u) break;
+        prim::block_sync();
     }
+    TESSERA_PDL_GO();
 }
 #endif
 #endif

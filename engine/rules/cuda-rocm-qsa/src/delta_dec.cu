@@ -301,7 +301,7 @@ TESSERA_FN void ddec_run(
     const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* state, float* __restrict__ out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store_flags) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
     using V = DdecVec<WIDE>;
     using T = typename V::T;
     constexpr u32 DK = 128u, I_PER = V::I_PER;
@@ -488,6 +488,7 @@ TESSERA_FN void ddec_run(
         if (m != 0u) pos_lane = (r_lane < rows) ? positions[r_lane] : 0u;
     }
 
+    TESSERA_PDL_GO();
     if (COMMIT || (store_flags & 1u) != 0u) {
         u64 sh = u64(s) * u64(heads) + u64(h);
         u64 tile_off = (sh * u64(DK) + u64(i_base)) * u64(width) + u64(j_col);

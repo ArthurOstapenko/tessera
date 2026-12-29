@@ -288,6 +288,7 @@ static __device__ __forceinline__ void qsa_score_m1(
         if (h0 + 2u < heads && a2 > 0.0f) tot += a2;
         if (h0 + 3u < heads && a3 > 0.0f) tot += a3;
     }
+    TESSERA_PDL_GO();
     if (live && lane4 == 0u) scores[u64(r0) * u64(max_blocks) + b] = tot;
 }
 #endif

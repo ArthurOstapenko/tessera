@@ -207,6 +207,7 @@ impl QsaKeySpec {
     load = qkeys_load,
     load_key = tessera_lower::load_key(((self.spec.seqs, self.spec.max_blocks, self.keys, self.spec.context, self.spec.dim, self.spec.compress, self.spec.rotary), (self.spec.kept.name(), self.spec.k_form.name(), self.spec.kn_bf16, self.spec.theta.to_bits(), self.spec.eps.to_bits()), (self.spec.mrope.map(|m| (m.sections, m.interleaved)), self.spec.axes, self.spec.mrope_stride, self.spec.keys_min_blocks, self.spec.rocm))),
     unproven,
+    pdl,
 )]
 struct FastQsaKeys {
     spec: QsaKeySpec,
@@ -273,6 +274,7 @@ fn qkeys_launches(k: &FastQsaKeys, step: &Step) -> Vec<Launch> {
     load = qkeys_inc_load,
     load_key = tessera_lower::load_key(((self.spec.seqs, self.rows, self.spec.max_blocks, self.spec.context, self.spec.dim, self.spec.compress, self.spec.rotary, self.all_picks, self.q_bf16), (self.spec.kept.name(), self.spec.k_form.name(), self.spec.kn_bf16, self.bk_bf16, self.spec.theta.to_bits(), self.spec.eps.to_bits()), (self.spec.mrope.map(|m| (m.sections, m.interleaved)), self.spec.axes, self.spec.mrope_stride, self.spec.keys_min_blocks, self.spec.rocm))),
     unproven,
+    pdl,
 )]
 struct FastQsaKeysInc {
     spec: QsaKeySpec,
@@ -357,6 +359,7 @@ fn qkeys_inc_launches(k: &FastQsaKeysInc, step: &Step) -> Vec<Launch> {
     load = qbatch_load,
     load_key = tessera_lower::load_key(((self.seqs, self.rows, self.queries, self.max_blocks, self.heads, self.dim, self.context, self.rocm), (self.picks, self.block_topk, self.compress, self.batch, self.ragged, self.q_bf16, self.bk_bf16, self.tc_bf16), (self.min_blocks, self.wide_tiles, self.fast_topk, self.cached, self.kept.name(), self.score_off))),
     unproven,
+    pdl,
 )]
 struct FastQsaBatch {
     batch: usize,
@@ -416,6 +419,9 @@ fn qbatch_source(k: &FastQsaBatch) -> Source {
     }
     if !k.fast_topk {
         defs.push(("QSA_FAST_TOPK", 0));
+    }
+    if k.tc_bf16 && k.wide_tiles == 0 {
+        defs.push(("QSA_WIDE_ON", 0));
     }
     qsa_source_defs(k.rocm, entry, defs)
 }
