@@ -676,3 +676,136 @@ pub fn check_pr_gpu() {
         }
     }
 }
+
+/// Checks live CUDA k3 pmul1x_f16 small-M decode and TMA parity.
+pub fn check_k3_small_m() {
+    use super::trellis::{
+        assert_close, assert_entries, bf16_dev, first_out, live_cuda, low, make_dense_weight,
+        ref_matmul,
+    };
+    use tessera_graph::{DType, Dim, DimName::Rows, Op};
+    use tessera_interp::Tensor;
+    use tessera_lower::{Compute, Device, Pick, Pins, Settings, form::BF16_FORM, form::Weight};
+    use tessera_mem::trellis::{Codebook::Pmul1xF16 as Cb, INPUT_SIDE};
+    use tessera_testkit::{
+        Noise, cosine_f32,
+        graphs::{linear, turned},
+        max_abs_diff, x_pair,
+    };
+
+    let Some((tgt, plat)) = live_cuda() else {
+        return;
+    };
+    let mut rng = Noise(0x3B06_F163);
+    let eqb = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    };
+    let rent = |m| match m {
+        0..=8 => (8, "dtr_k2_gen1"),
+        9..=16 => (16, "dtr_k2_gen2"),
+        _ => (32, "dtr_k2_gen4"),
+    };
+    let cases: [(usize, &[usize], &[u64]); 4] = [
+        (128, &[1, 8, 16, 17, 24, 25, 32], &[1]),
+        (256, &[1, 17, 24, 32], &[1, 2]),
+        (384, &[17, 24, 32], &[1]),
+        (1024, &[1, 8, 9, 16, 17, 24, 25, 32, 40], &[1, 2]),
+    ];
+    for (k, ms, splits) in cases {
+        let g = linear(&[Dim::bounded(Rows, 64)], k as u64, 256);
+        let (ld, wf, w) = make_dense_weight([k, 256], 6, Cb, 1, || rng.word() as u8);
+        let go = |gr, m: usize, pins: Pins, ks: &[(&str, u64)], e: Option<&str>, x: &Tensor| {
+            let p = low(gr, m as u64, &bf16_dev(&plat, pins, ks));
+            if let Some(en) = e {
+                assert_entries(en, &p, &[en]);
+            }
+            let mut r = tessera_run::open(p, &tgt).unwrap();
+            r.load_weight(0, &w).unwrap();
+            first_out(&mut *r, std::slice::from_ref(x))
+        };
+        for &m in ms {
+            let xv: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
+            let want = ref_matmul(&xv, &wf, [m, k, 256]);
+            let (xt, (tr, ent)) = (Tensor::f32(vec![m, k], xv), rent(m));
+            for &s in splits {
+                let mut ks = [
+                    ("trellis_mma:prefill_min_rows", 64),
+                    ("trellis_mma:tile_rows", tr),
+                    ("trellis_mma:splits", s),
+                    ("trellis_mma:dec_tma", 0),
+                ];
+                let p0 = Pins::default().pin("w", ld);
+                let off = go(&g, m, p0.clone(), &ks, Some(ent), &xt);
+                ks[3].1 = 1;
+                assert_close(&format!("k3 {k}/{m}/{s}"), &off, &want, (1e-1, 0.9999));
+                eqb(&off, &go(&g, m, p0, &ks, Some(ent), &xt));
+            }
+        }
+        if k == 1024 {
+            let mut gb = linear(&[Dim::bounded(Rows, 64)], 1024, 256);
+            gb.entries[0]
+                .inputs
+                .iter_mut()
+                .for_each(|p| p.ty.dtype = DType::Bf16);
+            for n in &mut gb.nodes {
+                if matches!(n.op, Op::Input { entry: 0, .. }) {
+                    n.ty.dtype = DType::Bf16;
+                }
+            }
+            let mut p0 = Pins::default().pin("w", ld);
+            (p0.activations, p0.outputs) = (BF16_FORM, BF16_FORM);
+            for (m, tr) in [(16, 16), (24, 32), (32, 32)] {
+                let (xr, xg) = x_pair(m, 1024, true, &mut rng);
+                let want = ref_matmul(xr.floats().unwrap(), &wf, [m, 1024, 256]);
+                let mut ks = [
+                    ("trellis_mma:prefill_min_rows", 64),
+                    ("trellis_mma:tile_rows", tr),
+                    ("trellis_mma:dec_tma", 0),
+                ];
+                let off = go(&gb, m, p0.clone(), &ks, None, &xg);
+                ks[2].1 = 1;
+                assert_close(&format!("bf16 {m}"), &off, &want, (2e-1, 0.9995));
+                eqb(&off, &go(&gb, m, p0.clone(), &ks, None, &xg));
+            }
+        }
+    }
+    let nat = Settings {
+        backend: Pick::Cpu,
+        ..tessera_run_device::testing::host()
+    };
+    let tg = turned(&[Dim::bounded(Rows, 64)]);
+    let sg = |n, r: &mut Noise| {
+        let v = (0..n)
+            .map(|_| if r.word() & 1 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        Weight::Floats(Tensor::f32(vec![n], v))
+    };
+    let (lr, _, wr) = make_dense_weight([512, 128], 6, Cb, INPUT_SIDE, || rng.word() as u8);
+    let ws = [sg(512, &mut rng), wr, sg(128, &mut rng)];
+    let ev = |dev: &Device, cfg: &Settings, m: usize, x: &Tensor| {
+        let mut r = tessera_run::open(low(&tg, m as u64, dev), cfg).unwrap();
+        for (i, w) in (0u32..).zip(&ws) {
+            r.load_weight(i, w).unwrap();
+        }
+        first_out(&mut *r, std::slice::from_ref(x))
+    };
+    for m in [1, 8, 16, 17, 24, 25, 32] {
+        let x = Tensor::f32(vec![m, 512], (0..m * 512).map(|_| rng.draw()).collect());
+        let p0 = Pins::default().pin("w", lr);
+        let dn = Device::guess(&nat)
+            .with_compute(Compute::Bf16)
+            .pinned(p0.clone());
+        let want = ev(&dn, &nat, m, &x);
+        let mut ks = [
+            ("trellis_turned:prefill_min_rows", 33),
+            ("trellis_turned:tile_rows", rent(m).0),
+            ("trellis_turned:dec_tma", 0),
+        ];
+        let off = ev(&bf16_dev(&plat, p0.clone(), &ks), &tgt, m, &x);
+        ks[2].1 = 1;
+        let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!(max_abs_diff(&off, &want) / top < 4e-3 && cosine_f32(&off, &want) > 0.99999);
+        eqb(&off, &ev(&bf16_dev(&plat, p0, &ks), &tgt, m, &x));
+    }
+}

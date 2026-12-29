@@ -86,3 +86,8 @@ fn trellis_geglu_parity() {
         assert!(off < 5e-3 && cos > 0.9999, "{label}: off={off} cos={cos}");
     }
 }
+
+#[test]
+fn k3_small_m_parity() {
+    tessera_rule_cases::testing::prerotated::check_k3_small_m();
+}

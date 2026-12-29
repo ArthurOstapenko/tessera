@@ -207,6 +207,127 @@ static __device__ __forceinline__ void pre_tail(
 
 }  // namespace dtr_k6
 
+namespace dtr_k3 {
+
+using namespace tessera;
+using matmul::smem_addr;
+
+// Tile SMEM addresses and shift for K2=6 pmul1x-f16.
+struct tile_map {
+    u32 wp0, wp1, sh;
+};
+
+static __device__ __forceinline__ tile_map map_tile(
+    const u32* wtiles, u32 j, const trellis::word_map& wm) {
+    u32 wb = smem_addr(wtiles) + j * 96u;
+    return {wb + (wm.i0 << 2u), wb + (wm.i1 << 2u), wm.sh};
+}
+
+template <u32 OFF>
+static __device__ __forceinline__ void load_tile(const tile_map& m, u32& a, u32& b) {
+    a = matmul::lds_u32<OFF>(m.wp0);
+    b = matmul::lds_u32<OFF>(m.wp1);
+}
+
+static __device__ __forceinline__ void dec_hi(u32 hi, u32& f0, u32& f2) {
+    f0 = trellis::decode_pmul1x_f16_int_f16x2(hi >> 12u);
+    f2 = trellis::decode_pmul1x_f16_int_f16x2((hi >> 6u) & 0xFFFFFu);
+}
+
+static __device__ __forceinline__ void dec_lo(u32 hi, u32 lo, u32& f1, u32& f3) {
+    f1 = trellis::decode_pmul1x_f16_int_f16x2(hi & 0xFFFFFu);
+    f3 = trellis::decode_pmul1x_f16_int_f16x2(trellis::shf_l(lo, hi, 18u) >> 12u);
+}
+
+static __device__ __forceinline__ void dec_from(u32 a, u32 b, u32 sh, u32 fa[4]) {
+    u32 hi = trellis::shf_l(b, a, sh), lo = b << sh;
+    dec_hi(hi, fa[0], fa[2]);
+    dec_lo(hi, lo, fa[1], fa[3]);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+using dtr_k6::mma_tile;
+
+template <u32 U>
+static __device__ __forceinline__ void step_nt1(
+    const tile_map& m, u32 ba0, u32 a, u32 b, u32 fa[4], float (*acc)[4]) {
+    u32 an = 0u, bn = 0u;
+    if constexpr (U < 7u) load_tile<(U + 1u) * 768u>(m, an, bn);
+    dec_from(a, b, m.sh, fa);
+    mma_tile<U * 256u>(ba0, fa, acc[0]);
+    if constexpr (U < 7u) step_nt1<U + 1u>(m, ba0, an, bn, fa, acc);
+}
+
+template <u32 U>
+static __device__ __forceinline__ void step_nt2(
+    const tile_map& m, u32 ba0, u32 ba1, u32 fa[4], float (*acc)[4]) {
+    u32 an = 0u, bn = 0u;
+    mma_tile<U * 256u>(ba0, fa, acc[0]);
+    if constexpr (U < 7u) load_tile<(U + 1u) * 768u>(m, an, bn);
+    mma_tile<U * 256u>(ba1, fa, acc[1]);
+    if constexpr (U < 7u) {
+        dec_from(an, bn, m.sh, fa);
+        step_nt2<U + 1u>(m, ba0, ba1, fa, acc);
+    }
+}
+
+template <u32 U>
+static __device__ __forceinline__ void step_nt4(
+    const tile_map& m, u32 ba0, u32 fa[4], float (*acc)[4], bool has_t3) {
+    constexpr u32 BO = U * 256u;
+    u32 an = 0u, bn = 0u, hi = 0u, lo = 0u, fn[4] = {};
+    mma_tile<BO>(ba0, fa, acc[0]);
+    if constexpr (U < 7u) load_tile<(U + 1u) * 768u>(m, an, bn);
+    mma_tile<BO + 2048u>(ba0, fa, acc[1]);
+    if constexpr (U < 7u) {
+        hi = trellis::shf_l(bn, an, m.sh);
+        lo = bn << m.sh;
+        dec_hi(hi, fn[0], fn[2]);
+    }
+    mma_tile<BO + 4096u>(ba0, fa, acc[2]);
+    if constexpr (U < 7u) dec_lo(hi, lo, fn[1], fn[3]);
+    if (has_t3) mma_tile<BO + 6144u>(ba0, fa, acc[3]);
+    if constexpr (U < 7u) step_nt4<U + 1u>(m, ba0, fn, acc, has_t3);
+}
+
+// Pipelined K2=6 pmul1x-f16 decode MMA (1, 2, 4 tiles).
+template <u32 NT>
+static __device__ __forceinline__ void dec_mma(
+    const u32* wtiles, const u32* xb, u32 xts, u32 j, const trellis::word_map& wm,
+    float (*acc)[4], bool has_t3 = true) {
+    tile_map m = map_tile(wtiles, j, wm);
+    u32 ba0 = smem_addr(xb), ba1 = ba0 + (xts << 2u);
+    u32 a = 0u, b = 0u, fa[4] = {};
+    load_tile<0u>(m, a, b);
+    if constexpr (NT > 1u) dec_from(a, b, m.sh, fa);
+    if constexpr (NT == 1u) step_nt1<0u>(m, ba0, a, b, fa, acc);
+    else if constexpr (NT == 2u) step_nt2<0u>(m, ba0, ba1, fa, acc);
+    else step_nt4<0u>(m, ba0, fa, acc, has_t3);
+}
+
+// Streams K2=6 pmul1x-f16 decode blocks with pipelined MMA.
+template <u32 NT, bool DB, bool EVICT>
+static __device__ __forceinline__ void dec_stream(
+    const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j, bool aligned,
+    const trellis::word_map& wm, u32* nw, u32* w0, u32* w1, u32& buf, const u32* xb, u32 xts,
+    float (*acc)[4], bool has_t3 = true) {
+    for (u32 g = 0u; g < nb; g++) {
+        if constexpr (!DB) if (g > 0u) prim::block_sync();
+        u32* wt = (DB && (buf != 0u)) ? w1 : w0;
+        trellis::blk_store_k2<6u>(nw, tid, wt);
+        prim::block_sync();
+        if (c0 + g + 1u < total) {
+            gb += sG;
+            trellis::blk_load_k2<6u, EVICT>(gb, tid, aligned, nw);
+        }
+        dec_mma<NT>(wt, xb + g * 512u, xts, j, wm, acc, has_t3);
+        if constexpr (DB) buf ^= 1u;
+    }
+}
+#endif
+
+}  // namespace dtr_k3
+
 #if !defined(DTR_IN_MMA_CU)
 using namespace tessera;
 

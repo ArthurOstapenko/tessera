@@ -194,7 +194,7 @@ fn gen1_groups() -> usize {
         .min(SM_SHARED / DTR_SMEM)
 }
 
-fn is_dtr_spec(bits: u32, book: u32) -> bool {
+pub(crate) fn is_dtr_spec(bits: u32, book: u32) -> bool {
     !is_mul1_f16(book) && !is_q7x(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
 }
 
@@ -253,7 +253,9 @@ fn dtr_source(t: &TrellisMma) -> Source {
             ]);
             if is_k4p5_spec(t) && t.k4p5_tma >= 2 && t.tile < 32 {
                 defs.push(("DTR_K4P5_TMA", 1));
-            } else if t.dec_tma && t.bits == 8 && t.tile < 32 {
+            } else if t.dec_tma
+                && ((t.bits == 8 && t.tile < 32) || (t.tile == 32 && is_dtr_spec(t.bits, t.book)))
+            {
                 defs.push(("DTR_DEC_TMA", 1));
             }
         }
@@ -376,14 +378,20 @@ dtr_mma_kernel! {
                 DTR_WIDE_SMEM
             } else if is_q7x(t.book) && t.tile < 32 {
                 (2048 + 2 * 128 * t.bits as usize) * 4
-            } else if dtr_pick(t).only.is_none() && is_dtr_spec_for(t) && t.tile < 32 {
+            } else if dtr_pick(t).only.is_none()
+                && ((is_k4p5_spec(t) && t.tile < 32) || is_dtr_spec(t.bits, t.book))
+            {
                 let db = (2048 + 2 * 256 * t.bits as usize) * 4;
-                let tma = (is_k4p5_spec(t) && t.k4p5_tma >= 2) || (t.dec_tma && t.bits == 8);
+                let out_bytes = if t.tile == 32 { DTR_SMEM } else { 0 };
+                let tma = (is_k4p5_spec(t) && t.k4p5_tma >= 2)
+                    || (t.dec_tma
+                        && ((t.bits == 8 && t.tile < 32)
+                            || (t.tile == 32 && is_dtr_spec(t.bits, t.book))));
                 if tma {
                     // Two u64 mbarriers plus 128-byte union alignment for TMA buffers.
-                    (db + 16).next_multiple_of(128)
+                    (db + 16).max(out_bytes).next_multiple_of(128)
                 } else {
-                    db
+                    db.max(out_bytes)
                 }
             } else if t.bits == 9 {
                 DTR_SMEM + 1024

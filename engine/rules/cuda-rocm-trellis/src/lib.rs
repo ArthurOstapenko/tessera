@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! CUDA and ROCm trellis matmul rules. Linking registers them.
 
 mod chain;
@@ -324,10 +325,11 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     } else {
         0
     };
-    let dec_tma = tile < 32
-        && tune.dec_tma() != 0
-        && ((d.k2 == 8 && !is_mul1_f16(d.book) && !is_q7x(d.book))
-            || (is_mul1_f16(d.book) && matches!(d.k2, 8 | 10 | 12) && !m1f_db_off));
+    let dec_tma = tune.dec_tma() != 0
+        && ((tile == 32 && mma::is_dtr_spec(d.k2, d.book))
+            || (tile < 32
+                && ((d.k2 == 8 && !is_mul1_f16(d.book) && !is_q7x(d.book))
+                    || (is_mul1_f16(d.book) && matches!(d.k2, 8 | 10 | 12) && !m1f_db_off))));
     let m1f_db = is_mul1_f16(d.book)
         && tile < 32
         && ((d.k2 == 12 && tune.m1f_db() != 0) || (dec_tma && matches!(d.k2, 8 | 10 | 12)));

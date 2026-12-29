@@ -560,3 +560,56 @@ fn k6_tma_and_knobs() {
         }
     }
 }
+
+#[test]
+fn k3_small_m_knobs() {
+    use tessera_lower::Compute::Bf16;
+    use tessera_rule_cases::testing::trellis::{
+        assert_entries, cuda_texts, gb10, has_def, low, pinned, sm120,
+    };
+    use tessera_testkit::graphs::{TurnPost, TurnedLinear, turned_linear};
+    let (gb, dn) = (base_graph(), "trellis_turned_trellis_k3_pmul1x_f16");
+    let t = scoped_tree(&gb, 64, "sm_121", &[] as &[&str]);
+    let ks = [
+        (24, 6656, 19968, 3),
+        (32, 6656, 19968, 3),
+        (24, 256, 6656, 13),
+        (32, 256, 6656, 13),
+        (32, 19968, 6656, 1),
+        (16, 6656, 19968, 2),
+    ];
+    for (m, k, n, w) in ks {
+        assert_eq!(dtr_ks(m, k, n, &t, "trellis_turned").unwrap(), w);
+    }
+    let g = turned_linear(&TurnedLinear {
+        k: 2048,
+        n: 16384,
+        max_rows: 64,
+        post: TurnPost::Signs,
+    });
+    for plat in [&gb10(), &sm120("cuda sm_120", 170, 1502e9)] {
+        let mut d = pinned(plat, Bf16, "trellis_k3_pmul1x_f16");
+        d.knobs.parse("trellis_turned:prefill_min_rows=33").unwrap();
+        d.knobs.parse("trellis_turned:splits=1").unwrap();
+        let chk = |dev: &tessera_lower::Device, r, ent, tma, bytes| {
+            let p = low(&g, r, dev);
+            assert_entries(ent, &p, &[ent]);
+            assert_eq!(has_def(&p, ent, "#define DTR_DEC_TMA 1"), tma);
+            let s = p.steps.iter().find(|s| s.kernel.name() == dn).unwrap();
+            assert_eq!(s.kernel.needs().group_bytes, bytes, "r={r}");
+        };
+        chk(&d, 8, "dtr_k2_gen1", false, 20_480);
+        chk(&d, 16, "dtr_k2_gen2", false, 20_480);
+        let mut d0 = d.clone();
+        d0.knobs.parse("trellis_turned:dec_tma=0").unwrap();
+        for r in [24, 32] {
+            chk(&d, r, "dtr_k2_gen4", true, 20_608);
+            chk(&d0, r, "dtr_k2_gen4", false, 20_480);
+        }
+        d.knobs.parse("trellis_turned:t4_min_blocks=2").unwrap();
+        let ok = cuda_texts(&low(&g, 32, &d))
+            .iter()
+            .any(|(_, e, s)| *e == "dtr_k2_gen4" && s.contains("#define DTR_T4_BLK 2\n"));
+        assert!(ok);
+    }
+}

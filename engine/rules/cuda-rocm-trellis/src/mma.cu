@@ -30,8 +30,7 @@ using namespace tessera;
 #define ptr_pf2_k2_gen ptr_pf2_k4p5_gen
 #define ptr_pf4_k2_gen ptr_pf4_k4p5_gen
 #endif
-constexpr u32 DTR_THREADS = 256u;
-constexpr u32 PTR_RED_THREADS = 32u;
+constexpr u32 DTR_THREADS = 256u, PTR_RED_THREADS = 32u;
 #ifndef DTR_EPI
 #define DTR_EPI 0
 #endif
@@ -69,10 +68,14 @@ static constexpr __host__ __device__ int dtr_blk_default(int nt) {
         if (m1f_db && DTR_ARCH > 0 && (DTR_ARCH == 700 || m1f_wide)) return 3;
         return DTR_T1_DEF;
     }
+#if defined(MMA_ONLY_K2_GEN) && MMA_K2_SPEC && MMA_K2_BITS != 9 && (!defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 1)
+    if (nt == 4) return sm120 ? 4 : 2;
+#else
+    if (nt == 4) return 2;
+#endif
     return sm120 ? ((m1f_db && m1f_wide) ? 3 : (t2_fast ? 4 : 2)) : 2;
 }
-constexpr int DTR_T1_BLK_DEF = dtr_blk_default(1);
-constexpr int DTR_T2_BLK_DEF = dtr_blk_default(2);
+constexpr int DTR_T1_BLK_DEF = dtr_blk_default(1), DTR_T2_BLK_DEF = dtr_blk_default(2), DTR_T4_BLK_DEF = dtr_blk_default(4);
 #ifndef DTR_T1_BLK
 #define DTR_T1_BLK DTR_T1_BLK_DEF
 #endif
@@ -90,7 +93,7 @@ constexpr int DTR_T2_BLK_DEF = dtr_blk_default(2);
 #endif
 #define DTR_USE_TMA ((DTR_K4P5_TMA || DTR_DEC_TMA) && DTR_ARCH >= 1000)
 #ifndef DTR_T4_BLK
-#define DTR_T4_BLK 2
+#define DTR_T4_BLK DTR_T4_BLK_DEF
 #endif
 #ifndef DTR_GEN_BLK
 #define DTR_GEN_BLK 2
@@ -178,10 +181,13 @@ template <typename Out, u32 W> struct is_db_smem<stage_db_smem<Out, W>> { static
 #if MMA_K2_SPEC
 using dtr_db1_smem = stage_db_smem<float[8][128], 256u * MMA_K2_BITS>;
 using dtr_db2_smem = stage_db_smem<float[16][128], 256u * MMA_K2_BITS>;
+#if MMA_K2_BITS != 9
+using dtr_db4_smem = stage_db_smem<float[32][128], 256u * MMA_K2_BITS>;
+#else
+using dtr_db4_smem = dtr_smem;
 #endif
-
+#endif
 #ifndef PTR_ONLY_SPLIT
-
 static __device__ __forceinline__ float4 dtr_apply_epi4(
     const trellis::o_t* other, const u8* bias_p, u32 r, u32 n, u32 base, u32 mode, float4 val) {
 #if DTR_EPI != 0
@@ -267,7 +273,7 @@ static __device__ __forceinline__ void mma_tile(
             float sc[4];
             if constexpr (TURNED) trellis::load4(su + col, sc);
             u32 r = r_base;
-            if constexpr (NT == 2u && BOOK == trellis::BOOK_MUL1_F16) {
+            if constexpr ((NT == 2u && BOOK == trellis::BOOK_MUL1_F16) || NT == 4u) {
                 for (; r + wpb < nr; r += 2u * wpb) {
                     float v0[4], v1[4]; u32 r2 = r + wpb;
                     trellis::load_x4(x + u64(row_of(r)) * k + col, v0);
@@ -335,6 +341,8 @@ static __device__ __forceinline__ void mma_tile(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         if constexpr (K2 == 12u && BOOK == trellis::BOOK_MUL1_F16 && (NT == 1u || NT == 2u || NT == 4u)) {
                             dtr_k6::dec_mma<NT>(sm.k.wtiles[buf], xb + g * 512u, xts, j, lane, dst_acc);
+                        } else if constexpr (K2 == 6u && BOOK == trellis::BOOK_PMUL1X_F16 && (NT == 1u || NT == 2u || NT == 4u)) {
+                            dtr_k3::dec_mma<NT>(sm.k.wtiles[buf], xb + g * 512u, xts, j, wm, dst_acc, nr > 24u);
                         } else
 #endif
                         trellis::blk_mma_b<K2, BOOK, NT>(sm.k.wtiles[buf], xb + g * 512u, xts, j, wm, dst_acc);
@@ -371,6 +379,9 @@ static __device__ __forceinline__ void mma_tile(
             else if constexpr (K2 == 12u && BOOK == trellis::BOOK_MUL1_F16 && (NT == 1u || NT == 2u || NT == 4u)) {
                 if constexpr (is_db_smem<S>::value) dtr_k6::dec_stream<NT, true, EV>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned, nw, sm.k.wtiles[0], sm.k.wtiles[1], buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
                 else dtr_k6::dec_stream<NT, false, EV>(gb, sG, c0, nb, blk_per, tid, j, lane, aligned, nw, sm.k.wtiles, sm.k.wtiles, buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+            } else if constexpr (K2 == 6u && BOOK == trellis::BOOK_PMUL1X_F16 && (NT == 1u || NT == 2u || NT == 4u)) {
+                if constexpr (is_db_smem<S>::value) dtr_k3::dec_stream<NT, true, EV>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles[0], sm.k.wtiles[1], buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc, nr > 24u);
+                else dtr_k3::dec_stream<NT, false, EV>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.wtiles, buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc, nr > 24u);
             }
 #endif
             else if constexpr (is_db_smem<S>::value) trellis::blk_stream_db_b<K2, BOOK, NT, trellis::blk_words_b<K2, BOOK>, EV>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
@@ -575,7 +586,7 @@ DTR_GEN_DEF(dtr_gen4, 4u)
     }
 DTR_K2_DEF(dtr_k2_gen1, 1u, DTR_T1_BLK, dtr_db1_smem)
 DTR_K2_DEF(dtr_k2_gen2, 2u, DTR_T2_BLK, dtr_db2_smem)
-DTR_K2_DEF(dtr_k2_gen4, 4u, DTR_T4_BLK, dtr_smem)
+DTR_K2_DEF(dtr_k2_gen4, 4u, DTR_T4_BLK, dtr_db4_smem)
 #endif
 #endif
 

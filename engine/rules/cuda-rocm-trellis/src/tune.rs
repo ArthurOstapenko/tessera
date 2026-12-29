@@ -109,6 +109,8 @@ dtr_knobs! {
     prefill_t64_wave_max = 144, chip "sm_121";
     target_small = 96, chip "sm_121";
     target_mid = 96, chip "sm_121";
+    target_large = 156, chip "sm_121";
+    split_cap_large = 16, chip "sm_121";
     split_min_blk_mid = 6, chip "sm_121";
     no_split_min_ob = 48, chip "sm_121";
     no_split_mid_max_ibs = 16, chip "sm_121";
