@@ -2585,6 +2585,15 @@ name = "tessera-automod"
 version = "0.1.0"
 
 [[package]]
+name = "tessera-ax8860"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-gpukit",
+ "tessera-mem",
+]
+
+[[package]]
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [

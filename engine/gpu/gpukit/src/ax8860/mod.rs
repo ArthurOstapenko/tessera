@@ -1,9 +1,5 @@
 //! AX8860P NPU backend. `libax_sys.so` and `libax_engine.so` load at runtime.
 
-#[cfg_attr(not(test), allow(dead_code))]
-mod lut;
-#[cfg(test)]
-mod lut_test;
 mod runtime;
 #[cfg(test)]
 mod runtime_test;
@@ -21,6 +17,46 @@ use runtime::{Api, AxEngineIo, AxEngineIoBuffer, AxEngineIoInfo, check};
 
 const CMM_ALIGN: u32 = 128;
 const CMM_TAG: &[u8] = b"tessera_ax8860\0";
+
+/// Blocks SIGTERM and SIGINT during `AX_ENGINE_RunSync`.
+#[cfg(target_os = "linux")]
+struct RunSyncSignalGuard {
+    old: libc::sigset_t,
+}
+
+#[cfg(target_os = "linux")]
+impl RunSyncSignalGuard {
+    fn enter() -> Self {
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        }
+        Self { old }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RunSyncSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, null_mut());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct RunSyncSignalGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl RunSyncSignalGuard {
+    fn enter() -> Self {
+        Self
+    }
+}
 
 struct CmmBlock {
     phy_addr: u64,
@@ -47,6 +83,7 @@ pub struct Graph;
 /// Tensor metadata reported by `AX_ENGINE_GetIOInfo`.
 #[derive(Clone, Debug)]
 pub struct IoSpec {
+    pub name: String,
     pub bytes: u64,
     pub shape: Vec<i32>,
 }
@@ -88,7 +125,15 @@ fn read_io_specs(ptr: *mut runtime::AxEngineIoMeta, count: u32) -> Vec<IoSpec> {
         } else {
             Vec::new()
         };
+        let name = if !meta.p_name.is_null() {
+            unsafe { std::ffi::CStr::from_ptr(meta.p_name) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
         specs.push(IoSpec {
+            name,
             bytes: meta.n_size,
             shape,
         });
@@ -132,6 +177,102 @@ impl Context {
             api,
             allocs: Mutex::new(HashMap::new()),
         })))
+    }
+
+    /// Allocate cacheable CMM memory for fast CPU reads.
+    fn alloc_with(
+        &self,
+        size: usize,
+        alloc_fn: runtime::MemAllocFn,
+        op: &str,
+    ) -> Result<u64, Error> {
+        let alloc_size = size.max(64);
+        let mut phy: u64 = 0;
+        let mut vir: *mut c_void = null_mut();
+        check(
+            unsafe {
+                alloc_fn(
+                    &mut phy,
+                    &mut vir,
+                    alloc_size as u64,
+                    CMM_ALIGN,
+                    CMM_TAG.as_ptr() as *const c_char,
+                )
+            },
+            op,
+        )?;
+        if vir.is_null() {
+            return Err(Error::Ax8860(format!("{op} returned null virtual address")));
+        }
+        let addr = vir as u64;
+        let mut allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
+        allocs.insert(
+            addr,
+            CmmBlock {
+                phy_addr: phy,
+                size: alloc_size,
+            },
+        );
+        Ok(addr)
+    }
+
+    pub fn alloc_cached(&self, size: usize) -> Result<u64, Error> {
+        let alloc_fn =
+            self.0.api.mem_alloc_cached.ok_or_else(|| {
+                Error::Ax8860("AX_SYS_MemAllocCached symbol unavailable".to_string())
+            })?;
+        self.alloc_with(size, alloc_fn, "AX_SYS_MemAllocCached")
+    }
+
+    /// Flush dirty CPU cache lines to CMM.
+    pub fn flush_cache(&self, vir_ptr: u64, size: usize) -> Result<(), Error> {
+        let flush_fn =
+            self.0.api.mflush_cache.ok_or_else(|| {
+                Error::Ax8860("AX_SYS_MflushCache symbol unavailable".to_string())
+            })?;
+        let phy = self.resolve_span(vir_ptr, size)?;
+        check(
+            unsafe { flush_fn(phy, vir_ptr as *mut c_void, size as u64) },
+            "AX_SYS_MflushCache",
+        )
+    }
+
+    /// Invalidate CPU cache lines before reading CMM.
+    pub fn invalidate_cache(&self, vir_ptr: u64, size: usize) -> Result<(), Error> {
+        let inv_fn = self.0.api.minvalidate_cache.ok_or_else(|| {
+            Error::Ax8860("AX_SYS_MinvalidateCache symbol unavailable".to_string())
+        })?;
+        let phy = self.resolve_span(vir_ptr, size)?;
+        check(
+            unsafe { inv_fn(phy, vir_ptr as *mut c_void, size as u64) },
+            "AX_SYS_MinvalidateCache",
+        )
+    }
+
+    /// Resolves a base or interior CMM span to physical address.
+    fn resolve_span(&self, vir_ptr: u64, size: usize) -> Result<u64, Error> {
+        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = allocs.get(&vir_ptr) {
+            if size <= b.size {
+                return Ok(b.phy_addr);
+            }
+            return Err(Error::Ax8860(format!(
+                "CMM span out of bounds: {vir_ptr:#x}+{size} > {}",
+                b.size
+            )));
+        }
+        for (&base, b) in allocs.iter() {
+            if vir_ptr >= base
+                && let Some(off) = vir_ptr.checked_sub(base)
+                && let Some(end) = (off as usize).checked_add(size)
+                && end <= b.size
+            {
+                return Ok(b.phy_addr + off);
+            }
+        }
+        Err(Error::Ax8860(format!(
+            "unknown CMM span {vir_ptr:#x}+{size}"
+        )))
     }
 
     /// Physical address of a buffer from `Device::alloc`.
@@ -250,6 +391,7 @@ impl Context {
             p_io_setting: null_mut(),
             u64_reserved: [0; 11],
         };
+        let _sig_guard = RunSyncSignalGuard::enter();
         check(
             unsafe { (model.api.run_sync)(model.handle, &mut io) },
             "AX_ENGINE_RunSync",
@@ -284,36 +426,7 @@ impl Device for Context {
     crate::device_platform_methods!(Backend::Ax8860, Error::Ax8860, cached_context());
 
     fn alloc(&self, size: usize) -> Result<u64, Error> {
-        let alloc_size = size.max(64);
-        let mut phy: u64 = 0;
-        let mut vir: *mut c_void = null_mut();
-        check(
-            unsafe {
-                (self.0.api.mem_alloc)(
-                    &mut phy,
-                    &mut vir,
-                    alloc_size as u64,
-                    CMM_ALIGN,
-                    CMM_TAG.as_ptr() as *const c_char,
-                )
-            },
-            "AX_SYS_MemAlloc",
-        )?;
-        if vir.is_null() {
-            return Err(Error::Ax8860(
-                "AX_SYS_MemAlloc returned null virtual address".to_string(),
-            ));
-        }
-        let addr = vir as u64;
-        let mut allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        allocs.insert(
-            addr,
-            CmmBlock {
-                phy_addr: phy,
-                size: alloc_size,
-            },
-        );
-        Ok(addr)
+        self.alloc_with(size, self.0.api.mem_alloc, "AX_SYS_MemAlloc")
     }
 
     fn free(&self, ptr: u64) {
