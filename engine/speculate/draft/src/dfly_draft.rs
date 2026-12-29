@@ -1,14 +1,16 @@
 //! Hy4-flash built-in DFly2 / DFly v2.1 speculative drafter.
 
 use crate::launch::sync_prep;
-use crate::speculate::{DraftCore, draft_methods};
+use crate::speculate::{DraftCore, VARY, draft_methods};
+use std::sync::Arc;
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::gumbel::conf_lps;
-use tessera_engine_hooks::{Error, Hooks, Lanes, Place, open_rank};
-use tessera_graph::{DimName, Graph, Role};
-use tessera_lower::{Recipe, Settings, Wants, Weight};
+use tessera_engine_hooks::{Error, Hooks, Lanes, Place, context_bucket, open_rank, row_bucket};
+use tessera_graph::DimName::{self, Context, Picks, Rows, Seqs};
+use tessera_graph::{Graph, Role};
+use tessera_lower::{Plan, Recipe, Settings, Wants, Weight};
 use tessera_models::hy4::dfly;
-use tessera_run::{Run, open};
+use tessera_run::{PlanSpec, Run, open};
 use tessera_speculate_core::dfly::{DflyBatchArgs, DflySeq, pack_step_batch};
 
 const BLOCK_DIM: DimName = DimName::named("Block");
@@ -218,6 +220,94 @@ impl DflyDrafter {
             .peak_bytes(self.draft_wants(), self.block, max_prefill)
     }
 
+    /// Monotonic count of cold plan, compile, alloc, and capture events.
+    pub fn cold_events(&self) -> u64 {
+        self.core.runner.cold_events()
+    }
+
+    /// Warms DFly plans across prefill and decode `(picks, rows)` buckets.
+    pub fn warm_buckets(&mut self, max_prefill: usize, only: &[usize]) -> Result<(), Error> {
+        if let Some(steps) = self.core.runner.sync_cache_budget()? {
+            self.core.plans.set_max_steps(steps);
+        }
+        let _trim = tessera_run::TrimGuard;
+        let (block, slots, max_ctx) = (self.block, self.core.slots, self.core.effective_ctx());
+        let wants = self.draft_wants();
+        let prefill_cap = row_bucket(max_prefill.clamp(1, max_ctx)).min(max_ctx);
+        let push_uniq = |out: &mut Vec<usize>, v: usize| {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        };
+        let mut pf_rows = Vec::new();
+        let mut r = prefill_cap;
+        while r > block + 1 {
+            push_uniq(&mut pf_rows, row_bucket(r).min(max_ctx));
+            r /= 2;
+        }
+        for small in (1..=(block + 1).min(max_ctx)).rev() {
+            push_uniq(&mut pf_rows, row_bucket(small).min(max_ctx));
+        }
+        let mut picks_list: Vec<usize> = (1..=slots.min(8)).collect();
+        let mut p = 16usize;
+        while p < slots {
+            picks_list.push(p);
+            p = p.saturating_mul(2);
+        }
+        if slots > 8 {
+            push_uniq(&mut picks_list, slots);
+        }
+        let mut items: Vec<(Wants, Vec<(DimName, u64)>)> = Vec::new();
+        let mut add = |w: Wants, picks: usize, filled: usize| {
+            if !only.is_empty() && !only.contains(&filled) {
+                return;
+            }
+            let ctx = context_bucket(filled.saturating_add(block).min(max_ctx), max_ctx);
+            let sz = vec![
+                (Seqs, slots as u64),
+                (Rows, filled as u64),
+                (Context, ctx),
+                (Picks, picks as u64),
+            ];
+            if !items.iter().any(|(ew, es)| *ew == w && *es == sz) {
+                items.push((w, sz));
+            }
+        };
+        for &f in &pf_rows {
+            add(Wants::NONE, 1, f);
+            add(wants, 1, f);
+        }
+        for &picks in picks_list.iter().skip(1) {
+            let hi = row_bucket(picks.saturating_mul(block + 1).min(max_ctx)).min(max_ctx);
+            let mut rows = Vec::new();
+            for raw in picks..=hi {
+                push_uniq(&mut rows, row_bucket(raw).min(max_ctx));
+            }
+            for &f in rows.iter().rev() {
+                add(wants, picks, f);
+            }
+        }
+        let graph = &self.core.graph;
+        let specs: Vec<PlanSpec<'_>> = items
+            .into_iter()
+            .map(|(w, sz)| PlanSpec::new(graph, 0, w, sz, &VARY))
+            .collect();
+        let mut built: Vec<Arc<Plan>> = Vec::with_capacity(specs.len());
+        let mut jobs = Vec::new();
+        for chunk in specs.chunks(16) {
+            for plan in tessera_run::wanting_batch(&mut self.core.plans, chunk, &self.core.device) {
+                let plan = plan?;
+                self.core.runner.gather(&plan, &mut jobs);
+                built.push(plan);
+            }
+        }
+        self.core.runner.build(jobs)?;
+        for plan in built {
+            self.core.runner.replan_shared(plan)?;
+        }
+        Ok(())
+    }
+
     /// Mask token id used to pad DFly draft blocks.
     pub fn mask_token(&self) -> u32 {
         self.mask_token
@@ -311,26 +401,28 @@ impl DflyDrafter {
         let read = (|| -> Result<crate::DraftBatch, Error> {
             let mut per_seq = vec![Vec::with_capacity(self.draft_k); n];
             let mut probs: Option<Vec<f32>> = None;
-            for (&s, role) in outs.iter().zip(want_roles) {
-                match role {
-                    Role::Tokens => {
-                        let ids = self.core.runner.ids(s)?;
-                        if ids.len() < n {
-                            return Err(Error::Rows);
+            if !outs.is_empty() {
+                let tensors = self.core.runner.read_many(&outs)?;
+                for (raw, role) in tensors.into_iter().zip(want_roles) {
+                    match role {
+                        Role::Tokens => {
+                            let ids = raw.indices().map_err(tessera_run::Error::from)?;
+                            if ids.len() < n {
+                                return Err(Error::Rows);
+                            }
+                            for (b, row) in per_seq.iter_mut().enumerate() {
+                                row.push(u32::try_from(ids[b]).map_err(|_| Error::Rows)?);
+                            }
                         }
-                        for (b, row) in per_seq.iter_mut().enumerate() {
-                            row.push(ids[b]);
+                        Role::Taps => {
+                            let f = raw.floats().map_err(tessera_run::Error::from)?;
+                            if f.len() < n * self.draft_k {
+                                return Err(Error::Rows);
+                            }
+                            probs = Some(f[..n * self.draft_k].to_vec());
                         }
+                        _ => {}
                     }
-                    Role::Taps => {
-                        let raw = self.core.runner.read(s)?;
-                        let f = raw.floats().map_err(tessera_run::Error::from)?;
-                        if f.len() < n * self.draft_k {
-                            return Err(Error::Rows);
-                        }
-                        probs = Some(f[..n * self.draft_k].to_vec());
-                    }
-                    _ => {}
                 }
             }
             Ok(per_seq

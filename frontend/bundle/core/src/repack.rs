@@ -59,6 +59,21 @@ impl Repack {
         Self::named("int4_g32", [16, 256], 0)
     }
 
+    /// Repack into INT4_G32 with 32-wide block alignment (e.g. rank-128 heads).
+    pub fn int4_g32_narrow() -> Option<Self> {
+        Self::named("int4_g32", [16, 32], 32)
+    }
+
+    /// Repack into INT8_G64 with stacked Tensor-Core alignment.
+    pub fn int8_g64() -> Option<Self> {
+        Self::named("int8_g64", [16, 64], 64)
+    }
+
+    /// Repack into Q8_0 with its native 32-element block alignment.
+    pub fn q8_0() -> Option<Self> {
+        Self::named("q8_0", [1, 32], 32)
+    }
+
     /// Repack into Q4_0 with its native 32-element block alignment.
     pub fn q4_0() -> Option<Self> {
         Self::named("q4_0", [1, named("q4_0")?.align().max(1)], 0)

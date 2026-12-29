@@ -6,7 +6,10 @@ use crate::{
     Drafter, MtpDrafter, PagedPool, SoloPool, draft_mtp, split_tail_prefill, warm_solo_ple,
 };
 use std::time::Instant;
-use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf, TapsIn, split_taps};
+use tessera_engine_hooks::{
+    Error, Event, GumbelKey, Hooks, TapsBuf, TapsIn, pad_cut, prefill_len, split_len, split_taps,
+    yoco_tail_split,
+};
 use tessera_lower::Wants;
 use tessera_speculate_core::draft_vocab::DraftVocabState;
 use tessera_speculate_core::dual_selector::DualSelector;
@@ -541,5 +544,70 @@ impl SoloDraft for DualSolo<'_> {
             Some(stats),
         );
         Ok(())
+    }
+}
+
+/// Hints the next solo prompt-logprobs chunk for background PLE prefetch.
+pub(super) fn hint_solo_lp_next(
+    target: &mut dyn Hooks,
+    prompt: &[u32],
+    (pos, len, step, split): (usize, usize, usize, usize),
+) {
+    let n = prompt.len();
+    let next_pos = pos + len;
+    if next_pos >= n {
+        return;
+    }
+    let next_len = split_len(n, next_pos, step.min(n - next_pos), split);
+    if next_len == 0 {
+        return;
+    }
+    let mut next_rows = Vec::with_capacity(next_len);
+    tessera_speculate_core::follow::span(
+        &mut next_rows,
+        0,
+        next_pos,
+        prompt[next_pos..next_pos + next_len].iter().copied(),
+    );
+    target.hint_ple_linear(next_rows);
+}
+
+/// Hints the next solo prefill chunk for background PLE prefetch.
+pub(super) fn hint_solo_prefill_next<D: SoloDraft>(
+    target: &mut dyn Hooks,
+    drafter: &D,
+    prompt: &[u32],
+    next_pos: usize,
+    (start_pos, step, yoco_pad, exact): (usize, usize, usize, usize),
+    (greedy, pad_cut_on, need_taps): (bool, bool, bool),
+) {
+    let n = prompt.len();
+    if next_pos >= n {
+        return;
+    }
+    let next_take = prefill_len(n, next_pos, step, greedy);
+    let next_split = yoco_tail_split(n, start_pos, next_pos, (step, yoco_pad, exact));
+    let next_len = split_len(n, next_pos, next_take, next_split);
+    let next_len = if pad_cut_on {
+        pad_cut(next_len)
+    } else {
+        next_len
+    };
+    if next_len == 0 {
+        return;
+    }
+    let mut next_rows = Vec::with_capacity(next_len);
+    tessera_speculate_core::follow::span(
+        &mut next_rows,
+        0,
+        next_pos,
+        prompt[next_pos..next_pos + next_len].iter().copied(),
+    );
+    let next_linear =
+        next_pos + next_len == n || (need_taps && drafter.needs_chunk_taps(next_pos, next_len, n));
+    if next_linear {
+        target.hint_ple_linear(next_rows);
+    } else {
+        target.hint_ple_discard(next_rows);
     }
 }

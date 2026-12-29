@@ -107,6 +107,15 @@ fn suffix_dflash_modes() {
     assert!(drafts.len() > 6, "stitched len={}", drafts.len());
     assert_eq!(&drafts[6..9], &[22, 23, 24]);
     assert_eq!(st.observe(drafts.len(), drafts.len()), (6, 6));
+    let ad = SpecLen::adaptive(7, CostModel::dflash()).with_conf_prior();
+    let mut d: Vec<u32> = (16..23).collect();
+    let m = crate::adaptive::BatchAdaptive::new(7, (20.0, 5.0, 12.0), Some((512, 16)));
+    let fl = crate::adaptive::BatchAdaptive::new(7, (40.0, 0.25, 12.0), None);
+    let h = (&hist[..], &[][..]);
+    let lo = (&ad, Some(&[-0.25f32; 7][..]), 15);
+    let hi = (&ad, Some(&[-0.02f32; 7][..]), 15);
+    assert!(st.stitch_batch(h, &mut d, lo, (&m, 64, 28.0)).is_none());
+    assert!(st.stitch_batch(h, &mut d, hi, (&fl, 48, 20.0)).is_some());
 }
 
 fn counter_val(name: &str) -> u64 {
