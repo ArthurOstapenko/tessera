@@ -68,12 +68,12 @@ fn role_form(role: Role, p: &Pins) -> &'static dyn Load {
         p.outputs
     }
 }
-/// Logit scaling and softcap row stages.
+/// Logit scaling, softcap and mask row stages.
 fn logit_post(r: &Row) -> bool {
     !r.0.is_empty()
         && r.0
             .iter()
-            .all(|s| matches!(s, Stage::Scale(_) | Stage::Act(Act::Tanh)))
+            .all(|s| matches!(s, Stage::Scale(_) | Stage::Act(Act::Tanh) | Stage::Allow))
 }
 /// `logit_post` chain on `Matmul` feeding `TopK`.
 fn head_post(g: &Graph, id: usize) -> bool {

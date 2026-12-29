@@ -564,6 +564,33 @@ fn biased_topk_f32() {
     assert_eq!(got, ["bf16", "f32", "f32", "bf16", "bf16", "bf16"]);
 }
 
+/// A masked head matmul keeps the f32 logits form.
+#[test]
+fn masked_head_f32() {
+    use tessera_graph::{Numerics, Parts, Select, verify};
+    use tessera_lower::form::BF16_FORM;
+    let (f, u) = (DType::F32, DType::U32);
+    let ty = |d, c: u64| TensorType::new(vec![Rows.into(), c.into()], d);
+    let mut g = weight_only(&[64, 32], "head");
+    g.dims.push(Dim::bounded(Rows, 8));
+    let ports = [(Role::Tokens, f, 32), (Role::Allowed, u, 2)];
+    g.entries[0].inputs = ports.map(|(role, d, c)| Port { role, ty: ty(d, c) }).into();
+    let mut push = |op, args, d, c| push_node(&mut g, op, args, ty(d, c));
+    let x = push(Op::Input { entry: 0, port: 0 }, vec![], f, 32);
+    let bits = push(Op::Input { entry: 0, port: 1 }, vec![], u, 2);
+    let mm = push(Op::Matmul, vec![x, NodeId(0)], f, 64);
+    let al = push(Op::Row(Row(vec![Stage::Allow])), vec![mm, bits], f, 64);
+    let tk = push(Op::Select(Select::TopK { k: 1u64.into() }), vec![al], u, 1);
+    g.nodes[mm.0 as usize].numerics = Some(Numerics::default());
+    let out = |role, node| Output { role, node };
+    g.entries[0].outputs = vec![out(Role::Tokens, tk), out(Role::Logits, al)];
+    verify(&g).unwrap();
+    let pins = Pins::default().activations(BF16_FORM);
+    let (k, p) = (Device::default().kept, Parts::even(1));
+    let t = Tree::upto(&g, 0, Wants::ALL, &[(Rows, 4)], &[], &pins, k, &p, 0).unwrap();
+    assert_eq!(t.node(t.of(mm).unwrap()).form.name(), "f32");
+}
+
 tessera_lower::knob_table! {
     kernel "kv" as KvRingTest;
     ring_chunk = tessera_lower::RING_CHUNK, knob 64..=65_536;
