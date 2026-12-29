@@ -377,20 +377,25 @@ impl Buffers<'_> {
 
     /// Packs kept rows into contiguous arenas per zone.
     fn pack_kept(&mut self) {
-        let mut items: Vec<(u32, u32, usize, KeptInfo, usize)> = Vec::new();
+        let mut items: Vec<(u32, u32, usize, KeptInfo, usize, usize)> = Vec::new();
         for (v, value) in self.s.values.iter().enumerate() {
-            if let Home::Kept { index, room, info } = value.home {
-                items.push((value.zone, index, room, info, v));
+            if let Home::Kept {
+                index,
+                room,
+                info,
+                pool_max_pages,
+            } = value.home
+            {
+                items.push((value.zone, index, room, info, v, pool_max_pages));
             }
         }
         items.sort_unstable_by_key(|x| (x.0, qsa_kept_order(x.1), x.2, x.3, x.4));
         let mut arenas: BTreeMap<(u32, bool), (u32, usize)> = BTreeMap::new();
-        for (zone, index, room, info, v) in items {
+        for (zone, index, room, info, v, pool_max_pages) in items {
             let value = self.s.values[v];
             let step = span(value.form.bytes(room));
-            let (buffer, offset) = if self.s.split_kept
-                || (self.s.dynamic_kept && self.s.table > 0 && info.context > 1)
-            {
+            let dedicated_dyn = self.s.dynamic_kept && self.s.table > 0 && info.context > 1;
+            let (buffer, offset) = if self.s.split_kept || dedicated_dyn {
                 (self.buffer(step, zone), 0)
             } else {
                 let key = (zone, index & QSA_SCREEN_TAG != 0);
@@ -405,8 +410,12 @@ impl Buffers<'_> {
             };
             let slot = value.slot(buffer, offset);
             self.slots[v] = Some(slot);
+            let kept_idx = self.plan.kept.len();
             self.plan.kept.push((index, slot));
             self.plan.kept_info.push(info);
+            if pool_max_pages > 0 && dedicated_dyn {
+                self.plan.kept_pool_caps.push((kept_idx, pool_max_pages));
+            }
             // One table beside kept rows names every lane's pages.
             if self.s.table > 0 && self.plan.table.is_none() {
                 let form = tessera_codegen::form::of(DType::U32);

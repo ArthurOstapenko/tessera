@@ -199,24 +199,6 @@ pub(super) fn user_rules(settings: &Settings) -> Result<Vec<tessera_bundle::name
     }
 }
 
-/// Distinct prefill row buckets to warm at boot, largest first.
-pub(crate) fn warm_prefill_rows(chunk: usize, fine: bool) -> Vec<usize> {
-    if chunk <= 1 {
-        return Vec::new();
-    }
-    let mut rows = vec![chunk];
-    for r in [
-        12288usize, 8192, 6144, 4096, 3072, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024,
-        896, 768, 640, 512, 384, 256, 224, 192, 160, 128, 96, 64, 56, 48, 40, 32, 24, 16,
-    ] {
-        let fine_only = (384..=1920).contains(&r) && !r.is_multiple_of(256);
-        if r < chunk && (fine || !fine_only) && !rows.contains(&r) {
-            rows.push(r);
-        }
-    }
-    rows
-}
-
 /// Fails offline checks and mandatory OOM buckets, else warns.
 pub(super) fn warm_bucket(
     (checking, show, mandatory): (bool, bool, bool),
@@ -422,11 +404,7 @@ pub(super) fn check_lowering(
         }
     }
     let decode = warm_rows_with(o.slots, extra_rows, |r| engine.launch_bucket(r));
-    let mut buckets: Vec<_> = warm_prefill_rows(chunk, engine.fine_prompt_rows())
-        .into_iter()
-        .map(|r| ("prefill", r, true, r))
-        .chain(decode.iter().map(|&r| ("decode", r, false, 1)))
-        .collect();
+    let mut buckets = super::warm::warm_plan_buckets(chunk, engine.fine_prompt_rows(), &decode);
     if checking {
         let deep = engine.context().min(chunk.saturating_mul(2).max(4096));
         if deep > chunk {

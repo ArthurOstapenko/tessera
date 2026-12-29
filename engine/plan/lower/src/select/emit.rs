@@ -285,7 +285,7 @@ impl<'a> Emit<'a> {
         }
         let screen_base = (index & QSA_SCREEN_TAG != 0).then_some(index & !QSA_SCREEN_TAG);
         let lookup = screen_base.unwrap_or(index);
-        let (len, room, info, form, packed) = match tree.persist_kept_layout(lookup) {
+        let (len, room, info, form, packed, max_pg) = match tree.persist_kept_layout(lookup) {
             Some((t, layout, context)) => {
                 let node = tree.node(t);
                 let (all, kept_form) = if let Some(bk) = screen_base {
@@ -314,7 +314,7 @@ impl<'a> Emit<'a> {
                     context
                 };
                 let alloc = split.is_none().then_some(tree.kept_alloc_rows).flatten();
-                let (rows, pool_pages) = match layout.page() {
+                let (rows, pool_pages, max_pg) = match layout.page() {
                     Some(page) => {
                         let max_pages = match cap {
                             Some(cap) => cap.max(min_rows).div_ceil(page),
@@ -322,9 +322,10 @@ impl<'a> Emit<'a> {
                         };
                         let pages =
                             alloc.map_or(max_pages, |a| a.max(page).div_ceil(page).min(max_pages));
-                        (pages * page, pages)
+                        let dyn_max = usize::from(alloc.is_some() && context > 1) * max_pages;
+                        (pages * page, pages, dyn_max)
                     }
-                    None => (layout.rows(all[0], context), 0),
+                    None => (layout.rows(all[0], context), 0, 0),
                 };
                 let room = rows * width;
                 let entries = kept::entries(layout, all[0], context);
@@ -351,7 +352,7 @@ impl<'a> Emit<'a> {
                     sparse,
                     replicated: tree.kept_replicated(lookup),
                 };
-                (len, room, info, kept_form, pack_shape(&all, len))
+                (len, room, info, kept_form, pack_shape(&all, len), max_pg)
             }
             None => {
                 let all = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
@@ -367,10 +368,16 @@ impl<'a> Emit<'a> {
                     sparse: false,
                     replicated: tree.kept_replicated(index),
                 };
-                (len, len, info, form::F32_FORM, pack_shape(&all, len))
+                (len, len, info, form::F32_FORM, pack_shape(&all, len), 0)
             }
         };
-        let val = self.value(len, Home::Kept { index, room, info }, EDGE, form, packed);
+        let home = Home::Kept {
+            index,
+            room,
+            info,
+            pool_max_pages: max_pg,
+        };
+        let val = self.value(len, home, EDGE, form, packed);
         self.kept.insert(index, val);
         Ok(val)
     }

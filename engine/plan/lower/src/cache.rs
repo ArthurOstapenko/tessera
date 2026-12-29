@@ -363,6 +363,26 @@ impl Cache {
         self.evict(least, max_plans, max_steps, None)
     }
 
+    /// Rebinds cached plans for resized dynamic KV without re-lowering.
+    pub fn rebind_kept_alloc(&mut self, old_gen: u64, new_gen: u64, alloc_rows: usize) -> usize {
+        let mut next = HashMap::with_capacity(self.plans.len());
+        let mut order = VecDeque::with_capacity(self.order.len());
+        let mut steps = 0usize;
+        for mut key in self.order.drain(..) {
+            let Some(plan) = self.plans.remove(&key).filter(|_| key.5 == old_gen) else {
+                continue;
+            };
+            if let Some(updated) = plan.with_kept_alloc(alloc_rows) {
+                key.5 = new_gen;
+                steps = steps.saturating_add(updated.steps.len().max(1));
+                next.insert(key.clone(), Arc::new(updated));
+                order.push_back(key);
+            }
+        }
+        (self.plans, self.order, self.steps) = (next, order, steps);
+        self.order.len()
+    }
+
     pub fn clear(&mut self) {
         self.plans.clear();
         self.order.clear();
