@@ -7,6 +7,7 @@ use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs}
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
+use tessera_rule_cases::testing::cuda::with_knobs;
 use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::open;
 use tessera_testkit::{Noise, fill};
@@ -37,15 +38,10 @@ pub fn share_dev_splits(
     let mut dev = Device::guess(settings)
         .pinned(pins)
         .with_compute(Compute::Bf16);
-    dev.knobs
-        .parse(&format!("fast_gqa256_attend:splits={splits}"))
-        .unwrap();
-    dev.knobs
-        .parse(&format!(
-            "fast_gqa256_attend:share_mode={}",
-            share_mode_for(share_rows)
-        ))
-        .unwrap();
+    let mode = share_mode_for(share_rows);
+    for knob in [format!("splits={splits}"), format!("share_mode={mode}")] {
+        dev = with_knobs(dev, "fast_gqa256_attend", &[&knob]);
+    }
     dev
 }
 
@@ -59,16 +55,18 @@ pub fn base_fp8_dev(settings: &Settings, pins: Pins) -> Device {
     dev
 }
 
+/// Index keys of `rows` rows, each value `val`.
+pub fn const_ik(rows: usize, val: f32) -> Tensor {
+    let d = IDX_DIM as usize;
+    Tensor::f32(vec![rows, d], vec![val; rows * d])
+}
+
 pub fn ones_idx(rows: usize) -> (Tensor, Tensor) {
     let iq = Tensor::f32(
         vec![rows, IDX_HEADS as usize, IDX_DIM as usize],
         vec![1.0; rows * (IDX_HEADS * IDX_DIM) as usize],
     );
-    let ik = Tensor::f32(
-        vec![rows, IDX_DIM as usize],
-        vec![1.0; rows * IDX_DIM as usize],
-    );
-    (iq, ik)
+    (iq, const_ik(rows, 1.0))
 }
 
 pub fn unit_kn() -> Tensor {
@@ -198,8 +196,7 @@ pub fn qsa_qkv_fp8(g: &Graph, sizes: &[(DimName, u64)], seed: u64) -> ([Tensor; 
         draw(3),
         snap_fp8(draw(4)),
     ];
-    let kn = Tensor::f32(vec![IDX_DIM as usize], vec![1.0f32; IDX_DIM as usize]);
-    (inputs, kn)
+    (inputs, unit_kn())
 }
 
 pub fn pack_qsa_feeds(inputs: [Tensor; 5], slots: Vec<u32>, positions: Vec<u32>) -> [Tensor; 7] {

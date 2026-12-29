@@ -65,25 +65,27 @@ fn graph([seqs, ctx, rows, h, kvh]: Dims, mask: Mask, sinks: u8, tied: bool) -> 
     m.finish([(Role::Logits, &y)])
 }
 
+/// `base` on `plat`. Flags: paged KV, BF16 I/O, exact compute.
+fn dev_on(base: Device, plat: Platform, kv: &'static dyn Load, [pg, bf, ex]: [bool; 3]) -> Device {
+    let mut pins = Pins::default().kept(kv);
+    if bf {
+        pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
+    }
+    let c = if ex { Compute::Exact } else { Compute::Bf16 };
+    let mut d = base.on(plat).with_compute(c).pinned(pins);
+    if pg {
+        d.kept = &kept::PAGED16;
+    }
+    d
+}
+
 fn mock_dev(chip: [&str; 2], kv: &'static dyn Load, pg: bool, bf: bool, ex: bool) -> Device {
     let [chip, name] = chip;
     let plat = Platform {
         name: name.into(),
         ..test_platform("cuda", chip, 96 << 10)
     };
-    let mut pins = Pins::default().kept(kv);
-    if bf {
-        pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
-    }
-    let c = if ex { Compute::Exact } else { Compute::Bf16 };
-    let mut d = Device::guess(&Settings::default())
-        .on(plat)
-        .with_compute(c)
-        .pinned(pins);
-    if pg {
-        d.kept = &kept::PAGED16;
-    }
-    d
+    dev_on(Device::guess(&Settings::default()), plat, kv, [pg, bf, ex])
 }
 
 const GB10: [&str; 2] = ["sm_121", "NVIDIA GB10"];
@@ -186,23 +188,10 @@ fn flash512_cuda_parity() {
         let sz = [(Context, 256), (Rows, rows)];
         let probe = lower(&g, 0, &sz, &Device::guess(&settings)).unwrap();
         let plat = open(probe, &settings).unwrap().platform();
-        let mut pins = Pins::default().kept(kv);
-        if io {
-            pins = pins.activations(bf).outputs(bf);
-        }
-        let mut dev = Device::guess(&settings)
-            .on(plat)
-            .with_compute(Compute::Bf16)
-            .pinned(pins);
-        if pg {
-            dev.kept = &kept::PAGED16;
-        }
+        let dev = dev_on(Device::guess(&settings), plat, kv, [pg, io, false]);
         let plan = lower(&g, 0, &sz, &dev).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.rule.starts_with("fast_flash512"))
-        );
+        let flash = |s: &tessera_lower::Step| s.rule.starts_with("fast_flash512");
+        assert!(plan.steps.iter().any(flash));
         let mut runner = open(plan, &settings).unwrap();
         if pg {
             reverse_pages(runner.as_mut()).unwrap();
@@ -233,13 +222,8 @@ fn flash512_cuda_parity() {
                 .to_vec();
             gv = run_step(runner.as_mut(), &ins).floats().unwrap().to_vec();
         }
-        close(
-            &gv,
-            &wv,
-            tol,
-            0.99,
-            &format!("r={r} kv={} ms={ms}", kv.name()),
-        );
+        let tag = format!("r={r} kv={} ms={ms}", kv.name());
+        close(&gv, &wv, tol, 0.99, &tag);
     };
     run_case(64, Mask::Causal, bf, false, 0, true, true, false, 2.5e-2);
     run_case(73, Mask::Back(47), fp, true, 1, true, true, false, 7e-2);
@@ -269,49 +253,23 @@ fn gqa512_selection_and_bounds() {
         (16, 1, 1, F32_FORM, false, "tessera_gqa512_dec16_f32"),
     ] {
         let g = graph([2, 4096, 64, h, kvh], Mask::Causal, 0, false);
-        let p = lower(
-            &g,
-            0,
-            &[(Context, 4096), (Rows, rows)],
-            &mock_dev(GB10, kv, paged, false, false),
-        )
-        .unwrap();
+        let dev = mock_dev(GB10, kv, paged, false, false);
+        let p = lower(&g, 0, &[(Context, 4096), (Rows, rows)], &dev).unwrap();
         assert_eq!(step_entry(find_step(&p, "fast_gqa512_decode")), want);
-        assert!(
-            p.steps
-                .iter()
-                .any(|s| s.kernel.name() == "fast_gqa512_merge")
-        );
+        assert!(has_step(&p, "fast_gqa512_merge"));
     }
     let g_bf = graph([1, 128, 64, 8, 2], Mask::Causal, 1, true);
-    let p_one = lower(
-        &g_bf,
-        0,
-        &[(Context, 128), (Rows, 1)],
-        &mock_dev(GB10, BF16_FORM, false, true, false),
-    )
-    .unwrap();
-    assert_eq!(
-        step_entry(find_step(&p_one, "fast_gqa512_decode")),
-        "bf16xy_tessera_gqa512_dec4_bf16"
-    );
-    assert!(
-        p_one
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gqa512_merge")
-    );
+    let dev_io = mock_dev(GB10, BF16_FORM, false, true, false);
+    let p_one = lower(&g_bf, 0, &[(Context, 128), (Rows, 1)], &dev_io).unwrap();
+    let one = step_entry(find_step(&p_one, "fast_gqa512_decode"));
+    assert_eq!(one, "bf16xy_tessera_gqa512_dec4_bf16");
+    assert!(!has_step(&p_one, "fast_gqa512_merge"));
     let g = graph([1, 512, 64, 8, 2], Mask::Causal, 0, false);
-    let p_pre = lower(
-        &g,
-        0,
-        &[(Context, 512), (Rows, 16)],
-        &mock_dev(GB10, BF16_FORM, false, false, false),
-    )
-    .unwrap();
+    let dev = mock_dev(GB10, BF16_FORM, false, false, false);
+    let p_pre = lower(&g, 0, &[(Context, 512), (Rows, 16)], &dev).unwrap();
     assert!(p_pre.steps.iter().all(|s| s.rule != "fast_gqa512_decode"));
     let g16 = graph([2, 4096, 64, 16, 1], Mask::Causal, 0, false);
-    let mut off = mock_dev(GB10, BF16_FORM, false, false, false);
+    let mut off = dev.clone();
     off.knobs.set("fast_gqa512_decode:dec16", 0).unwrap();
     for (rows, want) in [
         (1, "tessera_gqa512_dec8_bf16"),
@@ -323,10 +281,8 @@ fn gqa512_selection_and_bounds() {
     let g120 = graph([2, 16384, 64, 16, 2], Mask::Causal, 0, false);
     let sm120 = mock_dev(["sm_120", "RTX PRO 6000"], BF16_FORM, false, true, false);
     let p120 = lower(&g120, 0, &[(Context, 16384), (Rows, 1)], &sm120).unwrap();
-    assert_eq!(
-        find_step(&p120, "fast_gqa512_decode").kernel.sizes()[4],
-        188
-    );
+    let sizes = find_step(&p120, "fast_gqa512_decode").kernel.sizes();
+    assert_eq!(sizes[4], 188);
     let p120_r16 = lower(&g120, 0, &[(Context, 16384), (Rows, 16)], &sm120).unwrap();
     assert!(has_step(&p120_r16, "fast_flash512_cuda"));
 }
@@ -343,37 +299,16 @@ fn gqa512_cuda_parity() {
     const EXACT: u8 = 2;
     const BF_IO: u8 = 4;
     const TIED: u8 = 8;
+    const ALL_BF: u8 = PAGED | BF_IO | TIED;
     let mut run = |shape: [u64; 4], mask, kv: &'static dyn Load, sk, flags: u8, tol| {
         let [h, kvh, rows, ctx] = shape;
-        let (pg, ex, io, td) = (
-            flags & PAGED != 0,
-            flags & EXACT != 0,
-            flags & BF_IO != 0,
-            flags & TIED != 0,
-        );
+        let [pg, ex, io, td] = [PAGED, EXACT, BF_IO, TIED].map(|f| flags & f != 0);
         let g = graph([2, ctx, 64, h, kvh], mask, sk, td);
-        let probe = lower(
-            &g,
-            0,
-            &[(Context, ctx), (Rows, rows)],
-            &Device::guess(&settings),
-        )
-        .unwrap();
+        let sz = [(Context, ctx), (Rows, rows)];
+        let probe = lower(&g, 0, &sz, &Device::guess(&settings)).unwrap();
         let plat = open(probe, &settings).unwrap().platform();
-        let comp = if ex { Compute::Exact } else { Compute::Bf16 };
-        let pins = if io {
-            Pins::default().kept(kv).activations(bf).outputs(bf)
-        } else {
-            Pins::default().kept(kv)
-        };
-        let mut dev = Device::guess(&settings)
-            .on(plat)
-            .with_compute(comp)
-            .pinned(pins);
-        if pg {
-            dev.kept = &kept::PAGED16;
-        }
-        let plan = lower(&g, 0, &[(Context, ctx), (Rows, rows)], &dev).unwrap();
+        let dev = dev_on(Device::guess(&settings), plat, kv, [pg, io, ex]);
+        let plan = lower(&g, 0, &sz, &dev).unwrap();
         assert!(plan.steps.iter().any(|s| s.rule == "fast_gqa512_decode"));
         let mut runner = open(plan, &settings).unwrap();
         if pg {
@@ -384,9 +319,7 @@ fn gqa512_cuda_parity() {
         let steps = (ctx as usize / r).min(if r == 1 { 200 } else { 40 });
         let (mut last_got, mut last_want) = (Vec::new(), Vec::new());
         for st in 0..steps {
-            let slots: Vec<u32> = (0..r)
-                .map(|i| if i + 1 == r && r > 4 { 1 } else { 0 })
-                .collect();
+            let slots: Vec<u32> = (0..r).map(|i| u32::from(i + 1 == r && r > 4)).collect();
             let pos: Vec<u32> = (0..r)
                 .map(|i| {
                     if slots[i] == 1 {
@@ -402,25 +335,13 @@ fn gqa512_cuda_parity() {
             last_got = got.floats().unwrap().to_vec();
             last_want = want.floats().unwrap().to_vec();
         }
-        close(
-            &last_got,
-            &last_want,
-            tol,
-            0.99,
-            &format!("h={h}/{kvh} r={r} kv={}", kv.name()),
-        );
+        let tag = format!("h={h}/{kvh} r={r} kv={}", kv.name());
+        close(&last_got, &last_want, tol, 0.99, &tag);
     };
     run([8, 2, 1, 512], Mask::Causal, bf, 0, BF_IO | TIED, 1.5e-2);
     run([8, 2, 1, 128], Mask::Causal, bf, 1, BF_IO | TIED, 1.5e-2);
     run([8, 2, 1, 512], Mask::Back(127), fp, 1, PAGED, 4e-2);
-    run(
-        [32, 4, 1, 512],
-        Mask::Causal,
-        bf,
-        2,
-        PAGED | BF_IO | TIED,
-        1.5e-2,
-    );
+    run([32, 4, 1, 512], Mask::Causal, bf, 2, ALL_BF, 1.5e-2);
     run([8, 1, 1, 256], Mask::Causal, f3, 0, EXACT, 2e-4);
     run([8, 2, 1, 256], Mask::Causal, n4, 0, 0, 1.5e-1);
     run([8, 2, 6, 512], Mask::Causal, bf, 1, PAGED | BF_IO, 1.5e-2);

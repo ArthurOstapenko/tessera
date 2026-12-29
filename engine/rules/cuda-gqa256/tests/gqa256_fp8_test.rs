@@ -8,7 +8,7 @@ mod common;
 
 use common::{
     HOST_BIT, SKIP, assert_close, assert_out, find_entry, pack_feeds,
-    ragged_gqa256_graph as ragged_graph, snap_fp8,
+    ragged_gqa256_graph as ragged_graph, snap_fp8, upload_pages,
 };
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{DType, Graph, Op};
@@ -47,13 +47,6 @@ fn qkv(g: &Graph, sizes: &[(DimName, u64)], seed: u64, snap: Snap) -> [Tensor; 3
     let q = draw(0);
     let k = snap(draw(1));
     [q, k, snap(draw(2))]
-}
-
-fn upload_pages(runner: &mut dyn tessera_run::Run, plan: &tessera_lower::Plan, pages: &[u32]) {
-    let bytes: Vec<u8> = pages.iter().copied().flat_map(u32::to_le_bytes).collect();
-    for slot in [plan.table, plan.index_table].into_iter().flatten() {
-        runner.held_mut().upload(slot, &bytes).unwrap();
-    }
 }
 
 #[test]
@@ -140,14 +133,16 @@ type SnapCase = (&'static dyn Load, Snap, f32);
 /// A position, a V value, and (pick slot, key) hits.
 type SinkCall = (u32, f32, &'static [(usize, u32)]);
 
+/// KV forms with an exact snap and a tolerance.
+const SNAP_FORMS: [SnapCase; 2] = [
+    (FP8_FORM, snap_fp8, 1.0e-2),
+    (NVFP4_FORM, snap_nvfp4, 1.5e-2),
+];
+
 #[test]
 fn gqa256_fp8_picks_holes() {
     // Non-multiple-of-32 picks, interior holes, empty tiles, empty rows.
-    let forms: [SnapCase; 2] = [
-        (FP8_FORM, snap_fp8, 1.0e-2),
-        (NVFP4_FORM, snap_nvfp4, 1.5e-2),
-    ];
-    for (kv_form, snap, tol) in forms {
+    for (kv_form, snap, tol) in SNAP_FORMS {
         for (picks, splits) in [1usize, 17, 33, 33, 65, 65]
             .into_iter()
             .zip([1, 1, 1, 2, 1, 3])
@@ -229,14 +224,8 @@ fn gqa256_fp8_sinks_splitk() {
             for &(at, key) in hits {
                 ids[at] = key;
             }
-            let f = vec![
-                z1(24, 0.25),
-                z1(2, 0.125),
-                z1(2, vval),
-                Tensor::u32(vec![1, picks], ids),
-                Tensor::u32(vec![1], vec![0]),
-                Tensor::u32(vec![1], vec![pos]),
-            ];
+            let qkv = [z1(24, 0.25), z1(2, 0.125), z1(2, vval)];
+            let f = pack_feeds(qkv, ids, vec![0], vec![pos], picks);
             let out = run_kept(&g, std::slice::from_ref(&w_sink), &mut store, 0, &f).unwrap();
             ref_outs.push(out);
             feed_sets.push(f);
@@ -408,13 +397,8 @@ fn gqa256_fp8_accum() {
     (ids[0], ids[32], ids[33]) = (0, 0, 1);
     let two_rows = |q, k, v, ids, picks| {
         let t = |h: usize, x| Tensor::f32(vec![2, h, 256], x);
-        pack_feeds(
-            [t(24, q), t(2, k), t(2, v)],
-            ids,
-            vec![0, 0],
-            vec![0, 1],
-            picks,
-        )
+        let qkv = [t(24, q), t(2, k), t(2, v)];
+        pack_feeds(qkv, ids, vec![0, 0], vec![0, 1], picks)
     };
     let feeds_c = two_rows(vec![16.0; 2 * 24 * 256], k_c, v_c, ids.clone(), 32);
     let want_c = run_kept(&g_cancel, &[], &mut Store::default(), 0, &feeds_c).unwrap();
@@ -432,11 +416,8 @@ fn gqa256_fp8_accum() {
     // Long-tail exp(-18) softmax weight survives BF16 P.
     let picks_t = 2051usize;
     let g_tail = ragged_graph(1, 32, 2, 24, 2, picks_t as u64, false);
-    let (mut q_t, mut k_t, mut v_t) = (
-        vec![0.0f32; 2 * 24 * 256],
-        vec![0.0f32; 2 * 2 * 256],
-        vec![0.0f32; 2 * 2 * 256],
-    );
+    let mut q_t = vec![0.0f32; 2 * 24 * 256];
+    let (mut k_t, mut v_t) = (vec![0.0f32; 2 * 2 * 256], vec![0.0f32; 2 * 2 * 256]);
     (0..24).for_each(|h| q_t[(24 + h) * 256] = 16.0);
     for kh in 0..2 {
         k_t[(2 + kh) * 256] = -18.0;
@@ -452,10 +433,8 @@ fn gqa256_fp8_accum() {
     for settings in cuda_runs() {
         let mut dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(FP8_FORM), None);
         let run1 = |g: &Graph, d: &Device, v: &[_]| {
-            open(lower(g, 0, &sizes, d).unwrap(), &settings)
-                .unwrap()
-                .run(v)
-                .unwrap()
+            let plan = lower(g, 0, &sizes, d).unwrap();
+            open(plan, &settings).unwrap().run(v).unwrap()
         };
         assert_out("cancel", &run1(&g_cancel, &dev, &vc), &want_c, 1.0e-2);
         assert_out("small q", &run1(&g_small, &dev, &vs), &want_s, 2.0e-2);
@@ -470,11 +449,7 @@ fn gqa256_fp8_accum() {
 #[test]
 fn gqa256_fp8_ring_wrap() {
     // Stress >8 consecutive leading and internal empty tiles.
-    let forms: [SnapCase; 2] = [
-        (FP8_FORM, snap_fp8, 1.0e-2),
-        (NVFP4_FORM, snap_nvfp4, 1.5e-2),
-    ];
-    for (kv_form, snap, tol) in forms {
+    for (kv_form, snap, tol) in SNAP_FORMS {
         let (ctx, rows, picks) = (64usize, 16usize, 640usize);
         let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
         let g = ragged_graph(1, ctx as u64, rows as u64, 24, 2, picks as u64, false);
@@ -496,12 +471,7 @@ fn gqa256_fp8_ring_wrap() {
         for settings in cuda_runs() {
             for splits in [1usize, 2] {
                 let base = fp8_dev(&settings, Pins::all(BF16_FORM).kept(kv_form), Some(splits));
-                let mx = base
-                    .platform
-                    .row
-                    .as_ref()
-                    .is_some_and(|r| r.mxfp8_tile.is_some());
-                let has_mma = kv_form.name() == "fp8" && mx;
+                let has_mma = kv_form.name() == "fp8" && common::qsa::has_fp8_mma(&settings);
                 for fp8_mma in [false, true] {
                     if fp8_mma && !has_mma {
                         continue;

@@ -48,16 +48,10 @@ fn r2_graph(k: u64, h: u64, dn: bool) -> Graph {
 
 fn ergo_graph(hid: u64, sffn: u64, ffn: u64) -> Graph {
     let mut g = moe_routed(&[Dim::bounded(Rows, 4096)], [8, 2, hid, ffn], true);
-    let (h, routed, h_ty) = (
-        NodeId(0),
-        g.entries[0].outputs[0].node,
-        g.nodes[0].ty.clone(),
-    );
-    let (r, hd, sd) = (
-        h_ty.shape.0[0].clone(),
-        h_ty.shape.0[1].clone(),
-        DimExpr::Const(sffn),
-    );
+    let (h, routed) = (NodeId(0), g.entries[0].outputs[0].node);
+    let h_ty = g.nodes[0].ty.clone();
+    let (r, hd) = (h_ty.shape.0[0].clone(), h_ty.shape.0[1].clone());
+    let sd = DimExpr::Const(sffn);
     let s_ty = TensorType::new(vec![r, sd.clone()], DType::F32);
     let w_su = push_f32_weight(&mut g, &["shared_up"], vec![sd.clone(), hd.clone()]);
     let w_sd = push_f32_weight(&mut g, &["shared_down"], vec![hd.clone(), sd]);
@@ -138,10 +132,8 @@ fn sr2_steps(g: &Graph, m: u64, dev: &Device) -> Vec<(String, String, usize, boo
 
 #[test]
 fn defs_and_needs() {
-    let (mul1, sm121) = (
-        named("trellis_k4_mul1_rot").unwrap(),
-        plat("sm_121a", 96 * 1024),
-    );
+    let mul1 = named("trellis_k4_mul1_rot").unwrap();
+    let sm121 = plat("sm_121a", 96 * 1024);
     for dn in [false, true] {
         let (g, p0) = (r2_graph(1024, 256, dn), Pins::all(mul1));
         let p1 = p0.clone().site(Site::Matmul, BF16_FORM);
@@ -272,20 +264,11 @@ fn defs_and_needs() {
         .with_compute(Compute::Bf16);
     assert!(!sr2_steps(&g2, 1, &d89).is_empty(), "sm_89 decode");
     assert!(sr2_steps(&g2, 64, &d89).is_empty(), "sm_89 prefill");
-    for (g, m) in [
-        (&g1, 1u64),
-        (&g2, 1),
-        (&g2, 16),
-        (&g2, 32),
-        (&g2, 64),
-        (&g2, 200),
-        (&g2, 256),
-    ] {
+    let g2_rows = [1, 16, 32, 64, 200, 256].map(|m| (&g2, m));
+    for (g, m) in [(&g1, 1u64)].into_iter().chain(g2_rows) {
         for (e, _src, smem, nmx) in sr2_steps(g, m, &d121) {
-            let (pre, rot) = (
-                e.starts_with("dtr_sr2_pre_"),
-                e.ends_with('r') || e.ends_with("rs"),
-            );
+            let pre = e.starts_with("dtr_sr2_pre_");
+            let rot = e.ends_with('r') || e.ends_with("rs");
             let pre_s = match (e.contains("_t4"), e.contains("_t16"), rot) {
                 (true, _, true) => 21_248,
                 (true, _, false) => 16_896,
@@ -327,43 +310,20 @@ fn parity_plans(gpu: &Platform, (k, h): (u64, u64), dn: bool, m: u64, bf: bool) 
     let fav = dev.clone().favoring("trellis_shared_relu2");
     let plan = lower(&g, 0, &[(Rows, m)], &fav).unwrap();
     assert!(plan.steps.iter().any(|s| s.rule == "trellis_shared_relu2"));
+    // The MXFP8 tile need of each step named `pre*`.
+    let tiles = |p: &Plan, pre: &str| -> Vec<bool> {
+        let hits = p.steps.iter().filter(|s| s.kernel.name().starts_with(pre));
+        hits.map(|s| s.kernel.needs().mxfp8_tile).collect()
+    };
     if m >= 17 {
-        let pre_steps: Vec<_> = plan
-            .steps
-            .iter()
-            .filter(|s| s.kernel.name().starts_with("trellis_sr2_pre_"))
-            .collect();
-        assert!(
-            !pre_steps.is_empty(),
-            "expected trellis_sr2_pre_* for m={m}"
-        );
-        for s in pre_steps {
-            assert!(
-                s.kernel.needs().mxfp8_tile,
-                "prefill kernel {} must require mxfp8_tile",
-                s.kernel.name()
-            );
-        }
+        let pre = tiles(&plan, "trellis_sr2_pre_");
+        assert!(!pre.is_empty() && pre.iter().all(|&t| t), "prefill m={m}");
     }
     let uplan = without_prefix(&g, m, &dev, "trellis_sr2_");
     assert!(uplan.steps.iter().all(|s| s.rule != "trellis_shared_relu2"));
     if m >= 17 {
-        assert!(
-            uplan
-                .steps
-                .iter()
-                .any(|s| s.kernel.name().starts_with("trellis_prep")),
-            "baseline for m={m} must keep trellis_prep (got {:?})",
-            names(&uplan)
-        );
-        assert!(
-            uplan
-                .steps
-                .iter()
-                .any(|s| s.kernel.name().starts_with("trellis_turned_pf")),
-            "baseline for m={m} must use trellis_turned_pf (got {:?})",
-            names(&uplan)
-        );
+        let kept = ["trellis_prep", "trellis_turned_pf"].map(|k| !tiles(&uplan, k).is_empty());
+        assert_eq!(kept, [true; 2], "baseline m={m}: {:?}", names(&uplan));
     }
     [plan, uplan]
 }
@@ -447,10 +407,8 @@ fn cuda_parity() {
             let got = run_on(plan, &set, &pk, from_ref(&xg));
             let unf = run_on(uplan, &set, &pk, from_ref(&xg));
             let (gf, uf) = (got.floats().unwrap(), unf.floats().unwrap());
-            assert!(
-                gf.iter().all(|v| v.is_finite()),
-                "{dn} {m} {bf}: non-finite"
-            );
+            let finite = gf.iter().all(|v| v.is_finite());
+            assert!(finite, "{dn} {m} {bf}: non-finite");
             let (cu, cr) = (cosine_f32(gf, uf), cosine_f32(gf, ry.floats().unwrap()));
             let (u_min, r_min) = if m >= 17 {
                 (0.995, 0.995)
@@ -513,25 +471,17 @@ fn cuda_range() {
                     .remove(0);
                 let got = run_on(plan, &set, &pk, from_ref(&xg));
                 let (gf, rf) = (got.floats().unwrap(), ry.floats().unwrap());
-                assert!(
-                    gf.iter().all(|v| v.is_finite()),
-                    "range({scale:e}) dn={dn} m={m} bf={bf}: non-finite"
-                );
+                let tag = format!("range({scale:e}) dn={dn} m={m} bf={bf}");
+                assert!(gf.iter().all(|v| v.is_finite()), "{tag}: non-finite");
                 let g_max = gf.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
                 let r_max = rf.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-                assert!(
-                    g_max > 0.0 && r_max > 0.0,
-                    "range({scale:e}) dn={dn} m={m}: collapsed to zero"
-                );
+                assert!(g_max > 0.0 && r_max > 0.0, "{tag}: collapsed to zero");
                 let ratio = g_max / r_max;
                 let tol = if m >= 32 { 0.15 } else { 0.05 };
-                assert!(
-                    (ratio - 1.0).abs() < tol,
-                    "range({scale:e}) dn={dn} m={m}: max ratio={ratio}"
-                );
+                assert!((ratio - 1.0).abs() < tol, "{tag}: max ratio={ratio}");
                 let cr = cosine_f32(gf, rf);
                 let r_min = if m >= 32 { 0.99 } else { 0.999 };
-                assert!(cr >= r_min, "range({scale:e}) dn={dn} m={m}: cr={cr}");
+                assert!(cr >= r_min, "{tag}: cr={cr}");
             }
         }
     }

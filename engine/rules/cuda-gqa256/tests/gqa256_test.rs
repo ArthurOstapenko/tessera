@@ -33,67 +33,26 @@ fn gqa256_bf16_query_entries() {
 fn gqa256_sm120_defaults() {
     let plat = test_platform("cuda", "sm_120", 96 << 10);
     let dev = |kv| {
-        Device::default()
-            .on(plat.clone())
-            .with_compute(Compute::Bf16)
-            .pinned(
-                Pins::default()
-                    .kept(kv)
-                    .activations(BF16_FORM)
-                    .outputs(BF16_FORM),
-            )
+        let p = Pins::default().kept(kv).activations(BF16_FORM);
+        let d = Device::default().on(plat.clone());
+        d.with_compute(Compute::Bf16).pinned(p.outputs(BF16_FORM))
     };
     let g_bf = ragged_gqa256_graph(1, 4096, 256, 24, 2, 4096, false);
-    let p1 = lower(
-        &g_bf,
-        0,
-        &[(Seqs, 1), (Context, 4096), (Rows, 1)],
-        &dev(BF16_FORM),
-    )
-    .unwrap();
+    let plan = |rows, kv| {
+        let sizes = [(Seqs, 1), (Context, 4096), (Rows, rows)];
+        lower(&g_bf, 0, &sizes, &dev(kv)).unwrap()
+    };
+    let has = |rows, kv, def: &str| {
+        step_text(find_step(&plan(rows, kv), "fast_gqa256_attend")).contains(def)
+    };
+    let p1 = plan(1, BF16_FORM);
     assert_eq!(find_step(&p1, "fast_gqa256_attend").kernel.sizes()[5], 32);
-    let p256 = lower(
-        &g_bf,
-        0,
-        &[(Seqs, 1), (Context, 4096), (Rows, 256)],
-        &dev(FP8_FORM),
-    )
-    .unwrap();
-    let s256 = find_step(&p256, "fast_gqa256_attend");
-    assert_eq!(s256.kernel.sizes()[5], 1);
-    assert!(step_text(s256).contains("#define GQA256_FP8_MMA 1"));
-    let p32_fp8 = lower(
-        &g_bf,
-        0,
-        &[(Seqs, 1), (Context, 4096), (Rows, 32)],
-        &dev(FP8_FORM),
-    )
-    .unwrap();
-    assert!(
-        !step_text(find_step(&p32_fp8, "fast_gqa256_attend")).contains("#define GQA256_FP8_MMA 1")
-    );
-    let p32_n4 = lower(
-        &g_bf,
-        0,
-        &[(Seqs, 1), (Context, 4096), (Rows, 32)],
-        &dev(NVFP4_FORM),
-    )
-    .unwrap();
-    assert!(
-        step_text(find_step(&p32_n4, "fast_gqa256_attend"))
-            .contains("#define GQA256_NVFP4_MIN_BLOCKS 2")
-    );
-    let p64_n4 = lower(
-        &g_bf,
-        0,
-        &[(Seqs, 1), (Context, 4096), (Rows, 64)],
-        &dev(NVFP4_FORM),
-    )
-    .unwrap();
-    assert!(
-        !step_text(find_step(&p64_n4, "fast_gqa256_attend"))
-            .contains("#define GQA256_NVFP4_MIN_BLOCKS 2")
-    );
+    let p256 = plan(256, FP8_FORM);
+    assert_eq!(find_step(&p256, "fast_gqa256_attend").kernel.sizes()[5], 1);
+    assert!(has(256, FP8_FORM, "#define GQA256_FP8_MMA 1"));
+    assert!(!has(32, FP8_FORM, "#define GQA256_FP8_MMA 1"));
+    assert!(has(32, NVFP4_FORM, "#define GQA256_NVFP4_MIN_BLOCKS 2"));
+    assert!(!has(64, NVFP4_FORM, "#define GQA256_NVFP4_MIN_BLOCKS 2"));
 }
 
 /// Live CUDA on crafted holes, sinks and range.

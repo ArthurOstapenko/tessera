@@ -21,19 +21,9 @@ use tessera_testkit::{Noise, fill};
 #[test]
 fn gqa256_share_nan_isolation() {
     // E4M3 NaN must not leak across rows, slots, or tiles.
-    let (seqs, ctx, rows, heads, budget) = (3usize, 128usize, 8usize, 16usize, 128u32);
-    let sizes = [
-        (Seqs, seqs as u64),
-        (Context, ctx as u64),
-        (Rows, rows as u64),
-    ];
-    let g = qsa_gqa256_graph(QsaSpec::basic(
-        seqs as u64,
-        ctx as u64,
-        rows as u64,
-        heads as u64,
-        budget,
-    ));
+    let (rows, heads) = (8usize, 16usize);
+    let sizes = [(Seqs, 3), (Context, 128), (Rows, rows as u64)];
+    let g = qsa_gqa256_graph(QsaSpec::basic(3, 128, rows as u64, heads as u64, 128));
     let kn = unit_kn();
     let (pos_nan, neg_nan) = (f32::from_bits(0x7FC0_0000), f32::from_bits(0xFFC0_0000));
     let nan_dims = [0usize, 1, 7, 17, 128, 255];
@@ -119,25 +109,15 @@ fn gqa256_share_nan_isolation() {
         for sr in [2usize, 4, 8] {
             for splits in [1usize, 2] {
                 let dev = share_dev_splits(&settings, pins.clone(), sr, splits);
-                let got = ctx_run.run(
-                    &dev,
-                    false,
-                    &refs,
-                    &format!("tessera_gqa256_attend_fp8_share{sr}"),
-                );
+                let entry = format!("tessera_gqa256_attend_fp8_share{sr}");
+                let got = ctx_run.run(&dev, false, &refs, &entry);
                 let got_f32 = got[0].floats().unwrap();
                 for r in [0usize, 2, 4, 6] {
                     let g_row = &got_f32[r * row_elems..(r + 1) * row_elems];
-                    assert!(
-                        g_row.iter().all(|v| v.is_finite()),
-                        "share{sr} s={splits} r={r}: NaN leak"
-                    );
-                    assert_close(
-                        &format!("nan share{sr} s={splits} r={r}"),
-                        g_row,
-                        &want_f32[r * row_elems..(r + 1) * row_elems],
-                        3.5e-2,
-                    );
+                    let tag = format!("nan share{sr} s={splits} r={r}");
+                    assert!(g_row.iter().all(|v| v.is_finite()), "{tag}: NaN leak");
+                    let w_row = &want_f32[r * row_elems..(r + 1) * row_elems];
+                    assert_close(&tag, g_row, w_row, 3.5e-2);
                 }
                 for r in [1usize, 3, 5, 7] {
                     let g_row = &got_f32[r * row_elems..(r + 1) * row_elems];
@@ -158,26 +138,17 @@ fn gqa256_share_splitk() {
     // Split-K parity: ring wraparound, empty splits, F32/BF16, dense/paged16.
     let (ctx, rows, heads, budget) = (800usize, 16usize, 16usize, 800u32);
     let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
-    let g = qsa_gqa256_graph(QsaSpec::basic(
-        1,
-        ctx as u64,
-        rows as u64,
-        heads as u64,
-        budget,
-    ));
-    let kn = unit_kn();
+    let spec = QsaSpec::basic(1, ctx as u64, rows as u64, heads as u64, budget);
+    let (g, kn) = (qsa_gqa256_graph(spec), unit_kn());
     let mut noise = Noise(0x5B17_C0DE);
     let runs: Vec<[Tensor; 7]> = (0..ctx / rows)
         .map(|c| {
             let mut draw =
                 |i: usize| fill(&g, &g.entries[0].inputs[i].ty, &sizes, &mut noise).unwrap();
+            let [q, k, v] = [draw(0), snap_fp8(draw(1)), snap_fp8(draw(2))];
             let (iq, ik) = ones_idx(rows);
             let pos = ((c * rows) as u32..((c + 1) * rows) as u32).collect();
-            pack_qsa_feeds(
-                [draw(0), snap_fp8(draw(1)), snap_fp8(draw(2)), iq, ik],
-                vec![0; rows],
-                pos,
-            )
+            pack_qsa_feeds([q, k, v, iq, ik], vec![0; rows], pos)
         })
         .collect();
     let full: Vec<&[Tensor]> = runs.iter().map(|r| r.as_slice()).collect();
@@ -205,21 +176,15 @@ fn gqa256_share_splitk() {
                 let mut dev = share_dev_splits(&settings, pins, sr, splits);
                 dev.kept = layout;
                 let got = ctx_run.run(&dev, tag.starts_with("paged16"), &full, &entry);
-                assert_close(
-                    &format!("splitk share{sr} s={splits} {tag}"),
-                    &got[0].view().to_f32().unwrap(),
-                    want_full[0].floats().unwrap(),
-                    3.5e-2,
-                );
+                let label = format!("splitk share{sr} s={splits} {tag}");
+                let out = got[0].view().to_f32().unwrap();
+                assert_close(&label, &out, want_full[0].floats().unwrap(), 3.5e-2);
             }
             let dev_empty = share_dev_splits(&settings, pins_bf16.clone(), sr, 8);
             let got = ctx_run.run(&dev_empty, false, &short, &entry);
-            assert_close(
-                &format!("splitk_empty share{sr}"),
-                &got[0].view().to_f32().unwrap(),
-                want_short[0].floats().unwrap(),
-                3.5e-2,
-            );
+            let out = got[0].view().to_f32().unwrap();
+            let want = want_short[0].floats().unwrap();
+            assert_close(&format!("splitk_empty share{sr}"), &out, want, 3.5e-2);
         }
     }
 }

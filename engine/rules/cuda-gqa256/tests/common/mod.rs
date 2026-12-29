@@ -216,6 +216,19 @@ pub fn snap_fp8(t: Tensor) -> Tensor {
     Tensor::f32(t.shape.clone(), snapped.collect())
 }
 
+/// Uploads `vals` to `slot` as little-endian words.
+pub fn upload_u32(r: &mut dyn tessera_run::Run, slot: tessera_lower::Slot, vals: &[u32]) {
+    let bytes: Vec<u8> = vals.iter().copied().flat_map(u32::to_le_bytes).collect();
+    r.held_mut().upload(slot, &bytes).unwrap();
+}
+
+/// `upload_u32` to both page tables of `plan`.
+pub fn upload_pages(r: &mut dyn tessera_run::Run, plan: &Plan, pages: &[u32]) {
+    for slot in [plan.table, plan.index_table].into_iter().flatten() {
+        upload_u32(r, slot, pages);
+    }
+}
+
 /// Checks each variant's sm_121 entry. Returns distinct entries and keys.
 pub fn io_entries(kv: &'static dyn Load, picks: u64, variants: &[IoVariant]) -> (usize, usize) {
     let (mut entries, mut keys) = (Vec::new(), Vec::new());

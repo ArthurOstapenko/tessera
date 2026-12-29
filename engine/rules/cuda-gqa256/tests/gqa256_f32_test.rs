@@ -16,11 +16,12 @@ use tessera_lower::{
     kept, lower,
 };
 use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, with_knobs};
+use tessera_rule_cases::testing::has_step;
 use tessera_run::{Backed, HostPool, open};
 
 use common::{
     HOST_BIT, SKIP, assert_close, assert_out, forward_gqa256_graph, make_ids, max_abs_diff,
-    ragged_gqa256_graph,
+    ragged_gqa256_graph, upload_u32,
 };
 
 fn draw_f32(len: usize, state: &mut u64) -> Vec<f32> {
@@ -42,11 +43,7 @@ fn noise_feeds(slots: Vec<u32>, pos: Vec<u32>, ctx: usize, seed: &mut u64) -> [T
         let n = shape.iter().product();
         Tensor::f32(shape, draw_f32(n, seed))
     };
-    let qkv = [
-        draw(vec![rows, 24, 256]),
-        draw(vec![rows, 2, 256]),
-        draw(vec![rows, 2, 256]),
-    ];
+    let qkv = [24, 2, 2].map(|h| draw(vec![rows, h, 256]));
     common::pack_feeds(qkv, ids, slots, pos, 32)
 }
 
@@ -132,12 +129,8 @@ fn check_exact_and_range(settings: &tessera_lower::Settings) {
     for t in 0..16 {
         let k_val = if t % 2 == 0 { 40.0f32 } else { -40.0f32 };
         let v_val = (t as f32) + 1.5;
-        for h in 0..2 {
-            for d in 0..256 {
-                k_ext[(t * 2 + h) * 256 + d] = k_val;
-                v_ext[(t * 2 + h) * 256 + d] = v_val;
-            }
-        }
+        k_ext[t * 512..(t + 1) * 512].fill(k_val);
+        v_ext[t * 512..(t + 1) * 512].fill(v_val);
     }
     let ins_ext = vec![
         z(24, 1.0),
@@ -352,13 +345,8 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     dev.kept = &kept::PAGED16;
     dev.index_rows = Some((64, 128));
     let plan_mix = lower(&g_mix, 0, &[(Seqs, 1), (Context, 32), (Rows, 4)], &dev).unwrap();
-    assert!(
-        plan_mix
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_f32_attend"),
-        "mixed sparse/dense KV pools must decline fast_gqa256_f32_attend"
-    );
+    let mixed = has_step(&plan_mix, "fast_gqa256_f32_attend");
+    assert!(!mixed, "mixed sparse/dense KV pools must decline");
 
     let plan_pre = lower(&g, 0, &[(Seqs, 1), (Context, 32), (Rows, 16)], &dev).unwrap();
     let plan_dec = lower(&g, 0, &[(Seqs, 1), (Context, 32), (Rows, 4)], &dev).unwrap();
@@ -381,10 +369,6 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     let want_pre = run_kept(&g, &[], &mut store, 0, &pre_in).unwrap();
     let want_dec = run_kept(&g, &[], &mut store, 0, &dec_in).unwrap();
 
-    let upload_u32 = |r: &mut dyn tessera_run::Run, slot, vals: &[u32]| {
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        r.held_mut().upload(slot, &bytes).unwrap();
-    };
     let mut runner = open(plan_pre.clone(), settings).unwrap();
     assert_ne!(
         runner.open_host_kv(4, 16, Backed::Own).unwrap(),
@@ -576,23 +560,14 @@ fn check_same_channel_cancel(settings: &tessera_lower::Settings) {
 fn check_fp8_predecode(settings: &tessera_lower::Settings) {
     let g = ragged_gqa256_graph(1, 32, 20, 24, 2, 32, false);
     let mut seed = 0x51a7_9f03_2211_4c6du64;
-    let slots = vec![0u32; 20];
     let pos: Vec<u32> = (0..20).collect();
     let mut ids = make_ids(&pos, 32, 32);
     for r in [3usize, 11, 19] {
         ids[r * 32 + 2] = SKIP;
         ids[r * 32 + 13] = SKIP;
     }
-    let mut draw = |shape: Vec<usize>| {
-        let n = shape.iter().product();
-        Tensor::f32(shape, draw_f32(n, &mut seed))
-    };
-    let qkv = [
-        draw(vec![20, 24, 256]),
-        draw(vec![20, 2, 256]),
-        draw(vec![20, 2, 256]),
-    ];
-    let ins = common::pack_feeds(qkv, ids, slots, pos, 32);
+    let mut ins = noise_feeds(vec![0; 20], pos, 32, &mut seed);
+    ins[3] = Tensor::u32(vec![20, 32], ids);
     let sizes = [(Seqs, 1), (Context, 32), (Rows, 20)];
     let kn = |p: &[&str]| with_knobs(exact_dev(settings, FP8_FORM), "fast_gqa256_f32_attend", p);
     let dev0 = kn(&["min_groups=1", "fp8_predecode=0"]);
