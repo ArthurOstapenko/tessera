@@ -11,7 +11,7 @@ use tessera_engine::kv::{
 };
 use tessera_engine::testing::{
     KV_MOVES_TAG, copies_empty, decode_kv_moves, encode_kv_moves, grow_kept, host_settings,
-    loopback_links, req, row, toy_decoder, two_place, wrap_runner,
+    loopback_links, req, row, set_budget, toy_decoder, two_place, wrap_runner,
 };
 use tessera_engine::{Batch, Engine, Error, Event, Fair, Graph, Recipe, Row, Weight};
 use tessera_engine_hooks::{Hooks, Kept};
@@ -427,6 +427,7 @@ pub fn run_all() {
     tp_host_kv_wire();
     tp_hooks_grow_kept();
     tp_save_fails();
+    tp_over_budget();
 }
 
 /// A follower whose saves fail keeps following.
@@ -454,6 +455,33 @@ fn tp_save_fails() {
     };
     let got = ranks(open, lead, |e: &mut Engine| e.follow());
     assert!(matches!(got, (Ok(()), Ok(()))), "{got:?}");
+}
+
+/// A follower keeps following after an over-budget launch.
+fn tp_over_budget() {
+    let run = |budget: [u64; 2], prompts: &[&[u32]]| {
+        let open = |rank: u32, s, c| {
+            let mut e = open_toy(&toy_model(), [s, c]);
+            set_budget(&mut e, budget[rank as usize]);
+            e
+        };
+        let lead = |e: &mut Engine| {
+            let mut got = Vec::new();
+            for p in prompts {
+                e.generate(req(p, 2), &mut |ev| got.push(ev))?;
+            }
+            e.dismiss().map(|()| (got, e.bytes()))
+        };
+        ranks(open, lead, |e: &mut Engine| e.follow().map(|()| e.bytes()))
+    };
+    let (lead, follow) = run([u64::MAX; 2], &[&[3, 4, 5]]);
+    let ((first, fit0), fit1) = (lead.unwrap(), follow.unwrap());
+    for budget in [[fit0, fit1], [fit0, u64::MAX], [u64::MAX, fit1]] {
+        let got = run(budget, &[&[7; 48], &[3, 4, 5]]);
+        let ok = matches!(&got, (Ok((e, _)), Ok(_))
+            if matches!(e[..], [Event::Error { retryable: true, .. }, ..]) && e[1..] == first);
+        assert!(ok, "{budget:?}: {got:?}");
+    }
 }
 
 fn tp_host_kv_replays() {

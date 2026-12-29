@@ -82,6 +82,16 @@ pub mod form {
         }
     }
 
+    /// Whether `form` is bf16 if `bf16`, else f32.
+    pub(crate) fn is_plain(bf16: bool, form: &dyn Load) -> bool {
+        bf16_flag(form) == Some(bf16)
+    }
+
+    /// Bytes per element: bf16 if `bf16`, else f32.
+    pub(crate) fn plain_bytes(bf16: bool) -> usize {
+        if bf16 { 2 } else { 4 }
+    }
+
     /// The bf16 form if `bf16`, else f32.
     pub fn f32_or_bf16(bf16: bool) -> &'static dyn Load {
         if bf16 { BF16_FORM } else { F32_FORM }

@@ -152,7 +152,7 @@ impl R<'_> {
         cfg: (usize, u32, f32),
         w: impl Fn(usize, usize) -> f32,
     ) {
-        for m in [1u8, 2u8] {
+        for m in [1u8, 2u8, 4u8] {
             let sf = format!("#define ARX_FP4_WIRE {m}\n{sp}");
             let mf = format!("#define ARX_FP4_WIRE {m}\n{mn}");
             let ks = k3(self.0, &sf, &mf, op, "bf16io_fp8");

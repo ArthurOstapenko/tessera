@@ -47,7 +47,13 @@ fn balance_picks_cuda_tiers() {
     ] {
         let p = lower(&g, 0, &[(DimName::Rows, rows)], &dev).unwrap();
         assert!(p.steps.iter().any(|s| s.rule == "cuda_balance_ids"));
-        assert!(p.steps.iter().any(|s| s.kernel.name() == want));
+        let st = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == want)
+            .expect("balance step");
+        assert!(st.kernel.load_key().is_some());
+        assert!(st.kernel.load(0).unwrap().trip.fresh > 0.0);
     }
 }
 

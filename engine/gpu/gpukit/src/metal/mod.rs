@@ -19,6 +19,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
 use std::ptr::null;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, Weak};
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -48,25 +50,19 @@ unsafe extern "C" {
 
 /// GPU core count from IOKit `AGXAccelerator`, when exposed.
 fn gpu_cores() -> Option<usize> {
-    const UTF8: u32 = 0x0800_0100;
-    const SINT64: isize = 4;
     unsafe {
         let matching = IOServiceMatching(c"AGXAccelerator".as_ptr());
-        if matching.is_null() {
-            return None;
-        }
-        let service = IOServiceGetMatchingService(0, matching);
-        if service == 0 {
-            return None;
-        }
-        let key = CFStringCreateWithCString(null(), c"gpu-core-count".as_ptr(), UTF8);
+        let service = (!matching.is_null())
+            .then(|| IOServiceGetMatchingService(0, matching))
+            .filter(|&s| s != 0)?;
+        let key = CFStringCreateWithCString(null(), c"gpu-core-count".as_ptr(), 0x0800_0100);
         let mut count = None;
         if !key.is_null() {
             let prop = IORegistryEntryCreateCFProperty(service, key, null(), 0);
             if !prop.is_null() {
                 let mut raw: i64 = 0;
                 if CFGetTypeID(prop) == CFNumberGetTypeID()
-                    && CFNumberGetValue(prop, SINT64, (&raw mut raw).cast()) != 0
+                    && CFNumberGetValue(prop, 4, (&raw mut raw).cast()) != 0
                     && raw > 0
                 {
                     count = usize::try_from(raw).ok();
@@ -98,13 +94,10 @@ pub(super) fn gpu_arch(device: &ProtocolObject<dyn MTLDevice>) -> String {
 pub(super) fn apple_specs(arch: &str, name: &str) -> (usize, f64) {
     let cores = gpu_cores();
     match tessera_platform::chips::chip("metal", arch, name) {
-        Some(chip) => {
-            let units = match cores {
-                Some(n) => n,
-                None => chip.units.expect("chips.json: metal rows give units"),
-            };
-            (units, chip.bandwidth)
-        }
+        Some(c) => (
+            cores.unwrap_or_else(|| c.units.expect("metal units")),
+            c.bandwidth,
+        ),
         None => (cores.unwrap_or_default(), 0.0),
     }
 }
@@ -148,27 +141,24 @@ pub(crate) fn read_ticket(id: u64) -> u64 {
     TICKETS.with(|t| t.borrow().get(&id).map_or(0, |v| v.1))
 }
 
-static DRAIN_FAILURES: std::sync::LazyLock<
-    std::sync::Mutex<BTreeMap<u64, std::sync::Weak<std::sync::atomic::AtomicU64>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+static DRAIN_FAILURES: LazyLock<Mutex<BTreeMap<u64, Weak<AtomicU64>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-pub(crate) fn register_drain_failures(
-    owner: u64,
-    counter: std::sync::Weak<std::sync::atomic::AtomicU64>,
-) {
-    let mut map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
-    map.insert(owner, counter);
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub(crate) fn register_drain_failures(owner: u64, counter: Weak<AtomicU64>) {
+    lock(&DRAIN_FAILURES).insert(owner, counter);
 }
 
 pub(crate) fn forget_drain_failures(owner: u64) {
-    let mut map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
-    map.remove(&owner);
+    lock(&DRAIN_FAILURES).remove(&owner);
 }
 
 pub(crate) fn note_drain_failure(owner: u64) {
-    let map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(c) = map.get(&owner).and_then(std::sync::Weak::upgrade) {
-        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(c) = lock(&DRAIN_FAILURES).get(&owner).and_then(Weak::upgrade) {
+        c.fetch_add(1, Ordering::Relaxed);
     }
 }
 

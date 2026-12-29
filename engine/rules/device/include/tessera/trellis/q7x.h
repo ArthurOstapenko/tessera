@@ -592,7 +592,7 @@ TESSERA_FN void blk_mma_mx4_q7x_direct(const u8* wg_nxt, bool has_nxt, u64 pol, 
                 if (ti >= NT_EFF || (PARTIAL && ti >= active_ti)) continue;
                 uint2 b2 = *reinterpret_cast<const uint2*>(btab + ti * MX8_TILE + p * 64u + (lane << 1u));
                 u32 fb[2] = {b2.x, b2.y};
-                mma_mxf4_k64_bt(acc[ti], fa, fb, 0x7F7F7F7Fu, sb4[q], u16(p), u16(t_i));
+                mma_mxf4_k64_bt(acc[ti], fa, fb, 0x7F7F7F7Fu, sb4[q], u16(p << 1u), u16(t_i));
             }
         }
     }
@@ -788,7 +788,7 @@ TESSERA_FN void blk_mma_mx4_q7x(const u32* wtiles, const u32* btab, u32 j, u32 l
                 if (ti >= NT || (PARTIAL && ti >= active_ti)) continue;
                 uint2 b2 = *reinterpret_cast<const uint2*>(btab + ti * MX8_TILE + p * 64u + (lane << 1u));
                 u32 fb[2] = {b2.x, b2.y};
-                mma_mxf4_k64_bt(acc[ti], fa, fb, 0x7F7F7F7Fu, sb4[q], u16(p), u16(t_i));
+                mma_mxf4_k64_bt(acc[ti], fa, fb, 0x7F7F7F7Fu, sb4[q], u16(p << 1u), u16(t_i));
             }
         }
     }

@@ -117,13 +117,14 @@ static inline void mla_tx_body(
             float old_m = sm.m_s[sh], old_l = sm.l_s[sh], next_m = max(old_m, tmax);
             float safe = (next_m == -INFINITY) ? 0.0f : next_m;
             float corr = (old_l > 0.0f) ? exp2(old_m - safe) : 0.0f;
-            float pv = ok ? exp2(score - safe) : 0.0f, psum = pv;
+            bfloat pb = bfloat(ok ? exp2(score - safe) : 0.0f);
+            float psum = float(pb);
             if constexpr (BK == 32u) {
-                psum = simd_sum(pv);
+                psum = simd_sum(psum);
             } else {
                 for (uint d = 1u; d <= 8u; d <<= 1u) psum += simd_shuffle_xor(psum, d);
             }
-            sm.p_s[idx] = bfloat(pv);
+            sm.p_s[idx] = pb;
             if (sk == 0u) {
                 sm.m_s[sh] = next_m; sm.l_s[sh] = old_l * corr + psum; sm.corr_s[sh] = corr;
                 if (old_l > 0.0f && corr != 1.0f) atomic_store_explicit(&sm.any_corr, 1u, memory_order_relaxed);

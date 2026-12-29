@@ -4,11 +4,12 @@ use super::{
     BiasSpace, CONV_HIST, Config, DENSE_FFN, GDP_DK, GDP_DV, GDP_HEADS, HOUSEHOLDER, IDX_RAW,
     INDEX_DIM, INDEX_HEADS, ROUTED_HIDDEN, SHARED_FFN, STREAMS, WINDOW,
 };
-use tessera_models_core::shared::{Attend, ROTATION, cat, layer_norm, part};
+use tessera_models_core::shared::experts::{CodedPair, RoutedIn};
+use tessera_models_core::shared::index_keys::score_index_keys_tree;
+use tessera_models_core::shared::{Attend, cat, layer_norm, part};
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, DimExpr, Embed, Kept, Linear, Linears, Mask, Model, Norm, PathSeg, Taps, Tensor, Vector,
-    Weights,
+    Act, DimExpr, Kept, Linear, Linears, Mask, Model, Norm, PathSeg, Taps, Tensor, Vector, Weights,
 };
 
 const L2_EPS: f32 = 1e-6;
@@ -158,104 +159,60 @@ impl MistralExperts for PlainExperts {
 }
 
 /// Coded 2-projection experts between 128-channel Hadamard rotations.
-#[derive(Weights)]
-pub struct CodedExperts {
-    #[shape(ROUTED_HIDDEN)]
-    pub signs_in: Vector,
-    #[shape(ROUTED_HIDDEN)]
-    pub signs_out: Vector,
-    #[shape(Experts, ROUTED_HIDDEN, S0)]
-    pub up: Linears,
-    #[shape(Experts, ROUTED_HIDDEN)]
-    pub up_su: Embed,
-    #[shape(Experts, S0)]
-    pub up_sv: Embed,
-    #[shape(Experts, S0, ROUTED_HIDDEN)]
-    pub down: Linears,
-    #[shape(Experts, S0)]
-    pub down_su: Embed,
-    #[shape(Experts, ROUTED_HIDDEN)]
-    pub down_sv: Embed,
-}
+pub type CodedExperts = CodedPair<RoutedIn>;
 
-impl CodedExperts {
-    fn apply_coded(
-        &self,
-        m: &Model,
-        h: &Tensor,
-        [ids, gates]: [&Tensor; 2],
-        clamp_scale: f32,
-        rotate_down_input: bool,
-    ) -> Tensor {
-        let picks = h.ty().rank() as u32 - 1;
-        let lead = &h.ty().shape.0[..picks as usize];
-        let slots = h
-            .mul_vector(&self.signs_in)
-            .reshape(cat(lead, [1u64.into(), ROUTED_HIDDEN.into()]))
-            .expand(picks, TopK);
-        let turn = |x: &Tensor, codes: &Linears, su: &Embed, sv: &Embed, rotate_in: bool| {
-            let x = x.mul(&m.embed(ids, su));
-            let x = if rotate_in { x.hadamard(ROTATION) } else { x };
-            x.matmul_rows(&m.pick(codes, ids))
-                .hadamard(ROTATION)
-                .mul(&m.embed(ids, sv))
-        };
-        let inner = clamped_relu2(
-            turn(&slots, &self.up, &self.up_su, &self.up_sv, true),
-            clamp_scale,
-        );
-        let out = turn(
-            &inner,
-            &self.down,
-            &self.down_su,
-            &self.down_sv,
-            rotate_down_input,
-        );
-        out.mul_vector(&self.signs_out).mix(picks, gates)
-    }
+fn apply_coded(
+    w: &CodedExperts,
+    m: &Model,
+    h: &Tensor,
+    [ids, gates]: [&Tensor; 2],
+    clamp_scale: f32,
+    rotate_down_input: bool,
+) -> Tensor {
+    let act = |x| clamped_relu2(x, clamp_scale);
+    let picks = h.ty().rank() as u32 - 1;
+    w.apply_pair(m, h, ids, act, rotate_down_input)
+        .mix(picks, gates)
 }
 
 impl MistralExperts for CodedExperts {
     fn apply(&self, m: &Model, h: &Tensor, route: [&Tensor; 2], clamp_scale: f32) -> Tensor {
-        self.apply_coded(m, h, route, clamp_scale, true)
+        apply_coded(self, m, h, route, clamp_scale, true)
     }
     fn apply_rows(&self, m: &Model, h: &Tensor, route: [&Tensor; 2], clamp_scale: f32) -> Tensor {
-        self.apply_coded(m, h, route, clamp_scale, false)
+        apply_coded(self, m, h, route, clamp_scale, false)
     }
 }
 
 /// Latent-space routed MoE paired with a shared expert.
-pub type LatentMoe<E> = crate::kimi_k31::MoeOf<E, SharedMlp>;
+pub type LatentMoe<E> = tessera_models_core::shared::experts::LatentMoe<E, SharedMlp>;
 
-impl<E: MistralExperts> LatentMoe<E> {
-    pub(super) fn apply(
-        &self,
-        m: &Model,
-        c: &Config,
-        x_ffn: &Tensor,
-        route_in: &Tensor,
-        rows: bool,
-    ) -> Tensor {
-        let logits = route_in.matmul(&self.router);
-        let scores = logits.act(Act::Sigmoid);
-        let keys = match c.bias_space {
-            BiasSpace::Score => scores.add_vector(&self.router_bias),
-            BiasSpace::Logit => logits.add_vector(&self.router_bias),
-        };
-        let ids = keys.top_k(TopK);
-        let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-        let latent = route_in.matmul(&self.down_proj);
-        let route = [&ids, &gates];
-        let routed = if rows {
-            self.experts.apply_rows(m, &latent, route, c.clamp_scale)
-        } else {
-            self.experts.apply(m, &latent, route, c.clamp_scale)
-        };
-        let routed = routed
-            .rms_norm(&self.routed_norm, c.eps)
-            .matmul(&self.up_proj);
-        routed.add(&self.shared.apply(x_ffn, c.clamp_scale))
-    }
+/// Routed and shared branches of `w`, routed by `route_in`.
+pub(super) fn apply_latent<E: MistralExperts>(
+    w: &LatentMoe<E>,
+    m: &Model,
+    c: &Config,
+    x_ffn: &Tensor,
+    route_in: &Tensor,
+    rows: bool,
+) -> Tensor {
+    let logits = route_in.matmul(&w.router);
+    let scores = logits.act(Act::Sigmoid);
+    let keys = match c.bias_space {
+        BiasSpace::Score => scores.add_vector(&w.router_bias),
+        BiasSpace::Logit => logits.add_vector(&w.router_bias),
+    };
+    let ids = keys.top_k(TopK);
+    let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
+    let latent = route_in.matmul(&w.down_proj);
+    let route = [&ids, &gates];
+    let routed = if rows {
+        w.experts.apply_rows(m, &latent, route, c.clamp_scale)
+    } else {
+        w.experts.apply(m, &latent, route, c.clamp_scale)
+    };
+    let routed = routed.rms_norm(&w.routed_norm, c.eps).matmul(&w.up_proj);
+    routed.add(&w.shared.apply(x_ffn, c.clamp_scale))
 }
 
 /// Shortcut latent MoE with routed and shared branches.
@@ -290,7 +247,7 @@ impl<E: MistralExperts> Routed for MoeOf<E> {
 
     fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor, rows: bool) -> Tensor {
         let route_in = if c.shortcut_moe { x_short } else { x_ffn };
-        self.core.apply(m, c, x_ffn, route_in, rows)
+        apply_latent(&self.core, m, c, x_ffn, route_in, rows)
     }
 }
 
@@ -483,15 +440,7 @@ impl MistralIndexer {
             k = k.append(kept, [slots, positions]).gather(slots);
         }
         let by_head = w_raw.reshape(cat(lead, [1u64.into(), INDEX_HEADS.into()]));
-        crate::kimi_k31::score_index_keys_tree(
-            &q,
-            &k,
-            &by_head,
-            lead,
-            positions,
-            step.is_some(),
-            tree_meta,
-        )
+        score_index_keys_tree(&q, &k, &by_head, lead, positions, step.is_some(), tree_meta)
     }
 }
 

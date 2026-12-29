@@ -53,6 +53,13 @@ const MAX_STEPS: usize = MAX_PLAN_BYTES / 2048;
 /// Tighter plan step budget on unified-memory hosts (~256 MiB).
 const UNIFIED_STEPS: usize = (256 * 1024 * 1024) / 2048;
 
+/// Unified step budget scaled to `host_memory` (~1/256 RAM).
+pub(crate) fn unified_steps_for(host_memory: u64) -> usize {
+    usize::try_from((host_memory / 256) / 2048)
+        .unwrap_or(usize::MAX)
+        .max(UNIFIED_STEPS)
+}
+
 /// Each runtime dimension's bucket, bound at launch.
 pub type Bound = Vec<(DimName, u32)>;
 
@@ -101,10 +108,14 @@ impl Cache {
     }
 
     fn touch(&mut self, key: &Key) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
+        if self.order.back() != Some(key) {
+            let moved = self
+                .order
+                .iter()
+                .position(|k| k == key)
+                .and_then(|pos| self.order.remove(pos));
+            self.order.push_back(moved.unwrap_or_else(|| key.clone()));
         }
-        self.order.push_back(key.clone());
     }
 
     fn insert(&mut self, key: Key, plan: Plan) -> Arc<Plan> {
@@ -118,21 +129,42 @@ impl Cache {
         }
         self.steps = self.steps.saturating_add(added);
         self.touch(&key);
-        while self.plans.len() > 1
-            && (self.plans.len() > self.max_plans || self.steps > self.max_steps)
-        {
+        self.evict(1, self.max_plans, self.max_steps, Some(&key));
+        arc
+    }
+
+    /// Drops least-recently-used plans past the budgets, stopping at `keep`.
+    fn evict(&mut self, least: usize, plans: usize, steps: usize, keep: Option<&Key>) -> usize {
+        let mut evicted = 0;
+        while self.plans.len() > least && (self.plans.len() > plans || self.steps > steps) {
             let Some(old) = self.order.pop_front() else {
                 break;
             };
-            if old == key {
+            if keep == Some(&old) {
                 self.order.push_back(old);
                 break;
             }
             if let Some(removed) = self.plans.remove(&old) {
                 self.steps = self.steps.saturating_sub(removed.steps.len().max(1));
+                evicted += 1;
             }
         }
-        arc
+        evicted
+    }
+
+    /// The cached plan for `key`, lowered on a miss.
+    fn plan_for(
+        &mut self,
+        key: &Key,
+        lower: impl FnOnce() -> Result<Plan, Error>,
+    ) -> Result<&Arc<Plan>, Error> {
+        if self.plans.contains_key(key) {
+            self.hits += 1;
+            self.touch(key);
+        } else {
+            self.insert(key.clone(), lower()?);
+        }
+        Ok(&self.plans[key])
     }
 
     /// The plan for these sizes, lowered once per device state.
@@ -235,14 +267,8 @@ impl Cache {
         device: &Device,
     ) -> Result<(&Plan, Bound), Error> {
         let (key, bound) = self.key_for(g, entry, wants, sizes, upto, device);
-        if !self.plans.contains_key(&key) {
-            let plan = lower_upto(g, entry, wants, &key.3, upto, device)?;
-            self.insert(key.clone(), plan);
-        } else {
-            self.hits += 1;
-            self.touch(&key);
-        }
-        Ok((&self.plans[&key], bound))
+        let plan = self.plan_for(&key, || lower_upto(g, entry, wants, &key.3, upto, device))?;
+        Ok((&**plan, bound))
     }
 
     /// As `wanting`, returning a shared `Arc<Plan>` to avoid deep clones.
@@ -256,14 +282,8 @@ impl Cache {
         device: &Device,
     ) -> Result<(Arc<Plan>, Bound), Error> {
         let (key, bound) = self.key_for(g, entry, wants, sizes, upto, device);
-        if let Some(plan) = self.plans.get(&key).cloned() {
-            self.hits += 1;
-            self.touch(&key);
-            return Ok((plan, bound));
-        }
-        let plan = lower_upto(g, entry, wants, &key.3, upto, device)?;
-        let arc = self.insert(key, plan);
-        Ok((arc, bound))
+        let plan = self.plan_for(&key, || lower_upto(g, entry, wants, &key.3, upto, device))?;
+        Ok((Arc::clone(plan), bound))
     }
 
     /// Computes the canonical cache key for one plan request.
@@ -316,12 +336,21 @@ impl Cache {
 
     /// Scales the step budget for discrete or unified host memory.
     pub fn set_unified(&mut self, unified: bool) {
-        self.max_steps = if unified { UNIFIED_STEPS } else { MAX_STEPS };
+        self.max_steps = match unified {
+            true => unified_steps_for(tessera_platform::platform::host_memory()),
+            false => MAX_STEPS,
+        };
     }
 
     /// Sets the step budget, keeping at least `UNIFIED_STEPS`.
     pub fn set_max_steps(&mut self, max_steps: usize) {
         self.max_steps = max_steps.max(UNIFIED_STEPS);
+    }
+
+    /// Current step budget enforced before LRU eviction.
+    #[cfg(test)]
+    pub(crate) fn max_steps(&self) -> usize {
+        self.max_steps
     }
 
     pub fn len(&self) -> usize {
@@ -330,20 +359,8 @@ impl Cache {
 
     /// Evicts least-recently-used plans until at most `max_plans` and `max_steps` remain.
     pub fn trim_to(&mut self, max_plans: usize, max_steps: usize) -> usize {
-        let mut evicted = 0;
-        let keep_min = usize::from(max_plans > 0 && max_steps > 0);
-        while self.plans.len() > keep_min
-            && (self.plans.len() > max_plans || self.steps > max_steps)
-        {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.plans.remove(&old) {
-                self.steps = self.steps.saturating_sub(removed.steps.len().max(1));
-                evicted += 1;
-            }
-        }
-        evicted
+        let least = usize::from(max_plans > 0 && max_steps > 0);
+        self.evict(least, max_plans, max_steps, None)
     }
 
     pub fn clear(&mut self) {

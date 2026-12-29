@@ -307,13 +307,13 @@ fn realtime_pipeline() {
     assert_eq!(clr["type"], "input_audio_buffer.cleared");
     let u2 = r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":20,"silence_duration_ms":40}}}}}"#;
     assert_eq!(ask(&mut s, u2)["type"], "transcription_session.updated");
-    let mut pcm = sine(1920);
-    pcm.extend(vec![0u8; 1920]);
-    append(&mut s, &pcm);
-    let mut evs = String::new();
-    (0..6).for_each(|_| evs += read_json(&mut s)["type"].as_str().unwrap());
-    assert!(evs.contains("speech_started") && evs.contains("speech_stopped"));
-    assert!(evs.contains(".completed"));
+    append(&mut s, &sine(1920));
+    until(&mut s, &["input_audio_buffer.speech_started"]);
+    send_frame(&mut s, 0x1, u2.as_bytes());
+    append(&mut s, &[sine(1920), vec![0; 1920]].concat());
+    until(&mut s, &["input_audio_buffer.speech_stopped"]);
+    until(&mut s, &["input_audio_buffer.committed"]);
+    assert_eq!(read_json(&mut s)["transcript"], "en:w1 en:w2 tail");
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
     let (mut s, _) = handshake("intent=conversation", move |r| route(&m, r));
@@ -503,7 +503,7 @@ fn barge_in(stub: Arc<Mock>) {
     let mut s = start_ws(stub, Some(m));
     let timeout = std::time::Duration::from_secs(5);
     assert_eq!(read_json(&mut s)["type"], "session.created");
-    let cfg = r#"{"type":"session.update","session":{"output_modalities":["audio"],"audio":{"output":{"format":{"type":"audio/pcm","rate":16000}}},"turn_detection":null}}"#;
+    let cfg = r#"{"type":"session.update","session":{"output_modalities":["audio"],"audio":{"output":{"voice":"marin","format":{"type":"audio/pcm","rate":16000}}},"turn_detection":null}}"#;
     assert_eq!(ask(&mut s, cfg)["type"], "session.updated");
     user(&mut s, "U1");
     let (_, mut sink) = replies.recv_timeout(timeout).unwrap();
@@ -623,6 +623,7 @@ fn realtime_live_speaker_tags() {
     let d = read_json(&mut s);
     assert!(d["speaker"] == "SPEAKER_01" && d["words"][0]["word"] == "hello");
     assert_eq!(d["words"][0]["speaker"], d["speaker"]);
+    assert_eq!(d["usage"], json!({"type": "duration", "seconds": 0.125}));
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
 

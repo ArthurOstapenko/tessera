@@ -93,23 +93,29 @@ fn split_phase_eligibility() {
     ] {
         let op = mk_op(from, 0x1000_0000, len, 4, wire, bf16);
         assert_eq!(
-            split_gr_max_part(en, true, (1, 4), PIPE_GATHER_BYTES, false, op),
+            split_gr_max_part(en, true, (1, 4), PIPE_GATHER_BYTES, 0, op),
             want
         );
     }
-    // FP4 split gather_rows uses 640 B slot sizing.
+    // FP4/LM6 split gather_rows uses 640B/896B slot sizing.
     let (gr_big, gr_sm) = (
         mk_op(0x1000, 0x1000_0000, 20_971_520, 2, DType::Fp8, true),
         mk_op(0x1000, 0x1000_0000, 4096, 2, DType::Fp8, true),
     );
-    let gr_chk = |fp4, op| split_gr_max_part(true, true, (1, 2), PIPE_GATHER_BYTES, fp4, op);
+    let gr_chk = |mode, op| split_gr_max_part(true, true, (1, 2), PIPE_GATHER_BYTES, mode, op);
     assert_eq!(
         (
-            gr_chk(false, gr_big),
-            gr_chk(true, gr_big),
-            gr_chk(true, gr_sm)
+            gr_chk(0, gr_big),
+            gr_chk(1, gr_big),
+            gr_chk(4, gr_big),
+            gr_chk(1, gr_sm)
         ),
-        (Some(10_485_760), Some(20_971_520), Some(0))
+        (
+            Some(10_485_760),
+            Some(20_971_520),
+            Some(10_485_760),
+            Some(0)
+        )
     );
     // Split reduce_scatter eligibility across mesh, ring, alignment, and FP4.
     let (m5, m2) = (5_242_880u32, 2_621_440u32);
@@ -124,15 +130,16 @@ fn split_phase_eligibility() {
         (true, true, 4, 512, DType::Bf16, 0x1000, Some(512)),
     ] {
         let op = mk_op(from, 0x2000_0000, len, nr, wire, true);
-        assert_eq!(split_rs_max_part(en, mesh, (1, nr), false, op), want);
+        assert_eq!(split_rs_max_part(en, mesh, (1, nr), 0, op), want);
     }
     let rs_fp4 = mk_op(0x1000, 0x2000_0000, 20_971_520, 2, DType::Fp8, true);
     assert_eq!(
         (
-            split_rs_max_part(true, true, (1, 2), false, rs_fp4),
-            split_rs_max_part(true, true, (1, 2), true, rs_fp4)
+            split_rs_max_part(true, true, (1, 2), 0, rs_fp4),
+            split_rs_max_part(true, true, (1, 2), 1, rs_fp4),
+            split_rs_max_part(true, true, (1, 2), 4, rs_fp4)
         ),
-        (Some(10_485_760), Some(20_971_520))
+        (Some(10_485_760), Some(20_971_520), Some(10_485_760))
     );
     // Split all_gather config across uniform, uneven, multi-chunk, and ring.
     let mk_ag = |rows, ws: &'static [usize]| GatherOp {

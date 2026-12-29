@@ -47,6 +47,7 @@ pub(super) const MTP: Flag = Flag {
 super::serve_entry!("generate" given ["--mtp"] {
     flags: &[
         MTP,
+        DRAFT_QUANT,
         ADAPTIVE,
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
@@ -251,7 +252,10 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let b = begin(load, &settings, (batched, false))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
-    let config = config_with_vision(o, &settings);
+    let mut config = config_with_vision(o, &settings);
+    if let Some(q) = load.given("--draft-quant") {
+        config.set("draft/config.json", "draft_quant", q.into());
+    }
     let (rules, mf) = (&b.rules, b.manifest);
     let pair = phase(&o.progress, "read model", |_| {
         tessera_bundle::hy4_dfly::load(&o.model, (at, b.steps), depth, rules, &config, mf)
@@ -301,10 +305,9 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         "{dev}: loaded target + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
     let own = own_rows(&recipe, s);
-    let cap = engine
-        .chunk(o.max_batch_rows)
-        .min(engine.context().min(256));
-    check_lowering(o, &mut engine, Some(mtp_warm_rows(slots, depth, own, cap)))?;
+    let max_decode = warm_spec_cap(o, &engine, dk, own);
+    check_lowering(o, &mut engine, Some(max_decode))?;
+    warm_dfly(o, &engine, &mut drafter)?;
     let (served, tuner) = serving(
         load,
         b.mode,
@@ -661,6 +664,17 @@ pub(crate) fn mtp_warm_rows(slots: usize, depth: usize, own: usize, cap: usize) 
     slots.saturating_mul(depth.saturating_add(1)).min(limit)
 }
 
+/// Warms DFly drafter plans at startup.
+fn warm_dfly(o: &Options, engine: &Engine, dfly: &mut DflyDrafter) -> Result<(), String> {
+    if let Some(only) = super::generate::warm_selection(o) {
+        phase(&o.progress, "warm dfly", |_| {
+            dfly.warm_buckets(engine.chunk(o.max_batch_rows), only)
+                .map_err(|e| e.to_string())
+        })?;
+    }
+    Ok(())
+}
+
 /// Warms MTP drafter plans up to `max_rows` at startup.
 fn warm_mtp(o: &Options, mtp: &mut MtpDrafter, max_rows: usize) -> Result<(), String> {
     if let Some(only) = super::generate::warm_selection(o) {
@@ -766,6 +780,11 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         return (b.open)(load, settings, cap);
     }
     super::reject_draft_head(o, "native MTP drafter is headless")?;
+    if let Some(q) = load.given("--draft-quant") {
+        return Err(format!(
+            "--draft-quant `{q}` unsupported: native MTP uses checkpoint weight dtypes"
+        ));
+    }
     let b = begin(load, &settings, (false, true))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];

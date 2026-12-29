@@ -313,3 +313,88 @@ fn attn_d128_routing() {
     let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
     assert!(off < 3e-2, "d=128 multi-slot: off {off:e}");
 }
+
+fn gqa_io(dims: [u64; 3], ctx: u64, q_b: bool, o_b: bool) -> tessera_graph::Graph {
+    use tessera_graph::{Node, NodeId, Row, Stage};
+    let mut g = graphs::gqa_attend_rows(&[Dim::bounded(Rows, ctx)], dims, ctx, 2);
+    let mut att = g.nodes.pop().unwrap();
+    let sc = |ns: &mut Vec<Node>, a: NodeId, ty| {
+        let op = Op::Row(Row(vec![Stage::Scale(1.0)]));
+        ns.push(Node {
+            op,
+            args: vec![a],
+            ty,
+            numerics: None,
+        });
+        NodeId(ns.len() as u32 - 1)
+    };
+    if q_b {
+        let ty = g.nodes[att.args[0].0 as usize].ty.clone();
+        att.args[0] = sc(&mut g.nodes, att.args[0], ty);
+    }
+    let ty = att.ty.clone();
+    g.nodes.push(att);
+    let id = NodeId(g.nodes.len() as u32 - 1);
+    g.entries[0].outputs[0].node = if o_b { sc(&mut g.nodes, id, ty) } else { id };
+    g
+}
+
+#[test]
+fn attn_metal_bf16_io() {
+    let combos = [(false, false), (true, false), (false, true), (true, true)];
+    let pins = Pins::default().kept(BF16_FORM).activations(BF16_FORM);
+    let ok = |p: &Plan, w| has(p, w) && !has(p, "widen") && !has(p, "narrow");
+    for (q_b, o_b) in combos {
+        for (dims, r, arch, want) in [
+            ([8u64, 2, 64], 1u64, "apple8", ATTN),
+            ([32, 2, 128], 2, "apple9", ATTN),
+            ([6, 1, 256], 24, "apple8", "attn_metal_pf"),
+        ] {
+            let mut d = dev(arch, BF16_FORM, arch == "apple9", &[]).pinned(pins.clone());
+            d.kept = &kept::PAGED16;
+            let p = lower(&gqa_io(dims, 2048, q_b, o_b), 0, &sz(r, 2048), &d).unwrap();
+            assert!(ok(&p, want));
+        }
+    }
+    let mut m5 = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    (m5.limits.msl_bfloat, m5.limits.tensor_ops) = (true, true);
+    let d_m5 = Device::guess(&host()).on(m5).pinned(pins.clone());
+    let p_m5 = lower(
+        &gqa_io([32, 4, 128], 2048, true, true),
+        0,
+        &sz(64, 2048),
+        &d_m5,
+    )
+    .unwrap();
+    assert!(
+        ok(&p_m5, "attn_metal_pf")
+            && entries(&p_m5, |x| x == "attn_metal") == ["am_pf_tx_128_bf16"]
+    );
+    let Some(settings) = metal() else { return };
+    let mut base = Device::guess(&settings).pinned(pins);
+    base.kept = &kept::PAGED16;
+    let (mut draws, s1, s2) = (Noise(409), ["attn_metal:splits=1"], ["attn_metal:splits=2"]);
+    for (dims, pf, dec) in [
+        ([8u64, 2, 64], 24u32, 1u32),
+        ([32, 2, 128], 40, 2),
+        ([6, 1, 256], 24, 1),
+        ([6, 1, 256], 24, 4),
+    ] {
+        for (q_b, o_b) in combos {
+            let (g, mut store, mut runner) = (gqa_io(dims, 540, q_b, o_b), Store::default(), None);
+            for (segs, sp, want) in [
+                (&[(0u32, 0u32, pf)][..], &[][..], "attn_metal_pf"),
+                (&[(0, pf, dec)][..], &s1[..], "attn_metal_dec"),
+                (&[(0, pf + dec, 512 - pf)][..], &[][..], "attn_metal_pf"),
+                (&[(0, 512 + dec, dec)][..], &s2[..], ATTN),
+            ] {
+                let (ins, sizes) = gqa_step(&mut draws, segs, dims, 2);
+                let want_t = run_kept(&g, &[], &mut store, 0, &ins).unwrap();
+                let plan = lower(&g, 0, &sizes, &tuned(&base, sp)).unwrap();
+                assert!(ok(&plan, want));
+                let got = advance(&mut runner, plan, &settings, None, &ins).remove(0);
+                assert!(max_abs_diff(got.floats().unwrap(), want_t[0].floats().unwrap()) < 5e-2);
+            }
+        }
+    }
+}

@@ -24,15 +24,52 @@ pub(crate) struct MetalSite {
     pub(crate) bias: Option<T>,
 }
 
-/// Matches an unshared `Mul(Act::GeluTanh(gate), up)` feeding `x`.
-pub(crate) fn find_geglu(tree: &Tree, x: T) -> Option<([T; 2], [bool; 2])> {
+/// Activation kind for fused gated turn-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GluKind {
+    GeluTanh,
+    Silu,
+    Sigmoid,
+}
+
+impl GluKind {
+    pub(crate) fn flag(self) -> u8 {
+        match self {
+            Self::GeluTanh => 0,
+            Self::Silu => 1,
+            Self::Sigmoid => 2,
+        }
+    }
+
+    fn from_act(act: Act) -> Option<Self> {
+        match act {
+            Act::GeluTanh => Some(Self::GeluTanh),
+            Act::Silu => Some(Self::Silu),
+            Act::Sigmoid => Some(Self::Sigmoid),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) type GluFlags = ([bool; 2], u8);
+
+/// Matches an unshared `Mul(Act(gate), up)` feeding `x`.
+pub(crate) fn find_glu(tree: &Tree, x: T) -> Option<([T; 2], [bool; 2], GluKind)> {
     let &[a, b] = tree.inner(x, &Term::Stage(Stage::Mul))? else {
         return None;
     };
     let shape = &tree.node(x).shape;
-    let act = Term::Stage(Stage::Act(Act::GeluTanh));
     for (g_node, up) in [(a, b), (b, a)] {
-        let Some(&[gate]) = tree.inner(g_node, &act) else {
+        if tree.root(g_node) {
+            continue;
+        }
+        let Term::Stage(Stage::Act(act)) = tree.node(g_node).term else {
+            continue;
+        };
+        let Some(kind) = GluKind::from_act(act) else {
+            continue;
+        };
+        let &[gate] = &tree.node(g_node).args[..] else {
             continue;
         };
         if &tree.node(gate).shape != shape || &tree.node(up).shape != shape {
@@ -40,30 +77,30 @@ pub(crate) fn find_geglu(tree: &Tree, x: T) -> Option<([T; 2], [bool; 2])> {
         }
         let g_bf16 = bf16_flag(tree.node(gate).form.name())?;
         let u_bf16 = bf16_flag(tree.node(up).form.name())?;
-        return Some(([gate, up], [g_bf16, u_bf16]));
+        return Some(([gate, up], [g_bf16, u_bf16], kind));
     }
     None
 }
 
-/// Input read lists for plain or GeGLU turn-in.
+/// Input read lists for plain or GLU turn-in.
 pub(crate) fn turn_in_reads(
     x: T,
     suh: Option<T>,
-    geglu: Option<([T; 2], [bool; 2])>,
-) -> (Vec<Read>, Vec<Read>, Option<[bool; 2]>) {
+    glu: Option<([T; 2], [bool; 2], GluKind)>,
+) -> (Vec<Read>, Vec<Read>, Option<GluFlags>) {
     let plain: Vec<Read> = [Some(x), suh]
         .into_iter()
         .flatten()
         .map(Read::Node)
         .collect();
-    match geglu {
-        Some(([g, u], fl)) => {
+    match glu {
+        Some(([g, u], fl, kind)) => {
             let fused = [Some(g), Some(u), suh]
                 .into_iter()
                 .flatten()
                 .map(Read::Node)
                 .collect();
-            (plain, fused, Some(fl))
+            (plain, fused, Some((fl, kind.flag())))
         }
         None => (plain.clone(), plain, None),
     }

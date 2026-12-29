@@ -27,14 +27,9 @@ fn grouped_mx8_bounds() {
         Some((385, 1 + 3 * 385 + 512))
     );
 
-    let tune_sm120 = PickedBf16Tune::at(
-        &knobs,
-        Target {
-            rows: 8,
-            chip: "sm_120",
-        },
-    );
-    assert!(!grp_eligible(64, 256, &tune_sm120));
+    let at = |chip| PickedBf16Tune::at(&knobs, Target { rows: 8, chip });
+    assert!(grp_eligible(64, 256, &at("sm_120")) && !grp_eligible(2048, 256, &at("sm_120")));
+    assert!(!grp_eligible(64, 256, &at("sm_90")));
 
     let mut off = Knobs::default();
     off.parse("cuda_picked_bf16:grp_max_rpe=0").unwrap();

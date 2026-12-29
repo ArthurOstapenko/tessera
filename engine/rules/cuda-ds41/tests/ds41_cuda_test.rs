@@ -182,8 +182,12 @@ fn lowers_sm121() {
         (s.kernel.source().entry().to_string(), s.kernel.needs().dynamic_shared, s.kernel.launches(s).len())
     };
     let (hi, sm) = ([(Rows, 1024), (Seqs, 1), (Context, 131_072)], [(Rows, 16), (Seqs, 1), (Context, 384)]);
-    let ((_, sm_u, n_u), (_, sm_d, n_d)) = (idx_of(&["stream_tile=0"], &hi), idx_of(&[], &hi));
-    assert_eq!((sm_u, n_u, idx_of(&["stream_tile=0", "scratch_mb=16"], &hi).2), (0, 8, 32));
+    let ((_, sm_u0, n_u0), (_, sm_u, n_u), (_, sm_d, n_d)) = (
+        idx_of(&["stream_tile=0", "radix11=0"], &hi),
+        idx_of(&["stream_tile=0"], &hi),
+        idx_of(&[], &hi),
+    );
+    assert_eq!((sm_u0, n_u0, sm_u, n_u, idx_of(&["stream_tile=0", "scratch_mb=16"], &hi).2), (0, 8, 24_640, 8, 32));
     assert_eq!((sm_d, n_d, idx_of(&["l2_mb=16"], &hi).2), (24_640, 32, 64));
     let mid = [(Rows, 64), (Seqs, 1), (Context, 24_576)];
     assert_eq!(idx_of(&["stream_tile=8192"], &mid).0, "tessera_dsi_tiled_mx8");
@@ -480,11 +484,11 @@ fn da_hg64_parity() {
     };
     #[rustfmt::skip]
     let cases: &[(&Graph, &[&str], &str, [usize; 3])] = &[
-        (&g64r, &["hg64=1", "splits=1"], "tessera_ds41_da_mx8n64", [2, 71 * 1024, 256]),
-        (&g64r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n64", [0, 71 * 1024, 256]),
+        (&g64r, &["hg64=1", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n64", [2, 71 * 1024, 256]),
+        (&g64r, &["hg64=1", "splits=1"], "tessera_ds41_da_mx8n64", [0, 71 * 1024, 256]),
         (&g64r, &["hg64=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64", [2, 71 * 1024, 256]),
-        (&g64r, &["hg64=2", "splits=1"], "tessera_ds41_da_mx8n64_w16", [2, 92 * 1024, 512]),
-        (&g64r, &["hg64=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n64_w16", [0, 92 * 1024, 512]),
+        (&g64r, &["hg64=2", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n64_w16", [2, 92 * 1024, 512]),
+        (&g64r, &["splits=1"], "tessera_ds41_da_mx8n64_w16", [0, 92 * 1024, 512]),
         (&g64r, &["hg64=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64_w16", [2, 92 * 1024, 512]),
         (&g64r, &["hg64=0", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
         (&g16r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),

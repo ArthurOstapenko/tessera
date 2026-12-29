@@ -6,10 +6,11 @@ use std::error::Error;
 use std::path::Path;
 use tessera_bundle_core::arch::{parse_keys, push_rules};
 use tessera_bundle_core::names::Rule;
-use tessera_bundle_core::repack;
+use tessera_bundle_core::repack::Repack;
 use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer};
 use tessera_bundle_moe::family::hy4::parse_config;
 use tessera_checkpoint::Offer;
+use tessera_engine::dflash::DraftQuant;
 use tessera_engine::form::F32_FORM;
 use tessera_engine::hy4::dfly::{DflyConfidence, DflyConfig, DflyCorrection, DflyFusion, stepper};
 use tessera_engine::{Graph, PathSeg, Pins, Steps, Tensor, Weight};
@@ -146,14 +147,89 @@ pub fn rules_for(cfg: &DflyConfig) -> Vec<Rule> {
     r
 }
 
-fn select_mxfp8(path: &[PathSeg]) -> bool {
-    const KEEP: &str = "q_a q_b kv_a linear_gate o gate up down mtp_eh_proj hc_gate hc_up hc_down lc_gate lc_up head";
-    matches!(
-        (path.first(), path.last()),
-        (Some(PathSeg::Field(first)), Some(PathSeg::Field(last)))
-            if !matches!(first.as_str(), "embed" | "kfly_ad" | "kfly_ad_kv")
-                && KEEP.split_whitespace().any(|k| k == last)
-    )
+fn pick_repack(path: &[PathSeg], dims: [usize; 2], quant: DraftQuant) -> Option<Repack> {
+    if quant == DraftQuant::Bf16 {
+        return None;
+    }
+    let (Some(PathSeg::Field(first)), Some(PathSeg::Field(last))) = (path.first(), path.last())
+    else {
+        return None;
+    };
+    let (first, last) = (first.as_str(), last.as_str());
+    let mx_wide = [Repack::mxfp8(), Repack::body("mxfp8"), Repack::q4_0()];
+    let i4_body = [Repack::int4_g32(), Repack::mxfp8(), Repack::q4_0()];
+    let i4_any = [
+        Repack::int4_g32(),
+        Repack::int4_g32_narrow(),
+        Repack::mxfp8(),
+        Repack::q4_0(),
+    ];
+    let i8_kv = [Repack::int8_g64(), Repack::q8_0()];
+    if first == "layers" && last == "kv_b" {
+        return match quant {
+            DraftQuant::MxFp8 => None,
+            DraftQuant::MxFp8All | DraftQuant::Int4 | DraftQuant::Int4All => {
+                Repack::first_fit(&i8_kv, dims)
+            }
+            DraftQuant::Bf16 => None,
+        };
+    }
+    if first == "lc_out_proj" {
+        // Keep BF16 or INT4 so `step_peaks` stays fused.
+        return match quant {
+            DraftQuant::Int4 | DraftQuant::Int4All => {
+                Repack::first_fit(&[Repack::int4_g32_narrow(), Repack::q4_0()], dims)
+            }
+            DraftQuant::MxFp8 | DraftQuant::MxFp8All | DraftQuant::Bf16 => None,
+        };
+    }
+    if matches!(first, "mtp_eh_proj" | "lc_down") {
+        return match quant {
+            DraftQuant::MxFp8 if first == "mtp_eh_proj" => Repack::mxfp8(),
+            DraftQuant::MxFp8 | DraftQuant::Bf16 => None,
+            DraftQuant::MxFp8All | DraftQuant::Int4 => Repack::first_fit(&mx_wide, dims),
+            DraftQuant::Int4All => Repack::first_fit(&i4_any, dims),
+        };
+    }
+    if matches!(first, "kfly_ad" | "kfly_ad_kv") {
+        let is_proj = matches!(
+            last,
+            "hid_gate" | "hid_up" | "hid_down" | "gate" | "up" | "down"
+        );
+        return match (is_proj, quant) {
+            (true, DraftQuant::MxFp8All) => Repack::first_fit(&mx_wide, dims),
+            (true, DraftQuant::Int4All) => Repack::first_fit(&i4_any, dims),
+            _ => None,
+        };
+    }
+    if first == "embed" {
+        return None;
+    }
+    let body = matches!(
+        last,
+        "q_a"
+            | "q_b"
+            | "kv_a"
+            | "linear_gate"
+            | "o"
+            | "gate"
+            | "up"
+            | "down"
+            | "hc_gate"
+            | "hc_up"
+            | "hc_down"
+            | "lc_gate"
+            | "lc_up"
+            | "head"
+    );
+    if !body {
+        return None;
+    }
+    match quant {
+        DraftQuant::MxFp8 | DraftQuant::MxFp8All => Repack::mxfp8(),
+        DraftQuant::Int4 | DraftQuant::Int4All => Repack::first_fit(&i4_body, dims),
+        DraftQuant::Bf16 => None,
+    }
 }
 
 fn widen_bf16_vec(w: Weight) -> Weight {
@@ -172,17 +248,17 @@ fn widen_bf16_vec(w: Weight) -> Weight {
     Weight::Floats(Tensor::f32(vec![f.len()], f))
 }
 
-/// Pins eligible float DFly weights, honoring `draft_head`.
+/// Pins eligible float DFly weights under `quant`, honoring `draft_head`.
 pub(crate) fn draft_pins(
     graph: &Graph,
     offer: &dyn Offer,
     layers: u64,
     rules: &[&[Rule]],
+    quant: DraftQuant,
     draft_head: Option<&str>,
 ) -> Result<Pins> {
-    let mxfp8 = repack::Repack::mxfp8();
-    let mut pins = crate::head_pins(graph, offer, layers, rules, draft_head, |p, _| {
-        select_mxfp8(p).then_some(mxfp8).flatten()
+    let mut pins = crate::head_pins(graph, offer, layers, rules, draft_head, |p, dims| {
+        pick_repack(p, dims, quant)
     })?
     .pin("layers.*.sinks", F32_FORM);
     let has_slot_scale = graph
@@ -255,12 +331,16 @@ pub fn load(
     let graph = stepper(&dcfg);
     let mut all_rules = rules_for(&dcfg);
     all_rules.extend_from_slice(user);
+    let mut quant = DraftQuant::MxFp8;
+    crate::dflash_ple::apply_quant_override(overrides, &mut quant)?;
+    crate::dflash_ple::apply_quant_override(&overrides.under("draft"), &mut quant)?;
     let combined = Overlay::new(draft_offer.as_ref(), target_offer.as_ref());
     let pins = draft_pins(
         &graph,
         &combined,
         dcfg.layers,
         &[&all_rules],
+        quant,
         overrides.draft_head(),
     )
     .map_err(|e| tessera_bundle_core::names::context(e, "Hy4 DFly drafter", None))?;

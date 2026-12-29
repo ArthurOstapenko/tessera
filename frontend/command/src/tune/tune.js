@@ -34,6 +34,9 @@ const LOSSY_KNOBS = new Set([
   "qt_mx8",
   "tc_mx8",
   "w8a16_rows",
+  "wire_fp4",
+  "wire_fp4_ops",
+  "wire_i8",
   "x_mx8",
 ]);
 const FILLER =

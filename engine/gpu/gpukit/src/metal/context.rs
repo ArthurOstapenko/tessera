@@ -1,5 +1,6 @@
 //! A Metal device on the shared device traits.
 
+use super::lock;
 use crate::backend::Backend;
 use crate::cache::{self, DiskCache};
 use crate::device::{Caches, Device};
@@ -13,7 +14,7 @@ use crate::{Error, Limits};
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSError, NSString};
+use objc2_foundation::{NSError, NSRange, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
@@ -27,7 +28,7 @@ use std::ffi::{c_int, c_void};
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 unsafe extern "C" {
     fn getpagesize() -> c_int;
@@ -39,7 +40,10 @@ fn page_size() -> usize {
 }
 
 /// Marks `bufs` resident for indirect GPU-address reads and writes.
-fn use_buffers(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, bufs: &[Buf]) {
+fn use_buffers<'a>(
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    bufs: impl IntoIterator<Item = &'a Buf>,
+) {
     let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
     for buf in bufs {
         let res: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**buf);
@@ -99,25 +103,21 @@ impl Allocs {
         }
     }
 
+    fn host_iter(&self) -> impl Iterator<Item = &Buf> {
+        self.by_host.values().filter_map(|base| {
+            self.entries
+                .binary_search_by_key(base, |e| e.0)
+                .ok()
+                .map(|idx| &self.entries[idx].2)
+        })
+    }
+
     fn host_buffers(&self) -> Vec<Buf> {
-        let mut out = Vec::with_capacity(self.by_host.len());
-        for &base in self.by_host.values() {
-            if let Ok(idx) = self.entries.binary_search_by_key(&base, |e| e.0) {
-                out.push(self.entries[idx].2.clone());
-            }
-        }
-        out
+        self.host_iter().cloned().collect()
     }
 
     fn use_host(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
-        let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
-        for &base in self.by_host.values() {
-            if let Ok(idx) = self.entries.binary_search_by_key(&base, |e| e.0) {
-                let res: &ProtocolObject<dyn MTLResource> =
-                    ProtocolObject::from_ref(&*self.entries[idx].2);
-                enc.useResource_usage(res, usage);
-            }
-        }
+        use_buffers(enc, self.host_iter());
     }
 
     fn remove(&mut self, ptr: u64) {
@@ -137,6 +137,14 @@ impl Allocs {
             }
         }
         Err(Error::Metal(format!("no buffer at {ptr:#x}")))
+    }
+
+    fn find_span(&self, ptr: u64, len: usize) -> Result<(&Buf, usize), Error> {
+        let (buf, at) = self.find(ptr)?;
+        if at.checked_add(len).is_none_or(|end| end > buf.length()) {
+            return Err(Error::Metal(format!("{len} bytes past the buffer")));
+        }
+        Ok((buf, at))
     }
 }
 
@@ -278,10 +286,6 @@ fn finish_pending(pending: MetalPending, ops: &mut MetalOps<'_>) -> Result<f64, 
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
-
 fn compile_error(err: Retained<NSError>) -> Error {
     Error::Compile(err.localizedDescription().to_string())
 }
@@ -324,10 +328,8 @@ impl Context {
 
     /// Whether the compiler supports MSL 3.1 bfloat tiles.
     fn supports_msl_bfloat(&self) -> bool {
-        *self
-            .0
-            .msl_bfloat
-            .get_or_init(|| self.supports(disk::BFLOAT_PROBE))
+        let probe = || self.supports(disk::BFLOAT_PROBE);
+        *self.0.msl_bfloat.get_or_init(probe)
     }
 
     /// Whether MSL 4.0 tensor ops run on matrix units.
@@ -368,13 +370,13 @@ impl Context {
         if let Some(lib) = self.0.pipelines.get_library(&expanded) {
             return Ok(lib);
         }
-        let ns_source = NSString::from_str(&expanded);
         let opts = disk::options(&expanded);
+        let src = NSString::from_str(&expanded);
         let lib = self
             .0
             .device
-            .newLibraryWithSource_options_error(&ns_source, opts.as_deref())
-            .map_err(compile_error)?;
+            .newLibraryWithSource_options_error(&src, opts.as_deref());
+        let lib = lib.map_err(compile_error)?;
         self.0.pipelines.insert_library(expanded, lib.clone());
         Ok(lib)
     }
@@ -421,9 +423,8 @@ impl Context {
         entry: &str,
         label: &str,
     ) -> Result<ComputePipeline, Error> {
-        let name = NSString::from_str(entry);
         let function = library
-            .newFunctionWithName(&name)
+            .newFunctionWithName(&NSString::from_str(entry))
             .ok_or(Error::Gpu("Metal kernel entry not found"))?;
         let pipeline = self
             .0
@@ -435,24 +436,67 @@ impl Context {
     /// Bytes `at` in the buffer holding `ptr`, `len` long.
     fn span(&self, ptr: u64, len: usize) -> Result<NonNull<u8>, Error> {
         let allocs = lock(&self.0.allocs);
-        let (buffer, at) = allocs.find(ptr)?;
-        if at + len > buffer.length() {
-            return Err(Error::Metal(format!("{len} bytes past the buffer")));
-        }
-        // The buffer stays alive while its address is held.
+        let (buffer, at) = allocs.find_span(ptr, len)?;
         Ok(unsafe { buffer.contents().cast::<u8>().add(at) })
+    }
+
+    /// Encodes a copy or zero blit on open buffer.
+    fn blit_pending(&self, dst: u64, src: Option<u64>, size: usize) -> Result<bool, Error> {
+        PENDING.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(p) = slot
+                .as_mut()
+                .filter(|p| p.owner == self.id() && p.cmd.is_some())
+            else {
+                return Ok(false);
+            };
+            let allocs = lock(&self.0.allocs);
+            let (db, doff) = allocs.find_span(dst, size)?;
+            let sr = if let Some(addr) = src {
+                let (sb, soff) = allocs.find_span(addr, size)?;
+                let same = std::ptr::eq(Retained::as_ptr(sb), Retained::as_ptr(db));
+                if same && soff < doff + size && doff < soff + size {
+                    return Ok(false);
+                }
+                Some((sb, soff, same))
+            } else {
+                None
+            };
+            if let Some(enc) = p.enc.take() {
+                enc.end_open();
+            }
+            if p.unretained {
+                p.keep.push(KeptRef::Buf(db.clone()));
+                if let Some((sb, _, false)) = sr {
+                    p.keep.push(KeptRef::Buf(sb.clone()));
+                }
+            }
+            autoreleasepool(|_| -> Result<(), Error> {
+                let cmd = p.cmd.as_ref().ok_or(Error::Gpu("command buffer"))?;
+                let blit = cmd.blitCommandEncoder().ok_or(Error::Gpu("blit encoder"))?;
+                match sr {
+                    Some((sb, soff, _)) => unsafe {
+                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                            sb, soff, db, doff, size,
+                        );
+                    },
+                    None => blit.fillBuffer_range_value(db, NSRange::new(doff, size), 0),
+                }
+                blit.endEncoding();
+                Ok(())
+            })?;
+            p.dispatches += 1;
+            p.dirty = false;
+            Ok(true)
+        })
     }
 
     /// Allocates a zeroed shared Metal buffer.
     fn make_buffer(&self, size: usize) -> Result<Buf, Error> {
-        let shared = MTLResourceOptions::StorageModeShared;
-        let req = size.max(4);
-        let max_buf = self.0.device.maxBufferLength();
-        let buffer = self
-            .0
-            .device
-            .newBufferWithLength_options(req, shared)
-            .ok_or_else(|| alloc_error(req, max_buf))?;
+        let (req, dev) = (size.max(4), &self.0.device);
+        let buffer = dev
+            .newBufferWithLength_options(req, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| alloc_error(req, dev.maxBufferLength()))?;
         let all = buffer.length();
         unsafe { std::ptr::write_bytes(buffer.contents().as_ptr().cast::<u8>(), 0, all) };
         Ok(buffer)
@@ -825,66 +869,20 @@ impl Device for Context {
 
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
         self.reject_capture("copy_d2d")?;
-        if size == 0 || dst == src {
-            return Ok(());
-        }
-        // Encode an in-stream GPU blit when a buffer is open.
-        let blitted = PENDING.with(|cell| -> Result<bool, Error> {
-            let mut slot = cell.borrow_mut();
-            let Some(p) = slot.as_mut().filter(|p| p.owner == self.id()) else {
-                return Ok(false);
-            };
-            let Some(cmd) = p.cmd.as_ref() else {
-                return Ok(false);
-            };
-            let allocs = lock(&self.0.allocs);
-            let (src_buf, src_off) = allocs.find(src)?;
-            let (dst_buf, dst_off) = allocs.find(dst)?;
-            if src_off + size > src_buf.length() || dst_off + size > dst_buf.length() {
-                return Err(Error::Metal(format!("{size} bytes past the buffer")));
-            }
-            let same_buf = std::ptr::eq(
-                Retained::as_ptr(src_buf).cast::<c_void>(),
-                Retained::as_ptr(dst_buf).cast::<c_void>(),
-            );
-            if same_buf && src_off < dst_off + size && dst_off < src_off + size {
-                return Ok(false);
-            }
-            if let Some(enc) = p.enc.take() {
-                autoreleasepool(|_| enc.endEncoding());
-            }
-            if p.unretained {
-                p.keep.push(KeptRef::Buf(src_buf.clone()));
-                if !same_buf {
-                    p.keep.push(KeptRef::Buf(dst_buf.clone()));
-                }
-            }
-            autoreleasepool(|_| -> Result<(), Error> {
-                let blit = cmd.blitCommandEncoder().ok_or(Error::Gpu("blit encoder"))?;
-                unsafe {
-                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                        src_buf, src_off, dst_buf, dst_off, size,
-                    );
-                }
-                blit.endEncoding();
-                Ok(())
-            })?;
-            p.dispatches += 1;
-            p.dirty = false;
-            Ok(true)
-        })?;
-        if blitted {
+        if size == 0 || dst == src || self.blit_pending(dst, Some(src), size)? {
             return Ok(());
         }
         self.finish()?;
-        let from = self.span(src, size)?;
-        let to = self.span(dst, size)?;
+        let (from, to) = (self.span(src, size)?, self.span(dst, size)?);
         unsafe { std::ptr::copy(from.as_ptr(), to.as_ptr(), size) };
         Ok(())
     }
 
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
         self.reject_capture("zero")?;
+        if size == 0 || self.blit_pending(ptr, None, size)? {
+            return Ok(());
+        }
         self.finish()?;
         let at = self.span(ptr, size)?;
         unsafe { std::ptr::write_bytes(at.as_ptr(), 0, size) };

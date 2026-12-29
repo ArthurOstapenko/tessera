@@ -14,7 +14,7 @@ pub use tessera_kernel_registry::{
 };
 
 /// Choices to favor, bar and pin when lowering a model.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Recipe {
     /// The form each weight, activation, kept row and output uses.
     #[serde(default)]
@@ -47,7 +47,7 @@ pub struct Recipe {
     #[serde(default)]
     pub launch: Launching,
     /// Where kept rows lie, by slot and position.
-    #[serde(default = "dense", with = "by_name")]
+    #[serde(default, with = "by_name")]
     pub kept: &'static dyn Layout,
     /// Shared paged KV row capacity across all slots.
     #[serde(default)]
@@ -63,10 +63,6 @@ pub struct Recipe {
     pub config: Option<String>,
 }
 
-fn dense() -> &'static dyn Layout {
-    kept::DENSE
-}
-
 /// A layout in a recipe is its name.
 mod by_name {
     use super::*;
@@ -78,28 +74,6 @@ mod by_name {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<&'static dyn Layout, D::Error> {
         let name = String::deserialize(d)?;
         kept::named(&name).ok_or_else(|| serde::de::Error::custom(format!("no layout {name}")))
-    }
-}
-
-impl Default for Recipe {
-    fn default() -> Self {
-        Self {
-            pins: Pins::default(),
-            sums: Wires::default(),
-            compute: Compute::default(),
-            dtype: Vec::new(),
-            shape: Knobs::default(),
-            favor: None,
-            require_favored: false,
-            barred: Vec::new(),
-            scoped: Vec::new(),
-            launch: Launching::default(),
-            kept: dense(),
-            kept_rows: None,
-            index_rows: None,
-            rules: Vec::new(),
-            config: None,
-        }
     }
 }
 

@@ -1,6 +1,6 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
-use super::moe_decode::{DecDown, DecFc1, MoeChain, decode_takes};
+use super::moe_decode::{DecDown, DecFc1, MoeChain, decode_takes_for};
 use super::moe_decode_pick::{
     DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_DSU_SHIFT, DEC_DSV_SHIFT,
     DEC_FIXED_MIX, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_GSU_SHIFT, DEC_GSV_SHIFT,
@@ -293,7 +293,13 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let ex = global_experts(tree, down_reads[1], down.count);
     let tgt = crate::plan_target(tree, rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
-    if !decode_takes(tree, rows, down.rows, ex) {
+    if !decode_takes_for(
+        tree,
+        rows,
+        down.rows,
+        ex,
+        [(uk2, ubook), (uk2, ubook), (dk2, dbook)],
+    ) {
         return None;
     }
     if coded_compute(tree, at, down_reads.get(5).copied()) != Some(Compute::Bf16)

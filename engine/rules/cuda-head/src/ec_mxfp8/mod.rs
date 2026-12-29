@@ -535,7 +535,7 @@ fn propose_prefill(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
         EcTune::at(&tree.knobs, t).prefill_min_rows()
     };
     let knobs = pf::prefill_knobs(tree, b.m);
-    if b.m < min_rows || (big && b.m.div_ceil(256) * b.n.div_ceil(128) < knobs.min_groups_128) {
+    if b.m < min_rows || (big && b.m.div_ceil(256) * b.n.div_ceil(128) < knobs.min_groups_256) {
         return None;
     }
     let ks = if big {

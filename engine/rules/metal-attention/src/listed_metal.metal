@@ -216,8 +216,9 @@ static inline void lm_soft_row(
     float tmax = simd_max(score), old_m = m_s[sh], old_l = l_s[sh];
     float next_m = max(old_m, tmax), safe = (next_m == -INFINITY) ? 0.0f : next_m;
     float corr = (old_l > 0.0f) ? exp2(old_m - safe) : 0.0f;
-    float pv = ok ? exp2(score - safe - lg_f) : 0.0f, psum = simd_sum(pv);
-    p_s[sh * LM_TX_BK + lane] = bfloat(pv);
+    bfloat pb = bfloat(ok ? exp2(score - safe - lg_f) : 0.0f);
+    float psum = simd_sum(float(pb));
+    p_s[sh * LM_TX_BK + lane] = pb;
     if (lane == 0u) {
         m_s[sh] = next_m; l_s[sh] = old_l * corr + psum; corr_s[sh] = corr;
         if (old_l > 0.0f && corr != 1.0f) atomic_fetch_or_explicit(any_corr, 1u, memory_order_relaxed);

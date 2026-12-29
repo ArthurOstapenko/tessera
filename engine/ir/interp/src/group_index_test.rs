@@ -3,20 +3,11 @@ use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{
     DType, Dim, DimName, EntryKind::Step, GroupIndex, Port, Role, TensorType, verify,
 };
+use tessera_testkit::group_index::{
+    csa_config, csa_inputs, csa_row, growing_graph, reference_keys, reference_pick,
+};
+use tessera_testkit::group_index::{f32t, u32t};
 use tessera_trace::Model;
-
-fn f32t(shape: &[usize], mut s: u64) -> Tensor {
-    let n: usize = shape.iter().product();
-    let xs = (0..n).map(|_| {
-        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        (((s >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 0.5
-    });
-    Tensor::f32(shape.to_vec(), xs.collect())
-}
-
-fn u32t(v: Vec<u32>) -> Tensor {
-    Tensor::u32(vec![v.len()], v)
-}
 
 #[test]
 fn tree_matches_linear_branches() {
@@ -33,6 +24,9 @@ fn tree_matches_linear_branches() {
     let raw = m.kept(TensorType::new([Seqs, r, rw], DType::F32));
     let grp = m.kept(TensorType::new([Seqs, Context, gw], DType::F32));
     let cfg = GroupIndex {
+        layer_norm: false,
+        rope_leading: false,
+        include_complete_cur: false,
         ratio: 4,
         rope: 8,
         theta: 10_000.0,
@@ -147,4 +141,59 @@ fn tree_matches_linear_branches() {
         (gi.raw_state, gi.group_cache) = (None, None);
     }
     assert!(verify(&g).is_err());
+}
+
+fn check_csa(n: usize, cfg: GroupIndex, ties: bool) {
+    use crate::group_index::{group_index, group_index_rows};
+    tessera_testkit::group_index::check_csa(
+        n,
+        cfg,
+        ties,
+        |a| group_index(cfg, a).unwrap(),
+        |a, raw, cache| group_index_rows(cfg, a, None, 1, n, raw, cache).unwrap(),
+    );
+}
+#[test]
+fn csa_boundaries_decode() {
+    for n in [16, 2055, 2056, 4096] {
+        check_csa(n, csa_config(), false);
+    }
+}
+#[test]
+fn csa_flags_and_ties() {
+    for bits in 0..8 {
+        let cfg = GroupIndex {
+            layer_norm: bits & 1 != 0,
+            rope_leading: bits & 2 != 0,
+            include_complete_cur: bits & 4 != 0,
+            group_topk: 2,
+            candidate_topk: 12,
+            ..csa_config()
+        };
+        check_csa(16, cfg, false);
+        check_csa(16, cfg, true);
+    }
+}
+fn check_growth() {
+    let mut cfg = csa_config();
+    cfg.group_topk = 2;
+    cfg.candidate_topk = 12;
+    let g = growing_graph(cfg);
+    let a = csa_inputs(16, cfg, false);
+    let keys = reference_keys(&a, cfg);
+    let mut store = Store::default();
+    for pos in 0..16 {
+        let inputs = csa_row(&a, pos);
+        let got = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+        assert_eq!(
+            got[0].indices().unwrap(),
+            reference_pick(&a, &keys, cfg, pos),
+            "pos {pos}"
+        );
+        assert_eq!(store.len(1), pos + 1);
+    }
+}
+#[test]
+fn csa_growing_cache() {
+    check_growth();
 }

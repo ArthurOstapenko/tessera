@@ -404,7 +404,10 @@ GQA_DEF(tessera_gqa_attend_fp8,|GQA_DEF(tessera_gqa_attend_bf16,|GQA_DEF(tessera
     assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_nope_fp8_v512,"));
     assert!(flat64.contains("MLA64_I4_MX8_DEF(tessera_mla_attend_64_int4_v512,"));
     assert!(flat64.contains("MLA64_I4_MX8_DEF(tessera_mla_attend_64_nope_int4_v512,"));
+    assert!(flat64.contains("mla64_i4_raw_issue") && flat64.contains("mla64_i4_raw_cvt"));
+    assert!(flat64.contains("attn_unpack_int4_u4") && flat64.contains("mla_softmax_core"));
     assert!(flat.contains("void tessera_mla_attend_32_512_int4("));
+    assert!(flat.contains("mla_i4_issue_tile") && flat.contains("mla_attend_32_int4_pipe"));
     assert!(super::indexer_topk::idxtk_source().contains("void tessera_indexer_topk_mx8("));
     assert!(super::stage::stage_text().contains("tessera_mla_stage("));
 }
@@ -546,7 +549,8 @@ fn sm121_indexer_qt_plan() {
     };
     chk("sm_121", BF16_FORM, "tessera_indexer_qt_bf16");
     chk("sm_121", FP8_FORM, "tessera_indexer_mx8");
-    chk("sm_120", BF16_FORM, "tessera_indexer_bf16");
+    chk("sm_120", BF16_FORM, "tessera_indexer_qt_bf16");
+    chk("sm_90", BF16_FORM, "tessera_indexer_bf16");
     let t_sm = ring_tree(&g, &arch_dev("sm_121", BF16_FORM), 1);
     let tune = tune::indexer(&t_sm, 1);
     let rs = [1, 1, 1, 8, 8, 16, 64, 128, 512, 2048, 2048];
@@ -576,14 +580,19 @@ fn indexer_qt_small_plan() {
             (F32_FORM, "tessera_indexer_f32", "f32", 17_936),
         ] {
             let qt_e = format!("tessera_indexer_{tag}_{suf}");
-            let (sm121, sm120) = (arch_dev("sm_121", kv), arch_dev("sm_120", kv));
+            let (sm121, sm120, sm90) = (
+                arch_dev("sm_121", kv),
+                arch_dev("sm_120", kv),
+                arch_dev("sm_90", kv),
+            );
             let off = tuned(&sm121, &["fast_indexer:qt_small_heads=0"]);
-            let opt = tuned(&sm120, &["fast_indexer:qt_small_heads=1"]);
+            let off120 = tuned(&sm120, &["fast_indexer:qt_small_heads=0"]);
             assert_eq!(idx(&g, &sm121, 2048), qt_e);
             assert_eq!(idx(&g, &sm121, 1), def_e);
             assert_eq!(idx(&g, &off, 2048), def_e);
-            assert_eq!(idx(&g, &sm120, 2048), def_e);
-            assert_eq!(idx(&g, &opt, 2048), qt_e);
+            assert_eq!(idx(&g, &sm120, 2048), qt_e);
+            assert_eq!(idx(&g, &off120, 2048), def_e);
+            assert_eq!(idx(&g, &sm90, 2048), def_e);
             let d_off = draft_out(&ring_tree(&g, &off, 37), check_indexer);
             let d_on = draft_out(&ring_tree(&g, &sm121, 37), check_indexer);
             let (k_off, k_on) = (&d_off[0].kernel, &d_on[0].kernel);

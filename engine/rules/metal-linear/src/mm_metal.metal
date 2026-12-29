@@ -424,10 +424,10 @@ static inline void mm_tx_stage_b(
     }
 }
 
-// Metal 4 matmul2d with bfloat SMEM, half LUT, split-K.
-template <uint KIND, uint BM, uint BN, uint NSG, uint NBUF>
+// Metal 4 matmul2d with split-K and F32/BF16 I/O.
+template <uint KIND, uint BM, uint BN, uint NSG, uint NBUF, typename XType>
 static inline void mm_tx_body(
-    device const float *x, device const uchar *w, device float *out,
+    device const XType *x, device const uchar *w, device uchar *out,
     uint m, uint n, uint k, uint ks, uint epi, float cap, uint2 tg, uint tid,
     threadgroup bfloat sb[NBUF][BN][MM_TX_STRIDE], threadgroup half *lut) {
     constexpr bool USE_LUT = (KIND == MM_MXFP8) || (KIND == MM_FP8);
@@ -444,7 +444,8 @@ static inline void mm_tx_body(
     constexpr auto desc = matmul2d_descriptor(
         BM, BN, MM_BK, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<NSG>> op;
-    auto acc = op.template get_destination_cooperative_tensor<MmTxDevF, MmTxGrpB, float>();
+    using Ta = tensor<device XType, dextents<int32_t, 2>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<Ta, MmTxGrpB, float>();
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
     uint sub = tid & 3u, c = sub * 8u, r0 = tid >> 2u;
@@ -456,7 +457,7 @@ static inline void mm_tx_body(
             for (uint st = s0; st < s1; st++) {
                 uint nxt = buf ^ 1u;
                 MmTxGrpB tb(&sb[buf][0][0], dextents<int32_t, 2>(int(MM_BK), int(rem_n)), array<int32_t, 2>({1, int(MM_TX_STRIDE)}));
-                MmTxDevF ta((device float *)(x + ulong(row0) * k + st * MM_BK), dextents<int32_t, 2>(int(MM_BK), int(rem_m)), array<int32_t, 2>({1, int(k)}));
+                Ta ta((device XType *)(x + ulong(row0) * k + st * MM_BK), dextents<int32_t, 2>(int(MM_BK), int(rem_m)), array<int32_t, 2>({1, int(k)}));
                 op.run(ta, tb, acc);
                 if (st + 1u < s1) {
                     mm_tx_stage_b<KIND, BN, NSG, USE_LUT>(w, col0, n, k, (st + 1u) * MM_BK, r0, sub, c, lut, sb[nxt]);
@@ -471,42 +472,57 @@ static inline void mm_tx_body(
             uint k0 = st * MM_BK;
             mm_tx_stage_b<KIND, BN, NSG, USE_LUT>(w, col0, n, k, k0, r0, sub, c, lut, sb[0]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            MmTxDevF ta((device float *)(x + ulong(row0) * k + k0), dextents<int32_t, 2>(int(MM_BK), int(rem_m)), array<int32_t, 2>({1, int(k)}));
+            Ta ta((device XType *)(x + ulong(row0) * k + k0), dextents<int32_t, 2>(int(MM_BK), int(rem_m)), array<int32_t, 2>({1, int(k)}));
             op.run(ta, tb, acc);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    if (epi != 0u) {
+    if (epi & 192u) {
         uint post = (epi & 128u) ? 2u : 1u;
         #pragma unroll
         for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
             if (acc.is_valid_element(i)) acc[i] = mx4_post(acc[i], post, cap);
         }
     }
-    device float *dst = out + ulong(tg.y) * ulong(m) * ulong(n);
-    acc.store(MmTxDevF(dst + ulong(row0) * n + col0, dextents<int32_t, 2>(int(rem_n), int(rem_m)), array<int32_t, 2>({1, int(n)})));
+    if (epi & 512u) {
+        device bfloat *dst = (device bfloat *)out + (ulong(tg.y) * ulong(m) + ulong(row0)) * n + col0;
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                auto at = acc.get_multidimensional_index(i);
+                uint col = uint(at[0]), row = uint(at[1]);
+                if (row < rem_m && col < rem_n) dst[ulong(row) * n + col] = bfloat(acc[i]);
+            }
+        }
+    } else {
+        device float *dst = (device float *)out + ulong(tg.y) * ulong(m) * ulong(n);
+        acc.store(MmTxDevF(dst + ulong(row0) * n + col0, dextents<int32_t, 2>(int(rem_n), int(rem_m)), array<int32_t, 2>({1, int(n)})));
+    }
 }
 
-#define MM_TX_ARGS \
-    device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]], \
-    device float *out [[buffer(2)]], constant uint &m [[buffer(3)]], \
+#define MM_TX_ARGS(XT) \
+    device const XT *x [[buffer(0)]], device const uchar *w [[buffer(1)]], \
+    device uchar *out [[buffer(2)]], constant uint &m [[buffer(3)]], \
     constant uint &n [[buffer(4)]], constant uint &k [[buffer(5)]], \
     constant uint &ks [[buffer(6)]], constant uint &epi [[buffer(7)]], \
     constant float &cap [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]], \
     uint tid [[thread_index_in_threadgroup]]
 
-#define MM_TX_ONE(NAME, K, BM, BN, NSG) \
-kernel void NAME(MM_TX_ARGS) { \
+#define MM_TX_ONE(NAME, K, BM, BN, NSG, XT) \
+kernel void NAME(MM_TX_ARGS(XT)) { \
     constexpr uint NBUF = ((BN) <= 32u) ? 2u : 1u; \
     threadgroup bfloat sb[NBUF][BN][MM_TX_STRIDE]; \
     threadgroup half lut[((K) == MM_MXFP8 || (K) == MM_FP8) ? 256u : 1u]; \
-    mm_tx_body<K, BM, BN, NSG, NBUF>(x, w, out, m, n, k, ks, epi, cap, tg, tid, sb, lut); \
+    mm_tx_body<K, BM, BN, NSG, NBUF, XT>(x, w, out, m, n, k, ks, epi, cap, tg, tid, sb, lut); \
 }
 
 #define MM_TX_TRIPLE(S, K) \
-    MM_TX_ONE(mm_tx16_##S, K, 16u, 32u, 4u) \
-    MM_TX_ONE(mm_tx32_##S, K, 32u, 64u, 4u) \
-    MM_TX_ONE(mm_tx64_##S, K, 64u, 128u, 8u)
+    MM_TX_ONE(mm_tx16_##S, K, 16u, 32u, 4u, float) \
+    MM_TX_ONE(mm_tx32_##S, K, 32u, 64u, 4u, float) \
+    MM_TX_ONE(mm_tx64_##S, K, 64u, 128u, 8u, float) \
+    MM_TX_ONE(mm_tx16_xbf_##S, K, 16u, 32u, 4u, bfloat) \
+    MM_TX_ONE(mm_tx32_xbf_##S, K, 32u, 64u, 4u, bfloat) \
+    MM_TX_ONE(mm_tx64_xbf_##S, K, 64u, 128u, 8u, bfloat)
 
 MM_TX_TRIPLE(f16, MM_F16)
 MM_TX_TRIPLE(fp8, MM_FP8)

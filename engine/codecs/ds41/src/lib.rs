@@ -4,7 +4,7 @@
 mod ds41_test;
 
 use tessera_codec::{
-    Encoded, Error, RawSpan, Room, Tower, VisionCodec, decode_image, resize_bicubic,
+    Encoded, Error, RawSpan, Room, Tower, VisionCodec, decode_image, parallel_tiles, resize_bicubic,
 };
 use tessera_mem::Tensor;
 
@@ -178,12 +178,39 @@ fn prepare_rgb(
     })
 }
 
-/// Packs prepared images into vision tower input tensors.
-fn pack_batch(images: &[Prepared]) -> Vec<Tensor> {
+/// Fills raster-ordered patches starting at `p0` with normalized floats.
+fn patchify_range(rgb: &[u8], out: &mut [f32], lut: &[f32; 256], vit_w: usize, p0: usize) {
+    let img_w = vit_w * PATCH;
+    let frame = PATCH * PATCH;
+    for (dp, dst) in out.as_chunks_mut::<PATCH_DIM>().0.iter_mut().enumerate() {
+        let lp = p0 + dp;
+        let (pr, pc) = (lp / vit_w, lp % vit_w);
+        let (y0, x0) = (pr * PATCH, pc * PATCH);
+        for py in 0..PATCH {
+            let row = &rgb[((y0 + py) * img_w + x0) * 3..][..PATCH * 3];
+            let base = py * PATCH;
+            for (px, ch) in row.as_chunks::<3>().0.iter().enumerate() {
+                let o = base + px;
+                dst[o] = lut[ch[0] as usize];
+                dst[frame + o] = lut[ch[1] as usize];
+                dst[2 * frame + o] = lut[ch[2] as usize];
+            }
+        }
+    }
+}
+
+/// Builds the `[-1, 1]` byte normalization lookup table.
+fn norm_lut() -> [f32; 256] {
     let mut lut = [0.0f32; 256];
     for (u, cell) in lut.iter_mut().enumerate() {
         *cell = (u as f32 / 255.0 - 0.5) / 0.5;
     }
+    lut
+}
+
+/// Packs prepared images into vision tower input tensors.
+fn pack_batch(images: &[Prepared]) -> Vec<Tensor> {
+    let lut = norm_lut();
     let total_p: usize = images.iter().map(|im| im.vit_h * im.vit_w).sum();
     let total_m: usize = images.iter().map(|im| im.llm_h * im.llm_w).sum();
     let mut patches = vec![0.0f32; total_p * PATCH_DIM];
@@ -196,24 +223,14 @@ fn pack_batch(images: &[Prepared]) -> Vec<Tensor> {
     for im in images {
         let n_p = im.vit_h * im.vit_w;
         let (b0, b1) = (p_off as u32, (p_off + n_p) as u32);
-        let img_w = im.vit_w * PATCH;
-        let mut p_idx = p_off;
+        let dst = &mut patches[p_off * PATCH_DIM..(p_off + n_p) * PATCH_DIM];
+        parallel_tiles(dst, PATCH_DIM, 64, 256, |p0, slice| {
+            patchify_range(&im.rgb, slice, &lut, im.vit_w, p0);
+        });
         for pr in 0..im.vit_h {
             for pc in 0..im.vit_w {
-                let dst = &mut patches[p_idx * PATCH_DIM..(p_idx + 1) * PATCH_DIM];
-                for c in 0..3 {
-                    for py in 0..PATCH {
-                        let gy = pr * PATCH + py;
-                        for px in 0..PATCH {
-                            let gx = pc * PATCH + px;
-                            let u = im.rgb[(gy * img_w + gx) * 3 + c] as usize;
-                            dst[(c * PATCH + py) * PATCH + px] = lut[u];
-                        }
-                    }
-                }
                 rot_coords.extend_from_slice(&[pr as u32, pc as u32, 0]);
                 bounds.extend_from_slice(&[b0, b1]);
-                p_idx += 1;
             }
         }
         for bh in 0..im.llm_h {

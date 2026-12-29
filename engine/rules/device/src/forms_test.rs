@@ -1,4 +1,4 @@
-use crate::{Backend, Options, flatten};
+use crate::{Backend, Options, flatten, sm_arch};
 use tessera_codegen::block::{LoadCode, LoadScale};
 use tessera_codegen::prelude::*;
 use tessera_codegen::trellis::{LoadBook, book};
@@ -9,7 +9,8 @@ use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_host::exec::{self, ArgVal, Grid};
 use tessera_mem::block::{Code, Crumb, F32Scale, I8, I8Sym, Nibble, Scale};
-use tessera_mem::trellis::{Codebook, form_for_half, packed};
+use tessera_mem::trellis::{Codebook, HEAD, drawn, form_for_half, form_for_quarter, packed};
+use tessera_testkit::{Noise, cosine_f32};
 
 /// Lanes the tests run with.
 const LANES: usize = 32;
@@ -427,4 +428,239 @@ fn block_reads_match() {
         };
     }
     tessera_mem::block_reads!(each_read);
+}
+
+const Q7X_MX4_PROBE: &str = r#"#include <tessera/1/core>
+#include <tessera/1/trellis>
+
+using namespace tessera;
+
+#if TESSERA_TRELLIS_NATIVE_MX8
+template <u32 K4, bool DIRECT, u32 NT, bool PARTIAL>
+TESSERA_FN void run_q7x_mx4(const u8* w_blk, const float* x, u32 active_ti, float* out) {
+    __shared__ u32 btab[NT * trellis::MX8_TILE];
+    __shared__ u32 wtiles[128u * K4];
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 g = lane >> 2u, t = lane & 3u;
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 row = (ti << 3u) + warp;
+        float v[4] = {};
+        if (!PARTIAL || ti < active_ti) {
+            const float* xp = x + row * 128u + (lane << 2u);
+            v[0] = xp[0]; v[1] = xp[1]; v[2] = xp[2]; v[3] = xp[3];
+        }
+        trellis::store_bfrag_mx4(btab + ti * trellis::MX8_TILE, warp, lane, v);
+    }
+    if constexpr (!DIRECT) {
+        u32 reg[4];
+        trellis::blk_load_q7x<K4>(w_blk, tid, true, reg);
+        trellis::blk_store_q7x<K4>(reg, tid, wtiles);
+    }
+    prim::block_sync();
+    float acc[NT][4];
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+    trellis::word_map wm = trellis::map_word_q7x<K4>(lane);
+    if constexpr (DIRECT) {
+        const u8* wg = trellis::q7x_warp_ptr<K4>(w_blk, warp, lane);
+        u32 raw[trellis::q7x_reg_count<K4>];
+        trellis::q7x_load_blk<K4>(wg, lane, trellis::q7x_wpol(false), raw);
+        trellis::blk_mma_mx4_q7x_direct<K4, NT, PARTIAL>(
+            wg, false, 0ull, btab, lane, wm, raw, acc, active_ti);
+    } else {
+        trellis::blk_mma_mx4_q7x<K4, NT, PARTIAL>(wtiles, btab, warp, lane, wm, acc, active_ti);
+    }
+    u32 c0 = warp * 16u + g, c1 = c0 + 8u;
+    for (u32 ti = 0u; ti < NT; ti++) {
+        if (PARTIAL && ti >= active_ti) continue;
+        u32 r0 = ti * 8u + t * 2u, r1 = r0 + 1u;
+        out[r0 * 128u + c0] = acc[ti][0]; out[r1 * 128u + c0] = acc[ti][1];
+        out[r0 * 128u + c1] = acc[ti][2]; out[r1 * 128u + c1] = acc[ti][3];
+    }
+}
+
+// Exercises direct and staged q7x MXFP4 MMA paths.
+extern "C" __global__ void q7x_mx4_probe(
+    const u8* w3, const u8* w4, const u8* w5, const float* x, float* out) {
+    float* dst = out + u64(blockIdx.x) * (64u * 128u);
+    switch (blockIdx.x) {
+        case 0u: run_q7x_mx4<3u, true, 8u, false>(w3, x, 8u, dst); break;
+        case 1u: run_q7x_mx4<3u, false, 8u, false>(w3, x, 8u, dst); break;
+        case 2u: run_q7x_mx4<4u, true, 8u, false>(w4, x, 8u, dst); break;
+        case 3u: run_q7x_mx4<4u, false, 8u, false>(w4, x, 8u, dst); break;
+        case 4u: run_q7x_mx4<5u, true, 8u, false>(w5, x, 8u, dst); break;
+        case 5u: run_q7x_mx4<5u, false, 8u, false>(w5, x, 8u, dst); break;
+        case 6u: run_q7x_mx4<4u, true, 8u, true>(w4, x, 5u, dst); break;
+        case 7u: run_q7x_mx4<4u, false, 8u, true>(w4, x, 5u, dst); break;
+        default: break;
+    }
+}
+#endif
+"#;
+
+#[derive(Debug)]
+struct Q7xMx4 {
+    text: String,
+    w: [Vec<u8>; 3],
+    x: Vec<u8>,
+}
+
+impl OnGpu for Q7xMx4 {
+    type Out = Option<Vec<f32>>;
+
+    fn on<D: Device + Launch<Kernel = <D as Device>::Kernel>>(self) -> Self::Out {
+        let ctx = cached_context::<D>().expect("a device");
+        if sm_arch(&ctx.platform().arch).is_none_or(|v| v < 120) {
+            return None;
+        }
+        let kernel = ctx.compile(&self.text, "q7x_mx4_probe").expect("compiles");
+        let upload = |b: &[u8]| {
+            let d = DeviceBuffer::alloc(ctx, b.len()).expect("allocates");
+            d.write_bytes(b).expect("writes");
+            d
+        };
+        let (d3, d4, d5, dx) = (
+            upload(&self.w[0]),
+            upload(&self.w[1]),
+            upload(&self.w[2]),
+            upload(&self.x),
+        );
+        let bytes_out = 4 * 8 * 64 * 128;
+        let d_out = DeviceBuffer::alloc(ctx, bytes_out).expect("allocates");
+        ctx.zero(d_out.device_ptr(), bytes_out).expect("zeros");
+        let mut args = KernelArgs::new();
+        for ptr in [
+            d3.device_ptr(),
+            d4.device_ptr(),
+            d5.device_ptr(),
+            dx.device_ptr(),
+            d_out.device_ptr(),
+        ] {
+            args.device_ptr(ptr);
+        }
+        ctx.launch(&kernel, (8, 1, 1), (256, 1, 1), 0, &mut args)
+            .expect("launches");
+        ctx.finish().expect("finishes");
+        let mut out = vec![0u8; bytes_out];
+        d_out.read_bytes(&mut out).expect("reads");
+        let (words, _) = out.as_chunks::<4>();
+        Some(words.iter().map(|w| f32::from_le_bytes(*w)).collect())
+    }
+}
+
+/// Exact E2M1 activations with non-uniform 32-K slice scales.
+fn q7x_mx4_x() -> Vec<f32> {
+    const VALS: [f32; 12] = [
+        -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0,
+    ];
+    let mut x = vec![0.0f32; 64 * 128];
+    for r in 0..64 {
+        let exps = [
+            -2i32 + (r % 3) as i32,
+            -1 + ((r + 1) % 3) as i32,
+            3 + ((r + 2) % 3) as i32,
+            5 + (r % 3) as i32,
+        ];
+        for (ks, &exp) in exps.iter().enumerate() {
+            let (scale, peak) = (2.0f32.powi(exp), (r + ks * 7) & 31);
+            for j in 0..32 {
+                let v = if j == peak {
+                    if (r + ks) & 1 == 0 { 4.0 } else { -4.0 }
+                } else {
+                    VALS[(r * 13 + ks * 5 + j * 3) % 12]
+                };
+                x[r * 128 + ks * 32 + j] = v * scale;
+            }
+        }
+    }
+    x
+}
+
+/// Host reference for `q7x` MXFP4 matmul rows.
+fn q7x_mx4_ref(w: &[f32], x: &[f32], active: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; 64 * 128];
+    for r in 0..active {
+        for c in 0..128 {
+            out[r * 128 + c] = x[r * 128..(r + 1) * 128]
+                .iter()
+                .zip(&w[c * 128..(c + 1) * 128])
+                .map(|(&a, &b)| a * b)
+                .sum();
+        }
+    }
+    out
+}
+
+/// Non-uniform 32-K scales verify `scale_vec::2X` `byte_id` selection.
+#[test]
+fn trellis_q7x_mxf4() {
+    let text = flatten(
+        "q7x_mx4_probe.cu",
+        Q7X_MX4_PROBE,
+        &|_| None,
+        &Options::plain(Backend::Cuda),
+    )
+    .expect("flattens cuda")
+    .text;
+    tessera_gpukit::testing::require_gpu();
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let mut rng = Noise(0x97F4_2026);
+    let make_w = |k4: u32, rng: &mut Noise| {
+        let buf = drawn(k4, [1, 128, 128], 1, &mut || rng.word());
+        let w = form_for_quarter(k4, Codebook::Q7x)
+            .expect("q7x")
+            .unpack_all(&buf);
+        (buf[HEAD..].to_vec(), w)
+    };
+    let ((w3_raw, w3), (w4_raw, w4), (w5_raw, w5)) = (
+        make_w(3, &mut rng),
+        make_w(4, &mut rng),
+        make_w(5, &mut rng),
+    );
+    let x = q7x_mx4_x();
+    let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let Some(got_all) = dispatch(
+        Some(Backend::Cuda),
+        Q7xMx4 {
+            text,
+            w: [w3_raw, w4_raw, w5_raw],
+            x: x_bytes,
+        },
+    )
+    .expect("cuda dispatch") else {
+        return;
+    };
+    let cases = [
+        ("k0p75_direct", &w3, 64),
+        ("k0p75_staged", &w3, 64),
+        ("k1_direct", &w4, 64),
+        ("k1_staged", &w4, 64),
+        ("k1p25_direct", &w5, 64),
+        ("k1p25_staged", &w5, 64),
+        ("k1_direct_partial", &w4, 40),
+        ("k1_staged_partial", &w4, 40),
+    ];
+    let mut fails = Vec::new();
+    for (idx, (label, w, active)) in cases.into_iter().enumerate() {
+        let (got, want) = (
+            &got_all[idx * 8192..(idx + 1) * 8192],
+            q7x_mx4_ref(w, &x, active),
+        );
+        let max_err = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cos = cosine_f32(&got[..active * 128], &want[..active * 128]);
+        if max_err != 0.0 || cos <= 0.999_999 {
+            fails.push(format!("{label}: max_abs_err={max_err:.6} cos={cos:.6}"));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "q7x MXFP4 byte_id parity failures:\n{}",
+        fails.join("\n")
+    );
 }

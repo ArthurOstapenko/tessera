@@ -47,6 +47,26 @@ pub fn parallel_chunks<T: Send>(
     });
 }
 
+/// Runs tiled parallel work over fixed-stride items.
+pub fn parallel_tiles<T: Send>(
+    slice: &mut [T],
+    stride: usize,
+    tile: usize,
+    min_chunk: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let stride = stride.max(1);
+    let tile = tile.max(1);
+    let threads = workers(slice.len() / stride, min_chunk);
+    if threads <= 1 {
+        f(0, slice);
+        return;
+    }
+    parallel_chunks(slice, tile * stride, threads, |idx, chunk| {
+        f(idx * tile, chunk);
+    });
+}
+
 /// Decodes image bytes, turned upright by their EXIF orientation.
 pub fn load_upright(bytes: &[u8]) -> Result<image::DynamicImage, Error> {
     use image::ImageDecoder as _;

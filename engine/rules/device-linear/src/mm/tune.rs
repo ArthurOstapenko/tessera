@@ -24,8 +24,10 @@ tessera_lower::knob_table! {
     bf16_split_groups = 24, chip "sm_121";
     bf16_split_groups = 36, rows 17..=32, chip "sm_121";
     split_max_rows = 16, knob 1..=64;
+    split_max_rows = 32, chip "sm_120";
     split_max_rows = 48, chip "sm_121";
     odd_max_n = u32::MAX as usize, knob 0..=(u32::MAX as u64);
+    odd_max_n = 2064, rows 17..=32, chip "sm_120";
     odd_max_n = 2064, rows 17..=32, chip "sm_121";
     odd_max_n = 256, rows 33..=64, chip "sm_121";
     target_groups = 320, knob 1..=2048;
@@ -84,6 +86,7 @@ tessera_lower::knob_table! {
     wide_rows = 8, knob 1..=8;
     tall_rows = 16, knob 1..=64;
     r8_tc = 0, knob 0..=1;
+    r8_tc = 1, chip "sm_120";
     r8_tc = 1, chip "sm_121";
     min_blocks, knob 1..=8, unset;
     wide_min_blocks, knob 1..=6, unset;

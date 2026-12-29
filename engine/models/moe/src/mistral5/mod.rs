@@ -8,6 +8,7 @@ mod parts;
 pub use mtp::{mtp_config, mtp_stepper, mtp_stepper_host_embed, mtp_tap_layer};
 pub use parts::{Block, FfnBlock, Mixer, Moe, RotatedMoe, Routed, WideReadout};
 use parts::{GdpStep, MqaStep, declare_block, gdp_cache, wide_init};
+use tessera_models_core::shared::entries::{compact_kv_entry, tree_verify_entry};
 use tessera_models_core::shared::{Stack, Steps, TapSink, part, port, rows};
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -572,7 +573,7 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         return g;
     }
     let ([ttok, tkv, tslot, trope, tmeta, tpar], tple, tallowed) =
-        crate::tree_verify_entry(&m, host_embed, masked);
+        tree_verify_entry(&m, host_embed, masked);
     let tpass = Pass {
         m: &m,
         c,
@@ -589,7 +590,7 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             kept.extend(index.as_ref());
         }
     }
-    crate::compact_kv_entry(&m, kept)
+    compact_kv_entry(&m, kept)
 }
 
 tessera_models_core::traced!("mistral5", Config::mistral5_small, Config::nano, [Moe]);

@@ -2,9 +2,10 @@
 
 use crate::grouped_mx4::{GroupedMx4, Mx4Tune, gemm_n_tile, gemm_threads};
 use crate::grouped_mx4_prep::{
-    BK, BN_GU96, BN_WIDE, DMR_MAX_M, PickSite, THREADS, TILE, use_dmix_bn256_raw,
+    BK, BM_LARGE, BM_SMALL, BN_GU96, BN_WIDE, DMR_MAX_M, PickSite, THREADS, TILE,
+    use_dmix_bn256_raw,
 };
-use tessera_lower::{Arg, L2Policy, Launch, Shape, Slot, Step};
+use tessera_lower::{Arg, L2Policy, Launch, Load, Shape, Slot, Step};
 
 const DMIX_GN_AUTO: u32 = 5;
 pub(crate) const THREADS_TMA: usize = 416;
@@ -415,6 +416,63 @@ fn slab_launches(
     out_launches
 }
 
+/// Cost-model load estimate for `GroupedMx4`.
+pub(crate) fn mx4_load(k: &GroupedMx4) -> Option<Load> {
+    let n_tile = gemm_n_tile(k);
+    let active = k.count.min(k.rows);
+    let rpe = k.rows.div_ceil(active.max(1));
+    let (eff_m, est_tiles, w_passes) = match k.dmix_res {
+        1 => (32, active, 1),
+        2 | 3 => (
+            if k.dmr_bm64 { BM_SMALL } else { TILE },
+            k.rows.div_ceil(DMR_MAX_M).max(active),
+            rpe.div_ceil(DMR_MAX_M),
+        ),
+        _ => {
+            let em = if k.w4a4 == 0 && (k.dmix_bn256 || k.dmix_res == 4) {
+                BM_SMALL
+            } else {
+                k.tile_m
+            };
+            (em, k.rows.div_ceil(em).max(active), rpe.div_ceil(em))
+        }
+    };
+    let groups = k.n.div_ceil(n_tile) * est_tiles;
+    let w_factor = if k.fused { 2 } else { 1 };
+    let w_row = (k.k / 32) * 17;
+    let in_rows = k.rows / k.repeat;
+    let x_row = if k.w4a4 != 0 { k.k / 2 } else { k.k } + k.k / BK;
+    let reads = vec![
+        (w_factor * w_passes * active * k.n * w_row) as f64,
+        (in_rows * x_row) as f64,
+    ];
+    let x_loads = if k.gu_q && k.tile_m == BM_LARGE {
+        0.75
+    } else {
+        (eff_m / BM_SMALL) as f64 * 0.5
+    };
+    let out_rows = k.rows.checked_div(k.dmix_topk).unwrap_or(k.rows);
+    let written = if k.gu_q {
+        (k.rows * (if k.w4a4 == 1 { k.n / 2 } else { k.n } + k.n / BK)) as f64
+    } else {
+        k.out_form.bytes(out_rows * k.n) as f64
+    };
+    let th = gemm_threads(k);
+    let mut load = Load {
+        threads: groups * th,
+        group: th,
+        trips: (k.k / BK) as f64,
+        reads,
+        written,
+        flight: 1024.0,
+        ..Load::default()
+    };
+    load.trip.loads = x_loads + 0.5;
+    load.trip.width = 16.0;
+    load.trip.fresh = 1.0;
+    Some(load)
+}
+
 /// Builds all kernel launches for `GroupedMx4` and `GroupedMx4Ip`.
 pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<Launch> {
     let n_tile = gemm_n_tile(k);
@@ -423,7 +481,7 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
         k.count
     } else if need_cap {
         k.count + k.rows.div_ceil(DMR_MAX_M)
-    } else if (k.dmix_bn256 || k.dmix_res == 4) && k.tile_m == TILE {
+    } else if k.w4a4 == 0 && (k.dmix_bn256 || k.dmix_res == 4) && k.tile_m == TILE {
         k.max_tiles * 2
     } else {
         k.max_tiles
@@ -432,10 +490,14 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
     let pre_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     let off_start = k.sort_blocks * k.count;
     let in_rows = k.rows / k.repeat;
-    let xs_off = match k.x_mode {
-        2 => k.k / 4,
-        1 => in_rows.div_ceil(TILE) * TILE * (k.k / 4),
-        _ => in_rows * (k.k / 4),
+    let xs_off = if k.w4a4 != 0 {
+        in_rows * (k.k / 8)
+    } else {
+        match k.x_mode {
+            2 => k.k / 4,
+            1 => in_rows.div_ceil(TILE) * TILE * (k.k / 4),
+            _ => in_rows * (k.k / 4),
+        }
     };
     let meta_off = if need_cap {
         off_start + k.count + 3 + 2 * k.max_tiles
@@ -470,7 +532,10 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
             step.out(),
         ]);
         if k.gu_q {
-            args.push(Arg::at(step.write, k.rows * (k.n / 4)));
+            args.push(Arg::at(
+                step.write,
+                k.rows * (k.n / if k.w4a4 == 1 { 8 } else { 4 }),
+            ));
         }
         args.extend([Arg::count(k.n), Arg::count(k_arg), Arg::count(k.stride)]);
         if !k.fused {

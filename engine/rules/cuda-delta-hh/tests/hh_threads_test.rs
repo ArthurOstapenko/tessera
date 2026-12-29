@@ -90,7 +90,8 @@ fn cuda_hh_thread_knobs() {
             "CDH_THREADS",
         );
     }
-    let wide = tuned(&d, &["cuda_delta_hh_dec:dec_narrow=0"]);
+    let d_no_co = tuned(&d, &["cuda_delta_hh_co:enabled=0"]);
+    let wide = tuned(&d_no_co, &["cuda_delta_hh_dec:dec_narrow=0"]);
     let small = tuned(&wide, &[SMALL]);
     for (r, mode, blocks) in [(1, "one128", 96), (8, "dec128", 96), (128, "128", 192)] {
         let p = plan(r, &small);
@@ -106,7 +107,7 @@ fn cuda_hh_thread_knobs() {
             plan(r, &wide).steps[0].kernel.load_key()
         );
     }
-    let src = step_text(&plan(4, &d).steps[0]);
+    let src = step_text(&plan(4, &d_no_co).steps[0]);
     for def in [
         "CDH_DEC_GROUPS 2",
         "CDH_C128_GROUPS 3",
@@ -158,24 +159,27 @@ fn cuda_hh_co_lowering() {
     }
     let g = hh_graph(16, [20, 20, 128, 64], 3);
     let plan = |r, d: &Device| lower(&g, 0, &[(Rows, r)], d).unwrap();
-    // Default sm_121: active-slot grid, 4 warps, fast_exp/evict/lds4/hh3.
-    for (r, want_grid) in [(1u64, 40usize), (4, 160), (8, 320), (64, 640)] {
-        let p = plan(r, &sm121);
-        let s = &p.steps[0];
-        assert_eq!(step_entry(s), "cuda_delta_hh_co128");
-        assert_eq!(
-            s.kernel.launches(s)[0].shape,
-            Shape::grid((want_grid, 1), 128)
-        );
-        assert_eq!(s.kernel.needs().group_bytes, 3584);
-        let txt = step_text(s);
-        for def in [
-            "CDH_CO_FAST_EXP 1",
-            "CDH_CO_EVICT 2",
-            "CDH_CO_LDS4 1",
-            "CDH_CO_HH 3",
-        ] {
-            assert!(txt.contains(&format!("#define {def}\n")), "{def}");
+    // Default sm_120 and sm_121: active-slot grid, 4 warps, fast_exp/evict/lds4/hh3.
+    let sm120 = sm121.clone().on(cuda_plat("sm_120", 48));
+    for dev in [&sm120, &sm121] {
+        for (r, want_grid) in [(1u64, 40usize), (4, 160), (8, 320), (64, 640)] {
+            let p = plan(r, dev);
+            let s = &p.steps[0];
+            assert_eq!(step_entry(s), "cuda_delta_hh_co128");
+            assert_eq!(
+                s.kernel.launches(s)[0].shape,
+                Shape::grid((want_grid, 1), 128)
+            );
+            assert_eq!(s.kernel.needs().group_bytes, 3584);
+            let txt = step_text(s);
+            for def in [
+                "CDH_CO_FAST_EXP 1",
+                "CDH_CO_EVICT 2",
+                "CDH_CO_LDS4 1",
+                "CDH_CO_HH 3",
+            ] {
+                assert!(txt.contains(&format!("#define {def}\n")), "{def}");
+            }
         }
     }
     // Prefill >= 256 still uses WY pipeline.

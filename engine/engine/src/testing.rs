@@ -2,13 +2,17 @@
 
 use crate::comm::{Sockets, Transport};
 use crate::{
-    Batch, Engine, Event, Fair, Place, PleConfig, Recipe, Request, Row, VisualPrompt, VisualSpan,
+    Batch, Engine, Event, Fair, Place, PleConfig, Recipe, Request, Row, Steps, VisualPrompt,
+    VisualSpan,
 };
 use std::time::Duration;
 use tessera_graph::{Graph, Parts};
-use tessera_interp::Tensor;
-use tessera_lower::{Cluster, Pick, Settings, Weight};
+use tessera_interp::{Store, Tensor, run_kept};
+use tessera_lower::{Cluster, Knobs, Pick, Settings, Weight};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 use tessera_testkit::{Noise, tcp_pair, tcp_timeouts, weights};
+use tessera_trace::Norm;
 
 pub fn row(slot: u32, token: u32, position: u32) -> Row {
     Row {
@@ -201,6 +205,112 @@ pub fn toy_decoder(seqs: u64, ctx: u64, seed: u64) -> (Graph, Vec<Tensor>) {
     >(&tessera_models::decoder::Config::toy(seqs, ctx));
     let w = weights(&graph, &mut Noise(seed));
     (graph, w)
+}
+
+/// A toy decoder engine. `scored` gives logits for every row.
+pub fn open_toy(slots: u64, ctx: usize, scored: bool, recipe: &Recipe) -> Engine {
+    let mut cfg = Config::toy(slots, ctx as u64);
+    if scored {
+        cfg.stack.steps = Steps::Scored;
+    }
+    let g = stepper::<Norm, Swiglu>(&cfg);
+    let w = weights(&g, &mut Noise(19));
+    open_engine(&g, &w, ctx, recipe, &Settings::default())
+}
+
+/// Knobs parsed from `flags`.
+pub fn knobbed(flags: &[&str]) -> Knobs {
+    let mut k = Knobs::default();
+    flags.iter().for_each(|f| k.parse(f).unwrap());
+    k
+}
+
+/// A default recipe with `flags` as its shape knobs.
+pub(crate) fn knob_recipe(flags: &[&str]) -> Recipe {
+    Recipe {
+        shape: knobbed(flags),
+        ..Recipe::default()
+    }
+}
+
+/// A scored toy engine of 64 rows with `flags`.
+pub fn toy_knobs(slots: u64, flags: &[&str]) -> Engine {
+    open_toy(slots, 64, true, &knob_recipe(flags))
+}
+
+/// The graph stays plain. The engine's takes `steps`.
+pub fn open_sized(
+    seed: u64,
+    [slots, ctx]: [u64; 2],
+    steps: Steps,
+    recipe: Recipe,
+    settings: &Settings,
+) -> (Graph, Vec<Tensor>, Engine) {
+    let mut c = Config::toy(slots, ctx);
+    let g = stepper::<Norm, Swiglu>(&c);
+    let weights = weights(&g, &mut Noise(seed));
+    c.stack.steps = steps;
+    let e = open_engine(
+        &stepper::<Norm, Swiglu>(&c),
+        &weights,
+        ctx as usize,
+        &recipe,
+        settings,
+    );
+    (g, weights, e)
+}
+
+/// A toy engine with `slots` lanes, its graph and weights.
+pub fn open_seeded(seed: u64, slots: u64, settings: &Settings) -> (Graph, Vec<Tensor>, Engine) {
+    open_sized(seed, [slots, 16], Steps::Plain, Recipe::default(), settings)
+}
+
+/// The interpreter's likeliest id per row of one launch.
+pub fn interp_step(g: &Graph, weights: &[Tensor], store: &mut Store, rows: &[Row]) -> Vec<u32> {
+    let got = run_kept(g, weights, store, 0, &step_feeds(rows)).unwrap();
+    got[0]
+        .indices()
+        .unwrap()
+        .iter()
+        .map(|&i| i as u32)
+        .collect()
+}
+
+/// Greedy decoding through the interpreter in slot 0.
+pub fn interp_greedy(g: &Graph, weights: &[Tensor], prompt: &[u32], n: usize) -> Vec<u32> {
+    let (mut store, mut out, mut next) = (Store::default(), Vec::new(), prompt.to_vec());
+    for _ in 0..n {
+        let past = out.len() + prompt.len() - next.len();
+        let rows: Vec<Row> = next
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| row(0, t, (past + i) as u32))
+            .collect();
+        next = vec![*interp_step(g, weights, &mut store, &rows).last().unwrap()];
+        out.push(next[0]);
+    }
+    out
+}
+
+/// Sets the pool to `min..=max` pages and resizes to `min`.
+pub fn set_pool_pages(engine: &mut Engine, min: usize, max: usize) -> usize {
+    (engine.min_pool_pages, engine.max_pool_pages) = (min, max);
+    engine.resize_kv_pool(min).unwrap()
+}
+
+/// Marks `engine`'s slots as holding state a prefix cannot restore.
+pub fn set_stateful(engine: &mut Engine, on: bool) {
+    engine.stateful = on;
+}
+
+/// Sets the most rows one launch feeds a KV ring.
+pub fn set_ring_chunk(engine: &mut Engine, rows: usize) {
+    engine.ring_chunk = rows;
+}
+
+/// Replaces the device knobs only, as a recipe shape would.
+pub fn set_device_knobs(engine: &mut Engine, knobs: Knobs) {
+    engine.device.knobs = knobs;
 }
 
 /// Runs one request with prefix reuse.

@@ -54,6 +54,9 @@ fn build_graph() -> Graph {
     let grp = m.kept(TensorType::new([Seqs, Context, gw], DType::F32));
     let k = [&raw, &grp];
     let cfg = GroupIndex {
+        layer_norm: false,
+        rope_leading: false,
+        include_complete_cur: false,
         ratio: 4,
         rope: 16,
         theta: 10_000.0,

@@ -7,12 +7,12 @@ use tessera_lower::form::{ActDtype, Weight, named};
 use tessera_lower::{Backend, Compute, Device, Pins, lower};
 use tessera_mem::trellis::INPUT_SIDE;
 use tessera_metal_linear as _;
-use tessera_metal_trellis_a8::entry;
+use tessera_metal_trellis_a8::dense_entry;
 use tessera_rule_cases::testing::{gpu_runs, int8::int8_turned, trellis::*, tuned};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::turned;
 
-/// Per-row k3, per-block k2p5 and per-row k4, each bit-exact.
+/// Dense pmul1x-f16 and mul1-f16 A8 prefill, bit-exact.
 #[test]
 fn a8_turned_parity() {
     let Some(target) = gpu_runs(Backend::Metal) else {
@@ -20,11 +20,26 @@ fn a8_turned_parity() {
     };
     let live = probe_platform(&target).unwrap();
     let (g, mut rng) = (turned(&[Dim::bounded(Rows, 256)]), Noise(0xA8A8));
-    for (fname, span, m) in [("k3", 512, 70), ("k2p5", 128, 130), ("k4", 512, 200)] {
-        let fname = format!("trellis_{fname}_pmul1x_f16");
+    for (tag, k2, book, span, m, bm) in [
+        ("k3_pmul1x", 6u32, 3u32, 512usize, 70usize, 64usize),
+        ("k2p5_pmul1x", 5, 3, 128, 130, 32),
+        ("k4_pmul1x", 8, 3, 512, 200, 128),
+        ("k4p5_pmul1x", 9, 3, 512, 130, 128),
+        ("k4p5_pmul1x", 9, 3, 128, 130, 32),
+        ("k5_mul1", 10, 5, 512, 70, 64),
+        ("k5_mul1", 10, 5, 512, 195, 128),
+        ("k5_mul1", 10, 5, 128, 130, 32),
+        ("k6_mul1", 12, 5, 512, 16, 16),
+        ("k6_mul1", 12, 5, 512, 130, 128),
+        ("k6_mul1", 12, 5, 512, 200, 128),
+        ("k6_mul1", 12, 5, 128, 130, 32),
+        ("k4_mul1", 8, 5, 512, 70, 64),
+    ] {
+        let fname = format!("trellis_{tag}_f16");
         let load = named(&fname).unwrap();
         let sc = usize::from(span < 512);
-        let a8 = |p: &_| entries(p, |_| true).contains(&entry(1 + sc as u32));
+        let want_e = dense_entry(bm, book, k2, 1 + sc as u32);
+        let a8 = |p: &_| entries(p, |_| true).contains(&want_e);
         let knobs = [format!("trellis_metal:a8_scale={sc}")];
         let (mut plat, mut no_tx) = (live.clone(), live.clone());
         (plat.limits.tensor_ops, no_tx.limits.tensor_ops) = (true, false);
@@ -38,17 +53,17 @@ fn a8_turned_parity() {
         assert!(!a8(&low(&g, m as u64, &off)), "{fname}");
         assert_eq!(a8(&low(&g, m as u64, &gated)), live.limits.tensor_ops);
         let plan = low(&g, m as u64, &on);
-        assert!(a8(&plan), "{fname}");
+        assert!(a8(&plan), "{fname} want={want_e}");
         let bytes = pack_form([1, 512, 128], &fname, None, INPUT_SIDE, &mut rng);
         let ts = [vec![512], vec![128], vec![m, 512]].map(|s| fill_f32(s, 1.0, &mut rng));
         let got = run_turned(plan, &target, Weight::Packed(load, bytes.clone()), &ts);
         let [suh, svh, x] = ts.map(|t| t.floats().unwrap().to_vec());
         let want = int8_turned(&x, [&suh, &load.unpack_all(&bytes), &svh], span);
-        assert!(got == want, "{fname}");
+        assert!(got == want, "{fname} m={m} sc={sc}");
     }
 }
 
-/// Picked MoE k2p5, k3, and k4 A8 prefill, each bit-exact.
+/// Picked MoE pmul1x-f16 and mul1-f16 A8 prefill, bit-exact.
 #[test]
 fn a8_picked_parity() {
     let Some(settings) = gpu_runs(Backend::Metal) else {
@@ -59,16 +74,50 @@ fn a8_picked_parity() {
     }
     let mut rng = Noise(0xA891);
     for (tag, k, n, c, rows, sc, want_tx) in [
-        ("k2p5", 512, 128, 4, 200, 0, "tm_picktx_a8tok_k2p5"),
-        ("k2p5", 512, 128, 4, 200, 1, "tm_picktx32_a8blk_k2p5"),
-        ("k3", 2048, 128, 4, 140, 0, "tm_picktx_a8tok_k3"),
-        ("k4", 4096, 128, 2, 100, 0, "tm_picktx_a8tok_k4"),
-        ("k2p5", 512, 128, 2, 260, 0, "tm_picktx128_a8tok_k2p5"),
-        ("k2p5", 512, 128, 1, 230, 0, "tm_picktx128_a8tok_k2p5"),
-        ("k3", 2048, 128, 2, 260, 0, "tm_picktx128_a8tok_k3"),
-        ("k4", 512, 128, 1, 230, 0, "tm_picktx128_a8tok_k4"),
+        ("k2p5_pmul1x", 512, 128, 4, 200, 0, "tm_picktx_a8tok_k2p5"),
+        ("k2p5_pmul1x", 512, 128, 4, 200, 1, "tm_picktx32_a8blk_k2p5"),
+        ("k3_pmul1x", 2048, 128, 4, 140, 0, "tm_picktx_a8tok_k3"),
+        ("k4_pmul1x", 4096, 128, 2, 100, 0, "tm_picktx_a8tok_k4"),
+        (
+            "k2p5_pmul1x",
+            512,
+            128,
+            2,
+            260,
+            0,
+            "tm_picktx128_a8tok_k2p5",
+        ),
+        (
+            "k2p5_pmul1x",
+            512,
+            128,
+            1,
+            230,
+            0,
+            "tm_picktx128_a8tok_k2p5",
+        ),
+        ("k3_pmul1x", 2048, 128, 2, 260, 0, "tm_picktx128_a8tok_k3"),
+        ("k4_pmul1x", 512, 128, 1, 230, 0, "tm_picktx128_a8tok_k4"),
+        ("k4p5_pmul1x", 512, 128, 4, 200, 0, "tm_picktx_a8tok_k4p5"),
+        (
+            "k4p5_pmul1x",
+            512,
+            128,
+            2,
+            260,
+            0,
+            "tm_picktx128_a8tok_k4p5",
+        ),
+        ("k4p5_pmul1x", 512, 128, 4, 200, 1, "tm_picktx32_a8blk_k4p5"),
+        ("k5_mul1", 512, 128, 4, 200, 0, "tm_picktx_a8tok_m1f_k5"),
+        ("k5_mul1", 512, 128, 2, 260, 0, "tm_picktx128_a8tok_m1f_k5"),
+        ("k5_mul1", 512, 128, 4, 200, 1, "tm_picktx32_a8blk_m1f_k5"),
+        ("k6_mul1", 512, 128, 4, 200, 0, "tm_picktx_a8tok_m1f_k6"),
+        ("k6_mul1", 2048, 128, 2, 260, 0, "tm_picktx128_a8tok_m1f_k6"),
+        ("k6_mul1", 512, 128, 4, 200, 1, "tm_picktx32_a8blk_m1f_k6"),
+        ("k3_mul1", 512, 128, 4, 200, 0, "tm_picktx_a8_m1f_tok"),
     ] {
-        let fname = format!("trellis_{tag}_pmul1x_f16");
+        let fname = format!("trellis_{tag}_f16");
         let mut case = PickedCase::plain([c, 1, k, n], &fname);
         case.side = INPUT_SIDE;
         let (g, fix) = (case.graph(), case.fixture(&mut rng));

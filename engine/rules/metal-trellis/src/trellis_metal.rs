@@ -56,8 +56,7 @@ tessera_lower::knob_table! {
     tx_bm64_per_expert = 32, knob 1..=1024;
     tx_bm128_per_expert = 96, knob 0..=1024;
     dec_splits, knob 1..=16, unset;
-    dec_split_goal = 128, knob 1..=1024;
-    dec_split_goal = 320, chip "applegpu_g17d";
+    dec_split_goal, knob 1..=1024, dynamic;
     dec_split_min_k = 1024, knob 256..=8192;
     dec_split_cap = 8, knob 1..=16;
     grp_splits = 1, knob 1..=8;
@@ -449,7 +448,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(drafts);
     }
     if site.turned {
-        let splits = split_k_picked(tune, site.rows, site.n, site.k);
+        let splits = split_k_picked(tune, tree, site.rows, site.n, site.k);
         if splits > 1 {
             return Some(split_way(site, scales, &reads, (bits, book), splits));
         }

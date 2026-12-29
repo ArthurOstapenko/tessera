@@ -1,6 +1,8 @@
 use super::bailing::{parse_config, rules};
 use std::collections::HashSet;
 use tessera_bundle_core::arch::spot;
+use tessera_bundle_core::testing::{St, rule_slices};
+use tessera_checkpoint::Stored;
 use tessera_engine::PathSeg;
 use tessera_engine::bailing::{Config, Moe, RotatedMoe, stepper};
 
@@ -41,4 +43,87 @@ fn rules_cover_graphs() {
     assert!(has("mla.0.o", "model.layers.7.attention.dense"));
     assert!(has("gate.8", "model.layers.71.attention.g_proj"));
     assert!(has("moe.0.router", "model.layers.4.mlp.gate"));
+}
+
+#[test]
+fn ling33_config_schedule() {
+    let sample = include_str!("bailing33.json");
+    let mut c = parse_config(sample, [4, 64]).unwrap();
+    let err = super::bailing::enable_tree_verify(&mut c).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "compressed Ling tree verification is not supported"
+    );
+    let want = Config::ling33_flash(4, 64);
+    assert_eq!((c.dims(), c.layers), (want.dims(), want.layers));
+    assert_eq!(&c.limits[64..72], &[Some(10.0); 8]);
+    assert_eq!(&c.shared_limits[64..72], &[Some(10.0); 8]);
+    assert_eq!(c.base.rope_theta, 20_000_000.0);
+    let mut json: serde_json::Value = serde_json::from_str(sample).unwrap();
+    for bad in [
+        serde_json::json!([1, 0]),
+        serde_json::json!(vec![2; 72]),
+        serde_json::json!(0),
+    ] {
+        json["text_config"]["layer_group_size"] = bad;
+        assert!(parse_config(&json.to_string(), [1, 16]).is_err());
+    }
+    assert!(parse_config(SAMPLE, [1, 16]).unwrap().index.is_none());
+}
+
+pub(super) fn checkpoint(json: &str) -> (tessera_testkit::Scratch, usize) {
+    let c = parse_config(json, [1, 16]).unwrap();
+    let g = stepper::<Moe>(&c);
+    let rs = rules(&c, false);
+    assert!(rs.iter().all(|(_, stem)| !stem.ends_with("kv_b_proj")));
+    let slices = rule_slices(&g, &rs, Stored::BF16, |s| {
+        s.ends_with(".w_kc") || s.ends_with(".w_vc") || s.ends_with(".wk_gate_ape")
+    });
+    let mut st = St::default();
+    for mut s in slices {
+        if s.name.ends_with(".w_kc") || s.name.ends_with(".w_vc") {
+            s.shape = vec![2, s.shape[0] / 2, s.shape[1]];
+        } else if s.name.ends_with(".indexer.k_norm.weight") {
+            s.shape = vec![s.shape[1]];
+            st.zeros(&s.name.replace(".weight", ".bias"), "BF16", &s.shape);
+        }
+        st.zeros(&s.name, "BF16", &s.shape);
+    }
+    for i in 0..333 {
+        st.zeros(&format!("vision.{i}.weight"), "BF16", &[2, 2]);
+    }
+    let dir = tessera_testkit::Scratch::new("ling33-load");
+    st.write(&dir.join("model.safetensors"));
+    std::fs::write(dir.join("config.json"), json).unwrap();
+    (dir, g.weights.len())
+}
+
+pub(super) fn check_native(graph: tessera_engine::Graph, weights: tessera_bundle_core::Weights) {
+    let out = tessera_bundle_core::prepare_bundle(
+        tessera_bundle_core::testing::bundle_of(graph, weights),
+        Vec::new(),
+        Some("mxint8"),
+        None,
+        &tessera_engine::Parts::even(1),
+        tessera_engine::MoeShard::Tp,
+    )
+    .unwrap();
+    let pins = out.pins.unwrap();
+    let mut native = 0;
+    assert!(
+        out.graph
+            .weights
+            .iter()
+            .any(|w| pins.form(&w.path).name() == "mxint8")
+    );
+    for w in &out.graph.weights {
+        let path = PathSeg::dotted(&w.path);
+        if path.starts_with("csa.")
+            && (path.ends_with(".w_kc") || path.ends_with(".w_vc") || path.contains(".indexer."))
+        {
+            assert_eq!(pins.form(&w.path).name(), "bf16");
+            native += 1;
+        }
+    }
+    assert_eq!(native, 8);
 }
