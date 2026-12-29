@@ -397,11 +397,12 @@ impl RealtimeSession {
             self.state.format = fmt;
         }
         let mid_turn = self.turns.in_speech() || self.started.is_some() || self.tentative.is_some();
-        if let Some(vad) = patch.vad {
+        let vad = patch.vad.filter(|v| *v != self.state.vad);
+        if let Some(vad) = vad {
             self.turns.set_vad(vad);
             self.state.vad = vad;
         }
-        if asr_changed || (patch.vad.is_some() && mid_turn) {
+        if asr_changed || (vad.is_some() && mid_turn) {
             if asr_changed {
                 self.turns.reset_state();
             }
@@ -418,11 +419,11 @@ impl RealtimeSession {
                 if let Some(n) = detection.min_words {
                     self.min_words = n;
                 }
-                if patch.vad.is_some() {
+                if vad.is_some() {
                     self.tentative = None;
-                    if detection.explicit_silence {
-                        self.turns.fix_silence();
-                    }
+                }
+                if patch.vad.is_some() && detection.explicit_silence {
+                    self.turns.fix_silence();
                 }
             }
             dialog.send(config)?;
