@@ -4,8 +4,6 @@ use crate::Args;
 use std::error::Error;
 use std::time::{Duration, Instant};
 use tessera_device::layout::{Item, NONE, Ref};
-use tessera_device::proxy::Op;
-use tessera_device::resident::{LanePlan, Plan, PoolPlan, Resident, USER};
 use tessera_device::{Options, flatten};
 use tessera_device_grid::p2p::P2p;
 use tessera_engine_comm::{Link, ShmLink, Transport, VerbsLink};
@@ -14,6 +12,8 @@ use tessera_gpukit::backend::OnGpu;
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::Launch;
 use tessera_graph::DType;
+use tessera_resident::proxy::Op;
+use tessera_resident::{LanePlan, Plan, PoolPlan, Resident, USER};
 use tessera_run::{SliceOp, Sum};
 
 const STUB: &str = include_str!("all_reduce_stub.cu");

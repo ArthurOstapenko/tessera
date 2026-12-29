@@ -5,14 +5,14 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use tessera_device::proxy::Op;
-use tessera_device::resident::{Error, LanePlan, Link, Plan, PoolPlan, Resident, persistent};
 use tessera_device::{Options, flatten};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
+use tessera_resident::proxy::Op;
+use tessera_resident::{Error, LanePlan, Link, Plan, PoolPlan, Resident, persistent};
 
 pub use tessera_run::Sum;
 
@@ -914,7 +914,7 @@ where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
     L: Link + 'static,
 {
-    let options = Options::plain(tessera_device::resident::backend::<D>()?);
+    let options = Options::plain(tessera_resident::backend::<D>()?);
     let scoped = chip_knobs(knobs, &ctx.platform().arch);
     let tune = Tune::of(&scoped);
     let most = tune.threads() as u32;

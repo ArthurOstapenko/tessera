@@ -1,7 +1,7 @@
-use tessera_device::proxy::{
+use tessera_engine_comm::Error as CommError;
+use tessera_resident::proxy::{
     Error, Fetched, Fetcher, Host, Lane, Link, Op, Part, Pool, Proxy, Sent, Word,
 };
-use tessera_engine_comm::Error as CommError;
 
 #[derive(Default)]
 struct StubHost {

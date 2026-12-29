@@ -1,12 +1,12 @@
 //! Copy-Engine DMA collectives with pluggable wire codecs.
 
 use crate::wire::WireCodec;
-use tessera_device::resident::{Error, backend};
 use tessera_device::{Options, flatten};
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
+use tessera_resident::{Error, backend};
 
 const SOURCE: &str = concat!(
     include_str!("i8_codec.kernel"),

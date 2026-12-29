@@ -8,7 +8,7 @@ description = "ROCm fused DFlash bridge and refine kernels"
 
 [features]
 default = []
-rocm = ["tessera-device/rocm"]
+rocm = ["tessera-gpukit/rocm"]
 
 [dependencies]
 tessera-composites = { workspace = true }

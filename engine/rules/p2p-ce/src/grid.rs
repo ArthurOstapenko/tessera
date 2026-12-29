@@ -1,9 +1,9 @@
 //! Launch, timing and staging helpers shared by persistent-grid collectives.
 
-use tessera_device::resident;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
+use tessera_resident::Error;
 
 /// Binds device `chip` with no row scope for resident collectives.
 pub fn chip_knobs(knobs: &Knobs, chip: &str) -> Knobs {
@@ -18,11 +18,7 @@ pub fn write_timed<D: Device>(ctx: &D, ptr: u64, on: bool) {
 }
 
 /// Reads `[waited, moved]` ticks at `ptr`, returning seconds since `last`.
-pub fn read_ticks<D: Device>(
-    ctx: &D,
-    ptr: u64,
-    last: &mut [u64; 2],
-) -> Result<[f64; 2], resident::Error> {
+pub fn read_ticks<D: Device>(ctx: &D, ptr: u64, last: &mut [u64; 2]) -> Result<[f64; 2], Error> {
     ctx.finish()?;
     let mut raw = [0u8; 16];
     ctx.download(ptr, &mut raw)?;
@@ -45,7 +41,7 @@ pub fn stage_forward_overlap<D>(
     kernel: &<D as Device>::Kernel,
     (threads, pdl, chunked): (u32, bool, bool),
     (from, to, bytes): (u64, u64, u64),
-) -> Result<u64, resident::Error>
+) -> Result<u64, Error>
 where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
 {

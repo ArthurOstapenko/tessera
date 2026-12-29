@@ -2,8 +2,10 @@
 
 use super::wired::{CREDITS, FLAGS, Wired};
 use super::{Host, Word};
-use crate::layout::{DOORBELL_ABORT, DOORBELL_SENT, DOORBELL_SLOTS, MAX_DEPTH, MAX_GROUP, SIZES};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use tessera_device::layout::{
+    DOORBELL_ABORT, DOORBELL_SENT, DOORBELL_SLOTS, MAX_DEPTH, MAX_GROUP, SIZES,
+};
 use tessera_engine_comm::{Error, Link as Comm};
 
 /// The doorbell page, and each pool's flags and credits.

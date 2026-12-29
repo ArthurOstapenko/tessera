@@ -1,7 +1,7 @@
 //! The host proxy: reads the doorbell, moves parts, frees slots.
 
-use crate::layout::{self, MAX_GROUP};
 use std::collections::VecDeque;
+use tessera_device::layout::{self, MAX_GROUP};
 use tessera_engine_comm::Error as CommError;
 
 pub mod page;

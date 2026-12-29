@@ -1,20 +1,24 @@
 //! One persistent grid per rank, with its proxy beside it.
 
-use crate::layout::{
-    ARENAS, BF16, BYTES, Barrier, ConventionRef, Counters, DOORBELL_ABORT, DOORBELL_FAULT, F16,
-    F32, Fault, Form, Item, KV, Kept, KvTables, Lane, Launch as Record, MAX_DEPTH, MAX_GROUP,
-    MAX_POOLS, NONE, PAGE, Pool, PoolSet, Ref, SIZES, STATUS, Table, U32, VALUES,
-};
+pub mod proxy;
+#[cfg(test)]
+mod proxy_test;
+
 use crate::proxy::page::Page;
 use crate::proxy::running::Running;
 use crate::proxy::wired::{CREDITS, FLAGS, Place, RECV, REGIONS, SEND, Wired, regions};
-use crate::proxy::{self, Op, Proxy};
-use crate::{Backend, Options, flatten};
+use crate::proxy::{Op, Proxy};
 #[cfg(unix)]
 use std::ffi::c_int;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tessera_device::layout::{
+    ARENAS, BF16, BYTES, Barrier, ConventionRef, Counters, DOORBELL_ABORT, DOORBELL_FAULT, EDITION,
+    F16, F32, Fault, Form, Item, KV, Kept, KvTables, Lane, Launch as Record, MAX_DEPTH, MAX_GROUP,
+    MAX_POOLS, NONE, PAGE, Pool, PoolSet, Ref, SIZES, STATUS, Table, U32, VALUES,
+};
+use tessera_device::{Backend, Options, flatten};
 use tessera_engine_comm::Error as CommError;
 pub use tessera_engine_comm::Link;
 use tessera_gpukit::Error as GpuError;
@@ -135,7 +139,7 @@ pub enum Error {
     #[error("proxy: {0}")]
     Proxy(#[from] proxy::Error),
     #[error(transparent)]
-    Kernel(#[from] crate::Error),
+    Kernel(#[from] tessera_device::Error),
     #[error("plan: {0}")]
     Plan(String),
     #[error("the kernel stopped: {code} in pool {pool} at ordinal {ordinal}")]
@@ -242,7 +246,7 @@ pub fn build_control(
         let kv_at = block.put(&[kv]);
         conventions[KV as usize] = ConventionRef {
             at: Ref::at(CONTROL, kv_at),
-            version: crate::EDITION,
+            version: EDITION,
             bytes: size_of::<KvTables>() as u32,
         };
         at
@@ -263,7 +267,7 @@ pub fn build_control(
     let pools = block.put(&[set]);
     let barrier = block.put(&[zeroed::<Barrier>()]);
     let table = Table {
-        edition: crate::EDITION,
+        edition: EDITION,
         rank,
         ranks,
         items_len: plan.items.len() as u32,

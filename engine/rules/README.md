@@ -35,7 +35,7 @@
 <tr><td><a href="cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
 <tr><td><a href="cuda-trellis-moe">cuda-trellis-moe/</a></td><td>tessera-cuda-trellis-moe</td><td>CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules</td></tr>
 <tr><td><a href="cuda-trellis-relu2">cuda-trellis-relu2/</a></td><td>tessera-cuda-trellis-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis</td></tr>
-<tr><td><a href="device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
+<tr><td><a href="device">device/</a></td><td>tessera-device</td><td>Device headers and import scanner for recipe kernels</td></tr>
 <tr><td><a href="device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
 <tr><td><a href="device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense and GEMV matmul rules</td></tr>
 <tr><td><a href="fused">fused/</a></td><td>tessera-fused</td><td>DSL fused row kernels</td></tr>
@@ -57,6 +57,7 @@
 <tr><td><a href="metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
 <tr><td><a href="metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>
 <tr><td><a href="p2p-ce">p2p-ce/</a></td><td>tessera-p2p-ce</td><td>Copy-Engine DMA collectives, pluggable wire codecs and grid sums</td></tr>
+<tr><td><a href="resident">resident/</a></td><td>tessera-resident</td><td>Runs one persistent kernel per rank, with its host proxy</td></tr>
 <tr><td><a href="rocm-dflash">rocm-dflash/</a></td><td>tessera-rocm-dflash</td><td>ROCm fused DFlash bridge and refine kernels</td></tr>
 <tr><td><a href="rocm-kernels">rocm-kernels/</a></td><td>tessera-rocm-kernels</td><td>ROCm kernel files and their lowering rules</td></tr>
 <tr><td><a href="rocm-linear">rocm-linear/</a></td><td>tessera-rocm-linear</td><td>ROCm linear matmul, trellis MMA, and MoE lowering rules</td></tr>

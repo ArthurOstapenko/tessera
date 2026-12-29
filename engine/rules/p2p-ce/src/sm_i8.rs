@@ -1,12 +1,12 @@
 //! Single-kernel fused SM-store I8 G=128 P2P collectives.
 
 use crate::wire::WireCodec;
-use tessera_device::resident::{Error, backend};
 use tessera_device::{Options, flatten};
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
+use tessera_resident::{Error, backend};
 
 pub(crate) const SOURCE: &str = concat!(
     include_str!("i8_codec.kernel"),

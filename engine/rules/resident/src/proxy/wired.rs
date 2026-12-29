@@ -1,7 +1,7 @@
 //! The proxy's link, over a comm link's regions.
 
 use super::{Link, Part, Pool, Sent};
-use crate::layout::MAX_GROUP;
+use tessera_device::layout::MAX_GROUP;
 use tessera_engine_comm::{Error, Link as Comm, Put, Span};
 
 /// The regions, in order: send, receive, flags, credits.

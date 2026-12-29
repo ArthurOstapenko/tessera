@@ -12,8 +12,8 @@ path = "src/main.rs"
 
 [features]
 default = []
-cuda = ["tessera-run/cuda", "tessera-gpukit/cuda", "tessera-device/cuda", "tessera-device-grid/cuda"]
-rocm = ["tessera-run/rocm", "tessera-gpukit/rocm", "tessera-device/rocm", "tessera-device-grid/rocm"]
+cuda = ["tessera-run/cuda", "tessera-gpukit/cuda", "tessera-device-grid/cuda"]
+rocm = ["tessera-run/rocm", "tessera-gpukit/rocm", "tessera-device-grid/rocm"]
 intel = ["tessera-run/intel", "tessera-gpukit/intel", "tessera-device-grid/intel"]
 
 [dependencies]
@@ -34,6 +34,7 @@ tessera-lower = { workspace = true }
 tessera-models = { workspace = true }
 tessera-p2p-ce = { workspace = true }
 tessera-recipe = { workspace = true }
+tessera-resident = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
 

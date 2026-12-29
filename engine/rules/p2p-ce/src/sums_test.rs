@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering::*, mpsc, mpsc::
 use std::thread::{sleep, spawn};
 use std::time::Duration;
 use tessera_device::layout::{BF16, F32};
-use tessera_device::proxy::Op;
-use tessera_device::{Backend, Options, flatten, resident::Error};
+use tessera_device::{Backend, Options, flatten};
+use tessera_resident::Error;
+use tessera_resident::proxy::Op;
 
 /// `[0=ack,1=abort,2=done,3=fault,4=join,5=ret,6..9=lanes,9=pub,10=smp,11=rdy]`.
 #[derive(Default)]

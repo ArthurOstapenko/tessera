@@ -8,8 +8,8 @@ description = "Runs graphs: a decode loop over a stepper, or one forward launch"
 
 [features]
 default = []
-cuda = ["tessera-run/cuda", "tessera-device/cuda", "tessera-device-grid/cuda"]
-rocm = ["tessera-run/rocm", "tessera-device/rocm", "tessera-device-grid/rocm"]
+cuda = ["tessera-run/cuda", "tessera-device-grid/cuda"]
+rocm = ["tessera-run/rocm", "tessera-device-grid/rocm"]
 intel = ["tessera-run/intel", "tessera-device-grid/intel"]
 
 [dependencies]

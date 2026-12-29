@@ -1,7 +1,6 @@
 //! Dual-root RoCE all-reduce over pinned memory and a host proxy.
 
 use std::time::Duration;
-use tessera_device::resident::{Error, backend, persistent};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{ArxLink, ArxMem};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
@@ -11,6 +10,7 @@ use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_p2p_ce::grid::forward_overlap;
 use tessera_registry::progress::{Progress, Unit};
+use tessera_resident::{Error, backend, persistent};
 use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
 
 mod chunk;

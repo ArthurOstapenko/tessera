@@ -8,12 +8,13 @@ description = "Copy-Engine DMA collectives, pluggable wire codecs and grid sums"
 
 [features]
 default = []
-cuda = ["tessera-device/cuda", "tessera-gpukit/cuda"]
-rocm = ["tessera-device/rocm", "tessera-gpukit/rocm"]
+cuda = ["tessera-gpukit/cuda"]
+rocm = ["tessera-gpukit/rocm"]
 
 [dependencies]
 tessera-device = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
+tessera-resident = { workspace = true }
 tessera-run = { workspace = true }

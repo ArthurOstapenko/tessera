@@ -5,10 +5,10 @@ use tessera_device::layout::{
     ARENAS, BF16, BYTES, F32, FORM, Form, INPUT, Item, KV, Kept, KvTables, NONE, OUTPUT, Ref,
     SCRATCH, Table, form_kind,
 };
-use tessera_device::proxy::Op;
-use tessera_device::resident::{Plan, USER, build_control};
 use tessera_gpukit::device::KernelStats;
 use tessera_lower::{ByBackend, Collective, Kernel, KernelRef, Launch, Resident, Source, Step};
+use tessera_resident::proxy::Op;
+use tessera_resident::{Plan, USER, build_control};
 use tessera_run::{FormMeta, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout, marks};
 
 #[test]

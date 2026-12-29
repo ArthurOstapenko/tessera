@@ -7,7 +7,7 @@ publish.workspace = true
 description = "CUDA and ROCm multi-Householder delta kernels, registered as lowering rules"
 
 [features]
-cuda = ["tessera-device/cuda", "tessera-run/cuda"]
+cuda = ["tessera-run/cuda"]
 
 [dependencies]
 tessera-cuda-delta = { workspace = true }

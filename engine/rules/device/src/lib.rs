@@ -8,10 +8,6 @@ mod forms_test;
 pub mod layout;
 #[cfg(test)]
 mod layout_test;
-pub mod proxy;
-#[cfg(test)]
-mod proxy_test;
-pub mod resident;
 pub mod trellis_form;
 /// The matmul epilogue mode word that `epilogue.h` reads.
 pub mod epilogue {
@@ -83,8 +79,7 @@ use tessera_lower::module::{MODULES, Module};
 
 pub use flatten::{Error, Problem};
 pub use flatten::{Flat, Options, flatten};
-pub use tessera_gpukit::backend::Backend;
-pub use tessera_gpukit::launch;
+pub use tessera_lower::Backend;
 pub use trellis_form::io;
 pub use trellis_form::{Dense, MatmulSite, launch_args, match_matmul, match_matmul_with};
 

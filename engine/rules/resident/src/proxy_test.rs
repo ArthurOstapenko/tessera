@@ -119,8 +119,8 @@ fn wired_puts_and_credits() {
 
 /// Emulates one rank's device: sums `rounds` parts with its peer.
 fn device_rounds(page: &[std::sync::atomic::AtomicU64], regions: [usize; 3], me: u32, rounds: u64) {
-    use crate::layout::{DOORBELL_SENT, DOORBELL_SLOTS, MAX_GROUP};
     use std::sync::atomic::Ordering::{Acquire, Release};
+    use tessera_device::layout::{DOORBELL_SENT, DOORBELL_SLOTS, MAX_GROUP};
     let [send, recv, flags] = regions.map(|r| r as *mut u8);
     let peer = 1 - me as usize;
     for o in 1..=rounds {

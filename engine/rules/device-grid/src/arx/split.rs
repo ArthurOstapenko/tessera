@@ -5,12 +5,12 @@ use super::{
     pipe_step, prefers_two_shot, send_fit, slot, sum_chunk, use_pipe_gather, use_single_cta,
     use_single_lane, wire_bytes, wire_elems,
 };
-use tessera_device::resident::Error;
 use tessera_engine_comm::ArxLink;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
 use tessera_registry::progress::Step;
+use tessera_resident::Error;
 use tessera_run::{AddNorm, GatherOp, SliceOp, SplitSum, Sum};
 
 const TWO_NORM_MAX_WIDTH: usize = 8192;

@@ -7,14 +7,14 @@ use std::time::Duration;
 use tessera_device::layout::{
     BYTES, FORM, Form, INPUT, Item, Kept, NONE, OUTPUT, Ref, SCRATCH, dtype_code, form_kind,
 };
-use tessera_device::proxy::Op;
-use tessera_device::resident::{BASE, Error, LanePlan, Plan, Resident, USER, backend, persistent};
 use tessera_engine_comm::{Link, ShmLink};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelStats, cached_context, cached_source};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::{Collective, KernelRef, Source};
 use tessera_p2p_ce::sums::{pool, regions};
+use tessera_resident::proxy::Op;
+use tessera_resident::{BASE, Error, LanePlan, Plan, Resident, USER, backend, persistent};
 use tessera_run::{Grid, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout, Marks, marks};
 
 /// Ranks may still load when the first launch starts.

@@ -1,7 +1,6 @@
 //! Direct GPU-to-GPU all-reduce over IPC and SM stores.
 
 use std::time::{Duration, Instant};
-use tessera_device::resident::{Error, Status, backend};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu, dispatch};
@@ -10,6 +9,7 @@ use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_p2p_ce::{DEFAULT_MIN_BYTES as CE_MIN_BYTES, P2pCe, P2pSmI8};
+use tessera_resident::{Error, Status, backend};
 use tessera_run::{AddNorm, HcPostSum, Sum};
 
 mod area;

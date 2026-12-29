@@ -1,0 +1,16 @@
+[package]
+name = "tessera-resident"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Runs one persistent kernel per rank, with its host proxy"
+
+[dependencies]
+tessera-device = { workspace = true }
+tessera-engine-comm = { workspace = true }
+tessera-gpukit = { workspace = true }
+thiserror = "2"
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

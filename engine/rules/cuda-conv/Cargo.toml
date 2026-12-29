@@ -7,7 +7,7 @@ publish.workspace = true
 description = "CUDA ragged causal conv kernels, registered as lowering rules"
 
 [features]
-cuda = ["tessera-device/cuda", "tessera-run-device/cuda"]
+cuda = ["tessera-run-device/cuda"]
 
 [dependencies]
 tessera-device = { workspace = true }
