@@ -61,9 +61,9 @@ fn messages_tools_and_stream() {
     let mock = Arc::new(MockGenerator::saying(&parts));
     let slot = loaded_with(&mock, true, Some(tool_parser()));
     let body = json!({"model": "m", "max_tokens": 2, "thinking": {"type": "enabled"},
-        "tools": [{"name": "go", "input_schema": {"type": "object"}}],
-        "tool_choice": {"type": "tool", "name": "go"},
-        "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]});
+        "tools": [{"name": "go", "input_schema": {"type": "object"}}], "stream": null,
+        "tool_choice": {"type": "tool", "name": "go", "disable_parallel_tool_use": null},
+        "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}], "stop_sequences": null});
     let (status, whole) = json(&slot, "/v1/messages", Some(body.clone()));
     let plan = json!({"type": "thinking", "thinking": "plan", "signature": ""});
     assert!(status == 200 && whole["stop_reason"] == "tool_use" && whole["content"][0] == plan);
