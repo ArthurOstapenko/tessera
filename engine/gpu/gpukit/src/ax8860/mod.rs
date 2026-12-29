@@ -106,13 +106,11 @@ fn build_platform(api: &Api) -> Platform {
         limits: Limits {
             lanes: 16,
             group_bytes: 0,
-            dynamic_group_bytes: 0,
             group_threads: 1,
             compiler: false,
-            pdl: false,
             msl_bfloat: true,
             tensor_ops: true,
-            max_buffer_bytes: None,
+            ..Limits::assumed()
         },
         units: 4,
         bandwidth: 0.0,
@@ -283,31 +281,7 @@ pub fn cached_context() -> Result<Context, Error> {
 }
 
 impl Device for Context {
-    type Kernel = Kernel;
-    type Graph = Graph;
-
-    const BACKEND: Backend = Backend::Ax8860;
-
-    fn open() -> Result<Self, Error> {
-        cached_context()
-    }
-
-    fn error(msg: String) -> Error {
-        Error::Ax8860(msg)
-    }
-
-    fn caches() -> &'static Caches<Self> {
-        static CACHE: Caches<Context> = Caches::new();
-        &CACHE
-    }
-
-    fn name(&self) -> String {
-        self.0.platform.name.clone()
-    }
-
-    fn platform(&self) -> Platform {
-        self.0.platform.clone()
-    }
+    crate::device_platform_methods!(Backend::Ax8860, Error::Ax8860, cached_context());
 
     fn alloc(&self, size: usize) -> Result<u64, Error> {
         let alloc_size = size.max(64);

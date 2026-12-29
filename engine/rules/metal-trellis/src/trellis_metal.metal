@@ -290,82 +290,39 @@ static inline void tm_pmul1xf16_block(
     uint rsh, uint lswap, uint pswap, thread float acc0[M], thread float acc1[M]) {
     constexpr uint tb = 4u * tm_tile_words<K2, TM_BOOK_PMUL1X_F16>();
     device const uint *tiles = (device const uint *)gb;
-    if constexpr (M == 1u) {
-        float2 h0 = float2(0.0f), h1 = float2(0.0f), sx = float2(0.0f);
-        auto step = [&](uint raw, uint u) {
-            half4 wa, wb;
-            tm_pmul1x_f16_tile_raw<K2>(gb + (u * 8u + simd) * tb, raw, wm, rsh, lswap, pswap, wa, wb);
-            float4 fx = float4(xb[u << 2u]);
-            sx += fx.xy + fx.zw;
-            h0 = fma(fx.xy, float2(wa.xy), fma(fx.zw, float2(wa.zw), h0));
-            h1 = fma(fx.xy, float2(wb.xy), fma(fx.zw, float2(wb.zw), h1));
-        };
-        if constexpr (K2 == 8u && !INLINE_IN) {
-            for (uint u = 0u; u < 8u; u += 4u) {
-                uint r0 = tiles[((u + 0u) * 8u + simd) * 32u + lane];
-                uint r1 = tiles[((u + 1u) * 8u + simd) * 32u + lane];
-                uint r2 = tiles[((u + 2u) * 8u + simd) * 32u + lane];
-                uint r3 = tiles[((u + 3u) * 8u + simd) * 32u + lane];
-                step(r0, u); step(r1, u + 1u); step(r2, u + 2u); step(r3, u + 3u);
-            }
-        } else {
-            for (uint u = 0u; u < 8u; u++) {
-                uint raw = (K2 == 8u) ? tiles[(u * 8u + simd) * 32u + lane] : 0u;
-                step(raw, u);
-            }
-        }
-        float off = (sx.x + sx.y) * 3.984375f;
-        acc0[0] += (h0.x + h0.y) * 0x1p17f - off;
-        acc1[0] += (h1.x + h1.y) * 0x1p17f - off;
-    } else if constexpr (M == 2u) {
-        float2 h00 = float2(0.0f), h10 = float2(0.0f), sx0 = float2(0.0f);
-        float2 h01 = float2(0.0f), h11 = float2(0.0f), sx1 = float2(0.0f);
-        auto step = [&](uint raw, uint u) {
-            half4 wa, wb;
-            tm_pmul1x_f16_tile_raw<K2>(gb + (u * 8u + simd) * tb, raw, wm, rsh, lswap, pswap, wa, wb);
-            float4 fa = float4(wa), fb = float4(wb);
-            float4 fx0 = float4(xb[u << 2u]), fx1 = float4(xb[32u + (u << 2u)]);
-            sx0 += fx0.xy + fx0.zw; sx1 += fx1.xy + fx1.zw;
-            h00 = fma(fx0.xy, fa.xy, fma(fx0.zw, fa.zw, h00));
-            h10 = fma(fx0.xy, fb.xy, fma(fx0.zw, fb.zw, h10));
-            h01 = fma(fx1.xy, fa.xy, fma(fx1.zw, fa.zw, h01));
-            h11 = fma(fx1.xy, fb.xy, fma(fx1.zw, fb.zw, h11));
-        };
-        if constexpr (K2 == 8u) {
-            for (uint u = 0u; u < 8u; u += 2u) {
-                uint r0 = tiles[(u * 8u + simd) * 32u + lane];
-                uint r1 = tiles[((u + 1u) * 8u + simd) * 32u + lane];
-                step(r0, u); step(r1, u + 1u);
-            }
-        } else {
-            for (uint u = 0u; u < 8u; u++) step(0u, u);
-        }
-        float off0 = (sx0.x + sx0.y) * 3.984375f, off1 = (sx1.x + sx1.y) * 3.984375f;
-        acc0[0] += (h00.x + h00.y) * 0x1p17f - off0; acc1[0] += (h10.x + h10.y) * 0x1p17f - off0;
-        acc0[1] += (h01.x + h01.y) * 0x1p17f - off1; acc1[1] += (h11.x + h11.y) * 0x1p17f - off1;
-    } else {
-        float2 h0[M], h1[M], sx[M];
-        #pragma unroll
-        for (uint r = 0u; r < M; r++) { h0[r] = float2(0.0f); h1[r] = float2(0.0f); sx[r] = float2(0.0f); }
-        for (uint u = 0u; u < 8u; u++) {
-            uint raw = (K2 == 8u) ? tiles[(u * 8u + simd) * 32u + lane] : 0u;
-            half4 wa, wb;
-            tm_pmul1x_f16_tile_raw<K2>(gb + (u * 8u + simd) * tb, raw, wm, rsh, lswap, pswap, wa, wb);
-            float4 fa = float4(wa), fb = float4(wb);
-            #pragma unroll
-            for (uint r = 0u; r < M; r++) {
-                float4 fx = float4(xb[r * 32u + (u << 2u)]);
-                sx[r] += fx.xy + fx.zw;
-                h0[r] = fma(fx.xy, fa.xy, fma(fx.zw, fa.zw, h0[r]));
-                h1[r] = fma(fx.xy, fb.xy, fma(fx.zw, fb.zw, h1[r]));
-            }
-        }
+    float2 h0[M], h1[M], sx[M];
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) {
+        h0[r] = float2(0.0f); h1[r] = float2(0.0f); sx[r] = float2(0.0f);
+    }
+    auto step = [&](uint raw, uint u) {
+        half4 wa, wb;
+        tm_pmul1x_f16_tile_raw<K2>(gb + (u * 8u + simd) * tb, raw, wm, rsh, lswap, pswap, wa, wb);
+        float4 fa = float4(wa), fb = float4(wb);
         #pragma unroll
         for (uint r = 0u; r < M; r++) {
-            float off = (sx[r].x + sx[r].y) * 3.984375f;
-            acc0[r] += (h0[r].x + h0[r].y) * 0x1p17f - off;
-            acc1[r] += (h1[r].x + h1[r].y) * 0x1p17f - off;
+            float4 fx = float4(xb[r * 32u + (u << 2u)]);
+            sx[r] += fx.xy + fx.zw;
+            h0[r] = fma(fx.xy, fa.xy, fma(fx.zw, fa.zw, h0[r]));
+            h1[r] = fma(fx.xy, fb.xy, fma(fx.zw, fb.zw, h1[r]));
         }
+    };
+    constexpr uint BATCH = (K2 == 8u && M == 1u && !INLINE_IN) ? 4u
+                         : (K2 == 8u && M == 2u) ? 2u : 1u;
+    for (uint u = 0u; u < 8u; u += BATCH) {
+        uint raw[BATCH];
+        #pragma unroll
+        for (uint b = 0u; b < BATCH; b++) {
+            raw[b] = (K2 == 8u) ? tiles[((u + b) * 8u + simd) * 32u + lane] : 0u;
+        }
+        #pragma unroll
+        for (uint b = 0u; b < BATCH; b++) step(raw[b], u + b);
+    }
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) {
+        float off = (sx[r].x + sx[r].y) * 3.984375f;
+        acc0[r] += (h0[r].x + h0[r].y) * 0x1p17f - off;
+        acc1[r] += (h1[r].x + h1[r].y) * 0x1p17f - off;
     }
 }
 
