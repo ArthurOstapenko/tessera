@@ -199,3 +199,71 @@ fn sunk_bounds() {
     assert_eq!(bare_bounds(cuda, Backend::Cuda), 0);
     assert_eq!(bare_bounds(rocm, Backend::Rocm), 0);
 }
+
+#[test]
+fn cuda_gqa_long_context() {
+    assert!(!tessera_cuda_rocm_attention::cuda_sunk_gqa_source(32).is_empty());
+    let g = common::ragged_graph(
+        common::RaggedCase(2, 131_072, 32, 2, 128, Mask::Causal, 1, 0, false),
+        true,
+        131_072,
+    );
+    let g_xbf = with_bf16_x(g.clone());
+    let mut gb10 = cuda_gpu("sm_121");
+    gb10.units = 48;
+    gb10.limits.group_bytes = 49_152;
+    gb10.limits.dynamic_group_bytes = 101_376;
+    let pins = Pins::default()
+        .kept(FP8_FORM)
+        .site(Site::Attention, BF16_FORM)
+        .outputs(BF16_FORM);
+    let dev = cuda_dev(gb10.clone(), Compute::Bf16, FP8_FORM).pinned(pins.clone());
+    // Short context stays on flash_sunk_cuda.
+    let p32 = lower(&g_xbf, 0, &[(Context, 32_768), (Rows, 2048)], &dev).unwrap();
+    assert!(p32.steps.iter().any(|s| s.rule == "flash_sunk_cuda"));
+    // Long context picks 2-step Split-K=3 flash_sunk_gqa_cuda.
+    let p128 = lower(&g_xbf, 0, &[(Context, 131_072), (Rows, 2048)], &dev).unwrap();
+    let gqa_steps: Vec<_> = p128
+        .steps
+        .iter()
+        .filter(|s| s.rule == "flash_sunk_gqa_cuda")
+        .collect();
+    assert_eq!(gqa_steps.len(), 2);
+    assert_eq!(
+        (
+            gqa_steps[0].kernel.needs().group_bytes,
+            gqa_steps[0].kernel.needs().dynamic_shared,
+        ),
+        (0, 49_728)
+    );
+    assert_eq!(
+        &*gqa_steps[0].kernel.entry(),
+        "cuda_flash_sunk_gqa_128_fp8_split_xbf16"
+    );
+    assert_eq!(
+        &*gqa_steps[1].kernel.entry(),
+        "cuda_flash_sunk_gqa_128_merge_ybf16"
+    );
+    // Small-M GB10 tails use Split-K, seen=2048 stays flash_sunk_cuda.
+    let mut gb10_bw = gb10.clone();
+    gb10_bw.name = "NVIDIA GB10".into();
+    gb10_bw.bandwidth = 273.0e9;
+    gb10_bw.integrated = true;
+    let dev_gb10 = Device::default()
+        .on(gb10_bw)
+        .with_compute(Compute::Bf16)
+        .pinned(pins);
+    let p_tail8 = lower(&g_xbf, 0, &[(Context, 8_192), (Rows, 126)], &dev_gb10).unwrap();
+    let tail_gqa: Vec<_> = p_tail8
+        .steps
+        .iter()
+        .filter(|s| s.rule == "flash_sunk_gqa_cuda")
+        .collect();
+    assert_eq!(tail_gqa.len(), 2);
+    assert_eq!(
+        &*tail_gqa[0].kernel.entry(),
+        "cuda_flash_sunk_gqa_128_fp8_split_xbf16"
+    );
+    let p_tail2 = lower(&g_xbf, 0, &[(Context, 2_048), (Rows, 126)], &dev_gb10).unwrap();
+    assert!(p_tail2.steps.iter().any(|s| s.rule == "flash_sunk_cuda"));
+}

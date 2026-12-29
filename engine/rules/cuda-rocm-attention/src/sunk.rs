@@ -130,6 +130,7 @@ impl SunkSpec {
         let meta = (BQ * 4) * 4;
         if self.cuda {
             let has_rel = self.m.rel_win > 0;
+            let has_bias = self.m.bias_stride.is_some();
             let bf16_bk = cuda_bk(self.m.width, false);
             let q_bf16 = if self.m.width >= 256 {
                 WARPS * 12 * LANES * 16
@@ -137,7 +138,8 @@ impl SunkSpec {
                 0
             };
             let rel_bf16 = if has_rel { (BQ + bf16_bk) * 16 * 2 } else { 0 };
-            let bf16_total = 2 * bf16_bk * self.m.width * 2 + q_bf16 + rel_bf16 + bf16_bk * 13;
+            let bias_bf16 = if has_bias { bf16_bk * 4 } else { 0 };
+            let bf16_total = 2 * bf16_bk * self.m.width * 2 + q_bf16 + rel_bf16 + bias_bf16;
             let fp8_bk = cuda_bk(self.m.width, true);
             let fp8_q_sk = if self.m.width >= 256 {
                 1
@@ -149,11 +151,12 @@ impl SunkSpec {
             } else {
                 0
             };
+            let bias_fp8 = if has_bias { fp8_bk * 4 } else { 0 };
             let fp8_total = 2 * fp8_bk * self.m.width
                 + WARPS * fp8_q_sk * LANES * 16
                 + BQ * 4
                 + rel_fp8
-                + fp8_bk * 13;
+                + bias_fp8;
             let body = if self.m.width >= 256 {
                 if self.fp8_mma { fp8_total } else { bf16_total }
             } else if self.m.kv_form.name() == "fp8" {
@@ -161,7 +164,8 @@ impl SunkSpec {
             } else {
                 bf16_total
             };
-            return body + meta + 176;
+            let _ = meta;
+            return body + 128;
         }
         let bk = self.rocm_tile_bk();
         let q = BQ * self.m.width * 2;
@@ -202,6 +206,7 @@ impl SunkSpec {
             let defs = [
                 self.min_blocks.map(|mb| (name, mb)),
                 (self.m.rel_win == 0).then_some(("CS_NO_REL", 1)),
+                self.m.bias_stride.is_none().then_some(("CS_NO_BIAS", 1)),
                 (self.rot_out > 0).then_some(("CS_ROT_OUT", self.rot_out as usize)),
                 Some(("CS_ONLY_D", self.m.width)),
                 fmt_id.map(|f| ("CS_ONLY_FMT", f)),
@@ -296,7 +301,13 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
     let q_elem = if m.x_bf16 { 2 } else { 4 };
     let y_elem = if m.y_bf16 { 2 } else { 4 };
     let q_bytes = (q_elem * len) as f64;
-    let kv_bytes = (m.kv_form.bytes(seen * m.kv_heads * m.width) * blocks) as f64;
+    let gqa_passes =
+        if k.0.cuda && m.width == 128 && m.kv_form.name() == "fp8" && m.heads / m.kv_heads >= 8 {
+            m.heads / m.kv_heads
+        } else {
+            1
+        };
+    let kv_bytes = (m.kv_form.bytes(seen * m.kv_heads * m.width) * blocks * gqa_passes) as f64;
     let mut load = Load {
         threads: groups * THREADS,
         group: THREADS,

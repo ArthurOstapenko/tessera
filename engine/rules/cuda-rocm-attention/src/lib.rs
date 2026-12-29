@@ -47,6 +47,7 @@ mod listed;
 mod packed;
 mod qsa_dense;
 mod sunk;
+mod sunk_gqa;
 
 pub(crate) use decode::{RaggedMeta, decode_target, parse_ragged_with, sunk_args};
 pub use decode::{cuda_decode_source, rocm_decode_source};
@@ -54,6 +55,7 @@ pub use packed::{packed_cuda_source, packed_rocm_source};
 pub use qsa_dense::cuda_qsa_dense_source;
 pub(crate) use sunk::qsa_dense_ok;
 pub use sunk::{cuda_sunk_source, rocm_sunk_source};
+pub use sunk_gqa::cuda_sunk_gqa_source;
 
 pub(crate) const ROCM_FLASH_CUH: &str = include_str!("rocm_flash.cuh");
 
