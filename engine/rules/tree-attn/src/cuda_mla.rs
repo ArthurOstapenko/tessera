@@ -19,7 +19,7 @@ const MLA16_SMEM: usize = 47_840;
 const MLA32_THREADS: usize = 256;
 const MLA32_SMEM: usize = 58_272;
 const MLA64_THREADS: usize = 512;
-const MLA64_SMEM: usize = 79_136;
+const MLA64_SMEM: usize = 95_520;
 const RED_THREADS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +214,7 @@ fn mla_tc_splits(rows: usize, heads: usize, h_tile: usize, keys_hint: usize) -> 
     launches = mla_launches,
     load = mla_load,
     load_key = self.s.load_key((self.mode.tag() << 3) | (usize::from(self.mla_mx8) << 2) | (usize::from(self.fast_exp2) << 1) | usize::from(self.kv_l1)),
+    pdl,
 )]
 struct CudaTreeMlaAttend {
     s: AttendSpec,
@@ -322,6 +323,7 @@ fn mla_launches(k: &CudaTreeMlaAttend, step: &Step) -> Vec<Launch> {
     launches = red_launches,
     load = red_load,
     load_key = tessera_lower::load_key((self.total_heads, self.splits, self.v_dim, self.y_bf16)),
+    pdl,
 )]
 pub(crate) struct CudaTreeAttnReduce {
     pub total_heads: usize,

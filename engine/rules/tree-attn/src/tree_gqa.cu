@@ -15,11 +15,15 @@ TESSERA_FN void tree_gqa_body(
     u32 from_list, u32 back_win, u32 splits, const u32* page_table, u32 page_shift,
     u32 sink_mode, u32 q_bf16, u32 sink_bf16, u32 y_bf16) {
     TreeGridPos gp;
-    if (!tree_grid_pos<2u>(heads, rows, splits, gp) || gp.h >= heads) return;
+    if (!tree_grid_pos<2u>(heads, rows, splits, gp) || gp.h >= heads) {
+        TESSERA_PDL_GO();
+        return;
+    }
     u32 row = gp.row, h = gp.h, split = gp.split, lane = gp.lane;
 
     u32 group = heads / kv_heads;
     u32 kvh = h / group;
+    TESSERA_PDL_WAIT();
     TreeRowCtx rc = tree_row_ctx(
         slots, positions, tree_meta, row, back_win, from_list, picks, keys, splits, split);
 
@@ -76,6 +80,7 @@ TESSERA_FN void tree_gqa_body(
         }
     }
 
+    TESSERA_PDL_GO();
     if (splits == 1u) {
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         u64 o_base = (u64(row) * u64(heads) + u64(h)) * u64(v_dim);

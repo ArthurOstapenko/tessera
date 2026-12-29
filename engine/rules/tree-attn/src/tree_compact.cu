@@ -34,15 +34,33 @@ TESSERA_FN void tc_copy_chunk(u8* dst, const u8* src, u32 col0, u32 row_bytes, u
                   (((reinterpret_cast<u64>(src) | reinterpret_cast<u64>(dst)) & 15ull) == 0ull);
     if (fast16) {
         u32 col = col0 + (lane << 4u);
-        if (col < row_bytes) {
-            *reinterpret_cast<uint4*>(dst + col) = *reinterpret_cast<const uint4*>(src + col);
-        }
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (col < row_bytes) v = *reinterpret_cast<const uint4*>(src + col);
+        TESSERA_PDL_GO();
+        if (col < row_bytes) *reinterpret_cast<uint4*>(dst + col) = v;
     } else {
         for (u32 off = lane; off < 512u; off += 32u) {
             u32 col = col0 + off;
-            if (col < row_bytes) dst[col] = src[col];
+            u8 b = (col < row_bytes) ? src[col] : 0u;
+            if (off + 32u >= 512u) TESSERA_PDL_GO();
+            if (col < row_bytes) dst[col] = b;
         }
     }
+}
+
+TESSERA_FN u8* tc_resolve_row_ptr(
+    const u32* slots, const u32* pos, u8* kept, u8* kept_host, u32 r, u32 context, u32 row_bytes,
+    const u32* page_table, u32 page_shift, u32 lane) {
+    u8* p = nullptr;
+    if (lane == 0u) {
+        u32 slot = slots[r];
+        if (slot != 0xFFFFFFFFu) {
+            bool is_host = false;
+            u64 row = tree_kv_row_tier(page_table, slot, pos[r], context, page_shift, is_host);
+            p = tree_tier_ptr_mut(kept, kept_host, is_host) + row * u64(row_bytes);
+        }
+    }
+    return tc_bcast_ptr(p, lane);
 }
 
 }  // namespace
@@ -52,10 +70,11 @@ tree_kv_compact(const u32* slots, const u32* src_pos, const u32* dst_pos, u8* ke
                 u8* kept_host, u32* out_dst, u32 rows, u32 context, u32 row_bytes,
                 const u32* page_table, u32 page_shift) {
     u32 tid = threadIdx.x;
+    TESSERA_PDL_WAIT();
     if (blockIdx.x == 0u) {
         for (u32 r = tid; r < rows; r += TC_THREADS) out_dst[r] = dst_pos[r];
     }
-    if (rows == 0u || rows > TREE_COMPACT_MAX_ROWS) return;
+    if (rows == 0u || rows > TREE_COMPACT_MAX_ROWS) { TESSERA_PDL_GO(); return; }
 
     __shared__ alignas(16) u8 s_buf[TREE_COMPACT_MAX_ROWS][TREE_COMPACT_TILE];
     __shared__ u8* s_src[TREE_COMPACT_MAX_ROWS];
@@ -63,15 +82,22 @@ tree_kv_compact(const u32* slots, const u32* src_pos, const u32* dst_pos, u8* ke
 
     for (u32 r = tid; r < rows; r += TC_THREADS) {
         u32 slot = slots[r];
-        if (slot == 0xFFFFFFFFu) {
+        u32 sp = src_pos[r];
+        u32 dp = dst_pos[r];
+        if (slot == 0xFFFFFFFFu || sp == dp) {
             s_src[r] = nullptr;
             s_dst[r] = nullptr;
         } else {
             bool hs = false, hd = false;
-            u64 sr = tree_kv_row_tier(page_table, slot, src_pos[r], context, page_shift, hs);
-            u64 dr = tree_kv_row_tier(page_table, slot, dst_pos[r], context, page_shift, hd);
-            s_src[r] = tree_tier_ptr_mut(kept, kept_host, hs) + sr * u64(row_bytes);
-            s_dst[r] = tree_tier_ptr_mut(kept, kept_host, hd) + dr * u64(row_bytes);
+            u64 sr = tree_kv_row_tier(page_table, slot, sp, context, page_shift, hs);
+            u64 dr = tree_kv_row_tier(page_table, slot, dp, context, page_shift, hd);
+            if (sr == dr && hs == hd) {
+                s_src[r] = nullptr;
+                s_dst[r] = nullptr;
+            } else {
+                s_src[r] = tree_tier_ptr_mut(kept, kept_host, hs) + sr * u64(row_bytes);
+                s_dst[r] = tree_tier_ptr_mut(kept, kept_host, hd) + dr * u64(row_bytes);
+            }
         }
     }
     __syncthreads();
@@ -94,6 +120,7 @@ tree_kv_compact(const u32* slots, const u32* src_pos, const u32* dst_pos, u8* ke
             }
         }
         __syncthreads();
+        TESSERA_PDL_GO();
         if (col < row_bytes) {
             for (u32 r = r_lane; r < rows; r += u32(TC_R_STRIDE)) {
                 u8* dp = s_dst[r];
@@ -114,6 +141,7 @@ tree_kv_compact(const u32* slots, const u32* src_pos, const u32* dst_pos, u8* ke
         }
     }
     __syncthreads();
+    TESSERA_PDL_GO();
     for (u32 r = 0u; r < rows; r++) {
         u8* dp = s_dst[r];
         if (dp == nullptr) continue;
@@ -129,19 +157,12 @@ tree_kv_compact_read(const u32* slots, const u32* src_pos, const u8* kept,
                      u32 row_bytes, const u32* page_table, u32 page_shift) {
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 r = blockIdx.y * u32(TREE_COMPACT_WARPS) + warp;
-    if (r >= rows) return;
-    u8* src_p = nullptr;
-    if (lane == 0u) {
-        u32 slot = slots[r];
-        if (slot != 0xFFFFFFFFu) {
-            bool is_host = false;
-            u64 sr = tree_kv_row_tier(page_table, slot, src_pos[r], context, page_shift, is_host);
-            src_p = const_cast<u8*>(static_cast<const u8*>(tree_tier_ptr(kept, kept_host, is_host))) +
-                    sr * u64(row_bytes);
-        }
-    }
-    src_p = tc_bcast_ptr(src_p, lane);
-    if (src_p == nullptr) return;
+    if (r >= rows) { TESSERA_PDL_GO(); return; }
+    TESSERA_PDL_WAIT();
+    u8* src_p = tc_resolve_row_ptr(
+        slots, src_pos, const_cast<u8*>(kept), const_cast<u8*>(kept_host), r, context, row_bytes,
+        page_table, page_shift, lane);
+    if (src_p == nullptr) { TESSERA_PDL_GO(); return; }
     tc_copy_chunk(scratch + u64(r) * u64(row_bytes), src_p, blockIdx.x * 512u, row_bytes, lane);
 }
 
@@ -151,19 +172,12 @@ tree_kv_compact_write(const u32* slots, const u32* dst_pos, const u8* scratch, u
                       const u32* page_table, u32 page_shift) {
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 r = blockIdx.y * u32(TREE_COMPACT_WARPS) + warp;
-    if (r >= rows) return;
+    if (r >= rows) { TESSERA_PDL_GO(); return; }
+    TESSERA_PDL_WAIT();
     if (blockIdx.x == 0u && lane == 0u) out_dst[r] = dst_pos[r];
-    u8* dst_p = nullptr;
-    if (lane == 0u) {
-        u32 slot = slots[r];
-        if (slot != 0xFFFFFFFFu) {
-            bool is_host = false;
-            u64 dr = tree_kv_row_tier(page_table, slot, dst_pos[r], context, page_shift, is_host);
-            dst_p = tree_tier_ptr_mut(kept, kept_host, is_host) + dr * u64(row_bytes);
-        }
-    }
-    dst_p = tc_bcast_ptr(dst_p, lane);
-    if (dst_p == nullptr) return;
+    u8* dst_p = tc_resolve_row_ptr(
+        slots, dst_pos, kept, kept_host, r, context, row_bytes, page_table, page_shift, lane);
+    if (dst_p == nullptr) { TESSERA_PDL_GO(); return; }
     tc_copy_chunk(dst_p, scratch + u64(r) * u64(row_bytes), blockIdx.x * 512u, row_bytes, lane);
 }
 
@@ -174,10 +188,11 @@ tree_kv_compact(const u32* slots, const u32* src_pos, const u32* dst_pos, u8* ke
                 u8* kept_host, u32* out_dst, u32 rows, u32 context, u32 row_bytes,
                 const u32* page_table, u32 page_shift) {
     u32 tid = threadIdx.x;
+    TESSERA_PDL_WAIT();
     if (blockIdx.x == 0u) {
         for (u32 r = tid; r < rows; r += TREE_COMPACT_THREADS) out_dst[r] = dst_pos[r];
     }
-    if (rows == 0u || rows > TREE_COMPACT_MAX_ROWS) return;
+    if (rows == 0u || rows > TREE_COMPACT_MAX_ROWS) { TESSERA_PDL_GO(); return; }
 
     __shared__ alignas(16) u8 s_buf[TREE_COMPACT_MAX_ROWS][256];
     u32 col_base = blockIdx.x * 256u + tid * 4u;
@@ -200,6 +215,7 @@ tree_kv_compact(const u32* slots, const u32* src_pos, const u32* dst_pos, u8* ke
         }
     }
     __syncthreads();
+    TESSERA_PDL_GO();
 
     for (u32 r = 0u; r < rows; r++) {
         u32 slot = slots[r];
@@ -224,15 +240,19 @@ tree_kv_compact_read(const u32* slots, const u32* src_pos, const u8* kept,
                      const u8* kept_host, u8* scratch, u32 rows, u32 context,
                      u32 row_bytes, const u32* page_table, u32 page_shift) {
     u32 col = blockIdx.x * TREE_COMPACT_THREADS + threadIdx.x;
-    if (col >= row_bytes) return;
+    if (col >= row_bytes) { TESSERA_PDL_GO(); return; }
+    TESSERA_PDL_WAIT();
     for (u32 r = 0u; r < rows; r++) {
         u32 slot = slots[r];
-        if (slot == 0xFFFFFFFFu) continue;
+        if (slot == 0xFFFFFFFFu) { if (r + 1u == rows) TESSERA_PDL_GO(); continue; }
         bool is_host = false;
         u64 src_row = tree_kv_row_tier(page_table, slot, src_pos[r], context, page_shift, is_host);
         const u8* src_base = static_cast<const u8*>(tree_tier_ptr(kept, kept_host, is_host));
-        scratch[u64(r) * u64(row_bytes) + u64(col)] = src_base[src_row * u64(row_bytes) + u64(col)];
+        u8 v = src_base[src_row * u64(row_bytes) + u64(col)];
+        if (r + 1u == rows) TESSERA_PDL_GO();
+        scratch[u64(r) * u64(row_bytes) + u64(col)] = v;
     }
+    if (rows == 0u) TESSERA_PDL_GO();
 }
 
 extern "C" __global__ __launch_bounds__(TREE_COMPACT_THREADS, TREE_COMPACT_MIN_BLOCKS) void
@@ -240,19 +260,23 @@ tree_kv_compact_write(const u32* slots, const u32* dst_pos, const u8* scratch, u
                       u8* kept_host, u32* out_dst, u32 rows, u32 context, u32 row_bytes,
                       const u32* page_table, u32 page_shift) {
     u32 tid = threadIdx.x;
+    TESSERA_PDL_WAIT();
     if (blockIdx.x == 0u) {
         for (u32 r = tid; r < rows; r += TREE_COMPACT_THREADS) out_dst[r] = dst_pos[r];
     }
     u32 col = blockIdx.x * TREE_COMPACT_THREADS + tid;
-    if (col >= row_bytes) return;
+    if (col >= row_bytes) { TESSERA_PDL_GO(); return; }
     for (u32 r = 0u; r < rows; r++) {
         u32 slot = slots[r];
-        if (slot == 0xFFFFFFFFu) continue;
+        if (slot == 0xFFFFFFFFu) { if (r + 1u == rows) TESSERA_PDL_GO(); continue; }
         bool is_host = false;
         u64 dst_row = tree_kv_row_tier(page_table, slot, dst_pos[r], context, page_shift, is_host);
         u8* dst_base = tree_tier_ptr_mut(kept, kept_host, is_host);
-        dst_base[dst_row * u64(row_bytes) + u64(col)] = scratch[u64(r) * u64(row_bytes) + u64(col)];
+        u8 v = scratch[u64(r) * u64(row_bytes) + u64(col)];
+        if (r + 1u == rows) TESSERA_PDL_GO();
+        dst_base[dst_row * u64(row_bytes) + u64(col)] = v;
     }
+    if (rows == 0u) TESSERA_PDL_GO();
 }
 
 #endif

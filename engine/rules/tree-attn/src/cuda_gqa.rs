@@ -33,12 +33,12 @@ impl GqaMode {
 
     fn smem(self, dim: usize) -> usize {
         match (self, dim) {
-            (Self::Mx8Fp8, 64) => 6_144,
-            (Self::Mx8Fp8, 128) => 10_240,
-            (Self::Mx8Fp8, 256) => 34_816,
-            (Self::Bf16Tc, 64) => 10_240,
-            (Self::Bf16Tc, 128) => 18_432,
-            (Self::Bf16Tc, 256) => 50_464,
+            (Self::Mx8Fp8, 64) => 10_240,
+            (Self::Mx8Fp8, 128) => 18_432,
+            (Self::Mx8Fp8, 256) => 49_152,
+            (Self::Bf16Tc, 64) => 18_432,
+            (Self::Bf16Tc, 128) => 34_816,
+            (Self::Bf16Tc, 256) => 50_112,
             _ => 0,
         }
     }
@@ -160,6 +160,7 @@ fn gqa_tc_splits(
     launches = gqa_launches,
     load = gqa_load,
     load_key = self.s.load_key((self.kv_heads << 3) | (self.mode.tag() << 1) | usize::from(self.fast_exp2)),
+    pdl,
 )]
 struct CudaTreeGqaAttend {
     s: AttendSpec,

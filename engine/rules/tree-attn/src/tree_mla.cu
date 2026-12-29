@@ -19,10 +19,14 @@ TESSERA_FN void tree_mla_body(
     constexpr u32 PART_STRIDE = V_DIM + 2u;
 
     TreeGridPos gp;
-    if (!tree_grid_pos<3u>(heads, rows, splits, gp)) return;
+    if (!tree_grid_pos<3u>(heads, rows, splits, gp)) {
+        TESSERA_PDL_GO();
+        return;
+    }
     u32 row = gp.row, h = gp.h, split = gp.split, tid = gp.tid, lane = gp.lane;
     bool active_h = h < heads;
 
+    TESSERA_PDL_WAIT();
     TreeRowCtx rc = tree_row_ctx(
         slots, positions, tree_meta, row, back_win, from_list, picks, keys, splits, split);
 
@@ -107,6 +111,7 @@ TESSERA_FN void tree_mla_body(
         __syncthreads();
     }
 
+    TESSERA_PDL_GO();
     if (!active_h) return;
 
     if (splits == 1u) {
@@ -158,45 +163,150 @@ DEFINE_TREE_MLA(tree_mla_attend_bf16_l512, 1u, 512u, 512u)
 DEFINE_TREE_MLA(tree_mla_attend_f32_l512, 2u, 512u, 512u)
 DEFINE_TREE_MLA(tree_mla_attend_int4_l512, 3u, 512u, 512u)
 
+TESSERA_FN u32 tree_pack_bf16x2(float v0, float v1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return tree_pack2<true>(v0, v1);
+#else
+    return u32(tree_f32_to_bf16(v0)) | (u32(tree_f32_to_bf16(v1)) << 16u);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(TREE_RED_THREADS, TREE_RED_MIN_BLOCKS) void
 tree_attn_reduce(const float* part, void* out, u32 total_heads, u32 splits, u32 v_dim,
                  u32 y_bf16) {
     u32 rh = blockIdx.x;
-    if (rh >= total_heads) return;
+    if (rh >= total_heads) {
+        TESSERA_PDL_GO();
+        return;
+    }
     u32 tid = threadIdx.x;
     u32 stride = v_dim + 2u;
     u64 head_base = u64(rh) * u64(splits) * u64(stride);
-
-    float m_max = tree_neg_inf();
-    for (u32 s = 0u; s < splits; s++) {
-        u64 sb = head_base + u64(s) * u64(stride);
-        float ms = part[sb + u64(v_dim)];
-        float ls = part[sb + u64(v_dim) + 1ull];
-        if (ls > 0.0f) m_max = fmaxf(m_max, ms);
-    }
-    float l_tot = 0.0f;
-    if (m_max > tree_neg_inf()) {
-        for (u32 s = 0u; s < splits; s++) {
-            u64 sb = head_base + u64(s) * u64(stride);
-            float ms = part[sb + u64(v_dim)];
-            float ls = part[sb + u64(v_dim) + 1ull];
-            if (ls > 0.0f) l_tot += ls * tree_safe_exp_diff(ms, m_max);
-        }
-    }
-    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
     u64 out_base = u64(rh) * u64(v_dim);
-    for (u32 d = tid; d < v_dim; d += TREE_RED_THREADS) {
-        float acc = 0.0f;
-        if (l_tot > 0.0f) {
-            for (u32 s = 0u; s < splits; s++) {
-                u64 sb = head_base + u64(s) * u64(stride);
-                float ms = part[sb + u64(v_dim)];
-                float ls = part[sb + u64(v_dim) + 1ull];
-                if (ls > 0.0f) acc = fmaf(part[sb + u64(d)], tree_safe_exp_diff(ms, m_max), acc);
+    TESSERA_PDL_WAIT();
+
+    __shared__ u32 s_act[32];
+    __shared__ float s_w[32];
+    __shared__ u32 s_nact;
+    __shared__ float s_mmax;
+    __shared__ float s_inv_l;
+
+    if (splits <= 32u) {
+        if (tid < 32u) {
+            bool ok = tid < splits;
+            u64 sb = head_base + u64(tid) * u64(stride);
+            float ms = ok ? __ldg(part + sb + u64(v_dim)) : tree_neg_inf();
+            float ls = ok ? __ldg(part + sb + u64(v_dim) + 1ull) : 0.0f;
+            bool act = ok && (ls > 0.0f);
+            float mv = act ? ms : tree_neg_inf();
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 16u));
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 8u));
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 4u));
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 2u));
+            mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 1u));
+            float w = (act && mv > tree_neg_inf()) ? tree_safe_exp_diff(ms, mv) : 0.0f;
+            float l_tot = tree_warp_sum(act ? (ls * w) : 0.0f);
+            u32 amask = __ballot_sync(0xFFFFFFFFu, act);
+            if (act) {
+                u32 pos = __popc(amask & ((1u << tid) - 1u));
+                s_act[pos] = tid;
+                s_w[pos] = w;
+            }
+            if (tid == 0u) {
+                s_nact = __popc(amask);
+                s_inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
             }
         }
+        __syncthreads();
+        u32 nact = s_nact;
+        float inv_l = s_inv_l;
+        if ((v_dim & 1u) == 0u) {
+            u32 half_v = v_dim >> 1u;
+            for (u32 d2 = tid; d2 < half_v; d2 += blockDim.x) {
+                u32 d = d2 << 1u;
+                float a0 = 0.0f, a1 = 0.0f;
+                if (inv_l > 0.0f) {
+                    for (u32 k = 0u; k < nact; k++) {
+                        float w = s_w[k];
+                        u64 sb = head_base + u64(s_act[k]) * u64(stride);
+                        float2 pv = __ldg(reinterpret_cast<const float2*>(part + sb + u64(d)));
+                        a0 = fmaf(pv.x, w, a0);
+                        a1 = fmaf(pv.y, w, a1);
+                    }
+                }
+                float r0 = a0 * inv_l, r1 = a1 * inv_l;
+                if (d2 + blockDim.x >= half_v) TESSERA_PDL_GO();
+                if (y_bf16 != 0u) {
+                    *reinterpret_cast<u32*>(static_cast<u16*>(out) + out_base + u64(d)) =
+                        tree_pack_bf16x2(r0, r1);
+                } else {
+                    *reinterpret_cast<float2*>(static_cast<float*>(out) + out_base + u64(d)) =
+                        make_float2(r0, r1);
+                }
+            }
+            if (tid >= half_v) TESSERA_PDL_GO();
+        } else {
+            for (u32 d = tid; d < v_dim; d += blockDim.x) {
+                float acc = 0.0f;
+                if (inv_l > 0.0f) {
+                    for (u32 k = 0u; k < nact; k++) {
+                        u64 sb = head_base + u64(s_act[k]) * u64(stride);
+                        acc = fmaf(__ldg(part + sb + u64(d)), s_w[k], acc);
+                    }
+                }
+                if (d + blockDim.x >= v_dim) TESSERA_PDL_GO();
+                tree_store_f32_or_bf16(out, out_base + u64(d), acc * inv_l, y_bf16);
+            }
+            if (tid >= v_dim) TESSERA_PDL_GO();
+        }
+        return;
+    }
+
+    if (tid < 32u) {
+        float mv = tree_neg_inf();
+        for (u32 s = tid; s < splits; s += 32u) {
+            u64 sb = head_base + u64(s) * u64(stride);
+            float ms = __ldg(part + sb + u64(v_dim));
+            float ls = __ldg(part + sb + u64(v_dim) + 1ull);
+            if (ls > 0.0f) mv = fmaxf(mv, ms);
+        }
+        mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 16u));
+        mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 8u));
+        mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 4u));
+        mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 2u));
+        mv = fmaxf(mv, __shfl_xor_sync(0xFFFFFFFFu, mv, 1u));
+        float lt = 0.0f;
+        if (mv > tree_neg_inf()) {
+            for (u32 s = tid; s < splits; s += 32u) {
+                u64 sb = head_base + u64(s) * u64(stride);
+                float ms = __ldg(part + sb + u64(v_dim));
+                float ls = __ldg(part + sb + u64(v_dim) + 1ull);
+                if (ls > 0.0f) lt += ls * tree_safe_exp_diff(ms, mv);
+            }
+        }
+        float l_tot = tree_warp_sum(lt);
+        if (tid == 0u) {
+            s_mmax = mv;
+            s_inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        }
+    }
+    __syncthreads();
+    float m_max = s_mmax;
+    float inv_l = s_inv_l;
+    for (u32 d = tid; d < v_dim; d += blockDim.x) {
+        float acc = 0.0f;
+        if (inv_l > 0.0f) {
+            for (u32 s = 0u; s < splits; s++) {
+                u64 sb = head_base + u64(s) * u64(stride);
+                float ms = __ldg(part + sb + u64(v_dim));
+                float ls = __ldg(part + sb + u64(v_dim) + 1ull);
+                if (ls > 0.0f) acc = fmaf(__ldg(part + sb + u64(d)), tree_safe_exp_diff(ms, m_max), acc);
+            }
+        }
+        if (d + blockDim.x >= v_dim) TESSERA_PDL_GO();
         tree_store_f32_or_bf16(out, out_base + u64(d), acc * inv_l, y_bf16);
     }
+    if (tid >= v_dim) TESSERA_PDL_GO();
 }
 
 #endif

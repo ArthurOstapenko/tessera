@@ -26,8 +26,15 @@
 #define TREE_IDX_MIN_BLOCKS 2
 #endif
 #define TREE_IDX_QT_THREADS 256
-#ifndef TREE_IDX_QT_MIN_BLOCKS
+#ifdef TREE_IDX_QT_MIN_BLOCKS
+#ifndef TREE_IDX_QT64_MIN_BLOCKS
+#define TREE_IDX_QT64_MIN_BLOCKS TREE_IDX_QT_MIN_BLOCKS
+#endif
+#else
 #define TREE_IDX_QT_MIN_BLOCKS 2
+#ifndef TREE_IDX_QT64_MIN_BLOCKS
+#define TREE_IDX_QT64_MIN_BLOCKS 1
+#endif
 #endif
 #define TREE_CAUSAL_THREADS 256
 #define TREE_CAUSAL_MIN_BLOCKS 2
@@ -290,6 +297,24 @@ TESSERA_FN u32 tree_pack2(float lo, float hi) {
         return o;
     }
     return mma::f32x2_to_f16x2(lo, hi);
+}
+
+TESSERA_FN void tree_store_vec2(void* out, u64 off, float v0, float v1, u32 y_bf16) {
+    if (y_bf16 != 0u) {
+        *reinterpret_cast<u32*>(static_cast<u16*>(out) + off) = tree_pack2<true>(v0, v1);
+    } else {
+        *reinterpret_cast<float2*>(static_cast<float*>(out) + off) = make_float2(v0, v1);
+    }
+}
+
+TESSERA_FN void tree_store_vec4(
+    void* out, u64 off, float v0, float v1, float v2, float v3, u32 y_bf16) {
+    if (y_bf16 != 0u) {
+        *reinterpret_cast<uint2*>(static_cast<u16*>(out) + off) =
+            make_uint2(tree_pack2<true>(v0, v1), tree_pack2<true>(v2, v3));
+    } else {
+        *reinterpret_cast<float4*>(static_cast<float*>(out) + off) = make_float4(v0, v1, v2, v3);
+    }
 }
 
 template <bool BF16>

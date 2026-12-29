@@ -70,9 +70,7 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn lin_meta(n: usize) -> Vec<u32> {
-    (0..n as u32)
-        .flat_map(|i| [0, ((1u64 << (i + 1)) - 1) as u32, 0])
-        .collect()
+    (0..n as u32).flat_map(|i| [i + 1, 0, 0]).collect()
 }
 
 fn run_seq(

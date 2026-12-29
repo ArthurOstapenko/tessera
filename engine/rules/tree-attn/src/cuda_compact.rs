@@ -82,6 +82,7 @@ fn compact_source(k: &CudaKvCompact) -> Source {
         self.tile_shift,
         self.warps,
     )),
+    pdl,
 )]
 struct CudaKvCompact {
     s: CompactSpec,
