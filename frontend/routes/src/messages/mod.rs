@@ -17,7 +17,7 @@ use tessera_chat::{
     ResponseParser, ToolCall,
 };
 use tessera_engine::Cancel;
-use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice, ToolSpec};
+use tessera_tasks::api::{Finish, Format, Params, Refused, Step, ToolChoice, ToolSpec};
 use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
@@ -203,6 +203,13 @@ enum Think {
 struct OutputConfig {
     #[serde(default, deserialize_with = "wire::effort")]
     effort: Option<String>,
+    format: Option<OutputFormat>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OutputFormat {
+    JsonSchema { schema: Value },
 }
 
 #[derive(Deserialize)]
@@ -215,6 +222,7 @@ struct Input {
     tool_choice: Option<Choice>,
     thinking: Option<Think>,
     output_config: Option<OutputConfig>,
+    output_format: Option<OutputFormat>,
     temperature: Option<f32>,
     think_temperature: Option<f32>,
     top_p: Option<f32>,
@@ -523,10 +531,18 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
     let parser = chat.response().cloned();
     let tool_set = tool_schemas(input.tools.take(), input.tool_choice.as_ref())?;
     let (tools, allowed_tools, tool_choice) = (tool_set.schemas, tool_set.names, tool_set.choice);
+    let format = input.output_config.as_mut().and_then(|c| c.format.take());
+    let format = format.or(input.output_format.take());
+    let guided = format.is_some();
+    if guided && tool_choice != ToolChoice::Auto {
+        return Err(Fail::bad(
+            "`tool_choice` cannot force a tool call with `output_config.format`",
+        ));
+    }
     if !tools.is_empty() && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(Fail::bad("model does not support tool calling"));
     }
-    let parser = parser.map(|p| p.with_tools(&tools));
+    let mut parser = parser.map(|p| p.with_tools(&tools));
     let (think, enabled_budget) = match input.thinking {
         Some(Think::Enabled { budget_tokens }) => (Some(true), budget_tokens),
         Some(Think::Adaptive) => (Some(true), None),
@@ -539,6 +555,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         .and_then(|c| c.effort.as_deref());
     let (mut think, mut effort) =
         tessera_chat::choose_effort(think, asked_effort, model.default_effort.as_deref());
+    crate::unframe_guided(guided, &mut parser, &mut think, &mut effort);
     let asked = input.thinking_budget.or(enabled_budget);
     crate::starve_think(model, asked, &mut think, &mut effort);
     // Below 4 tokens there is no room to close thinking.
@@ -582,13 +599,19 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         if tool_choice != ToolChoice::Auto {
             return Err(Fail::bad("a forced tool_choice cannot continue a prefill"));
         }
+        if guided {
+            return Err(Fail::bad(
+                "`output_config.format` cannot continue a prefill",
+            ));
+        }
         continue_final(&mut rendered, text)?;
     }
     let off = (
         prefill.is_none() && think == Some(false) && tool_choice == ToolChoice::Auto,
-        !tools.is_empty(),
+        !tools.is_empty() && !guided,
     );
-    let mut thinking_budget = crate::skip_thinking(model, off, &mut rendered, asked);
+    let mut thinking_budget =
+        crate::skip_thinking(model, off, &mut rendered, asked).filter(|_| !guided);
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut rendered, &tool_choice)
             .map_err(|e| Fail::bad(e.message))?;
@@ -626,6 +649,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
     let params = Params {
         max_tokens: input.max_tokens,
         stop: input.stop_sequences,
+        format: format.map(|OutputFormat::JsonSchema { schema }| Format::Schema(schema)),
         raw: parser.is_some(),
         sampling,
         starts_thinking: thinking,

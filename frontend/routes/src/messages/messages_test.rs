@@ -5,7 +5,7 @@ use crate::mocks::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::{Finish, Tokens, ToolChoice};
+use tessera_tasks::api::{Finish, Format, Tokens, ToolChoice};
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{
       "thinking":{"open":"<think>","close":"</think>","content":"text"},
@@ -16,13 +16,12 @@ fn tool_parser() -> ResponseParser {
 }
 #[test]
 fn messages_whole_and_errors() {
-    let empty: Slot = Arc::new(OnceLock::new());
-    let (status, body) = json(&empty, "/v1/messages", Some(json!({})));
+    let (status, body) = json(&Arc::new(OnceLock::new()), "/v1/messages", Some(json!({})));
     let err = body["error"]["type"].as_str();
     assert_eq!((status, err), (503, Some("overloaded_error")));
     let mock = Arc::new(MockGenerator::default());
     let slot = loaded(&mock, true);
-    let req = json!({"model": "m", "max_tokens": 2,
+    let req = json!({"model": "m", "max_tokens": 2, "output_config": {"format": {"type": "json_schema", "schema": {}}},
         "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "h"}]}]});
     let (status, res) = json(&slot, "/v1/messages", Some(req.clone()));
@@ -30,6 +29,7 @@ fn messages_whole_and_errors() {
     assert_eq!(head, (200, Some("message"), Some("end_turn")));
     assert_eq!(res["content"][0], json!({"type": "text", "text": "hello"}));
     assert_eq!(res["usage"]["output_tokens"], 2);
+    assert_eq!(mock.took().format, Some(Format::Schema(json!({}))));
     let (_, sse) = stream(&slot, "/v1/messages", req);
     assert!(res["usage"]["input_tokens"] == 11 && sse.contains("\"input_tokens\":11"));
     let msg = |m, max| json!({"model": m, "max_tokens": max, "messages": [{"role": "user", "content": "a"}]});
