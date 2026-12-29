@@ -1203,6 +1203,71 @@
     },
     {
       "kind": "render",
+      "name": "null_content_containment",
+      "template": "{% for m in messages %}{% if m.role == 'assistant' %}{% if '</think>' in m.content %}T{% endif %}[{{ m.content }}]{% for c in m.tool_calls %}<{{ c.function.name }}:{{ c.function.arguments | tojson }}>{% endfor %}{% else %}{{ m.content }}{% endif %}{% endfor %}",
+      "messages": [
+        {
+          "role": "user",
+          "content": "u"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": {
+                  "a": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "ok"
+        }
+      ],
+      "want": {
+        "text": "u[]<f:{\"a\": 1}>ok"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "null_content_string_method",
+      "template": "{% for m in messages %}{% if m.role == 'assistant' %}[{{ m.content.lstrip() }}]{% for c in m.tool_calls %}<{{ c.function.name }}:{{ c.function.arguments + '' }}>{% endfor %}{% else %}{{ m.content }}{% endif %}{% endfor %}",
+      "messages": [
+        {
+          "role": "user",
+          "content": "u"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": {
+                  "a": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "ok"
+        }
+      ],
+      "want": {
+        "text": "u[]<f:{\"a\":1}>ok"
+      }
+    },
+    {
+      "kind": "render",
       "name": "parts_deepseek_flattens_text",
       "hf_fixture": "deepseek",
       "messages": [

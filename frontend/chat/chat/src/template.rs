@@ -721,15 +721,20 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
-        match self.render_raw(messages, options) {
-            Err(e) if e.kind() == minijinja::ErrorKind::InvalidOperation => {
-                // Some templates join arguments to text: retry with JSON text.
-                let Some(texts) = text_arguments(messages) else {
-                    return Err(e);
-                };
-                self.render_raw(&texts, options).or(Err(e))
-            }
-            other => other,
+        use ErrorKind::{InvalidOperation, UnknownMethod};
+        let e = match self.render_raw(messages, options) {
+            Err(e) if matches!(e.kind(), InvalidOperation | UnknownMethod) => e,
+            other => return other,
+        };
+        // Some templates join arguments to text: retry with JSON text.
+        let texts = text_arguments(messages);
+        if let Some(Ok(text)) = texts.map(|m| self.render_raw(&m, options)) {
+            return Ok(text);
+        }
+        // Some templates need string content: retry with empty strings.
+        match crate::parts::empty_content(messages) {
+            Some(filled) => self.render_raw_retry(&filled, options).or(Err(e)),
+            None => Err(e),
         }
     }
 

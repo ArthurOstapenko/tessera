@@ -206,6 +206,21 @@ pub(crate) fn normalize<'m>(template: &Template, messages: &'m [Message]) -> Cow
     Cow::Owned(out)
 }
 
+/// `messages` with unset content as empty text, if any.
+pub(crate) fn empty_content(messages: &[Message]) -> Option<Vec<Message>> {
+    let unset = |m: &Message| m.content.is_none() && m.parts.is_none();
+    if !messages.iter().any(unset) {
+        return None;
+    }
+    let mut out = messages.to_vec();
+    for m in &mut out {
+        if unset(m) {
+            m.content = Some(String::new());
+        }
+    }
+    Some(out)
+}
+
 impl Message {
     /// A multi-part message for `role`.
     pub fn parts(role: impl Into<String>, parts: Vec<MessagePart>) -> Self {
