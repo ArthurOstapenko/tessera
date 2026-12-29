@@ -10,11 +10,13 @@ pub use context::{Context, ContextConfig, Kernel, compile_ptx_with, nvrtc_versio
 
 crate::device::backend_api!(Context);
 
-use std::ffi::c_int;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::api::Handle;
+use crate::api::{Api, Handle, Kind, LaunchSpec, Remap};
 use driver::Driver;
 
 pub(super) fn has_stranded() -> bool {
@@ -200,5 +202,164 @@ impl driver::HostVmm for HostNumaVmm<'_> {
 
     fn release(&self, handle: u64) -> bool {
         unsafe { (self.table.cu_mem_release)(handle) == driver::CUDA_SUCCESS }
+    }
+}
+
+#[repr(C)]
+struct KernelNodeParams {
+    func: Handle,
+    grid: [u32; 3],
+    block: [u32; 3],
+    shared_bytes: u32,
+    kernel_params: *mut *mut c_void,
+    extra: *mut *mut c_void,
+}
+const _: () = assert!(std::mem::size_of::<KernelNodeParams>() == 56);
+
+type TrackedNode = (Handle, Kernel, ([u32; 3], [u32; 3], u32), KernelArgs);
+
+/// Captured template graph and KV kernel nodes for rebinding.
+pub(super) struct GraphRebind {
+    api: &'static Driver,
+    graph: Handle,
+    spans: Vec<(u64, u64)>,
+    nodes: Vec<TrackedNode>,
+}
+unsafe impl Send for GraphRebind {}
+unsafe impl Sync for GraphRebind {}
+impl Drop for GraphRebind {
+    fn drop(&mut self) {
+        if !self.graph.is_null() {
+            self.api.destroy(Kind::Graph, self.graph);
+        }
+    }
+}
+
+struct CaptureTrack {
+    spans: Vec<(u64, u64)>,
+    nodes: Vec<TrackedNode>,
+    seen: HashSet<usize>,
+    ok: bool,
+}
+thread_local! {
+    static CAPTURE_TRACK: RefCell<Option<CaptureTrack>> = const { RefCell::new(None) };
+}
+
+fn in_spans(ptr: u64, spans: &[(u64, u64)]) -> bool {
+    spans.iter().any(|&(lo, hi)| ptr >= lo && ptr < hi)
+}
+
+pub(super) fn begin_track(spans: &[(u64, u64)], l2_ptr: u64) {
+    let ok = l2_ptr == 0 || !in_spans(l2_ptr, spans);
+    let tr = (!spans.is_empty()).then(|| CaptureTrack {
+        spans: spans.to_vec(),
+        nodes: vec![],
+        seen: HashSet::new(),
+        ok,
+    });
+    CAPTURE_TRACK.with(|c| *c.borrow_mut() = tr);
+}
+
+pub(super) fn record_launch(
+    drv: &Driver,
+    k: &Kernel,
+    s: LaunchSpec,
+    args: &KernelArgs,
+    tma: bool,
+    l2: u64,
+) {
+    CAPTURE_TRACK.with(|c| {
+        let mut slot = c.borrow_mut();
+        let Some(tr) = slot.as_mut().filter(|t| t.ok) else {
+            return;
+        };
+        let touches = args.has_ptr_in(&tr.spans);
+        if (l2 != 0 && in_spans(l2, &tr.spans)) || (touches && tma) {
+            tr.ok = false;
+            return;
+        }
+        let (mut st, mut deps, mut n) = (0, std::ptr::null(), 0);
+        let (n0, n1) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let rc = unsafe {
+            (drv.cu_stream_get_capture_info)(s.stream, &mut st, n0, n1, &mut deps, &mut n)
+        };
+        if rc != driver::CUDA_SUCCESS || st != 1 || n != 1 || deps.is_null() {
+            tr.ok = false;
+            return;
+        }
+        let node = unsafe { *deps };
+        tr.seen.insert(node as usize);
+        if touches {
+            tr.nodes.push((
+                node,
+                k.clone(),
+                (s.grid, s.block, s.shared_bytes),
+                args.clone(),
+            ));
+        }
+    });
+}
+
+pub(super) fn finish_track(api: &'static Driver, graph: Handle) -> Option<GraphRebind> {
+    let tr = CAPTURE_TRACK.with(|c| c.borrow_mut().take())?;
+    if !tr.ok || graph.is_null() {
+        return None;
+    }
+    let (mut n, ok) = (0usize, driver::CUDA_SUCCESS);
+    let mut ns = (unsafe { (api.cu_graph_get_nodes)(graph, std::ptr::null_mut(), &mut n) } == ok)
+        .then(|| vec![std::ptr::null_mut(); n])?;
+    let got = n == 0 || unsafe { (api.cu_graph_get_nodes)(graph, ns.as_mut_ptr(), &mut n) } == ok;
+    let valid = got
+        && ns[..n].iter().all(|&h| {
+            let mut ty = -1;
+            (unsafe { (api.cu_graph_node_get_type)(h, &mut ty) }) == ok
+                && (matches!(ty, 0 if tr.seen.contains(&(h as usize))) || matches!(ty, 5..=7))
+        });
+    valid.then_some(GraphRebind {
+        api,
+        graph,
+        spans: tr.spans,
+        nodes: tr.nodes,
+    })
+}
+
+impl GraphRebind {
+    pub(super) fn covers(&self, spans: &[(u64, u64)]) -> bool {
+        spans.iter().all(|s| self.spans.contains(s))
+    }
+
+    pub(super) fn apply(&mut self, exec: Handle, remaps: &[Remap]) -> bool {
+        if !remaps
+            .iter()
+            .all(|&(lo, hi, _, _)| self.spans.contains(&(lo, hi)))
+        {
+            return false;
+        }
+        for (node, k, (grid, block, shared_bytes), args) in &mut self.nodes {
+            if !args.remap_ptrs(remaps) {
+                continue;
+            }
+            let mut ptrs = args.pointers();
+            let p = KernelNodeParams {
+                func: k.raw,
+                grid: *grid,
+                block: *block,
+                shared_bytes: *shared_bytes,
+                kernel_params: ptrs.as_mut_ptr(),
+                extra: std::ptr::null_mut(),
+            };
+            let raw = std::ptr::from_ref(&p).cast();
+            if unsafe { (self.api.cu_graph_exec_kernel_params)(exec, *node, raw) }
+                != driver::CUDA_SUCCESS
+            {
+                return false;
+            }
+        }
+        for s in &mut self.spans {
+            if let Some(&(_, _, dst, len)) = remaps.iter().find(|&&(l, h, _, _)| (l, h) == *s) {
+                *s = (dst, dst + len as u64);
+            }
+        }
+        true
     }
 }

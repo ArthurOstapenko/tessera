@@ -104,11 +104,12 @@ pub trait Apart: Send {
 }
 
 /// Typed kernel arguments in aligned slots.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct KernelArgs {
     args: Vec<Arg>,
 }
 
+#[derive(Clone)]
 enum Arg {
     /// A device address.
     Pointer(u64),
@@ -202,6 +203,29 @@ impl KernelArgs {
             Some(Arg::Pointer(slot)) => Some(std::mem::replace(slot, ptr)),
             _ => None,
         }
+    }
+
+    /// True when any pointer argument lies within `spans`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn has_ptr_in(&self, spans: &[(u64, u64)]) -> bool {
+        self.args.iter().any(
+            |a| matches!(*a, Arg::Pointer(p) if spans.iter().any(|&(lo, hi)| p >= lo && p < hi)),
+        )
+    }
+    /// Atomically remaps pointer arguments matching `(lo, hi, dst, _)`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn remap_ptrs(&mut self, remaps: &[(u64, u64, u64, usize)]) -> bool {
+        let mut hit = false;
+        for arg in &mut self.args {
+            if let Arg::Pointer(p) = arg
+                && let Some(&(lo, _, dst, _)) =
+                    remaps.iter().find(|&&(l, h, _, _)| *p >= l && *p < h)
+            {
+                *p = dst + (*p - lo);
+                hit = true;
+            }
+        }
+        hit
     }
 
     /// Each argument in order, for binding by index.

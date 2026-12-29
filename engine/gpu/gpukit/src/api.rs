@@ -188,6 +188,16 @@ pub trait Api: Sync + Sized + 'static {
         Ok(())
     }
     fn instantiate(&self, graph: Handle) -> Result<Handle, Error>;
+    fn begin_track(&self, _spans: &[(u64, u64)], _l2_ptr: u64) {}
+    fn end_track(&'static self, _graph: Handle) -> Option<GraphMeta> {
+        None
+    }
+    fn can_rebind(&self, _meta: &MetaRef, _spans: &[(u64, u64)]) -> bool {
+        false
+    }
+    fn rebind_exec(&self, _exec: Handle, _meta: &mut MetaRef, _r: &[Remap]) -> bool {
+        false
+    }
     /// Runs a graph on `stream`.
     fn replay(&self, exec: Handle, stream: Handle) -> Result<(), Error>;
     /// Runs before a graph replays to drain prep work.
@@ -432,6 +442,13 @@ pub(super) fn lock_mut<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+macro_rules! forward_context {
+    ($($vis:vis fn $name:ident(&$this:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty { $($body:tt)* };)*) => {
+        $($vis fn $name(&$this, $($arg: $ty),*) -> $ret { $($body)* })*
+    };
+}
+pub(super) use forward_context;
+
 impl<A: Api> Context<A> {
     pub(crate) fn made(
         api: &'static A,
@@ -461,21 +478,26 @@ impl<A: Api> Context<A> {
         }))
     }
 
-    /// Narrows the calling thread to the device's NUMA CPUs.
-    pub fn bind_numa(&self) {
-        let _ = self.0.numa_node.map(crate::numa::bind_cpu);
-    }
-
-    pub(crate) fn own(&self) -> &A::Own {
-        &self.0.own
-    }
-
-    pub fn api(&self) -> &'static A {
-        self.0.api
-    }
-
-    pub fn name(&self) -> &str {
-        &self.0.name
+    forward_context! {
+        pub fn bind_numa(&self) -> () { if let Some(n) = self.0.numa_node { crate::numa::bind_cpu(n); } };
+        pub(crate) fn own(&self) -> &A::Own { &self.0.own };
+        pub fn api(&self) -> &'static A { self.0.api };
+        pub fn name(&self) -> &str { &self.0.name };
+        pub fn set_current(&self) -> Result<(), Error> { self.0.api.set_current(&self.0.own, self.0.device) };
+        pub fn set_lane(&self, lane: u8) -> () { A::active_lane().with(|c| c.set(lane)) };
+        pub fn active_lane(&self) -> u8 { A::active_lane().with(Cell::get) };
+        pub fn record_lane(&self, lane: u8, slot: usize) -> Result<(), Error> { self.locked(|a| { let (s, e) = (self.stream_of(a, lane)?, self.event_of(a, slot)?); a.record_event(e, s) }) };
+        pub fn wait_lane(&self, lane: u8, slot: usize) -> Result<(), Error> { self.locked(|a| { let (s, e) = (self.stream_of(a, lane)?, self.event_of(a, slot)?); a.wait_event(s, e) }) };
+        pub fn queue_upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> { self.locked(|a| { a.on_write(&self.0.own, ptr, bytes.len()); a.upload_async(ptr, bytes, self.stream_of(a, self.active_lane())?) }) };
+        pub fn queue_download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> { self.locked(|a| a.download_async(ptr, bytes, self.stream_of(a, self.active_lane())?)) };
+        pub fn release(&self) -> () { if let Some(g) = self.0.gate.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { g.open(); } };
+        pub fn register(&self, host: *mut u8, size: usize) -> Result<u64, Error> { self.locked(|a| a.register(host.cast(), size)) };
+        pub fn unregister(&self, host: *mut u8) -> () { self.with_current(|a| a.unregister(host.cast())) };
+        pub fn ipc_export(&self, ptr: u64) -> Result<IpcHandle, Error> { self.locked(|a| a.ipc_export(ptr)) };
+        pub fn ipc_open(&self, handle: IpcHandle) -> Result<u64, Error> { self.locked(|a| a.ipc_open(handle)) };
+        pub fn ipc_close(&self, ptr: u64) -> () { self.with_current(|a| a.ipc_close(ptr)) };
+        pub fn stats(&self, kernel: &Kernel<A>) -> Option<KernelStats> { self.locked(|a| Ok(a.stats(kernel.raw))).ok().flatten() };
+        pub fn compile_kernel(&self, source: &str, entry: &str) -> Result<Kernel<A>, Error> { self.compile_kernel_with(source, entry, &[]) };
     }
 
     #[cfg(feature = "rocm")]
@@ -483,9 +505,11 @@ impl<A: Api> Context<A> {
         self.0.device
     }
 
-    /// Make this device current on the calling thread.
-    pub fn set_current(&self) -> Result<(), Error> {
-        self.0.api.set_current(&self.0.own, self.0.device)
+    pub(super) fn with_current(&self, f: impl FnOnce(&'static A)) {
+        let _hold = self.hold();
+        if self.set_current().is_ok() {
+            f(self.0.api);
+        }
     }
 
     /// The lock, unless this thread is the one capturing.
@@ -539,51 +563,6 @@ impl<A: Api> Context<A> {
         Ok(events[slot] as Handle)
     }
 
-    /// Selects the active execution lane on this thread.
-    pub fn set_lane(&self, lane: u8) {
-        A::active_lane().with(|c| c.set(lane));
-    }
-
-    /// Active execution lane on this thread.
-    pub fn active_lane(&self) -> u8 {
-        A::active_lane().with(Cell::get)
-    }
-
-    /// Records sync event `slot` on `lane`.
-    pub fn record_lane(&self, lane: u8, slot: usize) -> Result<(), Error> {
-        self.locked(|a| {
-            let stream = self.stream_of(a, lane)?;
-            let ev = self.event_of(a, slot)?;
-            a.record_event(ev, stream)
-        })
-    }
-
-    /// Makes `lane` wait on sync event `slot`.
-    pub fn wait_lane(&self, lane: u8, slot: usize) -> Result<(), Error> {
-        self.locked(|a| {
-            let stream = self.stream_of(a, lane)?;
-            let ev = self.event_of(a, slot)?;
-            a.wait_event(stream, ev)
-        })
-    }
-
-    /// Copies pinned `bytes` to the device on the active lane.
-    pub fn queue_upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
-        self.locked(|a| {
-            a.on_write(&self.0.own, ptr, bytes.len());
-            let stream = self.stream_of(a, A::active_lane().with(Cell::get))?;
-            a.upload_async(ptr, bytes, stream)
-        })
-    }
-
-    /// Copies device bytes to pinned `bytes` on the active lane.
-    pub fn queue_download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
-        self.locked(|a| {
-            let stream = self.stream_of(a, A::active_lane().with(Cell::get))?;
-            a.download_async(ptr, bytes, stream)
-        })
-    }
-
     /// Records a timing event after the work queued so far.
     pub fn stamp(&self) -> Result<(), Error> {
         let event = self.locked(|a| a.event())?;
@@ -622,21 +601,6 @@ impl<A: Api> Context<A> {
             *gate = Some(Gate::new(self)?);
         }
         gate.as_ref().map_or(Ok(()), Gate::close)
-    }
-
-    /// Lets the default stream run past the gate.
-    pub fn release(&self) {
-        if let Some(gate) = lock_mut(&self.0.gate).as_ref() {
-            gate.open();
-        }
-    }
-
-    /// Runs a captured graph on the active lane.
-    pub fn replay(&self, graph: &Graph<A>) -> Result<(), Error> {
-        self.set_current()?;
-        self.0.api.before_replay(&self.0.own)?;
-        let stream = self.stream_of(self.0.api, A::active_lane().with(Cell::get))?;
-        self.0.api.replay(graph.exec, stream)
     }
 
     /// Load a code image, reusing identical images.
@@ -694,33 +658,6 @@ impl<A: Api> Context<A> {
         api.pin_free(&self.0.own, self.0.device, host, &lanes, can_sync);
     }
 
-    /// Maps `size` bytes at `host` for the device.
-    pub fn register(&self, host: *mut u8, size: usize) -> Result<u64, Error> {
-        self.locked(|a| a.register(host.cast(), size))
-    }
-
-    pub fn unregister(&self, host: *mut u8) {
-        let _hold = self.hold();
-        if self.set_current().is_ok() {
-            self.0.api.unregister(host.cast());
-        }
-    }
-
-    pub fn ipc_export(&self, ptr: u64) -> Result<IpcHandle, Error> {
-        self.locked(|a| a.ipc_export(ptr))
-    }
-
-    pub fn ipc_open(&self, handle: IpcHandle) -> Result<u64, Error> {
-        self.locked(|a| a.ipc_open(handle))
-    }
-
-    pub fn ipc_close(&self, ptr: u64) {
-        let _hold = self.hold();
-        if self.set_current().is_ok() {
-            self.0.api.ipc_close(ptr);
-        }
-    }
-
     /// Blocks of `kernel` one unit holds at once.
     pub fn resident(&self, kernel: &Kernel<A>, threads: u32, shared: u32) -> Result<u32, Error> {
         self.locked(|a| {
@@ -741,16 +678,6 @@ impl<A: Api> Context<A> {
         }
         kernel.shared.store(shared, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Static register and memory counts for `kernel`.
-    pub fn stats(&self, kernel: &Kernel<A>) -> Option<KernelStats> {
-        self.locked(|a| Ok(a.stats(kernel.raw))).ok().flatten()
-    }
-
-    /// Compile for this device and resolve `entry`.
-    pub fn compile_kernel(&self, source: &str, entry: &str) -> Result<Kernel<A>, Error> {
-        self.compile_kernel_with(source, entry, &[])
     }
 
     /// Compile with extra flags and resolve `entry`.
@@ -919,5 +846,7 @@ unsafe impl<A: Api> Send for Kernel<A> {}
 unsafe impl<A: Api> Sync for Kernel<A> {}
 
 mod shared;
-pub use shared::Graph;
+pub(crate) type MetaRef = dyn std::any::Any + Send + Sync;
+pub(crate) type GraphMeta = Box<MetaRef>;
+pub(crate) type Remap = (u64, u64, u64, usize);
 pub(crate) use shared::{bandwidth, device_memory, shared_api};

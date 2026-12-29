@@ -5,7 +5,7 @@ use tessera_graph::{
     Stage, TensorType, View,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load};
-use tessera_lower::{Device, Pins, Tree, kept};
+use tessera_lower::{Device, Pins, Tree, Wants, kept, lower_upto};
 use tessera_rule_cases::testing::cuda::with_knobs;
 pub(super) use tessera_rule_cases::testing::cuda::{
     Check, arch_dev, draft_entry, draft_out, draft_step, draft_text, kept_dev, sized_tree,
@@ -93,18 +93,11 @@ fn ring_graph_sinks(heads: u64, kv_heads: u64, width: u64, mla: bool, sinks: boo
     }
     specs.extend([(Role::Slots, ids.clone()), (Role::Positions, ids)]);
     let ins = add_inputs(&mut g, &specs);
-    let (v_in, sl, pos) = if mla {
-        (ins[1], ins[2], ins[3])
-    } else {
-        (ins[2], ins[3], ins[4])
-    };
+    let i = usize::from(!mla);
+    let (v_in, sl, pos) = (ins[1 + i], ins[2 + i], ins[3 + i]);
     g.kept.push(kept_ty.clone());
-    let k = push_node(
-        &mut g,
-        Op::Append(0),
-        vec![ins[1], sl, pos],
-        kept_ty.clone(),
-    );
+    let (a, kt) = (vec![ins[1], sl, pos], kept_ty.clone());
+    let k = push_node(&mut g, Op::Append(0), a, kt);
     let v = if mla {
         k
     } else {
@@ -855,4 +848,15 @@ fn indexer_qt_small_parity() {
             }
         }
     }
+}
+#[test]
+fn kept_alloc_preserves_splits() {
+    let (mut g, mut a) = (ring_graph(128, 1, 576, true), mla_att(false));
+    let mut b = arch_dev("sm_120", BF16_FORM);
+    (a.mask, b.kept) = (Mask::Causal, &kept::PAGED16);
+    g.nodes.last_mut().unwrap().op = Op::Attend(a);
+    let sz = [(Rows, 4), (Seqs, 2), (Context, 1024)];
+    let d = |k| b.clone().with_kept_alloc(Some(k));
+    let p = |k| lower_upto(&g, 0, Wants::ALL, &sz, &[Context], &d(k)).unwrap();
+    assert!(p(256).steps == p(4096).steps && p(4096).buffers > p(256).buffers);
 }

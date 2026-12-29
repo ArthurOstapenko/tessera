@@ -128,6 +128,18 @@ type CuLaunchKernelEx = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut *mut c_void,
 ) -> CUresult;
+type CuStreamCaptureInfo = unsafe extern "C" fn(
+    CUstream,
+    *mut c_int,
+    *mut u64,
+    *mut CUgraph,
+    *mut *const *mut c_void,
+    *mut usize,
+) -> CUresult;
+type CuGraphGetNodes = unsafe extern "C" fn(CUgraph, *mut *mut c_void, *mut usize) -> CUresult;
+type CuGraphNodeGetType = unsafe extern "C" fn(*mut c_void, *mut c_int) -> CUresult;
+type CuGraphExecKernelParams =
+    unsafe extern "C" fn(CUgraphExec, *mut c_void, *const c_void) -> CUresult;
 type CuGraphInstantiate = unsafe extern "C" fn(*mut CUgraphExec, CUgraph, u64) -> CUresult;
 type CuGetErrorName = unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult;
 type CuGetErrorString = unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult;
@@ -187,6 +199,11 @@ tessera_dl::library! {
         pub(crate) cu_stream_begin_capture: entry::Capture = "cuStreamBeginCapture_v2",
         pub(crate) cu_stream_end_capture: entry::EndCapture = "cuStreamEndCapture",
         pub(crate) cu_stream_is_capturing: CuStreamIsCapturing = "cuStreamIsCapturing",
+        pub(crate) cu_stream_get_capture_info: CuStreamCaptureInfo = "cuStreamGetCaptureInfo_v2",
+        pub(crate) cu_graph_get_nodes: CuGraphGetNodes = "cuGraphGetNodes",
+        pub(crate) cu_graph_node_get_type: CuGraphNodeGetType = "cuGraphNodeGetType",
+        pub(crate) cu_graph_exec_kernel_params: CuGraphExecKernelParams =
+            "cuGraphExecKernelNodeSetParams",
         pub(crate) cu_graph_instantiate: CuGraphInstantiate = "cuGraphInstantiateWithFlags",
         pub(crate) cu_graph_launch: entry::Replay = "cuGraphLaunch",
         pub(crate) cu_graph_exec_destroy: entry::OnHandle = "cuGraphExecDestroy",
@@ -654,42 +671,46 @@ impl CudaVmm<'_> {
     fn ok(&self, code: CUresult, what: &str) -> Result<(), String> {
         self.driver.check(code, what).map_err(|e| e.to_string())
     }
+
+    fn tbl(&self) -> Result<&'static VmmTable, String> {
+        self.table.ok_or_else(|| "CUDA VMM unavailable".into())
+    }
 }
 
 impl crate::attic::Vmm for CudaVmm<'_> {
     fn granularity(&self) -> Option<usize> {
         let table = self.table?;
-        let mut g_plain = 0usize;
-        let mut g_fd = 0usize;
-        let p_plain = self.prop(CU_MEM_HANDLE_TYPE_NONE);
-        let p_fd = self.prop(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+        let (mut g_plain, mut g_fd) = (0usize, 0usize);
+        let (p_plain, p_fd) = (
+            self.prop(CU_MEM_HANDLE_TYPE_NONE),
+            self.prop(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR),
+        );
         let rc1 = unsafe {
             (table.cu_mem_granularity)(&mut g_plain, &p_plain, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
         };
         let rc2 = unsafe {
             (table.cu_mem_granularity)(&mut g_fd, &p_fd, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
         };
-        if rc1 != CUDA_SUCCESS || rc2 != CUDA_SUCCESS || g_plain == 0 || g_fd == 0 {
-            return None;
-        }
-        Some(crate::attic::lcm(g_plain, g_fd))
+        (rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && g_plain != 0 && g_fd != 0)
+            .then(|| crate::attic::lcm(g_plain, g_fd))
     }
 
     fn import_fd(&self, fd: i32) -> Result<u64, String> {
         let mut h = 0u64;
-        let raw = fd as usize as *mut c_void;
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc =
-            unsafe { (table.cu_mem_import)(&mut h, raw, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) };
+        let rc = unsafe {
+            (self.tbl()?.cu_mem_import)(
+                &mut h,
+                fd as usize as *mut c_void,
+                CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+            )
+        };
         self.ok(rc, "cuMemImportFromShareableHandle")?;
         Ok(h)
     }
 
     fn create(&self, size: usize) -> Result<u64, String> {
-        let mut h = 0u64;
-        let prop = self.prop(CU_MEM_HANDLE_TYPE_NONE);
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc = unsafe { (table.cu_mem_create)(&mut h, size, &prop, 0) };
+        let (mut h, prop) = (0u64, self.prop(CU_MEM_HANDLE_TYPE_NONE));
+        let rc = unsafe { (self.tbl()?.cu_mem_create)(&mut h, size, &prop, 0) };
         self.ok(rc, "cuMemCreate")?;
         Ok(h)
     }
@@ -702,8 +723,7 @@ impl crate::attic::Vmm for CudaVmm<'_> {
 
     fn reserve(&self, size: usize, align: usize) -> Result<u64, String> {
         let mut va = 0u64;
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc = unsafe { (table.cu_mem_reserve)(&mut va, size, align, 0, 0) };
+        let rc = unsafe { (self.tbl()?.cu_mem_reserve)(&mut va, size, align, 0, 0) };
         self.ok(rc, "cuMemAddressReserve")?;
         Ok(va)
     }
@@ -715,8 +735,7 @@ impl crate::attic::Vmm for CudaVmm<'_> {
     }
 
     fn map(&self, va: u64, size: usize, handle: u64) -> Result<(), String> {
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc = unsafe { (table.cu_mem_map)(va, size, 0, handle, 0) };
+        let rc = unsafe { (self.tbl()?.cu_mem_map)(va, size, 0, handle, 0) };
         self.ok(rc, "cuMemMap")
     }
 
@@ -734,8 +753,7 @@ impl crate::attic::Vmm for CudaVmm<'_> {
             },
             flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         };
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc = unsafe { (table.cu_mem_set_access)(va, size, &desc, 1) };
+        let rc = unsafe { (self.tbl()?.cu_mem_set_access)(va, size, &desc, 1) };
         self.ok(rc, "cuMemSetAccess")
     }
 
@@ -799,37 +817,34 @@ pub(super) fn l2_policy_win(
     persist_bytes: usize,
     stream: bool,
 ) -> StreamAttrValue {
-    let window = if base_ptr == 0 || window_bytes == 0 || (!stream && persist_bytes == 0) {
-        AccessPolicyWindow {
-            base_ptr: std::ptr::null_mut(),
-            num_bytes: 0,
-            hit_ratio: 0.0,
-            hit_prop: CU_ACCESS_PROPERTY_NORMAL,
-            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
-            pad: 0,
-        }
-    } else if stream {
-        AccessPolicyWindow {
-            base_ptr: base_ptr as *mut c_void,
-            num_bytes: window_bytes,
-            hit_ratio: 1.0,
-            hit_prop: CU_ACCESS_PROPERTY_STREAMING,
-            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
-            pad: 0,
-        }
-    } else {
-        let ratio = (persist_bytes as f64 / window_bytes as f64).clamp(0.0, 1.0) as f32;
-        AccessPolicyWindow {
-            base_ptr: base_ptr as *mut c_void,
-            num_bytes: window_bytes,
-            hit_ratio: ratio,
-            hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
-            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
-            pad: 0,
-        }
-    };
+    let (ptr, bytes, hit_ratio, hit_prop) =
+        if base_ptr == 0 || window_bytes == 0 || (!stream && persist_bytes == 0) {
+            (std::ptr::null_mut(), 0, 0.0, CU_ACCESS_PROPERTY_NORMAL)
+        } else if stream {
+            (
+                base_ptr as *mut c_void,
+                window_bytes,
+                1.0,
+                CU_ACCESS_PROPERTY_STREAMING,
+            )
+        } else {
+            let ratio = (persist_bytes as f64 / window_bytes as f64).clamp(0.0, 1.0) as f32;
+            (
+                base_ptr as *mut c_void,
+                window_bytes,
+                ratio,
+                CU_ACCESS_PROPERTY_PERSISTING,
+            )
+        };
     StreamAttrValue {
-        window,
+        window: AccessPolicyWindow {
+            base_ptr: ptr,
+            num_bytes: bytes,
+            hit_ratio,
+            hit_prop,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        },
         pad: [0; 4],
     }
 }

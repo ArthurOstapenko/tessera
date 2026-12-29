@@ -31,7 +31,12 @@ macro_rules! shared_api {
         ),
         occupancy: ($occ:ident, $occ_label:literal),
         func_attr: ($func_attr:ident, $func_attr_label:literal),
-        zero: ($zero:ident, $zero_label:literal) $(,)?
+        zero: ($zero:ident, $zero_label:literal),
+        streams: (
+            $st:ident, $st_label:literal,
+            $st_prio:ident, $st_prio_label:literal,
+            $prio_range:ident, $st_flags:expr
+        ) $(,)?
     ) => {
         fn error(msg: String) -> $crate::Error {
             $error(msg)
@@ -72,31 +77,41 @@ macro_rules! shared_api {
         }
 
         fn wait(&self, stream: $crate::api::Handle) -> Result<(), $crate::Error> {
-            let code = unsafe { (self.$sync)(stream) };
-            self.check(code, $sync_label)
+            self.check(unsafe { (self.$sync)(stream) }, $sync_label)
+        }
+
+        fn stream(&self) -> Result<$crate::api::Handle, $crate::Error> {
+            self.out($st_label, |s| unsafe { (self.$st)(s, $st_flags) })
+        }
+
+        fn stream_high(&self) -> Result<$crate::api::Handle, $crate::Error> {
+            let (mut least, mut greatest) = (0, 0);
+            if unsafe { (self.$prio_range)(&mut least, &mut greatest) } != 0 {
+                return self.stream();
+            }
+            self.out($st_prio_label, |s| unsafe {
+                (self.$st_prio)(s, $st_flags, greatest)
+            })
         }
 
         fn begin_capture(&self, stream: $crate::api::Handle) -> Result<(), $crate::Error> {
-            let code = unsafe { (self.$begin)(stream, $mode) };
-            self.check(code, $begin_label)
+            self.check(unsafe { (self.$begin)(stream, $mode) }, $begin_label)
         }
 
         fn end_capture(
             &self,
-            stream: $crate::api::Handle,
-            graph: &mut $crate::api::Handle,
+            s: $crate::api::Handle,
+            g: &mut $crate::api::Handle,
         ) -> Result<(), $crate::Error> {
-            let code = unsafe { (self.$end)(stream, graph) };
-            self.check(code, $end_label)
+            self.check(unsafe { (self.$end)(s, g) }, $end_label)
         }
 
         fn replay(
             &self,
-            exec: $crate::api::Handle,
-            stream: $crate::api::Handle,
+            e: $crate::api::Handle,
+            s: $crate::api::Handle,
         ) -> Result<(), $crate::Error> {
-            let code = unsafe { (self.$replay)(exec, stream) };
-            self.check(code, $replay_label)
+            self.check(unsafe { (self.$replay)(e, s) }, $replay_label)
         }
 
         fn destroy(&self, kind: $crate::api::Kind, handle: $crate::api::Handle) {
@@ -118,12 +133,10 @@ macro_rules! shared_api {
 
         fn function(
             &self,
-            module: $crate::api::Handle,
-            name: &::std::ffi::CStr,
+            m: $crate::api::Handle,
+            n: &::std::ffi::CStr,
         ) -> Result<$crate::api::Handle, $crate::Error> {
-            self.out($func_label, |f| unsafe {
-                (self.$func)(f, module, name.as_ptr())
-            })
+            self.out($func_label, |f| unsafe { (self.$func)(f, m, n.as_ptr()) })
         }
 
         fn alloc(&self, size: usize) -> Result<u64, $crate::Error> {
@@ -143,16 +156,14 @@ macro_rules! shared_api {
         }
 
         fn host_alloc(&self, size: usize) -> Result<(u64, u64), $crate::Error> {
-            let mut host = ::std::ptr::null_mut();
-            let code = unsafe { (self.$host)(&mut host, size, $flags) };
-            self.check(code, $host_label)?;
-            let mut device = 0;
-            let code = unsafe { (self.$map)(&mut device, host, 0) };
-            if let Err(e) = self.check(code, $map_label) {
-                self.host_free(host as u64);
-                return Err(e);
-            }
-            Ok((host as u64, device))
+            let (mut host, mut dev) = (::std::ptr::null_mut(), 0);
+            self.check(
+                unsafe { (self.$host)(&mut host, size, $flags) },
+                $host_label,
+            )?;
+            self.check(unsafe { (self.$map)(&mut dev, host, 0) }, $map_label)
+                .inspect_err(|_| self.host_free(host as u64))?;
+            Ok((host as u64, dev))
         }
 
         fn host_free(&self, host: u64) {
@@ -168,15 +179,11 @@ macro_rules! shared_api {
             host: *mut ::std::ffi::c_void,
             size: usize,
         ) -> Result<u64, $crate::Error> {
-            let code = unsafe { (self.$reg)(host, size, $reg_flags) };
-            self.check(code, $reg_label)?;
-            let mut device = 0;
-            let code = unsafe { (self.$map)(&mut device, host, 0) };
-            if let Err(e) = self.check(code, $map_label) {
-                self.unregister(host);
-                return Err(e);
-            }
-            Ok(device)
+            let mut dev = 0;
+            self.check(unsafe { (self.$reg)(host, size, $reg_flags) }, $reg_label)?;
+            self.check(unsafe { (self.$map)(&mut dev, host, 0) }, $map_label)
+                .inspect_err(|_| self.unregister(host))?;
+            Ok(dev)
         }
 
         fn unregister(&self, host: *mut ::std::ffi::c_void) {
@@ -191,8 +198,10 @@ macro_rules! shared_api {
 
         fn ipc_open(&self, handle: $crate::device::IpcHandle) -> Result<u64, $crate::Error> {
             let mut ptr = 0;
-            let code = unsafe { (self.$ipc_open)(&mut ptr, handle, $ipc_flags) };
-            self.check(code, $ipc_open_label)?;
+            self.check(
+                unsafe { (self.$ipc_open)(&mut ptr, handle, $ipc_flags) },
+                $ipc_open_label,
+            )?;
             Ok(ptr)
         }
 
@@ -200,14 +209,9 @@ macro_rules! shared_api {
             unsafe { (self.$ipc_close)(ptr) };
         }
 
-        fn occupancy(
-            &self,
-            kernel: $crate::api::Handle,
-            threads: u32,
-            shared: u32,
-        ) -> Result<u32, $crate::Error> {
+        fn occupancy(&self, k: $crate::api::Handle, t: u32, sh: u32) -> Result<u32, $crate::Error> {
             let blocks = self.int($occ_label, |n| unsafe {
-                (self.$occ)(n, kernel, threads as ::std::ffi::c_int, shared as usize)
+                (self.$occ)(n, k, t as ::std::ffi::c_int, sh as usize)
             })?;
             Ok(blocks.max(0) as u32)
         }
@@ -231,8 +235,10 @@ macro_rules! shared_api {
 
         fn event(&self) -> Result<$crate::api::Handle, $crate::Error> {
             let event = self.out(stringify!($event), |e| unsafe { (self.$event)(e, 0) })?;
-            let code = unsafe { (self.$record)(event, ::std::ptr::null_mut()) };
-            self.check(code, stringify!($record))?;
+            self.check(
+                unsafe { (self.$record)(event, ::std::ptr::null_mut()) },
+                stringify!($record),
+            )?;
             Ok(event)
         }
 
@@ -242,26 +248,24 @@ macro_rules! shared_api {
 
         fn record_event(
             &self,
-            event: $crate::api::Handle,
-            stream: $crate::api::Handle,
+            e: $crate::api::Handle,
+            s: $crate::api::Handle,
         ) -> Result<(), $crate::Error> {
-            let code = unsafe { (self.$record)(event, stream) };
-            self.check(code, stringify!($record))
+            self.check(unsafe { (self.$record)(e, s) }, stringify!($record))
         }
 
         fn wait_event(
             &self,
-            stream: $crate::api::Handle,
-            event: $crate::api::Handle,
+            s: $crate::api::Handle,
+            e: $crate::api::Handle,
         ) -> Result<(), $crate::Error> {
-            let code = unsafe { (self.$wait_ev)(stream, event, 0) };
-            self.check(code, stringify!($wait_ev))
+            self.check(unsafe { (self.$wait_ev)(s, e, 0) }, stringify!($wait_ev))
         }
 
         fn global(&self, module: $crate::api::Handle, name: &::std::ffi::CStr) -> Option<u64> {
             let (mut at, mut size) = (0, 0);
-            let code = unsafe { (self.$global)(&mut at, &mut size, module, name.as_ptr()) };
-            self.check(code, stringify!($global)).ok().map(|_| at)
+            let rc = unsafe { (self.$global)(&mut at, &mut size, module, name.as_ptr()) };
+            self.check(rc, stringify!($global)).ok().map(|_| at)
         }
 
         fn elapsed(
@@ -270,8 +274,10 @@ macro_rules! shared_api {
             to: $crate::api::Handle,
         ) -> Result<f32, $crate::Error> {
             let mut ms = 0.0;
-            let code = unsafe { (self.$elapsed)(&mut ms, from, to) };
-            self.check(code, stringify!($elapsed))?;
+            self.check(
+                unsafe { (self.$elapsed)(&mut ms, from, to) },
+                stringify!($elapsed),
+            )?;
             Ok(ms)
         }
     };
@@ -285,74 +291,14 @@ use crate::device::{Caches, Device, IpcHandle, KernelStats, OVERLAP_LANE};
 use crate::platform::Platform;
 use std::cell::Cell;
 
-impl<A: Api> Context<A> {
-    /// Runs `record` and keeps its launches as one graph.
-    pub fn capture<E: From<Error>>(
-        &self,
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        self.capture_l2((0, 0, 0), record)
-    }
-
-    /// Runs `record` with an L2 persistence window into one graph.
-    pub fn capture_l2<E: From<Error>>(
-        &self,
-        l2: (u64, usize, usize),
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        struct CaptureGuard<A: Api>(&'static A, Handle, Handle, bool, u8);
-        impl<A: Api> Drop for CaptureGuard<A> {
-            fn drop(&mut self) {
-                if self.3 {
-                    A::active_lane().with(|c| c.set(self.4));
-                    A::capturing().with(|c| c.set(std::ptr::null_mut()));
-                    let _ = self.0.end_capture(self.1, &mut self.2);
-                }
-                for (k, h) in [(Kind::Graph, self.2), (Kind::Stream, self.1)] {
-                    (!h.is_null()).then(|| self.0.destroy(k, h));
-                }
-            }
-        }
-        let (_l2, _hold, api) = (self.lock_l2(), self.hold(), self.0.api);
-        self.set_current()?;
-        let prev_lane = A::active_lane().with(Cell::get);
-        let z = (0, 0, 0);
-        let eff_l2 = if l2.0 == 0 || l2.1 == 0 || l2.2 == 0 {
-            z
-        } else {
-            l2
-        };
-        let (cached, prev_l2) = std::mem::take(&mut *lock_mut(&self.0.capture_stream));
-        let (stream, apply_l2) = match (cached as Handle, prev_l2 == eff_l2) {
-            (s, true) if !s.is_null() => (s, false),
-            (s, false) if !s.is_null() && eff_l2 != z => (s, true),
-            (s, _) => {
-                (!s.is_null()).then(|| api.destroy(Kind::Stream, s));
-                (api.stream()?, eff_l2 != z)
-            }
-        };
-        let mut g = CaptureGuard(api, stream, std::ptr::null_mut(), false, prev_lane);
-        if apply_l2 {
-            api.apply_capture_l2_persist(&self.0.own, g.1, eff_l2)?;
-        }
-        api.begin_capture(g.1)?;
-        g.3 = true;
-        A::capturing().with(|c| c.set(g.1));
-        A::active_lane().with(|c| c.set(0));
-        let recorded = record();
-        g.3 = false;
-        A::active_lane().with(|c| c.set(prev_lane));
-        A::capturing().with(|c| c.set(std::ptr::null_mut()));
-        // The capture ends either way, or the stream stays stuck.
-        let ended = api.end_capture(g.1, &mut g.2);
-        if recorded.is_ok() && ended.is_ok() {
-            let s = std::mem::replace(&mut g.1, std::ptr::null_mut());
-            *lock_mut(&self.0.capture_stream) = (s as usize, eff_l2);
-        }
-        self.drain_if_retired(api);
-        recorded.and(ended.map_err(E::from))?;
-        Ok(Graph::new(api, api.instantiate(g.2)?))
-    }
+macro_rules! forward_device {
+    (
+        assoc { $($afn:ident($($aa:ident: $aat:ty),*) -> $aret:ty { $($ae:tt)* };)* }
+        $this:ident { $($sfn:ident($($sa:ident: $sat:ty),*) -> $sret:ty { $($se:tt)* };)* }
+    ) => {
+        $(fn $afn($($aa: $aat),*) -> $aret { $($ae)* })*
+        $(fn $sfn(&$this, $($sa: $sat),*) -> $sret { $($se)* })*
+    };
 }
 
 impl<A: Api> Device for Context<A> {
@@ -361,34 +307,65 @@ impl<A: Api> Device for Context<A> {
 
     const BACKEND: Backend = A::BACKEND;
 
-    fn open() -> Result<Self, Error> {
-        A::open()
-    }
-
-    fn error(msg: String) -> Error {
-        A::error(msg)
-    }
-
-    fn caches() -> &'static Caches<Self> {
-        A::caches()
-    }
-
-    fn name(&self) -> String {
-        self.0.name.clone()
-    }
-
-    fn platform(&self) -> Platform {
-        A::describe(self)
-    }
-
-    fn finish(&self) -> Result<Option<f64>, Error> {
-        self.synchronize()?;
-        Ok(None)
-    }
-
-    fn finish_work(&self) -> Result<Option<f64>, Error> {
-        self.synchronize_work()?;
-        Ok(None)
+    forward_device! {
+        assoc {
+            open() -> Result<Self, Error> { A::open() };
+            error(msg: String) -> Error { A::error(msg) };
+            caches() -> &'static Caches<Self> { A::caches() };
+        }
+        self {
+            name() -> String { self.0.name.clone() };
+            platform() -> Platform { A::describe(self) };
+            finish() -> Result<Option<f64>, Error> { self.synchronize()?; Ok(None) };
+            finish_work() -> Result<Option<f64>, Error> { self.synchronize_work()?; Ok(None) };
+            finished_ticket() -> u64 { self.0.finished.load(std::sync::atomic::Ordering::Acquire) };
+            finished_work_ticket() -> u64 { self.0.work_finished.load(std::sync::atomic::Ordering::Acquire) };
+            drain_failures() -> u64 { Context::drain_failures(self) };
+            stamp() -> Result<bool, Error> { Context::stamp(self).map(|_| true) };
+            stamps() -> Result<Vec<f64>, Error> { Context::stamps(self) };
+            gate() -> Result<bool, Error> { Context::gate(self).map(|_| true) };
+            global(kernel: &Kernel<A>, name: &str) -> Result<Option<u64>, Error> { Context::global(self, kernel, name) };
+            ticks() -> f64 { A::ticks(self) };
+            release() -> () { Context::release(self); };
+            programmatic(on: bool) -> () { A::programmatic(on); };
+            launch_l2(l2: (u64, usize, usize, bool)) -> () { A::launch_l2(l2); };
+            pin(size: usize) -> Result<(u64, u64), Error> { Context::pin(self, size) };
+            pin_fallback(size: usize) -> Result<(u64, u64), Error> { Context::pin_fallback(self, size) };
+            unpin(host: u64) -> () { Context::unpin(self, host); };
+            numa_node() -> Option<u32> { self.0.numa_node };
+            bind_numa() -> () { Context::bind_numa(self); };
+            register(host: *mut u8, size: usize) -> Result<u64, Error> { Context::register(self, host, size) };
+            unregister(host: *mut u8) -> () { Context::unregister(self, host); };
+            ipc_export(ptr: u64) -> Result<IpcHandle, Error> { Context::ipc_export(self, ptr) };
+            ipc_open(handle: IpcHandle) -> Result<u64, Error> { Context::ipc_open(self, handle) };
+            ipc_close(ptr: u64) -> () { Context::ipc_close(self, ptr); };
+            resident(kernel: &Kernel<A>, threads: u32, shared: u32) -> Result<u32, Error> { Context::resident(self, kernel, threads, shared) };
+            stats(kernel: &Kernel<A>) -> Option<KernelStats> { Context::stats(self, kernel) };
+            graphs() -> bool { true };
+            has_lanes() -> bool { true };
+            set_lane(lane: u8) -> () { Context::set_lane(self, lane); };
+            active_lane() -> u8 { Context::active_lane(self) };
+            record_lane(lane: u8, slot: usize) -> Result<(), Error> { Context::record_lane(self, lane, slot) };
+            wait_lane(lane: u8, slot: usize) -> Result<(), Error> { Context::wait_lane(self, lane, slot) };
+            queue_upload(ptr: u64, pinned: &[u8]) -> Result<(), Error> { Context::queue_upload(self, ptr, pinned) };
+            queue_download(ptr: u64, pinned: &mut [u8]) -> Result<(), Error> { Context::queue_download(self, ptr, pinned) };
+            capturing() -> bool { !A::capturing().with(Cell::get).is_null() };
+            can_rebind_graph(graph: &Graph<A>, spans: &[(u64, u64)]) -> bool { Context::can_rebind_graph(self, graph, spans) };
+            rebind_graph(graph: &mut Graph<A>, remaps: &[super::Remap]) -> Result<bool, Error> { Context::rebind_graph(self, graph, remaps) };
+            replay(graph: &Graph<A>) -> Result<(), Error> { Context::replay(self, graph) };
+            attic_bytes(ptr: u64) -> u64 { self.0.api.attic_bytes(&self.0.own, ptr) };
+            download(ptr: u64, bytes: &mut [u8]) -> Result<(), Error> { self.locked(|a| a.download(ptr, bytes)) };
+            compile(source: &str, entry: &str) -> Result<Kernel<A>, Error> { self.compile_kernel(source, entry) };
+            image_cached(source: &str, entry: &str) -> bool { A::cached(self, entry, source) };
+            compile_with(source: &str, entry: &str, flags: &[&str]) -> Result<Kernel<A>, Error> { self.compile_kernel_with(source, entry, flags) };
+            unified() -> bool { let p = A::describe(self); p.integrated && p.row.is_some_and(|r| r.pinned) };
+            alloc(size: usize) -> Result<u64, Error> { self.locked(|a| { let p = a.alloc(size)?; a.on_alloc(&self.0.own, p, size); Ok(p) }) };
+            alloc_kept(size: usize) -> Result<u64, Error> { self.locked(|a| { let p = a.alloc_kept(&self.0.own, self.0.device, size)?; a.on_alloc(&self.0.own, p, size); Ok(p) }) };
+            free_memory() -> Option<u64> { (!A::describe(self).integrated).then(|| self.locked(|a| a.free_memory()).ok()).flatten() };
+            free(ptr: u64) -> () { self.with_current(|a| a.free_ptr(&self.0.own, self.0.device, ptr)) };
+            upload(ptr: u64, bytes: &[u8]) -> Result<(), Error> { self.locked(|a| { a.on_write(&self.0.own, ptr, bytes.len()); a.upload(ptr, bytes) }) };
+            zero(ptr: u64, size: usize) -> Result<(), Error> { self.locked(|a| { a.on_write(&self.0.own, ptr, size); a.zero(ptr, size) }) };
+        }
     }
 
     fn note_queued(&self) -> u64 {
@@ -401,147 +378,12 @@ impl<A: Api> Device for Context<A> {
             .map_or(u64::MAX, |v| v.saturating_add(1))
     }
 
-    fn finished_ticket(&self) -> u64 {
-        self.0.finished.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn finished_work_ticket(&self) -> u64 {
-        self.0
-            .work_finished
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn drain_failures(&self) -> u64 {
-        Context::drain_failures(self)
-    }
-
-    fn stamp(&self) -> Result<bool, Error> {
-        Context::stamp(self).map(|_| true)
-    }
-
-    fn stamps(&self) -> Result<Vec<f64>, Error> {
-        Context::stamps(self)
-    }
-
-    fn gate(&self) -> Result<bool, Error> {
-        Context::gate(self).map(|_| true)
-    }
-
-    fn global(&self, kernel: &Kernel<A>, name: &str) -> Result<Option<u64>, Error> {
-        Context::global(self, kernel, name)
-    }
-
-    fn ticks(&self) -> f64 {
-        A::ticks(self)
-    }
-
-    fn release(&self) {
-        Context::release(self);
-    }
-
-    fn programmatic(&self, on: bool) {
-        A::programmatic(on);
-    }
-
-    fn launch_l2(&self, l2: (u64, usize, usize, bool)) {
-        A::launch_l2(l2);
-    }
-
     fn with_l2_persist<T, E: From<Error>>(
         &self,
         l2: (u64, usize, usize),
         f: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
         Context::with_l2_persist(self, l2, f)
-    }
-
-    fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
-        Context::pin(self, size)
-    }
-
-    fn pin_fallback(&self, size: usize) -> Result<(u64, u64), Error> {
-        Context::pin_fallback(self, size)
-    }
-
-    fn unpin(&self, host: u64) {
-        Context::unpin(self, host);
-    }
-
-    fn unified(&self) -> bool {
-        let platform = A::describe(self);
-        platform.integrated && platform.row.is_some_and(|r| r.pinned)
-    }
-
-    fn numa_node(&self) -> Option<u32> {
-        self.0.numa_node
-    }
-
-    fn bind_numa(&self) {
-        Context::bind_numa(self);
-    }
-
-    fn register(&self, host: *mut u8, size: usize) -> Result<u64, Error> {
-        Context::register(self, host, size)
-    }
-
-    fn unregister(&self, host: *mut u8) {
-        Context::unregister(self, host);
-    }
-
-    fn ipc_export(&self, ptr: u64) -> Result<IpcHandle, Error> {
-        Context::ipc_export(self, ptr)
-    }
-
-    fn ipc_open(&self, handle: IpcHandle) -> Result<u64, Error> {
-        Context::ipc_open(self, handle)
-    }
-
-    fn ipc_close(&self, ptr: u64) {
-        Context::ipc_close(self, ptr);
-    }
-
-    fn resident(&self, kernel: &Kernel<A>, threads: u32, shared: u32) -> Result<u32, Error> {
-        Context::resident(self, kernel, threads, shared)
-    }
-
-    fn stats(&self, kernel: &Kernel<A>) -> Option<KernelStats> {
-        Context::stats(self, kernel)
-    }
-
-    fn graphs(&self) -> bool {
-        true
-    }
-
-    fn has_lanes(&self) -> bool {
-        true
-    }
-
-    fn set_lane(&self, lane: u8) {
-        Context::set_lane(self, lane);
-    }
-
-    fn active_lane(&self) -> u8 {
-        Context::active_lane(self)
-    }
-
-    fn record_lane(&self, lane: u8, slot: usize) -> Result<(), Error> {
-        Context::record_lane(self, lane, slot)
-    }
-
-    fn wait_lane(&self, lane: u8, slot: usize) -> Result<(), Error> {
-        Context::wait_lane(self, lane, slot)
-    }
-
-    fn queue_upload(&self, ptr: u64, pinned: &[u8]) -> Result<(), Error> {
-        Context::queue_upload(self, ptr, pinned)
-    }
-
-    fn queue_download(&self, ptr: u64, pinned: &mut [u8]) -> Result<(), Error> {
-        Context::queue_download(self, ptr, pinned)
-    }
-
-    fn capturing(&self) -> bool {
-        !A::capturing().with(Cell::get).is_null()
     }
 
     fn capture<E: From<Error>>(
@@ -559,55 +401,13 @@ impl<A: Api> Device for Context<A> {
         Context::capture_l2(self, l2, record)
     }
 
-    fn replay(&self, graph: &Graph<A>) -> Result<(), Error> {
-        Context::replay(self, graph)
-    }
-
-    fn alloc(&self, size: usize) -> Result<u64, Error> {
-        self.locked(|a| {
-            let ptr = a.alloc(size)?;
-            a.on_alloc(&self.0.own, ptr, size);
-            Ok(ptr)
-        })
-    }
-
-    fn alloc_kept(&self, size: usize) -> Result<u64, Error> {
-        self.locked(|a| {
-            let ptr = a.alloc_kept(&self.0.own, self.0.device, size)?;
-            a.on_alloc(&self.0.own, ptr, size);
-            Ok(ptr)
-        })
-    }
-
-    fn attic_bytes(&self, ptr: u64) -> u64 {
-        self.0.api.attic_bytes(&self.0.own, ptr)
-    }
-
-    fn free_memory(&self) -> Option<u64> {
-        // Integrated devices count reclaimable host pages as used.
-        if A::describe(self).integrated {
-            return None;
-        }
-        self.locked(|a| a.free_memory()).ok()
-    }
-
-    fn free(&self, ptr: u64) {
-        let _hold = self.hold();
-        // At process exit the context may already be gone.
-        if self.set_current().is_ok() {
-            self.0.api.free_ptr(&self.0.own, self.0.device, ptr);
-        }
-    }
-
-    fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
-        self.locked(|a| {
-            a.on_write(&self.0.own, ptr, bytes.len());
-            a.upload(ptr, bytes)
-        })
-    }
-
-    fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
-        self.locked(|a| a.download(ptr, bytes))
+    fn capture_l2_tracked<E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        track: &[(u64, u64)],
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Graph<A>, E> {
+        Context::capture_tracked(self, l2, track, record)
     }
 
     fn upload_batch(&self, spans: &[(u64, &[u8])]) -> Result<(), Error> {
@@ -651,25 +451,6 @@ impl<A: Api> Device for Context<A> {
             a.copy_d2d(dst, src, size, stream)
         })
     }
-
-    fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
-        self.locked(|a| {
-            a.on_write(&self.0.own, ptr, size);
-            a.zero(ptr, size)
-        })
-    }
-
-    fn compile(&self, source: &str, entry: &str) -> Result<Kernel<A>, Error> {
-        self.compile_kernel(source, entry)
-    }
-
-    fn image_cached(&self, source: &str, entry: &str) -> bool {
-        A::cached(self, entry, source)
-    }
-
-    fn compile_with(&self, source: &str, entry: &str, flags: &[&str]) -> Result<Kernel<A>, Error> {
-        self.compile_kernel_with(source, entry, flags)
-    }
 }
 
 static L2_SUBMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -689,15 +470,13 @@ impl Drop for L2Guard {
 }
 
 impl<A: Api> Context<A> {
-    pub(crate) fn note_drain_failure(&self) {
-        use std::sync::atomic::Ordering;
-        self.0.drain_failures.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Count of failed stream drains observed on this context.
-    pub fn drain_failures(&self) -> u64 {
-        use std::sync::atomic::Ordering;
-        self.0.drain_failures.load(Ordering::Acquire)
+    super::forward_context! {
+        pub(crate) fn note_drain_failure(&self) -> () { self.0.drain_failures.fetch_add(1, std::sync::atomic::Ordering::AcqRel); };
+        pub fn drain_failures(&self) -> u64 { self.0.drain_failures.load(std::sync::atomic::Ordering::Acquire) };
+        pub fn synchronize_work(&self) -> Result<(), Error> { self.sync_streams(false) };
+        pub fn synchronize(&self) -> Result<(), Error> { self.sync_streams(true) };
+        pub fn can_rebind_graph(&self, g: &Graph<A>, spans: &[(u64, u64)]) -> bool { g.meta.as_deref().is_some_and(|m| self.0.api.can_rebind(m, spans)) };
+        pub fn replay(&self, graph: &Graph<A>) -> Result<(), Error> { self.set_current()?; self.0.api.before_replay(&self.0.own)?; let s = self.stream_of(self.0.api, A::active_lane().with(Cell::get))?; self.0.api.replay(graph.exec, s) };
     }
 
     fn work_lane_handles(&self) -> Vec<usize> {
@@ -705,39 +484,22 @@ impl<A: Api> Context<A> {
         lanes[..lanes.len().min((OVERLAP_LANE - 1) as usize)].to_vec()
     }
 
-    /// Waits for stream 0 and work lanes, skipping overlap lanes.
-    pub fn synchronize_work(&self) -> Result<(), Error> {
+    fn sync_streams(&self, full: bool) -> Result<(), Error> {
         use std::sync::atomic::Ordering;
         let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
         self.locked(|a| {
             let res = (|| {
                 a.synchronize()?;
-                for s in self.work_lane_handles() {
-                    a.wait(s as super::Handle)?;
-                }
-                Ok(())
-            })();
-            if res.is_err() {
-                self.note_drain_failure();
-            }
-            res
-        })?;
-        self.0.work_finished.fetch_max(target, Ordering::Release);
-        Ok(())
-    }
-
-    /// Waits for the default stream and active lane streams.
-    pub fn synchronize(&self) -> Result<(), Error> {
-        use std::sync::atomic::Ordering;
-        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
-        self.locked(|a| {
-            let res = (|| {
-                a.synchronize()?;
-                let extra = self.lane_handles();
+                let extra = if full {
+                    self.lane_handles()
+                } else {
+                    self.work_lane_handles()
+                };
                 for &s in &extra {
                     a.wait(s as super::Handle)?;
                 }
-                if A::capturing().with(std::cell::Cell::get).is_null()
+                if full
+                    && A::capturing().with(Cell::get).is_null()
                     && a.has_retired_pins(&self.0.own)
                 {
                     a.drain_pins(&self.0.own, &extra);
@@ -749,9 +511,94 @@ impl<A: Api> Context<A> {
             }
             res
         })?;
-        self.0.finished.fetch_max(target, Ordering::Release);
+        if full {
+            self.0.finished.fetch_max(target, Ordering::Release);
+        }
         self.0.work_finished.fetch_max(target, Ordering::Release);
         Ok(())
+    }
+
+    /// Runs `record` and keeps its launches as one graph.
+    pub fn capture<E: From<Error>>(
+        &self,
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Graph<A>, E> {
+        self.capture_l2((0, 0, 0), record)
+    }
+
+    /// Runs `record` with an L2 persistence window into one graph.
+    pub fn capture_l2<E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Graph<A>, E> {
+        self.capture_tracked(l2, &[], record)
+    }
+
+    /// Runs `record` while tracking launches referencing `track` spans.
+    pub fn capture_tracked<E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        track: &[(u64, u64)],
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Graph<A>, E> {
+        let (_l2, _hold, api) = (self.lock_l2(), self.hold(), self.0.api);
+        self.set_current()?;
+        let prev = A::active_lane().with(Cell::get);
+        let z = (0, 0, 0);
+        let eff_l2 = if l2.0 == 0 || l2.1 == 0 || l2.2 == 0 {
+            z
+        } else {
+            l2
+        };
+        let (cached, prev_l2) = std::mem::take(&mut *lock_mut(&self.0.capture_stream));
+        let (stream, apply_l2) = match (cached as Handle, prev_l2 == eff_l2) {
+            (s, true) if !s.is_null() => (s, false),
+            (s, false) if !s.is_null() && eff_l2 != z => (s, true),
+            (s, _) => {
+                (!s.is_null()).then(|| api.destroy(Kind::Stream, s));
+                (api.stream()?, eff_l2 != z)
+            }
+        };
+        let mut guard = CaptureGuard::new(api, stream, prev);
+        if apply_l2 {
+            api.apply_capture_l2_persist(&self.0.own, guard.stream, eff_l2)?;
+        }
+        api.begin_capture(guard.stream)?;
+        guard.active = true;
+        A::capturing().with(|c| c.set(guard.stream));
+        A::active_lane().with(|c| c.set(0));
+        if !track.is_empty() {
+            api.begin_track(track, eff_l2.0);
+            guard.tracked = true;
+        }
+        let recorded = record();
+        guard.active = false;
+        A::active_lane().with(|c| c.set(prev));
+        A::capturing().with(|c| c.set(std::ptr::null_mut()));
+        let ended = api.end_capture(guard.stream, &mut guard.graph);
+        if recorded.is_ok() && ended.is_ok() {
+            let s = std::mem::replace(&mut guard.stream, std::ptr::null_mut());
+            *lock_mut(&self.0.capture_stream) = (s as usize, eff_l2);
+        }
+        self.drain_if_retired(api);
+        recorded.and(ended.map_err(E::from))?;
+        let exec = api.instantiate(guard.graph)?;
+        let meta = guard.finish_track();
+        Ok(Graph::with_meta(api, exec, meta))
+    }
+
+    /// Updates `graph` kernel nodes in place for relocated `remaps`.
+    pub fn rebind_graph(&self, g: &mut Graph<A>, remaps: &[super::Remap]) -> Result<bool, Error> {
+        let ok = self.locked(|a| {
+            Ok(g.meta
+                .as_deref_mut()
+                .is_some_and(|m| a.rebind_exec(g.exec, m, remaps)))
+        })?;
+        if !ok {
+            g.meta = None;
+        }
+        Ok(ok)
     }
 
     pub(super) fn lock_l2(&self) -> Option<L2Guard> {
@@ -792,11 +639,16 @@ impl<A: Api> Context<A> {
 pub struct Graph<A: Api> {
     api: &'static A,
     pub(super) exec: super::Handle,
+    pub(super) meta: Option<super::GraphMeta>,
 }
 
 impl<A: Api> Graph<A> {
-    pub(super) fn new(api: &'static A, exec: super::Handle) -> Self {
-        Self { api, exec }
+    pub(super) fn with_meta(
+        api: &'static A,
+        exec: super::Handle,
+        meta: Option<super::GraphMeta>,
+    ) -> Self {
+        Self { api, exec, meta }
     }
 }
 
@@ -807,6 +659,62 @@ impl<A: Api> Drop for Graph<A> {
     fn drop(&mut self) {
         if !self.exec.is_null() {
             self.api.destroy(super::Kind::Exec, self.exec);
+        }
+        self.meta = None;
+    }
+}
+
+struct CaptureGuard<A: Api> {
+    api: &'static A,
+    stream: super::Handle,
+    graph: super::Handle,
+    active: bool,
+    tracked: bool,
+    prev_lane: u8,
+}
+
+impl<A: Api> CaptureGuard<A> {
+    fn new(api: &'static A, stream: super::Handle, prev_lane: u8) -> Self {
+        Self {
+            api,
+            stream,
+            graph: std::ptr::null_mut(),
+            active: false,
+            tracked: false,
+            prev_lane,
+        }
+    }
+
+    fn finish_track(&mut self) -> Option<super::GraphMeta> {
+        let meta = self
+            .tracked
+            .then(|| {
+                self.tracked = false;
+                self.api.end_track(self.graph)
+            })
+            .flatten();
+        if meta.is_some() {
+            self.graph = std::ptr::null_mut();
+        }
+        meta
+    }
+}
+
+impl<A: Api> Drop for CaptureGuard<A> {
+    fn drop(&mut self) {
+        if self.tracked {
+            let _ = self.api.end_track(std::ptr::null_mut());
+        }
+        if self.active {
+            A::active_lane().with(|c| c.set(self.prev_lane));
+            A::capturing().with(|c| c.set(std::ptr::null_mut()));
+            let _ = self.api.end_capture(self.stream, &mut self.graph);
+        }
+        if !self.graph.is_null() {
+            self.api.destroy(super::Kind::Graph, self.graph);
+        }
+        if !self.stream.is_null() {
+            self.api.destroy(super::Kind::Stream, self.stream);
         }
     }
 }

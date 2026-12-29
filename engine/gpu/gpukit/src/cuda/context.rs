@@ -253,6 +253,24 @@ impl Driver {
         }
     }
 
+    fn attic_vmm(&self, device: c_int) -> driver::CudaVmm<'_> {
+        driver::CudaVmm {
+            driver: self,
+            table: driver::vmm_table(),
+            device,
+        }
+    }
+
+    fn pdl_attr() -> LaunchAttribute {
+        LaunchAttribute {
+            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            pad: 0,
+            value: LaunchAttrValue {
+                raw: [1, 0, 0, 0, 0, 0, 0, 0],
+            },
+        }
+    }
+
     /// Launches `call` with `attrs`, falling back to `cuLaunchKernel`.
     fn launch_attrs(&self, call: &Call, attrs: &mut [LaunchAttribute]) -> Result<(), Error> {
         if attrs.is_empty() {
@@ -350,6 +368,11 @@ impl Api for Driver {
         occupancy: (cu_occupancy, "cuOccupancyMaxActiveBlocksPerMultiprocessor"),
         func_attr: (cu_func_get_attribute, "cuFuncGetAttribute"),
         zero: (cu_memset_d8, "cuMemsetD8"),
+        streams: (
+            cu_stream_create, "cuStreamCreate",
+            cu_stream_create_priority, "cuStreamCreateWithPriority",
+            cu_ctx_stream_priority, CU_STREAM_NON_BLOCKING
+        ),
     }
 
     fn programmatic(on: bool) {
@@ -370,11 +393,7 @@ impl Api for Driver {
     fn alloc_kept(&self, own: &Own, device: c_int, size: usize) -> Result<u64, Error> {
         let cfg = crate::attic::current();
         if cfg.is_some() {
-            let vmm = driver::CudaVmm {
-                driver: self,
-                table: driver::vmm_table(),
-                device,
-            };
+            let vmm = self.attic_vmm(device);
             let mut session = own.attic.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(va) = session.alloc(cfg.as_ref(), &vmm, size) {
                 own.attic_live.fetch_add(1, Ordering::Relaxed);
@@ -386,11 +405,7 @@ impl Api for Driver {
 
     fn free_ptr(&self, own: &Own, device: c_int, ptr: u64) {
         if own.attic_live.load(Ordering::Relaxed) > 0 {
-            let vmm = driver::CudaVmm {
-                driver: self,
-                table: driver::vmm_table(),
-                device,
-            };
+            let vmm = self.attic_vmm(device);
             let mut session = own.attic.lock().unwrap_or_else(|e| e.into_inner());
             if session.free(&vmm, ptr) {
                 own.attic_live.fetch_sub(1, Ordering::Relaxed);
@@ -649,40 +664,34 @@ impl Api for Driver {
         self.check(code, "cuStreamSetAttribute")
     }
 
-    fn stream(&self) -> Result<Handle, Error> {
-        self.out("cuStreamCreate", |s| unsafe {
-            (self.cu_stream_create)(s, CU_STREAM_NON_BLOCKING)
-        })
-    }
-
-    fn stream_high(&self) -> Result<Handle, Error> {
-        let (mut least, mut greatest) = (0, 0);
-        let rc = unsafe { (self.cu_ctx_stream_priority)(&mut least, &mut greatest) };
-        if rc != 0 {
-            return self.stream();
-        }
-        self.out("cuStreamCreateWithPriority", |s| unsafe {
-            (self.cu_stream_create_priority)(s, CU_STREAM_NON_BLOCKING, greatest)
-        })
-    }
-
     fn instantiate(&self, graph: Handle) -> Result<Handle, Error> {
         self.out("cuGraphInstantiate", |e| unsafe {
             (self.cu_graph_instantiate)(e, graph, 0)
         })
     }
 
+    fn begin_track(&self, spans: &[(u64, u64)], l2_ptr: u64) {
+        super::begin_track(spans, l2_ptr);
+    }
+
+    fn end_track(&'static self, graph: Handle) -> Option<api::GraphMeta> {
+        super::finish_track(self, graph).map(|r| Box::new(r) as api::GraphMeta)
+    }
+
+    fn can_rebind(&self, meta: &api::MetaRef, spans: &[(u64, u64)]) -> bool {
+        meta.downcast_ref::<super::GraphRebind>()
+            .is_some_and(|r| r.covers(spans))
+    }
+
+    fn rebind_exec(&self, exec: Handle, meta: &mut api::MetaRef, r: &[api::Remap]) -> bool {
+        meta.downcast_mut::<super::GraphRebind>()
+            .is_some_and(|g| g.apply(exec, r))
+    }
+
     fn launch(&self, call: &Call) -> Result<(), Error> {
         LAUNCH_L2.with(|w| w.set((0, 0, 0, false)));
         if PROGRAMMATIC.with(|p| p.replace(false)) {
-            let mut attr = [LaunchAttribute {
-                id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-                pad: 0,
-                value: LaunchAttrValue {
-                    raw: [1, 0, 0, 0, 0, 0, 0, 0],
-                },
-            }];
-            return self.launch_attrs(call, &mut attr);
+            return self.launch_attrs(call, &mut [Self::pdl_attr()]);
         }
         self.launch_attrs(call, &mut [])
     }
@@ -718,13 +727,7 @@ impl Api for Driver {
         let mut attrs = [empty; 2];
         let mut n = 0usize;
         if pdl {
-            attrs[n] = LaunchAttribute {
-                id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-                pad: 0,
-                value: LaunchAttrValue {
-                    raw: [1, 0, 0, 0, 0, 0, 0, 0],
-                },
-            };
+            attrs[n] = Self::pdl_attr();
             n += 1;
         }
         if l2.0 != 0 && l2.1 != 0 && (l2.2 > 0 || l2.3) && self.l2_persist_supported(own) {
@@ -740,7 +743,9 @@ impl Api for Driver {
                 n += 1;
             }
         }
-        self.launch_attrs(&call, &mut attrs[..n])
+        self.launch_attrs(&call, &mut attrs[..n])?;
+        super::record_launch(self, kernel, spec, args, n_maps > 0, l2.0);
+        Ok(())
     }
 
     fn allow_shared(&self, kernel: Handle, shared: u32) -> Result<(), Error> {
