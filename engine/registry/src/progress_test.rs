@@ -50,3 +50,20 @@ fn scope_nests_root_steps() {
     assert_eq!(steps[4].parent, None);
     drop((build, phase, deep, after));
 }
+
+#[cfg(unix)]
+#[test]
+fn note_survives_epipe() {
+    if std::env::args().any(|a| a == "note_child") {
+        return Progress::new(Arc::new(crate::progress::Log)).note("x");
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "progress_test::note_survives_epipe"])
+        .args(["--nocapture", "--skip", "note_child"])
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+}
