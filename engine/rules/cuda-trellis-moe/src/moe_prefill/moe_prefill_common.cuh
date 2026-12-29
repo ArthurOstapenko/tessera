@@ -83,7 +83,8 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u)
 #else
 #define PF_DN1_BLK 1
 #endif
-#elif (defined(PF_ONLY_K2) && PF_ONLY_K2 > 8 && (!PF_S8 || PF_BM >= 64u)) || \
+#elif (defined(PF_ONLY_K2) && PF_ONLY_K2 > 8 && (!PF_S8 || PF_BM >= 64u) && \
+    !(PF_S8 && PF_USE_TMA && PF_BM == 64u && PF_ONLY_K2 == 9 && defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3)) || \
     (!PF_S8 && defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 4 && defined(PF_ONLY_K2) && PF_ONLY_K2 >= 6)
 #define PF_DN1_BLK 2
 #else
@@ -551,8 +552,19 @@ static __device__ __forceinline__ void pf_down_scatter(
 #if !PF_WG2
 constexpr u32 PF_DOWN_EP_ROWS = (PF_BM < 32u) ? PF_BM : 32u, PF_DOWN_EP_TI = PF_DOWN_EP_ROWS >> 3u;
 template <u32 WW, bool DUAL = true>
-constexpr bool pf_dn_wt_db = (PF_MX8 != 0 && !DUAL && (!PF_S8 || PF_DN1_BLK >= 3) && (2u * PF_STRIDE + 2u * WW) * 4u > 32768u) ? false : pf_wt_db<WW>;
-template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[2][PF_STRIDE]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; PF_TMA_MBAR } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
+constexpr bool pf_dn_b1 = (PF_S8 != 0) && (PF_USE_TMA != 0) && !DUAL && (PF_DN1_BLK >= 3)
+#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3 && defined(PF_ONLY_K2) && PF_ONLY_K2 == 9
+    && (PF_BM == 64u)
+    && ((2u * PF_STRIDE + 2u * WW) * 4u > 32768u)
+    && ((PF_STRIDE + 2u * WW) * 4u + 1024u <= 32768u);
+#else
+    && false;
+#endif
+template <u32 WW, bool DUAL = true>
+constexpr bool pf_dn_wt_db = pf_dn_b1<WW, DUAL>
+    ? true
+    : ((PF_MX8 != 0 && !DUAL && (!PF_S8 || PF_DN1_BLK >= 3) && (2u * PF_STRIDE + 2u * WW) * 4u > 32768u) ? false : pf_wt_db<WW>);
+template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[pf_dn_b1<WW, DUAL> ? 1u : 2u][PF_STRIDE]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; PF_TMA_MBAR } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
 template <bool DUAL> union alignas(16) pf_down_smem<0u, DUAL> { struct { u32 btab[2][PF_STRIDE]; } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
 #endif
 

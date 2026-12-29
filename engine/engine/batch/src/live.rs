@@ -1,13 +1,15 @@
 //! Sequences that keep their slot: feed rows, score, rewind, answer.
 
-use super::{Batch, Seq};
-use crate::kept::{ExactAdopt, SnapTrack};
-use crate::sample::Target;
-use crate::{Error, Event, Hooks, Reason, Request, Row, Sink, VisualPrompt};
+use super::{Batch, Host, Seq};
 use std::sync::Arc;
-use tessera_engine_hooks::{Live, LiveId, LiveMark, check_live_input};
+use tessera_engine_hooks::kept::{ExactAdopt, SnapTrack};
+use tessera_engine_hooks::sample::Target;
+use tessera_engine_hooks::{
+    Error, Event, Live, LiveId, LiveMark, Reason, Request, Row, Sink, VisualPrompt,
+    check_live_input,
+};
 
-impl Batch<'_> {
+impl<H: Host> Batch<'_, H> {
     /// Takes a slot that stays until `live_close`.
     pub fn live_open(&mut self) -> Result<LiveId, Error> {
         if self.engine.rank().is_some() {
@@ -62,10 +64,10 @@ impl Batch<'_> {
 
     /// Feeds `tokens` after the held rows, keeping the last logits.
     fn live_feed(&mut self, live: &mut Live, slot: u32, tokens: &[u32]) -> Result<(), Error> {
-        if live.tokens().len() + tokens.len() > self.engine.context {
+        if live.tokens().len() + tokens.len() > self.engine.context() {
             return Err(Error::Live("the rows pass the context"));
         }
-        let mut parts = tokens.chunks(self.engine.chunk(None)).peekable();
+        let mut parts = tokens.chunks(self.engine.chunk_at(None, 0)).peekable();
         while let Some(part) = parts.next() {
             let at = live.tokens().len() as u32;
             let rows = (at..).zip(part).map(|(position, &token)| Row {
@@ -100,7 +102,7 @@ impl Batch<'_> {
         let slot = id.slot();
         self.with_live(id, |b, live| {
             live.idle()?;
-            if tokens.len() > b.engine.context {
+            if tokens.len() > b.engine.context() {
                 return Err(Error::Live("the rows pass the context"));
             }
             let (mut keep, mut from) = live.plan(tokens, visual.as_deref(), b.engine.stateful())?;
@@ -225,4 +227,4 @@ impl Batch<'_> {
     }
 }
 
-tessera_engine_hooks::impl_live_batch!(['a] Batch<'a>);
+tessera_engine_hooks::impl_live_batch!(['a, H: Host] Batch<'a, H>);

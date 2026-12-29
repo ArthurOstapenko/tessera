@@ -18,15 +18,19 @@ tessera_device::device_module!(co_source_text = Cuda("delta_hh_co.cu", CO_KERNEL
 tessera_lower::knob_table! {
     kernel "cuda_delta_hh_co" as CoTune;
     enabled = 0, knob 0..=1;
+    enabled = 1, chip "sm_120";
     enabled = 1, chip "sm_121";
     max_rows = 64, knob 0..=u32::MAX as u64;
     warps = 4, knob 2..=4;
     groups = 4, knob 1..=12;
     fast_exp = 0, knob 0..=1;
+    fast_exp = 1, chip "sm_120";
     fast_exp = 1, chip "sm_121";
     evict = 0, knob 0..=2;
+    evict = 2, chip "sm_120";
     evict = 2, chip "sm_121";
     lds4 = 0, knob 0..=1;
+    lds4 = 1, chip "sm_120";
     lds4 = 1, chip "sm_121";
 }
 

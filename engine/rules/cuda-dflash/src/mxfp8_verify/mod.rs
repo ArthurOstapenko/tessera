@@ -41,12 +41,14 @@ tessera_lower::knob_table! {
     kernel "cuda_mxfp8_verify" as VerifyTune;
     evict, knob 0..=4, unset;
     short_k = 0, knob 0..=1;
+    short_k = 1, chip "sm_120";
     short_k = 1, chip "sm_121";
     pre_x, knob 0..=1, unset;
     pre_x = 1, chip "sm_121";
     pre_x_max_groups = 0, knob 0..=2048;
     pre_x_max_groups = 256, chip "sm_120";
     k512_carry = 0, knob 0..=1;
+    k512_carry = 1, chip "sm_120";
     k512_carry = 1, chip "sm_121";
     bn32 = 0, knob 0..=1;
     bn32 = 1, chip "sm_120";
@@ -69,8 +71,10 @@ tessera_lower::knob_table! {
     sg_fused_sk = 0, knob 0..=1;
     sg_fused_sk = 1, chip "sm_120";
     one_half_max_rows = 0, knob 0..=16;
+    one_half_max_rows = 8, chip "sm_120";
     one_half_max_rows = 8, chip "sm_121";
     k256_min_blocks, knob 1..=6, unset;
+    k256_min_blocks = 5, chip "sm_120";
     k256_min_blocks = 5, chip "sm_121";
     splits, knob 1..=32, unset;
     min_groups, knob 1..=2048, dynamic;

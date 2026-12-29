@@ -3,6 +3,7 @@
 use crate::kept::Kept;
 use crate::{Engine, Error};
 use std::ops::ControlFlow::{self, Break, Continue};
+use tessera_engine_batch::capacity_err;
 use tessera_engine_comm::Writer;
 use tessera_engine_hooks::Row;
 use tessera_engine_hooks::rank_wire::{decode_kv_moves, encode_kv_moves};
@@ -10,11 +11,6 @@ use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
 use tessera_kv::Move;
 use tessera_lower::Wants;
-
-pub(crate) fn capacity_err(e: &Error) -> bool {
-    matches!(e, Error::Kept(tessera_kv::Error::NoRoom(_)))
-        || matches!(e, Error::Run(r) if r.is_oom())
-}
 
 impl Engine {
     /// The plan holding kept buffers, past any headless unembed.

@@ -217,25 +217,6 @@ TESSERA_FN void store_bfrag_mx8(u32* tile, u32 row, u32 lane, const float v[4]) 
     if (sub == 0u) reinterpret_cast<u8*>(tile + 256u)[ks32 * 8u + row] = u8(sb);
 }
 
-// MXFP4 UE8M0 scale for max magnitude 6.0.
-TESSERA_FN u32 mx4_scale(float amax, float& inv) {
-    u32 u = __float_as_uint(__fmul_rn(amax, 0.16666667f));
-    int e = int(u >> 23u) - 127 + ((u & 0x7FFFFFu) != 0u ? 1 : 0);
-    if (amax == 0.0f) e = 0;
-    if (e < -126) e = -126;
-    if (e > 127) e = 127;
-    inv = __uint_as_float(u32(127 - e) << 23u);
-    return u32(e + 127);
-}
-
-// Converts two floats to packed E2M1 nibbles.
-TESSERA_FN u8 f2_e2m1x2(float a, float b) {
-    u32 r;
-    asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b32 %0, {q, q, q, q};}"
-        : "=r"(r) : "f"(a), "f"(b));
-    return u8(r & 0xFFu);
-}
-
 // Quantizes one 128-vector into permuted-K MXFP4 B-fragments.
 TESSERA_FN void store_bfrag_mx4(u32* tile, u32 row, u32 lane, const float v[4]) {
     float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))), inv;
@@ -272,12 +253,7 @@ TESSERA_FN void store_bfrag_s8(u32* tile, u32 row, u32 lane, const float v[4]) {
 
 // Blackwell m16n8k64 MXFP4 MMA with 2X scale selectors.
 TESSERA_FN void mma_mxf4_k64_bt(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid, u16 tid) {
-    const u16 z = 0u;
-    asm("mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(bid), "h"(tid));
+    mma::mma_mxf4_k64(d, a, b, sa, sb, 0u, 0u, bid, tid);
 }
 
 // Signed INT8 m16n8k32 tensor core MMA.

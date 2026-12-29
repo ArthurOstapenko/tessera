@@ -30,6 +30,9 @@ mla_knob_table! {
     i4_wide_min_heads = 32, knob 17..=128;
     split_wave = 512, chip "sm_120";
     split_min_keys = 128, chip "sm_120";
+    fp8_db_max_rows = usize::MAX, chip "sm_120";
+    kv_l1 = 1, chip "sm_120";
+    i4_wide_min_heads = 17, chip "sm_120";
     split_wave = 96, chip "sm_121";
     split_cap = 24, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
@@ -47,6 +50,10 @@ mla_knob_table! {
     multirow_fp8_row_keys = 0, knob 0..=262_144;
     multirow_i4_min_rows = 0, knob 0..=4096;
     multirow_i4_min_keys = 0, knob 0..=1_048_576;
+    multirow_fp8_row_keys = 2560, chip "sm_120";
+    multirow_i4_min_rows = 64, chip "sm_120";
+    multirow_i4_min_keys = 256, chip "sm_120";
+    kv_l1 = 1, chip "sm_120";
     multirow_min_keys = 4096, rows 512..=2048, chip "sm_121";
     multirow_fp8_row_keys = 2560, chip "sm_121";
     multirow_i4_min_rows = 64, chip "sm_121";
@@ -68,6 +75,7 @@ tessera_lower::knob_table! {
     reduce_min_blocks, knob 1..=16, unset;
     reduce_threads = 128, knob 32..=256;
     kv_l1 = 0, knob 0..=1;
+    kv_l1 = 1, chip "sm_120";
     split_wave = 240, chip "sm_121";
     split_cap = 60, chip "sm_121";
     split_min_keys = 48, chip "sm_121";
@@ -98,7 +106,10 @@ tessera_lower::knob_table! {
     store_cs = 0, knob 0..=1;
     bf16_scores = 0, knob 0..=1;
     qt_wave = 376, chip "sm_120";
+    qt_bf16_min_rows = 1, chip "sm_120";
+    qt_small_heads = 1, chip "sm_120";
     store_cs = 1, rows 4..=65536, chip "sm_120";
+    bf16_scores = 1, rows 256..=65536, chip "sm_120";
     qt_bf16_min_rows = 1, chip "sm_121";
     qt_small_heads = 1, chip "sm_121";
     qt_wave = 96, chip "sm_121";

@@ -1,7 +1,7 @@
 //! A picked matmul on coded matrices, between optional rotations.
 
 use super::Rotated;
-use crate::form::{Load as Stored, bf16_flag};
+use crate::form::{Load as Stored, bf16_flag, is_plain, plain_bytes};
 use crate::tree::{T, Term, Tree};
 use crate::{Arg, Launch, Load, Read, Shape, Step};
 use tessera_graph::{Act, Op, Select, Stage, View};
@@ -34,14 +34,6 @@ pub struct Coded {
     pub y_bf16: bool,
     /// Whether the `post` operand is stored as bf16.
     pub o_bf16: bool,
-}
-
-fn elem(bf16: bool) -> usize {
-    if bf16 { 2 } else { 4 }
-}
-
-fn named(bf16: bool, form: &dyn Stored) -> bool {
-    form.name() == if bf16 { "bf16" } else { "f32" }
 }
 
 fn gather_of(tree: &Tree, t: T) -> Option<(T, T)> {
@@ -239,9 +231,13 @@ impl Coded {
         Some((site, [x, codes, ids]))
     }
 
-    fn rotated(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
+    fn rotated(tree: &Tree, at: T, block: usize, row_in: bool) -> Option<(Self, Vec<T>)> {
         bf16_flag(tree.node(at).form)?;
-        let r = tree.site::<Rotated>(at)?;
+        let r = if row_in {
+            Rotated::unturned(tree, at)?
+        } else {
+            tree.site::<Rotated>(at)?
+        };
         if r.block as usize != block {
             return None;
         }
@@ -272,22 +268,39 @@ impl Coded {
 
     /// The site at `at` and its reads, rotating `block` channels.
     pub fn find(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
-        Self::find_with(tree, at, block, false)
+        Self::find_with(tree, at, block, false, false)
     }
 
     /// Like `find`, also fusing softcap and clamp SwiGLU post-ops.
     pub fn find_capped(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
-        Self::find_with(tree, at, block, true)
+        Self::find_with(tree, at, block, true, false)
     }
 
-    fn find_with(tree: &Tree, at: T, block: usize, softcap: bool) -> Option<(Self, Vec<T>)> {
+    /// Like `find_capped`, where `x` meets the matrices unrotated.
+    pub fn find_rows(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
+        Self::find_with(tree, at, block, true, true)
+    }
+
+    fn find_with(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        softcap: bool,
+        row_in: bool,
+    ) -> Option<(Self, Vec<T>)> {
         let y_bf16 = bf16_flag(tree.node(at).form)?;
-        let (mut site, reads) = Self::find_any(tree, at, block, softcap)?;
+        let (mut site, reads) = Self::find_any(tree, at, block, softcap, row_in)?;
         site.y_bf16 = y_bf16;
         Some((site, reads))
     }
 
-    fn find_any(tree: &Tree, at: T, block: usize, softcap: bool) -> Option<(Self, Vec<T>)> {
+    fn find_any(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        softcap: bool,
+        row_in: bool,
+    ) -> Option<(Self, Vec<T>)> {
         let node = tree.node(at);
         if node.term == Term::Op(Op::Matmul) {
             let (site, [x, codes, ids]) =
@@ -299,7 +312,7 @@ impl Coded {
                 .map(|(i, c)| (i, c, 3))
                 .or_else(|| match_clamp(tree, at).map(|(i, c)| (i, c, 6)))
             && !tree.root(inner)
-            && let Some((mut site, reads)) = Self::rotated(tree, inner, block)
+            && let Some((mut site, reads)) = Self::rotated(tree, inner, block, row_in)
         {
             site.post = post;
             site.cap = cap;
@@ -308,7 +321,7 @@ impl Coded {
         if node.term != Term::Stage(Stage::Mul) {
             return None;
         }
-        if let Some(found) = Self::rotated(tree, at, block) {
+        if let Some(found) = Self::rotated(tree, at, block, row_in) {
             return Some(found);
         }
         let (a, b) = (node.args[0], *node.args.get(1)?);
@@ -319,13 +332,13 @@ impl Coded {
             && let &[inner] = tree.node(a).args.as_slice()
             && !tree.root(inner)
         {
-            if let Some((mut site, reads)) = Self::rotated(tree, inner, block) {
+            if let Some((mut site, reads)) = Self::rotated(tree, inner, block, row_in) {
                 site.post = 5;
                 return Some((site, reads));
             }
             if let Some((src, cap)) = Self::softcap(tree, inner)
                 && !tree.root(src)
-                && let Some((mut site, reads)) = Self::rotated(tree, src, block)
+                && let Some((mut site, reads)) = Self::rotated(tree, src, block, row_in)
             {
                 site.post = 8;
                 site.cap = cap;
@@ -361,7 +374,7 @@ impl Coded {
                 },
                 _ => (cand, 1, 0.0),
             };
-            let Some((mut site, mut reads)) = Self::rotated(tree, inner, block) else {
+            let Some((mut site, mut reads)) = Self::rotated(tree, inner, block, row_in) else {
                 continue;
             };
             let want = if matches!(post, 2 | 4 | 7) {
@@ -402,17 +415,17 @@ impl Coded {
     /// Whether `input` may be stored as `form`.
     pub fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match input {
-            0 => named(self.x_bf16, form),
+            0 => is_plain(self.x_bf16, form),
             1 => form.name() == self.form.name(),
             2 => form.name() == "u32",
-            5 => named(self.o_bf16, form),
+            5 => is_plain(self.o_bf16, form),
             _ => form.name() == "f32",
         }
     }
 
     /// Whether the output may be stored as `form`.
     pub fn emits(&self, form: &dyn Stored) -> bool {
-        named(self.y_bf16, form)
+        is_plain(self.y_bf16, form)
     }
 
     /// Whether any activation is stored as bf16.
@@ -477,15 +490,15 @@ impl Coded {
         let out = self.rows * self.n;
         let mut reads = vec![
             self.form.bytes(out * self.k) as f64,
-            (elem(self.x_bf16) * (self.rows / self.repeat) * self.k) as f64,
+            (plain_bytes(self.x_bf16) * (self.rows / self.repeat) * self.k) as f64,
             (4 * self.rows) as f64,
         ];
         if self.turned {
             reads.extend([(4 * self.rows * self.k) as f64, (4 * out) as f64]);
         }
         match self.post {
-            1 => reads.push((elem(self.o_bf16) * self.n) as f64),
-            2 | 4 | 7 => reads.push((elem(self.o_bf16) * out) as f64),
+            1 => reads.push((plain_bytes(self.o_bf16) * self.n) as f64),
+            2 | 4 | 7 => reads.push((plain_bytes(self.o_bf16) * out) as f64),
             _ => {}
         }
         let mut load = Load {
@@ -493,7 +506,7 @@ impl Coded {
             group: threads,
             trips: (self.k / block) as f64,
             reads,
-            written: (elem(self.y_bf16) * out) as f64,
+            written: (plain_bytes(self.y_bf16) * out) as f64,
             flight: 1024.0,
             ..Load::default()
         };

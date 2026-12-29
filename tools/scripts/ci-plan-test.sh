@@ -115,6 +115,7 @@ assert_contains cuda-only test_crates '-p tessera-models-dense'
 assert_contains cuda-only test_crates '-p tessera-models-moe'
 assert_contains cuda-only test_crates '-p tessera-parity'
 assert_contains cuda-only test_crates '-p tessera-engine'
+assert_contains cuda-only test_crates '-p tessera-engine-batch'
 assert_not_contains cuda-only test_crates 'tessera-speculate'
 assert_not_contains cuda-only test_crates 'tessera-serve'
 assert_not_contains cuda-only test_crates 'tessera-metal-linear'
@@ -122,6 +123,7 @@ assert_not_contains cuda-only test_crates 'tessera-rocm-linear'
 assert_contains cuda-only test_filter "$excl"
 assert_contains cuda-only test_filter 'glm53::(whole|module)_test'
 assert_contains cuda-only test_filter 'bf16_row_scale_test'
+assert_contains cuda-only test_filter 'tessera-engine-batch::schedule_test'
 assert_eq cuda-only features false
 assert_eq cuda-only features_legs '[]'
 assert_eq cuda-only grammar_test false

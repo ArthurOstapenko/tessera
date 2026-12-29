@@ -166,13 +166,17 @@ impl Held {
         i0: usize,
         shape0: Vec<usize>,
         i1: usize,
-        shape1: Vec<usize>,
-        f: impl FnOnce(&mut [f32], &mut [f32]) -> Result<R, Error>,
+        mut shape1: Vec<usize>,
+        f: impl FnOnce(usize, &mut [f32], &mut [f32]) -> Result<R, Error>,
     ) -> Result<R, Error> {
         self.kept.resize(self.kept.len().max(i0.max(i1) + 1), None);
         let mut b0 = load_fixed(&self.kept[i0], &shape0)?;
-        let mut b1 = load_fixed(&self.kept[i1], &shape1)?;
-        let out = f(&mut b0, &mut b1)?;
+        shape1[1] = self.kept[i1]
+            .as_ref()
+            .map_or(0, |t| t.shape[1])
+            .max(shape1[1]);
+        let mut b1 = grow_rows(self.kept[i1].as_ref(), shape1[0], shape1[1], shape1[2])?;
+        let out = f(shape1[1], &mut b0, &mut b1)?;
         self.kept[i0] = Some(Tensor::f32(shape0, b0));
         self.kept[i1] = Some(Tensor::f32(shape1, b1));
         Ok(out)
@@ -664,16 +668,20 @@ fn run_on(
                             sizes.shape(&g.kept[ri].shape)?,
                             sizes.shape(&g.kept[gi_idx].shape)?,
                         );
-                        let (seqs, ctx) = (gs[0], gs[1]);
+                        let seqs = gs[0];
                         let pick_ids =
                             (n.ty.placement == Placement::Owned { axis: 0 }).then(|| {
                                 let (f, c) = parts.rows(args[6].shape[0], r);
                                 (slice(args[6], 0, f, c), slice(args[7], 0, f, c))
                             });
-                        store.rank(r).state_pair(ri, rs, gi_idx, gs, |r_s, g_c| {
-                            let pick = pick_ids.as_ref().map(|(s, p)| [s, p]);
-                            crate::group_index::eval_ragged(*gi, &args, pick, seqs, ctx, r_s, g_c)
-                        })?
+                        store
+                            .rank(r)
+                            .state_pair(ri, rs, gi_idx, gs, |ctx, r_s, g_c| {
+                                let pick = pick_ids.as_ref().map(|(s, p)| [s, p]);
+                                crate::group_index::eval_ragged(
+                                    *gi, &args, pick, seqs, ctx, r_s, g_c,
+                                )
+                            })?
                     }
                 }
                 Op::Qsa(q) if q.block_cache.is_some() => {

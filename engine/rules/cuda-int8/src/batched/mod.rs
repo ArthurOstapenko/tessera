@@ -4,7 +4,7 @@ use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Tree, load_key, plan_target,
+    Arg, Draft, Kernel, Launch, Load, Ops, Shape, Step, T, Tree, load_key, plan_target,
 };
 
 const GROUP: usize = 32;
@@ -31,6 +31,8 @@ tessera_lower::knob_table! {
     evict = 0, knob 0..=1;
     hw16 = 1, knob 0..=1;
     u4_min_k = 1024, knob 256..=16384;
+    hw16_min_blocks = 6, chip "sm_120";
+    min_grid = 376, chip "sm_120";
     hw16_min_blocks = 6, chip "sm_121";
     min_grid = 96, chip "sm_121";
 }
@@ -185,10 +187,29 @@ fn bm_load(k: &CudaBatched, _: usize) -> Option<Load> {
     let (gx, gy) = k.grid();
     let threads = k.threads();
     let x_rows = (k.batches * k.m) / k.x_div.max(1);
+    let per_lane = if k.hw16 { 8 } else { 4 };
+    let (loads, width) = if k.hw16 {
+        ((k.mt + k.cols) as f64, 16.0)
+    } else if k.u4 {
+        (0.5 * (k.mt + k.cols) as f64, 16.0)
+    } else {
+        let xb = if slot_fmt(k.flags, 0) == 0 { 16.0 } else { 8.0 };
+        let wb = if slot_fmt(k.flags, 1) == 0 { 16.0 } else { 8.0 };
+        let tot = (k.mt + k.cols) as f64;
+        (tot, (k.mt as f64 * xb + k.cols as f64 * wb) / tot)
+    };
     Some(Load {
         threads: gx.saturating_mul(gy).saturating_mul(threads),
         group: threads,
         trips: k.k.div_ceil(STEP) as f64,
+        trip: Ops {
+            float: (per_lane * k.mt * k.cols) as f64,
+            int: (4 + k.mt + k.cols) as f64,
+            loads,
+            width,
+            fresh: 1.0,
+            ..Ops::default()
+        },
         reads: vec![
             flag_bytes(k.flags, 0, x_rows.saturating_mul(k.k)),
             flag_bytes(

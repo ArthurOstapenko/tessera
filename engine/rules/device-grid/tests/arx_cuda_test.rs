@@ -226,7 +226,7 @@ fn arx_cuda_parity() {
         let ib = up_bf(ctx, &vs);
         let if32 = [upload_f32(ctx, &f0[..p]), upload_f32(ctx, &f1[..p])];
         let mut ob = alloc_n::<2>(ctx, p * 8);
-        for mode in [1u8, 2u8] {
+        for mode in [1u8, 2u8, 4u8] {
             let src = format!("#define ARX_FP4_WIRE {mode}\n{text}");
             let [kg, kgf, kr, kt] = ["gr_bf16io", "gr", "rs_bf16io", "two_bf16io"]
                 .map(|n| ctx.compile(&src, &format!("tessera_arx_{n}_fp8")).unwrap());

@@ -714,7 +714,7 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
     mx4_pl128_epi_1pass(sm.ep, acc, &sm.epi);
 }
 
-#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32) && !defined(DS41_MX4_ONLY_TMA)
+#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32) && !defined(DS41_MX4_ONLY_TMA) && !defined(DS41_MX4_ONLY_W4A4)
 extern "C" __global__ __launch_bounds__(DS41_MX4_PL_THR, DS41_MX4_PL_MB) void
 ds41_mx4_guq_bn96p(
     const u8* x_q, const u8* x_s, const u8* wg, const u8* wu, const u32* offsets, const u32* perm,
@@ -740,7 +740,7 @@ ds41_mx4_guq_bn96p(
 }
 #endif
 
-#elif defined(TESSERA_CUDA)
+#elif defined(TESSERA_CUDA) && !defined(DS41_MX4_ONLY_W4A4)
 extern "C" __global__ void ds41_mx4_guq_bn96p(
     const u8*, const u8*, const u8*, const u8*, const u32*, const u32*, const u32*, u8*, u8*, u32,
     u32, u32, u32, float) {}

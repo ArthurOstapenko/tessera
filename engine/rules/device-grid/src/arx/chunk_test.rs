@@ -57,13 +57,17 @@ fn sum_chunk_bounds() {
     assert!(!forward_overlap(0x1000, 0x1040, 64));
     assert!(!forward_overlap(0x1010, 0x1000, 64));
     assert!(forward_overlap(0x1000, 0x1010, 64));
-    assert_eq!((fp4_bytes(1024), fp4_bytes(1027)), (640, 652));
-    assert_eq!(fp4_elems(ArxLink::SLOT_BYTES), 26_214 * 1024);
-    for r in [2usize, 4, 8] {
-        let big = (fp4_send_fit(r) / (r * 1024)) * r * 1024;
-        assert!(fp4_bytes(big) <= ArxLink::SEND_BYTES);
-        assert!(fp4_bytes(big / r) <= ArxLink::SLOT_BYTES);
-        let ck = |n| sum_chunk_fit(n, DType::Fp8, r, true, 512 << 10, true);
-        assert_eq!((ck(big), ck(8192)), ((big, true), (8192, false)));
+    assert_eq!((fp4_bytes(1024, 1), fp4_bytes(1027, 1)), (640, 652));
+    assert_eq!((fp4_bytes(1024, 4), fp4_bytes(1027, 4)), (896, 908));
+    assert_eq!(fp4_elems(ArxLink::SLOT_BYTES, 1), 26_214 * 1024);
+    assert_eq!(fp4_elems(ArxLink::SLOT_BYTES, 4), 18_724 * 1024);
+    for mode in [1u8, 4] {
+        for r in [2usize, 4, 8] {
+            let big = (fp4_send_fit(r, mode) / (r * 1024)) * r * 1024;
+            assert!(fp4_bytes(big, mode) <= ArxLink::SEND_BYTES);
+            assert!(fp4_bytes(big / r, mode) <= ArxLink::SLOT_BYTES);
+            let ck = |n| sum_chunk_fit(n, DType::Fp8, r, true, 512 << 10, mode);
+            assert_eq!((ck(big), ck(8192)), ((big, true), (8192, false)));
+        }
     }
 }

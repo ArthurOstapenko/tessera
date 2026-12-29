@@ -14,6 +14,7 @@ use tessera_rules as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
+pub(crate) use tessera_engine_batch::ends;
 use tessera_engine_forward::owned::{Ranked, stage_ranked};
 use tessera_engine_forward::probe::FIRST;
 pub(crate) use tessera_engine_forward::probe::launch_of;
@@ -201,6 +202,8 @@ pub struct Engine {
     /// Carries rank 0's launches to the other ranks.
     control: Option<Box<dyn comm::Transport>>,
     control_broken: bool,
+    /// Ranks sharing this host's memory domain.
+    local_ranks: usize,
     /// Active profiling mode, dynamic or periodic.
     profile: Option<ranks::ProfileMode>,
     /// Requests that ask for a profile, under dynamic profiling.
@@ -252,13 +255,6 @@ pub struct Engine {
 
 /// Launches between unified-memory pressure checks.
 const PRESSURE_CHECK_STEPS: u32 = 64;
-
-/// Each slot's last row in `rows`, in order.
-pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
-    let last = |(i, r): (usize, &Row)| !rows[i + 1..].iter().any(|o| o.slot == r.slot);
-    let at = rows.iter().enumerate().filter(|&p| last(p));
-    at.map(|(i, _)| i as u32).collect()
-}
 
 /// Flattens raw recipe kernel overrides with `<tessera/...>` imports.
 fn flatten_override(
@@ -414,6 +410,7 @@ impl Engine {
             )?,
             None => Ranked::default(),
         };
+        let local_ranks = device.ranks().max(1);
         let engine = Self {
             graph,
             owned,
@@ -442,6 +439,7 @@ impl Engine {
             vocab,
             control: None,
             control_broken: false,
+            local_ranks,
             profile: settings.profile.map(|every| ranks::ProfileMode::Periodic {
                 every,
                 done: 0,

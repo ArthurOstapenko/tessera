@@ -105,6 +105,7 @@ tessera_lower::knob_table! {
     tc_min_blocks, knob 1..=4, unset;
     tc_min_blocks = 2, chip "sm_121";
     tc_kv_l1 = 0, knob 0..=1;
+    tc_kv_l1 = 1, chip "sm_120";
     tc_kv_l1 = 1, chip "sm_121";
     fast_exp2 = 1, knob 0..=1;
 }

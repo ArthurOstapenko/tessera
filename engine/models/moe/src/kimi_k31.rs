@@ -1,26 +1,26 @@
 //! Kimi-K3.1-Pro: hybrid KDA, gated NoPE MLA-DSA, Block AttnRes, Latent MoE.
 
 use crate::kda;
+use tessera_models_core::shared::experts::{LatentMoe, ROUTED_HIDDEN, SHARED_FFN};
+pub use tessera_models_core::shared::index_keys::pick_index_keys_tree;
+use tessera_models_core::shared::index_keys::{
+    INDEX_DIM, INDEX_HEADS, INDEX_KEEP, score_index_keys,
+};
 use tessera_models_core::shared::{
-    Attend, Dense, NOPE, ROPE, Stack, Steps, TapSink, cat, layer_norm, part, rows, turn_index,
+    Attend, Dense, NOPE, ROPE, Stack, Steps, TapSink, cat, part, rows,
 };
 use tessera_models_core::shared::{CodedExperts, ExpertSet, Indexer, PlainExperts, Swiglu};
 use tessera_models_core::shared::{NormGate, norm_gate};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
-    Pairs, PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick,
-    step_ports_with, tokens,
+    PathSeg, Port, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with,
+    tokens,
 };
 
 const Q_LATENT: DimName = DimName::named("QLatent");
 const LATENT: DimName = DimName::named("Latent");
 const DENSE_FFN: DimName = DimName::named("DenseFfn");
-const SHARED_FFN: DimName = DimName::named("SharedFfn");
-const ROUTED_HIDDEN: DimName = DimName::named("RoutedHidden");
-const INDEX_HEADS: DimName = DimName::named("IndexHeads");
-const INDEX_DIM: DimName = DimName::named("IndexDim");
-const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 const WINDOW: DimName = DimName::named("Window");
 const KDA_HIST: DimName = DimName::named("KdaHist");
 const L2_EPS: f32 = 1e-6;
@@ -275,35 +275,15 @@ pub fn eval_situ(m: &Model, mlp: &Swiglu, h: &Tensor, beta: f32, linear_beta: f3
     mlp.down.apply(&inner)
 }
 
-/// Latent MoE with down/up projections, routed norm, shared experts.
-#[derive(Weights)]
-pub struct MoeOf<E: Weights, S: Weights = Swiglu> {
-    #[shape(Hidden, Experts)]
-    pub router: Linear,
-    #[shape(Experts)]
-    pub router_bias: Vector,
-    #[shape(Hidden, ROUTED_HIDDEN)]
-    pub down_proj: Linear,
-    #[flatten]
-    #[shape(S0)]
-    pub experts: E,
-    #[shape(ROUTED_HIDDEN)]
-    pub routed_norm: Norm,
-    #[shape(ROUTED_HIDDEN, Hidden)]
-    pub up_proj: Linear,
-    #[shape(Hidden, SHARED_FFN)]
-    pub shared: S,
-}
-
-pub type Moe = MoeOf<PlainExperts>;
-pub type RotatedMoe = MoeOf<CodedExperts>;
+pub type Moe = LatentMoe<PlainExperts>;
+pub type RotatedMoe = LatentMoe<CodedExperts>;
 
 /// Routed MoE block interface.
 pub trait Routed: Weights {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor;
 }
 
-impl<E: ExpertSet> Routed for MoeOf<E> {
+impl<E: ExpertSet> Routed for LatentMoe<E> {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
         let scores = h.matmul(&self.router).act(Act::Sigmoid);
         let latent = h.matmul(&self.down_proj);
@@ -738,64 +718,6 @@ fn absorbed(
     let out = out.slice(2, 0u64, LATENT).permute(&swap);
     out.matmul_rows(&set().slice(1, NOPE, HeadDim))
         .permute(&swap)
-}
-
-pub fn pick_index_keys_tree(
-    w: &Indexer,
-    [qr, h, kv_pos, rope_pos]: [&Tensor; 4],
-    k_proj: Tensor,
-    lead: &[DimExpr],
-    step: Option<(&Tensor, &Kept)>,
-    tree_meta: Option<&Tensor>,
-    (rope, dim, theta, pairs, eps, nope): (u64, u64, f32, Pairs, f32, DimName),
-) -> Tensor {
-    let turn = |t| turn_index(t, rope_pos, rope, dim, theta, pairs, nope);
-    let q = turn(
-        qr.matmul(&w.wq)
-            .reshape(cat(lead, [INDEX_HEADS.into(), INDEX_DIM.into()])),
-    );
-    let mut k = turn(layer_norm(&k_proj, &w.k_norm, &w.k_bias, eps));
-    if let Some((slots, kept)) = step {
-        k = k.append(kept, [slots, kv_pos]).gather(slots);
-    }
-    let by_head = h
-        .matmul(&w.weights)
-        .reshape(cat(lead, [1u64.into(), INDEX_HEADS.into()]));
-    score_index_keys_tree(&q, &k, &by_head, lead, kv_pos, step.is_some(), tree_meta)
-}
-
-pub(crate) fn score_index_keys(
-    q: &Tensor,
-    k: &Tensor,
-    by_head: &Tensor,
-    lead: &[DimExpr],
-    positions: &Tensor,
-    is_step: bool,
-) -> Tensor {
-    score_index_keys_tree(q, k, by_head, lead, positions, is_step, None)
-}
-
-pub(crate) fn score_index_keys_tree(
-    q: &Tensor,
-    k: &Tensor,
-    by_head: &Tensor,
-    lead: &[DimExpr],
-    positions: &Tensor,
-    is_step: bool,
-    tree_meta: Option<&Tensor>,
-) -> Tensor {
-    let hits = q.matmul_rows(k).act(Act::Relu);
-    let rank = lead.len() as u32 + 2;
-    let swap: Vec<u32> = (0..rank - 2).chain([rank - 1, rank - 2]).collect();
-    let mut ctx_shape = lead.to_vec();
-    ctx_shape.push(Context.into());
-    let scores = hits.permute(&swap).matmul_rows(by_head).reshape(ctx_shape);
-    let seen = match tree_meta {
-        Some(meta) => scores.tree_causal(meta),
-        None if is_step => scores.causal(positions),
-        None => scores.mask(Mask::Causal),
-    };
-    seen.top_k(INDEX_KEEP)
 }
 
 /// Forward pass: tokens and positions `[Seqs, Context]` to logits.
