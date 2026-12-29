@@ -3,6 +3,7 @@ use crate::rocm_test::{
     GpuEnv, assert_bad_knobs, cases, dev_on, draw_vec, fixed_rocm, gpu_env, low, rdna3_platform,
     row_stage, step_names, tuned,
 };
+use crate::softcap_test::softcap;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
@@ -40,10 +41,8 @@ fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
     } else {
         vec![r.clone(), t.clone(), kd.clone()]
     };
-    let (x_ty, id_ty) = (
-        ty(x_sh),
-        TensorType::new(vec![r.clone(), t.clone()], DType::U32),
-    );
+    let x_ty = ty(x_sh);
+    let id_ty = TensorType::new(vec![r.clone(), t.clone()], DType::U32);
     let x = pn(&mut g, inp(0), vec![], x_ty.clone());
     let ids = pn(&mut g, inp(1), vec![], id_ty.clone());
     let mut w_ty = ty(vec![exd.clone(), DimExpr::Const(stride), kd.clone()]);
@@ -62,12 +61,8 @@ fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
             start: DimExpr::Const(off),
             len: nd.clone(),
         };
-        w = pn(
-            &mut g,
-            Op::View(sl),
-            vec![w],
-            ty(vec![exd, nd.clone(), kd.clone()]),
-        );
+        let sl_ty = ty(vec![exd, nd.clone(), kd.clone()]);
+        w = pn(&mut g, Op::View(sl), vec![w], sl_ty);
     }
     let pty = ty(vec![r.clone(), t.clone(), nd.clone(), kd]);
     let wp = pn(&mut g, Op::Select(Select::Gather), vec![w, ids], pty);
@@ -75,9 +70,7 @@ fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
     let mut out = pn(&mut g, Op::Matmul, vec![x, wp], o_ty.clone());
     if clamp >= 0.0 {
         if clamp > 0.0 {
-            let s1 = row_stage(&mut g, Stage::Scale(clamp.recip()), vec![out], o_ty.clone());
-            let th = row_stage(&mut g, Stage::Act(Act::Tanh), vec![s1], o_ty.clone());
-            out = row_stage(&mut g, Stage::Scale(clamp), vec![th], o_ty.clone());
+            out = softcap(&mut g, out, clamp, &o_ty);
         }
         let rl = row_stage(&mut g, Stage::Act(Act::Relu), vec![out], o_ty.clone());
         out = row_stage(&mut g, Stage::Mul, vec![rl, rl], o_ty);
@@ -184,15 +177,8 @@ fn check_mx4_case(
     } else {
         "rocm_picked_mxfp4"
     };
-    let got = run_gpu(
-        env,
-        &mx4_graph(dims, flags),
-        &dev,
-        bytes,
-        &ins,
-        bf16,
-        Some(want_n),
-    );
+    let g = mx4_graph(dims, flags);
+    let got = run_gpu(env, &g, &dev, bytes, &ins, bf16, Some(want_n));
     if oob == 2 {
         assert!(got.iter().all(|&v| v == 0.0), "case {ci} OOB!=0");
         return;
@@ -298,20 +284,14 @@ fn check_mx4_edges(env: &GpuEnv, direct: bool) {
         assert_eq!((got[1], got[2]), (48.0 * 2.0f32.powi(29), 0.0));
         assert!(got[3].is_infinite() && got[3] > 0.0 && got[4].is_nan() && got[5].is_nan());
         let bf_ins = [Tensor::f32(vec![toks, mid_k], x_bf.repeat(toks)), ids];
-        let got_bf = run_gpu(
-            env,
-            &g_bf,
-            &dev_bf,
-            bf_bytes.clone(),
-            &bf_ins,
-            true,
-            Some(want_k),
-        );
+        let bf_b = bf_bytes.clone();
+        let got_bf = run_gpu(env, &g_bf, &dev_bf, bf_b, &bf_ins, true, Some(want_k));
         assert_eq!(got_bf[0], want_bf);
     }
 }
 
-fn check_mx4_lowers() {
+#[test]
+fn rocm_mx4_lowers() {
     assert_eq!(bare_bounds(rocm_mx4_source(), Backend::Rocm), 0);
     assert_bad_knobs(
         &Device::default(),
@@ -376,11 +356,6 @@ fn check_mx4_lowers() {
     assert!(
         !step_names(&low(&g, 1, &dev_on(&cdna, mx4_pins(false)))).contains(&"rocm_picked_mxfp4")
     );
-}
-
-#[test]
-fn rocm_mx4_lowers() {
-    check_mx4_lowers();
 }
 
 #[test]

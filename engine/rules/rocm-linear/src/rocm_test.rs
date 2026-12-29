@@ -19,7 +19,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::module::bare_bounds;
-use tessera_lower::{Device, Pins, Plan, Settings, Source, Weight, explain, lower};
+use tessera_lower::{Device, Pins, Plan, Settings, Source, Weight, explain};
 use tessera_mem::trellis;
 pub(crate) use tessera_rule_cases::cases;
 pub(crate) use tessera_rule_cases::testing::rocm::{
@@ -182,16 +182,9 @@ fn rocm_rdna3_selection() {
     }
 
     // Picked trellis MoE decode and grouped WMMA prefill.
-    let (d0, d1, ds) = (
-        [128, 8, 2304, 1152],
-        [128, 8, 1152, 2304],
-        [16, 4, 256, 256],
-    );
-    let picks = [
-        (1, "rocm_picked_trellis"),
-        (128, "rocm_picked_pf"),
-        (600, "rocm_picked_pf"),
-    ];
+    let (d0, d1) = ([128, 8, 2304, 1152], [128, 8, 1152, 2304]);
+    let (ds, pf) = ([16, 4, 256, 256], "rocm_picked_pf");
+    let picks = [(1, "rocm_picked_trellis"), (128, pf), (600, pf)];
     for (fname, dims, turn, rep, post) in cases![
         ("trellis_mix_pmcgx", d0, true, true, 0); ("trellis_mix_pmcgx", d1, true, false, 1);
         ("trellis_mix_pmul1x", d0, true, true, 0); ("trellis_mix_pmul1x_f16", d0, true, true, 0);
@@ -213,15 +206,9 @@ fn rocm_rdna3_selection() {
     // Picked ROCmFPX MoE selection on RDNA 3/4.
     let pg = picked_trellis_graph([8, 4, 256, 256], false, true, 0);
     for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
-        let dev = Device::default()
-            .on(rdna.clone())
-            .pinned(Pins::default().pin("w", named(fname).unwrap()));
+        let dev = dev_on(&rdna, pin_w(fname));
         for m in [1u64, 16] {
-            let p = lower(&pg, 0, &[(Rows, m)], &dev).unwrap();
-            assert_eq!(
-                (p.steps.len(), p.steps[0].kernel.name()),
-                (1, format!("rocm_picked_{fname}").as_str())
-            );
+            assert_eq!(steps(&pg, m, &dev), [format!("rocm_picked_{fname}")]);
         }
     }
 
@@ -387,13 +374,8 @@ pub(crate) fn check_epi_gpu(
     let mut runner = open(plan, &env.settings).unwrap();
     load_all(&mut *runner, &weights, &packed);
     let tag = format!("epi m={m:4} {names:?}");
-    run_close(
-        &mut *runner,
-        &inputs,
-        &want[0],
-        [min_cos, f32::INFINITY],
-        &tag,
-    );
+    let tol = [min_cos, f32::INFINITY];
+    run_close(&mut *runner, &inputs, &want[0], tol, &tag);
 }
 
 #[test]

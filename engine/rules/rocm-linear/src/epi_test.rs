@@ -1,14 +1,15 @@
 //! ROCm epilogue and BF16 WMMA selection and parity tests.
 
 use crate::rocm_test::{
-    add_weight, cases, check_epi_gpu, check_trellis_case, fixed_rocm, gpu_env, rdna3_platform,
-    rdna4_platform, row_stage, run_close,
+    add_weight, cases, check_epi_gpu, check_trellis_case, dev_on, fixed_rocm, gpu_env, guess_on,
+    low, rdna3_platform, rdna4_platform, row_stage, run_close, step_names,
 };
 use tessera_gpukit::Platform;
+use tessera_graph::Act::{Sigmoid, Silu, Tanh};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph, Op, Stage};
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, named};
-use tessera_lower::{Device, Pins, Settings, Shape, explain, lower};
+use tessera_lower::{Device, Pins, Shape, explain, lower};
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi, with_stage};
 
 /// `k`, `n`, `m`, activation, gated, and first kernel.
@@ -30,56 +31,37 @@ fn bf16_pins() -> Pins {
 }
 
 fn rdna3_dev() -> Device {
-    Device::guess(&Settings::default())
-        .on(rdna3_platform())
-        .pinned(bf16_pins())
+    guess_on(rdna3_platform(), bf16_pins())
 }
 
 fn first_kernel(g: &Graph, m: u64, dev: &Device) -> String {
-    let plan = lower(g, 0, &[(Rows, m)], dev).unwrap();
-    plan.steps[0].kernel.name().to_string()
+    low(g, m, dev).steps[0].kernel.name().to_string()
 }
 
 /// Checks that a fused ROCm kernel comes first.
 fn check_select(dev: &Device, (k, n, m, act, mul, want): Case) -> Graph {
     let g = epi_graph(k, n, act, mul);
-    let plan = lower(&g, 0, &[(Rows, m)], dev).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(
-        names[0].starts_with(want),
-        "k={k} n={n} m={m}: want {want}, got {names:?}"
-    );
-    assert!(
-        names
-            .iter()
-            .all(|s| !s.starts_with("tiled") && !s.starts_with("map"))
-    );
+    let names = step_names(&low(&g, m, dev));
+    let bad = |s: &&str| s.starts_with("tiled") || s.starts_with("map");
+    let ok = names[0].starts_with(want) && !names.iter().any(bad);
+    assert!(ok, "k={k} n={n} m={m}: want {want}, got {names:?}");
     g
 }
 
 #[test]
 fn rocm_epi_selection() {
     let dev = rdna3_dev();
-    for case in [
-        // Attention gate: sigmoid(x w^T) * other.
-        (2304, 3072, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        (2304, 3072, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv"),
-        (2304, 3072, 64, Act::Sigmoid, true, "rocm_mm_bf16"),
-        (1024, 128, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        (1024, 64, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        // Router: sigmoid(x w^T) at m=1, m=4, and prefill.
-        (2304, 128, 1, Act::Sigmoid, false, "rocm_gemv_bf16"),
-        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv"),
-        (2304, 128, 64, Act::Sigmoid, false, "rocm_mm_bf16"),
-        // SwiGLU gated projection: silu(x w^T) * other.
-        (2048, 512, 1, Act::Silu, true, "rocm_gemv_bf16"),
-        // Cross-pass gates: tanh and tanh(x w^T) * other.
-        (64, 2304, 1, Act::Tanh, true, "rocm_gemv_bf16"),
-        (64, 2304, 4, Act::Tanh, true, "rocm_mm_bf16_mv"),
-        (64, 2304, 64, Act::Tanh, true, "rocm_mm_bf16"),
-        (64, 2304, 1, Act::Tanh, false, "rocm_gemv_bf16"),
-        (64, 2304, 4, Act::Tanh, false, "rocm_mm_bf16_mv"),
-        (64, 2304, 64, Act::Tanh, false, "rocm_mm_bf16"),
+    let (gv, mv, mm) = ("rocm_gemv_bf16", "rocm_mm_bf16_mv", "rocm_mm_bf16");
+    // Attention gates, routers, a SwiGLU projection and cross-pass tanh gates.
+    for case in cases![
+        (2304, 3072, 1, Sigmoid, true, gv); (2304, 3072, 4, Sigmoid, true, mv);
+        (2304, 3072, 64, Sigmoid, true, mm); (1024, 128, 1, Sigmoid, true, gv);
+        (1024, 64, 1, Sigmoid, true, gv); (2304, 128, 1, Sigmoid, false, gv);
+        (2304, 128, 4, Sigmoid, false, mv); (2304, 128, 64, Sigmoid, false, mm);
+        (2048, 512, 1, Silu, true, gv); (64, 2304, 1, Tanh, true, gv);
+        (64, 2304, 4, Tanh, true, mv); (64, 2304, 64, Tanh, true, mm);
+        (64, 2304, 1, Tanh, false, gv); (64, 2304, 4, Tanh, false, mv);
+        (64, 2304, 64, Tanh, false, mm)
     ] {
         check_select(&dev, case);
     }
@@ -126,24 +108,17 @@ fn rocm_epi_gpu_parity() {
     };
     let platform = env.platform.clone();
     let dev = Device::default().on(platform.clone()).pinned(bf16_pins());
-    for case in [
-        (2304, 3072, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        (1024, 128, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        (1024, 64, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        (264, 1025, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        (512, 2305, 1, Act::Sigmoid, true, "rocm_gemv_bf16"),
-        (2304, 3072, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv"),
-        (2304, 128, 4, Act::Sigmoid, true, "rocm_mm_bf16_mv"),
-        (256, 512, 64, Act::Sigmoid, true, "rocm_mm_bf16"),
-        (2304, 128, 4, Act::Sigmoid, false, "rocm_mm_bf16_mv"),
-        (2048, 512, 1, Act::Silu, true, "rocm_gemv_bf16"),
-        (2304, 128, 64, Act::Sigmoid, false, "rocm_mm_bf16"),
-        (64, 2304, 1, Act::Tanh, true, "rocm_gemv_bf16"),
-        (64, 2304, 4, Act::Tanh, true, "rocm_mm_bf16_mv"),
-        (64, 256, 64, Act::Tanh, true, "rocm_mm_bf16"),
-        (64, 2304, 1, Act::Tanh, false, "rocm_gemv_bf16"),
-        (64, 2304, 4, Act::Tanh, false, "rocm_mm_bf16_mv"),
-        (64, 256, 64, Act::Tanh, false, "rocm_mm_bf16"),
+    let (gv, mv, mm) = ("rocm_gemv_bf16", "rocm_mm_bf16_mv", "rocm_mm_bf16");
+    for case in cases![
+        (2304, 3072, 1, Sigmoid, true, gv); (1024, 128, 1, Sigmoid, true, gv);
+        (1024, 64, 1, Sigmoid, true, gv); (264, 1025, 1, Sigmoid, true, gv);
+        (512, 2305, 1, Sigmoid, true, gv); (2304, 3072, 4, Sigmoid, true, mv);
+        (2304, 128, 4, Sigmoid, true, mv); (256, 512, 64, Sigmoid, true, mm);
+        (2304, 128, 4, Sigmoid, false, mv); (2048, 512, 1, Silu, true, gv);
+        (2304, 128, 64, Sigmoid, false, mm); (64, 2304, 1, Tanh, true, gv);
+        (64, 2304, 4, Tanh, true, mv); (64, 256, 64, Tanh, true, mm);
+        (64, 2304, 1, Tanh, false, gv); (64, 2304, 4, Tanh, false, mv);
+        (64, 256, 64, Tanh, false, mm)
     ] {
         let g = check_select(&dev, case);
         let (k, n, m, _, mul, _) = case;
@@ -196,9 +171,7 @@ fn rocm_bf16_wmma_parity() {
     let Some(mut env) = gpu_env(0xBF16_77AA) else {
         return;
     };
-    let dev = Device::default()
-        .on(env.platform.clone())
-        .pinned(bf16_pins());
+    let dev = dev_on(&env.platform, bf16_pins());
     let rows = [Dim::bounded(Rows, 2048)];
     for (k, n, m, scale, gated) in cases![
         (40u64, 100u64, 8u64, 1.0f32, false); (2304, 128, 8, 1.0, false);
@@ -239,11 +212,7 @@ fn rocm_rdna4_selection() {
     let rows = [Dim::bounded(Rows, 2048)];
     let rdna4 = rdna4_platform();
     assert_eq!(rdna4.lower().tile(), Some([16, 16, 16]));
-    let dev_of = |p: &Platform, f| {
-        Device::default()
-            .on(p.clone())
-            .pinned(Pins::all(named(f).unwrap()))
-    };
+    let dev_of = |p: &Platform, f| dev_on(p, Pins::all(named(f).unwrap()));
     for (fname, k, n) in cases![
         ("bf16", 1152u64, 4304u64); ("bf16", 4304, 1152); ("f32", 2304, 32); ("f32", 128, 160);
         ("int4_g32", 1024, 512); ("int4_g32", 512, 2048); ("q4_0", 512, 256); ("mxfp8", 1024, 512);
@@ -294,17 +263,12 @@ fn rocm_rdna4_selection() {
         .for_each(|n| n.ty.dtype = DType::Bf16);
     let why = explain(&g_bf, 0, &[(Rows, 1)], &dev_mx).unwrap().format(10);
     assert!(why.contains("rocm_gemv_g12") && why.contains("requires f32 io and leaf weight"));
-    let (dev_i4, dev_r3) = (
-        dev_of(&rdna4, "int4_g32"),
-        dev_of(&rdna3_platform(), "int4_g32"),
-    );
+    let dev_i4 = dev_of(&rdna4, "int4_g32");
+    let dev_r3 = dev_of(&rdna3_platform(), "int4_g32");
     let p_iu8 = lower(&linear(&rows, 512, 2048), 0, &[(Rows, 256)], &dev_i4).unwrap();
     assert_eq!(p_iu8.steps[0].kernel.name(), "rocm_quant_q8");
-    assert!(
-        fixed_rocm(p_iu8.steps[1].kernel.source())
-            .0
-            .starts_with("rocm_mm_int4_iu8_")
-    );
+    let iu8_entry = fixed_rocm(p_iu8.steps[1].kernel.source()).0;
+    assert!(iu8_entry.starts_with("rocm_mm_int4_iu8_"));
     let p_r3 = lower(&linear(&rows, 512, 2048), 0, &[(Rows, 256)], &dev_r3).unwrap();
     assert_ne!(p_r3.steps[0].kernel.name(), "rocm_quant_q8");
 
@@ -328,10 +292,8 @@ fn rocm_rdna4_selection() {
         for (d, (gb, tr)) in devs.iter().zip(wants) {
             let k = &lower(&g, 0, &[(Rows, m)], d).unwrap().steps[0].kernel;
             let l = k.load(0).unwrap();
-            assert_eq!(
-                (k.needs().group_bytes, l.group_bytes as usize, l.trips),
-                (gb, gb, tr)
-            );
+            let got = (k.needs().group_bytes, l.group_bytes as usize, l.trips);
+            assert_eq!(got, (gb, gb, tr));
         }
     }
 }
@@ -369,9 +331,8 @@ fn rocm_mul1_trellis_selection() {
         }
         let mut rdna4 = rdna.clone();
         rdna4.arch = "gfx1201".into();
-        let dev4 = Device::default()
-            .on(rdna4)
-            .pinned(Pins::all(named(&format!("trellis_k4{sfx}_rot")).unwrap()));
+        let f4 = named(&format!("trellis_k4{sfx}_rot")).unwrap();
+        let dev4 = dev_on(&rdna4, Pins::all(f4));
         let want16 = format!("rocm_dtr_pre_k4{sfx}_t16");
         assert!(plan_entries(&linear(&rows, 256, 2560), 512, &dev4).contains(&want16.as_str()));
         let mut g_ch = with_stage(linear(&rows, 256, 512), Stage::Act(Act::Relu), None);
@@ -387,9 +348,7 @@ fn rocm_mul1_trellis_selection() {
 
 #[test]
 fn rocm_mul1_trellis_parity() {
-    let Some(mut env) = gpu_env(99) else {
-        return;
-    };
+    let Some(mut env) = gpu_env(99) else { return };
     for sfx in ["_mul1", "_pmcgx", "_pmul1x_f16"] {
         for (b, dims, m) in cases![
             ("4", [512, 512], 1); ("4", [3712, 256], 1); ("4", [3712, 256], 4);
@@ -407,9 +366,7 @@ fn rocm_mul1_trellis_parity() {
 #[test]
 fn rocm_f16_parity() {
     let f16 = Pins::default().pin("w", F16_FORM);
-    let dev = Device::guess(&Settings::default())
-        .on(rdna3_platform())
-        .pinned(f16.clone());
+    let dev = guess_on(rdna3_platform(), f16.clone());
     let rows = [Dim::bounded(Rows, 2048)];
     for (k, n, m, want) in cases![
         (1024, 3072, 1, "rocm_mm_f16_r16"); (96, 96, 4, "rocm_mm_f16_r16");
@@ -510,9 +467,7 @@ fn rocm_bf16_io_parity() {
         let pins = if bf_io { base.clone() } else { Pins::default() }
             .pin("w", wf)
             .pin("bias", b_f);
-        let dev = Device::guess(&Settings::default())
-            .on(rdna.clone())
-            .pinned(pins.clone());
+        let dev = guess_on(rdna.clone(), pins.clone());
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let ms = fixed_rocm(plan.steps[0].kernel.source()).1;
         let os = fixed_rocm(plan.steps.last().unwrap().kernel.source()).1;

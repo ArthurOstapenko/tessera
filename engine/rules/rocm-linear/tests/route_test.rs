@@ -5,33 +5,16 @@ use tessera_rocm_kernels as _;
 use tessera_rocm_linear as _;
 
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Experts, Hidden, Rows, TopK};
 use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, PathSeg, Port, Role, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, Weight, lower};
+use tessera_lower::{Device, Pins, Weight, lower};
+use tessera_rule_cases::testing::rocm::{dev_on, draw_f32, rdna3_platform};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Linear, Model, Weights};
-
-fn rdna35_plat() -> Platform {
-    Platform::new(Asked {
-        backend: "rocm",
-        arch: "gfx1151".into(),
-        name: "gfx1151".into(),
-        driver: String::new(),
-        limits: Limits {
-            group_bytes: 64 << 10,
-            ..Limits::assumed()
-        },
-        units: 40,
-        bandwidth: 256e9,
-        integrated: true,
-        memory: 64 << 30,
-    })
-}
 
 fn rocm_settings() -> Option<tessera_lower::Settings> {
     (picked() == Some(Backend::Rocm))
@@ -41,9 +24,7 @@ fn rocm_settings() -> Option<tessera_lower::Settings> {
 
 #[test]
 fn rocm_route_gemv_parity() {
-    let dev = Device::default()
-        .on(rdna35_plat())
-        .pinned(Pins::all(BF16_FORM));
+    let dev = dev_on(&rdna3_platform(), Pins::all(BF16_FORM));
     let gpu = rocm_settings();
     let mut rng = Noise(91);
     for (rows, experts, hidden, top_k, swi_n) in [
@@ -66,11 +47,8 @@ fn rocm_route_gemv_parity() {
             }],
         );
         let decl = |name: &str, out: DimExpr| {
-            Linear::declare(
-                &m,
-                &mut vec![PathSeg::Field(name.into())],
-                &[Hidden.into(), out],
-            )
+            let path = &mut vec![PathSeg::Field(name.into())];
+            Linear::declare(&m, path, &[Hidden.into(), out])
         };
         let router = decl("router", Experts.into());
         let scale = scaled.then(|| decl("scale", 1u64.into()));
@@ -99,11 +77,7 @@ fn rocm_route_gemv_parity() {
         };
         let plan = lower(&rg, 0, &[], &dev).unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert_eq!(
-            plan.steps[0].kernel.name(),
-            "rocm_route_gemv",
-            "names={names:?}"
-        );
+        assert_eq!(names[0], "rocm_route_gemv", "names={names:?}");
         assert!(!names.contains(&"rocm_gemv_bf16"), "names={names:?}");
         assert!(!names.contains(&"rocm_bf16_swiglu"), "names={names:?}");
         let Some(settings) = gpu.as_ref() else {
@@ -111,12 +85,8 @@ fn rocm_route_gemv_parity() {
         };
         let live_dev = Device::guess(settings).pinned(Pins::all(BF16_FORM));
         let lp = lower(&rg, 0, &[], &live_dev).unwrap();
-        assert_eq!(lp.steps[0].kernel.name(), "rocm_route_gemv");
-        assert!(
-            !lp.steps
-                .iter()
-                .any(|s| s.kernel.name() == "rocm_bf16_swiglu")
-        );
+        let live: Vec<_> = lp.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(live[0] == "rocm_route_gemv" && !live.contains(&"rocm_bf16_swiglu"));
         let mut runner = open(lp, settings).unwrap();
         let mut load = |id: u32, shape: Vec<usize>| {
             let n: usize = shape.iter().product();
@@ -132,10 +102,7 @@ fn rocm_route_gemv_parity() {
             w_refs.push(load(2, vec![swi_n, hidden]));
             w_refs.push(load(3, vec![swi_n, hidden]));
         }
-        let x = Tensor::f32(
-            vec![rows, hidden],
-            (0..rows * hidden).map(|_| rng.draw() * 0.4).collect(),
-        );
+        let x = draw_f32(vec![rows, hidden], 0.4, 0.0, &mut rng);
         let want = tessera_interp::run(&rg, &w_refs, 0, std::slice::from_ref(&x)).unwrap();
         let got = runner.run(&[x.view()]).unwrap();
         assert_eq!(

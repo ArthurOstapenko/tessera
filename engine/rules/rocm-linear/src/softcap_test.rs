@@ -16,7 +16,7 @@ use tessera_run::open;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{push_node, push_picked_entry};
 
-fn softcap(g: &mut Graph, x: NodeId, cap: f32, ty: &TensorType) -> NodeId {
+pub(crate) fn softcap(g: &mut Graph, x: NodeId, cap: f32, ty: &TensorType) -> NodeId {
     let s1 = row_stage(g, Stage::Scale(cap.recip()), vec![x], ty.clone());
     let th = row_stage(g, Stage::Act(Act::Tanh), vec![s1], ty.clone());
     row_stage(g, Stage::Scale(cap), vec![th], ty.clone())
@@ -72,27 +72,13 @@ fn inkling_moe_graph_signed(dims: [u64; 4], gcap: f32, ucap: f32, signs_in: bool
     let swung = st(&mut g, Stage::Mul, vec![half, g_th]);
     let lhs = st(&mut g, Stage::Add, vec![half, swung]);
     let inner = st(&mut g, Stage::Mul, vec![lhs, up_cap]);
-    let down = rotated_matmul(
-        &mut g,
-        inner,
-        ids_in,
-        "down_",
-        [dims[0], dims[1], ffn, hidden],
-    );
+    let d_dims = [dims[0], dims[1], ffn, hidden];
+    let down = rotated_matmul(&mut g, inner, ids_in, "down_", d_dims);
     let s_out = add_weight(&mut g, "signs_out", vec![h_d]);
     let out = row_stage(&mut g, Stage::Mul, vec![down, s_out], slot_ty);
-    push_picked_entry(
-        &mut g,
-        Port {
-            role: Role::Logits,
-            ty: x_ty,
-        },
-        Port {
-            role: Role::Tokens,
-            ty: ids_ty,
-        },
-        out,
-    );
+    let port = |role, ty| Port { role, ty };
+    let (x_port, ids_port) = (port(Role::Logits, x_ty), port(Role::Tokens, ids_ty));
+    push_picked_entry(&mut g, x_port, ids_port, out);
     g
 }
 
@@ -128,12 +114,8 @@ fn rocm_softcap_selection() {
         (1u64, "rocm_pick_glu_p16k9"); (4, "rocm_pick_glu_gk9");
         (256, "rocm_glu_pf32_p16k9"); (900, "rocm_pick_pf128_p16k9_a8")
     ] {
-        assert!(
-            low(&g, m, &dev_k9)
-                .steps
-                .iter()
-                .any(|s| &*s.kernel.entry() == want)
-        );
+        let plan = low(&g, m, &dev_k9);
+        assert!(plan.steps.iter().any(|s| &*s.kernel.entry() == want));
     }
 }
 

@@ -118,7 +118,7 @@ crate_test_limits = [
     { path = "engine/rules/metal-mhc/", max = 24, reason = "Measured 24. Target 10." },
     { path = "engine/rules/metal-trellis/", max = 18, reason = "Measured 18. Target 10." },
     { path = "engine/rules/rocm-kernels/", max = 23, reason = "Measured 23. Target 10." },
-    { path = "engine/rules/rocm-linear/", max = 23, reason = "Measured 23. Target 10." },
+    { path = "engine/rules/rocm-linear/", max = 20, reason = "Measured 20. Target 10." },
     { path = "engine/rules/rows/", max = 17, reason = "Measured 17 with tests moved from engine/rules/kernels. Target 10." },
     { path = "engine/rules/rules/", max = 20, reason = "Measured 20. Target 10." },
     { path = "engine/rules/views/", max = 30, reason = "Measured 30 with tests moved from engine/rules/kernels. Target 10." },

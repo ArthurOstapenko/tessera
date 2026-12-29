@@ -1,9 +1,9 @@
 use crate::rocm_test::{
-    GpuEnv, add_weight, dev_on, draw_f32, draw_vec, gpu_env, load_all, low, mixed_bytes,
+    GpuEnv, add_weight, cases, dev_on, draw_f32, draw_vec, gpu_env, load_all, low, mixed_bytes,
     picked_trellis_graph, rdna3_platform, rocm_gpu_setup, row_stage, run_close, step_names,
-    trellis_bytes,
+    trellis_bytes, tuned,
 };
-use crate::softcap_test::inkling_moe_graph;
+use crate::softcap_test::{inkling_moe_graph, moe_pins};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, DimExpr, Graph, Op, Output, Port, Role, Stage, TensorType, View};
 use tessera_interp::{Tensor, run};
@@ -16,65 +16,44 @@ use tessera_testkit::{Noise, freeze_local_rows};
 
 #[test]
 fn rocm_picked_parity() {
-    let Some(mut env) = gpu_env(42) else {
-        return;
-    };
-    let mix_w = [2u32, 3, 4, 3, 2, 4, 3, 4];
-    let mix = Some(&mix_w[..]);
-    for (fname, widths, opts, m) in [
-        ("trellis_k2_pmcgx", None, (true, true, 0u32, 1u32), 1u64),
-        ("trellis_k3_pmcgx", None, (true, false, 1, 2), 4),
-        ("trellis_k4_pmcgx", None, (true, true, 2, 1), 1),
-        ("trellis_k3_pmcgx", None, (false, true, 0, 1), 4),
-        ("trellis_k3_mul1", None, (true, true, 0, 1), 1),
-        ("trellis_mix_pmcgx", mix, (true, true, 0, 1), 1),
-        ("trellis_mix_pmcgx", mix, (true, false, 1, 2), 4),
-        ("trellis_mix_pmcgx", mix, (true, true, 2, 1), 4),
-        ("trellis_k3_pmcgx", None, (true, true, 0, 1), 16),
-        ("trellis_k4_pmcgx", None, (true, false, 1, 2), 32),
-        ("trellis_k2_pmcgx", None, (false, true, 0, 1), 32),
-        ("trellis_mix_pmcgx", mix, (true, true, 0, 1), 16),
-        ("trellis_mix_pmcgx", mix, (true, false, 1, 2), 32),
-        ("trellis_mix_pmcgx", mix, (true, true, 2, 1), 65),
-        ("trellis_k2_pmul1x_f16", None, (true, true, 0, 1), 1),
-        ("trellis_k3_pmul1x_f16", None, (true, false, 1, 2), 4),
-        ("trellis_k4_pmul1x_f16", None, (true, true, 2, 1), 1),
-        ("trellis_k4_pmul1x_f16", None, (false, true, 0, 1), 32),
-        ("trellis_k4_pmul1x_f16", None, (true, true, 0, 1), 16),
-        ("trellis_k4_pmul1x_f16", None, (true, false, 1, 2), 32),
-        ("trellis_mix_pmul1x_f16", mix, (true, true, 0, 1), 16),
-        ("trellis_mix_pmul1x_f16", mix, (true, true, 2, 1), 65),
+    let Some(mut env) = gpu_env(42) else { return };
+    for (fname, opts, m) in cases![
+        ("trellis_k2_pmcgx", (true, true, 0, 1), 1); ("trellis_k3_pmcgx", (true, false, 1, 2), 4);
+        ("trellis_k4_pmcgx", (true, true, 2, 1), 1); ("trellis_k3_pmcgx", (false, true, 0, 1), 4);
+        ("trellis_k3_mul1", (true, true, 0, 1), 1); ("trellis_mix_pmcgx", (true, true, 0, 1), 1);
+        ("trellis_mix_pmcgx", (true, false, 1, 2), 4); ("trellis_mix_pmcgx", (true, true, 2, 1), 4);
+        ("trellis_k3_pmcgx", (true, true, 0, 1), 16); ("trellis_k4_pmcgx", (true, false, 1, 2), 32);
+        ("trellis_k2_pmcgx", (false, true, 0, 1), 32);
+        ("trellis_mix_pmcgx", (true, true, 0, 1), 16);
+        ("trellis_mix_pmcgx", (true, false, 1, 2), 32);
+        ("trellis_mix_pmcgx", (true, true, 2, 1), 65);
+        ("trellis_k2_pmul1x_f16", (true, true, 0, 1), 1);
+        ("trellis_k3_pmul1x_f16", (true, false, 1, 2), 4);
+        ("trellis_k4_pmul1x_f16", (true, true, 2, 1), 1);
+        ("trellis_k4_pmul1x_f16", (false, true, 0, 1), 32);
+        ("trellis_k4_pmul1x_f16", (true, true, 0, 1), 16);
+        ("trellis_k4_pmul1x_f16", (true, false, 1, 2), 32);
+        ("trellis_mix_pmul1x_f16", (true, true, 0, 1), 16);
+        ("trellis_mix_pmul1x_f16", (true, true, 2, 1), 65)
     ] {
-        check_picked_trellis(fname, widths, [8, 4, 256, 256], opts, m, &mut env);
+        check_picked_trellis(fname, [8, 4, 256, 256], opts, m, &mut env);
     }
 }
 
 #[test]
 fn rocm_k4p5_parity() {
-    let Some(mut env) = gpu_env(43) else {
-        return;
-    };
-    for (opts, m) in [
-        ((true, true, 0u32, 1u32), 1u64),
-        ((true, false, 1, 2), 4),
-        ((true, true, 0, 1), 16),
-        ((true, false, 1, 2), 32),
-        ((true, true, 2, 1), 65),
+    let Some(mut env) = gpu_env(43) else { return };
+    let f = "trellis_k4p5_pmul1x_f16";
+    for (opts, m) in cases![
+        ((true, true, 0, 1), 1); ((true, false, 1, 2), 4); ((true, true, 0, 1), 16);
+        ((true, false, 1, 2), 32); ((true, true, 2, 1), 65)
     ] {
-        check_picked_trellis(
-            "trellis_k4p5_pmul1x_f16",
-            None,
-            [8, 4, 256, 256],
-            opts,
-            m,
-            &mut env,
-        );
+        check_picked_trellis(f, [8, 4, 256, 256], opts, m, &mut env);
     }
 }
 
 fn check_picked_trellis(
     fname: &str,
-    widths: Option<&[u32]>,
     dims: [usize; 4],
     opts: (bool, bool, u32, u32),
     m: u64,
@@ -84,8 +63,8 @@ fn check_picked_trellis(
     let (turned, repeat, post, side) = opts;
     let g = picked_trellis_graph(dims.map(|d| d as u64), turned, repeat, post);
     let form = named(fname).unwrap();
-    let bytes = if let Some(ws) = widths {
-        mixed_bytes([inp, out], side, ws, &mut env.draws)
+    let bytes = if fname.contains("_mix_") {
+        mixed_bytes([inp, out], side, &[2, 3, 4, 3, 2, 4, 3, 4], &mut env.draws)
     } else {
         let k2 = trellis::parse_form_half(fname).unwrap().0 as usize;
         trellis_bytes(k2, experts, [inp, out], side, false, &mut env.draws)
@@ -123,11 +102,9 @@ fn check_picked_trellis(
         ));
     }
     let want = run(&g, &weights, 0, &inputs).unwrap();
-    let dev = Device::default()
-        .on(env.platform.clone())
-        .pinned(Pins::default().pin("w", form));
-    let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    let dev = dev_on(&env.platform, Pins::default().pin("w", form));
+    let plan = low(&g, m, &dev);
+    let names = step_names(&plan);
     let want_prefix = if ms * top_k >= 64 && ms * top_k >= experts * 4 {
         "rocm_picked_pf"
     } else {
@@ -159,16 +136,9 @@ fn rocm_picked_ks_scoped() {
     let rdna = rdna3_platform();
     let form = named("trellis_k3_pmcgx").unwrap();
     let g_moe = picked_trellis_graph([8, 4, 256, 256], true, true, 0);
-    let dev_moe = Device::default()
-        .on(rdna.clone())
-        .pinned(Pins::default().pin("w", form));
+    let dev_moe = dev_on(&rdna, Pins::default().pin("w", form));
     let g_glu = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
-    let dev_glu = Device::default().on(rdna).pinned(
-        Pins::default()
-            .pin("gate_w", form)
-            .pin("up_w", form)
-            .pin("down_w", form),
-    );
+    let dev_glu = dev_on(&rdna, moe_pins("trellis_k3_pmcgx"));
     let has_reduce = |g: &Graph,
                       sizes: &[(tessera_graph::DimName, u64)],
                       base: &Device,
@@ -178,18 +148,10 @@ fn rocm_picked_ks_scoped() {
         if let Some(s) = spec {
             d.knobs.parse(s).unwrap();
         }
-        let plan = lower(g, 0, sizes, &d).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name().starts_with(prefix)),
-            "expected {prefix} step in {:?}",
-            plan.steps
-                .iter()
-                .map(|s| s.kernel.name())
-                .collect::<Vec<_>>()
-        );
-        plan.steps.iter().any(|s| s.kernel.name().contains("_sk_"))
+        let names = step_names(&lower(g, 0, sizes, &d).unwrap());
+        let found = names.iter().any(|n| n.starts_with(prefix));
+        assert!(found, "expected {prefix} step in {names:?}");
+        names.iter().any(|n| n.contains("_sk_"))
     };
     let spec = |r, chip| format!("rocm_picked_trellis:split_goal=1,rows={r}..{r},chip={chip}");
     for (g, dev, prefix, kind) in [
@@ -288,20 +250,10 @@ fn rocm_picked_mix_parity() {
         if toks == 1 {
             assert_eq!(plan.steps.len(), 1);
         } else {
-            let mut off = dev.clone();
-            off.knobs
-                .parse("rocm_picked_trellis:pf_atomic_mix=0")
-                .unwrap();
-            let p = lower(&g, 0, &[(Rows, toks as u64)], &off).unwrap();
-            let uf = format!(
-                "{}_{fname}",
-                if a8_def {
-                    "rocm_picked_pf_a8_t"
-                } else {
-                    "rocm_picked_pf_t"
-                }
-            );
-            assert!(p.steps.iter().any(|s| s.kernel.name() == uf));
+            let off = tuned(&dev, &["rocm_picked_trellis:pf_atomic_mix=0"]);
+            let uf = ["rocm_picked_pf_t", "rocm_picked_pf_a8_t"][usize::from(a8_def)];
+            let uf = format!("{uf}_{fname}");
+            assert!(step_names(&low(&g, toks as u64, &off)).contains(&uf.as_str()));
             if a8_def {
                 let mut f16 = dev.clone();
                 f16.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Fp16;
@@ -349,10 +301,7 @@ fn rocm_picked_mix_parity() {
         let want = run(&g, &ws, 0, &ins).unwrap();
         let live = Device::default().on(platform.clone()).pinned(pins);
         let live_plan = lower(&g, 0, &[(Rows, toks as u64)], &live).unwrap();
-        let is_a8 = live_plan
-            .steps
-            .iter()
-            .any(|s| s.kernel.name().contains("_a8_"));
+        let is_a8 = step_names(&live_plan).iter().any(|n| n.contains("_a8_"));
         let mut runner = open(live_plan, settings).unwrap();
         load_all(&mut *runner, &ws, &packed);
         let tag = format!("{fname} m={toks} p={post} sh={}", shared_k.is_some());
@@ -363,24 +312,15 @@ fn rocm_picked_mix_parity() {
         };
         run_close(&mut *runner, &ins, &want[0], tol, &tag);
     }
-    let a8 = Device::default().on(rdna).pinned(
-        Pins::default()
-            .pin("gate_w", named("trellis_k4p5_pmul1x_f16").unwrap())
-            .pin("up_w", named("trellis_k4p5_pmul1x_f16").unwrap())
-            .pin("down_w", named("trellis_k4p5_pmul1x_f16").unwrap()),
-    );
+    let a8 = dev_on(&rdna, moe_pins("trellis_k4p5_pmul1x_f16"));
     let g = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
-    let names: Vec<&str> = lower(&g, 0, &[(Rows, 65)], &a8)
-        .unwrap()
-        .steps
-        .iter()
-        .map(|s| s.kernel.name())
-        .collect();
-    assert!(names.contains(&"rocm_picked_prep_pair_a8"), "{names:?}");
-    assert!(
-        names.contains(&"rocm_picked_pf_a8_t_trellis_k4p5_pmul1x_f16"),
-        "{names:?}"
-    );
+    let names = step_names(&low(&g, 65, &a8));
+    for want in [
+        "rocm_picked_prep_pair_a8",
+        "rocm_picked_pf_a8_t_trellis_k4p5_pmul1x_f16",
+    ] {
+        assert!(names.contains(&want), "{names:?}");
+    }
 }
 
 #[test]
