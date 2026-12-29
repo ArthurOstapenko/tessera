@@ -62,21 +62,20 @@ static inline half4 tm_round_e4m3_4(half4 v) {
 }
 
 // Register 128-point Walsh-Hadamard transform across one SIMD group.
-static inline void tm_wht128(thread float v[4], uint lane, float scale) {
-    float a0 = v[0] + v[1], a1 = v[0] - v[1];
-    float a2 = v[2] + v[3], a3 = v[2] - v[3];
-    v[0] = a0 + a2;
-    v[1] = a1 + a3;
-    v[2] = a0 - a2;
-    v[3] = a1 - a3;
+static inline float4 tm_wht128(float4 v, uint lane, float scale) {
+    float a0 = v.x + v.y, a1 = v.x - v.y;
+    float a2 = v.z + v.w, a3 = v.z - v.w;
+    v = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
     for (uint mask = 1u; mask < 32u; mask <<= 1u) {
         float sign = (lane & mask) ? -1.0f : 1.0f;
-        for (uint i = 0u; i < 4u; i++) {
-            float peer = simd_shuffle_xor(v[i], ushort(mask));
-            v[i] = peer + sign * v[i];
-        }
+        float4 peer = float4(
+            simd_shuffle_xor(v.x, ushort(mask)),
+            simd_shuffle_xor(v.y, ushort(mask)),
+            simd_shuffle_xor(v.z, ushort(mask)),
+            simd_shuffle_xor(v.w, ushort(mask)));
+        v = peer + sign * v;
     }
-    for (uint i = 0u; i < 4u; i++) v[i] *= scale;
+    return v * scale;
 }
 
 // Decodes four mul1 E4M3 weights via half FMA.

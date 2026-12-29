@@ -1,6 +1,6 @@
 //! Dense Metal trellis matmul rule and its helper kernels.
 
-use crate::site::{MetalSite, find_geglu, find_site, io, turn_in_reads};
+use crate::site::{GluFlags, GluKind, MetalSite, find_glu, find_site, io, turn_in_reads};
 use crate::trellis_metal::{EPI_BIAS, EPI_GELU_TANH, EPI_MUL, GUESS, LACKS, fixed};
 use crate::trellis_tensor::{TX_THREADS, dense_source, dense_tx_bm, tx_in_bytes, tx_rows, tx_smem};
 use tessera_graph::Order;
@@ -16,6 +16,7 @@ tessera_lower::knob_table! {
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
     split_goal = 320, knob 1..=1024;
+    split_goal = 936, chip "applegpu_g14s";
     split_goal = 480, chip "applegpu_g17d";
     split_cap = 12, knob 1..=16;
     split_min_blocks = 3, knob 1..=16;
@@ -23,7 +24,8 @@ tessera_lower::knob_table! {
     mid_rows = 16, knob 8..=64;
     pf32_max_rows = 32, knob 16..=2048;
     pf_tile_goal = 32, knob 1..=512;
-    pf_split_goal = 64, knob 1..=512;
+    pf_split_goal = 64, knob 1..=4096;
+    pf_split_goal = 1536, chip "applegpu_g14s";
     pf_split_min_k = 512, knob 256..=8192;
     tx_min_rows = 9, knob 9..=65536;
     tx_tile_goal = 64, knob 1..=512;
@@ -160,6 +162,24 @@ fn uses_inline(t: &TrellisMetal) -> bool {
             .any(|&(book, k2, _)| book == t.book && k2 == t.bits)
 }
 
+fn pmul_pf24(t: &TrellisMetal) -> Option<&'static str> {
+    let m = t.shape[0];
+    if t.book != 3
+        || !matches!(t.bits, 6 | 8)
+        || m <= t.mid_rows
+        || m > 24
+        || t.epi != 0
+        || t.rot_out
+    {
+        return None;
+    }
+    Some(if t.bits == 8 {
+        "tm_pmul1xf16_k4_pf24"
+    } else {
+        "tm_pmul1xf16_k3_pf24"
+    })
+}
+
 fn entry(t: &TrellisMetal) -> &'static str {
     let [m, n, _] = t.shape;
     let any = if t.book == MUL1_F16_BOOK {
@@ -167,6 +187,12 @@ fn entry(t: &TrellisMetal) -> &'static str {
     } else {
         DENSE_GEN
     };
+    if let Some(sk) = split_only_entry(t) {
+        return sk;
+    }
+    if let Some(pf24) = pmul_pf24(t) {
+        return pf24;
+    }
     let tier = if m <= 8 {
         m - 1
     } else {
@@ -176,9 +202,6 @@ fn entry(t: &TrellisMetal) -> &'static str {
             _ => 10,
         }
     };
-    if let Some(sk) = split_only_entry(t) {
-        return sk;
-    }
     if m <= 8 && !t.inline_in {
         return any[tier];
     }
@@ -207,6 +230,8 @@ fn smem_bytes(t: &TrellisMetal) -> usize {
         }
         let base = if uses_inline(t) { 4 } else { m.min(4) } * 128 * 4;
         base + usize::from(t.book == 1 && m == 8) * 2048
+    } else if pmul_pf24(t).is_some() {
+        (24 * 72 + 8 * 16 * 18) * 2
     } else {
         let bm = tile_rows(m, n, t.mid_rows, t.pf32_max_rows, t.pf_tile_goal);
         let xs_stride = if bm == 64 { 72 } else { 132 };
@@ -316,6 +341,8 @@ fn dense_load_key(t: &TrellisMetal) -> u64 {
 fn dense_bm(t: &TrellisMetal) -> usize {
     if t.tx > 0 {
         t.tx
+    } else if pmul_pf24(t).is_some() {
+        24
     } else {
         tile_rows(
             t.shape[0],
@@ -472,14 +499,15 @@ impl TrellisMetal {
         }
     }
 
-    fn turn_in(&self, swiz: bool, pad: usize, geglu: Option<[bool; 2]>) -> MetalTurnIn {
+    fn turn_in(&self, swiz: bool, pad: usize, glu: Option<GluFlags>) -> MetalTurnIn {
         MetalTurnIn {
             shape: [self.shape[0], self.shape[2]],
             turned: self.turned_in,
             swiz,
             pad,
-            x_bf16: geglu.map_or(self.x_bf16, |g| g[0]),
-            up_bf16: geglu.map(|g| g[1]),
+            x_bf16: glu.map_or(self.x_bf16, |(g, _)| g[0]),
+            up_bf16: glu.map(|(g, _)| g[1]),
+            glu_act: glu.map_or(0, |(_, a)| a),
         }
     }
 
@@ -503,13 +531,13 @@ fn build_drafts(
     [x, w]: [T; 2],
     [suh, svh]: [Option<T>; 2],
     bias: Option<T>,
-    geglu: Option<([T; 2], [bool; 2])>,
+    glu: Option<([T; 2], [bool; 2], GluKind)>,
 ) -> Vec<Draft> {
     let [m, n, k] = t.shape;
     let (tx_bm, tx_splits, tx_goal) = tx_plan;
     t.tx_split = tx_splits > 1;
     let splits = t.splits;
-    let (plain_reads, in_reads, g_flags) = turn_in_reads(x, suh, geglu.filter(|_| m > t.mid_rows));
+    let (plain_reads, in_reads, g_flags) = turn_in_reads(x, suh, glu.filter(|_| m > t.mid_rows));
     let tail: Vec<Read> = [svh, bias].into_iter().flatten().map(Read::Node).collect();
     let m_reads: Vec<Read> = [Read::Draft(0), Read::Node(w)]
         .into_iter()
@@ -608,8 +636,8 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
         a8,
         ..TrellisMetal::new(&s, tune, split_k(tune, m, n, k))
     };
-    let geglu = (tune.geglu() != 0)
-        .then(|| find_geglu(tree, s.xw[0]))
+    let glu = (tune.geglu() != 0)
+        .then(|| find_glu(tree, s.xw[0]))
         .flatten();
     build_drafts(
         kernel,
@@ -617,7 +645,7 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
         s.xw,
         s.turn,
         s.bias,
-        geglu,
+        glu,
     )
 }
 
@@ -630,7 +658,7 @@ fn try_chain_metal(tree: &Tree, d: MetalSite) -> Option<Vec<Draft>> {
         return None;
     }
     let (p_node, mul) = if tune.geglu() != 0
-        && let Some(([gate, up], [_, up_bf16])) = find_geglu(tree, x)
+        && let Some(([gate, up], [_, up_bf16], GluKind::GeluTanh)) = find_glu(tree, x)
     {
         (gate, Some((up, up_bf16)))
     } else {
@@ -823,6 +851,7 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
         self.pad,
         self.x_bf16,
         self.up_bf16,
+        self.glu_act,
     )),
 )]
 pub(crate) struct MetalTurnIn {
@@ -832,6 +861,7 @@ pub(crate) struct MetalTurnIn {
     pub(crate) pad: usize,
     pub(crate) x_bf16: bool,
     pub(crate) up_bf16: Option<bool>,
+    pub(crate) glu_act: u8,
 }
 
 fn turn_in_label(t: &MetalTurnIn) -> (&'static str, &'static str) {
@@ -896,7 +926,8 @@ fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
         let flags = usize::from(t.turned)
             | (usize::from(t.pad > 0) << 1)
             | (usize::from(t.x_bf16) << 2)
-            | (usize::from(u_bf16) << 3);
+            | (usize::from(u_bf16) << 3)
+            | ((t.glu_act as usize) << 4);
         let mut args = vec![step.read(0), step.read(1), suh, step.out()];
         args.extend([m, k, flags].map(Arg::count));
         return vec![Launch { args, shape }];

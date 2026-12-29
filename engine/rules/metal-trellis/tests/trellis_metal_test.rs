@@ -299,8 +299,13 @@ fn knobs_tuned_parity() {
     check(f4p, 5, 1, 512, &s2, &["tm_pmul1xf16_k4_d1_sk", red]);
     check(f4p, 1, 1, 512, &no_in, &[sw, "tm_pmul1xf16_k4_d1_ni", red]);
     check(f3, 1, 1, 512, &s2, &["tm_pmul1xf16_k3_d1_sk", red]);
+    check(f3, 1, 2, 512, &s2, &["tm_pmul1xf16_k3_d2_sk", red]);
     check(f3, 1, 3, 512, &s2, &["tm_pmul1xf16_k3_d3_sk", red]);
     check(f3, 1, 2, 512, &no_in, &[sw, "tm_pmul1xf16_k3_d2_ni", red]);
+    let no_tx = ["tx_min_rows=128"];
+    check(f4p, 1, 17, INP, &no_tx, &[pf, "tm_pmul1xf16_k4_pf24"]);
+    check(f4p, 1, 17, 512, &no_tx, &[pf, "tm_pmul1xf16_k4_pf24", red]);
+    check(f3, 1, 24, 512, &no_tx, &[pf, "tm_pmul1xf16_k3_pf24", red]);
     let geglu = ["tm_turn_in_geglu", "tm_pmcgx_k3_pf32"];
     check(p3, 8, 40, INP, &k64, &geglu);
     // Native bf16 inputs and outputs across decode and prefill.
@@ -348,4 +353,30 @@ fn knobs_tuned_parity() {
     let got = run_on(cplan, &settings, &wg, &ins);
     let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
     assert_cos(got, want, 0.999, "geglu chain pf64");
+    for (act, tag) in [(Act::Silu, "swiglu"), (Act::Sigmoid, "sigmoid")] {
+        let gm = Model::new(vec![
+            Dim::bounded(Rows, 128),
+            Dim::fixed(Hidden, OUT as u64),
+        ]);
+        let gw_decl: SquareW = tessera_trace::declare(&gm);
+        let gty = logits(TensorType::new([Rows, Hidden], DType::F32));
+        let [gx, gu] = gm.entry(EntryKind::Forward, [gty.clone(), gty]);
+        let out = gx
+            .act(act)
+            .mul(&gu)
+            .mul_vector(&gw_decl.s)
+            .hadamard(128)
+            .matmul(&gw_decl.w)
+            .hadamard(128)
+            .mul_vector(&gw_decl.s);
+        let gg = gm.finish([(Role::Logits, &out)]);
+        let gplan = lower(&gg, 0, &[(Rows, 64)], &tuned(&cdev, &kn)).unwrap();
+        assert_eq!(
+            entries(&gplan, |r| r == RULE),
+            ["tm_turn_in_geglu", "tm_pmul1xf16_k4_pf64"]
+        );
+        let want = run(&gg, &wc, 0, &ins).unwrap().remove(0);
+        let got = run_on(gplan, &settings, &wg, &ins);
+        assert_cos(got.floats().unwrap(), want.floats().unwrap(), 0.999, tag);
+    }
 }
