@@ -6,12 +6,14 @@ use tessera_cuda_rocm_attention::{cuda_sunk_source, rocm_sunk_source};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows};
-use tessera_graph::{Graph, Mask};
+use tessera_graph::{DType, Graph, Mask};
+use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, Pins, Site};
 use tessera_lower::module::bare_bounds;
-use tessera_lower::{Compute, Device, Settings, lower};
-use tessera_run::overrides;
+use tessera_lower::{Compute, Device, Plan, Settings, lower};
+use tessera_run::{open, overrides};
 use tessera_testkit::graphs::with_bf16_x;
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn rocm_rdna3() -> Platform {
     common::test_platform("rocm", "gfx1151", 64 << 10)
@@ -266,4 +268,129 @@ fn cuda_gqa_long_context() {
     );
     let p_tail2 = lower(&g_xbf, 0, &[(Context, 2_048), (Rows, 126)], &dev_gb10).unwrap();
     assert!(p_tail2.steps.iter().any(|s| s.rule == "flash_sunk_cuda"));
+    // Verify min_seen=0 lowers splits=1,2,3 on sm_121 and sm_120.
+    let g_par = common::ragged_graph(
+        common::RaggedCase(2, 320, 16, 2, 128, Mask::Causal, 1, 0, false),
+        true,
+        320,
+    );
+    for mut plat in [gb10, cuda_gpu("sm_120")] {
+        plat.limits.group_bytes = 49_152;
+        plat.limits.dynamic_group_bytes = 101_376;
+        let d = Device::guess(&Settings::default()).on(plat);
+        for splits in [1, 2, 3] {
+            let p = gqa_plan(&g_par, 320, 72, &d, splits);
+            let want: &[&str] = if splits == 1 {
+                &["cuda_flash_sunk_gqa_128_fp8_xbf16_ybf16"]
+            } else {
+                &[
+                    "cuda_flash_sunk_gqa_128_fp8_split_xbf16",
+                    "cuda_flash_sunk_gqa_128_merge_ybf16",
+                ]
+            };
+            let steps: Vec<_> = p.steps.iter().map(|s| (s.rule, s.kernel.entry())).collect();
+            assert_eq!(gqa_entries(&p), want, "splits={splits} steps={steps:?}");
+        }
+    }
+}
+
+fn gqa_plan(g: &Graph, ctx: u64, rows: u64, dev: &Device, splits: usize) -> Plan {
+    let pins = Pins::default()
+        .kept(FP8_FORM)
+        .site(Site::Attention, BF16_FORM)
+        .outputs(BF16_FORM);
+    let spec = format!("flash_sunk_gqa_cuda:splits={splits}");
+    let d = common::with_knobs(
+        &dev.clone()
+            .with_compute(Compute::Bf16)
+            .pinned(pins)
+            .favoring("flash_sunk_gqa_cuda"),
+        &["flash_sunk_gqa_cuda:min_seen=0", &spec],
+    );
+    lower(
+        &with_bf16_x(g.clone()),
+        0,
+        &[(Context, ctx), (Rows, rows)],
+        &d,
+    )
+    .unwrap()
+}
+
+fn gqa_entries(p: &Plan) -> Vec<String> {
+    p.steps
+        .iter()
+        .filter(|s| s.rule == "flash_sunk_gqa_cuda")
+        .map(|s| s.kernel.entry().to_string())
+        .collect()
+}
+
+fn gqa_inputs(rng: &mut Noise, rows: usize, sinks: u8, start: u32) -> (Vec<Tensor>, Vec<Tensor>) {
+    let q = rng.scaled(&[rows, 16, 128], false, 0.35);
+    let k = rng.scaled(&[rows, 2, 128], false, 0.35);
+    let v = rng.scaled(&[rows, 2, 128], false, 0.35);
+    let slots = Tensor::u32(vec![rows], vec![0u32; rows]);
+    let pos = Tensor::u32(vec![rows], (start..start + rows as u32).collect());
+    let sink = if sinks == 1 {
+        rng.scaled(&[16], false, 0.35)
+    } else {
+        rng.scaled(&[rows, 16], false, 0.35)
+    };
+    let ref_in = vec![q, k, v, slots, pos, sink];
+    let mut gpu_in = ref_in.clone();
+    let q_bf16 = BF16_FORM.pack(ref_in[0].floats().unwrap());
+    gpu_in[0] = Tensor::from_bytes(ref_in[0].shape.clone(), DType::Bf16, &q_bf16);
+    (ref_in, gpu_in)
+}
+
+#[test]
+fn cuda_gqa_parity() {
+    let Some(settings) = common::live(Backend::Cuda) else {
+        return;
+    };
+    let probe = common::ragged_graph(
+        common::RaggedCase(2, 320, 16, 2, 128, Mask::Causal, 1, 0, false),
+        true,
+        320,
+    );
+    let platform = common::live_platform(&settings, &probe, &[(Context, 320), (Rows, 72)]);
+    if platform.mxfp8_tile().is_none() || platform.limits.dynamic_group_bytes < 49_728 {
+        return;
+    }
+    let dev = Device::guess(&settings).on(platform);
+    let mut rng = Noise(0x6A1A_4963);
+    for (mask, splits, sinks) in [
+        (Mask::Causal, 1usize, 1u8),
+        (Mask::Causal, 2, 1),
+        (Mask::Causal, 3, 2),
+        (Mask::Back(191), 1, 1),
+    ] {
+        let g = common::ragged_graph(
+            common::RaggedCase(2, 320, 16, 2, 128, mask, sinks, 0, false),
+            true,
+            320,
+        );
+        let plan = gqa_plan(&g, 320, 72, &dev, splits);
+        let want: &[&str] = if splits == 1 {
+            &["cuda_flash_sunk_gqa_128_fp8_xbf16_ybf16"]
+        } else {
+            &[
+                "cuda_flash_sunk_gqa_128_fp8_split_xbf16",
+                "cuda_flash_sunk_gqa_128_merge_ybf16",
+            ]
+        };
+        assert_eq!(gqa_entries(&plan), want, "mask={mask:?} splits={splits}");
+        let mut runner = open(plan, &settings).unwrap();
+        let mut store = Store::default();
+        for step in 0..4u32 {
+            let (ref_in, gpu_in) = gqa_inputs(&mut rng, 72, sinks, step * 72);
+            let want = run_kept(&g, &[], &mut store, 0, &ref_in).unwrap();
+            let got = common::run_step(runner.as_mut(), &gpu_in);
+            let (gv, wv) = (got.floats().unwrap(), want[0].floats().unwrap());
+            let (cos, diff) = (cosine_f32(gv, wv), max_abs_diff(gv, wv));
+            assert!(
+                cos >= 0.995 && diff < 8e-2,
+                "mask={mask:?} splits={splits} step={step}: cos={cos:.6} diff={diff:.3e}"
+            );
+        }
+    }
 }
