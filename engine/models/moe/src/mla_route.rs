@@ -1,9 +1,9 @@
 //! The MLA family's MoE router, with DeepSeek-V3 group limits.
 
-use crate::mla::Config;
-use tessera_models_core::shared::cat;
+use crate::mla::{Config, MoeOf};
+use tessera_models_core::shared::{CalibTaps, ExpertSet, cat, routed_calib};
 use tessera_trace::DimName::*;
-use tessera_trace::{Act, DimExpr, DimName, Linear, Tensor, Vector};
+use tessera_trace::{Act, DimExpr, DimName, Linear, Model, Tensor, Vector, Weights};
 
 const GROUPS: DimName = DimName::named("Groups");
 const GROUP_SIZE: DimName = DimName::named("GroupSize");
@@ -55,4 +55,32 @@ pub(crate) fn route(c: &Config, router: &Linear, bias: &Vector, h: &Tensor) -> [
     let ids = biased.top_k(TopK);
     let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
     [ids, gates]
+}
+
+/// Routed experts and a shared one, however they are stored.
+pub trait Routed: Weights {
+    /// The block's output, recording calibration taps in `taps`.
+    fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor;
+
+    fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
+        self.apply_calib(m, c, h, &CalibTaps::default())
+    }
+
+    /// Rotates a tap into this layer's input gauge, when present.
+    fn tap_gauge(&self, h: &Tensor) -> Tensor {
+        h.clone()
+    }
+}
+
+impl<E: ExpertSet> Routed for MoeOf<E> {
+    /// Each row's top experts, weighted, plus the shared expert.
+    fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor {
+        let picks = route(c, &self.router, &self.router_bias, h);
+        let shared = || self.shared.eval_tapped(h);
+        routed_calib(m, &self.experts, h, picks, shared, taps)
+    }
+
+    fn tap_gauge(&self, h: &Tensor) -> Tensor {
+        self.experts.tap_gauge(h)
+    }
 }

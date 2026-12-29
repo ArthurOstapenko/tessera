@@ -43,6 +43,16 @@ fn released_weight_inventory() {
         .find(|w| PathSeg::dotted(&w.path) == "merger.down")
         .unwrap();
     assert_eq!(shape_of(&down.ty, &gf.dims), [4096, 10_240]);
+
+    let g4 = vision_program::<Linear>(&Config::glm54(8000));
+    assert_eq!(g4.weights.len(), 347);
+    let shape4 = |name: &str| {
+        let w = g4.weights.iter().find(|w| PathSeg::dotted(&w.path) == name);
+        shape_of(&w.unwrap().ty, &g4.dims)
+    };
+    assert_eq!(shape4("downsample"), [6144, 4096]);
+    assert_eq!(shape4("merger.proj"), [6144, 6144]);
+    assert_eq!(shape4("merger.gate"), [10_240, 6144]);
 }
 
 /// Lowered host execution matches interpreter and isolates packed images.
@@ -168,8 +178,11 @@ fn ref_forward(
         gv.iter()
             .zip(uv)
             .map(|(&g1, &u1)| {
-                let g1 = g1.min(cfg.swiglu_limit);
-                (g1 / (1.0 + (-g1).exp())) * u1.clamp(-cfg.swiglu_limit, cfg.swiglu_limit)
+                let (g1, u1) = match cfg.swiglu_limit {
+                    Some(l) => (g1.min(l), u1.clamp(-l, l)),
+                    None => (g1, u1),
+                };
+                (g1 / (1.0 + (-g1).exp())) * u1
             })
             .collect()
     };
@@ -263,7 +276,15 @@ fn ref_forward(
 /// Vision graph matches independent `glm53_vision.cuh` scalar math.
 #[test]
 fn matches_ref_math() {
-    let cfg = Config::small();
+    for swiglu_limit in [Some(10.0), None] {
+        matches_ref_math_with(Config {
+            swiglu_limit,
+            ..Config::small()
+        });
+    }
+}
+
+fn matches_ref_math_with(cfg: Config) {
     let g = vision_program::<Linear>(&cfg);
     let ws = weights(&g, &mut Noise(73));
     let (merged, pdim) = (6usize, cfg.patch_dim() as usize);

@@ -20,7 +20,6 @@ const MAX_SPAN: usize = 16_000;
 
 const PPT: u64 = (TEMPORAL * FACTOR * FACTOR) as u64;
 const MIN_PIXELS: u64 = (MIN_TOKENS as u64) * PPT;
-const MAX_PIXELS: u64 = (MAX_TOKENS as u64) * PPT;
 const MEAN: [f64; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 const STDV: [f64; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_11];
 
@@ -65,11 +64,12 @@ fn span_of(vit_h: usize, vit_w: usize) -> Result<usize, Error> {
     Ok(span)
 }
 
-/// Computes padded `(target_h, target_w)` multiples of 28.
-fn smart_resize(height: usize, width: usize) -> Result<(usize, usize), Error> {
+/// Computes padded `(target_h, target_w)` within `max_tokens` merged tokens.
+fn smart_resize(height: usize, width: usize, max_tokens: usize) -> Result<(usize, usize), Error> {
     if height == 0 || width == 0 {
         return Err("empty image".into());
     }
+    let max_pixels = (max_tokens.clamp(MIN_TOKENS, MAX_TOKENS) as u64) * PPT;
     let mut ah = align(height);
     let mut aw = align(width);
     let mut budget = (TEMPORAL as u64)
@@ -83,14 +83,14 @@ fn smart_resize(height: usize, width: usize) -> Result<(usize, usize), Error> {
             .saturating_mul(ah as u64)
             .saturating_mul(aw as u64);
     }
-    if budget > MAX_PIXELS {
+    if budget > max_pixels {
         let fits = |ch: usize| -> Option<(usize, usize)> {
             let cw = ((width as u128 * ch as u128) / height as u128).max(1) as usize;
             let (th, tw) = (align(ch), align(cw));
             let b = (TEMPORAL as u64)
                 .saturating_mul(th as u64)
                 .saturating_mul(tw as u64);
-            (b <= MAX_PIXELS).then_some((th, tw))
+            (b <= max_pixels).then_some((th, tw))
         };
         let Some(mut best) = fits(1) else {
             return Err(format!("image {width}x{height} exceeds pixel budget").into());
@@ -111,8 +111,8 @@ fn smart_resize(height: usize, width: usize) -> Result<(usize, usize), Error> {
 }
 
 /// Plans bicubic content dimensions and right/bottom zero-padded target size.
-fn plan(width: usize, height: usize) -> Result<Plan, Error> {
-    let (target_h, target_w) = smart_resize(height, width)?;
+fn plan(width: usize, height: usize, max_tokens: usize) -> Result<Plan, Error> {
+    let (target_h, target_w) = smart_resize(height, width, max_tokens)?;
     let mut scale = (target_h as f64 / height as f64).min(target_w as f64 / width as f64);
     let raw_budget = (TEMPORAL as u64)
         .saturating_mul(height as u64)
@@ -132,11 +132,16 @@ fn plan(width: usize, height: usize) -> Result<Plan, Error> {
 }
 
 /// Resizes packed RGB with Pillow-exact bicubic and zero-pads right/bottom.
-fn prepare_rgb(rgb: &[u8], width: usize, height: usize) -> Result<Prepared, Error> {
+fn prepare_rgb(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    max_tokens: usize,
+) -> Result<Prepared, Error> {
     if rgb.len() != width.saturating_mul(height).saturating_mul(3) {
         return Err("RGB buffer length mismatch".into());
     }
-    let p = plan(width, height)?;
+    let p = plan(width, height, max_tokens)?;
     let resized = resize_bicubic(rgb, width, height, p.content_w, p.content_h);
     let out = if (p.content_w, p.content_h) == (p.target_w, p.target_h) {
         resized
@@ -159,9 +164,9 @@ fn prepare_rgb(rgb: &[u8], width: usize, height: usize) -> Result<Prepared, Erro
 }
 
 /// Decodes encoded image bytes and runs GLM-5.3 preprocessing.
-fn prepare_bytes(bytes: &[u8]) -> Result<Prepared, Error> {
+fn prepare_bytes(bytes: &[u8], max_tokens: usize) -> Result<Prepared, Error> {
     let im = decode_image(bytes)?;
-    prepare_rgb(&im.pixels, im.width, im.height)
+    prepare_rgb(&im.pixels, im.width, im.height, max_tokens)
 }
 
 /// Maps merge-block patch index `lp` to `(row, col)`.
@@ -270,8 +275,9 @@ impl VisionCodec for Glm53 {
 
     fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>], room: Room) -> Encoded {
         let max_merged = tower.params().max_merged;
+        // Large images downscale to the tower's merged-token cap.
         let prepped = room.prepare(raw_images, |bytes| {
-            let p = prepare_bytes(bytes)?;
+            let p = prepare_bytes(bytes, max_merged)?;
             let merged = p.merged(MERGE);
             if merged > max_merged {
                 return Err(

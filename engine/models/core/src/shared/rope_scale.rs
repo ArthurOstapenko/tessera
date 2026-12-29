@@ -49,6 +49,8 @@ pub struct Params {
     pub truncate: Option<bool>,
     pub low_freq_factor: Option<f64>,
     pub high_freq_factor: Option<f64>,
+    /// Interleaved M-RoPE sections (GLM-5.4).
+    pub mrope_section: Option<[u32; 3]>,
 }
 
 impl Params {

@@ -1,4 +1,4 @@
-//! GLM-5.3 vision tower (24-block ViT and 6144-dim merger).
+//! GLM-5.3 and GLM-5.4 vision tower (24-block ViT and 6144-dim merger).
 
 use tessera_models_core::shared::{Dense, layer_norm};
 use tessera_trace::DimName::*;
@@ -32,7 +32,8 @@ pub struct Config {
     pub merger_hidden: u64,
     pub merger_intermediate: u64,
     pub out_hidden: u64,
-    pub swiglu_limit: f32,
+    /// SwiGLU clamp. GLM-5.4 does not clamp.
+    pub swiglu_limit: Option<f32>,
     pub eps: f32,
     pub rope_theta: f32,
     pub max_merged: u64,
@@ -53,7 +54,7 @@ impl Config {
             merger_hidden: 4096,
             merger_intermediate: 10_240,
             out_hidden: 6144,
-            swiglu_limit: 10.0,
+            swiglu_limit: Some(10.0),
             eps: 1e-5,
             rope_theta: 10_000.0,
             max_merged,
@@ -64,6 +65,15 @@ impl Config {
     pub fn glm53f(max_merged: u64) -> Self {
         Self {
             out_hidden: 4096,
+            ..Self::glm53(max_merged)
+        }
+    }
+
+    /// Released GLM-5.4 vision tower sizes: 6144-dim merger, no SwiGLU clamp.
+    pub fn glm54(max_merged: u64) -> Self {
+        Self {
+            merger_hidden: 6144,
+            swiglu_limit: None,
             ..Self::glm53(max_merged)
         }
     }
@@ -82,7 +92,7 @@ impl Config {
             merger_hidden: 128,
             merger_intermediate: 192,
             out_hidden: 96,
-            swiglu_limit: 10.0,
+            swiglu_limit: Some(10.0),
             eps: 1e-5,
             rope_theta: 10_000.0,
             max_merged: 16,
@@ -188,13 +198,16 @@ struct VitWeights<D: Dense> {
     merger: Merger<D>,
 }
 
-fn clamped_swiglu(gate: Tensor, up: Tensor, limit: f32) -> Tensor {
+fn clamped_swiglu(gate: Tensor, up: Tensor, limit: Option<f32>) -> Tensor {
+    let Some(limit) = limit else {
+        return gate.act(Act::Silu).mul(&up);
+    };
     let g = gate.min(limit).act(Act::Silu);
     let u = up.min(limit).max(-limit);
     g.mul(&u)
 }
 
-/// Builds the GLM-5.3 vision tower graph outputting `[Merged, OutHidden]`.
+/// Builds the vision tower graph. It outputs `[Merged, OutHidden]`.
 pub fn vision_program<D: Dense>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let w: VitWeights<D> = declare(&m);

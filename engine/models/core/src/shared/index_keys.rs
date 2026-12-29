@@ -1,6 +1,6 @@
 //! DSA indexer key scoring and top-k key selection.
 
-use super::{Indexer, cat, layer_norm, turn_index};
+use super::{Indexer, Turn, cat, layer_norm, turn_index};
 use tessera_trace::DimName::Context;
 use tessera_trace::{Act, DimExpr, DimName, Kept, Mask, Pairs, Tensor};
 
@@ -14,7 +14,7 @@ pub const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 /// Each query's best `INDEX_KEEP` keys from the indexer weights `w`.
 pub fn pick_index_keys_tree(
     w: &Indexer,
-    [qr, h, kv_pos, rope_pos]: [&Tensor; 4],
+    (qr, h, kv_pos, rope_pos): (&Tensor, &Tensor, &Tensor, Turn),
     k_proj: Tensor,
     lead: &[DimExpr],
     step: Option<(&Tensor, &Kept)>,

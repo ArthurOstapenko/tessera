@@ -517,6 +517,7 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "sums",
     "swap_quantum",
     "task",
+    "vision_max_tokens",
     "voc_strides",
     "weight_dtype",
 ];

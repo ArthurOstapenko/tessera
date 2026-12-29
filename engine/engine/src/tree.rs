@@ -371,7 +371,22 @@ impl Engine {
                         ple_feeds.push(feeds.len());
                         Tensor::f32(vec![], Vec::new())
                     }
-                    Role::Mrope | Role::Visual | Role::VisualMask => {
+                    Role::Mrope => {
+                        let turned: Vec<Row> = rows
+                            .iter()
+                            .zip(rope_pos)
+                            .map(|(r, &position)| Row { position, ..*r })
+                            .collect();
+                        visual::fill_port(
+                            &self.graph,
+                            port,
+                            &self.slot_visual,
+                            &turned,
+                            filled,
+                            None,
+                        )
+                    }
+                    Role::Visual | Role::VisualMask => {
                         visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, None)
                     }
                     role => return Err(Error::Port { entry, role }),

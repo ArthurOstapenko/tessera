@@ -2,14 +2,15 @@
 
 use crate::mla_loop::{LOOP_CYCLES, next_read};
 pub use crate::mla_loop::{LoopConfig, LoopGate};
-use crate::mla_route::{group_dims, route};
+pub use crate::mla_route::Routed;
+use crate::mla_route::group_dims;
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::rope_scale::{
     ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, rope_by_table, table_dims,
 };
 use tessera_models_core::shared::{
     Attend, CalibTaps, CodedExperts, Dense, ExpertSet, NOPE, PlainExperts, ROPE, Stack, Steps,
-    Swiglu, TapSink, cat, port, push_visual, routed_calib, rows, step_ports_vis,
+    Swiglu, TapSink, Turn, cat, port, push_visual, rows, step_ports_vis,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -61,6 +62,8 @@ pub struct Config {
     pub eps: f32,
     /// Exposes visual embedding splice ports before layer 0.
     pub multimodal: bool,
+    /// Interleaved M-RoPE sections. Multimodal graphs read `Role::Mrope`.
+    pub mrope: Option<[u32; 3]>,
     /// Emits tree-mask verification and snapshot KV compaction entries.
     pub tree_verify: bool,
     /// Optional looped middle block (`glm_loop` / GLM-5.4).
@@ -115,6 +118,7 @@ impl Config {
             index: Some(index),
             eps: 1e-5,
             multimodal: false,
+            mrope: None,
             tree_verify: false,
             looped: None,
         }
@@ -141,6 +145,7 @@ impl Config {
             index: None,
             eps: 1e-6,
             multimodal: false,
+            mrope: None,
             tree_verify: false,
             looped: None,
         }
@@ -166,6 +171,7 @@ impl Config {
             index: None,
             eps: 1e-6,
             multimodal: false,
+            mrope: None,
             tree_verify: false,
             looped: None,
         }
@@ -342,6 +348,8 @@ pub(crate) struct Pass<'a> {
     ple: Option<&'a Tensor>,
     /// Optional visual embeddings and keep mask (`1` text, `0` visual).
     visual: Option<(&'a Tensor, &'a Tensor)>,
+    /// Optional `[.., 3]` M-RoPE coordinates in place of `rope_positions`.
+    mrope: Option<&'a Tensor>,
     /// When stepping: each row's slot, and every layer's kept rows.
     pub(crate) step: Option<(&'a Tensor, &'a [Cache])>,
     /// Calibration taps recorded during tracing.
@@ -363,6 +371,7 @@ pub fn forward<R: Routed>(
         tree_meta: None,
         ple: None,
         visual: None,
+        mrope: None,
         step: None,
         calib: CalibTaps::default(),
     };
@@ -518,8 +527,12 @@ impl Pass<'_> {
         let lead = self.lead([]);
         let looked = look_up(m, self.rope_positions, tables);
         assert_eq!(looked.is_some(), c.rope_scale.is_some(), "rotary tables");
+        assert!(
+            looked.is_none() || self.mrope.is_none(),
+            "rotary tables with M-RoPE"
+        );
         let turn = |t: Tensor| match &looked {
-            None => t.rope(self.rope_positions, c.rope_theta, Pairs::Adjacent),
+            None => self.turn_at().apply(&t, c.rope_theta, Pairs::Adjacent),
             Some([cos, sin]) => {
                 rope_by_table(&t, [cos, sin], &lead, (ROPE_HALF.into(), Pairs::Adjacent))
             }
@@ -622,6 +635,14 @@ impl Pass<'_> {
         (w.o.apply(&o_in), keys, saved_kv)
     }
 
+    /// Rotary positions: M-RoPE coordinates when given, else `rope_positions`.
+    fn turn_at(&self) -> Turn<'_> {
+        match self.mrope {
+            Some(coords) => Turn::Mrope(coords, self.c.mrope.expect("M-RoPE sections")),
+            None => Turn::Rope(self.rope_positions),
+        }
+    }
+
     /// Each query's best `INDEX_KEEP` visible keys.
     fn pick_keys(&self, l: usize, w: &Indexer, qr: &Tensor, h: &Tensor, k_proj: Tensor) -> Tensor {
         let (c, ix) = (self.c, self.c.index.as_ref().expect("an indexer config"));
@@ -636,7 +657,7 @@ impl Pass<'_> {
             .map(|(slots, caches)| (*slots, caches[l].index.as_ref().expect("an index cache")));
         crate::kimi_k31::pick_index_keys_tree(
             w,
-            [qr, h, self.positions, self.rope_positions],
+            (qr, h, self.positions, self.turn_at()),
             k_proj,
             &self.lead([]),
             step,
@@ -694,34 +715,6 @@ fn absorbed(
         .permute(&swap)
 }
 
-/// Routed experts and a shared one, however they are stored.
-pub trait Routed: Weights {
-    /// The block's output, recording calibration taps in `taps`.
-    fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor;
-
-    fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
-        self.apply_calib(m, c, h, &CalibTaps::default())
-    }
-
-    /// Rotates a tap into this layer's input gauge, when present.
-    fn tap_gauge(&self, h: &Tensor) -> Tensor {
-        h.clone()
-    }
-}
-
-impl<E: ExpertSet> Routed for MoeOf<E> {
-    /// Each row's top experts, weighted, plus the shared expert.
-    fn apply_calib(&self, m: &Model, c: &Config, h: &Tensor, taps: &CalibTaps) -> Tensor {
-        let picks = route(c, &self.router, &self.router_bias, h);
-        let shared = || self.shared.eval_tapped(h);
-        routed_calib(m, &self.experts, h, picks, shared, taps)
-    }
-
-    fn tap_gauge(&self, h: &Tensor) -> Tensor {
-        self.experts.tap_gauge(h)
-    }
-}
-
 tessera_models_core::traced!(
     "deepseek",
     Config::deepseek_small,
@@ -743,8 +736,10 @@ pub fn program<R: Routed>(c: &Config) -> Graph {
         port(Role::Tokens, [Seqs, Context], DType::U32),
         port(Role::Positions, [Seqs, Context], DType::U32),
     ];
-    push_visual(&mut ports, &rows([]), false);
+    let mrope = c.multimodal && c.mrope.is_some();
+    push_visual(&mut ports, &rows([]), mrope);
     let ins = m.entry_many(EntryKind::Forward, &ports);
+    let vis = &ins[2 + usize::from(mrope)..];
     let pass = Pass {
         m: &m,
         c,
@@ -752,7 +747,8 @@ pub fn program<R: Routed>(c: &Config) -> Graph {
         rope_positions: &ins[1],
         tree_meta: None,
         ple: None,
-        visual: Some((&ins[2], &ins[3])),
+        visual: Some((&vis[0], &vis[1])),
+        mrope: mrope.then(|| &ins[2]),
         step: None,
         calib: CalibTaps::default(),
     };
@@ -773,6 +769,7 @@ pub fn calib_program<R: Routed>(c: &Config) -> Graph {
         tree_meta: None,
         ple: None,
         visual: None,
+        mrope: None,
         step: None,
         calib: CalibTaps::on(),
     };
@@ -804,8 +801,9 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let masked = c.stack.steps == Steps::Masked;
     let ple = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
     let ([tokens, positions, slots], ple, vis, allowed) =
-        step_ports_vis(&m, masked, ple, c.multimodal, false);
+        step_ports_vis(&m, masked, ple, c.multimodal, c.mrope.is_some());
     let visual = vis.as_ref().map(|(_, e, mk)| (e, mk));
+    let mrope = vis.as_ref().and_then(|(mr, _, _)| mr.as_ref());
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
     let total_caches = c.stack.layers + c.looped.map_or(0, LoopConfig::extra_caches);
@@ -822,6 +820,7 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         tree_meta: None,
         ple: ple.as_ref(),
         visual,
+        mrope,
         step: Some((&slots, &caches)),
         calib: CalibTaps::default(),
     };
@@ -851,8 +850,9 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     if host_embed {
         tports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
     }
+    let tree_mrope = c.multimodal && c.mrope.is_some();
     if c.multimodal {
-        push_visual(&mut tports, &[Rows.into()], false);
+        push_visual(&mut tports, &[Rows.into()], tree_mrope);
     }
     if masked {
         tports.push(mask_port());
@@ -861,6 +861,7 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let mut next = || tins.next().unwrap();
     let [ttok, tkv, tslot, trope, tmeta] = [next(), next(), next(), next(), next()];
     let tple = host_embed.then(&mut next);
+    let tmrope = tree_mrope.then(&mut next);
     let tvis_owned = c.multimodal.then(|| (next(), next()));
     let tvis = tvis_owned.as_ref().map(|(e, mk)| (e, mk));
     let tallowed = tins.next();
@@ -872,6 +873,7 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         tree_meta: Some(&tmeta),
         ple: tple.as_ref(),
         visual: tvis,
+        mrope: tmrope.as_ref(),
         step: Some((&tslot, &caches)),
         calib: CalibTaps::default(),
     };
@@ -918,6 +920,7 @@ pub(crate) fn gated_attention_with(
         tree_meta,
         ple: None,
         visual: None,
+        mrope: None,
         step: slots.zip(slice),
         calib: CalibTaps::default(),
     };
@@ -975,6 +978,7 @@ pub(crate) fn step_layer<R: Routed>(
         tree_meta: None,
         ple: None,
         visual: None,
+        mrope: None,
         step: Some((slots, &caches)),
         calib: CalibTaps::default(),
     };

@@ -1,8 +1,9 @@
 //! Generation with a DFlash drafter, when `--draft` is given.
 
 use super::generate::{
-    VISION_PATH, apply_host_tier, check_lowering, config_with_vision, guides, kv_ready, lowering,
-    open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
+    VISION_MAX_TOKENS, VISION_PATH, apply_host_tier, check_lowering, config_with_vision, guides,
+    kv_ready, lowering, open_towers, ready_ranks, repack_target, user_rules, wants_paged,
+    warm_spec_cap,
 };
 use super::intake::Feed;
 pub(in crate::task) use super::tune::retune_step;
@@ -34,6 +35,7 @@ super::serve_entry!("generate" given ["--draft"] {
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
         VISION_PATH,
+        VISION_MAX_TOKENS,
     ],
     open,
 });

@@ -46,6 +46,13 @@ const GLM53_VISION: Glm53VisionSpec = Glm53VisionSpec {
     sidecars: &GLM53_VISION_SIDECARS,
 };
 
+/// GLM-5.4 (`glm_loop`): GLM-5.3 tower without row break or SwiGLU clamp.
+const GLM54_VISION: Glm53VisionSpec = Glm53VisionSpec {
+    out_hidden: GLM53_HIDDEN,
+    expect_row_break: false,
+    sidecars: &["dense/exlr8-extra-vision.safetensors"],
+};
+
 /// Whether `json` reads as a DeepSeek-style or GLM-loop config.
 fn probe(json: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
@@ -82,12 +89,7 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built, Box<dyn Error + Send + Sync>> {
 fn part(_: &Arch, cut: &Cut) -> Result<Part, Box<dyn Error + Send + Sync>> {
     let [seqs, context] = cut.sized(256);
     let mut cfg = config(cut.json, seqs, context)?;
-    if cfg.looped.is_none()
-        && cfg.stack.hidden == GLM53_HIDDEN
-        && vision_offer(&cut.dir, cut.overrides)?.is_some()
-    {
-        cfg.multimodal = true;
-    }
+    cfg.multimodal = vision_spec(&cfg, &cut.dir, None, cut.overrides)?.is_some();
     let layers = cfg.stack.layers;
     let tables = cfg.clone();
     let open = move |dir: &Path, manifest: Option<&str>| {
@@ -243,6 +245,20 @@ impl Hf {
         self.rope_theta.or(nested)
     }
 
+    /// M-RoPE sections. Their sum is the number of rotary pairs.
+    fn mrope(&self) -> Result<Option<[u32; 3]>, serde_json::Error> {
+        let Some(sections) = self.rope_parameters.as_ref().and_then(|r| r.mrope_section) else {
+            return Ok(None);
+        };
+        if sections.into_iter().map(u64::from).sum::<u64>() * 2 != self.qk_rope_head_dim {
+            return Err(serde::de::Error::custom(format_args!(
+                "config.json: mrope_section {sections:?} does not cover qk_rope_head_dim {}",
+                self.qk_rope_head_dim
+            )));
+        }
+        Ok(Some(sections))
+    }
+
     /// The scaled rotation, if any. Unknown kinds fail.
     fn rope_scale(&self, theta: f32) -> Result<Option<RopeScale>, serde_json::Error> {
         let err = |e: String| serde::de::Error::custom(format_args!("config.json: {e}"));
@@ -332,13 +348,19 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
             ));
         }
     };
+    let (rope_scale, mrope) = (h.rope_scale(theta)?, h.mrope()?);
+    if rope_scale.is_some() && mrope.is_some() {
+        return Err(serde::de::Error::custom(
+            "config.json: mrope_section with rope scaling",
+        ));
+    }
     Ok(Config {
         stack: Stack::sized(sizes, seqs, context),
         dense_layers: h.first_k_dense_replace,
         nope: h.qk_nope_head_dim,
         rope: h.qk_rope_head_dim,
         rope_theta: theta,
-        rope_scale: h.rope_scale(theta)?,
+        rope_scale,
         q_latent: h.q_lora_rank,
         latent: h.kv_lora_rank,
         dense_ffn: h.intermediate_size,
@@ -350,6 +372,7 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         index,
         eps: h.rms_norm_eps,
         multimodal: false,
+        mrope,
         tree_verify: false,
         looped,
     })
@@ -533,7 +556,7 @@ pub(crate) fn validate_vision_slices_for(
             .into());
         }
     } else if rb.is_some() {
-        return Err("unexpected model.visual.row_break_embed for GLM-5.3-Flash vision".into());
+        return Err("unexpected model.visual.row_break_embed".into());
     }
     let down = slices
         .iter()
@@ -586,13 +609,6 @@ pub(super) fn glm53_vision_offer(
         return Ok(Some((None, offer)));
     }
     Ok(None)
-}
-
-pub(crate) fn vision_offer(
-    dir: &Path,
-    overrides: &Overrides,
-) -> Result<Option<VisionOffer>, Box<dyn Error + Send + Sync>> {
-    glm53_vision_offer(dir, None, overrides, GLM53_VISION)
 }
 
 /// Maps traced GLM-5.3 vision weights to `model.visual.*` tensors.
@@ -654,6 +670,15 @@ pub(super) fn vision_image_token(json: &str) -> Result<u32, Box<dyn Error + Send
     })
 }
 
+/// Merged tokens per image, from `--vision-max-tokens` or the default.
+pub(super) fn glm53_max_merged(o: &Overrides) -> Result<usize, Box<dyn Error + Send + Sync>> {
+    let cap = o.vision_max_tokens().unwrap_or(GLM53_MAX_MERGED as usize);
+    if !(16..=GLM53_MAX_MERGED as usize).contains(&cap) {
+        return Err(format!("--vision-max-tokens {cap} outside 16..={GLM53_MAX_MERGED}").into());
+    }
+    Ok(cap)
+}
+
 /// Describes a GLM-5.3 vision tower when present.
 pub(super) fn glm53_vision_desc(
     ask: &Ask,
@@ -664,6 +689,7 @@ pub(super) fn glm53_vision_desc(
         return Ok(None);
     };
     let image_token = vision_image_token(ask.json)?;
+    let max_merged = glm53_max_merged(ask.overrides)?;
     Ok(Some(DecoderVision {
         kind: "glm53",
         dir: ask.dir.to_path_buf(),
@@ -672,25 +698,54 @@ pub(super) fn glm53_vision_desc(
         json: ask.json.to_string(),
         pos_grid: 0,
         min_pixels: 16 * 2 * 28 * 28,
-        max_pixels: (GLM53_MAX_MERGED as usize) * 2 * 28 * 28,
+        max_pixels: max_merged * 2 * 28 * 28,
         image_token,
-        max_merged: GLM53_MAX_MERGED as usize,
+        max_merged,
         max_hw: None,
     }))
 }
 
-/// Describes the GLM-5.3 vision sidecar when present for `ask`.
-pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error + Send + Sync>> {
-    let cfg = config(ask.json, 1, 1)?;
-    if cfg.looped.is_some() || cfg.stack.hidden != GLM53_HIDDEN {
+/// The vision tower of `cfg`. GLM-5.4 needs `--vision-path`.
+pub(super) fn vision_spec(
+    cfg: &Config,
+    dir: &Path,
+    manifest: Option<&str>,
+    overrides: &Overrides,
+) -> Result<Option<Glm53VisionSpec>, Box<dyn Error + Send + Sync>> {
+    if cfg.stack.hidden != GLM53_HIDDEN {
         return Ok(None);
     }
-    glm53_vision_desc(ask, GLM53_VISION)
+    if cfg.looped.is_none() {
+        let found = glm53_vision_offer(dir, manifest, overrides, GLM53_VISION)?;
+        return Ok(found.map(|_| GLM53_VISION));
+    }
+    let Some(path) = overrides.vision_path() else {
+        return Ok(None);
+    };
+    if path == Path::new("off") || path == Path::new("none") {
+        return Ok(None);
+    }
+    if cfg.mrope.is_none() {
+        return Err("GLM-5.4 vision needs mrope_section in config.json".into());
+    }
+    match glm53_vision_offer(dir, manifest, overrides, GLM54_VISION)? {
+        Some(_) => Ok(Some(GLM54_VISION)),
+        None => Err(format!("no GLM-5.4 vision tower in {}", dir.display()).into()),
+    }
+}
+
+/// Describes the GLM vision tower of `ask`, if any.
+pub(crate) fn vision(ask: &Ask) -> Result<Option<DecoderVision>, Box<dyn Error + Send + Sync>> {
+    let cfg = config(ask.json, 1, 1)?;
+    match vision_spec(&cfg, ask.dir, ask.manifest, ask.overrides)? {
+        Some(spec) => glm53_vision_desc(ask, spec),
+        None => Ok(None),
+    }
 }
 
 tessera_bundle_core::vision!("glm53", load_vision);
 
-/// Loads GLM-5.3 (6144-dim + row break) or GLM-5.3-Flash (4096-dim) vision weights.
+/// Loads GLM-5.3, GLM-5.4 or GLM-5.3-Flash vision weights.
 pub(crate) fn load_vision(
     vis: &DecoderVision,
 ) -> Result<LoadedVision, Box<dyn Error + Send + Sync>> {
@@ -704,10 +759,15 @@ pub(crate) fn load_vision(
         .find(|s| s.name == "model.visual.merger.down_proj.weight")
         .and_then(|s| s.shape.first().copied())
         .ok_or("missing model.visual.merger.down_proj.weight")? as u64;
-    let (vcfg, expect_row_break) = match out_hidden {
-        GLM53_HIDDEN => (VisionConfig::glm53(vis.max_merged as u64), true),
-        GLM53F_HIDDEN => (VisionConfig::glm53f(vis.max_merged as u64), false),
-        other => return Err(format!("unsupported GLM-5.3 vision out_hidden {other}").into()),
+    let row_break = slices
+        .iter()
+        .any(|s| s.name == "model.visual.row_break_embed");
+    let max_merged = vis.max_merged as u64;
+    let (vcfg, expect_row_break) = match (out_hidden, row_break) {
+        (GLM53_HIDDEN, true) => (VisionConfig::glm53(max_merged), true),
+        (GLM53_HIDDEN, false) => (VisionConfig::glm54(max_merged), false),
+        (GLM53F_HIDDEN, _) => (VisionConfig::glm53f(max_merged), false),
+        (other, _) => return Err(format!("unsupported GLM vision out_hidden {other}").into()),
     };
     validate_vision_slices_for(&slices, out_hidden, expect_row_break)?;
     let graph = vision_program::<Linear>(&vcfg);
@@ -762,12 +822,9 @@ fn open(
     };
     let mut config = config(json, seqs, context)?;
     if step.is_some()
-        && config.looped.is_none()
-        && config.stack.hidden == GLM53_HIDDEN
         && let Some(ov) = overrides
-        && vision_offer(dir, ov)?.is_some()
     {
-        config.multimodal = true;
+        config.multimodal = vision_spec(&config, dir, None, ov)?.is_some();
     }
     if step.is_some() && overrides.is_some_and(Overrides::uses_tree_verify) {
         config.tree_verify = true;

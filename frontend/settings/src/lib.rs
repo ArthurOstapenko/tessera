@@ -126,6 +126,8 @@ struct Env {
     attic_key_file: Option<PathBuf>,
     /// Sidecar vision checkpoint path override.
     vision_path: Option<PathBuf>,
+    /// Cap on merged tokens per image for vision towers.
+    vision_max_tokens: Option<usize>,
     /// Model or recipe for the default prompt router.
     router_model: Option<String>,
     /// DS4.1-1214 non-BOS router guard: `auto`, `1`/`on`, or `0`/`off`.
@@ -498,6 +500,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
             .and_then(|v| parse_attic(v, env.attic_key_file, &var, kindling_host())),
         legacy_knobs,
         vision_path: env.vision_path,
+        vision_max_tokens: env.vision_max_tokens,
         model_loader: model_loader(&var),
         p2p: !CLI_NO_P2P.load(Ordering::Acquire)
             && parse_p2p(env.p2p.as_deref(), env.no_p2p.as_deref()),

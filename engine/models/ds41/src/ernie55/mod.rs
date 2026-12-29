@@ -5,7 +5,9 @@ pub use moe::{FfnBlock, Moe, RotatedMoe, Routed};
 
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::rope_scale::{Base, Params, Scaled, scale};
-use tessera_models_core::shared::{HyperWeights, ROPE, Stack, Steps, cat, hc_post, part, rows};
+use tessera_models_core::shared::{
+    HyperWeights, ROPE, Stack, Steps, Turn, cat, hc_post, part, rows,
+};
 use tessera_models_moe::kimi_k31::{Index, pick_index_keys_tree};
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -469,7 +471,7 @@ fn pick_index_keys(
 ) -> Tensor {
     pick_index_keys_tree(
         w,
-        [qr, h, positions, positions],
+        (qr, h, positions, Turn::Rope(positions)),
         k_proj,
         lead,
         step,

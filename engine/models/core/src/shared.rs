@@ -261,14 +261,6 @@ impl<'a, D: Dense> Attend<'a, D> {
         self.finish_side(w.apply(h), side, turn)
     }
 
-    /// Shared key/value projection split into rotated keys and values.
-    pub fn tied_kv(&self, k: &D, h: &Tensor, turn: impl Fn(Tensor, Side) -> Tensor) -> [Tensor; 2] {
-        let raw = self.split(k.apply(h), self.kv_heads.clone(), self.head_dim.clone());
-        let key = self.rotate(turn(raw.clone(), Side::Key));
-        let val = turn(raw, Side::Value);
-        [key, val]
-    }
-
     /// Pre-projected `[pq, pk, pv]`, each side `turn`ed, then rotated.
     pub fn heads_from(
         &self,
@@ -878,10 +870,28 @@ macro_rules! pass {
     };
 }
 
+/// Rotary positions: one per row, or `[.., 3]` M-RoPE coordinates.
+#[derive(Clone, Copy)]
+pub enum Turn<'a> {
+    Rope(&'a Tensor),
+    /// Coordinates and interleaved sections.
+    Mrope(&'a Tensor, [u32; 3]),
+}
+
+impl Turn<'_> {
+    /// Rotates `t` at these positions.
+    pub fn apply(self, t: &Tensor, theta: f32, pairs: Pairs) -> Tensor {
+        match self {
+            Turn::Rope(p) => t.rope(p, theta, pairs),
+            Turn::Mrope(coords, sections) => t.mrope_pairs(coords, theta, sections, true, pairs),
+        }
+    }
+}
+
 /// Rotates the leading `rope` channels of an indexer tensor.
 pub fn turn_index(
     t: Tensor,
-    positions: &Tensor,
+    at: Turn,
     rope: u64,
     dim: u64,
     theta: f32,
@@ -892,10 +902,10 @@ pub fn turn_index(
         return t;
     }
     if rope == dim {
-        return t.rope(positions, theta, pairs);
+        return at.apply(&t, theta, pairs);
     }
     let last = t.ty().rank() as u32 - 1;
-    let front = t.slice(last, 0u64, ROPE).rope(positions, theta, pairs);
+    let front = at.apply(&t.slice(last, 0u64, ROPE), theta, pairs);
     front.concat(&t.slice(last, ROPE, nope))
 }
 

@@ -6,8 +6,8 @@ use super::draft::{
     open_engine, open_target, own_rows, serve, serve_tuned, serving, spec_len, split_links,
 };
 use super::generate::{
-    VISION_PATH, agree_verdict, check_lowering, config_with_vision, kv_ready_with, ready_ranks,
-    resolve_kv, warm_spec_cap,
+    VISION_MAX_TOKENS, VISION_PATH, agree_verdict, check_lowering, config_with_vision,
+    kv_ready_with, ready_ranks, resolve_kv, warm_spec_cap,
 };
 use super::tune::{ReloadMode, Served, Tuner};
 use super::{DraftSwap, Flag, Load, phase, rebudget_pair, try_draft_swap};
@@ -52,6 +52,7 @@ super::serve_entry!("generate" given ["--mtp"] {
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
         VISION_PATH,
+        VISION_MAX_TOKENS,
     ],
     open,
 });

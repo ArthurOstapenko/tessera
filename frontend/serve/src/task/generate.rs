@@ -24,6 +24,7 @@ use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
 pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
+pub(super) const VISION_MAX_TOKENS: Flag = Flag::count("--vision-max-tokens", "<tokens>");
 
 super::serve_entry!("generate" {
     flags: &[
@@ -40,6 +41,7 @@ super::serve_entry!("generate" {
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
         VISION_PATH,
+        VISION_MAX_TOKENS,
         Flag::text("--recall-store", "<dir|memory>"),
         crate::recall::TIER,
         Flag::count("--recall-lru-mb", "<MiB>"),
@@ -728,6 +730,9 @@ pub(crate) fn config_with_vision(o: &Options, s: &Settings) -> tessera_bundle::O
     let v = o.given.get("--vision-path").and_then(|v| v.last());
     let p = v.map(Into::into).or_else(|| s.vision_path.clone());
     p.into_iter().for_each(|p| cfg.set_vision_path(p));
+    let n = o.given.get("--vision-max-tokens").and_then(|v| v.last());
+    let n = n.and_then(|n| n.parse().ok()).or(s.vision_max_tokens);
+    n.into_iter().for_each(|n| cfg.set_vision_max_tokens(n));
     let hit = |c: tessera_bundle::OverlayConfig| tessera_bundle::overlays_touch_embed(&c.overlays);
     if o.overlay_config().is_ok_and(hit) {
         cfg.device_embed();

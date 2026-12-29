@@ -50,6 +50,7 @@ impl Config {
                 coda: 24,
                 swa_window: 128,
             }),
+            mrope: Some([8, 12, 12]),
             ..Self::glm53(max_seqs, max_context)
         }
     }
@@ -73,6 +74,7 @@ impl Config {
                 coda: 1,
                 swa_window: 4,
             }),
+            mrope: Some([2, 3, 3]),
             ..Self::deepseek_small()
         }
     }

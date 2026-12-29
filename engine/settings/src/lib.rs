@@ -207,6 +207,8 @@ pub struct Settings {
     pub legacy_knobs: Vec<(String, u64)>,
     /// Optional sidecar vision checkpoint path override.
     pub vision_path: Option<PathBuf>,
+    /// Optional cap on merged tokens per image.
+    pub vision_max_tokens: Option<usize>,
     /// The local model-loader that fetches hub weights, if any.
     pub model_loader: Option<ModelLoader>,
     /// Whether peer-to-peer weight downloads are enabled.
@@ -267,6 +269,7 @@ impl Default for Settings {
             attic: None,
             legacy_knobs: Vec::new(),
             vision_path: None,
+            vision_max_tokens: None,
             model_loader: None,
             p2p: true,
             p2p_seed: false,

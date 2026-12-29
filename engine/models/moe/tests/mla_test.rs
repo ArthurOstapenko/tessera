@@ -31,6 +31,7 @@ fn indexer_rotates_prefix() {
         }),
         eps: 1e-5,
         multimodal: false,
+        mrope: None,
         tree_verify: false,
         looped: None,
     };
@@ -349,27 +350,10 @@ fn glm53_tp3_ragged() {
     use tessera_graph::{Parts, PathSeg, Placement, verify};
     use tessera_graph_passes::{MoeShard, shard_mode};
     use tessera_models_moe::mla::RotatedMoe;
-    let cfg = Config {
-        stack: Stack::sized([154_880, 6_144, 2, 64, 256, 2_048], 1, 64),
-        dense_layers: 1,
-        nope: 192,
-        rope: 64,
-        rope_theta: 1_000_000.0,
-        rope_scale: None,
-        q_latent: 2_048,
-        latent: 512,
-        dense_ffn: 12_288,
-        experts: 256,
-        top_k: 8,
-        groups: 1,
-        keep_groups: 1,
-        route_scale: 2.5,
-        index: None,
-        eps: 1e-5,
-        multimodal: false,
-        tree_verify: false,
-        looped: None,
-    };
+    let mut cfg = Config::glm53(1, 64);
+    cfg.stack.layers = 2;
+    cfg.dense_layers = 1;
+    cfg.index = None;
     let g = stepper::<RotatedMoe>(&cfg);
     let parts = Parts::even(3);
     let trellis = |_: u32, shape: &[usize], axis: usize, count: usize| {
@@ -513,33 +497,13 @@ fn glm54_loop_parity() {
     )
     .unwrap();
     let mut store = Store::default();
-    let pf = run_kept(
-        &step,
-        &ws,
-        &mut store,
-        0,
-        &[
-            Tensor::u32(vec![6], toks[..6].to_vec()),
-            Tensor::u32(vec![6], pos[..6].to_vec()),
-            Tensor::u32(vec![6], vec![0; 6]),
-        ],
-    )
-    .unwrap();
-    let dec = run_kept(
-        &step,
-        &ws,
-        &mut store,
-        0,
-        &[
-            Tensor::u32(vec![2], toks[6..].to_vec()),
-            Tensor::u32(vec![2], pos[6..].to_vec()),
-            Tensor::u32(vec![2], vec![0; 2]),
-        ],
-    )
-    .unwrap();
+    let mut sl = Vec::new();
+    for (lo, hi) in [(0, 6), (6, ctx)] {
+        let inputs = loop_inputs(&toks[lo..hi], &pos[lo..hi]);
+        let out = run_kept(&step, &ws, &mut store, 0, &inputs).unwrap();
+        sl.extend_from_slice(out[1].floats().unwrap());
+    }
     let fl = f[0].floats().unwrap();
-    let mut sl = pf[1].floats().unwrap().to_vec();
-    sl.extend_from_slice(dec[1].floats().unwrap());
     assert_eq!(fl.len(), sl.len());
     for (i, (&a, &b)) in fl.iter().zip(&sl).enumerate() {
         assert!((a - b).abs() < 1e-4, "idx {i}: fwd {a} != step {b}");
@@ -556,4 +520,71 @@ fn glm54_loop_parity() {
         let sharded = shard_mode(&g, &parts, &|_, _, _, _| true, mode).expect("glm54 shards tp=4");
         verify(&sharded.graph).expect("sharded glm54 verifies");
     }
+}
+
+fn loop_inputs(tokens: &[u32], pos: &[u32]) -> Vec<Tensor> {
+    let n = tokens.len();
+    vec![
+        Tensor::u32(vec![n], tokens.to_vec()),
+        Tensor::u32(vec![n], pos.to_vec()),
+        Tensor::u32(vec![n], vec![0; n]),
+    ]
+}
+
+/// Equal M-RoPE axes give 1D rope.
+#[test]
+fn glm54_mrope_parity() {
+    let text = Config::glm54_small();
+    let mut cfg = text.clone();
+    cfg.multimodal = true;
+    cfg.tree_verify = true;
+    let (fwd, step) = (program::<Moe>(&cfg), stepper::<Moe>(&cfg));
+    tessera_graph::verify(&step).expect("multimodal glm54_small stepper verifies");
+    let ws = weights(&fwd, &mut Noise(23));
+    let (ctx, hidden) = (8usize, cfg.stack.hidden as usize);
+    let toks: Vec<u32> = (0..ctx as u32).map(|i| (i * 5 + 1) % 64).collect();
+    let pos: Vec<u32> = (0..ctx as u32).collect();
+    let flat: Vec<u32> = pos.iter().flat_map(|&p| [p, p, p]).collect();
+    // Text, a 2x2 image, then text after the delta.
+    let image: Vec<u32> = vec![
+        0, 0, 0, 1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5,
+    ];
+    let tp = [
+        Tensor::u32(vec![1, ctx], toks.clone()),
+        Tensor::u32(vec![1, ctx], pos.clone()),
+    ];
+    let forward = |coords: &[u32]| {
+        let ins = [
+            tp[0].clone(),
+            tp[1].clone(),
+            Tensor::u32(vec![1, ctx, 3], coords.to_vec()),
+            Tensor::f32(vec![1, ctx, hidden], vec![0.0; ctx * hidden]),
+            Tensor::f32(vec![1, ctx, 1], vec![1.0; ctx]),
+        ];
+        run(&fwd, &ws, 0, &ins).unwrap()[0]
+            .floats()
+            .unwrap()
+            .to_vec()
+    };
+    let base = run(&program::<Moe>(&text), &ws, 0, &tp).unwrap();
+    let close = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    };
+    assert!(close(&forward(&flat), base[0].floats().unwrap()));
+    let f = forward(&image);
+    assert!(!close(&f, base[0].floats().unwrap()));
+    let mut store = Store::default();
+    let mut s = Vec::new();
+    for (lo, hi) in [(0, 6), (6, ctx)] {
+        let n = hi - lo;
+        let mut inputs = loop_inputs(&toks[lo..hi], &pos[lo..hi]);
+        inputs.extend([
+            Tensor::u32(vec![n, 3], image[lo * 3..hi * 3].to_vec()),
+            Tensor::f32(vec![n, hidden], vec![0.0; n * hidden]),
+            Tensor::f32(vec![n, 1], vec![1.0; n]),
+        ]);
+        let out = run_kept(&step, &ws, &mut store, 0, &inputs).unwrap();
+        s.extend_from_slice(out[1].floats().unwrap());
+    }
+    assert!(close(&f, &s), "forward and stepper disagree under M-RoPE");
 }

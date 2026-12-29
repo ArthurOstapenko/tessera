@@ -121,6 +121,7 @@ impl Config {
             index: None,
             eps: k.read(&at, EPS),
             multimodal: false,
+            mrope: None,
             tree_verify: false,
             looped: None,
         };
@@ -199,6 +200,7 @@ impl Config {
                 index: None,
                 eps: 1e-6,
                 multimodal: false,
+                mrope: None,
                 tree_verify: false,
                 looped: None,
             },

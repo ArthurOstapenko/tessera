@@ -1,27 +1,28 @@
 use super::mla::{
-    config, host_embed, rules, validate_vision_slices_for, vision_image_token, vision_rules,
+    config, glm53_max_merged, host_embed, rules, validate_vision_slices_for, vision_image_token,
+    vision_rules, vision_spec,
 };
 use tessera_bundle_core::arch::spot;
 use tessera_bundle_core::names::resolve;
 use tessera_bundle_core::testing::{St, shape_of, slice};
 use tessera_checkpoint::{Slice, Stored};
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
-use tessera_engine::mla::{Config as MlaConfig, Moe, RotatedMoe, program};
-use tessera_engine::{Linear, PathSeg, PleStore};
+use tessera_engine::mla::{Config as MlaConfig, Moe, RotatedMoe, program, stepper};
+use tessera_engine::{Linear, PathSeg, PleStore, Role};
 
-fn released_slices(out_hidden: usize) -> Vec<Slice> {
+fn released_slices(out_hidden: usize, merger: usize) -> Vec<Slice> {
     let s = |name: String, shape: Vec<usize>| slice(name, shape, Stored::F32);
     let top: [(&str, Vec<usize>); 12] = [
         ("patch_embed.proj.weight", vec![1024, 3, 2, 14, 14]),
         ("patch_embed.proj.bias", vec![1024]),
         ("post_layernorm.weight", vec![1024]),
-        ("downsample.weight", vec![4096, 1024, 2, 2]),
-        ("downsample.bias", vec![4096]),
-        ("merger.proj.weight", vec![4096, 4096]),
-        ("merger.post_projection_norm.weight", vec![4096]),
-        ("merger.post_projection_norm.bias", vec![4096]),
-        ("merger.gate_proj.weight", vec![10_240, 4096]),
-        ("merger.up_proj.weight", vec![10_240, 4096]),
+        ("downsample.weight", vec![merger, 1024, 2, 2]),
+        ("downsample.bias", vec![merger]),
+        ("merger.proj.weight", vec![merger, merger]),
+        ("merger.post_projection_norm.weight", vec![merger]),
+        ("merger.post_projection_norm.bias", vec![merger]),
+        ("merger.gate_proj.weight", vec![10_240, merger]),
+        ("merger.up_proj.weight", vec![10_240, merger]),
         ("merger.down_proj.weight", vec![out_hidden, 10_240]),
         ("row_break_embed", vec![1, out_hidden]),
     ];
@@ -53,47 +54,33 @@ fn released_slices(out_hidden: usize) -> Vec<Slice> {
 }
 
 #[test]
-fn glm53_vision_rules_resolve() {
-    let slices = released_slices(6144);
+fn glm_vision_rules_resolve() {
+    let slices = released_slices(6144, 4096);
+    let mut flash = released_slices(4096, 4096);
     assert_eq!(slices.len(), 348);
-    validate_vision_slices_for(&slices, 6144, true).unwrap();
-    assert!(validate_vision_slices_for(&released_slices(4096), 6144, true).is_err());
+    assert!(validate_vision_slices_for(&flash, 6144, true).is_err());
     assert!(validate_vision_slices_for(&slices[..347], 6144, true).is_err());
-
-    let cfg = VisionConfig::glm53(64);
-    let claims = resolve(
-        &vision_program::<Linear>(&cfg),
-        &slices,
-        &[&vision_rules(cfg.depth)],
-    )
-    .unwrap();
-    assert_eq!(claims.len(), 347);
-    assert!(
-        !claims
-            .iter()
-            .any(|c| c.name == "model.visual.row_break_embed")
-    );
+    assert!(validate_vision_slices_for(&flash, 4096, false).is_err());
+    let row = "model.visual.row_break_embed";
+    flash.retain(|s| s.name != row);
+    assert!(validate_vision_slices_for(&flash, 6144, false).is_err());
+    let mut looped = released_slices(6144, 6144);
+    looped.retain(|s| s.name != row);
+    for (cfg, side, has_row) in [
+        (VisionConfig::glm53(64), slices, true),
+        (VisionConfig::glm53f(64), flash, false),
+        (VisionConfig::glm54(64), looped, false),
+    ] {
+        validate_vision_slices_for(&side, cfg.out_hidden, has_row).unwrap();
+        let g = vision_program::<Linear>(&cfg);
+        let claims = resolve(&g, &side, &[&vision_rules(cfg.depth)]).unwrap();
+        assert_eq!(claims.len(), 347);
+        assert!(claims.iter().all(|c| c.name != row));
+    }
     assert_eq!(vision_image_token(CONFIG).unwrap(), 154_854);
-    assert_eq!(
-        vision_image_token(r#"{"image_token_id": 154855}"#).unwrap(),
-        154_855
-    );
+    let custom = r#"{"image_token_id": 154855}"#;
+    assert_eq!(vision_image_token(custom).unwrap(), 154_855);
     assert!(vision_image_token(r#"{"image_token_id": "bad"}"#).is_err());
-
-    let mut flash_slices = released_slices(4096);
-    flash_slices.retain(|s| s.name != "model.visual.row_break_embed");
-    assert_eq!(flash_slices.len(), 347);
-    validate_vision_slices_for(&flash_slices, 4096, false).unwrap();
-    assert!(validate_vision_slices_for(&released_slices(4096), 4096, false).is_err());
-    assert!(validate_vision_slices_for(&flash_slices, 6144, false).is_err());
-    let fcfg = VisionConfig::glm53f(64);
-    let fclaims = resolve(
-        &vision_program::<Linear>(&fcfg),
-        &flash_slices,
-        &[&vision_rules(fcfg.depth)],
-    )
-    .unwrap();
-    assert_eq!(fclaims.len(), 347);
 }
 
 #[test]
@@ -249,24 +236,27 @@ fn glm53f_multimodal_inputs() {
     assert_eq!(p.entries[0].inputs.len(), 4);
 }
 
-#[test]
-fn glm_loop_rules() {
-    let json = r#"{
-      "model_type": "glm_loop",
-      "text_config": {
-        "vocab_size": 64, "hidden_size": 128, "num_hidden_layers": 4,
+/// A small `glm_loop` config. `rope` extends `rope_parameters`.
+fn loop_json(hidden: u64, rope: &str) -> String {
+    format!(
+        r#"{{"model_type": "glm_loop", "text_config": {{
+        "vocab_size": 64, "hidden_size": {hidden}, "num_hidden_layers": 4,
         "num_attention_heads": 2, "q_lora_rank": 32, "kv_lora_rank": 32,
         "qk_nope_head_dim": 16, "qk_rope_head_dim": 16, "v_head_dim": 32,
         "intermediate_size": 128, "moe_intermediate_size": 128,
         "n_routed_experts": 2, "num_experts_per_tok": 2, "first_k_dense_replace": 1,
-        "routed_scaling_factor": 2.5, "rope_parameters": {"rope_theta": 8000000},
+        "routed_scaling_factor": 2.5, "rope_parameters": {{"rope_theta": 8000000{rope}}},
         "rms_norm_eps": 1e-5, "index_n_heads": 2, "index_head_dim": 32,
         "index_topk": 4, "indexer_rope_interleave": true,
         "indexer_types": ["full", "shared", "full", "shared"],
         "loop_prelude_layers": 1, "loop_layers": 2, "loop_cycles": 2,
-        "loop_coda_layers": 1, "loop_swa_window": 4
-      }
-    }"#;
+        "loop_coda_layers": 1, "loop_swa_window": 4}}}}"#
+    )
+}
+
+#[test]
+fn glm_loop_rules() {
+    let json = &loop_json(128, "");
     assert_eq!(spot(json).unwrap().name, "mla");
     let c = config(json, 1, 16).unwrap();
     let lp = c.looped.expect("loop config");
@@ -298,17 +288,44 @@ fn glm_loop_rules() {
     }
     let claims = resolve(&g, &slices, &[&rs]).unwrap();
     assert_eq!(claims.len(), g.weights.len());
-    assert!(
-        slices
-            .iter()
-            .any(|s| s.name == "loop_region_gate_1_0.weight")
-    );
-    assert!(slices.iter().any(|s| s.name == "loop_region_gate_1_1.bias"));
-    assert!(
-        slices
-            .iter()
-            .any(|s| s.name == "model.language_model.embed_tokens.weight")
-    );
+    for key in [
+        "loop_region_gate_1_0.weight",
+        "loop_region_gate_1_1.bias",
+        "model.language_model.embed_tokens.weight",
+    ] {
+        assert!(slices.iter().any(|s| s.name == key), "{key}");
+    }
+}
+
+/// GLM-5.4 reads M-RoPE sections. Images need `--vision-path`.
+#[test]
+fn glm54_vision() {
+    let json = |sections: &str| loop_json(6144, &format!(r#", "mrope_section": {sections}"#));
+    assert!(config(&json("[2, 3, 4]"), 1, 16).is_err());
+    let mut c = config(&json("[2, 3, 3]"), 1, 16).unwrap();
+    assert_eq!(c.mrope, Some([2, 3, 3]));
+    let root = tessera_testkit::Scratch::new("glm54-vis");
+    let mut ov = tessera_bundle_core::Overrides::default();
+    assert!(vision_spec(&c, &root, None, &ov).unwrap().is_none());
+    ov.set_vision_path("off".into());
+    assert!(vision_spec(&c, &root, None, &ov).unwrap().is_none());
+    ov.set_vision_path("auto".into());
+    assert!(vision_spec(&c, &root, None, &ov).is_err());
+    assert_eq!(glm53_max_merged(&ov).unwrap(), 8_000);
+    for (n, ok) in [(4_000, true), (15, false), (8_001, false)] {
+        ov.set_vision_max_tokens(n);
+        assert_eq!(glm53_max_merged(&ov).ok(), ok.then_some(n));
+    }
+    let graphs = |c: &MlaConfig| [stepper::<Moe>(c), program::<Moe>(c)];
+    let roles = |g: &tessera_engine::Graph| -> Vec<Role> {
+        g.entries[0].inputs.iter().map(|p| p.role).collect()
+    };
+    let text = graphs(&c);
+    c.multimodal = true;
+    let vis = graphs(&c);
+    assert!(text.iter().all(|g| !roles(g).contains(&Role::Mrope)));
+    assert_eq!(roles(&vis[0]).len(), roles(&text[0]).len() + 3);
+    assert_eq!(roles(&vis[1])[2], Role::Mrope);
 }
 
 /// `n_group` and `topk_group` reach the router. Bad pairs fail.

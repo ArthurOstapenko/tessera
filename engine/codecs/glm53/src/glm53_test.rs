@@ -1,4 +1,4 @@
-use super::{PATCH, PATCH_DIM, pack_batch, plan, prepare_rgb, span_of};
+use super::{MAX_TOKENS, PATCH, PATCH_DIM, pack_batch, plan, prepare_rgb, span_of};
 use tessera_codec::synthetic_rgb;
 
 #[test]
@@ -20,15 +20,17 @@ fn span_geometry_checks() {
 #[test]
 fn plan_and_pack_parity() {
     // Small images below 16 tokens scale to multiples of 28.
-    let small = plan(50, 50).unwrap();
+    let small = plan(50, 50, MAX_TOKENS).unwrap();
     assert_eq!((small.target_h, small.target_w), (112, 112));
     assert_eq!((small.content_h, small.content_w), (112, 112));
     // Above 16-token floor: never upscales, zero-pads right/bottom.
-    let rect = plan(150, 120).unwrap();
+    let rect = plan(150, 120, MAX_TOKENS).unwrap();
     assert_eq!((rect.target_w, rect.target_h), (168, 140));
     assert_eq!((rect.content_w, rect.content_h), (150, 120));
+    // A 2000-token cap downscales 4K instead of rejecting it.
+    assert_eq!(plan(3840, 2160, 2000).unwrap().target_w, 1652);
     let im = synthetic_rgb(150, 120, 3);
-    let prep = prepare_rgb(&im.pixels, im.width, im.height).unwrap();
+    let prep = prepare_rgb(&im.pixels, im.width, im.height, MAX_TOKENS).unwrap();
     assert_eq!((prep.vit_h, prep.vit_w), (10, 12));
     // Right and bottom pad border must be black (0u8).
     let last_px = ((140 - 1) * 168 + (168 - 1)) * 3;
@@ -63,7 +65,7 @@ fn plan_and_pack_parity() {
 
 #[test]
 fn pack_parallel_parity() {
-    let p = prepare_rgb(&synthetic_rgb(476, 364, 5).pixels, 476, 364).unwrap();
+    let p = prepare_rgb(&synthetic_rgb(476, 364, 5).pixels, 476, 364, MAX_TOKENS).unwrap();
     let mut s = vec![0.0; 884 * PATCH_DIM];
     super::patchify_range(&p.rgb, &mut s, &super::clip_lut(), p.vit_w / 2, 0);
     assert_eq!(pack_batch(&[p]).patches, s);

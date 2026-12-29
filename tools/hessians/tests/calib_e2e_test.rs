@@ -15,8 +15,6 @@ fn toy_mla() -> mla::Config {
         dense_layers: 1,
         nope: 4,
         rope: 4,
-        rope_theta: 1e4,
-        rope_scale: None,
         q_latent: 8,
         latent: 8,
         dense_ffn: 16,
@@ -25,11 +23,7 @@ fn toy_mla() -> mla::Config {
         groups: 1,
         keep_groups: 1,
         route_scale: 2.5,
-        index: None,
-        eps: 1e-6,
-        multimodal: false,
-        tree_verify: false,
-        looped: None,
+        ..mla::Config::deepseek_small()
     }
 }
 

@@ -307,6 +307,10 @@
           "takes": true
         },
         {
+          "flag": "--vision-max-tokens",
+          "takes": true
+        },
+        {
           "flag": "--recall-store",
           "takes": true
         },
@@ -778,6 +782,10 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--vision-max-tokens",
           "takes": true
         },
         {
@@ -1338,6 +1346,10 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--vision-max-tokens",
           "takes": true
         },
         {
@@ -1911,6 +1923,10 @@
           "takes": true
         },
         {
+          "flag": "--vision-max-tokens",
+          "takes": true
+        },
+        {
           "flag": "--recall-store",
           "takes": true
         },
@@ -2162,6 +2178,10 @@
               "takes": true
             },
             {
+              "flag": "--vision-max-tokens",
+              "takes": true
+            },
+            {
               "flag": "--recall-store",
               "takes": true
             },
@@ -2265,6 +2285,10 @@
             },
             {
               "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--vision-max-tokens",
               "takes": true
             },
             {
@@ -2663,6 +2687,10 @@
               "takes": true
             },
             {
+              "flag": "--vision-max-tokens",
+              "takes": true
+            },
+            {
               "flag": "--recall-store",
               "takes": true
             },
@@ -2903,6 +2931,7 @@
     "TESSERA_ROUTER_MODEL",
     "TESSERA_STAGE_WEIGHTS",
     "TESSERA_VERBS",
+    "TESSERA_VISION_MAX_TOKENS",
     "TESSERA_VISION_PATH"
   ],
   "routes": [
@@ -3113,6 +3142,7 @@
       "sums",
       "swap_quantum",
       "task",
+      "vision_max_tokens",
       "voc_strides",
       "weight_dtype"
     ],
