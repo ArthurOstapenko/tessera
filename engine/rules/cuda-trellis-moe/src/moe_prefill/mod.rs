@@ -115,9 +115,16 @@ tessera_lower::knob_table! {
     bm = 32, chip "sm_70";
     min_rows_per_expert = 1, chip "sm_120";
     min_rows_per_expert_f16 = 2, chip "sm_120";
+    down_swizzle = 1, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
     fuse_f16_max_rpe = 24, chip "sm_120";
+    down_pipe_w = 1, chip "sm_120";
+    down_btab_l1 = 1, chip "sm_120";
+    w_tma = 1, chip "sm_120";
+    fuse_q7x = 0, chip "sm_120";
+    q7x_smem_max_bm = 32, chip "sm_120";
+    q7x_fc1_blocks = 3, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     int8_min_rpe = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";

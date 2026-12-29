@@ -44,6 +44,8 @@ tessera_lower::knob_table! {
     score_batch, knob 1..=2048, dynamic;
     scratch_mb = 64, knob 1..=256;
     radix11 = 0, knob 0..=3;
+    radix11 = 2, chip "sm_120";
+    radix11 = 2, chip "sm_121";
     tile_cols, knob 32..=65536, dynamic;
     mx8 = 1, knob 0..=2;
     stream_tile = 16384, knob 0..=65536;
