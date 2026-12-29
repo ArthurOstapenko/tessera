@@ -25,11 +25,13 @@ fn messages_whole_and_errors() {
     let req = json!({"model": "m", "max_tokens": 2,
         "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "h"}]}]});
-    let (status, res) = json(&slot, "/v1/messages", Some(req));
+    let (status, res) = json(&slot, "/v1/messages", Some(req.clone()));
     let head = (status, res["type"].as_str(), res["stop_reason"].as_str());
     assert_eq!(head, (200, Some("message"), Some("end_turn")));
     assert_eq!(res["content"][0], json!({"type": "text", "text": "hello"}));
     assert_eq!(res["usage"]["output_tokens"], 2);
+    let (_, sse) = stream(&slot, "/v1/messages", req);
+    assert!(res["usage"]["input_tokens"] == 11 && sse.contains("\"input_tokens\":11"));
     let msg = |m, max| json!({"model": m, "max_tokens": max, "messages": [{"role": "user", "content": "a"}]});
     assert_eq!(json(&slot, "/v1/messages", Some(msg("other", 2))).0, 404);
     assert_eq!(json(&slot, "/v1/messages", Some(msg("m", 0))).0, 400);
