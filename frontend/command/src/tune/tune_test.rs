@@ -1,7 +1,7 @@
 use super::store::{journal_append, journal_commit, journal_read};
 use super::{
-    Args, BUILTIN, Backend, JournalPaths, RemoteBackend, Save, SharedSink, Tune, drive,
-    enable_tune, format_event_jsonl, required_streams,
+    Args, BUILTIN, Backend, JournalPaths, Save, SharedSink, Tune, drive, enable_tune,
+    format_event_jsonl, required_streams,
 };
 use crate::mcp::Servers;
 use crate::mcp_test::ask;
@@ -630,6 +630,8 @@ fn mcp_tune_routes() {
     ] {
         assert!(call(name, args).is_null(), "{name}");
     }
+    let keyed = json!({"api_key": "k1"});
+    assert_eq!(call("tune_schema", keyed)["auth"], "Bearer k1");
     let mut raw = |params: Value| {
         let call = json!({"id": 2, "method": "tools/call", "params": params});
         ask(&mut servers, call)
@@ -637,8 +639,6 @@ fn mcp_tune_routes() {
     let handle = json!({"name": "tune_schema", "arguments": {"handle": "x"}});
     assert_eq!(raw(handle)["result"]["isError"], true);
     assert_eq!(raw(json!({"name": "tune_bogus"}))["error"]["code"], -32602);
-    let remote = RemoteBackend::new(&url).with_api_key(Some("k1".into()));
-    assert_eq!(remote.schema().unwrap()["auth"], "Bearer k1");
 }
 #[test]
 fn blind_spots() {
