@@ -9,6 +9,7 @@ description = "CUDA kernel files and their lowering rules"
 [dependencies]
 tessera-composites = { workspace = true }
 tessera-cuda-mhc = { workspace = true }
+tessera-cuda-smlp = { workspace = true }
 tessera-device = { workspace = true }
 tessera-fused = { workspace = true }
 tessera-graph = { workspace = true }

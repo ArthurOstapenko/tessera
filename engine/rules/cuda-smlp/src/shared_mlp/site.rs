@@ -1,7 +1,7 @@
 //! Pattern matchers for SiTU gate+up and unscaled down+residual sites.
 
-use crate::kit::form_bf16;
 use tessera_composites::{Named, Tap};
+use tessera_device::form_bf16;
 use tessera_graph::{Op, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{T, Term, Tree};

@@ -3,7 +3,7 @@ mod common;
 use common::{
     assert_close, bf16_io, bits, cuda, exec, fixed_src, gb10_host, live_platform, live_runs,
 };
-use common::{shift_input, smlp, to_f32, tuned, typed};
+use common::{shift_input, to_f32, tuned, typed};
 use tessera_cuda_int8 as _;
 use tessera_cuda_kernels as _;
 use tessera_cuda_mx4 as _;
@@ -24,7 +24,7 @@ use tessera_lower::{
 use tessera_rocm_kernels as _;
 use tessera_rule_cases::testing::{cuda::cuda_gb10, names};
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
-use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart};
+use tessera_testkit::graphs::{GateDown, HcMix, HcPart};
 use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, push_node, wide_top_k};
 use tessera_testkit::{Noise, max_abs_diff, x_pair_of};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
@@ -464,50 +464,6 @@ fn top_k_ties() {
         let dev = Device::guess(&s).pinned(pins[usize::from(bf16)].clone());
         for &c in cases {
             run_topk(&s, &dev, &mut rng, c, Backend::Cuda, bf16);
-        }
-    }
-}
-/// A huge input times a block scale stays finite.
-#[test]
-fn smlp_finite_range() {
-    let Some(s) = cuda() else { return };
-    for (form, x_bits, w) in [
-        ("mxfp8", 0x7c00_0000u32, 1.0f32),
-        ("int4_g32", 0x7e80_0000, 0.5),
-    ] {
-        let form = named(form).expect("a weight form");
-        let dev = Device::guess(&s).pinned(Pins::all(form));
-        use MlpPart::{Down, Swiglu};
-        for (part, residual) in [(Swiglu, false), (Down, false), (Down, true)] {
-            let g = smlp(part, 32, 2, residual);
-            let mut x = vec![0.0f32; 32];
-            let one = if part == Swiglu { 1.0 } else { 0.0 };
-            (x[0], x[1]) = (f32::from_bits(x_bits), one);
-            let mut ins = vec![Tensor::f32(vec![1, 32], x)];
-            let mut ws = Vec::new();
-            if part == MlpPart::Swiglu {
-                let (mut wg, mut wu) = (vec![0.0f32; 64], vec![0.0f32; 64]);
-                (wg[0], wg[33], wu[1], wu[32]) = (w, 1.0, 1.0, w);
-                ws.extend([wg, wu]);
-            } else {
-                let mut wd = vec![0.0f32; 64];
-                (wd[0], wd[32]) = (w, -w);
-                ws.push(wd);
-                ins.push(Tensor::f32(vec![1, 1], vec![1.0]));
-                if residual {
-                    ins.push(Tensor::f32(vec![1, 2], vec![0.0, 0.0]));
-                }
-            }
-            let ws: Vec<Tensor> = ws
-                .iter()
-                .map(|v| Tensor::f32(vec![2, 32], form.roundtrip(v)))
-                .collect();
-            let want = run(&g, &ws, 0, &ins).unwrap();
-            let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-            assert_eq!(plan.steps.len(), 1, "{part:?}");
-            let got = exec(plan, &ws, &ins, &s);
-            let (gf, wf) = (got[0].floats().unwrap(), want[0].floats().unwrap());
-            assert_close(gf, wf, 1e-5, &format!("{part:?}"));
         }
     }
 }

@@ -9,6 +9,7 @@ pub mod indexer;
 pub mod int8;
 mod kit;
 pub mod linear;
+pub mod live;
 pub mod metal;
 pub mod mx4;
 mod parity;

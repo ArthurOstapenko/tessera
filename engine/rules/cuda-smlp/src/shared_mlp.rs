@@ -1,13 +1,12 @@
 //! Fused CUDA SharedMlp SwiGLU, SiTU, and down+residual GEMV rules.
 
-use crate::kit::{form_bf16, kernel_file, plan_target, with_cuda_define};
-use tessera_device::{cuda_rule, f32_only};
+use tessera_device::{cuda_rule, f32_only, form_bf16, kernel_file, with_cuda_define};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Knobs, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree,
-    load_key,
+    load_key, plan_target,
 };
 
 mod site;

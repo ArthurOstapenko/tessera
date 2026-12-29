@@ -1,0 +1,28 @@
+[package]
+name = "tessera-cuda-smlp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "CUDA SharedMlp kernel file and its lowering rules"
+
+[dependencies]
+tessera-composites = { workspace = true }
+tessera-device = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-lower = { workspace = true }
+
+[dev-dependencies]
+tessera-cuda-attention = { workspace = true }
+tessera-cuda-int8 = { workspace = true }
+tessera-cuda-kernels = { workspace = true }
+tessera-cuda-mhc = { workspace = true }
+tessera-cuda-mx4 = { workspace = true }
+tessera-gpukit = { workspace = true }
+tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-linear = { workspace = true }
+tessera-rocm-kernels = { workspace = true }
+tessera-rule-cases = { workspace = true }
+tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

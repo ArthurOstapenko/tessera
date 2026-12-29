@@ -3145,6 +3145,7 @@ dependencies = [
  "tessera-cuda-int8",
  "tessera-cuda-mhc",
  "tessera-cuda-mx4",
+ "tessera-cuda-smlp",
  "tessera-device",
  "tessera-fused",
  "tessera-gpukit",
@@ -3354,6 +3355,29 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-cuda-smlp"
+version = "0.1.0"
+dependencies = [
+ "tessera-composites",
+ "tessera-cuda-attention",
+ "tessera-cuda-int8",
+ "tessera-cuda-kernels",
+ "tessera-cuda-mhc",
+ "tessera-cuda-mx4",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-rocm-kernels",
+ "tessera-rule-cases",
  "tessera-testkit",
  "tessera-trace",
 ]
