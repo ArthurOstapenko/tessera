@@ -1,11 +1,14 @@
 //! Fused post-RMSNorm, residual add, and optional next RMSNorm kernel.
 
 use crate::resid_gate::{block_rms_inv, block_rms_inv_inline, float_form};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
+    Backend, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, ToArg,
+    Tree, define_prefix, sites,
 };
 
 const WIDE: u32 = 4;
@@ -126,7 +129,7 @@ fn post_norm_add_x4(
     emits_at = self.output_form(output).is_none_or(|f| f.name() == form.name()),
     needs = Needs {
         lanes: self.lanes.into(),
-        group_bytes: self.shared_bytes(),
+        group_bytes: pna_shared_bytes(self.warps, self.has_next),
         group_threads: self.group_threads(),
         ..Needs::default()
     },
@@ -166,17 +169,17 @@ struct PostNormAdd {
     next_out: &'static dyn Stored,
 }
 
+fn pna_shared_bytes(warps: u32, has_next: bool) -> usize {
+    if warps > 1 {
+        (if has_next { 8 } else { 4 }) * warps as usize
+    } else {
+        0
+    }
+}
+
 impl PostNormAdd {
     fn group_threads(&self) -> usize {
         self.warps as usize * self.lanes
-    }
-
-    fn shared_bytes(&self) -> usize {
-        if self.warps > 1 {
-            (if self.has_next { 8 } else { 4 }) * self.warps as usize
-        } else {
-            0
-        }
     }
 
     fn output_form(&self, output: usize) -> Option<&'static dyn Stored> {
@@ -222,16 +225,22 @@ fn pna_source(k: &PostNormAdd) -> Source {
     Source::Made(body)
 }
 
-fn pna_launches(k: &PostNormAdd, step: &Step) -> Vec<Launch> {
+fn pna_launch(
+    step: &Step,
+    threads: usize,
+    (has_next, write_resid): (bool, bool),
+    (rows, width): (usize, usize),
+    (post_eps, next_eps): (f32, f32),
+) -> Vec<Launch> {
     let shape = Shape::Grid {
-        across: k.rows,
+        across: rows,
         down: 1,
-        threads: k.warps as usize * k.lanes,
+        threads,
     };
     let mut args = vec![step.read(0), step.read(1), step.read(2)];
-    if k.has_next {
+    if has_next {
         args.push(step.read(3));
-        args.push(if k.write_resid {
+        args.push(if write_resid {
             step.out_at(1)
         } else {
             step.out()
@@ -242,13 +251,18 @@ fn pna_launches(k: &PostNormAdd, step: &Step) -> Vec<Launch> {
         args.push(step.out());
         args.push(step.out());
     }
-    args.extend([
-        k.rows.arg(),
-        k.width.arg(),
-        k.post_eps.arg(),
-        k.next_eps.arg(),
-    ]);
+    args.extend([rows.arg(), width.arg(), post_eps.arg(), next_eps.arg()]);
     vec![Launch { args, shape }]
+}
+
+fn pna_launches(k: &PostNormAdd, step: &Step) -> Vec<Launch> {
+    pna_launch(
+        step,
+        k.group_threads(),
+        (k.has_next, k.write_resid),
+        (k.rows, k.width),
+        (k.post_eps, k.next_eps),
+    )
 }
 
 fn pna_load(k: &PostNormAdd, _: usize) -> Option<Load> {
@@ -268,7 +282,7 @@ fn pna_load(k: &PostNormAdd, _: usize) -> Option<Load> {
     Some(Load {
         threads: k.rows * threads,
         group: threads,
-        group_bytes: k.shared_bytes() as f64,
+        group_bytes: pna_shared_bytes(k.warps, k.has_next) as f64,
         trips: 1.0,
         trip: k.body().trip(),
         reads,
@@ -437,6 +451,243 @@ fn build_pna(
     Some((k, reads, len))
 }
 
+const CUDA_WIDE: usize = 8;
+const CUDA_MAX_TRIPS: u32 = 4;
+const PNA_CUDA_SRC: &str = include_str!("post_norm_add_cuda.cu");
+
+fn is_cuda_form(f: &'static dyn Stored) -> bool {
+    matches!(f.name(), "f32" | "bf16")
+}
+
+fn pick_cuda_w8(width: usize) -> Option<(u32, u32)> {
+    if width == 0 || !width.is_multiple_of(CUDA_WIDE) {
+        return None;
+    }
+    let total_warps = width.div_ceil(32 * CUDA_WIDE);
+    let trips = total_warps.div_ceil(16);
+    if trips == 0 || trips > CUDA_MAX_TRIPS as usize {
+        return None;
+    }
+    let warps = total_warps.div_ceil(trips).clamp(1, 16);
+    Some((warps as u32, trips as u32))
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if self.has_next { "post_norm_add_norm" } else { "post_norm_add" },
+    sizes = [self.rows, self.width],
+    work = self.rows * self.width * if self.has_next { 8 } else { 5 },
+    order = Order::PerConfig,
+    accepts = (input < 3 || self.has_next) && self.forms.get(input).is_some_and(|f| f.name() == form.name()),
+    emits = self.output_form(0).is_some_and(|f| f.name() == form.name()),
+    emits_at = self.output_form(output).is_none_or(|f| f.name() == form.name()),
+    needs = Needs {
+        lanes: Lanes::OneOf(&[32]),
+        group_bytes: pna_shared_bytes(self.warps, self.has_next),
+        group_threads: self.group_threads(),
+        compiler: true,
+        lacks: Backend::Cuda.others(),
+        ..Needs::default()
+    },
+    source = pna_cuda_source(self),
+    launches = pna_cuda_launches,
+    load = pna_cuda_load,
+    load_key = tessera_lower::load_key((
+        "cuda_w8",
+        (self.rows, self.width, self.warps, self.trips),
+        (self.post_eps.to_bits(), self.next_eps.to_bits()),
+        (
+            self.post_plus_one,
+            self.has_next,
+            self.next_plus_one,
+            self.write_resid,
+        ),
+        (
+            self.forms.map(|f| f.name()),
+            self.out.name(),
+            self.next_out.name(),
+        ),
+    )),
+)]
+struct PostNormAddCuda {
+    rows: usize,
+    width: usize,
+    post_eps: f32,
+    next_eps: f32,
+    warps: u32,
+    trips: u32,
+    post_plus_one: bool,
+    has_next: bool,
+    next_plus_one: bool,
+    write_resid: bool,
+    forms: [&'static dyn Stored; 4],
+    out: &'static dyn Stored,
+    next_out: &'static dyn Stored,
+}
+
+impl PostNormAddCuda {
+    fn group_threads(&self) -> usize {
+        self.warps as usize * 32
+    }
+
+    fn output_form(&self, output: usize) -> Option<&'static dyn Stored> {
+        match (self.has_next, self.write_resid, output) {
+            (true, _, 0) => Some(self.next_out),
+            (true, true, 1) | (false, _, 0) => Some(self.out),
+            _ => None,
+        }
+    }
+
+    fn flags(&self) -> u32 {
+        let stride = self.group_threads() * CUDA_WIDE;
+        let exact = self.width == stride * self.trips as usize;
+        (u32::from(self.post_plus_one) * FLAG_POST_P1)
+            | (u32::from(self.next_plus_one) * FLAG_NEXT_P1)
+            | (u32::from(self.has_next) * FLAG_HAS_NEXT)
+            | (u32::from(self.write_resid) * FLAG_WRITE_RESID)
+            | (u32::from(exact) * FLAG_EXACT)
+    }
+
+    fn bf_mask(&self) -> u32 {
+        let bit = |f: &'static dyn Stored, b: u32| u32::from(f.name() == "bf16") << b;
+        bit(self.forms[0], 0)
+            | bit(self.forms[1], 1)
+            | bit(self.forms[2], 2)
+            | bit(self.forms[3], 3)
+            | bit(self.out, 4)
+            | bit(self.next_out, 5)
+    }
+}
+
+fn pna_cuda_source(k: &PostNormAddCuda) -> Source {
+    type CudaCache = Mutex<HashMap<(u32, u32, u32, u32), &'static str>>;
+    static CACHE: OnceLock<CudaCache> = OnceLock::new();
+    let key = (k.warps, k.trips, k.flags(), k.bf_mask());
+    let mut map = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("pna cuda source cache poisoned");
+    let text = *map.entry(key).or_insert_with(|| {
+        let (w, t, f, b) = (
+            key.0.to_string(),
+            key.1.to_string(),
+            key.2.to_string(),
+            key.3.to_string(),
+        );
+        let prefix = define_prefix([
+            ("PNA_WARPS", w.as_str()),
+            ("PNA_TRIPS", t.as_str()),
+            ("PNA_FLAGS", f.as_str()),
+            ("PNA_BF_MASK", b.as_str()),
+        ])
+        .expect("valid pna cuda defines");
+        let full = format!("{prefix}{PNA_CUDA_SRC}");
+        Box::leak(full.into_boxed_str())
+    });
+    Source::cuda(text, "post_norm_add_cuda")
+}
+
+fn pna_cuda_launches(k: &PostNormAddCuda, step: &Step) -> Vec<Launch> {
+    pna_launch(
+        step,
+        k.group_threads(),
+        (k.has_next, k.write_resid),
+        (k.rows, k.width),
+        (k.post_eps, k.next_eps),
+    )
+}
+
+fn pna_cuda_load(k: &PostNormAddCuda, _: usize) -> Option<Load> {
+    let len = k.rows * k.width;
+    let mut reads = vec![
+        k.forms[0].bytes(len) as f64,
+        k.forms[1].bytes(k.width) as f64,
+        k.forms[2].bytes(len) as f64,
+    ];
+    if k.has_next {
+        reads.push(k.forms[3].bytes(k.width) as f64);
+    }
+    let threads = k.group_threads();
+    let trips = k.trips as f64;
+    let loads = trips * if k.has_next { 4.0 } else { 3.0 };
+    let stores = trips * (usize::from(k.write_resid) + usize::from(k.has_next)) as f64;
+    let trip = Ops {
+        float: trips * if k.has_next { 40.0 } else { 24.0 },
+        int: trips * 6.0,
+        special: if k.has_next { 2.0 } else { 1.0 },
+        loads,
+        stores,
+        fresh: 0.5,
+        width: 16.0,
+        shared: if k.warps > 1 {
+            if k.has_next { 4.0 } else { 2.0 }
+        } else {
+            0.0
+        },
+        ..Ops::default()
+    };
+    let flight = (k.forms[0].element_bytes() + k.forms[2].element_bytes()) * CUDA_WIDE as f64;
+    let written = (if k.write_resid { k.out.bytes(len) } else { 0 })
+        + if k.has_next { k.next_out.bytes(len) } else { 0 };
+    Some(Load {
+        threads: k.rows * threads,
+        group: threads,
+        group_bytes: pna_shared_bytes(k.warps, k.has_next) as f64,
+        trips: 1.0,
+        trip,
+        reads,
+        written: written as f64,
+        flight,
+    })
+}
+
+fn build_pna_cuda(k: &PostNormAdd) -> Option<PostNormAddCuda> {
+    if k.lanes != 32 {
+        return None;
+    }
+    if ![
+        k.forms[0], k.forms[1], k.forms[2], k.forms[3], k.out, k.next_out,
+    ]
+    .into_iter()
+    .all(is_cuda_form)
+    {
+        return None;
+    }
+    let (warps, trips) = pick_cuda_w8(k.width)?;
+    Some(PostNormAddCuda {
+        rows: k.rows,
+        width: k.width,
+        post_eps: k.post_eps,
+        next_eps: k.next_eps,
+        warps,
+        trips,
+        post_plus_one: k.post_plus_one,
+        has_next: k.has_next,
+        next_plus_one: k.next_plus_one,
+        write_resid: k.write_resid,
+        forms: k.forms,
+        out: k.out,
+        next_out: k.next_out,
+    })
+}
+
+fn pna_drafts(k: PostNormAdd, reads: Vec<T>, len: usize, also: Option<T>) -> Vec<Draft> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(ck) = build_pna_cuda(&k) {
+        let mut d = Draft::new(ck, reads.clone(), len).choice(0);
+        if let Some(a) = also {
+            d = d.also(a, len);
+        }
+        out.push(d);
+    }
+    let mut d = Draft::new(k, reads, len).choice(out.len());
+    if let Some(a) = also {
+        d = d.also(a, len);
+    }
+    out.push(d);
+    out
+}
+
 fn propose_with_next(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let width = *tree.node(at).shape.last()?;
     let ns = match_weighted_norm(tree, at, width)?;
@@ -452,11 +703,7 @@ fn propose_with_next(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         is_output(tree, add_at) || tree.readers_of(add_at).iter().any(|&u| u != direct);
     let next_out = writable(tree.node(at).form);
     let (k, reads, len) = build_pna(tree, add_at, Some((&ns, next_out, keep_resid)))?;
-    let mut draft = Draft::new(k, reads, len);
-    if keep_resid {
-        draft = draft.also(add_at, len);
-    }
-    Some(vec![draft])
+    Some(pna_drafts(k, reads, len, keep_resid.then_some(add_at)))
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -464,7 +711,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(drafts);
     }
     let (k, reads, len) = build_pna(tree, at, None)?;
-    Some(vec![Draft::new(k, reads, len)])
+    Some(pna_drafts(k, reads, len, None))
 }
 
 tessera_lower::rule!("post_norm_add", propose);

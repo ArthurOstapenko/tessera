@@ -91,7 +91,10 @@ fn post_norm_add_parity() {
             let dev = Device::guess(s).pinned(pins);
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
             assert!(plan.steps.iter().any(|t| t.kernel.name() == want_k));
-            let base_dev = dev.without("post_norm_add").without("post_norm_add_norm");
+            let base_dev = dev
+                .clone()
+                .without("post_norm_add")
+                .without("post_norm_add_norm");
             let unfused = lower(&g, 0, &[(Rows, rows)], &base_dev).unwrap();
             assert!(unfused.steps.iter().all(|t| t.kernel.name() != want_k));
             let exec = |p| {
@@ -144,5 +147,100 @@ fn post_norm_add_platforms() {
                 .any(|s| s.kernel.name() == "post_norm_add_norm"),
             "{kind}/{chip}"
         );
+    }
+}
+
+#[test]
+fn cuda_shapes_edges() {
+    let g_big = {
+        let m = Model::new(vec![Dim::bounded(Rows, 2048), Dim::fixed(Hidden, 6656)]);
+        let [b, r] = m.entry(
+            EntryKind::Forward,
+            [floats([Rows, Hidden]), floats([Rows, Hidden])],
+        );
+        let ty = TensorType::new([Hidden], DType::F32);
+        let pw = m.weight(&[PathSeg::Field("pw".into())], ty.clone());
+        let sum = r.add(&norm(&b, &pw, 1e-6, true));
+        let nw = m.weight(&[PathSeg::Field("nw".into())], ty);
+        let next = norm(&sum, &nw, 1e-6, true);
+        m.finish([(Role::Logits, &next), (Role::Taps, &sum)])
+    };
+    let pins = Pins::all(BF16_FORM)
+        .pin("pw", BF16_FORM)
+        .pin("nw", BF16_FORM)
+        .activations(BF16_FORM);
+    let cuda_dev = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(pins.clone());
+    let plan = lower(&g_big, 0, &[(Rows, 2048)], &cuda_dev).unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.source().entry() == "post_norm_add_cuda"),
+        "expected CUDA w8 post_norm_add_cuda on sm_121"
+    );
+
+    // Non-multiple-of-8 width falls back cleanly to portable DSL kernel.
+    let g_odd = pna_graph(260, true, true, true, true);
+    let plan_odd = lower(&g_odd, 0, &[(Rows, 4)], &cuda_dev).unwrap();
+    assert!(
+        plan_odd.steps.iter().any(|s| s
+            .kernel
+            .source()
+            .entry()
+            .starts_with("plan_post_norm_add_x4_")),
+        "expected DSL fallback for width=260"
+    );
+
+    // Live CUDA parity at H=6656 with edge-case rows.
+    for s in runs() {
+        let dev = Device::guess(&s).pinned(pins.clone());
+        if dev.platform.backend != "cuda" {
+            continue;
+        }
+        let mut rng = Noise(6656);
+        let pw = mk(&[6656], 0.2, &mut rng);
+        let nw = mk(&[6656], -0.1, &mut rng);
+        let ws = [pw, nw];
+        for rows in [1u64, 16, 2048] {
+            let mut bv: Vec<f32> = (0..rows as usize * 6656).map(|_| rng.draw()).collect();
+            let mut rv: Vec<f32> = (0..rows as usize * 6656).map(|_| rng.draw()).collect();
+            if rows >= 16 {
+                bv[0..6656].fill(0.0);
+                rv[0..6656].fill(0.0);
+                bv[6656..2 * 6656].fill(0.0);
+                bv[6656] = 1e-37;
+                for v in &mut bv[2 * 6656..3 * 6656] {
+                    *v *= 25.0;
+                }
+            }
+            let b = Tensor::f32(vec![rows as usize, 6656], bv);
+            let r = Tensor::f32(vec![rows as usize, 6656], rv);
+            let p = lower(&g_big, 0, &[(Rows, rows)], &dev).unwrap();
+            assert!(
+                p.steps
+                    .iter()
+                    .any(|st| st.kernel.source().entry() == "post_norm_add_cuda")
+            );
+            let base_dev = dev
+                .clone()
+                .without("post_norm_add")
+                .without("post_norm_add_norm");
+            let unfused = lower(&g_big, 0, &[(Rows, rows)], &base_dev).unwrap();
+            let exec = |pl| {
+                let mut runner = open(pl, &s).unwrap();
+                for (i, w) in ws.iter().enumerate() {
+                    runner.load(i as u32, w.view()).unwrap();
+                }
+                runner.run(&[b.view(), r.view()]).unwrap()
+            };
+            let (got, base) = (exec(p), exec(unfused));
+            for (g, u) in got.iter().zip(base.iter()) {
+                let (gv, uv) = (g.floats().unwrap(), u.floats().unwrap());
+                assert!(gv.iter().all(|v| v.is_finite()));
+                let diff = max_abs_diff(gv, uv);
+                assert!(diff < 2e-2, "rows={rows} diff={diff}");
+            }
+        }
     }
 }
