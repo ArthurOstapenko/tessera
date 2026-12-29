@@ -34,13 +34,22 @@ fn pool_group(
         sq += v * v;
     }
     if gi.eps >= 0.0 {
-        let inv = (sq / dim as f32 + gi.eps).sqrt().recip();
-        for d in 0..dim {
-            out[d] = out[d] * inv * kn[d];
+        if gi.layer_norm {
+            let mean = out[..dim].iter().sum::<f32>() / dim as f32;
+            let var = out[..dim].iter().map(|v| (v - mean).powi(2)).sum::<f32>() / dim as f32;
+            let inv = (var + gi.eps).sqrt().recip();
+            for d in 0..dim {
+                out[d] = (out[d] - mean) * inv * kn[d] + kn[dim + d];
+            }
+        } else {
+            let inv = (sq / dim as f32 + gi.eps).sqrt().recip();
+            for d in 0..dim {
+                out[d] = out[d] * inv * kn[d];
+            }
         }
     }
     let rope = (gi.rope as usize).min(dim);
-    let start = dim - rope;
+    let start = if gi.rope_leading { 0 } else { dim - rope };
     for p in 0..(rope / 2) {
         let inv_f = gi.theta.powf(-((2 * p) as f32) / rope as f32);
         let (sn, cs) = (group_pos as f32 * inv_f).sin_cos();
@@ -107,29 +116,44 @@ fn pick_groups(
 ) {
     let ratio = gi.ratio as usize;
     let cur_g = pos / ratio;
-    let complete = cur_g.min(max_groups);
+    let complete = (if gi.include_complete_cur {
+        (pos + 1) / ratio
+    } else {
+        cur_g
+    })
+    .min(max_groups);
     let g_keep = gi.group_topk as usize;
     let c_keep = gi.candidate_topk as usize;
     out[..c_keep].fill(u32::MAX);
     let mut chosen: Vec<usize> = Vec::with_capacity(g_keep);
-    if complete < g_keep {
+    if complete < g_keep || (gi.include_complete_cur && complete == g_keep) {
         chosen.extend(0..complete);
-        chosen.push(cur_g);
     } else {
         let mut scored: Vec<(f32, usize)> = Vec::with_capacity(complete);
         for g in 0..complete {
             let k = &grp[g * dim..(g + 1) * dim];
             scored.push((score_group(q, hw, k, heads, dim), g));
         }
-        let take = g_keep.saturating_sub(1);
+        let take = if gi.include_complete_cur {
+            g_keep
+        } else {
+            g_keep.saturating_sub(1)
+        };
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         chosen.extend(scored.into_iter().take(take).map(|(_, g)| g));
+    }
+    let tail = if gi.include_complete_cur {
+        (pos + 1) % ratio
+    } else {
+        ratio
+    };
+    if tail > 0 {
         chosen.push(cur_g);
     }
     let mut w = 0usize;
     for g in chosen {
         let base = g * ratio;
-        for sub in 0..ratio {
+        for sub in 0..if g == cur_g && tail > 0 { tail } else { ratio } {
             if w < c_keep {
                 out[w] = (base + sub) as u32;
                 w += 1;
@@ -201,6 +225,11 @@ pub(crate) fn eval_ragged(
     grp_cache: &mut [f32],
 ) -> Result<Tensor, Error> {
     if gi.tree {
+        if gi.layer_norm || gi.rope_leading || gi.include_complete_cur {
+            return Err(Error::Mismatch(
+                "group index tree does not support normalization or budget flags".into(),
+            ));
+        }
         let a = std::array::from_fn(|i| args[i]);
         group_index_tree(gi, a, seqs, ctx, raw, grp_cache)
     } else {

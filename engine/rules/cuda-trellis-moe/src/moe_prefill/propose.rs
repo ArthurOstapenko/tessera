@@ -12,9 +12,54 @@ const PF_GATE_CLAMP: u32 = 1 << 5;
 const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_F16_PICK: u32 = 1 << 9;
 const PF_STREAM_OUT: u32 = 1 << 12;
+const PF_PREP_KEEP_L2: u32 = 1 << 8;
 
 fn bit(cond: bool, mask: u32) -> u32 {
     if cond { mask } else { 0 }
+}
+
+fn chain_mode(
+    tree: &Tree,
+    tune: &PrefillMoeTune<'_>,
+    total_rows: usize,
+    ex: usize,
+    codes: [(u32, u32); 3],
+) -> (bool, bool, bool, bool) {
+    let [(gk2, gbook), (uk2, ubook), _] = codes;
+    let act = tree.act_dtypes.moe;
+    let fp8_cost =
+        sm_arch(&tree.chip).is_some_and(|v| v >= 120) && act != tessera_lower::form::ActDtype::Fp16;
+    let mixed = tune.mixed_f16() != 0 && wg2::mixed_entries(&codes[..2]).is_some();
+    let mix_f16_gu = gbook == ubook && matches!(gbook, 3 | 5) && (gk2 == 0 || uk2 == 0);
+    let s8_pair_gu =
+        tune.mixed_f16() != 0 && (gk2 >= 9 || uk2 >= 9) && gbook == ubook && matches!(gbook, 3 | 5);
+    let compatible = codes[0] == codes[1] || mixed || mix_f16_gu;
+    let int8_want = tune.int8_f16() != 0
+        || (act == tessera_lower::form::ActDtype::Int8
+            && total_rows >= ex.saturating_mul(tune.int8_min_rpe()));
+    let int8 = fp8_cost
+        && int8_want
+        && codes.iter().all(|&(k2, b)| {
+            (b == 3 && matches!(k2, 0 | 3 | 4 | 5 | 6 | 8 | 9))
+                || (b == 5 && matches!(k2, 0 | 4 | 6 | 8 | 10 | 12))
+        })
+        && (compatible || s8_pair_gu);
+    let allow_f16 = (tune.mx8_f16() != 0 || int8)
+        && (!matches!(gbook, 3 | 5) && !matches!(ubook, 3 | 5) || compatible || int8);
+    let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16, int8);
+    (fp8_cost, mixed, int8, mx8)
+}
+
+/// True when prefill lowers `codes` on MXFP8 or INT8 activations.
+pub(crate) fn chain_is_mx8(
+    tree: &Tree,
+    rows: usize,
+    total_rows: usize,
+    ex: usize,
+    codes: [(u32, u32); 3],
+) -> bool {
+    let tune = PrefillMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    chain_mode(tree, &tune, total_rows, ex, codes).3
 }
 
 /// Fuses prefill rotated trellis MoE with Mix.
@@ -23,34 +68,13 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let tgt = crate::plan_target(tree, m.rows);
     let tune = PrefillMoeTune::at(&tree.knobs, tgt);
     let act = tree.act_dtypes.moe;
-    let fp8_cost =
-        sm_arch(&tree.chip).is_some_and(|v| v >= 120) && act != tessera_lower::form::ActDtype::Fp16;
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
-    let mixed = tune.mixed_f16() != 0 && wg2::mixed_entries(&codes[..2]).is_some();
-    let mix_f16_gu = m.gbook == m.ubook && matches!(m.gbook, 3 | 5) && (m.gk2 == 0 || m.uk2 == 0);
-    let s8_pair_gu = tune.mixed_f16() != 0
-        && (m.gk2 >= 9 || m.uk2 >= 9)
-        && m.gbook == m.ubook
-        && matches!(m.gbook, 3 | 5);
-    let compatible = codes[0] == codes[1] || mixed || mix_f16_gu;
-    let int8_want = tune.int8_f16() != 0
-        || (act == tessera_lower::form::ActDtype::Int8
-            && m.total_rows >= ex.saturating_mul(tune.int8_min_rpe()));
-    let int8 = fp8_cost
-        && int8_want
-        && codes.iter().all(|&(k2, b)| {
-            (b == 3 && matches!(k2, 0 | 3 | 4 | 5 | 6 | 8 | 9))
-                || (b == 5 && matches!(k2, 0 | 4 | 6 | 8 | 10 | 12))
-        })
-        && (compatible || s8_pair_gu);
+    let (fp8_cost, mixed, int8, mx8) = chain_mode(tree, &tune, m.total_rows, ex, codes);
     // Mixed wide FC1 spills outside INT8. Keep projections separate.
     if !int8 && (m.gk2 >= 9 || m.uk2 >= 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
         return None;
     }
-    let allow_f16 = (tune.mx8_f16() != 0 || int8)
-        && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5) || compatible || int8);
-    let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16, int8);
     let q7x_act = if mx8 && codes.iter().all(|&(_, b)| is_q7x(b)) {
         match act {
             tessera_lower::form::ActDtype::Fp4 => 1u8,
@@ -230,8 +254,6 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let single_ob_ok = if int8 { !order } else { can_fcast };
     let single_ob = single_ob_ok && mx8 && (single_ob_k || single_ob_l2) && tune.down_swizzle() > 0;
     let dual_ob = (wg2 && !int8) || tune.dual_ob().map_or(!order && !single_ob, |v| v != 0);
-    let d3 = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
-    let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);
     let dn1_blk = tune.dn1_min_blocks().filter(|_| !dual_ob).map(|v| v as u32);
     let mut down_swizzle = if order { 0 } else { tune.down_swizzle() as u32 };
     let sw_mb = if !mx8 {
@@ -301,6 +323,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         if down_pre + x_tok_bytes > (tune.single_ob_l2_mb() << 20) {
             fc1_flags |= PF_STREAM_OUT;
         }
+    } else if !mx8 && tune.single_ob_l2_mb() > 0 && down_pre > (tune.single_ob_l2_mb() << 20) {
+        fc1_flags |= PF_STREAM_OUT;
     }
     let fuse_prep = if wg2 || tok_prep {
         0
@@ -308,6 +332,34 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         u8::from(can_fuse) * set.map_or(auto_f, |v| v as u8)
     };
     let fused = fuse_prep != 0;
+    let xpre_bytes = 2 * 2 * packed_rows * m.gate.k;
+    if !mx8 && !fused && tune.single_ob_l2_mb() > 0 && xpre_bytes <= (tune.single_ob_l2_mb() << 20)
+    {
+        prep_flags |= PF_PREP_KEEP_L2;
+    }
+    let sm120_plus = sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let f16_fc1_ok = !mx8
+        && sm120_plus
+        && bm <= 64
+        && !fused
+        && !tok_prep
+        && !is_q7x(m.gbook)
+        && !is_q7x(m.ubook);
+    let f16_dn_ok = !mx8 && sm120_plus && bm <= 64 && !is_q7x(m.dbook);
+    let fc1_wide64 = bm == 64 && wide_k2_def(&[(m.gk2, m.gbook), (m.uk2, m.ubook)]).is_some();
+    let dn_wide64 = bm == 64 && wide_k2_def(&[(m.dk2, m.dbook)]).is_some();
+    let f16_w_tma = !is_set("w_tma") || tune.w_tma() != 0;
+    let f16_dn_tma = tune.down_w_tma().map_or(f16_w_tma, |v| v != 0);
+    let dn_tma_on = tune.down_w_tma().unwrap_or(tune.w_tma()) != 0;
+    let fc1_tma = (int8 && tune.w_tma() != 0)
+        || (f16_fc1_ok
+            && if fc1_wide64 {
+                tune.w_tma() != 0
+            } else {
+                f16_w_tma
+            });
+    let down_tma =
+        (int8 && dn_tma_on) || (f16_dn_ok && if dn_wide64 { dn_tma_on } else { f16_dn_tma });
     let q7x_smem = mx8
         && !wg2
         && !fused
@@ -316,8 +368,16 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let q7x_fc1_blk = (q7x_smem && bm <= 32)
         .then(|| tune.q7x_fc1_blocks().map(|v| v as u32))
         .flatten();
-    let f3 =
-        (!mx8 && bm <= 32 && !fused && m.gk2 == 3 && m.uk2 == 3 && m.gbook == m.ubook).then_some(3);
+    let f3_tma =
+        bm == 16 && fc1_tma && m.gk2 != 0 && m.gk2 <= 9 && m.gk2 == m.uk2 && m.gbook == m.ubook;
+    let f3 = (!mx8
+        && !fused
+        && ((bm <= 32 && m.gk2 == 3 && m.uk2 == 3 && m.gbook == m.ubook) || f3_tma))
+        .then_some(3);
+    let d3 = (!mx8
+        && ((bm <= 32 && m.dk2 == 3) || (bm == 16 && down_tma && m.dk2 != 0 && m.dk2 <= 9)))
+        .then_some(3);
+    let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);
     let fc1_min_blocks = tune
         .fc1_min_blocks()
         .map(|v| v as u32)
@@ -370,23 +430,6 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8),
         ));
     }
-    let sm120_plus = sm_arch(&tree.chip).is_some_and(|v| v >= 120);
-    let fc1_f16_tma = !mx8
-        && sm120_plus
-        && fuse_prep == 0
-        && !tok_prep
-        && !is_q7x(m.gbook)
-        && !is_q7x(m.ubook)
-        && (bm <= 32 || wide_k2_def(&[(m.gk2, m.gbook), (m.uk2, m.ubook)]).is_none());
-    let down_f16_tma = !mx8
-        && sm120_plus
-        && !is_q7x(m.dbook)
-        && (bm <= 32 || wide_k2_def(&[(m.dk2, m.dbook)]).is_none());
-    let f16_w_tma = !is_set("w_tma") || tune.w_tma() != 0;
-    let f16_dn_tma = tune.down_w_tma().map_or(f16_w_tma, |v| v != 0);
-    let fc1_tma = (int8 && tune.w_tma() != 0) || (fc1_f16_tma && f16_w_tma);
-    let down_tma =
-        (int8 && tune.down_w_tma().unwrap_or(tune.w_tma()) != 0) || (down_f16_tma && f16_dn_tma);
     drafts.extend([
         Draft::new(
             PfFc1 {

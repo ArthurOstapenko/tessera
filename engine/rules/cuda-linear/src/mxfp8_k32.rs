@@ -64,12 +64,16 @@ tessera_kernel_registry::knob_table! {
     kernel "mxfp8_k32" as DispatchTune;
     m128_min_rows = 65, knob 33..=4096;
     hc4_n16_max_m = 64, knob 0..=64;
+    hc4_n16_max_m = 32, chip "sm_120";
     hc4_n16_max_m = 32, chip "sm_121";
     mm_m16_min_ctas = 0, knob 0..=512;
+    mm_m16_min_ctas = 188, rows 9..=16, chip "sm_120";
     mm_m16_min_ctas = 48, chip "sm_121";
     mm_tc_min_ctas = 0, knob 0..=512;
+    mm_tc_min_ctas = 16, chip "sm_120";
     mm_tc_min_ctas = 32, chip "sm_121";
     mm_128_min_ctas = 0, knob 0..=512;
+    mm_128_min_ctas = 188, chip "sm_120";
     mm_128_min_ctas = 48, chip "sm_121";
     a16_max_m = A16_MAX_M, knob 0..=32;
 }

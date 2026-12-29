@@ -92,6 +92,7 @@ fn ec_prefill_sizing() {
         .pinned(ec_pins())
         .with_compute(Compute::Bf16);
     let bw120 = bw.clone().on(Platform::preset("cuda", "sm_120").unwrap());
+    let bw120_256 = bw120.clone().favoring("cuda_ec_mxfp8_prefill_256");
     let mut bw_no_tc = bw.clone();
     bw_no_tc.knobs.parse("cuda_ec_mxfp8:tc=0").unwrap();
     #[rustfmt::skip]
@@ -99,7 +100,8 @@ fn ec_prefill_sizing() {
         (9, 8192, 5120, &bw, 't'), (64, 8192, 7168, &bw, 't'), (80, 8192, 7168, &bw, 'u'),
         (128, 8192, 7168, &bw, 'u'), (64, 8192, 7168, &bw_no_tc, 'u'), (256, 12288, 7168, &bw, 'u'),
         (8, 32320, 5120, &bw120, 'd'), (9, 32320, 5120, &bw120, 't'), (16, 512, 5120, &bw120, 'd'),
-        (31, 32320, 5120, &bw120, 't'), (32, 32320, 5120, &bw120, 'u'), (64, 8192, 5120, &bw120, 'u')];
+        (31, 32320, 5120, &bw120, 't'), (32, 32320, 5120, &bw120, 'u'), (64, 8192, 5120, &bw120, 'u'),
+        (256, 8192, 5120, &bw120_256, '2')];
     for (m, n, k, d, kind) in checks {
         let g = linear(&[Dim::bounded(Rows, 2048)], k, n);
         let plan = lower(&g, 0, &[(Rows, m)], d).unwrap();
@@ -110,6 +112,7 @@ fn ec_prefill_sizing() {
                 .iter()
                 .any(|s| s.kernel.name() == "cuda_ec_mxfp8"),
             't' => has("cuda_ec_mxfp8_tc"),
+            '2' => has("cuda_mm_mxfp8_256x128"),
             _ => has("cuda_ec_mxfp8_unpack") && has("cuda_mm_mxfp8_"),
         };
         assert!(ok, "m={m} kind={kind}");

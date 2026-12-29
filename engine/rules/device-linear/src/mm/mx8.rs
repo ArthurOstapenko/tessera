@@ -545,7 +545,12 @@ fn draft_mx8_128(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let f = if wide { mx8_wide_site } else { mx8_site };
     let (site, epi) = match_mm_site(tree, at, f)?;
     let target = crate::plan_target(tree, site.m);
-    if Mx8Tune::at(&tree.knobs, target).min_rows() == 64 && r64_eligible(tree, at, &site, &epi) {
+    if tree
+        .knobs
+        .at("fast_mm_mxfp8_mx8", "min_rows", &target)
+        .is_none()
+        && r64_eligible(tree, at, &site, &epi)
+    {
         return None;
     }
     Some(draft_mx8(site, epi, false, false, false))

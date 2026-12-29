@@ -9,6 +9,7 @@
 #include "grouped_mx4_bn128.cuh"
 #include "grouped_mx4_wide.cuh"
 #include "grouped_mx4_t3_res.cuh"
+#include "grouped_mx4_w4a4.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -26,6 +27,7 @@ constexpr u32 DS41_MX4_ROW_U32_256 = 16u;
 #define DS41_MX4_DMIX_EVICT 0u
 #endif
 
+#if !defined(DS41_MX4_ONLY_W4A4)
 // Pass 1: per-block expert histogram without global atomics.
 extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_HIST_BLK) void ds41_mx4_sort_hist(
     const u32* ids, u32* block_hist, u32 total_picks, u32 experts, u32 first, u32 num_blocks) {
@@ -103,6 +105,7 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_SCAT_THREADS, DS41_MX4_SCAT_BLK
     __shared__ u32 cur[DS41_MX4_MAX_EXP];
     mx4_sort_scatter_body(cur, ids, block_off, offsets, perm, total_picks, experts, first, num_blocks);
 }
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
@@ -747,6 +750,7 @@ static __device__ __forceinline__ void mx4_dmix_bn256_body(
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if !defined(DS41_MX4_ONLY_W4A4)
 extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) void ds41_mx4_quant_bf16(
     const void* x, u32* out, u32 x_rows, u32 k) {
     mx4_quant_body<false>(x, out, x_rows, k);
@@ -755,6 +759,7 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
     const void* x, u32* out, u32 x_rows, u32 k) {
     mx4_quant_body<true>(x, out, x_rows, k);
 }
+#endif
 #define DS41_MX4_GEMM_KERNEL(NAME, ...)                                                            \
     extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) void NAME(      \
         const u8* xq, const u8* xs, const u8* w, const u32* o, const u32* p, const u32* tm,        \
@@ -850,8 +855,10 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
                                     sm);                                                          \
     }
 #else
+#if !defined(DS41_MX4_ONLY_W4A4)
 extern "C" __global__ void ds41_mx4_quant_bf16(const void*, u32*, u32, u32) {}
 extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
+#endif
 #define DS41_MX4_GEMM_DEF(NAME, OF, BM)                                                            \
     extern "C" __global__ void NAME(const u8*, const u8*, const u8*, const u32*, const u32*,       \
                                     const u32*, void*, u32, u32, u32, u32, u32) {}
@@ -894,7 +901,7 @@ extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
     DS41_MX4_DMR_DEF(STEM##p##S0, BN, THR, MB, false, true, OF)                                    \
     DS41_MX4_DMR_DEF(STEM##p##S1, BN, THR, MB, true, true, OF)
 
-#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32) && !defined(DS41_MX4_ONLY_TMA)
+#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_ONLY_DMR_F32) && !defined(DS41_MX4_ONLY_TMA) && !defined(DS41_MX4_ONLY_W4A4)
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bf16, false, DS41_MX4_TILE)
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_f32, true, DS41_MX4_TILE)
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bm64_bf16, false, 64u)
@@ -946,7 +953,7 @@ DS41_MX4_DMW_DEF(ds41_mx4_dm256m64_f32, true, false, 64u, DS41_MX4_BN256)
 DS41_MX4_DMW_DEF(ds41_mx4_dm256s64_bf16, false, true, 64u, DS41_MX4_BN256)
 DS41_MX4_DMW_DEF(ds41_mx4_dm256s64_f32, true, true, 64u, DS41_MX4_BN256)
 #endif
-#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_NO_DMR_F32)
+#if !defined(DS41_MX4_ONLY_BN128) && !defined(DS41_MX4_NO_DMR_F32) && !defined(DS41_MX4_ONLY_W4A4)
 DS41_MX4_DMR_FAM(ds41_mx4_dmr256, 256u, DS41_MX4_THR_R256, DS41_MX4_MIN_BLK_96, _f32, _sq_f32, true)
 DS41_MX4_DMR_FAM(ds41_mx4_dmr128, 128u, DS41_MX4_THR_R128, DS41_MX4_MIN_BLOCKS, _f32, _sq_f32, true)
 #endif

@@ -299,11 +299,18 @@ fn draft_head_rejects() {
     assert!(gate(&o).is_err() && o.given.insert("--draft", vec![]).is_none() && gate(&o).is_ok());
     assert!(o.given.insert("--mtp", vec![]).is_none() && gate(&o).is_ok());
     assert!(o.given.remove("--draft").is_some() && gate(&o).is_ok());
+    use crate::loading_test::INFO;
     let t = Arc::new(Turns::new(tessera_routes::mocks::RULES));
-    let sl = Default::default();
-    let st = Progress::default().step("l", Unit::Items, None);
-    let l = super::Load::new(&o, crate::loading_test::INFO, &sl, st, None, &t);
-    assert!(super::mtp::open(&l, host_settings()).is_err_and(|e| e.contains("headless")));
+    let (sl, hs) = (Default::default(), host_settings);
+    let st = || Progress::default().step("l", Unit::Items, None);
+    let run = |o: &_| super::mtp::open(&super::Load::new(o, INFO, &sl, st(), None, &t), hs());
+    assert!(run(&o).is_err_and(|e| e.contains("headless")));
+    let f = super::pick(&o).unwrap().flags;
+    let dq = f.iter().find(|x| x.name == "--draft-quant").unwrap().check;
+    assert!(["int4", "int4_all", "mxfp8_all"].into_iter().all(dq) && !dq("bogus"));
+    o.flag("--draft-head-dtype", "native".into());
+    o.given.insert("--draft-quant", vec!["int4".into()]);
+    assert!(run(&o).is_err_and(|e| e.contains("--draft-quant")));
 }
 #[test]
 fn draft_recipe_inheritance() {

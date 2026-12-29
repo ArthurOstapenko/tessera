@@ -86,7 +86,8 @@ fn mxfp8_narrow_lower() {
         (SM120, "fast_gemv_mxfp8", false),
         (GB10, "cuda_gemv_mxfp8_narrow", true),
     ] {
-        let wide = lower_names(p, 1, &[2048], 8192, true, 0);
+        assert!(lower_names(p, 1, &[2048], 8192, true, 0).contains(&"cuda_gemv_mxfp8_narrow"));
+        let wide = lower_names(p, 1, &[4096], 8192, true, 0);
         assert!(wide.contains(&want) && wide.contains(&"cuda_gemv_mxfp8_narrow") == is_narrow);
         assert!(!lower_names(p, 2, &[256], 8192, true, 0).contains(&"cuda_gemv_mxfp8_narrow"));
         for (ns, k, bf16) in [
@@ -182,8 +183,10 @@ fn check_parity(
 fn narrow_knobs() {
     let dev = dev_on(SM120, 1, true, "mxfp8").favoring("cuda_gemv_mxfp8_narrow");
     for (n, k, kv, want) in [
-        (768, 8192, None, false),
-        (768, 8192, Some(("mxfp8_narrow:max_narrow_n", 1024)), true),
+        (768, 8192, None, true),
+        (4096, 8192, None, false),
+        (4096, 8192, Some(("mxfp8_narrow:max_narrow_n", 4096)), true),
+        (768, 8192, Some(("mxfp8_narrow:max_narrow_n", 512)), false),
         (256, 2048, None, true),
         (256, 2048, Some(("mxfp8_narrow:min_narrow_k", 4096)), false),
     ] {
@@ -197,8 +200,10 @@ fn narrow_knobs() {
     let gb10 = dev_on(GB10, 1, true, "mxfp8").favoring("cuda_gemv_mxfp8_narrow");
     let p121 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &gb10).unwrap();
     let p120 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &dev).unwrap();
+    let p120_m = lower_plan(SM120, 1, &[1024, 1024], 4096, true, 0);
     assert!(step_text(&p121.steps[0]).contains("#define MN_LOAD 1\n"));
-    assert!(step_text(&p120.steps[0]).contains("#define MN_LOAD 0\n"));
+    assert!(step_text(&p120.steps[0]).contains("#define MN_LOAD 1\n"));
+    assert!(step_text(&p120_m.steps[0]).contains("#define MN_LOAD 0\n"));
 }
 
 #[test]

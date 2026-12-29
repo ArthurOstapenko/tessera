@@ -3,8 +3,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tessera_tasks::Error;
-use tessera_tasks::api::*;
+use tessera_tasks::{Error, api::*};
 
 #[derive(Default)]
 pub(crate) struct Engine(Arc<AtomicBool>);
@@ -69,9 +68,10 @@ impl Speech for Engine {
 
     fn open_clauses(
         &self,
-        _: Option<&str>,
+        voice: Option<&str>,
         _: SpeechParams,
     ) -> Result<Box<dyn SpeechClauses>, Error> {
+        voice.map_or(Ok(()), |_| Err("unknown voice"))?;
         if self.0.swap(true, Ordering::AcqRel) {
             return Err("no free speech slot".into());
         }

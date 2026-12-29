@@ -221,6 +221,139 @@ fn mix_pmul1x_reg_cuda() {
 }
 
 #[test]
+fn reg_gu_k4_selection() {
+    let (p121, p120) = (
+        tessera_rule_cases::testing::trellis::gb10(),
+        sm120("NVIDIA RTX PRO 6000", 188, 1792e9),
+    );
+    let g = moe_graph(
+        moe_spec([512, 16, 1536, 1536], [true, true], None, true),
+        None,
+    );
+    for (form, entry) in [
+        ("trellis_k4_pmul1x_f16", "dec_fc1_gu_k4_pmul1x_f16_v3"),
+        ("trellis_k4_mul1_f16", "dec_fc1_gu_k4_mul1_f16_v3"),
+    ] {
+        let mut d121 = moe_dev(&p121, Compute::Bf16, form, true);
+        let p_tma = low(&g, 16, &d121);
+        assert!(has_def(&p_tma, entry, "#define DEC_TMA 1"), "{form}");
+        assert!(!has_def(&p_tma, entry, "#define DEC_REG_GU 1"), "{form}");
+        assert_eq!(smem_of(&p_tma, entry), Some(20_496), "{form}");
+        assert!(
+            d121.knobs.set("picked_trellis_decode:reg_gu", 2).is_err(),
+            "{form}"
+        );
+        set_dec(&mut d121, &[("reg_gu", 1), ("fc1_gu_min_blocks", 4)]);
+        let p_reg = low(&g, 16, &d121);
+        assert!(has_def(&p_reg, entry, "#define DEC_REG_GU 1"), "{form}");
+        assert!(!has_def(&p_reg, entry, "#define DEC_TMA 1"), "{form}");
+        assert!(
+            has_def(&p_reg, entry, "#define DEC_FC1_GU_WIDE_BLK 4"),
+            "{form}"
+        );
+        assert_eq!(smem_of(&p_reg, entry), Some(8_256), "{form}");
+        let mut d120 = moe_dev(&p120, Compute::Bf16, form, true);
+        set_dec(&mut d120, &[("reg_gu", 1)]);
+        let p120_reg = low(&g, 16, &d120);
+        assert!(has_def(&p120_reg, entry, "#define DEC_REG_GU 1"), "{form}");
+        assert_eq!(smem_of(&p120_reg, entry), Some(8_256), "{form}");
+    }
+    // Non-K2=8 widths ignore reg_gu and stay on TMA.
+    for (form, entry) in [
+        ("trellis_k3_pmul1x_f16", "dec_fc1_gu_k3_pmul1x_f16_v3"),
+        ("trellis_k4p5_pmul1x_f16", "dec_fc1_gu_k4p5_pmul1x_f16_v3"),
+    ] {
+        let mut d = moe_dev(&p121, Compute::Bf16, form, true);
+        set_dec(&mut d, &[("reg_gu", 1)]);
+        let p = low(&g, 16, &d);
+        assert!(has_def(&p, entry, "#define DEC_TMA 1"), "{form}");
+        assert!(!has_def(&p, entry, "#define DEC_REG_GU 1"), "{form}");
+        let want_smem = if form.contains("k4p5") {
+            22_544
+        } else {
+            20_496
+        };
+        assert_eq!(smem_of(&p, entry), Some(want_smem), "{form}");
+    }
+}
+
+#[test]
+fn sm121_k4_dispatch() {
+    let p121 = tessera_rule_cases::testing::trellis::gb10();
+    let g = moe_graph(
+        moe_spec([512, 16, 1536, 1536], [true, true], None, true),
+        None,
+    );
+    let dev = moe_dev(&p121, Compute::Bf16, "trellis_k4_pmul1x_f16", true);
+    let (fc1, gu, dn) = (
+        "dec_fc1_k4_pmul1x_f16_v3",
+        "dec_fc1_gu_k4_pmul1x_f16_v3",
+        "dec_down_s_k4_pmul1x_f16_v3",
+    );
+    // rows=1..8 use chunk=3 FC1 and 5-CTA reg8 down.
+    for m in [1u64, 5, 8] {
+        let p = low(&g, m, &dev);
+        assert!(plan_entries(&p).contains(&fc1), "m={m}");
+        assert!(has_def(&p, fc1, "#define DEC_TMA 1"), "m={m}");
+        assert!(has_def(&p, fc1, "#define DEC_CHUNK 3"), "m={m}");
+        assert!(!has_def(&p, fc1, "FC1_K3_BLK 2"), "m={m}");
+        assert_eq!(smem_of(&p, fc1), Some(22_544), "m={m}");
+        assert!(has_def(&p, dn, "#define DEC_REG8 1"), "m={m}");
+        assert!(has_def(&p, dn, "#define DEC_REG_DOWN_BLK 5"), "m={m}");
+        assert_eq!(smem_of(&p, dn), Some(8_192), "m={m}");
+    }
+    // rows>=9 hit exp_gu_ctas>=1500 and use 4-CTA fused GU.
+    for m in [9u64, 24] {
+        let p = low(&g, m, &dev);
+        assert!(plan_entries(&p).contains(&gu), "m={m}");
+        assert!(has_def(&p, gu, "#define DEC_TMA 1"), "m={m}");
+        assert!(!has_def(&p, gu, "#define DEC_REG_GU 1"), "m={m}");
+        assert_eq!(smem_of(&p, gu), Some(20_496), "m={m}");
+        assert!(has_def(&p, dn, "#define DEC_REG_DOWN_BLK 5"), "m={m}");
+    }
+    // reg8=0 TMA down omits wide_min_blocks=2 and stays <=24 KiB.
+    let mut d_tma_dn = dev;
+    set_dec(&mut d_tma_dn, &[("reg8", 0)]);
+    let p_dn = low(&g, 9, &d_tma_dn);
+    assert!(has_def(&p_dn, dn, "#define DEC_TMA 1"));
+    assert!(!has_def(&p_dn, dn, "K3_BLK 2"));
+    assert_eq!(smem_of(&p_dn, dn), Some(20_496));
+}
+
+#[test]
+fn reg_gu_k4_cuda() {
+    let fnames = ["trellis_k4_pmul1x_f16", "trellis_k4_mul1_f16"];
+    let gu_tma = [
+        ("fc1_split_k", 1),
+        ("fused_gu_books", 1),
+        ("fused_gu_min_rows", 1),
+        ("fused_gu_min_ctas", 0),
+        ("tma", 1),
+        ("reg_gu", 0),
+    ];
+    let gu_reg = [
+        ("fc1_split_k", 1),
+        ("fused_gu_books", 1),
+        ("fused_gu_min_rows", 1),
+        ("fused_gu_min_ctas", 0),
+        ("reg_gu", 1),
+    ];
+    let r2 = [
+        ("reg_fc1", 2),
+        ("fc1_split_k", 1),
+        ("fused_gu_min_rows", 999),
+    ];
+    run_cases(
+        0x7E60_4416,
+        [8, 4, 512, 384],
+        &fnames,
+        &[1, 4, 16],
+        &[&gu_tma, &gu_reg, &r2],
+        false,
+    );
+}
+
+#[test]
 fn uniform_reg_fc1_cuda() {
     let fnames = [
         "trellis_k2_pmul1x_f16",

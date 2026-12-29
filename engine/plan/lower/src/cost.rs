@@ -9,7 +9,7 @@ use crate::{Plan, Step};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{Error, ErrorKind};
+use std::io::{Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
@@ -27,7 +27,7 @@ const VERSION: u32 = 1;
 pub struct Secs(pub f64);
 
 /// One device's timed launches, by kernel name.
-#[derive(Serialize, Deserialize, Clone, Debug, derive_more::PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, derive_more::PartialEq)]
 pub struct Device {
     /// The hardware that ran the samples.
     pub name: String,
@@ -84,7 +84,7 @@ pub struct Device {
     #[serde(skip)]
     legacy: Vec<(String, u64)>,
     /// Where kept rows lie.
-    #[serde(skip, default = "dense")]
+    #[serde(skip)]
     pub kept: &'static dyn Layout,
     /// Shared paged KV row capacity across all slots.
     #[serde(skip)]
@@ -170,44 +170,6 @@ fn model(name: &str, fit: Option<Fit>, platform: &LowerPlatform) -> Option<Arc<d
     .map(Arc::from)
 }
 
-fn dense() -> &'static dyn Layout {
-    tessera_codegen::kept::DENSE
-}
-
-impl Default for Device {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            fit: None,
-            model: None,
-            cluster: Cluster::default(),
-            ranks: Vec::new(),
-            parts: Vec::new(),
-            rank: 0,
-            platform: LowerPlatform::default(),
-            timed: Timings::default(),
-            host: Timings::default(),
-            favor: None,
-            require_favored: false,
-            barred: Vec::new(),
-            scoped: Vec::new(),
-            made: Vec::new(),
-            pins: Pins::default(),
-            compute: Compute::default(),
-            knobs: Knobs::default(),
-            legacy: Vec::new(),
-            kept: dense(),
-            kept_rows: None,
-            kept_alloc_rows: None,
-            index_rows: None,
-            config: None,
-            generation: 0,
-            memo: RefCell::default(),
-            model_memo: RefCell::default(),
-        }
-    }
-}
-
 /// The platform of the GPU `settings` picks, if it opens.
 pub type Ask = fn(&Settings) -> Option<LowerPlatform>;
 
@@ -272,11 +234,13 @@ impl Device {
     /// The samples stored for `platform`, or a guess.
     pub fn stored(platform: impl Into<LowerPlatform>, settings: &Settings) -> Result<Self, Error> {
         let platform = platform.into();
-        let loaded = Self::path(settings, &platform).map(|p| Self::load(&p));
-        let mut device = match loaded {
-            Some(Err(e)) if e.kind() == ErrorKind::NotFound => Self::guess(settings),
-            Some(loaded) => loaded?,
+        let mut device = match Self::path(settings, &platform) {
             None => Self::guess(settings),
+            Some(path) => match Self::load(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Self::guess(settings),
+                Err(e) => return Err(Error::new(e.kind(), format!("{}: {e}", path.display()))),
+                Ok(device) => device,
+            },
         };
         // A runner runs one zone.
         device.cluster.zones.truncate(1);
@@ -359,10 +323,15 @@ impl Device {
     }
 
     fn changed(mut self) -> Self {
+        self.touch();
+        self
+    }
+
+    /// A fresh generation, with no estimates kept.
+    fn touch(&mut self) {
         self.generation = fresh();
         self.memo.get_mut().clear();
         self.model_memo.get_mut().clear();
-        self
     }
 
     /// Changes with anything that could alter a plan.
@@ -748,9 +717,7 @@ impl Device {
 
     /// Adds timed launches. A launch timed before is replaced.
     pub fn fit<'a>(&mut self, samples: impl IntoIterator<Item = (&'a Step, f64)>) {
-        self.generation = fresh();
-        self.memo.get_mut().clear();
-        self.model_memo.get_mut().clear();
+        self.touch();
         let timed = samples
             .into_iter()
             .map(|(s, seconds)| (s.kernel.name(), sample(s, seconds)));
@@ -759,9 +726,7 @@ impl Device {
 
     /// Adds cold times for launches already sampled warm.
     pub fn fit_cold<'a>(&mut self, samples: impl IntoIterator<Item = (&'a Step, f64)>) {
-        self.generation = fresh();
-        self.memo.get_mut().clear();
-        self.model_memo.get_mut().clear();
+        self.touch();
         let timed = samples
             .into_iter()
             .map(|(s, seconds)| (s.kernel.name(), sample(s, seconds)));
@@ -778,11 +743,23 @@ impl Device {
         self.timed.noisy(above)
     }
 
+    /// Writes a temporary file, then renames it over `path`.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string(&(VERSION, self))?)
+        let text = serde_json::to_string(&(VERSION, self))?;
+        let tmp = path.with_added_extension(format!("{}.{}.tmp", std::process::id(), fresh()));
+        let saved = std::fs::File::create(&tmp)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        saved
     }
 
     /// A stored device. Another version's file is invalid data.

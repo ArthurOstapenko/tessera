@@ -23,7 +23,7 @@ fn responses_crud_and_chain() {
     let req = json!({
         "model": "m", "instructions": "be brief", "input": "hi", "max_output_tokens": 2,
         "text": {"format": {"type": "json_schema", "name": "ans", "schema": {"type": "object"}}},
-        "metadata": {"k": "v"}
+        "metadata": {"k": "v"}, "stream": null
     });
     let post = |b| send_json((&slot, &store), "POST", "/v1/responses", Some(b));
     let get = |p: &str| send_json((&slot, &store), "GET", p, None);

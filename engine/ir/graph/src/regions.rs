@@ -343,7 +343,7 @@ key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias, tree, slot_bi
 key_fields!(Conv { tree } counts { dilation } kept { state });
 key_fields!(Delta { scale, tree } counts { householder } kept { state });
 key_fields!(Ssm {} counts {} kept { state });
-key_fields!(GroupIndex { theta, eps, tree } counts { ratio, rope, group_topk, candidate_topk } kept { raw_state, group_cache });
+key_fields!(GroupIndex { theta, eps, tree, layer_norm, rope_leading, include_complete_cur } counts { ratio, rope, group_topk, candidate_topk } kept { raw_state, group_cache });
 key_fields!(Hca { scale, eps } counts { ratio, window, rope } kept { state });
 key_fields!(PoolKv { eps } counts { ratio } kept { state });
 key_fields!(SparseIndex { has_cand, ragged } counts { ratio, topk, cand_topk, block_size, cand_off } kept {});

@@ -28,16 +28,20 @@ tessera_lower::knob_table! {
     rn, knob 1..=4, unset;
     min_blocks = 4, knob 1..=8;
     mix_min_blocks, knob 1..=8, unset;
+    mix_min_blocks = 2, chip "sm_120";
     mix_min_blocks = 2, chip "sm_121";
     evict, knob 0..=2, unset;
     rn = 1, chip "sm_121";
+    evict = 2, chip "sm_120";
     evict = 2, chip "sm_121";
     grp_min_rows = 49, knob 0..=1024;
     grp_max_rpe = 0, knob 0..=64;
+    grp_max_rpe = 6, chip "sm_120";
     grp_max_rpe = 6, chip "sm_121";
     grp_warps = 4, knob 1..=8;
     grp_min_blocks = 4, knob 1..=8;
     grp_rn = 1, knob 1..=8;
+    grp_rn = 4, chip "sm_120";
     grp_rn = 4, chip "sm_121";
 }
 

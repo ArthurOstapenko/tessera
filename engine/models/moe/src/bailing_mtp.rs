@@ -12,6 +12,7 @@ use tessera_trace::{
 pub fn config(target: &Config) -> Config {
     let at = target.base.stack.layers as usize;
     let mut c = target.clone();
+    c.index = None;
     c.base.stack.layers = 1;
     c.base.stack.steps = Steps::Plain;
     c.base.stack.taps.clear();

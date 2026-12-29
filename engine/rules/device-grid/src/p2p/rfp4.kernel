@@ -4,99 +4,14 @@
 
 #if P2P_FP4_WIRE == 4
 
-struct Fp8Blk {
-    uint2 lo;
-    u32 hi;
-    u16 s;
-};
-
-TESSERA_FN float lm6_val(u32 code) {
-    static constexpr float LUT[32] = {
-        0.01022f, 0.03066f, 0.05111f, 0.07160f, 0.09214f, 0.11274f, 0.13341f, 0.15418f,
-        0.17506f, 0.19608f, 0.21727f, 0.23865f, 0.26026f, 0.28215f, 0.30436f, 0.32694f,
-        0.34998f, 0.37355f, 0.39775f, 0.42271f, 0.44858f, 0.47555f, 0.50388f, 0.53387f,
-        0.56597f, 0.60076f, 0.63911f, 0.68233f, 0.73254f, 0.79367f, 0.87420f, 1.00000f
-    };
-    float v = LUT[code & 31u];
-    return (code & 32u) ? -v : v;
-}
-
-TESSERA_FN u32 enc_lm6(float x) {
-    static constexpr float THR[31] = {
-        0.02044f, 0.04089f, 0.06136f, 0.08187f, 0.10244f, 0.12307f, 0.14379f, 0.16462f,
-        0.18557f, 0.20668f, 0.22796f, 0.24946f, 0.27121f, 0.29325f, 0.31565f, 0.33846f,
-        0.36176f, 0.38565f, 0.41023f, 0.43564f, 0.46207f, 0.48971f, 0.51887f, 0.54992f,
-        0.58337f, 0.61994f, 0.66072f, 0.70743f, 0.76310f, 0.83393f, 0.93710f
-    };
-    u32 sign = (x < 0.0f) ? 32u : 0u;
-    float v = fabsf(x);
-    u32 idx = 0u;
-    if (v >= THR[15]) idx += 16u;
-    if (v >= THR[idx + 7u]) idx += 8u;
-    if (v >= THR[idx + 3u]) idx += 4u;
-    if (v >= THR[idx + 1u]) idx += 2u;
-    if (idx < 31u && v >= THR[idx]) idx += 1u;
-    return sign | idx;
-}
-
-TESSERA_FN float4 unpack_lm6x4(u32 lo16, u32 hi8, float sc) {
-    u32 c0 = (lo16 & 0xFu) | ((hi8 & 3u) << 4u);
-    u32 c1 = ((lo16 >> 4u) & 0xFu) | (((hi8 >> 2u) & 3u) << 4u);
-    u32 c2 = ((lo16 >> 8u) & 0xFu) | (((hi8 >> 4u) & 3u) << 4u);
-    u32 c3 = ((lo16 >> 12u) & 0xFu) | (((hi8 >> 6u) & 3u) << 4u);
-    return make_float4(lm6_val(c0) * sc, lm6_val(c1) * sc, lm6_val(c2) * sc, lm6_val(c3) * sc);
-}
-
-TESSERA_FN float lm6_err4(float4 v, u32 lo16, u32 hi8, float sc) {
-    float4 u = unpack_lm6x4(lo16, hi8, sc);
-    float d0 = v.x - u.x, d1 = v.y - u.y, d2 = v.z - u.z, d3 = v.w - u.w;
-    return d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
-}
-
-TESSERA_FN float try_lm6(float4 v0, float4 v1, float4 v2, float4 v3, float raw_sc, Fp8Blk& out) {
-    u16 s = prim::to_fp16(raw_sc);
-    float sc = prim::from_fp16(s);
-    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    u32 c[16] = {
-        enc_lm6(v0.x * inv), enc_lm6(v0.y * inv), enc_lm6(v0.z * inv), enc_lm6(v0.w * inv),
-        enc_lm6(v1.x * inv), enc_lm6(v1.y * inv), enc_lm6(v1.z * inv), enc_lm6(v1.w * inv),
-        enc_lm6(v2.x * inv), enc_lm6(v2.y * inv), enc_lm6(v2.z * inv), enc_lm6(v2.w * inv),
-        enc_lm6(v3.x * inv), enc_lm6(v3.y * inv), enc_lm6(v3.z * inv), enc_lm6(v3.w * inv),
-    };
-    u32 l0 = 0u, l1 = 0u, h = 0u;
-#pragma unroll
-    for (u32 i = 0u; i < 8u; i++) {
-        l0 |= (c[i] & 0xFu) << (i * 4u);
-        l1 |= (c[i + 8u] & 0xFu) << (i * 4u);
-    }
-#pragma unroll
-    for (u32 i = 0u; i < 16u; i++) h |= ((c[i] >> 4u) & 3u) << (i * 2u);
-    out = {make_uint2(l0, l1), h, s};
-    return lm6_err4(v0, l0, h, sc) + lm6_err4(v1, l0 >> 16u, h >> 8u, sc) +
-           lm6_err4(v2, l1, h >> 16u, sc) + lm6_err4(v3, l1 >> 16u, h >> 24u, sc);
-}
+using Fp8Blk = p2p_fp4::Lm6Blk;
 
 TESSERA_FN Fp8Blk pack_fp8_blk(float4 v0, float4 v1, float4 v2, float4 v3) {
-    p2p_fp4::flip16(v0, v1, v2, v3);
-    p2p_fp4::fwht16(v0, v1, v2, v3);
-    float amax = fmaxf(fmaxf(p2p_fp4::max_abs4(v0), p2p_fp4::max_abs4(v1)),
-                       fmaxf(p2p_fp4::max_abs4(v2), p2p_fp4::max_abs4(v3)));
-    float rms = sqrtf((p2p_fp4::sum_sq4(v0) + p2p_fp4::sum_sq4(v1) +
-                       p2p_fp4::sum_sq4(v2) + p2p_fp4::sum_sq4(v3)) * 0.0625f);
-    Fp8Blk br, ba;
-    float er = try_lm6(v0, v1, v2, v3, rms * 3.881392f, br);
-    float ea = try_lm6(v0, v1, v2, v3, amax, ba);
-    return (ea < er) ? ba : br;
+    return p2p_fp4::pack_lm6(v0, v1, v2, v3);
 }
 
 TESSERA_FN void unpack_fp8_blk(Fp8Blk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
-    float sc = prim::from_fp16(blk.s) * 0.0625f;
-    v0 = unpack_lm6x4(blk.lo.x, blk.hi, sc);
-    v1 = unpack_lm6x4(blk.lo.x >> 16u, blk.hi >> 8u, sc);
-    v2 = unpack_lm6x4(blk.lo.y, blk.hi >> 16u, sc);
-    v3 = unpack_lm6x4(blk.lo.y >> 16u, blk.hi >> 24u, sc);
-    p2p_fp4::fwht16(v0, v1, v2, v3);
-    p2p_fp4::flip16(v0, v1, v2, v3);
+    p2p_fp4::unpack_lm6(blk, v0, v1, v2, v3);
 }
 
 #define FP8_CHUNK_BYTES ((ulong)896)

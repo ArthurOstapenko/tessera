@@ -78,7 +78,7 @@ tessera_lower::knob_table! {
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     direct_stage, knob 0..=1, dynamic;
     split_phase = 1, knob 0..=1;
-    wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4"];
+    wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4", "lm6"];
     wire_fp4_ops = 0, knob 0..=2;
     min_blocks, knob 1..=16, unset;
 }
@@ -148,6 +148,7 @@ pub struct Arx<D: Device> {
     move_fwd: D::Kernel,
     split: Option<SplitKernels<D>>,
     fp4: Option<Fp4Kernels<D>>,
+    wire_fp4: u8,
     state: DeviceBuffer<D>,
     blocks: DeviceBuffer<D>,
     max_grid_cap: u32,
@@ -288,6 +289,7 @@ where
             move_fwd,
             split,
             fp4,
+            wire_fp4: resolved.wire_fp4,
             state,
             blocks,
             max_grid_cap: resolved.max_grid_cap,
@@ -406,11 +408,12 @@ where
         let ranks = self.mem.ranks as usize;
         let two_shot = self.mem.mesh || ranks == 4;
         let fp4_two = wire == DType::Fp8 && self.fp4.as_ref().is_some_and(|k| k.two.is_some());
+        let fp4_mode = if fp4_two { self.wire_fp4 } else { 0 };
         let elem_bytes = if bf16 { 2 } else { 4 };
         let total_bytes = len
             .checked_mul(elem_bytes)
             .ok_or_else(|| Error::Plan("arx sum byte size overflow".into()))?;
-        let first = sum_chunk_fit(len, wire, ranks, two_shot, self.two_shot_bytes, fp4_two);
+        let first = sum_chunk_fit(len, wire, ranks, two_shot, self.two_shot_bytes, fp4_mode);
         let src_base = if first.0 < len && forward_overlap(from, to, total_bytes as u64) {
             self.launch_move_fwd(from, to, total_bytes as u64)?;
             to
@@ -428,7 +431,7 @@ where
                     ranks,
                     two_shot,
                     self.two_shot_bytes,
-                    fp4_two,
+                    fp4_mode,
                 )
             };
             let off_b = (off * elem_bytes) as u64;
@@ -608,7 +611,7 @@ where
         };
         let fp4 = wire == DType::Fp8 && self.fp4.as_ref().is_some_and(|k| k.rs.is_some());
         let fit = if fp4 {
-            fp4_send_fit(ranks)
+            fp4_send_fit(ranks, self.wire_fp4)
         } else {
             send_fit(wire, ranks)
         };
@@ -661,7 +664,7 @@ where
         let fp4 = wire == DType::Fp8 && pipelined && self.fp4.is_some();
         let max_part = match (pipelined, fp4, wire) {
             (true, true, _) => {
-                let cap = (fp4_elems(ArxLink::SLOT_BYTES) / part_align) * part_align;
+                let cap = (fp4_elems(ArxLink::SLOT_BYTES, self.wire_fp4) / part_align) * part_align;
                 balanced_part(part, cap, part_align)
             }
             (true, false, _) => {
@@ -684,7 +687,7 @@ where
             }
             let use_fp4 = fp4 && use_pipe;
             let wbytes = if use_fp4 {
-                fp4_bytes(n)
+                fp4_bytes(n, self.wire_fp4)
             } else {
                 wire_bytes(wire, n)
             };

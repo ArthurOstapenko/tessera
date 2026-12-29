@@ -252,7 +252,7 @@ fn tree_pick_rows(
     commit = tpool_commit,
     shape = Shape::Line(1),
     load = tpool_load,
-    load_key = tessera_lower::load_key(((self.p.seqs, self.p.rows, self.p.context, self.p.ratio, self.p.dim, self.p.rope, self.p.keeping as u8), (self.p.kept.name(), self.g_form.name()))),
+    load_key = tessera_lower::load_key(((self.p.seqs, self.p.rows, self.p.context, self.p.ratio, self.p.dim, self.p.rope, self.p.keeping as u8), ((self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.kept.name(), self.g_form.name()))),
     no_spare,
     unproven,
 )]
@@ -291,7 +291,13 @@ fn tpool_accepts(k: &TreePoolStep, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn tpool_source(k: &TreePoolStep) -> Source {
-    pool_source_of(true, (k.p.ratio, k.p.dim, k.p.rope), k.p.kept, k.g_form)
+    pool_source_of(
+        true,
+        (k.p.ratio, k.p.dim, k.p.rope),
+        k.p.kept,
+        k.g_form,
+        (k.p.layer_norm, k.p.rope_leading, k.p.include_complete_cur),
+    )
 }
 
 fn push_kept_tail(
@@ -407,7 +413,13 @@ fn tpick_key(k: &TreePickStep) -> u64 {
     let p = k.p;
     tessera_lower::load_key((
         (p.seqs, p.rows, p.context, p.ratio, k.heads, p.dim, p.rope),
-        (k.group_topk, k.cand_topk, p.kept.name(), k.g_form.name()),
+        (
+            (p.layer_norm, p.rope_leading, p.include_complete_cur),
+            k.group_topk,
+            k.cand_topk,
+            p.kept.name(),
+            k.g_form.name(),
+        ),
     ))
 }
 
@@ -466,7 +478,12 @@ fn tpick_load(k: &TreePickStep, _: usize) -> Option<Load> {
 /// Proposes portable tree-verify group indexer drafts for `at`.
 fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::GroupIndex = tree.site(at)?;
-    if !site.cfg.tree || tree.keeping() == Keeping::Stores {
+    if site.cfg.layer_norm
+        || site.cfg.rope_leading
+        || site.cfg.include_complete_cur
+        || !site.cfg.tree
+        || tree.keeping() == Keeping::Stores
+    {
         return None;
     }
     let state @ ([_, gk], _) = site.state?;

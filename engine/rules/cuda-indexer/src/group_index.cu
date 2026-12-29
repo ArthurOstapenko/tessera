@@ -16,13 +16,40 @@ static __device__ __forceinline__ int gi_find_row(
     return -1;
 }
 
+static __device__ __forceinline__ float gi_store_pooled(
+    float pooled, float* s_pool, void* grp, u64 dst, u32 d, u32 dim,
+    u32 kv_bf16, u32 g_bf16) {
+    if (GI_LAYER_NORM && kv_bf16) pooled = gi_round_f(pooled, 1u);
+    if (dim <= 128u) s_pool[d] = pooled;
+    else gi_store_f(grp, dst + d, pooled, g_bf16);
+    return pooled * pooled;
+}
+
 static __device__ __forceinline__ void gi_norm_rope_group(
     float* s_pool, float* s_sum, void* grp, u64 dst, const void* kn,
     u32 tid, u32 dim, u32 start, u32 rope, u32 base_p, u32 kn_bf16, u32 g_bf16,
-    float eps, float theta, float local_sq) {
+    float eps, float theta, float local_sq, u32 kv_bf16) {
     float inv = 1.0f;
+    float mean = 0.0f;
     bool do_norm = (eps >= 0.0f);
     if (do_norm) {
+#if GI_LAYER_NORM
+        prim::block_sync();
+        float sum = 0.0f;
+        for (u32 d = tid; d < dim; d += 128u) {
+            sum += dim <= 128u ? s_pool[d] : gi_load_f(grp, dst + d, g_bf16);
+        }
+        for (u32 o = 16u; o > 0u; o >>= 1u) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
+        if ((tid & 31u) == 0u) s_sum[tid >> 5u] = sum;
+        prim::block_sync();
+        mean = (s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / float(dim);
+        prim::block_sync();
+        local_sq = 0.0f;
+        for (u32 d = tid; d < dim; d += 128u) {
+            float v = (dim <= 128u ? s_pool[d] : gi_load_f(grp, dst + d, g_bf16)) - mean;
+            local_sq += v * v;
+        }
+#endif
         for (u32 o = 16u; o > 0u; o >>= 1u) local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, o);
         if ((tid & 31u) == 0u) s_sum[tid >> 5u] = local_sq;
         prim::block_sync();
@@ -30,9 +57,11 @@ static __device__ __forceinline__ void gi_norm_rope_group(
     } else {
         prim::block_sync();
     }
-    for (u32 d = tid; d < start; d += 128u) {
+    for (u32 d = tid; d < dim; d += 128u) {
+        if (d >= start && d < start + rope) continue;
         float base_v = (dim <= 128u) ? s_pool[d] : gi_load_f(grp, dst + d, g_bf16);
-        float out_v = do_norm ? (base_v * inv * gi_load_f(kn, d, kn_bf16)) : base_v;
+        float out_v = do_norm ? (GI_LAYER_NORM ? (base_v - mean) * inv * gi_load_f(kn, d, kn_bf16) + gi_load_f(kn, dim + d, kn_bf16) : base_v * inv * gi_load_f(kn, d, kn_bf16)) : base_v;
+        if (GI_LAYER_NORM && kv_bf16 && do_norm) out_v = gi_round_f(out_v, 1u);
         if (do_norm || dim <= 128u) gi_store_f(grp, dst + d, out_v, g_bf16);
     }
     float gpos = float(base_p);
@@ -42,8 +71,12 @@ static __device__ __forceinline__ void gi_norm_rope_group(
         u32 i1 = i0 + 1u;
         float b0 = (dim <= 128u) ? s_pool[i0] : gi_load_f(grp, dst + i0, g_bf16);
         float b1 = (dim <= 128u) ? s_pool[i1] : gi_load_f(grp, dst + i1, g_bf16);
-        float x0 = do_norm ? (b0 * inv * gi_load_f(kn, i0, kn_bf16)) : b0;
-        float x1 = do_norm ? (b1 * inv * gi_load_f(kn, i1, kn_bf16)) : b1;
+        float x0 = do_norm ? (GI_LAYER_NORM ? (b0 - mean) * inv * gi_load_f(kn, i0, kn_bf16) + gi_load_f(kn, dim + i0, kn_bf16) : b0 * inv * gi_load_f(kn, i0, kn_bf16)) : b0;
+        float x1 = do_norm ? (GI_LAYER_NORM ? (b1 - mean) * inv * gi_load_f(kn, i1, kn_bf16) + gi_load_f(kn, dim + i1, kn_bf16) : b1 * inv * gi_load_f(kn, i1, kn_bf16)) : b1;
+        if (GI_LAYER_NORM && kv_bf16 && do_norm) {
+            x0 = gi_round_f(x0, 1u);
+            x1 = gi_round_f(x1, 1u);
+        }
         float ang = gpos * powf(theta, -float(pr << 1u) / float(rope));
         float sn, cs;
         __sincosf(ang, &sn, &cs);
@@ -60,7 +93,7 @@ static __device__ __forceinline__ void gi_pool_write_group(
     u32 kn_bf16, u32 g_bf16, float eps, float theta, bool contig,
     float* s_sum, float* s_pool, const int* s_row_idx) {
     u32 tid = threadIdx.x;
-    u32 start = dim - rope;
+    u32 start = GI_ROPE_LEADING ? 0u : dim - rope;
     u32 base_p = g * ratio;
     float local_sq = 0.0f;
     for (u32 d = tid; d < dim; d += 128u) {
@@ -105,14 +138,12 @@ static __device__ __forceinline__ void gi_pool_write_group(
             sum_e += e;
             acc += e * kv_v;
         }
-        float pooled = acc / sum_e;
-        if (dim <= 128u) s_pool[d] = pooled;
-        else gi_store_f(grp, dst + d, pooled, g_bf16);
-        local_sq += pooled * pooled;
+        local_sq += gi_store_pooled(
+            acc / sum_e, s_pool, grp, dst, d, dim, kv_bf16, g_bf16);
     }
     gi_norm_rope_group(
         s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, base_p, kn_bf16, g_bf16, eps, theta,
-        local_sq);
+        local_sq, kv_bf16);
 }
 
 #define GI_POOL_THREADS 128
@@ -261,7 +292,7 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
         }
         prim::block_sync();
     }
-    u32 start = dim - rope;
+    u32 start = GI_ROPE_LEADING ? 0u : dim - rope;
     __shared__ float s_sum[4];
     __shared__ float s_pool[128];
     for (u32 r = 0u; r < rows; r++) {
@@ -294,14 +325,12 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
                     sum_e += e;
                     acc += e * raw_out[kb + d];
                 }
-                float pooled = acc / sum_e;
-                if (dim <= 128u) s_pool[d] = pooled;
-                else gi_store_f(grp, dst + d, pooled, g_bf16);
-                local_sq += pooled * pooled;
+                local_sq += gi_store_pooled(
+                    acc / sum_e, s_pool, grp, dst, d, dim, kv_bf16, g_bf16);
             }
             gi_norm_rope_group(
                 s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, g * ratio, kn_bf16, g_bf16, eps,
-                theta, local_sq);
+                theta, local_sq, kv_bf16);
             prim::block_sync();
         }
     }
@@ -321,36 +350,38 @@ static __device__ __forceinline__ void gi_topk_body(
     u32 m = m0 + lm;
     u32 tid = threadIdx.x;
     u32 cur_g = positions[m] / ratio;
-    u32 complete = (cur_g < max_groups) ? cur_g : max_groups;
+    u32 complete = gi_complete(positions[m], ratio, max_groups);
+    u32 tail = GI_INCLUDE_COMPLETE_CUR ? (positions[m] + 1u) % ratio : ratio;
     u32* dst = out + u64(m) * u64(cand_topk);
-    if (complete < group_topk) {
-        u32 total_g = complete + 1u;
-        u32 written = total_g * ratio;
+    if (!gi_sparse(complete, group_topk)) {
+        u32 total_g = complete + (tail != 0u);
+        u32 written = complete * ratio + tail;
         for (u32 i = tid; i < total_g; i += 256u) {
             u32 g = (i < complete) ? i : cur_g;
             u32 base = i * ratio;
-            for (u32 sub = 0u; sub < ratio; sub++) {
+            for (u32 sub = 0u; sub < (i < complete ? ratio : tail); sub++) {
                 if (base + sub < cand_topk) dst[base + sub] = g * ratio + sub;
             }
         }
         for (u32 i = written + tid; i < cand_topk; i += 256u) dst[i] = 0xFFFFFFFFu;
         return;
     }
-    u32 valid_end = group_topk * ratio;
+    u32 valid_end = GI_INCLUDE_COMPLETE_CUR ? group_topk * ratio + tail : group_topk * ratio;
     if (valid_end < cand_topk) {
         for (u32 i = valid_end + tid; i < cand_topk; i += 256u) dst[i] = 0xFFFFFFFFu;
         prim::block_sync();
     }
-    u32 take = (group_topk > 1u) ? (group_topk - 1u) : 0u;
+    u32 take = GI_INCLUDE_COMPLETE_CUR ? group_topk : (group_topk > 1u) ? (group_topk - 1u) : 0u;
     bool vec4_out = (ratio == 4u) && ((reinterpret_cast<u64>(dst) & 15ull) == 0ull);
     auto emit = [&](u32 slot_i, u32 g) {
         u32 base = slot_i * ratio;
-        if (vec4_out && base + 4u <= cand_topk) {
+        u32 count = GI_INCLUDE_COMPLETE_CUR && slot_i == take ? tail : ratio;
+        if (vec4_out && count == 4u && base + 4u <= cand_topk) {
             u32 g4 = g << 2u;
             *reinterpret_cast<uint4*>(dst + base) = make_uint4(g4, g4 + 1u, g4 + 2u, g4 + 3u);
             return;
         }
-        for (u32 sub = 0u; sub < ratio; sub++) {
+        for (u32 sub = 0u; sub < count; sub++) {
             if (base + sub < cand_topk) dst[base + sub] = g * ratio + sub;
         }
     };

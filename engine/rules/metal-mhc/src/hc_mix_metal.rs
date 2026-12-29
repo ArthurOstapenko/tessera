@@ -19,6 +19,7 @@ const LACKS: &[Backend] = Backend::Metal.others();
 tessera_lower::knob_table! {
     kernel "metal_hc_up_mix" as UpTune;
     nax_min_rows = 24, knob 1..=4096;
+    wide_min_rows = 128, knob 64..=4096;
 }
 
 crate::metal_module! {
@@ -317,11 +318,12 @@ fn propose_up_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<D
     u32::try_from(k).ok()?;
     let target = plan_target(tree, rows);
     let tune = port.tune(&tree.knobs, &target);
-    let wide = rows >= 513
+    let up_tune = UpTune::at(&tree.knobs, target);
+    let wide = rows >= up_tune.wide_min_rows()
         && hidden >= NAX_BN
-        && rows.div_ceil(64) * hidden.div_ceil(NAX_BN) >= (tree.units * 4).max(64);
+        && rows.div_ceil(64) * hidden.div_ceil(NAX_BN) >= (tree.units / 2).max(64);
     let bm = if wide { 64 } else { 16 };
-    let nax_ok = rows >= UpTune::at(&tree.knobs, target).nax_min_rows()
+    let nax_ok = rows >= up_tune.nax_min_rows()
         && compute == Some(Compute::Bf16)
         && tree.tensor_ops
         && tree.msl_bfloat

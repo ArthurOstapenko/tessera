@@ -1,5 +1,6 @@
 //! Compiled pipelines, shared in the process and kept on disk.
 
+use super::lock;
 use crate::Error;
 use crate::cache::{self, CacheKey};
 use objc2::rc::Retained;
@@ -33,6 +34,25 @@ pub(crate) struct Pipelines {
 unsafe impl Send for Pipelines {}
 unsafe impl Sync for Pipelines {}
 
+fn make_pipeline(
+    device: &Device,
+    func: &ProtocolObject<dyn MTLFunction>,
+    label: Option<&str>,
+) -> Result<Pipeline, Error> {
+    let desc = MTLComputePipelineDescriptor::new();
+    desc.setComputeFunction(Some(func));
+    if let Some(l) = label {
+        desc.setLabel(Some(&NSString::from_str(l)));
+    }
+    device
+        .newComputePipelineStateWithDescriptor_options_reflection_error(
+            &desc,
+            MTLPipelineOption::empty(),
+            None,
+        )
+        .map_err(|_| Error::Gpu("Metal pipeline compile failed"))
+}
+
 static GLOBAL: OnceLock<Arc<Pipelines>> = OnceLock::new();
 
 impl Pipelines {
@@ -42,48 +62,28 @@ impl Pipelines {
     }
 
     pub(crate) fn get(&self, label: &str) -> Option<Pipeline> {
-        self.compiled
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(label)
-            .cloned()
+        lock(&self.compiled).get(label).cloned()
     }
 
     pub(crate) fn get_library(&self, source: &str) -> Option<Library> {
-        self.libraries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(source)
-            .cloned()
+        lock(&self.libraries).get(source).cloned()
     }
 
     pub(crate) fn insert_library(&self, source: String, library: Library) {
-        self.libraries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(source, library);
+        lock(&self.libraries).insert(source, library);
     }
 
     pub(crate) fn compile_compute(
         &self,
-        device: &ProtocolObject<dyn MTLDevice>,
+        device: &Device,
         function: &ProtocolObject<dyn MTLFunction>,
         label: &str,
     ) -> Result<Pipeline, Error> {
-        let mut compiled = self.compiled.lock().unwrap_or_else(|p| p.into_inner());
+        let mut compiled = lock(&self.compiled);
         if let Some(pipeline) = compiled.get(label) {
             return Ok(pipeline.clone());
         }
-        let desc = MTLComputePipelineDescriptor::new();
-        desc.setComputeFunction(Some(function));
-        desc.setLabel(Some(&NSString::from_str(label)));
-        let pipeline = device
-            .newComputePipelineStateWithDescriptor_options_reflection_error(
-                &desc,
-                MTLPipelineOption::empty(),
-                None,
-            )
-            .map_err(|_| Error::Gpu("Metal pipeline compile failed"))?;
+        let pipeline = make_pipeline(device, function, Some(label))?;
         compiled.insert(label.to_string(), pipeline.clone());
         Ok(pipeline)
     }
@@ -106,11 +106,12 @@ fn sysctl_text(name: &CStr) -> String {
     let null = std::ptr::null_mut();
     let out = buf.as_mut_ptr().cast();
     let code = unsafe { sysctlbyname(name.as_ptr(), out, &mut len, null, 0) };
-    match code {
-        0 => String::from_utf8_lossy(&buf[..len])
+    if code == 0 {
+        String::from_utf8_lossy(&buf[..len])
             .trim_end_matches('\0')
-            .into(),
-        _ => String::new(),
+            .into()
+    } else {
+        String::new()
     }
 }
 
@@ -134,11 +135,7 @@ pub(super) fn tensor_probe(arch: &str) -> Option<&'static str> {
     let digits = tail.chars().take_while(char::is_ascii_digit).count();
     let family = tail[..digits].parse::<u32>().ok()?;
     // Family 17 has them, phone (`p`) GPUs from 18.
-    let first = if tail[digits..].starts_with('p') {
-        18
-    } else {
-        17
-    };
+    let first = 17 + u32::from(tail[digits..].starts_with('p'));
     let version = sysctl_text(c"kern.osproductversion");
     let mut parts = version.split('.').map(str::parse::<u32>);
     let os = match (parts.next(), parts.next()) {
@@ -203,40 +200,33 @@ kernel void p(device half *a [[buffer(0)]], device const half *w [[buffer(1)]],
 
 /// Compile options the text's markers ask for.
 pub(super) fn options(expanded: &str) -> Option<Retained<MTLCompileOptions>> {
-    let safe = expanded.contains("tessera:safe_math");
+    let (safe, metal4) = (
+        expanded.contains("tessera:safe_math"),
+        expanded.contains("tessera:metal4"),
+    );
+    if !safe && !metal4 {
+        return None;
+    }
+    let o = MTLCompileOptions::new();
+    if safe {
+        o.setMathMode(MTLMathMode::Safe);
+    }
     // Marked sources compile as MSL 4.0 for tensor ops.
-    let metal4 = expanded.contains("tessera:metal4");
-    (safe || metal4).then(|| {
-        let o = MTLCompileOptions::new();
-        if safe {
-            o.setMathMode(MTLMathMode::Safe);
-        }
-        if metal4 {
-            o.setLanguageVersion(MTLLanguageVersion::Version4_0);
-        }
-        o
-    })
+    if metal4 {
+        o.setLanguageVersion(MTLLanguageVersion::Version4_0);
+    }
+    Some(o)
 }
 
 /// Whether kernel `p` of `library` builds a pipeline on `device`.
 pub(super) fn builds(device: &Device, library: &ProtocolObject<dyn MTLLibrary>) -> bool {
-    let Some(func) = library.newFunctionWithName(&NSString::from_str("p")) else {
-        return false;
-    };
-    let desc = MTLComputePipelineDescriptor::new();
-    desc.setComputeFunction(Some(&func));
-    device
-        .newComputePipelineStateWithDescriptor_options_reflection_error(
-            &desc,
-            MTLPipelineOption::empty(),
-            None,
-        )
-        .is_ok()
+    library
+        .newFunctionWithName(&NSString::from_str("p"))
+        .is_some_and(|f| make_pipeline(device, &f, None).is_ok())
 }
 
 fn file_url(path: &Path) -> Option<Retained<NSURL>> {
-    let path = path.to_str()?;
-    Some(NSURL::fileURLWithPath(&NSString::from_str(path)))
+    Some(NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?)))
 }
 
 pub(super) fn key<'a>(arch: &'a str, expanded: &'a str, entry: &'a str) -> CacheKey<'a> {
@@ -256,14 +246,12 @@ const UNLOADABLE: u8 = 2;
 
 static ARCHIVE_LOAD: AtomicU8 = AtomicU8::new(UNCHECKED);
 
-fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    let raw: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
-    Some(u32::from_be_bytes(raw))
+fn be_u32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn be_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    let raw: [u8; 8] = bytes.get(at..at + 8)?.try_into().ok()?;
-    Some(u64::from_be_bytes(raw))
+fn be_u64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
 /// The `MTLB` slice inside a serialized archive.
@@ -279,20 +267,19 @@ fn mtlb_slice(bytes: &[u8]) -> Option<&[u8]> {
         _ => return None,
     };
     let table_end = 8usize.checked_add(count.checked_mul(stride)?)?;
-    if table_end > bytes.len() {
-        return None;
-    }
+    bytes.get(..table_end)?;
     for i in 0..count {
-        let base = 8 + i * stride;
-        let (off, len) = match wide {
-            false => (
-                be_u32(bytes, base + 8)? as usize,
-                be_u32(bytes, base + 12)? as usize,
-            ),
-            true => (
-                usize::try_from(be_u64(bytes, base + 8)?).ok()?,
-                usize::try_from(be_u64(bytes, base + 16)?).ok()?,
-            ),
+        let b = 8 + i * stride;
+        let (off, len) = if wide {
+            (
+                usize::try_from(be_u64(bytes, b + 8)?).ok()?,
+                usize::try_from(be_u64(bytes, b + 16)?).ok()?,
+            )
+        } else {
+            (
+                be_u32(bytes, b + 8)? as usize,
+                be_u32(bytes, b + 12)? as usize,
+            )
         };
         let end = off.checked_add(len)?;
         if let Some(slice) = bytes.get(off..end)
@@ -326,8 +313,9 @@ pub(super) fn store(
     };
     let desc = MTLComputePipelineDescriptor::new();
     desc.setComputeFunction(Some(&function));
-    let empty = MTLBinaryArchiveDescriptor::new();
-    let Ok(archive) = device.newBinaryArchiveWithDescriptor_error(&empty) else {
+    let Ok(archive) =
+        device.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
+    else {
         return;
     };
     if archive
@@ -343,16 +331,11 @@ pub(super) fn store(
             .map_err(|e| std::io::Error::other(e.localizedDescription().to_string()))?;
         let raw = std::fs::read(tmp)?;
         let mtlb = mtlb_slice(&raw);
-        if let Some(slice) = mtlb
-            && slice.len() < raw.len()
-        {
+        if let Some(slice) = mtlb.filter(|s| s.len() < raw.len()) {
             std::fs::write(tmp, slice)?;
         }
         let state = ARCHIVE_LOAD.load(Ordering::Relaxed);
-        if state == LOADABLE && mtlb.is_some() {
-            return Ok(());
-        }
-        if load(device, tmp).is_some() {
+        if (state == LOADABLE && mtlb.is_some()) || load(device, tmp).is_some() {
             ARCHIVE_LOAD.store(LOADABLE, Ordering::Relaxed);
             return Ok(());
         }

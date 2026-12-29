@@ -97,10 +97,28 @@ static inline void gi_norm_rope_group(
     uint g_fmt,
     float eps,
     float theta,
-    float local_sq) {
+    float local_sq, bool layer_norm, uint kv_fmt) {
     float inv = 1.0f;
+    float mean = 0.0f;
     bool do_norm = (eps >= 0.0f);
     if (do_norm) {
+        if (layer_norm) {
+            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+            float sum = 0.0f;
+            for (uint d = tid; d < dim; d += GI_POOL_THREADS) {
+                sum += dim <= 128u ? s_pool[d] : gi_load_f(grp, dst + d, g_fmt);
+            }
+            float ws = simd_sum(sum);
+            if ((tid & 31u) == 0u) s_sum[tid >> 5u] = ws;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            mean = (s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / float(dim);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            local_sq = 0.0f;
+            for (uint d = tid; d < dim; d += GI_POOL_THREADS) {
+                float v = (dim <= 128u ? s_pool[d] : gi_load_f(grp, dst + d, g_fmt)) - mean;
+                local_sq += v * v;
+            }
+        }
         float wsum = simd_sum(local_sq);
         if ((tid & 31u) == 0u) s_sum[tid >> 5u] = wsum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -108,9 +126,11 @@ static inline void gi_norm_rope_group(
     } else if (dim <= 128u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint d = tid; d < start; d += GI_POOL_THREADS) {
+    for (uint d = tid; d < dim; d += GI_POOL_THREADS) {
+        if (d >= start && d < start + rope) continue;
         float base_v = (dim <= 128u) ? s_pool[d] : gi_load_f(grp, dst + d, g_fmt);
-        float out_v = do_norm ? (base_v * inv * gi_load_f(kn, d, kn_fmt)) : base_v;
+        float out_v = do_norm ? (layer_norm ? (base_v - mean) * inv * gi_load_f(kn, d, kn_fmt) + gi_load_f(kn, dim + d, kn_fmt) : base_v * inv * gi_load_f(kn, d, kn_fmt)) : base_v;
+        if (layer_norm && kv_fmt == KV_BF16 && do_norm) out_v = as_type<float>(uint(kv_f32_to_bf16(out_v)) << 16u);
         if (do_norm || dim <= 128u) gi_store_f(grp, dst + d, out_v, g_fmt);
     }
     float gpos = float(base_p);
@@ -120,8 +140,12 @@ static inline void gi_norm_rope_group(
         uint i1 = i0 + 1u;
         float b0 = (dim <= 128u) ? s_pool[i0] : gi_load_f(grp, dst + i0, g_fmt);
         float b1 = (dim <= 128u) ? s_pool[i1] : gi_load_f(grp, dst + i1, g_fmt);
-        float x0 = do_norm ? (b0 * inv * gi_load_f(kn, i0, kn_fmt)) : b0;
-        float x1 = do_norm ? (b1 * inv * gi_load_f(kn, i1, kn_fmt)) : b1;
+        float x0 = do_norm ? (layer_norm ? (b0 - mean) * inv * gi_load_f(kn, i0, kn_fmt) + gi_load_f(kn, dim + i0, kn_fmt) : b0 * inv * gi_load_f(kn, i0, kn_fmt)) : b0;
+        float x1 = do_norm ? (layer_norm ? (b1 - mean) * inv * gi_load_f(kn, i1, kn_fmt) + gi_load_f(kn, dim + i1, kn_fmt) : b1 * inv * gi_load_f(kn, i1, kn_fmt)) : b1;
+        if (layer_norm && kv_fmt == KV_BF16 && do_norm) {
+            x0 = as_type<float>(uint(kv_f32_to_bf16(x0)) << 16u);
+            x1 = as_type<float>(uint(kv_f32_to_bf16(x1)) << 16u);
+        }
         float ang = gpos * pow(theta, -float(pr << 1u) / float(rope));
         float cs;
         float sn = precise::sincos(ang, cs);
@@ -215,7 +239,7 @@ kernel void gi_pool_metal(
         uint krow = kv_kept_row(s, g * ratio, kept_mode, kept_param, page_shift, page_mask, page_table);
         ulong dst = ulong(krow) * ulong(row_w);
         ulong raw_slot = ulong(s) * raw_elems;
-        uint start = dim - rope;
+        uint start = (flags & (1u << 13u)) ? 0u : dim - rope;
         uint base_p = g * ratio;
         bool contig = (s_contig != 0u);
         float local_sq = 0.0f;
@@ -263,13 +287,14 @@ kernel void gi_pool_metal(
                 acc += e * kv_v;
             }
             float pooled = acc / sum_e;
+            if ((flags & (1u << 12u)) && kv_fmt == KV_BF16) pooled = as_type<float>(uint(kv_f32_to_bf16(pooled)) << 16u);
             if (dim <= 128u) s_pool[d] = pooled;
             else gi_store_f(grp, dst + d, pooled, g_fmt);
             local_sq += pooled * pooled;
         }
         gi_norm_rope_group(
             s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, base_p, kn_fmt, g_fmt, eps, theta,
-            local_sq);
+            local_sq, (flags & (1u << 12u)) != 0u, kv_fmt);
         return;
     }
 
@@ -318,7 +343,7 @@ kernel void gi_pool_metal(
         return;
     }
 
-    uint start = dim - rope;
+    uint start = (flags & (1u << 13u)) ? 0u : dim - rope;
     for (uint r = 0u; r < rows; r++) {
         if (slots[r] != s) continue;
         if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == positions[r]) continue;
@@ -352,13 +377,14 @@ kernel void gi_pool_metal(
                     acc += e * raw_out[kb + d];
                 }
                 float pooled = acc / sum_e;
+            if ((flags & (1u << 12u)) && kv_fmt == KV_BF16) pooled = as_type<float>(uint(kv_f32_to_bf16(pooled)) << 16u);
                 if (dim <= 128u) s_pool[d] = pooled;
                 else gi_store_f(grp, dst + d, pooled, g_fmt);
                 local_sq += pooled * pooled;
             }
             gi_norm_rope_group(
                 s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, g * ratio, kn_fmt, g_fmt, eps,
-                theta, local_sq);
+                theta, local_sq, (flags & (1u << 12u)) != 0u, kv_fmt);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -452,6 +478,14 @@ static inline void gi_mma_score_tile(
     }
 }
 
+static inline uint gi_complete(uint pos, uint ratio, uint maximum, uint flags) {
+    return min((pos + ((flags >> 8u) & 1u)) / ratio, maximum);
+}
+
+static inline bool gi_sparse(uint complete, uint budget, uint flags) {
+    return (flags & (1u << 8u)) ? complete > budget : complete >= budget;
+}
+
 struct GiBatchCfg {
     uint m0;
     uint nm;
@@ -520,26 +554,26 @@ static inline void gi_score_mma_body(
 
     uint nr = min(c.nm - r0, 2u);
     uint m_a = c.m0 + r0;
-    uint cg_a = min(positions[m_a] / c.ratio, c.max_groups);
-    uint comp_a = (cg_a >= c.group_topk) ? cg_a : 0u;
+    uint cg_a = gi_complete(positions[m_a], c.ratio, c.max_groups, c.flags);
+    uint comp_a = (gi_sparse(cg_a, c.group_topk, c.flags)) ? cg_a : 0u;
     uint slot_a = slots[m_a];
     uint comp_b = 0u;
     uint slot_b = slot_a;
     if (nr > 1u) {
         uint m_b = m_a + 1u;
-        uint cg_b = min(positions[m_b] / c.ratio, c.max_groups);
-        comp_b = (cg_b >= c.group_topk) ? cg_b : 0u;
+        uint cg_b = gi_complete(positions[m_b], c.ratio, c.max_groups, c.flags);
+        comp_b = (gi_sparse(cg_b, c.group_topk, c.flags)) ? cg_b : 0u;
         slot_b = slots[m_b];
     }
     uint max_comp = max(comp_a, comp_b);
-    if (max_comp < c.group_topk || j_begin >= max_comp) return;
+    if (!gi_sparse(max_comp, c.group_topk, c.flags) || j_begin >= max_comp) return;
 
     uint simd = tid >> 5u;
     uint lane = tid & 31u;
     uint tile_row = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
     uint tile_col = (((lane >> 2u) & 2u) << 1u) + ((lane & 1u) << 1u);
 
-    bool shared_k = (nr == 2u && slot_a == slot_b && comp_a >= c.group_topk && comp_b >= c.group_topk);
+    bool shared_k = (nr == 2u && slot_a == slot_b && gi_sparse(comp_a, c.group_topk, c.flags) && gi_sparse(comp_b, c.group_topk, c.flags));
     uint passes = shared_k ? 1u : nr;
     uint n_rows = shared_k ? 2u : 1u;
     uint bk = shared_k ? 16u : 32u;
@@ -547,7 +581,7 @@ static inline void gi_score_mma_body(
 
     for (uint pass = 0u; pass < passes; pass++) {
         uint comp = shared_k ? max_comp : ((pass == 0u) ? comp_a : comp_b);
-        if (comp < c.group_topk || j_begin >= comp) continue;
+        if (!gi_sparse(comp, c.group_topk, c.flags) || j_begin >= comp) continue;
         uint m_base = m_a + pass;
         uint slot = shared_k ? slot_a : ((pass == 0u) ? slot_a : slot_b);
         uint j_lim = min(comp, j_end);
@@ -592,9 +626,8 @@ static inline void gi_score_gen_body(
     uint lm = tg.y;
     if (lm >= c.nm) return;
     uint m = c.m0 + lm;
-    uint cur_g = positions[m] / c.ratio;
-    uint complete = min(cur_g, c.max_groups);
-    if (complete < c.group_topk) return;
+    uint complete = gi_complete(positions[m], c.ratio, c.max_groups, c.flags);
+    if (!gi_sparse(complete, c.group_topk, c.flags)) return;
     uint g = tg.x * GI_SCORE_THREADS + tid;
     if (g >= complete) return;
     uint kept_mode = c.flags & 3u;
@@ -629,6 +662,7 @@ static inline void gi_topk_body(
     uint ratio,
     uint group_topk,
     uint cand_topk,
+    uint flags,
     uint3 tg,
     uint tid,
     threadgroup GiTopkSmem &sm) {
@@ -636,22 +670,24 @@ static inline void gi_topk_body(
     if (lm >= nm) return;
     uint m = m0 + lm;
     uint cur_g = positions[m] / ratio;
-    uint complete = min(cur_g, max_groups);
+    uint complete = gi_complete(positions[m], ratio, max_groups, flags);
+    bool include_complete_cur = (flags & (1u << 8u)) != 0u;
+    uint tail = include_complete_cur ? (positions[m] + 1u) % ratio : ratio;
     device uint *dst = out + ulong(m) * ulong(cand_topk);
     for (uint i = tid; i < cand_topk; i += GI_TOPK_THREADS) dst[i] = 0xFFFFFFFFu;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (complete < group_topk) {
-        uint total_g = complete + 1u;
+    if (!gi_sparse(complete, group_topk, flags)) {
+        uint total_g = complete + (tail != 0u);
         for (uint i = tid; i < total_g; i += GI_TOPK_THREADS) {
             uint g = (i < complete) ? i : cur_g;
             uint base = i * ratio;
-            for (uint sub = 0u; sub < ratio; sub++) {
+            for (uint sub = 0u; sub < (i < complete ? ratio : tail); sub++) {
                 if (base + sub < cand_topk) dst[base + sub] = g * ratio + sub;
             }
         }
         return;
     }
-    uint take = (group_topk > 1u) ? (group_topk - 1u) : 0u;
+    uint take = include_complete_cur ? group_topk : (group_topk > 1u) ? (group_topk - 1u) : 0u;
     device const float *sc = scores + ulong(lm) * ulong(max_groups);
     if (tid == 0u) {
         sm.s_prefix = 0u;
@@ -729,7 +765,7 @@ static inline void gi_topk_body(
     }
     if (tid == 0u) {
         uint base = min(cnt, take) * ratio;
-        for (uint sub = 0u; sub < ratio; sub++) {
+        for (uint sub = 0u; sub < tail; sub++) {
             if (base + sub < cand_topk) dst[base + sub] = cur_g * ratio + sub;
         }
     }
@@ -775,7 +811,7 @@ static inline void gi_topk_body(
             gi_score_gen_body(q, hw, grp, slots, positions, scores, page_table, cfg, tg, tid);     \
         } else {                                                                                   \
             gi_topk_body(                                                                          \
-                scores, positions, out, m0, nm, max_groups, ratio, group_topk, cand_topk, tg, tid, \
+                scores, positions, out, m0, nm, max_groups, ratio, group_topk, cand_topk, flags, tg, tid, \
                 sm.topk);                                                                          \
         }                                                                                          \
     }

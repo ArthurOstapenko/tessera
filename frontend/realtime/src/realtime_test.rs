@@ -503,7 +503,7 @@ fn barge_in(stub: Arc<Mock>) {
     let mut s = start_ws(stub, Some(m));
     let timeout = std::time::Duration::from_secs(5);
     assert_eq!(read_json(&mut s)["type"], "session.created");
-    let cfg = r#"{"type":"session.update","session":{"output_modalities":["audio"],"audio":{"output":{"format":{"type":"audio/pcm","rate":16000}}},"turn_detection":null}}"#;
+    let cfg = r#"{"type":"session.update","session":{"output_modalities":["audio"],"audio":{"output":{"voice":"marin","format":{"type":"audio/pcm","rate":16000}}},"turn_detection":null}}"#;
     assert_eq!(ask(&mut s, cfg)["type"], "session.updated");
     user(&mut s, "U1");
     let (_, mut sink) = replies.recv_timeout(timeout).unwrap();

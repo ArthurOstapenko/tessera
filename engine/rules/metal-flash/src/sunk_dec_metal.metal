@@ -7,6 +7,26 @@ constant uint SD_NONE = 0xFFFFFFFFu;
 constant float SD_LOG2E = 1.4426950408889634f;
 constant float SD_LN2 = 0.6931471805599453f;
 
+#ifdef SD_HAS_REL
+#define SD_QR_ROWS(BQ) (BQ)
+#define SD_KR_ROWS SD_KR_MAX
+#else
+#define SD_QR_ROWS(BQ) 1u
+#define SD_KR_ROWS 1u
+#endif
+
+#ifdef X_BF16
+typedef bfloat sd_q_t;
+#else
+typedef float sd_q_t;
+#endif
+
+#ifdef Y_BF16
+typedef bfloat sd_out_t;
+#else
+typedef float sd_out_t;
+#endif
+
 static inline float sd_neg_inf() {
     return as_type<float>(0xFF800000u);
 }
@@ -253,7 +273,7 @@ static inline bool sd_stage_kv(
 // Shared-KV split-K multi-row decode attention with sinks and fused rel_proj.
 template <uint BQ>
 static inline void sunk_dec_body(
-    device const float *q,
+    device const sd_q_t *q,
     device const void *k,
     device const void *values,
     device const uint *slots,
@@ -261,7 +281,7 @@ static inline void sunk_dec_body(
     device const float *sinks,
     device const float *rel_a,
     device const void *rel_b,
-    device float *out,
+    device sd_out_t *out,
     float scale,
     uint rows,
     uint keys,
@@ -287,8 +307,13 @@ static inline void sunk_dec_body(
     threadgroup bfloat kv_s[SD_BK][SD_D],
     threadgroup float p_s[BQ][SD_BK],
     threadgroup bfloat w_s[BQ][SD_BK],
+#ifdef SD_HAS_REL
     threadgroup float qr_s[BQ][SD_RD],
     threadgroup float kr_s[SD_KR_MAX][SD_RD],
+#else
+    threadgroup float qr_s[1][SD_RD],
+    threadgroup float kr_s[1][SD_RD],
+#endif
     threadgroup float m_s[BQ],
     threadgroup float l_s[BQ],
     threadgroup float alpha_s[BQ],
@@ -340,10 +365,32 @@ static inline void sunk_dec_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Stage queries into bfloat16 threadgroup memory.
+#ifdef SD_HAS_REL
+#define SD_QR_ROWS(BQ) (BQ)
+#define SD_KR_ROWS SD_KR_MAX
+#else
+#define SD_QR_ROWS(BQ) 1u
+#define SD_KR_ROWS 1u
+#endif
+
+#ifdef X_BF16
+    {
+        constexpr uint STEP = NSG * 2u;
+        uint d8 = (tid & 15u) << 3u;
+        uint r0 = tid >> 4u;
+        #pragma unroll
+        for (uint r = r0; r < BQ; r += STEP) {
+            ulong2 v = ulong2(0ul);
+            if (r < live_q) {
+                v = *(device const ulong2 *)(q + ulong(list_s[r]) * SD_D + d8);
+            }
+            *(threadgroup ulong2 *)(&q_s[r][d8]) = v;
+        }
+    }
+#else
     {
         uint d = (tid & 31u) << 2u;
         uint r0 = tid >> 5u;
-        constexpr uint NSG = BQ / 4u;
         #pragma unroll
         for (uint r = r0; r < BQ; r += NSG) {
             bfloat4 v = bfloat4(0.0bf);
@@ -354,6 +401,8 @@ static inline void sunk_dec_body(
             *(threadgroup bfloat4 *)(&q_s[r][d]) = v;
         }
     }
+#endif
+#ifdef SD_HAS_REL
     if (rel_mode > 0u && tid < BQ * (SD_RD / 4u)) {
         uint r = tid >> 2u;
         uint d = (tid & 3u) << 2u;
@@ -363,6 +412,10 @@ static inline void sunk_dec_body(
         }
         *(threadgroup float4 *)(&qr_s[r][d]) = v;
     }
+#else
+    (void)qr_s;
+    (void)kr_s;
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint slot0 = slot_s[0];
@@ -425,6 +478,7 @@ static inline void sunk_dec_body(
                 (min_pos < k0 + SD_BK || (min_pos - (k0 + SD_BK - 1u)) < rel_win);
             int base_d = 0;
             bool staged_kr = false;
+#ifdef SD_HAS_REL
             if (rel_mode > 0u && any_rel && (max_pos - min_pos) < 16u) {
                 int d_lo = int(min_pos) - int(k0 + live - 1u);
                 int d_hi = int(max_pos) - int(k0);
@@ -444,6 +498,7 @@ static inline void sunk_dec_body(
                     }
                 }
             }
+#endif
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (q_live_sg) {
@@ -480,11 +535,14 @@ static inline void sunk_dec_body(
                             uint dist = p - kp;
                             if (rel_mode == 0u) {
                                 score += rel_a[ulong(list_s[r]) * rel_win + dist];
-                            } else if (staged_kr) {
+                            }
+#ifdef SD_HAS_REL
+                            else if (staged_kr) {
                                 score += sd_rel_dot_tg(&qr_s[r][0], &kr_s[dist - uint(base_d)][0]);
                             } else {
                                 score += sd_rel_dot(&qr_s[r][0], rel_b, dist, rel_mode);
                             }
+#endif
                         }
                     }
                 }
@@ -617,6 +675,7 @@ static inline void sunk_dec_body(
                 uint list = list_s[r];
                 float4 ov = *(threadgroup const float4 *)(o_s + r_loc * SD_D + c);
                 if (splits > 1u) {
+#ifndef Y_BF16
                     ulong pbase = (ulong(list) * splits + sp) * ulong(SD_PART_STRIDE);
                     if (c == 0u) {
                         bool live_l = sd_nonzero(l_s[r]);
@@ -625,6 +684,7 @@ static inline void sunk_dec_body(
                         out[pbase + 1u] = l_s[r];
                     }
                     *(device float4 *)(out + pbase + 4u + c) = ov;
+#endif
                 } else {
                     float m = m_s[r];
                     float l = l_s[r];
@@ -648,7 +708,11 @@ static inline void sunk_dec_body(
                         sd_restore_scalar(v0.y, k_exp, k1, k2),
                         sd_restore_scalar(v0.z, k_exp, k1, k2),
                         sd_restore_scalar(v0.w, k_exp, k1, k2));
+#ifdef Y_BF16
+                    *(device bfloat4 *)(out + ulong(list) * SD_D + c) = bfloat4(res);
+#else
                     *(device float4 *)(out + ulong(list) * SD_D + c) = res;
+#endif
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -658,7 +722,7 @@ static inline void sunk_dec_body(
 
 #define SUNK_DEC_ENTRY(NAME, BQ)                                             \
     kernel void NAME(                                                        \
-        device const float *q [[buffer(0)]],                                 \
+        device const sd_q_t *q [[buffer(0)]],                                \
         device const void *k [[buffer(1)]],                                  \
         device const void *values [[buffer(2)]],                             \
         device const uint *slots [[buffer(3)]],                              \
@@ -666,7 +730,7 @@ static inline void sunk_dec_body(
         device const float *sinks [[buffer(5)]],                             \
         device const float *rel_a [[buffer(6)]],                             \
         device const void *rel_b [[buffer(7)]],                              \
-        device float *out [[buffer(8)]],                                     \
+        device sd_out_t *out [[buffer(8)]],                                  \
         constant float &scale [[buffer(9)]],                                 \
         constant uint &rows [[buffer(10)]],                                  \
         constant uint &keys [[buffer(11)]],                                  \
@@ -692,8 +756,8 @@ static inline void sunk_dec_body(
         alignas(16) threadgroup bfloat kv_s[SD_BK][SD_D];                    \
         alignas(16) threadgroup float p_s[BQ][SD_BK];                        \
         alignas(16) threadgroup bfloat w_s[BQ][SD_BK];                       \
-        alignas(16) threadgroup float qr_s[BQ][SD_RD];                       \
-        alignas(16) threadgroup float kr_s[SD_KR_MAX][SD_RD];                \
+        alignas(16) threadgroup float qr_s[SD_QR_ROWS(BQ)][SD_RD];           \
+        alignas(16) threadgroup float kr_s[SD_KR_ROWS][SD_RD];               \
         threadgroup float m_s[BQ];                                           \
         threadgroup float l_s[BQ];                                           \
         threadgroup float alpha_s[BQ];                                       \
@@ -721,7 +785,7 @@ SUNK_DEC_ENTRY(sunk_dec_metal_q32, 32u)
 kernel void sunk_dec_metal_reduce(
     device const float *parts [[buffer(0)]],
     device const float *sinks [[buffer(1)]],
-    device float *out [[buffer(2)]],
+    device sd_out_t *out [[buffer(2)]],
     constant uint &lists [[buffer(3)]],
     constant uint &heads [[buffer(4)]],
     constant uint &splits [[buffer(5)]],
@@ -761,7 +825,7 @@ kernel void sunk_dec_metal_reduce(
     }
 
     if (!any_hit) {
-        out[ulong(list) * SD_D + tid] = 0.0f;
+        out[ulong(list) * SD_D + tid] = sd_out_t(0.0f);
         return;
     }
 
@@ -790,5 +854,5 @@ kernel void sunk_dec_metal_reduce(
     sd_sink_scale(any_hit, best_k, denom_k, sink_on, sink, f, k_exp);
     int k1 = k_exp / 2;
     int k2 = k_exp - k1;
-    out[ulong(list) * SD_D + tid] = sd_restore_scalar(sum_k * f, k_exp, k1, k2);
+    out[ulong(list) * SD_D + tid] = sd_out_t(sd_restore_scalar(sum_k * f, k_exp, k1, k2));
 }

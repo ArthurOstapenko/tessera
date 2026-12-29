@@ -1,74 +1,13 @@
-//! Per-request memory-budget checks and isolation for `Batch`.
-
-use super::{Batch, Seq};
-use crate::{Error, Event, Row};
-
-impl Batch<'_> {
-    /// Frees an errored sequence without caching partial prefix state.
-    pub(super) fn retire_failed(&mut self, seq: Seq) -> Result<(), Error> {
-        if seq.live.is_some() {
-            self.live_back(seq);
-            return Ok(());
-        }
-        self.release_slot(seq.slot, Vec::new(), Vec::new(), (0, None));
-        self.maybe_shrink_kv_pool()
-    }
-
-    /// Rejects an over-budget prompt before prefill starts.
-    pub(super) fn check_admit_budget(
-        &mut self,
-        prompt_len: usize,
-        rem: usize,
-    ) -> Result<Option<String>, Error> {
-        if rem == 0 {
-            return Ok(None);
-        }
-        let chunk = self.rows().0.max(1);
-        let check = if rem <= chunk {
-            self.engine.check_prompt_budget(prompt_len, rem, true)
-        } else {
-            let tail = ((rem - 1) % chunk) + 1;
-            self.engine
-                .check_prompt_budget(prompt_len - tail, chunk, false)
-                .and_then(|()| self.engine.check_prompt_budget(prompt_len, tail, true))
-        };
-        match check {
-            Ok(()) => Ok(None),
-            Err(e) => match crate::over_budget_msg(&e) {
-                Some(msg) => Ok(Some(msg)),
-                None => Err(e),
-            },
-        }
-    }
-
-    /// Fails only the heaviest active sequence on `OverBudget`.
-    pub(super) fn fail_over_budget(&mut self, rows: &[Row], err: Error) -> Result<bool, Error> {
-        let Some(ev) = Event::over_budget(&err, true) else {
-            return Err(err);
-        };
-        let victim = (0..self.active.len())
-            .filter_map(|i| {
-                let seq = &self.active[i];
-                let count = rows.iter().filter(|r| r.slot == seq.slot).count();
-                (count > 0).then_some((seq.fed + count, count, seq.slot, i))
-            })
-            .max()
-            .map(|(_, _, _, i)| i);
-        let Some(at) = victim else {
-            return Err(err);
-        };
-        let mut seq = self.active.swap_remove(at);
-        (seq.sink)(ev);
-        self.retire_failed(seq)?;
-        Ok(true)
-    }
-}
+//! Host state snapshots: save, restore and the host memory floor.
 
 use super::runtime::KvKnobs;
-use crate::Engine;
+use crate::{Engine, Error};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_engine_hooks::{StateOp, snap_need};
 use tessera_run::run::stage_bytes;
 use tessera_run::sizer;
+
+static WARNED_SNAP_SKIP: AtomicBool = AtomicBool::new(false);
 
 impl Engine {
     pub(crate) fn state_copy(&mut self, s: u32, id: u32, sv: bool, q: bool) -> Result<bool, Error> {
@@ -86,6 +25,9 @@ impl Engine {
             // Local saves agree across ranks on host snaps.
             if need > 0 {
                 let fit = self.host_snap_fits(need);
+                if !fit {
+                    self.warn_snap_skip(need);
+                }
                 if !self
                     .exchange(&[u8::from(fit)])?
                     .iter()
@@ -104,6 +46,7 @@ impl Engine {
             return Ok(ok);
         }
         if need > 0 && !self.host_snap_fits(need) {
+            self.warn_snap_skip(need);
             return Ok(false);
         }
         let ok = self.runner.copy_state(s, id, true)?;
@@ -116,12 +59,28 @@ impl Engine {
         self.state_copy(slot, snap, save, true)
     }
 
+    fn warn_snap_skip(&self, n: usize) {
+        if WARNED_SNAP_SKIP.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let snap = stage_bytes(self.kept_source()) as u64;
+        let per_snap = snap.saturating_mul(self.device.ranks().max(1) as u64);
+        let [total, free] = sizer::host();
+        let quarter = || (8 << 30).min(total / 4) as usize >> 20;
+        let floor = KvKnobs::at(&self.device.knobs, self.target(0)).snap_floor_mib(quarter);
+        let need_mib = (n as u64).saturating_mul(per_snap) >> 20;
+        eprintln!(
+            "warning: skipped stateful host snapshot (free {} MiB, floor {floor} MiB, need {need_mib} MiB); set kv:snap_floor_mib to adjust",
+            free >> 20
+        );
+    }
+
     pub(super) fn host_snap_fits(&self, n: usize) -> bool {
         let snap = stage_bytes(self.kept_source()) as u64;
         if snap == 0 {
             return true;
         }
-        let per_snap = snap.saturating_mul(self.device.ranks().max(1) as u64);
+        let per_snap = snap.saturating_mul(self.local_ranks.max(1) as u64);
         // Host-wide available memory, device buffers too on unified memory.
         let [total, free] = sizer::host();
         let quarter = || (8 << 30).min(total / 4) as usize >> 20;

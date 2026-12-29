@@ -769,3 +769,107 @@ pub fn dfly_window_skip() {
         .with_prefill_chunk(4);
     assert_eq!(dfly_solo_ids(&mut sp, &short_p, 8), want_s);
 }
+/// Boot warming eliminates cold plan events during batched DFly decode.
+pub fn dfly_warm_buckets() {
+    let (plain_g, tg, dg, c) = dfly_v21_pair(2);
+    let (r, s) = (paged_recipe(), Settings::default());
+    let (p0, p1) = ([1, 3, 5, 7, 9, 11], [2, 4, 6, 8]);
+    let mut b = open_on(plain_g, None, (32, &Recipe::default(), &s), (7, false));
+    let want = [&p0[..], &p1[..]].map(|p| gen_ids(&mut b, req(p, 6)));
+    let (mut t, mut d) = dfly_open_pair((tg, dg), (32, c.mask_token, 7, 19), (&r, &s));
+    d.warm_buckets(16, &[]).unwrap();
+    let c0 = d.cold_events();
+    let mut bd = dfly_batch(&mut t, &mut d, c.draft_k as usize);
+    let got: [_; 2] = super::run_all(&mut bd, vec![req(&p0, 6), req(&p1, 6)])
+        .try_into()
+        .unwrap();
+    assert_eq!((got.map(|e| collect_ids(&e)), d.cold_events()), (want, c0));
+}
+/// Full-size Hy4.1 DFly v2.1 lowers fused conf/step_peaks/int8_g64 cleanly.
+pub fn dfly_v21_sm121_lower() {
+    use tessera_graph::DimName::*;
+    use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+    use tessera_lower::{Cache, Compute, Device, Pins, Platform, Recipe, kept};
+    use tessera_models::hy4::dfly::{DflyConfig, DflyCorrection::Logit, stepper};
+    let mut c = DflyConfig::small_v21();
+    (c.layers, c.vocab, c.hidden, c.heads, c.intermediate) = (5, 120_832, 3072, 32, 9216);
+    (c.q_lora, c.kv_lora, c.nope, c.rope, c.v_head) = (1024, 512, 192, 64, 256);
+    (c.draft_k, c.slots, c.window, c.max_context) = (7, 8, 2048, 131_072);
+    c.target_kv_layers = vec![25, 29, 33, 37, 41];
+    c.correction = Logit {
+        intermediate: 3072,
+        rank: 128,
+        num_slots: Some(7),
+    };
+    let (g, pg) = (stepper(&c), kept::named("paged").unwrap());
+    let (b, m, i8, i4) = ("bf16", "mxfp8", "int8_g64", "int4_g32");
+    let mk = |f: [&str; 7]| {
+        let mut p = Pins::all(BF16_FORM).kept(BF16_FORM).default_native();
+        p.activations = BF16_FORM;
+        for s in "q_a q_b kv_a linear_gate o mlp.gate mlp.up mlp.down".split(' ') {
+            p = p.pin(&format!("layers.*.{s}"), named(f[0]).unwrap());
+        }
+        let ks = "layers.*.kv_b mtp_eh_proj lc_gate lc_up lc_down lc_out_proj head";
+        for (k, v) in ks
+            .split(' ')
+            .zip([f[2], f[1], f[3], f[3], f[4], f[5], f[6]])
+        {
+            p = p.pin(k, named(v).unwrap());
+        }
+        p.pin("layers.*.sinks", F32_FORM)
+            .pin("lc_slot_scale", F32_FORM)
+    };
+    let dev = |be, arch, pins| {
+        let r = Recipe {
+            compute: Compute::Bf16,
+            pins,
+            kept: pg,
+            ..Default::default()
+        };
+        Device::stored(Platform::preset(be, arch).unwrap(), &Default::default())
+            .unwrap()
+            .with(&r)
+    };
+    let cnt = |p: &tessera_lower::Plan, x| p.steps.iter().filter(|s| s.kernel.name() == x).count();
+    let i4p = mk([i4, m, i8, i4, m, i4, i4]);
+    for (pins, stk) in [
+        (mk([m, m, b, m, b, b, m]), false),
+        (mk([m, m, i8, m, m, b, m]), true),
+        (i4p.clone(), true),
+        (mk([i4, i4, i8, i4, i4, i4, i4]), true),
+    ] {
+        let (d, mut ca) = (dev("cuda", "sm_121", pins), Cache::default());
+        for (pk, rw) in [(1u64, 7u64), (8, 56)] {
+            let sz = [(Seqs, 8), (Rows, rw), (Context, 2048), (Picks, pk)];
+            let p = ca.lower(&g, 0, &sz, &d).unwrap();
+            assert_eq!(
+                (
+                    cnt(&p, "cuda_dspark_conf"),
+                    cnt(&p, "cuda_dspark_step_peaks"),
+                    cnt(&p, "cuda_mm_bf16_narrow")
+                ),
+                (1, 7, 0)
+            );
+            assert!(cnt(&p, "block_norm") <= [20, 26][usize::from(pk == 1)]);
+            assert!(
+                !stk || (cnt(&p, "fast_stacked_lanes") == 5 && cnt(&p, "fast_stacked_wide") == 5)
+            );
+        }
+    }
+    let md = dev("metal", "applegpu_g15s", i4p);
+    let mp = Cache::default()
+        .lower(
+            &g,
+            0,
+            &[(Seqs, 8), (Rows, 7), (Context, 2048), (Picks, 1)],
+            &md,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            cnt(&mp, "stacked_lanes_int8_g64"),
+            cnt(&mp, "stacked_wide_int8_g64")
+        ),
+        (5, 5)
+    );
+}

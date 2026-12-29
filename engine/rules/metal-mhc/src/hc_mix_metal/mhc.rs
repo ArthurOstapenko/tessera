@@ -10,8 +10,13 @@ use tessera_lower::{
 };
 
 const WIDE_RMS_PROJ_ROWS: usize = 16;
-const NAX_RMS_PROJ_ROWS: usize = 128;
+const NAX_RMS_PROJ_ROWS: usize = 64;
 const NAX_RMS_SMEM: usize = 2 * 32 * 72 * 2 + 32 * 4;
+
+tessera_lower::knob_table! {
+    kernel "metal_mhc" as MhcTune;
+    nax_rms_rows = NAX_RMS_PROJ_ROWS, knob 1..=4096;
+}
 
 fn is_form(bf16: bool, f: &dyn Stored) -> bool {
     bf16_flag(f) == Some(bf16)
@@ -737,15 +742,17 @@ fn try_rms_proj(tree: &Tree, at: T, proj: T, scale: T, base: T, rows: usize) -> 
         return None;
     }
     let mask = pack_bf16(tree, &[x_id, scale, base], at)?;
-    let nax = rows >= NAX_RMS_PROJ_ROWS
+    let target = plan_target(tree, rows);
+    let nax = rows >= MhcTune::at(&tree.knobs, target).nax_rms_rows()
         && depth.is_multiple_of(64)
         && i32::try_from(depth.saturating_mul(24)).is_ok()
-        && tree.tensor_ops;
+        && tree.tensor_ops
+        && tree.msl_bfloat;
     let kernel = MetalMhc {
         rows,
         op: MhcOp::RmsProj { k: depth, eps, nax },
         mask,
-        tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
+        tune: PORT.tune(&tree.knobs, &target),
     };
     Some(vec![Draft::new(
         kernel,
