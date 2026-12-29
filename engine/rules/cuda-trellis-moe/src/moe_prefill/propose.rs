@@ -13,6 +13,7 @@ const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_F16_PICK: u32 = 1 << 9;
 const PF_STREAM_OUT: u32 = 1 << 12;
 const PF_PREP_KEEP_L2: u32 = 1 << 8;
+const PF_GATE_SILU_CLAMP: u32 = 1 << 13;
 
 fn bit(cond: bool, mask: u32) -> u32 {
     if cond { mask } else { 0 }
@@ -24,6 +25,7 @@ fn chain_mode(
     total_rows: usize,
     ex: usize,
     codes: [(u32, u32); 3],
+    clamped_post9: bool,
 ) -> (bool, bool, bool, bool) {
     let [(gk2, gbook), (uk2, ubook), _] = codes;
     let act = tree.act_dtypes.moe;
@@ -38,6 +40,7 @@ fn chain_mode(
         || (act == tessera_lower::form::ActDtype::Int8
             && total_rows >= ex.saturating_mul(tune.int8_min_rpe()));
     let int8 = fp8_cost
+        && !clamped_post9
         && int8_want
         && codes.iter().all(|&(k2, b)| {
             (b == 3 && matches!(k2, 0 | 3 | 4 | 5 | 6 | 8 | 9))
@@ -46,7 +49,7 @@ fn chain_mode(
         && (compatible || s8_pair_gu);
     let allow_f16 = (tune.mx8_f16() != 0 || int8)
         && (!matches!(gbook, 3 | 5) && !matches!(ubook, 3 | 5) || compatible || int8);
-    let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16, int8);
+    let mx8 = fp8_cost && !clamped_post9 && pf_mx8_codes(&codes, allow_f16, int8);
     (fp8_cost, mixed, int8, mx8)
 }
 
@@ -59,7 +62,7 @@ pub(crate) fn chain_is_mx8(
     codes: [(u32, u32); 3],
 ) -> bool {
     let tune = PrefillMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
-    chain_mode(tree, &tune, total_rows, ex, codes).3
+    chain_mode(tree, &tune, total_rows, ex, codes, false).3
 }
 
 /// Fuses prefill rotated trellis MoE with Mix.
@@ -70,7 +73,9 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let act = tree.act_dtypes.moe;
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
-    let (fp8_cost, mixed, int8, mx8) = chain_mode(tree, &tune, m.total_rows, ex, codes);
+    let clamped_post9 = m.gate.post == 9;
+    let (fp8_cost, mixed, int8, mx8) =
+        chain_mode(tree, &tune, m.total_rows, ex, codes, clamped_post9);
     // Mixed wide FC1 spills outside INT8. Keep projections separate.
     if !int8 && (m.gk2 >= 9 || m.uk2 >= 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
         return None;
@@ -121,6 +126,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     } | match m.gate.post {
         4 => PF_GATE_SOFTCAP,
         7 => PF_GATE_CLAMP,
+        9 => PF_GATE_SILU_CLAMP,
         _ => 0,
     } | bit(m.gate.o_bf16, PF_UP_Y_BF16)
         | bit(m.down.x_bf16, PF_INNER_BF16)
@@ -205,6 +211,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             && m.total_rows >= ex.saturating_mul(bm128_rpe));
     let bm = if mx8 && want_bm128 {
         PF_WG2_BM
+    } else if clamped_post9 && !mx8 && tune.bm().is_none() {
+        bm_base.min(32)
     } else {
         bm_base
     };

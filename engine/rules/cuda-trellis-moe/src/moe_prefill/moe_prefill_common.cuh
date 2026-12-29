@@ -101,7 +101,7 @@ namespace {
 constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u, PF_X_ROUND_BF16 = 1u << 3u;
 constexpr u32 PF_GSU_SHIFT = 4u, PF_USU_SHIFT = 6u, PF_PREP_KEEP_L2 = 1u << 8u;
 constexpr u32 PF_UP_SOFTCAP = 1u << 0u, PF_UP_Y_BF16 = 1u << 1u, PF_GATE_SOFTCAP = 1u << 2u, PF_INNER_BF16 = 1u << 3u, PF_UP_CLAMP = 1u << 4u, PF_GATE_CLAMP = 1u << 5u;
-constexpr u32 PF_GSV_SHIFT = 6u, PF_USV_SHIFT = 8u, PF_DSU_SHIFT = 10u, PF_STREAM_OUT = 1u << 12u;
+constexpr u32 PF_GSV_SHIFT = 6u, PF_USV_SHIFT = 8u, PF_DSU_SHIFT = 10u, PF_STREAM_OUT = 1u << 12u, PF_GATE_SILU_CLAMP = 1u << 13u;
 constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u, PF_SIGNS_OUT_BF16 = 1u << 1u, PF_DOWN_Y_BF16 = 1u << 2u, PF_W_BF16 = 1u << 3u, PF_DSV_SHIFT = 11u;
 }
 static __device__ __forceinline__ void pf_load_scale4(const void* p, u64 off, u32 mode, float dst[4]) {

@@ -41,7 +41,7 @@ pub fn walk_chain(tree: &Tree, down_at: T) -> Option<CodedChain> {
         .flatten()?;
     let (gk2, gbook) = parse_trellis(&gate)?;
     let gate_ok = gate.turned
-        && matches!(gate.post, 2 | 4 | 7)
+        && matches!(gate.post, 2 | 4 | 7 | 9)
         && (gate.rows, gate.n, gate.count, gate.first, gate_reads[2])
             == (down.rows, down.k, down.count, down.first, down_reads[2]);
     if !gate_ok {

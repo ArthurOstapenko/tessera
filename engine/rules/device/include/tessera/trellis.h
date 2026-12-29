@@ -714,7 +714,7 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
     for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
     if (post == 0u) return;
     if (post == 1u) load_ex(u64(base), ex);
-    else if (post == 2u || post == 4u || post == 7u) load_ex(u64(r) * n + base, ex);
+    else if (post == 2u || post == 4u || post == 7u || post == 9u) load_ex(u64(r) * n + base, ex);
     float inv = (post == 3u || post == 4u) ? (1.0f / cap) : 0.0f;
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
@@ -726,6 +726,7 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
         else if (post == 5u) { float rel = fmaxf(x, 0.0f); v[i] = rel * rel; }
         else if (post == 6u) v[i] = fminf(fmaxf(x, -cap), cap);
         else if (post == 7u) { float g = fminf(x, cap); v[i] = (g * ::tessera::prim::fast_sigmoid(g)) * ex[i]; }
+        else if (post == 9u) { v[i] = fminf(x * ::tessera::prim::fast_sigmoid(x), cap) * ex[i]; }
     }
 }
 

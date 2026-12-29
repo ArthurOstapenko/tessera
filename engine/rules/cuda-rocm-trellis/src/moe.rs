@@ -713,6 +713,9 @@ fn try_fuse_moe_prefill(
     mix: Option<&MixSite>,
 ) -> Option<Result<Vec<Draft>, String>> {
     let mut c = walk_chain(tree, down_at)?;
+    if c.gate.post > 7 {
+        return None;
+    }
     let fallback_rows = mix.map_or(c.down.rows, |mx| mx.rows);
     let (ex, tune) = (
         global_experts(tree, c.down_reads[1], c.down.count),

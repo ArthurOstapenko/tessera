@@ -451,6 +451,8 @@ impl Pass<'_> {
         let heads = (&lead[..], [Heads, HeadDim]);
         let width = c.base.stack.head_dim as f32;
         let taps = [&w.conv_q, &w.conv_k, &w.conv_v];
+        // Emit w.g first so g,q,k,v fuse.
+        let z = h.matmul(&w.g);
         let [q, k, v] = kda::qkv(h, [&w.q, &w.k, &w.v], taps, heads, width, step);
         let stored = [w.f.stored(), w.dt_bias.stored(), w.a_log.stored()];
         let parts = (&w.f, &w.dt_bias, stored);
@@ -463,7 +465,6 @@ impl Pass<'_> {
             act: Act::Sigmoid,
             gate_first: true,
         };
-        let z = h.matmul(&w.g);
         let gates = [&decay, &rate];
         kda::mix(m, [&q, &k, &v], gates, heads, (&by, &z), &w.o, width, step)
     }

@@ -1,17 +1,20 @@
 //! Reusable graph and fixture builders for trellis CUDA/ROCm tests.
 
-use super::trellis::{live_cuda, push_weight};
+use super::trellis::{
+    MoeFix, MoeSpec, assert_parity, entries, fill_f32, first_out, gb10, live_cuda, live_fp16_cuda,
+    low, moe_dev, moe_graph, moe_spec, push_weight,
+};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, Graph, NodeId, Op, PathSeg, Port, Role, Row, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Device, Pins, Site, Weight, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Settings, Site, Weight, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, picked_trellis, push_node, with_bf16_x};
-use tessera_testkit::{Noise, cosine_f32, x_pair};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair};
 
 /// Prep-fuse case tuple: kind, dims, rows, expected prep, and flags.
 pub type FuseCase = (u8, usize, usize, u64, &'static str, bool, bool, bool);
@@ -284,4 +287,132 @@ pub fn picked_softcap_graph(dims: [u64; 4], repeat: bool, post: u32, cap: f32) -
     };
     g.entries[0].outputs[0].node = out;
     g
+}
+
+/// Builds post=7 (`min` before `silu`) and post=9 MoE graphs.
+fn clamp_order_pair(spec: MoeSpec, cap: f32) -> (Graph, Graph) {
+    let (g7, mut g9) = (moe_graph(spec, None), moe_graph(spec, None));
+    let is_row = |op: &Op, st: Stage| matches!(op, Op::Row(r) if r.0 == [st]);
+    let silu = g9
+        .nodes
+        .iter()
+        .position(|n| is_row(&n.op, Stage::Act(Act::Silu)))
+        .expect("silu stage");
+    let min = g9.nodes[silu].args[0].0 as usize;
+    assert!(is_row(&g9.nodes[min].op, Stage::Min(cap)));
+    let op = g9.nodes[silu].op.clone();
+    g9.nodes[silu].op = g9.nodes[min].op.clone();
+    g9.nodes[min].op = op;
+    (g7, g9)
+}
+
+/// Runs post=7 and post=9 plans and checks post=9 parity.
+fn check_moe_pair(
+    (g7, g9): (&Graph, &Graph),
+    (p7, p9): (Plan, Plan),
+    w: &MoeFix,
+    x: &[Tensor],
+    settings: &Settings,
+    min_cos: f32,
+) {
+    let (mut r7, mut r9) = (open(p7, settings).unwrap(), open(p9, settings).unwrap());
+    w.load_into(&mut *r7);
+    w.load_into(&mut *r9);
+    let (got7, got9) = (first_out(&mut *r7, x), first_out(&mut *r9, x));
+    assert_eq!(got9, first_out(&mut *r9, x), "non-deterministic post=9");
+    let o7 = run(g7, &w.ref_w, 0, x).unwrap();
+    let o9 = run(g9, &w.ref_w, 0, x).unwrap();
+    let (w7, w9) = (o7[0].floats().unwrap(), o9[0].floats().unwrap());
+    assert!(max_abs_diff(w9, w7) > 1e-3, "post=7/9 refs did not diverge");
+    assert!(
+        max_abs_diff(&got9, &got7) > 1e-3,
+        "post=7/9 GPU did not diverge"
+    );
+    assert!(cosine_f32(&got9, w9) >= min_cos);
+    assert_parity("post9", &got9, w9, min_cos.min(0.998));
+}
+
+/// Builds deterministic MoE activation, route-id, and weight inputs.
+fn moe_inputs(rows: usize, spec: MoeSpec, rng: &mut Noise, prefill: bool) -> [Tensor; 3] {
+    let (e, tk, h) = (spec.experts, spec.top_k, spec.hidden);
+    let sh = vec![rows, tk];
+    let a = fill_f32(vec![rows, h], 1.5, rng);
+    let (ix, wt): (Vec<u32>, Vec<f32>) = if prefill {
+        (
+            (0..rows * tk)
+                .map(|i| (usize::from((i / tk) % 5 == 0) + i % tk) as u32)
+                .collect(),
+            (0..rows * tk).map(|i| 0.5 / (i % tk + 1) as f32).collect(),
+        )
+    } else {
+        (
+            (0..rows * tk)
+                .map(|i| (((i / tk) * 2 + (i % tk) * 3) % e) as u32)
+                .collect(),
+            (0..rows * tk)
+                .map(|i| 0.1 + 0.2 * ((i % tk) as f32 + 1.0) / tk as f32)
+                .collect(),
+        )
+    };
+    [a, Tensor::u32(sh.clone(), ix), Tensor::f32(sh, wt)]
+}
+
+/// Checks post=9 fallback and live CUDA decode/prefill parity.
+pub fn check_clamp_post9() {
+    let (k4, k2) = ("trellis_k4_pmcgx", "trellis_k2p5_pmul1x_f16");
+    let mut ps = MoeSpec::default();
+    (ps.experts, ps.top_k, ps.hidden, ps.ffn) = (6, 3, 256, 256);
+    (ps.out_dim, ps.clamp) = (384, Some(1.0));
+    let (pg7, pg9) = clamp_order_pair(ps, 1.0);
+    let fd = moe_dev(&gb10(), Compute::Bf16, k2, false).favoring("picked_trellis_prefill");
+    let has_prep2 = |g: &Graph| {
+        low(g, 256, &fd)
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "picked_trellis_prep2_f16")
+    };
+    assert!(has_prep2(&pg7) && !has_prep2(&pg9));
+    if let Some((set, plat)) = live_cuda() {
+        let mut rng = Noise(0xC1A9_0009);
+        let mut c = moe_spec([16, 4, 256, 256], [true, true], None, false);
+        c.clamp = Some(0.25);
+        let (g7, g9) = clamp_order_pair(c, 0.25);
+        let gu_knobs = [
+            ("fc1_split_k", 1),
+            ("fused_gu_books", 1),
+            ("fused_gu_min_rows", 1),
+            ("fused_gu_min_ctas", 0),
+        ];
+        for f in [k4, k2] {
+            let w = MoeFix::make(c, f, 1, false, [0.5; 3], &mut rng);
+            let mut dev = moe_dev(&plat, Compute::Bf16, f, false);
+            dev.knobs.set("picked_trellis_decode:max_rows", 32).unwrap();
+            for (m, gu) in [(1usize, false), (4, false), (8, true)] {
+                let mut d = dev.clone();
+                if gu {
+                    for &(k, v) in &gu_knobs {
+                        d.knobs
+                            .set(&format!("picked_trellis_decode:{k}"), v)
+                            .unwrap();
+                    }
+                }
+                let (p7, p9) = (low(&g7, m as u64, &d), low(&g9, m as u64, &d));
+                let tag = if gu { "dec_fc1_gu_" } else { "dec_fc1_" };
+                let dec = entries(&p9, |rule| rule == "picked_trellis_decode");
+                assert!(dec.iter().any(|en| en.contains(tag)));
+                let x = moe_inputs(m, c, &mut rng, false);
+                check_moe_pair((&g7, &g9), (p7, p9), &w, &x, &set, 0.9999);
+            }
+        }
+    }
+    if let Some((set, plat)) = live_fp16_cuda() {
+        let (mut rng, r) = (Noise(0xC1A9_0019), 73usize);
+        let dev = moe_dev(&plat, Compute::Bf16, k4, ps.bf16_io);
+        let (p7, p9) = (low(&pg7, r as u64, &dev), low(&pg9, r as u64, &dev));
+        let pf = |p: &Plan| p.steps.iter().any(|s| s.rule.ends_with("moe_prefill"));
+        assert!(pf(&p7) && pf(&p9));
+        let w = MoeFix::make(ps, k4, 1, false, [1.0, 0.25, 1.0], &mut rng);
+        let x = moe_inputs(r, ps, &mut rng, true);
+        check_moe_pair((&pg7, &pg9), (p7, p9), &w, &x, &set, 0.998);
+    }
 }

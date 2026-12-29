@@ -86,6 +86,85 @@ TESSERA_FN float kd_epilogue(float dot, float bias, float a_exp, float scale) {
     return (1.0f / (1.0f + expf(z))) * scale;
 #endif
 }
+TESSERA_FN uint4 kd_ld_cs4(const void* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+TESSERA_FN u64 kd_evict_pol() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+TESSERA_FN uint4 kd_ld_evict4_safe(const u8* base, u64 off, u64 rem, u64 pol) {
+    if (off + 16ull <= rem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint4 v;
+        asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(base + off), "l"(pol));
+        return v;
+#else
+        (void)pol;
+        return *reinterpret_cast<const uint4*>(base + off);
+#endif
+    }
+    u32 w[4] = {0u, 0u, 0u, 0u};
+    u32 avail = (off < rem) ? static_cast<u32>(rem - off) : 0u;
+    for (u32 i = 0u; i < avail; i++) w[i >> 2u] |= u32(base[off + i]) << ((i & 3u) << 3u);
+    return make_uint4(w[0], w[1], w[2], w[3]);
+}
+TESSERA_FN u32 kd_ld_bytes_safe(u32* sm_u32, const u8* w, u64 off, u64 w_total, u32 bytes, u64 pol, u32 lane) {
+    u64 w_base = reinterpret_cast<u64>(w);
+    u64 addr = w_base + off;
+    u64 a_addr = addr & ~15ull;
+    u32 ph = static_cast<u32>(addr & 15ull);
+    u32 nvecs = (ph + bytes + 15u) >> 4u;
+    u64 w_end = w_base + w_total;
+    for (u32 v = lane; v < nvecs; v += 32u) {
+        u64 va = a_addr + u64(v << 4u);
+        if (va >= w_base && va + 16ull <= w_end) {
+            *reinterpret_cast<uint4*>(sm_u32 + (v << 2u)) =
+                kd_ld_evict4_safe(reinterpret_cast<const u8*>(va), 0ull, 16ull, pol);
+        } else {
+            u32 rw[4] = {0u, 0u, 0u, 0u};
+            for (u32 i = 0u; i < 16u; i++) {
+                u64 ea = va + u64(i);
+                if (ea >= w_base && ea < w_end)
+                    rw[i >> 2u] |= u32(*reinterpret_cast<const u8*>(ea)) << ((i & 3u) << 3u);
+            }
+            *reinterpret_cast<uint4*>(sm_u32 + (v << 2u)) = make_uint4(rw[0], rw[1], rw[2], rw[3]);
+        }
+    }
+    return ph;
+}
+TESSERA_FN u32 kd_unaligned_u32(const u32* s, u32 byte_off) {
+    u32 w = byte_off >> 2u, sh = (byte_off & 3u) << 3u, out;
+    if (sh == 0u) return s[w];
+    asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(s[w]), "r"(s[w + 1u]), "r"(sh));
+    return out;
+}
+TESSERA_FN float kd_warp_sum(float v) {
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+TESSERA_FN float kd_dot4_mx8(float acc, u32 eb, u32 qw, float4 xv) {
+    float sc = kd_e8m0(eb);
+    float4 w = prim::from_w8x4(qw);
+    float d = fmaf(w.x, xv.x, fmaf(w.y, xv.y, fmaf(w.z, xv.z, w.w * xv.w)));
+    if (!isfinite(d) && eb != 0xFFu) {
+        float p = 0x1.0p-12f;
+        d = fmaf(w.x * p, xv.x, fmaf(w.y * p, xv.y, fmaf(w.z * p, xv.z, (w.w * p) * xv.w)));
+        if (eb <= 242u) sc = kd_e8m0(eb + 12u);
+        else d *= 4096.0f;
+    }
+    return fmaf(sc, d, acc);
+}
 
 TESSERA_FN u32 kd_sw_k(u32 row, u32 col) { return col ^ ((row & 7u) << 3u); }
 TESSERA_FN void kd_st2(u8* p, u64 idx, float v0, float v1, bool bf16) {
@@ -236,6 +315,101 @@ TESSERA_FN void kd_decay_body(
     const u8* __restrict__ x, const u8* __restrict__ w, const u8* __restrict__ dt_bias,
     const u8* __restrict__ a_log, u8* __restrict__ out,
     u32 m, u32 n, u32 k, u32 head_dim, float scale, u32 flags) {
+    if constexpr (W_MX8) {
+        __shared__ alignas(16) u32 sm_buf[KDA_DEC_WARPS][268];
+        __shared__ float part[RM][KDA_DEC_WARPS];
+        u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+        u64 m0 = u64(blockIdx.y) * u64(RM);
+        if (row >= n || m0 >= u64(m)) return;
+        u32 active_m = (RM == 1u) ? 1u : static_cast<u32>(min(u64(RM), u64(m) - m0));
+        bool x_bf16 = (flags & KD_X_BF16) != 0u;
+        u32 nblk = k >> 5u, chunks = nblk >> 5u;
+        u64 row_bytes = u64(nblk) * 33ull;
+        u64 row_off = u64(row) * row_bytes;
+#if !defined(KDA_DEC_K1024)
+        u32 tail_blks = nblk & 31u;
+#endif
+        u64 w_total = u64(n) * row_bytes;
+        bool w_a16 = (reinterpret_cast<u64>(w) & 15ull) == 0ull;
+        u64 pol = kd_evict_pol();
+        u32* sm_u32 = sm_buf[warp];
+        const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
+        float acc[RM];
+#pragma unroll
+        for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
+
+        for (u32 ch = warp; ch < chunks; ch += KDA_DEC_WARPS) {
+            if (ch >= KDA_DEC_WARPS) __syncwarp();
+            u64 off = row_off + u64(ch) * 1056ull;
+            if (static_cast<u32>(off & 15ull) == 0u && w_a16) {
+                const u8* p = w + off;
+                *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = kd_ld_cs4(p + (lane << 4u));
+                *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) = kd_ld_cs4(p + 512u + (lane << 4u));
+                if (lane < 2u) *reinterpret_cast<uint4*>(sm_u32 + 256u + (lane << 2u)) = kd_ld_cs4(p + 1024u + (lane << 4u));
+                __syncwarp();
+#pragma unroll
+                for (u32 s = 0u; s < 8u; s++) {
+                    u32 b_off = ((s << 2u) + (lane >> 3u)) * 33u;
+                    u32 eb = sm_u8[b_off];
+                    u32 qw = kd_unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2u));
+                    u32 xc = (ch << 10u) + (s << 7u) + (lane << 2u);
+#pragma unroll
+                    for (u32 r = 0u; r < RM; r++)
+                        if (r < active_m) acc[r] = kd_dot4_mx8(acc[r], eb, qw, kd_ld4(x, (m0 + u64(r)) * u64(k) + u64(xc), x_bf16));
+                }
+            } else {
+                u32 ph = kd_ld_bytes_safe(sm_u32, w, off, w_total, 1056u, pol, lane);
+                __syncwarp();
+#pragma unroll
+                for (u32 s = 0u; s < 8u; s++) {
+                    u32 b_off = ph + ((s << 2u) + (lane >> 3u)) * 33u;
+                    u32 eb = sm_u8[b_off];
+                    u32 qw = kd_unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2u));
+                    u32 xc = (ch << 10u) + (s << 7u) + (lane << 2u);
+#pragma unroll
+                    for (u32 r = 0u; r < RM; r++)
+                        if (r < active_m) acc[r] = kd_dot4_mx8(acc[r], eb, qw, kd_ld4(x, (m0 + u64(r)) * u64(k) + u64(xc), x_bf16));
+                }
+            }
+        }
+#if !defined(KDA_DEC_K1024)
+        if (tail_blks > 0u && warp == (chunks % KDA_DEC_WARPS)) {
+            if (chunks >= KDA_DEC_WARPS || warp < chunks) __syncwarp();
+            u64 off = row_off + u64(chunks) * 1056ull;
+            u32 ph = kd_ld_bytes_safe(sm_u32, w, off, w_total, tail_blks * 33u, pol, lane);
+            __syncwarp();
+            for (u32 b = lane >> 3u; b < tail_blks; b += 4u) {
+                u32 b_off = ph + b * 33u;
+                u32 eb = sm_u8[b_off];
+                u32 qw = kd_unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2u));
+                u32 xc = (chunks << 10u) + (b << 5u) + ((lane & 7u) << 2u);
+#pragma unroll
+                for (u32 r = 0u; r < RM; r++)
+                    if (r < active_m) acc[r] = kd_dot4_mx8(acc[r], eb, qw, kd_ld4(x, (m0 + u64(r)) * u64(k) + u64(xc), x_bf16));
+            }
+        }
+#endif
+#pragma unroll
+        for (u32 r = 0u; r < RM; r++) {
+            float ws = kd_warp_sum(acc[r]);
+            if (lane == 0u) part[r][warp] = ws;
+        }
+        __syncthreads();
+        if (warp == 0u && lane == 0u) {
+            float bias = kd_ld1(dt_bias, row, (flags & KD_BIAS_BF16) != 0u);
+            float a_exp = expf(kd_ld1(a_log, row / u64(head_dim), (flags & KD_ALOG_BF16) != 0u));
+            if ((flags & KD_R_EXP) != 0u) a_exp = kd_round_bf16(a_exp);
+            bool out_bf16 = (flags & KD_OUT_BF16) != 0u;
+#pragma unroll
+            for (u32 r = 0u; r < RM; r++) if (r < active_m) {
+                float s = 0.0f;
+#pragma unroll
+                for (u32 wi = 0u; wi < KDA_DEC_WARPS; wi++) s += part[r][wi];
+                kd_st1(out, (m0 + u64(r)) * u64(n) + row, kd_epilogue(s, bias, a_exp, scale), out_bf16);
+            }
+        }
+        return;
+    }
     __shared__ float4 sm_x[RM][KDA_SMEM_VECS];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 sub_col = lane >> 2u, sub_lane = lane & 3u;
@@ -244,9 +418,7 @@ TESSERA_FN void kd_decay_body(
     if (m0 >= u64(m)) return;
     u32 active_m = (RM == 1u) ? 1u : static_cast<u32>(min(u64(RM), u64(m) - m0));
     bool col_ok = col < u64(n), x_bf16 = (flags & KD_X_BF16) != 0u;
-    u32 nblk = k >> 5u;
-    u64 row_bytes = W_MX8 ? (u64(nblk) * 33ull) : (u64(k) * 2ull);
-    const u8* w_row = col_ok ? (w + col * row_bytes) : nullptr;
+    const u8* w_row = col_ok ? (w + col * (u64(k) * 2ull)) : nullptr;
     float acc[RM];
 #pragma unroll
     for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
@@ -261,32 +433,14 @@ TESSERA_FN void kd_decay_body(
         }
         __syncthreads();
         if (col_ok) {
-            if constexpr (W_MX8) {
-                u32 g = static_cast<u32>(k_base >> 5u) + sub_lane;
-                if (g < nblk) {
-                    const u8* gp = w_row + u64(g) * 33ull;
-                    float sc = kd_e8m0(__ldg(gp));
-                    u32 sm_g = sub_lane * 9u;
+            const u16* wp = reinterpret_cast<const u16*>(w_row) + k_base;
+            for (u32 j = sub_lane << 3u; j < tile_k; j += 32u) {
+                float4 w0, w1;
+                kd_ld_bf16_8(wp + j, w0, w1);
+                u32 sm_v = (j >> 5u) * 9u + ((j & 31u) >> 2u);
 #pragma unroll
-                    for (u32 j = 0u; j < 4u; j++) {
-                        bool safe = (col + 1ull < u64(n)) || (g + 1u < nblk) || (j < 3u);
-                        float4 w0, w1;
-                        kd_ld_mx8_8(gp + 1u + (j << 3u), safe, sc, w0, w1);
-#pragma unroll
-                        for (u32 r = 0u; r < RM; r++)
-                            if (r < active_m) acc[r] = kd_fma8(acc[r], w0, w1, sm_x[r][sm_g + (j << 1u)], sm_x[r][sm_g + (j << 1u) + 1u]);
-                    }
-                }
-            } else {
-                const u16* wp = reinterpret_cast<const u16*>(w_row) + k_base;
-                for (u32 j = sub_lane << 3u; j < tile_k; j += 32u) {
-                    float4 w0, w1;
-                    kd_ld_bf16_8(wp + j, w0, w1);
-                    u32 sm_v = (j >> 5u) * 9u + ((j & 31u) >> 2u);
-#pragma unroll
-                    for (u32 r = 0u; r < RM; r++)
-                        if (r < active_m) acc[r] = kd_fma8(acc[r], w0, w1, sm_x[r][sm_v], sm_x[r][sm_v + 1u]);
-                }
+                for (u32 r = 0u; r < RM; r++)
+                    if (r < active_m) acc[r] = kd_fma8(acc[r], w0, w1, sm_x[r][sm_v], sm_x[r][sm_v + 1u]);
             }
         }
         if (k_base + 128ull < u64(k)) __syncthreads();

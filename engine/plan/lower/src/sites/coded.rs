@@ -368,6 +368,16 @@ impl Coded {
                         (mid, 2, 0.0)
                     }
                 }
+                _ if softcap
+                    && let Term::Stage(Stage::Min(cap)) = tree.node(cand).term
+                    && cap.is_finite()
+                    && let Some(&mid) = tree.node(cand).args.first()
+                    && !tree.root(mid)
+                    && let Some(&[inner]) = tree.inner(mid, &silu)
+                    && !tree.root(inner) =>
+                {
+                    (inner, 9, cap)
+                }
                 _ if softcap => match match_softcap_swiglu(tree, cand) {
                     Some((inner, cap)) => (inner, 4, cap),
                     None => (cand, 1, 0.0),
@@ -377,7 +387,7 @@ impl Coded {
             let Some((mut site, mut reads)) = Self::rotated(tree, inner, block, row_in) else {
                 continue;
             };
-            let want = if matches!(post, 2 | 4 | 7) {
+            let want = if matches!(post, 2 | 4 | 7 | 9) {
                 site.rows * site.n
             } else {
                 site.n
@@ -395,7 +405,7 @@ impl Coded {
 
     /// Whether this post-op reads an extra tensor (`reads[5]`).
     pub fn has_extra(self) -> bool {
-        matches!(self.post, 1 | 2 | 4 | 7)
+        matches!(self.post, 1 | 2 | 4 | 7 | 9)
     }
 
     /// Reads for a prefill prep draft and its consumer draft.
@@ -498,7 +508,7 @@ impl Coded {
         }
         match self.post {
             1 => reads.push((plain_bytes(self.o_bf16) * self.n) as f64),
-            2 | 4 | 7 => reads.push((plain_bytes(self.o_bf16) * out) as f64),
+            2 | 4 | 7 | 9 => reads.push((plain_bytes(self.o_bf16) * out) as f64),
             _ => {}
         }
         let mut load = Load {

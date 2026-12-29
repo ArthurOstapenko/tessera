@@ -3,11 +3,11 @@
 use super::moe_decode::{DEC_EARLY_PDL, DecDown, DecFc1, MoeChain, decode_takes_for};
 use super::moe_decode_pick::{
     DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_DSU_SHIFT, DEC_DSV_SHIFT,
-    DEC_FIXED_MIX, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_GSU_SHIFT, DEC_GSV_SHIFT,
-    DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
-    DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16,
-    DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecKnobs,
-    DecodeMoeTune, btab_chunk_words, decode_slots, fused_gu_ready,
+    DEC_FIXED_MIX, DEC_GATE_CLAMP, DEC_GATE_SILU_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED,
+    DEC_GSU_SHIFT, DEC_GSV_SHIFT, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX,
+    DEC_OUT_BF16, DEC_PLAIN_RELU2, DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP,
+    DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16,
+    DEC_X_ROUND_BF16, DecKnobs, DecodeMoeTune, btab_chunk_words, decode_slots, fused_gu_ready,
 };
 use super::{
     BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, plan_target,
@@ -52,7 +52,8 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             | bit(c.up.post == 6, DEC_UP_CLAMP)
             | bit(c.gate.o_bf16, DEC_UP_Y_BF16)
             | bit(c.gate.post == 4, DEC_GATE_SOFTCAP)
-            | bit(c.gate.post == 7, DEC_GATE_CLAMP);
+            | bit(c.gate.post == 7, DEC_GATE_CLAMP)
+            | bit(c.gate.post == 9, DEC_GATE_SILU_CLAMP);
     }
 
     let atomic = !plain && tune.atomic_mix() != 0;

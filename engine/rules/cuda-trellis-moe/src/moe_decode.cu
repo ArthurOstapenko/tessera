@@ -85,6 +85,7 @@ static __device__ __noinline__ void dec_fc1_prep(
                 for (u32 i = 0u; i < 4u; i++) uv[i] = prim::round_bf16(uv[i]);
             }
             bool soft = (flags & DEC_GATE_SOFTCAP) != 0u, gclamp = (flags & DEC_GATE_CLAMP) != 0u;
+            bool gsilu_clamp = (flags & DEC_GATE_SILU_CLAMP) != 0u;
             float inv_cap = soft ? (1.0f / gate_cap) : 0.0f;
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
@@ -92,6 +93,8 @@ static __device__ __noinline__ void dec_fc1_prep(
                 if (soft) {
                     float half = (gate_cap * tanhf(gv[i] * inv_cap)) * 0.5f;
                     act = (half + half * tanhf(0.5f * gv[i])) * uv[i];
+                } else if (gsilu_clamp) {
+                    act = fminf(dec_silu(gv[i]), gate_cap) * uv[i];
                 } else {
                     float t = gclamp ? fminf(gv[i], gate_cap) : gv[i];
                     act = dec_silu(t) * uv[i];

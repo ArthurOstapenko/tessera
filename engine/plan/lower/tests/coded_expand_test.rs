@@ -115,21 +115,17 @@ fn build_graph(extra_reader: bool, output_expand: bool, narrow_ids: bool) -> Gra
     push_entry(&mut g, EntryKind::Forward, &ins, &outs);
     g
 }
-fn mock_device() -> Device {
-    let f = named("trellis_k4_pmcgx").expect("trellis_k4_pmcgx form");
+fn mock_device(capped: bool) -> Device {
+    let f = named("trellis_k4_pmcgx").unwrap();
+    let rule = if capped {
+        propose_mock_capped
+    } else {
+        propose_mock_coded
+    };
     Device::default()
-        .adding(r("mock_coded", propose_mock_coded))
+        .adding(r("mock_coded", rule))
         .adding(r("mock_view", propose_mock_view))
         .pinned(Pins::default().pin("w0", f).pin("w1", f))
-}
-fn check_plan(extra_reader: bool, output_expand: bool, want_views: usize, want_repeat: usize) {
-    let g = build_graph(extra_reader, output_expand, false);
-    let plan = lower(&g, 0, &[(Rows, 8)], &mock_device()).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    let (views, coded) = (by_name(&plan, "mock_strided"), by_name(&plan, "mock_coded"));
-    assert_eq!(views.count(), want_views, "{names:?}");
-    let sizes: Vec<_> = coded.map(|s| s.kernel.sizes()).collect();
-    assert_eq!(sizes, vec![vec![32, 128, 128, want_repeat]; 2], "{names:?}");
 }
 fn by_name<'a>(plan: &'a Plan, name: &'a str) -> impl Iterator<Item = &'a Step> {
     plan.steps.iter().filter(move |s| s.kernel.name() == name)
@@ -137,99 +133,127 @@ fn by_name<'a>(plan: &'a Plan, name: &'a str) -> impl Iterator<Item = &'a Step> 
 
 #[test]
 fn peels_shared_expand() {
-    check_plan(false, false, 0, 4);
-    // Keeps an expand read elsewhere or used as an output.
-    check_plan(true, false, 1, 4);
-    check_plan(false, true, 1, 1);
+    let dev = mock_device(false);
+    let cases = [
+        (false, false, 0, 4),
+        (true, false, 1, 4),
+        (false, true, 1, 1),
+    ];
+    for (extra, out_exp, views, repeat) in cases {
+        let plan = lower(&build_graph(extra, out_exp, false), 0, &[(Rows, 8)], &dev).unwrap();
+        assert_eq!(by_name(&plan, "mock_strided").count(), views);
+        let sizes: Vec<_> = by_name(&plan, "mock_coded")
+            .map(|s| s.kernel.sizes())
+            .collect();
+        assert_eq!(sizes, vec![vec![32, 128, 128, repeat]; 2]);
+    }
 }
 
 #[test]
 fn rejects_smaller_ids_rows() {
-    let dev = mock_device().adding(r("mock_fallback", propose_mock_fallback));
+    let dev = mock_device(false).adding(r("mock_fallback", propose_mock_fallback));
     let plan = lower(&build_graph(false, false, true), 0, &[(Rows, 8)], &dev).unwrap();
     assert_eq!(by_name(&plan, "mock_coded").count(), 0);
 }
 
-fn check_kept_view_ancestor(non_view_root: bool, want_fused: usize) {
-    let (top_k, k) = (4u64, 128u64);
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 64)]);
-    let x_ty = f32t(vec![Rows.into(), k.into()]);
-    let x = inp(&mut g, 0, x_ty.clone());
-    let base = if non_view_root {
-        stage(&mut g, Stage::Scale(2.0), &[x], x_ty.clone())
-    } else {
-        x
-    };
-    let rsh = reshape_one(&mut g, base, k);
-    let exp_ty = f32t(vec![Rows.into(), top_k.into(), k.into()]);
-    let exp_shared = expand(&mut g, rsh, top_k, exp_ty.clone());
-    let exp_inner = expand(&mut g, rsh, top_k, exp_ty.clone());
-    let sum = stage(&mut g, Stage::Add, &[exp_shared, exp_inner], exp_ty.clone());
-    let out = stage(&mut g, Stage::Scale(3.0), &[exp_shared], exp_ty);
-    let ins = [(Role::Tokens, &x_ty)];
-    push_entry(&mut g, EntryKind::Forward, &ins, &[sum, out]);
+#[test]
+fn keeps_view_roots() {
     let dev = Device::default()
         .adding(r("mock_view", propose_mock_view))
         .adding(r("mock_fallback", propose_mock_fallback))
         .adding(r("mock_fuse", propose_mock_fuse_root));
-    let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-    assert_eq!(by_name(&plan, "mock_fuse").count(), want_fused);
+    for (non_view_root, want_fused) in [(false, 1), (true, 0)] {
+        let mut g = Graph::new(vec![Dim::bounded(Rows, 64)]);
+        let x_ty = f32t(vec![Rows.into(), 128u64.into()]);
+        let x = inp(&mut g, 0, x_ty.clone());
+        let base = if non_view_root {
+            stage(&mut g, Stage::Scale(2.0), &[x], x_ty.clone())
+        } else {
+            x
+        };
+        let rsh = reshape_one(&mut g, base, 128);
+        let exp_ty = f32t(vec![Rows.into(), 4u64.into(), 128u64.into()]);
+        let a = expand(&mut g, rsh, 4u64, exp_ty.clone());
+        let b = expand(&mut g, rsh, 4u64, exp_ty.clone());
+        let sum = stage(&mut g, Stage::Add, &[a, b], exp_ty.clone());
+        let out = stage(&mut g, Stage::Scale(3.0), &[a], exp_ty);
+        let ins = [(Role::Tokens, &x_ty)];
+        push_entry(&mut g, EntryKind::Forward, &ins, &[sum, out]);
+        let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
+        assert_eq!(by_name(&plan, "mock_fuse").count(), want_fused);
+    }
 }
 
-#[test]
-fn keeps_view_roots() {
-    check_kept_view_ancestor(false, 1);
-    check_kept_view_ancestor(true, 0);
+fn coded_leg(g: &mut Graph, tag: &str, w: NodeId) -> NodeId {
+    let (x, ids, h) = (NodeId(5), NodeId(1), Stage::Hadamard { block: 128 });
+    let [kt, ot, pt] = [5, 8, 6].map(|i| g.nodes[i].ty.clone());
+    let w1d = f32t(vec![8u64.into(), 128u64.into()]);
+    let su = add_w(g, &format!("su{tag}"), w1d.clone());
+    let sv = add_w(g, &format!("sv{tag}"), w1d);
+    let sp = gather(g, su, ids, kt.clone());
+    let wp = gather(g, w, ids, pt);
+    let vp = gather(g, sv, ids, ot.clone());
+    let xs = stage(g, Stage::Mul, &[x, sp], kt.clone());
+    let xr = stage(g, h.clone(), &[xs], kt);
+    let m = mm(g, xr, wp, ot.clone());
+    let yr = stage(g, h, &[m], ot.clone());
+    stage(g, Stage::Mul, &[yr, vp], ot)
+}
+fn chain(g: &mut Graph, mut x: NodeId, stages: &[Stage], ty: &TensorType) -> NodeId {
+    for s in stages {
+        x = stage(g, s.clone(), &[x], ty.clone());
+    }
+    x
 }
 
 #[test]
 fn clamp_swiglu_posts() {
-    for post_want in [6u32, 7, 8] {
+    use Stage::{Act as SAct, Max, Min, Mul, Scale};
+    let dev = mock_device(true);
+    for post_want in [6u32, 7, 8, 9] {
         let mut g = build_graph(false, false, false);
-        let (x_exp, ids, w0) = (NodeId(5), NodeId(1), NodeId(2));
-        let [k_ty, o_ty, p_ty] = [5, 8, 6].map(|i| g.nodes[i].ty.clone());
-        let w1d = f32t(vec![8u64.into(), 128u64.into()]);
-        let rot = |g: &mut Graph, n, ty| stage(g, Stage::Hadamard { block: 128 }, &[n], ty);
-        let (su, sv) = (add_w(&mut g, "su", w1d.clone()), add_w(&mut g, "sv", w1d));
-        let su_p = gather(&mut g, su, ids, k_ty.clone());
-        let xs = stage(&mut g, Stage::Mul, &[x_exp, su_p], k_ty.clone());
-        let xr = rot(&mut g, xs, k_ty);
-        let wp = gather(&mut g, w0, ids, p_ty);
-        let m_out = mm(&mut g, xr, wp, o_ty.clone());
-        let yr = rot(&mut g, m_out, o_ty.clone());
-        let sv_p = gather(&mut g, sv, ids, o_ty.clone());
-        let c = stage(&mut g, Stage::Mul, &[yr, sv_p], o_ty.clone());
-        let out = if post_want == 8 {
-            let s = stage(&mut g, Stage::Scale(1.0 / 16.0), &[c], o_ty.clone());
-            let t = stage(&mut g, Stage::Act(Act::Tanh), &[s], o_ty.clone());
-            let cap = stage(&mut g, Stage::Scale(16.0), &[t], o_ty.clone());
-            let r = stage(&mut g, Stage::Act(Act::Relu), &[cap], o_ty.clone());
-            stage(&mut g, Stage::Mul, &[r, r], o_ty)
-        } else {
-            let mut hi = stage(&mut g, Stage::Min(7.0), &[c], o_ty.clone());
-            if post_want == 6 {
-                stage(&mut g, Stage::Max(-7.0), &[hi], o_ty)
-            } else {
-                g.entries[0].inputs.push(Port {
-                    role: Role::Logits,
-                    ty: o_ty.clone(),
-                });
-                let ext = inp(&mut g, 2, o_ty.clone());
-                hi = stage(&mut g, Stage::Act(Act::Silu), &[hi], o_ty.clone());
-                stage(&mut g, Stage::Mul, &[hi, ext], o_ty)
+        let ot = g.nodes[8].ty.clone();
+        let c = coded_leg(&mut g, "_g", NodeId(2));
+        let out = match post_want {
+            8 => {
+                let s = [
+                    Scale(1.0 / 16.0),
+                    SAct(Act::Tanh),
+                    Scale(16.0),
+                    SAct(Act::Relu),
+                ];
+                let r = chain(&mut g, c, &s, &ot);
+                stage(&mut g, Mul, &[r, r], ot)
+            }
+            9 => {
+                let u = coded_leg(&mut g, "_u", NodeId(3));
+                let gm = chain(&mut g, c, &[SAct(Act::Silu), Min(10.0)], &ot);
+                let um = chain(&mut g, u, &[Min(10.0), Max(-10.0)], &ot);
+                stage(&mut g, Mul, &[gm, um], ot)
+            }
+            6 => chain(&mut g, c, &[Min(7.0), Max(-7.0)], &ot),
+            _ => {
+                let (role, ty) = (Role::Logits, ot.clone());
+                g.entries[0].inputs.push(Port { role, ty });
+                let ext = inp(&mut g, 2, ot.clone());
+                let hs = chain(&mut g, c, &[Min(7.0), SAct(Act::Silu)], &ot);
+                stage(&mut g, Mul, &[hs, ext], ot)
             }
         };
         g.entries[0].outputs.truncate(1);
         g.entries[0].outputs[0].node = out;
-        let f = named("trellis_k4_pmcgx").unwrap();
-        let dev = Device::default()
-            .pinned(Pins::default().pin("w0", f))
-            .adding(r("mock_coded", propose_mock_capped))
-            .adding(r("mock_view", propose_mock_view));
-        assert_eq!(lower(&g, 0, &[(Rows, 8)], &dev).unwrap().steps.len(), 1);
+        if post_want == 9 {
+            let (pt, rs) = (Parts::even(1), [(Rows, 8)]);
+            let tr = Tree::upto(&g, 0, Wants::ALL, &rs, &[], &dev.pins, dev.kept, &pt, 0).unwrap();
+            let (gate, reads) = Coded::find_capped(&tr, tr.outputs[0].0, 128).expect("post==9");
+            assert_eq!((gate.post, gate.cap, gate.has_extra()), (9, 10.0, true));
+            let (up, _) = Coded::find_capped(&tr, reads[5], 128).expect("post==6");
+            assert_eq!((up.post, up.cap), (6, 10.0));
+        } else {
+            assert_eq!(lower(&g, 0, &[(Rows, 8)], &dev).unwrap().steps.len(), 1);
+        }
     }
 }
-
 #[test]
 fn map_peels_expand() {
     let steps = |seqs: u64| {
@@ -275,9 +299,8 @@ fn sp_slice_axis0_expand() {
     let ins = [&own, &r3d, &r3d, &r3, &r14].map(|t| (Role::Tokens, t));
     push_entry(&mut g, EntryKind::Forward, &ins, &outs);
     let (dev, pt) = (Device::default(), Parts::even(2));
-    let (p, k) = (&dev.pins, dev.kept);
     for rank in 0..2 {
-        let tr = Tree::upto(&g, 0, Wants::ALL, &[], &[], p, k, &pt, rank).unwrap();
+        let tr = Tree::upto(&g, 0, Wants::ALL, &[], &[], &dev.pins, dev.kept, &pt, rank).unwrap();
         let ex = |axis, to: u64| {
             let to = to.into();
             Term::Op(Op::View(Expand { axis, to }))

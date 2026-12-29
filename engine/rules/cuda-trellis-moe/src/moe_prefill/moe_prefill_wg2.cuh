@@ -444,6 +444,7 @@ static __device__ __forceinline__ void pf_fc1_wg2_epilogue(
     pf_mul_book(gsv); pf_mul_book(usv);
     bool up_soft = (flags & PF_UP_SOFTCAP) != 0u, up_clamp = (flags & PF_UP_CLAMP) != 0u, up_bf16 = (flags & PF_UP_Y_BF16) != 0u;
     bool gate_soft = (flags & PF_GATE_SOFTCAP) != 0u, gate_clamp = (flags & PF_GATE_CLAMP) != 0u, inner_bf16 = (flags & PF_INNER_BF16) != 0u;
+    bool gate_silu_clamp = (flags & PF_GATE_SILU_CLAMP) != 0u;
     float inv_ucap = up_soft ? (1.0f / up_cap) : 0.0f, inv_gcap = gate_soft ? (1.0f / gate_cap) : 0.0f;
     u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u, warp = tid >> 5u;
     float (*dst_ep)[132] = (wg == 0u) ? sm.ep.g : sm.ep.u;
@@ -490,7 +491,8 @@ static __device__ __forceinline__ void pf_fc1_wg2_epilogue(
                     if (gate_soft) {
                         float half = (gate_cap * pf_tanh(gs * inv_gcap)) * 0.5f;
                         act = (half + half * pf_tanh(0.5f * gs)) * us;
-                    } else if (gate_clamp) act = pf_silu(fminf(gs, gate_cap)) * us;
+                    } else if (gate_silu_clamp) act = fminf(pf_silu(gs), gate_cap) * us;
+                    else if (gate_clamp) act = pf_silu(fminf(gs, gate_cap)) * us;
                     else act = pf_silu(gs) * us;
                     if (inner_bf16) act = prim::round_bf16(act);
                     a[i] = act * dsu[i];

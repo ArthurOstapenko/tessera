@@ -25,7 +25,7 @@ tessera_lower::knob_table! {
     max_rows = 512, chip "sm_121";
     warps = 2, knob 1..=8;
     warps = 4, rows 33..=u64::MAX, chip "sm_120";
-    warps = 4, rows 33..=u64::MAX, chip "sm_121";
+    warps = 4, chip "sm_121";
     min_blocks = 4, knob 1..=16;
     tc_min_rows = 33, knob 1..=65536;
     fast_exp = 0, knob 0..=1;
@@ -71,25 +71,31 @@ fn decay_nt(m: usize, tc: bool) -> usize {
 fn decay_bk(m: usize) -> usize {
     if m > 64 { 64 } else { 128 }
 }
-fn decay_grid(m: usize, n: usize, warps: usize, tc: bool) -> Shape {
-    Shape::grid(
-        (
-            n.div_ceil(warps * 8 * decay_nt(m, tc)),
-            m.div_ceil(decay_rm(m, tc)),
-        ),
-        warps * 32,
-    )
+fn decay_grid(m: usize, n: usize, warps: usize, tc: bool, w_mx8: bool) -> Shape {
+    let gx = if !tc && w_mx8 {
+        n
+    } else {
+        n.div_ceil(warps * 8 * decay_nt(m, tc))
+    };
+    Shape::grid((gx, m.div_ceil(decay_rm(m, tc))), warps * 32)
 }
-fn decay_smem(m: usize, warps: usize, tc: bool) -> usize {
+fn decay_smem(m: usize, warps: usize, tc: bool, w_mx8: bool) -> usize {
     let rm = decay_rm(m, tc);
     if tc {
         (rm + warps * 8 * decay_nt(m, true)) * decay_bk(m) * 2
+    } else if w_mx8 {
+        warps * (268 * 4 + rm * 4)
     } else {
         rm * 576
     }
 }
 fn decay_needs(k: &KdaDecay) -> Needs {
-    let base = needs(Backend::Cuda, decay_smem(k.m, k.warps, k.tc), k.warps * 32);
+    let w_mx8 = mx8_weight(k.w_form);
+    let base = needs(
+        Backend::Cuda,
+        decay_smem(k.m, k.warps, k.tc, w_mx8),
+        k.warps * 32,
+    );
     if k.tc {
         Needs {
             bf16_tile: true,
@@ -118,7 +124,7 @@ fn sm_threads(chip: &str) -> usize {
     emits = dec_emits,
     source = dec_source(self),
     launches = dec_launches,
-    shape = decay_grid(self.m, self.n, self.warps, self.tc),
+    shape = decay_grid(self.m, self.n, self.warps, self.tc, mx8_weight(self.w_form)),
     load = dec_load,
     load_key = load_key((self.m, self.n, self.k, self.head_dim, self.w_form.name(), self.tc, self.fast_exp, self.flags, self.warps, self.min_blocks)),
 )]
@@ -169,6 +175,10 @@ fn dec_source(k: &KdaDecay) -> tessera_lower::Source {
     let defs = [("KDA_DEC_WARPS", k.warps), ("KDA_DEC_BLK", k.min_blocks)]
         .into_iter()
         .chain(mx8_code(k.w_form))
+        .chain(
+            (!k.tc && mx8_weight(k.w_form) && k.k.is_multiple_of(1024))
+                .then_some(("KDA_DEC_K1024", 1)),
+        )
         .chain(k.fast_exp.then_some(("KDA_FAST_EXP", 1)));
     kda_source_with(entry, defs)
 }
@@ -178,7 +188,7 @@ fn dec_launches(k: &KdaDecay, s: &Step) -> Vec<Launch> {
     args.extend([Arg::value(&k.scale), Arg::count(k.flags as usize)]);
     vec![Launch {
         args,
-        shape: decay_grid(k.m, k.n, k.warps, k.tc),
+        shape: decay_grid(k.m, k.n, k.warps, k.tc, mx8_weight(k.w_form)),
     }]
 }
 
@@ -205,20 +215,38 @@ fn kda_ops(w_mxfp8: bool, x_bf16: bool, w_unit: f64, x_ld: f64, c: [f64; 6]) -> 
 }
 
 fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
-    let (rm, nt, bk) = (
-        decay_rm(k.m, k.tc),
+    let w_mx8 = mx8_weight(k.w_form);
+    let rm = decay_rm(k.m, k.tc);
+    let mx8_dec = !k.tc && w_mx8;
+    let (nt, bk) = (
         decay_nt(k.m, k.tc),
-        if k.tc { decay_bk(k.m) } else { 128 },
+        if k.tc {
+            decay_bk(k.m)
+        } else if mx8_dec {
+            k.warps * 1024
+        } else {
+            128
+        },
     );
-    let (threads, trips) = (k.warps * 32, k.k.div_ceil(bk) as f64);
+    let (threads, trips) = (
+        k.warps * 32,
+        if mx8_dec {
+            (k.k as f64 / bk as f64).max(0.25)
+        } else {
+            k.k.div_ceil(bk) as f64
+        },
+    );
     let (gx, gy, r) = (
-        k.n.div_ceil(k.warps * 8 * nt),
+        if !k.tc && w_mx8 {
+            k.n
+        } else {
+            k.n.div_ceil(k.warps * 8 * nt)
+        },
         k.m.div_ceil(rm),
         rm.min(k.m) as f64,
     );
     let eb = |mask| if (k.flags & mask) != 0 { 2 } else { 4 };
     let x_ld = (r * (bk / 4) as f64) / (threads as f64);
-    let w_mx8 = mx8_weight(k.w_form);
     let reads = vec![
         (k.n * if w_mx8 { (k.k / 32) * 33 } else { 2 * k.k }) as f64,
         (k.m * k.k * eb(KD_X_BF16)) as f64,
@@ -243,6 +271,28 @@ fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
         );
         op.bf16_flops = (2 * rm * 8 * nt * bk / 32) as f64;
         op
+    } else if mx8_dec {
+        let (loads, width, held) = if rm == 1 {
+            (2.125, 16.0, 60.0)
+        } else {
+            let x_b = if x_bf { 8.0 } else { 16.0 };
+            let x_loads = 8.0 * r;
+            let total = 2.125 + x_loads;
+            (total, (2.125 * 16.0 + x_loads * x_b) / total, 96.0)
+        };
+        Ops {
+            float: 40.0 * r + (2.0 * r) / trips,
+            int: 48.0 + (2.0 * r) / trips,
+            special: (2.0 * r) / (32.0 * trips),
+            e4m3: 32.0 * r,
+            loads,
+            stores: r / (32.0 * trips),
+            width,
+            fresh: 1.0,
+            shared: 2.0 + r / (32.0 * trips),
+            held,
+            ..Ops::default()
+        }
     } else {
         let counts = [
             32.0 * r + (2.0 * r) / trips,
@@ -261,8 +311,8 @@ fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
         trip,
         reads,
         written: (k.m * k.n * eb(KD_OUT_BF16)) as f64,
-        flight: 256.0,
-        group_bytes: decay_smem(k.m, k.warps, k.tc) as f64,
+        flight: if mx8_dec && rm == 1 { 512.0 } else { 256.0 },
+        group_bytes: decay_smem(k.m, k.warps, k.tc, w_mx8) as f64,
     })
 }
 
@@ -463,9 +513,12 @@ fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
     let tc = !mx8_weight(w_form)
         && m >= tune.tc_min_rows()
         && tree.compute_at(at) == Compute::Bf16
-        && decay_smem(m, warps, true) <= tree.group_bytes;
+        && decay_smem(m, warps, true, false) <= tree.group_bytes;
     (m <= tune.max_rows() && warps * 32 * min_blocks <= sm_threads(&tree.chip)).then_some(())?;
     check_decay_bounds(m, n, k, head_dim, warps)?;
+    if !tc && mx8_weight(w_form) {
+        i32::try_from(n).ok()?;
+    }
     let flags = (u32::from(x_bf16) * KD_X_BF16)
         | (u32::from(bias_bf16) * KD_BIAS_BF16)
         | (u32::from(alog_bf16) * KD_ALOG_BF16)
