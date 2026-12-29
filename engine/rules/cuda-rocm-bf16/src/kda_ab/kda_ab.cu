@@ -118,6 +118,18 @@ TESSERA_FN uint4 kd_ld_evict4_safe(const u8* base, u64 off, u64 rem, u64 pol) {
     for (u32 i = 0u; i < avail; i++) w[i >> 2u] |= u32(base[off + i]) << ((i & 3u) << 3u);
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
+TESSERA_FN float4 kd_scale_w4(u32 q, float sc) {
+    float4 v = prim::from_w8x4(q);
+    v.x *= sc; v.y *= sc; v.z *= sc; v.w *= sc;
+    return v;
+}
+TESSERA_FN uint4 kd_ld_planar16(const u8* cp, u64 off, u64 k, bool cp_a16, u64 pol) {
+    if (cp_a16) return kd_ld_evict4_safe(cp, off, k, pol);
+    u32 rw[4] = {0u, 0u, 0u, 0u};
+    u32 avail = (off < k) ? static_cast<u32>(min(16ull, k - off)) : 0u;
+    for (u32 i = 0u; i < avail; i++) rw[i >> 2u] |= u32(__ldg(cp + off + i)) << ((i & 3u) << 3u);
+    return make_uint4(rw[0], rw[1], rw[2], rw[3]);
+}
 TESSERA_FN u32 kd_ld_bytes_safe(u32* sm_u32, const u8* w, u64 off, u64 w_total, u32 bytes, u64 pol, u32 lane) {
     u64 w_base = reinterpret_cast<u64>(w);
     u64 addr = w_base + off;
@@ -316,6 +328,34 @@ TESSERA_FN void kd_decay_body(
     const u8* __restrict__ a_log, u8* __restrict__ out,
     u32 m, u32 n, u32 k, u32 head_dim, float scale, u32 flags) {
     if constexpr (W_MX8) {
+#if defined(KDA_DEC_PLANAR)
+        __shared__ float part[RM][KDA_DEC_WARPS];
+        u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+        u64 m0 = u64(blockIdx.y) * u64(RM);
+        if (row >= n || m0 >= u64(m)) return;
+        u32 active_m = (RM == 1u) ? 1u : static_cast<u32>(min(u64(RM), u64(m) - m0));
+        bool x_bf16 = (flags & KD_X_BF16) != 0u;
+        u64 count = __ldg(reinterpret_cast<const unsigned long long*>(w));
+        const u8* cp = w + 128ull + u64(row) * u64(k);
+        const u8* sp = w + 128ull + count + u64(row) * u64(k >> 5u);
+        u64 pol = kd_evict_pol();
+        bool cp_a16 = (reinterpret_cast<u64>(cp) & 15ull) == 0ull;
+        float acc[RM];
+#pragma unroll
+        for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
+        for (u64 col = u64(warp << 9u) + u64(lane << 4u); col < u64(k); col += u64(KDA_DEC_WARPS << 9u)) {
+            float sc = kd_e8m0(__ldg(sp + (col >> 5u)));
+            uint4 qv = kd_ld_planar16(cp, col, u64(k), cp_a16, pol);
+            float4 w0 = kd_scale_w4(qv.x, sc), w1 = kd_scale_w4(qv.y, sc);
+            float4 w2 = kd_scale_w4(qv.z, sc), w3 = kd_scale_w4(qv.w, sc);
+#pragma unroll
+            for (u32 r = 0u; r < RM; r++) if (r < active_m) {
+                u64 x_idx = (m0 + u64(r)) * u64(k) + col;
+                acc[r] = kd_fma8(acc[r], w0, w1, kd_ld4(x, x_idx, x_bf16), kd_ld4(x, x_idx + 4ull, x_bf16));
+                acc[r] = kd_fma8(acc[r], w2, w3, kd_ld4(x, x_idx + 8ull, x_bf16), kd_ld4(x, x_idx + 12ull, x_bf16));
+            }
+        }
+#else
         __shared__ alignas(16) u32 sm_buf[KDA_DEC_WARPS][268];
         __shared__ float part[RM][KDA_DEC_WARPS];
         u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
@@ -388,6 +428,7 @@ TESSERA_FN void kd_decay_body(
                     if (r < active_m) acc[r] = kd_dot4_mx8(acc[r], eb, qw, kd_ld4(x, (m0 + u64(r)) * u64(k) + u64(xc), x_bf16));
             }
         }
+#endif
 #endif
 #pragma unroll
         for (u32 r = 0u; r < RM; r++) {
@@ -483,6 +524,26 @@ TESSERA_FN void kb_run(
     for (u32 r = 0u; r < KDA_BFA_ROWS; r++) acc[r] = 0.0f;
 
     if constexpr (W_MX8) {
+#if defined(KDA_BFA_PLANAR)
+        (void)cur_n;
+        u64 count = __ldg(reinterpret_cast<const unsigned long long*>(w_raw));
+        const u8* cp = w_raw + 128ull + col * u64(k);
+        const u8* sp = w_raw + 128ull + count + col * u64(k >> 5u);
+        bool cp_a16 = (reinterpret_cast<u64>(cp) & 15ull) == 0ull;
+        u64 pol = kd_evict_pol();
+        for (u64 off = u64(warp << 9u) + u64(lane << 4u); off < u64(k); off += u64(KDA_BFA_WARPS << 9u)) {
+            float sc = kd_e8m0(__ldg(sp + (off >> 5u)));
+            uint4 qv = kd_ld_planar16(cp, off, u64(k), cp_a16, pol);
+            float4 w0 = kd_scale_w4(qv.x, sc), w1 = kd_scale_w4(qv.y, sc);
+            float4 w2 = kd_scale_w4(qv.z, sc), w3 = kd_scale_w4(qv.w, sc);
+#pragma unroll
+            for (u32 r = 0u; r < KDA_BFA_ROWS; r++) {
+                u64 x_idx = u64(r) * u64(k) + off;
+                acc[r] = kd_fma8(acc[r], w0, w1, kd_ld4(x, x_idx, X_BF16), kd_ld4(x, x_idx + 4ull, X_BF16));
+                acc[r] = kd_fma8(acc[r], w2, w3, kd_ld4(x, x_idx + 8ull, X_BF16), kd_ld4(x, x_idx + 12ull, X_BF16));
+            }
+        }
+#else
         u32 nblk = k >> 5u, sub = lane & 3u, sub_off = sub << 3u;
         const u8* w_row = w_raw + col * (u64(nblk) * 33ull);
         u32 g_init = (warp << 3u) + (lane >> 2u), g_step = KDA_BFA_WARPS << 3u;
@@ -499,6 +560,7 @@ TESSERA_FN void kb_run(
                 acc[r] = kd_fma8(acc[r], w0, w1, kd_ld4(x, x_idx, X_BF16), kd_ld4(x, x_idx + 4ull, X_BF16));
             }
         }
+#endif
     } else {
         const u16* w_row = reinterpret_cast<const u16*>(w_raw) + col * u64(k);
         u64 step = u64(KDA_BFA_THREADS) << 3u;
@@ -532,9 +594,15 @@ using tessera::u8;
 #define KD_DEC_ENTRY(NAME, MX8, RM) extern "C" __global__ __launch_bounds__(KDA_DEC_THREADS, KDA_DEC_BLK) void NAME( \
     const u8* __restrict__ x, const u8* __restrict__ w, const u8* __restrict__ b, const u8* __restrict__ a, \
     u8* __restrict__ o, u32 m, u32 n, u32 k, u32 hd, float s, u32 f) { kd_decay_body<MX8, RM>(x, w, b, a, o, m, n, k, hd, s, f); }
+#if defined(KDA_DEC_PLANAR)
+KD_DEC_ENTRY(cuda_kda_dec_mx8p_m1, true, 1u)
+KD_DEC_ENTRY(cuda_kda_dec_mx8p_m4, true, 4u)
+KD_DEC_ENTRY(cuda_kda_dec_mx8p_m8, true, 8u)
+#else
 KD_DEC_ENTRY(cuda_kda_dec_mx8_m1, true, 1u)
 KD_DEC_ENTRY(cuda_kda_dec_mx8_m4, true, 4u)
 KD_DEC_ENTRY(cuda_kda_dec_mx8_m8, true, 8u)
+#endif
 KD_DEC_ENTRY(cuda_kda_dec_bf16_m1, false, 1u)
 KD_DEC_ENTRY(cuda_kda_dec_bf16_m4, false, 4u)
 KD_DEC_ENTRY(cuda_kda_dec_bf16_m8, false, 8u)
@@ -547,8 +615,13 @@ KD_TC_ENTRY(cuda_kda_dec_bf16_tc64, 64u, 2u, 64u)
 #define KB_ENTRY(NAME, XBF, MX8) extern "C" __global__ __launch_bounds__(KDA_BFA_THREADS, KDA_BFA_BLK) void NAME( \
     const u8* __restrict__ x, const u8* __restrict__ wf, const u8* __restrict__ wb, u8* __restrict__ fo, \
     u8* __restrict__ ro, u32 nf, u32 nb, u32 k, u32 f) { kb_run<XBF, MX8>(x, wf, wb, fo, ro, nf, nb, k, f); }
+#if defined(KDA_BFA_PLANAR)
+KB_ENTRY(cuda_kda_bfa_mx8p_f32, false, true)
+KB_ENTRY(cuda_kda_bfa_mx8p_bf16, true, true)
+#else
 KB_ENTRY(cuda_kda_bfa_mx8_f32, false, true)
 KB_ENTRY(cuda_kda_bfa_mx8_bf16, true, true)
+#endif
 KB_ENTRY(cuda_kda_bfa_bf16_f32, false, false)
 KB_ENTRY(cuda_kda_bfa_bf16_bf16, true, false)
 #undef KD_DEC_ENTRY

@@ -15,42 +15,33 @@ use tessera_trace::{Role, TensorType, Vector, Weights};
 fn kda_graph(k: u64, n_fa: u64, h_n: u64, hd: u64, var: u8) -> Graph {
     let (n, m) = (h_n * hd, Model::new(vec![Dim::bounded(Rows, 128)]));
     let ty = TensorType::new(vec![Rows.into(), DimExpr::Const(k)], DType::F32);
-    let p = Port {
-        role: Role::Tokens,
-        ty,
-    };
-    let h = m.entry_many(EntryKind::Forward, &[p])[0].act(Act::Silu);
+    let h = m.entry_many(
+        EntryKind::Forward,
+        &[Port {
+            role: Role::Tokens,
+            ty,
+        }],
+    )[0]
+    .act(Act::Silu);
     let lin = |s: &str, a: u64, b: u64| {
         Linear::declare(&m, &mut vec![Field(s.into())], &[a.into(), b.into()])
     };
     let vc = |s: &str, a: u64| Vector::declare(&m, &mut vec![Field(s.into())], &[a.into()]);
     let (w_fa, w_fb) = (lin("w_fa", k, n_fa), lin("w_fb", n_fa, n));
     let (w_b, dt_b, a_l) = (lin("w_b", k, h_n), vc("dt_bias", n), vc("a_log", h_n));
-    let (fa_s, f_b, bias) = (w_fa.stored(), w_fb.stored(), dt_b.stored());
-    let (a, b_s) = (a_l.stored(), w_b.stored());
-    let p0 = [("x", &h), ("f_a", fa_s), ("f_b", f_b)];
-    let ps = [
-        p0[0],
-        p0[1],
-        p0[2],
-        ("dt_bias", bias),
-        ("a_log", a),
-        ("b", b_s),
-    ];
+    let (fs, fb, db) = (w_fa.stored(), w_fb.stored(), dt_b.stored());
+    let (a, bs) = (a_l.stored(), w_b.stored());
+    let mut ps = vec![("x", &h), ("f_a", fs), ("f_b", fb)];
+    ps.extend([("dt_bias", db), ("a_log", a), ("b", bs)]);
     let [decay, rate] = m.named("kda_ab", &ps, ["decay", "rate"], || {
         let fa = h.matmul(&w_fa);
-        let dp = [("x", &fa), ("f_b", f_b), ("dt_bias", bias), ("a_log", a)];
+        let dp = [("x", &fa), ("f_b", fb), ("dt_bias", db), ("a_log", a)];
         let [sc] = m.tapped("kda_decay", &dp, ["decay"], || {
-            let (fb, bad) = (fa.matmul(&w_fb).add_vector(&dt_b), var == 1);
-            let e = a.act(Act::Exp);
-            let sh = if bad { [1, h_n] } else { [h_n, 1] };
-            let ae = e
-                .reshape(sh.map(Into::into).to_vec())
-                .expand(u32::from(!bad), hd);
-            let s = fb
-                .mul(&ae.reshape(vec![n.into()]))
-                .act(Act::Sigmoid)
-                .scale(-5.0);
+            let (f, bad) = (fa.matmul(&w_fb).add_vector(&dt_b), var == 1);
+            let (e, sh) = (a.act(Act::Exp), if bad { [1, h_n] } else { [h_n, 1] });
+            let ae = e.reshape(sh.map(Into::into).to_vec());
+            let ae = ae.expand(u32::from(!bad), hd).reshape(vec![n.into()]);
+            let s = f.mul(&ae).act(Act::Sigmoid).scale(-5.0);
             ([s.clone()], vec![("scale", s)], vec![("exp", e)])
         });
         let d = sc.reshape(vec![Rows.into(), h_n.into(), hd.into()]);
@@ -74,13 +65,18 @@ fn eval_plan(plan: Plan, ws: &[Tensor], x: &Tensor, s: &Settings) -> Vec<Tensor>
     r.run(&[x.view()]).unwrap()
 }
 
-fn check_parity(g: &Graph, pins: &Pins, rows: u64, tol: f32, et: f32, bfa: bool) {
+fn check_parity(g: &Graph, pins: &Pins, rows: u64, tol: f32, et: f32, bfa: bool, fav: bool) {
     let mut noise = Noise(0x4B44_0001 ^ rows);
     let ws = weights_with(g, &mut noise, |_| (0.0, 0.08));
     let x = fill(g, &g.entries[0].inputs[0].ty, &[(Rows, rows)], &mut noise).unwrap();
     let want = run(g, &ws, 0, std::slice::from_ref(&x)).unwrap();
     for settings in runs() {
-        let dev = Device::guess(&settings).pinned(pins.clone());
+        let base = Device::guess(&settings).pinned(pins.clone());
+        let dev = if fav {
+            base.clone().favoring("cuda_kda_ab")
+        } else {
+            base.clone()
+        };
         let plan = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
         let is_cuda = dev.platform.backend == "cuda";
         if is_cuda {
@@ -90,13 +86,15 @@ fn check_parity(g: &Graph, pins: &Pins, rows: u64, tol: f32, et: f32, bfa: bool)
         }
         let got = eval_plan(plan, &ws, &x, &settings);
         for (w, o) in want.iter().zip(&got) {
-            assert!(max_abs_diff(o.floats().unwrap(), w.floats().unwrap()) < tol);
+            let d = max_abs_diff(o.floats().unwrap(), w.floats().unwrap());
+            assert!(d < tol, "rows={rows} d={d} tol={tol} cuda={is_cuda}");
         }
         if is_cuda {
-            let nd = dev.without("cuda_kda_ab").without("cuda_kda_decay");
+            let nd = base.without("cuda_kda_ab").without("cuda_kda_decay");
             let bp = lower(g, 0, &[(Rows, rows)], &nd).unwrap();
             for (b, o) in eval_plan(bp, &ws, &x, &settings).iter().zip(&got) {
-                assert!(max_abs_diff(o.floats().unwrap(), b.floats().unwrap()) < et);
+                let d = max_abs_diff(o.floats().unwrap(), b.floats().unwrap());
+                assert!(d < et, "r={rows} d={d} et={et} fav={fav}");
             }
         }
     }
@@ -121,32 +119,38 @@ fn kda_ab_parity() {
             .pin("*bias*", BF16_FORM)
             .pin("*a_log*", BF16_FORM)
     };
-    let (mx_p, bf_a) = (mx("mxfp8"), Pins::all(BF16_FORM));
+    let (mx_p, mxp_p, bf_a) = (mx("mxfp8"), mx("mxfp8p"), Pins::all(BF16_FORM));
     let bf_p = bf_a.clone().activations(BF16_FORM).outputs(F32_FORM);
-    let (g_mx, cp) = (kda_graph(256, 160, 5, 32, 0), check_parity);
+    let g_mx = kda_graph(256, 160, 5, 32, 0);
+    let g_mxp = kda_graph(2304, 1280, 5, 32, 0);
+    let cp = check_parity;
+    let mxp_bf = mxp_p.clone().activations(BF16_FORM).outputs(F32_FORM);
     for r in [1u64, 4, 8, 12, 20, 40, 72] {
         let et = if r <= 4 { 1e-5 } else { 2e-3 };
         if r <= 20 {
-            cp(&g_mx, &mx_p, r, 8e-2, et, r <= 12);
+            cp(&g_mx, &mx_p, r, 8e-2, et, r <= 12, false);
+            cp(&g_mxp, &mxp_p, r, 2e-1, et, r <= 12, r <= 12);
+            cp(&g_mxp, &mxp_bf, r, 2e-1, 4e-2, r <= 12, r <= 12);
         }
-        cp(&g_mx, &bf_p, r, 8e-2, 2e-2, r <= 12);
+        cp(&g_mx, &bf_p, r, 8e-2, 2e-2, r <= 12, false);
     }
     for n_fa in [1024u64, 1056] {
         let g_k = kda_graph(256, n_fa, 4, 32, 0);
         for r in [1, 4, 8, 9] {
-            cp(&g_k, &mx_p, r, 8e-2, if r <= 4 { 1e-4 } else { 2e-3 }, true);
+            let et = if r <= 4 { 1e-4 } else { 2e-3 };
+            cp(&g_k, &mx_p, r, 8e-2, et, true, false);
         }
     }
     let mixed = mx_p.clone().pin("*w_fb*", BF16_FORM).activations(BF16_FORM);
-    cp(&g_mx, &mixed, 12, 8e-2, 2e-2, true);
+    cp(&g_mx, &mixed, 12, 8e-2, 2e-2, true, false);
     let mx_bf = mx_p.clone().activations(BF16_FORM).outputs(F32_FORM);
-    cp(&g_mx, &mx_bf, 4, 8e-2, 2e-2, true);
+    cp(&g_mx, &mx_bf, 4, 8e-2, 2e-2, true, false);
     let (sm, g_sm) = (
         |v| kda_graph(128, 16, 3, 16, v),
         kda_graph(128, 16, 3, 16, 0),
     );
     for (r, et) in [(1, 1e-5), (8, 2e-3)] {
-        cp(&g_sm, &bf_a, r, 5e-2, et, true);
+        cp(&g_sm, &bf_a, r, 5e-2, et, true, false);
     }
     let mut cuda = Platform::host(Limits::assumed());
     (cuda.backend, cuda.arch) = ("cuda".into(), "sm_121a".into());
@@ -183,6 +187,46 @@ fn kda_ab_parity() {
     }
     let mxf = mk(mx("mxint8").pin("*w_fa*", named("mxfp8").unwrap()));
     assert_eq!(pair(&g_mx, 1, &mxf), (0, 1));
+    let (d_mxp, d_mxp_bf) = (mk(mxp_p.clone()), mk(mxp_bf));
+    let (p_mxp, p_mx) = (lo(&g_mxp, 1, &d_mxp), lo(&g_mxp, 1, &d_fp8));
+    let p_bf = lo(&g_mxp, 1, &d_mxp_bf);
+    let (sp, ep, tp) = dec_src(&p_mxp);
+    let (sb, eb, tb) = dec_src(&p_bf);
+    assert!(ep == "cuda_kda_dec_mx8p_m1" && eb == ep && has(tp, "KDA_DEC_PLANAR 1"));
+    assert!(has(tb, "KDA_DEC_PLANAR 1") && !has(tp, "KDA_DEC_K1024 1"));
+    assert_eq!(sp.kernel.load(0).unwrap().group_bytes, 8.0);
+    assert_ne!(sp.kernel.load_key(), dec_src(&p_mx).0.kernel.load_key());
+    for (r, sf) in [(4, "m4"), (8, "m8")] {
+        assert_eq!(
+            dec_src(&lo(&g_mxp, r, &d_mxp)).1,
+            format!("cuda_kda_dec_mx8p_{sf}")
+        );
+    }
+    let mut bkeys = Vec::new();
+    for (p, sfx) in [(&p_mxp, "f32"), (&p_bf, "bf16"), (&p_mx, "mx")] {
+        let s = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "cuda_kda_bfa")
+            .unwrap();
+        bkeys.push(s.kernel.load_key());
+        if sfx != "mx" {
+            let Source::Fixed { entry, text, .. } = s.kernel.source() else {
+                panic!()
+            };
+            assert!(entry == format!("cuda_kda_bfa_mx8p_{sfx}") && has(text.0, "KDA_BFA_PLANAR 1"));
+        }
+        if sfx == "bf16" {
+            for (ld, nw) in [
+                (sb.kernel.load(0).unwrap(), 16.0),
+                (s.kernel.load(0).unwrap(), 48.5 / 5.03125),
+            ] {
+                assert!((ld.trip.loads - 5.03125).abs() < 1e-9);
+                assert!((ld.trip.width - nw).abs() < 1e-9 && ld.trip.e4m3 == 16.0);
+            }
+        }
+    }
+    assert_ne!(bkeys[0], bkeys[2]);
     // Check KDA_DEC_K1024 and decay_grid for m=1/4/8/9.
     for (n_fa, wk) in [(1024, true), (1056, false)] {
         let g_k = kda_graph(256, n_fa, 4, 32, 0);
@@ -211,7 +255,7 @@ fn kda_ab_parity() {
     (c121.backend, c121.arch, c121.units, c121.bandwidth) =
         ("cuda".into(), "sm_121".into(), 48, 273e9);
     c121.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
-    let mk_bf = |pl: Platform, pn: Pins| {
+    let mk_bf = |pl, pn| {
         Device::default()
             .on(pl)
             .pinned(pn)
@@ -219,36 +263,33 @@ fn kda_ab_parity() {
     };
     let bf121 = mk_bf(c121.clone(), bf_p.clone());
     for (r, sf) in [(40, "tc32"), (72, "tc64")] {
-        let p = lo(&g_mx, r, &bf121);
-        let (_, e, t) = dec_src(&p);
+        let (_, e, t) = dec_src(&lo(&g_mx, r, &bf121));
         assert!(e == format!("cuda_kda_dec_bf16_{sf}") && has(t, "KDA_FAST_EXP 1"));
     }
     // On GB10 mxfp8, m=1 wins and m=4,8 lose.
     c121.name = "NVIDIA GB10".into();
-    let d_gb = mk_bf(c121, mx_p.activations(BF16_FORM));
-    let d_no = d_gb
-        .clone()
-        .without("cuda_kda_ab")
-        .without("cuda_kda_decay");
     let us = |d: &Device, p: &Plan, f: &dyn Fn(&Step) -> bool| {
         d.step_seconds(p, p.steps.iter().find(|s| f(s)).unwrap())
             .unwrap()
             .0
             * 1e6
     };
-    for h in [16u64, 32] {
-        let (n, gl) = ((h * 64) as usize, kda_graph(2048, 1024, h, 64, 0));
-        for (r, win) in [(1u64, true), (4, false), (8, false)] {
-            let (p, pn) = (lo(&gl, r, &d_gb), lo(&gl, r, &d_no));
-            let dec = us(&d_gb, &p, &|s| s.kernel.name() == "cuda_kda_decay");
-            let fb = us(&d_no, &pn, &|s| {
+    for (pl, h) in [(false, 16u64), (false, 32), (true, 32)] {
+        for &r in if pl { &[1u64][..] } else { &[1, 4, 8] } {
+            let p0 = if pl { mxp_p.clone() } else { mx_p.clone() };
+            let dg = mk_bf(c121.clone(), p0.activations(BF16_FORM));
+            let dn = dg.clone().without("cuda_kda_ab").without("cuda_kda_decay");
+            let (n, gl) = ((h * 64) as usize, kda_graph(2048, 1024, h, 64, 0));
+            let (p, pn) = (lo(&gl, r, &dg), lo(&gl, r, &dn));
+            let dec = us(&dg, &p, &|s| s.kernel.name() == "cuda_kda_decay");
+            let fb = us(&dn, &pn, &|s| {
                 let z = s.kernel.sizes();
                 s.kernel.name().contains("mxfp8") && z.len() >= 3 && z[1] == n && z[2] == 1024
             });
-            let map = us(&d_no, &pn, &|s| {
+            let map = us(&dn, &pn, &|s| {
                 s.kernel.name() == "map" && s.write.len == r as usize * n
             });
-            assert_eq!(dec < fb + map, win, "h={h} r={r}");
+            assert_eq!(dec < fb + map, r == 1, "pl={pl} h={h} r={r}");
         }
     }
     let (g_c, f) = (kda_graph(128, 16, 1, 16, 0), Tensor::f32);
