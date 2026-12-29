@@ -23,6 +23,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUSTFLAGS: -D warnings
   # One toy decoder through the engine on the host, checked against the
   # interpreter, and one plan lowered for the native CPU kernels.
