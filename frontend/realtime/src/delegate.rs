@@ -1,6 +1,7 @@
 //! Responses delegation config and state machine for Live sessions.
 
 use crate::items::{self, Images, Item};
+use crate::live::hold;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -587,7 +588,9 @@ pub(crate) struct Delegator {
     active: Option<Active>,
     queued: VecDeque<Queued>,
     staged: Vec<Item>,
-    last_context: Vec<Message>,
+    /// The latest delegation, or the latest finished conversation.
+    last_context: Context,
+    last_response: Option<String>,
 }
 
 fn wrap_event(delegation_id: Option<&str>, event: Value) -> Value {
@@ -647,7 +650,8 @@ impl Delegator {
             active: None,
             queued: VecDeque::new(),
             staged: Vec::new(),
-            last_context: Vec::new(),
+            last_context: Context::default(),
+            last_response: None,
         }
     }
 
@@ -670,18 +674,21 @@ impl Delegator {
         (self.seq, format!("resp_{}_b{}", self.session_id, self.seq))
     }
 
-    /// Starts a run on `messages`, then the staged items.
-    fn start(&mut self, delegation_id: Option<String>, messages: Vec<Message>) -> RunSpec {
+    /// Starts a run on the last context, then staged items.
+    fn start(&mut self, delegation_id: Option<String>) -> RunSpec {
         let (run_id, response_id) = self.next_ids();
+        // A failed run must leave the last context's images unchanged.
+        let images = hold(&self.last_context.images).clone();
         let mut context = Context {
-            messages,
-            ..Context::default()
+            messages: self.last_context.messages.clone(),
+            fresh: Vec::new(),
+            images: Arc::new(Mutex::new(images)),
         };
         context.add(self.staged.drain(..));
         let run = RunSpec {
             run_id,
             response_id: response_id.clone(),
-            previous_response_id: None,
+            previous_response_id: self.last_response.clone(),
             config: self.config.clone(),
             context: context.hand(),
             cancel: Cancel::default(),
@@ -701,7 +708,10 @@ impl Delegator {
     }
 
     fn start_delegation(&mut self, q: Queued) -> Effects {
-        let run = self.start(Some(q.delegation_id.clone()), q.messages);
+        self.last_context = Context::default();
+        self.last_context.messages = q.messages;
+        self.last_response = None;
+        let run = self.start(Some(q.delegation_id.clone()));
         let created = json!({
             "type": "session.delegation.created",
             "offset_ms": q.offset_ms,
@@ -736,7 +746,6 @@ impl Delegator {
         offset_ms: u64,
         messages: Vec<Message>,
     ) -> Effects {
-        self.last_context = messages.clone();
         let queued = Queued {
             delegation_id,
             offset_ms,
@@ -777,11 +786,8 @@ impl Delegator {
         out.emit
             .push(wrap_event(active.delegation_id.as_deref(), event));
         active.in_flight = false;
-        match outcome {
-            Outcome::Failed => {
-                self.active = None;
-                self.start_next(&mut out);
-            }
+        let parked = match outcome {
+            Outcome::Failed => self.end_active(&mut out),
             Outcome::Finished {
                 text,
                 reasoning,
@@ -800,22 +806,32 @@ impl Delegator {
                     if !trimmed.is_empty() {
                         out.speak = Some(trimmed.to_owned());
                     }
-                    self.active = None;
-                    self.start_next(&mut out);
-                } else if let Some(client_event_id) = active.continue_after.take() {
-                    match self.continue_active(client_event_id.clone()) {
-                        Ok(run) => out.run = run,
-                        Err(r) => out.emit.push(error_envelope(
-                            r.code,
-                            r.message,
-                            r.param,
-                            client_event_id,
-                        )),
-                    }
+                    self.last_context = std::mem::take(&mut active.context);
+                    self.last_response = Some(active.response_id.clone());
+                    self.end_active(&mut out)
+                } else {
+                    active.continue_after.take()
+                }
+            }
+        };
+        if let Some(client_event_id) = parked {
+            match self.response_create(client_event_id.clone()) {
+                Ok(run) => out.run = out.run.take().or(run),
+                Err(r) => {
+                    let error = error_envelope(r.code, r.message, r.param, client_event_id);
+                    out.emit.push(error);
                 }
             }
         }
         out
+    }
+
+    /// Ends the active run and returns its queued `response.create`.
+    fn end_active(&mut self, out: &mut Effects) -> Option<Option<String>> {
+        let ended = self.active.take()?;
+        self.staged.extend(ended.extra);
+        self.start_next(out);
+        ended.continue_after
     }
 
     /// Handles `response.item.create`. `vision` allows images.
@@ -964,13 +980,13 @@ impl Delegator {
         if self.active.is_some() {
             return self.continue_active(client_event_id);
         }
-        if self.last_context.is_empty() && self.staged.is_empty() {
+        if self.last_context.messages.is_empty() && self.staged.is_empty() {
             return Err(Reject::bad(
                 "invalid_value",
                 "no pending calls or input items",
                 None,
             ));
         }
-        Ok(Some(self.start(None, self.last_context.clone())))
+        Ok(Some(self.start(None)))
     }
 }

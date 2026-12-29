@@ -255,8 +255,10 @@ fn delegator_edge_cases() {
 
     // Early continuation queued before completion runs once done arrives.
     let mut del = Delegator::new("s1".into(), cfg);
+    del.item_create(&json!({"type":"message","role":"user","content":[{"type":"input_text","text":"table at 8"}]}), false).unwrap();
     let started = del.delegated("d1".into(), 10, vec![Message::text("user", "hi")]);
     let run1 = started.run.unwrap();
+    assert_eq!(run1.context.messages[1].content, Some("table at 8".into()));
     let tc = ToolCall {
         id: Some("c1".into()),
         kind: "function".into(),
@@ -288,20 +290,18 @@ fn delegator_edge_cases() {
         };
         del.backend_done(run.run_id, json!({"type":"response.completed"}), outcome)
     };
-    let done = finish(&mut del, &run1, "", vec![tc]);
-    let run2 = done.run.expect("queued continuation should start");
-    assert_eq!(
-        run2.previous_response_id.as_deref(),
-        Some(run1.response_id.as_str())
-    );
+    let run2 = finish(&mut del, &run1, "", vec![tc]).run.unwrap();
+    assert_eq!(run2.previous_response_id, Some(run1.response_id));
     let answers = |m: &Message| m.tool_call_id.as_deref() == Some("c1");
     assert!(run2.context.messages.iter().any(answers));
     assert_eq!(run2.context.fresh.len(), 1);
 
-    // Standalone message item plus response.create starts without delegation_id.
-    let _ = finish(&mut del, &run2, "done", Vec::new());
+    // Input sent mid-run starts a run that keeps earlier turns.
     del.item_create(&json!({"type":"message","role":"user","content":[{"type":"input_text","text":"order A1"}]}), false).unwrap();
-    let run3 = del.response_create(None).unwrap().unwrap();
+    assert!(del.response_create(None).unwrap().is_none());
+    let run3 = finish(&mut del, &run2, "done", Vec::new()).run.unwrap();
+    assert_eq!(run3.previous_response_id, Some(run2.response_id));
     let order = |m: &Message| m.content.as_deref() == Some("order A1");
     assert!(run3.context.messages.iter().any(order));
+    assert!(run3.context.messages.iter().any(answers));
 }
