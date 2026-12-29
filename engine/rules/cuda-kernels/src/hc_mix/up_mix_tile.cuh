@@ -30,6 +30,9 @@ using namespace tessera;
 #ifndef HCM_GAIN_BF16
 #define HCM_GAIN_BF16 1
 #endif
+#ifndef HCM_TILE_CP
+#define HCM_TILE_CP 0
+#endif
 
 namespace {
 
@@ -169,14 +172,22 @@ TESSERA_FN void hut_body(
     // Neighbour columns sit 8 rows apart in the stage.
     u32 cl = lr % HUT_WC, q = cl % HUT_CT;
     u32 slot = (lr - cl) + ((q >> 1u) << 4u) + ((q & 1u) << 3u) + cl / HUT_CT;
-    auto load_w = [&](u32 s) {
+    auto load_w_only = [&](u32 s) {
 #pragma unroll
         for (u32 h = 0u; h < 4u; h++) {
             u32 p = h * HUT_N + slot;
             const u16* src = static_cast<const u16*>(w_up) + (u64(h) * hidden + c0 + lr) * k + s * HUT_KS + (lc << 3u);
             matmul::cp16_bf16(&sm[s & 1u].w[p][hut_word(p, lc)], src, true);
         }
+    };
+    auto load_w = [&](u32 s) {
+        load_w_only(s);
         matmul::cp_commit();
+    };
+    auto load_x_cp = [&](u32 s) {
+        bool ok = r0 + lr < m;
+        const u16* src = static_cast<const u16*>(down_p) + u64(ok ? (r0 + lr) : 0u) * k + s * HUT_KS + (lc << 3u);
+        matmul::cp16_bf16(&sm[s & 1u].x[lr][hut_word(lr, lc)], src, ok);
     };
 
     float4 x0, x1;
@@ -221,6 +232,20 @@ TESSERA_FN void hut_body(
         for (u32 ks = 0u; ks < HUT_KS / 16u; ks++) {
             u32 b[HUT_NB][2];
             hc_ld_rows(b, &st.x[lb_row][hut_word(lb_row, (ks << 1u) | lb_half)]);
+#if HCM_TILE_CP
+            u32 f[2][4];
+            auto ld_a = [&](u32 a, u32 sf) {
+                u32 ar = (a / HUT_AC) * HUT_N + wn * HUT_WC + ((a % HUT_AC) << 4u) + la_row;
+                mma::ldmatrix_x4(f[sf], &st.w[ar][hut_word(ar, (ks << 1u) | la_half)]);
+            };
+            ld_a(0u, 0u);
+#pragma unroll
+            for (u32 a = 0u; a < 4u * HUT_AC; a++) {
+                if (a + 1u < 4u * HUT_AC) ld_a(a + 1u, (a + 1u) & 1u);
+#pragma unroll
+                for (u32 n = 0u; n < HUT_NB; n++) mma::mma_staged_m16n8k16(acc[a][n], f[a & 1u], b[n]);
+            }
+#else
 #pragma unroll
             for (u32 a = 0u; a < 4u * HUT_AC; a++) {
                 u32 ar = (a / HUT_AC) * HUT_N + wn * HUT_WC + ((a % HUT_AC) << 4u) + la_row, f[4];
@@ -228,18 +253,28 @@ TESSERA_FN void hut_body(
 #pragma unroll
                 for (u32 n = 0u; n < HUT_NB; n++) mma::mma_staged_m16n8k16(acc[a][n], f, b[n]);
             }
+#endif
         }
     };
 
+    constexpr bool USE_CP = HCM_TILE_CP != 0 && HUT_DB;
     if (HCM_UNPACK) TESSERA_PDL();
-    load_w(0u);
+    if constexpr (USE_CP) load_w_only(0u);
+    else load_w(0u);
     if (!HCM_UNPACK) TESSERA_PDL();
-    load_x(0u);
-    store_x(0u);
+    if constexpr (USE_CP) {
+        load_x_cp(0u);
+        matmul::cp_commit();
+    } else {
+        load_x(0u);
+        store_x(0u);
+    }
 #pragma unroll 1
     for (u32 s = 0u; s < steps; s++) {
         bool more = s + 1u < steps;
-        if (more) {
+        if constexpr (USE_CP) {
+            matmul::cp_wait0();
+        } else if (more) {
             load_w(s + 1u);
             matmul::cp_wait1();
         } else {
@@ -247,15 +282,23 @@ TESSERA_FN void hut_body(
         }
         prim::block_sync();
         if (more) {
-            load_x(s + 1u);
+            if constexpr (USE_CP) {
+                load_w_only(s + 1u);
+                load_x_cp(s + 1u);
+                matmul::cp_commit();
+            } else {
+                load_x(s + 1u);
+            }
         } else {
 #pragma unroll
             for (u32 r = 0u; r < HUT_RA; r++) load_hn(r);
         }
         mma_stage(sm[s & 1u]);
-        if (more) {
-            store_x(s + 1u);
-            prim::block_sync();
+        if constexpr (!USE_CP) {
+            if (more) {
+                store_x(s + 1u);
+                prim::block_sync();
+            }
         }
     }
 

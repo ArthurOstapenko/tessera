@@ -33,6 +33,8 @@ tessera_lower::knob_table! {
     unpack_bf16 = 0, knob 0..=2;
     hn_ahead = 1, knob 0..=1;
     hn_flight = 2, knob 1..=2;
+    tile_cp = 0, knob 0..=1;
+    tile_cp = 1, chip "sm_121";
     dec_warps = 0, knob 0..=8;
     dec_min_rows = 2, knob 1..=64;
     tile = 1, rows 9..=192, chip "sm_120";
@@ -108,6 +110,8 @@ struct Tile {
     flight: usize,
     /// Whether a launch before it unpacks `q8_0` codes.
     unpack: bool,
+    /// Uses single-barrier cp.async for BF16 down and double-buffered ldmatrix.
+    cp: bool,
 }
 
 impl Tile {
@@ -125,6 +129,7 @@ impl Tile {
             ahead: knobs.hn_ahead(),
             flight: knobs.hn_flight(),
             unpack: site.w_q8,
+            cp: knobs.tile_cp() != 0,
         };
         let fits = hidden.is_multiple_of(tile.side) && k.is_multiple_of(tile.depth());
         (set > 0 && fits).then_some(tile)
@@ -374,6 +379,7 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
                 ("HCM_HN_CACHE", usize::from(k.hn_cache)),
                 ("HCM_RECOMPUTE_HN", 1),
                 ("HCM_GAIN_BF16", usize::from(k.gain_bf16)),
+                ("HCM_TILE_CP", usize::from(tile.cp)),
             ];
             return sized(PORT.source(t, "cuda_hc_up_mix_tile_rn"), sizes);
         }
@@ -384,6 +390,7 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
             ("HCM_HN_FLIGHT", tile.flight),
             ("HCM_UNPACK", usize::from(tile.unpack)),
             ("HCM_HN_CACHE", usize::from(k.hn_cache)),
+            ("HCM_TILE_CP", usize::from(tile.cp)),
         ];
         return sized(PORT.source(t, "cuda_hc_up_mix_tile"), sizes);
     }
