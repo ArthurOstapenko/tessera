@@ -309,17 +309,35 @@ fn stacked(want: Option<&Vec<usize>>, slice: &Slice, index: Option<usize>) -> Op
     })
 }
 
-/// One slice per matrix of a set, each one matrix.
+/// One slice per matrix, stacked on axis 0.
 fn parts<'a>(
     want: Option<&Vec<usize>>,
     stem: &str,
     named: impl Fn(&str) -> Vec<&'a Slice>,
 ) -> Option<Claim> {
-    let (count, one) = want?.split_first()?;
-    let mut parts = Vec::with_capacity(*count);
-    for e in 0..*count {
+    let want = want?;
+    let (first_dim, one) = want.split_first()?;
+    let s0 = *named(&stem.replace("{}", "0")).first()?;
+    let (count, each) = if wide(one) == wide(&s0.shape) {
+        (*first_dim, one)
+    } else if s0.shape.len() == want.len()
+        && s0.shape[0] > 0
+        && first_dim.is_multiple_of(s0.shape[0])
+        && *first_dim >= s0.shape[0]
+        && wide(&want[1..]) == wide(&s0.shape[1..])
+    {
+        (first_dim / s0.shape[0], s0.shape.as_slice())
+    } else {
+        return None;
+    };
+    if count == 0 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(count);
+    parts.push(s0.name.clone());
+    for e in 1..count {
         let slice = *named(&stem.replace("{}", &e.to_string())).first()?;
-        if wide(one) != wide(&slice.shape) {
+        if wide(each) != wide(&slice.shape) {
             return None;
         }
         parts.push(slice.name.clone());
