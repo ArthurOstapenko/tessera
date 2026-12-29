@@ -820,60 +820,57 @@ static inline void am_pf64_body(
     threadgroup float ss[AM_BQ * 36u], alpha_s[AM_BQ], m_s[AM_BQ], l_s[AM_BQ], diag_s[128u]; \
     threadgroup uint from_s[AM_BQ], to_s[AM_BQ];
 
-// Batched-query shared-KV split-K MMA decode for D=256, GQA=6.
-template <uint FMT>
-kernel void am_dec_m256(AM_DEC_ARGS) {
-    AM_MMA_SCRATCH(256u)
-    threadgroup uint sm_r[AM_BQ];
-    threadgroup uint sm_pos[AM_BQ];
-    threadgroup uint sm_cnt;
-    constexpr uint STRIDE = 264u;
-    uint q_blocks = (rows * 6u + AM_BQ - 1u) / AM_BQ;
+// Batched-query shared-KV split-K MMA decode for D in {128, 256}.
+template <uint D, uint FMT>
+kernel void am_dec_m(AM_DEC_ARGS) {
+    AM_MMA_SCRATCH(D)
+    threadgroup uint sm_r[32], sm_pos[32], sm_cnt;
+    if (rows == 0u) return;
+    constexpr uint STRIDE = D + 8u, DTILES = D / 32u;
+    uint gqa = heads / kv_heads;
+    uint q_blocks = (rows * gqa + AM_BQ - 1u) / AM_BQ;
     uint sp = tg.x % splits, rem = tg.x / splits, qb = rem % q_blocks;
-    uint sk = rem / q_blocks, kvh = sk % kv_heads, slot = sk / kv_heads;
-    if (slot >= seqs || rows == 0u) return;
+    uint sk = rem / q_blocks, kvh = sk % kv_heads, slot_idx = sk / kv_heads;
+    uint slot_groups = (rows == 1u) ? 1u : seqs;
+    if (slot_idx >= slot_groups) return;
 
+    uint slot = (rows == 1u) ? slots[0] : slot_idx;
     if (tid == 0u) {
-        uint cnt = 0u;
-        for (uint r = 0u; r < rows && cnt < AM_BQ; r++) {
-            if (slots[r] == slot) {
-                sm_r[cnt] = r;
-                sm_pos[cnt] = positions[r];
-                cnt++;
+        if (rows == 1u) {
+            sm_r[0] = 0u; sm_pos[0] = positions[0]; sm_cnt = 1u;
+        } else {
+            uint cnt = 0u;
+            for (uint r = 0u; r < rows && cnt < 32u; r++) {
+                if (slots[r] == slot) {
+                    sm_r[cnt] = r; sm_pos[cnt] = positions[r]; cnt++;
+                }
             }
+            sm_cnt = cnt;
         }
-        sm_cnt = cnt;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint total_q = sm_cnt * 6u;
-    uint q_base = qb * AM_BQ;
+    uint total_q = sm_cnt * gqa, q_base = qb * AM_BQ;
     if (q_base >= total_q) return;
     uint chunk_q = min(AM_BQ, total_q - q_base);
 
-    uint simd = tid >> 5u;
-    uint lane = tid & 31u;
-    uint qg = simd >> 2u;
-    uint dg = simd & 3u;
+    uint simd = tid >> 5u, lane = tid & 31u, qg = simd >> 2u, dg = simd & 3u;
     uint tile_row = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
     uint tile_col = (((lane >> 2u) & 2u) << 1u) + ((lane & 1u) << 1u);
     float qscale = scale * AM_LOG2E;
 
-    for (uint idx = tid * 4u; idx < AM_BQ * 256u; idx += AM_THREADS * 4u) {
-        uint qi = idx >> 8u;
-        uint d = idx & 255u;
+    for (uint idx = tid * 4u; idx < AM_BQ * D; idx += AM_THREADS * 4u) {
+        uint qi = idx / D, d = idx % D;
         half4 qh = half4(0.0h);
         if (qi < chunk_q) {
-            uint gidx = q_base + qi;
-            uint row = sm_r[gidx / 6u];
-            uint qh_idx = kvh * 6u + (gidx % 6u);
-            ulong q_off = (ulong(row) * heads + qh_idx) * 256ull + d;
+            uint gidx = q_base + qi, row = sm_r[gidx / gqa], qh_idx = kvh * gqa + (gidx % gqa);
+            ulong q_off = (ulong(row) * heads + qh_idx) * ulong(D) + d;
             qh = half4(*(device const float4 *)(q + q_off) * qscale);
         }
         *(threadgroup half4 *)(qs + qi * STRIDE + d) = qh;
     }
     if (tid < AM_BQ) {
         if (tid < chunk_q) {
-            uint p = sm_pos[(q_base + tid) / 6u];
+            uint p = sm_pos[(q_base + tid) / gqa];
             uint to = (p < keys) ? (p + 1u) : keys;
             uint from = (p > back) ? (p - back) : 0u;
             from_s[tid] = min(from, to);
@@ -891,31 +888,28 @@ kernel void am_dec_m256(AM_DEC_ARGS) {
     uint hi = am_live_span(from_s, to_s, chunk_q, lo, max_from, min_to);
     uint nkeys = (hi > lo) ? (hi - lo) : 0u;
     uint k_chunk = (nkeys + splits - 1u) / splits;
-    uint k_start = lo + min(sp * k_chunk, nkeys);
-    uint k_end = min(k_start + k_chunk, hi);
+    uint k_start = lo + min(sp * k_chunk, nkeys), k_end = min(k_start + k_chunk, hi);
 
-    simdgroup_float8x8 o_acc[8];
-    am_mma_kv_loop<256u, FMT, 8u>(
+    simdgroup_float8x8 o_acc[DTILES];
+    am_mma_kv_loop<D, FMT, DTILES>(
         k_buf, v_buf, page_table, slot_bias, bias_stride, slot, kvh, kv_heads, k_start, k_end,
         max_from, min_to, kept_mode, kept_param, page_shift, page_mask, tid, simd, lane, qg, dg,
         tile_row, qs, kvs, ss, ps, alpha_s, m_s, l_s, from_s, to_s, diag_s, o_acc);
 
     uint r = qg * 8u + tile_row;
     if (r < chunk_q) {
-        uint gidx = q_base + r;
-        uint row = sm_r[gidx / 6u];
-        uint qh_idx = kvh * 6u + (gidx % 6u);
-        uint cbase = dg * 64u + tile_col;
+        uint gidx = q_base + r, row = sm_r[gidx / gqa], qh_idx = kvh * gqa + (gidx % gqa);
+        uint cbase = dg * (D / 4u) + tile_col;
         if (splits == 1u) {
             float inv = (l_s[r] > 0.0f) ? (1.0f / l_s[r]) : 0.0f;
-            am_store_o<8u>(out + (ulong(row) * heads + qh_idx) * 256ull, cbase, o_acc, inv);
+            am_store_o<DTILES>(out + (ulong(row) * heads + qh_idx) * ulong(D), cbase, o_acc, inv);
         } else {
-            ulong pbase = ((ulong(row) * heads + qh_idx) * splits + sp) * 258ull;
+            ulong pbase = ((ulong(row) * heads + qh_idx) * splits + sp) * ulong(D + 2u);
             if (dg == 0u && tile_col == 0u) {
                 out[pbase] = (l_s[r] > 0.0f) ? (m_s[r] * AM_LN2) : -INFINITY;
                 out[pbase + 1u] = l_s[r];
             }
-            am_store_o<8u>(out + pbase + 2u, cbase, o_acc, 1.0f);
+            am_store_o<DTILES>(out + pbase + 2u, cbase, o_acc, 1.0f);
         }
     }
 }
@@ -942,14 +936,18 @@ AM_DEC_DIM(64)
 AM_DEC_DIM(128)
 AM_DEC_DIM(256)
 
-#define AM_DEC_MULTI_ENTRY(NAME, FMT) \
-    template [[host_name(#NAME)]] kernel void am_dec_m256<FMT>(AM_DEC_ARGS);
+#define AM_DEC_MULTI_ENTRY(NAME, D, FMT) \
+    template [[host_name(#NAME)]] kernel void am_dec_m<D, FMT>(AM_DEC_ARGS);
 
-AM_DEC_MULTI_ENTRY(am_dec_m256_f32, AM_F32)
-AM_DEC_MULTI_ENTRY(am_dec_m256_bf16, AM_BF16)
-AM_DEC_MULTI_ENTRY(am_dec_m256_f16, AM_F16)
-AM_DEC_MULTI_ENTRY(am_dec_m256_fp8, AM_FP8)
-AM_DEC_MULTI_ENTRY(am_dec_m256_nvfp4, AM_NVFP4)
+#define AM_DEC_MULTI_DIM(D) \
+    AM_DEC_MULTI_ENTRY(am_dec_m##D##_f32, D##u, AM_F32) \
+    AM_DEC_MULTI_ENTRY(am_dec_m##D##_bf16, D##u, AM_BF16) \
+    AM_DEC_MULTI_ENTRY(am_dec_m##D##_f16, D##u, AM_F16) \
+    AM_DEC_MULTI_ENTRY(am_dec_m##D##_fp8, D##u, AM_FP8) \
+    AM_DEC_MULTI_ENTRY(am_dec_m##D##_nvfp4, D##u, AM_NVFP4)
+
+AM_DEC_MULTI_DIM(128)
+AM_DEC_MULTI_DIM(256)
 
 #define AM_PF64_ENTRY(NAME, D, FMT)                                                          \
     kernel void NAME(AM_DEC_ARGS) {                                                          \

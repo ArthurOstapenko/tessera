@@ -1,5 +1,50 @@
 [
   {
+    "name": "attn_d128_gqa16_mma_dec_fp8",
+    "graph": {"listed": {"queries": {"step": 16}, "seqs": 2, "context": 256, "heads": 32, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": false, "scale": 0.08838835, "mask": "Causal"}},
+    "sizes": {"Seqs": 2, "Context": 256, "Rows": 2},
+    "platform": "m2_max",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "fp8", "named": []},
+    "knobs": ["attn_metal:splits=2"],
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]},
+      {"slots": [1], "positions": [8]},
+      {"slots": [0, 1], "positions": [8, 9]}
+    ],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "attn_metal_dec", "entry": "am_dec_m128_fp8"}}, {"pick": {"kernel": "attn_metal_reduce", "entry": "am_dec_reduce"}}]},
+    "tol": {"abs": 0.05, "peak": 0.0}
+  },
+  {
+    "name": "attn_d128_gqa16_mma_m17_fp8",
+    "graph": {"listed": {"queries": {"step": 32}, "seqs": 2, "context": 128, "heads": 32, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": false, "scale": 0.08838835, "mask": "Causal"}},
+    "sizes": {"Seqs": 2, "Context": 128, "Rows": 17},
+    "platform": "m2_max",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "fp8", "named": []},
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 1, 2, 3, 4, 5, 6, 7]},
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "positions": [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]}
+    ],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"pick": {"kernel": "attn_metal_dec", "entry": "am_dec_m128_fp8"}},
+    "tol": {"abs": 0.05, "peak": 0.0}
+  },
+  {
+    "name": "attn_d128_gqa8_mma_split_bf16",
+    "graph": {"listed": {"queries": {"step": 16}, "seqs": 2, "context": 256, "heads": 16, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": false, "scale": 0.08838835, "mask": "Causal"}},
+    "sizes": {"Seqs": 2, "Context": 256, "Rows": 3},
+    "platform": "m2_max",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "bf16", "named": []},
+    "knobs": ["attn_metal:splits=2"],
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3]},
+      {"slots": [0, 0, 0], "positions": [12, 13, 14]}
+    ],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "attn_metal_dec", "entry": "am_dec_m128_bf16"}}, {"pick": {"kernel": "attn_metal_reduce", "entry": "am_dec_reduce"}}]},
+    "tol": {"abs": 0.03, "peak": 0.0}
+  },
+  {
     "name": "attn_decode_bf16_paged16_m4",
     "graph": {"listed": {"queries": {"step": 8}, "seqs": 2, "context": 128, "heads": 8, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": false, "scale": 0.08838835, "mask": "Causal"}},
     "sizes": {"Seqs": 2, "Context": 128, "Rows": 4},
