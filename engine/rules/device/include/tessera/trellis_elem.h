@@ -251,7 +251,7 @@ TESSERA_FN void store_bfrag_s8(u32* tile, u32 row, u32 lane, const float v[4]) {
     if (sub == 0u) reinterpret_cast<u16*>(tile + 256u)[ks32 * 8u + row] = f32_to_bf16(sc);
 }
 
-// Blackwell m16n8k64 MXFP4 MMA with 2X scale selectors.
+// Blackwell m16n8k64 MXFP4 MMA, bid is 0 or 2.
 TESSERA_FN void mma_mxf4_k64_bt(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid, u16 tid) {
     mma::mma_mxf4_k64(d, a, b, sa, sb, 0u, 0u, bid, tid);
 }
