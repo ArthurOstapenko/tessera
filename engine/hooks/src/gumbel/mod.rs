@@ -86,6 +86,17 @@ impl GumbelKey {
     pub fn active_draft_temp(&self) -> f32 {
         self.draft_temp_for(self.think_phase.is_some_and(|(_, s)| s.inside))
     }
+
+    /// Advances `pos` and optional `<think>` phase state across `tokens`.
+    pub fn advance(mut self, tokens: &[u32]) -> Self {
+        self.pos = self.pos.wrapping_add(tokens.len() as u64);
+        if let Some((phase, state)) = &mut self.think_phase {
+            for &tok in tokens {
+                *state = phase.after(*state, tok);
+            }
+        }
+        self
+    }
 }
 
 /// Exact Gumbel-Max draw over filtered `(id, weight)` candidates.

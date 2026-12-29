@@ -17,11 +17,11 @@ fn engine(ranks: &Ranks, asks: Option<Asks>) -> Engine {
     };
     opened(ranks, joined(ranks, &settings), &settings).unwrap()
 }
-fn toy() -> Graph {
+pub(crate) fn toy() -> Graph {
     stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small())
 }
 /// Joins the peers of `ranks` with default knobs.
-fn joined(ranks: &Ranks, settings: &Settings) -> Option<Links> {
+pub(crate) fn joined(ranks: &Ranks, settings: &Settings) -> Option<Links> {
     let joined = ranks.join(settings, &Default::default(), &Default::default());
     joined.unwrap()
 }

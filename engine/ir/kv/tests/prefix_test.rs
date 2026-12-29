@@ -128,3 +128,21 @@ fn trie_matches_naive() {
         }
     }
 }
+
+#[test]
+fn steering_collision() {
+    let mut pool = Pool::new(2, 2, Box::new(Oldest::default()));
+    let mut index = Prefixes::new(1);
+    let ns = tessera_kv::SteerNamespace([1; 70]);
+    let key = vec![3, 4];
+    let a = pool.reserve(ns, 2, 2).unwrap();
+    pool.retain(a).unwrap();
+    index.keep(a, key.clone(), 2);
+    assert_eq!(index.find(&pool, ns.tag(), &key, 2), None);
+    let b = pool.reserve(ns.tag(), 2, 2).unwrap();
+    pool.retain(b).unwrap();
+    index.keep(b, key.clone(), 2);
+    assert_eq!(pool.tag(a), pool.tag(b));
+    assert_eq!(index.find(&pool, ns, &key, 2), Some((a, 2)));
+    assert_eq!(index.find(&pool, ns.tag(), &key, 2), Some((b, 2)));
+}

@@ -294,7 +294,7 @@ fn realtime_pipeline() {
     let vad = &created["session"]["turn_detection"];
     assert_eq!(vad["silence_duration_ms"], 500);
     let u1 = r#"{"type":"transcription_session.update","session":{"input_audio_format":"g711_ulaw","input_audio_transcription":{"language":"en","lookahead":3},"turn_detection":null}}"#;
-    assert_eq!(ask(&mut s, u1)["type"], "transcription_session.updated");
+    assert_eq!(ask(&mut s, u1)["session"]["type"], "transcription");
     let bad = r#"{"type":"session.update","event_id":"e1","session":{"input_audio_transcription":{"language":"xx"}}}"#;
     assert_eq!(ask(&mut s, bad)["error"]["event_id"], "e1");
     append(&mut s, &[0xFF; 1000]);
@@ -340,7 +340,7 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     model.generator = Some(Arc::new(Answers(tx, false, None)));
     let mut s = start_ws(stub.clone(), Some(model));
     let timeout = std::time::Duration::from_secs(5);
-    assert_eq!(read_json(&mut s)["type"], "session.created");
+    assert_eq!(read_json(&mut s)["session"]["type"], "realtime");
     assert_eq!(ask(&mut s, &picture("user", PNG))["error"]["event_id"], "p");
     let config =
         r#"{"type":"session.update","session":{"instructions":"A","turn_detection":null}}"#;
@@ -623,6 +623,7 @@ fn realtime_live_speaker_tags() {
     let d = read_json(&mut s);
     assert!(d["speaker"] == "SPEAKER_01" && d["words"][0]["word"] == "hello");
     assert_eq!(d["words"][0]["speaker"], d["speaker"]);
+    assert_eq!(d["usage"], json!({"type": "duration", "seconds": 0.125}));
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
 

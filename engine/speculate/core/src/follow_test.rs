@@ -94,6 +94,7 @@ fn grow_and_request_codec() {
         draft_off: false,
         headroom: 512,
         chain_cfg: [1, 50, 0],
+        chain_max_batch: 0,
         wide_conf: 50,
     };
     let rt = |p: Policy| {
@@ -103,6 +104,10 @@ fn grow_and_request_codec() {
         w.0.len()
     };
     let base_len = rt(sent);
+    rt(Policy {
+        chain_max_batch: 1,
+        ..sent
+    });
     let capped = Policy {
         gumbel: true,
         residual: true,
@@ -148,6 +153,7 @@ fn round_wire_codec() {
         draft_off: false,
         headroom: 64,
         chain_cfg: [1, 50, 0],
+        chain_max_batch: 0,
         wide_conf: 25,
     };
     let (spec, toks) = (SpecLen::fixed(2), ModeTokens::default());

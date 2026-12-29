@@ -1,8 +1,9 @@
 //! On-disk row encodings and decoders for host PLE tables.
 
 use crate::fitq;
+use crate::form::{Form, Read, form};
 use crate::trellis::{self, Codebook};
-use tessera_graph::{Bf16, E4M3, F16};
+use tessera_graph::{Bf16, DType, E4M3, F16};
 
 /// Column and row scales for a row-trellis PLE table.
 #[derive(Clone, Debug)]
@@ -173,5 +174,115 @@ pub fn decode_fp8_e8m0(codes: &[u8], scales: &[u8], dst: &mut [f32]) {
             let v = f32::from(E4M3(c)) * scale;
             *o = if norm { v } else { f32::from(Bf16::from(v)) };
         }
+    }
+}
+
+/// Per-row BF16-scaled FP8 E4M3 codes (`DIM` bytes + 2-byte scale).
+pub struct Fp8RowBf16<const DIM: usize> {
+    pub name: &'static str,
+}
+
+impl<const DIM: usize> Fp8RowBf16<DIM> {
+    pub const ROW_BYTES: usize = DIM + 2;
+
+    pub const fn named(name: &'static str) -> Self {
+        Self { name }
+    }
+}
+
+impl<const DIM: usize> Form for Fp8RowBf16<DIM> {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn dtype(&self) -> DType {
+        DType::F32
+    }
+    fn read(&self) -> Read {
+        Read::Decode
+    }
+    fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
+        let base = (index / DIM) * Self::ROW_BYTES;
+        let sc = f32::from(Bf16(u16::from_le_bytes([
+            bytes[base + DIM],
+            bytes[base + DIM + 1],
+        ])));
+        f32::from(E4M3(bytes[base + (index % DIM)])) * sc
+    }
+    fn unpack_all(&self, bytes: &[u8]) -> Vec<f32> {
+        let rows = bytes.len() / Self::ROW_BYTES;
+        let mut out = Vec::with_capacity(rows * DIM);
+        for r in 0..rows {
+            let chunk = &bytes[r * Self::ROW_BYTES..];
+            let sc = f32::from(Bf16(u16::from_le_bytes([chunk[DIM], chunk[DIM + 1]])));
+            for &b in &chunk[..DIM] {
+                out.push(f32::from(E4M3(b)) * sc);
+            }
+        }
+        out
+    }
+    fn pack(&self, data: &[f32]) -> Vec<u8> {
+        let mut out = vec![0u8; self.bytes(data.len())];
+        for (chunk, dst) in data.chunks(DIM).zip(out.chunks_mut(Self::ROW_BYTES)) {
+            let amax = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let raw = if amax == 0.0 { 0.0 } else { amax / 448.0 };
+            let sb = Bf16::from(raw);
+            let sc: f32 = sb.into();
+            let inv = if sc == 0.0 { 0.0 } else { 1.0 / sc };
+            for (o, &x) in dst[..DIM].iter_mut().zip(chunk) {
+                *o = E4M3::from(x * inv).0;
+            }
+            dst[DIM..DIM + 2].copy_from_slice(&sb.0.to_le_bytes());
+        }
+        out
+    }
+    fn narrow(&self) -> bool {
+        true
+    }
+    fn block(&self) -> usize {
+        DIM
+    }
+    fn bytes(&self, elements: usize) -> usize {
+        elements.div_ceil(DIM) * Self::ROW_BYTES
+    }
+    fn offset(&self, index: usize) -> usize {
+        (index / DIM) * Self::ROW_BYTES
+    }
+    fn elements(&self, offset: usize) -> usize {
+        (offset / Self::ROW_BYTES) * DIM
+    }
+    fn element_bytes(&self) -> f64 {
+        Self::ROW_BYTES as f64 / DIM as f64
+    }
+}
+
+pub const FP8_ROW4_BF16: Fp8RowBf16<4> = Fp8RowBf16::named("fp8_row4_bf16");
+pub const FP8_ROW64_BF16: Fp8RowBf16<64> = Fp8RowBf16::named("fp8_row64_bf16");
+pub const FP8_ROW96_BF16: Fp8RowBf16<96> = Fp8RowBf16::named("fp8_row96_bf16");
+pub const FP8_ROW128_BF16: Fp8RowBf16<128> = Fp8RowBf16::named("fp8_row128_bf16");
+
+form!("fp8_row4_bf16" => FP8_ROW4_BF16);
+form!("fp8_row64_bf16" => FP8_ROW64_BF16);
+form!("fp8_row96_bf16" => FP8_ROW96_BF16);
+form!("fp8_row128_bf16" => FP8_ROW128_BF16);
+
+/// Registered packed form name for `Fp8RowScale` with width `row_dim`.
+pub fn fp8_row_form(row_dim: usize) -> Option<&'static str> {
+    match row_dim {
+        4 => Some("fp8_row4_bf16"),
+        64 => Some("fp8_row64_bf16"),
+        96 => Some("fp8_row96_bf16"),
+        128 => Some("fp8_row128_bf16"),
+        _ => None,
+    }
+}
+
+/// Element width for a registered `Fp8RowBf16` form name.
+pub fn fp8_row_dim(name: &str) -> Option<usize> {
+    match name {
+        "fp8_row4_bf16" => Some(4),
+        "fp8_row64_bf16" => Some(64),
+        "fp8_row96_bf16" => Some(96),
+        "fp8_row128_bf16" => Some(128),
+        _ => None,
     }
 }

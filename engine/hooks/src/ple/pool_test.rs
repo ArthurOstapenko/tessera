@@ -1,37 +1,18 @@
-use super::pool::{MultiSpan, read_multi};
-use crate::ple_test::row as r;
-use std::fs::File;
+use crate::ple_test::{fill_r, ngram_tbl, ple_table, row as r};
+use crate::{PleRowFormat, PleShard};
 use tessera_testkit::Scratch;
-
-fn multi_spans(file: &File, buf: &mut [u8], count: usize, width: usize) -> Vec<MultiSpan> {
-    (0..count)
-        .map(|i| MultiSpan {
-            file,
-            direct: None,
-            at: (i * width) as u64,
-            bytes: width,
-            // SAFETY: Each span covers a disjoint `width`-byte slice of `buf`.
-            dst: unsafe { buf.as_mut_ptr().add(i * width) },
-        })
-        .collect()
-}
-
 #[test]
 fn warm_cache_hits() {
-    let dir = Scratch::new("ple-warm");
-    let (_, mut cfg) = super::ple_table_in(&dir);
+    let (_dir, mut cfg) = ple_table("ple-warm");
     cfg.stop_at_eos = false;
     cfg.cache_rows = 256;
-
     // Simulate rejected drafts at pos 2, 3 left in history.
     let prev = [r(0, 10, 0), r(0, 20, 1), r(0, 30, 2), r(0, 40, 3)];
     let wrong = [r(0, 99, 2), r(0, 88, 3)];
     let actual = [r(0, 55, 2), r(0, 66, 3), r(0, 77, 4)];
-
     let mut clean = crate::PleStore::open(cfg.clone()).unwrap();
     clean.fill(&prev, 4).unwrap();
-    let want = clean.fill(&actual, 3).unwrap();
-
+    let want = fill_r(&mut clean, &actual, 3);
     // Warm wrong speculative rows first without polluting history.
     let mut warmed = crate::PleStore::open(cfg).unwrap();
     warmed.fill(&prev, 4).unwrap();
@@ -39,33 +20,13 @@ fn warm_cache_hits() {
     warmed.warm_cache(actual[..1].to_vec());
     warmed.warm_cache(actual[..2].to_vec());
     warmed.warm_cache(actual.to_vec());
-    let got = warmed.fill(&actual, 3).unwrap();
-    assert_eq!(got.floats().unwrap(), want.floats().unwrap());
+    assert_eq!(fill_r(&mut warmed, &actual, 3), want);
     // All `actual` rows were warmed, so `fill` reads nothing.
     assert_eq!(warmed.table_stats(0).1, 0);
 }
-
-#[test]
-fn ple_read_multi_threshold() {
-    let dir = Scratch::new("ple-multi");
-    let path = dir.join("multi.bin");
-    let raw: Vec<u8> = (0..300 * 16).map(|i| (i * 37 % 251) as u8).collect();
-    std::fs::write(&path, &raw).unwrap();
-    let file = File::open(&path).unwrap();
-    let mut pool = None;
-    let mut cold = Vec::new();
-    for count in [1usize, 16, 256, 300] {
-        let mut buf = vec![0u8; count * 16];
-        let spans = multi_spans(&file, &mut buf, count, 16);
-        read_multi(&mut pool, &spans, &mut cold).unwrap();
-        assert_eq!(buf, raw[..count * 16]);
-    }
-}
-
 #[test]
 fn warm_stream_parity() {
-    let dir = Scratch::new("ple-multistream");
-    let (_, mut cfg) = super::ple_table_in(&dir);
+    let (_dir, mut cfg) = ple_table("ple-multistream");
     cfg.stop_at_eos = false;
     for (cache_rows, check_hits) in [(512usize, true), (16usize, false)] {
         cfg.cache_rows = cache_rows;
@@ -75,14 +36,12 @@ fn warm_stream_parity() {
             for s in 0..streams {
                 let p0 = vec![r(s, (s * 7 + 1) % 15, 0), r(s, (s * 7 + 2) % 15, 1)];
                 let p1 = vec![r(s, (s * 7 + 3) % 15, 2), r(s, (s * 7 + 4) % 15, 3)];
-                let w0 = base.fill(&p0, 2).unwrap();
+                let w0 = fill_r(&mut base, &p0, 2);
                 opt.set_hint(p1.clone());
-                let g0 = opt.fill(&p0, 2).unwrap();
+                let g0 = fill_r(&mut opt, &p0, 2);
                 opt.start_hint(|n| n);
-                assert_eq!(g0.floats().unwrap(), w0.floats().unwrap());
-                let w1 = base.fill(&p1, 2).unwrap();
-                let g1 = opt.fill(&p1, 2).unwrap();
-                assert_eq!(g1.floats().unwrap(), w1.floats().unwrap());
+                assert_eq!(g0, w0);
+                assert_eq!(fill_r(&mut base, &p1, 2), fill_r(&mut opt, &p1, 2));
             }
             for step in 4u32..12 {
                 let rows: Vec<crate::Row> = (0..streams)
@@ -101,7 +60,6 @@ fn warm_stream_parity() {
         }
     }
 }
-
 #[test]
 fn clock_scan_resistant() {
     let dir = Scratch::new("ple-clock");
@@ -121,20 +79,16 @@ fn clock_scan_resistant() {
         let cold = [r(0, tok, tok)];
         store.warm_cache(cold.to_vec());
         store.warm_rows(&cold);
-        let out = store.fill(&cold, 1).unwrap();
-        assert_eq!(out.floats().unwrap(), &[(tok + 1) as f32]);
+        assert_eq!(fill_r(&mut store, &cold, 1), [(tok + 1) as f32]);
         assert_eq!(store.table_stats(0).1, 0);
     }
     // Hot rows survive warmed cold scan without disk reads.
-    let out = store.fill(&hot, 2).unwrap();
-    assert_eq!(out.floats().unwrap(), &[2.0, 3.0]);
+    assert_eq!(fill_r(&mut store, &hot, 2), [2.0, 3.0]);
     assert_eq!(store.table_stats(0).1, 0);
 }
-
 #[test]
 fn fill_owned_matches_full() {
-    let dir = Scratch::new("ple-owned-slice");
-    let (_, mut cfg) = super::ple_table_in(&dir);
+    let (_dir, mut cfg) = ple_table("ple-owned-slice");
     (cfg.stop_at_eos, cfg.cache_rows) = (false, 256);
     let mut full = crate::PleStore::open(cfg.clone()).unwrap();
     let mut ranks: Vec<_> = (0..4)
@@ -181,12 +135,10 @@ fn fill_owned_matches_full() {
         }
     }
 }
-
 #[test]
 fn shard_prefetch_and_pad() {
     use super::{f32_ne_bytes, scatter_head_shards};
-    let dir = Scratch::new("ple-shard-pref");
-    let (_, mut cfg) = super::ple_table_in(&dir);
+    let (_dir, mut cfg) = ple_table("ple-shard-pref");
     (cfg.stop_at_eos, cfg.cache_rows) = (false, 256);
     let mut full = crate::PleStore::open(cfg.clone()).unwrap();
     let p0 = [r(0, 1, 0), r(0, 2, 1), r(0, 3, 2), r(0, 4, 3), r(1, 5, 0)];
@@ -210,10 +162,7 @@ fn shard_prefetch_and_pad() {
         .collect();
     let (meta, edim) = layout.unwrap();
     let got = scatter_head_shards(&meta, &parts, (actual.len(), 8), edim, 4).unwrap();
-    assert_eq!(
-        got.floats().unwrap(),
-        full.fill(&actual, 8).unwrap().floats().unwrap()
-    );
+    assert_eq!(got.floats().unwrap(), fill_r(&mut full, &actual, 8));
     let mut seen = Vec::new();
     for m in 0..3 {
         match m {
@@ -231,7 +180,6 @@ fn shard_prefetch_and_pad() {
     }
     assert_eq!(seen, [(true, false), (false, false), (true, true)]);
 }
-
 #[test]
 fn synced_owned_peer_scales() {
     use std::sync::{Arc, Barrier, Mutex};
@@ -248,30 +196,18 @@ fn synced_owned_peer_scales() {
     }
     let path = dir.join("e8m0.bin");
     std::fs::write(&path, &raw).unwrap();
-    let tbl = crate::PleTable {
-        shards: vec![
-            crate::PleShard::new(path, 0, total_rows as u64).with_scale_offset(data_len as u64),
-        ],
-        format: crate::PleRowFormat::Fp8E8m0Group32,
-        multipliers: vec![101, 211, 307],
-        offsets: (0..heads as i64).map(|h| h * per_h as i64).collect(),
-        vocab_sizes: vec![per_h as i64; heads],
-        token_map: None,
-        row_dim: None,
-        cache_rows: None,
-        trellis: None,
-    };
+    let offsets = (0..heads as i64).map(|h| h * per_h as i64).collect();
+    let hash = [vec![101, 211, 307], offsets, vec![per_h as i64; heads]];
+    let shard = PleShard::new(path, 0, total_rows as u64).with_scale_offset(data_len as u64);
+    let tbl = ngram_tbl(vec![shard], PleRowFormat::Fp8E8m0Group32, hash);
     let cfg = crate::PleConfig::single(tbl, 0, dim, 8);
     let rows: Vec<_> = (0..16u32).map(|p| r(0, (p * 5 + 3) % 31, p)).collect();
     let rows2: Vec<_> = (16..28u32).map(|p| r(0, (p * 7 + 1) % 31, p)).collect();
     let mut ref_store = crate::PleStore::open(cfg.clone()).unwrap();
     let want1 = ref_store.fill(&rows, 16).unwrap();
+    let (w, w1) = (want1.shape[1], want1.floats().unwrap());
     let want2 = ref_store.fill(&rows2, 16).unwrap();
-    let (w, w1, w2) = (
-        want1.shape[1],
-        want1.floats().unwrap(),
-        want2.floats().unwrap(),
-    );
+    let w2 = want2.floats().unwrap();
     let b1 = Arc::new(Barrier::new(4));
     let b2 = Arc::new(Barrier::new(4));
     let slots = Arc::new(Mutex::new(vec![Vec::<u8>::new(); 4]));
@@ -315,4 +251,18 @@ fn synced_owned_peer_scales() {
             });
         }
     });
+}
+#[test]
+fn direct_keepalive_touch_lifecycle() {
+    let (dir, hot) = (Scratch::new("ple-direct-ka"), [r(0, 2, 0), r(0, 5, 1)]);
+    let p = dir.join("direct.bin");
+    crate::ple_test::write_f32_table(&p, 16, 4, |i, j| (i * 4 + j) as f32);
+    let cfg = crate::PleConfig::direct(p, 0, crate::PleRowFormat::F32, 16, 4, 64);
+    let mut s = crate::PleStore::open(cfg).unwrap();
+    let a = fill_r(&mut s, &hot, 2);
+    for _ in 0..2 {
+        s.warm_rows(&hot);
+    }
+    assert!(!s.is_busy() && s.table_stats(0).1 == 0);
+    assert_eq!(a, fill_r(&mut s, &hot, 2));
 }

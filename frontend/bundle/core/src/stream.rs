@@ -99,9 +99,33 @@ pub(crate) fn claim_host_bytes(
     if !claim.parts.is_empty() {
         let mut parts = claim.parts.as_slice();
         let mut inner = None;
+        let outer = shape.and_then(|d| d.first()) == Some(&parts.len());
+        let row_cat = (!outer)
+            .then(|| crate::parts::row_cat_rows(by_name, parts, shape))
+            .flatten();
+        if let (Some(pr), Some(s)) = (row_cat, share)
+            && s.outer.is_none()
+            && s.axis == 0
+            && s.first + s.count <= parts.len() * pr
+        {
+            let spans = crate::parts::row_cat_spans(parts, pr, s.first, s.count);
+            let header = packed.map_or(0, |form| form.bytes(0));
+            let mut total = 0usize;
+            for (i, &(name, _, cnt)) in spans.iter().enumerate() {
+                let cut = (cnt != pr).then_some((0, cnt));
+                let size = bytes(by_name[name], cut);
+                total = total.saturating_add(if i == 0 {
+                    size
+                } else {
+                    size.saturating_sub(header)
+                });
+            }
+            return total;
+        }
         if let Some(s) = share
-            && let Some((&outer, member)) = shape.and_then(|d| d.split_first())
-            && outer == parts.len()
+            && row_cat.is_none()
+            && let Some((&outer_n, member)) = shape.and_then(|d| d.split_first())
+            && outer_n == parts.len()
         {
             let subset =
                 |(first, count): (usize, usize)| parts.get(first..first.checked_add(count)?);
@@ -109,7 +133,7 @@ pub(crate) fn claim_host_bytes(
                 parts = subset((s.first, s.count)).unwrap_or(parts);
             } else if s.axis > 0
                 && packed.is_some()
-                && let Some(sub) = subset(s.outer.unwrap_or((0, outer)))
+                && let Some(sub) = subset(s.outer.unwrap_or((0, outer_n)))
                 && sub.iter().all(|p| by_name[p.as_str()].shape == member)
             {
                 parts = sub;

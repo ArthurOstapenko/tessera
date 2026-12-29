@@ -1,6 +1,6 @@
 //! Per-slot recurrent checkpoints for stateful prefix reuse.
 
-use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END};
+use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END, Prompt};
 use crate::{Error, ExactAdopt, Head, Hooks, SnapTrack};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_kv::{PageCopy, RunId};
@@ -10,6 +10,7 @@ type Copies = Vec<(usize, PageCopy, Option<bool>)>;
 
 /// Retained exact-tail run with optional boundary checkpoints.
 pub(crate) struct ExactSlot {
+    pub(crate) steer_ns: tessera_kv::SteerNamespace,
     pub(crate) run: RunId,
     pub(crate) tail: Vec<u128>,
     pub(crate) snaps: Vec<(usize, u32)>,
@@ -26,13 +27,16 @@ impl ExactSlot {
 }
 
 /// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
-pub(crate) fn match_exact(
+fn match_exact(
     entry: &ExactSlot,
-    prompt: &[u128],
+    (prompt, req_steer_ns): Prompt<'_>,
     limit: usize,
     drop: usize,
     stride: usize,
 ) -> Option<(usize, Option<u32>)> {
+    if entry.steer_ns != req_steer_ns {
+        return None;
+    }
     let mut best: Option<(usize, Option<u32>)> = None;
     let len = entry.tail.len().saturating_sub(drop);
     if len > 0 && len <= limit && entry.clean_tail(drop) && prompt.starts_with(&entry.tail) {
@@ -84,6 +88,37 @@ impl ExactAdopt {
 }
 
 impl Kept {
+    /// Dense favors earlier ties. Paged favors later ties.
+    pub(crate) fn best_exact(
+        &self,
+        key: Prompt<'_>,
+        limit: usize,
+        drop: usize,
+    ) -> Option<(usize, usize, Option<u32>)> {
+        let paged = self.laned.is_some();
+        let n = if paged {
+            self.free.len()
+        } else {
+            self.exact.len()
+        };
+        let mut best: Option<(usize, usize, Option<u32>)> = None;
+        for i in 0..n {
+            let slot = if paged { self.free[i] as usize } else { i };
+            let Some((len, restored)) = self.exact[slot]
+                .as_ref()
+                .and_then(|e| match_exact(e, key, limit, drop, self.rewind_stride))
+            else {
+                continue;
+            };
+            if best.is_none_or(|(_, b, br)| {
+                (len, restored.is_none(), paged) > (b, br.is_none(), false)
+            }) {
+                best = Some((i, len, restored));
+            }
+        }
+        best
+    }
+
     /// Host snapshot IDs `slot`'s kept exact tail reads.
     pub fn snap_ids(&self, slot: u32) -> Vec<u32> {
         let tail = self.exact[slot as usize].as_ref();
@@ -91,7 +126,7 @@ impl Kept {
     }
 
     /// Takes `slot`'s exact tail and marks its landmarks to release.
-    pub(crate) fn take_tail(&mut self, slot: u32) -> Option<crate::kept::ExactSlot> {
+    pub(crate) fn take_tail(&mut self, slot: u32) -> Option<ExactSlot> {
         let tail = self.exact[slot as usize].take();
         self.gone.extend(tail.as_ref().map(|_| slot));
         tail

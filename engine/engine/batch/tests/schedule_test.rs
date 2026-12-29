@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 use tessera_engine::testing::{
     answer, batch_events, collect_ids, float_weights, host_settings, image, kept_k, knobbed,
-    loopback_links, open_on, open_target, open_toy, req, row, set_device_knobs, set_pool_pages,
-    set_ring_chunk, set_stateful, toy_decoder, toy_knobs,
+    loopback_links, open_on, open_target, open_toy, plan_cache_stats, req, row, set_device_knobs,
+    set_pool_pages, set_ring_chunk, set_stateful, toy_decoder, toy_knobs,
 };
 use tessera_engine::{
     Allowed, Engine, Event, Fault, Guide, Read, Recipe, Request, Settings, Sink, VisualPrompt,
@@ -132,6 +132,13 @@ fn pool_grows_shrinks() {
     set_stateful(&mut dynamic, true);
     assert_eq!(pooled(&mut dynamic), ((256, 32), want.clone()));
     assert!(dynamic.bytes() < peak_bytes);
+    dynamic.step(&[row(0, 1, 0)]).unwrap();
+    let (c, h) = plan_cache_stats(&dynamic);
+    assert!(c > 0 && Hooks::resize_kv_pool(&mut dynamic, 4).unwrap() == 4);
+    assert_eq!(plan_cache_stats(&dynamic).0, c);
+    dynamic.step(&[row(0, 1, 1)]).unwrap();
+    let (c2, h2) = plan_cache_stats(&dynamic);
+    assert!(h2 > h && c2 == c);
     check_ranked_pool(&want);
 }
 

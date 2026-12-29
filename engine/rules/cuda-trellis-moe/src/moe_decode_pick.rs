@@ -162,8 +162,8 @@ tessera_lower::knob_table! {
     reg8 = 1, chip "sm_121";
     reg_fc1 = 1, chip "sm_121";
     reg_down_min_blocks = 5, chip "sm_121";
-    batch_sk_lo = 192, chip "sm_121";
-    batch_sk_hi = 640, chip "sm_121";
+    batch_sk_lo = 144, chip "sm_121";
+    batch_sk_hi = 1200, chip "sm_121";
 }
 /// Decode kernel defines that knobs set.
 #[derive(Clone, Copy, Debug)]

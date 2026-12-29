@@ -396,7 +396,7 @@ fn all_reduce(num: &Numerics, parts: &[Tensor]) -> Result<Tensor, Error> {
         };
         sum = Some(match sum {
             None => p,
-            Some(s) => cpu::stage(num, &Stage::Add, &s, Some(&p), (0, 0))?,
+            Some(s) => cpu::stage(num, &Stage::Add, &s, &[&p], (0, 0))?,
         });
     }
     sum.ok_or_else(|| Error::Mismatch("a sum over no ranks".into()))
@@ -959,10 +959,11 @@ impl Context<'_> {
     /// `stages` over `args[0]`, operands from the rest in order.
     fn stages(&self, num: &Numerics, stages: &[Stage], args: &[&Tensor]) -> Result<Tensor, Error> {
         let mut x = args[0].clone();
-        let mut rest = args[1..].iter();
+        let mut rest = &args[1..];
         for s in stages {
-            let operand = (s.operands() == 1).then(|| *rest.next().expect("verified"));
-            x = cpu::stage(num, s, &x, operand, self.share)?;
+            let (operands, tail) = rest.split_at(s.operands());
+            rest = tail;
+            x = cpu::stage(num, s, &x, operands, self.share)?;
         }
         Ok(x)
     }

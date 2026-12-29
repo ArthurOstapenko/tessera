@@ -348,6 +348,7 @@ impl Engine {
             let mut ple_feeds = Vec::new();
             for port in &self.graph.entries[entry].inputs {
                 let feed = match port.role {
+                    Role::Steer => self.control_feed(rows, filled, None)?,
                     Role::Tokens => column(|r| r.token),
                     Role::Positions => column(|r| r.position),
                     Role::Slots => column(|r| r.slot),

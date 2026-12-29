@@ -43,3 +43,43 @@ fn warm_drafter_deep_sampled() {
         .unwrap();
     assert_eq!(dr.cached_plans(), warmed);
 }
+
+#[test]
+fn warm_mru_order() {
+    use crate::mtp_draft::MtpDrafter;
+    use crate::speculate::{DraftCore, VARY};
+    use crate::warm::mtp_warm_items as mi;
+    use tessera_engine::testing::host_settings;
+    use tessera_graph::DimName::{Context as C, Picks as P, Rows as R, Segments as S, Seqs as Q};
+    use tessera_models::{mla, mtp};
+
+    let none = &[tessera_lower::Wants::NONE];
+    let rows = |n| mi(n, 1, false, none, &[]).into_iter().map(|x| x.1);
+    assert!(rows(1024).eq([32, 64, 128, 256, 512, 16, 8, 4, 3, 2, 1, 1024]));
+    assert!(rows(24).eq([8, 4, 3, 2, 1, 16]));
+    let has = |c: &mut DraftCore, r, p, s, ctx, w, vary: &[_]| {
+        let b = tessera_engine_hooks::context_bucket(ctx, c.context);
+        let sz = [(Q, c.slots as u64), (R, r), (C, b), (S, s), (P, p)];
+        let k = c.plans.plan_key(&c.graph, 0, w, &sz, vary, &c.device);
+        c.plans.peek_plan(&k).is_some()
+    };
+    let g = dflash::stepper::<()>(&dflash::Config::toy(&spec(16, 16, 2, true), 4, 0, 2, 32768));
+    let mut dr = loaded(&g, 32768, 4, 43, &Settings::default());
+    dr.warm(1024).unwrap();
+    let n = (dr.cached_plans() / 4).max(16);
+    assert!(dr.core.plans.trim_to(n, usize::MAX) > 0);
+    let s = dr.draft_wants_for(true, false);
+    let m = dr.draft_wants_for(true, true);
+    let c = &mut dr.core;
+    assert!(has(c, 1024, 1, 1, 1028, s, &VARY) && has(c, 4, 1, 1, 8, s, &VARY));
+    assert!(!has(c, 64, 4, 4, 65536, m, &VARY));
+    let mut cfg = tessera_speculate_cases::testing::mla_cfg(true, 64);
+    (cfg.stack.vocab, cfg.stack.max_seqs) = (128, 4);
+    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&cfg, false));
+    let mut d = MtpDrafter::open(mg, 64, &Default::default(), &host_settings()).unwrap();
+    d.warm(64).unwrap();
+    assert!(d.core.plans.trim_to(12, usize::MAX) > 0);
+    let (w, dy) = (d.wants(), &[C, S]);
+    assert!(has(&mut d.core, 64, 1, 1, 64, w, dy) && has(&mut d.core, 1, 1, 1, 1, w, dy));
+    assert!(!has(&mut d.core, 32, 4, 4, 32, w, dy));
+}

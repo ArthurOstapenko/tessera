@@ -259,6 +259,14 @@ fn every_stage_runs() {
         let mut inputs = vec![x.clone()];
         match f.operand {
             Takes::Nothing => {}
+            Takes::Steering => {
+                ports.push(port(Shape(vec![Rows.into(), 2.into()]), U32));
+                ports.push(port(Shape(vec![1.into(), Ffn.into()]), F32));
+                ports.push(port(Shape(vec![1.into(), 2.into()]), F32));
+                inputs.push(Tensor::u32(vec![2, 2], vec![0, 0, 0, 1f32.to_bits()]));
+                inputs.push(Tensor::f32(vec![1, 8], vec![0.5; 8]));
+                inputs.push(Tensor::f32(vec![1, 2], vec![0.5, 1.0]));
+            }
             Takes::Broadcast | Takes::RowWeight => {
                 ports.push(port([Ffn], F32));
                 inputs.push(Tensor::f32(vec![8], vec![0.5; 8]));

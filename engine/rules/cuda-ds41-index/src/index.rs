@@ -262,6 +262,7 @@ impl IdxCore {
     load = idx_load,
     load_key = load_key((self.c.key(), self.batch, self.topk, self.ctopk, self.radix11, self.nvf4, self.stream_cols, self.fused_ctas)),
     unproven,
+    pdl,
 )]
 struct Ds41IdxStep {
     c: IdxCore,
@@ -443,6 +444,7 @@ fn idx_load(k: &Ds41IdxStep, _: usize) -> Option<Load> {
     load = sc_load,
     load_key = load_key(self.c.key()),
     unproven,
+    pdl,
 )]
 struct Ds41IdxScore {
     c: IdxCore,
@@ -523,6 +525,7 @@ fn sc_load(k: &Ds41IdxScore, _: usize) -> Option<Load> {
     load = sel_load,
     load_key = load_key((self.seqs, self.total_rows, self.max_cols, self.ratio, self.topk, self.ctopk, self.has_cand, self.cand_stride, self.cand_off, self.bs, self.ragged)),
     unproven,
+    pdl,
 )]
 struct Ds41IdxSelect {
     ragged: bool,

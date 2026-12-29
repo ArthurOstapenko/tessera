@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use tessera_engine_forward::probe::{sample_at, sample_segmented};
 use tessera_engine_forward::recipe;
-use tessera_engine_hooks::{EXACT_TAIL_SPLIT, entries::conf_k, row_bucket};
+use tessera_engine_hooks::{EXACT_TAIL_SPLIT, context_bucket, entries::conf_k, row_bucket};
 use tessera_graph::DimName::{self, Context, Rows, Segments};
 use tessera_graph::Role;
 use tessera_lower::{Plan, Wants};
@@ -42,14 +42,13 @@ impl Engine {
     }
 
     /// Max decode verify rows per slot warmed for sub-slot batches.
-    pub(super) fn warm_per_slot(&self) -> usize {
+    pub(crate) fn warm_per_slot(&self) -> usize {
         let knob = self.knob_reader();
-        let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
-            knob("spec", "suffix_max").unwrap_or(15)
+        let raw = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
+            knob("spec", "suffix_max").unwrap_or(15).saturating_add(1)
         } else {
-            0
+            1
         };
-        let raw = suf_max.max(15).saturating_add(1);
         let capped = match knob("warm", "per_slot_cap") {
             Some(cap) => raw.min(cap.max(1)),
             None => raw,
@@ -61,8 +60,7 @@ impl Engine {
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
         let period = usize::from(self.recurrent) * self.zigzag_ratio;
         let wide = (prefill && rows == self.chunk(self.prefill_chunk))
-            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail))
-            || rows == EXACT_TAIL_SPLIT;
+            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail));
         let period_b = !prefill && period > 1 && rows == period;
         let max = self.context;
         recipe::warm_contexts(rows, prefill, context, max, (wide, period_b))
@@ -256,15 +254,20 @@ impl Engine {
     ) {
         let fold = self.fold_cap();
         let floor = EXACT_TAIL_SPLIT / 4;
-        if self.slots <= 1 || rows < floor * 2 || rows > fold || context > fold {
+        if self.slots <= 1 || rows < floor * 2 || rows > fold {
             return;
         }
         let b = self.row_bucket_ctx();
+        let ctx_bucket = context_bucket(context.min(self.context), self.context);
         let max_segs = self.slots.min(rows / floor);
         let mut segs = 2usize;
         while segs <= max_segs {
             let (sample, seg_ends) = sample_segmented(rows, segs, self.context);
-            let (sizes, [filled, _]) = launch_of(&sample, &seg_ends, self.slots, self.context, b);
+            let (mut sizes, [filled, _]) =
+                launch_of(&sample, &seg_ends, self.slots, self.context, b);
+            if let Some((_, c)) = sizes.iter_mut().find(|(d, _)| *d == Context) {
+                *c = (*c).max(ctx_bucket);
+            }
             entries.push(WarmEntry {
                 sizes,
                 filled,

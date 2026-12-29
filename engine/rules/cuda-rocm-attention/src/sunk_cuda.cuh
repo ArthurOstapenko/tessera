@@ -1,9 +1,13 @@
 // Shared helpers for CUDA BF16 and FP8 ragged prefill.
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "kv_rot.cuh"
 using namespace tessera;
 #if defined(TESSERA_CUDA)
 namespace {
+#ifndef CS_ROT_OUT
+#define CS_ROT_OUT 0
+#endif
 constexpr u32 CS_WARPS = 4u, CS_BQ = CS_WARPS * 16u, CS_THREADS = CS_WARPS * TESSERA_LANES;
 #ifdef CS_NO_REL
 constexpr bool CS_HAS_REL = false;
@@ -136,6 +140,18 @@ template <u32 KV_FMT> TESSERA_FN uint4 cs_load8_bf16(const u8* buf, u64 off) {
 #else
         return make_uint4(mma::e4m3x2_to_f16x2(u16(raw.x)), mma::e4m3x2_to_f16x2(u16(raw.x >> 16u)), mma::e4m3x2_to_f16x2(u16(raw.y)), mma::e4m3x2_to_f16x2(u16(raw.y >> 16u)));
 #endif
+    }
+    if constexpr (KV_FMT == 3u) {
+        const u8* p = buf + (off >> 5u) * 18ull;
+        float sc = prim::from_fp16(*reinterpret_cast<const u16*>(p));
+        u32 bo = 2u + (static_cast<u32>(off & 31u) >> 1u);
+        u16 w0 = *reinterpret_cast<const u16*>(p + bo);
+        u16 w1 = *reinterpret_cast<const u16*>(p + bo + 2u);
+        return make_uint4(
+            cs_pack_mma(float(int(w0 & 0xfu) - 8) * sc, float(int((w0 >> 4u) & 0xfu) - 8) * sc),
+            cs_pack_mma(float(int((w0 >> 8u) & 0xfu) - 8) * sc, float(int(w0 >> 12u) - 8) * sc),
+            cs_pack_mma(float(int(w1 & 0xfu) - 8) * sc, float(int((w1 >> 4u) & 0xfu) - 8) * sc),
+            cs_pack_mma(float(int((w1 >> 8u) & 0xfu) - 8) * sc, float(int(w1 >> 12u) - 8) * sc));
     }
     if constexpr (KV_FMT == 4u) {
         float4 lo = prim::load_nvfp4x4(buf, off), hi = prim::load_nvfp4x4(buf, off + 4ull);

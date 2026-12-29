@@ -171,13 +171,17 @@ pub(super) fn open_engine(
     settings: &Settings,
     bounded: Option<BoundedKvConfig>,
 ) -> Result<Engine, String> {
-    let (n, max) = (graph.weights.len() as u32, o.max_model_len);
+    let n = graph.weights.len() as u32;
     let mut engine = phase(&o.progress, "target", |progress| {
         let mut e = phase(progress, "compile", |_| {
-            o.ranks
-                .open_bounded(links, graph.clone(), max, (recipe, settings), bounded)
+            o.open_target(links, graph.clone(), (recipe, settings), bounded)
         })?;
-        if let Some(cfg) = ple {
+        let ple_cfg = ple.map(|cfg| {
+            let mut sized = cfg.clone();
+            e.size_ple(&mut sized);
+            sized
+        });
+        if let Some(cfg) = &ple_cfg {
             e.reserve_ple(cfg.host_bytes())
                 .map_err(|err| err.to_string())?;
         }
@@ -185,7 +189,7 @@ pub(super) fn open_engine(
             e.ready().map_err(|err| err.to_string())?;
         }
         load_weights!(e, weights, progress, n, "target weights")?;
-        if let Some(store) = open_ple(ple, &e.device())? {
+        if let Some(store) = open_ple(ple_cfg.as_ref(), &e.device())? {
             e.try_set_ple(store).map_err(|err| err.to_string())?;
         }
         Ok(e)

@@ -40,9 +40,9 @@ impl Drafter {
         self.beam.enabled()
     }
 
-    /// Whether this drafter graph includes an Entry-1 cached-KV pass.
+    /// Whether Entry 1 supports cached-KV block chaining.
     pub fn has_cached(&self) -> bool {
-        self.beam.has_cached
+        self.has_cached_chain
     }
 
     /// Entry-1 output wants matching `draft_wants_for`.
@@ -69,7 +69,7 @@ impl Drafter {
 
     /// Warms Entry-1 cached-KV plans for batched multi-block chaining.
     pub fn warm_chain(&mut self, max_picks: usize, with_refill: bool) -> Result<(), Error> {
-        if !self.beam.has_cached {
+        if !self.has_cached_chain {
             return Ok(());
         }
         let wants = self.cached_wants_for(false, true);
@@ -118,7 +118,7 @@ impl Drafter {
         wants: Wants,
         gumbels: &[Option<GumbelKey>],
     ) -> Result<Vec<DraftOut>, Error> {
-        if blocks.is_empty() || blocks.len() > self.core.slots || !self.beam.has_cached {
+        if blocks.is_empty() || blocks.len() > self.core.slots || !self.has_cached_chain {
             return Err(Error::Rows);
         }
         self.drain_overlap()?;

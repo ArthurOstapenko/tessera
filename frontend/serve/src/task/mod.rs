@@ -24,6 +24,7 @@ pub(crate) mod sprite;
 pub(crate) mod transcribe;
 pub(crate) mod tune;
 pub(crate) mod video;
+pub(crate) mod warm;
 
 #[cfg(test)]
 mod draft_test;
@@ -344,6 +345,7 @@ impl<'a> Load<'a> {
         let mut model = Model {
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
+            steering: self.options.steering.get().cloned().unwrap_or_default(),
             default_sampling: self.sampling,
             slots: Some(self.options.slots),
             kv_cache_tokens: self.options.kv_cache_tokens,
@@ -575,7 +577,7 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 
 pub(crate) use generate::lowering;
 #[cfg(test)]
-pub(crate) use generate::{spec_warm_rows, warm_prefill_rows};
+pub(crate) use generate::spec_warm_rows;
 #[cfg(test)]
 pub(crate) use mtp::mtp_warm_rows;
 
@@ -628,6 +630,9 @@ pub(super) fn forward_lower(load: &Load) -> tessera_images::flow::Lower {
 
 /// Validates task-specific flag rules before opening an entry.
 pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
+    if options.steers() && entry.task != "generate" {
+        return Err("steering requires a text generation target".into());
+    }
     let takes = entry.flags.iter().any(|f| f.name == "--script");
     if options.given.contains_key("--script") && !takes {
         return Err(format!(

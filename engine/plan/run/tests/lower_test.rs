@@ -734,7 +734,12 @@ fn comm_overlaps_compute() {
 /// One slot of kept rows, 16 deep and `width` wide.
 fn kept(index: u32, room: usize, width: u32, page_rows: u32) -> Home {
     let info = kept_info(1, 16, width, page_rows);
-    Home::Kept { index, room, info }
+    Home::Kept {
+        index,
+        room,
+        info,
+        pool_max_pages: 0,
+    }
 }
 
 fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value {
@@ -868,4 +873,40 @@ fn router_side_lane_guards() {
     assert_eq!(lanes(&two, &[0, 1, 2, 3, 4, 5]), [3, 3, 0, 0, 0, 0]);
     assert_eq!(lanes(&two, &[0, 1, 2, 3, 6, 4, 5]), [3, 3, 3, 3, 0, 0, 0]);
     assert_eq!(lanes(&two, &[0, 2, 1, 3, 4, 5]), [3, 0, 3, 0, 0, 0]);
+}
+
+#[test]
+fn rebind_kept_alloc() {
+    let g = tessera_testkit::graphs::scale_add_chain(2);
+    let d1 = Device::guess(&host()).with_kept_alloc(Some(32));
+    let d2 = d1.clone().with_kept_alloc(Some(64));
+    let mut cache = tessera_lower::Cache::default();
+    let (p1, _) = cache
+        .wanting_shared(&g, 0, Wants::ALL, &[(Rows, 1)], &[], &d1)
+        .unwrap();
+    let (p2, _) = cache
+        .wanting_shared(&g, 0, Wants::ALL, &[(Rows, 2)], &[], &d1)
+        .unwrap();
+    assert_eq!(cache.len(), 2);
+    assert_eq!(
+        cache.rebind_kept_alloc(d1.generation(), d2.generation(), 64),
+        2
+    );
+    assert_eq!(cache.len(), 2);
+    let hits_before = cache.hits;
+    let (p1_new, _) = cache
+        .wanting_shared(&g, 0, Wants::ALL, &[(Rows, 1)], &[], &d2)
+        .unwrap();
+    let (p2_new, _) = cache
+        .wanting_shared(&g, 0, Wants::ALL, &[(Rows, 2)], &[], &d2)
+        .unwrap();
+    assert_eq!(cache.hits, hits_before + 2);
+    assert_ne!(p1_new.id, p1.id);
+    assert_ne!(p2_new.id, p2.id);
+    assert_eq!(*p1_new, *p1);
+    assert_eq!(*p2_new, *p2);
+    // Static paged plans without caps fail closed.
+    let mut static_paged = (*p1).clone();
+    static_paged.table = Some(Slot::floats(0, 16));
+    assert!(static_paged.with_kept_alloc(64).is_none());
 }

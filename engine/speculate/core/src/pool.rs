@@ -312,6 +312,8 @@ pub struct Policy {
     pub headroom: usize,
     /// Multi-block cached-KV chaining config `[blocks, conf_pct, refill]`.
     pub chain_cfg: [usize; 3],
+    /// Maximum active batch size eligible for draft chaining (`0` = unlimited).
+    pub chain_max_batch: usize,
     /// Confidence percent threshold for wide draft block selection.
     pub wide_conf: usize,
 }
@@ -342,6 +344,7 @@ impl Policy {
             | ((u32::from(refill != 0)) << 16)
             | ((self.wide_conf.min(100) as u32) << 24);
         w.u32(packed);
+        w.u32(self.chain_max_batch.min(u32::MAX as usize) as u32);
     }
 
     pub fn decode(r: &mut Reader) -> Option<Self> {
@@ -356,6 +359,7 @@ impl Policy {
         let (gumbel, residual) = (flags & 1 != 0, flags & 2 != 0);
         let headroom = usize::try_from(r.u64()?).ok()?;
         let packed = r.u32()?;
+        let chain_max_batch = r.u32()? as usize;
         let blocks = (packed & 0xff) as usize;
         let conf = ((packed >> 8) & 0xff) as usize;
         let refill = ((packed >> 16) & 0xff) as usize;
@@ -376,6 +380,7 @@ impl Policy {
             draft_off,
             headroom,
             chain_cfg: [blocks, conf, refill],
+            chain_max_batch,
             wide_conf,
         })
     }

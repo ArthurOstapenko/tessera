@@ -18,7 +18,9 @@ use tessera_mem::{Buffer, DType, Tensor, View};
 use tessera_run::{
     Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
     TapStageOut, VerifyRow,
-    cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph},
+    cache::{
+        GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, range_bufs, store_range,
+    },
     grid::{self, Grid},
     kernels::{self, Kernels},
     marks,
@@ -256,6 +258,22 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .collect()
     }
 
+    fn kept_spans(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<_> = self
+            .base
+            .plan
+            .kept
+            .iter()
+            .map(|&(_, s)| {
+                let b = self.buffer(s);
+                (b.device_ptr(), b.device_ptr() + b.size() as u64)
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     fn fire(
         &self,
         kernel: &<D as Device>::Kernel,
@@ -476,29 +494,36 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .iter()
             .filter_map(|&name| self.base.bound.get(&name).map(|&v| (name, v)))
             .collect();
-        let (key, range) = (
-            (self.base.plan.id, bound),
-            (steps.start, steps.end, profiled, l2.1, l2.2),
-        );
+        let key = (self.base.plan.id, bound);
+        let range = (steps.start, steps.end, profiled, l2.1, l2.2);
         let hit = self
             .graphs
             .get_mut(&key)
-            .is_some_and(|s| s.ptrs == self.ptrs && s.ranges.contains_key(&range));
+            .is_some_and(|s| s.range_hits(&range, &self.ptrs, l2.0));
         if !hit {
             self.note_cold_event();
             self.io_stage.borrow_mut().drain()?;
             let cap_start = profiled.then(Instant::now);
-            if let Some(grid) = sums.as_deref_mut() {
-                grid.pause()?;
-            }
-            let graph = match self.capture_steps(l2, &steps, cross, sums.as_deref_mut(), profiled) {
+            crate::pause_grid(&mut sums)?;
+            let track = self.kept_spans();
+            let cap = self.capture_steps(l2, &track, &steps, cross, sums.as_deref_mut(), profiled);
+            let graph = match cap {
                 Ok(graph) => graph,
                 Err(Capture::Split(at)) => return Ok((None, Some(at))),
                 Err(Capture::Err(e)) => return Err(e),
             };
-            let evicted = store_graph(&mut self.graphs, key.clone(), range, &self.ptrs, graph);
-            if !evicted.is_empty() {
-                self.evicted.extend(evicted);
+            let bufs = range_bufs(&self.base.plan, steps.clone());
+            let ev = store_range(
+                &mut self.graphs,
+                key.clone(),
+                range,
+                bufs,
+                &self.ptrs,
+                l2.0,
+                graph,
+            );
+            if !ev.is_empty() {
+                self.evicted.extend(ev);
                 self.finish_evicted_or_dirty()?;
             }
             // Drop launch descriptors after capturing the full plan.
@@ -506,14 +531,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.base.clear_launches();
             }
             if let Some(t0) = cap_start {
-                self.note_cold(
-                    "plan: capture",
-                    t0,
-                    format_args!(
-                        "plan={} steps={}..{} bound={:?}",
-                        key.0, steps.start, steps.end, key.1
-                    ),
+                let d = format_args!(
+                    "plan={} steps={}..{} bound={:?}",
+                    key.0, steps.start, steps.end, key.1
                 );
+                self.note_cold("plan: capture", t0, d);
             }
         }
         if cross && let Some(grid) = sums.as_deref_mut() {
@@ -638,29 +660,77 @@ impl OnGpu for Open<'_> {
     }
 }
 
+macro_rules! run_forward {
+    (
+        ref($this:ident) { $($rfn:ident($($ra:ident: $rat:ty),*) -> $rret:ty { $($re:tt)* };)* }
+        mut($mthis:ident) { $($mfn:ident($($ma:ident: $mat:ty),*) -> $mret:ty { $($me:tt)* };)* }
+    ) => {
+        $(fn $rfn(&$this, $($ra: $rat),*) -> $rret { $($re)* })*
+        $(fn $mfn(&mut $mthis, $($ma: $mat),*) -> $mret { $($me)* })*
+    };
+}
+
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
-    fn base(&self) -> &Base {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut Base {
-        &mut self.base
-    }
-    fn attic_bytes(&self) -> u64 {
-        let f = |b: &Buffer| device_buf::<D>(b).attic_bytes();
-        self.base.held.buffers().map(f).sum()
-    }
-
-    fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {
-        self.validate_plan_impl(plan)
-    }
-
-    fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.replan_with(plan, None)
-    }
-
-    fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
-        self.replan_shared_with(plan, None)
+    run_forward! {
+        ref(self) {
+            base() -> &Base { &self.base };
+            attic_bytes() -> u64 { self.base.held.buffers().map(|b| device_buf::<D>(b).attic_bytes()).sum() };
+            validate_plan(plan: &Plan) -> Result<(), Error> { self.validate_plan_impl(plan) };
+            read(slot: Slot) -> Result<Tensor, Error> { self.read_staged(slot, None) };
+            read_many(slots: &[Slot]) -> Result<Vec<Tensor>, Error> { self.read_many_staged(slots, None) };
+            step_attrs(step: usize) -> Option<KernelAttrs> { self.attrs.get(step).copied().flatten() };
+            dump() -> Result<Vec<PathBuf>, Error> { self.write_files(&self.base.plan) };
+            check_ready() -> Result<(), Error> { Runner::check_ready(self) };
+            address(slot: Slot) -> Option<u64> { Runner::check_ready(self).ok()?; Some(self.slot_ptr(slot)) };
+            device() -> String { format!("{} {}", D::BACKEND, self.ctx.name()) };
+            platform() -> tessera_gpukit::Platform { self.ctx.platform() };
+            precision() -> tessera_lower::Precision { tessera_lower::Precision::of(D::BACKEND) };
+            can_sample_rows() -> bool { self.can_sample_draws() };
+            has_state_snap(dst: u32, src: u32, snap: u32) -> bool { crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps) };
+            supports_overlap() -> bool { self.ctx.has_lanes() };
+        }
+        mut(self) {
+            base_mut() -> &mut Base { &mut self.base };
+            replan(plan: &Plan) -> Result<(), Error> { self.replan_with(plan, None) };
+            replan_shared(plan: Arc<Plan>) -> Result<(), Error> { self.replan_shared_with(plan, None) };
+            stage_weights(plan: &Plan) -> Result<(), Error> { self.stage_weights_impl(plan) };
+            drop_extra_weights(base: &Plan) -> Result<(), Error> { self.drop_extra_weights_impl(base) };
+            marks(step: usize) -> Result<Option<Marks>, Error> { self.marks_impl(step) };
+            write(slot: Slot, src: View) -> Result<(), Error> { self.write_staged(slot, src, None) };
+            write_at(slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> { self.write_at_staged(slot, offset, bytes, None) };
+            launching(launching: Launching) -> () { self.launching = launching; self.drop_graphs(); };
+            take_profile() -> Option<tessera_run::Profile> { let _ = self.flush_stamps(); self.base.profile.as_mut().map(std::mem::take) };
+            copy_from(d: Slot, off: usize, src: u64, n: usize) -> Result<(), Error> { self.copy_from_impl(d, off, src, n, None) };
+            can_screen_rows(rows: usize, vocab: usize) -> bool { self.can_screen_draws(rows, vocab) };
+            sample_rows(s: Slot, v: usize, r: &[SampleRow]) -> Result<Option<Vec<u32>>, Error> { self.draw_rows(s, v, r) };
+            sample_rows_into(s: Slot, v: usize, r: &[SampleRow], dst: u64, slot: (usize, usize)) -> Result<bool, Error> { self.draw_rows_into(s, v, r, dst, slot) };
+            verify_rows(s: Slot, v: usize, r: &[VerifyRow]) -> Result<Option<Vec<Drawn>>, Error> { self.verify_draws(s, v, r) };
+            make_room(bytes: u64) -> Result<(), Error> { self.shrink_shelf(bytes) };
+            page_weight(weight: u32, file: &Arc<dyn Filed>) -> Result<bool, Error> { self.shelve(weight, file) };
+            upload_weight(weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> { self.upload_weight_impl(weight, slot, bytes, None) };
+            upload_held_weight(w: u32, p: Option<u8>, s: Slot, n: usize, b: &[u8]) -> Result<(), Error> { self.upload_held_weight_impl(w, p, s, n, b, None) };
+            download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> { self.check_ready()?; self.kv.download(self.ctx, &self.base, p, g, dst) };
+            upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> { self.check_ready()?; self.kv.upload(self.ctx, &mut self.base, p, g, src) };
+            take_host_kv() -> Option<SavedKv> { self.kv.take() };
+            stash_host_kv(pool: Option<SavedKv>) -> () { self.kv.stash(pool); };
+            move_kv_pages(kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> { self.check_ready()?; self.kv.copy(&self.base.held, &self.base.plan, kind, p) };
+            copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, Error> { self.copy_state_dev(slot, snap, save) };
+            clear_state_snaps(slot: u32, keep: &[u32]) -> () { crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps); };
+            tap_stage(op: TapStageOp<'_>) -> Result<TapStageOut, Error> { self.run_tap_stage(op) };
+            kv_bulk(op: KvBulkOp<'_, '_>) -> Result<bool, Error> { self.run_kv_bulk(op, None) };
+            stash_spans(spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> { self.stash_frame(spans) };
+            restore_spans(token: u64, spans: &[(u32, usize, usize)]) -> Result<(), Error> { self.restore_frame(token, spans) };
+            clear_stash() -> () { self.stash.clear(); self.sync_ledger(); };
+            trim_caches() -> Result<(), Error> { self.trim_caches_with(None, CacheTrim::Full) };
+            sync_cache_budget() -> Result<Option<usize>, Error> { Ok(self.unified_excess().and_then(|e| self.apply_unified_excess(e))) };
+            submit(steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, (true, true), false, None).map(|_| ()) };
+            settle_forward(m: bool, r: bool, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> { self.settle_forward_impl(m, r, sum) };
+            queue(steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, (false, false), false, None).map(|_| ()) };
+            set_lane(lane: u8) -> () { self.ctx.set_lane(lane); };
+            record_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(self.ctx.record_lane(lane, slot)?) };
+            wait_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(self.ctx.wait_lane(lane, slot)?) };
+            clocked(steps: Range<usize>) -> Result<Option<f64>, Error> { self.run(steps, true, (true, true), false, None).map(|(s, _)| s) };
+        }
     }
 
     fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
@@ -673,52 +743,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.build_jobs(&jobs, 0)
     }
 
-    fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.stage_weights_impl(plan)
-    }
-
-    fn drop_extra_weights(&mut self, base: &Plan) -> Result<(), Error> {
-        self.drop_extra_weights_impl(base)
-    }
-
     fn refresh(&mut self) -> Result<Vec<Reload>, Error> {
         self.check_ready()?;
         let mut all = std::mem::take(&mut self.missed);
         all.extend(self.reload_with(None)?);
         Ok(all)
-    }
-
-    fn marks(&mut self, step: usize) -> Result<Option<Marks>, Error> {
-        self.marks_impl(step)
-    }
-
-    fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
-        self.write_staged(slot, src, None)
-    }
-
-    fn write_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
-        self.write_at_staged(slot, offset, bytes, None)
-    }
-
-    fn read(&self, slot: Slot) -> Result<Tensor, Error> {
-        self.read_staged(slot, None)
-    }
-
-    fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
-        self.read_many_staged(slots, None)
-    }
-
-    fn step_attrs(&self, step: usize) -> Option<KernelAttrs> {
-        self.attrs.get(step).copied().flatten()
-    }
-
-    fn dump(&self) -> Result<Vec<PathBuf>, Error> {
-        self.write_files(&self.base.plan)
-    }
-
-    fn launching(&mut self, launching: Launching) {
-        self.launching = launching;
-        self.drop_graphs();
     }
 
     fn knobs(&mut self, knobs: &Knobs, chip: &str) {
@@ -748,30 +777,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         }
     }
 
-    fn take_profile(&mut self) -> Option<tessera_run::Profile> {
-        let _ = self.flush_stamps();
-        self.base.profile.as_mut().map(std::mem::take)
-    }
-
-    fn check_ready(&self) -> Result<(), Error> {
-        Runner::check_ready(self)
-    }
-
-    fn address(&self, slot: Slot) -> Option<u64> {
-        Runner::check_ready(self).ok()?;
-        Some(self.slot_ptr(slot))
-    }
-
-    fn copy_from(
-        &mut self,
-        dst: Slot,
-        dst_byte_off: usize,
-        src_addr: u64,
-        bytes: usize,
-    ) -> Result<(), Error> {
-        self.copy_from_impl(dst, dst_byte_off, src_addr, bytes, None)
-    }
-
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
         self.check_ready()?;
         self.ensure_pager_ready()?;
@@ -799,189 +804,36 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         Ok(seconds / times as f64)
     }
 
-    fn device(&self) -> String {
-        format!("{} {}", D::BACKEND, self.ctx.name())
-    }
-
-    fn platform(&self) -> tessera_gpukit::Platform {
-        self.ctx.platform()
-    }
-
-    fn precision(&self) -> tessera_lower::Precision {
-        tessera_lower::Precision::of(D::BACKEND)
-    }
-
-    fn can_sample_rows(&self) -> bool {
-        self.can_sample_draws()
-    }
-    fn can_screen_rows(&mut self, rows: usize, vocab: usize) -> bool {
-        self.can_screen_draws(rows, vocab)
-    }
-
-    fn sample_rows(
-        &mut self,
-        s: Slot,
-        v: usize,
-        r: &[SampleRow],
-    ) -> Result<Option<Vec<u32>>, Error> {
-        self.draw_rows(s, v, r)
-    }
-
-    fn sample_rows_into(
-        &mut self,
-        s: Slot,
-        v: usize,
-        r: &[SampleRow],
-        dst: u64,
-        slot: (usize, usize),
-    ) -> Result<bool, Error> {
-        self.draw_rows_into(s, v, r, dst, slot)
-    }
-
-    fn verify_rows(
-        &mut self,
-        s: Slot,
-        v: usize,
-        r: &[VerifyRow],
-    ) -> Result<Option<Vec<Drawn>>, Error> {
-        self.verify_draws(s, v, r)
-    }
-
-    fn make_room(&mut self, bytes: u64) -> Result<(), Error> {
-        self.shrink_shelf(bytes)
-    }
-    fn page_weight(&mut self, weight: u32, file: &Arc<dyn Filed>) -> Result<bool, Error> {
-        self.shelve(weight, file)
-    }
-    fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
-        self.upload_weight_impl(weight, slot, bytes, None)
-    }
-
-    fn upload_held_weight(
-        &mut self,
-        weight: u32,
-        part: Option<u8>,
-        slot: Slot,
-        slot_bytes: usize,
-        bytes: &[u8],
-    ) -> Result<(), Error> {
-        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes, None)
-    }
-
-    fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
-        self.check_ready()?;
-        self.kv.download(self.ctx, &self.base, p, g, dst)
-    }
-    fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
-        self.check_ready()?;
-        self.kv.upload(self.ctx, &mut self.base, p, g, src)
-    }
     fn open_host_kv(&mut self, pages: usize, page: usize, by: Backed) -> Result<HostPool, Error> {
         self.check_ready()?;
         let ok = self.kv.open(self.ctx, &self.base.plan, pages, page, by);
         self.clear_graphs()?;
         Ok(ok)
     }
-    fn take_host_kv(&mut self) -> Option<SavedKv> {
-        self.kv.take()
-    }
-    fn stash_host_kv(&mut self, pool: Option<SavedKv>) {
-        self.kv.stash(pool);
-    }
-    fn move_kv_pages(&mut self, kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> {
-        self.check_ready()?;
-        self.kv.copy(&self.base.held, &self.base.plan, kind, p)
-    }
-    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        self.copy_state_dev(slot, snap, save)
-    }
+
     fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.check_ready()?;
-        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
-        crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, ptr)
+        let p = |s| self.buffer(s).device_ptr();
+        crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, p)
     }
-    fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
-        crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps)
-    }
-    fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
-        crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps);
-    }
-    fn download_state(
-        &mut self,
-        slot: u32,
-        snap: Option<u32>,
-        dst: &mut [u8],
-    ) -> Result<bool, Error> {
+
+    fn download_state(&mut self, s: u32, snap: Option<u32>, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
-        crate::kv::download_dev_state(self.ctx, &self.base.plan, slot, snap, dst, &self.snaps, ptr)
+        let p = |sl| self.buffer(sl).device_ptr();
+        crate::kv::download_dev_state(self.ctx, &self.base.plan, s, snap, dst, &self.snaps, p)
     }
+
     fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
-        crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, ptr)
+        let p = |s| self.buffer(s).device_ptr();
+        crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, p)
     }
-    fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
-        self.run_tap_stage(op)
-    }
-    fn kv_bulk(&mut self, op: KvBulkOp<'_, '_>) -> Result<bool, Error> {
-        self.run_kv_bulk(op, None)
-    }
-    fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
-        self.stash_frame(spans)
-    }
-    fn restore_spans(&mut self, token: u64, spans: &[(u32, usize, usize)]) -> Result<(), Error> {
-        self.restore_frame(token, spans)
-    }
-    fn clear_stash(&mut self) {
-        self.stash.clear();
-        self.sync_ledger();
-    }
-    fn trim_caches(&mut self) -> Result<(), Error> {
-        self.trim_caches_with(None, CacheTrim::Full)
-    }
-    fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
-        Ok(self
-            .unified_excess()
-            .and_then(|e| self.apply_unified_excess(e)))
-    }
+
     fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {
         let trim = self.cache_pressure(p, s);
         if trim != CacheTrim::None {
             self.trim_caches_with(None, trim)?;
         }
         Ok(trim)
-    }
-    fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run(steps, false, (true, true), false, None)
-            .map(|_| ())
-    }
-    fn settle_forward(
-        &mut self,
-        maintain: bool,
-        restore_ring: bool,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<(), Error> {
-        self.settle_forward_impl(maintain, restore_ring, sum)
-    }
-    fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run(steps, false, (false, false), false, None)
-            .map(|_| ())
-    }
-    fn supports_overlap(&self) -> bool {
-        self.ctx.has_lanes()
-    }
-    fn set_lane(&mut self, lane: u8) {
-        self.ctx.set_lane(lane);
-    }
-    fn record_lane(&mut self, lane: u8, slot: usize) -> Result<(), Error> {
-        Ok(self.ctx.record_lane(lane, slot)?)
-    }
-    fn wait_lane(&mut self, lane: u8, slot: usize) -> Result<(), Error> {
-        Ok(self.ctx.wait_lane(lane, slot)?)
-    }
-    fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
-        self.run(steps, true, (true, true), false, None)
-            .map(|(s, _)| s)
     }
 }

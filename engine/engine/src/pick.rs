@@ -114,16 +114,22 @@ impl Engine {
             floats = Some(self.read_floats(slot, picks.len() * vocab)?);
         }
         // Kept picks need normal logits, equal under any float mode.
-        for (k, &id) in ids.iter().enumerate() {
-            if !keep[k] {
-                continue;
+        if let Some(all) = &floats {
+            for (k, &id) in ids.iter().enumerate() {
+                if keep[k] {
+                    keep[k] = all[k * vocab + id as usize].is_normal();
+                }
             }
-            let at = k * vocab + id as usize;
-            keep[k] = match &floats {
-                Some(all) => all[at].is_normal(),
-                None => self.read_span(slot, at..at + 1)?[0].is_normal(),
-            };
-            if !keep[k] && floats.is_none() {
+        } else {
+            let indices: Vec<usize> = ids
+                .iter()
+                .enumerate()
+                .map(|(k, &id)| k * vocab + id as usize)
+                .collect();
+            for (k, v) in self.read_points(slot, &indices)?.into_iter().enumerate() {
+                keep[k] = v.is_normal();
+            }
+            if keep.contains(&false) {
                 floats = Some(self.read_floats(slot, picks.len() * vocab)?);
             }
         }
@@ -178,6 +184,38 @@ impl Engine {
         let outs = self.graph.entries[self.full].outputs.iter();
         outs.filter(|o| roles.contains(&o.role))
             .position(|o| o.role == role)
+    }
+
+    /// Single elements at `indices` of `slot`, batched into one transfer.
+    fn read_points(&mut self, slot: Slot, indices: &[usize]) -> Result<Vec<f32>, Error> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        if indices.iter().any(|&at| at >= slot.len) {
+            return Err(Error::Scores);
+        }
+        if ![F32_FORM.name(), BF16_FORM.name()].contains(&slot.form.name()) {
+            let max_end = indices.iter().copied().max().unwrap_or(0) + 1;
+            let all = self.read_floats(slot, max_end)?;
+            return Ok(indices.iter().map(|&at| all[at]).collect());
+        }
+        let elem = slot.form.bytes(1);
+        let mut raw = vec![0u8; indices.len() * elem];
+        let mut spans: Vec<(Slot, usize, &mut [u8])> = indices
+            .iter()
+            .zip(raw.chunks_exact_mut(elem))
+            .map(|(&at, dst)| (slot, slot.form.offset(at), dst))
+            .collect();
+        if !self
+            .runner
+            .kv_bulk(tessera_run::KvBulkOp::Download(&mut spans))?
+        {
+            let held = self.runner.held();
+            for (s, off, dst) in spans {
+                held.download(s, off, dst)?;
+            }
+        }
+        Ok(slot.form.unpack_all(&raw))
     }
 
     /// Elements `at` of `slot`, alone if they decode alone.
@@ -710,6 +748,7 @@ impl Engine {
         let perm = order.as_ref().map(|(p, _)| p.as_slice());
         for port in &self.graph.entries[entry].inputs {
             let feed = match port.role {
+                Role::Steer => self.control_feed(rows, filled, perm)?,
                 Role::Tokens => column(|r| r.token),
                 Role::Positions => column(|r| r.position),
                 Role::Slots => column(|r| r.slot),
@@ -800,5 +839,87 @@ impl Engine {
             },
             filled,
         ))
+    }
+}
+
+impl Engine {
+    pub fn load_steering(&mut self, first: u32, tables: Vec<Tensor>) -> Result<(), Error> {
+        if !tables.is_empty() {
+            self.controls = vec![[0; 2]; self.slots];
+            for (i, t) in tables.into_iter().enumerate() {
+                self.load_weight(first + i as u32, &crate::Weight::Floats(t))?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn control_feed(
+        &self,
+        rows: &[Row],
+        filled: usize,
+        order: Option<&[usize]>,
+    ) -> Result<Tensor, Error> {
+        let mut words = vec![0; filled * 2];
+        for (i, pair) in words
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .take(rows.len())
+            .enumerate()
+        {
+            let at = order.map_or(i, |o| o[i]);
+            let slot = rows[at].slot as usize;
+            pair.copy_from_slice(self.controls.get(slot).ok_or(Error::Rows)?);
+        }
+        Ok(Tensor::u32(vec![filled, 2], words))
+    }
+}
+
+impl Engine {
+    pub(crate) fn steer_slot(
+        &mut self,
+        slot: u32,
+        sel: crate::SteerSelection,
+    ) -> Result<(), Error> {
+        if self.controls.is_empty() {
+            return Ok(());
+        }
+        if self.is_lead() {
+            let mut w = tessera_engine_comm::Writer::default();
+            w.u32(crate::ranks::SET_STEER)
+                .u32(slot)
+                .u32(sel.slot)
+                .u32(sel.scale_bits);
+            self.round(&w.0)?;
+        }
+        crate::Hooks::set_steering(self, slot, sel);
+        Ok(())
+    }
+
+    pub(crate) fn apply_steer(&mut self, rest: &[u8]) -> Result<(), Error> {
+        let mut r = tessera_engine_comm::Reader(rest);
+        let at = r.u32().ok_or(Error::Wire)? as usize;
+        *self.controls.get_mut(at).ok_or(Error::Wire)? =
+            [r.u32().ok_or(Error::Wire)?, r.u32().ok_or(Error::Wire)?];
+        r.is_empty().then_some(()).ok_or(Error::Wire)
+    }
+
+    /// Loads `count` KV pages past `vram` into `pages`.
+    pub(crate) fn load_kv_pages(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+    ) -> Result<usize, Error> {
+        if self.kv_store.is_none() {
+            return Ok(0);
+        }
+        self.ensure_kept_plan()?;
+        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
+        store.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
+            run.upload_kept_pages(p, g, b)?
+                .then_some(())
+                .ok_or(Error::RowPlace)
+        })
     }
 }

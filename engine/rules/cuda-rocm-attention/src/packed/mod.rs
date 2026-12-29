@@ -153,6 +153,7 @@ fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
     launches = packed_launches,
     load = packed_load,
     unproven,
+    pdl,
 )]
 struct PackedAttend {
     lanes: usize,

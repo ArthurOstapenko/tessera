@@ -25,6 +25,7 @@ using namespace tessera;
 // Single-pass token-scale prep for 8 rows across all K blocks.
 extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_prep(
     const trellis::x_t* x, const float* suh, u32* out, u32 m, u32 k, u32 phase) {
+    TESSERA_PDL();
     (void)phase;
     constexpr u32 NB = A8_SINGLE_NBLK;
     constexpr u32 G = (NB % 4u == 0u) ? 4u : ((NB % 2u == 0u) ? 2u : 1u);
@@ -53,6 +54,7 @@ extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_pr
 // Single-pass block-scale prep, one 8-row tile per block.
 extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_prep(
     const trellis::x_t* x, const float* suh, u32* out, u32 m, u32 k, u32 phase) {
+    TESSERA_PDL();
     (void)phase;
     u32 c0 = blockIdx.x, r0 = blockIdx.y << 3u, rt = blockIdx.y >> 3u, sub = blockIdx.y & 7u;
     u32 nblk = k >> 7u, mt = (m + 63u) >> 6u, mpad = mt << 6u;
@@ -75,6 +77,7 @@ extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_pr
 // Phase 0 finds block maxima, phase 1 quantizes.
 extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_prep(
     const trellis::x_t* x, const float* suh, u32* out, u32 m, u32 k, u32 phase) {
+    TESSERA_PDL();
     u32 c0 = blockIdx.x, rt = blockIdx.y, r0 = rt << 6u, nblk = k >> 7u;
     u32 mt = (m + 63u) >> 6u, mpad = mt << 6u;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u);

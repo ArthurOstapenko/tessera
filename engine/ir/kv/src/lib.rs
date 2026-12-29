@@ -23,6 +23,7 @@ mod reuse;
 #[cfg(test)]
 mod reuse_test;
 mod spec;
+pub mod steering;
 mod store;
 #[cfg(test)]
 mod store_test;
@@ -38,7 +39,7 @@ mod uring_pool_test;
 pub use evict::{Evict, Oldest};
 pub use flight::{Move, pair_runs};
 pub use lanes::{Lanes, LanesSnapshot};
-pub use pool::{Error, PageCopy, Pool, RunId, Stats, Tag};
+pub use pool::{Error, PageCopy, Pool, RunId, RunKey, Stats, SteerNamespace, Tag};
 pub use prefix::Prefixes;
 pub use remote::{Transport, ibv};
 pub use reuse::{Begin, Why, begin};

@@ -465,7 +465,10 @@ impl BatchMtp<'_> {
         skip: usize,
         can_reuse: bool,
     ) -> Result<usize, Error> {
-        if !can_reuse || self.core.target.stateful() || self.core.kept.is_none() {
+        if !can_reuse
+            || self.core.target.stateful()
+            || !self.core.kept.as_ref().is_some_and(|k| k.can_store(slot))
+        {
             return Ok(skip);
         }
         let limit = tokens.len().saturating_sub(1);
@@ -617,6 +620,7 @@ impl BatchMtp<'_> {
         &mut self,
         tokens: &[u32],
         reuse_ok: bool,
+        ns: tessera_kv::SteerNamespace,
     ) -> Result<Option<ExactAdopt>, Error> {
         let (paged, exact) = (self.core.target.lanes().is_some(), self.exact());
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
@@ -632,7 +636,8 @@ impl BatchMtp<'_> {
             return Ok(self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0)));
         };
         let limit = usize::from(reuse_ok) * tokens.len().saturating_sub(1);
-        let extra = kept.admit_need(tokens, limit, usize::from(reuse_ok));
+        let drop = usize::from(reuse_ok);
+        let extra = kept.admit_need(tokens, limit, drop, ns);
         if paged
             && !self
                 .core
@@ -641,7 +646,7 @@ impl BatchMtp<'_> {
         {
             return Ok(None);
         }
-        Ok(kept.admit_mtp(tokens, reuse_ok, exact))
+        Ok(kept.admit_scoped(tokens, limit, (exact, drop), ns))
     }
 
     pub(super) fn finish_resumed(
@@ -722,11 +727,13 @@ impl BatchMtp<'_> {
                 front.resume.history.clone(),
                 can_reuse && front.visual.is_none(),
             );
-            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req)? else {
+            let steering = front.resume.request.steering;
+            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req, steering.namespace)? else {
                 return Ok(());
             };
             let p = self.draft.paused_active.pop_front().expect("paused");
             let slot = adopt.slot;
+            self.core.target.set_steering(slot, steering);
             let skip =
                 self.adopt_paused(slot, p.visual, &tokens, adopt, (reuse_req, p.resume.start))?;
             if skip >= p.resume.start {
@@ -748,11 +755,13 @@ impl BatchMtp<'_> {
                 front.request.tokens.clone(),
                 can_reuse && front.visual.is_none() && front.request.prompt_logprobs.is_none(),
             );
-            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req)? else {
+            let steering = front.request.steering;
+            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req, steering.namespace)? else {
                 return Ok(());
             };
             let p = self.draft.paused_prefill.pop_front().expect("paused");
             let slot = adopt.slot;
+            self.core.target.set_steering(slot, steering);
             let skip =
                 self.adopt_paused(slot, p.visual, &tokens, adopt, (reuse_req, usize::MAX))?;
             let drop_before = if self.can_batch_dflash() {

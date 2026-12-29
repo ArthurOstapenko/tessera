@@ -1,6 +1,9 @@
 //! GQA-shared split-K decode attention with sinks and bias.
 
-use crate::{GateSpec, peel_gate_arm, unwrap_gated};
+use crate::{
+    GateSpec, decode_entry, peel_gate_arm, rocm_waves_cap, rot_fits, unwrap_gated, unwrap_rot,
+    uses_fast_gqa,
+};
 use crate::{LANES, needs};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, rocm_rule};
 use tessera_graph::{DimName, Op, Order};
@@ -110,14 +113,6 @@ tessera_lower::knob_table! {
     fast_exp2 = 1, knob 0..=1;
 }
 
-fn rocm_waves_cap(chip: &str) -> usize {
-    if matches!(chip, "gfx1100" | "gfx1151") {
-        3
-    } else {
-        2
-    }
-}
-
 tessera_lower::knob_table! {
     kernel "rocm_decode_sunk" as RocmTune;
     splits, knob 1..=64, dynamic;
@@ -134,14 +129,6 @@ tessera_device::device_module!(
     cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS)
 );
 tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS));
-
-fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
-    if verify {
-        dec_table!("rocm_dec_verify_v2", "", width, kv_form)
-    } else {
-        dec_table!("rocm_dec_sunk_v2", "", width, kv_form)
-    }
-}
 
 pub(crate) fn kept_mode(
     layout: &'static dyn Layout,
@@ -479,6 +466,7 @@ struct DecodeSpec {
     tc_kv_l1: bool,
     fast_exp2: bool,
     gate: GateSpec,
+    rot_out: u8,
 }
 
 /// Rows per block: one, four, or matrix-unit tiles.
@@ -533,6 +521,8 @@ impl DecodeSpec {
                 self.bound.map(|v| (name, v)),
                 (self.path == Path::VerifyTc && self.tc_kv_l1).then_some(("DEC_TC_KV_L1", 1)),
                 (!self.fast_exp2).then_some(("DEC_FAST_EXP2", 0)),
+                (self.splits == 1 && self.rot_out > 0)
+                    .then_some(("DEC_ROT_OUT", self.rot_out as usize)),
             ];
             cuda_decode_source_with(self.m.lanes, self.entry, defs.into_iter().flatten())
         } else {
@@ -553,7 +543,8 @@ impl DecodeSpec {
 
     fn merge_source(&self) -> Source {
         if self.cuda {
-            Source::cuda(cuda_decode_source(self.m.lanes), "rocm_dec_merge")
+            let defs = (self.rot_out > 0).then_some(("DEC_ROT_OUT", self.rot_out as usize));
+            cuda_decode_source_with(self.m.lanes, "rocm_dec_merge", defs)
         } else {
             Source::rocm(rocm_decode_source(self.m.lanes), "rocm_dec_merge")
         }
@@ -605,6 +596,7 @@ impl DecodeSpec {
             self.0.tc_kv_l1,
             self.0.fast_exp2,
             self.0.m.bias_stride.is_some(),
+            self.0.rot_out,
         ),
     )),
 )]
@@ -631,6 +623,7 @@ struct DecodeSunk(DecodeSpec);
         self.0.cuda,
         self.0.gate.mode,
         self.0.gate.bf16,
+        self.0.rot_out,
     )),
 )]
 struct DecodeMerge(DecodeSpec);
@@ -652,7 +645,12 @@ fn sunk_needs(s: &DecodeSpec) -> Needs {
 }
 
 fn merge_needs(s: &DecodeSpec) -> Needs {
-    needs(s.backend(), 0, s.m.width)
+    let threads = if s.cuda && s.rot_out > 0 {
+        LANES
+    } else {
+        s.m.width
+    };
+    needs(s.backend(), 0, threads)
 }
 
 fn sunk_load(k: &DecodeSunk, _: usize) -> Option<Load> {
@@ -783,7 +781,11 @@ fn merge_launches(k: &DecodeMerge, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: lists.most(),
         down: 1,
-        threads: m.width,
+        threads: if k.0.cuda && k.0.rot_out > 0 {
+            LANES
+        } else {
+            m.width
+        },
     };
     vec![Launch { args, shape }]
 }
@@ -795,7 +797,7 @@ fn build_decode_drafts(
     entry: &'static str,
     cuda: bool,
     path: Path,
-    gate: Option<(T, GateSpec)>,
+    (gate, rot_out): (Option<(T, GateSpec)>, u8),
 ) -> Option<Vec<Draft>> {
     let rows_n = m.rows.most();
     let mut spec = DecodeSpec {
@@ -809,6 +811,7 @@ fn build_decode_drafts(
         tc_kv_l1: false,
         fast_exp2: false,
         gate: gate.map_or(GateSpec::NONE, |(_, g)| g),
+        rot_out,
     };
     let rblocks = spec.row_groups(rows_n);
     let target = decode_target(tree, rows_n);
@@ -881,27 +884,25 @@ fn build_decode_drafts(
     }
 }
 
-fn uses_fast_gqa(m: &RaggedMeta) -> bool {
-    let gqa = m.heads / m.kv_heads;
-    m.picks == 0
-        && m.rel_win == 0
-        && m.bias_stride.is_none()
-        && m.sink_mode <= 1
-        && m.width == 128
-        && gqa >= 4
-        && (gqa <= 16 || gqa.is_multiple_of(16))
-}
-
 fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>, String>> {
-    let (att_at, gate_arm) = match unwrap_gated(tree, at) {
-        Some((a, g)) => (a, Some(g)),
-        None => (at, None),
+    let (att_at, gate_arm, rot_out) = if let Some((a, g, r)) = unwrap_gated(tree, at, cuda) {
+        (a, Some(g), r)
+    } else if cuda && let Some((a, r)) = unwrap_rot(tree, at) {
+        (a, None, r)
+    } else {
+        (at, None, 0)
     };
-    let decline = |msg: String| gate_arm.is_none().then_some(Err(msg));
+    let decline = |msg: String| (gate_arm.is_none() && rot_out == 0).then_some(Err(msg));
+    if rot_out > 0 && tree.node(at).form.name() != "f32" {
+        return None;
+    }
     let (m, reads) = match parse_ragged_all(tree, att_at, false, true, true)? {
         Ok(ok) => ok,
         Err(e) => return decline(e),
     };
+    if !rot_fits(rot_out, m.width) {
+        return None;
+    }
     let gate = match gate_arm {
         Some(arm) => Some(peel_gate_arm(tree, arm, m.rows.most() * m.heads, m.width)?),
         None => None,
@@ -939,7 +940,13 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
         ));
     };
     Some(Ok(build_decode_drafts(
-        tree, m, reads, entry, cuda, path, gate,
+        tree,
+        m,
+        reads,
+        entry,
+        cuda,
+        path,
+        (gate, rot_out),
     )?))
 }
 
@@ -969,7 +976,7 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
         "cuda_dec_verify_tc_v2_128_fp8",
         true,
         Path::VerifyTc,
-        None,
+        (None, 0),
     )?))
 }
 

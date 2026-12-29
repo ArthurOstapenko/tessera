@@ -99,6 +99,7 @@ pub struct ToolSpec {
 /// Settings for one answer, beyond the prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Params {
+    pub steering: tessera_engine::SteerSelection,
     pub max_tokens: usize,
     pub min_tokens: usize,
     /// Strings that end the answer, excluded from its text.
@@ -140,6 +141,7 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Self {
+            steering: Default::default(),
             max_tokens: 0,
             min_tokens: 0,
             stop: Vec::new(),
@@ -800,6 +802,7 @@ pub trait Recall: Send + Sync {
 
 /// A loaded model: each trait it serves.
 pub struct Model {
+    pub steering: tessera_engine::SteeringPlan,
     pub info: Info,
     /// Unix timestamp in seconds when the model loaded.
     pub created: u64,
@@ -850,6 +853,7 @@ impl Model {
             chat: None,
             default_effort: None,
             default_thinking_budget: None,
+            steering: Default::default(),
             default_sampling: SamplingDefaults::default(),
             slots: None,
             kv_cache_tokens: None,

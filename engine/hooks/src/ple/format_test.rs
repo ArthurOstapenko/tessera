@@ -2,7 +2,6 @@ use crate::{PleConfig, PleRowFormat, PleShard, PleStore};
 use tessera_graph::Bf16;
 use tessera_mem::ple::{NF4_LUT, decode_fp8_e8m0};
 use tessera_testkit::Scratch;
-
 #[test]
 fn nf4_row_scale() {
     let dir = Scratch::new("ple-nf4");
@@ -16,16 +15,8 @@ fn nf4_row_scale() {
     raw[8..10].copy_from_slice(&scale.0.to_le_bytes());
     raw[stride + 8..stride + 10].copy_from_slice(&Bf16::from(0.25f32).0.to_le_bytes());
     std::fs::write(&path, &raw).unwrap();
-    let mk = |s, d| {
-        PleConfig::direct(
-            path.clone(),
-            0,
-            PleRowFormat::Nf4RowScale { stride: s },
-            2,
-            d,
-            4,
-        )
-    };
+    let nf4 = |s| PleRowFormat::Nf4RowScale { stride: s };
+    let mk = |s, d| PleConfig::direct(path.clone(), 0, nf4(s), 2, d, 4);
     let out = PleStore::open(mk(stride, dim))
         .unwrap()
         .fill_tokens(&[0, 1], 2)
@@ -59,7 +50,6 @@ fn nf4_row_scale() {
         .collect();
     assert_eq!((&eo[0..64], &eo[128..192], eo[96]), (&w0[..], &w0[..], 0.0));
 }
-
 #[test]
 fn fp8_e8m0_exact() {
     let (codes, mut got) = ((0u8..=255).collect::<Vec<_>>(), vec![0.0f32; 256]);
@@ -72,15 +62,10 @@ fn fp8_e8m0_exact() {
         };
         for (c, &g) in got.iter().enumerate() {
             let r = f32::from(Bf16::from(f32::from(tessera_graph::E4M3(c as u8)) * sc));
-            assert!(if r.is_nan() {
-                g.is_nan()
-            } else {
-                g.to_bits() == r.to_bits()
-            });
+            assert!(g.to_bits() == r.to_bits() || (r.is_nan() && g.is_nan()));
         }
     }
 }
-
 #[test]
 fn fp8_e8m0_par_parity() {
     let (dir, rows, dim) = (Scratch::new("ple-par"), 3072usize, 256usize);
@@ -104,27 +89,20 @@ fn fp8_e8m0_par_parity() {
     let mut st = PleStore::open(cfg).unwrap();
     assert_eq!(est, st.host_bytes());
     let toks: Vec<u32> = (0..rows as u32).rev().collect();
-    let (cold, warm) = (
-        st.fill_tokens(&toks, rows).unwrap(),
-        st.fill_tokens(&toks, rows).unwrap(),
-    );
+    let cold = st.fill_tokens(&toks, rows).unwrap();
     let cf = cold.floats().unwrap();
-    assert_eq!(cf, warm.floats().unwrap());
+    assert_eq!(cf, st.fill_tokens(&toks, rows).unwrap().floats().unwrap());
     let mut want = vec![0.0f32; dim];
     for &(idx, r) in &[(0, rows - 1), (1024, rows - 1025), (rows - 1, 0)] {
         let so = rows * dim + r * (dim / 32);
-        decode_fp8_e8m0(
-            &raw[r * dim..(r + 1) * dim],
-            &raw[so..so + dim / 32],
-            &mut want,
-        );
+        let code = &raw[r * dim..(r + 1) * dim];
+        decode_fp8_e8m0(code, &raw[so..so + dim / 32], &mut want);
         assert_eq!(&cf[idx * dim..(idx + 1) * dim], &want[..]);
     }
     assert!(st.host_bytes() > 0);
     st.set_rank_shard(0, 0);
     assert!(!st.can_head_shard(2));
 }
-
 #[test]
 fn direct_io_headroom() {
     use super::format::{ple_disk_bytes, use_direct_io as u};

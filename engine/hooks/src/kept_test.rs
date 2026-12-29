@@ -3,23 +3,19 @@ use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END};
 use crate::lanes::Lanes;
 use crate::slot_snaps_test::keep_tail;
 use tessera_kv::Move;
-
 fn row(slot: u32, pos: u32) -> Row {
     crate::ple_test::row(slot, pos, pos)
 }
-
 fn rows(slot: u32, at: std::ops::Range<u32>) -> Vec<Row> {
     at.map(|p| row(slot, p)).collect()
 }
-
 #[test]
 fn tier_demote_reuse() {
     let (slots, context, page) = (2, 128, 16);
     let (kv_pages, idx_pages) = (4, 16);
     let mut lanes = Lanes::new_split(page, slots * (context / page), slots, kv_pages, idx_pages);
     lanes.enable_tier(idx_pages, Box::new(tessera_kv::Aged::default()));
-    assert!(lanes.tiered());
-    assert_eq!(lanes.pages(), idx_pages);
+    assert_eq!((lanes.tiered(), lanes.pages()), (true, idx_pages));
     let mut kept = Kept::paged(slots, context, lanes.pages(), page);
     let moves = std::cell::RefCell::new(Vec::new());
     let mut note = |kind, pairs: &[(u32, u32)]| {
@@ -40,7 +36,6 @@ fn tier_demote_reuse() {
     let host_bit = 1u32 << 30;
     assert!(kv_tbl[..5].iter().any(|&e| (e & host_bit) != 0));
     assert_eq!(kv_tbl[4] & host_bit, 0, "written tail page stays in VRAM");
-
     // Prefix reuse keeps host pages in host RAM.
     kept.finish(s0, (0..80).collect());
     let prompt: Vec<u32> = (0..80).chain([99]).collect();
@@ -50,7 +45,6 @@ fn tier_demote_reuse() {
         .unwrap();
     assert_eq!(moves.borrow()[2..], [(Move::Settle, 0)]);
 }
-
 #[test]
 fn tail_cow_adopt() {
     let (slots, context, page, kv_pages) = (2, 64, 16, 4);
@@ -74,7 +68,6 @@ fn tail_cow_adopt() {
         let got: Vec<_> = ops.unwrap().iter().map(|o| (o.1.rows, o.2)).collect();
         assert_eq!(got, want);
     }
-
     // Tight 1-slot pool adopts partial tail in place.
     let mut tight = Kept::paged(1, 32, 2, 16);
     let mut tight_lanes = Lanes::new(16, 2, 1, 2);
@@ -86,7 +79,6 @@ fn tail_cow_adopt() {
     let tail_ops = tight.grow_rows(&[row(t1, 10)], &mut tight_lanes).unwrap();
     assert!(tskip == 10 && tail_ops.is_empty());
 }
-
 #[test]
 fn multi_snap_prefix_adopt() {
     use crate::SnapTrack;
@@ -98,13 +90,11 @@ fn multi_snap_prefix_adopt() {
     kept.grow_rows(&rows0, &mut lanes).unwrap();
     let hist = [&doc[..], &[21, 22, 23, 24]].concat();
     kept.finish_exact_snaps(a0.slot, hist, vec![(4, 0), (8, 1), (12, 2), (16, 3)], 20);
-
     // Diverging at 10 hits snap 1 (pos 8).
     let q2 = [&doc[..10], &[99, 98, 97]].concat();
     let a1 = kept.admit_exact_snap(&q2, q2.len() - 1).unwrap();
     assert_eq!((a1.slot, a1.skip, a1.restored), (a0.slot, 8, Some(1)));
     assert_eq!(a1.snaps, vec![(4, 0), (8, 1)]);
-
     // SnapTrack never clobbers pinned snap 1 across subsequent writes.
     let mut tr = SnapTrack::adopted(a1.snaps, a1.restored);
     let cid = tr.chunk_id();
@@ -120,19 +110,16 @@ fn multi_snap_prefix_adopt() {
     kept.grow_rows(&rows(a1.slot, 8..h2.len() as u32), &mut lanes)
         .unwrap();
     kept.finish_exact_snaps(a1.slot, h2, tr.into_snaps(), 14);
-
     // Query 3 diverging at 9 still hits snap 1.
     let q3 = [&doc[..9], &[88, 87]].concat();
     let a2 = kept.admit_exact_snap(&q3, q3.len() - 1).unwrap();
     assert_eq!((a2.slot, a2.skip, a2.restored), (a0.slot, 8, Some(1)));
-
     // Long sampled prompts keep n-64 distinct from n-1.
     let mut long = SnapTrack::default();
     let tail = long.pick_id(448, 512);
     let pen = long.pick_id(511, 512);
     assert_eq!(tail, 2);
     assert_ne!(pen, tail);
-
     // Landmarks stay separate from rolling chunks and fork without truncating.
     let c4 = long.pick_id(4096, 16384);
     long.record(4096, c4);
@@ -161,7 +148,6 @@ fn multi_snap_prefix_adopt() {
     assert_eq!((ra.restored, ra.snaps.len()), (Some(6), 2));
     assert_eq!(rk.admit_exact_snap(&[50; 10], 9).unwrap().slot, r1);
 }
-
 #[test]
 fn mtp_shifted_adopt() {
     let mut k = Kept::new(2, 32).with_slack(8);
@@ -179,7 +165,6 @@ fn mtp_shifted_adopt() {
     let m = k.admit_mtp(&[1, 2, 3, 4, 9], true, true).unwrap();
     assert_eq!((m.skip, m.restored), (0, None));
 }
-
 /// After a truncate, a slot's table names only its pages.
 #[test]
 fn truncate_then_grow_rewrites() {
@@ -196,7 +181,6 @@ fn truncate_then_grow_rewrites() {
     let ok = table.iter().all(|p| !theirs.contains(p));
     assert!(ok, "{table:?} vs {theirs:?}");
 }
-
 /// A one-token match under shifted MTP starts at row zero.
 #[test]
 fn mtp_shifted_one_token() {
@@ -205,7 +189,6 @@ fn mtp_shifted_one_token() {
     k.finish(slot, vec![1, 2, 3]);
     assert_eq!(k.admit_any(&[1, 9, 9], 32, (false, 1)).unwrap().skip, 0);
 }
-
 /// Host landmarks one slot keeps after `turns` growing agent turns.
 fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
     use crate::SnapTrack;
@@ -256,7 +239,6 @@ fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
     let held = saved.keys().filter(|&&(_, id)| id >= PROMPT_END).count();
     (held, prompt.len(), back - a.skip)
 }
-
 #[test]
 fn landmarks_stay_bounded() {
     for resend in [true, false] {
@@ -267,7 +249,6 @@ fn landmarks_stay_bounded() {
         );
     }
 }
-
 /// Tails a failed adoption drops report once their slots idle.
 #[test]
 fn failed_adopt_reports_gone() {
@@ -297,7 +278,6 @@ fn failed_adopt_reports_gone() {
     let got = (gone.len(), live.map(|&s| kept.snap_ids(s)));
     assert_eq!(got, (1, Some(vec![6])));
 }
-
 #[test]
 fn atomic_batch_grow() {
     use tessera_kv::Error::NoRoom;
@@ -317,7 +297,6 @@ fn atomic_batch_grow() {
     let pa = kept.pages(a).unwrap();
     assert!(pa.len() == 2 && pa == lanes[a as usize].as_slice());
 }
-
 #[test]
 fn dynamic_kv_backends() {
     use tessera_engine_settings::{Attic, Settings};
@@ -347,4 +326,29 @@ fn dynamic_kv_backends() {
     check("cuda", &s, true, fb);
     let _boot = tessera_run::sizer::sizing().starting_pool();
     check("cuda", &s, true, db);
+}
+
+#[test]
+fn steering_cache() {
+    let mk = |s: f32| {
+        let mut ns = tessera_kv::SteerNamespace([1; 70]);
+        ns.0[66..].copy_from_slice(&s.to_le_bytes());
+        ns
+    };
+    let (off, a, b, tok) = (Default::default(), mk(1.0), mk(1.5), [7; 4]);
+    for exact in [false, true] {
+        for mut k in [Kept::new(3, 8), Kept::paged(3, 8, 12, 2)] {
+            for (ns, skip) in [(off, 0), (a, 0), (b, 0), (a, 4), (off, 4)] {
+                let ad = k.admit_scoped(&tok, 4, (exact, 0), ns).unwrap();
+                assert_eq!((ad.skip, k.can_store(ad.slot)), (skip, ns == off));
+                match exact {
+                    true => k.finish_exact_snaps(ad.slot, tok.to_vec(), vec![(2, 6)], 4),
+                    false => k.finish(ad.slot, tok.to_vec()),
+                };
+            }
+        }
+    }
+    let mut m = crate::Marks::new(4, 0, 128, 4);
+    assert!(m.keep(tok.to_vec(), vec![9], true, a) && m.best(&tok, 0, b).is_none());
+    assert_eq!(m.best(&tok, 0, a), Some(0));
 }

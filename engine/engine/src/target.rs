@@ -340,6 +340,11 @@ impl Engine {
 }
 
 impl Hooks for Engine {
+    fn set_steering(&mut self, slot: u32, sel: crate::SteerSelection) {
+        if let Some(dst) = self.controls.get_mut(slot as usize) {
+            *dst = [sel.slot, sel.scale_bits];
+        }
+    }
     fn context(&self) -> usize {
         self.context
     }
@@ -652,7 +657,7 @@ impl Hooks for Engine {
         if history.is_empty() {
             return;
         }
-        let (Some(d), Some(kept)) = (&self.kv_store, kept) else {
+        let (Some(d), Some(kept)) = (&self.kv_store, kept.filter(|k| k.can_store(slot))) else {
             return;
         };
         if let Some(pages) = kept.pages(slot) {
@@ -668,7 +673,7 @@ impl Hooks for Engine {
         snaps: &[(usize, u32)],
         lead: bool,
     ) {
-        let (Some(d), Some(kept)) = (&self.kv_store, kept) else {
+        let (Some(d), Some(kept)) = (&self.kv_store, kept.filter(|k| k.can_store(slot))) else {
             return;
         };
         let page = d.page;

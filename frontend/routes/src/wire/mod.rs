@@ -273,6 +273,8 @@ pub(crate) struct JsonSchema {
 /// Fields completions and chat share.
 #[derive(Deserialize)]
 pub(crate) struct Common {
+    pub(crate) steering_profile: Option<String>,
+    pub(crate) steering_scale: Option<f64>,
     pub(crate) max_tokens: Option<usize>,
     pub(crate) min_tokens: Option<usize>,
     #[serde(default, deserialize_with = "nullable")]
@@ -360,6 +362,14 @@ impl Common {
                 Err(bad(why, KEY))
             }
         }
+    }
+
+    pub(crate) fn steering(
+        &self,
+        m: &Model,
+    ) -> Result<tessera_engine::SteerSelection, (String, &'static str)> {
+        m.steering
+            .resolve(self.steering_profile.as_deref(), self.steering_scale)
     }
 
     fn nested(&self) -> Vec<String> {

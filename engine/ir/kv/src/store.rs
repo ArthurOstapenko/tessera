@@ -614,6 +614,11 @@ pub struct KvStore {
 }
 
 impl KvStore {
+    /// Shared page keys do not carry steering identities.
+    pub fn accepts(namespace: crate::SteerNamespace) -> bool {
+        namespace == crate::SteerNamespace::default()
+    }
+
     /// Opens a tiered cache from `cfg` for `rank`/`ranks` and layout.
     pub fn open_config(
         cfg: &crate::spec::KvConfig,
@@ -638,11 +643,7 @@ impl KvStore {
             return None;
         }
         let (seed, page_bytes, state_bytes) = layout_seed(rank, ranks, page, meta, state_meta)?;
-        let state_chunks = if state_bytes == 0 {
-            0
-        } else {
-            state_bytes.div_ceil(page_bytes)
-        };
+        let state_chunks = state_bytes.div_ceil(page_bytes);
         Some(
             crate::tier::TieredStore::open_sized(cfg, rank, ranks, Some(page_bytes)).map(|store| {
                 Self {

@@ -32,13 +32,15 @@ impl BatchMtp<'_> {
                 {
                     let (t, sn) = (&s.request.tokens, Some(self.draft.snaps.track(s.slot)));
                     let d = (t.len(), s.pos, s.d.mtp_valid);
-                    ls.push(CoalesceLeader::of(s.slot, t, d, sn));
+                    let ns = s.request.steering.namespace;
+                    ls.push(CoalesceLeader::of(s.slot, t, d, sn, ns));
                 }
             }
             for a in &out {
                 if on && a.request.visual.is_none() {
                     let (t, k) = (&a.request.tokens, a.adopt.skip);
-                    ls.push(CoalesceLeader::of(a.slot, t, (t.len(), k, k), None));
+                    let ns = a.request.steering.namespace;
+                    ls.push(CoalesceLeader::of(a.slot, t, (t.len(), k, k), None, ns));
                 }
             }
             for s in &self.active {
@@ -50,7 +52,8 @@ impl BatchMtp<'_> {
                 {
                     let d = (a.request.tokens.len(), a.start, s.d.mtp_valid);
                     let sn = Some(self.draft.snaps.track(a.slot));
-                    ls.push(CoalesceLeader::of(a.slot, &a.history, d, sn).fixed());
+                    let ns = a.request.steering.namespace;
+                    ls.push(CoalesceLeader::of(a.slot, &a.history, d, sn, ns).fixed());
                 }
             }
             let cfg = CoalesceCfg::mtp(on, exact, st)
@@ -114,7 +117,7 @@ impl BatchMtp<'_> {
                     replay_mtp_admit(
                         self.core.kept.as_mut(),
                         self.core.target,
-                        (item.slot, &item.request.tokens, item.adopt.skip),
+                        (item.slot, &item.request, item.adopt.skip),
                         (follower, reuse, exact),
                     )
                     .and_then(|r| {
@@ -125,7 +128,7 @@ impl BatchMtp<'_> {
                         let (t, mut ad) = (&item.request.tokens, std::mem::take(&mut item.adopt));
                         let ev = evicted
                             .iter()
-                            .position(|(s, _)| *s == item.slot)
+                            .position(|(s, _, _)| *s == item.slot)
                             .map(|i| evicted.swap_remove(i));
                         self.load_mark(item.slot, t, reuse, ev, &mut ad)?;
                         let s = self.restore_store_mtp(item.slot, t, ad.skip, reuse)?;

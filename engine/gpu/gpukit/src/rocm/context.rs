@@ -175,6 +175,12 @@ pub(super) fn lanes_checked(read: Result<i32, Error>) -> Result<usize, Error> {
     }
 }
 
+macro_rules! forward_methods {
+    ($($name:ident(&$this:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty { $($body:tt)* };)*) => {
+        $(fn $name(&$this, $($arg: $ty),*) -> $ret { $($body)* })*
+    };
+}
+
 impl Api for Runtime {
     type Own = Own;
 
@@ -221,6 +227,11 @@ impl Api for Runtime {
         occupancy: (hip_occupancy, "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor"),
         func_attr: (hip_func_get_attribute, "hipFuncGetAttribute"),
         zero: (hip_memset, "hipMemset"),
+        streams: (
+            hip_stream_create, "hipStreamCreateWithFlags",
+            hip_stream_create_priority, "hipStreamCreateWithPriority",
+            hip_stream_priority_range, hip::HIP_STREAM_NON_BLOCKING
+        ),
     }
 
     fn ticks(ctx: &Context) -> f64 {
@@ -231,24 +242,6 @@ impl Api for Runtime {
 
     fn set_current(&self, _: &Own, device: c_int) -> Result<(), Error> {
         self.check(unsafe { (self.hip_set_device)(device) }, "hipSetDevice")
-    }
-
-    fn stream(&self) -> Result<Handle, Error> {
-        let flags = hip::HIP_STREAM_NON_BLOCKING;
-        self.out("hipStreamCreateWithFlags", |s| unsafe {
-            (self.hip_stream_create)(s, flags)
-        })
-    }
-
-    fn stream_high(&self) -> Result<Handle, Error> {
-        let (mut least, mut greatest) = (0, 0);
-        let rc = unsafe { (self.hip_stream_priority_range)(&mut least, &mut greatest) };
-        if rc != 0 {
-            return self.stream();
-        }
-        self.out("hipStreamCreateWithPriority", |s| unsafe {
-            (self.hip_stream_create_priority)(s, hip::HIP_STREAM_NON_BLOCKING, greatest)
-        })
     }
 
     fn instantiate(&self, graph: Handle) -> Result<Handle, Error> {
@@ -263,11 +256,14 @@ impl Api for Runtime {
         self.check(code, "hipModuleLaunchKernel")
     }
 
-    fn before_replay(&self, own: &Own) -> Result<(), Error> {
-        match &own.interposer {
-            Some(i) => i.before_replay(self),
-            None => Ok(()),
-        }
+    forward_methods! {
+        before_replay(&self, own: &Own) -> Result<(), Error> { own.interposer.as_ref().map_or(Ok(()), |i| i.before_replay(self)) };
+        on_alloc(&self, own: &Own, ptr: u64, size: usize) -> () { if let Some(i) = &own.interposer { i.on_alloc(ptr, size); } };
+        free_ptr(&self, own: &Own, _device: c_int, ptr: u64) -> () { if let Some(i) = &own.interposer { i.on_free(self, ptr); } self.free(ptr); };
+        on_pin(&self, own: &Own, host: u64, dev: u64, size: usize) -> () { if let Some(i) = &own.interposer { i.on_pin(host, dev, size); } };
+        on_unpin(&self, own: &Own, host: u64) -> () { if let Some(i) = &own.interposer { i.on_unpin(self, host); } };
+        on_write(&self, own: &Own, ptr: u64, size: usize) -> () { if let Some(i) = &own.interposer { i.on_write(self, ptr, size); } };
+        close(&self, own: &Own) -> () { if let Some(i) = &own.interposer { i.close(self); } };
     }
 
     fn launch_with(
@@ -291,43 +287,6 @@ impl Api for Runtime {
             stream: spec.stream,
             params: params.as_mut_ptr(),
         })
-    }
-
-    fn on_alloc(&self, own: &Own, ptr: u64, size: usize) {
-        if let Some(i) = &own.interposer {
-            i.on_alloc(ptr, size);
-        }
-    }
-
-    fn free_ptr(&self, own: &Own, _device: c_int, ptr: u64) {
-        if let Some(i) = &own.interposer {
-            i.on_free(self, ptr);
-        }
-        self.free(ptr);
-    }
-
-    fn on_pin(&self, own: &Own, host: u64, dev: u64, size: usize) {
-        if let Some(i) = &own.interposer {
-            i.on_pin(host, dev, size);
-        }
-    }
-
-    fn on_unpin(&self, own: &Own, host: u64) {
-        if let Some(i) = &own.interposer {
-            i.on_unpin(self, host);
-        }
-    }
-
-    fn on_write(&self, own: &Own, ptr: u64, size: usize) {
-        if let Some(i) = &own.interposer {
-            i.on_write(self, ptr, size);
-        }
-    }
-
-    fn close(&self, own: &Own) {
-        if let Some(i) = &own.interposer {
-            i.close(self);
-        }
     }
 
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
@@ -437,28 +396,14 @@ fn with_key<T>(
 }
 
 impl crate::launch::Raw for Runtime {
-    fn alloc(&self, size: usize) -> Result<u64, Error> {
-        Api::alloc(self, size)
-    }
-
-    fn free(&self, ptr: u64) {
-        Api::free(self, ptr);
-    }
-
-    fn stream(&self) -> Result<Handle, Error> {
-        Api::stream(self)
-    }
-
-    fn destroy_stream(&self, stream: Handle) {
-        self.destroy(Kind::Stream, stream);
-    }
-
-    fn wait(&self, stream: Handle) -> Result<(), Error> {
-        Api::wait(self, stream)
-    }
-
-    fn download_async(&self, ptr: u64, out: &mut [u8], stream: Handle) -> Result<(), Error> {
-        Api::download_async(self, ptr, out, stream)
+    forward_methods! {
+        alloc(&self, size: usize) -> Result<u64, Error> { Api::alloc(self, size) };
+        free(&self, ptr: u64) -> () { Api::free(self, ptr) };
+        stream(&self) -> Result<Handle, Error> { Api::stream(self) };
+        destroy_stream(&self, stream: Handle) -> () { self.destroy(Kind::Stream, stream) };
+        wait(&self, stream: Handle) -> Result<(), Error> { Api::wait(self, stream) };
+        download_async(&self, ptr: u64, out: &mut [u8], stream: Handle) -> Result<(), Error> { Api::download_async(self, ptr, out, stream) };
+        function(&self, module: Handle, name: &CStr) -> Result<Handle, Error> { Api::function(self, module, name) };
     }
 
     fn mem_info(&self) -> Option<(u64, u64)> {
@@ -471,10 +416,6 @@ impl crate::launch::Raw for Runtime {
         !<Runtime as Api>::capturing()
             .with(std::cell::Cell::get)
             .is_null()
-    }
-
-    fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error> {
-        Api::function(self, module, name)
     }
 
     fn launch(&self, kernel: Handle, spec: LaunchSpec, args: &mut KernelArgs) -> Result<(), Error> {

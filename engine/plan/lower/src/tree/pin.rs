@@ -169,7 +169,7 @@ fn copy_stage(s: &Stage) -> bool {
 
 /// Operand node id for a single-operand stage at `j`.
 fn stage_rhs(node: &Node, stages: &[Stage], j: usize) -> Option<NodeId> {
-    let idx = 1 + stages[..j].iter().filter(|s| s.operands() == 1).count();
+    let idx = 1 + stages[..j].iter().map(Stage::operands).sum::<usize>();
     node.args.get(idx).copied()
 }
 
@@ -613,7 +613,8 @@ pub(super) fn lower_row(
             Stage::GatherRows => cur_owned = false,
             _ => {}
         }
-        let op_pair = (stage.operands() == 1).then(|| rest.next()).flatten();
+        let count = stage.operands();
+        let op_pair = (count > 0).then(|| rest.next()).flatten();
         let op_split = op_pair
             .is_some_and(|(ga, _)| matches!(g.node(ga).ty.placement, Placement::Split { .. }));
         stage_split = (stage_split || op_split)
@@ -634,15 +635,16 @@ pub(super) fn lower_row(
             op_pair,
             sliced,
         );
-        let stage_args = [cur].into_iter().chain(op_t).collect();
-        let is_last = Some(idx) == last_emit;
-        let stage_role = is_last.then_some(role).flatten();
+        let tables = rest.by_ref().take(count.saturating_sub(1)).map(|(_, t)| t);
+        let stage_args = [cur].into_iter().chain(op_t).chain(tables).collect();
+        let stage_role = (Some(idx) == last_emit).then_some(role).flatten();
         let masked = keep_from.is_some_and(|k| orig_idx >= k);
-        let keep_f32 = masked || (is_last && role_clash);
+        let keep_f32 = masked || (Some(idx) == last_emit && role_clash);
         let moe_stage = in_moe
             && !(matches!(stage, Stage::Add)
                 && (is_moe_mix(tree, cur) || op_t.is_some_and(|t| is_moe_mix(tree, t))));
         let stage_form = match n.ty.dtype.is_float() {
+            true if *stage == Stage::Steer && stage_role.is_none() => tree.node(cur).form,
             true if exact
                 || keep_f32
                 || (crossing(stage)

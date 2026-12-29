@@ -262,3 +262,40 @@ impl DiskCache {
         Ok(image)
     }
 }
+
+/// Reusable device buffers. `allocate` zeroes each one it returns.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub struct BufferPool<D: crate::device::Device> {
+    free: Vec<crate::device::DeviceBuffer<D>>,
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+impl<D: crate::device::Device> Default for BufferPool<D> {
+    fn default() -> Self {
+        Self { free: Vec::new() }
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+impl<D: crate::device::Device> BufferPool<D> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn allocate(
+        &mut self,
+        ctx: &D,
+        size: usize,
+    ) -> Result<crate::device::DeviceBuffer<D>, crate::Error> {
+        let buf = match self.free.iter().position(|b| b.size() >= size) {
+            Some(idx) => self.free.swap_remove(idx),
+            None => crate::device::DeviceBuffer::alloc(ctx, size)?,
+        };
+        buf.zero()?;
+        Ok(buf)
+    }
+
+    pub fn release(&mut self, buffer: crate::device::DeviceBuffer<D>) {
+        self.free.push(buffer);
+    }
+}

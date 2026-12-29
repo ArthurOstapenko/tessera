@@ -521,7 +521,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         let adopt = replay_admit_any(
             r.core.kept.as_mut(),
             &mut *r.core.target,
-            (item.slot, tokens, limit, adopt),
+            (item.slot, &item.request, limit, adopt),
             (follower, exact),
         )?;
         // The store keeps target rows only.

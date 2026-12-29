@@ -776,8 +776,13 @@ impl Held {
         lone.then_some(old)
     }
 
-    /// Dedicated kept buffers that `bind_sized` will replace.
-    pub fn replaced_kept(&self, plan: &Plan) -> Vec<&Buffer> {
+    /// Dedicated kept buffer for `index`, when bound.
+    pub fn kept_buf(&self, index: u32) -> Option<&Buffer> {
+        self.kept.get(&index).map(|p| &self.all[p.buffer])
+    }
+
+    /// Dedicated kept `(index, grows, buffer)` entries replaced by `bind_sized`.
+    pub fn replaced_kept(&self, plan: &Plan) -> Vec<(u32, bool, &Buffer)> {
         let mut kept: Vec<Vec<(u32, usize)>> = vec![Vec::new(); plan.buffers.len()];
         for &(index, slot) in &plan.kept {
             kept[slot.buffer as usize].push((index, slot.start()));
@@ -793,7 +798,9 @@ impl Held {
             if self.match_kept_buf(zone, need, &entries).is_none()
                 && let Some(old) = self.dedicated_kept(&entries)
             {
-                out.push(&self.all[old.buffer]);
+                let buf = &self.all[old.buffer];
+                let grows = need >= buf.bytes() && entries[0].2 >= old.bytes;
+                out.push((entries[0].0, grows, buf));
             }
         }
         out

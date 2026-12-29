@@ -18,7 +18,7 @@ use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
 pub(crate) use tessera_run::SharedSum;
 use tessera_run::{Run, SharedTransport, Sum, TapStageOp, open};
 use tessera_speculate_core::dflash_beam::{
-    BeamCfg, BeamState, attach_beam_outputs, has_cached_entry,
+    BeamCfg, BeamState, attach_beam_outputs, has_cached_chain_entry, has_cached_entry,
 };
 use tessera_speculate_core::dflash_ttt::{
     TttCfg, TttState, attach_outputs, draft_outputs, wide_outputs,
@@ -277,6 +277,7 @@ pub struct Drafter {
     pub(crate) causal: bool,
     pub(crate) attend_tree: bool,
     pub(crate) selector_k: Option<usize>,
+    pub(crate) has_cached_chain: bool,
     pub(crate) has_conf: bool,
     pub(crate) has_markov: bool,
     pub(crate) has_logits: bool,
@@ -433,6 +434,7 @@ impl Drafter {
             _ => (None, None, false),
         };
         let has_cached = has_cached_entry(&graph);
+        let has_cached_chain = has_cached_chain_entry(&graph);
         let ttt_cfg = TttCfg::from_knob(|k, n| recipe.shape.get(k, n));
         let ttt_out = attach_outputs(&mut graph, ttt_cfg, place.map(|p| &p.parts));
         let beam_cfg = BeamCfg::from_knob(|k, n| recipe.shape.get(k, n));
@@ -543,6 +545,7 @@ impl Drafter {
             causal: false,
             attend_tree,
             selector_k,
+            has_cached_chain,
             has_conf,
             has_markov,
             has_logits,

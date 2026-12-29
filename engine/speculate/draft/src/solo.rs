@@ -118,6 +118,7 @@ pub fn start_req(
         }
         map_solo_lanes(target);
     }
+    target.set_steering(0, request.steering);
     target.set_slot_visual(0, request.visual.clone());
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
@@ -150,6 +151,7 @@ pub fn follow_loop<T>(
                 lanes.apply(&patches);
             }
         }
+        target.set_steering(0, req.request.steering);
         let res = run(target, req, policy);
         target.clear_slot_visual_local(0);
         res?;

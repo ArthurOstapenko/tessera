@@ -48,6 +48,8 @@ fn idle_model_leaves() {
     let mut t = table(Some(100));
     let (a, b) = (t.add("a", 0, 60, 0.0), t.add("b", 0, 60, 0.0));
     load(&mut t, a, 1.0, 0.0);
+    t.asked(a, 0.0);
+    step(&mut t, a, true, 0, 1.0);
     t.settle(1.0);
     assert_eq!((t.turn(a), t.turn(b)), (Some(Turn::Leave), None));
     t.left(a, 1.0);
@@ -81,7 +83,6 @@ fn busy_model_drains() {
     t.asked(a, 42.0);
     t.settle(42.0);
     assert_eq!(t.turn(b), Some(Turn::Step { admit: true }));
-    t.asked(b, 42.0); // b steps on busy without the table.
     step(&mut t, b, false, 0, 42.0);
 }
 
@@ -122,23 +123,23 @@ fn lone_model_stays() {
 }
 
 #[test]
-fn idle_seat_returns() {
-    let turns = Turns::new(Rules {
-        budget: Some(100),
-        learn: false,
-        quantum: 4.0,
-    });
+fn busy_seat_drains() {
+    let turns = Turns::new(table(Some(100)).rules);
     let a = turns.seat("a", 0, 60);
     assert_eq!(a.next(), Turn::Load);
-    a.loaded(60, 1.0, 0);
+    a.loaded(60, 60.0, 0);
+    a.asker().asked();
+    assert_eq!(a.next(), Turn::Step { admit: true });
+    a.stepped((false, 0), 60);
+    assert!(a.kept.get().is_none(), "an idle step reports");
     a.asker().asked();
     assert_eq!(a.next(), Turn::Step { admit: true });
     a.stepped((true, 1), 60);
     assert_eq!(a.next(), Turn::Step { admit: true });
-    a.stepped((false, 0), 60);
-    // An idle seat asks the table again.
-    let _b = turns.seat("b", 0, 60);
-    assert_eq!(a.next(), Turn::Leave);
+    turns.seat("b", 1, 60).asker().asked();
+    a.asker().nudge(); // The table settles again before a reports.
+    a.stepped((true, 1), 60);
+    assert_eq!(a.next(), Turn::Step { admit: false });
 }
 
 #[test]

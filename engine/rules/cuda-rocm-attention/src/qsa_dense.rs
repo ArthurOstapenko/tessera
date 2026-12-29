@@ -83,6 +83,7 @@ fn pick_g_pack(g: usize, rows: usize, override_pack: Option<usize>) -> usize {
         (self.g_pack, self.window, self.ragged, self.sink_mode, self.scale.to_bits()),
         (self.x_bf16, self.y_bf16, self.mx8, self.dyn_smem, self.kv_form.name(), self.entry),
     )),
+    pdl,
 )]
 struct FastQsaDense {
     lanes: usize,

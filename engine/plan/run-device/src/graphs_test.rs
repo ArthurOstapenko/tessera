@@ -650,3 +650,136 @@ fn write_staged_fence() {
     assert!(rank.write_at(sl, 64, &p2).is_ok() && !ctx.state().grid_running && snap().2 == 5);
     assert!(rank.read(sl).unwrap().bytes()[64..576] == [p2, p1].concat() && snap().2 == 5);
 }
+
+#[test]
+fn kv_growth_graph_survival() {
+    let mk = |id, kb, ex| {
+        let (kv, sc) = (Slot::floats(0, 64), Slot::floats(1, 16));
+        let mut st = vec![step(vec![kv, sc], sc), step(vec![sc], sc)];
+        if ex {
+            st.push(step(vec![sc], sc));
+        }
+        let mut p = make_plan(vec![kb, 256], st);
+        (p.id, p.kept, p.kept_info, p.pool_pages) =
+            (id, vec![(0, kv)], vec![kept_info(1, 16, 4, 16)], kb / 256);
+        p
+    };
+    let (_g, mut r, ctx) = open_mock(mk(10, 1024, false));
+    let cr = || (ctx.counts().3, ctx.counts().4);
+    r.submit(0..1).unwrap();
+    r.submit(1..2).unwrap();
+    assert_eq!(cr(), (2, 2));
+    r.replan(&mk(11, 4096, false)).unwrap();
+    r.submit(1..2).unwrap();
+    assert_eq!(cr(), (2, 3));
+    r.submit(0..1).unwrap();
+    assert_eq!(cr(), (3, 4));
+    drop(r);
+    let mut r = open_runner(mk(20, 1024, false), true);
+    ctx.state().rebind_graphs = true;
+    r.submit(0..1).unwrap();
+    r.submit(1..2).unwrap();
+    r.replan(&mk(21, 1024, true)).unwrap();
+    r.submit(0..2).unwrap();
+    let (c0, g0) = (ctx.counts().2, ctx.counts().3);
+    for (ia, ib, kb) in [(30, 31, 4096), (40, 41, 16384)] {
+        let (pa, pb) = (mk(ia, kb, false), mk(ib, kb, true));
+        r.replan(&pa).unwrap();
+        let ptr = r.address(pa.kept[0].1).unwrap();
+        r.submit(0..1).unwrap();
+        assert_eq!(replayed(ctx)[0], ptr);
+        r.submit(1..2).unwrap();
+        r.replan(&pb).unwrap();
+        r.submit(0..2).unwrap();
+        assert_eq!(replayed(ctx)[0], ptr);
+    }
+    assert!((ctx.counts().2, ctx.counts().3) == (c0, g0) && ctx.state().rebinds >= 4);
+    for (fail, id, kb, want) in [(true, 50, 32768, g0 + 1), (false, 60, 4096, g0 + 2)] {
+        ctx.state().fail_rebind = fail;
+        r.replan(&mk(id, kb, false)).unwrap();
+        r.submit(0..1).unwrap();
+        assert_eq!(ctx.counts().3, want);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_kv_growth_survival() {
+    use crate::runtime_test::FixedKernel as Fk;
+    use tessera_gpukit::cuda::Context as CudaCtx;
+    const SRC: &str = "extern \"C\" __global__ void kv_acc(float* kv,float* y){int i=threadIdx.x;float v=kv[i]+(i+1)*0.25f;kv[i]=v;y[i]+=v;}\nextern \"C\" __global__ void post_scale(const float* x,float* y){int i=threadIdx.x;y[i]=x[i]*2.0f+1.0f;}\n";
+    if tessera_gpukit::device::cached_context::<CudaCtx>().is_err() {
+        assert!(!tessera_gpukit::testing::gpu_required(
+            tessera_gpukit::backend::Backend::Cuda,
+        ));
+        return;
+    }
+    let (nl, n, ys) = (32usize, 64usize, Slot::floats(32, 64));
+    let mk = |id, kb, ex: bool| {
+        let mut bufs = vec![kb; nl + 1];
+        bufs[nl] = n * 4;
+        let st = |e, rd| {
+            let mut k = Fk::default();
+            (k.name, k.entry, k.source, k.across, k.threads, k.pdl) = (e, e, SRC, 1, n, true);
+            crate::tiny_test::step_of(0, tessera_lower::KernelRef::new(k), vec![rd], ys)
+        };
+        let kept: Vec<_> = (0..nl as u32).map(|l| (l, Slot::floats(l, n))).collect();
+        let mut steps: Vec<_> = kept.iter().map(|&(_, s)| st("kv_acc", s)).collect();
+        for _ in 0..1 + usize::from(ex) {
+            steps.push(st("post_scale", ys));
+        }
+        let mut p = make_plan(bufs, steps);
+        let ki = vec![kept_info(1, 16, 4, 16); nl];
+        (p.id, p.kept, p.kept_info, p.pool_pages) = (id, kept, ki, kb / 256);
+        p
+    };
+    let (p0, pb0) = (mk(100, 1024, false), mk(101, 1024, true));
+    let mut r = device::<CudaCtx>(p0.clone(), &settings(None)).unwrap();
+    r.launching(graphed(true));
+    let (mut yref, mut kv) = (vec![0.0f32; n], vec![0.0f32; nl * n]);
+    let wr = |r: &mut dyn Run, s, v: &[f32]| r.write(s, Tensor::f32(vec![n], v.to_vec()).view());
+    wr(&mut *r, ys, &yref).unwrap();
+    for l in 0..nl {
+        let row = &mut kv[l * n..(l + 1) * n];
+        for (i, v) in row.iter_mut().enumerate() {
+            *v = (l + 1) as f32 * 0.5 + i as f32 * 0.125;
+        }
+        wr(&mut *r, p0.kept[l].1, row).unwrap();
+    }
+    let mut run = |r: &mut dyn Run, kv: &mut [f32], ex: bool, warm: bool| {
+        let c0 = r.cold_events();
+        if ex {
+            r.submit(0..nl + 2).unwrap();
+        } else {
+            r.submit(0..nl).unwrap();
+            r.submit(nl..nl + 1).unwrap();
+        }
+        for row in kv.chunks_mut(n) {
+            for i in 0..n {
+                row[i] += (i + 1) as f32 * 0.25;
+                yref[i] += row[i];
+            }
+        }
+        for _ in 0..1 + usize::from(ex) {
+            yref.iter_mut().for_each(|v| *v = *v * 2.0 + 1.0);
+        }
+        assert!((!warm || r.cold_events() == c0) && r.read(ys).unwrap().floats().unwrap() == yref);
+    };
+    run(&mut *r, &mut kv, false, false);
+    r.replan(&pb0).unwrap();
+    run(&mut *r, &mut kv, true, false);
+    let mut prev = r.address(pb0.kept[0].1).unwrap();
+    for (i, kb) in [4096, 16384, 65536, 262144].into_iter().enumerate() {
+        let (pa, pb) = (
+            mk(200 + i as u64 * 2, kb, false),
+            mk(201 + i as u64 * 2, kb, true),
+        );
+        r.replan(&pa).unwrap();
+        let cur = r.address(pa.kept[0].1).unwrap();
+        assert_ne!(cur, prev);
+        prev = cur;
+        run(&mut *r, &mut kv, false, true);
+        r.replan(&pb).unwrap();
+        run(&mut *r, &mut kv, true, true);
+    }
+}

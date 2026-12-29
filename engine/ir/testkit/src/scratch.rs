@@ -65,3 +65,43 @@ impl Drop for Scratch {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// Writes one unit vector per layer in safetensors.
+pub fn steer_fixture(
+    path: &Path,
+    name: &str,
+    scope: &str,
+    mode: &str,
+    hidden: usize,
+    layers: usize,
+) {
+    use crate::tools::sha256_hex;
+    use serde_json::json;
+
+    let mut data = vec![0; layers * hidden * 4];
+    for row in data.chunks_exact_mut(hidden * 4) {
+        row[..4].copy_from_slice(&1f32.to_le_bytes());
+    }
+    let hash = sha256_hex(&data);
+    let raw = json!({
+        "schema_version": 1, "profile_name": name, "scope": scope, "mode": mode,
+        "layers": (0..layers).collect::<Vec<_>>(), "alphas": vec![1.0; layers],
+        "model": {"name":"tiny", "revision":"r1", "tokenizer_revision":"t1",
+                  "hidden_size":hidden, "layer_count":layers, "weight_set":hash, "chat_template_sha256":hash},
+        "directions":{"file":"directions.f32", "dtype":"float32-le", "byte_count":data.len(), "sha256":hash},
+        "provenance":{"extraction_tool":"test", "extraction_commit":"abc",
+            "dataset_manifests":{"train":hash,"validation":hash,"final":hash}}
+    }).to_string();
+    let mut header = json!({
+        "__metadata__":{"format":"tessera-steering-profile-v1","tessera_manifest":raw,
+            "manifest_sha256":sha256_hex(raw.as_bytes())},
+        "directions":{"data_offsets":[0,data.len()], "dtype":"F32","shape":[layers,hidden]}
+    })
+    .to_string()
+    .into_bytes();
+    header.resize(header.len().next_multiple_of(8), b' ');
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.append(&mut header);
+    file.append(&mut data);
+    std::fs::write(path, file).expect("write steering fixture");
+}

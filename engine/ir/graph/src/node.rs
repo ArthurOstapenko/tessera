@@ -833,4 +833,6 @@ pub enum Role {
     FramePositions,
     /// Per-slot KV logit bias `[Seqs, FrameContext, TotalBiasKvHeads]`.
     SlotBias,
+    /// Profile slot and request scale bits per row.
+    Steer,
 }

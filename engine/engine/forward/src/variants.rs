@@ -248,7 +248,7 @@ impl Buckets {
 pub fn buckets(device: &Device, cap: usize) -> Buckets {
     let chip = device.platform.arch.as_str();
     let t = tessera_lower::module::Target { rows: 0, chip };
-    let def = usize::from(chip == "sm_121");
+    let def = usize::from(matches!(chip, "sm_120" | "sm_121"));
     let fine = device.ranks() <= 1 && device.knobs.at("batch", "fine_rows", &t).unwrap_or(def) == 1;
     Buckets {
         ranks: bucket_ranks(device),

@@ -2,34 +2,27 @@ use crate::guide::{
     Allowed, DEPTH, Edit, Fault, Guide, Move, Prefix, Program, Runs, Scoped, Stacked, Tally, Term,
 };
 use tessera_testkit::Noise;
-
 struct Fixed(Allowed, Vec<Edit>);
-
 impl Guide for Fixed {
     fn allowed(&mut self) -> Result<Allowed, Fault> {
         Ok(self.0.clone())
     }
-
     fn accept(&mut self, id: u32) -> Result<(), Fault> {
         match self.0.allows(id) {
             true => Ok(()),
             false => Err("refused".into()),
         }
     }
-
     fn edits(&mut self) -> Vec<Edit> {
         self.1.clone()
     }
 }
-
 fn add(id: u32, add: f32, rep: f32) -> Edit {
     Edit { id, add, rep }
 }
-
 fn stack(members: Vec<Box<dyn Guide>>) -> Box<dyn Guide> {
     Stacked::of(members).expect("a guide")
 }
-
 fn go(from: u8, ids: &[u32], to: u8) -> Move {
     Move {
         from,
@@ -37,11 +30,12 @@ fn go(from: u8, ids: &[u32], to: u8) -> Move {
         to,
     }
 }
-
+fn prog(moves: Vec<Move>, terms: Vec<Term>) -> Program {
+    Program { moves, terms }
+}
 fn moves() -> Vec<Move> {
     vec![go(0, &[9], 1), go(1, &[8], 0)]
 }
-
 #[test]
 fn stack_meets_and_combines() {
     let bits = Allowed::Bits(vec![0b1111_0000, u32::MAX]);
@@ -60,7 +54,6 @@ fn stack_meets_and_combines() {
     ]);
     assert!(none.allowed().is_err());
 }
-
 #[test]
 fn stack_shares_forced() {
     let mut g = stack(vec![
@@ -79,13 +72,9 @@ fn stack_shares_forced() {
     split.forced();
     assert!(split.allowed().is_err());
 }
-
 #[test]
 fn scopes_move() {
-    let program = Program {
-        moves: moves(),
-        terms: Vec::new(),
-    };
+    let program = prog(moves(), Vec::new());
     let mut tally = Tally::new(&program, &[9], 1);
     let mut seen = Vec::new();
     for id in [9, 8, 5, 9] {
@@ -94,7 +83,6 @@ fn scopes_move() {
     }
     assert_eq!(seen, [(1, 1), (0, 0), (0, 1), (1, 0)]);
 }
-
 #[test]
 fn sequences_move() {
     let moves = vec![
@@ -103,10 +91,7 @@ fn sequences_move() {
         go(1, &[6, 6], 0),
         go(2, &[6], 0),
     ];
-    let program = Program {
-        moves: moves.clone(),
-        terms: Vec::new(),
-    };
+    let program = prog(moves.clone(), Vec::new());
     let mut tally = Tally::new(&program, &[], 0);
     let mut seen = Vec::new();
     for id in [7, 9, 6, 6, 5, 7, 9, 6] {
@@ -118,7 +103,7 @@ fn sequences_move() {
         presence: vec![1.0, 2.0, 3.0],
         frequency: Vec::new(),
     }];
-    let mut g = Scoped::new(Program { moves, terms }, &[], 0);
+    let mut g = Scoped::new(prog(moves, terms), &[], 0);
     g.accept(5).unwrap();
     g.accept(7).unwrap();
     // A fork taken inside a marker finishes it.
@@ -130,7 +115,6 @@ fn sequences_move() {
         assert_eq!(g.edits()[0].add, presence);
     }
 }
-
 #[test]
 fn counts_follow_scope() {
     let terms = vec![
@@ -142,21 +126,13 @@ fn counts_follow_scope() {
             repetition: vec![1.25, 1.0],
         },
     ];
-    let mut g = Scoped::new(
-        Program {
-            moves: moves(),
-            terms,
-        },
-        &[3],
-        0,
-    );
+    let mut g = Scoped::new(prog(moves(), terms), &[3], 0);
     g.accept(4).unwrap();
     g.accept(4).unwrap();
     assert_eq!(g.edits(), [add(3, 0.0, 1.25), add(4, -2.0, 1.25)]);
     g.accept(9).unwrap();
     assert_eq!(g.edits(), [add(4, -4.0, 1.0), add(9, -2.0, 1.0)]);
 }
-
 #[test]
 fn ramp_is_bounded() {
     let ramp = Term::Ramp {
@@ -166,10 +142,7 @@ fn ramp_is_bounded() {
         slope: 0.5,
         max: 1.0,
     };
-    let program = Program {
-        moves: moves(),
-        terms: vec![ramp],
-    };
+    let program = prog(moves(), vec![ramp]);
     let mut tally = Tally::new(&program, &[], 1);
     let mut adds = Vec::new();
     for id in [5, 5, 5, 5, 5, 8] {
@@ -180,7 +153,6 @@ fn ramp_is_bounded() {
     let want = [None, Some(0.5), Some(1.0), Some(1.0), Some(1.0), None];
     assert_eq!(adds, want);
 }
-
 #[test]
 fn runs_find_copies() {
     let runs = Runs::new(&[1, 2, 3, 9, 0, 1, 2, 3, 7, 0, 1, 2, 3]);
@@ -190,7 +162,6 @@ fn runs_find_copies() {
     (0..3000).for_each(|_| runs.push(4));
     assert_eq!((runs.ends().len(), runs.next(1)), (DEPTH, vec![(4, 2999)]));
 }
-
 #[test]
 fn runs_fork() {
     let mut noise = Noise(5);
@@ -210,29 +181,20 @@ fn runs_fork() {
     assert_eq!((runs.ends(), runs.next(1)), (fork.ends(), fork.next(1)));
     assert_eq!(runs.next(1), whole.next(1));
 }
-
 #[test]
 fn sequence_edits() {
-    let program = Program {
-        moves: Vec::new(),
-        terms: vec![Term::Sequence {
-            mult: vec![1.0],
-            base: vec![2.0],
-            min: vec![3],
-            cap: vec![5.0],
-        }],
+    let seq = Term::Sequence {
+        mult: vec![1.0],
+        base: vec![2.0],
+        min: vec![3],
+        cap: vec![5.0],
     };
-    let mut g = Scoped::new(program, &[8, 1, 2, 3, 4, 1, 2, 3], 0);
+    let mut g = Scoped::new(prog(Vec::new(), vec![seq]), &[8, 1, 2, 3, 4, 1, 2, 3], 0);
     let mut adds = vec![g.edits()];
     for id in [4, 1, 2] {
         g.accept(id).unwrap();
         adds.push(g.edits());
     }
-    let want = [
-        add(4, -1.0, 1.0),
-        add(1, -2.0, 1.0),
-        add(2, -4.0, 1.0),
-        add(3, -5.0, 1.0),
-    ];
-    assert_eq!(adds, want.map(|e| vec![e]));
+    let want = [(4, 1.0), (1, 2.0), (2, 4.0), (3, 5.0)].map(|(id, a)| vec![add(id, -a, 1.0)]);
+    assert_eq!(adds, want);
 }

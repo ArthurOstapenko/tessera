@@ -1,6 +1,5 @@
 use crate::sample::{Sampler, Sampling, Target, accept};
 use tessera_run::NO_DRAFT;
-
 /// Device verify answers accept and redraw like the host verify.
 #[test]
 fn held_matches_drawn() {

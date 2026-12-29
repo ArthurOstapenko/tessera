@@ -41,6 +41,7 @@ tessera-video = { workspace = true }
 tessera-tasks = { workspace = true }
 
 [dev-dependencies]
+tessera-overlay = { workspace = true }
 tessera-routes = { workspace = true, features = ["testing"] }
 tessera-models = { workspace = true }
 tessera-testkit = { workspace = true }
