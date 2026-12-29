@@ -7,6 +7,21 @@ use serde_json::{Map, Value, json};
 use std::sync::mpsc;
 use tessera_tasks::api::{Finish, Step, StepLogprob};
 
+pub(crate) fn completion_usage(prompt: usize, counts: &Usage) -> Value {
+    let (tokens, reasoning, cached, spec) = counts;
+    let mut usage = json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": tokens,
+        "total_tokens": prompt + tokens,
+        "prompt_tokens_details": {"cached_tokens": cached},
+    });
+    if *reasoning > 0 {
+        usage["completion_tokens_details"] = json!({"reasoning_tokens": reasoning});
+    }
+    insert_spec(&mut usage, spec.as_ref());
+    usage
+}
+
 /// Step collection failure: `None` when stopped, else `(message, retryable)`.
 pub(crate) type StepErr = Option<(String, bool)>;
 

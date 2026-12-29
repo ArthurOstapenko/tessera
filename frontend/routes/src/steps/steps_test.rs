@@ -1,4 +1,4 @@
-use crate::mocks::{MockChat, MockGenerator, call, json, loaded, on_chat, stream};
+use crate::mocks::{MockChat, MockGenerator, json, loaded, on_chat, stream};
 use crate::{
     API_ERRORS, FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, Model, Slot, TPOT, TTFT,
 };
@@ -9,22 +9,31 @@ use tessera_tasks::api::{Finish, Generator, Params, Read, Score, Sink};
 
 #[test]
 fn steps_count_finishes() {
-    let ask = |slot: &Slot| call(slot, "/v1/completions", Some(json!({"prompt": "a"}))).0;
+    let ask = |slot: &Slot| json(slot, "/v1/completions", Some(json!({"prompt": "abcd"})));
     let (errors, ttft, tpot) = (API_ERRORS.get(), TTFT.count(), TPOT.count());
     let finishes = || [&FINISHED_STOP, &FINISHED_LENGTH, &FINISHED_ABORTED].map(|c| c.get());
     let before = finishes();
-    assert_eq!(ask(&Slot::default()), 503);
+    assert_eq!(ask(&Slot::default()).0, 503);
     assert!(API_ERRORS.get() > errors);
-    assert_eq!(ask(&loaded(&Arc::default(), false)), 200);
+    let (status, got) = ask(&loaded(&Arc::default(), false));
+    assert_eq!(status, 200);
+    let t = &got["timings"];
+    assert!(t["prompt_n"] == 1 && t["cache_n"] == 3 && t["predicted_n"] == 2);
+    let n = t["predicted_per_second"].as_f64().unwrap() * t["predicted_ms"].as_f64().unwrap();
+    assert!((n - 1000.).abs() < 1e-6);
     let capped = MockGenerator {
         pieces: vec!["a".into(), "b".into()],
         finish: Some(Finish::Length),
         ..MockGenerator::default()
     };
-    assert_eq!(ask(&loaded(&Arc::new(capped), false)), 200);
-    assert_eq!(ask(&dead_slot(false)), 500);
+    assert_eq!(ask(&loaded(&Arc::new(capped), false)).0, 200);
+    assert_eq!(ask(&dead_slot(false)).0, 500);
     assert!(TTFT.count() >= ttft + 2 && TPOT.count() >= tpot + 2);
     assert!(finishes().iter().zip(before).all(|(now, was)| *now > was));
+    let one = loaded(&Arc::new(MockGenerator::saying(&["x"])), false);
+    let (_, got) = ask(&one);
+    let t = &got["timings"];
+    assert!(t["predicted_n"] == 1 && t.get("predicted_per_second").is_none());
 }
 
 struct DeadGenerator {

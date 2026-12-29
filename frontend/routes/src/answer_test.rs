@@ -32,14 +32,12 @@ fn chat_streamed() {
     assert!(status == 200 && text.ends_with("data: [DONE]\n\n"));
     let cs = events(&text);
     let want = json!([{"role": "assistant", "content": ""}, {"content": "he"}, {"content": "llo"}]);
-    assert!(
-        cs[..3]
-            .iter()
-            .zip(want.as_array().unwrap())
-            .all(|(c, w)| &c["choices"][0]["delta"] == w)
-    );
+    for (i, c) in cs[..3].iter().enumerate() {
+        assert_eq!(c["choices"][0]["delta"], want[i]);
+        assert!(c.get("timings").is_none());
+    }
     assert!(cs[2]["choices"][0]["finish_reason"] == "stop" && cs[3]["choices"] == json!([]));
-    assert!(cs[3]["usage"]["total_tokens"] == 9);
+    assert!(cs[3]["usage"]["total_tokens"] == 9 && cs[3]["timings"]["predicted_n"] == 2);
     assert!(cs.iter().all(|c| c["object"] == "chat.completion.chunk"));
 }
 #[test]
@@ -106,6 +104,8 @@ fn chat_tool_calls() {
         c["message"]["tool_calls"][0]["function"],
         json!({"name": "ping", "arguments": "{\"a\":\"ok\"}"})
     );
+    let (_, plain) = stream(&slot, "/v1/chat/completions", body.clone());
+    assert_eq!(events(&plain).last().unwrap()["timings"]["predicted_n"], 3);
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
     let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(body.clone()));
