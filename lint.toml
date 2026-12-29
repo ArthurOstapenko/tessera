@@ -68,7 +68,7 @@ crate_test_limits = [
     { path = "engine/ir/testkit/", max = 3, reason = "Frozen at measured 3. Target 15." },
     { path = "engine/ir/trace/", max = 12, reason = "Frozen at measured 12. Target 15." },
     { path = "engine/ir/turns/", max = 24, reason = "Measured 24. Target 15." },
-    { path = "engine/models/dense/", max = 39, reason = "Measured 39. Target 15." },
+    { path = "engine/models/dense/", max = 36, reason = "Measured 36. Target 15." },
     { path = "engine/models/encoders/", max = 28, reason = "Measured 28. Target 15." },
     { path = "engine/models/mistral5/", max = 24, reason = "Measured 24. Target 15." },
     { path = "engine/models/moe/", max = 20, reason = "Measured 20. Target 15." },

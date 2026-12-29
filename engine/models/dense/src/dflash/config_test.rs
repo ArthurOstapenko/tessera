@@ -8,11 +8,12 @@ use tessera_trace::{Norm, PathSeg};
 
 const KIMI_DSPARK: &str = r#"{"architectures":["DSparkDraftModel"],"aux_hidden_state_layer_ids":[76,80,84,88,92],"block_size":7,"confidence_head_with_markov":true,"draft_vocab_size":163840,"enable_confidence_head":true,"full_attention_causal":true,"markov_head_type":"vanilla","markov_rank":512,"mask_token_id":163839,"sample_from_anchor":true,"sliding_window_non_causal":false,"speculators_model_type":"dspark","target_hidden_size":null,"tie_word_embeddings":false,"transformer_layer_config":{"attention_bias":false,"head_dim":64,"hidden_act":"silu","hidden_size":7168,"intermediate_size":14336,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"num_attention_heads":96,"num_hidden_layers":5,"num_key_value_heads":16,"rms_norm_eps":1e-05,"rope_parameters":{"rope_theta":10000.0,"rope_type":"default"},"sliding_window":2048,"tie_word_embeddings":false,"use_sliding_window":true,"vocab_size":163840}}"#;
 
-fn kimi_target() -> TargetSpec {
+/// An untied drafter target.
+fn target(vocab: u64, hidden: u64, layers: u64) -> TargetSpec {
     TargetSpec {
-        vocab: 163_840,
-        hidden: 7168,
-        layers: 93,
+        vocab,
+        hidden,
+        layers,
         tied: false,
     }
 }
@@ -29,7 +30,7 @@ fn parse(json: &str, target: &TargetSpec) -> Result<Config, String> {
 fn speculators_dspark() {
     assert!(default_layers(u64::MAX, u64::MAX).is_empty() && default_layers(4, 5).is_empty());
     assert_eq!(default_layers(36, 5), vec![1, 9, 17, 25, 33]);
-    let kimi = kimi_target();
+    let kimi = target(163_840, 7168, 93);
     let cfg = parse(KIMI_DSPARK, &kimi).unwrap();
     assert_eq!(cfg.target_layers, vec![75, 79, 83, 87, 91]);
     assert_eq!(
@@ -164,40 +165,24 @@ fn speculators_dspark() {
     for g in [stepper::<Norm>(&cfg), stepper_host_embed::<Norm>(&cfg)] {
         let sharded =
             dflash_shard::shard(&g, &Parts::even(6), &|_, _, _, c| c.is_multiple_of(32)).unwrap();
-        assert!(
-            sharded.whole.is_empty(),
-            "unexpected whole warnings: {:?}",
-            sharded.whole
-        );
+        assert!(sharded.whole.is_empty(), "{:?}", sharded.whole);
         let sh = sharded.graph;
-        for dot in [
-            "fc",
-            "layers.0.q",
-            "layers.0.k",
-            "layers.0.o",
-            "layers.0.mlp.gate",
-            "layers.0.mlp.down",
-            "head",
-        ] {
-            let w = sh
+        let at = |dot: &str| {
+            let at = sh
                 .weights
                 .iter()
-                .find(|w| PathSeg::dotted(&w.path) == dot)
-                .unwrap();
-            assert_ne!(w.ty.placement, Placement::Replicated, "{dot}");
+                .position(|w| PathSeg::dotted(&w.path) == dot);
+            at.unwrap_or_else(|| panic!("missing {dot}"))
+        };
+        let split = "fc layers.0.q layers.0.k layers.0.o layers.0.mlp.gate layers.0.mlp.down head";
+        for dot in split.split(' ') {
+            let placed = sh.weights[at(dot)].ty.placement;
+            assert_ne!(placed, Placement::Replicated, "{dot}");
         }
-        let w2 = sh
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
-            .unwrap();
+        let w2 = &sh.weights[at("markov_head.markov_w2")];
         assert_eq!(w2.ty.placement, Placement::Replicated);
         // Greedy decode keeps one top-k gather and zero reduces.
-        let head_w = sh
-            .weights
-            .iter()
-            .position(|w| PathSeg::dotted(&w.path) == "head")
-            .unwrap() as u32;
+        let head_w = at("head") as u32;
         let head_mm = sh
             .nodes
             .iter()
@@ -231,12 +216,8 @@ fn speculators_dspark() {
 #[test]
 fn kfly_reads_config() {
     let t_cfg = crate::decoder::Config::toy(1, 24);
-    let spec = TargetSpec {
-        vocab: t_cfg.stack.vocab,
-        hidden: t_cfg.stack.hidden,
-        layers: t_cfg.stack.layers,
-        tied: t_cfg.tied,
-    };
+    let mut spec = target(t_cfg.stack.vocab, t_cfg.stack.hidden, t_cfg.stack.layers);
+    spec.tied = t_cfg.tied;
     let o = Offered::parse("c", r#"{"block_size":4,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"draft_block_causal":true,"mask_token_id":0,"target_layer_ids":[0,1]},"kfly_config":{"transfer_rank":16,"message_size":8,"top_k":4}}"#).unwrap();
     let mut k = Keys::new(std::slice::from_ref(&o));
     let kcfg = Config::read(&mut k, &spec, 1, 24);
@@ -290,12 +271,7 @@ fn kfly_reads_config() {
     ] {
         assert!(parse(&bad, &spec).is_err(), "{bad}");
     }
-    let fspec = TargetSpec {
-        vocab: 128,
-        hidden: 16,
-        layers: 2,
-        tied: false,
-    };
+    let fspec = target(128, 16, 2);
     let dv = r#"{"block_size":4,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"tie_word_embeddings":false,"draft_vocab_size":32,"dflash_config":{"mask_token_id":0,"target_layer_ids":[0,1]}}"#;
     let dcfg = parse(dv, &fspec).unwrap();
     assert_eq!(dcfg.draft_vocab, Some(32));
@@ -306,19 +282,13 @@ fn kfly_reads_config() {
     let dscfg = parse(&dvs, &fspec).unwrap();
     assert_eq!(dscfg.draft_vocab, Some(32));
     assert_eq!(dscfg.selector.map(|s| (s.rank, s.top_k)), Some((8, 4)));
-    assert_eq!(
-        parse(&dv.replace("32,", "128,"), &fspec)
-            .unwrap()
-            .draft_vocab,
-        None
-    );
+    let whole = parse(&dv.replace("32,", "128,"), &fspec).unwrap();
+    assert_eq!(whole.draft_vocab, None);
     for (a, b) in [("32,", "0,"), ("32,", "129,"), ("false,", "true,")] {
         assert!(parse(&dv.replace(a, b), &fspec).is_err());
     }
     let dq = dv.replacen("{", r#"{"draft_quant":"int4_all","#, 1);
-    assert_eq!(
-        parse(&dq, &fspec).unwrap().quant,
-        super::DraftQuant::Int4All
-    );
+    let quant = parse(&dq, &fspec).unwrap().quant;
+    assert_eq!(quant, super::DraftQuant::Int4All);
     assert_eq!(super::DraftQuant::parse("bogus"), None);
 }

@@ -9,7 +9,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Limits, Platform, Settings, lower};
 use tessera_models_core::shared::Stack;
 use tessera_models_dense::qwen4_exp::{
-    Config, DenseMlp, Moe, RotatedMoe, mtp_config, mtp_stepper, mtp_stepper_host_embed,
+    Config, DenseMlp, Moe, RotatedMoe, Routed, mtp_config, mtp_stepper, mtp_stepper_host_embed,
     mtp_tap_layer, stepper,
 };
 use tessera_models_moe::mtp;
@@ -31,6 +31,30 @@ fn last_width(g: &Graph, ty: &TensorType) -> u64 {
         .unwrap()
 }
 
+/// The index of the weight at dotted `path`.
+fn weight_at(g: &Graph, path: &str) -> usize {
+    let at = g
+        .weights
+        .iter()
+        .position(|w| PathSeg::dotted(&w.path) == path);
+    at.unwrap_or_else(|| panic!("missing weight {path}"))
+}
+
+/// The last width of the taps output of entry 0.
+fn taps_width(g: &Graph) -> u64 {
+    let taps = g.entries[0].outputs.iter().find(|o| o.role == Role::Taps);
+    last_width(g, &g.node(taps.unwrap().node).ty)
+}
+
+/// Device-embed and host-embed MTP steppers with their shard modes.
+fn mtp_pair<R: Routed>(c: &Config, device: MoeShard) -> [(Graph, &Config, bool, MoeShard); 2] {
+    let host = mtp_stepper_host_embed::<R>(c);
+    [
+        (mtp_stepper::<R>(c), c, false, device),
+        (host, c, true, MoeShard::Tp),
+    ]
+}
+
 fn rot_moe_cfg() -> Config {
     let mut c = Config::tiny();
     c.stack = Stack::sized([64, 128, 2, 4, 32, 128], 2, 16);
@@ -48,21 +72,14 @@ fn tapped_stepper_unembed() {
     for (base, is_moe) in cases {
         let mut c = base.clone();
         c.stack.taps = vec![mtp_tap_layer(&c)];
-        let g = if is_moe {
-            stepper::<Moe>(&c)
+        let step = if is_moe {
+            stepper::<Moe>
         } else {
-            stepper::<DenseMlp>(&c)
+            stepper::<DenseMlp>
         };
+        let g = step(&c);
         verify(&g).unwrap();
-        let tap_out = g.entries[0]
-            .outputs
-            .iter()
-            .find(|o| o.role == Role::Taps)
-            .unwrap();
-        assert_eq!(
-            last_width(&g, &g.node(tap_out.node).ty),
-            c.hc_count * c.stack.hidden
-        );
+        assert_eq!(taps_width(&g), c.hc_count * c.stack.hidden);
         let u = g
             .entries
             .iter()
@@ -77,21 +94,9 @@ fn tapped_stepper_unembed() {
         // Combined DFlash layer tap + MTP hyper tap preserves both widths.
         let mut dual = base;
         dual.stack.taps = vec![1, mtp_tap_layer(&dual)];
-        let dg = if is_moe {
-            stepper::<Moe>(&dual)
-        } else {
-            stepper::<DenseMlp>(&dual)
-        };
+        let dg = step(&dual);
         verify(&dg).unwrap();
-        let dtap = dg.entries[0]
-            .outputs
-            .iter()
-            .find(|o| o.role == Role::Taps)
-            .unwrap();
-        assert_eq!(
-            last_width(&dg, &dg.node(dtap.node).ty),
-            dual.stack.hidden + dual.hc_count * dual.stack.hidden
-        );
+        assert_eq!(taps_width(&dg), (1 + dual.hc_count) * dual.stack.hidden);
     }
 }
 
@@ -110,20 +115,11 @@ fn tapped_stepper_shards() {
     ] {
         let sh = shard_mode(&g, &parts, &|_, _, _, _| true, mode).unwrap();
         verify(&sh.graph).unwrap();
-        let head = sh
-            .graph
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == "head")
-            .unwrap();
+        let head = &sh.graph.weights[weight_at(&sh.graph, "head")];
         assert_eq!(head.ty.placement, Placement::split(0));
         for entry in &sh.graph.entries {
-            let logits = entry
-                .outputs
-                .iter()
-                .find(|o| o.role == Role::Logits)
-                .unwrap();
-            assert_eq!(sh.graph.node(logits.node).op, gather);
+            let logits = entry.outputs.iter().find(|o| o.role == Role::Logits);
+            assert_eq!(sh.graph.node(logits.unwrap().node).op, gather);
         }
     }
 }
@@ -137,47 +133,17 @@ fn mtp_steppers_shard() {
     assert_eq!(moe_cfg.stack.layers, 1);
     let parts = Parts::even(2);
     let cases = [
-        (mtp_stepper::<Moe>(&moe_cfg), &moe_cfg, false, MoeShard::Ep),
-        (
-            mtp_stepper_host_embed::<Moe>(&moe_cfg),
-            &moe_cfg,
-            true,
-            MoeShard::Tp,
-        ),
-        (
-            mtp_stepper::<RotatedMoe>(&rot_cfg),
-            &rot_cfg,
-            false,
-            MoeShard::Ep,
-        ),
-        (
-            mtp_stepper_host_embed::<RotatedMoe>(&rot_cfg),
-            &rot_cfg,
-            true,
-            MoeShard::Tp,
-        ),
-        (
-            mtp_stepper::<DenseMlp>(&dense_cfg),
-            &dense_cfg,
-            false,
-            MoeShard::Tp,
-        ),
-        (
-            mtp_stepper_host_embed::<DenseMlp>(&dense_cfg),
-            &dense_cfg,
-            true,
-            MoeShard::Tp,
-        ),
+        mtp_pair::<Moe>(&moe_cfg, MoeShard::Ep),
+        mtp_pair::<RotatedMoe>(&rot_cfg, MoeShard::Ep),
+        mtp_pair::<DenseMlp>(&dense_cfg, MoeShard::Tp),
     ];
-    for (g, cfg, host, mode) in cases {
+    for (g, cfg, host, mode) in cases.into_iter().flatten() {
         verify(&g).unwrap();
         let e = &g.entries[0];
         assert_eq!(e.inputs.len(), if host { 6 } else { 5 });
         assert_eq!(e.inputs[3].role, Role::Taps);
-        assert_eq!(
-            last_width(&g, &e.inputs[3].ty),
-            cfg.hc_count * cfg.stack.hidden
-        );
+        let hyper = cfg.hc_count * cfg.stack.hidden;
+        assert_eq!(last_width(&g, &e.inputs[3].ty), hyper);
         assert_eq!(e.inputs[4].role, Role::Taps);
         assert_eq!(last_width(&g, &e.inputs[4].ty), 1);
         if host {
@@ -185,23 +151,17 @@ fn mtp_steppers_shard() {
             assert_eq!(last_width(&g, &e.inputs[5].ty), cfg.stack.hidden);
         }
         let outs = &e.outputs;
-        assert_eq!(
-            (outs.len(), outs[0].role, outs[1].role),
-            (2, Role::Taps, Role::Taps)
-        );
+        let roles: Vec<_> = outs.iter().map(|o| o.role).collect();
+        assert_eq!(roles, [Role::Taps, Role::Taps]);
         let ws = [0, 1].map(|i| last_width(&g, &g.node(outs[i].node).ty));
-        assert_eq!(ws, [cfg.stack.hidden, cfg.hc_count * cfg.stack.hidden]);
+        assert_eq!(ws, [cfg.stack.hidden, hyper]);
         assert_eq!(has_field(&g, "embed"), !host);
         assert!(!has_field(&g, "head"));
         let sh = mtp::shard(&g, &parts, &|_, _, _, _| true, mode).unwrap();
         verify(&sh.graph).unwrap();
         for f in ["fc_embedding", "fc_hidden"] {
-            let wt = sh
-                .graph
-                .weights
-                .iter()
-                .find(|w| PathSeg::dotted(&w.path) == f);
-            assert_eq!(wt.unwrap().ty.placement, Placement::split(0), "{f}");
+            let wt = &sh.graph.weights[weight_at(&sh.graph, f)];
+            assert_eq!(wt.ty.placement, Placement::split(0), "{f}");
         }
         assert!(sh.whole.iter().all(|w| !matches!(
             PathSeg::dotted(&sh.graph.weights[w.weight as usize].path).as_str(),
@@ -221,12 +181,8 @@ fn rms_zero(x: &[f32], gain: &[f32], eps: f32) -> Vec<f32> {
 
 fn grouped_zero(x: &[f32], gain: &[f32], hc: usize, h: usize, eps: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(hc * h);
-    for s in 0..hc {
-        out.extend(rms_zero(
-            &x[s * h..(s + 1) * h],
-            &gain[s * h..(s + 1) * h],
-            eps,
-        ));
+    for (x, gain) in x.chunks(h).zip(gain.chunks(h)).take(hc) {
+        out.extend(rms_zero(x, gain, eps));
     }
     out
 }
@@ -257,12 +213,19 @@ fn rope_halves(x: &mut [f32], pos: u32, rot: usize, theta: f32) {
 }
 
 fn w_by(g: &Graph, ws: &[Tensor], path: &str) -> Vec<f32> {
-    let at = g
-        .weights
-        .iter()
-        .position(|w| PathSeg::dotted(&w.path) == path)
-        .unwrap_or_else(|| panic!("missing weight {path}"));
-    ws[at].floats().unwrap().to_vec()
+    ws[weight_at(g, path)].floats().unwrap().to_vec()
+}
+
+/// `ref_hc_mix` with the hyper-connection weights under `at`.
+fn hc_mix_at(g: &Graph, ws: &[Tensor], at: &str, x: &[f32], c: &Config) -> (Vec<f32>, Vec<f32>) {
+    let w = |leaf: &str| w_by(g, ws, &format!("{at}.{leaf}"));
+    let dims = (
+        c.hc_count as usize,
+        c.stack.hidden as usize,
+        c.hc_rank as usize,
+        c.eps,
+    );
+    ref_hc_mix(x, &w("norm"), &w("down"), &w("up"), dims)
 }
 
 fn ref_hc_mix(
@@ -300,17 +263,14 @@ fn ref_mtp_step(
     scales: &[f32],
     flat_hnorm: bool,
 ) -> (Vec<f32>, Vec<f32>) {
-    let (hc, h, rank) = (
-        c.hc_count as usize,
-        c.stack.hidden as usize,
-        c.hc_rank as usize,
+    let n = |v: u64| v as usize;
+    let (hc, h, ffn, rot) = (
+        n(c.hc_count),
+        n(c.stack.hidden),
+        n(c.stack.ffn),
+        n(c.rotary),
     );
-    let (heads, kv_heads, hd) = (
-        c.stack.heads as usize,
-        c.kv_heads as usize,
-        c.stack.head_dim as usize,
-    );
-    let (ffn, rot) = (c.stack.ffn as usize, c.rotary as usize);
+    let (heads, kv_heads, hd) = (n(c.stack.heads), n(c.kv_heads), n(c.stack.head_dim));
     let embed = w_by(g, ws, "embed");
     let enorm = w_by(g, ws, "enorm");
     let hnorm = w_by(g, ws, "hnorm");
@@ -339,13 +299,7 @@ fn ref_mtp_step(
                 hyper[s * h + j] = hp[j] + e_proj[j];
             }
         }
-        let (hn, mixed) = ref_hc_mix(
-            &hyper,
-            &w_by(g, ws, "attn_hc.norm"),
-            &w_by(g, ws, "attn_hc.down"),
-            &w_by(g, ws, "attn_hc.up"),
-            (hc, h, rank, c.eps),
-        );
+        let (hn, mixed) = hc_mix_at(g, ws, "attn_hc", &hyper, c);
         let inj: Vec<f32> = linear(&hn, &w_by(g, ws, "attn_hc.inject"), hc, hc * h)
             .into_iter()
             .map(|v| sigmoid(v / hc as f32) * 2.0)
@@ -413,13 +367,7 @@ fn ref_mtp_step(
                 mid[s * h + j] = hyper[s * h + j] + attn_out[j] * inj[s];
             }
         }
-        let (mhn, mlp_in) = ref_hc_mix(
-            &mid,
-            &w_by(g, ws, "mlp_hc.norm"),
-            &w_by(g, ws, "mlp_hc.down"),
-            &w_by(g, ws, "mlp_hc.up"),
-            (hc, h, rank, c.eps),
-        );
+        let (mhn, mlp_in) = hc_mix_at(g, ws, "mlp_hc", &mid, c);
         let mlp_inj: Vec<f32> = linear(&mhn, &w_by(g, ws, "mlp_hc.inject"), hc, hc * h)
             .into_iter()
             .map(|v| sigmoid(v / hc as f32) * 2.0)
@@ -434,13 +382,7 @@ fn ref_mtp_step(
                 out[s * h + j] = mid[s * h + j] + mlp_out[j] * mlp_inj[s];
             }
         }
-        let (_, sample) = ref_hc_mix(
-            &out,
-            &w_by(g, ws, "final_hc.norm"),
-            &w_by(g, ws, "final_hc.down"),
-            &w_by(g, ws, "final_hc.up"),
-            (hc, h, rank, c.eps),
-        );
+        let (_, sample) = hc_mix_at(g, ws, "final_hc", &out, c);
         samples.extend(sample);
         multis.extend(out);
     }
@@ -511,35 +453,13 @@ fn mtp_equation_flat_norm() {
     tcfg.stack.taps = vec![mtp_tap_layer(&tcfg)];
     let tg = stepper::<DenseMlp>(&tcfg);
     let tw = weights(&tg, &mut Noise(97));
-    let tout = run(
-        &tg,
-        &tw,
-        0,
-        &[
-            Tensor::u32(vec![2], tokens.to_vec()),
-            Tensor::u32(vec![2], vec![0, 1]),
-            Tensor::u32(vec![2], vec![0, 0]),
-        ],
-    )
-    .unwrap();
+    let tout = run(&tg, &tw, 0, &feeds[..3]).unwrap();
     let logits0 = tout[1].floats().unwrap();
     let tap = tout[2].floats().unwrap();
     assert_eq!(tap.len(), 2 * hc * h);
     let mut final_h = Vec::with_capacity(2 * h);
-    let (fn_w, fd_w, fu_w) = (
-        w_by(&tg, &tw, "final_hc.norm"),
-        w_by(&tg, &tw, "final_hc.down"),
-        w_by(&tg, &tw, "final_hc.up"),
-    );
-    for r in 0..2 {
-        let (_, s) = ref_hc_mix(
-            &tap[r * hc * h..(r + 1) * hc * h],
-            &fn_w,
-            &fd_w,
-            &fu_w,
-            (hc, h, tcfg.hc_rank as usize, tcfg.eps),
-        );
-        final_h.extend(s);
+    for row in tap.chunks(hc * h) {
+        final_h.extend(hc_mix_at(&tg, &tw, "final_hc", row, &tcfg).1);
     }
     let u_out = run(&tg, &tw, 1, &[Tensor::f32(vec![2, h], final_h)]).unwrap();
     assert!(max_abs_diff(u_out[1].floats().unwrap(), logits0) < 1e-4);
@@ -582,23 +502,15 @@ fn next_mix_taps() {
     let (g, w, taps, inner, copied) = mix_tap_rows(&c);
     assert!(copied && taps.iter().chain(&inner).all(|v| v.is_finite()));
     assert_eq!((taps.len(), inner.len()), (2 * (2 + hc) * h, 2 * h));
-    let mix = |at: &str, streams: &[f32]| {
-        let w = |leaf: &str| w_by(&g, &w, &format!("{at}.{leaf}"));
-        let dims = (hc, h, c.hc_rank as usize, c.eps);
-        ref_hc_mix(streams, &w("norm"), &w("down"), &w("up"), dims).1
-    };
+    let mix = |at: &str, streams: &[f32]| hc_mix_at(&g, &w, at, streams, &c).1;
     let embed = w_by(&g, &w, "embed");
     for ((row, next), t) in taps.chunks((2 + hc) * h).zip(inner.chunks(h)).zip([5, 9]) {
         let first = mix("layers.0.attn_hc", &embed[t * h..(t + 1) * h].repeat(hc));
-        assert!(
-            max_abs_diff(&row[..h], &first) < 1e-4,
-            "token {t} first mix"
-        );
+        let first_diff = max_abs_diff(&row[..h], &first);
+        assert!(first_diff < 1e-4, "token {t} first mix");
         let last = mix("final_hc", &row[2 * h..]);
-        assert!(
-            max_abs_diff(&row[h..2 * h], &last) < 1e-4,
-            "token {t} final mix"
-        );
+        let last_diff = max_abs_diff(&row[h..2 * h], &last);
+        assert!(last_diff < 1e-4, "token {t} final mix");
         let inner_mix = mix("layers.1.attn_hc", &row[2 * h..]);
         assert!(max_abs_diff(next, &inner_mix) < 1e-4, "token {t} next mix");
     }

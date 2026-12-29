@@ -1,3 +1,4 @@
+use tessera_graph::Role::{Mrope, Ple, Positions, Slots, Tokens, Visual, VisualMask};
 use tessera_graph::{Role, verify};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_models_core::keys::{Keys, Offered};
@@ -20,34 +21,18 @@ fn qwen35_multimodal_parity() {
     let roles = |g: &tessera_graph::Graph| -> Vec<Role> {
         g.entries[0].inputs.iter().map(|p| p.role).collect()
     };
+    let tail = [Mrope, Visual, VisualMask];
     assert_eq!(
         roles(&mm),
-        [
-            Role::Tokens,
-            Role::Positions,
-            Role::Slots,
-            Role::Mrope,
-            Role::Visual,
-            Role::VisualMask,
-        ]
+        [&[Tokens, Positions, Slots][..], &tail].concat()
     );
 
     let mut tapped_cfg = mm_cfg.clone();
     tapped_cfg.stack.taps = vec![mtp_tap_layer(&tapped_cfg)];
     let host_mm = stepper_host_embed(&tapped_cfg);
     verify(&host_mm).expect("tapped host-embed multimodal stepper verifies");
-    assert_eq!(
-        roles(&host_mm),
-        [
-            Role::Tokens,
-            Role::Positions,
-            Role::Slots,
-            Role::Ple,
-            Role::Mrope,
-            Role::Visual,
-            Role::VisualMask,
-        ]
-    );
+    let host_roles = [&[Tokens, Positions, Slots, Ple][..], &tail].concat();
+    assert_eq!(roles(&host_mm), host_roles);
 
     let ws = weights(&mm, &mut Noise(19));
     let (hidden, rows) = (mm_cfg.stack.hidden as usize, 4usize);
@@ -56,18 +41,9 @@ fn qwen35_multimodal_parity() {
     let slots = vec![0u32; rows];
     let mrope_1d: Vec<u32> = (0..rows as u32).flat_map(|p| [p, p, p]).collect();
 
-    let base = run_kept(
-        &plain,
-        &ws,
-        &mut Store::default(),
-        0,
-        &[
-            Tensor::u32(vec![rows], toks.clone()),
-            Tensor::u32(vec![rows], pos.clone()),
-            Tensor::u32(vec![rows], slots.clone()),
-        ],
-    )
-    .unwrap();
+    let ids = |v: &[u32]| Tensor::u32(vec![rows], v.to_vec());
+    let plain_feeds = [ids(&toks), ids(&pos), ids(&slots)];
+    let base = run_kept(&plain, &ws, &mut Store::default(), 0, &plain_feeds).unwrap();
     let run_mm = |t: Vec<u32>, mr: Vec<u32>, v: Vec<f32>, m: Vec<f32>| {
         run_kept(
             &mm,
@@ -86,18 +62,11 @@ fn qwen35_multimodal_parity() {
         .unwrap()
     };
 
-    let same = run_mm(
-        toks.clone(),
-        mrope_1d.clone(),
-        vec![0.0; rows * hidden],
-        vec![1.0; rows],
-    );
+    let no_vis = vec![0.0; rows * hidden];
+    let same = run_mm(toks.clone(), mrope_1d.clone(), no_vis, vec![1.0; rows]);
     let (base_f, same_f) = (base[1].floats().unwrap(), same[1].floats().unwrap());
     let max_diff = max_abs_diff(base_f, same_f);
-    assert!(
-        base_f.len() == same_f.len() && max_diff < 1e-5,
-        "diff {max_diff}"
-    );
+    assert!(max_diff < 1e-5, "diff {max_diff}");
 
     let mut vis = vec![0.0f32; rows * hidden];
     vis[hidden..2 * hidden].fill(1.25);
@@ -121,26 +90,16 @@ fn qwen35_vision_config() {
     let offered = [Offered::parse("config.json", raw).unwrap()];
     let mut keys = Keys::new(&offered);
     let cfg = Config::read(&mut keys, 4, 262_144);
-    assert_eq!(
-        (
-            cfg.rotary,
-            cfg.mrope_section,
-            cfg.mrope_interleaved,
-            cfg.multimodal
-        ),
-        (64, [11, 11, 10], true, false)
-    );
+    assert_eq!((cfg.rotary, cfg.mrope_section), (64, [11, 11, 10]));
+    assert!(cfg.mrope_interleaved && !cfg.multimodal);
     let vcfg = VisionConfig::read(&mut keys, 4096).expect("vision config parsed");
     assert_eq!(
-        (
-            vcfg.depth,
-            vcfg.hidden,
-            vcfg.intermediate,
-            vcfg.heads,
-            vcfg.out_hidden,
-            vcfg.pos_grid()
-        ),
-        (27, 1152, 4304, 16, 5120, 48)
+        (vcfg.depth, vcfg.hidden, vcfg.intermediate),
+        (27, 1152, 4304)
+    );
+    assert_eq!(
+        (vcfg.heads, vcfg.out_hidden, vcfg.pos_grid()),
+        (16, 5120, 48)
     );
     assert!(vcfg.deepstack_indexes.is_empty());
     assert_eq!(vcfg.image_token, 248_056);

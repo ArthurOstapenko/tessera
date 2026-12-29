@@ -32,11 +32,31 @@ fn count(plan: &Plan, name: &str) -> usize {
         .count()
 }
 fn assert_qkv(p: &Plan, w: &str) {
-    let n = p
-        .steps
-        .iter()
-        .filter(|s| s.kernel.name() == w && s.also.len() == 2);
-    assert_eq!((n.count(), count(p, "qkv_rope_scatter")), (1, 1), "{w}");
+    let multi = |s: &&tessera_lower::Step| s.kernel.name() == w && s.also.len() == 2;
+    let n = p.steps.iter().filter(multi).count();
+    assert_eq!((n, count(p, "qkv_rope_scatter")), (1, 1), "{w}");
+}
+/// A CUDA platform with no architecture.
+fn cuda_gpu() -> Platform {
+    let mut gpu = Platform::assumed(Limits::assumed());
+    (gpu.backend, gpu.name, gpu.units, gpu.bandwidth) =
+        ("cuda".into(), "Test GPU".into(), 128, 1e12);
+    gpu
+}
+/// A Strix Halo ROCm platform.
+fn gfx1151() -> Platform {
+    let mut plat = Platform::default();
+    (plat.backend, plat.arch, plat.units) = ("rocm".into(), "gfx1151".into(), 40);
+    (plat.limits.lanes, plat.limits.group_bytes) = (32, 64 << 10);
+    plat
+}
+/// MXFP8 weights with BF16 embeddings, norms and routers.
+fn mxfp8_pins() -> Pins {
+    let bf16 = "embed head *.norm *.q_norm *.kv_norm *.k_norm *.k_bias *.mlp_norm.* norm *.router \
+                *.router_bias *.weights";
+    let all = Pins::all(named("mxfp8").unwrap());
+    bf16.split_whitespace()
+        .fold(all, |p, k| p.pin(k, BF16_FORM))
 }
 /// Bars every `add_rms_norm` kernel variant from `d`.
 fn without_add_norm(mut d: Device) -> Device {
@@ -56,28 +76,15 @@ fn check_launch_drop(cfg: &mla::Config, rows: u64, device: &Device) {
     let g = mla::stepper::<mla::RotatedMoe>(cfg);
     let sizes = [(Seqs, cfg.stack.max_seqs), (Rows, rows), (Context, 64)];
     let fused = lower(&g, 0, &sizes, device).unwrap();
-    let bare = device
-        .clone()
-        .without("mla_kv_scatter")
-        .without("mla_kv_scatter_plain")
-        .without("join_rope")
-        .without("slice_rope_adj_x4")
-        .without("slice_rope_adj");
+    let barred = "mla_kv_scatter mla_kv_scatter_plain join_rope slice_rope_adj_x4 slice_rope_adj";
+    let bare = barred.split(' ').fold(device.clone(), Device::without);
     let unfused = lower(&g, 0, &sizes, &bare).unwrap();
     let layers = cfg.stack.layers as usize;
     let indexing = (0..cfg.stack.layers).filter(|&l| cfg.indexes(l)).count();
-    let idx_joins = indexing
-        * if cfg.index.is_some_and(|i| 64 > i.keep) {
-            2
-        } else {
-            1
-        };
+    let idx_joins = indexing * (1 + usize::from(cfg.index.is_some_and(|i| 64 > i.keep)));
     assert_eq!(count(&fused, "mla_kv_scatter"), layers);
     assert_eq!(count(&fused, "join_rope"), layers + idx_joins);
-    assert_eq!(
-        (count(&fused, "rope_adjacent"), count(&fused, "join")),
-        (0, 0)
-    );
+    assert_eq!(count(&fused, "rope_adjacent") + count(&fused, "join"), 0);
     let min_drop = layers * if rows == 1 { 7 } else { 8 };
     assert!(
         unfused.steps.len() >= fused.steps.len() + min_drop,
@@ -162,13 +169,8 @@ fn mla_indexer_fused() {
         assert!(fused.steps.len() < unfused.steps.len() && fused.scratch() < unfused.scratch());
     }
     let whole = mla::program::<mla::RotatedMoe>(&cfg);
-    let plan = lower(
-        &whole,
-        0,
-        &[(Seqs, 1), (Context, 8)],
-        &Device::guess(&Settings::default()),
-    )
-    .unwrap();
+    let device = Device::guess(&Settings::default());
+    let plan = lower(&whole, 0, &[(Seqs, 1), (Context, 8)], &device).unwrap();
     assert!(
         plan.steps
             .iter()
@@ -227,82 +229,34 @@ fn mla_stacked_permute() {
         .without("stacked_lanes_bf16")
         .without("batched");
     let plan = lower(&g, 0, &sizes, &dev).unwrap();
-    let bare = lower(
-        &g,
-        0,
-        &sizes,
-        &base
-            .without("fast_stacked_wide")
-            .without("fast_stacked_lanes"),
-    )
-    .unwrap();
+    let slow = base
+        .without("fast_stacked_wide")
+        .without("fast_stacked_lanes");
+    let bare = lower(&g, 0, &sizes, &slow).unwrap();
     let layers = cfg.stack.layers as usize;
-    assert_eq!(
-        (
-            count(&plan, "fast_stacked_wide"),
-            count(&plan, "fast_stacked_lanes")
-        ),
-        (layers, layers)
-    );
+    assert_eq!(count(&plan, "fast_stacked_wide"), layers);
+    assert_eq!(count(&plan, "fast_stacked_lanes"), layers);
     assert!(count(&bare, "strided") >= count(&plan, "strided") + layers * 3);
 }
 /// Fused `add_rms_norm` reduces steps and traffic on GLM-5.3 and Qwen3.
 #[test]
 fn glm53_qwen3_fuse() {
-    let gpu = Platform {
-        backend: "cuda".into(),
-        name: "Test GPU".into(),
-        units: 128,
-        bandwidth: 1e12,
-        ..Platform::assumed(Limits::assumed())
-    };
+    let gpu = cuda_gpu();
     let check = |g: &tessera_graph::Graph, ctx: u64, dev: &Device, want: usize| -> Plan {
         let sizes = [(Seqs, 1), (Rows, 1), (Context, ctx)];
         let fused = lower(g, 0, &sizes, dev).unwrap();
         let unfused = lower(g, 0, &sizes, &without_add_norm(dev.clone())).unwrap();
-        let norms = fused
-            .steps
-            .iter()
-            .filter(|s| s.rule == "add_rms_norm")
-            .count();
-        assert_eq!(norms, want);
+        let normed = |s: &&tessera_lower::Step| s.rule == "add_rms_norm";
+        assert_eq!(fused.steps.iter().filter(normed).count(), want);
         assert_eq!(unfused.steps.len() - fused.steps.len(), want);
         assert!(dev.cost(&fused).bytes < dev.cost(&unfused).bytes);
         fused
     };
-    let mxfp8_pins = [
-        "embed",
-        "head",
-        "*.norm",
-        "*.q_norm",
-        "*.kv_norm",
-        "*.k_norm",
-        "*.k_bias",
-        "*.mlp_norm.*",
-        "norm",
-        "*.router",
-        "*.router_bias",
-        "*.weights",
-    ]
-    .into_iter()
-    .fold(Pins::all(named("mxfp8").unwrap()), |p, k| {
-        p.pin(k, BF16_FORM)
-    });
     let glm = mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53(1, 2048));
-    let fused = check(
-        &glm,
-        2048,
-        &Device::default().on(gpu.clone()).pinned(mxfp8_pins),
-        156,
-    );
-    assert_eq!(
-        fused
-            .steps
-            .iter()
-            .filter(|s| s.kernel.name().contains("add3"))
-            .count(),
-        75
-    );
+    let mx_dev = Device::default().on(gpu.clone()).pinned(mxfp8_pins());
+    let fused = check(&glm, 2048, &mx_dev, 156);
+    let add3 = |s: &&tessera_lower::Step| s.kernel.name().contains("add3");
+    assert_eq!(fused.steps.iter().filter(add3).count(), 75);
     let bf16 = Pins::all(BF16_FORM);
     let tp_dev = Device::default()
         .on(gpu)
@@ -317,18 +271,10 @@ fn glm53_qwen3_fuse() {
     };
     let mut glm6_cfg = mla::Config::glm53(1, 512);
     glm6_cfg.stack.layers = 6;
-    check(
-        &tp2(&mla::stepper::<mla::RotatedMoe>(&glm6_cfg)),
-        512,
-        &tp_dev,
-        12,
-    );
-    check(
-        &tp2(&stepper::<Norm, Swiglu>(&Config::qwen3(1, 256))),
-        256,
-        &tp_dev,
-        56,
-    );
+    let glm6 = tp2(&mla::stepper::<mla::RotatedMoe>(&glm6_cfg));
+    check(&glm6, 512, &tp_dev, 12);
+    let qwen3 = tp2(&stepper::<Norm, Swiglu>(&Config::qwen3(1, 256)));
+    check(&qwen3, 256, &tp_dev, 56);
 }
 /// Kernel names of the steps that start in region `label`.
 fn kernels_at<'a>(plan: &'a Plan, labels: &[String], label: &str) -> Vec<&'a str> {
@@ -345,14 +291,10 @@ fn scoped_rules_stay() {
     let labels = tessera_lower::labels(&g);
     let device = Device::guess(&Settings::default());
     let lowered = |rows: u64, text: &str| {
-        let r: Recipe = serde_json::from_str(text).unwrap();
-        lower(
-            &g,
-            0,
-            &[(Seqs, 4), (Rows, rows), (Context, 64)],
-            &device.clone().with(&r),
-        )
-        .unwrap()
+        let dev = device
+            .clone()
+            .with(&serde_json::from_str::<Recipe>(text).unwrap());
+        lower(&g, 0, &[(Seqs, 4), (Rows, rows), (Context, 64)], &dev).unwrap()
     };
     let base = lowered(1, "{}");
     let kernel = kernels_at(&base, &labels, "layer.0.attention")
@@ -385,13 +327,8 @@ fn scoped_rules_stay() {
     let r: Recipe =
         serde_json::from_str(r#"{"pins":{"spots":[{"at":"layer.0,2.attention","kept":"bf16"}]}}"#)
             .unwrap();
-    let p3 = lower(
-        &stepper::<Norm, Swiglu>(&c3),
-        0,
-        &[(Seqs, 4), (Rows, 1), (Context, 64)],
-        &device.clone().with(&r),
-    )
-    .unwrap();
+    let (g3, d3) = (stepper::<Norm, Swiglu>(&c3), device.clone().with(&r));
+    let p3 = lower(&g3, 0, &[(Seqs, 4), (Rows, 1), (Context, 64)], &d3).unwrap();
     let forms: Vec<&str> = p3.kept.iter().map(|(_, s)| s.form.name()).collect();
     assert_eq!(forms, ["bf16", "bf16", "f32", "f32", "bf16", "bf16"]);
     let mut recipe = Recipe {
@@ -401,14 +338,9 @@ fn scoped_rules_stay() {
     };
     recipe.settle();
     let l0 = recipe.pins.at("layer.0.attention");
-    assert_eq!(
-        l0.site_form(tessera_lower::Site::Norm).map(|f| f.name()),
-        Some("bf16")
-    );
-    let path = [
-        tessera_graph::PathSeg::Field("layer".into()),
-        tessera_graph::PathSeg::Field("norm".into()),
-    ];
+    let norm_site = l0.site_form(tessera_lower::Site::Norm).map(|f| f.name());
+    assert_eq!(norm_site, Some("bf16"));
+    let path = ["layer", "norm"].map(|f| tessera_graph::PathSeg::Field(f.into()));
     assert_eq!(l0.form(&path).name(), "f32");
     let pins = Pins::all(BF16_FORM);
     let tp = shard_mode(&g, &Parts::even(2), &pins.shares(&g), false)
@@ -439,10 +371,8 @@ fn scoped_rules_stay() {
         tessera_lower::explain(&g, 0, &[(Seqs, 4), (Rows, 64), (Context, 64)], &device).unwrap();
     assert!(!report.variants.is_empty());
     for v in &report.variants {
-        assert!(
-            v.ways.len() > 1 && v.ways.iter().any(|w| w.1 == v.chosen),
-            "{v:?}"
-        );
+        let chosen = v.ways.iter().any(|w| w.1 == v.chosen);
+        assert!(v.ways.len() > 1 && chosen, "{v:?}");
     }
 }
 
@@ -521,16 +451,7 @@ fn bf16_edges_stay() {
     r_mla.settle();
     r_qwen.settle();
 
-    let gpu = Platform {
-        backend: "cuda".into(),
-        name: "Test GPU".into(),
-        units: 128,
-        bandwidth: 1e12,
-        ..Platform::assumed(Limits::assumed())
-    };
-    let mut rocm = Platform::default();
-    (rocm.backend, rocm.arch, rocm.units) = ("rocm".into(), "gfx1151".into(), 40);
-    (rocm.limits.lanes, rocm.limits.group_bytes) = (32, 64 << 10);
+    let (gpu, rocm) = (cuda_gpu(), gfx1151());
     for (tag, p, g, recipe, rows, qkv) in [
         ("glm53 m=1", &gpu, &g_mla, &r_mla, 1u64, ""),
         ("glm53 m=64", &gpu, &g_mla, &r_mla, 64, ""),
@@ -539,9 +460,8 @@ fn bf16_edges_stay() {
         ("rocm m=1", &rocm, &g_qwen, &r_qwen, 1, "rocm_bf16_multi"),
         ("rocm m=8", &rocm, &g_qwen, &r_qwen, 8, "rocm_bf16_multi"),
     ] {
-        let dev = Device::stored(p.clone(), &Settings::default())
-            .unwrap()
-            .with(recipe);
+        let stored = Device::stored(p.clone(), &Settings::default()).unwrap();
+        let dev = stored.with(recipe);
         let plan = lower(g, 0, &[(Seqs, 1), (Rows, rows), (Context, 256)], &dev).unwrap();
         assert_eq!(count(&plan, "widen") + count(&plan, "narrow"), 0, "{tag}");
         if !qkv.is_empty() {
@@ -553,10 +473,8 @@ fn bf16_edges_stay() {
 #[test]
 fn sum_wire_aliases() {
     for name in ["f16", "fp16", "fp8", "f8"] {
-        assert!(
-            tessera_lower::Dtype::parse(&format!("@sum={name}")).is_ok(),
-            "{name}"
-        );
+        let parsed = tessera_lower::Dtype::parse(&format!("@sum={name}"));
+        assert!(parsed.is_ok(), "{name}");
     }
 }
 
@@ -605,14 +523,8 @@ fn mxfp8_edges_stay() {
 fn mla_int4_runs() {
     let mut cfg = mla::Config::glm53_small();
     cfg.stack = Stack::sized([256, 256, 2, 16, 32, 64], 2, 16);
-    (
-        cfg.q_latent,
-        cfg.latent,
-        cfg.nope,
-        cfg.rope,
-        cfg.dense_ffn,
-        cfg.dense_layers,
-    ) = (64, 512, 32, 64, 128, 2);
+    (cfg.q_latent, cfg.latent, cfg.nope) = (64, 512, 32);
+    (cfg.rope, cfg.dense_ffn, cfg.dense_layers) = (64, 128, 2);
     cfg.index = Some(mla::Index {
         heads: 4,
         dim: 128,
@@ -632,47 +544,26 @@ fn mla_int4_runs() {
         assert!(!plan.kept.is_empty() && plan.kept.iter().all(|(_, s)| s.form.name() == want));
         let mut bad = Config::qwen3_small();
         bad.stack.head_dim = bad_d;
-        assert!(
-            lower(
-                &stepper::<Norm, Swiglu>(&bad),
-                0,
-                &sizes,
-                &Device::default().pinned(p)
-            )
-            .is_err()
-        );
+        let bad_g = stepper::<Norm, Swiglu>(&bad);
+        assert!(lower(&bad_g, 0, &sizes, &Device::default().pinned(p)).is_err());
     }
 
     // CUDA GB10 lowers INT4 MLA and keeps indexers FP8.
     let mut sm121 = sm121_plat();
     let row = sm121.row.as_mut().unwrap();
     (row.fp16_tile, row.bf16_tile) = (Some([16, 8, 16]), Some([16, 8, 16]));
-    let cuda_dev = Device::stored(sm121, &Settings::default())
-        .unwrap()
-        .pinned(pins.clone());
-    let cuda_plan = lower(&g, 0, &sizes, &cuda_dev).unwrap();
-    let kv_kept: Vec<_> = cuda_plan
-        .kept
-        .iter()
-        .filter(|(_, s)| s.form.name() == "int4")
-        .collect();
-    assert_eq!(kv_kept.len(), 2);
-    assert_eq!(
+    let stored = Device::stored(sm121, &Settings::default()).unwrap();
+    let cuda_plan = lower(&g, 0, &sizes, &stored.pinned(pins.clone())).unwrap();
+    let kept = |form: &'static str| {
         cuda_plan
             .kept
             .iter()
-            .filter(|(_, s)| s.form.name() == "fp8")
-            .count(),
-        2
-    );
-    assert!(kv_kept.iter().all(|(_, s)| s.bytes() == 2 * 16 * 416));
-    assert_eq!(
-        (
-            count(&cuda_plan, "mla_kv_scatter"),
-            count(&cuda_plan, "fast_mla_attend")
-        ),
-        (2, 2)
-    );
+            .filter(move |(_, s)| s.form.name() == form)
+    };
+    assert_eq!((kept("int4").count(), kept("fp8").count()), (2, 2));
+    assert!(kept("int4").all(|(_, s)| s.bytes() == 2 * 16 * 416));
+    assert_eq!(count(&cuda_plan, "mla_kv_scatter"), 2);
+    assert_eq!(count(&cuda_plan, "fast_mla_attend"), 2);
     let mla_entries: Vec<_> = cuda_plan
         .steps
         .iter()
@@ -682,28 +573,18 @@ fn mla_int4_runs() {
             _ => "",
         })
         .collect();
-    assert_eq!(
-        mla_entries,
-        ["tessera_mla_attend_512_int4", "tessera_mla_attend_512_int4"]
-    );
+    assert_eq!(mla_entries, ["tessera_mla_attend_512_int4"; 2]);
 
     // Run on CPU (32 and 64 lanes) and Metal.
     let w = weights(&g, &mut Noise(19));
     let launches = [vec![(0, 1, 0), (1, 2, 0)], vec![(0, 3, 1), (1, 4, 1)]];
     let mut cpu_logits: Vec<Vec<f32>> = Vec::new();
-    let wide = Settings {
-        host_lanes: 64,
-        ..host()
-    };
+    let mut wide = host();
+    wide.host_lanes = 64;
     for settings in runs().into_iter().chain([wide]) {
         let mut store = Store::default();
-        let plan = lower(
-            &g,
-            0,
-            &sizes,
-            &Device::guess(&settings).pinned(pins.clone()),
-        )
-        .unwrap();
+        let dev = Device::guess(&settings).pinned(pins.clone());
+        let plan = lower(&g, 0, &sizes, &dev).unwrap();
         assert_eq!(count(&plan, "mla_kv_scatter"), 2);
         if let Some(b) = settings.gpu() {
             let mla = match b {
@@ -732,11 +613,8 @@ fn mla_int4_runs() {
             } else if let Some(ref_l) = cpu_logits.get(si) {
                 let peak = ref_l.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
                 let gpu_diff = tessera_testkit::max_abs_diff(g_l, ref_l);
-                assert!(
-                    gpu_diff / peak.max(1.0) < 0.05,
-                    "{} step {si}",
-                    runner.device()
-                );
+                let name = runner.device();
+                assert!(gpu_diff / peak.max(1.0) < 0.05, "{name} step {si}");
             }
         }
     }
@@ -797,9 +675,6 @@ fn qwen4_route_gemv() {
     let mut c = qwen4_exp::Config::qwen4_35b_a3b(1, 2048);
     (c.stack.layers, c.layers) = (2, c.layers[..2].to_vec());
     let g = qwen4_exp::stepper::<RotatedMoe>(&c);
-    let mut plat = Platform::default();
-    (plat.backend, plat.arch, plat.units) = ("rocm".into(), "gfx1151".into(), 40);
-    (plat.limits.lanes, plat.limits.group_bytes) = (32, 64 << 10);
     let (tf, f32f) = (named("trellis_k4_pmcgx").unwrap(), named("f32").unwrap());
     let mut pins = Pins::all(BF16_FORM);
     for k in ["*.moe.gate", "*.moe.up", "*.moe.down"] {
@@ -808,7 +683,9 @@ fn qwen4_route_gemv() {
     for k in ["*_su", "*_sv", "*signs*"] {
         pins = pins.pin(k, f32f);
     }
-    let dev = Device::guess(&Settings::default()).on(plat).pinned(pins);
+    let dev = Device::guess(&Settings::default())
+        .on(gfx1151())
+        .pinned(pins);
     let p = lower(&g, 0, &[(Seqs, 1), (Rows, 1), (Context, 2048)], &dev).unwrap();
     let n = |k| count(&p, k);
     assert_eq!(
@@ -830,13 +707,12 @@ fn nemotron_rocm_conv_norm() {
     let mut c = nemotron_h::Config::nemotron3_5_transcribe(4, 256);
     (c.stack.layers, c.blocks) = (1, vec![nemotron_h::BlockKind::Mamba]);
     let g = nemotron_h::stepper(&c);
-    let mut plat = Platform::default();
-    (plat.backend, plat.arch, plat.units) = ("rocm".into(), "gfx1151".into(), 40);
-    (plat.limits.lanes, plat.limits.group_bytes) = (32, 64 << 10);
-    let dev = Device::guess(&Settings::default()).on(plat).pinned(Pins {
-        weights: BF16_FORM,
-        ..Pins::default()
-    });
+    let dev = Device::guess(&Settings::default())
+        .on(gfx1151())
+        .pinned(Pins {
+            weights: BF16_FORM,
+            ..Pins::default()
+        });
     for rows in [1u64, 4] {
         let p = lower(&g, 0, &[(Seqs, 4), (Rows, rows), (Context, 256)], &dev).unwrap();
         assert_eq!(count(&p, "conv_silu_tri_rocm_bf16"), 1, "rows={rows}");

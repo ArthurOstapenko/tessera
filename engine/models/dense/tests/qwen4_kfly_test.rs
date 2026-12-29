@@ -36,6 +36,16 @@ fn qwen4_kfly_cfg(with_kfly: bool, next_mix: bool) -> Config {
     c
 }
 
+/// An untied drafter target.
+fn target(vocab: u64, hidden: u64, layers: u64) -> TargetSpec {
+    TargetSpec {
+        vocab,
+        hidden,
+        layers,
+        tied: false,
+    }
+}
+
 fn walsh_matrix(n: usize) -> Vec<f32> {
     let s = (n as f64).sqrt().recip();
     (0..n * n)
@@ -73,39 +83,16 @@ fn check_meld_parity(next_mix: bool, seed: u64) {
         .collect();
     let (n_exp, hid) = (cfg_p.experts as usize, cfg_p.stack.hidden as usize);
     let n_taps = if next_mix { 2 } else { 1 };
-    let head_s: Vec<f32> = (0..hid)
-        .map(|i| if i.is_multiple_of(3) { -1.0 } else { 1.0 })
-        .collect();
+    // -1 at each multiple of `n`, else 1.
+    let sign = |at: usize, n: usize| if at.is_multiple_of(n) { -1.0f32 } else { 1.0 };
+    let head_s: Vec<f32> = (0..hid).map(|i| sign(i, 3)).collect();
     let h128 = walsh_matrix(128);
     let taps_w: Vec<_> = (0..n_taps)
         .map(|salt| {
-            let in_s: Vec<f32> = (0..hid)
-                .map(|i| {
-                    if (i + salt).is_multiple_of(5) {
-                        -1.0
-                    } else {
-                        1.0
-                    }
-                })
-                .collect();
-            let sw: Vec<f32> = (0..n_exp)
-                .map(|e| {
-                    if (e + salt).is_multiple_of(2) {
-                        0.0
-                    } else {
-                        1.0
-                    }
-                })
-                .collect();
+            let in_s: Vec<f32> = (0..hid).map(|i| sign(i + salt, 5)).collect();
+            let sw: Vec<f32> = (0..n_exp).map(|e| ((e + salt) % 2) as f32).collect();
             let sg: Vec<f32> = (0..n_exp)
-                .flat_map(|e| {
-                    let b = if (e + salt).is_multiple_of(2) {
-                        1.0f32
-                    } else {
-                        -1.0f32
-                    };
-                    (0..hid).map(move |d| if (d + salt).is_multiple_of(7) { -b } else { b })
-                })
+                .flat_map(|e| (0..hid).map(move |d| -sign(e + salt, 2) * sign(d + salt, 7)))
                 .collect();
             (in_s, sw, sg)
         })
@@ -194,20 +181,11 @@ fn qwen4_kfly_cuda_fusion() {
     let cnt =
         |p: &tessera_lower::Plan, n: &str| p.steps.iter().filter(|s| s.kernel.name() == n).count();
     for (next_mix, want_melds) in [(false, 1), (true, 2)] {
-        let p_s = lower(
-            &stepper::<Moe>(&qwen4_kfly_cfg(false, next_mix)),
-            0,
-            &sizes,
-            &dev,
-        )
-        .unwrap();
-        let p_m = lower(
-            &stepper::<Moe>(&qwen4_kfly_cfg(true, next_mix)),
-            0,
-            &sizes,
-            &dev,
-        )
-        .unwrap();
+        let plan = |kfly| {
+            let g = stepper::<Moe>(&qwen4_kfly_cfg(kfly, next_mix));
+            lower(&g, 0, &sizes, &dev).unwrap()
+        };
+        let (p_s, p_m) = (plan(false), plan(true));
         assert_eq!(cnt(&p_m, "cuda_moe_route"), cnt(&p_s, "cuda_moe_route"));
         assert_eq!(cnt(&p_m, "cuda_kfly_meld"), want_melds);
         assert_eq!(cnt(&p_m, "cuda_topk_small"), cnt(&p_s, "cuda_topk_small"));
@@ -216,35 +194,22 @@ fn qwen4_kfly_cuda_fusion() {
 
 #[test]
 fn dflash_kfly_adapter() {
-    let spec = TargetSpec {
-        vocab: 64,
-        hidden: 128,
-        layers: 4,
-        tied: false,
-    };
+    let spec = target(64, 128, 4);
     for norm_up in [false, true] {
         let mut c = dflash::Config::toy(&spec, 4, 0, 1, 16);
         c.kfly_tap_ffn = Some(128);
         c.kfly_ad_norm_up = norm_up;
         let g = dflash::stepper::<Norm>(&c);
         verify(&g).expect("dflash kfly_tap_adapter verify");
-        assert!(
-            g.weights
-                .iter()
-                .any(|w| PathSeg::dotted(&w.path) == "kfly_ad.tap.0.gate")
-        );
+        let gate = |w: &tessera_graph::Weight| PathSeg::dotted(&w.path) == "kfly_ad.tap.0.gate";
+        assert!(g.weights.iter().any(gate));
     }
 }
 
 #[test]
 fn dflash_bridge_int4_head() {
     let int4 = named("int4_g32").unwrap();
-    let spec = TargetSpec {
-        vocab: 248_320,
-        hidden: 2048,
-        layers: 4,
-        tied: false,
-    };
+    let spec = target(248_320, 2048, 4);
     let pins = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM)
@@ -264,30 +229,14 @@ fn dflash_bridge_int4_head() {
                     eps: 1e-6,
                 });
                 let g = dflash::stepper::<Norm>(&c);
-                let plan = lower(
-                    &g,
-                    0,
-                    &[
-                        (tessera_graph::DimName::Picks, 1),
-                        (Rows, block),
-                        (Seqs, 1),
-                        (Context, 64),
-                    ],
-                    &dev,
-                )
-                .unwrap();
-                assert!(
-                    plan.steps
-                        .iter()
-                        .any(|s| s.kernel.name() == "cuda_dflash_gather_dot"),
-                    "{arch} B={block} K={top_k}: missing fused cuda_dflash_gather_dot"
-                );
-                assert!(
-                    plan.steps
-                        .iter()
-                        .all(|s| !s.kernel.name().contains("gather_x4_int4_g32")),
-                    "{arch} B={block} K={top_k}: unexpected int4_g32 gather fallback"
-                );
+                let sizes = [(Picks, 1), (Rows, block), (Seqs, 1), (Context, 64)];
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                let tag = format!("{arch} B={block} K={top_k}");
+                let fused = names.contains(&"cuda_dflash_gather_dot");
+                assert!(fused, "{tag}: missing fused cuda_dflash_gather_dot");
+                let fallback = names.iter().any(|n| n.contains("gather_x4_int4_g32"));
+                assert!(!fallback, "{tag}: unexpected int4_g32 gather fallback");
             }
         }
     }
@@ -395,13 +344,7 @@ fn dflash_bridge_int4_head() {
 /// Rotated causal bridge drafter fuses on CUDA and Metal.
 #[test]
 fn dflash_bridge_fusion_drop() {
-    let spec = TargetSpec {
-        vocab: 256,
-        hidden: 256,
-        layers: 6,
-        tied: false,
-    };
-    let mut cfg = dflash::Config::toy(&spec, 8, 0, 1, 32);
+    let mut cfg = dflash::Config::toy(&target(256, 256, 6), 8, 0, 1, 32);
     cfg.stack = Stack::sized([256, 256, 4, 2, 64, 256], 1, 32);
     (cfg.stack.layers, cfg.causal) = (2, true);
     cfg.conv = Some(dflash::ConvConfig {
@@ -421,80 +364,52 @@ fn dflash_bridge_fusion_drop() {
         .outputs(BF16_FORM)
         .pin("head", i4);
     let feeds = [(Picks, 1), (Rows, 8), (Seqs, 1), (Context, 16)];
-    let cdev = Device::default()
-        .on(Platform::preset("cuda", "sm_120").unwrap())
-        .pinned(pins.clone())
-        .with_compute(Compute::Bf16);
     assert!(tessera_lower::module::faults().is_empty() && tessera_lower::knob_faults().is_empty());
-    let cf = lower(&g, 0, &feeds, &cdev).unwrap();
-    let c_off = tessera_cuda_dflash::ENTRIES
-        .iter()
-        .fold(cdev, |d, &e| d.without(e));
-    let cu = lower(&g, 0, &feeds, &c_off).unwrap();
-    let c_need = tessera_cuda_dflash::ENTRIES
-        .iter()
-        .copied()
-        .filter(|&e| e != "cuda_dflash_dot");
-    assert!(
-        c_need
-            .clone()
-            .all(|e| cf.steps.iter().any(|s| s.kernel.name() == e)),
-        "missing CUDA bridge kernel in rotated drafter: {:?}",
-        c_need
-            .filter(|&e| !cf.steps.iter().any(|s| s.kernel.name() == e))
-            .collect::<Vec<_>>()
-    );
-    assert!(cf.steps.len() + 20 < cu.steps.len());
-    let mdev = Device::default()
-        .on(Platform::preset("metal", "applegpu_g15s").unwrap())
-        .pinned(pins)
-        .with_compute(Compute::Bf16);
-    let mf = lower(&g, 0, &feeds, &mdev).unwrap();
-    let m_off = tessera_metal_kernels::BRIDGE_ENTRIES
-        .iter()
-        .fold(mdev, |d, &e| d.without(e));
-    let mu = lower(&g, 0, &feeds, &m_off).unwrap();
-    let m_need = tessera_metal_kernels::BRIDGE_ENTRIES
-        .iter()
-        .copied()
-        .filter(|&e| e != "mdb_dot");
-    assert!(
-        m_need
-            .clone()
-            .all(|e| mf.steps.iter().any(|s| s.kernel.name() == e)),
-        "missing Metal bridge kernel in rotated drafter: {:?}",
-        m_need
-            .filter(|&e| !mf.steps.iter().any(|s| s.kernel.name() == e))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        mf.steps
-            .iter()
-            .all(|s| s.kernel.name() != "gather_int4_g32")
-    );
-    assert!(mf.steps.len() + 20 < mu.steps.len());
+    let on = |backend: &str, arch: &str, pins: &Pins| {
+        let platform = Platform::preset(backend, arch).unwrap();
+        let dev = Device::default().on(platform).pinned(pins.clone());
+        dev.with_compute(Compute::Bf16)
+    };
     // Default f32 activations with bf16 codebook still fuse gathers.
     let f32_acts = Pins::all(BF16_FORM).default_native().pin("head", i4);
-    for (dev, want) in [
+    let cuda = &tessera_cuda_dflash::ENTRIES[..];
+    let metal = &tessera_metal_kernels::BRIDGE_ENTRIES[..];
+    for (backend, arch, entries, skip, gathers) in [
         (
-            Device::default()
-                .on(Platform::preset("cuda", "sm_120").unwrap())
-                .pinned(f32_acts.clone())
-                .with_compute(Compute::Bf16),
+            "cuda",
+            "sm_120",
+            cuda,
+            "cuda_dflash_dot",
             ["cuda_dflash_codes", "cuda_dflash_gather_pred"],
         ),
         (
-            Device::default()
-                .on(Platform::preset("metal", "applegpu_g15s").unwrap())
-                .pinned(f32_acts)
-                .with_compute(Compute::Bf16),
+            "metal",
+            "applegpu_g15s",
+            metal,
+            "mdb_dot",
             ["mdb_codes", "mdb_gpred"],
         ),
     ] {
-        let plan = lower(&g, 0, &feeds, &dev).unwrap();
-        for name in want {
+        let dev = on(backend, arch, &pins);
+        let fused = lower(&g, 0, &feeds, &dev).unwrap();
+        let off = entries.iter().fold(dev, |d, &e| d.without(e));
+        let bare = lower(&g, 0, &feeds, &off).unwrap();
+        let names: Vec<_> = fused.steps.iter().map(|s| s.kernel.name()).collect();
+        let missing = entries
+            .iter()
+            .filter(|&&e| e != skip && !names.contains(&e));
+        let missing: Vec<_> = missing.collect();
+        assert!(
+            missing.is_empty(),
+            "{backend} rotated drafter lacks {missing:?}"
+        );
+        assert!(backend == "cuda" || !names.contains(&"gather_int4_g32"));
+        assert!(fused.steps.len() + 20 < bare.steps.len());
+        let plan = lower(&g, 0, &feeds, &on(backend, arch, &f32_acts)).unwrap();
+        for name in gathers {
+            let found = plan.steps.iter().any(|s| s.kernel.name() == name);
             assert!(
-                plan.steps.iter().any(|s| s.kernel.name() == name),
+                found,
                 "missing {name} with bf16 codebook and f32 activations"
             );
         }

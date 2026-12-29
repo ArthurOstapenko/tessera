@@ -87,41 +87,20 @@ fn code_predictor_steps() {
 #[test]
 fn config_reads_json() {
     let raw = serde_json::json!({
-        "im_start_token_id": 151644,
-        "im_end_token_id": 151645,
-        "assistant_token_id": 77091,
-        "tts_bos_token_id": 151672,
-        "tts_eos_token_id": 151673,
-        "tts_pad_token_id": 151671,
+        "im_start_token_id": 151644, "im_end_token_id": 151645, "assistant_token_id": 77091,
+        "tts_bos_token_id": 151672, "tts_eos_token_id": 151673, "tts_pad_token_id": 151671,
         "speaker_encoder_config": { "enc_dim": 2048, "sample_rate": 24000 },
         "talker_config": {
-            "hidden_act": "silu",
-            "attention_bias": false,
-            "vocab_size": 3072,
-            "hidden_size": 2048,
-            "num_hidden_layers": 28,
-            "num_attention_heads": 16,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "intermediate_size": 6144,
-            "rms_norm_eps": 1e-6,
-            "rope_theta": 1000000.0,
-            "num_code_groups": 16,
-            "text_vocab_size": 151936,
-            "text_hidden_size": 2048,
+            "hidden_act": "silu", "attention_bias": false, "vocab_size": 3072,
+            "hidden_size": 2048, "num_hidden_layers": 28, "num_attention_heads": 16,
+            "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 6144,
+            "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "num_code_groups": 16,
+            "text_vocab_size": 151936, "text_hidden_size": 2048,
             "code_predictor_config": {
-                "hidden_act": "silu",
-                "attention_bias": false,
-                "vocab_size": 2048,
-                "hidden_size": 1024,
-                "num_hidden_layers": 5,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "intermediate_size": 3072,
-                "rms_norm_eps": 1e-6,
-                "rope_theta": 1000000.0,
-                "num_code_groups": 16
+                "hidden_act": "silu", "attention_bias": false, "vocab_size": 2048,
+                "hidden_size": 1024, "num_hidden_layers": 5, "num_attention_heads": 16,
+                "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 3072,
+                "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "num_code_groups": 16
             }
         }
     })

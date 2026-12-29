@@ -75,15 +75,7 @@ fn qwen38_tp2_shard_clean() {
             ..base.linear
         },
         layers: base.layers[..48].to_vec(),
-        ple: Some(Ple {
-            layers: vec![1],
-            dim: 256,
-            window: 4,
-            dilation: 3,
-            heads: 16,
-            ngram_vocab_size_base: 20_000_000,
-            seed: 1234,
-        }),
+        ple: qwen4_exp::Config::tiny().ple.map(|p| Ple { dim: 256, ..p }),
         eos_token: 151_645,
         ..base
     };
@@ -124,12 +116,7 @@ fn qwen4_35b_shard() {
                     Placement::Replicated
                 );
             }
-            assert!(
-                sh.graph
-                    .weights
-                    .iter()
-                    .any(|w| PathSeg::dotted(&w.path) == "layers.1.ple.key_proj")
-            );
+            place(&sh.graph, "layers.1.ple.key_proj");
         }
     }
     // Four ranks leave 10 full-attention blocks whole.
@@ -139,30 +126,17 @@ fn qwen4_35b_shard() {
         outer: Outer::Split,
         groups: 0,
     };
-    for (kind, g, ep4_split, grid_split) in [
-        ("plain", &plain, 623usize, 623usize),
-        ("rot", &rot, 863, 863),
-    ] {
+    for (kind, g, split4) in [("plain", &plain, 623usize), ("rot", &rot, 863)] {
         let ep = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep).unwrap();
-        assert_eq!(
-            (ep.whole.len(), splits(&ep.graph)),
-            (20, ep4_split),
-            "{kind}/ep4"
-        );
-        assert_eq!(place(&ep.graph, "layers.0.moe.gate"), Placement::split(0));
+        assert_eq!((ep.whole.len(), splits(&ep.graph)), (20, split4), "{kind}");
+        assert_eq!(place(&ep.graph, "layers.0.moe.gate"), p0);
         let grid = shard_mode(g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Grid(2)).unwrap();
-        assert_eq!(
-            (grid.whole.len(), splits(&grid.graph)),
-            (20, grid_split),
-            "{kind}/grid4"
-        );
+        let split = (grid.whole.len(), splits(&grid.graph));
+        assert_eq!(split, (20, split4), "{kind}/grid4");
         assert_eq!(place(&grid.graph, "layers.0.moe.gate"), grid_p(1));
         assert_eq!(place(&grid.graph, "layers.0.moe.down"), grid_p(2));
         if kind == "rot" {
-            assert_eq!(
-                place(&ep.graph, "layers.0.moe.gate_su"),
-                Placement::split(0)
-            );
+            assert_eq!(place(&ep.graph, "layers.0.moe.gate_su"), p0);
             assert_eq!(place(&grid.graph, "layers.0.moe.gate_sv"), grid_p(1));
         }
     }
@@ -172,16 +146,9 @@ fn qwen4_35b_shard() {
 fn qwen4_35b_parity() {
     let mut cfg = qwen4_exp::Config::moe_tiny();
     cfg.stack.ffn = 512;
-    cfg.ple = Some(Ple {
-        layers: vec![1],
-        dim: 32,
-        window: 4,
-        dilation: 3,
-        heads: 16,
-        ngram_vocab_size_base: 10_000_000,
-        seed: 1234,
-    });
-    cfg.eos_token = 15;
+    let mut ple = qwen4_exp::Config::tiny().ple.unwrap();
+    (ple.dim, ple.ngram_vocab_size_base) = (32, 10_000_000);
+    (cfg.eos_token, cfg.ple) = (15, Some(ple));
     let g = qwen4_exp::program::<Moe>(&cfg);
     let mut noise = Noise(4035);
     let w = weights(&g, &mut noise);
@@ -211,7 +178,7 @@ fn qwen4_35b_parity() {
 
 #[test]
 fn dflash_rotated_tp2_clean() {
-    let target = target_spec(248_320, 2560, 48, false);
+    let target = target_spec(248_320, 2560, 48);
     let mut cfg = dflash::Config::toy(&target, 16, 0, 1, 2048);
     cfg.stack = Stack::sized([248_320, 2560, 5, 16, 128, 512], 1, 2048);
     cfg.kv_heads = 2;
@@ -316,7 +283,7 @@ fn bf16_store_forms() {
     };
 
     // TP=2 shard_topk_from at Qwen 3.8 vocab size.
-    let target = target_spec(248_320, 64, 4, false);
+    let target = target_spec(248_320, 64, 4);
     let mut cfg = dflash::Config::toy(&target, 4, 0, 1, 32);
     cfg.target_layers = vec![1, 2];
     let parts = Parts::even(2);
@@ -336,7 +303,7 @@ fn bf16_store_forms() {
     }
 
     // TP=1 MarkovWeights::walk lowering and execution > 256.
-    let mk_g = dflash::stepper::<Norm>(&dspark_cfg(&target_spec(1024, 16, 2, false)));
+    let mk_g = dflash::stepper::<Norm>(&dspark_cfg(&target_spec(1024, 16, 2)));
     let mk_dims = [
         (Seqs, 1),
         (Rows, 2),
@@ -462,13 +429,20 @@ fn bf16_store_roundtrip() {
     }
 }
 
-fn target_spec(vocab: u64, hidden: u64, layers: u64, tied: bool) -> dflash::TargetSpec {
+fn target_spec(vocab: u64, hidden: u64, layers: u64) -> dflash::TargetSpec {
     dflash::TargetSpec {
         vocab,
         hidden,
         layers,
-        tied,
+        tied: false,
     }
+}
+
+/// Eight heads of width 4 over four KV heads.
+fn ragged(mut cfg: dflash::Config) -> dflash::Config {
+    (cfg.stack.heads, cfg.kv_heads) = (8, 4);
+    (cfg.stack.head_dim, cfg.stack.ffn) = (4, 64);
+    cfg
 }
 
 /// One-slot toy DFlash drafter configs, one per variant.
@@ -596,7 +570,7 @@ fn assert_close(got: &Tensor, want: &Tensor, tol: f32) {
 
 /// A rotated DFlash2 drafter config with 128-wide heads.
 fn rotated_cfg() -> dflash::Config {
-    let mut rot_cfg = dflash2_cfg(&target_spec(32, 256, 2, false));
+    let mut rot_cfg = dflash2_cfg(&target_spec(32, 256, 2));
     rot_cfg.stack.head_dim = 128;
     rot_cfg.stack.ffn = 256;
     rot_cfg.conv = Some(dflash::ConvConfig {
@@ -623,17 +597,21 @@ fn toy_feeds(g: &Graph, tap_w: usize) -> Vec<Tensor> {
     ]
 }
 
-fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
-    let parts = Parts::even(2);
-    let sharded = dflash_shard::shard(g, &parts, &|_, _, _, _| true)
+/// The TP=2 shard of `g`, checked for head parity.
+fn parity_shard(g: &Graph, seed: u64) -> Graph {
+    let sharded = dflash_shard::shard(g, &Parts::even(2), &|_, _, _, _| true)
         .unwrap()
         .graph
         .wired(DType::F32);
-    let (vocab, tap_w) = (dim_max(g, Vocab), dim_max(g, Embedding));
     let w = weights(g, &mut Noise(seed));
-    let feeds = toy_feeds(g, tap_w);
+    let feeds = toy_feeds(g, dim_max(g, Embedding));
     let (want, got) = check_sharded_head(g, &sharded, &w, &feeds);
     assert_close(&got[1], &want[1], 1e-3);
+    sharded
+}
+
+fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
+    let (parts, vocab, sharded) = (Parts::even(2), dim_max(g, Vocab), parity_shard(g, seed));
     let wants = match selector {
         true => Wants::roles(&sharded, 0, &[Role::Candidates, Role::Taps]),
         false => Wants::role(&sharded, 0, Role::Tokens),
@@ -656,12 +634,7 @@ fn dflash_tp2_parity() {
     let mut t_cfg = decoder::Config::toy(1, 24);
     t_cfg.tied = false;
     t_cfg.stack.taps = vec![1, 2];
-    let spec = target_spec(
-        t_cfg.stack.vocab,
-        t_cfg.stack.hidden,
-        t_cfg.stack.layers,
-        false,
-    );
+    let spec = target_spec(t_cfg.stack.vocab, t_cfg.stack.hidden, t_cfg.stack.layers);
 
     let d1_g = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 1, 24));
     verify_local_topk(&d1_g, 67, 1, false);
@@ -670,23 +643,10 @@ fn dflash_tp2_parity() {
     verify_local_topk(&d2_g, 71, 4, true);
 
     let d4_g = dflash::stepper::<Norm>(&dspark_cfg(&spec));
-    let parts = Parts::even(2);
-    let d4_sharded = dflash_shard::shard(&d4_g, &parts, &|_, _, _, _| true)
-        .unwrap()
-        .graph
-        .wired(DType::F32);
-    let d4_vocab = dim_max(&d4_g, Vocab);
-    let d4_tap_w = dim_max(&d4_g, Embedding);
-    let d4_w = weights(&d4_g, &mut Noise(79));
-    let d4_feeds = toy_feeds(&d4_g, d4_tap_w);
-    let (d4_want, d4_got) = check_sharded_head(&d4_g, &d4_sharded, &d4_w, &d4_feeds);
-    assert_close(&d4_got[1], &d4_want[1], 1e-3);
-    let d4_gathers = plan_gathers(
-        &d4_sharded,
-        &parts,
-        4,
-        Wants::roles(&d4_sharded, 0, &[Role::Tokens, Role::Taps]),
-    );
+    let (parts, d4_vocab) = (Parts::even(2), dim_max(&d4_g, Vocab));
+    let d4_sharded = parity_shard(&d4_g, 79);
+    let d4_wants = Wants::roles(&d4_sharded, 0, &[Role::Tokens, Role::Taps]);
+    let d4_gathers = plan_gathers(&d4_sharded, &parts, 4, d4_wants);
     assert_eq!(
         d4_gathers.iter().filter(|&&n| n == 4).count(),
         4,
@@ -697,12 +657,8 @@ fn dflash_tp2_parity() {
             && d4_gathers.iter().filter(|&&n| n == d4_vocab).count() <= 1,
         "full logits gather remained: {d4_gathers:?}"
     );
-    let d4_logits_gathers = plan_gathers(
-        &d4_sharded,
-        &parts,
-        4,
-        Wants::role(&d4_sharded, 0, Role::Logits),
-    );
+    let d4_logits = Wants::role(&d4_sharded, 0, Role::Logits);
+    let d4_logits_gathers = plan_gathers(&d4_sharded, &parts, 4, d4_logits);
     assert!(
         d4_logits_gathers.iter().filter(|&&n| n == d4_vocab).count() >= 4,
         "missing logits gathers: {d4_logits_gathers:?}"
@@ -717,20 +673,11 @@ fn dflash_tp2_parity() {
         let sharded = dflash_shard::shard(&rot_g, &Parts::even(2), &|_, _, _, _| true)
             .unwrap()
             .graph;
-        for name in [
-            "fc.w",
-            "fc.svh",
-            "layers.0.o.w",
-            "layers.0.o.suh",
-            "layers.0.mlp.down.w",
-            "layers.0.mlp.down.suh",
-            "head",
-        ] {
-            assert_ne!(
-                place(&sharded, name),
-                Placement::Replicated,
-                "{name} (causal={causal})"
-            );
+        let split = "fc.w fc.svh layers.0.o.w layers.0.o.suh layers.0.mlp.down.w \
+                     layers.0.mlp.down.suh head";
+        for name in split.split_whitespace() {
+            let at = place(&sharded, name);
+            assert_ne!(at, Placement::Replicated, "{name} (causal={causal})");
         }
         if !causal {
             verify_local_topk(&rot_g, 79, 4, true);
@@ -759,27 +706,14 @@ fn rotated_hadamard_guard() {
     .unwrap()
     .graph
     .wired(DType::F32);
-    for name in [
-        "fc.w",
-        "fc.svh",
-        "layers.0.o.w",
-        "layers.0.o.suh",
-        "layers.0.mlp.gate.w",
-        "layers.0.mlp.gate.svh",
-        "layers.0.mlp.up.w",
-        "layers.0.mlp.up.svh",
-        "layers.0.mlp.down.w",
-        "layers.0.mlp.down.suh",
-    ] {
-        assert_eq!(
-            place(&sharded, name),
-            Placement::Replicated,
-            "{name} cut Hadamard block"
-        );
+    let whole = "fc.w fc.svh layers.0.o.w layers.0.o.suh layers.0.mlp.gate.w layers.0.mlp.gate.svh \
+                 layers.0.mlp.up.w layers.0.mlp.up.svh layers.0.mlp.down.w layers.0.mlp.down.suh";
+    for name in whole.split_whitespace() {
+        let at = place(&sharded, name);
+        assert_eq!(at, Placement::Replicated, "{name} cut Hadamard block");
     }
-    let tap_w = dim_max(&rot_g, Embedding);
     let w = weights(&rot_g, &mut Noise(83));
-    let feeds = toy_feeds(&rot_g, tap_w);
+    let feeds = toy_feeds(&rot_g, dim_max(&rot_g, Embedding));
     let want = run(&rot_g, &w, 0, &feeds).unwrap();
     let got = run_ranks(&sharded, &w, 0, &feeds, 4).unwrap();
     assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
@@ -788,55 +722,31 @@ fn rotated_hadamard_guard() {
 
 #[test]
 fn dflash_tp3_ragged() {
-    let spec = target_spec(64, 32, 2, false);
-    for mut cfg in [dflash2_cfg(&spec), kfly_cfg(&spec)] {
-        cfg.stack.heads = 8;
-        cfg.kv_heads = 4;
-        cfg.stack.head_dim = 4;
-        cfg.stack.ffn = 64;
-        let g = dflash::stepper::<Norm>(&cfg);
+    let spec = target_spec(64, 32, 2);
+    for cfg in [dflash2_cfg(&spec), kfly_cfg(&spec)] {
+        let g = dflash::stepper::<Norm>(&ragged(cfg));
         let sh = dflash_shard::shard(&g, &Parts::even(3), &|_, _, _, _| true).unwrap();
         assert!(sh.whole.is_empty(), "{:?}", sh.whole);
         let sharded = sh.graph.wired(DType::F32);
-        let tap_w = dim_max(&g, Embedding);
         let w = weights(&g, &mut Noise(91));
-        let feeds = toy_feeds(&g, tap_w);
+        let feeds = toy_feeds(&g, dim_max(&g, Embedding));
         let want = run(&g, &w, 0, &feeds).unwrap();
         let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
         assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
-        for (a, b) in got[1]
-            .floats()
-            .unwrap()
-            .iter()
-            .zip(want[1].floats().unwrap())
-        {
-            assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
-        }
+        assert!(max_abs_diff(got[1].floats().unwrap(), want[1].floats().unwrap()) < 1e-4);
     }
 }
 
 #[test]
 fn kfly_bridge_weights_replicated() {
-    let spec = target_spec(64, 32, 2, false);
-    let mut cfg = kfly_cfg(&spec);
-    cfg.stack.heads = 8;
-    cfg.kv_heads = 4;
-    cfg.stack.head_dim = 4;
-    cfg.stack.ffn = 64;
-    let g = dflash::stepper::<Norm>(&cfg);
+    let g = dflash::stepper::<Norm>(&ragged(kfly_cfg(&target_spec(64, 32, 2))));
     let sh = dflash_shard::shard(&g, &Parts::even(2), &|_, _, _, _| true).unwrap();
     // 2*(o + down) + refine head-dot = 5 AllReduces.
     assert_clean_shard(&sh, 5, "kfly_tp2_bridge_replicated");
-    for name in [
-        "bridge.gate",
-        "bridge.gate_bias",
-        "bridge.pred_gate",
-        "bridge.prev",
-        "layers.0.bridge_write",
-        "layers.1.bridge_write",
-    ] {
-        let at = place(&sh.graph, name);
-        assert_eq!(at, Placement::Replicated, "{name}");
+    let whole = "bridge.gate bridge.gate_bias bridge.pred_gate bridge.prev layers.0.bridge_write \
+                 layers.1.bridge_write";
+    for name in whole.split_whitespace() {
+        assert_eq!(place(&sh.graph, name), Placement::Replicated, "{name}");
     }
     let sharded = sh.graph.wired(DType::F32);
     let feeds = toy_feeds(&g, dim_max(&g, Embedding));
@@ -875,12 +785,8 @@ fn verify_local_argmax(g: &Graph, seed: u64, moe_tp: bool) {
             assert_eq!(gathers, expect, "rows={rows}");
             assert!(!gathers.contains(&(rows as usize * vocab)), "rows={rows}");
         }
-        let logits_gathers = plan_gathers(
-            &sharded,
-            &parts,
-            rows,
-            Wants::role(&sharded, 0, Role::Logits),
-        );
+        let logits = Wants::role(&sharded, 0, Role::Logits);
+        let logits_gathers = plan_gathers(&sharded, &parts, rows, logits);
         assert!(logits_gathers.contains(&(rows as usize * vocab)));
     }
 }

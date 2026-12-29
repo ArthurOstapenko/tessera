@@ -124,14 +124,11 @@ fn host_embed_matches_device() {
     let mut host_store = Store::default();
     for range in [0..2, 2..5, 5..6] {
         let n = range.len();
-        let slice_ids: Vec<u32> = ids
-            .chunks(6)
-            .flat_map(|s| s[range.clone()].to_vec())
-            .collect();
-        let slice_pos: Vec<u32> = pos
-            .chunks(6)
-            .flat_map(|s| s[range.clone()].to_vec())
-            .collect();
+        let rows = |v: &[u32]| -> Vec<u32> {
+            let seqs = v.chunks(6);
+            seqs.flat_map(|s| s[range.clone()].to_vec()).collect()
+        };
+        let (slice_ids, slice_pos) = (rows(&ids), rows(&pos));
         let slots = Tensor::u32(vec![2 * n], [vec![0; n], vec![1; n]].concat());
         let mut ple_data = Vec::with_capacity(slice_ids.len() * hidden);
         for &tok in &slice_ids {
@@ -142,22 +139,9 @@ fn host_embed_matches_device() {
         let pos_t = Tensor::u32(vec![2 * n], slice_pos);
         let ple_t = Tensor::f32(vec![2 * n, hidden], ple_data);
 
-        let want = run_kept(
-            &dev,
-            &dev_w,
-            &mut dev_store,
-            0,
-            &[ids_t.clone(), pos_t.clone(), slots.clone()],
-        )
-        .unwrap();
-        let got = run_kept(
-            &host,
-            &host_w,
-            &mut host_store,
-            0,
-            &[ids_t, pos_t, slots, ple_t],
-        )
-        .unwrap();
+        let feeds = [ids_t, pos_t, slots, ple_t];
+        let want = run_kept(&dev, &dev_w, &mut dev_store, 0, &feeds[..3]).unwrap();
+        let got = run_kept(&host, &host_w, &mut host_store, 0, &feeds).unwrap();
         assert!(max_abs_diff(got[1].floats().unwrap(), want[1].floats().unwrap()) < 1e-6);
         assert!(max_abs_diff(got[2].floats().unwrap(), want[2].floats().unwrap()) < 1e-6);
     }

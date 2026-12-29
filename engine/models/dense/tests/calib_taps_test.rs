@@ -8,18 +8,23 @@ use tessera_models_moe::mla;
 use tessera_testkit::{Noise, weights};
 
 fn cut_weights(full: &Graph, sub: &Graph, all: &[Tensor]) -> Vec<Tensor> {
-    sub.weights
-        .iter()
-        .map(|w| {
-            all[full
-                .weights
-                .iter()
-                .position(|fw| fw.path == w.path)
-                .unwrap()]
-            .clone()
-        })
-        .collect()
+    let mut out = Vec::new();
+    for w in &sub.weights {
+        let at = full.weights.iter().position(|fw| fw.path == w.path);
+        out.push(all[at.unwrap()].clone());
+    }
+    out
 }
+
+/// Attention taps, then routed MLP taps.
+const ATTN_TAPS: [CalibTap; 4] = {
+    use CalibTap::*;
+    [AttnIn, QResid, KvLatent, OIn]
+};
+const MOE_TAPS: [CalibTap; 5] = {
+    use CalibTap::*;
+    [MlpIn, RouterIds, RouterGates, RoutedInner, SharedDownIn]
+};
 
 fn toy_tokens(seqs: usize, ctx: usize, vocab: u64) -> (Tensor, Tensor) {
     let ids = (0..seqs * ctx)
@@ -63,49 +68,28 @@ fn mla_calib_taps() {
         .filter(|r| r.kind == Composite::Layer)
         .collect();
     assert_eq!(layers.len(), 2);
-    let want_roles: [&[CalibTap]; 2] = [
-        &[
-            CalibTap::AttnIn,
-            CalibTap::QResid,
-            CalibTap::KvLatent,
-            CalibTap::OIn,
-            CalibTap::MlpIn,
-            CalibTap::DenseDownIn,
-        ],
-        &[
-            CalibTap::AttnIn,
-            CalibTap::QResid,
-            CalibTap::KvLatent,
-            CalibTap::OIn,
-            CalibTap::MlpIn,
-            CalibTap::RouterIds,
-            CalibTap::RouterGates,
-            CalibTap::RoutedInner,
-            CalibTap::SharedDownIn,
-        ],
+    let dense = [CalibTap::MlpIn, CalibTap::DenseDownIn];
+    let want_roles = [
+        [&ATTN_TAPS[..], &dense].concat(),
+        [&ATTN_TAPS[..], &MOE_TAPS].concat(),
     ];
     let mut cursor = 1usize;
     for (l, region) in layers.iter().enumerate() {
         let lg = cut_region(&g, region);
-        let feeds: Vec<_> = lg.entries[0]
-            .inputs
-            .iter()
-            .map(|p| {
-                if p.role == Role::Positions {
-                    pos.clone()
-                } else {
-                    hidden.clone()
-                }
-            })
-            .collect();
+        let feed = |p: &tessera_graph::Port| {
+            if p.role == Role::Positions {
+                &pos
+            } else {
+                &hidden
+            }
+        };
+        let feeds: Vec<_> = lg.entries[0].inputs.iter().map(feed).cloned().collect();
         let l_outs = run(&lg, &cut_weights(&g, &lg, &w), 0, &feeds).unwrap();
         hidden = l_outs[0].clone();
         assert_eq!(tap_roles(&lg), want_roles[l]);
         for (k, out) in l_outs[1..].iter().enumerate() {
-            assert_eq!(
-                g.entries[0].outputs[cursor + k].role,
-                lg.entries[0].outputs[1 + k].role
-            );
+            let (whole, cut) = (&g.entries[0].outputs, &lg.entries[0].outputs);
+            assert_eq!(whole[cursor + k].role, cut[1 + k].role);
             assert_eq!(out.bytes(), full_outs[cursor + k].bytes());
         }
         cursor += want_roles[l].len();
@@ -155,13 +139,7 @@ fn qwen4_calib_taps() {
         .filter(|r| r.kind == Composite::Layer)
         .collect();
     assert_eq!(layers.len(), cfg.layers.len());
-    let want = [
-        CalibTap::MlpIn,
-        CalibTap::RouterIds,
-        CalibTap::RouterGates,
-        CalibTap::RoutedInner,
-        CalibTap::SharedDownIn,
-    ];
+    let want = MOE_TAPS;
     let mut cursor = 1usize;
     for region in layers {
         let lg = cut_region(&g, region);

@@ -5,7 +5,7 @@ use super::{Config, MarkovConfig, TargetSpec, stepper};
 use tessera_graph::{DType, DimName::Embedding, Parts, PathSeg};
 use tessera_interp::{Tensor, run, run_ranks};
 use tessera_models_core::shared::dflash_shard::shard;
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 use tessera_trace::Norm;
 
 fn mk_feeds(b: usize, c: usize, tw: usize, anc: u32, m: u32, taps: Vec<f32>) -> Vec<Tensor> {
@@ -49,12 +49,8 @@ fn shortlist_exact_and_branch() {
     let mut fc = mk_cfg(1024, 2, 5, 16, 64, Some(true));
     let (ge, gf) = (stepper::<Norm>(&ec), stepper::<Norm>(&fc));
     let emb_w = |g: &tessera_graph::Graph| {
-        g.dims
-            .iter()
-            .find(|d| d.name == Embedding)
-            .unwrap()
-            .size
-            .max() as usize
+        let dim = g.dims.iter().find(|d| d.name == Embedding);
+        dim.unwrap().size.max() as usize
     };
     let is_h =
         |w: &tessera_graph::Weight| matches!(w.path.last(), Some(PathSeg::Field(f)) if f == "head");
@@ -74,8 +70,7 @@ fn shortlist_exact_and_branch() {
         run(&gf, &ws, 0, &feeds).unwrap(),
     );
     assert_eq!(we[0].indices().unwrap(), wf[0].indices().unwrap());
-    let (ce, cf) = (we[1].floats().unwrap(), wf[1].floats().unwrap());
-    assert!(ce.iter().zip(cf).all(|(a, b)| (a - b).abs() < 1e-4));
+    assert!(max_abs_diff(we[1].floats().unwrap(), wf[1].floats().unwrap()) < 1e-4);
 
     let (v, r, k) = (128usize, 16usize, 32usize);
     let w1: Vec<f32> = (0..v * r).map(|i| (i as f32 * 0.13).sin() * 0.25).collect();
@@ -93,12 +88,7 @@ fn shortlist_exact_and_branch() {
     for (bi, &u) in pars.iter().enumerate() {
         let row = &w1[u as usize * r..(u as usize + 1) * r];
         let want = score_branch(&cands, &base, &w2s, row, v as u32, 0.9, Some(15.0));
-        assert!(
-            gs[bi * k..(bi + 1) * k]
-                .iter()
-                .zip(&want)
-                .all(|(a, b)| (a - b).abs() < 1e-4)
-        );
+        assert!(max_abs_diff(&gs[bi * k..(bi + 1) * k], &want) < 1e-4);
         let top = top_children(&cands, &want, v as u32, 4);
         assert!(top.len() == 4 && top.windows(2).all(|w| w[0].1 >= w[1].1) && top[0].1 <= 0.0);
     }
@@ -122,12 +112,9 @@ fn shortlist_exact_and_branch() {
         .unwrap()
         .graph
         .wired(DType::F32);
-    let w2 = ps
-        .weights
-        .iter()
-        .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
-        .unwrap();
-    assert_eq!(w2.ty.placement, tessera_graph::Placement::Replicated);
+    let w2 = |w: &&tessera_graph::Weight| PathSeg::dotted(&w.path) == "markov_head.markov_w2";
+    let w2 = ps.weights.iter().find(w2).unwrap().ty.placement;
+    assert_eq!(w2, tessera_graph::Placement::Replicated);
     let mut pws = weights(&pg, &mut ns);
     let phi = pg.weights.iter().position(is_h).unwrap();
     let pcols = pws[phi].shape[1];
@@ -149,12 +136,5 @@ fn shortlist_exact_and_branch() {
     let fo1 = run(&pg, &fws, 0, &pf).unwrap();
     let fo2 = run_ranks(&ps, &fws, 0, &pf, 2).unwrap();
     assert_eq!(fo1[0].indices().unwrap(), fo2[0].indices().unwrap());
-    assert!(
-        fo1[1]
-            .floats()
-            .unwrap()
-            .iter()
-            .zip(fo2[1].floats().unwrap())
-            .all(|(a, b)| (a - b).abs() < 1e-4)
-    );
+    assert!(max_abs_diff(fo1[1].floats().unwrap(), fo2[1].floats().unwrap()) < 1e-4);
 }

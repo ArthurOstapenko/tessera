@@ -14,10 +14,10 @@ use tessera_rules as _;
 use tessera_run::kernel_text;
 use tessera_run_device::testing::host;
 use tessera_testkit::tools::{
-    CUDA_FLAGS, CUDA_SUFFIX_MIN, CacheConfig, CompileJob, HIPRTC_H, JobOutcome, ROCM_FLAGS, Sha256,
-    assemble_ptx, cache_config, compile_jobs, compiler_id, cuda_arch_groups, cuda_sm, job_digest,
-    known_digests, parse_cache_config, ptx_digest, read_cache, resolve_jobs, run_jobs, sha256_hex,
-    sha256_parts, tool_version,
+    CUDA_FLAGS, CUDA_SUFFIX_MIN, CacheConfig, CompileJob, HIPRTC_H, JobOutcome, ROCM_FLAGS,
+    RunStats, Sha256, assemble_ptx, cache_config, compile_jobs, compiler_id, cuda_arch_groups,
+    cuda_sm, job_digest, known_digests, parse_cache_config, ptx_digest, read_cache, resolve_jobs,
+    run_jobs, sha256_hex, sha256_parts, tool_version,
 };
 use tessera_testkit::{graphs, run, scratch, toolkit};
 use tessera_trace::DimName::{Context, Rows, Seqs};
@@ -82,19 +82,12 @@ fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BT
         graphs::listed(&serde_json::from_str(LISTED_PREFILL).unwrap()),
     ];
     // MXFP8 weights and FP8 KV cover the e4m3 kernels.
-    let mxfp8 = Pins::all(named("mxfp8").unwrap())
-        .pin("embed", BF16_FORM)
-        .pin("head", BF16_FORM)
-        .pin("*.norm", BF16_FORM)
-        .pin("*.q_norm", BF16_FORM)
-        .pin("*.kv_norm", BF16_FORM)
-        .pin("*.k_norm", BF16_FORM)
-        .pin("*.k_bias", BF16_FORM)
-        .pin("*.mlp_norm.*", BF16_FORM)
-        .pin("norm", BF16_FORM)
-        .pin("*.router", BF16_FORM)
-        .pin("*.router_bias", BF16_FORM)
-        .pin("*.weights", BF16_FORM);
+    let bf16 = "embed head *.norm *.q_norm *.kv_norm *.k_norm *.k_bias *.mlp_norm.* norm *.router \
+                *.router_bias *.weights";
+    let mxfp8 = Pins::all(named("mxfp8").unwrap());
+    let mxfp8 = bf16
+        .split_whitespace()
+        .fold(mxfp8, |p, k| p.pin(k, BF16_FORM));
     let pins = [
         Pins::default(),
         Pins::all(BF16_FORM).activations(BF16_FORM),
@@ -192,11 +185,7 @@ fn build_jobs(
             continue;
         }
         for target in targets.into_iter().take(if each { usize::MAX } else { 1 }) {
-            jobs.push(CompileJob {
-                text: text.clone(),
-                target,
-                extras: Vec::new(),
-            });
+            jobs.push(make_job(&target, &text));
         }
     }
     jobs
@@ -560,6 +549,13 @@ fn digest_tracks_inputs() {
     check_arch_groups();
 }
 
+/// One outcome per target, all `ok`.
+fn plain_all(targets: &[&str], ok: bool) -> Vec<JobOutcome> {
+    let log = if ok { "" } else { "err" };
+    let each = targets.iter();
+    each.map(|_| JobOutcome::plain((ok, log.into()))).collect()
+}
+
 fn check_ptx_cache(path: &Path, v2: &str, ro: &CacheConfig, rw: &CacheConfig) {
     let ptx_id = compiler_id("ptxas 13", CUDA_PTXAS_FLAGS, None);
     let ptx_calls = AtomicUsize::new(0);
@@ -589,28 +585,10 @@ fn check_ptx_cache(path: &Path, v2: &str, ro: &CacheConfig, rw: &CacheConfig) {
             },
         )
     };
-    let r1 = run_ptx("hdr v1", rw, true);
-    assert_eq!(
-        (
-            r1.compiled,
-            r1.cached,
-            r1.ptx_cached,
-            r1.retried,
-            ptx_calls.load(Ordering::Relaxed)
-        ),
-        (1, 0, 0, 1, 2)
-    );
-    let r2 = run_ptx("hdr v2", ro, false);
-    assert_eq!(
-        (
-            r2.compiled,
-            r2.cached,
-            r2.ptx_cached,
-            r2.retried,
-            ptx_calls.load(Ordering::Relaxed)
-        ),
-        (0, 0, 1, 0, 2)
-    );
+    let calls = || ptx_calls.load(Ordering::Relaxed);
+    let seen = |r: &RunStats| (r.compiled, r.cached, r.ptx_cached, r.retried, calls());
+    assert_eq!(seen(&run_ptx("hdr v1", rw, true)), (1, 0, 0, 1, 2));
+    assert_eq!(seen(&run_ptx("hdr v2", ro, false)), (0, 0, 1, 0, 2));
     let r3 = run_ptx("hdr v1", rw, false);
     assert_eq!((r3.compiled, r3.cached, r3.ptx_cached), (0, 1, 0));
     assert_eq!(read_cache(path)["ptx-sm8"].len(), 1);
@@ -637,14 +615,8 @@ fn check_ptx_cache(path: &Path, v2: &str, ro: &CacheConfig, rw: &CacheConfig) {
                 .collect()
         },
     );
-    assert_eq!(
-        (
-            r4.compiled,
-            r4.ptx_cached,
-            local_calls.load(Ordering::Relaxed)
-        ),
-        (1, 1, 1)
-    );
+    assert_eq!((r4.compiled, r4.ptx_cached), (1, 1));
+    assert_eq!(local_calls.into_inner(), 1);
 
     // Grouped job compiles PTX once for multiple equivalent arches.
     let grouped = vec![CompileJob {
@@ -661,10 +633,7 @@ fn check_ptx_cache(path: &Path, v2: &str, ro: &CacheConfig, rw: &CacheConfig) {
         |_, job, targets, _| {
             assert_eq!(job.target, "sm_90");
             assert_eq!(targets, &["sm_90", "sm_100", "sm_120"]);
-            targets
-                .iter()
-                .map(|_| JobOutcome::plain((true, String::new())))
-                .collect()
+            plain_all(targets, true)
         },
     );
     assert_eq!((rg.compiled, rg.ptx_builds), (3, 1));
@@ -686,10 +655,7 @@ fn run_step(
         2,
         |_, _, targets, _| {
             calls.fetch_add(1, Ordering::Relaxed);
-            targets
-                .iter()
-                .map(|_| JobOutcome::plain((ok, if ok { String::new() } else { "err".into() })))
-                .collect()
+            plain_all(targets, ok)
         },
     );
     (
@@ -741,19 +707,10 @@ fn cache_round_trip() {
             let (rw, id) = (&rw, &v2);
             s.spawn(move || {
                 let batch = vec![make_job(target, &format!("kernel {tag}"))];
-                let res = run_jobs(
-                    &batch,
-                    (tag, None, tag),
-                    Some(id),
-                    Some(rw),
-                    1,
-                    |_, _, targets, _| {
-                        targets
-                            .iter()
-                            .map(|_| JobOutcome::plain((true, String::new())))
-                            .collect()
-                    },
-                );
+                let all_ok = |_, _: &CompileJob, targets: &[&str], _: &dyn Fn(&str) -> bool| {
+                    plain_all(targets, true)
+                };
+                let res = run_jobs(&batch, (tag, None, tag), Some(id), Some(rw), 1, all_ok);
                 assert_eq!((res.compiled, res.cached, res.failed.len()), (1, 0, 0));
             });
         }
@@ -775,26 +732,16 @@ fn compile_jobs_order() {
     assert_eq!(jobs_for(&all, 16), 2);
     assert_eq!(jobs_for(&[("CARGO_BUILD_JOBS", " 4 "), all[2]], 16), 4);
     assert_eq!(jobs_for(&[("NEXTEST_TEST_THREADS", "3")], 16), 3);
-    assert_eq!(
-        jobs_for(
-            &[
-                ("TESSERA_COMPILE_JOBS", "0"),
-                ("CARGO_BUILD_JOBS", ""),
-                ("NEXTEST_TEST_THREADS", "num-cpus"),
-            ],
-            16
-        ),
-        16
-    );
+    let unset = [all[0].0, all[1].0, all[2].0]
+        .into_iter()
+        .zip(["0", "", "num-cpus"]);
+    assert_eq!(jobs_for(&unset.collect::<Vec<_>>(), 16), 16);
     assert_eq!(jobs_for(&[], 0), 1);
     assert!(parse_cache_config(None, Some("1")).is_none());
     assert!(parse_cache_config(Some("  "), Some("1")).is_none());
     assert!(!parse_cache_config(Some("a.txt"), None).unwrap().write);
     assert!(!parse_cache_config(Some("a.txt"), Some("0")).unwrap().write);
     assert!(parse_cache_config(Some("a.txt"), Some("1")).unwrap().write);
-    assert!(
-        parse_cache_config(Some("a.txt"), Some("true"))
-            .unwrap()
-            .write
-    );
+    let on = parse_cache_config(Some("a.txt"), Some("true"));
+    assert!(on.unwrap().write);
 }
