@@ -746,18 +746,18 @@ pub(crate) fn run_with_sink(
         return Err(Stop::Failed(e));
     }
     let exec_res = exec_remote(host, bin, &rewritten, sink);
-    let mut sync_err = None;
+    let mut synced = Ok(());
     for slot in &staged {
         if let Err(e) = sync_slot(host, &marker, slot) {
-            sync_err = Some(e);
+            synced = Err(format!("{e}, outputs kept in {host}:{run_dir}"));
             break;
         }
     }
-    let _ = shell(host, &format!("rm -rf {}", quote(&run_dir)));
-    let code = exec_res.map_err(Stop::Failed)?;
-    if let Some(e) = sync_err {
-        return Err(Stop::Failed(e));
+    if synced.is_ok() {
+        let _ = shell(host, &format!("rm -rf {}", quote(&run_dir)));
     }
+    let code = exec_res.map_err(Stop::Failed)?;
+    synced.map_err(Stop::Failed)?;
     if code == 0 {
         Ok(())
     } else {
