@@ -190,7 +190,7 @@ fn tool_choice_validation() {
         refused(&slot, "/v1/chat/completions", body, "tool_choice");
     }
     // Model without tool parser still rejects forced tool_choice on tools.
-    let req_body = json!({"messages": hi, "tools": [tool], "tool_choice": tool});
+    let req_body = json!({"messages": hi, "tools": [tool], "tool_choice": tool, "response_format": {"type": "text"}});
     refused(&slot, "/v1/chat/completions", req_body, "tools");
 }
 #[test]

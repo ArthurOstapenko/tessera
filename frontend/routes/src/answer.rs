@@ -353,7 +353,8 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
     } else {
         Vec::new()
     };
-    if tool_choice != ToolChoice::Auto && c.common.response_format.is_some() {
+    let guided = !matches!(c.common.response_format, None | Some(ResponseFormat::Text));
+    if tool_choice != ToolChoice::Auto && guided {
         return Err(bad(
             "`tool_choice` cannot force a tool call with `response_format`",
             "tool_choice",
@@ -364,7 +365,6 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let guided = !matches!(c.common.response_format, None | Some(ResponseFormat::Text));
     let (mut prompt, images, thinking_budget) = crate::render(
         model,
         c.messages,
