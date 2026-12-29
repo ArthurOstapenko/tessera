@@ -33,16 +33,28 @@ pub(crate) const DEFAULT_S4_LUT_FP8_E4M3: [u32; 8] = [
     0x004e_004c,
 ];
 
-/// NF4 16-level codebook packed as FP8 E4M3.
+/// NF4 x8 codebook packed as FP8 E4M3.
 pub(crate) const NF4_LUT_FP8_E4M3: [u32; 8] = [
-    0x00b3_00b8,
-    0x00ad_00b0,
-    0x00a4_00a9,
-    0x0000_009c,
-    0x0022_001a,
-    0x002b_0028,
-    0x0031_002e,
-    0x0038_0034,
+    0x00cb_00d0,
+    0x00c5_00c8,
+    0x00bc_00c1,
+    0x0000_00b4,
+    0x003a_0032,
+    0x0043_0040,
+    0x0049_0046,
+    0x0050_004c,
+];
+
+/// Lloyd-Max 16-level codebook packed as FP8 E4M3.
+pub(crate) const LM16_LUT_FP8_E4M3: [u32; 8] = [
+    0x00cc_00d0,
+    0x00c5_00c9,
+    0x00bd_00c2,
+    0x00ab_00b8,
+    0x0037_0029,
+    0x0042_003d,
+    0x0049_0045,
+    0x0050_004c,
 ];
 
 fn pack_bf16_pair(lo_f: f32, hi_f: f32) -> u32 {

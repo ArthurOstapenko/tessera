@@ -23,6 +23,10 @@ fn patch_helpers() {
         patch_conv_lut(&mut buf, &DEFAULT_S4_LUT_FP8_E4M3, &NF4_LUT_FP8_E4M3),
         0
     );
+    assert_eq!(
+        patch_conv_lut(&mut buf, &NF4_LUT_FP8_E4M3, &LM16_LUT_FP8_E4M3),
+        1
+    );
     let mut desc = vec![0u8; SDMA_CFG_SIZE];
     patch_sdma_hfm(&mut desc, true, true, false, 65536);
     assert_eq!(desc[SDMA_HFM_DEC_EN_OFF], 1);

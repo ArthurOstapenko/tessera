@@ -7,7 +7,7 @@ pub mod ops;
 mod ops_test;
 
 use ax_tinyc::asm::{Module, parse, print, write_axmodel};
-use ax_tinyc::compile::{CodeTable, MatMul};
+use ax_tinyc::compile::{CodeTable, Format, MatMul};
 
 use self::kernel_ir::{EuOp, KernelDesc, QuantFormat};
 
@@ -66,7 +66,7 @@ impl TinycCompiler {
                     batch: m as u32,
                     inputs: k as u32,
                     outputs: n as u32,
-                    scale: self.scale,
+                    format: Format::S8 { scale: self.scale },
                     codes: None,
                 };
                 job.module()
@@ -88,7 +88,7 @@ impl TinycCompiler {
                     batch: m as u32,
                     inputs: k as u32,
                     outputs: n as u32,
-                    scale: self.scale,
+                    format: Format::S8 { scale: self.scale },
                     codes: Some(table),
                 };
                 job.module()
