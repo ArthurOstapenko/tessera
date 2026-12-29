@@ -20,6 +20,11 @@ const MAX_SM_THREADS: usize = 1024;
 const ROWS_THREADS: usize = 32;
 const RTILE: usize = 16;
 const ROWS_SMEM: usize = 576;
+const TRI_VEC: usize = 4;
+const TRI_PEEK_RTILE: usize = 4;
+const TRI_SPAN_RTILE: usize = 8;
+const TRI_MAX_Y: usize = 16;
+const TRI_SPAN_SMEM: usize = 40;
 
 tessera_lower::knob_table! {
     kernel "conv_span_cuda" as SpanTune;
@@ -31,7 +36,7 @@ tessera_lower::knob_table! {
     fast_math = 1, knob 0..=1;
     tri = 1, knob 0..=1;
     tri_walk_rows = 256, knob 0..=65536;
-    tri_rtile = RTILE, knob 16..=64;
+    tri_rtile = TRI_SPAN_RTILE, knob 4..=64;
 }
 
 tessera_lower::knob_table! {
@@ -97,7 +102,7 @@ fn out_entry(span: bool, commit: bool, bf16: bool, dynamic: bool) -> &'static st
         (self.post, self.rms_dim, self.eps.to_bits()),
         self.w_form.name(),
         self.io_flags,
-        (self.warps, self.rtile, self.min_blocks, self.fast_math),
+        (self.warps, self.rtile, self.min_blocks, self.fast_math, self.early),
     )),
     commit = self.keeping.twin(|keeping| CudaConv { keeping, ..*self }),
     no_spare,
@@ -123,6 +128,7 @@ struct CudaConv {
     rtile: usize,
     min_blocks: Option<u32>,
     fast_math: bool,
+    early: bool,
 }
 
 impl CudaConv {
@@ -276,7 +282,10 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
         }];
     }
     let res = step.read(if k.post == 2 || k.post == 3 { 4 } else { 0 });
-    let pa = usize::from(k.post) | (usize::from(k.io_flags) << 8) | (k.rms_dim << 16);
+    let pa = usize::from(k.post)
+        | (usize::from(k.io_flags) << 8)
+        | (k.rms_dim << 16)
+        | (usize::from(k.early) << 24);
     let mut base = rd(&[0, 1, 2, 3]);
     base.extend([
         res,
@@ -337,7 +346,7 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
         (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks, self.walk),
         (self.seqs, self.rows, self.widths, self.rms_dims),
         (self.eps.map(f32::to_bits), self.scales.map(f32::to_bits)),
-        (self.w_form.name(), self.io_flags, self.rtile, self.fast_math),
+        (self.w_form.name(), self.io_flags, self.rtile, self.fast_math, self.early),
     )),
     commit = self.keeping.twin(|keeping| CudaConvTri { keeping, ..*self }),
     no_spare,
@@ -356,6 +365,7 @@ struct CudaConvTri {
     io_flags: [u8; 3],
     rtile: usize,
     fast_math: bool,
+    early: bool,
 }
 
 impl CudaConvTri {
@@ -366,11 +376,7 @@ impl CudaConvTri {
         if self.walk { ROWS_THREADS } else { 64 }
     }
     fn smem(&self) -> usize {
-        if self.walk {
-            0
-        } else {
-            (self.rtile * (MAX_HIST + 3) + 3) * 4
-        }
+        if self.walk { 0 } else { TRI_SPAN_SMEM }
     }
 }
 
@@ -393,8 +399,8 @@ fn tri_source(k: &CudaConvTri) -> Source {
         W[(bf << 1) | usize::from(k.keeping == Keeping::Peeks)]
     };
     let mut defs = Vec::new();
-    if !k.walk && k.rtile != RTILE {
-        defs.push(("CC_SPAN_RTILE", k.rtile));
+    if !k.walk && k.rtile != TRI_SPAN_RTILE {
+        defs.push(("CC_TRI_RTILE", k.rtile));
     }
     if !k.fast_math && !cm {
         defs.push(("CC_FAST_MATH", 0));
@@ -433,11 +439,18 @@ fn tri_load(k: &CudaConvTri, _: usize) -> Option<Load> {
         r.push(wb);
         (r, (0..3).map(|i| arm(i, 2, rows)).sum())
     };
-    let blks: usize = k.widths.iter().map(|w| w.div_ceil(k.threads() * 4)).sum();
-    let (groups, trips) = if k.walk {
-        (blks * k.seqs, rows.div_ceil(k.seqs.max(1)) as f64)
+    let blks: usize = k
+        .widths
+        .iter()
+        .map(|w| w.div_ceil(k.threads() * TRI_VEC))
+        .sum();
+    let ny = k.seqs.clamp(1, TRI_MAX_Y);
+    let (groups, trips) = if k.walk && k.keeping == Keeping::Peeks {
+        (blks * rows.div_ceil(TRI_PEEK_RTILE), TRI_PEEK_RTILE as f64)
     } else if k.keeping == Keeping::Commits {
-        (blks * k.seqs, 3.0)
+        (blks * ny, 3.0)
+    } else if k.walk {
+        (blks * k.seqs, rows.div_ceil(k.seqs.max(1)) as f64)
     } else {
         (blks * rows.div_ceil(k.rtile), k.rtile as f64)
     };
@@ -457,17 +470,18 @@ fn tri_launches(k: &CudaConvTri, step: &Step) -> Vec<Launch> {
     let (rows, [w0, w1, w2], [r0, r1, r2]) = (k.keeping.rows(k.rows), k.widths, k.rms_dims);
     let io = usize::from(k.io_flags[0])
         | (usize::from(k.io_flags[1]) << 8)
-        | (usize::from(k.io_flags[2]) << 16);
+        | (usize::from(k.io_flags[2]) << 16)
+        | (usize::from(k.early) << 24);
     let rd = |is: &[usize]| is.iter().map(|&i| step.read(i)).collect::<Vec<_>>();
-    let b = k.widths.map(|w| w.div_ceil(k.threads() * 4));
-    let b_tot = b[0] + b[1] + b[2];
+    let b = k.widths.map(|w| w.div_ceil(k.threads() * TRI_VEC));
+    let (b_tot, ny) = (b[0] + b[1] + b[2], k.seqs.clamp(1, TRI_MAX_Y));
     if k.walk && k.keeping == Keeping::Commits {
         let mut args = rd(&[0, 1, 2, 8, 4, 9, 6, 10]);
         args.push(Arg::size(rows));
         args.extend([k.seqs, w0, w1, w2, b[0], b[1], io].map(Arg::count));
         return vec![Launch {
             args,
-            shape: Shape::grid((b_tot, k.seqs), k.threads()),
+            shape: Shape::grid((b_tot, ny), k.threads()),
         }];
     }
     let mut base = rd(&[0, 1, 2, 3, 8, 4, 5, 9, 6, 7, 10]);
@@ -478,9 +492,14 @@ fn tri_launches(k: &CudaConvTri, step: &Step) -> Vec<Launch> {
     base.push(Arg::size(rows));
     base.extend([k.seqs, w0, w1, w2, r0, r1, r2, b[0], b[1], io].map(Arg::count));
     if k.walk {
+        let gy = if k.keeping == Keeping::Peeks {
+            rows.most().div_ceil(TRI_PEEK_RTILE)
+        } else {
+            k.seqs
+        };
         return vec![Launch {
             args: base,
-            shape: Shape::grid((b_tot, k.seqs), ROWS_THREADS),
+            shape: Shape::grid((b_tot, gy), ROWS_THREADS),
         }];
     }
     base.push(Arg::count(b_tot));
@@ -491,7 +510,7 @@ fn tri_launches(k: &CudaConvTri, step: &Step) -> Vec<Launch> {
         args,
         shape: Shape::grid((a * b_tot, 1), 64),
     };
-    let (out, st) = (mk(base, rows.most().div_ceil(k.rtile)), mk(st_args, k.seqs));
+    let (out, st) = (mk(base, rows.most().div_ceil(k.rtile)), mk(st_args, ny));
     match k.keeping {
         Keeping::Commits => vec![st],
         Keeping::Peeks => vec![out],
@@ -651,6 +670,7 @@ fn propose_tri(tree: &Tree, at: T) -> Option<Draft> {
         io_flags: all.map(|a| a.io),
         rtile: tune.tri_rtile(),
         fast_math: tune.fast_math() != 0,
+        early: all.iter().all(|a| tree.weighed(a.args[1])),
     };
     let mut reads = vec![Read::Node(first.args[2]), Read::Node(first.args[3])];
     reads.extend(
@@ -756,6 +776,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rtile,
         min_blocks,
         fast_math: span_tune.fast_math() != 0,
+        early: !dynamic && tree.weighed(w),
     };
     let single = Draft::new(k, reads, rows.most() * width);
     Some(match tri {

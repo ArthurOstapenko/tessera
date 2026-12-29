@@ -357,7 +357,7 @@ fn conv_bf16_intermediate_cancel() {
 }
 
 fn tri_graph(vf: bool, hs: [u64; 3]) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Seqs, 16), Dim::bounded(Rows, 4096)]);
+    let m = Model::new(vec![Dim::bounded(Seqs, 64), Dim::bounded(Rows, 4096)]);
     let (r, t, mut ps) = (DimExpr::from(Rows), DType::F32, Vec::with_capacity(9));
     for w in hs.map(|h| h * 128) {
         ps.push(port(Role::Tokens, vec![r.clone(), w.into()], t));
@@ -436,6 +436,36 @@ fn check_tri_gpu(bf: Pins) {
         let (ya, yb) = (run_t(&mut rt, &v), run_t(&mut rn, &v));
         assert!(ya.iter().zip(&yb).all(|(a, b)| eq(a, b, 0.0)));
     }
+    // Multi-slot bucket collision stress: slots 0/32 and 1/33 collide.
+    let col: Vec<_> = [32u32, 0, 48, 16, 33, 1, 17, 3]
+        .into_iter()
+        .flat_map(|s| run_of(s, 0, 8))
+        .collect();
+    let (cv, mut m2) = (feed(&col), vec![]);
+    for (i, &(s, _)) in col.iter().enumerate() {
+        m2.extend([s, !0][usize::from(i % 8 >= (i / 8) % 5 + 2)].to_le_bytes());
+    }
+    let cvv: Vec<_> = cv.iter().map(Tensor::view).collect();
+    let (mut ct, mut cn) = (
+        open(lo(&g, 64, 64, true, &tri), &set).unwrap(),
+        open(lo(&g, 64, 64, true, &nt), &set).unwrap(),
+    );
+    for r in [&mut ct, &mut cn] {
+        let (f, c, sb) = (r.plan().forward(), r.plan().commit(), r.plan().inputs[6]);
+        r.feed(&cvv).and_then(|_| r.submit(f)).unwrap();
+        r.held_mut().upload_at(sb, 0, &m2).unwrap();
+        r.bind(COMMIT, 64);
+        r.submit(c).unwrap();
+    }
+    let col2: Vec<_> = [16u32, 48, 0, 32, 1, 33, 3, 17]
+        .into_iter()
+        .flat_map(|s| run_of(s, 8, 8))
+        .collect();
+    let cv2 = feed(&col2);
+    ct.replan(&lo(&g, 64, 64, false, &tri)).unwrap();
+    cn.replan(&lo(&g, 64, 64, false, &nt)).unwrap();
+    let (ya, yb) = (run_t(&mut ct, &cv2), run_t(&mut cn, &cv2));
+    assert!(ya.iter().zip(&yb).all(|(a, b)| eq(a, b, 0.0)));
 }
 
 #[test]

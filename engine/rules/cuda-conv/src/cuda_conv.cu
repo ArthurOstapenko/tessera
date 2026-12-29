@@ -8,6 +8,9 @@ using namespace tessera;
 #ifndef CC_SPAN_RTILE
 #define CC_SPAN_RTILE 16
 #endif
+#ifndef CC_TRI_RTILE
+#define CC_TRI_RTILE 8
+#endif
 #ifndef CC_SPAN_BLK
 #define CC_SPAN_BLK 8
 #endif
@@ -46,12 +49,15 @@ using namespace tessera;
 #define CC_SPAN_NAME(b) CC_IO_NAME(CC_RMS_NAME(b))
 #endif
 namespace {
-constexpr u32 CC_THREADS = u32(CC_SPAN_WARPS) * 32u, CC_ROWS_THREADS = 32u, CC_ROWS_MAX = 64u, CC_RTILE = u32(CC_SPAN_RTILE), CC_MAX_HIST = 16u;
+constexpr u32 CC_THREADS = u32(CC_SPAN_WARPS) * 32u, CC_ROWS_THREADS = 32u, CC_ROWS_MAX = 64u, CC_RTILE = u32(CC_SPAN_RTILE), CC_TRI_RT = u32(CC_TRI_RTILE), CC_PEEK_RT = 4u, CC_MAX_HIST = 16u, CC_TRI_MAX_Y = 16u;
+constexpr u32 CC_KZ = ~0u, CC_KS2 = ~1u, CC_KS1 = ~2u, CC_KS0 = ~3u;
 static_assert(CC_THREADS * u32(CC_SPAN_BLK) <= 1024u, "conv_span exceeds SM thread cap");
 TESSERA_FN float4 cc_z4() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
 TESSERA_FN float4 cc_ld_f4(const float* p) { return *reinterpret_cast<const float4*>(p); }
 TESSERA_FN void cc_st_f4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
-TESSERA_FN float4 cc_ld_bf4(const float* p, u64 off) { uint2 r = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + off); return make_float4(__uint_as_float(r.x << 16u), __uint_as_float(r.x & 0xffff0000u), __uint_as_float(r.y << 16u), __uint_as_float(r.y & 0xffff0000u)); }
+TESSERA_FN uint2 cc_ld_bf4_raw(const float* p, u64 off) { return *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + off); }
+TESSERA_FN float4 cc_unpack_bf4(uint2 r) { return make_float4(__uint_as_float(r.x << 16u), __uint_as_float(r.x & 0xffff0000u), __uint_as_float(r.y << 16u), __uint_as_float(r.y & 0xffff0000u)); }
+TESSERA_FN float4 cc_ld_bf4(const float* p, u64 off) { return cc_unpack_bf4(cc_ld_bf4_raw(p, off)); }
 TESSERA_FN void cc_st_bf4(float* p, u64 off, float4 v) { *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(p) + off) = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w)); }
 TESSERA_FN float4 cc_ld4(const float* p, u64 off, bool bf) { return bf ? cc_ld_bf4(p, off) : *reinterpret_cast<const float4*>(p + off); }
 TESSERA_FN void cc_st4(float* p, u64 off, float4 v, bool bf) { if (bf) cc_st_bf4(p, off, v); else *reinterpret_cast<float4*>(p + off) = v; }
@@ -110,6 +116,8 @@ TESSERA_FN float4 cc_silu_rms4(float4 sum, float eps, float scale, u32 rms_dim, 
     return (scale != 1.0f) ? make_float4(__fmul_rn(y.x, scale), __fmul_rn(y.y, scale), __fmul_rn(y.z, scale), __fmul_rn(y.w, scale)) : y;
 }
 template <bool HAS_RMS> TESSERA_FN float4 cc_fin_cur(float4 sum, float4 cur, const float* __restrict__ res, u64 off, float eps, float scale, u32 post, u32 rms_dim, u32 io) { if constexpr (HAS_RMS) if (post == 5u) return cc_silu_rms4(sum, eps, scale, rms_dim, io); return cc_post_cur(sum, cur, res, off, scale, post, io); }
+TESSERA_FN u32 cc_wmin(u32 v) { for (int o = 16; o > 0; o >>= 1) { u32 x = __shfl_xor_sync(0xFFFFFFFFu, v, o); v = (x < v) ? x : v; } return v; }
+TESSERA_FN u32 cc_wmax(u32 v) { for (int o = 16; o > 0; o >>= 1) { u32 x = __shfl_xor_sync(0xFFFFFFFFu, v, o); v = (x > v) ? x : v; } return v; }
 TESSERA_FN bool cc_step_back(u32 i, u32 p, u32 hist_len, int* dst, u32& m, u32& have, u32& cand, u32& cpos, u32& fresh) {
     if (!have) { have = 1u; cand = i; cpos = p; return false; } if (p == cpos) { cand = i; return false; }
     dst[m] = int(cand); if (cpos == 0u || m == hist_len) { fresh = 1u; have = 0u; return true; } m++; cand = i; cpos = p; return false;
@@ -140,21 +148,27 @@ TESSERA_FN void cc_resolve_row(const u32* __restrict__ slots, const u32* __restr
     trow = (lag[0] >= 0) ? u32(lag[0]) : r; if (!fresh) for (u32 l = m + 1u; l <= hist_len; l++) lag[l] = -2 - int(hist_len + m - l);
 }
 TESSERA_FN void cc_state_body(const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ pos, const float* st, float* keep, u32 rows, u32 seqs, u32 width, u32 hist_len, bool x_bf, u32 cb, u32 s, int sm_st[CC_MAX_HIST + 1u], u32 sm_mask[CC_SPAN_WARPS], u32& sm_done, u32& sm_have) {
-    if (s >= seqs) return; u32 tid = threadIdx.x, c = (cb * CC_THREADS + tid) << 2u; u64 base = (u64(s) * hist_len) * width + c; bool fast_ok = false;
+    TESSERA_PDL_WAIT();
+    if (s >= seqs) { TESSERA_PDL_GO(); return; } u32 tid = threadIdx.x, c = (cb * CC_THREADS + tid) << 2u; u64 base = (u64(s) * hist_len) * width + c; bool fast_ok = false;
     if (rows > hist_len && slots[rows - 1u] == s && pos[rows - 1u] >= hist_len) { u32 pl = pos[rows - 1u], idx = rows - 1u - tid; fast_ok = (tid > hist_len) || (slots[idx] == s && pos[idx] == pl - tid); }
-    if (__syncthreads_and(fast_ok)) { if (c < width) for (u32 k = 0u; k < hist_len; k++) cc_st_f4(keep + base + u64(k) * width, cc_ld4(x, u64(rows - hist_len + k) * width + c, x_bf)); return; }
+    if (__syncthreads_and(fast_ok)) { TESSERA_PDL_GO(); if (c < width) for (u32 k = 0u; k < hist_len; k++) cc_st_f4(keep + base + u64(k) * width, cc_ld4(x, u64(rows - hist_len + k) * width + c, x_bf)); return; }
     bool hit = false;
     if ((reinterpret_cast<u64>(slots) & 15ull) == 0ull) { u32 vn = rows & ~3u; for (u32 i = tid << 2u; i < vn; i += CC_THREADS << 2u) { uint4 sv = *reinterpret_cast<const uint4*>(slots + i); if (sv.x == s || sv.y == s || sv.z == s || sv.w == s) hit = true; } if (vn + tid < rows && slots[vn + tid] == s) hit = true; }
     else for (u32 i = tid; i < rows; i += CC_THREADS) if (slots[i] == s) hit = true;
-    if (!__syncthreads_or(hit)) return; cc_scan_back(slots, pos, rows, s, hist_len, 0u, 0u, 0u, 1u, tid, sm_st, sm_mask, sm_done, sm_have);
+    if (!__syncthreads_or(hit)) { TESSERA_PDL_GO(); return; } cc_scan_back(slots, pos, rows, s, hist_len, 0u, 0u, 0u, 1u, tid, sm_st, sm_mask, sm_done, sm_have);
+    TESSERA_PDL_GO();
     if (sm_have && c < width) for (u32 k = 0u; k < hist_len; k++) cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_st[hist_len - k], x, st, base, width, c, x_bf));
 }
 template <bool W_BF16, bool DYNAMIC, bool HAS_RMS>
 TESSERA_FN void cc_span_body(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots, const u32* __restrict__ pos, const float* __restrict__ res, const float* st, float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dil, u32 post, u32 phase, float eps, u32 cb, u32 rb) {
-    u32 io = (post >> 8u) & 0xffu, rms_dim = HAS_RMS ? ((post >> 16u) & 0xffu) : 0u; post &= 0xffu; bool x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u;
+    bool early = ((post >> 24u) & 1u) != 0u; u32 io = (post >> 8u) & 0xffu, rms_dim = HAS_RMS ? ((post >> 16u) & 0xffu) : 0u; post &= 0xffu; bool x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u;
     __shared__ int sm_lag[CC_RTILE][CC_MAX_HIST + 1u]; __shared__ u32 sm_trow[CC_RTILE], sm_slot[CC_RTILE], sm_mask[CC_SPAN_WARPS], sm_flag;
     u32 hist_len = (taps - 1u) * dil; if (phase != 0u) { cc_state_body(x, slots, pos, st, keep, rows, seqs, width, hist_len, x_bf, cb, rb, sm_lag[0], sm_mask, sm_slot[0], sm_flag); return; }
-    u32 r0 = rb * CC_RTILE; if (r0 >= rows) return; u32 rn = (rows - r0 < CC_RTILE) ? (rows - r0) : CC_RTILE, tid = threadIdx.x, c = (cb * CC_THREADS + tid) << 2u, s0 = slots[r0], p0 = pos[r0];
+    u32 r0 = rb * CC_RTILE; if (r0 >= rows) { TESSERA_PDL_WAIT(); TESSERA_PDL_GO(); return; } u32 rn = (rows - r0 < CC_RTILE) ? (rows - r0) : CC_RTILE, tid = threadIdx.x, c = (cb * CC_THREADS + tid) << 2u;
+    CcTap4<W_BF16> t4{}; bool pre_w = (!DYNAMIC && early && taps == 4u && c < width);
+    if constexpr (!DYNAMIC) if (pre_w) t4.load(w, u64(c));
+    TESSERA_PDL_WAIT();
+    u32 s0 = slots[r0], p0 = pos[r0];
     bool ok_tile = (s0 < seqs) && (0xFFFFFFFFu - p0 >= rn - 1u); if (ok_tile) for (u32 i = tid; i < rn; i += CC_THREADS) if (slots[r0 + i] != s0 || pos[r0 + i] != p0 + i) ok_tile = false;
     bool ok_prev = ok_tile && (r0 >= hist_len) && (p0 >= hist_len);
     if (ok_prev) { u32 br = r0 - hist_len, bp = p0 - hist_len; for (u32 i = tid; i < hist_len; i += CC_THREADS) if (slots[br + i] != s0 || pos[br + i] != bp + i) ok_prev = false; if (tid == 0u && br > 0u) ok_prev = ok_prev && (slots[br - 1u] == s0) && (pos[br - 1u] != bp); }
@@ -167,28 +181,33 @@ TESSERA_FN void cc_span_body(const float* __restrict__ x, const u8* __restrict__
         }
         if (!contig_tile) { for (u32 i = tid; i < rn; i += CC_THREADS) cc_resolve_row(slots, pos, r0 + i, hist_len, sm_lag[i], sm_trow[i], sm_slot[i]); prim::block_sync(); }
     }
-    if (c >= width) return;
+    if (c >= width) { TESSERA_PDL_GO(); return; }
     if ((contig || contig_tile) && taps == 4u && dil == 1u) {
         u64 stb = (u64(s0) * 3ull) * width + c;
         float4 h0 = contig ? cc_ld4(x, u64(r0 - 3u) * width + c, x_bf) : cc_ld_hist(sm_lag[0][3], x, st, stb, width, c, x_bf), h1 = contig ? cc_ld4(x, u64(r0 - 2u) * width + c, x_bf) : cc_ld_hist(sm_lag[0][2], x, st, stb, width, c, x_bf), h2 = contig ? cc_ld4(x, u64(r0 - 1u) * width + c, x_bf) : cc_ld_hist(sm_lag[0][1], x, st, stb, width, c, x_bf);
-        if constexpr (!DYNAMIC) { CcTap4<W_BF16> t4; t4.load(w, u64(c)); u64 off = u64(r0) * width + c;
+        if constexpr (!DYNAMIC) {
+            if (!pre_w) t4.load(w, u64(c)); u64 off = u64(r0) * width + c;
             if (x_bf && out_bf && (post == 4u || post == 5u)) {
-                if constexpr (HAS_RMS) if (post == 5u) { for (u32 rt = 0u; rt < rn; rt++, off += width) { float4 cur = cc_ld_bf4(x, off); cc_st_bf4(out, off, cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io)); h0 = h1; h1 = h2; h2 = cur; } return; }
-                bool mb = (io & 8u) != 0u; for (u32 rt = 0u; rt < rn; rt++, off += width) { float4 cur = cc_ld_bf4(x, off), sum = t4.sum(h0, h1, h2, cur); cc_st_bf4(out, off, cc_silu4(mb ? cc_rnd4(sum) : sum)); h0 = h1; h1 = h2; h2 = cur; } return;
+                uint2 cpk = cc_ld_bf4_raw(x, off);
+                if constexpr (HAS_RMS) if (post == 5u) { for (u32 rt = 0u; rt < rn; rt++) { u64 noff = off + width; uint2 npk = (rt + 1u < rn) ? cc_ld_bf4_raw(x, noff) : cpk; float4 cur = cc_unpack_bf4(cpk), y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io); if (rt + 1u == rn) TESSERA_PDL_GO(); cc_st_bf4(out, off, y); h0 = h1; h1 = h2; h2 = cur; cpk = npk; off = noff; } return; }
+                bool mb = (io & 8u) != 0u; for (u32 rt = 0u; rt < rn; rt++) { u64 noff = off + width; uint2 npk = (rt + 1u < rn) ? cc_ld_bf4_raw(x, noff) : cpk; float4 cur = cc_unpack_bf4(cpk), sum = t4.sum(h0, h1, h2, cur), y = cc_silu4(mb ? cc_rnd4(sum) : sum); if (rt + 1u == rn) TESSERA_PDL_GO(); cc_st_bf4(out, off, y); h0 = h1; h1 = h2; h2 = cur; cpk = npk; off = noff; } return;
             }
-            for (u32 rt = 0u; rt < rn; rt++, off += width) { float4 cur = cc_ld4(x, off, x_bf); cc_st4(out, off, cc_fin_cur<HAS_RMS>(t4.sum(h0, h1, h2, cur), cur, res, off, eps, scale, post, rms_dim, io), out_bf); h0 = h1; h1 = h2; h2 = cur; } return; }
-        float4 w0, w1, w2, w3; for (u32 rt = 0u; rt < rn; rt++) { u64 off = u64(r0 + rt) * width + c; float4 cur = cc_ld4(x, off, x_bf); cc_ld_w4<W_BF16>(w, off, w0, w1, w2, w3); cc_st4(out, off, cc_fin_cur<HAS_RMS>(cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3), cur, res, off, eps, scale, post, rms_dim, io), out_bf); h0 = h1; h1 = h2; h2 = cur; } return;
+            for (u32 rt = 0u; rt < rn; rt++, off += width) { float4 cur = cc_ld4(x, off, x_bf), y = cc_fin_cur<HAS_RMS>(t4.sum(h0, h1, h2, cur), cur, res, off, eps, scale, post, rms_dim, io); if (rt + 1u == rn) TESSERA_PDL_GO(); cc_st4(out, off, y, out_bf); h0 = h1; h1 = h2; h2 = cur; } return;
+        }
+        float4 w0, w1, w2, w3; for (u32 rt = 0u; rt < rn; rt++) { u64 off = u64(r0 + rt) * width + c; float4 cur = cc_ld4(x, off, x_bf); cc_ld_w4<W_BF16>(w, off, w0, w1, w2, w3); float4 y = cc_fin_cur<HAS_RMS>(cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3), cur, res, off, eps, scale, post, rms_dim, io); if (rt + 1u == rn) TESSERA_PDL_GO(); cc_st4(out, off, y, out_bf); h0 = h1; h1 = h2; h2 = cur; } return;
     }
     if constexpr (!DYNAMIC) if ((contig || contig_tile) && taps == 4u) {
-        CcTap4<W_BF16> t4; t4.load(w, u64(c)); u64 stb = (u64(s0) * hist_len) * width + c;
+        if (!pre_w) t4.load(w, u64(c)); u64 stb = (u64(s0) * hist_len) * width + c;
         auto ld = [&](u32 rt, u32 l) { return (contig || rt >= l) ? cc_ld4(x, u64(r0 + rt - l) * width + c, x_bf) : cc_ld_hist(sm_lag[0][l - rt], x, st, stb, width, c, x_bf); };
-        for (u32 rt = 0u; rt < rn; rt++) { u64 off = u64(r0 + rt) * width + c; float4 cur = cc_ld4(x, off, x_bf); cc_st4(out, off, cc_fin_cur<HAS_RMS>(t4.sum(ld(rt, 3u * dil), ld(rt, 2u * dil), ld(rt, dil), cur), cur, res, off, eps, scale, post, rms_dim, io), out_bf); }
+        for (u32 rt = 0u; rt < rn; rt++) { u64 off = u64(r0 + rt) * width + c; float4 cur = cc_ld4(x, off, x_bf), y = cc_fin_cur<HAS_RMS>(t4.sum(ld(rt, 3u * dil), ld(rt, 2u * dil), ld(rt, dil), cur), cur, res, off, eps, scale, post, rms_dim, io); if (rt + 1u == rn) TESSERA_PDL_GO(); cc_st4(out, off, y, out_bf); }
         return;
     }
     for (u32 rt = 0u; rt < rn; rt++) {
         u32 r = r0 + rt, s = (contig || contig_tile) ? s0 : sm_slot[rt]; u64 off = u64(r) * width + c, stb = (u64(s) * hist_len) * width + c, wc = DYNAMIC ? (u64((contig || contig_tile) ? r : sm_trow[rt]) * width + c) : u64(c); float4 sum = cc_z4();
         for (u32 j = 0u; j < taps; j++) { u32 l = (taps - 1u - j) * dil; float4 xv = (contig || (contig_tile && rt >= l)) ? cc_ld4(x, u64(r - l) * width + c, x_bf) : (contig_tile ? cc_ld_hist(sm_lag[0][l - rt], x, st, stb, width, c, x_bf) : cc_ld_hist(sm_lag[rt][l], x, st, stb, width, c, x_bf, s < seqs)); sum = cc_fma4(xv, cc_ld_wt<W_BF16>(w, wc, taps, j), sum); }
-        cc_st4(out, off, (HAS_RMS && post == 5u) ? cc_silu_rms4(sum, eps, scale, rms_dim, io) : cc_post4(sum, x, res, off, scale, post, io), out_bf);
+        float4 y = (HAS_RMS && post == 5u) ? cc_silu_rms4(sum, eps, scale, rms_dim, io) : cc_post4(sum, x, res, off, scale, post, io);
+        if (rt + 1u == rn) TESSERA_PDL_GO();
+        cc_st4(out, off, y, out_bf);
     }
 }
 TESSERA_FN u32 cc_scan_rows(const u32* __restrict__ slots, const u32* __restrict__ pos, u32 rows, u32 s, u32 tid, u32 sm_r[CC_ROWS_MAX], u32 sm_p[CC_ROWS_MAX]) {
@@ -205,89 +224,383 @@ TESSERA_FN void cc_commit_core(const float* __restrict__ x, const float* st, flo
         for (int i = int(n_hit) - 2; i >= 0; i--) { u32 p = sm_p[i]; if (p == cpos) cand = sm_r[i]; else { sm_h[hist_len - 1u - got++] = int(cand); if (cpos == 0u || got == hist_len) { fresh = true; break; } cand = sm_r[i]; cpos = p; } }
         if (!fresh) { sm_h[hist_len - 1u - got++] = int(cand); fresh = (cpos == 0u || got == hist_len); } if (!fresh) for (u32 k = 0u; k < hist_len - got; k++) sm_h[k] = -2 - int(k + got);
     }
-    __syncwarp(); if (c >= width) return; u64 base = (u64(s) * hist_len) * width + c;
+    __syncwarp(); TESSERA_PDL_GO(); if (c >= width) return; u64 base = (u64(s) * hist_len) * width + c;
     if (hist_len == 3u) cc_st_st3(keep, base, width, cc_ld_hist(sm_h[0], x, st, base, width, c, x_bf), cc_ld_hist(sm_h[1], x, st, base, width, c, x_bf), cc_ld_hist(sm_h[2], x, st, base, width, c, x_bf));
     else for (u32 k = 0u; k < hist_len; k++) cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_h[k], x, st, base, width, c, x_bf));
 }
 TESSERA_FN void cc_commit_body(const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ pos, const float* st, float* keep, u32 rows, u32 seqs, u32 width, u32 hist_len) {
-    bool x_bf = ((hist_len >> 8u) & 1u) != 0u; hist_len &= 0xffu; if (rows == 0u) return; u32 cb_n = (width + 127u) >> 7u, tid = threadIdx.x;
+    TESSERA_PDL_WAIT();
+    bool x_bf = ((hist_len >> 8u) & 1u) != 0u; hist_len &= 0xffu; if (rows == 0u) { TESSERA_PDL_GO(); return; } u32 cb_n = (width + 127u) >> 7u, tid = threadIdx.x;
     if (rows == 1u) {
-        u32 s, c; if (!cc_row1_loc(slots, seqs, width, cb_n, tid, s, c)) return; u32 p0 = pos[0]; u64 base = (u64(s) * hist_len) * width + c; float4 cur = cc_ld4(x, u64(c), x_bf);
+        u32 s, c; if (!cc_row1_loc(slots, seqs, width, cb_n, tid, s, c)) { TESSERA_PDL_GO(); return; } u32 p0 = pos[0]; u64 base = (u64(s) * hist_len) * width + c; float4 cur = cc_ld4(x, u64(c), x_bf);
+        TESSERA_PDL_GO();
         if (hist_len == 3u) { cc_st_st3(keep, base, width, p0 ? cc_ld_f4(st + base + width) : cc_z4(), p0 ? cc_ld_f4(st + base + 2ull * width) : cc_z4(), cur); return; }
         for (u32 k = 0u; k + 1u < hist_len; k++) cc_st_f4(keep + base + u64(k) * width, p0 ? cc_ld_f4(st + base + u64(k + 1u) * width) : cc_z4()); cc_st_f4(keep + base + u64(hist_len - 1u) * width, cur); return;
     }
-    u32 cb = blockIdx.x % cb_n, s = blockIdx.x / cb_n; if (s >= seqs) return; __shared__ u32 sm_r[CC_ROWS_MAX], sm_p[CC_ROWS_MAX]; __shared__ int sm_h[CC_MAX_HIST];
-    u32 n_hit = cc_scan_rows(slots, pos, rows, s, tid, sm_r, sm_p); if (n_hit != 0u) cc_commit_core(x, st, keep, n_hit, tid, s, (cb * CC_ROWS_THREADS + tid) << 2u, width, hist_len, x_bf, sm_r, sm_p, sm_h);
+    u32 cb = blockIdx.x % cb_n, s = blockIdx.x / cb_n; if (s >= seqs) { TESSERA_PDL_GO(); return; } __shared__ u32 sm_r[CC_ROWS_MAX], sm_p[CC_ROWS_MAX]; __shared__ int sm_h[CC_MAX_HIST];
+    u32 n_hit = cc_scan_rows(slots, pos, rows, s, tid, sm_r, sm_p); if (n_hit != 0u) cc_commit_core(x, st, keep, n_hit, tid, s, (cb * CC_ROWS_THREADS + tid) << 2u, width, hist_len, x_bf, sm_r, sm_p, sm_h); else TESSERA_PDL_GO();
 }
 template <bool W_BF16, bool DYNAMIC>
 TESSERA_FN void cc_rows_body(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots, const u32* __restrict__ pos, const float* __restrict__ res, const float* st, float* __restrict__ out, float* keep, float scale, u32 rows, u32 seqs, u32 width, u32 taps, u32 dil, u32 post, u32 mode) {
-    if (rows == 0u) return; u32 io = post >> 8u; post &= 0xffu; bool x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u; u32 cb_n = (width + 127u) >> 7u, tid = threadIdx.x, hist_len = (taps - 1u) * dil;
+    bool early = ((post >> 24u) & 1u) != 0u; u32 io = (post >> 8u) & 0xffu; post &= 0xffu;
+    if (rows == 0u) { TESSERA_PDL_WAIT(); TESSERA_PDL_GO(); return; } bool x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u; u32 cb_n = (width + 127u) >> 7u, tid = threadIdx.x, hist_len = (taps - 1u) * dil;
+    u32 c_pre = ((blockIdx.x % cb_n) * CC_ROWS_THREADS + tid) << 2u; float4 w0, w1, w2, w3;
+    bool pre_w = (!DYNAMIC && early && mode != 2u && taps == 4u && dil == 1u && c_pre < width);
+    if constexpr (!DYNAMIC) if (pre_w) cc_ld_w4<W_BF16>(w, u64(c_pre), w0, w1, w2, w3);
+    TESSERA_PDL_WAIT();
     if (rows == 1u && mode != 2u && taps == 4u && dil == 1u) {
-        u32 s, c; if (!cc_row1_loc(slots, seqs, width, cb_n, tid, s, c)) return; u64 base = (u64(s) * 3ull) * width + c; float4 w0, w1, w2, w3, h0, h1, h2, cur = cc_ld4(x, u64(c), x_bf);
-        cc_ld_w4<W_BF16>(w, u64(c), w0, w1, w2, w3); cc_ld_st3(st, base, width, pos[0] != 0u, h0, h1, h2); cc_st4(out, u64(c), cc_post_cur(cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3), cur, res, u64(c), scale, post, io), out_bf); if (mode == 0u) cc_st_st3(keep, base, width, h1, h2, cur); return;
+        u32 s, c; if (!cc_row1_loc(slots, seqs, width, cb_n, tid, s, c)) { TESSERA_PDL_GO(); return; } u64 base = (u64(s) * 3ull) * width + c; float4 h0, h1, h2, cur = cc_ld4(x, u64(c), x_bf);
+        if (!pre_w) cc_ld_w4<W_BF16>(w, u64(c), w0, w1, w2, w3); cc_ld_st3(st, base, width, pos[0] != 0u, h0, h1, h2);
+        float4 y = cc_post_cur(cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3), cur, res, u64(c), scale, post, io);
+        TESSERA_PDL_GO(); cc_st4(out, u64(c), y, out_bf); if (mode == 0u) cc_st_st3(keep, base, width, h1, h2, cur); return;
     }
-    bool c1 = (gridDim.x == cb_n && rows == 1u); u32 cb = c1 ? blockIdx.x : (blockIdx.x % cb_n), s = c1 ? slots[0] : (blockIdx.x / cb_n); if (s >= seqs) return;
+    bool c1 = (gridDim.x == cb_n && rows == 1u); u32 cb = c1 ? blockIdx.x : (blockIdx.x % cb_n), s = c1 ? slots[0] : (blockIdx.x / cb_n); if (s >= seqs) { TESSERA_PDL_GO(); return; }
     __shared__ u32 sm_r[CC_ROWS_MAX], sm_p[CC_ROWS_MAX]; __shared__ int sm_h[CC_MAX_HIST];
-    u32 n_hit = cc_scan_rows(slots, pos, rows, s, tid, sm_r, sm_p); if (n_hit == 0u) return; u32 c = (cb * CC_ROWS_THREADS + tid) << 2u;
+    u32 n_hit = cc_scan_rows(slots, pos, rows, s, tid, sm_r, sm_p); if (n_hit == 0u) { TESSERA_PDL_GO(); return; } u32 c = (cb * CC_ROWS_THREADS + tid) << 2u;
     if (mode == 2u) { cc_commit_core(x, st, keep, n_hit, tid, s, c, width, hist_len, x_bf, sm_r, sm_p, sm_h); return; }
     u64 base = (u64(s) * hist_len) * width + c;
     if (taps == 4u && dil == 1u) {
-        bool fm = (!DYNAMIC && n_hit <= 32u) && __all_sync(0xFFFFFFFFu, (tid >= n_hit) || tid == 0u || (sm_p[tid] != 0u && sm_p[tid] != sm_p[tid - 1u])); if (c >= width) return;
-        float4 w0, w1, w2, w3, h0, h1, h2; if constexpr (!DYNAMIC) cc_ld_w4<W_BF16>(w, u64(c), w0, w1, w2, w3); cc_ld_st3(st, base, width, sm_p[0] != 0u, h0, h1, h2);
+        bool fm = (!DYNAMIC && n_hit <= 32u) && __all_sync(0xFFFFFFFFu, (tid >= n_hit) || tid == 0u || (sm_p[tid] != 0u && sm_p[tid] != sm_p[tid - 1u])); if (c >= width) { TESSERA_PDL_GO(); return; }
+        float4 h0, h1, h2; if constexpr (!DYNAMIC) if (!pre_w) cc_ld_w4<W_BF16>(w, u64(c), w0, w1, w2, w3); cc_ld_st3(st, base, width, sm_p[0] != 0u, h0, h1, h2);
         if constexpr (!DYNAMIC) if (fm) {
-            if (x_bf && out_bf && post == 4u) { bool mb = (io & 8u) != 0u; u64 off = u64(sm_r[0]) * width + c; float4 cur = cc_ld_bf4(x, off); for (u32 i = 0u; i < n_hit; i++) { u64 noff = (i + 1u < n_hit) ? (u64(sm_r[i + 1u]) * width + c) : off; float4 nxt = (i + 1u < n_hit) ? cc_ld_bf4(x, noff) : cur, sum = cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3); cc_st_bf4(out, off, cc_silu4(mb ? cc_rnd4(sum) : sum)); h0 = h1; h1 = h2; h2 = cur; cur = nxt; off = noff; } }
-            else for (u32 i = 0u; i < n_hit; i++) { u64 off = u64(sm_r[i]) * width + c; float4 cur = cc_ld4(x, off, x_bf); cc_st4(out, off, cc_post_cur(cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3), cur, res, off, scale, post, io), out_bf); h0 = h1; h1 = h2; h2 = cur; }
+            if (x_bf && out_bf && post == 4u) { bool mb = (io & 8u) != 0u; u64 off = u64(sm_r[0]) * width + c; float4 cur = cc_ld_bf4(x, off); for (u32 i = 0u; i < n_hit; i++) { u64 noff = (i + 1u < n_hit) ? (u64(sm_r[i + 1u]) * width + c) : off; float4 nxt = (i + 1u < n_hit) ? cc_ld_bf4(x, noff) : cur, sum = cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3), y = cc_silu4(mb ? cc_rnd4(sum) : sum); if (i + 1u == n_hit) TESSERA_PDL_GO(); cc_st_bf4(out, off, y); h0 = h1; h1 = h2; h2 = cur; cur = nxt; off = noff; } }
+            else for (u32 i = 0u; i < n_hit; i++) { u64 off = u64(sm_r[i]) * width + c; float4 cur = cc_ld4(x, off, x_bf), y = cc_post_cur(cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3), cur, res, off, scale, post, io); if (i + 1u == n_hit) TESSERA_PDL_GO(); cc_st4(out, off, y, out_bf); h0 = h1; h1 = h2; h2 = cur; }
             if (mode == 0u) cc_st_st3(keep, base, width, h0, h1, h2); return;
         }
         u32 prev = 0u; float4 last = cc_z4();
-        for (u32 i = 0u; i < n_hit; i++) { u32 r = sm_r[i], p = sm_p[i]; if (i > 0u && p == 0u && prev != 0u) h0 = h1 = h2 = cc_z4(); u64 off = u64(r) * width + c; if (i == 0u || p != prev) { if constexpr (DYNAMIC) cc_ld_w4<W_BF16>(w, off, w0, w1, w2, w3); float4 cur = cc_ld4(x, off, x_bf); last = cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3); h0 = h1; h1 = h2; h2 = cur; prev = p; cc_st4(out, off, cc_post_cur(last, cur, res, off, scale, post, io), out_bf); } else cc_st4(out, off, cc_post4(last, x, res, off, scale, post, io), out_bf); }
+        for (u32 i = 0u; i < n_hit; i++) { u32 r = sm_r[i], p = sm_p[i]; if (i > 0u && p == 0u && prev != 0u) h0 = h1 = h2 = cc_z4(); u64 off = u64(r) * width + c; if (i == 0u || p != prev) { if constexpr (DYNAMIC) cc_ld_w4<W_BF16>(w, off, w0, w1, w2, w3); float4 cur = cc_ld4(x, off, x_bf); last = cc_tap4(h0, h1, h2, cur, w0, w1, w2, w3); h0 = h1; h1 = h2; h2 = cur; prev = p; float4 y = cc_post_cur(last, cur, res, off, scale, post, io); if (i + 1u == n_hit) TESSERA_PDL_GO(); cc_st4(out, off, y, out_bf); } else { float4 y = cc_post4(last, x, res, off, scale, post, io); if (i + 1u == n_hit) TESSERA_PDL_GO(); cc_st4(out, off, y, out_bf); } }
         if (mode == 0u) cc_st_st3(keep, base, width, h0, h1, h2); return;
     }
     u32 prev = 0u; float4 last = cc_z4();
     for (u32 i = 0u; i < n_hit; i++) {
         u32 r = sm_r[i], p = sm_p[i]; if (tid == 0u && (i == 0u || (p == 0u && prev != 0u))) for (u32 k = 0u; k < hist_len; k++) sm_h[k] = (p == 0u) ? -1 : (-2 - int(k)); __syncwarp(); u64 off = u64(r) * width + c;
         if (i == 0u || p != prev) { if (c < width) { u64 wc = DYNAMIC ? off : u64(c); float4 sum = cc_z4(); for (u32 j = 0u; j + 1u < taps; j++) sum = cc_fma4(cc_ld_hist(sm_h[j * dil], x, st, base, width, c, x_bf), cc_ld_wt<W_BF16>(w, wc, taps, j), sum); last = cc_fma4(cc_ld4(x, off, x_bf), cc_ld_wt<W_BF16>(w, wc, taps, taps - 1u), sum); } __syncwarp(); if (tid == 0u) { for (u32 k = 0u; k + 1u < hist_len; k++) sm_h[k] = sm_h[k + 1u]; sm_h[hist_len - 1u] = int(r); } prev = p; }
+        if (i + 1u == n_hit) TESSERA_PDL_GO();
         if (c < width) cc_st4(out, off, cc_post4(last, x, res, off, scale, post, io), out_bf);
     }
     if (mode == 0u) { __syncwarp(); if (c < width) for (u32 k = 0u; k < hist_len; k++) cc_st_f4(keep + base + u64(k) * width, cc_ld_hist(sm_h[k], x, st, base, width, c, x_bf)); }
 }
-// Single-slot monotonic row detector for tri-walk tile split.
+// Register-only 4-entry backward warp resolver for causal lag history.
+TESSERA_FN bool cc_step4(u32 r, u32 p, u32& k0, u32& k1, u32& k2, u32& k3, u32& got, u32& cand, u32& cpos, bool& have, bool& fresh) {
+    if (!have) { have = true; cand = r; cpos = p; return false; } if (p == cpos) { cand = r; return false; }
+    if (got == 0u) k3 = cand; else if (got == 1u) k2 = cand; else if (got == 2u) k1 = cand; else k0 = cand;
+    got++; if (cpos == 0u || got == 4u) { fresh = true; have = false; return true; } cand = r; cpos = p; return false;
+}
+TESSERA_FN void cc_scan4(const u32* slp, const u32* psp, u32 limit, u32 s, u32 lane, bool init_have, u32 init_cand, u32 init_cpos, u32& k0, u32& k1, u32& k2, u32& k3) {
+    k0 = CC_KZ; k1 = CC_KZ; k2 = CC_KZ; k3 = CC_KZ; u32 got = 0u, cand = init_cand, cpos = init_cpos; bool have = init_have, fresh = false;
+    for (u32 rem = limit; rem > 0u && !fresh;) {
+        u32 chunk = (rem >= 32u) ? 32u : rem, b = rem - chunk; rem = b; u32 idx = b + lane;
+        bool hs = (lane < chunk) && (slp[idx] == s); u32 sm = __ballot_sync(0xFFFFFFFFu, hs); if (sm == 0u) continue;
+        u32 pl = hs ? psp[idx] : 0u;
+        while (sm != 0u) { u32 bit = 31u - u32(__clz(sm)); sm &= ~(1u << bit); if (cc_step4(b + bit, __shfl_sync(0xFFFFFFFFu, pl, int(bit)), k0, k1, k2, k3, got, cand, cpos, have, fresh)) break; }
+    }
+    if (!fresh && have) { if (got == 0u) k3 = cand; else if (got == 1u) k2 = cand; else if (got == 2u) k1 = cand; else k0 = cand; got++; fresh = (cpos == 0u || got == 4u); }
+    if (!fresh) { if (got == 1u) { k2 = CC_KS2; k1 = CC_KS1; k0 = CC_KS0; } else if (got == 2u) { k1 = CC_KS2; k0 = CC_KS1; } else if (got == 3u) k0 = CC_KS2; }
+}
+TESSERA_FN float4 cc_ld_tag4(u32 k, const float* x, const float* st, u64 stb, u32 width, u32 c, bool x_bf, bool on, bool oks = true) {
+    if (!on || k == CC_KZ) return cc_z4();
+    if (k == CC_KS0) return oks ? cc_ld_f4(st + stb) : cc_z4();
+    if (k == CC_KS1) return oks ? cc_ld_f4(st + stb + width) : cc_z4();
+    if (k == CC_KS2) return oks ? cc_ld_f4(st + stb + 2ull * width) : cc_z4();
+    return cc_ld4(x, u64(k) * width + c, x_bf);
+}
+TESSERA_FN bool cc_step3(u32 r, u32 p, u32& k0, u32& k1, u32& k2, u32& got, u32& cand, u32& cpos, bool& have, bool& fresh) {
+    if (!have) { have = true; cand = r; cpos = p; return false; } if (p == cpos) { cand = r; return false; }
+    if (got == 0u) k2 = cand; else if (got == 1u) k1 = cand; else k0 = cand;
+    got++; if (cpos == 0u || got == 3u) { fresh = true; have = false; return true; } cand = r; cpos = p; return false;
+}
+TESSERA_FN void cc_fin3(u32& k0, u32& k1, u32& k2, u32 got, u32 cand, u32 cpos, bool have, bool fresh) {
+    if (!fresh && have) { if (got == 0u) k2 = cand; else if (got == 1u) k1 = cand; else k0 = cand; got++; fresh = (cpos == 0u || got == 3u); }
+    if (!fresh) { if (got == 1u) { k0 = CC_KS1; k1 = CC_KS2; } else if (got == 2u) k0 = CC_KS2; }
+}
+TESSERA_FN bool cc_scan_exact(const u32* slp, const u32* psp, u32 rows, u32 s, u32 lane, u32& k0, u32& k1, u32& k2) {
+    k0 = CC_KZ; k1 = CC_KZ; k2 = CC_KZ; u32 got = 0u, cand = 0u, cpos = 0u; bool have = false, fresh = false;
+    for (u32 rem = rows; rem > 0u && !fresh;) {
+        u32 chunk = (rem >= 32u) ? 32u : rem, b = rem - chunk; rem = b; u32 idx = b + lane;
+        bool hs = (lane < chunk) && (slp[idx] == s); u32 sm = __ballot_sync(0xFFFFFFFFu, hs); if (sm == 0u) continue;
+        u32 pl = hs ? psp[idx] : 0u;
+        while (sm != 0u) { u32 bit = 31u - u32(__clz(sm)); sm &= ~(1u << bit); if (cc_step3(b + bit, __shfl_sync(0xFFFFFFFFu, pl, int(bit)), k0, k1, k2, got, cand, cpos, have, fresh)) break; }
+    }
+    if (!have && got == 0u) return false;
+    cc_fin3(k0, k1, k2, got, cand, cpos, have, fresh); return true;
+}
+TESSERA_FN bool cc_scan_bucket(const u32* slp, const u32* psp, u32 rows, u32 seqs, u32 iy, u32 lane, u32 tgt, u32 skip, u32& os, u32& k0, u32& k1, u32& k2, u32& ns) {
+    k0 = CC_KZ; k1 = CC_KZ; k2 = CC_KZ; os = tgt; ns = ~0u; u32 got = 0u, cand = 0u, cpos = 0u; bool have = false, fresh = false;
+    for (u32 rem = rows; rem > 0u;) {
+        u32 chunk = (rem >= 32u) ? 32u : rem, b = rem - chunk; rem = b; u32 idx = b + lane, sl = (lane < chunk) ? slp[idx] : ~0u;
+        bool hy = (sl < seqs) && ((sl & (CC_TRI_MAX_Y - 1u)) == iy); u32 bm = __ballot_sync(0xFFFFFFFFu, hy); if (bm == 0u) continue;
+        if (os == ~0u) os = __shfl_sync(0xFFFFFFFFu, sl, int(31u - u32(__clz(bm))));
+        u32 om = __ballot_sync(0xFFFFFFFFu, hy && (sl != os));
+        if (!fresh) {
+            u32 sm = bm & ~om;
+            if (sm != 0u) {
+                u32 pl = ((sm >> lane) & 1u) ? psp[idx] : 0u;
+                while (sm != 0u) { u32 bit = 31u - u32(__clz(sm)); sm &= ~(1u << bit); if (cc_step3(b + bit, __shfl_sync(0xFFFFFFFFu, pl, int(bit)), k0, k1, k2, got, cand, cpos, have, fresh)) break; }
+            }
+        }
+        if (om != 0u) { bool io = hy && ((tgt == ~0u) ? (sl != os) : (sl > tgt && sl != skip)); u32 mo = cc_wmin(io ? sl : ~0u); if (mo < ns) ns = mo; }
+    }
+    if (os == ~0u || (!have && got == 0u)) return false;
+    cc_fin3(k0, k1, k2, got, cand, cpos, have, fresh); return true;
+}
+TESSERA_FN float4 cc_ld_cm4(u32 k, const float* x, const float* st, u64 stb, u32 wd, u32 c, bool x_bf) {
+    if (k == CC_KZ) return cc_z4();
+    if (k == CC_KS1) return cc_ld_f4(st + stb + wd);
+    if (k == CC_KS2) return cc_ld_f4(st + stb + 2ull * wd);
+    return cc_ld4(x, u64(k) * wd + c, x_bf);
+}
+TESSERA_FN void cc_wr_st4(const float* x, float* st, u32 s, u32 c, u32 wd, bool x_bf, u32 k0, u32 k1, u32 k2) {
+    if (c >= wd) return; u64 base = (u64(s) * 3ull) * wd + c;
+    float4 a0 = cc_ld_cm4(k0, x, st, base, wd, c, x_bf), a1 = cc_ld_cm4(k1, x, st, base, wd, c, x_bf), a2 = cc_ld_cm4(k2, x, st, base, wd, c, x_bf);
+    cc_st_st3(st, base, wd, a0, a1, a2);
+}
+template <bool W_BF16>
+TESSERA_FN void cc_tri_tile(const float* __restrict__ x, float* __restrict__ out, const CcTap4<W_BF16>& t4, float4 h0, float4 h1, float4 h2, float eps, float scale, u32 width, u32 rms_dim, u32 io, u32 r0, u32 rn, u32 c, bool on) {
+    bool x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u; u64 off = u64(r0) * width + c;
+    if (x_bf && out_bf) {
+        uint2 cpk = on ? cc_ld_bf4_raw(x, off) : make_uint2(0u, 0u);
+        for (u32 rt = 0u; rt < rn; rt++) {
+            u64 noff = off + width; uint2 npk = (rt + 1u < rn && on) ? cc_ld_bf4_raw(x, noff) : cpk;
+            float4 cur = on ? cc_unpack_bf4(cpk) : cc_z4(), y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io);
+            if (rt + 1u == rn) TESSERA_PDL_GO(); if (on) cc_st_bf4(out, off, y);
+            h0 = h1; h1 = h2; h2 = cur; cpk = npk; off = noff;
+        }
+        return;
+    }
+    for (u32 rt = 0u; rt < rn; rt++, off += width) {
+        float4 cur = on ? cc_ld4(x, off, x_bf) : cc_z4(), y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io);
+        if (rt + 1u == rn) TESSERA_PDL_GO(); if (on) cc_st4(out, off, y, out_bf);
+        h0 = h1; h1 = h2; h2 = cur;
+    }
+}
+// Row-tiled multi-sequence tri-walk peek kernel with zero shared memory.
+template <bool W_BF16>
+TESSERA_FN void cc_tri_walk_peek(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slp, const u32* __restrict__ psp, const float* st, float* __restrict__ out, float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 io, bool early, u32 lb) {
+    u32 r0 = blockIdx.y * CC_PEEK_RT;
+    if (r0 >= rows) { TESSERA_PDL_WAIT(); TESSERA_PDL_GO(); return; }
+    u32 rn = (rows - r0 < CC_PEEK_RT) ? (rows - r0) : CC_PEEK_RT, lane = threadIdx.x, c = (lb * CC_ROWS_THREADS + lane) << 2u;
+    bool on = (c < width), x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u;
+    CcTap4<W_BF16> t4{}; if (early && on) t4.load(w, u64(c));
+    TESSERA_PDL_WAIT();
+    if (!early && on) t4.load(w, u64(c));
+    u32 s0 = slp[r0], p0 = psp[r0];
+    bool ok_tile = (s0 < seqs) && (0xFFFFFFFFu - p0 >= rn - 1u);
+    if (ok_tile) { bool ok_l = (lane >= rn) || (slp[r0 + lane] == s0 && psp[r0 + lane] == p0 + lane); ok_tile = (__all_sync(0xFFFFFFFFu, ok_l) != 0); }
+    if (ok_tile) {
+        bool ok_prev = (r0 >= 3u) && (p0 >= 3u);
+        if (ok_prev) {
+            bool ok_p = (lane >= 3u) || (slp[r0 - 3u + lane] == s0 && psp[r0 - 3u + lane] == p0 - 3u + lane);
+            if (lane == 3u && r0 > 3u) ok_p = (slp[r0 - 4u] == s0 && psp[r0 - 4u] != p0 - 3u);
+            ok_prev = (__all_sync(0xFFFFFFFFu, ok_p) != 0);
+        }
+        float4 h0, h1, h2; bool run_fast = ok_prev;
+        if (ok_prev) {
+            h0 = on ? cc_ld4(x, u64(r0 - 3u) * width + c, x_bf) : cc_z4();
+            h1 = on ? cc_ld4(x, u64(r0 - 2u) * width + c, x_bf) : cc_z4();
+            h2 = on ? cc_ld4(x, u64(r0 - 1u) * width + c, x_bf) : cc_z4();
+        } else {
+            u32 k0, k1, k2, k3; cc_scan4(slp, psp, r0, s0, lane, true, r0, p0, k0, k1, k2, k3);
+            if (k3 == r0) { run_fast = true; u64 stb = (u64(s0) * 3ull) * width + c; h0 = cc_ld_tag4(k0, x, st, stb, width, c, x_bf, on); h1 = cc_ld_tag4(k1, x, st, stb, width, c, x_bf, on); h2 = cc_ld_tag4(k2, x, st, stb, width, c, x_bf, on); }
+        }
+        if (run_fast) { cc_tri_tile<W_BF16>(x, out, t4, h0, h1, h2, eps, scale, width, rms_dim, io, r0, rn, c, on); return; }
+    }
+    for (u32 rt = 0u; rt < rn; rt++) {
+        u32 r = r0 + rt, s = slp[r]; if (s >= seqs) { if (rt + 1u == rn) TESSERA_PDL_GO(); continue; }
+        u32 k0, k1, k2, k3; cc_scan4(slp, psp, r, s, lane, true, r, psp[r], k0, k1, k2, k3);
+        u64 stb = (u64(s) * 3ull) * width + c, off = u64(r) * width + c;
+        float4 h0 = cc_ld_tag4(k0, x, st, stb, width, c, x_bf, on), h1 = cc_ld_tag4(k1, x, st, stb, width, c, x_bf, on), h2 = cc_ld_tag4(k2, x, st, stb, width, c, x_bf, on), cur = cc_ld_tag4(k3, x, st, stb, width, c, x_bf, on);
+        float4 y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io);
+        if (rt + 1u == rn) TESSERA_PDL_GO(); if (on) cc_st4(out, off, y, out_bf);
+    }
+}
+// Single-slot monotonic row detector for tri-walk store split.
 TESSERA_FN u32 cc_tri_dense(const u32* slots, const u32* pos, u32 rows, u32 seqs, u32& s0) {
     if (!rows || gridDim.y < 2u) return 0u; s0 = slots[0]; if (s0 >= seqs || slots[rows - 1u] != s0) return 0u;
     u64 st = pos[0], la = pos[rows - 1u]; if (la < st || la - st >= rows) return 0u; u32 cnt = u32(la - st + 1u); if (cnt < 6u) return 0u;
     for (u64 b = 0ull; b < rows; b += CC_ROWS_THREADS) { u64 r = b + threadIdx.x, p = (r < cnt) ? (st + r) : la; if (__ballot_sync(0xFFFFFFFFu, (r < rows) && (slots[r] != s0 || pos[r] != p))) return 0u; } return cnt;
 }
-template <bool W_BF16, bool PEEK>
-TESSERA_FN void cc_tri_walk(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots, const u32* __restrict__ pos, float* st, float* __restrict__ out, float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 io, u32 lb) {
-    if (rows == 0u) return; bool x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u; u32 lane = threadIdx.x, c = (lb * CC_ROWS_THREADS + lane) << 2u; bool on = (c < width); u32 s0 = 0u, cnt = cc_tri_dense(slots, pos, rows, seqs, s0);
+// Pipelined per-slot tri-walk store kernel with split PDL.
+template <bool W_BF16>
+TESSERA_FN void cc_tri_walk_store(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slots, const u32* __restrict__ pos, float* st, float* __restrict__ out, float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 io, bool early, u32 lb) {
+    if (rows == 0u) { TESSERA_PDL_WAIT(); TESSERA_PDL_GO(); return; }
+    bool x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u; u32 lane = threadIdx.x, c = (lb * CC_ROWS_THREADS + lane) << 2u; bool on = (c < width);
+    CcTap4<W_BF16> t4{}; if (early && on) t4.load(w, u64(c));
+    TESSERA_PDL_WAIT();
+    u32 s0 = 0u, cnt = cc_tri_dense(slots, pos, rows, seqs, s0);
     if (cnt != 0u) {
-        u32 ay = min(gridDim.y, cnt / 3u); if (blockIdx.y >= ay) return; u64 base = (u64(s0) * 3ull) * width + c, first = u64(cnt) * blockIdx.y / ay, end = u64(cnt) * (blockIdx.y + 1u) / ay; u32 p0 = pos[0];
+        u32 ay = min(gridDim.y, cnt / 3u); if (blockIdx.y >= ay) { TESSERA_PDL_GO(); return; }
+        if (!early && on) t4.load(w, u64(c));
+        u64 base = (u64(s0) * 3ull) * width + c, first = u64(cnt) * blockIdx.y / ay, end = u64(cnt) * (blockIdx.y + 1u) / ay; u32 p0 = pos[0];
         auto h_ld = [&](u32 j) { return !on ? cc_z4() : (first ? cc_ld4(x, (first - 3ull + j) * width + c, x_bf) : (p0 ? cc_ld_f4(st + base + u64(j) * width) : cc_z4())); };
-        float4 h0 = h_ld(0u), h1 = h_ld(1u), h2 = h_ld(2u), y = cc_z4(); CcTap4<W_BF16> t4{}; if (on) t4.load(w, u64(c));
-        for (u64 r = first; r < end; r++) { u64 off = r * width + c; float4 cur = on ? cc_ld4(x, off, x_bf) : cc_z4(); y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io); if (on) cc_st4(out, off, y, out_bf); h0 = h1; h1 = h2; h2 = cur; }
+        float4 h0 = h_ld(0u), h1 = h_ld(1u), h2 = h_ld(2u), y = cc_z4(); u64 off = first * width + c;
+        uint2 cpk = (on && x_bf && first < end) ? cc_ld_bf4_raw(x, off) : make_uint2(0u, 0u);
+        for (u64 r = first; r < end; r++) {
+            u64 noff = off + width; uint2 npk = (r + 1ull < end && on && x_bf) ? cc_ld_bf4_raw(x, noff) : cpk;
+            float4 cur = on ? (x_bf ? cc_unpack_bf4(cpk) : cc_ld4(x, off, false)) : cc_z4();
+            y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io);
+            if (r + 1ull == end && first != 0ull && end != cnt) TESSERA_PDL_GO();
+            if (on) cc_st4(out, off, y, out_bf);
+            h0 = h1; h1 = h2; h2 = cur; cpk = npk; off = noff;
+        }
         if (end == cnt && on) for (u64 r = end; r < rows; r++) cc_st4(out, r * width + c, y, out_bf);
-        if constexpr (!PEEK) if (first == 0ull && on) cc_st_st3(st, base, width, cc_ld4(x, u64(cnt - 3u) * width + c, x_bf), cc_ld4(x, u64(cnt - 2u) * width + c, x_bf), cc_ld4(x, u64(cnt - 1u) * width + c, x_bf));
+        if (first == 0ull || end == cnt) TESSERA_PDL_GO();
+        if (first == 0ull && on) cc_st_st3(st, base, width, cc_ld4(x, u64(cnt - 3u) * width + c, x_bf), cc_ld4(x, u64(cnt - 2u) * width + c, x_bf), cc_ld4(x, u64(cnt - 1u) * width + c, x_bf));
         return;
     }
-    u32 s = blockIdx.y; if (s >= seqs) return; u64 base = (u64(s) * 3ull) * width + c; CcTap4<W_BF16> t4{}; float4 h0 = cc_z4(), h1 = cc_z4(), h2 = cc_z4(), y = cc_z4(); u32 prev = 0u; bool seen = false;
+    u32 s = blockIdx.y; if (s >= seqs) { TESSERA_PDL_GO(); return; } u64 base = (u64(s) * 3ull) * width + c;
+    float4 h0 = cc_z4(), h1 = cc_z4(), h2 = cc_z4(), y = cc_z4(); u32 prev = 0u; bool seen = false;
     for (u64 b = 0ull; b < rows; b += CC_ROWS_THREADS) {
-        u64 idx = b + lane; bool hit = (idx < rows) && (slots[idx] == s); u32 mask = __ballot_sync(0xFFFFFFFFu, hit); if (mask == 0u) continue; u32 pl = hit ? pos[idx] : 0u;
-        while (mask != 0u) { u32 ol = u32(__ffs(mask) - 1); mask &= mask - 1u; u64 r = b + u64(ol), off = r * width + c; u32 p = __shfl_sync(0xFFFFFFFFu, pl, int(ol)); if (seen && p == prev) { if (on) cc_st4(out, off, y, out_bf); continue; } if (!seen && on) { t4.load(w, u64(c)); cc_ld_st3(st, base, width, p != 0u, h0, h1, h2); } if (p == 0u) h0 = h1 = h2 = cc_z4(); float4 cur = on ? cc_ld4(x, off, x_bf) : cc_z4(); y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io); if (on) cc_st4(out, off, y, out_bf); h0 = h1; h1 = h2; h2 = cur; prev = p; seen = true; }
+        u64 idx = b + lane; bool hit = (idx < rows) && (slots[idx] == s); u32 mask = __ballot_sync(0xFFFFFFFFu, hit); if (mask == 0u) continue;
+        u32 pl = hit ? pos[idx] : 0u, ol = u32(__ffs(mask) - 1); mask &= mask - 1u; u64 r = b + u64(ol), off = r * width + c; u32 p = __shfl_sync(0xFFFFFFFFu, pl, int(ol));
+        if (!seen && on) { if (!early) t4.load(w, u64(c)); cc_ld_st3(st, base, width, p != 0u, h0, h1, h2); }
+        uint2 cpk = (on && x_bf) ? cc_ld_bf4_raw(x, off) : make_uint2(0u, 0u);
+        for (;;) {
+            u32 nol = 0u, np = 0u; u64 noff = off; uint2 npk = cpk; bool has_nxt = (mask != 0u);
+            if (has_nxt) { nol = u32(__ffs(mask) - 1); mask &= mask - 1u; noff = (b + u64(nol)) * width + c; np = __shfl_sync(0xFFFFFFFFu, pl, int(nol)); if (on && x_bf) npk = cc_ld_bf4_raw(x, noff); }
+            if (seen && p == prev) { if (on) cc_st4(out, off, y, out_bf); }
+            else { if (p == 0u) h0 = h1 = h2 = cc_z4(); float4 cur = on ? (x_bf ? cc_unpack_bf4(cpk) : cc_ld4(x, off, false)) : cc_z4(); y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io); if (on) cc_st4(out, off, y, out_bf); h0 = h1; h1 = h2; h2 = cur; prev = p; seen = true; }
+            if (!has_nxt) break;
+            off = noff; p = np; cpk = npk;
+        }
     }
-    if constexpr (!PEEK) if (seen && on) cc_st_st3(st, base, width, h0, h1, h2);
+    TESSERA_PDL_GO();
+    if (seen && on) cc_st_st3(st, base, width, h0, h1, h2);
 }
-TESSERA_FN void cc_tri_commit(const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ pos, float* st, u32 rows, u32 seqs, u32 width, u32 io, u32 lb, u32 s) {
-    if (s >= seqs || rows == 0u) return; bool x_bf = (io & 1u) != 0u; u32 lane = threadIdx.x, c = (lb * CC_ROWS_THREADS + lane) << 2u; constexpr u64 KZ = ~0ull, KS1 = ~1ull, KS2 = ~2ull; u64 k0 = KZ, k1 = KZ, k2 = KZ; u32 prev = 0u; bool seen = false;
-    for (u64 b = 0ull; b < rows; b += CC_ROWS_THREADS) { u64 idx = b + lane; bool hit = (idx < rows) && (slots[idx] == s); u32 mask = __ballot_sync(0xFFFFFFFFu, hit); if (mask == 0u) continue; u32 pl = hit ? pos[idx] : 0u; while (mask != 0u) { u32 ol = u32(__ffs(mask) - 1); mask &= mask - 1u; u64 r = b + u64(ol); u32 p = __shfl_sync(0xFFFFFFFFu, pl, int(ol)); if (seen && p == prev) continue; if (!seen && p != 0u) { k1 = KS1; k2 = KS2; } if (p == 0u) k0 = k1 = k2 = KZ; k0 = k1; k1 = k2; k2 = r; prev = p; seen = true; } }
-    if (!seen || c >= width) return; u64 base = (u64(s) * 3ull) * width + c; auto ld = [&](u64 k) { return (k == KZ) ? cc_z4() : (k == KS1 ? cc_ld_f4(st + base + width) : (k == KS2 ? cc_ld_f4(st + base + 2ull * width) : cc_ld4(x, k * width + c, x_bf))); }; cc_st_st3(st, base, width, ld(k0), ld(k1), ld(k2)); }
+// Compact-bucket backward commit kernel with split PDL.
+TESSERA_FN void cc_tri_commit(const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ pos, float* st, u32 rows, u32 seqs, u32 width, u32 io, u32 lb, u32 iy) {
+    TESSERA_PDL_WAIT();
+    if (iy >= seqs || rows == 0u) { TESSERA_PDL_GO(); return; }
+    bool x_bf = (io & 1u) != 0u, exact = (seqs <= CC_TRI_MAX_Y);
+    u32 lane = threadIdx.x, c = (lb * CC_ROWS_THREADS + lane) << 2u, tgt = exact ? iy : ~0u, fs = ~0u;
+    for (u32 pass = 0u;; pass++) {
+        u32 os = tgt, ns = ~0u, k0 = CC_KZ, k1 = CC_KZ, k2 = CC_KZ, got = 0u, cand = 0u, cpos = 0u; bool have = false, fresh = false;
+        for (u32 rem = rows; rem > 0u;) {
+            u32 chunk = (rem >= 32u) ? 32u : rem, b = rem - chunk; rem = b; u32 idx = b + lane, sl = (lane < chunk) ? slots[idx] : ~0u;
+            bool hy = exact ? (sl == iy) : ((sl < seqs) && ((sl & (CC_TRI_MAX_Y - 1u)) == iy));
+            u32 bm = __ballot_sync(0xFFFFFFFFu, hy); if (bm == 0u) continue;
+            if (os == ~0u) os = __shfl_sync(0xFFFFFFFFu, sl, int(31u - u32(__clz(bm))));
+            u32 om = exact ? 0u : __ballot_sync(0xFFFFFFFFu, hy && (sl != os));
+            if (!fresh) {
+                u32 sm = bm & ~om;
+                if (sm != 0u) {
+                    u32 pl = ((sm >> lane) & 1u) ? pos[idx] : 0u;
+                    while (sm != 0u) { u32 bit = 31u - u32(__clz(sm)); sm &= ~(1u << bit); if (cc_step3(b + bit, __shfl_sync(0xFFFFFFFFu, pl, int(bit)), k0, k1, k2, got, cand, cpos, have, fresh)) break; }
+                }
+            }
+            if (exact) { if (fresh) break; }
+            else if (om != 0u) { bool io2 = hy && ((tgt == ~0u) ? (sl != os) : (sl > tgt && sl != fs)); u32 mo = cc_wmin(io2 ? sl : ~0u); if (mo < ns) ns = mo; }
+        }
+        if (os == ~0u || (!have && got == 0u)) { TESSERA_PDL_GO(); return; }
+        cc_fin3(k0, k1, k2, got, cand, cpos, have, fresh);
+        if (pass == 0u) fs = os;
+        if (ns >= seqs) TESSERA_PDL_GO();
+        cc_wr_st4(x, st, os, c, width, x_bf, k0, k1, k2);
+        if (ns >= seqs) return;
+        tgt = ns;
+    }
+}
+// Pipelined tri-span prefill kernel with fast O(1)/uint4 state phase.
+template <bool W_BF16>
+TESSERA_FN void cc_tri_span_body(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ slp, const u32* __restrict__ psp, float* st, float* __restrict__ out, float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 io, bool early, u32 ph, u32 lb, u32 rb) {
+    bool x_bf = (io & 1u) != 0u, out_bf = (io & 4u) != 0u; u32 tid = threadIdx.x, lane = tid & 31u, c = (lb * CC_THREADS + tid) << 2u; bool on = (c < width);
+    if (ph != 0u) {
+        TESSERA_PDL_WAIT();
+        if (rb >= seqs || rows == 0u) { TESSERA_PDL_GO(); return; }
+        auto tail_ok = [&](u32 s) {
+            bool ok = false;
+            if (rows > 3u && slp[rows - 1u] == s && psp[rows - 1u] >= 3u) { u32 pl = psp[rows - 1u], idx = rows - 1u - tid; ok = (tid > 3u) || (slp[idx] == s && psp[idx] == pl - tid); }
+            if (!__syncthreads_and(ok)) return false;
+            TESSERA_PDL_GO();
+            if (on) cc_st_st3(st, (u64(s) * 3ull) * width + c, width, cc_ld4(x, u64(rows - 3u) * width + c, x_bf), cc_ld4(x, u64(rows - 2u) * width + c, x_bf), cc_ld4(x, u64(rows - 1u) * width + c, x_bf));
+            return true;
+        };
+        bool exact = (seqs <= CC_TRI_MAX_Y);
+        if (exact && tail_ok(rb)) return;
+        u32 b_min = ~0u, b_max = 0u;
+        auto upd = [&](u32 v) { if (exact ? (v == rb) : (v < seqs && (v & (CC_TRI_MAX_Y - 1u)) == rb)) { if (v < b_min) b_min = v; if (v > b_max) b_max = v; } };
+        if ((reinterpret_cast<u64>(slp) & 15ull) == 0ull) {
+            u32 vn = rows & ~3u;
+            for (u32 i = tid << 2u; i < vn; i += CC_THREADS << 2u) { uint4 sv = *reinterpret_cast<const uint4*>(slp + i); upd(sv.x); upd(sv.y); upd(sv.z); upd(sv.w); }
+            if (vn + tid < rows) upd(slp[vn + tid]);
+        } else {
+            for (u32 i = tid; i < rows; i += CC_THREADS) upd(slp[i]);
+        }
+        if (!__syncthreads_or(b_min != ~0u)) { TESSERA_PDL_GO(); return; }
+        __shared__ u32 sm[6];
+        u32 gmin = rb, gmax = rb;
+        if (!exact) {
+            b_min = cc_wmin(b_min); b_max = cc_wmax(b_max);
+            if (tid == 0u) { sm[0] = ~0u; sm[1] = 0u; }
+            prim::block_sync();
+            if (lane == 0u && b_min != ~0u) { atomicMin(&sm[0], b_min); atomicMax(&sm[1], b_max); }
+            prim::block_sync();
+            gmin = sm[0]; gmax = sm[1];
+            prim::block_sync();
+        }
+        if (gmin == gmax) {
+            if (!exact && tail_ok(gmin)) return;
+            if (tid < 32u) { u32 k0, k1, k2; bool ok = cc_scan_exact(slp, psp, rows, gmin, lane, k0, k1, k2); if (tid == 0u) { sm[0] = ok ? 1u : 0u; sm[2] = k0; sm[3] = k1; sm[4] = k2; } }
+            prim::block_sync(); TESSERA_PDL_GO();
+            if (sm[0] != 0u) cc_wr_st4(x, st, gmin, c, width, x_bf, sm[2], sm[3], sm[4]);
+            return;
+        }
+        u32 tgt = ~0u, fs = ~0u;
+        for (u32 pass = 0u;; pass++) {
+            if (tid < 32u) { u32 os, k0, k1, k2, ns; bool ok = cc_scan_bucket(slp, psp, rows, seqs, rb, lane, tgt, fs, os, k0, k1, k2, ns); if (tid == 0u) { sm[0] = ok ? 1u : 0u; sm[1] = os; sm[2] = k0; sm[3] = k1; sm[4] = k2; sm[5] = ns; } }
+            prim::block_sync(); if (sm[0] == 0u) { TESSERA_PDL_GO(); return; }
+            if (pass == 0u) fs = sm[1]; if (sm[5] >= seqs) TESSERA_PDL_GO();
+            cc_wr_st4(x, st, sm[1], c, width, x_bf, sm[2], sm[3], sm[4]);
+            if (sm[5] >= seqs) return; tgt = sm[5]; prim::block_sync();
+        }
+    }
+    u32 r0 = rb * CC_TRI_RT; if (r0 >= rows) { TESSERA_PDL_WAIT(); TESSERA_PDL_GO(); return; }
+    u32 rn = (rows - r0 < CC_TRI_RT) ? (rows - r0) : CC_TRI_RT;
+    CcTap4<W_BF16> t4{}; if (early && on) t4.load(w, u64(c));
+    TESSERA_PDL_WAIT();
+    if (!early && on) t4.load(w, u64(c));
+    u32 s0 = slp[r0], p0 = psp[r0];
+    bool ok_tile = (s0 < seqs) && (0xFFFFFFFFu - p0 >= rn - 1u);
+    if (ok_tile) for (u32 i = tid; i < rn; i += CC_THREADS) if (slp[r0 + i] != s0 || psp[r0 + i] != p0 + i) ok_tile = false;
+    bool ok_prev = ok_tile && (r0 >= 3u) && (p0 >= 3u);
+    if (ok_prev) {
+        if (tid < 3u && (slp[r0 - 3u + tid] != s0 || psp[r0 - 3u + tid] != p0 - 3u + tid)) ok_prev = false;
+        if (tid == 3u && r0 > 3u && (slp[r0 - 4u] != s0 || psp[r0 - 4u] == p0 - 3u)) ok_prev = false;
+    }
+    bool contig = (__syncthreads_and(ok_prev) != 0), contig_tile = false;
+    __shared__ u32 sm_k[4];
+    if (!contig) {
+        contig_tile = (__syncthreads_and(ok_tile) != 0);
+        if (contig_tile) {
+            if (tid < 32u) { u32 k0, k1, k2, k3; cc_scan4(slp, psp, r0, s0, lane, true, r0, p0, k0, k1, k2, k3); if (tid == 0u) { sm_k[0] = k0; sm_k[1] = k1; sm_k[2] = k2; sm_k[3] = k3; } }
+            prim::block_sync(); if (sm_k[3] != r0) contig_tile = false;
+        }
+    }
+    if (contig || contig_tile) {
+        u64 stb = (u64(s0) * 3ull) * width + c; float4 h0, h1, h2;
+        if (contig) { h0 = on ? cc_ld4(x, u64(r0 - 3u) * width + c, x_bf) : cc_z4(); h1 = on ? cc_ld4(x, u64(r0 - 2u) * width + c, x_bf) : cc_z4(); h2 = on ? cc_ld4(x, u64(r0 - 1u) * width + c, x_bf) : cc_z4(); }
+        else { h0 = cc_ld_tag4(sm_k[0], x, st, stb, width, c, x_bf, on); h1 = cc_ld_tag4(sm_k[1], x, st, stb, width, c, x_bf, on); h2 = cc_ld_tag4(sm_k[2], x, st, stb, width, c, x_bf, on); }
+        cc_tri_tile<W_BF16>(x, out, t4, h0, h1, h2, eps, scale, width, rms_dim, io, r0, rn, c, on);
+        return;
+    }
+    for (u32 rt = 0u; rt < rn; rt++) {
+        u32 r = r0 + rt, s = slp[r]; bool oks = (s < seqs);
+        if (tid < 32u) { u32 k0, k1, k2, k3; cc_scan4(slp, psp, r, s, lane, true, r, psp[r], k0, k1, k2, k3); if (tid == 0u) { sm_k[0] = k0; sm_k[1] = k1; sm_k[2] = k2; sm_k[3] = k3; } }
+        prim::block_sync();
+        u64 stb = (u64(s) * 3ull) * width + c, off = u64(r) * width + c;
+        float4 h0 = cc_ld_tag4(sm_k[0], x, st, stb, width, c, x_bf, on, oks), h1 = cc_ld_tag4(sm_k[1], x, st, stb, width, c, x_bf, on, oks), h2 = cc_ld_tag4(sm_k[2], x, st, stb, width, c, x_bf, on, oks), cur = cc_ld_tag4(sm_k[3], x, st, stb, width, c, x_bf, on, oks);
+        float4 y = cc_silu_rms4(t4.sum(h0, h1, h2, cur), eps, scale, rms_dim, io);
+        if (rt + 1u == rn) TESSERA_PDL_GO(); if (on) cc_st4(out, off, y, out_bf);
+        prim::block_sync();
+    }
+}
 }  // namespace
 #if CC_POST_RMS
-#define CUDA_CONV_SPAN_ENTRY(N, B, D) extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void CC_SPAN_NAME(N)(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ rs, const float* st, float* __restrict__ o, float* kp, float sc, u32 r, u32 sq, u32 wd, u32 tp, u32 dl, u32 po, u32 ph, float ep) { TESSERA_PDL(); u32 cn = (wd + (CC_THREADS << 2u) - 1u) / (CC_THREADS << 2u); cc_span_body<B, D, true>(x, w, sl, ps, rs, st, o, kp, sc, r, sq, wd, tp, dl, po, ph, ep, blockIdx.x % cn, blockIdx.x / cn); }
+#define CUDA_CONV_SPAN_ENTRY(N, B, D) extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void CC_SPAN_NAME(N)(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ rs, const float* st, float* __restrict__ o, float* kp, float sc, u32 r, u32 sq, u32 wd, u32 tp, u32 dl, u32 po, u32 ph, float ep) { u32 cn = (wd + (CC_THREADS << 2u) - 1u) / (CC_THREADS << 2u); cc_span_body<B, D, true>(x, w, sl, ps, rs, st, o, kp, sc, r, sq, wd, tp, dl, po, ph, ep, blockIdx.x % cn, blockIdx.x / cn); }
 #else
-#define CUDA_CONV_SPAN_ENTRY(N, B, D) extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void CC_SPAN_NAME(N)(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ rs, const float* st, float* __restrict__ o, float* kp, float sc, u32 r, u32 sq, u32 wd, u32 tp, u32 dl, u32 po, u32 ph) { TESSERA_PDL(); u32 cn = (wd + (CC_THREADS << 2u) - 1u) / (CC_THREADS << 2u); cc_span_body<B, D, false>(x, w, sl, ps, rs, st, o, kp, sc, r, sq, wd, tp, dl, po, ph, 0.0f, blockIdx.x % cn, blockIdx.x / cn); }
+#define CUDA_CONV_SPAN_ENTRY(N, B, D) extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void CC_SPAN_NAME(N)(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ rs, const float* st, float* __restrict__ o, float* kp, float sc, u32 r, u32 sq, u32 wd, u32 tp, u32 dl, u32 po, u32 ph) { u32 cn = (wd + (CC_THREADS << 2u) - 1u) / (CC_THREADS << 2u); cc_span_body<B, D, false>(x, w, sl, ps, rs, st, o, kp, sc, r, sq, wd, tp, dl, po, ph, 0.0f, blockIdx.x % cn, blockIdx.x / cn); }
 #endif
-#define CUDA_CONV_ROWS_ENTRY(N, B, D) extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void CC_IO_NAME(N)(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ rs, const float* st, float* __restrict__ o, float* kp, float sc, u32 r, u32 sq, u32 wd, u32 tp, u32 dl, u32 po, u32 md) { TESSERA_PDL(); cc_rows_body<B, D>(x, w, sl, ps, rs, st, o, kp, sc, r, sq, wd, tp, dl, po, md); }
-extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void CC_IO_NAME(cc_commit32)(const float* __restrict__ x, const u32* __restrict__ sl, const u32* __restrict__ ps, const float* st, float* kp, u32 r, u32 sq, u32 wd, u32 hl) { TESSERA_PDL(); cc_commit_body(x, sl, ps, st, kp, r, sq, wd, hl); }
+#define CUDA_CONV_ROWS_ENTRY(N, B, D) extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void CC_IO_NAME(N)(const float* __restrict__ x, const u8* __restrict__ w, const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ rs, const float* st, float* __restrict__ o, float* kp, float sc, u32 r, u32 sq, u32 wd, u32 tp, u32 dl, u32 po, u32 md) { cc_rows_body<B, D>(x, w, sl, ps, rs, st, o, kp, sc, r, sq, wd, tp, dl, po, md); }
+extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void CC_IO_NAME(cc_commit32)(const float* __restrict__ x, const u32* __restrict__ sl, const u32* __restrict__ ps, const float* st, float* kp, u32 r, u32 sq, u32 wd, u32 hl) { cc_commit_body(x, sl, ps, st, kp, r, sq, wd, hl); }
 CUDA_CONV_SPAN_ENTRY(cc_span64_f32_s, false, false)
 CUDA_CONV_SPAN_ENTRY(cc_span64_bf16_s, true, false)
 CUDA_CONV_SPAN_ENTRY(cc_span64_f32_d, false, true)
@@ -298,13 +611,14 @@ CUDA_CONV_ROWS_ENTRY(cc_rows32_f32_d, false, true)
 CUDA_CONV_ROWS_ENTRY(cc_rows32_bf16_d, true, true)
 #define CC_TRI_P const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ x0, const u8* __restrict__ w0, float* st0, const float* __restrict__ x1, const u8* __restrict__ w1, float* st1, const float* __restrict__ x2, const u8* __restrict__ w2, float* st2, float* __restrict__ o0, float* __restrict__ o1, float* __restrict__ o2, float e0, float s0, float e1, float s1, float e2, float s2, u32 r, u32 sq, u32 w_0, u32 w_1, u32 w_2, u32 r_0, u32 r_1, u32 r_2, u32 b0, u32 b1, u32 iop
 #define CC_TRI_SEL(I) const float* x; const u8* w; float *st, *o; float ep, sc; u32 wd, rm, lb, io; if ((I) < b0) { x = x0; w = w0; st = st0; o = o0; ep = e0; sc = s0; wd = w_0; rm = r_0; lb = (I); io = iop & 0xffu; } else if ((I) < b0 + b1) { x = x1; w = w1; st = st1; o = o1; ep = e1; sc = s1; wd = w_1; rm = r_1; lb = (I) - b0; io = (iop >> 8u) & 0xffu; } else { x = x2; w = w2; st = st2; o = o2; ep = e2; sc = s2; wd = w_2; rm = r_2; lb = (I) - b0 - b1; io = (iop >> 16u) & 0xffu; }
-#define CC_TRI_W(N, B, P) extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void N(CC_TRI_P) { TESSERA_PDL(); CC_TRI_SEL(blockIdx.x); cc_tri_walk<B, P>(x, w, sl, ps, st, o, ep, sc, r, sq, wd, rm, io, lb); }
-CC_TRI_W(cc_tri_walk_f32, false, false)
-CC_TRI_W(cc_tri_walk_f32_peek, false, true)
-CC_TRI_W(cc_tri_walk_bf16, true, false)
-CC_TRI_W(cc_tri_walk_bf16_peek, true, true)
-extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void cc_tri_walk_commit(const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ x0, float* st0, const float* __restrict__ x1, float* st1, const float* __restrict__ x2, float* st2, u32 r, u32 sq, u32 w_0, u32 w_1, u32 w_2, u32 b0, u32 b1, u32 iop) { TESSERA_PDL(); u32 b = blockIdx.x, wd, lb, io; const float* x; float* st; if (b < b0) { x = x0; st = st0; wd = w_0; lb = b; io = iop & 0xffu; } else if (b < b0 + b1) { x = x1; st = st1; wd = w_1; lb = b - b0; io = (iop >> 8u) & 0xffu; } else { x = x2; st = st2; wd = w_2; lb = b - b0 - b1; io = (iop >> 16u) & 0xffu; } cc_tri_commit(x, sl, ps, st, r, sq, wd, io, lb, blockIdx.y); }
-#define CC_TRI_S(N, B) extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void N(CC_TRI_P, u32 bt, u32 ph) { TESSERA_PDL(); u32 a = gridDim.x / bt, n0 = a * b0, n1 = a * b1, g = blockIdx.x, lb, rb, wd, rm, io; const float* x; const u8* w; float *st, *o; float ep, sc; if (g < n0) { x = x0; w = w0; st = st0; o = o0; ep = e0; sc = s0; wd = w_0; rm = r_0; io = iop & 0xffu; lb = g % b0; rb = g / b0; } else if (g < n0 + n1) { u32 t = g - n0; x = x1; w = w1; st = st1; o = o1; ep = e1; sc = s1; wd = w_1; rm = r_1; io = (iop >> 8u) & 0xffu; lb = t % b1; rb = t / b1; } else { u32 t = g - n0 - n1, b2 = bt - b0 - b1; x = x2; w = w2; st = st2; o = o2; ep = e2; sc = s2; wd = w_2; rm = r_2; io = (iop >> 16u) & 0xffu; lb = t % b2; rb = t / b2; } u32 pa = (rm ? 5u : 4u) | (io << 8u) | (rm << 16u); cc_span_body<B, false, true>(x, w, sl, ps, x, st, o, st, sc, r, sq, wd, 4u, 1u, pa, ph, ep, lb, rb); }
+#define CC_TRI_WS(N, B) extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void N(CC_TRI_P) { CC_TRI_SEL(blockIdx.x); cc_tri_walk_store<B>(x, w, sl, ps, st, o, ep, sc, r, sq, wd, rm, io, (iop & (1u << 24u)) != 0u, lb); }
+#define CC_TRI_WP(N, B) extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void N(CC_TRI_P) { CC_TRI_SEL(blockIdx.x); cc_tri_walk_peek<B>(x, w, sl, ps, st, o, ep, sc, r, sq, wd, rm, io, (iop & (1u << 24u)) != 0u, lb); }
+CC_TRI_WS(cc_tri_walk_f32, false)
+CC_TRI_WP(cc_tri_walk_f32_peek, false)
+CC_TRI_WS(cc_tri_walk_bf16, true)
+CC_TRI_WP(cc_tri_walk_bf16_peek, true)
+extern "C" __global__ __launch_bounds__(CC_ROWS_THREADS, CC_ROWS_BLK) void cc_tri_walk_commit(const u32* __restrict__ sl, const u32* __restrict__ ps, const float* __restrict__ x0, float* st0, const float* __restrict__ x1, float* st1, const float* __restrict__ x2, float* st2, u32 r, u32 sq, u32 w_0, u32 w_1, u32 w_2, u32 b0, u32 b1, u32 iop) { u32 b = blockIdx.x, wd, lb, io; const float* x; float* st; if (b < b0) { x = x0; st = st0; wd = w_0; lb = b; io = iop & 0xffu; } else if (b < b0 + b1) { x = x1; st = st1; wd = w_1; lb = b - b0; io = (iop >> 8u) & 0xffu; } else { x = x2; st = st2; wd = w_2; lb = b - b0 - b1; io = (iop >> 16u) & 0xffu; } cc_tri_commit(x, sl, ps, st, r, sq, wd, io, lb, blockIdx.y); }
+#define CC_TRI_S(N, B) extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void N(CC_TRI_P, u32 bt, u32 ph) { u32 a = gridDim.x / bt, n0 = a * b0, n1 = a * b1, g = blockIdx.x, lb, rb, wd, rm, io; const float* x; const u8* w; float *st, *o; float ep, sc; if (g < n0) { x = x0; w = w0; st = st0; o = o0; ep = e0; sc = s0; wd = w_0; rm = r_0; io = iop & 0xffu; lb = g % b0; rb = g / b0; } else if (g < n0 + n1) { u32 t = g - n0; x = x1; w = w1; st = st1; o = o1; ep = e1; sc = s1; wd = w_1; rm = r_1; io = (iop >> 8u) & 0xffu; lb = t % b1; rb = t / b1; } else { u32 t = g - n0 - n1, b2 = bt - b0 - b1; x = x2; w = w2; st = st2; o = o2; ep = e2; sc = s2; wd = w_2; rm = r_2; io = (iop >> 16u) & 0xffu; lb = t % b2; rb = t / b2; } cc_tri_span_body<B>(x, w, sl, ps, st, o, ep, sc, r, sq, wd, rm, io, (iop & (1u << 24u)) != 0u, ph, lb, rb); }
 CC_TRI_S(cc_tri_span_f32, false)
 CC_TRI_S(cc_tri_span_bf16, true)
 #endif
