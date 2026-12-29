@@ -85,35 +85,24 @@ pub(super) fn decode_hits_par(
         t.cache_bytes,
         decode_threads(hits.len(), t.row_dim),
     );
-    let one = |row_id: u64, off: usize, dst: &mut [f32]| {
-        let sc = if t.has_shard_scales {
-            t.shards[t.shard_for(row_id)].fp8_scale
-        } else {
-            t.uniform_scale
-        };
-        t.decode(row_id, &t.data[off..off + cb], sc, dst);
-    };
-    if nt <= 1 {
-        for &(id, off, d) in hits {
-            one(id, off, &mut out[d..d + dim]);
-        }
-        return;
-    }
     for &(_, _, d) in hits {
         assert!(d + dim <= out.len(), "PLE hit output out of bounds");
     }
     let ptr = OutPtr(out.as_mut_ptr());
+    let run = move |part: &[(u64, usize, usize)]| {
+        let p = ptr;
+        for &(id, off, d) in part {
+            // SAFETY: Disjoint `d..d + dim` bounds-checked above.
+            let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), dim) };
+            t.decode(id, &t.data[off..off + cb], t.row_scale(id), dst);
+        }
+    };
+    if nt <= 1 {
+        return run(hits);
+    }
     std::thread::scope(|s| {
         for part in hits.chunks(hits.len().div_ceil(nt)) {
-            s.spawn(move || {
-                let p = ptr;
-                for &(id, off, d) in part {
-                    // SAFETY: Disjoint `d..d + dim` bounds-checked above.
-                    one(id, off, unsafe {
-                        std::slice::from_raw_parts_mut(p.0.add(d), dim)
-                    });
-                }
-            });
+            s.spawn(move || run(part));
         }
     });
 }
@@ -145,31 +134,29 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
             t.decode(id, &t.read_buf[rel..rel + t.cache_bytes], sc, dst);
         }
     };
-    if nt <= 1 {
-        for s in &t.spans {
-            let (st, en, bo) = (s.span.start, s.span.end, s.span.buf_off);
-            let (r0, sc) = (t.misses[st].0, t.shards[s.shard_idx].fp8_scale);
-            for &(id, d) in &t.misses[st..en] {
-                one(
-                    s,
-                    id,
-                    bo + ((id - r0) * rb) as usize,
-                    id - r0,
-                    sc,
-                    &mut out[d..d + dim],
-                );
-            }
-        }
-        return;
-    }
     for &(_, d) in &t.misses {
         assert!(d + dim <= out.len(), "PLE miss output out of bounds");
     }
-    let (ptr, per, mut cur, mut acc) =
-        (OutPtr(out.as_mut_ptr()), t.misses.len().div_ceil(nt), 0, 0);
+    let ptr = OutPtr(out.as_mut_ptr());
+    let run = move |spans: &[super::ShardSpan]| {
+        let p = ptr;
+        for s in spans {
+            let (r0, sc) = (t.misses[s.start].0, t.shards[s.shard_idx].fp8_scale);
+            for &(id, d) in &t.misses[s.start..s.end] {
+                // SAFETY: Disjoint `d..d + dim` bounds-checked above.
+                let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), dim) };
+                let rel = s.buf_off + ((id - r0) * rb) as usize;
+                one(s, id, rel, id - r0, sc, dst);
+            }
+        }
+    };
+    if nt <= 1 {
+        return run(&t.spans);
+    }
+    let (per, mut cur, mut acc) = (t.misses.len().div_ceil(nt), 0, 0);
     let mut ranges = Vec::with_capacity(nt);
     for (si, s) in t.spans.iter().enumerate() {
-        acc += s.span.end - s.span.start;
+        acc += s.end - s.start;
         if acc >= per || si + 1 == t.spans.len() {
             ranges.push(cur..si + 1);
             (cur, acc) = (si + 1, 0);
@@ -177,18 +164,7 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
     }
     std::thread::scope(|sc_t| {
         for range in ranges {
-            sc_t.spawn(move || {
-                let p = ptr;
-                for s in &t.spans[range] {
-                    let (st, en, bo) = (s.span.start, s.span.end, s.span.buf_off);
-                    let (r0, sc) = (t.misses[st].0, t.shards[s.shard_idx].fp8_scale);
-                    for &(id, d) in &t.misses[st..en] {
-                        // SAFETY: Disjoint `d..d + dim` bounds-checked above.
-                        let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), dim) };
-                        one(s, id, bo + ((id - r0) * rb) as usize, id - r0, sc, dst);
-                    }
-                }
-            });
+            sc_t.spawn(move || run(&t.spans[range]));
         }
     });
 }
@@ -395,8 +371,7 @@ impl super::PleStore {
 pub(super) fn hash_all_tables<'a>(
     tables: impl IntoIterator<Item = &'a super::PleTable>,
     history: &[i32],
-    pad_token: i32,
-    stop_at_eos: bool,
+    eos: (i32, bool),
     ids: &mut [u64],
 ) {
     let mut off = 0;
@@ -408,7 +383,7 @@ pub(super) fn hash_all_tables<'a>(
             &table.vocab_sizes,
             table.token_map.as_deref(),
             history,
-            (pad_token, stop_at_eos),
+            eos,
             &mut ids[off..off + heads],
         );
         off += heads;

@@ -299,7 +299,7 @@ fn collect_remote_scales(
             if span.scale_bytes == 0 {
                 continue;
             }
-            let r0 = table.misses[span.span.start].0;
+            let r0 = table.misses[span.start].0;
             let span_rows = span.scale_bytes / sb;
             let mut need = 0u32;
             let mut miss_local = false;
@@ -375,13 +375,17 @@ fn extract_rep_block(frame: &[u8], target: usize, world: usize) -> Option<&[u8]>
     None
 }
 
+fn max_scale_bytes(tables: &[super::TableReader]) -> usize {
+    let max = tables.iter().map(|t| t.scale_bytes).max();
+    max.expect("PLE store has tables")
+}
+
 fn fill_req_block(tables: &[super::TableReader], req_slice: &[u8]) -> Vec<u8> {
     if req_slice.is_empty() || !req_slice.len().is_multiple_of(SCALE_REQ_ITEM_BYTES) {
         return Vec::new();
     }
     let count = req_slice.len() / SCALE_REQ_ITEM_BYTES;
-    let max_sb = tables.iter().map(|t| t.scale_bytes).max().unwrap_or(0);
-    let mut out = Vec::with_capacity(count.saturating_mul(max_sb));
+    let mut out = Vec::with_capacity(count.saturating_mul(max_scale_bytes(tables)));
     for chunk in req_slice.as_chunks::<SCALE_REQ_ITEM_BYTES>().0 {
         let ti = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
         let row_id = u64::from_le_bytes([
@@ -449,13 +453,7 @@ fn exchange_peer_scales<E>(
     (rank, world): (usize, usize),
     exchange: &mut impl FnMut(&[u8]) -> Result<Vec<Vec<u8>>, E>,
 ) -> Result<(), E> {
-    let max_sb = inner
-        .tables
-        .iter()
-        .map(|t| t.scale_bytes)
-        .max()
-        .unwrap_or(8)
-        .max(8);
+    let max_sb = max_scale_bytes(&inner.tables).max(8);
     let peers = world.saturating_sub(1).max(1);
     let header = 1 + world * 4;
     let per_owner_cap = ((SCALE_FRAME_TARGET.saturating_sub(header))
@@ -541,32 +539,30 @@ impl super::PleInner {
         }
         let (base, out_rows) = own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
         self.prep_jobs();
-        self.prev_pos.fill(u32::MAX);
         self.repeat_buf.clear();
-        self.repeat_buf.resize(rows.len(), None);
-        self.last_slot_buf.clear();
-        self.last_slot_buf.resize(self.tokens.len(), None);
+        self.slot_last.clear();
+        self.slot_last.resize(self.tokens.len(), None);
         let last_r = rows.len().saturating_sub(1);
         let need_last =
             inv.is_none() && own.is_some_and(|(_, hi)| hi > rows.len()) && !rows.is_empty();
         for (r, row) in rows.iter().enumerate() {
             let (s, pos, tok) = (row.slot as usize, row.position as usize, row.token as i32);
             self.ensure_slot(s);
-            if self.last_slot_buf.len() <= s {
-                self.last_slot_buf.resize(s + 1, None);
+            if self.slot_last.len() <= s {
+                self.slot_last.resize(s + 1, None);
             }
             let dst = inv.map_or(r, |v| v[r] as usize);
             let in_slice = own.is_none_or(|(lo, hi)| (lo..hi).contains(&dst));
             let mine = in_slice || (need_last && r == last_r && out_rows > 0);
             let dst_r = if in_slice { dst - base } else { 0 };
-            if row.position == self.prev_pos[s] && self.tokens[s].get(pos).copied() == Some(tok) {
-                if !mine {
-                    continue;
+            if let Some((at, src)) = self.slot_last[s]
+                && at == row.position
+                && self.tokens[s].get(pos).copied() == Some(tok)
+            {
+                if mine {
+                    self.repeat_buf.push((src, dst_r));
                 }
-                if let Some(src_d) = self.last_slot_buf[s] {
-                    self.repeat_buf[r] = Some(src_d);
-                    continue;
-                }
+                continue;
             }
             if pos == 0 {
                 self.tokens[s].clear();
@@ -576,44 +572,41 @@ impl super::PleInner {
             }
             self.tokens[s][pos] = tok;
             if mine {
-                super::hash_all_tables(
-                    self.tables.iter().map(|t| &t.cfg),
-                    &self.tokens[s][..=pos],
-                    self.pad_token,
-                    self.stop_at_eos,
-                    &mut self.ids_buf,
-                );
+                let hist = &self.tokens[s][..=pos];
+                super::hash_rows(&self.tables, hist, self.eos(), &mut self.ids_buf);
                 self.queue_ids(Some(dst_r * width), shard, packed);
-                (self.prev_pos[s], self.last_slot_buf[s]) = (row.position, Some(dst_r));
-            } else {
-                (self.prev_pos[s], self.last_slot_buf[s]) = (u32::MAX, None);
             }
+            self.slot_last[s] = mine.then_some((row.position, dst_r));
         }
         Ok(out_rows)
     }
 
-    pub(super) fn apply_repeats<T: Copy>(
-        &self,
-        out: &mut [T],
-        width: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
-    ) {
-        let base = own.map_or(0, |(lo, _)| lo);
-        for (r, &src_d) in self.repeat_buf.iter().enumerate() {
-            if let Some(src_d) = src_d {
-                let dst = inv.map_or(r, |v| v[r] as usize);
-                let dst_d = if own.is_none_or(|(lo, hi)| (lo..hi).contains(&dst)) {
-                    dst - base
-                } else {
-                    0
-                };
-                out.copy_within(src_d * width..(src_d + 1) * width, dst_d * width);
-            }
+    fn apply_repeats<T: Copy>(&self, out: &mut [T], width: usize) {
+        for &(src, dst) in &self.repeat_buf {
+            out.copy_within(src * width..(src + 1) * width, dst * width);
         }
     }
 
-    pub(super) fn begin_fill_vec_impl(
+    /// Fills `rows` as packed bytes or decoded `f32` values.
+    pub(super) fn fill_spec(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+        packed: bool,
+    ) -> io::Result<PrefetchOut> {
+        if packed {
+            let out = self.fill_packed_vec(rows, filled, own, inv, shard)?;
+            return Ok(PrefetchOut::Packed(out));
+        }
+        let out = self.begin_fill_vec(rows, filled, own, inv, shard)?;
+        let out = self.finish_fill_vec(out, (rows.len(), filled), own, inv, shard)?;
+        Ok(PrefetchOut::F32(out))
+    }
+
+    pub(super) fn begin_fill_vec(
         &mut self,
         rows: &[crate::Row],
         filled: usize,
@@ -630,7 +623,7 @@ impl super::PleInner {
         Ok(out)
     }
 
-    pub(super) fn finish_fill_vec_impl(
+    pub(super) fn finish_fill_vec(
         &mut self,
         mut out: Vec<f32>,
         (used, filled): (usize, usize),
@@ -640,7 +633,7 @@ impl super::PleInner {
     ) -> io::Result<Vec<f32>> {
         let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
         self.run_spans(Some(&mut out))?;
-        self.apply_repeats(&mut out, width, own, inv);
+        self.apply_repeats(&mut out, width);
         if inv.is_none() {
             pad_tail(&mut out, used, filled, width, own);
         }
@@ -685,20 +678,14 @@ impl super::PleInner {
                 let cb = table.cache_bytes;
                 for si in 0..table.spans.len() {
                     let s = &table.spans[si];
-                    let (start, end, bo, so, sc) = (
-                        s.span.start,
-                        s.span.end,
-                        s.span.buf_off,
-                        s.scale_buf_off,
-                        s.scale_bytes > 0,
-                    );
+                    let (start, end, bufs) = (s.start, s.end, s.bufs());
                     let (r0, mut prev_cached, mut prev_at) =
                         (table.misses[start].0, u64::MAX, 0usize);
                     for k in start..end {
                         let (row_id, dst_off) = table.misses[k];
                         if row_id != prev_cached {
                             (prev_cached, prev_at) =
-                                (row_id, table.cache_miss(row_id, r0, (bo, so, sc, false)));
+                                (row_id, table.cache_miss(row_id, r0, bufs, false));
                         }
                         out[dst_off..dst_off + cb]
                             .copy_from_slice(&table.data[prev_at..prev_at + cb]);
@@ -706,7 +693,7 @@ impl super::PleInner {
                 }
             }
         }
-        self.apply_repeats(&mut out, row_bytes, own, inv);
+        self.apply_repeats(&mut out, row_bytes);
         if inv.is_none() {
             pad_tail(&mut out, rows.len(), filled, row_bytes, own);
         }
@@ -730,19 +717,14 @@ impl super::PleStore {
         (rank, world): (usize, usize),
         mut exchange: impl FnMut(&[u8]) -> Result<Vec<Vec<u8>>, E>,
     ) -> Result<Tensor, E> {
+        if !self.has_sharded_scales(world) {
+            return Ok(self.fill_owned_inv(rows, filled, own, inv)?);
+        }
         self.last_warm.clear();
+        let bg = self.bg.as_ref();
         let prefetched = self
             .state
-            .take_prefetch(self.bg.as_ref(), rows, filled, own, inv);
-        if !self.has_sharded_scales(world) {
-            return match prefetched {
-                Some(res) => Ok(res?),
-                None => Ok(self
-                    .state
-                    .reclaim(self.bg.as_ref())
-                    .fill(rows, filled, own, inv)?),
-            };
-        }
+            .take_prefetch_out(bg, rows, filled, own, inv, None, false);
         let inner = self.state.reclaim(self.bg.as_ref());
         let has_cache = inner
             .tables
@@ -777,15 +759,14 @@ impl super::PleStore {
         if let Some(e) = prep_err {
             return Err(e.into());
         }
-        if let Some(res) = prefetched {
-            return Ok(res?);
-        }
-        let Some(prep_out) = prep_out else {
-            return Err(io::Error::other("missing prepared PLE output").into());
+        let out = match (prefetched, prep_out) {
+            (Some(res), _) => res?.into_f32(),
+            (None, Some(prep)) => {
+                inner.finish_fill_vec(prep, (rows.len(), filled), own, inv, None)?
+            }
+            (None, None) => return Err(io::Error::other("missing prepared PLE output").into()),
         };
-        let out = inner.finish_fill_vec(prep_out, (rows.len(), filled), own, inv, None)?;
-        let (width, out_rows) = (inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
-        Ok(Tensor::f32(vec![out_rows, width], out))
+        Ok(super::owned_tensor(out, filled, own, inner.embed_dim))
     }
 
     /// Registered packed form name if tables support packed transfer.

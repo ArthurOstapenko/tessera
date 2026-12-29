@@ -3,19 +3,11 @@
 use super::shard::PrefetchOut;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tessera_kv::file_at::FileExt;
 pub(crate) use tessera_kv::read_pool::{ReadPool, read_multi};
 pub(crate) use tessera_kv::uring_pool::SpanIo as MultiSpan;
-
-pub(crate) struct Span {
-    pub(crate) at: u64,
-    pub(crate) bytes: usize,
-    pub(crate) buf_off: usize,
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HintMode {
@@ -74,8 +66,6 @@ impl SavedTokens {
             inner.tokens[s].truncate(cut);
             inner.tokens[s].extend_from_slice(&saved);
         }
-        inner.prev_pos.truncate(self.slots);
-        inner.prev_pos.fill(u32::MAX);
     }
 }
 
@@ -138,6 +128,12 @@ struct BgState {
     sleeping: AtomicBool,
 }
 
+impl BgState {
+    fn lock(&self) -> MutexGuard<'_, BgShared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 struct BgPanicGuard<'a> {
     state: &'a BgState,
     completed: bool,
@@ -146,7 +142,7 @@ struct BgPanicGuard<'a> {
 impl Drop for BgPanicGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             s.panicked = true;
             s.closed = true;
             self.state.has_done.store(true, Ordering::Release);
@@ -158,27 +154,15 @@ impl Drop for BgPanicGuard<'_> {
 fn run_bg_job(job: BgJob) -> BgDone {
     match job {
         BgJob::Prefetch(mut inner, spec, saved) => {
-            let result = if spec.packed {
-                inner
-                    .fill_packed_vec(
-                        &spec.rows,
-                        spec.filled,
-                        spec.own,
-                        spec.inv.as_deref(),
-                        spec.shard,
-                    )
-                    .map(PrefetchOut::Packed)
-            } else {
-                inner
-                    .fill_vec(
-                        &spec.rows,
-                        spec.filled,
-                        spec.own,
-                        spec.inv.as_deref(),
-                        spec.shard,
-                    )
-                    .map(PrefetchOut::F32)
-            };
+            let sp = &spec;
+            let result = inner.fill_spec(
+                &sp.rows,
+                sp.filled,
+                sp.own,
+                sp.inv.as_deref(),
+                sp.shard,
+                sp.packed,
+            );
             BgDone::Prefetch(Box::new(PrefetchDone {
                 inner,
                 spec,
@@ -219,9 +203,10 @@ impl BgWorker {
                 let mut page = Box::new(KeepalivePage([0u8; 4096]));
                 let mut last_active: Option<Instant> = None;
                 loop {
-                    if let (Some(mut t), Some(f)) = (last_active, &keepalive) {
+                    if let Some(mut t) = last_active
+                        && keepalive.is_some()
+                    {
                         let spin_start = Instant::now();
-                        let mut last_ping = spin_start;
                         while !st.has_job.load(Ordering::Acquire) {
                             if st.touched.swap(false, Ordering::AcqRel) {
                                 t = Instant::now();
@@ -230,17 +215,13 @@ impl BgWorker {
                             if spin_start.elapsed() >= BG_SPIN || t.elapsed() >= ACTIVE_WINDOW {
                                 break;
                             }
-                            if last_ping.elapsed() >= KEEPALIVE_PERIOD {
-                                let _ = f.read_at(&mut page.0, 0);
-                                last_ping = Instant::now();
-                            }
                             for _ in 0..64 {
                                 std::hint::spin_loop();
                             }
                         }
                     }
                     let job = {
-                        let mut s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut s = st.lock();
                         while s.job.is_none() && !s.closed {
                             if st.touched.swap(false, Ordering::SeqCst) {
                                 last_active = Some(Instant::now());
@@ -249,18 +230,15 @@ impl BgWorker {
                                 keepalive.is_some() && t.elapsed() < ACTIVE_WINDOW
                             });
                             if active {
-                                let (ns, _) = st
-                                    .wake
-                                    .wait_timeout(s, KEEPALIVE_PERIOD)
-                                    .unwrap_or_else(|e| e.into_inner());
-                                s = ns;
+                                let wait = st.wake.wait_timeout(s, KEEPALIVE_PERIOD);
+                                s = wait.unwrap_or_else(PoisonError::into_inner).0;
                                 if s.job.is_none()
                                     && !s.closed
                                     && let Some(f) = &keepalive
                                 {
                                     drop(s);
                                     let _ = f.read_at(&mut page.0, 0);
-                                    s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                    s = st.lock();
                                 }
                             } else {
                                 st.sleeping.store(true, Ordering::SeqCst);
@@ -269,7 +247,7 @@ impl BgWorker {
                                     last_active = Some(Instant::now());
                                     continue;
                                 }
-                                s = st.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                                s = st.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
                                 st.sleeping.store(false, Ordering::Release);
                             }
                         }
@@ -285,7 +263,7 @@ impl BgWorker {
                     };
                     let res = run_bg_job(job);
                     guard.completed = true;
-                    let mut s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut s = st.lock();
                     s.done = Some(res);
                     st.has_done.store(true, Ordering::Release);
                     st.finished.notify_one();
@@ -306,13 +284,13 @@ impl BgWorker {
         }
         self.state.touched.store(true, Ordering::SeqCst);
         if self.state.sleeping.load(Ordering::SeqCst) {
-            let _s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let _s = self.state.lock();
             self.state.wake.notify_one();
         }
     }
 
     fn submit(&self, job: BgJob) {
-        let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state.lock();
         s.job = Some(job);
         self.state.has_job.store(true, Ordering::Release);
         self.state.wake.notify_one();
@@ -335,13 +313,10 @@ impl BgWorker {
 
     /// Waits for the running job and takes its result.
     fn wait(&self) -> Option<BgDone> {
-        let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state.lock();
         while s.done.is_none() && !s.panicked {
-            s = self
-                .state
-                .finished
-                .wait(s)
-                .unwrap_or_else(|e| e.into_inner());
+            let cv = &self.state.finished;
+            s = cv.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
         self.state.has_done.store(false, Ordering::Release);
         s.done.take()
@@ -351,7 +326,7 @@ impl BgWorker {
 impl Drop for BgWorker {
     fn drop(&mut self) {
         {
-            let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.state.lock();
             s.closed = true;
             self.state.has_job.store(true, Ordering::Release);
             self.state.wake.notify_one();
@@ -436,24 +411,6 @@ impl StoreState {
         }
         *self = Self::Idle(done.rollback());
         None
-    }
-
-    pub(super) fn take_prefetch(
-        &mut self,
-        bg: Option<&BgWorker>,
-        rows: &[crate::Row],
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
-    ) -> Option<io::Result<tessera_interp::Tensor>> {
-        let res = self
-            .take_prefetch_out(bg, rows, filled, own, inv, None, false)?
-            .map(PrefetchOut::into_f32);
-        let Self::Idle(inner) = self else {
-            unreachable!();
-        };
-        let (width, out_rows) = (inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
-        Some(res.map(|out| tessera_interp::Tensor::f32(vec![out_rows, width], out)))
     }
 
     pub(super) fn finish(&mut self, bg: Option<&BgWorker>) {
@@ -549,21 +506,12 @@ impl super::PleInner {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) -> bool {
-        if rows.is_empty() || !super::valid_inv(rows.len(), None, inv) {
+        if rows.is_empty() {
             return false;
         }
-        let max_ctx = self
-            .tables
-            .iter()
-            .map(|t| t.cfg.multipliers.len())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let total_heads = self.total_heads();
-        self.ids_buf.resize(total_heads, 0);
-        for q in &mut self.jobs {
-            q.clear();
-        }
+        let ctx = |t: &super::TableReader| t.cfg.multipliers.len().max(1);
+        let max_ctx = self.tables.iter().map(ctx).max().expect("PLE tables");
+        self.prep_jobs();
         let head_shard =
             (own.is_none() && inv.is_none() && rows.len() <= super::format::HEAD_SHARD_MAX_ROWS)
                 .then_some(self.shard)
@@ -584,33 +532,11 @@ impl super::PleInner {
                     run_start = r;
                     pos0 = row.position as usize;
                 }
-                if !is_mine(r) {
-                    continue;
+                if is_mine(r) {
+                    let at =
+                        |p: usize| (p >= pos0).then(|| rows[run_start + (p - pos0)].token as i32);
+                    self.queue_warm(row, max_ctx, head_shard, at);
                 }
-                let s = row.slot as usize;
-                let pos = row.position as usize;
-                let win = (pos + 1).min(max_ctx);
-                let start = pos + 1 - win;
-                self.warm_hist.clear();
-                let base = self.tokens.get(s);
-                for p in start..=pos {
-                    let t = if p >= pos0 {
-                        rows[run_start + (p - pos0)].token as i32
-                    } else {
-                        base.and_then(|v| v.get(p))
-                            .copied()
-                            .unwrap_or(self.pad_token)
-                    };
-                    self.warm_hist.push(t);
-                }
-                super::hash_all_tables(
-                    self.tables.iter().map(|t| &t.cfg),
-                    &self.warm_hist,
-                    self.pad_token,
-                    self.stop_at_eos,
-                    &mut self.ids_buf,
-                );
-                self.queue_ids_buf(None, head_shard);
             }
         } else {
             let mut scratch: std::collections::HashMap<
@@ -629,33 +555,11 @@ impl super::PleInner {
                     written.clear();
                 }
                 written.insert(pos, tok);
-                if !is_mine(r) {
-                    continue;
+                if is_mine(r) {
+                    let (reset, pad) = (*reset, self.pad_token);
+                    let at = |p: usize| written.get(&p).copied().or(reset.then_some(pad));
+                    self.queue_warm(row, max_ctx, head_shard, at);
                 }
-                let win = (pos + 1).min(max_ctx);
-                let start = pos + 1 - win;
-                self.warm_hist.clear();
-                let base = self.tokens.get(s);
-                for p in start..=pos {
-                    let t = if let Some(&v) = written.get(&p) {
-                        v
-                    } else if !*reset {
-                        base.and_then(|v| v.get(p))
-                            .copied()
-                            .unwrap_or(self.pad_token)
-                    } else {
-                        self.pad_token
-                    };
-                    self.warm_hist.push(t);
-                }
-                super::hash_all_tables(
-                    self.tables.iter().map(|t| &t.cfg),
-                    &self.warm_hist,
-                    self.pad_token,
-                    self.stop_at_eos,
-                    &mut self.ids_buf,
-                );
-                self.queue_ids_buf(None, head_shard);
             }
         }
         let mut any = false;
@@ -663,6 +567,25 @@ impl super::PleInner {
             any |= table.prepare(jobs, None);
         }
         any
+    }
+
+    /// Queues row IDs of `row`. `token_at` overrides stored history.
+    fn queue_warm(
+        &mut self,
+        row: &crate::Row,
+        max_ctx: usize,
+        shard: Option<(usize, usize)>,
+        token_at: impl Fn(usize) -> Option<i32>,
+    ) {
+        let (s, pos) = (row.slot as usize, row.position as usize);
+        self.warm_hist.clear();
+        for p in pos + 1 - (pos + 1).min(max_ctx)..=pos {
+            let base = self.tokens.get(s).and_then(|v| v.get(p)).copied();
+            let tok = token_at(p).or(base).unwrap_or(self.pad_token);
+            self.warm_hist.push(tok);
+        }
+        super::hash_rows(&self.tables, &self.warm_hist, self.eos(), &mut self.ids_buf);
+        self.queue_ids(None, shard, false);
     }
 }
 
@@ -757,9 +680,6 @@ impl super::PleStore {
                 HintMode::Discard => (true, true),
             };
             let (own, inv) = plan(&rows, filled, allow_zz, force_zz);
-            if !super::valid_inv(rows.len(), Some(filled), inv.as_deref()) {
-                return;
-            }
             self.prefetch_next_inv(rows, filled, own, inv, None);
         }
     }
@@ -914,12 +834,6 @@ impl super::PleStore {
         shard: Option<(usize, usize)>,
         packed: bool,
     ) -> io::Result<PrefetchOut> {
-        if !super::valid_inv(rows.len(), Some(filled), inv) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid PLE inverse permutation",
-            ));
-        }
         self.last_warm.clear();
         let res = match self.state.take_prefetch_out(
             self.bg.as_ref(),
@@ -933,15 +847,7 @@ impl super::PleStore {
             Some(r) => r,
             None => {
                 let inner = self.state.reclaim(self.bg.as_ref());
-                if packed {
-                    inner
-                        .fill_packed_vec(rows, filled, own, inv, shard)
-                        .map(PrefetchOut::Packed)
-                } else {
-                    inner
-                        .fill_vec(rows, filled, own, inv, shard)
-                        .map(PrefetchOut::F32)
-                }
+                inner.fill_spec(rows, filled, own, inv, shard, packed)
             }
         };
         self.touch_direct_keepalive();
@@ -959,11 +865,7 @@ impl super::PleStore {
         let out = self
             .fill_out(rows, filled, own, inv, None, false)?
             .into_f32();
-        let out_rows = own.map_or(filled, |(lo, hi)| hi - lo);
-        Ok(tessera_interp::Tensor::f32(
-            vec![out_rows, self.embed_dim],
-            out,
-        ))
+        Ok(super::owned_tensor(out, filled, own, self.embed_dim))
     }
 
     /// Warms cache entries for owned `rows` without mutating history.
