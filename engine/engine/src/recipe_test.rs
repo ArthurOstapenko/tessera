@@ -1,10 +1,10 @@
 use crate::reserve::{DraftAllowance, check_draft_peak, drafter_allowance};
 use crate::reserve::{open_target_with_reserve, target_settings};
-use crate::schedule::{Policy, Seq};
 use crate::testing::{host_settings, open_engine, req};
 use crate::{Batch, Engine, Memory, Norm, Recipe, Row, Settings};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
+use tessera_engine_batch::{Policy, Seq};
 use tessera_lower::Knobs;
 use tessera_models::shared::Swiglu;
 use tessera_models::{decoder::Config, decoder::stepper};

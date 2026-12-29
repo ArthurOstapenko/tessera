@@ -8,11 +8,10 @@ use std::path::Path;
 const POOL_MAGIC: &[u8; 4] = b"TBKP";
 
 fn write_f32s(w: &mut impl Write, data: &[f32]) -> std::io::Result<()> {
-    w.write_all(&(data.len() as u32).to_le_bytes())?;
-    for &v in data {
-        w.write_all(&v.to_le_bytes())?;
-    }
-    Ok(())
+    let mut bytes = Vec::with_capacity(4 + 4 * data.len());
+    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes.extend(data.iter().flat_map(|v| v.to_le_bytes()));
+    w.write_all(&bytes)
 }
 
 fn read_f32s(r: &mut impl Read, dst: &mut Vec<f32>) -> std::io::Result<()> {

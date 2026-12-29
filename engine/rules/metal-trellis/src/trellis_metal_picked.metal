@@ -800,7 +800,7 @@ TM_EACH_PICKED_BOOK(TM_PICKMIX_PF_BOOK)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf16_gen, 2u)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf32_gen, 4u)
 
-// Fused GeGLU-tanh and half4 input transform for prefill.
+// Fused GLU activation and half4 input transform for prefill.
 kernel void tm_turn_in_geglu(
     device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
     device const float *suh [[buffer(2)]], device half4 *out [[buffer(3)]],
@@ -817,7 +817,10 @@ kernel void tm_turn_in_geglu(
     ulong off = ulong(row) * k + col;
     float4 gv = tm_load_x4(gate, off, (flags & 4u) != 0u);
     float4 uv = tm_load_x4(up, off, (flags & 8u) != 0u);
-    float4 xv = tm_epi_act4(gv, 4u) * uv;
+    uint act_k = (flags >> 4u) & 3u;
+    float4 ga = (act_k == 0u) ? tm_epi_act4(gv, 4u)
+        : ((act_k == 1u ? gv : float4(1.0f)) / (1.0f + exp(-gv)));
+    float4 xv = ga * uv;
     if (flags & 1u) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
     out[off >> 2u] = half4(xv);
 }

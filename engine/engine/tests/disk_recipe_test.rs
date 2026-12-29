@@ -2,7 +2,7 @@
 
 use tessera_engine::kv::{KvConfig, StoreStats};
 use tessera_engine::testing::{open_engine, run_reuse, toy_decoder};
-use tessera_engine::{Graph, Pick, Tensor};
+use tessera_engine::{Batch, Event, Fair, Graph, Pick, Request, Tensor};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Pins, Recipe, Settings, kept};
 use tessera_rules as _;
@@ -99,6 +99,35 @@ fn stateful_kv_spill_restore() {
 }
 
 #[test]
+fn disk_kv_lost_page() {
+    use tessera_engine::testing::{answer, batch_events, collect_ids, host_settings, kept_k, req};
+    let (g, w) = toy_decoder(2, 64, 71);
+    let (recipe, store, dir) = paged_ssd("disk-lost-page", "16M");
+    let p: Vec<u32> = (0..50).map(|i| (i * 5 + 1) % 31).collect();
+    let q: Vec<u32> = p[..24].iter().copied().chain([30; 8]).collect();
+    let ask = || Request {
+        logprobs: Some(0),
+        ..req(&p, 3)
+    };
+    let mut e = open_engine(&g, &w, 64, &recipe, &host_settings());
+    e.set_kv_store(&store).unwrap();
+    let cold = answer(&mut Batch::new(&mut e, Box::new(Fair)), ask());
+    let _ = run_reuse(&mut e, &p, 3);
+    let mut batch = Batch::new(&mut e, Box::new(Fair));
+    batch.reuse();
+    let _ = batch_events(&mut batch, &q, 3);
+    tessera_engine::kv::PageStore::open_mode(&dir, 1, false).unwrap();
+    let evs = answer(&mut batch, ask());
+    assert_eq!(kept_k(&evs), Some(24));
+    assert_eq!(collect_ids(&evs), collect_ids(&cold));
+    for pair in evs[1..].iter().zip(&cold) {
+        if let (Event::Logprob(a), Event::Logprob(b)) = pair {
+            assert!((a.logprob - b.logprob).abs() < 1e-3, "{a:?} {b:?}");
+        }
+    }
+}
+
+#[test]
 fn split_kept_multi_step() {
     use std::collections::HashSet;
     use tessera_engine::drama3::{Config, tower_stepper, tts_stepper};
@@ -147,7 +176,7 @@ fn bounded_rejects_int4() {
 }
 
 #[test]
-fn mistral5_unembed_topk_lp() {
+fn mistral5_unembed_lp() {
     use tessera_engine::testing::{host_settings, open_target};
     use tessera_engine_hooks::{Hooks, top1_lp};
     use tessera_interp::{Tensor, run};

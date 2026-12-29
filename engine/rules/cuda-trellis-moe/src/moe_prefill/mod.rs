@@ -627,6 +627,23 @@ fn down_threads(k: &PfDown) -> usize {
 fn down_f16_tma(k: &PfDown) -> bool {
     !k.b.mx8 && (k.b.down_opts & 16) != 0
 }
+fn down_smem_bytes(k: &PfDown) -> usize {
+    let tma = k.b.int8 && (k.b.down_opts & 16) != 0;
+    if tma
+        && !k.dual_ob
+        && !k.b.wg2()
+        && k.b.bm == 64
+        && k.code == (9, 3)
+        && k.dn1_blk.or(k.b.min_blocks).is_none_or(|b| b >= 3)
+    {
+        let ww = 256 * 9;
+        let stride = (k.b.bm / 8) * 264;
+        let k_bytes = (stride + 2 * ww) * 4;
+        let ep_bytes = k.b.bm.min(32) * 132 * 4 + 2 * k.b.bm * 4;
+        return k_bytes.max(ep_bytes) + 96 + 2 * k.b.bm * 4;
+    }
+    down_entry(k).smem
+}
 fn down_needs(k: &PfDown) -> Needs {
     if down_f16_tma(k) && k.b.bm == 64 {
         let slot = 3 + usize::from(k.dual_ob);
@@ -637,7 +654,7 @@ fn down_needs(k: &PfDown) -> Needs {
     } else {
         0
     };
-    let bytes = down_entry(k).smem + tma_pad;
+    let bytes = down_smem_bytes(k) + tma_pad;
     if k.b.wg2() {
         pf_dyn_needs(down_threads(k), PF_WG2_DOWN_STATIC, bytes)
     } else {
@@ -778,7 +795,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
             if down_f16_tma(k) && k.b.bm == 64 {
                 640 + f16_tma_dyn_smem(3 + usize::from(k.dual_ob), &[k.code], k.b.bm)
             } else {
-                down_entry(k).smem + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC
+                down_smem_bytes(k) + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC
             },
             if k.dual_ob { 4 } else { 2 } * k.b.bm * BLOCK * BLOCK / th,
         ],

@@ -1,12 +1,12 @@
 //! Native Metal GQA split-K decode and FlashAttention-2 prefill.
 
-use tessera_graph::{Mask, Op, Order};
+use tessera_attention::ragged_f32;
+use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::kept::{Dense, Layout};
+use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Term, Tree,
+    Arg, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
 };
 use tessera_metal_attention::lead_args;
 
@@ -410,62 +410,16 @@ fn combine_launches(c: &MetalAttnCombine, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    let Term::Op(Op::Attend(a)) = &node.term else {
-        return None;
-    };
-    if !a.ragged || a.tree || a.picked || a.sinks || a.rel_bias {
-        return None;
-    }
-    let back = match a.mask {
-        Mask::Causal => u32::MAX as usize,
-        Mask::Back(n) => n.min(u32::MAX as u64) as usize,
-        _ => return None,
-    };
-    if node.form.name() != "f32" {
-        return None;
-    }
-    let (q, k, v, slots, positions) = (
-        node.args[0],
-        node.args[1],
-        node.args[2],
-        node.args[3],
-        node.args[4],
-    );
-    if tree.node(q).form.name() != "f32" {
-        return None;
-    }
-    let kv_form = tree.node(k).form;
-    if tree.node(v).form.name() != kv_form.name() {
-        return None;
-    }
-    let (&[rows, heads, width], &[seqs, most, kv_heads, _]) =
-        (&tree.node(q).shape[..], &tree.node(k).shape[..])
-    else {
-        return None;
-    };
-    if tree.node(v).shape.last() != Some(&width) || kv_heads == 0 || !heads.is_multiple_of(kv_heads)
-    {
-        return None;
-    }
-    let (kept, context): (&'static dyn Layout, usize) =
-        match (&tree.node(k).term, &tree.node(v).term) {
-            (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
-                let (_, layout, ctx) = tree.kept_layout(*ki)?;
-                let (_, vlayout, vctx) = tree.kept_layout(*vi)?;
-                if vlayout != layout || vctx != ctx {
-                    return None;
-                }
-                (layout, ctx)
-            }
-            (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => return None,
-            _ => (&Dense, most),
-        };
+    let r = ragged_f32(tree, at, true, true)?;
+    let (q, k, v, slots, positions) = (r.q, r.k, r.v, r.slots, r.positions);
+    let (rows, heads, width, seqs, kv_heads, kv_form) =
+        (r.rows, r.heads, r.width, r.seqs, r.kv_heads, r.kv_form);
+    let (kept, context, back) = (r.kept, r.context, r.back);
     kept_params(kept, context)?;
 
-    let (slot_bias, bias_stride) = match a.slot_bias_arg() {
+    let (slot_bias, bias_stride) = match r.slot_bias_arg {
         Some(i) => {
-            let sb = node.args[i];
+            let sb = tree.node(at).args[i];
             if tree.node(sb).form.name() != "f32" {
                 return None;
             }
@@ -525,7 +479,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         heads,
         kv_heads,
         width,
-        scale: a.scale,
+        scale: r.scale,
         bias_stride,
         kept,
         kv_form,

@@ -757,7 +757,7 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
             continue;
         }
         // Weights read through views or vectors split with readers.
-        if whole_weight(g, n, 2) || whole_weight(g, n, 1) {
+        if whole_weight(g, n, 2) || whole_weight(g, n, 1) || whole_weight(g, n, 3) {
             col_weights.push(weight_idx(n));
             continue;
         }

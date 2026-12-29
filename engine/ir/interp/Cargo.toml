@@ -14,3 +14,4 @@ tessera-mem = { workspace = true }
 [dev-dependencies]
 tessera-graph-passes = { workspace = true }
 tessera-trace = { workspace = true }
+tessera-testkit = { workspace = true }

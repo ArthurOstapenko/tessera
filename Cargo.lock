@@ -2585,6 +2585,15 @@ name = "tessera-automod"
 version = "0.1.0"
 
 [[package]]
+name = "tessera-ax8860"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-gpukit",
+ "tessera-mem",
+]
+
+[[package]]
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
@@ -3519,6 +3528,7 @@ dependencies = [
  "tessera-codec-qwen35",
  "tessera-device",
  "tessera-device-grid",
+ "tessera-engine-batch",
  "tessera-engine-comm",
  "tessera-engine-forward",
  "tessera-engine-hooks",
@@ -3541,6 +3551,24 @@ dependencies = [
  "tessera-trace",
  "tessera-turns",
  "tessera-wasm",
+]
+
+[[package]]
+name = "tessera-engine-batch"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine",
+ "tessera-engine-forward",
+ "tessera-engine-hooks",
+ "tessera-engine-settings",
+ "tessera-kv",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -3779,6 +3807,7 @@ name = "tessera-graph-passes"
 version = "0.1.0"
 dependencies = [
  "tessera-graph",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -3957,6 +3986,7 @@ dependencies = [
  "tessera-graph",
  "tessera-graph-passes",
  "tessera-mem",
+ "tessera-testkit",
  "tessera-trace",
  "thiserror",
 ]

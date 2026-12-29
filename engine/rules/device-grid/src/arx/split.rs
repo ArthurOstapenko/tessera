@@ -290,7 +290,7 @@ pub(crate) fn split_gr_max_part(
     mesh: bool,
     (rank, ranks): (usize, usize),
     pipe_gather_bytes: usize,
-    fp4: bool,
+    fp4_mode: u8,
     op: SliceOp,
 ) -> Option<u32> {
     if !enabled
@@ -309,8 +309,8 @@ pub(crate) fn split_gr_max_part(
         && op.len.is_multiple_of(part_align)
         && use_pipe_gather(op.wire, op.total, pipe_gather_bytes);
     if pipelined {
-        let slot_elems = if fp4 && op.wire == DType::Fp8 {
-            fp4_elems(ArxLink::SLOT_BYTES)
+        let slot_elems = if fp4_mode > 0 && op.wire == DType::Fp8 {
+            fp4_elems(ArxLink::SLOT_BYTES, fp4_mode)
         } else {
             wire_elems(op.wire, ArxLink::SLOT_BYTES)
         };
@@ -336,7 +336,7 @@ pub(crate) fn split_rs_max_part(
     enabled: bool,
     mesh: bool,
     (rank, ranks): (usize, usize),
-    fp4: bool,
+    fp4_mode: u8,
     op: SliceOp,
 ) -> Option<u32> {
     if !enabled
@@ -355,8 +355,8 @@ pub(crate) fn split_rs_max_part(
     if !op.len.is_multiple_of(part_align) {
         return None;
     }
-    let fit = if fp4 && op.wire == DType::Fp8 {
-        fp4_send_fit(ranks)
+    let fit = if fp4_mode > 0 && op.wire == DType::Fp8 {
+        fp4_send_fit(ranks, fp4_mode)
     } else {
         send_fit(op.wire, ranks)
     };
@@ -686,12 +686,17 @@ where
     }
 
     fn gr_max_part(&self, op: SliceOp) -> Option<u32> {
+        let fp4_mode = if self.fp4.as_ref().is_some_and(|k| k.gr_send.is_some()) {
+            self.wire_fp4
+        } else {
+            0
+        };
         split_gr_max_part(
             self.split_phase && !self.broken && self.split.is_some(),
             self.mem.mesh,
             (self.mem.rank as usize, self.mem.ranks as usize),
             self.pipe_gather_bytes,
-            self.fp4.as_ref().is_some_and(|k| k.gr_send.is_some()),
+            fp4_mode,
             op,
         )
     }
@@ -838,11 +843,16 @@ where
     }
 
     fn rs_max_part(&self, op: SliceOp) -> Option<u32> {
+        let fp4_mode = if self.fp4.as_ref().is_some_and(|k| k.rs_send.is_some()) {
+            self.wire_fp4
+        } else {
+            0
+        };
         split_rs_max_part(
             self.split_phase && !self.broken && self.split.is_some(),
             self.mem.mesh,
             (self.mem.rank as usize, self.mem.ranks as usize),
-            self.fp4.as_ref().is_some_and(|k| k.rs_send.is_some()),
+            fp4_mode,
             op,
         )
     }

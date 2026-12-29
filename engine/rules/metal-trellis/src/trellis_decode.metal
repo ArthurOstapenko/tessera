@@ -30,6 +30,7 @@ enum TmBook : uint {
     TM_BOOK_MUL1_F16 = 5u,
     TM_BOOK_Q7X = 6u,
     TM_BOOK_PMUL1X_I8 = 7u,
+    TM_BOOK_MUL1_I8 = 8u,
 };
 
 static inline constexpr bool tm_is_pair(uint book) {
@@ -62,21 +63,20 @@ static inline half4 tm_round_e4m3_4(half4 v) {
 }
 
 // Register 128-point Walsh-Hadamard transform across one SIMD group.
-static inline void tm_wht128(thread float v[4], uint lane, float scale) {
-    float a0 = v[0] + v[1], a1 = v[0] - v[1];
-    float a2 = v[2] + v[3], a3 = v[2] - v[3];
-    v[0] = a0 + a2;
-    v[1] = a1 + a3;
-    v[2] = a0 - a2;
-    v[3] = a1 - a3;
+static inline float4 tm_wht128(float4 v, uint lane, float scale) {
+    float a0 = v.x + v.y, a1 = v.x - v.y;
+    float a2 = v.z + v.w, a3 = v.z - v.w;
+    v = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
     for (uint mask = 1u; mask < 32u; mask <<= 1u) {
         float sign = (lane & mask) ? -1.0f : 1.0f;
-        for (uint i = 0u; i < 4u; i++) {
-            float peer = simd_shuffle_xor(v[i], ushort(mask));
-            v[i] = peer + sign * v[i];
-        }
+        float4 peer = float4(
+            simd_shuffle_xor(v.x, ushort(mask)),
+            simd_shuffle_xor(v.y, ushort(mask)),
+            simd_shuffle_xor(v.z, ushort(mask)),
+            simd_shuffle_xor(v.w, ushort(mask)));
+        v = peer + sign * v;
     }
-    for (uint i = 0u; i < 4u; i++) v[i] *= scale;
+    return v * scale;
 }
 
 // Decodes four mul1 E4M3 weights via half FMA.
@@ -101,17 +101,27 @@ static inline void tm_load_mul1_lut(threadgroup ushort *lut, uint tid) {
     lut[tid] = v.x; lut[tid + 256u] = v.y; lut[tid + 512u] = v.z; lut[tid + 768u] = v.w;
 }
 
+// Packed sum pairs as int8, ties to zero.
+static inline vec<int8_t, 4> tm_sums_to_i8_4(uint2 sums) {
+    uint2 t = sums + 0x00030003u;
+    uint2 u = (((t + ((~t >> 9u) & 0x00010001u)) >> 2u) & 0x00FF00FFu) ^ 0x00800080u;
+    return as_type<vec<int8_t, 4>>(ushort2(u | (u >> 8u)));
+}
+
 template <uint BOOK>
-static inline half4 tm_decode_quad(
+static inline auto tm_decode_quad(
     uint a, uint b, uint c, uint d, threadgroup const ushort *lut = nullptr) {
-    if constexpr (BOOK == TM_BOOK_MUL1 || BOOK == TM_BOOK_MUL1_F16) {
+    if constexpr (BOOK == TM_BOOK_MUL1 || BOOK == TM_BOOK_MUL1_F16 || BOOK == TM_BOOK_MUL1_I8) {
         uint4 z = uint4(a, b, c, d) * TM_MUL1;
         uint4 t = (z & 0x00FF00FFu) + ((z >> 8u) & 0x00FF00FFu);
         uint4 s = (t & 0xFFFFu) + (t >> 16u);
-        if constexpr (BOOK == TM_BOOK_MUL1_F16) {
+        if constexpr (BOOK == TM_BOOK_MUL1_I8) {
+            return tm_sums_to_i8_4(as_type<uint2>(ushort4(s)));
+        } else if constexpr (BOOK == TM_BOOK_MUL1_F16) {
             return as_type<half4>(ushort4(s) | ushort4(0x4800u)) - half4(11.984375h);
+        } else {
+            return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
         }
-        return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
     } else {
         uint4 h = ((uint4(a, b, c, d) * TM_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
         half2 h0 = as_type<half2>(h.x), h1 = as_type<half2>(h.y);
@@ -166,9 +176,7 @@ static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
 
 // Two pairs as int8 `(S - 510) / 4`, ties to zero.
 static inline vec<int8_t, 4> tm_decode_pmul1x_i8_2(uint w0, uint w1) {
-    uint2 t = tm_pmul1x_f16_sums(w0, w1) + 0x00030003u;
-    uint2 u = (((t + ((~t >> 9u) & 0x00010001u)) >> 2u) & 0x00FF00FFu) ^ 0x00800080u;
-    return as_type<vec<int8_t, 4>>(ushort2(u | (u >> 8u)));
+    return tm_sums_to_i8_4(tm_pmul1x_f16_sums(w0, w1));
 }
 
 static inline half4 tm_decode_pmul1x2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
