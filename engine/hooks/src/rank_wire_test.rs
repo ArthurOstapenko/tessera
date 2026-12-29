@@ -4,7 +4,6 @@ use tessera_engine_comm::Sockets;
 use tessera_lower::Error as Le;
 use tessera_run::Error as Re;
 use tessera_testkit::tcp_pair;
-
 type P = Result<usize, Error>;
 fn vote(r0: (P, P), r1: (P, P)) -> (Result<bool, Error>, Result<bool, Error>) {
     let (a, b) = tcp_pair().unwrap();
@@ -13,7 +12,6 @@ fn vote(r0: (P, P), r1: (P, P)) -> (Result<bool, Error>, Result<bool, Error>) {
     let t = std::thread::spawn(move || decide_plan(Some(&mut c1), r1.0, r1.1));
     (decide_plan(Some(&mut c0), r0.0, r0.1), t.join().unwrap())
 }
-
 #[test]
 fn ranked_plan_votes() {
     let u = || Err(Error::Lower(Le::Unbound));
@@ -32,19 +30,8 @@ fn ranked_plan_votes() {
     assert!(is_u(a) && is_u(b));
     let (a, b) = vote((Ok(10), Ok(15)), (u(), u()));
     assert!(is_d(a) && is_u(b));
-    let pack = |h: u64| {
-        [0u8; 8]
-            .into_iter()
-            .chain(h.to_le_bytes())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        count_host_peers(&[pack(1), pack(2), pack(3), pack(4)], 1),
-        1
-    );
-    assert_eq!(
-        count_host_peers(&[pack(9), pack(9), pack(7), pack(7)], 9),
-        2
-    );
+    let pack = |h: u64| [[0u8; 8], h.to_le_bytes()].concat();
+    let peers = |hs: [u64; 4], me| count_host_peers(&hs.map(pack), me);
+    assert_eq!((peers([1, 2, 3, 4], 1), peers([9, 9, 7, 7], 9)), (1, 2));
     assert_eq!(count_host_peers(&[pack(5), pack(5)], 5), 2);
 }

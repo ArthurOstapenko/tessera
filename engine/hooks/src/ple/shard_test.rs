@@ -1,9 +1,9 @@
 use super::shard::scatter_packed_shards;
+use crate::ple_test::row;
 use crate::{PleConfig, PleRowFormat, PleStore, Row};
 use tessera_graph::{Bf16, E4M3};
 use tessera_mem::{form::Form, ple::FP8_ROW96_BF16};
 use tessera_testkit::Scratch;
-
 #[test]
 fn fp8_row_packed_parity() {
     let dir = Scratch::new("ple-fp8-packed");
@@ -39,14 +39,7 @@ fn fp8_row_packed_parity() {
     let (mut rs, mut ps) = (open(&cfg), open(&cfg));
     ps.set_packed_prefetch(true);
     assert_eq!(ps.packed_row_bytes(), 6272);
-    let mk = |k| -> Vec<Row> {
-        let r = |i| Row {
-            slot: 0,
-            token: ((i * 7 + 3) % 64) as u32,
-            position: i as u32,
-        };
-        (0..k).map(r).collect()
-    };
+    let mk = |k: u32| -> Vec<Row> { (0..k).map(|i| row(0, (i * 7 + 3) % 64, i)).collect() };
     let rev: &[u32] = &[7, 6, 5, 4, 3, 2, 1, 0];
     let cases = [
         (1, 1, None, None),
@@ -65,7 +58,6 @@ fn fp8_row_packed_parity() {
         let want = rs.fill_owned_inv(&rows, filled, own, inv).unwrap();
         let raw = ps.fill_packed(&rows, filled, own, inv).unwrap();
         assert_eq!(raw.len(), own.map_or(filled, |(a, b)| b - a) * 6272);
-        assert!(k != 4096 || raw.len() == 25_690_112);
         let got = FP8_ROW96_BF16.unpack_all(&raw);
         let wf = want.floats().unwrap();
         assert!(got.iter().zip(wf).all(|(a, b)| a.to_bits() == b.to_bits()));

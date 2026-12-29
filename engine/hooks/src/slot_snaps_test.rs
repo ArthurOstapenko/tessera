@@ -1,10 +1,8 @@
 use crate::kept::Kept;
 use crate::{Lanes, Row};
-
 fn row(slot: u32, pos: u32) -> Row {
     crate::ple_test::row(slot, 0, pos)
 }
-
 /// Keeps a 40-row tail with snapshots.
 pub(crate) fn keep_tail(
     kept: &mut Kept,
@@ -19,7 +17,6 @@ pub(crate) fn keep_tail(
     kept.finish_exact_snaps(a.slot, tok, snaps, 40);
     a.slot
 }
-
 type Host = (Vec<(u32, u32)>, usize);
 fn room(h: &mut Host, n: usize) -> bool {
     h.0.len() + n <= h.1
@@ -27,7 +24,6 @@ fn room(h: &mut Host, n: usize) -> bool {
 fn clear(h: &mut Host, s: u32, keep: &[u32]) {
     h.0.retain(|x| x.0 != s || keep.contains(&x.1));
 }
-
 fn check_churn(kept: &mut Kept, host: &mut Host, slots: usize, t: u32, cap: usize) -> [u32; 2] {
     host.1 = cap;
     let pair = [t, t + 50].map(|x| (x, kept.admit_exact_snap(&[x; 40], 0).unwrap().slot));
@@ -51,7 +47,6 @@ fn check_churn(kept: &mut Kept, host: &mut Host, slots: usize, t: u32, cap: usiz
     assert!((0..slots as u32).all(held));
     last
 }
-
 /// Evicted tails release snapshots and marks spare tails.
 #[test]
 fn evicted_tails() {
@@ -62,7 +57,6 @@ fn evicted_tails() {
     k.grow(b.slot, 60).unwrap();
     assert_eq!((b.slot != a, k.take_gone()), (true, vec![a]));
     assert!(k.snap_ids(a).is_empty());
-
     let short = |x| [7; 8].into_iter().chain([x; 10]).collect::<Vec<u32>>();
     let long = || [7; 8].into_iter().chain([1; 32]).collect::<Vec<u32>>();
     let (mut kept, mut plain) = (Kept::new(3, 64), Kept::new(3, 64));
@@ -93,7 +87,6 @@ fn evicted_tails() {
     let s = crate::SnapTrack::adopted(vec![(4096, 6), (8192, 7), (12288, 8), (16384, 9)], Some(6));
     assert_eq!(s.next_landmark(), 7);
 }
-
 /// Idle drop order and prompt-end cap preservation.
 #[test]
 fn snap_cap_order() {
@@ -108,7 +101,6 @@ fn snap_cap_order() {
     let rest: Vec<u32> = std::iter::from_fn(|| kept.drop_idle_snap()).collect();
     assert_eq!(rest, vec![old, new, new, old, new]);
     assert_eq!((kept.snap_ids(old), kept.snap_ids(new)), (vec![2], vec![2]));
-
     assert_eq!([3, 5, 6].map(|id| crate::snap_need(id, 2)), [0, 1, 3]);
     let (slots, mut host, mut last) = (6, (Vec::new(), 0), [0, 0]);
     let mut kept = Kept::new(slots, 64);
@@ -117,7 +109,6 @@ fn snap_cap_order() {
     }
     assert_eq!(last.map(|s| kept.snap_ids(s)), [vec![4], vec![6, 7, 4]]);
 }
-
 #[test]
 fn exact_tail_adopt() {
     let mut paged = Kept::paged(2, 64, 8, 16);
@@ -137,7 +128,6 @@ fn exact_tail_adopt() {
     assert_eq!((a1.slot, a1.skip), (s1, 3));
     assert_eq!(paged.totals().hits, 2);
 }
-
 #[test]
 fn prompt_boundary_adopt() {
     let mut dense = Kept::new(2, 32).with_slack(4);
@@ -155,7 +145,6 @@ fn prompt_boundary_adopt() {
     dense.finish_exact_snaps(a1.slot, vec![1, 2, 3, 4, 9, 10], vec![(4, 0)], 9);
     let miss = dense.admit_exact_snap(&[1, 2, 3, 4, 11], 4).unwrap();
     assert_eq!((miss.skip, miss.restored), (0, None));
-
     let mut paged = Kept::paged(2, 64, 8, 4).with_slack(4);
     let mut lanes = Lanes::new(4, 8, 2, 8);
     let p0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
@@ -165,7 +154,6 @@ fn prompt_boundary_adopt() {
     let p1 = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
     assert_eq!((p1.slot, p1.skip, p1.restored), (p0.slot, 5, Some(0)));
 }
-
 #[test]
 fn periodic_rewind() {
     let mut k = Kept::new(2, 128).with_slack(6).with_rewind_stride(2);
@@ -191,7 +179,6 @@ fn periodic_rewind() {
     off.finish_exact_snaps(o.slot, (1..=72).collect(), vec![], 72);
     assert_eq!(off.admit_exact_snap(&long, 69).unwrap().skip, 0);
 }
-
 #[test]
 fn yoco_exact_floor() {
     let (p40, p50): (Vec<u32>, Vec<u32>) = ((1..=40).collect(), (1..=50).collect());
@@ -243,7 +230,6 @@ fn yoco_exact_floor() {
         assert_eq!(k.admit_exact_snap(&br, br.len() - 1).unwrap().skip, 0);
     }
 }
-
 #[test]
 fn custom_tail_split() {
     let mut tr = crate::SnapTrack::default();

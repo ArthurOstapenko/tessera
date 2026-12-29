@@ -64,16 +64,8 @@ fn lattice_couples() {
     };
     let key = key_of(cfg, 314, 10);
     let (r0, r1) = ([1.2f32, 2.0, 1.9, 0.5], [0.7f32, 1.5, 2.1, 1.8]);
-    let drafted = draw_logits(
-        &[r0, r1].concat(),
-        4,
-        2,
-        Some(key),
-        None,
-        None,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let flat = [r0, r1].concat();
+    let drafted = draw_logits(&flat, 4, 2, Some(key), None, None, &mut Vec::new()).unwrap();
     let mut ver = Sampler::new(cfg).with_gumbel(true);
     ver.gumbel = Some((314, 10));
     let (accepted, _) = ver.verify(&drafted, &mut [r0, r1, r0].concat(), 4, &[], 0);
@@ -98,7 +90,6 @@ fn lattice_couples() {
         );
     }
 }
-
 #[test]
 fn lattice_bellman_dp() {
     let eval = |s: &[f32], path: &[u32], k: usize| -> f64 {
@@ -112,22 +103,11 @@ fn lattice_bellman_dp() {
         }
         e
     };
-    let sc = [
-        0.55f32.ln(),
-        0.45f32.ln(),
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.95f32.ln(),
-        0.05f32.ln(),
-    ];
+    let sc = [0.55f32, 0.45, 1.0, 1.0, 1.0, 1.0, 0.95, 0.05].map(f32::ln);
     let (dp, lp) = walk_lattice(&[0, 1, 0, 1], &sc, 2, 2, None);
     assert!(dp == [1, 0] && (lp[0].exp() - 0.45).abs() < 1e-5 && (lp[1].exp() - 0.95).abs() < 1e-5);
-    assert_eq!(
-        walk_lattice(&[0, 1], &[0.0, f32::from_bits(1), 0.0, 0.0], 1, 2, None).0,
-        [1]
-    );
+    let tiny = [0.0, f32::from_bits(1), 0.0, 0.0];
+    assert_eq!(walk_lattice(&[0, 1], &tiny, 1, 2, None).0, [1]);
     let mut rng = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || {
         rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -154,10 +134,8 @@ fn lattice_bellman_dp() {
             u = (0..16).max_by(|&x, &y| r[x].total_cmp(&r[y])).unwrap();
             *g = u as u32;
         }
-        let (ed, eg) = (
-            eval(&s, &walk_lattice(&c16, &s, 7, 16, None).0, 16),
-            eval(&s, &gp, 16),
-        );
+        let ed = eval(&s, &walk_lattice(&c16, &s, 7, 16, None).0, 16);
+        let eg = eval(&s, &gp, 16);
         assert!(ed + 1e-6 >= eg);
         strict += usize::from(ed > eg + 1e-3);
     }

@@ -4,7 +4,6 @@ use crate::sample::{
 };
 use crate::{Allowed, Allowed::*, Edit, Request, ThinkLimit, ThinkPhase, TokenSeq};
 use tessera_engine_comm::{Reader, Writer};
-
 /// `exp_f32` keeps within one ulp of `e^x`.
 #[test]
 fn exp_f32_within_ulp() {
@@ -18,7 +17,6 @@ fn exp_f32_within_ulp() {
         assert!((f64::from(exp_f32(x)) - want).abs() <= ulp, "x {x}");
     }
 }
-
 #[test]
 fn top_logprobs_sorted() {
     let logits = [1.0f32, 3.0, 2.0, f32::NEG_INFINITY];
@@ -28,7 +26,6 @@ fn top_logprobs_sorted() {
     assert!((chosen - (2.0 - lse) as f32).abs() < 1e-5);
     assert_eq!(top.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 2, 0]);
 }
-
 /// Follower ranks decode thinking limits, phase, and logprobs.
 #[test]
 fn think_crosses_ranks() {
@@ -98,7 +95,6 @@ fn think_crosses_ranks() {
         p4.is_last && !p4.need_gen && p4.pick_n > 0 && p4.scored() == 0 && p4.picks().is_empty()
     );
 }
-
 /// Device picks off a normal logit take the host argmax.
 #[test]
 fn device_top_falls_back() {
@@ -108,7 +104,6 @@ fn device_top_falls_back() {
     check_top(&mut ids, |_| true, 3, |r| Ok::<_, ()>(logits[r].to_vec())).unwrap();
     assert_eq!(ids, [2, 1, 0]);
 }
-
 /// Top k and top p match sorted weights.
 #[test]
 fn top_above_weights() {
@@ -159,7 +154,6 @@ fn top_above_weights() {
         assert_eq!(got, rank, "{n} {step} {p}");
     }
 }
-
 /// Short `Allowed::Bits` and OOV/non-finite `Allowed::One` fall back.
 #[test]
 fn short_bits_and_one() {

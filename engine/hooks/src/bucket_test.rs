@@ -4,7 +4,6 @@ use tessera_codegen::Precision;
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, U32_FORM};
 use tessera_lower::{Plan, Platform, Slot};
 use tessera_run::{Base, Error as RunError, Run};
-
 fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
     use tessera_graph::{
         Act, DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output,
@@ -51,12 +50,8 @@ fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
         });
         id
     };
-    let (x, w0, w1, w2) = (
-        push(Op::Input { entry: 0, port: 0 }, &[]),
-        push(Op::Weight(0), &[]),
-        push(Op::Weight(1), &[]),
-        push(Op::Weight(2), &[]),
-    );
+    let x = push(Op::Input { entry: 0, port: 0 }, &[]);
+    let [w0, w1, w2] = [0, 1, 2].map(|i| push(Op::Weight(i), &[]));
     let h = push(Op::Matmul, &[x, w0]);
     let a = push(row(Stage::Act(Act::Silu)), &[h]);
     let d = push(Op::Matmul, &[a, w1]);
@@ -67,7 +62,6 @@ fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
         .unwrap()
         .graph
 }
-
 #[test]
 fn own_unshard_opt_in() {
     use tessera_graph::{Op, PathSeg, Placement, Row, Stage};
@@ -95,7 +89,6 @@ fn own_unshard_opt_in() {
     let hd = own_rows_attn_with(&head, usize::MAX, false).unwrap();
     assert_eq!(hd.weights[2].ty.placement, Placement::split(0));
 }
-
 #[test]
 #[rustfmt::skip]
 fn yoco_split_buckets() {
@@ -114,7 +107,6 @@ fn yoco_split_buckets() {
     assert_eq!(f(14000, 0, (16384, 2546, 64)), 2546);
     assert_eq!(f(43238, 32768, (16384, 0, 64)), 64);
 }
-
 struct CopyRun {
     base: Base,
     src_base: u64,
@@ -123,7 +115,6 @@ struct CopyRun {
     dst: Vec<u8>,
     ops: Vec<(usize, u64, usize)>,
 }
-
 impl Run for CopyRun {
     fn base(&self) -> &Base {
         &self.base
@@ -165,7 +156,6 @@ impl Run for CopyRun {
         Precision::EXACT
     }
 }
-
 fn copy_run(src: Vec<u8>, dst_len: usize) -> CopyRun {
     CopyRun {
         base: Base::default(),
@@ -176,7 +166,6 @@ fn copy_run(src: Vec<u8>, dst_len: usize) -> CopyRun {
         ops: Vec::new(),
     }
 }
-
 #[test]
 fn copy_pad_bf16() {
     let mk_slot = |form| Slot {
