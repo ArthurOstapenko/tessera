@@ -6,8 +6,8 @@ mod wg2;
 pub(crate) use self::propose::chain_is_mx8;
 use self::wg2::{
     COMMON_CUH, F16_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS,
-    S8_CUH, S8_TOK_CUH, TMA_CUH, WG2_CUH, f16_dyn_needs, f16_tma_dyn_smem, pf_dyn_needs, pf_load,
-    pf_mx8_codes, pf_wg2_needs, prep_smem,
+    S8_CUH, S8_HALF_CUH, S8_TOK_CUH, TMA_CUH, WG2_CUH, f16_dyn_needs, f16_tma_dyn_smem,
+    pf_dyn_needs, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
 };
 pub(crate) use self::wg2::{pf_pick_for, push_pf_prune};
 use super::{
@@ -53,6 +53,7 @@ tessera_device::device_module!(
             ("moe_prefill_f16.cuh", F16_CUH),
             ("moe_prefill_common.cuh", COMMON_CUH),
             ("moe_prefill_s8.cuh", S8_CUH),
+            ("moe_prefill_s8_half.cuh", S8_HALF_CUH),
             ("moe_prefill_s8_tok.cuh", S8_TOK_CUH),
             ("moe_prefill_wg2.cuh", WG2_CUH),
         ]
@@ -367,6 +368,7 @@ fn pf_source(
         PF_WG2_THREADS,
     );
     add(extra == 3 && (kind == 1 || kind == 2), "PF_TOK_PREP", 1);
+    add((b.down_opts & 32) != 0 && kind == 2, "PF_SPLIT128", 1);
     add(extra != 0 && extra != 3 && kind == 2, "PF_FUSE_PREP", 1);
     add(extra == 2 && kind == 2, "PF_FC1_DUAL", 1);
     add(extra != 0 && kind > 2, "PF_DOWN_SWIZZLE", extra as usize);
@@ -547,7 +549,11 @@ fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
         ]);
     }
     let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
-    let down = max_tiles(k.b.rows, k.b.count, k.b.bm);
+    let down = if (k.b.down_opts & 32) != 0 {
+        2 * max_tiles(k.b.rows, k.b.count, PF_WG2_BM)
+    } else {
+        max_tiles(k.b.rows, k.b.count, k.b.bm)
+    };
     crate::one_launch(args, Shape::grid((across, down), k.b.threads()))
 }
 fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
@@ -560,9 +566,14 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     } else {
         2 * bpe * packed_rows * k.hidden
     };
+    let meta_bm = if (k.b.down_opts & 32) != 0 {
+        PF_WG2_BM
+    } else {
+        k.b.bm
+    };
     let mut reads = vec![
         x_read as f64,
-        (4 * meta_len(k.b.rows, k.b.count, k.b.bm)) as f64,
+        (4 * meta_len(k.b.rows, k.b.count, meta_bm)) as f64,
         k.forms.0.bytes(tiles * k.ffn * k.hidden) as f64,
         scale_elem_bytes(k.b.flags, PF_GSV_SHIFT) * (tiles * k.ffn) as f64,
         k.forms.1.bytes(tiles * k.ffn * k.hidden) as f64,

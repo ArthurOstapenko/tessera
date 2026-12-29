@@ -78,11 +78,7 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u)
 #elif PF_WG2
 #define PF_DN1_BLK 1
 #elif PF_S8 && PF_BM == 128u
-#if defined(PF_ONLY_K2) && PF_ONLY_K2 <= 6
 #define PF_DN1_BLK 2
-#else
-#define PF_DN1_BLK 1
-#endif
 #elif (defined(PF_ONLY_K2) && PF_ONLY_K2 > 8 && (!PF_S8 || PF_BM >= 64u) && \
     !(PF_S8 && PF_USE_TMA && PF_BM == 64u && PF_ONLY_K2 == 9 && defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3)) || \
     (!PF_S8 && defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 4 && defined(PF_ONLY_K2) && PF_ONLY_K2 >= 6)
@@ -201,6 +197,22 @@ template <bool SPLIT_TI = true> static __device__ __forceinline__ void pf_cp_bta
     for (u32 i = tid; i < n_v4; i += 256u) matmul::cp16(dst + (i << 2u), src + (i << 2u), true);
     matmul::cp_commit();
     if constexpr (!SPLIT_TI) for (u32 i = n_v4 + tid; i < PF_NT * (PF_TILE >> 2u); i += 256u) reinterpret_cast<uint4*>(dst)[i] = make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+static __device__ __forceinline__ void pf_cp_half(u32* dst, const u32* src, u32 tid, u32 n_ti) {
+#if PF_S8
+    if (n_ti == 8u) {
+        constexpr u32 FULL_V4 = 8u * (PF_TILE >> 2u);
+#pragma unroll
+        for (u32 i = tid; i < FULL_V4; i += 256u) pf_cp16(dst + (i << 2u), src + (i << 2u), true);
+        matmul::cp_commit();
+        return;
+    }
+    u32 n_v4 = n_ti * (PF_TILE >> 2u);
+    for (u32 i = tid; i < n_v4; i += 256u) pf_cp16(dst + (i << 2u), src + (i << 2u), true);
+    matmul::cp_commit();
+#else
+    (void)dst; (void)src; (void)tid; (void)n_ti;
 #endif
 }
 
@@ -397,14 +409,17 @@ static __device__ __forceinline__ void pf_prep_blk(
 }
 #define PF_FP_P , const void* x_in, const void* gate_su, const void* up_su, const void* signs_in, u32 repeat, u32 pflags
 #define PF_FP_A , xpre_f, gate_su, up_su, signs_in, repeat, pflags
+#define PF_FP_F , x_in, gate_su, up_su, signs_in, repeat, pflags
 #define PF_FP_G , const void* gate_su, const void* up_su, const void* signs_in, u32 repeat, u32 pflags
 #elif defined(PF_TOK_PREP)
 #define PF_FP_P , const void* x_tok, const void* gate_su, const void* up_su, u32 tokens, u32 repeat
 #define PF_FP_A , xpre_f, gate_su, up_su, rows / repeat, repeat
+#define PF_FP_F , x_tok, gate_su, up_su, tokens, repeat
 #define PF_FP_G , const void* gate_su, const void* up_su, u32 repeat
 #else
 #define PF_FP_P
 #define PF_FP_A
+#define PF_FP_F
 #define PF_FP_G
 #endif
 
@@ -520,10 +535,34 @@ template <bool FRESH = false> static __device__ __forceinline__ u32 pf_fc1_c() {
 #endif
 }
 
+static __device__ __forceinline__ u64 pf_fc1_dst_off(u32 ep_t, u32 chunks, u32 c) {
+#if defined(PF_SPLIT128)
+    return ((u64(ep_t >> 1u) * chunks + c) * 2ull + u64(ep_t & 1u)) * PF_STRIDE;
+#else
+    return (u64(ep_t) * chunks + c) * PF_STRIDE;
+#endif
+}
 static __device__ __forceinline__ bool pf_fc1_start(
     const void* xpre_f, const u32* meta, const u8* gate_w, const u8* up_w, u32 rows, u32 hidden, u32 ffn,
     u32 count, u32 first, u32 gk2, u32 uk2, u32 gbook, u32 ubook, pf_fc1_tile& pt) {
     u32 chunks = ffn >> 7u, num_t = meta[0]; pt.t = blockIdx.y; pt.c = pf_fc1_c();
+#if defined(PF_SPLIT128)
+    u32 t128 = pt.t >> 1u, half = pt.t & 1u;
+    if (pt.c >= chunks || t128 >= num_t) return false;
+    const u32* td = meta + 1u + 3u * t128; u32 nr128 = td[2]; pt.b = td[0];
+    if (pt.b >= count || nr128 <= (half << 6u)) return false;
+    u32 nr = min(nr128 - (half << 6u), 64u);
+    (void)first; pt.raw = pt.b; pt.nr = u16(nr); pt.active_ti = u8((nr + 7u) >> 3u);
+    pt.keep_l2 = (half == 0u && nr128 > 64u) || (t128 + 1u < num_t && td[3] == pt.b);
+    if (threadIdx.x == 0u && pt.c == 0u && half == 0u && (t128 == 0u || td[-3] != pt.b)) {
+        if (gk2 != 0u) trellis::note_hit(gate_w, pt.b);
+        if (uk2 != 0u) trellis::note_hit(up_w, pt.b);
+    }
+    pt.g_mat = pf_mat(gate_w, ffn, hidden, gk2, gbook, pt.b, pt.g_ek);
+    pt.u_mat = pf_mat(up_w, ffn, hidden, uk2, ubook, pt.b, pt.u_ek);
+    (void)xpre_f; pt.xslot = meta + 1u + 3u * min(rows, (rows / 128u) + count + 1u) + td[1] + (half << 6u);
+    return true;
+#else
     if (pt.c >= chunks || pt.t >= num_t) return false;
     const u32* td = meta + 1u + 3u * pt.t; u32 nr = td[2]; pt.b = td[0];
     if (pt.b >= count || nr == 0u) return false;
@@ -541,6 +580,7 @@ static __device__ __forceinline__ bool pf_fc1_start(
     (void)rows; pt.xslot = reinterpret_cast<const u32*>(xpre_f) + u64(pt.t) * (hidden >> 7u) * 2ull * PF_STRIDE;
 #endif
     return true;
+#endif
 }
 
 template <bool DUAL> static __device__ __forceinline__ bool pf_down_start(
@@ -577,7 +617,7 @@ static __device__ __forceinline__ void pf_down_scatter(
 }
 
 #if !PF_WG2
-constexpr u32 PF_DOWN_EP_ROWS = (PF_BM < 32u) ? PF_BM : 32u, PF_DOWN_EP_TI = PF_DOWN_EP_ROWS >> 3u;
+constexpr u32 PF_DOWN_EP_ROWS = (PF_S8 && PF_BM == 128u) ? 64u : ((PF_BM < 32u) ? PF_BM : 32u), PF_DOWN_EP_TI = PF_DOWN_EP_ROWS >> 3u;
 template <u32 WW, bool DUAL = true>
 constexpr bool pf_dn_b1 = (PF_S8 != 0) && (PF_USE_TMA != 0) && !DUAL && (PF_DN1_BLK >= 3)
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3 && defined(PF_ONLY_K2) && PF_ONLY_K2 == 9
@@ -588,10 +628,14 @@ constexpr bool pf_dn_b1 = (PF_S8 != 0) && (PF_USE_TMA != 0) && !DUAL && (PF_DN1_
     && false;
 #endif
 template <u32 WW, bool DUAL = true>
-constexpr bool pf_dn_wt_db = pf_dn_b1<WW, DUAL>
+constexpr bool pf_dn_half_b = (PF_S8 != 0) && !DUAL && (PF_BM == 128u) && (WW > 0u);
+template <u32 WW, bool DUAL = true>
+constexpr bool pf_dn_wt_db = (pf_dn_b1<WW, DUAL> || pf_dn_half_b<WW, DUAL>)
     ? true
     : ((PF_MX8 != 0 && !DUAL && (!PF_S8 || PF_DN1_BLK >= 3) && (2u * PF_STRIDE + 2u * WW) * 4u > 32768u) ? false : pf_wt_db<WW>);
-template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[pf_dn_b1<WW, DUAL> ? 1u : 2u][PF_STRIDE]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; PF_TMA_MBAR } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
+template <u32 WW, bool DUAL = true>
+constexpr u32 pf_dn_bstride = pf_dn_half_b<WW, DUAL> ? (8u * PF_TILE) : PF_STRIDE;
+template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[pf_dn_b1<WW, DUAL> ? 1u : 2u][pf_dn_bstride<WW, DUAL>]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; PF_TMA_MBAR } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
 template <bool DUAL> union alignas(16) pf_down_smem<0u, DUAL> { struct { u32 btab[2][PF_STRIDE]; } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
 #endif
 

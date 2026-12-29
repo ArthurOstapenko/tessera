@@ -16,6 +16,9 @@ pub(super) const F16_CUH: &str = include_str!("moe_prefill_f16.cuh");
 /// Blackwell INT8 prefill helpers for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
 pub(super) const S8_CUH: &str = include_str!("moe_prefill_s8.cuh");
 
+/// Half-M double-buffered `btab` helpers for `BM=128` INT8 down prefill.
+pub(super) const S8_HALF_CUH: &str = include_str!("moe_prefill_s8_half.cuh");
+
 /// Token-level INT8 prefill prep and L2-gathered FC1 helpers.
 pub(super) const S8_TOK_CUH: &str = include_str!("moe_prefill_s8_tok.cuh");
 
@@ -37,7 +40,7 @@ pub(super) const PF_WG2_DOWN_STATIC: usize = 1280;
 // Mirrors `pf_fc1_wg2_smem`, `pf_down_smem` (bm=128), and `pf_down_wg2_smem`.
 const MX8_TILE_WORDS: usize = 272;
 const S8_TILE_WORDS: usize = 264;
-const BM128_DN1_EP_WORDS: usize = 32 * 132 + 2 * PF_WG2_BM;
+const BM128_DN1_EP_WORDS: usize = 64 * 132 + 2 * PF_WG2_BM;
 const WG2_DOWN_EP_WORDS: usize = 2 * 64 * 132 + 2 * PF_WG2_BM;
 
 /// Dynamic shared memory bytes for BM=128 kernels.
@@ -49,7 +52,7 @@ pub(super) fn wg2_dyn_smem(slot: usize, int8: bool, ww: usize) -> usize {
     } else if slot < 3 {
         (2 * 2 * stride + 2 * ww).max(stride + 2 * 16 * 132)
     } else if slot == 3 && int8 {
-        (2 * stride + 2 * ww).max(BM128_DN1_EP_WORDS)
+        (2 * (PF_WG2_BM / 16) * tile + 2 * ww).max(BM128_DN1_EP_WORDS)
     } else {
         (2 * stride + 4 * ww).max(WG2_DOWN_EP_WORDS)
     };

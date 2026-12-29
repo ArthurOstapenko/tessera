@@ -350,7 +350,7 @@ fn bm128_dn1_s8() {
     assert!(has_def(&p1, fc1t, "#define PF_THREADS 512"));
     assert!(!has_def(&p1, dn1, "#define PF_THREADS 512"));
     let n = find_step(&p1, "picked_trellis_pf_down").kernel.needs();
-    assert_eq!((n.dynamic_shared, n.group_threads), (46_096, 256));
+    assert_eq!((n.dynamic_shared, n.group_threads), (34_832, 256));
     let p2 = low_k3(&["int8_f16=1", "bm=128", "dual_ob=1"]);
     let dn2 = "pf_dn2_k3_pmul1xf_s8";
     assert_entries("bm128_dn2", &p2, &[fc1t, dn2]);
@@ -367,6 +367,7 @@ fn bm128_dn1_s8() {
     .map(|k| k.split(' ').collect::<Vec<_>>());
     let cases = ks.each_ref().map(|k| (263, MOE_PF, &k[..]));
     check_compact_parity(&ctx, spec, k3f, &cases);
+    check_compact_parity(&ctx, spec, "trellis_k4p5_pmul1x_f16", &cases);
 }
 #[test]
 fn prefill_weight_tma() {
@@ -531,11 +532,27 @@ fn per_expert_s8_prefill() {
     let d120 = int8_dev(&p120, mix, &[]);
     assert_entries("sm120_lo", &low(&g, 252, &d120), &["pf_fc1_k2"]);
     assert_entries("sm120_hi", &low(&g, 256, &d120), &["pf_prept_s8", fct]);
-    // sm_121 defaults per-expert INT8 to bm=64 at high rpe.
+    // sm_121 defaults per-expert INT8 to split128 FC1 and bm=128 dn1.
     let p121_hi = low(&g, 256, &int8_dev(&p121, mix, &[]));
-    assert_entries("sm121_default_bm64", &p121_hi, &["pf_prept_s8", fct, dn1]);
-    assert!(has_def(&p121_hi, fct, "#define PF_BM 64"));
+    assert_entries(
+        "sm121_default_split128",
+        &p121_hi,
+        &["pf_prept_s8", fct, dn1],
+    );
+    assert!(has_def(&p121_hi, fct, "#define PF_SPLIT128 1"));
+    assert!(!has_def(&p121_hi, fct, "#define PF_BM 128"));
     assert!(!has_def(&p121_hi, fct, "#define PF_THREADS 512"));
+    assert!(has_def(&p121_hi, dn1, "#define PF_BM 128"));
+    assert!(!has_def(&p121_hi, dn1, "#define PF_THREADS 512"));
+    let dn_needs = find_step(&p121_hi, "picked_trellis_pf_down").kernel.needs();
+    assert_eq!(
+        (dn_needs.dynamic_shared, dn_needs.group_threads),
+        (34_832, 256)
+    );
+    let p121_mid = low(&g, 128, &int8_dev(&p121, mix, &[]));
+    assert_entries("sm121_mid_bm64", &p121_mid, &["pf_prept_s8", fct, dn1]);
+    assert!(!has_def(&p121_mid, fct, "#define PF_SPLIT128 1"));
+    assert!(!has_def(&p121_mid, dn1, "#define PF_BM 128"));
     let Some(ctx) = live_mx8_cuda() else {
         return;
     };
@@ -572,18 +589,35 @@ fn per_expert_s8_prefill() {
     let e1 = &["pf_prept_s8", fct, dn1][..];
     let e2 = &["pf_prept_s8", fct, "pf_dn2_pmul1xf_s8"][..];
     let spec_cases = [
-        ("bm16", "bm=16", None, true, true),
-        ("bm32", "bm=32", None, true, true),
-        ("bm64_dn1", "bm=64", Some("dual_ob=0"), true, true),
-        ("bm64_dn2", "bm=64", Some("dual_ob=1"), false, true),
-        ("bm64_notma", "bm=64", Some("dual_ob=1"), true, false),
-        ("bm128_dn1", "bm=128", Some("dual_ob=0"), false, true),
-        ("bm128_dn2", "bm=128", Some("dual_ob=1"), true, true),
-        ("bm128_notma", "bm=128", Some("dual_ob=1"), true, false),
+        ("bm16", Some("bm=16"), None, true, true),
+        ("bm32", Some("bm=32"), None, true, true),
+        ("bm64_dn1", Some("bm=64"), Some("dual_ob=0"), true, true),
+        ("bm64_dn2", Some("bm=64"), Some("dual_ob=1"), false, true),
+        ("bm64_notma", Some("bm=64"), Some("dual_ob=1"), true, false),
+        ("split128_ord", None, Some("dual_ob=0"), true, true),
+        ("split128_fcast", None, Some("dual_ob=0"), false, true),
+        ("split128_notma", None, Some("dual_ob=0"), false, false),
+        ("bm128_dn1", Some("bm=128"), Some("dual_ob=0"), false, true),
+        (
+            "bm128_dn1_notma",
+            Some("bm=128"),
+            Some("dual_ob=0"),
+            false,
+            false,
+        ),
+        ("bm128_dn2", Some("bm=128"), Some("dual_ob=1"), true, true),
+        (
+            "bm128_notma",
+            Some("bm=128"),
+            Some("dual_ob=1"),
+            true,
+            false,
+        ),
     ];
     let mut built = Vec::new();
     for (name, bm, dual, ord, tma) in spec_cases {
-        let mut ks = vec!["int8_f16=1", bm];
+        let mut ks = vec!["int8_f16=1"];
+        ks.extend(bm);
         ks.extend(dual);
         let ord_ks: &[&str] = if ord {
             &["ordered=1"]
@@ -608,15 +642,19 @@ fn per_expert_s8_prefill() {
         perm_rows(&wts, &perm, sp.top_k),
     );
     let p_inputs = moe_in(Tensor::f32(vec![rows, sp.hidden], px), sp.top_k, pp, pw);
-    for bm in ["bm=64", "bm=128"] {
-        let dev = compact_dev(&ctx.1, mix, sp.bf16_io, &["int8_f16=1", bm, "ordered=1"]);
+    for (tag, k) in [
+        ("bm=64", "bm=64"),
+        ("split128", "dual_ob=0"),
+        ("bm=128", "bm=128"),
+    ] {
+        let dev = compact_dev(&ctx.1, mix, sp.bf16_io, &["int8_f16=1", k, "ordered=1"]);
         let plan = low(&g_live, rows as u64, &dev);
         let mut runner = open(plan, &ctx.0).unwrap();
         fix.load_into(&mut *runner);
         let a = first_out(&mut *runner, &inputs);
         let b = first_out(&mut *runner, &inputs);
         let p = first_out(&mut *runner, &p_inputs);
-        assert_eq!(a, b, "repeat {bm}");
-        assert_eq!(p, perm_rows(&a, &perm, sp.out_dim), "perm {bm}");
+        assert_eq!(a, b, "repeat {tag}");
+        assert_eq!(p, perm_rows(&a, &perm, sp.out_dim), "perm {tag}");
     }
 }
