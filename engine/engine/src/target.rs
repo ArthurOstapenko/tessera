@@ -683,9 +683,20 @@ impl Hooks for Engine {
         }
         aligned.sort_unstable_by_key(|&(pos, _)| pos);
         aligned.dedup_by_key(|x| x.0);
-        let Some(&(max_pos, _)) = aligned.last() else {
+        let full_pos = (history.len() / page) * page;
+        let max_pos = aligned.last().map_or(0, |&(pos, _)| pos);
+        if max_pos < full_pos {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "warning: truncated stateful KV spill to {max_pos}/{full_pos} tokens; set kv:snap_floor_mib to adjust"
+                );
+            }
+        }
+        if max_pos == 0 {
             return;
-        };
+        }
         let Some(pages) = kept.pages(slot) else {
             return;
         };

@@ -2,9 +2,12 @@
 
 use super::runtime::KvKnobs;
 use crate::{Engine, Error};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_engine_hooks::{StateOp, snap_need};
 use tessera_run::run::stage_bytes;
 use tessera_run::sizer;
+
+static WARNED_SNAP_SKIP: AtomicBool = AtomicBool::new(false);
 
 impl Engine {
     pub(crate) fn state_copy(&mut self, s: u32, id: u32, sv: bool, q: bool) -> Result<bool, Error> {
@@ -22,6 +25,9 @@ impl Engine {
             // Local saves agree across ranks on host snaps.
             if need > 0 {
                 let fit = self.host_snap_fits(need);
+                if !fit {
+                    self.warn_snap_skip(need);
+                }
                 if !self
                     .exchange(&[u8::from(fit)])?
                     .iter()
@@ -40,6 +46,7 @@ impl Engine {
             return Ok(ok);
         }
         if need > 0 && !self.host_snap_fits(need) {
+            self.warn_snap_skip(need);
             return Ok(false);
         }
         let ok = self.runner.copy_state(s, id, true)?;
@@ -50,6 +57,22 @@ impl Engine {
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
     pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         self.state_copy(slot, snap, save, true)
+    }
+
+    fn warn_snap_skip(&self, n: usize) {
+        if WARNED_SNAP_SKIP.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let snap = stage_bytes(self.kept_source()) as u64;
+        let per_snap = snap.saturating_mul(self.device.ranks().max(1) as u64);
+        let [total, free] = sizer::host();
+        let quarter = || (8 << 30).min(total / 4) as usize >> 20;
+        let floor = KvKnobs::at(&self.device.knobs, self.target(0)).snap_floor_mib(quarter);
+        let need_mib = (n as u64).saturating_mul(per_snap) >> 20;
+        eprintln!(
+            "warning: skipped stateful host snapshot (free {} MiB, floor {floor} MiB, need {need_mib} MiB); set kv:snap_floor_mib to adjust",
+            free >> 20
+        );
     }
 
     pub(super) fn host_snap_fits(&self, n: usize) -> bool {
