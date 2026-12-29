@@ -63,6 +63,7 @@ tessera_device::device_module!(
         "moe_decode.kernel",
         MOE_DECODE,
         &[
+            ("moe_decode_k4.cuh", include_str!("moe_decode_k4.cuh")),
             (
                 "moe_decode_common.cuh",
                 include_str!("moe_decode_common.cuh")
@@ -75,6 +76,7 @@ tessera_lower::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
     max_rows = 8, knob 1..=U32_MOST;
     max_rows_per_expert = 0, knob 0..=U32_MOST;
+    max_rows_per_expert_f16, knob 0..=U32_MOST, dynamic;
     relu2_max_rows = 8, knob 0..=U32_MOST;
     rpe_cap_rows = 8, knob 0..=U32_MOST;
     grouped = 1, knob 0..=1;
@@ -102,6 +104,7 @@ tessera_lower::knob_table! {
     reg8 = 0, knob 0..=1;
     reg12 = 0, knob 0..=1;
     reg_fc1 = 0, knob 0..=2;
+    reg_gu = 0, knob 0..=1;
     reg_down_min_rows = 1, knob 1..=U32_MOST;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
@@ -148,7 +151,7 @@ tessera_lower::knob_table! {
     wide_min_blocks = 2, chip "sm_121";
     q7x_smem = 1, chip "sm_121";
     fast_math = 1, chip "sm_121";
-    fused_gu_books = 16, chip "sm_121";
+    fused_gu_books = 2, chip "sm_121";
     fused_gu_min_rows = 2, chip "sm_121";
     fused_gu_min_ctas = 1500, chip "sm_121";
     gu_par = 1, chip "sm_121";
@@ -158,6 +161,7 @@ tessera_lower::knob_table! {
     tma = 1, chip "sm_121";
     reg8 = 1, chip "sm_121";
     reg_fc1 = 1, chip "sm_121";
+    reg_down_min_blocks = 5, chip "sm_121";
     batch_sk_lo = 192, chip "sm_121";
     batch_sk_hi = 640, chip "sm_121";
 }
@@ -183,6 +187,7 @@ pub(crate) struct DecKnobs {
     pub(crate) reg8: bool,
     pub(crate) reg12: bool,
     pub(crate) reg_fc1: usize,
+    pub(crate) reg_gu: bool,
     pub(crate) fused_gu_all: bool,
 }
 fn reg_fc1_ok(p: Pick, mode: usize) -> bool {
@@ -217,6 +222,7 @@ impl DecKnobs {
             reg8: tune.reg8() != 0,
             reg12: tune.reg12() != 0,
             reg_fc1: tune.reg_fc1(),
+            reg_gu: tune.reg_gu() != 0,
             fused_gu_all: tune.fused_gu_books() != 0,
         }
     }
@@ -229,11 +235,16 @@ impl DecKnobs {
         if let Some(c) = self.chunks[0] {
             return c;
         }
-        if self.eff_tma(1, p) && dec_smem_for(wt, 4, true, false)[0] > 32 * 1024 {
-            2
-        } else {
-            4
+        if self.eff_tma(1, p) {
+            let sm4 = dec_smem_for(wt, 4, true, false)[0];
+            if sm4 > 32 * 1024 {
+                return 2;
+            }
+            if p.k2 == Some(8) && sm4 > 24 * 1024 {
+                return 3;
+            }
         }
+        4
     }
     /// Whether `p` uses the `K2 == 8` register-direct down path.
     pub(crate) fn eff_reg8(self, kind: usize, p: Pick) -> bool {
@@ -247,9 +258,16 @@ impl DecKnobs {
     pub(crate) fn eff_reg_fc1(self, kind: usize, p: Pick) -> bool {
         kind == 1 && reg_fc1_ok(p, self.reg_fc1)
     }
+    /// Whether `p` uses warp-register-direct K2=8 weights in fused GU decode.
+    pub(crate) fn eff_reg_gu(self, kind: usize, p: Pick) -> bool {
+        self.reg_gu && kind == 4 && p.k2 == Some(8) && p.book != 6
+    }
     /// Whether `p` uses any warp-register-direct weight path as `kind`.
     pub(crate) fn eff_reg(self, kind: usize, p: Pick) -> bool {
-        self.eff_reg8(kind, p) || self.eff_reg12(kind, p) || self.eff_reg_fc1(kind, p)
+        self.eff_reg8(kind, p)
+            || self.eff_reg12(kind, p)
+            || self.eff_reg_fc1(kind, p)
+            || self.eff_reg_gu(kind, p)
     }
     /// Whether `p` uses 1D TMA async weight staging as `kind`.
     pub(crate) fn eff_tma(self, kind: usize, p: Pick) -> bool {
@@ -284,7 +302,7 @@ impl DecKnobs {
         if self.eff_reg(kind, p) {
             return ("DEC_REG_DOWN_BLK", self.reg_down_blk.or(self.k3_blk));
         }
-        let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
+        let wide = !self.eff_tma(kind, p) && p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
         let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
         match (kind == 1, p.book, p.k2) {
             _ if p.k2_gen => ("DEC_GEN_BLK", self.gen_blk),
@@ -331,6 +349,9 @@ impl DecKnobs {
         }
         if self.eff_reg_fc1(kind, p) {
             defs.push(("DEC_REG_FC1", 1));
+        }
+        if self.eff_reg_gu(kind, p) {
+            defs.push(("DEC_REG_GU", 1));
         }
         if self.eff_tma(kind, p) {
             defs.push(("DEC_TMA", 1));

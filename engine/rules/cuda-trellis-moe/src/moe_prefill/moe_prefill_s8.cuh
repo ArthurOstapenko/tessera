@@ -136,8 +136,8 @@ static __device__ __forceinline__ void decode_tile_words(
         (void)sh;
         u32 hi = trellis::shf_l(b, a, 20u);
         if constexpr (BOOK == trellis::BOOK_MUL1_F16) {
-            r_lo = decode_mul1_x4(hi >> 16u, (hi >> 12u) & 0xFFFFu, (hi >> 8u) & 0xFFFFu, b >> 16u);
-            r_hi = decode_mul1_x4((b >> 12u) & 0xFFFFu, (b >> 8u) & 0xFFFFu, (b >> 4u) & 0xFFFFu, b & 0xFFFFu);
+            r_lo = decode_mul1_x4(hi >> 16u, (hi >> 12u) & 0xFFFFu, trellis::prmt(hi, 0u, 0x4421u), b >> 16u);
+            r_hi = decode_mul1_x4((b >> 12u) & 0xFFFFu, trellis::prmt(b, 0u, 0x4421u), (b >> 4u) & 0xFFFFu, b & 0xFFFFu);
         } else {
             r_lo = decode_pmul1x_x4(hi >> 12u, (hi >> 4u) & 0xFFFFFu);
             r_hi = decode_pmul1x_x4((b >> 8u) & 0xFFFFFu, b & 0xFFFFFu);

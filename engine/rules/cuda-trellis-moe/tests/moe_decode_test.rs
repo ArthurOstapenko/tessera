@@ -63,11 +63,15 @@ fn decode_moe_selection() {
     assert!(plan_entries(&low(&g, 9, &d90)).is_empty());
     let mut d121 = dev.clone();
     d121.platform.arch = "sm_121".into();
+    let mut d121_nt = d121.clone();
+    set_dec(&mut d121_nt, &[("tma", 0)]);
     for (m, want) in [(1u64, &k3_u[..]), (2, &k3_g[..]), (3, &k3_g[..])] {
         let p = low(&g, m, &d121);
         assert_eq!(plan_entries(&p), want);
-        assert!(has_def(&p, k3_u[0], "#define DEC_FC1_K3_BLK 2"));
-        assert!(has_def(&p, k3_u[1], "#define DEC_K3_BLK 2"));
+        assert!(!has_def(&p, k3_u[0], "K3_BLK 2") && !has_def(&p, k3_u[1], "K3_BLK 2"));
+        let p_nt = low(&g, m, &d121_nt);
+        assert!(has_def(&p_nt, k3_u[0], "#define DEC_FC1_K3_BLK 2"));
+        assert!(has_def(&p_nt, k3_u[1], "#define DEC_K3_BLK 2"));
     }
     let mut d121_k = mk_dev(Compute::Bf16, "trellis_k1p5_pmul1x_f16", false);
     d121_k.platform.arch = "sm_121".into();
@@ -171,16 +175,21 @@ fn decode_moe_selection() {
         let spec = moe_spec(dims, [true, true], Some(4.0), true);
         let p = low(&moe_graph(spec, None), m, &d_kimi);
         let es = plan_entries(&p);
-        assert!(es.contains(&e_f) && es.contains(&e_d));
+        let fc1_e = if m >= 2 {
+            "dec_fc1_gu_k1p5_pmul1x_f16_v3"
+        } else {
+            e_f
+        };
+        assert!(es.contains(&fc1_e) && es.contains(&e_d));
         let blk = dims[2] / 128;
         let max_slots = (m as usize * dims[1]).min(dims[0]);
         let wide = (dims[3] / 128) * 2 * max_slots > 800;
-        let sk = if m >= 2 {
-            1
+        let want = if m >= 2 {
+            dims[3] / 128
         } else {
-            blk.div_ceil(blk.div_ceil(if wide { 6 } else { 8 }))
+            let sk = blk.div_ceil(blk.div_ceil(if wide { 6 } else { 8 }));
+            (dims[3] / 128) * 2 * sk
         };
-        let want = (dims[3] / 128) * 2 * sk;
         assert_eq!(grid(&p, "picked_trellis_dec_fc1").1, want);
     }
     let g_q4 = moe_graph(

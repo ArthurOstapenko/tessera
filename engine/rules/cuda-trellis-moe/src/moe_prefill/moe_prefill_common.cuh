@@ -99,7 +99,7 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u)
 #endif
 namespace {
 constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u, PF_X_ROUND_BF16 = 1u << 3u;
-constexpr u32 PF_GSU_SHIFT = 4u, PF_USU_SHIFT = 6u;
+constexpr u32 PF_GSU_SHIFT = 4u, PF_USU_SHIFT = 6u, PF_PREP_KEEP_L2 = 1u << 8u;
 constexpr u32 PF_UP_SOFTCAP = 1u << 0u, PF_UP_Y_BF16 = 1u << 1u, PF_GATE_SOFTCAP = 1u << 2u, PF_INNER_BF16 = 1u << 3u, PF_UP_CLAMP = 1u << 4u, PF_GATE_CLAMP = 1u << 5u;
 constexpr u32 PF_GSV_SHIFT = 6u, PF_USV_SHIFT = 8u, PF_DSU_SHIFT = 10u, PF_STREAM_OUT = 1u << 12u;
 constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u, PF_SIGNS_OUT_BF16 = 1u << 1u, PF_DOWN_Y_BF16 = 1u << 2u, PF_W_BF16 = 1u << 3u, PF_DSV_SHIFT = 11u;
@@ -339,6 +339,33 @@ static __device__ __forceinline__ void pf_scale_rot(const float xv[4], const flo
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) v[i] = xv[i] * su[i];
     pf_wht128(v);
+}
+static __device__ __forceinline__ void pf_prep_pair(
+    const void* x, u32 rid, u32 hidden, u32 col, bool x_bf16, bool has_sg, bool x_rnd,
+    bool both_b128, const float sg[4], const float gsu[4], const float usu[4],
+    u32* bt0, u32* bt1, u32 j, u32 lane, bool valid) {
+    float v0[4] = {}, v1[4] = {};
+    if (valid) {
+        float xv[4];
+        trellis::load_e4_as(x, u64(rid) * hidden + col, x_bf16, xv);
+        if (has_sg && (both_b128 || x_rnd)) {
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                xv[i] *= sg[i];
+                if (x_rnd) xv[i] = prim::round_bf16(xv[i]);
+            }
+        }
+        if (both_b128) {
+            pf_wht128(xv);
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) { v0[i] = xv[i] * gsu[0]; v1[i] = xv[i] * usu[0]; }
+        } else {
+            pf_scale_rot(xv, gsu, v0);
+            pf_scale_rot(xv, usu, v1);
+        }
+    }
+    pf_store_frag(bt0, j, lane, valid, v0);
+    pf_store_frag(bt1, j, lane, valid, v1);
 }
 #endif
 #if defined(PF_FUSE_PREP)
