@@ -225,6 +225,20 @@ pub fn grid(plan: &Plan, name: &str) -> (usize, usize) {
     (launch.args.len(), across)
 }
 
+/// Group bytes of fixed entry `want`.
+pub fn smem_of(plan: &Plan, want: &str) -> Option<usize> {
+    plan.steps.iter().find_map(|s| {
+        matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want)
+            .then(|| s.kernel.needs().group_bytes)
+    })
+}
+
+/// Rows `x` with `k` routed `ids` and `wts` per row.
+pub fn moe_in(x: Tensor, k: usize, ids: Vec<u32>, wts: Vec<f32>) -> [Tensor; 3] {
+    let sh = vec![x.shape[0], k];
+    [x, Tensor::u32(sh.clone(), ids), Tensor::f32(sh, wts)]
+}
+
 /// Whether the text of fixed entry `want` contains `needle`.
 pub fn has_def(plan: &Plan, want: &str, needle: &str) -> bool {
     plan.steps.iter().any(|s| match s.kernel.source() {
@@ -447,6 +461,11 @@ pub fn wrap_x(g: &mut Graph, signs: bool) {
     for out in &mut g.entries[0].outputs {
         out.node.0 = shift(out.node.0);
     }
+}
+
+/// A gated MoE of `dims` with both sign vectors.
+pub fn gated_moe(dims: [usize; 4], bf16: bool) -> Graph {
+    moe_graph(moe_spec(dims, [true, true], None, bf16), None)
 }
 
 /// A gated MoE. `scope_proj` puts one matmul in a layer.

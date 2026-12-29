@@ -3,11 +3,11 @@ mod common;
 use common::{plan_entries, run_dec, set_dec};
 use tessera_cuda_trellis_moe as _;
 use tessera_graph::Graph;
-use tessera_interp::{Tensor, run};
 use tessera_lower::{Compute, Plan};
-use tessera_rule_cases::testing::cuda::find_step;
+use tessera_rule_cases::testing::cuda::{find_step, ref_out};
 use tessera_rule_cases::testing::trellis::{
-    MoeFix, fill_f32, gb10, has_def, live_cuda, low, moe_dev, moe_graph, moe_spec, sm120,
+    MoeFix, fill_f32, gated_moe, gb10, has_def, live_cuda, low, moe_dev, moe_graph, moe_in,
+    moe_spec, sm120,
 };
 use tessera_rule_cases::testing::tuned;
 use tessera_testkit::{Noise, cosine_f32};
@@ -15,19 +15,13 @@ fn has(p: &Plan, rule: &str) -> bool {
     p.steps.iter().any(|s| s.rule == rule)
 }
 fn k4_graph() -> Graph {
-    moe_graph(
-        moe_spec([512, 16, 1536, 1536], [true, true], None, true),
-        None,
-    )
+    gated_moe([512, 16, 1536, 1536], true)
 }
 #[test]
 fn sm121_high_batch_dispatch() {
     let plat = gb10();
     let (pf, dec) = ("picked_trellis_moe_prefill", "picked_trellis_decode");
-    let g_hi = moe_graph(
-        moe_spec([384, 6, 5120, 1152], [true, true], None, true),
-        None,
-    );
+    let g_hi = gated_moe([384, 6, 5120, 1152], true);
     let d_hi = moe_dev(&plat, Compute::Bf16, "trellis_k3_pmul1x_f16", true);
     assert!(plan_entries(&low(&g_hi, 32, &d_hi)).contains(&"dec_fc1_k3_pmul1x_f16_v3"));
     assert!(plan_entries(&low(&g_hi, 48, &d_hi)).contains(&"dec_fc1_gu_k3_pmul1x_f16_v3"));
@@ -56,39 +50,19 @@ fn decode_batch_l2_cuda() {
         })
         .collect();
     let wts: Vec<f32> = (0..m * 4).map(|i| 0.1 + 0.05 * (i % 4) as f32).collect();
-    let inputs = [
-        x,
-        Tensor::u32(vec![m, 4], ids),
-        Tensor::f32(vec![m, 4], wts),
-    ];
-    let want = run(&g, &weights.ref_w, 0, &inputs).unwrap()[0]
-        .floats()
-        .unwrap()
-        .to_vec();
-    let run_cfg = |ks: &[(&str, u64)]| {
+    let inputs = moe_in(x, 4, ids, wts);
+    let want = ref_out(&g, &weights.ref_w, &inputs);
+    let run_cfg = |ks: &str| {
         let mut dev = moe_dev(&platform, Compute::Bf16, "trellis_k3_pmul1x_f16", true);
         dev.knobs.set("picked_trellis:pre_min_rows", 4096).unwrap();
-        set_dec(&mut dev, &[("max_rows", 64), ("max_rows_per_expert", 0)]);
-        set_dec(&mut dev, ks);
-        run_dec(
-            &g,
-            &dev,
-            &settings,
-            &weights,
-            &inputs,
-            &format!("ks={ks:?}"),
-        )
+        set_dec(&mut dev, &format!("max_rows=64 max_rows_per_expert=0 {ks}"));
+        run_dec(&g, &dev, &settings, &weights, &inputs, ks)
     };
-    let sk1 = run_cfg(&[("fc1_split_k", 1), ("fused_gu_books", 0)]);
-    let ev0 = run_cfg(&[("fc1_split_k", 1), ("fused_gu_books", 0), ("evict", 0)]);
-    let tma0 = run_cfg(&[("fc1_split_k", 1), ("fused_gu_books", 0), ("tma", 0)]);
-    let sk2 = run_cfg(&[("fc1_split_k", 2), ("fused_gu_books", 0)]);
-    let gu = run_cfg(&[
-        ("fc1_split_k", 1),
-        ("fused_gu_books", 1),
-        ("fused_gu_min_rows", 1),
-        ("fused_gu_min_ctas", 0),
-    ]);
+    let sk1 = run_cfg("fc1_split_k=1 fused_gu_books=0");
+    let ev0 = run_cfg("fc1_split_k=1 fused_gu_books=0 evict=0");
+    let tma0 = run_cfg("fc1_split_k=1 fused_gu_books=0 tma=0");
+    let sk2 = run_cfg("fc1_split_k=2 fused_gu_books=0");
+    let gu = run_cfg("fc1_split_k=1 fused_gu_books=1 fused_gu_min_rows=1 fused_gu_min_ctas=0");
     assert_eq!(sk1, ev0, "auto keep_l2 vs evict=0 must be bit-exact");
     for (tag, got) in [("sk1", &sk1), ("tma0", &tma0), ("sk2", &sk2), ("gu", &gu)] {
         assert!(cosine_f32(got, &want) >= 0.999, "{tag} vs ref");
@@ -114,19 +88,12 @@ fn sm121_k4p5_tma_rpe() {
         assert_eq!(n.dynamic_shared, 0);
         assert!(n.group_bytes <= 49_152, "{step} smem={}", n.group_bytes);
     }
-    let p_off = low(
-        &g,
-        4096,
-        &tuned(&dev, &["picked_trellis_moe_prefill:w_tma=0"]),
-    );
+    let pf_tuned = |d, k: &str| tuned(d, &[format!("picked_trellis_moe_prefill:{k}")]);
+    let p_off = low(&g, 4096, &pf_tuned(&dev, "w_tma=0"));
     assert!(!has_def(&p_off, "pf_fc1_k4p5", "#define PF_W_TMA 1"));
     assert!(!has_def(&p_off, "pf_dn2_k4p5", "#define PF_W_TMA 1"));
     let d120 = moe_dev(&p120, Compute::Bf16, form, true);
-    let p120_on = low(
-        &g,
-        4096,
-        &tuned(&d120, &["picked_trellis_moe_prefill:w_tma=1"]),
-    );
+    let p120_on = low(&g, 4096, &pf_tuned(&d120, "w_tma=1"));
     assert!(has_def(&p120_on, "pf_fc1_k4p5", "#define PF_W_TMA 1"));
     assert!(!has_def(&p120_on, "pf_fc1_k4p5", "#define PF_DYN_SMEM 1"));
     // Default rpe=2 switches at rows=64 with 3-CTA bm=16 prefill.
@@ -136,10 +103,7 @@ fn sm121_k4p5_tma_rpe() {
     assert!(has_def(&p64, "pf_fc1_k4p5", "#define PF_FC1_BLK 3"));
     assert!(has_def(&p64, "pf_dn2_k4p5", "#define PF_DOWN_BLK 3"));
     // Raising min_rows_per_expert_f16 extends decode without a dead zone.
-    let d_rpe4 = tuned(
-        &dev,
-        &["picked_trellis_moe_prefill:min_rows_per_expert_f16=4"],
-    );
+    let d_rpe4 = pf_tuned(&dev, "min_rows_per_expert_f16=4");
     for m in [64u64, 127] {
         let p = low(&g, m, &d_rpe4);
         assert!(has(&p, dec) && !has(&p, pf), "m={m}");
@@ -168,24 +132,16 @@ fn sm121_k4_prefill_tma() {
             _ => panic!("expected flags Arg::Value"),
         }
     };
-    for (form, book) in [
-        ("trellis_k4_pmul1x_f16", 3usize),
-        ("trellis_k4_mul1_f16", 5usize),
-    ] {
+    for (form, book) in [("trellis_k4_pmul1x_f16", 3), ("trellis_k4_mul1_f16", 5)] {
         let d121 = moe_dev(&p121, Compute::Bf16, form, true);
         let d120 = moe_dev(&p120, Compute::Bf16, form, true);
         // Small rows keep L2 prep on sm_121.
         let p64 = low(&g, 64, &d121);
         let book = format!("#define PF_K2_BOOK {book}");
-        for d in [
-            &*book,
-            "#define PF_K2_BITS 8",
-            "#define PF_W_TMA 1",
-            "#define PF_BM 16",
-        ] {
+        let defs = ["PF_K2_BITS 8", "PF_W_TMA 1", "PF_BM 16", "PF_FC1_BLK 3"];
+        for d in defs.map(|d| format!("#define {d}")).iter().chain([&book]) {
             assert!(has_def(&p64, "pf_fc1_k2", d), "{d}");
         }
-        assert!(has_def(&p64, "pf_fc1_k2", "#define PF_FC1_BLK 3"));
         assert!(has_def(&p64, "pf_dn2_k2", "#define PF_DOWN_BLK 3"));
         assert!(prep_keep_l2(&p64), "{form} sm_121 rows=64 keep_l2");
         assert!(!prep_keep_l2(&low(&g, 64, &d120)), "{form} sm_120 keep_l2");

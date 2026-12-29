@@ -47,12 +47,8 @@ fn append_turned_down(g: &mut Graph, inner: NodeId, ids: NodeId, dims: [u64; 4])
     let pick_d = push_node(g, gather, vec![w_d, ids], ty(vec![r, tk, h, f]));
     let mm_d = push_node(g, Op::Matmul, vec![rot_in, pick_d], row_h.clone());
     let scaled = scale_turn(g, mm_d, sv_d, &row_h, false);
-    push_node(
-        g,
-        Op::Row(Row(vec![Stage::Mul])),
-        vec![scaled, sg_out],
-        row_h,
-    )
+    let mul = Op::Row(Row(vec![Stage::Mul]));
+    push_node(g, mul, vec![scaled, sg_out], row_h)
 }
 /// Pins `act` activations and `fname` trellis weights.
 fn plain_pins(act: &'static dyn Load, fname: &str) -> Pins {
@@ -70,12 +66,8 @@ fn plain_relu2_graph(dims: [u64; 4]) -> Graph {
     let ffn_ty = g.nodes[up_out.0 as usize].ty.clone();
     let relu = Op::Row(Row(vec![Stage::Act(Act::Relu)]));
     let relu = push_node(&mut g, relu, vec![up_out], ffn_ty.clone());
-    let inner = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Mul])),
-        vec![relu, relu],
-        ffn_ty,
-    );
+    let mul = Op::Row(Row(vec![Stage::Mul]));
+    let inner = push_node(&mut g, mul, vec![relu, relu], ffn_ty);
     g.entries[0].outputs[0].node = append_turned_down(&mut g, inner, NodeId(1), dims);
     g
 }

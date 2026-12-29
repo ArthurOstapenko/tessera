@@ -6,17 +6,14 @@ use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::{Device, Plan, Settings};
-use tessera_rule_cases::testing::trellis::{MoeFix, entries, first_out, low};
+use tessera_rule_cases::testing::trellis::{MoeFix, entries, first_out, low, set_knobs};
 use tessera_run::open;
 pub fn plan_entries(plan: &Plan) -> Vec<&'static str> {
     entries(plan, |rule| rule == "picked_trellis_decode")
 }
-pub fn set_dec(d: &mut Device, ks: &[(&str, u64)]) {
-    for &(k, v) in ks {
-        d.knobs
-            .set(&format!("picked_trellis_decode:{k}"), v)
-            .unwrap();
-    }
+/// Sets each `knob=value` of `ks` on the decode rule.
+pub fn set_dec(d: &mut Device, ks: &str) {
+    set_knobs(d, "picked_trellis_decode", ks.split_whitespace());
 }
 /// Runs `fix` on `x` through a decode plan of `g`.
 pub fn run_dec(
