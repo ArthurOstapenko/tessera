@@ -123,6 +123,36 @@ pub fn sliding_ring_with(g: &Graph, index: u32, knobs: &Knobs) -> Option<usize> 
     tree::sliding_ring_window(g, index, slack).map(|(ring, _)| ring)
 }
 
+pub use kernels::{dequant_e2m1_mag, dequant_e2m1_mag_inline, q4_sq, q4_sq_inline};
+
+/// KV Hadamard rotation mode from `kv:rot`.
+pub(crate) fn kv_rot(knobs: &Knobs) -> usize {
+    knobs.get("kv", "rot").unwrap_or(0)
+}
+
+/// KV Hadamard block width from `kv:wht_block`.
+pub(crate) fn kv_wht_block(knobs: &Knobs) -> u32 {
+    if knobs.get("kv", "wht_block") == Some(256) {
+        256
+    } else {
+        128
+    }
+}
+
+/// Whether Bent/Semi-Bent sign flips apply to KV WHT.
+pub(crate) fn kv_rad(knobs: &Knobs) -> bool {
+    knobs.get("kv", "rad").unwrap_or(0) != 0
+}
+
+/// In-register MSE scale search level for `form` from `kv:mse_scale`.
+pub fn kv_mse_scale(knobs: &Knobs, form: &str) -> u32 {
+    if !matches!(form, "nvfp4_g16" | "int4" | "int4_512" | "int4_g32") {
+        return 0;
+    }
+    let def = usize::from(form == "nvfp4_g16");
+    knobs.get("kv", "mse_scale").unwrap_or(def).min(2) as u32
+}
+
 /// Max tokens before sliding rings wrap under `knobs`.
 pub fn sliding_ring_slack_with(g: &Graph, knobs: &Knobs) -> usize {
     let slack = ring_slack_cap(knobs);
@@ -225,6 +255,14 @@ knob_table! {
     kernel "kv" as KvSlackTune;
     // Persistent rollback slack rows reserved by each sliding KV ring.
     ring_slack = RING_SLACK, knob 64..=65_536;
+    // KV WHT rotation mode (0..=4).
+    rot = 0, knob 0..=4;
+    // KV WHT block width (128 or 256).
+    wht_block = 0, knob 0..=256;
+    // Bent/Semi-Bent sign flip on KV WHT.
+    rad = 0, knob 0..=1;
+    // In-register MSE scale search level (0..=2).
+    mse_scale, knob 0..=2, unset;
 }
 
 /// The same, with `upto` dimensions read at launch.

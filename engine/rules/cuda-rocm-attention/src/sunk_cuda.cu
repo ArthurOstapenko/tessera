@@ -170,16 +170,56 @@ TESSERA_FN void cs_add_toep(float sc[BK / 8u][4], const Kr& kr, const u32 (&r_a)
     }
 }
 template <u32 D, bool USE_FP8, typename OutElem>
-TESSERA_FN void cs_store_row(OutElem* out, const float (&o_acc)[D / 8u][4], u32 idx0, u32 row, u32 hq, u32 heads, float m_max, float l_sum, const float* sinks, u32 sink_mode, u32 l) {
+TESSERA_FN void cs_store_row(OutElem* out, const float (&o_acc)[D / 8u][4], u32 idx0, u32 row, u32 hq, u32 heads, float m_max, float l_sum, const float* sinks, u32 sink_mode, u32 l, bool active) {
     constexpr u32 DT = D / 8u; u64 list = u64(row) * heads + hq;
-    float inv = cs_sink_inv(m_max, l_sum, sinks, sink_mode, hq, list); OutElem* op = out + list * u64(D);
-    if constexpr (USE_FP8) {
-        float s = inv * (1.0f / 256.0f);
+    float inv = active ? cs_sink_inv(m_max, l_sum, sinks, sink_mode, hq, list) : 0.0f;
+    OutElem* op = out + list * u64(D);
+    constexpr u32 U = USE_FP8 ? 8u : 16u;
+    constexpr u32 I = USE_FP8 ? 4u : 2u;
+    float sc = USE_FP8 ? (inv * (1.0f / 256.0f)) : inv;
+    if constexpr (CS_ROT_OUT != 0 && D >= 128u) {
+        constexpr u32 NB = D / 128u;
+        float v[NB][U][I];
 #pragma unroll
-        for (u32 dt = 0u; dt < DT; dt += 2u) cs_store_out4(op + dt * 8u + (l << 2u), o_acc[dt][idx0] * s, o_acc[dt + 1u][idx0] * s, o_acc[dt][idx0 + 1u] * s, o_acc[dt + 1u][idx0 + 1u] * s);
-    } else {
+        for (u32 b = 0u; b < NB; b++) {
 #pragma unroll
-        for (u32 dt = 0u; dt < DT; dt++) cs_store_out2(op + dt * 8u + (l << 1u), o_acc[dt][idx0] * inv, o_acc[dt][idx0 + 1u] * inv);
+            for (u32 u = 0u; u < U; u++) {
+                if constexpr (USE_FP8) {
+                    u32 dt = b * 16u + u * 2u;
+                    v[b][u][0] = o_acc[dt][idx0] * sc;
+                    v[b][u][1] = o_acc[dt + 1u][idx0] * sc;
+                    v[b][u][2] = o_acc[dt][idx0 + 1u] * sc;
+                    v[b][u][3] = o_acc[dt + 1u][idx0 + 1u] * sc;
+                } else {
+                    u32 dt = b * 16u + u;
+                    v[b][u][0] = o_acc[dt][idx0] * sc;
+                    v[b][u][1] = o_acc[dt][idx0 + 1u] * sc;
+                }
+            }
+        }
+        kv_rot_tile<D, U, I, u32(CS_ROT_OUT)>(v, l);
+        if (active) {
+#pragma unroll
+            for (u32 b = 0u; b < NB; b++) {
+#pragma unroll
+                for (u32 u = 0u; u < U; u++) {
+                    OutElem* dst = op + b * 128u + u * (4u * I) + l * I;
+                    if constexpr (USE_FP8) {
+                        cs_store_out4(dst, v[b][u][0], v[b][u][1], v[b][u][2], v[b][u][3]);
+                    } else {
+                        cs_store_out2(dst, v[b][u][0], v[b][u][1]);
+                    }
+                }
+            }
+        }
+    } else if (active) {
+        if constexpr (USE_FP8) {
+#pragma unroll
+            for (u32 dt = 0u; dt < DT; dt += 2u) cs_store_out4(op + dt * 8u + (l << 2u), o_acc[dt][idx0] * sc, o_acc[dt + 1u][idx0] * sc, o_acc[dt][idx0 + 1u] * sc, o_acc[dt + 1u][idx0 + 1u] * sc);
+        } else {
+#pragma unroll
+            for (u32 dt = 0u; dt < DT; dt++) cs_store_out2(op + dt * 8u + (l << 1u), o_acc[dt][idx0] * sc, o_acc[dt][idx0 + 1u] * sc);
+        }
     }
 }
 template <u32 D, typename QElem>
@@ -557,10 +597,15 @@ TESSERA_FN void cs_attend_slot(
     u32 e_hq = sm.meta_s[0], e_q0 = sm.meta_s[1], e_slot = sm.meta_s[8];
     u32 e_ql0 = (tid / TESSERA_LANES) * 16u + ((tid % TESSERA_LANES) >> 2u), e_ql1 = e_ql0 + 8u;
     u32 e_row0 = e_q0 + e_ql0, e_row1 = e_q0 + e_ql1;
-    if ((e_row0 < rows) && (sm.slot_s[e_ql0] == e_slot))
-        cs_store_row<D, USE_FP8>(out, o_acc, 0u, e_row0, e_hq, heads, m_max0, l_sum0, sinks, sink_mode, tid & 3u);
-    if ((e_row1 < rows) && (sm.slot_s[e_ql1] == e_slot))
-        cs_store_row<D, USE_FP8>(out, o_acc, 2u, e_row1, e_hq, heads, m_max1, l_sum1, sinks, sink_mode, tid & 3u);
+    bool act0 = (e_row0 < rows) && (sm.slot_s[e_ql0] == e_slot);
+    bool act1 = (e_row1 < rows) && (sm.slot_s[e_ql1] == e_slot);
+    if constexpr (CS_ROT_OUT != 0 && D >= 128u) {
+        cs_store_row<D, USE_FP8>(out, o_acc, 0u, act0 ? e_row0 : 0u, e_hq, heads, m_max0, l_sum0, sinks, sink_mode, tid & 3u, act0);
+        cs_store_row<D, USE_FP8>(out, o_acc, 2u, act1 ? e_row1 : 0u, e_hq, heads, m_max1, l_sum1, sinks, sink_mode, tid & 3u, act1);
+    } else {
+        if (act0) cs_store_row<D, USE_FP8>(out, o_acc, 0u, e_row0, e_hq, heads, m_max0, l_sum0, sinks, sink_mode, tid & 3u, true);
+        if (act1) cs_store_row<D, USE_FP8>(out, o_acc, 2u, e_row1, e_hq, heads, m_max1, l_sum1, sinks, sink_mode, tid & 3u, true);
+    }
 }
 
 // Whether row `r` starts a slot inside its query block.
@@ -762,23 +807,72 @@ extern "C" __global__ __launch_bounds__(CS_THREADS, MINB) void NAME(            
 #define CS_SUNK_ENTRY_OPT(NAME, DIM, FMT, MINB, ALLOW_FP8) \
     CS_SUNK_ENTRY_IO(NAME, DIM, FMT, MINB, ALLOW_FP8, float, float)
 #define CS_SUNK_ENTRY(NAME, DIM, FMT, MINB) CS_SUNK_ENTRY_OPT(NAME, DIM, FMT, MINB, true)
+#if !defined(CS_ONLY_IO)
 #define CS_SUNK_ENTRY_ALL_IO(BASE, DIM, FMT, MINB)                                     \
     CS_SUNK_ENTRY_IO(BASE, DIM, FMT, MINB, true, float, float)                         \
     CS_SUNK_ENTRY_IO(BASE##_xbf16, DIM, FMT, MINB, true, u16, float)                   \
     CS_SUNK_ENTRY_IO(BASE##_ybf16, DIM, FMT, MINB, true, float, u16)                   \
     CS_SUNK_ENTRY_IO(BASE##_xbf16_ybf16, DIM, FMT, MINB, true, u16, u16)
+#elif CS_ONLY_IO == 0
+#define CS_SUNK_ENTRY_ALL_IO(BASE, DIM, FMT, MINB) \
+    CS_SUNK_ENTRY_IO(BASE, DIM, FMT, MINB, true, float, float)
+#elif CS_ONLY_IO == 1
+#define CS_SUNK_ENTRY_ALL_IO(BASE, DIM, FMT, MINB) \
+    CS_SUNK_ENTRY_IO(BASE##_xbf16, DIM, FMT, MINB, true, u16, float)
+#elif CS_ONLY_IO == 2
+#define CS_SUNK_ENTRY_ALL_IO(BASE, DIM, FMT, MINB) \
+    CS_SUNK_ENTRY_IO(BASE##_ybf16, DIM, FMT, MINB, true, float, u16)
+#else
+#define CS_SUNK_ENTRY_ALL_IO(BASE, DIM, FMT, MINB) \
+    CS_SUNK_ENTRY_IO(BASE##_xbf16_ybf16, DIM, FMT, MINB, true, u16, u16)
+#endif
 
-CS_SUNK_ENTRY(cuda_flash_sunk_v2_64_f32, 64u, 0u, CS_MIN_BLOCKS)
-CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_64_bf16, 64u, 1u, CS_MIN_BLOCKS)
-CS_SUNK_ENTRY(cuda_flash_sunk_v2_64_fp8, 64u, 2u, CS_FP8_MIN_BLOCKS)
-CS_SUNK_ENTRY_OPT(cuda_flash_sunk_v2_64_nvfp4, 64u, 4u, CS_MIN_BLOCKS, false)
-CS_SUNK_ENTRY(cuda_flash_sunk_v2_128_f32, 128u, 0u, CS_MIN_BLOCKS)
-CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_128_bf16, 128u, 1u, CS_MIN_BLOCKS)
-CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_128_fp8, 128u, 2u, CS_FP8_MIN_BLOCKS)
-CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_128_nvfp4, 128u, 4u, CS_MIN_BLOCKS)
-CS_SUNK_ENTRY(cuda_flash_sunk_v2_256_f32, 256u, 0u, CS_MIN_BLOCKS)
-CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_256_bf16, 256u, 1u, CS_MIN_BLOCKS)
-CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_256_fp8, 256u, 2u, CS_MIN_BLOCKS)
-CS_SUNK_ENTRY_OPT(cuda_flash_sunk_v2_256_fp8_bf16, 256u, 2u, CS_MIN_BLOCKS, false)
-CS_SUNK_ENTRY_OPT(cuda_flash_sunk_v2_256_nvfp4, 256u, 4u, CS_MIN_BLOCKS, false)
+#if !defined(CS_ONLY_FMT) || CS_ONLY_FMT == 0
+#define CS_IF_FMT0(X) X
+#else
+#define CS_IF_FMT0(X)
+#endif
+#if !defined(CS_ONLY_FMT) || CS_ONLY_FMT == 1
+#define CS_IF_FMT1(X) X
+#else
+#define CS_IF_FMT1(X)
+#endif
+#if !defined(CS_ONLY_FMT) || CS_ONLY_FMT == 2
+#define CS_IF_FMT2(X) X
+#else
+#define CS_IF_FMT2(X)
+#endif
+#if !defined(CS_ONLY_FMT) || CS_ONLY_FMT == 3
+#define CS_IF_FMT3(X) X
+#else
+#define CS_IF_FMT3(X)
+#endif
+#if !defined(CS_ONLY_FMT) || CS_ONLY_FMT == 4
+#define CS_IF_FMT4(X) X
+#else
+#define CS_IF_FMT4(X)
+#endif
+#define CS_SUNK_WIDE_D(D, FP8_MINB)                                                          \
+    CS_IF_FMT0(CS_SUNK_ENTRY(cuda_flash_sunk_v2_##D##_f32, D##u, 0u, CS_MIN_BLOCKS))         \
+    CS_IF_FMT1(CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_##D##_bf16, D##u, 1u, CS_MIN_BLOCKS)) \
+    CS_IF_FMT2(CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_##D##_fp8, D##u, 2u, FP8_MINB))       \
+    CS_IF_FMT3(CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_##D##_int4, D##u, 3u, CS_MIN_BLOCKS)) \
+    CS_IF_FMT4(CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_##D##_nvfp4, D##u, 4u, CS_MIN_BLOCKS))
+
+#if !defined(CS_ONLY_D) || CS_ONLY_D == 64
+CS_IF_FMT0(CS_SUNK_ENTRY(cuda_flash_sunk_v2_64_f32, 64u, 0u, CS_MIN_BLOCKS))
+CS_IF_FMT1(CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_64_bf16, 64u, 1u, CS_MIN_BLOCKS))
+CS_IF_FMT2(CS_SUNK_ENTRY(cuda_flash_sunk_v2_64_fp8, 64u, 2u, CS_FP8_MIN_BLOCKS))
+CS_IF_FMT3(CS_SUNK_ENTRY_ALL_IO(cuda_flash_sunk_v2_64_int4, 64u, 3u, CS_MIN_BLOCKS))
+CS_IF_FMT4(CS_SUNK_ENTRY_OPT(cuda_flash_sunk_v2_64_nvfp4, 64u, 4u, CS_MIN_BLOCKS, false))
+#endif
+#if !defined(CS_ONLY_D) || CS_ONLY_D == 128
+CS_SUNK_WIDE_D(128, CS_FP8_MIN_BLOCKS)
+#endif
+#if !defined(CS_ONLY_D) || CS_ONLY_D == 256
+CS_SUNK_WIDE_D(256, CS_MIN_BLOCKS)
+#if !defined(CS_ONLY_IO) || CS_ONLY_IO == 0
+CS_IF_FMT2(CS_SUNK_ENTRY_OPT(cuda_flash_sunk_v2_256_fp8_bf16, 256u, 2u, CS_MIN_BLOCKS, false))
+#endif
+#endif
 #endif  // defined(TESSERA_CUDA)

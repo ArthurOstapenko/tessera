@@ -3,7 +3,7 @@
 use crate::decode::{
     RaggedMeta, decode_row_cap, decode_target, parse_ragged_all, rocm_bk, sunk_args,
 };
-use crate::{LANES, needs};
+use crate::{LANES, needs, rot_fits, unwrap_rot};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
@@ -73,13 +73,19 @@ fn sunk_entry(
         (64, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_64_bf16", x_bf16, y_bf16),
         (128, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_bf16", x_bf16, y_bf16),
         (256, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_bf16", x_bf16, y_bf16),
+        (64, "int4_g32", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_64_int4", x_bf16, y_bf16),
+        (128, "int4_g32", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_int4", x_bf16, y_bf16),
+        (256, "int4_g32", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_int4", x_bf16, y_bf16),
         (128, "nvfp4_g16", _, _) => {
             xy_entry!(suffix "cuda_flash_sunk_v2_128_nvfp4", x_bf16, y_bf16)
+        }
+        (256, "nvfp4_g16", _, _) => {
+            xy_entry!(suffix "cuda_flash_sunk_v2_256_nvfp4", x_bf16, y_bf16)
         }
         (128, "fp8", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_fp8", x_bf16, y_bf16),
         (256, "fp8", true, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_fp8", x_bf16, y_bf16),
         (256, "fp8", false, false) => Some("cuda_flash_sunk_v2_256_fp8_bf16"),
-        (_, "int4_g32", _, _) | (_, _, _, true) => None,
+        (_, _, _, true) => None,
         _ => dec_table!("cuda_flash_sunk_v2", "", width, kv_form),
     }
 }
@@ -94,6 +100,7 @@ struct SunkSpec {
     spread: bool,
     min_blocks: Option<usize>,
     rocm_bk_256: usize,
+    rot_out: u8,
 }
 
 impl SunkSpec {
@@ -183,9 +190,22 @@ impl SunkSpec {
             } else {
                 "CS_MIN_BLOCKS"
             };
+            let fmt_id = match self.m.kv_form.name() {
+                "f32" => Some(0),
+                "bf16" => Some(1),
+                "fp8" => Some(2),
+                "int4_g32" => Some(3),
+                "nvfp4_g16" => Some(4),
+                _ => None,
+            };
+            let io_id = usize::from(self.m.x_bf16) | (usize::from(self.m.y_bf16) << 1);
             let defs = [
                 self.min_blocks.map(|mb| (name, mb)),
                 (self.m.rel_win == 0).then_some(("CS_NO_REL", 1)),
+                (self.rot_out > 0).then_some(("CS_ROT_OUT", self.rot_out as usize)),
+                Some(("CS_ONLY_D", self.m.width)),
+                fmt_id.map(|f| ("CS_ONLY_FMT", f)),
+                Some(("CS_ONLY_IO", io_id)),
             ];
             cuda_sunk_source_with(self.m.lanes, self.entry, defs.into_iter().flatten())
         } else {
@@ -245,6 +265,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
             self.0.min_blocks,
             self.0.m.bias_stride.is_some(),
             self.0.rocm_bk_256,
+            self.0.rot_out,
         ),
     )),
 )]
@@ -360,22 +381,41 @@ fn check_sunk_for(
     fallback: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
     let allow_bf16 = cuda && !fallback;
-    let (m, reads) = match parse_ragged_all(tree, at, allow_bf16, !cuda, true)? {
-        Ok(ok) => ok,
-        Err(e) => return Some(Err(e)),
+    let (att_at, rot_out) = if cuda {
+        unwrap_rot(tree, at).unwrap_or((at, 0))
+    } else {
+        (at, 0)
     };
+    let decline = |msg: String| (rot_out == 0).then_some(Err(msg));
+    let (mut m, reads) = match parse_ragged_all(tree, att_at, allow_bf16, !cuda, true)? {
+        Ok(ok) => ok,
+        Err(e) => return decline(e),
+    };
+    if !rot_fits(rot_out, m.width) {
+        return None;
+    }
+    if rot_out > 0 {
+        let yf = tree.node(at).form.name();
+        if yf == "bf16" && allow_bf16 {
+            m.y_bf16 = true;
+        } else if yf == "f32" {
+            m.y_bf16 = false;
+        } else {
+            return None;
+        }
+    }
     let wide_fp8 = m.width == 256 && m.kv_form.name() == "fp8";
     if fallback && !wide_fp8 {
         return None;
     }
     let fp8_mma = allow_bf16 && wide_fp8;
     let [r0, r1, r2, r3, r4, r5, r6, r7, _] = reads;
-    if m.picks > 0 && !qsa_dense_ok(tree, at, &m, &[r0, r1, r2, r3, r4, r5, r6, r7]) {
+    if m.picks > 0 && !qsa_dense_ok(tree, att_at, &m, &[r0, r1, r2, r3, r4, r5, r6, r7]) {
         return None;
     }
-    let bf16_compute = tree.compute_at(at) == Compute::Bf16;
+    let bf16_compute = tree.compute_at(att_at) == Compute::Bf16;
     if cuda && m.width == 256 && !bf16_compute {
-        return Some(Err("cuda D=256 requires bf16 compute".into()));
+        return decline("cuda D=256 requires bf16 compute".into());
     }
     let rows_n = m.rows.most();
     let min_rows = if m.picks > 0 {
@@ -390,7 +430,7 @@ fn check_sunk_for(
         decode_row_cap(tree, &m, cuda, bf16_compute)
     };
     if rows_n < min_rows {
-        return Some(Err(format!("rows {rows_n} below {min_rows}")));
+        return decline(format!("rows {rows_n} below {min_rows}"));
     }
     let Some(entry) = sunk_entry(
         cuda,
@@ -401,11 +441,11 @@ fn check_sunk_for(
         m.x_bf16,
         m.y_bf16,
     ) else {
-        return Some(Err(format!(
+        return decline(format!(
             "unsupported width {} or kv form {}",
             m.width,
             m.kv_form.name()
-        )));
+        ));
     };
     let target = decode_target(tree, rows_n);
     let (spread, min_blocks, rocm_bk_256) = if cuda {
@@ -430,6 +470,7 @@ fn check_sunk_for(
         spread,
         min_blocks,
         rocm_bk_256,
+        rot_out,
     };
     Some(Ok(vec![Draft::new(
         FlashSunk(spec),

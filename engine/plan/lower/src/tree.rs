@@ -176,6 +176,8 @@ pub struct Tree<'a> {
     screens: Vec<(T, T)>,
     /// Sole logits matmul node lowered to screened bounds.
     screen_node: Option<T>,
+    /// Per node: Bent/Semi-Bent sign-flip flag for KV Hadamard.
+    kv_rad: Vec<bool>,
 }
 
 /// Rows that lower to `Map`. Other stages lower unfused.
@@ -235,7 +237,13 @@ impl<'a> Tree<'a> {
         self.elements.push(node.shape.iter().product());
         self.nodes.push(node);
         self.shares.push(share);
+        self.kv_rad.push(false);
         T(self.nodes.len() as u32 - 1)
+    }
+
+    /// Whether node `t` uses Bent/Semi-Bent KV sign flips.
+    pub fn is_kv_rad(&self, t: T) -> bool {
+        self.kv_rad.get(t.0 as usize).copied().unwrap_or(false)
     }
 
     /// Whether `t` reuses its input buffer without copying.

@@ -63,7 +63,7 @@ pub(crate) fn select_with(
     let rules = device.rules();
     linked(&rules)?;
     let (parts, rank) = (device.division(), device.rank);
-    let mut tree = Tree::upto(
+    let mut tree = Tree::upto_with_knobs(
         g,
         entry,
         wants,
@@ -73,6 +73,7 @@ pub(crate) fn select_with(
         device.kept,
         &parts,
         rank,
+        &device.knobs,
     )?
     .with_compute(device.compute);
     tree.config = device.config.clone();
