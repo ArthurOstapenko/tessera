@@ -125,8 +125,42 @@ fn trellis_multi_evict_knobs() {
         let h = probe(&gc, 4, &d0, "tm_swiglu").0;
         let h1 = probe(&g3, 16, &d1, "tm_multi").0;
         assert!(has(h, "TM_K2", k2) && has(h, "TM_BOOK", b));
-        assert!(has(h1, "TM_MIN_BLK", [4, 2][usize::from(k2 > 8)]));
+        assert!(has(h1, "TM_MIN_BLK", [4, 3][usize::from(k2 > 8)]));
     }
+    for (k, v) in [("tma", 2), ("swiglu_max_rows", 65)] {
+        assert!(base.knobs.set(&format!("{RULE}:{k}"), v).is_err());
+    }
+    let f6 = "trellis_k6_mul1_f16";
+    let mut a = dev.clone().with_compute(Bf16).pinned(pin(f6));
+    let mut b = sm120.clone().with_compute(Bf16).pinned(pin(f6));
+    let chk = |g: &Graph, r, d: &Device, e, tma: bool, bytes| {
+        let p = lower(g, 0, &[(Rows, r)], d).unwrap();
+        let st = p.steps.iter().find(|s| s.rule == RULE).unwrap();
+        let h = probe(g, r, d, e).0;
+        let ok = if tma {
+            has(h, "TM_TMA", 1)
+        } else {
+            !h.contains("TM_TMA")
+        };
+        assert!(ok && st.kernel.needs().group_bytes == bytes);
+    };
+    chk(&g3, 1, &a, "tm_multi", true, 32_896);
+    assert!(has(probe(&g3, 1, &a, "tm_multi").0, "TM_CHUNK", 4));
+    assert!(!probe(&g3, 1, &a, "tm_multi").0.contains("TM_MIN_BLK"));
+    chk(&g3, 16, &a, "tm_multi", true, 28_800);
+    assert!(has(probe(&g3, 16, &a, "tm_multi").0, "TM_CHUNK", 1));
+    assert!(has(probe(&g3, 16, &a, "tm_multi").0, "TM_MIN_BLK", 3));
+    chk(&g3, 24, &a, "tm_multi", true, 36_992);
+    assert!(has(probe(&gc, 4, &a, "tm_swiglu").0, "TM_TMA", 1));
+    assert!(has(probe(&gc, 24, &a, "tm_multi").0, "TM_TMA", 1));
+    chk(&g3, 1, &b, "tm_multi", false, 20_480);
+    b.knobs.set(&format!("{RULE}:tma"), 1).unwrap();
+    chk(&g3, 1, &b, "tm_multi", true, 32_896);
+    a.knobs.set(&format!("{RULE}:swiglu_max_rows"), 24).unwrap();
+    assert!(has(probe(&gc, 24, &a, "tm_swiglu").0, "TM_TMA", 1));
+    a.knobs.set(&format!("{RULE}:tma"), 0).unwrap();
+    chk(&g3, 1, &a, "tm_multi", false, 20_480);
+    assert!(has(probe(&g3, 16, &a, "tm_multi").0, "TM_MIN_BLK", 2));
 }
 
 #[test]

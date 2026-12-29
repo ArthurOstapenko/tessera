@@ -3,7 +3,6 @@ use crate::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row};
 use std::path::Path;
 use tessera_graph::{Bf16, E4M3};
 use tessera_testkit::Scratch;
-
 pub(crate) fn row(slot: u32, token: u32, position: u32) -> Row {
     Row {
         slot,
@@ -11,21 +10,17 @@ pub(crate) fn row(slot: u32, token: u32, position: u32) -> Row {
         position,
     }
 }
-
-fn ple_table(tag: &str) -> (Scratch, PleConfig) {
+pub(crate) fn ple_table(tag: &str) -> (Scratch, PleConfig) {
     let dir = Scratch::new(tag);
     let (_, cfg) = ple_table_in(&dir);
     (dir, cfg)
 }
-
-fn fill_r(s: &mut PleStore, rows: &[Row], n: usize) -> Vec<f32> {
+pub(crate) fn fill_r(s: &mut PleStore, rows: &[Row], n: usize) -> Vec<f32> {
     s.fill(rows, n).unwrap().floats().unwrap().to_vec()
 }
-
 fn fill_t(s: &mut PleStore, tok: &[u32], n: usize) -> Vec<f32> {
     s.fill_tokens(tok, n).unwrap().floats().unwrap().to_vec()
 }
-
 pub(crate) fn write_f32_table(path: &Path, rows: u32, dim: u32, val: impl Fn(u32, u32) -> f32) {
     let mut raw = Vec::with_capacity((rows as usize) * (dim as usize) * 4);
     for r in 0..rows {
@@ -35,7 +30,6 @@ pub(crate) fn write_f32_table(path: &Path, rows: u32, dim: u32, val: impl Fn(u32
     }
     std::fs::write(path, &raw).unwrap();
 }
-
 #[test]
 fn ple_slot_reuse() {
     let (_dir, cfg) = ple_table("ple-slot");
@@ -63,7 +57,6 @@ fn ple_slot_reuse() {
         .collect();
     assert_eq!(got, want);
 }
-
 #[test]
 fn ple_hash_orders() {
     let (_dir, base) = ple_table("ple-orders");
@@ -88,7 +81,6 @@ fn ple_hash_orders() {
     uneven.tables[0].vocab_sizes = vec![1; 5];
     assert!(PleStore::open(uneven).is_err());
 }
-
 #[test]
 fn engram_row_scale() {
     let dir = Scratch::new("hy4-ple");
@@ -131,7 +123,6 @@ fn engram_row_scale() {
         }
     }
 }
-
 #[test]
 fn direct_token_table() {
     let dir = Scratch::new("ple-direct");
@@ -151,7 +142,6 @@ fn direct_token_table() {
         &[10.0, 11.0, 12.0, 30.0, 31.0, 32.0, 30.0, 31.0, 32.0]
     );
 }
-
 #[test]
 fn ple_parallel_spans() {
     let dir = Scratch::new("ple-spans");
@@ -183,7 +173,6 @@ fn ple_parallel_spans() {
     let bad = PleConfig::direct(short, 0, PleRowFormat::F32, vocab as usize, 4, 16);
     assert!(PleStore::open(bad).unwrap().fill(&c0, 64).is_err());
 }
-
 #[test]
 fn ple_prefetch_rollback() {
     let dir = Scratch::new("ple-rollback");
@@ -209,13 +198,12 @@ fn ple_prefetch_rollback() {
     pref.start_hint(|n| n);
     assert_eq!(fill_r(&mut pref, &actual, 1), want);
 }
-
 /// `hash` holds the multipliers, offsets and vocab sizes.
-fn ngram_tbl(shards: Vec<PleShard>, format: PleRowFormat, hash: [Vec<i64>; 3]) -> PleTable {
+pub(crate) fn ngram_tbl(sh: Vec<PleShard>, f: PleRowFormat, hash: [Vec<i64>; 3]) -> PleTable {
     let [multipliers, offsets, vocab_sizes] = hash;
     PleTable {
-        shards,
-        format,
+        shards: sh,
+        format: f,
         multipliers,
         offsets,
         vocab_sizes,
@@ -225,26 +213,11 @@ fn ngram_tbl(shards: Vec<PleShard>, format: PleRowFormat, hash: [Vec<i64>; 3]) -
         trellis: None,
     }
 }
-
-fn direct_cfg(
-    shards: Vec<PleShard>,
-    format: PleRowFormat,
-    offsets: Vec<i64>,
-    vocab: i64,
-) -> PleConfig {
-    PleConfig {
-        tables: vec![ngram_tbl(
-            shards,
-            format,
-            [Vec::new(), offsets, vec![vocab]],
-        )],
-        pad_token: 0,
-        stop_at_eos: false,
-        row_dim: 2,
-        cache_rows: 32,
-    }
+fn direct_cfg(sh: Vec<PleShard>, f: PleRowFormat, off: Vec<i64>, vocab: i64) -> PleConfig {
+    let mut cfg = PleConfig::single(ngram_tbl(sh, f, [Vec::new(), off, vec![vocab]]), 0, 2, 32);
+    cfg.stop_at_eos = false;
+    cfg
 }
-
 fn write_bf16_shards(dir: &std::path::Path) -> (Vec<PleShard>, Vec<[f32; 2]>) {
     let counts = [7usize, 13, 12, 9, 15, 8];
     let total: usize = counts.iter().sum();
@@ -277,7 +250,6 @@ fn write_bf16_shards(dir: &std::path::Path) -> (Vec<PleShard>, Vec<[f32; 2]>) {
     std::fs::write(&fb, &bb).unwrap();
     (shards, rows)
 }
-
 fn check_sharded_fp8(dir: &std::path::Path) -> std::path::PathBuf {
     let (pa, pb) = (dir.join("fp8_a.bin"), dir.join("fp8_b.bin"));
     let ra: Vec<u8> = (0..16u8)
@@ -321,7 +293,6 @@ fn check_sharded_fp8(dir: &std::path::Path) -> std::path::PathBuf {
     }
     pa
 }
-
 fn bad_shard_cfgs(fa: &std::path::Path, pa: &std::path::Path) -> Vec<PleConfig> {
     let s = |p: &std::path::Path, o, r| PleShard::new(p.to_path_buf(), o, r);
     let d = |sh, f, off| direct_cfg(sh, f, off, 8);
@@ -342,12 +313,10 @@ fn bad_shard_cfgs(fa: &std::path::Path, pa: &std::path::Path) -> Vec<PleConfig> 
         d(vec![s(fa, u64::MAX, 8)], b, vec![0]),
     ]
 }
-
 #[test]
 fn ple_sharded_tables() {
     let dir = Scratch::new("ple-sharded");
     let (shards, rows) = write_bf16_shards(&dir);
-
     // 6 BF16 shards across 2 files deduplicate to 2 FDs.
     let hash = [vec![3, 5, 7], vec![0, 16, 32, 48], vec![16; 4]];
     let tbl = ngram_tbl(shards.clone(), PleRowFormat::Bf16, hash);
@@ -366,13 +335,8 @@ fn ple_sharded_tables() {
     assert_eq!(store.fill(&seq, 4).unwrap().floats().unwrap(), want);
     assert_eq!(store.fill(&seq, 4).unwrap().floats().unwrap(), want);
     assert_eq!(store.table_stats(0).1, 0);
-
-    let dcfg = direct_cfg(
-        vec![shards[0].clone(), shards[2].clone()],
-        PleRowFormat::Bf16,
-        vec![0],
-        19,
-    );
+    let pair = vec![shards[0].clone(), shards[2].clone()];
+    let dcfg = direct_cfg(pair, PleRowFormat::Bf16, vec![0], 19);
     let mut ds = PleStore::open(dcfg.clone()).unwrap();
     assert_eq!(
         (ds.table_stats(0).0, ds.direct_spec()),
@@ -400,7 +364,6 @@ fn ple_sharded_tables() {
         (fill_t(&mut pw, &[0, 6, 7, 18], 4), pw.table_stats(0).1),
         ([rows[0], rows[6], rows[20], rows[31]].concat(), 0)
     );
-
     let pa = check_sharded_fp8(&dir);
     for c in bad_shard_cfgs(&shards[0].path, &pa) {
         assert!(PleStore::open(c).is_err());
@@ -408,7 +371,6 @@ fn ple_sharded_tables() {
     assert!(PleShard::from_file(shards[0].path.clone(), 0, 0).is_err());
     assert!(PleShard::from_file(shards[0].path.clone(), u64::MAX, 4).is_err());
 }
-
 #[test]
 fn ple_shard_and_inv() {
     use crate::ple::{f32_ne_bytes, scatter_head_shards};

@@ -63,6 +63,12 @@ fn batch_multi_round_fidelity() {
         read_multi(&mut pool, &spans, &mut cold).unwrap();
         check_rows(&raw, &buf, count, round * 13);
     }
+    for count in [1usize, 16, 256, 300] {
+        let mut buf = vec![0u8; count * ROW_BYTES];
+        let spans = make_spans(&file, None, &mut buf, count, 3);
+        read_multi(&mut pool, &spans[1..], &mut cold).unwrap();
+        check_rows(&raw, &buf, count, 3);
+    }
     #[cfg(all(
         target_os = "linux",
         target_pointer_width = "64",

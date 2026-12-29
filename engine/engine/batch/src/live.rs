@@ -30,6 +30,7 @@ impl<H: Host> Batch<'_, H> {
         let ad = placed.ok_or(Error::Live("no free slot"))?;
         self.slot_floor[ad.slot as usize] = 0;
         self.adopt(&ad, &[], 0)?;
+        self.engine.steer_slot(ad.slot, Default::default())?;
         let live = Live::default();
         let id = LiveId::new(ad.slot, live.epoch());
         self.live[ad.slot as usize] = Some(live);
@@ -147,6 +148,9 @@ impl<H: Host> Batch<'_, H> {
 
     /// Answers from the held rows. `request.tokens` must be empty.
     pub fn live_generate(&mut self, id: LiveId, request: Request, sink: Sink) -> Result<(), Error> {
+        if request.steering != Default::default() {
+            return Err(Error::Live("cannot steer a stock live sequence"));
+        }
         if !(request.tokens.is_empty() && request.reads.is_empty() && request.visual.is_none()) {
             return Err(Error::Live("the request brings rows of its own"));
         }

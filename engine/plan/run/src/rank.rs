@@ -348,23 +348,17 @@ impl<T: Transport> Rank<T> {
         let mut runner = None;
         for opener in crate::open::sorted() {
             crate::open::admit(opener, settings)?;
-            if let Some(ranked) = opener.ranked {
-                match ranked(plan, settings) {
-                    Ok(run) => {
-                        runner = Some(Inner::Device(run?));
-                        break;
-                    }
-                    Err(back) => plan = *back,
-                }
-                continue;
-            }
-            match (opener.plain)(plan, settings) {
+            let opened = match opener.ranked {
+                Some(ranked) => ranked(plan, settings).map(|r| r.map(Inner::Device)),
+                None => (opener.plain)(plan, settings).map(|r| r.map(Inner::Plain)),
+            };
+            match opened {
                 Ok(run) => {
                     let mut run = run?;
                     if opener.reads {
-                        run.base_mut().reads = settings.reads;
+                        run.run_mut().base_mut().reads = settings.reads;
                     }
-                    runner = Some(Inner::Plain(run));
+                    runner = Some(run);
                     break;
                 }
                 Err(back) => plan = *back,

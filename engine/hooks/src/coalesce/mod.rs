@@ -3,10 +3,11 @@
 #[cfg(test)]
 mod test;
 
-use crate::kept::{ExactAdopt, FIRST_BUCKET, Kept, PROMPT_END, SnapTrack, TAG};
+use crate::kept::{ExactAdopt, FIRST_BUCKET, Kept, PROMPT_END, Prompt, SnapTrack};
 use crate::{Request, Row};
 use std::collections::VecDeque;
 use std::ops::{Index, IndexMut};
+use tessera_kv::SteerNamespace;
 
 const MIN_PREFIX: usize = 1024;
 const MOST_CUTS: usize = 2;
@@ -66,6 +67,7 @@ impl IndexMut<usize> for CoalesceCuts {
 /// Active sequence eligible to share its prefix with waiting followers.
 #[derive(Clone, Copy)]
 pub struct CoalesceLeader<'a> {
+    pub steer_ns: SteerNamespace,
     pub slot: u32,
     pub tokens: &'a [u32],
     pub prompt_len: usize,
@@ -82,8 +84,10 @@ impl<'a> CoalesceLeader<'a> {
         tokens: &'a [u32],
         (prompt_len, fed, mtp_valid): (usize, usize, usize),
         snaps: Option<&'a SnapTrack>,
+        steer_ns: SteerNamespace,
     ) -> Self {
         Self {
+            steer_ns,
             slot,
             tokens,
             prompt_len,
@@ -249,6 +253,8 @@ fn place_coalesce(
     mut allow: impl FnMut(usize) -> bool,
 ) -> PlaceResult {
     let page = kept.page;
+    let ns = req.steering.namespace;
+    let key = (key, ns);
     let drop = usize::from(reuse) * cfg.drop;
     let plan = if can_coalesce
         && !leaders.is_empty()
@@ -261,7 +267,7 @@ fn place_coalesce(
         plan_coalesce(
             leaders,
             cuts,
-            &req.tokens,
+            (&req.tokens, ns),
             limit,
             (page, drop, fb, cfg.stateful),
         )
@@ -279,6 +285,7 @@ fn place_coalesce(
     {
         let tail = req.tokens.len().saturating_sub(skip);
         if allow(tail)
+            && kept.namespace(src_slot) == Some(ns)
             && let Some(ad) = kept.fork_live_exact(src_slot, skip, snap, req.tokens.len())
         {
             return PlaceResult::Adopt(ad);
@@ -390,7 +397,7 @@ impl CoalesceCuts {
 fn plan_coalesce(
     leaders: &[CoalesceLeader<'_>],
     cuts: &CoalesceCuts,
-    req_tokens: &[u32],
+    (req_tokens, ns): (&[u32], SteerNamespace),
     limit: usize,
     (page, drop, free_best, stateful): (usize, usize, usize, bool),
 ) -> CoalescePlan {
@@ -402,6 +409,9 @@ fn plan_coalesce(
     let mut best_wait: Option<(usize, usize)> = None;
 
     for (idx, leader) in leaders.iter().enumerate() {
+        if leader.steer_ns != ns {
+            continue;
+        }
         let cap = leader
             .prompt_len
             .saturating_sub(1)
@@ -554,19 +564,15 @@ impl SnapTrack {
 
 impl Kept {
     /// Longest cached prefix currently available on free or indexed runs.
-    fn best_exact_len(&mut self, prompt: &[u128], limit: usize, drop: usize, exact: bool) -> usize {
+    fn best_exact_len(&mut self, key: Prompt<'_>, limit: usize, drop: usize, exact: bool) -> usize {
         if !exact {
+            let (prompt, ns) = key;
             return self
                 .index
-                .find(&self.pool, TAG, prompt, limit)
+                .find(&self.pool, ns, prompt, limit)
                 .map_or(0, |(_, n)| n.saturating_sub(drop));
         }
-        if self.laned.is_none() {
-            return self
-                .best_exact_dense(prompt, limit, drop)
-                .map_or(0, |(_, len, _)| len);
-        }
-        self.best_exact_paged(prompt, limit, drop)
+        self.best_exact(key, limit, drop)
             .map_or(0, |(_, len, _)| len)
     }
 

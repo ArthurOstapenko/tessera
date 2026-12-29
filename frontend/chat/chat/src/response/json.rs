@@ -269,14 +269,16 @@ pub(super) fn step_relaxed(
                     state.mode = RelaxedMode::Normal;
                     continue;
                 }
-                // Before the end the closing delimiter may still come.
-                if eof && let Some((at, len)) = spec.close.find_for(buf, eof) {
+                let close = spec.close.find_for(buf, eof);
+                if eof && let Some((at, len)) = close {
                     emitted.push_str(&json_escape_inner(&buf[..at]));
                     emitted.push('"');
                     buf.drain(..at + len);
                     break true;
                 }
+                // Hold a closer until the end: the string may close.
                 let emit = safe_value_emit(buf, &[close_delim.as_str()], &spec.close, false);
+                let emit = close.map_or(emit, |(at, _)| emit.min(at));
                 if emit > 0 {
                     emitted.push_str(&json_escape_inner(&buf[..emit]));
                     buf.drain(..emit);
@@ -302,12 +304,15 @@ pub(super) fn step_relaxed(
                     state.mode = RelaxedMode::Normal;
                     continue;
                 }
-                if let Some((at, len)) = spec.close.find_for(buf, eof) {
+                let close = spec.close.find_for(buf, eof);
+                if eof && let Some((at, len)) = close {
                     emitted.push_str(&buf[..at]);
                     buf.drain(..at + len);
                     break true;
                 }
+                // Hold a closer until the end: the string may close.
                 let emit = buf.len() - spec.close.tail_hold(buf);
+                let emit = close.map_or(emit, |(at, _)| emit.min(at));
                 if emit > 0 {
                     let mut esc = matches!(state.mode, RelaxedMode::InQuoted { escaped: true });
                     for &b in &buf.as_bytes()[..emit] {

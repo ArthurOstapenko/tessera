@@ -1,6 +1,228 @@
 #pragma once
+// K2=12 mul1-f16 bit-unpack, pipelined MMA, and 1D TMA helpers.
 #if defined(TESSERA_CUDA)
+
+namespace dtr_k6 {
+
 using namespace tessera;
+
+using matmul::smem_addr;
+
+// Aligned uint2 plus residual u32 SMEM addresses for K2=12.
+struct tile_map {
+    u32 wp2, wp1, r, sh;
+};
+
+static __device__ __forceinline__ tile_map map_tile(const u32* wtiles, u32 j, u32 lane) {
+    u32 wb = smem_addr(wtiles) + j * 192u;
+    u32 r = lane & 3u, q4 = lane >> 2u;
+    u32 p2 = q4 * 6u + ((r == 3u) ? 4u : ((r == 2u) ? 2u : 0u));
+    u32 p1 = (r == 0u) ? ((q4 == 0u) ? 47u : (q4 * 6u - 1u))
+                       : ((r == 1u) ? (q4 * 6u + 2u) : (q4 * 6u + 4u));
+    return {wb + (p2 << 2u), wb + (p1 << 2u), r, (r & 1u) ? 6u : 22u};
+}
+
+template <u32 OFF>
+static __device__ __forceinline__ void load_tile(
+    const tile_map& m, u32& a, u32& b, u32& c) {
+    uint2 v = matmul::lds_v2_u32<OFF>(m.wp2);
+    u32 s = (m.r != 3u) ? matmul::lds_u32<OFF>(m.wp1) : 0u;
+    a = (m.r == 0u) ? s : ((m.r == 1u) ? v.y : v.x);
+    b = (m.r == 0u) ? v.x : ((m.r == 1u) ? s : v.y);
+    c = (m.r == 0u) ? v.y : s;
+}
+
+template <u32 S>
+static __device__ __forceinline__ u32 st_at(u32 hi, u32 lo) {
+    if constexpr (6u * S <= 32u) return trellis::word_at<16u>(hi, lo, 6u * S);
+    else return (lo >> (48u - 6u * S)) & 0xFFFFu;
+}
+
+template <u32 P>
+static __device__ __forceinline__ u32 dec_pair(u32 hi, u32 lo) {
+    return trellis::decode_mul1_f16_int_f16x2(st_at<2u * P>(hi, lo), st_at<2u * P + 1u>(hi, lo));
+}
+
+static __device__ __forceinline__ void dec_quad(u32 hi, u32 lo, u32 fa[4]) {
+    fa[0] = dec_pair<0u>(hi, lo);
+    fa[2] = dec_pair<1u>(hi, lo);
+    fa[1] = dec_pair<2u>(hi, lo);
+    fa[3] = dec_pair<3u>(hi, lo);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <u32 OFF>
+static __device__ __forceinline__ void mma_tile(u32 ba, const u32 fa[4], float acc[4]) {
+    uint2 b2 = matmul::lds_v2_u32<OFF>(ba);
+    u32 fb[2] = {b2.x, b2.y};
+    trellis::mma_m16n8k16(acc, fa, fb);
+}
+
+template <u32 NT, u32 U>
+static __device__ __forceinline__ void dec_step(
+    const tile_map& m, u32 ba0, u32 ba1, u32 ba_step,
+    u32& a, u32& b, u32& c, u32 fa[4], float (*acc)[4]) {
+    constexpr bool NEXT = (U < 7u);
+    constexpr u32 NOFF = (U + 1u) * 1536u, BO = U * 256u;
+    if constexpr (NT == 1u) {
+        (void)ba1; (void)ba_step;
+        u32 hi = trellis::shf_l(b, a, m.sh), lo = trellis::shf_l(c, b, m.sh);
+        u32 an = 0u, bn = 0u, cn = 0u;
+        if constexpr (NEXT) load_tile<NOFF>(m, an, bn, cn);
+        dec_quad(hi, lo, fa);
+        mma_tile<BO>(ba0, fa, acc[0]);
+        if constexpr (NEXT) { a = an; b = bn; c = cn; }
+    } else if constexpr (NT == 2u) {
+        (void)ba_step; (void)a; (void)b; (void)c;
+        mma_tile<BO>(ba0, fa, acc[0]);
+        u32 an = 0u, bn = 0u, cn = 0u;
+        if constexpr (NEXT) load_tile<NOFF>(m, an, bn, cn);
+        mma_tile<BO>(ba1, fa, acc[1]);
+        if constexpr (NEXT) {
+            u32 hi = trellis::shf_l(bn, an, m.sh), lo = trellis::shf_l(cn, bn, m.sh);
+            dec_quad(hi, lo, fa);
+        }
+    } else {
+        (void)a; (void)b; (void)c;
+        u32 an = 0u, bn = 0u, cn = 0u, hi = 0u, lo = 0u, fn[4] = {};
+        mma_tile<BO>(ba0, fa, acc[0]);
+        if constexpr (NEXT) load_tile<NOFF>(m, an, bn, cn);
+        mma_tile<BO>(ba1, fa, acc[1]);
+        if constexpr (NEXT) { hi = trellis::shf_l(bn, an, m.sh); lo = trellis::shf_l(cn, bn, m.sh); }
+        if constexpr (NEXT) { fn[0] = dec_pair<0u>(hi, lo); fn[2] = dec_pair<1u>(hi, lo); }
+        mma_tile<BO>(ba1 + ba_step, fa, acc[2]);
+        if constexpr (NEXT) { fn[1] = dec_pair<2u>(hi, lo); fn[3] = dec_pair<3u>(hi, lo); }
+        mma_tile<BO>(ba1 + 2u * ba_step, fa, acc[3]);
+        if constexpr (NEXT) { fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3]; }
+    }
+    if constexpr (NEXT) dec_step<NT, U + 1u>(m, ba0, ba1, ba_step, a, b, c, fa, acc);
+}
+
+// Pipelined K2=12 decode MMA for 1, 2, or 4 tiles.
+template <u32 NT>
+static __device__ __forceinline__ void dec_mma(
+    const u32* wtiles, const u32* xb, u32 xts, u32 j, u32 lane, float (*acc)[4]) {
+    tile_map m = map_tile(wtiles, j, lane);
+    u32 ba0 = smem_addr(xb), ba_step = xts << 2u, ba1 = ba0 + ba_step;
+    u32 a = 0u, b = 0u, c = 0u, fa[4] = {};
+    load_tile<0u>(m, a, b, c);
+    if constexpr (NT > 1u) {
+        u32 hi = trellis::shf_l(b, a, m.sh), lo = trellis::shf_l(c, b, m.sh);
+        dec_quad(hi, lo, fa);
+    }
+    dec_step<NT, 0u>(m, ba0, ba1, ba_step, a, b, c, fa, acc);
+}
+
+// Streams K2=12 decode blocks with pipelined MMA.
+template <u32 NT, bool DB, bool EVICT>
+static __device__ __forceinline__ void dec_stream(
+    const u8*& gb, u64 sG, u32 c0, u32 nb, u32 total, u32 tid, u32 j, u32 lane, bool aligned,
+    u32* nw, u32* w0, u32* w1, u32& buf, const u32* xb, u32 xts, float (*acc)[4]) {
+    for (u32 g = 0u; g < nb; g++) {
+        if constexpr (!DB) if (g > 0u) prim::block_sync();
+        u32* wt = (DB && (buf != 0u)) ? w1 : w0;
+        trellis::blk_store_k2<12u>(nw, tid, wt);
+        prim::block_sync();
+        if (c0 + g + 1u < total) {
+            gb += sG;
+            trellis::blk_load_k2<12u, EVICT>(gb, tid, aligned, nw);
+        }
+        dec_mma<NT>(wt, xb + g * 512u, xts, j, lane, acc);
+        if constexpr (DB) buf ^= 1u;
+    }
+}
+
+template <u32 NT, u32 XTS_B, u32 U, u32 U_MAX>
+static __device__ __forceinline__ void pre_step(
+    const tile_map& m, u32 ba, u32 fa[4], float (*acc)[4]) {
+    constexpr bool NEXT = (U + 1u < U_MAX);
+    constexpr u32 NOFF = (U + 1u) * 1536u, BO = U * 256u;
+    constexpr u32 S0 = (NT == 16u) ? 1u : 0u;
+    constexpr u32 S1 = (NT == 16u) ? 4u : ((NT == 12u) ? 3u : ((NT == 8u) ? 2u : 1u));
+    constexpr u32 S2 = (NT == 16u) ? 6u : ((NT == 12u) ? 5u : ((NT == 8u) ? 3u : 2u));
+    constexpr u32 S3 = (NT == 16u) ? 8u : ((NT == 12u) ? 6u : ((NT == 8u) ? 4u : 2u));
+    constexpr u32 S4 = (NT == 16u) ? 10u : ((NT == 12u) ? 8u : ((NT == 8u) ? 5u : 3u));
+    constexpr u32 S5 = (NT == 16u) ? 12u : ((NT == 12u) ? 9u : ((NT == 8u) ? 6u : 3u));
+    u32 a = 0u, b = 0u, c = 0u, hi = 0u, lo = 0u, fn[4] = {};
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        uint2 b2 = matmul::lds_v2_u32<BO>(ba + ti * XTS_B);
+        u32 fb[2] = {b2.x, b2.y};
+        trellis::mma_m16n8k16(acc[ti], fa, fb);
+        if constexpr (NEXT) {
+            if (ti == S0) load_tile<NOFF>(m, a, b, c);
+            if (ti == S1) { hi = trellis::shf_l(b, a, m.sh); lo = trellis::shf_l(c, b, m.sh); }
+            if (ti == S2) fn[0] = dec_pair<0u>(hi, lo);
+            if (ti == S3) fn[2] = dec_pair<1u>(hi, lo);
+            if (ti == S4) fn[1] = dec_pair<2u>(hi, lo);
+            if (ti == S5) fn[3] = dec_pair<3u>(hi, lo);
+        }
+    }
+    if constexpr (NEXT) {
+        fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3];
+        pre_step<NT, XTS_B, U + 1u, U_MAX>(m, ba, fa, acc);
+    }
+}
+
+// Pipelined K2=12 prefill MMA for 4..16 tiles.
+template <u32 NT, bool HALF>
+static __device__ __forceinline__ void pre_mma(
+    const u32* wtiles, const u32* xb, u32 j, u32 lane, float (*acc)[4]) {
+    constexpr u32 U_MAX = HALF ? 4u : 8u, XTS_B = HALF ? 1024u : 2048u;
+    tile_map m = map_tile(wtiles, j, lane);
+    u32 ba = smem_addr(xb), a, b, c, fa[4];
+    load_tile<0u>(m, a, b, c);
+    u32 hi = trellis::shf_l(b, a, m.sh), lo = trellis::shf_l(c, b, m.sh);
+    dec_quad(hi, lo, fa);
+    pre_step<NT, XTS_B, 0u, U_MAX>(m, ba, fa, acc);
+}
+
+// Partial-tile K2=12 prefill MMA using aligned 2-load unpack.
+template <u32 NT, bool HALF>
+static __device__ __forceinline__ void pre_tail(
+    const u32* wtiles, const u32* xb, u32 j, u32 lane, u32 active_ti, float (*acc)[4]) {
+    constexpr u32 U_MAX = HALF ? 4u : 8u, XTS_B = HALF ? 1024u : 2048u;
+    tile_map m = map_tile(wtiles, j, lane);
+    u32 ba = smem_addr(xb);
+#pragma unroll 1
+    for (u32 u = 0u; u < U_MAX; u++) {
+        u32 a, b, c, fa[4];
+        load_tile<0u>(m, a, b, c);
+        u32 hi = trellis::shf_l(b, a, m.sh), lo = trellis::shf_l(c, b, m.sh);
+        dec_quad(hi, lo, fa);
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            if (ti < active_ti) {
+                uint2 b2 = matmul::lds_v2_u32<0u>(ba + ti * XTS_B);
+                u32 fb[2] = {b2.x, b2.y};
+                trellis::mma_m16n8k16(acc[ti], fa, fb);
+            }
+        }
+        m.wp2 += 1536u;
+        m.wp1 += 1536u;
+        ba += 256u;
+    }
+}
+#endif
+
+}  // namespace dtr_k6
+
+#if !defined(DTR_IN_MMA_CU)
+using namespace tessera;
+
+#ifndef DTR_PRE_TMA
+#define DTR_PRE_TMA 0
+#endif
+#if DTR_PRE_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#define DTR_PRE_USE_TMA 1
+#else
+#define DTR_PRE_USE_TMA 0
+#endif
+#if DTR_PRE_TMA
+#define DTR_PRE_ALIGN 128
+#else
+#define DTR_PRE_ALIGN 16
+#endif
 
 #if defined(DTR_FORCE_FP16)
 #define DTR_MX8 0
@@ -80,8 +302,8 @@ constexpr bool DTR_PREP_WHT = true;
 #endif
 #endif
 template <u32 NT, u32 W = 2048u, bool SPLIT = false>
-union alignas(16) dtr_pre_smem {
-    static constexpr bool HALF = (!DTR_MX8 && ((NT >= 8u && W > 2048u) || (NT >= 12u && W == 2048u && __CUDA_ARCH__ >= 1200)));
+union alignas(DTR_PRE_ALIGN) dtr_pre_smem {
+    static constexpr bool HALF = (!DTR_MX8 && ((NT >= 8u && W > 2048u) || (DTR_PRE_TMA && ((NT >= 4u && W > 2048u) || (NT >= 8u && W == 2048u))) || (NT >= 12u && W == 2048u && __CUDA_ARCH__ >= 1200)));
     static constexpr bool W_DIR = (W == 0u) || (DTR_MX8 && ((W > 2048u && NT >= 8u) || W == 2048u));
     static constexpr u32 BS = (HALF || (W_DIR && (DTR_MX8 || NT < 16u))) ? 2u : ((NT <= 4u || (NT <= 8u && W <= 2048u) || (DTR_MX8 && NT == 12u && W <= 2048u) || (DTR_MX8 && NT == 16u && W <= 1024u)) ? 2u : 1u);
     static constexpr u32 WS = (HALF || (DTR_MX8 && !W_DIR)) ? 2u : ((W_DIR || (NT == 16u && W > 2048u)) ? 1u : 2u);
@@ -90,10 +312,98 @@ union alignas(16) dtr_pre_smem {
     static constexpr u32 EP_STEP = (NT % 8u == 0u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
     static constexpr u32 ROT_STEP = (NT < 4u) ? NT : 4u;
-    struct { u32 btab[BS][BW]; u32 wtiles[WS][WW]; } k;
+    struct {
+        u32 btab[BS][BW];
+        u32 wtiles[WS][WW];
+#if DTR_PRE_TMA
+        u64 mbar[2];
+#endif
+    } k;
     struct { float out[32][128]; u32 rot[4 * DTR_TILE]; } e;
     float ep[EP_STEP * 8u][EP_STRIDE];
 };
+
+template <u32 K2, u32 BOOK, bool HALF = false>
+static __device__ __forceinline__ void dtr_load_w(
+    u32* dst, const u8* gb, u32 half, bool aligned, u32 tid, u64 w_pol) {
+    if constexpr (HALF) {
+        constexpr u32 HW = trellis::blk_words_b<K2, BOOK> / 2u, CH = HW / 4u;
+        const u8* src = gb + half * (HW * 4u);
+        if (aligned) {
+#pragma unroll
+            for (u32 c = 0u; c < (CH + 255u) / 256u; c++) {
+                u32 i = c * 256u + tid;
+                if (i < CH) {
+                    u32* p = dst + (i << 2u);
+                    asm volatile("" : "+l"(p));
+                    matmul::cp16_evict(p, src + (i << 4u), true, w_pol);
+                }
+            }
+            return;
+        }
+        for (u32 i = tid; i < HW; i += 256u) dst[i] = trellis::ld_nc_u32(src + (i << 2u));
+        return;
+    }
+    (void)half;
+    if (aligned) {
+#pragma unroll
+        for (u32 c = 0u; c < trellis::blk_regs_b<K2, BOOK> / 4u; c++) {
+            if (!trellis::blk_part_b<K2, BOOK>(c, tid)) continue;
+            u32* p = dst + 1024u * c + (tid << 2u);
+            // Keep sm_120 ptxas from folding smem base into LDGSTS.
+            asm volatile("" : "+l"(p));
+            matmul::cp16_evict(p, gb + 4096u * c + (tid << 4u), true, w_pol);
+        }
+        return;
+    }
+    u32 reg[trellis::blk_regs_b<K2, BOOK>];
+    trellis::blk_load_b<K2, BOOK>(gb, tid, false, reg);
+    trellis::blk_store_b<K2, BOOK>(reg, tid, dst);
+}
+
+#if !defined(PTR_PREFILL) && DTR_PRE_USE_TMA
+template <u32 K2, u32 BOOK, u32 BS, u32 WW, bool HALF, u32 BW, typename LoadX, typename RunMma>
+static __device__ __forceinline__ bool dtr_tma_kloop(
+    const u8* gb, u64 sG, bool aligned, u32 blk_per, u32 tid, u32 (*wtiles)[WW],
+    u32 (*btab)[BW], u64* mbar, bool keep_l2, LoadX load_x, RunMma run_mma) {
+    if constexpr (!HALF && BS < 2u) return false;
+    if (!aligned || (sG & 15ull) != 0ull) return false;
+    constexpr u32 W_BYTES = (HALF ? (trellis::blk_words_b<K2, BOOK> / 2u) : trellis::blk_words_b<K2, BOOK>) * 4u;
+    static_assert(W_BYTES <= WW * 4u && (W_BYTES & 15u) == 0u, "TMA weight bytes mismatch");
+    u32 total = HALF ? (blk_per * 2u) : blk_per;
+    if (total == 0u) return true;
+    u64 w_pol = matmul::tma_pol(keep_l2);
+    if (tid == 0u) {
+        matmul::tma_init2(mbar);
+        matmul::tma_issue(wtiles[0], gb, W_BYTES, &mbar[0], w_pol);
+    }
+    load_x(btab[0], 0u, 0u);
+    matmul::cp_commit();
+    prim::block_sync();
+    u32 ph0 = 0u, ph1 = 0u;
+    for (u32 step = 0u; step < total; step++) {
+        u32 st = step & 1u, nxt = step + 1u;
+        matmul::cp_wait0();
+        matmul::mbar_wait(&mbar[st], (st == 0u) ? ph0 : ph1);
+        if (st == 0u) ph0 ^= 1u; else ph1 ^= 1u;
+        prim::block_sync();
+        if (nxt < total) {
+            u32 nh = HALF ? (nxt & 1u) : 0u;
+            if (!HALF || nh == 0u) gb += sG;
+            if (tid == 0u) {
+                matmul::tma_issue(wtiles[st ^ 1u], gb + (HALF ? nh * W_BYTES : 0u), W_BYTES,
+                                  &mbar[st ^ 1u], w_pol);
+            }
+            load_x(btab[st ^ 1u], HALF ? (nxt >> 1u) : nxt, nh);
+            matmul::cp_commit();
+        }
+        run_mma(wtiles[st], btab[st]);
+    }
+    prim::block_sync();
+    if (tid == 0u) matmul::tma_inval2(mbar);
+    return true;
+}
+#endif
 
 template <u32 K2, u32 BOOK, u32 NT, bool HALF, bool CHECK>
 static __device__ __forceinline__ void dtr_mma_loop(
@@ -162,7 +472,16 @@ template <u32 NT, bool HALF = false>
 static __device__ __forceinline__ void dtr_load_x(
     u32* dst_base, const u32* xpre, u32 c0, u32 half, u32 blk_total, u32 rblk, u32 active_ti, u32 tid) {
     if constexpr (NT < 8u) {
-        u32 r0 = rblk * (8u * NT), rt = r0 >> 6u, ti0 = (r0 >> 3u) & 7u, n_v4 = active_ti * (DTR_TILE >> 2u);
+        u32 r0 = rblk * (8u * NT), rt = r0 >> 6u, ti0 = (r0 >> 3u) & 7u;
+        if constexpr (HALF) {
+            const u32* src = xpre + (u64(rt) * blk_total + c0) * DTR_STRIDE + ti0 * 512u + half * 256u;
+            for (u32 i = tid; i < active_ti * 64u; i += 256u) {
+                u32 ti = i >> 6u, off = (i & 63u) << 2u;
+                matmul::cp16(dst_base + ti * 256u + off, src + ti * 512u + off, true);
+            }
+            return;
+        }
+        u32 n_v4 = active_ti * (DTR_TILE >> 2u);
         const u32* src = xpre + (u64(rt) * blk_total + c0) * DTR_STRIDE + ti0 * DTR_TILE;
         for (u32 i = tid; i < n_v4; i += 256u) matmul::cp16(dst_base + (i << 2u), src + (i << 2u), true);
         return;
@@ -297,4 +616,5 @@ static __device__ __forceinline__ void dtr_store_y4_cs(mma::y_t* p, float4 v) {
     mma::store_y4(p, v);
 #endif
 }
+#endif  // !DTR_IN_MMA_CU
 #endif

@@ -13,6 +13,7 @@
 extern "C" __global__ __launch_bounds__(STTR_FP8_THREADS, STTR_FP8_PREP_BLK)
 void ds41_sttr_fp8_prep_v1(const trellis::x_t* x, const float* suh, u32* out,
                          u32 rows, u32 k, u32 xb, u32 xr) {
+    TESSERA_PDL_WAIT();
     u32 kb = blockIdx.x % (k / 128u), b = blockIdx.x / (k / 128u);
     u32 rt = blockIdx.y, tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     __shared__ u32 tab[DTR_STRIDE];
@@ -27,6 +28,7 @@ void ds41_sttr_fp8_prep_v1(const trellis::x_t* x, const float* suh, u32* out,
         trellis::store_frag<true>(tab + ti * DTR_TILE, j, lane, true, v);
     }
     prim::block_sync();
+    TESSERA_PDL_GO();
     u64 off = ((u64(b) * (rows / 64u) + rt) * (k / 128u) + kb) * DTR_STRIDE;
     auto dst = reinterpret_cast<uint4*>(out + off);
     auto src = reinterpret_cast<const uint4*>(tab);
@@ -37,6 +39,7 @@ extern "C" __global__ __launch_bounds__(STTR_FP8_THREADS, STTR_FP8_MMA_BLK)
 void ds41_sttr_fp8_mma_v1(const u32* prep, const u8* w, const float* svh, trellis::y_t* out,
                         u32 rows, u32 n, u32 k, u32 total_n, u32 block_rows,
                         u32 first_row, u32 ob_stride, u32 or_stride) {
+    TESSERA_PDL_WAIT();
     constexpr u32 NT = 16u, K2 = 8u, BOOK = trellis::BOOK_MUL1_F16;
     using S = dtr_pre_smem<NT, trellis::blk_words_b<K2, BOOK>>;
     __shared__ S sm;
@@ -57,6 +60,7 @@ void ds41_sttr_fp8_mma_v1(const u32* prep, const u8* w, const float* svh, trelli
         [&](u32* dst, u32 c0, u32 half) {
             dtr_load_x<NT, S::HALF>(dst, xp, c0, half, k / 128u, rb, NT, tid);
         }, trellis::no_rescale<NT>);
+    TESSERA_PDL_GO();
     u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
     float sc[4]; trellis::load4(svh + abs_ob * 128u + lane * 4u, sc);
 #pragma unroll

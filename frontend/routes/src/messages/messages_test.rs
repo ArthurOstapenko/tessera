@@ -125,11 +125,11 @@ fn messages_stream_tool_deltas() {
 #[test]
 fn messages_image_blocks() {
     let img = |mt: &str| json!({"type": "image", "source": {"type": "base64", "media_type": mt, "data": "AQID"}});
-    let raw = json!([{"role": "user", "content": [img("image/png"), {"type": "text", "text": "describe"}]}]);
+    let raw = json!([{"role": "user", "content": [img("image/png"), {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BAU="}}]}]}]);
     let turns: Vec<Turn> = serde_json::from_value(raw).unwrap();
     let (msgs, imgs) = convert(None, turns).unwrap();
-    assert_eq!(imgs, vec![vec![1u8, 2, 3]]);
-    assert!(msgs[0].content.is_none() && msgs[0].parts.as_ref().unwrap().len() == 2);
+    assert_eq!(imgs, vec![vec![4u8, 5], vec![1, 2, 3]]);
+    assert!(msgs[0].role == "tool" && msgs[0].parts == msgs[1].parts && msgs[1].content.is_none());
     let bad_raw = json!([{"role": "user", "content": [img("text/plain")]}]);
     assert!(convert(None, serde_json::from_value(bad_raw).unwrap()).is_err());
     let slot = loaded(&Arc::new(MockGenerator::default()), true);

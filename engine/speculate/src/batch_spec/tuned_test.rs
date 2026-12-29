@@ -104,4 +104,5 @@ fn served_spec_knobs() {
         core.tune(&|k, n| at(&none, "0x1234", k, n));
         assert!(core.residual_verify);
     });
+    assert!(super::tuned::is_live_spec("chain_max_batch"));
 }

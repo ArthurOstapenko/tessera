@@ -11,6 +11,9 @@ use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
 use tessera_mem::mxfp4p::Mxfp4p;
 use tessera_mem::mxfp8::{MXFP8P, Planar};
 use tessera_mem::mxint8_soa::Mxint8Soa;
+use tessera_mem::ple::{
+    FP8_ROW4_BF16, FP8_ROW64_BF16, FP8_ROW96_BF16, FP8_ROW128_BF16, Fp8RowBf16,
+};
 use tessera_mem::rocmfpx::{RocmFp2, RocmFp4, RocmFp4Fast};
 use tessera_mem::screen::{Int4Bf16, Screen};
 
@@ -670,3 +673,50 @@ fn planar_four(p: Buf<U8>, i: u64) -> F32x4 {
 helper_load!(Planar, "form_mxfp8p", planar_elem_ir, planar_four_ir);
 
 form!("mxfp8p" => MXFP8P);
+
+/// Element `i` of an `Fp8RowBf16` buffer.
+#[helper("form_{name}")]
+fn fp8_row_elem<const DIM: usize>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> f32 {
+    let base = p + (i / DIM as u64) * (DIM as u64 + 2u64);
+    let sb = base[DIM as u64] as u32 | ((base[DIM as u64 + 1u64] as u32) << 8u32);
+    let sc = f32::from_bits(sb << 16u32);
+    sc * (base[i % DIM as u64] as u32).e4m3(0)
+}
+
+/// Elements `i..i+4` of an `Fp8RowBf16` buffer, sharing one scale.
+#[helper("form_{name}_x4")]
+fn fp8_row_four<const DIM: usize>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> F32x4 {
+    let base = p + (i / DIM as u64) * (DIM as u64 + 2u64);
+    let col = i % DIM as u64;
+    let sb = base[DIM as u64] as u32 | ((base[DIM as u64 + 1u64] as u32) << 8u32);
+    let sc = f32::from_bits(sb << 16u32);
+    F32x4::new(
+        sc * (base[col] as u32).e4m3(0),
+        sc * (base[col + 1u64] as u32).e4m3(0),
+        sc * (base[col + 2u64] as u32).e4m3(0),
+        sc * (base[col + 3u64] as u32).e4m3(0),
+    )
+}
+
+impl<const DIM: usize> Load for Fp8RowBf16<DIM> {
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_{}({name}, {index})", self.name)
+    }
+    fn load4(&self, name: &str, index: &str) -> String {
+        format!("form_{}_x4({name}, {index})", self.name)
+    }
+    fn header(&self) -> Vec<Helper> {
+        vec![
+            fp8_row_elem_ir::<DIM>(self.name),
+            fp8_row_four_ir::<DIM>(self.name),
+        ]
+    }
+}
+
+form!("fp8_row4_bf16" => FP8_ROW4_BF16);
+form!("fp8_row64_bf16" => FP8_ROW64_BF16);
+form!("fp8_row96_bf16" => FP8_ROW96_BF16);
+form!("fp8_row128_bf16" => FP8_ROW128_BF16);

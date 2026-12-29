@@ -33,6 +33,7 @@ const LOSSY_KNOBS = new Set([
   "prefill_fp8_min_rows",
   "qt_mx8",
   "tc_mx8",
+  "w4a4",
   "w8a16_rows",
   "wire_fp4",
   "wire_fp4_ops",

@@ -52,6 +52,7 @@ fn preflight_ranks_agree() {
         max_model_len: 131_072,
         kv_cache_tokens: Some(4_194_304),
         kv_dtype: None,
+        steering: false,
         clamp_kv: false,
     };
     let mut opt = cfg.clone();

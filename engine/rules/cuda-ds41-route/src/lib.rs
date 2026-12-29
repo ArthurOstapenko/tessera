@@ -1,5 +1,8 @@
-//! CUDA Blackwell rules for DeepSeek-V4.1 routing, engram, and RoPE tails.
+//! CUDA Blackwell routing, engram, and RoPE tail rules.
 
 mod engram;
+mod hy4_engram;
 pub mod rope_tail;
 mod route;
+
+mod fp8_row_rms;

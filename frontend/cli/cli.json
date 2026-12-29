@@ -259,6 +259,14 @@
           "takes": false
         },
         {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -723,6 +731,14 @@
         {
           "flag": "--guided",
           "takes": false
+        },
+        {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
         },
         {
           "flag": "--bounded-kv",
@@ -1277,6 +1293,14 @@
           "takes": false
         },
         {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -1498,6 +1522,24 @@
         },
         {
           "flag": "--join-timeout",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
+    "steer-dump": {
+      "flags": [
+        {
+          "flag": "--seqs",
+          "takes": true
+        },
+        {
+          "flag": "--out",
+          "takes": true
+        },
+        {
+          "flag": "--overlay",
           "takes": true
         }
       ],
@@ -1821,6 +1863,14 @@
           "takes": false
         },
         {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -2064,6 +2114,14 @@
               "takes": false
             },
             {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
+            },
+            {
               "flag": "--bounded-kv",
               "takes": true
             },
@@ -2160,6 +2218,14 @@
             {
               "flag": "--guided",
               "takes": false
+            },
+            {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
             },
             {
               "flag": "--bounded-kv",
@@ -2547,6 +2613,14 @@
             {
               "flag": "--guided",
               "takes": false
+            },
+            {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
             },
             {
               "flag": "--bounded-kv",

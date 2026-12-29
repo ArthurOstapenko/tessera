@@ -334,5 +334,77 @@ fn run_batch_chain(settings: &Settings) {
             b.with_spec_len(fixed()).follow().unwrap();
         },
     );
-    assert_eq!(got, ((want.clone(), want), ()));
+    assert_eq!(got, ((want.clone(), want.clone()), ()));
+
+    // Selector DFlash2 chains solo, skips batch, keeps Gumbel exact.
+    let mut s_cfg = dflash::Config::toy(&spec, 4, 0, 2, 64);
+    s_cfg.causal = true;
+    s_cfg.conv = Some(dflash::ConvConfig {
+        taps: 2,
+        group_size: 4,
+    });
+    s_cfg.selector = Some(dflash::SelectorConfig {
+        rank: 8,
+        top_k: 4,
+        svd_rank: None,
+    });
+    let sg = dflash::stepper::<Norm>(&s_cfg);
+    let sw = weights(&sg, &mut Noise(349));
+    let mut r_sel = Recipe::default();
+    r_sel.shape.parse("spec:draft_chain=2").unwrap();
+    r_sel.shape.parse("spec:chain_conf=0").unwrap();
+    r_sel.shape.parse("spec:chain_refill=1").unwrap();
+    r_sel.shape.parse("spec:chain_max_batch=1").unwrap();
+    let mut te = open_engine(&tg, &tw, 64, &r_sel, settings);
+    let mut dr = open_dflash_on(&sg, &sw, 64, &Recipe::default(), settings);
+    dr.set_causal(true);
+    assert!(dr.has_cached(), "selector_k DFlash2 must support chaining");
+    assert!(!dr.beam_enabled(), "selector_k must keep beam disabled");
+    dr.warm_chain(2, true).unwrap();
+    let dk = dr.draft_k();
+    let mut batch = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_spec_len(SpecLen::fixed(12))
+        .with_knobs(|k, n| r_sel.shape.get(k, n));
+    let ev_solo = run_all(&mut batch, asks(&prompts[..1]));
+    assert_eq!(ids_of(&ev_solo), vec![want[0].clone()]);
+    assert!(
+        crate::testing::peak_drafted(ev_solo.iter().flatten()) > dk,
+        "solo selector_k DFlash2 should chain"
+    );
+    let ev_pair = run_all(&mut batch, asks(&[prompts[0], prompts[0]]));
+    assert_eq!(ids_of(&ev_pair), vec![want[0].clone(), want[0].clone()]);
+    assert!(
+        crate::testing::peak_drafted(ev_pair.iter().flatten()) <= dk,
+        "chain_max_batch=1 must skip chaining when 2 slots are live"
+    );
+
+    // Gumbel-coupled chaining on selector_k DFlash2 matches `SpecLen::fixed(1)` bit-for-bit.
+    let mk_sreq = || sample_req(prompts[0].0, 0.85, 0, 0.95, 91);
+    let mut te_ref = open_engine(&tg, &tw, 64, &Recipe::default(), settings);
+    let mut dr_ref = open_dflash_on(&sg, &sw, 64, &Recipe::default(), settings);
+    dr_ref.set_causal(true);
+    let (ev_ref, _) = spec_events(|e| {
+        Speculate::new(&mut te_ref, &mut dr_ref)
+            .unwrap()
+            .with_spec_len(SpecLen::fixed(1))
+            .with_knobs(|_, k| (k == "gumbel_coupled").then_some(1))
+            .generate(mk_sreq(), e)
+    });
+    let mut r_g = r_sel.clone();
+    r_g.shape.parse("spec:gumbel_coupled=1").unwrap();
+    let mut te_g = open_engine(&tg, &tw, 64, &r_g, settings);
+    let mut dr_g = open_dflash_on(&sg, &sw, 64, &Recipe::default(), settings);
+    dr_g.set_causal(true);
+    let dk_g = dr_g.draft_k();
+    let mut batch_g = BatchDFlash::new(&mut te_g, &mut dr_g)
+        .unwrap()
+        .with_spec_len(SpecLen::fixed(12))
+        .with_knobs(|k, n| r_g.shape.get(k, n));
+    let ev_g = run_all(&mut batch_g, vec![mk_sreq()]);
+    assert_eq!(ids_of(&ev_g), vec![collect_ids(&ev_ref)]);
+    assert!(
+        crate::testing::peak_drafted(ev_g.iter().flatten()) > dk_g,
+        "Gumbel-coupled selector_k DFlash2 should chain"
+    );
 }

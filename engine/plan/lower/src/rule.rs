@@ -244,6 +244,22 @@ impl Draft {
     }
 }
 
+/// Inline single-way or multi-way draft iterator.
+pub(crate) enum Ways {
+    One(Option<Vec<Draft>>),
+    Many(std::vec::IntoIter<Vec<Draft>>),
+}
+
+impl Iterator for Ways {
+    type Item = Vec<Draft>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(slot) => slot.take(),
+            Self::Many(it) => it.next(),
+        }
+    }
+}
+
 /// A rule's drafts grouped into ways, in first-seen order.
 pub(crate) fn ways(drafts: Vec<Draft>) -> Vec<Vec<Draft>> {
     if drafts.is_empty() {
@@ -263,12 +279,67 @@ pub(crate) fn ways(drafts: Vec<Draft>) -> Vec<Vec<Draft>> {
     ways.into_iter().map(|(_, way)| way).collect()
 }
 
+/// Coarse node categories for fast rule bucketing.
+pub(crate) const TERM_KINDS: usize = 9;
+pub(crate) const TERM_STAGE: u16 = 1 << 0;
+pub(crate) const TERM_REDUCE: u16 = 1 << 7;
+
+pub(crate) fn term_kind(term: &crate::tree::Term) -> usize {
+    use crate::tree::Term;
+    use tessera_graph::Op;
+    match term {
+        Term::Stage(_) => 0,
+        Term::Op(Op::Matmul) => 1,
+        Term::Op(Op::Attend(_)) => 2,
+        Term::Op(Op::Mix(_)) => 3,
+        Term::Op(Op::Append(_)) => 4,
+        Term::Op(Op::View(_)) => 5,
+        Term::Op(Op::Select(_)) => 6,
+        Term::Op(Op::Max(_) | Op::Mean(_)) => 7,
+        Term::Op(_) | Term::Leaf(_) => 8,
+    }
+}
+
+/// Rules bucketed by `term_kind` and region eligibility (`[plain, all]`).
+pub(crate) struct RuleBuckets([[Vec<(usize, &'static Rule)>; TERM_KINDS]; 2]);
+
+impl RuleBuckets {
+    pub(crate) fn build(rules: &[&'static Rule], all_rules: &[&'static Rule]) -> Self {
+        let mut by = [0, 1].map(|_| std::array::from_fn(|_| Vec::new()));
+        for &rule in rules {
+            let id = all_rules
+                .iter()
+                .position(|&r| std::ptr::eq(r, rule))
+                .unwrap_or(0);
+            let (mask, reg) = (rule.propose.terms(), rule.propose.regions());
+            let [plain, all] = &mut by;
+            for (k, (p, a)) in plain.iter_mut().zip(all.iter_mut()).enumerate() {
+                if (mask & (1u16 << k)) != 0 {
+                    a.push((id, rule));
+                    if !reg {
+                        p.push((id, rule));
+                    }
+                }
+            }
+        }
+        Self(by)
+    }
+
+    pub(crate) fn get(&self, kind: usize, has_region: bool) -> &[(usize, &'static Rule)] {
+        &self.0[usize::from(has_region)][kind]
+    }
+}
+
 /// Drafts for a tree node, covering nodes above their reads.
 pub trait Propose: Send + Sync {
     fn at(&self, tree: &Tree, at: T) -> Option<Vec<Draft>>;
     /// Whether it covers whole regions. Readers stop at their outputs.
     fn regions(&self) -> bool {
         false
+    }
+    /// Node categories this rule may match.
+    fn terms(&self) -> u16 {
+        u16::MAX
     }
     /// Whether this rule is a fast or fused path.
     fn fast(&self) -> bool {
@@ -297,6 +368,21 @@ pub type WhyNotFn = fn(&Tree, T) -> Option<String>;
 impl Propose for ProposeFn {
     fn at(&self, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         self(tree, at)
+    }
+}
+
+/// A plain proposer narrowed to specific node categories.
+pub(crate) struct TermRule {
+    pub(crate) propose: ProposeFn,
+    pub(crate) terms: u16,
+}
+
+impl Propose for TermRule {
+    fn at(&self, tree: &Tree, at: T) -> Option<Vec<Draft>> {
+        (self.propose)(tree, at)
+    }
+    fn terms(&self) -> u16 {
+        self.terms
     }
 }
 
@@ -387,6 +473,22 @@ macro_rules! rule {
                 $name => $crate::rule::Rule {
                     name: $name,
                     propose: &($propose as $crate::rule::ProposeFn),
+                    module: module_path!(),
+                }
+            }
+        };
+    };
+    ($name:literal, $propose:path, terms = $terms:expr) => {
+        const _: () = {
+            static RULE: $crate::rule::TermRule = $crate::rule::TermRule {
+                propose: $propose,
+                terms: $terms,
+            };
+            $crate::rule::register! {
+                [$crate::rule::RULES]: All<$crate::rule::Rule>,
+                $name => $crate::rule::Rule {
+                    name: $name,
+                    propose: &RULE,
                     module: module_path!(),
                 }
             }

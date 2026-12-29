@@ -41,6 +41,7 @@ extern "C" __global__ __launch_bounds__(DS_ROPE_THREADS) void tessera_ds41_rope_
     void* x, const void* cos_buf, const void* sin_buf,
     u32 rows, u32 heads, u32 nope, u32 half, u32 cos_off, float sign,
     u32 x_bf16, u32 c_bf16, u32 s_bf16) {
+    TESSERA_PDL();
     u64 gid = u64(blockIdx.x) * u64(DS_ROPE_THREADS) + u64(threadIdx.x);
     u64 total = u64(rows) * u64(heads) * u64(half);
     if (gid >= total) return;
@@ -64,6 +65,7 @@ extern "C" __global__ __launch_bounds__(DS_ROPE_THREADS) void tessera_ds41_rope_
     const void* x, const void* cos_buf, const void* sin_buf, void* out,
     u32 rows, u32 heads, u32 nope, u32 half, u32 cos_off, float sign,
     u32 x_bf16, u32 c_bf16, u32 s_bf16, u32 out_bf16) {
+    TESSERA_PDL();
     u32 nope_half = nope >> 1u;
     u32 dim_half = nope_half + half;
     u64 gid = u64(blockIdx.x) * u64(DS_ROPE_THREADS) + u64(threadIdx.x);

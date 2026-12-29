@@ -23,6 +23,7 @@ pub mod numerics;
 mod numerics_test;
 pub mod prelude;
 mod print;
+pub mod scatter;
 pub mod stage;
 mod tile;
 pub mod trellis;

@@ -15,6 +15,54 @@ pub struct RunId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tag(pub u64);
 
+/// Full steering identity, including the canonical scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SteerNamespace(pub [u8; 70]);
+
+impl Default for SteerNamespace {
+    fn default() -> Self {
+        Self([0; 70])
+    }
+}
+
+impl SteerNamespace {
+    /// Stable lookup tag. Equality also requires the full namespace.
+    pub fn tag(&self) -> Tag {
+        if *self == Self::default() {
+            return Tag(0);
+        }
+        let hash = self.0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        Tag(hash.max(1))
+    }
+}
+
+/// Disambiguates lookup tags across steering profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunKey {
+    tag: Tag,
+    namespace: SteerNamespace,
+}
+
+impl From<Tag> for RunKey {
+    fn from(tag: Tag) -> Self {
+        Self {
+            tag,
+            namespace: SteerNamespace::default(),
+        }
+    }
+}
+
+impl From<SteerNamespace> for RunKey {
+    fn from(namespace: SteerNamespace) -> Self {
+        Self {
+            tag: namespace.tag(),
+            namespace,
+        }
+    }
+}
+
 /// Rows to copy between pages before the launch writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageCopy {
@@ -44,7 +92,7 @@ pub enum Error {
 
 #[derive(Clone)]
 struct Run {
-    tag: Tag,
+    key: RunKey,
     pages: Vec<u32>,
     rows: usize,
     worst: usize,
@@ -83,7 +131,10 @@ pub struct Pool {
     /// Pages held only by retained runs.
     reclaimable: usize,
     free: BTreeSet<u32>,
+    /// Pages freed since `take_freed`, each at most once.
     freed: Vec<u32>,
+    /// Whether each page is in `freed`.
+    listed: Vec<bool>,
     slots: Vec<Slot>,
     evict: Box<dyn Evict>,
 }
@@ -99,6 +150,7 @@ impl Pool {
             reclaimable: 0,
             free: (0..pages as u32).collect(),
             freed: Vec::new(),
+            listed: vec![false; pages],
             slots: Vec::new(),
             evict,
         }
@@ -106,6 +158,9 @@ impl Pool {
 
     /// Drains physical pages freed since the previous call.
     pub fn take_freed(&mut self) -> Vec<u32> {
+        for &page in &self.freed {
+            self.listed[page as usize] = false;
+        }
         std::mem::take(&mut self.freed)
     }
 
@@ -123,7 +178,15 @@ impl Pool {
     }
 
     pub fn tag(&self, run: RunId) -> Result<Tag, Error> {
-        Ok(self.run(run)?.tag)
+        Ok(self.run(run)?.key.tag)
+    }
+
+    pub fn namespace(&self, run: RunId) -> Result<SteerNamespace, Error> {
+        Ok(self.run(run)?.key.namespace)
+    }
+
+    pub(crate) fn key(&self, run: RunId) -> Result<RunKey, Error> {
+        Ok(self.run(run)?.key)
     }
 
     /// Physical pages currently in the pool.
@@ -144,6 +207,7 @@ impl Pool {
         }
         self.live.resize(new_pages, 0);
         self.kept.resize(new_pages, 0);
+        self.listed.resize(new_pages, false);
         self.free.extend(old as u32..new_pages as u32);
         debug_assert!(self.consistent());
     }
@@ -155,6 +219,7 @@ impl Pool {
         }
         self.live.truncate(new_pages);
         self.kept.truncate(new_pages);
+        self.listed.truncate(new_pages);
         self.free = (0..new_pages as u32).collect();
         self.freed.retain(|&p| (p as usize) < new_pages);
         debug_assert!(self.consistent());
@@ -200,14 +265,19 @@ impl Pool {
     }
 
     /// A live run of `rows` that may grow to `worst`.
-    pub fn reserve(&mut self, tag: Tag, rows: usize, worst: usize) -> Result<RunId, Error> {
+    pub fn reserve(
+        &mut self,
+        key: impl Into<RunKey>,
+        rows: usize,
+        worst: usize,
+    ) -> Result<RunId, Error> {
         if rows > worst {
             return Err(Error::PastWorst { rows, worst });
         }
         self.fits(self.span(worst), 0)?;
         let pages = (0..self.span(rows)).map(|_| self.take()).collect();
         let run = Run {
-            tag,
+            key: key.into(),
             pages,
             rows,
             worst,
@@ -238,12 +308,12 @@ impl Pool {
             && shared.last().is_some_and(|p| self.holders(*p) == 1);
         let need = self.span(worst) - shared.len() + mine as usize + theirs as usize;
         self.fits(need, lost)?;
-        let (tag, pages, kept) = (src.tag, shared.to_vec(), src.retained);
+        let (key, pages, kept) = (src.key, shared.to_vec(), src.retained);
         for &p in &pages {
             self.hold_live(p);
         }
         let run = Run {
-            tag,
+            key,
             pages,
             rows,
             worst,
@@ -447,7 +517,7 @@ impl Pool {
         for slot in &self.slots {
             eat(u64::from(slot.generation));
             let Some(r) = &slot.run else { continue };
-            for x in [r.tag.0, r.rows as u64, r.worst as u64] {
+            for x in [r.key.tag.0, r.rows as u64, r.worst as u64] {
                 eat(x);
             }
             eat(u64::from(r.retained));
@@ -548,8 +618,7 @@ impl Pool {
             self.kept[at] -= 1;
             if self.live[at] == 0 && self.kept[at] == 0 {
                 self.reclaimable -= 1;
-                self.free.insert(page);
-                self.freed.push(page);
+                self.free_page(page);
             }
             return;
         }
@@ -559,9 +628,17 @@ impl Pool {
             if self.kept[at] > 0 {
                 self.reclaimable += 1;
             } else {
-                self.free.insert(page);
-                self.freed.push(page);
+                self.free_page(page);
             }
+        }
+    }
+
+    /// Frees `page` and lists it once until `take_freed`.
+    fn free_page(&mut self, page: u32) {
+        self.free.insert(page);
+        if !self.listed[page as usize] {
+            self.listed[page as usize] = true;
+            self.freed.push(page);
         }
     }
 

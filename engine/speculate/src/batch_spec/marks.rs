@@ -103,18 +103,24 @@ impl BatchMtp<'_> {
         slot: u32,
         tokens: &[u32],
         reuse: bool,
-        evicted: Option<(u32, Vec<u32>)>,
+        evicted: Option<tessera_engine_hooks::kept::Evicted>,
         adopt: &mut ExactAdopt,
     ) -> Result<(), Error> {
         let Some(marks) = &mut self.draft.marks else {
             return Ok(());
         };
         let (target, drafter) = (&mut *self.core.target, &mut *self.draft.drafter);
+        let ns = self
+            .core
+            .kept
+            .as_ref()
+            .and_then(|k| k.namespace(slot))
+            .ok_or(Error::RowPlace)?;
         // Copy the tail out before a mark overwrites the slot.
         let mut tail = None;
-        if let Some((from, held)) = evicted
+        if let Some((from, held, prior)) = evicted
             && held.len() >= 2
-            && !marks.holds(&held)
+            && !marks.holds(&held, prior)
             && let Some((t_sz, d_sz)) = pair_size(target, drafter, held.len() - 1)
             && marks.fits(held.len(), t_sz + d_sz)
         {
@@ -126,12 +132,12 @@ impl BatchMtp<'_> {
                 &mut bytes,
                 true,
             )? {
-                tail = Some((held, bytes));
+                tail = Some((held, bytes, prior));
             }
         }
         if reuse {
             let text = &tokens[..target.slot_visual_cut(slot, tokens.len())];
-            if let Some(at) = marks.best(text, adopt.skip + 1, text.len()) {
+            if let Some(at) = marks.best(text, adopt.skip + 1, ns) {
                 let upto = marks.entry_mut(at).0 - 1;
                 if let Some((t_sz, d_sz)) = pair_size(target, drafter, upto) {
                     let (_, bytes) = marks.entry_mut(at);
@@ -146,8 +152,8 @@ impl BatchMtp<'_> {
                 }
             }
         }
-        if let Some((held, bytes)) = tail {
-            marks.keep(held, bytes, true);
+        if let Some((held, bytes, prior)) = tail {
+            marks.keep(held, bytes, true, prior);
         }
         Ok(())
     }
@@ -168,7 +174,7 @@ impl BatchMtp<'_> {
         }
         let (target, drafter) = (&mut *self.core.target, &*self.draft.drafter);
         let text = &tokens[..target.slot_visual_cut(slot, tokens.len())];
-        let mut wanted = marks.wanted(text, skip + 1);
+        let mut wanted = marks.wanted(text, skip + 1, request.steering.namespace);
         let fit = wanted.partition_point(|&b| {
             pair_size(target, drafter, b - 1).is_some_and(|(t, d)| marks.fits(b, t + d))
         });
@@ -197,7 +203,10 @@ impl BatchMtp<'_> {
             || self.core.draft_off
             || seq.d.mtp_valid != upto
             || key_len > seq.request.tokens.len()
-            || marks.holds(&seq.request.tokens[..key_len])
+            || marks.holds(
+                &seq.request.tokens[..key_len],
+                seq.request.steering.namespace,
+            )
         {
             return Ok(());
         }
@@ -207,7 +216,12 @@ impl BatchMtp<'_> {
         };
         let mut bytes = vec![0u8; t_sz + d_sz];
         if copy_pair(target, drafter, (seq.slot, upto, t_sz), &mut bytes, true)? {
-            marks.keep(seq.request.tokens[..key_len].to_vec(), bytes, false);
+            marks.keep(
+                seq.request.tokens[..key_len].to_vec(),
+                bytes,
+                false,
+                seq.request.steering.namespace,
+            );
         }
         Ok(())
     }

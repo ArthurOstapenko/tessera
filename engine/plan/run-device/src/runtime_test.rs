@@ -22,20 +22,24 @@ use tessera_run::{
     Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,
 };
 #[derive(Debug, Default)]
-struct FixedKernel {
-    name: &'static str,
-    entry: &'static str,
-    source: &'static str,
-    across: usize,
-    threads: usize,
-    dyn_shared: usize,
-    resident: Option<Resident>,
-    dim: Option<DimName>,
-    made: bool,
+pub(crate) struct FixedKernel {
+    pub(crate) name: &'static str,
+    pub(crate) entry: &'static str,
+    pub(crate) source: &'static str,
+    pub(crate) across: usize,
+    pub(crate) threads: usize,
+    pub(crate) dyn_shared: usize,
+    pub(crate) resident: Option<Resident>,
+    pub(crate) dim: Option<DimName>,
+    pub(crate) made: bool,
+    pub(crate) pdl: bool,
 }
 impl Kernel for FixedKernel {
     fn name(&self) -> &'static str {
         self.name
+    }
+    fn pdl(&self) -> bool {
+        self.pdl
     }
     fn source(&self) -> Source {
         if self.made {

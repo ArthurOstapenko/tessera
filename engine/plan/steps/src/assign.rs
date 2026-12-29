@@ -2,6 +2,7 @@
 
 use crate::form::Load;
 use crate::hazard::{COMM_LANE, overlaps};
+use crate::hazard_index::{BufSpans, WAVE_INDEX_THRESHOLD};
 use crate::selected::{Home, QSA_SCREEN_TAG, Selected, Val, qsa_kept_order};
 use crate::{KeptInfo, KernelRef, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
 use crate::{Scratch, slot_span as span};
@@ -9,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use tessera_graph::DType;
 
 /// Makes the kernel that copies one form into another.
-pub type CopyKernel = fn(&'static dyn Load, &'static dyn Load) -> KernelRef;
+pub type CopyKernel = fn(usize, &'static dyn Load, &'static dyn Load) -> KernelRef;
 
 /// A last use that never comes: weights, inputs and outputs.
 const FOREVER: usize = usize::MAX;
@@ -34,8 +35,14 @@ struct Buffers<'a> {
     kept_bufs: Vec<bool>,
     /// First step index in the active concurrent wave.
     wave_start: usize,
+    /// Exclusive step index indexed into `wave_writes` / `wave_reads`.
+    wave_indexed: usize,
     /// Scratch slots freed by steps in the active wave.
     wave_freed: Vec<Slot>,
+    /// Active-wave written byte spans per buffer.
+    wave_writes: BufSpans,
+    /// Active-wave read byte spans per buffer.
+    wave_reads: BufSpans,
     /// Skip step construction and compute only peak scratch bytes.
     scratch_only: bool,
     /// `(zone, name, write_bytes, spare_bytes)` for commits in `scratch_only` mode.
@@ -62,7 +69,7 @@ pub struct Packing {
 
 /// Exact `assign(..).scratch()` bytes without building steps.
 pub fn scratch_bytes(s: &Selected, order: &[usize]) -> usize {
-    let copy: CopyKernel = |_, _| unreachable!("scratch-only packing emits no copies");
+    let copy: CopyKernel = |_, _, _| unreachable!("scratch-only packing emits no copies");
     assign_with(s, order, Packing::default(), true, copy).scratch()
 }
 
@@ -99,35 +106,33 @@ fn assign_with(
     // Keep overlapped comm inputs live until compute joins.
     let mut lanes = vec![0u8; order.len()];
     let mut extended = vec![false; nvals];
-    for (at, &i) in order.iter().enumerate() {
-        let op = &s.ops[i];
-        if !op.kernel.crosses() {
-            continue;
-        }
-        let join = order[at + 1..]
-            .iter()
-            .enumerate()
-            .find_map(|(d, &j)| {
-                let later = &s.ops[j];
-                let reads_out = std::iter::once(op.write)
-                    .chain(op.also.iter().copied())
-                    .any(|w| later.reads.iter().any(|r| s.base_val(*r) == s.base_val(w)));
-                (!later.kernel.crosses() && reads_out).then_some(at + 1 + d)
-            })
-            .unwrap_or(FOREVER);
-        let end = join.min(order.len());
-        if !order[at + 1..end]
-            .iter()
-            .any(|&j| !s.ops[j].kernel.crosses())
-        {
-            continue;
-        }
-        lanes[at] = COMM_LANE;
-        for &v in &op.reads {
-            let bv = s.base_val(v).0 as usize;
-            if join > last[bv] {
-                last[bv] = join;
-                extended[bv] = true;
+    if order.iter().any(|&i| s.ops[i].kernel.crosses()) {
+        let mut next_reader = vec![FOREVER; nvals];
+        let mut next_compute = FOREVER;
+        for (at, &i) in order.iter().enumerate().rev() {
+            let op = &s.ops[i];
+            if !op.kernel.crosses() {
+                next_compute = at;
+                for &r in &op.reads {
+                    next_reader[s.base_val(r).0 as usize] = at;
+                }
+                continue;
+            }
+            let join = std::iter::once(op.write)
+                .chain(op.also.iter().copied())
+                .map(|w| next_reader[s.base_val(w).0 as usize])
+                .min()
+                .unwrap_or(FOREVER);
+            if next_compute >= join.min(order.len()) {
+                continue;
+            }
+            lanes[at] = COMM_LANE;
+            for &v in &op.reads {
+                let bv = s.base_val(v).0 as usize;
+                if join > last[bv] {
+                    last[bv] = join;
+                    extended[bv] = true;
+                }
             }
         }
     }
@@ -200,7 +205,10 @@ fn assign_with(
         waves,
         kept_bufs: Vec::new(),
         wave_start: 0,
+        wave_indexed: 0,
         wave_freed: Vec::new(),
+        wave_writes: BufSpans::new(),
+        wave_reads: BufSpans::new(),
         scratch_only,
         commit_sizes: Vec::new(),
         max_buffer,
@@ -231,14 +239,25 @@ fn assign_with(
     // Layer-boundary slicing only runs on single-rank plans.
     let track_live = !scratch_only && s.ranks <= 1;
     let mut defined = if track_live {
-        let mut d = vec![false; s.values.len()];
-        for &v in &s.inputs {
-            d[s.base_val(v).0 as usize] = true;
-        }
-        d
+        vec![false; s.values.len()]
     } else {
         Vec::new()
     };
+    let mut live_vals: Vec<usize> = Vec::new();
+    let mark_defined = |v: Val, defined: &mut [bool], live_vals: &mut Vec<usize>| {
+        let bi = s.base_val(v).0 as usize;
+        if !defined[bi] {
+            defined[bi] = true;
+            if matches!(s.values[bi].home, Home::Temp | Home::Input(_)) {
+                live_vals.push(bi);
+            }
+        }
+    };
+    if track_live {
+        for &v in &s.inputs {
+            mark_defined(v, &mut defined, &mut live_vals);
+        }
+    }
     let mut prev_layer: Option<&str> = None;
     let mut strip_layer: Option<&str> = None;
     for (at, &i) in order.iter().enumerate() {
@@ -254,7 +273,7 @@ fn assign_with(
                 if let (Some(a), Some(c)) = (prev, eff)
                     && a != c
                 {
-                    b.record_layer_live(at, &defined);
+                    b.record_layer_live(at, &mut live_vals);
                 }
                 if eff.is_some() {
                     prev_layer = eff;
@@ -264,9 +283,9 @@ fn assign_with(
         }
         b.step(at, i);
         if track_live {
-            defined[s.base_val(s.ops[i].write).0 as usize] = true;
+            mark_defined(s.ops[i].write, &mut defined, &mut live_vals);
             for &v in &s.ops[i].also {
-                defined[s.base_val(v).0 as usize] = true;
+                mark_defined(v, &mut defined, &mut live_vals);
             }
         }
     }
@@ -379,20 +398,25 @@ impl Buffers<'_> {
 
     /// Packs kept rows into contiguous arenas per zone.
     fn pack_kept(&mut self) {
-        let mut items: Vec<(u32, u32, usize, KeptInfo, usize)> = Vec::new();
+        let mut items: Vec<(u32, u32, usize, KeptInfo, usize, usize)> = Vec::new();
         for (v, value) in self.s.values.iter().enumerate() {
-            if let Home::Kept { index, room, info } = value.home {
-                items.push((value.zone, index, room, info, v));
+            if let Home::Kept {
+                index,
+                room,
+                info,
+                pool_max_pages,
+            } = value.home
+            {
+                items.push((value.zone, index, room, info, v, pool_max_pages));
             }
         }
         items.sort_unstable_by_key(|x| (x.0, qsa_kept_order(x.1), x.2, x.3, x.4));
         let mut arenas: BTreeMap<(u32, bool), (u32, usize)> = BTreeMap::new();
-        for (zone, index, room, info, v) in items {
+        for (zone, index, room, info, v, pool_max_pages) in items {
             let value = self.s.values[v];
             let step = span(value.form.bytes(room));
-            let (buffer, offset) = if self.s.split_kept
-                || (self.s.dynamic_kept && self.s.table > 0 && info.context > 1)
-            {
+            let dedicated_dyn = self.s.dynamic_kept && self.s.table > 0 && info.context > 1;
+            let (buffer, offset) = if self.s.split_kept || dedicated_dyn {
                 (self.buffer(step, zone), 0)
             } else {
                 let key = (zone, index & QSA_SCREEN_TAG != 0);
@@ -407,8 +431,12 @@ impl Buffers<'_> {
             };
             let slot = value.slot(buffer, offset);
             self.slots[v] = Some(slot);
+            let kept_idx = self.plan.kept.len();
             self.plan.kept.push((index, slot));
             self.plan.kept_info.push(info);
+            if pool_max_pages > 0 && dedicated_dyn {
+                self.plan.kept_pool_caps.push((kept_idx, pool_max_pages));
+            }
             // One table beside kept rows names every lane's pages.
             if self.s.table > 0 && self.plan.table.is_none() {
                 let form = tessera_codegen::form::of(DType::U32);
@@ -541,6 +569,16 @@ impl Buffers<'_> {
             let arena = self.scratch.get_mut(&zone).expect("written in scratch");
             lane_off.insert((zone, lane), arena.alloc(wb));
         }
+        let mut kept_pos: HashMap<(u32, usize), usize> = HashMap::new();
+        if items
+            .iter()
+            .any(|&(at, ..)| !self.plan.steps[at].kernel.no_spare())
+        {
+            kept_pos.reserve(self.plan.kept.len());
+            for (idx, (_, s)) in self.plan.kept.iter().enumerate() {
+                kept_pos.entry((s.buffer, s.offset)).or_insert(idx);
+            }
+        }
         let mut promotes = Vec::new();
         for (at, kernel, zone, lane) in items {
             let mut step = self.plan.steps[at].clone();
@@ -554,17 +592,22 @@ impl Buffers<'_> {
                 let arena = self.scratch.get_mut(&zone).expect("written in scratch");
                 let mut spare = state;
                 (spare.buffer, spare.offset) = (arena.buffer, arena.fresh(state.bytes()));
-                let kept = self.plan.kept.iter().position(|(_, s)| *s == state);
+                let kept = kept_pos
+                    .get(&(state.buffer, state.offset))
+                    .copied()
+                    .filter(|&idx| self.plan.kept[idx].1 == state)
+                    .or_else(|| self.plan.kept.iter().position(|(_, s)| *s == state));
                 let lanes = self.plan.kept_info[kept.expect("a kept state")].slots as usize;
                 let lane = |mut slot: Slot| {
                     slot.len /= lanes;
                     (slot.dims, slot.shape) = pack_shape(&[slot.len], slot.len);
                     slot
                 };
+                let (src, dst) = (lane(spare), lane(state));
                 promotes.push(Step {
-                    kernel: (self.copy)(spare.form, state.form),
-                    reads: vec![lane(spare)],
-                    write: lane(state),
+                    kernel: (self.copy)(src.len, src.form, dst.form),
+                    reads: vec![src],
+                    write: dst,
                     also: Vec::new(),
                     covers: Vec::new(),
                     lane: (promotes.len() % 4) as u8,
@@ -609,7 +652,12 @@ impl Buffers<'_> {
         for slot in std::mem::take(&mut self.wave_freed) {
             self.free_scratch(slot);
         }
+        if self.wave_indexed > self.wave_start {
+            self.wave_writes.clear();
+            self.wave_reads.clear();
+        }
         self.wave_start = self.plan.steps.len();
+        self.wave_indexed = self.wave_start;
     }
 
     fn is_kept_slot(&self, slot: Slot) -> bool {
@@ -617,22 +665,20 @@ impl Buffers<'_> {
     }
 
     /// Records exact SSA-live transient spans before step `at`.
-    fn record_layer_live(&mut self, at: usize, defined: &[bool]) {
+    fn record_layer_live(&mut self, at: usize, live_vals: &mut Vec<usize>) {
         let step_idx = self.plan.steps.len();
         let mut raw: Vec<(u32, usize, usize)> = Vec::new();
-        for (v, val) in self.s.values.iter().enumerate() {
-            if !defined[v] || self.last[v] < at {
-                continue;
-            }
-            if !matches!(val.home, Home::Temp | Home::Input(_)) {
-                continue;
+        live_vals.retain(|&v| {
+            if self.last[v] < at {
+                return false;
             }
             if let Some(slot) = self.slots[v]
                 && slot.bytes() > 0
             {
                 raw.push((slot.buffer, slot.offset, slot.offset + slot.bytes()));
             }
-        }
+            true
+        });
         raw.sort_unstable();
         let mut merged: Vec<(u32, usize, usize)> = Vec::with_capacity(raw.len());
         for (buf, lo, hi) in raw {
@@ -651,39 +697,68 @@ impl Buffers<'_> {
     }
 
     /// True when `op` cannot share the active wave.
-    fn breaks_wave(&self, at: usize, i: usize, reads: &[Slot], dying: &[bool]) -> bool {
-        if !self.waves || self.plan.steps.len() <= self.wave_start {
+    fn breaks_wave(&mut self, at: usize, i: usize, reads: &[Slot], dying: &[bool]) -> bool {
+        let len = self.plan.steps.len();
+        if !self.waves || len <= self.wave_start {
             return false;
         }
         let op = &self.s.ops[i];
         if self.lanes[at] != 0 || op.kernel.crosses() {
             return true;
         }
-        let active = &self.plan.steps[self.wave_start..];
-        let written = |r: Slot| {
-            let hit = |s: &Step| overlaps(s.write, r) || s.also.iter().any(|&w| overlaps(w, r));
-            active.iter().any(hit)
-        };
-        let read = |r: Slot| {
-            active
+        if self.wave_indexed == self.wave_start && len - self.wave_start < WAVE_INDEX_THRESHOLD {
+            let active = &self.plan.steps[self.wave_start..len];
+            let written = |r: Slot| {
+                active
+                    .iter()
+                    .any(|s| overlaps(s.write, r) || s.also.iter().any(|&w| overlaps(w, r)))
+            };
+            let read = |r: Slot| {
+                active
+                    .iter()
+                    .any(|s| s.reads.iter().any(|&p| overlaps(p, r)))
+            };
+            if reads
                 .iter()
-                .any(|s| s.reads.iter().any(|&p| overlaps(p, r)))
-        };
-        if reads
-            .iter()
-            .any(|&r| written(r) || (self.is_kept_slot(r) && read(r)))
-        {
+                .any(|&r| written(r) || (self.is_kept_slot(r) && read(r)))
+            {
+                return true;
+            }
+            if op.kernel.overwrites() && dying[0] && read(reads[0]) {
+                return true;
+            }
+            let held_writes = std::iter::once(op.write)
+                .chain(op.also.iter().copied())
+                .filter_map(|v| self.slots[self.s.base_val(v).0 as usize].map(|_| self.slot(v)));
+            return held_writes.into_iter().any(|w| written(w) || read(w));
+        }
+        for step in &self.plan.steps[self.wave_indexed..len] {
+            for &r in &step.reads {
+                self.wave_reads.insert_slot(r);
+            }
+            self.wave_writes.insert_slot(step.write);
+            for &w in &step.also {
+                self.wave_writes.insert_slot(w);
+            }
+        }
+        self.wave_indexed = len;
+        if reads.iter().any(|&r| {
+            self.wave_writes.overlaps_slot(r)
+                || (self.is_kept_slot(r) && self.wave_reads.overlaps_slot(r))
+        }) {
             return true;
         }
         // Overwriting a slot read in this wave creates WAR.
-        if op.kernel.overwrites() && dying[0] && read(reads[0]) {
+        if op.kernel.overwrites() && dying[0] && self.wave_reads.overlaps_slot(reads[0]) {
             return true;
         }
         // Pre-assigned kept writes must serialize against overlapping wave steps.
         let held_writes = std::iter::once(op.write)
             .chain(op.also.iter().copied())
             .filter_map(|v| self.slots[self.s.base_val(v).0 as usize].map(|_| self.slot(v)));
-        held_writes.into_iter().any(|w| written(w) || read(w))
+        held_writes
+            .into_iter()
+            .any(|w| self.wave_writes.overlaps_slot(w) || self.wave_reads.overlaps_slot(w))
     }
 
     fn step(&mut self, at: usize, i: usize) {
@@ -709,7 +784,7 @@ impl Buffers<'_> {
                 if !self.scratch_only {
                     let covers = op.covers.clone();
                     self.plan.steps.push(Step {
-                        kernel: (self.copy)(reads[0].form, copy.form),
+                        kernel: (self.copy)(copy.len, reads[0].form, copy.form),
                         rule: op.rule,
                         site: op.site.clone(),
                         reads: vec![reads[0]],
@@ -800,56 +875,78 @@ const SIDE_LANE: u8 = 3;
 
 /// Each route step, its router and its picks' reader.
 fn router_steps(s: &Selected, order: &[usize], lanes: &[u8]) -> Vec<([usize; 2], usize)> {
+    if !order.iter().any(|&i| s.ops[i].kernel.side_route()) {
+        return Vec::new();
+    }
+    let nvals = s.values.len();
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); nvals];
+    for (pos, &op_idx) in order.iter().enumerate() {
+        let reads = &s.ops[op_idx].reads;
+        for (k, &v) in reads.iter().enumerate() {
+            let bv = s.base_val(v);
+            if !reads[..k].iter().any(|&p| s.base_val(p) == bv) {
+                readers[bv.0 as usize].push(pos);
+            }
+        }
+    }
     let mut cur = lanes.to_vec();
     let mut found: Vec<([usize; 2], usize)> = Vec::new();
+    let mut last_exact_write = vec![None::<usize>; nvals];
+    let mut lane0_count: Vec<usize> = Vec::new();
     for (at, &i) in order.iter().enumerate() {
         let op = &s.ops[i];
-        if cur[at] != 0
-            || op.kernel.crosses()
-            || !op.kernel.side_route()
-            || op.kernel.staged().is_some()
-            || op.kernel.resident().is_some()
-        {
-            continue;
+        let try_move = cur[at] == 0
+            && !op.kernel.crosses()
+            && op.kernel.side_route()
+            && op.kernel.staged().is_none()
+            && op.kernel.resident().is_none();
+        if try_move && let Some(&scores) = op.reads.first() {
+            let scores_base = s.base_val(scores).0 as usize;
+            let router = last_exact_write[scores.0 as usize];
+            let join = std::iter::once(op.write)
+                .chain(op.also.iter().copied())
+                .filter_map(|v| {
+                    let list = &readers[s.base_val(v).0 as usize];
+                    let idx = list.partition_point(|&p| p <= at);
+                    list.get(idx).copied()
+                })
+                .min();
+            if let Some((r, join)) = router.zip(join) {
+                let d = join - (at + 1);
+                let rk = &s.ops[order[r]].kernel;
+                let movable = cur[r] == 0
+                    && !rk.crosses()
+                    && rk.staged().is_none()
+                    && rk.resident().is_none();
+                if d > 0 && movable && readers[scores_base].len() == 1 {
+                    let c0 = (at + 1..join).filter(|&k| cur[k] == 0).count();
+                    let keeps_prev =
+                        found
+                            .iter()
+                            .zip(&lane0_count)
+                            .all(|(&([_, pa], pj), &cnt)| {
+                                if pj == r || pj == at {
+                                    return false;
+                                }
+                                let lost =
+                                    usize::from(r > pa && r < pj) + usize::from(at > pa && at < pj);
+                                cnt > lost
+                            });
+                    if c0 > 0 && keeps_prev {
+                        for (&([_, pa], pj), cnt) in found.iter().zip(&mut lane0_count) {
+                            let lost =
+                                usize::from(r > pa && r < pj) + usize::from(at > pa && at < pj);
+                            *cnt -= lost;
+                        }
+                        cur[r] = SIDE_LANE;
+                        cur[at] = SIDE_LANE;
+                        found.push(([r, at], join));
+                        lane0_count.push(c0);
+                    }
+                }
+            }
         }
-        let Some(&scores) = op.reads.first() else {
-            continue;
-        };
-        let scores_base = s.base_val(scores);
-        let reads = |j: &&usize| {
-            s.ops[**j]
-                .reads
-                .iter()
-                .any(|&v| s.base_val(v) == scores_base)
-        };
-        let router = order[..at].iter().rposition(|&j| s.ops[j].write == scores);
-        let picks: Vec<Val> = std::iter::once(op.write)
-            .chain(op.also.iter().copied())
-            .map(|v| s.base_val(v))
-            .collect();
-        let join = order[at + 1..].iter().position(|&j| {
-            s.ops[j]
-                .reads
-                .iter()
-                .any(|&v| picks.contains(&s.base_val(v)))
-        });
-        let Some((r, d)) = router.zip(join) else {
-            continue;
-        };
-        let join = at + 1 + d;
-        let rk = &s.ops[order[r]].kernel;
-        let movable =
-            cur[r] == 0 && !rk.crosses() && rk.staged().is_none() && rk.resident().is_none();
-        // Every accepted window must keep a lane-zero witness.
-        let has_lane0 = (at + 1..join).any(|k| cur[k] == 0);
-        let keeps_prev = found.iter().all(|&([_, pa], pj)| {
-            pj != r && pj != at && (pa + 1..pj).any(|k| k != r && k != at && cur[k] == 0)
-        });
-        if d > 0 && movable && has_lane0 && keeps_prev && order.iter().filter(reads).count() == 1 {
-            cur[r] = SIDE_LANE;
-            cur[at] = SIDE_LANE;
-            found.push(([r, at], join));
-        }
+        last_exact_write[op.write.0 as usize] = Some(at);
     }
     found
 }

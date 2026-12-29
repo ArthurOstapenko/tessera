@@ -173,6 +173,7 @@ fn picked_source(k: &PickedTrellis) -> Source {
         ),
     )),
     unproven,
+    pdl,
 )]
 /// Picked trellis matmul over the experts each row selects.
 struct PickedTrellis {
@@ -274,6 +275,7 @@ fn u32_in(g: &PickGroup, _: usize, form: &dyn Stored) -> bool {
     load_key = tessera_lower::load_key((self.rows, self.count, self.first, self.bm, self.nblk, self.min_blocks)),
     shared,
     unproven,
+    pdl,
 )]
 struct PickGroup {
     rows: usize,
@@ -364,6 +366,7 @@ fn group_launches(g: &PickGroup, step: &Step) -> Vec<Launch> {
     )),
     shared,
     unproven,
+    pdl,
 )]
 struct PickedPrep {
     rows: usize,
@@ -545,6 +548,7 @@ fn pre_source(k: &PickedPrefill) -> Source {
     launches = pre_launches,
     load = pre_load,
     unproven,
+    pdl,
 )]
 struct PickedPrefill {
     site: Coded,

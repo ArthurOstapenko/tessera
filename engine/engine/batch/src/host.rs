@@ -131,6 +131,14 @@ pub trait Host: Hooks {
     fn bytes(&self) -> u64;
     /// Uploads weight `at`.
     fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error>;
+    /// Selects `steering` for `slot`, or clears it when default.
+    fn steer_slot(
+        &mut self,
+        _slot: u32,
+        _steering: tessera_engine_hooks::steering::SteerSelection,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
     /// Waits for every rank.
     fn ready(&mut self) -> Result<(), Error>;
 }

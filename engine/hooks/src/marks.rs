@@ -4,6 +4,7 @@ use crate::Error;
 use std::collections::HashMap;
 use tessera_engine_settings::metrics::{MARK_BYTES, MARK_HITS, MARK_SAVES};
 use tessera_graph::Graph;
+use tessera_kv::SteerNamespace;
 use tessera_lower::module::Target;
 use tessera_lower::{Device, Slot};
 use tessera_run::Run;
@@ -25,6 +26,7 @@ pub fn mark_grain(device: &Device) -> usize {
 
 /// A prompt prefix and the kept bytes of its state.
 struct Mark {
+    namespace: SteerNamespace,
     tokens: Vec<u32>,
     bytes: Vec<u8>,
     used: u64,
@@ -55,7 +57,7 @@ pub struct Marks {
     held: usize,
     clock: u64,
     /// Admitted prompts' prefix hashes at each boundary, by last use.
-    seen: HashMap<u64, u64>,
+    seen: HashMap<(SteerNamespace, u64), u64>,
     /// Hashes `seen` keeps: the boundaries of every slot.
     seen_cap: usize,
 }
@@ -95,12 +97,12 @@ impl Marks {
         out
     }
 
-    /// The longest mark `tokens` starts with, past `skip`, within `limit`.
-    pub fn best(&mut self, tokens: &[u32], skip: usize, limit: usize) -> Option<usize> {
+    /// The longest matching mark past `skip`.
+    pub fn best(&mut self, tokens: &[u32], skip: usize, ns: SteerNamespace) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, m) in self.list.iter().enumerate() {
             let n = m.tokens.len();
-            if n <= skip || n > limit || !tokens.starts_with(&m.tokens) {
+            if m.namespace != ns || n <= skip || !tokens.starts_with(&m.tokens) {
                 continue;
             }
             if best.is_none_or(|(_, b)| n > b) {
@@ -128,12 +130,12 @@ impl Marks {
     }
 
     /// Unsaved boundaries past `skip` that an earlier prompt shared.
-    pub fn wanted(&mut self, tokens: &[u32], skip: usize) -> Vec<usize> {
+    pub fn wanted(&mut self, tokens: &[u32], skip: usize, ns: SteerNamespace) -> Vec<usize> {
         self.clock += 1;
         let mut out = Vec::new();
         for (b, h) in self.hashes(tokens) {
-            let shared = self.seen.insert(h, self.clock).is_some();
-            if shared && b > skip && !self.holds(&tokens[..b]) {
+            let shared = self.seen.insert((ns, h), self.clock).is_some();
+            if shared && b > skip && !self.holds(&tokens[..b], ns) {
                 out.push(b);
             }
         }
@@ -148,8 +150,10 @@ impl Marks {
     }
 
     /// Whether a mark holds exactly `tokens`.
-    pub fn holds(&self, tokens: &[u32]) -> bool {
-        self.list.iter().any(|m| m.tokens == tokens)
+    pub fn holds(&self, tokens: &[u32], ns: SteerNamespace) -> bool {
+        self.list
+            .iter()
+            .any(|m| m.namespace == ns && m.tokens == tokens)
     }
 
     /// Whether a mark of `tokens` and `bytes` fits the budget.
@@ -158,13 +162,20 @@ impl Marks {
     }
 
     /// Keeps `bytes` under `tokens`, dropping the least used past budget.
-    pub fn keep(&mut self, tokens: Vec<u32>, bytes: Vec<u8>, once: bool) -> bool {
+    pub fn keep(
+        &mut self,
+        tokens: Vec<u32>,
+        bytes: Vec<u8>,
+        once: bool,
+        namespace: SteerNamespace,
+    ) -> bool {
         if !self.fits(tokens.len(), bytes.len()) {
             return false;
         }
         self.clock += 1;
         let used = self.clock;
         let mark = Mark {
+            namespace,
             tokens,
             bytes,
             used,

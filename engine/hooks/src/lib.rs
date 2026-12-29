@@ -33,6 +33,7 @@ pub mod rank_wire;
 #[cfg(test)]
 mod rank_wire_test;
 pub mod sample;
+pub use tessera_kv::steering;
 #[cfg(test)]
 mod sample_test;
 mod slot_snaps;
@@ -102,6 +103,8 @@ impl PartialEq for Cancel {
 /// Tokens to continue, and when to stop.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Request {
+    #[serde(skip)]
+    pub steering: steering::SteerSelection,
     pub tokens: Vec<u32>,
     pub max_tokens: usize,
     /// Minimum tokens before stop ids end the answer.
@@ -233,8 +236,14 @@ impl Request {
             think_phase.push(u32::from(p.inside));
         }
         w.u32(self.max_tokens.min(u32::MAX as usize) as u32)
-            .u32(self.min_tokens.min(u32::MAX as usize) as u32)
-            .u32s(&self.tokens)
+            .u32(self.min_tokens.min(u32::MAX as usize) as u32);
+        if self.steering.scale_bits != 0 {
+            w.u32(u32::MAX)
+                .u32(self.steering.slot)
+                .u32(self.steering.scale_bits)
+                .raw(&self.steering.namespace.0);
+        }
+        w.u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think)
             .u32s(&think_phase);
@@ -251,6 +260,19 @@ impl Request {
     /// A request that `encode` wrote.
     pub fn decode(r: &mut Reader) -> Option<Self> {
         let (max_tokens, min_tokens) = (r.u32()? as usize, r.u32()? as usize);
+        let mut steering = steering::SteerSelection::default();
+        if r.0.starts_with(&u32::MAX.to_le_bytes()) {
+            r.u32()?;
+            steering.slot = r.u32()?;
+            steering.scale_bits = r.u32()?;
+            steering.namespace.0.copy_from_slice(r.take(70)?);
+            if steering.namespace.0[0] != 1
+                || steering.namespace.0[66..] != steering.scale_bits.to_le_bytes()
+                || !(0.0..=4.0).contains(&f32::from_bits(steering.scale_bits).abs())
+            {
+                return None;
+            }
+        }
         let (tokens, stop) = (r.u32s()?, r.u32s()?);
         let raw_think = r.u32s()?;
         let think = if raw_think.is_empty() {
@@ -299,6 +321,7 @@ impl Request {
             think_phase,
             logprobs,
             prompt_logprobs,
+            steering,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()
         })
@@ -456,6 +479,7 @@ pub type TapCb<'a> = &'a mut dyn FnMut(u64, usize) -> Result<(), Error>;
 
 /// The engine calls that speculative decoders make.
 pub trait Hooks {
+    fn set_steering(&mut self, _slot: u32, _selection: steering::SteerSelection) {}
     /// Maximum sequence length in tokens.
     fn context(&self) -> usize;
     /// Kept-row lanes the graph declares.

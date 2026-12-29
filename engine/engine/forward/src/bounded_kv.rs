@@ -253,7 +253,7 @@ pub(crate) fn fixed_dim(g: &Graph, e: &DimExpr) -> Result<usize, VerifyError> {
 }
 
 /// Entry index owning each node via its input sources.
-fn node_owners(g: &Graph) -> Vec<Option<u32>> {
+pub(crate) fn node_owners(g: &Graph) -> Vec<Option<u32>> {
     let mut out = Vec::with_capacity(g.nodes.len());
     for n in &g.nodes {
         let own = match n.op {
@@ -304,7 +304,7 @@ fn kept_refs(op: &mut Op) -> Vec<&mut u32> {
 }
 
 /// Whether a region's `Named` metadata still matches its body.
-fn named_intact(g: &Graph, r: &Region) -> bool {
+pub(crate) fn named_intact(g: &Graph, r: &Region) -> bool {
     let Some(named) = &r.named else {
         return r.kind != Composite::Named;
     };

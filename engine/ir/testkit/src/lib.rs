@@ -35,7 +35,7 @@ pub use fill::{
 pub mod graphs;
 pub use net::{HttpReply, TCP_TIMEOUT, http_serve, tcp_bind, tcp_connect, tcp_pair, tcp_timeouts};
 pub use noise::Noise;
-pub use scratch::{Scratch, scratch, stage};
+pub use scratch::{Scratch, scratch, stage, steer_fixture};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 pub use tools::{reference, references, run, toolkit};

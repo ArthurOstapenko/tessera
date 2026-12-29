@@ -1,7 +1,6 @@
 use crate::Request;
 use crate::sample::{Sampler, Sampling};
 use tessera_engine_comm::{Reader, Writer};
-
 #[test]
 fn top_k_saturates() {
     // Past u32, top_k still keeps every id.
@@ -35,16 +34,14 @@ fn top_k_saturates() {
     };
     assert_eq!(draw(sampling), draw(got));
 }
-
 #[test]
 fn state_ops_roundtrip() {
-    use crate::slot_snaps::{decode_state_ops, encode_state_ops, state_op_words};
+    use crate::slot_snaps::{decode_state_ops, state_op_words};
     use crate::{
         Head, Row, StateOp, check_launch_head, decode_launch, decode_state_frame, encode_launch,
         encode_state_frame, lanes::decode_patches,
     };
     use tessera_lower::Wants;
-
     let ops = vec![
         StateOp::Save(0, 1),
         StateOp::Restore(2, 0, 4),
@@ -59,10 +56,6 @@ fn state_ops_roundtrip() {
     bad.u32(1).u32(99).u32(0).u32(0);
     assert!(decode_state_ops(&mut Reader(&bad.0)).is_none());
     assert!(decode_state_frame(&frame[4..frame.len() - 4]).is_none());
-    let mut w = Writer(Vec::new());
-    encode_state_ops(&mut w, &ops);
-    assert_eq!(decode_state_frame(&w.0), Some(ops.clone()));
-
     let row = [Row {
         slot: 0,
         token: 7,

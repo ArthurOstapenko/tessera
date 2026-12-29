@@ -73,16 +73,6 @@ pub type SiblingGroup = (
     bool,
 );
 
-/// Collects up to three sibling MXFP8 matmuls ending at `at`.
-pub fn find_mxfp8_siblings(
-    tree: &tessera_lower::Tree,
-    at: tessera_lower::T,
-    min_n: usize,
-    k_align: usize,
-) -> Option<SiblingGroup> {
-    mxfp8_siblings(tree, at, min_n, k_align, 3)
-}
-
 /// Collects up to `cap` (`0` unbounded) sibling MXFP8 matmuls.
 pub fn mxfp8_siblings(
     tree: &tessera_lower::Tree,

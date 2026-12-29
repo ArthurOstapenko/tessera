@@ -87,6 +87,7 @@ pub(crate) fn fillable(role: Role) -> bool {
             | Role::Visual
             | Role::VisualMask
             | Role::FramePositions
+            | Role::Steer
             | Role::SlotBias
     )
 }

@@ -1,10 +1,15 @@
 // Shared state and helpers of the split-K decode attention kernels.
 
 #include <tessera/1/core>
+#include "kv_rot.cuh"
 
 using namespace tessera;
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
+
+#ifndef DEC_ROT_OUT
+#define DEC_ROT_OUT 0
+#endif
 
 namespace {
 
@@ -128,6 +133,97 @@ TESSERA_FN u32 dec_pick_stop(const u32* ids, u32 row, u32 picks, u32 keys) {
     }
     return lo;
 }
+
+#if defined(TESSERA_CUDA) && DEC_ROT_OUT != 0
+// Fused split-K merge, KV output WHT, and optional gate.
+template <u32 NB>
+TESSERA_FN void dec_merge_rot_nb(
+    const float* parts, const float* sinks, const void* gate, float* out, u32 list, u32 heads,
+    u32 splits, u32 sink_mode, u32 gate_mode, u32 gate_stride, u32 gate_off,
+    u32 gate_bf16, u32 lane) {
+    constexpr u32 W = NB * 128u;
+    u64 stride = u64(W + 2u);
+    u64 base = u64(list) * splits * stride;
+    float best = dec_neg_inf();
+    bool any = false;
+    for (u32 s = 0u; s < splits; s++) {
+        u64 p = base + u64(s) * stride;
+        if (dec_live(parts[p + 1u])) {
+            float m = parts[p];
+            best = any ? fmaxf(best, m) : m;
+            any = true;
+        }
+    }
+    float sk2 = dec_neg_inf();
+    bool has_sk = false;
+    if (sink_mode > 0u) {
+        u64 sat = (sink_mode == 1u) ? u64(list % heads) : u64(list);
+        float sk = sinks[sat];
+        has_sk = !dec_neg_inf_bits(sk);
+        sk2 = sk * DEC_LOG2E;
+        if (has_sk) best = any ? fmaxf(best, sk2) : sk2;
+    }
+    float denom = has_sk ? dec_exp2(sk2 - best) : 0.0f;
+    float v[NB][4];
+    #pragma unroll
+    for (u32 b = 0u; b < NB; b++) {
+        #pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[b][i] = 0.0f;
+    }
+    for (u32 s = 0u; s < splits; s++) {
+        u64 p = base + u64(s) * stride;
+        float lv = parts[p + 1u];
+        if (dec_live(lv)) {
+            float sc = dec_exp2(parts[p] - best);
+            denom = fmaf(lv, sc, denom);
+            #pragma unroll
+            for (u32 b = 0u; b < NB; b++) {
+                u32 d0 = b * 128u + (lane << 2u);
+                #pragma unroll
+                for (u32 i = 0u; i < 4u; i++) v[b][i] = fmaf(parts[p + 2u + d0 + i], sc, v[b][i]);
+            }
+        }
+    }
+    float inv = (any && dec_live(denom)) ? (1.0f / denom) : 0.0f;
+    #pragma unroll
+    for (u32 b = 0u; b < NB; b++) {
+        #pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[b][i] *= inv;
+    }
+    kv_rot_red<NB, u32(DEC_ROT_OUT)>(v, lane);
+    #pragma unroll
+    for (u32 b = 0u; b < NB; b++) {
+        u32 d0 = b * 128u + (lane << 2u);
+        #pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            float y = v[b][i];
+            if (gate_mode > 0u) {
+                u64 g_at = u64(list) * gate_stride + gate_off + d0 + i;
+                float g = (gate_bf16 != 0u) ? prim::from_bf16(static_cast<const u16*>(gate)[g_at])
+                                            : static_cast<const float*>(gate)[g_at];
+                if (gate_mode == 2u) g = prim::fast_sigmoid(g);
+                y *= g;
+            }
+            out[u64(list) * W + d0 + i] = y;
+        }
+    }
+}
+
+TESSERA_FN void dec_merge_rot(
+    const float* parts, const float* sinks, const void* gate, float* out, u32 list, u32 heads,
+    u32 width, u32 splits, u32 sink_mode, u32 gate_mode, u32 gate_stride, u32 gate_off,
+    u32 gate_bf16, u32 lane) {
+    if (width == 256u) {
+        dec_merge_rot_nb<2u>(
+            parts, sinks, gate, out, list, heads, splits, sink_mode, gate_mode,
+            gate_stride, gate_off, gate_bf16, lane);
+    } else {
+        dec_merge_rot_nb<1u>(
+            parts, sinks, gate, out, list, heads, splits, sink_mode, gate_mode,
+            gate_stride, gate_off, gate_bf16, lane);
+    }
+}
+#endif
 
 }  // namespace
 

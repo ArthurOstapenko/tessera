@@ -57,16 +57,15 @@ fn plan_coalesce_cases() {
     let no_cuts = CoalesceCuts::new(4, |_, _| None);
 
     let run = |src: &[u32], req: &[u32], fed: usize, grow: bool, s: &SnapTrack, cfg| {
-        let l = CoalesceLeader {
-            slot: 0,
-            tokens: src,
-            prompt_len: src.len(),
-            fed,
-            mtp_valid: fed,
-            can_grow: grow,
-            snaps: Some(s),
-        };
-        plan_coalesce(&[l], &no_cuts, req, req.len() - 1, cfg)
+        let ns = Default::default();
+        let l = CoalesceLeader::of(0, src, (src.len(), fed, fed), Some(s), ns);
+        let l = if grow { l } else { l.fixed() };
+        let plan = |ns| plan_coalesce(&[l], &no_cuts, (req, ns), req.len() - 1, cfg);
+        assert_eq!(
+            plan(tessera_kv::SteerNamespace([1; 70])),
+            CoalescePlan::None
+        );
+        plan(ns)
     };
 
     let hold = |target| CoalescePlan::Hold {
@@ -94,9 +93,10 @@ fn plan_coalesce_cases() {
     // Bounded cuts cap at 2 and reuse existing cuts.
     let mut cuts = CoalesceCuts::new(2, |_, _| None);
     cuts[0] = vec![1024, 1536];
-    let l = CoalesceLeader::of(0, &lt, (lt.len(), 512, 512), Some(&empty));
+    let ns = Default::default();
+    let l = CoalesceLeader::of(0, &lt, (lt.len(), 512, 512), Some(&empty), ns);
     let check =
-        |cuts: &CoalesceCuts| plan_coalesce(&[l], cuts, &ft, ft.len() - 1, (64, 0, 0, true));
+        |cuts: &CoalesceCuts| plan_coalesce(&[l], cuts, (&ft, ns), ft.len() - 1, (64, 0, 0, true));
     assert_eq!(check(&cuts), hold(1536));
     add_cut(&mut cuts[0], 2048, 2);
     assert_eq!(cuts[0], vec![1024, 1536]);
@@ -179,6 +179,7 @@ fn pick_waiting_edge_cases() {
         &base,
         (base.len(), 1088, 1088),
         Some(&snaps),
+        Default::default(),
     )];
     let mut waiting = VecDeque::from([req(foll.clone()), req(vec![5u32; 16])]);
     let batch = CoalesceCfg::batch(true, true, true);

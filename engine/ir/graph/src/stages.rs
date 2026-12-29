@@ -19,6 +19,8 @@ pub enum Takes {
     Bits,
     /// Per-row `[base, mask_lo, mask_hi]` tree ancestor masks.
     TreeMeta,
+    /// Row selections, unit directions and layer parameters.
+    Steering,
 }
 
 /// How a stage changes the row's placement.
@@ -216,6 +218,8 @@ macro_rules! stages {
             TreeCausal as tree_causal => "tree_causal" { operand: TreeMeta, whole: true }
             /// Masks entries to -inf, then applies packed edits.
             Allow as allow => "allow" { operand: Bits, whole: true }
+            /// Apply a selected direction to each writer row.
+            Steer => "steer" { operand: Steering, whole: true, reduces: true }
         }
     };
 }
@@ -272,7 +276,11 @@ stages!(define);
 impl Stage {
     /// Arguments this stage reads besides the row itself.
     pub fn operands(&self) -> usize {
-        usize::from(self.facts().operand != Takes::Nothing)
+        match self.facts().operand {
+            Takes::Nothing => 0,
+            Takes::Steering => 3,
+            _ => 1,
+        }
     }
 
     pub fn reduces(&self) -> bool {

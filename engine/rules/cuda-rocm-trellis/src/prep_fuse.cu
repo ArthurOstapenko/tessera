@@ -117,6 +117,7 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
     const trellis::x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
     const float* suh2, const float* suh3, float* out, u32 m, u32 k, float eps, u32 count,
     u32 flags) {
+    TESSERA_PDL();
 #if defined(DTR_RMS_COUNT)
     count = DTR_RMS_COUNT;
     flags = (flags & 15u) | 32u | 64u;
@@ -313,6 +314,7 @@ static __device__ __forceinline__ void ptr_scan_chunk(
 #endif
 extern "C" __global__ PTR_GROUP_BOUNDS void ptr_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
+    TESSERA_PDL();
     __shared__ u32 sh[2048];
     __shared__ u32 runs_sh[8u * 1024u];
     __shared__ u32 wc_tot[8], wt_tot[8];
@@ -363,6 +365,7 @@ extern "C" __global__ PTR_GROUP_BOUNDS void ptr_group(
 // Multi-CTA deterministic row grouping (phase: 0=hist, 1=scan, 2=scatter).
 extern "C" __global__ PTR_GROUP_BOUNDS void ptr_group_par(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm, u32 nblk, u32 phase) {
+    TESSERA_PDL();
     __shared__ u32 runs_sh[8u * 1024u];
     __shared__ u32 wc_tot[8], wt_tot[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;

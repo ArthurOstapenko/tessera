@@ -38,8 +38,9 @@ fn health_boot_phases() {
     load.fill(Arc::new(MockTokens), |_| {});
     assert_eq!(slot.get().unwrap().default_sampling.temperature, Some(0.5));
     assert!(open.steps().is_empty());
+    let steer = tessera_engine::SteeringPlan::default().health();
     let health = models_call(&models, Some(&open), "/health", None);
-    assert_eq!(health, (200, json!({"status": "ok"})));
+    assert_eq!(health, (200, json!({"status": "ok", "steering": steer})));
     assert_eq!(ready_line("m", None, 12.34), "ready: m in 12.3 s");
     assert_eq!(ready_line("m", Some(1), 12.34), "rank 1: ready m in 12.3 s");
 }
@@ -127,18 +128,16 @@ fn loading_flags() {
 fn health_progress_during_prepare() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
-
     let dir = tessera_testkit::Scratch::new("early-health");
     let port_file = dir.join("port");
-
     let (ready, started) = mpsc::channel();
     let (release, held) = mpsc::channel();
-    let probe = Options {
-        host: "127.0.0.1".into(),
-        port: 0,
-        port_file: Some(port_file.clone()),
-        ..Options::default()
-    };
+    let (mut bad, mut probe) = (Options::default(), Options::default());
+    (bad.port, bad.port_file) = (0, Some(port_file.clone()));
+    (probe.port, probe.port_file) = (0, Some(port_file.clone()));
+    assert!(bad.flag("--steering-profile", "missing".into()).is_some());
+    let fail = crate::start::run_preparing(bad, |_, _| Err("invalid profile".into()));
+    assert!(fail.unwrap_err() == "invalid profile" && !port_file.exists());
     let name = "model-loader demo: the recipe's weights";
     let handle = std::thread::spawn(move || {
         crate::start::run_preparing(probe, move |_, open| {
@@ -151,26 +150,19 @@ fn health_progress_during_prepare() {
             Err("stop after prepare test".into())
         })
     });
-
-    // The sender drops when the server fails before `prepare`.
-    if started.recv().is_err() {
-        panic!("no prepare: {:?}", handle.join());
-    }
-    let port: u16 = std::fs::read_to_string(&port_file)
-        .expect("port file written before prepare finishes")
-        .trim()
-        .parse()
-        .unwrap();
+    assert!(started.recv().is_ok(), "no prepare: {:?}", handle.join());
+    let text = std::fs::read_to_string(&port_file).expect("port file written before prepare");
+    let port: u16 = text.trim().parse().unwrap();
     let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    conn.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    let req = b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    conn.write_all(req).unwrap();
     let mut raw = String::new();
     conn.read_to_string(&mut raw).unwrap();
     release.send(()).unwrap();
-
-    let err = handle.join().unwrap().unwrap_err();
-    assert_eq!(err, "stop after prepare test");
-
+    assert_eq!(
+        handle.join().unwrap().unwrap_err(),
+        "stop after prepare test"
+    );
     assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
     let body: serde_json::Value =
         serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).expect("valid json");

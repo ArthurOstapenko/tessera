@@ -12,9 +12,10 @@ use crate::spec_len::{BatchSkip, SkipEvent, SpecStats};
 use crate::spec_loop::{fnv_u32, span};
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Allowed, Error, Hooks, Row, TapsBuf, TapsIn, TokenLogprob};
+use tessera_engine_hooks::{Allowed, Error, Hooks, TapsBuf, TapsIn, TokenLogprob};
 use tessera_lower::Wants;
 use tessera_speculate_core::adaptive::predict_batch_drafts;
+use tessera_speculate_core::dflash_beam::{chain_pick_ok, chain_refill_seed};
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_draft::{Drafter, TapJob};
 
@@ -596,40 +597,31 @@ impl<'a> Round<'a, DFlash<'a>> {
         &mut self,
         jobs: &[DFlashJob],
         raw: &mut [(Vec<u32>, Option<Vec<f32>>)],
-    ) -> Result<(), Error> {
+        live: usize,
+    ) -> Result<bool, Error> {
         let [chain, conf_pct, refill_flag] = self.draft.chain_cfg;
+        let max_batch = self.draft.chain_max_batch;
         let drafter = &mut *self.draft.drafter;
-        if chain <= 1 || !drafter.has_cached() || drafter.ttt_enabled() || jobs.is_empty() {
-            return Ok(());
+        if chain <= 1
+            || (max_batch > 0 && live > max_batch)
+            || !drafter.has_cached()
+            || drafter.ttt_enabled()
+            || jobs.is_empty()
+        {
+            return Ok(false);
         }
-        let (block, draft_ctx) = (self.draft.block, self.draft.draft_ctx);
+        let (block, draft_ctx, refill) = (self.draft.block, self.draft.draft_ctx, refill_flag != 0);
         let max_k = self.cfg.spec_len.max_k().min(drafter.draft_k() * chain);
-        let thresh = (conf_pct as f32 / 100.0).clamp(0.0, 1.0);
-        let refill = refill_flag != 0;
+        let (thresh, mut chained) = ((conf_pct as f32 / 100.0).clamp(0.0, 1.0), false);
         for _pass in 1..chain {
-            let mut flags = vec![0u8; jobs.len()];
-            for (idx, (job, (toks, lp))) in jobs.iter().zip(raw.iter()).enumerate() {
-                let len = toks.len();
-                let room = job.avail.min(max_k);
-                let fits = job.gumbel.is_none()
-                    && len > 0
-                    && len < room
-                    && job.d_new + len + block <= draft_ctx;
-                if !fits {
-                    continue;
-                }
-                let ok = if thresh <= 0.0 {
-                    true
-                } else if let Some(lps) = lp {
-                    let sum: f32 = lps.iter().copied().sum();
-                    sum.is_finite() && sum.exp() >= thresh
-                } else {
-                    false
-                };
-                if ok {
-                    flags[idx] = 1;
-                }
-            }
+            let flags: Vec<u8> = jobs
+                .iter()
+                .zip(raw.iter())
+                .map(|(j, (t, lp))| {
+                    let ok = j.d_new + t.len() + block <= draft_ctx;
+                    chain_pick_ok(t.len(), j.avail.min(max_k), ok, lp.as_deref(), thresh)
+                })
+                .collect();
             let agreed = drafter.agree_chain_flags(&flags)?;
             let picks: Vec<usize> = agreed
                 .iter()
@@ -639,62 +631,46 @@ impl<'a> Round<'a, DFlash<'a>> {
             if picks.is_empty() {
                 break;
             }
+            chained = true;
             if self.core.target.has_ple() {
                 let mut rows = Vec::new();
                 for (job, (toks, _)) in jobs.iter().zip(raw.iter()) {
                     let s = &self.active[job.active_idx].seq;
-                    let room = s.room(self.core.max_ctx);
-                    rows.push(Row {
-                        slot: s.slot,
-                        position: s.start as u32,
-                        token: s.anchor,
-                    });
-                    for (k, &token) in toks.iter().take(room).enumerate() {
-                        rows.push(Row {
-                            slot: s.slot,
-                            position: (s.start + 1 + k) as u32,
-                            token,
-                        });
-                    }
+                    let tail = toks.iter().take(s.room(self.core.max_ctx)).copied();
+                    span(
+                        &mut rows,
+                        s.slot,
+                        s.start,
+                        [s.anchor].into_iter().chain(tail),
+                    );
                 }
                 if !rows.is_empty() {
                     self.core.target.warm_ple(rows);
                 }
             }
             if refill {
-                let mut ref_seeds: Vec<Vec<u32>> = Vec::with_capacity(picks.len());
-                for &i in &picks {
-                    let toks = &raw[i].0;
-                    let take = toks.len().min(block);
-                    ref_seeds.push(toks[toks.len() - take..].to_vec());
-                }
-                let ref_blocks: Vec<(u32, usize, &[u32])> = picks
+                let ref_seeds: Vec<_> = picks
+                    .iter()
+                    .map(|&i| chain_refill_seed(jobs[i].anchor, jobs[i].d_new, &raw[i].0, block))
+                    .collect();
+                let ref_blocks: Vec<_> = picks
                     .iter()
                     .zip(&ref_seeds)
-                    .map(|(&i, seed)| {
-                        let start = jobs[i].d_new + raw[i].0.len() - seed.len() + 1;
-                        (jobs[i].slot, start, seed.as_slice())
-                    })
+                    .map(|(&i, (st, seed))| (jobs[i].slot, *st, seed.as_slice()))
                     .collect();
                 let _ = drafter.run_cached_blocks(&ref_blocks, Wants::NONE, &[])?;
             }
-            let seeds: Vec<[u32; 1]> = picks
-                .iter()
-                .map(|&i| [*raw[i].0.last().expect("non-empty")])
-                .collect();
-            let blocks: Vec<(u32, usize, &[u32])> = picks
+            let seeds: Vec<[u32; 1]> = picks.iter().map(|&i| [*raw[i].0.last().unwrap()]).collect();
+            let blocks: Vec<_> = picks
                 .iter()
                 .zip(&seeds)
-                .map(|(&i, seed)| {
-                    (
-                        jobs[i].slot,
-                        jobs[i].d_new + raw[i].0.len(),
-                        seed.as_slice(),
-                    )
-                })
+                .map(|(&i, s)| (jobs[i].slot, jobs[i].d_new + raw[i].0.len(), s.as_slice()))
                 .collect();
-            let wants = drafter.cached_wants_for(false, true);
-            let gumbels = vec![None; picks.len()];
+            let gumbels: Vec<_> = picks
+                .iter()
+                .map(|&i| jobs[i].gumbel.map(|g| g.advance(&raw[i].0)))
+                .collect();
+            let wants = drafter.draft_wants_keys_at(1, &gumbels);
             let ext = drafter.run_cached_blocks(&blocks, wants, &gumbels)?;
             for (&i, (more_toks, more_lp)) in picks.iter().zip(ext) {
                 let room = jobs[i].avail.min(max_k);
@@ -707,7 +683,7 @@ impl<'a> Round<'a, DFlash<'a>> {
                 }
             }
         }
-        Ok(())
+        Ok(chained)
     }
 
     /// Runs verify and draft for batches with guided slots.
@@ -828,7 +804,6 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
         self.end_round(RoundEnd {
             rows: batch.rows.len(),
-            started: t0,
             verify_ms,
             verify_cold,
             jobs,

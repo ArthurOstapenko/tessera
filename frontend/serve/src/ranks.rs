@@ -827,6 +827,8 @@ pub struct RankConfig {
     pub kv_dtype: Option<String>,
     #[serde(default)]
     pub clamp_kv: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steering: bool,
 }
 
 impl RankConfig {
@@ -838,6 +840,7 @@ impl RankConfig {
             kv_cache_tokens: o.kv_cache_tokens,
             kv_dtype: o.kv_dtype.clone(),
             clamp_kv: o.clamp_kv,
+            steering: o.steers(),
         }
     }
 }
@@ -852,6 +855,9 @@ struct KvSync {
 fn diff_configs(configs: &[RankConfig]) -> Result<(), String> {
     if configs.is_empty() {
         return Ok(());
+    }
+    if configs.iter().any(|c| c.steering != configs[0].steering) {
+        return Err("rank configuration mismatch: steering".into());
     }
     let rows = [
         (

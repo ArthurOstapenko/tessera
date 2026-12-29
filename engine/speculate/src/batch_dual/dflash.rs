@@ -67,6 +67,7 @@ pub struct DFlash<'a> {
     overlap: bool,
     overlapped: bool,
     chain_cfg: [usize; 3],
+    chain_max_batch: usize,
     pub(crate) wide_conf: usize,
     snaps: SlotSnaps,
     pub(crate) slot_floor: Vec<usize>,
@@ -81,6 +82,7 @@ impl DFlash<'_> {
             k("chain_conf").unwrap_or(50).min(100),
             usize::from(k("chain_refill").unwrap_or(0) != 0),
         ];
+        self.chain_max_batch = k("chain_max_batch").unwrap_or(0);
         self.wide_conf = k("wide_conf").unwrap_or(DEFAULT_WIDE_CONF).min(100);
     }
 }
@@ -378,14 +380,15 @@ impl<'a> Round<'a, DFlash<'a>> {
                 .skip
                 .finish_flush(drafter.runner_mut(), job.d_new);
         }
-        self.chain_draft_blocks(&jobs, &mut raw)?;
+        let pass1_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let dead = finished.map_or(0, |f| f.iter().filter(|&&b| b).count());
+        let live = self.active.len().saturating_sub(dead);
+        let chained = self.chain_draft_blocks(&jobs, &mut raw, live)?;
         self.assign_drafts(&jobs, raw, finished);
         let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(&*self.core.target) {
             SpecStats::record_draft_ms(draft_ms);
         }
-        let dead = finished.map_or(0, |f| f.iter().filter(|&&b| b).count());
-        let live = self.active.len().saturating_sub(dead);
         for job in &jobs {
             let slim = self
                 .core
@@ -399,7 +402,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             );
         }
         self.warm_ple(finished);
-        Ok(draft_ms)
+        Ok(if chained { pass1_ms } else { draft_ms })
     }
     fn assign_drafts(
         &mut self,
@@ -475,6 +478,9 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
     fn chain(&mut self) -> Option<&mut [usize; 3]> {
         Some(&mut self.chain_cfg)
+    }
+    fn chain_max_batch(&mut self) -> Option<&mut usize> {
+        Some(&mut self.chain_max_batch)
     }
     fn wide_conf(&mut self) -> Option<&mut usize> {
         Some(&mut self.wide_conf)
@@ -586,6 +592,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             overlap: true,
             overlapped: false,
             chain_cfg: [1, 50, 0],
+            chain_max_batch: 0,
             wide_conf: DEFAULT_WIDE_CONF,
             snaps: SlotSnaps::new(slots),
             slot_floor: vec![0; slots],
@@ -795,7 +802,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         let adopt = replay_admit_any(
             r.core.kept.as_mut(),
             &mut *r.core.target,
-            (slot, &request.tokens, limit, told),
+            (slot, &request, limit, told),
             (follower, exact),
         )?;
         let tokens = &request.tokens;
@@ -924,7 +931,6 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             taps,
             host,
             finished,
-            ..
         } = end;
         let (s_count, max_block) = (r.active.len(), r.draft.drafter.max_block());
         let (adaptive, any_fin) = (r.cfg.spec_len.is_adaptive(), finished.iter().any(|&f| f));

@@ -53,6 +53,8 @@ tessera_lower::knob_table! {
     draft_chain = 1, knob 1..=3;
     chain_conf = 50, knob 0..=100;
     chain_refill = 0, knob 0..=1;
+    // Max active slots that run draft chaining (0 = unlimited).
+    chain_max_batch = 0, knob 0..=65_536;
     wide_block = 0, knob 0..=15;
     wide_conf = DEFAULT_WIDE_CONF, knob 0..=100;
     max_k = 0, knob 0..=15;
@@ -202,6 +204,7 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
     let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
     let probe = r.draft.load().map_or(0, |l| l.probe());
     let chain_cfg = r.draft.chain().map_or([1, 50, 0], |c| *c);
+    let chain_max_batch = r.draft.chain_max_batch().map_or(0, |m| *m);
     let wide_conf = r.draft.wide_conf().map_or(DEFAULT_WIDE_CONF, |w| *w);
     let core = &r.core;
     Policy {
@@ -217,6 +220,7 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         draft_off: core.draft_off,
         headroom: core.headroom,
         chain_cfg,
+        chain_max_batch,
         wide_conf,
     }
 }
@@ -231,6 +235,9 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     }
     if let Some(chain) = r.draft.chain() {
         *chain = policy.chain_cfg;
+    }
+    if let Some(max_batch) = r.draft.chain_max_batch() {
+        *max_batch = policy.chain_max_batch;
     }
     if let Some(wide_conf) = r.draft.wide_conf() {
         *wide_conf = policy.wide_conf;

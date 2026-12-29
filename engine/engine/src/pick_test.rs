@@ -28,16 +28,25 @@ fn device_needs_argmax() {
     assert!(!Wants::top_of_logits(&g, 0));
 }
 
-#[test]
-fn tight_budget_picks() {
-    let mut c = Config::toy(2, 16);
+fn scored_toy() -> (crate::Graph, Vec<crate::Tensor>) {
+    let mut c = Config::toy(4, 16);
     c.stack.steps = Steps::Scored;
     let g = stepper::<Norm, Swiglu>(&c);
     let w = weights(&g, &mut Noise(29));
+    (g, w)
+}
+
+#[test]
+fn tight_budget_picks() {
+    let (g, w) = scored_toy();
     let mut engine = open_engine(&g, &w, 16, &Recipe::default(), &host_settings());
-    let rows = [row(0, 3, 0), row(1, 9, 0)];
-    let sets = [0, 0].map(|id| Allowed::Except(vec![id]));
+    let rows = [row(0, 3, 0), row(1, 9, 0), row(2, 5, 0), row(3, 7, 0)];
+    let sets = [0, 0, 0, 0].map(|id| Allowed::Except(vec![id]));
+    let (logits, vocab) = engine.last_logits(&rows).unwrap();
+    let am = |k, a| crate::sample::argmax(&logits[k * vocab..(k + 1) * vocab], Some(a));
+    let expected: Vec<u32> = sets.iter().enumerate().map(|(k, a)| am(k, a)).collect();
     let want = engine.last_guided(&rows, &sets).unwrap();
+    assert_eq!(want, expected);
     assert_eq!(engine.runner.base().plan.outputs.len(), 2);
     // Only the logits plan, now in place, fits the budget.
     engine.last_logits(&rows).unwrap();
@@ -273,4 +282,33 @@ fn bias_sync_guards() {
         );
     }
     Arc::make_mut(&mut eng.runner.base_mut().plan).inputs[bi] = orig;
+}
+
+#[test]
+fn steering_logits() {
+    let tmp = tessera_testkit::Scratch::new("steer-logits");
+    let path = tmp.join("demo.safetensors");
+    for mode in ["add", "project"] {
+        let (mut g, w) = scored_toy();
+        let (h, l) = crate::steer::dimensions(&g).unwrap();
+        tessera_testkit::steer_fixture(&path, "demo", "full", mode, h, l);
+        let plan = crate::SteeringPlan::load(path.to_str().unwrap(), None, h, l, None).unwrap();
+        let open = |g: &crate::Graph| open_engine(g, &w, 16, &Recipe::default(), &host_settings());
+        let rows = [row(0, 3, 0), row(1, 3, 0)];
+        let (plain, n) = open(&g).last_logits(&rows).unwrap();
+        let tables = crate::steer::rewrite(&mut g, &plan).unwrap();
+        let mut e = open(&g);
+        e.load_steering(w.len() as u32, tables).unwrap();
+        let (stock, _) = e.last_logits(&rows).unwrap();
+        assert!(tessera_testkit::max_abs_diff(&plain, &stock) < 1e-5);
+        let selected = plan.resolve(Some("demo"), None).unwrap();
+        e.steer_slot(1, selected).unwrap();
+        let (mixed, _) = e.last_logits(&rows).unwrap();
+        for (a, b) in mixed[..n].iter().zip(&stock) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_ne!(mixed[n..], stock[n..]);
+        e.steer_slot(1, Default::default()).unwrap();
+        assert_eq!(e.last_logits(&rows).unwrap().0, stock);
+    }
 }

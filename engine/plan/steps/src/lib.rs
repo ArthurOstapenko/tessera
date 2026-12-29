@@ -10,6 +10,7 @@ pub mod assign;
 mod body;
 mod extent;
 pub mod hazard;
+mod hazard_index;
 mod kernel;
 #[cfg(test)]
 mod kernel_test;

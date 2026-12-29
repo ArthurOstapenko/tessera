@@ -677,6 +677,7 @@ TESSERA_FN void qsa_dense_mx8_body(const qd_args& a) {
         const void* v_host, float scale, u32 rows, u32 queries, u32 keys, u32 heads, u32 kv_heads, \
         u32 g_pack, u32 window, u32 ragged, u32 sink_mode, u32 kept_mode, u32 kept_param,          \
         u32 page_shift) {                                                                          \
+        TESSERA_PDL();                                                                             \
         qd_args a{q, k, v, k_host, v_host, slots, positions, page_table, sinks, out, scale, rows,  \
                   queries, keys, heads, kv_heads, g_pack, window, ragged, sink_mode, kept_mode,    \
                   kept_param, page_shift};                                                         \
@@ -688,7 +689,7 @@ TESSERA_FN void qsa_dense_mx8_body(const qd_args& a) {
         QSA_DENSE_NAME(NAME)(                                                                      \
         const void*, const void*, const void*, const u32*, const u32*, const float*, void*,        \
         const u32*, const void*, const void*, float, u32, u32, u32, u32, u32, u32, u32, u32, u32,  \
-        u32, u32, u32) {}
+        u32, u32, u32) { TESSERA_PDL(); }
 #endif
 
 QSA_DENSE_ENTRY(tessera_qsa_dense_256_fp8, 0u)

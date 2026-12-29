@@ -2,7 +2,7 @@ use super::interleave::{Cooldown, Interleave};
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
 use crate::dual::DualSelector;
 use crate::spec_len::{CostModel, SpecLen};
-use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf};
+use tessera_engine_hooks::{Error, Hooks, Kept, Lanes, Row, TapsBuf};
 use tessera_lower::Writer;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
 pub(crate) use tessera_speculate_core::adaptive::{alloc_batch_drafts, init_adaptive, taps_slice};
@@ -314,13 +314,14 @@ pub(crate) fn dual_ensure_slot_pages(
     })
 }
 
-pub(crate) fn admit_dual_queue<T: Default>(
+/// Admits waiting requests with their kept adopts.
+pub(crate) fn admit_kept_queue(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     already_busy: bool,
     reuse: bool,
-    mut try_admit: impl FnMut(&mut Kept, &[u32], usize) -> Option<(u32, T)>,
-) -> Result<Vec<(Admitted, T)>, Error> {
+) -> Result<Vec<Admitted>, Error> {
+    let exact = reuse && core.target.exact_tail_reusable();
     let mut out = Vec::new();
     let c_max = core.target.bounded_c_max();
     while let Some(raw_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
@@ -337,42 +338,20 @@ pub(crate) fn admit_dual_queue<T: Default>(
             already_busy || !out.is_empty(),
             core.target.lanes().is_some() && c_max.is_none(),
         );
-        let limit_of = |r: &tessera_engine_hooks::Request| {
-            let ok = reuse && r.visual.is_none() && r.prompt_logprobs.is_none();
-            usize::from(ok) * r.tokens.len().saturating_sub(1)
-        };
-        let extra = match (&mut core.kept, core.waiting.front()) {
-            (Some(k), Some((req, _))) => {
-                let toks = &req.tokens[..front_len];
-                k.admit_need(toks, limit_of(req).min(front_len), 0)
-            }
-            _ => front_len,
-        };
-        let Some((slot, meta)) = core.admit_front((gated, busy, extra), |kept, req| {
-            try_admit(kept, &req.tokens, limit_of(req))
+        let (req, _) = core.waiting.front().expect("waiting request");
+        let ok = reuse && req.visual.is_none() && req.prompt_logprobs.is_none();
+        let limit = usize::from(ok) * raw_len.saturating_sub(1);
+        let ns = req.steering.namespace;
+        let extra = core.kept.as_mut().map_or(front_len, |k| {
+            k.admit_need(&req.tokens[..front_len], limit.min(front_len), 0, ns)
+        });
+        let Some((slot, adopt)) = core.admit_front((gated, busy, extra), |kept, req| {
+            kept.admit_scoped(&req.tokens, limit, (exact, 0), ns)
+                .map(|a| (a.slot, a))
         }) else {
             break;
         };
-        out.push((core.pop_admitted(0, slot, ExactAdopt::plain(slot, 0)), meta));
-    }
-    Ok(out)
-}
-
-/// Admits waiting requests with their kept adopts.
-pub(crate) fn admit_kept_queue(
-    core: &mut BatchCore<'_>,
-    peer: &mut impl KeptPeer,
-    busy: bool,
-    reuse: bool,
-) -> Result<Vec<Admitted>, Error> {
-    let exact = reuse && core.target.exact_tail_reusable();
-    let rows = admit_dual_queue(core, peer, busy, reuse, |kept, tokens, limit| {
-        kept.admit_any(tokens, limit, (exact, 0))
-            .map(|a| (a.slot, a))
-    })?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (item, adopt) in rows {
-        out.push(Admitted { adopt, ..item });
+        out.push(core.pop_admitted(0, slot, adopt));
     }
     Ok(out)
 }

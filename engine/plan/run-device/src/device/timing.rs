@@ -44,10 +44,7 @@ impl<D: Device> Runner<D> {
     }
 
     pub(super) fn has_override(&self, step: usize) -> bool {
-        let Some(files) = self.overrides.as_ref() else {
-            return false;
-        };
-        let Some(&idx) = self.uses.get(step) else {
+        let Some((files, &idx)) = self.overrides.as_ref().zip(self.uses.get(step)) else {
             return false;
         };
         let entry = &self.entries[idx].0;
@@ -72,29 +69,30 @@ impl<D: Device> Runner<D> {
 
     /// Retains owned handles when teardown cannot quiesce.
     pub(crate) fn retain(&mut self) {
-        std::mem::forget(std::mem::replace(&mut self.graphs, Lru::new(0)));
-        std::mem::forget(std::mem::take(&mut self.evicted));
-        std::mem::forget(std::mem::take(&mut self.retired));
-        std::mem::forget(std::mem::take(&mut self.kernels));
-        std::mem::forget(std::mem::take(&mut self.planned));
-        std::mem::forget(self.overrides.take());
-        std::mem::forget(std::mem::take(&mut self.marked));
-        std::mem::forget(std::mem::take(&mut self.compiled));
-        std::mem::forget(std::mem::replace(&mut self.plans, Lru::new(0)));
-        std::mem::forget(std::mem::take(&mut self.base.held));
-        std::mem::forget(self.ledger.take());
-        std::mem::forget(self.stamps.take());
-        std::mem::forget(self.pager.take());
-        std::mem::forget(std::mem::take(&mut self.mx4_kn));
-        std::mem::forget(std::mem::take(&mut self.kv));
-        std::mem::forget(std::mem::take(&mut self.snaps));
-        std::mem::forget(std::mem::take(&mut self.tap_stage));
-        std::mem::forget(self.grid.get_mut().take());
-        std::mem::forget(std::mem::replace(
-            self.io_stage.get_mut(),
-            super::io_stage::IoStage::new(self.ctx),
+        use std::mem::{forget, replace, take};
+        let io = super::io_stage::IoStage::new(self.ctx);
+        forget((
+            replace(&mut self.graphs, Lru::new(0)),
+            take(&mut self.evicted),
+            take(&mut self.retired),
+            take(&mut self.kernels),
+            take(&mut self.planned),
+            self.overrides.take(),
+            take(&mut self.marked),
+            take(&mut self.compiled),
+            replace(&mut self.plans, Lru::new(0)),
+            take(&mut self.base.held),
+            self.ledger.take(),
+            self.stamps.take(),
+            self.pager.take(),
+            take(&mut self.mx4_kn),
+            take(&mut self.kv),
+            take(&mut self.snaps),
+            take(&mut self.tap_stage),
+            self.grid.get_mut().take(),
+            replace(self.io_stage.get_mut(), io),
+            self.kv_shift.take(),
         ));
-        std::mem::forget(self.kv_shift.take());
     }
 }
 
@@ -152,26 +150,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.has_marked_step(steps) {
             return Ok(out);
         }
-        if let Some(grid) = sums.as_deref_mut() {
-            grid.pause()?;
-        }
-        for i in steps.clone() {
-            if !self.step_marked[i] {
-                continue;
-            }
+        crate::pause_grid(sums)?;
+        for i in steps.clone().filter(|&i| self.step_marked[i]) {
             let (entry, text, over) = self.step_source(i);
             let flags = launch_flags(over.as_ref());
-            let prepared = marks::prepare_marked(
-                self.ctx,
-                &mut self.marked,
-                &mut self.ledger,
-                &entry,
-                &text,
-                &flags,
-            )?;
-            if let Some((kernel, ptr)) = prepared {
+            let (ctx, mk, lg) = (self.ctx, &mut self.marked, &mut self.ledger);
+            if let Some((k, ptr)) = marks::prepare_marked(ctx, mk, lg, &entry, &text, &flags)? {
                 out.ledger = Some(ptr);
-                out.steps.insert(i, (entry, kernel));
+                out.steps.insert(i, (entry, k));
             }
         }
         Ok(out)
@@ -405,14 +391,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         sums: &mut Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error> {
         let len = marks::slots(&self.base.plan, steps.clone()).len();
-        let need = self.stamps.as_ref().is_none_or(|s| s.needs_grow(len));
-        if !need {
+        if !self.stamps.as_ref().is_none_or(|s| s.needs_grow(len)) {
             return Ok(());
         }
         self.flush_stamps()?;
-        if let Some(grid) = sums.as_deref_mut() {
-            grid.pause()?;
-        }
+        crate::pause_grid(sums)?;
         match &mut self.stamps {
             Some(stamps) => {
                 stamps.grow(self.ctx, len)?;
@@ -544,25 +527,34 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         match level {
             CacheTrim::None => CacheTrim::None,
             CacheTrim::Full => {
-                if self.graphs.len() > 1
+                let any = self.graphs.len() > 1
                     || !self.plans.is_empty()
                     || plans_len > 1
-                    || self.has_idle_kn()
-                {
+                    || self.has_idle_kn();
+                if any {
                     CacheTrim::Full
                 } else {
                     CacheTrim::None
                 }
             }
             CacheTrim::Partial => {
-                let over_hot = (self.graphs.len() > 1
-                    && (self.graphs.len() > PRESSURE_KEEP_GRAPHS
-                        || self.graphs.total_weight() > PRESSURE_KEEP_STEPS))
-                    || (self.plans.len() > 1
-                        && (self.plans.len() > PRESSURE_KEEP_PLANS
-                            || self.plans.total_weight() > PRESSURE_KEEP_STEPS))
-                    || (plans_len > 1
-                        && (plans_len > PRESSURE_KEEP_PLANS || plans_steps > PRESSURE_KEEP_STEPS));
+                let over = |n: usize, w: usize, mn, mw| n > 1 && (n > mn || w > mw);
+                let over_hot = over(
+                    self.graphs.len(),
+                    self.graphs.total_weight(),
+                    PRESSURE_KEEP_GRAPHS,
+                    PRESSURE_KEEP_STEPS,
+                ) || over(
+                    self.plans.len(),
+                    self.plans.total_weight(),
+                    PRESSURE_KEEP_PLANS,
+                    PRESSURE_KEEP_STEPS,
+                ) || over(
+                    plans_len,
+                    plans_steps,
+                    PRESSURE_KEEP_PLANS,
+                    PRESSURE_KEEP_STEPS,
+                );
                 if over_hot {
                     CacheTrim::Partial
                 } else {
@@ -575,8 +567,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Drops inactive cached plans and forgets their pager metadata.
     pub(super) fn clear_plans(&mut self) {
         for old in self.plans.drain_if(|_| true) {
-            if let Some(pager) = &mut self.pager {
-                pager.forget(old.plan.id);
+            if let Some(p) = &mut self.pager {
+                p.forget(old.plan.id);
             }
         }
         self.range_dims.clear();
@@ -585,33 +577,28 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// LRU-trims cached graphs and plans to the hot working set.
     fn trim_caches_partial(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
         use tessera_run::{PRESSURE_KEEP_GRAPHS, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS};
-        let mut evicted_plans = HashSet::new();
+        let mut gone = HashSet::new();
         for old in self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) {
-            evicted_plans.insert(old.plan.id);
-            if let Some(pager) = &mut self.pager {
-                pager.forget(old.plan.id);
+            gone.insert(old.plan.id);
+            if let Some(p) = &mut self.pager {
+                p.forget(old.plan.id);
             }
         }
-        if !evicted_plans.is_empty() {
-            for set in self
-                .graphs
-                .drain_if_key(|(plan_id, _)| evicted_plans.contains(plan_id))
-            {
-                self.evicted.extend(set.ranges.into_values());
+        if !gone.is_empty() {
+            for s in self.graphs.drain_if_key(|(id, _)| gone.contains(id)) {
+                self.evicted.extend(s.ranges.into_values());
             }
         }
-        for set in self
+        for s in self
             .graphs
             .trim_to(PRESSURE_KEEP_GRAPHS, PRESSURE_KEEP_STEPS)
         {
-            self.evicted.extend(set.ranges.into_values());
+            self.evicted.extend(s.ranges.into_values());
         }
         if !self.evicted.is_empty() || !self.retired.is_empty() {
-            if let Err(e) = self.retire(sum, false) {
-                self.dirty = true;
-                return Err(e);
-            }
-        } else if !evicted_plans.is_empty() {
+            return self.retire(sum, false).inspect_err(|_| self.dirty = true);
+        }
+        if !gone.is_empty() {
             tessera_gpukit::heap::trim_heap();
         }
         Ok(())
@@ -644,34 +631,76 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         }
     }
-
-    /// Moves graphs referencing any address in `dead` into `evicted`.
+    /// Moves graph ranges referencing `dead` into `evicted`.
     fn evict_dead(&mut self, dead: &HashSet<u64>) {
-        for set in self
-            .graphs
-            .drain_if(|set| set.ptrs.iter().any(|p| dead.contains(p)))
-        {
-            self.evicted.extend(set.ranges.into_values());
-        }
+        self.evicted
+            .extend(cache::drain_dead_ranges(&mut self.graphs, dead, |_| false));
     }
 
-    /// Evicts graphs referencing `dead` and syncs before in-place replacement.
-    pub(super) fn retire_ptrs(
+    /// Syncs and evicts non-rebindable graphs before kept buffer replacement.
+    pub(super) fn retire_kept(
         &mut self,
         sum: Option<&mut (dyn Sum + 'static)>,
-        dead: &HashSet<u64>,
+        evict: &HashSet<u64>,
+        movable: &[(u64, u64)],
     ) -> Result<(), Error> {
-        if dead.is_empty() {
+        if evict.is_empty() && movable.is_empty() {
             return Ok(());
         }
         if let Some(g) = sum {
             g.pause()?;
         }
-        self.evict_dead(dead);
+        if !evict.is_empty() {
+            self.evict_dead(evict);
+        }
+        if !movable.is_empty() {
+            let dead: HashSet<u64> = movable.iter().map(|&(p, _)| p).collect();
+            let ctx = self.ctx;
+            self.evicted
+                .extend(cache::drain_dead_ranges(&mut self.graphs, &dead, |g| {
+                    ctx.can_rebind_graph(g, movable)
+                }));
+        }
         if !self.evicted.is_empty() || !self.retired.is_empty() {
             return self.finish_evicted();
         }
         self.drain_ctx()
+    }
+
+    fn retire_gone(
+        &mut self,
+        gone: Vec<D::Graph>,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.evicted.extend(gone);
+        self.retire(sum, false)
+    }
+
+    /// Rebinds surviving graphs to relocated KV buffers, evicting failures.
+    pub(super) fn rebind_kept(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+        remaps: &[(u64, u64, u64, usize)],
+    ) -> Result<(), Error> {
+        let ctx = self.ctx;
+        let gone = cache::rebind_ranges(&mut self.graphs, remaps, |g| {
+            ctx.rebind_graph(g, remaps).unwrap_or(false)
+        });
+        self.retire_gone(gone, sum)
+    }
+
+    /// Re-keys surviving graphs for a resized plan id.
+    pub(super) fn rekey_graphs(
+        &mut self,
+        old_id: u64,
+        new_id: u64,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        let gone = cache::rekey_graphs(&mut self.graphs, old_id, new_id);
+        self.retire_gone(gone, sum)
     }
 
     /// Pauses `sum`, evicts stale graphs, syncs, then drops retired state.
@@ -686,22 +715,20 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         {
             return Ok(());
         }
-        if let Some(g) = sum.as_deref_mut() {
-            g.pause()?;
-        }
-        let mut dead_kn = Vec::new();
+        crate::pause_grid(&mut sum)?;
         if !self.retired.is_empty() && !self.mx4_kn.entries.is_empty() {
+            let mut kn = Vec::new();
             for b in &self.retired {
                 let db = device_buf::<D>(b);
-                dead_kn.extend(
-                    self.mx4_kn
-                        .take_overlapping(db.device_ptr(), db.size())
+                let taken = self.mx4_kn.take_overlapping(db.device_ptr(), db.size());
+                kn.extend(
+                    taken
                         .into_iter()
                         .map(|buf| tessera_mem::Buffer::new(b.zone, buf)),
                 );
             }
+            self.retired.extend(kn);
         }
-        self.retired.extend(dead_kn);
         if clear_all {
             self.evict_all();
         } else if !self.retired.is_empty() {
@@ -760,6 +787,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub(super) fn capture_steps(
         &mut self,
         l2: (u64, usize, usize),
+        track: &[(u64, u64)],
         steps: &Range<usize>,
         cross: bool,
         mut sums: Option<&mut (dyn Sum + 'static)>,
@@ -774,7 +802,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let mut freed = false;
         loop {
-            let captured = self.ctx.capture_l2(l2, || {
+            let captured = self.ctx.capture_l2_tracked(l2, track, || {
                 let cap = if cross { sums.as_deref_mut() } else { None };
                 self.launch_all(steps.clone(), cap, profiled)
             });
@@ -823,35 +851,36 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let files = self.overrides.as_ref().expect("checked above");
         let plan = &self.base.plan;
-        let mut pending = Vec::new();
-        for (entry, step) in &self.entries {
-            let planned = || overrides::text(&plan.steps[*step], D::BACKEND);
-            if let Some(change) = files.scan(entry, self.resident[*step], planned) {
-                pending.push(change);
-            }
-        }
-        let needs_pause = pending
+        let pending: Vec<_> = self
+            .entries
             .iter()
-            .any(|p| matches!(p, Pending::Revert { .. } | Pending::Compile { .. }));
-        if needs_pause && let Some(grid) = sum {
+            .filter_map(|(entry, step)| {
+                let planned = || overrides::text(&plan.steps[*step], D::BACKEND);
+                files.scan(entry, self.resident[*step], planned)
+            })
+            .collect();
+        if pending
+            .iter()
+            .any(|p| matches!(p, Pending::Revert { .. } | Pending::Compile { .. }))
+            && let Some(grid) = sum
+        {
             grid.pause()?;
         }
         let ctx = self.ctx;
-        let mut ready = Vec::with_capacity(pending.len());
-        let mut changed = false;
+        let (mut ready, mut changed) = (Vec::with_capacity(pending.len()), false);
         for item in pending {
-            match item {
-                Pending::Unchanged { entry, seen } => ready.push(Ready::unchanged(entry, seen)),
+            let r = match item {
+                Pending::Unchanged { entry, seen } => Ready::unchanged(entry, seen),
                 Pending::Revert { entry, path, seen } => {
                     changed = true;
-                    ready.push(Ready::reverted(entry, path, seen));
+                    Ready::reverted(entry, path, seen)
                 }
                 Pending::Failed {
                     entry,
                     path,
                     seen,
                     why,
-                } => ready.push(Ready::failed(entry, path, seen, why)),
+                } => Ready::failed(entry, path, seen, why),
                 Pending::Compile {
                     entry,
                     path,
@@ -861,47 +890,39 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 } => {
                     let flags = launch_flags(launch.as_ref());
                     match ctx.compile_with(&format!("{}{text}", marks::OFF), &entry, &flags) {
-                        Ok(kernel) => {
+                        Ok(k) => {
                             changed = true;
-                            ready.push(Ready::loaded(entry, path, seen, kernel, text, launch));
+                            Ready::loaded(entry, path, seen, k, text, launch)
                         }
-                        Err(e) => ready.push(Ready::failed(entry, path, seen, e.to_string())),
+                        Err(e) => Ready::failed(entry, path, seen, e.to_string()),
                     }
                 }
-            }
+            };
+            ready.push(r);
         }
         if changed {
             self.swaps += 1;
             self.flush_stamps()?;
             // Recorded launches and eager kernels must finish before unload.
             if self.graphs.is_empty() && self.evicted.is_empty() {
-                if let Err(e) = self.drain_ctx() {
-                    self.dirty = true;
-                    return Err(e);
-                }
+                self.drain_ctx().inspect_err(|_| self.dirty = true)?;
             } else {
                 self.clear_graphs()?;
             }
             self.marked.clear();
         }
         let files = self.overrides.as_mut().expect("checked above");
-        let mut reloads = Vec::new();
-        for item in ready {
-            if let Some(reload) = files.commit(item) {
-                reloads.push(reload);
-            }
-        }
+        let reloads: Vec<_> = ready.into_iter().filter_map(|i| files.commit(i)).collect();
         files.settle(self.entries.iter().map(|(e, _)| e.as_str()));
         if changed {
             self.apply();
-            self.attrs = kernels::step_attrs(
-                ctx,
+            let (p, k, res, ov) = (
                 &self.base.plan,
                 &self.kernels,
                 &self.resident,
                 self.overrides.as_ref(),
-                None,
             );
+            self.attrs = kernels::step_attrs(ctx, p, k, res, ov, None);
             self.sync_grid();
         }
         Ok(reloads)
@@ -912,26 +933,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.grid.get_mut().is_none() {
             return Ok(None);
         }
-        let was_profiling = self.base.profile.is_some();
-        if !was_profiling && let Some(grid) = self.grid.get_mut().as_mut() {
-            grid.profiling(true);
+        let was = self.base.profile.is_some();
+        if !was && let Some(g) = self.grid.get_mut().as_mut() {
+            g.profiling(true);
         }
         let launches = self.base.launches(step)?;
-        let mut ran = Ok(());
-        for launch in &launches {
-            if let Err(e) = self.persistent(step, launch) {
-                ran = Err(e);
-                break;
-            }
-        }
+        let ran = launches.iter().try_for_each(|l| self.persistent(step, l));
         let taken = self.grid_marks();
-        if !was_profiling && let Some(grid) = self.grid.get_mut().as_mut() {
-            grid.profiling(false);
+        if !was && let Some(g) = self.grid.get_mut().as_mut() {
+            g.profiling(false);
         }
-        if ran.is_err() {
-            self.invalidate_pager();
-        }
-        ran?;
+        ran.inspect_err(|_| self.invalidate_pager())?;
         Ok(Some(marks::merge(taken.into_iter().map(|(_, m)| m))))
     }
 
@@ -959,37 +971,30 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let (entry, text, over) = self.step_source(step);
         let flags = launch_flags(over.as_ref());
         let launches = self.base.launches(step)?;
-        let args: Result<Vec<_>, _> = launches.iter().map(|l| self.bound(&l.args, None)).collect();
-        let mut args = args?;
-        let ctx = self.ctx;
-        let mut found = Marks::default();
+        let mut args: Vec<_> = launches
+            .iter()
+            .map(|l| self.bound(&l.args, None))
+            .collect::<Result<_, _>>()?;
+        let (ctx, mut found) = (self.ctx, Marks::default());
         let shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
-        let mut ran = false;
         for (launch, a) in launches.iter().zip(&mut args) {
             let (shape, sh) = overrides::apply_launch(launch.shape, shared, over.as_ref());
-            let one = match marks::step_marks(
-                ctx,
+            let (mk, lg, src) = (
                 &mut self.marked,
                 &mut self.ledger,
-                (&entry, &text, &flags),
-                |k| {
-                    ctx.programmatic(false);
-                    fire_shape(ctx, k, shape, sh, a)
-                },
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.invalidate_pager();
-                    return Err(e);
-                }
-            };
+                (entry.as_str(), text.as_str(), flags.as_slice()),
+            );
+            let one = marks::step_marks(ctx, mk, lg, src, |k| {
+                ctx.programmatic(false);
+                fire_shape(ctx, k, shape, sh, a)
+            })
+            .inspect_err(|_| self.invalidate_pager())?;
             let Some(one) = one else {
                 return Ok(None);
             };
-            ran = true;
             found.lost += one.lost;
             found.regions.extend(one.regions);
         }
-        Ok(ran.then_some(found).or_else(|| Some(Marks::default())))
+        Ok(Some(found))
     }
 }

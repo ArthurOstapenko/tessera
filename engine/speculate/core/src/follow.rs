@@ -17,18 +17,23 @@ fn drop_follower_row(kept: &mut Kept, target: &mut dyn Hooks, slot: u32) -> Erro
     Error::RowPlace
 }
 
-/// Replays rank-0 MTP admission on followers and syncs ranks.
-pub fn replay_mtp_admit(
+/// Replays rank-0 admission on followers and optionally syncs.
+fn replay_admit(
     mut kept: Option<&mut Kept>,
     target: &mut dyn Hooks,
-    (slot, tokens, skip): (u32, &[u32], usize),
-    (follower, reuse, exact): (bool, bool, bool),
+    (slot, request, skip, limit, drop): (u32, &Request, usize, usize, usize),
+    (follower, exact, sync): (bool, bool, bool),
 ) -> Result<Option<ExactAdopt>, Error> {
     let (mut ok, mut out) = (true, None);
     if follower {
         if let Some(k) = kept.as_deref_mut() {
-            match k.admit_mtp(tokens, reuse, exact) {
-                Some(r) if r.slot == slot && r.skip == skip => out = Some(r),
+            match k.admit_scoped(
+                &request.tokens,
+                limit,
+                (exact, drop),
+                request.steering.namespace,
+            ) {
+                Some(r) if (r.slot, r.skip) == (slot, skip) => out = Some(r),
                 Some(r) => {
                     drop_follower_row(k, target, r.slot);
                     ok = false;
@@ -39,8 +44,12 @@ pub fn replay_mtp_admit(
             ok = false;
         }
     }
-    match target.sync_min(usize::from(ok)) {
-        Ok(v) if v > 0 => Ok(out),
+    let agreed = match sync {
+        true => target.sync_min(usize::from(ok)).map(|v| v > 0),
+        false => Ok(ok),
+    };
+    match agreed {
+        Ok(true) => Ok(out),
         res => {
             if let (Some(r), Some(k)) = (out, kept) {
                 drop_follower_row(k, target, r.slot);
@@ -50,43 +59,38 @@ pub fn replay_mtp_admit(
     }
 }
 
+/// Replays rank-0 MTP admission on followers and syncs ranks.
+pub fn replay_mtp_admit(
+    kept: Option<&mut Kept>,
+    target: &mut dyn Hooks,
+    (slot, request, skip): (u32, &Request, usize),
+    (follower, reuse, exact): (bool, bool, bool),
+) -> Result<Option<ExactAdopt>, Error> {
+    let drop = usize::from(reuse);
+    let limit = drop * request.tokens.len().saturating_sub(1);
+    replay_admit(
+        kept,
+        target,
+        (slot, request, skip, limit, drop),
+        (follower, exact, true),
+    )
+}
+
 /// Replays rank-0 `admit_any` admission on followers and syncs ranks.
 pub fn replay_admit_any(
-    mut kept: Option<&mut Kept>,
+    kept: Option<&mut Kept>,
     target: &mut dyn Hooks,
-    (slot, tokens, limit, told): (u32, &[u32], usize, ExactAdopt),
+    (slot, request, limit, told): (u32, &Request, usize, ExactAdopt),
     (follower, exact): (bool, bool),
 ) -> Result<ExactAdopt, Error> {
-    let told_skip = told.skip;
-    let (mut ok, mut out, mut owned) = (true, told, false);
-    if follower {
-        if let Some(k) = kept.as_deref_mut() {
-            match k.admit_any(tokens, limit, (exact, 0)) {
-                Some(r) if (r.slot, r.skip) == (slot, told_skip) => (out, owned) = (r, true),
-                Some(r) => {
-                    drop_follower_row(k, target, r.slot);
-                    ok = false;
-                }
-                None => ok = false,
-            }
-        } else if told_skip != 0 {
-            ok = false;
-        }
-    }
-    if target.rank().is_some() {
-        match target.sync_min(usize::from(ok)) {
-            Ok(v) if v > 0 => {}
-            res => {
-                if owned && let Some(k) = kept {
-                    drop_follower_row(k, target, out.slot);
-                }
-                return Err(res.err().unwrap_or(Error::RowPlace));
-            }
-        }
-    } else if !ok {
-        return Err(Error::RowPlace);
-    }
-    Ok(out)
+    let sync = target.rank().is_some();
+    let got = replay_admit(
+        kept,
+        target,
+        (slot, request, told.skip, limit, 0),
+        (follower, exact, sync),
+    )?;
+    Ok(got.unwrap_or(told))
 }
 
 /// Agrees on a rank-local restore or adopt result across ranks.
@@ -397,7 +401,9 @@ impl SoloKept {
         let tokens = &request.tokens;
         let limit = usize::from(request.visual.is_none() && request.prompt_logprobs.is_none())
             * tokens.len().saturating_sub(1);
-        let adopt = self.kept.admit_any(tokens, limit, (self.exact, 0));
+        let adopt =
+            self.kept
+                .admit_scoped(tokens, limit, (self.exact, 0), request.steering.namespace);
         let adopt = adopt.ok_or(Error::RowPlace)?;
         (self.skip, self.peak, self.floor) = (adopt.skip, 0, 0);
         self.fed.clear();

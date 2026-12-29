@@ -500,6 +500,29 @@
     },
     {
       "kind": "parse",
+      "name": "gemma4_stream_closer_in_quoted_string",
+      "parser": {
+        "format": "gemma4"
+      },
+      "chunks": [
+        "<|tool_call>call:edit{code:\"a",
+        "<tool_call|>",
+        "b\"}<tool_call|>"
+      ],
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "edit",
+            "arguments": {
+              "code": "a<tool_call|>b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "gemma4_stream_closer_in_string",
       "parser": {
         "format": "gemma4"
@@ -516,6 +539,28 @@
             "name": "edit",
             "arguments": {
               "code": "a<tool_call|>b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "gemma4_unclosed_string_keeps_next_call",
+      "parser": {
+        "format": "gemma4"
+      },
+      "raw": "<|tool_call>call:f{a:<|\"|>x}<tool_call|><|tool_call>call:g{b:1}<tool_call|>",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "f",
+            "arguments": "{\"a\":\"x}\""
+          },
+          {
+            "name": "g",
+            "arguments": {
+              "b": 1
             }
           }
         ]

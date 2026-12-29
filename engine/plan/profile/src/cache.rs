@@ -1,7 +1,8 @@
 //! Cached plans and bounded least-recently-used map for recorded graphs.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
+use std::ops::Range;
 use std::sync::Arc;
 use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName;
@@ -32,10 +33,19 @@ pub(crate) const PRESSURE_FLOOR_MAX: u64 = 2 << 30;
 /// Critical host headroom floor for full cache wipe (1 GiB).
 pub(crate) const CRITICAL_FLOOR_MAX: u64 = 1 << 30;
 
+/// Scales unified graph `(cap, max_steps)` proportionally from a byte budget.
+fn unified_graph_budget(bytes: u64) -> (usize, usize) {
+    let graph_steps =
+        (bytes / 2048).clamp(UNIFIED_GRAPH_STEPS as u64, LARGE_GRAPH_STEPS as u64) as usize;
+    let per_graph = UNIFIED_GRAPH_STEPS / UNIFIED_MAX_GRAPHS;
+    let graphs = (graph_steps / per_graph).clamp(UNIFIED_MAX_GRAPHS, LARGE_MAX_GRAPHS);
+    (graphs, graph_steps)
+}
+
 /// Graph cache `(cap, max_steps)` scaled for device memory.
 pub fn graph_budget(memory: u64, unified: bool) -> (usize, usize) {
     if unified {
-        (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
+        unified_graph_budget(memory / 128)
     } else if memory >= LARGE_MEM_BYTES {
         (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
     } else {
@@ -86,10 +96,7 @@ pub fn unified_budget(excess: u64) -> (usize, usize, usize) {
     let plan_steps = ((excess / 4).saturating_mul(3) / 2048)
         .clamp(UNIFIED_PREPARED_STEPS as u64, MAX_UNIFIED_PLAN_STEPS as u64)
         as usize;
-    let graph_steps =
-        ((excess / 8) / 2048).clamp(UNIFIED_GRAPH_STEPS as u64, MAX_GRAPH_STEPS as u64) as usize;
-    let per_graph = UNIFIED_GRAPH_STEPS / UNIFIED_MAX_GRAPHS;
-    let graphs = (graph_steps / per_graph).clamp(UNIFIED_MAX_GRAPHS, MAX_GRAPHS);
+    let (graphs, graph_steps) = unified_graph_budget(excess / 8);
     (graphs, graph_steps, plan_steps)
 }
 
@@ -137,56 +144,91 @@ pub type GraphKey = (u64, Vec<(DimName, u32)>);
 /// Recorded step range plus L2 window policy.
 pub type GraphRange = (usize, usize, bool, usize, usize);
 
+/// Per-range `(buffer_indices, bound_ptrs, l2_ptr)` snapshot.
+type RangeMeta = (Vec<u32>, Vec<u64>, u64);
+
 /// Recorded step ranges for one binding and its addresses.
 pub struct GraphSet<G> {
     pub ptrs: Vec<u64>,
     pub ranges: HashMap<GraphRange, G>,
-    order: VecDeque<GraphRange>,
+    pub(crate) meta: HashMap<GraphRange, RangeMeta>,
+    pub(crate) order: VecDeque<GraphRange>,
     pub steps: usize,
 }
 
-/// Inserts `graph` into `graphs`, returning every evicted graph handle.
-pub fn store_graph<G>(
-    graphs: &mut Lru<GraphKey, GraphSet<G>>,
-    key: GraphKey,
-    range: GraphRange,
-    ptrs: &[u64],
-    graph: G,
-) -> Vec<G> {
-    let range_steps = range.1.saturating_sub(range.0);
-    let mut evicted = Vec::new();
-    let max_weight = graphs.max_weight();
-    if let Some(set) = graphs.get_mut(&key) {
-        if set.ptrs != ptrs {
-            set.ptrs = ptrs.to_vec();
-            evicted.extend(std::mem::take(&mut set.ranges).into_values());
-            set.order.clear();
-            set.steps = 0;
+impl<G> GraphSet<G> {
+    /// True when `range` matches current `ptrs` and `l2_ptr`.
+    pub fn range_hits(&self, range: &GraphRange, ptrs: &[u64], l2_ptr: u64) -> bool {
+        if !self.ranges.contains_key(range) {
+            return false;
         }
-        if let Some(old) = set.ranges.insert(range, graph) {
+        match self.meta.get(range) {
+            Some((bufs, saved, l2)) => {
+                *l2 == l2_ptr
+                    && bufs.len() == saved.len()
+                    && bufs
+                        .iter()
+                        .zip(saved)
+                        .all(|(&b, &p)| ptrs.get(b as usize) == Some(&p))
+            }
+            None => self.ptrs == ptrs,
+        }
+    }
+
+    pub(crate) fn insert_entry(
+        &mut self,
+        range: GraphRange,
+        graph: G,
+        max_weight: usize,
+    ) -> Vec<G> {
+        let range_steps = range.1.saturating_sub(range.0);
+        let mut evicted = Vec::new();
+        if let Some(old) = self.ranges.insert(range, graph) {
             evicted.push(old);
-            if let Some(pos) = set.order.iter().position(|r| *r == range) {
-                set.order.remove(pos);
+            if let Some(pos) = self.order.iter().position(|r| *r == range) {
+                self.order.remove(pos);
             }
         } else {
-            set.steps = set.steps.saturating_add(range_steps);
+            self.steps = self.steps.saturating_add(range_steps);
         }
-        set.order.push_back(range);
-        while set.ranges.len() > 1 && set.steps > max_weight {
-            let Some(old_range) = set.order.pop_front() else {
+        self.order.push_back(range);
+        while self.ranges.len() > 1 && self.steps > max_weight {
+            let Some(old_range) = self.order.pop_front() else {
                 break;
             };
             if old_range == range {
-                set.order.push_back(old_range);
+                self.order.push_back(old_range);
                 break;
             }
-            if let Some(old) = set.ranges.remove(&old_range) {
-                set.steps = set
+            if let Some(old) = self.ranges.remove(&old_range) {
+                self.meta.remove(&old_range);
+                self.steps = self
                     .steps
                     .saturating_sub(old_range.1.saturating_sub(old_range.0));
                 evicted.push(old);
             }
         }
+        evicted
+    }
+}
+
+/// Inserts one range-scoped `graph` without evicting unaffected sibling ranges.
+pub fn store_range<G>(
+    graphs: &mut Lru<GraphKey, GraphSet<G>>,
+    key: GraphKey,
+    range: GraphRange,
+    bufs: Vec<u32>,
+    ptrs: &[u64],
+    l2_ptr: u64,
+    graph: G,
+) -> Vec<G> {
+    let saved: Vec<u64> = bufs.iter().map(|&b| ptrs[b as usize]).collect();
+    let range_steps = range.1.saturating_sub(range.0);
+    let max_weight = graphs.max_weight();
+    if let Some(set) = graphs.get_mut(&key) {
+        set.ptrs = ptrs.to_vec();
+        set.meta.insert(range, (bufs, saved, l2_ptr));
+        let mut evicted = set.insert_entry(range, graph, max_weight);
         let new_steps = set.steps;
         for old_set in graphs.set_weight(&key, new_steps) {
             evicted.extend(old_set.ranges.into_values());
@@ -196,13 +238,240 @@ pub fn store_graph<G>(
     let set = GraphSet {
         ptrs: ptrs.to_vec(),
         ranges: HashMap::from([(range, graph)]),
+        meta: HashMap::from([(range, (bufs, saved, l2_ptr))]),
         order: VecDeque::from([range]),
         steps: range_steps,
     };
+    let mut evicted = Vec::new();
     for old_set in graphs.insert_weighted(key, set, range_steps) {
         evicted.extend(old_set.ranges.into_values());
     }
     evicted
+}
+
+fn remap_hit(ptr: u64, remaps: &[(u64, u64, u64, usize)]) -> Option<(u64, u64)> {
+    remaps
+        .iter()
+        .find(|&&(lo, hi, _, _)| ptr >= lo && ptr < hi)
+        .map(|&(lo, _, dst, _)| (lo, dst))
+}
+
+/// Evicts only ranges touching `dead` for which `keep` returns false.
+pub fn drain_dead_ranges<G>(
+    graphs: &mut Lru<GraphKey, GraphSet<G>>,
+    dead: &HashSet<u64>,
+    mut keep: impl FnMut(&G) -> bool,
+) -> Vec<G> {
+    let mut dropped = Vec::new();
+    let mut kept_keys = VecDeque::with_capacity(graphs.order.len());
+    for key in std::mem::take(&mut graphs.order) {
+        let Some((mut set, old_w)) = graphs.entries.remove(&key) else {
+            continue;
+        };
+        graphs.total_weight = graphs.total_weight.saturating_sub(old_w);
+        let mut kept_order = VecDeque::with_capacity(set.order.len());
+        for r in std::mem::take(&mut set.order) {
+            let touches = match set.meta.get(&r) {
+                Some((_, saved, l2)) => {
+                    saved.iter().any(|p| dead.contains(p)) || (*l2 != 0 && dead.contains(l2))
+                }
+                None => set.ptrs.iter().any(|p| dead.contains(p)),
+            };
+            if touches && set.ranges.get(&r).is_some_and(|g| !keep(g)) {
+                if let Some(g) = set.ranges.remove(&r) {
+                    set.meta.remove(&r);
+                    set.steps = set.steps.saturating_sub(r.1.saturating_sub(r.0));
+                    dropped.push(g);
+                }
+            } else {
+                kept_order.push_back(r);
+            }
+        }
+        set.order = kept_order;
+        if !set.ranges.is_empty() {
+            let w = set.steps;
+            graphs.total_weight = graphs.total_weight.saturating_add(w);
+            graphs.entries.insert(key.clone(), (set, w));
+            kept_keys.push_back(key);
+        }
+    }
+    graphs.order = kept_keys;
+    dropped
+}
+
+/// Rebinds cached ranges touching `remaps`, evicting any range that fails.
+pub fn rebind_ranges<G>(
+    graphs: &mut Lru<GraphKey, GraphSet<G>>,
+    remaps: &[(u64, u64, u64, usize)],
+    mut rebind: impl FnMut(&mut G) -> bool,
+) -> Vec<G> {
+    let mut dropped = Vec::new();
+    let mut kept_keys = VecDeque::with_capacity(graphs.order.len());
+    for key in std::mem::take(&mut graphs.order) {
+        let Some((mut set, old_w)) = graphs.entries.remove(&key) else {
+            continue;
+        };
+        graphs.total_weight = graphs.total_weight.saturating_sub(old_w);
+        let mut kept_order = VecDeque::with_capacity(set.order.len());
+        for r in std::mem::take(&mut set.order) {
+            let (touches, bad_l2) = match set.meta.get(&r) {
+                Some((_, saved, l2)) => (
+                    saved.iter().any(|&p| remap_hit(p, remaps).is_some()),
+                    *l2 != 0 && remap_hit(*l2, remaps).is_some(),
+                ),
+                None => (
+                    set.ptrs.iter().any(|&p| remap_hit(p, remaps).is_some()),
+                    false,
+                ),
+            };
+            if !touches && !bad_l2 {
+                kept_order.push_back(r);
+                continue;
+            }
+            let ok = !bad_l2 && set.ranges.get_mut(&r).is_some_and(&mut rebind);
+            if ok {
+                if let Some((_, saved, _)) = set.meta.get_mut(&r) {
+                    for p in saved {
+                        if let Some((lo, dst)) = remap_hit(*p, remaps) {
+                            *p = dst + (*p - lo);
+                        }
+                    }
+                }
+                kept_order.push_back(r);
+            } else if let Some(g) = set.ranges.remove(&r) {
+                set.meta.remove(&r);
+                set.steps = set.steps.saturating_sub(r.1.saturating_sub(r.0));
+                dropped.push(g);
+            }
+        }
+        for p in &mut set.ptrs {
+            if let Some((lo, dst)) = remap_hit(*p, remaps) {
+                *p = dst + (*p - lo);
+            }
+        }
+        set.order = kept_order;
+        if !set.ranges.is_empty() {
+            let w = set.steps;
+            graphs.total_weight = graphs.total_weight.saturating_add(w);
+            graphs.entries.insert(key.clone(), (set, w));
+            kept_keys.push_back(key);
+        }
+    }
+    graphs.order = kept_keys;
+    dropped
+}
+
+/// Moves cached graph sets from `old_id` to `new_id`.
+pub fn rekey_graphs<G>(
+    graphs: &mut Lru<GraphKey, GraphSet<G>>,
+    old_id: u64,
+    new_id: u64,
+) -> Vec<G> {
+    if old_id == new_id {
+        return Vec::new();
+    }
+    let mut evicted = Vec::new();
+    let mut moved = Vec::new();
+    let mut kept = VecDeque::with_capacity(graphs.order.len());
+    for key in std::mem::take(&mut graphs.order) {
+        if key.0 == old_id {
+            if let Some((set, w)) = graphs.entries.remove(&key) {
+                graphs.total_weight = graphs.total_weight.saturating_sub(w);
+                moved.push(((new_id, key.1), set, w));
+            }
+        } else {
+            kept.push_back(key);
+        }
+    }
+    graphs.order = kept;
+    for (new_key, set, w) in moved {
+        if let Some(prev) = graphs.remove(&new_key) {
+            evicted.extend(prev.ranges.into_values());
+        }
+        for old_set in graphs.insert_weighted(new_key, set, w) {
+            evicted.extend(old_set.ranges.into_values());
+        }
+    }
+    evicted
+}
+
+/// Sorted unique buffer indices touched by `steps` in `plan`.
+pub fn range_bufs(plan: &Plan, steps: Range<usize>) -> Vec<u32> {
+    let mut bufs = Vec::new();
+    for (_, step) in plan.sequence(steps) {
+        bufs.extend(step.reads.iter().map(|s| s.buffer));
+        bufs.push(step.write.buffer);
+        bufs.extend(step.also.iter().map(|s| s.buffer));
+        if let Some(s) = step.table {
+            bufs.push(s.buffer);
+        }
+        if let Some(s) = step.index_table {
+            bufs.push(s.buffer);
+        }
+    }
+    bufs.sort_unstable();
+    bufs.dedup();
+    bufs
+}
+
+/// True when `b` matches `a` modulo grown dedicated kept buffers.
+pub fn same_kept_layout(a: &Plan, b: &Plan) -> bool {
+    if a.buffers.len() != b.buffers.len()
+        || a.pool_pages > b.pool_pages
+        || a.zones != b.zones
+        || a.ranks != b.ranks
+        || a.rank != b.rank
+        || a.commits != b.commits
+        || a.promotes != b.promotes
+        || a.batch_rows != b.batch_rows
+        || a.table != b.table
+        || a.index_table != b.index_table
+        || a.index_pool_pages != b.index_pool_pages
+        || a.counters != b.counters
+        || a.weights != b.weights
+        || a.kept != b.kept
+        || a.kept_info != b.kept_info
+        || a.inputs != b.inputs
+        || a.outputs != b.outputs
+    {
+        return false;
+    }
+    let mut any_grew = false;
+    for (i, (&old_b, &new_b)) in a.buffers.iter().zip(&b.buffers).enumerate() {
+        if old_b == new_b {
+            continue;
+        }
+        if new_b < old_b {
+            return false;
+        }
+        let u = i as u32;
+        let lone_kept = a.kept.iter().filter(|(_, s)| s.buffer == u).count() == 1
+            && a.kept.iter().any(|(_, s)| s.buffer == u && s.offset == 0);
+        let shared = a.weights.iter().any(|w| w.slot.buffer == u)
+            || a.table.is_some_and(|s| s.buffer == u)
+            || a.index_table.is_some_and(|s| s.buffer == u)
+            || a.counters.is_some_and(|s| s.buffer == u)
+            || a.inputs.iter().any(|s| s.buffer == u)
+            || a.outputs.iter().any(|o| o.slot.buffer == u);
+        if !lone_kept || shared {
+            return false;
+        }
+        any_grew = true;
+    }
+    any_grew && a.staged == b.staged && a.steps == b.steps
+}
+
+/// Removes a cached plan matching `target` modulo grown kept buffers.
+pub fn take_matching_plan<K>(
+    plans: &mut Lru<u64, Prepared<K>>,
+    target: &Plan,
+) -> Option<(u64, Prepared<K>)> {
+    let found = plans.order.iter().rev().copied().find(|id| {
+        plans
+            .get(id)
+            .is_some_and(|c| same_kept_layout(&c.plan, target))
+    })?;
+    plans.remove(&found).map(|c| (found, c))
 }
 
 /// Compiled kernel and dispatch tables for one inactive plan.

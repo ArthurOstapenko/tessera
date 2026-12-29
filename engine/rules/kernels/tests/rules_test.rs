@@ -108,6 +108,7 @@ fn rules_match(settings: &Settings) -> Vec<&'static str> {
         graphs::residual_norm(&d, 600),
         graphs::pair_rms(&d, 32),
         graphs::pair_rms(&d, 600),
+        graphs::steer(32, false),
         clipped(),
         ln(32),
         ln(1024),

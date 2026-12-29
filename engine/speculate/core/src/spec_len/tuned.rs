@@ -102,6 +102,7 @@ const LIVE_SPEC: &[&str] = &[
     "draft_chain",
     "chain_conf",
     "chain_refill",
+    "chain_max_batch",
     "wide_conf",
     "max_k",
     "lp_scale",

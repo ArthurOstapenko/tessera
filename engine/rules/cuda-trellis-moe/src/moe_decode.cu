@@ -630,6 +630,7 @@ static __device__ __forceinline__ void dec_down_body(
     constexpr bool Q7X_PAR = (DEC_DOWN_PAR != 0) && !DUAL && (BOOK == trellis::BOOK_Q7X) && (DEC_Q7X_SMEM != 0) && (K2 <= 4u);
     constexpr bool TMA_W = (DEC_USE_TMA != 0) && !Q7X_DIR && !REG8 && !REG12 && !Q7X_PAR;
     (void)TMA_W;
+    bool early = (flags & DEC_EARLY_PDL) != 0u;
     if constexpr (Q7X_DIR) {
         (void)aln0;
         const u8* wg0 = trellis::q7x_warp_ptr<K2>(gb0, j, lane);
@@ -637,6 +638,7 @@ static __device__ __forceinline__ void dec_down_body(
         u64 pol = trellis::q7x_wpol(dec_keep_l2(keep_l2));
         u32 raw_w[trellis::q7x_reg_count<K2>];
         if (chunks > 0u) trellis::q7x_load_blk<K2>(wg0, lane, pol, raw_w);
+        if (early) TESSERA_PDL_WAIT();
         uint4 b4 = (chunks > 0u && tid < n_v4)
             ? reinterpret_cast<const uint4*>(bbase)[tid]
             : make_uint4(0u, 0u, 0u, 0u);
@@ -676,12 +678,14 @@ static __device__ __forceinline__ void dec_down_body(
             if (DEC_WIDE_PAR && compact && chunks <= 16u) {
                 dec_down_par<K2, BOOK, WT_WORDS, true>(
                     base0, bbase, sG, bstride, blk_chunks, chunks, n_v4, hi, ltid, aln_p, compact,
-                    j, lane, wm, sm, acc0);
+                    early, j, lane, wm, sm, acc0);
             } else {
                 dec_down_par<K2, BOOK, WT_WORDS, false>(
                     base0, bbase, sG, bstride, blk_chunks, chunks, n_v4, hi, ltid, aln_p, compact,
-                    j, lane, wm, sm, acc0);
+                    early, j, lane, wm, sm, acc0);
             }
+        } else if (early) {
+            TESSERA_PDL_WAIT();
         }
         u32 nw_tail[trellis::blk_regs_b<K2, BOOK>];
         for (u32 c = blk_chunks; c < chunks; c++) {
@@ -699,24 +703,25 @@ static __device__ __forceinline__ void dec_down_body(
     } else if constexpr (REG8) {
         (void)aln0; (void)bbuf; (void)n_v4;
         dec_down_reg8<BOOK, WT_WORDS>(
-            base0, bbase, sG, bstride, chunks, compact, keep_l2, tid, j, lane, sm, acc0);
+            base0, bbase, sG, bstride, chunks, compact, keep_l2, early, tid, j, lane, sm, acc0);
 #endif
 #if DEC_USE_REG12
     } else if constexpr (REG12) {
         (void)aln0; (void)bbuf; (void)n_v4;
         dec_down_reg12<BOOK, WT_WORDS>(
-            base0, bbase, sG, bstride, chunks, compact, keep_l2, tid, j, lane, sm, acc0);
+            base0, bbase, sG, bstride, chunks, compact, keep_l2, early, tid, j, lane, sm, acc0);
 #endif
 #if DEC_USE_TMA
     } else if constexpr (TMA_W) {
         (void)aln0; (void)bbuf;
         dec_down_tma<K2, BOOK, DUAL, WT_WORDS>(
-            base0, gb1, bbase, sG, bstride, chunks, n_v4, has1, compact, keep_l2, tid, j, lane, wm,
-            sm, acc0, acc1);
+            base0, gb1, bbase, sG, bstride, chunks, n_v4, has1, compact, keep_l2, early, tid, j,
+            lane, wm, sm, acc0, acc1);
 #endif
     } else {
         u32 nw[trellis::blk_regs_b<K2, BOOK>];
         if (chunks > 0u) trellis::blk_load_b<K2, BOOK, EVICT>(base0, tid, aln0, nw);
+        if (early) TESSERA_PDL_WAIT();
         uint4 b4 = (chunks > 0u && tid < n_v4)
             ? reinterpret_cast<const uint4*>(bbase)[tid]
             : make_uint4(0u, 0u, 0u, 0u);
@@ -754,6 +759,7 @@ static __device__ __forceinline__ void dec_down_body(
         }
     }
     trellis::scale_acc<BOOK, 1u>(acc0);
+    TESSERA_PDL_GO();
     dec_down_epilogue(acc0, down_sv, signs_out, wts, out, pick_buf, cnt, out_dim, k_top, flags,
                       slot, ob0, raw, nr, my_rid, j, lane, sm.out);
     if constexpr (DUAL) {
@@ -798,8 +804,14 @@ static __device__ __forceinline__ bool dec_down_setup(
 
 #define DEC_DOWN_KERNEL(NAME, DUAL, K2ARG, BOOKARG, WW, BLK, TRACK_L2, CALL)                    \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_DOWN_ARGS) {         \
-        TESSERA_PDL(); (void)k2; (void)book;                                                     \
-        if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                      \
+        (void)k2; (void)book;                                                                    \
+        if ((flags & DEC_ZERO_PHASE) != 0u) {                                                    \
+            TESSERA_PDL();                                                                       \
+            dec_maybe_zero(out, total_rows, k_top, out_dim, flags);                              \
+            return;                                                                              \
+        }                                                                                        \
+        bool early = (flags & DEC_EARLY_PDL) != 0u;                                              \
+        if (!early) TESSERA_PDL_WAIT();                                                          \
         u32 n_ob = out_dim >> 7u;                                                                \
         u32 ob0 = (DUAL) ? (blockIdx.x << 1u) : blockIdx.x;                                      \
         bool has1 = (DUAL) && (ob0 + 1u) < n_ob;                                                 \
@@ -808,6 +820,7 @@ static __device__ __forceinline__ bool dec_down_setup(
         u32 slot; dec_slot ds;                                                                   \
         if (!dec_down_setup<DUAL, (TRACK_L2)>(meta, down_w, total_rows, out_dim, ffn, count,     \
                                               first, K2ARG, BOOKARG, flags, ob0, slot, ds)) {    \
+            if (early) TESSERA_PDL();                                                            \
             dec_zero_off<DUAL>(meta, wts, out, pick_buf, cnt, total_rows, out_dim, count,        \
                                k_top, first, flags);                                             \
             return;                                                                              \

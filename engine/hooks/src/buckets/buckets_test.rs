@@ -1,5 +1,4 @@
 use super::{context_bucket, row_bucket};
-
 #[test]
 fn buckets_round_up() {
     assert_eq!(context_bucket(1, 2048), 2048);

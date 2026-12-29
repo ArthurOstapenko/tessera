@@ -385,6 +385,9 @@ pub struct Plan {
     /// Exact SSA-live transient spans at layer boundaries.
     #[partial_eq(skip)]
     pub layer_live: Vec<LayerLive>,
+    /// Dynamic paged-KV `(kept_idx, max_pages)` pairs resizable without re-lowering.
+    #[partial_eq(skip)]
+    pub kept_pool_caps: Vec<(usize, usize)>,
 }
 
 static IDS: AtomicU64 = AtomicU64::new(1);
@@ -393,6 +396,37 @@ impl Plan {
     /// An id unique among plans in this process.
     pub fn fresh() -> u64 {
         IDS.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Resizes dynamic paged-KV buffers in place, else `None`.
+    pub fn with_kept_alloc(&self, alloc_rows: usize) -> Option<Plan> {
+        if self.index_table.is_some() {
+            return None;
+        }
+        if self.table.is_some() && self.kept_pool_caps.is_empty() {
+            return None;
+        }
+        let mut next = self.clone();
+        next.id = Plan::fresh();
+        if next.kept_pool_caps.is_empty() {
+            return Some(next);
+        }
+        let mut max_pool_pages = 0usize;
+        for &(kept_idx, max_pages) in &self.kept_pool_caps {
+            let &(_, slot) = next.kept.get(kept_idx)?;
+            let &info = next.kept_info.get(kept_idx)?;
+            let page = info.page_rows as usize;
+            let buf = slot.buffer as usize;
+            if page == 0 || slot.offset != 0 || buf >= next.buffers.len() {
+                return None;
+            }
+            let pages = alloc_rows.max(page).div_ceil(page).min(max_pages);
+            let room = pages.checked_mul(page)?.checked_mul(info.width as usize)?;
+            next.buffers[buf] = crate::slot_span(slot.form.bytes(room));
+            max_pool_pages = max_pool_pages.max(pages);
+        }
+        next.pool_pages = max_pool_pages;
+        Some(next)
     }
 
     /// This rank's slice of `weight`, if split.

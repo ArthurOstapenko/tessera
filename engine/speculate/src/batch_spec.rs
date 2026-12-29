@@ -329,7 +329,7 @@ pub struct Mtp<'a> {
     /// Highest row written per slot for exact-tail retirement.
     pub(crate) peak: Vec<usize>,
     pub(crate) marks: Option<Marks>,
-    pub(crate) evicted: Vec<(u32, Vec<u32>)>,
+    pub(crate) evicted: Vec<tessera_engine_hooks::kept::Evicted>,
     pub(crate) batch_depth: usize,
     pub(crate) load: Option<LoadDepth>,
     pub(crate) single_timing: StepTiming,

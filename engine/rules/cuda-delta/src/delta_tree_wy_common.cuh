@@ -64,13 +64,13 @@ TESSERA_FN float twy_wred(float x) { x += __shfl_xor_sync(0xFFFFFFFFu, x, 8); re
 TESSERA_FN u32 twy_nth_bit(u32 mask, u32 n) { for (u32 i = 0u; i < n; i++) mask &= (mask - 1u); return u32(__ffs(mask) - 1); }
 TESSERA_FN bool twy_find_slot(const u32* slots, const u32* positions, u32 rows, u32 seqs, u32 rank, u32 lane, u32& out_s, u32& out_mask, u32& out_pos) {
     u32 sl = (lane < rows) ? slots[lane] : 0xFFFFFFFFu;
-    out_pos = (lane < rows) ? positions[lane] : 0u;
     u32 same = __match_any_sync(0xFFFFFFFFu, sl);
     bool first = (lane < rows) && (sl < seqs) && (u32(__ffs(same) - 1) == lane);
     u32 um = __ballot_sync(0xFFFFFFFFu, first);
     if (rank >= u32(__popc(um))) return false;
     u32 fl = twy_nth_bit(um, rank);
     out_s = __shfl_sync(0xFFFFFFFFu, sl, fl); out_mask = __shfl_sync(0xFFFFFFFFu, same, fl);
+    out_pos = (lane < rows) ? positions[lane] : 0u;
     return true;
 }
 TESSERA_FN bool twy_slot_wide(const u32* slots, u32 rows, u32 seqs, u32 rank, u32 lane, u32& out_s) {
@@ -115,6 +115,17 @@ TESSERA_FN bool twy_slot_bounds(const u32* slots, u32 rows, u32 s, u32 tid, u32&
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) { lo = min(lo, __shfl_xor_sync(0xFFFFFFFFu, lo, off)); hi = max(hi, __shfl_xor_sync(0xFFFFFFFFu, hi, off)); }
     first_row = lo; end_row = hi; return true;
+}
+TESSERA_FN void twy_slot_mask(
+    const u32* slots, const u32* positions, u32 s, u32 cursor, u32 end_row, u32 lane,
+    u32& row_base, u32& row_mask, u32& pos_lane) {
+    if (end_row - cursor <= 32u) {
+        u32 r = cursor + lane;
+        bool hit = (r < end_row) && (slots[r] == s);
+        row_base = cursor;
+        row_mask = __ballot_sync(0xFFFFFFFFu, hit);
+        pos_lane = hit ? positions[r] : 0u;
+    }
 }
 
 struct TwyDirectRow {
@@ -404,13 +415,17 @@ template <> struct TwyVec<2u> {
     static TESSERA_FN T mul(T v, float sc) { return make_float2(v.x * sc, v.y * sc); }
     static TESSERA_FN void emit(void* out, u64 ob, T v, u32 j, u32 w, u32 fmt, bool) { twy_store_pair(out, ob, v.x, v.y, fmt, j + 1u < w); }
 };
-TESSERA_FN u32 twy_fast_row(u32 mask, const u32* dst, u32 r) { return (mask != 0u) ? twy_nth_bit(mask, r) : dst[r]; }
+TESSERA_FN u32 twy_fast_row(u32 base, u32 mask, const u32* dst, u32 r) {
+    if (mask == 0u) return dst[r];
+    u32 f = u32(__ffs(mask) - 1), ms = mask >> f;
+    return base + (((ms & (ms + 1u)) == 0u) ? (f + r) : twy_nth_bit(mask, r));
+}
 
 // Coalesced short-chunk recurrence with pipelined warp reductions.
 template <bool COMMIT>
 TESSERA_FN void twy_fast_seq(
     float* sk, float* sq, float* sv, float* s_fade, float* s_rate, u32* s_pos, u32* row_dst,
-    u32 row_mask, u32 pos_lane, const void* q, const void* k, const void* v,
+    u32 row_base, u32 row_mask, u32 pos_lane, const void* q, const void* k, const void* v,
     const void* decay, const void* rate, const u32* positions,
     const float* state, void* out, float* keep, float scale,
     u32 heads, u32 kv_heads, u32 width, u32 h, u32 kh, u32 v_base, u64 state_base,
@@ -421,8 +436,11 @@ TESSERA_FN void twy_fast_seq(
     u32 q_fmt = io_mask & 3u, k_fmt = (io_mask >> 2u) & 3u, v_fmt = (io_mask >> 4u) & 3u;
     u32 g_fmt = (io_mask >> 6u) & 3u, r_fmt = (io_mask >> 8u) & 3u, o_fmt = (io_mask >> 10u) & 3u;
     if (warp == 0u) {
-        u32 rr = (lane < cnt) ? twy_fast_row(row_mask, row_dst, lane) : 0u;
-        u32 pv = (row_mask != 0u) ? __shfl_sync(0xFFFFFFFFu, pos_lane, rr) : ((lane < cnt) ? positions[rr] : 0u);
+        u32 f = (row_mask != 0u) ? u32(__ffs(row_mask) - 1) : 0u;
+        u32 ms = (row_mask != 0u) ? (row_mask >> f) : 0u;
+        u32 rel = (lane < cnt && row_mask != 0u) ? (((ms & (ms + 1u)) == 0u) ? (f + lane) : twy_nth_bit(row_mask, lane)) : 0u;
+        u32 rr = (lane < cnt) ? ((row_mask != 0u) ? (row_base + rel) : row_dst[lane]) : 0u;
+        u32 pv = (row_mask != 0u) ? __shfl_sync(0xFFFFFFFFu, pos_lane, rel) : ((lane < cnt) ? positions[rr] : 0u);
         if (lane < cnt) {
             if (row_mask != 0u) row_dst[lane] = rr;
             s_pos[lane] = pv;
@@ -434,7 +452,7 @@ TESSERA_FN void twy_fast_seq(
     if (bf16_u4) {
         u32 r = tid >> 4u, c4 = tid & 15u;
         if (r < cnt) {
-            u64 idx4 = (u64(twy_fast_row(row_mask, row_dst, r)) * u64(kv_heads) + u64(kh)) * 16ull + u64(c4);
+            u64 idx4 = (u64(twy_fast_row(row_base, row_mask, row_dst, r)) * u64(kv_heads) + u64(kh)) * 16ull + u64(c4);
             u32 bo = (r << 7u) + (c4 << 3u);
             uint4 kv = reinterpret_cast<const uint4*>(k)[idx4];
             *reinterpret_cast<float4*>(sk + bo) = make_float4(prim::from_bf16(u16(kv.x)), prim::from_bf16(u16(kv.x >> 16u)), prim::from_bf16(u16(kv.y)), prim::from_bf16(u16(kv.y >> 16u)));
@@ -447,7 +465,7 @@ TESSERA_FN void twy_fast_seq(
         }
     } else {
         for (u32 r = 0u; r < cnt; r++) {
-            u64 kq = (u64(twy_fast_row(row_mask, row_dst, r)) * u64(kv_heads) + u64(kh)) * 128ull + u64(tid);
+            u64 kq = (u64(twy_fast_row(row_base, row_mask, row_dst, r)) * u64(kv_heads) + u64(kh)) * 128ull + u64(tid);
             sk[(r << 7u) + tid] = twy_load_io(k, kq, k_fmt);
             if constexpr (!COMMIT) sq[(r << 7u) + tid] = twy_load_io(q, kq, q_fmt);
         }
@@ -455,13 +473,13 @@ TESSERA_FN void twy_fast_seq(
     if (v_bf16_u4) {
         u32 vr = (TWY_VH == 2u) ? (tid >> 2u) : (tid >> 1u), vc4 = (TWY_VH == 2u) ? (tid & 3u) : (tid & 1u), vc8 = vc4 << 3u;
         if (vr < cnt) {
-            uint4 vv = (v_base + vc8 < width) ? reinterpret_cast<const uint4*>(v)[((u64(twy_fast_row(row_mask, row_dst, vr)) * u64(heads) + u64(h)) * u64(width) + u64(v_base + vc8)) >> 3u] : make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv = (v_base + vc8 < width) ? reinterpret_cast<const uint4*>(v)[((u64(twy_fast_row(row_base, row_mask, row_dst, vr)) * u64(heads) + u64(h)) * u64(width) + u64(v_base + vc8)) >> 3u] : make_uint4(0u, 0u, 0u, 0u);
             u32 vo = vr * TWY_VTILE + vc8;
             *reinterpret_cast<float4*>(sv + vo) = make_float4(prim::from_bf16(u16(vv.x)), prim::from_bf16(u16(vv.x >> 16u)), prim::from_bf16(u16(vv.y)), prim::from_bf16(u16(vv.y >> 16u)));
             *reinterpret_cast<float4*>(sv + vo + 4u) = make_float4(prim::from_bf16(u16(vv.z)), prim::from_bf16(u16(vv.z >> 16u)), prim::from_bf16(u16(vv.w)), prim::from_bf16(u16(vv.w >> 16u)));
         }
     } else if (tid < TWY_VTILE) {
-        for (u32 r = 0u; r < cnt; r++) sv[r * TWY_VTILE + tid] = (v_base + tid < width) ? twy_load_io(v, (u64(twy_fast_row(row_mask, row_dst, r)) * u64(heads) + u64(h)) * u64(width) + u64(v_base + tid), v_fmt) : 0.0f;
+        for (u32 r = 0u; r < cnt; r++) sv[r * TWY_VTILE + tid] = (v_base + tid < width) ? twy_load_io(v, (u64(twy_fast_row(row_base, row_mask, row_dst, r)) * u64(heads) + u64(h)) * u64(width) + u64(v_base + tid), v_fmt) : 0.0f;
     }
     u32 j_sub = lane & 7u, i_sub = lane >> 3u, i_part = (warp << 2u) | i_sub, i_base = i_part << 3u;
     u32 j_off = j_sub * F_VEC, j_col = v_base + j_off;

@@ -8,7 +8,6 @@ use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{Cluster, Compute, Device, Draft, Pins, Platform, Rule, T, Term, Tree};
 use tessera_testkit::graphs::push_node;
-
 fn propose_bf16_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     if !matches!(n.term, Term::Stage(Stage::Softmax)) {
@@ -25,11 +24,9 @@ fn propose_bf16_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tree.elements(at),
     )])
 }
-
 fn bf16_gpu() -> Platform {
     Platform::preset("cuda", "sm_121").expect("sm_121 preset")
 }
-
 fn softmax_graph(with_kept: bool) -> Graph {
     let mut g = Graph::new(vec![Dim::bounded(Rows, 256), Dim::bounded(Context, 256)]);
     let ty = TensorType::new(vec![Rows.into(), 16u64.into()], DType::F32);
@@ -59,16 +56,11 @@ fn softmax_graph(with_kept: bool) -> Graph {
     });
     g
 }
-
 #[test]
 fn resolve_engine_bf16_fallback() {
-    let rule = Rule::made(
-        "bf16_prefill",
-        module_path!(),
-        propose_bf16_prefill as ProposeFn,
-    );
+    let propose = propose_bf16_prefill as ProposeFn;
+    let rule = Rule::made("bf16_prefill", module_path!(), propose);
     let probe = [(Rows, 1), (Context, 256)];
-
     // Exact covers decode only, while Bf16 covers prefill too.
     let g = softmax_graph(false);
     let dev = Device::default()
@@ -79,7 +71,6 @@ fn resolve_engine_bf16_fallback() {
     let got = resolve_engine(&dev, &g, 0, &probe).expect("bf16 candidate should rescue prefill");
     assert_eq!(got.compute, Compute::Bf16);
     assert_eq!(got.pins.activations.name(), BF16_FORM.name());
-
     // Native KV defers until activations resolve to Bf16.
     let g_kv = softmax_graph(true);
     let dev_kv = dev
@@ -90,7 +81,6 @@ fn resolve_engine_bf16_fallback() {
     assert_eq!(got_kv.compute, Compute::Bf16);
     assert_eq!(got_kv.pins.activations.name(), BF16_FORM.name());
     assert!(!got_kv.pins.needs_resolve());
-
     // When both candidates fail prefill, resolution still errors.
     let fail = Device::default()
         .on(bf16_gpu())
