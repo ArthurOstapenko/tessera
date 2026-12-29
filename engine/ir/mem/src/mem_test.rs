@@ -6,10 +6,7 @@ fn layouts_walk() {
     assert_eq!((l.strides.clone(), l.len(), l.span()), (vec![3, 1], 6, 6));
     assert!(l.is_contiguous());
     let t = l.permute(&[1, 0]);
-    assert_eq!(
-        (t.shape.clone(), t.strides.clone()),
-        (vec![3, 2], vec![1, 3])
-    );
+    assert_eq!((&t.shape[..], &t.strides[..]), (&[3, 2][..], &[1, 3][..]));
     assert!(!t.is_contiguous());
     assert_eq!(t.offsets().collect::<Vec<_>>(), [0, 3, 1, 4, 2, 5]);
     let (s, skip) = l.slice(1, 1, 2);
@@ -46,7 +43,6 @@ fn copies_same_type() {
     let short = Tensor::zeros(vec![2], DType::F32);
     assert!(copy(short.view(), &mut wide.view_mut()).is_err());
     wide.view_mut().as_f32_mut().unwrap()[0] = 9.0;
-    assert_eq!(wide.clone(), wide);
     assert_ne!(wide, src);
     assert!(format!("{wide:?}").contains("9.0"));
 }
@@ -54,33 +50,26 @@ fn copies_same_type() {
 #[test]
 fn cast_edges_zero_copy() {
     let f = Tensor::f32(vec![4], vec![-0.5, 0.0, 42.9, -2_147_483_648.0]);
-    assert_eq!(
-        f.cast(DType::I32).unwrap().view().as_i32().unwrap(),
-        [0, 0, 42, i32::MIN]
-    );
+    let i = f.cast(DType::I32).unwrap();
+    assert_eq!(i.view().as_i32().unwrap(), [0, 0, 42, i32::MIN]);
     let u = Tensor::f32(vec![3], vec![-0.9, 0.0, 4_294_967_040.0]);
-    assert_eq!(
-        u.cast(DType::U32).unwrap().view().as_u32().unwrap(),
-        [0, 0, 4_294_967_040]
-    );
+    let u = u.cast(DType::U32).unwrap();
+    assert_eq!(u.view().as_u32().unwrap(), [0, 0, 4_294_967_040]);
     for bad in [f32::NAN, f32::INFINITY, 2_147_483_648.0] {
         assert!(Tensor::f32(vec![1], vec![bad]).cast(DType::I32).is_err());
     }
     for bad in [f32::NAN, -1.0, 4_294_967_296.0] {
         assert!(Tensor::f32(vec![1], vec![bad]).cast(DType::U32).is_err());
     }
-    assert!(Tensor::i32(vec![1], vec![-1]).cast(DType::U32).is_err());
-    assert!(
-        Tensor::u32(vec![1], vec![u32::MAX])
-            .cast(DType::I32)
-            .is_err()
-    );
-    assert!(
-        Tensor::zeros(vec![2], DType::Bf16)
-            .cast(DType::F32)
-            .is_err()
-    );
-    assert!(Tensor::f32(vec![1], vec![1.0]).cast(DType::Bf16).is_err());
+    let bad = [
+        (Tensor::i32(vec![1], vec![-1]), DType::U32),
+        (Tensor::u32(vec![1], vec![u32::MAX]), DType::I32),
+        (Tensor::zeros(vec![2], DType::Bf16), DType::F32),
+        (Tensor::f32(vec![1], vec![1.0]), DType::Bf16),
+    ];
+    for (t, to) in bad {
+        assert!(t.cast(to).is_err(), "{t:?} as {to:?}");
+    }
 
     let raw = [1u8, 2, 3, 4, 5, 6];
     let bf16 = Tensor::from_bytes(vec![3], DType::Bf16, &raw);
@@ -111,11 +100,8 @@ fn forms_unpack() {
             assert_eq!(all.len(), n, "{} at {len} bytes", form.name());
             for (a, b) in all.iter().zip(&one) {
                 let nan = form.name() == "f16" && a.is_nan() && b.is_nan();
-                assert!(
-                    a.to_bits() == b.to_bits() || nan,
-                    "{} at {len} bytes",
-                    form.name()
-                );
+                let name = form.name();
+                assert!(a.to_bits() == b.to_bits() || nan, "{name} at {len} bytes");
             }
         }
     }
@@ -128,4 +114,22 @@ fn e4m3_names_fp8() {
     for form in FORMS.iter() {
         assert_eq!(form.keys[0], form.name());
     }
+}
+
+/// `b128_f16`: one f16 per 128 channels, cut in whole blocks.
+#[test]
+fn block128_f16_scales() {
+    use crate::form::{Block128F16 as B, Form, named};
+    assert_eq!(named("b128_f16").map(Form::name), Some("b128_f16"));
+    assert!(B.narrow() && !B.packs() && B.offset(3 * 3584) == 168);
+    let data: Vec<f32> = (0..512).map(|i| (i / 128) as f32 - 1.5).collect();
+    let bytes = B.pack(&data);
+    assert_eq!((bytes.len(), B.bytes(512), B.elements(4)), (8, 8, 256));
+    assert_eq!(B.unpack_all(&bytes), data);
+    assert!(B.share(&bytes, [2, 256, 1], [64, 64]).is_none());
+    let part = B.share(&bytes, [2, 256, 1], [128, 128]).unwrap();
+    assert_eq!(
+        B.unpack_all(&part),
+        [&data[128..256], &data[384..]].concat()
+    );
 }

@@ -54,22 +54,11 @@ fn golden_reference_bit_exact() {
         (&ROCMFP2, &GOLDEN_FP2_BYTES, 0x572a20e85ed64205),
     ];
     for (form, want_bytes, want_hash) in cases {
-        let got_bytes = form.pack(&input);
-        assert_eq!(
-            got_bytes.as_slice(),
-            want_bytes,
-            "{} pack bytes",
-            form.name()
-        );
-        let got_out: Vec<u32> = (0..64)
-            .map(|i| form.unpack(&got_bytes, i).to_bits())
-            .collect();
-        assert_eq!(
-            fnv1a_u32s(&got_out),
-            want_hash,
-            "{} unpack digest",
-            form.name()
-        );
+        let (got_bytes, name) = (form.pack(&input), form.name());
+        assert_eq!(got_bytes, want_bytes, "{name} pack bytes");
+        let one = |i| form.unpack(&got_bytes, i).to_bits();
+        let got_out: Vec<u32> = (0..64).map(one).collect();
+        assert_eq!(fnv1a_u32s(&got_out), want_hash, "{name} unpack digest");
     }
 }
 
@@ -97,45 +86,34 @@ fn dot_share_and_edges() {
         .collect();
     let x: Vec<f32> = (0..256).map(|i| (i % 7) as f32 - 3.0).collect();
     let zeros = vec![0.0f32; 128];
-
     for (form, blk_bytes) in [
         (&ROCMFP4 as &dyn Form, FP4_BYTES),
         (&ROCMFP4_FAST, FP4_FAST_BYTES),
         (&ROCMFP2, FP2_BYTES),
     ] {
-        let bytes = form.pack(&data);
+        let (bytes, name) = (form.pack(&data), form.name());
         assert_eq!(bytes.len(), form.bytes(256));
-        assert_eq!(form.bytes(64), 2 * blk_bytes);
-        assert_eq!(form.elements(2 * blk_bytes), 64);
-        assert_eq!(form.offset(32), blk_bytes);
-        assert_eq!(form.offset(0), 0);
-
+        assert_eq!(
+            (form.bytes(64), form.elements(2 * blk_bytes)),
+            (2 * blk_bytes, 64)
+        );
+        assert_eq!((form.offset(32), form.offset(0)), (blk_bytes, 0));
         let want: f32 = (0..256).map(|i| x[i] * form.unpack(&bytes, i)).sum();
         let got = form.dot(&x, &bytes, 0);
-        assert!(
-            (got - want).abs() <= 1e-4,
-            "{}: {got} vs {want}",
-            form.name()
-        );
-
+        assert!((got - want).abs() <= 1e-4, "{name}: {got} vs {want}");
         // Tail dot (< 32 elements)
         let tail_want: f32 = (0..19).map(|i| x[i] * form.unpack(&bytes, 32 + i)).sum();
         let tail_got = form.dot(&x[..19], &bytes, 32);
-        assert!(
-            (tail_got - tail_want).abs() <= 1e-4,
-            "{} tail: {tail_got} vs {tail_want}",
-            form.name()
-        );
-
+        let off = (tail_got - tail_want).abs();
+        assert!(off <= 1e-4, "{name} tail: {tail_got} vs {tail_want}");
         // Share slicing
         same_part(form, &bytes, [2, 4, 32], [1, 2]);
         same_part(form, &bytes, [4, 2, 32], [1, 1]);
         assert!(form.share(&bytes, [16, 2, 8], [1, 1]).is_none());
-
         // Zero blocks unpack and dot to exact zero
         let zp = form.pack(&zeros);
         for i in 0..128 {
-            assert_eq!(form.unpack(&zp, i), 0.0, "{} zero {i}", form.name());
+            assert_eq!(form.unpack(&zp, i), 0.0, "{name} zero {i}");
         }
         assert_eq!(form.dot(&zeros, &zp, 0), 0.0);
     }

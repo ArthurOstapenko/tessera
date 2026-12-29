@@ -30,87 +30,34 @@ fn same_part(
 /// Half-integer K1.5 and K2.5 tiles match exlr8's loader bit-for-bit.
 #[test]
 fn half_width_tiles() {
-    let at = [
-        (0, 0),
-        (1, 0),
-        (0, 1),
-        (8, 0),
-        (0, 8),
-        (9, 9),
-        (15, 15),
-        (7, 12),
+    // Tile places as (row, col).
+    let rows = [0, 1, 0, 8, 0, 9, 15, 7];
+    let cols = [0, 0, 1, 0, 8, 9, 15, 12];
+    let cases = [
+        (Codebook::Pmcgx, 3),
+        (Codebook::Pmcgx, 5),
+        (Codebook::Pmul1xF16, 3),
+        (Codebook::Pmul1xF16, 5),
     ];
-    let cases: [(Codebook, u32, [u32; 8]); 4] = [
-        (
-            Codebook::Pmcgx,
-            3,
-            [
-                0x3f90_0000,
-                0x3f30_0000,
-                0xc040_0000,
-                0xbfe0_0000,
-                0xbf20_0000,
-                0xbf80_0000,
-                0x3fd0_0000,
-                0x3f60_0000,
-            ],
-        ),
-        (
-            Codebook::Pmcgx,
-            5,
-            [
-                0x3f20_0000,
-                0xbff0_0000,
-                0x3d80_0000,
-                0xc040_0000,
-                0x3f90_0000,
-                0xbd00_0000,
-                0x3fe0_0000,
-                0x3f30_0000,
-            ],
-        ),
-        (
-            Codebook::Pmul1xF16,
-            3,
-            [
-                0xbf66_6980,
-                0xbec2_0800,
-                0x3f5a_4900,
-                0xbfc3_c380,
-                0xbe9b_eb00,
-                0x3f18_7400,
-                0x3f8a_9800,
-                0x4005_d460,
-            ],
-        ),
-        (
-            Codebook::Pmul1xF16,
-            5,
-            [
-                0x3f6b_9c00,
-                0x3f0e_0f00,
-                0x3fae_1bc0,
-                0xbf2b_8280,
-                0x3d42_0800,
-                0x3fb7_a300,
-                0xbfda_4900,
-                0x3ead_3e00,
-            ],
-        ),
+    // Eight values per case, as f32 bits, in case order.
+    let bits: [u32; 32] = [
+        0x3f900000, 0x3f300000, 0xc0400000, 0xbfe00000, 0xbf200000, 0xbf800000, 0x3fd00000,
+        0x3f600000, 0x3f200000, 0xbff00000, 0x3d800000, 0xc0400000, 0x3f900000, 0xbd000000,
+        0x3fe00000, 0x3f300000, 0xbf666980, 0xbec20800, 0x3f5a4900, 0xbfc3c380, 0xbe9beb00,
+        0x3f187400, 0x3f8a9800, 0x4005d460, 0x3f6b9c00, 0x3f0e0f00, 0x3fae1bc0, 0xbf2b8280,
+        0x3d420800, 0x3fb7a300, 0xbfda4900, 0x3ead3e00,
     ];
-    for (book, k2, want_bits) in cases {
+    for ((book, k2), want_bits) in cases.into_iter().zip(bits.as_chunks::<8>().0) {
         let tile: Vec<u8> = (0..16 * k2 as usize).map(|j| (37 * j + 11) as u8).collect();
         let form = form_for_half(k2, book).unwrap();
         let buf = packed(16, 16, 1, &tile);
         let all = form.unpack_all(&buf);
-        let got_bits = at.map(|(row, col)| all[col * 16 + row].to_bits());
+        let place = |i: usize| all[cols[i] * 16 + rows[i]].to_bits();
+        let got_bits: Vec<u32> = (0..8).map(place).collect();
         assert_eq!(got_bits, want_bits, "{book:?} k2={k2}");
         for (i, &v) in all.iter().enumerate() {
-            assert_eq!(
-                form.unpack(&buf, i).to_bits(),
-                v.to_bits(),
-                "{book:?} k2={k2} idx={i}"
-            );
+            let one = form.unpack(&buf, i).to_bits();
+            assert_eq!(one, v.to_bits(), "{book:?} k2={k2} idx={i}");
         }
         assert_eq!(parse_form(form.name()), None);
         let want_book = if book == Codebook::Pmcgx { 2 } else { 3 };
@@ -128,6 +75,9 @@ fn half_width_tiles() {
         ("trellis_k2p5_mul1", None),
         ("trellis_k5_pmul1x_f16", None),
         ("trellis_k2_pmul1x_f16_rot", None),
+        ("trellis_k4p5_mul1_f16", None),
+        ("trellis_k4p5_pmcgx", None),
+        ("trellis_k4p5_pmul1x", None),
     ] {
         assert_eq!(parse_form_half(name), want, "{name}");
     }
@@ -173,19 +123,12 @@ fn half_width_shares() {
             .collect::<Vec<u8>>()
     };
     let file = [codes.clone(), half(&suh), half(&svh)].concat();
-    let want = rotated(
-        &TRELLIS_K1P5_PMUL1X_F16.unpack_all(&codes),
-        128,
-        128,
-        &suh,
-        &svh,
-    );
-    assert_eq!(TRELLIS_K1P5_PMUL1X_F16_ROT.unpack_all(&file), want);
+    let (plain, rot) = (&TRELLIS_K1P5_PMUL1X_F16, &TRELLIS_K1P5_PMUL1X_F16_ROT);
+    let want = rotated(&plain.unpack_all(&codes), 128, 128, &suh, &svh);
+    assert_eq!(rot.unpack_all(&file), want);
     let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-    assert_eq!(
-        TRELLIS_K1P5_PMUL1X_F16_ROT.split(&file).unwrap(),
-        [codes, floats(&suh), floats(&svh)]
-    );
+    let parts = rot.split(&file).unwrap();
+    assert_eq!(parts, [codes, floats(&suh), floats(&svh)]);
 }
 
 /// All 256 gate weights match the EXLR8 loader.
@@ -199,32 +142,19 @@ fn k4p5_gate_tile() {
         0x6d9664c6, 0x23c4d45a, 0x7bd1f2ef, 0x9d0b2cf8, 0x82d137c5, 0x68b5ddaf, 0x1c5c7dce,
         0x214da540,
     ];
-    let tile = words
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
+    let tile: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
     let (k2, cb) = (9, Codebook::Pmul1xF16);
     let form = form_for_half(k2, cb).unwrap();
     let bytes = packed(16, 16, 1, &tile);
     let values = form.unpack_all(&bytes);
     assert_eq!(values.len(), 256);
-    let hash = values
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .fold(0xcbf29ce484222325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-        });
+    let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    let le: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let hash = le.into_iter().fold(0xcbf29ce484222325, fnv);
     assert_eq!(hash, 0xd6f9a6656a490f17);
     assert_eq!(parse_form_half(form.name()), Some((9, 3)));
     for book in Codebook::ALL {
         assert_eq!(form_for_half(k2, book).is_some(), book == cb);
         assert_eq!(turned_for_half(k2, book).is_some(), book == cb);
-    }
-    for name in [
-        "trellis_k4p5_mul1_f16",
-        "trellis_k4p5_pmcgx",
-        "trellis_k4p5_pmul1x",
-    ] {
-        assert_eq!(parse_form_half(name), None);
     }
 }

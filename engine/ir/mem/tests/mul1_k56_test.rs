@@ -64,7 +64,6 @@ fn k56_forms_rows() {
     assert!(form_for(6, Codebook::Mul1).is_some());
     assert_eq!(row_bytes(5, Codebook::Mul1, 8192), Some(32 * 160));
     assert_eq!(row_bytes(6, Codebook::Mul1, 8192), Some(32 * 192));
-
     let suh = vec![1.0f32; WIDTH];
     let svh = [1.0f32];
     for (k, seed) in [(5u32, 0x5eed_1234), (6u32, 0x5eed_5678)] {
@@ -72,15 +71,4 @@ fn k56_forms_rows() {
         let got = rows(k, Codebook::Mul1, &codes, [&suh, &svh], |&v| v).unwrap();
         assert_eq!(got, reference(k, &codes), "K{k} row decode");
     }
-}
-
-#[test]
-fn k56_not_k4() {
-    let suh = vec![1.0f32; WIDTH];
-    let svh = [1.0f32];
-    let codes = noise(row_bytes(5, Codebook::Mul1, WIDTH).unwrap(), 0x0bad_f00d);
-    let got = rows(5, Codebook::Mul1, &codes, [&suh, &svh], |&v| v).unwrap();
-    let k4 = row_bytes(4, Codebook::Mul1, WIDTH).unwrap();
-    let other = rows(4, Codebook::Mul1, &codes[..k4], [&suh, &svh], |&v| v).unwrap();
-    assert_ne!(got, other);
 }

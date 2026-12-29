@@ -76,16 +76,12 @@ fn q7x_pack_and_rows() {
         for r in 0..nrows {
             for c in 0..width {
                 let (blk, i) = (c / 128 * 128, c % 128);
-                let mixed: f32 = (0..128)
-                    .map(|j| {
-                        let s = if (i & j).count_ones().is_multiple_of(2) {
-                            inv
-                        } else {
-                            -inv
-                        };
-                        s * values[r * width + blk + j]
-                    })
-                    .sum();
+                let mut mixed = 0.0f32;
+                for j in 0..128 {
+                    let even = (i & j).count_ones().is_multiple_of(2);
+                    let s = if even { inv } else { -inv };
+                    mixed += s * values[r * width + blk + j];
+                }
                 let diff = (got[r * width + c] - mixed * suh[c] * svh[r]).abs();
                 assert!(diff < 1e-4, "K{b}/4 row {r} col {c}: {diff}");
             }

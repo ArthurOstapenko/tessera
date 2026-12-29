@@ -81,10 +81,8 @@ fn planar_matches_mxfp8() {
     assert_eq!(planar.len(), MXFP8P.bytes(data.len()));
     assert_eq!(from_planar(&planar, 0, data.len()), mx);
     for i in [0, 31, 32, 511, 512, 1500, 4095] {
-        assert_eq!(
-            MXFP8P.unpack(&planar, i).to_bits(),
-            MXFP8.unpack(&mx, i).to_bits()
-        );
+        let (p, m) = (MXFP8P.unpack(&planar, i), MXFP8.unpack(&mx, i));
+        assert_eq!(p.to_bits(), m.to_bits(), "element {i}");
     }
     let x = &data[..1024];
     let (p, m) = (MXFP8P.dot(x, &planar, 1024), MXFP8.dot(x, &mx, 1024));

@@ -39,12 +39,8 @@ fn trellis_shares() {
     }
     same_part(&TRELLIS_K2, &set, [1, 2, 128 * 256], [1, 1]);
     same_part(&TRELLIS_K2, &set, [2 * 128, 256, 1], [128, 128]);
-    let out_set = packed(
-        128,
-        256,
-        1,
-        &[noise(128 * 256 * 2 / 8), noise(128 * 256 * 2 / 8)].concat(),
-    );
+    let two = [noise(128 * 256 * 2 / 8), noise(128 * 256 * 2 / 8)].concat();
+    let out_set = packed(128, 256, 1, &two);
     same_part(&TRELLIS_K2, &out_set, [2, 256, 128], [128, 128]);
 }
 
@@ -117,47 +113,28 @@ fn pmul1x_f16_values() {
     ];
     for (state, ints) in want {
         let want_pair = ints.map(|v| v as f32 * crate::trellis::MUL1_SCALE);
-        let got = [0, 1].map(|sub| Codebook::Pmul1xF16.weight_at(state, sub));
-        assert_eq!(
-            got.map(f32::to_bits),
-            want_pair.map(f32::to_bits),
-            "state {state}"
-        );
+        let got = [0, 1].map(|sub| Codebook::Pmul1xF16.weight_at(state, sub).to_bits());
+        assert_eq!(got, want_pair.map(f32::to_bits), "state {state}");
     }
 }
 
 /// A tile of bytes `37j+11` decodes as exlr8's loader does.
 #[test]
 fn pmcgx_tiles() {
-    let at = [
-        (0, 0),
-        (1, 0),
-        (0, 1),
-        (8, 0),
-        (0, 8),
-        (9, 9),
-        (15, 15),
-        (7, 12),
+    // Tile places as (row, col).
+    let rows = [0, 1, 0, 8, 0, 9, 15, 7];
+    let cols = [0, 0, 1, 0, 8, 9, 15, 12];
+    // Values for K2, K3 and K4.
+    let want = [
+        [0.171_875, -2.25, -0.875, -2.25, -2.0, -1.375, -0.3125, 0.5],
+        [2.0, -1.0, 0.9375, 0.109_375, -0.156_25, -1.0, -1.25, 0.75],
+        [-0.625, -2.5, 0.085_937_5, -1.5, -1.625, 0.6875, 1.625, 0.75],
     ];
-    let want: [(u32, [f32; 8]); 3] = [
-        (
-            2,
-            [0.171_875, -2.25, -0.875, -2.25, -2.0, -1.375, -0.3125, 0.5],
-        ),
-        (
-            3,
-            [2.0, -1.0, 0.9375, 0.109_375, -0.156_25, -1.0, -1.25, 0.75],
-        ),
-        (
-            4,
-            [-0.625, -2.5, 0.085_937_5, -1.5, -1.625, 0.6875, 1.625, 0.75],
-        ),
-    ];
-    for (k, values) in want {
+    for (k, values) in (2u32..).zip(want) {
         let tile: Vec<u8> = (0..32 * k as usize).map(|j| (37 * j + 11) as u8).collect();
         let form = form_for(k, Codebook::Pmcgx).unwrap();
         let t = form.unpack_all(&packed(16, 16, 1, &tile));
-        let got = at.map(|(row, col)| t[col * 16 + row]);
+        let got: Vec<f32> = (0..8).map(|i| t[cols[i] * 16 + rows[i]]).collect();
         assert_eq!(got, values, "K{k}");
     }
 }
@@ -189,23 +166,19 @@ fn mixed_fits_validation() {
     let elems = 2 * 128 * 128;
     let (valid, offsets) = alloc_mixed(128, 128, 1, &[2, 4]);
     assert!(mix.fits(elems, &valid));
-
     let (valid_in, _) = alloc_mixed(128, 256, INPUT_SIDE, &[3, 2, 4]);
     assert!(mix.fits(3 * 128 * 256, &valid_in));
-
     // Truncated 4-bit matrix still above 2-bit lower bound.
     let mut trunc = valid.clone();
     trunc.truncate(valid.len() - 64);
     assert!(mix.fits_size(elems, trunc.len()));
     assert!(!mix.fits(elems, &trunc));
-
     // Unsupported widths in table entries.
     for bad_k in [0u32, 1, 5, u32::MAX] {
         let mut buf = valid.clone();
         buf[MIX_TABLE + 8..MIX_TABLE + 12].copy_from_slice(&bad_k.to_le_bytes());
         assert!(!mix.fits(elems, &buf), "accepted width {bad_k}");
     }
-
     // Offset inside header, misaligned, out-of-bounds, or overflowing.
     let bad_offsets = [0u64, HEAD as u64, offsets[0] as u64 + 4, u64::MAX - 15];
     for off in bad_offsets {
@@ -217,7 +190,6 @@ fn mixed_fits_validation() {
     let near_end = (past.len() - 64) as u64;
     past[MIX_TABLE + MIX_ROW..MIX_TABLE + MIX_ROW + 8].copy_from_slice(&near_end.to_le_bytes());
     assert!(!mix.fits(elems, &past));
-
     // Bad header geometry and side values.
     for (inp, out, side) in [
         (0u32, 128u32, 1u32),
@@ -231,19 +203,14 @@ fn mixed_fits_validation() {
         buf[4..8].copy_from_slice(&out.to_le_bytes());
         buf[8..12].copy_from_slice(&side.to_le_bytes());
         let target = 2usize.saturating_mul(inp as usize * out as usize);
-        assert!(
-            !mix.fits(target, &buf),
-            "accepted shape ({inp},{out},{side})"
-        );
+        assert!(!mix.fits(target, &buf), "accepted ({inp},{out},{side})");
     }
-
     // Zero or inflated matrix count.
     for bad_count in [0u32, 3, u32::MAX] {
         let mut buf = valid.clone();
         buf[HEAD..HEAD + 4].copy_from_slice(&bad_count.to_le_bytes());
         assert!(!mix.fits(elems, &buf), "accepted count {bad_count}");
     }
-
     // Shape-level checks reject same-total different-axes headers.
     assert!(mix.fits_shape(&[2, 128, 128], &valid));
     assert!(!mix.fits_shape(&[1, 256, 128], &valid));

@@ -1,4 +1,5 @@
 use crate::block::MXINT8;
+use crate::block_test::bits;
 use crate::form::{Form, named};
 use crate::mxint8_soa::{
     ALIGN, BLOCK, HEAD_BYTES, Mxint8Soa, pack_matrix, pack_mxint8, parse_header,
@@ -33,22 +34,13 @@ fn soa_matches_mxint8() {
         assert_eq!(soa, pack_matrix(&data, rows, cols));
         let h = parse_header(&soa).unwrap();
         assert_eq!((h.rows, h.cols, h.q_off), (rows, cols, HEAD_BYTES));
-        assert_eq!(
-            (h.q_off % ALIGN, h.s_off % ALIGN, soa.len() % ALIGN),
-            (0, 0, 0)
-        );
+        assert!([h.q_off, h.s_off, soa.len()].iter().all(|n| n % ALIGN == 0));
         assert!(Mxint8Soa.fits(rows * cols, &soa) && Mxint8Soa.fits_shape(&[rows, cols], &soa));
         assert!(Mxint8Soa.fits_shape(&[rows, cols], &Mxint8Soa.pack(&data)));
         assert_eq!(Mxint8Soa.count(&soa), Some(rows * cols));
         assert_eq!(unpack_mxint8(&soa), Some(raw_mx.clone()));
         let (want, got) = (MXINT8.unpack_all(&raw_mx), Mxint8Soa.unpack_all(&soa));
-        assert!(
-            got.len() == want.len()
-                && got
-                    .iter()
-                    .zip(&want)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-        );
+        assert_eq!(bits(&got), bits(&want));
         for idx in [0, 1, 31, 32, cols - 1, rows * cols - 1] {
             assert_eq!(Mxint8Soa.unpack(&soa, idx).to_bits(), want[idx].to_bits());
         }
@@ -72,10 +64,8 @@ fn soa_share_gemv() {
     let c_data: Vec<f32> = (0..rows)
         .flat_map(|r| data[r * cols + 64..r * cols + 256].iter().copied())
         .collect();
-    assert_eq!(
-        Mxint8Soa.unpack_all(&cs),
-        MXINT8.unpack_all(&MXINT8.pack(&c_data))
-    );
+    let c_ref = MXINT8.unpack_all(&MXINT8.pack(&c_data));
+    assert_eq!(Mxint8Soa.unpack_all(&cs), c_ref);
     let x: Vec<f32> = (0..cols)
         .map(|i| (((i * 17 + 5) % 97) as f32 - 48.0) / 32.0)
         .collect();
@@ -112,10 +102,8 @@ fn soa_bad_share() {
     }
     let bad = Mxint8Soa.share(&soa, [2, 32, 1], [usize::MAX - 31, 32]);
     assert!(Mxint8Soa.share(&soa, [1, 2, 32], [usize::MAX, 1]).is_none() && bad.is_none());
-    assert_eq!(
-        (Mxint8Soa.bytes(usize::MAX), Mxint8Soa.bytes(usize::MAX - 1)),
-        (usize::MAX, usize::MAX)
-    );
+    assert_eq!(Mxint8Soa.bytes(usize::MAX), usize::MAX);
+    assert_eq!(Mxint8Soa.bytes(usize::MAX - 1), usize::MAX);
     assert_eq!(Mxint8Soa.bytes_shape(&[usize::MAX, 2]), usize::MAX);
     assert_eq!(Mxint8Soa.bytes_shape(&[usize::MAX, 1]), usize::MAX);
     // Reject empty share dims exceeding u32::MAX.

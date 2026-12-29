@@ -2,15 +2,27 @@ use tessera_mem::{DType, Layout, Tensor};
 
 fn ref_offsets(layout: &Layout) -> Vec<usize> {
     let rank = layout.shape.len();
-    (0..layout.len())
-        .map(|mut flat| {
-            let mut at = 0;
-            for d in (0..rank).rev() {
-                at += (flat % layout.shape[d]) * layout.strides[d];
-                flat /= layout.shape[d];
-            }
-            at
-        })
+    let mut out = Vec::new();
+    for mut flat in 0..layout.len() {
+        let mut at = 0;
+        for d in (0..rank).rev() {
+            at += (flat % layout.shape[d]) * layout.strides[d];
+            flat /= layout.shape[d];
+        }
+        out.push(at);
+    }
+    out
+}
+
+fn strided(shape: Vec<usize>, strides: Vec<usize>) -> Layout {
+    Layout { shape, strides }
+}
+
+/// Values of a 0..n ramp read through `layout`, after `skip`.
+fn ramp(layout: &Layout, skip: usize) -> Vec<f32> {
+    ref_offsets(layout)
+        .into_iter()
+        .map(|i| (i + skip) as f32)
         .collect()
 }
 
@@ -20,27 +32,9 @@ fn contiguous_edges() {
     assert!(Layout::contiguous(vec![5]).is_contiguous());
     assert!(Layout::contiguous(vec![2, 0, 3]).is_contiguous());
     assert!(Layout::contiguous(vec![1, 4]).is_contiguous());
-    assert!(
-        !(Layout {
-            shape: vec![1, 4],
-            strides: vec![1, 1],
-        })
-        .is_contiguous()
-    );
-    assert!(
-        !(Layout {
-            shape: vec![2, 3],
-            strides: vec![3],
-        })
-        .is_contiguous()
-    );
-    assert!(
-        !(Layout {
-            shape: vec![2, 0, 3],
-            strides: vec![1, 3, 1],
-        })
-        .is_contiguous()
-    );
+    assert!(!strided(vec![1, 4], vec![1, 1]).is_contiguous());
+    assert!(!strided(vec![2, 3], vec![3]).is_contiguous());
+    assert!(!strided(vec![2, 0, 3], vec![1, 3, 1]).is_contiguous());
     assert!(Layout::contiguous(vec![2, 0, 3]).is_empty());
     assert!(!Layout::contiguous(vec![]).is_empty());
 }
@@ -50,15 +44,9 @@ fn offsets_match_reference() {
     let cases = vec![
         Layout::contiguous(vec![]),
         Layout::contiguous(vec![2, 0, 3]),
-        Layout {
-            shape: vec![5],
-            strides: vec![3],
-        },
+        strided(vec![5], vec![3]),
         Layout::contiguous(vec![2, 3]).permute(&[1, 0]),
-        Layout {
-            shape: vec![2, 1, 3, 2],
-            strides: vec![100, 999, 0, 7],
-        },
+        strided(vec![2, 1, 3, 2], vec![100, 999, 0, 7]),
         // Rank 6 exercises heap-backed odometer coordinates.
         Layout::contiguous(vec![2, 3, 2, 2, 2, 3]).permute(&[2, 0, 4, 1, 5, 3]),
     ];
@@ -86,26 +74,14 @@ fn packed_chunked_views() {
     let t = Tensor::f32(vec![2, 3, 4], data);
     // Permuted outer axes with contiguous inner row.
     let p = t.view().permute(&[1, 0, 2]);
-    let want: Vec<f32> = ref_offsets(&base.permute(&[1, 0, 2]))
-        .into_iter()
-        .map(|i| i as f32)
-        .collect();
-    assert_eq!(p.to_f32().unwrap(), want);
+    assert_eq!(p.to_f32().unwrap(), ramp(&base.permute(&[1, 0, 2]), 0));
     // Sliced along innermost axis, contiguous sub-rows.
     let s = t.view().slice(2, 1, 2);
     let (sl, skip) = base.slice(2, 1, 2);
-    let want_s: Vec<f32> = ref_offsets(&sl)
-        .into_iter()
-        .map(|i| (i + skip) as f32)
-        .collect();
-    assert_eq!(s.to_f32().unwrap(), want_s);
+    assert_eq!(s.to_f32().unwrap(), ramp(&sl, skip));
     // Permuted inner axis: non-contiguous unit chunks.
     let q = t.view().permute(&[2, 0, 1]);
-    let want_q: Vec<f32> = ref_offsets(&base.permute(&[2, 0, 1]))
-        .into_iter()
-        .map(|i| i as f32)
-        .collect();
-    assert_eq!(q.to_f32().unwrap(), want_q);
+    assert_eq!(q.to_f32().unwrap(), ramp(&base.permute(&[2, 0, 1]), 0));
     // Empty strided slice returns empty packed bytes.
     let z = Tensor::zeros(vec![2, 3, 4], DType::F32);
     assert!(z.view().slice(1, 0, 0).packed().unwrap().is_empty());

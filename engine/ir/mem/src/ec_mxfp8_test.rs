@@ -1,4 +1,5 @@
 use crate::block::MXFP8;
+use crate::block_test::bits;
 use crate::ec_mxfp8::{EcMxfp8, RAW_SENTINEL, pack_matrix, pack_mxfp8, parse_header};
 use crate::form::{Form, named};
 
@@ -18,36 +19,26 @@ fn gaussian_like(state: &mut u64) -> f32 {
     (sum - 3.0) * 0.04
 }
 
+fn weights(n: usize, state: &mut u64) -> Vec<f32> {
+    (0..n).map(|_| gaussian_like(state)).collect()
+}
+
 #[test]
 fn roundtrip_parity() {
     assert_eq!(named("ec_mxfp8").unwrap().name(), "ec_mxfp8");
     assert!(EcMxfp8.narrow());
     assert!(EcMxfp8.bytes_shape(&[256, 7168]) < (256 * 7168 * 104) / 100);
     let mut rng = 42u64;
-    for (rows, cols) in [
-        (4usize, 512usize),
-        (3, 1536),
-        (2, 7168),
-        (2, 7680),
-        (2, 8192),
-    ] {
-        let data: Vec<f32> = (0..rows * cols).map(|_| gaussian_like(&mut rng)).collect();
+    for (rows, cols) in [(4, 512), (3, 1536), (2, 7168), (2, 7680), (2, 8192)] {
+        let data = weights(rows * cols, &mut rng);
         let ref_raw = MXFP8.pack(&data);
         let packed = pack_matrix(&data, rows, cols);
         assert!(EcMxfp8.fits_shape(&[rows, cols], &packed));
         assert_eq!(EcMxfp8.count(&packed), Some(rows * cols));
         assert!(packed.len() <= EcMxfp8.bytes_shape(&[rows, cols]));
 
-        let ref_vals = MXFP8.unpack_all(&ref_raw);
-        let got_vals = EcMxfp8.unpack_all(&packed);
-        assert_eq!(ref_vals.len(), got_vals.len());
-        for (i, (&a, &b)) in ref_vals.iter().zip(&got_vals).enumerate() {
-            assert_eq!(
-                a.to_bits(),
-                b.to_bits(),
-                "mismatch at {i} for ({rows},{cols})"
-            );
-        }
+        let (want, got) = (MXFP8.unpack_all(&ref_raw), EcMxfp8.unpack_all(&packed));
+        assert_eq!(bits(&want), bits(&got), "({rows},{cols})");
         // Check compression ratio on realistic Gaussian weights.
         if cols >= 7168 {
             let ratio = (packed.len() as f64) / (ref_raw.len() as f64);
@@ -81,11 +72,8 @@ fn constant_and_raw() {
     let hdr = parse_header(&pu).unwrap();
     assert_eq!(pu[hdr.exp_off], RAW_SENTINEL);
     assert!(EcMxfp8.fits_shape(&[2, 512], &pu));
-    let ref_vals = MXFP8.unpack_all(&raw);
-    let got_vals = EcMxfp8.unpack_all(&pu);
-    for (i, (&a, &b)) in ref_vals.iter().zip(&got_vals).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "raw fallback mismatch at {i}");
-    }
+    let want = MXFP8.unpack_all(&raw);
+    assert_eq!(bits(&EcMxfp8.unpack_all(&pu)), bits(&want), "raw fallback");
 
     // E8M0 endpoints 0x00 and 0xFF match OCP E8M0 and CUDA.
     let mut edge = vec![0u8; raw_row];
@@ -116,8 +104,8 @@ fn constant_and_raw() {
 #[test]
 fn share_rows() {
     let mut rng = 99u64;
-    for (rows, cols, first, count) in [(6usize, 512usize, 2usize, 3usize), (4, 7680, 1, 2)] {
-        let data: Vec<f32> = (0..rows * cols).map(|_| gaussian_like(&mut rng)).collect();
+    for (rows, cols, first, count) in [(6, 512, 2, 3), (4, 7680, 1, 2)] {
+        let data = weights(rows * cols, &mut rng);
         let packed = pack_matrix(&data, rows, cols);
         let sliced = EcMxfp8
             .share(&packed, [1, rows, cols], [first, count])
@@ -126,29 +114,21 @@ fn share_rows() {
         assert_eq!(&packed[64..320], &sliced[64..320]);
         let want = EcMxfp8.unpack_all(&packed);
         let got = EcMxfp8.unpack_all(&sliced);
-        assert_eq!(got.len(), count * cols);
-        for (i, (&a, &b)) in want[first * cols..(first + count) * cols]
-            .iter()
-            .zip(&got)
-            .enumerate()
-        {
-            assert_eq!(a.to_bits(), b.to_bits(), "share mismatch at {i}");
-        }
+        assert_eq!(
+            bits(&got),
+            bits(&want[first * cols..(first + count) * cols])
+        );
     }
     let empty = pack_matrix(&[], 0, 512);
     assert!(EcMxfp8.fits_shape(&[0, 512], &empty));
-    let mut rng2 = 11u64;
-    let d: Vec<f32> = (0..2 * 512).map(|_| gaussian_like(&mut rng2)).collect();
-    let p = pack_matrix(&d, 2, 512);
+    let p = pack_matrix(&weights(2 * 512, &mut 11), 2, 512);
     let zero_share = EcMxfp8.share(&p, [1, 2, 512], [1, 0]).unwrap();
     assert!(EcMxfp8.fits_shape(&[0, 512], &zero_share));
 }
 
 #[test]
 fn rejects_malformed() {
-    let mut rng = 123u64;
-    let data: Vec<f32> = (0..2 * 512).map(|_| gaussian_like(&mut rng)).collect();
-    let base = pack_matrix(&data, 2, 512);
+    let base = pack_matrix(&weights(2 * 512, &mut 123), 2, 512);
     assert!(EcMxfp8.fits_shape(&[2, 512], &base));
 
     // Trailing garbage bytes must fail.
@@ -208,13 +188,11 @@ fn share_cols_and_par() {
     assert!(!EcMxfp8.shares(&[16, 8192], 1, 256));
     let mut rng = 777u64;
     let (rows, cols) = (4usize, 8192usize);
-    let data: Vec<f32> = (0..rows * cols).map(|_| gaussian_like(&mut rng)).collect();
-    let packed = pack_matrix(&data, rows, cols);
+    let packed = pack_matrix(&weights(rows * cols, &mut rng), rows, cols);
     let whole = EcMxfp8.unpack_all(&packed);
     for (first, count) in [(0usize, 2048usize), (512, 2048), (6144, 2048)] {
-        let part = EcMxfp8
-            .share(&packed, [rows, cols, 1], [first, count])
-            .expect("axis-1 slice");
+        let part = EcMxfp8.share(&packed, [rows, cols, 1], [first, count]);
+        let part = part.expect("axis-1 slice");
         assert!(EcMxfp8.fits_shape(&[rows, count], &part));
         let got = EcMxfp8.unpack_all(&part);
         for r in 0..rows {
@@ -226,14 +204,13 @@ fn share_cols_and_par() {
     }
     // Exercise parallel multi-row packer (`>= 262_144` elements).
     let (pr, pc) = (64usize, 4096usize);
-    let big: Vec<f32> = (0..pr * pc).map(|_| gaussian_like(&mut rng)).collect();
-    let raw = MXFP8.pack(&big);
+    let raw = MXFP8.pack(&weights(pr * pc, &mut rng));
     let p_ec = pack_mxfp8(&raw, pr, pc);
     assert!(EcMxfp8.fits_shape(&[pr, pc], &p_ec));
     let want = MXFP8.unpack_all(&raw);
-    let got = EcMxfp8.unpack_all(&p_ec);
-    assert_eq!(want.len(), got.len());
-    for (i, (&a, &b)) in want.iter().zip(&got).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "par mismatch at {i}");
-    }
+    assert_eq!(
+        bits(&EcMxfp8.unpack_all(&p_ec)),
+        bits(&want),
+        "parallel packer"
+    );
 }

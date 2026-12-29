@@ -10,30 +10,19 @@ fn blocks_round_trip() {
     let data: Vec<f32> = (0..128)
         .map(|i| ((i * 37) % 23) as f32 * 0.01 - 0.1)
         .collect();
-    let forms = [
-        (&Q8_0 as &dyn Form, 0.005),
-        (&Q4_0, 0.07),
-        (&NVFP4, 0.17),
-        (&NVFP4_G16, 0.17),
-        (&MXFP8, 0.07),
-        (&MXINT8, 0.01),
-        (&MXFP4, 0.17),
-        (&INT4_G32, 0.07),
-        (&INT4_G128, 0.07),
-        (&INT2_G32, 0.35),
-        (&INT8_G16, 0.005),
-        (&INT8_G64, 0.005),
-        (&INT8_G128, 0.005),
+    let forms: [&dyn Form; 13] = [
+        &Q8_0, &Q4_0, &NVFP4, &NVFP4_G16, &MXFP8, &MXINT8, &MXFP4, &INT4_G32, &INT4_G128,
+        &INT2_G32, &INT8_G16, &INT8_G64, &INT8_G128,
     ];
-    for (form, share) in forms {
-        let back = form.roundtrip(&data);
+    // Each form's share, in the order of `forms`.
+    let shares = [
+        0.005, 0.07, 0.17, 0.17, 0.07, 0.01, 0.17, 0.07, 0.07, 0.35, 0.005, 0.005, 0.005,
+    ];
+    for (form, share) in forms.into_iter().zip(shares) {
+        let (back, name) = (form.roundtrip(&data), form.name());
         let top = data.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         for (x, y) in data.iter().zip(&back) {
-            assert!(
-                (x - y).abs() <= top * share,
-                "{}: {x} came back {y}",
-                form.name()
-            );
+            assert!((x - y).abs() <= top * share, "{name}: {x} came back {y}");
         }
         let bytes = form.pack(&data);
         assert_eq!(bytes.len(), form.bytes(128));
@@ -41,37 +30,18 @@ fn blocks_round_trip() {
         let x: Vec<f32> = (0..128).map(|i| (i % 7) as f32 - 3.0).collect();
         let want: f32 = (0..128).map(|i| x[i] * form.unpack(&bytes, i)).sum();
         let got = form.dot(&x, &bytes, 0);
-        assert!(
-            (got - want).abs() <= 1e-4,
-            "{}: {got} for {want}",
-            form.name()
-        );
+        assert!((got - want).abs() <= 1e-4, "{name}: {got} for {want}");
     }
-    assert_eq!(
-        (Q8_0.bytes(64), Q4_0.bytes(64), NVFP4.bytes(64)),
-        (68, 36, 40)
-    );
-    assert_eq!(
-        (
-            MXFP8.bytes(64),
-            MXINT8.bytes(64),
-            MXFP4.bytes(64),
-            INT4_G128.bytes(128)
-        ),
-        (66, 66, 34, 66)
-    );
-    assert_eq!(
-        (Q4_0.elements(36), NVFP4.offset(32), NVFP4.offset(0)),
-        (64, 22, 0)
-    );
-    assert_eq!(
-        (
-            NVFP4_G16.bytes(64),
-            NVFP4_G16.offset(32),
-            NVFP4_G16.offset(0)
-        ),
-        (36, 18, 0)
-    );
+    let b64: [&dyn Form; 7] = [&Q8_0, &Q4_0, &NVFP4, &NVFP4_G16, &MXFP8, &MXINT8, &MXFP4];
+    assert_eq!(b64.map(|f| f.bytes(64)), [68, 36, 40, 36, 66, 66, 34]);
+    assert_eq!((INT4_G128.bytes(128), Q4_0.elements(36)), (66, 64));
+    assert_eq!((NVFP4.offset(32), NVFP4.offset(0)), (22, 0));
+    assert_eq!((NVFP4_G16.offset(32), NVFP4_G16.offset(0)), (18, 0));
+}
+
+/// Each value's bits, so NaN and -0.0 compare exactly.
+pub(crate) fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
 }
 
 /// A part decodes as the same elements of the whole.
@@ -143,12 +113,8 @@ fn pack_and_dot_edges() {
         for i in 0..128 {
             assert_eq!(form.unpack(&packed, i), 0.0, "{} zero {i}", form.name());
         }
-        assert_eq!(
-            form.dot(&zeros, &packed, 0),
-            0.0,
-            "{} zero dot",
-            form.name()
-        );
+        let dot = form.dot(&zeros, &packed, 0);
+        assert_eq!(dot, 0.0, "{} zero dot", form.name());
     }
     // Partial trailing blocks and non-zero block offsets match unpack.
     let data: Vec<f32> = (0..165)
@@ -164,11 +130,10 @@ fn pack_and_dot_edges() {
             .enumerate()
             .map(|(i, xi)| xi * form.unpack(&packed, at + i))
             .sum();
-        let got = form.dot(tail, &packed, at);
+        let (got, name) = (form.dot(tail, &packed, at), form.name());
         assert!(
             (got - want).abs() <= 1e-3,
-            "{} offset tail: {got} vs {want}",
-            form.name()
+            "{name} offset tail: {got} vs {want}"
         );
     }
     // Symmetric nibble scale preserves first-occurrence sign on ties.

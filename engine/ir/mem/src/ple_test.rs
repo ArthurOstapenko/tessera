@@ -8,19 +8,12 @@ use tessera_graph::Bf16;
 #[test]
 fn fp8_row_bf16_exact() {
     assert_eq!(FP8_ROW96_BF16.bytes(4096 * 6144), 25_690_112);
-    assert_eq!(
-        (FP8_ROW96_BF16.offset(6144), FP8_ROW96_BF16.elements(6272)),
-        (6272, 6144)
-    );
+    assert_eq!(FP8_ROW96_BF16.offset(6144), 6272);
+    assert_eq!(FP8_ROW96_BF16.elements(6272), 6144);
     assert_eq!(fp8_row_form(96).and_then(fp8_row_dim), Some(96));
-    assert_eq!(
-        (
-            FP8_ROW4_BF16.bytes(4),
-            FP8_ROW64_BF16.bytes(64),
-            FP8_ROW128_BF16.bytes(128)
-        ),
-        (6, 66, 130)
-    );
+    assert_eq!(FP8_ROW4_BF16.bytes(4), 6);
+    assert_eq!(FP8_ROW64_BF16.bytes(64), 66);
+    assert_eq!(FP8_ROW128_BF16.bytes(128), 130);
     let fmt = PleRowFormat::Fp8RowScale { stride: 128 };
     let mut want = vec![0.0f32; 96];
     for sc in [-1.5f32, -0.001_953_125, -0.0, 0.0, 1e-20, 0.075, 1.0, 42.0] {
@@ -35,11 +28,8 @@ fn fp8_row_bf16_exact() {
             let got = FP8_ROW96_BF16.unpack_all(&raw);
             for i in 0..96 {
                 let (a, b, c) = (want[i], got[i], FP8_ROW96_BF16.unpack(&raw, i));
-                assert!(if a.is_nan() {
-                    b.is_nan() && c.is_nan()
-                } else {
-                    a.to_bits() == b.to_bits() && a.to_bits() == c.to_bits()
-                });
+                let nan = a.is_nan() && b.is_nan() && c.is_nan();
+                assert!(nan || (a.to_bits() == b.to_bits() && a.to_bits() == c.to_bits()));
             }
         }
     }
