@@ -1,7 +1,8 @@
 use super::Context;
 use super::context::ComputePipeline;
-use crate::device::Device;
+use crate::device::{Device, DeviceBuffer};
 use crate::launch::{KernelArgs, Launch};
+use tessera_mem::Backing;
 
 const SRC: &str = "\
 #include <metal_stdlib>
@@ -21,9 +22,6 @@ fn with_metal(f: impl FnOnce(Context)) {
 /// Pinned and registered host memory work via GPU addresses.
 #[test]
 fn pin_round_trip() {
-    use crate::device::DeviceBuffer;
-    use tessera_mem::Backing;
-
     with_metal(|ctx| {
         let mut buf = DeviceBuffer::pinned(&ctx, 16).expect("pin");
         assert_ne!(buf.device_ptr(), 0);
@@ -57,14 +55,8 @@ kernel void inc(constant ulong& dst_addr [[buffer(0)]],
         ctx.finish().expect("finish");
         let mut bytes = [0u8; 16];
         buf.read_bytes(&mut bytes).expect("read");
-        let out: Vec<f32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect();
-        assert_eq!(out, [2.0, 5.0, 8.0, 11.0]);
+        let (out, _) = bytes.as_chunks::<4>();
+        assert_eq!(out, [2.0f32, 5.0, 8.0, 11.0].map(f32::to_le_bytes));
         ctx.unregister(host.as_mut_ptr().cast());
     });
 }
@@ -175,9 +167,6 @@ fn graph_replay_chunked() {
 /// Capture guards, mode flips, and mixed replay paths work.
 #[test]
 fn graph_capture_guards() {
-    use crate::device::DeviceBuffer;
-    use tessera_mem::Backing;
-
     let Ok(ctx) = Context::new() else { return };
     let kernel = ctx.compile_kernel(CHAIN_SRC, "add_one").expect("compile");
     let ptr = ctx.alloc(16).expect("alloc");
@@ -289,10 +278,9 @@ fn graph_replay_tuned_chunks() {
 
 #[test]
 fn metal_queue_fence() {
-    use crate::device::{DeviceBuffer, QueueFence};
+    use crate::device::QueueFence;
     use objc2_metal::{MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
     use std::sync::Arc;
-    use tessera_mem::Backing;
 
     let Ok(ctx) = Context::new() else { return };
     let f = Arc::new(QueueFence::new());
@@ -382,6 +370,14 @@ fn async_zero_ordering() {
         assert!(ctx.replay(&g).is_ok() && ctx.zero(tmp, 16).is_ok());
         ctx.free(tmp);
         assert!(ctx.finish().unwrap().is_some());
+        // A pinned zero ends before a direct host write.
+        let (mut pin, mut got) = (DeviceBuffer::pinned(&ctx, 4).unwrap(), [0u8; 4]);
+        add_step(&ctx, &k, p, 1.0).unwrap();
+        pin.zero().unwrap();
+        pin.upload(0, &[7; 4]).unwrap();
+        ctx.finish().unwrap();
+        pin.download(0, &mut got).unwrap();
+        assert_eq!(got, [7; 4]);
         ctx.free(p);
     });
 }

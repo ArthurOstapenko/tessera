@@ -459,6 +459,9 @@ impl Context {
                     return Ok(false);
                 }
                 Some((sb, soff, same))
+            } else if allocs.by_host.values().any(|&b| b == db.gpuAddress()) {
+                // Direct host writes do not wait for this queue.
+                return Ok(false);
             } else {
                 None
             };
