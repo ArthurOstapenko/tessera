@@ -2,77 +2,23 @@
 
 #[cfg(test)]
 mod responses_test;
+mod store;
+#[cfg(test)]
+mod store_test;
 mod stream;
 
 use crate::answer::{AskHold, ask, budget, force_prefix, sampling, sender};
 use crate::http::{Body, Peer, Request, Response};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, next_id, paths, refuse};
 use crate::{CancelGuard, Model, Slot, thinking_budget, with_model};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::error::Error;
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, mpsc};
+pub use store::{MemoryStore, ResponseStore, StoreError, StoredResponse};
 use stream::Meta;
 use tessera_chat::{FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
 use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice, ToolSpec};
-
-/// Error returned by a response store backend.
-pub type StoreError = Box<dyn Error + Send + Sync>;
-
-/// One stored response and its accumulated input items.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct StoredResponse {
-    pub id: String,
-    pub response: Value,
-    pub input_items: Vec<Value>,
-}
-
-/// Pluggable backend for `/v1/responses` session storage.
-pub trait ResponseStore: Send + Sync {
-    /// Saves or replaces a record by `record.id`.
-    fn save(&self, record: StoredResponse) -> Result<(), StoreError>;
-
-    /// Returns the stored record for `id`, if present.
-    fn get(&self, id: &str) -> Result<Option<StoredResponse>, StoreError>;
-
-    /// Removes the record for `id` and reports presence.
-    fn delete(&self, id: &str) -> Result<bool, StoreError>;
-}
-
-/// In-memory response store for one server process.
-#[derive(Default)]
-pub struct MemoryStore {
-    entries: RwLock<HashMap<String, StoredResponse>>,
-}
-
-impl ResponseStore for MemoryStore {
-    fn save(&self, record: StoredResponse) -> Result<(), StoreError> {
-        let mut map = self
-            .entries
-            .write()
-            .map_err(|_| "response store lock poisoned")?;
-        map.insert(record.id.clone(), record);
-        Ok(())
-    }
-
-    fn get(&self, id: &str) -> Result<Option<StoredResponse>, StoreError> {
-        let map = self
-            .entries
-            .read()
-            .map_err(|_| "response store lock poisoned")?;
-        Ok(map.get(id).cloned())
-    }
-
-    fn delete(&self, id: &str) -> Result<bool, StoreError> {
-        let mut map = self
-            .entries
-            .write()
-            .map_err(|_| "response store lock poisoned")?;
-        Ok(map.remove(id).is_some())
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
