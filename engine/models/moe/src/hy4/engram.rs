@@ -1,10 +1,10 @@
 //! Engram n-gram gated injection into HY4 hyper-streams.
 
 use super::{Config, ENGRAM_DIM, ENGRAM_EPS, ENGRAM_HEAD_DIM, ENGRAM_HEADS, HC};
-use tessera_models_core::shared::{cat, declare_parts, part};
+use tessera_models_core::shared::{cat, part};
 use tessera_trace::DimName::Hidden;
 use tessera_trace::{
-    Act, DType, DimExpr, Linear, Model, Norm, PathSeg, Shape, Tensor, TensorType, Vector,
+    Act, DType, DimExpr, Linear, Model, PathSeg, Shape, Tensor, TensorType, Vector,
 };
 
 /// Engram n-gram gated injection into hyper-streams.
@@ -12,38 +12,40 @@ pub(super) struct EngramBlock {
     head_norms: Tensor,
     val_w: Linear,
     val_b: Vector,
-    key_w: Vec<Linear>,
-    key_b: Vec<Vector>,
-    norm_key: Vec<Norm>,
-    norm_query: Vec<Norm>,
+    key_w: Linear,
+    key_b: Tensor,
+    norm_key: Tensor,
+    norm_query: Tensor,
     pre_gamma: Vector,
-    hc_scales: Vec<Vector>,
+    hc_scales: Tensor,
 }
 
 impl EngramBlock {
-    pub(super) fn declare(m: &Model, p: &mut Vec<PathSeg>, c: &Config) -> Self {
+    pub(super) fn declare(m: &Model, p: &mut Vec<PathSeg>, _c: &Config) -> Self {
         let hid: DimExpr = Hidden.into();
         let edim: DimExpr = ENGRAM_DIM.into();
-        let hc = c.hc_mult as usize;
-        p.push(PathSeg::Field("head_norms".into()));
-        let head_norms = m.weight(
-            p,
-            TensorType::new(
-                Shape(vec![ENGRAM_HEADS.into(), ENGRAM_HEAD_DIM.into()]),
-                DType::F32,
-            ),
-        );
-        p.pop();
+        let wt = |m: &Model, p: &mut Vec<PathSeg>, name: &str, shape: Vec<DimExpr>| {
+            p.push(PathSeg::Field(name.into()));
+            let t = m.weight(p, TensorType::new(Shape(shape), DType::F32));
+            p.pop();
+            t
+        };
+        let hc_hid = || vec![HC.into(), Hidden.into()];
         Self {
-            head_norms,
+            head_norms: wt(
+                m,
+                p,
+                "head_norms",
+                vec![ENGRAM_HEADS.into(), ENGRAM_HEAD_DIM.into()],
+            ),
             val_w: part(m, p, "val_w", &[edim.clone(), hid.clone()]),
             val_b: part(m, p, "val_b", std::slice::from_ref(&hid)),
-            key_w: declare_parts(m, p, "key_w", hc, &[edim, hid.clone()]),
-            key_b: declare_parts(m, p, "key_b", hc, std::slice::from_ref(&hid)),
-            norm_key: declare_parts(m, p, "norm_key", hc, std::slice::from_ref(&hid)),
-            norm_query: declare_parts(m, p, "norm_query", hc, std::slice::from_ref(&hid)),
-            pre_gamma: part(m, p, "pre_gamma", std::slice::from_ref(&hid)),
-            hc_scales: declare_parts(m, p, "hc_scales", hc, &[hid]),
+            key_w: part(m, p, "key_w", &[edim, HC * Hidden]),
+            key_b: wt(m, p, "key_b", hc_hid()),
+            norm_key: wt(m, p, "norm_key", hc_hid()),
+            norm_query: wt(m, p, "norm_query", hc_hid()),
+            pre_gamma: part(m, p, "pre_gamma", &[hid]),
+            hc_scales: wt(m, p, "hc_scales", hc_hid()),
         }
     }
 
@@ -65,37 +67,33 @@ impl EngramBlock {
         let val = emb.matmul(&self.val_w).add_vector(&self.val_b);
         let main_sig = val.rms(ENGRAM_EPS).mul_vector(&self.pre_gamma);
 
-        let flat = cat(lead, [Hidden.into()]);
-        let scalar = cat(lead, [1u64.into()]);
+        let hc_shape = cat(lead, [HC.into(), Hidden.into()]);
+        let key = emb.matmul(&self.key_w).reshape(hc_shape).add(&self.key_b);
+        let key_n = key.rms(ENGRAM_EPS).mul(&self.norm_key);
+        let q_n = hyper.rms(ENGRAM_EPS).mul(&self.norm_query);
         let scale = (c.stack.hidden as f32).sqrt();
-        let mut joined: Option<Tensor> = None;
-        for hc in 0..c.hc_mult as usize {
-            let key = emb.matmul(&self.key_w[hc]).add_vector(&self.key_b[hc]);
-            let key_n = key.rms_norm(&self.norm_key[hc], ENGRAM_EPS);
-            let h_hc = hyper.slice(axis, hc as u64, 1u64).reshape(flat.clone());
-            let q_n = h_hc.rms_norm(&self.norm_query[hc], ENGRAM_EPS);
-            let gate = key_n
-                .mul(&q_n)
-                .mean(axis)
-                .scale(scale)
-                .act(Act::SignedSqrt)
-                .act(Act::Sigmoid)
-                .reshape(scalar.clone())
-                .expand(axis, Hidden);
-            let branch = main_sig.mul_vector(&self.hc_scales[hc]);
-            let delta = main_sig.mul(&gate).add(&branch);
-            let out = match vis_mask {
-                Some(mask) => h_hc.add(&delta.mul(mask)),
-                None => h_hc.add(&delta),
-            };
-            joined = Some(match joined {
-                None => out,
-                Some(prev) => prev.concat(&out),
-            });
+        let gate = key_n
+            .mul(&q_n)
+            .mean(axis + 1)
+            .scale(scale)
+            .act(Act::SignedSqrt)
+            .act(Act::Sigmoid)
+            .reshape(cat(lead, [HC.into(), 1u64.into()]))
+            .expand(axis + 1, Hidden);
+        let main_exp = main_sig
+            .reshape(cat(lead, [1u64.into(), Hidden.into()]))
+            .expand(axis, HC);
+        let branch = main_exp.mul(&self.hc_scales);
+        let delta = main_exp.mul(&gate).add(&branch);
+        match vis_mask {
+            Some(mask) => {
+                let mask_exp = mask
+                    .reshape(cat(lead, [1u64.into(), Hidden.into()]))
+                    .expand(axis, HC);
+                hyper.add(&delta.mul(&mask_exp))
+            }
+            None => hyper.add(&delta),
         }
-        joined
-            .expect("hc_mult > 0")
-            .reshape(cat(lead, [HC.into(), Hidden.into()]))
     }
 }
 

@@ -18,7 +18,7 @@ use crate::cost::Device;
 use crate::error::Uncovered;
 use crate::form;
 use crate::pack_shape;
-use crate::rule::{Read, Rule, linked};
+use crate::rule::{Read, Rule, RuleBuckets, linked};
 use crate::tree::{T, Term, Tree, Wants};
 use crate::{Error, Unsupported};
 use std::collections::{BTreeSet, HashMap};
@@ -63,7 +63,7 @@ pub(crate) fn select_with(
     let rules = device.rules();
     linked(&rules)?;
     let (parts, rank) = (device.division(), device.rank);
-    let mut tree = Tree::upto(
+    let mut tree = Tree::upto_with_knobs(
         g,
         entry,
         wants,
@@ -73,6 +73,7 @@ pub(crate) fn select_with(
         device.kept,
         &parts,
         rank,
+        &device.knobs,
     )?
     .with_compute(device.compute);
     tree.config = device.config.clone();
@@ -124,21 +125,45 @@ pub(crate) fn select_with(
     let zone_count = cover::zones(device).len();
     let has = |r: &&'static Rule| backend.is_none_or(|b| !r.propose.lacks().contains(&b));
     let gpu_rules: Vec<&'static Rule> = rules.iter().copied().filter(has).collect();
+    let (all_buckets, gpu_buckets) = (
+        RuleBuckets::build(&rules, &rules),
+        RuleBuckets::build(&gpu_rules, &rules),
+    );
+    let favorite = rules.iter().copied().find(|r| device.favors(r.name));
+    let streams = device.streams(tree.weight_bytes(&device.pins));
+    let weight_spans = if streams {
+        (0..tree.len() as u32)
+            .map(|i| {
+                tree.weighed(T(i))
+                    .then(|| tree.weight_span(T(i), &device.pins))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let fav_memo =
+        std::cell::RefCell::new(vec![0u8; usize::from(favorite.is_some()) * tree.len() * 3]);
+    let offered_seen = vec![false; rules.len()];
     let mut cover = Cover {
         tree: &tree,
         device,
-        favorite: rules.iter().copied().find(|r| device.favors(r.name)),
+        favorite,
         rules,
         gpu_rules,
+        all_buckets,
+        gpu_buckets,
         zone_count,
         best: (0..tree.len() * zone_count).map(|_| None).collect(),
         wanted: vec![Vec::new(); tree.len()],
         bare: Vec::new(),
-        streams: device.streams(tree.weight_bytes(&device.pins)),
+        streams,
+        weight_spans,
+        fav_memo,
         labels,
         priced: explain.then(HashMap::new),
         trace: trace::sink().map(|_| trace::Trace::default()),
         offered: BTreeSet::new(),
+        offered_seen,
     };
     for (t, _) in &tree.outputs {
         cover.wanted[t.0 as usize].push(EDGE);
@@ -221,12 +246,12 @@ pub(crate) fn select_with(
         .filter(|en| en.kind == tessera_graph::EntryKind::Step);
     e.out.split_kept = steps.count() > 1 || crate::tree::yoco_tail(tree.g, entry) > 0;
     e.out.offered = std::mem::take(&mut cover.offered);
-    for (port, (len, shape, dtype)) in tree.ports.iter().enumerate() {
+    for (port, (len, shape, form)) in tree.ports.iter().enumerate() {
         let val = e.value(
             *len,
             Home::Input(port as u32),
             EDGE,
-            tessera_codegen::form::of(*dtype),
+            *form,
             pack_shape(shape, *len),
         );
         e.out.inputs.push(val);
@@ -416,4 +441,52 @@ fn emit_choice(
         }
     }
     Ok(own)
+}
+
+/// Concise human description of tree node `t`.
+pub(crate) fn site_label(tree: &Tree<'_>, t: T) -> String {
+    let n = tree.node(t);
+    match &n.term {
+        Term::Op(tessera_graph::Op::Matmul) => {
+            let (x, w) = (tree.node(n.args[0]), tree.node(n.args[1]));
+            format!("matmul {:?} x {:?} ({})", x.shape, w.shape, w.form.name())
+        }
+        Term::Op(tessera_graph::Op::Attend(a)) => {
+            let q = tree.node(n.args[0]);
+            let k = tree.node(n.args[1]);
+            let kind = match (a.ragged, a.picked) {
+                (true, true) => "attend ragged+listed",
+                (true, false) => "attend ragged",
+                (false, true) => "attend listed",
+                (false, false) => "attend",
+            };
+            format!("{kind} {:?} k={:?} ({})", q.shape, k.shape, k.form.name())
+        }
+        Term::Op(op) => format!("{op:?} {:?} ({})", n.shape, n.form.name()),
+        Term::Stage(s) => format!("{s:?} {:?} ({})", n.shape, n.form.name()),
+        Term::Leaf(_) => format!("leaf {:?} ({})", n.shape, n.form.name()),
+    }
+}
+
+/// Stable graph location for `t`: region, weight, and node id.
+pub(crate) fn graph_site(tree: &Tree<'_>, labels: Option<&[String]>, t: T) -> String {
+    let n = tree.node(t);
+    let id = n.from.0;
+    let region = labels
+        .filter(|_| !tree.g.regions.is_empty())
+        .and_then(|l| l.get(id as usize))
+        .map(String::as_str);
+    let weight = n.args.iter().find_map(|&a| match tree.node(a).term {
+        Term::Leaf(Home::Weight(w) | Home::Part(w, _)) => {
+            let p = &tree.g.weights[w as usize].path;
+            (!p.is_empty()).then(|| tessera_graph::PathSeg::dotted(p))
+        }
+        _ => None,
+    });
+    match (region, weight) {
+        (Some(r), Some(w)) => format!("{r}:{w}@n{id}"),
+        (Some(r), None) => format!("{r}@n{id}"),
+        (None, Some(w)) => format!("{w}@n{id}"),
+        (None, None) => format!("n{id}"),
+    }
 }

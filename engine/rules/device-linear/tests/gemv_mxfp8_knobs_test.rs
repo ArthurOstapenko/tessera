@@ -39,18 +39,34 @@ fn mxfp8_knobs_lower() {
     let grid = |a, t| Some(Shape::grid((a, 1), t));
     let p_def = gemv_step(&g_wide, &dev, "tessera_gemv_mxfp8", grid(3072 / 8, 256));
     let no_def = |n| !p_def.contains(&format!("GEMV_MXFP8_{n}"));
-    assert!(no_def("WARPS") && no_def("PREFETCH") && no_def("UNROLL"));
+    assert!(
+        no_def("WARPS")
+            && no_def("PREFETCH")
+            && no_def("UNROLL")
+            && no_def("DIRECT_X")
+            && no_def("L2_PF")
+    );
     assert!(p_def.contains("#define GEMV_MXFP8_LOAD 1"));
-    let sp = "warps=4 narrow_max_n=1024 narrow_warps=2 prefetch=0 load_hint=1 unroll=4";
+    let sp = "warps=4 narrow_max_n=1024 narrow_warps=2 prefetch=0 direct_x=1 l2_prefetch=2 load_hint=1 unroll=4";
     for s in sp.split(' ').chain(["min_blocks=4"]) {
         dev.knobs.parse(&format!("fast_gemv_mxfp8:{s}")).unwrap();
     }
     let w4 = "tessera_gemv_mxfp8_w4_f32_f32";
     let w2 = "tessera_gemv_mxfp8_w2_f32_f32";
     let pw = gemv_step(&g_wide, &dev, w4, grid(3072 / 4, 128));
-    for kv in ["WARPS 4", "PREFETCH 0", "LOAD 1", "UNROLL 4", "BLK 4"] {
+    for kv in [
+        "WARPS 4",
+        "PREFETCH 0",
+        "DIRECT_X 1",
+        "L2_PF 2",
+        "LOAD 1",
+        "UNROLL 4",
+        "BLK 4",
+    ] {
         assert!(pw.contains(&format!("#define GEMV_MXFP8_{kv}")));
     }
+    let st_dx = &lower(&g_wide, 0, &[(Rows, 1)], &dev).unwrap().steps[0];
+    assert_eq!(st_dx.kernel.needs().group_bytes, 4 * 268 * 4);
     let gn = linear(&[Dim::bounded(Rows, 64)], 2304, 384);
     assert!(gemv_step(&gn, &dev, w2, grid(384 / 2, 64)).contains("#define GEMV_MXFP8_WARPS 2"));
     let mut dev8 = mxfp8_dev(cuda_platform());

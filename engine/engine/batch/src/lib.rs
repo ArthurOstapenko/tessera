@@ -476,40 +476,48 @@ impl<'a, H: Host> Batch<'a, H> {
     /// Resumes paused answers, then admits waiting ones.
     fn admit(&mut self) -> Result<(), Error> {
         while let Some(front) = self.paused.front() {
-            let tokens: Vec<u32> = front.pending.iter().copied().collect();
-            let has_vis = front.request.visual.is_some();
-            let prompt_lp = front.request.prompt_logprobs.is_some();
-            if let Some(need) = self
+            if self.kept.is_none() && self.free.is_empty() {
+                return Ok(());
+            }
+            let (len, has_vis, prompt_lp) = (
+                front.pending.len(),
+                front.request.visual.is_some(),
+                front.request.prompt_logprobs.is_some(),
+            );
+            if let Some(n) = self
                 .kept
                 .as_ref()
-                .and_then(|k| k.grow_needed_for_admit(tokens.len()))
+                .and_then(|k| k.grow_needed_for_admit(len))
             {
-                self.best_effort_grow(need)?;
+                self.best_effort_grow(n)?;
             }
             let exact = self.exact_reuse();
-            let limit = match (self.engine.stateful() && !exact) || has_vis || prompt_lp {
-                true => 0,
-                false => tokens.len().saturating_sub(1),
+            let limit = if (self.engine.stateful() && !exact) || has_vis || prompt_lp {
+                0
+            } else {
+                len.saturating_sub(1)
             };
+            let tokens = self.paused.front_mut().unwrap().pending.make_contiguous();
             let placed = match &mut self.kept {
-                Some(kept) if exact => kept.admit_exact_snap(&tokens, limit),
-                Some(kept) => kept
-                    .admit(&tokens, limit)
-                    .map(|(s, k)| ExactAdopt::plain(s, k)),
+                Some(k) if exact => k.admit_exact_snap(tokens, limit),
+                Some(k) => k.admit(tokens, limit).map(|(s, n)| ExactAdopt::plain(s, n)),
                 None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
             };
             let Some(ad) = placed else {
                 return Ok(());
             };
-            let skip = self.adopt(&ad, &tokens[..limit], limit)?;
             let mut seq = self.paused.pop_front().expect("a paused answer");
-            seq.slot = ad.slot;
+            let skip = match self.adopt(&ad, &seq.pending.make_contiguous()[..limit], limit) {
+                Ok(skip) => skip,
+                Err(e) => {
+                    self.paused.push_front(seq);
+                    return Err(e);
+                }
+            };
+            seq.marks = self.plan_marks(seq.pending.make_contiguous(), skip, &seq.request);
+            (seq.slot, seq.fed, seq.start_pos) = (ad.slot, skip, skip);
             seq.snaps = SnapTrack::adopted(ad.snaps, ad.restored);
-            seq.history = tokens[..skip].to_vec();
-            seq.pending = tokens[skip..].iter().copied().collect();
-            seq.fed = skip;
-            seq.start_pos = skip;
-            seq.marks = self.plan_marks(&tokens, skip, &seq.request);
+            seq.history = seq.pending.drain(..skip).collect();
             self.coalesce_cuts[ad.slot as usize].clear();
             self.slot_floor[ad.slot as usize] = 0;
             self.engine
@@ -656,9 +664,11 @@ impl<'a, H: Host> Batch<'a, H> {
 
     /// Queues an answer to feed again from its first token.
     fn pause(&mut self, mut seq: Seq) {
-        let mut all = std::mem::take(&mut seq.history);
-        let written = all.len();
-        let kept_tokens = all.clone();
+        let (mut all, kept_on) = (
+            std::mem::take(&mut seq.history),
+            self.kept.is_some() || self.engine.has_kv_store(),
+        );
+        let (written, kept_tokens) = (all.len(), if kept_on { all.clone() } else { Vec::new() });
         all.extend(seq.pending.drain(..));
         let snaps = std::mem::take(&mut seq.snaps).into_snaps();
         self.release_slot(

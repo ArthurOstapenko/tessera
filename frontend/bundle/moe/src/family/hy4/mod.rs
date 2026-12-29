@@ -160,22 +160,8 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
                 &mut rules,
                 &ep,
                 &src,
-                "head_norms=lookup_per_head_norms.{} val_w=value_proj val_b=value_proj.bias pre_gamma=unified_pre_gamma",
+                "head_norms=lookup_per_head_norms.{} val_w=value_proj val_b=value_proj.bias pre_gamma=unified_pre_gamma key_w=key_projs.{} key_b=key_projs.{}.bias norm_key=norm_key.{} norm_query=norm_query.{} hc_scales=unified_per_hc_scales.{}",
             );
-            for hc in 0..c.hc_mult as usize {
-                for (f, s) in [
-                    ("key_w", "key_projs"),
-                    ("norm_key", "norm_key"),
-                    ("norm_query", "norm_query"),
-                    ("hc_scales", "unified_per_hc_scales"),
-                ] {
-                    rules.push((format!("{ep}.{f}.{hc}"), format!("{src}.{s}.{hc}")));
-                }
-                rules.push((
-                    format!("{ep}.key_b.{hc}"),
-                    format!("{src}.key_projs.{hc}.bias"),
-                ));
-            }
         }
         let ap = if c.swa_pattern[l] {
             let p = format!("swa.{si}");

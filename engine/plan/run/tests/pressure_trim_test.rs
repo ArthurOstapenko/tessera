@@ -1,4 +1,4 @@
-//! Rank-synced pressure trim, error agreement, and SharedSum lifecycle tests.
+//! Rank open, pressure trim, error agreement and SharedSum lifecycle tests.
 
 use std::sync::{
     Arc,
@@ -6,9 +6,11 @@ use std::sync::{
 };
 use std::{cell::Cell, ops::Range, rc::Rc};
 use tessera_engine_comm::Transport;
+use tessera_engine_settings::{Reads, Settings};
 use tessera_gpukit::Platform;
 use tessera_lower::Plan;
 use tessera_mem::DType;
+use tessera_run::open::{GPU, Opened, Opener};
 use tessera_run::testing::{Scripted, disordered, pair};
 use tessera_run::{Base, CacheTrim, Error as RunError, Rank, RankRun, Run, SharedSum, Sum};
 
@@ -340,5 +342,33 @@ fn reserve_stage_and_attic() {
             .unwrap()
             .attic_bytes(),
         gib
+    );
+}
+
+fn ranked_mock(_: Plan, _: &Settings) -> Opened<Box<dyn RankRun>> {
+    let mut dev = MockDev::default();
+    dev.name = "mock";
+    Ok(Ok(Box::new(dev)))
+}
+
+fn declined(plan: Plan, _: &Settings) -> Opened<Box<dyn Run>> {
+    Err(Box::new(plan))
+}
+
+tessera_registry::register!(
+    [tessera_run::open::OPENERS]: Ordered(GPU)<Opener>,
+    "mock" => Opener { gpu: true, reads: true, plain: declined, ranked: Some(ranked_mock) }
+);
+
+#[test]
+fn ranked_open_reads() {
+    let settings = Settings {
+        reads: Reads::Direct,
+        ..Settings::default()
+    };
+    let rank = Rank::open(Plan::default(), &settings, Scripted::quiet(1)).unwrap();
+    assert_eq!(
+        (rank.device(), rank.base().reads),
+        ("mock".into(), Reads::Direct)
     );
 }

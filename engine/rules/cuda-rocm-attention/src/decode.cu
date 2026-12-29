@@ -166,7 +166,15 @@ TESSERA_FN void dec_finish(
                 denom += dec_exp2(sk2 - best);
             }
             float inv = (any && dec_live(denom)) ? (1.0f / denom) : 0.0f;
+#if defined(TESSERA_CUDA) && DEC_ROT_OUT != 0
+            if constexpr (D >= 128u) {
+                sm_o[0][d] = sum * inv;
+            } else {
+                out[list * u64(D) + d] = sum * inv;
+            }
+#else
             out[list * u64(D) + d] = sum * inv;
+#endif
         } else {
             u64 pbase = (list * splits + sp) * u64(D + 2u);
             if (d == 0u) {
@@ -177,6 +185,28 @@ TESSERA_FN void dec_finish(
         }
     }
     prim::block_sync();
+#if defined(TESSERA_CUDA) && DEC_ROT_OUT != 0
+    if constexpr (D >= 128u) {
+        if (splits == 1u && tid < 32u) {
+            constexpr u32 NB = D / 128u;
+            float v[NB][4];
+            #pragma unroll
+            for (u32 b = 0u; b < NB; b++) {
+                u32 d0 = b * 128u + (tid << 2u);
+                #pragma unroll
+                for (u32 i = 0u; i < 4u; i++) v[b][i] = sm_o[0][d0 + i];
+            }
+            kv_rot_red<NB, u32(DEC_ROT_OUT)>(v, tid);
+            #pragma unroll
+            for (u32 b = 0u; b < NB; b++) {
+                u32 d0 = b * 128u + (tid << 2u);
+                #pragma unroll
+                for (u32 i = 0u; i < 4u; i++) out[list * u64(D) + d0 + i] = v[b][i];
+            }
+        }
+        prim::block_sync();
+    }
+#endif
 }
 
 TESSERA_FN float dec_rel_kb(const u8* rel_b, u32 dist, u32 rel_mode, u32 lane) {
@@ -539,6 +569,24 @@ TESSERA_FN void dec_warp_write(
             }
         }
         float sc = (seen && dec_live(denom)) ? (corr / denom) : 0.0f;
+#if defined(TESSERA_CUDA) && DEC_ROT_OUT != 0
+        if constexpr (D >= 128u && CW == 4u) {
+            float v[NC][4];
+            #pragma unroll
+            for (u32 c = 0u; c < NC; c++) {
+                #pragma unroll
+                for (u32 i = 0u; i < 4u; i++) v[c][i] = acc[c][i] * sc;
+            }
+            kv_rot_red<NC, u32(DEC_ROT_OUT)>(v, lane);
+            #pragma unroll
+            for (u32 c = 0u; c < NC; c++) {
+                u32 base_d = c * 128u + lane * 4u;
+                #pragma unroll
+                for (u32 i = 0u; i < 4u; i++) out[list * u64(D) + base_d + i] = v[c][i];
+            }
+            return;
+        }
+#endif
         #pragma unroll
         for (u32 c = 0u; c < NC; c++) {
             u32 base_d = c * 128u + lane * CW;
@@ -893,6 +941,11 @@ extern "C" __global__ __launch_bounds__(DEC_MERGE_THREADS) void rocm_dec_merge(
     u32 gate_bf16) {
     u32 list = blockIdx.x;
     u32 d = threadIdx.x;
+#if defined(TESSERA_CUDA) && DEC_ROT_OUT != 0
+    if (list >= lists) return;
+    dec_merge_rot(parts, sinks, gate, out, list, heads, width, splits, sink_mode, gate_mode, gate_stride, gate_off, gate_bf16, d);
+    return;
+#endif
     if (list >= lists || d >= width) return;
 
     u64 stride = u64(width + 2u);

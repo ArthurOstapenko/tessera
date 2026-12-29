@@ -812,6 +812,7 @@ TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
         const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds, Fa2Out* o,             \
         float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal, u32 q_stride, u32 q_off, \
         u32 k_stride, u32 k_off, u32 v_stride, u32 v_off) {                                       \
+        TESSERA_PDL();                                                                            \
         FA2_ENTRY_RUN(HPAD, CW, RW, RBK, RDB)(q, k, v, bounds, 0u, o, scale, m, heads, kv_heads,  \
                                               hd, causal, q_stride, q_off, k_stride, k_off,       \
                                               v_stride, v_off);                                   \
@@ -820,6 +821,7 @@ TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
         const Fa2In* q, const Fa2In* k, const Fa2In* v, Fa2Out* o, float scale, u32 m,            \
         u32 seq_len, u32 heads, u32 kv_heads, u32 hd, u32 causal, u32 q_stride, u32 q_off,        \
         u32 k_stride, u32 k_off, u32 v_stride, u32 v_off) {                                       \
+        TESSERA_PDL();                                                                            \
         FA2_ENTRY_RUN(HPAD, CW, RW, RBK, RDB)(q, k, v, nullptr, seq_len, o, scale, m, heads,      \
                                               kv_heads, hd, causal, q_stride, q_off, k_stride,    \
                                               k_off, v_stride, v_off);                            \

@@ -71,6 +71,7 @@ fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> Needs {
 
 const LOCAL: &[(&str, &str)] = &[
     ("rocm_flash.cuh", ROCM_FLASH_CUH),
+    ("kv_rot.cuh", include_str!("kv_rot.cuh")),
     ("decode.cuh", include_str!("decode.cuh")),
     ("decode_grp.cuh", include_str!("decode_grp.cuh")),
     ("decode_tc.cuh", include_str!("decode_tc.cuh")),
@@ -132,29 +133,107 @@ pub(crate) fn wave_splits(
     1
 }
 
+fn single_user(tree: &tessera_lower::Tree, t: tessera_lower::T) -> bool {
+    use tessera_lower::T;
+    !tree.root(t)
+        && !tree.outputs.iter().any(|(o, _)| *o == t)
+        && ((t.0 + 1)..tree.len() as u32)
+            .filter(|&u| tree.node(T(u)).args.contains(&t))
+            .count()
+            == 1
+}
+
+/// Unwraps a KV Hadamard stage wrapping an unshared Attend.
+pub(crate) fn unwrap_rot(
+    tree: &tessera_lower::Tree,
+    at: tessera_lower::T,
+) -> Option<(tessera_lower::T, u8)> {
+    use tessera_graph::{Op, Stage};
+    use tessera_lower::Term;
+    let n = tree.node(at);
+    let Term::Stage(Stage::Hadamard { block }) = n.term else {
+        return None;
+    };
+    if !matches!(block, 128 | 256) || n.args.len() != 1 {
+        return None;
+    }
+    let att = n.args[0];
+    if !matches!(tree.node(att).term, Term::Op(Op::Attend(_)))
+        || tree.node(att).shape != n.shape
+        || !single_user(tree, att)
+    {
+        return None;
+    }
+    let rad = tree.is_kv_rad(at);
+    let code = match (block, rad) {
+        (128, false) => 1u8,
+        (128, true) => 2u8,
+        (256, false) => 3u8,
+        (256, true) => 4u8,
+        _ => return None,
+    };
+    Some((att, code))
+}
+
+/// Checks that `rot` is valid for head `width`.
+pub(crate) fn rot_fits(rot: u8, width: usize) -> bool {
+    rot == 0 || (width >= 128 && (rot <= 2 || width == 256))
+}
+
+/// Max waves per EU cap for ROCm decode on `chip`.
+pub(crate) fn rocm_waves_cap(chip: &str) -> usize {
+    if matches!(chip, "gfx1100" | "gfx1151") {
+        3
+    } else {
+        2
+    }
+}
+
+/// Entry name for single-row or verify decode attention.
+pub(crate) fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
+    if verify {
+        dec_table!("rocm_dec_verify_v2", "", width, kv_form)
+    } else {
+        dec_table!("rocm_dec_sunk_v2", "", width, kv_form)
+    }
+}
+
+/// Whether `m` defers to `fast_gqa_attend` on CUDA.
+pub(crate) fn uses_fast_gqa(m: &RaggedMeta) -> bool {
+    let gqa = m.heads / m.kv_heads;
+    m.picks == 0
+        && m.rel_win == 0
+        && m.bias_stride.is_none()
+        && m.sink_mode <= 1
+        && m.width == 128
+        && gqa >= 4
+        && (gqa <= 16 || gqa.is_multiple_of(16))
+}
+
 pub(crate) fn unwrap_gated(
     tree: &tessera_lower::Tree,
     at: tessera_lower::T,
-) -> Option<(tessera_lower::T, tessera_lower::T)> {
+    allow_rot: bool,
+) -> Option<(tessera_lower::T, tessera_lower::T, u8)> {
     use tessera_graph::{Op, Stage};
-    use tessera_lower::{T, Term};
+    use tessera_lower::Term;
     let n = tree.node(at);
     if n.term != Term::Stage(Stage::Mul) || n.form.name() != "f32" || n.args.len() != 2 {
         return None;
     }
     let [a, b] = [n.args[0], n.args[1]];
-    for (att, arm) in [(a, b), (b, a)] {
-        if !tree.root(att)
-            && matches!(tree.node(att).term, Term::Op(Op::Attend(_)))
-            && tree.node(att).shape == n.shape
-            && tree.node(arm).shape == n.shape
-            && !tree.outputs.iter().any(|(o, _)| *o == att)
-            && ((att.0 + 1)..tree.len() as u32)
-                .filter(|&u| tree.node(T(u)).args.contains(&att))
-                .count()
-                == 1
+    for (src, arm) in [(a, b), (b, a)] {
+        if tree.node(src).shape != n.shape
+            || tree.node(arm).shape != n.shape
+            || !single_user(tree, src)
         {
-            return Some((att, arm));
+            continue;
+        }
+        if matches!(tree.node(src).term, Term::Op(Op::Attend(_))) {
+            return Some((src, arm, 0));
+        }
+        if allow_rot && let Some((att, rot)) = unwrap_rot(tree, src) {
+            return Some((att, arm, rot));
         }
     }
     None

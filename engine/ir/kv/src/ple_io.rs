@@ -113,8 +113,8 @@ pub fn check_shards(
 }
 
 /// Repeats the last active row across padded tail slots.
-pub fn pad_tail(
-    out: &mut [f32],
+pub fn pad_tail<T: Copy>(
+    out: &mut [T],
     used: usize,
     filled: usize,
     width: usize,

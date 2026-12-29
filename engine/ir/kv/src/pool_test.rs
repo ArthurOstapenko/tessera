@@ -191,3 +191,18 @@ fn widen_all_is_atomic() {
     pool.widen_all(&[(a, 8)]).unwrap();
     assert_eq!(pool.grow(a, 8).unwrap(), []);
 }
+
+#[test]
+fn freed_lists_once() {
+    let mut pool = Pool::new(4, 2, Box::new(Oldest::default()));
+    for _ in 0..2 {
+        for _ in 0..100 {
+            let run = pool.reserve(T, 2, 8).unwrap();
+            pool.grow(run, 8).unwrap();
+            pool.truncate(run, 2).unwrap();
+            pool.retain(run).unwrap();
+            pool.release(run).unwrap();
+        }
+        assert_eq!(pool.take_freed(), [1, 2, 3, 0]);
+    }
+}

@@ -308,6 +308,58 @@ pub fn open_with(dir: &Path, name: &str, spec: &Spec<'_>) -> Result<Part> {
     )
 }
 
+/// Row count per part when `parts` concatenate along axis 0.
+pub(crate) fn row_cat_rows(
+    by_name: &std::collections::HashMap<&str, &tessera_checkpoint::Slice>,
+    parts: &[String],
+    shape: Option<&[usize]>,
+) -> Option<usize> {
+    let d = shape?;
+    let s0 = by_name.get(parts.first()?.as_str())?;
+    let pr = *s0.shape.first()?;
+    if pr == 0
+        || s0.shape.len() != d.len()
+        || s0.shape[1..] != d[1..]
+        || parts.len().checked_mul(pr) != Some(d[0])
+    {
+        return None;
+    }
+    parts
+        .iter()
+        .all(|p| by_name.get(p.as_str()).is_some_and(|s| s.shape == s0.shape))
+        .then_some(pr)
+}
+
+/// Overlapping `(part, row_offset, row_count)` spans for `[first, first + count)`.
+pub(crate) fn row_cat_spans(
+    parts: &[String],
+    part_rows: usize,
+    first: usize,
+    count: usize,
+) -> Vec<(&str, usize, usize)> {
+    let end = first + count;
+    let mut out = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        let p0 = i * part_rows;
+        let lo = first.max(p0);
+        let hi = end.min(p0 + part_rows);
+        if lo < hi {
+            out.push((p.as_str(), lo - p0, hi - lo));
+        }
+    }
+    out
+}
+
+fn join_packed(src_name: &str, each: &[Vec<u8>]) -> Vec<u8> {
+    if src_name == "nvfp4" {
+        tessera_engine::block::join_nvfp4(each)
+    } else {
+        let mut all = Vec::with_capacity(each.iter().map(Vec::len).sum());
+        each.iter().for_each(|c| all.extend_from_slice(c));
+        all
+    }
+}
+
 /// A set's matrices, one slice each, joined in order.
 pub(crate) fn stacked_raw(
     offer: &dyn tessera_checkpoint::Offer,
@@ -319,6 +371,54 @@ pub(crate) fn stacked_raw(
     share: Option<tessera_engine::WeightShare>,
 ) -> Result<crate::stream::RawWeight> {
     let outer = shape.as_deref().and_then(|d| d.first()) == Some(&parts.len());
+    let row_cat = (!outer)
+        .then(|| row_cat_rows(by_name, parts, shape.as_deref()))
+        .flatten();
+    if let (Some(pr), Some(s)) = (row_cat, share)
+        && s.outer.is_none()
+        && s.axis == 0
+        && s.first + s.count <= parts.len() * pr
+    {
+        let spans = row_cat_spans(parts, pr, s.first, s.count);
+        if let tessera_checkpoint::Stored::Form(src) = stored
+            && src.name() != "f32"
+        {
+            let each = crate::parallel_map(spans.len(), 4, |at| {
+                let (name, lo, cnt) = spans[at];
+                if lo == 0 && cnt == pr {
+                    offer.packed(name)
+                } else {
+                    offer.packed_rows(name, (lo, cnt))
+                }
+            })?;
+            return Ok(Weight::Packed(form, join_packed(src.name(), &each)));
+        }
+        let mut floats = Vec::new();
+        for (name, lo, cnt) in spans {
+            if lo == 0 && cnt == pr {
+                floats.extend(offer.floats(name)?);
+            } else {
+                let slice = by_name[name];
+                let got = match offer.float_rows(name, (lo, cnt)) {
+                    Ok(v) => v,
+                    Err(tessera_checkpoint::Error::DType(_)) => {
+                        let mut all = offer.floats(name)?;
+                        let stride = slice.elements() / pr;
+                        all.copy_within(lo * stride..(lo + cnt) * stride, 0);
+                        all.truncate(cnt * stride);
+                        all
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                floats.extend(got);
+            }
+        }
+        let mut dims = shape.unwrap_or_else(|| vec![floats.len()]);
+        if !dims.is_empty() {
+            dims[0] = s.count;
+        }
+        return Ok(Weight::Floats((dims, floats)));
+    }
     let member = shape.as_deref().map(|d| &d[1..]);
     let can_inner = |slice: &[String]| {
         member.is_some_and(|m| {
@@ -327,20 +427,27 @@ pub(crate) fn stacked_raw(
                 .all(|p| by_name.get(p.as_str()).is_some_and(|s| s.shape == m))
         })
     };
-    let (sub, inner) = match share.filter(|_| outer) {
-        Some(s) if s.axis == 0 && s.outer.is_none() && s.first + s.count <= parts.len() => {
-            (&parts[s.first..s.first + s.count], None)
-        }
-        Some(s) if s.axis > 0 && s.outer.is_none() && can_inner(parts) => {
-            (parts, Some((s.axis - 1, s.first, s.count)))
-        }
-        Some(s) if s.axis > 0 => match s.outer.filter(|&(f, c)| f + c <= parts.len()) {
-            Some((f, c)) if can_inner(&parts[f..f + c]) => {
-                (&parts[f..f + c], Some((s.axis - 1, s.first, s.count)))
-            }
+    let (sub, inner) = if row_cat.is_some() {
+        match share {
+            Some(s) if s.outer.is_none() && s.axis > 0 => (parts, Some((s.axis, s.first, s.count))),
             _ => (parts, None),
-        },
-        _ => (parts, None),
+        }
+    } else {
+        match share.filter(|_| outer) {
+            Some(s) if s.axis == 0 && s.outer.is_none() && s.first + s.count <= parts.len() => {
+                (&parts[s.first..s.first + s.count], None)
+            }
+            Some(s) if s.axis > 0 && s.outer.is_none() && can_inner(parts) => {
+                (parts, Some((s.axis - 1, s.first, s.count)))
+            }
+            Some(s) if s.axis > 0 => match s.outer.filter(|&(f, c)| f + c <= parts.len()) {
+                Some((f, c)) if can_inner(&parts[f..f + c]) => {
+                    (&parts[f..f + c], Some((s.axis - 1, s.first, s.count)))
+                }
+                _ => (parts, None),
+            },
+            _ => (parts, None),
+        }
     };
     if let tessera_checkpoint::Stored::Form(src) = stored
         && src.name() != "f32"
@@ -349,14 +456,7 @@ pub(crate) fn stacked_raw(
             (Some(cut), Some(m)) => packed_cut(offer, form, &sub[at], m, cut),
             _ => offer.packed(&sub[at]),
         })?;
-        let bytes = if src.name() == "nvfp4" {
-            tessera_engine::block::join_nvfp4(&each)
-        } else {
-            let mut all = Vec::with_capacity(each.iter().map(Vec::len).sum());
-            each.iter().for_each(|c| all.extend_from_slice(c));
-            all
-        };
-        return Ok(Weight::Packed(form, bytes));
+        return Ok(Weight::Packed(form, join_packed(src.name(), &each)));
     }
     let (read, cut) = if inner.is_none() && sub.len() != parts.len() {
         (sub, true)

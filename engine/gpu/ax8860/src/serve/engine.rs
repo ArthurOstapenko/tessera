@@ -60,6 +60,7 @@ pub(super) struct Engine {
     pub(super) dfl_model: Option<tessera_gpukit::ax8860::Kernel>,
     pub(super) dfl_in: Vec<u64>,
     pub(super) dfl_out: Vec<u64>,
+    pub(super) dfl_selector: Option<crate::selector::Selector>,
     pub(super) ver_probe: Vec<(String, u64, usize)>,
     pub(super) _pool: CmmPool<'static>,
 }
@@ -405,47 +406,91 @@ impl Engine {
         0.0
     }
 
-    pub(super) fn read_draft_tokens(&self, mask_id: u32) -> [u32; 7] {
+    pub(super) fn read_draft_tokens(&self, anchor_tok: u32, mask_id: u32) -> [u32; 7] {
         use tessera_gpukit::device::Device;
         let mut out = [mask_id; 7];
-        let Some(&id_ptr) = self.dfl_out.get(4) else {
+        let (Some(dfl), Some(&id_ptr), Some(id_sp)) = (
+            self.dfl_model.as_ref(),
+            self.dfl_out.get(4),
+            self.dfl_model.as_ref().and_then(|m| m.outputs().get(4)),
+        ) else {
             return out;
         };
-        let sz = 7 * 16 * 4;
+        let n_slots = 7usize;
+        let top_k = id_sp
+            .shape
+            .get(1)
+            .copied()
+            .filter(|&k| k > 0)
+            .map_or(16usize, |k| k as usize);
+        let count = n_slots * top_k;
+        let sz = count * 4;
+        if (id_sp.bytes as usize) < sz {
+            return out;
+        }
         let _ = self.ctx.invalidate_cache(id_ptr, sz);
         let Some(id_m) = self.ctx.mapped(id_ptr, sz) else {
             return out;
         };
         let ids_raw = unsafe { std::slice::from_raw_parts(id_m.as_ptr(), sz) };
-        let ids = ids_raw.as_chunks::<4>().0;
+        let mut cands = Vec::with_capacity(count);
+        for c in ids_raw.as_chunks::<4>().0 {
+            cands.push(i32::from_le_bytes(*c));
+        }
         let scores_opt = self.dfl_out.get(5).and_then(|&sp| {
             let _ = self.ctx.invalidate_cache(sp, sz);
-            self.ctx
-                .mapped(sp, sz)
-                .map(|m| unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) })
+            self.ctx.mapped(sp, sz).map(|m| {
+                let raw = unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) };
+                let mut v = Vec::with_capacity(count);
+                for c in raw.as_chunks::<4>().0 {
+                    v.push(f32::from_le_bytes(*c));
+                }
+                v
+            })
         });
-        for k in 0..7usize {
-            let mut best_id = None;
-            let mut best_s = f32::NEG_INFINITY;
-            if let Some(s_raw) = scores_opt {
-                let scores = s_raw.as_chunks::<4>().0;
-                for j in 0..16usize {
-                    let raw = i32::from_le_bytes(ids[k * 16 + j]);
-                    let s = f32::from_le_bytes(scores[k * 16 + j]);
-                    if (0..248_320).contains(&raw) && s.is_finite() && s > best_s {
-                        best_s = s;
-                        best_id = Some(raw as u32);
+        if let (Some(sel), Some(scores), Some(&proj_ptr), Some(proj_sp)) = (
+            self.dfl_selector.as_ref(),
+            scores_opt.as_ref(),
+            self.dfl_out.get(3),
+            dfl.outputs().get(3),
+        ) {
+            let proj_bytes = proj_sp.bytes as usize;
+            if proj_bytes >= n_slots * sel.rank() * 4 && proj_bytes.is_multiple_of(4) {
+                let _ = self.ctx.invalidate_cache(proj_ptr, proj_bytes);
+                if let Some(pm) = self.ctx.mapped(proj_ptr, proj_bytes) {
+                    let raw = unsafe { std::slice::from_raw_parts(pm.as_ptr(), proj_bytes) };
+                    let mut proj = Vec::with_capacity(proj_bytes / 4);
+                    for c in raw.as_chunks::<4>().0 {
+                        proj.push(f32::from_le_bytes(*c));
+                    }
+                    match sel.select_chain(
+                        anchor_tok,
+                        &proj,
+                        &cands,
+                        scores,
+                        (n_slots, top_k),
+                        mask_id,
+                    ) {
+                        Ok(chosen) => {
+                            out.copy_from_slice(&chosen[..n_slots]);
+                            return out;
+                        }
+                        Err(err) => {
+                            eprintln!("  [warn] dflash selector error: {err}; falling back");
+                        }
                     }
                 }
-            } else {
-                let raw = i32::from_le_bytes(ids[k * 16]);
-                if (0..248_320).contains(&raw) {
-                    best_id = Some(raw as u32);
-                }
             }
-            if let Some(id) = best_id {
-                out[k] = id;
-            }
+        }
+        if let Ok(chosen) = crate::selector::select_argmax(
+            &cands,
+            scores_opt.as_deref(),
+            n_slots,
+            top_k,
+            TOKEN_EMBD_VOCAB as usize,
+            mask_id,
+        ) {
+            out.copy_from_slice(&chosen[..n_slots]);
         }
         out
     }
@@ -620,7 +665,7 @@ impl Engine {
                 }
             }
         }
-        Ok(self.read_draft_tokens(mask_id))
+        Ok(self.read_draft_tokens(anchor_tok, mask_id))
     }
 
     pub(super) fn prefill_batch(

@@ -67,7 +67,7 @@ fn read_labels(v: Value, labels: &mut BTreeMap<usize, String>) {
     }
 }
 
-/// Records a scalar, string, or nested metadata dict under `prefix`.
+/// Records scalars and strings under `prefix`, lists keyed by index.
 fn read_meta(prefix: &str, v: Value, out: &mut Extracted) {
     match v {
         Value::Dict(pairs) => {
@@ -75,6 +75,11 @@ fn read_meta(prefix: &str, v: Value, out: &mut Extracted) {
                 if let Value::Str(k) = k {
                     read_meta(&join_path(prefix, &k), val, out);
                 }
+            }
+        }
+        Value::List(items) | Value::Tuple(items) => {
+            for (i, item) in items.into_iter().enumerate() {
+                read_meta(&join_path(prefix, &i.to_string()), item, out);
             }
         }
         Value::Float(x) if !prefix.is_empty() => _ = out.scalars.insert(prefix.into(), x),

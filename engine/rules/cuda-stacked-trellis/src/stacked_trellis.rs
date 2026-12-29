@@ -57,10 +57,11 @@ tessera_lower::knob_table! {
     load_key = load_key((
         (self.len, self.batches, self.rows, self.n, self.k, self.total_n),
         (self.block_rows, self.first_row, self.x_stride, self.o_stride),
-        (self.ks, self.tile, self.k2, self.book, self.turned, self.min_blocks),
+        (self.ks, self.tile, self.k2, self.book, self.turned, self.min_blocks, self.early),
         (self.x_bf16, self.y_bf16, self.form.name()),
     )),
     unproven,
+    pdl,
 )]
 pub(crate) struct StackedTrellis {
     pub(crate) len: usize,
@@ -78,6 +79,7 @@ pub(crate) struct StackedTrellis {
     pub(crate) k2: u32,
     pub(crate) book: u32,
     pub(crate) turned: bool,
+    pub(crate) early: bool,
     pub(crate) min_blocks: Option<u32>,
     pub(crate) x_bf16: bool,
     pub(crate) y_bf16: bool,
@@ -162,6 +164,7 @@ fn sttr_source_for(k: &StackedTrellis) -> Source {
         ("STTR_SPLIT", usize::from(k.ks > 1)),
         ("STTR_DB", usize::from(k.use_db())),
         ("STTR_BLK", blk),
+        ("STTR_EARLY_PDL", usize::from(k.early)),
     ];
     sttr_source_with(entry, io_defs(extra, k.x_bf16, k.y_bf16, false))
 }
@@ -397,6 +400,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let ks = pick_ks(batches, rows, n, k, tile, &tune);
     let len = batches * rows * n;
+    let early = tree.weighed(leaf)
+        && turn_leaves.is_none_or(|[suh, svh]| tree.weighed(suh) && tree.weighed(svh));
     let kern = StackedTrellis {
         len,
         batches,
@@ -413,6 +418,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k2,
         book,
         turned: turn_leaves.is_some(),
+        early,
         min_blocks: tune.min_blocks().map(|v| v as u32),
         x_bf16,
         y_bf16,

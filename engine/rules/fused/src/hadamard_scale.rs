@@ -260,6 +260,7 @@ fn propose_scale(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let [a, b] = node.args[..] else { return None };
         for (had, s) in [(a, b), (b, a)] {
             if !tree.root(had)
+                && !tree.is_kv_rad(had)
                 && tree.node(had).term == Term::Stage(Stage::Hadamard { block: BLOCK })
                 && let Some(d) = build_hs(tree, at, tree.node(had).args[0], s, had, false)
             {
@@ -268,7 +269,7 @@ fn propose_scale(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         return None;
     }
-    if node.term == Term::Stage(Stage::Hadamard { block: BLOCK }) {
+    if node.term == Term::Stage(Stage::Hadamard { block: BLOCK }) && !tree.is_kv_rad(at) {
         let mid = node.args[0];
         if !tree.root(mid) && tree.node(mid).term == Term::Stage(Stage::Mul) {
             let [a, b] = tree.node(mid).args[..] else {

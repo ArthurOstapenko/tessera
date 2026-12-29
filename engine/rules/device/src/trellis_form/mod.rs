@@ -290,6 +290,7 @@ pub trait PickedReduceBackend: Copy + fmt::Debug + Send + Sync + 'static {
     const NAME: &'static str;
     const FLIGHT: f64;
     const BF16_IO: bool;
+    const PDL: bool = false;
     fn needs() -> Needs;
     fn accepts(site: &Coded, input: usize, form: &dyn Stored) -> bool;
     fn source(site: &Coded, min_blocks: Option<usize>) -> Source;
@@ -401,6 +402,10 @@ impl<B: PickedReduceBackend> Kernel for PickedReduce<B> {
 
     fn load_key(&self) -> Option<u64> {
         Some(B::load_key(&self.site, self.ks))
+    }
+
+    fn pdl(&self) -> bool {
+        B::PDL
     }
 }
 

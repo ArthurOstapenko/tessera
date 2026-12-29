@@ -187,6 +187,8 @@ pub struct Pins {
     pub kept_mode: ActMode,
     /// The form of float entry outputs.
     pub outputs: &'static dyn Load,
+    /// Optional packed form for float `Role::Ple` inputs.
+    pub ple: Option<&'static dyn Load>,
     /// Overrides for accuracy-sensitive sites.
     pub sites: BTreeMap<Site, &'static dyn Load>,
     /// Patterns over weight paths, the last match winning.
@@ -227,6 +229,7 @@ impl Pins {
             kept: F32_FORM,
             kept_mode: ActMode::Default,
             outputs: F32_FORM,
+            ple: None,
             sites: BTreeMap::new(),
             named: Vec::new(),
             spots: Vec::new(),
@@ -363,6 +366,9 @@ impl Pins {
         if over.outputs.name() != "f32" {
             self = self.outputs(over.outputs);
         }
+        if let Some(ple) = over.ple {
+            self = self.ple(ple);
+        }
         for (site, form) in over.sites {
             self = self.site(site, form);
         }
@@ -392,6 +398,12 @@ impl Pins {
     pub fn outputs(mut self, form: &'static dyn Load) -> Self {
         writes(form.stores(), "output", form);
         self.outputs = form;
+        self
+    }
+
+    /// Pins float `Role::Ple` input slots to `form`.
+    pub fn ple(mut self, form: &'static dyn Load) -> Self {
+        self.ple = Some(form);
         self
     }
 
@@ -502,6 +514,8 @@ struct PinNames {
     kept: Option<String>,
     #[serde(default = "f32_name", skip_serializing_if = "is_f32")]
     outputs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ple: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sites: BTreeMap<Site, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -542,6 +556,7 @@ impl Serialize for Pins {
             activations: mode_name(self.act_mode, self.activations),
             kept: mode_name(self.kept_mode, self.kept),
             outputs: self.outputs.name().into(),
+            ple: self.ple.map(|f| f.name().into()),
             sites: site_map(&self.sites),
             named: self.named.iter().map(named).collect(),
             act_dtypes: (!self.act_dtypes.is_auto()).then(|| self.act_dtypes.format_spec()),
@@ -586,6 +601,9 @@ impl<'de> Deserialize<'de> for Pins {
         let store = |n: &str| float_store(n).map_err(err);
         let kept = |n: &str| kept_store(n).map_err(err);
         let mut pins = Pins::all(form(&text.weights)?).outputs(store(&text.outputs)?);
+        if let Some(ple) = text.ple.as_deref() {
+            pins = pins.ple(form(ple)?);
+        }
         if let Some(act) = text.activations.as_deref() {
             pins = if act == "native" {
                 pins.native_activations()

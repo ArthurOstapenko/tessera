@@ -38,6 +38,8 @@ pub enum Home {
         index: u32,
         room: usize,
         info: KeptInfo,
+        /// Maximum pool pages when sized by `kept_alloc_rows`, else `0`.
+        pool_max_pages: usize,
     },
     /// Written by an op. Its buffer may be reused.
     Temp,

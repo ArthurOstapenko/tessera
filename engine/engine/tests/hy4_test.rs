@@ -29,6 +29,20 @@ fn step_matches_forward_engram() {
     let mut eng = open_target(&step, &w, 16, &host_settings());
     eng.set_ple(PleStore::open(ple_cfg).unwrap());
     check_steps(&mut eng, &all_rows, &[4], &want);
+    // Fused Engram lowers to cuda_hy4_engram on sm_121.
+    use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
+    use tessera_lower::{Device, Pins, Platform, lower};
+    let (bf, mut cf) = (tessera_engine::form::BF16_FORM, Config::hy4_flash(1, 4096));
+    let dv = Device::guess(&<_>::default()).on(Platform::preset("cuda", "sm_121").unwrap());
+    let dv = dv.pinned(Pins::all(bf).activations(bf).outputs(bf));
+    let mut d = [(Rows, 1), (Picks, 1), (Seqs, 1), (Context, 4096)];
+    for i in 0..8usize {
+        (cf.multimodal, d[0].1) = (i >= 4, [1, 4, 64, 4096][i % 4]);
+        let mut p = lower(&stepper::<PlainLatent>(&cf), 0, &d, &dv).unwrap();
+        p.steps
+            .retain(|s| s.kernel.source().entry() == "tessera_hy4_engram_bf16");
+        assert_eq!(p.steps.len(), 4);
+    }
 }
 
 /// Steps `chunks` of `rows`, then single rows, against `want`.
@@ -103,4 +117,68 @@ fn hy4_vision_runs() {
         model.run(&ins).unwrap()[0].floats().unwrap().len(),
         2 * vc.out_hidden as usize
     );
+}
+
+#[test]
+fn packed_ple_parity() {
+    let dir = Scratch::new("hy4-packed-ple");
+    let mut cfg = Config::hy4_small();
+    cfg.engram = Some(Engram {
+        layers: vec![0, 1],
+        heads: 4,
+        head_dim: 4,
+        tables: Default::default(),
+    });
+    let ple_cfg = engram_tables(&dir, 2);
+    let fwd = program::<PlainLatent>(&cfg);
+    let step = stepper::<PlainLatent>(&cfg);
+    let w = weights(&fwd, &mut Noise(17));
+    let seq = [1u32, 4, 2, 7, 5, 3];
+    let ctx = seq.len();
+    let mut ref_ple = PleStore::open(ple_cfg.clone()).unwrap();
+    let all_rows: Vec<Row> = (0..ctx).map(|p| row(0, seq[p], p as u32)).collect();
+    let ple_flat = ref_ple.fill(&all_rows, ctx).unwrap();
+    let ple_fwd = Tensor::f32(vec![1, ctx, 32], ple_flat.floats().unwrap().to_vec());
+    let want = fwd_argmax(&cfg, &w, &seq, Some(ple_fwd));
+    // Forced packed Role::Ple on CPU matches reference step-for-step.
+    let mut rec = tessera_engine::Recipe::default();
+    rec.shape.set("ple:packed", 2).unwrap();
+    rec.shape.set("ple:cache_rows", 64).unwrap();
+    let mut eng_pk = tessera_engine::testing::open_engine(&step, &w, 16, &rec, &host_settings());
+    let mut sized_cfg = ple_cfg;
+    eng_pk.size_ple(&mut sized_cfg);
+    assert_eq!(sized_cfg.cache_rows, 64);
+    eng_pk.set_ple(PleStore::open(sized_cfg).unwrap());
+    check_steps(&mut eng_pk, &all_rows, &[4], &want);
+    assert!(tessera_lower::knob_faults().is_empty());
+    // Packed fp8_row96_bf16 lowers on sm_121 without widen.
+    use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
+    use tessera_lower::form::named;
+    use tessera_lower::{Device, Pins, Platform, lower};
+    let (bf, f96, mut cf) = (
+        tessera_engine::form::BF16_FORM,
+        named("fp8_row96_bf16").unwrap(),
+        Config::hy4_flash(1, 4096),
+    );
+    let dv = Device::guess(&<_>::default()).on(Platform::preset("cuda", "sm_121").unwrap());
+    let dv = dv.pinned(Pins::all(bf).activations(bf).outputs(bf).ple(f96));
+    let mut d = [(Rows, 1), (Picks, 1), (Seqs, 1), (Context, 4096)];
+    for i in 0..10usize {
+        (cf.multimodal, d[0].1) = (i >= 5, [1, 7, 8, 64, 4096][i % 5]);
+        let p = lower(&stepper::<PlainLatent>(&cf), 0, &d, &dv).unwrap();
+        let ple_slot = p.inputs[3];
+        assert_eq!(ple_slot.form.name(), "fp8_row96_bf16");
+        assert_eq!(ple_slot.bytes(), d[0].1 as usize * 6272);
+        let rms = p
+            .steps
+            .iter()
+            .filter(|s| s.kernel.source().entry() == "tessera_fp8_row96_rms")
+            .count();
+        let ple_widen = p
+            .steps
+            .iter()
+            .filter(|s| s.rule == "widen" && s.reads.contains(&ple_slot))
+            .count();
+        assert_eq!((rms, ple_widen), (4, 0));
+    }
 }

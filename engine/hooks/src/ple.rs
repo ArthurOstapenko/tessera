@@ -15,12 +15,17 @@ mod pool;
 #[cfg(test)]
 mod pool_test;
 mod shard;
+#[cfg(test)]
+mod shard_test;
 pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
-use format::{check_shards, hash_all_tables, ple_disk_bytes, table_cache_bytes, use_direct_io};
-use pool::{
-    BgWorker, HintMode, MultiSpan, ReadPool, Span, StoreState, open_shard_files, read_multi,
+use format::{
+    check_shards, hash_all_tables, open_shard_files, ple_disk_bytes, table_cache_bytes,
+    use_direct_io,
 };
-pub use shard::{f32_ne_bytes, owned_slice, ple_is_owned, scatter_head_shards};
+use pool::{BgWorker, HintMode, MultiSpan, ReadPool, Span, StoreState, read_multi};
+pub use shard::{
+    f32_ne_bytes, owned_slice, ple_is_owned, scatter_head_shards, scatter_packed_shards,
+};
 use tessera_kv::file_at::{RangeCache, check_extent, open_direct_map};
 pub use tessera_mem::ple::{PleRowFormat, TrellisScales};
 use tessera_mem::trellis::{self, Codebook};
@@ -552,20 +557,45 @@ impl TableReader {
     }
 
     #[inline(always)]
+    fn cache_miss(
+        &mut self,
+        row_id: u64,
+        r0: u64,
+        (bo, so, disk_sc, warm): (usize, usize, bool, bool),
+    ) -> usize {
+        let (cb, db, sb) = (self.cache_bytes, self.disk_bytes, self.scale_bytes);
+        let at = self.insert_slot(row_id, warm) * cb;
+        let rel = bo + ((row_id - r0) * db as u64) as usize;
+        if sb == 0 {
+            self.data[at..at + cb].copy_from_slice(&self.read_buf[rel..rel + cb]);
+        } else {
+            let sc = if disk_sc {
+                let srel = so + ((row_id - r0) * sb as u64) as usize;
+                &self.scale_buf[srel..srel + sb]
+            } else {
+                self.scale_cache
+                    .as_ref()
+                    .and_then(|c| c.get(row_id, sb))
+                    .expect("cached PLE scale")
+            };
+            self.data[at..at + db].copy_from_slice(&self.read_buf[rel..rel + db]);
+            self.data[at + db..at + cb].copy_from_slice(sc);
+        }
+        self.tags[at / cb] = row_id;
+        at
+    }
+
+    #[inline(always)]
     fn finish(&mut self, mut out: Option<&mut [f32]>) {
         if self.spans.is_empty() {
             return;
         }
-        let (dim, rb, sb) = (
-            self.row_dim,
-            self.disk_bytes as u64,
-            self.scale_bytes as u64,
-        );
+        let dim = self.row_dim;
         let par_misses =
             out.is_some() && self.misses.len().saturating_mul(dim) >= format::PAR_DECODE_ELEMS;
         for si in 0..self.spans.len() {
             let s = &self.spans[si];
-            let (start, end, buf_off, s_off, disk_sc) = (
+            let (start, end, bo, so, disk_sc) = (
                 s.span.start,
                 s.span.end,
                 s.span.buf_off,
@@ -581,26 +611,7 @@ impl TableReader {
                     continue;
                 }
                 if need_cache {
-                    let at = self.insert_slot(row_id, out.is_none()) * self.cache_bytes;
-                    let rel = buf_off + ((row_id - r0) * rb) as usize;
-                    if sb == 0 {
-                        self.data[at..at + self.cache_bytes]
-                            .copy_from_slice(&self.read_buf[rel..rel + self.cache_bytes]);
-                    } else {
-                        let sc = if disk_sc {
-                            let srel = s_off + ((row_id - r0) * sb) as usize;
-                            &self.scale_buf[srel..srel + self.scale_bytes]
-                        } else {
-                            self.scale_cache
-                                .as_ref()
-                                .and_then(|c| c.get(row_id, self.scale_bytes))
-                                .expect("cached PLE scale")
-                        };
-                        self.data[at..at + self.disk_bytes]
-                            .copy_from_slice(&self.read_buf[rel..rel + self.disk_bytes]);
-                        self.data[at + self.disk_bytes..at + self.cache_bytes].copy_from_slice(sc);
-                    }
-                    self.tags[at / self.cache_bytes] = row_id;
+                    let at = self.cache_miss(row_id, r0, (bo, so, disk_sc, out.is_none()));
                     (prev_cached, prev_at) = (row_id, at);
                 }
                 if !par_misses && let Some(out) = out.as_deref_mut() {
@@ -634,7 +645,7 @@ struct PleInner {
 }
 
 impl PleInner {
-    fn run_spans(&mut self, mut out: Option<&mut [f32]>) -> io::Result<()> {
+    fn collect_spans(&mut self) {
         self.multi.clear();
         for table in &mut self.tables {
             for s in &table.spans {
@@ -661,6 +672,10 @@ impl PleInner {
                 }
             }
         }
+    }
+
+    fn run_spans(&mut self, mut out: Option<&mut [f32]>) -> io::Result<()> {
+        self.collect_spans();
         if !self.multi.is_empty() {
             read_multi(&mut self.pool, &self.multi, &mut self.cold)?;
             for table in &mut self.tables {
@@ -684,9 +699,13 @@ pub struct PleStore {
     direct: Option<(usize, usize, PleRowFormat)>,
     cache_len: usize,
     embed_dim: usize,
+    packed_form: Option<&'static str>,
+    packed_row_bytes: usize,
+    packed_prefetch: bool,
     can_shard: bool,
     has_scales: bool,
     head_meta: Vec<(usize, usize)>,
+    packed_meta: Vec<(usize, usize)>,
     state: StoreState,
     bg: Option<BgWorker>,
     hint: Option<(Vec<Row>, HintMode)>,
@@ -728,21 +747,30 @@ impl PleInner {
         self.tables.iter().map(|t| t.cfg.heads()).sum()
     }
 
-    fn queue_ids_buf(&mut self, row_base: Option<usize>, shard: Option<(usize, usize)>) {
+    fn queue_ids(&mut self, row_base: Option<usize>, shard: Option<(usize, usize)>, packed: bool) {
         let (mut h_off, mut col_off) = (0, 0);
         for (ti, table) in self.tables.iter().enumerate() {
-            let (heads, dim) = (table.cfg.heads(), table.row_dim);
+            let heads = table.cfg.heads();
+            let unit = if packed {
+                table.cache_bytes
+            } else {
+                table.row_dim
+            };
             let (start, step) = shard.unwrap_or((0, 1));
             for (lh, h) in (start..heads).step_by(step).enumerate() {
                 let id = self.ids_buf[h_off + h];
                 if id != u64::MAX {
-                    let dst_off = row_base.map_or(0, |b| b + col_off + lh * dim);
+                    let dst_off = row_base.map_or(0, |b| b + col_off + lh * unit);
                     self.jobs[ti].push((id, dst_off));
                 }
             }
             h_off += heads;
-            col_off += (heads / step) * dim;
+            col_off += (heads / step) * unit;
         }
+    }
+
+    fn queue_ids_buf(&mut self, row_base: Option<usize>, shard: Option<(usize, usize)>) {
+        self.queue_ids(row_base, shard, false);
     }
 
     fn prep_jobs(&mut self) {
@@ -826,6 +854,7 @@ impl PleStore {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
         let embed_dim = cfg.embed_dim();
+        let packed_form = cfg.packed_form();
         let stateful = cfg.tables.iter().any(|t| !t.multipliers.is_empty());
         let direct = match cfg.tables.as_slice() {
             [t] if t.multipliers.is_empty() && t.token_map.is_none() && t.offsets == [0] => {
@@ -852,15 +881,24 @@ impl PleStore {
             )?);
         }
         let has_scales = tables.iter().any(|t| t.scale_bytes > 0);
+        let packed_meta: Vec<_> = tables
+            .iter()
+            .map(|t| (t.cfg.heads(), t.cache_bytes))
+            .collect();
+        let packed_row_bytes = packed_meta.iter().map(|&(h, cb)| h * cb).sum();
         let cache_len = cfg.cache_rows.max(1).next_power_of_two();
         Ok(Self {
             stateful,
             direct,
             cache_len,
             embed_dim,
+            packed_form,
+            packed_row_bytes,
+            packed_prefetch: false,
             can_shard: false,
             has_scales,
             head_meta: Vec::new(),
+            packed_meta,
             state: StoreState::Idle(Box::new(PleInner {
                 tables,
                 pool: None,

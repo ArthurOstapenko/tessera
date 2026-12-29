@@ -24,6 +24,7 @@ fn decode_resample_split() {
     let wav = make_wav(8_000, 8_000);
     let clip = decode_audio(&wav, Some("wav"), None).unwrap();
     assert_eq!(clip.sample_rate, 8_000);
+    assert!(decode_audio(&make_wav(0, 8), Some("wav"), None).is_err());
     let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE, 16);
     assert_eq!(pcm.len(), 16_000);
     let silence = vec![0.0f32; 16_000 * 65];
