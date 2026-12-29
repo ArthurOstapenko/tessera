@@ -120,12 +120,8 @@ pub fn ergo_moe_graph(c: R2Cfg) -> Graph {
         let su = push_f32_weight(g, names[1], vec![ex.clone(), in_d.clone()]);
         let sv = push_f32_weight(g, names[2], vec![ex.clone(), out_d.clone()]);
         let (in_ty, out_ty) = (f32t(&[&r, &tk, in_d]), f32t(&[&r, &tk, out_d]));
-        let wp = push_node(
-            g,
-            gather.clone(),
-            vec![w, ids],
-            f32t(&[&r, &tk, out_d, in_d]),
-        );
+        let w_ty = f32t(&[&r, &tk, out_d, in_d]);
+        let wp = push_node(g, gather.clone(), vec![w, ids], w_ty);
         let sup = push_node(g, gather.clone(), vec![su, ids], in_ty.clone());
         let svp = push_node(g, gather.clone(), vec![sv, ids], out_ty.clone());
         let sc = add_row(g, Stage::Mul, vec![src, sup], in_ty.clone());
@@ -169,17 +165,9 @@ pub fn ergo_moe_graph(c: R2Cfg) -> Graph {
         cur = push_node(&mut g, Op::Mix(1), vec![normed, gates], f32t(&[&r, &h]));
         g.nodes[cur.0 as usize].numerics = Some(Numerics::default());
         let end = NodeId(g.nodes.len() as u32);
-        let (mut r, p) = (
-            Region {
-                kind: Composite::Named,
-                start,
-                end,
-                inputs: g.reads(start, end),
-                outputs: vec![cur],
-                named: None,
-            },
-            [("x", x_in), ("table", en_w), ("ids", ids), ("gates", gates)],
-        );
+        let reads = g.reads(start, end);
+        let mut r = Region::new(Composite::Named, [start, end], reads, vec![cur]);
+        let p = [("x", x_in), ("table", en_w), ("ids", ids), ("gates", gates)];
         let n = "rms_gather_mix";
         name_region(&g, &mut r, n, &p, &["mix"], &[("eps", rms)], &[]).unwrap();
         g.regions.push(r);
@@ -228,16 +216,14 @@ pub fn shard4(g: &Graph, mode: MoeShard) -> Graph {
     }
     let map = |id: NodeId| remap[sub[id.0 as usize].0 as usize];
     let pos = |e: NodeId| NodeId(keep[..e.0 as usize].iter().filter(|&&k| k).count() as u32);
-    g.entries[0]
-        .outputs
-        .iter_mut()
-        .for_each(|o| o.node = map(o.node));
+    for o in &mut g.entries[0].outputs {
+        o.node = map(o.node);
+    }
     for r in &mut g.regions {
         (r.start, r.end) = (pos(r.start), pos(r.end));
-        r.inputs
-            .iter_mut()
-            .chain(&mut r.outputs)
-            .for_each(|n| *n = map(*n));
+        for n in r.inputs.iter_mut().chain(&mut r.outputs) {
+            *n = map(*n);
+        }
     }
     g.nodes = nodes;
     g

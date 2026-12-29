@@ -15,13 +15,13 @@ use tessera_graph::{DimName::Rows, Graph, Op, PathSeg, Placement};
 use tessera_graph_passes::MoeShard;
 use tessera_interp::Tensor;
 use tessera_lower::rule::ProposeFn;
-use tessera_lower::{
-    Compute, Device, Draft, Knobs, Plan, Platform, Rule, Settings, T, Term, Tree, lower, rules,
-};
+use tessera_lower::rules;
+use tessera_lower::{Compute, Device, Draft, Knobs, Plan, Platform, Rule, Settings, T, Term, Tree};
 use tessera_rule_cases::testing::cuda::{
     self, cuda_sized, find_step, opt_bf16_x, step_text, without_prefix,
 };
 use tessera_rule_cases::testing::names;
+use tessera_rule_cases::testing::trellis::low;
 use tessera_testkit::graphs::with_bf16_x;
 use tessera_testkit::{Noise, cosine_f32, x_pair_of};
 
@@ -83,9 +83,6 @@ fn dev_for(plat: &Platform, f: &str, bf: bool, a8: bool) -> Device {
 fn cuda_sm80() -> Option<(Settings, Platform)> {
     cuda::cuda_runner().filter(|(_, g)| tessera_device::sm_arch(&g.arch) >= Some(80))
 }
-fn low(g: &Graph, r: u64, d: &Device) -> Plan {
-    lower(g, 0, &[(Rows, r)], d).unwrap()
-}
 fn low_k(g: &Graph, r: u64, d: &Device, k: &[(&str, u64)]) -> Plan {
     let mut d = d.clone();
     d.knobs = pf_knobs(k);
@@ -106,11 +103,8 @@ fn cap_cfg(e: u64, tk: u64, h: u64, f: u64, cap: f32) -> R2Cfg {
     c
 }
 fn assert_tol(got: &[f32], want: &[f32], cos: f32, rel: f32, lbl: &str) {
-    let fin = got.iter().all(|v| v.is_finite());
-    assert!(
-        fin && cosine_f32(got, want) >= cos && rel_l2(got, want) < rel,
-        "{lbl}"
-    );
+    let ok = got.iter().all(|v| v.is_finite()) && cosine_f32(got, want) >= cos;
+    assert!(ok && rel_l2(got, want) < rel, "{lbl}");
 }
 fn pf_knobs(pairs: &[(&str, u64)]) -> Knobs {
     r2_knobs(R2_PF, pairs)
@@ -119,21 +113,14 @@ fn has_def(plan: &Plan, name: &str, needle: &str) -> bool {
     defines(plan, name).contains(&needle)
 }
 fn assert_pf_selected(plan: &Plan, label: &str) {
-    let ns = names(plan);
-    assert!(
-        [GRP, PR, UP, DN].iter().all(|w| ns.contains(w)),
-        "{label}: {ns:?}"
-    );
+    let (ns, want) = (names(plan), [GRP, PR, UP, DN]);
+    assert!(want.iter().all(|w| ns.contains(w)), "{label}: {ns:?}");
     let bad = |n: &&str| n.starts_with("picked_trellis_mma") || n.starts_with("picked_trellis_pre");
     assert!(!ns.iter().any(bad), "{label}: unfused step in {ns:?}");
 }
 fn assert_pf_declined(plan: &Plan, label: &str) {
-    assert!(
-        !names(plan)
-            .iter()
-            .any(|n| n.starts_with("picked_trellis_r2_pf_")),
-        "{label}"
-    );
+    let hit = |n: &&str| n.starts_with("picked_trellis_r2_pf_");
+    assert!(!names(plan).iter().any(hit), "{label}");
 }
 
 #[test]
@@ -550,10 +537,8 @@ fn cuda_pf_parity() {
         let (si, so, bf) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
         let tail = mask & 8 != 0 || mask == 7;
         let cfg = R2Cfg::new(8, 2, h, f, si, so, tail);
-        let (base, w) = (
-            ergo_moe_graph(cfg),
-            R2Weights::make(cfg, up_f, dn_f, &mut rng),
-        );
+        let base = ergo_moe_graph(cfg);
+        let w = R2Weights::make(cfg, up_f, dn_f, &mut rng);
         let g = opt_bf16_x(base.clone(), bf);
         let mut dev = r2_dev(&gpu, up_f, dn_f, bf);
         let a8 = up_f.ends_with("pmul1x_f16");
@@ -565,10 +550,8 @@ fn cuda_pf_parity() {
         assert_pf_selected(&fused, &lbl);
         assert_eq!(has_def(&fused, UP, "#define R2_PF_A8 1"), a8, "{lbl}");
         let [r_ins, g_ins] = pf_inputs(cfg, rows as usize, bf, &mut rng);
-        let (ref_y, got) = (
-            eval_ref(&base, &w, cfg, &r_ins),
-            eval_plan(fused, &set, &w, &g_ins),
-        );
+        let ref_y = eval_ref(&base, &w, cfg, &r_ins);
+        let got = eval_plan(fused, &set, &w, &g_ins);
         let unf = eval_plan(unfused_plan(&g, rows, &dev), &set, &w, &g_ins);
         assert_pf_close(&got, &unf, &lbl);
         assert_pf_close(&got, &ref_y, &lbl);
@@ -661,10 +644,7 @@ fn cuda_pf_part8() {
         return;
     };
     let [_, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
-    let bare = R2Cfg {
-        with_tail: false,
-        ..cfg
-    };
+    let bare = R2Cfg::new(6, 2, 384, 256, true, false, false);
     let g = with_mean_mix(with_bf16_x(ergo_moe_graph(bare)), cfg.experts, 8);
     let run = |on: u64| {
         let mut dev = r2_dev(&gpu, f, f, true);
@@ -699,10 +679,8 @@ fn cuda_pf_range() {
             assert!(got.iter().all(|v| v.is_finite()) && got.iter().any(|&v| v != 0.0));
             let peak = |v: &[f32]| v.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
             let r = peak(&got) / peak(&ref_y).max(1e-38);
-            assert!(
-                (0.7..=1.35).contains(&r) && cosine_f32(&got, &ref_y) >= 0.99,
-                "{lbl}"
-            );
+            let ok = (0.7..=1.35).contains(&r) && cosine_f32(&got, &ref_y) >= 0.99;
+            assert!(ok, "{lbl}");
         }
     }
 }
@@ -750,10 +728,8 @@ fn mx8_f16_selection() {
     let (up_f, dn_f) = ("trellis_k2p5_pmul1x_f16", "trellis_k3_pmul1x_f16");
     #[rustfmt::skip]
     let plats = [(gb10_plat(), true), (sm120_plat(), true), (sm89_plat(), false)];
-    let (k1, k16) = (
-        [("mx8_f16", 1), ("bm", 64), ("dual_ob", 0)],
-        [("mx8_f16", 1), ("bm", 128), ("dual_ob", 0)],
-    );
+    let k1 = [("mx8_f16", 1), ("bm", 64), ("dual_ob", 0)];
+    let k16 = [("mx8_f16", 1), ("bm", 128), ("dual_ob", 0)];
     let kd2 = [("mx8_f16", 1), ("bm", 64), ("dual_ob", 1)];
     for (plat, mx8) in plats {
         let dev = r2_dev(&plat, up_f, dn_f, true);
@@ -772,10 +748,8 @@ fn mx8_f16_selection() {
         assert!(has_def(&p1, DN, "#define R2_PF_K2_BITS 6"));
         let p16 = low_k(&g, 1024, &dev, &k16);
         assert_eq!(pair(&p16), ("r2_pf16_up_k2_mx8", "r2_pf16_dn1_k2_mx8"));
-        assert_eq!(
-            entry_of(&low_k(&g, 1024, &dev, &kd2), DN),
-            "r2_pf_dn2_k2_mx8"
-        );
+        let pd2 = low_k(&g, 1024, &dev, &kd2);
+        assert_eq!(entry_of(&pd2, DN), "r2_pf_dn2_k2_mx8");
     }
 }
 
@@ -890,14 +864,6 @@ fn mix_fuse_plan() {
         assert!(names(&p0).contains(&"mix") && !entry_of(&p0, DN).starts_with("m_"));
         assert_eq!(find_step(&p0, DN).kernel.order(), Order::PerConfig);
     }
-    let cfg = R2Cfg::new(4, 2, 128, 128, false, false, false);
-    let (g, mut rng) = (with_direct_mix(ergo_moe_graph(cfg), false), Noise(0x1017));
-    let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
-    let x = rng.scaled(&[2, 128], false, 0.5);
-    let ids = Tensor::u32(vec![2, 2], vec![0, 2, 1, 3]);
-    let gts = rng.scaled(&[2, 2], false, 0.5);
-    let out = eval_ref(&g, &w, cfg, &[x, ids, gts]);
-    assert!(out.len() == 256 && out.iter().all(|v| v.is_finite()));
 }
 
 #[test]

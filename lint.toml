@@ -101,7 +101,7 @@ crate_test_limits = [
     { path = "engine/rules/cuda-rocm-trellis/", max = 25, reason = "Measured 25. Target 10." },
     { path = "engine/rules/cuda-smlp/", max = 17, reason = "Measured 17 with tests moved from engine/rules/cuda-kernels. Target 10." },
     { path = "engine/rules/cuda-trellis-moe/", max = 23, reason = "Measured 23. Target 10." },
-    { path = "engine/rules/cuda-trellis-relu2/", max = 35, reason = "Measured 35 with tests moved from engine/rules/cuda-relu2. Target 10." },
+    { path = "engine/rules/cuda-trellis-relu2/", max = 31, reason = "Measured 31. Target 10." },
     { path = "engine/rules/device-grid/", max = 18, reason = "Measured 18. Target 10." },
     { path = "engine/rules/device-linear/", max = 21, reason = "Measured 21. Target 10." },
     { path = "engine/rules/device/", max = 12, reason = "Measured 12. Target 10." },

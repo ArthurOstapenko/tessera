@@ -43,16 +43,10 @@ impl R2Weights {
     pub fn make(cfg: R2Cfg, up_name: &str, dn_name: &str, rng: &mut Noise) -> Self {
         let (e, h, f) = (cfg.experts as usize, cfg.hidden as usize, cfg.ffn as usize);
         let mk = |in_d, out_d, name, rng: &mut Noise| {
-            let (form, w) = (
-                named(name).unwrap(),
-                pack_trellis(e, in_d, out_d, name, rng),
-            );
-            (
-                form,
-                w,
-                rng.scaled(&[e, in_d], false, 0.5),
-                rng.scaled(&[e, out_d], false, 0.5),
-            )
+            let w = pack_trellis(e, in_d, out_d, name, rng);
+            let su = rng.scaled(&[e, in_d], false, 0.5);
+            let sv = rng.scaled(&[e, out_d], false, 0.5);
+            (named(name).unwrap(), w, su, sv)
         };
         Self {
             projs: [mk(h, f, up_name, rng), mk(f, h, dn_name, rng)],
@@ -110,12 +104,8 @@ pub fn with_run_means(mut g: Graph, run: u64) -> Graph {
         }
     };
     let split_ty = shaped(&[width / run, run]);
-    let split = push_node(
-        &mut g,
-        Op::View(View::Reshape(split_ty.shape.clone())),
-        vec![part],
-        split_ty,
-    );
+    let view = Op::View(View::Reshape(split_ty.shape.clone()));
+    let split = push_node(&mut g, view, vec![part], split_ty);
     let op = Op::Mean((r + 1) as u32);
     let node = push_node(&mut g, op, vec![split], shaped(&[width / run]));
     let role = Role::Logits;
@@ -141,21 +131,13 @@ pub fn with_mean_mix(g: Graph, experts: u64, run: u64) -> Graph {
         role,
         ty: gates_ty.clone(),
     });
-    let gates = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 2 },
-        vec![],
-        gates_ty.clone(),
-    );
+    let input = Op::Input { entry: 0, port: 2 };
+    let gates = push_node(&mut g, input, vec![], gates_ty.clone());
     let dims = vec![DimExpr::Const(experts), width.clone()];
     let table = push_f32_weight(&mut g, &["expert_norm"], dims);
     let mul = || Op::Row(Row(vec![Stage::Mul]));
-    let picked = push_node(
-        &mut g,
-        Op::Select(Select::Gather),
-        vec![table, ids],
-        ty.clone(),
-    );
+    let gather = Op::Select(Select::Gather);
+    let picked = push_node(&mut g, gather, vec![table, ids], ty.clone());
     let scaled = push_node(&mut g, mul(), vec![part, picked], ty.clone());
     let scales = push_node(&mut g, mul(), vec![gates, gates], gates_ty);
     let mix_ty = TensorType::new(vec![rows.clone(), width.clone()], DType::F32);

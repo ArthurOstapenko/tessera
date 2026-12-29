@@ -1,32 +1,29 @@
 //! Tests for fused CUDA decode ReLU^2 MoE.
 
 mod common;
+mod decode;
 
 use common::{R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs};
 use common::{rel_l2, shard4};
+use decode::{DN, GRP, PF_UP, R2_DEC, R2_PF, UP, pack_trellis, run_pair, step_flags};
 use tessera_cuda_trellis_relu2::RELU2_COMMON;
 use tessera_device::{Backend, flatten_local};
-use tessera_graph::{Graph, Op, Stage};
+use tessera_graph::{Graph, NodeId, Op, Stage};
 use tessera_graph_passes::MoeShard;
-use tessera_interp::{Tensor, run};
-use tessera_lower::form::{Load, named};
-use tessera_lower::{Arg, Compute, Device, Plan, Platform, Settings, Weight};
-use tessera_mem::trellis;
+use tessera_interp::Tensor;
+use tessera_lower::form::named;
+use tessera_lower::{Compute, Device, Plan, Platform, Weight};
 use tessera_rule_cases::testing::cuda::find_step;
-use tessera_rule_cases::testing::trellis::{gb10, gpu_platform, low, sm120};
-use tessera_rule_cases::testing::{names, scope};
+use tessera_rule_cases::testing::trellis::{fill_f32, gb10, gpu_platform, layer_scope, low};
+use tessera_rule_cases::testing::trellis::{scope_node, sm120};
+use tessera_rule_cases::testing::{bits, names, scope};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
-const R2_DEC: &str = "picked_trellis_relu2_decode";
 const R_SK: &str = "picked_trellis_relu2_decode:up_split_k";
 const K2: &str = "trellis_k2_mul1";
 const K3: &str = "trellis_k3_mul1";
-const UP: &str = "picked_trellis_r2_dec_up";
-const DN: &str = "picked_trellis_r2_dec_down";
-const GRP: &str = "picked_trellis_r2_pf_group";
-const PF_UP: &str = "picked_trellis_r2_pf_up";
 const GEN_BLK: &str = "R2_DEC_GEN_BLK";
 const EVICT: &str = "R2_DEC_EVICT";
 const B3_FS: [&str; 2] = ["trellis_k2p5_pmul1x_f16", "trellis_k2_pmul1x_f16"];
@@ -191,11 +188,8 @@ fn dec_format_guards() {
     assert_no_up(&gx, &dev, &[1, 4, 32]);
     let g = ergo_moe_graph(R2Cfg::small());
     for (f, b) in [(K2, false), (K2, true), ("trellis_k1p5_pmcgx", true)] {
-        assert_no_up(
-            &g,
-            &r2_device(&plat, [f; 2], b, Compute::Exact, 1, 0),
-            &[1, 16],
-        );
+        let ex = r2_device(&plat, [f; 2], b, Compute::Exact, 1, 0);
+        assert_no_up(&g, &ex, &[1, 16]);
     }
     let kvs = [
         ("group_min_rows", 2),
@@ -258,39 +252,6 @@ fn prefix_defs(plan: &Plan, name: &str) -> Vec<(String, String)> {
 fn def_val<'a>(defs: &'a [(String, String)], key: &str) -> Option<&'a str> {
     defs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
-fn step_flags(plan: &Plan, name: &str) -> u32 {
-    match find_step(plan, name).launches()[0].args.last() {
-        Some(Arg::Value(raw)) => u32::from_le_bytes(raw.as_slice().try_into().unwrap()),
-        _ => panic!("expected flags arg on {name}"),
-    }
-}
-fn pack_trellis(e: usize, k: usize, n: usize, k2: usize, r: &mut Noise) -> Vec<u8> {
-    let raw: Vec<u8> = (0..(e * n * k * k2 / 16))
-        .map(|_| (r.word() & 0xFF) as u8)
-        .collect();
-    trellis::packed(k, n, 0, &raw)
-}
-fn run_pair(
-    plan: Plan,
-    settings: &Settings,
-    g: &Graph,
-    ref_w: &[Tensor],
-    packed: [(usize, &'static dyn Load, &[u8]); 2],
-    inputs: &[Tensor],
-) -> (Vec<f32>, Vec<f32>) {
-    let mut runner = open(plan, settings).unwrap();
-    for (i, w) in ref_w.iter().enumerate() {
-        match packed.iter().find(|&&(idx, _, _)| idx == i) {
-            Some(&(_, f, b)) => runner.load_weight(i as u32, &Weight::Packed(f, b.to_vec())),
-            None => runner.load(i as u32, w.view()),
-        }
-        .unwrap();
-    }
-    let vs: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let (got, want) = (runner.run(&vs).unwrap(), run(g, ref_w, 0, inputs).unwrap());
-    let f = |v: Vec<Tensor>| v[0].floats().unwrap().to_vec();
-    (f(got), f(want))
-}
 
 fn run_dec_parity(form_name: &str, k2: usize, softcap: f32, bf16s: &[bool], cases: &[ParityCase]) {
     let Some((settings, plat)) = cuda_runner(false) else {
@@ -300,23 +261,19 @@ fn run_dec_parity(form_name: &str, k2: usize, softcap: f32, bf16s: &[bool], case
     cfg.softcap = softcap;
     let (g, form) = (ergo_moe_graph(cfg), named(form_name).unwrap());
     let (mut rng, e, h, f) = (Noise(23 + k2 as u64), 4usize, 256usize, 256usize);
-    let rand = |sh: Vec<usize>, sc: f32, r: &mut Noise| {
-        let v = (0..sh.iter().product()).map(|_| r.draw() * sc).collect();
-        Tensor::f32(sh, v)
-    };
     let us = if softcap > 0.0 { 1.6 } else { 0.4 };
     let ds = if softcap > 0.0 { 0.025 } else { 0.4 };
     let up_p = pack_trellis(e, h, f, k2, &mut rng);
     let dn_p = pack_trellis(e, f, h, k2, &mut rng);
     let ref_w = vec![
-        rand(vec![h], 0.4, &mut rng),
+        fill_f32(vec![h], 0.4, &mut rng),
         Tensor::f32(vec![e, f, h], form.unpack_all(&up_p)),
-        rand(vec![e, h], 0.4, &mut rng),
-        rand(vec![e, f], us, &mut rng),
+        fill_f32(vec![e, h], 0.4, &mut rng),
+        fill_f32(vec![e, f], us, &mut rng),
         Tensor::f32(vec![e, h, f], form.unpack_all(&dn_p)),
-        rand(vec![e, f], 0.4, &mut rng),
-        rand(vec![e, h], ds, &mut rng),
-        rand(vec![h], 0.4, &mut rng),
+        fill_f32(vec![e, f], 0.4, &mut rng),
+        fill_f32(vec![e, h], ds, &mut rng),
+        fill_f32(vec![h], 0.4, &mut rng),
     ];
     let cm = (7 << 5) | (3 << 9);
     let pk = [(1, form, &up_p[..]), (4, form, &dn_p[..])];
@@ -335,7 +292,7 @@ fn run_dec_parity(form_name: &str, k2: usize, softcap: f32, bf16s: &[bool], case
                 assert_eq!(find_step(&plan, UP).kernel.sizes()[3], sk as usize);
             }
             let iv = (0..rows * 2).map(|i| (i % e) as u32).collect();
-            let x = rand(vec![rows, h], 0.4, &mut rng);
+            let x = fill_f32(vec![rows, h], 0.4, &mut rng);
             let ins = [x, Tensor::u32(vec![rows, 2], iv)];
             let (gf, wf) = run_pair(plan, &settings, &g, &ref_w, pk, &ins);
             let (cos, err) = (cosine_f32(&gf, &wf), max_abs_diff(&gf, &wf));
@@ -684,7 +641,6 @@ const SMALL_TILE: &[(&str, u64)] = &[
     ("up_min_blocks", 3),
     ("dn_min_blocks", 3),
 ];
-const PF_RULE: &str = "picked_trellis_relu2_prefill";
 const PF_PREP: &str = "picked_trellis_r2_pf_prep";
 const PF_DN: &str = "picked_trellis_r2_pf_down";
 
@@ -749,8 +705,8 @@ fn k3_scale_knobs() {
     for (r, n, max) in [
         (R2_DEC, "group_warps", 32),
         (R2_DEC, "k2_gen_min_blocks", 3),
-        (PF_RULE, "group_warps", 32),
-        (PF_RULE, "prep_warps", 8),
+        (R2_PF, "group_warps", 32),
+        (R2_PF, "prep_warps", 8),
     ] {
         let k = format!("{r}:{n}");
         assert!(d.knobs.set(&k, 0).is_err() && d.knobs.set(&k, max + 1).is_err());
@@ -784,9 +740,9 @@ fn k3_scale_knobs() {
     assert!(entry_of(&p, DN).ends_with("dn1_k2_gen"));
     dv(&p, UP, GEN_BLK, "2");
     dv(&p, UP, "R2_SCALES", "9");
-    d.knobs = r2_knobs(PF_RULE, &[("up_min_blocks", 3), ("dn_min_blocks", 3)]);
+    d.knobs = r2_knobs(R2_PF, &[("up_min_blocks", 3), ("dn_min_blocks", 3)]);
     let big = low(&g, 96, &d);
-    d.knobs = r2_knobs(PF_RULE, SMALL_TILE);
+    d.knobs = r2_knobs(R2_PF, SMALL_TILE);
     let p = low(&g, 96, &d);
     for (s, k) in [(PF_UP, "R2_PF_UP_BLK"), (PF_DN, "R2_PF_DN_BLK")] {
         dv(&p, s, k, "3");
@@ -809,30 +765,16 @@ fn k3_scale_knobs() {
 
 #[test]
 fn k3_exact_matmul_declines() {
-    use tessera_graph::{Composite, NodeId, Region};
     let dev = packed_dev(&rtx6000(), false, PACKED);
-    let (mut g, mut rec) = (capped(256, 256, 4, 2), dev.recipe());
-    let sc = tessera_lower::Scoped {
-        at: "layer.0".into(),
-        compute: Some(Compute::Exact),
-        ..Default::default()
-    };
-    rec.scoped.push(sc);
+    let (base, mut rec) = (capped(256, 256, 4, 2), dev.recipe());
+    rec.scoped.push(layer_scope(Compute::Exact));
     let exact = dev.with(&rec);
-    for (i, n) in g.nodes.iter().enumerate() {
+    for (i, n) in base.nodes.iter().enumerate() {
         if n.op != Op::Matmul {
             continue;
         }
-        let id = NodeId(i as u32);
-        let r = Region {
-            kind: Composite::Layer,
-            start: id,
-            end: NodeId(id.0 + 1),
-            inputs: n.args.clone(),
-            outputs: vec![id],
-            named: None,
-        };
-        g.regions = vec![r];
+        let mut g = base.clone();
+        scope_node(&mut g, NodeId(i as u32));
         for rows in [4, 96] {
             let ns = names(&low(&g, rows, &exact));
             assert!(!ns.contains(&UP) && !ns.contains(&PF_UP), "{ns:?}");
@@ -868,7 +810,7 @@ fn cuda_k3_packed_exact() {
                 let mut d = r2d(&plat, [K3_HALF; 2], bf16);
                 if packed {
                     d = packed_dev(&plat, bf16, lay);
-                    d.knobs = r2_knobs(PF_RULE, SMALL_TILE);
+                    d.knobs = r2_knobs(R2_PF, SMALL_TILE);
                 }
                 if rows == 1 {
                     d.knobs = r2_knobs(R2_DEC, &[("up_split_k", 1), ("dn_split_n_log2", sp)]);
@@ -903,11 +845,7 @@ fn cuda_k3_packed_exact() {
             assert!(want.iter().all(|v| v.is_finite()));
             for sp in 0..=if rows == 1 { 3 } else { 0 } {
                 let got = eval(true, sp);
-                let ok = got
-                    .iter()
-                    .zip(&want)
-                    .all(|(a, b)| a.to_bits() == b.to_bits());
-                assert!(ok, "{lay:?}/{rows}/{bf16}/{sp}");
+                assert!(bits(&got) == bits(&want), "{lay:?}/{rows}/{bf16}/{sp}");
             }
         }
     }

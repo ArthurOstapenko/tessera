@@ -1,55 +1,31 @@
 //! Tests for the decode ReLU^2 MoE with a row-form down.
 
 mod common;
+mod decode;
 
 use common::{R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs};
 use common::{rel_l2, shard4};
+use decode::{DN, GRP, PF_UP, R2_DEC, R2_PF, UP, pack_trellis, run_pair, step_flags};
 use tessera_cuda_trellis_relu2 as _;
-use tessera_graph::DimName::Rows;
-use tessera_graph::Graph;
 use tessera_graph_passes::MoeShard;
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::form::named;
-use tessera_lower::{Arg, Compute, Device, Limits, Plan, Platform, Settings, Weight, lower};
+use tessera_lower::{Compute, Plan, Platform};
 use tessera_mem::trellis;
 use tessera_rule_cases::testing::cuda::find_step;
-use tessera_rule_cases::testing::names;
+use tessera_rule_cases::testing::trellis::{fill_f32, gb10, low};
+use tessera_rule_cases::testing::{bits, names};
 use tessera_rules as _;
-use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
-const R2_DEC: &str = "picked_trellis_relu2_decode";
-const R2_PF: &str = "picked_trellis_relu2_prefill";
-const GRP: &str = "picked_trellis_r2_pf_group";
-const UP: &str = "picked_trellis_r2_dec_up";
-const DN: &str = "picked_trellis_r2_dec_down";
 const K4: &str = "trellis_k4_mul1";
 const ROWS: &str = "trellis_rows_mul1";
 const PLAIN: &str = "picked_trellis_rows_mul1";
-const PF_UP: &str = "picked_trellis_r2_pf_up";
 const PF_DN: &str = "picked_trellis_r2_pf_rows";
 const GROUPED: u32 = 1;
 const ROW_IN: u32 = 1 << 11;
 const ROW_DOWN: u32 = 1 << 11;
 const ROW_ALL: u32 = 1 << 12;
-
-fn gb10() -> Platform {
-    let lim = Limits {
-        group_bytes: 48 << 10,
-        dynamic_group_bytes: 99 << 10,
-        ..Limits::assumed()
-    };
-    let mut p = Platform::host(lim);
-    (p.backend, p.arch, p.name, p.units, p.bandwidth) = (
-        "cuda".into(),
-        "sm_121".into(),
-        "NVIDIA GB10".into(),
-        48,
-        273e9,
-    );
-    p.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    p
-}
 
 /// `base` with a row-form down and no tail.
 fn row_cfg(base: R2Cfg) -> R2Cfg {
@@ -60,19 +36,8 @@ fn row_cfg(base: R2Cfg) -> R2Cfg {
     }
 }
 
-fn low(g: &Graph, rows: u64, dev: &Device) -> Plan {
-    lower(g, 0, &[(Rows, rows)], dev).unwrap()
-}
-
-fn flags_of(plan: &Plan, name: &str) -> u32 {
-    match find_step(plan, name).launches()[0].args.last() {
-        Some(Arg::Value(raw)) => u32::from_le_bytes(raw.as_slice().try_into().unwrap()),
-        _ => panic!("no flags on {name}"),
-    }
-}
-
 fn up_flags(plan: &Plan) -> u32 {
-    flags_of(plan, UP)
+    step_flags(plan, UP)
 }
 
 /// A row chain takes the row kernels.
@@ -87,7 +52,7 @@ fn rows_lower() {
         let plan = low(&g, rows, &dev);
         assert_eq!(entry_of(&plan, PF_DN), entry, "{rows}");
         assert_eq!(find_step(&plan, PF_DN).kernel.sizes()[1..3], [8192, 4096]);
-        assert_eq!(flags_of(&plan, PF_UP) & ROW_IN, ROW_IN, "{rows}");
+        assert_eq!(step_flags(&plan, PF_UP) & ROW_IN, ROW_IN, "{rows}");
         assert!(defines(&plan, PF_DN).contains(&"#define R2_ROW_SKIP_TI 4"));
     }
     dev.knobs = r2_knobs(R2_DEC, &[("row_max_rows", 512)]);
@@ -100,7 +65,7 @@ fn rows_lower() {
         assert_eq!(find_step(&plan, DN).kernel.sizes()[1..], [8192, 4096]);
         assert_eq!(up_flags(&plan) & (ROW_DOWN | ROW_ALL), ROW_DOWN | ROW_ALL);
         assert_eq!(up_flags(&plan) & GROUPED, u32::from(rows > 1), "{rows}");
-        assert_eq!(flags_of(&plan, DN) & GROUPED, 0, "{rows}");
+        assert_eq!(step_flags(&plan, DN) & GROUPED, 0, "{rows}");
     }
     let mut flat = dev.clone();
     flat.knobs = r2_knobs(R2_DEC, &[("row_group", 0)]);
@@ -131,22 +96,12 @@ fn rows_leave_rotated() {
     let plan = low(&g, 1, &dev);
     assert_eq!(entry_of(&plan, DN), "r2c_dec_dn1_k4_mul1");
     assert_eq!(up_flags(&plan) & (ROW_DOWN | ROW_ALL), 0);
-    assert_eq!(flags_of(&low(&g, 4096, &dev), PF_UP) & ROW_IN, 0);
+    assert_eq!(step_flags(&low(&g, 4096, &dev), PF_UP) & ROW_IN, 0);
 }
 
 /// Random row sets. `cooked`: plain tile order, width runs.
-fn row_set(
-    cooked: bool,
-    e: usize,
-    [inp, out]: [usize; 2],
-    exact: &[u32],
-    r: &mut Noise,
-) -> Vec<u8> {
-    let map = if out.is_multiple_of(2048) && !cooked {
-        trellis::ROW_MAP
-    } else {
-        0
-    };
+fn row_set(cooked: bool, [e, inp, out]: [usize; 3], exact: &[u32], r: &mut Noise) -> Vec<u8> {
+    let map = [0, trellis::ROW_MAP][usize::from(out.is_multiple_of(2048) && !cooked)];
     let widths: Vec<u32> = (0..e * 128)
         .map(|i| match i as u32 % 128 {
             _ if !cooked => 2 + (i as u32 / 4 + i as u32 / 128) % 5,
@@ -178,37 +133,6 @@ fn row_set(
     bytes
 }
 
-/// The device's output and the interpreter's, on unpacked weights.
-fn run_rows(
-    plan: Plan,
-    settings: &Settings,
-    g: &Graph,
-    w: &[Tensor],
-    packed: [&[u8]; 2],
-    ins: &[Tensor],
-) -> [Vec<f32>; 2] {
-    let mut runner = open(plan, settings).unwrap();
-    for (i, t) in w.iter().enumerate() {
-        match i {
-            1 => runner.load_weight(1, &Weight::Packed(named(K4).unwrap(), packed[0].to_vec())),
-            4 => runner.load_weight(4, &Weight::Packed(named(ROWS).unwrap(), packed[1].to_vec())),
-            _ => runner.load(i as u32, t.view()),
-        }
-        .unwrap();
-    }
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let (got, want) = (runner.run(&views).unwrap(), run(g, w, 0, ins).unwrap());
-    [got, want].map(|v| v[0].floats().unwrap().to_vec())
-}
-
-fn row_parity(dims: [usize; 2], exact: &[u32], sizes: &[usize]) {
-    row_parity_of([false, false], dims, exact, sizes);
-}
-
-fn same_bits(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-}
-
 /// `dead`: runs of up rows have a zero output scale.
 fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], sizes: &[usize]) {
     let Some((settings, mut plat)) = cuda_runner(false) else {
@@ -221,30 +145,22 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
         plat.row = Some(row);
     }
     let e = 4usize;
-    let g = ergo_moe_graph(row_cfg(R2Cfg {
-        experts: e as u64,
-        hidden: h as u64,
-        ffn: f as u64,
-        ..R2Cfg::small()
-    }));
+    let mut cfg = row_cfg(R2Cfg::small());
+    (cfg.experts, cfg.hidden, cfg.ffn) = (e as u64, h as u64, f as u64);
+    let g = ergo_moe_graph(cfg);
     let mut rng = Noise(41 + h as u64 + exact.len() as u64);
-    let rand = |sh: Vec<usize>, sc: f32, r: &mut Noise| {
-        let v = (0..sh.iter().product()).map(|_| r.draw() * sc).collect();
-        Tensor::f32(sh, v)
-    };
-    let raw: Vec<u8> = (0..e * f * h / 2).map(|_| rng.word() as u8).collect();
-    let up_p = trellis::packed(h, f, 0, &raw);
-    let dn_p = row_set(cooked, e, [f, h], exact, &mut rng);
+    let up_p = pack_trellis(e, h, f, 8, &mut rng);
+    let dn_p = row_set(cooked, [e, f, h], exact, &mut rng);
     let unpack = |form: &str, bytes: &[u8]| named(form).unwrap().unpack_all(bytes);
     let mut w = vec![
-        rand(vec![h], 0.4, &mut rng),
+        fill_f32(vec![h], 0.4, &mut rng),
         Tensor::f32(vec![e, f, h], unpack(K4, &up_p)),
-        rand(vec![e, h], 0.4, &mut rng),
-        rand(vec![e, f], 0.4, &mut rng),
+        fill_f32(vec![e, h], 0.4, &mut rng),
+        fill_f32(vec![e, f], 0.4, &mut rng),
         Tensor::f32(vec![e, h, f], unpack(ROWS, &dn_p)),
-        rand(vec![e, f], 0.4, &mut rng),
-        rand(vec![e, h], 0.4, &mut rng),
-        rand(vec![h], 0.4, &mut rng),
+        fill_f32(vec![e, f], 0.4, &mut rng),
+        fill_f32(vec![e, h], 0.4, &mut rng),
+        fill_f32(vec![h], 0.4, &mut rng),
     ];
     if dead {
         // Longer runs in each expert.
@@ -256,6 +172,11 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
         }
         w[3] = Tensor::f32(vec![e, f], sv);
     }
+    let pk = [
+        (1, named(K4).unwrap(), &up_p[..]),
+        (4, named(ROWS).unwrap(), &dn_p[..]),
+    ];
+    let go = |plan: Plan, ins: &[Tensor]| run_pair(plan, &settings, &g, &w, pk, ins);
     let fused = plat.mxfp8_tile().is_some();
     for bf16 in [false, true] {
         let dev = r2_device(&plat, [K4, ROWS], bf16, Compute::Bf16, 1, 0);
@@ -273,10 +194,8 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
         for &rows in sizes {
             let tag = format!("{h}x{f}/x={}/{bf16}/{rows}", exact.len());
             let ids = (0..rows * 2).map(|i| (i % e) as u32).collect();
-            let ins = [
-                rand(vec![rows, h], 0.4, &mut rng),
-                Tensor::u32(vec![rows, 2], ids),
-            ];
+            let x = fill_f32(vec![rows, h], 0.4, &mut rng);
+            let ins = [x, Tensor::u32(vec![rows, 2], ids)];
             let plan = low(&g, rows as u64, &dev);
             let dense = rows > 16;
             // Without FP8 tiles the plain row-set kernel reads the down.
@@ -295,12 +214,9 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
                 assert_eq!(names(&plan), steps, "{tag}");
                 assert_eq!(entry_of(&plan, DN), "r2c_row_dn", "{tag}");
             }
-            let [all, want] = run_rows(plan, &settings, &g, &w, [&up_p, &dn_p], &ins);
-            let (cos, err, rel) = (
-                cosine_f32(&all, &want),
-                max_abs_diff(&all, &want),
-                rel_l2(&all, &want),
-            );
+            let (all, want) = go(plan, &ins);
+            let (cos, err) = (cosine_f32(&all, &want), max_abs_diff(&all, &want));
+            let rel = rel_l2(&all, &want);
             // 8-bit activation tiles: the bound of the rotated prefill.
             let (lim, rlim, clim) = match (dense && fused, bf16) {
                 (true, _) => (5e-2, 1e-1, 0.995),
@@ -313,38 +229,32 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
             );
             if dense && dead {
                 // The knob at 0 reads every row.
-                let plan = low(&g, rows as u64, &whole);
-                let [off, _] = run_rows(plan, &settings, &g, &w, [&up_p, &dn_p], &ins);
-                assert!(same_bits(&all, &off), "{tag}: the row skip");
+                let off = go(low(&g, rows as u64, &whole), &ins).0;
+                assert!(bits(&all) == bits(&off), "{tag}: the row skip");
             }
             if dense && dead && fused {
                 // The sixteen-tile kernel takes small slots too.
                 let [off, on] = wide.each_ref().map(|d| {
                     let plan = low(&g, rows as u64, d);
                     assert_eq!(entry_of(&plan, PF_DN), "r2_pf16_dn1_rows_mx8", "{tag}");
-                    let [got, _] = run_rows(plan, &settings, &g, &w, [&up_p, &dn_p], &ins);
-                    got
+                    go(plan, &ins).0
                 });
-                assert!(same_bits(&on, &off), "{tag}: the wide row skip");
+                assert!(bits(&on) == bits(&off), "{tag}: the wide row skip");
             }
             if dense {
                 continue;
             }
             // One read per pick gives the same rows.
-            let plan = low(&g, rows as u64, &flat);
-            let [one, _] = run_rows(plan, &settings, &g, &w, [&up_p, &dn_p], &ins);
+            let one = go(low(&g, rows as u64, &flat), &ins).0;
             assert!(rel_l2(&one, &want) < rlim, "{tag}: ungrouped");
             // So do four warps a tile.
-            let plan = low(&g, rows as u64, &quad);
-            let [four, _] = run_rows(plan, &settings, &g, &w, [&up_p, &dn_p], &ins);
+            let four = go(low(&g, rows as u64, &quad), &ins).0;
             assert!(rel_l2(&four, &want) < rlim, "{tag}: four warps a tile");
             let plan = low(&g, rows as u64, &skips);
             assert!(!fused || up_flags(&plan) & ROW_ALL == 0, "{tag}");
-            let [live, _] = run_rows(plan, &settings, &g, &w, [&up_p, &dn_p], &ins);
-            assert!(
-                same_bits(&all, &live),
-                "{tag}: the live map changes the output"
-            );
+            let live = go(plan, &ins).0;
+            let same = bits(&all) == bits(&live);
+            assert!(same, "{tag}: the live map changes the output");
         }
     }
 }
@@ -352,12 +262,12 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
 #[test]
 fn rows_cuda_parity() {
     let few = [1usize, 2, 4, 15];
-    row_parity([256, 256], &[], &few);
-    row_parity([256, 256], &[3, 0, 16, 1], &few);
-    row_parity([2048, 256], &[], &few);
-    row_parity([2048, 256], &[2, 5, 0, 16], &few);
+    row_parity_of([false, false], [256, 256], &[], &few);
+    row_parity_of([false, false], [256, 256], &[3, 0, 16, 1], &few);
+    row_parity_of([false, false], [2048, 256], &[], &few);
+    row_parity_of([false, false], [2048, 256], &[2, 5, 0, 16], &few);
     // The width of one rank of eight: four column spans.
-    row_parity([8192, 512], &[1, 0, 16, 2], &few);
+    row_parity_of([false, false], [8192, 512], &[1, 0, 16, 2], &few);
 }
 
 /// The dense row reader matches the interpreter.
@@ -365,28 +275,18 @@ fn rows_cuda_parity() {
 fn rows_dense_parity() {
     // 300 rows: one full token tile and a part.
     let many = [17usize, 40, 200, 300];
-    row_parity([256, 256], &[], &many);
-    row_parity([256, 256], &[3, 0, 16, 1], &many);
-    row_parity([2048, 256], &[2, 5, 0, 16], &many);
-    row_parity([8192, 512], &[1, 0, 16, 2], &many);
+    row_parity_of([false, false], [256, 256], &[], &many);
+    row_parity_of([false, false], [256, 256], &[3, 0, 16, 1], &many);
+    row_parity_of([false, false], [2048, 256], &[2, 5, 0, 16], &many);
+    row_parity_of([false, false], [8192, 512], &[1, 0, 16, 2], &many);
 }
 
 /// A matrix whose every row is exact.
 #[test]
 fn rows_all_exact_parity() {
-    row_parity([2048, 256], &[256, 0, 16, 256], &[1usize, 4, 15]);
-    row_parity_of(
-        [true, false],
-        [2048, 256],
-        &[256, 0, 16, 256],
-        &[40usize, 300],
-    );
-    row_parity_of(
-        [true, false],
-        [8192, 512],
-        &[512, 0, 16, 2],
-        &[17usize, 300],
-    );
+    row_parity_of([false, false], [2048, 256], &[256, 0, 16, 256], &[1, 4, 15]);
+    row_parity_of([true, false], [2048, 256], &[256, 0, 16, 256], &[40, 300]);
+    row_parity_of([true, false], [8192, 512], &[512, 0, 16, 2], &[17, 300]);
 }
 
 /// The same with plain-order rows in width runs.
