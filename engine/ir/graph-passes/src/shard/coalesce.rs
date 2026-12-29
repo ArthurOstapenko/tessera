@@ -186,6 +186,13 @@ fn entry_needed(g: &Graph) -> Vec<Vec<bool>> {
         .collect()
 }
 
+/// A combined collective must preserve each entry's input ports.
+pub(super) fn same_entries(g: &Graph, a: NodeId, b: NodeId) -> bool {
+    let needed = entry_needed(g);
+    let (a, b) = (a.0 as usize, b.0 as usize);
+    needed.iter().all(|n| n[a] == n[b]) && (g.entries.is_empty() || needed.iter().any(|n| n[a]))
+}
+
 pub(super) fn remove_dead(g: &mut Graph, dead: NodeId) {
     debug_assert!(!is_live(g, dead));
     g.nodes.remove(dead.0 as usize);
@@ -355,14 +362,7 @@ pub(super) fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Option<Graph> {
             continue;
         }
         let roled = output_roled(&g);
-        let needed = entry_needed(&g);
-        if roled[ar_a.0 as usize]
-            || roled[ar_b.0 as usize]
-            || needed
-                .iter()
-                .any(|n| n[ar_a.0 as usize] != n[ar_b.0 as usize])
-            || (!g.entries.is_empty() && !needed.iter().any(|n| n[ar_a.0 as usize]))
-        {
+        if roled[ar_a.0 as usize] || roled[ar_b.0 as usize] || !same_entries(&g, ar_a, ar_b) {
             continue;
         }
         if g.regions.iter().any(|reg| {

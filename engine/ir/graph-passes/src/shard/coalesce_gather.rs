@@ -1,7 +1,9 @@
 //! Sibling AllGather coalescing pass.
 
 use super::Fit;
-use super::coalesce::{contains, hoist_cone, insert_before, is_live, redirect, remove_dead};
+use super::coalesce::{
+    contains, hoist_cone, insert_before, is_live, redirect, remove_dead, same_entries,
+};
 use tessera_graph::{
     DimExpr, Graph, Node, NodeId, Op, Placement, Row, Shape, Stage, TensorType, View, poly,
 };
@@ -237,6 +239,9 @@ pub(super) fn coalesce_gathers(out: &mut Graph, fit: &Fit) {
             else {
                 continue;
             };
+            if out.entries.len() > 1 && !same_entries(out, ag_a, ag_b) {
+                continue;
+            }
             let mut tried = out.clone();
             if let Some((w_a, w_b)) = re_place {
                 let p = Placement::Split {

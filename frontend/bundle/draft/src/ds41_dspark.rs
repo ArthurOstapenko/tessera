@@ -1,4 +1,8 @@
-//! Built-in DeepSeek-V4.1 3-layer DSpark MTP speculative bundle loader.
+//! DSpark speculative bundle loader.
+
+mod ling;
+#[cfg(test)]
+mod ling_test;
 
 use crate::dflash::DFlash;
 use crate::dflash_ple::draft_context;
@@ -14,7 +18,7 @@ use tessera_bundle_core::{Overrides, Weights, load_tapped, offer_for};
 use tessera_checkpoint::{Offer, RawSpan, Slice, Stored};
 use tessera_engine::ds41::dspark::{Config, DEFAULT_SHORTLIST, stepper, stepper_host_embed};
 use tessera_engine::ds41::{Moe, RotatedMoe};
-use tessera_engine::{Filed, Knobs, PathSeg, PleConfig, PleRowFormat, Stack, Steps};
+use tessera_engine::{Filed, Graph, Knobs, PathSeg, PleConfig, PleRowFormat, Stack, Steps};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, tessera_checkpoint::Error>;
@@ -139,7 +143,7 @@ pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
     })
 }
 
-/// Whether `dir` holds a DeepSeek-V4.1 built-in DSpark MTP drafter.
+/// Whether `dir` holds a DSpark drafter.
 pub fn is_dspark(dir: &Path, overrides: &Overrides, manifest: Option<&str>) -> Result<bool> {
     let cfg_path = dir.join("config.json");
     if !cfg_path.is_file() {
@@ -149,6 +153,9 @@ pub fn is_dspark(dir: &Path, overrides: &Overrides, manifest: Option<&str>) -> R
     let Ok(root) = serde_json::from_str::<Value>(&json) else {
         return Ok(false);
     };
+    if ling::matches(&root) {
+        return Ok(true);
+    }
     if !is_ds41_json(&root) || parse_config(&json, [1, 16]).is_err() {
         return Ok(false);
     }
@@ -196,8 +203,7 @@ pub fn rules(c: &Config, rotated: bool, host_embed: bool) -> Vec<Rule> {
         ),
     ]);
     if c.markov_shift && c.active_shortlist().is_some() {
-        out.push(("markov_head.w2_bias".into(), PLAIN_W2_BIAS.into()));
-        out.push(("markov_head.w2_bias_rep".into(), PLAIN_W2_BIAS_REP.into()));
+        shift_rules(&mut out);
     }
     for l in 0..c.stack.layers as usize {
         let dst = format!("layers.{l}");
@@ -256,25 +262,30 @@ pub fn rules(c: &Config, rotated: bool, host_embed: bool) -> Vec<Rule> {
     out
 }
 
+fn shift_rules(out: &mut Vec<Rule>) {
+    out.push(("markov_head.w2_bias".into(), PLAIN_W2_BIAS.into()));
+    out.push(("markov_head.w2_bias_rep".into(), PLAIN_W2_BIAS_REP.into()));
+}
+
 fn to_le_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 /// Computes `W2 @ mean(W1)` per-token Markov screening bias.
-fn markov_w2_mean(draft: &dyn Offer, cfg: &Config) -> Result<Vec<f32>> {
-    let (v, r) = (cfg.stack.vocab as usize, cfg.markov_rank as usize);
-    let last = cfg.stack.layers - 1;
-    let w1_key = format!("mtp.{last}.markov_head.embed.weight");
-    let w2_key = format!("mtp.{last}.markov_head.head.weight");
+fn markov_w2_mean(
+    draft: &dyn Offer,
+    (v, r): (usize, usize),
+    [w1_key, w2_key]: [&str; 2],
+) -> Result<Vec<f32>> {
     let w1 = draft
-        .floats(&w1_key)
-        .map_err(|e| format!("ds41 dspark markov head {w1_key}: {e}"))?;
+        .floats(w1_key)
+        .map_err(|e| format!("dspark markov head {w1_key}: {e}"))?;
     let w2 = draft
-        .floats(&w2_key)
-        .map_err(|e| format!("ds41 dspark markov head {w2_key}: {e}"))?;
+        .floats(w2_key)
+        .map_err(|e| format!("dspark markov head {w2_key}: {e}"))?;
     if v == 0 || r == 0 || w1.len() != v * r || w2.len() != v * r {
         return Err(format!(
-            "ds41 dspark markov head shape mismatch: vocab={v} rank={r} w1={} w2={}",
+            "dspark markov head shape mismatch: vocab={v} rank={r} w1={} w2={}",
             w1.len(),
             w2.len()
         )
@@ -319,28 +330,49 @@ impl DsparkOffer {
         if !draft_slices.iter().any(|s| s.name == bias_key) {
             synth.insert(bias_key, (vec![1], vec![0.0f32]));
         }
+        let mut offer = Self::shared(draft, target, ["embed.weight", "head.weight"], synth);
         if cfg.markov_shift && cfg.active_shortlist().is_some() {
-            let mu = markov_w2_mean(draft.as_ref(), cfg)?;
-            let v = cfg.stack.vocab as usize;
-            synth.insert(PLAIN_W2_BIAS.into(), (vec![v], mu.clone()));
-            synth.insert(PLAIN_W2_BIAS_REP.into(), (vec![v, 1], mu));
+            let p = format!("mtp.{}.markov_head", cfg.stack.layers - 1);
+            offer.shift(
+                &cfg.stack,
+                cfg.markov_rank,
+                [&format!("{p}.embed.weight"), &format!("{p}.head.weight")],
+            )?;
         }
+        Ok(offer)
+    }
+
+    fn shift(&mut self, stack: &Stack, rank: u64, names: [&str; 2]) -> Result<()> {
+        let v = stack.vocab as usize;
+        let mu = markov_w2_mean(self.draft.as_ref(), (v, rank as usize), names)?;
+        self.synth
+            .insert(PLAIN_W2_BIAS.into(), (vec![v], mu.clone()));
+        self.synth
+            .insert(PLAIN_W2_BIAS_REP.into(), (vec![v, 1], mu));
+        Ok(())
+    }
+
+    fn shared(
+        draft: Box<dyn Offer>,
+        target: Option<Box<dyn Offer>>,
+        names: [&str; 2],
+        synth: HashMap<String, (Vec<usize>, Vec<f32>)>,
+    ) -> Self {
         let mut from_target = HashMap::new();
         if let Some(tgt) = &target {
-            for want in ["embed.weight", "head.weight"] {
-                if !draft_slices.iter().any(|s| s.name == want)
-                    && tgt.slices().iter().any(|s| s.name == want)
-                {
+            let (ds, ts) = (draft.slices(), tgt.slices());
+            for want in names {
+                if !ds.iter().any(|s| s.name == want) && ts.iter().any(|s| s.name == want) {
                     from_target.insert(want.into(), ());
                 }
             }
         }
-        Ok(Self {
+        Self {
             draft,
             target,
             from_target,
             synth,
-        })
+        }
     }
 
     fn backend(&self, name: &str) -> &dyn Offer {
@@ -503,6 +535,7 @@ impl Offer for DsparkOffer {
 }
 
 fn direct_embed_ple(
+    name: &str,
     want: [usize; 2],
     overrides: &Overrides,
     user: &[Rule],
@@ -511,7 +544,7 @@ fn direct_embed_ple(
     if overrides.uses_device_embed() || !user.is_empty() {
         return Ok(None);
     }
-    let Some(sp) = offer.raw_span("embed.weight")? else {
+    let Some(sp) = offer.raw_span(name)? else {
         return Ok(None);
     };
     let (fmt, elem) = match sp.dtype.as_str() {
@@ -530,16 +563,27 @@ fn direct_embed_ple(
     Ok(Some(cfg))
 }
 
-/// Loads a tapped DS4.1 target and DSpark MTP drafter.
-pub fn load(
+struct Draft {
+    graph: Graph,
+    offer: DsparkOffer,
+    rules: Vec<Rule>,
+    ple: Option<PleConfig>,
+    layers: u64,
+    block: u64,
+    context: u64,
+    noise: u32,
+    taps: Vec<u64>,
+}
+
+fn deepseek(
+    json: &str,
     [target_dir, draft_dir]: [&Path; 2],
-    ([slots, context], steps): ([u64; 2], Steps),
+    [slots, context]: [u64; 2],
     user: &[Rule],
     overrides: &Overrides,
     manifest: Option<&str>,
-) -> Result<DFlash> {
-    let json = overrides.merged("config.json", &draft_dir.join("config.json"))?;
-    let mut dcfg = parse_config(&json, [slots, context])?;
+) -> Result<Draft> {
+    let mut dcfg = parse_config(json, [slots, context])?;
     let draft_ctx = draft_context(context, Some(dcfg.sliding_window));
     dcfg.stack.max_context = draft_ctx;
     let draft_raw = offer_for(draft_dir, manifest, overrides)?;
@@ -550,35 +594,67 @@ pub fn load(
     let slices = dspark_offer.slices();
     let rotated = mtp_rotated(&slices);
     let ple = direct_embed_ple(
+        "embed.weight",
         [dcfg.stack.vocab as usize, dcfg.stack.hidden as usize],
         overrides,
         user,
         &dspark_offer,
     )?;
     let host_embed = ple.is_some();
-    let mut all_rules = rules(&dcfg, rotated, host_embed);
-    all_rules.extend_from_slice(user);
+    let rules = rules(&dcfg, rotated, host_embed);
     let graph = match (rotated, host_embed) {
         (false, false) => stepper::<Moe>(&dcfg),
         (false, true) => stepper_host_embed::<Moe>(&dcfg),
         (true, false) => stepper::<RotatedMoe>(&dcfg),
         (true, true) => stepper_host_embed::<RotatedMoe>(&dcfg),
     };
+    Ok(Draft {
+        graph,
+        offer: dspark_offer,
+        rules,
+        ple,
+        layers: dcfg.stack.layers,
+        block: dcfg.block_size,
+        context: draft_ctx,
+        noise: dcfg.noise_token,
+        taps: dcfg.target_layers,
+    })
+}
+
+/// Loads a tapped target and DSpark drafter.
+pub fn load(
+    [target_dir, draft_dir]: [&Path; 2],
+    ([slots, context], steps): ([u64; 2], Steps),
+    user: &[Rule],
+    overrides: &Overrides,
+    manifest: Option<&str>,
+) -> Result<DFlash> {
+    let json = overrides.merged("config.json", &draft_dir.join("config.json"))?;
+    let dirs = [target_dir, draft_dir];
+    let size = [slots, context];
+    let ling = ling::matches(&serde_json::from_str(&json)?);
+    let mut draft = if ling {
+        ling::open(&json, dirs, size, user, overrides, manifest)?
+    } else {
+        deepseek(&json, dirs, size, user, overrides, manifest)?
+    };
+    draft.rules.extend_from_slice(user);
     let head_repack = [Repack::int4_g32(), Repack::mxfp8()];
     let pins = crate::head_pins(
-        &graph,
-        &dspark_offer,
-        dcfg.stack.layers,
-        &[&all_rules],
+        &draft.graph,
+        &draft.offer,
+        draft.layers,
+        &[&draft.rules],
         overrides.draft_head(),
         |p, d| match p {
+            _ if ling => None,
             [PathSeg::Field(f)] if f == "head" => Repack::first_fit(&head_repack, d),
             [.., PathSeg::Field(f)] if f == "markov_w2" => Repack::first_fit(&head_repack[..1], d),
             _ => None,
         },
     )
     .map(|p| p.kept(tessera_engine::form::BF16_FORM))
-    .map_err(|e| tessera_bundle_core::names::context(e, "DS4.1 DSpark drafter", None))?;
+    .map_err(|e| tessera_bundle_core::names::context(e, "DSpark drafter", None))?;
     let target = load_tapped(
         target_dir,
         [slots, context],
@@ -586,26 +662,26 @@ pub fn load(
         steps,
         overrides,
         manifest,
-        &dcfg.target_layers,
+        &draft.taps,
     )
     .map_err(|e| tessera_bundle_core::names::context(e, "target", None))?;
     let weights = Weights::Streamed(Box::new(repack::Streamed::new(
-        graph.clone(),
-        Box::new(dspark_offer),
-        all_rules,
+        draft.graph.clone(),
+        Box::new(draft.offer),
+        draft.rules,
         pins.clone(),
     )));
     Ok(DFlash {
         target,
-        graph,
+        graph: draft.graph,
         weights,
         pins,
-        ple,
-        block: dcfg.block_size as usize,
-        context: draft_ctx as usize,
-        mask_token: dcfg.noise_token,
+        ple: draft.ple,
+        block: draft.block as usize,
+        context: draft.context as usize,
+        mask_token: draft.noise,
         causal: false,
-        taps: dcfg.target_layers,
+        taps: draft.taps,
         target_vocab: None,
         d2t: None,
         spec_defaults: Knobs::default(),

@@ -156,7 +156,7 @@ pub(crate) enum Opened {
 }
 
 /// Lists manifest names in a local release directory.
-pub(crate) fn list_manifests(dir: &Path) -> Vec<String> {
+pub fn list_manifests(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir.join("manifests"))
         .into_iter()

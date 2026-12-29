@@ -22,7 +22,7 @@ use tessera_trace::{mask_port, pick, tokens};
 /// Width of the low-rank query.
 pub(crate) const Q_LATENT: DimName = DimName::named("QLatent");
 /// Width of the low-rank keys and values.
-pub(crate) const LATENT: DimName = DimName::named("Latent");
+pub const LATENT: DimName = DimName::named("Latent");
 /// A dense layer's MLP width. Experts use `Ffn`.
 pub(crate) const DENSE_FFN: DimName = DimName::named("DenseFfn");
 const INDEX_HEADS: DimName = DimName::named("IndexHeads");
@@ -613,7 +613,7 @@ impl Pass<'_> {
                         w,
                         [&nope, &rope],
                         &k,
-                        (scale, by),
+                        (Mask::Causal, scale, by),
                         keys.as_ref(),
                         self.tree_meta,
                     );
@@ -679,12 +679,12 @@ fn keys_values(w: &Attention, latent: &Tensor, shared: &Tensor) -> [Tensor; 2] {
 }
 
 /// Attention over latent keys, with `kv_b` folded into each side.
-fn absorbed(
+pub fn absorbed(
     m: &Model,
     w: &Attention,
     [nope, rope]: [&Tensor; 2],
     keys: &Tensor,
-    (scale, by): (f32, [&Tensor; 2]),
+    (mask, scale, by): (Mask, f32, [&Tensor; 2]),
     picked: Option<&Tensor>,
     tree_meta: Option<&Tensor>,
 ) -> Tensor {
@@ -700,15 +700,8 @@ fn absorbed(
     let q = q.concat(rope);
     // One key head serves every query head.
     let out = match tree_meta {
-        Some(meta) => m.attend_tree_rows(
-            Mask::Causal,
-            scale,
-            [&q, keys, keys],
-            by,
-            [picked, None],
-            meta,
-        ),
-        None => m.attend_rows(Mask::Causal, scale, [&q, keys, keys], by, picked),
+        Some(meta) => m.attend_tree_rows(mask, scale, [&q, keys, keys], by, [picked, None], meta),
+        None => m.attend_rows(mask, scale, [&q, keys, keys], by, picked),
     };
     let out = out.slice(2, 0u64, LATENT).permute(&swap);
     out.matmul_rows(&set().slice(1, NOPE, HeadDim))

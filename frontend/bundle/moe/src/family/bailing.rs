@@ -201,17 +201,22 @@ fn push_moe(rules: &mut Vec<Rule>, (mp, at): (&str, &str), rotated: bool) {
 /// MTP layer weight paths to checkpoint stems.
 pub fn mtp_rules(layer: u64, rotated: bool) -> Vec<Rule> {
     let at = format!("{LAYERS}.{layer}");
-    let attn = format!("{at}.attention");
     let mut rules: Vec<Rule> = vec![("embed".into(), "model.word_embeddings".into())];
     for f in ["enorm", "hnorm", "eh_proj"] {
         rules.push((f.into(), format!("{at}.{f}")));
     }
     rules.push(("norm".into(), format!("{at}.final_layernorm")));
-    rules.push(("attn.norm".into(), format!("{at}.input_layernorm")));
-    push_table(&mut rules, ("attn", &attn), &MLA);
-    rules.push(("gate".into(), format!("{attn}.g_proj")));
-    let post = format!("{at}.post_attention_layernorm");
-    rules.push(("mlp_norm".into(), post));
-    push_moe(&mut rules, ("moe", &at), rotated);
+    push_draft_layer(&mut rules, "", &at, rotated);
     rules
+}
+
+/// Gated MLA and MoE for Ling MTP and DSpark.
+pub fn push_draft_layer(rules: &mut Vec<Rule>, dst: &str, at: &str, rotated: bool) {
+    let attn = format!("{at}.attention");
+    rules.push((format!("{dst}attn.norm"), format!("{at}.input_layernorm")));
+    push_table(rules, (&format!("{dst}attn"), &attn), &MLA);
+    rules.push((format!("{dst}gate"), format!("{attn}.g_proj")));
+    let post = format!("{at}.post_attention_layernorm");
+    rules.push((format!("{dst}mlp_norm"), post));
+    push_moe(rules, (&format!("{dst}moe"), at), rotated);
 }

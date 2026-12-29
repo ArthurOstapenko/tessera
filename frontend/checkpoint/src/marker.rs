@@ -55,5 +55,5 @@ pub fn is_exlr8_release(dir: &Path) -> bool {
         || has_override_vocab(dir)
         || has_dense_shards(dir)
         || file("exlr8-vocab")
-        || (file(EXLR8_WHOLE) && file(&exlr8_index_file(0)))
+        || ((file(EXLR8_WHOLE) || file("dense/exlr8-dense")) && file(&exlr8_index_file(0)))
 }

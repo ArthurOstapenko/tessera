@@ -189,10 +189,13 @@ impl Release {
         Ok(Layout::Groups(Groups::fallback()))
     }
 
-    /// Whether any local `dense/exlr8-dense-NNN.safetensors` exists.
+    /// Local dense weights without a vocabulary shard.
     fn has_dense(&self, overrides: &[String]) -> bool {
         match &self.at {
-            Where::Dir(dir) => !dense_layers(dir, overrides).is_empty(),
+            Where::Dir(dir) => {
+                self.exists(&self.resolve_dense(overrides, "dense/exlr8-dense"))
+                    || !dense_layers(dir, overrides).is_empty()
+            }
             Where::Url(_) => false,
         }
     }

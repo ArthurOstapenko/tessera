@@ -514,3 +514,27 @@ pub fn with_ready_ranks(
     peer.join().unwrap();
     lead
 }
+
+/// Three-layer Ling drafter sharing a tapped target.
+pub fn ling_draft(
+    c: &crate::bailing::Config,
+    mask: u32,
+    rank: u64,
+    window: u64,
+) -> crate::ds41::dspark::ling::Config {
+    let mut base = c.base.clone();
+    base.stack.layers = 3;
+    base.dense_layers = 0;
+    (base.experts, base.top_k, base.groups, base.keep_groups) = (128, 4, 1, 1);
+    crate::ds41::dspark::ling::Config {
+        mask,
+        taps: base.stack.taps.clone(),
+        base,
+        block: 5,
+        wide: None,
+        window,
+        rank,
+        shortlist: None,
+        shift: false,
+    }
+}
