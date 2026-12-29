@@ -7,11 +7,11 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::{Device, Pins, Settings, lower};
 use tessera_metal_kernels as _;
 use tessera_metal_mhc as _;
-use tessera_rule_cases::testing::m4_pro;
 use tessera_rule_cases::testing::metal::metal;
+use tessera_rule_cases::testing::{diff_cos, head_rows, m4_pro, names, to_f32};
 use tessera_run::open;
 use tessera_run_device::testing::host;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Model, Norm, Port, Tensor as TrTensor, Vector, Weights};
 
 use DimName::{Hidden, Rows};
@@ -88,6 +88,7 @@ fn build_graph(rows: u64, streams: u64, dim: u64, pat: Pattern) -> Graph {
             .expand(1, STREAMS);
         s.mul(&rg).add(&ue.mul(&wg))
     };
+    let rn = |s: &TrTensor, l: &Vector, n: &Norm| read_op(s, l).rms_norm(n, 1e-5);
     let p_s = port([Rows, STREAMS, Hidden].into());
     if matches!(pat, Pattern::ReadOnly | Pattern::ReadAndNorm) {
         let [s] = m.entry(EntryKind::Forward, [p_s]);
@@ -102,39 +103,27 @@ fn build_graph(rows: u64, streams: u64, dim: u64, pat: Pattern) -> Graph {
     let next = write_op(&pre, &u.scale(1.0));
     match pat {
         Pattern::WriteOnly => m.finish([(Role::Logits, &next)]),
-        Pattern::FusedDropStreams => {
-            m.finish([(Role::Logits, &read_op(&next, &w.rd).rms_norm(&w.norm, 1e-5))])
-        }
+        Pattern::FusedDropStreams => m.finish([(Role::Logits, &rn(&next, &w.rd, &w.norm))]),
         Pattern::FusedKeepStreams => m.finish([
-            (Role::Logits, &read_op(&next, &w.rd).rms_norm(&w.norm, 1e-5)),
+            (Role::Logits, &rn(&next, &w.rd, &w.norm)),
             (Role::Logits, &next.scale(1.0)),
         ]),
         Pattern::FusedWithShortcut => m.finish([
-            (Role::Logits, &read_op(&pre, &w.ret).rms_norm(&w.norm, 1e-5)),
-            (Role::Logits, &read_op(&next, &w.rd).rms_norm(&w.norm, 1e-5)),
+            (Role::Logits, &rn(&pre, &w.ret, &w.norm)),
+            (Role::Logits, &rn(&next, &w.rd, &w.norm)),
             (Role::Logits, &next.scale(1.0)),
         ]),
-        Pattern::FusedDualRead => m.finish([
-            (
-                Role::Logits,
-                &read_op(&next, &w.ret).rms_norm(&w.norm, 1e-5),
-            ),
-            (
-                Role::Logits,
-                &read_op(&next, &w.rd).rms_norm(&w.norm2, 1e-5),
-            ),
-            (Role::Logits, &next.scale(1.0)),
-        ]),
-        Pattern::FusedDualDrop => m.finish([
-            (
-                Role::Logits,
-                &read_op(&next, &w.ret).rms_norm(&w.norm, 1e-5),
-            ),
-            (
-                Role::Logits,
-                &read_op(&next, &w.rd).rms_norm(&w.norm2, 1e-5),
-            ),
-        ]),
+        Pattern::FusedDualRead | Pattern::FusedDualDrop => {
+            let (a, b) = (rn(&next, &w.ret, &w.norm), rn(&next, &w.rd, &w.norm2));
+            if matches!(pat, Pattern::FusedDualDrop) {
+                return m.finish([(Role::Logits, &a), (Role::Logits, &b)]);
+            }
+            m.finish([
+                (Role::Logits, &a),
+                (Role::Logits, &b),
+                (Role::Logits, &next.scale(1.0)),
+            ])
+        }
         _ => unreachable!(),
     }
 }
@@ -143,9 +132,9 @@ fn all_pins(form: &'static dyn Load) -> Pins {
     Pins::all(form).activations(form).outputs(form)
 }
 
-fn step_names(g: &Graph, dev: &Device) -> Vec<&'static str> {
-    let plan = lower(g, 0, &[], dev).expect("lower");
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
+fn weights(rng: &mut Noise, streams: usize, dim: usize, [a, b]: [f32; 2]) -> Vec<Tensor> {
+    let shapes = [(streams, a), (streams, a), (streams, a), (dim, b), (dim, b)];
+    shapes.map(|(n, sc)| rng.scaled(&[n], false, sc)).into()
 }
 
 fn exec_metal(
@@ -157,8 +146,8 @@ fn exec_metal(
     want: &str,
 ) -> Vec<Tensor> {
     let plan = lower(g, 0, &[], dev).expect("lower");
-    let names: Vec<_> = plan.steps.iter().map(|st| st.kernel.name()).collect();
-    assert!(names.contains(&want), "want={want} got={names:?}");
+    let got = names(&plan);
+    assert!(got.contains(&want), "want={want} got={got:?}");
     let mut sess = open(plan, s).expect("open");
     for (i, t) in wt.iter().enumerate() {
         sess.load(i as u32, t.view()).expect("load");
@@ -174,13 +163,7 @@ fn check_parity(
     (pat, rows, streams, dim, want): (Pattern, usize, usize, usize, &str),
     (max_diff, min_cos): (f32, f32),
 ) {
-    let wt = vec![
-        rng.scaled(&[streams], false, 0.8),
-        rng.scaled(&[streams], false, 0.8),
-        rng.scaled(&[streams], false, 0.8),
-        rng.scaled(&[dim], false, 0.5),
-        rng.scaled(&[dim], false, 0.5),
-    ];
+    let wt = weights(rng, streams, dim, [0.8, 0.5]);
     let s_in = rng.scaled(&[rows, streams, dim], false, 0.5);
     let ins = match pat {
         Pattern::ReadOnly | Pattern::ReadAndNorm => vec![s_in],
@@ -191,8 +174,8 @@ fn check_parity(
     let expected = run(&g, &wt, 0, &ins).expect("interp");
     assert_eq!(got.len(), expected.len());
     for (a, b) in got.iter().zip(expected) {
-        let (av, bv) = (a.view().to_f32().unwrap(), b.floats().unwrap());
-        let (diff, cos) = (max_abs_diff(&av, bv), cosine_f32(&av, bv));
+        let av = to_f32(a);
+        let (diff, cos) = diff_cos(&av, b.floats().unwrap());
         assert!(
             av.iter().all(|v| v.is_finite()) && diff <= max_diff && cos >= min_cos,
             "rows={rows} streams={streams} dim={dim} diff={diff} cos={cos}"
@@ -222,10 +205,11 @@ fn wide_plans() {
             (Pattern::FusedDualDrop, 1, 3072, KS[4]),
             (Pattern::FusedDualDrop, 4, 3072, KS[4]),
         ] {
-            let names = step_names(&build_graph(rows, 3, dim, pat), &dev);
-            assert!(names.contains(&want), "dim={dim} want={want} got={names:?}");
+            let got = names(&lower(&build_graph(rows, 3, dim, pat), 0, &[], &dev).unwrap());
+            assert!(got.contains(&want), "dim={dim} want={want} got={got:?}");
         }
-        let fan = step_names(&build_graph(512, 3, 3072, Pattern::FusedWithShortcut), &dev);
+        let g = build_graph(512, 3, 3072, Pattern::FusedWithShortcut);
+        let fan = names(&lower(&g, 0, &[], &dev).unwrap());
         assert!(fan.contains(&KS[1]) && fan.contains(&KS[3]) && !fan.contains(&KS[2]));
         assert!(!fan.contains(&KS[4]));
     }
@@ -273,13 +257,8 @@ fn wide_parity() {
     let mut vals = Vec::new();
     for dim in [3072usize, 4096usize] {
         let g = build_graph(1, 2, dim as u64, Pattern::FusedKeepStreams);
-        let wt = [
-            Tensor::f32(vec![2], vec![0.0; 2]),
-            Tensor::f32(vec![2], vec![0.0; 2]),
-            Tensor::f32(vec![2], vec![100.0; 2]),
-            Tensor::f32(vec![dim], vec![1.0; dim]),
-            Tensor::f32(vec![dim], vec![1.0; dim]),
-        ];
+        let wt = [(2, 0.0), (2, 0.0), (2, 100.0), (dim, 1.0), (dim, 1.0)]
+            .map(|(n, v)| Tensor::f32(vec![n], vec![v; n]));
         let mut sv = vec![1.0f32; dim];
         sv.extend(vec![-1.0f32; dim]);
         let ins = [
@@ -287,67 +266,36 @@ fn wide_parity() {
             Tensor::f32(vec![1, dim], vec![1.0 / 256.0; dim]),
         ];
         let out = exec_metal(&g, &bf, &s, &wt, &ins, KS[3]);
-        vals.push(out[0].view().to_f32().unwrap()[0]);
+        vals.push(to_f32(&out[0])[0]);
     }
     assert!((vals[0] - 0.5254).abs() < 1e-2, "first={}", vals[0]);
     assert_eq!(vals[0], vals[1], "1-pass vs 2-pass mismatch: {vals:?}");
     // Check overflow-safe RMSNorm and solo-vs-batched invariance.
     let f32d = base.pinned(all_pins(F32_FORM));
-    let g_hi = build_graph(2, 3, 128, Pattern::FusedKeepStreams);
-    let wt_hi = [
-        rng.scaled(&[3], false, 0.5),
-        rng.scaled(&[3], false, 0.5),
-        rng.scaled(&[3], false, 0.5),
-        rng.scaled(&[128], false, 1.0),
-        rng.scaled(&[128], false, 1.0),
-    ];
+    let wt_hi = weights(&mut rng, 3, 128, [0.5, 1.0]);
     let ins_hi = [
         rng.scaled(&[2, 3, 128], false, 1e20),
         rng.scaled(&[2, 128], false, 1e20),
     ];
-    let got_hi = exec_metal(&g_hi, &f32d, &s, &wt_hi, &ins_hi, KS[3]);
-    assert!(
-        got_hi[0]
-            .view()
-            .to_f32()
-            .unwrap()
-            .iter()
-            .all(|v| v.is_finite())
-    );
-    let g_hi2 = build_graph(2, 3, 128, Pattern::FusedDualRead);
-    let got_hi2 = exec_metal(&g_hi2, &f32d, &s, &wt_hi, &ins_hi, KS[4]);
-    for out in &got_hi2 {
-        assert!(out.view().to_f32().unwrap().iter().all(|v| v.is_finite()));
-    }
-    let g1 = build_graph(1, 3, 3072, Pattern::FusedKeepStreams);
-    let g8 = build_graph(8, 3, 3072, Pattern::FusedKeepStreams);
-    let wt_b = [
-        rng.scaled(&[3], false, 0.8),
-        rng.scaled(&[3], false, 0.8),
-        rng.scaled(&[3], false, 0.8),
-        rng.scaled(&[3072], false, 0.5),
-        rng.scaled(&[3072], false, 0.5),
+    let wt_b = weights(&mut rng, 3, 3072, [0.8, 0.5]);
+    let ins8 = [
+        rng.scaled(&[8, 3, 3072], false, 0.5),
+        rng.scaled(&[8, 3072], false, 0.5),
     ];
-    let s8 = rng.scaled(&[8, 3, 3072], false, 0.5);
-    let u8 = rng.scaled(&[8, 3072], false, 0.5);
-    let s1 = Tensor::f32(vec![1, 3, 3072], s8.floats().unwrap()[..3 * 3072].to_vec());
-    let u1 = Tensor::f32(vec![1, 3072], u8.floats().unwrap()[..3072].to_vec());
-    let o1 = exec_metal(&g1, &bf, &s, &wt_b, &[s1.clone(), u1.clone()], KS[3]);
-    let o8 = exec_metal(&g8, &bf, &s, &wt_b, &[s8.clone(), u8.clone()], KS[3]);
-    assert_eq!(
-        max_abs_diff(
-            &o1[0].view().to_f32().unwrap(),
-            &o8[0].view().to_f32().unwrap()[..3072]
-        ),
-        0.0
-    );
-    let gd1 = build_graph(1, 3, 3072, Pattern::FusedDualRead);
-    let gd8 = build_graph(8, 3, 3072, Pattern::FusedDualRead);
-    let d1 = exec_metal(&gd1, &bf, &s, &wt_b, &[s1, u1], KS[4]);
-    let d8 = exec_metal(&gd8, &bf, &s, &wt_b, &[s8, u8], KS[4]);
-    for (a, b) in d1.iter().zip(&d8) {
-        let av = a.view().to_f32().unwrap();
-        let bv = b.view().to_f32().unwrap();
-        assert_eq!(max_abs_diff(&av, &bv[..av.len()]), 0.0);
+    let ins1 = head_rows(&ins8, 1);
+    for (pat, k, n) in [
+        (Pattern::FusedKeepStreams, KS[3], 1),
+        (Pattern::FusedDualRead, KS[4], 3),
+    ] {
+        let got_hi = exec_metal(&build_graph(2, 3, 128, pat), &f32d, &s, &wt_hi, &ins_hi, k);
+        for out in &got_hi[..n] {
+            assert!(to_f32(out).iter().all(|v| v.is_finite()));
+        }
+        let o1 = exec_metal(&build_graph(1, 3, 3072, pat), &bf, &s, &wt_b, &ins1, k);
+        let o8 = exec_metal(&build_graph(8, 3, 3072, pat), &bf, &s, &wt_b, &ins8, k);
+        for (a, b) in o1.iter().zip(&o8).take(n) {
+            let av = to_f32(a);
+            assert_eq!(max_abs_diff(&av, &to_f32(b)[..av.len()]), 0.0);
+        }
     }
 }

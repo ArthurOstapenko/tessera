@@ -9,15 +9,16 @@ use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Knobs, Pins, Settings, lower};
+use tessera_lower::{Device, Knobs, Pins, Plan, Settings, lower};
 use tessera_rule_cases::testing::metal::metal;
-use tessera_rule_cases::testing::{grid, logits, rounded};
+use tessera_rule_cases::testing::{grid, head_rows, logits, rounded};
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Linear, Model, Vector, Weights};
 
 const HC: DimName = DimName::named("Hc");
 const INJ: DimName = DimName::named("Inj");
+const SC: [f32; 2] = [0.25, 2.0];
 
 #[derive(Weights)]
 struct GainW {
@@ -34,17 +35,15 @@ struct InjW {
 }
 
 fn build_graph(
-    max_rows: u64,
-    hc: u64,
-    hidden: u64,
+    [max_rows, hc, hidden]: [usize; 3],
     gated: bool,
     with_norm: bool,
     inj_cfg: Option<(u64, [f32; 2], bool)>,
 ) -> Graph {
     let mut dims = vec![
-        Dim::bounded(Rows, max_rows),
-        Dim::fixed(HC, hc),
-        Dim::fixed(Hidden, hidden),
+        Dim::bounded(Rows, max_rows as u64),
+        Dim::fixed(HC, hc as u64),
+        Dim::fixed(Hidden, hidden as u64),
     ];
     if let Some((n_inj, _, _)) = inj_cfg {
         dims.push(Dim::fixed(INJ, n_inj));
@@ -117,10 +116,6 @@ fn build_graph(
     }
 }
 
-fn post_graph(max_rows: u64, hc: u64, hidden: u64, gated: bool, with_norm: bool) -> Graph {
-    build_graph(max_rows, hc, hidden, gated, with_norm, None)
-}
-
 fn make_inputs(rows: usize, hc: usize, hidden: usize, gated: bool, rng: &mut Noise) -> Vec<Tensor> {
     let mut ins = vec![
         rng.scaled(&[rows, hc, hidden], false, 0.5),
@@ -137,16 +132,10 @@ fn make_inputs(rows: usize, hc: usize, hidden: usize, gated: bool, rng: &mut Noi
 /// Exact CPU reference with overflow-safe RMSNorm.
 fn cpu_ref(dims: [usize; 3], ins: &[Tensor], gain: &[f32], eps: f32) -> (Vec<f32>, Vec<f32>) {
     let [rows, hc, hidden] = dims;
-    let (hyper, y, inj) = (
-        ins[0].floats().unwrap(),
-        ins[1].floats().unwrap(),
-        ins[2].floats().unwrap(),
-    );
+    let [hyper, y, inj] = [0, 1, 2].map(|i| ins[i].floats().unwrap());
     let gated = (ins.len() == 5).then(|| (ins[3].floats().unwrap(), ins[4].floats().unwrap()));
-    let (mut hn, mut post) = (
-        vec![0.0f32; rows * hc * hidden],
-        vec![0.0f32; rows * hc * hidden],
-    );
+    let mut hn = vec![0.0f32; rows * hc * hidden];
+    let mut post = hn.clone();
     for r in 0..rows {
         let g_sig = gated.map_or(0.0f32, |(_, g)| 1.0f32 / (1.0f32 + (-g[r]).exp()));
         let y_row = &y[r * hidden..(r + 1) * hidden];
@@ -184,21 +173,18 @@ fn cpu_ref(dims: [usize; 3], ins: &[Tensor], gain: &[f32], eps: f32) -> (Vec<f32
     (hn, post)
 }
 
-fn eval_parity(
-    settings: &Settings,
-    g: &Graph,
-    plan: tessera_lower::Plan,
-    ws: &[Tensor],
-    ins: &[Tensor],
-    tag: &str,
-) {
-    let want = run(g, ws, 0, ins).unwrap();
+fn exec(plan: Plan, settings: &Settings, ws: &[Tensor], ins: &[Tensor]) -> Vec<Tensor> {
     let mut runner = open(plan, settings).unwrap();
     for (i, w) in ws.iter().enumerate() {
         runner.load(i as u32, w.view()).unwrap();
     }
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap();
+    runner.run(&views).unwrap()
+}
+
+fn eval_parity(s: &Settings, g: &Graph, plan: Plan, ws: &[Tensor], ins: &[Tensor], tag: &str) {
+    let want = run(g, ws, 0, ins).unwrap();
+    let got = exec(plan, s, ws, ins);
     for (idx, (gt, wt)) in got.iter().zip(&want).enumerate() {
         let off = max_abs_diff(gt.floats().unwrap(), wt.floats().unwrap());
         assert!(off < 5e-4, "out[{idx}] {tag}: {off:e}");
@@ -214,24 +200,19 @@ fn check_case(
     want_threads: Option<usize>,
 ) {
     let ([rows, hc, hidden], [gated, with_norm, bf16]) = (dims, flags);
-    let g = post_graph(
-        rows.max(64) as u64,
-        hc as u64,
-        hidden as u64,
-        gated,
-        with_norm,
-    );
+    let tag = format!("{dims:?} {flags:?}");
+    let g = build_graph([rows.max(64), hc, hidden], gated, with_norm, None);
     let form = if bf16 { BF16_FORM } else { F32_FORM };
     let mut dev = Device::guess(settings).pinned(Pins::all(form));
     if let Some(k) = knobs {
         dev.set_knobs(k);
     }
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-    assert_eq!(plan.steps.len(), 1, "{dims:?} {flags:?}");
+    assert_eq!(plan.steps.len(), 1, "{tag}");
     let step = &plan.steps[0];
     let (_, _, threads) = grid(step);
     if let Some(wt) = want_threads {
-        assert_eq!(threads, wt, "{dims:?} {flags:?}");
+        assert_eq!(threads, wt, "{tag}");
     }
     let fast = hidden.is_multiple_of(8) && hidden <= threads * 8;
     let want = match (with_norm, fast, hidden.is_multiple_of(4), gated) {
@@ -244,34 +225,20 @@ fn check_case(
         (true, false, false, false) => "mhcp_post_norm_scalar_plain",
         (false, _, _, false) => unreachable!(),
     };
-    assert_eq!(step.kernel.source().entry(), want, "{dims:?} {flags:?}");
+    assert_eq!(step.kernel.source().entry(), want, "{tag}");
     let ins = make_inputs(rows, hc, hidden, gated, rng);
     let weights = if with_norm {
         vec![rounded(form, &rng.scaled(&[hc * hidden], false, 0.5))]
     } else {
         vec![]
     };
-    eval_parity(
-        settings,
-        &g,
-        plan,
-        &weights,
-        &ins,
-        &format!("{dims:?} {flags:?}"),
-    );
+    eval_parity(settings, &g, plan, &weights, &ins, &tag);
 }
 
 fn check_edge_case(settings: &Settings, rows: usize, hidden: usize, gated: bool, with_inj: bool) {
     let hc = 4usize;
-    let inj_cfg = with_inj.then_some((4u64, [0.25, 2.0], false));
-    let g = build_graph(
-        rows.max(64) as u64,
-        hc as u64,
-        hidden as u64,
-        gated,
-        true,
-        inj_cfg,
-    );
+    let inj_cfg = with_inj.then_some((4u64, SC, false));
+    let g = build_graph([rows.max(64), hc, hidden], gated, true, inj_cfg);
     let dev = Device::guess(settings).pinned(Pins::all(F32_FORM));
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
     let mut hyper = vec![0.0f32; rows * hc * hidden];
@@ -296,20 +263,14 @@ fn check_edge_case(settings: &Settings, rows: usize, hidden: usize, gated: bool,
         ins.push(Tensor::f32(vec![rows, 1], vec![0.0; rows]));
     }
     let gain = vec![0.25f32; hc * hidden];
-    let mut runner = open(plan, settings).unwrap();
-    runner
-        .load(0, Tensor::f32(vec![hc * hidden], gain.clone()).view())
-        .unwrap();
+    let mut ws = vec![Tensor::f32(vec![hc * hidden], gain.clone())];
     if with_inj {
-        runner
-            .load(
-                1,
-                Tensor::f32(vec![4, hc * hidden], vec![0.01; 4 * hc * hidden]).view(),
-            )
-            .unwrap();
+        ws.push(Tensor::f32(
+            vec![4, hc * hidden],
+            vec![0.01; 4 * hc * hidden],
+        ));
     }
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap();
+    let got = exec(plan, settings, &ws, &ins);
     let off = usize::from(with_inj);
     let (hn, post) = (got[off].floats().unwrap(), got[off + 1].floats().unwrap());
     let (ref_hn, ref_post) = cpu_ref([rows, hc, hidden], &ins, &gain, 1e-6);
@@ -366,14 +327,7 @@ fn hc_post_parity() {
     ] {
         let mut k = Knobs::default();
         k.set(key, val).unwrap();
-        check_case(
-            &settings,
-            &mut rng,
-            dims,
-            [true, true, true],
-            Some(&k),
-            Some(wt),
-        );
+        check_case(&settings, &mut rng, dims, [true; 3], Some(&k), Some(wt));
     }
 }
 
@@ -385,31 +339,19 @@ fn hc_post_large() {
     let (mut rng, rows, hc, hidden) = (Noise(0x8192_beef), 8192usize, 4usize, 2048usize);
     let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
     for gated in [false, true] {
-        let g = post_graph(rows as u64, hc as u64, hidden as u64, gated, true);
+        let g = build_graph([rows, hc, hidden], gated, true, None);
         let ins = make_inputs(rows, hc, hidden, gated, &mut rng);
         let w = rounded(BF16_FORM, &rng.scaled(&[hc * hidden], false, 0.5));
         let exec = |n: usize, xs: &[Tensor]| {
             let plan = lower(&g, 0, &[(Rows, n as u64)], &dev).unwrap();
-            let mut r = open(plan, &settings).unwrap();
-            r.load(0, w.view()).unwrap();
-            let vs: Vec<_> = xs.iter().map(Tensor::view).collect();
-            r.run(&vs).unwrap()
+            exec(plan, &settings, std::slice::from_ref(&w), xs)
         };
         let big = exec(rows, &ins);
         let (ref_hn, ref_post) = cpu_ref([rows, hc, hidden], &ins, w.floats().unwrap(), 1e-6);
         assert!(max_abs_diff(big[0].floats().unwrap(), &ref_hn) < 1e-5);
         assert!(max_abs_diff(big[1].floats().unwrap(), &ref_post) < 1e-6);
         for n in [1usize, 64] {
-            let sl: Vec<Tensor> = ins
-                .iter()
-                .map(|t| {
-                    let mut sh = t.shape.clone();
-                    sh[0] = n;
-                    let len: usize = sh.iter().product();
-                    Tensor::f32(sh, t.floats().unwrap()[..len].to_vec())
-                })
-                .collect();
-            let sub = exec(n, &sl);
+            let sub = exec(n, &head_rows(&ins, n));
             for i in 0..2 {
                 assert_eq!(
                     sub[i].floats().unwrap(),
@@ -451,29 +393,14 @@ fn hc_post_inj_parity() {
     };
     let mut rng = Noise(0x9157_cafe);
     for &([r, h, n], [gated, bf16], sc, want) in &[
-        (
-            [33usize, 2048, 4],
-            [false, true],
-            [0.25, 2.0],
-            "mhcp_inj_plain",
-        ),
-        ([64, 2048, 4], [true, true], [0.25, 2.0], "mhcp_inj_gated"),
+        ([33usize, 2048, 4], [false, true], SC, "mhcp_inj_plain"),
+        ([64, 2048, 4], [true, true], SC, "mhcp_inj_gated"),
         ([40, 2048, 7], [true, false], [1.0, 1.0], "mhcp_inj_gated"),
-        (
-            [40, 4096, 4],
-            [true, true],
-            [0.25, 2.0],
-            "mhcp_inj_v4_gated",
-        ),
-        (
-            [40, 4096, 6],
-            [false, true],
-            [0.25, 2.0],
-            "mhcp_inj_v4_plain",
-        ),
-        ([40, 131, 7], [true, true], [0.25, 2.0], "mhcp_inj_sc_gated"),
+        ([40, 4096, 4], [true, true], SC, "mhcp_inj_v4_gated"),
+        ([40, 4096, 6], [false, true], SC, "mhcp_inj_v4_plain"),
+        ([40, 131, 7], [true, true], SC, "mhcp_inj_sc_gated"),
     ] {
-        let g = build_graph(256, 4, h as u64, gated, true, Some((n as u64, sc, false)));
+        let g = build_graph([256, 4, h], gated, true, Some((n as u64, sc, false)));
         let form = if bf16 { BF16_FORM } else { F32_FORM };
         let dev = Device::guess(&settings).pinned(Pins::all(form));
         let plan = lower(&g, 0, &[(Rows, r as u64)], &dev).unwrap();
@@ -494,13 +421,13 @@ fn hc_post_inj_parity() {
             .any(|s| s.rule == "metal_hc_post_norm_inject")
     };
     let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
-    let g_base = build_graph(256, 4, 2048, true, true, Some((4, [0.25, 2.0], false)));
+    let g_base = build_graph([256, 4, 2048], true, true, Some((4, SC, false)));
     assert!(!has_inj(&g_base, 32, &dev));
     let mut k = Knobs::default();
     k.set("metal_hc_post_norm:inject_min_rows", 16).unwrap();
     let mut dev_k = dev.clone();
     dev_k.set_knobs(&k);
     assert!(has_inj(&g_base, 16, &dev_k));
-    let g_leak = build_graph(256, 4, 2048, true, true, Some((4, [0.25, 2.0], true)));
+    let g_leak = build_graph([256, 4, 2048], true, true, Some((4, SC, true)));
     assert!(!has_inj(&g_leak, 64, &dev));
 }
