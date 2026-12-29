@@ -6,6 +6,7 @@ use common::{
     HcDiCase, dev_on, hc_di_pins, pin_projs, proj_graph, proj_graph_batch, rand_tensor,
     run_hc_di_cuda,
 };
+use std::slice::from_ref;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::{DType, DimName::Rows};
@@ -16,8 +17,11 @@ use tessera_rule_cases::testing::{
     cuda::{assert_close, cuda_settings, step_text},
     names,
     picked::act_in,
+    rule_step,
 };
 use tessera_testkit::{Noise, graphs::named_down_inject};
+
+const HC_DI: &str = "cuda_hc_down_inject_q8";
 
 fn sm120_plat() -> Platform {
     let mut p = Platform::preset("cuda", "sm_120").unwrap();
@@ -55,13 +59,8 @@ fn q8_narrow_parity() {
         let ns = names(&plan);
         assert!(ns.contains(&"cuda_q8_narrow"), "m={m} n={n} k={k} {ns:?}");
         assert_eq!(plan.inputs[0].form.name(), act.name());
-        let st = plan
-            .steps
-            .iter()
-            .find(|s| s.rule == "cuda_q8_narrow")
-            .unwrap();
+        let st = rule_step(&plan, "cuda_q8_narrow", None);
         assert_eq!(step_text(st).contains("#define X_BF16 1"), bf16);
-
         let Some(s) = cuda_settings() else { continue };
         let mut dev = Device::guess(&s).pinned(pins).with_compute(compute);
         if m > 4 {
@@ -71,13 +70,7 @@ fn q8_narrow_parity() {
         let w = rand_tensor(&mut rng, vec![n as usize, k as usize], 0.25, q8);
         let x_f32 = rand_tensor(&mut rng, vec![m as usize, k as usize], 0.5, act);
         let x_gpu = act_in(vec![m as usize, k as usize], x_f32.floats().unwrap(), bf16);
-        let want = run(
-            &mk_g(false),
-            std::slice::from_ref(&w),
-            0,
-            std::slice::from_ref(&x_f32),
-        )
-        .unwrap();
+        let want = run(&mk_g(false), from_ref(&w), 0, from_ref(&x_f32)).unwrap();
         let mut rt = tessera_run::open(plan, &s).unwrap();
         for i in 0..rt.plan().steps.len() {
             assert_eq!(rt.step_attrs(i).unwrap().local_bytes, 0, "q8n spill {i}");
@@ -135,20 +128,16 @@ fn hc_di_q8_parity() {
         }
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let ns = names(&plan);
-        assert!(ns.contains(&"cuda_hc_down_inject_q8"), "m={m} {ns:?}");
+        assert!(ns.contains(&HC_DI), "m={m} {ns:?}");
         if matches!(m, 1 | 4 | 8) && hidden == 2048 {
             for p in [plat.clone(), sm121_plat()] {
                 let d = dev_on(p, pins.clone(), Compute::Bf16);
                 let gns = names(&lower(&g, 0, &[(Rows, m)], &d).unwrap());
-                assert_eq!(
-                    gns.contains(&"cuda_hc_down_inject_q8"),
-                    m <= 4,
-                    "m={m} {gns:?}"
-                );
+                assert_eq!(gns.contains(&HC_DI), m <= 4, "m={m} {gns:?}");
             }
         }
         let case = HcDiCase {
-            rule: "cuda_hc_down_inject_q8",
+            rule: HC_DI,
             down_form: q8,
             m,
             dims: [hidden, rank, inject],

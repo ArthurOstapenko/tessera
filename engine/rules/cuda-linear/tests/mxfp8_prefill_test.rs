@@ -13,8 +13,9 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
-use tessera_rule_cases::testing::{bits, cuda::*, logits, mx4::has_entry, names, picked::act_in};
-use tessera_run::open;
+use tessera_rule_cases::testing::{
+    bits, cuda::*, live::exec, logits, mx4::has_entry, names, picked::act_in, to_f32, trellis::low,
+};
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Role, Vector};
@@ -22,6 +23,8 @@ const K128: &str = "cuda_mm_mxfp8_128";
 const K256: &str = "cuda_mm_mxfp8_256x128";
 const KPREP: &str = "cuda_mm_mxfp8_prep";
 const KRED: &str = "cuda_mm_mxfp8_reduce";
+const KMUL: &str = "cuda_mm_mxfp8_128_multi";
+const KSK: &str = "cuda_mm_mxfp8_128_sk";
 
 fn cuda_platform(arch: &str, name: &str, dyn_smem: usize) -> Platform {
     cuda_host(arch, name, dyn_smem, true, Some(arch.starts_with("sm_12")))
@@ -39,16 +42,14 @@ fn sm90_bf16() -> Device {
     let p = cuda_platform("sm_90", "NVIDIA H100", 227 * 1024);
     dev_on(p, pins_mx8(BF16_FORM, BF16_FORM), Compute::Bf16)
 }
-fn low(g: &Graph, m: u64, dev: &Device) -> Plan {
-    lower(g, 0, &[(Rows, m)], dev).expect("lower")
-}
 fn count(ns: &[&str], k: &str) -> usize {
     ns.iter().filter(|&&n| n == k).count()
 }
-fn has_prefix(p: &Plan, pre: &str) -> bool {
-    p.steps
-        .iter()
-        .any(|s| s.kernel.source().entry().starts_with(pre))
+fn pf_knobs(dev: Device, kvs: &[&str]) -> Device {
+    with_knobs(dev, "cuda_mm_mxfp8_prefill", kvs)
+}
+fn bf_mm(n: u64, k: u64) -> Graph {
+    mm_graph(n, k, false, DType::Bf16)
 }
 fn mm_graph(n: u64, k: u64, with_add: bool, dtype: DType) -> Graph {
     let epi = if with_add { Epi::Add } else { Epi::Plain };
@@ -102,7 +103,7 @@ fn mxfp8_prefill_gb10() {
                 let g = mm_graph(n, k, add, dt);
                 let p = low(&g, m, &dev);
                 if ks > 0 {
-                    assert_eq!(names(&p), vec!["cuda_mm_mxfp8_128_sk", KRED]);
+                    assert_eq!(names(&p), vec![KSK, KRED]);
                     let want = ((n as usize / 128) * ks, (m as usize).div_ceil(128));
                     assert_eq!(p.steps[0].kernel.shape(), Some(Shape::grid(want, 256)));
                     continue;
@@ -195,11 +196,8 @@ fn mxfp8_bf16_declines_fusion() {
     for out in [BF16_FORM, F32_FORM] {
         let dev = gb10_dev(BF16_FORM, out);
         for &(m, n, k, rule, tail, fused) in &cases {
-            let p = low(
-                &mm_graph(n, k, true, DType::Bf16),
-                m,
-                &dev.clone().favoring(rule),
-            );
+            let g = mm_graph(n, k, true, DType::Bf16);
+            let p = low(&g, m, &dev.clone().favoring(rule));
             assert_unfused(&p, (fused, tail), BF16_FORM, out.name());
             assert!(p.steps.last().unwrap().kernel.emits(out));
         }
@@ -234,11 +232,7 @@ fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &st
         if planar {
             pins = pins.pin("w", named("mxfp8p").unwrap());
         }
-        let dev = Device::guess(s)
-            .pinned(pins)
-            .with_compute(Compute::Bf16)
-            .favoring(rule);
-        with_knobs(dev, "cuda_mm_mxfp8_prefill", kvs)
+        pf_knobs(live_dev(s, pins, Compute::Bf16).favoring(rule), kvs)
     };
     let p = low(&mm_graph(n as u64, k as u64, add, dt), m as u64, &mk(false));
     let first = &p.steps[0];
@@ -281,8 +275,7 @@ fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &st
 fn prefill_knobs() {
     let gb = gb10_dev(BF16_FORM, BF16_FORM);
     let run = |m, n, k, fav: &str, kvs: &[&str]| {
-        let d = with_knobs(gb.clone().favoring(fav), "cuda_mm_mxfp8_prefill", kvs);
-        low(&mm_graph(n, k, false, DType::Bf16), m, &d)
+        low(&bf_mm(n, k), m, &pf_knobs(gb.clone().favoring(fav), kvs))
     };
     let pfx = |s: &tessera_lower::Step| step_text(s).split_once("using ").unwrap().0;
     let p_in = run(512, 256, 1024, K128, &[]);
@@ -333,50 +326,34 @@ fn prefill_knobs() {
     assert!(has(run(128, 256, 512, K256, k2), K256));
     let in_k = &["inline_max_n=1024", "wide_min_rows_128=128"];
     let p_in576 = run(160, 576, 7168, K128, in_k);
-    assert_eq!(
-        p_in576.steps[0].kernel.source().entry(),
-        "cuda_mxfp8_128_in_sk"
-    );
+    assert_eq!(step_entry(&p_in576.steps[0]), "cuda_mxfp8_128_in_sk");
     for (m, n, k, idx, want) in [
         (48, 576, 6144, 1, "tessera_mm_mxfp8_r64_mx8_sk"),
         (48, 2048, 6144, 1, "tessera_mm_mxfp8_r64_mx8"),
         (48, 576, 7168, 1, "tessera_mm_mxfp8_r64_mx8_k256_sk"),
     ] {
-        let p = low(&mm_graph(n, k, false, DType::Bf16), m, &gb);
+        let p = low(&bf_mm(n, k), m, &gb);
         assert_eq!(p.steps[idx].kernel.source().entry(), want);
     }
     for (n, k) in [(1536, 4096), (6144, 6144)] {
-        let p = low(&mm_graph(n, k, false, DType::Bf16), 256, &gb);
+        let p = low(&bf_mm(n, k), 256, &gb);
         assert_eq!(names(&p), vec!["fast_mm_mxfp8_prep", "fast_mm_mxfp8_mx8"]);
     }
-    let ov = with_knobs(
-        gb.clone(),
-        "cuda_mm_mxfp8_prefill",
-        &["wide_min_rows_128=128"],
-    );
-    let p_ov = low(&mm_graph(1536, 4096, false, DType::Bf16), 256, &ov);
-    assert!(has(p_ov, "cuda_mm_mxfp8_128_sk"));
+    let ov = pf_knobs(gb.clone(), &["wide_min_rows_128=128"]);
+    assert!(has(low(&bf_mm(1536, 4096), 256, &ov), KSK));
     // sm_120 splits narrow 128-group prefill matmuls across 188 SMs.
-    let sm120 = dev_on(
-        cuda_platform("sm_120", "NVIDIA RTX PRO 6000", 99 * 1024),
-        pins_mx8(BF16_FORM, BF16_FORM),
-        Compute::Bf16,
-    );
-    let g_nar = mm_graph(256, 2048, false, DType::Bf16);
-    assert!(has(low(&g_nar, 4096, &sm120), "cuda_mm_mxfp8_128_sk"));
-    assert!(has(low(&g_nar, 4096, &gb), K128));
+    let p120 = cuda_platform("sm_120", "NVIDIA RTX PRO 6000", 99 * 1024);
+    let sm120 = dev_on(p120, pins_mx8(BF16_FORM, BF16_FORM), Compute::Bf16);
+    assert!(has(low(&bf_mm(256, 2048), 4096, &sm120), KSK));
+    assert!(has(low(&bf_mm(256, 2048), 4096, &gb), K128));
     let p_dev = gb10_dev(BF16_FORM, BF16_FORM)
         .pinned(pins_mx8(BF16_FORM, BF16_FORM).pin("w", named("mxfp8p").unwrap()));
     // Odd-256 planar keeps min_rows_128 and lowers at m=128.
-    let p6 = low(&mm_graph(8192, 1280, false, DType::Bf16), 6, &p_dev);
+    let p6 = low(&bf_mm(8192, 1280), 6, &p_dev);
     assert!(avoids(&p6, "cuda_mm_mxfp8_"));
-    let p128 = low(&mm_graph(8192, 1280, false, DType::Bf16), 128, &p_dev);
+    let p128 = low(&bf_mm(8192, 1280), 128, &p_dev);
     assert!(has_entry(&p128, "cuda_mxfp8p_128_plain"));
-    let p128_nar = low(
-        &mm_graph(256, 1280, false, DType::Bf16),
-        128,
-        &p_dev.clone().favoring(K128),
-    );
+    let p128_nar = low(&bf_mm(256, 1280), 128, &p_dev.clone().favoring(K128));
     assert!(has_prefix(&p128_nar, "cuda_mxfp8p_"));
 }
 
@@ -422,25 +399,16 @@ fn mxfp8_prefill_cuda_parity() {
 
 #[test]
 fn mxfp8_multi_lowering() {
-    let (sk, msk) = ("cuda_mm_mxfp8_128_sk", "cuda_mm_mxfp8_128_multi_sk");
+    let (sk, msk) = (KSK, "cuda_mm_mxfp8_128_multi_sk");
     // F32 QKV without reshape shares one prep across separate matmuls.
     let shared = [(KPREP, 1), (K128, 1), (sk, 2), (KRED, 2)];
-    let multi = [
-        (KPREP, 1),
-        ("cuda_mm_mxfp8_128_multi", 1),
-        (sk, 0),
-        (KRED, 0),
-    ];
+    let multi = [(KPREP, 1), (KMUL, 1), (sk, 0), (KRED, 0)];
     let multi_sk = [(KPREP, 1), (msk, 1), ("cuda_mm_mxfp8_multi_reduce", 1)];
     let ws = [("w0", 2048), ("w1", 256), ("w2", 256)];
     let qkv = multi_graph(8192, &ws, DType::F32, false);
     let fused = multi_graph(8192, &ws, DType::Bf16, true);
     let dev = multi_dev(&["w0", "w1", "w2"], "mxfp8");
-    let tuned = with_knobs(
-        dev.clone(),
-        "cuda_mm_mxfp8_prefill",
-        &["prep_warp_quads=1", "min_blocks=1"],
-    );
+    let tuned = pf_knobs(dev.clone(), &["prep_warp_quads=1", "min_blocks=1"]);
     let p = low(&fused, 512, &tuned);
     assert_eq!(p.steps[0].kernel.shape(), Some(Shape::grid((64, 32), 128)));
     assert!(step_text(&p.steps[1]).contains("#define CMX_128_MIN_BLK 1"));
@@ -483,9 +451,8 @@ fn run_multi_cuda_case(s: &Settings, bf16: bool, m: usize, ns: &[usize], k: usiz
         .iter()
         .fold(Pins::all(act), |p, &(nm, _)| p.pin(nm, mx8));
     (pins.activations, pins.outputs) = (act, act);
-    let dev = Device::guess(s).pinned(pins).with_compute(Compute::Bf16);
-    let p = low(&g, m as u64, &dev);
-    let want = ["cuda_mm_mxfp8_128_multi", "cuda_mm_mxfp8_128_multi_sk"][usize::from(sk)];
+    let p = low(&g, m as u64, &live_dev(s, pins, Compute::Bf16));
+    let want = [KMUL, "cuda_mm_mxfp8_128_multi_sk"][usize::from(sk)];
     assert!(
         names(&p).contains(&want),
         "m={m} ns={ns:?} k={k}: {:?}",
@@ -499,21 +466,12 @@ fn run_multi_cuda_case(s: &Settings, bf16: bool, m: usize, ns: &[usize], k: usiz
         .map(|&n| rand_tensor(&mut rng, vec![n, k], 0.25, mx8))
         .collect();
     let ref_g = multi_graph(k as u64, &specs, DType::F32, true);
-    let f32s = |ts: Vec<Tensor>| {
-        ts.into_iter()
-            .map(|t| t.view().to_f32().unwrap())
-            .collect::<Vec<_>>()
-    };
-    let wants = f32s(tessera_interp::run(&ref_g, &ws, 0, &[x_ref]).expect("interp"));
+    let wants = tessera_interp::run(&ref_g, &ws, 0, &[x_ref]).expect("interp");
     let x_in = act_in(vec![m, k], &act.roundtrip(&x_raw), bf16);
-    let mut rt = tessera_run::open(p, s).expect("open");
-    for (i, w) in ws.iter().enumerate() {
-        rt.load(i as u32, w.view()).expect("load w");
-    }
-    let gots = f32s(rt.run(&[x_in.view()]).expect("run"));
+    let gots = exec(p, &ws, &[x_in], s);
     for (i, (w, g)) in wants.iter().zip(&gots).enumerate() {
         let label = format!("m={m} ns={ns:?} k={k} bf16={bf16} out={i}");
-        assert_close(w, g, 0.998, 2.0, &label);
+        assert_close(&to_f32(w), &to_f32(g), 0.998, 2.0, &label);
     }
 }
 
@@ -559,42 +517,28 @@ fn mxfp8_k32_prefill_lowering() {
         assert!(p512.steps.iter().all(|s| !pfx(s).contains("CMX_K32")));
     }
     let bf = gb10_dev(BF16_FORM, BF16_FORM);
-    let small = low(&mm_graph(256, 320, false, DType::Bf16), 256, &bf);
-    assert_eq!(names(&small), vec!["cuda_mm_mxfp8_k32"]);
-    let barred = low(
-        &mm_graph(7168, 576, false, DType::Bf16),
-        128,
-        &bf.clone().without(KPREP),
-    );
-    assert_eq!(names(&barred), vec!["cuda_mm_mxfp8_k32"]);
-    let h100 = low(&mm_graph(7168, 576, false, DType::Bf16), 256, &sm90_bf16());
-    assert_eq!(names(&h100), vec!["cuda_mm_mxfp8_k32"]);
+    let k32 = vec!["cuda_mm_mxfp8_k32"];
+    assert_eq!(names(&low(&bf_mm(256, 320), 256, &bf)), k32);
+    let barred = low(&bf_mm(7168, 576), 128, &bf.clone().without(KPREP));
+    assert_eq!(names(&barred), k32);
+    assert_eq!(names(&low(&bf_mm(7168, 576), 256, &sm90_bf16())), k32);
     // K=576 uses K64 SMEM and M=40 planar uses split-K.
-    let p576 = low(&mm_graph(5120, 576, false, DType::Bf16), 256, &bf);
-    let (k64, gb) = (
-        pfx(&p576.steps[1]),
-        p576.steps[1].kernel.needs().group_bytes,
-    );
-    assert!(k64.contains("CMX_K64 1") && gb == 38_000);
-    let p608 = low(&mm_graph(5120, 608, false, DType::Bf16), 256, &bf);
-    let (k64, gb) = (
-        pfx(&p608.steps[1]),
-        p608.steps[1].kernel.needs().group_bytes,
-    );
-    assert!(!k64.contains("CMX_K64") && gb == 46_176);
-    let p256 = low(
-        &mm_graph(5120, 576, false, DType::Bf16),
-        2048,
-        &bf.clone().without("cuda_mm_mxfp8_128"),
-    );
-    let (k64, ds) = (
-        pfx(&p256.steps[1]),
-        p256.steps[1].kernel.needs().dynamic_shared,
-    );
-    assert!(!k64.contains("CMX_K64") && ds == 94_240);
+    let no128 = bf.clone().without(K128);
+    for (k, m, dev, k64, dynamic, bytes) in [
+        (576, 256, &bf, true, false, 38_000),
+        (608, 256, &bf, false, false, 46_176),
+        (576, 2048, &no128, false, true, 94_240),
+    ] {
+        let p = low(&bf_mm(5120, k), m, dev);
+        let (text, needs) = (pfx(&p.steps[1]), p.steps[1].kernel.needs());
+        let k64s = [text.contains("CMX_K64 1"), text.contains("CMX_K64")];
+        assert_eq!(k64s, [k64; 2], "k={k} m={m}");
+        let got = [needs.group_bytes, needs.dynamic_shared][usize::from(dynamic)];
+        assert_eq!(got, bytes, "k={k} m={m}");
+    }
     let pp = pins_mx8(BF16_FORM, BF16_FORM).pin("w", named("mxfp8p").unwrap());
     let p_dev = bf.pinned(pp).without("fast_mm_mxfp8_mx8");
-    let p40 = low(&mm_graph(5120, 8192, false, DType::Bf16), 40, &p_dev);
+    let p40 = low(&bf_mm(5120, 8192), 40, &p_dev);
     assert_eq!(p40.steps[1].kernel.source().entry(), "cuda_mxfp8p_128_sk");
 }
 
@@ -624,9 +568,8 @@ fn swiglu_prep_parity() {
     for (g, tag) in [(&g_cl, "clamped"), (&g_un, "plain"), (&g_sm, "small_n")] {
         assert_eq!(names(&low(g, 256, &dev)), vec![ks, K128], "{tag}");
     }
-    let off = with_knobs(dev, "cuda_mm_mxfp8_prefill", &["swiglu_prep=0"]);
+    let off = pf_knobs(dev, &["swiglu_prep=0"]);
     assert!(avoids(&low(&g_cl, 256, &off), ks) && avoids(&low(&g_sm, 256, &off), ks));
-
     let Some(s) = cuda_settings().filter(|s| Device::guess(s).platform.mxfp8_tile().is_some())
     else {
         return;
@@ -638,43 +581,22 @@ fn swiglu_prep_parity() {
         (true, 256, 512, 512, None),
         (false, 130, 272, 608, Some(7.0)),
     ] {
-        let forms = [(F32_FORM, DType::F32), (BF16_FORM, DType::Bf16)];
-        let (act, dt) = forms[usize::from(bf16)];
+        let (act, dt) = act_form(bf16);
         let g = swiglu_mm_graph(n as u64, k as u64, lim, dt);
         let ref_g = swiglu_mm_graph(n as u64, k as u64, lim, DType::F32);
-        let d = Device::guess(&s)
-            .pinned(pins_mx8(act, act))
-            .with_compute(Compute::Bf16)
-            .favoring(K128);
+        let d = live_dev(&s, pins_mx8(act, act), Compute::Bf16).favoring(K128);
         let p = low(&g, m as u64, &d);
         assert_eq!(p.steps[0].kernel.name(), ks);
         let mut rng = Noise(0x5B19_0001 ^ (m as u64) ^ ((k as u64) << 8));
         let w_t = rand_tensor(&mut rng, vec![n, k], 0.015, mx8);
         let mk = |r: &mut Noise| (0..m * k).map(|_| r.draw() * 12.0).collect::<Vec<f32>>();
         let (g_raw, u_raw) = (mk(&mut rng), mk(&mut rng));
-        let want = ref_out(
-            &ref_g,
-            std::slice::from_ref(&w_t),
-            &[
-                Tensor::f32(vec![m, k], act.roundtrip(&g_raw)),
-                Tensor::f32(vec![m, k], act.roundtrip(&u_raw)),
-            ],
-        );
-        let ins = [
-            act_in(vec![m, k], &g_raw, bf16),
-            act_in(vec![m, k], &u_raw, bf16),
-        ];
+        let refs = [&g_raw, &u_raw].map(|v| Tensor::f32(vec![m, k], act.roundtrip(v)));
+        let want = ref_out(&ref_g, std::slice::from_ref(&w_t), &refs);
+        let ins = [&g_raw, &u_raw].map(|v| act_in(vec![m, k], v, bf16));
         let got = gpu_out(p, &s, &[&w_t], &ins);
-        let unf = gpu_out(
-            low(
-                &g,
-                m as u64,
-                &with_knobs(d, "cuda_mm_mxfp8_prefill", &["swiglu_prep=0"]),
-            ),
-            &s,
-            &[&w_t],
-            &ins,
-        );
+        let p_off = low(&g, m as u64, &pf_knobs(d, &["swiglu_prep=0"]));
+        let unf = gpu_out(p_off, &s, &[&w_t], &ins);
         let tag = format!("{m}x{n}x{k} bf={bf16}");
         assert_close(&want, &got, 0.998, 2.0, &format!("swiglu {tag}"));
         assert_close(&unf, &got, 0.999, 1.0, &format!("swiglu-vs-off {tag}"));
@@ -723,9 +645,7 @@ fn cuda_hc_fold_parity() {
     let g = hc_graph(hc as u64, hidden as u64, n as u64);
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let pins = Pins::all(BF16_FORM).pin("w", mx8);
-    let dev = Device::guess(&settings)
-        .pinned(pins)
-        .with_compute(Compute::Bf16);
+    let dev = live_dev(&settings, pins, Compute::Bf16);
     if dev.platform.mxfp8_tile().is_none() {
         return;
     }
@@ -733,12 +653,7 @@ fn cuda_hc_fold_parity() {
     off.knobs.parse("cuda_mm_mxfp8_prefill:fold=0").unwrap();
     let plan = |d: &Device| lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
     let (fold, prep) = (plan(&dev), plan(&off));
-    let preps = |p: &tessera_lower::Plan| {
-        p.steps
-            .iter()
-            .filter(|s| s.kernel.name() == "cuda_mm_mxfp8_prep")
-            .count()
-    };
+    let preps = |p: &Plan| count(&names(p), KPREP);
     assert_eq!((preps(&fold), preps(&prep)), (0, 1));
     let mut rng = Noise(0x4C_F01D);
     let mut fill = |len: usize, s: f32| (0..len).map(|_| rng.draw() * s).collect::<Vec<f32>>();
@@ -757,13 +672,8 @@ fn cuda_hc_fold_parity() {
         bf(vec![rows, hidden], &fill(rows * hidden, 1.0)),
         bf(vec![rows, hc], &fill(rows * hc, 1.0)),
     ];
-    let outs = [fold, prep].map(|p| {
-        let mut rt = open(p, &settings).unwrap();
-        rt.load(0, gain.view()).unwrap();
-        rt.load(1, w.view()).unwrap();
-        rt.run(&ins.iter().map(Tensor::view).collect::<Vec<_>>())
-            .unwrap()
-    });
+    let ws = [gain, w];
+    let outs = [fold, prep].map(|p| exec(p, &ws, &ins, &settings));
     for (a, b) in outs[0].iter().zip(&outs[1]) {
         assert_eq!(a.bytes(), b.bytes(), "fold changes an output");
     }
@@ -773,12 +683,8 @@ fn cuda_hc_fold_parity() {
 fn mxfp8_ws128_parity() {
     use mxfp8_prefill_test::ws128_test::ws128_epi_graph;
     let mxp = named("mxfp8p").expect("mxfp8p form");
-    let kn = |d, kv: &[&str]| with_knobs(d, "cuda_mm_mxfp8_prefill", kv);
-    let p_dev = |act| {
-        let mut pins = Pins::all(act).pin("w", mxp);
-        (pins.activations, pins.outputs) = (act, act);
-        dev_on(cuda_gb10("sm_121"), pins, Compute::Bf16)
-    };
+    let p_pins = |act| pins_mx8(act, act).pin("w", mxp);
+    let p_dev = |act| dev_on(cuda_gb10("sm_121"), p_pins(act), Compute::Bf16);
     let (dev, f32_dev) = (p_dev(BF16_FORM), p_dev(F32_FORM));
     let kvs: [&[&str]; 3] = [
         &["min_groups_128=1", "inline_max_n=0"],
@@ -798,18 +704,12 @@ fn mxfp8_ws128_parity() {
         let ks = mm.write.len / (m * n);
         ks > 1 && (0..ks).any(|sp| !((sp * (k / 128)) / ks).is_multiple_of(4))
     };
-    let p_plain = low(&mm_graph(5120, 5120, false, DType::Bf16), 512, &dev);
+    let p_plain = low(&bf_mm(5120, 5120), 512, &dev);
     assert!(has_entry(&p_plain, "cuda_mxfp8p_ws128_plain"));
-    assert_eq!(
-        p_plain.steps[1].kernel.shape(),
-        Some(Shape::grid((48, 1), 288))
-    );
+    let ws_grid = Some(Shape::grid((48, 1), 288));
+    assert_eq!(p_plain.steps[1].kernel.shape(), ws_grid);
     for &(kv, m) in &[("tma_ws=0", 512u64), ("ws_min_rows=512", 256)] {
-        let p = low(
-            &mm_graph(5120, 5120, false, DType::Bf16),
-            m,
-            &kn(dev.clone(), &[kv]),
-        );
+        let p = low(&bf_mm(5120, 5120), m, &pf_knobs(dev.clone(), &[kv]));
         assert!(has_entry(&p, "cuda_mxfp8p_128_plain"));
     }
     for ek in [1, 2, 3] {
@@ -817,48 +717,23 @@ fn mxfp8_ws128_parity() {
         assert!(has_entry(&p, "cuda_mxfp8p_ws128_epi"));
     }
     let sk_d = dev.clone().favoring(K128);
-    assert!(has_entry(
-        &low(&mm_graph(1536, 2048, false, DType::Bf16), 256, &sk_d),
-        "cuda_mxfp8p_ws128_sk"
-    ));
+    let p_sk = low(&bf_mm(1536, 2048), 256, &sk_d);
+    assert!(has_entry(&p_sk, "cuda_mxfp8p_ws128_sk"));
     for &(m, n) in &[(512u64, 1536u64), (2048, 4096), (8192, 6144), (8192, 8192)] {
-        assert!(has_entry(
-            &low(&mm_graph(n, 5120, false, DType::Bf16), m, &dev),
-            "cuda_mxfp8p_ws128_plain"
-        ));
+        let p = low(&bf_mm(n, 5120), m, &dev);
+        assert!(has_entry(&p, "cuda_mxfp8p_ws128_plain"));
     }
     let m2d = multi_dev(&["w0", "w1"], "mxfp8p");
     let m3d = multi_dev(&["w0", "w1", "w2"], "mxfp8p");
-    let p_m2 = low(
-        &multi_graph(1536, &[("w0", 1024), ("w1", 656)], DType::Bf16, true),
-        512,
-        &m2d,
-    );
-    let p_m3 = low(
-        &multi_graph(
-            1024,
-            &[("w0", 256), ("w1", 128), ("w2", 144)],
-            DType::Bf16,
-            true,
-        ),
-        256,
-        &m3d,
-    );
-    assert!(
-        has_entry(&p_m2, "cuda_mxfp8p_ws128_m2") && has_entry(&p_m3, "cuda_mxfp8p_ws128_m3_sk")
-    );
-    let p_usk = low(
-        &mm_graph(1024, 5120, false, DType::Bf16),
-        512,
-        &kn(sk_d, kvs[1]),
-    );
-    let p_musk = low(
-        &multi_graph(4608, &[("w0", 256), ("w1", 144)], DType::Bf16, true),
-        257,
-        &kn(m2d, kvs[1]),
-    );
+    let g_m2 = multi_graph(1536, &[("w0", 1024), ("w1", 656)], DType::Bf16, true);
+    let s3 = [("w0", 256), ("w1", 128), ("w2", 144)];
+    let p_m3 = low(&multi_graph(1024, &s3, DType::Bf16, true), 256, &m3d);
+    assert!(has_entry(&low(&g_m2, 512, &m2d), "cuda_mxfp8p_ws128_m2"));
+    assert!(has_entry(&p_m3, "cuda_mxfp8p_ws128_m3_sk"));
+    let p_usk = low(&bf_mm(1024, 5120), 512, &pf_knobs(sk_d, kvs[1]));
+    let g_musk = multi_graph(4608, &[("w0", 256), ("w1", 144)], DType::Bf16, true);
+    let p_musk = low(&g_musk, 257, &pf_knobs(m2d, kvs[1]));
     assert!(unaligned_sk(&p_usk, 512, 1024, 5120) && unaligned_sk(&p_musk, 257, 400, 4608));
-
     let Some(s) = cuda_settings().filter(|s| Device::guess(s).platform.mxfp8_tile().is_some())
     else {
         return;
@@ -879,14 +754,9 @@ fn mxfp8_ws128_parity() {
     for v in cases.chunks(7) {
         let (bf16, epi_k, m, n, k) = (v[0] != 0, v[1], v[2], v[3], v[4]);
         let (act, dt) = act_form(bf16);
-        let mut pins = Pins::all(act).pin("w", mxp);
-        (pins.activations, pins.outputs) = (act, act);
-        let base = Device::guess(&s)
-            .pinned(pins)
-            .with_compute(Compute::Bf16)
-            .favoring(K128);
-        let ws_d = kn(base, kvs[v[5]]);
-        let off_d = kn(ws_d.clone(), &["tma_ws=0"]);
+        let base = live_dev(&s, p_pins(act), Compute::Bf16).favoring(K128);
+        let ws_d = pf_knobs(base, kvs[v[5]]);
+        let off_d = pf_knobs(ws_d.clone(), &["tma_ws=0"]);
         let g = ws128_epi_graph(epi_k, n as u64, k as u64, dt);
         let (pw, pb) = (low(&g, m as u64, &ws_d), low(&g, m as u64, &off_d));
         assert!(
@@ -904,14 +774,11 @@ fn mxfp8_ws128_parity() {
         if epi_k == 1 {
             ins.push(act_in(vec![m, n], &r_raw, bf16));
         }
-        let ws: Vec<&Tensor> = if epi_k == 3 {
-            vec![&w_t, &b_t]
-        } else {
-            vec![&w_t]
-        };
+        let both = [&w_t, &b_t];
+        let ws = &both[..1 + usize::from(epi_k == 3)];
         assert_eq!(
-            bits(&gpu_out(pw, &s, &ws, &ins)),
-            bits(&gpu_out(pb, &s, &ws, &ins)),
+            bits(&gpu_out(pw, &s, ws, &ins)),
+            bits(&gpu_out(pb, &s, ws, &ins)),
             "ws128 {m}x{n}x{k} epi={epi_k}"
         );
     }
@@ -936,11 +803,8 @@ fn mxfp8_ws128_parity() {
         let pins = specs
             .iter()
             .fold(Pins::all(BF16_FORM), |p, &(nm, _)| p.pin(nm, mxp));
-        let ws_d = kn(
-            Device::guess(&s).pinned(pins).with_compute(Compute::Bf16),
-            kvs[v[6]],
-        );
-        let off_d = kn(ws_d.clone(), &["tma_ws=0"]);
+        let ws_d = pf_knobs(live_dev(&s, pins, Compute::Bf16), kvs[v[6]]);
+        let off_d = pf_knobs(ws_d.clone(), &["tma_ws=0"]);
         let (pw, pb) = (low(&g, m as u64, &ws_d), low(&g, m as u64, &off_d));
         assert!(
             has_entry(&pw, m_entries[v[7]]),
@@ -956,20 +820,9 @@ fn mxfp8_ws128_parity() {
             .map(|&n| rand_tensor(&mut rng, vec![n, k], 0.25, mxp))
             .collect();
         let x_in = act_in(vec![m, k], &BF16_FORM.roundtrip(&x_raw), true);
-        let run_p = |p: Plan| {
-            let mut rt = open(p, &s).expect("open");
-            for (i, w) in ws.iter().enumerate() {
-                rt.load(i as u32, w.view()).expect("load w");
-            }
-            rt.run(&[x_in.view()]).expect("run")
-        };
+        let run_p = |p: Plan| exec(p, &ws, &[&x_in], &s);
         for (i, (a, b)) in run_p(pw).iter().zip(&run_p(pb)).enumerate() {
-            assert_eq!(
-                a.bytes(),
-                b.bytes(),
-                "ws128 multi {} out={i}",
-                m_entries[v[7]]
-            );
+            assert_eq!(a.bytes(), b.bytes(), "{} out={i}", m_entries[v[7]]);
         }
     }
 }
