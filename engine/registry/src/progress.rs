@@ -1,5 +1,6 @@
 //! Progress of long steps, such as downloads and model loads.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,13 +72,18 @@ fn size(bytes: u64) -> String {
     format!("{value:.1} TB")
 }
 
+/// Writes one line to stderr. It ignores a failed write.
+fn stderr_line(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
 /// Takes events. It may get them from many threads.
 pub trait Report: Send + Sync {
     fn report(&self, event: &Event);
 
     /// Prints one line to stderr without breaking a live line.
     fn note(&self, text: &str) {
-        eprintln!("{text}");
+        stderr_line(text);
     }
 }
 
@@ -141,7 +147,7 @@ impl Progress {
     pub fn note(&self, text: &str) {
         match &self.to {
             Some(to) => to.note(text),
-            None => eprintln!("{text}"),
+            None => stderr_line(text),
         }
     }
 
@@ -352,7 +358,7 @@ impl Report for Each {
     fn note(&self, text: &str) {
         match self.0.first() {
             Some(to) => to.note(text),
-            None => eprintln!("{text}"),
+            None => stderr_line(text),
         }
     }
 }
@@ -365,10 +371,12 @@ impl Report for Log {
         match event.state {
             State::Start => {
                 if event.parent.is_none() {
-                    eprintln!("{}", event.name);
+                    stderr_line(&event.name);
                 }
             }
-            State::Stopped => eprintln!("{}: stopped at {}", event.name, event.amount()),
+            State::Stopped => {
+                stderr_line(&format!("{}: stopped at {}", event.name, event.amount()))
+            }
             State::Move | State::Done => {}
         }
     }
