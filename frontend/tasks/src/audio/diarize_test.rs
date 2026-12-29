@@ -89,7 +89,7 @@ fn diarize_forms() {
         segments: Vec::new(),
     };
     let pv = parsed(format_plain(&plain_tr, "verbose_json"));
-    assert_eq!(pv["words"][0]["word"], "hello");
+    assert!(pv["words"][0]["word"] == "hello" && pv["segments"][0]["end"] == 0.4);
     let want = "[0.00 - 1.25] SPEAKER_00: hello\n[1.25 - 2.50] Speaker 1";
     assert_eq!(text("text", None), want);
     let rttm = text("rttm", Some("dir/call 1.WAV"));
