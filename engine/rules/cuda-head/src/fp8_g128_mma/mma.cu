@@ -25,13 +25,16 @@
 #define FG128_MMA32_BLK 2u
 #endif
 #endif
+#ifndef FG128_EARLY_PDL
+#define FG128_EARLY_PDL 0
+#endif
 using namespace tessera;
 
 namespace {
 
 TESSERA_FN float4 load_x4(const u8* x, u64 idx, u32 flags) {
-    if ((flags & 1u) == 0u) return *reinterpret_cast<const float4*>(x + idx * 4u);
-    uint2 r = *reinterpret_cast<const uint2*>(x + idx * 2u);
+    if ((flags & 1u) == 0u) return __ldg(reinterpret_cast<const float4*>(x + idx * 4u));
+    uint2 r = __ldg(reinterpret_cast<const uint2*>(x + idx * 2u));
     return make_float4(prim::from_bf16(u16(r.x)), prim::from_bf16(u16(r.x >> 16u)),
                        prim::from_bf16(u16(r.y)), prim::from_bf16(u16(r.y >> 16u)));
 }
@@ -215,6 +218,9 @@ TESSERA_FN void mma_tile8(const u32 wsm[16][264], const u32 fb[MT][8][2], const 
 
 template <u32 MT>
 TESSERA_FN void fp8_mma_run(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
+#if !FG128_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 gid = lane >> 2u, tid4 = lane & 3u;
     alignas(16) __shared__ union {
@@ -230,6 +236,9 @@ TESSERA_FN void fp8_mma_run(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k
     float acc[MT][4] = {};
     uint4 r4[4], t4 = make_uint4(0u, 0u, 0u, 0u);
     fetch_tile8(w, n0, lim, ng, 0u, ng >= 8u, warp, lane, aln, pol, r4, t4);
+#if FG128_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
 
     u32 buf = 0u;
     for (u32 g0 = 0u; g0 < ng; g0 += 8u) {
@@ -255,6 +264,7 @@ TESSERA_FN void fp8_mma_run(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k
         if (active) mma_tile8<MT>(sm.w[buf], fb, sx0, sx1, warp, lane, acc);
         buf ^= 1u;
     }
+    TESSERA_PDL_GO();
 
 #pragma unroll
     for (u32 ti = 0u; ti < MT; ti++) {
@@ -380,6 +390,9 @@ TESSERA_FN void stage_x_batch(const u8* x, u32 m, u32 k, u32 g_base, u32 g_strid
 // 8-warp 64-col (4N x 2K) register-prefetched kernel for M <= 16.
 template <u32 MT>
 TESSERA_FN void fp8_mma_wide16(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
+#if !FG128_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
     constexpr u32 X_GRPS = (MT == 1u) ? 4u : 2u;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 wn = warp & 3u, wk = warp >> 2u;
@@ -402,6 +415,9 @@ TESSERA_FN void fp8_mma_wide16(const u8* x, const u8* w, u8* y, u32 m, u32 n, u3
     float acc[MT][4u] = {};
     uint4 r4[8u], t4 = make_uint4(0u, 0u, 0u, 0u);
     fetch_tile64(w, nbase, n, ng, 0u, warp, lane, aln, pol, r4, t4);
+#if FG128_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
 
     for (u32 g0 = 0u; g0 < ng; g0 += 4u) {
         store_tile64(r4, t4, warp, lane, sm.k.w);
@@ -427,6 +443,7 @@ TESSERA_FN void fp8_mma_wide16(const u8* x, const u8* w, u8* y, u32 m, u32 n, u3
         if (g0 + 4u < ng) prim::block_sync();
     }
 
+    TESSERA_PDL_GO();
     prim::block_sync();
     u32 n0 = nbase + wn * 16u;
     if (n0 < n) store_acc_out<MT>(acc, sm.out[wk][wn], gid, tid4);
@@ -444,6 +461,9 @@ TESSERA_FN void fp8_mma_wide16(const u8* x, const u8* w, u8* y, u32 m, u32 n, u3
 
 // 8-warp 64x32 register-prefetched kernel with N-major L2 reuse.
 TESSERA_FN void fp8_mma_wide32(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
+#if !FG128_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 wn = warp & 3u, wm = warp >> 2u;
     u32 gid = lane >> 2u, tid4 = lane & 3u;
@@ -472,6 +492,9 @@ TESSERA_FN void fp8_mma_wide32(const u8* x, const u8* w, u8* y, u32 m, u32 n, u3
     float acc[2u][4u] = {};
     uint4 r4[8u], t4 = make_uint4(0u, 0u, 0u, 0u);
     fetch_tile64(w, nbase, n, ng, 0u, warp, lane, aln, pol, r4, t4);
+#if FG128_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
 
     u32 m_off = wm * 16u;
     u32 m_lim = (mloc > m_off) ? min(16u, mloc - m_off) : 0u;
@@ -503,6 +526,7 @@ TESSERA_FN void fp8_mma_wide32(const u8* x, const u8* w, u8* y, u32 m, u32 n, u3
         if (g0 + 4u < ng) prim::block_sync();
     }
 
+    TESSERA_PDL_GO();
     prim::block_sync();
     u32 n0 = nbase + wn * 16u;
     if (n0 >= n || m_lim == 0u) return;

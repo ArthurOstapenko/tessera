@@ -84,7 +84,7 @@ TESSERA_FN void run(const void* __restrict__ k_raw, const void* __restrict__ q_r
                     const void* __restrict__ v_raw, const void* __restrict__ gain_raw,
                     void* __restrict__ out_raw, void* __restrict__ gv_raw, float scale, float eps,
                     u32 rows, u32 hc, u32 hidden, u32 flags) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
     u32 bid = blockIdx.x;
     u32 row = bid / hc;
     u32 c = bid % hc;
@@ -113,6 +113,7 @@ TESSERA_FN void run(const void* __restrict__ k_raw, const void* __restrict__ q_r
         }
         float gate = gate_from_dot(block_sum(sm, dot, warp, lane, slot), hidden, scale);
         if constexpr (!HAS_NORM) {
+            TESSERA_PDL_GO();
             u16* dst = static_cast<u16*>(out_raw) + slice_off;
             for (u32 d = c0; d < hidden; d += THREADS * 8u) {
                 float vv[8], gvr[8];
@@ -134,6 +135,7 @@ TESSERA_FN void run(const void* __restrict__ k_raw, const void* __restrict__ q_r
                 if constexpr (SAVE_GV) st8_bf16(dst_g + c0, gvr);
             }
             float inv_rms = rsqrtf(block_sum(sm, ss, warp, lane, slot) / static_cast<float>(hidden) + eps);
+            TESSERA_PDL_GO();
             if (c0 < hidden) {
                 float gw[8], nr[8];
                 ld8_bf16(gp + c0, gw);
@@ -152,6 +154,7 @@ TESSERA_FN void run(const void* __restrict__ k_raw, const void* __restrict__ q_r
                 if constexpr (SAVE_GV) st8_bf16(dst_g + d, gvr);
             }
             float inv_rms = rsqrtf(block_sum(sm, ss, warp, lane, slot) / static_cast<float>(hidden) + eps);
+            TESSERA_PDL_GO();
             for (u32 d = c0; d < hidden; d += THREADS * 8u) {
                 float vv[8], gw[8], nr[8];
                 ld8_bf16(vp + d, vv);
@@ -180,6 +183,7 @@ TESSERA_FN void run(const void* __restrict__ k_raw, const void* __restrict__ q_r
     }
     float gate = gate_from_dot(block_sum(sm, dot, warp, lane, slot), hidden, scale);
     if constexpr (!HAS_NORM) {
+        TESSERA_PDL_GO();
         for (u32 d = tid; d < hidden; d += THREADS) {
             st_elem(out_raw, slice_off + d, ld_elem(v_raw, v_off + d, v_bf) * gate, gv_bf);
         }
@@ -193,6 +197,7 @@ TESSERA_FN void run(const void* __restrict__ k_raw, const void* __restrict__ q_r
         ss = fmaf(gv, gv, ss);
     }
     float inv_rms = rsqrtf(block_sum(sm, ss, warp, lane, slot) / static_cast<float>(hidden) + eps);
+    TESSERA_PDL_GO();
     for (u32 d = tid; d < hidden; d += THREADS) {
         float v = ld_elem(v_raw, v_off + d, v_bf) * gate;
         float gv = (gv_bf != 0u) ? prim::from_bf16(prim::to_bf16(v)) : v;

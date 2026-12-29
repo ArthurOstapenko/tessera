@@ -165,8 +165,9 @@ fn entry_name(m: usize) -> &'static str {
     load = ec_load,
     load_key = load_key((
         self.dims, self.mode, self.tc, self.x_bf16, self.y_bf16, self.o_bf16,
-        self.mid_bf16, self.evict, self.min_blocks, self.form.name(),
+        self.mid_bf16, self.evict, self.min_blocks, self.early, self.form.name(),
     )),
+    pdl,
     unproven,
 )]
 struct CudaEcMxfp8 {
@@ -179,6 +180,7 @@ struct CudaEcMxfp8 {
     mid_bf16: bool,
     evict: Option<u32>,
     min_blocks: Option<u32>,
+    early: bool,
     form: &'static dyn Stored,
 }
 
@@ -222,6 +224,9 @@ fn ec_source(k: &CudaEcMxfp8) -> Source {
     }
     if k.mid_bf16 {
         defs.push(("EC_MID_BF16", 1));
+    }
+    if k.early {
+        defs.push(("EC_EARLY_PDL", 1));
     }
     let mut io = io_defs(None, !k.tc && k.x_bf16, k.y_bf16, k.o_bf16);
     io.extend(defs);
@@ -372,6 +377,7 @@ fn draft_ec(tree: &Tree, at: T, site: EcSite, epi: Epi, tune: EcTune<'_>) -> Opt
         mid_bf16,
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
+        early: tree.weighed(site.w),
         form: site.form,
     };
     let reads = [site.x, site.w].into_iter().chain(epi.other);
@@ -417,7 +423,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     launches = unpack_launches,
     shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = unpack_load,
-    load_key = load_key((self.n, self.k, self.evict)),
+    load_key = load_key((self.n, self.k, self.evict, self.early)),
+    pdl,
     shared,
     unproven,
 )]
@@ -425,6 +432,7 @@ struct CudaEcMxfp8Unpack {
     n: usize,
     k: usize,
     evict: Option<u32>,
+    early: bool,
     form: &'static dyn Stored,
 }
 
@@ -441,11 +449,14 @@ fn unpack_needs(u: &CudaEcMxfp8Unpack) -> Needs {
 }
 
 fn unpack_source(u: &CudaEcMxfp8Unpack) -> Source {
-    let defs: Vec<(&str, usize)> = u
+    let mut defs: Vec<(&str, usize)> = u
         .evict
         .map(|ev| ("EC_EVICT", ev as usize))
         .into_iter()
         .collect();
+    if u.early {
+        defs.push(("EC_EARLY_PDL", 1));
+    }
     ec_mxfp8_source_with("cuda_ec_mxfp8_unpack", defs)
 }
 
@@ -488,6 +499,7 @@ fn unpack_load(u: &CudaEcMxfp8Unpack, _: usize) -> Option<Load> {
 }
 
 fn unpack_draft(
+    tree: &Tree,
     w: T,
     n: usize,
     k: usize,
@@ -499,7 +511,13 @@ fn unpack_draft(
     }
     let out_f32 = n.checked_mul((k / CHUNK).checked_mul(132)?)?;
     u32::try_from(exp_stride(k)).ok()?;
-    let k_u = CudaEcMxfp8Unpack { n, k, evict, form };
+    let k_u = CudaEcMxfp8Unpack {
+        n,
+        k,
+        evict,
+        early: tree.weighed(w),
+        form,
+    };
     Some(Draft::new(k_u, [Read::Node(w)], out_f32))
 }
 
@@ -555,7 +573,7 @@ fn propose_prefill(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
     };
     pf::check_bounds(b.m, b.n, b.k, ks)?;
     let strip = [min_rows.max(256), (b.k / 512).min(8).max(ks)];
-    let u = unpack_draft(b.w, b.n, b.k, knobs.evict, b.form)?;
+    let u = unpack_draft(tree, b.w, b.n, b.k, knobs.evict, b.form)?;
     let prep = pf::prep_draft_for(b.x, b.m, b.k, b.x_bf16, knobs.evict, knobs.prep_blk);
     let mxfp8 = tessera_lower::form::named("mxfp8")?;
     let mm_blk = (!big).then_some(knobs.mm_blk).flatten();
@@ -658,6 +676,7 @@ fn propose_tc(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         mid_bf16,
         evict: tune.evict().map(|v| v as u32),
         min_blocks: tune.tc_min_blocks().map(|v| v as u32),
+        early: tree.weighed(site.w),
         form: site.form,
     };
     let reads = [Read::Draft(0), Read::Node(site.w)]

@@ -20,6 +20,9 @@
 #ifndef EC_TC_BLK
 #define EC_TC_BLK 2
 #endif
+#ifndef EC_EARLY_PDL
+#define EC_EARLY_PDL 0
+#endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 namespace {
@@ -51,7 +54,13 @@ TESSERA_FN u64 ec_evict_pol() {
 #endif
 }
 TESSERA_FN uint4 ec_ld4(const void* p, u64 pol) {
-#if EC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if EC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p), "l"(pol));
+    return v;
+#elif EC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint4 v;
     asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -193,6 +202,13 @@ TESSERA_FN EcTileState ec_load_tile(
     return st;
 }
 
+TESSERA_FN EcTileState ec_fetch_tile(
+    const EcRow& rw, u32 row, u32 ti, u32 ch0, u32 lane, u32 exp_stride, u64 pol, uint4& fcur) {
+    if (lane < 17u) fcur = ec_fix_ld(rw, ch0, lane, pol);
+    return ec_load_tile(
+        rw.exp_buf, rw.tile_offs, row * rw.n_tiles + ti, lane, exp_stride, rw.my_exp, pol);
+}
+
 TESSERA_FN void ec_dec8(
     const u8* sm_lut, const u32* sm_exp_u32, EcTileState& st,
     u32 lc, u32 step, u32 lane, u32 e[8]) {
@@ -214,6 +230,9 @@ template <u32 M, bool TILED>
 TESSERA_FN void ec_run(
     const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other,
     mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 exp_stride) {
+#if !EC_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
     extern __shared__ __align__(16) u8 dyn_smem[];
     u8* sm_lut = dyn_smem;
     u32 tid = threadIdx.x;
@@ -234,13 +253,35 @@ TESSERA_FN void ec_run(
 #pragma unroll
     for (u32 r = 0u; r < M; r++) acc[r] = 0.0f;
 
+#if EC_EARLY_PDL
+    constexpr bool PREFETCH_TILE = (M <= 6u);
+    uint4 fcur0{};
+    EcTileState st0{};
+    if constexpr (PREFETCH_TILE) {
+        if (rw.n_tiles > 0u) st0 = ec_fetch_tile(rw, row, 0u, 0u, lane, exp_stride, pol, fcur0);
+    }
+    TESSERA_PDL_WAIT();
+#endif
+
     for (u32 ti = 0u; ti < rw.n_tiles; ti++) {
         u32 ch0 = ti * rw.tile_ch;
         u32 ch_cnt = min(rw.tile_ch, rw.chunks - ch0);
         uint4 fcur;
-        if (lane < 17u) fcur = ec_fix_ld(rw, ch0, lane, pol);
-        EcTileState st = ec_load_tile(
-            rw.exp_buf, rw.tile_offs, row * rw.n_tiles + ti, lane, exp_stride, rw.my_exp, pol);
+        EcTileState st;
+#if EC_EARLY_PDL
+        if constexpr (PREFETCH_TILE) {
+            if (ti == 0u) {
+                fcur = fcur0;
+                st = st0;
+            } else {
+                st = ec_fetch_tile(rw, row, ti, ch0, lane, exp_stride, pol, fcur);
+            }
+        } else {
+            st = ec_fetch_tile(rw, row, ti, ch0, lane, exp_stride, pol, fcur);
+        }
+#else
+        st = ec_fetch_tile(rw, row, ti, ch0, lane, exp_stride, pol, fcur);
+#endif
 
         for (u32 lc = 0u; lc < ch_cnt; lc++) {
             u32 ch = ch0 + lc;
@@ -265,6 +306,7 @@ TESSERA_FN void ec_run(
             __syncwarp();
         }
     }
+    TESSERA_PDL_GO();
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
         if constexpr (TILED) {
@@ -280,6 +322,9 @@ TESSERA_FN void ec_run(
 
 TESSERA_FN void ec_unpack_run(
     const u8* __restrict__ w, u8* __restrict__ dst, u32 n, u32 k, u32 exp_stride) {
+#if !EC_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
     extern __shared__ __align__(16) u8 dyn_smem[];
     u8* sm_lut = dyn_smem;
     u8* sm_out_all = dyn_smem + 256u + EC_WARPS * EC_FIXED_CH + EC_WARPS * exp_stride;
@@ -297,13 +342,19 @@ TESSERA_FN void ec_unpack_run(
     const u32* sm_exp_u32 = reinterpret_cast<const u32*>(rw.my_exp);
     u8* sm_out = sm_out_all + warp * 528u;
 
+    uint4 fcur;
+    EcTileState st{};
+#if EC_EARLY_PDL
+    if (rw.n_tiles > 0u) st = ec_fetch_tile(rw, row, 0u, 0u, lane, exp_stride, pol, fcur);
+    TESSERA_PDL_WAIT();
+#endif
+
     for (u32 ti = 0u; ti < rw.n_tiles; ti++) {
         u32 ch0 = ti * rw.tile_ch;
         u32 ch_cnt = min(rw.tile_ch, rw.chunks - ch0);
-        uint4 fcur;
-        if (lane < 17u) fcur = ec_fix_ld(rw, ch0, lane, pol);
-        EcTileState st = ec_load_tile(
-            rw.exp_buf, rw.tile_offs, row * rw.n_tiles + ti, lane, exp_stride, rw.my_exp, pol);
+        if (!EC_EARLY_PDL || ti > 0u) {
+            st = ec_fetch_tile(rw, row, ti, ch0, lane, exp_stride, pol, fcur);
+        }
 
         for (u32 lc = 0u; lc < ch_cnt; lc++) {
             u32 ch = ch0 + lc;
@@ -324,6 +375,7 @@ TESSERA_FN void ec_unpack_run(
                 if ((lane & 3u) == 0u) sm_out[blk * 33u] = sm_f8[blk];
             }
             __syncwarp();
+            if (ti + 1u == rw.n_tiles && lc + 1u == ch_cnt) TESSERA_PDL_GO();
             uint4* dst4 = reinterpret_cast<uint4*>(dst + u64(row) * row_bytes + u64(ch) * 528ull);
             const uint4* src4 = reinterpret_cast<const uint4*>(sm_out);
             dst4[lane] = src4[lane];
@@ -363,6 +415,9 @@ template <u32 WM, u32 WK>
 TESSERA_FN void ec_tc_run(
     const u32* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other,
     mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 exp_stride) {
+#if !EC_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
     extern __shared__ __align__(16) u8 dyn_smem[];
     u8* sm_lut = dyn_smem;
     u32 tid = threadIdx.x;
@@ -411,15 +466,18 @@ TESSERA_FN void ec_tc_run(
     u32 tr1 = tr0 + 8u;
     u32 sr_q = (t & 1u) ? tr1 : tr0;
 
+    uint4 fcur = make_uint4(0u, 0u, 0u, 0u);
+    EcTileState st{};
+#if EC_EARLY_PDL
+    if (w_ok && rw.n_tiles > 0u) st = ec_fetch_tile(rw, w_row, 0u, 0u, lane, exp_stride, pol, fcur);
+    TESSERA_PDL_WAIT();
+#endif
+
     for (u32 ti = 0u; ti < rw.n_tiles; ti++) {
         u32 ch0 = ti * rw.tile_ch;
         u32 ch_cnt = min(rw.tile_ch, rw.chunks - ch0);
-        uint4 fcur = make_uint4(0u, 0u, 0u, 0u);
-        EcTileState st{};
-        if (w_ok) {
-            if (lane < 17u) fcur = ec_fix_ld(rw, ch0, lane, pol);
-            st = ec_load_tile(
-                rw.exp_buf, rw.tile_offs, w_row * rw.n_tiles + ti, lane, exp_stride, rw.my_exp, pol);
+        if ((!EC_EARLY_PDL || ti > 0u) && w_ok) {
+            st = ec_fetch_tile(rw, w_row, ti, ch0, lane, exp_stride, pol, fcur);
         }
         for (u32 lc = 0u; lc < ch_cnt; lc++) {
             u32 ch = ch0 + lc;
@@ -474,6 +532,7 @@ TESSERA_FN void ec_tc_run(
         }
     }
 
+    TESSERA_PDL_GO();
     if constexpr (WK == 1u) {
         u32 c0 = n0 + (t << 1u), c1 = c0 + 1u;
         if (tr0 < m) {

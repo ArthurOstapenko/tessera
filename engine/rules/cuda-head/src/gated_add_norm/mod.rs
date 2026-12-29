@@ -76,6 +76,7 @@ fn bytes_of(bf16: bool) -> usize {
         (self.warps, self.min_blocks, self.vec, self.slots, self.full_cache, self.stream),
         self.flags(),
     )),
+    pdl,
     unproven,
 )]
 struct GatedAddNorm {

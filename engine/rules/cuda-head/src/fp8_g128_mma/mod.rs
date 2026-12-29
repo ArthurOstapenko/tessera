@@ -37,27 +37,8 @@ tessera_device::device_module!(
     cuda_source = Cuda("fp8_g128_mma.kernel", SRC, &[])
 );
 
-/// Eight-warp `m16n8k16` Tensor Core kernel for `fp8_g128`.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "cuda_fp8_g128_mma",
-    sizes = [self.m, self.n, self.k],
-    work = self.m * self.n * self.k,
-    guess = GUESS * 0.12,
-    order = Order::PerConfig,
-    needs = Needs {
-        bf16_tile: true,
-        ..needs(Backend::Cuda, self.smem_bytes(), BLOCK_THREADS)
-    },
-    accepts = weight_x_accepts(input, self.x_bf16, self.form, form),
-    emits = x_accepts(self.y_bf16, form),
-    source = self.source(),
-    launches = Fp8G128Mma::build_launches,
-    shape = self.grid(),
-    load = Fp8G128Mma::cost_load,
-    load_key = load_key((self.m, self.n, self.k, self.x_bf16, self.y_bf16, self.blk, self.wide)),
-)]
-struct Fp8G128Mma {
+#[derive(Clone, Copy, Debug)]
+struct Fp8G128Spec {
     m: usize,
     n: usize,
     k: usize,
@@ -65,10 +46,72 @@ struct Fp8G128Mma {
     y_bf16: bool,
     blk: usize,
     wide: bool,
+    early: bool,
     form: &'static dyn Stored,
 }
 
-impl Fp8G128Mma {
+macro_rules! define_fp8_mma {
+    ($doc:literal, $name:ident, $pdl_flag:expr $(, $pdl:ident)?) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, Debug, Kernel)]
+        #[launch(
+            name = "cuda_fp8_g128_mma",
+            sizes = [self.inner.m, self.inner.n, self.inner.k],
+            work = self.inner.m * self.inner.n * self.inner.k,
+            guess = GUESS * 0.12,
+            order = Order::PerConfig,
+            needs = Needs {
+                bf16_tile: true,
+                ..needs(Backend::Cuda, self.inner.smem_bytes(), BLOCK_THREADS)
+            },
+            accepts = weight_x_accepts(input, self.inner.x_bf16, self.inner.form, form),
+            emits = x_accepts(self.inner.y_bf16, form),
+            source = self.inner.source(),
+            launches = $name::build_launches,
+            shape = self.inner.grid(),
+            load = $name::cost_load,
+            load_key = load_key((
+                self.inner.m,
+                self.inner.n,
+                self.inner.k,
+                self.inner.x_bf16,
+                self.inner.y_bf16,
+                self.inner.blk,
+                self.inner.wide,
+                self.inner.early,
+                $pdl_flag,
+            )),
+            $($pdl,)?
+        )]
+        struct $name {
+            inner: Fp8G128Spec,
+        }
+
+        impl $name {
+            fn build_launches(&self, step: &Step) -> Vec<Launch> {
+                self.inner.build_launches(step)
+            }
+
+            fn cost_load(&self, n: usize) -> Option<Load> {
+                self.inner.cost_load(n)
+            }
+        }
+    };
+}
+
+define_fp8_mma!(
+    "Eight-warp `m16n8k16` Tensor Core kernel for `fp8_g128`.",
+    Fp8G128Mma,
+    true,
+    pdl
+);
+define_fp8_mma!(
+    "Non-PDL variant avoiding single-wave overlap spill.",
+    Fp8G128MmaSync,
+    false
+);
+
+impl Fp8G128Spec {
     fn tile_cols(&self) -> usize {
         if self.wide {
             TILE_COLS_64
@@ -109,7 +152,11 @@ impl Fp8G128Mma {
             (9..=16, true) => ("tessera_fp8_g128_wide16", "FG128_MMA32_BLK"),
             _ => ("tessera_fp8_g128_mma32", "FG128_MMA32_BLK"),
         };
-        cuda_source(entry, [(mac, self.blk)])
+        let mut defs = vec![(mac, self.blk)];
+        if self.early {
+            defs.push(("FG128_EARLY_PDL", 1));
+        }
+        cuda_source(entry, defs)
     }
 
     fn build_launches(&self, step: &Step) -> Vec<Launch> {
@@ -198,20 +245,36 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     site.m.checked_mul(site.k)?.checked_mul(4)?;
     site.m.checked_mul(site.n)?.checked_mul(4)?;
     site.n.checked_mul((site.k / 128).checked_mul(132)?)?;
-    Some(vec![Draft::new(
-        Fp8G128Mma {
-            m: site.m,
-            n: site.n,
-            k: site.k,
-            x_bf16: site.x_bf16,
-            y_bf16: site.y_bf16,
-            blk,
-            wide,
-            form: site.form,
-        },
-        [site.x_t, site.w_t],
-        site.m * site.n,
-    )])
+    let wave_spill = wide
+        && site.m > 16
+        && tree.units > 0
+        && ctas <= tree.units
+        && ctas.saturating_add(site.m) > tree.units;
+    let spec = Fp8G128Spec {
+        m: site.m,
+        n: site.n,
+        k: site.k,
+        x_bf16: site.x_bf16,
+        y_bf16: site.y_bf16,
+        blk,
+        wide,
+        early: !wave_spill && tree.weighed(site.w_t),
+        form: site.form,
+    };
+    let draft = if wave_spill {
+        Draft::new(
+            Fp8G128MmaSync { inner: spec },
+            [site.x_t, site.w_t],
+            site.m * site.n,
+        )
+    } else {
+        Draft::new(
+            Fp8G128Mma { inner: spec },
+            [site.x_t, site.w_t],
+            site.m * site.n,
+        )
+    };
+    Some(vec![draft])
 }
 
 cuda_rule!("cuda_fp8_g128_mma", propose);

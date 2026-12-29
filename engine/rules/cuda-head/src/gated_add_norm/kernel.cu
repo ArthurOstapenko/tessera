@@ -278,15 +278,6 @@ TESSERA_FN void gan_norm_body(
             cache[j] = s;
         }
     }
-    float inv = gan_block_inv(ss, width, eps, lane, warp);
-#pragma unroll
-    for (u32 j = 0u; j < GAN_SLOTS; j++) {
-        u32 v = tid + j * GAN_THREADS;
-        if (v < vecs) {
-            gan_emit_v(out, row_vec + u64(v), weight, u64(v), cache[j], inv, weighted, plus_one,
-                       w_bf16, out_bf16);
-        }
-    }
 #else
     u32 slot = 0u;
     for (u32 v = tid; v < vecs; v += GAN_THREADS) {
@@ -299,7 +290,19 @@ TESSERA_FN void gan_norm_body(
         }
         slot++;
     }
+#endif
     float inv = gan_block_inv(ss, width, eps, lane, warp);
+    TESSERA_PDL_GO();
+#if GAN_FULL_CACHE
+#pragma unroll
+    for (u32 j = 0u; j < GAN_SLOTS; j++) {
+        u32 v = tid + j * GAN_THREADS;
+        if (v < vecs) {
+            gan_emit_v(out, row_vec + u64(v), weight, u64(v), cache[j], inv, weighted, plus_one,
+                       w_bf16, out_bf16);
+        }
+    }
+#else
     slot = 0u;
     for (u32 v = tid; v < vecs; v += GAN_THREADS) {
         V s;
@@ -332,7 +335,7 @@ extern "C" __global__ __launch_bounds__(GAN_THREADS, GAN_MIN_BLK) void cuda_gate
     u32 width,
     float eps,
     u32 flags) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
 #if GAN_VEC == 8
     gan_norm_body<gan_v8, 3u>(x, routed, shared_down, scale, weight, out, sum_out, rows, width,
                               eps, flags);
@@ -351,7 +354,7 @@ extern "C" __global__ __launch_bounds__(GAN_THREADS, GAN_MIN_BLK) void cuda_gate
     u32 rows,
     u32 width,
     u32 flags) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
     u32 row = blockIdx.y;
 #if GAN_VEC == 8
     u32 vecs = width >> 3u;
@@ -359,6 +362,7 @@ extern "C" __global__ __launch_bounds__(GAN_THREADS, GAN_MIN_BLK) void cuda_gate
     if (row >= rows || v >= vecs) return;
     float g = gan_gate(scale, row, flags);
     gan_v8 s = gan_combine8(x, routed, shared_down, u64(row) * u64(vecs) + u64(v), g, flags);
+    TESSERA_PDL_GO();
     gan_st8(out, u64(row) * u64(vecs) + u64(v), s, (flags & GAN_OUT_BF16) != 0u);
 #else
     u32 vecs = width >> 2u;
@@ -366,6 +370,7 @@ extern "C" __global__ __launch_bounds__(GAN_THREADS, GAN_MIN_BLK) void cuda_gate
     if (row >= rows || v >= vecs) return;
     float g = gan_gate(scale, row, flags);
     float4 s = gan_combine4(x, routed, shared_down, u64(row) * u64(vecs) + u64(v), g, flags);
+    TESSERA_PDL_GO();
     gan_st4(out, u64(row) * u64(vecs) + u64(v), s, (flags & GAN_OUT_BF16) != 0u);
 #endif
 }

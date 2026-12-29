@@ -9,20 +9,17 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+#ifndef DH_EARLY_PDL
+#define DH_EARLY_PDL 0
+#endif
+
 namespace {
 
-constexpr u32 DH_THREADS = DH_WARPS * 32u;
-constexpr u32 DH_FIN_THREADS = DH_FIN_WARPS * 32u;
-constexpr u32 DH_MASK = 32u;
-constexpr u32 DH_S_BN = 64u;
-constexpr u32 DH_MMA_BN = 64u;
-constexpr u32 DH_RESCORE_WARPS = 4u;
-constexpr u32 DH_RESCORE_THREADS = DH_RESCORE_WARPS * 32u;
-constexpr u32 DH_RESCORE_BLK = 4u;
-constexpr u32 DH_RESCORE_TILE = 128u;
-constexpr u32 DH_RESCORE_MASK = 128u;
+constexpr u32 DH_THREADS = DH_WARPS * 32u, DH_FIN_THREADS = DH_FIN_WARPS * 32u, DH_MASK = 32u;
+constexpr u32 DH_S_BN = 64u, DH_MMA_BN = 64u, DH_HEAD = 16u;
+constexpr u32 DH_RESCORE_WARPS = 4u, DH_RESCORE_THREADS = DH_RESCORE_WARPS * 32u;
+constexpr u32 DH_RESCORE_BLK = 4u, DH_RESCORE_TILE = 128u, DH_RESCORE_MASK = 128u;
 #define DH_MMA_BLK(W) ((DH_WARPS == 8u) ? (W) : 1u)
-constexpr u32 DH_HEAD = 16u;
 constexpr float DH_MIN_SCALE = 1.0f / 4194304.0f;
 
 TESSERA_FN float dh_neg_inf() { return __uint_as_float(0xff800000u); }
@@ -38,37 +35,45 @@ TESSERA_FN u64 dh_evict_pol() {
 }
 TESSERA_FN u32 dh_ld_u32(const void* p, u64 pol) {
     u32 v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
 #else
-    (void)pol;
-    v = __ldg(reinterpret_cast<const u32*>(p));
+    (void)pol; v = __ldg(reinterpret_cast<const u32*>(p));
+#endif
+    return v;
+}
+TESSERA_FN u16 dh_ld_u16(const void* p, u64 pol) {
+    u16 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
+#else
+    (void)pol; v = __ldg(reinterpret_cast<const u16*>(p));
 #endif
     return v;
 }
 TESSERA_FN uint2 dh_ld2(const void* p) { uint2 v; asm("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p)); return v; }
-TESSERA_FN uint4 dh_ld4(const void* p) { uint4 v; asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
+TESSERA_FN uint4 dh_ld4(const void* p, u64 pol) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
+#else
+    (void)pol; asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#endif
+    return v;
+}
 
 // Transposes 8 rows x 8 word-groups in warp registers.
 TESSERA_FN void dh_transpose8(u32 (&c)[8], u32 g) {
     bool b0 = (g & 1u) != 0u, b1 = (g & 2u) != 0u, b2 = (g & 4u) != 0u;
 #pragma unroll
-    for (u32 i = 0u; i < 8u; i += 2u) {
-        u32 r = __shfl_xor_sync(0xffffffffu, b0 ? c[i] : c[i + 1u], 4u);
-        if (b0) c[i] = r; else c[i + 1u] = r;
-    }
+    for (u32 i = 0u; i < 8u; i += 2u) { u32 r = __shfl_xor_sync(0xffffffffu, b0 ? c[i] : c[i + 1u], 4u); (b0 ? c[i] : c[i + 1u]) = r; }
 #pragma unroll
-    for (u32 i = 0u; i < 8u; i++) {
-        if ((i & 2u) == 0u) {
-            u32 r = __shfl_xor_sync(0xffffffffu, b1 ? c[i] : c[i + 2u], 8u);
-            if (b1) c[i] = r; else c[i + 2u] = r;
-        }
-    }
+    for (u32 i = 0u; i < 8u; i++) if ((i & 2u) == 0u) { u32 r = __shfl_xor_sync(0xffffffffu, b1 ? c[i] : c[i + 2u], 8u); (b1 ? c[i] : c[i + 2u]) = r; }
 #pragma unroll
-    for (u32 i = 0u; i < 4u; i++) {
-        u32 r = __shfl_xor_sync(0xffffffffu, b2 ? c[i] : c[i + 4u], 16u);
-        if (b2) c[i] = r; else c[i + 4u] = r;
-    }
+    for (u32 i = 0u; i < 4u; i++) { u32 r = __shfl_xor_sync(0xffffffffu, b2 ? c[i] : c[i + 4u], 16u); (b2 ? c[i] : c[i + 4u]) = r; }
 }
 
 // Rounds strictly upward to IEEE FP16 (NaN/+Inf/>65504 -> +Inf).
@@ -139,11 +144,12 @@ TESSERA_FN void dh_unpack_bf16x8(const u32 ws[4], float (&wv)[8]) {
 // Single row exact BF16 dot in fast_gemv order.
 TESSERA_FN float dh_exact_one(const u16* w, const u8* x, u32 x_bf16, u32 k, u32 i) {
     const u8* wr = reinterpret_cast<const u8*>(w + u64(i) * k);
+    u64 pol = dh_evict_pol();
     float acc = 0.0f;
     for (u32 c0 = (threadIdx.x & 31u) * 8u; c0 < k; c0 += 256u * DH_UNROLL) {
         uint4 q[DH_UNROLL];
 #pragma unroll
-        for (u32 c = 0u; c < DH_UNROLL; c++) { if (c0 + c * 256u < k) q[c] = dh_ld4(wr + u64(c0 + c * 256u) * 2u); }
+        for (u32 c = 0u; c < DH_UNROLL; c++) { if (c0 + c * 256u < k) q[c] = dh_ld4(wr + u64(c0 + c * 256u) * 2u, pol); }
 #pragma unroll
         for (u32 c = 0u; c < DH_UNROLL; c++) {
             u32 e = c0 + c * 256u; if (e >= k) break;
@@ -157,14 +163,14 @@ TESSERA_FN float dh_exact_one(const u16* w, const u8* x, u32 x_bf16, u32 k, u32 
 // Up to 4 arbitrary rows sharing one BF16 weight stream.
 TESSERA_FN void dh_exact_list4(
     const u16* w, const u8* x, u32 x_bf16, u32 r0, u32 r1, u32 r2, u32 r3, u32 cnt, u32 k, u32 i,
-    float& a0, float& a1, float& a2, float& a3) {
+    u64 pol, float& a0, float& a1, float& a2, float& a3) {
     const u8* wr = reinterpret_cast<const u8*>(w + u64(i) * k);
     a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
 #pragma unroll 1
     for (u32 c0 = (threadIdx.x & 31u) * 8u; c0 < k; c0 += 512u) {
-        uint4 q0 = dh_ld4(wr + u64(c0) * 2u);
+        uint4 q0 = dh_ld4(wr + u64(c0) * 2u, pol);
         bool has1 = (c0 + 256u < k);
-        uint4 q1 = has1 ? dh_ld4(wr + u64(c0 + 256u) * 2u) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 q1 = has1 ? dh_ld4(wr + u64(c0 + 256u) * 2u, pol) : make_uint4(0u, 0u, 0u, 0u);
         u32 ws[2][4] = {{q0.x, q0.y, q0.z, q0.w}, {q1.x, q1.y, q1.z, q1.w}};
 #pragma unroll
         for (u32 u = 0u; u < 2u; u++) {
@@ -307,14 +313,10 @@ TESSERA_FN u32 dh_nib_bf16(u32 byte) {
 TESSERA_FN void dh_dot_nibs8(u32 w, const float (&xv)[8], float& d) {
     u32 p0 = dh_nib_bf16(w & 0xFFu), p1 = dh_nib_bf16((w >> 8u) & 0xFFu);
     u32 p2 = dh_nib_bf16((w >> 16u) & 0xFFu), p3 = dh_nib_bf16(w >> 24u);
-    d = fmaf(__uint_as_float(p0 << 16u), xv[0], d);
-    d = fmaf(__uint_as_float(p0 & 0xFFFF0000u), xv[1], d);
-    d = fmaf(__uint_as_float(p1 << 16u), xv[2], d);
-    d = fmaf(__uint_as_float(p1 & 0xFFFF0000u), xv[3], d);
-    d = fmaf(__uint_as_float(p2 << 16u), xv[4], d);
-    d = fmaf(__uint_as_float(p2 & 0xFFFF0000u), xv[5], d);
-    d = fmaf(__uint_as_float(p3 << 16u), xv[6], d);
-    d = fmaf(__uint_as_float(p3 & 0xFFFF0000u), xv[7], d);
+    d = fmaf(__uint_as_float(p0 << 16u), xv[0], d); d = fmaf(__uint_as_float(p0 & 0xFFFF0000u), xv[1], d);
+    d = fmaf(__uint_as_float(p1 << 16u), xv[2], d); d = fmaf(__uint_as_float(p1 & 0xFFFF0000u), xv[3], d);
+    d = fmaf(__uint_as_float(p2 << 16u), xv[4], d); d = fmaf(__uint_as_float(p2 & 0xFFFF0000u), xv[5], d);
+    d = fmaf(__uint_as_float(p3 << 16u), xv[6], d); d = fmaf(__uint_as_float(p3 & 0xFFFF0000u), xv[7], d);
 }
 
 // Computes per-group L2 norms from staged BF16 SMEM.
@@ -430,20 +432,8 @@ TESSERA_FN void dh_mma_k32(
     }
 }
 
-struct DhMmaArgs {
-    const u8* x;
-    const u8* w;
-    u32* out;
-    u32 r_base, r_cnt, rows, n, k, x_bf16, pairs, use_tanh;
-    float step, slack, s0, s1, s2;
-};
-
-template <bool SPLIT_AB>
-struct DhMmaEp {
-    u32 buf[SPLIT_AB ? 2 : 1][16][68];
-    float floors[16 * 8];
-    u32 floor_at[16 * 8];
-};
+    struct DhMmaArgs { const u8 *x, *w; u32* out; u32 r_base, r_cnt, rows, n, k, x_bf16, pairs, use_tanh; float step, slack, s0, s1, s2; };
+    template <bool SPLIT_AB> struct DhMmaEp { u32 buf[SPLIT_AB ? 2 : 1][16][68]; float floors[16 * 8]; u32 floor_at[16 * 8]; };
 
 // Coalesced epilogue for BN=64 MMA screens.
 template <bool SPLIT_AB, u32 MR>
@@ -566,13 +556,14 @@ template <bool SPLIT_AB, u32 MR_S>
 TESSERA_FN void dh_screen_s_body(
     const u8* x, const u8* w, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16, float step, float slack,
     u32 pairs, float s0, float s1, u32 use_tanh, float s2) {
+    constexpr bool EARLY = (DH_EARLY_PDL != 0);
+    if constexpr (!EARLY) TESSERA_PDL_WAIT();
     u32 r_cnt = min(MR_S, rows), groups = k >> 5u;
     extern __shared__ u16 xn[];
     __shared__ alignas(16) u32 sm_w[DH_WARPS][152];
     __shared__ float floors[MR_S * DH_WARPS], l1[MR_S];
     __shared__ u32 floor_at[MR_S * DH_WARPS];
     bool cert = step > 0.0f;
-    dh_screen_norms<MR_S>(x, x_bf16, 0u, r_cnt, n, k, groups, cert, xn, l1, floors, floor_at);
     const u8* recs = w + DH_HEAD;
     float wmax = reinterpret_cast<const float*>(w)[2];
     u32 chunks = k >> 8u, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
@@ -580,22 +571,34 @@ TESSERA_FN void dh_screen_s_body(
     u32 s_lane = lane >> 3u, s_sh = (lane & 4u) << 2u, e_lane = 4u + (lane >> 4u), e_sh = ((lane >> 2u) & 3u) << 3u;
     bool own = cert && (lane & 3u) == 0u;
     u32 i_base = blockIdx.x * DH_S_BN + warp * 8u, cnt = i_base < last ? min(8u, last - i_base) : 0u;
+    u64 pol = dh_evict_pol();
+    auto prefetch4 = [&](const u8* p, uint4& q0, uint4& q1) {
+        q0 = dh_ld4(p + (lane << 4u), pol); if (lane < 6u) q1 = dh_ld4(p + 512u + (lane << 4u), pol);
+    };
+    bool fast4 = ((chunks & 3u) == 0u) && (chunks >= 4u);
+    if constexpr (EARLY) {
+        if (cnt > 0u && fast4) {
+            uint4 p0, p1; prefetch4(recs + u64(i_base) * wstride, p0, p1);
+            *reinterpret_cast<uint4*>(&sm_w[warp][lane << 2u]) = p0;
+            if (lane < 6u) *reinterpret_cast<uint4*>(&sm_w[warp][128u + (lane << 2u)]) = p1;
+        }
+        TESSERA_PDL_WAIT();
+    }
+    dh_screen_norms<MR_S>(x, x_bf16, 0u, r_cnt, n, k, groups, cert, xn, l1, floors, floor_at);
     if (cnt > 0u) {
-        auto prefetch4 = [&](const u8* p, uint4& q0, uint4& q1) {
-            q0 = dh_ld4(p + (lane << 4u)); if (lane < 6u) q1 = dh_ld4(p + 512u + (lane << 4u));
-        };
-        bool fast4 = ((chunks & 3u) == 0u) && (chunks >= 4u);
         uint4 q0, q1;
-        if (fast4) prefetch4(recs + u64(i_base) * wstride, q0, q1);
+        if constexpr (!EARLY) { if (fast4) prefetch4(recs + u64(i_base) * wstride, q0, q1); }
         for (u32 v = 0u; v < cnt; v++) {
             const u8* rp = recs + u64(i_base + v) * wstride;
             float acc[MR_S] = {}, bnd[MR_S] = {};
             if (fast4) {
 #pragma unroll 1
                 for (u32 ch = 0u; ch < chunks; ch += 4u) {
-                    *reinterpret_cast<uint4*>(&sm_w[warp][lane << 2u]) = q0;
-                    if (lane < 6u) *reinterpret_cast<uint4*>(&sm_w[warp][128u + (lane << 2u)]) = q1;
-                    __syncwarp();
+                    if (!EARLY || v > 0u || ch > 0u) {
+                        *reinterpret_cast<uint4*>(&sm_w[warp][lane << 2u]) = q0;
+                        if (lane < 6u) *reinterpret_cast<uint4*>(&sm_w[warp][128u + (lane << 2u)]) = q1;
+                        __syncwarp();
+                    }
                     rp += 608u;
                     if (ch + 4u < chunks) prefetch4(rp, q0, q1);
                     else if (v + 1u < cnt) prefetch4(recs + u64(i_base + v + 1u) * wstride, q0, q1);
@@ -622,6 +625,7 @@ TESSERA_FN void dh_screen_s_body(
             }
         }
     }
+    TESSERA_PDL_GO();
     dh_screen_finish<SPLIT_AB, MR_S>(x, x_bf16, out, 0u, r_cnt, rows, n, k, pairs, floors, floor_at);
 }
 
@@ -630,6 +634,7 @@ template <bool SPLIT_AB>
 TESSERA_FN void dh_screen_body(
     const u8* x, const u8* w, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16, float step, float slack,
     u32 pairs, float s0, float s1, u32 use_tanh, float s2) {
+    TESSERA_PDL_WAIT();
     u32 r_base = blockIdx.y * DH_MASK;
     if (r_base >= rows) return;
     u32 r_cnt = min(DH_MASK, rows - r_base), groups = k >> 5u;
@@ -697,19 +702,18 @@ TESSERA_FN void dh_screen_body(
             }
         }
     }
+    TESSERA_PDL_GO();
     dh_screen_finish<SPLIT_AB, DH_MASK>(x, x_bf16, out, r_base, r_cnt, rows, n, k, pairs, floors, floor_at);
 }
 
 // Block-tiled BN=64 BF16 MMA screen with warp-resident weights.
 template <bool SPLIT_AB, u32 MR>
 TESSERA_FN void dh_mma_run(const DhMmaArgs& a) {
+    constexpr bool EARLY = (DH_EARLY_PDL != 0);
+    if constexpr (!EARLY) TESSERA_PDL_WAIT();
     constexpr u32 BM = MR * 16u, X_PASS = (BM + 31u) >> 5u;
-    __shared__ union alignas(16) {
-        u32 sx[2][BM][32];
-        DhMmaEp<SPLIT_AB> ep;
-    } sm;
-    __shared__ float xn_s[2][BM * 2u];
-    __shared__ float l1[BM];
+    __shared__ union alignas(16) { u32 sx[2][BM][32]; DhMmaEp<SPLIT_AB> ep; } sm;
+    __shared__ float xn_s[2][BM * 2u], l1[BM];
     bool cert = a.step > 0.0f;
     u32 tid = threadIdx.x, wn = tid >> 5u, lane = tid & 31u, chunks = a.k >> 8u, total_s = chunks * 4u;
     u32 g = lane >> 2u, t4 = lane & 3u, sh = t4 << 3u, mr_m = lane >> 3u, mo = lane & 7u;
@@ -720,12 +724,13 @@ TESSERA_FN void dh_mma_run(const DhMmaArgs& a) {
     const u8* w0_ptr = a.w + DH_HEAD + u64(min(i0, last - 1u)) * wstride;
     u64 pol = dh_evict_pol();
     float acc[MR][4] = {}, bnd[MR][4] = {}, my_a1[X_PASS] = {};
-    dh_mma_cp_x<BM, X_PASS>(sm.sx[0], a.x, a.r_base, a.r_cnt, a.k, 0u, tid, xr0, xc, xsw);
     u32 c[8];
 #pragma unroll
     for (u32 vr = 0u; vr < 8u; vr++) c[vr] = dh_ld_u32(w0_ptr + u64(min(vr, vr_lim)) * wstride + lane * 4u, pol);
     u32 m0 = (mo < 6u) ? dh_ld_u32(w0_ptr + u64(min(mr_m * 2u, vr_lim)) * wstride + 128u + mo * 4u, pol) : 0u;
     u32 m1 = (mo < 6u) ? dh_ld_u32(w0_ptr + u64(min(mr_m * 2u + 1u, vr_lim)) * wstride + 128u + mo * 4u, pol) : 0u;
+    if constexpr (EARLY) TESSERA_PDL_WAIT();
+    dh_mma_cp_x<BM, X_PASS>(sm.sx[0], a.x, a.r_base, a.r_cnt, a.k, 0u, tid, xr0, xc, xsw);
     matmul::cp_wait0();
     if (cert) dh_mma_stage_norms<BM, X_PASS>(sm.sx[0], a.r_cnt, tid, xr0, xsw, sub_n, q_n, my_a1, xn_s[0]);
     prim::block_sync();
@@ -772,6 +777,7 @@ TESSERA_FN void dh_mma_run(const DhMmaArgs& a) {
     }
     if (cert) dh_mma_reduce_l1<BM, X_PASS>(tid, xr0, xc, my_a1, l1);
     prim::block_sync();
+    TESSERA_PDL_GO();
     dh_mma_epi<SPLIT_AB, MR>(a, i_base, last, cert, reinterpret_cast<const float*>(a.w)[2], cert ? ldexpf(a.k, -140) : 0.0f, acc, bnd, l1, sm.ep);
 }
 
@@ -869,36 +875,32 @@ extern "C" __global__ __launch_bounds__(DH_RESCORE_THREADS, DH_RESCORE_BLK) void
     u32 k, u32 x_bf16, float s0, float s1, u32 use_tanh, float s2, u32 floor_ranks) {
     u32 r_base = blockIdx.y * DH_RESCORE_MASK;
     if (r_base >= rows) return;
-    u32 r_cnt = min(DH_RESCORE_MASK, rows - r_base);
-    __shared__ float sv[DH_RESCORE_WARPS * DH_RESCORE_MASK];
+    u32 r_cnt = min(DH_RESCORE_MASK, rows - r_base), warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    __shared__ float sv[DH_RESCORE_WARPS * DH_RESCORE_MASK], row_f[DH_RESCORE_MASK];
     __shared__ u32 si[DH_RESCORE_WARPS * DH_RESCORE_MASK];
-    __shared__ float row_f[DH_RESCORE_MASK];
+    float* bv = sv + warp * DH_RESCORE_MASK; u32* bi = si + warp * DH_RESCORE_MASK;
+    for (u32 r = lane; r < r_cnt; r += 32u) bv[r] = dh_neg_inf(), bi[r] = n;
+    u64 pol = dh_evict_pol();
+    TESSERA_PDL_WAIT();
     if (threadIdx.x < r_cnt) row_f[threadIdx.x] = dh_row_floor(floors, r_base + threadIdx.x, floor_ranks);
     prim::block_sync();
-    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    u32 last = min((blockIdx.x + 1u) * DH_RESCORE_TILE, n);
-    float* bv = sv + warp * DH_RESCORE_MASK;
-    u32* bi = si + warp * DH_RESCORE_MASK;
-    for (u32 r = lane; r < r_cnt; r += 32u) bv[r] = dh_neg_inf(), bi[r] = n;
-    __syncwarp();
+    u32 last = min((blockIdx.x + 1u) * DH_RESCORE_TILE, n), g = blockIdx.x * DH_RESCORE_TILE + warp * 32u;
     const u16* scr16 = reinterpret_cast<const u16*>(screen);
     u64 xr = u64(k) * (x_bf16 != 0u ? 2u : 4u);
-    u32 g = blockIdx.x * DH_RESCORE_TILE + warp * 32u;
     if (g < last) {
         bool in_n = g + lane < last;
         auto scan32 = [&](u32 lo, u32 hi) -> u32 {
             u32 mask = 0u;
             for (u32 r = lo; r < hi; r++) {
-                float u = in_n ? mma::f16_to_f32(scr16[u64(r_base + r) * n + g + lane]) : 0.0f;
-                float f = row_f[r];
-                mask |= u32(in_n && (!(u < f) || !isfinite(u) || !isfinite(f))) << (r - lo);
+                float u = mma::f16_to_f32(dh_ld_u16(scr16 + u64(r_base + r) * n + g + lane, pol)), f = row_f[r];
+                mask |= u32(!(u < f) || !isfinite(u) || !isfinite(f)) << (r - lo);
             }
             return mask;
         };
-        u32 w0 = scan32(0u, min(r_cnt, 32u));
-        u32 w1 = (r_cnt > 32u) ? scan32(32u, min(r_cnt, 64u)) : 0u;
-        u32 w2 = (r_cnt > 64u) ? scan32(64u, min(r_cnt, 96u)) : 0u;
-        u32 w3 = (r_cnt > 96u) ? scan32(96u, r_cnt) : 0u;
+        u32 w0 = in_n ? scan32(0u, min(r_cnt, 32u)) : 0u;
+        u32 w1 = (in_n && r_cnt > 32u) ? scan32(32u, min(r_cnt, 64u)) : 0u;
+        u32 w2 = (in_n && r_cnt > 64u) ? scan32(64u, min(r_cnt, 96u)) : 0u;
+        u32 w3 = (in_n && r_cnt > 96u) ? scan32(96u, r_cnt) : 0u;
         for (u32 any = __ballot_sync(0xffffffffu, (w0 | w1 | w2 | w3) != 0u); any != 0u; any &= any - 1u) {
             u32 j = __ffs(any) - 1u;
             u32 m0 = __shfl_sync(0xffffffffu, w0, j), m1 = __shfl_sync(0xffffffffu, w1, j);
@@ -916,7 +918,7 @@ extern "C" __global__ __launch_bounds__(DH_RESCORE_THREADS, DH_RESCORE_BLK) void
                 if (m0 | m1 | m2 | m3) { a2 = pop1(); na = 3u; }
                 if (m0 | m1 | m2 | m3) { a3 = pop1(); na = 4u; }
                 float d0, d1, d2, d3;
-                dh_exact_list4(w, x + u64(r_base) * xr, x_bf16, a0, a1, a2, a3, na, k, g + j, d0, d1, d2, d3);
+                dh_exact_list4(w, x + u64(r_base) * xr, x_bf16, a0, a1, a2, a3, na, k, g + j, pol, d0, d1, d2, d3);
                 if (lane == 0u) {
                     dh_better(dh_post(d0, s0, s1, use_tanh, s2), g + j, bv[a0], bi[a0]);
                     if (na > 1u) dh_better(dh_post(d1, s0, s1, use_tanh, s2), g + j, bv[a1], bi[a1]);
@@ -927,6 +929,7 @@ extern "C" __global__ __launch_bounds__(DH_RESCORE_THREADS, DH_RESCORE_BLK) void
         }
     }
     prim::block_sync();
+    TESSERA_PDL_GO();
     for (u32 r = threadIdx.x; r < r_cnt; r += DH_RESCORE_THREADS) {
         float v = dh_neg_inf(); u32 b = n;
 #pragma unroll
@@ -937,23 +940,31 @@ extern "C" __global__ __launch_bounds__(DH_RESCORE_THREADS, DH_RESCORE_BLK) void
 }
 #endif
 
+// Reduces a row's tile pairs to its block best.
+TESSERA_FN void dh_fin_best(
+    const u32* pairs, u32 rows, u32 n, u32 tiles, u32 skip_logits, float& bv, u32& bi) {
+    __shared__ float sv[DH_FIN_WARPS];
+    __shared__ u32 si[DH_FIN_WARPS];
+    bv = dh_neg_inf(); bi = n;
+    const u32* p = pairs + u64(skip_logits) * dh_bounds_u32(rows, n) + u64(blockIdx.x) * tiles * 2u;
+    for (u32 t = threadIdx.x; t < tiles; t += DH_FIN_THREADS) dh_better(__uint_as_float(p[2u * t]), p[2u * t + 1u], bv, bi);
+    dh_block_best<DH_FIN_WARPS>(bv, bi, sv, si);
+}
+
 // Seed: exact BF16 floor from the best INT4 row.
 #if !DH_ONLY || DH_ONLY == 16
 extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_seed(
     const u8* x, const u16* w, const u32* pairs, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16,
     u32 tiles, u32 skip_logits, float s0, float s1, u32 use_tanh, float s2) {
-    __shared__ float sv[DH_FIN_WARPS];
-    __shared__ u32 si[DH_FIN_WARPS];
-    u32 r = blockIdx.x;
-    float bv = dh_neg_inf(); u32 bi = n;
-    const u32* p = pairs + u64(skip_logits) * dh_bounds_u32(rows, n) + u64(r) * tiles * 2u;
-    for (u32 t = threadIdx.x; t < tiles; t += DH_FIN_THREADS) dh_better(__uint_as_float(p[2u * t]), p[2u * t + 1u], bv, bi);
-    dh_block_best<DH_FIN_WARPS>(bv, bi, sv, si);
+    TESSERA_PDL_WAIT();
+    float bv; u32 bi, r = blockIdx.x;
+    dh_fin_best(pairs, rows, n, tiles, skip_logits, bv, bi);
     float floor = dh_neg_inf();
     if (bi < n && (threadIdx.x >> 5u) == 0u) {
         u64 xr = u64(k) * (x_bf16 != 0u ? 2u : 4u);
         floor = dh_post(dh_exact_one(w, x + u64(r) * xr, x_bf16, k, bi), s0, s1, use_tanh, s2);
     }
+    TESSERA_PDL_GO();
     if (threadIdx.x == 0u) out[r] = __float_as_uint(floor);
 }
 #endif
@@ -963,13 +974,10 @@ extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_seed(
 extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_fold(
     const u32* pairs, u32* out, u32 rows, u32 n, u32 tiles, u32 skip_logits, u32 values, u32 first,
     u32 whole) {
-    __shared__ float sv[DH_FIN_WARPS];
-    __shared__ u32 si[DH_FIN_WARPS];
-    u32 r = blockIdx.x;
-    float bv = dh_neg_inf(); u32 bi = n;
-    const u32* p = pairs + u64(skip_logits) * dh_bounds_u32(rows, n) + u64(r) * tiles * 2u;
-    for (u32 t = threadIdx.x; t < tiles; t += DH_FIN_THREADS) dh_better(__uint_as_float(p[2u * t]), p[2u * t + 1u], bv, bi);
-    dh_block_best<DH_FIN_WARPS>(bv, bi, sv, si);
+    TESSERA_PDL_WAIT();
+    float bv; u32 bi, r = blockIdx.x;
+    dh_fin_best(pairs, rows, n, tiles, skip_logits, bv, bi);
+    TESSERA_PDL_GO();
     if (threadIdx.x == 0u) {
         u32 id = bi < n ? first + bi : whole;
         if (values == 2u) { out[2u * r] = __float_as_uint(bv); out[2u * r + 1u] = id; }

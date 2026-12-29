@@ -91,7 +91,7 @@ extern "C" __global__ __launch_bounds__(SITU_ACT_THREADS, SITU_ACT_MIN_BLK) void
     float u_inv,
     float u_cap,
     u32 flags) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
     u64 tid = u64(blockIdx.x) * u64(SITU_ACT_THREADS) + u64(threadIdx.x);
     u64 idx = tid << 3u;
     bool aligned = ((reinterpret_cast<u64>(gate) | reinterpret_cast<u64>(up) |
@@ -105,9 +105,11 @@ extern "C" __global__ __launch_bounds__(SITU_ACT_THREADS, SITU_ACT_MIN_BLK) void
             situ_pack2(gv.y, uv.y, g_inv, g_half, u_inv, u_cap, flags),
             situ_pack2(gv.z, uv.z, g_inv, g_half, u_inv, u_cap, flags),
             situ_pack2(gv.w, uv.w, g_inv, g_half, u_inv, u_cap, flags));
+        TESSERA_PDL_GO();
         *reinterpret_cast<uint4*>(static_cast<u16*>(out) + idx) = ov;
         return;
     }
+    TESSERA_PDL_GO();
     const u16* gp = static_cast<const u16*>(gate);
     const u16* up_p = static_cast<const u16*>(up);
     u16* op = static_cast<u16*>(out);
@@ -129,7 +131,7 @@ extern "C" __global__ __launch_bounds__(SITU_ACT_THREADS, SITU_ACT_MIN_BLK) void
     float u_inv,
     float u_cap,
     u32 flags) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
     u64 tid = u64(blockIdx.x) * u64(SITU_ACT_THREADS) + u64(threadIdx.x);
     u64 idx = tid << 2u;
     bool g_bf16 = (flags & 1u) != 0u;
@@ -146,6 +148,7 @@ extern "C" __global__ __launch_bounds__(SITU_ACT_THREADS, SITU_ACT_MIN_BLK) void
             situ_eval(gv.y, uv.y, g_inv, g_half, u_inv, u_cap, flags),
             situ_eval(gv.z, uv.z, g_inv, g_half, u_inv, u_cap, flags),
             situ_eval(gv.w, uv.w, g_inv, g_half, u_inv, u_cap, flags));
+        TESSERA_PDL_GO();
         if (y_bf16) {
             *reinterpret_cast<uint2*>(static_cast<u16*>(out) + idx) =
                 make_uint2(prim::to_bf16x2(yv.x, yv.y), prim::to_bf16x2(yv.z, yv.w));
@@ -154,6 +157,7 @@ extern "C" __global__ __launch_bounds__(SITU_ACT_THREADS, SITU_ACT_MIN_BLK) void
         }
         return;
     }
+    TESSERA_PDL_GO();
     for (u64 i = idx; i < u64(len) && i < idx + 4ull; i++) {
         float y = situ_eval(
             situ_ld1(gate, i, g_bf16), situ_ld1(up, i, u_bf16),

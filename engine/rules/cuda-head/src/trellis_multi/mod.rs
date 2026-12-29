@@ -63,7 +63,15 @@ tessera_lower::knob_table! {
     launches = tm_launches,
     load = tm_load,
     load_key = load_key((
-        (self.swiglu, self.count, self.m, self.ns, self.k, self.ks),
+        (
+            self.swiglu,
+            self.count,
+            self.m,
+            self.ns,
+            self.k,
+            self.ks,
+            self.early,
+        ),
         (
             self.tile,
             self.k2,
@@ -101,6 +109,7 @@ struct TrellisMulti {
     tma: bool,
     chunk: u32,
     dual_stage: bool,
+    early: bool,
     clamp_bits: u32,
     form: &'static dyn Stored,
 }
@@ -207,6 +216,7 @@ fn tm_kernel_source(k: &TrellisMulti) -> Source {
         ("TM_DUAL_STAGE", usize::from(k.dual_stage)),
     ];
     defs.extend(k.use_tma().then_some(("TM_TMA", 1)));
+    defs.extend(k.early.then_some(("TM_EARLY_PDL", 1)));
     defs.extend(k.min_blocks.map(|v| ("TM_MIN_BLK", v as usize)));
     defs.extend(k.evict.map(|v| ("TM_EVICT", v as usize)));
     tm_source_with(entry, io_defs(defs, k.x_bf16, k.y_bf16, false))
@@ -492,6 +502,12 @@ fn match_swiglu(
             .chunk()
             .map(|v| v as u32)
             .unwrap_or_else(|| default_chunk(tile / 8, db, tma, gd.k2));
+        let early = tree.weighed(gd.w)
+            && tree.weighed(ud.w)
+            && tree.weighed(sug)
+            && tree.weighed(suu)
+            && tree.weighed(svg)
+            && tree.weighed(svu);
         let kernel = TrellisMulti {
             swiglu: true,
             count: 2,
@@ -510,6 +526,7 @@ fn match_swiglu(
             tma,
             chunk,
             dual_stage: tune.dual_stage() != 0,
+            early,
             clamp_bits: clamp.to_bits(),
             form: gd.form,
         };
@@ -594,6 +611,9 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ns[idx] = d.n;
         reads.extend([Read::Node(d.w), Read::Node(*su), Read::Node(*sv)]);
     }
+    let early = group
+        .iter()
+        .all(|(_, d, [su, sv], _)| tree.weighed(d.w) && tree.weighed(*su) && tree.weighed(*sv));
     let kernel = TrellisMulti {
         swiglu: false,
         count: group.len() as u8,
@@ -612,6 +632,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tma,
         chunk,
         dual_stage: tune.dual_stage() != 0,
+        early,
         clamp_bits: 0,
         form: first.form,
     };

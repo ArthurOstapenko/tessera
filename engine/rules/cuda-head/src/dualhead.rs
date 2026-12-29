@@ -6,7 +6,8 @@ use tessera_graph::{Act, Op, Order, Role, Stage as GStage};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Step, T, Term, Tree, load_key, sites,
+    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    load_key, sites,
 };
 use tessera_mem::screen::{RECORD, RECORD_BYTES, SCREEN, dot_slack, err_step};
 
@@ -173,10 +174,11 @@ impl Post {
         "u32"
     },
     needs = self.needs(),
-    source = PORT.source((self.tune, Some(("DH_ONLY", self.only()))), self.entry()),
+    source = self.source(),
     launches = head_launches,
     load = Some(self.load()),
     load_key = load_key(self),
+    pdl,
     unproven,
 )]
 pub(super) struct Head {
@@ -192,6 +194,7 @@ pub(super) struct Head {
     x_bf16: bool,
     mr: u8,
     pub(super) exact: bool,
+    early: bool,
     post: Post,
     /// Expected candidate share per row, per mille.
     share: usize,
@@ -297,6 +300,15 @@ impl Head {
             }
         } else {
             &self.name()["cuda_".len()..]
+        }
+    }
+
+    fn source(&self) -> Source {
+        let src = PORT.source((self.tune, Some(("DH_ONLY", self.only()))), self.entry());
+        if self.early && matches!(self.stage, Stage::Screen(_) | Stage::ScreenAb) {
+            tessera_device::with_cuda_define(src, "DH_EARLY_PDL", 1)
+        } else {
+            src
         }
     }
 
@@ -663,6 +675,7 @@ pub(super) fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option
         x_bf16,
         mr,
         exact,
+        early: tree.weighed(records),
         post: Post::none(),
         share,
         tune,
