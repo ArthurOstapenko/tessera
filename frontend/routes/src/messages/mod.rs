@@ -13,7 +13,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
 use tessera_chat::{
-    FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
+    FunctionCall, Message, MessagePart, ParsedResponse, RenderOptions, ResponseEvent,
+    ResponseParser, ToolCall,
 };
 use tessera_engine::Cancel;
 use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice, ToolSpec};
@@ -668,6 +669,16 @@ impl Started {
         Fail::internal(STOPPED).response()
     }
 
+    /// The complete part of a forced answer cut short.
+    fn completed(&self, parser: &ResponseParser, text: &str) -> ParsedResponse {
+        let mut cut = parser.parse_cut(text, self.tools, self.thinking, self.content);
+        cut.tool_calls.retain(|c| c.function.arguments.is_object());
+        if !cut.calls_within_depth(125) {
+            cut.tool_calls.clear();
+        }
+        cut
+    }
+
     fn reply(
         &self,
         text: &str,
@@ -693,7 +704,7 @@ impl Started {
                 match parsed {
                     Some(parsed) => parsed,
                     // A cut answer may end before its call parses.
-                    None if !stopped => Default::default(),
+                    None if !stopped => self.completed(parser, text),
                     None => {
                         return Fail::internal(missing_call(&self.tool_choice).message).response();
                     }
@@ -823,7 +834,7 @@ impl Started {
                     .filter(|p| p.calls_within_depth(125));
                 let checked = match parsed {
                     Some(parsed) => Ok(parsed),
-                    None if !stopped => Ok(Default::default()),
+                    None if !stopped => Ok(self.completed(p, &full)),
                     None => Err(missing_call(&self.tool_choice)),
                 };
                 let choice = (&self.tool_choice, &self.allowed_tools);

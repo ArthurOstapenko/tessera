@@ -5,7 +5,7 @@ use crate::mocks::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::{Tokens, ToolChoice};
+use tessera_tasks::api::{Finish, Tokens, ToolChoice};
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{
       "thinking":{"open":"<think>","close":"</think>","content":"text"},
@@ -136,7 +136,6 @@ fn messages_image_blocks() {
 }
 #[test]
 fn glm53_vision_messages() {
-    use tessera_tasks::api::Finish;
     let slot = glm53v(&["TESSERA 60000 ", "and blue."], None);
     let read = json!([{"type": "text", "text": "TESSERA 60000 and blue."}]);
     // Default multimodal request emits text blocks on whole and SSE.
@@ -347,10 +346,10 @@ fn messages_tool_choice() {
     h.unwrap().join().unwrap();
     let ((st, _), (ss, sse)) = run(&glm53v(&["<tool_call>go\nfree text"], None), &go);
     assert!(st == 500 && ss == 200 && failed(&sse, "\"tool_use\""));
-    let cut = glm53v(
-        &["<tool_call>go\nfree text"],
-        Some(tessera_tasks::api::Finish::Length),
-    );
-    let ((st, got), (_, sse)) = run(&cut, &go);
-    assert!(st == 200 && got["stop_reason"] == "max_tokens" && sse.contains("max_tokens"));
+    let text = "plan</think><tool_call>go</tool_call><tool_call>go\nfree text";
+    let ((st, got), (_, sse)) = run(&glm53v(&[text], Some(Finish::Length)), &go);
+    let c = &got["content"];
+    assert!(st == 200 && c[0]["thinking"] == "plan" && c[1]["name"] == "go" && c[2].is_null());
+    assert!(got["stop_reason"] == "max_tokens" && sse.contains("max_tokens") && hit(&sse));
+    assert!(sse.contains("thinking_delta") && sse.matches("\"tool_use\"").count() == 1);
 }

@@ -234,6 +234,20 @@ impl ResponseParser {
         }
         collect_events(events)
     }
+
+    /// Parses a reply cut short, keeping only its complete parts.
+    pub fn parse_cut(
+        &self,
+        text: &str,
+        parse_tools: bool,
+        in_thinking: bool,
+        in_content: bool,
+    ) -> ParsedResponse {
+        let mut stream = self.stream_with(parse_tools, in_thinking, in_content);
+        let mut events = Vec::new();
+        stream.push(text, &mut events);
+        collect_events(events)
+    }
 }
 
 pub(super) fn collect_events(events: Vec<ResponseEvent>) -> ParsedResponse {
