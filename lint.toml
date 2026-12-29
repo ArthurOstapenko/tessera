@@ -111,7 +111,7 @@ crate_test_limits = [
     { path = "engine/rules/kernels/", max = 17, reason = "Measured 17 after row and view rules moved out. Target 10." },
     { path = "engine/rules/linear/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/metal-attention/", max = 20, reason = "Measured 20. Target 10." },
-    { path = "engine/rules/metal-delta/", max = 21, reason = "Measured 21. Target 10." },
+    { path = "engine/rules/metal-delta/", max = 18, reason = "Measured 18. Target 10." },
     { path = "engine/rules/metal-flash/", max = 31, reason = "Measured 31. Target 10." },
     { path = "engine/rules/metal-kernels/", max = 30, reason = "Measured 30. Target 10." },
     { path = "engine/rules/metal-linear/", max = 24, reason = "Measured 23. Target 10." },

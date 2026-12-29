@@ -2,6 +2,8 @@ use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Device, Pins};
+use tessera_rule_cases::testing::retyped;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Model, Port, TensorType};
 
@@ -30,13 +32,31 @@ fn id_port(role: Role) -> Port {
     }
 }
 
-pub fn make_pair(
-    sh: Vec<usize>,
-    bf: bool,
-    draws: &mut Noise,
-    f: fn(f32) -> f32,
-) -> (Tensor, Tensor) {
-    let xs: Vec<f32> = (0..sh.iter().product()).map(|_| f(draws.draw())).collect();
+/// `dev` with BF16 pins if `bf`, and `knob` if set.
+pub fn dev_with(dev: &Device, bf: bool, knob: &str) -> Device {
+    let mut d = dev.clone();
+    if bf {
+        let pins = Pins::all(BF16_FORM);
+        d = d.pinned(pins.activations(BF16_FORM).outputs(BF16_FORM));
+    }
+    if !knob.is_empty() {
+        d.knobs.parse(knob).unwrap();
+    }
+    d
+}
+
+/// `g`, retyped to BF16 when `bf`.
+pub fn bf_graph(g: &Graph, bf: bool) -> Graph {
+    let g = g.clone();
+    if bf {
+        retyped(g, DType::Bf16, DType::Bf16)
+    } else {
+        g
+    }
+}
+
+/// The device tensor and its f32 round trip.
+pub fn pack_pair(sh: Vec<usize>, xs: Vec<f32>, bf: bool) -> (Tensor, Tensor) {
     let pk = bf.then(|| BF16_FORM.pack(&xs));
     let rt = Tensor::f32(
         sh.clone(),
@@ -44,6 +64,16 @@ pub fn make_pair(
     );
     let dt = pk.map_or_else(|| rt.clone(), |p| Tensor::from_bytes(sh, DType::Bf16, &p));
     (dt, rt)
+}
+
+pub fn make_pair(
+    sh: Vec<usize>,
+    bf: bool,
+    draws: &mut Noise,
+    f: fn(f32) -> f32,
+) -> (Tensor, Tensor) {
+    let xs = (0..sh.iter().product()).map(|_| f(draws.draw())).collect();
+    pack_pair(sh, xs, bf)
 }
 
 fn build_delta_graph(seqs: u64, dims: [u64; 4], max_rows: u64, hh: Option<u32>) -> Graph {

@@ -2,14 +2,14 @@
 
 mod common;
 
-use common::{hh_graph, hh_inputs, kda_graph, make_pair};
+use common::{bf_graph, dev_with, hh_graph, hh_inputs, kda_graph, make_pair};
 use tessera_attention as _;
-use tessera_graph::DType;
 use tessera_graph::DimName::{Rows, Seqs};
+use tessera_graph::{DType, Graph};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{COMMIT, Compute, Device, PEEK, Pins, Source, lower};
+use tessera_lower::{COMMIT, Compute, Device, PEEK, Platform, Source, lower};
 use tessera_metal_delta as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal};
 use tessera_rule_cases::testing::{has_step as has, m4_pro, retyped, to_f32, tuned};
@@ -36,163 +36,86 @@ fn err_metrics(got: &[f32], want: &[f32]) -> (f32, f32, f32) {
     (max_abs, rel_l2, cos)
 }
 
-fn state_probe_inputs([h, kh, dk, dv, hh]: [usize; 5], bf: bool) -> ([Tensor; 7], [Tensor; 7]) {
+/// An 80-unit M5. `tx` enables Metal 4 tensor ops.
+fn m5(tx: bool) -> Platform {
+    let mut p = apple("applegpu_g17d", "M5", 80, 1228e9);
+    (p.limits.msl_bfloat, p.limits.tensor_ops) = (true, tx);
+    p
+}
+
+/// Identity queries on two slots. Other floats are zero.
+fn probe_io(kh: usize, dk: usize, zeros: [Vec<usize>; 4], bf: bool) -> ([Tensor; 7], [Tensor; 7]) {
     let n = 2 * dk;
-    let mut q_vals = vec![0.0f32; n * kh * dk];
+    let mut qv = vec![0.0f32; n * kh * dk];
     for s in 0..2 {
         for d in 0..dk {
             for k in 0..kh {
-                q_vals[((s * dk + d) * kh + k) * dk + d] = dk as f32;
+                qv[((s * dk + d) * kh + k) * dk + d] = dk as f32;
             }
         }
     }
-    let pack = |sh: Vec<usize>, xs: Vec<f32>| {
-        let pk = bf.then(|| BF16_FORM.pack(&xs));
-        let rt = Tensor::f32(
-            sh.clone(),
-            pk.as_ref().map_or(xs, |p| BF16_FORM.unpack_all(p)),
-        );
-        let dt = pk.map_or_else(|| rt.clone(), |p| Tensor::from_bytes(sh, DType::Bf16, &p));
-        (dt, rt)
-    };
-    let (q, qr) = pack(vec![n, kh, dk], q_vals);
-    let (k, kr) = pack(vec![n, kh, hh, dk], vec![0.0; n * kh * hh * dk]);
-    let (v, vr) = pack(vec![n, h, hh, dv], vec![0.0; n * h * hh * dv]);
-    let (g, gr) = pack(vec![n, h], vec![0.0; n * h]);
-    let (b, br) = pack(vec![n, h, hh], vec![0.0; n * h * hh]);
     let sl: Vec<u32> = (0..dk).map(|_| 0).chain((0..dk).map(|_| 1)).collect();
     let po: Vec<u32> = (0..n as u32).map(|i| 10_000 + i).collect();
+    let [k, v, g, b] = zeros.map(|sh| {
+        let len = sh.iter().product();
+        Tensor::f32(sh, vec![0.0; len])
+    });
+    let q = Tensor::f32(vec![n, kh, dk], qv);
     let [ts, tp] = [sl, po].map(|x| Tensor::u32(vec![n], x));
-    (
-        [q, k, v, g, b, ts.clone(), tp.clone()],
-        [qr, kr, vr, gr, br, ts, tp],
-    )
+    pack_delta_io([q, k, v, g, b, ts, tp], bf)
+}
+
+fn state_probe_inputs([h, kh, dk, dv, hh]: [usize; 5], bf: bool) -> ([Tensor; 7], [Tensor; 7]) {
+    let n = 2 * dk;
+    let zeros = [
+        vec![n, kh, hh, dk],
+        vec![n, h, hh, dv],
+        vec![n, h],
+        vec![n, h, hh],
+    ];
+    probe_io(kh, dk, zeros, bf)
 }
 
 #[test]
 fn delta_hh_wy_metal() {
-    let mut plat = apple("applegpu_g17d", "M5", 80, 1228e9);
-    plat.limits.msl_bfloat = true;
-    plat.limits.tensor_ops = true;
-    let dev = Device::guess(&host()).on(plat);
-    let bf_pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
+    let dev = Device::guess(&host()).on(m5(true));
     let g_f = hh_graph(2, [40, 40, 128, 64], 2);
     let g_b = retyped(g_f.clone(), DType::Bf16, DType::Bf16);
     let g_many = hh_graph(256, [40, 40, 128, 64], 2);
-    for (g, sq, bf, r, k, wn, we) in [
-        (
-            &g_f,
-            2u64,
-            false,
-            1u64,
-            "",
-            "delta_hh_metal_rows",
-            "mdh_one_128",
-        ),
-        (
-            &g_f,
-            2,
-            false,
-            512,
-            "",
-            "delta_hh_metal_rows",
-            "mdh_rec_v1_128",
-        ),
-        (
-            &g_f,
-            2,
-            false,
-            1024,
-            "",
-            "delta_hh_metal_wy_rec",
-            "mdh_wy_rec_f32",
-        ),
-        (
-            &g_f,
-            2,
-            false,
-            4096,
-            "delta_hh_metal:wy=0",
-            "delta_hh_metal_rows",
-            "mdh_rec_v1_128",
-        ),
-        (
-            &g_b,
-            2,
-            true,
-            4096,
-            "",
-            "delta_hh_metal_wy_rec",
-            "mdh_wy_rec_bf16",
-        ),
-        (
-            &g_b,
-            2,
-            true,
-            4096,
-            "delta_hh_metal:wy=0",
-            "delta_hh_metal_rows",
-            "mdh_rec_v1_128",
-        ),
-        (
-            &g_many,
-            256,
-            false,
-            256,
-            "",
-            "delta_hh_metal_rows",
-            "mdh_rec_v1_128",
-        ),
-    ] {
-        let mut d = if bf {
-            dev.clone().pinned(bf_pins.clone())
-        } else {
-            dev.clone()
-        };
-        if !k.is_empty() {
-            d = tuned(&d, &[k]);
-        }
-        let p = lower(g, 0, &[(Seqs, sq), (Rows, r)], &d).unwrap();
-        let names: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
-        let last = p.steps.last().unwrap();
-        assert!(
-            has(&p, wn)
-                && matches!(last.kernel.source(), Source::Fixed { entry, .. } if entry == we),
-            "sq={sq} r={r} bf={bf} k={k} want={wn}/{we} steps={names:?}"
-        );
-    }
+    let (rk, wy) = ("delta_hh_metal_rows", "delta_hh_metal_wy_rec");
+    let off = "delta_hh_metal:wy=0";
+    check_plan_cases(
+        &dev,
+        &[
+            (&g_f, 2, false, 1, "", rk, "mdh_one_128"),
+            (&g_f, 2, false, 512, "", rk, "mdh_rec_v1_128"),
+            (&g_f, 2, false, 1024, "", wy, "mdh_wy_rec_f32"),
+            (&g_f, 2, false, 4096, off, rk, "mdh_rec_v1_128"),
+            (&g_b, 2, true, 4096, "", wy, "mdh_wy_rec_bf16"),
+            (&g_b, 2, true, 4096, off, rk, "mdh_rec_v1_128"),
+            (&g_many, 256, false, 256, "", rk, "mdh_rec_v1_128"),
+        ],
+    );
     // Matrix across chips, shapes, rows, dtypes: never pick delta_rows.
     let mut m5_10 = apple("applegpu_g17g", "M5", 10, 153e9);
     m5_10.limits.msl_bfloat = true;
     m5_10.limits.tensor_ops = true;
-    let mut m5_80_tx = apple("applegpu_g17d", "M5", 80, 1228e9);
-    m5_80_tx.limits.msl_bfloat = true;
-    m5_80_tx.limits.tensor_ops = true;
-    let mut m5_80_notx = apple("applegpu_g17d", "M5", 80, 1228e9);
-    m5_80_notx.limits.msl_bfloat = true;
-    m5_80_notx.limits.tensor_ops = false;
     let chips = [
         ("m1", apple("applegpu_g13g", "M1", 8, 68e9), false),
         ("m3_ultra", apple("applegpu_g15d", "M3", 80, 800e9), false),
         ("m4_pro", m4_pro(true), false),
         ("m5_10c_tx", m5_10, true),
-        ("m5_80c_tx", m5_80_tx, true),
-        ("m5_80c_notx", m5_80_notx, false),
+        ("m5_80c_tx", m5(true), true),
+        ("m5_80c_notx", m5(false), false),
     ];
     let shapes = [[40u64, 40, 128, 64], [8, 4, 128, 128], [4, 4, 128, 16]];
     for (cname, p_chip, has_m4_tx) in chips {
         let cdev = Device::guess(&host()).on(p_chip);
         for dims in shapes {
             let gf = hh_graph(1, dims, 2);
-            let gb = retyped(gf.clone(), DType::Bf16, DType::Bf16);
-            for (g, bf) in [(&gf, false), (&gb, true)] {
-                let d = if bf {
-                    cdev.clone().pinned(bf_pins.clone())
-                } else {
-                    cdev.clone()
-                };
+            for bf in [false, true] {
+                let g = &bf_graph(&gf, bf);
+                let d = dev_with(&cdev, bf, "");
                 for r in [256u64, 512, 1024, 2048, 4096] {
                     let p = lower(g, 0, &[(Seqs, 1), (Rows, r)], &d).unwrap();
                     let names: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
@@ -254,19 +177,9 @@ fn delta_hh_wy_metal() {
         ([8, 4, 128, 64], 3, true, 2.5e-2, 0.9995),
     ] {
         let gr = hh_graph(2, [h, kh, dk, dv], hh);
-        let g = if bf {
-            retyped(gr.clone(), DType::Bf16, DType::Bf16)
-        } else {
-            gr.clone()
-        };
-        let mut d = if bf {
-            base.clone().pinned(bf_pins.clone())
-        } else {
-            base.clone()
-        };
-        if hh > 2 {
-            d = tuned(&d, &["delta_hh_metal:wy_max_hh=3"]);
-        }
+        let g = bf_graph(&gr, bf);
+        let max_hh = ["", "delta_hh_metal:wy_max_hh=3"][usize::from(hh > 2)];
+        let d = dev_with(&base, bf, max_hh);
         let d_short = tuned(&d, &["delta_hh_metal:wy_min_rows=256"]);
         let (mut st, mut run) = (Store::default(), None);
         let dm = [h, kh, dk, dv, u64::from(hh)].map(|v| v as usize);
@@ -367,31 +280,8 @@ fn pack_delta_io(ins: [Tensor; 7], bf: bool) -> ([Tensor; 7], [Tensor; 7]) {
 
 fn delta_probe([h, kh, dk, dv]: [usize; 4], bf: bool, kda: bool) -> ([Tensor; 7], [Tensor; 7]) {
     let n = 2 * dk;
-    let mut qv = vec![0.0f32; n * kh * dk];
-    for s in 0..2 {
-        for d in 0..dk {
-            for k in 0..kh {
-                qv[((s * dk + d) * kh + k) * dk + d] = dk as f32;
-            }
-        }
-    }
-    let sl: Vec<u32> = (0..dk).map(|_| 0).chain((0..dk).map(|_| 1)).collect();
-    let po: Vec<u32> = (0..n as u32).map(|i| 10_000 + i).collect();
-    let g = if kda {
-        Tensor::f32(vec![n, h, dk], vec![0.0; n * h * dk])
-    } else {
-        Tensor::f32(vec![n, h], vec![0.0; n * h])
-    };
-    let raw = [
-        Tensor::f32(vec![n, kh, dk], qv),
-        Tensor::f32(vec![n, kh, dk], vec![0.0; n * kh * dk]),
-        Tensor::f32(vec![n, h, dv], vec![0.0; n * h * dv]),
-        g,
-        Tensor::f32(vec![n, h], vec![0.0; n * h]),
-        Tensor::u32(vec![n], sl),
-        Tensor::u32(vec![n], po),
-    ];
-    pack_delta_io(raw, bf)
+    let g = if kda { vec![n, h, dk] } else { vec![n, h] };
+    probe_io(kh, dk, [vec![n, kh, dk], vec![n, h, dv], g, vec![n, h]], bf)
 }
 
 fn kda_inputs(
@@ -413,65 +303,36 @@ fn kda_inputs(
     )
 }
 
-type PlanCase<'a> = (
-    &'a tessera_graph::Graph,
-    u64,
-    bool,
-    u64,
-    &'a str,
-    &'a str,
-    &'a str,
-);
+type PlanCase<'a> = (&'a Graph, u64, bool, u64, &'a str, &'a str, &'a str);
 
-fn check_wy_plans(
-    rows_k: &str,
-    g_guard: &tessera_graph::Graph,
-    sq_guard: u64,
-    cases: &[PlanCase<'_>],
-) -> Device {
-    let mut m5 = apple("applegpu_g17d", "M5", 80, 1228e9);
-    (m5.limits.msl_bfloat, m5.limits.tensor_ops) = (true, true);
-    let dev = Device::guess(&host()).on(m5).with_compute(Compute::Bf16);
-    let bf_pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
+/// Checks the kernel and last entry of each case.
+fn check_plan_cases(dev: &Device, cases: &[PlanCase<'_>]) {
     for &(gr, sq, bf, r, k, wn, we) in cases {
-        let mut d = if bf {
-            dev.clone().pinned(bf_pins.clone())
-        } else {
-            dev.clone()
-        };
-        if !k.is_empty() {
-            d = tuned(&d, &[k]);
-        }
-        let p = lower(gr, 0, &[(Seqs, sq), (Rows, r)], &d).unwrap();
+        let p = lower(gr, 0, &[(Seqs, sq), (Rows, r)], &dev_with(dev, bf, k)).unwrap();
+        let names: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
         let last = p.steps.last().unwrap();
         assert!(
             has(&p, wn)
                 && matches!(last.kernel.source(), Source::Fixed { entry, .. } if entry == we),
-            "sq={sq} r={r} bf={bf} k={k} want={wn}/{we}"
+            "sq={sq} r={r} bf={bf} k={k} want={wn}/{we} steps={names:?}"
         );
     }
+}
+
+fn check_wy_plans(rows_k: &str, g_guard: &Graph, sq_guard: u64, cases: &[PlanCase<'_>]) -> Device {
+    let dev = Device::guess(&host())
+        .on(m5(true))
+        .with_compute(Compute::Bf16);
+    check_plan_cases(&dev, cases);
     let exact = dev.clone().with_compute(Compute::Exact);
-    assert!(has(
-        &lower(g_guard, 0, &[(Seqs, sq_guard), (Rows, 2048)], &exact).unwrap(),
-        rows_k
-    ));
-    assert!(has(
-        &lower(
-            g_guard,
-            0,
-            &[(Seqs, sq_guard), (Rows, 2048), (PEEK, 1)],
-            &dev
-        )
-        .unwrap(),
-        rows_k
-    ));
-    let mut no_tx = apple("applegpu_g17d", "M5", 80, 1228e9);
-    no_tx.limits.msl_bfloat = true;
-    for chip in [apple("applegpu_g13g", "M1", 8, 68e9), m4_pro(true), no_tx] {
+    let rows = [(Seqs, sq_guard), (Rows, 2048)];
+    let peek = [(Seqs, sq_guard), (Rows, 2048), (PEEK, 1)];
+    assert!(has(&lower(g_guard, 0, &rows, &exact).unwrap(), rows_k));
+    assert!(has(&lower(g_guard, 0, &peek, &dev).unwrap(), rows_k));
+    let m1 = apple("applegpu_g13g", "M1", 8, 68e9);
+    for chip in [m1, m4_pro(true), m5(false)] {
         let d = Device::guess(&host()).on(chip).with_compute(Compute::Bf16);
-        let p = lower(g_guard, 0, &[(Seqs, sq_guard), (Rows, 2048)], &d).unwrap();
+        let p = lower(g_guard, 0, &rows, &d).unwrap();
         assert!(has(&p, rows_k) && !has(&p, "delta_rows"));
     }
     dev
@@ -484,6 +345,8 @@ fn delta_wy_plans() {
     let g_64 = ragged_delta(2, [32, 16, 64, 128], 2048);
     let g_many = ragged_delta(256, [32, 16, 128, 128], 256);
     let (rk, wy) = ("delta_metal_rows", "delta_metal_wy_rec");
+    let (off, c32) = ("delta_metal:wy=0", "delta_metal:wy_chunk=32");
+    let v32 = "delta_metal:wy_vtile=32";
     let dev = check_wy_plans(
         rk,
         &g_q4,
@@ -495,44 +358,12 @@ fn delta_wy_plans() {
             (&g_q4, 8, false, 256, "", wy, "dm_wy_rec_c64_128_v16"),
             (&g_q4, 8, false, 2048, "", wy, "dm_wy_rec_c64_128_v16"),
             (&g_q4, 8, false, 8192, "", wy, "dm_wy_rec_c64_128_v16"),
-            (
-                &g_q4,
-                8,
-                false,
-                2048,
-                "delta_metal:wy=0",
-                rk,
-                "dm_delta_128",
-            ),
-            (
-                &g_q4,
-                8,
-                false,
-                2048,
-                "delta_metal:wy_chunk=32",
-                wy,
-                "dm_wy_rec_c32_128_v16",
-            ),
-            (
-                &g_q4,
-                8,
-                false,
-                2048,
-                "delta_metal:wy_vtile=32",
-                wy,
-                "dm_wy_rec_c64_128_v32",
-            ),
+            (&g_q4, 8, false, 2048, off, rk, "dm_delta_128"),
+            (&g_q4, 8, false, 2048, c32, wy, "dm_wy_rec_c32_128_v16"),
+            (&g_q4, 8, false, 2048, v32, wy, "dm_wy_rec_c64_128_v32"),
             (&g_bf, 8, true, 2048, "", wy, "dm_wy_rec_c64_128_v16"),
             (&g_64, 2, false, 1024, "", wy, "dm_wy_rec_c64_64_v32"),
-            (
-                &g_64,
-                2,
-                false,
-                1024,
-                "delta_metal:wy_chunk=32",
-                wy,
-                "dm_wy_rec_c32_64_v32",
-            ),
+            (&g_64, 2, false, 1024, c32, wy, "dm_wy_rec_c32_64_v32"),
             (&g_many, 256, false, 256, "", rk, "dm_delta_128"),
         ],
     );
@@ -580,9 +411,6 @@ fn wy_cases(kda: bool, cases: &[([u64; 4], bool, &str)]) {
     if !base.platform.limits.tensor_ops {
         return;
     }
-    let bf_pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
     let (fam, rec_k, row_k, seed) = if kda {
         ("kda_metal", "kda_metal_wy_rec", "kda_metal_rows", 811)
     } else {
@@ -598,20 +426,8 @@ fn wy_cases(kda: bool, cases: &[([u64; 4], bool, &str)]) {
         } else {
             ragged_delta(2, [h, kh, dk, dv], 2048)
         };
-        let g = if bf {
-            retyped(gr.clone(), DType::Bf16, DType::Bf16)
-        } else {
-            gr.clone()
-        };
-        let mut dev = if bf {
-            base.clone().pinned(bf_pins.clone())
-        } else {
-            base.clone()
-        };
-        dev = tuned(&dev, &[min_k.as_str()]);
-        if !knob.is_empty() {
-            dev = tuned(&dev, &[knob]);
-        }
+        let g = bf_graph(&gr, bf);
+        let dev = dev_with(&dev_with(&base, bf, &min_k), false, knob);
         let (mut st, mut run) = (Store::default(), None);
         let dims_u = [h, kh, dk, dv].map(|v| v as usize);
         let (pi_d, pi_r) = delta_probe(dims_u, bf, kda);
@@ -802,6 +618,7 @@ fn kda_wy_plans() {
     let g_bf = retyped(g.clone(), DType::Bf16, DType::Bf16);
     let g_64 = kda_graph(2, [32, 16, 64, 128], 2048);
     let (rk, wy) = ("kda_metal_rows", "kda_metal_wy_rec");
+    let v32 = "kda_metal:wy_vtile=32";
     check_wy_plans(
         rk,
         &g,
@@ -812,15 +629,7 @@ fn kda_wy_plans() {
             (&g, 16, false, 256, "", wy, "kda_wy_rec_128_v16"),
             (&g, 16, false, 4096, "", wy, "kda_wy_rec_128_v16"),
             (&g, 16, false, 4096, "kda_metal:wy=0", rk, "kda_rows_128"),
-            (
-                &g,
-                16,
-                false,
-                4096,
-                "kda_metal:wy_vtile=32",
-                wy,
-                "kda_wy_rec_128_v32",
-            ),
+            (&g, 16, false, 4096, v32, wy, "kda_wy_rec_128_v32"),
             (&g_bf, 16, true, 4096, "", wy, "kda_wy_rec_128_v16"),
             (&g_64, 2, false, 1024, "", wy, "kda_wy_rec_64_v32"),
         ],

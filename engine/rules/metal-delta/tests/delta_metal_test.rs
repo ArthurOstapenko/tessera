@@ -2,12 +2,12 @@
 
 mod common;
 
-use common::{hh_graph, hh_inputs, kda_graph};
+use common::{bf_graph, dev_with, hh_graph, hh_inputs, kda_graph, make_pair, pack_pair};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_delta as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal};
-use tessera_rule_cases::testing::{diff_cos, has_step as has, m4_pro, retyped, to_f32, tuned};
+use tessera_rule_cases::testing::{diff_cos, has_step as has, m4_pro, to_f32};
 
 use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role};
@@ -217,11 +217,7 @@ fn conv_sconv_modes() {
             .filter(|s| s.kernel.name() == "conv_metal_rows")
             .collect();
         assert_eq!(convs.len(), 1, "mode={mode}: {convs:?}");
-        assert_eq!(
-            plan.steps.len(),
-            1,
-            "mode={mode}: expected single fused step"
-        );
+        assert_eq!(plan.steps.len(), 1, "mode={mode}: not one fused step");
     }
     // Self-residual must not advance stateful conv twice.
     let g_self = conv_graph(1, 4, 4, 1, 32, 3);
@@ -239,31 +235,19 @@ fn conv_sconv_modes() {
         taps[c * 4 + 2] = 1.0;
     }
     let w_self = Tensor::f32(vec![4, 4], taps);
+    let ws = std::slice::from_ref(&w_self);
     for settings in runs() {
         let mut store = Store::default();
         let mut runner = None;
         let step_dev = Device::guess(&settings).favoring("conv_metal");
-        let seq = [
-            (vec![1.0f32; 4], vec![0u32], vec![0u32]),
-            (vec![2.0f32; 4], vec![0u32], vec![1u32]),
-            (vec![3.0f32; 4], vec![0u32], vec![2u32]),
-            (vec![7.0f32; 4], vec![0u32], vec![3u32]),
-        ];
         let mut last = Vec::new();
-        for (vals, slots, pos) in seq {
+        for (pos, val) in [1.0f32, 2.0, 3.0, 7.0].into_iter().enumerate() {
             let inputs = [
-                Tensor::f32(vec![1, 4], vals),
-                Tensor::u32(vec![1], slots),
-                Tensor::u32(vec![1], pos),
+                Tensor::f32(vec![1, 4], vec![val; 4]),
+                Tensor::u32(vec![1], vec![0]),
+                Tensor::u32(vec![1], vec![pos as u32]),
             ];
-            let want = run_kept(
-                &g_self,
-                std::slice::from_ref(&w_self),
-                &mut store,
-                0,
-                &inputs,
-            )
-            .unwrap();
+            let want = run_kept(&g_self, ws, &mut store, 0, &inputs).unwrap();
             let p = lower(&g_self, 0, &[(Seqs, 1), (Rows, 1)], &step_dev).unwrap();
             let got = advance(&mut runner, p, &settings, Some(&w_self), &inputs).remove(0);
             let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
@@ -350,10 +334,7 @@ fn kda_metal_matches() {
             if let Some(f) = act_pin {
                 (pins.activations, pins.outputs) = (f, f);
             }
-            let mut dev = Device::guess(&settings).pinned(pins);
-            if !knob.is_empty() {
-                dev.knobs.parse(knob).unwrap();
-            }
+            let dev = dev_with(&Device::guess(&settings).pinned(pins), false, knob);
             let plan = lower(&g, 0, &[(Seqs, 4), (Rows, n as u64)], &dev).unwrap();
             assert!(has(&plan, "kda_metal_rows"), "dk={dk} {knob}");
             let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
@@ -372,42 +353,31 @@ fn delta_hh_metal_matches() {
         hh_graph(4, [24, 24, 128, 64], 3),
         hh_graph(4, [4, 2, 64, 32], 2),
     );
+    let (w0, rec0) = ("delta_hh_metal:v1_wide_max=0", "delta_hh_metal:rec_v1=0");
     for (g, r, k, w) in [
         (&g_m5, 1, "", "mdh_one_128"),
         (&g_m5, 16, "", "mdh_rec_w16_128"),
-        (&g_m5, 16, "delta_hh_metal:v1_wide_max=0", "mdh_rec_v1_128"),
+        (&g_m5, 16, w0, "mdh_rec_v1_128"),
         (&g_m5, 64, "", "mdh_rec_v1_128"),
         (&g_m5, 512, "", "mdh_rec_v1_128"),
-        (&g_m5, 256, "delta_hh_metal:rec_v1=0", "mdh_rec_128"),
+        (&g_m5, 256, rec0, "mdh_rec_128"),
         (&g_m5, 1, "delta_hh_metal:one_row=0", "mdh_rec_w16_128"),
         (&g64, 1, "", "mdh_one_64"),
         (&g64, 64, "", "mdh_rec_64"),
     ] {
-        let d = if k.is_empty() {
-            dev.clone()
-        } else {
-            tuned(&dev, &[k])
-        };
-        let p = lower(g, 0, &[(Seqs, 4), (Rows, r)], &d).unwrap();
+        let p = lower(g, 0, &[(Seqs, 4), (Rows, r)], &dev_with(&dev, false, k)).unwrap();
         assert!(has(&p, "delta_hh_metal_rows"));
         assert!(matches!(p.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == w));
     }
-    let m4_dev = Device::guess(&host()).on(m4_pro(true));
-    let p_m4 = lower(&g_m5, 0, &[(Seqs, 4), (Rows, 16)], &m4_dev).unwrap();
-    assert!(
-        matches!(p_m4.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == "mdh_rec_v1_128")
-    );
-    let m5s_dev = Device::guess(&host()).on(apple("applegpu_g17s", "M5 Max", 40, 614e9));
-    let p_m5s = lower(&g_m5, 0, &[(Seqs, 4), (Rows, 16)], &m5s_dev).unwrap();
-    assert!(
-        matches!(p_m5s.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == "mdh_rec_w16_128")
-    );
+    let m5s = apple("applegpu_g17s", "M5 Max", 40, 614e9);
+    for (chip, w) in [(m4_pro(true), "mdh_rec_v1_128"), (m5s, "mdh_rec_w16_128")] {
+        let d = Device::guess(&host()).on(chip);
+        let p = lower(&g_m5, 0, &[(Seqs, 4), (Rows, 16)], &d).unwrap();
+        assert!(matches!(p.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == w));
+    }
 
     let Some(settings) = metal() else { return };
     let mut draws = Noise(211);
-    let bf_pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
     let seq = |n: u32, m: u32, b: u32| -> (Vec<u32>, Vec<u32>) {
         (
             (0..n).map(|i| i % m).collect(),
@@ -424,41 +394,19 @@ fn delta_hh_metal_matches() {
         (vec![0; 512], (30..542).collect()),
         seq(8, 2, 542),
     ];
+    let w63 = "delta_hh_metal:v1_wide_max=63";
     for ([h, kh, dk, dv], hh, bf, knob, tol) in [
         ([4u64, 4, 128, 64], 3u32, false, "", 3e-4f32),
         ([4, 4, 128, 64], 3, true, "", 2e-2),
-        (
-            [4, 2, 128, 20],
-            3,
-            false,
-            "delta_hh_metal:v1_wide_max=63",
-            3e-4,
-        ),
-        (
-            [4, 2, 128, 64],
-            3,
-            false,
-            "delta_hh_metal:v1_wide_max=0",
-            3e-4,
-        ),
-        ([4, 2, 128, 64], 3, false, "delta_hh_metal:rec_v1=0", 3e-4),
+        ([4, 2, 128, 20], 3, false, w63, 3e-4),
+        ([4, 2, 128, 64], 3, false, w0, 3e-4),
+        ([4, 2, 128, 64], 3, false, rec0, 3e-4),
         ([4, 2, 64, 32], 2, false, "", 3e-4),
     ] {
         let gr = hh_graph(3, [h, kh, dk, dv], hh);
-        let g = if bf {
-            retyped(gr.clone(), DType::Bf16, DType::Bf16)
-        } else {
-            gr.clone()
-        };
+        let g = bf_graph(&gr, bf);
         let base = Device::guess(&settings);
-        let mut dev = if bf {
-            base.clone().pinned(bf_pins.clone())
-        } else {
-            base.clone()
-        };
-        if !knob.is_empty() {
-            dev = tuned(&dev, &[knob]);
-        }
+        let dev = dev_with(&base, bf, knob);
         let port_dev = base
             .without("delta_hh_metal_rows")
             .without("delta_hh_metal_wy_rec");
@@ -502,21 +450,9 @@ fn delta_hh_metal_matches() {
 #[test]
 fn conv_rms_commit() {
     use tessera_lower::Shape::Grid;
-    let pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
-    let dev = Device::guess(&host())
-        .on(apple("applegpu_g17d", "M5", 80, 1228e9))
-        .pinned(pins.clone());
-    let bf16 = |mut g: Graph| {
-        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-        g.nodes
-            .iter_mut()
-            .filter(|n| n.ty.dtype == DType::F32)
-            .for_each(|n| n.ty.dtype = DType::Bf16);
-        g
-    };
-    let g_k = bf16(conv_graph(16, 72 * 128, 4, 1, 64, 5));
+    let m5 = Device::guess(&host()).on(apple("applegpu_g17d", "M5", 80, 1228e9));
+    let dev = dev_with(&m5, true, "");
+    let g_k = conv_bf16(conv_graph(16, 72 * 128, 4, 1, 64, 5));
     let grid = |p: &tessera_lower::Plan, i: usize| p.steps[i].kernel.launches(&p.steps[i])[0].shape;
     for (r, w) in [(1u64, 1usize), (4, 4), (32, 2)] {
         let p = lower(&g_k, 0, &[(Seqs, 16), (Rows, r)], &dev).unwrap();
@@ -532,16 +468,15 @@ fn conv_rms_commit() {
     let Some(s) = metal() else { return };
     let (mut draws, mut st, mut run) = (Noise(317), Store::default(), None);
     let g = conv_graph(16, 512, 4, 1, 64, 5);
-    let g_bf = bf16(g.clone());
+    let g_bf = conv_bf16(g.clone());
     let w_pk = BF16_FORM.pack(draws.tensor(vec![512, 4]).floats().unwrap());
     let w_rt = [Tensor::f32(vec![512, 4], BF16_FORM.unpack_all(&w_pk))];
     let w_bf = Tensor::from_bytes(vec![512, 4], DType::Bf16, &w_pk);
-    let mdev = Device::guess(&s).pinned(pins);
+    let mdev = dev_with(&Device::guess(&s), true, "");
     let u32s = |v: Vec<u32>| Tensor::u32(vec![v.len()], v);
     let mut mk = |n: usize| {
-        let pk = BF16_FORM.pack(&(0..n * 512).map(|_| draws.draw()).collect::<Vec<_>>());
-        let xb = Tensor::from_bytes(vec![n, 512], DType::Bf16, &pk);
-        (xb, Tensor::f32(vec![n, 512], BF16_FORM.unpack_all(&pk)))
+        let xs = (0..n * 512).map(|_| draws.draw()).collect();
+        pack_pair(vec![n, 512], xs, true)
     };
     let run_batch = |st: &mut Store, run: &mut _, sl: Vec<u32>, po: Vec<u32>, (xb, xr)| {
         let (n, ts, tp) = (sl.len(), u32s(sl), u32s(po));
@@ -580,6 +515,15 @@ fn conv_rms_commit() {
     .unwrap();
     let x1 = mk(1);
     run_batch(&mut st, &mut run, vec![7], vec![29], x1);
+}
+
+/// A conv graph with BF16 tokens and BF16 float nodes.
+fn conv_bf16(mut g: Graph) -> Graph {
+    g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+    for n in g.nodes.iter_mut().filter(|n| n.ty.dtype == DType::F32) {
+        n.ty.dtype = DType::Bf16;
+    }
+    g
 }
 
 fn tree_hh_graph(seqs: u64, dims: [u64; 4], hh: u32, vec_dec: bool) -> Graph {
@@ -680,11 +624,7 @@ fn tree_delta_conv_metal() {
         ("", "tdh_tree_sg4"),
         ("tree_delta_hh_metal:sgs=8", "tdh_tree_sg8"),
     ] {
-        let d = if knob.is_empty() {
-            m5.clone()
-        } else {
-            tuned(&m5, &[knob])
-        };
+        let d = dev_with(&m5, false, knob);
         let p = lower(&g_hh3, 0, &[(Seqs, 4), (Rows, 16)], &d).unwrap();
         assert!(has(&p, "tree_delta_hh_metal"));
         assert!(matches!(p.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == want));
@@ -702,19 +642,7 @@ fn tree_delta_conv_metal() {
 
     let Some(settings) = metal() else { return };
     let mut draws = Noise(409);
-    let bf_pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
     let u32s = |v: &[u32]| Tensor::u32(vec![v.len()], v.to_vec());
-    let pack = |sh: Vec<usize>, xs: Vec<f32>, bf: bool| {
-        let pk = bf.then(|| BF16_FORM.pack(&xs));
-        let rt = Tensor::f32(
-            sh.clone(),
-            pk.as_ref().map_or(xs, |p| BF16_FORM.unpack_all(p)),
-        );
-        let dt = pk.map_or_else(|| rt.clone(), |p| Tensor::from_bytes(sh, DType::Bf16, &p));
-        (dt, rt)
-    };
     let sl0 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, u32::MAX, 0, 0];
     let po0 = [0, 1, 2, 3, 4, 5, 6, 1, 0, 1, 0, 2, 7];
     let pa0 = [u32::MAX, 0, 1, 2, 3, 4, 5, 0, u32::MAX, 8, u32::MAX, 1, 6];
@@ -730,42 +658,17 @@ fn tree_delta_conv_metal() {
         ([4, 4, 16, 8], 3, false, false, 3e-4),
     ] {
         let gr = tree_hh_graph(3, [h, kh, dk, dv], hh, vd);
-        let g = if bf {
-            retyped(gr.clone(), DType::Bf16, DType::Bf16)
-        } else {
-            gr.clone()
-        };
-        let dev = if bf {
-            Device::guess(&settings).pinned(bf_pins.clone())
-        } else {
-            Device::guess(&settings)
-        };
+        let g = bf_graph(&gr, bf);
+        let dev = dev_with(&Device::guess(&settings), bf, "");
         let (mut st, mut run) = (Store::default(), None);
         let mut mk_in = |sl: &[u32], po: &[u32], pa: &[u32]| {
             let n = sl.len();
-            let mut mk = |sh: Vec<usize>, f: fn(f32) -> f32| {
-                let xs = (0..sh.iter().product()).map(|_| f(draws.draw())).collect();
-                pack(sh, xs, bf)
-            };
-            let (hu, khu, dku, dvu, m) = (
-                h as usize,
-                kh as usize,
-                dk as usize,
-                dv as usize,
-                hh as usize,
-            );
-            let k_sh = if m == 1 {
-                vec![n, khu, dku]
-            } else {
-                vec![n, khu, m, dku]
-            };
-            let v_sh = if m == 1 {
-                vec![n, hu, dvu]
-            } else {
-                vec![n, hu, m, dvu]
-            };
+            let mut mk = |sh: Vec<usize>, f: fn(f32) -> f32| make_pair(sh, bf, &mut draws, f);
+            let [hu, khu, dku, dvu, m] = [h, kh, dk, dv, u64::from(hh)].map(|v| v as usize);
+            let mid = if m == 1 { vec![] } else { vec![m] };
+            let sh = |a: usize, tail: &[usize]| [&[n, a][..], &mid[..], tail].concat();
+            let (k_sh, v_sh, b_sh) = (sh(khu, &[dku]), sh(hu, &[dvu]), sh(hu, &[]));
             let d_sh = if vd { vec![n, hu, dku] } else { vec![n, hu] };
-            let b_sh = if m == 1 { vec![n, hu] } else { vec![n, hu, m] };
             let (q, qr) = mk(vec![n, khu, dku], |x| x * 0.5);
             let (k, kr) = mk(k_sh, |x| x * 0.1);
             let (v, vr) = mk(v_sh, |x| x * 0.5);
@@ -809,31 +712,19 @@ fn tree_delta_conv_metal() {
         (3, 0, false, 1e-4),
     ] {
         let gr = tree_conv_graph(3, w, 4, mode);
-        let mut g = gr.clone();
-        if bf {
-            g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-            for n in g.nodes.iter_mut().filter(|n| n.ty.dtype == DType::F32) {
-                n.ty.dtype = DType::Bf16;
-            }
-        }
-        let (dw, rw) = pack(
-            vec![w as usize, 4],
-            draws.tensor(vec![w as usize, 4]).floats().unwrap().to_vec(),
-            bf,
-        );
-        let dev = if bf {
-            Device::guess(&settings).pinned(bf_pins.clone())
+        let g = if bf {
+            conv_bf16(gr.clone())
         } else {
-            Device::guess(&settings)
+            gr.clone()
         };
+        let w_vals = draws.tensor(vec![w as usize, 4]).floats().unwrap().to_vec();
+        let (dw, rw) = pack_pair(vec![w as usize, 4], w_vals, bf);
+        let dev = dev_with(&Device::guess(&settings), bf, "");
         let (mut st, mut run) = (Store::default(), None);
         for (sl, po, pa) in batches {
             let n = sl.len();
-            let (dx, rx) = pack(
-                vec![n, w as usize],
-                draws.tensor(vec![n, w as usize]).floats().unwrap().to_vec(),
-                bf,
-            );
+            let x_vals = draws.tensor(vec![n, w as usize]).floats().unwrap().to_vec();
+            let (dx, rx) = pack_pair(vec![n, w as usize], x_vals, bf);
             let [ts, tp, tpa] = [u32s(sl), u32s(po), u32s(pa)];
             let want = run_kept(
                 &gr,
