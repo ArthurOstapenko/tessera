@@ -8,7 +8,6 @@ use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::kept::Dense;
 use tessera_lower::{Pins, Tree};
 use tessera_testkit::graphs::linear;
-
 /// A tree for `chip` with knobs from `specs`.
 fn chip_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[impl AsRef<str>]) -> Tree<'a> {
     let mut tree = Tree::new(g, 0, &[(Rows, rows)], &Pins::default(), &Dense).unwrap();
@@ -18,7 +17,6 @@ fn chip_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[impl AsRef<str>])
     tree.chip = chip.into();
     tree
 }
-
 #[test]
 fn scoped_moe_knobs() {
     let g = linear(&[Dim::bounded(Rows, 64)], 128, 128);
@@ -86,7 +84,6 @@ fn scoped_moe_knobs() {
         1
     );
 }
-
 const PF_SLOTS: [&str; 5] = ["pf_fc1", "pf_fc1f1", "pf_fc1f2", "pf_dn1", "pf_dn2"];
 type Prune = fn(&mut Vec<(&'static str, usize)>, Pick);
 /// Checks `p` and the defines `prune` gives it.
@@ -137,11 +134,11 @@ fn book_entries() {
         chk_dec(5, k2, &format!("{tag}_mul1_f16"), wk);
         chk_pf(5, k2, true, &format!("{tag}_mul1f"), wk);
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
-            let want = format!("{pfx}_{pk2}");
-            assert_eq!(
-                pf_pick_for(slot, &[(k2, 5); 3], false, false, 64, false).entry,
-                want
-            );
+            let f16 = pf_pick_for(slot, &[(k2, 5); 3], false, false, 64, false);
+            assert_eq!(f16.entry, format!("{pfx}_{pk2}"));
+            let p = pf_pick_for(slot, &[(k2, 5); 3], true, true, 64, false);
+            let want = format!("{pfx}_{tag}_mul1f_s8");
+            chk_prune(p, &want, (push_pf_prune, "PF"), [5, k2], wk);
         }
     }
     for (k2, tag) in [
@@ -152,7 +149,8 @@ fn book_entries() {
         (8, "k4"),
         (9, "k4p5"),
     ] {
-        let dec_k = k2.is_multiple_of(2).then_some((k2 / 2) as usize);
+        let half = Some((k2 / 2) as usize);
+        let dec_k = half.filter(|_| k2.is_multiple_of(2));
         chk_dec(3, k2, &format!("{tag}_pmul1x_f16"), dec_k);
         let gu = fused_gu_pick(k2, 3, k2, 3, false, true).unwrap();
         let want_gu = format!("dec_fc1_gu_{tag}_pmul1x_f16_v3");
@@ -166,30 +164,9 @@ fn book_entries() {
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
             let p = pf_pick_for(slot, &[(k2, 3); 3], true, true, 64, false);
             let want = format!("{pfx}_{tag}_pmul1xf_s8");
-            chk_prune(
-                p,
-                &want,
-                (push_pf_prune, "PF"),
-                [3, k2],
-                Some((k2 / 2) as usize),
-            );
+            chk_prune(p, &want, (push_pf_prune, "PF"), [3, k2], half);
             let fp8 = pf_pick_for(slot, &[(k2, 3); 3], true, false, 64, false);
             assert_eq!(fp8.entry, format!("{pfx}_{tag}_pmul1xf"));
-        }
-    }
-    for (k2, tag) in [(4u32, "k2"), (6, "k3"), (8, "k4"), (10, "k5"), (12, "k6")] {
-        for (slot, pfx) in PF_SLOTS.iter().enumerate() {
-            let p = pf_pick_for(slot, &[(k2, 5); 3], true, true, 64, false);
-            let want = format!("{pfx}_{tag}_mul1f_s8");
-            chk_prune(
-                p,
-                &want,
-                (push_pf_prune, "PF"),
-                [5, k2],
-                Some((k2 / 2) as usize),
-            );
-            let fp8 = pf_pick_for(slot, &[(k2, 5); 3], true, false, 64, false);
-            assert_eq!(fp8.entry, format!("{pfx}_{tag}_mul1f"));
         }
     }
     let wg2_s8 = pf_pick_for(0, &[(8, 3); 3], true, true, 128, false);

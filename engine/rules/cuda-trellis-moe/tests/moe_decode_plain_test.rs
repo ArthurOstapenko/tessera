@@ -1,5 +1,4 @@
 //! Tests for non-gated ReLU^2 decode trellis MoE.
-
 use tessera_cuda_rocm_trellis as _;
 use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
@@ -10,13 +9,14 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Weight};
+use tessera_rule_cases::testing::cuda::find_step;
 use tessera_rule_cases::testing::trellis::{
     entry_of, fill_f32, gpu_platform, live_cuda, low, pack_form, push_weight, sm120, wrap_x,
 };
+use tessera_rule_cases::testing::tuned;
 use tessera_run::open;
 use tessera_testkit::graphs::{picked_trellis, push_node};
 use tessera_testkit::{Noise, cosine_f32};
-
 fn append_turned_down(g: &mut Graph, inner: NodeId, ids: NodeId, dims: [u64; 4]) -> NodeId {
     let [ex, tk, h, f] = dims.map(DimExpr::Const);
     let r = DimExpr::from(Rows);
@@ -54,7 +54,6 @@ fn append_turned_down(g: &mut Graph, inner: NodeId, ids: NodeId, dims: [u64; 4])
         row_h,
     )
 }
-
 /// Pins `act` activations and `fname` trellis weights.
 fn plain_pins(act: &'static dyn Load, fname: &str) -> Pins {
     let (form, f32_f) = (named(fname).unwrap(), named("f32").unwrap());
@@ -64,7 +63,6 @@ fn plain_pins(act: &'static dyn Load, fname: &str) -> Pins {
     }
     pins
 }
-
 fn plain_relu2_graph(dims: [u64; 4]) -> Graph {
     let mut g = picked_trellis(dims, true, true, 0);
     wrap_x(&mut g, true);
@@ -81,7 +79,6 @@ fn plain_relu2_graph(dims: [u64; 4]) -> Graph {
     g.entries[0].outputs[0].node = append_turned_down(&mut g, inner, NodeId(1), dims);
     g
 }
-
 /// Kernel names of `plan`. Both decode kernels must be present.
 fn dec_names(plan: &Plan, tag: &str) -> Vec<&'static str> {
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -89,7 +86,6 @@ fn dec_names(plan: &Plan, tag: &str) -> Vec<&'static str> {
     assert!(dec.iter().all(|d| names.contains(d)), "{tag}: {names:?}");
     names
 }
-
 #[test]
 fn plain_relu2_decode_selection() {
     let g = plain_relu2_graph([256, 8, 8192, 1024]);
@@ -102,13 +98,10 @@ fn plain_relu2_decode_selection() {
         .pinned(pins);
     for rows in [1u64, 2, 4, 8] {
         let names = dec_names(&low(&g, rows, &dev), &format!("rows={rows}"));
-        assert!(
-            !names.iter().any(|nm| nm.starts_with("map")),
-            "rows={rows}: {names:?}"
-        );
+        let map = names.iter().any(|nm| nm.starts_with("map"));
+        assert!(!map, "rows={rows}: {names:?}");
     }
 }
-
 #[test]
 fn plain_relu2_decode_parity() {
     let Some((settings, plat)) = live_cuda() else {
@@ -170,7 +163,6 @@ fn plain_relu2_decode_parity() {
         }
     }
 }
-
 #[test]
 fn plain_decode_scoped() {
     let g = plain_relu2_graph([16, 4, 256, 256]);
@@ -186,18 +178,8 @@ fn plain_decode_scoped() {
         ("rows=1..1,chip=sm_121", false),
     ] {
         let spec = format!("picked_trellis_decode:dual_ob_min_rows=1,{scope}");
-        let mut dev = base.clone();
-        dev.knobs.parse(&spec).unwrap();
-        let plan = low(&g, 1, &dev);
-        let down = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "picked_trellis_dec_down")
-            .unwrap();
-        assert_eq!(
-            entry_of(down).starts_with("dec_down_d_"),
-            want_dual,
-            "{spec}"
-        );
+        let plan = low(&g, 1, &tuned(&base, &[&spec]));
+        let down = entry_of(find_step(&plan, "picked_trellis_dec_down"));
+        assert_eq!(down.starts_with("dec_down_d_"), want_dual, "{spec}");
     }
 }
