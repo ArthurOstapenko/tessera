@@ -270,6 +270,13 @@ pub(crate) fn routed_feeds(
             Role::Slots => Tensor::zeros(t.shape.clone(), t.dtype()),
             Role::Positions => {
                 let (n, last) = (t.len(), *t.shape.last().unwrap_or(&1));
+                // A slot holds the graph's Context bound.
+                if !g.kept.is_empty()
+                    && dim_value(g, &[], Context)
+                        .is_some_and(|most| (pos_offset as usize).saturating_add(last) > most)
+                {
+                    return Err(Error::RowPlace);
+                }
                 let vals = (0..n).map(|i| pos_offset + (i % last) as u32).collect();
                 Tensor::u32(t.shape.clone(), vals)
             }
@@ -317,7 +324,12 @@ pub(crate) fn prefill_kept(
     device: &Device,
     noise: &mut Noise,
 ) -> Result<u32, Error> {
-    if g.kept.is_empty() {
+    if g.kept.is_empty()
+        || !g.entries[0]
+            .inputs
+            .iter()
+            .any(|p| p.role == Role::Positions)
+    {
         return Ok(0);
     }
     let Some(context) = dim_value(g, sizes, Context) else {

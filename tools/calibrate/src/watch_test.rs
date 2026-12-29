@@ -196,6 +196,9 @@ fn watch_once_offline() {
     assert_eq!(moe.parts, vec![1, 1]);
     assert_eq!(moe.rank, 0);
     assert!(!moe.kernels.is_empty() && moe.err < 1e-4);
+    let long = [kdir.to_str().unwrap(), "gqa", "2", "2", "8", "4", "--once"];
+    let over = watch(&settings, &args(&long)).unwrap_err();
+    assert!(over.to_string().contains("position is out of range"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -335,6 +338,11 @@ fn serve_dims_change_plan() {
     assert_eq!((s_pos, c_pos), (Size::Bounded(3), Size::Bounded(48)));
     assert!(sizes_pos.contains(&(DimName::Seqs, 3)));
     assert!(sizes_pos.contains(&(DimName::Context, 48)));
+
+    // Context grows to hold Rows when omitted.
+    let (_, c_grown, sizes_grown, _) = resolve(&["Rows=257"]);
+    assert_eq!(c_grown, Size::Bounded(257));
+    assert!(sizes_grown.contains(&(DimName::Context, 257)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

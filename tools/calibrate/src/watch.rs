@@ -1,13 +1,14 @@
 //! Runs a plan again whenever a kernel file changes.
 
 use crate::grid::{bounded, codes};
-use crate::routing::{DEFAULT_SKEW, extract_router, prefill_kept, routed_feeds};
+use crate::routing::{DEFAULT_SKEW, dim_value, extract_router, prefill_kept, routed_feeds};
 use crate::watch_args::{
     ServeDims, USAGE, WatchArgs, build_options, build_recipe, parse_watch, user_rules,
 };
 use crate::watch_report::{
     Meta, Report, Row, build_report, format_diff, format_table, load_report, write_json,
 };
+use std::cell::Cell;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -16,7 +17,7 @@ use tessera_bundle::names::Rule as NameRule;
 use tessera_bundle::parts::{self, Part, Spec};
 use tessera_engine::comm::{Error as CommError, Transport};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::{DType, Graph, Op, Parts, PathSeg, Region, Size, cut_region};
+use tessera_graph::{DType, Dim, Graph, Op, Parts, PathSeg, Region, Size, cut_region};
 use tessera_graph_passes::shard_mode;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, named};
 use tessera_lower::{
@@ -189,7 +190,14 @@ pub(crate) fn model_target(
             resolved.push((d, v));
         }
     }
-    let size = |n: DimName| resolved.iter().find(|(d, _)| *d == n).map(|(_, v)| *v);
+    let grown = Cell::new(None);
+    let size = |n: DimName| {
+        resolved
+            .iter()
+            .find(|(d, _)| *d == n)
+            .map(|(_, v)| *v)
+            .or_else(|| grown.get().filter(|_| n == Context))
+    };
     let spec = Spec {
         overrides: &options.config,
         user,
@@ -207,7 +215,16 @@ pub(crate) fn model_target(
         (None, [one]) => one.clone(),
         _ => return Err(format!("pick a part: {}", all.join(", ")).into()),
     };
-    let opened = parts::open_with(dir, &part_name, &spec)?;
+    let mut opened = parts::open_with(dir, &part_name, &spec)?;
+    // Without a given Context, kept caches must hold Rows.
+    if !opened.graph.kept.is_empty()
+        && size(Context).is_none()
+        && let Some(rows) = size(Rows)
+        && dim_value(&opened.graph, &[], Context).is_some_and(|most| rows > most as u64)
+    {
+        grown.set(Some(rows));
+        opened = parts::open_with(dir, &part_name, &spec)?;
+    }
     let mut recipe = build_recipe(options, opened.pins.clone(), opened.config.clone(), args);
     // Shard the full model graph before cutting one region.
     let whole = if parts.ranks() > 1 {
@@ -366,7 +383,7 @@ pub(crate) fn subject(args: &[String]) -> Result<Option<Subject>, Box<dyn Error>
                 ..Pins::default()
             };
             return Ok(Some(Subject {
-                g: mla_attend_rows(&bounded(&[Rows]), nums[0], nums[2], 1),
+                g: mla_attend_rows(&[Dim::bounded(Rows, nums[2])], nums[0], nums[2], 1),
                 sizes: vec![(Rows, nums[1]), (Context, nums[2])],
                 pins,
                 loads: None,
@@ -384,7 +401,12 @@ pub(crate) fn subject(args: &[String]) -> Result<Option<Subject>, Box<dyn Error>
                 ..Pins::default()
             };
             return Ok(Some(Subject {
-                g: gqa_attend_rows(&bounded(&[Rows]), [nums[0], nums[1], 128], nums[3], 1),
+                g: gqa_attend_rows(
+                    &[Dim::bounded(Rows, nums[3])],
+                    [nums[0], nums[1], 128],
+                    nums[3],
+                    1,
+                ),
                 sizes: vec![(Rows, nums[2]), (Context, nums[3])],
                 pins,
                 loads: None,

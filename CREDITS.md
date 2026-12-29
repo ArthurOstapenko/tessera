@@ -20,3 +20,4 @@ tessera is brought to you by the following contributors:
 - AgentSparko (@AgentSparko)
 - ProprietaryLegal (@ProprietaryLegal)
 - Yuki (@Yuki638)
+- Coldtensor (@coldtensor)
