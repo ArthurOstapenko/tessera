@@ -40,6 +40,11 @@ fn check_stages(tag: &str, gpu: bool, stats: [(u64, u64); 3]) {
     }
 }
 
+/// Turns overlap off. Overlap ingests taps, so skips stage none.
+fn no_overlap(_: &str, name: &str) -> Option<usize> {
+    (name == "dflash_overlap").then_some(0)
+}
+
 /// Verifies D2D tap staging parity on CPU, GPU, and TP=2.
 pub fn dflash_staged_d2d_parity() {
     let (t_graph, d_graph) = toy_dflash_pair(2, 48);
@@ -112,6 +117,7 @@ pub fn dflash_staged_d2d_parity() {
                 Speculate::new(&mut te, &mut dr)
                     .unwrap()
                     .with_spec_len(sl)
+                    .with_knobs(no_overlap)
                     .generate(req(prompts[0].0, prompts[0].1), e)
             });
             (collect_ids(&ev), dr.launches(), dr.stage_stats())
@@ -131,6 +137,7 @@ pub fn dflash_staged_d2d_parity() {
             let mut batch = BatchDFlash::new(&mut te, &mut dr)
                 .unwrap()
                 .with_spec_len(fast_skip_policy(3, true))
+                .with_knobs(no_overlap)
                 .with_prefill_chunk(3);
             let outs = drain_batch(&mut batch, &prompts);
             (outs, dr.launches(), dr.stage_stats())
