@@ -31,10 +31,7 @@ fn cuda_slot_io() {
     let g = with_bf16_x(g);
     let pins = Pins::default().kept(FP8_FORM);
     let pins = pins.site(Site::Attention, BF16_FORM).outputs(BF16_FORM);
-    let dev = Device::guess(&Settings::default())
-        .on(common::igpu())
-        .with_compute(Compute::Bf16)
-        .pinned(pins);
+    let dev = common::rocm::guess_on(common::igpu(), pins).with_compute(Compute::Bf16);
     let p = plan(&g, 8192, 32, 32, &dev);
     let e = step(&p, "flash_sunk_cuda").unwrap().kernel.entry();
     assert_eq!(&*e, "cuda_flash_sunk_v2_256_fp8_xbf16_ybf16");
@@ -99,17 +96,11 @@ fn spread_parity(
         let a = common::run_step(spread.as_mut(), inputs);
         let b = common::run_step(walk.as_mut(), inputs);
         let (a, b) = (a.floats().unwrap(), b.floats().unwrap());
-        assert_eq!(
-            common::bits(a),
-            common::bits(b),
-            "step {i}: spread and serial differ"
-        );
-        let w = want[0].floats().unwrap();
-        let (cos, diff) = (cosine_f32(a, w), max_abs_diff(a, w));
-        assert!(
-            cos >= tol.0 && diff < tol.1,
-            "step {i}: cos={cos:.6} diff={diff:.3e}"
-        );
+        let (ab, bb) = (common::bits(a), common::bits(b));
+        assert_eq!(ab, bb, "step {i}: spread and serial differ");
+        let (diff, cos) = common::diff_cos(a, want[0].floats().unwrap());
+        let ok = cos >= tol.0 && diff < tol.1;
+        assert!(ok, "step {i}: cos={cos:.6} diff={diff:.3e}");
     }
 }
 
@@ -146,16 +137,9 @@ fn cuda_mixed_spread_parity() {
     spread_parity(&settings, (&g, &sizes[..]), &dev, &steps, (0.9995, 2e-2));
     // FP8 D=128: a repeat takes the last extra rank.
     let (mut split, mut pos) = (Vec::new(), Vec::new());
-    let runs8: &[(u32, u32, u32)] = &[
-        (33, 0, 32),
-        (34, 0, 32),
-        (33, 32, 8),
-        (34, 32, 8),
-        (33, 40, 8),
-        (35, 0, 8),
-        (36, 0, 32),
-    ];
-    for &(s, from, n) in runs8 {
+    for (s, from, n) in tessera_rule_cases::cases![
+        (33u32, 0u32, 32u32); (34, 0, 32); (33, 32, 8); (34, 32, 8); (33, 40, 8); (35, 0, 8); (36, 0, 32)
+    ] {
         split.extend(std::iter::repeat_n(s, n as usize));
         pos.extend(from..from + n);
     }

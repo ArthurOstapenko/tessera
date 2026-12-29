@@ -93,10 +93,8 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
         Dim::fixed(INDEX_DIM, idx_dim),
     ];
     if s.block_cache {
-        dims.push(Dim::fixed(
-            INDEX_BLOCK_DIM,
-            idx_dim / u64::from(s.cfg.compress),
-        ));
+        let block = idx_dim / u64::from(s.cfg.compress);
+        dims.push(Dim::fixed(INDEX_BLOCK_DIM, block));
     }
     let m = Model::new(dims);
     let kn = m.weight(
@@ -125,12 +123,8 @@ fn ragged_qsa_graph(s: RaggedSpec) -> Graph {
     let kr_kept = m.kept(TensorType::new([Seqs, Context, INDEX_DIM], DType::F32));
     let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (k_kept, v_kept) = (m.kept(kv_ty.clone()), m.kept(kv_ty));
-    let bk_kept = s.block_cache.then(|| {
-        m.kept(TensorType::new(
-            [Seqs, Context, INDEX_BLOCK_DIM],
-            DType::F32,
-        ))
-    });
+    let bk_ty = TensorType::new([Seqs, Context, INDEX_BLOCK_DIM], DType::F32);
+    let bk_kept = s.block_cache.then(|| m.kept(bk_ty));
     let mut ports = vec![qi_p, kr_p, q_p, kv_p.clone(), kv_p, sl_p, po_p];
     if s.sink_mode == 1 {
         ports.push(f32_port(&[Heads]));
@@ -234,11 +228,8 @@ fn qsa_dense_selection() {
 #[test]
 fn qsa_dense_absorption() {
     let sizes = [(Seqs, 1), (Context, 2048), (Rows, 2048)];
-    let dev = cuda_device(
-        &kept::PAGED16,
-        pins_with(BF16_FORM, FP8_FORM),
-        Compute::Bf16,
-    );
+    let (lay, pins) = paged_with(FP8_FORM);
+    let dev = cuda_device(lay, pins, Compute::Bf16);
     let plan = lower(&ragged_qsa_graph(RaggedSpec::default()), 0, &sizes, &dev).unwrap();
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     assert!(has_step(&plan, STEP), "{names:?}");
@@ -287,11 +278,8 @@ fn qsa_dense_absorption() {
 fn qsa_dense_declines() {
     let dev_bf16 = cuda_device(kept::DENSE, pins_with(BF16_FORM, FP8_FORM), Compute::Bf16);
     let dev_exact = cuda_device(kept::DENSE, pins_with(F32_FORM, F32_FORM), Compute::Exact);
-    let dev_i4 = cuda_device(
-        &kept::PAGED16,
-        pins_with(F32_FORM, INT4_FORM),
-        Compute::Bf16,
-    );
+    let i4 = pins_with(F32_FORM, INT4_FORM);
+    let dev_i4 = cuda_device(&kept::PAGED16, i4, Compute::Bf16);
     let dense =
         |g: &Graph, sz: &[(DimName, u64)], d: &Device| has_step(&lower(g, 0, sz, d).unwrap(), STEP);
     let rag = |ctx, rows, dim| {
@@ -339,12 +327,8 @@ fn qsa_dense_declines() {
         assert_eq!(dense(g, sz, d), *want, "case {i}");
     }
     for (arch, want) in [("sm_61", false), ("sm_70", true), ("sm_75", true)] {
-        let dev = cuda_dev(
-            arch,
-            kept::DENSE,
-            pins_with(BF16_FORM, FP8_FORM),
-            Compute::Bf16,
-        );
+        let pins = pins_with(BF16_FORM, FP8_FORM);
+        let dev = cuda_dev(arch, kept::DENSE, pins, Compute::Bf16);
         assert_eq!(dense(&g_eq, &keys(128), &dev), want, "{arch}");
     }
 }
@@ -389,10 +373,8 @@ fn qsa_dense_rows_scoping() {
     });
     let ms_ok = |specs: &[&str]| {
         let sz = [(Seqs, 64), (Context, 256), (Rows, 64)];
-        has_step(
-            &lower(&g_ms, 0, &sz, &common::with_knobs(&base, specs)).unwrap(),
-            STEP,
-        )
+        let dev = common::with_knobs(&base, specs);
+        has_step(&lower(&g_ms, 0, &sz, &dev).unwrap(), STEP)
     };
     let ms1 = format!("{STEP}:min_slot_rows=1");
     assert!(!ms_ok(&[]) && ms_ok(&[&ms1]));
@@ -447,18 +429,11 @@ fn run_ragged_parity(
     (seed, tol): (u64, f32),
 ) {
     let (rows, g, mut rng) = (at.0.len(), ragged_qsa_graph(spec), Noise(seed));
-    let sizes = [
-        (Seqs, spec.batch[0]),
-        (Context, spec.batch[1]),
-        (Rows, rows as u64),
-    ];
-    let (kn, h) = (rng.scaled(&[16], false, 0.5), spec.dims[0] as usize);
-    let mut ins = qsa_inputs(
-        [h, spec.dims[1] as usize, spec.dims[2] as usize],
-        at,
-        [0.4; 3],
-        &mut rng,
-    );
+    let [seqs, ctx, ..] = spec.batch;
+    let sizes = [(Seqs, seqs), (Context, ctx), (Rows, rows as u64)];
+    let kn = rng.scaled(&[16], false, 0.5);
+    let [h, kh, d] = [0, 1, 2].map(|i| spec.dims[i] as usize);
+    let mut ins = qsa_inputs([h, kh, d], at, [0.4; 3], &mut rng);
     if spec.sink_mode > 0 {
         let sh = if spec.sink_mode == 1 {
             vec![h]

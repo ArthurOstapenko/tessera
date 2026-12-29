@@ -461,15 +461,8 @@ fn packed_prefill() {
     let raw = common::kept_graph_seqs(2, Causal, 256, 128, 128, false);
     let g = tessera_testkit::graphs::with_bf16_x(raw);
     let pins = Pins::default().kept(NVFP4_FORM).outputs(BF16_FORM);
-    let d = Device::default()
-        .on(common::igpu())
-        .with_compute(Compute::Bf16)
-        .pinned(pins);
+    let d = common::rocm::dev_on(&common::igpu(), pins).with_compute(Compute::Bf16);
     let plan = lower(&g, 0, &[(Context, 256), (Rows, 128)], &d).unwrap();
-    check(
-        &plan,
-        &[Uses("cuda_flash_sunk_v2_128_nvfp4_xbf16_ybf16")],
-        "cuda",
-        "NVFP4",
-    );
+    let want = [Uses("cuda_flash_sunk_v2_128_nvfp4_xbf16_ybf16")];
+    check(&plan, &want, "cuda", "NVFP4");
 }

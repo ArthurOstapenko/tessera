@@ -2,7 +2,8 @@
 
 mod common;
 
-use common::{close, f32_port, live, live_platform, test_platform, u32_port};
+use common::rocm::dev_on;
+use common::{close, f32_port, live, live_platform, qsa_cfg, run_step, test_platform, u32_port};
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_rocm_kernels as _;
@@ -10,7 +11,7 @@ use tessera_rocm_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Qsa, Role, TensorType};
+use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{
     BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, Load as Stored, NVFP4_FORM,
@@ -74,35 +75,18 @@ fn build_listed_graph(seqs: u64, ctx: u64, picks: u64, qsa_budget: Option<u32>) 
             by,
         );
         let bk = m.kept(TensorType::new([Seqs, Context, bd], DType::F32));
-        let op = Qsa {
-            compress: 4,
-            budget,
-            rotary: 64,
-            theta: 1e4,
-            eps: 1e-6,
-            ragged: false,
-            mrope: None,
-            block_cache: None,
-        };
+        let op = qsa_cfg(4, budget, 64);
         m.qsa_rows_mrope_cached(op, [&e[5], &ik, &kn], by, None, &bk)
     } else {
         e[5].clone()
     };
-    let out = m.attend_rows(
-        Mask::Causal,
-        256.0f32.sqrt().recip(),
-        [&e[0], &ka, &va],
-        by,
-        Some(&ids),
-    );
+    let scale = 256.0f32.sqrt().recip();
+    let out = m.attend_rows(Mask::Causal, scale, [&e[0], &ka, &va], by, Some(&ids));
     m.finish([(Role::Logits, &out)])
 }
 
 fn listed(plan: &tessera_lower::Plan) -> &tessera_lower::Step {
-    plan.steps
-        .iter()
-        .find(|s| s.rule == "listed_gqa_rocm")
-        .unwrap()
+    common::rule_step(plan, "listed_gqa_rocm", None)
 }
 
 #[test]
@@ -118,18 +102,12 @@ fn rocm_listed_selection() {
         (INT4_FORM, "int4"),
         (NVFP4_FORM, "nvfp4"),
     ] {
-        let mut dev = Device::default()
-            .on(plat.clone())
-            .pinned(Pins::default().kept(kv_form));
+        let mut dev = dev_on(&plat, Pins::default().kept(kv_form));
         let gqa_e = format!("rocm_listed_gqa_v2_256_{suffix}");
         let grp_e = format!("rocm_listed_grp_v2_256_{suffix}");
         assert_eq!(&*listed(&low(&plain, &dev)).kernel.entry(), gqa_e);
         assert_eq!(&*listed(&low(&qsa, &dev)).kernel.entry(), grp_e);
-        let mut dev_off = dev.clone();
-        dev_off
-            .knobs
-            .parse("listed_gqa_rocm:grp_max_ratio=0")
-            .unwrap();
+        let dev_off = common::with_knobs(&dev, &["listed_gqa_rocm:grp_max_ratio=0"]);
         assert_eq!(&*listed(&low(&qsa, &dev_off)).kernel.entry(), gqa_e);
         if suffix == "fp8" {
             let ro = Backend::Rocm;
@@ -176,9 +154,7 @@ fn rocm_listed_parity() {
     };
     let mut rng = Noise(0x95A0_E256);
     for (kv_form, q_form, _, tol) in PARITY_CASES {
-        let dev = Device::default()
-            .on(live.clone())
-            .pinned(Pins::default().kept(kv_form));
+        let dev = dev_on(&live, Pins::default().kept(kv_form));
         let plan = lower(&g, 0, &[(Context, 160), (Rows, 24)], &dev).unwrap();
         let e = listed(&plan).kernel.entry();
         assert!(e.starts_with("rocm_listed_gqa_v2_256_"));
@@ -205,16 +181,10 @@ fn rocm_listed_parity() {
                 Tensor::u32(vec![rows, 96], ids),
             ];
             let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = runner.run(&views).unwrap().remove(0);
+            let got = run_step(runner.as_mut(), &inputs);
             let tag = format!("listed gqa kv={} step={step}", kv_form.name());
-            close(
-                got.floats().unwrap(),
-                want[0].floats().unwrap(),
-                tol,
-                0.999,
-                &tag,
-            );
+            let (gv, wv) = (got.floats().unwrap(), want[0].floats().unwrap());
+            close(gv, wv, tol, 0.999, &tag);
         }
     }
 }
@@ -228,9 +198,7 @@ fn rocm_listed_grp_parity() {
     let mut rng = Noise(0x95A0_6256);
     let kn_t = draw_quant(vec![128], &mut rng, F32_FORM);
     for (kv_form, q_form, idx_form, tol) in PARITY_CASES {
-        let dev = Device::default()
-            .on(live.clone())
-            .pinned(Pins::default().kept(kv_form));
+        let dev = dev_on(&live, Pins::default().kept(kv_form));
         for interleaved in [false, true] {
             let plan = lower(&g, 0, &[(Context, 160), (Rows, 20)], &dev).unwrap();
             let e = listed(&plan).kernel.entry();
@@ -240,17 +208,10 @@ fn rocm_listed_grp_parity() {
             let mut store = Store::default();
             for step in 0..4usize {
                 let rows = 20usize;
-                let (slots, pos): (Vec<u32>, Vec<u32>) = if interleaved {
-                    (
-                        (0..rows).map(|r| (r % 2) as u32).collect(),
-                        (0..rows).map(|r| (step * 10 + r / 2) as u32).collect(),
-                    )
-                } else {
-                    (
-                        vec![0u32; rows],
-                        (0..rows).map(|r| (step * rows + r) as u32).collect(),
-                    )
-                };
+                // Two slots in turn, or slot 0 alone.
+                let (n, per) = if interleaved { (2, 10) } else { (1, rows) };
+                let slots: Vec<u32> = (0..rows).map(|r| (r % n) as u32).collect();
+                let pos: Vec<u32> = (0..rows).map(|r| (step * per + r / n) as u32).collect();
                 let inputs = [
                     draw_quant(vec![rows, 16, 256], &mut rng, F32_FORM),
                     draw_quant(vec![rows, 2, 256], &mut rng, q_form),
@@ -262,19 +223,11 @@ fn rocm_listed_grp_parity() {
                 ];
                 let want =
                     run_kept(&g, std::slice::from_ref(&kn_t), &mut store, 0, &inputs).unwrap();
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = runner.run(&views).unwrap().remove(0);
-                let tag = format!(
-                    "listed grp kv={} inter={interleaved} step={step}",
-                    kv_form.name()
-                );
-                close(
-                    got.floats().unwrap(),
-                    want[0].floats().unwrap(),
-                    tol,
-                    0.999,
-                    &tag,
-                );
+                let got = run_step(runner.as_mut(), &inputs);
+                let kv = kv_form.name();
+                let tag = format!("listed grp kv={kv} inter={interleaved} step={step}");
+                let (gv, wv) = (got.floats().unwrap(), want[0].floats().unwrap());
+                close(gv, wv, tol, 0.999, &tag);
             }
         }
     }

@@ -36,10 +36,7 @@ fn packed_graph(heads: u64, kv_heads: u64, width: u64, causal: bool) -> Graph {
         Dim::fixed(HeadDim, width),
     ];
     let m = Model::new(dims);
-    let p = |h| Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, h, HeadDim], DType::F32),
-    };
+    let p = |h| common::f32_port(&[Rows, h, HeadDim]);
     let [q, k, v, b] = m.entry(
         EntryKind::Forward,
         [p(Heads), p(KvHeads), p(KvHeads), bport()],
@@ -123,17 +120,6 @@ fn packed_gpu_selection() {
         (16, 16, 72, false),
         (4, 2, 16, true),
     ];
-    for (be, arch, want) in [
-        ("cuda", "sm_120", "flash_packed_cuda"),
-        ("rocm", "gfx1151", "flash_packed_rocm"),
-    ] {
-        let dev = Device::default()
-            .on(mock_gpu(be, arch))
-            .with_compute(Compute::Bf16);
-        for &(h, hk, d, c) in &cases {
-            check_single(&packed_graph(h, hk, d, c), 128, &dev, want);
-        }
-    }
     for (be, arch, want, backend) in [
         ("cuda", "sm_120", "flash_packed_cuda", Backend::Cuda),
         ("rocm", "gfx1151", "flash_packed_rocm", Backend::Rocm),
@@ -141,6 +127,9 @@ fn packed_gpu_selection() {
         let dev = Device::default()
             .on(mock_gpu(be, arch))
             .with_compute(Compute::Bf16);
+        for &(h, hk, d, c) in &cases {
+            check_single(&packed_graph(h, hk, d, c), 128, &dev, want);
+        }
         for (dt, pins) in [(DType::F32, Pins::default()), (DType::Bf16, bf16_pins())] {
             let g = fused_qkv_graph(16, 72, false, dt);
             let plan = check_single(&g, 128, &dev.clone().pinned(pins), want);
@@ -304,12 +293,8 @@ fn packed_launch_bounds_knobs() {
     assert_eq!(bare_bounds(packed_rocm_source(32), Backend::Rocm), 0);
     let (g16, g128) = (packed_graph(4, 2, 16, true), packed_graph(16, 8, 128, true));
     let tuned = |be, arch, spec: &[&str]| {
-        common::with_knobs(
-            &Device::default()
-                .on(mock_gpu(be, arch))
-                .with_compute(Compute::Bf16),
-            spec,
-        )
+        let dev = Device::default().on(mock_gpu(be, arch));
+        common::with_knobs(&dev.with_compute(Compute::Bf16), spec)
     };
     let (cu_base, ro_base) = (tuned("cuda", "sm_120", &[]), tuned("rocm", "gfx1151", &[]));
     common::assert_bad_knobs(

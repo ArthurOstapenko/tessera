@@ -194,10 +194,8 @@ fn paged_host_kv_bindings() {
         assert!(toks.iter().all(|t| s.contains(t)));
     }
     let mk = |be, arch, kib: usize, c, p| {
-        let mut d = Device::guess(&Settings::default())
-            .on(common::test_platform(be, arch, kib << 10))
-            .with_compute(c)
-            .pinned(p);
+        let plat = common::test_platform(be, arch, kib << 10);
+        let mut d = common::rocm::guess_on(plat, p).with_compute(c);
         d.kept = &kept::PAGED16;
         d
     };
