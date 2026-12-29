@@ -139,7 +139,7 @@ crate_test_limits = [
     { path = "frontend/comm/", max = 36, reason = "Measured 36. Target 15." },
     { path = "frontend/command/", max = 19, reason = "Measured 19. Target 15." },
     { path = "frontend/eval/", max = 5, reason = "Frozen at measured 5. Target 15." },
-    { path = "frontend/exlr8/", max = 35, reason = "Measured 35 with tests moved from frontend/checkpoint. Target 15." },
+    { path = "frontend/exlr8/", max = 34, reason = "Measured 34. Target 15." },
     { path = "frontend/grammar/", max = 35, reason = "Measured 35. Target 15." },
     { path = "frontend/http/", max = 23, reason = "Measured 23. Target 15." },
     { path = "frontend/loopguard/", max = 24, reason = "Measured 24. Target 15." },

@@ -1,22 +1,19 @@
 use crate::Release;
 use crate::testing::{
-    Tensor, f32t, floats, halves, i64s, opened, record, trellis_record, write_meta,
+    Tensor, f32t, floats, halves, i64s, opened, record, trellis_record, write_meta, write_overlay,
 };
 use std::path::Path;
 use tessera_checkpoint::Offer;
 use tessera_testkit::Scratch;
 
 fn wf(dir: &Path, stem: &str, meta: &[(&str, &str)], name: &str, vs: &[f32]) {
-    write_meta(
-        &dir.join(format!("{stem}.safetensors")),
-        meta,
-        &[f32t(name, vs)],
-    );
+    let path = dir.join(format!("{stem}.safetensors"));
+    write_meta(&path, meta, &[f32t(name, vs)]);
 }
 
 #[test]
 fn slices_cache_invalidates() {
-    let d = tessera_testkit::Scratch::new("exlr8-cache");
+    let d = Scratch::new("exlr8-cache");
     wf(&d, "dense/exlr8-vocab", &[], "norm.weight", &[1.0, 2.0]);
     wf(&d, "dense/exlr8-dense-000", &[], "a.weight", &[1.0, 2.0]);
     let r = opened(&d);
@@ -31,7 +28,7 @@ fn slices_cache_invalidates() {
 
 #[test]
 fn dense_vocab_prefix() {
-    let d = tessera_testkit::Scratch::new("exlr8-vocab-pfx");
+    let d = Scratch::new("exlr8-vocab-pfx");
     write_meta(
         &d.join("dense/exlr8-vocab.safetensors"),
         &[("format", "exlr8-v2"), ("hf_names", "{}")],
@@ -54,7 +51,7 @@ fn dense_vocab_prefix() {
 #[test]
 fn exlr8_raw_span_inode() {
     use tessera_engine::kv::file_at::FileExt;
-    let d = tessera_testkit::Scratch::new("exlr8-raw-span");
+    let d = Scratch::new("exlr8-raw-span");
     let a: Vec<u8> = (0..16u8).map(|b| b.wrapping_add(1)).collect();
     let b: Vec<u8> = (0..16u8).map(|b| b.wrapping_add(33)).collect();
     let path = d.join("dense/exlr8-vocab.safetensors");
@@ -74,13 +71,7 @@ fn exlr8_raw_span_inode() {
         ],
     );
     let qm = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
-    wf(
-        &d,
-        "manifests/exlr8-manifest-q",
-        &qm,
-        "vocab.c.scale",
-        &[1.0, 1.0],
-    );
+    write_overlay(&d, "q", &qm, &[f32t("vocab.c.scale", &[1.0, 1.0])]);
     let r = opened(&d).manifest("q").unwrap();
     let exp = ("BF16", vec![2, 4], 16);
     // Record-backed BF16 resolves through .bf16.
@@ -104,23 +95,17 @@ fn exlr8_raw_span_inode() {
 
 #[test]
 fn dense_layer_full_names() {
-    let d = tessera_testkit::Scratch::new("exlr8-dense-full-names");
+    let d = Scratch::new("exlr8-dense-full-names");
     let m = [("tensor_prefix", "model.layers.")];
     let (l0, l1) = ("model.layers.0.norm.weight", "model.layers.1.norm.weight");
-    let b0 = "model.layers.0.mlp.fc1.bias";
-    wf(
-        &d,
-        "dense/exlr8-vocab",
-        &m,
-        "model.norm.weight",
-        &[1.0, 2.0],
-    );
+    let (b0, vn) = ("model.layers.0.mlp.fc1.bias", "model.norm.weight");
+    wf(&d, "dense/exlr8-vocab", &m, vn, &[1.0, 2.0]);
     let dense0 = [f32t(l0, &[3.0, 4.0]), f32t(b0, &[9.0, 10.0])];
     write_meta(&d.join("dense/exlr8-dense-000.safetensors"), &m, &dense0);
     wf(&d, "dense/exlr8-dense-001", &m, l1, &[5.0, 6.0]);
     let r = opened(&d);
     let ns: Vec<String> = r.slices().into_iter().map(|s| s.name).collect();
-    for w in ["model.norm.weight", l0, l1] {
+    for w in [vn, l0, l1] {
         assert!(ns.iter().any(|n| n == w));
     }
     assert!(ns.iter().all(|n| !n.contains("model.layers.0.model.")));
@@ -128,10 +113,8 @@ fn dense_layer_full_names() {
     assert_eq!(r.floats(l1).unwrap(), [5.0, 6.0]);
     assert!(r.raw_span(l0).unwrap().is_some());
     // Override targets full name and keeps `.bias` un-suffixed.
-    let qm = [
-        ("format", "exlr8-v4-manifest"),
-        ("manifest", r#"{"dense":{"0":{"mlp.fc1":4}}}"#),
-    ];
+    let fc1 = r#"{"dense":{"0":{"mlp.fc1":4}}}"#;
+    let qm = [("format", "exlr8-v4-manifest"), ("manifest", fc1)];
     let ovn = "dense.L000.model.layers.0.norm.weight";
     wf(&d, "manifests/exlr8-manifest-ov", &qm, ovn, &[7.0, 8.0]);
     let h = opened(&d).manifest("ov").unwrap();
@@ -159,13 +142,9 @@ fn trellis_shape_noted() {
         ("t.suh", "F16", vec![0], Vec::new()),
         ("t.svh", "F16", vec![1], halves(&[1.0])),
     ];
-    let notes = opened(&release_with("exlr8-bad-trellis", &ts))
-        .notes()
-        .join("\n");
-    assert!(
-        notes.contains("t.trellis [1, 16] does not fit a [1, 0] matrix"),
-        "{notes}"
-    );
+    let notes = opened(&release_with("exlr8-bad-trellis", &ts)).notes();
+    let want = "t.trellis [1, 16] does not fit a [1, 0] matrix";
+    assert!(notes.join("\n").contains(want), "{notes:?}");
 }
 
 #[test]
@@ -175,14 +154,10 @@ fn short_fp8_scale_errs() {
         ("r.fp8", "U8", vec![2, 4], vec![0x38; 8]),
         f32t("r.scale", &[1.0]),
     ];
-    let err = opened(&release_with("exlr8-short-scale", &ts))
-        .floats("model.r.weight")
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("8 fp8 codes and 1 scales do not fit [2, 4]"),
-        "{err}"
-    );
+    let d = release_with("exlr8-short-scale", &ts);
+    let err = opened(&d).floats("model.r.weight").unwrap_err().to_string();
+    let want = "8 fp8 codes and 1 scales do not fit [2, 4]";
+    assert!(err.contains(want), "{err}");
 }
 
 #[test]
@@ -199,16 +174,10 @@ fn dense_shard_noted() {
     let d = release_with("exlr8-bad-dense", &[]);
     std::fs::write(d.join("dense/exlr8-dense-001.safetensors"), b"bad").unwrap();
     let r = opened(&d);
-    assert!(
-        r.slices()
-            .iter()
-            .any(|s| s.name == "model.layers.0.a.weight")
-    );
-    let notes = r.notes().join("\n");
-    assert!(
-        notes.contains("dense/exlr8-dense-001.safetensors: "),
-        "{notes}"
-    );
+    let a0 = "model.layers.0.a.weight";
+    let want = "dense/exlr8-dense-001.safetensors: ";
+    assert!(r.slices().iter().any(|s| s.name == a0));
+    assert!(r.notes().join("\n").contains(want), "{:?}", r.notes());
 }
 
 #[test]
@@ -219,10 +188,8 @@ fn rows_past_end_err() {
         ("b.scale", "F32", vec![1, 1], floats(&[1.0])),
     ];
     let r = opened(&release_with("exlr8-rows-past-end", &ts));
-    assert_eq!(r.packed("model.b.weight", Some((1, 1))).unwrap().len(), 256);
-    let err = r
-        .packed("model.b.weight", Some((1, 2)))
-        .unwrap_err()
-        .to_string();
+    let b = "model.b.weight";
+    assert_eq!(r.packed(b, Some((1, 1))).unwrap().len(), 256);
+    let err = r.packed(b, Some((1, 2))).unwrap_err().to_string();
     assert!(err.contains("rows 1..+2 of 128 past 256 elements"), "{err}");
 }

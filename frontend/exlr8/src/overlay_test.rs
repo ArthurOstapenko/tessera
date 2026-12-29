@@ -12,6 +12,7 @@ use tessera_checkpoint::{File, Offer, Stored};
 use tessera_engine::block::{INT4_G32, INT8_G64, MXFP8, Q8_0};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis;
+use tessera_testkit::Scratch;
 const EMPTY: [(&str, &str); 2] = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
 fn check_xxh64_vectors() {
     let h: Vec<u8> = (0..100).map(|i| ((i * 37 + 11) % 256) as u8).collect();
@@ -438,7 +439,7 @@ fn check_malformed_record(dir: &Path) {
 }
 #[test]
 fn overlay_manifest() {
-    let dir = tessera_testkit::scratch(&format!("{}-overlay-exlr8", std::process::id()));
+    let dir = Scratch::new("overlay-exlr8");
     let main = dir.join("main");
     check_xxh64_vectors();
     check_overlay_dense(&main);
@@ -453,7 +454,6 @@ fn overlay_manifest() {
     check_vocab_override(&dir.join("vocab-ov"));
     check_vocab_compose(&dir.join("vocab-compose"));
     check_dense_overrides(&dir.join("dense-ov"));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 fn check_vocab_override(dir: &Path) {
     make_overlay_release(dir);
@@ -483,10 +483,8 @@ fn check_vocab_override(dir: &Path) {
     assert_eq!(lay.floats("model.norm.weight").unwrap(), [-1.0; 4]);
     assert_eq!(lay.floats("lm_head.weight").unwrap(), [-1.0; 4]);
     assert_eq!(lay.floats("model.layers.0.norm.weight").unwrap(), [2.0; 4]);
-    let m = exlr8::open_manifest_vocab(dir, Some("vnorm"), Some(&ov_path))
-        .err()
-        .unwrap()
-        .to_string();
+    let m = exlr8::open_manifest_vocab(dir, Some("vnorm"), Some(&ov_path));
+    let m = m.err().unwrap().to_string();
     assert!(m.contains("conflict") && m.contains("norm.weight"), "{m}");
     use sha2::Digest as _;
     let raw = std::fs::read(&ov_path).unwrap();
@@ -498,10 +496,8 @@ fn check_vocab_override(dir: &Path) {
     std::fs::write(&sc, format!("{got}  alt-vocab.safetensors\n")).unwrap();
     exlr8::verify_sha256(&ov_path, &got, Some(&sc)).unwrap();
     let bad = "0".repeat(64);
-    assert_eq!(
-        exlr8::match_sha256(&ov_path, &[&bad, &got], Some(&sc)).unwrap(),
-        got
-    );
+    let hit = exlr8::match_sha256(&ov_path, &[&bad, &got], Some(&sc));
+    assert_eq!(hit.unwrap(), got);
     let sc_bad = dir.join("alt-bad.sha256");
     std::fs::write(&sc_bad, format!("{bad}  alt-vocab.safetensors\n")).unwrap();
     assert!(exlr8::match_sha256(&ov_path, &[&bad, &got], Some(&sc_bad)).is_err());
@@ -511,14 +507,9 @@ fn check_vocab_override(dir: &Path) {
     let bf_rel = "dense/bf16/exlr8-vocab.safetensors";
     write(&dir.join(bf_rel), &vt);
     write_manifest(dir, "bf16m", r#"{"dense":["bf16"]}"#);
-    assert_eq!(
-        exlr8::vocab_file(dir, Some("bf16m")).unwrap().unwrap().0,
-        bf_rel
-    );
-    assert_eq!(
-        exlr8::vocab_file(dir, Some("layer0")).unwrap().unwrap().0,
-        "dense/exlr8-vocab.safetensors"
-    );
+    let vocab = |m| exlr8::vocab_file(dir, Some(m)).unwrap().unwrap().0;
+    assert_eq!(vocab("bf16m"), bf_rel);
+    assert_eq!(vocab("layer0"), "dense/exlr8-vocab.safetensors");
 }
 fn check_vocab_compose(dir: &Path) {
     let (fd, out, inp) = (dir.join("fp8_row"), 16usize, 256usize);
@@ -709,11 +700,8 @@ fn check_int8(dir: &Path) {
     write(&dir.join("dense/exlr8-vocab.safetensors"), &[]);
     let release = opened(dir);
     let (slices, file) = (release.slices(), File::open(&layer).unwrap());
-    assert!(
-        slices
-            .iter()
-            .all(|s| !s.name.ends_with(".q8") && !s.name.ends_with(".s8"))
-    );
+    let coded = |n: &str| n.ends_with(".q8") || n.ends_with(".s8");
+    assert!(!slices.iter().any(|s| coded(&s.name)));
     let forms: [&dyn Form; 3] = [&INT8_G64, &Q8_0, &INT8_G64];
     for (((name, [_, inp, _], _), w), form) in mats.iter().zip(&want).zip(forms) {
         let full = format!("model.layers.0.{name}.weight");

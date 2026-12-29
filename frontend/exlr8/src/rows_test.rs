@@ -1,9 +1,10 @@
 use crate::experts_test::form_name;
 use crate::testing::{Tensor, f16t, halves, i64s, opened, ramp, write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tessera_checkpoint::Offer;
 use tessera_engine::storage::Form;
 use tessera_engine::trellis;
+use tessera_testkit::Scratch;
 
 const E: usize = 2;
 const HIDDEN: usize = 2048;
@@ -98,16 +99,10 @@ fn expected(side: u32, experts: &[usize], [first, count]: [usize; 2]) -> Vec<u8>
     bytes
 }
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-rows-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
-
 /// A row-form down reads whole, by expert, by row range.
 #[test]
 fn rows_read() {
-    let dir = scratch("read");
+    let dir = Scratch::new("exlr8-rows-read");
     for (map, flag) in [(1, trellis::ROW_MAP), (0, 0)] {
         put_layer(&dir, map, &widths());
         let side = trellis::ROW_SIDE | flag;
@@ -140,13 +135,12 @@ fn rows_read() {
         let last = expected(side, &[0], [128, 128]).len();
         assert_eq!(sized([0, 1], [128, 128]), Some(last));
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Unsupported row layers are refused.
 #[test]
 fn rows_refused() {
-    let dir = scratch("refused");
+    let dir = Scratch::new("exlr8-rows-refused");
     let mut uneven = widths();
     uneven[FFN + 200] = 2 + (uneven[FFN + 200] - 1) % 5;
     let mut wide = widths();
@@ -159,5 +153,4 @@ fn rows_refused() {
     let r = opened(&dir).width(4);
     assert!(r.packed_axes(DOWN, (1, 2), (2, 0, 128)).is_err());
     assert!(r.packed_axes(DOWN, (0, 1), (2, 256, 128)).is_err());
-    std::fs::remove_dir_all(dir).unwrap();
 }

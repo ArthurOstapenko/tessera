@@ -1,6 +1,6 @@
 use crate::testing::{
-    Entry, Tensor, bf16_bytes, halves, ramp, refs, trellis_record, write, write_manifest,
-    write_meta,
+    Entry, Tensor, bf16_bytes, halves, ramp, refs, trellis_entries, trellis_record, write,
+    write_manifest, write_meta,
 };
 use std::path::Path;
 use tessera_checkpoint::Offer;
@@ -94,40 +94,25 @@ fn write_hybrid(nat_dir: &Path, ov_dir: &Path, vocab: bool) {
     }
     let e = "layers.5.experts.0.w1";
     nat.push((format!("{e}.weight"), "U8", vec![128, 64], ramp(8192, 7)));
-    nat.push((
-        format!("{e}.weight_scale"),
-        "U8",
-        vec![128, 4],
-        vec![127; 512],
-    ));
-    write(
-        &nat_dir.join("consolidated-00001-of-00001.safetensors"),
-        &refs(&nat),
-    );
+    let scale = format!("{e}.weight_scale");
+    nat.push((scale, "U8", vec![128, 4], vec![127; 512]));
+    let file = "consolidated-00001-of-00001.safetensors";
+    write(&nat_dir.join(file), &refs(&nat));
     let (m, s) = ([("tensor_prefix", "layers.")], halves(&[0.5; 128]));
     let b = "dense-000|attention.wq:4:.pmcgx:12 dense-005|shared_experts.w1:4:.mul1:13 dense-007|attention.wq.k3:3:.pmcgx:14,attention.wq.k4:4:.pmcgx:15,attention.wv:3:.pmcgx:16";
-    let p = if vocab {
-        format!("vocab|output:4:.pmcgx:11 {b}")
-    } else {
-        b.into()
-    };
+    let v = "vocab|output:4:.pmcgx:11 ";
+    let p = format!("{}{b}", if vocab { v } else { "" });
     for item in p.split_whitespace() {
         let (tag, specs) = item.split_once('|').unwrap();
         let mut xs = Vec::new();
         for sp in specs.split(',') {
             let f: Vec<&str> = sp.split(':').collect();
             let (nm, k, sd) = (f[0], f[1].parse().unwrap(), f[3].parse().unwrap());
-            let (n, tk) = (2048 * (k as usize), format!("{nm}.trellis{}", f[2]));
-            xs.push((format!("{nm}.record"), "I64", vec![8], trellis_record(k)));
-            xs.push((tk, "U8", vec![1, n], ramp(n, sd)));
-            xs.push((format!("{nm}.suh"), "F16", vec![128], s.clone()));
-            xs.push((format!("{nm}.svh"), "F16", vec![128], s.clone()));
+            let (n, tk) = (2048 * (k as usize), format!("trellis{}", f[2]));
+            xs.extend(trellis_entries(nm, trellis_record(k), &tk, ramp(n, sd), &s));
         }
-        write_meta(
-            &ov_dir.join(format!("dense/exlr8-{tag}.safetensors")),
-            &m,
-            &refs(&xs),
-        );
+        let path = ov_dir.join(format!("dense/exlr8-{tag}.safetensors"));
+        write_meta(&path, &m, &refs(&xs));
     }
     let man = r#"{"dense":{"5":{"shared_experts.w1":4},"7":{"attention.wq":3}}}"#;
     write_manifest(ov_dir, "mixk", man);
@@ -151,16 +136,13 @@ fn dense_overlay_modes() {
     let d = Scratch::new("exlr8-hybrid-mistral5");
     write_hybrid(&d, &d, true);
     let o1 = tessera_checkpoint::open(&d, Some("mixk")).unwrap();
-    chk(
-        &*o1,
-        &format!("output=trellis_k4_pmcgx_rot {tail}"),
-        &format!("output {pk}"),
-    );
+    let with = |form: &str| format!("output={form} {tail}");
+    chk(&*o1, &with("trellis_k4_pmcgx_rot"), &format!("output {pk}"));
     let r = crate::open_manifest(&d, Some("mixk")).unwrap();
     assert!(r.raw_location("tok_embeddings.weight").unwrap().is_some());
     std::fs::remove_file(d.join("dense/exlr8-vocab.safetensors")).unwrap();
     let o2 = tessera_checkpoint::open(&d, Some("mixk")).unwrap();
-    chk(&*o2, &format!("output=bf16 {tail}"), pk);
+    chk(&*o2, &with("bf16"), pk);
     let (base, ov) = (Scratch::new("exlr8-base"), Scratch::new("exlr8-ov"));
     let (emp, mix, vonly) = (
         Scratch::new("exlr8-emp"),
@@ -171,7 +153,7 @@ fn dense_overlay_modes() {
     assert!(!crate::is_release(&base) && crate::is_release(&ov));
     let b0 = tessera_checkpoint::open(&base, None).unwrap();
     let sep = crate::overlay_dense(b0, &ov, Some("mixk")).unwrap();
-    chk(&*sep, &format!("output=bf16 {tail}"), pk);
+    chk(&*sep, &with("bf16"), pk);
     write_hybrid(&Scratch::new("exlr8-mix-b"), &mix, true);
     write_hybrid(&Scratch::new("exlr8-vo-b"), &vonly, true);
     for e in std::fs::read_dir(vonly.join("dense")).unwrap() {

@@ -1,12 +1,13 @@
 use crate::Release;
 use crate::testing::{
-    Entry, Tensor, f16t, f32t, flip_tensor_byte, floats, halves, i64s, opened, ramp, record, refs,
-    u64s, write, write_manifest, write_meta, xxh64,
+    Entry, Tensor, f16t, f32t, flip_tensor_byte, floats, halves, i64s, opened, ramp, refs,
+    trellis_entries, trellis_record, u64s, write, write_manifest, write_meta, xxh64,
 };
 use std::path::Path;
 use tessera_checkpoint::{File, Offer, Stored};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis;
+use tessera_testkit::Scratch;
 
 const ENDS: [&str; 6] = [
     "gate.su_block",
@@ -173,10 +174,7 @@ fn check_axis_slicing(dir: &Path) {
     write(&big.join("experts/exlr8-layer-001.index.safetensors"), &idx);
     let big_set = ramp(2 * 128 * 256 * 3 / 8, 13);
     let k3_path = big.join("experts/exlr8-layer-001.k3.safetensors");
-    let both = [
-        codes("trellis.gate".into(), &big_set),
-        codes("trellis.down".into(), &big_set),
-    ];
+    let both = ["gate", "down"].map(|p| codes(format!("trellis.{p}"), &big_set));
     write(&k3_path, &refs(&both));
     let brel = opened(&big).width(3);
     let bg = "model.layers.1.mlp.experts.gate.weight";
@@ -448,7 +446,7 @@ fn check_overlay_experts(dir: &Path) {
 }
 #[test]
 fn experts_and_manifests() {
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-experts", std::process::id()));
+    let dir = Scratch::new("exlr8-experts");
     check_single_width(&dir.join("single"));
     check_axis_slicing(&dir.join("axis"));
     check_manifest_widths(&dir.join("manifest"));
@@ -457,12 +455,11 @@ fn experts_and_manifests() {
     check_missing_codes(&dir.join("missing"));
     check_overlay_experts(&dir.join("overlay"));
     crate::release_test::check_shared_layout_diagnostics(&dir.join("diag"));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 /// A lone dense file's common layer stem names the experts.
 #[test]
 fn single_file_prefix() {
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-single", std::process::id()));
+    let dir = Scratch::new("exlr8-single");
     let lm = "model.language_model.layers.";
     let (norm0, norm1) = (format!("{lm}0.norm.weight"), format!("{lm}1.norm.weight"));
     let mults = format!("{lm}1.ple.ple_embedding.layer_multipliers");
@@ -482,7 +479,6 @@ fn single_file_prefix() {
     assert!(names.contains(&gate), "{names:?}");
     assert_eq!(release.i64s(&mults).unwrap(), [3, -5, 7]);
     assert_eq!(release.floats("mtp.layers.0.norm.weight").unwrap(), [3.0]);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 /// Half-integer routed width (`k1p5`) with distinct shared FFN at `k2`.
 #[test]
@@ -494,7 +490,7 @@ fn half_width_shared_ffn() {
 /// `half_width_shared_ffn` with codes in `book`.
 fn half_width_book(book: &str) {
     let form = |k: &str| format!("trellis_{k}_{}", book.replace('-', "_"));
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-kimi-{book}", std::process::id()));
+    let dir = Scratch::new(&format!("exlr8-kimi-{book}"));
     let lm = "language_model.model.layers.";
     put_vocab(&dir);
     let ln = format!("{lm}1.input_layernorm.weight");
@@ -555,13 +551,11 @@ fn half_width_book(book: &str) {
     let padded = opened(&dir).manifest("k2p5").unwrap();
     let err = padded.packed(&gate, None).unwrap_err();
     assert!(err.to_string().contains("natural k2p5 width"), "{err}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn non_gated_experts() {
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-2proj", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = Scratch::new("exlr8-2proj");
     let put = |p: &Path, sub: &str, ns: &str| {
         let ts: Vec<_> = ns.split_whitespace().map(|n| f32t(n, &[1.0; 2])).collect();
         write(&p.join(format!("dense/{sub}.safetensors")), &ts);
@@ -613,7 +607,6 @@ fn non_gated_experts() {
     }
     let up = "llm.model.layers.1.mlp.experts.up.weight";
     assert!(lr.packed(up, None).is_ok());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 /// Dense and routed/shared q7x weights load at each width.
 #[test]
@@ -623,19 +616,13 @@ fn q7x_widths() {
         ("k1", -104, 4, "1"),
         ("k1p25", -105, 5, "1.25"),
     ];
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-q7x", std::process::id()));
+    let dir = Scratch::new("exlr8-q7x");
     let (ddir, edir, side) = (dir.join("dense"), dir.join("exp"), halves(&[0.5; 128]));
     let mut owned = Vec::new();
     for (i, &(tag, width, k4, _)) in widths.iter().enumerate() {
-        let mut rec = record(1, 128, 128, 1);
-        rec[24..32].copy_from_slice(&width.to_le_bytes());
         let b = ramp(128 * 128 * k4 as usize / 32, 3 + 2 * i);
-        owned.extend([
-            (format!("{tag}.record"), "I64", vec![8], rec),
-            (format!("{tag}.trellis.q7x"), "U8", vec![1, b.len()], b),
-            (format!("{tag}.suh"), "F16", vec![128], side.clone()),
-            (format!("{tag}.svh"), "F16", vec![128], side.clone()),
-        ]);
+        let rec = trellis_record(width);
+        owned.extend(trellis_entries(tag, rec, "trellis.q7x", b, &side));
     }
     put(&ddir, "dense/exlr8-dense-000.safetensors", &refs(&owned));
     put_vocab(&ddir);
@@ -682,23 +669,16 @@ fn q7x_widths() {
         let sp = r.packed(&s_gate, None).unwrap();
         assert_eq!(&sp[trellis::HEAD..trellis::HEAD + sh.len()], &sh);
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn routed_compact_scales() {
     use tessera_engine::storage::{Block128F16, F16, named};
     assert_eq!(named("b128_f16").map(Form::name), Some("b128_f16"));
-    assert!(
-        (Block128F16.narrow(), Block128F16.packs()) == (true, false)
-            && Block128F16.offset(3 * 3584) == 168
-    );
-    assert!(
-        Block128F16
-            .share(&[0u8; 8], [2, 256, 1], [64, 64])
-            .is_none()
-    );
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-cs", std::process::id()));
+    let b = Block128F16;
+    assert!(b.narrow() && !b.packs() && b.offset(3 * 3584) == 168);
+    assert!(b.share(&[0u8; 8], [2, 256, 1], [64, 64]).is_none());
+    let dir = Scratch::new("exlr8-cs");
     write_dense_stubs(&dir, 2);
     let hi = 1.0f32 + 1.0 / 4096.0;
     let hi_row = |k: &str, w: usize| (k.into(), "F32", vec![2, w], floats(&vec![hi; 2 * w]));
@@ -724,10 +704,8 @@ fn routed_compact_scales() {
     let k2 = codes("trellis.gate".into(), &ramp(2 * n, 9));
     put_l1(&dir, "k2", &[k2]);
     let rel = Release::open(&dir).unwrap().width(3);
-    for (idx, leaf) in ["gate.su", "up.su", "down.sv", "gate.sv", "up.sv", "down.su"]
-        .into_iter()
-        .enumerate()
-    {
+    let leaves = ["gate.su", "up.su", "down.sv", "gate.sv", "up.sv", "down.su"];
+    for (idx, leaf) in leaves.into_iter().enumerate() {
         let (f, wf, wb): (&dyn Form, _, _) = if idx < 3 {
             (&Block128F16, "b128_f16", 8)
         } else {
@@ -739,26 +717,19 @@ fn routed_compact_scales() {
         let (w, u) = (f.unpack_all(&raw), rel.floats(&nm).unwrap());
         assert!(w.len() == u.len() && w.iter().zip(&u).all(|(a, b)| a.to_bits() == b.to_bits()));
         let e1 = f.share(&raw, [1, 2, 256], [1, 1]).unwrap();
-        let (tp1, g1) = (
-            rel.packed_axis(&nm, 1, (128, 128)).unwrap(),
-            rel.packed_axes(&nm, (1, 1), (1, 128, 128)).unwrap(),
-        );
+        let tp1 = rel.packed_axis(&nm, 1, (128, 128)).unwrap();
+        let g1 = rel.packed_axes(&nm, (1, 1), (1, 128, 128)).unwrap();
         assert_eq!(rel.packed_share(&nm, (1, 1)).unwrap(), e1);
         assert_eq!(Some(&tp1), f.share(&raw, [2, 256, 1], [128, 128]).as_ref());
         assert_eq!(Some(&g1), f.share(&e1, [1, 256, 1], [128, 128]).as_ref());
-        assert!(
-            tp1 != rel.packed_axis(&nm, 1, (0, 128)).unwrap()
-                && g1 != rel.packed_axes(&nm, (1, 1), (1, 0, 128)).unwrap()
-        );
+        assert_ne!(tp1, rel.packed_axis(&nm, 1, (0, 128)).unwrap());
+        assert_ne!(g1, rel.packed_axes(&nm, (1, 1), (1, 0, 128)).unwrap());
     }
     let f32_rel = Release::open(&dir).unwrap().width(2);
     for leaf in ["gate.su", "gate.sv"] {
         let nm = format!("model.layers.1.mlp.experts.{leaf}");
-        assert!(matches!(
-            f32_rel.packed(&nm, None),
-            Err(tessera_checkpoint::Error::DType(_))
-        ));
+        let packed = f32_rel.packed(&nm, None);
+        assert!(matches!(packed, Err(tessera_checkpoint::Error::DType(_))));
         assert_eq!(f32_rel.floats(&nm).unwrap()[0], hi);
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }

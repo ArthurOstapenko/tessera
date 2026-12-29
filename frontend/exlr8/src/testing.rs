@@ -213,6 +213,22 @@ pub(crate) fn trellis_record(k: i64) -> Vec<u8> {
     r
 }
 
+/// A trellis matrix: record, codes at `tag` and sides.
+pub(crate) fn trellis_entries(
+    stem: &str,
+    record: Vec<u8>,
+    tag: &str,
+    codes: Vec<u8>,
+    side: &[u8],
+) -> [Entry; 4] {
+    [
+        (format!("{stem}.record"), "I64", vec![8], record),
+        (format!("{stem}.{tag}"), "U8", vec![1, codes.len()], codes),
+        (format!("{stem}.suh"), "F16", vec![128], side.to_vec()),
+        (format!("{stem}.svh"), "F16", vec![128], side.to_vec()),
+    ]
+}
+
 /// Serves files under `root` until `/stop`.
 pub(crate) fn serve(root: PathBuf) -> (String, JoinHandle<()>) {
     serve_with(root, |_, _, _| {})
