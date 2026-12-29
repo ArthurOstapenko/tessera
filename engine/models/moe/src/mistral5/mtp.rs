@@ -1,6 +1,6 @@
 //! Native Mistral 5 headless MTP drafter step graphs.
 
-use super::parts::{LatentMoe, MistralExperts, MistralIndexer, MqaStep, SparseMqa};
+use super::parts::{LatentMoe, MistralExperts, MistralIndexer, MqaStep, SparseMqa, apply_latent};
 use super::{BlockSpec, Config, FfnKind, INDEX_DIM, MixerKind, Routed};
 use tessera_models_core::shared::{Steps, base_step_ports, part, port, rows};
 use tessera_trace::DimName::*;
@@ -147,7 +147,7 @@ fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let x_ffn = res.rms_norm(&w.ffn_norm, c.eps);
             let route_in = x_short.as_ref().unwrap_or(&x_ffn);
             let [y_ffn] = m.composite(Composite::Moe, || {
-                [w.moe.apply(&m, c, &x_ffn, route_in, false)]
+                [apply_latent(&w.moe, &m, c, &x_ffn, route_in, false)]
             });
             [res.add(&y_ffn)]
         });

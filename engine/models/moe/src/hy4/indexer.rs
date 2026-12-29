@@ -2,6 +2,7 @@
 
 use super::{Config, IDX_DIM, IDX_HEADS, IDX_NOPE, IDX_RATIO, Q_LATENT};
 use tessera_models_core::keys::{At, Keys};
+use tessera_models_core::shared::index_keys::score_index_keys;
 use tessera_models_core::shared::{Indexer, ROPE, cat, layer_norm, part};
 use tessera_trace::DimName::Hidden;
 use tessera_trace::{
@@ -137,7 +138,7 @@ pub(super) fn pick_standard(
     let by_head = w_proj
         .scale(scale)
         .reshape(cat(lead, [1u64.into(), IDX_HEADS.into()]));
-    crate::kimi_k31::score_index_keys(&q, &k, &by_head, lead, positions, step.is_some())
+    score_index_keys(&q, &k, &by_head, lead, positions, step.is_some())
 }
 
 pub(super) struct CompressedIndexer {

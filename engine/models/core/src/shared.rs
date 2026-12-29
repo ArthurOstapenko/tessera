@@ -3,6 +3,9 @@
 pub mod dflash_shard;
 #[cfg(test)]
 mod dflash_shard_test;
+pub mod entries;
+pub mod experts;
+pub mod index_keys;
 pub mod preset;
 pub mod rope_scale;
 #[cfg(test)]
