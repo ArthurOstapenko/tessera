@@ -1,40 +1,9 @@
+use super::runner_test::{Mem, push};
 use super::*;
 use std::collections::HashSet;
 use tessera_bundle_core::pins;
-use tessera_checkpoint::{Error as CpError, Stored};
 use tessera_engine::drama3::{Config, tts_stepper, tts_stepper_rotated};
 use tessera_engine::shared::PlainExperts;
-
-struct Mem(Vec<Slice>);
-
-impl Offer for Mem {
-    fn slices(&self) -> Vec<Slice> {
-        self.0.clone()
-    }
-    fn floats(&self, name: &str) -> std::result::Result<Vec<f32>, CpError> {
-        Err(CpError::Missing(name.into()))
-    }
-    fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, CpError> {
-        Err(CpError::Missing(name.into()))
-    }
-}
-
-fn push(out: &mut Vec<Slice>, prefix: &str, table: &str) {
-    for entry in table.split_whitespace() {
-        let (tail, dims) = entry.split_once(':').unwrap();
-        let name = if prefix.is_empty() {
-            tail.into()
-        } else {
-            format!("{prefix}.{tail}")
-        };
-        let shape = dims.split(',').map(|n| n.parse().unwrap()).collect();
-        out.push(Slice {
-            name,
-            shape,
-            stored: Stored::F32,
-        });
-    }
-}
 
 #[test]
 fn config_and_rules_resolve() {
@@ -46,31 +15,25 @@ fn config_and_rules_resolve() {
     );
     assert_eq!((cfg.tower.shared_layers, cfg.tower.residual_layers), (4, 9));
 
-    let mut out = Vec::new();
-    push(
-        &mut out,
-        "",
-        "model.language_model.embed_tokens.weight:64,128 model.language_model.norm.weight:128 lm_head.weight:64,128",
-    );
+    let (mut out, mut seed) = (Vec::new(), 1);
+    let top = "model.language_model.embed_tokens.weight:64,128 model.language_model.norm.weight:128 lm_head.weight:64,128";
+    push(&mut out, "", top, &mut seed);
     let common = "input_layernorm.weight:128 post_attention_layernorm.weight:128 mlp.gate.weight:4,128 mlp.shared_expert_gate.weight:1,128 mlp.shared_experts.gate_proj.weight:128,128 mlp.shared_experts.up_proj.weight:128,128 mlp.shared_experts.down_proj.weight:128,128 mlp.experts.signs_in:128 mlp.experts.signs_out:128";
     let lin = "in_proj_qkv.weight:64,128 in_proj_z.weight:32,128 in_proj_a.weight:4,128 in_proj_b.weight:4,128 conv1d.weight:64,1,4 dt_bias:4 A_log:4 norm.weight:8 out_proj.weight:128,32";
     let full = "q_proj.weight:128,128 k_proj.weight:32,128 v_proj.weight:32,128 q_norm.weight:16 k_norm.weight:16 o_proj.weight:128,64";
+    let ex = "weight:4,128,128 su:4,128 sv:4,128";
     for i in 0..2 {
         let p = format!("model.language_model.layers.{i}");
-        push(&mut out, &p, common);
+        push(&mut out, &p, common, &mut seed);
         for n in ["gate", "up", "down"] {
-            push(
-                &mut out,
-                &format!("{p}.mlp.experts.{n}"),
-                "weight:4,128,128 su:4,128 sv:4,128",
-            );
+            push(&mut out, &format!("{p}.mlp.experts.{n}"), ex, &mut seed);
         }
         let (sub, spec) = if i == 0 {
             ("linear_attn", lin)
         } else {
             ("self_attn", full)
         };
-        push(&mut out, &format!("{p}.{sub}"), spec);
+        push(&mut out, &format!("{p}.{sub}"), spec, &mut seed);
     }
     let offer = SplitQkvOffer::wrap_sizes(Box::new(Mem(out)), 16, 32);
     let mut small = Config::small();

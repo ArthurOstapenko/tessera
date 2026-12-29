@@ -1,11 +1,13 @@
 //! A BF16 checkpoint laid out as Cloudflare/clef-2 ships it.
 
+use crate::exlr8_test::{cpu, model_files, open_bundle, ple_ints, recipe};
 use crate::family::qwen4_exp::{parse_config, rules_for};
 use std::collections::HashMap;
 use tessera_bundle_core::Overrides;
 use tessera_bundle_core::testing::{St, shape_of};
 use tessera_engine::qwen4_exp::{Config, Moe, program};
-use tessera_engine::{Bf16, Model, PathSeg, Pick, Recipe, Settings, Tensor};
+use tessera_engine::testing::{push_rows, row, step_feeds};
+use tessera_engine::{Bf16, Model, PathSeg, Tensor};
 
 const CONFIG: &str = r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_exp","text_config":{"vocab_size":32,"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"moe_intermediate_size":16,"shared_expert_intermediate_size":16,"num_experts":2,"num_experts_per_tok":1,"hc_count":4,"hc_lowrank":8,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"layer_types":["linear_attention","full_attention"],"partial_rotary_factor":0.5,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"ple_layer_ids":[2],"ple_embed_dim":32,"ple_conv_kernel_size":4,"ngram_size":3,"heads_per_ngram":8,"eos_token_id":15,"tie_word_embeddings":false}}"#;
 const LM: &str = "model.language_model";
@@ -15,10 +17,6 @@ fn bf16(vals: &[f32]) -> Vec<u8> {
     vals.iter()
         .flat_map(|&v| Bf16::from(v).0.to_le_bytes())
         .collect()
-}
-
-fn i64s(xs: &[i64]) -> Vec<u8> {
-    xs.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// Values for each stem the graph reads, by stem.
@@ -100,33 +98,12 @@ fn write(dir: &std::path::Path, c: &Config, fused: bool) {
         let name = format!("{pb}.ngram_embedding.shard_{i}.weight");
         st.raw(&name, "BF16", &[per, 2], &bf16(&rows));
     }
-    st.raw(
-        &format!("{pb}.layer_multipliers"),
-        "I64",
-        &[3],
-        &i64s(&[100003, 200003, 300007]),
-    );
-    let offs: Vec<i64> = (0..16).map(|h| h * 8).collect();
-    st.raw(
-        &format!("{pb}.ngram_heads_offsets"),
-        "I64",
-        &[16],
-        &i64s(&offs),
-    );
-    st.raw(
-        &format!("{pb}.ngram_heads_vocab_sizes"),
-        "I64",
-        &[16],
-        &i64s(&[8; 16]),
-    );
+    ple_ints(&mut st, &pb);
     // Draft head tensors the loader must skip.
     st.zeros("mtp.fc_hidden.weight", "BF16", &[32, 32]);
     st.zeros("mtp.layers.0.mlp.experts.down_proj", "BF16", &[2, 32, 16]);
     st.write(&dir.join("model.safetensors"));
-    std::fs::write(dir.join("config.json"), CONFIG).unwrap();
-    let vocab = r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}"#;
-    std::fs::write(dir.join("tokenizer.json"), vocab).unwrap();
-    std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+    model_files(dir, CONFIG);
 }
 
 /// One graph's output rows over fixed tokens.
@@ -144,15 +121,7 @@ fn rows(dir: &std::path::Path, hidden: bool) -> Vec<f32> {
         }
         false => tessera_bundle_core::forward(dir, sizes, &overrides).unwrap(),
     };
-    let recipe = Recipe {
-        pins,
-        ..Recipe::default()
-    };
-    let settings = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut model = Model::open(graph, &recipe, &settings).unwrap();
+    let mut model = Model::open(graph, &recipe(pins), &cpu()).unwrap();
     weights.each(|at, w| model.load_one(at, w)).unwrap();
     let ids = Tensor::u32(vec![1, 8], vec![3, 1, 4, 1, 5, 9, 2, 6]);
     let pos = Tensor::u32(vec![1, 8], (0..8).collect());
@@ -207,35 +176,18 @@ fn hidden_feeds_the_head() {
 
 #[test]
 fn sharded_table_steps() {
-    use tessera_engine::{Engine, PleStore, Row};
     let c = parse_config(CONFIG, [1, 8]).unwrap();
     let dir = tessera_testkit::Scratch::new("clef-step");
     write(&dir, &c, true);
     let b = tessera_bundle_core::load(&dir, 1, 8).unwrap();
-    let table = b.ple.unwrap();
-    assert_eq!(table.tables[0].shards.len(), SHARDS);
-    let recipe = Recipe {
-        pins: b.pins.unwrap(),
-        ..Recipe::default()
-    };
-    let settings = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut eng = Engine::open(b.graph, 8, &recipe, &settings).unwrap();
-    eng.set_ple(PleStore::open(table).unwrap());
-    b.weights.each(|at, w| eng.load_weight(at, w)).unwrap();
-    let row = Row {
-        slot: 0,
-        token: 1,
-        position: 0,
-    };
-    assert!(eng.step(&[row]).unwrap()[0] < 32);
+    assert!(b.pins.is_some());
+    assert_eq!(b.ple.as_ref().unwrap().tables[0].shards.len(), SHARDS);
+    assert!(open_bundle(b).step(&[row(0, 1, 0)]).unwrap()[0] < 32);
 }
 
 #[test]
 fn hidden_step_matches_whole() {
-    use tessera_engine::{PleStore, Row, StepRunner, Wants};
+    use tessera_engine::{PleStore, StepRunner, Wants};
     let c = parse_config(CONFIG, [1, 8]).unwrap();
     let dir = tessera_testkit::Scratch::new("clef-hstep");
     write(&dir, &c, true);
@@ -245,25 +197,10 @@ fn hidden_step_matches_whole() {
         ov.device_embed();
         let h = tessera_bundle_core::hidden(&dir, [1, 8], &ov).unwrap();
         let mut ple = PleStore::open(h.ple.unwrap()).unwrap();
-        let rows: Vec<Row> = ids_v
-            .iter()
-            .enumerate()
-            .map(|(at, &token)| Row {
-                slot: 0,
-                token,
-                position: at as u32,
-            })
-            .collect();
+        let mut rows = Vec::new();
+        push_rows(&mut rows, 0, &ids_v, 0..8);
         let pt = ple.fill(&rows, 8).unwrap().reshaped(vec![1, 8, 32]);
-        let recipe = Recipe {
-            pins: h.pins,
-            ..Recipe::default()
-        };
-        let s = Settings {
-            backend: Pick::Cpu,
-            ..Settings::default()
-        };
-        let mut m = Model::open(h.graph, &recipe, &s).unwrap();
+        let mut m = Model::open(h.graph, &recipe(h.pins), &cpu()).unwrap();
         h.weights.each(|at, w| m.load_one(at, w)).unwrap();
         let ins = [
             Tensor::u32(vec![1, 8], ids_v.to_vec()),
@@ -276,34 +213,17 @@ fn hidden_step_matches_whole() {
         .unwrap()
         .unwrap();
     let mut ple = PleStore::open(h.ple.unwrap()).unwrap();
-    let recipe = Recipe {
-        pins: h.pins,
-        ..Recipe::default()
-    };
-    let s = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut sr = StepRunner::open(h.graph, 8, &recipe, &s).unwrap();
+    let mut sr = StepRunner::open(h.graph, 8, &recipe(h.pins), &cpu()).unwrap();
     h.weights.each(|at, w| sr.load_one(at, w)).unwrap();
     // Two chunks twice verify pos==0 reset.
     for _ in 0..2 {
         let mut got = Vec::new();
         for (start, end) in [(0usize, 3usize), (3, 8)] {
             let len = end - start;
-            let rs: Vec<Row> = (start..end)
-                .map(|at| Row {
-                    slot: 0,
-                    token: ids_v[at],
-                    position: at as u32,
-                })
-                .collect();
-            let ins = [
-                Tensor::u32(vec![len], ids_v[start..end].to_vec()),
-                Tensor::u32(vec![len], (start as u32..end as u32).collect()),
-                Tensor::u32(vec![len], vec![0; len]),
-                ple.fill(&rs, len).unwrap(),
-            ];
+            let mut rs = Vec::new();
+            push_rows(&mut rs, 0, &ids_v, start..end);
+            let mut ins = step_feeds(&rs);
+            ins.push(ple.fill(&rs, len).unwrap());
             let out = sr.run_step(0, &ins, len, end - 1, 1, Wants::ALL).unwrap();
             got.extend_from_slice(out[0].floats().unwrap());
         }
@@ -316,7 +236,7 @@ fn hidden_step_matches_whole() {
 
 #[test]
 fn ragged_matches_single() {
-    use tessera_engine::{PleStore, Row, StepRunner, Wants};
+    use tessera_engine::{PleStore, StepRunner, Wants};
     let c = parse_config(CONFIG, [3, 8]).unwrap();
     let dir = tessera_testkit::Scratch::new("clef-hragged");
     write(&dir, &c, true);
@@ -325,55 +245,25 @@ fn ragged_matches_single() {
         .unwrap()
         .unwrap();
     let mut ple = PleStore::open(h.ple.unwrap()).unwrap();
-    let recipe = Recipe {
-        pins: h.pins,
-        ..Recipe::default()
-    };
-    let s = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut sr = StepRunner::open(h.graph, 8, &recipe, &s).unwrap();
+    let mut sr = StepRunner::open(h.graph, 8, &recipe(h.pins), &cpu()).unwrap();
     h.weights.each(|at, w| sr.load_one(at, w)).unwrap();
     let mut want = Vec::new();
     for ids in seqs {
         let n = ids.len();
-        let rs: Vec<Row> = ids
-            .iter()
-            .enumerate()
-            .map(|(at, &token)| Row {
-                slot: 0,
-                token,
-                position: at as u32,
-            })
-            .collect();
-        let ins = [
-            Tensor::u32(vec![n], ids.to_vec()),
-            Tensor::u32(vec![n], (0..n as u32).collect()),
-            Tensor::u32(vec![n], vec![0; n]),
-            ple.fill(&rs, n).unwrap(),
-        ];
+        let mut rs = Vec::new();
+        push_rows(&mut rs, 0, ids, 0..n);
+        let mut ins = step_feeds(&rs);
+        ins.push(ple.fill(&rs, n).unwrap());
         let out = sr.run_step(0, &ins, n, n - 1, 1, Wants::ALL).unwrap();
         want.push(out[0].floats().unwrap().to_vec());
     }
     let total: usize = seqs.iter().map(|s| s.len()).sum();
-    let (mut toks, mut pos, mut slots, mut rs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut rs = Vec::new();
     for (idx, ids) in seqs.iter().enumerate() {
-        toks.extend_from_slice(ids);
-        pos.extend(0..ids.len() as u32);
-        slots.extend(std::iter::repeat_n(idx as u32, ids.len()));
-        rs.extend(ids.iter().enumerate().map(|(at, &token)| Row {
-            slot: idx as u32,
-            token,
-            position: at as u32,
-        }));
+        push_rows(&mut rs, idx as u32, ids, 0..ids.len());
     }
-    let ins = [
-        Tensor::u32(vec![total], toks),
-        Tensor::u32(vec![total], pos),
-        Tensor::u32(vec![total], slots),
-        ple.fill(&rs, total).unwrap(),
-    ];
+    let mut ins = step_feeds(&rs);
+    ins.push(ple.fill(&rs, total).unwrap());
     // Run twice to verify multi-slot pos==0 reset.
     for _ in 0..2 {
         let out = sr.run_step(0, &ins, total, 6, 3, Wants::ALL).unwrap();

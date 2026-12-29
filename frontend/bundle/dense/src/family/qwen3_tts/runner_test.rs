@@ -7,6 +7,7 @@ use super::{
     parse_config, talker_rules,
 };
 use std::collections::BTreeMap;
+use tessera_bundle_core::testing::slice;
 use tessera_checkpoint::{Error as CkptError, Offer, Slice, Stored};
 use tessera_engine::form::F32_FORM;
 use tessera_engine::qwen3_tts::{Config, code_predictor_stepper, talker_stepper};
@@ -43,21 +44,11 @@ impl MemOffer {
 
 impl Offer for MemOffer {
     fn slices(&self) -> Vec<Slice> {
-        self.0
-            .iter()
-            .map(|(name, entry)| match entry {
-                MemEntry::Floats(shape, _) => Slice {
-                    name: name.clone(),
-                    shape: shape.clone(),
-                    stored: Stored::Form(F32_FORM),
-                },
-                MemEntry::Packed(shape, form, _) => Slice {
-                    name: name.clone(),
-                    shape: shape.clone(),
-                    stored: Stored::Form(*form),
-                },
-            })
-            .collect()
+        let one = |(name, entry): (&String, &MemEntry)| match entry {
+            MemEntry::Floats(shape, _) => slice(name, shape.clone(), Stored::Form(F32_FORM)),
+            MemEntry::Packed(shape, form, _) => slice(name, shape.clone(), Stored::Form(*form)),
+        };
+        self.0.iter().map(one).collect()
     }
 
     fn floats(&self, name: &str) -> Result<Vec<f32>, CkptError> {
@@ -70,13 +61,7 @@ impl Offer for MemOffer {
 
     fn packed(&self, name: &str) -> Result<Vec<u8>, CkptError> {
         match self.0.get(name) {
-            Some(MemEntry::Floats(_, data)) => {
-                let mut bytes = Vec::with_capacity(data.len() * 4);
-                for &v in data {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                Ok(bytes)
-            }
+            Some(MemEntry::Floats(_, d)) => Ok(d.iter().flat_map(|v| v.to_le_bytes()).collect()),
             Some(MemEntry::Packed(_, _, b)) => Ok(b.clone()),
             None => Err(CkptError::Missing(name.to_string())),
         }
@@ -84,60 +69,31 @@ impl Offer for MemOffer {
 }
 
 fn tiny_tokenizer() -> Hf {
-    let raw = serde_json::json!({
-        "version": "1.0",
-        "model": {
-            "type": "WordLevel",
-            "vocab": {
-                "<unk>": 0,
-                "\n": 1,
-                "hello": 2,
-                "world": 3
-            },
-            "unk_token": "<unk>"
-        },
-        "pre_tokenizer": { "type": "WhitespaceSplit" }
-    })
-    .to_string();
+    let raw = r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0,"\n":1,"hello":2,"world":3},"unk_token":"<unk>"},"pre_tokenizer":{"type":"WhitespaceSplit"}}"#;
     Hf::from_json(raw.as_bytes()).unwrap()
 }
 
 fn synthetic_offer(cfg: &Config) -> MemOffer {
     let mut offer = MemOffer(BTreeMap::new());
-    let h = cfg.talker.stack.hidden as usize;
-    let th = cfg.talker.text_hidden as usize;
-    offer.insert(
-        "talker.model.text_embedding.weight",
-        vec![cfg.talker.text_vocab as usize, th],
-        0.02,
-    );
-    offer.insert(
-        "talker.model.codec_embedding.weight",
-        vec![cfg.talker.stack.vocab as usize, h],
-        0.01,
-    );
-    offer.insert(
-        "talker.text_projection.linear_fc1.weight",
-        vec![h, th],
-        0.01,
-    );
-    offer.insert("talker.text_projection.linear_fc1.bias", vec![h], 0.0);
-    offer.insert("talker.text_projection.linear_fc2.weight", vec![h, h], 0.01);
-    offer.insert("talker.text_projection.linear_fc2.bias", vec![h], 0.0);
-    for g in 0..cfg.code_predictor.groups as usize {
-        offer.insert(
-            format!("talker.code_predictor.model.codec_embedding.{g}.weight"),
-            vec![cfg.code_predictor.vocab as usize, h],
-            0.01,
-        );
-        offer.insert(
-            format!("talker.code_predictor.lm_head.{g}.weight"),
-            vec![
-                cfg.code_predictor.vocab as usize,
-                cfg.code_predictor.hidden as usize,
-            ],
-            0.01,
-        );
+    let (tk, cp) = (&cfg.talker, &cfg.code_predictor);
+    let (h, t) = (tk.stack.hidden as usize, tk.text_hidden as usize);
+    let (tv, cv) = (tk.text_vocab as usize, tk.stack.vocab as usize);
+    for (name, shape, fill) in [
+        ("talker.model.text_embedding.weight", vec![tv, t], 0.02),
+        ("talker.model.codec_embedding.weight", vec![cv, h], 0.01),
+        ("talker.text_projection.linear_fc1.weight", vec![h, t], 0.01),
+        ("talker.text_projection.linear_fc1.bias", vec![h], 0.0),
+        ("talker.text_projection.linear_fc2.weight", vec![h, h], 0.01),
+        ("talker.text_projection.linear_fc2.bias", vec![h], 0.0),
+    ] {
+        offer.insert(name, shape, fill);
+    }
+    let (pv, ph) = (cp.vocab as usize, cp.hidden as usize);
+    for g in 0..cp.groups as usize {
+        let emb = format!("talker.code_predictor.model.codec_embedding.{g}.weight");
+        offer.insert(emb, vec![pv, h], 0.01);
+        let head = format!("talker.code_predictor.lm_head.{g}.weight");
+        offer.insert(head, vec![pv, ph], 0.01);
     }
 
     let tg = talker_stepper(&cfg.talker);
@@ -231,33 +187,17 @@ fn runner_steps() {
     // Sampling helpers check.
     let mut rng = Rng::new(7);
     let logits = vec![0.1, 2.0, 1.5, 5.0];
-    let pick = sample_talker(
-        &logits,
-        &[1],
-        (2, 4),
-        3,
-        0,
-        &Q3Sampling::greedy(4),
-        &mut rng,
-    );
+    let g4 = Q3Sampling::greedy(4);
+    let pick = sample_talker(&logits, &[1], (2, 4), 3, 0, &g4, &mut rng);
     assert_eq!(pick, 1);
     let mut rep = Q3Sampling::greedy(4);
     rep.repetition_penalty = 1.2;
-    assert_eq!(
-        sample_talker(
-            &[1.5, 2.0, 0.0, 5.0],
-            &[1, 1, 1],
-            (2, 4),
-            3,
-            0,
-            &rep,
-            &mut rng
-        ),
-        1
-    );
+    let hot = [1.5, 2.0, 0.0, 5.0];
+    let pick = sample_talker(&hot, &[1, 1, 1], (2, 4), 3, 0, &rep, &mut rng);
+    assert_eq!(pick, 1);
     let sub = sample_codebook(&logits, &Q3Sampling::default(), &mut rng);
     assert!((sub as usize) < logits.len());
-    let sr_greedy = codebook_sample_row(&Q3Sampling::greedy(4), &mut rng);
+    let sr_greedy = codebook_sample_row(&g4, &mut rng);
     assert_eq!(sr_greedy.temp, 0.0);
     let sr_stoch = codebook_sample_row(&Q3Sampling::default(), &mut rng);
     assert!(sr_stoch.temp > 0.0 && sr_stoch.top_k == 50);
@@ -327,26 +267,18 @@ fn runner_sizing_proj() {
     assert!(sized.weights > 0 && sized.largest > 0);
 }
 
+const SHAPED: &str = "talker.code_predictor.model.codec_embedding.0.weight";
+
 struct AlignOffer;
 
 impl Offer for AlignOffer {
     fn slices(&self) -> Vec<Slice> {
-        vec![
-            Slice {
-                name: "talker.code_predictor.model.codec_embedding.0.weight".into(),
-                shape: vec![8, 16],
-                stored: Stored::F32,
-            },
-            Slice {
-                name: "other.weight".into(),
-                shape: vec![8, 16],
-                stored: Stored::F32,
-            },
-        ]
+        let sl = |n: &str| slice(n, [8, 16], Stored::F32);
+        vec![sl(SHAPED), sl("other.weight")]
     }
     fn input_scale(&self, name: &str) -> Option<f32> {
         match name {
-            "talker.code_predictor.model.codec_embedding.0.weight" => Some(0.25),
+            SHAPED => Some(0.25),
             "other.weight" => Some(0.5),
             _ => None,
         }
@@ -366,10 +298,9 @@ impl Offer for AlignOffer {
 fn cp_align_overrides() {
     let inner = AlignOffer;
     let o = CpShapeOffer::new(&inner, 2, 32);
-    let shaped = "talker.code_predictor.model.codec_embedding.0.weight";
-    assert_eq!(o.share_align(shaped), None);
+    assert_eq!(o.share_align(SHAPED), None);
     assert_eq!(o.share_align("other.weight"), Some([64, 128]));
-    assert_eq!(o.input_scale(shaped), None);
+    assert_eq!(o.input_scale(SHAPED), None);
     assert_eq!(o.input_scale("other.weight"), Some(0.5));
     assert_eq!(o.input_scale("missing"), None);
 }

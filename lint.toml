@@ -130,7 +130,7 @@ crate_test_limits = [
     { path = "examples/recipes/glm53-moe/model/", max = 15, reason = "Frozen at measured 15. Target 15." },
     { path = "frontend/bundle/bundle/", max = 10, reason = "Frozen at measured 10. Target 15." },
     { path = "frontend/bundle/core/", max = 13, reason = "Measured 13 after automod removed mod lines. Target 15." },
-    { path = "frontend/bundle/dense/", max = 37, reason = "Measured 37. Target 15." },
+    { path = "frontend/bundle/dense/", max = 33, reason = "Measured 33. Target 15." },
     { path = "frontend/bundle/draft/", max = 32, reason = "Measured 32. Target 15." },
     { path = "frontend/bundle/moe/", max = 29, reason = "Measured 29 after automod removed mod lines. Target 15." },
     { path = "frontend/chat/chat/", max = 17, reason = "Measured 17. Target 15." },

@@ -100,19 +100,13 @@ fn tokenizer_adds_bos() {
             ("tokenizer.ggml.bos_token_id", Meta::U32(0)),
         ]
     };
-    assert_eq!(
-        tiny_with("llama-bpe", &bos(true))
-            .encode_special("ab")
-            .unwrap(),
-        [0, 3]
-    );
-    assert_eq!(
-        tiny_with("llama-bpe", &bos(false))
-            .encode_special("ab")
-            .unwrap(),
-        [3]
-    );
-    assert_eq!(tiny("llama-bpe").encode_special("ab").unwrap(), [3]);
+    let enc = |more: &[(&str, Meta)]| {
+        let tok = tiny_with("llama-bpe", more);
+        tok.encode_special("ab").unwrap()
+    };
+    assert_eq!(enc(&bos(true)), [0, 3]);
+    assert_eq!(enc(&bos(false)), [3]);
+    assert_eq!(enc(&[]), [3]);
 }
 
 /// The chat config names the file's BOS and EOS tokens.

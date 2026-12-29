@@ -82,11 +82,8 @@ fn nvfp4_fallback_slices() {
     let exp = block::NVFP4.unpack_all(&packed);
     let off = stub_offer(&block::NVFP4, vals, packed, None);
     assert!(off.is_decoded_float(Q) && off.is_decoded_float(K) && !off.is_decoded_float("other"));
-    let (qb, kb, vb) = (
-        off.packed(Q).unwrap(),
-        off.packed(K).unwrap(),
-        off.packed(V).unwrap(),
-    );
+    let pk = |n| off.packed(n).unwrap();
+    let (qb, kb, vb) = (pk(Q), pk(K), pk(V));
     assert_eq!((qb.len(), kb.len(), vb.len()), (13, 13, 22));
     assert_eq!(block::NVFP4.unpack_all(&qb), exp[0..16]);
     assert_eq!(block::NVFP4.unpack_all(&kb), exp[16..32]);
@@ -117,13 +114,11 @@ fn axis_and_axes() {
 #[test]
 fn forwards_share_align() {
     let offer = stub_offer(BF16_FORM, Vec::new(), Vec::new(), None);
-    assert_eq!(offer.share_align(Q), Some([128, 128]));
-    assert_eq!(offer.share_align(K), Some([128, 128]));
-    assert_eq!(offer.share_align(V), Some([128, 128]));
+    for n in [Q, K, V] {
+        assert_eq!(offer.share_align(n), Some([128, 128]));
+        assert_eq!(offer.input_scale(n), Some(0.25));
+    }
     assert_eq!(offer.share_align("other"), Some([64, 32]));
-    assert_eq!(offer.input_scale(Q), Some(0.25));
-    assert_eq!(offer.input_scale(K), Some(0.25));
-    assert_eq!(offer.input_scale(V), Some(0.25));
     assert_eq!(offer.input_scale("other"), Some(0.5));
 }
 
@@ -194,35 +189,15 @@ fn probes_shared_experts() {
     let lm = prefix_of(&mm);
     let rules = rules_for(&cfg, true, lm, &mlp_shared_layers(&mm, lm));
     for (dst, tail) in [
-        (
-            "layers.0.moe.shared.gate",
-            "layers.0.mlp.shared_expert.gate_proj",
-        ),
-        (
-            "layers.0.moe.shared.scale",
-            "layers.0.mlp.shared_expert_gate",
-        ),
-        (
-            "layers.1.moe.shared.gate",
-            "layers.1.mlp.shared_experts.gate_proj",
-        ),
-        (
-            "layers.1.moe.shared.up",
-            "layers.1.mlp.shared_experts.up_proj",
-        ),
-        (
-            "layers.1.moe.shared.down",
-            "layers.1.mlp.shared_experts.down_proj",
-        ),
-        (
-            "layers.1.moe.shared.scale",
-            "layers.1.mlp.shared_expert_gate",
-        ),
+        ("0.moe.shared.gate", "0.mlp.shared_expert.gate_proj"),
+        ("0.moe.shared.scale", "0.mlp.shared_expert_gate"),
+        ("1.moe.shared.gate", "1.mlp.shared_experts.gate_proj"),
+        ("1.moe.shared.up", "1.mlp.shared_experts.up_proj"),
+        ("1.moe.shared.down", "1.mlp.shared_experts.down_proj"),
+        ("1.moe.shared.scale", "1.mlp.shared_expert_gate"),
     ] {
-        assert_eq!(
-            &rules.iter().find(|(k, _)| k == dst).unwrap().1,
-            &format!("{lm}.{tail}")
-        );
+        let hit = rules.iter().find(|(k, _)| k == &format!("layers.{dst}"));
+        assert_eq!(hit.unwrap().1, format!("{lm}.layers.{tail}"));
     }
     let plain = vec![sl("model.layers.0.mlp.shared_experts.up_proj.weight")];
     let plm = prefix_of(&plain);

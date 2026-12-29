@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::pins as bundle_pins;
+use tessera_bundle_core::testing::slice;
 use tessera_bundle_dense as _;
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
 use tessera_engine::fitq::FitqCode;
@@ -105,16 +106,9 @@ fn ffn_graph(k: usize, slices: [&str; 2]) -> (Graph, Vec<Rule>) {
         Dim::fixed(Hidden, 128),
         Dim::fixed(Ffn, k as u64),
     ]);
-    let w_up = add_weight(
-        &mut g,
-        layer_path(&["mlp", "up_proj", "weight"]),
-        [Ffn, Hidden],
-    );
-    let w_down = add_weight(
-        &mut g,
-        layer_path(&["mlp", "down_proj", "weight"]),
-        [Hidden, Ffn],
-    );
+    let at = |name| layer_path(&["mlp", name, "weight"]);
+    let w_up = add_weight(&mut g, at("up_proj"), [Ffn, Hidden]);
+    let w_down = add_weight(&mut g, at("down_proj"), [Hidden, Ffn]);
     let ty_x = TensorType::new([Rows, Hidden], DType::F32);
     g.entries.push(Entry {
         kind: EntryKind::Forward,
@@ -151,21 +145,10 @@ fn moe_graph() -> (Graph, Vec<Rule>) {
         Dim::fixed(Experts, 2),
         Dim::fixed(TopK, 2),
     ]);
-    let gate = add_weight(
-        &mut g,
-        model_path(&["mlp", "experts", "gate_proj", "weight"]),
-        [Experts, Ffn, Hidden],
-    );
-    let up = add_weight(
-        &mut g,
-        model_path(&["mlp", "experts", "up_proj", "weight"]),
-        [Experts, Ffn, Hidden],
-    );
-    let down = add_weight(
-        &mut g,
-        model_path(&["mlp", "experts", "down_proj", "weight"]),
-        [Experts, Hidden, Ffn],
-    );
+    let at = |name| model_path(&["mlp", "experts", name, "weight"]);
+    let gate = add_weight(&mut g, at("gate_proj"), [Experts, Ffn, Hidden]);
+    let up = add_weight(&mut g, at("up_proj"), [Experts, Ffn, Hidden]);
+    let down = add_weight(&mut g, at("down_proj"), [Experts, Hidden, Ffn]);
     let ty_x = TensorType::new([Rows, Hidden], DType::F32);
     let ty_s = TensorType::new([Rows, Experts], DType::F32);
     let port = |ty| Port {
@@ -292,6 +275,14 @@ fn check_sharded(offer: &dyn Offer, graph: &Graph, rules: &[Rule], parts: &Parts
     saw_first
 }
 
+fn split(axis: u32, groups: u32) -> Placement {
+    Placement::Split { axis, groups }
+}
+
+fn places(g: &Graph) -> Vec<Placement> {
+    g.weights.iter().map(|w| w.ty.placement).collect()
+}
+
 #[test]
 fn fitq_shard_slices_load() {
     let dir = tessera_testkit::scratch(&format!("fitq-shard-{}", std::process::id()));
@@ -317,20 +308,8 @@ fn fitq_shard_slices_load() {
         assert!(!shares(1, &shape, 1, 100) && shares(1, &shape, 1, 128));
         let parts = Parts::even(ranks);
         let sharded = shard_aligned(&g, &parts, &shares).unwrap();
-        let places: Vec<_> = sharded
-            .graph
-            .weights
-            .iter()
-            .map(|w| w.ty.placement)
-            .collect();
-        assert_eq!(
-            places,
-            [
-                Placement::Split { axis: 0, groups },
-                Placement::Split { axis: 1, groups },
-            ],
-            "k {k}"
-        );
+        let want = [split(0, groups), split(1, groups)];
+        assert_eq!(places(&sharded.graph), want, "k {k}");
         assert!(
             check_sharded(&*offer, &sharded.graph, &rules, &parts),
             "k {k}"
@@ -367,26 +346,10 @@ fn fitq_moe_slices_load() {
     let shares = pins.shares(&g);
     let parts = Parts::even(2);
     let ep = shard_mode(&g, &parts, &shares, MoeShard::Ep).unwrap();
-    let ep_places: Vec<_> = ep.graph.weights.iter().map(|w| w.ty.placement).collect();
-    assert_eq!(
-        ep_places,
-        [
-            Placement::Split { axis: 0, groups: 0 },
-            Placement::Split { axis: 0, groups: 0 },
-            Placement::Split { axis: 0, groups: 0 },
-        ]
-    );
+    assert_eq!(places(&ep.graph), [split(0, 0); 3]);
     assert!(check_sharded(&*offer, &ep.graph, &rules, &parts));
     let tp = shard_mode(&g, &parts, &shares, MoeShard::Tp).unwrap();
-    let tp_places: Vec<_> = tp.graph.weights.iter().map(|w| w.ty.placement).collect();
-    assert_eq!(
-        tp_places,
-        [
-            Placement::Split { axis: 1, groups: 0 },
-            Placement::Split { axis: 1, groups: 0 },
-            Placement::Split { axis: 2, groups: 0 },
-        ]
-    );
+    assert_eq!(places(&tp.graph), [split(1, 0), split(1, 0), split(2, 0)]);
     assert!(check_sharded(&*offer, &tp.graph, &rules, &parts));
 }
 
@@ -410,14 +373,6 @@ impl Offer for AlignOffer {
     }
 }
 
-fn slice(name: &str, shape: Vec<usize>) -> Slice {
-    Slice {
-        name: name.into(),
-        shape,
-        stored: Stored::F32,
-    }
-}
-
 fn weight(path: &str, shape: Vec<usize>) -> Weight {
     let dims = shape
         .into_iter()
@@ -434,7 +389,7 @@ fn pins_propagates_share_align() {
     let mut g = Graph::new(vec![]);
     g.weights.push(weight("up", vec![256, 256]));
     let offer = AlignOffer {
-        slices: vec![slice("up.weight", vec![256, 256])],
+        slices: vec![slice("up.weight", vec![256, 256], Stored::F32)],
         aligns: HashMap::from([("up.weight".to_string(), [128, 128])]),
     };
     let pins = bundle_pins(&g, &offer, 0, &[]).unwrap();
@@ -452,8 +407,8 @@ fn pins_propagates_share_align() {
     g2.weights.push(weight("experts", vec![2, 256, 512]));
     let offer2 = AlignOffer {
         slices: vec![
-            slice("blk.0.w", vec![256, 512]),
-            slice("blk.1.w", vec![256, 512]),
+            slice("blk.0.w", vec![256, 512], Stored::F32),
+            slice("blk.1.w", vec![256, 512], Stored::F32),
         ],
         aligns: HashMap::from([
             ("blk.0.w".to_string(), [128, 64]),
