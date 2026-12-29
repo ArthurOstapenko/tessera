@@ -67,7 +67,7 @@ fn exchange(request: &str) -> String {
 fn keep_alive_stream() {
     let body = r#"{"stream":true}"#;
     let request = format!(
-        "GET /health HTTP/1.1\r\n\r\nPOST /stream HTTP/1.1\r\n\
+        "HEAD /health HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\n\r\nPOST /stream HTTP/1.1\r\n\
          Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
@@ -78,8 +78,9 @@ fn keep_alive_stream() {
         .1
         .split_once("\r\n\r\n")
         .unwrap();
-    assert!(first.contains("Content-Length: 15"));
-    assert!(second.starts_with(r#"{"status":"ok"}HTTP/1.1 200 OK"#));
+    assert!(first.contains("Content-Length: 15"), "{out}");
+    assert!(second.starts_with("HTTP/1.1 200 OK"), "{out}");
+    assert!(second.contains(r#"{"status":"ok"}HTTP/1.1 200 OK"#));
     assert!(second.contains("Transfer-Encoding: chunked"));
     assert!(second.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n"));
     let audio = exchange("POST /audio HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
