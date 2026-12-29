@@ -5,7 +5,9 @@ use tessera_kernels as _;
 use tessera_metal_attention as _;
 use tessera_metal_flash as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal_bf16, rows, sink_logits};
-use tessera_rule_cases::testing::{assert_cos, grid, m4_pro, names as kernels, rule_step, tuned};
+use tessera_rule_cases::testing::{
+    assert_cos, grid, m4_pro, names as kernels, rounded, rule_step, tuned,
+};
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
@@ -72,35 +74,23 @@ fn trace_decode_io(c: Case, max_ctx: u64, seqs: u64, q_b: bool, o_b: bool) -> Gr
         Dim::fixed(rw, c.win.max(1) as u64),
         Dim::fixed(rd, 16),
     ]);
-    let tok = |ty| Port {
-        role: Role::Tokens,
-        ty,
-    };
+    let port = |role, ty| Port { role, ty };
+    let tok = |ty| port(Role::Tokens, ty);
     let u32_row = TensorType::new([Rows], DType::U32);
     let sink_ty = if c.sinks == 2 {
         TensorType::new([Rows, Heads], DType::F32)
     } else {
         TensorType::new([Heads], DType::F32)
     };
-    let rel_ty = if c.peel {
-        TensorType::new([Rows, Heads, rd], DType::F32)
-    } else {
-        TensorType::new([Rows, Heads, rw], DType::F32)
-    };
+    let rel_ty = TensorType::new([Rows, Heads, if c.peel { rd } else { rw }], DType::F32);
     let [q, k, v, slots, pos, sinks, rel_in] = model.entry(
         EntryKind::Step,
         [
             tok(TensorType::new([Rows, Heads, HeadDim], DType::F32)),
             tok(TensorType::new([Rows, KvHeads, HeadDim], DType::F32)),
             tok(TensorType::new([Rows, KvHeads, HeadDim], DType::F32)),
-            Port {
-                role: Role::Slots,
-                ty: u32_row.clone(),
-            },
-            Port {
-                role: Role::Positions,
-                ty: u32_row,
-            },
+            port(Role::Slots, u32_row.clone()),
+            port(Role::Positions, u32_row),
             tok(sink_ty),
             tok(rel_ty),
         ],
@@ -117,20 +107,13 @@ fn trace_decode_io(c: Case, max_ctx: u64, seqs: u64, q_b: bool, o_b: bool) -> Gr
         None
     };
     let cache_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let k_cache = model.kept(cache_ty.clone());
-    let v_cache = model.kept(cache_ty);
+    let (k_cache, v_cache) = (model.kept(cache_ty.clone()), model.kept(cache_ty));
     let idx = [&slots, &pos];
-    let k_all = k.append(&k_cache, idx);
-    let v_all = v.append(&v_cache, idx);
+    let (k_all, v_all) = (k.append(&k_cache, idx), v.append(&v_cache, idx));
     let q_in = if q_b { q.scale(1.0) } else { q };
-    let out = model.attend_rows_biased(
-        c.mask,
-        0.088_388_35,
-        [&q_in, &k_all, &v_all],
-        idx,
-        None,
-        [(c.sinks > 0).then_some(&sinks), rel_bias.as_ref()],
-    );
+    let qkv = [&q_in, &k_all, &v_all];
+    let extra = [(c.sinks > 0).then_some(&sinks), rel_bias.as_ref()];
+    let out = model.attend_rows_biased(c.mask, 0.088_388_35, qkv, idx, None, extra);
     model.finish([(Role::Logits, &if o_b { out.scale(1.0) } else { out })])
 }
 
@@ -145,38 +128,26 @@ fn extra_shapes(c: Case, n: usize) -> (Vec<usize>, Vec<usize>) {
 }
 
 fn rel_weight(win: usize, form: &dyn Load, draws: &mut Noise) -> Tensor {
-    let raw = draws.tensor(vec![win, 16]);
-    let data = if form.name() == BF16_FORM.name() {
-        BF16_FORM.roundtrip(raw.floats().unwrap())
-    } else {
-        raw.floats().unwrap().to_vec()
-    };
-    Tensor::f32(vec![win, 16], data)
+    rounded(form, &draws.tensor(vec![win, 16]))
 }
 
-fn make_inputs_pos(
-    c: Case,
-    slot_ids: Vec<u32>,
-    pos_ids: Vec<u32>,
-    draws: &mut Noise,
-) -> Vec<Tensor> {
-    let n = slot_ids.len();
+fn make_inputs_pos(c: Case, slots: Vec<u32>, pos: Vec<u32>, draws: &mut Noise) -> Vec<Tensor> {
+    let n = slots.len();
     let (sink_shape, rel_shape) = extra_shapes(c, n);
-    let sinks = sink_logits(sink_shape, draws);
     vec![
         draws.tensor(vec![n, c.heads, 128]),
         draws.tensor(vec![n, c.kv_heads, 128]),
         draws.tensor(vec![n, c.kv_heads, 128]),
-        Tensor::u32(vec![n], slot_ids),
-        Tensor::u32(vec![n], pos_ids),
-        sinks,
+        Tensor::u32(vec![n], slots),
+        Tensor::u32(vec![n], pos),
+        sink_logits(sink_shape, draws),
         draws.tensor(rel_shape),
     ]
 }
 
 fn make_inputs(c: Case, segs: &[(u32, u32, u32)], draws: &mut Noise) -> Vec<Tensor> {
-    let (slot_ids, pos_ids) = rows(segs);
-    make_inputs_pos(c, slot_ids, pos_ids, draws)
+    let (slots, pos) = rows(segs);
+    make_inputs_pos(c, slots, pos, draws)
 }
 
 fn flat_inputs(c: Case, start: u32, n: usize, val: f32, sink: f32, bias: f32) -> Vec<Tensor> {
@@ -199,12 +170,9 @@ fn sunk_dec_metal_selection() {
         case(Mask::Back(255), 24, 8, 2, 64, true),
         case(Mask::Back(255), 32, 8, 0, 0, false),
     ];
-    let apple = Device::guess(&host())
-        .on(m4_pro(true))
-        .pinned(Pins::all(BF16_FORM));
-    let apple_kv_bf16 = Device::guess(&host())
-        .on(m4_pro(true))
-        .pinned(Pins::all(BF16_FORM).kept(BF16_FORM));
+    let on = |pins| Device::guess(&host()).on(m4_pro(true)).pinned(pins);
+    let apple = on(Pins::all(BF16_FORM));
+    let apple_kv_bf16 = on(Pins::all(BF16_FORM).kept(BF16_FORM));
     for c in cases {
         let g = trace_decode(c, 512);
         for rows in [1u32, 4, 8, 16, 32] {
@@ -214,11 +182,8 @@ fn sunk_dec_metal_selection() {
                 let split = names.contains(&"listed_split");
                 let took = names.contains(&KERNEL) && names.contains(&REDUCE) && !split;
                 assert!(took, "{c:?} m={rows}: {names:?}");
-                let expect_entry = if matches!(rows, 1 | 4 | 16) {
-                    "sunk_dec_metal_q16"
-                } else {
-                    "sunk_dec_metal_q32"
-                };
+                let bq = if matches!(rows, 1 | 4 | 16) { 16 } else { 32 };
+                let expect_entry = format!("sunk_dec_metal_q{bq}");
                 assert_eq!(decode_spec(&plan).1, expect_entry, "{c:?} m={rows}");
             }
         }
@@ -288,17 +253,10 @@ fn sunk_dec_metal_parity() {
         let forms: &[&dyn Load] = &[F32_FORM, BF16_FORM];
         for &form in forms {
             let tag = format!("{c:?} {}", form.name());
-            let weights: Vec<Tensor> = c
-                .peel
-                .then(|| rel_weight(c.win, form, &mut draws))
-                .into_iter()
-                .collect();
+            let weights = Vec::from_iter(c.peel.then(|| rel_weight(c.win, form, &mut draws)));
             // Exercise F32/BF16 rel_proj, kept KV, and ring wrap.
-            let pins = if c.peel {
-                Pins::all(form)
-            } else {
-                Pins::all(form).kept(form)
-            };
+            let pins = Pins::all(form);
+            let pins = if c.peel { pins } else { pins.kept(form) };
             let mut device = Device::guess(&settings)
                 .pinned(pins)
                 .favoring("flash_sunk_metal");
@@ -332,8 +290,7 @@ fn sunk_dec_metal_parity() {
                     }
                 }
                 let got = advance(&mut runner, plan, &settings, weights.first(), &inputs);
-                let got = &got[0];
-                let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+                let cos = cosine_f32(got[0].floats().unwrap(), want[0].floats().unwrap());
                 assert!(cos > 0.999, "{tag} on {segs:?} ctx={ctx}: cos {cos}");
             }
             // Non-contiguous same-slot positions (span >= 16) exercise un-staged `sd_rel_dot`.
@@ -357,11 +314,9 @@ fn sunk_dec_metal_edges() {
         return;
     };
     let (ni, pi, na) = (f32::NEG_INFINITY, f32::INFINITY, f32::NAN);
-
     let run_edge_step = |c: Case, pf: &[Tensor], dec: &[Tensor], reduce: bool| {
         edge_step(&settings, c, [pf, &shifted(pf)], dec, reduce)
     };
-
     for (heads, kv_heads, expect_reduce) in [(8usize, 2usize, true), (40, 40, false)] {
         // Masked non-finite V must not poison earlier rows.
         let c = case(Mask::Causal, heads, kv_heads, 1, 0, false);
@@ -380,11 +335,8 @@ fn sunk_dec_metal_edges() {
             for h in 0..heads {
                 let off = (row * heads + h) * 128;
                 if row < 2 {
-                    assert!(
-                        ones(&got[off..off + 128]),
-                        "odd_values_masked leaked into row={row} h={h} kv={kv_heads}: {:?}",
-                        &got[off..off + 4]
-                    );
+                    let head = &got[off..off + 128];
+                    assert!(ones(head), "r={row} h={h} kv={kv_heads}: {:?}", &head[..4]);
                 } else {
                     assert!(got[off].is_infinite() && got[off].is_sign_positive());
                     assert!(got[off + 1].is_infinite() && got[off + 1].is_sign_negative());
@@ -393,7 +345,6 @@ fn sunk_dec_metal_edges() {
                 }
             }
         }
-
         // Large finite V with strong and weak sinks.
         for (sink, val) in [
             (90.0f32, 1e37f32),
@@ -404,31 +355,17 @@ fn sunk_dec_metal_edges() {
             let pf = flat_inputs(c, 0, 128, val, sink, 0.0);
             let dec = flat_inputs(c, 256, 4, val, sink, 0.0);
             let (got, want) = run_edge_step(c, &pf, &dec, expect_reduce);
-            assert!(
-                got.iter().all(|x| x.is_finite()),
-                "sink={sink} val={val} kv={kv_heads} overflowed: {}",
-                got[0]
-            );
-            if sink >= 60.0 {
-                // Strong sink scales large V smoothly without flushing to zero.
-                assert!(
-                    got[0] > 0.0 && (got[0] / want[0] - 1.0).abs() < 0.05,
-                    "strong sink={sink} val={val} kv={kv_heads}: got={} want={}",
-                    got[0],
-                    want[0]
-                );
-            }
+            let tag = format!("sink={sink} val={val} kv={kv_heads}");
+            assert!(got.iter().all(|x| x.is_finite()), "{tag}: {}", got[0]);
+            // Strong sink scales large V smoothly without flushing to zero.
+            let smooth = got[0] > 0.0 && (got[0] / want[0] - 1.0).abs() < 0.05;
+            assert!(sink < 60.0 || smooth, "{tag}: {} not {}", got[0], want[0]);
         }
-
         // Opposing f32::MAX values cancel cleanly across splits.
         let alt = |n: usize, block: usize| {
             let mut v = vec![0.0f32; n * kv_heads * 128];
             for t in 0..n {
-                let sgn = if (t / block).is_multiple_of(2) {
-                    f32::MAX
-                } else {
-                    -f32::MAX
-                };
+                let sgn = [f32::MAX, -f32::MAX][t / block % 2];
                 v[t * kv_heads * 128..(t + 1) * kv_heads * 128].fill(sgn);
             }
             Tensor::f32(vec![n, kv_heads, 128], v)
@@ -439,14 +376,9 @@ fn sunk_dec_metal_edges() {
         dec[2] = alt(4, 1);
         let (got, _) = run_edge_step(c, &pf, &dec, expect_reduce);
         // Even rows have balanced +/- values near zero.
-        let r1 = heads * 128;
-        assert!(
-            got[r1].is_finite() && got[r1].abs() < 1e33,
-            "got={}",
-            got[r1]
-        );
+        let r1 = got[heads * 128];
+        assert!(r1.is_finite() && r1.abs() < 1e33, "got={r1}");
     }
-
     // Barred keys, barred NaN values, and sink endpoints.
     for (heads, kv_heads, expect_reduce) in [(8usize, 2usize, true), (40, 40, false)] {
         let cb = case(Mask::Causal, heads, kv_heads, 1, 264, false);
@@ -554,22 +486,16 @@ fn knobs_override_schedule() {
         let dev = tuned(&base_dev, specs);
         lower(&g, 0, &step_dims(&[(0, pos, 1)], ctx), &dev).unwrap()
     };
-
     // splits=1 disables split-K and bq32=1 selects q32 on m=1.
-    let p1 = lower_with(
-        &["sunk_dec_metal:splits=1", "sunk_dec_metal:bq32=1"],
-        320,
-        512,
-    );
+    let both = ["sunk_dec_metal:splits=1", "sunk_dec_metal:bq32=1"];
+    let p1 = lower_with(&both, 320, 512);
     let n1 = kernels(&p1);
     assert!(n1.contains(&KERNEL) && !n1.contains(&REDUCE), "{n1:?}");
     assert_eq!(decode_spec(&p1), (1, "sunk_dec_metal_q32".into()));
-
     // splits=12 overrides auto cap and keeps reduce.
     let p12 = lower_with(&["sunk_dec_metal:splits=12"], 512, 512);
     assert!(kernels(&p12).contains(&KERNEL) && kernels(&p12).contains(&REDUCE));
     assert_eq!(decode_spec(&p12).0, 12);
-
     // min_keys=128 allows keys=128 to lower with sunk_dec_metal.
     let pmk = lower_with(&["sunk_dec_metal:min_keys=128"], 128, 128);
     assert!(kernels(&pmk).contains(&KERNEL));
@@ -593,17 +519,12 @@ fn knobs_scoped_rows_chip() {
         "sunk_dec_metal:splits=12,rows=1,chip=apple9",
         "sunk_dec_metal:bq32=1,rows=1,chip=apple9",
     ];
-    assert_eq!(
-        run_spec(&g, "apple9", 1, specs),
-        (12, "sunk_dec_metal_q32".into())
-    );
+    let scoped = run_spec(&g, "apple9", 1, specs);
+    assert_eq!(scoped, (12, "sunk_dec_metal_q32".into()));
     for (arch, rows) in [("apple8", 1), ("apple9", 4)] {
-        assert_eq!(
-            run_spec(&g, arch, rows, specs),
-            run_spec(&g, arch, rows, &[])
-        );
+        let plain = run_spec(&g, arch, rows, &[]);
+        assert_eq!(run_spec(&g, arch, rows, specs), plain);
     }
-
     // Plan Rows (4) wins over local rows (1).
     let g_fixed = tessera_testkit::freeze_local_rows(g, 1);
     let r = |spec| run_spec(&g_fixed, "apple9", 4, &[spec]).0;
@@ -627,7 +548,6 @@ fn knobs_tuned_parity() {
             .pinned(Pins::all(form).kept(form))
             .favoring("flash_sunk_metal");
         let (mut store, mut runner) = (Store::default(), None);
-
         // Prefill to 132 keys so min_keys=128 runs at 133.
         let mut step_run = |segs: &[(u32, u32, u32)], ctx: u64, specs: &[&str]| {
             let dev = tuned(&base_dev, specs);
@@ -640,25 +560,20 @@ fn knobs_tuned_parity() {
             assert_cos(got_f, want_f, 0.999, &format!("{specs:?} {name} ctx={ctx}"));
             plan
         };
-
         let _ = step_run(&[(0, 0, 64)], 64, &[]);
         let _ = step_run(&[(0, 64, 68)], 132, &[]);
-
         // min_keys=128 lowers odd-tail keys=133 with sunk_dec_metal.
         let p_mk = step_run(&[(0, 132, 1)], 133, &["sunk_dec_metal:min_keys=128"]);
         assert!(kernels(&p_mk).contains(&KERNEL));
-
         // Prefill to 388 keys for splits=12 and bq32=1 odd-tail tests.
         let _ = step_run(&[(0, 133, 64)], 197, &[]);
         let _ = step_run(&[(0, 197, 64)], 261, &[]);
         let _ = step_run(&[(0, 261, 64)], 325, &[]);
         let _ = step_run(&[(0, 325, 63)], 388, &[]);
-
         // splits=12 on odd tail keys=389 exercises split-K reduction.
         let p_s12 = step_run(&[(0, 388, 1)], 389, &["sunk_dec_metal:splits=12"]);
         assert_eq!(decode_spec(&p_s12), (12, "sunk_dec_metal_q16".into()));
         assert!(kernels(&p_s12).contains(&REDUCE));
-
         // bq32=1 on m=1 forces sunk_dec_metal_q32.
         let p_q32 = step_run(&[(0, 389, 1)], 390, &["sunk_dec_metal:bq32=1"]);
         assert_eq!(decode_spec(&p_q32).1, "sunk_dec_metal_q32");
@@ -811,21 +726,12 @@ fn sunk_dec_bf16_io() {
                 let plan = lower(&g, 0, &step_dims(segs, ctx), &tuned(&base, sp)).unwrap();
                 assert!(ok(&plan, expect));
                 if expect == KERNEL {
-                    assert!(
-                        rule_step(&plan, METAL, Some(KERNEL))
-                            .kernel
-                            .needs()
-                            .group_bytes
-                            < 16_384
-                    );
+                    let dec = rule_step(&plan, METAL, Some(KERNEL));
+                    assert!(dec.kernel.needs().group_bytes < 16_384);
                 }
                 let got = advance(&mut runner, plan, settings, None, &ins).remove(0);
-                assert_cos(
-                    got.floats().unwrap(),
-                    want[0].floats().unwrap(),
-                    0.999,
-                    expect,
-                );
+                let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+                assert_cos(got, want, 0.999, expect);
             }
         }
     }

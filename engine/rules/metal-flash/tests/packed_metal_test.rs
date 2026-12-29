@@ -8,7 +8,7 @@ use tessera_rule_cases::testing::has_step as has;
 use tessera_rule_cases::testing::metal::{apple, metal};
 
 use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows};
-use tessera_graph::{DType, Dim, Graph, TensorType};
+use tessera_graph::{DType, Dim, Graph, Shape, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Pins, Settings, View, lower};
@@ -17,6 +17,19 @@ use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
+/// A token port of `shape`.
+fn port(shape: impl Into<Shape>, dtype: DType) -> Port {
+    Port {
+        role: Role::Tokens,
+        ty: TensorType::new(shape, dtype),
+    }
+}
+
+/// The token port of `[from, to)` row bounds.
+fn bounds_port() -> Port {
+    port(vec![Rows.into(), 2u64.into()], DType::U32)
+}
+
 fn packed_graph(causal: bool, [heads, kv_heads, width]: [u64; 3], max_rows: u64) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Rows, max_rows),
@@ -24,22 +37,10 @@ fn packed_graph(causal: bool, [heads, kv_heads, width]: [u64; 3], max_rows: u64)
         Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(HeadDim, width),
     ]);
-    let q_port = Port {
-        role: Role::Tokens,
-        ty: TensorType::new(vec![Rows.into(), Heads.into(), HeadDim.into()], DType::F32),
-    };
-    let kv_port = || Port {
-        role: Role::Tokens,
-        ty: TensorType::new(
-            vec![Rows.into(), KvHeads.into(), HeadDim.into()],
-            DType::F32,
-        ),
-    };
-    let b_port = Port {
-        role: Role::Tokens,
-        ty: TensorType::new(vec![Rows.into(), 2u64.into()], DType::U32),
-    };
-    let [q, k, v, b] = m.entry(EntryKind::Forward, [q_port, kv_port(), kv_port(), b_port]);
+    let q_port = port([Rows, Heads, HeadDim], DType::F32);
+    let kv_port = || port([Rows, KvHeads, HeadDim], DType::F32);
+    let ports = [q_port, kv_port(), kv_port(), bounds_port()];
+    let [q, k, v, b] = m.entry(EntryKind::Forward, ports);
     let scale = 1.0f32 / (width as f32).sqrt();
     let out = m.attend_packed(causal, scale, [&q, &k, &v], &b);
     m.finish([(Role::Logits, &out)])
@@ -54,21 +55,14 @@ fn make_bounds(segs: &[(u32, u32, usize)]) -> Vec<u32> {
 type Seg = (u32, u32, usize);
 
 /// Runs one packed graph on Metal and checks parity.
-fn run_packed(
-    settings: &Settings,
-    g: &Graph,
-    rows: usize,
-    inputs: &[Tensor],
-    pins: Pins,
-    tol: f32,
-) {
+fn run_packed(set: &Settings, g: &Graph, rows: usize, inputs: &[Tensor], pins: Pins, tol: f32) {
     let want = run(g, &[], 0, inputs).unwrap().remove(0);
-    let device = Device::guess(settings).pinned(pins.clone());
+    let device = Device::guess(set).pinned(pins.clone());
     let plan = lower(g, 0, &[(Rows, rows as u64)], &device).unwrap();
     assert!(has(&plan, "packed_metal"), "rows={rows} {pins:?}");
     assert!(!has(&plan, "strided"), "rows={rows} {pins:?}");
     let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
-    let got = open(plan, settings).unwrap().run(&views).unwrap().remove(0);
+    let got = open(plan, set).unwrap().run(&views).unwrap().remove(0);
     let diff = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
     assert!(diff < tol, "rows={rows} {pins:?}: diff={diff}");
 }
@@ -110,15 +104,8 @@ fn packed_metal_matches() {
     ];
     for (dims, segs) in cases {
         for causal in [false, true] {
-            check(
-                &settings,
-                causal,
-                dims,
-                segs,
-                Pins::default(),
-                4e-3,
-                &mut draws,
-            );
+            let pins = Pins::default();
+            check(&settings, causal, dims, segs, pins, 4e-3, &mut draws);
         }
     }
 }
@@ -147,15 +134,8 @@ fn packed_metal_edge_bounds() {
         }
     }
     // Single-row edge case (`rows = 1`, `D = 72`).
-    check(
-        &settings,
-        false,
-        [2, 2, 72],
-        &[(0, 1, 1)],
-        Pins::default(),
-        3e-3,
-        &mut draws,
-    );
+    let (one, pins): (&[Seg], _) = (&[(0, 1, 1)], Pins::default());
+    check(&settings, false, [2, 2, 72], one, pins, 3e-3, &mut draws);
 }
 
 #[test]
@@ -191,19 +171,8 @@ fn packed_metal_peels_qkv() {
     let total = qw + 2 * kvw;
     for causal in [false, true] {
         let m = Model::new(vec![Dim::bounded(Rows, rows as u64)]);
-        let [qkv, b] = m.entry(
-            EntryKind::Forward,
-            [
-                Port {
-                    role: Role::Tokens,
-                    ty: TensorType::new(vec![Rows.into(), total.into()], DType::F32),
-                },
-                Port {
-                    role: Role::Tokens,
-                    ty: TensorType::new(vec![Rows.into(), 2u64.into()], DType::U32),
-                },
-            ],
-        );
+        let qkv = port(vec![Rows.into(), total.into()], DType::F32);
+        let [qkv, b] = m.entry(EntryKind::Forward, [qkv, bounds_port()]);
         let q = qkv
             .slice(1, 0u64, qw)
             .reshape(vec![Rows.into(), heads.into(), width.into()]);

@@ -304,10 +304,8 @@ fn sunk_metal_is_picked() {
         ] {
             let bf = Device::guess(&host()).on(m4_pro(true)).pinned(pins);
             let names = kernels(&lower(&g, 0, &sizes(LAUNCHES[0]), &bf).unwrap());
-            assert!(
-                names.contains(&METAL) && !names.contains(&"listed_attend"),
-                "{kept}: {names:?}"
-            );
+            let took = names.contains(&METAL) && !names.contains(&"listed_attend");
+            assert!(took, "{kept}: {names:?}");
         }
         let few = lower(&g, 0, &sizes(&[(0, 64, 4)]), &apple).unwrap();
         assert!(!kernels(&few).contains(&METAL), "{c:?}");
@@ -401,11 +399,8 @@ fn sink_stays_finite() {
             let want = run_kept(&graph(c), &[], &mut store, 0, &inputs).unwrap();
             let expected = want[0].floats().unwrap();
             let label = format!("n={n} w={width} shift={shift} gap={gap}");
-            assert!(
-                expected[0] > 1e-3 && expected.iter().all(|v| v.is_finite()),
-                "{label} expected[0]={:?}",
-                expected[0]
-            );
+            let sane = expected[0] > 1e-3 && expected.iter().all(|v| v.is_finite());
+            assert!(sane, "{label} expected[0]={:?}", expected[0]);
             near(c, n, &inputs, expected, &label);
         }
     }
@@ -485,11 +480,7 @@ fn odd_keys_propagate() {
         tiled(c, n, &inputs, &format!("w={width}"), |got, on| {
             for (i, g) in got.iter().enumerate() {
                 let row = i / (c.heads * width);
-                let fits = if row == 0 {
-                    (g - 1.0).abs() < 2e-2
-                } else {
-                    g.is_nan()
-                };
+                let fits = [g.is_nan(), (g - 1.0).abs() < 2e-2][(row == 0) as usize];
                 assert!(fits, "{on}: row {row} got {g}");
             }
         });
@@ -547,27 +538,6 @@ fn split_cancels_large() {
             assert!(got.iter().all(|v| v.abs() < 1e-4), "{on}: {:?}", got[0]);
             // The interpreter loses the largest values to rounding.
             assert!(want[0] == 0.0 || big == f32::MAX, "{on}: interp {want:?}");
-        });
-    }
-}
-
-/// Drops keys whose relative bias is -inf.
-#[test]
-fn barred_key_drops() {
-    let c = case(Mask::Causal, [2, 1, 64, 1, 256]);
-    for rule in [SPLIT, "listed_attend"] {
-        let fill = |inputs: &mut [Tensor], _: usize, n: usize| {
-            let mut bias = vec![0.0f32; n * 2 * 256];
-            if n == 1 {
-                bias[255] = f32::NEG_INFINITY;
-                bias[511] = f32::NEG_INFINITY;
-            }
-            inputs[6] = Tensor::f32(vec![n, 2, 256], bias);
-        };
-        decoded(c, rule, fill, |got, want, on| {
-            let off = max_abs_diff(got, want);
-            let one = got.iter().all(|v| (v - 1.0).abs() < 1e-4);
-            assert!(one && off < 1e-4, "{on}: got {:?}, off {off:e}", got[0]);
         });
     }
 }

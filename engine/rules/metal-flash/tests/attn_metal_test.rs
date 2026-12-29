@@ -48,11 +48,7 @@ fn attn_metal_matches() {
                     let mut device = Device::guess(&settings).pinned(pins.clone());
                     device.kept = layout;
                     let plan = lower(&g, 0, &sizes, &device).unwrap();
-                    let want_k = if n > 16 {
-                        "attn_metal_pf"
-                    } else {
-                        "attn_metal_dec"
-                    };
+                    let want_k = taker(n);
                     let deferred = n > 16
                         && layout.name() == "dense"
                         && width == 128
@@ -111,6 +107,11 @@ fn attn_metal_matches() {
     }
 }
 
+/// The kernel that takes a step of `rows` rows.
+fn taker(rows: u64) -> &'static str {
+    ["attn_metal_dec", "attn_metal_pf"][(rows > 16) as usize]
+}
+
 fn swa(mut g: tessera_graph::Graph, back: u64) -> tessera_graph::Graph {
     for n in &mut g.nodes {
         if let Op::Attend(a) = &mut n.op {
@@ -131,7 +132,6 @@ fn gqa_step(
     let (slots, positions) = rows(segs);
     let n = slots.len();
     let ctx = segs.iter().map(|&(_, s, c)| s + c).max().unwrap() as u64;
-    let m = segs.len() as u64;
     let inputs = [
         draws.tensor(vec![n, heads, width]),
         draws.tensor(vec![n, kv_heads, width]),
@@ -139,12 +139,8 @@ fn gqa_step(
         Tensor::u32(vec![n], slots),
         Tensor::u32(vec![n], positions),
     ];
-    let sizes = [
-        (Seqs, seqs),
-        (Rows, n as u64),
-        (Context, ctx),
-        (Segments, m),
-    ];
+    let (n, m) = (n as u64, segs.len() as u64);
+    let sizes = [(Seqs, seqs), (Rows, n), (Context, ctx), (Segments, m)];
     (inputs, sizes)
 }
 
@@ -188,22 +184,13 @@ fn knobs_override_attn_schedule() {
         let k: &[&str] = if spec.is_empty() { &[] } else { &[spec] };
         assert_eq!(splits(&run(r, c, k), ATTN), want, "{spec}");
     }
-    assert!(has(
-        &run(8, 2048, &["attn_metal:prefill_min_rows=8"]),
-        "attn_metal_pf"
-    ));
+    let pf = run(8, 2048, &["attn_metal:prefill_min_rows=8"]);
+    assert!(has(&pf, "attn_metal_pf"));
     let base = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 2048)], [32, 2, 128], 8192, 2);
     let (g_swa, d_swa) = (swa(base, 2047), dev("applegpu_g14s", FP8_FORM, true, &[]));
     for r in [1u64, 2, 8, 16, 64, 2048] {
         let p = lower(&g_swa, 0, &sz(r, 131072), &d_swa).unwrap();
-        assert!(has(
-            &p,
-            if r <= 16 {
-                "attn_metal_dec"
-            } else {
-                "attn_metal_pf"
-            }
-        ));
+        assert!(has(&p, taker(r)));
     }
 }
 
@@ -359,17 +346,10 @@ fn attn_metal_bf16_io() {
     let mut m5 = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
     (m5.limits.msl_bfloat, m5.limits.tensor_ops) = (true, true);
     let d_m5 = Device::guess(&host()).on(m5).pinned(pins.clone());
-    let p_m5 = lower(
-        &gqa_io([32, 4, 128], 2048, true, true),
-        0,
-        &sz(64, 2048),
-        &d_m5,
-    )
-    .unwrap();
-    assert!(
-        ok(&p_m5, "attn_metal_pf")
-            && entries(&p_m5, |x| x == "attn_metal") == ["am_pf_tx_128_bf16"]
-    );
+    let g_m5 = gqa_io([32, 4, 128], 2048, true, true);
+    let p_m5 = lower(&g_m5, 0, &sz(64, 2048), &d_m5).unwrap();
+    assert!(ok(&p_m5, "attn_metal_pf"));
+    assert_eq!(entries(&p_m5, |x| x == "attn_metal"), ["am_pf_tx_128_bf16"]);
     let Some(settings) = metal() else { return };
     let mut base = Device::guess(&settings).pinned(pins);
     base.kept = &kept::PAGED16;
