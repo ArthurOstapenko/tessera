@@ -110,8 +110,9 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
 
     let knobs = DecKnobs::read(tune);
     let mut fc1_knobs = knobs;
-    // Grouped TMA decode beats register-direct FC1.
-    if dc.grouped
+    let base_ctas = (c.gate.n / BLOCK) * (2 - usize::from(plain)) * dc.max_slots;
+    // Grouped or narrow-solo TMA decode beats register-direct FC1.
+    if (dc.grouped || base_ctas <= 128)
         && knobs.tma
         && tree
             .knobs

@@ -577,6 +577,17 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let base_ctas = (m.gate.n / BLOCK) * 2 * max_slots;
     let dims = [m.gate.n, m.total_rows, m.down.count, ex, 2];
     let (knob_sk, u) = decode_knob_sk(tree, tgt, &tune, dims, base_ctas);
+    let blk_per = m.gate.k / BLOCK;
+    let user_reg = tree
+        .knobs
+        .at("picked_trellis_decode", "reg_fc1", &tgt)
+        .is_some_and(|v| v != 0);
+    let tma_fc1 = tune.tma() != 0 && !user_reg && (grouped || base_ctas <= 128);
+    let knob_sk = if !u && tma_fc1 && tune.fc1_sk_target() == 0 && knob_sk > 2 && blk_per >= 8 {
+        knob_sk.min(blk_per / 4)
+    } else {
+        knob_sk
+    };
     let cap_sk = is_batched(tree) || (tune.sk_cap_rows() > 0 && m.rows >= tune.sk_cap_rows());
     let sk = batched_sk_cap(
         [m.gate.n, local_rows, m.down.count, max_slots, 2],

@@ -7,7 +7,7 @@ use tessera_cuda_trellis_moe as _;
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Compute, Plan, Source};
 use tessera_rule_cases::testing::trellis::{
-    MoeFix, fill_f32, first_out, has_def, live_cuda, low, moe_dev, moe_graph, moe_spec, sm120,
+    MoeFix, fill_f32, first_out, gb10, has_def, live_cuda, low, moe_dev, moe_graph, moe_spec, sm120,
 };
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -376,6 +376,96 @@ fn uniform_reg_fc1_cuda() {
         &fnames,
         &[1, 4, 16],
         &[&r2],
+        false,
+    );
+}
+
+#[test]
+fn sm121_narrow_dispatch() {
+    let fc1 = "dec_fc1_pmul1x_f16_v3";
+    let sk_of = |p: &Plan| {
+        p.steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_dec_fc1")
+            .map(|s| s.kernel.sizes()[3])
+    };
+    let g = moe_graph(
+        moe_spec([256, 8, 2048, 512], [true, true], None, true),
+        None,
+    );
+    let d121 = moe_dev(&gb10(), Compute::Bf16, "trellis_mix_pmul1x_f16", true);
+    for (m, want) in [
+        (1u64, 4usize),
+        (2, 4),
+        (3, 2),
+        (4, 2),
+        (8, 2),
+        (12, 2),
+        (16, 2),
+        (24, 2),
+        (32, 1),
+    ] {
+        let p = low(&g, m, &d121);
+        assert!(!has_def(&p, fc1, "#define DEC_REG_FC1 1"), "m={m}");
+        assert!(has_def(&p, fc1, "#define DEC_TMA 1"), "m={m}");
+        assert_eq!(
+            (smem_of(&p, fc1), sk_of(&p)),
+            (Some(24_592), Some(want)),
+            "m={m}"
+        );
+    }
+    let mut d_reg = d121.clone();
+    set_dec(&mut d_reg, &[("reg_fc1", 1)]);
+    let p_reg = low(&g, 1, &d_reg);
+    assert!(has_def(&p_reg, fc1, "#define DEC_REG_FC1 1"));
+    assert_eq!(
+        (smem_of(&p_reg, fc1), sk_of(&p_reg)),
+        (Some(8_192), Some(8))
+    );
+    let mut d_sk8 = d121.clone();
+    set_dec(&mut d_sk8, &[("fc1_split_k", 8)]);
+    let p_sk8 = low(&g, 1, &d_sk8);
+    assert!(has_def(&p_sk8, fc1, "#define DEC_TMA 1") && sk_of(&p_sk8) == Some(8));
+    let g_wide = moe_graph(
+        moe_spec([512, 16, 1536, 1536], [true, true], None, true),
+        None,
+    );
+    let p_wide = low(&g_wide, 1, &d121);
+    assert!(has_def(&p_wide, fc1, "#define DEC_REG_FC1 1"));
+    assert_eq!(
+        (smem_of(&p_wide, fc1), sk_of(&p_wide)),
+        (Some(8_192), Some(6))
+    );
+    let d120 = moe_dev(
+        &sm120("NVIDIA sm_120", 170, 1792e9),
+        Compute::Bf16,
+        "trellis_mix_pmul1x_f16",
+        true,
+    );
+    let p120 = low(&g, 1, &d120);
+    assert!(has_def(&p120, fc1, "#define DEC_REG_FC1 1") && smem_of(&p120, fc1) == Some(8_192));
+}
+
+#[test]
+fn sm121_tma_sk_cuda() {
+    let sk4 = [
+        ("tma", 1),
+        ("reg_fc1", 0),
+        ("fc1_split_k", 4),
+        ("fused_gu_min_rows", 999),
+    ];
+    let sk2 = [
+        ("tma", 1),
+        ("reg_fc1", 0),
+        ("fc1_split_k", 2),
+        ("fused_gu_min_rows", 999),
+    ];
+    run_cases(
+        0x5A12_7E41,
+        [16, 8, 1024, 256],
+        &["trellis_mix_pmul1x_f16"],
+        &[1, 2, 12],
+        &[&sk4, &sk2],
         false,
     );
 }
