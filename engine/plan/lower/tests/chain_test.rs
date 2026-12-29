@@ -16,7 +16,6 @@ mod common;
 fn row(stage: Stage) -> Op {
     Op::Row(Row(vec![stage]))
 }
-
 /// The chain site at `g`'s first output, and its tree.
 fn chain_at(g: &Graph) -> (Chain, Tree<'_>) {
     let dev = Device::default();
@@ -41,26 +40,18 @@ fn chain_stops_turn() {
 
 /// Equal name and Debug text. Entry and source differ.
 #[derive(Clone, Copy, Kernel)]
-#[launch(
-    name = "same_op",
-    sizes = [8, 640],
-    source = same_source,
-    launches = Vec::new(),
-)]
+#[launch(name = "same_op", sizes = [8, 640], source = same_source, launches = Vec::new())]
 struct Same(&'static str, Body);
-
 #[derive(Clone, Copy)]
 enum Body {
     Text(&'static str),
     Made(MapStage),
 }
-
 impl std::fmt::Debug for Same {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("same")
     }
 }
-
 fn same_source(k: &Same) -> Source {
     let stage = match k.1 {
         Body::Text(text) => {
@@ -75,21 +66,8 @@ fn same_source(k: &Same) -> Source {
     body.entry = k.0.into();
     Source::Made(body)
 }
-
 fn step_of<K: Kernel + 'static>(k: K, len: usize) -> Step {
-    Step {
-        kernel: KernelRef::new(k),
-        rule: "r",
-        site: None,
-        reads: Vec::new(),
-        write: Slot::floats(0, len),
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
-    }
+    Step::new(KernelRef::new(k), "r", Vec::new(), Slot::floats(0, len))
 }
 
 #[test]
@@ -129,49 +107,31 @@ fn timings_prefer_source() {
     assert!((dev.seconds_in(0, &b, 16, true) - 40e-3).abs() < 1e-9);
 }
 
-struct CountingMade {
-    calls: Arc<AtomicUsize>,
-    loads: Option<Arc<AtomicUsize>>,
-    key: Option<u64>,
-    scale: bool,
+type Count = Arc<AtomicUsize>;
+/// Source calls, load calls, load key and scale.
+struct CountingMade(Count, Option<Count>, Option<u64>, bool);
+fn counting(calls: &Count, loads: Option<&Count>, key: Option<u64>, scale: bool) -> CountingMade {
+    CountingMade(Arc::clone(calls), loads.map(Arc::clone), key, scale)
 }
-
-fn counting(
-    calls: &Arc<AtomicUsize>,
-    loads: Option<&Arc<AtomicUsize>>,
-    key: Option<u64>,
-    scale: bool,
-) -> CountingMade {
-    let (calls, loads) = (Arc::clone(calls), loads.map(Arc::clone));
-    CountingMade {
-        calls,
-        loads,
-        key,
-        scale,
-    }
-}
-
 impl std::fmt::Debug for CountingMade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "counting_made {} {}", self.scale, self.loads.is_some())
+        write!(f, "counting_made {} {}", self.3, self.1.is_some())
     }
 }
-
 impl Kernel for CountingMade {
     fn name(&self) -> &'static str {
         "counting_made"
     }
     fn source(&self) -> Source {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        scaled_map(self.scale).source()
+        self.0.fetch_add(1, Ordering::Relaxed);
+        scaled_map(self.3).source()
     }
     fn load(&self, len: usize) -> Option<tessera_lower::Load> {
-        let loads = self.loads.as_ref()?;
-        loads.fetch_add(1, Ordering::Relaxed);
-        scaled_map(self.scale).load(len)
+        self.1.as_ref()?.fetch_add(1, Ordering::Relaxed);
+        scaled_map(self.3).load(len)
     }
     fn load_key(&self) -> Option<u64> {
-        self.key
+        self.2
     }
     fn launches(&self, _: &Step) -> Vec<Launch> {
         Vec::new()
@@ -194,10 +154,8 @@ fn unmeasured_skips_source() {
     let id = step.kernel.identity();
     let seen = calls.load(Ordering::Relaxed);
     for _ in 0..100 {
-        assert_eq!(
-            (step.kernel.identity(), step.kernel.entry()),
-            (id.clone(), id.0.clone())
-        );
+        let ids = (step.kernel.identity(), step.kernel.entry());
+        assert_eq!(ids, (id.clone(), id.0.clone()));
         assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
     }
     assert_eq!(calls.load(Ordering::Relaxed), seen);
@@ -217,25 +175,20 @@ fn gb10_device() -> Device {
 #[test]
 fn unmeasured_caches_chip_model() {
     let dev = gb10_device();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let loads = Arc::new(AtomicUsize::new(0));
+    let (calls, loads) = (Arc::default(), Arc::default());
     let k = counting(&calls, Some(&loads), Some(1), false);
     let first = dev.seconds(&k, 256);
     assert!(first > 0.0);
     for _ in 0..100 {
         assert_eq!(dev.seconds(&k, 256), first);
     }
-    assert_eq!(
-        (calls.load(Ordering::Relaxed), loads.load(Ordering::Relaxed)),
-        (0, 1)
-    );
+    let got = [&calls, &loads].map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(got, [0, 1]);
     // Distinct load keys never alias on the same device.
-    let other_loads = Arc::new(AtomicUsize::new(0));
+    let other_loads = Arc::default();
     let other = counting(&calls, Some(&other_loads), Some(2), true);
-    assert_eq!(
-        dev.seconds(&other, 16_777_216),
-        gb10_device().seconds(&other, 16_777_216)
-    );
+    let fresh = gb10_device().seconds(&other, 16_777_216);
+    assert_eq!(dev.seconds(&other, 16_777_216), fresh);
     assert_eq!(other_loads.load(Ordering::Relaxed), 2);
 }
 
@@ -270,20 +223,15 @@ fn order_free(a: &dyn Kernel, b: &dyn Kernel, len: usize) -> (f64, f64) {
     assert_eq!((ba.seconds(b, len), ba.seconds(a, len)), (fb, fa));
     (fa, fb)
 }
-
 #[derive(Debug, Kernel)]
 #[launch(
-    name = "derived_keyed",
-    sizes = [16],
-    source = Map::plain(vec![MapStage::Add]).source(),
-    launches = Vec::new(),
-    load = scaled_map(self.scale).load(len),
+    name = "derived_keyed", sizes = [16], source = Map::plain(vec![MapStage::Add]).source(),
+    launches = Vec::new(), load = scaled_map(self.scale).load(len),
     load_key = tessera_lower::load_key(self.scale),
 )]
 struct DerivedKeyed {
     scale: bool,
 }
-
 fn scaled_map(scale: bool) -> Map {
     Map::plain(vec![if scale {
         MapStage::Scale(1.5)
@@ -291,25 +239,18 @@ fn scaled_map(scale: bool) -> Map {
         MapStage::Add
     }])
 }
-
 struct LoadPolicy(bool);
-
 impl std::fmt::Debug for LoadPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LoadPolicy")
     }
 }
-
 #[derive(Debug, Kernel)]
 #[launch(
-    name = "derived_policy",
-    sizes = [16],
-    source = self.map().source(),
-    launches = Vec::new(),
-    load = self.map().load(len),
+    name = "derived_policy", sizes = [16], source = self.map().source(),
+    launches = Vec::new(), load = self.map().load(len),
 )]
 struct PolicyKernel(LoadPolicy);
-
 impl PolicyKernel {
     fn map(&self) -> Map {
         scaled_map(!self.0.0)
@@ -423,7 +364,6 @@ fn clamp_graph(min_first: bool, lo: f32, shared: bool) -> (Graph, [NodeId; 2]) {
     push_entry(g, EntryKind::Step, &ins, outs);
     (graph, [x, up])
 }
-
 fn clamp_chain(min_first: bool, lo: f32, shared: bool) -> (Chain, Vec<tessera_lower::T>) {
     let (g, ins) = clamp_graph(min_first, lo, shared);
     let (chain, tree) = chain_at(&g);
@@ -457,18 +397,12 @@ fn chain_folds_clamp() {
 fn timed_fast_skips_sizes() {
     #[derive(Debug, Kernel)]
     #[launch(
-        name = "cnt_sz",
-        sizes = { self.0.fetch_add(1, Ordering::Relaxed); vec![16] },
-        source = Map::plain(vec![]).source(),
-        launches = vec![],
-        load_key = 42,
+        name = "cnt_sz", sizes = { self.0.fetch_add(1, Ordering::Relaxed); vec![16] },
+        source = Map::plain(vec![]).source(), launches = vec![], load_key = 42,
     )]
     struct CntSz(Arc<AtomicUsize>);
     let (calls, mut dev) = (Arc::new(AtomicUsize::new(0)), Device::default());
-    let (k, st) = (
-        CntSz(Arc::clone(&calls)),
-        step_of(CntSz(Arc::clone(&calls)), 16),
-    );
+    let (k, st) = (CntSz(Arc::clone(&calls)), step_of(CntSz(calls.clone()), 16));
     dev.fit([(&st, 1e-3)]);
     calls.store(0, Ordering::Relaxed);
     (0..8).for_each(|_| assert!((dev.seconds(&k, 16) - 1e-3).abs() < 1e-9));
