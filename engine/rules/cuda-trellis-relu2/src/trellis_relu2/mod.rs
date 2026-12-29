@@ -966,11 +966,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 sv_first: m.down.sv_first,
                 dual_ob,
                 split_n: dn_split,
-                parts: if m.row_in {
-                    tune.row_parts() as usize
-                } else {
-                    1
-                },
+                parts: if m.row_in { tune.row_parts() } else { 1 },
                 flags: down_flags,
                 opts: DecOpts {
                     k2: m.dk2,
