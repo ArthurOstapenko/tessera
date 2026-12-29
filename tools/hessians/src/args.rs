@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tessera_checkpoint::hessian::sha256_hex;
-use tessera_rules::grouped::TILE;
+use tessera_cuda_rocm_bf16::grouped::TILE;
 
 /// Layer sets as given, before the layer count is known.
 #[derive(Clone, Debug, Default)]

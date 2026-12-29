@@ -1,4 +1,5 @@
 //! CUDA parity tests for grouped MXFP8 MoE GEMM.
+use tessera_cuda_rocm_bf16 as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Placement, Port, Role, TensorType};

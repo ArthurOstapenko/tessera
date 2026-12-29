@@ -1,5 +1,6 @@
 //! Row-prefix sliced weight lowering tests.
 
+use tessera_device_linear as _;
 use tessera_rules as _;
 
 use tessera_graph::DimName::Rows;

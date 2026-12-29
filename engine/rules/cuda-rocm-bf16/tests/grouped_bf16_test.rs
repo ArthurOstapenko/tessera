@@ -1,4 +1,5 @@
 //! CUDA parity for grouped BF16 BM64 and BM128 kernels.
+use tessera_cuda_rocm_bf16 as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::Graph;
 use tessera_interp::{Tensor, run};

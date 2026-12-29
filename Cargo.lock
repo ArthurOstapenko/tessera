@@ -3331,6 +3331,7 @@ dependencies = [
  "tessera-composites",
  "tessera-device",
  "tessera-device-linear",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3529,9 +3530,11 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-rule-cases",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -3865,6 +3868,7 @@ dependencies = [
  "serde_json",
  "tessera-bundle",
  "tessera-checkpoint",
+ "tessera-cuda-rocm-bf16",
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",

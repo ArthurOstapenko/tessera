@@ -151,13 +151,13 @@ fn gab_emits_at(k: &GdnAb, output: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn is_mx8_or_planar(form: &dyn Stored) -> bool {
+fn mx8_or_planar(form: &dyn Stored) -> bool {
     mx8_weight(form) || form.name() == "mxfp8p"
 }
 
 fn gab_source(k: &GdnAb) -> Source {
     let planar = k.w_form.name() == "mxfp8p";
-    let entry = match (is_mx8_or_planar(k.w_form), planar, k.x_bf16) {
+    let entry = match (mx8_or_planar(k.w_form), planar, k.x_bf16) {
         (true, true, true) => "gdn_ab_mxfp8p_bf16",
         (true, true, false) => "gdn_ab_mxfp8p_f32",
         (true, false, true) => "gdn_ab_mxfp8_bf16",
@@ -415,7 +415,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let [n, k] = tree.node(wb).shape[..] else {
         return None;
     };
-    let k_align = if is_mx8_or_planar(w_form) { 32 } else { 8 };
+    let k_align = if mx8_or_planar(w_form) { 32 } else { 8 };
     let rows = tree.elements(x).checked_div(k)?;
     let rows_ok = if rocm {
         rows <= UNROLLED_ROWS
