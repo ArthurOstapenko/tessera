@@ -765,8 +765,12 @@ fn run_solo_inner<D: SoloDraft>(
                         break;
                     }
                 }
-                end_round!('run, tree.tokens(), (tr.spec_acc, tr.bonus), ended);
                 let commit = tr.posterior.len();
+                if let Some(k) = drafter.kept() {
+                    let fed = tr.posterior[..commit - 1].iter().copied();
+                    k.feed([anchor].into_iter().chain(fed), start + tree.len());
+                }
+                end_round!('run, tree.tokens(), (tr.spec_acc, tr.bonus), ended);
                 let mut discard = SpecStats::default();
                 if let Some(kept) = tr.taps {
                     let s = st.sink(lead, &mut discard);
