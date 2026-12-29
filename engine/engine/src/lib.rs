@@ -47,6 +47,8 @@ mod target;
 mod target_test;
 pub mod testing;
 mod tree;
+#[cfg(test)]
+mod tree_test;
 
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,

@@ -7,8 +7,9 @@ use tessera_models_core::shared::{Attend, Side, Stack, Steps, Swiglu, TapSink, p
 use tessera_trace::DimName::{Context, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, Embed, Graph, Kept, Linear, Mask, Model, Norm, Pairs,
-    Role, Tensor, TensorType, Vector, Weights, declare, pick, step_ports_with, tokens,
+    Act, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Kept, Linear, Mask, Model, Norm,
+    Pairs, Role, Tensor, TensorType, Vector, Weights, declare, mask_port, pick, step_ports_with,
+    tokens,
 };
 
 pub struct Config {
@@ -22,6 +23,8 @@ pub struct Config {
     query_scale: f32,
     output_scale: f32,
     cap: f32,
+    /// Emit tree-mask verify and snapshot KV compaction step entries.
+    pub tree_verify: bool,
 }
 
 impl Config {
@@ -60,6 +63,7 @@ impl Config {
             query_scale: k.read(&text, "qk_scale_factor"),
             output_scale: k.read(&text, "output_multiplier"),
             cap: k.read(&text, "final_logit_softcapping"),
+            tree_verify: false,
         }
     }
 }
@@ -143,16 +147,31 @@ struct HostDecoder {
     head: Embed,
 }
 
-tessera_models_core::pass!('a, Config, &'a [[Kept; 2]]);
+struct Pass<'a> {
+    m: &'a Model,
+    c: &'a Config,
+    positions: &'a Tensor,
+    rope_positions: &'a Tensor,
+    step: Option<(&'a Tensor, &'a [[Kept; 2]])>,
+    tree_meta: Option<&'a Tensor>,
+}
 
 impl Pass<'_> {
+    fn lead(&self, rest: impl IntoIterator<Item = DimExpr>) -> Vec<DimExpr> {
+        let lead = match self.step {
+            Some(_) => vec![Rows.into()],
+            None => tessera_models_core::shared::rows([]),
+        };
+        lead.into_iter().chain(rest).collect()
+    }
+
     fn attention(&self, i: usize, l: &Layer, h: &Tensor) -> Tensor {
         let c = self.c;
         let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
         let heads = Attend::new(&l.o, self.lead([]), shape);
         let (heads, mask) = match c.theta[i] {
             Some(base) => (
-                heads.rotary(self.positions, base, Pairs::Halves),
+                heads.rotary(self.rope_positions, base, Pairs::Halves),
                 Mask::Back(c.window - 1),
             ),
             None => (heads, Mask::Causal),
@@ -169,7 +188,17 @@ impl Pass<'_> {
                 let by = [slots, self.positions];
                 let [keys, values] = &caches[i];
                 let (k, v) = (k.append(keys, by), v.append(values, by));
-                self.m.attend_rows(mask, scale, [&q, &k, &v], by, None)
+                match self.tree_meta {
+                    Some(meta) => self.m.attend_tree_rows(
+                        mask,
+                        scale,
+                        [&q, &k, &v],
+                        [slots, self.rope_positions],
+                        [None, None],
+                        meta,
+                    ),
+                    None => self.m.attend_rows(mask, scale, [&q, &k, &v], by, None),
+                }
             }
             None => self.m.attend(mask, scale, [&q, &k, &v], None),
         };
@@ -220,7 +249,9 @@ pub fn program(c: &Config) -> Graph {
         m: &m,
         c,
         positions: &pos,
+        rope_positions: &pos,
         step: None,
+        tree_meta: None,
     };
     let [logits] = m.composite(Composite::Model, || {
         let embedded = m.embed(&ids, &w.embed);
@@ -267,14 +298,16 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
         m: &m,
         c,
         positions: &pos,
+        rope_positions: &pos,
         step: Some((&slots, &caches)),
+        tree_meta: None,
     };
     let mut sink = TapSink::new(&c.stack.taps);
     let run = |sink: &mut TapSink| {
         let embedded = ple_in.unwrap_or_else(|| m.embed(&ids, embed.as_ref().expect("embed")));
         pass.logits_from(&layers, &norm_w, &head, embedded, sink)
     };
-    if c.stack.taps.is_empty() {
+    let g = if c.stack.taps.is_empty() {
         let [logits] = m.composite(Composite::Model, || [run(&mut sink)]);
         pick(&m, &logits, allowed.as_ref(), None)
     } else {
@@ -283,5 +316,65 @@ fn stepper_of(c: &Config, host_embed: bool) -> Graph {
             [logits, sink.join().expect("requested taps")]
         });
         pick(&m, &logits, allowed.as_ref(), Some(&taps))
+    };
+    if !c.tree_verify {
+        return g;
     }
+    let masked = c.stack.steps == Steps::Masked;
+    let mut tports = vec![
+        port(Role::Tokens, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+        port(Role::Slots, [Rows], DType::U32),
+        port(Role::RopePositions, [Rows], DType::U32),
+        port(Role::TreeMeta, vec![Rows.into(), 3u64.into()], DType::U32),
+    ];
+    if host_embed {
+        tports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
+    }
+    if masked {
+        tports.push(mask_port());
+    }
+    let mut tins = m.entry_many(EntryKind::Step, &tports).into_iter();
+    let mut next = || tins.next().unwrap();
+    let [ttok, tkv, tslot, trope, tmeta] = [next(), next(), next(), next(), next()];
+    let tple = host_embed.then(&mut next);
+    let tallowed = tins.next();
+    let tpass = Pass {
+        m: &m,
+        c,
+        positions: &tkv,
+        rope_positions: &trope,
+        step: Some((&tslot, &caches)),
+        tree_meta: Some(&tmeta),
+    };
+    let mut tsink = TapSink::new(&c.stack.taps);
+    let trun = |sink: &mut TapSink| {
+        let embedded = tple.unwrap_or_else(|| m.embed(&ttok, embed.as_ref().expect("embed")));
+        tpass.logits_from(&layers, &norm_w, &head, embedded, sink)
+    };
+    let _ = if c.stack.taps.is_empty() {
+        let [tlogits] = m.composite(Composite::Model, || [trun(&mut tsink)]);
+        pick(&m, &tlogits, tallowed.as_ref(), None)
+    } else {
+        let [tlogits, ttaps] = m.composite(Composite::Model, || {
+            let logits = trun(&mut tsink);
+            [logits, tsink.join().expect("requested taps")]
+        });
+        pick(&m, &tlogits, tallowed.as_ref(), Some(&ttaps))
+    };
+    let [cs, csrc, cdst] = m.entry(
+        EntryKind::Step,
+        [
+            port(Role::Slots, [Rows], DType::U32),
+            port(Role::CompactSrc, [Rows], DType::U32),
+            port(Role::CompactDst, [Rows], DType::U32),
+        ],
+    );
+    let compacts: Vec<Tensor> = caches
+        .iter()
+        .flat_map(|kv| [&kv[0], &kv[1]])
+        .map(|k| m.compact_kept(k, &cs, &csrc, &cdst))
+        .collect();
+    let outs: Vec<(Role, &Tensor)> = compacts.iter().map(|t| (Role::CompactDst, t)).collect();
+    m.finish_many(&outs)
 }

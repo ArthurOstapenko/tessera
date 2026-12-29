@@ -609,3 +609,94 @@ fn penalties(prompt: &[u32], presence: f32) -> Option<Box<dyn Guide>> {
     };
     p.guide(prompt)
 }
+
+fn dflash_pair(sp: &tessera_models::dflash::TargetSpec, taps: Vec<u64>) -> (Graph, Graph) {
+    let mut dc = tessera_models::dflash::Config::toy(sp, 4, 0, 2, 48);
+    dc.target_layers = taps;
+    let log = tessera_models::dflash::stepper::<tessera_trace::Norm>(&dc);
+    dc.selector = Some(tessera_models::dflash::SelectorConfig {
+        rank: 4,
+        top_k: 3,
+        svd_rank: None,
+    });
+    (
+        tessera_models::dflash::stepper::<tessera_trace::Norm>(&dc),
+        log,
+    )
+}
+
+/// Builds Muse Glimmer target and lattice/logits DFlash graphs.
+pub fn mg_tree_graphs() -> (Graph, Graph, Graph) {
+    use tessera_models::keys::{Keys, Offered};
+    use tessera_models::muse_glimmer;
+    let json = r#"{"text_config":{"model_type":"muse_glimmer_text","tie_word_embeddings":false,"hidden_activation":"silu","attention_bias":false,"hidden_size":24,"vocab_size":64,"intermediate_size":32,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"sliding_window":3,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0,"qk_scale_factor":3.87,"rope_parameters":{"rope_theta":500000.0},"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],"layer_rope_theta":[500000,500000,500000,0]}}"#;
+    let files = [Offered::parse("config.json", json).unwrap()];
+    let mut keys = Keys::new(&files);
+    let mut tc = muse_glimmer::Config::read(&mut keys, 2, 48);
+    keys.finish().unwrap();
+    (tc.stack.taps, tc.tree_verify) = (vec![2, 4], true);
+    let sp = target_spec(tc.stack.vocab, tc.stack.hidden, tc.stack.layers, false);
+    let (lat, log) = dflash_pair(&sp, vec![2, 4]);
+    (muse_glimmer::stepper(&tc), lat, log)
+}
+
+/// Builds MLA target and lattice/logits DFlash graphs for overlap tests.
+pub fn mla_tree_graphs() -> (Graph, Graph, Graph) {
+    let mut c = tessera_models::mla::Config::glm53_small();
+    (
+        c.stack.max_seqs,
+        c.stack.max_context,
+        c.stack.taps,
+        c.tree_verify,
+    ) = (2, 48, vec![2], true);
+    let sp = target_spec(c.stack.vocab, c.stack.hidden, c.stack.layers, false);
+    let (lat, log) = dflash_pair(&sp, vec![2]);
+    (
+        tessera_models::mla::stepper::<tessera_models::mla::RotatedMoe>(&c),
+        lat,
+        log,
+    )
+}
+
+/// Opens target engine and DFlash drafter with fixed seeds.
+pub fn open_tree_pair(
+    (tg, dg): (&Graph, &Graph),
+    set: &Settings,
+) -> (tessera_engine::Engine, tessera_speculate::Drafter) {
+    use tessera_testkit::{Noise, weights};
+    let r = Recipe::default();
+    let te = tessera_engine::testing::open_engine(tg, &weights(tg, &mut Noise(307)), 48, &r, set);
+    let dr = open_drafter(dg, &weights(dg, &mut Noise(311)), 48, 4, 0, set);
+    (te, dr)
+}
+
+/// Builds a greedy or seeded-sampled tree test request.
+pub fn tree_test_req(p: &[u32], sampled: bool) -> tessera_engine::Request {
+    let mut rq = tessera_engine::testing::req(p, 12);
+    if sampled {
+        rq.sampling = tessera_engine::Sampling {
+            temperature: 0.8,
+            top_k: 8,
+            seed: Some(42),
+            ..Default::default()
+        };
+    }
+    rq
+}
+
+/// Looks up tree-verify test knobs from `(budget, prune, overlap, sampled)`.
+pub fn tree_test_knobs(
+    (bgt, prn, ov, smp): (usize, usize, bool, bool),
+    cat: &str,
+    name: &str,
+) -> Option<usize> {
+    match (cat, name) {
+        ("spec", "tree_budget") => Some(bgt),
+        ("spec", "tree_width") => Some(2),
+        ("spec", "tree_cost_prune") => Some(prn),
+        ("spec", "gumbel_coupled") => Some(usize::from(smp)),
+        ("spec", "dflash_overlap") => Some(usize::from(ov)),
+        ("spec", "suffix_max") => Some(0),
+        _ => None,
+    }
+}

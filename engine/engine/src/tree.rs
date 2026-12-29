@@ -3,7 +3,7 @@
 use crate::{Engine, Error, Row, launch_of, row_bucket};
 use std::time::Instant;
 use tessera_engine_hooks::entries::conf_k;
-use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
+use tessera_engine_hooks::{Pick, TapCb, TapsBuf, VerifyOut, visual};
 use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
 use tessera_graph::Role;
 use tessera_interp::Tensor;
@@ -187,6 +187,18 @@ impl Engine {
         picks: &[Pick],
         taps: bool,
     ) -> Result<(VerifyOut, Option<TapsBuf>), Error> {
+        self.tree_verify_with(rows, rope_pos, tree_meta, picks, (taps, None))
+    }
+
+    /// Runs rank-local tree-mask verification with optional `on_taps` overlap.
+    pub(crate) fn tree_verify_with(
+        &mut self,
+        rows: &[Row],
+        rope_pos: &[u32],
+        tree_meta: &[u32],
+        picks: &[Pick],
+        (taps, on_taps): (bool, Option<TapCb<'_>>),
+    ) -> Result<(VerifyOut, Option<TapsBuf>), Error> {
         let entry = self.tree;
         let synced = self.require_synced().is_ok();
         let all_top = picks.iter().all(|p| *p == Pick::Top);
@@ -267,7 +279,17 @@ impl Engine {
         if taps {
             roles.push(Role::Taps);
         }
-        let outputs = self.run_tree_entry(entry, rows, rope_pos, tree_meta, &roles)?;
+        let tap_idx = taps
+            .then(|| {
+                self.graph.entries[entry]
+                    .outputs
+                    .iter()
+                    .filter(|o| roles.contains(&o.role))
+                    .position(|o| o.role == Role::Taps)
+            })
+            .flatten();
+        let tap_cb = on_taps.filter(|_| taps).zip(tap_idx).map(|(cb, i)| (i, cb));
+        let outputs = self.run_tree_entry(entry, rows, (rope_pos, tree_meta), &roles, tap_cb)?;
         let (tok_slot, log_slot, tap_slot) = {
             let order = &self.graph.entries[entry].outputs;
             let find = |role: Role| {
@@ -309,9 +331,9 @@ impl Engine {
         &mut self,
         entry: usize,
         rows: &[Row],
-        rope_pos: &[u32],
-        tree_meta: &[u32],
+        (rope_pos, tree_meta): (&[u32], &[u32]),
         roles: &[Role],
+        on_taps: Option<(usize, TapCb<'_>)>,
     ) -> Result<Vec<Slot>, Error> {
         self.require_synced()?;
         self.pending_copies.clear();
@@ -414,14 +436,28 @@ impl Engine {
         let tables = (plan.table, plan.index_table);
         let prep = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
+            if let Some((idx, _)) = &on_taps {
+                let slot = *outputs.get(*idx).ok_or(Error::Rows)?;
+                let w = self.taps.ok_or(Error::Taps)?;
+                if !crate::target::tap_fits(slot, rows.len(), w)?.1 && slot.form.name() == "f32" {
+                    return Err(Error::Rows);
+                }
+            }
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
             let _ = self.feed_with_ple(&ple_feeds, &[], 0, rows, filled, None, None, &mut feeds)?;
             Ok(())
         })();
         self.agree_prep(prep)?;
-        let ran = tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, 1);
-        let out = match self.agree_prep(ran.map_err(Error::from))? {
+        let ran = match on_taps {
+            Some((idx, cb)) => {
+                tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)
+                    .map(|()| tessera_run::SliceOut::Done(outputs))
+            }
+            None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, 1)
+                .map_err(Error::from),
+        };
+        let out = match self.agree_prep(ran)? {
             tessera_run::SliceOut::Done(out) => out,
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         };

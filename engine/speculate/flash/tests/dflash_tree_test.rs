@@ -8,7 +8,9 @@ use tessera_engine::testing::{
     collect_ids, float_weights, host_settings, loopback_links, open_engine, req, two_place,
 };
 use tessera_engine::{Engine, Event, Recipe};
-use tessera_engine_hooks::{Error, Head, Hooks, Kept, Pick, Row, TapsBuf, VerifyOut, lanes::Lanes};
+use tessera_engine_hooks::{
+    Error, Head, Hooks, Kept, Pick, Row, TapCb, TapsBuf, VerifyOut, lanes::Lanes,
+};
 use tessera_graph::Graph;
 use tessera_models::{dflash, mla};
 use tessera_speculate::Drafter;
@@ -19,7 +21,7 @@ use tessera_trace::Norm;
 
 #[derive(Default)]
 struct Spy {
-    cnt: [AtomicUsize; 3],
+    cnt: [AtomicUsize; 6],
     log: Mutex<(Vec<u32>, Vec<usize>)>,
 }
 struct TreeHooks<'a> {
@@ -91,14 +93,57 @@ impl Hooks for TreeHooks<'_> {
         m: &[u32],
         p: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        self.spy.cnt[1].fetch_add(1, SeqCst);
+        self.tree_verify_on_taps(r, rp, m, p, None)
+    }
+    fn tree_verify_on_taps(
+        &mut self,
+        r: &[Row],
+        rp: &[u32],
+        m: &[u32],
+        p: &[Pick],
+        on_taps: Option<TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        let round = self.spy.cnt[1].fetch_add(1, SeqCst);
         if r.len() > 4 {
             self.spy.cnt[2].fetch_add(1, SeqCst);
         }
         if let Some(f) = r.first() {
             self.spy.log.lock().unwrap().0.push(f.slot);
         }
-        Hooks::step_tree_verify(self.inner, r, rp, m, p)
+        let spy = &self.spy;
+        let (mut out, taps) = if let Some(cb) = on_taps {
+            let mut wrap = |a: u64, e: usize| {
+                spy.cnt[3].fetch_add(1, SeqCst);
+                cb(a, e)
+            };
+            Hooks::tree_verify_on_taps(self.inner, r, rp, m, p, Some(&mut wrap))?
+        } else {
+            Hooks::step_tree_verify(self.inner, r, rp, m, p)?
+        };
+        if self.fault == 9
+            && let VerifyOut::Ids(ref mut ids) = out
+            && r.len() >= 3
+        {
+            let mof = |i: usize| (u64::from(m[i * 3 + 2]) << 32) | u64::from(m[i * 3 + 1]);
+            let bb = (0..r.len())
+                .take_while(|&i| mof(i) == ((1u64 << (i + 1)) - 1))
+                .count();
+            let bad = (0..32u32)
+                .find(|&t| r.iter().all(|x| x.token != t))
+                .unwrap_or(0);
+            if round == 0 && bb >= 2 {
+                (ids[0], ids[1]) = (r[1].token, bad);
+                spy.cnt[4].fetch_add(1, SeqCst);
+            } else if round == 1 && r.len() > bb {
+                let path: Vec<usize> = (0..=bb).filter(|&j| (mof(bb) & (1u64 << j)) != 0).collect();
+                for w in path.windows(2) {
+                    ids[w[0]] = r[w[1]].token;
+                }
+                ids[bb] = bad;
+                spy.cnt[5].fetch_add(1, SeqCst);
+            }
+        }
+        Ok((out, taps))
     }
 }
 fn tree_pair() -> (Graph, Graph) {
@@ -329,4 +374,68 @@ fn ling32_flash_stepper() {
             && has(&tree, Role::TreeParents)
             && has(&tree, Role::CompactSrc)
     );
+}
+
+/// Muse Glimmer tree verify and on_taps overlap parity.
+#[test]
+fn mg_tree_overlap() {
+    use tessera_speculate_cases::testing::{
+        mg_tree_graphs, mla_tree_graphs, open_tree_pair, tree_test_knobs, tree_test_req,
+    };
+    let run = |pair: (&Graph, &Graph),
+               set: &tessera_lower::Settings,
+               p: &[u32],
+               (bgt, prn, ov, flt, smp): (usize, usize, bool, u8, bool)| {
+        let (mut te, mut dr) = open_tree_pair(pair, set);
+        let can_ov = te.runner().supports_overlap() && dr.supports_overlap();
+        let spy = Arc::new(Spy::default());
+        let mut h = TreeHooks {
+            inner: &mut te,
+            fault: flt,
+            spy: spy.clone(),
+            virt: None,
+        };
+        let mut b = BatchDFlash::new(&mut h, &mut dr)
+            .unwrap()
+            .with_knobs(move |c, n| tree_test_knobs((bgt, prn, ov, smp), c, n));
+        let (tx, rx) = sink();
+        b.submit(tree_test_req(p, smp), tx);
+        let win = tessera_engine::SpecStats::metrics_window();
+        while b.step().unwrap() {}
+        drop(b);
+        let cnt: [usize; 6] = std::array::from_fn(|i| spy.cnt[i].load(SeqCst));
+        let ids = collect_ids(&rx.try_iter().collect::<Vec<_>>());
+        (
+            ids,
+            can_ov,
+            cnt,
+            dr.tap_stats().0,
+            win.finish()["tessera:spec_tree_nodes_total"],
+        )
+    };
+    let ((tg, mg_lat, mg_log), hset, p0) = (mg_tree_graphs(), host_settings(), [3u32, 9, 4, 11, 2]);
+    for dg in [&mg_lat, &mg_log] {
+        for s in [false, true] {
+            let (li, _, lc, _, ln) = run((&tg, dg), &hset, &p0, (0, 1, false, 0, s));
+            let (ti, _, tc, _, tn) = run((&tg, dg), &hset, &p0, (8, 1, false, 0, s));
+            assert_eq!((lc[1], ln), (0, 0));
+            assert!(tc[1] > 0 && tn > 0 && ti == li);
+        }
+    }
+    let (tg2, dg_lat, dg_log) = mla_tree_graphs();
+    let set = tessera_run_device::testing::runs()
+        .into_iter()
+        .find(|s| s.gpu().is_some())
+        .unwrap_or(hset);
+    for dg in [&dg_log, &dg_lat] {
+        let (ni, ov, nc, nt, _) = run((&tg2, dg), &set, &[1, 2, 3, 4], (8, 0, false, 9, false));
+        let (oi, _, oc, ot, _) = run((&tg2, dg), &set, &[1, 2, 3, 4], (8, 0, true, 9, false));
+        assert!(oi == ni && nc[4] >= 1 && nc[5] >= 1 && oc[4] >= 1 && oc[5] >= 1);
+        assert!(!ov || (oc[3] >= 2 && ot < nt && ot > 4));
+        for s in [false, true] {
+            let (li, _, _, _, _) = run((&tg2, dg), &set, &[1, 2, 3, 4], (0, 0, false, 0, s));
+            let (oi, _, oc, _, _) = run((&tg2, dg), &set, &[1, 2, 3, 4], (8, 0, true, 0, s));
+            assert!(oi == li && (!ov || oc[3] > 0));
+        }
+    }
 }

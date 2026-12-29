@@ -8,7 +8,8 @@ use tessera_speculate::round::{KeepRule, Round, RoundEnd, commit_of, observe_ver
 use tessera_speculate_core::follow::span;
 use tessera_speculate_draft::ChunkTaps;
 use tessera_speculate_tree::{
-    TreeConfig, align_tree_budget, build_lattice_tree, verify_greedy, verify_sampled,
+    LogitsDraft, TreeConfig, align_tree_budget, build_lattice_tree_at, build_logits_at,
+    verify_greedy, verify_sampled,
 };
 
 /// Tree DFlash steps on the shared round.
@@ -30,6 +31,12 @@ pub(crate) trait TreeRound {
         cached_host: Option<Vec<f32>>,
         finished: Option<&[bool]>,
     ) -> Result<f64, Error>;
+    fn prep_tree_overlap(
+        &mut self,
+        slot: u32,
+        start: usize,
+        backbone_len: usize,
+    ) -> Result<bool, Error>;
     fn verify_tree_solo(&mut self) -> Result<(), Error>;
 }
 
@@ -73,7 +80,7 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
             || live != 1
             || jobs.len() != 1
             || !self.core.target.has_tree_verify()
-            || !self.draft.drafter.has_lattice()
+            || !(self.draft.drafter.has_lattice() || self.draft.drafter.has_logits())
         {
             return None;
         }
@@ -85,7 +92,7 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
         Some(tcfg)
     }
 
-    /// Runs one lattice draft and attaches a `SpecTree`.
+    /// Runs one lattice or logits draft and attaches a `SpecTree`.
     fn draft_tree_solo(
         &mut self,
         job: &DFlashJob,
@@ -96,43 +103,78 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
     ) -> Result<f64, Error> {
         let t0 = Instant::now();
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
-        let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
-        let all_dev = if job.use_pending {
-            self.active[job.active_idx].d.skip.staged.is_device()
+        let outs = if job.d_old == job.d_new {
+            let wants = drafter.draft_wants_for_entry(1, true, job.gumbel.is_none());
+            drafter.run_cached_batch_wide(
+                &[(job.slot, job.anchor, job.d_new)],
+                &[job.gumbel],
+                wants,
+                false,
+            )?
         } else {
-            raw_dev
-        };
-        if !all_dev && job.use_pending {
-            let it = &mut self.active[job.active_idx];
-            if it.d.skip.staged.is_device() {
-                it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
-                drafter.note_stage(it.d.skip.take_stats());
+            let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
+            let all_dev = if job.use_pending {
+                self.active[job.active_idx].d.skip.staged.is_device()
+            } else {
+                raw_dev
+            };
+            if !all_dev && job.use_pending {
+                let it = &mut self.active[job.active_idx];
+                if it.d.skip.staged.is_device() {
+                    it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
+                    drafter.note_stage(it.d.skip.take_stats());
+                }
             }
-        }
-        let need_host = !all_dev && !job.use_pending;
-        let host =
-            BatchSkip::host_taps(need_host, raw_taps, cached_host, self.core.target.runner())?;
-        let mut taps = DFlashTaps {
-            host,
-            active: &mut self.active,
-            raw: raw_taps,
-            tap_w,
-            target: self.core.target,
-        };
-        let wants = drafter.draft_wants_beam(job.gumbel.is_none());
-        let outs = loop {
-            let tj = taps.tap_job(job);
-            match drafter.run_taps_batch(&[tj], wants) {
-                Ok(o) => break o,
-                Err(e) => {
-                    if !taps.retry(drafter, std::slice::from_ref(job))? {
-                        return Err(e);
+            let need_host = !all_dev && !job.use_pending;
+            let host =
+                BatchSkip::host_taps(need_host, raw_taps, cached_host, self.core.target.runner())?;
+            let mut taps = DFlashTaps {
+                host,
+                active: &mut self.active,
+                raw: raw_taps,
+                tap_w,
+                target: self.core.target,
+            };
+            let wants = drafter.draft_wants_for_entry(0, true, job.gumbel.is_none());
+            loop {
+                let tj = taps.tap_job(job);
+                match drafter.run_taps_batch(&[tj], wants) {
+                    Ok(o) => break o,
+                    Err(e) => {
+                        if !taps.retry(drafter, std::slice::from_ref(job))? {
+                            return Err(e);
+                        }
                     }
                 }
             }
         };
-        let lattice = drafter.read_draft_lattice(&outs)?;
-        let linear = drafter.read_draft_coupled(&outs, &[job.gumbel])?;
+        let has_lattice = drafter.has_lattice();
+        let lattice = if has_lattice {
+            drafter.read_draft_lattice(&outs)?
+        } else {
+            None
+        };
+        let raw_logits = if !has_lattice {
+            drafter.read_draft_logits(&outs)?
+        } else {
+            None
+        };
+        let has_markov = drafter.has_markov();
+        let linear = if let Some((k, ref cands, ref scores)) = lattice
+            && !drafter.ttt_enabled()
+            && k > 0
+            && cands.len().is_multiple_of(k)
+        {
+            tessera_engine_hooks::gumbel::decode_lattice(
+                cands,
+                scores,
+                cands.len() / k,
+                k,
+                &[job.gumbel],
+            )
+        } else {
+            drafter.read_draft_coupled(&outs, &[job.gumbel])?
+        };
         let draft_k = drafter.draft_k();
         self.active[job.active_idx]
             .d
@@ -146,9 +188,8 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
             .saturating_sub(self.active[job.active_idx].seq.start)
             .min(self.core.prefill_chunk)
             .min(max_tree);
-        if let Some((k, cands, scores)) = lattice
-            && cap >= 2
-        {
+        let mut built = None;
+        if cap >= 2 {
             let budget = align_tree_budget(tcfg.budget, cap);
             let depth_n = job.avail.min(draft_k).min(tcfg.max_depth);
             if budget >= 2 && depth_n > 0 {
@@ -157,19 +198,56 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
                     max_depth: depth_n,
                     ..tcfg
                 };
-                let tree =
-                    build_lattice_tree(job.anchor, k, &cands, &scores, depth_n, job.gumbel, &cfg)
-                        .map_err(|_| Error::Rows)?;
-                if tree.len() > 1 {
-                    let it = &mut self.active[job.active_idx];
-                    it.d.pending_tree = Some(tree);
-                    it.d.last_lp = None;
-                    it.seq.suffix.reset_round();
-                    self.draft.drafter.ttt.clear_cached([job.slot]);
+                let spec = &self.active[job.active_idx].spec;
+                let draft_ms = spec.draft_ms(depth_n);
+                let cost = |m| spec.verify_ms(m) + draft_ms;
+                let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
+                built = if let Some((k, cands, scores)) = lattice {
+                    Some(
+                        build_lattice_tree_at(
+                            job.anchor,
+                            (k, depth_n),
+                            (&cands, &scores),
+                            job.gumbel,
+                            &cfg,
+                            cost_fn,
+                        )
+                        .map_err(|_| Error::Rows)?,
+                    )
+                } else if let Some((vocab, logits, conf, backbone)) = raw_logits {
+                    let draft = LogitsDraft {
+                        logits: &logits,
+                        vocab,
+                        conf: conf.as_deref(),
+                        backbone: backbone.as_deref(),
+                        d2t: self.draft.drafter.d2t_table(),
+                        backbone_only: has_markov,
+                    };
+                    Some(build_logits_at(
+                        job.anchor, &draft, job.gumbel, &cfg, cost_fn,
+                    ))
                 } else {
-                    self.active[job.active_idx].d.pending_tree = None;
-                }
+                    None
+                };
             }
+        }
+        if let Some(tree) = built
+            && tree.len() > 1
+        {
+            let tree = if !self.core.target.stateful()
+                || self.core.target.exact_tail_slack() < usize::MAX
+            {
+                tree.heavy_first_dfs()
+            } else {
+                tree
+            };
+            let it = &mut self.active[job.active_idx];
+            it.d.pending_tree = Some(tree);
+            it.d.last_lp = None;
+            it.seq.suffix.reset_round();
+            self.draft.drafter.ttt.clear_cached([job.slot]);
+        } else {
+            self.active[job.active_idx].d.pending_tree = None;
         }
         if let Some(tree) = &self.active[job.active_idx].d.pending_tree
             && self.core.target.has_ple()
@@ -186,6 +264,36 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
             SpecStats::record_draft_ms(draft_ms);
         }
         Ok(draft_ms)
+    }
+
+    /// Prepares overlapped `ctx_pre` on contiguous heavy backbone rows.
+    fn prep_tree_overlap(
+        &mut self,
+        slot: u32,
+        start: usize,
+        backbone_len: usize,
+    ) -> Result<bool, Error> {
+        if !self.core.target.runner().supports_overlap()
+            || !self.draft.overlap
+            || self.core.draft_off
+            || !self.draft.drafter.supports_overlap()
+            || backbone_len == 0
+        {
+            return Ok(false);
+        }
+        let item = &self.active[0];
+        let Some(d_start) = start.checked_sub(item.d.d_base) else {
+            return Ok(false);
+        };
+        if item.d.skip.d_ctx_pos != d_start
+            || !item.d.skip.staged.is_empty()
+            || d_start + backbone_len + self.draft.block > self.draft.draft_ctx
+        {
+            return Ok(false);
+        }
+        self.draft
+            .drafter
+            .prepare_ctx_pre_batch(&[(slot, d_start, backbone_len)])
     }
 
     /// Runs tree-mask verification for the single active unguided slot.
@@ -245,13 +353,42 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
         let meta = tree.meta_u32(start as u32);
         let pick = if sampling { Pick::Host } else { Pick::Top };
         let picks = vec![pick; n_nodes];
+        let backbone_len = (0..n_nodes)
+            .take_while(|&i| i == 0 || tree.parents()[i] == (i - 1) as i32)
+            .count();
+        let armed = self.prep_tree_overlap(slot, start, backbone_len)?;
         let started = Instant::now();
-        let cold0 = self.core.target.runner().cold_events();
-        let (vout, raw_taps) = self
-            .core
-            .target
-            .step_tree_verify(&tree_rows, &rope_pos, &meta, &picks)?;
-        let verify_cold = self.core.target.runner().cold_events() != cold0;
+        let cold0 = (
+            self.core.target.runner().cold_events(),
+            self.draft.drafter.cold_events(),
+        );
+        let step = if armed {
+            let draft = &mut self.draft;
+            let mut cb = |addr, elem| draft.drafter.queue_ctx_pre(addr, elem);
+            self.core.target.tree_verify_on_taps(
+                &tree_rows,
+                &rope_pos,
+                &meta,
+                &picks,
+                Some(&mut cb),
+            )
+        } else {
+            self.core
+                .target
+                .step_tree_verify(&tree_rows, &rope_pos, &meta, &picks)
+        };
+        let overlapped = self.draft.drafter.take_overlap_launched();
+        let (vout, raw_taps) = match step {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = self.draft.drafter.drain_overlap();
+                return Err(e);
+            }
+        };
+        let verify_cold = (
+            self.core.target.runner().cold_events(),
+            self.draft.drafter.cold_events(),
+        ) != cold0;
         let (tv, step_lps) = if sampling {
             let VerifyOut::Logits(mut logits, vocab) = vout else {
                 return Err(Error::Scores);
@@ -275,11 +412,31 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
             let tv = verify_greedy(&tree, &ids, 0).map_err(|_| Error::Rows)?;
             (tv, Vec::new())
         };
-        let mut sel_taps = raw_taps.select_rows(
-            self.core.target.runner(),
-            &tv.accepted_indices,
-            self.cfg.tap_width,
-        )?;
+        let on_backbone = overlapped
+            && tv.accepted_indices.len() <= backbone_len
+            && tv
+                .accepted_indices
+                .iter()
+                .enumerate()
+                .all(|(i, &idx)| i == idx);
+        let use_overlap = on_backbone
+            && start
+                .checked_sub(self.active[0].d.d_base)
+                .is_some_and(|d0| {
+                    d0 + tv.accepted_indices.len() + self.draft.block <= self.draft.draft_ctx
+                });
+        let mut sel_taps = if use_overlap {
+            raw_taps
+        } else {
+            if overlapped {
+                self.draft.drafter.drain_overlap()?;
+            }
+            raw_taps.select_rows(
+                self.core.target.runner(),
+                &tv.accepted_indices,
+                self.cfg.tap_width,
+            )?
+        };
         let mut keep = vec![false; n_nodes];
         for &i in &tv.accepted_indices {
             keep[i] = true;
@@ -297,6 +454,7 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
         let verify_ms = started.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
+            SpecStats::record_tree_nodes(n_nodes.saturating_sub(1));
         }
         let spec_n = tree.max_depth();
         let spec_acc = tv.accepted_tokens.len();
@@ -327,7 +485,22 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
         let mut host = None;
         let mut jobs = Vec::with_capacity(1);
         if !v.fin {
-            let at = (v.old_start, 0, 1 + v.accepted);
+            let at = if use_overlap && self.active[0].seq.start == start + tv.accepted_indices.len()
+            {
+                let d_new = self.active[0].seq.start - self.active[0].d.d_base;
+                self.active[0].d.skip.d_ctx_pos = d_new;
+                (self.active[0].seq.start, 0, 0)
+            } else {
+                if use_overlap {
+                    self.draft.drafter.drain_overlap()?;
+                    sel_taps = sel_taps.select_rows(
+                        self.core.target.runner(),
+                        &tv.accepted_indices,
+                        self.cfg.tap_width,
+                    )?;
+                }
+                (v.old_start, 0, 1 + v.accepted)
+            };
             jobs.extend(self.queue_draft_job(0, at, (spec_n, spec_acc), &sel_taps, &mut host)?);
         }
         self.end_round(RoundEnd {

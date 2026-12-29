@@ -317,6 +317,40 @@ impl SpecTree {
                 stack.push(c);
             }
         }
+        self.remap_order(&order)
+    }
+
+    /// Places the highest-probability backbone contiguously at `[0, 1, ...]`.
+    pub fn heavy_first_dfs(&self) -> Self {
+        let len = self.len();
+        if len <= 2 {
+            return self.clone();
+        }
+        let mut sub = vec![1usize; len];
+        for i in (1..len).rev() {
+            sub[self.parents[i] as usize] += sub[i];
+        }
+        let mut order = Vec::with_capacity(len);
+        let mut stack = vec![0usize];
+        while let Some(u) = stack.pop() {
+            order.push(u);
+            let mut kids = self.children[u].clone();
+            // Push highest-probability child last so DFS visits it first.
+            kids.sort_by(|&a, &b| {
+                self.path_prob[a]
+                    .total_cmp(&self.path_prob[b])
+                    .then_with(|| sub[a].cmp(&sub[b]))
+                    .then_with(|| b.cmp(&a))
+            });
+            for c in kids {
+                stack.push(c);
+            }
+        }
+        self.remap_order(&order)
+    }
+
+    fn remap_order(&self, order: &[usize]) -> Self {
+        let len = self.len();
         let mut map = vec![0usize; len];
         for (new_i, &old_i) in order.iter().enumerate() {
             map[old_i] = new_i;

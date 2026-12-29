@@ -815,6 +815,17 @@ pub trait Hooks {
     ) -> Result<(VerifyOut, TapsBuf), Error> {
         Err(Error::Rows)
     }
+    /// Runs tree-mask verify, calling `on_taps` once taps are ready.
+    fn tree_verify_on_taps(
+        &mut self,
+        rows: &[Row],
+        rope_pos: &[u32],
+        tree_meta: &[u32],
+        picks: &[Pick],
+        _on_taps: Option<TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.step_tree_verify(rows, rope_pos, tree_meta, picks)
+    }
     /// Compacts accepted tree KV rows from `src_pos` to `dst_pos`.
     fn compact_kv(
         &mut self,

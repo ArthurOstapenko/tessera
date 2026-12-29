@@ -464,6 +464,11 @@ impl<'a> DFlashCtx<'a> {
             let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
             build_logits_at(anchor, &draft, gkey, &cfg, cost_fn)
         };
+        let tree = if tree.len() > 1 && (!t.stateful() || t.exact_tail_slack() < usize::MAX) {
+            tree.heavy_first_dfs()
+        } else {
+            tree
+        };
         st.state.last_lp = None;
         st.suffix.reset_round();
         if tree.len() <= 1 {

@@ -146,3 +146,103 @@ fn host_embed_matches_device() {
         assert!(max_abs_diff(got[2].floats().unwrap(), want[2].floats().unwrap()) < 1e-6);
     }
 }
+
+#[test]
+fn tree_verify_lower() {
+    let mut c = config(text(4)).unwrap();
+    (c.stack.taps, c.tree_verify) = (vec![2, 4], true);
+    let (prog, step, host) = (program(&c), stepper(&c), stepper_host_embed(&c));
+    verify(&step).unwrap();
+    verify(&host).unwrap();
+    assert_eq!((step.entries.len(), host.entries.len()), (3, 3));
+    let has =
+        |g: &tessera_graph::Graph, e: usize, r| g.entries[e].inputs.iter().any(|p| p.role == r);
+    assert!(has(&step, 1, Role::TreeMeta) && has(&step, 1, Role::RopePositions));
+    assert!(has(&host, 1, Role::Ple));
+    assert!(has(&step, 2, Role::CompactSrc) && has(&step, 2, Role::CompactDst));
+    c.stack.steps = tessera_models_core::shared::Steps::Masked;
+    let masked = stepper_host_embed(&c);
+    verify(&masked).unwrap();
+    assert!(has(&masked, 1, Role::Allowed) && has(&masked, 1, Role::Ple));
+
+    let (w, mut st, v) = (
+        weights(&step, &mut Noise(73)),
+        Store::default(),
+        c.stack.vocab as usize,
+    );
+    let u = |s: &[usize], d: &[u32]| Tensor::u32(s.to_vec(), d.to_vec());
+    let pre = [
+        u(&[5], &[1, 2, 3, 4, 5]),
+        u(&[5], &[0, 1, 2, 3, 4]),
+        u(&[5], &[0; 5]),
+    ];
+    run_kept(&step, &w, &mut st, 0, &pre).unwrap();
+    // Branching 5-node tree across sliding_window=3.
+    let meta = [5, 1, 0, 5, 3, 0, 5, 7, 0, 5, 9, 0, 5, 25, 0];
+    let tin = [
+        u(&[5], &[10, 11, 12, 13, 14]),
+        u(&[5], &[5, 6, 7, 8, 9]),
+        u(&[5], &[0; 5]),
+        u(&[5], &[5, 6, 7, 6, 7]),
+        u(&[5, 3], &meta),
+    ];
+    let got = run_kept(&step, &w, &mut st, 1, &tin).unwrap();
+    let gl = got[1].floats().unwrap();
+    let rlast = |seq: &[u32]| {
+        let l = seq.len();
+        let pos: Vec<u32> = (0..l as u32).collect();
+        let o = run(&prog, &w, 0, &[u(&[1, l], seq), u(&[1, l], &pos)]).unwrap();
+        o[0].floats().unwrap()[(l - 1) * v..l * v].to_vec()
+    };
+    let br: [&[u32]; 5] = [
+        &[1, 2, 3, 4, 5, 10],
+        &[1, 2, 3, 4, 5, 10, 11],
+        &[1, 2, 3, 4, 5, 10, 11, 12],
+        &[1, 2, 3, 4, 5, 10, 13],
+        &[1, 2, 3, 4, 5, 10, 13, 14],
+    ];
+    for (i, seq) in br.iter().enumerate() {
+        assert!(
+            max_abs_diff(&gl[i * v..(i + 1) * v], &rlast(seq)) < 1e-5,
+            "node {i}"
+        );
+    }
+    // Compact branch [0, 3, 4] and verify next step.
+    let cmp = [u(&[2], &[0, 0]), u(&[2], &[8, 9]), u(&[2], &[6, 7])];
+    run_kept(&step, &w, &mut st, 2, &cmp).unwrap();
+    let nxt = run_kept(
+        &step,
+        &w,
+        &mut st,
+        0,
+        &[u(&[1], &[15]), u(&[1], &[8]), u(&[1], &[0])],
+    )
+    .unwrap();
+    let want = rlast(&[1, 2, 3, 4, 5, 10, 13, 14, 15]);
+    assert!(max_abs_diff(nxt[1].floats().unwrap(), &want) < 1e-5);
+    // Lower tree_verify and compact_kv on sm_121 (32q/2kv/128d).
+    let mut t128 = text(4);
+    for (k, val) in [
+        ("hidden_size", 64),
+        ("intermediate_size", 64),
+        ("num_attention_heads", 32),
+        ("num_key_value_heads", 2),
+        ("head_dim", 128),
+        ("sliding_window", 2048),
+    ] {
+        t128[k] = json!(val);
+    }
+    let mut c128 = config(t128).unwrap();
+    (c128.stack.taps, c128.tree_verify) = (vec![2, 4], true);
+    let g128 = stepper(&c128);
+    let dev = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(Pins::all(F32_FORM));
+    let tp = lower(&g128, 1, &[(Seqs, 2), (Context, 64), (Rows, 16)], &dev).unwrap();
+    let cp = lower(&g128, 2, &[(Seqs, 2), (Context, 64), (Rows, 8)], &dev).unwrap();
+    let n = |p: &Plan, k: &str| p.steps.iter().filter(|s| s.kernel.name() == k).count();
+    assert_eq!(
+        (n(&tp, "cuda_tree_gqa_attend"), n(&cp, "cuda_kv_compact")),
+        (4, 8)
+    );
+}

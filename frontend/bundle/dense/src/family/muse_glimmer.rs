@@ -64,6 +64,9 @@ fn step(arch: &Arch, ask: &Ask) -> Result<Built> {
     }
     c.stack.steps = ask.steps;
     c.stack.taps = ask.taps.to_vec();
+    if ask.overrides.uses_tree_verify() {
+        c.tree_verify = true;
+    }
     let graph = step_graph(ask.dir, ask.manifest, ask.user, ask.overrides, &c)?;
     held(ask, graph, c.stack.layers, &arch.rules())
 }
@@ -79,7 +82,10 @@ fn forward(arch: &Arch, ask: &Ask) -> Result<Built> {
 }
 
 fn part(arch: &Arch, cut: &Cut) -> Result<Part> {
-    let c = read_config(&cut.dir, cut.overrides, cut.sized(256))?;
+    let mut c = read_config(&cut.dir, cut.overrides, cut.sized(256))?;
+    if cut.overrides.uses_tree_verify() {
+        c.tree_verify = true;
+    }
     let graph = step_graph(&cut.dir, cut.manifest, cut.user, cut.overrides, &c)?;
     from_offer(
         graph,

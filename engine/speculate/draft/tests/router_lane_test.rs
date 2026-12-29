@@ -94,3 +94,21 @@ fn router_lane_outputs() {
         }
     }
 }
+
+#[test]
+fn heavy_first_parity() {
+    use tessera_speculate_tree::{TreeConfig, build_lattice_tree, verify_greedy};
+    let c = [10, 20, 30, 11, 21, 31, 12, 22, 32, 13, 23, 33];
+    let s = [2.0, 0.5, 0.0].repeat(12);
+    let l = build_lattice_tree(1, 3, &c, &s, 4, None, &TreeConfig::budgeted(16, 3)).unwrap();
+    let f = l.heavy_first_dfs();
+    assert!(f.validate().is_ok() && f.len() == l.len());
+    assert!((0..4).all(|i| f.find_child(i, 10 + i as u32) == Some(i + 1)));
+    assert!(f.compact_moves(&[0, 1, 2, 3, 4], 100).unwrap().is_empty());
+    let [a, b] = [&l, &f].map(|t| {
+        let (mut g, n) = (vec![99; t.len()], t.find_child(0, 10).unwrap());
+        (g[0], g[n], g[t.find_child(n, 21).unwrap()]) = (10, 21, 77);
+        verify_greedy(t, &g, 0).unwrap()
+    });
+    assert!(a.accepted_tokens == b.accepted_tokens && a.bonus == b.bonus);
+}
