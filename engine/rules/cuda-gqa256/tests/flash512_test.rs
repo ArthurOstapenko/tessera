@@ -320,6 +320,15 @@ fn gqa512_selection_and_bounds() {
         let p = lower(&g16, 0, &[(Context, 4096), (Rows, rows)], &off).unwrap();
         assert_eq!(step_entry(find_step(&p, "fast_gqa512_decode")), want);
     }
+    let g120 = graph([2, 16384, 64, 16, 2], Mask::Causal, 0, false);
+    let sm120 = mock_dev(["sm_120", "RTX PRO 6000"], BF16_FORM, false, true, false);
+    let p120 = lower(&g120, 0, &[(Context, 16384), (Rows, 1)], &sm120).unwrap();
+    assert_eq!(
+        find_step(&p120, "fast_gqa512_decode").kernel.sizes()[4],
+        188
+    );
+    let p120_r16 = lower(&g120, 0, &[(Context, 16384), (Rows, 16)], &sm120).unwrap();
+    assert!(has_step(&p120_r16, "fast_flash512_cuda"));
 }
 
 #[test]

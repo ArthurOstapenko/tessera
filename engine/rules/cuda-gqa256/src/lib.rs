@@ -46,34 +46,41 @@ tessera_device::device_module!(
     gqa256_f32_source = Cuda("gqa256_f32.cu", include_str!("gqa256_f32.cu"), LOCAL)
 );
 
-tessera_lower::knob_table! {
-    kernel "fast_gqa256_attend" as Bf16Tune;
-    splits, knob 1..=32, unset;
-    split_goal, knob 1..=2048, unset;
-    split_cap = 32, knob 1..=32;
-    split_wave, knob 1..=512, unset;
-    split_min_keys = 0, knob 0..=4096;
-    min_blocks, knob 1..=4, unset;
-    bf16_min_blocks, knob 1..=4, unset;
-    nvfp4_min_blocks, knob 1..=4, unset;
-    reduce_min_blocks, knob 1..=8, unset;
-    fp8_mma = 0, knob 0..=1;
-    bf16_kv_l1 = 0, knob 0..=1;
-    // Shared-KV mode: 0=off, 1=2 rows, 2=4 rows, 3=8 rows.
-    share_mode = 0, knob 0..=3;
-    split_wave = 192, chip "sm_121";
-    split_cap = 16, chip "sm_121";
-    split_min_keys = 128, chip "sm_121";
-    bf16_min_blocks = 3, chip "sm_121";
-    nvfp4_min_blocks = 2, rows 1..=8, chip "sm_121";
-    bf16_kv_l1 = 1, chip "sm_121";
-    fp8_mma = 1, rows 64..=u64::MAX, chip "sm_120";
-    fp8_mma = 1, rows 64..=u64::MAX, chip "sm_121";
-    share_mode = 1, rows 64..=511, chip "sm_120";
-    share_mode = 1, rows 64..=511, chip "sm_121";
-    share_mode = 3, rows 512..=u64::MAX, chip "sm_120";
-    share_mode = 3, rows 512..=u64::MAX, chip "sm_121";
+#[allow(long_running_const_eval)]
+mod bf16_tune {
+    tessera_lower::knob_table! {
+        kernel "fast_gqa256_attend" as Bf16Tune;
+        splits, knob 1..=32, unset;
+        split_goal, knob 1..=2048, unset;
+        split_cap = 32, knob 1..=32;
+        split_wave, knob 1..=512, unset;
+        split_min_keys = 0, knob 0..=4096;
+        min_blocks, knob 1..=4, unset;
+        bf16_min_blocks, knob 1..=4, unset;
+        nvfp4_min_blocks, knob 1..=4, unset;
+        reduce_min_blocks, knob 1..=8, unset;
+        fp8_mma = 0, knob 0..=1;
+        bf16_kv_l1 = 0, knob 0..=1;
+        // Shared-KV mode: 0=off, 1=2 rows, 2=4 rows, 3=8 rows.
+        share_mode = 0, knob 0..=3;
+        split_wave = 376, rows 1..=32, chip "sm_120";
+        split_min_keys = 128, rows 1..=32, chip "sm_120";
+        nvfp4_min_blocks = 2, rows 1..=32, chip "sm_120";
+        split_wave = 192, chip "sm_121";
+        split_cap = 16, chip "sm_121";
+        split_min_keys = 128, chip "sm_121";
+        bf16_min_blocks = 3, chip "sm_121";
+        nvfp4_min_blocks = 2, rows 1..=8, chip "sm_121";
+        bf16_kv_l1 = 1, chip "sm_121";
+        fp8_mma = 1, rows 64..=u64::MAX, chip "sm_120";
+        fp8_mma = 1, rows 64..=u64::MAX, chip "sm_121";
+        share_mode = 1, rows 64..=511, chip "sm_120";
+        share_mode = 1, rows 64..=511, chip "sm_121";
+        share_mode = 3, rows 512..=u64::MAX, chip "sm_120";
+        share_mode = 3, rows 512..=u64::MAX, chip "sm_121";
+    }
 }
+use bf16_tune::Bf16Tune;
 
 tessera_lower::knob_table! {
     kernel "fast_gqa256_f32_attend" as ExactTune;

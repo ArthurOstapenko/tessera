@@ -29,10 +29,12 @@ tessera_device::device_module!(gqa512_source = Cuda("gqa512_dec.cu", DEC_SOURCE,
 
 tessera_lower::knob_table! {
     kernel "fast_gqa512_decode" as Gqa512Tune;
-    splits, knob 1..=64, unset;
-    split_cap = 32, knob 1..=64;
+    splits, knob 1..=256, unset;
+    split_cap = 32, knob 1..=256;
+    split_cap = 188, chip "sm_120";
     split_cap = 48, chip "sm_121";
     split_wave, knob 1..=512, unset;
+    split_wave = 376, chip "sm_120";
     split_wave = 192, chip "sm_121";
     split_min_keys = 64, knob 16..=256;
     split_min_keys = 40, chip "sm_121";

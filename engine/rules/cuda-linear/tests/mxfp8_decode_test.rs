@@ -70,7 +70,12 @@ fn mxfp8_decode_wins_gb10() {
             [18432, 1536],
         ] {
             assert!(kname(&plain(&dev, 1, n, k, bf16)) == "fast_gemv_mxfp8");
-            assert!(kname(&plain(&d120, 1, n, k, bf16)) == "fast_gemv_mxfp8");
+            let want120 = if n <= 2048 && k >= 2048 {
+                "cuda_gemv_mxfp8_narrow"
+            } else {
+                "fast_gemv_mxfp8"
+            };
+            assert!(kname(&plain(&d120, 1, n, k, bf16)) == want120);
         }
         let s = &plain(&d120, 1, 24576, 512, bf16).steps[0];
         assert_eq!(
@@ -329,8 +334,14 @@ fn mxfp8p_sm120_defaults() {
         }
     }
     let dn = mxfp8_dev(&sm120, true, "mxfp8");
-    for k in [1024u64, 2048, 4096, 8192] {
-        assert_eq!(kn(&dn, 1, 2048, k, true), gemv);
+    for (n, k, want) in [
+        (2048u64, 1024u64, gemv),
+        (2048, 2048, "cuda_gemv_mxfp8_narrow"),
+        (2048, 4096, "cuda_gemv_mxfp8_narrow"),
+        (2048, 8192, "cuda_gemv_mxfp8_narrow"),
+        (4096, 4096, gemv),
+    ] {
+        assert_eq!(kn(&dn, 1, n, k, true), want);
     }
     for m in [3u64, 4] {
         assert_ne!(kn(&dn, m, 2048, 2048, true), dec);
@@ -425,6 +436,7 @@ fn decode_knobs() {
     let sm120 = mxfp8_dev(&cuda_gb10("sm_120"), true, "mxfp8");
     for (m, n, k, want) in [
         (2, 256, 8192, "cuda_mxfp8_dec_nar8_m2"),
+        (2, 1024, 4096, "cuda_mxfp8_dec_nar8_m2"),
         (2, 8192, 2048, "cuda_mxfp8_dec_wide_m2"),
         (3, 256, 8192, "tessera_mm_mxfp8_r8_sk"),
         (3, 8192, 2048, "tessera_mm_mxfp8_r8"),
@@ -433,6 +445,9 @@ fn decode_knobs() {
     ] {
         let p = run_plan(&sm120, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
+        if m == 2 {
+            assert!(hdr(&p).contains("#define MXD_EVICT 2"));
+        }
     }
     let nar = "cuda_mxfp8_decode_narrow";
     let dev = sm120.clone().favoring(nar);
