@@ -764,11 +764,7 @@ impl Template {
                 rendered.matches(image_mark).count()
             };
             if marks == n {
-                let order = match self.kind {
-                    Kind::Native(r) => r.image_order(messages),
-                    Kind::Jinja(_) => (0..n).collect(),
-                };
-                return Ok((rendered, order));
+                return Ok((rendered, self.image_order(messages, options)?));
             }
             if marks != 0 {
                 return Err(minijinja::Error::new(
@@ -777,14 +773,11 @@ impl Template {
                 ));
             }
         }
-        let prefix = free_prefix(messages, "[[tessera_img_slot_");
-        let sub = with_sentinels(messages, &prefix);
         let mut fallback = options.clone();
         if fallback.think.is_none() && self.flags.closes_open_think {
             fallback.think = Some(false);
         }
-        let raw = self.render_options(&sub, &fallback)?;
-        replace_sentinels(&raw, &prefix, wrapped_mark, n)
+        render_sentinels(self, messages, &fallback, wrapped_mark)
     }
 
     fn render_raw(
@@ -922,7 +915,7 @@ fn free_prefix(messages: &[Message], base: &str) -> String {
     format!("{base}{count:016x}_")
 }
 
-fn count_images(messages: &[Message]) -> usize {
+pub(crate) fn count_images(messages: &[Message]) -> usize {
     let mut n = 0;
     for m in messages {
         if let Some(parts) = &m.parts {
@@ -955,17 +948,21 @@ fn with_sentinels(messages: &[Message], prefix: &str) -> Vec<Message> {
     out
 }
 
-fn replace_sentinels(
-    rendered: &str,
-    prefix: &str,
+/// Renders images as sentinels, then puts `wrapped` in their place.
+pub(crate) fn render_sentinels(
+    template: &Template,
+    messages: &[Message],
+    options: &RenderOptions<'_>,
     wrapped: &str,
-    n: usize,
 ) -> Result<(String, Vec<usize>), minijinja::Error> {
+    let n = count_images(messages);
+    let prefix = free_prefix(messages, "[[tessera_img_slot_");
+    let rendered = template.render_options(&with_sentinels(messages, &prefix), options)?;
     let mut out = String::with_capacity(rendered.len() + n * wrapped.len());
     let mut order = Vec::with_capacity(n);
     let mut seen = vec![false; n];
-    let mut rest = rendered;
-    while let Some(at) = rest.find(prefix) {
+    let mut rest = rendered.as_str();
+    while let Some(at) = rest.find(&prefix) {
         out.push_str(&rest[..at]);
         let after = &rest[at + prefix.len()..];
         let Some(end) = after.find("]]") else {

@@ -3,7 +3,7 @@
 use crate::api::{
     AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, EncodedImage, Finish, Generator,
     LiveSequence, Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob,
-    channel, collect, image_slots,
+    channel, collect,
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
@@ -185,7 +185,7 @@ impl Chat for Generate {
             return Ok(template.render_multimodal(&active, options, mark, wrapped)?);
         }
         let prompt = template.render_options(&active, options)?;
-        Ok((prompt, image_slots(&active)))
+        Ok((prompt, template.image_order(&active, options)?))
     }
 
     fn response(&self) -> Option<&ResponseParser> {
