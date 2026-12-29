@@ -2,7 +2,6 @@ use super::Context;
 use super::context::ComputePipeline;
 use crate::device::{Device, DeviceBuffer};
 use crate::launch::{KernelArgs, Launch};
-use tessera_mem::Backing;
 
 const SRC: &str = "\
 #include <metal_stdlib>

@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Mutex;
 #[doc(hidden)]
 pub use tessera_graph::same_text;
-use tessera_mem::Backend;
+use tessera_platform::backend::Backend;
 use tessera_steps::guards;
 use tessera_steps::{Lanes, Needs, define_prefix, prefixed};
 

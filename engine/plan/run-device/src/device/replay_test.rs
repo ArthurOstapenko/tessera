@@ -140,7 +140,6 @@ fn multilane_failure_drains() {
 #[test]
 fn unified_queue_fence() {
     use tessera_gpukit::device::DeviceBuffer;
-    use tessera_mem::Backing;
     let (_guard, ctx) = lanes_ctx();
     ctx.state().unified = true;
     let [ctl, tbl, wt, out] = [0, 1, 2, 3].map(|b| Slot::floats(b, 4));

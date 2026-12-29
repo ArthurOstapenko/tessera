@@ -4,7 +4,7 @@ use crate::attic::{Session, Vmm, available};
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
 #[cfg(target_os = "linux")]
-use tessera_engine_settings::{Attic, AtticKey, AtticLender, Settings};
+use tessera_platform::attic::{Attic, AtticKey, AtticLender};
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -354,13 +354,7 @@ fn borrow_failopen_and_release() {
 
     assert_eq!(sess.alloc(None, &vmm, 4 * SLICE), None);
     assert!(!sess.has_conn());
-    assert_eq!(
-        available(&Settings {
-            attic: Some(cfg.clone()),
-            ..Settings::default()
-        }),
-        cap
-    );
+    assert_eq!(available(&cfg), cap);
 
     let va = sess.alloc(Some(&cfg), &vmm, 8 * SLICE).expect("borrowed");
     assert_eq!((sess.lender(), sess.borrowed()), ("atticd", cap));
@@ -435,11 +429,7 @@ fn dispram_and_fallback() {
             },
         ],
     };
-    let s_with = |a: &Attic| Settings {
-        attic: Some(a.clone()),
-        ..Settings::default()
-    };
-    assert_eq!(available(&s_with(&auto)), cap);
+    assert_eq!(available(&auto), cap);
     let mut sess = Session::default();
     let va = sess.alloc(Some(&auto), &vmm, 8 * SLICE).expect("dispram");
     assert_eq!((sess.lender(), sess.borrowed()), ("dispramd", cap));
@@ -466,7 +456,7 @@ fn dispram_and_fallback() {
     let two = (2 * SLICE) as u64;
     let fsrv = Server::start(&fsock, Mode::Dispram, Attic::DISPRAM_KEY, cap, two, false);
     let fcfg = Attic::dispram(fsock);
-    assert_eq!(available(&s_with(&fcfg)), two);
+    assert_eq!(available(&fcfg), two);
     let mut fsess = Session::default();
     assert!(fsess.alloc(Some(&fcfg), &vmm, 4 * SLICE).is_some());
     assert_eq!(fsess.borrowed(), two);

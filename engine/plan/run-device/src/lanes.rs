@@ -5,7 +5,6 @@ use tessera_gpukit::Error as GpuError;
 use tessera_gpukit::device::COPY_LANE;
 use tessera_gpukit::device::{Device, DeviceBuffer, Lanes};
 use tessera_lower::kernels::{Batches, Ring};
-use tessera_mem::Backing;
 use tessera_run::Error;
 pub(crate) use tessera_steps::hazard::LaneSync;
 use tessera_steps::paging::{Forecast, Unknown};

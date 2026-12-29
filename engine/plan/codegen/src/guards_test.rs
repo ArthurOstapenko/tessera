@@ -1,5 +1,5 @@
 use crate::guards::{bare_bounds, reads};
-use tessera_mem::Backend;
+use tessera_platform::backend::Backend;
 
 const TEXT: &str = "\
 // A_NOTE is in a comment.

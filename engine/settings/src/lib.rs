@@ -22,7 +22,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-pub use tessera_mem::{Backend, ByBackend, Reads};
+pub use tessera_mem::Reads;
+pub use tessera_platform::attic::Attic;
+pub use tessera_platform::backend::{Backend, ByBackend};
 
 /// Default prefill step rows, and the end of fine buckets.
 pub const FAST_MAX_ROWS: usize = 2048;
@@ -138,79 +140,6 @@ impl Drop for Ask {
     }
 }
 
-/// Key source for a display-carveout lender.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AtticKey {
-    /// Key read from a file.
-    File(PathBuf),
-    /// Fixed key sent on the wire.
-    Inline(String),
-}
-
-/// One display-carveout lender endpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AtticLender {
-    pub socket: PathBuf,
-    pub key: AtticKey,
-}
-
-/// Display-carveout lender settings, tried in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Attic {
-    pub lenders: Vec<AtticLender>,
-}
-
-impl Attic {
-    pub const DEFAULT_SOCKET: &str = "/run/spark-attic/attic.sock";
-    pub const DEFAULT_KEY_FILE: &str = "/etc/spark-attic/key";
-    pub const DISPRAM_SOCKET: &str = "/run/dispram/dispram.sock";
-    pub const DISPRAM_KEY: &str = "kindlingai_1";
-    pub const KINDLING_MOUNT: &str = "/run/sparkos/host";
-
-    /// Single `spark-attic` endpoint.
-    pub fn spark_attic(socket: PathBuf, key_file: PathBuf) -> Self {
-        Self {
-            lenders: vec![AtticLender {
-                socket,
-                key: AtticKey::File(key_file),
-            }],
-        }
-    }
-
-    /// Single `dispramd` endpoint.
-    pub fn dispram(socket: PathBuf) -> Self {
-        Self {
-            lenders: vec![AtticLender {
-                socket,
-                key: AtticKey::Inline(Self::DISPRAM_KEY.to_string()),
-            }],
-        }
-    }
-
-    /// Appends fallback lenders from `next`.
-    pub fn then(mut self, mut next: Self) -> Self {
-        self.lenders.append(&mut next.lenders);
-        self
-    }
-}
-
-impl Default for Attic {
-    fn default() -> Self {
-        Self {
-            lenders: vec![
-                AtticLender {
-                    socket: PathBuf::from(Self::DEFAULT_SOCKET),
-                    key: AtticKey::File(PathBuf::from(Self::DEFAULT_KEY_FILE)),
-                },
-                AtticLender {
-                    socket: PathBuf::from(Self::DISPRAM_SOCKET),
-                    key: AtticKey::Inline(Self::DISPRAM_KEY.to_string()),
-                },
-            ],
-        }
-    }
-}
-
 /// Settings for the planner, the runners and the tools.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -263,7 +192,6 @@ pub struct Settings {
     /// Read-only directory of prebuilt portable kernel images.
     pub kernel_pack: Option<PathBuf>,
     /// Toolkit folders set by variable, as `(name, path)`.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub toolkit_homes: Vec<(String, PathBuf)>,
     /// Extra flags passed to NVRTC or hiprtc.
     pub nvrtc: Vec<String>,
@@ -331,7 +259,6 @@ impl Default for Settings {
             kernels: None,
             kernel_cache: None,
             kernel_pack: None,
-            #[cfg(any(feature = "cuda", feature = "rocm"))]
             toolkit_homes: Vec::new(),
             nvrtc: Vec::new(),
             dump_sites: None,
@@ -348,18 +275,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Record the toolkit folders. CUDA and ROCm read them.
-    pub fn set_toolkit_homes(&mut self, homes: Vec<(String, PathBuf)>) {
-        #[cfg(any(feature = "cuda", feature = "rocm"))]
-        {
-            self.toolkit_homes = homes;
-        }
-        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
-        {
-            let _ = homes;
-        }
-    }
-
     /// The GPU plans run on, or `None` for the host.
     pub fn gpu(&self) -> Option<Backend> {
         match self.backend {

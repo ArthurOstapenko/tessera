@@ -15,6 +15,7 @@ use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
+pub(crate) use tessera_run::zoned::device_buf;
 use tessera_run::{
     Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
     TapStageOut, VerifyRow,
@@ -148,13 +149,6 @@ pub(crate) struct Runner<D: Device> {
 /// Launches a closed gate holds, under any driver queue.
 const HELD: usize = 256;
 
-pub(crate) fn device_buf<D: Device>(buf: &Buffer) -> &DeviceBuffer<D> {
-    buf.backing()
-        .as_any()
-        .downcast_ref::<DeviceBuffer<D>>()
-        .expect("this runner allocates device buffers")
-}
-
 /// Launches `kernel` with a fixed shape.
 fn fire_shape<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     ctx: &D,
@@ -182,8 +176,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let files = |dir: &PathBuf| Overrides::new(dir.clone(), D::BACKEND);
         let mut base = Base::for_settings(settings, &ctx.platform());
         (base.streams, base.stages) = (settings.weight_streaming, settings.weight_staging);
-        let avail =
-            (settings.memory == Memory::Device).then(|| tessera_gpukit::attic::available(settings));
+        let avail = (settings.memory == Memory::Device).then(|| {
+            settings
+                .attic
+                .as_ref()
+                .map_or(0, tessera_gpukit::attic::available)
+        });
         base.set_device_reserve(settings, avail.unwrap_or(0));
         let integrated = ctx.platform().integrated;
         let (max_graphs, max_graph_steps) = graph_budget(ctx.platform().memory, integrated);

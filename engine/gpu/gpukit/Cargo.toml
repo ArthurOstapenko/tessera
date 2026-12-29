@@ -9,9 +9,9 @@ license = "MIT"
 default = []
 # CUDA backend. The driver is resolved at runtime, so enabling this does not
 # require a CUDA toolkit to build. Running a kernel does.
-cuda = ["tessera-dl/cuda", "tessera-engine-settings/cuda"]
+cuda = ["tessera-dl/cuda"]
 # ROCm backend. The HIP runtime and hiprtc load at runtime, like CUDA.
-rocm = ["tessera-dl/rocm", "tessera-engine-settings/rocm"]
+rocm = ["tessera-dl/rocm"]
 intel = []
 # AX8860P NPU backend. libax_sys.so and libax_engine.so load at runtime.
 ax8860 = []
@@ -19,8 +19,6 @@ ax8860 = []
 [dependencies]
 thiserror = "2"
 tessera-dl = { workspace = true }
-tessera-engine-settings = { workspace = true }
-tessera-mem = { workspace = true }
 tessera-registry = { workspace = true }
 tessera-platform = { workspace = true }
 

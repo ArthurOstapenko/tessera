@@ -718,10 +718,6 @@ impl QueueFence {
     }
 }
 
-fn mem_error(e: Error) -> tessera_mem::Error {
-    tessera_mem::Error::Device(e.to_string())
-}
-
 /// A device allocation, freed on drop.
 pub struct DeviceBuffer<D: Device> {
     ctx: D,
@@ -856,19 +852,19 @@ impl<D: Device> DeviceBuffer<D> {
         self.ctx.download(self.ptr, bytes)
     }
 
-    fn host_direct(&self) -> Result<Option<NonNull<u8>>, tessera_mem::Error> {
+    fn host_direct(&self) -> Result<Option<NonNull<u8>>, Error> {
         let Some(host) = self
             .host
             .filter(|_| D::BACKEND != Backend::Metal || !self.ctx.capturing())
         else {
             return Ok(None);
         };
-        self.sync_host().map_err(mem_error)?;
+        self.sync_host()?;
         Ok(Some(host))
     }
 
-    fn checked_dev_ptr(&self, at: usize) -> Result<u64, tessera_mem::Error> {
-        self.check_sync().map_err(mem_error)?;
+    fn checked_dev_ptr(&self, at: usize) -> Result<u64, Error> {
+        self.check_sync()?;
         Ok(self
             .ptr
             .checked_add(at as u64)
@@ -903,28 +899,24 @@ impl<D: Device> DeviceBuffer<D> {
     }
 }
 
-/// Device memory for a zone, mapped when shared.
-impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
-    fn bytes(&self) -> usize {
-        self.size
-    }
-
-    fn mapped(&self) -> Option<&[u8]> {
+/// Host access, direct when the memory is mapped.
+impl<D: Device> DeviceBuffer<D> {
+    pub fn mapped(&self) -> Option<&[u8]> {
         let at = self.host()?;
         // The mapping lives as long as the allocation.
         Some(unsafe { std::slice::from_raw_parts(at.as_ptr(), self.size) })
     }
 
-    fn mapped_mut(&mut self) -> Option<&mut [u8]> {
+    pub fn mapped_mut(&mut self) -> Option<&mut [u8]> {
         let at = self.host()?;
         Some(unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), self.size) })
     }
 
-    fn queue_safe(&self) -> bool {
+    pub fn queue_safe(&self) -> bool {
         self.host.is_none() || self.fence.is_some()
     }
 
-    fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
+    pub fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error> {
         let end = self.checked_end(at, bytes.len());
         if let Some(host) = self.host_direct()? {
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
@@ -933,10 +925,10 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
             return Ok(());
         }
         let ptr = self.checked_dev_ptr(at)?;
-        self.ctx.upload(ptr, bytes).map_err(mem_error)
+        self.ctx.upload(ptr, bytes)
     }
 
-    fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
+    pub fn download(&self, at: usize, out: &mut [u8]) -> Result<(), Error> {
         let end = self.checked_end(at, out.len());
         if let Some(host) = self.host_direct()? {
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
@@ -945,34 +937,27 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
             return Ok(());
         }
         let ptr = self.checked_dev_ptr(at)?;
-        self.ctx.download(ptr, out).map_err(mem_error)
+        self.ctx.download(ptr, out)
     }
 
-    fn copy_from(
+    pub fn copy_from(
         &mut self,
         dst_at: usize,
-        src: &dyn tessera_mem::Backing,
+        src: &Self,
         src_at: usize,
         len: usize,
-    ) -> Option<Result<(), tessera_mem::Error>> {
-        let src = src.as_any().downcast_ref::<Self>()?;
+    ) -> Result<(), Error> {
         let _ = (self.checked_end(dst_at, len), src.checked_end(src_at, len));
         if len == 0 {
-            return Some(Ok(()));
+            return Ok(());
         }
         let dst = self.ptr.checked_add(dst_at as u64).expect("dst overflow");
         let src_ptr = src.ptr.checked_add(src_at as u64).expect("src overflow");
-        Some((|| {
-            self.check_sync().map_err(mem_error)?;
-            src.check_sync().map_err(mem_error)?;
-            self.ctx.finish().map_err(mem_error)?;
-            self.ctx.copy_d2d(dst, src_ptr, len).map_err(mem_error)?;
-            self.ctx.finish().map_err(mem_error).map(drop)
-        })())
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+        self.check_sync()?;
+        src.check_sync()?;
+        self.ctx.finish()?;
+        self.ctx.copy_d2d(dst, src_ptr, len)?;
+        self.ctx.finish().map(drop)
     }
 }
 

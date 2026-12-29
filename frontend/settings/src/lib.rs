@@ -504,7 +504,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         p2p_seed: CLI_P2P_SEED.load(Ordering::Acquire) || parse_p2p_seed(env.p2p_seed.as_deref()),
         ..Settings::default()
     };
-    settings.set_toolkit_homes(toolkit_homes);
+    settings.toolkit_homes = toolkit_homes;
     let backend = decide(chose, || automatic(&settings), tessera_engine::unbuilt);
     settings.backend = backend.unwrap_or_else(|e| panic!("{e}"));
     settings

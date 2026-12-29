@@ -10,5 +10,6 @@ description = "Generates kernel text for every dialect, and counts what it costs
 tessera-graph = { workspace = true }
 tessera-kernel-macro = { workspace = true }
 tessera-mem = { workspace = true }
+tessera-platform = { workspace = true }
 tessera-work = { workspace = true }
 tessera-registry = { workspace = true }

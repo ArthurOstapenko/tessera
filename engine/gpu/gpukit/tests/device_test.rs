@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Caches, Device, DeviceBuffer};
 use tessera_gpukit::{Error, Platform};
-use tessera_mem::Backing;
 
 macro_rules! mock_device {
     ($name:ident, $backend:expr) => {

@@ -49,7 +49,6 @@ macro_rules! matrix_2d_load_ops {
 
 pub(crate) use matrix_2d_load_ops;
 
-mod backend;
 pub mod block;
 #[cfg(test)]
 mod block_test;
@@ -75,6 +74,7 @@ pub mod ops;
 pub mod ple;
 #[cfg(test)]
 mod ple_test;
+mod reads;
 pub mod rocmfpx;
 #[cfg(test)]
 mod rocmfpx_test;
@@ -88,9 +88,9 @@ mod trellis_test;
 mod view;
 mod words;
 
-pub use backend::{Backend, ByBackend, Reads};
 pub use buffer::{Backing, Buffer, Host};
 pub use layout::Layout;
+pub use reads::Reads;
 pub use tensor::Tensor;
 pub use tessera_graph::DType;
 pub use view::{View, ViewMut, copy};

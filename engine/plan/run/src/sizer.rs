@@ -592,7 +592,10 @@ pub fn attic(settings: &Settings) -> u64 {
     if settings.gpu() != Some(tessera_engine_settings::Backend::Cuda) {
         return 0;
     }
-    tessera_gpukit::attic::available(settings)
+    settings
+        .attic
+        .as_ref()
+        .map_or(0, tessera_gpukit::attic::available)
 }
 
 /// Callback invoked when a dry-run runner stages alternate-plan weights.

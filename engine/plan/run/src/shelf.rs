@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_lower::{Filed, Loaded, Plan, Slot, Step};
-use tessera_mem::{Backing, Reads};
+use tessera_mem::Reads;
 use tessera_steps::paging::{HEAD, Layout, TABLE};
 
 /// Buffers that hold the slots. A shrink frees whole buffers.

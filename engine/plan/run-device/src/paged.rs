@@ -7,7 +7,6 @@ use std::ops::Range;
 use tessera_gpukit::device::{COPY_LANE, Device, DeviceBuffer};
 use tessera_lower::kernels::{Ring, place};
 use tessera_lower::{Plan, Slot};
-use tessera_mem::Backing;
 use tessera_run::Error;
 use tessera_run::held::Held;
 use tessera_steps::paging::{

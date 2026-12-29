@@ -2,13 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tessera_engine_settings::Settings;
 
-static CONFIG: Mutex<Option<Settings>> = Mutex::new(None);
+static HOMES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
 /// Sets the toolkit variables the search reads.
-pub fn configure(settings: &Settings) {
-    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
+pub(crate) fn configure(homes: Vec<(String, PathBuf)>) {
+    *HOMES.lock().unwrap_or_else(|e| e.into_inner()) = homes;
 }
 
 /// Target folder names under a toolkit root on this CPU.
@@ -133,11 +132,10 @@ fn names(dir: &Path) -> Vec<String> {
 impl Search {
     fn roots(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-        let set = config.iter().flat_map(|s| &s.toolkit_homes);
+        let set = HOMES.lock().unwrap_or_else(|e| e.into_inner());
         for home in self.homes {
             out.extend(
-                set.clone()
+                set.iter()
                     .filter(|(n, _)| n == home)
                     .map(|(_, p)| p.clone()),
             );

@@ -5,7 +5,6 @@ use common::*;
 use tessera_device_grid::arx;
 use tessera_engine_comm::ArxLink;
 use tessera_gpukit::device::Device;
-use tessera_mem::Backing;
 
 #[test]
 fn arx_cuda_parity() {

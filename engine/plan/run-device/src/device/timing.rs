@@ -722,9 +722,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 let db = device_buf::<D>(b);
                 let taken = self.mx4_kn.take_overlapping(db.device_ptr(), db.size());
                 kn.extend(
-                    taken
-                        .into_iter()
-                        .map(|buf| tessera_mem::Buffer::new(b.zone, buf)),
+                    taken.into_iter().map(|buf| {
+                        tessera_mem::Buffer::new(b.zone, tessera_run::zoned::Zoned(buf))
+                    }),
                 );
             }
             self.retired.extend(kn);

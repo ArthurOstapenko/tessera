@@ -2,7 +2,7 @@
 
 use crate::device::Device;
 use crate::launch::Launch;
-pub use tessera_engine_settings::Backend;
+pub use tessera_platform::backend::Backend;
 use tessera_platform::pressure::{Pressure, Snapshot, Unshared};
 
 /// Work generic over one backend's context type.

@@ -3,7 +3,6 @@
 use tessera_gpukit::Error as GpuError;
 use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
-use tessera_mem::Backing;
 
 const SOURCE: &str = include_str!("sample.cu");
 const ENTRIES: [&str; 4] = ["sample_f32", "verify_f32", "sample_bf16", "verify_bf16"];

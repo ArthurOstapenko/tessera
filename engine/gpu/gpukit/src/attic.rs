@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
-use tessera_engine_settings::{Attic, AtticKey, AtticLender, Settings};
+use tessera_platform::attic::{Attic, AtticKey, AtticLender};
 
 /// Minimum slice unit a lender hands out.
 pub(crate) const SLICE: usize = 2 << 20;
@@ -17,8 +17,8 @@ const TIMEOUT_MS: i32 = 5000;
 static CONFIG: Mutex<Option<Attic>> = Mutex::new(None);
 
 /// Sets process-wide display-carveout lender settings.
-pub fn configure(settings: &Settings) {
-    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = settings.attic.clone();
+pub(crate) fn configure(attic: Option<Attic>) {
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = attic;
 }
 
 /// Active display-carveout settings, if enabled.
@@ -95,10 +95,7 @@ fn probe(cfg: &Attic, gran: usize) -> Result<(wire::Client, Info, &'static str),
 }
 
 /// Free 2 MiB-aligned bytes a carveout lender can lend now.
-pub fn available(settings: &Settings) -> u64 {
-    let Some(cfg) = &settings.attic else {
-        return 0;
-    };
+pub fn available(cfg: &Attic) -> u64 {
     let Ok((_, info, _)) = probe(cfg, SLICE) else {
         return 0;
     };

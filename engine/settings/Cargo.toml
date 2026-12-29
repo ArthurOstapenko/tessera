@@ -9,9 +9,4 @@ description = "Knobs the front end sets once and the engine reads"
 [dependencies]
 tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
-
-[features]
-default = []
-# CUDA and ROCm RTC search reads the toolkit folders.
-cuda = []
-rocm = []
+tessera-platform = { workspace = true }

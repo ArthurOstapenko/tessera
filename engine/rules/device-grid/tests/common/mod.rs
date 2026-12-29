@@ -10,7 +10,6 @@ use tessera_engine_comm::ArxLink;
 use tessera_gpukit::cuda::Context;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
-use tessera_mem::Backing;
 
 pub type B = DeviceBuffer<Context>;
 pub const LANES_SINGLE_BIT: u32 = 1 << 16;

@@ -8,6 +8,7 @@ use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_lower::form::Load;
 use tessera_run::held::{Held, Holds};
+use tessera_run::zoned::Zoned;
 use tessera_run::{Error, Run};
 
 /// Allocates and zeroes a device buffer for `holds`.
@@ -17,7 +18,7 @@ pub(crate) fn alloc_buf<D: Device>(
     bytes: usize,
     holds: Holds,
     fence: &Arc<QueueFence>,
-) -> Result<DeviceBuffer<D>, Error> {
+) -> Result<Zoned<D>, Error> {
     let buffer = match holds {
         Holds::Weights | Holds::Control if unified => DeviceBuffer::pinned(ctx, bytes)?,
         Holds::Kept => DeviceBuffer::kept(ctx, bytes)?,
@@ -25,7 +26,7 @@ pub(crate) fn alloc_buf<D: Device>(
     }
     .with_fence(Arc::clone(fence));
     buffer.zero()?;
-    Ok(buffer)
+    Ok(Zoned(buffer))
 }
 
 /// Default pinned host staging buffer size per rank (64 MiB).

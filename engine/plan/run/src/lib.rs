@@ -27,6 +27,7 @@ mod slice_test;
 pub mod tap_stage;
 pub mod testing;
 mod weights;
+pub mod zoned;
 
 pub use batch::{PlanSpec, wanting_batch};
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
@@ -258,8 +259,13 @@ pub fn configure(settings: &Settings) {
     if let Some(ordinal) = settings.device {
         tessera_gpukit::device::select(ordinal);
     }
-    tessera_gpukit::cache::configure(settings);
-    tessera_gpukit::attic::configure(settings);
+    tessera_gpukit::configure(tessera_gpukit::Config {
+        cache: settings.kernel_cache.clone(),
+        pack: settings.kernel_pack.clone(),
+        flags: settings.nvrtc.clone(),
+        toolkits: settings.toolkit_homes.clone(),
+        attic: settings.attic.clone(),
+    });
 }
 /// Picks the GPU ordinal opened on first context use.
 pub fn select(ordinal: usize) {

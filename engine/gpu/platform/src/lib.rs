@@ -1,5 +1,9 @@
 //! Plain hardware description. No driver is touched here.
 
+pub mod attic;
+pub mod backend;
+#[cfg(test)]
+mod backend_test;
 pub mod chips;
 #[cfg(test)]
 mod chips_test;

@@ -11,6 +11,7 @@ use tessera_lower::{KernelRef, Plan, Slot, Step, form::named};
 use tessera_mem::{Buffer, DType};
 use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
 use tessera_run::testing::all_reduce;
+use tessera_run::zoned::Zoned;
 use tessera_run::{Error, Rank, Run, SampleRow, held::Held};
 use tessera_steps::paging::{Dense, Forecast, HEAD, TABLE, Unknown};
 
@@ -150,7 +151,7 @@ fn rig(budget: u64, dense: bool, loan: bool) -> Rig {
     let o = Pager::open(&d, &plan, &Held::default(), budget, true, f);
     let mut p = o.unwrap().unwrap();
     let (rw, mut held) = (p.rewrite(&plan), Held::default());
-    let alloc = |z, b, _| Ok(Buffer::new(z, DeviceBuffer::alloc(&d, b)?));
+    let alloc = |z, b, _| Ok(Buffer::new(z, Zoned(DeviceBuffer::alloc(&d, b)?)));
     held.bind(&rw, alloc).unwrap();
     let sl = rw.weights[0].slot;
     let desc = device_buf::<TinyDevice>(held.get(sl)).device_ptr() + sl.at(0) as u64;

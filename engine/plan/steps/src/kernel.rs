@@ -12,7 +12,7 @@ use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
 use tessera_graph::ZoneKind;
 use tessera_graph::{DType, DimName, Order};
-use tessera_mem::Backend;
+use tessera_platform::backend::Backend;
 use tessera_platform::platform::LowerPlatform;
 use tessera_work::Load;
 

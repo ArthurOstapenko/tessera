@@ -8,6 +8,7 @@ pub use ::tessera_platform::{
     pressure,
 };
 pub use error::{Error, is_oom_message};
+use std::path::PathBuf;
 
 pub mod attic;
 #[cfg(test)]
@@ -66,6 +67,29 @@ pub mod intel;
 
 #[cfg(feature = "ax8860")]
 pub mod ax8860;
+
+/// Process-wide settings the caller supplies.
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    /// Directory for compiled kernel images.
+    pub cache: Option<PathBuf>,
+    /// Read-only directory of prebuilt portable kernel images.
+    pub pack: Option<PathBuf>,
+    /// Extra flags passed to NVRTC or hiprtc.
+    pub flags: Vec<String>,
+    /// Toolkit folders set by variable, as `(name, path)`.
+    pub toolkits: Vec<(String, PathBuf)>,
+    /// Carveout lenders. `None` turns borrowing off.
+    pub attic: Option<tessera_platform::attic::Attic>,
+}
+
+/// Applies `config` to later compiles and allocations.
+pub fn configure(config: Config) {
+    cache::configure(cache::DiskCache::new(config.cache, config.flags).with_pack(config.pack));
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    rtc_search::configure(config.toolkits);
+    attic::configure(config.attic);
+}
 
 /// Shared `Device` boilerplate for platform-backed contexts.
 #[cfg(any(feature = "intel", feature = "ax8860"))]

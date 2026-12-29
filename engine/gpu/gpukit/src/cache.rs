@@ -5,7 +5,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tessera_engine_settings::Settings;
 
 /// FNV-1a 128-bit offset basis and prime.
 const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
@@ -27,12 +26,8 @@ pub(crate) struct DiskCache {
 }
 
 /// Sets the process-wide kernel cache directory and extra flags.
-pub fn configure(settings: &Settings) {
-    let cache = DiskCache::new(settings.kernel_cache.clone(), settings.nvrtc.clone())
-        .with_pack(settings.kernel_pack.clone());
+pub(crate) fn configure(cache: DiskCache) {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
-    crate::rtc_search::configure(settings);
 }
 
 /// Whether runtime compiles take extra compiler flags.
