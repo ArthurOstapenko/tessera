@@ -315,7 +315,7 @@ pub(super) fn finish_track(api: &'static Driver, graph: Handle) -> Option<GraphR
             (unsafe { (api.cu_graph_node_get_type)(h, &mut ty) }) == ok
                 && (matches!(ty, 0 if tr.seen.contains(&(h as usize))) || matches!(ty, 5..=7))
         });
-    valid.then_some(GraphRebind {
+    valid.then(|| GraphRebind {
         api,
         graph,
         spans: tr.spans,
