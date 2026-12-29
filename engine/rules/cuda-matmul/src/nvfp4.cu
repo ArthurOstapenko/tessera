@@ -644,11 +644,30 @@ struct Nv4Block {
     u32 scales;
 };
 
-TESSERA_FN u32 nv4_encode(float x, float y) {
-    u16 pair;
-    asm("{.reg .b8 e; cvt.rn.satfinite.e2m1x2.f32 e,%1,%2; cvt.u16.u8 %0,e;}"
-        : "=h"(pair) : "f"(y), "f"(x));
-    return pair;
+TESSERA_FN u32 nv4_encode4(float v0, float v1, float v2, float v3) {
+    u16 out;
+    asm("{.reg .b8 q0, q1;"
+        " cvt.rn.satfinite.e2m1x2.f32 q0, %2, %1;"
+        " cvt.rn.satfinite.e2m1x2.f32 q1, %4, %3;"
+        " mov.b16 %0, {q0, q1};}"
+        : "=h"(out) : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
+    return out;
+}
+
+TESSERA_FN u32 nv4_encode8(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7) {
+    u32 out;
+    asm("{.reg .b8 q0, q1, q2, q3;"
+        " cvt.rn.satfinite.e2m1x2.f32 q0, %2, %1;"
+        " cvt.rn.satfinite.e2m1x2.f32 q1, %4, %3;"
+        " cvt.rn.satfinite.e2m1x2.f32 q2, %6, %5;"
+        " cvt.rn.satfinite.e2m1x2.f32 q3, %8, %7;"
+        " mov.b32 %0, {q0, q1, q2, q3};}"
+        : "=r"(out)
+        : "f"(v0), "f"(v1), "f"(v2), "f"(v3),
+          "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+    return out;
 }
 
 TESSERA_FN u32 nv4_scales(u32 mask, u32 s) {
@@ -734,49 +753,92 @@ TESSERA_FN void nv4_a4_step(
 
 extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_pack(
     const u8* x, Nv4Block* out, u32 groups, u32 bf, float scale) {
-    u64 i = u64(blockIdx.x) * blockDim.x + threadIdx.x;
-    u32 mask = __ballot_sync(0xffffffffu, i < groups);
-    if (i >= groups) return;
-    float v[16];
+    u64 warp_id = (u64(blockIdx.x) * blockDim.x + threadIdx.x) >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u64 g_warp = warp_id * 32ull;
+    if (g_warp >= groups) return;
+    float inv6s = (1.0f / 6.0f) / scale;
     if (bf) {
-        const u8* xp = x + 32ull * i;
-        uint4 a = nv4_load_u16x8(xp);
-        uint4 b = nv4_load_u16x8(xp + 16);
-        v[0] = __uint_as_float(a.x << 16u); v[1] = __uint_as_float(a.x & 0xFFFF0000u);
-        v[2] = __uint_as_float(a.y << 16u); v[3] = __uint_as_float(a.y & 0xFFFF0000u);
-        v[4] = __uint_as_float(a.z << 16u); v[5] = __uint_as_float(a.z & 0xFFFF0000u);
-        v[6] = __uint_as_float(a.w << 16u); v[7] = __uint_as_float(a.w & 0xFFFF0000u);
-        v[8] = __uint_as_float(b.x << 16u); v[9] = __uint_as_float(b.x & 0xFFFF0000u);
-        v[10] = __uint_as_float(b.y << 16u); v[11] = __uint_as_float(b.y & 0xFFFF0000u);
-        v[12] = __uint_as_float(b.z << 16u); v[13] = __uint_as_float(b.z & 0xFFFF0000u);
-        v[14] = __uint_as_float(b.w << 16u); v[15] = __uint_as_float(b.w & 0xFFFF0000u);
+        u32 blk = lane / 9u, off = lane - blk * 9u;
+        u32 src_p = blk * 8u + (off & 7u), src_s = blk * 8u;
+#pragma unroll
+        for (u32 pass = 0u; pass < 2u; pass++) {
+            u64 g0 = g_warp + pass * 16u;
+            if (g0 >= groups) break;
+            u32 rem = static_cast<u32>((groups - g0 < 16ull) ? (groups - g0) : 16ull);
+            u32 half_g = lane >> 1u;
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            float v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+            if (half_g < rem) {
+                uint4 a = nv4_load_u16x8(x + (g0 * 2ull + lane) * 16ull);
+                v0 = __uint_as_float(a.x << 16u); v1 = __uint_as_float(a.x & 0xFFFF0000u);
+                v2 = __uint_as_float(a.y << 16u); v3 = __uint_as_float(a.y & 0xFFFF0000u);
+                v4 = __uint_as_float(a.z << 16u); v5 = __uint_as_float(a.z & 0xFFFF0000u);
+                v6 = __uint_as_float(a.w << 16u); v7 = __uint_as_float(a.w & 0xFFFF0000u);
+            }
+            float m0 = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            float m1 = fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7)));
+            float mx = fmaxf(0.0f, fmaxf(m0, m1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1u));
+            u32 s = (half_g < rem && mx > 0.0f)
+                ? (mma::f2_e4m3x2(fminf(448.0f, mx * inv6s), 0.0f) & 0xFFu)
+                : 0u;
+            float den = scale * mma::e4m3_to_f32(s);
+            u32 p = 0u;
+            if (s && den > 0.0f) {
+                float inv = 1.0f / den;
+                p = nv4_encode8(v0 * inv, v1 * inv, v2 * inv, v3 * inv,
+                                v4 * inv, v5 * inv, v6 * inv, v7 * inv);
+            }
+            u32 sc = s;
+            sc |= __shfl_xor_sync(0xffffffffu, sc, 2u, 8) << 8u;
+            sc |= __shfl_xor_sync(0xffffffffu, sc, 4u, 8) << 16u;
+            u32 n_words = ((rem + 3u) >> 2u) * 9u;
+            u32* out_w = reinterpret_cast<u32*>(out + (g0 >> 2u));
+            u32 vp = __shfl_sync(0xffffffffu, p, src_p);
+            u32 vs = __shfl_sync(0xffffffffu, sc, src_s);
+            if (lane < n_words) out_w[lane] = (off == 8u) ? vs : vp;
+            u32 tp = __shfl_sync(0xffffffffu, p, 29u + (lane & 3u));
+            u32 ts = __shfl_sync(0xffffffffu, sc, 24u);
+            if (n_words == 36u && lane < 4u) out_w[32u + lane] = (lane == 3u) ? ts : tp;
+        }
     } else {
-        const float* xp = reinterpret_cast<const float*>(x) + 16ull * i;
+        u32 blk = (lane >= 9u) ? 1u : 0u, off = lane - blk * 9u;
+        u32 src_p = (blk * 8u + (off & 7u)) * 2u, src_s = blk * 16u;
 #pragma unroll
-        for (u32 t = 0; t < 4u; t++) {
-            float4 a = nv4_load_f32x4(xp + 4u * t);
-            v[4u * t] = a.x; v[4u * t + 1u] = a.y; v[4u * t + 2u] = a.z; v[4u * t + 3u] = a.w;
+        for (u32 pass = 0u; pass < 4u; pass++) {
+            u64 g0 = g_warp + pass * 8u;
+            if (g0 >= groups) break;
+            u32 rem = static_cast<u32>((groups - g0 < 8ull) ? (groups - g0) : 8ull);
+            u32 grp = lane >> 2u;
+            float4 a = (grp < rem)
+                ? nv4_load_f32x4(reinterpret_cast<const float*>(x) + g0 * 16ull + lane * 4ull)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float mx = fmaxf(0.0f, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)),
+                                         fmaxf(fabsf(a.z), fabsf(a.w))));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1u, 4));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2u, 4));
+            u32 s = (grp < rem && mx > 0.0f)
+                ? (mma::f2_e4m3x2(fminf(448.0f, mx * inv6s), 0.0f) & 0xFFu)
+                : 0u;
+            float den = scale * mma::e4m3_to_f32(s);
+            u32 q16 = 0u;
+            if (s && den > 0.0f) {
+                float inv = 1.0f / den;
+                q16 = nv4_encode4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);
+            }
+            u32 p32 = q16 | (__shfl_down_sync(0xffffffffu, q16, 1u) << 16u);
+            u32 sc = s
+                   | (__shfl_down_sync(0xffffffffu, s, 4u) << 8u)
+                   | (__shfl_down_sync(0xffffffffu, s, 8u) << 16u)
+                   | (__shfl_down_sync(0xffffffffu, s, 12u) << 24u);
+            u32 n_words = ((rem + 3u) >> 2u) * 9u;
+            u32* out_w = reinterpret_cast<u32*>(out + (g0 >> 2u));
+            u32 vp = __shfl_sync(0xffffffffu, p32, src_p);
+            u32 vs = __shfl_sync(0xffffffffu, sc, src_s);
+            if (lane < n_words) out_w[lane] = (off == 8u) ? vs : vp;
         }
     }
-    float mx = 0.0f;
-#pragma unroll
-    for (u32 t = 0; t < 16u; t++) mx = fmaxf(mx, fabsf(v[t]));
-    u8 s = static_cast<u8>(mma::f2_e4m3x2(fminf(448.0f, (mx / 6.0f) / scale), 0.0f) & 0xFFu);
-    float den = scale * mma::e4m3_to_f32(s);
-    u32 p[2] = {0u, 0u};
-    if (s && den > 0.0f) {
-#pragma unroll
-        for (u32 t = 0; t < 8u; t++) {
-            u32 code = nv4_encode(v[2u * t] / den, v[2u * t + 1u] / den);
-            p[t >> 2u] |= code << (8u * (t & 3u));
-        }
-    }
-    Nv4Block& r = out[i >> 2u];
-    u32 sub = static_cast<u32>(i & 3ull);
-    r.p[2u * sub] = p[0];
-    r.p[2u * sub + 1u] = p[1];
-    u32 scales = nv4_scales(mask, s);
-    if (sub == 0u) r.scales = scales;
 }
 
 extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_a4(
