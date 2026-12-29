@@ -100,12 +100,14 @@ template <typename Smem> TESSERA_FN void twy_scan_chunk(const u32* slots, const 
     u32* meta = twy_meta(sm);
     if (warp == 0u) {
         bool fast = false;
-        if (cursor + TWY_CHUNK <= rows) {
-            u32 sl = slots[cursor + lane], po = positions[cursor + lane], prev_po = __shfl_up_sync(0xFFFFFFFFu, po, 1);
-            if (__all_sync(0xFFFFFFFFu, ((sl == s) && (lane == 0u ? (l_loaded == 0u || (po != 0u && po != l_prev)) : (po != 0u && po != prev_po))) ? 1 : 0)) {
-                twy_row(sm, lane) = cursor + lane;
-                if (lane == TWY_CHUNK - 1u) meta[4] = po;
-                if (lane == 0u) { meta[0] = TWY_CHUNK; meta[1] = cursor + TWY_CHUNK; meta[2] = (l_loaded == 0u) ? ((po == 0u) ? 2u : 1u) : 0u; meta[3] = 0xFFFFFFFFu; }
+        u32 rem = min(TWY_CHUNK, rows - cursor);
+        if (rem > 0u) {
+            bool in = (lane < rem); u32 sl = in ? slots[cursor + lane] : s, po = in ? positions[cursor + lane] : 0u;
+            u32 prev_po = __shfl_up_sync(0xFFFFFFFFu, po, 1);
+            if (__all_sync(0xFFFFFFFFu, (!in || ((sl == s) && (lane == 0u ? (l_loaded == 0u || (po != 0u && po != l_prev)) : (po != 0u && po != prev_po)))) ? 1 : 0)) {
+                if (in) twy_row(sm, lane) = cursor + lane;
+                if (lane == rem - 1u) meta[4] = po;
+                if (lane == 0u) { meta[0] = rem; meta[1] = cursor + rem; meta[2] = (l_loaded == 0u) ? ((po == 0u) ? 2u : 1u) : 0u; meta[3] = 0xFFFFFFFFu; }
                 fast = true;
             }
         }
@@ -232,17 +234,18 @@ TESSERA_FN bool twy_vd_ok(float x, float hi) { return (x == 0.0f) || (fabsf(x) >
 TESSERA_FN bool twy_vd_ucan(float u, float l1) { return !twy_vd_ok(u, 1e12f) || twy_vd_can(u, l1); }
 
 // Chunked WY GDN kernel body.
-struct TwyCtx { u32 s, h, kh, v_base, tid, warp, lane, g, t, wm, wn, q_fmt, k_fmt, v_fmt, g_fmt, r_fmt, o_fmt, loaded, prev_pos, prev_row, cursor, end_row, row_mask, pos_lane; bool bf16_u4, f32_f4; u64 state_base; };
+struct TwyCtx { u32 s, h, kh, v_base, tid, warp, lane, g, t, wm, wn, q_fmt, k_fmt, v_fmt, g_fmt, r_fmt, o_fmt, loaded, prev_pos, prev_row, cursor, end_row, row_base, row_mask, pos_lane; bool bf16_u4, f32_f4; u64 state_base; };
 template <u32 VTILE, bool COMMIT = false> TESSERA_FN bool twy_init_cta(TwyCtx& c, const void* q, const void* k, const u32* slots, const u32* positions, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 io_mask) {
     u32 v_tiles = (width + VTILE - 1u) / VTILE, v_tile = blockIdx.x % v_tiles, tmp = blockIdx.x / v_tiles;
     u32 rank = tmp / heads; c.h = tmp % heads; c.v_base = v_tile * VTILE; c.tid = threadIdx.x; c.warp = c.tid >> 5u; c.lane = c.tid & 31u;
     if (rows == 0u) return false;
     if (rows <= 32u) {
         if (!twy_find_slot(slots, positions, rows, seqs, rank, c.lane, c.s, c.row_mask, c.pos_lane)) return false;
-        c.cursor = u32(__ffs(c.row_mask) - 1); c.end_row = 32u - u32(__clz(c.row_mask));
+        c.row_base = 0u; c.cursor = u32(__ffs(c.row_mask) - 1); c.end_row = 32u - u32(__clz(c.row_mask));
     } else {
-        c.row_mask = 0u; c.pos_lane = 0u;
+        c.row_base = 0u; c.row_mask = 0u; c.pos_lane = 0u;
         if (!twy_slot_wide(slots, rows, seqs, rank, c.lane, c.s) || !twy_slot_bounds(slots, rows, c.s, c.tid, c.cursor, c.end_row)) return false;
+        twy_slot_mask(slots, positions, c.s, c.cursor, c.end_row, c.lane, c.row_base, c.row_mask, c.pos_lane);
     }
     c.kh = c.h / (heads / kv_heads); c.g = c.lane >> 2u; c.t = c.lane & 3u; c.wm = c.warp >> 1u; c.wn = c.warp & 1u;
     c.q_fmt = io_mask & 3u; c.k_fmt = (io_mask >> 2u) & 3u; c.v_fmt = (io_mask >> 4u) & 3u; c.g_fmt = (io_mask >> 6u) & 3u; c.r_fmt = (io_mask >> 8u) & 3u; c.o_fmt = (io_mask >> 10u) & 3u;
@@ -464,7 +467,7 @@ template <bool COMMIT, bool VEC_DECAY = false> TESSERA_FN void twy_run(const voi
             float* sq = nullptr;
             if constexpr (!COMMIT) sq = reinterpret_cast<float*>(&sm.work_a.buf_q[0][0]);
             twy_fast_seq<COMMIT>(twy_stage0(sm), sq, twy_stage(sm), &twy_aux(sm, 0u, 0u), &twy_aux(sm, 1u, 0u),
-                reinterpret_cast<u32*>(&twy_aux(sm, 2u, 0u)), &twy_row(sm, 0u), c.row_mask, c.pos_lane,
+                reinterpret_cast<u32*>(&twy_aux(sm, 2u, 0u)), &twy_row(sm, 0u), c.row_base, c.row_mask, c.pos_lane,
                 q, k, v, decay, rate, positions, state, out, keep, scale, heads, kv_heads, width,
                 h, kh, v_base, c.state_base, store, cnt0, zero0, io_mask,
                 c.bf16_u4, v_bf16_u4, o_bf16_u4, tid, warp, lane);

@@ -221,7 +221,8 @@ pub fn slot_words(bm: usize) -> usize {
 pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     let slot = nt * TILE_WORDS + if token { 0 } else { 8 * nt };
     let words = |ws: usize| (2 * slot + ws * TILE_WORDS * k2 as usize) * 4;
-    let k_bytes = if token && words(2) <= 48 * 1024 {
+    let tma = matches!(nt, 4 | 8) && k2 != 8 && words(2) + 128 <= 48 * 1024;
+    let k_bytes = if tma || (token && words(2) <= 48 * 1024) {
         words(2)
     } else {
         words(1)
@@ -232,7 +233,12 @@ pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
         nt.min(4)
     };
     let stride = if k_bytes >= 32 * 132 * 4 { 132 } else { 128 };
-    k_bytes.max(step * 8 * stride * 4)
+    let ep = step * 8 * stride * 4;
+    if tma {
+        (k_bytes + 16).max(ep).next_multiple_of(128)
+    } else {
+        k_bytes.max(ep)
+    }
 }
 
 fn prep_smem(p: &A8Prep) -> usize {
