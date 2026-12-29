@@ -148,6 +148,10 @@ fn pni_source(k: &HcPostNormInject) -> tessera_lower::Source {
             n_inj: Some(k.n_inj),
         }),
     );
+    if !k.rocm && k.hc == 4 && k.n_inj <= 4 {
+        s = with_cuda_define(s, "HCP_HC", k.hc);
+        s = with_cuda_define(s, "HCP_N_INJ", k.n_inj);
+    }
     if k.fold_i8g {
         s = with_cuda_define(s, "HCP_FOLD_I8G", 1);
     }
@@ -482,6 +486,7 @@ pub fn hc_inject_i8g_fold(
             let fast = HcPostNormInject {
                 skip_hn: true,
                 write_inv_rms: true,
+                hyp_cache: s.kernel.rows * s.kernel.hc * s.kernel.hidden <= 6 * 1024 * 1024,
                 ..s.kernel
             };
             draft = draft.when_chosen_form((up_id, "cuda_hc_up_mix", F32_FORM, true), fast);

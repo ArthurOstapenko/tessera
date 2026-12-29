@@ -70,30 +70,6 @@ TESSERA_FN void hc_ld_hn8(const void* p, u64 off, bool bf16, float4& a, float4& 
     }
 }
 
-TESSERA_FN void hc_st_out8(void* p, u64 off, bool bf16, float4 a, float4 b) {
-    if (bf16) {
-        u16* bp = static_cast<u16*>(p) + off;
-        uint4 u = hc_pack_x8(a, b);
-#if defined(__CUDA_ARCH__)
-        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                     :: "l"(bp), "r"(u.x), "r"(u.y), "r"(u.z), "r"(u.w));
-#else
-        *reinterpret_cast<uint4*>(bp) = u;
-#endif
-    } else {
-        float* fp = static_cast<float*>(p) + off;
-#if defined(__CUDA_ARCH__)
-        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
-                     :: "l"(fp), "f"(a.x), "f"(a.y), "f"(a.z), "f"(a.w));
-        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
-                     :: "l"(fp + 4u), "f"(b.x), "f"(b.y), "f"(b.z), "f"(b.w));
-#else
-        *reinterpret_cast<float4*>(fp) = a;
-        *reinterpret_cast<float4*>(fp + 4u) = b;
-#endif
-    }
-}
-
 TESSERA_FN u32 hc_swiz(u32 row, u32 c8, u32 mask) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     return (c8 ^ ((mask == 3u) ? ((row >> 1u) & 3u) : (row & mask))) << 2u;
@@ -268,10 +244,11 @@ union alignas(16) hum_smem {
     float out[64][132];
 };
 
-template <bool DOWN_BF16, bool W_Q8 = false>
+template <bool DOWN_BF16, bool W_Q8 = false, bool RECOMPUTE = false>
 TESSERA_FN void hc_up_mix_body(
     const void* __restrict__ down_p, const void* __restrict__ w_up, const void* __restrict__ hn_p,
-    void* __restrict__ out_p, u32 m, u32 hidden, u32 k, bool hn_bf16, bool out_bf16, hum_smem& sm) {
+    const void* __restrict__ gain_p, const float* __restrict__ inv_p, void* __restrict__ out_p,
+    u32 m, u32 hidden, u32 k, bool hn_bf16, bool out_bf16, hum_smem& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = lane >> 2u, t = lane & 3u, wm = warp >> 2u, wn = warp & 3u;
     u32 nb = hidden >> 5u, mb = (m + 63u) >> 6u;
@@ -419,20 +396,22 @@ TESSERA_FN void hc_up_mix_body(
         float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float4 s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         u64 hn_row = u64(row) * 4ull * u64(hidden) + u64(col);
+        float ivs[4] = {};
+        if constexpr (RECOMPUTE) {
+            float4 iv4 = *reinterpret_cast<const float4*>(inv_p + u64(row) * 4ull);
+            ivs[0] = iv4.x; ivs[1] = iv4.y; ivs[2] = iv4.z; ivs[3] = iv4.w;
+        }
 #pragma unroll
         for (u32 h = 0u; h < 4u; h++) {
             float4 lg0 = *reinterpret_cast<const float4*>(&sm.out[sr][(h << 5u) + sc]);
             float4 lg1 = *reinterpret_cast<const float4*>(&sm.out[sr][(h << 5u) + sc + 4u]);
             float4 hv0, hv1;
             hc_ld_hn8(hn_p, hn_row + u64(h) * u64(hidden), hn_bf16, hv0, hv1);
-            s0.x = fmaf(hv0.x, hc_sig(lg0.x), s0.x);
-            s0.y = fmaf(hv0.y, hc_sig(lg0.y), s0.y);
-            s0.z = fmaf(hv0.z, hc_sig(lg0.z), s0.z);
-            s0.w = fmaf(hv0.w, hc_sig(lg0.w), s0.w);
-            s1.x = fmaf(hv1.x, hc_sig(lg1.x), s1.x);
-            s1.y = fmaf(hv1.y, hc_sig(lg1.y), s1.y);
-            s1.z = fmaf(hv1.z, hc_sig(lg1.z), s1.z);
-            s1.w = fmaf(hv1.w, hc_sig(lg1.w), s1.w);
+            if constexpr (RECOMPUTE) hc_recompute_hn8(hv0, hv1, gain_p, u64(h) * hidden + col, ivs[h], HCM_GAIN_BF16 != 0);
+            s0.x = fmaf(hv0.x, hc_sig(lg0.x), s0.x); s0.y = fmaf(hv0.y, hc_sig(lg0.y), s0.y);
+            s0.z = fmaf(hv0.z, hc_sig(lg0.z), s0.z); s0.w = fmaf(hv0.w, hc_sig(lg0.w), s0.w);
+            s1.x = fmaf(hv1.x, hc_sig(lg1.x), s1.x); s1.y = fmaf(hv1.y, hc_sig(lg1.y), s1.y);
+            s1.z = fmaf(hv1.z, hc_sig(lg1.z), s1.z); s1.w = fmaf(hv1.w, hc_sig(lg1.w), s1.w);
         }
         s0.x *= 0.25f; s0.y *= 0.25f; s0.z *= 0.25f; s0.w *= 0.25f;
         s1.x *= 0.25f; s1.y *= 0.25f; s1.z *= 0.25f; s1.w *= 0.25f;
@@ -891,8 +870,8 @@ TESSERA_FN void hc_up_mix_dec_body(
         u32 flags) {                                                                              \
         TESSERA_PDL(); __shared__ hum_smem sm;                                                    \
         hc_up_mix_body<DB, Q8>(                                                                   \
-            down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u,      \
-            sm);                                                                                  \
+            down_p, w_up, hn_p, nullptr, nullptr, out_p, m, hidden, k, (flags & 2u) != 0u,        \
+            (flags & 4u) != 0u, sm);                                                              \
     }
 
 HC_DOWN_INJ_DEF(cuda_hc_down_inject_bf16, true)
@@ -901,6 +880,15 @@ HC_UP_DEF(cuda_hc_up_mix_f32, false, false)
 HC_UP_DEF(cuda_hc_up_mix_bf16, true, false)
 HC_UP_DEF(cuda_hc_up_mix_q8_f32, false, true)
 HC_UP_DEF(cuda_hc_up_mix_q8_bf16, true, true)
+#if HCM_RECOMPUTE_HN
+extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up_mix_q8_bf16_rn(
+    const void* __restrict__ down_p, const void* __restrict__ w_up,
+    const void* __restrict__ hyper_p, const void* __restrict__ gain_p,
+    const float* __restrict__ inv_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k, u32 fl) {
+    TESSERA_PDL(); __shared__ hum_smem sm;
+    hc_up_mix_body<true, true, true>(down_p, w_up, hyper_p, gain_p, inv_p, out_p, m, hidden, k, (fl & 2u) != 0u, (fl & 4u) != 0u, sm);
+}
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 extern "C" __global__ __launch_bounds__(HCM_THREADS) void cuda_hc_up_mix_unpack(

@@ -102,8 +102,50 @@ TESSERA_FN float hut_at(const u32 (&v)[N], u32 j) {
     }
 }
 
-// Turns `groups` Q8_0 groups into BF16 rows, one a thread.
+TESSERA_FN uint4 hut_ld_cs4(const u8* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+// Turns `groups` Q8_0 groups into BF16 rows, coalesced per warp.
 TESSERA_FN void hut_unpack(const u8* __restrict__ w_up, void* __restrict__ out_p, u32 groups) {
+    __shared__ alignas(16) u32 sm[8][512];
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 g0 = (blockIdx.x * 8u + warp) << 5u;
+    bool fast = g0 + 32u <= groups
+        && ((reinterpret_cast<u64>(w_up) | reinterpret_cast<u64>(out_p)) & 15ull) == 0ull;
+    if (fast) {
+        const u8* src = w_up + u64(g0) * 34ull;
+        uint4 v0 = hut_ld_cs4(src + (lane << 4u));
+        uint4 v1 = hut_ld_cs4(src + ((lane + 32u) << 4u));
+        uint4 v2 = lane < 4u ? hut_ld_cs4(src + ((lane + 64u) << 4u)) : make_uint4(0u, 0u, 0u, 0u);
+        TESSERA_PDL();
+        uint4* sm4 = reinterpret_cast<uint4*>(sm[warp]);
+        sm4[lane] = v0;
+        sm4[lane + 32u] = v1;
+        if (lane < 4u) sm4[lane + 64u] = v2;
+        __syncwarp();
+        u32 w0 = (lane * 34u) >> 2u;
+        bool odd = (lane & 1u) != 0u;
+        u32 q[9];
+#pragma unroll
+        for (u32 i = 0u; i < 9u; i++) q[i] = sm[warp][w0 + i];
+        __syncwarp();
+        float sc = mma::f16_to_f32(odd ? (q[0] >> 16u) : (q[0] & 0xFFFFu));
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 a = odd ? q[i * 2u + 1u] : __byte_perm(q[i * 2u], q[i * 2u + 1u], 0x5432u);
+            u32 b = odd ? q[i * 2u + 2u] : __byte_perm(q[i * 2u + 1u], q[i * 2u + 2u], 0x5432u);
+            sm4[lane * 4u + i] = hc_pack_mma8(hc_q8_unpack4(a, sc), hc_q8_unpack4(b, sc));
+        }
+        __syncwarp();
+        uint4* dst = reinterpret_cast<uint4*>(static_cast<u8*>(out_p) + u64(g0) * 64ull);
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) dst[i * 32u + lane] = sm4[i * 32u + lane];
+        return;
+    }
     u32 g = blockIdx.x * blockDim.x + threadIdx.x;
     HcQ8Raw raw = hc_q8_fetch(w_up, 0u, groups, g);
     TESSERA_PDL();
@@ -220,6 +262,37 @@ TESSERA_FN void hut_body(
     constexpr u32 READY = HUT_RA > HCM_HN_FLIGHT ? HUT_RA : HCM_HN_FLIGHT;
 #pragma unroll
     for (u32 r = HUT_RA; r < READY && r < HUT_RT; r++) load_hn(r);
+#if HCM_RECOMPUTE_HN
+    constexpr u32 GW = HCM_GAIN_BF16 ? (HUT_CT / 2u) : HUT_CT;
+    u32 gv[4][GW];
+#pragma unroll
+    for (u32 h = 0u; h < 4u; h++) {
+        u64 go = u64(h) * hidden + col;
+        if constexpr (HCM_GAIN_BF16) {
+            const u16* gp = static_cast<const u16*>(gain_p) + go;
+            if constexpr (HUT_CT == 4u) {
+                uint2 u = __ldg(reinterpret_cast<const uint2*>(gp));
+                gv[h][0] = u.x;
+                gv[h][1] = u.y;
+            } else {
+                gv[h][0] = __ldg(reinterpret_cast<const u32*>(gp));
+            }
+        } else {
+            const float* gp = static_cast<const float*>(gain_p) + go;
+            if constexpr (HUT_CT == 4u) {
+                float4 u = __ldg(reinterpret_cast<const float4*>(gp));
+                gv[h][0] = __float_as_uint(u.x);
+                gv[h][1] = __float_as_uint(u.y);
+                gv[h][2] = __float_as_uint(u.z);
+                gv[h][3] = __float_as_uint(u.w);
+            } else {
+                float2 u = __ldg(reinterpret_cast<const float2*>(gp));
+                gv[h][0] = __float_as_uint(u.x);
+                gv[h][1] = __float_as_uint(u.y);
+            }
+        }
+    }
+#endif
 #pragma unroll
     for (u32 r = 0u; r < HUT_RT; r++) {
         u32 row = row_of(r);
@@ -234,46 +307,29 @@ TESSERA_FN void hut_body(
 #pragma unroll
             for (u32 h = 0u; h < 4u; h++) {
 #if HCM_RECOMPUTE_HN
-                constexpr u32 GW = HCM_GAIN_BF16 ? (HUT_CT / 2u) : HUT_CT;
-                u32 gv[GW];
-                u64 go = u64(h) * hidden + col;
-                if constexpr (HCM_GAIN_BF16) {
-                    const u16* gp = static_cast<const u16*>(gain_p) + go;
-                    if constexpr (HUT_CT == 4u) {
-                        uint2 u = __ldg(reinterpret_cast<const uint2*>(gp));
-                        gv[0] = u.x;
-                        gv[1] = u.y;
-                    } else {
-                        gv[0] = __ldg(reinterpret_cast<const u32*>(gp));
-                    }
-                } else {
-                    const float* gp = static_cast<const float*>(gain_p) + go;
-                    if constexpr (HUT_CT == 4u) {
-                        float4 u = __ldg(reinterpret_cast<const float4*>(gp));
-                        gv[0] = __float_as_uint(u.x);
-                        gv[1] = __float_as_uint(u.y);
-                        gv[2] = __float_as_uint(u.z);
-                        gv[3] = __float_as_uint(u.w);
-                    } else {
-                        float2 u = __ldg(reinterpret_cast<const float2*>(gp));
-                        gv[0] = __float_as_uint(u.x);
-                        gv[1] = __float_as_uint(u.y);
-                    }
+#pragma unroll
+                for (u32 j = 0u; j < HUT_CT; j += 2u) {
+                    float o0 = hut_at(hv[r][h], j) * ivs[h];
+                    float o1 = hut_at(hv[r][h], j + 1u) * ivs[h];
+                    float g0 = HCM_GAIN_BF16 ? __uint_as_float(gv[h][j >> 1u] << 16u)
+                                             : __uint_as_float(gv[h][j]);
+                    float g1 = HCM_GAIN_BF16 ? __uint_as_float(gv[h][j >> 1u] & 0xFFFF0000u)
+                                             : __uint_as_float(gv[h][j + 1u]);
+                    u32 pk = mma::f32x2_to_bf16x2(fmaf(o0, g0, o0), fmaf(o1, g1, o1));
+                    o0 = __uint_as_float(pk << 16u);
+                    o1 = __uint_as_float(pk & 0xFFFF0000u);
+                    float z0 = acc[h * HUT_AC + (j >> 1u)][r >> 1u][r & 1u];
+                    float z1 = acc[h * HUT_AC + (j >> 1u)][r >> 1u][2u + (r & 1u)];
+                    v[j] = fmaf(o0, hc_sig(z0), v[j]);
+                    v[j + 1u] = fmaf(o1, hc_sig(z1), v[j + 1u]);
                 }
-#endif
+#else
 #pragma unroll
                 for (u32 j = 0u; j < HUT_CT; j++) {
                     float z = acc[h * HUT_AC + (j >> 1u)][r >> 1u][((j & 1u) << 1u) + (r & 1u)];
-                    float o = hut_at(hv[r][h], j);
-#if HCM_RECOMPUTE_HN
-                    float gval = HCM_GAIN_BF16
-                        ? __uint_as_float((j & 1u) ? (gv[j >> 1u] & 0xFFFF0000u) : (gv[j >> 1u] << 16u))
-                        : __uint_as_float(gv[j]);
-                    float sc = o * ivs[h];
-                    o = prim::round_bf16(fmaf(sc, gval, sc));
-#endif
-                    v[j] = fmaf(o, hc_sig(z), v[j]);
+                    v[j] = fmaf(hut_at(hv[r][h], j), hc_sig(z), v[j]);
                 }
+#endif
             }
 #pragma unroll
             for (u32 j = 0u; j < HUT_CT; j++) v[j] *= 0.25f;

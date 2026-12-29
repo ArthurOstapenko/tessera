@@ -236,7 +236,7 @@ struct HcUpMix {
     order = Order::PerConfig,
     accepts = input == 0 && form.name() == "q8_0",
     emits = form.name() == BF16_FORM.name(),
-    needs = needs(Backend::Cuda, 0, THREADS),
+    needs = needs(Backend::Cuda, 16_384, THREADS),
     source = PORT.source(self.tune, "cuda_hc_up_mix_unpack"),
     launches = up_mix_unpack_launches,
     load = up_mix_unpack_load,
@@ -389,6 +389,13 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
     }
     if k.w_q8 {
         if let Some(t) = k.tune {
+            if k.recompute_hn && down_bf16 {
+                let sizes = [
+                    ("HCM_RECOMPUTE_HN", 1),
+                    ("HCM_GAIN_BF16", usize::from(k.gain_bf16)),
+                ];
+                return sized(PORT.source(t, "cuda_hc_up_mix_q8_bf16_rn"), sizes);
+            }
             let sym = if down_bf16 {
                 "cuda_hc_up_mix_q8_bf16"
             } else {
@@ -476,7 +483,11 @@ fn hc_up_mix_launches(k: &HcUpMix, step: &Step) -> Vec<Launch> {
         down,
         threads: up_mix_threads(k),
     };
-    let flags = usize::from(k.flags);
+    let flags = usize::from(if k.recompute_hn {
+        (k.flags & !2) | (u8::from(k.post_bf16) << 1)
+    } else {
+        k.flags
+    });
     let sizes = [k.rows, k.hidden, k.k, flags];
     if k.recompute_hn {
         let args = [
@@ -826,7 +837,7 @@ fn fused(tree: &Tree, at: T, site: &Site, rocm: bool) -> Option<Vec<Draft>> {
         )
     };
     let hoist_unpack = matches!(tile, Some(Tile { unpack: true, .. }));
-    let peer = if !rocm && tile.is_some() {
+    let peer = if !rocm && (tile.is_some() || (site.w_q8 && d_bf16 && dec.is_none())) {
         recompute_peer(tree, at, site)
     } else {
         None

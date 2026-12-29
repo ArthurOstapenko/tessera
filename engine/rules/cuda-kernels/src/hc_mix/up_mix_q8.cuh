@@ -2,6 +2,13 @@
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
+#ifndef HCM_RECOMPUTE_HN
+#define HCM_RECOMPUTE_HN 0
+#endif
+#ifndef HCM_GAIN_BF16
+#define HCM_GAIN_BF16 1
+#endif
+
 namespace {
 
 #if defined(TESSERA_CUDA)
@@ -22,7 +29,16 @@ TESSERA_FN uint4 hc_pack_mma8(float4 v0, float4 v1) {
 #endif
 }
 
-TESSERA_FN float hc_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
+TESSERA_FN float hc_sig(float x) {
+#if defined(TESSERA_CUDA)
+    float e, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-x * 1.4426950408889634f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
+    return r;
+#else
+    return 1.0f / (1.0f + expf(-x));
+#endif
+}
 
 TESSERA_FN void hc_store1(void* dst, tessera::u64 idx, float v, bool bf16) {
     if (bf16) {
@@ -749,6 +765,50 @@ hc_q8_store(tessera::u32 (*sw)[32], tessera::u32 row, tessera::u32 half, const H
         tessera::u32 swz = (c8 ^ (row & 7u)) << 2u;
         *reinterpret_cast<uint4*>(&sw[row][swz]) =
             hc_pack_mma8(hc_q8_unpack4(w0, sc), hc_q8_unpack4(w1, sc));
+    }
+}
+
+TESSERA_FN void hc_recompute_hn8(
+    float4& hv0, float4& hv1, const void* gain_p, tessera::u64 g_off, float inv, bool gain_bf16) {
+    float4 g0, g1;
+    if (gain_bf16) {
+        tessera::prim::unpack_bf16x8(
+            __ldg(reinterpret_cast<const uint4*>(static_cast<const tessera::u16*>(gain_p) + g_off)),
+            g0, g1);
+    } else {
+        const float4* gp =
+            reinterpret_cast<const float4*>(static_cast<const float*>(gain_p) + g_off);
+        g0 = __ldg(&gp[0]);
+        g1 = __ldg(&gp[1]);
+    }
+    auto sc4 = [&](float4 o, float4 g) {
+        float x = o.x * inv, y = o.y * inv, z = o.z * inv, w = o.w * inv;
+        return make_float4(fmaf(x, g.x, x), fmaf(y, g.y, y), fmaf(z, g.z, z), fmaf(w, g.w, w));
+    };
+    tessera::prim::unpack_bf16x8(hc_pack_x8(sc4(hv0, g0), sc4(hv1, g1)), hv0, hv1);
+}
+
+TESSERA_FN void hc_st_out8(void* p, tessera::u64 off, bool bf16, float4 a, float4 b) {
+    if (bf16) {
+        tessera::u16* bp = static_cast<tessera::u16*>(p) + off;
+        uint4 u = hc_pack_x8(a, b);
+#if defined(__CUDA_ARCH__)
+        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(bp), "r"(u.x), "r"(u.y), "r"(u.z), "r"(u.w));
+#else
+        *reinterpret_cast<uint4*>(bp) = u;
+#endif
+    } else {
+        float* fp = static_cast<float*>(p) + off;
+#if defined(__CUDA_ARCH__)
+        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(fp), "f"(a.x), "f"(a.y), "f"(a.z), "f"(a.w));
+        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(fp + 4u), "f"(b.x), "f"(b.y), "f"(b.z), "f"(b.w));
+#else
+        *reinterpret_cast<float4*>(fp) = a;
+        *reinterpret_cast<float4*>(fp + 4u) = b;
+#endif
     }
 }
 
