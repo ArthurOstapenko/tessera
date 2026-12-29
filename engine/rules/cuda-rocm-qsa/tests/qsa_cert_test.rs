@@ -17,6 +17,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, PathSeg, Port, Qsa, Role, Shap
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::{Cache, Compute, Device, Pins, Scoped, Wants, kept, kept_row_widths, lower};
+use tessera_rule_cases::testing::has_step as has;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, fill};
@@ -84,12 +85,8 @@ fn qsa_cert_selection() {
     let lo = |gr: &Graph, c: u64, r: u64, d: &Device| {
         lower(gr, 0, &[(Seqs, 2), (Context, c), (Rows, r)], d).unwrap()
     };
-    let has = |p: &tessera_lower::Plan, n: &str| p.steps.iter().any(|s| s.kernel.name() == n);
-    let (p2, ps, pp) = (
-        lo(&g, 2048, 1, &dev),
-        lo(&g, 4096, 1, &dev),
-        lo(&g, 131_072, 256, &dev),
-    );
+    let (p2, ps) = (lo(&g, 2048, 1, &dev), lo(&g, 4096, 1, &dev));
+    let pp = lo(&g, 131_072, 256, &dev);
     let (pd, p5) = (lo(&g, 131_072, 1, &dev), lo(&g, 524_288, 8, &dev));
     assert!(has(&p2, "fast_qsa_cert_pack") && has(&p2, "fast_qsa_batch"));
     assert!(has(&ps, "fast_qsa_cert_pack") && has(&ps, "fast_qsa_batch"));
@@ -104,12 +101,8 @@ fn qsa_cert_selection() {
     let kv_buf = pd.kept[0].1.buffer;
     assert_eq!(pd.kept[1].1.buffer, kv_buf);
     assert_ne!(pd.kept[2].1.buffer, kv_buf);
-    let p_no_cert = lo(
-        &g,
-        131_072,
-        1,
-        &dev.clone().without("fast_qsa_cert_resolve"),
-    );
+    let d_no_cert = dev.clone().without("fast_qsa_cert_resolve");
+    let p_no_cert = lo(&g, 131_072, 1, &d_no_cert);
     let kv_span = |p: &tessera_lower::Plan| {
         let b = p.kept[0].1.buffer;
         let offs: Vec<_> = p
@@ -200,14 +193,10 @@ fn qsa_cert_parity() {
     pre[17][1] = Tensor::f32(vec![1024, 128], kv);
     let s1p: Vec<_> = (0..16u32).map(|i| (1, i)).collect();
     let s1 = mk(&s1p, None, &mut rng);
-    let (dm, dz) = (
-        mk(&[(0, 18_432), (1, 16)], None, &mut rng),
-        mk(&[(0, 18_433), (1, 17)], Some(0.0), &mut rng),
-    );
-    let (mut dc, mut qc) = (
-        mk(&[(0, 18_434), (1, 18)], Some(0.0), &mut rng),
-        vec![0.0f32; 1024],
-    );
+    let dm = mk(&[(0, 18_432), (1, 16)], None, &mut rng);
+    let dz = mk(&[(0, 18_433), (1, 17)], Some(0.0), &mut rng);
+    let mut dc = mk(&[(0, 18_434), (1, 18)], Some(0.0), &mut rng);
+    let mut qc = vec![0.0f32; 1024];
     (qc[64], qc[72], qc[80]) = (2.0f32.powi(25), -2.0f32.powi(25), 1.0);
     dc[0] = Tensor::f32(vec![2, 4, 128], qc);
     let mut w_ovf = vec![1.0f32; 128];
@@ -220,10 +209,8 @@ fn qsa_cert_parity() {
         ch
     };
     let ovf: Vec<_> = (0..18u32).map(|c| mk_ovf(c, &mut rng)).collect();
-    let (mut do_, mut qv) = (
-        mk(&[(0, 18_435), (1, 19)], Some(0.0), &mut rng),
-        vec![0.0f32; 1024],
-    );
+    let mut do_ = mk(&[(0, 18_435), (1, 19)], Some(0.0), &mut rng);
+    let mut qv = vec![0.0f32; 1024];
     (qv[65], qv[66], qv[512], qv[640]) = (1.0, 1.0, f32::INFINITY, 2.0f32.powi(121));
     do_[0] = Tensor::f32(vec![2, 4, 128], qv);
 
@@ -245,11 +232,7 @@ fn qsa_cert_parity() {
             };
             let run_seq = |dev: &Device, cert: bool| {
                 let (pp, ps1, pd) = (lo(1024, dev), lo(16, dev), lo(2, dev));
-                let sc = pd
-                    .steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "fast_qsa_cert_screen");
-                assert_eq!(sc, cert);
+                assert_eq!(has(&pd, "fast_qsa_cert_screen"), cert);
                 let mut rt = open(pp.clone(), &settings).unwrap();
                 for t in [pp.table, pp.index_table].into_iter().flatten() {
                     let p: Vec<u8> = (0..t.len as u32).rev().flat_map(u32::to_le_bytes).collect();

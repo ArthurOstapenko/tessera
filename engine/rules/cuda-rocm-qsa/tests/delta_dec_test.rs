@@ -7,9 +7,10 @@ use tessera_graph::DimName::{self, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{COMMIT, Compute, Device, PEEK, Pins, Plan, Shape, Source, lower};
-use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs};
-use tessera_rule_cases::testing::{rows_times, tuned};
+use tessera_lower::{COMMIT, Compute, Device, PEEK, Pins, Plan, lower};
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, step_entry, step_text};
+use tessera_rule_cases::testing::{grid, rows_times, run_step, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair_of};
@@ -33,10 +34,7 @@ fn low(g: &Graph, b: &[(DimName, u64)], d: &Device) -> Plan {
 }
 
 fn entry_of(p: &Plan, idx: usize) -> &str {
-    match p.steps[idx].kernel.source() {
-        Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => "",
-    }
+    step_entry(&p.steps[idx])
 }
 
 fn delta_graph_typed(
@@ -99,10 +97,8 @@ fn gen_b(
     let (vt, vr) = mk(vec![n, h, dv], &mut |r| r.draw() * 0.2);
     let (dt, dr) = mk(d_sh, &mut |r| -0.05 - 0.15 * r.draw().abs());
     let (rt, rr) = mk(vec![n, h], &mut |r| 0.05 + 0.10 * r.draw().abs());
-    let (s, p) = (
-        Tensor::u32(vec![n], sl.to_vec()),
-        Tensor::u32(vec![n], po.to_vec()),
-    );
+    let s = Tensor::u32(vec![n], sl.to_vec());
+    let p = Tensor::u32(vec![n], po.to_vec());
     (
         [qt, kt, vt, dt, rt, s.clone(), p.clone()],
         [qr, kr, vr, dr, rr, s, p],
@@ -125,9 +121,7 @@ fn slice_b(inp: &[Tensor; 7], keep: &[usize], sl: &[u32], po: &[u32]) -> [Tensor
 }
 
 fn run_one(r: &mut dyn Run, inp: &[Tensor; 7]) -> Tensor {
-    r.run(&inp.iter().map(Tensor::view).collect::<Vec<_>>())
-        .unwrap()
-        .remove(0)
+    run_step(r, inp)
 }
 fn ref_one(g: &Graph, st: &mut Store, x: &[Tensor; 7]) -> Tensor {
     run_kept(g, &[], st, 0, x).unwrap().remove(0)
@@ -171,12 +165,8 @@ fn check_t(got: &Tensor, want: &Tensor, lim: (f32, f32), label: &str) {
 }
 
 fn grid_of(p: &Plan) -> (usize, usize) {
-    match p.steps[0].kernel.launches(&p.steps[0])[0].shape {
-        Shape::Grid {
-            across, threads, ..
-        } => (across, threads),
-        _ => (0, 0),
-    }
+    let (across, _, threads) = grid(&p.steps[0]);
+    (across, threads)
 }
 
 /// Lowering gates, grid compaction, BF16 dispatch, and knobs.
@@ -198,14 +188,8 @@ fn delta_dec_lowering() {
     }
     assert_eq!(kname(&g_prod, 48, &dev), "cuda_delta_dec_fast");
 
-    for (r, a) in [
-        (1u64, 96),
-        (2, 192),
-        (4, 384),
-        (6, 576),
-        (8, 768),
-        (16, 1536),
-        (32, 2880),
+    for (r, a) in cases![
+        (1u64, 96); (2, 192); (4, 384); (6, 576); (8, 768); (16, 1536); (32, 2880)
     ] {
         let p = low(&g_prod, &[(Rows, r)], &dev);
         assert_eq!((entry_of(&p, 0), grid_of(&p)), (V4, (a, 64)));
@@ -213,16 +197,11 @@ fn delta_dec_lowering() {
     let p48 = low(&ragged_delta(16, [24, 8, 128, 48], 32), &[(Rows, 4)], &dev);
     assert_eq!((entry_of(&p48, 0), grid_of(&p48)), (FAST, (288, 64)));
 
-    let (g4, g8) = (
-        ragged_delta(4, [24, 8, 128, 128], 32),
-        ragged_delta(8, [4, 2, 128, 128], 32),
-    );
+    let g4 = ragged_delta(4, [24, 8, 128, 128], 32);
+    let g8 = ragged_delta(8, [4, 2, 128, 128], 32);
     assert_eq!(grid_of(&low(&g4, &[(Rows, 8)], &dev)), (384, 64));
     assert_eq!(entry_of(&low(&g8, &[(Rows, 2)], &dev), 0), V4);
-    let mut off = dev.clone();
-    off.knobs
-        .parse("cuda_delta_dec_fast:dec_max_rows=0")
-        .unwrap();
+    let off = tuned(&dev, &["cuda_delta_dec_fast:dec_max_rows=0"]);
     assert_ne!(kname(&g_prod, 6, &off), "cuda_delta_dec_fast");
     // Plan Rows, not site rows, scopes the knob.
     let g2x = rows_times(g_prod.clone(), 2);
@@ -232,10 +211,8 @@ fn delta_dec_lowering() {
         assert_eq!(fast, hit, "rows={sc}");
     }
 
-    let (g_bf, d_mx) = (
-        delta_graph_typed(30, [24, 8, 128, 128], 32, DType::Bf16, false),
-        dev.clone().pinned(Pins::all(F32_FORM).outputs(BF16_FORM)),
-    );
+    let g_bf = delta_graph_typed(30, [24, 8, 128, 128], 32, DType::Bf16, false);
+    let d_mx = dev.clone().pinned(Pins::all(F32_FORM).outputs(BF16_FORM));
     let p_bf = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
@@ -267,57 +244,33 @@ fn delta_dec_lowering() {
         let p = low(g, &[(Rows, r), (PEEK, 1)], d);
         let cm = p.commit().start;
         assert_eq!((entry_of(&p, 0), entry_of(&p, cm)), (e0, ec));
-        assert_eq!(
-            (
-                p.steps[0].kernel.needs().group_bytes,
-                p.steps[cm].kernel.needs().group_bytes
-            ),
-            (s0, sc)
-        );
+        let smem = |i: usize| p.steps[i].kernel.needs().group_bytes;
+        assert_eq!((smem(0), smem(cm)), (s0, sc));
     }
-    let src_of = |d: &Device| {
-        let p = low(&g_vd, &[(Rows, 4)], d);
-        let Source::Fixed { text, .. } = p.steps[0].kernel.source() else {
-            panic!()
-        };
-        let hdr = format!("{text:?}");
-        let pre = hdr.split("#line 1 ").next().unwrap_or(&hdr).to_owned();
+    // Defines ahead of the kernel text, and the load key.
+    let src_of = |g: &Graph, d: &Device| {
+        let p = low(g, &[(Rows, 4)], d);
+        let text = step_text(&p.steps[0]);
+        let pre = text.split("#line 1 ").next().unwrap();
         (pre, p.steps[0].kernel.load_key())
     };
-    let (s121, k121) = src_of(&dev);
-    let (s_off, k_off) = src_of(&tuned(
-        &dev,
-        &[
-            "cuda_delta_dec_fast:fast_exp=0",
-            "cuda_delta_dec_fast:evict=0",
-            "cuda_delta_dec_fast:lds4=0",
-        ],
-    ));
-    let (s120, _) = src_of(&cuda_dev("sm_120", Compute::Bf16));
-    let (s90, _) = src_of(&cuda_dev("sm_90", Compute::Bf16));
-    assert!(
-        s121.contains("DDEC_FAST_EXP 1")
-            && s121.contains("DDEC_EVICT 2")
-            && s121.contains("DDEC_LDS4 1")
-            && s120.contains("DDEC_FAST_EXP 1")
-            && s120.contains("DDEC_EVICT 2")
-            && s120.contains("DDEC_LDS4 1")
-            && k121 != k_off
-    );
-    assert!(
-        !s_off.contains("DDEC_FAST_EXP")
-            && !s_off.contains("DDEC_EVICT")
-            && !s_off.contains("DDEC_LDS4")
-            && !s90.contains("DDEC_EVICT")
-            && !s90.contains("DDEC_LDS4")
-    );
-    let (s_bf, _) = {
-        let p = low(&g_vbf, &[(Rows, 4)], &d_bf);
-        let Source::Fixed { text, .. } = p.steps[0].kernel.source() else {
-            panic!()
-        };
-        (format!("{text:?}"), p.steps[0].kernel.load_key())
-    };
+    let (s121, k121) = src_of(&g_vd, &dev);
+    let off_knobs = [
+        "cuda_delta_dec_fast:fast_exp=0",
+        "cuda_delta_dec_fast:evict=0",
+        "cuda_delta_dec_fast:lds4=0",
+    ];
+    let (s_off, k_off) = src_of(&g_vd, &tuned(&dev, &off_knobs));
+    let (s120, _) = src_of(&g_vd, &cuda_dev("sm_120", Compute::Bf16));
+    let (s90, _) = src_of(&g_vd, &cuda_dev("sm_90", Compute::Bf16));
+    for def in ["DDEC_FAST_EXP 1", "DDEC_EVICT 2", "DDEC_LDS4 1"] {
+        assert!(s121.contains(def) && s120.contains(def), "{def}");
+    }
+    assert!(k121 != k_off && !s_off.contains("DDEC_FAST_EXP"));
+    for def in ["DDEC_EVICT", "DDEC_LDS4"] {
+        assert!(!s_off.contains(def) && !s90.contains(def), "{def}");
+    }
+    let (s_bf, _) = src_of(&g_vbf, &d_bf);
     assert!(s_bf.contains("DDEC_ALL_BF16 1") && !s121.contains("DDEC_ALL_BF16"));
 }
 
@@ -371,15 +324,8 @@ fn delta_dec_parity() {
         let (pk_in, _) = gen_b(dims, &[3; 6], &[2, 3, 4, 5, 6, 7], (false, false), 201);
         let sub = slice_b(&pk_in, &[0, 1, 2, 3], &[3; 4], &[2, 3, 4, 5]);
         let (nxt, _) = gen_b(dims, &[3], &[6], (false, false), 202);
-        check_peek_commit(
-            &g_f32,
-            runner.as_mut(),
-            &mut store,
-            &dev,
-            [&pk_in, &sub, &nxt],
-            4,
-            lim,
-        );
+        let feeds = [&pk_in, &sub, &nxt];
+        check_peek_commit(&g_f32, runner.as_mut(), &mut store, &dev, feeds, 4, lim);
 
         // All-BF16 and mixed BF16/F32 I/O parity.
         let p_in = Pins::all(BF16_FORM).activations(BF16_FORM);
@@ -452,21 +398,12 @@ fn delta_dec_parity() {
         check_t(&run_new(&g_f32, 2, &pm), &w_pm, lim, "pos_max");
 
         // Fallback TILE_W=16 entry (dv=48, dv%32!=0) live CUDA parity.
-        let g48 = ragged_delta(16, [24, 8, 128, 48], 32);
+        let d48 = [24, 8, 128, 48];
+        let g48 = ragged_delta(16, d48.map(|d| d as u64), 32);
         assert_eq!(entry_of(&low(&g48, &[(Rows, 4)], &dev), 0), FAST);
-        let (in48, _) = gen_b(
-            [24, 8, 128, 48],
-            &[0, 3, 0, 7],
-            &[0, 0, 1, 0],
-            (false, false),
-            501,
-        );
-        check_t(
-            &run_new(&g48, 4, &in48),
-            &ref_one(&g48, &mut Store::default(), &in48),
-            lim,
-            "dv48",
-        );
+        let (in48, _) = gen_b(d48, &[0, 3, 0, 7], &[0, 0, 1, 0], (false, false), 501);
+        let want = ref_one(&g48, &mut Store::default(), &in48);
+        check_t(&run_new(&g48, 4, &in48), &want, lim, "dv48");
 
         // Vector-decay live CUDA parity: warps, peeks, BF16, dv=48.
         let (vd_d, rn) = ([16usize, 16, 128, 128], 16 * 128);
@@ -477,10 +414,7 @@ fn delta_dec_parity() {
             (&[3, 99, 0, 2], &[u32::MAX, 0, 1, 1], 603),
         ];
         for warps in [2u64, 4, 8] {
-            let mut dw = dev.clone();
-            dw.knobs
-                .parse(&format!("cuda_delta_dec_fast:v4_warps={warps}"))
-                .unwrap();
+            let dw = tuned(&dev, &[format!("cuda_delta_dec_fast:v4_warps={warps}")]);
             let (mut vst, p0) = (Store::default(), low(&g_vd, &[(Rows, 4)], &dw));
             assert_eq!(entry_of(&p0, 0), V4_VD);
             let mut vr = open(p0, &settings).unwrap();
@@ -506,15 +440,8 @@ fn delta_dec_parity() {
                 let (pk_in, _) = gen_b(vd_d, &[0; 6], &[2, 3, 4, 5, 6, 7], (false, true), 610);
                 let sub = slice_b(&pk_in, &[0, 1, 2], &[0; 3], &[2, 3, 4]);
                 let (nxt, _) = gen_b(vd_d, &[0], &[5], (false, true), 611);
-                check_peek_commit(
-                    &g_vd,
-                    vr.as_mut(),
-                    &mut vst,
-                    &dw,
-                    [&pk_in, &sub, &nxt],
-                    3,
-                    lim,
-                );
+                let feeds = [&pk_in, &sub, &nxt];
+                check_peek_commit(&g_vd, vr.as_mut(), &mut vst, &dw, feeds, 3, lim);
             }
         }
         let g_vbf = delta_graph_typed(4, [16, 16, 128, 128], 64, DType::Bf16, true);
@@ -526,12 +453,8 @@ fn delta_dec_parity() {
         let po48: [u32; 48] = std::array::from_fn(|i| (i / 4) as u32);
         let (vbi, vbr) = gen_b(vd_d, &sl48, &po48, (true, true), 620);
         let gvb = run_one(open(p_vbf, &settings).unwrap().as_mut(), &vbi);
-        check_t(
-            &gvb,
-            &ref_one(&g_vdf, &mut Store::default(), &vbr),
-            (5e-3, 0.9995),
-            "vd_bf16_r48",
-        );
+        let want = ref_one(&g_vdf, &mut Store::default(), &vbr);
+        check_t(&gvb, &want, (5e-3, 0.9995), "vd_bf16_r48");
         let g_s64 = ragged_delta(64, [24, 8, 128, 128], 64);
         let sl_w: [u32; 48] =
             std::array::from_fn(|i| [2, 11, 2, 41, 11, if i >= 32 { 60 } else { 55 }][i % 6]);
@@ -539,21 +462,13 @@ fn delta_dec_parity() {
         let (wi, _) = gen_b(dims, &sl_w, &po_w, (false, false), 622);
         let p_s64 = low(&g_s64, &[(Rows, 48)], &dev);
         assert_eq!(entry_of(&p_s64, 0), V4);
-        check_t(
-            &run_one(open(p_s64, &settings).unwrap().as_mut(), &wi),
-            &ref_one(&g_s64, &mut Store::default(), &wi),
-            lim,
-            "seqs_gt_rows_48",
-        );
-        let g_v48 = delta_graph_typed(4, [16, 16, 128, 48], 32, DType::F32, true);
+        let got = run_one(open(p_s64, &settings).unwrap().as_mut(), &wi);
+        let want = ref_one(&g_s64, &mut Store::default(), &wi);
+        check_t(&got, &want, lim, "seqs_gt_rows_48");
+        let dv48 = [16, 16, 128, 48];
+        let g_v48 = delta_graph_typed(4, dv48.map(|d| d as u64), 32, DType::F32, true);
         assert_eq!(entry_of(&low(&g_v48, &[(Rows, 4)], &dev), 0), FAST_VD);
-        let (v48, _) = gen_b(
-            [16, 16, 128, 48],
-            &[0, 2, 0, 3],
-            &[0, 0, 1, 0],
-            (false, true),
-            630,
-        );
+        let (v48, _) = gen_b(dv48, &[0, 2, 0, 3], &[0, 0, 1, 0], (false, true), 630);
         let wv48 = ref_one(&g_v48, &mut Store::default(), &v48);
         check_t(&run_new(&g_v48, 4, &v48), &wv48, lim, "vd_dv48");
     }

@@ -65,12 +65,9 @@ fn chunk(g: &Graph, from: usize, flip: bool, zero_q: bool, noise: &mut Noise) ->
         q = Tensor::f32(q.shape.to_vec(), vec![0.0; q.floats().unwrap().len()]);
     }
     let k = fill(g, &ports[1].ty, &sz, noise).unwrap();
-    vec![
-        q,
-        k,
-        Tensor::u32(vec![rows], pairs.iter().map(|p| p.0 as u32).collect()),
-        Tensor::u32(vec![rows], pairs.iter().map(|p| p.1 as u32).collect()),
-    ]
+    let slots = Tensor::u32(vec![rows], pairs.iter().map(|p| p.0 as u32).collect());
+    let pos = Tensor::u32(vec![rows], pairs.iter().map(|p| p.1 as u32).collect());
+    vec![q, k, slots, pos]
 }
 
 /// Chunks with an all-zero middle query, dense and paged16.
@@ -217,75 +214,41 @@ fn parent_cases() -> Vec<Whole> {
     k_rms[1..127].fill(x);
     k_rms[128..254].fill(x);
     k_rms[254] = 1.0;
-    let rms = whole(4, 128, rows_with(4, 128, &every(4, &[(1, 1.0)])), k_rms);
+    let q_lane1 = || rows_with(4, 128, &every(4, &[(1, 1.0)]));
+    let rms = whole(4, 128, q_lane1(), k_rms);
     // Full-range RoPE keeps the sign at angle 2^55.
-    let rope = whole(
-        4,
-        128,
-        rows_with(4, 128, &every(4, &[(1, 1.0)])),
-        rows_with(4, 128, &[(1, 1, 1.0)]),
-    );
+    let rope = whole(4, 128, q_lane1(), rows_with(4, 128, &[(1, 1, 1.0)]));
+    let rope_spec = QsaIndex {
+        theta: 2.0f32.powi(-110),
+        eps: 1.0 - 1.0 / 128.0,
+        ..one(4, 128, 4)
+    };
     // Angle 5 ties with parent CUDA cosf(5).
     let anchor = f32::from_bits(0x3e91_3c2b);
-    let trig = whole(
-        6,
-        4,
-        rows_with(6, 4, &every(6, &[(0, 1.0), (2, anchor)])),
-        rows_with(6, 4, &[(0, 2, 1.0), (5, 0, 1.0)]),
-    );
+    let q_trig = rows_with(6, 4, &every(6, &[(0, 1.0), (2, anchor)]));
+    let trig = whole(6, 4, q_trig, rows_with(6, 4, &[(0, 2, 1.0), (5, 0, 1.0)]));
     // Angle 2 two-lane rotation matches the parent FMA order.
     let rot_anchor = f32::from_bits(0x3f40_d47e);
-    let rot = whole(
-        3,
-        128,
-        rows_with(3, 128, &every(3, &[(1, 1.0), (2, rot_anchor)])),
-        rows_with(
-            3,
-            128,
-            &[(0, 2, 1.0), (0, 3, 0.375), (2, 0, 1.0), (2, 1, 0.375)],
-        ),
-    );
-    let zeros = |n| Tensor::f32(vec![n], vec![0.0; n]);
+    let q_rot = rows_with(3, 128, &every(3, &[(1, 1.0), (2, rot_anchor)]));
+    let k_rot = [(0, 2, 1.0), (0, 3, 0.375), (2, 0, 1.0), (2, 1, 0.375)];
+    let rot = whole(3, 128, q_rot, rows_with(3, 128, &k_rot));
+    let rot_spec = QsaIndex {
+        eps: 1.0 - (1.0 + 0.375 * 0.375) / 128.0,
+        ..one(3, 128, 2)
+    };
+    let case = |label, spec: QsaIndex, feeds, fast, want: &[usize]| Whole {
+        label,
+        k_norm: Tensor::f32(vec![spec.dim as usize], vec![0.0; spec.dim as usize]),
+        spec,
+        feeds,
+        fast,
+        want: Some(want.to_vec()),
+    };
     vec![
-        Whole {
-            label: "rms fma cutoff",
-            spec: one(4, 128, 0),
-            k_norm: zeros(128),
-            feeds: rms,
-            fast: true,
-            want: Some(vec![0, 1, 1, 1]),
-        },
-        Whole {
-            label: "large-angle rope",
-            spec: QsaIndex {
-                theta: 2.0f32.powi(-110),
-                eps: 1.0 - 1.0 / 128.0,
-                ..one(4, 128, 4)
-            },
-            k_norm: zeros(128),
-            feeds: rope,
-            fast: false,
-            want: Some(vec![0, 0, 0, 0]),
-        },
-        Whole {
-            label: "angle 5 trig tie",
-            spec: one(6, 4, 2),
-            k_norm: zeros(4),
-            feeds: trig,
-            fast: true,
-            want: Some(vec![0; 6]),
-        },
-        Whole {
-            label: "angle 2 rotation fma",
-            spec: QsaIndex {
-                eps: 1.0 - (1.0 + 0.375 * 0.375) / 128.0,
-                ..one(3, 128, 2)
-            },
-            k_norm: zeros(128),
-            feeds: rot,
-            fast: true,
-            want: Some(vec![0, 0, 2]),
-        },
+        case("rms fma cutoff", one(4, 128, 0), rms, true, &[0, 1, 1, 1]),
+        case("large-angle rope", rope_spec, rope, false, &[0; 4]),
+        case("angle 5 trig tie", one(6, 4, 2), trig, true, &[0; 6]),
+        case("angle 2 rotation fma", rot_spec, rot, true, &[0, 0, 2]),
     ]
 }
 

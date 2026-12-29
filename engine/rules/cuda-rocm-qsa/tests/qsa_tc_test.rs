@@ -10,8 +10,8 @@ use tessera_graph::{DType, Graph, Node, Op, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, kept, lower};
-use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step};
-use tessera_rule_cases::testing::{opened, qsa_spec};
+use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step, step_entry, step_text};
+use tessera_rule_cases::testing::{assert_bad_knobs, grid, opened, qsa_spec, run_step};
 use tessera_run::{open, overrides::entry};
 use tessera_testkit::graphs::{QsaIndex, qsa_index};
 use tessera_testkit::{Noise, fill, x_pair_of};
@@ -49,17 +49,20 @@ fn qsa_entry(g: &Graph, sz: &[(DimName, u64)], dev: &Device) -> String {
     entry(&find_step(&p, "fast_qsa_batch").kernel.source()).to_string()
 }
 
-fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
+/// A cert-free `arch` device: BF16 activations, FP8 kept rows.
+fn tc_dev(arch: &str, comp: Compute) -> Device {
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
+    cuda_dev(arch, comp).pinned(pins).without("fast_qsa_cert")
+}
+
+fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
     for &rows in rows_list {
         let sz = [(Seqs, 2), (Context, ctx), (Rows, rows)];
         let a = [
             "sm_61", "sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_120", "sm_121",
         ];
         for arch in a {
-            let ex = cuda_dev(arch, Compute::Exact)
-                .pinned(pins.clone())
-                .without("fast_qsa_cert");
+            let ex = tc_dev(arch, Compute::Exact);
             let want = if arch == "sm_61" { V2 } else { TC };
             assert_eq!(qsa_entry(g, &sz, &ex), V2);
             assert_eq!(qsa_entry(g, &sz, &ex.with_compute(Compute::Bf16)), want);
@@ -76,12 +79,7 @@ fn qsa_tc_selection() {
     let long = ragged_qsa(2, 524_288, 64, 2048, true);
     assert_tc_selection(&long, 524_288, &[1, 8, 64]);
     // Shared timing or required favor without fp16_tile behaves cleanly.
-    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
-    let bf = |a| {
-        cuda_dev(a, Compute::Bf16)
-            .pinned(pins.clone())
-            .without("fast_qsa_cert")
-    };
+    let bf = |a| tc_dev(a, Compute::Bf16);
     let sz = [(Seqs, 2), (Context, 524_288), (Rows, 1)];
     let mut dev = bf("sm_121");
     let scalar = lower(&long, 0, &sz, &dev.clone().with_compute(Compute::Exact)).unwrap();
@@ -92,47 +90,26 @@ fn qsa_tc_selection() {
     // Blackwell scores 4K keys in one batch.
     let g1k = ragged_qsa(1, 4096, 1024, 512, true);
     let sz1k = [(Seqs, 1), (Context, 4096), (Rows, 1024)];
-    let p120 = lower(&g1k, 0, &sz1k, &bf("sm_120")).unwrap();
-    let p121 = lower(&g1k, 0, &sz1k, &bf("sm_121")).unwrap();
-    let p90 = lower(&g1k, 0, &sz1k, &bf("sm_90")).unwrap();
-    let s120 = find_step(&p120, "fast_qsa_batch");
-    let s121 = find_step(&p121, "fast_qsa_batch");
-    let s90 = find_step(&p90, "fast_qsa_batch");
-    assert_eq!(s120.kernel.launches(s120).len(), 2);
-    assert_eq!(s121.kernel.launches(s121).len(), 2);
-    assert_eq!(s90.kernel.launches(s90).len(), 8);
-    let Source::Fixed { text, .. } = s121.kernel.source() else {
-        panic!("expected fixed QSA source");
-    };
-    assert!(text[Backend::Cuda].contains("#define QSA_TC_MIN_BLOCKS 5"));
+    let plans = ["sm_120", "sm_121", "sm_90"].map(|a| lower(&g1k, 0, &sz1k, &bf(a)).unwrap());
+    assert_eq!(plans.each_ref().map(|p| score_grid(p).0), [2, 2, 8]);
+    let text = step_text(find_step(&plans[1], "fast_qsa_batch"));
+    assert!(text.contains("#define QSA_TC_MIN_BLOCKS 5"));
 }
 
 /// The batch step's launch count and first score grid.
-fn score_grid(p: &Plan) -> (usize, [usize; 3]) {
+fn score_grid(p: &Plan) -> (usize, (usize, usize, usize)) {
     let step = find_step(p, "fast_qsa_batch");
-    let launches = step.kernel.launches(step);
-    let Shape::Grid {
-        across,
-        down,
-        threads,
-    } = launches[0].shape
-    else {
-        panic!("expected a score grid");
-    };
-    (launches.len(), [across, down, threads])
+    (step.kernel.launches(step).len(), grid(step))
 }
 
 /// Wide tiles need cached key rows on 16 bytes.
 #[test]
 fn qsa_wide_aligned_rows() {
-    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
-    let dev = cuda_dev("sm_121", Compute::Bf16)
-        .pinned(pins)
-        .without("fast_qsa_cert");
+    let dev = tc_dev("sm_121", Compute::Bf16);
     let threads = |ctx: u64| {
         let g = wide_of(qsa_spec(2, ctx, Some(1024), [32, 512, 64]));
         let sz = [(Seqs, 2), (Context, ctx), (Rows, 1024)];
-        score_grid(&lower(&g, 0, &sz, &dev).unwrap()).1[2]
+        score_grid(&lower(&g, 0, &sz, &dev).unwrap()).1.2
     };
     // Slot 1 of 2049 rows starts 8 bytes off.
     assert_eq!((threads(2048), threads(2049)), (512, 256));
@@ -142,11 +119,8 @@ fn qsa_wide_aligned_rows() {
 fn qsa_wide_selection() {
     // Batch rows shrink as context grows, down to a minimum.
     let (ctx, long) = (131_072, 1 << 20);
-    let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
     let grid_at = |g: &Graph, ctx: u64, arch: &str, rows: u64, knobs: &[&str]| {
-        let mut dev = cuda_dev(arch, Compute::Bf16)
-            .pinned(pins.clone())
-            .without("fast_qsa_cert");
+        let mut dev = tc_dev(arch, Compute::Bf16);
         for k in knobs {
             dev.knobs.parse(&format!("fast_qsa:{k}")).unwrap();
         }
@@ -156,29 +130,24 @@ fn qsa_wide_selection() {
     let grid =
         |g: &Graph, arch: &str, rows: u64, knobs: &[&str]| grid_at(g, ctx, arch, rows, knobs);
     let g = wide_qsa(1, ctx, 1024, 2048);
-    assert_eq!(grid(&g, "sm_120", 1024, &[]), (4, [128, 16, 512]));
-    assert_eq!(grid(&g, "sm_121", 1024, &[]), (16, [128, 4, 512]));
-    assert_eq!(grid(&g, "sm_90", 1024, &[]), (8, [512, 16, 256]));
+    assert_eq!(grid(&g, "sm_120", 1024, &[]), (4, (128, 16, 512)));
+    assert_eq!(grid(&g, "sm_121", 1024, &[]), (16, (128, 4, 512)));
+    assert_eq!(grid(&g, "sm_90", 1024, &[]), (8, (512, 16, 256)));
     let g1m = wide_qsa(1, long, 1024, 2048);
-    assert_eq!(
-        grid_at(&g1m, long, "sm_120", 1024, &[]),
-        (8, [1024, 8, 512])
-    );
-    assert_eq!(
-        grid_at(&g1m, long, "sm_121", 1024, &[]),
-        (32, [1024, 2, 512])
-    );
+    let grid_1m = |arch: &str| grid_at(&g1m, long, arch, 1024, &[]);
+    assert_eq!(grid_1m("sm_120"), (8, (1024, 8, 512)));
+    assert_eq!(grid_1m("sm_121"), (32, (1024, 2, 512)));
     let f32_queries = ragged_qsa(1, ctx, 1024, 2048, true);
     let f32_blocks = ragged_qsa(1, ctx, 1024, 2048, false);
     for arch in ["sm_120", "sm_121"] {
         // Decode rows, f32 inputs, and wide_tiles=0 keep the narrow tiles.
-        assert_eq!(grid(&g, arch, 1, &[]), (2, [512, 1, 256]));
-        assert_eq!(grid(&g, arch, 1024, &["wide_tiles=0"]).1[2], 256);
-        assert_eq!(grid(&f32_queries, arch, 1024, &[]).1[2], 256);
-        assert_eq!(grid(&f32_blocks, arch, 1024, &[]).1[2], 256);
+        assert_eq!(grid(&g, arch, 1, &[]), (2, (512, 1, 256)));
+        assert_eq!(grid(&g, arch, 1024, &["wide_tiles=0"]).1.2, 256);
+        assert_eq!(grid(&f32_queries, arch, 1024, &[]).1.2, 256);
+        assert_eq!(grid(&f32_blocks, arch, 1024, &[]).1.2, 256);
         // An explicit batch wins over the cache size.
         let fixed = ["score_batch=256", "score_mb=1"];
-        assert_eq!(grid(&g, arch, 1024, &fixed), (8, [128, 8, 512]));
+        assert_eq!(grid(&g, arch, 1024, &fixed), (8, (128, 8, 512)));
     }
 }
 
@@ -223,7 +192,7 @@ fn qsa_wide_parity() {
                 dev.knobs.parse(&knob).unwrap();
                 let plan = lower(&g, 0, &sz, &dev).unwrap();
                 let threads = if tiles == 0 { 256 } else { 512 };
-                assert_eq!(score_grid(&plan).1[2], threads, "{knob}");
+                assert_eq!(score_grid(&plan).1.2, threads, "{knob}");
                 (tiles, opened(plan, &cfg, &w))
             });
             for (step, feed) in feeds.iter().enumerate() {
@@ -266,23 +235,13 @@ fn qsa_tc_parity() {
         let mut de = Device::guess(&cfg).pinned(pins.clone());
         de.kept = &kept::PAGED16;
         let open_run = |d: &Device| opened(lower(&g, 0, &sz, d).unwrap(), &cfg, &w);
-        let (mut re, mut rt) = (
-            open_run(&de),
-            open_run(&de.clone().with_compute(Compute::Bf16)),
-        );
+        let mut re = open_run(&de);
+        let mut rt = open_run(&de.clone().with_compute(Compute::Bf16));
         for (ci, ch) in chunks.iter().enumerate() {
-            let vs: Vec<_> = ch.iter().map(Tensor::view).collect();
-            let (ge, gt) = (
-                re.run(&vs).unwrap()[0].indices().unwrap(),
-                rt.run(&vs).unwrap()[0].indices().unwrap(),
-            );
-            let bad = gt
-                .as_chunks::<15>()
-                .0
-                .iter()
-                .zip(ge.as_chunks::<15>().0.iter())
-                .filter(|(a, b)| a != b)
-                .count();
+            let ge = run_step(re.as_mut(), ch).indices().unwrap();
+            let gt = run_step(rt.as_mut(), ch).indices().unwrap();
+            let rows = gt.chunks(15).zip(ge.chunks(15));
+            let bad = rows.filter(|(a, b)| a != b).count();
             assert!(bad <= 2, "chunk {ci}: {bad} rows differed");
         }
     }
@@ -294,7 +253,7 @@ fn qsa_tc_knob() {
     let bare = tessera_lower::module::bare_bounds(include_str!("../src/qsa.cu"), Backend::Cuda);
     assert_eq!(bare, 0);
     let dev = cuda_dev("sm_121", Compute::Bf16);
-    for bad in [
+    let bad = [
         "fast_qsa:keys_min_blocks=0",
         "fast_qsa:keys_min_blocks=13",
         "fast_qsa:min_blocks=0",
@@ -304,9 +263,8 @@ fn qsa_tc_knob() {
         "fast_qsa:score_mb=257",
         "fast_qsa:score_min_rows=0",
         "fast_qsa:wide_tiles=65",
-    ] {
-        assert!(dev.clone().knobs.parse(bad).is_err(), "{bad} should fail");
-    }
+    ];
+    assert_bad_knobs(&dev, &bad);
 }
 
 use tessera_lower::form::U32_FORM;
@@ -335,33 +293,11 @@ impl Kernel for QsaTopkProbe {
             .into_iter()
             .chain([step.out(), sc.clone(), sc])
             .collect();
-        let counts = [
-            1,
-            0,
-            r,
-            r,
-            1,
-            r,
-            mb,
-            4,
-            128,
-            pk,
-            tk,
-            4,
-            1,
-            0,
-            0,
-            0,
-            mb * 4,
-            0,
-        ];
-        args.extend(counts.map(Arg::count));
+        let head = [1, 0, r, r, 1, r, mb, 4, 128, pk, tk];
+        let tail = [4, 1, 0, 0, 0, mb * 4, 0];
+        args.extend(head.into_iter().chain(tail).map(Arg::count));
         args.push(Arg::value(&0u64));
-        let shape = Shape::Grid {
-            across: r,
-            down: 1,
-            threads: 256,
-        };
+        let shape = Shape::grid((r, 1), 256);
         vec![Launch { args, shape }]
     }
 }
@@ -385,12 +321,8 @@ fn ref_qsa_topk(scores: &[f32], pos: &[u32], mb: usize, picks: usize, topk: usiz
             ((p as usize + 1) / 4).min(mb)
         };
         if done <= topk {
-            for (i, d) in dst.iter_mut().enumerate() {
-                *d = if i <= p as usize {
-                    i
-                } else {
-                    u32::MAX as usize
-                };
+            for (i, d) in dst.iter_mut().enumerate().take(p as usize + 1) {
+                *d = i;
             }
             continue;
         }
@@ -469,13 +401,8 @@ fn gen_topk_cases() -> Vec<TopkCase> {
             sc[b] = boost + next() * 2.5;
             sc[mb + b] = (next() + next() + next() - 1.5).max(0.0) * 3.0;
         }
-        cases.push((
-            sc,
-            vec![(mb * 4 - 1) as u32, (mb * 4 - 2) as u32],
-            mb,
-            512,
-            label,
-        ));
+        let pos = vec![(mb * 4 - 1) as u32, (mb * 4 - 2) as u32];
+        cases.push((sc, pos, mb, 512, label));
     }
     // Unaligned stride, edge floats, ties, and low finite count.
     let mb = 2051usize;
@@ -524,18 +451,14 @@ fn gen_topk_cases() -> Vec<TopkCase> {
 
 #[test]
 fn qsa_topk_compact_parity() {
-    let (g, sz) = (
-        ragged_qsa(1, 2048, 8, 64, false),
-        [(Seqs, 1), (Context, 2048), (Rows, 8)],
-    );
+    let g = ragged_qsa(1, 2048, 8, 64, false);
+    let sz = [(Seqs, 1), (Context, 2048), (Rows, 8)];
     let cases = gen_topk_cases();
     for cfg in cuda_runs() {
         let dev = Device::guess(&cfg);
         let plan = lower(&g, 0, &sz, &dev).unwrap();
-        let Source::Fixed { text, entry } = find_step(&plan, "fast_qsa_batch").kernel.source()
-        else {
-            panic!("expected fixed QSA source");
-        };
+        let step = find_step(&plan, "fast_qsa_batch");
+        let (text, entry) = (step_text(step), step_entry(step));
         let entries: &[&str] = if dev.platform.bf16_tile().is_some() {
             &[entry, "tessera_qsa_batch_tc_v2"]
         } else {
@@ -544,19 +467,14 @@ fn qsa_topk_compact_parity() {
         for (sc, pos, mb, topk, label) in &cases {
             let (rows, picks) = (pos.len(), topk * 4 + 3);
             let want = ref_qsa_topk(sc, pos, *mb, picks, *topk);
-            let (t_sc, t_pos) = (
+            let feeds = [
                 Tensor::f32(vec![sc.len()], sc.clone()),
                 Tensor::u32(vec![rows], pos.clone()),
-            );
+            ];
             for &kn in entries {
-                let p = make_topk_plan(text[Backend::Cuda], kn, [rows, *mb, picks, *topk]);
-                let got = open(p, &cfg)
-                    .unwrap()
-                    .run(&[t_sc.view(), t_pos.view()])
-                    .unwrap()[0]
-                    .indices()
-                    .unwrap();
-                assert_eq!(got, want, "qsa topk mismatch ({kn}): {label}");
+                let p = make_topk_plan(text, kn, [rows, *mb, picks, *topk]);
+                let got = run_step(open(p, &cfg).unwrap().as_mut(), &feeds);
+                assert_eq!(got.indices().unwrap(), want, "{kn}: {label}");
             }
         }
     }

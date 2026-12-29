@@ -3,9 +3,9 @@ use tessera_device::Backend;
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{Graph, Mask};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
-use tessera_lower::{Device, Draft, Limits, LowerPlatform, Pins, Source, Tree, Wants, lower};
+use tessera_lower::{Device, Draft, Limits, LowerPlatform, Pins, Tree, Wants, lower};
 use tessera_rule_cases::testing::indexer::indexer_parity;
-use tessera_rule_cases::testing::tuned;
+use tessera_rule_cases::testing::{fixed_src, tuned};
 use tessera_testkit::graphs::{Lightning, lightning};
 
 fn idx_graph(heads: u64, max_rows: u64, (seqs, context): (u64, u64)) -> Graph {
@@ -78,10 +78,8 @@ fn rocm_indexer_plan() {
     assert!(steps.iter().any(|s| s.rule == "indexer"));
     let kdev = tuned(&d1151, &["rocm_indexer:qt_waves_per_eu=4"]);
     let dk = idx_drafts(&g4, &kdev, 8).unwrap();
-    let Source::Fixed { text, .. } = dk[0].kernel.source() else {
-        panic!()
-    };
-    assert!(text[Backend::Rocm].contains("#define ROCM_IDX_QT_WAVES 4"));
+    let text = fixed_src(dk[0].kernel.source(), Backend::Rocm);
+    assert!(text.contains("#define ROCM_IDX_QT_WAVES 4"));
 }
 
 #[test]

@@ -10,7 +10,9 @@ use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::module::bare_bounds;
-use tessera_lower::{COMMIT, Device, PEEK, Pins, Plan, Platform, Source, Step, lower};
+use tessera_lower::{COMMIT, Device, PEEK, Pins, Plan, Platform, Step, lower};
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{rule_steps, step_entry};
 use tessera_rule_cases::testing::{self as kit, as_f32};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::host;
@@ -93,15 +95,8 @@ fn make_inputs(at: &[(u32, u32)], c: &Case, rng: &mut Noise) -> Vec<Tensor> {
     }
 }
 
-fn cuda_entry(s: &Step) -> &'static str {
-    match s.kernel.source() {
-        Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => panic!("expected fixed cuda entry"),
-    }
-}
-
 fn entry_at(p: &Plan, i: usize) -> &'static str {
-    cuda_entry(&p.steps[i])
+    step_entry(&p.steps[i])
 }
 
 fn conv_step(p: &tessera_lower::Plan) -> &tessera_lower::Step {
@@ -128,6 +123,7 @@ fn row1_lowering_and_guards() {
         (Case(10240, 4, 3, 0, None, true), "cf_row1_silu_bf16", 80),
         (Case(2048, 4, 1, 0, None, false), "cf_row1_silu_f32", 16),
     ];
+    let written = |p: &Plan| p.steps[0].kernel.load(0).unwrap().written;
     for (case, want, across) in &cases {
         let g = build_graph_io(case, None, false);
         let plan = lower(&g, 0, &[(Seqs, 6), (Rows, 1)], &dev).unwrap();
@@ -138,12 +134,9 @@ fn row1_lowering_and_guards() {
         assert_eq!((pk.commit().len(), pk.promotes), (1, 0));
         assert!(pk.steps[0].kernel.no_spare());
         assert_eq!(entry_at(&pk, 0), format!("{want}_peek"));
-        assert!(
-            pk.steps[0].kernel.load(0).unwrap().written
-                < plan.steps[0].kernel.load(0).unwrap().written
-        );
+        assert!(written(&pk) < written(&plan));
         let cs = &pk.steps[pk.commit().start];
-        assert_eq!(cuda_entry(cs), "cf_row1_commit");
+        assert_eq!(step_entry(cs), "cf_row1_commit");
         assert_eq!(kit::grid(cs).0, *across);
     }
     // Multi-row batches run one CTA row per slot.
@@ -183,11 +176,11 @@ fn row1_lowering_and_guards() {
     ] {
         let (g, d) = gs[gi];
         let p = lower(g, 0, &[(Seqs, 6), (Rows, rows)], d).unwrap();
-        assert_eq!(cuda_entry(conv_step(&p)), want);
+        assert_eq!(step_entry(conv_step(&p)), want);
         let pk = lower(g, 0, &[(Seqs, 6), (Rows, rows), (PEEK, 1)], d).unwrap();
         assert_eq!(pk.promotes, 0);
         let peek_want = format!("{}_peek_io", want.strip_suffix("_io").unwrap());
-        assert_eq!(cuda_entry(conv_step(&pk)), peek_want);
+        assert_eq!(step_entry(conv_step(&pk)), peek_want);
         assert_eq!(entry_at(&pk, pk.commit().start), cmt);
     }
     let p_f32 = lower(&g_r, 0, &[(Seqs, 6), (Rows, 1)], &dev).unwrap();
@@ -255,12 +248,11 @@ fn fused_live_parity() {
                 if batch.len() > 1 && (c.1 != 4 || c.2 != 1) {
                     continue;
                 }
+                let label = format!("w={} rms={} io={io_bf16} s={si}", c.0, c.3);
                 let plan = plan_at(batch.len());
                 if c.3 > 0 && c.1 == 4 && c.2 == 1 {
-                    let fused = |p: &tessera_lower::Plan| {
-                        p.steps.iter().any(|s| s.rule == "conv_silu_rms_cuda")
-                    };
-                    assert!(fused(&plan), "w={} rms={} io={io_bf16}", c.0, c.3);
+                    let fused = |p: &Plan| !rule_steps(p, "conv_silu_rms_cuda").is_empty();
+                    assert!(fused(&plan), "{label}");
                     if !io_bf16 && batch.len() > 1 {
                         let k = format!("conv_silu_rms_cuda:walk_rows={}", batch.len());
                         let walk = kit::tuned(&dev, &[&k]);
@@ -271,16 +263,9 @@ fn fused_live_parity() {
                 runner.replan(&plan).unwrap();
                 let inp = make_inputs(batch, c, &mut rng);
                 let want = run_kept(&g, static_w.as_slice(), &mut store, 0, &inp).unwrap();
-                let diff = max_abs_diff(
-                    &as_f32(&kit::run_step(runner.as_mut(), &inp)),
-                    want[0].floats().unwrap(),
-                );
-                assert!(
-                    diff < tol,
-                    "w={} rms={} io={io_bf16} s={si} d={diff:e}",
-                    c.0,
-                    c.3
-                );
+                let got = as_f32(&kit::run_step(runner.as_mut(), &inp));
+                let diff = max_abs_diff(&got, want[0].floats().unwrap());
+                assert!(diff < tol, "{label} d={diff:e}");
             }
         }
     }
@@ -322,10 +307,8 @@ fn fused_peek_commit() {
             runner.replan(&sp).unwrap();
             let nxt = make_inputs(&[(0, 3 + keep)], &c, &mut rng);
             let want = run_kept(&g, &[], &mut store, 0, &nxt).unwrap();
-            let diff = max_abs_diff(
-                &as_f32(&kit::run_step(runner.as_mut(), &nxt)),
-                want[0].floats().unwrap(),
-            );
+            let got = as_f32(&kit::run_step(runner.as_mut(), &nxt));
+            let diff = max_abs_diff(&got, want[0].floats().unwrap());
             assert!(diff < tol, "io={io_bf16} rows={rows} diff={diff:e}");
         }
     }
@@ -368,24 +351,21 @@ fn tri_selection() {
         units: 170,
         ..kit::test_platform("cuda", "sm_120", 96 * 1024)
     };
-    for (w_bf, io_bf, rows, kimi, want) in [
-        (false, false, 1u64, false, "cf_row1_tri_f32"),
-        (true, false, 1, false, "cf_row1_tri_bf16"),
-        (false, false, 4, false, "cf_rows_tri_f32"),
-        (true, false, 4, false, "cf_rows_tri_bf16"),
-        (false, true, 1, false, "cf_row1_tri_f32_io"),
-        (true, true, 1, false, "cf_row1_tri_bf16_io"),
-        (false, true, 4, false, "cf_rows_tri_f32_io"),
-        (true, true, 4, false, "cf_rows_tri_bf16_io"),
-        (true, true, 1, true, "cf_row1_tri_bf16_io"),
-        (true, true, 8, true, "cf_rows_tri_bf16_io"),
+    for (w_bf, io_bf, rows, kimi, want) in cases![
+        (false, false, 1u64, false, "cf_row1_tri_f32"); (true, false, 1, false, "cf_row1_tri_bf16");
+        (false, false, 4, false, "cf_rows_tri_f32"); (true, false, 4, false, "cf_rows_tri_bf16");
+        (false, true, 1, false, "cf_row1_tri_f32_io");
+        (true, true, 1, false, "cf_row1_tri_bf16_io");
+        (false, true, 4, false, "cf_rows_tri_f32_io");
+        (true, true, 4, false, "cf_rows_tri_bf16_io");
+        (true, true, 1, true, "cf_row1_tri_bf16_io"); (true, true, 8, true, "cf_rows_tri_bf16_io")
     ] {
         let g = common::build_tri_io(2048, 2048, 4096, 128, io_bf, kimi, false);
         let dev = Device::default()
             .on(plat.clone())
             .pinned(io_pins(w_bf, io_bf, false));
         let plan = lower(&g, 0, &[(Seqs, 2), (Rows, rows)], &dev).unwrap();
-        assert_eq!(cuda_entry(conv_step(&plan)), want);
+        assert_eq!(step_entry(conv_step(&plan)), want);
     }
     // Kimi PEEK verify lowers via tri peek + commit.
     let g_k = common::build_tri_io(2048, 2048, 4096, 128, true, true, false);
@@ -400,22 +380,16 @@ fn tri_selection() {
     // CUDA and ROCm fuse 1D bias into tri/single convs.
     let g_b = common::build_tri_io(4096, 1024, 1024, 64, false, false, true);
     let g_b_io = common::build_tri_io(4096, 1024, 1024, 64, true, false, true);
-    for (be, chip, smem) in [
-        ("cuda", "sm_121", 96 << 10),
-        ("cuda", "sm_120", 96 << 10),
-        ("rocm", "gfx1151", 64 << 10),
-        ("rocm", "gfx1100", 64 << 10),
-        ("rocm", "gfx1201", 64 << 10),
+    for (be, chip, smem) in cases![
+        ("cuda", "sm_121", 96 << 10); ("cuda", "sm_120", 96 << 10); ("rocm", "gfx1151", 64 << 10);
+        ("rocm", "gfx1100", 64 << 10); ("rocm", "gfx1201", 64 << 10)
     ] {
         let mut rp = kit::test_platform(be, chip, smem);
         rp.units = 48;
-        for (w_bf, io_bf, rows, want) in [
-            (false, false, 1u64, "cf_row1_btri_f32"),
-            (true, false, 1, "cf_row1_btri_bf16"),
-            (false, false, 4, "cf_rows_btri_f32"),
-            (true, false, 4, "cf_rows_btri_bf16"),
-            (true, true, 1, "cf_row1_btri_bf16_io"),
-            (true, true, 4, "cf_rows_btri_bf16_io"),
+        for (w_bf, io_bf, rows, want) in cases![
+            (false, false, 1u64, "cf_row1_btri_f32"); (true, false, 1, "cf_row1_btri_bf16");
+            (false, false, 4, "cf_rows_btri_f32"); (true, false, 4, "cf_rows_btri_bf16");
+            (true, true, 1, "cf_row1_btri_bf16_io"); (true, true, 4, "cf_rows_btri_bf16_io")
         ] {
             let g = if io_bf { &g_b_io } else { &g_b };
             let d = Device::default()
@@ -475,11 +449,7 @@ fn run_tri_batches(
     if dev.platform.limits.lanes != 32 {
         return;
     }
-    let seqs = if batches.iter().any(|b| b.iter().any(|p| p.0 != 0)) {
-        2
-    } else {
-        1
-    };
+    let seqs = 1 + u64::from(batches.iter().any(|b| b.iter().any(|p| p.0 != 0)));
     let plan_for = |rows| common::tri_plan(g, seqs, rows, peek, &dev);
     let mut runner = open(plan_for(4), s).unwrap();
     let mut ref_w = Vec::new();
@@ -495,13 +465,7 @@ fn run_tri_batches(
         let (n, p) = (batch.len(), plan_for(batch.len()));
         let tri = p.steps.iter().any(|st| st.kernel.name().contains(sub));
         if !tri && sub == "conv_silu_tri_rocm" && seqs == 1 {
-            assert_eq!(
-                p.steps
-                    .iter()
-                    .filter(|s| s.rule == "conv_silu_rms_rocm")
-                    .count(),
-                3
-            );
+            assert_eq!(rule_steps(&p, "conv_silu_rms_rocm").len(), 3);
         } else {
             assert!(tri);
         }
@@ -568,22 +532,16 @@ fn tri_parity() {
         };
         let sub = format!("conv_silu_tri_{tag}");
         if be == Backend::Cuda {
-            for (wb, ib, km, pk) in [
-                (false, false, false, false),
-                (true, false, false, false),
-                (false, true, false, false),
-                (true, true, true, false),
-                (true, true, true, true),
+            for (wb, ib, km, pk) in cases![
+                (false, false, false, false); (true, false, false, false);
+                (false, true, false, false); (true, true, true, false); (true, true, true, true)
             ] {
                 let g = common::build_tri_io(512, 512, 1024, 128, ib, km, false);
                 run(g, [512, 512, 1024], [wb, ib, false, pk], &sub, &mut rng);
             }
         }
-        for (wb, ib, pk) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
+        for (wb, ib, pk) in cases![
+            (false, false, false); (true, false, false); (true, true, false); (true, false, true)
         ] {
             let g = common::build_tri_io(512, 256, 256, 64, ib, false, true);
             run(g, [512, 256, 256], [wb, ib, true, pk], &sub, &mut rng);
@@ -614,34 +572,22 @@ fn rocm_tri_prefill() {
         let tuned = kit::tuned(&dev, &["conv_silu_rms_rocm:row_splits=7"]);
         let plan = common::tri_plan(&g, 1, 128, false, &tuned);
         let sub = "conv_silu_tri_rocm";
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name().contains(sub))
-            .unwrap();
+        let tri = |s: &&Step| s.kernel.name().contains(sub);
+        let step = plan.steps.iter().find(tri).unwrap();
         assert_eq!(kit::grid(step), (132, 7, 32));
         let long = common::tri_plan(&g, 1, 512, false, &dev);
-        assert_eq!(long.steps.iter().any(|s| s.kernel.name().contains(sub)), bf);
+        assert_eq!(long.steps.iter().any(|s| tri(&s)), bf);
         let mut plat = kit::test_platform("rocm", "gfx942", 64 << 10);
         plat.limits.lanes = 64;
         let wide = Device::default().on(plat).pinned(io_pins(true, bf, bf));
-        assert!(
-            !lower(&g, 0, &[(Seqs, 1), (Rows, 128)], &wide)
-                .is_ok_and(|p| p.steps.iter().any(|st| st.rule == "conv_silu_rms_rocm"))
-        );
+        let p_wide = lower(&g, 0, &[(Seqs, 1), (Rows, 128)], &wide);
+        assert!(!p_wide.is_ok_and(|p| !rule_steps(&p, "conv_silu_rms_rocm").is_empty()));
         let Some(s) = common::live(Backend::Rocm) else {
             continue;
         };
+        let (ws, flags) = ([3072, 9216, 4608], [true, bf, false, false]);
         for batches in [dense.as_slice(), &[mixed.as_slice(), &[(1, 37)]]] {
-            run_tri_batches(
-                &s,
-                &g,
-                [3072, 9216, 4608],
-                [true, bf, false, false],
-                sub,
-                batches,
-                &mut rng,
-            );
+            run_tri_batches(&s, &g, ws, flags, sub, batches, &mut rng);
         }
     }
 }
@@ -674,13 +620,8 @@ fn row1_knobs() {
     assert!(!fsrc(c0).starts_with("#define CF_MIN_BLOCKS"));
     assert!(!fsrc(c0).contains("#define CF_FAST_MATH 1\n"));
     assert!(fsrc(&p0.steps[0]).contains("#define CF_FAST_MATH 1\n"));
-    let p_no_fm = lower(
-        &g1,
-        0,
-        &sz_pk,
-        &kit::tuned(&dev, &["conv_silu_rms_cuda:fast_math=0"]),
-    )
-    .unwrap();
+    let d_no_fm = kit::tuned(&dev, &["conv_silu_rms_cuda:fast_math=0"]);
+    let p_no_fm = lower(&g1, 0, &sz_pk, &d_no_fm).unwrap();
     assert!(!fsrc(&p_no_fm.steps[0]).contains("#define CF_FAST_MATH 1\n"));
     assert!(fsrc(c1).starts_with("#define CF_MIN_BLOCKS 4\n"));
     assert_ne!(c0.kernel.load_key(), c1.kernel.load_key());
@@ -688,11 +629,8 @@ fn row1_knobs() {
     let g_tri = common::build_tri_io(2048, 2048, 4096, 128, false, false, false);
     let sz_tri = [(Seqs, 2), (Rows, 1)];
     let mb6 = ["conv_silu_rms_cuda:min_blocks=6"];
-    kt(&g_tri, &sz_tri, Some("conv_silu_tri_cuda_bf16")).check_prefix(
-        &mb6,
-        "#define CF_MIN_BLOCKS 6\n",
-        true,
-    );
+    let kt_tri = kt(&g_tri, &sz_tri, Some("conv_silu_tri_cuda_bf16"));
+    kt_tri.check_prefix(&mb6, "#define CF_MIN_BLOCKS 6\n", true);
     let d_nt = kit::tuned(&dev, &["conv_silu_rms_cuda:tri=0"]);
     let p_nt = lower(&g_tri, 0, &sz_tri, &d_nt).unwrap();
     assert!(!p_nt.steps.iter().any(|s| s.kernel.name().contains("_tri_")));

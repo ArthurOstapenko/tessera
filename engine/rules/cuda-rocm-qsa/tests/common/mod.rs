@@ -48,28 +48,11 @@ pub fn build_tri_io(
         role,
         ty: TensorType::new(vec![r.clone()], DType::U32),
     };
-    let ins = m.entry_many(
-        EntryKind::Step,
-        &[
-            tok(wq),
-            tok(wk),
-            tok(wv),
-            idx(Role::Slots),
-            idx(Role::Positions),
-        ],
-    );
-    let mk_w = |nm: &str, sh: Vec<DimExpr>| {
-        m.weight(
-            &[PathSeg::Field(nm.into())],
-            TensorType::new(sh, DType::F32),
-        )
-    };
-    let mk_k = |w: u64| {
-        m.kept(TensorType::new(
-            vec![Seqs.into(), 3u64.into(), w.into()],
-            DType::F32,
-        ))
-    };
+    let [slots, pos] = [Role::Slots, Role::Positions].map(idx);
+    let ins = m.entry_many(EntryKind::Step, &[tok(wq), tok(wk), tok(wv), slots, pos]);
+    let f32_of = |sh: Vec<DimExpr>| TensorType::new(sh, DType::F32);
+    let mk_w = |nm: &str, sh: Vec<DimExpr>| m.weight(&[PathSeg::Field(nm.into())], f32_of(sh));
+    let mk_k = |w: u64| m.kept(f32_of(vec![Seqs.into(), 3u64.into(), w.into()]));
     let filt = |i: usize, nm: &str, w: u64| {
         let cw = mk_w(nm, vec![w.into(), 4u64.into()]);
         let cb = bias.then(|| mk_w(&format!("{nm}_b"), vec![w.into()]));
