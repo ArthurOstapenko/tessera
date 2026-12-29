@@ -31,6 +31,7 @@ tessera_lower::knob_table! {
     min_k_blocks = 4, knob 1..=64;
     max_rows = 16, knob 0..=64;
     max_rows = 24, chip "sm_121";
+    swiglu_max_rows = 16, knob 0..=64;
     splits, knob 1..=64, unset;
     max_splits = 16, knob 1..=64;
     max_splits = 28, chip "sm_120";
@@ -40,6 +41,8 @@ tessera_lower::knob_table! {
     evict, knob 0..=1, unset;
     db = 0, knob 0..=1;
     db = 1, rows 9..=40, chip "sm_121";
+    tma = 0, knob 0..=1;
+    tma = 1, chip "sm_121";
     chunk, knob 1..=8, unset;
     dual_stage = 0, knob 0..=1;
     dual_stage = 1, rows 17..=40, chip "sm_121";
@@ -70,6 +73,7 @@ tessera_lower::knob_table! {
             self.min_blocks,
             self.evict,
             self.db,
+            self.tma,
             self.chunk,
             self.dual_stage,
             self.clamp_bits,
@@ -94,6 +98,7 @@ struct TrellisMulti {
     min_blocks: Option<u32>,
     evict: Option<u32>,
     db: bool,
+    tma: bool,
     chunk: u32,
     dual_stage: bool,
     clamp_bits: u32,
@@ -111,6 +116,9 @@ impl TrellisMulti {
 
     fn direct(self) -> bool {
         self.tile <= 16 && self.k2 == 8 && self.k / BLOCK == self.ks
+    }
+    fn use_tma(self) -> bool {
+        self.tma && !self.direct()
     }
 }
 
@@ -130,8 +138,10 @@ fn pick_tile(m: usize, swiglu: bool) -> usize {
     }
 }
 
-fn default_chunk(nt: usize, db: bool) -> u32 {
-    if db && matches!(nt, 3 | 4) {
+fn default_chunk(nt: usize, db: bool, tma: bool, k2: u32) -> u32 {
+    if tma && k2 >= 12 && nt == 2 {
+        1
+    } else if db && matches!(nt, 3 | 4) {
         2
     } else if nt >= 4 {
         1
@@ -144,11 +154,14 @@ fn tm_needs(k: &TrellisMulti) -> Needs {
     let smem = if k.direct() {
         DIRECT_SMEM
     } else {
-        let btab = ((k.tile / 8) * k.chunk as usize).max(4) * 512;
-        let wt = if k.db { 2 } else { 1 } * 256 * k.k2 as usize;
-        let k_bytes = (btab + wt) * 4;
+        let tma = k.use_tma();
+        let slots = (k.tile / 8) * k.chunk as usize;
+        let btab = if tma { slots } else { slots.max(4) } * 512;
+        let wt = if k.db || tma { 2 } else { 1 } * 256 * k.k2 as usize;
+        let k_bytes = (btab + wt) * 4 + if tma { 16 } else { 0 };
         let out_bytes = k.tile * 128 * 4;
-        k_bytes.max(out_bytes)
+        let raw = k_bytes.max(out_bytes);
+        if tma { raw.next_multiple_of(128) } else { raw }
     };
     Needs {
         fp16_tile: true,
@@ -193,6 +206,7 @@ fn tm_kernel_source(k: &TrellisMulti) -> Source {
         ("TM_CHUNK", k.chunk as usize),
         ("TM_DUAL_STAGE", usize::from(k.dual_stage)),
     ];
+    defs.extend(k.use_tma().then_some(("TM_TMA", 1)));
     defs.extend(k.min_blocks.map(|v| ("TM_MIN_BLK", v as usize)));
     defs.extend(k.evict.map(|v| ("TM_EVICT", v as usize)));
     tm_source_with(entry, io_defs(defs, k.x_bf16, k.y_bf16, false))
@@ -321,7 +335,14 @@ fn trellis_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T
     Some((d, turn, mat))
 }
 
-fn pick_min_blocks(tree: &Tree, target: Target<'_>, tune: MultiTune<'_>, k2: u32) -> Option<u32> {
+fn pick_min_blocks(
+    tree: &Tree,
+    target: Target<'_>,
+    tune: MultiTune<'_>,
+    k2: u32,
+    tma: bool,
+    tile: usize,
+) -> Option<u32> {
     let mb = tune.min_blocks().map(|v| v as u32);
     if k2 > 8
         && tree
@@ -329,7 +350,8 @@ fn pick_min_blocks(tree: &Tree, target: Target<'_>, tune: MultiTune<'_>, k2: u32
             .at("cuda_trellis_multi", "min_blocks", &target)
             .is_none()
     {
-        mb.map(|v| v.min(2))
+        let cap = if tma && tile == 16 { 3 } else { 2 };
+        mb.map(|v| v.min(cap))
     } else {
         mb
     }
@@ -465,10 +487,11 @@ fn match_swiglu(
         let tile = pick_tile(gd.m, true);
         let ks = pick_ks(2 * gd.n, gd.k, true, tune);
         let db = tune.db() != 0;
+        let tma = tune.tma() != 0;
         let chunk = tune
             .chunk()
             .map(|v| v as u32)
-            .unwrap_or_else(|| default_chunk(tile / 8, db));
+            .unwrap_or_else(|| default_chunk(tile / 8, db, tma, gd.k2));
         let kernel = TrellisMulti {
             swiglu: true,
             count: 2,
@@ -481,9 +504,10 @@ fn match_swiglu(
             book: gd.book,
             x_bf16: gd.x_bf16,
             y_bf16,
-            min_blocks: pick_min_blocks(tree, target, tune, gd.k2),
+            min_blocks: pick_min_blocks(tree, target, tune, gd.k2, tma, tile),
             evict: tune.evict().map(|v| v as u32),
             db,
+            tma,
             chunk,
             dual_stage: tune.dual_stage() != 0,
             clamp_bits: clamp.to_bits(),
@@ -549,7 +573,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if max_rows == 0 {
         return None;
     }
-    if let Some(d) = match_swiglu(tree, at, target, tune, max_rows.min(16)) {
+    if let Some(d) = match_swiglu(tree, at, target, tune, max_rows.min(tune.swiglu_max_rows())) {
         return Some(vec![d]);
     }
     let group = find_group(tree, at, max_rows)?;
@@ -558,10 +582,11 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tile = pick_tile(first.m, false);
     let ks = pick_ks(total_n, first.k, false, tune);
     let db = tune.db() != 0;
+    let tma = tune.tma() != 0;
     let chunk = tune
         .chunk()
         .map(|v| v as u32)
-        .unwrap_or_else(|| default_chunk(tile / 8, db));
+        .unwrap_or_else(|| default_chunk(tile / 8, db, tma, first.k2));
     let mut ns = [0; MAX_OUTS];
     let mut reads = Vec::with_capacity(1 + 3 * group.len());
     reads.push(Read::Node(first.x));
@@ -581,9 +606,10 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         book: first.book,
         x_bf16: first.x_bf16,
         y_bf16: first.y_bf16,
-        min_blocks: pick_min_blocks(tree, target, tune, first.k2),
+        min_blocks: pick_min_blocks(tree, target, tune, first.k2, tma, tile),
         evict: tune.evict().map(|v| v as u32),
         db,
+        tma,
         chunk,
         dual_stage: tune.dual_stage() != 0,
         clamp_bits: 0,

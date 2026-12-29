@@ -143,9 +143,7 @@ impl Engine {
             let t = match prep {
                 Ok(t) => t,
                 Err(e) => {
-                    if let Some(b) = &mut self.bounded {
-                        b.active_frame_pos.clear();
-                    }
+                    self.clear_bounded_frame();
                     let (solo, due) = self.pre_sync_flags();
                     if !(solo || due) {
                         let _ = self.runner.abort_replan();
@@ -154,9 +152,7 @@ impl Engine {
                 }
             };
             if let Err(e) = self.run(&t.rows, &t.picks, t.head, t.wants) {
-                if let Some(b) = &mut self.bounded {
-                    b.active_frame_pos.clear();
-                }
+                self.clear_bounded_frame();
                 // Rank 0 fails one request on a budget error.
                 match e {
                     Error::Run(r) if r.is_oom() => continue,

@@ -311,9 +311,11 @@ fn ws128_flatr_parity() {
     };
     let s2 = [("w0", 256u64), ("w1", 144)];
     let s3 = [("w0", 256u64), ("w1", 128), ("w2", 144)];
+    let s4 = [("w0", 256u64), ("w1", 128), ("w2", 144), ("w3", 16)];
     for (specs, want) in [
         (&s2[..], "cuda_mxfp8p_ws128_m2_flatr"),
         (&s3[..], "cuda_mxfp8p_ws128_m3_flatr"),
+        (&s4[..], "cuda_mxfp8p_ws128_m4_flatr"),
     ] {
         let g = flatr_multi_graph(512, specs);
         let d = mk_dev(
@@ -345,6 +347,7 @@ fn ws128_flatr_parity() {
             "cuda_mxfp8p_ws128_m2_flatr",
         ),
         (&s3[..], 514, 1024, 2, "cuda_mxfp8p_ws128_m3_flatr"),
+        (&s4[..], 514, 1024, 2, "cuda_mxfp8p_ws128_m4_flatr"),
     ] {
         let g = flatr_multi_graph(k as u64, specs);
         let bk = format!("ws_band={band}");
@@ -375,4 +378,37 @@ fn ws128_flatr_parity() {
             assert_eq!(a.bytes(), b.bytes(), "{want} out={i}");
         }
     }
+}
+
+#[test]
+fn mxfp8_multi4_lowering() {
+    let w4 = [("w0", 16u64), ("w1", 128), ("w2", 1024), ("w3", 576)];
+    let g4 = multi_graph(3072, &w4, DType::Bf16, true);
+    let dp = multi_dev(&["w0", "w1", "w2", "w3"], "mxfp8p");
+    let dm = multi_dev(&["w0", "w1", "w2", "w3"], "mxfp8");
+    let p_ws = low(&g4, 512, &dp);
+    assert!(has_entry(&p_ws, "cuda_mxfp8p_ws128_m4"));
+    assert_eq!(p_ws.steps[1].launches()[0].args.len(), 15);
+    assert_eq!(count(&names(&p_ws), "cuda_mm_mxfp8_128_multi"), 1);
+    let p_sk = low(
+        &g4,
+        256,
+        &with_knobs(dp.clone(), "cuda_mm_mxfp8_prefill", &["min_groups_128=64"]),
+    );
+    assert!(has_entry(&p_sk, "cuda_mxfp8p_ws128_m4_sk"));
+    assert!(has_entry(&p_sk, "cuda_mxfp8_multi_reduce_m4"));
+    assert_eq!(p_sk.steps[1].launches()[0].args.len(), 13);
+    assert!(has_entry(&low(&g4, 128, &dp), "cuda_mxfp8p_128_m4_sk"));
+    assert!(has_entry(&low(&g4, 512, &dm), "cuda_mxfp8_128_m4"));
+    let w5 = [
+        ("w0", 512u64),
+        ("w1", 512),
+        ("w2", 512),
+        ("w3", 512),
+        ("w4", 512),
+    ];
+    let g5 = multi_graph(1024, &w5, DType::Bf16, true);
+    let d5 = multi_dev(&["w0", "w1", "w2", "w3", "w4"], "mxfp8p");
+    let p5 = low(&g5, 1024, &d5);
+    assert!(has_entry(&p5, "cuda_mxfp8p_ws128_m3") && has_entry(&p5, "cuda_mxfp8p_ws128_m2"));
 }
