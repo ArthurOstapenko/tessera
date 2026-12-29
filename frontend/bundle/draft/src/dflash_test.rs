@@ -41,19 +41,19 @@ fn target(vocab: u64, hidden: u64) -> TargetSpec {
         tied: false,
     }
 }
-fn draft_slices(layers: usize) -> Vec<Slice> {
+fn draft_slices(layers: usize, h: usize) -> Vec<Slice> {
     let mut out = vec![
-        sl("fc.weight", &[64, 128]),
-        sl("hidden_norm.weight", &[64]),
-        sl("norm.weight", &[64]),
+        sl("fc.weight", &[h, 2 * h]),
+        sl("hidden_norm.weight", &[h]),
+        sl("norm.weight", &[h]),
     ];
     let groups: &[(&[usize], &str)] = &[
-        (&[64], "input_layernorm post_attention_layernorm"),
-        (&[16], "self_attn.q_norm self_attn.k_norm"),
-        (&[64, 64], "self_attn.q_proj self_attn.o_proj"),
-        (&[32, 64], "self_attn.k_proj self_attn.v_proj"),
-        (&[128, 64], "mlp.gate_proj mlp.up_proj"),
-        (&[64, 128], "mlp.down_proj"),
+        (&[h], "input_layernorm post_attention_layernorm"),
+        (&[h / 4], "self_attn.q_norm self_attn.k_norm"),
+        (&[h, h], "self_attn.q_proj self_attn.o_proj"),
+        (&[h / 2, h], "self_attn.k_proj self_attn.v_proj"),
+        (&[2 * h, h], "mlp.gate_proj mlp.up_proj"),
+        (&[h, 2 * h], "mlp.down_proj"),
     ];
     for i in 0..layers {
         for (shape, stems) in groups {
@@ -61,6 +61,22 @@ fn draft_slices(layers: usize) -> Vec<Slice> {
                 out.push(sl(format!("layers.{i}.{s}.weight"), shape));
             }
         }
+    }
+    out
+}
+/// `draft_slices` with the conv kernels and the candidate selector.
+fn conv_slices(layers: usize, h: usize, groups: usize, vocab: usize) -> Vec<Slice> {
+    let mut out = draft_slices(layers, h);
+    for i in 0..layers {
+        for kind in ["attention_conv", "mlp_conv"] {
+            out.push(sl(format!("layers.{i}.{kind}.base_kernel"), &[2, 2, h]));
+            let kp = format!("layers.{i}.{kind}.kernel_projection.weight");
+            out.push(sl(kp, &[groups, h]));
+        }
+    }
+    out.push(sl("candidate_selector.hidden_projection.weight", &[16, h]));
+    for cb in ["predecessor_codebook", "successor_codebook"] {
+        out.push(sl(format!("candidate_selector.{cb}"), &[vocab, 16]));
     }
     out
 }
@@ -72,7 +88,7 @@ fn read_cfg(json: &str, target: &TargetSpec) -> Config {
     cfg
 }
 fn bridge_slices() -> Vec<Slice> {
-    let mut d = draft_slices(2);
+    let mut d = draft_slices(2, 64);
     let extra: &[(&str, &[usize])] = &[
         ("codebook", &[256, 32]),
         ("gate.weight", &[16, 32]),
@@ -96,7 +112,7 @@ fn config_and_names() {
     let cfg = read_cfg(json, &target);
     assert_eq!((cfg.block_size, cfg.mask_token), (16, 99));
     assert_eq!((cfg.tap_layers(), cfg.tap_width()), (vec![2, 6], 128));
-    let draft = draft_slices(2);
+    let draft = draft_slices(2, 64);
     assert!(has_norms(&draft));
     let tgt = vec![
         sl("model.embed_tokens.weight", &[256, 64]),
@@ -112,19 +128,7 @@ fn config_and_names() {
     let json2 = r#"{"block_size":8,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-5,"rope_parameters":{"rope_theta":1e6},"is_causal":false,"use_sliding_window":true,"sliding_window":2048,"dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,"mask_token_id":99,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}"#;
     let cfg2 = read_cfg(json2, &target);
     assert!(!cfg2.causal && cfg2.sliding_window == Some(2048));
-    let mut d2 = draft_slices(2);
-    for i in 0..2 {
-        for kind in ["attention_conv", "mlp_conv"] {
-            d2.push(sl(format!("layers.{i}.{kind}.base_kernel"), &[2, 2, 64]));
-            d2.push(sl(
-                format!("layers.{i}.{kind}.kernel_projection.weight"),
-                &[16, 64],
-            ));
-        }
-    }
-    d2.push(sl("candidate_selector.hidden_projection.weight", &[16, 64]));
-    d2.push(sl("candidate_selector.predecessor_codebook", &[256, 16]));
-    d2.push(sl("candidate_selector.successor_codebook", &[256, 16]));
+    let d2 = conv_slices(2, 64, 16, 256);
     let g2 = stepper::<Norm>(&cfg2);
     let extra = extra_rules(&cfg2, &d2);
     let (a2, b2) = (Mock(d2), Mock(tgt.clone()));
@@ -149,7 +153,7 @@ fn config_and_names() {
     assert!(cfg4.sample_from_anchor && cfg4.draft_len() == 8 && cfg4.causal);
     assert_eq!(cfg4.tap_layers(), vec![2, 6]);
     assert_eq!(cfg4.sliding_window, Some(32768));
-    let mut d4 = draft_slices(2);
+    let mut d4 = draft_slices(2, 64);
     d4.push(sl("markov_head.markov_w1.weight", &[256, 32]));
     d4.push(sl("markov_head.markov_w2.weight", &[256, 32]));
     d4.push(sl("confidence_head.proj.weight", &[1, 96]));
@@ -166,10 +170,8 @@ fn config_and_names() {
     let claims4 = names::resolve(&g4, &ov4.slices(), &[&rules4]).unwrap();
     assert_eq!(claims4.len(), g4.weights.len());
     assert_eq!(claims4[0].name, "tok_embeddings.weight");
-    assert_eq!(
-        shared_rules(&[sl("model.word_embeddings.weight", &[256, 64])]),
-        vec![("embed".into(), "model.word_embeddings".into())]
-    );
+    let word = shared_rules(&[sl("model.word_embeddings.weight", &[256, 64])]);
+    assert_eq!(word, vec![("embed".into(), "model.word_embeddings".into())]);
     let dp4 = |h| draft_pins(&g4, &ov4, 2, &[&rules4], DraftQuant::MxFp8, h);
     let (pins4, q4_p) = (dp4(None).unwrap(), dp4(Some("q4_0")).unwrap());
     assert!(dp4(Some("int4_g32")).is_err() && pin_form(&g4, &q4_p, "head") == Some("q4_0"));
@@ -185,38 +187,8 @@ fn config_and_names() {
     assert!(keys.finish().is_err());
 }
 fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {
-    let mut draft = vec![
-        sl("fc.weight", &[512, 1024]),
-        sl("hidden_norm.weight", &[512]),
-        sl("norm.weight", &[512]),
-        sl("candidate_selector.hidden_projection.weight", &[16, 512]),
-        sl("candidate_selector.predecessor_codebook", &[64, 16]),
-        sl("candidate_selector.successor_codebook", &[64, 16]),
-    ];
-    for (sh, stems) in [
-        (&[512usize][..], "input_layernorm post_attention_layernorm"),
-        (&[128], "self_attn.q_norm self_attn.k_norm"),
-        (&[512, 512], "self_attn.q_proj self_attn.o_proj"),
-        (&[256, 512], "self_attn.k_proj self_attn.v_proj"),
-        (&[1024, 512], "mlp.gate_proj mlp.up_proj"),
-        (&[512, 1024], "mlp.down_proj"),
-        (&[32, 512], "attention_conv.kernel_projection"),
-        (&[32, 512], "mlp_conv.kernel_projection"),
-    ] {
-        draft.extend(
-            stems
-                .split(' ')
-                .map(|s| sl(format!("layers.0.{s}.weight"), sh)),
-        );
-    }
-    for s in ["attention_conv", "mlp_conv"] {
-        draft.push(sl(format!("layers.0.{s}.base_kernel"), &[2, 2, 512]));
-    }
-    let tgt = vec![
-        sl("model.embed_tokens.weight", &[64, 512]),
-        sl("lm_head.weight", &[64, 512]),
-    ];
-    (draft, tgt)
+    let tgt = ["model.embed_tokens.weight", "lm_head.weight"].map(|n| sl(n, &[64, 512]));
+    (conv_slices(1, 512, 32, 64), tgt.to_vec())
 }
 fn check_mxfp8_quant() {
     let json = r#"{"block_size":8,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"block_size":8,"conv_group_size":64,"conv_kernel_size":2,"mask_token_id":0,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}"#;
@@ -283,10 +255,8 @@ fn rotated_slices() -> Vec<Slice> {
     let i4 = Stored::Form(&INT4_G32);
     let i2 = Stored::Form(&INT2_G32);
     let bf = Stored::BF16;
-    let (akp, chp) = (
-        "layers.0.attention_conv.kernel_projection.weight",
-        "candidate_selector.hidden_projection.weight",
-    );
+    let akp = "layers.0.attention_conv.kernel_projection.weight";
+    let chp = "candidate_selector.hidden_projection.weight";
     let mut out: Vec<Slice> = [
         ("hidden_norm.weight", &[512usize][..], bf),
         ("norm.weight", &[512], bf),
@@ -328,13 +298,10 @@ fn rotated_slices() -> Vec<Slice> {
 }
 fn check_rotated_pins(cfg: &Config) {
     let draft = rotated_slices();
-    let tgt = vec![
-        sl("model.embed_tokens.weight", &[256, 512]),
-        sl("lm_head.weight", &[256, 512]),
-    ];
+    let tgt = ["model.embed_tokens.weight", "lm_head.weight"].map(|n| sl(n, &[256, 512]));
     let g = stepper_rotated::<Norm>(cfg);
     let extra = extra_rules(cfg, &draft);
-    let (a, b) = (Mock(draft), Mock(tgt));
+    let (a, b) = (Mock(draft), Mock(tgt.to_vec()));
     let ov = Overlay::new(&a, &b);
     let dp = |h| draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8, h);
     let pins = dp(None).unwrap();
@@ -528,10 +495,8 @@ fn check_host_embed() {
     let (bf, ov) = (BF16_FORM.pack(&vals), Overrides::default());
     let he = crate::dflash_ple::host_embed;
     let cfg = Config::toy(&target(4, 8), 7, 3, 1, 32);
-    let tied = Config {
-        tied: true,
-        ..cfg.clone()
-    };
+    let mut tied = cfg.clone();
+    tied.tied = true;
     let dir = tessera_testkit::Scratch::new("dflash-ple-exlr8");
     let hf = r#"{"embed_tokens":"language_model.model.embed_tokens","lm_head":"lm_head"}"#;
     let mut v = St::default();
@@ -601,13 +566,12 @@ fn check_host_embed() {
     let bj = r#"{"block_size":16,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"mask_token_id":99,"target_layer_ids":[1,5]}}"#;
     let word = "model.word_embeddings.weight";
     let vocab = [word, "lm_head.weight"].map(|n| sl(n, &[256, 64]));
-    let (ma, mb) = (Mock(draft_slices(2)), Mock(vocab.to_vec()));
+    let (ma, mb) = (Mock(draft_slices(2, 64)), Mock(vocab.to_vec()));
     let g = stepper::<Norm>(&read_cfg(bj, &target(256, 64)));
     let sls = Overlay::new(&ma, &mb).slices();
     let c = names::resolve(&g, &sls, &[&shared_rules(&sls)]).unwrap();
     assert_eq!((c.len(), c[0].name.as_str()), (g.weights.len(), word));
 }
-
 #[test]
 fn host_embed_resolution() {
     check_host_embed();

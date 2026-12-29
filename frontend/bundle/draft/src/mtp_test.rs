@@ -1,5 +1,5 @@
 use crate::mtp::headless_rules;
-use tessera_bundle_core::names::resolve;
+use tessera_bundle_core::names::{has_rotated_experts, resolve};
 use tessera_bundle_core::repack::Streamed;
 use tessera_bundle_core::testing::{St, rule_slices};
 use tessera_bundle_moe::family::mla::{config, weight_root};
@@ -110,20 +110,12 @@ fn check_missing_mtp() {
 fn mtp_names_resolve() {
     let target = config(GLM_CONFIG, 1, 8).unwrap();
     let looped = tessera_engine::mla::Config::glm54_small();
+    let gate = "model.layers.78.mlp.experts.gate.weight";
+    let eh4 = "model.language_model.layers.4.eh_proj.weight";
     for (cfg, rot, idx, want) in [
-        (
-            &target,
-            true,
-            true,
-            "model.layers.78.mlp.experts.gate.weight",
-        ),
+        (&target, true, true, gate),
         (&target, false, false, "model.layers.78.eh_proj.weight"),
-        (
-            &looped,
-            false,
-            true,
-            "model.language_model.layers.4.eh_proj.weight",
-        ),
+        (&looped, false, true, eh4),
     ] {
         let mc = mtp_model::config(cfg, idx);
         let g = match rot {
@@ -135,10 +127,7 @@ fn mtp_names_resolve() {
         assert!(
             mc.looped.is_none() && resolve(&g, &slices, &[&r]).unwrap().len() == g.weights.len()
         );
-        assert_eq!(
-            tessera_bundle_core::names::has_rotated_experts(&slices),
-            rot
-        );
+        assert_eq!(has_rotated_experts(&slices), rot);
         assert!(slices.iter().any(|s| s.name == want), "{want}");
     }
     check_missing_mtp();
@@ -201,10 +190,8 @@ fn check_qwen4_mtp() {
                 let segs: Vec<_> = p.iter().map(|s| PathSeg::Field((*s).into())).collect();
                 pins.form(&segs).name()
             };
-            assert_eq!(
-                (f(&["embed"]), f(&["moe", "router"]), f(&["fc_hidden"])),
-                ("bf16", "bf16", "mxfp8")
-            );
+            let got = [f(&["embed"]), f(&["moe", "router"]), f(&["fc_hidden"])];
+            assert_eq!(got, ["bf16", "bf16", "mxfp8"]);
             assert_eq!((f(&["moe", "up"]), f(&["moe", "down"])), ("mxfp8", "mxfp8"));
             let fc = [PathSeg::Field("fc_hidden".into())];
             let fc_at = g.weights.iter().position(|w| w.path == fc).unwrap() as u32;
@@ -248,14 +235,8 @@ fn check_mistral5_mtp() {
         pins.form(&s).name()
     };
     let q = ["eh_proj", "mqa.wq", "moe.shared.w1"];
-    let k = [
-        "embed",
-        "moe.router",
-        "moe.down_proj",
-        "moe.up_proj",
-        "indexer.wk",
-    ];
-    assert!(q.iter().all(|p| f(p) == "mxfp8") && k.iter().all(|p| f(p) == "bf16"));
+    let k = "embed moe.router moe.down_proj moe.up_proj indexer.wk";
+    assert!(q.iter().all(|p| f(p) == "mxfp8") && k.split(' ').all(|p| f(p) == "bf16"));
 }
 
 #[test]
@@ -270,9 +251,8 @@ fn dfly_needs_kv_layers() {
         crate::hy4_dfly::is_dfly(&dir, &ov, None).unwrap()
     };
     assert!(!detect(r#"{"dfly_num_hidden_layers": 3}"#));
-    assert!(detect(
-        r#"{"dfly_num_hidden_layers": 1, "dfly_target_kv_layers": [7]}"#
-    ));
+    let kv = r#"{"dfly_num_hidden_layers": 1, "dfly_target_kv_layers": [7]}"#;
+    assert!(detect(kv));
     let mut c = tessera_engine::hy4::dfly::DflyConfig::small();
     (c.layers, c.hidden, c.v_head, c.target_kv_layers) = (1, 256, 64, vec![7]);
     let g = tessera_engine::hy4::dfly::stepper(&c);
@@ -309,22 +289,18 @@ fn dfly_needs_kv_layers() {
     };
     let g21 = tessera_engine::hy4::dfly::stepper(&c21);
     let r21 = crate::hy4_dfly::rules_for(&c21);
-    let sl21 = rule_slices(&g21, &r21, Stored::BF16, |s| {
-        s.ends_with("sinks")
-            || s.ends_with("slot_scale")
-            || s.ends_with("gate")
-            || s.ends_with("gate1")
-            || s.ends_with("gate2")
-            || s.ends_with("bias")
-    });
+    let bare = ["sinks", "slot_scale", "gate", "gate1", "gate2", "bias"];
+    let is_bare = |s: &str| bare.iter().any(|b| s.ends_with(b));
+    let sl21 = rule_slices(&g21, &r21, Stored::BF16, is_bare);
     let q21 = crate::hy4_dfly::draft_pins(&g21, &MockOffer(sl21), 1, &[&r21], mx, None).unwrap();
-    assert_eq!(q21.form(&[f("head")]).name(), "mxfp8");
-    assert_eq!(q21.form(&[f("lc_gate")]).name(), "mxfp8");
-    assert_eq!(q21.form(&[f("lc_up")]).name(), "mxfp8");
-    assert_eq!(q21.form(&[f("lc_out_proj")]).name(), "bf16");
-    assert_eq!(q21.form(&[f("lc_down")]).name(), "bf16");
-    assert_eq!(q21.form(&[f("conf_proj")]).name(), "bf16");
-    assert_eq!(q21.form(&[f("conf_bias")]).name(), "bf16");
-    assert_eq!(q21.form(&[f("lc_slot_scale")]).name(), "f32");
+    for (names, want) in [
+        ("head lc_gate lc_up", "mxfp8"),
+        ("lc_out_proj lc_down conf_proj conf_bias", "bf16"),
+        ("lc_slot_scale", "f32"),
+    ] {
+        for n in names.split(' ') {
+            assert_eq!(q21.form(&[f(n)]).name(), want, "{n}");
+        }
+    }
     assert_eq!(q21.form(&sk).name(), "f32");
 }

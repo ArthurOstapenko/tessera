@@ -139,11 +139,7 @@ fn read_d2t_checks() {
 fn overlay_d2t_head() {
     use crate::dflash::Overlay;
     let mk = |n: &str, r: usize, c: usize, k: u8| {
-        let sl = Slice {
-            name: n.into(),
-            shape: vec![r, c],
-            stored: Stored::BF16,
-        };
+        let sl = tessera_bundle_core::testing::slice(n, [r, c], Stored::BF16);
         (sl, (0..r * c).map(|i| k + i as u8).collect())
     };
     let (h, e) = ("lm_head.weight", "embed_tokens.weight");
@@ -160,18 +156,11 @@ fn overlay_d2t_head() {
     assert_eq!(ov.packed_rows(h, (0, 2)).unwrap(), &p_all[..8]);
     let ax = ov.packed_axis(h, 1, (1, 2)).unwrap();
     let axes = ov.packed_axes(h, (1, 2), (1, 2, 2)).unwrap();
-    assert_eq!(
-        (&ax[..], &axes[..]),
-        (&[21, 22, 5, 6, 13, 14][..], &[6, 7, 14, 15][..])
-    );
+    assert_eq!((ax, axes), (vec![21, 22, 5, 6, 13, 14], vec![6, 7, 14, 15]));
     assert!(ov.raw_span(h).unwrap().is_none());
     let own = Mem(vec![mk(h, 3, 4, 90)]);
-    assert_eq!(
-        Overlay::with_d2t(&own, &tgt, Some(&[5, 1, 3]))
-            .packed(h)
-            .unwrap()[0],
-        90
-    );
+    let own_ov = Overlay::with_d2t(&own, &tgt, Some(&[5, 1, 3]));
+    assert_eq!(own_ov.packed(h).unwrap()[0], 90);
     let align = (ov.share_align(h), ov.share_align(e));
     assert_eq!(align, (Some([1, 128]), Some([64, 128])));
 }
@@ -185,10 +174,8 @@ fn mistral5_target_spec() {
     let params = r#"{"dim":3072,"vocab_size":262144,"n_heads":16,"n_kv_heads":1,"head_dim":256,"hidden_dim":12288,"norm_eps":1e-5,"hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-","gdp":{"n_qk_heads":24,"n_v_heads":24,"qk_head_dim":128,"v_head_dim":64},"dsa":{"n_heads":4,"head_dim":128,"topk":2048},"moe":{"num_experts":512,"num_experts_per_tok":10,"expert_hidden_dim":4096,"expert_latent_dim":768},"residual":{"wide_residual":{"num_residuals":3}}}"#;
     std::fs::write(dir.join("params.json"), params).unwrap();
     let sp = target_spec(&dir, &ov).unwrap();
-    assert_eq!(
-        (sp.vocab, sp.hidden, sp.layers, sp.tied),
-        (262_144, 3072, 40, false)
-    );
+    let got = (sp.vocab, sp.hidden, sp.layers, sp.tied);
+    assert_eq!(got, (262_144, 3072, 40, false));
     assert!(!target_mixes(&dir, &ov).unwrap());
     let s = |n| slice(n, [262_144, 3072], Stored::BF16);
     let rules = shared_rules(&[s("mm_embeddings.tok_embeddings.weight"), s("output.weight")]);
