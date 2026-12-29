@@ -5,6 +5,7 @@ use crate::{
     bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define,
 };
 use base::Tune;
+use tessera_composites::sinkhorn::sinkhorn_chain;
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
@@ -439,104 +440,14 @@ fn mhc_launches(k: &Mhc, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn peel_sinkhorn_step(tree: &Tree, cur: T, rank: usize) -> Option<(T, Option<f32>)> {
-    let n = tree.node(cur);
-    if n.term == Term::Stage(Stage::UnitSum) {
-        return Some((n.args[0], None));
-    }
-    let Term::Op(Op::View(View::Slice {
-        axis, ref start, ..
-    })) = n.term
-    else {
-        return None;
-    };
-    if axis as usize != rank - 1 || tree.eval(start) != Some(0) || n.shape[rank - 1] != 4 {
-        return None;
-    }
-    let us = n.args[0];
-    if tree.root(us) || tree.node(us).term != Term::Stage(Stage::UnitSum) {
-        return None;
-    }
-    let cat = tree.node(us).args[0];
-    if tree.root(cat) || tree.node(cat).term != Term::Op(Op::View(View::Concat)) {
-        return None;
-    }
-    let [x, pad] = tree.node(cat).args[..] else {
-        return None;
-    };
-    if tree.root(pad) || tree.node(x).shape[rank - 1] != 4 || tree.node(pad).shape[rank - 1] != 1 {
-        return None;
-    }
-    let Term::Stage(Stage::Shift(pad_eps)) = tree.node(pad).term else {
-        return None;
-    };
-    let sc = tree.node(pad).args[0];
-    if tree.root(sc) || !matches!(tree.node(sc).term, Term::Stage(Stage::Scale(v)) if v == 0.0) {
-        return None;
-    }
-    let sl0 = tree.node(sc).args[0];
-    if tree.root(sl0) {
-        return None;
-    }
-    let Term::Op(Op::View(View::Slice {
-        axis: a0,
-        start: ref s0,
-        ..
-    })) = tree.node(sl0).term
-    else {
-        return None;
-    };
-    (a0 as usize == rank - 1
-        && tree.eval(s0) == Some(0)
-        && tree.node(sl0).shape[rank - 1] == 1
-        && tree.node(sl0).args[0] == x)
-        .then_some((x, Some(pad_eps)))
-}
-
 fn match_sinkhorn(tree: &Tree, at: T) -> Option<(T, usize, usize, f32, usize, usize)> {
+    let (sm_in, iters, eps) = sinkhorn_chain(tree, at)?;
     let end = tree.node(at);
-    let rank = end.shape.len();
-    if rank < 2 || end.shape[rank - 2..] != [4, 4] {
-        return None;
-    }
-    let (mut cur, mut steps, mut pad_eps) = (at, 0usize, None::<f32>);
-    while let Some((perm, pe)) = peel_sinkhorn_step(tree, cur, rank) {
-        if cur != at && tree.root(cur) {
-            return None;
-        }
-        if let Some(v) = pe {
-            if pad_eps.is_some_and(|p| (p - v).abs() > 1e-12) {
-                return None;
-            }
-            pad_eps = Some(v);
-        }
-        steps += 1;
-        let Term::Op(Op::View(View::Permute(order))) = &tree.node(perm).term else {
-            return None;
-        };
-        if (pe.is_none() && tree.root(perm)) || !is_swap_last2(order, rank) {
-            return None;
-        }
-        cur = tree.node(perm).args[0];
-    }
-    if steps == 0 || steps.is_multiple_of(2) || tree.root(cur) {
-        return None;
-    }
-    let Term::Stage(Stage::Shift(eps)) = tree.node(cur).term else {
-        return None;
-    };
-    if pad_eps.is_some_and(|p| (p - eps).abs() > 1e-12) {
-        return None;
-    }
-    let sm = tree.node(cur).args[0];
-    if tree.root(sm) || tree.node(sm).term != Term::Stage(Stage::Softmax) {
-        return None;
-    }
-    let raw = tree.strip_reshapes(tree.node(sm).args[0]);
-    let rows: usize = end.shape[..rank - 2].iter().product();
+    let rows: usize = end.shape[..end.shape.len() - 2].iter().product();
+    let raw = tree.strip_reshapes(sm_in);
     let (src, stride, off) =
         peel_scaled_slice(tree, raw, rows, 8, 16).map_or((raw, 16, 0), |s| (s, 24, 8));
-    Some((src, rows, steps.div_ceil(2), eps, stride, off))
+    Some((src, rows, iters, eps, stride, off))
 }
 
 fn propose_sinkhorn(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {

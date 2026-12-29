@@ -3054,6 +3054,7 @@ dependencies = [
 name = "tessera-cuda-ds41-route"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-cuda-attention",
  "tessera-cuda-linear",
  "tessera-device",

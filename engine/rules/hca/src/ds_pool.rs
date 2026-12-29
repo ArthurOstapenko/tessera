@@ -310,11 +310,19 @@ fn pool_load(k: &DsPoolStep, _: usize) -> Option<Load> {
         return None;
     }
     let bytes = (k.rows.most() * k.dim * 4 * 2) as f64;
+    let d_per_t = k.dim.div_ceil(THREADS as usize);
+    let trip = Ops {
+        float: (d_per_t * k.ratio * 6) as f64,
+        special: (d_per_t * k.ratio * 2) as f64,
+        loads: (d_per_t * 2) as f64,
+        fresh: 1.0,
+        ..Ops::default()
+    };
     Some(Load {
         threads: g * THREADS as usize,
         group: THREADS as usize,
         trips: if k.ragged { k.rows.most() } else { 1 } as f64,
-        trip: Ops::default(),
+        trip,
         reads: vec![bytes],
         written: bytes,
         ..Default::default()

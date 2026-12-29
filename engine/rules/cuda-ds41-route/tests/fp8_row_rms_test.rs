@@ -4,12 +4,14 @@ use tessera_cuda_ds41_route as _;
 use tessera_kernels as _;
 
 use tessera_graph::{Bf16, DType, DimName::Rows, E4M3, Graph};
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins, named};
 use tessera_lower::{Device, Plan, Settings, lower};
-use tessera_rule_cases::testing::cuda::{find_step, gb10_dev};
+use tessera_rule_cases::testing::cuda::{
+    assert_close, cuda_runs, find_step, gb10_dev, ref_out, step_entry, with_knobs,
+};
 use tessera_run::open;
-use tessera_testkit::{Noise, cosine_f32, x_pair_of};
+use tessera_testkit::{Noise, x_pair_of};
 
 fn pack_fp8_rows(rows: usize, total_heads: usize, hdim: usize) -> Vec<u8> {
     let rb = hdim + 2;
@@ -37,9 +39,9 @@ fn fp8_rms_graph(layers: u64, slot: u64, heads: u64, hdim: u64, own_lo: Option<u
     let ple = push_input(&mut g, &mut ins, ft(vec![r.clone(), c(tot)]), Role::Ple);
     let w = push_input(&mut g, &mut ins, ft(vec![c(heads), c(hdim)]), Role::Tokens);
     let mut nd = |o, a, s| push_node(&mut g, o, a, ft(s));
-    let slc = |ax, s, l| {
+    let slc = |axis, s, l| {
         Op::View(Slice {
-            axis: ax,
+            axis,
             start: c(s),
             len: c(l),
         })
@@ -55,25 +57,29 @@ fn fp8_rms_graph(layers: u64, slot: u64, heads: u64, hdim: u64, own_lo: Option<u
     };
     let hsh = vec![rd, c(heads), c(hdim)];
     let rsh = nd(Op::View(Reshape(hsh.clone().into())), vec![sl], hsh.clone());
-    let rms_op = Op::Row(Row(vec![Stage::Rms { eps: f32::EPSILON }]));
-    let rms = nd(rms_op, vec![rsh], hsh.clone());
-    let out = nd(Op::Row(Row(vec![Stage::Mul])), vec![rms, w], hsh);
-    let o = Output {
+    let rms = nd(
+        Op::Row(Row(vec![Stage::Rms { eps: f32::EPSILON }])),
+        vec![rsh],
+        hsh.clone(),
+    );
+    let node = nd(Op::Row(Row(vec![Stage::Mul])), vec![rms, w], hsh);
+    let outputs = vec![Output {
         role: Role::Logits,
-        node: out,
-    };
-    let e = Entry {
+        node,
+    }];
+    g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: ins,
-        outputs: vec![o],
-    };
-    g.entries.push(e);
+        outputs,
+    });
     g
 }
 
 fn check_step(p: &Plan, want: &str) {
-    let src = find_step(p, "cuda_fp8_row_rms").kernel.source();
-    assert_eq!((p.steps.len(), src.entry()), (1, want));
+    assert_eq!(
+        (p.steps.len(), step_entry(find_step(p, "cuda_fp8_row_rms"))),
+        (1, want)
+    );
 }
 
 fn exec_plan(s: &Settings, pl: Plan, raw: &[u8], w: &Tensor) -> Vec<f32> {
@@ -111,8 +117,7 @@ fn fp8_row_rms_parity() {
     check_step(&p4, "tessera_fp8_row96_rms");
     let pf = lower(&fp8_rms_graph(2, 1, 4, 4, None), 0, &[(Rows, 7)], &pin(f4)).unwrap();
     check_step(&pf, "tessera_fp8_row_rms_generic");
-    let mut off = dev96.clone();
-    off.knobs.parse("cuda_fp8_row_rms:enabled=0").unwrap();
+    let off = with_knobs(dev96, "cuda_fp8_row_rms", &["enabled=0"]);
     let p_off = lower(&g96, 0, &[(Rows, 8)], &off).unwrap();
     let has = |n| p_off.steps.iter().any(|s| s.kernel.name() == n);
     assert!(!has("cuda_fp8_row_rms") && has("widen"));
@@ -133,8 +138,7 @@ fn fp8_row_rms_parity() {
             vec![16, 96],
             (0..1536).map(|_| rng.draw() * 0.5 + 0.75).collect(),
         );
-        let rf = run(&g96, &[], 0, &[ple_f32, w.clone()]).unwrap();
-        let want = rf[0].view().to_f32().unwrap();
+        let want = ref_out(&g96, &[], &[ple_f32, w.clone()]);
         let got = exec_plan(&host_s, pl, &raw, &w);
         let ulp = want.iter().zip(&got).map(du).max().unwrap_or(0);
         assert!(ulp <= 1, "rows={rows} max_ulp={ulp}");
@@ -143,7 +147,6 @@ fn fp8_row_rms_parity() {
 
 #[test]
 fn fp8_rms_cuda_parity() {
-    use tessera_run_device::testing::runs;
     let cases = [
         (4usize, 2usize, 16usize, 96usize, None, 1usize, true),
         (4, 2, 16, 96, None, 7, true),
@@ -154,11 +157,8 @@ fn fp8_rms_cuda_parity() {
         (2, 1, 4, 4, None, 7, true),
         (2, 1, 4, 4, None, 7, false),
     ];
-    for s in runs() {
+    for s in cuda_runs() {
         let base = Device::guess(&s);
-        if base.platform.backend != "cuda" {
-            continue;
-        }
         let (mut r1, mut r8) = (None, None);
         for (i, (l, sl, h, d, lo, r, bf16)) in cases.into_iter().enumerate() {
             let (ple, entry) = if d == 96 {
@@ -167,8 +167,9 @@ fn fp8_rms_cuda_parity() {
                 ("fp8_row4_bf16", "tessera_fp8_row_rms_generic")
             };
             let (pf, io) = (named(ple).unwrap(), if bf16 { BF16_FORM } else { F32_FORM });
-            let p = Pins::all(io).activations(io).outputs(io).ple(pf);
-            let dev = base.clone().pinned(p);
+            let dev = base
+                .clone()
+                .pinned(Pins::all(io).activations(io).outputs(io).ple(pf));
             let g = fp8_rms_graph(l as u64, sl as u64, h as u64, d as u64, lo);
             let pl = lower(&g, 0, &[(Rows, r as u64)], &dev).unwrap();
             check_step(&pl, entry);
@@ -178,19 +179,10 @@ fn fp8_rms_cuda_parity() {
             let mut rng = Noise(0x51C0 ^ ((d as u64) << 8) ^ (sl as u64));
             let wv: Vec<_> = (0..h * d).map(|_| rng.draw() * 0.5 + 0.75).collect();
             let (wr, wd) = x_pair_of(vec![h, d], wv, bf16);
-            let rf = run(&g, &[], 0, &[ple_f32, wr]).unwrap();
-            let want = rf[0].view().to_f32().unwrap();
+            let want = ref_out(&g, &[], &[ple_f32, wr]);
             let got = exec_plan(&s, pl, &raw, &wd);
-            let cos = cosine_f32(&want, &got);
-            let max_d = want
-                .iter()
-                .zip(&got)
-                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
             let tol = if bf16 { 0.03 } else { 1e-4 };
-            assert!(
-                cos >= 0.9998 && max_d <= tol,
-                "{entry} r={r}: cos={cos} max={max_d}"
-            );
+            assert_close(&want, &got, 0.9998, tol, &format!("{entry} r={r}"));
             if i == 0 {
                 r1 = Some(got);
             } else if i == 2 {

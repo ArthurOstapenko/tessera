@@ -293,28 +293,28 @@ fn ds_idx_select<const RAGGED: bool, const HAS_CAND: bool, const HAS_CTOPK: bool
     unproven,
 )]
 struct ScoreStep {
-    zone: ZoneKind,
-    ragged: bool,
-    has_cand: bool,
-    has_dep: bool,
-    seqs: usize,
-    total_rows: Extent,
-    live_ctx: Extent,
-    context: usize,
-    max_cols: usize,
-    ih: usize,
-    id: usize,
-    ratio: usize,
-    kd: usize,
-    cand_stride: usize,
-    cand_off: usize,
-    cand_len: usize,
-    bs: usize,
-    k_kept: &'static dyn Layout,
-    k_sparse: bool,
-    q_form: &'static dyn Stored,
-    w_form: &'static dyn Stored,
-    k_form: &'static dyn Stored,
+    pub zone: ZoneKind,
+    pub ragged: bool,
+    pub has_cand: bool,
+    pub has_dep: bool,
+    pub seqs: usize,
+    pub total_rows: Extent,
+    pub live_ctx: Extent,
+    pub context: usize,
+    pub max_cols: usize,
+    pub ih: usize,
+    pub id: usize,
+    pub ratio: usize,
+    pub kd: usize,
+    pub cand_stride: usize,
+    pub cand_off: usize,
+    pub cand_len: usize,
+    pub bs: usize,
+    pub k_kept: &'static dyn Layout,
+    pub k_sparse: bool,
+    pub q_form: &'static dyn Stored,
+    pub w_form: &'static dyn Stored,
+    pub k_form: &'static dyn Stored,
 }
 
 impl ScoreStep {
@@ -594,11 +594,103 @@ fn sel_load(k: &SelectStep, _: usize) -> Option<Load> {
     })
 }
 
-fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
+/// Parsed inputs and configuration for `Op::SparseIndex`.
+struct IndexSite {
+    cfg: tessera_graph::SparseIndex,
+    q: T,
+    w: T,
+    cand: Option<T>,
+    state: Option<[T; 2]>,
+    seqs: usize,
+    total_rows: Extent,
+    context: usize,
+    live_ctx: Extent,
+    ih: usize,
+    id: usize,
+    kd: usize,
+    k_kept: &'static dyn Layout,
+    k_sparse: bool,
+    k_read: Read,
+    dep: Option<Read>,
+    k_form: &'static dyn Stored,
+    q_form: &'static dyn Stored,
+    w_form: &'static dyn Stored,
+    ratio: usize,
+    bs: usize,
+    cand_stride: usize,
+    cand_off: usize,
+    cand_len: usize,
+    max_cols: usize,
+}
+
+impl IndexSite {
+    /// Reads consumed by the score step.
+    fn score_reads(&self) -> Vec<Read> {
+        let mut reads = vec![Read::Node(self.q), Read::Node(self.w), self.k_read];
+        if let Some(c) = self.cand {
+            reads.push(Read::Node(c));
+        }
+        if let Some([sl, pos]) = self.state {
+            reads.push(Read::Node(sl));
+            reads.push(Read::Node(pos));
+        }
+        if let Some(d) = self.dep {
+            reads.push(d);
+        }
+        reads
+    }
+
+    /// Reads consumed by the select step.
+    fn select_reads(&self) -> Vec<Read> {
+        let mut reads = vec![Read::Draft(0)];
+        if let Some(c) = self.cand {
+            reads.push(Read::Node(c));
+        }
+        if let Some([sl, pos]) = self.state {
+            reads.push(Read::Node(sl));
+            reads.push(Read::Node(pos));
+        }
+        reads
+    }
+}
+
+impl ScoreStep {
+    /// Builds a score step from a parsed index site.
+    fn from_site(zone: ZoneKind, site: &IndexSite) -> Self {
+        Self {
+            zone,
+            ragged: site.cfg.ragged,
+            has_cand: site.cfg.has_cand,
+            has_dep: site.dep.is_some(),
+            seqs: site.seqs,
+            total_rows: site.total_rows,
+            live_ctx: site.live_ctx,
+            context: site.context,
+            max_cols: site.max_cols,
+            ih: site.ih,
+            id: site.id,
+            ratio: site.ratio,
+            kd: site.kd,
+            cand_stride: site.cand_stride,
+            cand_off: site.cand_off,
+            cand_len: site.cand_len,
+            bs: site.bs,
+            k_kept: site.k_kept,
+            k_sparse: site.k_sparse,
+            q_form: site.q_form,
+            w_form: site.w_form,
+            k_form: site.k_form,
+        }
+    }
+}
+
+/// Extracts inputs and configuration of an `Op::SparseIndex` node.
+fn index_site(tree: &Tree, at: T) -> Option<IndexSite> {
     let node = tree.node(at);
     let Term::Op(Op::SparseIndex(cfg)) = &node.term else {
         return None;
     };
+    let cfg = *cfg;
     let (q, w, k_t) = (node.args[0], node.args[1], node.args[2]);
     let (seqs, total_rows, context, live_ctx, ih, id, kd, k_kept, k_sparse, k_read, dep, k_form) =
         if cfg.ragged {
@@ -651,8 +743,9 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
     let ratio = cfg.ratio as usize;
     let bs = cfg.block_size.max(1) as usize;
-    let cand_stride = if cfg.has_cand {
-        *tree.node(node.args[3]).shape.last()?
+    let cand = cfg.has_cand.then(|| node.args[3]);
+    let cand_stride = if let Some(c) = cand {
+        *tree.node(c).shape.last()?
     } else {
         0
     };
@@ -663,70 +756,64 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         (context / ratio).max(1)
     };
-    let mut sc_reads = vec![Read::Node(q), Read::Node(w), k_read];
-    if cfg.has_cand {
-        sc_reads.push(Read::Node(node.args[3]));
-    }
-    if cfg.ragged {
+    let state = cfg.ragged.then(|| {
         let b = 3 + usize::from(cfg.has_cand);
-        sc_reads.push(Read::Node(node.args[b]));
-        sc_reads.push(Read::Node(node.args[b + 1]));
-    }
-    if let Some(d) = dep {
-        sc_reads.push(d);
-    }
-    let sc = ScoreStep {
-        zone,
-        ragged: cfg.ragged,
-        has_cand: cfg.has_cand,
-        has_dep: dep.is_some(),
+        [node.args[b], node.args[b + 1]]
+    });
+    Some(IndexSite {
+        cfg,
+        q,
+        w,
+        cand,
+        state,
         seqs,
         total_rows,
-        live_ctx,
         context,
-        max_cols,
+        live_ctx,
         ih,
         id,
-        ratio,
         kd,
+        k_kept,
+        k_sparse,
+        k_read,
+        dep,
+        k_form,
+        q_form: plain(tree.node(q).form),
+        w_form: plain(tree.node(w).form),
+        ratio,
+        bs,
         cand_stride,
         cand_off,
         cand_len,
-        bs,
-        k_kept,
-        k_sparse,
-        q_form: plain(tree.node(q).form),
-        w_form: plain(tree.node(w).form),
-        k_form,
-    };
+        max_cols,
+    })
+}
+
+fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let site = index_site(tree, at)?;
+    let cfg = site.cfg;
+    let sc_reads = site.score_reads();
+    let sc = ScoreStep::from_site(zone, &site);
     let cap = (cfg.topk.max(cfg.cand_topk) as usize).max(1);
-    let hlen = (total_rows.most() * cap).max(1);
-    let sc_len = (total_rows.most() * max_cols).max(1);
-    let out_len = total_rows.most() * cfg.out_len() as usize;
-    let mut sel_reads = vec![Read::Draft(0)];
-    if cfg.has_cand {
-        sel_reads.push(Read::Node(node.args[3]));
-    }
-    if cfg.ragged {
-        let b = 3 + usize::from(cfg.has_cand);
-        sel_reads.push(Read::Node(node.args[b]));
-        sel_reads.push(Read::Node(node.args[b + 1]));
-    }
+    let hlen = (site.total_rows.most() * cap).max(1);
+    let sc_len = (site.total_rows.most() * site.max_cols).max(1);
+    let out_len = site.total_rows.most() * cfg.out_len() as usize;
+    let sel_reads = site.select_reads();
     let sel = SelectStep {
         zone,
         ragged: cfg.ragged,
         has_cand: cfg.has_cand,
-        seqs,
-        total_rows,
-        live_ctx,
-        max_cols,
+        seqs: site.seqs,
+        total_rows: site.total_rows,
+        live_ctx: site.live_ctx,
+        max_cols: site.max_cols,
         half_scratch: hlen,
-        ratio,
+        ratio: site.ratio,
         topk: cfg.topk as usize,
         ctopk: cfg.cand_topk as usize,
-        cand_stride,
-        cand_off,
-        bs,
+        cand_stride: site.cand_stride,
+        cand_off: site.cand_off,
+        bs: site.bs,
     };
     Some(vec![
         Draft::new(sc, sc_reads, sc_len),
