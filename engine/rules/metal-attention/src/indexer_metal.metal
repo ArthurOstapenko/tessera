@@ -701,196 +701,277 @@ IDX_ENTRY(tidx_qt_128_fp8, IdxQtSmem, idx_qt_mma_body, KV_FP8, 2u, 32u, 136u, ha
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
 using namespace mpp::tensor_ops;
-using IdxDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
-using IdxDevB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
-using IdxDevH = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
 using IdxTgB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
-using IdxTgF = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
+using IdxTgB128 = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>;
 
 template <uint FMT>
 static inline ulong2 idx_tx_load8_bf16(device const uchar *buf, ulong off) {
-    if constexpr (FMT == KV_BF16) {
-        return *(device const ulong2 *)(buf + (off << 1u));
-    } else if constexpr (FMT == KV_F16) {
+    if constexpr (FMT == KV_BF16) return *(device const ulong2 *)(buf + (off << 1u));
+    if constexpr (FMT == KV_F16) {
         half4 h0 = *(device const half4 *)(buf + (off << 1u));
         half4 h1 = *(device const half4 *)(buf + ((off + 4ul) << 1u));
         return ulong2(as_type<ulong>(bfloat4(float4(h0))), as_type<ulong>(bfloat4(float4(h1))));
-    } else {
-        float4 f0 = float4(kv_fp8_h4(*(device const uchar4 *)(buf + off)));
-        float4 f1 = float4(kv_fp8_h4(*(device const uchar4 *)(buf + off + 4ul)));
-        return ulong2(as_type<ulong>(bfloat4(f0)), as_type<ulong>(bfloat4(f1)));
     }
+    float4 f0 = float4(kv_fp8_h4(*(device const uchar4 *)(buf + off)));
+    float4 f1 = float4(kv_fp8_h4(*(device const uchar4 *)(buf + off + 4ul)));
+    return ulong2(as_type<ulong>(bfloat4(f0)), as_type<ulong>(bfloat4(f1)));
 }
 
 template <uint K_FMT, uint BK, uint K_STRIDE, uint NTH>
 static inline void idx_tx_load_k(
-    thread const IdxParams &p,
-    uint slot, uint j0, uint g_from, uint g_to, uint j_lim, uint tid,
+    thread const IdxParams &p, uint slot, uint j0, uint g_from, uint g_to, uint j_lim, uint tid,
     threadgroup bfloat *dst) {
-    uint d8 = p.dim >> 3u;
-    constexpr uint LPR = 8u, RPP = NTH / LPR;
-    uint kr0 = tid / LPR, kt = tid - kr0 * LPR;
-    for (uint kr = kr0; kr < BK; kr += RPP) {
+    uint d8 = p.dim >> 3u, kr0 = tid >> 3u, kt = tid & 7u;
+    for (uint kr = kr0; kr < BK; kr += NTH >> 3u) {
         uint j = j0 + kr;
-        if (j >= g_from && j < g_to && j < j_lim) {
-            uint krow = (p.ragged == 1u)
+        bool ok = (j >= g_from && j < g_to && j < j_lim);
+        uint krow = !ok ? 0u
+            : (p.ragged == 1u
                 ? kv_kept_row(slot, j, p.kept_mode, p.kept_param, p.page_shift, p.page_mask, p.page_table)
-                : (slot * p.out_keys + j);
-            ulong base = ulong(krow) * p.dim;
-            for (uint q8 = kt; q8 < d8; q8 += LPR) {
-                *(threadgroup ulong2 *)(dst + kr * K_STRIDE + q8 * 8u) =
-                    idx_tx_load8_bf16<K_FMT>(p.k_buf, base + ulong(q8) * 8ul);
-            }
-        } else {
-            for (uint q8 = kt; q8 < d8; q8 += LPR) {
-                *(threadgroup ulong2 *)(dst + kr * K_STRIDE + q8 * 8u) = ulong2(0ul);
-            }
+                : (slot * p.out_keys + j));
+        ulong base = ulong(krow) * p.dim;
+        for (uint q8 = kt; q8 < d8; q8 += 8u) {
+            *(threadgroup ulong2 *)(dst + kr * K_STRIDE + q8 * 8u) =
+                ok ? idx_tx_load8_bf16<K_FMT>(p.k_buf, base + ulong(q8) * 8ul) : ulong2(0ul);
         }
     }
 }
 
 template <uint BK, uint K_STRIDE>
-struct IdxTx128Smem {
-    bfloat k_s[BK * K_STRIDE];
-    float s_s[64u * BK];
-    float w_s[128u];
-    IdxQtHdr h;
-};
+struct IdxTx128Smem { alignas(16) bfloat k_s[BK * K_STRIDE]; float w_s[256u]; IdxQtHdr h; uint odd_s; };
 
-template <uint BK, uint NTH, bool TREE>
-static inline void idx_tx_reduce_store(
-    thread const IdxParams &p,
-    threadgroup const float *s_s, threadgroup const float *w_s,
-    threadgroup const IdxQtHdr &hdr,
-    uint r0, uint q_off, uint nr_sub, uint g_mask, uint j0, uint j_lim, uint tid) {
-    constexpr uint Q_STEP = NTH / BK;
-    uint k = tid & (BK - 1u), q_start = tid / BK;
-    if (k >= j_lim - j0) return;
-    uint j = j0 + k;
-    for (uint qi = q_start; qi < nr_sub; qi += Q_STEP) {
-        uint gi = q_off + qi;
-        if (((g_mask >> gi) & 1u) == 0u) continue;
-        bool vis;
-        if constexpr (TREE) {
-            ulong mask = ulong(hdr.q_mlo[gi]) | (ulong(hdr.q_mhi[gi]) << 32u);
-            vis = idx_tree_vis(j, hdr.q_base[gi], mask, hdr.q_to[gi]);
-        } else {
-            vis = (j >= hdr.q_from[gi] && j < hdr.q_to[gi]);
-        }
-        float val = -INFINITY;
-        if (vis) {
-            val = 0.0f;
-            uint row_base = qi * p.heads;
-            uint w_base = gi * p.heads;
-            if (p.heads == 8u) {
-                #pragma unroll
-                for (uint h = 0u; h < 8u; h++) {
-                    val += max(s_s[(row_base + h) * BK + k], 0.0f) * w_s[w_base + h];
-                }
-            } else {
-                for (uint h = 0u; h < p.heads; h++) {
-                    val += max(s_s[(row_base + h) * BK + k], 0.0f) * w_s[w_base + h];
-                }
-            }
-        }
-        kv_store1(p.out_buf, ulong(r0 + gi) * p.out_keys + j, val, p.out_fmt);
+static inline constexpr uint16_t idx_sg_run(uint16_t j, uint16_t e) {
+    return ((j >> 1) * 4 + e * 2 + (j & 1)) * 4;
+}
+
+template <typename S>
+static inline float4 idx_tx_relu4(thread const S &s, uint16_t i) {
+    return max(float4(s[i], s[i + 1], s[i + 2], s[i + 3]), 0.0f);
+}
+
+template <typename S>
+static inline bool idx_tx_tile_known(thread const S &s, uint x0, uint h) {
+    bool ok = true;
+    for (uint16_t i = 0; i < 32; i++) {
+        uint16_t j = i >> 3, e = (i >> 2) & 1, n = i & 3;
+        auto idx = s.get_multidimensional_index(idx_sg_run(j, e) + n);
+        ok = ok && idx[0] == int(x0 + e * 16u + n) && idx[1] == int(h + j * 8u);
+    }
+    return simd_all(ok);
+}
+
+template <bool TREE>
+static inline void idx_tx_store_row(
+    thread const IdxParams &p, threadgroup const IdxQtHdr &hdr,
+    uint r0, uint gi, uint j0, uint j_lim, float4 a0, float4 a1, uint x0) {
+    ulong out_row = ulong(r0 + gi) * p.out_keys;
+    uint q_from = TREE ? hdr.q_base[gi] : hdr.q_from[gi], q_to = hdr.q_to[gi];
+    ulong mask = TREE ? (ulong(hdr.q_mlo[gi]) | (ulong(hdr.q_mhi[gi]) << 32u)) : 0ull;
+    #pragma unroll
+    for (uint n = 0u; n < 4u; n++) {
+        uint ja = j0 + x0 + n, jb = ja + 16u;
+        if (ja < j_lim) kv_store1(p.out_buf, out_row + ja,
+            (TREE ? idx_tree_vis(ja, q_from, mask, q_to) : (ja >= q_from && ja < q_to)) ? a0[n] : -INFINITY, p.out_fmt);
+        if (jb < j_lim) kv_store1(p.out_buf, out_row + jb,
+            (TREE ? idx_tree_vis(jb, q_from, mask, q_to) : (jb >= q_from && jb < q_to)) ? a1[n] : -INFINITY, p.out_fmt);
     }
 }
 
-// Metal 4 matmul2d two-half query-tiled Lightning Indexer kernel.
-template <uint K_FMT, uint BK, uint K_STRIDE, uint SGS, bool TREE = false>
-static inline void idx_tx128_body(
-    thread const IdxParams &p, uint3 tg, uint tid,
-    threadgroup IdxTx128Smem<BK, K_STRIDE> &sm) {
-    constexpr uint NTH = SGS * 32u;
-    uint bq_half = 64u / p.heads;
-    uint bq = min(2u * bq_half, IDX_QT_MAX_Q), r0 = tg.y * bq;
-    uint j_begin = tg.x * p.tile_keys, j_end = min(j_begin + p.tile_keys, p.out_keys);
-    if (r0 >= p.rows || j_begin >= j_end) return;
-    uint nr = min(bq, p.rows - r0), total_m = nr * p.heads;
-    uint nr0 = min(nr, bq_half), m0 = nr0 * p.heads;
-    uint nr1 = (nr > bq_half) ? (nr - bq_half) : 0u, m1 = nr1 * p.heads;
-
-    if (tid == 0u) idx_qt_init_hdr<TREE>(p, r0, nr, sm.h);
-    if (tid < total_m) {
-        sm.w_s[tid] = idx_load1_plain(p.w_buf, ulong(r0) * p.heads + tid, p.w_fmt);
-    } else if (tid < 128u) {
-        sm.w_s[tid] = 0.0f;
+template <bool TREE, bool REDUCE8>
+static inline void idx_tx_red_store(
+    thread const IdxParams &p, threadgroup const IdxQtHdr &hdr,
+    uint r0, uint gi, uint nr, uint g_mask, uint j0, uint j_lim, float4 a0, float4 a1, uint x0, uint h) {
+    a0 += simd_shuffle_xor(a0, 2u); a0 += simd_shuffle_xor(a0, 4u);
+    a1 += simd_shuffle_xor(a1, 2u); a1 += simd_shuffle_xor(a1, 4u);
+    if constexpr (REDUCE8) {
+        a0 += simd_shuffle_xor(a0, 16u); a1 += simd_shuffle_xor(a1, 16u);
+        if (h == 0u && gi < nr && ((g_mask >> gi) & 1u) != 0u)
+            idx_tx_store_row<TREE>(p, hdr, r0, gi, j0, j_lim, a0, a1, x0);
+    } else if ((h & 3u) == 0u) {
+        uint row = gi + (h >> 2u);
+        if (row < nr && ((g_mask >> row) & 1u) != 0u)
+            idx_tx_store_row<TREE>(p, hdr, r0, row, j0, j_lim, a0, a1, x0);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 
-    if (idx_qt_handle_empty<NTH, TREE>(p, sm.h, r0, nr, j_begin, j_end, tid)) return;
+template <typename QType, typename Op128, typename OpDyn>
+static inline auto idx_tx_mm(
+    thread Op128 &op128, thread OpDyn &op, device const QType *qp,
+    uint dim, uint m_rows, threadgroup bfloat *k_s, uint k_stride) {
+    using QT128 = tensor<device QType, extents<int32_t, 128, 32>, tensor_inline>;
+    using DQT = tensor<device QType, dextents<int32_t, 2>, tensor_inline>;
+    auto s = op128.template get_destination_cooperative_tensor<QT128, IdxTgB128, float>();
+    if (dim == 128u) {
+        IdxTgB128 tk(k_s, extents<int32_t, 128, 32>(), array<int32_t, 2>({1, int(k_stride)}));
+        if (m_rows == 32u) { QT128 tq((device QType *)qp, extents<int32_t, 128, 32>(), array<int32_t, 2>({1, 128})); op128.run(tq, tk, s); }
+        else { DQT tq((device QType *)qp, dextents<int32_t, 2>(128, int(m_rows)), array<int32_t, 2>({1, 128})); op128.run(tq, tk, s); }
+    } else {
+        IdxTgB tk(k_s, dextents<int32_t, 2>(int(dim), 32), array<int32_t, 2>({1, int(k_stride)}));
+        DQT tq((device QType *)qp, dextents<int32_t, 2>(int(dim), int(m_rows)), array<int32_t, 2>({1, int(dim)})); op.run(tq, tk, s);
+    }
+    return s;
+}
 
-    constexpr auto desc = matmul2d_descriptor(
-        64u, BK, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
-    constexpr auto desc128 = matmul2d_descriptor(
-        64u, BK, 128, false, true, true, matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<SGS>> op;
-    matmul2d<desc128, execution_simdgroups<SGS>> op128;
-
-    ulong q0_off = ulong(r0) * p.heads * p.dim;
-    ulong q1_off = ulong(r0 + bq_half) * p.heads * p.dim;
-    IdxDevB tqb0((device bfloat *)(p.q_buf + (q0_off << 1u)), dextents<int32_t, 2>(int(p.dim), int(m0)), array<int32_t, 2>({1, int(p.dim)}));
-    IdxDevF tqf0((device float *)(p.q_buf + (q0_off << 2u)), dextents<int32_t, 2>(int(p.dim), int(m0)), array<int32_t, 2>({1, int(p.dim)}));
-    IdxDevH tqh0((device half *)(p.q_buf + (q0_off << 1u)), dextents<int32_t, 2>(int(p.dim), int(m0)), array<int32_t, 2>({1, int(p.dim)}));
-    IdxDevB tqb1((device bfloat *)(p.q_buf + (q1_off << 1u)), dextents<int32_t, 2>(int(p.dim), int(max(m1, 1u))), array<int32_t, 2>({1, int(p.dim)}));
-    IdxDevF tqf1((device float *)(p.q_buf + (q1_off << 2u)), dextents<int32_t, 2>(int(p.dim), int(max(m1, 1u))), array<int32_t, 2>({1, int(p.dim)}));
-    IdxDevH tqh1((device half *)(p.q_buf + (q1_off << 1u)), dextents<int32_t, 2>(int(p.dim), int(max(m1, 1u))), array<int32_t, 2>({1, int(p.dim)}));
-
-    uint half0_mask = (bq_half < 32u) ? ((1u << bq_half) - 1u) : 0xFFFFFFFFu;
+template <uint K_FMT, uint BK, uint K_STRIDE, uint NTH, bool TREE>
+static inline void idx_tx_slow(
+    thread const IdxParams &p, uint r0, uint nr, uint j_begin, uint j_end, uint tid,
+    threadgroup IdxTx128Smem<BK, K_STRIDE> &sm) {
+    uint sg = tid >> 5u, lane = tid & 31u;
     for (uint pass = 0u; pass < sm.h.n_groups; pass++) {
         uint cur_slot = sm.h.grp_slot[pass], g_mask = sm.h.grp_mask[pass];
         uint g_from = sm.h.grp_from[pass], g_to = sm.h.grp_to[pass];
-        bool do0 = (g_mask & half0_mask) != 0u;
-        bool do1 = (nr1 > 0u) && ((g_mask >> bq_half) != 0u);
+        for (uint j0 = j_begin; j0 < j_end; j0 += BK) {
+            uint j_lim = min(j0 + BK, j_end);
+            idx_tx_load_k<K_FMT, BK, K_STRIDE, NTH>(p, cur_slot, j0, g_from, g_to, j_lim, tid, sm.k_s);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint qi = sg; qi < nr; qi += 4u) {
+                uint j = j0 + lane;
+                if (((g_mask >> qi) & 1u) == 0u || j >= j_lim) continue;
+                bool vis = TREE
+                    ? idx_tree_vis(j, sm.h.q_base[qi], ulong(sm.h.q_mlo[qi]) | (ulong(sm.h.q_mhi[qi]) << 32u), sm.h.q_to[qi])
+                    : (j >= sm.h.q_from[qi] && j < sm.h.q_to[qi]);
+                float tot = vis ? 0.0f : -INFINITY;
+                if (vis) {
+                    threadgroup const bfloat *kp = sm.k_s + lane * K_STRIDE;
+                    for (uint hd = 0u; hd < p.heads; hd++) {
+                        float dp = 0.0f;
+                        ulong qb = (ulong(r0 + qi) * p.heads + hd) * p.dim;
+                        for (uint d = 0u; d < p.dim; d++) dp += idx_load1_plain(p.q_buf, qb + d, p.q_fmt) * float(kp[d]);
+                        tot += max(dp, 0.0f) * sm.w_s[qi * p.heads + hd];
+                    }
+                }
+                kv_store1(p.out_buf, ulong(r0 + qi) * p.out_keys + j, tot, p.out_fmt);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template <uint K_FMT, uint BK, uint K_STRIDE, uint NTH, bool TREE, typename QType, uint Q_SHIFT>
+static inline void idx_tx_typed(
+    thread const IdxParams &p, uint r0, uint nr, uint q_per_sg, uint j_begin, uint j_end, uint tid,
+    threadgroup IdxTx128Smem<BK, K_STRIDE> &sm) {
+    uint sg = tid >> 5u, lane = tid & 31u;
+    uint h = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u), x0 = ((lane & 1u) << 2u) | (lane & 8u);
+    constexpr auto desc128 = matmul2d_descriptor(32, 32, 128, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc = matmul2d_descriptor(32, 32, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc128, execution_simdgroup> op128;
+    matmul2d<desc, execution_simdgroup> op;
+    if (sg == 0u) {
+        using QT128 = tensor<device QType, extents<int32_t, 128, 32>, tensor_inline>;
+        auto chk = op128.template get_destination_cooperative_tensor<QT128, IdxTgB128, float>();
+        bool known = idx_tx_tile_known(chk, x0, h);
+        if (lane == 0u && !known) sm.odd_s = 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sm.odd_s != 0u) {
+        idx_tx_slow<K_FMT, BK, K_STRIDE, NTH, TREE>(p, r0, nr, j_begin, j_end, tid, sm);
+        return;
+    }
+
+    uint q0 = sg * q_per_sg, sg_mask = ((1u << q_per_sg) - 1u) << q0;
+    for (uint pass = 0u; pass < sm.h.n_groups; pass++) {
+        uint cur_slot = sm.h.grp_slot[pass], g_mask = sm.h.grp_mask[pass];
+        uint g_from = sm.h.grp_from[pass], g_to = sm.h.grp_to[pass];
+        bool sg_act = (q0 < nr) && ((g_mask & sg_mask) != 0u);
         for (uint j0 = j_begin; j0 < j_end; j0 += BK) {
             uint j_lim = min(j0 + BK, j_end), span = j_lim - j0;
             if (j0 >= g_to || j_lim <= g_from) {
-                constexpr uint Q_STEP = NTH / BK;
-                uint k = tid & (BK - 1u), q_start = tid / BK;
+                uint k = tid & (BK - 1u);
                 if (k < span) {
-                    for (uint qi = q_start; qi < nr; qi += Q_STEP) {
-                        if (((g_mask >> qi) & 1u) != 0u) {
+                    for (uint qi = tid / BK; qi < nr; qi += NTH / BK) {
+                        if (((g_mask >> qi) & 1u) != 0u)
                             kv_store1(p.out_buf, ulong(r0 + qi) * p.out_keys + j0 + k, -INFINITY, p.out_fmt);
-                        }
                     }
                 }
                 continue;
             }
             idx_tx_load_k<K_FMT, BK, K_STRIDE, NTH>(p, cur_slot, j0, g_from, g_to, j_lim, tid, sm.k_s);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            IdxTgB tk(sm.k_s, dextents<int32_t, 2>(int(p.dim), int(span)), array<int32_t, 2>({1, int(K_STRIDE)}));
-            if (do0) {
-                IdxTgF ts0(sm.s_s, dextents<int32_t, 2>(int(span), int(m0)), array<int32_t, 2>({1, int(BK)}));
-                if (p.dim == 128u) {
-                    if (p.q_fmt == KV_BF16) op128.run(tqb0, tk, ts0);
-                    else if (p.q_fmt == KV_F16) op128.run(tqh0, tk, ts0);
-                    else op128.run(tqf0, tk, ts0);
+            if (sg_act) {
+                uint m_sg = min(q_per_sg, nr - q0);
+                if (p.heads == 4u || p.heads == 8u || p.heads == 16u) {
+                    ulong qe = ulong(r0 + q0) * p.heads * p.dim;
+                    auto s = idx_tx_mm<QType>(op128, op, (device const QType *)(p.q_buf + (qe << Q_SHIFT)),
+                                              p.dim, m_sg * p.heads, sm.k_s, K_STRIDE);
+                    if (p.heads == 4u) {
+                        for (uint16_t j = 0; j < 2; j++) {
+                            if (uint(j) * 2u >= m_sg) break;
+                            uint gi = q0 + uint(j) * 2u + (h >> 2u);
+                            float w = (gi < nr) ? sm.w_s[gi * 4u + (h & 3u)] : 0.0f;
+                            idx_tx_red_store<TREE, false>(
+                                p, sm.h, r0, q0 + uint(j) * 2u, nr, g_mask, j0, j_lim,
+                                idx_tx_relu4(s, idx_sg_run(j, 0)) * w, idx_tx_relu4(s, idx_sg_run(j, 1)) * w, x0, h);
+                        }
+                    } else if (p.heads == 8u) {
+                        for (uint16_t j = 0; j < 4; j++) {
+                            uint gi = q0 + uint(j);
+                            if (gi >= nr || ((g_mask >> gi) & 1u) == 0u) continue;
+                            float w = sm.w_s[gi * 8u + h];
+                            idx_tx_red_store<TREE, true>(
+                                p, sm.h, r0, gi, nr, g_mask, j0, j_lim,
+                                idx_tx_relu4(s, idx_sg_run(j, 0)) * w, idx_tx_relu4(s, idx_sg_run(j, 1)) * w, x0, h);
+                        }
+                    } else {
+                        for (uint u = 0u; u < 2u; u++) {
+                            uint gi = q0 + u;
+                            if (gi >= nr || ((g_mask >> gi) & 1u) == 0u) continue;
+                            float4 a0 = float4(0.0f), a1 = float4(0.0f);
+                            for (uint16_t jj = 0; jj < 2; jj++) {
+                                uint16_t j = uint16_t(u * 2u) + jj;
+                                float w = sm.w_s[gi * 16u + uint(jj) * 8u + h];
+                                a0 = fma(idx_tx_relu4(s, idx_sg_run(j, 0)), float4(w), a0);
+                                a1 = fma(idx_tx_relu4(s, idx_sg_run(j, 1)), float4(w), a1);
+                            }
+                            idx_tx_red_store<TREE, true>(p, sm.h, r0, gi, nr, g_mask, j0, j_lim, a0, a1, x0, h);
+                        }
+                    }
                 } else {
-                    if (p.q_fmt == KV_BF16) op.run(tqb0, tk, ts0);
-                    else if (p.q_fmt == KV_F16) op.run(tqh0, tk, ts0);
-                    else op.run(tqf0, tk, ts0);
+                    for (uint u = 0u; u < m_sg; u++) {
+                        uint gi = q0 + u;
+                        if (((g_mask >> gi) & 1u) == 0u) continue;
+                        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+                        for (uint h0 = 0u; h0 < p.heads; h0 += 32u) {
+                            ulong qe = (ulong(r0 + gi) * p.heads + h0) * p.dim;
+                            auto s = idx_tx_mm<QType>(op128, op, (device const QType *)(p.q_buf + (qe << Q_SHIFT)),
+                                                      p.dim, min(32u, p.heads - h0), sm.k_s, K_STRIDE);
+                            for (uint16_t j = 0; j < 4; j++) {
+                                uint hi = h0 + uint(j) * 8u + h;
+                                float w = (hi < p.heads) ? sm.w_s[gi * p.heads + hi] : 0.0f;
+                                a0 = fma(idx_tx_relu4(s, idx_sg_run(j, 0)), float4(w), a0);
+                                a1 = fma(idx_tx_relu4(s, idx_sg_run(j, 1)), float4(w), a1);
+                            }
+                        }
+                        idx_tx_red_store<TREE, true>(p, sm.h, r0, gi, nr, g_mask, j0, j_lim, a0, a1, x0, h);
+                    }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                idx_tx_reduce_store<BK, NTH, TREE>(p, sm.s_s, sm.w_s, sm.h, r0, 0u, nr0, g_mask, j0, j_lim, tid);
-                if (do1) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (do1) {
-                IdxTgF ts1(sm.s_s, dextents<int32_t, 2>(int(span), int(m1)), array<int32_t, 2>({1, int(BK)}));
-                if (p.dim == 128u) {
-                    if (p.q_fmt == KV_BF16) op128.run(tqb1, tk, ts1);
-                    else if (p.q_fmt == KV_F16) op128.run(tqh1, tk, ts1);
-                    else op128.run(tqf1, tk, ts1);
-                } else {
-                    if (p.q_fmt == KV_BF16) op.run(tqb1, tk, ts1);
-                    else if (p.q_fmt == KV_F16) op.run(tqh1, tk, ts1);
-                    else op.run(tqf1, tk, ts1);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                idx_tx_reduce_store<BK, NTH, TREE>(p, sm.s_s, sm.w_s, sm.h, r0, bq_half, nr1, g_mask, j0, j_lim, tid);
-            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+}
+
+// Sub-16KB single-simdgroup register-resident Lightning Indexer kernel.
+template <uint K_FMT, uint BK, uint K_STRIDE, uint SGS, bool TREE = false>
+static inline void idx_tx128_body(
+    thread const IdxParams &p, uint3 tg, uint tid,
+    threadgroup IdxTx128Smem<BK, K_STRIDE> &sm) {
+    constexpr uint NTH = SGS * 32u;
+    uint bq = (p.heads <= 8u) ? 16u : ((p.heads <= 16u) ? 8u : 4u);
+    uint r0 = tg.y * bq, j_begin = tg.x * p.tile_keys, j_end = min(j_begin + p.tile_keys, p.out_keys);
+    if (r0 >= p.rows || j_begin >= j_end) return;
+    uint nr = min(bq, p.rows - r0), total_m = nr * p.heads;
+    if (tid == 0u) { idx_qt_init_hdr<TREE>(p, r0, nr, sm.h); sm.odd_s = 0u; }
+    for (uint idx = tid; idx < total_m; idx += NTH)
+        sm.w_s[idx] = idx_load1_plain(p.w_buf, ulong(r0) * p.heads + idx, p.w_fmt);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (idx_qt_handle_empty<NTH, TREE>(p, sm.h, r0, nr, j_begin, j_end, tid)) return;
+    if (p.q_fmt == KV_BF16)
+        idx_tx_typed<K_FMT, BK, K_STRIDE, NTH, TREE, bfloat, 1u>(p, r0, nr, bq >> 2u, j_begin, j_end, tid, sm);
+    else if (p.q_fmt == KV_F16)
+        idx_tx_typed<K_FMT, BK, K_STRIDE, NTH, TREE, half, 1u>(p, r0, nr, bq >> 2u, j_begin, j_end, tid, sm);
+    else
+        idx_tx_typed<K_FMT, BK, K_STRIDE, NTH, TREE, float, 2u>(p, r0, nr, bq >> 2u, j_begin, j_end, tid, sm);
 }
 
 #define IDX_TX128_ENTRY(NAME, FMT, BK, K_STRIDE, SGS, TREE)                                  \

@@ -192,7 +192,11 @@ impl OpMeta {
                     non_comm_tier(i)
                 };
                 let wave = if waves {
-                    u8::from(min_wave[i] == 0 || min_wave[i] > cur_wave)
+                    let urgent = weight_only[i]
+                        && after[i]
+                            .iter()
+                            .any(|&c| act_waiting[c] == 0 && min_wave[c] > 0);
+                    u8::from((min_wave[i] == 0 && !urgent) || min_wave[i] > cur_wave)
                 } else {
                     0
                 };

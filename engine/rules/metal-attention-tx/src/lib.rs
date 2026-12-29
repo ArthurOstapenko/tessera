@@ -137,6 +137,7 @@ pub fn mla_nope_entry(
         "bf16" if sg => Some((64, 512, 24_576, "mla_sg_nope_512_bf16")),
         "f16" if sg => Some((64, 512, 24_576, "mla_sg_nope_512_f16")),
         "fp8" if sg => Some((64, 512, 24_576, "mla_sg_nope_512_fp8")),
+        "int4_512" if sg => Some((64, 512, 24_576, "mla_sg_nope_512_int4")),
         "bf16" if bk32 => Some((64, 512, 30_720, "mla_tx_nope_512_bk32_bf16")),
         "f16" if bk32 => Some((64, 512, 30_720, "mla_tx_nope_512_bk32_f16")),
         "fp8" if bk32 => Some((64, 512, 30_720, "mla_tx_nope_512_bk32_fp8")),

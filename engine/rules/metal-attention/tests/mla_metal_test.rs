@@ -244,7 +244,7 @@ fn mla_nope512_parity() {
         let sinks_w = Tensor::f32(vec![heads as usize], vec![-1e9; heads as usize]);
         let mut store = Store::default();
         let mut runner = None;
-        let has_sg = want_entry.starts_with("mla_tx_nope_512_") && kv_form.name() != "int4";
+        let has_sg = want_entry.starts_with("mla_tx_nope_512_");
         for &(segs, specs) in if has_sg { steps } else { &steps[..2] } {
             let (slots, positions) = rows(segs);
             let n = slots.len();
@@ -272,7 +272,7 @@ fn mla_nope512_parity() {
                 && (heads > 32 || splits(&plan, MLA) <= 2)
             {
                 let bk = n >= 128 || specs.contains(&"mla_metal:bk32_min_rows=1");
-                let sg = bk && !specs.contains(&"mla_metal:sg=0") && kv_form.name() != "int4";
+                let sg = bk && !specs.contains(&"mla_metal:sg=0");
                 let expect = match (want_entry.strip_prefix("mla_tx_nope_512_"), sg, bk) {
                     (Some(s), true, _) => format!("mla_sg_nope_512_{s}"),
                     (Some(s), false, true) => format!("mla_tx_nope_512_bk32_{s}"),
