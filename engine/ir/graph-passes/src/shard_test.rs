@@ -95,29 +95,22 @@ fn whole_rows_stay_whole() {
 
 #[test]
 fn ragged_splits_uneven_parts() {
-    // Six columns split raggedly over [3, 1].
-    let g = shard(&mlp(Stage::Act(Act::Silu)), &Parts(vec![3, 1])).unwrap();
-    let want = [Split { axis: 0, groups: 6 }, Split { axis: 1, groups: 6 }];
-    assert_eq!(placements(&g.graph), want);
+    let g = mlp(Stage::Act(Act::Silu));
+    let split = |groups| vec![Split { axis: 0, groups }, Split { axis: 1, groups }];
+    let cases = [
+        (Parts(vec![3, 1]), 1, split(6)),         // Ragged over [3, 1].
+        (Parts::even(2), 2, split(3)),            // Blocks of two give [2, 4].
+        (Parts::even(2), 4, vec![Replicated; 2]), // Blocks of four do not fit.
+    ];
+    for (parts, block, want) in cases {
+        let fits = |w, _: &[usize], _, count: usize| w == 0 || count.is_multiple_of(block);
+        let s = shard_aligned(&g, &parts, &fits).unwrap();
+        assert_eq!(placements(&s.graph), want, "block {block}");
+        if want[0] == Replicated {
+            assert!(s.whole[0].why.contains("cuts its form"), "{:?}", s.whole);
+        }
+    }
     assert_eq!(Parts(vec![3, 1]).split_counts(6, 6), Some(vec![4, 2]));
-}
-
-#[test]
-fn ragged_small_whole() {
-    // Six columns cannot fit blocks of four on two ranks.
-    let four = |w, _: &[usize], _, count| w == 0 || count % 4 == 0;
-    let g = shard_aligned(&mlp(Stage::Act(Act::Silu)), &Parts::even(2), &four).unwrap();
-    assert_eq!(placements(&g.graph), [Replicated, Replicated]);
-    assert!(g.whole[0].why.contains("cuts its form"), "{:?}", g.whole);
-}
-
-#[test]
-fn cut_runs_split_ragged() {
-    // Blocks of two split six columns into [2, 4].
-    let even = |w, _: &[usize], _, count| w == 0 || count % 2 == 0;
-    let g = shard_aligned(&mlp(Stage::Act(Act::Silu)), &Parts::even(2), &even).unwrap();
-    let want = [Split { axis: 0, groups: 3 }, Split { axis: 1, groups: 3 }];
-    assert_eq!(placements(&g.graph), want);
     assert_eq!(Parts::even(2).split_counts(6, 3), Some(vec![2, 4]));
 }
 
@@ -125,14 +118,13 @@ fn cut_runs_split_ragged() {
 fn gather_leaves_region() {
     let mut g = graph(&[[Ffn, Hidden]]);
     let out = push(&mut g, Op::Matmul, &[NodeId(0), NodeId(1)]);
-    g.regions.push(Region {
-        kind: Composite::Model,
-        start: out,
-        end: NodeId(out.0 + 1),
-        inputs: vec![NodeId(0), NodeId(1)],
-        outputs: vec![out],
-        named: None,
-    });
+    let ins = vec![NodeId(0), NodeId(1)];
+    g.regions.push(Region::new(
+        Composite::Model,
+        [out, NodeId(out.0 + 1)],
+        ins,
+        vec![out],
+    ));
     finish(&mut g, out);
     let g = shard(&g, &Parts::even(2)).unwrap().graph;
     let gather = NodeId(out.0 + 1);
@@ -194,20 +186,11 @@ fn owned_rows_gather_late() {
         g.nodes.iter().filter(|n| n.op == op).count()
     };
     // One before the second split matmul, one for the output.
-    assert_eq!(
-        (
-            count(Stage::AllReduce),
-            count(Stage::ReduceScatter),
-            count(Stage::GatherRows)
-        ),
-        (0, 2, 2)
-    );
+    let sums = [Stage::AllReduce, Stage::ReduceScatter, Stage::GatherRows];
+    assert_eq!(sums.map(count), [0, 2, 2]);
     // The second layer's norm and add run on owned rows.
-    let owned = g
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.ty.placement, Owned { .. }))
-        .count();
+    let is_owned = |n: &&Node| matches!(n.ty.placement, Owned { .. });
+    let owned = g.nodes.iter().filter(is_owned).count();
     assert_eq!(
         (owned, g.node(g.entries[0].outputs[0].node).ty.placement),
         (5, Replicated)
@@ -289,31 +272,14 @@ fn routed_norm() -> Graph {
     let sc = w(vec![Experts.into(), Hidden.into()]);
     let x = NodeId(0);
     let logits = push(&mut g, Op::Matmul, &[x, router]);
-    let ids = push(
-        &mut g,
-        Op::Select(Select::TopK { k: TopK.into() }),
-        &[logits],
-    );
+    let k: DimExpr = TopK.into();
+    let ids = push(&mut g, Op::Select(Select::TopK { k: k.clone() }), &[logits]);
     let gates = push(&mut g, Op::Select(Select::Take), &[logits, ids]);
     let [wu, wd, wsu, ws] =
         [up, dn, su, sc].map(|n| push(&mut g, Op::Select(Select::Gather), &[n, ids]));
-    let xk = push(
-        &mut g,
-        Op::View(View::Reshape(Shape(vec![
-            Rows.into(),
-            1u64.into(),
-            Hidden.into(),
-        ]))),
-        &[x],
-    );
-    let mut h = push(
-        &mut g,
-        Op::View(View::Expand {
-            axis: 1,
-            to: TopK.into(),
-        }),
-        &[xk],
-    );
+    let shape = Shape(vec![Rows.into(), 1u64.into(), Hidden.into()]);
+    let xk = push(&mut g, Op::View(View::Reshape(shape)), &[x]);
+    let mut h = push(&mut g, Op::View(View::Expand { axis: 1, to: k }), &[xk]);
     h = row(&mut g, vec![Stage::Mul], &[h, wsu]);
     h = row(&mut g, vec![Stage::Hadamard { block: 4 }], &[h]);
     h = push(&mut g, Op::Matmul, &[h, wu]);
@@ -334,11 +300,7 @@ fn routed_norm() -> Graph {
 #[test]
 fn routed_norm_shards() {
     let g = routed_norm();
-    let (p0, p1, p2) = (
-        Placement::split(0),
-        Placement::split(1),
-        Placement::split(2),
-    );
+    let [p0, p1, p2] = [0, 1, 2].map(Placement::split);
     let ep = [Replicated, p0, p0, p0, p0];
     let tp = [Replicated, p1, p2, Replicated, Replicated];
     for (ffn, moe, want) in [

@@ -85,26 +85,18 @@ fn shard_argmax_rewrites_head() {
     assert_eq!(logits_n.ty.shape.0, vec![Rows.into(), Vocab.into()]);
     let tok_id = s.entries[0].outputs[1].node;
     let val = |d: &DimExpr| d.value(&s.dims, &|_| None);
-    let mut small_ag = 0usize;
-    let mut full_ag = 0usize;
-    let mut stack = vec![tok_id];
-    let mut seen = vec![false; s.nodes.len()];
+    let (mut stack, mut seen, mut ags) = (vec![tok_id], vec![false; s.nodes.len()], Vec::new());
     while let Some(id) = stack.pop() {
         if std::mem::replace(&mut seen[id.0 as usize], true) {
             continue;
         }
         let n = s.node(id);
         if n.op == ag {
-            let dims: Vec<_> = n.ty.shape.0.iter().map(val).collect();
-            if dims == [Some(3), Some(2), Some(4)] {
-                small_ag += 1;
-            } else {
-                full_ag += 1;
-            }
+            ags.push(n.ty.shape.0.iter().map(val).collect::<Vec<_>>());
         }
         stack.extend(n.args.iter().copied());
     }
-    assert_eq!((small_ag, full_ag), (1, 0));
+    assert_eq!(ags, [[Some(3), Some(2), Some(4)]]);
 }
 
 type Num = Option<Numerics>;
@@ -234,19 +226,16 @@ fn moe_subregion_hoist() {
         assert_eq!((reg.start, reg.end), (NodeId(ms), NodeId(me)));
         assert_eq!(body_hash(&c, reg), body, "{label}");
     }
-    // Mixed and crossing sub-regions are declined.
+    // Mixed, crossing and enclosing named sub-regions are declined.
+    let mut declined = Vec::new();
     for reg in [
         region(Composite::Mlp, 2, 4, &[1], &[2, 3]),
         region(Composite::Mlp, 4, 7, &[2, 1], &[5, 6]),
     ] {
         let mut g = hoist_graph(Dim::fixed(Rows, 2), 4);
         g.regions.push(reg);
-        verify(&g).unwrap();
-        let c = coalesce_moe_sums(&g.wired(DType::F32), 2);
-        assert_eq!(ar_count(&c), 2);
-        verify(&c).unwrap();
+        declined.push((g, None));
     }
-    // Enclosing named regions are declined with their body intact.
     let mut outer = hoist_graph(Dim::fixed(Rows, 2), 4);
     let mut reg = region(Composite::Named, 1, 8, &[0], &[3, 7, 6]);
     let outer_body = named(&outer, &mut reg, "outer_mix");
@@ -256,48 +245,47 @@ fn moe_subregion_hoist() {
     let mut reg = region(Composite::Named, 2, 5, &[0, 1], &[4]);
     let pair_body = named(&pair, &mut reg, "enclosing_mix");
     pair.regions.push(reg);
-    for (g, body) in [(outer, outer_body), (pair, pair_body)] {
+    declined.extend([(outer, Some(outer_body)), (pair, Some(pair_body))]);
+    for (g, body) in declined {
         verify(&g).unwrap();
         let c = coalesce_moe_sums(&g.wired(DType::F32), 2);
         assert_eq!(ar_count(&c), 2);
         verify(&c).unwrap();
-        let reg = c.regions.iter().find(|r| r.named.is_some()).unwrap();
-        assert_eq!(body_hash(&c, reg), body);
+        if let Some(body) = body {
+            let reg = c.regions.iter().find(|r| r.named.is_some()).unwrap();
+            assert_eq!(body_hash(&c, reg), body);
+        }
     }
 }
 
 #[test]
 fn subregion_order_guard() {
+    use Order::{Fixed, PerConfig};
     let shapes = [
         (Dim::fixed(Rows, 1), 4096),
         (Dim::fixed(Rows, 32), 4096),
         (Dim::bounded(Rows, 32), 2048),
     ];
     for (rows, cols) in shapes {
-        for ranks in [2, 3, 4] {
-            for order in [Order::Fixed, Order::PerConfig] {
-                if ranks < 4 && order == Order::PerConfig {
-                    continue;
-                }
-                let want = 1 + usize::from(ranks > 2 && order == Order::Fixed);
-                let mut g = hoist_graph(rows, cols);
-                let mut reg = region(Composite::Named, 3, 4, &[1], &[3]);
-                let body = named(&g, &mut reg, "disjoint_mix");
-                g.regions.push(reg);
-                for num in g.nodes.iter_mut().filter_map(|n| n.numerics.as_mut()) {
-                    num.order = order;
-                }
-                verify(&g).unwrap();
-                let w = g.wired(DType::F32);
-                let c = coalesce_moe_sums(&w, ranks);
-                assert_eq!(ar_count(&c), want, "{rows:?} {cols} {ranks} {order:?}");
-                verify(&c).unwrap();
-                if want == 1 {
-                    let reg = c.regions.iter().find(|r| r.named.is_some()).unwrap();
-                    assert_eq!(body_hash(&c, reg), body);
-                } else {
-                    assert_eq!(c, w);
-                }
+        for (ranks, order) in [(2, Fixed), (3, Fixed), (4, Fixed), (4, PerConfig)] {
+            let want = 1 + usize::from(ranks > 2 && order == Fixed);
+            let mut g = hoist_graph(rows, cols);
+            let mut reg = region(Composite::Named, 3, 4, &[1], &[3]);
+            let body = named(&g, &mut reg, "disjoint_mix");
+            g.regions.push(reg);
+            for num in g.nodes.iter_mut().filter_map(|n| n.numerics.as_mut()) {
+                num.order = order;
+            }
+            verify(&g).unwrap();
+            let w = g.wired(DType::F32);
+            let c = coalesce_moe_sums(&w, ranks);
+            assert_eq!(ar_count(&c), want, "{rows:?} {cols} {ranks} {order:?}");
+            verify(&c).unwrap();
+            if want == 1 {
+                let reg = c.regions.iter().find(|r| r.named.is_some()).unwrap();
+                assert_eq!(body_hash(&c, reg), body);
+            } else {
+                assert_eq!(c, w);
             }
         }
     }
@@ -306,28 +294,24 @@ fn subregion_order_guard() {
 #[test]
 fn narrow_wire_crossovers() {
     let cases = [
-        (1, 4096, DType::F32, DType::Bf16, 4),
-        (1, 4096, DType::F32, DType::F16, 4),
-        (2, 4096, DType::Bf16, DType::Bf16, 4),
-        (64, 4096, DType::F32, DType::Bf16, 2),
-        (64, 4096, DType::F32, DType::F16, 2),
+        (1, 4096, DType::F32, DType::Bf16, 4, 2),
+        (1, 4096, DType::F32, DType::F16, 4, 2),
+        (2, 4096, DType::Bf16, DType::Bf16, 4, 2),
+        (64, 4096, DType::F32, DType::Bf16, 2, 2),
+        (64, 4096, DType::F32, DType::F16, 2, 2),
+        // Element count guard.
+        (1048576, 2048, DType::F32, DType::F32, 2, 2),
+        (1048575, 2048, DType::F32, DType::F32, 2, 1),
     ];
-    for (rows, cols, dtype, wire, ranks) in cases {
+    for (rows, cols, dtype, wire, ranks, want) in cases {
         let g = pair_graph(rows, cols, dtype).wired(wire);
         verify(&g).unwrap();
         let c = coalesce_moe_sums(&g, ranks);
-        assert_eq!(ar_count(&c), 2, "{rows} {cols} {dtype:?} {wire:?} {ranks}");
-        verify(&c).unwrap();
-    }
-}
-
-#[test]
-fn element_count_guard() {
-    for (rows, want) in [(1048576, 2), (1048575, 1)] {
-        let g = pair_graph(rows, 2048, DType::F32).wired(DType::F32);
-        verify(&g).unwrap();
-        let c = coalesce_moe_sums(&g, 2);
-        assert_eq!(ar_count(&c), want, "{rows}");
+        assert_eq!(
+            ar_count(&c),
+            want,
+            "{rows} {cols} {dtype:?} {wire:?} {ranks}"
+        );
         verify(&c).unwrap();
     }
 }
@@ -349,20 +333,6 @@ fn reshape_pair_graph() -> Graph {
     g.regions
         .push(region(Composite::Moe, 2, 5, &[0, 1], &[4, 3]));
     g
-}
-
-#[test]
-fn output_role_guard() {
-    let mut direct = pair_graph(2, 4, DType::F32);
-    direct.entries[0].outputs = vec![out(2), out(3)];
-    direct.regions[0].outputs = vec![NodeId(2), NodeId(3)];
-    for g in [direct, reshape_pair_graph()] {
-        let w = g.wired(DType::F32);
-        verify(&w).unwrap();
-        let c = coalesce_moe_sums(&w, 2);
-        assert_eq!((ar_count(&c), c == w), (2, true));
-        verify(&c).unwrap();
-    }
 }
 
 fn m2_graph(asym: bool) -> Graph {
@@ -403,14 +373,21 @@ fn m2_graph(asym: bool) -> Graph {
 }
 
 #[test]
-fn entry_reachability_guard() {
-    for g in [m2_graph(false), m2_graph(true)] {
+fn output_role_guard() {
+    let mut direct = pair_graph(2, 4, DType::F32);
+    direct.entries[0].outputs = vec![out(2), out(3)];
+    direct.regions[0].outputs = vec![NodeId(2), NodeId(3)];
+    // Entry reachability guard: m2 graphs.
+    for g in [
+        direct,
+        reshape_pair_graph(),
+        m2_graph(false),
+        m2_graph(true),
+    ] {
         let w = g.wired(DType::F32);
         verify(&w).unwrap();
-        let c = coalesce_moe_sums(&w, 2);
-        assert_eq!(ar_count(&c), 2);
-        assert_eq!(c, w);
-        verify(&c).unwrap();
+        assert_eq!(ar_count(&w), 2);
+        assert_eq!(coalesce_moe_sums(&w, 2), w);
     }
 }
 

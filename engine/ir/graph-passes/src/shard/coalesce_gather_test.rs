@@ -7,20 +7,13 @@ use tessera_graph::{
 #[test]
 fn gathers_coalesce() {
     let build = |w0_n: u64, w1_n: u64, act_first: bool, kind: Composite| {
-        let mut g = Graph {
-            version: tessera_graph::VERSION,
-            dims: vec![Dim::fixed(Rows, 2), Dim::fixed(Hidden, 7168)],
-            weights: vec![],
-            kept: vec![],
-            nodes: vec![Node {
-                op: Op::Input { entry: 0, port: 0 },
-                args: vec![],
-                ty: TensorType::new([Rows, Hidden], DType::F32),
-                numerics: None,
-            }],
-            entries: vec![],
-            regions: vec![],
-        };
+        let mut g = Graph::new(vec![Dim::fixed(Rows, 2), Dim::fixed(Hidden, 7168)]);
+        g.nodes.push(Node {
+            op: Op::Input { entry: 0, port: 0 },
+            args: vec![],
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+            numerics: None,
+        });
         let mut add_w = |i: u32, n: u64| {
             let ty = TensorType::new(vec![DimExpr::Const(n), DimExpr::Const(7168)], DType::F32);
             g.weights.push(Weight {
@@ -73,44 +66,28 @@ fn gathers_coalesce() {
         });
         g
     };
-    let count_ag = |gr: &Graph| {
-        gr.nodes
-            .iter()
-            .filter(|n| n.op == Op::Row(Row(vec![Stage::AllGather])))
-            .count()
-    };
+    let ag = Op::Row(Row(vec![Stage::AllGather]));
+    let count_ag = |gr: &Graph| gr.nodes.iter().filter(|n| n.op == ag).count();
     let shares_32 = |_: u32, _: &[usize], _: usize, c: usize| c.is_multiple_of(32);
     for ranks in [4usize, 6] {
         let parts = Parts::even(ranks);
+        let ep = |g: &Graph| shard_with(g, &parts, &shares_32, MoeShard::Ep, 3_500_000).unwrap();
         for (w0, w1, act, kind) in [
             (896, 3584, true, Composite::Moe),
             (1536, 576, false, Composite::Attention),
         ] {
-            let s = shard_with(
-                &build(w0, w1, act, kind),
-                &parts,
-                &shares_32,
-                MoeShard::Ep,
-                3_500_000,
-            )
-            .unwrap();
-            assert_eq!(count_ag(&s.graph), 1);
+            assert_eq!(count_ag(&ep(&build(w0, w1, act, kind)).graph), 1);
         }
         // Exported sibling AllGathers keep separate entry outputs.
         let mut exp = build(1536, 576, false, Composite::Attention);
         let (n0, n1) = (NodeId(3), NodeId(4));
         exp.regions[0].outputs = vec![n0, n1];
-        exp.entries[0].outputs = vec![
-            Output {
+        exp.entries[0].outputs = [n0, n1]
+            .map(|node| Output {
                 role: Role::Logits,
-                node: n0,
-            },
-            Output {
-                role: Role::Logits,
-                node: n1,
-            },
-        ];
-        let s_exp = shard_with(&exp, &parts, &shares_32, MoeShard::Ep, 3_500_000).unwrap();
-        assert_eq!(count_ag(&s_exp.graph), 2);
+                node,
+            })
+            .into();
+        assert_eq!(count_ag(&ep(&exp).graph), 2);
     }
 }
