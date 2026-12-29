@@ -490,13 +490,26 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             return;
         };
         let started = (!is_probe(&request)).then(Instant::now);
+        // HEAD runs the GET route and answers without content.
+        let head_only = request.method == "HEAD";
+        if head_only {
+            request.method = "GET".into();
+        }
         request.peer.stream = stream.try_clone().ok();
         let cancel = request.peer.cancel();
-        let response = route(&request);
+        let mut response = route(&request);
         drop(request);
         if cancel.is_set() {
             ABORTED.add(1);
             return;
+        }
+        // A WebSocket handshake must be a GET.
+        if head_only && matches!(response.body, Body::Upgrade { .. }) {
+            let body = Body::Full {
+                content_type: "text/plain",
+                bytes: Vec::new(),
+            };
+            response = Response { status: 400, body };
         }
         REQUESTS.add(1);
         match response.status {
@@ -511,7 +524,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             }
             return;
         }
-        if answer(&mut stream, response, close, limits, started).is_err() {
+        if answer(&mut stream, response, close, limits, started, head_only).is_err() {
             cancel.set();
             ABORTED.add(1);
             return;
@@ -854,6 +867,7 @@ fn answer(
     close: bool,
     limits: &Limits,
     started: Option<Instant>,
+    head_only: bool,
 ) -> io::Result<()> {
     let events = match response.body {
         Body::Full {
@@ -868,7 +882,9 @@ fn answer(
                 close,
                 limits.cors.as_deref(),
             )?;
-            stream.write_all(&bytes)?;
+            if !head_only {
+                stream.write_all(&bytes)?;
+            }
             if let Some(t) = started {
                 observe_us(&TTFB, t.elapsed());
             }
@@ -887,6 +903,9 @@ fn answer(
                 close,
                 limits.cors.as_deref(),
             )?;
+            if head_only {
+                return Ok(());
+            }
             let mut ttfb = started;
             loop {
                 match chunks.recv_timeout(DISCONNECT_POLL) {
@@ -916,6 +935,9 @@ fn answer(
         close,
         limits.cors.as_deref(),
     )?;
+    if head_only {
+        return Ok(());
+    }
     let mut ttfb = started;
     let mut next_keep = Instant::now() + limits.keep_alive;
     loop {
